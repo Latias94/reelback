@@ -19,10 +19,11 @@ use crate::interp::InterpConfig;
 use crate::timeline::CompletedTick;
 use crate::transport::{DisconnectReason, Lane, PayloadLimits};
 
-pub use client::ClientRoom;
+pub use client::{ClientEventRef, ClientRoom, ComponentUpdate};
 pub use input_buffer::{InputIngestOutcome, PeerInputBuffer, PeerInputBufferConfig};
 pub use prediction::{
-    PredictedCorrectionResult, PredictedEntityController, PredictedPose, SyncTier,
+    CorrectionOutcome, CorrectionPlan, PredictedCorrectionResult, PredictedEntityController,
+    PredictedPose, SyncTier,
 };
 pub use server::ServerRoom;
 
@@ -182,6 +183,8 @@ pub enum ServerRoomEvent {
 /// Configuration governing [`ClientRoom`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ClientRoomConfig {
+    /// Initial clock policy restored on reconnect.
+    pub clock: crate::ClockDilationController,
     /// Decode budget bounding untrusted state datagrams.
     pub decode_budget: DecodeBudget,
     /// Remote entity interpolation policy (`SmoothingAction`, delay, `MaxSmoothingDistance`).
@@ -196,6 +199,7 @@ impl Default for ClientRoomConfig {
     fn default() -> Self {
         Self {
             decode_budget: DecodeBudget::default(),
+            clock: crate::ClockDilationController::new(),
             interp: InterpConfig::default(),
             desired_input_redundancy: 4,
         }
@@ -275,4 +279,44 @@ pub enum ClientRoomEvent {
         /// Opaque host payload bytes (with internal wire tag stripped).
         payload: Vec<u8>,
     },
+}
+
+/// A framed host message with a fixed semantic lane and little-endian ID.
+pub trait AppMessage: Sized {
+    /// Unique protocol identifier.
+    const ID: u16;
+    /// Required transport lane.
+    const LANE: Lane;
+    /// Encodes the message body.
+    fn encode(&self, out: &mut Vec<u8>) -> Result<(), reelback_wire::EncodeError>;
+    /// Decodes the body after lane and ID validation.
+    fn decode(bytes: &[u8]) -> Result<Self, reelback_wire::DecodeError>;
+}
+/// Encoding or delivery failure of a typed application message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AppMessageError {
+    /// Codec failure.
+    Encode(reelback_wire::EncodeError),
+    /// Driver rejection.
+    Send(crate::SendError),
+}
+fn encode_app<M: AppMessage>(m: &M) -> Result<Vec<u8>, AppMessageError> {
+    let mut body = Vec::new();
+    m.encode(&mut body).map_err(AppMessageError::Encode)?;
+    body.splice(..0, M::ID.to_le_bytes());
+    Ok(body)
+}
+/// Checks the transport lane and ID before invoking the application decoder.
+pub fn decode_typed_app_message<M: AppMessage>(
+    lane: Lane,
+    bytes: &[u8],
+) -> Result<M, reelback_wire::DecodeError> {
+    use reelback_wire::DecodeError;
+    let (id, body) = bytes
+        .split_first_chunk()
+        .ok_or(DecodeError::UnexpectedEof)?;
+    if lane != M::LANE || u16::from_le_bytes(*id) != M::ID {
+        return Err(DecodeError::SchemaMismatch);
+    }
+    M::decode(body)
 }

@@ -777,15 +777,15 @@ fn check_room_warm_empty_poll_and_tick_alloc_budget() {
     let mut noop = NoopTelemetrySink;
 
     let t0 = Timestamp::from_millis(10);
-    server.poll(t0, PollBudget::default(), &mut s_evs);
-    client.poll(t0, PollBudget::default(), &mut c_evs);
+    let _ = server.poll(t0, PollBudget::default(), &mut s_evs);
+    let _ = client.poll(t0, PollBudget::default(), &mut c_evs);
     client.signal_in_game().unwrap();
-    server.poll(
+    let _ = server.poll(
         Timestamp::from_millis(16),
         PollBudget::default(),
         &mut s_evs,
     );
-    client.poll(
+    let _ = client.poll(
         Timestamp::from_millis(16),
         PollBudget::default(),
         &mut c_evs,
@@ -799,7 +799,7 @@ fn check_room_warm_empty_poll_and_tick_alloc_budget() {
     // Warm spawn + ACK + clean baseline.
     for tick in 1..=4u64 {
         let now = Timestamp::from_millis(16 + tick * 16);
-        server.poll(now, PollBudget::default(), &mut s_evs);
+        let _ = server.poll(now, PollBudget::default(), &mut s_evs);
         server
             .broadcast_tick(
                 CompletedTick(tick),
@@ -818,9 +818,9 @@ fn check_room_warm_empty_poll_and_tick_alloc_budget() {
             )
             .unwrap();
         c_evs.clear();
-        client.poll(now, PollBudget::default(), &mut c_evs);
+        let _ = client.poll(now, PollBudget::default(), &mut c_evs);
     }
-    server.poll(
+    let _ = server.poll(
         Timestamp::from_millis(100),
         PollBudget::default(),
         &mut s_evs,
@@ -832,7 +832,7 @@ fn check_room_warm_empty_poll_and_tick_alloc_budget() {
             let now = Timestamp::from_millis(100 + tick * 16);
             s_evs.clear();
             c_evs.clear();
-            server.poll(now, PollBudget::default(), &mut s_evs);
+            let _ = server.poll(now, PollBudget::default(), &mut s_evs);
             let sent = server
                 .broadcast_tick(
                     CompletedTick(tick),
@@ -851,7 +851,7 @@ fn check_room_warm_empty_poll_and_tick_alloc_budget() {
                 )
                 .unwrap();
             assert_eq!(sent, 0);
-            client.poll(now, PollBudget::default(), &mut c_evs);
+            let _ = client.poll(now, PollBudget::default(), &mut c_evs);
         }
     });
     assert_eq!(
@@ -864,6 +864,7 @@ fn check_room_warm_empty_poll_and_tick_alloc_budget() {
 /// under both `cargo nextest` and single-process `cargo test --test alloc_budget`.
 #[test]
 fn all_hot_paths_are_zero_allocation() {
+    check_borrowed_history_and_replay();
     check_wire_bitcodec_schema_and_fast_ack_zero_alloc();
     check_shadow_table_warm_upsert_zero_alloc();
     check_iris_fanout_warm_zero_alloc();
@@ -871,4 +872,51 @@ fn all_hot_paths_are_zero_allocation() {
     check_baryx3d_warm_cow_and_sleeping_reconcile_zero_alloc();
     check_rollback_session_warm_advance_and_reconcile_alloc_budget();
     check_room_warm_empty_poll_and_tick_alloc_budget();
+}
+
+fn check_borrowed_history_and_replay() {
+    use reelback::core::{
+        InputBundleLimits, PeerInputAckState, ReplayPlayer, ReplayRecorder, TransportDriver,
+        pack_adaptive_input_bundle_into,
+    };
+    let mut recorder = ReplayRecorder::new(42, 60, [1; 32], 8192);
+    recorder.record_keyframe(0, [2; 4096]).unwrap();
+    recorder.record_input(1, 0, [3; 128]).unwrap();
+    let (bytes, count, _) = measure_allocs(|| recorder.into_bytes().unwrap());
+    assert_eq!(count, 0);
+    let boxed = bytes.into_boxed_slice();
+    let data = boxed.as_ptr_range();
+    let player = ReplayPlayer::from_boxed_bytes(boxed, 8192).unwrap();
+    let (_, count, _) = measure_allocs(|| {
+        let (_, _, key) = player.seek_keyframe_at_or_before(1).unwrap();
+        assert!(data.contains(&key.as_ptr()));
+        assert_eq!(player.records_ref_in_tick_range(0, 1).count(), 2);
+        assert_eq!(player.record_ref(1).unwrap().tick(), 1);
+    });
+    assert_eq!(count, 0);
+    let driver = InMemoryServerDriver::new(Default::default(), SequentialAuthHook::default());
+    let client = driver.connect_local_client(vec![]);
+    let caps = driver.capabilities(client.session_id()).unwrap();
+    // A non-Clone input makes accidental per-peer cloning a compile-time error.
+    struct Input(u32);
+    let history: BTreeMap<_, _> = (0..16).map(|i| (BeforeFrame(i), Input(i as u32))).collect();
+    let mut scratch = Vec::with_capacity(4);
+    let (_, count, _) = measure_allocs(|| {
+        pack_adaptive_input_bundle_into(
+            &history,
+            BeforeFrame::ZERO,
+            &PeerInputAckState::default(),
+            &caps,
+            InputBundleLimits {
+                desired_redundancy: 4,
+                max_payload_bytes: 1200,
+                per_frame_bytes: 14,
+                header_bytes: 3,
+            },
+            &mut scratch,
+        );
+        assert_eq!(scratch.len(), 4);
+        assert_eq!(scratch.last().unwrap().1.0, 15);
+    });
+    assert_eq!(count, 0);
 }

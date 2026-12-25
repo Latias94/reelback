@@ -16,7 +16,7 @@ use crate::timeline::{BeforeFrame, CompletedTick};
 
 pub use input_queue::{
     InputBundleLimits, InputPredictor, InputQueue, PeerInputAckState, RepeatLastInputPredictor,
-    pack_adaptive_input_bundle,
+    pack_adaptive_input_bundle, pack_adaptive_input_bundle_into,
 };
 pub use prefix_log::{ChecksumBasis, ConfirmedEffectQueue, SettledPrefixEntry, SettledPrefixLog};
 pub use ring::SnapshotRing;
@@ -105,6 +105,8 @@ pub enum RollbackAbortReason<E> {
     FrameOverflow,
     /// Supplied `CheckpointDelayPolicy::BridgeInputs` had missing delay frames, conflicts, or out-of-window entries.
     InvalidBridgeInputs,
+    /// Patch would rewrite committed history or skip pending corrections.
+    InvalidAuthoritativeCut,
     /// Attempted to install an older checkpoint on the same [`ChecksumBasis`] epoch behind `committed + 1`.
     StaleCheckpointRewind {
         /// Currently committed irreversible tick.
@@ -134,6 +136,8 @@ pub enum RescueFailure<E> {
 /// secondary [`RescueFailure`] when rescue itself failed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RollbackAbort<E> {
+    /// Committed reconciliation preceding a failed forward step. Disposition describes that step.
+    pub reconciled_before_abort: Option<ReconcileOutcome>,
     /// Underlying failure cause.
     pub reason: RollbackAbortReason<E>,
     /// Verified consistency disposition of the host world.
@@ -144,9 +148,10 @@ pub struct RollbackAbort<E> {
 
 impl<E> RollbackAbort<E> {
     #[inline]
-    const fn clean(reason: RollbackAbortReason<E>) -> Self {
+    pub(crate) const fn clean(reason: RollbackAbortReason<E>) -> Self {
         Self {
             reason,
+            reconciled_before_abort: None,
             disposition: AbortDisposition::CleanPreMutation,
             rescue_failure: None,
         }
@@ -156,6 +161,7 @@ impl<E> RollbackAbort<E> {
     const fn rescued(reason: RollbackAbortReason<E>) -> Self {
         Self {
             reason,
+            reconciled_before_abort: None,
             disposition: AbortDisposition::RescuedToPrePlan,
             rescue_failure: None,
         }
@@ -169,6 +175,7 @@ impl<E> RollbackAbort<E> {
     ) -> Self {
         Self {
             reason,
+            reconciled_before_abort: None,
             disposition: AbortDisposition::WorldMutated { live_tick },
             rescue_failure,
         }
@@ -434,4 +441,93 @@ pub fn first_divergent_stage(
         }
     }
     None
+}
+
+/// Host initialization failure.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SessionError<E = ()> {
+    /// Terminal lifecycle state.
+    InvalidStatus(SessionStatus),
+    /// Capture or tick failure.
+    Backend(E),
+}
+impl<E: fmt::Debug> fmt::Display for SessionError<E> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "session initialization failed ({self:?})")
+    }
+}
+impl<E: fmt::Debug> core::error::Error for SessionError<E> {}
+impl core::error::Error for SessionConfigError {}
+/// Reason a remote confirmation was refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RemoteInputError {
+    /// Session cannot accept input.
+    InvalidStatus(SessionStatus),
+    /// No queue for this player.
+    InvalidPlayer,
+    /// Frame is irreversible.
+    Committed,
+    /// Frame falls outside retained history or lookahead.
+    OutOfWindow,
+    /// A conflicting value was already confirmed.
+    ConflictingDuplicate,
+}
+/// Digest policy for explicit Mode B confirmation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuthoritativeDigest {
+    /// Host world is unchanged.
+    Unchanged,
+    /// Digest of the corrected world at this tick.
+    Corrected([u8; 32]),
+}
+/// Transactional host correction applied at the boundary immediately after a completed step.
+pub trait AuthoritativePatch<B: RollbackBackend> {
+    /// Mutate only the rescued backend and preserve its tick.
+    fn apply_after_step(&mut self, tick: CompletedTick, backend: &mut B) -> Result<(), B::Error>;
+}
+impl<B: RollbackBackend, F: FnMut(CompletedTick, &mut B) -> Result<(), B::Error>>
+    AuthoritativePatch<B> for F
+{
+    fn apply_after_step(&mut self, tick: CompletedTick, backend: &mut B) -> Result<(), B::Error> {
+        self(tick, backend)
+    }
+}
+/// Simulation phase observed by effectful hosts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SimulationPass {
+    /// New frame.
+    Live,
+    /// Recomputing historical frames.
+    Replay,
+}
+/// Transactional effect writer for a single step.
+pub struct StepContext<'a, E> {
+    /// Current simulation pass.
+    pub pass: SimulationPass,
+    /// Current pre-step frame.
+    pub frame: BeforeFrame,
+    effects: &'a mut ConfirmedEffectQueue<E>,
+}
+impl<E> StepContext<'_, E> {
+    /// Stages an effect until the plan succeeds.
+    pub fn emit(&mut self, source: EntityKey, ordinal: u16, effect: E) {
+        self.effects.stage_replay(
+            crate::EffectId {
+                frame: self.frame,
+                source,
+                ordinal,
+            },
+            effect,
+        );
+    }
+}
+/// Opt-in transactional effect emission for live and replay steps.
+pub trait EffectfulBackend<E>: RollbackBackend {
+    /// Advances one step, staging effects through the context.
+    fn step_with_context(
+        &mut self,
+        frame: BeforeFrame,
+        inputs: &[Self::Input],
+        context: &mut StepContext<'_, E>,
+    ) -> Result<(), Self::Error>;
 }

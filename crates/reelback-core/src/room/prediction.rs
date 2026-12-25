@@ -40,6 +40,24 @@ pub struct PredictedCorrectionResult {
     pub visual_offset_m: [f32; 3],
 }
 
+/// Pure correction decision, safe to discard on a failed host transaction.
+#[must_use]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CorrectionPlan {
+    /// Selected simulation action.
+    pub zone: ReconcileZone,
+    delta: [f32; 3],
+}
+/// Result of committing a classified correction.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum CorrectionOutcome {
+    /// First commit for this tick.
+    Applied(PredictedCorrectionResult),
+    /// Tick already applied.
+    Duplicate,
+    /// Tick precedes the last commit.
+    Stale,
+}
 /// Per-entity reconciliation policy and presentation state. The host owns simulation writes.
 #[derive(Debug, Clone)]
 pub struct PredictedEntityController {
@@ -79,7 +97,23 @@ impl PredictedEntityController {
         predicted: &PredictedPose,
         authoritative: &PredictedPose,
     ) -> PredictedCorrectionResult {
-        self.last_authoritative_tick = Some(auth_tick);
+        let plan = self.classify(predicted, authoritative, false);
+        match self.commit_correction(auth_tick, plan) {
+            CorrectionOutcome::Applied(r) => r,
+            _ => PredictedCorrectionResult {
+                zone: ReconcileZone::SkipNoOp,
+                should_hard_rollback: false,
+                visual_offset_m: self.visual_offset_m(),
+            },
+        }
+    }
+    /// Evaluates a correction without changing the presentation state.
+    pub fn classify(
+        &self,
+        predicted: &PredictedPose,
+        authoritative: &PredictedPose,
+        is_sleeping: bool,
+    ) -> CorrectionPlan {
         let delta = difference(predicted.position_m, authoritative.position_m);
         let velocity = difference(
             predicted.linear_velocity_mps.map(f64::from),
@@ -87,24 +121,45 @@ impl PredictedEntityController {
         );
         let zone = classify_reconcile_zone(
             true,
-            false,
+            is_sleeping,
             length(delta) as f32,
             rotation_distance(predicted.rotation_xyzw, authoritative.rotation_xyzw),
             length(velocity) as f32,
             &self.thresholds,
         );
+        CorrectionPlan {
+            zone,
+            delta: delta.map(|x| x as f32),
+        }
+    }
+    /// Advances presentation state at most once per monotonically increasing tick.
+    pub fn commit_correction(
+        &mut self,
+        tick: CompletedTick,
+        plan: CorrectionPlan,
+    ) -> CorrectionOutcome {
+        if let Some(last) = self.last_authoritative_tick
+            && tick <= last
+        {
+            return if tick == last {
+                CorrectionOutcome::Duplicate
+            } else {
+                CorrectionOutcome::Stale
+            };
+        }
+        self.last_authoritative_tick = Some(tick);
+        let CorrectionPlan { zone, delta } = plan;
         if matches!(
             zone,
             ReconcileZone::SoftReconcile | ReconcileZone::HardRollback
         ) {
-            self.smoother
-                .on_simulation_correction(delta.map(|x| x as f32));
+            self.smoother.on_simulation_correction(delta);
         }
-        PredictedCorrectionResult {
+        CorrectionOutcome::Applied(PredictedCorrectionResult {
             zone,
             should_hard_rollback: zone == ReconcileZone::HardRollback,
             visual_offset_m: self.visual_offset_m(),
-        }
+        })
     }
 
     /// Returns the tick of the most recently evaluated authoritative pose.

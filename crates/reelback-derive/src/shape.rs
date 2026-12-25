@@ -99,9 +99,12 @@ impl ParsedField<'_> {
         let ident = &self.ident;
         let name = &self.wire_name;
         let residual = self.residual_bits;
+        let ty = self.value_type;
+        let tag = matches!(self.kind, ParsedFieldKind::EnumU32 { max: None })
+            .then(|| quote!(.with_semantic_tag(<#ty as #wire::ReplicatedEnum>::VARIANT_SIGNATURE)));
         let desc = |name: &str| {
             quote! {
-                #wire::FieldDesc::new(#name, #kind).with_view(#view).with_residual_bits(#residual)
+                #wire::FieldDesc::new(#name, #kind).with_view(#view).with_residual_bits(#residual) #tag
             }
         };
         let start = *cursor;

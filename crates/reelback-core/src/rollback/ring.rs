@@ -69,17 +69,12 @@ impl<S> SnapshotRing<S> {
     where
         B: RollbackBackend<Snapshot = S>,
     {
-        let idx = self.slot_index(frame);
-        let Some(slot) = self.slots.get_mut(idx) else {
-            return Ok(0);
-        };
-        slot.frame = None;
-        backend.capture(&mut slot.snapshot)?;
-        let gen_val = self.next_generation;
-        self.next_generation = self.next_generation.wrapping_add(1).max(1);
-        slot.frame = Some(frame);
-        slot.generation = gen_val;
-        Ok(gen_val)
+        let mut staged = None;
+        if let Err(e) = backend.capture(&mut staged) {
+            backend.recycle_slot(&mut staged);
+            return Err(e);
+        }
+        Ok(self.install_committed(backend, frame, staged))
     }
 
     /// Returns a reference to the snapshot stored at `frame`, if still retained.

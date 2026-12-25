@@ -142,9 +142,8 @@ impl ScopedEntities {
     }
 
     fn alloc_slot(&mut self) -> Option<SessionEntitySlot> {
-        // Exhaust fresh slot indices `0..=MAX_SLOT` BEFORE recycling `free_slots` FIFO so 4-bit
-        // generations take 16,384 × 16 = 262,144 spawns (~72 min at 60/s) instead of 16 spawns
-        // (~266 ms) to wrap under short-lived projectile churn.
+        // Distribute churn across fresh indices first. After 16 generations an index
+        // is permanently retired until the session ends and the scope is cleared.
         if self.next_slot_index <= SessionEntitySlot::MAX_SLOT {
             let slot_idx = self.next_slot_index;
             self.next_slot_index = self.next_slot_index.saturating_add(1);
@@ -158,7 +157,10 @@ impl ScopedEntities {
 
     fn release_slot(&mut self, entity: EntityKey) {
         if let Some(slot) = self.entity_slots.remove(&entity) {
-            let next_gen = slot.generation().wrapping_add(1) & SessionEntitySlot::MAX_GEN;
+            if slot.generation() == SessionEntitySlot::MAX_GEN {
+                return;
+            }
+            let next_gen = slot.generation() + 1;
             self.free_slots.push_back((slot.slot(), next_gen));
         }
     }
@@ -1279,6 +1281,10 @@ impl StateBatchDecodeScratch {
 /// Whole-batch atomic: [`Self::on_record`] is ONLY invoked after every record in the datagram
 /// passes framing, wire-gate, trailing-data, and `BudgetTracker` checks.
 pub trait StateBatchSink {
+    /// Fields materialized in a successfully loaded baseline. Legacy sinks supply full baselines.
+    fn materialized_fields(&self, _entity: EntityKey, _component: ComponentId, _rev: u64) -> u64 {
+        u64::MAX
+    }
     /// Copies the cached client baseline words for `(entity, component)` at `base_rev` into
     /// `out_words`, returning `true` if present or `false` if missing/evicted locally.
     fn load_baseline(
@@ -1433,9 +1439,10 @@ pub fn decode_state_batch_datagram(
             None
         };
         let mut reader = BitReader::new(payload);
-        let enc = decode_component(
+        let enc = reelback_wire::decode_component_materialized(
             schema,
             base_slice,
+            sink.materialized_fields(entity, comp_id, base_rev),
             view,
             &mut reader,
             budget,
@@ -1444,9 +1451,14 @@ pub fn decode_state_batch_datagram(
         reader.finish()?;
 
         let word_start = scratch.staged_words.len();
-        scratch
-            .staged_words
-            .extend_from_slice(&scratch.decoded_words);
+        let word_len = if enc.is_some() {
+            scratch
+                .staged_words
+                .extend_from_slice(&scratch.decoded_words);
+            word_len
+        } else {
+            0
+        };
         scratch.staged_records.push(StagedRecord {
             rec_idx,
             entity,
@@ -1454,7 +1466,10 @@ pub fn decode_state_batch_datagram(
             component: comp_id,
             record_rev,
             view,
-            action: DecodedRecordAction::Applied(enc),
+            action: enc.map_or(
+                DecodedRecordAction::MissingBaseline,
+                DecodedRecordAction::Applied,
+            ),
             word_start,
             word_len,
         });
@@ -1669,9 +1684,10 @@ pub fn decode_compact_state_batch_datagram(
             None
         };
         let mut reader = BitReader::new(payload);
-        let enc = decode_component(
+        let enc = reelback_wire::decode_component_materialized(
             schema,
             base_slice,
+            sink.materialized_fields(entity, comp_id, base_rev),
             view,
             &mut reader,
             budget,
@@ -1680,9 +1696,14 @@ pub fn decode_compact_state_batch_datagram(
         reader.finish()?;
 
         let word_start = scratch.staged_words.len();
-        scratch
-            .staged_words
-            .extend_from_slice(&scratch.decoded_words);
+        let word_len = if enc.is_some() {
+            scratch
+                .staged_words
+                .extend_from_slice(&scratch.decoded_words);
+            word_len
+        } else {
+            0
+        };
         scratch.staged_records.push(StagedRecord {
             rec_idx,
             entity,
@@ -1690,7 +1711,10 @@ pub fn decode_compact_state_batch_datagram(
             component: comp_id,
             record_rev,
             view,
-            action: DecodedRecordAction::Applied(enc),
+            action: enc.map_or(
+                DecodedRecordAction::MissingBaseline,
+                DecodedRecordAction::Applied,
+            ),
             word_start,
             word_len,
         });

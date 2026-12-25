@@ -63,7 +63,7 @@ pub fn run_mode_c_seed(seed: u64, ticks: u64, profile: LinkProfile, trigger_fail
     let mut now = Timestamp::from_micros(100_000);
     let mut evs = Vec::new();
     // Initial handshake drain.
-    relay.tick(&mut srv_drv, now, BeforeFrame(0), PollBudget::default());
+    let _ = relay.tick(&mut srv_drv, now, BeforeFrame(0), PollBudget::default());
     for (_, drv, _, _, _) in &mut peers {
         evs.clear();
         let _ = drv.poll(now, &mut evs, PollBudget::default());
@@ -108,7 +108,7 @@ pub fn run_mode_c_seed(seed: u64, ticks: u64, profile: LinkProfile, trigger_fail
         }
         srv_drv.flush(now);
         now = now.saturating_add_micros(25_000);
-        relay.tick(&mut srv_drv, now, BeforeFrame(t), PollBudget::default());
+        let _ = relay.tick(&mut srv_drv, now, BeforeFrame(t), PollBudget::default());
         srv_drv.flush(now);
 
         for rej in relay.drain_rejects() {
@@ -303,7 +303,7 @@ pub fn run_mode_c_seed(seed: u64, ticks: u64, profile: LinkProfile, trigger_fail
         }
         srv_drv.flush(now);
         now = now.saturating_add_micros(25_000);
-        relay.tick(
+        let _ = relay.tick(
             &mut srv_drv,
             now,
             BeforeFrame(ticks + extra),

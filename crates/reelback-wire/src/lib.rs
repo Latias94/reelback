@@ -94,9 +94,9 @@ pub use quant::{
 pub use schema::{
     ComponentId, ComponentSchema, FieldBitStats, FieldDesc, FieldKind, ReplicateShadow,
     SchemaFingerprint, StateEncoding, TypedComponent, ViewMask, decode_component,
-    diff_component_words, encode_component_delta, encode_component_delta_prevalidated,
-    encode_component_delta_prevalidated_profiled, encode_component_delta_profiled,
-    encode_component_full, encode_component_full_prevalidated,
+    decode_component_materialized, diff_component_words, encode_component_delta,
+    encode_component_delta_prevalidated, encode_component_delta_prevalidated_profiled,
+    encode_component_delta_profiled, encode_component_full, encode_component_full_prevalidated,
     encode_component_full_prevalidated_profiled, encode_component_full_profiled,
     mask_unused_high_bits, measure_component_delta, measure_component_full,
     validate_component_delta_without_baseline, validate_component_words,
@@ -105,3 +105,15 @@ pub use schema::{
 
 #[cfg(feature = "alloc")]
 pub use schema::SchemaTable;
+
+/// Dense wire ordinals with a signature over ordered protocol variant names.
+pub trait ReplicatedEnum: Copy {
+    /// Ordered names by wire ordinal.
+    const VARIANT_NAMES: &'static [&'static str];
+    /// Stable hash of ordered names.
+    const VARIANT_SIGNATURE: u64;
+    /// Returns the dense ordinal.
+    fn to_wire(self) -> u32;
+    /// Validates and decodes a dense ordinal.
+    fn from_wire(raw: u32) -> Result<Self, DecodeError>;
+}

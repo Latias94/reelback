@@ -62,8 +62,8 @@ fn host_ergonomics_typed_replicate_app_messages_peer_control_and_clock_dilation(
 
     let (mut s_evs, mut c_evs, mut noop) = (Vec::new(), Vec::new(), NoopTelemetrySink);
     let t0 = Timestamp::from_millis(16);
-    server.poll(t0, PollBudget::default(), &mut s_evs);
-    client.poll(t0, PollBudget::default(), &mut c_evs);
+    let _ = server.poll(t0, PollBudget::default(), &mut s_evs);
+    let _ = client.poll(t0, PollBudget::default(), &mut c_evs);
 
     // Loading peer MUST NOT send or receive app messages before server confirms InGame (`TD-09`).
     let sid = SessionId::new(1, 1);
@@ -82,9 +82,9 @@ fn host_ergonomics_typed_replicate_app_messages_peer_control_and_clock_dilation(
         client.send_app_message(Lane::ReliableOrdered, b"entering-race"),
         Err(SendError::NotConnected)
     );
-    server.poll(t0, PollBudget::default(), &mut s_evs);
+    let _ = server.poll(t0, PollBudget::default(), &mut s_evs);
     c_evs.clear();
-    client.poll(t0, PollBudget::default(), &mut c_evs);
+    let _ = client.poll(t0, PollBudget::default(), &mut c_evs);
     assert_eq!(client.stage(), PeerStage::InGame);
     assert!(c_evs.contains(&ClientRoomEvent::InGameConfirmed));
     let peers: Vec<(SessionId, PeerId)> = server.in_game_peers().collect();
@@ -106,7 +106,7 @@ fn host_ergonomics_typed_replicate_app_messages_peer_control_and_clock_dilation(
         .unwrap();
 
     c_evs.clear();
-    client.poll(
+    let _ = client.poll(
         Timestamp::from_millis(32),
         PollBudget::default(),
         &mut c_evs,
@@ -121,7 +121,7 @@ fn host_ergonomics_typed_replicate_app_messages_peer_control_and_clock_dilation(
     )));
 
     s_evs.clear();
-    server.poll(
+    let _ = server.poll(
         Timestamp::from_millis(32),
         PollBudget::default(),
         &mut s_evs,
@@ -146,7 +146,7 @@ fn host_ergonomics_typed_replicate_app_messages_peer_control_and_clock_dilation(
     let mut last_rev = None;
     for tick in 10..=13u64 {
         let now = Timestamp::from_millis(tick * 16);
-        server.poll(now, PollBudget::default(), &mut s_evs);
+        let _ = server.poll(now, PollBudget::default(), &mut s_evs);
         server
             .broadcast_tick(
                 CompletedTick(tick),
@@ -165,7 +165,7 @@ fn host_ergonomics_typed_replicate_app_messages_peer_control_and_clock_dilation(
             )
             .unwrap();
         c_evs.clear();
-        client.poll(now, PollBudget::default(), &mut c_evs);
+        let _ = client.poll(now, PollBudget::default(), &mut c_evs);
         for ev in &c_evs {
             if let ClientRoomEvent::ComponentUpdated { rev, .. } = ev {
                 last_rev = Some(*rev);
@@ -173,7 +173,20 @@ fn host_ergonomics_typed_replicate_app_messages_peer_control_and_clock_dilation(
         }
     }
     let rev = last_rev.expect("component update must materialize");
+    assert_eq!(
+        client.decode_latest_replicated(e, actor_comp),
+        Err(DecodeError::SchemaMismatch)
+    );
+    assert_eq!(
+        client.decode_replicated_at_rev(e, actor_comp, rev),
+        Err(DecodeError::SchemaMismatch)
+    );
     let mut spectator_view = ToyActor { hp: 0, ammo: 99 };
+    assert!(
+        client
+            .apply_replicated_at_rev(e, actor_comp, rev, ViewMask::OWNER, &mut spectator_view)
+            .is_err()
+    );
     assert!(
         client
             .apply_replicated_at_rev(e, actor_comp, rev, ViewMask::PUBLIC, &mut spectator_view)
@@ -181,19 +194,87 @@ fn host_ergonomics_typed_replicate_app_messages_peer_control_and_clock_dilation(
     );
     assert_eq!(spectator_view, ToyActor { hp: 750, ammo: 99 });
 
+    // Queue both updates and a despawn before the host gets its next poll.
+    for (tick, view) in [
+        (14, ViewMask::ALL),
+        (15, ViewMask::PUBLIC),
+        (16, ViewMask::NONE),
+    ] {
+        server
+            .upsert_replicated(
+                e,
+                actor_comp,
+                CompletedTick(tick),
+                &ToyActor {
+                    hp: tick as u32,
+                    ammo: 88,
+                },
+                false,
+            )
+            .unwrap();
+        server
+            .broadcast_tick(
+                CompletedTick(tick),
+                Timestamp::from_millis(16 * tick),
+                |_, _, vis, cands| {
+                    if view != ViewMask::NONE {
+                        vis.push((e, view));
+                        cands.push(PriorityCandidate {
+                            entity: e,
+                            component: actor_comp.id(),
+                            view,
+                            base_relevance: 2000,
+                            spawn_gen: 0,
+                        });
+                    }
+                },
+                &mut noop,
+            )
+            .unwrap();
+    }
+    let mut seen = Vec::new();
+    let _ = client.poll_with(
+        Timestamp::from_millis(280),
+        PollBudget::default(),
+        |event| {
+            if let reelback_core::ClientEventRef::ComponentUpdated(update) = event {
+                seen.push(update.tick.0);
+                let mut actor = ToyActor { hp: 0, ammo: 99 };
+                update.apply(actor_comp, &mut actor).unwrap();
+                assert_eq!(actor.hp, update.tick.0 as u32);
+                if update.view == ViewMask::PUBLIC {
+                    assert_eq!(actor.ammo, 99);
+                    assert!(update.decode(actor_comp).is_err());
+                    assert_eq!(update.words[1], 0);
+                } else {
+                    assert_eq!(update.decode(actor_comp).unwrap().ammo, 88);
+                }
+            }
+        },
+    );
+    assert_eq!(seen, [14, 15]);
+    assert!(!client.is_entity_spawned(e));
     // Clock ping -> recommended_render_tick / recommended_input_lead_ticks / update_clock_dilation.
     client.send_clock_ping(Timestamp::from_millis(300)).unwrap();
-    server.poll(
+    let _ = server.poll(
         Timestamp::from_millis(350),
         PollBudget::default(),
         &mut s_evs,
     );
-    client.poll(
+    let _ = client.poll(
         Timestamp::from_millis(400),
         PollBudget::default(),
         &mut c_evs,
     );
     assert!(client.recommended_render_tick().is_some());
+    assert!(
+        client
+            .advance_render_time(
+                Timestamp::from_millis(401),
+                std::num::NonZeroU64::new(16_667).unwrap()
+            )
+            .is_some()
+    );
     assert!(client.recommended_input_lead_ticks(16_667) >= 2);
     // Repeatedly behind target -> dilation speeds up (> 1000 permille) after streak!
     let mut speed = 1000;
@@ -242,9 +323,9 @@ fn td02_auth_peer_id_preserved_and_duplicate_rejected() {
     );
     let (mut se, mut ce, mut dup_e) = (Vec::new(), Vec::new(), Vec::new());
     let t0 = Timestamp::from_millis(10);
-    server.poll(t0, PollBudget::default(), &mut se);
-    c1.poll(t0, PollBudget::default(), &mut ce);
-    c_dup.poll(t0, PollBudget::default(), &mut dup_e);
+    let _ = server.poll(t0, PollBudget::default(), &mut se);
+    let _ = c1.poll(t0, PollBudget::default(), &mut ce);
+    let _ = c_dup.poll(t0, PollBudget::default(), &mut dup_e);
 
     assert_eq!(server.peer_count(), 1);
     assert!(se.iter().any(|e| matches!(
@@ -355,15 +436,15 @@ fn td07_in_memory_server_skips_oversized_front_without_starving_sibling() {
     let mut big_cli = conn_fair.connect_local_client(Vec::new());
     let mut small_cli = conn_fair.connect_local_client(Vec::new());
     let mut evs = Vec::new();
-    mem_fair.poll(t0, &mut evs, PollBudget::default());
+    let _ = mem_fair.poll(t0, &mut evs, PollBudget::default());
     let mut c_ev = Vec::new();
-    big_cli.poll(t0, &mut c_ev, PollBudget::default());
+    let _ = big_cli.poll(t0, &mut c_ev, PollBudget::default());
     let big_sid = match c_ev.first() {
         Some(TransportEvent::Connected { session, .. }) => *session,
         _ => panic!("big client must connect"),
     };
     c_ev.clear();
-    small_cli.poll(t0, &mut c_ev, PollBudget::default());
+    let _ = small_cli.poll(t0, &mut c_ev, PollBudget::default());
     let small_sid = match c_ev.first() {
         Some(TransportEvent::Connected { session, .. }) => *session,
         _ => panic!("small client must connect"),
@@ -410,13 +491,13 @@ fn td06_and_td09_tombstone_retention_and_baseline_resync_wakeup() {
     );
     let (mut se, mut ce) = (Vec::new(), Vec::new());
     let t0 = Timestamp::from_millis(10);
-    server.poll(t0, PollBudget::default(), &mut se);
-    c1.poll(t0, PollBudget::default(), &mut ce);
+    let _ = server.poll(t0, PollBudget::default(), &mut se);
+    let _ = c1.poll(t0, PollBudget::default(), &mut ce);
     c1.signal_in_game().unwrap();
     se.clear();
-    server.poll(Timestamp::from_millis(20), PollBudget::default(), &mut se);
+    let _ = server.poll(Timestamp::from_millis(20), PollBudget::default(), &mut se);
     ce.clear();
-    c1.poll(Timestamp::from_millis(20), PollBudget::default(), &mut ce);
+    let _ = c1.poll(Timestamp::from_millis(20), PollBudget::default(), &mut ce);
     assert_eq!(c1.stage(), PeerStage::InGame);
 
     assert!(c1.request_baseline_resync(entity(99, 0), comp_id));
@@ -454,7 +535,7 @@ fn td06_and_td09_tombstone_retention_and_baseline_resync_wakeup() {
         )
         .unwrap();
     ce.clear();
-    c1.poll(Timestamp::from_millis(60), PollBudget::default(), &mut ce);
+    let _ = c1.poll(Timestamp::from_millis(60), PollBudget::default(), &mut ce);
     assert!(
         !c1.is_entity_spawned(hot),
         "active tombstone must still block stale host AOI after repeated despawn/upsert cycles"
@@ -481,8 +562,8 @@ fn td09_client_scope_ack_overflow_fails_closed() {
     );
     let (mut se, mut ce) = (Vec::new(), Vec::new());
     let t0 = Timestamp::from_millis(10);
-    srv_tight.poll(t0, PollBudget::default(), &mut se);
-    cli_tight.poll(t0, PollBudget::default(), &mut ce);
+    let _ = srv_tight.poll(t0, PollBudget::default(), &mut se);
+    let _ = cli_tight.poll(t0, PollBudget::default(), &mut ce);
     let srv_sid = match se.first() {
         Some(ServerRoomEvent::PeerConnected { session, .. }) => *session,
         _ => panic!("tight peer must connect"),
@@ -510,7 +591,7 @@ fn td09_client_scope_ack_overflow_fails_closed() {
                 .unwrap();
         }
         ce.clear();
-        cli_tight.poll(
+        let _ = cli_tight.poll(
             Timestamp::from_millis(100 + batch),
             PollBudget::default(),
             &mut ce,
@@ -531,4 +612,55 @@ fn td09_client_scope_ack_overflow_fails_closed() {
         disconnected_fault,
         "ClientRoom must fail closed with TransportFault(0x5341) when pending_scope_acks overflows"
     );
+}
+
+#[test]
+fn pruned_holes_remain_late_and_reordered_submissions_reserve_a_bundle_slot() {
+    use reelback_core::{InputIngestOutcome, PeerInputBuffer, WIRE_TAG_CLIENT_INPUT_BUNDLE};
+    let mut inputs = PeerInputBuffer::new(Default::default());
+    for tick in [1, 3, 6] {
+        assert_eq!(
+            inputs.ingest(CompletedTick(tick), &[], CompletedTick(0), false),
+            InputIngestOutcome::Accepted
+        );
+    }
+    inputs.prune_before(CompletedTick(5));
+    assert_eq!(inputs.received_contiguous(), Some(CompletedTick(1)));
+    assert_eq!(inputs.contiguous_through(), Some(CompletedTick(4)));
+    assert_eq!(inputs.last_consumed_tick(), None);
+    assert_eq!(
+        inputs.ingest(CompletedTick(2), &[], CompletedTick(5), true),
+        InputIngestOutcome::Late
+    );
+    assert_eq!(
+        inputs.ingest(CompletedTick(3), &[], CompletedTick(5), false),
+        InputIngestOutcome::Duplicate
+    );
+    assert_eq!(inputs.build_ack_summary().1, 2);
+    inputs.prune_before(CompletedTick(100));
+    assert_eq!(
+        inputs.ingest(CompletedTick(3), &[], CompletedTick(101), false),
+        InputIngestOutcome::Late
+    );
+    let (mut server, mut client) = super::host_ergonomics_m5::rooms(SchemaTable::new(), 1200);
+    let _ = client.poll(Timestamp::ZERO, PollBudget::default(), &mut vec![]);
+    for t in [8, 6, 9, 7, 5, 6] {
+        client.send_input(CompletedTick(t), &[t as u8]).unwrap();
+    }
+    client.send_input(CompletedTick(5), &[42]).unwrap();
+    let mut events = Vec::new();
+    let _ = server
+        .mux_mut()
+        .poll(Timestamp::ZERO, &mut events, PollBudget::default());
+    let Some(TransportEvent::Message(m)) = events.last() else {
+        panic!()
+    };
+    assert_eq!(&m.payload[..2], &[WIRE_TAG_CLIENT_INPUT_BUNDLE, 4]);
+    let ticks = m.payload[2..]
+        .as_chunks::<11>()
+        .0
+        .iter()
+        .map(|f| (u64::from_le_bytes(f[..8].try_into().unwrap()), f[10]))
+        .collect::<Vec<_>>();
+    assert_eq!(ticks, [(9, 9), (8, 8), (7, 7), (5, 42)]);
 }

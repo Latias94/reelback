@@ -6,7 +6,7 @@ use reelback_core::{
 
 type Client = ClientRoom<InMemoryClientDriver>;
 
-fn rooms(schemas: SchemaTable, mtu: usize) -> (ServerRoom, Client) {
+pub(super) fn rooms(schemas: SchemaTable, mtu: usize) -> (ServerRoom, Client) {
     let driver =
         InMemoryServerDriver::new(InMemoryConfig::default(), SequentialAuthHook::default());
     let mut client = ClientRoom::new(
@@ -22,10 +22,10 @@ fn rooms(schemas: SchemaTable, mtu: usize) -> (ServerRoom, Client) {
         },
     );
     server.add_driver(Box::new(driver));
-    server.poll(Timestamp::ZERO, PollBudget::default(), &mut Vec::new());
-    client.poll(Timestamp::ZERO, PollBudget::default(), &mut Vec::new());
+    let _ = server.poll(Timestamp::ZERO, PollBudget::default(), &mut Vec::new());
+    let _ = client.poll(Timestamp::ZERO, PollBudget::default(), &mut Vec::new());
     client.signal_in_game().unwrap();
-    server.poll(Timestamp::ZERO, PollBudget::default(), &mut Vec::new());
+    let _ = server.poll(Timestamp::ZERO, PollBudget::default(), &mut Vec::new());
     (server, client)
 }
 
@@ -49,8 +49,8 @@ fn broadcast(
         )
         .unwrap();
     let mut events = Vec::new();
-    client.poll(now, PollBudget::default(), &mut events);
-    server.poll(now, PollBudget::default(), &mut Vec::new());
+    let _ = client.poll(now, PollBudget::default(), &mut events);
+    let _ = server.poll(now, PollBudget::default(), &mut Vec::new());
     events
 }
 
@@ -443,7 +443,23 @@ fn prediction_deadband_decay_rollback_and_teleport_are_render_only() {
             .evaluate_authoritative(CompletedTick(7), &predicted, &auth)
             .should_hard_rollback
     );
+    use reelback_core::CorrectionOutcome;
+    let plan = controller.classify(&predicted, &auth, false);
     assert_eq!(controller.last_authoritative_tick(), Some(CompletedTick(7)));
+    let previous = controller.visual_offset_m();
+    assert_eq!(
+        controller.commit_correction(CompletedTick(7), plan),
+        CorrectionOutcome::Duplicate
+    );
+    assert_eq!(
+        controller.commit_correction(CompletedTick(3), plan),
+        CorrectionOutcome::Stale
+    );
+    assert_eq!(previous, controller.visual_offset_m());
+    assert!(matches!(
+        controller.commit_correction(CompletedTick(8), plan),
+        CorrectionOutcome::Applied(_)
+    ));
 }
 
 #[test]
@@ -469,6 +485,14 @@ fn batch_interpolation_skips_missing_tracks_and_reuses_output() {
         assert_eq!(out.len(), 2);
         assert_eq!(out[0].0, keys[0]);
         assert_eq!(out[0].1.position_f64, [1.5, 2.0, 0.0]);
+        let time = reelback_core::RenderTime {
+            whole: CompletedTick(3),
+            fraction: 0.5,
+        };
+        assert_eq!(
+            client.interpolation().sample(keys[0], time, 0.016),
+            Some(out[0].1)
+        );
         assert_eq!(out[1].0, keys[2]);
         assert_eq!(out.as_ptr(), ptr);
     }
@@ -511,18 +535,19 @@ fn audit_p1_owner_entity_ref_does_not_leak_to_public_and_slots_exhaust_fresh_ind
     let mut c_evs = Vec::new();
     for tick in 1..=3u64 {
         let now = Timestamp::from_millis(tick * 16 + 100);
-        server.poll(now, PollBudget::default(), &mut s_evs);
+        let _ = server.poll(now, PollBudget::default(), &mut s_evs);
         let _ = server
             .broadcast_tick(
                 CompletedTick(tick),
                 now,
                 |_, _, vis, _| {
                     vis.push((actor, ViewMask::PUBLIC));
+                    vis.push((actor, ViewMask::ALL));
                 },
                 &mut prof,
             )
             .unwrap();
-        client.poll(now, PollBudget::default(), &mut c_evs);
+        let _ = client.poll(now, PollBudget::default(), &mut c_evs);
     }
     assert!(client.is_entity_spawned(actor));
     assert!(
@@ -556,4 +581,46 @@ fn audit_p1_owner_entity_ref_does_not_leak_to_public_and_slots_exhaust_fresh_ind
         (1, 0),
         "alloc_slot must exhaust fresh slot indices before recycling slot 0"
     );
+}
+
+#[test]
+fn compact_exhaustion_retires_all_generations_and_uses_full_key() {
+    use reelback_core::ScopedEntities;
+    let mut scoped = ScopedEntities::new();
+    let e = entity(1, 0);
+    for i in 0..262144u32 {
+        let generation = scoped.on_enter_or_update(e, ViewMask::PUBLIC);
+        let slot = scoped.slot_for(e).unwrap();
+        assert_eq!(slot.slot(), (i % 16384) as u16);
+        assert_eq!(slot.generation(), (i / 16384) as u8);
+        assert!(scoped.confirm_spawn_acked(e, generation));
+        let exit = scoped.on_exit(e).unwrap();
+        assert!(scoped.confirm_despawn_acked(e, exit));
+    }
+    let generation = scoped.on_enter_or_update(e, ViewMask::PUBLIC);
+    assert!(scoped.confirm_spawn_acked(e, generation));
+    assert!(scoped.slot_for(e).is_none());
+    let (schemas, [component, ..]) = components();
+    let mut shadow = ShadowTable::new();
+    shadow
+        .upsert(&schemas, e, component, CompletedTick(1), &[42, 1], false)
+        .unwrap();
+    let mut buf = [0u8; 512];
+    let mut cand = candidate(e, component, 10);
+    cand.spawn_gen = generation;
+    let summary = MtuStateDatagramPacker::new()
+        .prepare_compact_for_peer(
+            &shadow,
+            &schemas,
+            &PeerReplicationState::new(PeerId(1)),
+            &mut PriorityAccumulator::new(),
+            &scoped,
+            &[cand],
+            CompletedTick(1),
+            512,
+            &mut buf,
+        )
+        .unwrap();
+    assert!(summary.bytes_written > 0);
+    assert_eq!(buf[0], 0x53);
 }

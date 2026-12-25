@@ -300,6 +300,8 @@ pub struct FieldDesc {
     /// Optional small signed residual width (`0` disables small fixed-width residual; `2..=24`
     /// uses a 1-bit selector + `residual_bits` signed residual vs absolute fallback).
     pub residual_bits: u8,
+    /// Zero preserves the legacy fingerprint.
+    pub semantic_tag: u64,
 }
 
 impl FieldDesc {
@@ -311,6 +313,7 @@ impl FieldDesc {
             kind,
             view_mask: ViewMask::ALL,
             residual_bits: 0,
+            semantic_tag: 0,
         }
     }
 
@@ -321,6 +324,12 @@ impl FieldDesc {
         self
     }
 
+    #[must_use]
+    /// Associates a stable protocol signature with this field.
+    pub const fn with_semantic_tag(mut self, tag: u64) -> Self {
+        self.semantic_tag = tag;
+        self
+    }
     /// Enables compact signed residual encoding of width `bits` (`2..=24`).
     #[must_use]
     pub const fn with_residual_bits(mut self, bits: u8) -> Self {
@@ -463,6 +472,10 @@ impl ComponentSchema {
             hasher.update(field.name.as_bytes());
             field.kind.hash_into(&mut hasher);
             hasher.update(&[field.view_mask.0, field.residual_bits]);
+            if field.semantic_tag != 0 {
+                hasher.update(b"reelback.semantic.v1");
+                hasher.update(&field.semantic_tag.to_le_bytes());
+            }
         }
 
         let digest = *hasher.finalize().as_bytes();
@@ -864,7 +877,16 @@ pub fn validate_component_words_for_view(
     if words.len() != schema.word_count() {
         return Err(EncodeError::WordCountMismatch);
     }
-    let mut rem = schema.fields_for_view(observer_view);
+    validate_fields(schema, words, schema.fields_for_view(observer_view))
+}
+fn shared_fields(schema: &ComponentSchema, observer: ViewMask, acked: ViewMask) -> u64 {
+    schema.fields_for_view(observer) & schema.fields_for_view(acked)
+}
+fn validate_fields(
+    schema: &ComponentSchema,
+    words: &[u32],
+    mut rem: u64,
+) -> Result<(), EncodeError> {
     while rem != 0 {
         let idx = rem.trailing_zeros() as usize;
         rem &= rem - 1;
@@ -893,8 +915,8 @@ pub fn diff_component_words(
         return Err(EncodeError::WordCountMismatch);
     }
     let visible = schema.fields_for_view(observer_view);
-    let prev_visible = schema.fields_for_view(acked_view);
-    let newly_exposed = visible & !prev_visible;
+    let shared_visible = shared_fields(schema, observer_view, acked_view);
+    let newly_exposed = visible & !shared_visible;
     let mut dirty = newly_exposed;
 
     let mut check = visible & !dirty;
@@ -990,8 +1012,11 @@ pub fn measure_component_delta(
     use_residual: bool,
     start_bit_offset: usize,
 ) -> Result<usize, EncodeError> {
-    let base_view = ViewMask(observer_view.0 & acked_view.0);
-    validate_component_words_for_view(schema, base, base_view)?;
+    validate_fields(
+        schema,
+        base,
+        shared_fields(schema, observer_view, acked_view),
+    )?;
     validate_component_words_for_view(schema, current, observer_view)?;
     let (dirty, newly_exposed) =
         diff_component_words(schema, base, current, observer_view, acked_view)?;
@@ -1095,9 +1120,8 @@ fn encode_component_delta_inner(
     }
 
     let visible = schema.fields_for_view(observer_view);
-    let prev_visible = schema.fields_for_view(acked_view);
-    let newly_exposed = visible & !prev_visible;
-    let shared_visible = visible & prev_visible;
+    let shared_visible = shared_fields(schema, observer_view, acked_view);
+    let newly_exposed = visible & !shared_visible;
 
     let mut dirty = newly_exposed;
     let mut compact_mask = 0u64;
@@ -1191,6 +1215,27 @@ pub fn decode_component(
     budget: &mut BudgetTracker,
     out_words: &mut [u32],
 ) -> Result<StateEncoding, DecodeError> {
+    decode_component_materialized(
+        schema,
+        baseline,
+        u64::MAX,
+        observer_view,
+        reader,
+        budget,
+        out_words,
+    )?
+    .ok_or(DecodeError::SchemaMismatch)
+}
+/// Returns None after structural validation if inheritance needs missing fields.
+pub fn decode_component_materialized(
+    schema: &ComponentSchema,
+    baseline: Option<&[u32]>,
+    materialized: u64,
+    observer_view: ViewMask,
+    reader: &mut BitReader<'_>,
+    budget: &mut BudgetTracker,
+    out_words: &mut [u32],
+) -> Result<Option<StateEncoding>, DecodeError> {
     if !observer_view.is_valid() {
         return Err(DecodeError::ValueOutOfRange);
     }
@@ -1220,50 +1265,70 @@ pub fn decode_component(
                 read_field_full(field, width, reader, out_words, off)?;
             }
             // `out_words` was zeroed and `read_field_full` only writes canonically masked values.
-            Ok(mode)
+            Ok(Some(mode))
         }
         StateEncoding::FieldMask | StateEncoding::Residual => {
             let base = baseline.ok_or(DecodeError::SchemaMismatch)?;
             if base.len() != schema.word_count() {
                 return Err(DecodeError::WordCountMismatch);
             }
-            out_words.copy_from_slice(base);
+            out_words.fill(0);
+            let mut missing = false;
             let visible_count = visible.count_ones() as u8;
             let compact_mask = if visible_count > 0 {
                 reader.read_bits_u64(visible_count)?
             } else {
                 0
             };
-            let dirty_count = compact_mask.count_ones();
-            if dirty_count > 0 {
-                budget.charge_work(dirty_count)?;
-                let mut rem = visible;
-                let mut compact_bit = 0u8;
-                while rem != 0 {
-                    let idx = rem.trailing_zeros() as usize;
-                    rem &= rem - 1;
-                    let changed = ((compact_mask >> compact_bit) & 1) != 0;
-                    compact_bit += 1;
-                    if !changed {
-                        continue;
-                    }
-                    let field = schema.fields.get(idx).ok_or(DecodeError::SchemaMismatch)?;
-                    let off = schema
-                        .field_word_offset(idx)
-                        .ok_or(DecodeError::SchemaMismatch)?;
-                    let width = schema.field_width(idx);
-                    if mode == StateEncoding::Residual && field.kind.supports_residual() {
-                        read_field_residual(field, width, base, reader, out_words, off)?;
+            budget.charge_work(compact_mask.count_ones())?;
+            let mut rem = visible;
+            let mut compact_bit = 0u8;
+            while rem != 0 {
+                let idx = rem.trailing_zeros() as usize;
+                rem &= rem - 1;
+                let changed = ((compact_mask >> compact_bit) & 1) != 0;
+                compact_bit += 1;
+                let field = schema.fields.get(idx).ok_or(DecodeError::SchemaMismatch)?;
+                let off = schema
+                    .field_word_offset(idx)
+                    .ok_or(DecodeError::SchemaMismatch)?;
+                let width = schema.field_width(idx);
+                let present = materialized & (1u64 << idx) != 0;
+                if !changed {
+                    if present {
+                        let range = off..off + usize::from(field.kind.word_count());
+                        out_words
+                            .get_mut(range.clone())
+                            .ok_or(DecodeError::WordCountMismatch)?
+                            .copy_from_slice(
+                                base.get(range).ok_or(DecodeError::WordCountMismatch)?,
+                            );
                     } else {
-                        read_field_full(field, width, reader, out_words, off)?;
+                        missing = true;
                     }
+                } else if mode == StateEncoding::Residual
+                    && field.kind.supports_residual()
+                    && !reader.read_bool()?
+                {
+                    if present {
+                        read_field_residual(field, base, reader, out_words, off)?;
+                    } else {
+                        missing = true;
+                        if field.residual_bits == 0 {
+                            reader.read_var_u64(u64::MAX)?;
+                        } else {
+                            reader.read_bits(field.residual_bits)?;
+                        }
+                    }
+                } else {
+                    read_field_full(field, width, reader, out_words, off)?;
                 }
             }
             if schema.partial_word_mask != 0 {
                 mask_unused_high_bits(schema, out_words)
                     .map_err(|_| DecodeError::WordCountMismatch)?;
             }
-            Ok(mode)
+            Ok((!missing).then_some(mode))
         }
     }
 }
@@ -1642,16 +1707,11 @@ fn write_field_residual(
 #[inline(always)]
 fn read_field_residual(
     field: &FieldDesc,
-    width: u8,
     base: &[u32],
     reader: &mut BitReader<'_>,
     out_words: &mut [u32],
     off: usize,
 ) -> Result<(), DecodeError> {
-    let is_absolute = reader.read_bool()?;
-    if is_absolute {
-        return read_field_full(field, width, reader, out_words, off);
-    }
     let delta = if field.residual_bits != 0 {
         let raw = reader.read_bits(field.residual_bits)?;
         let shift = 32 - u32::from(field.residual_bits);
@@ -2035,9 +2095,8 @@ fn encode_component_delta_profiled_inner(
     }
 
     let visible = schema.fields_for_view(observer_view);
-    let prev_visible = schema.fields_for_view(acked_view);
-    let newly_exposed = visible & !prev_visible;
-    let shared_visible = visible & prev_visible;
+    let shared_visible = shared_fields(schema, observer_view, acked_view);
+    let newly_exposed = visible & !shared_visible;
 
     let mut dirty = newly_exposed;
     let mut compact_mask = 0u64;

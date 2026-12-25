@@ -29,6 +29,16 @@ pub(super) fn expand(ast: &DeriveInput) -> syn::Result<TokenStream> {
             }
         })?;
     }
+    let mut wire: syn::Path = syn::parse_str("::reelback_wire")?;
+    for attr in ast.attrs.iter().filter(|a| a.path().is_ident("reelback")) {
+        attr.parse_nested_meta(|m| {
+            if !m.path.is_ident("crate_path") {
+                return Err(m.error("expected crate_path"));
+            }
+            wire = m.value()?.parse::<syn::LitStr>()?.parse()?;
+            Ok(())
+        })?;
+    }
     let count = data.variants.len();
     if !(1..=65535).contains(&count) {
         return Err(syn::Error::new_spanned(
@@ -49,7 +59,26 @@ pub(super) fn expand(ast: &DeriveInput) -> syn::Result<TokenStream> {
     // Dense ordinals keep the schema independent of explicit Rust discriminants.
     let max = (count - 1) as u32;
     let codes: Vec<_> = (0..=max).collect();
+    let names: Vec<_> = variants.iter().map(|v| v.to_string()).collect();
+    // FNV-1a over NUL-delimited names at macro expansion time.
+    let signature = names
+        .iter()
+        .flat_map(|n| n.bytes().chain(core::iter::once(0)))
+        .fold(0xcbf29ce484222325u64, |h, b| {
+            (h ^ u64::from(b)).wrapping_mul(0x100000001b3)
+        })
+        .max(1);
     Ok(quote! {
+        #[automatically_derived]
+        impl #wire::ReplicatedEnum for #ident {
+            const VARIANT_NAMES: &'static [&'static str] = &[#(#names),*];
+            const VARIANT_SIGNATURE: ::core::primitive::u64 = #signature;
+            fn to_wire(self) -> ::core::primitive::u32 { self.to_wire_u32() }
+            fn from_wire(raw: ::core::primitive::u32) -> ::core::result::Result<Self, #wire::DecodeError> {
+                Self::from_wire_u32(raw).ok_or(#wire::DecodeError::ValueOutOfRange)
+            }
+        }
+
         #[automatically_derived]
         impl #ident {
             /// Largest valid wire ordinal (inclusive).

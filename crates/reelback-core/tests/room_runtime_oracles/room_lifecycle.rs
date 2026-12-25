@@ -85,7 +85,7 @@ fn in_memory_transport_handles_reentrant_auth_disconnect_barrier_and_fair_pollin
     // 1. Bad token rejected cleanly with AuthRejected(403).
     let mut bad_client = connector.connect_local_client(b"wrong".to_vec());
     let mut bad_evs = Vec::new();
-    bad_client.poll(Timestamp::ZERO, &mut bad_evs, PollBudget::default());
+    let _ = bad_client.poll(Timestamp::ZERO, &mut bad_evs, PollBudget::default());
     assert!(matches!(
         bad_evs.as_slice(),
         [TransportEvent::Disconnected {
@@ -98,7 +98,7 @@ fn in_memory_transport_handles_reentrant_auth_disconnect_barrier_and_fair_pollin
     let mut c1 = connector.connect_local_client(b"secret-host".to_vec());
     let mut c2 = connector.connect_local_client(b"secret-host".to_vec());
     let mut srv_evs = Vec::new();
-    mux.poll(
+    let _ = mux.poll(
         Timestamp::from_millis(1),
         &mut srv_evs,
         PollBudget::default(),
@@ -114,12 +114,12 @@ fn in_memory_transport_handles_reentrant_auth_disconnect_barrier_and_fair_pollin
 
     let mut c1_evs = Vec::new();
     let mut c2_evs = Vec::new();
-    c1.poll(
+    let _ = c1.poll(
         Timestamp::from_millis(1),
         &mut c1_evs,
         PollBudget::default(),
     );
-    c2.poll(
+    let _ = c2.poll(
         Timestamp::from_millis(1),
         &mut c2_evs,
         PollBudget::default(),
@@ -135,7 +135,7 @@ fn in_memory_transport_handles_reentrant_auth_disconnect_barrier_and_fair_pollin
     let mut seen_payloads = Vec::new();
     for step in 0..3 {
         srv_evs.clear();
-        mux.poll(
+        let _ = mux.poll(
             Timestamp::from_millis(2 + step),
             &mut srv_evs,
             PollBudget {
@@ -177,7 +177,7 @@ fn in_memory_transport_handles_reentrant_auth_disconnect_barrier_and_fair_pollin
     .unwrap();
     mux.disconnect(connected_sids[0], DisconnectReason::LocalClose(7));
     c1_evs.clear();
-    c1.poll(
+    let _ = c1.poll(
         Timestamp::from_millis(10),
         &mut c1_evs,
         PollBudget::default(),
@@ -200,7 +200,7 @@ fn in_memory_transport_handles_reentrant_auth_disconnect_barrier_and_fair_pollin
         "AuthHook holding InMemoryConnector must drop cleanly without Rc cycle"
     );
     c1_evs.clear();
-    c1.poll(
+    let _ = c1.poll(
         Timestamp::from_millis(11),
         &mut c1_evs,
         PollBudget::default(),
@@ -257,17 +257,17 @@ fn server_and_client_room_enforce_fence_schema_wrong_lane_ack_and_single_queue_r
         )
         .unwrap();
 
-    server.poll(
+    let _ = server.poll(
         Timestamp::from_millis(10),
         PollBudget::default(),
         &mut s_evs,
     );
-    host_client.poll(
+    let _ = host_client.poll(
         Timestamp::from_millis(10),
         PollBudget::default(),
         &mut c_evs,
     );
-    bad_schema_client.poll(
+    let _ = bad_schema_client.poll(
         Timestamp::from_millis(10),
         PollBudget::default(),
         &mut bad_evs,
@@ -321,7 +321,7 @@ fn server_and_client_room_enforce_fence_schema_wrong_lane_ack_and_single_queue_r
     bad_schema_client.signal_in_game().unwrap();
 
     s_evs.clear();
-    server.poll(
+    let _ = server.poll(
         Timestamp::from_millis(20),
         PollBudget::default(),
         &mut s_evs,
@@ -332,7 +332,7 @@ fn server_and_client_room_enforce_fence_schema_wrong_lane_ack_and_single_queue_r
     // Poll host_client to receive `WIRE_TAG_SERVER_IN_GAME_ACK` (freeing the 1-slot queue)
     // and transition `Entering -> InGame`.
     c_evs.clear();
-    host_client.poll(
+    let _ = host_client.poll(
         Timestamp::from_millis(20),
         PollBudget::default(),
         &mut c_evs,
@@ -345,7 +345,7 @@ fn server_and_client_room_enforce_fence_schema_wrong_lane_ack_and_single_queue_r
     );
 
     bad_evs.clear();
-    bad_schema_client.poll(
+    let _ = bad_schema_client.poll(
         Timestamp::from_millis(20),
         PollBudget::default(),
         &mut bad_evs,
@@ -376,7 +376,7 @@ fn server_and_client_room_enforce_fence_schema_wrong_lane_ack_and_single_queue_r
         )
         .unwrap();
     c_evs.clear();
-    host_client.poll(
+    let _ = host_client.poll(
         Timestamp::from_millis(30),
         PollBudget::default(),
         &mut c_evs,
@@ -385,7 +385,7 @@ fn server_and_client_room_enforce_fence_schema_wrong_lane_ack_and_single_queue_r
 
     // Tick 3: Server promotes e1 to Active and broadcasts batch_id=1 (Full) -> DO NOT let client
     // poll yet; first inject a WRONG-LANE StateAck(batch_id=1) on Lane::ReliableOrdered!
-    server.poll(
+    let _ = server.poll(
         Timestamp::from_millis(30),
         PollBudget::default(),
         &mut s_evs,
@@ -425,7 +425,7 @@ fn server_and_client_room_enforce_fence_schema_wrong_lane_ack_and_single_queue_r
         .driver_mut()
         .try_send(sid, OutboundMessage::reliable_ordered(wrong_lane))
         .unwrap();
-    server.poll(
+    let _ = server.poll(
         Timestamp::from_millis(32),
         PollBudget::default(),
         &mut s_evs,
@@ -445,7 +445,7 @@ fn server_and_client_room_enforce_fence_schema_wrong_lane_ack_and_single_queue_r
         .unwrap();
     // Drain batch 1 from client's inbound queue (queue capacity is 1!).
     c_evs.clear();
-    host_client.poll(
+    let _ = host_client.poll(
         Timestamp::from_millis(35),
         PollBudget::default(),
         &mut c_evs,
@@ -477,17 +477,17 @@ fn server_and_client_room_enforce_fence_schema_wrong_lane_ack_and_single_queue_r
 
     // Now server polls client's legitimate Lane 0 StateAck -> Tick 5 switches to Residual!
     // Evict local baseline on client BEFORE Tick 5 arrives with max_pending_messages = 1!
-    server.poll(
+    let _ = server.poll(
         Timestamp::from_millis(40),
         PollBudget::default(),
         &mut s_evs,
     );
-    host_client.poll(
+    let _ = host_client.poll(
         Timestamp::from_millis(40),
         PollBudget::default(),
         &mut c_evs,
     );
-    server.poll(
+    let _ = server.poll(
         Timestamp::from_millis(41),
         PollBudget::default(),
         &mut s_evs,
@@ -525,7 +525,7 @@ fn server_and_client_room_enforce_fence_schema_wrong_lane_ack_and_single_queue_r
     // Client receives Residual without baseline; with max_pending_messages=1, empty StateAck is
     // skipped so BaselineMissing fits cleanly in the single queue slot and heals on Tick 6!
     c_evs.clear();
-    host_client.poll(
+    let _ = host_client.poll(
         Timestamp::from_millis(50),
         PollBudget::default(),
         &mut c_evs,
@@ -536,7 +536,7 @@ fn server_and_client_room_enforce_fence_schema_wrong_lane_ack_and_single_queue_r
         if *entity == e1 && *component == comp_id
     )));
 
-    server.poll(
+    let _ = server.poll(
         Timestamp::from_millis(55),
         PollBudget::default(),
         &mut s_evs,
@@ -559,7 +559,7 @@ fn server_and_client_room_enforce_fence_schema_wrong_lane_ack_and_single_queue_r
         )
         .unwrap();
     c_evs.clear();
-    host_client.poll(
+    let _ = host_client.poll(
         Timestamp::from_millis(60),
         PollBudget::default(),
         &mut c_evs,
@@ -617,10 +617,10 @@ fn server_and_client_room_guard_same_rev_full_view_merge_despawn_ghost_and_relia
     let mut c_evs = Vec::new();
     let mut profiler = NetDbgBitProfiler::new();
 
-    server.poll(Timestamp::from_millis(1), PollBudget::default(), &mut s_evs);
-    client.poll(Timestamp::from_millis(1), PollBudget::default(), &mut c_evs);
+    let _ = server.poll(Timestamp::from_millis(1), PollBudget::default(), &mut s_evs);
+    let _ = client.poll(Timestamp::from_millis(1), PollBudget::default(), &mut c_evs);
     client.signal_in_game().unwrap();
-    server.poll(Timestamp::from_millis(2), PollBudget::default(), &mut s_evs);
+    let _ = server.poll(Timestamp::from_millis(2), PollBudget::default(), &mut s_evs);
 
     let sixty: Vec<EntityKey> = (1..=60u64).map(|i| entity(i, 0)).collect();
     for tick in 1..=4u64 {
@@ -636,12 +636,12 @@ fn server_and_client_room_guard_same_rev_full_view_merge_despawn_ghost_and_relia
                 &mut profiler,
             )
             .unwrap();
-        client.poll(
+        let _ = client.poll(
             Timestamp::from_millis(tick * 10 + 1),
             PollBudget::default(),
             &mut c_evs,
         );
-        server.poll(
+        let _ = server.poll(
             Timestamp::from_millis(tick * 10 + 2),
             PollBudget::default(),
             &mut s_evs,
@@ -670,12 +670,12 @@ fn server_and_client_room_guard_same_rev_full_view_merge_despawn_ghost_and_relia
                 &mut profiler,
             )
             .unwrap();
-        client.poll(
+        let _ = client.poll(
             Timestamp::from_millis(tick * 10 + 1),
             PollBudget::default(),
             &mut c_evs,
         );
-        server.poll(
+        let _ = server.poll(
             Timestamp::from_millis(tick * 10 + 2),
             PollBudget::default(),
             &mut s_evs,
@@ -781,7 +781,7 @@ fn server_and_client_room_guard_same_rev_full_view_merge_despawn_ghost_and_relia
         )
         .unwrap();
     c_evs.clear();
-    client.poll(
+    let _ = client.poll(
         Timestamp::from_millis(100),
         PollBudget::default(),
         &mut c_evs,
@@ -873,7 +873,7 @@ fn server_and_client_room_guard_same_rev_full_view_merge_despawn_ghost_and_relia
             OutboundMessage::fast_snapshot(d1[..s1.bytes_written].to_vec(), None),
         )
         .unwrap();
-    client.poll(
+    let _ = client.poll(
         Timestamp::from_millis(105),
         PollBudget::default(),
         &mut c_evs,
@@ -945,7 +945,7 @@ fn server_and_client_room_guard_same_rev_full_view_merge_despawn_ghost_and_relia
             OutboundMessage::fast_snapshot(d_pred[..s_pred.bytes_written].to_vec(), None),
         )
         .unwrap();
-    client.poll(
+    let _ = client.poll(
         Timestamp::from_millis(110),
         PollBudget::default(),
         &mut c_evs,
@@ -972,7 +972,7 @@ fn server_and_client_room_guard_same_rev_full_view_merge_despawn_ghost_and_relia
         )
         .unwrap();
     c_evs.clear();
-    client.poll(
+    let _ = client.poll(
         Timestamp::from_millis(115),
         PollBudget::default(),
         &mut c_evs,
@@ -1013,7 +1013,7 @@ fn server_and_client_room_guard_same_rev_full_view_merge_despawn_ghost_and_relia
         )
         .unwrap();
     c_evs.clear();
-    client.poll(
+    let _ = client.poll(
         Timestamp::from_millis(120),
         PollBudget::default(),
         &mut c_evs,
@@ -1044,10 +1044,10 @@ fn audit_p1_same_rev_narrow_full_lost_ack_post_evict_batch_watermark_and_zero_ge
     let mut c_evs = Vec::new();
     let mut noop = NoopTelemetrySink;
     let t0 = Timestamp::from_millis(16);
-    server.poll(t0, PollBudget::default(), &mut s_evs);
-    client.poll(t0, PollBudget::default(), &mut c_evs);
+    let _ = server.poll(t0, PollBudget::default(), &mut s_evs);
+    let _ = client.poll(t0, PollBudget::default(), &mut c_evs);
     client.signal_in_game().unwrap();
-    server.poll(t0, PollBudget::default(), &mut s_evs);
+    let _ = server.poll(t0, PollBudget::default(), &mut s_evs);
 
     let e = entity(1, 0);
     // Spawn entity e (spawn_gen = 1) and ACK it.
@@ -1059,8 +1059,8 @@ fn audit_p1_same_rev_narrow_full_lost_ack_post_evict_batch_watermark_and_zero_ge
             &mut noop,
         )
         .unwrap();
-    client.poll(t0, PollBudget::default(), &mut c_evs);
-    server.poll(t0, PollBudget::default(), &mut s_evs);
+    let _ = client.poll(t0, PollBudget::default(), &mut c_evs);
+    let _ = server.poll(t0, PollBudget::default(), &mut s_evs);
     assert!(client.is_entity_spawned(e));
     let client_srv_sid = SessionId::new(1, 1);
 
@@ -1137,7 +1137,7 @@ fn audit_p1_same_rev_narrow_full_lost_ack_post_evict_batch_watermark_and_zero_ge
             OutboundMessage::fast_snapshot(buf_b[..sum_b.bytes_written].to_vec(), None),
         )
         .unwrap();
-    client.poll(
+    let _ = client.poll(
         Timestamp::from_millis(32),
         PollBudget::default(),
         &mut c_evs,
@@ -1177,6 +1177,40 @@ fn audit_p1_same_rev_narrow_full_lost_ack_post_evict_batch_watermark_and_zero_ge
         )
         .unwrap();
     assert!(saw_residual);
+    // A second receiver has the same revision but only the narrow Full. It cannot
+    // inherit ammo from a field it never received, even when the words are zero.
+    let (mut second, mut narrow) = super::host_ergonomics_m5::rooms(schemas.clone(), 1200);
+    second
+        .broadcast_tick(
+            CompletedTick(1),
+            t0,
+            |_, _, vis, _| vis.push((e, ViewMask::PUBLIC)),
+            &mut noop,
+        )
+        .unwrap();
+    let _ = narrow.poll(t0, PollBudget::default(), &mut vec![]);
+    let sid = second.in_game_peers().next().unwrap().0;
+    for packet in [
+        &buf_b[..sum_b.bytes_written],
+        &buf_res[..sum_res.bytes_written],
+    ] {
+        second
+            .mux_mut()
+            .try_send(sid, OutboundMessage::fast_snapshot(packet.to_vec(), None))
+            .unwrap();
+    }
+    let mut recovery = vec![];
+    let _ = narrow.poll(
+        Timestamp::from_millis(48),
+        PollBudget::default(),
+        &mut recovery,
+    );
+    assert!(recovery.contains(&ClientRoomEvent::BaselineMissingSent {
+        entity: e,
+        component: comp_id
+    }));
+    assert!(narrow.component_words_at_rev(e, comp_id, 2).is_none());
+    assert_eq!(narrow.component_words_at_rev(e, comp_id, 1).unwrap()[7], 0);
     server
         .mux_mut()
         .try_send(
@@ -1184,7 +1218,7 @@ fn audit_p1_same_rev_narrow_full_lost_ack_post_evict_batch_watermark_and_zero_ge
             OutboundMessage::fast_snapshot(buf_res[..sum_res.bytes_written].to_vec(), None),
         )
         .unwrap();
-    client.poll(
+    let _ = client.poll(
         Timestamp::from_millis(48),
         PollBudget::default(),
         &mut c_evs,
@@ -1230,7 +1264,7 @@ fn audit_p1_same_rev_narrow_full_lost_ack_post_evict_batch_watermark_and_zero_ge
         )
         .unwrap();
     c_evs.clear();
-    client.poll(
+    let _ = client.poll(
         Timestamp::from_millis(64),
         PollBudget::default(),
         &mut c_evs,
@@ -1281,7 +1315,7 @@ fn audit_p1_same_rev_narrow_full_lost_ack_post_evict_batch_watermark_and_zero_ge
         )
         .unwrap();
     c_evs.clear();
-    client.poll(
+    let _ = client.poll(
         Timestamp::from_millis(80),
         PollBudget::default(),
         &mut c_evs,
@@ -1480,8 +1514,8 @@ fn audit_p1_schema_mismatch_same_poll_freeze_and_stationary_resync_retry() {
     let mut s_evs = Vec::new();
     let mut raw_evs = Vec::new();
     let t0 = Timestamp::from_millis(16);
-    server.poll(t0, PollBudget::default(), &mut s_evs);
-    raw_cli.poll(t0, &mut raw_evs, PollBudget::default());
+    let _ = server.poll(t0, PollBudget::default(), &mut s_evs);
+    let _ = raw_cli.poll(t0, &mut raw_evs, PollBudget::default());
 
     let mut bad_ig = vec![WIRE_TAG_CLIENT_IN_GAME];
     bad_ig.extend_from_slice(&[0xEE; 32]);
@@ -1509,7 +1543,7 @@ fn audit_p1_schema_mismatch_same_poll_freeze_and_stationary_resync_retry() {
         .unwrap();
 
     s_evs.clear();
-    server.poll(
+    let _ = server.poll(
         Timestamp::from_millis(32),
         PollBudget::default(),
         &mut s_evs,
@@ -1609,8 +1643,8 @@ fn audit_p1_schema_mismatch_same_poll_freeze_and_stationary_resync_retry() {
     // Handshake + initial sync of stationary entity `e`.
     for step in 1..=5u64 {
         let now = Timestamp::from_millis(step * 16 + 100);
-        server.poll(now, PollBudget::default(), &mut s_evs);
-        client.poll(now, PollBudget::default(), &mut c_evs);
+        let _ = server.poll(now, PollBudget::default(), &mut s_evs);
+        let _ = client.poll(now, PollBudget::default(), &mut c_evs);
         if client.session_id().is_some() && client.stage() == PeerStage::Loading {
             client.signal_in_game().unwrap();
         }
@@ -1634,9 +1668,9 @@ fn audit_p1_schema_mismatch_same_poll_freeze_and_stationary_resync_retry() {
     }
     // Drain final StateAck so Server has confirmed stationary `e` and has ZERO in-flight packets!
     let t_quiesce = Timestamp::from_millis(200);
-    server.poll(t_quiesce, PollBudget::default(), &mut s_evs);
-    client.poll(t_quiesce, PollBudget::default(), &mut c_evs);
-    server.poll(t_quiesce, PollBudget::default(), &mut s_evs);
+    let _ = server.poll(t_quiesce, PollBudget::default(), &mut s_evs);
+    let _ = client.poll(t_quiesce, PollBudget::default(), &mut c_evs);
+    let _ = server.poll(t_quiesce, PollBudget::default(), &mut s_evs);
     assert_eq!(
         server
             .broadcast_tick(
@@ -1668,12 +1702,12 @@ fn audit_p1_schema_mismatch_same_poll_freeze_and_stationary_resync_retry() {
     for step in 6..=25u64 {
         let now = Timestamp::from_millis(step * 20 + 200);
         c_evs.clear();
-        client.poll(now, PollBudget::default(), &mut c_evs);
+        let _ = client.poll(now, PollBudget::default(), &mut c_evs);
         total_bm_sent += c_evs
             .iter()
             .filter(|ev| matches!(ev, ClientRoomEvent::BaselineMissingSent { .. }))
             .count();
-        server.poll(now, PollBudget::default(), &mut s_evs);
+        let _ = server.poll(now, PollBudget::default(), &mut s_evs);
         server
             .broadcast_tick(
                 CompletedTick(step),
@@ -1720,11 +1754,11 @@ fn in_memory_server_driver_preserves_large_session_fairness_under_bytes_exhauste
 
     let mut evs = Vec::new();
     let now = Timestamp::from_millis(1);
-    srv.poll(now, &mut evs, PollBudget::default());
+    let _ = srv.poll(now, &mut evs, PollBudget::default());
     let mut tmp = Vec::new();
-    ca.poll(now, &mut tmp, PollBudget::default());
-    cb.poll(now, &mut tmp, PollBudget::default());
-    cc.poll(now, &mut tmp, PollBudget::default());
+    let _ = ca.poll(now, &mut tmp, PollBudget::default());
+    let _ = cb.poll(now, &mut tmp, PollBudget::default());
+    let _ = cc.poll(now, &mut tmp, PollBudget::default());
     let sa = ca.session_id();
     let sb = cb.session_id();
     let sc = cc.session_id();
@@ -1798,9 +1832,9 @@ fn transport_mux_filters_blocked_event_min_bytes_against_fresh_budget() {
     mux.add_driver(Box::new(srv1));
     let mut evs = Vec::new();
     let now = Timestamp::from_millis(1);
-    mux.poll(now, &mut evs, PollBudget::default());
-    c0.poll(now, &mut Vec::new(), PollBudget::default());
-    c1.poll(now, &mut Vec::new(), PollBudget::default());
+    let _ = mux.poll(now, &mut evs, PollBudget::default());
+    let _ = c0.poll(now, &mut Vec::new(), PollBudget::default());
+    let _ = c1.poll(now, &mut Vec::new(), PollBudget::default());
 
     // Driver 0 sends 40B, Driver 1 sends 50B. Under `max_bytes = 64`, 50B fits a fresh poll so
     // `blocked_event_min_bytes` MUST be `None` (not `Some(50)`).
@@ -1830,7 +1864,7 @@ fn transport_mux_filters_blocked_event_min_bytes_against_fresh_budget() {
 
     // Drain the 50B message, then queue a truly oversized 100B message (> 64B) -> MUST report Some(100)!
     evs.clear();
-    mux.poll(now, &mut evs, PollBudget::default());
+    let _ = mux.poll(now, &mut evs, PollBudget::default());
     assert_eq!(evs.len(), 1);
     c1.try_send(
         c1.session_id(),
@@ -2032,7 +2066,7 @@ fn server_room_poll_flushes_ack_rejects_server_peer_id_and_fails_closed_on_fatal
         disc: Rc::clone(&shared_disc),
     }));
     let mut s_evs = Vec::new();
-    server.poll(
+    let _ = server.poll(
         Timestamp::from_millis(10),
         PollBudget::default(),
         &mut s_evs,
@@ -2086,7 +2120,7 @@ fn server_room_poll_flushes_ack_rejects_server_peer_id_and_fails_closed_on_fatal
         disc: Rc::clone(&fatal_disc),
     }));
     s_evs.clear();
-    fatal_server.poll(
+    let _ = fatal_server.poll(
         Timestamp::from_millis(20),
         PollBudget::default(),
         &mut s_evs,
@@ -2130,7 +2164,7 @@ fn client_room_hardens_early_bulk_app_msg_unsolicited_ack_mtu_pause_and_scope_ac
 
     let mut client = ClientRoom::new(drv, schemas, ClientRoomConfig::default());
     let mut c_evs = Vec::new();
-    client.poll(Timestamp::from_millis(1), PollBudget::default(), &mut c_evs);
+    let _ = client.poll(Timestamp::from_millis(1), PollBudget::default(), &mut c_evs);
     assert_eq!(client.stage(), PeerStage::Loading);
     assert!(
         !c_evs
@@ -2153,7 +2187,7 @@ fn client_room_hardens_early_bulk_app_msg_unsolicited_ack_mtu_pause_and_scope_ac
             payload: bulk_app,
         }));
     c_evs.clear();
-    client.poll(Timestamp::from_millis(2), PollBudget::default(), &mut c_evs);
+    let _ = client.poll(Timestamp::from_millis(2), PollBudget::default(), &mut c_evs);
     assert_eq!(client.stage(), PeerStage::Entering);
     assert!(
         c_evs.is_empty(),
@@ -2171,7 +2205,7 @@ fn client_room_hardens_early_bulk_app_msg_unsolicited_ack_mtu_pause_and_scope_ac
             payload: vec![WIRE_TAG_SERVER_IN_GAME_ACK],
         }));
     c_evs.clear();
-    client.poll(Timestamp::from_millis(3), PollBudget::default(), &mut c_evs);
+    let _ = client.poll(Timestamp::from_millis(3), PollBudget::default(), &mut c_evs);
     assert_eq!(client.stage(), PeerStage::InGame);
     assert_eq!(c_evs.len(), 2);
     assert!(matches!(c_evs[0], ClientRoomEvent::InGameConfirmed));
@@ -2293,7 +2327,7 @@ fn client_room_hardens_early_bulk_app_msg_unsolicited_ack_mtu_pause_and_scope_ac
         }));
 
     c_evs.clear();
-    client.poll(
+    let _ = client.poll(
         Timestamp::from_millis(10),
         PollBudget::default(),
         &mut c_evs,
@@ -2579,11 +2613,11 @@ fn mode_b_redundant_input_bundle_recovers_dropped_frames_dedups_and_drives_clock
     let mut s_evs = Vec::new();
     let mut c_evs = Vec::new();
     let t0 = Timestamp::from_millis(10);
-    server.poll(t0, PollBudget::default(), &mut s_evs);
-    client.poll(t0, PollBudget::default(), &mut c_evs);
+    let _ = server.poll(t0, PollBudget::default(), &mut s_evs);
+    let _ = client.poll(t0, PollBudget::default(), &mut c_evs);
     client.signal_in_game().unwrap();
-    server.poll(t0, PollBudget::default(), &mut s_evs);
-    client.poll(t0, PollBudget::default(), &mut c_evs);
+    let _ = server.poll(t0, PollBudget::default(), &mut s_evs);
+    let _ = client.poll(t0, PollBudget::default(), &mut c_evs);
     assert_eq!(client.stage(), PeerStage::InGame);
     let (srv_sid, _) = server.in_game_peers().next().unwrap();
 
@@ -2598,7 +2632,7 @@ fn mode_b_redundant_input_bundle_recovers_dropped_frames_dedups_and_drives_clock
     assert_eq!(client.pending_input_count(), 4);
 
     s_evs.clear();
-    server.poll(
+    let _ = server.poll(
         Timestamp::from_millis(20),
         PollBudget::default(),
         &mut s_evs,
@@ -2622,7 +2656,7 @@ fn mode_b_redundant_input_bundle_recovers_dropped_frames_dedups_and_drives_clock
 
     // Client receives Lane 0 `WIRE_TAG_SERVER_INPUT_ACK`: trims redundancy ring & receives clock error!
     c_evs.clear();
-    client.poll(
+    let _ = client.poll(
         Timestamp::from_millis(25),
         PollBudget::default(),
         &mut c_evs,
@@ -2667,7 +2701,7 @@ fn mode_b_redundant_input_bundle_recovers_dropped_frames_dedups_and_drives_clock
             ..ClientRoomConfig::default()
         },
     );
-    ws_client.poll(t0, PollBudget::default(), &mut c_evs);
+    let _ = ws_client.poll(t0, PollBudget::default(), &mut c_evs);
     ws_client.signal_in_game().unwrap();
     ws_client
         .driver_mut()
@@ -2678,7 +2712,7 @@ fn mode_b_redundant_input_bundle_recovers_dropped_frames_dedups_and_drives_clock
             received_at: t0,
             payload: vec![WIRE_TAG_SERVER_IN_GAME_ACK],
         }));
-    ws_client.poll(t0, PollBudget::default(), &mut c_evs);
+    let _ = ws_client.poll(t0, PollBudget::default(), &mut c_evs);
     ws_client.driver_mut().staged_outbound.clear();
     ws_client.driver_mut().flushed_outbound.clear();
     ws_client.send_input(CompletedTick(1), b"a").unwrap();
@@ -2773,11 +2807,11 @@ fn audit_p0_input_buffer_late_clock_feedback_u64_max_and_event_driven_no_wedge()
     let mut c_evs = Vec::new();
     let mut prof = NetDbgBitProfiler::new();
     let t0 = Timestamp::from_millis(16);
-    server.poll(t0, PollBudget::default(), &mut s_evs);
-    client.poll(t0, PollBudget::default(), &mut c_evs);
+    let _ = server.poll(t0, PollBudget::default(), &mut s_evs);
+    let _ = client.poll(t0, PollBudget::default(), &mut c_evs);
     client.signal_in_game().unwrap();
-    server.poll(t0, PollBudget::default(), &mut s_evs);
-    client.poll(t0, PollBudget::default(), &mut c_evs);
+    let _ = server.poll(t0, PollBudget::default(), &mut s_evs);
+    let _ = client.poll(t0, PollBudget::default(), &mut c_evs);
 
     let mut received_events = 0usize;
     for tick in 1..=50u64 {
@@ -2785,9 +2819,9 @@ fn audit_p0_input_buffer_late_clock_feedback_u64_max_and_event_driven_no_wedge()
         client
             .send_input(CompletedTick(tick), &tick.to_le_bytes())
             .unwrap();
-        client.poll(now, PollBudget::default(), &mut c_evs);
+        let _ = client.poll(now, PollBudget::default(), &mut c_evs);
         s_evs.clear();
-        server.poll(now, PollBudget::default(), &mut s_evs);
+        let _ = server.poll(now, PollBudget::default(), &mut s_evs);
         for ev in &s_evs {
             if matches!(ev, ServerRoomEvent::ClientInputReceived { .. }) {
                 received_events += 1;

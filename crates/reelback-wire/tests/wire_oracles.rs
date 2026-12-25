@@ -611,3 +611,92 @@ fn reserved_view_mask_bits_are_rejected_everywhere() {
         Err(DecodeError::ValueOutOfRange)
     );
 }
+
+#[test]
+fn shared_fields_intersect_after_projection_and_missing_inputs_only_block_inheritance() {
+    use reelback_wire::*;
+    static FIELDS: [FieldDesc; 2] = [
+        FieldDesc::new("both", FieldKind::BoundedU32 { min: 0, max: 1023 })
+            .with_residual_bits(4)
+            .with_view(ViewMask::PUBLIC.union(ViewMask::OWNER)),
+        FieldDesc::new("private", FieldKind::BoundedU32 { min: 0, max: 255 })
+            .with_view(ViewMask::OWNER),
+    ];
+    let schema = ComponentSchema::new("Shared", 1, &FIELDS).unwrap();
+    let public = ViewMask::PUBLIC;
+    let owner = ViewMask::OWNER;
+    for base in [[200, 19], [1024, 19]] {
+        let current = [201, 0];
+        let mut bytes = [0; 32];
+        let mut profiled = [0; 32];
+        let mut a = BitWriter::new(&mut bytes);
+        let mut b = BitWriter::new(&mut profiled);
+        let bits = measure_component_delta(&schema, &base, &current, public, owner, true, 0);
+        let normal = encode_component_delta(&schema, &base, &current, public, owner, true, &mut a);
+        let prof = encode_component_delta_profiled(
+            &schema,
+            &base,
+            &current,
+            public,
+            owner,
+            true,
+            &mut b,
+            &mut FieldBitStats::new(),
+        );
+        if base[0] > 1023 {
+            assert!(bits.is_err() && normal.is_err() && prof.is_err());
+            continue;
+        }
+        normal.unwrap();
+        prof.unwrap();
+        assert_eq!(bits.unwrap(), a.bits_written());
+        assert_eq!(a.bits_written(), b.bits_written());
+        let len = a.finish().unwrap();
+        assert_eq!(b.finish().unwrap(), len);
+        assert_eq!(bytes, profiled);
+        for mask in [0, 1] {
+            let mut reader = BitReader::new(&bytes[..len]);
+            let mut out = [42; 2];
+            let mode = decode_component_materialized(
+                &schema,
+                Some(&base),
+                mask,
+                public,
+                &mut reader,
+                &mut BudgetTracker::new(DecodeBudget::default()),
+                &mut out,
+            )
+            .unwrap();
+            reader.finish().unwrap();
+            assert_eq!(mode.is_some(), mask == 1);
+            if mask == 1 {
+                assert_eq!(out, current);
+            }
+        }
+    }
+    for (acked, current, available, success) in [
+        (public, [5, 0], 0, false),
+        (ViewMask::NONE, [5, 0], 0, true),
+        (public, [900, 0], 0, true),
+    ] {
+        let base = [5, 77];
+        let mut bytes = [0; 32];
+        let mut writer = BitWriter::new(&mut bytes);
+        encode_component_delta(&schema, &base, &current, public, acked, true, &mut writer).unwrap();
+        let len = writer.finish().unwrap();
+        let mut reader = BitReader::new(&bytes[..len]);
+        let mut out = [0; 2];
+        let mode = decode_component_materialized(
+            &schema,
+            Some(&base),
+            available,
+            public,
+            &mut reader,
+            &mut BudgetTracker::new(DecodeBudget::default()),
+            &mut out,
+        )
+        .unwrap();
+        assert_eq!(mode.is_some(), success);
+        reader.finish().unwrap();
+    }
+}

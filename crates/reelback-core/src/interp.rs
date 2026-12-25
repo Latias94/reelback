@@ -522,3 +522,80 @@ fn inv_sqrt_f32(x: f32) -> f32 {
     y *= 1.5 - half_x * y * y;
     y as f32
 }
+
+/// Fractional simulation time with an exact integer tick.
+#[must_use]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RenderTime {
+    /// Last whole tick.
+    pub whole: CompletedTick,
+    /// Progress toward the next tick in [0, 1).
+    pub fraction: f32,
+}
+/// Anchors render time to an authoritative server tick and a monotonic host timestamp.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct InterpolationClock {
+    anchor: Option<(CompletedTick, crate::Timestamp)>,
+    last: Option<crate::Timestamp>,
+    cursor: Option<RenderTime>,
+}
+impl InterpolationClock {
+    /// Creates a clock awaiting its first observation.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+    /// Advances the observed head without rewinding the presentation cursor.
+    pub fn observe(&mut self, tick: CompletedTick, now: crate::Timestamp) {
+        if self.anchor.is_none_or(|(old, _)| tick > old) {
+            let now = self.last.map_or(now, |last| now.max(last));
+            self.anchor = Some((tick, now));
+            self.last = Some(now);
+        }
+    }
+    /// Replaces the anchor on a new timeline. The sample buffer applies its own delay.
+    pub fn reset(&mut self, tick: CompletedTick, now: crate::Timestamp) {
+        self.cursor = None;
+        self.anchor = Some((tick, now));
+        self.last = Some(now);
+    }
+    /// Converts elapsed microseconds with integer arithmetic, ignoring backward time jumps.
+    pub fn advance_render_time(
+        &mut self,
+        now: crate::Timestamp,
+        tick_duration_us: core::num::NonZeroU64,
+    ) -> Option<RenderTime> {
+        let (tick, origin) = self.anchor?;
+        let now = now.max(self.last?);
+        let elapsed = now.saturating_sub(origin);
+        let dt = tick_duration_us.get();
+        let whole = CompletedTick(tick.get().checked_add(elapsed / dt)?);
+        self.last = Some(now);
+        let time = RenderTime {
+            whole,
+            fraction: {
+                let f = (elapsed % dt) as f32 / dt as f32;
+                if f < 1.0 { f } else { 1.0 - f32::EPSILON / 2.0 }
+            },
+        };
+        if let Some(old) = self.cursor
+            && (old.whole > whole || old.whole == whole && old.fraction > time.fraction)
+        {
+            return Some(old);
+        }
+        self.cursor = Some(time);
+        Some(time)
+    }
+}
+impl SnapshotInterpolationBuffer {
+    /// Samples a remote entity at an exact tick and fractional offset.
+    #[must_use]
+    pub fn sample(
+        &self,
+        entity: EntityKey,
+        time: RenderTime,
+        tick_dt_secs: f32,
+    ) -> Option<InterpOutput> {
+        self.sample_at(entity, time.whole.get(), time.fraction, tick_dt_secs)
+    }
+}

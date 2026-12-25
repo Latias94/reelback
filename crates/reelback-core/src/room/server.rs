@@ -52,14 +52,26 @@ struct SentLifecycleMark {
     is_despawn: bool,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ServerLifecycle {
+    Loading,
+    Entering,
+    InGame,
+    Disconnecting,
+}
+impl ServerLifecycle {
+    fn stage(self) -> Option<PeerStage> {
+        Some(match self {
+            Self::Loading => PeerStage::Loading,
+            Self::Entering => PeerStage::Entering,
+            Self::InGame => PeerStage::InGame,
+            Self::Disconnecting => return None,
+        })
+    }
+}
 struct ServerPeerState {
     peer: PeerId,
-    stage: PeerStage,
-    /// Set immediately on fail-closed rejection (e.g. schema mismatch) so buffered messages
-    /// already fetched in the same `poll()` batch can never promote or deliver input.
-    disconnecting: bool,
-    /// Set when `WIRE_TAG_SERVER_IN_GAME_ACK` needs to be flushed on `Lane::ReliableOrdered`.
-    pending_in_game_ack: bool,
+    state: ServerLifecycle,
     limits: PayloadLimits,
     replication: PeerReplicationState,
     scoped: ScopedEntities,
@@ -243,6 +255,50 @@ impl ServerRoom {
         }
     }
 
+    /// Mounts a driver for typed access through the room mux.
+    pub fn mount_driver<D: TransportDriver + 'static>(&mut self, driver: D) -> crate::DriverKey<D> {
+        self.mux.mount(driver)
+    }
+    /// Sends to every ready peer except the optional excluded session, reporting each result.
+    pub fn broadcast_app_message(
+        &mut self,
+        lane: Lane,
+        payload: &[u8],
+        exclude: Option<SessionId>,
+        mut report: impl FnMut(SessionId, Result<(), SendError>),
+    ) {
+        for (&id, p) in &self.peers {
+            if p.state == ServerLifecycle::InGame && Some(id) != exclude {
+                report(
+                    id,
+                    self.mux
+                        .try_send(id, build_app_outbound_message(lane, payload))
+                        .map_err(|r| r.error),
+                );
+            }
+        }
+    }
+    /// Encodes once before fan-out.
+    pub fn broadcast_typed_app_message<M: super::AppMessage>(
+        &mut self,
+        message: &M,
+        exclude: Option<SessionId>,
+        report: impl FnMut(SessionId, Result<(), SendError>),
+    ) -> Result<(), super::AppMessageError> {
+        let bytes = super::encode_app(message)?;
+        self.broadcast_app_message(M::LANE, &bytes, exclude, report);
+        Ok(())
+    }
+    /// Sends a typed message to a ready session.
+    pub fn send_typed_app_message<M: super::AppMessage>(
+        &mut self,
+        session: SessionId,
+        message: &M,
+    ) -> Result<(), super::AppMessageError> {
+        let bytes = super::encode_app(message)?;
+        self.send_app_message(session, M::LANE, &bytes)
+            .map_err(super::AppMessageError::Send)
+    }
     /// Mounts a [`TransportDriver`] (e.g., `InMemoryServerDriver`, WebTransport, WebRTC, Steam)
     /// into this room's internal [`TransportMux`].
     pub fn add_driver(&mut self, driver: Box<dyn TransportDriver>) -> usize {
@@ -286,10 +342,7 @@ impl ServerRoom {
     /// Current readiness stage of `session`, if connected and not disconnecting.
     #[must_use]
     pub fn peer_stage(&self, session: SessionId) -> Option<PeerStage> {
-        self.peers
-            .get(&session)
-            .filter(|p| !p.disconnecting)
-            .map(|p| p.stage)
+        self.peers.get(&session).and_then(|p| p.state.stage())
     }
 
     /// Authenticated (when supplied by `AuthHook`) or assigned [`PeerId`] for `session`.
@@ -310,7 +363,7 @@ impl ServerRoom {
     pub fn in_game_peer_count(&self) -> usize {
         self.peers
             .values()
-            .filter(|p| !p.disconnecting && p.stage == PeerStage::InGame)
+            .filter(|p| p.state == ServerLifecycle::InGame)
             .count()
     }
 
@@ -319,7 +372,7 @@ impl ServerRoom {
     pub fn in_game_peers(&self) -> impl Iterator<Item = (SessionId, PeerId)> + '_ {
         self.peers
             .iter()
-            .filter(|(_, p)| !p.disconnecting && p.stage == PeerStage::InGame)
+            .filter(|(_, p)| p.state == ServerLifecycle::InGame)
             .map(|(&sid, p)| (sid, p.peer))
     }
 
@@ -329,7 +382,7 @@ impl ServerRoom {
         let &sid = self.peer_to_session.get(&peer)?;
         self.peers
             .get(&sid)
-            .filter(|p| !p.disconnecting)
+            .filter(|p| p.state != ServerLifecycle::Disconnecting)
             .map(|_| sid)
     }
 
@@ -344,7 +397,7 @@ impl ServerRoom {
     pub fn peer_limits(&self, session: SessionId) -> Option<PayloadLimits> {
         self.peers
             .get(&session)
-            .filter(|p| !p.disconnecting)
+            .filter(|p| p.state != ServerLifecycle::Disconnecting)
             .map(|p| p.limits)
     }
 
@@ -363,7 +416,10 @@ impl ServerRoom {
         session: SessionId,
         sim_tick: CompletedTick,
     ) -> Option<Vec<u8>> {
-        let peer = self.peers.get_mut(&session).filter(|p| !p.disconnecting)?;
+        let peer = self
+            .peers
+            .get_mut(&session)
+            .filter(|p| p.state != ServerLifecycle::Disconnecting)?;
         peer.input_buffer.take_for_tick(sim_tick)
     }
 
@@ -373,7 +429,7 @@ impl ServerRoom {
     pub fn peer_input_buffer(&self, session: SessionId) -> Option<&PeerInputBuffer> {
         self.peers
             .get(&session)
-            .filter(|p| !p.disconnecting)
+            .filter(|p| p.state != ServerLifecycle::Disconnecting)
             .map(|p| &p.input_buffer)
     }
 
@@ -383,12 +439,10 @@ impl ServerRoom {
         let Some(p) = self.peers.get_mut(&session) else {
             return false;
         };
-        if p.disconnecting {
+        if p.state == ServerLifecycle::Disconnecting {
             return false;
         }
-        p.disconnecting = true;
-        p.stage = PeerStage::Loading;
-        p.pending_in_game_ack = false;
+        p.state = ServerLifecycle::Disconnecting;
         self.mux.disconnect(session, reason);
         true
     }
@@ -401,7 +455,11 @@ impl ServerRoom {
         entity: EntityKey,
         component: ComponentId,
     ) -> bool {
-        let Some(p) = self.peers.get_mut(&session).filter(|p| !p.disconnecting) else {
+        let Some(p) = self
+            .peers
+            .get_mut(&session)
+            .filter(|p| p.state != ServerLifecycle::Disconnecting)
+        else {
             return false;
         };
         p.priority.warm_entity(entity, component);
@@ -423,7 +481,7 @@ impl ServerRoom {
         let Some(p) = self.peers.get(&session) else {
             return Err(SendError::NotConnected);
         };
-        if p.disconnecting || p.stage != PeerStage::InGame || p.pending_in_game_ack {
+        if p.state != ServerLifecycle::InGame {
             return Err(SendError::NotConnected);
         }
         let msg = build_app_outbound_message(lane, payload);
@@ -584,74 +642,40 @@ impl ServerRoom {
     }
 
     fn try_send_in_game_ack(
-        &mut self,
+        mux: &mut TransportMux,
         session: SessionId,
+        peer_state: &mut ServerPeerState,
         out_events: &mut Vec<ServerRoomEvent>,
-    ) -> bool {
-        let Some(peer_state) = self.peers.get_mut(&session) else {
-            return false;
-        };
-        if peer_state.disconnecting || !peer_state.pending_in_game_ack {
-            return false;
+    ) {
+        if peer_state.state != ServerLifecycle::Entering {
+            return;
         }
         let msg = OutboundMessage::reliable_ordered(vec![WIRE_TAG_SERVER_IN_GAME_ACK]);
-        match self.mux.try_send(session, msg) {
+        match mux.try_send(session, msg) {
             Ok(()) => {
-                peer_state.pending_in_game_ack = false;
-                peer_state.stage = PeerStage::InGame;
+                peer_state.state = ServerLifecycle::InGame;
                 out_events.push(ServerRoomEvent::PeerInGame {
                     session,
                     peer: peer_state.peer,
                 });
-                false
             }
-            Err(rej) if rej.error == SendError::WouldBlock => true,
+            Err(rej) if rej.error == SendError::WouldBlock => {}
             Err(_) => {
                 // Fail closed on fatal non-`WouldBlock` error (e.g. `TooLarge`/`UnsupportedLane`)
                 // instead of promoting to `InGame` while the client stays stuck in `Entering`.
-                peer_state.disconnecting = true;
-                peer_state.stage = PeerStage::Loading;
-                peer_state.pending_in_game_ack = false;
-                self.mux.disconnect(
+                peer_state.state = ServerLifecycle::Disconnecting;
+                mux.disconnect(
                     session,
                     DisconnectReason::TransportFault(IN_GAME_ACK_FAULT_CODE),
                 );
-                false
             }
         }
     }
 
-    fn flush_pending_in_game_acks(&mut self, out_events: &mut Vec<ServerRoomEvent>) -> bool {
-        let mut any_pending = false;
-        for (&session, peer_state) in &mut self.peers {
-            if peer_state.disconnecting || !peer_state.pending_in_game_ack {
-                continue;
-            }
-            let msg = OutboundMessage::reliable_ordered(vec![WIRE_TAG_SERVER_IN_GAME_ACK]);
-            match self.mux.try_send(session, msg) {
-                Ok(()) => {
-                    peer_state.pending_in_game_ack = false;
-                    peer_state.stage = PeerStage::InGame;
-                    out_events.push(ServerRoomEvent::PeerInGame {
-                        session,
-                        peer: peer_state.peer,
-                    });
-                }
-                Err(rej) if rej.error == SendError::WouldBlock => {
-                    any_pending = true;
-                }
-                Err(_) => {
-                    peer_state.disconnecting = true;
-                    peer_state.stage = PeerStage::Loading;
-                    peer_state.pending_in_game_ack = false;
-                    self.mux.disconnect(
-                        session,
-                        DisconnectReason::TransportFault(IN_GAME_ACK_FAULT_CODE),
-                    );
-                }
-            }
+    fn flush_pending_in_game_acks(&mut self, out_events: &mut Vec<ServerRoomEvent>) {
+        for (&session, peer) in &mut self.peers {
+            Self::try_send_in_game_ack(&mut self.mux, session, peer, out_events);
         }
-        any_pending
     }
 
     /// Polls all mounted transports, preserves authenticated [`PeerId`]s, handles handshake
@@ -665,7 +689,7 @@ impl ServerRoom {
         budget: PollBudget,
         out_events: &mut Vec<ServerRoomEvent>,
     ) -> PollOutcome {
-        let _ = self.flush_pending_in_game_acks(out_events);
+        self.flush_pending_in_game_acks(out_events);
         let mut events = core::mem::take(&mut self.transport_events_scratch);
         events.clear();
         let mut outcome = self.mux.poll(now, &mut events, budget);
@@ -709,9 +733,7 @@ impl ServerRoom {
                             session,
                             ServerPeerState {
                                 peer,
-                                stage: PeerStage::Loading,
-                                disconnecting: false,
-                                pending_in_game_ack: false,
+                                state: ServerLifecycle::Loading,
                                 limits,
                                 replication: repl,
                                 scoped: ScopedEntities::new(),
@@ -755,10 +777,7 @@ impl ServerRoom {
         }
         self.transport_events_scratch = events;
         for (&session, peer_state) in &mut self.peers {
-            if !peer_state.disconnecting
-                && peer_state.stage == PeerStage::InGame
-                && peer_state.input_ack_dirty
-            {
+            if peer_state.state == ServerLifecycle::InGame && peer_state.input_ack_dirty {
                 let (contig, bitmap, err_milli) = peer_state.input_buffer.build_ack_summary();
                 let ack = encode_server_input_ack(contig, bitmap, err_milli);
                 let _ = self.mux.try_send(session, ack);
@@ -768,7 +787,7 @@ impl ServerRoom {
         if self
             .peers
             .values()
-            .any(|p| !p.disconnecting && p.pending_in_game_ack)
+            .any(|p| p.state == ServerLifecycle::Entering)
         {
             outcome.has_pending_work = true;
         }
@@ -801,10 +820,7 @@ impl ServerRoom {
             .min(MAX_SCOPE_RECORDS_PER_MSG);
 
         for (&session, peer_state) in &mut self.peers {
-            if peer_state.disconnecting
-                || peer_state.stage != PeerStage::InGame
-                || peer_state.pending_in_game_ack
-            {
+            if peer_state.state != ServerLifecycle::InGame {
                 continue;
             }
 
@@ -834,6 +850,14 @@ impl ServerRoom {
                     .retain(|(e, _)| !self.globally_despawned.contains_key(e));
             }
 
+            self.visible_scratch.sort_unstable_by_key(|v| v.0);
+            self.visible_scratch.dedup_by(|next, prev| {
+                if next.0 != prev.0 {
+                    return false;
+                }
+                prev.1.0 &= next.1.0;
+                true
+            });
             self.dependencies.expand(
                 &mut self.visible_scratch,
                 &self.globally_despawned,
@@ -1094,7 +1118,11 @@ impl ServerRoom {
         let Some(&tag) = payload.first() else {
             return;
         };
-        if self.peers.get(&session).is_some_and(|p| p.disconnecting) {
+        if self
+            .peers
+            .get(&session)
+            .is_some_and(|p| p.state == ServerLifecycle::Disconnecting)
+        {
             return;
         }
         match (lane, tag) {
@@ -1108,9 +1136,7 @@ impl ServerRoom {
                 let expected = self.schemas.fingerprint().0;
                 if fp_bytes != expected.as_slice() {
                     if let Some(p) = self.peers.get_mut(&session) {
-                        p.disconnecting = true;
-                        p.stage = PeerStage::Loading;
-                        p.pending_in_game_ack = false;
+                        p.state = ServerLifecycle::Disconnecting;
                         out_events.push(ServerRoomEvent::SchemaMismatchRejected {
                             session,
                             peer: p.peer,
@@ -1122,24 +1148,18 @@ impl ServerRoom {
                     );
                     return;
                 }
-                let should_promote = if let Some(p) = self.peers.get_mut(&session)
-                    && p.stage == PeerStage::Loading
+                if let Some(peer) = self.peers.get_mut(&session)
+                    && peer.state == ServerLifecycle::Loading
                 {
-                    p.stage = PeerStage::Entering;
-                    p.pending_in_game_ack = true;
-                    true
-                } else {
-                    false
-                };
-                if should_promote {
-                    let _ = self.try_send_in_game_ack(session, out_events);
+                    peer.state = ServerLifecycle::Entering;
+                    Self::try_send_in_game_ack(&mut self.mux, session, peer, out_events);
                 }
             }
             (Lane::ReliableOrdered, WIRE_TAG_SCOPE_ACK) => {
                 if self
                     .peers
                     .get(&session)
-                    .is_none_or(|p| p.stage != PeerStage::InGame)
+                    .is_none_or(|p| p.state != ServerLifecycle::InGame)
                 {
                     return;
                 }
@@ -1161,7 +1181,7 @@ impl ServerRoom {
                 let Some(p) = self.peers.get_mut(&session) else {
                     return;
                 };
-                if p.stage != PeerStage::InGame {
+                if p.state != ServerLifecycle::InGame {
                     return;
                 }
                 let Some(body) = payload.get(1..) else {
@@ -1187,7 +1207,7 @@ impl ServerRoom {
                 let Some(p) = self.peers.get_mut(&session) else {
                     return;
                 };
-                if p.stage != PeerStage::InGame {
+                if p.state != ServerLifecycle::InGame {
                     return;
                 }
                 if let Ok((tick, data)) = decode_client_input(payload) {
@@ -1208,7 +1228,7 @@ impl ServerRoom {
                 let mut spans = core::mem::take(&mut self.input_bundle_scratch);
                 if decode_client_input_bundle_into(payload, &mut spans).is_ok()
                     && let Some(p) = self.peers.get_mut(&session)
-                    && p.stage == PeerStage::InGame
+                    && p.state == ServerLifecycle::InGame
                 {
                     // Bundle entries arrive newest-first; ingest oldest-to-newest so emitted
                     // `ClientInputReceived` events preserve chronological tick order while
@@ -1249,7 +1269,7 @@ impl ServerRoom {
                 let Some(p) = self.peers.get(&session) else {
                     return;
                 };
-                if p.stage != PeerStage::InGame {
+                if p.state != ServerLifecycle::InGame {
                     return;
                 }
                 if let Some(body) = payload.get(1..) {

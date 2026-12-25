@@ -196,3 +196,155 @@ pub struct EffectId {
     /// Stable ordinal within `(frame, source)`.
     pub ordinal: u16,
 }
+
+use alloc::{collections::BTreeMap, vec::Vec};
+/// Conflicting side of an entity binding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EntityMapError {
+    /// Network key already has a local entity.
+    DuplicateEntity,
+    /// Local entity already has a network key.
+    DuplicateLocal,
+}
+/// Read-only network-to-host entity lookup.
+pub trait EntityResolver<K> {
+    /// Resolves a network incarnation to a host key.
+    fn resolve(&self, entity: EntityKey) -> Option<&K>;
+}
+/// Bijective host identity table. Both directions are checked before mutation.
+#[derive(Debug, Clone)]
+pub struct EntityMap<K> {
+    local: BTreeMap<EntityKey, K>,
+    network: BTreeMap<K, EntityKey>,
+}
+impl<K> Default for EntityMap<K> {
+    fn default() -> Self {
+        Self {
+            local: BTreeMap::new(),
+            network: BTreeMap::new(),
+        }
+    }
+}
+impl<K> EntityResolver<K> for EntityMap<K> {
+    fn resolve(&self, entity: EntityKey) -> Option<&K> {
+        self.local.get(&entity)
+    }
+}
+impl<K: Ord + Clone> EntityMap<K> {
+    /// Creates an empty table.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+    /// Binds two unused identities.
+    pub fn bind(&mut self, entity: EntityKey, key: K) -> Result<(), EntityMapError> {
+        if self.local.contains_key(&entity) {
+            return Err(EntityMapError::DuplicateEntity);
+        }
+        if self.network.contains_key(&key) {
+            return Err(EntityMapError::DuplicateLocal);
+        }
+        self.network.insert(key.clone(), entity);
+        self.local.insert(entity, key);
+        Ok(())
+    }
+    /// Looks up the network identity of a local key.
+    #[must_use]
+    pub fn network_key(&self, key: &K) -> Option<EntityKey> {
+        self.network.get(key).copied()
+    }
+    /// Removes both directions and returns the host key.
+    pub fn unbind(&mut self, entity: EntityKey) -> Option<K> {
+        let key = self.local.remove(&entity)?;
+        self.network.remove(&key);
+        Some(key)
+    }
+    /// Removes both directions by host key.
+    pub fn unbind_local(&mut self, key: &K) -> Option<EntityKey> {
+        let entity = self.network.remove(key)?;
+        self.local.remove(&entity);
+        Some(entity)
+    }
+    /// Number of live bindings.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.local.len()
+    }
+    /// Whether no bindings remain.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.local.is_empty()
+    }
+}
+/// Rejected predictive spawn registration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpawnError {
+    /// Spawn key already pending.
+    Duplicate,
+}
+/// Pending spawns ordered by deadline and then stable spawn key.
+#[derive(Debug, Clone)]
+pub struct PredictedSpawns<K> {
+    pending: BTreeMap<SpawnKey, (BeforeFrame, K)>,
+    deadlines: alloc::collections::BTreeSet<(BeforeFrame, SpawnKey)>,
+}
+impl<K> Default for PredictedSpawns<K> {
+    fn default() -> Self {
+        Self {
+            pending: BTreeMap::new(),
+            deadlines: alloc::collections::BTreeSet::new(),
+        }
+    }
+}
+impl<K> PredictedSpawns<K> {
+    /// Creates an empty registry.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+    /// Registers a predicted host entity until the supplied exclusive deadline.
+    pub fn insert(
+        &mut self,
+        key: SpawnKey,
+        local: K,
+        expires: BeforeFrame,
+    ) -> Result<(), SpawnError> {
+        if self.pending.contains_key(&key) {
+            return Err(SpawnError::Duplicate);
+        }
+        self.pending.insert(key, (expires, local));
+        self.deadlines.insert((expires, key));
+        Ok(())
+    }
+    /// Takes a matching prediction for adoption by the authoritative entity.
+    pub fn confirm(&mut self, key: SpawnKey) -> Option<K> {
+        let (expires, local) = self.pending.remove(&key)?;
+        self.deadlines.remove(&(expires, key));
+        Some(local)
+    }
+    /// Takes a rejected prediction for host cleanup.
+    pub fn reject(&mut self, key: SpawnKey) -> Option<K> {
+        self.confirm(key)
+    }
+    /// Appends expired predictions in deterministic order, reusing caller storage.
+    pub fn expire_into(&mut self, now: BeforeFrame, out: &mut Vec<(SpawnKey, K)>) {
+        while let Some(&(deadline, key)) = self.deadlines.first()
+            && deadline <= now
+        {
+            self.deadlines.pop_first();
+            if let Some((_, v)) = self.pending.remove(&key) {
+                out.push((key, v));
+            }
+        }
+    }
+    /// Number of outstanding predictions.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.pending.len()
+    }
+    /// Whether no predictions remain.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.pending.is_empty()
+    }
+}

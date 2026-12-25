@@ -528,6 +528,7 @@ impl Default for PollBudget {
 
 /// Summary returned by [`TransportDriver::poll`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[must_use]
 pub struct PollOutcome {
     /// Earliest future timestamp when the driver needs to be polled again.
     pub next_wakeup: Option<Timestamp>,
@@ -920,11 +921,48 @@ struct MuxRoute {
     mux_generation: u32,
 }
 
+/// Driver handle scoped to the originating multiplexer.
+#[derive(Debug)]
+pub struct DriverKey<D> {
+    mux: usize,
+    index: usize,
+    marker: core::marker::PhantomData<fn() -> D>,
+}
+impl<D> Copy for DriverKey<D> {}
+impl<D> Clone for DriverKey<D> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+trait TypedDriver: TransportDriver + core::any::Any {}
+impl<D: TransportDriver + 'static> TypedDriver for D {}
+enum Mounted {
+    Legacy(Box<dyn TransportDriver>),
+    Typed(Box<dyn TypedDriver>),
+}
+impl core::ops::Deref for Mounted {
+    type Target = dyn TransportDriver;
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Legacy(d) => d.as_ref(),
+            Self::Typed(d) => d.as_ref(),
+        }
+    }
+}
+impl core::ops::DerefMut for Mounted {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        match self {
+            Self::Legacy(d) => d.as_mut(),
+            Self::Typed(d) => d.as_mut(),
+        }
+    }
+}
 /// Multiplexes heterogeneous [`TransportDriver`] instances (e.g., Memory + WebTransport + Steam)
 /// into one unified generational [`SessionId`] namespace (ADR-0003).
 #[derive(Default)]
 pub struct TransportMux {
-    drivers: Vec<Box<dyn TransportDriver>>,
+    identity: usize,
+    drivers: Vec<Mounted>,
     routes: BTreeMap<u32, MuxRoute>,
     reverse: BTreeMap<(usize, SessionId), SessionId>,
     id_alloc: SessionIdAllocator,
@@ -937,6 +975,7 @@ impl TransportMux {
     #[must_use]
     pub const fn new() -> Self {
         Self {
+            identity: 0,
             drivers: Vec::new(),
             routes: BTreeMap::new(),
             reverse: BTreeMap::new(),
@@ -946,10 +985,46 @@ impl TransportMux {
         }
     }
 
+    /// Mounts a driver and retains its concrete type for later host access.
+    pub fn mount<D: TransportDriver + 'static>(&mut self, driver: D) -> DriverKey<D> {
+        use core::sync::atomic::{AtomicUsize, Ordering};
+        static NEXT: AtomicUsize = AtomicUsize::new(1);
+        if self.identity == 0 {
+            self.identity = NEXT.fetch_add(1, Ordering::Relaxed);
+        }
+        let index = self.drivers.len();
+        self.drivers.push(Mounted::Typed(Box::new(driver)));
+        DriverKey {
+            mux: self.identity,
+            index,
+            marker: core::marker::PhantomData,
+        }
+    }
+    /// Resolves a handle issued by this mux.
+    #[must_use]
+    pub fn driver_ref<D: 'static>(&self, key: DriverKey<D>) -> Option<&D> {
+        if self.identity != key.mux {
+            return None;
+        }
+        let Mounted::Typed(driver) = self.drivers.get(key.index)? else {
+            return None;
+        };
+        (driver.as_ref() as &dyn core::any::Any).downcast_ref()
+    }
+    /// Mutably borrows a mounted driver without invalidating its routes.
+    pub fn driver_mut<D: 'static>(&mut self, key: DriverKey<D>) -> Option<&mut D> {
+        if self.identity != key.mux {
+            return None;
+        }
+        let Mounted::Typed(driver) = self.drivers.get_mut(key.index)? else {
+            return None;
+        };
+        (driver.as_mut() as &mut dyn core::any::Any).downcast_mut()
+    }
     /// Registers a transport driver and returns its driver index.
     pub fn add_driver(&mut self, driver: Box<dyn TransportDriver>) -> usize {
         let idx = self.drivers.len();
-        self.drivers.push(driver);
+        self.drivers.push(Mounted::Legacy(driver));
         idx
     }
 
@@ -1561,3 +1636,7 @@ impl LazyFragmentPool {
         }
     }
 }
+
+impl core::error::Error for SendError {}
+/// Transport operation error.
+pub type TransportError = SendError;

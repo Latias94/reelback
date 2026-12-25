@@ -42,8 +42,7 @@ impl fmt::Display for EncodeError {
     }
 }
 
-#[cfg(feature = "std")]
-impl std::error::Error for EncodeError {}
+impl core::error::Error for EncodeError {}
 
 /// Typed error returned by untrusted wire readers and validators.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -97,8 +96,7 @@ impl fmt::Display for DecodeError {
     }
 }
 
-#[cfg(feature = "std")]
-impl std::error::Error for DecodeError {}
+impl core::error::Error for DecodeError {}
 
 /// Layered defense-in-depth resource caps applied to untrusted wire payloads (ADR-0002).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

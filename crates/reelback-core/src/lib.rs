@@ -131,12 +131,13 @@ pub use diagnostics::{
     StageDigestEntry, TelemetryEvent, TelemetrySink,
 };
 pub use identity::{
-    AuthorityBinding, EffectId, EntityKey, NetworkEntityId, PeerId, PeerProjection, ScopeId,
-    SessionEntitySlot, SessionId, SpawnKey,
+    AuthorityBinding, EffectId, EntityKey, EntityMap, EntityMapError, EntityResolver,
+    NetworkEntityId, PeerId, PeerProjection, PredictedSpawns, ScopeId, SessionEntitySlot,
+    SessionId, SpawnError, SpawnKey,
 };
 pub use interp::{
-    EntityInterpTrack, InterpConfig, InterpOutput, InterpTransformSample, SmoothingAction,
-    SnapshotInterpolationBuffer,
+    EntityInterpTrack, InterpConfig, InterpOutput, InterpTransformSample, InterpolationClock,
+    RenderTime, SmoothingAction, SnapshotInterpolationBuffer,
 };
 pub use memory_transport::{
     InMemoryClientDriver, InMemoryConfig, InMemoryConnector, InMemoryServerDriver,
@@ -164,37 +165,40 @@ pub use replication::{
     SentRecordMeta, ShadowSlot, ShadowTable, classify_reconcile_zone, decay_analog_input_mode_b,
 };
 pub use rollback::{
-    AbortDisposition, AdvanceOutcome, CheckpointAnchor, CheckpointDelayPolicy, ChecksumBasis,
-    ConfirmedEffectQueue, DesyncPolicy, DeterminismDiagnostics, DigestVerifyOutcome,
-    InputBundleLimits, InputPredictor, InputQueue, InsertInputOutcome, MissingConfirmedInput,
-    NonDestructiveOutcome, NonDestructiveReconcile, PeerInputAckState, PortableCheckpoint,
-    ReconcileKinematics, ReconcileOutcome, RemoteDigestSample, RepeatLastInputPredictor,
+    AbortDisposition, AdvanceOutcome, AuthoritativeDigest, AuthoritativePatch, CheckpointAnchor,
+    CheckpointDelayPolicy, ChecksumBasis, ConfirmedEffectQueue, DesyncPolicy,
+    DeterminismDiagnostics, DigestVerifyOutcome, EffectfulBackend, InputBundleLimits,
+    InputPredictor, InputQueue, InsertInputOutcome, MissingConfirmedInput, NonDestructiveOutcome,
+    NonDestructiveReconcile, PeerInputAckState, PortableCheckpoint, ReconcileKinematics,
+    ReconcileOutcome, RemoteDigestSample, RemoteInputError, RepeatLastInputPredictor,
     RescueFailure, RollbackAbort, RollbackAbortReason, RollbackBackend, RollbackConfig,
-    RollbackSession, SessionConfigError, SessionMode, SessionStatus, SettledPrefixEntry,
-    SettledPrefixLog, SnapshotRing, SubmitInputError, first_divergent_stage,
-    pack_adaptive_input_bundle,
+    RollbackSession, SessionConfigError, SessionError, SessionMode, SessionStatus,
+    SettledPrefixEntry, SettledPrefixLog, SimulationPass, SnapshotRing, StepContext,
+    SubmitInputError, first_divergent_stage, pack_adaptive_input_bundle,
+    pack_adaptive_input_bundle_into,
 };
 pub use room::{
-    ClientRoom, ClientRoomConfig, ClientRoomEvent, DUPLICATE_PEER_DISCONNECT_CODE,
+    AppMessage, AppMessageError, ClientEventRef, ClientRoom, ClientRoomConfig, ClientRoomEvent,
+    ComponentUpdate, CorrectionOutcome, CorrectionPlan, DUPLICATE_PEER_DISCONNECT_CODE,
     InputIngestOutcome, PeerInputBuffer, PeerInputBufferConfig, PeerStage,
     PredictedCorrectionResult, PredictedEntityController, PredictedPose,
     SCHEMA_MISMATCH_DISCONNECT_CODE, ServerRoom, ServerRoomConfig, ServerRoomEvent, SyncTier,
     WIRE_TAG_APP_MESSAGE, WIRE_TAG_CLIENT_IN_GAME, WIRE_TAG_CLIENT_INPUT,
     WIRE_TAG_CLIENT_INPUT_BUNDLE, WIRE_TAG_CLOCK_PING, WIRE_TAG_CLOCK_PONG, WIRE_TAG_FAST_ACK,
     WIRE_TAG_SCOPE_ACK, WIRE_TAG_SCOPE_LIFECYCLE, WIRE_TAG_SERVER_IN_GAME_ACK,
-    WIRE_TAG_SERVER_INPUT_ACK,
+    WIRE_TAG_SERVER_INPUT_ACK, decode_typed_app_message,
 };
 pub use timeline::{
     BeforeFrame, ClockDilationController, CompletedTick, InputDelayController, RttEstimator,
     Timestamp, VerificationFrontier,
 };
 pub use transport::{
-    AuthHook, BulkCapability, DisconnectReason, FastAckMessage, FragmentHeader, InboundMessage,
-    Lane, LaneTelemetry, LazyFragmentPool, LostRunTracker, OutboundMessage, PayloadLimits,
-    PollBudget, PollBudgetDecision, PollBudgetTracker, PollOutcome, RejectedMessage,
+    AuthHook, BulkCapability, DisconnectReason, DriverKey, FastAckMessage, FragmentHeader,
+    InboundMessage, Lane, LaneTelemetry, LazyFragmentPool, LostRunTracker, OutboundMessage,
+    PayloadLimits, PollBudget, PollBudgetDecision, PollBudgetTracker, PollOutcome, RejectedMessage,
     ReliabilityOwner, SendError, SequentialAuthHook, SessionIdAllocator, TransportCapabilities,
-    TransportDriver, TransportEvent, TransportMux, TransportTelemetry, UnreliableCapability,
-    drain_session_fenced_events,
+    TransportDriver, TransportError, TransportEvent, TransportMux, TransportTelemetry,
+    UnreliableCapability, drain_session_fenced_events,
 };
 
 pub mod arena;
@@ -205,5 +209,26 @@ pub use arena::{
     WIRE_TAG_ARENA_INPUT_ACK, WIRE_TAG_ARENA_INPUT_BUNDLE,
 };
 pub use replay::{
-    REELBACK_REPLAY_MAGIC, ReplayHeader, ReplayPlayer, ReplayRecordKind, ReplayRecorder,
+    REELBACK_REPLAY_MAGIC, ReplayHeader, ReplayPlayer, ReplayRecordKind, ReplayRecordRef,
+    ReplayRecorder,
 };
+
+macro_rules! debug_error {
+    ($($ty:ty),*) => {$(
+        impl core::fmt::Display for $ty {
+            fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+                write!(f, "{} ({self:?})", stringify!($ty))
+            }
+        }
+        impl core::error::Error for $ty {}
+    )*};
+}
+debug_error!(
+    EntityMapError,
+    SpawnError,
+    ArenaRoomError,
+    SubmitInputError,
+    RemoteInputError,
+    AppMessageError
+);
+impl core::error::Error for ReplicationError {}

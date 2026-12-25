@@ -379,7 +379,7 @@ enum Mode {
 
 #[test]
 fn enum_ordinals_and_custom_discriminants_obey_both_gates() {
-    #[derive(Debug, PartialEq, ReplicateEnum)]
+    #[derive(Debug, Copy, Clone, PartialEq, ReplicateEnum)]
     enum Single {
         Only,
     }
@@ -776,4 +776,40 @@ fn optional_scalar_gates_and_positive_cell_origin() {
     );
     state.scale = Some(0.5);
     check_wire_sequence(&[state, Inputs::default()]);
+}
+
+#[test]
+fn enum_order_is_part_of_component_and_handshake_identity() {
+    use reelback_wire::ReplicatedEnum;
+    #[derive(Debug, Clone, Copy, PartialEq, ReplicateEnum)]
+    enum Reverse {
+        Moving,
+        Idle,
+        Waiting,
+    }
+    #[derive(Replicate)]
+    #[reelback(name = "Protocol", version = 1)]
+    struct A {
+        #[reelback(enum_u32)]
+        mode: Mode,
+    }
+    #[derive(Replicate)]
+    #[reelback(name = "Protocol", version = 1)]
+    struct B {
+        #[reelback(enum_u32)]
+        mode: Reverse,
+    }
+    assert_eq!(Mode::VARIANT_NAMES, ["Idle", "Moving", "Waiting"]);
+    assert_eq!(Mode::Moving.to_wire(), 1);
+    assert_eq!(Mode::from_wire(3), Err(DecodeError::ValueOutOfRange));
+    assert_ne!(Mode::VARIANT_SIGNATURE, Reverse::VARIANT_SIGNATURE);
+    let mut a = SchemaTable::new();
+    let mut b = SchemaTable::new();
+    a.register_replicated::<A>().unwrap();
+    b.register_replicated::<B>().unwrap();
+    assert_ne!(a.fingerprint(), b.fingerprint());
+    assert_ne!(
+        A::component_schema().unwrap().fingerprint(),
+        B::component_schema().unwrap().fingerprint()
+    );
 }

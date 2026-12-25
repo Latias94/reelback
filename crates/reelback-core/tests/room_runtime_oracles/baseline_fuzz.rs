@@ -291,8 +291,8 @@ fn server_client_room_stateful_baseline_parity_fuzz() {
                 }
             }
 
-            server.poll(now, PollBudget::default(), &mut s_evs);
-            client.poll(now, PollBudget::default(), &mut c_evs);
+            let _ = server.poll(now, PollBudget::default(), &mut s_evs);
+            let _ = client.poll(now, PollBudget::default(), &mut c_evs);
             if client.session_id().is_some() && client.stage() == PeerStage::Loading {
                 client.signal_in_game().unwrap();
             }
@@ -325,8 +325,8 @@ fn server_client_room_stateful_baseline_parity_fuzz() {
         for tick in 161..=220u64 {
             now_ms += 25; // advance past backoff retry intervals so dropped resyncs fire cleanly!
             let now = Timestamp::from_millis(now_ms);
-            server.poll(now, PollBudget::default(), &mut s_evs);
-            client.poll(now, PollBudget::default(), &mut c_evs);
+            let _ = server.poll(now, PollBudget::default(), &mut s_evs);
+            let _ = client.poll(now, PollBudget::default(), &mut c_evs);
             server
                 .broadcast_tick(
                     CompletedTick(tick),
