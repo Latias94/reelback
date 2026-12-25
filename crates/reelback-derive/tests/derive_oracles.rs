@@ -1,9 +1,10 @@
 //! Oracle tests for `#[derive(Replicate)]` integrating with `SchemaTable` and delta bit-codecs.
 
-use reelback_derive::Replicate;
+use reelback_derive::{Replicate, ReplicateEnum};
 use reelback_wire::{
-    BitReader, BitWriter, BudgetTracker, DecodeBudget, DecodeError, EncodeError, ReplicateShadow,
-    SchemaTable, ViewMask, decode_component, encode_component_delta, encode_component_full,
+    BitReader, BitWriter, BudgetTracker, DecodeBudget, DecodeError, EncodeError, FieldKind,
+    ReplicateShadow, SchemaTable, ViewMask, decode_component, encode_component_delta,
+    encode_component_full,
 };
 
 #[derive(Debug, Clone, PartialEq, Replicate)]
@@ -366,4 +367,413 @@ mod hygiene_and_partial_view {
         manual.apply_shadow_for_view(&[9], ViewMask::ALL).unwrap();
         assert_eq!(manual.0, 9);
     }
+}
+
+#[derive(Debug, Copy, Clone, PartialEq, ReplicateEnum)]
+#[repr(u16)]
+enum Mode {
+    Idle = 7,
+    Moving = 25,
+    Waiting = 99,
+}
+
+#[test]
+fn enum_ordinals_and_custom_discriminants_obey_both_gates() {
+    #[derive(Debug, PartialEq, ReplicateEnum)]
+    enum Single {
+        Only,
+    }
+    assert_eq!(Single::REELBACK_ENUM_MAX, 0);
+    assert_eq!(Single::from_wire_u32(0), Some(Single::Only));
+    assert_eq!(Single::from_wire_u32(1), None);
+    assert_eq!(Mode::REELBACK_ENUM_MAX, 2);
+    for (raw, value) in [(0, Mode::Idle), (1, Mode::Moving), (2, Mode::Waiting)] {
+        assert_eq!(u32::from(value), raw);
+        assert_eq!(Mode::try_from(raw), Ok(value));
+    }
+    assert!(Mode::try_from(3).is_err());
+
+    #[derive(Debug, Copy, Clone, PartialEq)]
+    struct Sparse(u32);
+    impl From<Sparse> for u32 {
+        fn from(v: Sparse) -> Self {
+            v.0
+        }
+    }
+    impl TryFrom<u32> for Sparse {
+        type Error = ();
+        fn try_from(raw: u32) -> Result<Self, ()> {
+            match raw {
+                0 | 2 | 4 => Ok(Self(raw)),
+                _ => Err(()),
+            }
+        }
+    }
+    const LIMIT: u32 = 1;
+    #[derive(Debug, PartialEq, Replicate)]
+    struct Pair {
+        #[reelback(enum_u32, residual_bits = 3, view = "owner")]
+        mode: Mode,
+        #[reelback(enum_u32(max = LIMIT + 1))]
+        code: Sparse,
+    }
+    let schema = Pair::component_schema().unwrap();
+    let field = schema.fields()[0];
+    assert_eq!(field.kind, FieldKind::BoundedU32 { min: 0, max: 2 });
+    assert_eq!(field.residual_bits, 3);
+    assert_eq!(field.view_mask, ViewMask::OWNER);
+    let mut state = Pair {
+        mode: Mode::Moving,
+        code: Sparse(2),
+    };
+    let mut words = [0; 2];
+    state.encode_shadow(&mut words).unwrap();
+    assert_eq!(words, [1, 2]);
+    assert_eq!(Pair::decode_shadow(&words).unwrap(), state);
+    // 1 is a hole in the mapping. 4 is convertible but exceeds the field limit.
+    for bad in [[3, 2], [1, 1], [1, 4]] {
+        assert_eq!(Pair::decode_shadow(&bad), Err(DecodeError::ValueOutOfRange));
+    }
+    state.code = Sparse(4);
+    assert_eq!(
+        state.encode_shadow(&mut words),
+        Err(EncodeError::ValueOutOfRange)
+    );
+}
+
+/// Encode a full frame followed by deltas against the last *received* words.
+fn check_wire_sequence<T: ReplicateShadow + PartialEq + core::fmt::Debug>(states: &[T]) {
+    let mut table = SchemaTable::new();
+    let id = table.register_replicated::<T>().unwrap().id();
+    let schema = table.get(id).unwrap();
+    assert_eq!(T::word_count().unwrap(), schema.word_count());
+    let mut baseline: Option<Vec<u32>> = None;
+    for state in states {
+        let mut words = vec![u32::MAX; schema.word_count()];
+        state.encode_shadow(&mut words).unwrap();
+        let mut bytes = [0; 512];
+        let mut writer = BitWriter::new(&mut bytes);
+        if let Some(base) = baseline.as_deref() {
+            assert!(
+                encode_component_delta(
+                    schema,
+                    base,
+                    &words,
+                    ViewMask::ALL,
+                    ViewMask::ALL,
+                    true,
+                    &mut writer
+                )
+                .unwrap()
+            );
+        } else {
+            encode_component_full(schema, &words, ViewMask::ALL, &mut writer).unwrap();
+        }
+        let len = writer.finish().unwrap();
+        let mut reader = BitReader::new(&bytes[..len]);
+        let mut received = vec![0; words.len()];
+        decode_component(
+            schema,
+            baseline.as_deref(),
+            ViewMask::ALL,
+            &mut reader,
+            &mut BudgetTracker::new(DecodeBudget::default()),
+            &mut received,
+        )
+        .unwrap();
+        reader.finish().unwrap();
+        assert_eq!(received, words);
+        assert_eq!(&T::decode_shadow(&received).unwrap(), state);
+        baseline = Some(received);
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Replicate)]
+#[reelback(crate_path = "custom_wire_alias::wire_reexport")]
+struct Arrays {
+    #[reelback(bool)]
+    enabled: [bool; 1],
+    #[reelback(bounded_u32(min = 10, max = 100), name = "hp", residual_bits = 4)]
+    health: [u32; 3],
+    #[reelback(bounded_i32(min = -20, max = 20))]
+    velocity: [i32; 2],
+    #[reelback(unit_i16)]
+    normal: [i16; 2],
+    #[reelback(quat32)]
+    rot: [u32; 2],
+    #[reelback(quat62)]
+    precise: [u64; 2],
+    #[reelback(dyadic_i64(frac_bits = 8, cell_bits = 12, cell_min = -20, cell_max = 20))]
+    position: [i64; 2],
+    #[reelback(sim_f32)]
+    speed: [f32; 2],
+    #[reelback(entity_ref)]
+    ids: [u64; 2],
+    #[reelback(enum_u32)]
+    modes: [Mode; 2],
+    #[reelback(interned_id(bits = 5), view = "owner")]
+    skins: [u32; 2],
+}
+
+#[test]
+fn arrays_expand_in_order_and_apply_atomically_across_word_widths() {
+    let schema = Arrays::component_schema().unwrap();
+    assert_eq!(schema.fields().len(), 22);
+    assert_eq!(schema.word_count(), 28);
+    assert_eq!(schema.fields()[0].name, "enabled_0");
+    for (i, field) in schema.fields()[1..4].iter().enumerate() {
+        assert_eq!(field.name, format!("hp_{i}"));
+        assert_eq!(field.kind, FieldKind::BoundedU32 { min: 10, max: 100 });
+        assert_eq!(field.view_mask, ViewMask::PUBLIC);
+        assert_eq!(field.residual_bits, 4);
+    }
+    let initial = Arrays {
+        enabled: [true],
+        health: [10, 93, 100],
+        velocity: [-20, 19],
+        normal: [-123, 456],
+        rot: [3, 2],
+        precise: [3, 1 << 44],
+        position: [-8191, 4095],
+        speed: [0.5, -1.5],
+        ids: [u64::MAX, 7 << 40],
+        modes: [Mode::Idle, Mode::Moving],
+        skins: [3, 31],
+    };
+    let mut next = initial.clone();
+    next.health[1] -= 2;
+    next.position[1] += 2;
+    next.modes[1] = Mode::Waiting;
+    next.skins[0] = 1;
+    check_wire_sequence(&[initial.clone(), next.clone()]);
+    let mut words = [0; 28];
+    next.encode_shadow(&mut words).unwrap();
+    let mut target = initial.clone();
+    words[27] = 32;
+    target
+        .apply_shadow_for_view(&words, ViewMask::PUBLIC)
+        .unwrap();
+    assert_eq!(
+        target,
+        Arrays {
+            skins: initial.skins,
+            ..next.clone()
+        }
+    );
+    target = initial.clone();
+    assert_eq!(
+        target.apply_shadow_for_view(&words, ViewMask::ALL),
+        Err(DecodeError::ValueOutOfRange)
+    );
+    assert_eq!(target, initial);
+    words[25] = 3;
+    assert_eq!(
+        target.apply_shadow_for_view(&words, ViewMask::PUBLIC),
+        Err(DecodeError::ValueOutOfRange)
+    );
+    assert_eq!(target, initial);
+    next.normal[1] = i16::MIN;
+    assert_eq!(
+        next.encode_shadow(&mut words),
+        Err(EncodeError::InvalidQuantizedState)
+    );
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Replicate)]
+struct Options {
+    #[reelback(bounded_u32(min = 10, max = 20), name = "hp", residual_bits = 3)]
+    health: Option<u32>,
+    #[reelback(bounded_i32(min = -40, max = -20))]
+    delta: core::option::Option<i32>,
+    #[reelback(quat32)]
+    rot: std::option::Option<u32>,
+    #[reelback(quat62)]
+    precise: ::core::option::Option<u64>,
+    #[reelback(enum_u32)]
+    mode: Option<Mode>,
+    #[reelback(dyadic_i64(frac_bits = 8, cell_bits = 12, cell_min = -20, cell_max = -10), view = "owner", residual_bits = 6)]
+    secret: Option<i64>,
+}
+
+#[test]
+fn optional_payloads_use_valid_canonical_words_and_roundtrip_both_transitions() {
+    let schema = Options::component_schema().unwrap();
+    assert_eq!(schema.fields().len(), 12);
+    let fields = schema.fields();
+    assert_eq!(fields[0].name, "hp_present");
+    assert_eq!(fields[0].kind, FieldKind::Bool);
+    assert_eq!(fields[0].residual_bits, 0);
+    assert_eq!(fields[1].name, "hp_value");
+    assert_eq!(fields[1].residual_bits, 3);
+    assert_eq!(fields[10].view_mask, ViewMask::OWNER);
+    assert_eq!(fields[11].view_mask, ViewMask::OWNER);
+    assert_eq!(fields[10].residual_bits, 0);
+    assert_eq!(fields[11].residual_bits, 6);
+    let absent = Options::default();
+    let mut words = [u32::MAX; 14];
+    absent.encode_shadow(&mut words).unwrap();
+    assert_eq!(
+        words,
+        [
+            0,
+            0,
+            0,
+            0,
+            0,
+            3,
+            0,
+            3,
+            0,
+            0,
+            0,
+            0,
+            (-20i32 << 12) as u32,
+            u32::MAX
+        ]
+    );
+    assert_eq!(Options::decode_shadow(&words).unwrap(), absent);
+    let present = Options {
+        health: Some(12),
+        delta: Some(-22),
+        rot: Some(2),
+        precise: Some(1 << 43),
+        mode: Some(Mode::Moving),
+        secret: Some((-20 << 12) + 7),
+    };
+    let mut partial = present.clone();
+    partial.mode = None;
+    partial.health = None;
+    check_wire_sequence(&[absent.clone(), present.clone(), partial, absent.clone()]);
+    let mut target = present;
+    target
+        .apply_shadow_for_view(&words, ViewMask::PUBLIC)
+        .unwrap();
+    assert_eq!(
+        target,
+        Options {
+            secret: Some((-20 << 12) + 7),
+            ..Options::default()
+        }
+    );
+    target
+        .apply_shadow_for_view(&words, ViewMask::OWNER)
+        .unwrap();
+    assert_eq!(target, absent);
+}
+
+#[test]
+fn absent_payloads_still_validate_and_hidden_options_are_untouched() {
+    let absent = Options::default();
+    let mut words = [0; 14];
+    absent.encode_shadow(&mut words).unwrap();
+    let initial = Options {
+        health: Some(18),
+        secret: Some(-65536),
+        ..Options::default()
+    };
+    for (index, bad, error) in [
+        (0, 2, DecodeError::ValueOutOfRange),
+        (1, 11, DecodeError::ValueOutOfRange),
+        (3, 21, DecodeError::ValueOutOfRange),
+        (5, 512 << 2, DecodeError::ReservedCode),
+        (8, 1 << 30, DecodeError::ValueOutOfRange),
+        (10, 3, DecodeError::ValueOutOfRange),
+        (11, 2, DecodeError::ValueOutOfRange),
+        (13, 0, DecodeError::ValueOutOfRange),
+    ] {
+        let mut bad_words = words;
+        bad_words[index] = bad;
+        assert_eq!(Options::decode_shadow(&bad_words), Err(error));
+        let mut target = initial.clone();
+        assert_eq!(
+            target.apply_shadow_for_view(&bad_words, ViewMask::ALL),
+            Err(error)
+        );
+        assert_eq!(target, initial);
+        if index >= 11 {
+            target
+                .apply_shadow_for_view(&bad_words, ViewMask::PUBLIC)
+                .unwrap();
+            assert_eq!(target.health, None);
+            assert_eq!(target.secret, initial.secret);
+        }
+    }
+    // An in-domain value with a clear presence bit is valid, and still decodes as None.
+    words[1] = 4;
+    assert_eq!(Options::decode_shadow(&words).unwrap(), absent);
+    let bad = Options {
+        health: Some(9),
+        ..Options::default()
+    };
+    assert_eq!(
+        bad.encode_shadow(&mut words),
+        Err(EncodeError::ValueOutOfRange)
+    );
+    let bad = Options {
+        precise: Some(1 << 62),
+        ..Options::default()
+    };
+    assert_eq!(
+        bad.encode_shadow(&mut words),
+        Err(EncodeError::InvalidQuantizedState)
+    );
+}
+
+#[test]
+fn sixty_four_expanded_fields_can_occupy_more_than_sixty_four_words() {
+    #[derive(Debug, PartialEq, Replicate)]
+    struct Links {
+        #[reelback(entity_ref)]
+        refs: [u64; 64],
+    }
+    let schema = Links::component_schema().unwrap();
+    assert_eq!(schema.fields()[63].name, "refs_63");
+    assert_eq!(schema.word_count(), 128);
+    let state = Links {
+        refs: core::array::from_fn(|i| (i as u64) << 40),
+    };
+    let mut words = [0; 128];
+    state.encode_shadow(&mut words).unwrap();
+    assert_eq!(Links::decode_shadow(&words).unwrap(), state);
+}
+
+#[test]
+fn optional_scalar_gates_and_positive_cell_origin() {
+    #[derive(Debug, Default, PartialEq, Replicate)]
+    struct Inputs {
+        #[reelback(bool)]
+        active: Option<bool>,
+        #[reelback(unit_i16)]
+        axis: Option<i16>,
+        #[reelback(sim_f32)]
+        scale: Option<f32>,
+        #[reelback(entity_ref)]
+        parent: Option<u64>,
+        #[reelback(interned_id(bits = 8))]
+        id: Option<u32>,
+        #[reelback(dyadic_i64(frac_bits = 8, cell_bits = 12, cell_min = 10, cell_max = 12))]
+        x: Option<i64>,
+    }
+    let mut words = [u32::MAX; 14];
+    Inputs::default().encode_shadow(&mut words).unwrap();
+    assert_eq!(words, [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 10 << 12, 0]);
+    words[5] = f32::NAN.to_bits();
+    assert_eq!(
+        Inputs::decode_shadow(&words),
+        Err(DecodeError::NonFiniteFloat)
+    );
+    let mut state = Inputs {
+        active: Some(false),
+        axis: Some(-123),
+        scale: Some(f32::INFINITY),
+        parent: Some(1 << 45),
+        id: Some(255),
+        x: Some(11 << 12),
+    };
+    assert_eq!(
+        state.encode_shadow(&mut words),
+        Err(EncodeError::NonFiniteFloat)
+    );
+    state.scale = Some(0.5);
+    check_wire_sequence(&[state, Inputs::default()]);
 }
