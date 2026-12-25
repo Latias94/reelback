@@ -195,3 +195,14 @@ pub use transport::{
     TransportDriver, TransportEvent, TransportMux, TransportTelemetry, UnreliableCapability,
     drain_session_fenced_events,
 };
+
+pub mod arena;
+pub mod replay;
+
+pub use arena::{
+    ArenaRoom, ArenaRoomError, ArenaRoomEvent, InputCodec, WIRE_TAG_ARENA_DIGEST,
+    WIRE_TAG_ARENA_INPUT_ACK, WIRE_TAG_ARENA_INPUT_BUNDLE,
+};
+pub use replay::{
+    REELBACK_REPLAY_MAGIC, ReplayHeader, ReplayPlayer, ReplayRecordKind, ReplayRecorder,
+};

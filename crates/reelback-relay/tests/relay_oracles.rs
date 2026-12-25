@@ -1077,3 +1077,79 @@ mod scripted {
         assert_eq!(run(false), run(true));
     }
 }
+
+#[test]
+fn relay_client_roundtrip_and_automatic_failover_ack() {
+    use reelback_relay::{RelayClient, RelayClientEvent as Event};
+    let network = SimNetwork::new(122);
+    let mut server = network.create_endpoint();
+    let one = network.create_endpoint();
+    let two = network.create_endpoint();
+    let (s1, c1) = network.connect_pair(&server, &one, LinkProfile::lan(), LinkProfile::lan());
+    let (s2, _) = network.connect_pair(&server, &two, LinkProfile::lan(), LinkProfile::lan());
+    let mut relay = RoomRelayServer::new(RelayConfig::default(), PeerId(1)).unwrap();
+    relay.bind_session_peer(s1, PeerId(1)).unwrap();
+    relay.bind_session_peer(s2, PeerId(2)).unwrap();
+    let mut a = RelayClient::new(one);
+    let mut b = RelayClient::new(two);
+    let mut tick = 0;
+    let mut pump = |a: &mut RelayClient<SimDriver>,
+                    b: &mut RelayClient<SimDriver>,
+                    relay: &mut RoomRelayServer| {
+        let (mut ae, mut be) = (vec![], vec![]);
+        for _ in 0..4 {
+            tick += 1;
+            let now = Timestamp::from_millis(tick * 25);
+            a.poll(now, PollBudget::default(), &mut ae);
+            b.poll(now, PollBudget::default(), &mut be);
+            relay.tick(&mut server, now, BeforeFrame(tick), PollBudget::default());
+            server.flush(now);
+        }
+        (ae, be)
+    };
+    let (ae, _) = pump(&mut a, &mut b, &mut relay);
+    assert!(ae.iter().any(|e| matches!(e, Event::Connected { .. })));
+    let entity = EntityKey::new(NetworkEntityId::new(7).unwrap(), 0);
+    a.register_entity(entity, [0.0; 3]).unwrap();
+    pump(&mut a, &mut b, &mut relay);
+    assert_eq!(b.lease(entity).unwrap().owner, PeerId(1));
+    b.request_guest_lease(entity, 1).unwrap();
+    pump(&mut a, &mut b, &mut relay);
+    let grant = b.lease(entity).unwrap();
+    assert_eq!(grant.owner, PeerId(2));
+    a.authorize_teleport(entity).unwrap();
+    pump(&mut a, &mut b, &mut relay);
+    assert_eq!(b.teleport_epoch(entity), 1);
+    b.send_state_update(entity, [100.0, 0.0, 0.0], b"crate")
+        .unwrap();
+    a.send_collaborator_pull(entity, [1.0, 0.0, 0.0], 3)
+        .unwrap();
+    let (ae, be) = pump(&mut a, &mut b, &mut relay);
+    assert!(ae.iter().any(|e| matches!(
+        e,
+        Event::RemoteStateUpdated { authority_epoch, teleport_epoch: 1, payload, .. }
+            if *authority_epoch == grant.authority_epoch && payload == b"crate"
+    )));
+    assert!(be.iter().any(
+        |e| matches!(e, Event::CollaboratorPullReceived { entity: key, .. } if *key == entity)
+    ));
+    b.release_authority(entity).unwrap();
+    pump(&mut a, &mut b, &mut relay);
+    assert_eq!(b.lease(entity).unwrap().owner, PeerId(1));
+    a.driver_mut()
+        .disconnect(c1, DisconnectReason::LocalClose(0));
+    let (_, be) = pump(&mut a, &mut b, &mut relay);
+    assert!(be.iter().any(|e| matches!(
+        e,
+        Event::TopologySynced {
+            session_owner: PeerId(2),
+            ..
+        }
+    )));
+    assert_eq!(b.session_owner(), Some(PeerId(2)));
+    assert_eq!(b.topology_epoch(), relay.authority().topology_epoch());
+    assert!(!relay.authority().barrier().is_active());
+    assert_eq!(relay.stats().barrier_evictions, 0);
+    assert!(a.lease(entity).is_none());
+    assert!(a.session_id().is_none());
+}
