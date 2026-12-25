@@ -43,27 +43,79 @@ impl Default for RelayServerConfig {
 #[derive(Default, Clone, Copy)]
 struct SnapshotCursor {
     topology_sent: bool,
+    // High-water mark of the forward scan, unchanged by a dirty replay.
     last_grant: Option<EntityKey>,
     teleport_pending: bool,
-    state_pending: bool,
+    state_pending: Option<EntityKey>,
 }
 
-impl SnapshotCursor {
-    fn covers_state(&self, entity: EntityKey) -> bool {
-        Some(entity) > self.last_grant || (self.state_pending && Some(entity) == self.last_grant)
-    }
+#[derive(Default)]
+struct SnapshotSyncState {
+    cursor: SnapshotCursor,
+    // A subset of registered keys (bounded by max_entities). Despawn removes the key.
+    dirty_behind_cursor: BTreeSet<EntityKey>,
+}
 
+impl SnapshotSyncState {
     fn covers(&self, message: &RelayWireMessage) -> bool {
+        let pending =
+            |key| Some(key) > self.cursor.last_grant || self.dirty_behind_cursor.contains(&key);
         match message {
-            RelayWireMessage::AuthorityGrant { binding } => Some(binding.entity) > self.last_grant,
+            RelayWireMessage::AuthorityGrant { binding } => pending(binding.entity),
             RelayWireMessage::TeleportAuthorized { entity, .. } => {
-                Some(*entity) > self.last_grant
-                    || (self.teleport_pending && Some(*entity) == self.last_grant)
+                pending(*entity)
+                    || (self.cursor.teleport_pending && Some(*entity) == self.cursor.state_pending)
             }
             RelayWireMessage::TopologyReady { .. } => true,
             _ => false,
         }
     }
+}
+
+// Probe a copy so backpressure cannot spend another peer's allowance. Preserve
+// oversized-frame diagnostics even when the frame never reaches the driver.
+fn provisional_budget(budget: &mut PollBudgetTracker, bytes: usize) -> Option<PollBudgetTracker> {
+    let mut next = *budget;
+    match next.try_consume(bytes) {
+        PollBudgetDecision::Accept => Some(next),
+        PollBudgetDecision::OversizedForBudget { min_bytes } => {
+            budget.record_blocked(min_bytes);
+            None
+        }
+        _ => None,
+    }
+}
+
+enum SendStep {
+    Skipped,
+    Sent,
+    SentWithMore,
+}
+
+// Start after the previous successful send, even if that peer has since left.
+// Only peers that made progress and have more work enter the next round.
+fn drain_round_robin(
+    peers: &mut Vec<PeerId>,
+    mut after: Option<PeerId>,
+    budget: &mut PollBudgetTracker,
+    mut send_one: impl FnMut(PeerId, &mut PollBudgetTracker) -> SendStep,
+) -> Option<PeerId> {
+    let split = peers.partition_point(|&peer| Some(peer) <= after);
+    peers.rotate_left(split);
+    while !peers.is_empty() && !budget.events_exhausted() {
+        peers.retain(|&peer| {
+            if budget.events_exhausted() {
+                return false;
+            }
+            let step = send_one(peer, budget);
+            if matches!(step, SendStep::Skipped) {
+                return false;
+            }
+            after = Some(peer);
+            matches!(step, SendStep::SentWithMore)
+        });
+    }
+    after
 }
 
 /// Diagnostic record emitted whenever the relay rejects an invalid or unauthorized peer message.
@@ -98,13 +150,16 @@ pub struct RoomRelayServer {
     session_to_peer: BTreeMap<SessionId, PeerId>,
     peer_to_session: BTreeMap<PeerId, SessionId>,
     pending_control: BTreeMap<PeerId, VecDeque<(u32, OutboundMessage)>>,
+    control_after: Option<PeerId>,
+    snapshot_after: Option<PeerId>,
+    blocked_this_tick: BTreeSet<PeerId>,
     limits: RelayServerConfig,
     states: BTreeMap<EntityKey, RelayStateSample>,
     cached_bytes: usize,
     barrier_announced: bool,
     // Range seeks avoid materializing a room-sized lease vector for every new peer.
     registered: BTreeSet<EntityKey>,
-    snapshots: BTreeMap<PeerId, SnapshotCursor>,
+    snapshots: BTreeMap<PeerId, SnapshotSyncState>,
     recipients: Vec<PeerId>,
     failures: BTreeMap<PeerId, SessionId>,
     last_pull_tick: Option<BeforeFrame>,
@@ -128,7 +183,8 @@ impl RoomRelayServer {
         initial_owner: PeerId,
         limits: RelayServerConfig,
     ) -> Result<Self, RelayError> {
-        if limits.max_state_payload_bytes > MAX_RELAY_STATE_PAYLOAD
+        if initial_owner == PeerId::SERVER
+            || limits.max_state_payload_bytes > MAX_RELAY_STATE_PAYLOAD
             || u32::try_from(config.max_entities).is_err()
         {
             return Err(RelayError::InvalidConfig);
@@ -143,6 +199,9 @@ impl RoomRelayServer {
             session_to_peer: BTreeMap::new(),
             peer_to_session: BTreeMap::new(),
             pending_control: BTreeMap::new(),
+            control_after: None,
+            snapshot_after: None,
+            blocked_this_tick: BTreeSet::new(),
             registered: BTreeSet::new(),
             snapshots: BTreeMap::new(),
             failures: BTreeMap::new(),
@@ -190,6 +249,9 @@ impl RoomRelayServer {
         session: SessionId,
         peer: PeerId,
     ) -> Result<(), RelayError> {
+        if peer == PeerId::SERVER {
+            return Err(RelayError::UnauthorizedPeer);
+        }
         if let Some(&existing_peer) = self.session_to_peer.get(&session) {
             if existing_peer != peer {
                 return Err(RelayError::UnauthorizedPeer);
@@ -205,7 +267,7 @@ impl RoomRelayServer {
         self.peer_to_session.insert(peer, session);
         // Reassignments on the first join are already included in the cursor.
         self.authority.join_peer(peer);
-        self.snapshots.insert(peer, SnapshotCursor::default());
+        self.snapshots.insert(peer, SnapshotSyncState::default());
         Ok(())
     }
 
@@ -298,7 +360,7 @@ impl RoomRelayServer {
         self.pending_control.clear();
         self.barrier_announced = false;
         for &peer in self.peer_to_session.keys() {
-            self.snapshots.insert(peer, SnapshotCursor::default());
+            self.snapshots.insert(peer, SnapshotSyncState::default());
         }
     }
 
@@ -307,9 +369,10 @@ impl RoomRelayServer {
     fn next_snapshot_frame(
         &self,
         peer: PeerId,
-        mut cursor: SnapshotCursor,
+        sync: &SnapshotSyncState,
     ) -> Result<(Vec<u8>, Option<SnapshotCursor>), RelayCodecError> {
         use core::ops::Bound::{Excluded, Unbounded};
+        let mut cursor = sync.cursor;
         let topology_epoch = self.authority.topology_epoch();
         if !cursor.topology_sent {
             cursor.topology_sent = true;
@@ -322,7 +385,10 @@ impl RoomRelayServer {
         }
         if cursor.teleport_pending {
             cursor.teleport_pending = false;
-            if let Some(lease) = cursor.last_grant.and_then(|key| self.authority.lease(key)) {
+            if let Some(lease) = cursor
+                .state_pending
+                .and_then(|key| self.authority.lease(key))
+            {
                 let teleport = RelayWireMessage::TeleportAuthorized {
                     entity: lease.binding.entity,
                     teleport_epoch: lease.teleport_epoch,
@@ -330,21 +396,25 @@ impl RoomRelayServer {
                 return Ok((encode_relay_message(&teleport)?, Some(cursor)));
             }
         }
-        if cursor.state_pending {
-            cursor.state_pending = false;
-            if let Some(state) = cursor.last_grant.and_then(|key| self.latest_state(key)) {
-                return Ok((encode_snapshot(state)?, Some(cursor)));
-            }
+        if let Some(key) = cursor.state_pending.take()
+            && let Some(state) = self.latest_state(key)
+        {
+            return Ok((encode_snapshot(state)?, Some(cursor)));
         }
         let start = cursor.last_grant.map_or(Unbounded, Excluded);
-        if let Some(&key) = self.registered.range((start, Unbounded)).next() {
+        if let Some(&key) = self
+            .registered
+            .range((start, Unbounded))
+            .next()
+            .or_else(|| sync.dirty_behind_cursor.first())
+        {
             let lease = self
                 .authority
                 .lease(key)
                 .ok_or(RelayCodecError::Malformed)?;
-            cursor.last_grant = Some(key);
+            cursor.last_grant = cursor.last_grant.max(Some(key));
             cursor.teleport_pending = lease.teleport_epoch > 0;
-            cursor.state_pending = true;
+            cursor.state_pending = Some(key);
             let grant = RelayWireMessage::AuthorityGrant {
                 binding: lease.binding,
             };
@@ -364,53 +434,86 @@ impl RoomRelayServer {
         budget: &mut PollBudgetTracker,
     ) {
         let mut peers = core::mem::take(&mut self.recipients);
-        peers.clear();
-        peers.extend(self.snapshots.keys().copied());
-        // Send headers first so one large replay cannot delay another peer's ACK.
+        // Complete one header round before spending any remaining slots on pages.
         for headers_only in [true, false] {
-            for &peer in &peers {
-                if budget.events_exhausted() {
-                    break;
-                }
-                let Some(&session) = self.peer_to_session.get(&peer) else {
-                    self.snapshots.remove(&peer);
-                    continue;
-                };
-                while let Some(&cursor) = self.snapshots.get(&peer) {
-                    if headers_only == cursor.topology_sent
-                        || self.pending_control.contains_key(&peer)
-                        || self.failures.contains_key(&peer)
-                        || budget.events_exhausted()
-                    {
-                        break;
-                    }
-                    let Ok((payload, next)) = self.next_snapshot_frame(peer, cursor) else {
-                        self.failures.insert(peer, session);
-                        break;
-                    };
-                    if budget.try_consume(payload.len()) != PollBudgetDecision::Accept {
-                        break;
-                    }
-                    // The cursor itself is the retry record. Queuing a frozen frame here
-                    // could replay a stale sample after a handoff or despawn.
-                    if let Err(rejected) =
-                        driver.try_send(session, OutboundMessage::reliable_ordered(payload))
-                    {
-                        if rejected.error != SendError::WouldBlock {
-                            self.failures.insert(peer, session);
-                        }
-                        break;
-                    }
-                    if let Some(next) = next {
-                        self.snapshots.insert(peer, next);
-                    } else {
-                        self.barrier_announced |= self.authority.barrier().is_active();
-                        self.snapshots.remove(&peer);
-                    }
-                }
+            if budget.events_exhausted() {
+                break;
             }
+            peers.clear();
+            peers.extend(self.snapshots.iter().filter_map(|(&peer, sync)| {
+                (headers_only != sync.cursor.topology_sent
+                    && !self.pending_control.contains_key(&peer)
+                    && !self.failures.contains_key(&peer)
+                    && !self.blocked_this_tick.contains(&peer))
+                .then_some(peer)
+            }));
+            self.snapshot_after =
+                drain_round_robin(&mut peers, self.snapshot_after, budget, |peer, budget| {
+                    self.send_snapshot_frame(driver, peer, budget)
+                });
         }
         self.recipients = peers;
+    }
+
+    fn send_snapshot_frame<D: TransportDriver>(
+        &mut self,
+        driver: &mut D,
+        peer: PeerId,
+        budget: &mut PollBudgetTracker,
+    ) -> SendStep {
+        let Some(&session) = self.peer_to_session.get(&peer) else {
+            self.snapshots.remove(&peer);
+            return SendStep::Skipped;
+        };
+        let Some(sync) = self.snapshots.get(&peer) else {
+            return SendStep::Skipped;
+        };
+        let header = !sync.cursor.topology_sent;
+        let Ok((payload, next)) = self.next_snapshot_frame(peer, sync) else {
+            self.failures.insert(peer, session);
+            return SendStep::Skipped;
+        };
+        let Some(charged) = provisional_budget(budget, payload.len()) else {
+            return SendStep::Skipped;
+        };
+        // The cursor itself is the retry record. A frozen frame could replay a stale
+        // sample after a handoff or despawn.
+        if let Err(rejected) = driver.try_send(session, OutboundMessage::reliable_ordered(payload))
+        {
+            if rejected.error == SendError::WouldBlock {
+                self.blocked_this_tick.insert(peer);
+            } else {
+                self.failures.insert(peer, session);
+            }
+            return SendStep::Skipped;
+        }
+        *budget = charged;
+        if let Some(next) = next {
+            if let Some(sync) = self.snapshots.get_mut(&peer) {
+                sync.cursor = next;
+                if let Some(key) = next.state_pending {
+                    sync.dirty_behind_cursor.remove(&key);
+                }
+            }
+            if header {
+                SendStep::Sent
+            } else {
+                SendStep::SentWithMore
+            }
+        } else {
+            self.barrier_announced |= self.authority.barrier().is_active();
+            self.snapshots.remove(&peer);
+            SendStep::Sent
+        }
+    }
+
+    fn mark_snapshot_dirty(&mut self, entity: EntityKey) {
+        for sync in self.snapshots.values_mut() {
+            // A pending sample already reads the live cache at send time.
+            if Some(entity) <= sync.cursor.last_grant && sync.cursor.state_pending != Some(entity) {
+                sync.dirty_behind_cursor.insert(entity);
+            }
+        }
     }
 
     /// Advances the relay server by flushing pending reliable control messages, enforcing
@@ -425,6 +528,7 @@ impl RoomRelayServer {
         budget: PollBudget,
     ) -> PollOutcome {
         // 0. Retry any reliable control frames deferred by transient `WouldBlock`.
+        self.blocked_this_tick.clear();
         let elapsed_sim_ticks = self
             .last_pull_tick
             .map_or(1, |prev| sim_tick.get().saturating_sub(prev.get()));
@@ -623,6 +727,7 @@ impl RoomRelayServer {
                 {
                     Ok(binding) => {
                         self.registered.insert(entity);
+                        self.mark_snapshot_dirty(entity);
                         let _ = self.broadcast(
                             driver,
                             None,
@@ -642,6 +747,9 @@ impl RoomRelayServer {
                 {
                     Ok(_) => {
                         self.registered.remove(&entity);
+                        for sync in self.snapshots.values_mut() {
+                            sync.dirty_behind_cursor.remove(&entity);
+                        }
                         if let Some(old) = self.states.remove(&entity) {
                             self.cached_bytes -= old.payload.len();
                         }
@@ -822,11 +930,12 @@ impl RoomRelayServer {
         // payload in the cache and transfer the original allocation to fanout.
         self.cached_bytes = total;
         self.states.insert(entity, sample);
+        self.mark_snapshot_dirty(entity);
         let sent = self.fanout(
             driver,
             Some(binding.owner),
             OutboundMessage::fast_snapshot(frame, None),
-            |cursor| cursor.covers_state(entity),
+            |_| true,
         );
         if sent > 0 {
             self.stats.forwarded_states = self.stats.forwarded_states.saturating_add(1);
@@ -847,32 +956,46 @@ impl RoomRelayServer {
         budget: &mut PollBudgetTracker,
     ) {
         let epoch = self.authority.topology_epoch();
-        self.pending_control.retain(|peer, queue| {
-            let Some(&session) = self.peer_to_session.get(peer) else {
-                return false;
-            };
-            while let Some((tag, message)) = queue.pop_front() {
-                if tag != epoch {
-                    continue;
-                }
-                // A joining peer's FIFO and cursor share one allowance, including retries.
-                if self.snapshots.contains_key(peer)
-                    && budget.try_consume(message.payload.len()) != PollBudgetDecision::Accept
-                {
-                    queue.push_front((tag, message));
-                    return true;
-                }
-                if let Err(rejected) = driver.try_send(session, message) {
-                    if rejected.error == SendError::WouldBlock {
-                        queue.push_front((tag, rejected.message));
-                        return true;
+        let mut peers = core::mem::take(&mut self.recipients);
+        peers.clear();
+        peers.extend(self.pending_control.keys().copied());
+        self.control_after =
+            drain_round_robin(&mut peers, self.control_after, budget, |peer, budget| {
+                let Some(queue) = self.pending_control.get_mut(&peer) else {
+                    return SendStep::Skipped;
+                };
+                let Some(&session) = self.peer_to_session.get(&peer) else {
+                    queue.clear();
+                    return SendStep::Skipped;
+                };
+                while let Some((tag, message)) = queue.pop_front() {
+                    if tag != epoch {
+                        continue;
                     }
-                    self.failures.insert(*peer, session);
-                    return false;
+                    let Some(charged) = provisional_budget(budget, message.payload.len()) else {
+                        queue.push_front((tag, message));
+                        return SendStep::Skipped;
+                    };
+                    if let Err(rejected) = driver.try_send(session, message) {
+                        if rejected.error == SendError::WouldBlock {
+                            self.blocked_this_tick.insert(peer);
+                            queue.push_front((tag, rejected.message));
+                        } else {
+                            self.failures.insert(peer, session);
+                        }
+                        return SendStep::Skipped;
+                    }
+                    *budget = charged;
+                    return if queue.is_empty() {
+                        SendStep::Sent
+                    } else {
+                        SendStep::SentWithMore
+                    };
                 }
-            }
-            false
-        });
+                SendStep::Skipped
+            });
+        self.pending_control.retain(|_, queue| !queue.is_empty());
+        self.recipients = peers;
     }
 
     fn broadcast<D: TransportDriver>(
@@ -897,7 +1020,7 @@ impl RoomRelayServer {
         driver: &mut D,
         exclude: Option<PeerId>,
         out: OutboundMessage,
-        covered: impl Fn(&SnapshotCursor) -> bool,
+        covered: impl Fn(&SnapshotSyncState) -> bool,
     ) -> usize {
         let mut peers = core::mem::take(&mut self.recipients);
         peers.clear();
@@ -929,10 +1052,13 @@ impl RoomRelayServer {
         if out.lane != Lane::ReliableOrdered {
             return driver.try_send(session, out).is_ok();
         }
-        if !self.pending_control.contains_key(&peer) {
+        if !self.pending_control.contains_key(&peer) && !self.blocked_this_tick.contains(&peer) {
             match driver.try_send(session, out) {
                 Ok(()) => return true,
-                Err(rej) if rej.error == SendError::WouldBlock => out = rej.message,
+                Err(rej) if rej.error == SendError::WouldBlock => {
+                    self.blocked_this_tick.insert(peer);
+                    out = rej.message;
+                }
                 Err(_) => {
                     self.failures.insert(peer, session);
                     return false;

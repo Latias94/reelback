@@ -769,6 +769,7 @@ mod scripted {
         reject: Option<SendError>,
         fail_through: u32,
         blocked: Option<SessionId>,
+        blocked_attempts: usize,
         closed: Vec<SessionId>,
     }
     fn sid(n: u32) -> SessionId {
@@ -830,6 +831,7 @@ mod scripted {
                 });
             }
             if self.blocked == Some(session) {
+                self.blocked_attempts += 1;
                 return Err(RejectedMessage {
                     message,
                     error: SendError::WouldBlock,
@@ -1368,6 +1370,401 @@ mod scripted {
         let _ = driver.poll_relay(&mut relay, 0);
         (relay, driver)
     }
+    fn disconnect(n: u32) -> TransportEvent {
+        TransportEvent::Disconnected {
+            session: sid(n),
+            reason: DisconnectReason::RemoteClose(0),
+        }
+    }
+
+    fn page(relay: &mut RoomRelayServer, d: &mut Driver, tick: u64, max_events: usize) {
+        d.sent.clear();
+        d.blocked_attempts = 0;
+        let _ = relay.tick(
+            d,
+            Timestamp::from_micros(tick),
+            BeforeFrame(tick),
+            PollBudget {
+                max_events,
+                max_bytes: 256,
+            },
+        );
+        assert!(d.blocked_attempts <= 1);
+    }
+
+    // Drop all live datagrams and return the client's actual ACKs to the relay.
+    fn deliver_reliable(d: &mut Driver, n: u32, client: &mut RelayClient<Driver>) -> Vec<Event> {
+        for (session, bytes) in &d.sent {
+            if *session == sid(n) {
+                let msg = decode_relay_message(bytes).unwrap();
+                if msg.required_lane() == Lane::ReliableOrdered {
+                    client.driver_mut().enqueue(n, msg);
+                }
+            }
+        }
+        let (_, events) = poll_client(client);
+        for (session, bytes) in client.driver_mut().sent.drain(..) {
+            assert_eq!(session, sid(n));
+            let ack = decode_relay_message(&bytes).unwrap();
+            assert!(matches!(ack, RelayWireMessage::TopologyAck { .. }));
+            d.enqueue(n, ack);
+        }
+        events
+    }
+
+    fn observer(n: u32) -> RelayClient<Driver> {
+        let mut driver = Driver::default();
+        driver.events.push(connected(n, None));
+        RelayClient::new(driver)
+    }
+
+    #[test]
+    fn blocked_elected_owner_does_not_cost_healthy_peer_its_only_header_slot() {
+        let mut relay = RoomRelayServer::new(RelayConfig::default(), PeerId(1)).unwrap();
+        for n in 1..=3 {
+            relay.bind_session_peer(sid(n), PeerId(n)).unwrap();
+        }
+        let mut d = Driver::default();
+        let mut client = observer(3);
+        page(&mut relay, &mut d, 1, 64);
+        deliver_reliable(&mut d, 3, &mut client);
+        page(&mut relay, &mut d, 2, 1);
+        d.blocked = Some(sid(2));
+        d.events.push(disconnect(1));
+        page(&mut relay, &mut d, 3, 1);
+        assert_eq!(d.blocked_attempts, 1);
+        assert!(matches!(
+            deliver_reliable(&mut d, 3, &mut client).as_slice(),
+            [Event::TopologySynced {
+                topology_epoch: 2,
+                session_owner: PeerId(2)
+            }]
+        ));
+        page(&mut relay, &mut d, 4, 1);
+        assert_eq!(relay.authority().barrier().pending_ack_count(), 1);
+        let timeout = relay.authority().config().topology_barrier_timeout_us;
+        page(&mut relay, &mut d, 3 + timeout, 1);
+        assert_eq!(d.closed, [sid(2)]);
+        assert_eq!(relay.stats().barrier_evictions, 1);
+        assert_eq!(relay.peer_for_session(sid(3)), Some(PeerId(3)));
+        assert_eq!(relay.authority().session_owner(), PeerId(3));
+    }
+
+    #[test]
+    fn blocked_header_leaves_its_full_byte_allowance_for_the_next_peer() {
+        let mut relay = RoomRelayServer::new(RelayConfig::default(), PeerId(1)).unwrap();
+        relay.bind_session_peer(sid(1), PeerId(1)).unwrap();
+        relay.bind_session_peer(sid(2), PeerId(2)).unwrap();
+        let mut d = Driver {
+            blocked: Some(sid(1)),
+            ..Default::default()
+        };
+        let header = RelayWireMessage::TopologySync {
+            topology_epoch: 1,
+            session_owner: PeerId(1),
+            local_peer_id: PeerId(2),
+        };
+        let bytes = encode_relay_message(&header).unwrap();
+        let outcome = relay.tick(
+            &mut d,
+            Timestamp::ZERO,
+            BeforeFrame(0),
+            PollBudget {
+                max_events: 8,
+                max_bytes: bytes.len(),
+            },
+        );
+        assert!(outcome.has_pending_work);
+        assert_eq!(d.sent, [(sid(2), bytes)]);
+        assert_eq!(d.blocked_attempts, 1);
+    }
+
+    #[test]
+    fn one_slot_rotates_across_control_fifos_and_snapshot_pages() {
+        let (mut relay, mut d) = room();
+        d.reject = Some(SendError::WouldBlock);
+        d.register(1);
+        d.register(2);
+        page(&mut relay, &mut d, 1, 1);
+        d.reject = None;
+        d.blocked = Some(sid(1));
+        for (tick, n) in (2..).zip([2, 3, 4, 2, 3, 4]) {
+            page(&mut relay, &mut d, tick, 1);
+            assert!(matches!(d.sent.as_slice(), [(s, _)] if *s == sid(n)));
+        }
+        for n in [5, 6] {
+            relay.bind_session_peer(sid(n), PeerId(n)).unwrap();
+        }
+        for (tick, n) in (8..).zip([5, 6, 5, 6, 5, 6, 5, 6]) {
+            page(&mut relay, &mut d, tick, 1);
+            assert!(matches!(d.sent.as_slice(), [(s, _)] if *s == sid(n)));
+        }
+    }
+
+    #[test]
+    fn replacement_snapshot_recovers_blocked_despawn_even_across_interrupted_sync() {
+        for cascade in [false, true] {
+            let (mut relay, mut d) = room();
+            let mut client = observer(4);
+            deliver_reliable(&mut d, 4, &mut client);
+            d.register(1);
+            d.register(2);
+            page(&mut relay, &mut d, 1, 64);
+            deliver_reliable(&mut d, 4, &mut client);
+            assert!(client.lease(key(1)).is_some());
+            d.blocked = Some(sid(4));
+            d.enqueue(
+                1,
+                RelayWireMessage::EntityDespawn {
+                    entity: key(1),
+                    authority_epoch: 1,
+                },
+            );
+            d.events.push(disconnect(1));
+            page(&mut relay, &mut d, 2, 64);
+            assert_eq!(d.blocked_attempts, 1);
+            assert!(relay.authority().is_despawned(key(1)));
+            assert!(deliver_reliable(&mut d, 4, &mut client).is_empty());
+            d.blocked = None;
+            if cascade {
+                page(&mut relay, &mut d, 3, 1);
+                assert!(matches!(
+                    deliver_reliable(&mut d, 4, &mut client).as_slice(),
+                    [Event::TopologySynced {
+                        topology_epoch: 2,
+                        ..
+                    }]
+                ));
+                d.events.push(disconnect(2));
+            }
+            page(&mut relay, &mut d, 4, 64);
+            let events = deliver_reliable(&mut d, 4, &mut client);
+            assert!(matches!(events.as_slice(), [Event::TopologySynced { .. },
+                Event::AuthorityGranted { .. }, Event::EntityDespawned { entity, authority_epoch: 1 },
+                Event::InitialStateReady { entity_count: 1, .. }] if *entity == key(1)));
+            assert!(client.lease(key(1)).is_none());
+            assert!(client.lease(key(2)).is_some());
+            page(&mut relay, &mut d, 5, 64);
+            assert!(deliver_reliable(&mut d, 4, &mut client).is_empty());
+        }
+    }
+
+    #[test]
+    fn explicit_despawn_during_resync_is_not_reported_again_at_completion() {
+        let (mut relay, mut d) = room();
+        let mut client = observer(4);
+        deliver_reliable(&mut d, 4, &mut client);
+        d.register(1);
+        page(&mut relay, &mut d, 1, 64);
+        deliver_reliable(&mut d, 4, &mut client);
+        assert!(client.lease(key(1)).is_some());
+        let driver = client.driver_mut();
+        driver.enqueue(
+            4,
+            RelayWireMessage::TopologySync {
+                topology_epoch: 2,
+                session_owner: PeerId(2),
+                local_peer_id: PeerId(4),
+            },
+        );
+        driver.enqueue(
+            4,
+            RelayWireMessage::EntityDespawned {
+                entity: key(1),
+                authority_epoch: 2,
+            },
+        );
+        driver.enqueue(
+            4,
+            RelayWireMessage::InitialStateReady {
+                topology_epoch: 2,
+                entity_count: 0,
+                migrating: false,
+            },
+        );
+        assert!(
+            matches!(poll_client(&mut client).1.as_slice(), [Event::TopologySynced { .. },
+            Event::EntityDespawned { entity, authority_epoch: 2 },
+            Event::InitialStateReady { .. }, Event::TopologyReady { .. }] if *entity == key(1))
+        );
+    }
+
+    #[test]
+    fn behind_cursor_registration_and_state_changes_survive_datagram_loss() {
+        let (mut relay, mut d) = room();
+        d.register(3);
+        d.register(10);
+        d.enqueue(1, state(3, 1, 1, b"old"));
+        page(&mut relay, &mut d, 1, 64);
+        relay.bind_session_peer(sid(5), PeerId(5)).unwrap();
+        let mut client = observer(5);
+        page(&mut relay, &mut d, 2, 4);
+        let events = deliver_reliable(&mut d, 5, &mut client);
+        assert!(
+            matches!(events.last(), Some(Event::AuthorityGranted { binding }) if binding.entity == key(10))
+        );
+        assert_eq!(client.latest_state(key(3)).unwrap().payload, b"old");
+        d.register(5);
+        d.enqueue(1, state(5, 1, 1, b"once"));
+        d.enqueue(1, state(3, 1, 2, b"new"));
+        d.blocked = Some(sid(5));
+        page(&mut relay, &mut d, 3, 64);
+        assert!(deliver_reliable(&mut d, 5, &mut client).is_empty());
+        d.blocked = None;
+        let mut events = Vec::new();
+        for tick in 4..=8 {
+            page(&mut relay, &mut d, tick, 1);
+            events.extend(deliver_reliable(&mut d, 5, &mut client));
+        }
+        assert!(matches!(
+            events.last(),
+            Some(Event::InitialStateReady {
+                entity_count: 3,
+                ..
+            })
+        ));
+        assert_eq!(client.latest_state(key(5)).unwrap().payload, b"once");
+        assert_eq!(client.latest_state(key(3)).unwrap().payload, b"new");
+    }
+
+    #[test]
+    fn migration_ready_is_emitted_once_on_either_side_of_snapshot_completion() {
+        for slots in [1, 64] {
+            let mut relay = RoomRelayServer::new(RelayConfig::default(), PeerId(1)).unwrap();
+            relay.bind_session_peer(sid(1), PeerId(1)).unwrap();
+            relay.bind_session_peer(sid(2), PeerId(2)).unwrap();
+            let mut d = Driver::default();
+            let mut client = observer(2);
+            d.register(1);
+            page(&mut relay, &mut d, 1, 64);
+            let initial = deliver_reliable(&mut d, 2, &mut client);
+            assert!(matches!(
+                initial.last(),
+                Some(Event::InitialStateReady { .. })
+            ));
+            page(&mut relay, &mut d, 2, slots);
+            d.events.push(disconnect(1));
+            page(&mut relay, &mut d, 3, slots);
+            let mut events = deliver_reliable(&mut d, 2, &mut client);
+            assert!(relay.authority().barrier().is_active());
+            assert_eq!(events.len(), if slots == 1 { 1 } else { 3 });
+            for tick in 4..=5 {
+                page(&mut relay, &mut d, tick, slots);
+                assert!(!relay.authority().barrier().is_active());
+                events.extend(deliver_reliable(&mut d, 2, &mut client));
+            }
+            assert!(matches!(
+                events.as_slice(),
+                [
+                    Event::TopologySynced { .. },
+                    Event::AuthorityGranted { .. },
+                    Event::InitialStateReady {
+                        topology_epoch: 2,
+                        ..
+                    },
+                    Event::TopologyReady { topology_epoch: 2 }
+                ]
+            ));
+            assert!(client.has_state_authority(key(1)));
+            client
+                .driver_mut()
+                .enqueue(2, RelayWireMessage::TopologyReady { topology_epoch: 2 });
+            assert!(poll_client(&mut client).1.is_empty());
+        }
+    }
+
+    fn assert_writes_blocked(client: &mut RelayClient<Driver>, error: RelayClientError) {
+        let entity = key(1);
+        for result in [
+            client.register_entity(entity, [0.0; 3]),
+            client.despawn_entity(entity),
+            client.request_guest_lease(entity, 1),
+            client.release_authority(entity),
+            client.authorize_teleport(entity),
+            client.send_state_update(entity, [0.0; 3], []),
+            client.send_collaborator_pull(entity, [0.0; 3], 1),
+        ] {
+            assert_eq!(result, Err(error));
+        }
+        assert!(client.driver_mut().queued.is_empty());
+    }
+
+    #[test]
+    fn every_write_waits_for_identity_snapshot_ack_and_barrier() {
+        let mut client = observer(2);
+        assert_writes_blocked(&mut client, RelayClientError::Send(SendError::NotConnected));
+        let blocked = RelayClientError::TopologyBarrierActive;
+        let _ = poll_client(&mut client);
+        assert_writes_blocked(&mut client, blocked);
+        client.driver_mut().enqueue(
+            2,
+            RelayWireMessage::TopologySync {
+                topology_epoch: 2,
+                session_owner: PeerId(2),
+                local_peer_id: PeerId(2),
+            },
+        );
+        client.driver_mut().reject = Some(SendError::WouldBlock);
+        assert!(poll_client(&mut client).0.has_pending_work);
+        assert_writes_blocked(&mut client, blocked);
+        client.driver_mut().enqueue(
+            2,
+            RelayWireMessage::InitialStateReady {
+                topology_epoch: 2,
+                entity_count: 0,
+                migrating: false,
+            },
+        );
+        assert!(poll_client(&mut client).0.has_pending_work);
+        assert_writes_blocked(&mut client, blocked);
+        client.driver_mut().reject = None;
+        let _ = poll_client(&mut client);
+        client.driver_mut().enqueue(
+            2,
+            RelayWireMessage::TopologySync {
+                topology_epoch: 3,
+                session_owner: PeerId(3),
+                local_peer_id: PeerId(2),
+            },
+        );
+        client.driver_mut().enqueue(
+            2,
+            RelayWireMessage::InitialStateReady {
+                topology_epoch: 3,
+                entity_count: 0,
+                migrating: true,
+            },
+        );
+        let _ = poll_client(&mut client);
+        assert_writes_blocked(&mut client, blocked);
+        client
+            .driver_mut()
+            .enqueue(2, RelayWireMessage::TopologyReady { topology_epoch: 3 });
+        let _ = poll_client(&mut client);
+        client.request_guest_lease(key(1), 1).unwrap();
+    }
+
+    #[test]
+    fn server_identity_is_reserved_for_both_constructors_and_manual_binding() {
+        let config = RelayConfig::default();
+        assert!(matches!(
+            RoomRelayServer::new(config, PeerId::SERVER),
+            Err(RelayError::InvalidConfig)
+        ));
+        assert!(matches!(
+            RoomRelayServer::with_config(config, PeerId::SERVER, RelayServerConfig::default()),
+            Err(RelayError::InvalidConfig)
+        ));
+        let mut relay = RoomRelayServer::new(config, PeerId(1)).unwrap();
+        assert_eq!(
+            relay.bind_session_peer(sid(1), PeerId::SERVER),
+            Err(RelayError::UnauthorizedPeer)
+        );
+        assert_eq!(relay.peer_for_session(sid(1)), None);
+        assert_eq!(relay.authority().live_peer_count(), 0);
+        relay.bind_session_peer(sid(1), PeerId(1)).unwrap();
+    }
+
     #[test]
     fn simultaneous_failures_and_blocked_peer_converge_to_latest_epoch() {
         let (mut relay, mut d) = room();

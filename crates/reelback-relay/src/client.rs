@@ -15,7 +15,7 @@ pub enum RelayClientError {
     /// No grant or the entity belongs to a different peer.
     MissingAuthority,
     /// The sender must wait for synchronization or barrier completion.
-    Migrating,
+    TopologyBarrierActive,
     /// Exhausted sequence numbers for this grant.
     SequenceExhausted,
     /// Invalid payload or coordinates.
@@ -24,11 +24,19 @@ pub enum RelayClientError {
     Send(SendError),
 }
 
+impl RelayClientError {
+    /// Original name for the write barrier error.
+    #[allow(non_upper_case_globals)]
+    pub const Migrating: Self = Self::TopologyBarrierActive;
+}
+
 impl core::fmt::Display for RelayClientError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Self::MissingAuthority => f.write_str("no local authority for this entity"),
-            Self::Migrating => f.write_str("relay topology synchronization in progress"),
+            Self::TopologyBarrierActive => {
+                f.write_str("relay topology synchronization in progress")
+            }
             Self::SequenceExhausted => f.write_str("relay state sequence exhausted"),
             Self::Codec(err) => write!(f, "relay codec error: {err}"),
             Self::Send(err) => write!(f, "relay send error: {err}"),
@@ -93,7 +101,7 @@ pub enum RelayClientEvent {
     EntityDespawned {
         /// Retired incarnation.
         entity: EntityKey,
-        /// Last authority generation.
+        /// Last known authority generation, including removals inferred during resync.
         authority_epoch: u32,
     },
     /// Current entity authority.
@@ -141,12 +149,14 @@ pub struct RelayClient<D> {
     topology_epoch: u32,
     session_owner: Option<PeerId>,
     leases: BTreeMap<EntityKey, AuthorityBinding>,
+    // Keep the last known epoch for despawns inferred from a replacement snapshot.
+    pre_sync_entities: BTreeMap<EntityKey, u32>,
     teleport_epochs: BTreeMap<EntityKey, u32>,
     local_peer_id: Option<PeerId>,
     states: BTreeMap<EntityKey, RelayStateSample>,
     sent: BTreeMap<EntityKey, (u32, u32)>,
     bootstrapping: bool,
-    migrating: bool,
+    pending_topology_ready_epoch: Option<u32>,
     ack_failed: bool,
     event_scratch: Vec<TransportEvent>,
     pending_ack: Option<u32>,
@@ -161,12 +171,13 @@ impl<D: TransportDriver> RelayClient<D> {
             topology_epoch: 0,
             session_owner: None,
             leases: BTreeMap::new(),
+            pre_sync_entities: BTreeMap::new(),
             teleport_epochs: BTreeMap::new(),
             local_peer_id: None,
             states: BTreeMap::new(),
             sent: BTreeMap::new(),
             bootstrapping: false,
-            migrating: false,
+            pending_topology_ready_epoch: None,
             ack_failed: false,
             event_scratch: Vec::new(),
             pending_ack: None,
@@ -206,13 +217,17 @@ impl<D: TransportDriver> RelayClient<D> {
 
     /// Current grant, gated by bootstrap and failover completion.
     pub fn authority_status(&self, entity: EntityKey) -> AuthorityStatus {
-        if self.bootstrapping || self.migrating || self.pending_ack.is_some() || self.ack_failed {
-            return AuthorityStatus::Migrating;
-        }
-        match (self.local_peer_id, self.lease(entity)) {
-            (Some(id), Some(binding)) if id == binding.owner => AuthorityStatus::Local(binding),
-            (Some(_), Some(binding)) => AuthorityStatus::Remote(binding.owner),
-            _ => AuthorityStatus::Unknown,
+        let Ok(peer) = self.ensure_writable() else {
+            return if self.session_id.is_some() {
+                AuthorityStatus::Migrating
+            } else {
+                AuthorityStatus::Unknown
+            };
+        };
+        match self.lease(entity) {
+            Some(binding) if peer == binding.owner => AuthorityStatus::Local(binding),
+            Some(binding) => AuthorityStatus::Remote(binding.owner),
+            None => AuthorityStatus::Unknown,
         }
     }
 
@@ -232,6 +247,21 @@ impl<D: TransportDriver> RelayClient<D> {
     /// Access to the underlying transport for connection management.
     pub fn driver_mut(&mut self) -> &mut D {
         &mut self.driver
+    }
+
+    fn ensure_writable(&self) -> Result<PeerId, RelayClientError> {
+        if self.session_id.is_none() {
+            return Err(RelayClientError::Send(SendError::NotConnected));
+        }
+        if self.bootstrapping
+            || self.pending_topology_ready_epoch.is_some()
+            || self.pending_ack.is_some()
+            || self.ack_failed
+        {
+            return Err(RelayClientError::TopologyBarrierActive);
+        }
+        self.local_peer_id
+            .ok_or(RelayClientError::TopologyBarrierActive)
     }
 
     fn send(&mut self, msg: Wire) -> Result<(), RelayClientError> {
@@ -255,19 +285,16 @@ impl<D: TransportDriver> RelayClient<D> {
         entity: EntityKey,
         position_m: [f32; 3],
     ) -> Result<(), RelayClientError> {
+        self.ensure_writable()?;
         self.send(Wire::RegisterEntity { entity, position_m })
     }
 
     /// Requests permanent removal. Keep the mirror until the relay confirms it.
     pub fn despawn_entity(&mut self, entity: EntityKey) -> Result<(), RelayClientError> {
-        match self.authority_status(entity) {
-            AuthorityStatus::Migrating => return Err(RelayClientError::Migrating),
-            AuthorityStatus::Local(_) => {}
-            AuthorityStatus::Remote(_) if self.local_peer_id == self.session_owner => {}
-            _ => return Err(RelayClientError::MissingAuthority),
-        }
+        let peer = self.ensure_writable()?;
         let authority_epoch = self
             .lease(entity)
+            .filter(|b| b.owner == peer || Some(peer) == self.session_owner)
             .ok_or(RelayClientError::MissingAuthority)?
             .authority_epoch;
         self.send(Wire::EntityDespawn {
@@ -282,16 +309,19 @@ impl<D: TransportDriver> RelayClient<D> {
         entity: EntityKey,
         hop_depth: u8,
     ) -> Result<(), RelayClientError> {
+        self.ensure_writable()?;
         self.send(Wire::RequestGuestLease { entity, hop_depth })
     }
 
     /// Returns the entity to the session owner.
     pub fn release_authority(&mut self, entity: EntityKey) -> Result<(), RelayClientError> {
+        self.ensure_writable()?;
         self.send(Wire::ReleaseAuthority { entity })
     }
 
     /// Requests a new teleport counter.
     pub fn authorize_teleport(&mut self, entity: EntityKey) -> Result<(), RelayClientError> {
+        self.ensure_writable()?;
         self.send(Wire::AuthorizeTeleport { entity })
     }
 
@@ -302,11 +332,11 @@ impl<D: TransportDriver> RelayClient<D> {
         position_m: [f32; 3],
         payload: impl AsRef<[u8]>,
     ) -> Result<(), RelayClientError> {
-        let binding = match self.authority_status(entity) {
-            AuthorityStatus::Local(binding) => binding,
-            AuthorityStatus::Migrating => return Err(RelayClientError::Migrating),
-            _ => return Err(RelayClientError::MissingAuthority),
-        };
+        let peer = self.ensure_writable()?;
+        let binding = self
+            .lease(entity)
+            .filter(|b| b.owner == peer)
+            .ok_or(RelayClientError::MissingAuthority)?;
         let epoch = binding.authority_epoch;
         let last_sent = self
             .sent
@@ -347,6 +377,7 @@ impl<D: TransportDriver> RelayClient<D> {
         pull_xyz: [f32; 3],
         ttl_ticks: u16,
     ) -> Result<(), RelayClientError> {
+        self.ensure_writable()?;
         self.send(Wire::CollaboratorPull {
             entity,
             pull_xyz,
@@ -374,7 +405,7 @@ impl<D: TransportDriver> RelayClient<D> {
         self.leases.clear();
         self.teleport_epochs.clear();
         self.bootstrapping = false;
-        self.migrating = false;
+        self.pending_topology_ready_epoch = None;
         self.ack_failed = false;
         self.pending_ack = None;
     }
@@ -405,6 +436,7 @@ impl<D: TransportDriver> RelayClient<D> {
                     self.local_peer_id = None;
                     self.sent.clear();
                     self.states.clear();
+                    self.pre_sync_entities.clear();
                     self.clear_mirror();
                     out.push(RelayClientEvent::Disconnected {
                         session_id: session,
@@ -414,7 +446,7 @@ impl<D: TransportDriver> RelayClient<D> {
                 TransportEvent::Message(m) if Some(m.session) == self.session_id => {
                     if let Ok(msg) = decode_relay_message(&m.payload)
                         && msg.required_lane() == m.lane
-                        && let Some(event) = self.apply(msg)
+                        && let Some(event) = self.apply(msg, out)
                     {
                         out.push(event);
                     }
@@ -429,7 +461,7 @@ impl<D: TransportDriver> RelayClient<D> {
         outcome
     }
 
-    fn apply(&mut self, msg: Wire) -> Option<RelayClientEvent> {
+    fn apply(&mut self, msg: Wire, out: &mut Vec<RelayClientEvent>) -> Option<RelayClientEvent> {
         Some(match msg {
             Wire::TopologySync {
                 topology_epoch,
@@ -438,7 +470,11 @@ impl<D: TransportDriver> RelayClient<D> {
             } if self.local_peer_id.is_none() || topology_epoch > self.topology_epoch => {
                 // Preserve sequence high-water marks for grants which survive a migration.
                 // Until their grants arrive, previous samples are hidden by latest_state.
+                // Extend across interrupted snapshots so an unpaged entity is never forgotten.
+                self.pre_sync_entities
+                    .extend(self.leases.iter().map(|(&key, b)| (key, b.authority_epoch)));
                 self.clear_mirror();
+                self.pending_topology_ready_epoch = self.local_peer_id.map(|_| topology_epoch);
                 self.bootstrapping = true;
                 self.local_peer_id = Some(local_peer_id);
                 self.topology_epoch = topology_epoch;
@@ -458,18 +494,33 @@ impl<D: TransportDriver> RelayClient<D> {
                 && self.leases.len() == entity_count as usize =>
             {
                 self.bootstrapping = false;
-                self.migrating = migrating;
+                for (entity, authority_epoch) in core::mem::take(&mut self.pre_sync_entities) {
+                    if !self.leases.contains_key(&entity) {
+                        out.push(RelayClientEvent::EntityDespawned {
+                            entity,
+                            authority_epoch,
+                        });
+                    }
+                }
                 self.states.retain(|key, _| self.leases.contains_key(key));
                 self.sent.retain(|key, _| self.leases.contains_key(key));
-                RelayClientEvent::InitialStateReady {
+                out.push(RelayClientEvent::InitialStateReady {
                     topology_epoch,
                     entity_count,
+                });
+                if migrating {
+                    // A new connection can also join an already active barrier.
+                    self.pending_topology_ready_epoch = Some(topology_epoch);
+                    return None;
                 }
+                // The final ACK may have arrived while the snapshot was still paging.
+                self.pending_topology_ready_epoch.take()?;
+                RelayClientEvent::TopologyReady { topology_epoch }
             }
             Wire::TopologyReady { topology_epoch }
-                if topology_epoch == self.topology_epoch && self.migrating =>
+                if self.pending_topology_ready_epoch == Some(topology_epoch) =>
             {
-                self.migrating = false;
+                self.pending_topology_ready_epoch = None;
                 RelayClientEvent::TopologyReady { topology_epoch }
             }
             Wire::EntityDespawned {
@@ -480,6 +531,7 @@ impl<D: TransportDriver> RelayClient<D> {
                 .is_none_or(|b| b.authority_epoch <= authority_epoch) =>
             {
                 self.leases.remove(&entity);
+                self.pre_sync_entities.remove(&entity);
                 self.teleport_epochs.remove(&entity);
                 self.states.remove(&entity);
                 self.sent.remove(&entity);
