@@ -19,6 +19,15 @@ env:
   RUST_BACKTRACE: "1"
 
 jobs:
+  msrv:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.95.0"
+      - run: cargo +1.95.0 check --locked --workspace --all-features --lib
+
   # Deduplicated OS-independent gates run ONCE on fast/cheap Linux runners.
   lint-boundaries-wasm:
     name: Lint, Boundaries, Docs, MSRV & Wasm32 (Linux)
@@ -70,6 +79,14 @@ jobs:
         run: |
           cargo doc --locked --workspace --no-deps --all-features
           cargo test --locked --workspace --doc --all-features
+
+      - name: Narrow feature and package gates
+        run: |
+          cargo test --locked -p reelback --no-default-features --no-run
+          cargo check --locked -p reelback --no-default-features --features baryx-character
+          cargo clippy --locked -p reelback-baryx --no-default-features -- -D warnings
+          cargo package --locked --workspace --exclude reelback-stress --list
+          cargo publish --locked --dry-run -p reelback-wire
 
       - name: Check all no_std & web Wasm32 targets
         run: |

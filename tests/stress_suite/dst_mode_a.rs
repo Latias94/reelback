@@ -19,9 +19,9 @@ use reelback::core::{
     RollbackBackend, RollbackSession, SessionId, SessionStatus, Timestamp, TransportDriver,
     TransportEvent, pack_adaptive_input_bundle,
 };
-use reelback::simnet::{LinkProfile, SimDriver, SimNetwork, SplitMix64};
 use reelback::wire::{BitReader, BitWriter};
 use reelback_baryx::{BaryxCapacityParity, BaryxError, BaryxHost3d, BaryxSimDriver3d};
+use reelback_simnet::{LinkProfile, SimDriver, SimNetwork, SplitMix64};
 
 const TAG_INPUT: u8 = 1;
 const TAG_ACK: u8 = 2;

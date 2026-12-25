@@ -4,6 +4,9 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
+documentation.workspace = true
+readme = "README.md"
 description = "First-party Tier-3 deterministic physics rollback, reconciliation, portable checkpoint, and lag-compensation adapter for Baryx."
 
 [features]

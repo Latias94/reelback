@@ -181,7 +181,11 @@ class NetcodeLab extends HTMLElement {
       let matchBadge = '';
       if (sceneId === 1) {
         const st = typeof api.get_digest_status === 'function' ? api.get_digest_status() : api.get_digest_match();
-        matchBadge = st === 1 ? 'OK ' : st === 0 ? 'SYNC ' : st === 3 ? 'STALL ' : 'DESYNC ';
+        matchBadge = ['SYNC ', 'OK ', 'DESYNC ', 'STALL ', 'RESET INPUT', 'RESET LINK', 'RESET HISTORY'][st] ?? 'RESET';
+        if (st >= 4) {
+          q('[data-digest]').textContent = matchBadge;
+          return;
+        }
       }
       q('[data-digest]').textContent =
         matchBadge + hex(api.get_digest_hi()).slice(0, 6) + hex(api.get_digest_lo()).slice(0, 4);

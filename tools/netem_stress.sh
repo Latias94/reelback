@@ -14,10 +14,23 @@ set -euo pipefail
 BIN="${1:?usage: $0 <path-to-reelback_loadgen-binary> [extra loadgen args...]}"
 shift
 
-NETEM_DELAY="${REELBACK_NETEM_DELAY:-75ms}"
-NETEM_JITTER="${REELBACK_NETEM_JITTER:-15ms}"
-NETEM_LOSS="${REELBACK_NETEM_LOSS:-5%}"
-NETEM_CORR="${REELBACK_NETEM_CORR:-25%}"
+profile=legacy
+output=loadgen_netem.json
+extra=()
+while (($#)); do
+  case "$1" in
+    --profile) profile="${2:?missing profile}"; shift 2 ;;
+    --json) output="${2:?missing output path}"; shift 2 ;;
+    *) extra+=("$1"); shift ;;
+  esac
+done
+case "$profile" in
+  website) params=(delay 30ms 7.5ms loss 2% reorder 5%) ;;
+  legacy) params=(delay "${REELBACK_NETEM_DELAY:-75ms}" "${REELBACK_NETEM_JITTER:-15ms}" loss "${REELBACK_NETEM_LOSS:-5%}" "${REELBACK_NETEM_CORR:-25%}") ;;
+  *) echo "unknown netem profile $profile" >&2; exit 2 ;;
+esac
+prefix="${output%.json}"
+mkdir -p "$(dirname "$prefix")"
 NS="reelback_netem_$$"
 
 cleanup() {
@@ -29,11 +42,21 @@ modprobe sch_netem 2>/dev/null || true
 ip netns add "$NS"
 ip netns exec "$NS" ip link set lo up
 
-echo "=== [1/2] Clean Linux loopback baseline inside isolated netns '$NS' ==="
-ip netns exec "$NS" "$BIN" --quic 8 --ws 8 --webrtc 8 --ticks 100 --pace-ms 16 --bad-auth 3 --churn 2 "$@"
+run_loadgen() {
+  local phase="$1"
+  local report="${prefix}_${phase}"
+  {
+    printf 'profile=%s phase=%s\n' "$profile" "$phase"
+    if [[ $phase == impaired ]]; then
+      printf 'tc qdisc add dev lo root netem'
+      printf ' %q' "${params[@]}"
+      printf '\n'
+    fi
+    ip netns exec "$NS" tc -details qdisc show dev lo
+  } | tee "$report.qdisc.txt"
+  ip netns exec "$NS" "$BIN" "${extra[@]}" --json "$report.json"
+}
 
-echo ""
-echo "=== [2/2] Kernel tc netem impaired loopback (one-way delay=$NETEM_DELAY ±$NETEM_JITTER => ~150ms RTT, loss=$NETEM_LOSS corr=$NETEM_CORR) ==="
-ip netns exec "$NS" tc qdisc add dev lo root netem delay "$NETEM_DELAY" "$NETEM_JITTER" loss "$NETEM_LOSS" "$NETEM_CORR"
-ip netns exec "$NS" tc qdisc show dev lo
-ip netns exec "$NS" "$BIN" --quic 8 --ws 8 --webrtc 8 --ticks 100 --pace-ms 16 --bad-auth 3 --churn 2 "$@"
+run_loadgen clean
+ip netns exec "$NS" tc qdisc add dev lo root netem "${params[@]}"
+run_loadgen impaired

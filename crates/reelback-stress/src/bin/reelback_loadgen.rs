@@ -14,8 +14,8 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use reelback_core::{
-    AuthHook, DisconnectReason, Lane, OutboundMessage, PeerId, PollBudget, SessionId, Timestamp,
-    TransportDriver, TransportEvent, TransportMux,
+    AuthHook, DisconnectReason, Lane, OutboundMessage, PeerId, PollBudget, PollOutcome, SessionId,
+    Timestamp, TransportDriver, TransportEvent, TransportMux,
 };
 use reelback_stress::webrtc_udp::{UdpWebRtcClientAdapter, UdpWebRtcServerAdapter};
 use reelback_stress::{LatencyRecorder, format_ns};
@@ -72,24 +72,41 @@ struct ClientState {
     connected: bool,
     alive: bool,
     fast_rx: u64,
-    ordered_sent: u64,
-    ordered_echoed: u64,
+    retiring: bool,
+    planned: u64,
+    accepted: u64,
+    unique_acked: u64,
+    duplicate_acked: u64,
     pending_echo_ts: BTreeMap<u32, Instant>,
 }
 
+fn wait_for_poll(now: Timestamp, outcome: PollOutcome, deadline: Instant) {
+    let delay = outcome.next_wakeup.map_or(1000, |wake| {
+        wake.as_micros()
+            .saturating_sub(now.as_micros())
+            .clamp(50, 1000)
+    });
+    let delay = if outcome.has_pending_work { 50 } else { delay };
+    std::thread::sleep(
+        Duration::from_micros(delay).min(deadline.saturating_duration_since(Instant::now())),
+    );
+}
+
 fn main() {
-    let mut quic_n = 24usize;
-    let mut ws_n = 20usize;
-    let mut webrtc_n = 20usize;
-    let mut bad_auth_n = 9usize;
-    let mut churn_n = 6usize;
-    let mut ticks = 180usize;
-    let mut pace_ms = 0u64;
+    let mut quic_n = 8usize;
+    let mut ws_n = 8usize;
+    let mut webrtc_n = 8usize;
+    let mut bad_auth_n = 0usize;
+    let mut churn_n = 0usize;
+    let mut ticks = 100usize;
+    let mut pace_ms = 16u64;
+    let mut unthrottled = false;
     let mut json_out: Option<PathBuf> = None;
 
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
+            "--unthrottled" => unthrottled = true,
             "--quic" => quic_n = args.next().and_then(|s| s.parse().ok()).unwrap_or(quic_n),
             "--ws" => ws_n = args.next().and_then(|s| s.parse().ok()).unwrap_or(ws_n),
             "--webrtc" => webrtc_n = args.next().and_then(|s| s.parse().ok()).unwrap_or(webrtc_n),
@@ -107,7 +124,14 @@ fn main() {
         }
     }
 
+    if unthrottled {
+        pace_ms = 0;
+    }
     let total_clients = quic_n + ws_n + webrtc_n;
+    assert!(
+        total_clients > 0 && ticks > 0 && u32::try_from(ticks).is_ok(),
+        "expected nonzero clients and ticks in sequence range"
+    );
     println!(
         "=== Reelback Real Multi-Transport LoadGen: {total_clients} clients ({quic_n} QUIC + {ws_n} WS + {webrtc_n} WebRTC), {bad_auth_n} auth-reject probes, {churn_n} churn, {ticks} ticks ==="
     );
@@ -171,8 +195,11 @@ fn main() {
             connected: false,
             alive: true,
             fast_rx: 0,
-            ordered_sent: 0,
-            ordered_echoed: 0,
+            retiring: false,
+            planned: 0,
+            accepted: 0,
+            unique_acked: 0,
+            duplicate_acked: 0,
             pending_echo_ts: BTreeMap::new(),
         });
     }
@@ -191,8 +218,11 @@ fn main() {
             connected: false,
             alive: true,
             fast_rx: 0,
-            ordered_sent: 0,
-            ordered_echoed: 0,
+            retiring: false,
+            planned: 0,
+            accepted: 0,
+            unique_acked: 0,
+            duplicate_acked: 0,
             pending_echo_ts: BTreeMap::new(),
         });
     }
@@ -211,8 +241,11 @@ fn main() {
             connected: false,
             alive: true,
             fast_rx: 0,
-            ordered_sent: 0,
-            ordered_echoed: 0,
+            retiring: false,
+            planned: 0,
+            accepted: 0,
+            unique_acked: 0,
+            duplicate_acked: 0,
             pending_echo_ts: BTreeMap::new(),
         });
     }
@@ -263,20 +296,31 @@ fn main() {
     while Instant::now() < hs_deadline {
         let now = now_ts();
         srv_evs.clear();
-        let _ = mux.poll(now, &mut srv_evs, PollBudget::default());
+        let mut outcome = mux.poll(now, &mut srv_evs, PollBudget::default());
         for ev in srv_evs.drain(..) {
-            if let TransportEvent::Connected { session, .. } = ev {
-                srv_sessions.insert(session, 0);
+            match ev {
+                TransportEvent::Connected { session, .. } => {
+                    srv_sessions.insert(session, 0);
+                }
+                TransportEvent::Disconnected { session, .. } => {
+                    srv_sessions.remove(&session);
+                }
+                _ => {}
             }
         }
         mux.flush(now);
         for c in &mut clients {
             cli_evs.clear();
-            let _ = c
-                .driver
-                .as_driver_mut()
-                .poll(now, &mut cli_evs, PollBudget::default());
+            outcome.merge(
+                c.driver
+                    .as_driver_mut()
+                    .poll(now, &mut cli_evs, PollBudget::default()),
+            );
             for ev in cli_evs.drain(..) {
+                if matches!(ev, TransportEvent::Disconnected { .. }) {
+                    c.connected = false;
+                    c.sid = None;
+                }
                 if let TransportEvent::Connected { session, .. } = ev {
                     c.sid = Some(session);
                     c.connected = true;
@@ -289,9 +333,10 @@ fn main() {
                 continue;
             }
             cli_evs.clear();
-            let _ = bad
-                .as_driver_mut()
-                .poll(now, &mut cli_evs, PollBudget::default());
+            outcome.merge(
+                bad.as_driver_mut()
+                    .poll(now, &mut cli_evs, PollBudget::default()),
+            );
             if cli_evs.iter().any(|e| {
                 matches!(
                     e,
@@ -311,9 +356,17 @@ fn main() {
         {
             break;
         }
-        std::thread::yield_now();
+        wait_for_poll(now, outcome, hs_deadline);
     }
     let hs_elapsed = hs_start.elapsed();
+    let (udp_errors, signaling_errors) = rtc_sig.error_counts();
+    eprintln!("Handshake UDP errors={udp_errors}, signaling errors={signaling_errors}");
+    assert!(
+        clients.iter().all(|c| c.connected && c.sid.is_some()),
+        "incomplete client handshake, connected {} of {total_clients}, server sessions {}",
+        clients.iter().filter(|c| c.connected).count(),
+        srv_sessions.len()
+    );
     assert_eq!(
         srv_sessions.len(),
         total_clients,
@@ -338,68 +391,71 @@ fn main() {
     let mut churned = 0usize;
 
     let run_start = Instant::now();
-    for t in 0..ticks {
-        let tick_wall_start = Instant::now();
+    let mut tick = 0usize;
+    let mut next_tick = run_start;
+    let mut drain_deadline = None;
+    let mut echo_rejected = 0u64;
+    loop {
+        let wall = Instant::now();
         let now = now_ts();
-        for (idx, c) in clients.iter_mut().enumerate() {
-            if !c.alive {
-                continue;
-            }
-            if t == ticks / 2 && churned < churn_n && idx % 5 == 0 {
-                if let Some(sid) = c.sid {
-                    c.driver
-                        .as_driver_mut()
-                        .disconnect(sid, DisconnectReason::LocalClose(0));
-                    c.driver.as_driver_mut().flush(now);
+        let active = tick < ticks && wall >= next_tick;
+        if active {
+            for (idx, c) in clients.iter_mut().enumerate() {
+                if tick == ticks / 2 && idx < churn_n {
+                    c.retiring = true;
                 }
-                c.alive = false;
-                churned += 1;
-                continue;
-            }
-            if let Some(sid) = c.sid {
-                let mut fast_buf = vec![0x11u8; 48];
-                fast_buf[0] = (idx & 0xFF) as u8;
-                fast_buf[1] = (t & 0xFF) as u8;
+                if !c.alive || c.retiring {
+                    continue;
+                }
+                let sid = c.sid.expect("handshake complete");
+                let mut input = vec![0x11; 48];
+                input[0] = idx as u8;
+                input[1] = tick as u8;
                 if c.driver
                     .as_driver_mut()
-                    .try_send(sid, OutboundMessage::fast_input(fast_buf, None))
+                    .try_send(sid, OutboundMessage::fast_input(input, None))
                     .is_ok()
                 {
                     app_tx_bytes += 48;
                 }
-                if t % 6 == 0 {
-                    let seq = t as u32;
-                    let mut ord_buf = vec![0x22u8; 32];
-                    ord_buf[0..4].copy_from_slice(&seq.to_le_bytes());
+                if tick.is_multiple_of(6) {
+                    c.planned += 1;
+                    let seq = tick as u32;
+                    let mut ping = vec![0x22; 32];
+                    ping[..4].copy_from_slice(&seq.to_le_bytes());
                     if c.driver
                         .as_driver_mut()
-                        .try_send(sid, OutboundMessage::reliable_ordered(ord_buf))
+                        .try_send(sid, OutboundMessage::reliable_ordered(ping))
                         .is_ok()
                     {
-                        app_tx_bytes += 32;
-                        c.ordered_sent += 1;
+                        c.accepted += 1;
                         c.pending_echo_ts.insert(seq, Instant::now());
+                        app_tx_bytes += 32;
                     }
                 }
                 c.driver.as_driver_mut().flush(now);
             }
+            tick += 1;
+            next_tick = run_start + Duration::from_millis(tick as u64 * pace_ms);
+            if tick == ticks {
+                drain_deadline = Some(next_tick + Duration::from_secs(25));
+            }
         }
-
-        // Measure pure server `TransportMux` poll + dispatch + broadcast + flush latency!
         let srv_t0 = Instant::now();
         srv_evs.clear();
-        let _ = mux.poll(now, &mut srv_evs, PollBudget::default());
+        let mut outcome = mux.poll(now, &mut srv_evs, PollBudget::default());
         for ev in srv_evs.drain(..) {
             match ev {
                 TransportEvent::Message(msg) => {
                     srv_msg_rx += 1;
                     app_rx_bytes += msg.payload.len() as u64;
-                    if msg.lane == Lane::ReliableOrdered
-                        && mux
+                    if msg.lane == Lane::ReliableOrdered {
+                        match mux
                             .try_send(msg.session, OutboundMessage::reliable_ordered(msg.payload))
-                            .is_ok()
-                    {
-                        srv_msg_tx += 1;
+                        {
+                            Ok(()) => srv_msg_tx += 1,
+                            Err(_) => echo_rejected += 1,
+                        }
                     }
                 }
                 TransportEvent::Disconnected { session, .. } => {
@@ -408,43 +464,46 @@ fn main() {
                 _ => {}
             }
         }
-        // Server broadcasts 96-byte state snapshot to every active session.
-        let active_sids: Vec<SessionId> = srv_sessions.keys().copied().collect();
-        for sid in active_sids {
-            if mux
-                .try_send(sid, OutboundMessage::fast_snapshot(vec![0x55u8; 96], None))
-                .is_ok()
-            {
-                srv_msg_tx += 1;
+        if active {
+            for &sid in srv_sessions.keys() {
+                if mux
+                    .try_send(sid, OutboundMessage::fast_snapshot(vec![0x55; 96], None))
+                    .is_ok()
+                {
+                    srv_msg_tx += 1;
+                }
             }
         }
         mux.flush(now);
-        tick_lat.record(srv_t0.elapsed());
-
+        if active {
+            tick_lat.record(srv_t0.elapsed());
+        }
         for c in &mut clients {
             if !c.alive {
                 continue;
             }
             cli_evs.clear();
-            let _ = c
-                .driver
-                .as_driver_mut()
-                .poll(now, &mut cli_evs, PollBudget::default());
+            outcome.merge(
+                c.driver
+                    .as_driver_mut()
+                    .poll(now, &mut cli_evs, PollBudget::default()),
+            );
             for ev in cli_evs.drain(..) {
                 if let TransportEvent::Message(m) = ev {
                     match m.lane {
                         Lane::ReliableOrdered => {
-                            c.ordered_echoed += 1;
-                            if m.payload.len() >= 4 {
-                                let seq = u32::from_le_bytes(m.payload[0..4].try_into().unwrap());
-                                if let Some(sent_at) = c.pending_echo_ts.remove(&seq) {
-                                    let rtt = sent_at.elapsed();
-                                    match c.kind {
-                                        TransportKind::Quic => quic_rtt.record(rtt),
-                                        TransportKind::Ws => ws_rtt.record(rtt),
-                                        TransportKind::WebRtc => webrtc_rtt.record(rtt),
-                                    }
+                            assert_eq!(m.payload.len(), 32, "unexpected ordered echo size");
+                            let seq = u32::from_le_bytes(m.payload[..4].try_into().unwrap());
+                            if let Some(sent_at) = c.pending_echo_ts.remove(&seq) {
+                                c.unique_acked += 1;
+                                let rtt = sent_at.elapsed();
+                                match c.kind {
+                                    TransportKind::Quic => quic_rtt.record(rtt),
+                                    TransportKind::Ws => ws_rtt.record(rtt),
+                                    TransportKind::WebRtc => webrtc_rtt.record(rtt),
                                 }
+                            } else {
+                                c.duplicate_acked += 1;
                             }
                         }
                         Lane::UnreliableFast => c.fast_rx += 1,
@@ -452,139 +511,26 @@ fn main() {
                     }
                 }
             }
-            c.driver.as_driver_mut().flush(now);
-        }
-
-        if pace_ms > 0 {
-            let target = Duration::from_millis(pace_ms);
-            while tick_wall_start.elapsed() < target {
-                let now_p = now_ts();
-                srv_evs.clear();
-                let _ = mux.poll(now_p, &mut srv_evs, PollBudget::default());
-                for ev in srv_evs.drain(..) {
-                    match ev {
-                        TransportEvent::Message(msg) => {
-                            srv_msg_rx += 1;
-                            app_rx_bytes += msg.payload.len() as u64;
-                            if msg.lane == Lane::ReliableOrdered
-                                && mux
-                                    .try_send(
-                                        msg.session,
-                                        OutboundMessage::reliable_ordered(msg.payload),
-                                    )
-                                    .is_ok()
-                            {
-                                srv_msg_tx += 1;
-                            }
-                        }
-                        TransportEvent::Disconnected { session, .. } => {
-                            srv_sessions.remove(&session);
-                        }
-                        _ => {}
-                    }
-                }
-                mux.flush(now_p);
-                for c in &mut clients {
-                    if !c.alive {
-                        continue;
-                    }
-                    cli_evs.clear();
-                    let _ =
-                        c.driver
-                            .as_driver_mut()
-                            .poll(now_p, &mut cli_evs, PollBudget::default());
-                    for ev in cli_evs.drain(..) {
-                        if let TransportEvent::Message(m) = ev {
-                            match m.lane {
-                                Lane::ReliableOrdered => {
-                                    c.ordered_echoed += 1;
-                                    if m.payload.len() >= 4 {
-                                        let seq =
-                                            u32::from_le_bytes(m.payload[0..4].try_into().unwrap());
-                                        if let Some(sent_at) = c.pending_echo_ts.remove(&seq) {
-                                            let rtt = sent_at.elapsed();
-                                            match c.kind {
-                                                TransportKind::Quic => quic_rtt.record(rtt),
-                                                TransportKind::Ws => ws_rtt.record(rtt),
-                                                TransportKind::WebRtc => webrtc_rtt.record(rtt),
-                                            }
-                                        }
-                                    }
-                                }
-                                Lane::UnreliableFast => c.fast_rx += 1,
-                                Lane::ReliableBulk => {}
-                            }
-                        }
-                    }
-                    c.driver.as_driver_mut().flush(now_p);
-                }
-                std::thread::sleep(Duration::from_millis(1));
-            }
-        } else {
-            std::thread::yield_now();
-        }
-    }
-
-    // Drain remaining ordered echoes (generous 25s ceiling for impaired netem links).
-    let drain_deadline = Instant::now() + Duration::from_secs(25);
-    while Instant::now() < drain_deadline {
-        let now = now_ts();
-        srv_evs.clear();
-        let _ = mux.poll(now, &mut srv_evs, PollBudget::default());
-        for ev in srv_evs.drain(..) {
-            match ev {
-                TransportEvent::Message(msg) if msg.lane == Lane::ReliableOrdered => {
-                    let _ =
-                        mux.try_send(msg.session, OutboundMessage::reliable_ordered(msg.payload));
-                }
-                TransportEvent::Disconnected { session, .. } => {
-                    srv_sessions.remove(&session);
-                }
-                _ => {}
-            }
-        }
-        mux.flush(now);
-        for c in &mut clients {
-            if !c.alive {
-                continue;
-            }
-            cli_evs.clear();
-            let _ = c
-                .driver
-                .as_driver_mut()
-                .poll(now, &mut cli_evs, PollBudget::default());
-            for ev in cli_evs.drain(..) {
-                if let TransportEvent::Message(m) = ev {
-                    match m.lane {
-                        Lane::ReliableOrdered => {
-                            c.ordered_echoed += 1;
-                            if m.payload.len() >= 4 {
-                                let seq = u32::from_le_bytes(m.payload[0..4].try_into().unwrap());
-                                if let Some(sent_at) = c.pending_echo_ts.remove(&seq) {
-                                    let rtt = sent_at.elapsed();
-                                    match c.kind {
-                                        TransportKind::Quic => quic_rtt.record(rtt),
-                                        TransportKind::Ws => ws_rtt.record(rtt),
-                                        TransportKind::WebRtc => webrtc_rtt.record(rtt),
-                                    }
-                                }
-                            }
-                        }
-                        Lane::UnreliableFast => c.fast_rx += 1,
-                        Lane::ReliableBulk => {}
-                    }
-                }
+            // Stop producing work at churn time, but keep polling until every accepted seq settles.
+            if c.retiring && c.pending_echo_ts.is_empty() {
+                c.driver
+                    .as_driver_mut()
+                    .disconnect(c.sid.unwrap(), DisconnectReason::LocalClose(0));
+                c.alive = false;
+                churned += 1;
             }
             c.driver.as_driver_mut().flush(now);
         }
-        if clients
-            .iter()
-            .filter(|c| c.alive)
-            .all(|c| c.ordered_echoed >= c.ordered_sent)
+        if let Some(deadline) = drain_deadline
+            && wall >= next_tick
         {
-            break;
+            if wall >= deadline || clients.iter().all(|c| c.pending_echo_ts.is_empty()) {
+                break;
+            }
+            wait_for_poll(now, outcome, deadline);
+        } else if pace_ms > 0 {
+            wait_for_poll(now, outcome, next_tick);
         }
-        std::thread::yield_now();
     }
     let run_elapsed = run_start.elapsed();
 
@@ -606,20 +552,12 @@ fn main() {
         "Zero Double-ARQ violated: saw {total_sw_retransmits} software retransmits"
     );
 
-    let ordered_sent_total: u64 = clients
-        .iter()
-        .filter(|c| c.alive)
-        .map(|c| c.ordered_sent)
-        .sum();
-    let ordered_echo_total: u64 = clients
-        .iter()
-        .filter(|c| c.alive)
-        .map(|c| c.ordered_echoed)
-        .sum();
-    assert_eq!(
-        ordered_echo_total, ordered_sent_total,
-        "missed ReliableOrdered echoes ({ordered_echo_total}/{ordered_sent_total})"
-    );
+    let planned: u64 = clients.iter().map(|c| c.planned).sum();
+    let accepted: u64 = clients.iter().map(|c| c.accepted).sum();
+    let rejected = planned - accepted;
+    let unique_acked: u64 = clients.iter().map(|c| c.unique_acked).sum();
+    let duplicate_acked: u64 = clients.iter().map(|c| c.duplicate_acked).sum();
+    let timed_out: usize = clients.iter().map(|c| c.pending_echo_ts.len()).sum();
 
     // 3. Clean teardown -> assert zero leaked server sessions!
     let now = now_ts();
@@ -637,7 +575,7 @@ fn main() {
     while !srv_sessions.is_empty() && Instant::now() < close_deadline {
         let now = now_ts();
         srv_evs.clear();
-        let _ = mux.poll(now, &mut srv_evs, PollBudget::default());
+        let mut outcome = mux.poll(now, &mut srv_evs, PollBudget::default());
         for ev in srv_evs.drain(..) {
             if let TransportEvent::Disconnected { session, .. } = ev {
                 srv_sessions.remove(&session);
@@ -645,12 +583,14 @@ fn main() {
         }
         for c in &mut clients {
             cli_evs.clear();
-            let _ = c
-                .driver
-                .as_driver_mut()
-                .poll(now, &mut cli_evs, PollBudget::default());
+            outcome.merge(
+                c.driver
+                    .as_driver_mut()
+                    .poll(now, &mut cli_evs, PollBudget::default()),
+            );
         }
-        std::thread::yield_now();
+        mux.flush(now);
+        wait_for_poll(now, outcome, close_deadline);
     }
     let leaked_sessions = srv_sessions.len();
     assert_eq!(
@@ -658,6 +598,10 @@ fn main() {
         "server leaked {leaked_sessions} sessions after teardown"
     );
 
+    let (udp_errors, signaling_errors) = rtc_sig.error_counts();
+    println!(
+        "Ordered planned={planned} accepted={accepted} rejected={rejected} unique_acked={unique_acked} duplicate_acked={duplicate_acked} timed_out={timed_out} echo_rejected={echo_rejected} udp_errors={udp_errors} signaling_errors={signaling_errors}"
+    );
     let stats = tick_lat.stats();
     let total_msgs = srv_msg_rx + srv_msg_tx;
     let run_secs = run_elapsed.as_secs_f64();
@@ -698,7 +642,7 @@ fn main() {
         fast_rx_by(TransportKind::WebRtc),
     );
     println!(
-        "Throughput: {total_msgs} msgs in {:.2}s ({:.0} msg/s) | Ordered echoes: {ordered_echo_total}/{ordered_sent_total} (100%)",
+        "Throughput: {total_msgs} msgs in {:.2}s ({:.0} msg/s)",
         run_elapsed.as_secs_f64(),
         msgs_per_sec
     );
@@ -716,7 +660,7 @@ fn main() {
             let _ = fs::create_dir_all(parent);
         }
         let json = format!(
-            "{{\n  \"total_clients\": {total_clients},\n  \"quic\": {quic_n},\n  \"ws\": {ws_n},\n  \"webrtc\": {webrtc_n},\n  \"bad_auth_rejected\": {rejected_bad},\n  \"churned\": {churned},\n  \"ticks\": {ticks},\n  \"handshake_ms\": {:.3},\n  \"tick_p50_ns\": {:.3},\n  \"tick_p95_ns\": {:.3},\n  \"tick_p99_ns\": {:.3},\n  \"tick_max_ns\": {:.3},\n  \"msgs_per_sec\": {:.1},\n  \"ordered_echoed\": {ordered_echo_total},\n  \"ordered_sent\": {ordered_sent_total},\n  \"software_retransmits\": {total_sw_retransmits},\n  \"leaked_sessions\": {leaked_sessions}\n}}\n",
+            "{{\n  \"total_clients\": {total_clients},\n  \"quic\": {quic_n},\n  \"ws\": {ws_n},\n  \"webrtc\": {webrtc_n},\n  \"bad_auth_rejected\": {rejected_bad},\n  \"churned\": {churned},\n  \"ticks\": {ticks},\n  \"handshake_ms\": {:.3},\n  \"tick_p50_ns\": {:.3},\n  \"tick_p95_ns\": {:.3},\n  \"tick_p99_ns\": {:.3},\n  \"tick_max_ns\": {:.3},\n  \"msgs_per_sec\": {:.1},\n  \"pace_ms\": {pace_ms},\n  \"elapsed_s\": {run_secs},\n  \"planned\": {planned},\n  \"accepted\": {accepted},\n  \"rejected\": {rejected},\n  \"unique_acked\": {unique_acked},\n  \"duplicate_acked\": {duplicate_acked},\n  \"timed_out\": {timed_out},\n  \"echo_rejected\": {echo_rejected},\n  \"udp_errors\": {udp_errors},\n  \"signaling_errors\": {signaling_errors},\n  \"software_retransmits\": {total_sw_retransmits},\n  \"leaked_sessions\": {leaked_sessions}\n}}\n",
             hs_elapsed.as_secs_f64() * 1e3,
             stats.p50_ns,
             stats.p95_ns,
@@ -727,4 +671,11 @@ fn main() {
         fs::write(&path, json).expect("write loadgen json");
         println!("Wrote loadgen JSON report -> {}", path.display());
     }
+    assert!(stats.samples > 0 && unique_acked > 0, "no samples");
+    assert_eq!(timed_out, 0, "unacknowledged sequences");
+    assert_eq!(planned, unique_acked, "ordered delivery incomplete");
+    assert_eq!(
+        (duplicate_acked, echo_rejected, udp_errors, signaling_errors),
+        (0, 0, 0, 0)
+    );
 }

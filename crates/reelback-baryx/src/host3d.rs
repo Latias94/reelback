@@ -76,8 +76,12 @@ pub trait BaryxSimDriver3d {
     }
 
     /// Decodes optional external controller state from a portable checkpoint trailer.
-    fn decode_extra(&mut self, _bytes: &[u8]) -> Result<(), BaryxError> {
-        Ok(())
+    fn decode_extra(&mut self, bytes: &[u8]) -> Result<(), BaryxError> {
+        if bytes.is_empty() {
+            Ok(())
+        } else {
+            Err(BaryxError::MalformedCheckpointFrame)
+        }
     }
 
     /// Registers codecs for any `baryx-3d` custom solver constraints (such as
@@ -95,27 +99,68 @@ pub trait BaryxSimDriver3d {
 /// entity/quarantine/origin/diagnostic state and optional external controller state.
 pub struct BaryxSnapshot3d<X = ()> {
     /// Pooled `baryx-3d` CoW world snapshot recycled via `World3d::recycle_snapshot`.
-    pub world_snap: World3dSnapshot,
+    world_snap: World3dSnapshot,
     /// Snapshotted `EntityKey -> BodyId` registry.
-    pub entities: BTreeMap<EntityKey, BodyId>,
+    entities: BTreeMap<EntityKey, BodyId>,
     /// Snapshotted zero-phantom-wall quarantine table.
-    pub quarantine: QuarantineTable,
+    quarantine: QuarantineTable,
     /// Snapshotted single-owner floating-origin registry.
-    pub origin: OriginRegistry,
+    origin: OriginRegistry,
     /// Snapshotted per-stage determinism digests (preserved across `export_confirmed_portable_checkpoint`).
-    pub cached_stages: Vec<StageDigestEntry>,
+    cached_stages: Vec<StageDigestEntry>,
     /// Optional external controller snapshot (e.g. `CharacterVirtual3d`).
-    pub extra: Option<X>,
+    extra: Option<X>,
+    reverse: BTreeMap<BodyId, EntityKey>,
+    host_id: u64,
     entities_rev: u64,
     quarantine_rev: u64,
 }
 
+impl<X> BaryxSnapshot3d<X> {
+    /// Pooled `baryx-3d` CoW world snapshot recycled via `World3d::recycle_snapshot`.
+    #[must_use]
+    pub fn world_snap(&self) -> &World3dSnapshot {
+        &self.world_snap
+    }
+    /// Snapshotted `EntityKey -> BodyId` registry.
+    #[must_use]
+    pub fn entities(&self) -> &BTreeMap<EntityKey, BodyId> {
+        &self.entities
+    }
+    /// Snapshotted zero-phantom-wall quarantine table.
+    #[must_use]
+    pub fn quarantine(&self) -> &QuarantineTable {
+        &self.quarantine
+    }
+    /// Snapshotted single-owner floating-origin registry.
+    #[must_use]
+    pub fn origin(&self) -> &OriginRegistry {
+        &self.origin
+    }
+    /// Snapshotted per-stage determinism digests (preserved across `export_confirmed_portable_checkpoint`).
+    #[must_use]
+    pub fn cached_stages(&self) -> &[StageDigestEntry] {
+        &self.cached_stages
+    }
+    /// Optional external controller snapshot (e.g. `CharacterVirtual3d`).
+    #[must_use]
+    pub fn extra(&self) -> Option<&X> {
+        self.extra.as_ref()
+    }
+}
+
 /// First-party Tier-3 `baryx-3d` physics host adapter for `reelback-core` (ADR-0001, ADR-0005).
+///
+/// RollbackBackend::state_digest covers the ExactInternal physics world and optional
+/// driver extra digest. Compare [Self::adapter_metadata_digest] separately for bindings,
+/// quarantine and origin. Neither digest includes revision counters or cached diagnostics.
 pub struct BaryxHost3d<D: BaryxSimDriver3d> {
     world: World3d,
     driver: D,
     dt: f32,
     entities: BTreeMap<EntityKey, BodyId>,
+    reverse: BTreeMap<BodyId, EntityKey>,
+    host_id: u64,
     entities_rev: u64,
     next_entities_rev: u64,
     quarantine: QuarantineTable,
@@ -142,6 +187,8 @@ impl<D: BaryxSimDriver3d> BaryxHost3d<D> {
             driver,
             dt,
             entities: BTreeMap::new(),
+            reverse: BTreeMap::new(),
+            host_id: crate::origin::next_host_id(),
             entities_rev: 1,
             next_entities_rev: 1,
             quarantine: QuarantineTable::new(),
@@ -158,6 +205,17 @@ impl<D: BaryxSimDriver3d> BaryxHost3d<D> {
             cached_stages: Vec::new(),
             recycled_pool: Vec::new(),
         }
+    }
+
+    /// Hashes ordered entity/body bindings, quarantine exit ticks and the origin offset and epoch.
+    #[must_use]
+    pub fn adapter_metadata_digest(&self) -> [u8; 32] {
+        crate::origin::metadata_digest(
+            CHECKPOINT_ENVELOPE_MAGIC,
+            &self.entities,
+            &self.quarantine,
+            &self.origin,
+        )
     }
 
     fn bump_entities_rev(&mut self) {
@@ -302,6 +360,7 @@ impl<D: BaryxSimDriver3d> BaryxHost3d<D> {
         desc.user_data = entity.network_id.get();
         let id = self.world.create_body(desc)?;
         self.entities.insert(entity, id);
+        self.reverse.insert(id, entity);
         self.bump_entities_rev();
         Ok(id)
     }
@@ -317,13 +376,14 @@ impl<D: BaryxSimDriver3d> BaryxHost3d<D> {
         if self.entities.contains_key(&entity) {
             return Err(BaryxError::DuplicateEntity(entity));
         }
-        if self.entities.values().any(|&existing| existing == id) {
+        if self.reverse.contains_key(&id) {
             return Err(BaryxError::DuplicateBody(id));
         }
         if self.world.body_user_data(id) != Some(entity.network_id.get()) {
             return Err(BaryxError::UserDataMismatch);
         }
         self.entities.insert(entity, id);
+        self.reverse.insert(id, entity);
         self.bump_entities_rev();
         Ok(())
     }
@@ -347,8 +407,10 @@ impl<D: BaryxSimDriver3d> BaryxHost3d<D> {
             .entities
             .get(&entity)
             .ok_or(BaryxError::UnknownEntity(entity))?;
-        self.world.set_body_enabled(id, false)?;
-        self.world.sync_queries()?;
+        self.set_enabled_checked(id, false, |world| {
+            world.sync_queries()?;
+            Ok(())
+        })?;
         self.quarantine.quarantine_on_exit(entity, exit_tick);
         self.bump_quarantine_rev();
         Ok(())
@@ -361,8 +423,10 @@ impl<D: BaryxSimDriver3d> BaryxHost3d<D> {
             .entities
             .get(&entity)
             .ok_or(BaryxError::UnknownEntity(entity))?;
-        self.world.set_body_enabled(id, true)?;
-        self.world.sync_queries()?;
+        self.set_enabled_checked(id, true, |world| {
+            world.sync_queries()?;
+            Ok(())
+        })?;
         if self.quarantine.cancel_on_reentry(entity) {
             self.bump_quarantine_rev();
         }
@@ -395,6 +459,7 @@ impl<D: BaryxSimDriver3d> BaryxHost3d<D> {
                 self.bump_quarantine_rev();
             }
             if self.entities.remove(&entity).is_some() {
+                self.reverse.remove(&id);
                 self.bump_entities_rev();
             }
             destroyed.push(entity);
@@ -442,6 +507,28 @@ impl<D: BaryxSimDriver3d> BaryxHost3d<D> {
 
         self.world.recycle_snapshot(&mut backup_world);
         self.origin.record_shift(delta_f64)
+    }
+
+    fn set_enabled_checked(
+        &mut self,
+        id: BodyId,
+        enabled: bool,
+        sync: impl FnOnce(&mut World3d) -> Result<(), BaryxError>,
+    ) -> Result<(), BaryxError> {
+        let mut backup = World3dSnapshot::default();
+        self.world.capture_snapshot(&mut backup);
+        let result = self
+            .world
+            .set_body_enabled(id, enabled)
+            .map_err(BaryxError::from)
+            .and_then(|_| sync(&mut self.world));
+        if let Err(error) = result {
+            // No driver callbacks ran during this mutation.
+            Self::restore_backup_checked(&mut self.world, &mut self.driver, &mut backup, &None)?;
+            return Err(error);
+        }
+        self.world.recycle_snapshot(&mut backup);
+        Ok(())
     }
 
     fn restore_backup_checked(
@@ -493,19 +580,23 @@ impl<D: BaryxSimDriver3d> RollbackBackend for BaryxHost3d<D> {
                 origin: OriginRegistry::new(),
                 cached_stages: Vec::new(),
                 extra: None,
+                reverse: BTreeMap::new(),
+                host_id: 0,
                 entities_rev: 0,
                 quarantine_rev: 0,
             })
         });
         self.world.capture_snapshot(&mut entry.world_snap);
-        if entry.entities_rev != self.entities_rev {
+        if entry.host_id != self.host_id || entry.entities_rev != self.entities_rev {
             entry.entities.clone_from(&self.entities);
+            entry.reverse.clone_from(&self.reverse);
             entry.entities_rev = self.entities_rev;
         }
-        if entry.quarantine_rev != self.quarantine_rev {
+        if entry.host_id != self.host_id || entry.quarantine_rev != self.quarantine_rev {
             entry.quarantine = self.quarantine.clone();
             entry.quarantine_rev = self.quarantine_rev;
         }
+        entry.host_id = self.host_id;
         entry.origin = self.origin;
         entry.cached_stages.clone_from(&self.cached_stages);
         self.driver.capture_extra(&mut entry.extra);
@@ -519,13 +610,28 @@ impl<D: BaryxSimDriver3d> RollbackBackend for BaryxHost3d<D> {
             self.driver.restore_extra(extra)?;
         }
         self.world.sync_queries()?;
-        if self.entities_rev != snapshot.entities_rev || snapshot.entities_rev == 0 {
+        if self.host_id != snapshot.host_id
+            || self.entities_rev != snapshot.entities_rev
+            || snapshot.entities_rev == 0
+        {
             self.entities.clone_from(&snapshot.entities);
-            self.entities_rev = snapshot.entities_rev;
+            self.reverse.clone_from(&snapshot.reverse);
+            if self.host_id == snapshot.host_id {
+                self.entities_rev = snapshot.entities_rev;
+            } else {
+                self.bump_entities_rev();
+            }
         }
-        if self.quarantine_rev != snapshot.quarantine_rev || snapshot.quarantine_rev == 0 {
+        if self.host_id != snapshot.host_id
+            || self.quarantine_rev != snapshot.quarantine_rev
+            || snapshot.quarantine_rev == 0
+        {
             self.quarantine = snapshot.quarantine.clone();
-            self.quarantine_rev = snapshot.quarantine_rev;
+            if self.host_id == snapshot.host_id {
+                self.quarantine_rev = snapshot.quarantine_rev;
+            } else {
+                self.bump_quarantine_rev();
+            }
         }
         self.origin = snapshot.origin;
         self.cached_stages.clone_from(&snapshot.cached_stages);
@@ -865,6 +971,7 @@ impl<D: BaryxSimDriver3d> PortableCheckpoint for BaryxHost3d<D> {
         self.world.recycle_snapshot(&mut backup_world);
         self.origin = decoded.origin;
         self.entities = decoded.entities;
+        self.reverse = decoded.reverse;
         self.bump_entities_rev();
         self.quarantine = decoded.quarantine;
         self.bump_quarantine_rev();
@@ -933,4 +1040,53 @@ pub fn reconcile_vehicle_3d(
         }
         BaryxReconcileOutcome::Teleported => NonDestructiveOutcome::Teleported,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    struct NoopDriver3d;
+
+    impl BaryxSimDriver3d for NoopDriver3d {
+        type Input = u8;
+        type ExtraSnapshot = ();
+
+        fn step_world(
+            &mut self,
+            world: &mut World3d,
+            _entities: &BTreeMap<EntityKey, BodyId>,
+            _frame: BeforeFrame,
+            dt: f32,
+            _inputs: &[Self::Input],
+        ) -> Result<(), PhysicsError> {
+            world.step(dt)
+        }
+
+        fn capture_extra(&self, _slot: &mut Option<Self::ExtraSnapshot>) {}
+
+        fn restore_extra(&mut self, _snapshot: &Self::ExtraSnapshot) -> Result<(), PhysicsError> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn sync_failure_restores_enabled_state_in_both_directions() {
+        let mut host = BaryxHost3d::new(World3d::new(), NoopDriver3d, 1.0 / 60.0);
+        let key = EntityKey::new(reelback_core::NetworkEntityId::new(1).unwrap(), 0);
+        let id = host
+            .create_replicated_body(key, BodyDesc3d::dynamic_at(Vec3::ZERO))
+            .unwrap();
+        for enabled in [false, true] {
+            if enabled {
+                host.quarantine_entity(key, CompletedTick(1)).unwrap();
+            }
+            let result = host.set_enabled_checked(id, enabled, |world| {
+                assert_eq!(world.is_body_enabled(id), Some(enabled));
+                Err(BaryxError::InvalidKinematics)
+            });
+            assert_eq!(result, Err(BaryxError::InvalidKinematics));
+            assert_eq!(host.world().is_body_enabled(id), Some(!enabled));
+            assert_eq!(host.quarantine().is_quarantined(key), enabled);
+        }
+    }
 }

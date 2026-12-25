@@ -5,12 +5,14 @@ use std::cell::RefCell;
 
 use reelback_core::{
     BeforeFrame, ClientRoom, ClientRoomConfig, ClientRoomEvent, CompletedTick, DecodedRecordAction,
-    DesyncPolicy, EntityKey, InterpConfig, InterpTransformSample, MtuStateDatagramPacker,
-    NetDbgBitProfiler, NetworkEntityId, OutboundMessage, PeerId, PeerReplicationState, PollBudget,
+    DesyncPolicy, EntityKey, FastAckMessage, InputBundleLimits, InterpConfig,
+    InterpTransformSample, MtuStateDatagramPacker, NetDbgBitProfiler, NetworkEntityId,
+    OutboundMessage, PeerId, PeerInputAckState, PeerReplicationState, PollBudget,
     PriorityAccumulator, PriorityCandidate, RecordApplyOutcome, RepeatLastInputPredictor,
     RollbackBackend, RollbackConfig, RollbackSession, ServerRoom, ServerRoomConfig, SessionId,
     SessionMode, ShadowTable, SmoothingAction, StateBatchDecodeScratch, StateBatchSink, Timestamp,
     TransportDriver, TransportEvent, compute_base_relevance, decode_state_batch_datagram,
+    pack_adaptive_input_bundle,
 };
 use reelback_simnet::{LinkProfile, SimDriver, SimNetwork};
 use reelback_wire::{
@@ -35,8 +37,7 @@ static ACTOR_FIELDS: [FieldDesc; 4] = [
     FieldDesc::new("py", FieldKind::DyadicI64(POS_AXIS))
         .with_view(ViewMask::PUBLIC)
         .with_residual_bits(12),
-    FieldDesc::new("tp", FieldKind::BoundedU32 { min: 0, max: 1023 })
-        .with_view(ViewMask::PUBLIC),
+    FieldDesc::new("tp", FieldKind::BoundedU32 { min: 0, max: 1023 }).with_view(ViewMask::PUBLIC),
     FieldDesc::new("vel_flag", FieldKind::BoundedU32 { min: 0, max: 255 })
         .with_view(ViewMask::OWNER),
 ];
@@ -180,8 +181,16 @@ impl ModeBScene {
         let mut actors = Vec::with_capacity(10);
         for i in 0..10u64 {
             let angle = (i as f32) * 0.628_318_5;
-            let r = if i == 0 { 0.0 } else { 4.2 + (i % 3) as f32 * 1.1 };
-            let speed = if i == 0 { 2.4 } else { 2.1 + (i % 4) as f32 * 0.55 };
+            let r = if i == 0 {
+                0.0
+            } else {
+                4.2 + (i % 3) as f32 * 1.1
+            };
+            let speed = if i == 0 {
+                2.4
+            } else {
+                2.1 + (i % 4) as f32 * 0.55
+            };
             actors.push(ActorSim {
                 entity: EntityKey::new(NetworkEntityId::new(i + 1).unwrap(), 0),
                 x: r * angle.cos(),
@@ -201,10 +210,11 @@ impl ModeBScene {
             let now = Timestamp::from_micros(now_us);
             server.poll(now, PollBudget::default(), &mut s_evs);
             client.poll(now, PollBudget::default(), &mut c_evs);
-            if client.session_id().is_some() && client.stage() != reelback_core::PeerStage::InGame {
+            if client.session_id().is_some() && client.stage() == reelback_core::PeerStage::Loading
+            {
                 let _ = client.signal_in_game();
             }
-            if server.in_game_peer_count() > 0 {
+            if client.stage() == reelback_core::PeerStage::InGame {
                 break;
             }
         }
@@ -287,7 +297,8 @@ impl ModeBScene {
         }
 
         self.s_evs.clear();
-        self.server.poll(now, PollBudget::default(), &mut self.s_evs);
+        self.server
+            .poll(now, PollBudget::default(), &mut self.s_evs);
 
         let actors = &self.actors;
         let comp_id = self.comp_id;
@@ -337,9 +348,10 @@ impl ModeBScene {
         }
 
         self.c_evs.clear();
-        self.client.poll(now, PollBudget::default(), &mut self.c_evs);
+        self.client
+            .poll(now, PollBudget::default(), &mut self.c_evs);
         if self.client.session_id().is_some()
-            && self.client.stage() != reelback_core::PeerStage::InGame
+            && self.client.stage() == reelback_core::PeerStage::Loading
         {
             let _ = self.client.signal_in_game();
         }
@@ -357,7 +369,8 @@ impl ModeBScene {
                     let (entity, component, rev, tick, encoding) =
                         (*entity, *component, *rev, *tick, *encoding);
                     updated_this_tick += 1;
-                    if let Some(words) = self.client.component_words_at_rev(entity, component, rev) {
+                    if let Some(words) = self.client.component_words_at_rev(entity, component, rev)
+                    {
                         let (px, py, tp) = unpack_actor(words);
                         // Estimate client-side velocity strictly from previously received client
                         // snapshots (never peeking at live authoritative server velocity!).
@@ -377,7 +390,8 @@ impl ModeBScene {
                             .get(&entity)
                             .is_none_or(|&(prev_t, _, _)| tick.get() >= prev_t)
                         {
-                            self.client_prev_samples.insert(entity, (tick.get(), px, py));
+                            self.client_prev_samples
+                                .insert(entity, (tick.get(), px, py));
                         }
                         self.client.interpolation_mut().push_sample(
                             entity,
@@ -602,6 +616,14 @@ impl RollbackBackend for PuckHost {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[repr(u32)]
+enum ResetReason {
+    Input = 4,
+    Transport = 5,
+    History = 6,
+}
+
 struct ModeAScene {
     host0: PuckHost,
     host1: PuckHost,
@@ -622,6 +644,9 @@ struct ModeAScene {
     last_shared_committed: u64,
     ticks_since_commit: u32,
     stalled: bool,
+    reset_reason: Option<ResetReason>,
+    ack0: PeerInputAckState,
+    ack1: PeerInputAckState,
     digest_match: bool,
     confirmed_digest: [u8; 32],
     blips: Vec<PacketBlip>,
@@ -690,6 +715,9 @@ impl ModeAScene {
             last_shared_committed: 0,
             ticks_since_commit: 0,
             stalled: false,
+            reset_reason: None,
+            ack0: PeerInputAckState::default(),
+            ack1: PeerInputAckState::default(),
             digest_match: false,
             confirmed_digest,
             blips: Vec::new(),
@@ -711,46 +739,118 @@ impl ModeAScene {
         bits
     }
 
-    fn encode_input_bundle(hist: &std::collections::BTreeMap<BeforeFrame, u8>) -> Vec<u8> {
-        let items: Vec<(u64, u8)> = hist
-            .iter()
-            .rev()
-            .take(16)
-            .map(|(f, &v)| (f.get(), v))
-            .collect();
-        let mut buf = Vec::with_capacity(1 + items.len() * 9);
-        buf.push(items.len() as u8);
-        for (frame, val) in items {
-            buf.extend_from_slice(&frame.to_le_bytes());
-            buf.push(val);
+    fn send_inputs(
+        driver: &mut SimDriver,
+        sid: SessionId,
+        sess: &mut RollbackSession<PuckWorld, u8>,
+        remote: usize,
+        peer_ack: &PeerInputAckState,
+        input: u8,
+    ) -> Result<(), ResetReason> {
+        // A full prediction window can stall a peer for multiple render ticks. Keep the
+        // original input for that frame and continue sending ACKs while waiting.
+        let target = BeforeFrame(sess.current_frame().get() + u64::from(sess.input_delay()));
+        if !sess.local_sent_history().contains_key(&target) {
+            sess.submit_local_input(input)
+                .map_err(|_| ResetReason::Input)?;
         }
-        buf
+        let history = sess.local_sent_history();
+        let first_gap = peer_ack
+            .contiguous_through
+            .map_or(0, |f| f.get().saturating_add(1));
+        if history
+            .first_key_value()
+            .is_some_and(|(f, _)| f.get() > first_gap)
+        {
+            return Err(ResetReason::History);
+        }
+        let caps = driver.capabilities(sid).ok_or(ResetReason::Transport)?;
+        let max = driver
+            .payload_limits(sid)
+            .ok_or(ResetReason::Transport)?
+            .max_unreliable_payload;
+        let mut header = [0; 32];
+        let len = sess
+            .build_input_ack_for(remote, 1)
+            .ok_or(ResetReason::Input)?
+            .encode_into(&mut header)
+            .map_err(|_| ResetReason::Input)?;
+        if max < 1 + len + 9 {
+            return Err(ResetReason::Transport);
+        }
+        let items = pack_adaptive_input_bundle(
+            history,
+            BeforeFrame::ZERO,
+            peer_ack,
+            &caps,
+            InputBundleLimits {
+                desired_redundancy: 16,
+                max_payload_bytes: max,
+                header_bytes: 1 + len,
+                per_frame_bytes: 9,
+            },
+        );
+        let mut packet = Vec::with_capacity(1 + len + 9 * items.len());
+        packet.push(len as u8);
+        packet.extend_from_slice(&header[..len]);
+        for (frame, value) in items {
+            packet.extend_from_slice(&frame.get().to_le_bytes());
+            packet.push(value);
+        }
+        driver
+            .try_send(sid, OutboundMessage::fast_input(packet, None))
+            .map_err(|_| ResetReason::Transport)
     }
 
     fn ingest_bundles(
         evs: &[TransportEvent],
-        remote_player: usize,
+        remote: usize,
         sess: &mut RollbackSession<PuckWorld, u8>,
-    ) {
+        peer_ack: &mut PeerInputAckState,
+    ) -> Result<(), ResetReason> {
         for ev in evs {
-            if let TransportEvent::Message(m) = ev
-                && let Some(&count) = m.payload.first()
-            {
-                let mut cur = 1usize;
-                for _ in 0..usize::from(count) {
-                    if cur + 9 > m.payload.len() {
-                        break;
-                    }
-                    let frame = u64::from_le_bytes(m.payload[cur..cur + 8].try_into().unwrap());
-                    let val = m.payload[cur + 8];
-                    cur += 9;
-                    let _ = sess.receive_remote_input(remote_player, BeforeFrame(frame), val);
+            if matches!(ev, TransportEvent::Disconnected { .. }) {
+                return Err(ResetReason::Transport);
+            }
+            let TransportEvent::Message(m) = ev else {
+                continue;
+            };
+            let (&len, rest) = m.payload.split_first().ok_or(ResetReason::Transport)?;
+            let (header, body) = rest
+                .split_at_checked(usize::from(len))
+                .ok_or(ResetReason::Transport)?;
+            let ack = FastAckMessage::decode(header).map_err(|_| ResetReason::Transport)?;
+            if !matches!(
+                ack,
+                FastAckMessage::InputAck {
+                    membership_epoch: 1,
+                    ..
                 }
+            ) || !body.len().is_multiple_of(9)
+            {
+                return Err(ResetReason::Transport);
+            }
+            peer_ack.apply_ack(ack);
+            for item in body.chunks_exact(9) {
+                let frame =
+                    u64::from_le_bytes(item[..8].try_into().map_err(|_| ResetReason::Transport)?);
+                sess.receive_remote_input(remote, BeforeFrame(frame), item[8]);
             }
         }
+        Ok(())
     }
 
     fn step(&mut self) {
+        if self.reset_reason.is_none()
+            && let Err(reason) = self.try_step()
+        {
+            self.reset_reason = Some(reason);
+            self.stalled = true;
+            self.digest_match = false;
+        }
+    }
+
+    fn try_step(&mut self) -> Result<(), ResetReason> {
         self.tick += 1;
         self.now_us += TICK_US;
         let now = Timestamp::from_micros(self.now_us);
@@ -760,17 +860,22 @@ impl ModeAScene {
         let inp1 = Self::synth_input(1, self.tick, self.burst_p1);
         self.burst_p1 = false;
 
-        let _ = self.sess0.submit_local_input(inp0);
-        let _ = self.sess1.submit_local_input(inp1);
-
-        let b0 = Self::encode_input_bundle(self.sess0.local_sent_history());
-        let b1 = Self::encode_input_bundle(self.sess1.local_sent_history());
-        let _ = self
-            .drv0
-            .try_send(self.sid0, OutboundMessage::fast_input(b0, None));
-        let _ = self
-            .drv1
-            .try_send(self.sid1, OutboundMessage::fast_input(b1, None));
+        Self::send_inputs(
+            &mut self.drv0,
+            self.sid0,
+            &mut self.sess0,
+            1,
+            &self.ack0,
+            inp0,
+        )?;
+        Self::send_inputs(
+            &mut self.drv1,
+            self.sid1,
+            &mut self.sess1,
+            0,
+            &self.ack1,
+            inp1,
+        )?;
         self.drv0.flush(now);
         self.drv1.flush(now);
 
@@ -788,8 +893,8 @@ impl ModeAScene {
         let _ = self.drv0.poll(now, &mut self.evs0, PollBudget::default());
         let _ = self.drv1.poll(now, &mut self.evs1, PollBudget::default());
 
-        Self::ingest_bundles(&self.evs0, 1, &mut self.sess0);
-        Self::ingest_bundles(&self.evs1, 0, &mut self.sess1);
+        Self::ingest_bundles(&self.evs0, 1, &mut self.sess0, &mut self.ack0)?;
+        Self::ingest_bundles(&self.evs1, 0, &mut self.sess1, &mut self.ack1)?;
 
         let mut sink0 = NetDbgBitProfiler::new();
         let mut sink1 = NetDbgBitProfiler::new();
@@ -801,7 +906,7 @@ impl ModeAScene {
             .sess1
             .execute_advance(&mut self.host1, &predictor, &mut sink1);
         if adv0.is_err() || adv1.is_err() {
-            self.stalled = true;
+            return Err(ResetReason::History);
         }
 
         if self.sess0.total_replay_steps() > self.p0_last_replay_steps {
@@ -834,6 +939,9 @@ impl ModeAScene {
         }
         if !progressed {
             self.ticks_since_commit = self.ticks_since_commit.saturating_add(1);
+            if self.ticks_since_commit >= 300 {
+                return Err(ResetReason::History);
+            }
             if self.ticks_since_commit >= 90 {
                 self.stalled = true;
             }
@@ -843,6 +951,7 @@ impl ModeAScene {
             b.progress += b.speed;
         }
         self.blips.retain(|b| b.progress <= 1.0);
+        Ok(())
     }
 }
 
@@ -1241,10 +1350,7 @@ impl DemoState {
 
                 for (idx, a) in s.actors.iter().enumerate() {
                     let sent_now = s.sent_flags.get(idx).copied().unwrap_or(false);
-                    let (_, waited) = s
-                        .priority
-                        .inspect(a.entity, s.comp_id)
-                        .unwrap_or((0, 0));
+                    let (_, waited) = s.priority.inspect(a.entity, s.comp_id).unwrap_or((0, 0));
                     if sent_now {
                         lines_tmp.push((0.0, 0.0, a.x, a.y, 0x2dd4_bf88));
                     }
@@ -1313,7 +1419,9 @@ pub extern "C" fn set_network_params(rtt_ms: u32, loss_pct: u32, mtu_bytes: u32)
         let next_mtu = (mtu_bytes as usize).clamp(180, 1200);
         let needs_rebuild = match state.scene_id {
             0 => {
-                next_rtt != state.rtt_ms || next_loss != state.loss_pct || next_mtu != state.mtu_bytes
+                next_rtt != state.rtt_ms
+                    || next_loss != state.loss_pct
+                    || next_mtu != state.mtu_bytes
             }
             1 => next_rtt != state.rtt_ms || next_loss != state.loss_pct,
             _ => next_mtu != state.mtu_bytes,
@@ -1381,8 +1489,16 @@ pub extern "C" fn set_steer(dx: f32, dy: f32) {
         let mut state = d.borrow_mut();
         if let ActiveScene::ModeB(s) = &mut state.scene {
             s.steer = [
-                if dx.is_finite() { dx.clamp(-1.0, 1.0) } else { 0.0 },
-                if dy.is_finite() { dy.clamp(-1.0, 1.0) } else { 0.0 },
+                if dx.is_finite() {
+                    dx.clamp(-1.0, 1.0)
+                } else {
+                    0.0
+                },
+                if dy.is_finite() {
+                    dy.clamp(-1.0, 1.0)
+                } else {
+                    0.0
+                },
             ];
         }
     });
@@ -1408,7 +1524,11 @@ pub extern "C" fn get_rtt_ms() -> u32 {
         let state = d.borrow();
         match &state.scene {
             ActiveScene::ModeB(s) => {
-                (s.client.rtt().srtt_us().unwrap_or(u64::from(state.rtt_ms) * 1000) / 1000) as u32
+                (s.client
+                    .rtt()
+                    .srtt_us()
+                    .unwrap_or(u64::from(state.rtt_ms) * 1000)
+                    / 1000) as u32
             }
             ActiveScene::ModeA(_) => state.rtt_ms,
             ActiveScene::MtuPriority(_) => 0,
@@ -1459,11 +1579,14 @@ pub extern "C" fn get_digest_match() -> u32 {
 
 /// Returns Mode A verification status: `0` = awaiting first shared commit, `1` = verified BLAKE3
 /// parity, `2` = desync detected, `3` = stalled (no committed progress).
+/// Reset required for input (4), transport (5) or history/progress (6) failures.
 #[unsafe(no_mangle)]
 pub extern "C" fn get_digest_status() -> u32 {
     DEMO.with(|d| match &d.borrow().scene {
         ActiveScene::ModeA(s) => {
-            if s.stalled {
+            if let Some(reason) = s.reset_reason {
+                reason as u32
+            } else if s.stalled {
                 3
             } else if s.verified_ticks == 0 {
                 0
@@ -1534,4 +1657,52 @@ pub extern "C" fn circle_buf_ptr() -> *const f32 {
 #[unsafe(no_mangle)]
 pub extern "C" fn circle_count() -> u32 {
     DEMO.with(|d| (d.borrow().circles.len() / 6) as u32)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn first_packet_after_twenty_lost_ticks_carries_the_original_gap() {
+        let mut s = ModeAScene::new(2, 0);
+        // Drop the first twenty bundles before the network, with no ACKs flowing back.
+        for _ in 0..20 {
+            s.sess0.submit_local_input(3).unwrap();
+            s.sess0
+                .execute_advance(
+                    &mut s.host0,
+                    &RepeatLastInputPredictor,
+                    &mut NetDbgBitProfiler::new(),
+                )
+                .unwrap();
+        }
+        ModeAScene::send_inputs(&mut s.drv0, s.sid0, &mut s.sess0, 1, &s.ack0, 4).unwrap();
+        s.drv0.flush(Timestamp::from_micros(20 * TICK_US));
+        s.evs1.clear();
+        let _ = s.drv1.poll(
+            Timestamp::from_micros(25 * TICK_US),
+            &mut s.evs1,
+            PollBudget::default(),
+        );
+        let [TransportEvent::Message(m)] = s.evs1.as_slice() else {
+            panic!("expected one bundle")
+        };
+        let frames: Vec<_> = m.payload[1 + usize::from(m.payload[0])..]
+            .chunks_exact(9)
+            .map(|item| (u64::from_le_bytes(item[..8].try_into().unwrap()), item[8]))
+            .collect();
+        assert!(frames.contains(&(1, 3)));
+        assert_eq!(frames.last(), Some(&(21, 4)));
+    }
+
+    #[test]
+    fn loss_preserves_early_input_and_converges() {
+        let mut s = ModeAScene::new(300, 25);
+        for _ in 0..600 {
+            s.step();
+        }
+        assert_eq!(s.reset_reason, None);
+        assert!(s.verified_ticks > 0 && s.digest_match && !s.stalled);
+        assert!(s.ack0.contiguous_through.is_some() && s.ack1.contiguous_through.is_some());
+    }
 }
