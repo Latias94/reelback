@@ -15,6 +15,7 @@ reelback-core = { workspace = true, features = ["std"] }
 tokio = { workspace = true, features = ["rt", "net", "sync", "time", "macros"] }
 tokio-tungstenite = { workspace = true, features = ["connect", "handshake", "rustls-tls-webpki-roots"] }
 rustls = { workspace = true }
+webpki-roots = "1"
 futures-util = { workspace = true, features = ["sink", "std"] }
 
 [dev-dependencies]

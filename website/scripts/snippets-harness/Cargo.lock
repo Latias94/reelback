@@ -40,8 +40,6 @@ dependencies = [
  "baryx-3d",
  "baryx-core",
  "baryx-foundation",
- "baryx-geom2d",
- "baryx-geom3d",
 ]
 
 [[package]]

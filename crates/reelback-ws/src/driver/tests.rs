@@ -410,9 +410,9 @@ fn explicit_tls_connector_preserves_root_constraints() {
         tls_connector(),
         Ok(tokio_tungstenite::Connector::Rustls(_))
     ));
-    assert_eq!(roots::TLS_SERVER_ROOTS.len(), 112);
+    assert!(!webpki_roots::TLS_SERVER_ROOTS.is_empty());
     assert!(
-        roots::TLS_SERVER_ROOTS
+        webpki_roots::TLS_SERVER_ROOTS
             .iter()
             .any(|r| r.name_constraints.is_some())
     );

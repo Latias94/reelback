@@ -53,7 +53,7 @@ pub trait ReplicationBridge {
 /// Errors returned by [`ShadowTable`] and [`PeerReplicationState`] operations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReplicationError {
-    /// Referenced `ComponentId` was not registered in [`SchemaTable`].
+    /// Referenced `ComponentId` was not registered in [`reelback_wire::SchemaTable`].
     UnknownSchema(ComponentId),
     /// Referenced `(EntityKey, ComponentId)` does not exist in [`ShadowTable`].
     MissingShadowEntry,

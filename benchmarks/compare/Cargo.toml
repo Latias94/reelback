@@ -10,22 +10,22 @@ publish = false
 description = "Isolated apples-to-apples comparative benchmarks: reelback vs bincode, postcard, rkyv, and ggrs (excluded from root workspace Cargo.lock)."
 
 [dependencies]
-reelback = { path = "../..", features = ["std", "simnet", "baryx-3d", "baryx-f64"] }
 reelback-wire = { path = "../../crates/reelback-wire", features = ["std", "verim"] }
 reelback-core = { path = "../../crates/reelback-core", features = ["std", "verim"] }
 reelback-baryx = { path = "../../crates/reelback-baryx", features = ["std", "3d", "f64-world"] }
-reelback-stress = { path = "../../crates/reelback-stress" }
 baryx-3d = { version = "0.3.0", features = ["std", "f64-world"] }
-baryx-character = "0.3.0"
-baryx-vehicle = "0.3.0"
+serde = { version = "1.0", features = ["derive"] }
+renet = { version = "2.0.1" }
+renet_netcode = { version = "2.0.1" }
+
+[dev-dependencies]
+reelback = { path = "../..", features = ["std", "simnet", "baryx-3d", "baryx-f64"] }
+reelback-stress = { path = "../../crates/reelback-stress" }
 bincode = { version = "2.0.1", features = ["serde", "derive"] }
 bitcode = { version = "0.6.9", features = ["derive", "serde"] }
 postcard = { version = "1.2.0", features = ["use-std"] }
 rkyv = { version = "0.8.18" }
-serde = { version = "1.0", features = ["derive"] }
 ggrs = { version = "0.13.0" }
-renet = { version = "2.0.1" }
-renet_netcode = { version = "2.0.1" }
 
 [[bin]]
 name = "renet_loadgen"

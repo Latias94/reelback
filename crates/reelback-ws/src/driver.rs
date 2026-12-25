@@ -7,7 +7,6 @@
 
 mod auth;
 mod queue;
-mod roots;
 #[cfg(test)]
 mod tests;
 use auth::AuthExecutor;
@@ -854,7 +853,7 @@ impl TransportDriver for WebSocketClientDriver {
 
 fn tls_connector() -> Result<tokio_tungstenite::Connector, WebSocketError> {
     let mut roots = rustls::RootCertStore::empty();
-    roots.extend(roots::TLS_SERVER_ROOTS.iter().cloned());
+    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
     // Ring is the explicitly selected provider for this crate.
     #[allow(deprecated)]
     let config = rustls::ClientConfig::builder_with_provider(Arc::new(
