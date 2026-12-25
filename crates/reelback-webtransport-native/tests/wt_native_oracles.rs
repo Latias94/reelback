@@ -1,0 +1,686 @@
+//! Real loopback QUIC/WebTransport oracle tests for `reelback-webtransport-native` (ADR-0003).
+
+use std::collections::BTreeMap;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use baryx_3d::{
+    BodyDesc3d, BodyId, Box3d, HalfSpace3d, PhysicsError, Shape3d, ShapeDesc3d, Vec3, World3d,
+};
+use reelback_baryx::{BaryxHost3d, BaryxSimDriver3d};
+use reelback_core::{
+    AuthHook, BeforeFrame, CheckpointAnchor, CheckpointDelayPolicy, ChecksumBasis, CompletedTick,
+    DesyncPolicy, DisconnectReason, EntityKey, FastAckMessage, Lane, NetworkEntityId,
+    NoopTelemetrySink, OutboundMessage, PeerId, PollBudget, RepeatLastInputPredictor,
+    RollbackBackend, RollbackConfig, RollbackSession, SendError, SessionId, SessionMode, Timestamp,
+    TransportDriver, TransportEvent,
+};
+use reelback_webtransport_native::{
+    ClientTlsConfig, IdentityError, SelfSignedIdentity, WebTransportClientDriver,
+    WebTransportConfig, WebTransportServerDriver,
+};
+
+struct TokenAuthHook {
+    expected: Vec<u8>,
+    next_peer: u32,
+}
+
+impl AuthHook for TokenAuthHook {
+    fn authenticate(&mut self, auth_payload: &[u8]) -> Result<PeerId, u16> {
+        if auth_payload == self.expected.as_slice() {
+            let id = self.next_peer;
+            self.next_peer += 1;
+            Ok(PeerId(id))
+        } else {
+            Err(403)
+        }
+    }
+}
+
+fn poll_until<D: TransportDriver>(
+    driver: &mut D,
+    timeout: Duration,
+    mut pred: impl FnMut(&TransportEvent) -> bool,
+) -> Option<TransportEvent> {
+    let deadline = Instant::now() + timeout;
+    let mut events = Vec::new();
+    while Instant::now() < deadline {
+        events.clear();
+        let _ = driver.poll(Timestamp::ZERO, &mut events, PollBudget::default());
+        for ev in events.drain(..) {
+            if pred(&ev) {
+                return Some(ev);
+            }
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    None
+}
+
+#[test]
+fn self_signed_identity_enforces_clock_skew_backdate_and_10_to_13_day_window() {
+    assert!(matches!(
+        SelfSignedIdentity::build_dev_lan(["localhost", "127.0.0.1"], 9),
+        Err(IdentityError::InvalidValidityDays(9))
+    ));
+    assert!(matches!(
+        SelfSignedIdentity::build_dev_lan(["localhost", "127.0.0.1"], 14),
+        Err(IdentityError::InvalidValidityDays(14))
+    ));
+
+    let now_unix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let id = SelfSignedIdentity::build_dev_lan(["localhost", "127.0.0.1"], 12).unwrap();
+    assert_ne!(id.cert_sha256(), [0u8; 32]);
+    // Must be backdated by ~1 hour for client clock skew.
+    assert!(id.not_before_unix() <= now_unix - 3500);
+    // Exact 12-day span strictly below the 14-day W3C WebTransport serverCertificateHashes limit!
+    assert_eq!(id.not_after_unix() - id.not_before_unix(), 12 * 86_400);
+}
+
+#[test]
+fn native_quic_three_lane_loopback_auth_backpressure_and_fixed_bulk_pool() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .worker_threads(2)
+        .build()
+        .unwrap();
+
+    let identity = SelfSignedIdentity::build_dev_lan(["localhost", "127.0.0.1"], 12).unwrap();
+    let auth = TokenAuthHook {
+        expected: b"secret-match-token".to_vec(),
+        next_peer: 1,
+    };
+    let cfg = WebTransportConfig {
+        bulk_stream_pool_size: 3,
+        max_reliable_message: 256 * 1024,
+        preferred_bulk_chunk: 8 * 1024,
+        ..WebTransportConfig::default()
+    };
+
+    let bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+    let mut server =
+        WebTransportServerDriver::bind(bind_addr, &identity, cfg, auth, rt.handle()).unwrap();
+    let url = format!("https://127.0.0.1:{}", server.local_addr().port());
+
+    // 1. Auth rejection: wrong token MUST yield AuthRejected(403) and never connect on server!
+    let mut bad_client = WebTransportClientDriver::connect(
+        url.clone(),
+        ClientTlsConfig::ServerCertificateHashes(vec![server.cert_sha256()]),
+        b"wrong-token".to_vec(),
+        cfg,
+        rt.handle(),
+    )
+    .unwrap();
+    let bad_ev = poll_until(&mut bad_client, Duration::from_secs(5), |ev| {
+        matches!(
+            ev,
+            TransportEvent::Disconnected {
+                reason: DisconnectReason::AuthRejected(403),
+                ..
+            }
+        )
+    });
+    assert!(bad_ev.is_some(), "expected AuthRejected(403) for bad token");
+    drop(bad_client);
+
+    // 2. Valid token connects over real QUIC/WebTransport with fixed 3-stream bulk pool!
+    let mut client = WebTransportClientDriver::connect(
+        url,
+        ClientTlsConfig::ServerCertificateHashes(vec![server.cert_sha256()]),
+        b"secret-match-token".to_vec(),
+        cfg,
+        rt.handle(),
+    )
+    .unwrap();
+
+    let cli_connected = poll_until(&mut client, Duration::from_secs(5), |ev| {
+        matches!(ev, TransportEvent::Connected { .. })
+    })
+    .expect("client must connect");
+    let cli_sid = match cli_connected {
+        TransportEvent::Connected { session, .. } => session,
+        _ => unreachable!(),
+    };
+
+    let srv_connected = poll_until(&mut server, Duration::from_secs(5), |ev| {
+        matches!(ev, TransportEvent::Connected { .. })
+    })
+    .expect("server must accept client");
+    let srv_sid = match srv_connected {
+        TransportEvent::Connected { session, .. } => session,
+        _ => unreachable!(),
+    };
+
+    // 3. Ownership-preserving TooLarge rejection on Lane 0 and Lane 1.
+    let huge_dgram = vec![0xABu8; 4096];
+    let rej = client
+        .try_send(
+            cli_sid,
+            OutboundMessage::fast_input(huge_dgram.clone(), None),
+        )
+        .unwrap_err();
+    assert!(matches!(
+        rej.error,
+        SendError::TooLarge { actual: 4096, .. }
+    ));
+    assert_eq!(rej.message.payload, huge_dgram);
+    assert_eq!(server.peer_id(srv_sid), Some(PeerId(1)));
+
+    // 4. Lane 0 UnreliableFast datagram roundtrip (`FastAckMessage::InputAck`).
+    let ack = FastAckMessage::InputAck {
+        membership_epoch: 1,
+        contiguous_through: Some(BeforeFrame(42)),
+        selective_bitmap: 0b1011,
+    };
+    client
+        .try_send(cli_sid, ack.into_fast_message().unwrap())
+        .unwrap();
+    let srv_dgram = poll_until(&mut server, Duration::from_secs(5), |ev| {
+        matches!(
+            ev,
+            TransportEvent::Message(m) if m.lane == Lane::UnreliableFast
+        )
+    })
+    .expect("server must receive Lane 0 datagram");
+    if let TransportEvent::Message(m) = srv_dgram {
+        assert_eq!(FastAckMessage::decode(&m.payload).unwrap(), ack);
+    }
+
+    // 5. Lane 2 ReliableOrdered strict FIFO ordering across 24 messages!
+    for i in 0..24u32 {
+        server
+            .try_send(
+                srv_sid,
+                OutboundMessage::reliable_ordered(i.to_le_bytes().to_vec()),
+            )
+            .unwrap();
+    }
+    let mut received_ord = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut evs = Vec::new();
+    while received_ord.len() < 24 && Instant::now() < deadline {
+        evs.clear();
+        let _ = client.poll(Timestamp::ZERO, &mut evs, PollBudget::default());
+        for ev in evs.drain(..) {
+            if let TransportEvent::Message(m) = ev
+                && m.lane == Lane::ReliableOrdered
+            {
+                received_ord.push(u32::from_le_bytes(m.payload.try_into().unwrap()));
+            }
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let expected_ord: Vec<u32> = (0..24u32).collect();
+    assert_eq!(received_ord, expected_ord);
+
+    // 6. Lane 1 ReliableBulk fixed stream pool: 1 small BulkHigh + 2 large 180 KiB BulkLow chunks!
+    let small_bulk: Vec<u8> = (0..1024u32).map(|v| (v & 0xff) as u8).collect();
+    let large_a: Vec<u8> = (0..180_000u32).map(|v| ((v * 7) & 0xff) as u8).collect();
+    let large_b: Vec<u8> = (0..180_000u32).map(|v| ((v * 13) & 0xff) as u8).collect();
+    server
+        .try_send(srv_sid, OutboundMessage::reliable_bulk(small_bulk.clone()))
+        .unwrap();
+    server
+        .try_send(srv_sid, OutboundMessage::reliable_bulk(large_a.clone()))
+        .unwrap();
+    server
+        .try_send(srv_sid, OutboundMessage::reliable_bulk(large_b.clone()))
+        .unwrap();
+
+    let mut received_bulk: Vec<Vec<u8>> = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while received_bulk.len() < 3 && Instant::now() < deadline {
+        evs.clear();
+        let _ = client.poll(Timestamp::ZERO, &mut evs, PollBudget::default());
+        for ev in evs.drain(..) {
+            if let TransportEvent::Message(m) = ev
+                && m.lane == Lane::ReliableBulk
+            {
+                received_bulk.push(m.payload);
+            }
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(received_bulk.len(), 3);
+    assert!(received_bulk.contains(&small_bulk));
+    assert!(received_bulk.contains(&large_a));
+    assert!(received_bulk.contains(&large_b));
+
+    // 7. Zero Double-ARQ telemetry check!
+    let srv_tel = server.telemetry(srv_sid).unwrap();
+    let cli_tel = client.telemetry(cli_sid).unwrap();
+    for lane in srv_tel.lanes.iter().chain(cli_tel.lanes.iter()) {
+        assert_eq!(lane.software_retransmits, 0);
+    }
+
+    // 8. Clean graceful disconnect.
+    client.disconnect(cli_sid, DisconnectReason::LocalClose(0));
+    let srv_disc = poll_until(&mut server, Duration::from_secs(5), |ev| {
+        matches!(ev, TransportEvent::Disconnected { .. })
+    });
+    assert!(srv_disc.is_some());
+}
+
+struct PushDriver3d;
+
+impl BaryxSimDriver3d for PushDriver3d {
+    type Input = i8;
+    type ExtraSnapshot = ();
+
+    fn step_world(
+        &mut self,
+        world: &mut World3d,
+        entities: &BTreeMap<EntityKey, BodyId>,
+        _frame: BeforeFrame,
+        dt: f32,
+        inputs: &[Self::Input],
+    ) -> Result<(), PhysicsError> {
+        let fx = f32::from(inputs.first().copied().unwrap_or(0)) * 4.0;
+        for &id in entities.values() {
+            if world.is_body_enabled(id).unwrap_or(false) {
+                let _ = world.apply_force(id, Vec3::new(fx, 0.0, 0.0));
+            }
+        }
+        world.step(dt)
+    }
+
+    fn capture_extra(&self, _slot: &mut Option<Self::ExtraSnapshot>) {}
+    fn restore_extra(&mut self, _snapshot: &Self::ExtraSnapshot) -> Result<(), PhysicsError> {
+        Ok(())
+    }
+}
+
+fn build_physics_host(populate: bool) -> BaryxHost3d<PushDriver3d> {
+    let mut world = World3d::new();
+    let floor = world
+        .create_body(BodyDesc3d::static_at(Vec3::ZERO))
+        .unwrap();
+    world
+        .attach_shape(
+            floor,
+            ShapeDesc3d::new(Shape3d::HalfSpace(
+                HalfSpace3d::try_new(Vec3::Y, 0.0).unwrap(),
+            )),
+        )
+        .unwrap();
+    let mut host = BaryxHost3d::new(world, PushDriver3d, 1.0 / 60.0);
+    if populate {
+        let k = EntityKey::new(NetworkEntityId::new(1).unwrap(), 0);
+        let id = host
+            .create_replicated_body(k, BodyDesc3d::dynamic_at(Vec3::new(0.0, 1.0, 0.0)))
+            .unwrap();
+        host.world_mut()
+            .attach_shape(
+                id,
+                ShapeDesc3d::new(Shape3d::Box(Box3d::try_new(Vec3::splat(0.5)).unwrap())),
+            )
+            .unwrap();
+    }
+    host
+}
+
+#[test]
+fn native_quic_end_to_end_baryx_3d_hot_join_over_real_webtransport() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .worker_threads(2)
+        .build()
+        .unwrap();
+
+    let identity = SelfSignedIdentity::build_dev_lan(["localhost", "127.0.0.1"], 12).unwrap();
+    let auth = TokenAuthHook {
+        expected: b"arena-v1".to_vec(),
+        next_peer: 1,
+    };
+    let wt_cfg = WebTransportConfig::default();
+    let bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+    let mut server =
+        WebTransportServerDriver::bind(bind_addr, &identity, wt_cfg, auth, rt.handle()).unwrap();
+    let url = format!("https://127.0.0.1:{}", server.local_addr().port());
+    let mut client = WebTransportClientDriver::connect(
+        url,
+        ClientTlsConfig::ServerCertificateHashes(vec![server.cert_sha256()]),
+        b"arena-v1".to_vec(),
+        wt_cfg,
+        rt.handle(),
+    )
+    .unwrap();
+
+    let cli_sid: SessionId = match poll_until(&mut client, Duration::from_secs(5), |ev| {
+        matches!(ev, TransportEvent::Connected { .. })
+    })
+    .unwrap()
+    {
+        TransportEvent::Connected { session, .. } => session,
+        _ => unreachable!(),
+    };
+    let srv_sid: SessionId = match poll_until(&mut server, Duration::from_secs(5), |ev| {
+        matches!(ev, TransportEvent::Connected { .. })
+    })
+    .unwrap()
+    {
+        TransportEvent::Connected { session, .. } => session,
+        _ => unreachable!(),
+    };
+
+    let rb_cfg = RollbackConfig {
+        mode: SessionMode::DeterministicRollback,
+        player_count: 1,
+        local_player: 0,
+        max_prediction: 4,
+        max_input_delay: 0,
+        initial_input_delay: 0,
+        snapshot_capacity: 8,
+        input_capacity: 16,
+        settled_log_capacity: 64,
+        match_seed: 0x0002_CAFE,
+        desync_policy: DesyncPolicy::Halt,
+    };
+
+    let mut srv_host = build_physics_host(true);
+    let mut srv_sess: RollbackSession<_, i8> = RollbackSession::new(rb_cfg, 0).unwrap();
+    srv_sess.initialize_from_host(&mut srv_host).unwrap();
+    let pred = RepeatLastInputPredictor;
+    let mut sink = NoopTelemetrySink;
+
+    // Server advances 20 ticks before client hot-joins!
+    for f in 0..20u64 {
+        srv_sess.submit_local_input((f % 5) as i8 + 1).unwrap();
+        srv_sess
+            .execute_advance(&mut srv_host, &pred, &mut sink)
+            .unwrap();
+    }
+
+    // Export RBBX3D01 checkpoint + CheckpointAnchor and ship over REAL QUIC Lane::ReliableBulk!
+    let mut ckpt_bytes = Vec::new();
+    let (ckpt_frame, anchor) = srv_sess
+        .export_confirmed_portable_checkpoint(&mut srv_host, &mut ckpt_bytes, &mut sink)
+        .unwrap();
+    let mut wire_ckpt = Vec::with_capacity(48 + ckpt_bytes.len());
+    wire_ckpt.extend_from_slice(&anchor.basis.token.to_le_bytes());
+    wire_ckpt.extend_from_slice(&anchor.basis.origin_frame.get().to_le_bytes());
+    wire_ckpt.extend_from_slice(&anchor.running_prefix);
+    wire_ckpt.extend_from_slice(&ckpt_bytes);
+    server
+        .try_send(srv_sid, OutboundMessage::reliable_bulk(wire_ckpt))
+        .unwrap();
+
+    // Client receives checkpoint over QUIC Lane::ReliableBulk and hot-joins an EMPTY host!
+    let bulk_ev = poll_until(
+        &mut client,
+        Duration::from_secs(5),
+        |ev| matches!(ev, TransportEvent::Message(m) if m.lane == Lane::ReliableBulk),
+    )
+    .expect("client must receive RBBX3D01 checkpoint over QUIC ReliableBulk");
+    let payload = match bulk_ev {
+        TransportEvent::Message(m) => m.payload,
+        _ => unreachable!(),
+    };
+    let rx_anchor = CheckpointAnchor {
+        basis: ChecksumBasis {
+            token: u64::from_le_bytes(payload[0..8].try_into().unwrap()),
+            origin_frame: BeforeFrame(u64::from_le_bytes(payload[8..16].try_into().unwrap())),
+        },
+        running_prefix: payload[16..48].try_into().unwrap(),
+    };
+    let mut cli_host = build_physics_host(false);
+    let mut cli_sess: RollbackSession<_, i8> = RollbackSession::new(rb_cfg, 0).unwrap();
+    let installed = cli_sess
+        .apply_portable_checkpoint(
+            &mut cli_host,
+            &payload[48..],
+            Some(rx_anchor),
+            CheckpointDelayPolicy::SeedWithDefault,
+            &mut sink,
+        )
+        .unwrap();
+    assert_eq!(installed, ckpt_frame);
+
+    // Step 10 more ticks exchanging inputs on Lane::ReliableOrdered and verify exact BLAKE3 + prefix!
+    for f in 20..30u64 {
+        let inp = (f % 7) as i8 - 3;
+        srv_sess.submit_local_input(inp).unwrap();
+        srv_sess
+            .execute_advance(&mut srv_host, &pred, &mut sink)
+            .unwrap();
+        server
+            .try_send(srv_sid, OutboundMessage::reliable_ordered(vec![inp as u8]))
+            .unwrap();
+
+        let msg_ev = poll_until(
+            &mut client,
+            Duration::from_secs(5),
+            |ev| matches!(ev, TransportEvent::Message(m) if m.lane == Lane::ReliableOrdered),
+        )
+        .unwrap();
+        let rx_inp = match msg_ev {
+            TransportEvent::Message(m) => m.payload[0] as i8,
+            _ => unreachable!(),
+        };
+        cli_sess.submit_local_input(rx_inp).unwrap();
+        cli_sess
+            .execute_advance(&mut cli_host, &pred, &mut sink)
+            .unwrap();
+    }
+
+    assert_eq!(
+        srv_host.state_digest().unwrap(),
+        cli_host.state_digest().unwrap()
+    );
+    assert_eq!(
+        srv_sess
+            .settled_log()
+            .get(CompletedTick(29))
+            .unwrap()
+            .cumulative_prefix,
+        cli_sess
+            .settled_log()
+            .get(CompletedTick(29))
+            .unwrap()
+            .cumulative_prefix
+    );
+
+    srv_sess.close(&mut srv_host);
+    cli_sess.close(&mut cli_host);
+    client.disconnect(cli_sid, DisconnectReason::LocalClose(0));
+}
+
+#[test]
+fn drop_of_client_or_unpolled_server_terminates_quic_sessions_without_leaks() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .worker_threads(2)
+        .build()
+        .unwrap();
+
+    let identity = SelfSignedIdentity::build_dev_lan(["localhost", "127.0.0.1"], 12).unwrap();
+    let cfg = WebTransportConfig {
+        keepalive_interval_ms: 250,
+        ..WebTransportConfig::default()
+    };
+    let bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+    let mut server = WebTransportServerDriver::bind(
+        bind_addr,
+        &identity,
+        cfg,
+        TokenAuthHook {
+            expected: b"drop-ok".to_vec(),
+            next_peer: 1,
+        },
+        rt.handle(),
+    )
+    .unwrap();
+    let url = format!("https://127.0.0.1:{}", server.local_addr().port());
+    let hash = server.cert_sha256();
+
+    // Case 1: Drop connected client WITHOUT calling `disconnect()` -> server MUST observe
+    // `Disconnected` promptly (proves `CloseConnOnDrop` + `JoinSet` abort keepalive tasks).
+    let mut client = WebTransportClientDriver::connect(
+        url.clone(),
+        ClientTlsConfig::ServerCertificateHashes(vec![hash]),
+        b"drop-ok".to_vec(),
+        cfg,
+        rt.handle(),
+    )
+    .unwrap();
+    assert!(
+        poll_until(&mut client, Duration::from_secs(5), |ev| {
+            matches!(ev, TransportEvent::Connected { .. })
+        })
+        .is_some()
+    );
+    assert!(
+        poll_until(&mut server, Duration::from_secs(5), |ev| {
+            matches!(ev, TransportEvent::Connected { .. })
+        })
+        .is_some()
+    );
+    drop(client);
+    assert!(
+        poll_until(&mut server, Duration::from_secs(3), |ev| {
+            matches!(ev, TransportEvent::Disconnected { .. })
+        })
+        .is_some(),
+        "dropping client must close QUIC connection promptly instead of leaking keepalive task"
+    );
+
+    // Case 2: Connect second client, do NOT poll server, drop server -> client MUST observe
+    // `Disconnected` promptly (proves `watch` shutdown cleans up unpolled server sessions).
+    let mut client2 = WebTransportClientDriver::connect(
+        url,
+        ClientTlsConfig::ServerCertificateHashes(vec![hash]),
+        b"drop-ok".to_vec(),
+        cfg,
+        rt.handle(),
+    )
+    .unwrap();
+    assert!(
+        poll_until(&mut client2, Duration::from_secs(5), |ev| {
+            matches!(ev, TransportEvent::Connected { .. })
+        })
+        .is_some()
+    );
+    drop(server);
+    assert!(
+        poll_until(&mut client2, Duration::from_secs(3), |ev| {
+            matches!(ev, TransportEvent::Disconnected { .. })
+        })
+        .is_some(),
+        "dropping server with unpolled session must terminate session cleanly"
+    );
+}
+
+#[test]
+fn native_quic_symmetric_max_reliable_negotiation_and_disconnect_no_resurrection() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .worker_threads(2)
+        .build()
+        .unwrap();
+
+    let identity = SelfSignedIdentity::build_dev_lan(["localhost", "127.0.0.1"], 12).unwrap();
+    let srv_cfg = WebTransportConfig {
+        max_reliable_message: 256 * 1024,
+        ..WebTransportConfig::default()
+    };
+    let cli_cfg = WebTransportConfig {
+        max_reliable_message: 64 * 1024,
+        ..WebTransportConfig::default()
+    };
+    let bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+    let mut server = WebTransportServerDriver::bind(
+        bind_addr,
+        &identity,
+        srv_cfg,
+        TokenAuthHook {
+            expected: b"sym-wt".to_vec(),
+            next_peer: 1,
+        },
+        rt.handle(),
+    )
+    .unwrap();
+    let url = format!("https://127.0.0.1:{}", server.local_addr().port());
+    let hash = server.cert_sha256();
+
+    // 1. Asymmetric max_reliable_message (server 256 KiB vs client 64 KiB) negotiates 64 KiB on BOTH!
+    let mut client = WebTransportClientDriver::connect(
+        url.clone(),
+        ClientTlsConfig::ServerCertificateHashes(vec![hash]),
+        b"sym-wt".to_vec(),
+        cli_cfg,
+        rt.handle(),
+    )
+    .unwrap();
+    let srv_ev = poll_until(&mut server, Duration::from_secs(5), |ev| {
+        matches!(ev, TransportEvent::Connected { .. })
+    })
+    .unwrap();
+    let cli_ev = poll_until(&mut client, Duration::from_secs(5), |ev| {
+        matches!(ev, TransportEvent::Connected { .. })
+    })
+    .unwrap();
+    let (srv_sid, srv_limits) = match srv_ev {
+        TransportEvent::Connected {
+            session, limits, ..
+        } => (session, limits),
+        _ => unreachable!(),
+    };
+    let cli_limits = match cli_ev {
+        TransportEvent::Connected { limits, .. } => limits,
+        _ => unreachable!(),
+    };
+    assert_eq!(srv_limits.max_reliable_message, 64 * 1024);
+    assert_eq!(cli_limits.max_reliable_message, 64 * 1024);
+
+    // Server refuses 100 KiB cleanly instead of sending an illegal frame that breaks the client.
+    let err = server
+        .try_send(
+            srv_sid,
+            OutboundMessage::reliable_bulk(vec![0x55; 100 * 1024]),
+        )
+        .unwrap_err();
+    assert_eq!(
+        err.error,
+        SendError::TooLarge {
+            actual: 100 * 1024,
+            maximum: 64 * 1024,
+        }
+    );
+
+    // 2. Client `disconnect()` prior to polling `Connected` MUST emit `Disconnected` and NEVER
+    // resurrect `Connected` on subsequent polls!
+    let mut cancelled = WebTransportClientDriver::connect(
+        url,
+        ClientTlsConfig::ServerCertificateHashes(vec![hash]),
+        b"sym-wt".to_vec(),
+        cli_cfg,
+        rt.handle(),
+    )
+    .unwrap();
+    let cancel_sid = cancelled.session_id();
+    // Wait briefly so background handshake can even race SessionReady into inbound_rx!
+    std::thread::sleep(Duration::from_millis(80));
+    cancelled.disconnect(cancel_sid, DisconnectReason::LocalClose(9));
+
+    let mut evs = Vec::new();
+    let _ = cancelled.poll(Timestamp::ZERO, &mut evs, PollBudget::default());
+    assert_eq!(evs.len(), 1);
+    assert!(matches!(
+        evs[0],
+        TransportEvent::Disconnected {
+            session,
+            reason: DisconnectReason::LocalClose(9),
+        } if session == cancel_sid
+    ));
+    // Polling again must never emit Connected or duplicate Disconnected.
+    std::thread::sleep(Duration::from_millis(50));
+    evs.clear();
+    let _ = cancelled.poll(Timestamp::ZERO, &mut evs, PollBudget::default());
+    assert!(
+        evs.is_empty(),
+        "cancelled client must not resurrect: {evs:?}"
+    );
+}

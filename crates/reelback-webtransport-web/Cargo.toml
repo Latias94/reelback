@@ -1,0 +1,31 @@
+[package]
+name = "reelback-webtransport-web"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Isolated Wasm32 WebTransport TransportDriver with zero-COOP/COEP Dedicated Web Worker (ADR-0003)."
+
+[dependencies]
+reelback-wire = { workspace = true }
+reelback-core = { workspace = true }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wasm-bindgen = { workspace = true, features = ["std"] }
+js-sys = { workspace = true }
+web-sys = { workspace = true, features = [
+    "Blob",
+    "BlobPropertyBag",
+    "EventTarget",
+    "MessageEvent",
+    "Url",
+    "Worker",
+    "WorkerOptions",
+    "WorkerType",
+] }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+reelback-webtransport-native = { workspace = true }
+
+[lints]
+workspace = true

@@ -1,0 +1,544 @@
+//! Real loopback WebSocket (`ReliableFallback`) and `TransportMux` cross-driver oracle tests (ADR-0003).
+
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::time::{Duration, Instant};
+
+use reelback_core::{
+    AuthHook, BeforeFrame, BulkCapability, DisconnectReason, FastAckMessage, Lane, OutboundMessage,
+    PeerId, PollBudget, SendError, SessionId, Timestamp, TransportDriver, TransportEvent,
+    TransportMux, UnreliableCapability,
+};
+use reelback_webtransport_native::{
+    ClientTlsConfig, SelfSignedIdentity, WebTransportClientDriver, WebTransportConfig,
+    WebTransportServerDriver,
+};
+use reelback_ws::{WebSocketClientDriver, WebSocketConfig, WebSocketServerDriver};
+
+struct TokenAuth {
+    expected: Vec<u8>,
+    next_peer: u32,
+}
+
+impl AuthHook for TokenAuth {
+    fn authenticate(&mut self, auth_payload: &[u8]) -> Result<PeerId, u16> {
+        if auth_payload == self.expected.as_slice() {
+            let id = self.next_peer;
+            self.next_peer += 1;
+            Ok(PeerId(id))
+        } else {
+            Err(401)
+        }
+    }
+}
+
+fn poll_until<D: TransportDriver>(
+    driver: &mut D,
+    timeout: Duration,
+    mut pred: impl FnMut(&TransportEvent) -> bool,
+) -> Option<TransportEvent> {
+    let deadline = Instant::now() + timeout;
+    let mut events = Vec::new();
+    while Instant::now() < deadline {
+        events.clear();
+        let _ = driver.poll(Timestamp::ZERO, &mut events, PollBudget::default());
+        for ev in events.drain(..) {
+            if pred(&ev) {
+                return Some(ev);
+            }
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    None
+}
+
+#[test]
+fn ws_reliable_fallback_auth_redundancy_clamp_and_selective_snapshot_drop() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .worker_threads(2)
+        .build()
+        .unwrap();
+
+    // Very small `ws_backpressure_bytes` threshold so burst snapshot backpressure is deterministically
+    // exercised without racing TCP socket buffer sizes.
+    let cfg = WebSocketConfig {
+        ws_backpressure_bytes: 512,
+        max_reliable_message: 128 * 1024,
+        ..WebSocketConfig::default()
+    };
+
+    let bind = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+    let mut server = WebSocketServerDriver::bind(
+        bind,
+        cfg,
+        TokenAuth {
+            expected: b"ws-pass".to_vec(),
+            next_peer: 10,
+        },
+        rt.handle(),
+    )
+    .unwrap();
+    let url = format!("ws://127.0.0.1:{}", server.local_addr().port());
+
+    // 1. Auth rejection returns exact code 401.
+    let mut bad_cli =
+        WebSocketClientDriver::connect(url.clone(), b"bad".to_vec(), cfg, rt.handle()).unwrap();
+    let bad_ev = poll_until(&mut bad_cli, Duration::from_secs(5), |ev| {
+        matches!(
+            ev,
+            TransportEvent::Disconnected {
+                reason: DisconnectReason::AuthRejected(401),
+                ..
+            }
+        )
+    });
+    assert!(bad_ev.is_some(), "expected AuthRejected(401)");
+    drop(bad_cli);
+
+    // 2. Valid client connects and advertises ReliableFallback + redundancy clamp == 1.
+    let mut client =
+        WebSocketClientDriver::connect(url, b"ws-pass".to_vec(), cfg, rt.handle()).unwrap();
+    let cli_ev = poll_until(&mut client, Duration::from_secs(5), |ev| {
+        matches!(ev, TransportEvent::Connected { .. })
+    })
+    .expect("ws client must connect");
+    let (cli_sid, cli_caps) = match cli_ev {
+        TransportEvent::Connected {
+            session,
+            capabilities,
+            ..
+        } => (session, capabilities),
+        _ => unreachable!(),
+    };
+    assert_eq!(cli_caps.unreliable, UnreliableCapability::ReliableFallback);
+    assert_eq!(cli_caps.bulk, BulkCapability::ReliableOrdered);
+    assert_eq!(cli_caps.effective_input_redundancy(4), 1);
+    assert!(cli_caps.obeys_zero_double_arq());
+    assert!(!cli_caps.encrypted);
+
+    let srv_sid = match poll_until(&mut server, Duration::from_secs(5), |ev| {
+        matches!(ev, TransportEvent::Connected { .. })
+    })
+    .expect("ws server must accept client")
+    {
+        TransportEvent::Connected { session, .. } => session,
+        _ => unreachable!(),
+    };
+    assert_eq!(server.peer_id(srv_sid), Some(PeerId(10)));
+
+    // 3. Ownership-preserving TooLarge rejection.
+    let too_big = vec![0xEEu8; 4096];
+    let rej = client
+        .try_send(cli_sid, OutboundMessage::fast_input(too_big.clone(), None))
+        .unwrap_err();
+    assert!(matches!(
+        rej.error,
+        SendError::TooLarge {
+            actual: 4096,
+            maximum: 1200
+        }
+    ));
+    assert_eq!(rej.message.payload, too_big);
+
+    // 4. Selective snapshot shedding under `ws_backpressure_bytes`:
+    // Queue a large Lane 1 bulk payload (> 512 bytes) first, then immediately send:
+    // - 16 replaceable snapshots (MUST trigger selective application_drops > 0)
+    // - 8 player inputs (MUST NEVER be dropped!)
+    // - 4 Lane 2 ordered control messages (MUST NEVER be dropped!)
+    let bulk_blob = vec![0x5Au8; 32 * 1024];
+    server
+        .try_send(srv_sid, OutboundMessage::reliable_bulk(bulk_blob.clone()))
+        .unwrap();
+    for i in 0..16u8 {
+        server
+            .try_send(srv_sid, OutboundMessage::fast_snapshot(vec![i; 400], None))
+            .unwrap();
+    }
+    for i in 0..8u8 {
+        server
+            .try_send(srv_sid, OutboundMessage::fast_input(vec![0xF0, i], None))
+            .unwrap();
+    }
+    for i in 0..4u8 {
+        server
+            .try_send(srv_sid, OutboundMessage::reliable_ordered(vec![0xC0, i]))
+            .unwrap();
+    }
+
+    let srv_tel = server.telemetry(srv_sid).unwrap();
+    assert!(
+        srv_tel.application_drops > 0,
+        "expected replaceable snapshots to shed under ws_backpressure_bytes"
+    );
+    for lane in &srv_tel.lanes {
+        assert_eq!(lane.software_retransmits, 0);
+    }
+
+    // Verify client receives ALL 8 player inputs, ALL 4 Lane 2 ordered messages, AND the 32 KiB bulk!
+    let mut rx_inputs = Vec::new();
+    let mut rx_ordered = Vec::new();
+    let mut rx_bulk_ok = false;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut evs = Vec::new();
+    while (rx_inputs.len() < 8 || rx_ordered.len() < 4 || !rx_bulk_ok) && Instant::now() < deadline
+    {
+        evs.clear();
+        let _ = client.poll(Timestamp::ZERO, &mut evs, PollBudget::default());
+        for ev in evs.drain(..) {
+            if let TransportEvent::Message(m) = ev {
+                match m.lane {
+                    Lane::UnreliableFast if m.payload.len() == 2 && m.payload[0] == 0xF0 => {
+                        rx_inputs.push(m.payload[1]);
+                    }
+                    Lane::ReliableOrdered if m.payload.len() == 2 && m.payload[0] == 0xC0 => {
+                        rx_ordered.push(m.payload[1]);
+                    }
+                    Lane::ReliableBulk if m.payload == bulk_blob => {
+                        rx_bulk_ok = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(rx_inputs, (0..8u8).collect::<Vec<_>>());
+    assert_eq!(rx_ordered, (0..4u8).collect::<Vec<_>>());
+    assert!(rx_bulk_ok);
+
+    client.disconnect(cli_sid, DisconnectReason::LocalClose(0));
+    let disc = poll_until(&mut server, Duration::from_secs(5), |ev| {
+        matches!(ev, TransportEvent::Disconnected { .. })
+    });
+    assert!(disc.is_some());
+}
+
+#[test]
+fn transport_mux_unifies_native_webtransport_quic_and_websocket_fallback_servers() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .worker_threads(2)
+        .build()
+        .unwrap();
+
+    let identity = SelfSignedIdentity::build_dev_lan(["localhost", "127.0.0.1"], 12).unwrap();
+    let wt_cfg = WebTransportConfig::default();
+    let ws_cfg = WebSocketConfig::default();
+
+    let bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+    let wt_srv = WebTransportServerDriver::bind(
+        bind_addr,
+        &identity,
+        wt_cfg,
+        TokenAuth {
+            expected: b"mux-token".to_vec(),
+            next_peer: 1,
+        },
+        rt.handle(),
+    )
+    .unwrap();
+    let wt_url = format!("https://127.0.0.1:{}", wt_srv.local_addr().port());
+    let wt_hash = wt_srv.cert_sha256();
+
+    let ws_srv = WebSocketServerDriver::bind(
+        bind_addr,
+        ws_cfg,
+        TokenAuth {
+            expected: b"mux-token".to_vec(),
+            next_peer: 100,
+        },
+        rt.handle(),
+    )
+    .unwrap();
+    let ws_url = format!("ws://127.0.0.1:{}", ws_srv.local_addr().port());
+
+    // Mount BOTH heterogeneous drivers in one unified `TransportMux`!
+    let mut mux = TransportMux::new();
+    mux.add_driver(Box::new(wt_srv));
+    mux.add_driver(Box::new(ws_srv));
+
+    let mut wt_client = WebTransportClientDriver::connect(
+        wt_url,
+        ClientTlsConfig::ServerCertificateHashes(vec![wt_hash]),
+        b"mux-token".to_vec(),
+        wt_cfg,
+        rt.handle(),
+    )
+    .unwrap();
+    let mut ws_client =
+        WebSocketClientDriver::connect(ws_url, b"mux-token".to_vec(), ws_cfg, rt.handle()).unwrap();
+
+    let wt_cli_sid = match poll_until(&mut wt_client, Duration::from_secs(5), |ev| {
+        matches!(ev, TransportEvent::Connected { .. })
+    })
+    .unwrap()
+    {
+        TransportEvent::Connected { session, .. } => session,
+        _ => unreachable!(),
+    };
+    let ws_cli_sid = match poll_until(&mut ws_client, Duration::from_secs(5), |ev| {
+        matches!(ev, TransportEvent::Connected { .. })
+    })
+    .unwrap()
+    {
+        TransportEvent::Connected { session, .. } => session,
+        _ => unreachable!(),
+    };
+
+    // Collect BOTH heterogeneous sessions from the single `TransportMux` namespace!
+    let mut mux_sessions: Vec<(SessionId, UnreliableCapability)> = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut evs = Vec::new();
+    while mux_sessions.len() < 2 && Instant::now() < deadline {
+        evs.clear();
+        let _ = mux.poll(Timestamp::ZERO, &mut evs, PollBudget::default());
+        for ev in evs.drain(..) {
+            if let TransportEvent::Connected {
+                session,
+                capabilities,
+                ..
+            } = ev
+            {
+                mux_sessions.push((session, capabilities.unreliable));
+            }
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(mux_sessions.len(), 2);
+    assert_ne!(mux_sessions[0].0, mux_sessions[1].0);
+    assert!(
+        mux_sessions
+            .iter()
+            .any(|(_, c)| *c == UnreliableCapability::Datagram)
+    );
+    assert!(
+        mux_sessions
+            .iter()
+            .any(|(_, c)| *c == UnreliableCapability::ReliableFallback)
+    );
+
+    // Send a `FastAckMessage::InputAck` strictly on Lane 0 (`UnreliableFast`) + a structural
+    // control frame on Lane 2 (`ReliableOrdered`) and verify `mux` echoes each on its proper lane
+    // (ADR-0003 ACK purity: InputAck never pollutes Lane 2!).
+    let ack_wt = FastAckMessage::InputAck {
+        membership_epoch: 1,
+        contiguous_through: Some(BeforeFrame(7)),
+        selective_bitmap: 0b11,
+    };
+    let ack_ws = FastAckMessage::InputAck {
+        membership_epoch: 1,
+        contiguous_through: Some(BeforeFrame(9)),
+        selective_bitmap: 0b101,
+    };
+    wt_client
+        .try_send(wt_cli_sid, ack_wt.into_fast_message().unwrap())
+        .unwrap();
+    ws_client
+        .try_send(ws_cli_sid, ack_ws.into_fast_message().unwrap())
+        .unwrap();
+    wt_client
+        .try_send(
+            wt_cli_sid,
+            OutboundMessage::reliable_ordered(b"CTRL:WT".to_vec()),
+        )
+        .unwrap();
+    ws_client
+        .try_send(
+            ws_cli_sid,
+            OutboundMessage::reliable_ordered(b"CTRL:WS".to_vec()),
+        )
+        .unwrap();
+
+    let mut mux_rx = 0usize;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while mux_rx < 4 && Instant::now() < deadline {
+        evs.clear();
+        let _ = mux.poll(Timestamp::ZERO, &mut evs, PollBudget::default());
+        for ev in evs.drain(..) {
+            if let TransportEvent::Message(m) = ev {
+                mux_rx += 1;
+                let echo = match m.lane {
+                    Lane::UnreliableFast => {
+                        let parsed = FastAckMessage::decode(&m.payload).unwrap();
+                        parsed.into_fast_message().unwrap()
+                    }
+                    Lane::ReliableOrdered => OutboundMessage::reliable_ordered(m.payload),
+                    Lane::ReliableBulk => OutboundMessage::reliable_bulk(m.payload),
+                };
+                mux.try_send(m.session, echo).unwrap();
+            }
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(mux_rx, 4);
+
+    let wt_ack_echo = poll_until(
+        &mut wt_client,
+        Duration::from_secs(5),
+        |ev| matches!(ev, TransportEvent::Message(m) if m.lane == Lane::UnreliableFast),
+    )
+    .unwrap();
+    let ws_ack_echo = poll_until(
+        &mut ws_client,
+        Duration::from_secs(5),
+        |ev| matches!(ev, TransportEvent::Message(m) if m.lane == Lane::UnreliableFast),
+    )
+    .unwrap();
+    if let TransportEvent::Message(m) = wt_ack_echo {
+        assert_eq!(FastAckMessage::decode(&m.payload).unwrap(), ack_wt);
+    }
+    if let TransportEvent::Message(m) = ws_ack_echo {
+        assert_eq!(FastAckMessage::decode(&m.payload).unwrap(), ack_ws);
+    }
+}
+
+#[test]
+fn drop_of_unpolled_ws_server_terminates_active_client_promptly() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .worker_threads(2)
+        .build()
+        .unwrap();
+
+    let cfg = WebSocketConfig {
+        keepalive_interval_ms: 250,
+        ..WebSocketConfig::default()
+    };
+    let bind = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+    let server = WebSocketServerDriver::bind(
+        bind,
+        cfg,
+        TokenAuth {
+            expected: b"ws-drop".to_vec(),
+            next_peer: 1,
+        },
+        rt.handle(),
+    )
+    .unwrap();
+    let url = format!("ws://127.0.0.1:{}", server.local_addr().port());
+
+    let mut client =
+        WebSocketClientDriver::connect(url, b"ws-drop".to_vec(), cfg, rt.handle()).unwrap();
+    assert!(
+        poll_until(&mut client, Duration::from_secs(5), |ev| {
+            matches!(ev, TransportEvent::Connected { .. })
+        })
+        .is_some()
+    );
+
+    // Server was NEVER polled; dropping it MUST broadcast shutdown and close the peer socket!
+    drop(server);
+    assert!(
+        poll_until(&mut client, Duration::from_secs(3), |ev| {
+            matches!(ev, TransportEvent::Disconnected { .. })
+        })
+        .is_some(),
+        "dropping unpolled WS server must close connected peers cleanly"
+    );
+}
+
+#[test]
+fn ws_symmetric_limit_negotiation_and_mux_client_auth_rejection() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .worker_threads(2)
+        .build()
+        .unwrap();
+
+    let srv_cfg = WebSocketConfig {
+        max_reliable_message: 256 * 1024,
+        max_unreliable_payload: 1200,
+        ..WebSocketConfig::default()
+    };
+    let cli_cfg = WebSocketConfig {
+        max_reliable_message: 32 * 1024,
+        max_unreliable_payload: 800,
+        ..WebSocketConfig::default()
+    };
+
+    let bind = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+    let mut server = WebSocketServerDriver::bind(
+        bind,
+        srv_cfg,
+        TokenAuth {
+            expected: b"sym-ok".to_vec(),
+            next_peer: 1,
+        },
+        rt.handle(),
+    )
+    .unwrap();
+    let url = format!("ws://127.0.0.1:{}", server.local_addr().port());
+
+    // 1. Client mounted in TransportMux with pre-registered outbound session surfaces AuthRejected!
+    let bad_cli =
+        WebSocketClientDriver::connect(url.clone(), b"nope".to_vec(), cli_cfg, rt.handle())
+            .unwrap();
+    let bad_local_sid = bad_cli.session_id();
+    let mut cli_mux = TransportMux::new();
+    let d_idx = cli_mux.add_driver(Box::new(bad_cli));
+    let mux_sid = cli_mux.register_outbound_session(d_idx, bad_local_sid);
+    let mut rejected = false;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut evs = Vec::new();
+    while !rejected && Instant::now() < deadline {
+        evs.clear();
+        let _ = cli_mux.poll(Timestamp::ZERO, &mut evs, PollBudget::default());
+        for ev in evs.drain(..) {
+            if matches!(
+                ev,
+                TransportEvent::Disconnected {
+                    session,
+                    reason: DisconnectReason::AuthRejected(401),
+                } if session == mux_sid
+            ) {
+                rejected = true;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        rejected,
+        "TransportMux must propagate pre-connect AuthRejected"
+    );
+
+    // 2. Asymmetric configs negotiate shared minimum (32 KiB reliable, 800 B fast) on BOTH ends!
+    let mut client =
+        WebSocketClientDriver::connect(url, b"sym-ok".to_vec(), cli_cfg, rt.handle()).unwrap();
+    let cli_connected = poll_until(&mut client, Duration::from_secs(5), |ev| {
+        matches!(ev, TransportEvent::Connected { .. })
+    })
+    .unwrap();
+    let srv_connected = poll_until(&mut server, Duration::from_secs(5), |ev| {
+        matches!(ev, TransportEvent::Connected { .. })
+    })
+    .unwrap();
+    let (srv_sid, srv_limits) = match srv_connected {
+        TransportEvent::Connected {
+            session, limits, ..
+        } => (session, limits),
+        _ => unreachable!(),
+    };
+    let cli_limits = match cli_connected {
+        TransportEvent::Connected { limits, .. } => limits,
+        _ => unreachable!(),
+    };
+    assert_eq!(srv_limits.max_reliable_message, 32 * 1024);
+    assert_eq!(cli_limits.max_reliable_message, 32 * 1024);
+    assert_eq!(srv_limits.max_unreliable_payload, 800);
+    assert_eq!(cli_limits.max_unreliable_payload, 800);
+
+    // Server rejects sending 64 KiB locally (ownership preserved) instead of breaking the client!
+    let err = server
+        .try_send(
+            srv_sid,
+            OutboundMessage::reliable_bulk(vec![0x77; 64 * 1024]),
+        )
+        .unwrap_err();
+    assert_eq!(
+        err.error,
+        SendError::TooLarge {
+            actual: 64 * 1024,
+            maximum: 32 * 1024,
+        }
+    );
+}

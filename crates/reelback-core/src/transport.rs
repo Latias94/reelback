@@ -668,6 +668,17 @@ impl TransportMux {
         idx
     }
 
+    /// Pre-registers an outbound client session handle on `driver_idx` so pre-connect failures
+    /// (e.g., `Disconnected { reason: AuthRejected(..) | TimedOut }`) propagate through
+    /// [`TransportMux::poll`] with a stable mux [`SessionId`].
+    pub fn register_outbound_session(
+        &mut self,
+        driver_idx: usize,
+        local_session: SessionId,
+    ) -> SessionId {
+        self.get_or_bind_route(driver_idx, local_session)
+    }
+
     /// Polls all mounted drivers in round-robin order so busy drivers never starve sibling drivers,
     /// translating driver-local session handles into mux `SessionId`s.
     pub fn poll(

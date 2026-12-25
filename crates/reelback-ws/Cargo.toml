@@ -1,0 +1,22 @@
+[package]
+name = "reelback-ws"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Isolated native ws:// and wss:// ReliableFallback TransportDriver for Reelback (ADR-0003)."
+
+[dependencies]
+reelback-wire = { workspace = true, features = ["std"] }
+reelback-core = { workspace = true, features = ["std"] }
+tokio = { workspace = true, features = ["rt", "net", "sync", "time", "macros"] }
+tokio-tungstenite = { workspace = true, features = ["connect", "handshake", "rustls-tls-webpki-roots"] }
+rustls = { workspace = true }
+futures-util = { workspace = true, features = ["sink", "std"] }
+
+[dev-dependencies]
+reelback-webtransport-native = { workspace = true }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
+
+[lints]
+workspace = true

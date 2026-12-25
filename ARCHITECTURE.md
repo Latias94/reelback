@@ -7,7 +7,7 @@ three-lane transports and transactional rollback, scaling from bit-exact determi
 (`verim` + `baryx`) to server-authoritative cross-play (Native + Wasm32) and future shared-relay
 or cross-language bindings.
 
-## 1. Workspace Dependency DAG (M1 Core + Planned M2/M3 Extensions)
+## 1. Workspace Dependency DAG (M1 Core + M2 Real Transports + Planned M3 Extensions)
 
 Core dependency depth stays `<= 2` inside `reelback` so downstream engines with strict workspace
 DAG depth gates (such as Nara's `depth <= 7`) can adopt `reelback` cleanly.
@@ -18,14 +18,14 @@ DAG depth gates (such as Nara's `depth <= 7`) can adopt `reelback` cleanly.
 | 1 | `reelback-core` | `#![no_std] + alloc` microkernel: three-domain identity, `BeforeFrame`/`CompletedTick` timelines & 3-loop clock, semantic 3-lane transport & `TransportMux`, single-owner transactional rollback & `InputAck`, Iris-style read-only `&ShadowTable` & per-scope `ConfirmationCut`, lag-comp traits, `TelemetrySink`. Depends only on `reelback-wire`. |
 | 2 | `reelback-simnet` | Deterministic virtual-time network conditioner (`SplitMix64` RNG, latency, jitter, burst/Gilbert-Elliott loss, reorder, duplication, dynamic MTU shrinkage, bandwidth caps, TCP `ReliableFallback` simulation). |
 | 2 | `reelback-baryx` | First-party Tier-3 adapter for `baryx` (`baryx-2d`, `baryx-3d`, `baryx-character`, `baryx-vehicle`, `verim`): 0-alloc CoW rollback + `recycle_snapshot`, non-destructive `reconcile_body_state`, `BARYXWLD v1` `PortableCheckpoint`, 6-stage `DeterminismLog` diagnostics, `DeterministicFpGuard`, and swept `[T, T+1]` `Bvh4` lag compensation. |
+| 2 | `reelback-webtransport-native` | Isolated native QUIC/WebTransport driver (`wtransport` + `tokio`, `ring`/`rustls`): fixed `2..=4` long-lived multiplexed `ReliableBulk` stream pool, clock-skew-safe `SelfSignedIdentity` (`now - 1h`, `10..=13d`), `AuthHook`, zero Double-ARQ. Never pulled into `reelback-core` or root `reelback`. |
+| 2 | `reelback-ws` | Isolated native `ws://`/`wss://` `ReliableFallback` driver (`tokio-tungstenite` + pure `rustls`/`webpki-roots`): auto-clamps input redundancy to `1`, sheds stale `is_replaceable_snapshot` frames under `ws_backpressure_bytes`, interoperates via `TransportMux` with QUIC. |
+| 2 | `reelback-webtransport-web` | Isolated `#![no_std] + alloc` Wasm32 WebTransport driver + embedded zero-COOP/COEP Dedicated Web Worker (`Transferable` `ArrayBuffer` `postMessage`, `allowPooling: false`, fixed `2..=4` bulk stream pool byte-for-byte compatible with `reelback-webtransport-native`, background-tab keepalive + foreground `HardResync`). |
 | 3 | `reelback` | Thin public facade re-exporting `wire`, `core`, and opt-in `simnet` / `baryx` adapters. Never pulls `tokio` or `web-sys`. |
 
-Planned isolated extension crates (separate crates so runtime/browser/platform deps never leak
-into `reelback-core` or `reelback`):
-- **M2**: `reelback-webtransport-native` (`wtransport`, 2–4 long-lived multiplexed Bulk streams,
-  `now - 1h` / `10..=13d` ECDSA certs), `reelback-webtransport-web` (zero-COOP/COEP pure-JS
-  Dedicated Web Worker + `allowPooling: false`), `reelback-ws` (`wss://` `ReliableFallback`).
-- **M3+**: `reelback-derive`, `reelback-steam` (`SteamworksDriver` / `OpenGnsDriver`),
+Planned M3+ isolated extension crates (separate crates so platform/FFI deps never leak into
+`reelback-core` or `reelback`):
+- `reelback-derive`, `reelback-steam` (`SteamworksDriver` / `OpenGnsDriver`),
   `reelback-webrtc` (`str0m` ICE-Lite + browser RTC), `reelback-relay`, `reelback-ffi` /
   `reelback-gdext` / `reelback-wasm-js`.
 
@@ -64,7 +64,7 @@ into `reelback-core` or `reelback`):
 
 ## 4. Verification
 
-- **Mechanical Boundaries**: `ci/check_boundaries.py` enforces crate DAG, `#![no_std]`,
+- **Mechanical Boundaries**: `tools/check_boundaries.py` enforces crate DAG, `#![no_std]`,
   `#![forbid(unsafe_code)]`, banned runtime/ECS dependencies, and zero-panic hygiene.
 - **Protocol & Math Oracles**: Bit-measure exactness (`BitMeasure(offset) == written_bits`),
   delta algebraic closure (`Apply(Base, Delta) == Target`), dyadic `CellPosition` zero-flip

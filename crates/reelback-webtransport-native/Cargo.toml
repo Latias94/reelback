@@ -1,0 +1,21 @@
+[package]
+name = "reelback-webtransport-native"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Native QUIC/WebTransport semantic 3-lane TransportDriver for Reelback with fixed 2..=4 bulk stream pool and clock-skew-safe self-signed identities (ADR-0003)."
+
+[dependencies]
+reelback-wire = { workspace = true, features = ["std"] }
+reelback-core = { workspace = true, features = ["std"] }
+tokio = { workspace = true, features = ["rt", "net", "sync", "time", "macros"] }
+wtransport = { workspace = true }
+
+[dev-dependencies]
+reelback-baryx = { workspace = true, features = ["std", "3d"] }
+baryx-3d = { workspace = true, features = ["std"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
+
+[lints]
+workspace = true

@@ -16,6 +16,9 @@ members = [
     "crates/reelback-core",
     "crates/reelback-simnet",
     "crates/reelback-baryx",
+    "crates/reelback-webtransport-native",
+    "crates/reelback-ws",
+    "crates/reelback-webtransport-web",
 ]
 
 [workspace.package]
@@ -39,6 +42,7 @@ reelback-wire = { version = "0.1.0", path = "crates/reelback-wire", default-feat
 reelback-core = { version = "0.1.0", path = "crates/reelback-core", default-features = false }
 reelback-simnet = { version = "0.1.0", path = "crates/reelback-simnet", default-features = false }
 reelback-baryx = { version = "0.1.0", path = "crates/reelback-baryx", default-features = false }
+reelback-webtransport-native = { version = "0.1.0", path = "crates/reelback-webtransport-native" }
 blake3 = { version = "1.8", default-features = false, features = ["pure"] }
 verim = { version = "0.2.0", default-features = false }
 baryx-foundation = { version = "0.2.0", default-features = false }
@@ -47,6 +51,14 @@ baryx-2d = { version = "0.2.0", default-features = false }
 baryx-3d = { version = "0.2.0", default-features = false }
 baryx-character = { version = "0.2.0", default-features = false }
 baryx-vehicle = { version = "0.2.0", default-features = false }
+tokio = { version = "1.45", default-features = false }
+wtransport = { version = "0.7.2", default-features = false, features = ["self-signed", "ring"] }
+tokio-tungstenite = { version = "0.30.0", default-features = false }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+futures-util = { version = "0.3.31", default-features = false }
+wasm-bindgen = { version = "0.2", default-features = false }
+js-sys = { version = "0.3", default-features = false }
+web-sys = { version = "0.3", default-features = false }
 
 [features]
 default = ["std", "simnet"]

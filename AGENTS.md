@@ -6,7 +6,7 @@ Run from the repository root with Rust `1.100.0` (pinned in `rust-toolchain.toml
 Cargo invocation per `CARGO_TARGET_DIR` and leave Cargo's default multi-core build parallelism intact.
 
 ```powershell
-python ci/check_boundaries.py
+python tools/check_boundaries.py
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --all-features -- -D warnings
 cargo nextest run --workspace
@@ -15,6 +15,7 @@ cargo check --target wasm32-unknown-unknown -p reelback-wire --no-default-featur
 cargo check --target wasm32-unknown-unknown -p reelback-wire --no-default-features --features verim
 cargo check --target wasm32-unknown-unknown -p reelback-core --no-default-features
 cargo check --target wasm32-unknown-unknown -p reelback --no-default-features
+cargo check --target wasm32-unknown-unknown -p reelback-webtransport-web
 ```
 
 For fast inner-loop test feedback, run `cargo nextest run --workspace --profile fast`.
@@ -22,10 +23,11 @@ For fast inner-loop test feedback, run `cargo nextest run --workspace --profile 
 ## Hard Repository Invariants
 
 - **Core purity & `#![no_std]` boundary.** Keep `reelback-wire`, `reelback-core`, `reelback-simnet`,
-  `reelback-baryx`, and root `reelback` `#![no_std]` (with `alloc` where needed; `reelback-wire`
-  core bit-codec stays allocation-free on caller slices) and `#![forbid(unsafe_code)]`. Keep
-  `tokio`, `web-sys`, `bevy_ecs`, `wgpu`, `winit`, and `openssl-sys` out of the core and facade
-  dependency graphs (enforced by `ci/check_boundaries.py` and `deny.toml`).
+  `reelback-baryx`, `reelback-webtransport-web`, and root `reelback` `#![no_std]` (with `alloc`
+  where needed; `reelback-wire` core bit-codec stays allocation-free on caller slices) and keep
+  `#![forbid(unsafe_code)]` on every workspace crate. Keep `tokio`, `wtransport`,
+  `tokio-tungstenite`, `web-sys`, `bevy_ecs`, `wgpu`, `winit`, and `openssl-sys` out of the core
+  and facade dependency graphs (enforced by `tools/check_boundaries.py` and `deny.toml`).
 - **Engine & physics extensibility by capability tiers.** Keep `reelback-core` free of any physics
   engine or ECS dependency. Integrate physics engines exclusively through orthogonal traits
   (`ReplicationBridge`, `RollbackBackend`, and optional `NonDestructiveReconcile`,
@@ -55,6 +57,6 @@ For fast inner-loop test feedback, run `cargo nextest run --workspace --profile 
 | --- | --- |
 | Subsystem boundaries, M1–M3 DAG, and 6 extension seams | [ARCHITECTURE.md](ARCHITECTURE.md) |
 | Accepted architectural contracts (ADR-0001 through ADR-0006) | [docs/adr/README.md](docs/adr/README.md) |
-| Dependency purity, `no_std`, and `unsafe` enforcement | [ci/check_boundaries.py](ci/check_boundaries.py) |
+| Dependency purity, `no_std`, and `unsafe` enforcement | [tools/check_boundaries.py](tools/check_boundaries.py) |
 | Determinism clippy bans and dependency supply-chain policy | [clippy.toml](clippy.toml), [deny.toml](deny.toml) |
 | Layered test profiles and anti-hang timeouts | [.config/nextest.toml](.config/nextest.toml) |

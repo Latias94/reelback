@@ -1,0 +1,772 @@
+//! Pure `#![no_std]` Sans-IO state machine and background-tab visibility resilience controller
+//! backing the Wasm32 Dedicated Web Worker WebTransport driver (ADR-0003).
+
+use alloc::collections::VecDeque;
+use alloc::string::String;
+use alloc::vec::Vec;
+use core::fmt;
+
+use reelback_core::{
+    BulkCapability, DisconnectReason, InboundMessage, Lane, LaneTelemetry, OutboundMessage,
+    PayloadLimits, PollBudget, PollOutcome, RejectedMessage, ReliabilityOwner, SendError,
+    SessionId, Timestamp, TransportCapabilities, TransportDriver, TransportEvent,
+    TransportTelemetry, UnreliableCapability,
+};
+
+use crate::protocol::{MAX_AUTH_PAYLOAD_BYTES, clamp_bulk_streams};
+
+/// Errors returned when validating config or starting the browser WebTransport worker driver.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WebTransportWebError {
+    /// Invalid configuration parameter.
+    InvalidConfig(&'static str),
+    /// Browser Web Worker or Blob API failure (Wasm32 target).
+    BrowserError(String),
+}
+
+impl fmt::Display for WebTransportWebError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidConfig(msg) => write!(f, "invalid webtransport-web config: {msg}"),
+            Self::BrowserError(msg) => write!(f, "browser webtransport worker error: {msg}"),
+        }
+    }
+}
+
+/// Configuration for [`WebTransportWebCore`] and the Wasm32 Web Worker driver.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WebTransportWebConfig {
+    /// Fixed number of long-lived multiplexed `Lane::ReliableBulk` streams (`2..=4`, default `2`).
+    pub bulk_stream_pool_size: u8,
+    /// Maximum single reliable message size in bytes (default `256 KiB`).
+    pub max_reliable_message: usize,
+    /// Preferred bulk chunk size separating priority slot `0` from round-robin slots `1..N`.
+    pub preferred_bulk_chunk: usize,
+    /// Maximum concurrent in-flight outbound sends before `try_send` returns `WouldBlock`.
+    pub max_outbound_commands: usize,
+    /// Maximum buffered inbound [`TransportEvent`]s before oldest `UnreliableFast` messages shed
+    /// (and caps Worker reliable RX flow-control credits).
+    pub max_pending_events: usize,
+    /// Worker-side QUIC keepalive datagram interval in milliseconds (runs independent of rAF).
+    pub keepalive_interval_ms: u32,
+    /// Minimum hidden-tab duration in microseconds before foreground return triggers `HardResync`
+    /// (default `1_500_000` us = 1.5 s).
+    pub hidden_resync_threshold_us: u64,
+    /// Optional dev/LAN `serverCertificateHashes` (each 32-byte SHA-256 leaf cert digest).
+    pub server_certificate_hashes: Vec<[u8; 32]>,
+}
+
+impl Default for WebTransportWebConfig {
+    fn default() -> Self {
+        Self {
+            bulk_stream_pool_size: 2,
+            max_reliable_message: 256 * 1024,
+            preferred_bulk_chunk: 16 * 1024,
+            max_outbound_commands: 512,
+            max_pending_events: 4096,
+            keepalive_interval_ms: 2_000,
+            hidden_resync_threshold_us: 1_500_000,
+            server_certificate_hashes: Vec::new(),
+        }
+    }
+}
+
+impl WebTransportWebConfig {
+    /// Validates configuration parameters.
+    pub fn validate(&self) -> Result<(), WebTransportWebError> {
+        if self.max_reliable_message == 0 {
+            return Err(WebTransportWebError::InvalidConfig(
+                "max_reliable_message must be > 0",
+            ));
+        }
+        if self.max_outbound_commands == 0 || self.max_pending_events == 0 {
+            return Err(WebTransportWebError::InvalidConfig(
+                "queue capacities must be > 0",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Advertised capabilities matching `reelback-webtransport-native` (Zero Double-ARQ).
+    #[must_use]
+    pub const fn capabilities(
+        &self,
+        max_reliable_message: usize,
+        datagrams_supported: bool,
+    ) -> TransportCapabilities {
+        TransportCapabilities {
+            unreliable: if datagrams_supported {
+                UnreliableCapability::Datagram
+            } else {
+                UnreliableCapability::Unsupported
+            },
+            bulk: BulkCapability::MultiplexedLongStreams,
+            reliability_owner: [
+                ReliabilityOwner::None,
+                ReliabilityOwner::Native,
+                ReliabilityOwner::Native,
+            ],
+            max_reliable_message,
+            encrypted: true,
+            native_telemetry: true,
+        }
+    }
+
+    /// Initial reliable RX credit window granted to the Dedicated Web Worker.
+    #[must_use]
+    pub fn initial_rx_credits(&self) -> usize {
+        (self.max_pending_events / 2).clamp(1, 256)
+    }
+}
+
+/// Browser `document.visibilityState` tracked for background-tab resilience (ADR-0003).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PageVisibility {
+    /// Tab is foregrounded and main loop runs at normal frame cadence.
+    Visible,
+    /// Tab is backgrounded (`requestAnimationFrame` may be throttled to `<= 1 Hz` or suspended).
+    Hidden,
+}
+
+/// State machine coordinating background-tab keepalive mode and foreground `HardResync` triggers
+/// (ADR-0003).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VisibilityResilienceController {
+    visibility: PageVisibility,
+    hidden_since: Option<Timestamp>,
+    hidden_resync_threshold_us: u64,
+    worker_coalesced_while_hidden: bool,
+    foreground_resync_pending: bool,
+}
+
+impl VisibilityResilienceController {
+    /// Creates a new controller initialized in [`PageVisibility::Visible`].
+    #[must_use]
+    pub const fn new(hidden_resync_threshold_us: u64) -> Self {
+        Self {
+            visibility: PageVisibility::Visible,
+            hidden_since: None,
+            hidden_resync_threshold_us,
+            worker_coalesced_while_hidden: false,
+            foreground_resync_pending: false,
+        }
+    }
+
+    /// Current page visibility state.
+    #[inline]
+    #[must_use]
+    pub const fn visibility(&self) -> PageVisibility {
+        self.visibility
+    }
+
+    /// Returns `true` when the browser tab is currently hidden/backgrounded.
+    #[inline]
+    #[must_use]
+    pub const fn is_hidden(&self) -> bool {
+        matches!(self.visibility, PageVisibility::Hidden)
+    }
+
+    /// Records a visibility transition at monotonic timestamp `now`.
+    /// Returns `true` if visibility actually changed (so a `SetVisibility` command should be sent
+    /// to the Dedicated Web Worker).
+    pub fn set_visibility(&mut self, next: PageVisibility, now: Timestamp) -> bool {
+        if self.visibility == next {
+            return false;
+        }
+        match next {
+            PageVisibility::Hidden => {
+                self.visibility = PageVisibility::Hidden;
+                self.hidden_since = Some(now);
+                self.worker_coalesced_while_hidden = false;
+            }
+            PageVisibility::Visible => {
+                let elapsed_us = self
+                    .hidden_since
+                    .map_or(0, |start| now.as_micros().saturating_sub(start.as_micros()));
+                if self.worker_coalesced_while_hidden
+                    || elapsed_us >= self.hidden_resync_threshold_us
+                {
+                    self.foreground_resync_pending = true;
+                }
+                self.visibility = PageVisibility::Visible;
+                self.hidden_since = None;
+                self.worker_coalesced_while_hidden = false;
+            }
+        }
+        true
+    }
+
+    /// Notes that the Dedicated Web Worker coalesced/shed inbound fast datagrams while hidden.
+    /// Even if this notice arrives one microtask after `set_visibility(Visible)`, it safely flags
+    /// `foreground_resync_pending` so no dropped background window is ever missed.
+    pub fn mark_worker_hidden_coalesced(&mut self) {
+        if self.is_hidden() {
+            self.worker_coalesced_while_hidden = true;
+        } else {
+            self.foreground_resync_pending = true;
+        }
+    }
+
+    /// Consumes and returns whether the host should trigger a foreground `HardResync`
+    /// (`PortableCheckpoint` refresh) instead of rolling back across a background-throttled gap.
+    pub fn take_foreground_resync_needed(&mut self) -> bool {
+        let needed = self.foreground_resync_pending;
+        self.foreground_resync_pending = false;
+        needed
+    }
+}
+
+/// Command sent from the Wasm32 main thread to `reelback_wt_worker.js` via `postMessage`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WorkerCommand {
+    /// Start WebTransport session (`allowPooling: false` enforced by worker).
+    Connect {
+        /// Target `https://...` WebTransport URL.
+        url: String,
+        /// Requested fixed bulk stream pool size (`2..=4`).
+        bulk_streams: u8,
+        /// Maximum reliable message byte ceiling.
+        max_reliable_message: usize,
+        /// Preferred bulk chunk size separating priority slot `0` from round-robin slots `1..N`.
+        preferred_bulk_chunk: usize,
+        /// Worker-side keepalive ping interval in milliseconds.
+        keepalive_interval_ms: u32,
+        /// Initial reliable RX credit window preventing Worker -> main-thread OOM.
+        initial_rx_credits: usize,
+        /// Opaque authentication payload forwarded to server `AuthHook`.
+        auth_payload: Vec<u8>,
+        /// Optional dev/LAN leaf certificate SHA-256 hashes.
+        server_certificate_hashes: Vec<[u8; 32]>,
+    },
+    /// Send a semantic-lane payload (`payload` transferred as `ArrayBuffer` on Wasm32).
+    Send {
+        /// Target semantic lane.
+        lane: Lane,
+        /// Whether this packet may be dropped while background-tabbed.
+        is_replaceable_snapshot: bool,
+        /// Raw payload bytes.
+        payload: Vec<u8>,
+    },
+    /// Replenish reliable RX flow-control credits after `poll()` drains reliable frames.
+    GrantRxCredit {
+        /// Number of reliable frames consumed by `poll()`.
+        count: usize,
+    },
+    /// Inform worker of browser tab visibility transition.
+    SetVisibility {
+        /// `true` if tab is hidden/backgrounded.
+        hidden: bool,
+    },
+    /// Request graceful transport close.
+    Disconnect {
+        /// Application close code.
+        code: u16,
+    },
+}
+
+/// Event posted from `reelback_wt_worker.js` back to the Wasm32 main thread.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WorkerEvent {
+    /// WebTransport handshake and fixed `2..=4` bulk stream pool initialization succeeded.
+    Connected {
+        /// Negotiated bulk stream count (`2..=4`).
+        bulk_streams: u8,
+        /// Negotiated maximum reliable message byte length.
+        max_reliable_message: usize,
+        /// Current maximum `Lane::UnreliableFast` datagram payload length (`0` = unsupported).
+        max_unreliable_payload: usize,
+        /// Preferred bulk chunk size.
+        preferred_bulk_chunk: usize,
+    },
+    /// Inbound semantic-lane application payload (received via Transferable `ArrayBuffer`).
+    Message {
+        /// Delivery lane.
+        lane: Lane,
+        /// Raw payload bytes.
+        payload: Vec<u8>,
+    },
+    /// Updated keepalive datagram RTT sample in microseconds.
+    RttSample {
+        /// Measured round-trip time in microseconds.
+        rtt_us: u64,
+    },
+    /// Updated dynamic datagram payload ceiling (`0` = datagrams unavailable).
+    PayloadLimitsChanged {
+        /// Updated maximum `Lane::UnreliableFast` datagram payload length.
+        max_unreliable_payload: usize,
+    },
+    /// Worker completed writing (or shedding/dropping) one outbound message, freeing in-flight credit.
+    TxAck {
+        /// Semantic lane of the acknowledged send.
+        lane: Lane,
+        /// Payload size in bytes.
+        bytes: usize,
+        /// `true` only if the payload was actually accepted by the underlying QUIC writer.
+        delivered: bool,
+    },
+    /// Worker proactively dropped replaceable snapshot(s) or oversized datagram(s).
+    AppDrop {
+        /// Number of dropped packets.
+        count: u64,
+    },
+    /// Worker shed/coalesced inbound datagrams while background-tabbed (triggers `HardResync`).
+    HiddenCoalesced,
+    /// Session disconnected or failed handshake.
+    Disconnected {
+        /// Structured disconnect cause.
+        reason: DisconnectReason,
+    },
+}
+
+/// Outcome of pre-flight send validation used by [`crate::WebTransportWebDriver`] on Wasm32.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PreparedSend {
+    /// Message is valid and must be posted to the Dedicated Web Worker.
+    Dispatch,
+    /// Message was a replaceable `Lane::UnreliableFast` snapshot shed while background-tabbed.
+    ShedWhileHidden,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SessionLifecycle {
+    Connecting,
+    Connected,
+    Closed,
+}
+
+/// Pure `#![no_std]` Sans-IO [`TransportDriver`] state machine bridging `reelback-core` and the
+/// Dedicated Web Worker message channel.
+pub struct WebTransportWebCore {
+    session_id: SessionId,
+    config: WebTransportWebConfig,
+    lifecycle: SessionLifecycle,
+    negotiated_bulk_streams: u8,
+    capabilities: TransportCapabilities,
+    limits: PayloadLimits,
+    outbound_commands: VecDeque<WorkerCommand>,
+    pending_events: VecDeque<TransportEvent>,
+    visibility: VisibilityResilienceController,
+    rtt_us: Option<u64>,
+    tx_bytes: u64,
+    rx_bytes: u64,
+    application_drops: u64,
+    in_flight_sends: usize,
+    lanes: [LaneTelemetry; 3],
+    last_now: Timestamp,
+}
+
+impl WebTransportWebCore {
+    /// Initializes a new client WebTransport core and enqueues the initial [`WorkerCommand::Connect`].
+    pub fn connect(
+        url: String,
+        auth_payload: Vec<u8>,
+        config: WebTransportWebConfig,
+    ) -> Result<Self, WebTransportWebError> {
+        config.validate()?;
+        if !url.starts_with("https://") {
+            return Err(WebTransportWebError::InvalidConfig(
+                "WebTransport URL must start with https://",
+            ));
+        }
+        if auth_payload.len() > MAX_AUTH_PAYLOAD_BYTES {
+            return Err(WebTransportWebError::InvalidConfig(
+                "auth_payload exceeds MAX_AUTH_PAYLOAD_BYTES",
+            ));
+        }
+        let clamped_pool = clamp_bulk_streams(config.bulk_stream_pool_size);
+        let capabilities = config.capabilities(config.max_reliable_message, true);
+        let limits = PayloadLimits {
+            max_unreliable_payload: 1199,
+            max_reliable_message: config.max_reliable_message,
+            preferred_bulk_chunk: config.preferred_bulk_chunk,
+            revision: 0,
+        };
+        let initial_rx_credits = config.initial_rx_credits();
+        let mut outbound_commands = VecDeque::new();
+        outbound_commands.push_back(WorkerCommand::Connect {
+            url,
+            bulk_streams: clamped_pool,
+            max_reliable_message: config.max_reliable_message,
+            preferred_bulk_chunk: config.preferred_bulk_chunk,
+            keepalive_interval_ms: config.keepalive_interval_ms,
+            initial_rx_credits,
+            auth_payload,
+            server_certificate_hashes: config.server_certificate_hashes.clone(),
+        });
+
+        Ok(Self {
+            session_id: SessionId::new(1, 1),
+            visibility: VisibilityResilienceController::new(config.hidden_resync_threshold_us),
+            config,
+            lifecycle: SessionLifecycle::Connecting,
+            negotiated_bulk_streams: clamped_pool,
+            capabilities,
+            limits,
+            outbound_commands,
+            pending_events: VecDeque::new(),
+            rtt_us: None,
+            tx_bytes: 0,
+            rx_bytes: 0,
+            application_drops: 0,
+            in_flight_sends: 0,
+            lanes: [LaneTelemetry::default(); 3],
+            last_now: Timestamp::ZERO,
+        })
+    }
+
+    /// Assigned client [`SessionId`].
+    #[inline]
+    #[must_use]
+    pub const fn session_id(&self) -> SessionId {
+        self.session_id
+    }
+
+    /// Negotiated fixed bulk stream pool size (`2..=4`).
+    #[inline]
+    #[must_use]
+    pub const fn negotiated_bulk_streams(&self) -> u8 {
+        self.negotiated_bulk_streams
+    }
+
+    /// Updates browser tab visibility and enqueues [`WorkerCommand::SetVisibility`] when changed.
+    pub fn set_visibility(&mut self, visibility: PageVisibility, now: Timestamp) {
+        if now > self.last_now {
+            self.last_now = now;
+        }
+        if self.visibility.set_visibility(visibility, now)
+            && !matches!(self.lifecycle, SessionLifecycle::Closed)
+        {
+            self.outbound_commands
+                .push_back(WorkerCommand::SetVisibility {
+                    hidden: self.visibility.is_hidden(),
+                });
+        }
+    }
+
+    /// Returns `true` once after returning from a background-throttled tab so the host triggers a
+    /// `HardResync` (`PortableCheckpoint`) rather than attempting multi-second rollback.
+    pub fn take_foreground_resync_needed(&mut self) -> bool {
+        self.visibility.take_foreground_resync_needed()
+    }
+
+    /// Pops the next queued [`WorkerCommand`] to post to the Dedicated Web Worker.
+    pub fn pop_worker_command(&mut self) -> Option<WorkerCommand> {
+        self.outbound_commands.pop_front()
+    }
+
+    /// Pre-validates an outbound message without taking ownership (used by Wasm32 direct-post
+    /// path so IPC failures return `Err(RejectedMessage)` with zero silent reliable drops).
+    pub fn prepare_send(
+        &mut self,
+        session: SessionId,
+        message: &OutboundMessage,
+    ) -> Result<PreparedSend, SendError> {
+        if !matches!(self.lifecycle, SessionLifecycle::Connected) || session != self.session_id {
+            return Err(SendError::NotConnected);
+        }
+        let max_len = match message.lane {
+            Lane::UnreliableFast => {
+                if self.limits.max_unreliable_payload == 0 {
+                    return Err(SendError::UnsupportedLane);
+                }
+                self.limits.max_unreliable_payload
+            }
+            Lane::ReliableBulk | Lane::ReliableOrdered => self.limits.max_reliable_message,
+        };
+        if message.payload.len() > max_len {
+            return Err(SendError::TooLarge {
+                actual: message.payload.len(),
+                maximum: max_len,
+            });
+        }
+        if self.visibility.is_hidden()
+            && message.lane == Lane::UnreliableFast
+            && message.is_replaceable_snapshot
+        {
+            self.application_drops = self.application_drops.saturating_add(1);
+            return Ok(PreparedSend::ShedWhileHidden);
+        }
+        if self.in_flight_sends >= self.config.max_outbound_commands {
+            return Err(SendError::WouldBlock);
+        }
+        Ok(PreparedSend::Dispatch)
+    }
+
+    /// Records a message handed off to the Worker (credits freed upon `WorkerEvent::TxAck`;
+    /// `tx_bytes` is accumulated ONLY when `TxAck { delivered: true, .. }` confirms transmission).
+    pub fn record_dispatched(&mut self, lane: Lane, bytes: usize) {
+        self.in_flight_sends = self.in_flight_sends.saturating_add(1);
+        if let Some(dst) = self.lanes.get_mut(lane.index()) {
+            dst.queued_messages = dst.queued_messages.saturating_add(1);
+            dst.queued_bytes = dst.queued_bytes.saturating_add(bytes);
+        }
+    }
+
+    /// Feeds an inbound [`WorkerEvent`] from the Dedicated Web Worker into the Sans-IO state machine.
+    pub fn push_worker_event(&mut self, event: WorkerEvent, now: Timestamp) {
+        if now > self.last_now {
+            self.last_now = now;
+        }
+        // Once closed/cancelled, ignore ALL stale in-flight worker events so a terminated session
+        // can NEVER resurrect or emit duplicate `Disconnected` events.
+        if matches!(self.lifecycle, SessionLifecycle::Closed) {
+            return;
+        }
+        match event {
+            WorkerEvent::Connected {
+                bulk_streams,
+                max_reliable_message,
+                max_unreliable_payload,
+                preferred_bulk_chunk,
+            } => {
+                if !matches!(self.lifecycle, SessionLifecycle::Connecting) {
+                    return;
+                }
+                self.lifecycle = SessionLifecycle::Connected;
+                self.negotiated_bulk_streams = clamp_bulk_streams(bulk_streams);
+                let effective_max_rel = max_reliable_message.min(self.config.max_reliable_message);
+                self.capabilities = self
+                    .config
+                    .capabilities(effective_max_rel, max_unreliable_payload > 0);
+                self.limits = PayloadLimits {
+                    max_unreliable_payload,
+                    max_reliable_message: effective_max_rel,
+                    preferred_bulk_chunk,
+                    revision: 1,
+                };
+                self.pending_events.push_back(TransportEvent::Connected {
+                    session: self.session_id,
+                    capabilities: self.capabilities,
+                    limits: self.limits,
+                });
+            }
+            WorkerEvent::Message { lane, payload } => {
+                if !matches!(self.lifecycle, SessionLifecycle::Connected) {
+                    return;
+                }
+                // Enforce strict `pending_events` bound: shed `UnreliableFast` when saturated; if
+                // a reliable frame arrives with zero `UnreliableFast` headroom, fail closed cleanly
+                // rather than letting Wasm heap grow unboundedly.
+                if self.pending_events.len() >= self.config.max_pending_events {
+                    if lane == Lane::UnreliableFast {
+                        self.application_drops = self.application_drops.saturating_add(1);
+                        return;
+                    }
+                    if let Some(pos) = self.pending_events.iter().position(|ev| {
+                        matches!(
+                            ev,
+                            TransportEvent::Message(m) if m.lane == Lane::UnreliableFast
+                        )
+                    }) {
+                        let _ = self.pending_events.remove(pos);
+                        self.application_drops = self.application_drops.saturating_add(1);
+                    } else {
+                        self.fail_closed(DisconnectReason::TransportFault(22));
+                        return;
+                    }
+                }
+                self.rx_bytes = self.rx_bytes.saturating_add(payload.len() as u64);
+                self.pending_events
+                    .push_back(TransportEvent::Message(InboundMessage {
+                        session: self.session_id,
+                        lane,
+                        received_at: now,
+                        payload,
+                    }));
+            }
+            WorkerEvent::RttSample { rtt_us } => {
+                self.rtt_us = Some(rtt_us);
+            }
+            WorkerEvent::PayloadLimitsChanged {
+                max_unreliable_payload,
+            } => {
+                if max_unreliable_payload != self.limits.max_unreliable_payload {
+                    self.limits.max_unreliable_payload = max_unreliable_payload;
+                    self.limits.revision = self.limits.revision.saturating_add(1);
+                    self.capabilities.unreliable = if max_unreliable_payload > 0 {
+                        UnreliableCapability::Datagram
+                    } else {
+                        UnreliableCapability::Unsupported
+                    };
+                    self.pending_events
+                        .push_back(TransportEvent::PayloadLimitsChanged {
+                            session: self.session_id,
+                            limits: self.limits,
+                        });
+                }
+            }
+            WorkerEvent::TxAck {
+                lane,
+                bytes,
+                delivered,
+            } => {
+                self.in_flight_sends = self.in_flight_sends.saturating_sub(1);
+                if let Some(dst) = self.lanes.get_mut(lane.index()) {
+                    dst.queued_messages = dst.queued_messages.saturating_sub(1);
+                    dst.queued_bytes = dst.queued_bytes.saturating_sub(bytes);
+                }
+                if delivered {
+                    self.tx_bytes = self.tx_bytes.saturating_add(bytes as u64);
+                }
+            }
+            WorkerEvent::AppDrop { count } => {
+                self.application_drops = self.application_drops.saturating_add(count);
+            }
+            WorkerEvent::HiddenCoalesced => {
+                self.visibility.mark_worker_hidden_coalesced();
+            }
+            WorkerEvent::Disconnected { reason } => {
+                self.lifecycle = SessionLifecycle::Closed;
+                self.in_flight_sends = 0;
+                self.lanes = [LaneTelemetry::default(); 3];
+                self.pending_events.push_back(TransportEvent::Disconnected {
+                    session: self.session_id,
+                    reason,
+                });
+            }
+        }
+    }
+
+    fn fail_closed(&mut self, reason: DisconnectReason) {
+        if matches!(self.lifecycle, SessionLifecycle::Closed) {
+            return;
+        }
+        self.lifecycle = SessionLifecycle::Closed;
+        self.in_flight_sends = 0;
+        self.lanes = [LaneTelemetry::default(); 3];
+        let code = match reason {
+            DisconnectReason::LocalClose(c)
+            | DisconnectReason::RemoteClose(c)
+            | DisconnectReason::AuthRejected(c)
+            | DisconnectReason::TransportFault(c) => c,
+            DisconnectReason::TimedOut => 0,
+        };
+        self.outbound_commands
+            .push_back(WorkerCommand::Disconnect { code });
+        self.pending_events.push_back(TransportEvent::Disconnected {
+            session: self.session_id,
+            reason,
+        });
+    }
+}
+
+impl TransportDriver for WebTransportWebCore {
+    fn poll(
+        &mut self,
+        now: Timestamp,
+        events: &mut Vec<TransportEvent>,
+        budget: PollBudget,
+    ) -> PollOutcome {
+        if now > self.last_now {
+            self.last_now = now;
+        }
+        let mut emitted_events = 0usize;
+        let mut emitted_bytes = 0usize;
+        let mut drained_reliable = 0usize;
+
+        while emitted_events < budget.max_events {
+            let Some(front) = self.pending_events.front() else {
+                break;
+            };
+            let msg_bytes = match front {
+                TransportEvent::Message(m) => m.payload.len(),
+                _ => 0,
+            };
+            if msg_bytes > 0 && emitted_bytes.saturating_add(msg_bytes) > budget.max_bytes {
+                break;
+            }
+            if let Some(mut ev) = self.pending_events.pop_front() {
+                if let TransportEvent::Message(ref mut m) = ev {
+                    if m.received_at == Timestamp::ZERO && now != Timestamp::ZERO {
+                        m.received_at = now;
+                    }
+                    if matches!(m.lane, Lane::ReliableOrdered | Lane::ReliableBulk) {
+                        drained_reliable = drained_reliable.saturating_add(1);
+                    }
+                }
+                emitted_events += 1;
+                emitted_bytes = emitted_bytes.saturating_add(msg_bytes);
+                events.push(ev);
+            }
+        }
+
+        if drained_reliable > 0 && matches!(self.lifecycle, SessionLifecycle::Connected) {
+            self.outbound_commands
+                .push_back(WorkerCommand::GrantRxCredit {
+                    count: drained_reliable,
+                });
+        }
+
+        PollOutcome {
+            next_wakeup: None,
+            has_pending_work: !self.pending_events.is_empty(),
+        }
+    }
+
+    fn try_send(
+        &mut self,
+        session: SessionId,
+        message: OutboundMessage,
+    ) -> Result<(), RejectedMessage> {
+        match self.prepare_send(session, &message) {
+            Ok(PreparedSend::ShedWhileHidden) => Ok(()),
+            Ok(PreparedSend::Dispatch) => {
+                self.record_dispatched(message.lane, message.payload.len());
+                self.outbound_commands.push_back(WorkerCommand::Send {
+                    lane: message.lane,
+                    is_replaceable_snapshot: message.is_replaceable_snapshot,
+                    payload: message.payload,
+                });
+                Ok(())
+            }
+            Err(error) => Err(RejectedMessage { message, error }),
+        }
+    }
+
+    fn capabilities(&self, session: SessionId) -> Option<TransportCapabilities> {
+        (matches!(self.lifecycle, SessionLifecycle::Connected) && session == self.session_id)
+            .then_some(self.capabilities)
+    }
+
+    fn payload_limits(&self, session: SessionId) -> Option<PayloadLimits> {
+        (matches!(self.lifecycle, SessionLifecycle::Connected) && session == self.session_id)
+            .then_some(self.limits)
+    }
+
+    fn telemetry(&self, session: SessionId) -> Option<TransportTelemetry> {
+        if !matches!(self.lifecycle, SessionLifecycle::Connected) || session != self.session_id {
+            return None;
+        }
+        // Zero Double-ARQ: browser QUIC WebTransport handles reliability natively.
+        Some(TransportTelemetry {
+            sampled_at: self.last_now,
+            smoothed_rtt_us: self.rtt_us,
+            jitter_us: None,
+            packet_loss_ppm: None,
+            max_consecutive_lost_run: 0,
+            tx_bytes: self.tx_bytes,
+            rx_bytes: self.rx_bytes,
+            application_drops: self.application_drops,
+            lanes: self.lanes,
+        })
+    }
+
+    fn flush(&mut self, now: Timestamp) {
+        if now > self.last_now {
+            self.last_now = now;
+        }
+    }
+
+    fn disconnect(&mut self, session: SessionId, reason: DisconnectReason) {
+        if session != self.session_id || matches!(self.lifecycle, SessionLifecycle::Closed) {
+            return;
+        }
+        let was_connecting = matches!(self.lifecycle, SessionLifecycle::Connecting);
+        if was_connecting {
+            self.pending_events.retain(
+                |ev| !matches!(ev, TransportEvent::Connected { session: s, .. } if *s == session),
+            );
+        }
+        self.fail_closed(reason);
+    }
+}

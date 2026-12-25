@@ -15,18 +15,28 @@ allow = [
     "BSD-3-Clause",
     "ISC",
     "Zlib",
+    "CDLA-Permissive-2.0",
 ]
 
 [bans]
 multiple-versions = "deny"
 wildcards = "deny"
+skip = [
+    # Unavoidable upstream transitive duplicates across wtransport / quinn / tokio-tungstenite:
+    { name = "getrandom", version = "0.2" },
+    { name = "syn", version = "2" },
+    { name = "synstructure", version = "0.13" },
+    { name = "windows-link", version = "0.2" },
+    { name = "windows-sys", version = "0.52" },
+]
 deny = [
-    { name = "tokio", reason = "Keep reelback core crates Sans-IO and runtime-free (ADR-0001)" },
-    { name = "web-sys", reason = "Keep browser Web APIs isolated in dedicated -web transport crates (ADR-0001)" },
+    { name = "tokio", wrappers = ["reelback-webtransport-native", "reelback-ws", "wtransport", "quinn", "tokio-tungstenite", "tokio-rustls", "js-sys"], reason = "Keep reelback core crates Sans-IO and runtime-free (ADR-0001)" },
+    { name = "web-sys", wrappers = ["reelback-webtransport-web"], reason = "Keep browser Web APIs isolated in dedicated -web transport crates (ADR-0001)" },
     { name = "bevy_ecs", reason = "Keep reelback ECS-agnostic (ADR-0001)" },
     { name = "wgpu", reason = "Keep reelback GPU-free (ADR-0001)" },
     { name = "winit", reason = "Keep reelback window-free (ADR-0001)" },
     { name = "openssl-sys", reason = "Keep reelback free of native C/TLS libraries" },
+    { name = "zstd-sys", reason = "Keep reelback free of native C compression libraries" },
 ]
 
 [sources]

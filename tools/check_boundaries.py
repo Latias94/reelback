@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Mechanical boundary and invariant gate for the Reelback workspace (ADR-0001..0005).
+"""Mechanical boundary and invariant gate for the Reelback workspace (ADR-0001..0006).
 
 Uses Python 3.11+ standard library only.
 Exits non-zero on any Enforced violation; prints Measured warnings without failing.
@@ -20,15 +20,30 @@ ALLOWED_INTERNAL_DEPS: dict[str, set[str]] = {
     "reelback-simnet": {"reelback-wire", "reelback-core"},
     "reelback-baryx": {"reelback-wire", "reelback-core"},
     "reelback": {"reelback-wire", "reelback-core", "reelback-simnet", "reelback-baryx"},
+    # Isolated M2 transport drivers (ADR-0001, ADR-0003): never pulled into core or root facade.
+    "reelback-webtransport-native": {"reelback-wire", "reelback-core"},
+    "reelback-ws": {"reelback-wire", "reelback-core"},
+    "reelback-webtransport-web": {"reelback-wire", "reelback-core"},
 }
 
-BANNED_EXTERNAL_DEPS: set[str] = {
-    "tokio",
-    "async-std",
-    "smol",
-    "web-sys",
-    "wasm-bindgen",
-    "js-sys",
+CORE_AND_FACADE_CRATES: set[str] = {
+    "reelback-wire",
+    "reelback-core",
+    "reelback-simnet",
+    "reelback-baryx",
+    "reelback",
+}
+
+NATIVE_TRANSPORT_CRATES: set[str] = {
+    "reelback-webtransport-native",
+    "reelback-ws",
+}
+
+WEB_TRANSPORT_CRATES: set[str] = {
+    "reelback-webtransport-web",
+}
+
+GLOBAL_BANNED_EXTERNAL_DEPS: set[str] = {
     "bevy_ecs",
     "wgpu",
     "winit",
@@ -36,9 +51,41 @@ BANNED_EXTERNAL_DEPS: set[str] = {
     "zstd-sys",
 }
 
-CORE_NO_PHYSICS_CRATES: set[str] = {"reelback-wire", "reelback-core", "reelback-simnet"}
+CORE_FACADE_BANNED_EXTERNAL_DEPS: set[str] = {
+    "tokio",
+    "async-std",
+    "smol",
+    "wtransport",
+    "tokio-tungstenite",
+    "web-sys",
+    "wasm-bindgen",
+    "js-sys",
+}
 
-NO_STD_AND_SAFE_LIBS: list[pathlib.Path] = [
+NATIVE_TRANSPORT_BANNED_EXTERNAL_DEPS: set[str] = {
+    "web-sys",
+    "wasm-bindgen",
+    "js-sys",
+}
+
+WEB_TRANSPORT_BANNED_EXTERNAL_DEPS: set[str] = {
+    "tokio",
+    "async-std",
+    "smol",
+    "wtransport",
+    "tokio-tungstenite",
+}
+
+CORE_NO_PHYSICS_CRATES: set[str] = {
+    "reelback-wire",
+    "reelback-core",
+    "reelback-simnet",
+    "reelback-webtransport-native",
+    "reelback-ws",
+    "reelback-webtransport-web",
+}
+
+NO_STD_LIBS: list[pathlib.Path] = [
     ROOT / "src" / "lib.rs",
     ROOT / "crates" / "reelback-wire" / "src" / "lib.rs",
     ROOT / "crates" / "reelback-core" / "src" / "lib.rs",
@@ -95,11 +142,20 @@ def check_crate_dag(errors: list[str]) -> None:
             errors.append(f"[DAG] unexpected workspace crate `{pkg_name}` in {rel(manifest)}")
             continue
 
-        disallowed = internal - ALLOWED_INTERNAL_DEPS[pkg_name]
+        # Allow dev-dependencies in integration tests (e.g. testing transport with baryx/simnet)
+        # while strictly constraining publish_deps on the crate DAG!
+        disallowed = (internal & publish_deps) - ALLOWED_INTERNAL_DEPS[pkg_name]
         if disallowed:
             errors.append(f"[DAG] `{pkg_name}` has forbidden internal deps: {sorted(disallowed)}")
 
-        banned = all_deps & BANNED_EXTERNAL_DEPS
+        banned = all_deps & GLOBAL_BANNED_EXTERNAL_DEPS
+        if pkg_name in CORE_AND_FACADE_CRATES:
+            banned |= all_deps & CORE_FACADE_BANNED_EXTERNAL_DEPS
+        elif pkg_name in NATIVE_TRANSPORT_CRATES:
+            banned |= publish_deps & NATIVE_TRANSPORT_BANNED_EXTERNAL_DEPS
+        elif pkg_name in WEB_TRANSPORT_CRATES:
+            banned |= publish_deps & WEB_TRANSPORT_BANNED_EXTERNAL_DEPS
+
         if banned:
             errors.append(f"[DEPS] `{pkg_name}` depends on banned crates: {sorted(banned)}")
 
@@ -120,17 +176,84 @@ def check_crate_dag(errors: list[str]) -> None:
         if d > MAX_FACADE_DAG_DEPTH:
             errors.append(f"[DAG] `{crate}` depth is {d}, exceeding max {MAX_FACADE_DAG_DEPTH}")
 
+    check_lockfile_transitive_purity(root, workspace_deps, errors)
+
+
+def check_lockfile_transitive_purity(
+    root: dict,
+    workspace_deps: dict,
+    errors: list[str],
+) -> None:
+    lock_path = ROOT / "Cargo.lock"
+    if not lock_path.exists():
+        return
+    lock = parse_toml(lock_path)
+    adj: dict[str, set[str]] = {}
+    for pkg in lock.get("package", []):
+        name = pkg["name"]
+        edges = adj.setdefault(name, set())
+        for dep in pkg.get("dependencies", []):
+            edges.add(dep.split(" ", 1)[0])
+
+    # Collect non-dev (normal + build) direct dependencies for each workspace manifest.
+    manifests = [ROOT / "Cargo.toml", *sorted((ROOT / "crates").glob("*/Cargo.toml"))]
+    direct_normal: dict[str, set[str]] = {}
+    for manifest in manifests:
+        data = root if manifest == ROOT / "Cargo.toml" else parse_toml(manifest)
+        pkg_name = data["package"]["name"]
+        deps: set[str] = set()
+        for table in [data, *data.get("target", {}).values()]:
+            for kind in ("dependencies", "build-dependencies"):
+                for name, dep in table.get(kind, {}).items():
+                    deps.add(dependency_package(name, dep, workspace_deps))
+        direct_normal[pkg_name] = deps
+
+    core_banned = CORE_FACADE_BANNED_EXTERNAL_DEPS | GLOBAL_BANNED_EXTERNAL_DEPS | {
+        "quinn",
+        "quinn-proto",
+        "tokio-rustls",
+    }
+    for core_crate in sorted(CORE_AND_FACADE_CRATES):
+        visited: set[str] = set()
+        stack = list(direct_normal.get(core_crate, set()))
+        while stack:
+            node = stack.pop()
+            if node in visited:
+                continue
+            visited.add(node)
+            if node in direct_normal:
+                stack.extend(direct_normal[node])
+            else:
+                stack.extend(adj.get(node, set()))
+        leaked = visited & core_banned
+        if leaked:
+            errors.append(
+                f"[TRANSITIVE_DEPS] `{core_crate}` transitively reaches banned crates: {sorted(leaked)}"
+            )
+
 
 def check_lib_attributes_and_source(errors: list[str]) -> None:
-    for path in NO_STD_AND_SAFE_LIBS:
+    for path in NO_STD_LIBS:
         if not path.exists():
             errors.append(f"[MISSING] expected library root {rel(path)}")
             continue
         code = strip_comments(path.read_text(encoding="utf-8"))
         if "#![no_std]" not in code:
             errors.append(f"[NO_STD] missing `#![no_std]` in {rel(path)}")
+
+    # Every workspace library crate (including M2 transports) MUST forbid unsafe_code.
+    all_libs = [ROOT / "src" / "lib.rs", *sorted((ROOT / "crates").glob("*/src/lib.rs"))]
+    for path in all_libs:
+        code = strip_comments(path.read_text(encoding="utf-8"))
         if "#![forbid(unsafe_code)]" not in code:
             errors.append(f"[UNSAFE] missing `#![forbid(unsafe_code)]` in {rel(path)}")
+
+    # Web transport crate must also remain `#![no_std]` (with alloc) for Wasm32 purity.
+    web_lib = ROOT / "crates" / "reelback-webtransport-web" / "src" / "lib.rs"
+    if web_lib.exists():
+        code = strip_comments(web_lib.read_text(encoding="utf-8"))
+        if "#![no_std]" not in code:
+            errors.append(f"[NO_STD] missing `#![no_std]` in {rel(web_lib)}")
 
     unsafe_re = re.compile(r"\bunsafe\s*(\{|fn\b|impl\b|trait\b)")
     forbidden: list[tuple[re.Pattern[str], str]] = [
@@ -154,6 +277,11 @@ def check_lib_attributes_and_source(errors: list[str]) -> None:
                     errors.append(f"[HYGIENE] {msg} ({rpath})")
         if privacy_re.search(raw):
             errors.append(f"[PRIVACY] private path/IP pattern detected in {rpath}")
+
+    for js_path in sorted((ROOT / "crates").rglob("*.js")):
+        raw = js_path.read_text(encoding="utf-8")
+        if privacy_re.search(raw):
+            errors.append(f"[PRIVACY] private path/IP pattern detected in {rel(js_path)}")
 
 
 def check_governance(errors: list[str], warnings: list[str]) -> None:

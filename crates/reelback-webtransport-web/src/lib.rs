@@ -1,0 +1,56 @@
+//! Isolated `#![no_std]` Wasm32 browser WebTransport [`reelback_core::TransportDriver`] with
+//! zero-COOP/COEP Dedicated Web Worker support (ADR-0003).
+//!
+//! # Key Guarantees
+//! - `#![no_std]` (`alloc`-only) and `#![forbid(unsafe_code)]`.
+//! - Embedded Dedicated Web Worker script ([`WORKER_SCRIPT_SOURCE`]) using `Transferable`
+//!   `ArrayBuffer` `postMessage` — requires **zero** `SharedArrayBuffer` and **zero** COOP/COEP
+//!   HTTP response headers.
+//! - Forces `{ allowPooling: false }` on browser `new WebTransport(url, opts)`.
+//! - Opens a fixed `2..=4` pool of long-lived `Lane::ReliableBulk` streams (`0x02..=0x05`) ONCE
+//!   per connection (prevents Safari 26.4 WebKit `#317084` 16 MiB dynamic-stream stalls).
+//! - Wire framing is byte-for-byte compatible with `reelback-webtransport-native`.
+//! - Background-tab visibility controller ([`VisibilityResilienceController`]) preserves Worker
+//!   keepalives during 1 Hz tab throttling and signals foreground `HardResync` on tab resume.
+
+#![no_std]
+#![forbid(unsafe_code)]
+#![deny(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::todo,
+    clippy::unimplemented,
+    clippy::unreachable,
+    clippy::indexing_slicing
+)]
+
+extern crate alloc;
+
+pub mod protocol;
+pub mod state;
+
+#[cfg(target_arch = "wasm32")]
+pub mod wasm_driver;
+
+/// Embedded zero-COOP/COEP Dedicated Web Worker JavaScript implementation.
+///
+/// Matches `reelback-webtransport-native` framing byte-for-byte. May be spawned directly via
+/// `Blob` URL or served from a static same-origin URL under strict CSP policies.
+pub const WORKER_SCRIPT_SOURCE: &str = include_str!("../js/reelback_wt_worker.js");
+
+pub use protocol::{
+    DATAGRAM_TAG_DATA, DATAGRAM_TAG_PING, DATAGRAM_TAG_PONG, DecodedDatagram, FRAME_TAG_DATA,
+    FRAME_TAG_HANDSHAKE_OK, FRAME_TAG_HANDSHAKE_REJECT, FRAME_TAG_HANDSHAKE_REQ, HandshakeRequest,
+    HandshakeResponse, MAX_AUTH_PAYLOAD_BYTES, MAX_BULK_STREAMS, MIN_BULK_STREAMS, ProtocolError,
+    STREAM_ROLE_BULK_BASE, STREAM_ROLE_ORDERED, WT_PROTOCOL_VERSION, bulk_role_for_slot,
+    clamp_bulk_streams, decode_datagram, decode_handshake_request, decode_handshake_response,
+    decode_stream_frame, encode_datagram_data, encode_handshake_ok, encode_handshake_reject,
+    encode_handshake_request, encode_keepalive_datagram, encode_stream_frame, parse_stream_role,
+};
+pub use state::{
+    PageVisibility, VisibilityResilienceController, WebTransportWebConfig, WebTransportWebCore,
+    WebTransportWebError, WorkerCommand, WorkerEvent,
+};
+#[cfg(target_arch = "wasm32")]
+pub use wasm_driver::WebTransportWebDriver;
