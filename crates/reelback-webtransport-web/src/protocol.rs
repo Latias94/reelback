@@ -305,7 +305,7 @@ pub fn decode_handshake_response(tag: u8, body: &[u8]) -> Result<HandshakeRespon
             })
         }
         FRAME_TAG_HANDSHAKE_REJECT => {
-            if body.len() < 2 {
+            if !(2..=258).contains(&body.len()) {
                 return Err(ProtocolError::MalformedFrame);
             }
             let reason_code = u16::from_be_bytes([
