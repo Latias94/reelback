@@ -201,13 +201,26 @@ Reelback 不锁死任何 ECS 或物理引擎，宿主按自身能力实现对应
 - **双精度 `f64` 插值（`SnapshotInterpolationBuffer`）**：远端插值全程使用 `f64` 位置 + 精确 `u64` tick 区间定位（即使超过 `2^55` 帧仍保持平移不变性）+ 最短路径四元数 NLERP。
 - **彻底消灭传送/复活穿墙拉丝**：实体传送、复活或瞬移时递增 `InterpTransformSample::teleport_epoch`，并配合 `InterpConfig::max_smoothing_distance_m` 作为空间兜底阈值，触发瞬移截断（`output.snapped == true`）。
 
-## 6. 带宽核算与零堆分配纪律
+## 6. M5 宿主人体工学：枚举/数组/Option、紧凑编码、AOI 闭包、开箱房间与录像
+
+在基础 `ServerRoom` / `ClientRoom` 循环之上，M5 补齐了 Mode A/B/C 宿主高频使用的开箱原语：
+
+- **更丰富的 `#[derive(Replicate)]` 类型**：通过 `#[derive(ReplicateEnum)]`（`#[reelback(enum_u32)]`）派生紧凑枚举，并支持任意字段编码上的定长数组 `[T; N]`（`1..=64`）与 `Option<T>`，全程保持零 panic `#![no_std]` 与确定性 BLAKE3 Schema 指纹。
+- **紧凑 `0x54` 编码与 Mode B 滑动冗余输入闭环**：`ServerRoom` 为每个 peer 的可见实体分配紧凑 `SessionEntitySlot`（`0x54` 前缀仅 6–8 B）；`ClientRoom::send_input` 自动按滑动冗余窗口发送 `WIRE_TAG_CLIENT_INPUT_BUNDLE`（`0x4A`，`ReliableFallback` 自动钳制为 `1`）给服务端 `PeerInputBuffer`，并接收 `WIRE_TAG_SERVER_INPUT_ACK`（`0x4E`）驱动 `ClockDilationController`。
+- **AOI 依赖闭包与原子 `ReplicationGroup`**：支持父子挂接（`server.set_entity_parent`）与 `FieldKind::EntityRef` 8 跳防环依赖扩展（按每个 peer 的 `ViewMask` 过滤，绝不将 `OWNER` 字段引用泄漏给 `PUBLIC` 旁观者），并通过 `ReplicationGroup` 保证载具与乘员在 MTU 装箱时原子同帧到达。
+- **按实体分级 `SyncTier` 与批量插值**：支持 `PredictedRollback` / `Interpolated` / `DeterministicSpawnOnly` 实体分级，配合 `PredictedEntityController` 与 `ClientRoom::sample_interpolated_batch` 简化本地预测与远端批量渲染采样。
+- **开箱房间、录像与纯 Rust 传输**：
+  - Mode A：`ArenaRoom<D, B, P>` 一键整合 `RollbackSession` + 传输 + `InputAck` + 带 `basis_token` 的摘要比对；`ReplayRecorder` / `ReplayPlayer`（`RBRPLY01`）提供 `#![no_std]` BLAKE3 整包防篡改录像与关键帧跳转。
+  - Mode C：`RelayClient<D>` 与 `RoomRelayServer` 配套提供所有权申请、协作者拉力与 `TopologyBarrier` 状态机。
+  - 传输层：新增纯 Rust `#![no_std]` AEAD 3-Lane 传输 `reelback-udp`（BLAKE3 抗放大 Cookie + ChaCha20-Poly1305 + 选择性 ARQ，零 `tokio`）、`reelback-steam` 的 `SteamworksGnsBackend<S>`，以及 `reelback-webtransport-native` 的 14 天开发态证书引导服务 `CertBootstrapServer`。
+
+## 7. 带宽核算与零堆分配纪律
 
 - **按视野裁剪字段（`ViewMask`）**：把仅本地预测所需的速度/技能冷却字段标为 `ViewMask::PREDICTED` 或 `ViewMask::OWNER`，远端围观客户端只收 `ViewMask::PUBLIC` 位置与公开状态，组件载荷带宽立省 30%–50%。
 - **字段级比特剖析（`FieldBitStats` & `NetDbgBitProfiler`）**：把 `NetDbgBitProfiler` 直接传给 `ServerRoom::broadcast_tick` 即可被动统计每个组件的实际比特开销；调试面板中调用 `encode_component_delta_profiled` 可精确查看每个字段的 bit 占比，对生产快速编码路径零分支开销。
 - **启动预留 + 生成预热实现热帧 0 分配**：直驱 `MtuStateDatagramPacker` 时，启动期调用 `peer.reserve_batch_ring_capacity(64)`、`priority.reserve_scratch(n)`、`packer.reserve_candidates(n)`、`scoped.reserve_scratch(n)`、`StateBatchDecodeScratch::with_capacity(max_words)`，并在实体生成时调用 `priority.warm_entity(entity, comp_id)`（或 `server.warm_peer_priority(session, entity, comp_id)`），即可保证即使在紧 MTU 持续延迟下也维持严格 0 堆分配。
 
-## 7. 常见踩坑与协议契约速查表
+## 8. 常见踩坑与协议契约速查表
 
 | 常见坑 | 典型症状 | Reelback 契约与正确做法 |
 | --- | --- | --- |

@@ -16,21 +16,27 @@ cargo check --target wasm32-unknown-unknown -p reelback-wire --no-default-featur
 cargo check --target wasm32-unknown-unknown -p reelback-core --no-default-features
 cargo check --target wasm32-unknown-unknown -p reelback-relay --no-default-features
 cargo check --target wasm32-unknown-unknown -p reelback-steam --no-default-features
+cargo check --target wasm32-unknown-unknown -p reelback-udp --no-default-features
 cargo check --target wasm32-unknown-unknown -p reelback --no-default-features --features derive
 cargo clippy --target wasm32-unknown-unknown -p reelback-webtransport-web -- -D warnings
 ```
 
 For fast inner-loop test feedback, run `cargo nextest run --workspace --profile fast`.
-For release benchmarks and real multi-transport load testing, run `cargo bench -p reelback-stress`
-and `cargo run --release -p reelback-stress --bin reelback_loadgen` (scale VOPR DST sweeps via
-`REELBACK_DST_SEEDS=<N>` or reproduce one seed via `REELBACK_DST_SEED=<u64|0xhex>`).
+For 3-way determinism (`x86_64 == ARM64 == wasm32`) + Wasm32 bundle budgets, run
+`python tools/check_wasm_budget.py`; for real Headless Chromium WebTransport 3-lane E2E, run
+`node tools/browser_wt_e2e.mjs`.
+For release benchmarks and multi-transport load/anti-HoL testing, run `cargo bench -p reelback-stress`,
+`cargo bench --manifest-path benchmarks/compare/Cargo.toml --bench bandwidth_density`,
+`cargo run --release -p reelback-stress --bin reelback_loadgen`, and `hol_bench` (scale VOPR DST
+sweeps via `REELBACK_DST_SEEDS=<N>` or reproduce one seed via `REELBACK_DST_SEED=<u64|0xhex>`).
 
 ## Hard Repository Invariants
 
 - **Core purity & `#![no_std]` boundary.** Keep `reelback-wire`, `reelback-core`, `reelback-simnet`,
-  `reelback-baryx`, `reelback-relay`, `reelback-steam`, `reelback-webtransport-web`, and root
-  `reelback` `#![no_std]` (with `alloc` where needed; `reelback-wire` core bit-codec stays
-  allocation-free on caller slices) and keep `#![forbid(unsafe_code)]` on every workspace crate.
+  `reelback-baryx`, `reelback-relay`, `reelback-steam`, `reelback-udp` (core Sans-IO protocol),
+  `reelback-webtransport-web`, and root `reelback` `#![no_std]` (with `alloc` where needed;
+  `reelback-wire` core bit-codec stays allocation-free on caller slices) and keep
+  `#![forbid(unsafe_code)]` on every workspace crate.
   Keep `tokio`, `wtransport`, `tokio-tungstenite`, `str0m`, `web-sys`, `bevy_ecs`, `wgpu`, `winit`,
   and `openssl-sys` out of the core and facade dependency graphs (enforced by
   `tools/check_boundaries.py` and `deny.toml`).

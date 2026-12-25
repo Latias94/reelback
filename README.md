@@ -17,32 +17,47 @@ RPC / `Lane::ReliableBulk` pass-through, and multi-transport multiplexing across
 ## Highlights
 
 - **Engine- & Physics-Agnostic Microkernel**: Core crates (`reelback-wire`, `reelback-core`,
-  `reelback-simnet`, `reelback-relay`, `reelback-steam`, `reelback-webtransport-web`, root
-  `reelback`) are `#![no_std]` + `#![forbid(unsafe_code)]` with zero `tokio`, `bevy_ecs`,
-  `wgpu`, or `openssl-sys` leakage.
+  `reelback-simnet`, `reelback-relay`, `reelback-steam`, `reelback-udp` Sans-IO core,
+  `reelback-webtransport-web`, root `reelback`) are `#![no_std]` + `#![forbid(unsafe_code)]` with
+  zero `tokio`, `bevy_ecs`, `wgpu`, or `openssl-sys` leakage.
 - **Three Synchronization Modes in One Kernel**:
-  - **Mode A (`DeterministicRollback`)**: Bit-exact rollback with `InputAck` gap repair,
-    `SettledPrefixLog` BLAKE3 verification, configurable `digest_interval`, and `PortableCheckpoint`
-    hot-join.
+  - **Mode A (`DeterministicRollback`)**: Turnkey `ArenaRoom` + `RollbackSession` with `InputAck`
+    gap repair, `SettledPrefixLog` BLAKE3 verification (basis-tagged digests), configurable
+    `digest_interval`, `PortableCheckpoint` hot-join, and `#![no_std]` `ReplayRecorder`/`ReplayPlayer` (`RBRPLY01`).
   - **Mode B (`AuthoritativeState`, recommended default)**: Iris-style shared `&ShadowTable`,
-    per-peer view-filtered `Residual` delta compression, `PriorityAccumulator` anti-starvation,
-    `ScopedEntities` ACK-confirmed Spawn/Despawn, 3-zone reconciliation, and `f64`
+    compact `SessionEntitySlot` (`0x54`) wire batches, sliding redundant `PeerInputBuffer` +
+    `ServerInputAck` driving `ClockDilationController`, per-peer view-filtered `Residual` delta
+    compression, AOI `parent` + `ViewMask`-filtered `EntityRef` dependency closure, atomic
+    `ReplicationGroup` packing, `PriorityAccumulator` anti-starvation, `SyncTier`
+    (`PredictedEntityController` + `sample_interpolated_batch`), 3-zone reconciliation, and `f64`
     `SnapshotInterpolationBuffer`.
-  - **Mode C (`SharedRelayAuthority`)**: Zero-physics co-op `RoomRelayServer` with single-owner
-    leases, clamped TTL-decayed collaborator pulls, kinematic speedhack sentinels, and atomic
-    `TopologyBarrier` failover.
-- **Typed `#[derive(Replicate)]` + 3-Lane App RPCs**: Register components with
-  `schemas.register_replicated::<T>()`, upsert without magic word indices via
-  `server.upsert_replicated(...)`, decode partial views safely via
-  `client.apply_replicated_at_rev(...)`, and send host RPCs or `Lane::ReliableBulk` checkpoints
-  through `send_app_message(...)`.
+  - **Mode C (`SharedRelayAuthority`)**: Zero-physics co-op `RoomRelayServer` + `RelayClient` with
+    single-owner leases, clamped TTL-decayed collaborator pulls, kinematic speedhack sentinels, and
+    atomic `TopologyBarrier` failover.
+- **Typed `#[derive(Replicate)]` / `#[derive(ReplicateEnum)]` + 3-Lane App RPCs**: Derive wire
+  schemas for structs, enums, fixed arrays `[T; N]`, and `Option<T>`. Register with
+  `schemas.register_replicated::<T>()`, upsert via `server.upsert_replicated(...)`, decode partial
+  views safely via `client.apply_replicated_at_rev(...)`, and send host RPCs or
+  `Lane::ReliableBulk` checkpoints through `send_app_message(...)`.
 - **Cross-Play Multi-Transport (`TransportMux`)**: Mix Listen-Server zero-network
-  `InMemoryServerDriver` (Host Player 0), native QUIC WebTransport, `wss://` `ReliableFallback`,
-  WebRTC DataChannels (`str0m`), and Steam SDR/GNS inside one room without double-ARQ.
-- **Zero-Allocation Hot Paths**: Verified in `tests/alloc_budget.rs` (`CountingAlloc` == `0` heap
-  allocations across wire codec, `ShadowTable::upsert`, Iris fanout, tight-MTU
-  `MtuStateDatagramPacker`, `decode_state_batch_datagram`, `SnapshotInterpolationBuffer`, and
-  `BaryxHost3d` CoW rollback).
+  `InMemoryServerDriver` (Host Player 0), pure-Rust AEAD `reelback-udp` (BLAKE3 anti-amplification
+  cookie + ChaCha20-Poly1305 + selective ARQ, zero `tokio`), native QUIC WebTransport (with 14-day
+  `CertBootstrapServer`), browser Wasm32 Dedicated Worker WebTransport (zero COOP/COEP), `wss://`
+  `ReliableFallback`, WebRTC DataChannels (`str0m`), and Steam SDR/GNS (`SteamworksGnsBackend`)
+  inside one room without double-ARQ.
+- **Zero-Allocation Hot Paths & 3-Arch Bit-Exact Parity**: Verified in `tests/alloc_budget.rs`
+  (`CountingAlloc == 0`) and proven bit-exact across **x86_64 == ARM64 == wasm32-unknown-unknown**
+  (`tools/check_wasm_budget.py`).
+
+## Verified Benchmarks & Determinism
+
+| Benchmark / Gate | Scenario | Measured Result |
+| --- | --- | --- |
+| **Bandwidth Density** (`bandwidth_density`) | 64p × 500 entities (50 active / 450 sleeping, 60 Hz, 1150 B MTU) | **`0x54` compact: 764 B/tick (366.7 kbps/client, 15.3 B/active, 1 MTU dgram, 54.0 µs)** — **21.1× smaller** than `bincode` (16,103 B/tick), **3.5× smaller & 2× faster** than `0x53` |
+| **ServerRoom Tick Budget** (`server_room_tick_budget`) | Single-threaded poll + inputs + AOI + compact `0x54` fanout (16.67 ms budget) | **64 CCU**: P50 `1.00 ms` / P99 `1.39 ms` (`8.4%`); **128 CCU**: P50 `1.86 ms` / P99 `2.71 ms` (`16.3%`); **128 CCU Heavy** (4,096 deltas/tick): P99 `3.79 ms` (`22.8%`) |
+| **3-Lane Anti-HoL** (`hol_bench`, Linux `tc netem`) | 80 ms RTT, ~6% round-trip loss + 2×256 KiB bulk bursts on `veth` | **WebSocket (TCP)**: P99 `677.3 ms`; **QUIC WebTransport**: P99 `156.1 ms` (**4.3× lower**); **`reelback-udp` AEAD**: P99 `90.6 ms` (**7.5× lower** than TCP) |
+| **Wasm32 Parity & Budgets** (`check_wasm_budget.py`) | 180 ticks 3D physics + 6-frame rollbacks + tick-90 `BARYXWLD v1` hot-join | **x86_64 == ARM64 == wasm32** bit-exact BLAKE3; 64-entity compact decode **`0.017 ms/tick`**; 3-scene browser demo gzip **`147.7 KiB`** (`<= 160 KiB`) |
+| **Real Browser WebTransport E2E** (`browser_wt_e2e.mjs`) | Headless Chromium Dedicated Worker <-> Native QUIC + `CertBootstrapServer` | **9/9 PASS** (zero COOP/COEP, 14-day cert hash, `allowPooling: false`, 2 bulk streams, Lane 0/1/2 echo) |
 
 ## Documentation
 
