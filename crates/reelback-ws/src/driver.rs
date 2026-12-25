@@ -12,7 +12,7 @@ mod tests;
 use auth::AuthExecutor;
 use queue::{EventReceiver, EventSender, InboundCredit, QueuedMessage};
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -22,10 +22,10 @@ use std::time::{Duration, Instant};
 use futures_util::{SinkExt, StreamExt};
 use reelback_core::{
     AuthHook, BulkCapability, DisconnectReason, InboundMessage, Lane, LaneTelemetry,
-    OutboundMessage, PayloadLimits, PeerId, PollBudget, PollBudgetDecision, PollBudgetTracker,
-    PollOutcome, RejectedMessage, ReliabilityOwner, SendError, SessionId, SessionIdAllocator,
-    Timestamp, TransportCapabilities, TransportDriver, TransportEvent, TransportTelemetry,
-    UnreliableCapability,
+    OutboundMessage, PayloadLimits, PeerId, PollBudget, PollOutcome, RejectedMessage,
+    ReliabilityOwner, SendError, SessionId, SessionIdAllocator, Timestamp, TransportCapabilities,
+    TransportDriver, TransportEvent, TransportTelemetry, UnreliableCapability,
+    drain_session_fenced_events,
 };
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpListener;
@@ -428,46 +428,25 @@ impl WsDriverCore {
         budget: PollBudget,
     ) -> PollOutcome {
         self.drain_channel_bounded(now);
-        let mut tracker = PollBudgetTracker::new(budget);
-        let mut blocked = BTreeSet::new();
-        let mut deferred = 0;
-        // One stable pass. A blocked message fences only its own session, including
-        // its terminal event, so a smaller sibling can still make progress.
-        for _ in 0..self.pending_events.len() {
-            if tracker.events_exhausted() {
-                break;
-            }
-            let Some((event, credit)) = self.pending_events.pop_front() else {
-                break;
-            };
-            let (session, bytes) = match &event {
-                TransportEvent::Message(msg) => (msg.session, msg.payload.len()),
-                TransportEvent::Connecting { session, .. }
-                | TransportEvent::Connected { session, .. }
-                | TransportEvent::Disconnected { session, .. }
-                | TransportEvent::PayloadLimitsChanged { session, .. } => (*session, 0),
-            };
-            if blocked.contains(&session)
-                || tracker.try_consume(bytes) != PollBudgetDecision::Accept
-            {
-                blocked.insert(session);
-                self.pending_events.push_back((event, credit));
-                deferred += 1;
-                continue;
-            }
-            if matches!(event, TransportEvent::Disconnected { .. }) {
-                self.sessions.remove(&session);
-            } else if matches!(event, TransportEvent::Connected { .. }) {
-                self.opening = None;
-            }
-            events.push(event);
-        }
-        self.pending_events.rotate_right(deferred);
-        PollOutcome {
-            next_wakeup: None,
-            has_pending_work: !self.pending_events.is_empty() || !self.inbound_rx.is_empty(),
-            blocked_event_min_bytes: tracker.blocked_event_min_bytes(),
-        }
+        let sessions = &mut self.sessions;
+        let opening = &mut self.opening;
+        let mut outcome = drain_session_fenced_events(
+            &mut self.pending_events,
+            budget,
+            |(event, _)| event.session_id(),
+            |(event, _)| event.budget_bytes(),
+            |(event, _credit)| {
+                let session = event.session_id();
+                if matches!(event, TransportEvent::Disconnected { .. }) {
+                    sessions.remove(&session);
+                } else if matches!(event, TransportEvent::Connected { .. }) {
+                    *opening = None;
+                }
+                events.push(event);
+            },
+        );
+        outcome.has_pending_work = !self.pending_events.is_empty() || !self.inbound_rx.is_empty();
+        outcome
     }
 
     fn try_send(
@@ -529,10 +508,20 @@ impl WsDriverCore {
         // Reserve capacity BEFORE recording enqueue and publishing so writer tasks can NEVER
         // run `record_dequeue` ahead of `record_enqueue` on a multi-threaded runtime.
         match tx.try_reserve() {
-            Ok(permit) => {
-                permit.send(QueuedMessage::reserve(&handle.stats, message)?);
-                Ok(())
-            }
+            Ok(permit) => match QueuedMessage::reserve(&handle.stats, message) {
+                Ok(queued) => {
+                    permit.send(queued);
+                    Ok(())
+                }
+                Err(rej) if is_sheddable && rej.error == SendError::WouldBlock => {
+                    handle
+                        .stats
+                        .application_drops
+                        .fetch_add(1, Ordering::Relaxed);
+                    Ok(())
+                }
+                Err(rej) => Err(rej),
+            },
             Err(mpsc::error::TrySendError::Full(())) => {
                 if is_sheddable {
                     handle
@@ -978,12 +967,15 @@ async fn run_server_ws_session(
     let Ok(auth_result) = run_until_deadline_or_shutdown(
         deadline,
         &mut shutdown_rx,
-        auth.authenticate(req.auth_payload, deadline),
+        auth.authenticate(req.auth_payload, deadline.into_std()),
     )
     .await
     else {
         return;
     };
+    // Release the auth-channel sender immediately so active sessions cannot keep the blocking
+    // auth worker thread alive after driver shutdown/drop.
+    drop(auth);
     let peer_id = match auth_result {
         Ok(id) => id,
         Err(code) => {

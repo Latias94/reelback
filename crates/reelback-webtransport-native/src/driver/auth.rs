@@ -1,8 +1,8 @@
 //! One blocking worker owns the hook. No application mutex crosses the panic boundary.
 use super::{AuthHook, PeerId, mpsc};
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::time::Instant;
 use tokio::sync::oneshot;
-use tokio::time::Instant;
 
 struct Request {
     payload: Vec<u8>,

@@ -38,6 +38,9 @@ use super::{
 
 /// Bounded server tombstone retention preventing stale host AOI lists from undoing global despawns.
 const MAX_GLOBAL_DESPAWN_TOMBSTONES: usize = 4096;
+/// Disconnect fault code raised if `WIRE_TAG_SERVER_IN_GAME_ACK` hits a fatal non-`WouldBlock`
+/// transport error so server and client can never split-brain across `Entering` / `InGame`.
+const IN_GAME_ACK_FAULT_CODE: u16 = 0x4947;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct SentLifecycleMark {
@@ -270,27 +273,18 @@ impl ServerRoom {
     /// `Lane::UnreliableFast`) to an `InGame` peer.
     ///
     /// Fails closed with [`SendError::NotConnected`] if `session` is still in [`PeerStage::Loading`],
-    /// disconnecting, or unknown.
+    /// [`PeerStage::Entering`], disconnecting, or unknown.
     pub fn send_app_message(
         &mut self,
         session: SessionId,
         lane: Lane,
         payload: &[u8],
     ) -> Result<(), SendError> {
-        let needs_ack = self.peers.get(&session).is_some_and(|p| {
-            !p.disconnecting && p.stage == PeerStage::InGame && p.pending_in_game_ack
-        });
-        if needs_ack {
-            let _ = self.flush_pending_in_game_acks();
-        }
         let Some(p) = self.peers.get(&session) else {
             return Err(SendError::NotConnected);
         };
-        if p.disconnecting || p.stage != PeerStage::InGame {
+        if p.disconnecting || p.stage != PeerStage::InGame || p.pending_in_game_ack {
             return Err(SendError::NotConnected);
-        }
-        if p.pending_in_game_ack {
-            return Err(SendError::WouldBlock);
         }
         let msg = build_app_outbound_message(lane, payload);
         self.mux.try_send(session, msg).map_err(|r| r.error)
@@ -382,7 +376,45 @@ impl ServerRoom {
         }
     }
 
-    fn flush_pending_in_game_acks(&mut self) -> bool {
+    fn try_send_in_game_ack(
+        &mut self,
+        session: SessionId,
+        out_events: &mut Vec<ServerRoomEvent>,
+    ) -> bool {
+        let Some(peer_state) = self.peers.get_mut(&session) else {
+            return false;
+        };
+        if peer_state.disconnecting || !peer_state.pending_in_game_ack {
+            return false;
+        }
+        let msg = OutboundMessage::reliable_ordered(vec![WIRE_TAG_SERVER_IN_GAME_ACK]);
+        match self.mux.try_send(session, msg) {
+            Ok(()) => {
+                peer_state.pending_in_game_ack = false;
+                peer_state.stage = PeerStage::InGame;
+                out_events.push(ServerRoomEvent::PeerInGame {
+                    session,
+                    peer: peer_state.peer,
+                });
+                false
+            }
+            Err(rej) if rej.error == SendError::WouldBlock => true,
+            Err(_) => {
+                // Fail closed on fatal non-`WouldBlock` error (e.g. `TooLarge`/`UnsupportedLane`)
+                // instead of promoting to `InGame` while the client stays stuck in `Entering`.
+                peer_state.disconnecting = true;
+                peer_state.stage = PeerStage::Loading;
+                peer_state.pending_in_game_ack = false;
+                self.mux.disconnect(
+                    session,
+                    DisconnectReason::TransportFault(IN_GAME_ACK_FAULT_CODE),
+                );
+                false
+            }
+        }
+    }
+
+    fn flush_pending_in_game_acks(&mut self, out_events: &mut Vec<ServerRoomEvent>) -> bool {
         let mut any_pending = false;
         for (&session, peer_state) in &mut self.peers {
             if peer_state.disconnecting || !peer_state.pending_in_game_ack {
@@ -390,12 +422,25 @@ impl ServerRoom {
             }
             let msg = OutboundMessage::reliable_ordered(vec![WIRE_TAG_SERVER_IN_GAME_ACK]);
             match self.mux.try_send(session, msg) {
-                Ok(()) => peer_state.pending_in_game_ack = false,
+                Ok(()) => {
+                    peer_state.pending_in_game_ack = false;
+                    peer_state.stage = PeerStage::InGame;
+                    out_events.push(ServerRoomEvent::PeerInGame {
+                        session,
+                        peer: peer_state.peer,
+                    });
+                }
                 Err(rej) if rej.error == SendError::WouldBlock => {
                     any_pending = true;
                 }
                 Err(_) => {
+                    peer_state.disconnecting = true;
+                    peer_state.stage = PeerStage::Loading;
                     peer_state.pending_in_game_ack = false;
+                    self.mux.disconnect(
+                        session,
+                        DisconnectReason::TransportFault(IN_GAME_ACK_FAULT_CODE),
+                    );
                 }
             }
         }
@@ -404,13 +449,16 @@ impl ServerRoom {
 
     /// Polls all mounted transports, preserves authenticated [`PeerId`]s, handles handshake
     /// readiness + schema verification + `WIRE_TAG_SERVER_IN_GAME_ACK`, Lane 0
-    /// `StateAck`/`BaselineMissing`/`ClockPing`/`ClientInput`, and Lane 2 `ScopeAck`.
+    /// `StateAck`/`BaselineMissing`/`ClockPing`/`ClientInput`, and Lane 2 `ScopeAck`, then
+    /// flushes mounted transports so handshake ACKs and clock pongs never stall when
+    /// `broadcast_tick` is not called.
     pub fn poll(
         &mut self,
         now: Timestamp,
         budget: PollBudget,
         out_events: &mut Vec<ServerRoomEvent>,
     ) -> PollOutcome {
+        let _ = self.flush_pending_in_game_acks(out_events);
         let mut events = core::mem::take(&mut self.transport_events_scratch);
         events.clear();
         let mut outcome = self.mux.poll(now, &mut events, budget);
@@ -427,10 +475,15 @@ impl ServerRoom {
                     if self.peers.contains_key(&session) {
                         continue;
                     }
-                    // Preserve AuthHook-authenticated PeerId when supplied; fail closed on
-                    // duplicate live authenticated identities (`TD-02`).
+                    // Preserve AuthHook-authenticated PeerId when supplied; reject reserved
+                    // `PeerId::SERVER` (0) and fail closed on duplicate live identities (`TD-02`).
                     let resolved_peer = match peer_id {
                         Some(auth_peer) => {
+                            if auth_peer == PeerId::SERVER {
+                                self.mux
+                                    .disconnect(session, DisconnectReason::AuthRejected(403));
+                                continue;
+                            }
                             if self.peer_to_session.contains_key(&auth_peer) {
                                 self.mux.disconnect(
                                     session,
@@ -492,9 +545,14 @@ impl ServerRoom {
             }
         }
         self.transport_events_scratch = events;
-        if self.flush_pending_in_game_acks() {
+        if self
+            .peers
+            .values()
+            .any(|p| !p.disconnecting && p.pending_in_game_ack)
+        {
             outcome.has_pending_work = true;
         }
+        self.mux.flush(now);
         outcome
     }
 
@@ -503,8 +561,8 @@ impl ServerRoom {
     /// dirty deltas on `Lane::UnreliableFast` (two-phase send-then-commit so `WouldBlock` preserves
     /// priority debt), and flushes all mounted transports.
     ///
-    /// Peers still in [`PeerStage::Loading`] are skipped completely (zero packets sent before
-    /// schema-verified `InGame`).
+    /// Peers still in [`PeerStage::Loading`] or [`PeerStage::Entering`] are skipped completely
+    /// (zero packets sent before schema-verified `InGame`).
     pub fn broadcast_tick<F>(
         &mut self,
         tick: CompletedTick,
@@ -516,7 +574,6 @@ impl ServerRoom {
         F: FnMut(SessionId, PeerId, &mut Vec<(EntityKey, ViewMask)>, &mut Vec<PriorityCandidate>),
     {
         self.last_broadcast_tick = tick;
-        let _ = self.flush_pending_in_game_acks();
         let mut batches_sent = 0usize;
         let max_cmds_cfg = self
             .config
@@ -822,15 +879,17 @@ impl ServerRoom {
                     );
                     return;
                 }
-                if let Some(p) = self.peers.get_mut(&session)
+                let should_promote = if let Some(p) = self.peers.get_mut(&session)
                     && p.stage == PeerStage::Loading
                 {
-                    p.stage = PeerStage::InGame;
+                    p.stage = PeerStage::Entering;
                     p.pending_in_game_ack = true;
-                    out_events.push(ServerRoomEvent::PeerInGame {
-                        session,
-                        peer: p.peer,
-                    });
+                    true
+                } else {
+                    false
+                };
+                if should_promote {
+                    let _ = self.try_send_in_game_ack(session, out_events);
                 }
             }
             (Lane::ReliableOrdered, WIRE_TAG_SCOPE_ACK) => {

@@ -28,6 +28,7 @@ impl<S> RingSlot<S> {
 pub struct SnapshotRing<S> {
     slots: Vec<RingSlot<S>>,
     next_generation: u64,
+    last_pruned_before: BeforeFrame,
 }
 
 impl<S> SnapshotRing<S> {
@@ -42,6 +43,7 @@ impl<S> SnapshotRing<S> {
         Self {
             slots,
             next_generation: 1,
+            last_pruned_before: BeforeFrame(0),
         }
     }
 
@@ -127,12 +129,16 @@ impl<S> SnapshotRing<S> {
     where
         B: RollbackBackend<Snapshot = S>,
     {
+        if min_keep_frame <= self.last_pruned_before {
+            return;
+        }
         for slot in &mut self.slots {
             if slot.frame.is_some_and(|f| f < min_keep_frame) {
                 slot.frame = None;
                 backend.recycle_slot(&mut slot.snapshot);
             }
         }
+        self.last_pruned_before = min_keep_frame;
     }
 
     /// Discards and recycles all snapshots with `slot_frame > max_frame`.
@@ -157,5 +163,6 @@ impl<S> SnapshotRing<S> {
             slot.frame = None;
             backend.recycle_slot(&mut slot.snapshot);
         }
+        self.last_pruned_before = BeforeFrame(0);
     }
 }

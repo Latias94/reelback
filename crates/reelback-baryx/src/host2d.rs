@@ -641,7 +641,7 @@ impl<D: BaryxSimDriver2d> NonDestructiveReconcile for BaryxHost2d<D> {
             step_policy.preserve_sleep = false;
         }
 
-        let needs_sleep_backup = is_dynamic && target.authoritative_sleeping;
+        let needs_sleep_backup = is_dynamic;
         let mut backup_world: Option<World2dSnapshot> = if needs_sleep_backup {
             let mut snap = World2dSnapshot::default();
             self.world.capture_snapshot(&mut snap);

@@ -786,7 +786,15 @@ impl TransportDriver for SimDriver {
 
         // Enforce dynamic lane payload limits.
         let max_len = match message.lane {
-            Lane::UnreliableFast => link.limits.max_unreliable_payload,
+            Lane::UnreliableFast => {
+                if link.limits.max_unreliable_payload == 0 {
+                    return Err(RejectedMessage {
+                        message,
+                        error: SendError::UnsupportedLane,
+                    });
+                }
+                link.limits.max_unreliable_payload
+            }
             _ => link.limits.max_reliable_message,
         };
         let actual = message.payload.len();
@@ -1156,5 +1164,19 @@ mod tests {
                 .iter()
                 .all(|ep| ep.links.is_empty() && ep.inbox.is_empty())
         );
+    }
+
+    #[test]
+    fn zero_mtu_rejects_empty_fast_message_with_unsupported_lane() {
+        let net = SimNetwork::new(42);
+        let mut a = net.create_endpoint();
+        let b = net.create_endpoint();
+        let mut p = LinkProfile::lan();
+        p.max_unreliable_payload = 0;
+        let (sa, _sb) = net.connect_pair(&a, &b, p, p);
+        let err = a
+            .try_send(sa, OutboundMessage::fast_input(alloc::vec![], None))
+            .unwrap_err();
+        assert_eq!(err.error, SendError::UnsupportedLane);
     }
 }

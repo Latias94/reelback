@@ -189,4 +189,5 @@ pub use transport::{
     PollBudget, PollBudgetDecision, PollBudgetTracker, PollOutcome, RejectedMessage,
     ReliabilityOwner, SendError, SequentialAuthHook, SessionIdAllocator, TransportCapabilities,
     TransportDriver, TransportEvent, TransportMux, TransportTelemetry, UnreliableCapability,
+    drain_session_fenced_events,
 };

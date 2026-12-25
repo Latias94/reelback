@@ -12,8 +12,8 @@ use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
 use reelback_core::{
-    Lane, LaneTelemetry, PayloadLimits, PeerId, SessionId, Timestamp, TransportCapabilities,
-    TransportTelemetry,
+    Lane, LaneTelemetry, OutboundMessage, PayloadLimits, PeerId, SessionId, Timestamp,
+    TransportCapabilities, TransportTelemetry,
 };
 use str0m::Rtc;
 use str0m::change::SdpPendingOffer;
@@ -258,6 +258,9 @@ pub(super) struct WebRtcSession {
     pub(super) rx_bytes: u64,
     pub(super) application_drops: u64,
     pub(super) lane_buffered_bytes: [usize; 3],
+    /// Per-session bounded queue for deadline-bearing `Lane::UnreliableFast` messages kept
+    /// separate until SCTP handoff so one stalled session cannot starve siblings.
+    pub(super) timed_fast: VecDeque<OutboundMessage>,
 }
 
 impl WebRtcSession {

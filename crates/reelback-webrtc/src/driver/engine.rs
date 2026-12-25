@@ -1,14 +1,14 @@
 //! Core Sans-IO `str0m` WebRTC state machine (`WebRtcEngine`).
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
 use reelback_core::{
     AuthHook, BulkCapability, DisconnectReason, InboundMessage, Lane, OutboundMessage,
-    PayloadLimits, PollBudget, PollBudgetDecision, PollBudgetTracker, PollOutcome, RejectedMessage,
-    ReliabilityOwner, SendError, SessionId, SessionIdAllocator, Timestamp, TransportCapabilities,
-    TransportEvent, TransportTelemetry, UnreliableCapability,
+    PayloadLimits, PollBudget, PollOutcome, RejectedMessage, ReliabilityOwner, SendError,
+    SessionId, SessionIdAllocator, Timestamp, TransportCapabilities, TransportEvent,
+    TransportTelemetry, UnreliableCapability, drain_session_fenced_events,
 };
 use str0m::change::{SdpAnswer, SdpOffer};
 use str0m::channel::{ChannelConfig, Reliability};
@@ -43,9 +43,6 @@ pub(super) struct WebRtcEngine {
     remote_index: BTreeMap<SocketAddr, SessionId>,
     outbound_datagrams: VecDeque<WebRtcDatagram>,
     pending_events: VecDeque<TransportEvent>,
-    // Keep expiring payloads separate until the host drains them. After SCTP handoff,
-    // encrypted datagrams may contain unrelated reliable data and cannot be discarded.
-    timed_fast: VecDeque<(SessionId, OutboundMessage)>,
     udp_recv_buf: Vec<u8>,
     ids: SessionIdAllocator,
 }
@@ -87,7 +84,6 @@ impl WebRtcEngine {
             remote_index: BTreeMap::new(),
             outbound_datagrams: VecDeque::new(),
             pending_events: VecDeque::new(),
-            timed_fast: VecDeque::new(),
             udp_recv_buf: Vec::new(),
             ids: SessionIdAllocator::new(),
         })
@@ -264,6 +260,7 @@ impl WebRtcEngine {
                 rx_bytes: 0,
                 application_drops: 0,
                 lane_buffered_bytes: [0; 3],
+                timed_fast: VecDeque::new(),
             },
         );
         self.drain_session(session_id, now);
@@ -364,6 +361,7 @@ impl WebRtcEngine {
                 rx_bytes: 0,
                 application_drops: 0,
                 lane_buffered_bytes: [0; 3],
+                timed_fast: VecDeque::new(),
             },
         );
         self.drain_session(session_id, now);
@@ -728,7 +726,6 @@ impl WebRtcEngine {
     }
 
     fn teardown_session(&mut self, session_id: SessionId, reason: DisconnectReason) {
-        self.timed_fast.retain(|(id, _)| *id != session_id);
         if let Some(mut sess) = self.sessions.remove(&session_id) {
             if let Some(addr) = sess.remote_addr
                 && self.remote_index.get(&addr) == Some(&session_id)
@@ -877,7 +874,14 @@ impl WebRtcEngine {
             }
         }
 
-        let blocked_event_min_bytes = drain_events(&mut self.pending_events, events, budget);
+        self.drain_timed_fast();
+        let drain_out = drain_session_fenced_events(
+            &mut self.pending_events,
+            budget,
+            TransportEvent::session_id,
+            TransportEvent::budget_bytes,
+            |ev| events.push(ev),
+        );
 
         let mut next_wakeup: Option<Timestamp> = None;
         let mut any_undrained = false;
@@ -892,6 +896,15 @@ impl WebRtcEngine {
                     Some(cur) if cur < w => cur,
                     _ => w,
                 });
+            }
+            for msg in &sess.timed_fast {
+                if let Some(dl) = msg.deadline {
+                    let expiry_wake = dl.saturating_add_micros(1);
+                    next_wakeup = Some(match next_wakeup {
+                        Some(cur) if cur < expiry_wake => cur,
+                        _ => expiry_wake,
+                    });
+                }
             }
             match sess.lifecycle {
                 PeerLifecycle::Handshaking { created_at, .. } => {
@@ -917,10 +930,10 @@ impl WebRtcEngine {
 
         PollOutcome {
             next_wakeup,
-            has_pending_work: !self.pending_events.is_empty()
-                || any_undrained
-                || !self.timed_fast.is_empty(),
-            blocked_event_min_bytes,
+            // Do not spin `has_pending_work` on `timed_fast` blocked on external UDP/SCTP draining;
+            // their earliest deadline is already surfaced via `next_wakeup`.
+            has_pending_work: !self.pending_events.is_empty() || any_undrained,
+            blocked_event_min_bytes: drain_out.blocked_event_min_bytes,
         }
     }
 
@@ -932,6 +945,11 @@ impl WebRtcEngine {
         if message.lane == Lane::UnreliableFast
             && let Some(deadline) = message.deadline
         {
+            let per_session_cap = if self.config.max_sessions <= 1 {
+                self.config.max_outbound_datagrams
+            } else {
+                (self.config.max_outbound_datagrams / 2).clamp(1, 256)
+            };
             let Some(sess) = self
                 .sessions
                 .get_mut(&session)
@@ -954,36 +972,50 @@ impl WebRtcEngine {
                     error: SendError::TooLarge { actual, maximum },
                 });
             }
-            if self.timed_fast.len() >= self.config.max_outbound_datagrams {
+            if sess.timed_fast.len() >= per_session_cap {
                 return Err(RejectedMessage {
                     message,
                     error: SendError::WouldBlock,
                 });
             }
-            self.timed_fast.push_back((session, message));
+            sess.timed_fast.push_back(message);
             return Ok(());
         }
         self.write_channel(session, message)
     }
 
     fn drain_timed_fast(&mut self) {
-        for _ in 0..self.timed_fast.len() {
-            let Some((session, message)) = self.timed_fast.pop_front() else {
-                break;
-            };
-            if message.deadline.is_some_and(|dl| self.time.last_ts > dl) {
-                if let Some(sess) = self.sessions.get_mut(&session) {
-                    sess.application_drops = sess.application_drops.saturating_add(1);
+        let sids: Vec<SessionId> = self
+            .sessions
+            .iter()
+            .filter(|(_, s)| !s.timed_fast.is_empty())
+            .map(|(&id, _)| id)
+            .collect();
+        for sid in sids {
+            loop {
+                let next = self
+                    .sessions
+                    .get_mut(&sid)
+                    .and_then(|s| s.timed_fast.pop_front());
+                let Some(message) = next else {
+                    break;
+                };
+                if message.deadline.is_some_and(|dl| self.time.last_ts > dl) {
+                    if let Some(sess) = self.sessions.get_mut(&sid) {
+                        sess.application_drops = sess.application_drops.saturating_add(1);
+                    }
+                    continue;
                 }
-                continue;
-            }
-            if let Err(rejected) = self.write_channel(session, message)
-                && let Some(sess) = self.sessions.get_mut(&session)
-            {
-                if rejected.error == SendError::WouldBlock {
-                    self.timed_fast.push_back((session, rejected.message));
-                } else {
-                    sess.application_drops = sess.application_drops.saturating_add(1);
+                if let Err(rejected) = self.write_channel(sid, message) {
+                    if let Some(sess) = self.sessions.get_mut(&sid) {
+                        if rejected.error == SendError::WouldBlock {
+                            sess.timed_fast.push_front(rejected.message);
+                            break;
+                        }
+                        sess.application_drops = sess.application_drops.saturating_add(1);
+                    } else {
+                        break;
+                    }
                 }
             }
         }
@@ -1131,7 +1163,7 @@ impl WebRtcEngine {
         let sess = self.sessions.get(&session)?;
         let mut telemetry = sess.telemetry(self.time.last_ts);
         if let Some(fast) = telemetry.lanes.get_mut(Lane::UnreliableFast.index()) {
-            for (_, m) in self.timed_fast.iter().filter(|(id, _)| *id == session) {
+            for m in &sess.timed_fast {
                 fast.queued_messages += 1;
                 fast.queued_bytes = fast.queued_bytes.saturating_add(m.payload.len());
             }
@@ -1151,50 +1183,6 @@ impl WebRtcEngine {
     pub(super) fn disconnect(&mut self, session: SessionId, reason: DisconnectReason) {
         self.teardown_session(session, reason);
     }
-}
-
-fn event_session(event: &TransportEvent) -> SessionId {
-    match event {
-        TransportEvent::Message(m) => m.session,
-        TransportEvent::Connecting { session, .. }
-        | TransportEvent::Connected { session, .. }
-        | TransportEvent::Disconnected { session, .. }
-        | TransportEvent::PayloadLimitsChanged { session, .. } => *session,
-    }
-}
-
-// Scan once and preserve FIFO within each session, even when a sibling is blocked.
-fn drain_events(
-    queue: &mut VecDeque<TransportEvent>,
-    events: &mut Vec<TransportEvent>,
-    budget: PollBudget,
-) -> Option<usize> {
-    let mut tracker = PollBudgetTracker::new(budget);
-    let mut blocked = BTreeSet::new();
-    let mut deferred = 0;
-    for _ in 0..queue.len() {
-        if tracker.events_exhausted() {
-            // Restore the skipped prefix ahead of the still-unexamined suffix.
-            queue.rotate_right(deferred);
-            break;
-        }
-        let Some(event) = queue.pop_front() else {
-            break;
-        };
-        let sid = event_session(&event);
-        let bytes = match &event {
-            TransportEvent::Message(m) => m.payload.len(),
-            _ => 0,
-        };
-        if !blocked.contains(&sid) && tracker.try_consume(bytes) == PollBudgetDecision::Accept {
-            events.push(event);
-        } else {
-            blocked.insert(sid);
-            queue.push_back(event);
-            deferred += 1;
-        }
-    }
-    tracker.blocked_event_min_bytes()
 }
 
 #[cfg(test)]
@@ -1241,8 +1229,10 @@ mod tests {
                 payload: vec![0; len],
             }));
         }
+        // `Connecting` carries 10 auth bytes so under `max_bytes: 0` it fences session `a`
+        // consistently with `TransportMux`, reporting smallest blocker `2` from session `b`.
         let out = engine.poll(now, &mut events, zero);
-        assert_eq!(events.len(), 2);
+        assert!(events.is_empty());
         assert_eq!(out.blocked_event_min_bytes, Some(2));
         for _ in 0..2 {
             events.clear();
@@ -1255,7 +1245,7 @@ mod tests {
                 },
             );
             assert!(out.has_pending_work);
-            assert_eq!(out.blocked_event_min_bytes, Some(9));
+            assert_eq!(out.blocked_event_min_bytes, Some(10));
             assert!(matches!(events.as_slice(),[TransportEvent::Message(m)] if m.session==b));
         }
         engine.push_event(TransportEvent::Disconnected {
@@ -1270,6 +1260,76 @@ mod tests {
         ));
         events.clear();
         engine.poll(now, &mut events, PollBudget::default());
-        assert_eq!(events.len(), 2);
+        assert_eq!(events.len(), 4);
+    }
+
+    #[test]
+    fn timed_fast_is_isolated_per_session_and_exposes_deadline_wakeup() {
+        let cfg = WebRtcConfig {
+            max_outbound_datagrams: 8,
+            max_sessions: 4,
+            ..WebRtcConfig::default()
+        };
+        let mut engine = WebRtcEngine::new(
+            Role::Server,
+            cfg,
+            "127.0.0.1:3457".parse().unwrap(),
+            None,
+            vec![],
+        )
+        .unwrap();
+        let now = Timestamp::from_micros(1_000);
+        let (s1, _) = engine.create_offer(now).unwrap();
+        let (s2, _) = engine.create_offer(now).unwrap();
+        for sid in [s1, s2] {
+            if let Some(sess) = engine.sessions.get_mut(&sid) {
+                sess.lifecycle = PeerLifecycle::Connected;
+            }
+        }
+        // Saturate outbound datagrams so `write_channel` hits `WouldBlock`.
+        while engine.outbound_datagrams.len() < cfg.max_outbound_datagrams {
+            engine.outbound_datagrams.push_back(WebRtcDatagram {
+                source: "127.0.0.1:3457".parse().unwrap(),
+                destination: "127.0.0.1:3458".parse().unwrap(),
+                payload: vec![0u8; 4],
+            });
+        }
+        let dl1 = Timestamp::from_micros(5_000);
+        let dl2 = Timestamp::from_micros(4_000);
+        // Fill s1's per-session cap (`max_outbound_datagrams / 2 == 4`).
+        for _ in 0..4 {
+            engine
+                .try_send(s1, OutboundMessage::fast_snapshot(vec![1; 8], Some(dl1)))
+                .unwrap();
+        }
+        assert_eq!(
+            engine
+                .try_send(s1, OutboundMessage::fast_snapshot(vec![1; 8], Some(dl1)))
+                .unwrap_err()
+                .error,
+            SendError::WouldBlock
+        );
+        // Sibling s2 MUST NOT be starved by s1's full `timed_fast` queue!
+        engine
+            .try_send(s2, OutboundMessage::fast_snapshot(vec![2; 8], Some(dl2)))
+            .unwrap();
+
+        let mut events = Vec::new();
+        let out = engine.poll(now, &mut events, PollBudget::default());
+        assert!(
+            !out.has_pending_work,
+            "stalled timed_fast must not spin has_pending_work"
+        );
+        assert!(
+            out.next_wakeup
+                .is_some_and(|w| w <= dl2.saturating_add_micros(1)),
+            "earliest timed_fast deadline must be surfaced via next_wakeup"
+        );
+
+        // Advance past both deadlines -> expired datagrams drop cleanly!
+        let later = Timestamp::from_micros(6_000);
+        let _ = engine.poll(later, &mut events, PollBudget::default());
+        assert_eq!(engine.telemetry_for(s1).unwrap().application_drops, 4);
+        assert_eq!(engine.telemetry_for(s2).unwrap().application_drops, 1);
     }
 }

@@ -798,16 +798,10 @@ impl<D: BaryxSimDriver3d> NonDestructiveReconcile for BaryxHost3d<D> {
             step_policy.preserve_sleep = false;
         }
 
-        // Guard multi-step pose + sleep-put mutation with a snapshot backup so a sleep-eligibility
-        // or query-sync error never leaves a half-mutated pose behind!
-        let needs_sleep_backup = is_dynamic && target.authoritative_sleeping;
-        let mut backup_world: Option<World3dSnapshot> = if needs_sleep_backup {
-            let mut snap = World3dSnapshot::default();
-            self.world.capture_snapshot(&mut snap);
-            Some(snap)
-        } else {
-            None
-        };
+        // Guard multi-step pose + sleep + query-sync mutation with a snapshot backup so a failure
+        // in `set_body_sleeping` or `sync_queries` never leaves a half-mutated pose behind!
+        let mut backup_world = World3dSnapshot::default();
+        self.world.capture_snapshot(&mut backup_world);
 
         let apply_res: Result<(BaryxReconcileOutcome, bool), BaryxError> = (|| {
             let outcome = self.world.reconcile_body_state(
@@ -836,21 +830,17 @@ impl<D: BaryxSimDriver3d> NonDestructiveReconcile for BaryxHost3d<D> {
 
         let (outcome, sleep_changed) = match apply_res {
             Ok(v) => {
-                if let Some(mut bw) = backup_world.take() {
-                    self.world.recycle_snapshot(&mut bw);
-                }
+                self.world.recycle_snapshot(&mut backup_world);
                 v
             }
             Err(err) => {
-                if let Some(mut bw) = backup_world.take() {
-                    let rescued = self
-                        .world
-                        .restore_snapshot(&bw)
-                        .and_then(|()| self.world.sync_queries().map(|_| ()));
-                    self.world.recycle_snapshot(&mut bw);
-                    if rescued.is_err() {
-                        return Err(BaryxError::RollbackRescueFailed);
-                    }
+                let rescued = self
+                    .world
+                    .restore_snapshot(&backup_world)
+                    .and_then(|()| self.world.sync_queries().map(|_| ()));
+                self.world.recycle_snapshot(&mut backup_world);
+                if rescued.is_err() {
+                    return Err(BaryxError::RollbackRescueFailed);
                 }
                 return Err(err);
             }
@@ -914,15 +904,17 @@ impl<D: BaryxSimDriver3d> PortableCheckpoint for BaryxHost3d<D> {
         let decoded =
             decode_adapter_envelope(CHECKPOINT_ENVELOPE_MAGIC, bytes, self.max_envelope_bytes)?;
 
+        // Build and register custom constraint codecs BEFORE capturing `backup_world` so a
+        // registration failure never drops an unrecycled CoW snapshot.
+        let mut registry = CustomConstraintRegistry3d::new();
+        self.driver.register_custom_constraints(&mut registry)?;
+
         // Capture atomic backup before mutating `world` or `driver` so partial decode failures
         // restore live state cleanly or explicitly surface `RollbackRescueFailed`!
         let mut backup_world = World3dSnapshot::default();
         self.world.capture_snapshot(&mut backup_world);
         let mut backup_extra = None;
         self.driver.capture_extra(&mut backup_extra);
-
-        let mut registry = CustomConstraintRegistry3d::new();
-        self.driver.register_custom_constraints(&mut registry)?;
 
         let decode_res: Result<(), BaryxError> = (|| {
             self.world.decode_binary_state_with_registry_and_limits(

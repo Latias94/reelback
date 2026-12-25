@@ -352,9 +352,12 @@ impl RoomRelayServer {
             .map_or(1, |prev| sim_tick.get().saturating_sub(prev.get()));
         self.authority
             .decay_pulls_without_emit(elapsed_sim_ticks.saturating_sub(1));
+        // Decouple outbound late-join snapshot pacing from the caller's inbound `PollBudget` so
+        // control-only polls (`max_bytes: 0`) never stall snapshots or leak outbound sizes into
+        // `PollOutcome::blocked_event_min_bytes`.
         let mut snapshot_budget = PollBudgetTracker::new(PollBudget {
-            max_events: budget.max_events.min(SNAPSHOT_MESSAGES),
-            max_bytes: budget.max_bytes.min(SNAPSHOT_BYTES),
+            max_events: SNAPSHOT_MESSAGES,
+            max_bytes: SNAPSHOT_BYTES,
         });
         self.flush_pending_controls(driver, &mut snapshot_budget);
         self.drain_failures(driver, now, sim_tick);
@@ -407,12 +410,31 @@ impl RoomRelayServer {
 
         for ev in events.drain(..) {
             match ev {
-                TransportEvent::Connected { session, .. } => {
+                TransportEvent::Connected {
+                    session, peer_id, ..
+                } => {
                     if !self.session_to_peer.contains_key(&session) {
-                        let peer = if self.session_to_peer.is_empty() {
-                            Some(self.authority.session_owner())
-                        } else {
-                            self.alloc_peer_id()
+                        // Preserve AuthHook-authenticated PeerId when supplied; reject reserved
+                        // `PeerId::SERVER` (0) and fail closed on duplicate live identities.
+                        let peer = match peer_id {
+                            Some(auth_peer) => {
+                                if auth_peer == PeerId::SERVER {
+                                    driver.disconnect(session, DisconnectReason::AuthRejected(403));
+                                    continue;
+                                }
+                                if self.peer_to_session.contains_key(&auth_peer) {
+                                    driver.disconnect(session, DisconnectReason::AuthRejected(409));
+                                    continue;
+                                }
+                                Some(auth_peer)
+                            }
+                            None => {
+                                if self.session_to_peer.is_empty() {
+                                    Some(self.authority.session_owner())
+                                } else {
+                                    self.alloc_peer_id()
+                                }
+                            }
                         };
                         if peer.is_none_or(|id| self.bind_session_peer(session, id).is_err()) {
                             driver.disconnect(session, DisconnectReason::TransportFault(8));
@@ -446,10 +468,6 @@ impl RoomRelayServer {
         }
         self.event_scratch = events;
         self.sync_peer_snapshots(driver, &mut snapshot_budget);
-        outcome.merge(PollOutcome {
-            blocked_event_min_bytes: snapshot_budget.blocked_event_min_bytes(),
-            ..Default::default()
-        });
         self.drain_failures(driver, now, sim_tick);
 
         if elapsed_sim_ticks > 0 {

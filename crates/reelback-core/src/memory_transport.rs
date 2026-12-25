@@ -534,6 +534,7 @@ impl TransportDriver for InMemoryServerDriver {
         let mut has_pending_work = false;
         let start = hub.poll_cursor % count;
         let mut next_cursor = (start + 1) % count;
+        let mut first_byte_blocked: Option<usize> = None;
 
         // Round-robin fair polling across sessions: each session pops 1 event per round;
         // if a session's front event exceeds remaining byte budget, skip it cleanly and continue
@@ -562,8 +563,14 @@ impl TransportDriver for InMemoryServerDriver {
                         made_progress = false;
                         break;
                     }
-                    PollBudgetDecision::BytesExhausted
-                    | PollBudgetDecision::OversizedForBudget { .. } => {
+                    PollBudgetDecision::BytesExhausted => {
+                        has_pending_work = true;
+                        if first_byte_blocked.is_none() {
+                            first_byte_blocked = Some(idx);
+                        }
+                        continue;
+                    }
+                    PollBudgetDecision::OversizedForBudget { .. } => {
                         has_pending_work = true;
                         continue;
                     }
@@ -628,7 +635,7 @@ impl TransportDriver for InMemoryServerDriver {
                 .values()
                 .any(|s| !s.to_server_events.is_empty());
         }
-        hub.poll_cursor = next_cursor;
+        hub.poll_cursor = first_byte_blocked.unwrap_or(next_cursor);
         hub.poll_ids_scratch = session_ids;
         hub.reap_closed();
 

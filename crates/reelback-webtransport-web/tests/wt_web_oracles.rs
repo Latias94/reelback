@@ -467,7 +467,11 @@ fn node_worker_matches_native_and_web_vectors() {
     match cmd.status() {
         Ok(status) => assert!(status.success(), "Worker runtime failed: {status}"),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            eprintln!("Node unavailable, skipping worker runtime")
+            assert!(
+                std::env::var_os("CI").is_none(),
+                "Node.js is required in CI to execute worker_runtime.mjs"
+            );
+            eprintln!("Node unavailable, skipping worker runtime");
         }
         Err(e) => panic!("Node startup failed: {e}"),
     }
@@ -622,4 +626,52 @@ fn mtu_jitter_cannot_spend_the_last_reliable_credit() {
     assert!(
         matches!(events.as_slice(),[TransportEvent::Connected{..},TransportEvent::Message(m),TransportEvent::PayloadLimitsChanged{limits,..}] if m.payload==[42] && limits.max_unreliable_payload==700)
     );
+}
+
+#[test]
+fn phase4_config_protocol_and_closed_push_worker_event_guards() {
+    // `max_pending_events == 1` must be rejected (Connected + 1 credit requires >= 2 slots).
+    let bad_cfg = WebTransportWebConfig {
+        max_pending_events: 1,
+        ..Default::default()
+    };
+    assert!(bad_cfg.validate().is_err());
+
+    // Symmetric protocol validation with `wt-native`.
+    assert!(encode_handshake_ok(2, 0).is_err());
+    assert!(encode_handshake_ok(2, 1).is_ok());
+    // Invalid UTF-8 in rejection reason must be rejected strictly (no lossy fallback).
+    assert!(decode_handshake_response(3, &[0x01, 0x93, 0xFF, 0xFE]).is_err());
+
+    // `push_worker_event` returns `true` while open and `false` once closed so Wasm32 skips ACKs.
+    let mut core = WebTransportWebCore::connect(
+        "https://example.test".into(),
+        vec![],
+        WebTransportWebConfig::default(),
+    )
+    .unwrap();
+    let sid = core.session_id();
+    assert!(core.push_worker_event(
+        WorkerEvent::Connected {
+            bulk_streams: 2,
+            max_reliable_message: 1024,
+            max_unreliable_payload: 1000,
+            preferred_bulk_chunk: 256,
+        },
+        Timestamp::ZERO,
+    ));
+    core.disconnect(sid, DisconnectReason::LocalClose(0));
+    assert!(!core.push_worker_event(
+        WorkerEvent::Message {
+            lane: Lane::UnreliableFast,
+            payload: vec![1, 2, 3],
+        },
+        Timestamp::ZERO,
+    ));
+    assert!(!core.push_worker_event(
+        WorkerEvent::PayloadLimitsChanged {
+            max_unreliable_payload: 900,
+        },
+        Timestamp::ZERO,
+    ));
 }

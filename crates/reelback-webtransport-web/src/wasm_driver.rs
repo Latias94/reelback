@@ -106,8 +106,9 @@ impl WebTransportWebDriver {
                     _ => None,
                 };
                 let mut state = core_rx.borrow_mut();
-                state.push_worker_event(parsed, Timestamp::ZERO);
-                if let Some(ack) = ack
+                let handled = state.push_worker_event(parsed, Timestamp::ZERO);
+                if handled
+                    && let Some(ack) = ack
                     && worker_rx.post_message(&JsValue::from_str(ack)).is_err()
                 {
                     state.ipc_failed();

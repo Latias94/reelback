@@ -2,8 +2,9 @@
 use super::*;
 use crate::protocol::{
     DATAGRAM_TAG_PING, DATAGRAM_TAG_PONG, DecodedDatagram, FRAME_TAG_DATA, decode_datagram,
-    encode_datagram_data, encode_keepalive_datagram, encode_stream_frame, read_stream_frame,
+    encode_datagram_data, encode_keepalive_datagram, encode_stream_frame,
 };
+use wtransport::error::{ConnectionError, StreamReadError, StreamReadExactError};
 
 /// Ensures the underlying QUIC `Connection` is always closed even when the session task is aborted
 /// or cancelled by `Drop`.
@@ -206,6 +207,7 @@ pub(super) async fn run_active_session(
         );
         sub_tasks.spawn_on(
             read_reliable(
+                Arc::clone(&conn),
                 recv,
                 event_tx.clone(),
                 session_id,
@@ -270,7 +272,7 @@ pub(super) async fn run_active_session(
                 conn_guard.close_now(0, b"driver shutdown");
                 DisconnectReason::LocalClose(0)
             }
-            _ = conn.closed() => DisconnectReason::RemoteClose(0),
+            err = conn.closed() => map_connection_error(err),
             done = sub_tasks.join_next() => match done {
                 Some(Ok(reason)) => reason,
                 _ => DisconnectReason::TransportFault(16),
@@ -343,7 +345,23 @@ pub(super) async fn write_reliable(
     DisconnectReason::LocalClose(0)
 }
 
+fn map_connection_error(err: ConnectionError) -> DisconnectReason {
+    match err {
+        ConnectionError::ApplicationClosed(close) => {
+            let code = u16::try_from(close.code().into_inner()).unwrap_or(u16::MAX);
+            DisconnectReason::RemoteClose(code)
+        }
+        ConnectionError::ConnectionClosed(_) => DisconnectReason::RemoteClose(0),
+        ConnectionError::LocallyClosed => DisconnectReason::LocalClose(0),
+        ConnectionError::TimedOut => DisconnectReason::TimedOut,
+        ConnectionError::LocalH3Error(_)
+        | ConnectionError::QuicProto(_)
+        | ConnectionError::CidsExhausted => DisconnectReason::TransportFault(18),
+    }
+}
+
 async fn read_reliable(
+    conn: Arc<Connection>,
     mut stream: RecvStream,
     tx: EventSender,
     session: SessionId,
@@ -351,10 +369,43 @@ async fn read_reliable(
     max_payload: usize,
 ) -> DisconnectReason {
     loop {
-        let Ok((FRAME_TAG_DATA, payload)) = read_stream_frame(&mut stream, max_payload).await
-        else {
+        let mut len_buf = [0u8; 4];
+        match stream.read_exact(&mut len_buf).await {
+            Ok(()) => {}
+            Err(StreamReadExactError::FinishedEarly(0)) => {
+                return DisconnectReason::RemoteClose(0);
+            }
+            Err(StreamReadExactError::Read(StreamReadError::NotConnected)) => {
+                return map_connection_error(conn.closed().await);
+            }
+            Err(_) => return DisconnectReason::TransportFault(11),
+        }
+        let total_body = u32::from_be_bytes(len_buf) as usize;
+        if total_body == 0 || total_body > max_payload.saturating_add(1) {
             return DisconnectReason::TransportFault(11);
-        };
+        }
+        let mut tag_buf = [0u8; 1];
+        match stream.read_exact(&mut tag_buf).await {
+            Ok(()) => {}
+            Err(StreamReadExactError::Read(StreamReadError::NotConnected)) => {
+                return map_connection_error(conn.closed().await);
+            }
+            Err(_) => return DisconnectReason::TransportFault(11),
+        }
+        if tag_buf[0] != FRAME_TAG_DATA {
+            return DisconnectReason::TransportFault(11);
+        }
+        let payload_len = total_body - 1;
+        let mut payload = vec![0u8; payload_len];
+        if payload_len > 0 {
+            match stream.read_exact(&mut payload).await {
+                Ok(()) => {}
+                Err(StreamReadExactError::Read(StreamReadError::NotConnected)) => {
+                    return map_connection_error(conn.closed().await);
+                }
+                Err(_) => return DisconnectReason::TransportFault(11),
+            }
+        }
         let msg = InboundMessage {
             session,
             lane,

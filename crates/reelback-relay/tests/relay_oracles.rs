@@ -860,7 +860,7 @@ mod scripted {
         );
     }
     #[test]
-    fn blocked_snapshot_retry_shares_the_next_page_budget() {
+    fn blocked_snapshot_retry_decouples_outbound_budget_from_inbound_poll_budget() {
         let (mut relay, mut d) = room();
         d.register(1);
         d.poll_relay(&mut relay, 1);
@@ -868,34 +868,32 @@ mod scripted {
         d.blocked = Some(sid(5));
         assert!(d.poll_relay(&mut relay, 2).has_pending_work);
         d.blocked = None;
-        let mut poll = |tick, max_bytes| {
-            d.sent.clear();
-            let outcome = relay.tick(
-                &mut d,
-                Timestamp::from_micros(tick),
-                BeforeFrame(tick),
-                PollBudget {
-                    max_events: 1,
-                    max_bytes,
-                },
-            );
-            assert!(d.sent.len() <= 1);
-            (
-                outcome,
-                d.sent
-                    .first()
-                    .map(|(_, b)| decode_relay_message(b).unwrap()),
-            )
-        };
-        let (blocked, frame) = poll(3, 1);
-        assert!(blocked.blocked_event_min_bytes.is_some() && frame.is_none());
+        // Even with caller inbound `max_bytes: 0`, outbound snapshot pacing still drains cleanly
+        // and never pollutes `PollOutcome::blocked_event_min_bytes` with outbound frame sizes.
+        d.sent.clear();
+        let outcome = relay.tick(
+            &mut d,
+            Timestamp::from_micros(3),
+            BeforeFrame(3),
+            PollBudget {
+                max_events: 1,
+                max_bytes: 0,
+            },
+        );
+        assert_eq!(outcome.blocked_event_min_bytes, None);
+        assert!(!outcome.has_pending_work);
+        let frames: Vec<_> = d
+            .sent
+            .iter()
+            .filter(|(s, _)| *s == sid(5))
+            .map(|(_, b)| decode_relay_message(b).unwrap())
+            .collect();
         assert!(matches!(
-            poll(4, 512).1,
-            Some(RelayWireMessage::TopologySync { .. })
-        ));
-        assert!(matches!(
-            poll(5, 512).1,
-            Some(RelayWireMessage::AuthorityGrant { .. })
+            frames.as_slice(),
+            [
+                RelayWireMessage::TopologySync { .. },
+                RelayWireMessage::AuthorityGrant { .. }
+            ]
         ));
     }
     #[test]
@@ -909,6 +907,7 @@ mod scripted {
         }
         relay.bind_session_peer(sid(5), PeerId(5)).unwrap();
         let mut grants = Vec::new();
+        let mut pages = 0usize;
         for t in 301..365 {
             d.sent.clear();
             let result = relay.tick(
@@ -920,7 +919,11 @@ mod scripted {
                     max_bytes: 512,
                 },
             );
-            assert!(d.sent.len() <= 9 && d.sent.iter().map(|(_, b)| b.len()).sum::<usize>() <= 512);
+            pages += 1;
+            assert!(
+                d.sent.len() <= 64
+                    && d.sent.iter().map(|(_, b)| b.len()).sum::<usize>() <= 16 * 1024
+            );
             for (_, bytes) in &d.sent {
                 if let RelayWireMessage::AuthorityGrant { binding } =
                     decode_relay_message(bytes).unwrap()
@@ -932,7 +935,56 @@ mod scripted {
                 break;
             }
         }
+        assert!(
+            pages >= 5,
+            "300 entities must paginate across multiple ticks"
+        );
         assert_eq!(grants, (1..=300).map(key).collect::<Vec<_>>());
+    }
+    #[test]
+    fn connected_event_preserves_authenticated_peer_id_and_rejects_server_or_duplicate() {
+        use reelback_core::{BulkCapability, ReliabilityOwner, UnreliableCapability};
+        let caps = TransportCapabilities {
+            unreliable: UnreliableCapability::Datagram,
+            bulk: BulkCapability::ReliableUnordered,
+            reliability_owner: [
+                ReliabilityOwner::None,
+                ReliabilityOwner::Native,
+                ReliabilityOwner::Native,
+            ],
+            max_reliable_message: 64 * 1024,
+            encrypted: true,
+            native_telemetry: false,
+        };
+        let mut relay = RoomRelayServer::new(RelayConfig::default(), PeerId(1)).unwrap();
+        let mut d = Driver::default();
+        // 1. Authenticated PeerId(42) is preserved and promoted to live session_owner.
+        d.events.push(TransportEvent::Connected {
+            session: sid(10),
+            peer_id: Some(PeerId(42)),
+            capabilities: caps,
+            limits: PayloadLimits::default(),
+        });
+        // 2. Reserved PeerId::SERVER (0) is rejected fail-closed.
+        d.events.push(TransportEvent::Connected {
+            session: sid(11),
+            peer_id: Some(PeerId::SERVER),
+            capabilities: caps,
+            limits: PayloadLimits::default(),
+        });
+        // 3. Duplicate live PeerId(42) is rejected fail-closed.
+        d.events.push(TransportEvent::Connected {
+            session: sid(12),
+            peer_id: Some(PeerId(42)),
+            capabilities: caps,
+            limits: PayloadLimits::default(),
+        });
+        d.poll_relay(&mut relay, 1);
+        assert_eq!(relay.peer_for_session(sid(10)), Some(PeerId(42)));
+        assert_eq!(relay.authority().session_owner(), PeerId(42));
+        assert_eq!(relay.peer_for_session(sid(11)), None);
+        assert_eq!(relay.peer_for_session(sid(12)), None);
+        assert_eq!(d.closed, [sid(11), sid(12)]);
     }
     #[test]
     fn barrier_hides_overdue_lease_until_final_ack() {

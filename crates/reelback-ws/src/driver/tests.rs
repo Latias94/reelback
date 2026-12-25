@@ -336,12 +336,12 @@ async fn slow_auth_and_queued_wait_share_deadline_without_stalling_runtime() -> 
         run_until_deadline_or_shutdown(
             deadline,
             &mut shutdown,
-            auth.authenticate(vec![], deadline)
+            auth.authenticate(vec![], deadline.into_std())
         ),
         run_until_deadline_or_shutdown(
             deadline,
             &mut shutdown2,
-            auth.authenticate(vec![], deadline)
+            auth.authenticate(vec![], deadline.into_std())
         ),
         other
     );
@@ -350,8 +350,12 @@ async fn slow_auth_and_queued_wait_share_deadline_without_stalling_runtime() -> 
     drop(release);
     let later = Deadline::now() + Duration::from_secs(1);
     assert_eq!(
-        run_until_deadline_or_shutdown(later, &mut shutdown, auth.authenticate(vec![], later))
-            .await,
+        run_until_deadline_or_shutdown(
+            later,
+            &mut shutdown,
+            auth.authenticate(vec![], later.into_std())
+        )
+        .await,
         Ok(Ok(PeerId(23)))
     );
     Ok(())
@@ -369,10 +373,16 @@ async fn panic_faults_only_the_owning_auth_worker() -> std::io::Result<()> {
     let auth = AuthExecutor::start(FaultyHook, 1)?;
     let deadline = Deadline::now() + Duration::from_secs(1);
     for _ in 0..2 {
-        assert_eq!(auth.authenticate(vec![], deadline).await, Err(500));
+        assert_eq!(
+            auth.authenticate(vec![], deadline.into_std()).await,
+            Err(500)
+        );
     }
     let fresh = AuthExecutor::start(reelback_core::SequentialAuthHook::default(), 1)?;
-    assert_eq!(fresh.authenticate(vec![], deadline).await, Ok(PeerId(1)));
+    assert_eq!(
+        fresh.authenticate(vec![], deadline.into_std()).await,
+        Ok(PeerId(1))
+    );
     Ok(())
 }
 
@@ -517,5 +527,34 @@ async fn panicking_hook_rejects_current_and_future_ws_handshakes()
     }
     core.drain_channel_bounded(Timestamp::ZERO);
     assert!(core.sessions.is_empty() && core.pending_events.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn replaceable_snapshot_sheds_when_outbound_byte_budget_is_full()
+-> Result<(), RejectedMessage> {
+    let (mut core, tx) = harness();
+    let id = SessionId::new(1, 1);
+    let (event, _lanes) = ready(&tx, id);
+    assert!(tx.send(event).await.is_ok());
+    core.drain_channel_bounded(Timestamp::ZERO);
+    // Saturate `max_outbound_bytes_per_session` (32B) via one reliable frame while keeping
+    // `backpressure_bytes` (128B) and `lane0_tx` queue slots (8) open.
+    core.try_send(id, OutboundMessage::reliable_ordered(vec![1; 32]))?;
+
+    // Replaceable snapshot must shed cleanly (`Ok(())` + `application_drops == 1`) instead of `WouldBlock`.
+    assert!(
+        core.try_send(id, OutboundMessage::fast_snapshot(vec![3; 16], None))
+            .is_ok()
+    );
+    assert_eq!(core.telemetry(id).map(|t| t.application_drops), Some(1));
+    // Non-replaceable input MUST still return ownership-preserving `WouldBlock`.
+    assert!(matches!(
+        core.try_send(id, OutboundMessage::fast_input(vec![4; 16], None)),
+        Err(RejectedMessage {
+            error: SendError::WouldBlock,
+            message,
+        }) if message.payload == vec![4; 16]
+    ));
     Ok(())
 }

@@ -438,7 +438,17 @@ fn bounded_handshake_budget_siblings_mtu_deadlines_and_drop() {
         let mut cli = GnsTransportDriver::new_client(cb.clone(), cfg, vec![7]).unwrap();
         let (handle, _) = net.connect(&backend, &cb, GnsQuickStatus::default());
         cli.poll(now, &mut events, zero);
-        srv.poll(now, &mut events, zero);
+        let blocked = srv.poll(now, &mut events, zero);
+        assert!(events.is_empty());
+        assert_eq!(blocked.blocked_event_min_bytes, Some(1));
+        srv.poll(
+            now,
+            &mut events,
+            PollBudget {
+                max_bytes: 1,
+                ..zero
+            },
+        );
         assert!(
             matches!(events.as_slice(),[TransportEvent::Connecting{..},TransportEvent::Connected{peer_id:Some(PeerId(n)),..}] if *n==id)
         );

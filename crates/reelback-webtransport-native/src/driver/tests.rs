@@ -337,12 +337,12 @@ async fn slow_auth_and_queued_wait_share_deadline_without_stalling_runtime() -> 
         run_until_deadline_or_shutdown(
             deadline,
             &mut shutdown,
-            auth.authenticate(vec![], deadline)
+            auth.authenticate(vec![], deadline.into_std())
         ),
         run_until_deadline_or_shutdown(
             deadline,
             &mut shutdown2,
-            auth.authenticate(vec![], deadline)
+            auth.authenticate(vec![], deadline.into_std())
         ),
         other
     );
@@ -351,8 +351,12 @@ async fn slow_auth_and_queued_wait_share_deadline_without_stalling_runtime() -> 
     drop(release);
     let later = Deadline::now() + Duration::from_secs(1);
     assert_eq!(
-        run_until_deadline_or_shutdown(later, &mut shutdown, auth.authenticate(vec![], later))
-            .await,
+        run_until_deadline_or_shutdown(
+            later,
+            &mut shutdown,
+            auth.authenticate(vec![], later.into_std())
+        )
+        .await,
         Ok(Ok(PeerId(23)))
     );
     Ok(())
@@ -370,10 +374,16 @@ async fn panic_faults_only_the_owning_auth_worker() -> std::io::Result<()> {
     let auth = AuthExecutor::start(FaultyHook, 1)?;
     let deadline = Deadline::now() + Duration::from_secs(1);
     for _ in 0..2 {
-        assert_eq!(auth.authenticate(vec![], deadline).await, Err(500));
+        assert_eq!(
+            auth.authenticate(vec![], deadline.into_std()).await,
+            Err(500)
+        );
     }
     let fresh = AuthExecutor::start(reelback_core::SequentialAuthHook::default(), 1)?;
-    assert_eq!(fresh.authenticate(vec![], deadline).await, Ok(PeerId(1)));
+    assert_eq!(
+        fresh.authenticate(vec![], deadline.into_std()).await,
+        Ok(PeerId(1))
+    );
     Ok(())
 }
 
@@ -450,4 +460,44 @@ async fn reliable_writer_fails_closed_on_encoding_error_or_stalled_partial_frame
         assert_eq!(stats.total_queued_bytes.load(Ordering::Relaxed), 0);
     }
     Ok(())
+}
+
+#[tokio::test]
+async fn limits_changed_coalesces_in_place_without_exhausting_control_permits() {
+    let (mut core, tx) = harness();
+    let id = SessionId::new(1, 1);
+    assert!(tx.send(ready(&tx, id).0).await.is_ok());
+    core.drain_channel_bounded(Timestamp::ZERO);
+
+    // Send far more MTU updates than `control` semaphore capacity (`inbound_event_capacity = 4`),
+    // draining between updates while leaving `pending_events` unpolled by caller.
+    for rev in 2..=40u32 {
+        let limits = PayloadLimits {
+            max_unreliable_payload: 500 + rev as usize,
+            max_reliable_message: 32,
+            preferred_bulk_chunk: 16,
+            revision: rev,
+        };
+        assert!(
+            tx.send(InternalEvent::LimitsChanged {
+                session: id,
+                limits,
+            })
+            .await
+            .is_ok()
+        );
+        core.drain_channel_bounded(Timestamp::ZERO);
+    }
+    let mut events = Vec::new();
+    core.poll(Timestamp::ZERO, &mut events, budget(64));
+    let limit_events: Vec<_> = events
+        .iter()
+        .filter_map(|e| match e {
+            TransportEvent::PayloadLimitsChanged { limits, .. } => Some(*limits),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(limit_events.len(), 1);
+    assert_eq!(limit_events[0].revision, 40);
+    assert_eq!(limit_events[0].max_unreliable_payload, 540);
 }

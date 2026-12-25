@@ -21,11 +21,17 @@ env:
 jobs:
   msrv:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: "1.95.0"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "ci-msrv"
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-on-failure: true
       - run: cargo +1.95.0 check --locked --workspace --all-features --lib
 
   # Deduplicated OS-independent gates run ONCE on fast/cheap Linux runners.

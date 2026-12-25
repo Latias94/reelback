@@ -2,7 +2,7 @@
 //! and deterministic in-memory [`MockGnsBackend`] (ADR-0003).
 
 use alloc::boxed::Box;
-use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
+use alloc::collections::{BTreeMap, VecDeque};
 use alloc::rc::Rc;
 use alloc::vec::Vec;
 use core::cell::RefCell;
@@ -10,10 +10,10 @@ use core::fmt;
 
 use reelback_core::{
     AuthHook, BulkCapability, DisconnectReason, InboundMessage, Lane, LaneTelemetry,
-    OutboundMessage, PayloadLimits, PeerId, PollBudget, PollBudgetDecision, PollBudgetTracker,
-    PollOutcome, RejectedMessage, ReliabilityOwner, SendError, SessionId, SessionIdAllocator,
-    Timestamp, TransportCapabilities, TransportDriver, TransportEvent, TransportTelemetry,
-    UnreliableCapability,
+    OutboundMessage, PayloadLimits, PeerId, PollBudget, PollOutcome, RejectedMessage,
+    ReliabilityOwner, SendError, SessionId, SessionIdAllocator, Timestamp, TransportCapabilities,
+    TransportDriver, TransportEvent, TransportTelemetry, UnreliableCapability,
+    drain_session_fenced_events,
 };
 
 use crate::protocol::{
@@ -1042,7 +1042,14 @@ impl<B: GnsSocketBackend> TransportDriver for GnsTransportDriver<B> {
             }
         }
 
-        let blocked_event_min_bytes = drain_events(&mut self.pending_events, events, budget);
+        let drain_out = drain_session_fenced_events(
+            &mut self.pending_events,
+            budget,
+            TransportEvent::session_id,
+            TransportEvent::budget_bytes,
+            |ev| events.push(ev),
+        );
+        let blocked_event_min_bytes = drain_out.blocked_event_min_bytes;
 
         let mut next_wakeup: Option<Timestamp> = None;
         for sess in self.sessions.values() {
@@ -1476,48 +1483,4 @@ impl GnsSocketBackend for MockGnsBackend {
             });
         }
     }
-}
-
-fn event_session(event: &TransportEvent) -> SessionId {
-    match event {
-        TransportEvent::Message(m) => m.session,
-        TransportEvent::Connecting { session, .. }
-        | TransportEvent::Connected { session, .. }
-        | TransportEvent::Disconnected { session, .. }
-        | TransportEvent::PayloadLimitsChanged { session, .. } => *session,
-    }
-}
-
-// Scan once and preserve FIFO within each session, even when a sibling is blocked.
-fn drain_events(
-    queue: &mut VecDeque<TransportEvent>,
-    events: &mut Vec<TransportEvent>,
-    budget: PollBudget,
-) -> Option<usize> {
-    let mut tracker = PollBudgetTracker::new(budget);
-    let mut blocked = BTreeSet::new();
-    let mut deferred = 0;
-    for _ in 0..queue.len() {
-        if tracker.events_exhausted() {
-            // Restore the skipped prefix ahead of the still-unexamined suffix.
-            queue.rotate_right(deferred);
-            break;
-        }
-        let Some(event) = queue.pop_front() else {
-            break;
-        };
-        let sid = event_session(&event);
-        let bytes = match &event {
-            TransportEvent::Message(m) => m.payload.len(),
-            _ => 0,
-        };
-        if !blocked.contains(&sid) && tracker.try_consume(bytes) == PollBudgetDecision::Accept {
-            events.push(event);
-        } else {
-            blocked.insert(sid);
-            queue.push_back(event);
-            deferred += 1;
-        }
-    }
-    tracker.blocked_event_min_bytes()
 }

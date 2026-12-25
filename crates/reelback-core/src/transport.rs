@@ -2,7 +2,7 @@
 //! and lazy bounded fragment reassembly (ADR-0003).
 
 use alloc::boxed::Box;
-use alloc::collections::{BTreeMap, VecDeque};
+use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::vec::Vec;
 use core::fmt;
 
@@ -733,6 +733,85 @@ impl SessionIdAllocator {
     }
 }
 
+impl TransportEvent {
+    /// Returns the [`SessionId`] associated with this event.
+    #[inline]
+    #[must_use]
+    pub const fn session_id(&self) -> SessionId {
+        match self {
+            Self::Connecting { session, .. }
+            | Self::Connected { session, .. }
+            | Self::PayloadLimitsChanged { session, .. }
+            | Self::Disconnected { session, .. } => *session,
+            Self::Message(msg) => msg.session,
+        }
+    }
+
+    /// Canonical [`PollBudget::max_bytes`] cost for this event (`payload.len()` for messages,
+    /// `auth_payload.len()` for `Connecting`, and `0` for fixed-size control events).
+    #[inline]
+    #[must_use]
+    pub fn budget_bytes(&self) -> usize {
+        match self {
+            Self::Connecting { auth_payload, .. } => auth_payload.len(),
+            Self::Message(msg) => msg.payload.len(),
+            Self::Connected { .. }
+            | Self::PayloadLimitsChanged { .. }
+            | Self::Disconnected { .. } => 0,
+        }
+    }
+}
+
+/// Drains queued events under a strict [`PollBudget`] while preserving per-session FIFO order.
+///
+/// Once any event for a session is deferred (`BytesExhausted` or `OversizedForBudget`), all
+/// subsequent queued events for that same session are fenced and left in place while smaller
+/// events belonging to sibling sessions continue to drain fairly without head-of-line starvation.
+pub fn drain_session_fenced_events<Q>(
+    queue: &mut VecDeque<Q>,
+    budget: PollBudget,
+    mut session_of: impl FnMut(&Q) -> SessionId,
+    mut bytes_of: impl FnMut(&Q) -> usize,
+    mut on_emit: impl FnMut(Q),
+) -> PollOutcome {
+    let mut tracker = PollBudgetTracker::new(budget);
+    let mut blocked_sessions: BTreeSet<SessionId> = BTreeSet::new();
+    let count = queue.len();
+    let mut stop_remaining = false;
+
+    for _ in 0..count {
+        let Some(item) = queue.pop_front() else {
+            break;
+        };
+        if stop_remaining {
+            queue.push_back(item);
+            continue;
+        }
+        let sid = session_of(&item);
+        if blocked_sessions.contains(&sid) {
+            queue.push_back(item);
+            continue;
+        }
+        match tracker.try_consume(bytes_of(&item)) {
+            PollBudgetDecision::Accept => on_emit(item),
+            PollBudgetDecision::EventsExhausted => {
+                queue.push_back(item);
+                stop_remaining = true;
+            }
+            PollBudgetDecision::BytesExhausted | PollBudgetDecision::OversizedForBudget { .. } => {
+                blocked_sessions.insert(sid);
+                queue.push_back(item);
+            }
+        }
+    }
+
+    PollOutcome {
+        next_wakeup: None,
+        has_pending_work: !queue.is_empty(),
+        blocked_event_min_bytes: tracker.blocked_event_min_bytes(),
+    }
+}
+
 /// Event emitted by a [`TransportDriver`] during `poll()`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TransportEvent {
@@ -915,7 +994,12 @@ impl TransportMux {
             let Some(driver) = self.drivers.get_mut(driver_idx) else {
                 continue;
             };
-            let outcome = driver.poll(now, &mut scratch, remaining);
+            let mut outcome = driver.poll(now, &mut scratch, remaining);
+            // Only report `blocked_event_min_bytes` when the blocked event strictly exceeds the
+            // caller's full `budget.max_bytes` (not merely the shrunken per-driver remainder).
+            outcome.blocked_event_min_bytes = outcome
+                .blocked_event_min_bytes
+                .filter(|&b| b > budget.max_bytes);
             combined.merge(outcome);
 
             for ev in scratch.drain(..) {

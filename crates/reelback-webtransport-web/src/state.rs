@@ -79,9 +79,14 @@ impl WebTransportWebConfig {
                 "max_reliable_message must be > 0",
             ));
         }
-        if self.max_outbound_commands == 0 || self.max_pending_events == 0 {
+        if self.max_outbound_commands == 0 {
             return Err(WebTransportWebError::InvalidConfig(
-                "queue capacities must be > 0",
+                "max_outbound_commands must be > 0",
+            ));
+        }
+        if self.max_pending_events < 2 {
+            return Err(WebTransportWebError::InvalidConfig(
+                "max_pending_events must be >= 2",
             ));
         }
         Ok(())
@@ -539,14 +544,18 @@ impl WebTransportWebCore {
     }
 
     /// Feeds an inbound [`WorkerEvent`] from the Dedicated Web Worker into the Sans-IO state machine.
-    pub fn push_worker_event(&mut self, event: WorkerEvent, now: Timestamp) {
+    ///
+    /// Returns `true` if the session was still open and processed the event, or `false` if the
+    /// session was already closed (in which case callers must NOT post acks back to a terminated
+    /// worker).
+    pub fn push_worker_event(&mut self, event: WorkerEvent, now: Timestamp) -> bool {
         if now > self.last_now {
             self.last_now = now;
         }
         // Once closed/cancelled, ignore ALL stale in-flight worker events so a terminated session
         // can NEVER resurrect or emit duplicate `Disconnected` events.
         if matches!(self.lifecycle, SessionLifecycle::Closed) {
-            return;
+            return false;
         }
         match event {
             WorkerEvent::Connected {
@@ -556,7 +565,7 @@ impl WebTransportWebCore {
                 preferred_bulk_chunk,
             } => {
                 if !matches!(self.lifecycle, SessionLifecycle::Connecting) {
-                    return;
+                    return true;
                 }
                 self.lifecycle = SessionLifecycle::Connected;
                 self.negotiated_bulk_streams = clamp_bulk_streams(bulk_streams);
@@ -579,7 +588,7 @@ impl WebTransportWebCore {
             }
             WorkerEvent::Message { lane, payload } => {
                 if !matches!(self.lifecycle, SessionLifecycle::Connected) {
-                    return;
+                    return true;
                 }
                 // Enforce strict `pending_events` bound: shed `UnreliableFast` when saturated; if
                 // a reliable frame arrives with zero `UnreliableFast` headroom, fail closed cleanly
@@ -587,7 +596,7 @@ impl WebTransportWebCore {
                 if self.pending_events.len() >= self.config.max_pending_events {
                     if lane == Lane::UnreliableFast {
                         self.application_drops = self.application_drops.saturating_add(1);
-                        return;
+                        return true;
                     }
                     if let Some(pos) = self.pending_events.iter().position(|ev| {
                         matches!(
@@ -607,7 +616,7 @@ impl WebTransportWebCore {
                         self.deferred_mtu = true;
                     } else {
                         self.fail_closed(DisconnectReason::TransportFault(22));
-                        return;
+                        return true;
                     }
                 }
                 self.rx_bytes = self.rx_bytes.saturating_add(payload.len() as u64);
@@ -637,11 +646,11 @@ impl WebTransportWebCore {
                         self.pending_events.back_mut()
                     {
                         *limits = self.limits;
-                        return;
+                        return true;
                     }
                     if self.pending_events.len() >= self.config.max_pending_events {
                         self.deferred_mtu = true;
-                        return;
+                        return true;
                     }
                     self.deferred_mtu = false;
                     self.pending_events
@@ -681,6 +690,7 @@ impl WebTransportWebCore {
                 });
             }
         }
+        true
     }
 
     fn fail_closed(&mut self, reason: DisconnectReason) {

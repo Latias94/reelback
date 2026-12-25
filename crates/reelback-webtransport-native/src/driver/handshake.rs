@@ -104,12 +104,15 @@ pub(super) async fn run_server_session(
     let Ok(auth_result) = run_until_deadline_or_shutdown(
         deadline,
         &mut shutdown_rx,
-        auth.authenticate(req.auth_payload, deadline),
+        auth.authenticate(req.auth_payload, deadline.into_std()),
     )
     .await
     else {
         return;
     };
+    // Release the auth-channel sender immediately so active sessions cannot keep the blocking
+    // auth worker thread alive after driver shutdown/drop.
+    drop(auth);
     let peer_id = match auth_result {
         Ok(id) => id,
         Err(code) => {

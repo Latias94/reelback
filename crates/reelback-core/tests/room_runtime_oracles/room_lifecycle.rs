@@ -1,4 +1,27 @@
 use super::*;
+use std::collections::VecDeque;
+
+use reelback_core::{
+    BulkCapability, InboundMessage, PollOutcome, RejectedMessage, ReliabilityOwner,
+    TransportCapabilities, TransportTelemetry, UnreliableCapability, WIRE_TAG_APP_MESSAGE,
+    WIRE_TAG_CLOCK_PING, WIRE_TAG_CLOCK_PONG, WIRE_TAG_SERVER_IN_GAME_ACK,
+    drain_session_fenced_events,
+};
+
+fn test_caps(unreliable: UnreliableCapability) -> TransportCapabilities {
+    TransportCapabilities {
+        unreliable,
+        bulk: BulkCapability::ReliableUnordered,
+        reliability_owner: [
+            ReliabilityOwner::None,
+            ReliabilityOwner::Native,
+            ReliabilityOwner::Native,
+        ],
+        max_reliable_message: 64 * 1024,
+        encrypted: true,
+        native_telemetry: false,
+    }
+}
 
 struct ReentrantCheckingAuth {
     expected: &'static [u8],
@@ -1683,4 +1706,609 @@ fn audit_p1_schema_mismatch_same_poll_freeze_and_stationary_resync_retry() {
         assert!(client.request_baseline_resync(entity(1000 + i, 0), comp_id));
     }
     assert!(!client.request_baseline_resync(entity(2000, 0), comp_id));
+}
+
+#[test]
+fn in_memory_server_driver_preserves_large_session_fairness_under_bytes_exhausted() {
+    let mut srv =
+        InMemoryServerDriver::new(InMemoryConfig::default(), SequentialAuthHook::default());
+    let conn = srv.connector();
+    let mut ca = conn.connect_local_client(Vec::new());
+    let mut cb = conn.connect_local_client(Vec::new());
+    let mut cc = conn.connect_local_client(Vec::new());
+
+    let mut evs = Vec::new();
+    let now = Timestamp::from_millis(1);
+    srv.poll(now, &mut evs, PollBudget::default());
+    let mut tmp = Vec::new();
+    ca.poll(now, &mut tmp, PollBudget::default());
+    cb.poll(now, &mut tmp, PollBudget::default());
+    cc.poll(now, &mut tmp, PollBudget::default());
+    let sa = ca.session_id();
+    let sb = cb.session_id();
+    let sc = cc.session_id();
+
+    let server_sessions: Vec<SessionId> = evs
+        .iter()
+        .filter_map(|e| match e {
+            TransportEvent::Connected { session, .. } => Some(*session),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(server_sessions.len(), 3);
+    let srv_b = server_sessions[1];
+
+    // Queue 10B on A, 60B on B, 10B on C; continuously refill A and C on every poll under
+    // `max_bytes = 64`. B MUST NOT starve!
+    ca.try_send(sa, OutboundMessage::reliable_ordered(vec![1; 10]))
+        .unwrap();
+    cb.try_send(sb, OutboundMessage::reliable_ordered(vec![2; 60]))
+        .unwrap();
+    cc.try_send(sc, OutboundMessage::reliable_ordered(vec![3; 10]))
+        .unwrap();
+
+    evs.clear();
+    let out1 = srv.poll(
+        now,
+        &mut evs,
+        PollBudget {
+            max_events: 16,
+            max_bytes: 64,
+        },
+    );
+    assert!(out1.has_pending_work);
+    assert_eq!(out1.blocked_event_min_bytes, None);
+    // Poll 1 drains A (10B) and C (10B), deferring B (60B) while saving B as the next cursor!
+    assert_eq!(evs.len(), 2);
+
+    // Refill A and C immediately before Poll 2!
+    ca.try_send(sa, OutboundMessage::reliable_ordered(vec![1; 10]))
+        .unwrap();
+    cc.try_send(sc, OutboundMessage::reliable_ordered(vec![3; 10]))
+        .unwrap();
+
+    evs.clear();
+    let _out2 = srv.poll(
+        now,
+        &mut evs,
+        PollBudget {
+            max_events: 16,
+            max_bytes: 64,
+        },
+    );
+    assert!(
+        evs.iter()
+            .any(|e| matches!(e, TransportEvent::Message(m) if m.session == srv_b && m.payload.len() == 60)),
+        "session B (60B) must drain on poll 2 instead of starving behind A/C"
+    );
+}
+
+#[test]
+fn transport_mux_filters_blocked_event_min_bytes_against_fresh_budget() {
+    let srv0 = InMemoryServerDriver::new(InMemoryConfig::default(), SequentialAuthHook::default());
+    let srv1 = InMemoryServerDriver::new(InMemoryConfig::default(), SequentialAuthHook::default());
+    let c0_conn = srv0.connector();
+    let c1_conn = srv1.connector();
+    let mut c0 = c0_conn.connect_local_client(Vec::new());
+    let mut c1 = c1_conn.connect_local_client(Vec::new());
+
+    let mut mux = TransportMux::new();
+    mux.add_driver(Box::new(srv0));
+    mux.add_driver(Box::new(srv1));
+    let mut evs = Vec::new();
+    let now = Timestamp::from_millis(1);
+    mux.poll(now, &mut evs, PollBudget::default());
+    c0.poll(now, &mut Vec::new(), PollBudget::default());
+    c1.poll(now, &mut Vec::new(), PollBudget::default());
+
+    // Driver 0 sends 40B, Driver 1 sends 50B. Under `max_bytes = 64`, 50B fits a fresh poll so
+    // `blocked_event_min_bytes` MUST be `None` (not `Some(50)`).
+    c0.try_send(
+        c0.session_id(),
+        OutboundMessage::reliable_ordered(vec![0xA; 40]),
+    )
+    .unwrap();
+    c1.try_send(
+        c1.session_id(),
+        OutboundMessage::reliable_ordered(vec![0xB; 50]),
+    )
+    .unwrap();
+
+    evs.clear();
+    let out1 = mux.poll(
+        now,
+        &mut evs,
+        PollBudget {
+            max_events: 16,
+            max_bytes: 64,
+        },
+    );
+    assert_eq!(evs.len(), 1);
+    assert!(out1.has_pending_work);
+    assert_eq!(out1.blocked_event_min_bytes, None);
+
+    // Drain the 50B message, then queue a truly oversized 100B message (> 64B) -> MUST report Some(100)!
+    evs.clear();
+    mux.poll(now, &mut evs, PollBudget::default());
+    assert_eq!(evs.len(), 1);
+    c1.try_send(
+        c1.session_id(),
+        OutboundMessage::reliable_ordered(vec![0xC; 100]),
+    )
+    .unwrap();
+    evs.clear();
+    let out2 = mux.poll(
+        now,
+        &mut evs,
+        PollBudget {
+            max_events: 16,
+            max_bytes: 64,
+        },
+    );
+    assert!(evs.is_empty());
+    assert_eq!(out2.blocked_event_min_bytes, Some(100));
+}
+
+struct ScriptedRoomDriver {
+    inbound: VecDeque<TransportEvent>,
+    staged_outbound: Vec<(SessionId, OutboundMessage)>,
+    flushed_outbound: Vec<(SessionId, OutboundMessage)>,
+    disconnected: Vec<(SessionId, DisconnectReason)>,
+    caps: TransportCapabilities,
+    limits: PayloadLimits,
+    fail_reliable_with: Option<SendError>,
+    fail_fast_with: Option<SendError>,
+}
+
+impl Default for ScriptedRoomDriver {
+    fn default() -> Self {
+        Self {
+            inbound: VecDeque::new(),
+            staged_outbound: Vec::new(),
+            flushed_outbound: Vec::new(),
+            disconnected: Vec::new(),
+            caps: test_caps(UnreliableCapability::Datagram),
+            limits: PayloadLimits::default(),
+            fail_reliable_with: None,
+            fail_fast_with: None,
+        }
+    }
+}
+
+impl TransportDriver for ScriptedRoomDriver {
+    fn poll(
+        &mut self,
+        _now: Timestamp,
+        events: &mut Vec<TransportEvent>,
+        budget: PollBudget,
+    ) -> PollOutcome {
+        drain_session_fenced_events(
+            &mut self.inbound,
+            budget,
+            TransportEvent::session_id,
+            TransportEvent::budget_bytes,
+            |ev| events.push(ev),
+        )
+    }
+
+    fn try_send(
+        &mut self,
+        session: SessionId,
+        message: OutboundMessage,
+    ) -> Result<(), RejectedMessage> {
+        if message.lane == Lane::ReliableOrdered
+            && let Some(err) = self.fail_reliable_with
+        {
+            return Err(RejectedMessage {
+                message,
+                error: err,
+            });
+        }
+        if message.lane == Lane::UnreliableFast
+            && let Some(err) = self.fail_fast_with
+        {
+            return Err(RejectedMessage {
+                message,
+                error: err,
+            });
+        }
+        self.staged_outbound.push((session, message));
+        Ok(())
+    }
+
+    fn capabilities(&self, _session: SessionId) -> Option<TransportCapabilities> {
+        Some(self.caps)
+    }
+
+    fn payload_limits(&self, _session: SessionId) -> Option<PayloadLimits> {
+        Some(self.limits)
+    }
+
+    fn telemetry(&self, _session: SessionId) -> Option<TransportTelemetry> {
+        None
+    }
+
+    fn flush(&mut self, _now: Timestamp) {
+        self.flushed_outbound.append(&mut self.staged_outbound);
+    }
+
+    fn disconnect(&mut self, session: SessionId, reason: DisconnectReason) {
+        self.disconnected.push((session, reason));
+    }
+}
+
+#[test]
+fn server_room_poll_flushes_ack_rejects_server_peer_id_and_fails_closed_on_fatal_ack() {
+    let (schemas, _) = make_schema_table();
+    let fp = schemas.fingerprint();
+
+    // 1. Flush-gated driver: `ServerRoom::poll` alone MUST flush `WIRE_TAG_SERVER_IN_GAME_ACK`
+    //    and `WIRE_TAG_CLOCK_PONG` without needing `broadcast_tick`, AND reject `PeerId::SERVER`.
+    let s1 = SessionId::new(1, 1);
+    let s_bad = SessionId::new(2, 1);
+    let mut in_game_msg = vec![WIRE_TAG_CLIENT_IN_GAME];
+    in_game_msg.extend_from_slice(&fp.0);
+    let mut ping_msg = vec![WIRE_TAG_CLOCK_PING];
+    ping_msg.extend_from_slice(&1234u64.to_le_bytes());
+
+    let shared_flushed = Rc::new(RefCell::new(Vec::<(SessionId, OutboundMessage)>::new()));
+    let shared_disc = Rc::new(RefCell::new(Vec::<(SessionId, DisconnectReason)>::new()));
+
+    struct SharedFlushDriver {
+        inner: ScriptedRoomDriver,
+        flushed: Rc<RefCell<Vec<(SessionId, OutboundMessage)>>>,
+        disc: Rc<RefCell<Vec<(SessionId, DisconnectReason)>>>,
+    }
+    impl TransportDriver for SharedFlushDriver {
+        fn poll(
+            &mut self,
+            now: Timestamp,
+            events: &mut Vec<TransportEvent>,
+            budget: PollBudget,
+        ) -> PollOutcome {
+            self.inner.poll(now, events, budget)
+        }
+        fn try_send(
+            &mut self,
+            session: SessionId,
+            message: OutboundMessage,
+        ) -> Result<(), RejectedMessage> {
+            self.inner.try_send(session, message)
+        }
+        fn capabilities(&self, session: SessionId) -> Option<TransportCapabilities> {
+            self.inner.capabilities(session)
+        }
+        fn payload_limits(&self, session: SessionId) -> Option<PayloadLimits> {
+            self.inner.payload_limits(session)
+        }
+        fn telemetry(&self, session: SessionId) -> Option<TransportTelemetry> {
+            self.inner.telemetry(session)
+        }
+        fn flush(&mut self, now: Timestamp) {
+            self.inner.flush(now);
+            self.flushed
+                .borrow_mut()
+                .append(&mut self.inner.flushed_outbound);
+        }
+        fn disconnect(&mut self, session: SessionId, reason: DisconnectReason) {
+            self.inner.disconnect(session, reason);
+            self.disc.borrow_mut().push((session, reason));
+        }
+    }
+
+    let mut drv = ScriptedRoomDriver::default();
+    drv.inbound.push_back(TransportEvent::Connected {
+        session: s_bad,
+        peer_id: Some(PeerId::SERVER),
+        capabilities: test_caps(UnreliableCapability::Datagram),
+        limits: PayloadLimits::default(),
+    });
+    drv.inbound.push_back(TransportEvent::Connected {
+        session: s1,
+        peer_id: Some(PeerId(7)),
+        capabilities: test_caps(UnreliableCapability::Datagram),
+        limits: PayloadLimits::default(),
+    });
+    drv.inbound
+        .push_back(TransportEvent::Message(InboundMessage {
+            session: s1,
+            lane: Lane::ReliableOrdered,
+            received_at: Timestamp::from_millis(10),
+            payload: in_game_msg.clone(),
+        }));
+    drv.inbound
+        .push_back(TransportEvent::Message(InboundMessage {
+            session: s1,
+            lane: Lane::UnreliableFast,
+            received_at: Timestamp::from_millis(10),
+            payload: ping_msg,
+        }));
+
+    let mut server = ServerRoom::new(schemas.clone(), ServerRoomConfig::default());
+    server.add_driver(Box::new(SharedFlushDriver {
+        inner: drv,
+        flushed: Rc::clone(&shared_flushed),
+        disc: Rc::clone(&shared_disc),
+    }));
+    let mut s_evs = Vec::new();
+    server.poll(
+        Timestamp::from_millis(10),
+        PollBudget::default(),
+        &mut s_evs,
+    );
+
+    // Reserved PeerId::SERVER rejected with AuthRejected(403).
+    assert_eq!(
+        shared_disc.borrow().as_slice(),
+        &[(s_bad, DisconnectReason::AuthRejected(403))]
+    );
+    // Peer 7 promoted to InGame AND both ACK + PONG were flushed directly by `ServerRoom::poll()`!
+    assert_eq!(server.in_game_peer_count(), 1);
+    assert!(shared_flushed.borrow().iter().any(
+        |(_, m)| m.lane == Lane::ReliableOrdered && m.payload == [WIRE_TAG_SERVER_IN_GAME_ACK]
+    ));
+    assert!(
+        shared_flushed
+            .borrow()
+            .iter()
+            .any(|(_, m)| m.lane == Lane::UnreliableFast
+                && m.payload.first() == Some(&WIRE_TAG_CLOCK_PONG))
+    );
+
+    // 2. Fatal non-WouldBlock ACK failure: server MUST fail closed and NEVER promote to InGame!
+    let fatal_disc = Rc::new(RefCell::new(Vec::<(SessionId, DisconnectReason)>::new()));
+    let mut fatal_drv = ScriptedRoomDriver {
+        fail_reliable_with: Some(SendError::TooLarge {
+            actual: 1,
+            maximum: 0,
+        }),
+        ..ScriptedRoomDriver::default()
+    };
+    fatal_drv.inbound.push_back(TransportEvent::Connected {
+        session: s1,
+        peer_id: Some(PeerId(9)),
+        capabilities: test_caps(UnreliableCapability::Datagram),
+        limits: PayloadLimits::default(),
+    });
+    fatal_drv
+        .inbound
+        .push_back(TransportEvent::Message(InboundMessage {
+            session: s1,
+            lane: Lane::ReliableOrdered,
+            received_at: Timestamp::from_millis(20),
+            payload: in_game_msg,
+        }));
+    let mut fatal_server = ServerRoom::new(schemas, ServerRoomConfig::default());
+    fatal_server.add_driver(Box::new(SharedFlushDriver {
+        inner: fatal_drv,
+        flushed: Rc::new(RefCell::new(Vec::new())),
+        disc: Rc::clone(&fatal_disc),
+    }));
+    s_evs.clear();
+    fatal_server.poll(
+        Timestamp::from_millis(20),
+        PollBudget::default(),
+        &mut s_evs,
+    );
+    assert_eq!(fatal_server.in_game_peer_count(), 0);
+    assert!(
+        !s_evs
+            .iter()
+            .any(|e| matches!(e, ServerRoomEvent::PeerInGame { .. })),
+        "fatal ACK error must never emit PeerInGame"
+    );
+    assert_eq!(
+        fatal_disc.borrow().as_slice(),
+        &[(s1, DisconnectReason::TransportFault(0x4947))]
+    );
+}
+
+#[test]
+fn client_room_hardens_early_bulk_app_msg_unsolicited_ack_mtu_pause_and_scope_ack_overflow() {
+    let (schemas, comp_id) = make_schema_table();
+    let sid = SessionId::new(1, 1);
+    let mut drv = ScriptedRoomDriver {
+        caps: test_caps(UnreliableCapability::Datagram),
+        limits: PayloadLimits::default(),
+        ..ScriptedRoomDriver::default()
+    };
+    drv.inbound.push_back(TransportEvent::Connected {
+        session: sid,
+        peer_id: None,
+        capabilities: drv.caps,
+        limits: drv.limits,
+    });
+    // Unsolicited `WIRE_TAG_SERVER_IN_GAME_ACK` while still in `Loading` MUST be ignored!
+    drv.inbound
+        .push_back(TransportEvent::Message(InboundMessage {
+            session: sid,
+            lane: Lane::ReliableOrdered,
+            received_at: Timestamp::from_millis(1),
+            payload: vec![WIRE_TAG_SERVER_IN_GAME_ACK],
+        }));
+
+    let mut client = ClientRoom::new(drv, schemas, ClientRoomConfig::default());
+    let mut c_evs = Vec::new();
+    client.poll(Timestamp::from_millis(1), PollBudget::default(), &mut c_evs);
+    assert_eq!(client.stage(), PeerStage::Loading);
+    assert!(
+        !c_evs
+            .iter()
+            .any(|e| matches!(e, ClientRoomEvent::InGameConfirmed))
+    );
+
+    // Enter `Entering`, receive a `Lane::ReliableBulk` hot-join `AppMessage` BEFORE `InGameAck`.
+    client.signal_in_game().unwrap();
+    assert_eq!(client.stage(), PeerStage::Entering);
+    let mut bulk_app = vec![WIRE_TAG_APP_MESSAGE];
+    bulk_app.extend_from_slice(b"hot-join-checkpoint");
+    client
+        .driver_mut()
+        .inbound
+        .push_back(TransportEvent::Message(InboundMessage {
+            session: sid,
+            lane: Lane::ReliableBulk,
+            received_at: Timestamp::from_millis(2),
+            payload: bulk_app,
+        }));
+    c_evs.clear();
+    client.poll(Timestamp::from_millis(2), PollBudget::default(), &mut c_evs);
+    assert_eq!(client.stage(), PeerStage::Entering);
+    assert!(
+        c_evs.is_empty(),
+        "early ReliableBulk AppMessage must buffer during Entering instead of emitting early"
+    );
+
+    // Now `WIRE_TAG_SERVER_IN_GAME_ACK` arrives -> emits `InGameConfirmed` FIRST, then buffered checkpoint!
+    client
+        .driver_mut()
+        .inbound
+        .push_back(TransportEvent::Message(InboundMessage {
+            session: sid,
+            lane: Lane::ReliableOrdered,
+            received_at: Timestamp::from_millis(3),
+            payload: vec![WIRE_TAG_SERVER_IN_GAME_ACK],
+        }));
+    c_evs.clear();
+    client.poll(Timestamp::from_millis(3), PollBudget::default(), &mut c_evs);
+    assert_eq!(client.stage(), PeerStage::InGame);
+    assert_eq!(c_evs.len(), 2);
+    assert!(matches!(c_evs[0], ClientRoomEvent::InGameConfirmed));
+    assert!(matches!(
+        &c_evs[1],
+        ClientRoomEvent::AppMessageReceived {
+            lane: Lane::ReliableBulk,
+            payload,
+        } if payload == b"hot-join-checkpoint"
+    ));
+
+    // Capabilities refresh on `PayloadLimitsChanged` + `BaselineMissing` pauses on `UnsupportedLane`!
+    client.driver_mut().caps.unreliable = UnreliableCapability::Unsupported;
+    client.driver_mut().fail_fast_with = Some(SendError::UnsupportedLane);
+    let zero_mtu = PayloadLimits {
+        max_unreliable_payload: 0,
+        revision: 2,
+        ..PayloadLimits::default()
+    };
+    client.driver_mut().limits = zero_mtu;
+    client
+        .driver_mut()
+        .inbound
+        .push_back(TransportEvent::PayloadLimitsChanged {
+            session: sid,
+            limits: zero_mtu,
+        });
+    assert!(client.request_baseline_resync(entity(55, 0), comp_id));
+    c_evs.clear();
+    let paused_out = client.poll(Timestamp::from_millis(4), PollBudget::default(), &mut c_evs);
+    assert_eq!(
+        client.capabilities().unwrap().unreliable,
+        UnreliableCapability::Unsupported
+    );
+    assert!(!paused_out.has_pending_work);
+    assert_eq!(paused_out.next_wakeup, None);
+
+    // Recover MTU > 0 -> capabilities refresh back to Datagram AND BaselineMissing resumes!
+    client.driver_mut().caps.unreliable = UnreliableCapability::Datagram;
+    client.driver_mut().fail_fast_with = None;
+    let recovered_mtu = PayloadLimits {
+        max_unreliable_payload: 1150,
+        revision: 3,
+        ..PayloadLimits::default()
+    };
+    client.driver_mut().limits = recovered_mtu;
+    client
+        .driver_mut()
+        .inbound
+        .push_back(TransportEvent::PayloadLimitsChanged {
+            session: sid,
+            limits: recovered_mtu,
+        });
+    c_evs.clear();
+    let resumed_out = client.poll(Timestamp::from_millis(5), PollBudget::default(), &mut c_evs);
+    assert_eq!(
+        client.capabilities().unwrap().unreliable,
+        UnreliableCapability::Datagram
+    );
+    assert!(
+        c_evs
+            .iter()
+            .any(|e| matches!(e, ClientRoomEvent::BaselineMissingSent { .. })),
+        "paused BaselineMissing must resume once MTU recovers"
+    );
+    assert!(resumed_out.next_wakeup.is_some());
+
+    // ScopeAck overflow check BEFORE mutating `spawned` + immediate disconnect freeze within same poll!
+    client.driver_mut().fail_reliable_with = Some(SendError::WouldBlock);
+    let mut batch = Vec::new();
+    let mut make_spawn_batch = |start: u64, count: u64| {
+        batch.clear();
+        batch.push(WIRE_TAG_SCOPE_LIFECYCLE);
+        batch.extend_from_slice(&(count as u16).to_le_bytes());
+        for i in start..(start + count) {
+            batch.push(0); // Spawn kind
+            batch.extend_from_slice(&i.to_le_bytes()); // network_id
+            batch.extend_from_slice(&0u32.to_le_bytes()); // incarnation
+            batch.extend_from_slice(&1u64.to_le_bytes()); // spawn_gen
+            batch.push(ViewMask::PUBLIC.0);
+        }
+        batch.clone()
+    };
+    // Queue 4096 distinct spawns (16 * 256) to hit `MAX_PENDING_SCOPE_ACKS` exactly.
+    for chunk_idx in 0..16u64 {
+        let p = make_spawn_batch(1 + chunk_idx * 256, 256);
+        client
+            .driver_mut()
+            .inbound
+            .push_back(TransportEvent::Message(InboundMessage {
+                session: sid,
+                lane: Lane::ReliableOrdered,
+                received_at: Timestamp::from_millis(10),
+                payload: p,
+            }));
+    }
+    // 4097th spawn followed immediately by an AppMessage in the SAME poll batch!
+    let overflow_spawn = make_spawn_batch(4097, 1);
+    client
+        .driver_mut()
+        .inbound
+        .push_back(TransportEvent::Message(InboundMessage {
+            session: sid,
+            lane: Lane::ReliableOrdered,
+            received_at: Timestamp::from_millis(10),
+            payload: overflow_spawn,
+        }));
+    let mut trailing_app = vec![WIRE_TAG_APP_MESSAGE];
+    trailing_app.extend_from_slice(b"must-be-frozen");
+    client
+        .driver_mut()
+        .inbound
+        .push_back(TransportEvent::Message(InboundMessage {
+            session: sid,
+            lane: Lane::ReliableOrdered,
+            received_at: Timestamp::from_millis(10),
+            payload: trailing_app,
+        }));
+
+    c_evs.clear();
+    client.poll(
+        Timestamp::from_millis(10),
+        PollBudget::default(),
+        &mut c_evs,
+    );
+    assert_eq!(client.spawned_entity_count(), 4096);
+    assert!(
+        !client.is_entity_spawned(entity(4097, 0)),
+        "4097th entity must NOT be mutated into `spawned` on ScopeAck overflow"
+    );
+    assert!(
+        !c_evs
+            .iter()
+            .any(|e| matches!(e, ClientRoomEvent::AppMessageReceived { .. })),
+        "remaining messages in the same poll batch must be frozen after fail-closed disconnect"
+    );
+    assert_eq!(
+        client.driver().disconnected.as_slice(),
+        &[(sid, DisconnectReason::TransportFault(0x5341))]
+    );
 }
