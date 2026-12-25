@@ -1,9 +1,10 @@
 //! Per-lane KCP-style selective ARQ (UNA + 64-bit SACK, 1.5x RTO backoff, fast retransmit
-//! after 2 out-of-order skips) with semantically separated receivers:
-//! - `Lane::ReliableBulk`: unordered [`reelback_core::LazyFragmentPool`] with bounded TTL eviction.
+//! after 2 out-of-order skips with per-RTT recovery ceiling) with semantically separated receivers:
+//! - `Lane::ReliableBulk`: unordered [`reelback_core::LazyFragmentPool`] aligned with
+//!   `max_reliable_message` and never silently evicting live ARQ-ACKed transfers.
 //! - `Lane::ReliableOrdered`: single-source-of-truth `OrderedStreamReceiver` combining partial
-//!   multi-part assembly and out-of-order FIFO buffering under one byte budget and zero silent
-//!   fragment TTL eviction.
+//!   multi-part assembly and out-of-order FIFO buffering under one metadata-aware byte budget,
+//!   OOM-safe final assembly, and zero silent fragment TTL eviction.
 
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::vec::Vec;
@@ -14,10 +15,15 @@ use reelback_core::{
 };
 use reelback_wire::DecodeBudget;
 
-use crate::wire::{INNER_RELIABLE_CHUNK_HEADER_BYTES, InnerFrame};
+use crate::wire::{INNER_RELIABLE_CHUNK_HEADER_BYTES, InnerFrame, encode_inner_frame};
 
 /// Maximum in-flight window size matching the 64-bit selective ACK bitmask.
 pub const MAX_ARQ_WINDOW_CHUNKS: usize = 64;
+
+/// Conservative per-slot heap metadata accounting on `OrderedStreamReceiver` to prevent
+/// many-part tiny-chunk heap amplification past `max_ordered_pending_bytes`.
+const ORDERED_SLOT_OVERHEAD_BYTES: usize = 64;
+const ORDERED_PART_OVERHEAD_BYTES: usize = 32;
 
 /// Tuning parameters for each reliable semantic lane (`ReliableBulk` and `ReliableOrdered`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -42,9 +48,10 @@ pub struct ReliableLaneConfig {
     pub delayed_ack_us: u64,
     /// Maximum out-of-order messages buffered ahead of `next_ordered_msg_id` on `ReliableOrdered`.
     pub max_ordered_window: u32,
-    /// Maximum total buffered bytes waiting for out-of-order delivery on `ReliableOrdered`.
+    /// Maximum total buffered bytes (payload + metadata) waiting for out-of-order delivery on `ReliableOrdered`.
     pub max_ordered_pending_bytes: usize,
-    /// Fragment reassembly TTL in microseconds (applies to unordered `ReliableBulk` only).
+    /// Fragment reassembly TTL parameter preserved for config compatibility (live ARQ sessions
+    /// retain transfers until completion or session close/idle timeout).
     pub fragment_ttl_us: u64,
 }
 
@@ -85,6 +92,9 @@ struct InFlightChunk {
     rto_us: u64,
     retransmit_count: u32,
     fastack_skips: u16,
+    /// Minimum `highest_acked` required before another fast-retransmit can fire (prevents
+    /// intra-RTT fast-retransmit storms from ACKs already in flight before recovery).
+    fast_resend_after_seq: u32,
 }
 
 /// Borrowed incoming chunk descriptor passed from wire frame decoding into [`ReliableLaneState::on_chunk`].
@@ -98,12 +108,20 @@ pub(crate) struct IncomingChunk<'a> {
     pub(crate) data: &'a [u8],
 }
 
+#[inline]
+const fn ordered_slot_budget(declared_len: usize, part_count: u16) -> usize {
+    declared_len
+        .saturating_add(ORDERED_SLOT_OVERHEAD_BYTES)
+        .saturating_add((part_count as usize).saturating_mul(ORDERED_PART_OVERHEAD_BYTES))
+}
+
 #[derive(Debug)]
 enum OrderedSlot {
     /// Partially reassembled multi-part ordered message (allocated lazily as chunks arrive).
     Inflight {
         part_count: u16,
         declared_total_bytes: usize,
+        reserved_budget: usize,
         received_parts: u16,
         received_bytes: usize,
         parts: BTreeMap<u16, Vec<u8>>,
@@ -111,21 +129,23 @@ enum OrderedSlot {
     /// Completed out-of-order message awaiting `next_msg_id` to advance to its `msg_id`.
     Complete {
         received_at: Timestamp,
+        reserved_budget: usize,
         payload: Vec<u8>,
     },
 }
 
 /// Single-source-of-truth ordered stream receiver for `Lane::ReliableOrdered`.
 ///
-/// Invariant: `ooo_reserved_bytes` ALWAYS equals the sum of `declared_total_bytes` (for `Inflight`)
-/// and `payload.len()` (for `Complete`) across all entries in `slots` with `msg_id > next_msg_id`.
-/// The head-of-line message (`msg_id == next_msg_id`) never consumes `ooo_reserved_bytes`, so the
-/// ordered stream can never deadlock against `max_buffered_bytes`.
+/// Invariant: `ooo_reserved_bytes` ALWAYS equals the sum of `reserved_budget` across all entries
+/// in `slots` with `u64::from(msg_id) > next_msg_id`. The head-of-line message
+/// (`u64::from(msg_id) == next_msg_id`) never consumes `ooo_reserved_bytes`, so the ordered stream
+/// can never deadlock against `max_buffered_bytes`.
 #[derive(Debug)]
 struct OrderedStreamReceiver {
-    next_msg_id: u32,
-    max_window: u32,
+    next_msg_id: u64,
+    max_window: u64,
     max_buffered_bytes: usize,
+    max_part_count: u16,
     ooo_reserved_bytes: usize,
     slots: BTreeMap<u32, OrderedSlot>,
 }
@@ -134,19 +154,29 @@ struct OrderedStreamReceiver {
 enum OrderedChunkOutcome {
     /// Chunk accepted (or redundant duplicate of an already-received/delivered message): ACK `chunk_seq`.
     Ack,
-    /// Chunk rejected (outside window, over budget, or malformed): do NOT ACK `chunk_seq`.
+    /// Chunk rejected (outside window, over budget, OOM, or malformed): do NOT ACK `chunk_seq`.
     RejectNoAck,
 }
 
 impl OrderedStreamReceiver {
-    fn new(max_window: u32, max_buffered_bytes: usize) -> Self {
+    fn new(max_window: u32, max_buffered_bytes: usize, max_reliable_message: usize) -> Self {
+        let max_part_count = max_reliable_message
+            .div_ceil(64)
+            .clamp(1, usize::from(u16::MAX)) as u16;
         Self {
             next_msg_id: 1,
-            max_window: max_window.max(1),
+            max_window: u64::from(max_window.max(1)),
             max_buffered_bytes,
+            max_part_count,
             ooo_reserved_bytes: 0,
             slots: BTreeMap::new(),
         }
+    }
+
+    fn update_max_reliable_message(&mut self, max_reliable_message: usize) {
+        self.max_part_count = max_reliable_message
+            .div_ceil(64)
+            .clamp(1, usize::from(u16::MAX)) as u16;
     }
 
     fn clear(&mut self) {
@@ -170,28 +200,33 @@ impl OrderedStreamReceiver {
             data,
             ..
         } = chunk;
+        let msg_id_u64 = u64::from(msg_id);
         let declared_len = declared_total_bytes as usize;
 
-        if msg_id < self.next_msg_id {
+        if msg_id_u64 < self.next_msg_id {
             return OrderedChunkOutcome::Ack;
         }
-        if msg_id - self.next_msg_id >= self.max_window {
+        if msg_id_u64 - self.next_msg_id >= self.max_window {
             return OrderedChunkOutcome::RejectNoAck;
         }
-        if part_count > 1 && data.is_empty() {
+        if part_count > self.max_part_count {
             return OrderedChunkOutcome::RejectNoAck;
         }
-        if part_count == 1 && data.len() != declared_len {
+        if part_count > 1 {
+            if data.is_empty() || usize::from(part_count) > declared_len {
+                return OrderedChunkOutcome::RejectNoAck;
+            }
+        } else if data.len() != declared_len {
             return OrderedChunkOutcome::RejectNoAck;
         }
         if data.len() > declared_len {
             return OrderedChunkOutcome::RejectNoAck;
         }
 
-        let is_ooo = msg_id > self.next_msg_id;
+        let is_ooo = msg_id_u64 > self.next_msg_id;
 
         if let Some(existing) = self.slots.get(&msg_id) {
-            match existing {
+            let completing_now = match existing {
                 OrderedSlot::Complete { .. } => return OrderedChunkOutcome::Ack,
                 OrderedSlot::Inflight {
                     part_count: cur_pc,
@@ -199,6 +234,7 @@ impl OrderedStreamReceiver {
                     received_parts,
                     received_bytes,
                     parts,
+                    ..
                 } => {
                     if *cur_pc != part_count || *cur_len != declared_len {
                         return OrderedChunkOutcome::RejectNoAck;
@@ -209,14 +245,60 @@ impl OrderedStreamReceiver {
                     let Some(new_bytes) = received_bytes.checked_add(data.len()) else {
                         return OrderedChunkOutcome::RejectNoAck;
                     };
-                    if new_bytes > declared_len {
+                    let new_parts = received_parts.saturating_add(1);
+                    let remaining_parts = usize::from(part_count.saturating_sub(new_parts));
+                    if new_bytes.saturating_add(remaining_parts) > declared_len {
                         return OrderedChunkOutcome::RejectNoAck;
                     }
-                    let new_parts = received_parts.saturating_add(1);
                     if new_parts == part_count && new_bytes != declared_len {
                         return OrderedChunkOutcome::RejectNoAck;
                     }
+                    new_parts == part_count
                 }
+            };
+
+            // OOM-safe final assembly: reserve final buffer BEFORE removing/mutating `self.slots`
+            // so a transient allocation failure never destroys already-ACKed parts!
+            if completing_now {
+                let mut assembled = Vec::new();
+                if assembled.try_reserve_exact(declared_len).is_err() {
+                    return OrderedChunkOutcome::RejectNoAck;
+                }
+                if let Some(OrderedSlot::Inflight {
+                    reserved_budget,
+                    parts,
+                    ..
+                }) = self.slots.remove(&msg_id)
+                {
+                    let mut final_written = false;
+                    for (idx, part) in parts {
+                        if !final_written && part_idx < idx {
+                            assembled.extend_from_slice(data);
+                            final_written = true;
+                        }
+                        assembled.extend_from_slice(&part);
+                    }
+                    if !final_written {
+                        assembled.extend_from_slice(data);
+                    }
+                    if is_ooo {
+                        // Release per-part metadata overhead when compacting to `Complete`.
+                        let complete_budget = ordered_slot_budget(assembled.len(), 1);
+                        let delta = reserved_budget.saturating_sub(complete_budget);
+                        self.ooo_reserved_bytes = self.ooo_reserved_bytes.saturating_sub(delta);
+                        self.slots.insert(
+                            msg_id,
+                            OrderedSlot::Complete {
+                                received_at: now,
+                                reserved_budget: complete_budget,
+                                payload: assembled,
+                            },
+                        );
+                    } else {
+                        self.deliver_head_and_drain(session, lane, now, assembled, out_messages);
+                    }
+                }
+                return OrderedChunkOutcome::Ack;
             }
 
             let mut chunk_buf = Vec::new();
@@ -225,9 +307,7 @@ impl OrderedStreamReceiver {
             }
             chunk_buf.extend_from_slice(data);
 
-            let mut completed_now = false;
             if let Some(OrderedSlot::Inflight {
-                part_count: cur_pc,
                 received_parts,
                 received_bytes,
                 parts,
@@ -237,44 +317,21 @@ impl OrderedStreamReceiver {
                 parts.insert(part_idx, chunk_buf);
                 *received_parts = received_parts.saturating_add(1);
                 *received_bytes = received_bytes.saturating_add(data.len());
-                completed_now = *received_parts == *cur_pc;
-            }
-
-            if completed_now
-                && let Some(OrderedSlot::Inflight {
-                    declared_total_bytes: total,
-                    parts,
-                    ..
-                }) = self.slots.remove(&msg_id)
-            {
-                let mut assembled = Vec::new();
-                if assembled.try_reserve_exact(total).is_err() {
-                    if is_ooo {
-                        self.ooo_reserved_bytes = self.ooo_reserved_bytes.saturating_sub(total);
-                    }
-                    return OrderedChunkOutcome::RejectNoAck;
-                }
-                for part in parts.into_values() {
-                    assembled.extend_from_slice(&part);
-                }
-                if is_ooo {
-                    // `total == assembled.len()`, so `ooo_reserved_bytes` stays exact!
-                    self.slots.insert(
-                        msg_id,
-                        OrderedSlot::Complete {
-                            received_at: now,
-                            payload: assembled,
-                        },
-                    );
-                } else {
-                    self.deliver_head_and_drain(session, lane, now, assembled, out_messages);
-                }
             }
             return OrderedChunkOutcome::Ack;
         }
 
-        // Brand-new `msg_id`: enforce unified out-of-order byte budget ONLY for `msg_id > next_msg_id`.
-        if is_ooo && self.ooo_reserved_bytes.saturating_add(declared_len) > self.max_buffered_bytes
+        // Brand-new `msg_id`: enforce remaining-part minimum byte bound (1 B per remaining part).
+        if part_count > 1 {
+            let remaining_parts = usize::from(part_count - 1);
+            if data.len().saturating_add(remaining_parts) > declared_len {
+                return OrderedChunkOutcome::RejectNoAck;
+            }
+        }
+
+        let slot_budget = ordered_slot_budget(declared_len, part_count);
+        if is_ooo
+            && self.ooo_reserved_bytes.saturating_add(slot_budget) > self.max_buffered_bytes
         {
             return OrderedChunkOutcome::RejectNoAck;
         }
@@ -287,11 +344,12 @@ impl OrderedStreamReceiver {
 
         if part_count == 1 {
             if is_ooo {
-                self.ooo_reserved_bytes = self.ooo_reserved_bytes.saturating_add(declared_len);
+                self.ooo_reserved_bytes = self.ooo_reserved_bytes.saturating_add(slot_budget);
                 self.slots.insert(
                     msg_id,
                     OrderedSlot::Complete {
                         received_at: now,
+                        reserved_budget: slot_budget,
                         payload,
                     },
                 );
@@ -302,13 +360,14 @@ impl OrderedStreamReceiver {
             let mut parts = BTreeMap::new();
             parts.insert(part_idx, payload);
             if is_ooo {
-                self.ooo_reserved_bytes = self.ooo_reserved_bytes.saturating_add(declared_len);
+                self.ooo_reserved_bytes = self.ooo_reserved_bytes.saturating_add(slot_budget);
             }
             self.slots.insert(
                 msg_id,
                 OrderedSlot::Inflight {
                     part_count,
                     declared_total_bytes: declared_len,
+                    reserved_budget: if is_ooo { slot_budget } else { 0 },
                     received_parts: 1,
                     received_bytes: data.len(),
                     parts,
@@ -334,9 +393,9 @@ impl OrderedStreamReceiver {
         });
         self.next_msg_id = self.next_msg_id.saturating_add(1);
 
-        loop {
+        while let Ok(next_u32) = u32::try_from(self.next_msg_id) {
             let is_complete = matches!(
-                self.slots.get(&self.next_msg_id),
+                self.slots.get(&next_u32),
                 Some(OrderedSlot::Complete { .. })
             );
             if !is_complete {
@@ -344,10 +403,11 @@ impl OrderedStreamReceiver {
             }
             if let Some(OrderedSlot::Complete {
                 received_at,
+                reserved_budget,
                 payload,
-            }) = self.slots.remove(&self.next_msg_id)
+            }) = self.slots.remove(&next_u32)
             {
-                self.ooo_reserved_bytes = self.ooo_reserved_bytes.saturating_sub(payload.len());
+                self.ooo_reserved_bytes = self.ooo_reserved_bytes.saturating_sub(reserved_budget);
                 out_messages.push(InboundMessage {
                     session,
                     lane,
@@ -358,16 +418,15 @@ impl OrderedStreamReceiver {
             }
         }
 
-        // If the new head-of-line message is already in-flight, release its out-of-order reservation
-        // so the invariant `ooo_reserved_bytes == sum_{id > next_msg_id}` holds strictly.
-        if let Some(OrderedSlot::Inflight {
-            declared_total_bytes,
-            ..
-        }) = self.slots.get(&self.next_msg_id)
+        // If the new head-of-line message is already in-flight, release its out-of-order
+        // reservation so `ooo_reserved_bytes == sum_{id > next_msg_id} reserved_budget` holds.
+        if let Ok(next_u32) = u32::try_from(self.next_msg_id)
+            && let Some(OrderedSlot::Inflight {
+                reserved_budget, ..
+            }) = self.slots.get_mut(&next_u32)
         {
-            self.ooo_reserved_bytes = self
-                .ooo_reserved_bytes
-                .saturating_sub(*declared_total_bytes);
+            self.ooo_reserved_bytes = self.ooo_reserved_bytes.saturating_sub(*reserved_budget);
+            *reserved_budget = 0;
         }
     }
 }
@@ -411,20 +470,37 @@ impl ReliableLaneState {
         ordered: bool,
         config: ReliableLaneConfig,
         max_reliable_message: usize,
-        decode_budget: DecodeBudget,
+        mut decode_budget: DecodeBudget,
     ) -> Self {
         let mut cfg = config;
         cfg.max_in_flight_chunks = cfg.max_in_flight_chunks.clamp(1, MAX_ARQ_WINDOW_CHUNKS);
         cfg.max_chunk_payload = cfg.max_chunk_payload.max(64);
         cfg.fast_resend_threshold = cfg.fast_resend_threshold.max(1);
         cfg.max_ordered_window = cfg.max_ordered_window.max(1);
+
+        // Keep `LazyFragmentPool` aligned with configured `max_reliable_message` so raising
+        // `UdpConfig::max_reliable_message` never creates a split-brain receiver rejection wedge.
+        decode_budget.max_reliable_message_bytes = decode_budget
+            .max_reliable_message_bytes
+            .max(max_reliable_message);
+        let min_peer_budget = max_reliable_message.saturating_mul(2);
+        decode_budget.max_per_peer_reassembly_bytes = decode_budget
+            .max_per_peer_reassembly_bytes
+            .max(min_peer_budget);
+        decode_budget.max_global_reassembly_bytes = decode_budget
+            .max_global_reassembly_bytes
+            .max(decode_budget.max_per_peer_reassembly_bytes);
+
         let receiver = if ordered {
             LaneReceiver::OrderedStream(OrderedStreamReceiver::new(
                 cfg.max_ordered_window,
                 cfg.max_ordered_pending_bytes,
+                max_reliable_message,
             ))
         } else {
-            LaneReceiver::UnorderedBulk(LazyFragmentPool::new(decode_budget, cfg.fragment_ttl_us))
+            // Live ARQ sessions must never silently TTL-evict ACKed bulk fragments; dead peers
+            // are reclaimed via `clear_session` on disconnect or `idle_timeout_us`.
+            LaneReceiver::UnorderedBulk(LazyFragmentPool::new(decode_budget, u64::MAX))
         };
         Self {
             lane,
@@ -446,6 +522,13 @@ impl ReliableLaneState {
             ack_immediate: false,
             ack_dirty_since: Timestamp::ZERO,
             receiver,
+        }
+    }
+
+    pub(crate) fn update_max_reliable_message(&mut self, max_reliable_message: usize) {
+        self.max_reliable_message = max_reliable_message;
+        if let LaneReceiver::OrderedStream(stream) = &mut self.receiver {
+            stream.update_max_reliable_message(max_reliable_message);
         }
     }
 
@@ -545,7 +628,8 @@ impl ReliableLaneState {
         now: Timestamp,
         rtt: &mut RttEstimator,
     ) {
-        if una > self.peer_una {
+        let una_advanced = una > self.peer_una;
+        if una_advanced {
             self.peer_una = una;
         }
 
@@ -559,7 +643,9 @@ impl ReliableLaneState {
             }
         }
 
-        let mut acked_seqs = Vec::new();
+        // Stack-allocated acked list (`in_flight.len() <= MAX_ARQ_WINDOW_CHUNKS == 64`): 0 heap alloc.
+        let mut acked_seqs = [0u32; MAX_ARQ_WINDOW_CHUNKS];
+        let mut acked_len = 0usize;
         for &seq in self.in_flight.keys() {
             let is_acked = if seq <= self.peer_una {
                 true
@@ -569,12 +655,13 @@ impl ReliableLaneState {
             } else {
                 false
             };
-            if is_acked {
-                acked_seqs.push(seq);
+            if is_acked && let Some(slot) = acked_seqs.get_mut(acked_len) {
+                *slot = seq;
+                acked_len += 1;
             }
         }
 
-        for seq in acked_seqs {
+        for &seq in acked_seqs.get(..acked_len).unwrap_or(&[]) {
             if let Some(entry) = self.in_flight.remove(&seq) {
                 let bytes = entry.chunk.payload.len();
                 self.queued_bytes = self.queued_bytes.saturating_sub(bytes);
@@ -591,11 +678,13 @@ impl ReliableLaneState {
             }
         }
 
-        // KCP fast-retransmit accounting: any still-unacked chunk strictly older than `highest_acked`
-        // accumulates a skip count.
-        for (&seq, entry) in &mut self.in_flight {
-            if seq < highest_acked {
-                entry.fastack_skips = entry.fastack_skips.saturating_add(1);
+        // KCP fast-retransmit accounting: ONLY advance skip counts when this ACK actually
+        // acknowledged fresh progress, and honor each chunk's per-RTT recovery ceiling.
+        if acked_len > 0 || una_advanced {
+            for (&seq, entry) in &mut self.in_flight {
+                if seq < highest_acked && highest_acked >= entry.fast_resend_after_seq {
+                    entry.fastack_skips = entry.fastack_skips.saturating_add(1);
+                }
             }
         }
     }
@@ -646,6 +735,7 @@ impl ReliableLaneState {
             LaneReceiver::UnorderedBulk(pool) => {
                 let completed_payload = if part_count == 1 {
                     if data.len() != declared_len {
+                        self.mark_ack_dirty(now, true);
                         return;
                     }
                     Some(data.to_vec())
@@ -658,7 +748,10 @@ impl ReliableLaneState {
                     };
                     match pool.insert_fragment(session, header, data, now) {
                         Ok(maybe_payload) => maybe_payload,
-                        Err(_) => return,
+                        Err(_) => {
+                            self.mark_ack_dirty(now, true);
+                            return;
+                        }
                     }
                 };
                 self.accept_rx_seq(chunk_seq, delta, now);
@@ -726,13 +819,15 @@ impl ReliableLaneState {
         })
     }
 
-    /// Selects up to `max_bytes` worth of due retransmissions or fresh chunks to pack into a datagram.
-    pub(crate) fn pop_tx_chunk_fitting(
+    /// Encodes the next due retransmission or fresh chunk fitting within `max_bytes` directly into
+    /// `out` without cloning the chunk payload. Returns `true` if a chunk was encoded.
+    pub(crate) fn write_tx_chunk_fitting(
         &mut self,
         now: Timestamp,
         max_bytes: usize,
         rtt: &RttEstimator,
-    ) -> Option<ChunkTx> {
+        out: &mut Vec<u8>,
+    ) -> bool {
         let base_rto = self.adaptive_rto_us(rtt);
 
         // 1. Prioritize fast-retransmit or RTO-expired in-flight chunks.
@@ -755,50 +850,65 @@ impl ReliableLaneState {
         if let Some((seq, is_fast)) = selected_seq
             && let Some(entry) = self.in_flight.get_mut(&seq)
         {
-            entry.last_sent_at = now;
-            entry.retransmit_count = entry.retransmit_count.saturating_add(1);
-            entry.fastack_skips = 0;
-            if !is_fast {
-                // KCP 1.5x RTO backoff (gentler than TCP's 2x backoff).
-                entry.rto_us = (entry.rto_us.saturating_mul(3) / 2)
-                    .clamp(self.config.min_rto_us, self.config.max_rto_us);
-            }
-            self.software_retransmits = self.software_retransmits.saturating_add(1);
-            return Some(ChunkTx {
+            let frame = InnerFrame::ReliableChunk {
                 lane: self.lane,
                 chunk_seq: entry.chunk.chunk_seq,
                 msg_id: entry.chunk.msg_id,
                 part_idx: entry.chunk.part_idx,
                 part_count: entry.chunk.part_count,
                 declared_total_bytes: entry.chunk.declared_total_bytes,
-                payload: entry.chunk.payload.clone(),
-            });
+                data: &entry.chunk.payload,
+            };
+            if encode_inner_frame(&frame, out).is_err() {
+                return false;
+            }
+            entry.last_sent_at = now;
+            entry.retransmit_count = entry.retransmit_count.saturating_add(1);
+            entry.fastack_skips = 0;
+            if is_fast {
+                // Recovery ceiling: ignore ACKs for chunks sent prior to this fast-retransmit.
+                entry.fast_resend_after_seq = self.next_chunk_seq;
+            } else {
+                // KCP 1.5x RTO backoff (gentler than TCP's 2x backoff).
+                entry.rto_us = (entry.rto_us.saturating_mul(3) / 2)
+                    .clamp(self.config.min_rto_us, self.config.max_rto_us);
+            }
+            self.software_retransmits = self.software_retransmits.saturating_add(1);
+            return true;
         }
 
         // 2. Promote fresh pending chunk within sliding window (`<= peer_una + 64` & `max_in_flight_chunks`).
         if self.in_flight.len() >= self.config.max_in_flight_chunks {
-            return None;
+            return false;
         }
-        let front = self.pending_chunks.front()?;
+        let Some(front) = self.pending_chunks.front() else {
+            return false;
+        };
         let max_allowed_seq = self.peer_una.saturating_add(MAX_ARQ_WINDOW_CHUNKS as u32);
         if front.chunk_seq > max_allowed_seq {
-            return None;
+            return false;
         }
         let wire_len = INNER_RELIABLE_CHUNK_HEADER_BYTES + front.payload.len();
         if wire_len > max_bytes {
-            return None;
+            return false;
         }
-        let chunk = self.pending_chunks.pop_front()?;
-        let payload_len = chunk.payload.len();
-        let tx = ChunkTx {
+        let Some(chunk) = self.pending_chunks.pop_front() else {
+            return false;
+        };
+        let frame = InnerFrame::ReliableChunk {
             lane: self.lane,
             chunk_seq: chunk.chunk_seq,
             msg_id: chunk.msg_id,
             part_idx: chunk.part_idx,
             part_count: chunk.part_count,
             declared_total_bytes: chunk.declared_total_bytes,
-            payload: chunk.payload.clone(),
+            data: &chunk.payload,
         };
+        if encode_inner_frame(&frame, out).is_err() {
+            self.pending_chunks.push_front(chunk);
+            return false;
+        }
+        let payload_len = chunk.payload.len();
         self.unacked_bytes = self.unacked_bytes.saturating_add(payload_len);
         self.in_flight.insert(
             chunk.chunk_seq,
@@ -809,17 +919,10 @@ impl ReliableLaneState {
                 rto_us: base_rto,
                 retransmit_count: 0,
                 fastack_skips: 0,
+                fast_resend_after_seq: 0,
             },
         );
-        Some(tx)
-    }
-
-    /// Evicts expired partial transfers on unordered `ReliableBulk`. Ordered streams never silently
-    /// evict already-ACKed fragments (dead peers are reclaimed by session-level `idle_timeout_us`).
-    pub(crate) fn evict_expired(&mut self, now: Timestamp) {
-        if let LaneReceiver::UnorderedBulk(pool) = &mut self.receiver {
-            let _ = pool.evict_expired(now);
-        }
+        true
     }
 
     pub(crate) fn clear_session(&mut self, session: SessionId) {
@@ -884,31 +987,6 @@ impl ReliableLaneState {
                 .config
                 .initial_rto_us
                 .clamp(self.config.min_rto_us, self.config.max_rto_us),
-        }
-    }
-}
-
-/// Owned reliable chunk ready to serialize into an encrypted `Data` datagram.
-pub(crate) struct ChunkTx {
-    pub(crate) lane: Lane,
-    pub(crate) chunk_seq: u32,
-    pub(crate) msg_id: u32,
-    pub(crate) part_idx: u16,
-    pub(crate) part_count: u16,
-    pub(crate) declared_total_bytes: u32,
-    pub(crate) payload: Vec<u8>,
-}
-
-impl ChunkTx {
-    pub(crate) fn as_frame(&self) -> InnerFrame<'_> {
-        InnerFrame::ReliableChunk {
-            lane: self.lane,
-            chunk_seq: self.chunk_seq,
-            msg_id: self.msg_id,
-            part_idx: self.part_idx,
-            part_count: self.part_count,
-            declared_total_bytes: self.declared_total_bytes,
-            data: &self.payload,
         }
     }
 }

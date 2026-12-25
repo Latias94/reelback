@@ -1,6 +1,6 @@
 //! Authenticated encryption (RFC 8439 ChaCha20-Poly1305), domain-separated BLAKE3 handshake &
-//! session key derivation with per-session server salt, rotating stateless anti-amplification
-//! cookies, and a 64-bit anti-replay window.
+//! session key derivation with per-session server salt and transcript binding, rotating stateless
+//! anti-amplification cookies, and a 64-bit anti-replay window.
 
 use core::fmt;
 
@@ -18,6 +18,7 @@ const KDF_CONTEXT_HS_S2C_ACCEPT: &[u8] = b"reelback-udp-v1 hs-s2c-accept";
 const KDF_CONTEXT_DATA_CONN_ID: &str = "reelback-udp-v1 data-conn-id";
 const KDF_CONTEXT_DATA_C2S: &str = "reelback-udp-v1 data-c2s-aead-key";
 const KDF_CONTEXT_DATA_S2C: &str = "reelback-udp-v1 data-s2c-aead-key";
+const KDF_CONTEXT_CLIENT_RATCHET: &str = "reelback-udp-v1 client-nonce-ratchet";
 const COOKIE_DOMAIN: &[u8] = b"reelback-udp-v1 stateless-cookie";
 const COOKIE_NONCE_DOMAIN: &[u8] = b"reelback-udp-v1 cookie-nonce";
 const SALT_GEN_INIT_DOMAIN: &[u8] = b"reelback-udp-v1 salt-gen-init";
@@ -48,6 +49,8 @@ impl fmt::Display for CryptoError {
     }
 }
 
+impl core::error::Error for CryptoError {}
+
 /// Direction and control-domain tag mixed into the 96-bit ChaCha20-Poly1305 nonce alongside
 /// domain-separated keys so handshake frames and data-plane packets can never share a `(key, nonce)`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -59,7 +62,7 @@ pub enum Direction {
     ServerToClient = 0x02,
     /// `ClientConnect` handshake payload (`seq = 0`, under [`HandshakeKeys`]).
     ClientConnectCtrl = 0x81,
-    /// `ServerAccept` handshake reply (`seq = 0`, under per-salt accept key).
+    /// `ServerAccept` handshake reply (`seq = 0`, under per-salt + transcript accept key).
     ServerAcceptCtrl = 0x82,
 }
 
@@ -96,12 +99,22 @@ impl fmt::Debug for UdpPsk {
     }
 }
 
+/// Deterministically ratchets a 192-bit client nonce to a fresh value on handshake fallback so
+/// two `ClientHello` / `ClientConnect` attempts can never reuse the same `client_nonce`.
+#[must_use]
+pub(crate) fn ratchet_client_nonce(
+    prev: &[u8; NONCE_ENTROPY_BYTES],
+) -> [u8; NONCE_ENTROPY_BYTES] {
+    let digest = blake3::derive_key(KDF_CONTEXT_CLIENT_RATCHET, prev);
+    let mut out = [0u8; NONCE_ENTROPY_BYTES];
+    if let Some(prefix) = digest.get(..NONCE_ENTROPY_BYTES) {
+        out.copy_from_slice(prefix);
+    }
+    out
+}
+
 /// Monotonic `#![no_std]` server salt generator producing strictly unique 192-bit
 /// `server_session_salt` values for every newly issued `ServerAccept`.
-///
-/// Mixing a fresh `server_session_salt` into both the `ServerAccept` AEAD key and the post-handshake
-/// [`SessionKeys`] guarantees structurally that no `(key, nonce)` pair can ever repeat even across
-/// disconnects and replayed `ClientConnect` packets within the same cookie epoch.
 #[derive(Clone)]
 pub(crate) struct SaltGenerator {
     secret: [u8; 32],
@@ -219,8 +232,6 @@ impl CookieSecret {
 
     /// Deterministically derives a stateless 24-byte `server_nonce` (cookie nonce) for
     /// `(epoch, addr, client_nonce)`.
-    ///
-    /// Keeps `ClientHello` retries idempotent while allocating zero per-client server memory.
     #[must_use]
     pub fn derive_server_nonce(
         &self,
@@ -294,11 +305,11 @@ impl CookieSecret {
     }
 }
 
-/// Handshake-stage keys derived from `(psk, client_nonce, cookie_nonce)`.
+/// Handshake-stage keys derived from `(psk, epoch, client_nonce, cookie_nonce, cookie)`.
 ///
-/// Authenticates `ClientConnect` and binds `ServerAccept` replies to a per-attempt fresh
-/// `server_session_salt` so `ServerAccept` never reuses a `(key, nonce)` pair even if a
-/// `ClientConnect` packet is replayed after disconnect.
+/// Binding `epoch` and `cookie` into `c2s_connect` ensures distinct `CookieChallenge` values
+/// never share a ChaCha20-Poly1305 key, and binding `client_connect_tag` + `server_session_salt`
+/// into `ServerAccept` guarantees full transcript commitment and zero `(key, nonce)` reuse.
 #[derive(Clone)]
 pub struct HandshakeKeys {
     hs_conn_id: u64,
@@ -322,19 +333,27 @@ impl fmt::Debug for HandshakeKeys {
 
 impl HandshakeKeys {
     /// Derives handshake routing ID, `ClientConnect` AEAD cipher, and per-handshake base secret
-    /// for salt-derived `ServerAccept` encryption.
+    /// bound to `(psk, epoch, client_nonce, cookie_nonce, cookie)`.
     #[must_use]
     pub fn derive(
         psk: &UdpPsk,
+        epoch: u64,
         client_nonce: &[u8; NONCE_ENTROPY_BYTES],
         cookie_nonce: &[u8; NONCE_ENTROPY_BYTES],
+        cookie: &[u8; COOKIE_BYTES],
     ) -> Self {
-        let mut id_material = [0u8; NONCE_ENTROPY_BYTES * 2];
-        if let Some(a) = id_material.get_mut(..NONCE_ENTROPY_BYTES) {
+        let mut id_material = [0u8; 8 + NONCE_ENTROPY_BYTES * 2 + COOKIE_BYTES];
+        if let Some(ep) = id_material.get_mut(0..8) {
+            ep.copy_from_slice(&epoch.to_le_bytes());
+        }
+        if let Some(a) = id_material.get_mut(8..32) {
             a.copy_from_slice(client_nonce);
         }
-        if let Some(b) = id_material.get_mut(NONCE_ENTROPY_BYTES..) {
+        if let Some(b) = id_material.get_mut(32..56) {
             b.copy_from_slice(cookie_nonce);
+        }
+        if let Some(c) = id_material.get_mut(56..72) {
+            c.copy_from_slice(cookie);
         }
         let id_bytes = blake3::derive_key(KDF_CONTEXT_HS_CONN_ID, &id_material);
         let mut id_arr = [0u8; 8];
@@ -343,17 +362,23 @@ impl HandshakeKeys {
         }
         let hs_conn_id = u64::from_le_bytes(id_arr) | 1;
 
-        let mut ikm = [0u8; 32 + NONCE_ENTROPY_BYTES * 2 + 8];
+        let mut ikm = [0u8; 32 + 8 + NONCE_ENTROPY_BYTES * 2 + COOKIE_BYTES + 8];
         if let Some(p) = ikm.get_mut(0..32) {
             p.copy_from_slice(psk.as_bytes());
         }
-        if let Some(cn) = ikm.get_mut(32..56) {
+        if let Some(ep) = ikm.get_mut(32..40) {
+            ep.copy_from_slice(&epoch.to_le_bytes());
+        }
+        if let Some(cn) = ikm.get_mut(40..64) {
             cn.copy_from_slice(client_nonce);
         }
-        if let Some(sn) = ikm.get_mut(56..80) {
+        if let Some(sn) = ikm.get_mut(64..88) {
             sn.copy_from_slice(cookie_nonce);
         }
-        if let Some(cid) = ikm.get_mut(80..88) {
+        if let Some(ck) = ikm.get_mut(88..104) {
+            ck.copy_from_slice(cookie);
+        }
+        if let Some(cid) = ikm.get_mut(104..112) {
             cid.copy_from_slice(&hs_conn_id.to_le_bytes());
         }
 
@@ -407,14 +432,16 @@ impl HandshakeKeys {
             .map_err(|_| CryptoError::AuthFailed)
     }
 
-    /// Encrypts a `ServerAccept` payload under a fresh key derived from `server_session_salt`.
+    /// Encrypts a `ServerAccept` payload under a fresh key bound to both `server_session_salt` and
+    /// `client_connect_tag` (transcript commitment).
     pub fn encrypt_server_accept(
         &self,
         server_session_salt: &[u8; NONCE_ENTROPY_BYTES],
+        client_connect_tag: &[u8; AEAD_TAG_BYTES],
         aad: &[u8],
         buf: &mut [u8],
     ) -> Result<[u8; AEAD_TAG_BYTES], CryptoError> {
-        let cipher = self.accept_cipher(server_session_salt);
+        let cipher = self.accept_cipher(server_session_salt, client_connect_tag);
         let nonce = Nonce::from(build_nonce(Direction::ServerAcceptCtrl, 0));
         let tag = cipher
             .encrypt_inout_detached(&nonce, aad, InOutBuf::from(buf))
@@ -424,15 +451,16 @@ impl HandshakeKeys {
         Ok(out)
     }
 
-    /// Decrypts a `ServerAccept` payload under the key derived from its cleartext `server_session_salt`.
+    /// Decrypts a `ServerAccept` payload bound to `server_session_salt` and `client_connect_tag`.
     pub fn decrypt_server_accept(
         &self,
         server_session_salt: &[u8; NONCE_ENTROPY_BYTES],
+        client_connect_tag: &[u8; AEAD_TAG_BYTES],
         aad: &[u8],
         buf: &mut [u8],
         tag: &[u8; AEAD_TAG_BYTES],
     ) -> Result<(), CryptoError> {
-        let cipher = self.accept_cipher(server_session_salt);
+        let cipher = self.accept_cipher(server_session_salt, client_connect_tag);
         let nonce = Nonce::from(build_nonce(Direction::ServerAcceptCtrl, 0));
         let parsed_tag = Tag::from(*tag);
         cipher
@@ -440,10 +468,15 @@ impl HandshakeKeys {
             .map_err(|_| CryptoError::AuthFailed)
     }
 
-    fn accept_cipher(&self, server_session_salt: &[u8; NONCE_ENTROPY_BYTES]) -> ChaCha20Poly1305 {
+    fn accept_cipher(
+        &self,
+        server_session_salt: &[u8; NONCE_ENTROPY_BYTES],
+        client_connect_tag: &[u8; AEAD_TAG_BYTES],
+    ) -> ChaCha20Poly1305 {
         let mut h = blake3::Hasher::new_keyed(&self.accept_base_secret);
         h.update(KDF_CONTEXT_HS_S2C_ACCEPT);
         h.update(server_session_salt);
+        h.update(client_connect_tag);
         let mut raw = *h.finalize().as_bytes();
         let cipher = ChaCha20Poly1305::new(&Key::from(raw));
         raw.zeroize();
@@ -452,7 +485,7 @@ impl HandshakeKeys {
 }
 
 /// Directional RFC 8439 ChaCha20-Poly1305 data-plane session cipher pair derived from
-/// `(psk, client_nonce, cookie_nonce, server_session_salt)`.
+/// `(psk, client_nonce, cookie_nonce, server_session_salt, client_connect_tag)`.
 #[derive(Clone)]
 pub struct SessionKeys {
     conn_id: u64,
@@ -470,15 +503,16 @@ impl fmt::Debug for SessionKeys {
 
 impl SessionKeys {
     /// Derives a fresh per-session non-zero wire `conn_id` and independent `C2S` / `S2C` AEAD keys
-    /// bound to the server's unique `server_session_salt`.
+    /// cryptographically bound to `server_session_salt` and the authenticated `client_connect_tag`.
     #[must_use]
     pub fn derive(
         psk: &UdpPsk,
         client_nonce: &[u8; NONCE_ENTROPY_BYTES],
         cookie_nonce: &[u8; NONCE_ENTROPY_BYTES],
         server_session_salt: &[u8; NONCE_ENTROPY_BYTES],
+        client_connect_tag: &[u8; AEAD_TAG_BYTES],
     ) -> Self {
-        let mut id_material = [0u8; NONCE_ENTROPY_BYTES * 3];
+        let mut id_material = [0u8; NONCE_ENTROPY_BYTES * 3 + AEAD_TAG_BYTES];
         if let Some(a) = id_material.get_mut(0..24) {
             a.copy_from_slice(client_nonce);
         }
@@ -488,6 +522,9 @@ impl SessionKeys {
         if let Some(c) = id_material.get_mut(48..72) {
             c.copy_from_slice(server_session_salt);
         }
+        if let Some(d) = id_material.get_mut(72..88) {
+            d.copy_from_slice(client_connect_tag);
+        }
         let id_bytes = blake3::derive_key(KDF_CONTEXT_DATA_CONN_ID, &id_material);
         let mut conn_id_arr = [0u8; 8];
         if let Some(prefix) = id_bytes.get(..8) {
@@ -496,7 +533,7 @@ impl SessionKeys {
         // Keep wire `conn_id` strictly non-zero.
         let conn_id = u64::from_le_bytes(conn_id_arr) | 1;
 
-        let mut ikm = [0u8; 32 + NONCE_ENTROPY_BYTES * 3 + 8];
+        let mut ikm = [0u8; 32 + NONCE_ENTROPY_BYTES * 3 + AEAD_TAG_BYTES + 8];
         if let Some(p) = ikm.get_mut(0..32) {
             p.copy_from_slice(psk.as_bytes());
         }
@@ -509,7 +546,10 @@ impl SessionKeys {
         if let Some(ss) = ikm.get_mut(80..104) {
             ss.copy_from_slice(server_session_salt);
         }
-        if let Some(cid) = ikm.get_mut(104..112) {
+        if let Some(ct) = ikm.get_mut(104..120) {
+            ct.copy_from_slice(client_connect_tag);
+        }
+        if let Some(cid) = ikm.get_mut(120..128) {
             cid.copy_from_slice(&conn_id.to_le_bytes());
         }
 
@@ -590,10 +630,6 @@ fn build_nonce(dir: Direction, seq: u64) -> [u8; 12] {
 }
 
 /// RFC 4303-style 64-bit sliding anti-replay window.
-///
-/// Always call [`ReplayWindow::check`] prior to AEAD decryption to shed obvious replays cheaply,
-/// and call [`ReplayWindow::accept`] **only after** AEAD verification succeeds so unauthenticated
-/// spoofed packets can never advance the window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct ReplayWindow {
     highest: u64,
@@ -634,9 +670,6 @@ impl ReplayWindow {
     }
 
     /// Records an AEAD-verified `seq` in the sliding window, returning `Err` if already seen/stale.
-    ///
-    /// Returns the number of skipped sequence slots observed when advancing `highest` (excluding
-    /// normal sequential step `+1`), useful for transport packet-loss tracking.
     pub fn accept(&mut self, seq: u64) -> Result<u64, CryptoError> {
         if !self.check(seq) {
             return Err(CryptoError::ReplayedOrStale);

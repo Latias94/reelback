@@ -99,13 +99,15 @@ impl fmt::Display for WireError {
     }
 }
 
+impl core::error::Error for WireError {}
+
 /// `#![no_std]` peer address key used to bind stateless cookies and route datagrams.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum UdpPeerAddr {
     /// IPv4 address + UDP port.
     V4([u8; 4], u16),
-    /// IPv6 address + UDP port.
-    V6([u8; 16], u16),
+    /// IPv6 address + UDP port + scope ID (preserves link-local `fe80::/10` routing).
+    V6([u8; 16], u16, u32),
     /// Virtual in-memory peer identifier for Sans-IO / `#![no_std]` / Wasm simulations.
     Virtual(u64),
 }
@@ -119,10 +121,11 @@ impl UdpPeerAddr {
                 hasher.update(&ip);
                 hasher.update(&port.to_le_bytes());
             }
-            Self::V6(ip, port) => {
+            Self::V6(ip, port, scope_id) => {
                 hasher.update(&[6u8]);
                 hasher.update(&ip);
                 hasher.update(&port.to_le_bytes());
+                hasher.update(&scope_id.to_le_bytes());
             }
             Self::Virtual(id) => {
                 hasher.update(&[0u8]);
@@ -137,7 +140,7 @@ impl From<std::net::SocketAddr> for UdpPeerAddr {
     fn from(addr: std::net::SocketAddr) -> Self {
         match addr {
             std::net::SocketAddr::V4(v4) => Self::V4(v4.ip().octets(), v4.port()),
-            std::net::SocketAddr::V6(v6) => Self::V6(v6.ip().octets(), v6.port()),
+            std::net::SocketAddr::V6(v6) => Self::V6(v6.ip().octets(), v6.port(), v6.scope_id()),
         }
     }
 }
@@ -152,12 +155,9 @@ impl TryFrom<UdpPeerAddr> for std::net::SocketAddr {
                 std::net::Ipv4Addr::from(ip),
                 port,
             ))),
-            UdpPeerAddr::V6(ip, port) => Ok(std::net::SocketAddr::V6(std::net::SocketAddrV6::new(
-                std::net::Ipv6Addr::from(ip),
-                port,
-                0,
-                0,
-            ))),
+            UdpPeerAddr::V6(ip, port, scope_id) => Ok(std::net::SocketAddr::V6(
+                std::net::SocketAddrV6::new(std::net::Ipv6Addr::from(ip), port, 0, scope_id),
+            )),
             UdpPeerAddr::Virtual(_) => Err(WireError::OutOfBounds),
         }
     }
@@ -438,14 +438,19 @@ pub fn encode_inner_frame(frame: &InnerFrame<'_>, out: &mut Vec<u8>) -> Result<(
     Ok(())
 }
 
-/// Decodes all coalesced [`InnerFrame`]s from a decrypted `Data` payload, rejecting trailing junk.
-pub fn decode_inner_frames<'a>(
+/// Decodes all coalesced [`InnerFrame`]s from a decrypted `Data` payload, enforcing `max_frames`
+/// (from `DecodeBudget::max_messages_per_packet`) and rejecting trailing junk.
+pub fn decode_inner_frames_bounded<'a>(
     plaintext: &'a [u8],
+    max_frames: usize,
     out: &mut Vec<InnerFrame<'a>>,
 ) -> Result<(), WireError> {
     out.clear();
     let mut pos = 0usize;
     while pos < plaintext.len() {
+        if out.len() >= max_frames {
+            return Err(WireError::OutOfBounds);
+        }
         let kind = *plaintext.get(pos).ok_or(WireError::Truncated)?;
         pos += 1;
         match kind {
@@ -541,6 +546,14 @@ pub fn decode_inner_frames<'a>(
         }
     }
     Ok(())
+}
+
+/// Decodes all coalesced [`InnerFrame`]s with the default per-packet frame cap (`64`).
+pub fn decode_inner_frames<'a>(
+    plaintext: &'a [u8],
+    out: &mut Vec<InnerFrame<'a>>,
+) -> Result<(), WireError> {
+    decode_inner_frames_bounded(plaintext, 64, out)
 }
 
 fn parse_reliable_lane(byte: u8) -> Result<Lane, WireError> {

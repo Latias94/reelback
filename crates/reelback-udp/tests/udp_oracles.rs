@@ -37,7 +37,7 @@ fn pump_virtual(
     client: &mut UdpClientCore,
     addrs: (UdpPeerAddr, UdpPeerAddr),
     now: Timestamp,
-    drop_filter: impl Fn(bool, usize, &UdpDatagram) -> bool,
+    mut drop_filter: impl FnMut(bool, usize, &UdpDatagram) -> bool,
     server_events: &mut Vec<TransportEvent>,
     client_events: &mut Vec<TransportEvent>,
 ) {
@@ -103,20 +103,30 @@ fn rfc8439_aead_vector_and_directional_key_separation() {
     assert_eq!(buf.as_slice(), expected_ct.as_slice());
     assert_eq!(tag.as_slice(), expected_tag.as_slice());
 
-    // SessionKeys directional separation, server-salt uniqueness & AAD/tag tamper rejection.
+    // SessionKeys directional separation, server-salt & transcript-tag uniqueness, AAD/tag tamper rejection.
     let keys = SessionKeys::derive(
         &UdpPsk::new([0x5Au8; 32]),
         &[0x11u8; 24],
         &[0x22u8; 24],
         &[0x33u8; 24],
+        &[0x44u8; 16],
     );
     let keys_diff_salt = SessionKeys::derive(
         &UdpPsk::new([0x5Au8; 32]),
         &[0x11u8; 24],
         &[0x22u8; 24],
         &[0x34u8; 24],
+        &[0x44u8; 16],
+    );
+    let keys_diff_tag = SessionKeys::derive(
+        &UdpPsk::new([0x5Au8; 32]),
+        &[0x11u8; 24],
+        &[0x22u8; 24],
+        &[0x33u8; 24],
+        &[0x45u8; 16],
     );
     assert_ne!(keys.conn_id(), keys_diff_salt.conn_id());
+    assert_ne!(keys.conn_id(), keys_diff_tag.conn_id());
     let mut msg = b"reelback-udp-payload".to_vec();
     let tag = keys
         .encrypt_in_place_detached(Direction::ClientToServer, 42, b"header-aad", &mut msg)
@@ -716,7 +726,8 @@ fn audit_p0_post_disconnect_replay_blocked_and_ordered_hol_never_deadlocks() {
     //    zero post-disconnect resurrection, and zero AuthHook calls on replayed `ClientConnect`.
     let psk = UdpPsk::new([0x61u8; 32]);
     let mut cfg = UdpConfig::default();
-    cfg.reliable.max_ordered_pending_bytes = 256;
+    // 2 OOO messages × (128 B payload + 64 B slot + 32 B part) = 448 B exact cap.
+    cfg.reliable.max_ordered_pending_bytes = 448;
     cfg.reliable.initial_rto_us = 25_000;
     cfg.reliable.min_rto_us = 15_000;
     cfg.reliable.fragment_ttl_us = 150_000; // short bulk TTL; ordered stream must NOT silently evict!
@@ -942,7 +953,8 @@ fn ordered_multipart_never_silently_evicts_past_bulk_ttl_and_enforces_unified_bu
     let psk = UdpPsk::new([0x92u8; 32]);
     let mut cfg = UdpConfig::default();
     cfg.reliable.max_chunk_payload = 256;
-    cfg.reliable.max_ordered_pending_bytes = 700;
+    // 1 OOO 3-part 600 B msg = 600 + 64 + 3*32 = 760 B; 2 OOO msgs = 1520 B > 900 B cap!
+    cfg.reliable.max_ordered_pending_bytes = 900;
     cfg.reliable.fragment_ttl_us = 100_000; // 100ms bulk TTL
     cfg.reliable.initial_rto_us = 500_000; // slow RTO so msg 1 stays missing past 100ms bulk TTL
     cfg.reliable.min_rto_us = 400_000;
@@ -1034,4 +1046,107 @@ fn ordered_multipart_never_silently_evicts_past_bulk_ttl_and_enforces_unified_bu
         }
     }
     assert_eq!(received, vec![m1, m2, m3]);
+}
+
+#[test]
+fn p0_fallback_ratchets_client_nonce_and_lost_auth_reject_recovers_cached() {
+    let psk = UdpPsk::new([0x51u8; 32]);
+    let cfg = UdpConfig::default();
+    let server_addr = UdpPeerAddr::Virtual(400);
+    let client_addr = UdpPeerAddr::Virtual(401);
+
+    // 1. P0-1: Fallback from ConnectSent -> HelloSent MUST ratchet `client_nonce` so MITM
+    //    flipping a bit in `CookieChallenge.cookie` can NEVER observe two `ClientConnect`s
+    //    with the same `client_nonce` or AEAD key!
+    let mut client = UdpClientCore::new(
+        server_addr,
+        psk.clone(),
+        [0x12u8; 24],
+        b"secret-claim".to_vec(),
+        cfg.clone(),
+        Timestamp::ZERO,
+    );
+    let hello1 = client.drain_outbound().pop().unwrap();
+    let nonce1 = hello1.payload[1..25].to_vec();
+    let fake_ch = reelback_udp::wire::encode_cookie_challenge(
+        1,
+        &[0x12u8; 24],
+        &[0xAAu8; 24],
+        &[0xFFu8; 16],
+    );
+    client.receive_datagram(server_addr, &fake_ch, Timestamp::from_millis(10));
+    let _connect1 = client.drain_outbound().pop().unwrap();
+
+    // Advance past 3 retry intervals so client falls back to HelloSent.
+    let mut cev = Vec::new();
+    let mut fallback_hello = None;
+    for step in 1u64..=4 {
+        client.poll(
+            Timestamp::from_millis(10 + step * 210),
+            &mut cev,
+            PollBudget::default(),
+        );
+        for d in client.drain_outbound() {
+            if d.payload.first() == Some(&reelback_udp::wire::TAG_CLIENT_HELLO) {
+                fallback_hello = Some(d);
+            }
+        }
+    }
+    let hello2 = fallback_hello.expect("client must fall back to ClientHello");
+    let nonce2 = hello2.payload[1..25].to_vec();
+    assert_ne!(
+        nonce1, nonce2,
+        "ConnectSent -> HelloSent fallback MUST ratchet client_nonce to prevent AEAD key reuse"
+    );
+
+    // 2. P1-6: If the server's first `AuthReject` datagram is dropped in flight, the client's
+    //    retried `HandshakeConfirm` must still receive the cached `AuthReject(403)` verbatim!
+    let mut server = UdpServerCore::new(
+        psk.clone(),
+        [0x77u8; 32],
+        RejectingAuth(403),
+        cfg.clone(),
+        Timestamp::ZERO,
+    );
+    let mut bad_client = UdpClientCore::new(
+        server_addr,
+        psk,
+        [0x88u8; 24],
+        b"wrong-token".to_vec(),
+        cfg,
+        Timestamp::ZERO,
+    );
+    let mut sev = Vec::new();
+    cev.clear();
+    let mut dropped_first_reject = false;
+    for step in 0u64..10 {
+        let now = Timestamp::from_millis(step * 210);
+        pump_virtual(
+            &mut server,
+            &mut bad_client,
+            (server_addr, client_addr),
+            now,
+            |c2s, _, d| {
+                // Drop the very first server TAG_DATA (which carries AuthReject(403))!
+                if !c2s && d.payload.first() == Some(&TAG_DATA) && !dropped_first_reject {
+                    dropped_first_reject = true;
+                    return true;
+                }
+                false
+            },
+            &mut sev,
+            &mut cev,
+        );
+    }
+    assert!(dropped_first_reject);
+    assert!(
+        cev.iter().any(|e| matches!(
+            e,
+            TransportEvent::Disconnected {
+                reason: DisconnectReason::AuthRejected(403),
+                ..
+            }
+        )),
+        "lost AuthReject must be recovered verbatim via cached Rejected pending entry"
+    );
 }

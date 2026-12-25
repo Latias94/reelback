@@ -10,6 +10,19 @@ use tokio::{
     time::timeout,
 };
 
+const RESPONSE_204: &[u8] = b"HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, OPTIONS\r\nAccess-Control-Allow-Headers: *\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n";
+const RESPONSE_404: &[u8] = b"HTTP/1.1 404 Not Found\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, OPTIONS\r\nAccess-Control-Allow-Headers: *\r\nCache-Control: no-store\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
+const RESPONSE_431: &[u8] = b"HTTP/1.1 431 Request Header Fields Too Large\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, OPTIONS\r\nAccess-Control-Allow-Headers: *\r\nCache-Control: no-store\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
+
+fn build_ok_response(json: &str) -> Arc<[u8]> {
+    format!(
+        "HTTP/1.1 200 OK\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, OPTIONS\r\nAccess-Control-Allow-Headers: *\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{json}",
+        json.len()
+    )
+    .into_bytes()
+    .into()
+}
+
 /// HTTP server for browser WebTransport pin discovery. Dropping the handle stops
 /// the listener and cancels in-flight requests. The JSON valid_days field is the
 /// browser's 14-day ceiling. Generated identities have a shorter lifetime for skew.
@@ -33,7 +46,7 @@ impl CertBootstrapServer {
         let _guard = rt.enter();
         let listener = TcpListener::from_std(socket).map_err(WebTransportError::Io)?;
         let (shutdown, mut stop) = watch::channel(false);
-        let json = Arc::<str>::from(cert_json(identity.cert_sha256()));
+        let ok_response = build_ok_response(&cert_json(identity.cert_sha256()));
         rt.spawn(async move {
             let mut requests = JoinSet::new();
             loop {
@@ -44,9 +57,9 @@ impl CertBootstrapServer {
                     accepted = listener.accept(), if requests.len() < 64 => {
                         match accepted {
                             Ok((stream, _)) => {
-                                let json = json.clone();
+                                let ok_response = Arc::clone(&ok_response);
                                 requests.spawn(async move {
-                                    let _ = timeout(Duration::from_secs(2), serve(stream, &json)).await;
+                                    let _ = timeout(Duration::from_secs(2), serve(stream, &ok_response)).await;
                                 });
                             }
                             Err(err)
@@ -76,7 +89,8 @@ impl CertBootstrapServer {
     }
 
     /// Listening address, including the port chosen for a port-zero bind.
-    pub fn local_addr(&self) -> SocketAddr {
+    #[must_use]
+    pub const fn local_addr(&self) -> SocketAddr {
         self.local_addr
     }
 }
@@ -114,12 +128,15 @@ fn cert_json(hash: [u8; 32]) -> String {
     )
 }
 
-async fn serve(mut stream: impl AsyncRead + AsyncWrite + Unpin, json: &str) -> io::Result<()> {
+async fn serve(
+    mut stream: impl AsyncRead + AsyncWrite + Unpin,
+    ok_response: &[u8],
+) -> io::Result<()> {
     let mut buffer = [0u8; 4096];
     let mut used = 0;
-    let (status, body) = loop {
+    let response: &[u8] = loop {
         let Some(dst) = buffer.get_mut(used..).filter(|s| !s.is_empty()) else {
-            break ("431 Request Header Fields Too Large", "");
+            break RESPONSE_431;
         };
         let n = stream.read(dst).await?;
         if n == 0 {
@@ -138,23 +155,13 @@ async fn serve(mut stream: impl AsyncRead + AsyncWrite + Unpin, json: &str) -> i
                 .and_then(|idx| head.get(..idx))
                 .filter(|line| !line.contains(&b'\r') && !line.contains(&b'\n'));
             break match line {
-                Some(b"GET /cert-hash HTTP/1.1" | b"GET /cert-hash HTTP/1.0") => ("200 OK", json),
-                Some(b"OPTIONS /cert-hash HTTP/1.1" | b"OPTIONS /cert-hash HTTP/1.0") => {
-                    ("204 No Content", "")
-                }
-                _ => ("404 Not Found", ""),
+                Some(b"GET /cert-hash HTTP/1.1" | b"GET /cert-hash HTTP/1.0") => ok_response,
+                Some(b"OPTIONS /cert-hash HTTP/1.1" | b"OPTIONS /cert-hash HTTP/1.0") => RESPONSE_204,
+                _ => RESPONSE_404,
             };
         }
     };
-    let length = if status.starts_with("204") {
-        String::new()
-    } else {
-        format!("Content-Length: {}\r\n", body.len())
-    };
-    let response = format!(
-        "HTTP/1.1 {status}\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, OPTIONS\r\nAccess-Control-Allow-Headers: *\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nConnection: close\r\n{length}\r\n{body}"
-    );
-    stream.write_all(response.as_bytes()).await?;
+    stream.write_all(response).await?;
     let _ = stream.shutdown().await;
     Ok(())
 }
@@ -189,7 +196,7 @@ mod tests {
     #[tokio::test]
     async fn in_memory_http_contract_and_header_limit() {
         let identity = SelfSignedIdentity::build_dev_lan(["localhost"], 13).unwrap();
-        let json = cert_json(identity.cert_sha256());
+        let ok_response = build_ok_response(&cert_json(identity.cert_sha256()));
         for (request, expected) in [
             (&b"GET /cert-hash HTTP/1.1\r\n\r\n"[..], "200 OK"),
             (b"OPTIONS /cert-hash HTTP/1.1\r\n\r\n", "204 No Content"),
@@ -203,7 +210,7 @@ mod tests {
                 client.read_to_string(&mut text).await.unwrap();
                 text
             };
-            let (result, response) = tokio::join!(serve(server, &json), exchange);
+            let (result, response) = tokio::join!(serve(server, &ok_response), exchange);
             result.unwrap();
             assert!(response.starts_with(&format!("HTTP/1.1 {expected}")));
             assert!(response.contains("Access-Control-Allow-Origin: *"));

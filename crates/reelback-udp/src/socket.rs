@@ -29,20 +29,15 @@ fn os_random_bytes<const N: usize>() -> io::Result<[u8; N]> {
 fn is_ignorable_recv_err(err: &io::Error) -> bool {
     if matches!(
         err.kind(),
-        io::ErrorKind::Interrupted | io::ErrorKind::ConnectionReset
+        io::ErrorKind::Interrupted
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionRefused
     ) {
         return true;
     }
     #[cfg(windows)]
-    if err.raw_os_error() == Some(10040) {
-        return true;
-    }
-    #[cfg(target_os = "linux")]
-    if err.raw_os_error() == Some(90) {
-        return true;
-    }
-    #[cfg(target_os = "macos")]
-    if err.raw_os_error() == Some(40) {
+    if matches!(err.raw_os_error(), Some(10040 | 10052)) {
+        // WSAEMSGSIZE (10040) on oversized datagram; WSAENETRESET (10052) on ICMP TTL/reset.
         return true;
     }
     false
@@ -91,7 +86,7 @@ impl<A: AuthHook> UdpServerDriver<A> {
         self.core.active_session_count()
     }
 
-    fn pump_socket_rx(&mut self, now: Timestamp) {
+    fn pump_socket_rx(&mut self, now: Timestamp) -> bool {
         for _ in 0..self.max_rx_per_poll {
             match self.socket.recv_from(&mut self.rx_buf) {
                 Ok((n, src)) => {
@@ -101,10 +96,11 @@ impl<A: AuthHook> UdpServerDriver<A> {
                     }
                 }
                 Err(err) if is_ignorable_recv_err(&err) => continue,
-                Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
-                Err(_) => break,
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => return false,
+                Err(_) => return false,
             }
         }
+        true
     }
 
     fn pump_socket_tx(&mut self) {
@@ -124,9 +120,16 @@ impl<A: AuthHook> TransportDriver for UdpServerDriver<A> {
         events: &mut Vec<TransportEvent>,
         budget: PollBudget,
     ) -> PollOutcome {
-        self.pump_socket_rx(now);
-        let outcome = self.core.poll(now, events, budget);
+        let rx_saturated = self.pump_socket_rx(now);
+        let mut outcome = self.core.poll(now, events, budget);
         self.pump_socket_tx();
+        if rx_saturated {
+            outcome.merge(PollOutcome {
+                next_wakeup: Some(now),
+                has_pending_work: true,
+                blocked_event_min_bytes: None,
+            });
+        }
         outcome
     }
 
@@ -217,7 +220,7 @@ impl UdpClientDriver {
         self.socket.local_addr()
     }
 
-    fn pump_socket_rx(&mut self, now: Timestamp) {
+    fn pump_socket_rx(&mut self, now: Timestamp) -> bool {
         for _ in 0..self.max_rx_per_poll {
             match self.socket.recv_from(&mut self.rx_buf) {
                 Ok((n, src)) => {
@@ -227,10 +230,11 @@ impl UdpClientDriver {
                     }
                 }
                 Err(err) if is_ignorable_recv_err(&err) => continue,
-                Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
-                Err(_) => break,
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => return false,
+                Err(_) => return false,
             }
         }
+        true
     }
 
     fn pump_socket_tx(&mut self) {
@@ -250,9 +254,16 @@ impl TransportDriver for UdpClientDriver {
         events: &mut Vec<TransportEvent>,
         budget: PollBudget,
     ) -> PollOutcome {
-        self.pump_socket_rx(now);
-        let outcome = self.core.poll(now, events, budget);
+        let rx_saturated = self.pump_socket_rx(now);
+        let mut outcome = self.core.poll(now, events, budget);
         self.pump_socket_tx();
+        if rx_saturated {
+            outcome.merge(PollOutcome {
+                next_wakeup: Some(now),
+                has_pending_work: true,
+                blocked_event_min_bytes: None,
+            });
+        }
         outcome
     }
 
