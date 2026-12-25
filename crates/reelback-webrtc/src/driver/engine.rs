@@ -683,6 +683,7 @@ impl WebRtcEngine {
         let limits = sess.limits;
         if !self.push_event(TransportEvent::Connected {
             session: session_id,
+            peer_id: Some(accepted.peer_id),
             capabilities: caps,
             limits,
         }) {
@@ -846,6 +847,7 @@ impl WebRtcEngine {
                 };
                 if !self.push_event(TransportEvent::Connected {
                     session: session_id,
+                    peer_id: None,
                     capabilities: caps,
                     limits,
                 }) {
@@ -1413,6 +1415,7 @@ impl WebRtcEngine {
         PollOutcome {
             next_wakeup,
             has_pending_work: !self.pending_events.is_empty() || any_undrained,
+            blocked_event_min_bytes: None,
         }
     }
 

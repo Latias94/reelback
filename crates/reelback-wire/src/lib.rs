@@ -93,8 +93,8 @@ pub use quant::{
 };
 pub use schema::{
     ComponentId, ComponentSchema, FieldBitStats, FieldDesc, FieldKind, ReplicateShadow,
-    SchemaFingerprint, StateEncoding, ViewMask, decode_component, diff_component_words,
-    encode_component_delta, encode_component_delta_prevalidated,
+    SchemaFingerprint, StateEncoding, TypedComponent, ViewMask, decode_component,
+    diff_component_words, encode_component_delta, encode_component_delta_prevalidated,
     encode_component_delta_prevalidated_profiled, encode_component_delta_profiled,
     encode_component_full, encode_component_full_prevalidated,
     encode_component_full_prevalidated_profiled, encode_component_full_profiled,

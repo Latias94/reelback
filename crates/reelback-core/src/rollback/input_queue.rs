@@ -399,13 +399,16 @@ pub fn pack_adaptive_input_bundle<I: Clone>(
     capabilities: &TransportCapabilities,
     limits: InputBundleLimits,
 ) -> Vec<(BeforeFrame, I)> {
+    let Some(avail_bytes) = limits.max_payload_bytes.checked_sub(limits.header_bytes) else {
+        return Vec::new();
+    };
     if local_history.is_empty()
         || limits.per_frame_bytes == 0
-        || limits.max_payload_bytes < limits.header_bytes + limits.per_frame_bytes
+        || avail_bytes < limits.per_frame_bytes
     {
         return Vec::new();
     }
-    let mtu_cap = (limits.max_payload_bytes - limits.header_bytes) / limits.per_frame_bytes;
+    let mtu_cap = avail_bytes / limits.per_frame_bytes;
     let eff_redundancy =
         usize::from(capabilities.effective_input_redundancy(limits.desired_redundancy));
     let is_reliable_fallback = matches!(
@@ -424,10 +427,7 @@ pub fn pack_adaptive_input_bundle<I: Clone>(
     if is_reliable_fallback {
         // TCP/WebSocket is already reliable & ordered: emit strictly the next unsent frame
         // (`> last_sent_reliable`) without re-sending in-flight frames awaiting `InputAck`.
-        for (&frame, input) in local_history {
-            if frame < floor_frame {
-                continue;
-            }
+        for (&frame, input) in local_history.range(floor_frame..) {
             if peer_ack.last_sent_reliable.is_none_or(|sent| frame > sent)
                 && !peer_ack.is_acked(floor_frame, frame)
             {
@@ -437,39 +437,42 @@ pub fn pack_adaptive_input_bundle<I: Clone>(
         return Vec::new();
     }
 
-    let mut unacked: Vec<(BeforeFrame, I)> = Vec::new();
-    for (&frame, input) in local_history {
-        if !peer_ack.is_acked(floor_frame, frame) {
-            unacked.push((frame, input.clone()));
-        }
-    }
+    // Select only from `floor_frame..` without cloning the entire unacked history:
+    // prioritize the newest unacked frame (if budget >= 2) plus the oldest unacked gaps up to `budget`.
+    let newest_unacked = local_history
+        .range(floor_frame..)
+        .rev()
+        .find(|&(&frame, _)| !peer_ack.is_acked(floor_frame, frame));
 
-    if unacked.is_empty() {
+    let Some((&newest_frame, newest_val)) = newest_unacked else {
+        // All frames at or above `floor_frame` are ACKed: send the newest live frame `>= floor_frame`
+        // (never falling back to stale history strictly below `floor_frame`).
         return local_history
-            .iter()
+            .range(floor_frame..)
             .next_back()
             .map(|(&f, v)| vec![(f, v.clone())])
             .unwrap_or_default();
-    }
+    };
 
     let mut out = Vec::with_capacity(budget);
-    if let Some(oldest) = unacked.first() {
-        out.push(oldest.clone());
-    }
-    if budget >= 2
-        && let Some(newest) = unacked.last()
-        && out.first().is_none_or(|(f, _)| *f != newest.0)
-    {
-        out.push(newest.clone());
-    }
-    for item in unacked.into_iter().skip(1) {
-        if out.len() >= budget {
+    let oldest_limit = if budget >= 2 { budget - 1 } else { 1 };
+    let mut included_newest = false;
+
+    for (&frame, input) in local_history.range(floor_frame..) {
+        if out.len() >= oldest_limit {
             break;
         }
-        if !out.iter().any(|(f, _)| *f == item.0) {
-            out.push(item);
+        if !peer_ack.is_acked(floor_frame, frame) {
+            if frame == newest_frame {
+                included_newest = true;
+            }
+            out.push((frame, input.clone()));
         }
     }
-    out.sort_unstable_by_key(|(f, _)| *f);
+    if budget >= 2 && !included_newest {
+        out.push((newest_frame, newest_val.clone()));
+    }
+    // `local_history` iterates in ascending frame order and `newest_frame` is strictly the maximum
+    // unacked frame, so `out` is already strictly sorted & duplicate-free.
     out
 }

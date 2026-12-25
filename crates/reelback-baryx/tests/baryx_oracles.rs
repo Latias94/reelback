@@ -774,6 +774,13 @@ mod tests_3d_extensions {
             self.character.restore_state(bytes)?;
             Ok(())
         }
+
+        fn register_custom_constraints(
+            &self,
+            registry: &mut baryx_3d::CustomConstraintRegistry3d,
+        ) -> Result<(), PhysicsError> {
+            self.vehicle.register_codec(registry)
+        }
     }
 
     #[test]

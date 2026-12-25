@@ -21,9 +21,9 @@ use crate::identity::{PeerId, SessionId};
 use crate::timeline::Timestamp;
 use crate::transport::{
     AuthHook, BulkCapability, DisconnectReason, InboundMessage, Lane, OutboundMessage,
-    PayloadLimits, PollBudget, PollOutcome, RejectedMessage, ReliabilityOwner, SendError,
-    TransportCapabilities, TransportDriver, TransportEvent, TransportTelemetry,
-    UnreliableCapability,
+    PayloadLimits, PollBudget, PollBudgetDecision, PollBudgetTracker, PollOutcome, RejectedMessage,
+    ReliabilityOwner, SendError, SessionIdAllocator, TransportCapabilities, TransportDriver,
+    TransportEvent, TransportTelemetry, UnreliableCapability,
 };
 
 /// Configuration governing [`InMemoryServerDriver`] and its paired [`InMemoryClientDriver`]s.
@@ -51,6 +51,7 @@ impl Default for InMemoryConfig {
 enum DirectedEvent {
     Connecting(Vec<u8>),
     Connected {
+        peer_id: Option<PeerId>,
         capabilities: TransportCapabilities,
         limits: PayloadLimits,
     },
@@ -69,10 +70,6 @@ impl DirectedEvent {
             Self::Message { payload, .. } => payload.len(),
             Self::Connected { .. } | Self::PayloadLimitsChanged(_) | Self::Disconnected(_) => 0,
         }
-    }
-
-    fn is_message(&self) -> bool {
-        matches!(self, Self::Message { .. })
     }
 }
 
@@ -154,66 +151,64 @@ impl InMemorySession {
         !self.server_open && !self.client_open && server_done && client_done
     }
 
-    fn sync_lane_queues(&mut self) {
-        let mut s_cnt = [0usize; 3];
-        let mut s_bytes = [0usize; 3];
-        for ev in &self.to_client_events {
-            if let DirectedEvent::Message { lane, payload } = ev {
-                let i = lane.index();
-                if let Some(c) = s_cnt.get_mut(i) {
-                    *c += 1;
-                }
-                if let Some(b) = s_bytes.get_mut(i) {
-                    *b = b.saturating_add(payload.len());
-                }
-            }
+    fn record_to_client_enqueue(&mut self, lane: Lane, bytes: usize) {
+        self.pending_to_client_msgs = self.pending_to_client_msgs.saturating_add(1);
+        if let Some(lt) = self.server_telemetry.lanes.get_mut(lane.index()) {
+            lt.queued_messages = lt.queued_messages.saturating_add(1);
+            lt.queued_bytes = lt.queued_bytes.saturating_add(bytes);
+            lt.software_retransmits = 0;
         }
-        for i in 0..3 {
-            if let (Some(lt), Some(&c), Some(&b)) = (
-                self.server_telemetry.lanes.get_mut(i),
-                s_cnt.get(i),
-                s_bytes.get(i),
-            ) {
-                lt.queued_messages = c;
-                lt.queued_bytes = b;
-                lt.software_retransmits = 0;
-            }
-        }
+    }
 
-        let mut c_cnt = [0usize; 3];
-        let mut c_bytes = [0usize; 3];
-        for ev in &self.to_server_events {
-            if let DirectedEvent::Message { lane, payload } = ev {
-                let i = lane.index();
-                if let Some(c) = c_cnt.get_mut(i) {
-                    *c += 1;
-                }
-                if let Some(b) = c_bytes.get_mut(i) {
-                    *b = b.saturating_add(payload.len());
-                }
-            }
+    fn record_to_client_dequeue(&mut self, lane: Lane, bytes: usize) {
+        self.pending_to_client_msgs = self.pending_to_client_msgs.saturating_sub(1);
+        if let Some(lt) = self.server_telemetry.lanes.get_mut(lane.index()) {
+            lt.queued_messages = lt.queued_messages.saturating_sub(1);
+            lt.queued_bytes = lt.queued_bytes.saturating_sub(bytes);
         }
-        for i in 0..3 {
-            if let (Some(lt), Some(&c), Some(&b)) = (
-                self.client_telemetry.lanes.get_mut(i),
-                c_cnt.get(i),
-                c_bytes.get(i),
-            ) {
-                lt.queued_messages = c;
-                lt.queued_bytes = b;
-                lt.software_retransmits = 0;
-            }
+    }
+
+    fn clear_to_client_lane_queues(&mut self) {
+        self.pending_to_client_msgs = 0;
+        for lt in &mut self.server_telemetry.lanes {
+            lt.queued_messages = 0;
+            lt.queued_bytes = 0;
+        }
+    }
+
+    fn record_to_server_enqueue(&mut self, lane: Lane, bytes: usize) {
+        self.pending_to_server_msgs = self.pending_to_server_msgs.saturating_add(1);
+        if let Some(lt) = self.client_telemetry.lanes.get_mut(lane.index()) {
+            lt.queued_messages = lt.queued_messages.saturating_add(1);
+            lt.queued_bytes = lt.queued_bytes.saturating_add(bytes);
+            lt.software_retransmits = 0;
+        }
+    }
+
+    fn record_to_server_dequeue(&mut self, lane: Lane, bytes: usize) {
+        self.pending_to_server_msgs = self.pending_to_server_msgs.saturating_sub(1);
+        if let Some(lt) = self.client_telemetry.lanes.get_mut(lane.index()) {
+            lt.queued_messages = lt.queued_messages.saturating_sub(1);
+            lt.queued_bytes = lt.queued_bytes.saturating_sub(bytes);
+        }
+    }
+
+    fn clear_to_server_lane_queues(&mut self) {
+        self.pending_to_server_msgs = 0;
+        for lt in &mut self.client_telemetry.lanes {
+            lt.queued_messages = 0;
+            lt.queued_bytes = 0;
         }
     }
 }
 
 struct InMemoryHub {
     config: InMemoryConfig,
-    next_session_index: u32,
-    next_session_gen: u32,
+    id_alloc: SessionIdAllocator,
     server_alive: bool,
     poll_cursor: usize,
     sessions: BTreeMap<SessionId, InMemorySession>,
+    poll_ids_scratch: Vec<SessionId>,
 }
 
 impl InMemoryHub {
@@ -236,15 +231,15 @@ impl InMemoryHub {
         self.sessions.values().filter(|s| s.is_live()).count()
     }
 
+    fn max_retained_sessions(&self) -> usize {
+        self.config.max_sessions.saturating_mul(4).max(16)
+    }
+
     fn alloc_session_id(&mut self) -> SessionId {
-        let mut idx = self.next_session_index.max(1);
-        while self.sessions.keys().any(|s| s.index == idx) {
-            idx = idx.wrapping_add(1).max(1);
-        }
-        self.next_session_index = idx.wrapping_add(1).max(1);
-        let gen_val = self.next_session_gen.max(1);
-        self.next_session_gen = gen_val.wrapping_add(1).max(1);
-        SessionId::new(idx, gen_val)
+        let sessions = &self.sessions;
+        self.id_alloc
+            .alloc_unused(|idx| sessions.keys().any(|s| s.index == idx))
+            .unwrap_or_else(|| self.id_alloc.alloc())
     }
 
     fn validate_send_limits(
@@ -309,7 +304,9 @@ impl InMemoryConnector {
             let sid = hub.alloc_session_id();
             if !hub.server_alive {
                 Err((sid, DisconnectReason::TransportFault(2)))
-            } else if hub.live_session_count() >= hub.config.max_sessions {
+            } else if hub.live_session_count() >= hub.config.max_sessions
+                || hub.sessions.len() >= hub.max_retained_sessions()
+            {
                 Err((sid, DisconnectReason::TransportFault(1)))
             } else {
                 Ok(sid)
@@ -367,7 +364,9 @@ impl InMemoryConnector {
                 DisconnectReason::TransportFault(2),
             );
         }
-        if hub.live_session_count() >= hub.config.max_sessions {
+        if hub.live_session_count() >= hub.config.max_sessions
+            || hub.sessions.len() >= hub.max_retained_sessions()
+        {
             return Self::rejected_client(
                 Rc::clone(&self.hub),
                 session_id,
@@ -379,12 +378,14 @@ impl InMemoryConnector {
         let caps = hub.capabilities_for(limits);
         let mut sess = InMemorySession::new(peer_id, limits);
         sess.to_client_events.push_back(DirectedEvent::Connected {
+            peer_id: None,
             capabilities: caps,
             limits,
         });
         sess.to_server_events
             .push_back(DirectedEvent::Connecting(auth_payload));
         sess.to_server_events.push_back(DirectedEvent::Connected {
+            peer_id: Some(peer_id),
             capabilities: caps,
             limits,
         });
@@ -459,11 +460,11 @@ impl InMemoryServerDriver {
         Self {
             hub: Rc::new(RefCell::new(InMemoryHub {
                 config,
-                next_session_index: 1,
-                next_session_gen: 1,
+                id_alloc: SessionIdAllocator::new(),
                 server_alive: true,
                 poll_cursor: 0,
                 sessions: BTreeMap::new(),
+                poll_ids_scratch: Vec::new(),
             })),
             auth: Rc::new(RefCell::new(Box::new(auth))),
         }
@@ -520,22 +521,25 @@ impl TransportDriver for InMemoryServerDriver {
         let Ok(mut hub) = self.hub.try_borrow_mut() else {
             return PollOutcome::default();
         };
-        let session_ids: Vec<SessionId> = hub.sessions.keys().copied().collect();
+        let mut session_ids = core::mem::take(&mut hub.poll_ids_scratch);
+        session_ids.clear();
+        session_ids.extend(hub.sessions.keys().copied());
         let count = session_ids.len();
         if count == 0 {
+            hub.poll_ids_scratch = session_ids;
             return PollOutcome::default();
         }
 
-        let mut emitted_events = 0usize;
-        let mut emitted_bytes = 0usize;
+        let mut tracker = PollBudgetTracker::new(budget);
         let mut has_pending_work = false;
         let start = hub.poll_cursor % count;
         let mut next_cursor = (start + 1) % count;
 
-        // Round-robin fair polling across sessions: each session pops 1 event per round so
-        // no busy session can starve higher-ID sessions under tight `PollBudget`.
+        // Round-robin fair polling across sessions: each session pops 1 event per round;
+        // if a session's front event exceeds remaining byte budget, skip it cleanly and continue
+        // serving sibling sessions so one large payload never starves other clients (`TD-07`).
         let mut made_progress = true;
-        while made_progress {
+        while made_progress && !tracker.events_exhausted() {
             made_progress = false;
             for offset in 0..count {
                 let idx = (start + offset) % count;
@@ -550,18 +554,22 @@ impl TransportDriver for InMemoryServerDriver {
                     continue;
                 };
                 let cost = front.byte_cost();
-                if emitted_events >= budget.max_events
-                    || (cost > 0 && emitted_bytes.saturating_add(cost) > budget.max_bytes)
-                {
-                    has_pending_work = true;
-                    next_cursor = idx;
-                    made_progress = false;
-                    break;
+                match tracker.try_consume(cost) {
+                    PollBudgetDecision::Accept => {}
+                    PollBudgetDecision::EventsExhausted => {
+                        has_pending_work = true;
+                        next_cursor = idx;
+                        made_progress = false;
+                        break;
+                    }
+                    PollBudgetDecision::BytesExhausted
+                    | PollBudgetDecision::OversizedForBudget { .. } => {
+                        has_pending_work = true;
+                        continue;
+                    }
                 }
                 if let Some(ev) = sess.to_server_events.pop_front() {
                     made_progress = true;
-                    emitted_events += 1;
-                    emitted_bytes = emitted_bytes.saturating_add(cost);
                     next_cursor = (idx + 1) % count;
                     match ev {
                         DirectedEvent::Connecting(auth_payload) => {
@@ -571,11 +579,13 @@ impl TransportDriver for InMemoryServerDriver {
                             });
                         }
                         DirectedEvent::Connected {
+                            peer_id,
                             capabilities,
                             limits,
                         } => {
                             events.push(TransportEvent::Connected {
                                 session: sid,
+                                peer_id,
                                 capabilities,
                                 limits,
                             });
@@ -587,12 +597,10 @@ impl TransportDriver for InMemoryServerDriver {
                             });
                         }
                         DirectedEvent::Message { lane, payload } => {
-                            sess.pending_to_server_msgs =
-                                sess.pending_to_server_msgs.saturating_sub(1);
-                            sess.server_telemetry.rx_bytes = sess
-                                .server_telemetry
-                                .rx_bytes
-                                .saturating_add(payload.len() as u64);
+                            let len = payload.len();
+                            sess.record_to_server_dequeue(lane, len);
+                            sess.server_telemetry.rx_bytes =
+                                sess.server_telemetry.rx_bytes.saturating_add(len as u64);
                             events.push(TransportEvent::Message(InboundMessage {
                                 session: sid,
                                 lane,
@@ -603,14 +611,13 @@ impl TransportDriver for InMemoryServerDriver {
                         DirectedEvent::Disconnected(reason) => {
                             sess.server_disconnect_delivered = true;
                             sess.to_server_events.clear();
-                            sess.pending_to_server_msgs = 0;
+                            sess.clear_to_server_lane_queues();
                             events.push(TransportEvent::Disconnected {
                                 session: sid,
                                 reason,
                             });
                         }
                     }
-                    sess.sync_lane_queues();
                 }
             }
         }
@@ -622,11 +629,13 @@ impl TransportDriver for InMemoryServerDriver {
                 .any(|s| !s.to_server_events.is_empty());
         }
         hub.poll_cursor = next_cursor;
+        hub.poll_ids_scratch = session_ids;
         hub.reap_closed();
 
         PollOutcome {
             next_wakeup: None,
             has_pending_work,
+            blocked_event_min_bytes: tracker.blocked_event_min_bytes(),
         }
     }
 
@@ -661,16 +670,13 @@ impl TransportDriver for InMemoryServerDriver {
                 error: SendError::WouldBlock,
             });
         }
-        sess.server_telemetry.tx_bytes = sess
-            .server_telemetry
-            .tx_bytes
-            .saturating_add(message.payload.len() as u64);
-        sess.pending_to_client_msgs += 1;
+        let len = message.payload.len();
+        sess.server_telemetry.tx_bytes = sess.server_telemetry.tx_bytes.saturating_add(len as u64);
+        sess.record_to_client_enqueue(message.lane, len);
         sess.to_client_events.push_back(DirectedEvent::Message {
             lane: message.lane,
             payload: message.payload,
         });
-        sess.sync_lane_queues();
         Ok(())
     }
 
@@ -763,23 +769,22 @@ impl TransportDriver for InMemoryClientDriver {
         events: &mut Vec<TransportEvent>,
         budget: PollBudget,
     ) -> PollOutcome {
-        let mut emitted_events = 0usize;
-        let mut emitted_bytes = 0usize;
+        let mut tracker = PollBudgetTracker::new(budget);
         let mut has_pending_work = false;
 
         if !self.admitted {
             while let Some(ev) = self.rejected_events.pop_front() {
-                if emitted_events >= budget.max_events {
+                if !matches!(tracker.try_consume(0), PollBudgetDecision::Accept) {
                     self.rejected_events.push_front(ev);
                     has_pending_work = true;
                     break;
                 }
-                emitted_events += 1;
                 events.push(ev);
             }
             return PollOutcome {
                 next_wakeup: None,
                 has_pending_work,
+                blocked_event_min_bytes: tracker.blocked_event_min_bytes(),
             };
         }
 
@@ -790,23 +795,20 @@ impl TransportDriver for InMemoryClientDriver {
             sess.client_telemetry.sampled_at = now;
             while let Some(front) = sess.to_client_events.front() {
                 let cost = front.byte_cost();
-                if emitted_events >= budget.max_events
-                    || (cost > 0 && emitted_bytes.saturating_add(cost) > budget.max_bytes)
-                {
+                if !matches!(tracker.try_consume(cost), PollBudgetDecision::Accept) {
                     has_pending_work = true;
                     break;
                 }
                 if let Some(ev) = sess.to_client_events.pop_front() {
-                    emitted_events += 1;
-                    emitted_bytes = emitted_bytes.saturating_add(cost);
-                    let was_msg = ev.is_message();
                     match ev {
                         DirectedEvent::Connected {
+                            peer_id,
                             capabilities,
                             limits,
                         } => {
                             events.push(TransportEvent::Connected {
                                 session: self.session_id,
+                                peer_id,
                                 capabilities,
                                 limits,
                             });
@@ -818,14 +820,10 @@ impl TransportDriver for InMemoryClientDriver {
                             });
                         }
                         DirectedEvent::Message { lane, payload } => {
-                            if was_msg {
-                                sess.pending_to_client_msgs =
-                                    sess.pending_to_client_msgs.saturating_sub(1);
-                            }
-                            sess.client_telemetry.rx_bytes = sess
-                                .client_telemetry
-                                .rx_bytes
-                                .saturating_add(payload.len() as u64);
+                            let len = payload.len();
+                            sess.record_to_client_dequeue(lane, len);
+                            sess.client_telemetry.rx_bytes =
+                                sess.client_telemetry.rx_bytes.saturating_add(len as u64);
                             events.push(TransportEvent::Message(InboundMessage {
                                 session: self.session_id,
                                 lane,
@@ -836,7 +834,7 @@ impl TransportDriver for InMemoryClientDriver {
                         DirectedEvent::Disconnected(reason) => {
                             sess.client_disconnect_delivered = true;
                             sess.to_client_events.clear();
-                            sess.pending_to_client_msgs = 0;
+                            sess.clear_to_client_lane_queues();
                             events.push(TransportEvent::Disconnected {
                                 session: self.session_id,
                                 reason,
@@ -847,13 +845,13 @@ impl TransportDriver for InMemoryClientDriver {
                     }
                 }
             }
-            sess.sync_lane_queues();
         }
         hub.reap_closed();
 
         PollOutcome {
             next_wakeup: None,
             has_pending_work,
+            blocked_event_min_bytes: tracker.blocked_event_min_bytes(),
         }
     }
 
@@ -894,16 +892,13 @@ impl TransportDriver for InMemoryClientDriver {
                 error: SendError::WouldBlock,
             });
         }
-        sess.client_telemetry.tx_bytes = sess
-            .client_telemetry
-            .tx_bytes
-            .saturating_add(message.payload.len() as u64);
-        sess.pending_to_server_msgs += 1;
+        let len = message.payload.len();
+        sess.client_telemetry.tx_bytes = sess.client_telemetry.tx_bytes.saturating_add(len as u64);
+        sess.record_to_server_enqueue(message.lane, len);
         sess.to_server_events.push_back(DirectedEvent::Message {
             lane: message.lane,
             payload: message.payload,
         });
-        sess.sync_lane_queues();
         Ok(())
     }
 

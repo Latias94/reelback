@@ -122,6 +122,19 @@ impl<S> SnapshotRing<S> {
         gen_val
     }
 
+    /// Discards and recycles all snapshots strictly older than `min_keep_frame`.
+    pub fn prune_before<B>(&mut self, backend: &mut B, min_keep_frame: BeforeFrame)
+    where
+        B: RollbackBackend<Snapshot = S>,
+    {
+        for slot in &mut self.slots {
+            if slot.frame.is_some_and(|f| f < min_keep_frame) {
+                slot.frame = None;
+                backend.recycle_slot(&mut slot.snapshot);
+            }
+        }
+    }
+
     /// Discards and recycles all snapshots with `slot_frame > max_frame`.
     pub fn truncate_after<B>(&mut self, backend: &mut B, max_frame: BeforeFrame)
     where

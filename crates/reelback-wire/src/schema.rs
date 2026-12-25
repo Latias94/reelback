@@ -44,14 +44,34 @@ impl ViewMask {
     pub const PREDICTED: Self = Self(0b0100);
     /// Replicated exclusively to the entity's current owner.
     pub const OWNER: Self = Self(0b1000);
-    /// Replicated to every observer view.
+    /// Replicated to every observer view (`0b0000_1111`).
     pub const ALL: Self = Self(0b1111);
+    /// Upper reserved bits forbidden in v0.1.0 schemas and wire frames (`0b1111_0000`).
+    pub const RESERVED_MASK: u8 = 0xf0;
 
-    /// Returns true if `self` and `other` share at least one view bit.
+    /// Returns `true` when no reserved upper bits (`0xF0`) are set.
+    #[inline]
+    #[must_use]
+    pub const fn is_valid(self) -> bool {
+        (self.0 & Self::RESERVED_MASK) == 0
+    }
+
+    /// Constructs a validated 4-bit [`ViewMask`], returning `None` if any reserved upper bit is set.
+    #[inline]
+    #[must_use]
+    pub const fn from_bits(bits: u8) -> Option<Self> {
+        if (bits & Self::RESERVED_MASK) == 0 {
+            Some(Self(bits))
+        } else {
+            None
+        }
+    }
+
+    /// Returns true if `self` and `other` share at least one valid view bit.
     #[inline]
     #[must_use]
     pub const fn intersects(self, other: Self) -> bool {
-        (self.0 & other.0) != 0
+        (self.0 & other.0 & Self::ALL.0) != 0
     }
 
     /// Combines two view masks.
@@ -329,8 +349,6 @@ pub struct ComponentSchema {
     entity_ref_mask: u64,
     /// Bitmask of fields that have unused high bits requiring masking in `mask_unused_high_bits`.
     partial_word_mask: u64,
-    /// True if any field uses non-standard upper bits (`0xF0`) in its `ViewMask`.
-    has_high_view_bits: bool,
 }
 
 impl ComponentSchema {
@@ -353,7 +371,6 @@ impl ComponentSchema {
         let mut max_full_bits = 2u32;
         let mut entity_ref_mask = 0u64;
         let mut partial_word_mask = 0u64;
-        let mut has_high_view_bits = false;
 
         let mut hasher = blake3::Hasher::new_derive_key("reelback.schema.v1");
         hasher.update(&(name.len() as u32).to_le_bytes());
@@ -363,7 +380,7 @@ impl ComponentSchema {
 
         for (idx, field) in fields.iter().enumerate() {
             field.kind.validate()?;
-            if field.name.is_empty() {
+            if field.name.is_empty() || !field.view_mask.is_valid() {
                 return Err(EncodeError::InvalidSchema);
             }
             if field.residual_bits != 0
@@ -428,9 +445,6 @@ impl ComponentSchema {
             if is_partial {
                 partial_word_mask |= bit;
             }
-            if (field.view_mask.0 & 0xf0) != 0 {
-                has_high_view_bits = true;
-            }
             for (v, mask_slot) in view_field_masks.iter_mut().enumerate() {
                 if (field.view_mask.0 & (v as u8)) != 0 {
                     *mask_slot |= bit;
@@ -469,7 +483,6 @@ impl ComponentSchema {
             max_full_bits,
             entity_ref_mask,
             partial_word_mask,
-            has_high_view_bits,
         })
     }
 
@@ -540,23 +553,18 @@ impl ComponentSchema {
     }
 
     /// Computes the bitmask of fields visible under `observer_view` in `O(1)`.
+    ///
+    /// Returns `0` if `observer_view` carries any reserved upper bits (`0xF0`).
     #[inline]
     #[must_use]
     pub fn fields_for_view(&self, observer_view: ViewMask) -> u64 {
-        if !self.has_high_view_bits {
-            return self
-                .view_field_masks
-                .get(usize::from(observer_view.0 & 0x0f))
-                .copied()
-                .unwrap_or(0);
+        if !observer_view.is_valid() {
+            return 0;
         }
-        let mut mask = 0u64;
-        for (idx, field) in self.fields.iter().enumerate() {
-            if field.view_mask.intersects(observer_view) {
-                mask |= 1u64 << idx;
-            }
-        }
-        mask
+        self.view_field_masks
+            .get(usize::from(observer_view.0))
+            .copied()
+            .unwrap_or(0)
     }
 
     #[inline(always)]
@@ -621,10 +629,109 @@ pub trait ReplicateShadow: Sized {
     /// Applies only the fields visible to `view` from aligned `[u32]` shadow words onto `self`,
     /// preserving hidden fields unchanged so partial-view decodes (whose hidden words are zeroed)
     /// never fail domain checks on non-zero-origin fields (e.g. `DyadicI64` with `cell_min > 0`).
+    ///
+    /// **Atomicity & safety contract**: implementations MUST validate all visible fields before
+    /// mutating `self` (so returning `Err` leaves `self` untouched). The default implementation
+    /// fails closed on partial views (`view != ViewMask::ALL`) so manual implementations cannot
+    /// accidentally clobber hidden fields.
     fn apply_shadow_for_view(&mut self, words: &[u32], view: ViewMask) -> Result<(), DecodeError> {
-        let _ = view;
+        if !view.is_valid() {
+            return Err(DecodeError::ValueOutOfRange);
+        }
+        if view != ViewMask::ALL {
+            return Err(DecodeError::SchemaMismatch);
+        }
         *self = Self::decode_shadow(words)?;
         Ok(())
+    }
+}
+
+/// Zero-overhead compile-time typed handle binding a [`ReplicateShadow`] Rust struct `T` to its
+/// deterministic [`ComponentId`].
+///
+/// Returned by [`SchemaTable::register_replicated`] or constructed via [`TypedComponent::new`],
+/// preventing mismatched `(T, ComponentId)` arguments on typed room upserts and decodes without
+/// re-hashing schemas per tick.
+pub struct TypedComponent<T: ReplicateShadow> {
+    id: ComponentId,
+    _marker: core::marker::PhantomData<fn() -> T>,
+}
+
+impl<T: ReplicateShadow> TypedComponent<T> {
+    /// Derives the typed component handle from `T::component_schema()`.
+    pub fn new() -> Result<Self, EncodeError> {
+        Ok(Self {
+            id: T::component_schema()?.id(),
+            _marker: core::marker::PhantomData,
+        })
+    }
+
+    #[cfg(feature = "alloc")]
+    #[inline]
+    pub(crate) const fn from_registered_id(id: ComponentId) -> Self {
+        Self {
+            id,
+            _marker: core::marker::PhantomData,
+        }
+    }
+
+    /// Returns the underlying deterministic 64-bit [`ComponentId`].
+    #[inline]
+    #[must_use]
+    pub const fn id(self) -> ComponentId {
+        self.id
+    }
+}
+
+impl<T: ReplicateShadow> Copy for TypedComponent<T> {}
+
+impl<T: ReplicateShadow> Clone for TypedComponent<T> {
+    #[inline]
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<T: ReplicateShadow> core::fmt::Debug for TypedComponent<T> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_tuple("TypedComponent").field(&self.id).finish()
+    }
+}
+
+impl<T: ReplicateShadow> PartialEq for TypedComponent<T> {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id
+    }
+}
+
+impl<T: ReplicateShadow> Eq for TypedComponent<T> {}
+
+impl<T: ReplicateShadow> PartialOrd for TypedComponent<T> {
+    #[inline]
+    fn partial_cmp(&self, other: &Self) -> Option<core::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl<T: ReplicateShadow> Ord for TypedComponent<T> {
+    #[inline]
+    fn cmp(&self, other: &Self) -> core::cmp::Ordering {
+        self.id.cmp(&other.id)
+    }
+}
+
+impl<T: ReplicateShadow> core::hash::Hash for TypedComponent<T> {
+    #[inline]
+    fn hash<H: core::hash::Hasher>(&self, state: &mut H) {
+        self.id.hash(state);
+    }
+}
+
+impl<T: ReplicateShadow> From<TypedComponent<T>> for ComponentId {
+    #[inline]
+    fn from(value: TypedComponent<T>) -> Self {
+        value.id
     }
 }
 
@@ -740,6 +847,9 @@ pub fn validate_component_words_for_view(
     words: &[u32],
     observer_view: ViewMask,
 ) -> Result<(), EncodeError> {
+    if !observer_view.is_valid() {
+        return Err(EncodeError::InvalidSchema);
+    }
     if words.len() != schema.word_count() {
         return Err(EncodeError::WordCountMismatch);
     }
@@ -765,6 +875,9 @@ pub fn diff_component_words(
     observer_view: ViewMask,
     acked_view: ViewMask,
 ) -> Result<(u64, u64), EncodeError> {
+    if !observer_view.is_valid() || !acked_view.is_valid() {
+        return Err(EncodeError::InvalidSchema);
+    }
     if base.len() != schema.word_count() || current.len() != schema.word_count() {
         return Err(EncodeError::WordCountMismatch);
     }
@@ -835,6 +948,9 @@ pub fn encode_component_full_prevalidated(
     observer_view: ViewMask,
     writer: &mut BitWriter<'_>,
 ) -> Result<(), EncodeError> {
+    if !observer_view.is_valid() {
+        return Err(EncodeError::InvalidSchema);
+    }
     if words.len() != schema.word_count() {
         return Err(EncodeError::WordCountMismatch);
     }
@@ -959,6 +1075,9 @@ fn encode_component_delta_inner(
     validate: bool,
     writer: &mut BitWriter<'_>,
 ) -> Result<bool, EncodeError> {
+    if !observer_view.is_valid() || !acked_view.is_valid() {
+        return Err(EncodeError::InvalidSchema);
+    }
     let wc = schema.word_count();
     if base.len() != wc || current.len() != wc {
         return Err(EncodeError::WordCountMismatch);
@@ -1061,6 +1180,9 @@ pub fn decode_component(
     budget: &mut BudgetTracker,
     out_words: &mut [u32],
 ) -> Result<StateEncoding, DecodeError> {
+    if !observer_view.is_valid() {
+        return Err(DecodeError::ValueOutOfRange);
+    }
     if out_words.len() != schema.word_count() {
         return Err(DecodeError::WordCountMismatch);
     }
@@ -1145,6 +1267,9 @@ pub fn validate_component_delta_without_baseline(
     reader: &mut BitReader<'_>,
     budget: &mut BudgetTracker,
 ) -> Result<StateEncoding, DecodeError> {
+    if !observer_view.is_valid() {
+        return Err(DecodeError::ValueOutOfRange);
+    }
     budget.charge_record()?;
     let mode = StateEncoding::from_bits(reader.read_bits(2)?)?;
     if matches!(mode, StateEncoding::Full) {
@@ -1621,10 +1746,13 @@ impl SchemaTable {
     }
 
     /// Registers a `#[derive(Replicate)]` (or manual [`ReplicateShadow`]) component type directly
-    /// and returns its deterministic [`ComponentId`].
-    pub fn register_replicated<T: ReplicateShadow>(&mut self) -> Result<ComponentId, EncodeError> {
+    /// and returns its zero-overhead compile-time [`TypedComponent<T>`] handle.
+    pub fn register_replicated<T: ReplicateShadow>(
+        &mut self,
+    ) -> Result<TypedComponent<T>, EncodeError> {
         let schema = T::component_schema()?;
-        self.register(schema)
+        let id = self.register(schema)?;
+        Ok(TypedComponent::from_registered_id(id))
     }
 
     /// Looks up a registered component schema by ID in `O(log N)`.
@@ -1756,6 +1884,9 @@ pub fn encode_component_full_prevalidated_profiled(
     writer: &mut BitWriter<'_>,
     stats: &mut FieldBitStats,
 ) -> Result<(), EncodeError> {
+    if !observer_view.is_valid() {
+        return Err(EncodeError::InvalidSchema);
+    }
     if words.len() != schema.word_count() {
         return Err(EncodeError::WordCountMismatch);
     }
@@ -1863,6 +1994,9 @@ fn encode_component_delta_profiled_inner(
     writer: &mut BitWriter<'_>,
     stats: &mut FieldBitStats,
 ) -> Result<u64, EncodeError> {
+    if !observer_view.is_valid() || !acked_view.is_valid() {
+        return Err(EncodeError::InvalidSchema);
+    }
     let wc = schema.word_count();
     if base.len() != wc || current.len() != wc {
         return Err(EncodeError::WordCountMismatch);

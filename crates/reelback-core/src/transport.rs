@@ -2,7 +2,7 @@
 //! and lazy bounded fragment reassembly (ADR-0003).
 
 use alloc::boxed::Box;
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, VecDeque};
 use alloc::vec::Vec;
 use core::fmt;
 
@@ -533,6 +533,204 @@ pub struct PollOutcome {
     pub next_wakeup: Option<Timestamp>,
     /// True if more queued events remain beyond `PollBudget`.
     pub has_pending_work: bool,
+    /// Minimum [`PollBudget::max_bytes`] required when a queued payload event exceeded the
+    /// caller's byte budget and could not fit even as the sole event of the poll.
+    pub blocked_event_min_bytes: Option<usize>,
+}
+
+impl PollOutcome {
+    /// Merges another driver/subsystem poll outcome into `self` (taking earliest wakeup, logical
+    /// OR of pending work, and smallest blocked byte requirement).
+    pub fn merge(&mut self, other: Self) {
+        if other.has_pending_work {
+            self.has_pending_work = true;
+        }
+        if let Some(w) = other.next_wakeup {
+            self.next_wakeup = Some(match self.next_wakeup {
+                Some(cur) if cur < w => cur,
+                _ => w,
+            });
+        }
+        if let Some(min_b) = other.blocked_event_min_bytes {
+            self.blocked_event_min_bytes = Some(match self.blocked_event_min_bytes {
+                Some(cur) if cur < min_b => cur,
+                _ => min_b,
+            });
+        }
+    }
+}
+
+/// Decision returned by [`PollBudgetTracker::try_consume`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PollBudgetDecision {
+    /// Event fits within `max_events` and `max_bytes` and has been charged to the tracker.
+    Accept,
+    /// `max_events` reached; stop emitting further events in this poll.
+    EventsExhausted,
+    /// Payload fits in a fresh poll (`event_bytes <= max_bytes`) but exceeds remaining bytes in
+    /// the current poll; defer to the next poll.
+    BytesExhausted,
+    /// Single payload strictly exceeds `budget.max_bytes`; caller must raise `max_bytes` to drain.
+    OversizedForBudget {
+        /// Exact byte size of the blocked event.
+        min_bytes: usize,
+    },
+}
+
+/// Shared strict [`PollBudget`] enforcer used across all [`TransportDriver`] implementations and
+/// [`TransportMux`], ensuring 0-byte control events are never starved by `max_bytes` while
+/// strictly honoring cumulative payload byte caps and surfacing oversized blockers cleanly.
+#[derive(Debug, Clone, Copy)]
+pub struct PollBudgetTracker {
+    budget: PollBudget,
+    emitted_events: usize,
+    emitted_bytes: usize,
+    blocked_event_min_bytes: Option<usize>,
+}
+
+impl PollBudgetTracker {
+    /// Creates a fresh tracker for `budget`.
+    #[must_use]
+    pub const fn new(budget: PollBudget) -> Self {
+        Self {
+            budget,
+            emitted_events: 0,
+            emitted_bytes: 0,
+            blocked_event_min_bytes: None,
+        }
+    }
+
+    /// Evaluates whether an event carrying `event_bytes` payload bytes fits in the remaining
+    /// budget, charging it immediately upon [`PollBudgetDecision::Accept`].
+    pub fn try_consume(&mut self, event_bytes: usize) -> PollBudgetDecision {
+        if self.emitted_events >= self.budget.max_events {
+            return PollBudgetDecision::EventsExhausted;
+        }
+        if event_bytes > 0 {
+            if event_bytes > self.budget.max_bytes {
+                self.record_blocked(event_bytes);
+                return PollBudgetDecision::OversizedForBudget {
+                    min_bytes: event_bytes,
+                };
+            }
+            if self.emitted_bytes.saturating_add(event_bytes) > self.budget.max_bytes {
+                return PollBudgetDecision::BytesExhausted;
+            }
+        }
+        self.emitted_events = self.emitted_events.saturating_add(1);
+        self.emitted_bytes = self.emitted_bytes.saturating_add(event_bytes);
+        PollBudgetDecision::Accept
+    }
+
+    /// Charges an already-emitted event (e.g., emitted by a child driver under [`TransportMux`]).
+    pub fn record_emitted(&mut self, event_bytes: usize) {
+        self.emitted_events = self.emitted_events.saturating_add(1);
+        self.emitted_bytes = self.emitted_bytes.saturating_add(event_bytes);
+    }
+
+    /// Records the minimum byte size of an oversized blocked payload event.
+    pub fn record_blocked(&mut self, min_bytes: usize) {
+        self.blocked_event_min_bytes = Some(match self.blocked_event_min_bytes {
+            Some(cur) if cur < min_bytes => cur,
+            _ => min_bytes,
+        });
+    }
+
+    /// Returns `true` when `max_events` has been reached.
+    #[inline]
+    #[must_use]
+    pub const fn events_exhausted(&self) -> bool {
+        self.emitted_events >= self.budget.max_events
+    }
+
+    /// Remaining event and byte budget for downstream child drivers.
+    #[inline]
+    #[must_use]
+    pub const fn remaining(&self) -> PollBudget {
+        PollBudget {
+            max_events: self.budget.max_events.saturating_sub(self.emitted_events),
+            max_bytes: self.budget.max_bytes.saturating_sub(self.emitted_bytes),
+        }
+    }
+
+    /// Smallest single-event byte requirement that exceeded `budget.max_bytes`, if any.
+    #[inline]
+    #[must_use]
+    pub const fn blocked_event_min_bytes(&self) -> Option<usize> {
+        self.blocked_event_min_bytes
+    }
+
+    /// Total events emitted so far in this poll.
+    #[inline]
+    #[must_use]
+    pub const fn emitted_events(&self) -> usize {
+        self.emitted_events
+    }
+}
+
+/// Wrap-safe generational [`SessionId`] allocator incrementing `generation` only when `index`
+/// wraps back to `1`, preventing `index` and `generation` from co-wrapping every `2^32` sessions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SessionIdAllocator {
+    next_index: u32,
+    generation: u32,
+}
+
+impl Default for SessionIdAllocator {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SessionIdAllocator {
+    /// Creates an allocator starting at `(index = 1, generation = 1)`.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            next_index: 1,
+            generation: 1,
+        }
+    }
+
+    /// Creates an allocator starting at custom non-zero `(next_index, generation)` (useful for
+    /// wraparound tests).
+    #[must_use]
+    pub const fn with_start(next_index: u32, generation: u32) -> Self {
+        Self {
+            next_index: if next_index == 0 { 1 } else { next_index },
+            generation: if generation == 0 { 1 } else { generation },
+        }
+    }
+
+    /// Allocates the next non-zero [`SessionId`], advancing `generation` whenever `index` wraps.
+    pub fn alloc(&mut self) -> SessionId {
+        let idx = self.next_index.max(1);
+        let gen_val = self.generation.max(1);
+        let next = idx.wrapping_add(1).max(1);
+        self.next_index = next;
+        if next == 1 {
+            self.generation = gen_val.wrapping_add(1).max(1);
+        }
+        SessionId::new(idx, gen_val)
+    }
+
+    /// Allocates the next non-zero [`SessionId`] whose `index` is not currently active according
+    /// to `is_slot_occupied`, returning `None` only if all `u32::MAX` slots are simultaneously live.
+    pub fn alloc_unused(
+        &mut self,
+        mut is_slot_occupied: impl FnMut(u32) -> bool,
+    ) -> Option<SessionId> {
+        let start_idx = self.next_index.max(1);
+        loop {
+            let candidate = self.alloc();
+            if !is_slot_occupied(candidate.index) {
+                return Some(candidate);
+            }
+            if self.next_index == start_idx {
+                return None;
+            }
+        }
+    }
 }
 
 /// Event emitted by a [`TransportDriver`] during `poll()`.
@@ -549,6 +747,9 @@ pub enum TransportEvent {
     Connected {
         /// Active session handle.
         session: SessionId,
+        /// Optional authenticated [`PeerId`] assigned by the transport's [`AuthHook`] on server
+        /// sessions (`None` for client-side sessions or unauthenticated simulated links).
+        peer_id: Option<PeerId>,
         /// Negotiated transport capabilities.
         capabilities: TransportCapabilities,
         /// Initial dynamic payload limits.
@@ -647,9 +848,9 @@ pub struct TransportMux {
     drivers: Vec<Box<dyn TransportDriver>>,
     routes: BTreeMap<u32, MuxRoute>,
     reverse: BTreeMap<(usize, SessionId), SessionId>,
-    next_index: u32,
-    next_generation: u32,
+    id_alloc: SessionIdAllocator,
     poll_cursor: usize,
+    poll_scratch: Vec<TransportEvent>,
 }
 
 impl TransportMux {
@@ -660,9 +861,9 @@ impl TransportMux {
             drivers: Vec::new(),
             routes: BTreeMap::new(),
             reverse: BTreeMap::new(),
-            next_index: 1,
-            next_generation: 1,
+            id_alloc: SessionIdAllocator::new(),
             poll_cursor: 0,
+            poll_scratch: Vec::new(),
         }
     }
 
@@ -685,7 +886,8 @@ impl TransportMux {
     }
 
     /// Polls all mounted drivers in round-robin order so busy drivers never starve sibling drivers,
-    /// translating driver-local session handles into mux `SessionId`s.
+    /// translating driver-local session handles into mux `SessionId`s while preserving 0-byte
+    /// control event progress even when `remaining.max_bytes == 0`.
     pub fn poll(
         &mut self,
         now: Timestamp,
@@ -696,38 +898,25 @@ impl TransportMux {
         if driver_count == 0 {
             return PollOutcome::default();
         }
-        let mut next_wakeup: Option<Timestamp> = None;
-        let mut has_pending_work = false;
-        let mut scratch = Vec::new();
-        let mut emitted_events = 0usize;
-        let mut emitted_bytes = 0usize;
+        let mut combined = PollOutcome::default();
+        let mut tracker = PollBudgetTracker::new(budget);
+        let mut scratch = core::mem::take(&mut self.poll_scratch);
         let start = self.poll_cursor % driver_count;
         self.poll_cursor = (start + 1) % driver_count;
 
         for offset in 0..driver_count {
             let driver_idx = (start + offset) % driver_count;
-            if emitted_events >= budget.max_events || emitted_bytes >= budget.max_bytes {
-                has_pending_work = true;
+            if tracker.events_exhausted() {
+                combined.has_pending_work = true;
                 break;
             }
-            let remaining = PollBudget {
-                max_events: budget.max_events - emitted_events,
-                max_bytes: budget.max_bytes - emitted_bytes,
-            };
+            let remaining = tracker.remaining();
             scratch.clear();
             let Some(driver) = self.drivers.get_mut(driver_idx) else {
                 continue;
             };
             let outcome = driver.poll(now, &mut scratch, remaining);
-            if outcome.has_pending_work {
-                has_pending_work = true;
-            }
-            if let Some(w) = outcome.next_wakeup {
-                next_wakeup = Some(match next_wakeup {
-                    Some(cur) if cur < w => cur,
-                    _ => w,
-                });
-            }
+            combined.merge(outcome);
 
             for ev in scratch.drain(..) {
                 match ev {
@@ -737,8 +926,7 @@ impl TransportMux {
                     } => {
                         let len = auth_payload.len();
                         let mux_id = self.get_or_bind_route(driver_idx, session);
-                        emitted_events += 1;
-                        emitted_bytes = emitted_bytes.saturating_add(len);
+                        tracker.record_emitted(len);
                         events.push(TransportEvent::Connecting {
                             session: mux_id,
                             auth_payload,
@@ -746,20 +934,22 @@ impl TransportMux {
                     }
                     TransportEvent::Connected {
                         session,
+                        peer_id,
                         capabilities,
                         limits,
                     } => {
                         let mux_id = self.get_or_bind_route(driver_idx, session);
-                        emitted_events += 1;
+                        tracker.record_emitted(0);
                         events.push(TransportEvent::Connected {
                             session: mux_id,
+                            peer_id,
                             capabilities,
                             limits,
                         });
                     }
                     TransportEvent::PayloadLimitsChanged { session, limits } => {
                         if let Some(&mux_id) = self.reverse.get(&(driver_idx, session)) {
-                            emitted_events += 1;
+                            tracker.record_emitted(0);
                             events.push(TransportEvent::PayloadLimitsChanged {
                                 session: mux_id,
                                 limits,
@@ -768,8 +958,7 @@ impl TransportMux {
                     }
                     TransportEvent::Message(mut msg) => {
                         if let Some(&mux_id) = self.reverse.get(&(driver_idx, msg.session)) {
-                            emitted_events += 1;
-                            emitted_bytes = emitted_bytes.saturating_add(msg.payload.len());
+                            tracker.record_emitted(msg.payload.len());
                             msg.session = mux_id;
                             events.push(TransportEvent::Message(msg));
                         }
@@ -777,7 +966,7 @@ impl TransportMux {
                     TransportEvent::Disconnected { session, reason } => {
                         if let Some(mux_id) = self.reverse.remove(&(driver_idx, session)) {
                             self.routes.remove(&mux_id.index);
-                            emitted_events += 1;
+                            tracker.record_emitted(0);
                             events.push(TransportEvent::Disconnected {
                                 session: mux_id,
                                 reason,
@@ -788,10 +977,8 @@ impl TransportMux {
             }
         }
 
-        PollOutcome {
-            next_wakeup,
-            has_pending_work,
-        }
+        self.poll_scratch = scratch;
+        combined
     }
 
     /// Routes an outbound message to the driver owning `session`.
@@ -878,21 +1065,19 @@ impl TransportMux {
         if let Some(&existing) = self.reverse.get(&(driver_idx, local_session)) {
             return existing;
         }
-        // Probe for an unused slot index so `u32` wraparound never overwrites an active session.
-        let mut idx = self.next_index.max(1);
-        while self.routes.contains_key(&idx) {
-            idx = idx.wrapping_add(1).max(1);
-        }
-        self.next_index = idx.wrapping_add(1).max(1);
-        let gen_val = self.next_generation.max(1);
-        self.next_generation = gen_val.wrapping_add(1).max(1);
-        let mux_id = SessionId::new(idx, gen_val);
+        // Probe for an unused slot index so `u32` wraparound never overwrites an active session
+        // and `generation` advances independently across index wraparound.
+        let routes = &self.routes;
+        let mux_id = self
+            .id_alloc
+            .alloc_unused(|idx| routes.contains_key(&idx))
+            .unwrap_or_else(|| self.id_alloc.alloc());
         self.routes.insert(
-            idx,
+            mux_id.index,
             MuxRoute {
                 driver_idx,
                 local_session,
-                mux_generation: gen_val,
+                mux_generation: mux_id.generation,
             },
         );
         self.reverse.insert((driver_idx, local_session), mux_id);
@@ -964,6 +1149,7 @@ pub struct LazyFragmentPool {
     peer_transfer_counts: BTreeMap<SessionId, usize>,
     entries: BTreeMap<(SessionId, u32), FragmentEntry>,
     completed_ids: BTreeMap<(SessionId, u32), Timestamp>,
+    completed_order: BTreeMap<SessionId, VecDeque<(u32, Timestamp)>>,
 }
 
 #[derive(Debug)]
@@ -1003,6 +1189,7 @@ impl LazyFragmentPool {
             peer_transfer_counts: BTreeMap::new(),
             entries: BTreeMap::new(),
             completed_ids: BTreeMap::new(),
+            completed_order: BTreeMap::new(),
         }
     }
 
@@ -1202,43 +1389,69 @@ impl LazyFragmentPool {
         }
         self.completed_ids
             .retain(|_, &mut done_at| now.saturating_sub(done_at) < self.ttl_us);
+        self.completed_order.retain(|&session, queue| {
+            queue.retain(|&(tid, ts)| self.completed_ids.get(&(session, tid)).copied() == Some(ts));
+            !queue.is_empty()
+        });
         freed
     }
 
-    /// Releases all unfinished transfers and tombstones belonging to a disconnected `session`.
+    /// Releases all unfinished transfers and tombstones belonging to a disconnected `session`
+    /// using per-session key-range scans (`O(log P + K_session)` rather than scanning all peers).
     pub fn clear_session(&mut self, session: SessionId) {
-        let mut keys = Vec::new();
-        for &key in self.entries.keys() {
-            if key.0 == session {
-                keys.push(key);
-            }
-        }
+        let keys: Vec<(SessionId, u32)> = self
+            .entries
+            .range((session, 0)..=(session, u32::MAX))
+            .map(|(&k, _)| k)
+            .collect();
         for key in keys {
             if let Some(entry) = self.entries.remove(&key) {
                 self.release_entry(session, entry.received_bytes, entry.accounted_bytes);
             }
         }
-        self.completed_ids.retain(|&(s, _), _| s != session);
+        if let Some(queue) = self.completed_order.remove(&session) {
+            for (tid, _) in queue {
+                self.completed_ids.remove(&(session, tid));
+            }
+        }
+        let leftover: Vec<(SessionId, u32)> = self
+            .completed_ids
+            .range((session, 0)..=(session, u32::MAX))
+            .map(|(&k, _)| k)
+            .collect();
+        for key in leftover {
+            self.completed_ids.remove(&key);
+        }
     }
 
     fn record_completed(&mut self, session: SessionId, transfer_id: u32, now: Timestamp) {
-        // Bound per-peer tombstones by evicting the oldest entry if cap reached.
-        let mut peer_count = 0usize;
-        let mut oldest: Option<((SessionId, u32), Timestamp)> = None;
-        for (&k, &ts) in &self.completed_ids {
-            if k.0 == session {
-                peer_count += 1;
-                if oldest.is_none_or(|(_, old_ts)| ts < old_ts) {
-                    oldest = Some((k, ts));
+        let queue = self.completed_order.entry(session).or_default();
+        // Drop any stale FIFO entries whose timestamps were superseded or expired.
+        while let Some(&(front_tid, front_ts)) = queue.front() {
+            if self.completed_ids.get(&(session, front_tid)).copied() != Some(front_ts) {
+                queue.pop_front();
+            } else {
+                break;
+            }
+        }
+        let is_new = !self.completed_ids.contains_key(&(session, transfer_id));
+        if is_new {
+            let mut peer_live = queue.len();
+            while peer_live >= MAX_COMPLETED_IDS_PER_PEER {
+                let Some((old_tid, old_ts)) = queue.pop_front() else {
+                    break;
+                };
+                if self.completed_ids.get(&(session, old_tid)).copied() == Some(old_ts) {
+                    self.completed_ids.remove(&(session, old_tid));
+                    peer_live = peer_live.saturating_sub(1);
                 }
             }
         }
-        if peer_count >= MAX_COMPLETED_IDS_PER_PEER
-            && let Some((old_key, _)) = oldest
-        {
-            self.completed_ids.remove(&old_key);
-        }
         self.completed_ids.insert((session, transfer_id), now);
+        queue.push_back((transfer_id, now));
+        if queue.len() > MAX_COMPLETED_IDS_PER_PEER * 2 {
+            queue.retain(|&(tid, ts)| self.completed_ids.get(&(session, tid)).copied() == Some(ts));
+        }
     }
 
     fn release_entry(&mut self, session: SessionId, payload: usize, accounted: usize) {

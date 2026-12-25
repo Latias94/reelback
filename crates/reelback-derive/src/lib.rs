@@ -42,8 +42,8 @@
 //! }
 //!
 //! let mut schemas = SchemaTable::new();
-//! let comp_id = schemas.register_replicated::<PlayerStats>().unwrap();
-//! assert!(schemas.get(comp_id).is_some());
+//! let comp = schemas.register_replicated::<PlayerStats>().unwrap();
+//! assert!(schemas.get(comp.id()).is_some());
 //!
 //! let src = PlayerStats { hp: 850, alive: true, ammo: 24 };
 //! let mut words = vec![0u32; PlayerStats::word_count().unwrap()];
@@ -454,7 +454,8 @@ fn expand_replicate(ast: &DeriveInput) -> syn::Result<TokenStream2> {
     let mut const_asserts = Vec::new();
     let mut encode_stmts = Vec::with_capacity(parsed_fields.len());
     let mut decode_stmts = Vec::with_capacity(parsed_fields.len());
-    let mut apply_view_stmts = Vec::with_capacity(parsed_fields.len());
+    let mut apply_decode_stmts = Vec::with_capacity(parsed_fields.len());
+    let mut apply_commit_stmts = Vec::with_capacity(parsed_fields.len());
     let mut field_inits = Vec::with_capacity(parsed_fields.len());
 
     let mut word_cursor: usize = 0;
@@ -955,9 +956,16 @@ fn expand_replicate(ast: &DeriveInput) -> syn::Result<TokenStream2> {
         decode_stmts.push(quote! {
             let #tmp_ident = #decode_value_expr;
         });
-        apply_view_stmts.push(quote! {
-            if ((#view_expr).0 & __reelback_view.0) != 0 {
-                self.#ident = #decode_value_expr;
+        apply_decode_stmts.push(quote! {
+            let #tmp_ident = if ((#view_expr).0 & __reelback_view.0) != 0 {
+                ::core::option::Option::Some(#decode_value_expr)
+            } else {
+                ::core::option::Option::None
+            };
+        });
+        apply_commit_stmts.push(quote! {
+            if let ::core::option::Option::Some(__val) = #tmp_ident {
+                self.#ident = __val;
             }
         });
         field_inits.push(quote!(#ident: #tmp_ident));
@@ -1008,10 +1016,14 @@ fn expand_replicate(ast: &DeriveInput) -> syn::Result<TokenStream2> {
                 __reelback_words: &[::core::primitive::u32],
                 __reelback_view: #wire_crate::ViewMask,
             ) -> ::core::result::Result<(), #wire_crate::DecodeError> {
+                if !__reelback_view.is_valid() {
+                    return ::core::result::Result::Err(#wire_crate::DecodeError::ValueOutOfRange);
+                }
                 if __reelback_words.len() != #total_words {
                     return ::core::result::Result::Err(#wire_crate::DecodeError::WordCountMismatch);
                 }
-                #( #apply_view_stmts )*
+                #( #apply_decode_stmts )*
+                #( #apply_commit_stmts )*
                 ::core::result::Result::Ok(())
             }
         }

@@ -7,8 +7,9 @@ use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 
 use baryx_3d::{
-    BodyDesc3d, BodyId, BodyPose3d, BodyType, DigestMode, PhysicsError, Quat,
-    ReconcileOutcome as BaryxReconcileOutcome, ReconcilePolicy, Vec3, World3d, World3dSnapshot,
+    BodyDesc3d, BodyId, BodyPose3d, BodyType, CustomConstraintRegistry3d, DigestMode, PhysicsError,
+    Quat, ReconcileOutcome as BaryxReconcileOutcome, ReconcilePolicy, Vec3, World3d,
+    World3dSnapshot,
 };
 use baryx_foundation::binary::BinaryLimits;
 use reelback_core::{
@@ -76,6 +77,16 @@ pub trait BaryxSimDriver3d {
 
     /// Decodes optional external controller state from a portable checkpoint trailer.
     fn decode_extra(&mut self, _bytes: &[u8]) -> Result<(), BaryxError> {
+        Ok(())
+    }
+
+    /// Registers codecs for any `baryx-3d` custom solver constraints (such as
+    /// `baryx_vehicle::VehicleController3d::register_codec`) so `BARYXWLD v1` portable
+    /// checkpoints can encode and decode worlds containing solver-coupled extensions.
+    fn register_custom_constraints(
+        &self,
+        _registry: &mut CustomConstraintRegistry3d,
+    ) -> Result<(), PhysicsError> {
         Ok(())
     }
 }
@@ -769,8 +780,11 @@ impl<D: BaryxSimDriver3d> PortableCheckpoint for BaryxHost3d<D> {
 
     fn encode_checkpoint(&self, out: &mut Vec<u8>) -> Result<BeforeFrame, Self::Error> {
         let _guard = DeterministicFpGuard::enter();
+        let mut registry = CustomConstraintRegistry3d::new();
+        self.driver.register_custom_constraints(&mut registry)?;
         let mut world_bytes = Vec::new();
-        self.world.encode_binary_state(&mut world_bytes)?;
+        self.world
+            .encode_binary_state_with_registry(&mut world_bytes, &registry)?;
         let mut extra_bytes = Vec::new();
         self.driver.encode_extra(&mut extra_bytes)?;
 
@@ -801,9 +815,15 @@ impl<D: BaryxSimDriver3d> PortableCheckpoint for BaryxHost3d<D> {
         let mut backup_extra = None;
         self.driver.capture_extra(&mut backup_extra);
 
+        let mut registry = CustomConstraintRegistry3d::new();
+        self.driver.register_custom_constraints(&mut registry)?;
+
         let decode_res: Result<(), BaryxError> = (|| {
-            self.world
-                .decode_binary_state_with_limits(decoded.world_bytes, self.binary_limits)?;
+            self.world.decode_binary_state_with_registry_and_limits(
+                decoded.world_bytes,
+                &registry,
+                self.binary_limits,
+            )?;
 
             // Verify every persisted entity handle exists AND carries canonical `user_data`.
             for (&entity, &body_id) in &decoded.entities {

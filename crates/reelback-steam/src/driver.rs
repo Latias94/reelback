@@ -471,6 +471,7 @@ impl<B: GnsSocketBackend> GnsTransportDriver<B> {
                     });
                     self.pending_events.push_back(TransportEvent::Connected {
                         session: sid,
+                        peer_id: Some(accepted.peer_id),
                         capabilities: caps,
                         limits,
                     });
@@ -901,6 +902,7 @@ impl<B: GnsSocketBackend> GnsTransportDriver<B> {
                         let limits = sess.limits;
                         self.pending_events.push_back(TransportEvent::Connected {
                             session: sid,
+                            peer_id: None,
                             capabilities: caps,
                             limits,
                         });
@@ -1036,6 +1038,7 @@ impl<B: GnsSocketBackend> TransportDriver for GnsTransportDriver<B> {
         PollOutcome {
             next_wakeup,
             has_pending_work: !self.pending_events.is_empty() || backend_had_more,
+            blocked_event_min_bytes: None,
         }
     }
 

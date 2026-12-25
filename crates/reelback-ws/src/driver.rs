@@ -319,10 +319,12 @@ impl WsDriverCore {
                         let _ = handle.close_tx.try_send(DisconnectReason::LocalClose(0));
                         continue;
                     }
+                    let peer_id = handle.peer_id;
                     let capabilities = handle.capabilities;
                     self.sessions.insert(session, handle);
                     self.pending_events.push_back(TransportEvent::Connected {
                         session,
+                        peer_id,
                         capabilities,
                         limits,
                     });
@@ -391,6 +393,7 @@ impl WsDriverCore {
         PollOutcome {
             next_wakeup: None,
             has_pending_work: !self.pending_events.is_empty() || !self.inbound_rx.is_empty(),
+            blocked_event_min_bytes: None,
         }
     }
 

@@ -1,0 +1,245 @@
+//! High-level Sans-IO `ServerRoom` and `ClientRoom` session runtime with explicit
+//! `Loading -> Entering -> InGame` readiness fence, BLAKE3 schema fingerprint verification,
+//! ACK-confirmed Spawn/Despawn lifecycle, MTU-budgeted priority packing, and automatic
+//! Lane 0 `StateAck` / `BaselineMissing` / RTT loops (M4.4).
+
+mod baseline;
+mod client;
+mod server;
+mod wire;
+
+use alloc::vec::Vec;
+
+use reelback_wire::{ComponentId, DecodeBudget, StateEncoding, ViewMask};
+
+use crate::identity::{EntityKey, PeerId, SessionId};
+use crate::interp::InterpConfig;
+use crate::timeline::CompletedTick;
+use crate::transport::{DisconnectReason, Lane, PayloadLimits};
+
+pub use client::ClientRoom;
+pub use server::ServerRoom;
+
+/// Wire tag on `Lane::ReliableOrdered` carrying client readiness + 32-byte schema fingerprint.
+pub const WIRE_TAG_CLIENT_IN_GAME: u8 = 0x47; // 'G'
+/// Wire tag on `Lane::ReliableOrdered` confirming server accepted schema & promoted peer to `InGame`.
+pub const WIRE_TAG_SERVER_IN_GAME_ACK: u8 = 0x48; // 'H'
+/// Wire tag on `Lane::ReliableOrdered` carrying batched `Spawn` / `Despawn` commands.
+pub const WIRE_TAG_SCOPE_LIFECYCLE: u8 = 0x4C; // 'L'
+/// Wire tag on `Lane::ReliableOrdered` acknowledging applied `Spawn` / `Despawn` generations.
+pub const WIRE_TAG_SCOPE_ACK: u8 = 0x4B; // 'K'
+/// Wire tag on `Lane::UnreliableFast` wrapping [`crate::FastAckMessage`] (`InputAck`/`StateAck`/`BaselineMissing`).
+pub const WIRE_TAG_FAST_ACK: u8 = 0x41; // 'A'
+/// Wire tag on `Lane::UnreliableFast` carrying tick-stamped opaque client input bytes.
+pub const WIRE_TAG_CLIENT_INPUT: u8 = 0x49; // 'I'
+/// Wire tag on `Lane::UnreliableFast` carrying client clock ping timestamp (`u64` microseconds).
+pub const WIRE_TAG_CLOCK_PING: u8 = 0x50; // 'P'
+/// Wire tag on `Lane::UnreliableFast` carrying server clock pong `(client_sent_us, server_tick)`.
+pub const WIRE_TAG_CLOCK_PONG: u8 = 0x51; // 'Q'
+/// Wire tag on any [`Lane`] carrying opaque host-application RPCs or `Lane::ReliableBulk`
+/// checkpoints (`BARYXWLD v1`, join blobs) cleanly isolated from internal room protocol frames.
+pub const WIRE_TAG_APP_MESSAGE: u8 = 0x58; // 'X'
+
+/// Disconnect reason code passed to [`DisconnectReason::AuthRejected`] when a client presents a
+/// mismatched [`reelback_wire::SchemaFingerprint`] during the `Loading -> InGame` handshake.
+pub const SCHEMA_MISMATCH_DISCONNECT_CODE: u16 = 0x5343;
+/// Disconnect reason code passed when a server rejects a duplicate active authenticated [`PeerId`].
+pub const DUPLICATE_PEER_DISCONNECT_CODE: u16 = 409;
+
+/// Maximum lifecycle records accepted in one `WIRE_TAG_SCOPE_LIFECYCLE` or `WIRE_TAG_SCOPE_ACK` frame.
+pub(crate) const MAX_SCOPE_RECORDS_PER_MSG: usize = 256;
+/// Fixed header bytes for lifecycle batch messages (`tag + u16 count`).
+pub(crate) const SCOPE_BATCH_HEADER_BYTES: usize = 3;
+/// Wire bytes for one `Spawn` command (`kind + net_id + inc + spawn_gen + view`).
+pub(crate) const SCOPE_SPAWN_RECORD_BYTES: usize = 22;
+/// Wire bytes for one `Despawn` or `ScopeAck` command (`kind + net_id + inc + spawn_gen`).
+pub(crate) const SCOPE_DESPAWN_OR_ACK_RECORD_BYTES: usize = 21;
+/// Maximum opaque client input payload length in one `WIRE_TAG_CLIENT_INPUT` datagram.
+pub(crate) const MAX_CLIENT_INPUT_PAYLOAD_BYTES: usize = 1024;
+/// Default safety ceiling on packed state datagram payload bytes.
+pub(crate) const DEFAULT_MAX_DATAGRAM_BYTES: usize = 1200;
+
+/// Peer lifecycle readiness stage gating AOI & state replication (Unity DOTS `NetworkStreamInGame`
+/// / Mirror `Ready` fence equivalent, M4.4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PeerStage {
+    /// Transport authenticated/connected, waiting for client assets to load and schema check to pass.
+    /// Zero `ScopeLifecycle`, `StateBatch`, input, or app packets are sent while in `Loading`.
+    Loading,
+    /// Client transmitted `WIRE_TAG_CLIENT_IN_GAME` on `Lane::ReliableOrdered` and is awaiting
+    /// server `WIRE_TAG_SERVER_IN_GAME_ACK` so Lane 0/1 gameplay traffic can never race ahead of
+    /// Lane 2 readiness promotion (`TD-09`).
+    Entering,
+    /// Client schema fingerprint verified by server and acknowledged; eligible for full replication
+    /// and bidirectional gameplay traffic.
+    InGame,
+}
+
+/// Configuration governing [`ServerRoom`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ServerRoomConfig {
+    /// Maximum state datagram size budget (clamped per peer to `PayloadLimits::max_unreliable_payload`).
+    pub max_datagram_bytes: usize,
+    /// Maximum `Spawn` / `Despawn` commands emitted per peer per tick (clamped to 256).
+    pub max_lifecycle_cmds_per_tick: usize,
+    /// When `true` (recommended default), state records for an entity are only sent after the
+    /// client acknowledges its `Spawn` command (`EntitySpawned` strictly precedes `ComponentUpdated`).
+    pub require_spawn_ack_before_state: bool,
+    /// Pre-reserved `SentBatchRing` per-slot record capacity for zero-alloc steady-state packing.
+    pub batch_ring_record_capacity: usize,
+}
+
+impl Default for ServerRoomConfig {
+    fn default() -> Self {
+        Self {
+            max_datagram_bytes: DEFAULT_MAX_DATAGRAM_BYTES,
+            max_lifecycle_cmds_per_tick: 64,
+            require_spawn_ack_before_state: true,
+            batch_ring_record_capacity: 64,
+        }
+    }
+}
+
+/// Events surfaced by [`ServerRoom::poll`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ServerRoomEvent {
+    /// Transport session connected and entered [`PeerStage::Loading`].
+    PeerConnected {
+        /// Multiplexed transport session handle.
+        session: SessionId,
+        /// Authenticated (when supplied by `AuthHook`) or auto-assigned non-zero room peer ID.
+        peer: PeerId,
+        /// Initial dynamic payload limits.
+        limits: PayloadLimits,
+    },
+    /// Peer passed BLAKE3 schema fingerprint verification and entered [`PeerStage::InGame`].
+    PeerInGame {
+        /// Multiplexed transport session handle.
+        session: SessionId,
+        /// Authenticated peer ID.
+        peer: PeerId,
+    },
+    /// Peer presented a mismatched [`reelback_wire::SchemaFingerprint`] and was disconnected fail-closed.
+    SchemaMismatchRejected {
+        /// Rejected session handle.
+        session: SessionId,
+        /// Rejected peer ID.
+        peer: PeerId,
+    },
+    /// Peer disconnected and all per-peer replication/AOI state was cleaned up.
+    PeerDisconnected {
+        /// Closed session handle.
+        session: SessionId,
+        /// Peer ID that departed.
+        peer: PeerId,
+        /// Structured disconnect cause.
+        reason: DisconnectReason,
+    },
+    /// Tick-stamped opaque client input arrived on `Lane::UnreliableFast`.
+    ClientInputReceived {
+        /// Sender session handle.
+        session: SessionId,
+        /// Sender peer ID.
+        peer: PeerId,
+        /// Client-tagged simulation tick.
+        tick: CompletedTick,
+        /// Opaque encoded input bytes.
+        payload: Vec<u8>,
+    },
+    /// Opaque host application message (reliable RPC, bulk checkpoint, or custom cue) arrived
+    /// from an `InGame` peer via [`ClientRoom::send_app_message`].
+    AppMessageReceived {
+        /// Sender session handle.
+        session: SessionId,
+        /// Sender peer ID.
+        peer: PeerId,
+        /// Semantic delivery lane on which the message arrived.
+        lane: Lane,
+        /// Opaque host payload bytes (with internal wire tag stripped).
+        payload: Vec<u8>,
+    },
+}
+
+/// Configuration governing [`ClientRoom`].
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct ClientRoomConfig {
+    /// Decode budget bounding untrusted state datagrams.
+    pub decode_budget: DecodeBudget,
+    /// Remote entity interpolation policy (`SmoothingAction`, delay, `MaxSmoothingDistance`).
+    pub interp: InterpConfig,
+}
+
+/// Events surfaced by [`ClientRoom::poll`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClientRoomEvent {
+    /// Underlying transport connected; caller may now load level assets and call `signal_in_game`.
+    Connected {
+        /// Active client session handle.
+        session: SessionId,
+        /// Initial dynamic payload limits.
+        limits: PayloadLimits,
+    },
+    /// Server verified the client's BLAKE3 [`reelback_wire::SchemaFingerprint`] and confirmed
+    /// promotion to [`PeerStage::InGame`]; `send_input` and `send_app_message` are now open.
+    InGameConfirmed,
+    /// Transport disconnected (including `AuthRejected(SCHEMA_MISMATCH_DISCONNECT_CODE)` on
+    /// transports propagating application close codes, or `RemoteClose` on QUIC/WS peers).
+    Disconnected {
+        /// Structured disconnect cause.
+        reason: DisconnectReason,
+    },
+    /// Authoritative entity entered scope at `spawn_gen` under `view`.
+    EntitySpawned {
+        /// Spawned entity identity.
+        entity: EntityKey,
+        /// Monotonic per-peer lifecycle generation.
+        spawn_gen: u64,
+        /// Initial observer view mask snapshot at Spawn time.
+        view: ViewMask,
+    },
+    /// Authoritative entity exited scope or despawned; local baselines and interpolation track cleared.
+    EntityDespawned {
+        /// Despawned entity identity.
+        entity: EntityKey,
+        /// Lifecycle generation torn down.
+        spawn_gen: u64,
+    },
+    /// Component baseline materialized from an authoritative state batch (read exact revision words
+    /// via [`ClientRoom::component_words_at_rev`] or latest via [`ClientRoom::latest_component_words`]).
+    ComponentUpdated {
+        /// Target entity.
+        entity: EntityKey,
+        /// Updated component ID.
+        component: ComponentId,
+        /// Authoritative shadow revision materialized by this record.
+        rev: u64,
+        /// Observer view mask encoded by the server.
+        view: ViewMask,
+        /// Authoritative simulation tick of the batch.
+        tick: CompletedTick,
+        /// Wire encoding mode applied (`Full` / `FieldMask` / `Residual`).
+        encoding: StateEncoding,
+    },
+    /// Client actually transmitted a `BaselineMissing` recovery hint on Lane 0 (`try_send == Ok`).
+    BaselineMissingSent {
+        /// Entity missing a local baseline.
+        entity: EntityKey,
+        /// Component missing a local baseline.
+        component: ComponentId,
+    },
+    /// Server responded to a clock ping with measured RTT and latest server tick.
+    ClockPongReceived {
+        /// Measured round-trip time in microseconds.
+        rtt_us: u64,
+        /// Latest broadcast tick reported by the server.
+        server_tick: CompletedTick,
+    },
+    /// Opaque host application message (reliable RPC, `Lane::ReliableBulk` hot-join checkpoint,
+    /// or custom cue) arrived from the server via [`ServerRoom::send_app_message`].
+    AppMessageReceived {
+        /// Semantic delivery lane on which the message arrived.
+        lane: Lane,
+        /// Opaque host payload bytes (with internal wire tag stripped).
+        payload: Vec<u8>,
+    },
+}

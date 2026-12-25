@@ -190,6 +190,7 @@ fn core_driver_handles_handshake_zero_double_arq_and_background_tab_hard_resync(
             session,
             capabilities,
             limits,
+            ..
         } => {
             assert_eq!(session, sid);
             assert_eq!(capabilities.unreliable, UnreliableCapability::Datagram);

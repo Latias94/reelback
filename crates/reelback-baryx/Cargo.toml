@@ -12,7 +12,6 @@ std = [
     "reelback-core/std",
     "verim/std",
     "baryx-foundation/std",
-    "baryx-core/std",
     "baryx-2d?/std",
     "baryx-3d?/std",
     "baryx-character?/std",
@@ -35,7 +34,6 @@ reelback-wire = { workspace = true, features = ["alloc", "verim"] }
 reelback-core = { workspace = true, features = ["verim"] }
 verim = { workspace = true }
 baryx-foundation = { workspace = true }
-baryx-core = { workspace = true }
 baryx-2d = { workspace = true, optional = true }
 baryx-3d = { workspace = true, optional = true }
 baryx-character = { workspace = true, optional = true }

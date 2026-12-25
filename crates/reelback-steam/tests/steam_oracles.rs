@@ -104,6 +104,7 @@ fn gns_steam_ticket_auth_three_lane_isolation_telemetry_and_mux_interop() {
                 session,
                 capabilities,
                 limits,
+                ..
             } => Some((*session, *capabilities, *limits)),
             _ => None,
         })

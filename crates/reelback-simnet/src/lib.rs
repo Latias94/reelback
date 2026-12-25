@@ -454,6 +454,7 @@ impl SimNetwork {
                 seq: seq_a,
                 event: TransportEvent::Connected {
                     session: sess_a,
+                    peer_id: None,
                     capabilities: caps_a,
                     limits: limits_a,
                 },
@@ -471,6 +472,7 @@ impl SimNetwork {
                 seq: seq_b,
                 event: TransportEvent::Connected {
                     session: sess_b,
+                    peer_id: None,
                     capabilities: caps_b,
                     limits: limits_b,
                 },
@@ -698,6 +700,7 @@ impl TransportDriver for SimDriver {
         PollOutcome {
             next_wakeup,
             has_pending_work,
+            blocked_event_min_bytes: None,
         }
     }
 

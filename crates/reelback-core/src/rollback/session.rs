@@ -46,6 +46,15 @@ pub struct RollbackConfig {
     pub desync_policy: DesyncPolicy,
 }
 
+/// Maximum supported players per [`RollbackSession`] (bounds staging capacity safely).
+const MAX_ROLLBACK_PLAYERS: usize = 256;
+/// Maximum supported snapshot ring capacity per [`RollbackSession`].
+const MAX_SNAPSHOT_CAPACITY: usize = 4096;
+/// Maximum supported input queue capacity per [`RollbackSession`].
+const MAX_INPUT_CAPACITY: usize = 8192;
+/// Maximum supported settled prefix log retention per [`RollbackSession`].
+const MAX_SETTLED_LOG_CAPACITY: usize = 65_536;
+
 impl RollbackConfig {
     /// Validates invariants required before constructing a session.
     pub fn validate(&self) -> Result<(), SessionConfigError> {
@@ -54,6 +63,9 @@ impl RollbackConfig {
         }
         if self.player_count == 0 {
             return Err(SessionConfigError::ZeroPlayers);
+        }
+        if self.player_count > MAX_ROLLBACK_PLAYERS {
+            return Err(SessionConfigError::CapacityLimitExceeded);
         }
         if self.local_player >= self.player_count {
             return Err(SessionConfigError::InvalidLocalPlayer);
@@ -65,9 +77,24 @@ impl RollbackConfig {
         if self.snapshot_capacity < min_snap {
             return Err(SessionConfigError::InsufficientSnapshotCapacity);
         }
+        if self.snapshot_capacity > MAX_SNAPSHOT_CAPACITY {
+            return Err(SessionConfigError::CapacityLimitExceeded);
+        }
         let min_input = usize::from(self.max_prediction) + usize::from(self.max_input_delay) + 1;
         if self.input_capacity < min_input {
             return Err(SessionConfigError::InsufficientInputCapacity);
+        }
+        if self.input_capacity > MAX_INPUT_CAPACITY
+            || self.settled_log_capacity > MAX_SETTLED_LOG_CAPACITY
+        {
+            return Err(SessionConfigError::CapacityLimitExceeded);
+        }
+        if usize::from(self.max_prediction)
+            .checked_add(1)
+            .and_then(|steps| steps.checked_mul(self.player_count))
+            .is_none()
+        {
+            return Err(SessionConfigError::CapacityLimitExceeded);
         }
         Ok(())
     }
@@ -143,6 +170,13 @@ pub struct RollbackSession<S, I, E = ()> {
     settled_log: SettledPrefixLog,
     effects: ConfirmedEffectQueue<E>,
     total_replay_steps: u64,
+    /// Reusable hot-path scratch buffers eliminating steady-state heap allocations in
+    /// `execute_advance` and `execute_reconcile` (`P2-22`).
+    frame_inputs_scratch: Vec<I>,
+    staged_preds_scratch: Vec<(usize, BeforeFrame, Option<I>)>,
+    reconcile_inputs_scratch: Vec<I>,
+    staged_snaps_scratch: Vec<(BeforeFrame, Option<S>)>,
+    staged_digests_scratch: Vec<(CompletedTick, [u8; 32])>,
 }
 
 impl<S, I: Clone + PartialEq, E> RollbackSession<S, I, E> {
@@ -155,6 +189,8 @@ impl<S, I: Clone + PartialEq, E> RollbackSession<S, I, E> {
         }
         let mut required_mode_b_scopes = BTreeSet::new();
         required_mode_b_scopes.insert(ScopeId::DEFAULT);
+        let max_steps = usize::from(config.max_prediction).saturating_add(1);
+        let max_step_inputs = max_steps.saturating_mul(config.player_count);
         Ok(Self {
             status: SessionStatus::Synchronizing,
             current_frame: BeforeFrame::ZERO,
@@ -175,6 +211,11 @@ impl<S, I: Clone + PartialEq, E> RollbackSession<S, I, E> {
             settled_log: SettledPrefixLog::new(config.settled_log_capacity),
             effects: ConfirmedEffectQueue::new(),
             total_replay_steps: 0,
+            frame_inputs_scratch: Vec::with_capacity(config.player_count),
+            staged_preds_scratch: Vec::with_capacity(max_step_inputs),
+            reconcile_inputs_scratch: Vec::with_capacity(max_step_inputs),
+            staged_snaps_scratch: Vec::with_capacity(max_steps),
+            staged_digests_scratch: Vec::with_capacity(max_steps),
             config,
         })
     }
@@ -420,6 +461,7 @@ impl<S, I: Clone + PartialEq, E> RollbackSession<S, I, E> {
             self.scope_reconciled.insert(scope, tick);
         }
         if let Some(digest) = reconciled_digest
+            && self.should_digest_tick(tick)
             && self.frontier.committed.is_none_or(|c| tick > c)
         {
             self.speculative_digests.insert(tick, digest);
@@ -455,7 +497,17 @@ impl<S, I: Clone + PartialEq, E> RollbackSession<S, I, E> {
         min_tick
     }
 
-    fn effective_mode_b_reconciled(&self) -> Option<CompletedTick> {
+    /// Mode B: Current minimum materialized tick across all active `required_mode_b_scopes`
+    /// (`None` if any newly added required scope has not yet materialized).
+    #[must_use]
+    pub fn effective_mode_b_materialized(&self) -> Option<CompletedTick> {
+        Self::min_scope_tick(&self.required_mode_b_scopes, &self.scope_materialized)
+    }
+
+    /// Mode B: Current minimum reconciled tick across all active `required_mode_b_scopes`
+    /// (`None` if any newly added required scope has not yet reconciled).
+    #[must_use]
+    pub fn effective_mode_b_reconciled(&self) -> Option<CompletedTick> {
         Self::min_scope_tick(&self.required_mode_b_scopes, &self.scope_reconciled)
     }
 
@@ -598,6 +650,7 @@ impl<S, I: Clone + PartialEq, E> RollbackSession<S, I, E> {
         let Some(first_bad) = self.pending_rollback_frame() else {
             self.effects.discard_staged();
             self.try_advance_committed();
+            self.prune_committed_snapshots(backend);
             self.refresh_waiting_status();
             return Ok(ReconcileOutcome::UpToDate {
                 committed: self.frontier.committed,
@@ -616,16 +669,36 @@ impl<S, I: Clone + PartialEq, E> RollbackSession<S, I, E> {
             ));
         }
 
-        // Pre-validate complete input coverage before mutating host world.
+        // Pre-validate complete input coverage before mutating host world (reusing flat scratch).
         let steps = self.current_frame.get().saturating_sub(restore_frame.get());
-        let mut staged_inputs: Vec<Vec<I>> = Vec::with_capacity(steps as usize);
-        let mut staged_preds: Vec<(usize, BeforeFrame, Option<I>)> =
-            Vec::with_capacity((steps as usize) * self.config.player_count);
+        let steps_usize = usize::try_from(steps).unwrap_or(usize::MAX);
+        let player_count = self.config.player_count;
+        let Some(total_inputs) = steps_usize.checked_mul(player_count) else {
+            self.effects.discard_staged();
+            self.status = SessionStatus::Resynchronizing;
+            return Err(RollbackAbort::clean(
+                RollbackAbortReason::MissingInputCoverage {
+                    frame: restore_frame,
+                },
+            ));
+        };
+        let mut reconcile_inputs = core::mem::take(&mut self.reconcile_inputs_scratch);
+        let mut staged_preds = core::mem::take(&mut self.staged_preds_scratch);
+        reconcile_inputs.clear();
+        staged_preds.clear();
+        if reconcile_inputs.capacity() < total_inputs {
+            reconcile_inputs.reserve(total_inputs - reconcile_inputs.len());
+        }
+        if staged_preds.capacity() < total_inputs {
+            staged_preds.reserve(total_inputs - staged_preds.len());
+        }
+
         for offset in 0..steps {
             let f = BeforeFrame(restore_frame.get() + offset);
-            let mut row = Vec::with_capacity(self.config.player_count);
-            for p in 0..self.config.player_count {
+            for p in 0..player_count {
                 let Some(q) = self.queues.get(p) else {
+                    self.reconcile_inputs_scratch = reconcile_inputs;
+                    self.staged_preds_scratch = staged_preds;
                     self.effects.discard_staged();
                     return Err(RollbackAbort::clean(
                         RollbackAbortReason::MissingInputCoverage { frame: f },
@@ -633,10 +706,12 @@ impl<S, I: Clone + PartialEq, E> RollbackSession<S, I, E> {
                 };
                 match q.peek_for_sim(p, f, predictor, &self.default_input) {
                     Ok((inp, pred_opt)) => {
-                        row.push(inp);
+                        reconcile_inputs.push(inp);
                         staged_preds.push((p, f, pred_opt));
                     }
                     Err(_) => {
+                        self.reconcile_inputs_scratch = reconcile_inputs;
+                        self.staged_preds_scratch = staged_preds;
                         self.effects.discard_staged();
                         self.status = SessionStatus::Resynchronizing;
                         return Err(RollbackAbort::clean(
@@ -645,12 +720,13 @@ impl<S, I: Clone + PartialEq, E> RollbackSession<S, I, E> {
                     }
                 }
             }
-            staged_inputs.push(row);
         }
 
         // Step 1: Capture off-ring `pre_plan_rescue` BEFORE mutating the host world.
         if let Err(err) = backend.capture(&mut self.rescue_slot) {
             backend.recycle_slot(&mut self.rescue_slot);
+            self.reconcile_inputs_scratch = reconcile_inputs;
+            self.staged_preds_scratch = staged_preds;
             self.effects.discard_staged();
             telemetry.on_event(TelemetryEvent::RollbackAborted { rescued: true });
             return Err(RollbackAbort::clean(RollbackAbortReason::Backend(err)));
@@ -661,6 +737,8 @@ impl<S, I: Clone + PartialEq, E> RollbackSession<S, I, E> {
             Some((snap, _)) => backend.restore(snap),
             None => {
                 backend.recycle_slot(&mut self.rescue_slot);
+                self.reconcile_inputs_scratch = reconcile_inputs;
+                self.staged_preds_scratch = staged_preds;
                 self.effects.discard_staged();
                 self.status = SessionStatus::Resynchronizing;
                 return Err(RollbackAbort::clean(
@@ -671,6 +749,8 @@ impl<S, I: Clone + PartialEq, E> RollbackSession<S, I, E> {
             }
         };
         if let Err(err) = restore_res {
+            self.reconcile_inputs_scratch = reconcile_inputs;
+            self.staged_preds_scratch = staged_preds;
             return Err(self.abort_with_rescue(
                 backend,
                 telemetry,
@@ -680,15 +760,20 @@ impl<S, I: Clone + PartialEq, E> RollbackSession<S, I, E> {
         }
 
         // Step 3: Stage replay captures and digests across `[restore_frame .. current_frame)`.
-        let mut staged_snaps: Vec<(BeforeFrame, Option<S>)> = Vec::with_capacity(steps as usize);
-        let mut staged_digests: Vec<(CompletedTick, [u8; 32])> = Vec::with_capacity(steps as usize);
+        let mut staged_snaps = core::mem::take(&mut self.staged_snaps_scratch);
+        let mut staged_digests = core::mem::take(&mut self.staged_digests_scratch);
+        staged_snaps.clear();
+        staged_digests.clear();
 
-        for (offset, row) in staged_inputs.iter().enumerate() {
+        for offset in 0..steps_usize {
             let f = BeforeFrame(restore_frame.get() + offset as u64);
             if offset > 0 {
                 let mut slot: Option<S> = None;
                 if let Err(err) = backend.capture(&mut slot) {
                     backend.recycle_slot(&mut slot);
+                    self.reconcile_inputs_scratch = reconcile_inputs;
+                    self.staged_preds_scratch = staged_preds;
+                    self.staged_digests_scratch = staged_digests;
                     return Err(self.abort_with_rescue(
                         backend,
                         telemetry,
@@ -699,7 +784,24 @@ impl<S, I: Clone + PartialEq, E> RollbackSession<S, I, E> {
                 staged_snaps.push((f, slot));
             }
 
+            let row_start = offset * player_count;
+            let row_end = row_start + player_count;
+            let Some(row) = reconcile_inputs.get(row_start..row_end) else {
+                self.reconcile_inputs_scratch = reconcile_inputs;
+                self.staged_preds_scratch = staged_preds;
+                self.staged_digests_scratch = staged_digests;
+                return Err(self.abort_with_rescue(
+                    backend,
+                    telemetry,
+                    RollbackAbortReason::MissingInputCoverage { frame: f },
+                    staged_snaps,
+                ));
+            };
+
             if let Err(err) = backend.step(f, row) {
+                self.reconcile_inputs_scratch = reconcile_inputs;
+                self.staged_preds_scratch = staged_preds;
+                self.staged_digests_scratch = staged_digests;
                 return Err(self.abort_with_rescue(
                     backend,
                     telemetry,
@@ -713,6 +815,9 @@ impl<S, I: Clone + PartialEq, E> RollbackSession<S, I, E> {
                 let digest = match backend.state_digest() {
                     Ok(d) => d,
                     Err(err) => {
+                        self.reconcile_inputs_scratch = reconcile_inputs;
+                        self.staged_preds_scratch = staged_preds;
+                        self.staged_digests_scratch = staged_digests;
                         return Err(self.abort_with_rescue(
                             backend,
                             telemetry,
@@ -728,6 +833,9 @@ impl<S, I: Clone + PartialEq, E> RollbackSession<S, I, E> {
         match backend.tick() {
             Ok(end_tick) if end_tick == self.current_frame => {}
             Ok(actual) => {
+                self.reconcile_inputs_scratch = reconcile_inputs;
+                self.staged_preds_scratch = staged_preds;
+                self.staged_digests_scratch = staged_digests;
                 return Err(self.abort_with_rescue(
                     backend,
                     telemetry,
@@ -739,6 +847,9 @@ impl<S, I: Clone + PartialEq, E> RollbackSession<S, I, E> {
                 ));
             }
             Err(err) => {
+                self.reconcile_inputs_scratch = reconcile_inputs;
+                self.staged_preds_scratch = staged_preds;
+                self.staged_digests_scratch = staged_digests;
                 return Err(self.abort_with_rescue(
                     backend,
                     telemetry,
@@ -749,20 +860,24 @@ impl<S, I: Clone + PartialEq, E> RollbackSession<S, I, E> {
         }
 
         // Step 4: Atomic infallible commit of snapshots, prediction ledger, digests, effects, and frontier.
-        for (f, snap) in staged_snaps {
+        for (f, snap) in staged_snaps.drain(..) {
             self.ring.install_committed(backend, f, snap);
         }
         backend.recycle_slot(&mut self.rescue_slot);
-        for (p, f, pred_opt) in staged_preds {
+        for (p, f, pred_opt) in staged_preds.drain(..) {
             if let Some(q) = self.queues.get_mut(p) {
                 q.apply_prediction_record(f, pred_opt);
             }
         }
         self.speculative_digests
             .retain(|&t, _| t.get() < restore_frame.get());
-        for (tick, digest) in staged_digests {
+        for (tick, digest) in staged_digests.drain(..) {
             self.speculative_digests.insert(tick, digest);
         }
+        self.reconcile_inputs_scratch = reconcile_inputs;
+        self.staged_preds_scratch = staged_preds;
+        self.staged_snaps_scratch = staged_snaps;
+        self.staged_digests_scratch = staged_digests;
         self.effects.commit_staged(restore_frame);
         self.first_incorrect_frame = None;
         self.total_replay_steps = self.total_replay_steps.saturating_add(steps);
@@ -805,6 +920,7 @@ impl<S, I: Clone + PartialEq, E> RollbackSession<S, I, E> {
         }
 
         self.try_advance_committed();
+        self.prune_committed_snapshots(backend);
         self.refresh_waiting_status();
 
         telemetry.on_event(TelemetryEvent::RollbackExecuted {
@@ -867,12 +983,15 @@ impl<S, I: Clone + PartialEq, E> RollbackSession<S, I, E> {
             }));
         }
 
-        // Pre-resolve inputs WITHOUT mutating `predicted_used` before commit.
-        let mut frame_inputs = Vec::with_capacity(self.config.player_count);
-        let mut staged_preds: Vec<(usize, BeforeFrame, Option<I>)> =
-            Vec::with_capacity(self.config.player_count);
+        // Pre-resolve inputs WITHOUT mutating `predicted_used` before commit (reusing scratch).
+        let mut frame_inputs = core::mem::take(&mut self.frame_inputs_scratch);
+        let mut staged_preds = core::mem::take(&mut self.staged_preds_scratch);
+        frame_inputs.clear();
+        staged_preds.clear();
         for p in 0..self.config.player_count {
             let Some(q) = self.queues.get(p) else {
+                self.frame_inputs_scratch = frame_inputs;
+                self.staged_preds_scratch = staged_preds;
                 return Err(RollbackAbort::clean(
                     RollbackAbortReason::MissingInputCoverage { frame },
                 ));
@@ -883,6 +1002,8 @@ impl<S, I: Clone + PartialEq, E> RollbackSession<S, I, E> {
                     staged_preds.push((p, frame, pred_opt));
                 }
                 Err(_) => {
+                    self.frame_inputs_scratch = frame_inputs;
+                    self.staged_preds_scratch = staged_preds;
                     return Err(RollbackAbort::clean(
                         RollbackAbortReason::MissingInputCoverage { frame },
                     ));
@@ -893,10 +1014,14 @@ impl<S, I: Clone + PartialEq, E> RollbackSession<S, I, E> {
         // Capture pre-step snapshot into off-ring rescue slot before mutating host.
         if let Err(err) = backend.capture(&mut self.rescue_slot) {
             backend.recycle_slot(&mut self.rescue_slot);
+            self.frame_inputs_scratch = frame_inputs;
+            self.staged_preds_scratch = staged_preds;
             return Err(RollbackAbort::clean(RollbackAbortReason::Backend(err)));
         }
 
         if let Err(err) = backend.step(frame, &frame_inputs) {
+            self.frame_inputs_scratch = frame_inputs;
+            self.staged_preds_scratch = staged_preds;
             return Err(self.abort_with_rescue(
                 backend,
                 telemetry,
@@ -908,6 +1033,8 @@ impl<S, I: Clone + PartialEq, E> RollbackSession<S, I, E> {
         match backend.tick() {
             Ok(actual) if actual == next_frame => {}
             Ok(actual) => {
+                self.frame_inputs_scratch = frame_inputs;
+                self.staged_preds_scratch = staged_preds;
                 return Err(self.abort_with_rescue(
                     backend,
                     telemetry,
@@ -919,6 +1046,8 @@ impl<S, I: Clone + PartialEq, E> RollbackSession<S, I, E> {
                 ));
             }
             Err(err) => {
+                self.frame_inputs_scratch = frame_inputs;
+                self.staged_preds_scratch = staged_preds;
                 return Err(self.abort_with_rescue(
                     backend,
                     telemetry,
@@ -933,6 +1062,8 @@ impl<S, I: Clone + PartialEq, E> RollbackSession<S, I, E> {
             match backend.state_digest() {
                 Ok(d) => Some(d),
                 Err(err) => {
+                    self.frame_inputs_scratch = frame_inputs;
+                    self.staged_preds_scratch = staged_preds;
                     return Err(self.abort_with_rescue(
                         backend,
                         telemetry,
@@ -948,16 +1079,19 @@ impl<S, I: Clone + PartialEq, E> RollbackSession<S, I, E> {
         // Atomic commit: install pre-step snapshot, publish predictions, advance frame & frontiers.
         let pre_step = self.rescue_slot.take();
         self.ring.install_committed(backend, frame, pre_step);
-        for (p, f, pred_opt) in staged_preds {
+        for (p, f, pred_opt) in staged_preds.drain(..) {
             if let Some(q) = self.queues.get_mut(p) {
                 q.apply_prediction_record(f, pred_opt);
             }
         }
+        self.frame_inputs_scratch = frame_inputs;
+        self.staged_preds_scratch = staged_preds;
         if let Some(d) = digest {
             self.speculative_digests.insert(completed_tick, d);
         }
         self.current_frame = next_frame;
         self.try_advance_committed();
+        self.prune_committed_snapshots(backend);
 
         Ok(AdvanceOutcome::Advanced {
             stepped_frame: frame,
@@ -1360,23 +1494,36 @@ impl<S, I: Clone + PartialEq, E> RollbackSession<S, I, E> {
             }
         }
 
-        // Reject rewinding past `committed` within the SAME checksum epoch so irreversible
-        // commits and delivered side-effects can never be silently undone!
+        // Reject rewinding past the irreversible same-epoch horizon (`max(floor_frame, committed + 1)`)
+        // so consecutive same-basis checkpoint installs can NEVER rewind past prior commits or
+        // delivered side-effect watermarks even when `frontier.committed` was reset to `None` (`TD-01`).
         if let Some(anchor) = shared_anchor
             && anchor.basis == self.basis
-            && let Some(committed) = self.frontier.committed
-            && checkpoint_frame.get() <= committed.get()
         {
-            return Err(self.abort_with_rescue_to_tick(
-                backend,
-                telemetry,
-                pre_tick,
-                RollbackAbortReason::StaleCheckpointRewind {
-                    committed,
-                    checkpoint_frame,
+            let min_same_basis_frame = match self.frontier.committed {
+                Some(committed) => match committed.next_before() {
+                    Some(next_f) if next_f > self.floor_frame => next_f,
+                    Some(_) => self.floor_frame,
+                    None => BeforeFrame(u64::MAX),
                 },
-                Vec::new(),
-            ));
+                None => self.floor_frame,
+            };
+            if checkpoint_frame < min_same_basis_frame {
+                let effective_committed = self
+                    .frontier
+                    .committed
+                    .unwrap_or_else(|| CompletedTick(min_same_basis_frame.get().saturating_sub(1)));
+                return Err(self.abort_with_rescue_to_tick(
+                    backend,
+                    telemetry,
+                    pre_tick,
+                    RollbackAbortReason::StaleCheckpointRewind {
+                        committed: effective_committed,
+                        checkpoint_frame,
+                    },
+                    Vec::new(),
+                ));
+            }
         }
 
         let digest = match backend.state_digest() {
@@ -1675,6 +1822,27 @@ impl<S, I: Clone + PartialEq, E> RollbackSession<S, I, E> {
         }
     }
 
+    fn prune_committed_snapshots<B>(&mut self, backend: &mut B)
+    where
+        B: RollbackBackend<Snapshot = S>,
+    {
+        let Some(comm) = self.frontier.committed else {
+            return;
+        };
+        let Some(mut keep_frame) = comm.next_before() else {
+            return;
+        };
+        if let Some(bad) = self.first_incorrect_frame
+            && bad < keep_frame
+        {
+            keep_frame = bad;
+        }
+        if self.current_frame < keep_frame {
+            keep_frame = self.current_frame;
+        }
+        self.ring.prune_before(backend, keep_frame);
+    }
+
     fn trim_local_sent_history(&mut self) {
         let max_keep = self.config.input_capacity.saturating_mul(2).max(64);
         while self.local_sent_history.len() > max_keep {
@@ -1716,6 +1884,9 @@ impl<S, I: Clone + PartialEq, E> RollbackSession<S, I, E> {
             backend.recycle_slot(snap);
         }
         staged_snaps.clear();
+        if staged_snaps.capacity() > self.staged_snaps_scratch.capacity() {
+            self.staged_snaps_scratch = staged_snaps;
+        }
         self.effects.discard_staged();
 
         let rescue_failure = match self.rescue_slot.as_ref() {

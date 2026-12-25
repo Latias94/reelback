@@ -536,6 +536,7 @@ impl WebTransportWebCore {
                 };
                 self.pending_events.push_back(TransportEvent::Connected {
                     session: self.session_id,
+                    peer_id: None,
                     capabilities: self.capabilities,
                     limits: self.limits,
                 });
@@ -700,6 +701,7 @@ impl TransportDriver for WebTransportWebCore {
         PollOutcome {
             next_wakeup: None,
             has_pending_work: !self.pending_events.is_empty(),
+            blocked_event_min_bytes: None,
         }
     }
 

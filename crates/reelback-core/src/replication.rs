@@ -2,7 +2,7 @@
 //! per-scope `ConfirmationCut`, zero-phantom-wall `QuarantineTable`, 3-zone Mode B
 //! reconciliation, presentation smoothing, and swept lag-compensation traits (ADR-0004, ADR-0005).
 
-use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt;
@@ -778,6 +778,9 @@ impl PeerReplicationState {
         component: ComponentId,
         current_view: ViewMask,
     ) -> bool {
+        if !current_view.is_valid() || current_view == ViewMask::NONE {
+            return false;
+        }
         let key = (entity, component);
         if !self.sleeping_debt.is_empty() && self.sleeping_debt.contains_key(&key) {
             return true;
@@ -816,6 +819,9 @@ impl PeerReplicationState {
         current_view: ViewMask,
         writer: &mut BitWriter<'_>,
     ) -> Result<Option<(StateEncoding, SentRecordMeta)>, ReplicationError> {
+        if !current_view.is_valid() {
+            return Err(ReplicationError::Encode(EncodeError::InvalidSchema));
+        }
         let key = (entity, component);
         let has_sleep_debt =
             !self.sleeping_debt.is_empty() && self.sleeping_debt.contains_key(&key);
@@ -1143,7 +1149,8 @@ impl PeerReplicationState {
     }
 
     /// Drops all peer baseline state for an entity that left AOI or despawned, invalidating all
-    /// in-flight batch records in the bounded 64-slot ring in-place (zero tombstone memory growth).
+    /// in-flight batch records in the bounded 64-slot ring in-place (`O(log N + K_entity)` range
+    /// deletion rather than scanning all unrelated entities).
     pub fn clear_entity(&mut self, entity: EntityKey) {
         self.invalidation_epoch = self.invalidation_epoch.saturating_add(1);
         for slot in &mut self.batch_ring {
@@ -1154,8 +1161,20 @@ impl PeerReplicationState {
             }
         }
         let _ = self.alloc_projection_gen();
-        self.baselines.retain(|&(e, _), _| e != entity);
-        self.sleeping_debt.retain(|&(e, _), _| e != entity);
+        let range = (entity, ComponentId(0))..=(entity, ComponentId(u64::MAX));
+        let base_keys: Vec<(EntityKey, ComponentId)> = self
+            .baselines
+            .range(range.clone())
+            .map(|(&k, _)| k)
+            .collect();
+        for k in base_keys {
+            self.baselines.remove(&k);
+        }
+        let debt_keys: Vec<(EntityKey, ComponentId)> =
+            self.sleeping_debt.range(range).map(|(&k, _)| k).collect();
+        for k in debt_keys {
+            self.sleeping_debt.remove(&k);
+        }
     }
 }
 
@@ -1416,19 +1435,39 @@ impl DualRadiusInterest {
     }
 
     /// Computes the transitive visibility closure over coupled physics islands, parent hierarchies,
-    /// or support platforms regardless of map iteration order.
+    /// or support platforms in `O(V + E)` via reverse-adjacency BFS regardless of map iteration
+    /// order (eliminating quadratic fixed-point rescans on reversed island chains).
     pub fn expand_atomic_islands(
         visible: &mut BTreeSet<EntityKey>,
         island_members: &BTreeMap<u32, Vec<EntityKey>>,
     ) {
-        let mut changed = true;
-        while changed {
-            changed = false;
-            for members in island_members.values() {
-                if members.iter().any(|e| visible.contains(e)) {
-                    for &member in members {
+        if visible.is_empty() || island_members.is_empty() {
+            return;
+        }
+        let islands: Vec<&[EntityKey]> = island_members.values().map(Vec::as_slice).collect();
+        let mut entity_to_islands: BTreeMap<EntityKey, Vec<usize>> = BTreeMap::new();
+        for (idx, members) in islands.iter().enumerate() {
+            for &entity in *members {
+                entity_to_islands.entry(entity).or_default().push(idx);
+            }
+        }
+        let mut visited_island = vec![false; islands.len()];
+        let mut queue: VecDeque<EntityKey> = visible.iter().copied().collect();
+        while let Some(entity) = queue.pop_front() {
+            let Some(adj) = entity_to_islands.get(&entity) else {
+                continue;
+            };
+            for &island_idx in adj {
+                if let Some(vis_flag) = visited_island.get_mut(island_idx) {
+                    if *vis_flag {
+                        continue;
+                    }
+                    *vis_flag = true;
+                }
+                if let Some(members) = islands.get(island_idx) {
+                    for &member in *members {
                         if visible.insert(member) {
-                            changed = true;
+                            queue.push_back(member);
                         }
                     }
                 }

@@ -1179,6 +1179,7 @@ impl TransportDriver for BusyStubDriver {
         if budget.max_events > 0 {
             events.push(TransportEvent::Connected {
                 session: self.session,
+                peer_id: None,
                 capabilities: TransportCapabilities {
                     unreliable: UnreliableCapability::Datagram,
                     bulk: reelback_core::BulkCapability::MultiplexedLongStreams,
@@ -1198,6 +1199,7 @@ impl TransportDriver for BusyStubDriver {
         reelback_core::PollOutcome {
             next_wakeup: None,
             has_pending_work: true,
+            blocked_event_min_bytes: None,
         }
     }
 
@@ -1957,4 +1959,153 @@ fn digest_interval_periodic_and_zero_preserve_determinism_and_hot_join_prefix() 
     sess_0.close(&mut host_0);
     sess_a.close(&mut host_a);
     sess_b.close(&mut host_b);
+}
+
+#[test]
+fn td01_same_basis_checkpoint_rewind_is_rejected_and_relay_pull_ages_prior_ticks() {
+    use reelback_core::{RelayAuthorityTable, RelayConfig};
+
+    let cfg = default_cfg();
+    let pred = RepeatLastInputPredictor;
+    let mut sink = NoopTelemetrySink;
+
+    let mut host_a = ToyBackend::new();
+    let mut sess_a: RollbackSession<ToySnap, i32> = RollbackSession::new(cfg, 0).unwrap();
+    sess_a.initialize_from_host(&mut host_a).unwrap();
+
+    // Advance to frame 6 and capture an earlier confirmed checkpoint at frame 6.
+    for f in 0..6u64 {
+        sess_a.submit_local_input(1).unwrap();
+        sess_a.receive_remote_input(1, BeforeFrame(f), 2);
+        sess_a
+            .execute_advance(&mut host_a, &pred, &mut sink)
+            .unwrap();
+    }
+    let mut old_ckpt = Vec::new();
+    let (old_frame, old_anchor) = sess_a
+        .export_confirmed_portable_checkpoint(&mut host_a, &mut old_ckpt, &mut sink)
+        .unwrap();
+    assert_eq!(old_frame, BeforeFrame(6));
+
+    // Advance further to frame 12 (committed = 11).
+    for f in 6..12u64 {
+        sess_a.submit_local_input(1).unwrap();
+        sess_a.receive_remote_input(1, BeforeFrame(f), 2);
+        sess_a
+            .execute_advance(&mut host_a, &pred, &mut sink)
+            .unwrap();
+    }
+    assert_eq!(sess_a.frontier().committed, Some(CompletedTick(11)));
+
+    // 1. Applying an older checkpoint from the SAME basis while committed=11 MUST fail closed!
+    let err = sess_a
+        .apply_portable_checkpoint(
+            &mut host_a,
+            &old_ckpt,
+            Some(old_anchor),
+            CheckpointDelayPolicy::SeedWithDefault,
+            &mut sink,
+        )
+        .unwrap_err();
+    assert_eq!(err.disposition, AbortDisposition::RescuedToPrePlan);
+    assert_eq!(
+        err.reason,
+        RollbackAbortReason::StaleCheckpointRewind {
+            committed: CompletedTick(11),
+            checkpoint_frame: BeforeFrame(6),
+        }
+    );
+    assert_eq!(sess_a.current_frame(), BeforeFrame(12));
+    assert_eq!(host_a.frame, BeforeFrame(12));
+
+    // 2. Consecutive same-basis jump forward to frame 20 (clears `committed` to `None`, sets
+    //    `floor_frame = 20`), then immediate attempt to install frame 6 BEFORE advancing again
+    //    MUST ALSO fail closed using monotonic `floor_frame` (TD-01)!
+    let mut host_fwd = ToyBackend::new();
+    let mut sess_fwd: RollbackSession<ToySnap, i32> = RollbackSession::new(cfg, 0).unwrap();
+    sess_fwd.initialize_from_host(&mut host_fwd).unwrap();
+    for f in 0..20u64 {
+        sess_fwd.submit_local_input(1).unwrap();
+        sess_fwd.receive_remote_input(1, BeforeFrame(f), 2);
+        sess_fwd
+            .execute_advance(&mut host_fwd, &pred, &mut sink)
+            .unwrap();
+    }
+    let mut fwd_ckpt = Vec::new();
+    let (fwd_frame, fwd_anchor) = sess_fwd
+        .export_confirmed_portable_checkpoint(&mut host_fwd, &mut fwd_ckpt, &mut sink)
+        .unwrap();
+    assert_eq!(fwd_frame, BeforeFrame(20));
+
+    let installed = sess_a
+        .apply_portable_checkpoint(
+            &mut host_a,
+            &fwd_ckpt,
+            Some(fwd_anchor),
+            CheckpointDelayPolicy::SeedWithDefault,
+            &mut sink,
+        )
+        .unwrap();
+    assert_eq!(installed, BeforeFrame(20));
+    assert_eq!(sess_a.frontier().committed, None);
+
+    let err_consec = sess_a
+        .apply_portable_checkpoint(
+            &mut host_a,
+            &old_ckpt,
+            Some(old_anchor),
+            CheckpointDelayPolicy::SeedWithDefault,
+            &mut sink,
+        )
+        .unwrap_err();
+    assert_eq!(err_consec.disposition, AbortDisposition::RescuedToPrePlan);
+    assert_eq!(
+        err_consec.reason,
+        RollbackAbortReason::StaleCheckpointRewind {
+            committed: CompletedTick(19),
+            checkpoint_frame: BeforeFrame(6),
+        }
+    );
+    assert_eq!(sess_a.current_frame(), BeforeFrame(20));
+    assert_eq!(host_a.frame, BeforeFrame(20));
+    sess_fwd.close(&mut host_fwd);
+    sess_a.close(&mut host_a);
+
+    // TD-17: multi-tick `tick_and_collect_owner_pulls_for_ticks` ages `step_ticks - 1` prior ticks
+    // BEFORE evaluating the target tick, and `decay_pulls_without_emit` expires stale pulls cleanly!
+    let mut table = RelayAuthorityTable::new(
+        RelayConfig {
+            max_pull_ttl_ticks: 2,
+            ..RelayConfig::default()
+        },
+        PeerId(1),
+    )
+    .unwrap();
+    table.join_peer(PeerId(2));
+    let ent = EntityKey::new(NetworkEntityId::new(77).unwrap(), 0);
+    table
+        .register_entity(
+            ent,
+            PeerId(1),
+            BeforeFrame(0),
+            None,
+            Timestamp::from_millis(10),
+        )
+        .unwrap();
+    table
+        .submit_collaborator_pull(PeerId(2), ent, [10.0, 0.0, 0.0], 2)
+        .unwrap();
+    // Advancing 3 ticks in one step ages 2 prior ticks first -> ttl=2 expires BEFORE tick 3!
+    let batches = table.tick_and_collect_owner_pulls_for_ticks(3);
+    assert!(batches.is_empty());
+    assert_eq!(table.active_pull_entity_count(), 0);
+
+    // `decay_pulls_without_emit` ages pulls even when no tick output is emitted.
+    table
+        .submit_collaborator_pull(PeerId(2), ent, [5.0, 0.0, 0.0], 2)
+        .unwrap();
+    table.decay_pulls_without_emit(2);
+    assert_eq!(table.active_pull_entity_count(), 0);
+    let batches2 = table.tick_and_collect_owner_pulls_for_ticks(1);
+    assert!(batches2.is_empty());
 }

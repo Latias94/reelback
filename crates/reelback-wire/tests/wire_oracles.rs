@@ -552,3 +552,62 @@ fn verim_codec_integration_matches_wire_gates() {
     let deq = verim_codec::dequantize_bounded_f32(q_code, -100.0, 100.0, 16).unwrap();
     assert!((deq - 12.5).abs() < 0.005);
 }
+
+#[test]
+fn reserved_view_mask_bits_are_rejected_everywhere() {
+    let bad_view = ViewMask(0x10);
+    assert!(!bad_view.is_valid());
+    assert_eq!(ViewMask::from_bits(0x10), None);
+    assert_eq!(ViewMask::from_bits(0x0F), Some(ViewMask::ALL));
+
+    static BAD_FIELDS: [FieldDesc; 1] =
+        [FieldDesc::new("x", FieldKind::Bool).with_view(ViewMask(0x10))];
+    assert_eq!(
+        ComponentSchema::new("BadView", 1, &BAD_FIELDS),
+        Err(EncodeError::InvalidSchema)
+    );
+
+    static OK_FIELDS: [FieldDesc; 1] =
+        [FieldDesc::new("flag", FieldKind::Bool).with_view(ViewMask::PUBLIC)];
+    let schema = ComponentSchema::new("GoodView", 1, &OK_FIELDS).unwrap();
+    let mut buf = [0u8; 16];
+    let mut w = BitWriter::new(&mut buf);
+    assert_eq!(
+        encode_component_full(&schema, &[1], bad_view, &mut w),
+        Err(EncodeError::InvalidSchema)
+    );
+    assert_eq!(
+        encode_component_delta(
+            &schema,
+            &[0],
+            &[1],
+            bad_view,
+            ViewMask::PUBLIC,
+            false,
+            &mut w
+        ),
+        Err(EncodeError::InvalidSchema)
+    );
+    assert_eq!(
+        encode_component_delta(
+            &schema,
+            &[0],
+            &[1],
+            ViewMask::PUBLIC,
+            bad_view,
+            false,
+            &mut w
+        ),
+        Err(EncodeError::InvalidSchema)
+    );
+    let mut w_ok = BitWriter::new(&mut buf);
+    encode_component_full(&schema, &[1], ViewMask::PUBLIC, &mut w_ok).unwrap();
+    let len = w_ok.finish().unwrap();
+    let mut r = BitReader::new(&buf[..len]);
+    let mut budget = BudgetTracker::new(DecodeBudget::default());
+    let mut out = [0u32; 1];
+    assert_eq!(
+        decode_component(&schema, None, bad_view, &mut r, &mut budget, &mut out),
+        Err(DecodeError::ValueOutOfRange)
+    );
+}
