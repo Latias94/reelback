@@ -345,7 +345,7 @@ impl ModeBScene {
         }
         let mut updated_this_tick = 0u32;
         for ev in &self.c_evs {
-            match *ev {
+            match ev {
                 ClientRoomEvent::ComponentUpdated {
                     entity,
                     component,
@@ -354,6 +354,8 @@ impl ModeBScene {
                     encoding,
                     ..
                 } => {
+                    let (entity, component, rev, tick, encoding) =
+                        (*entity, *component, *rev, *tick, *encoding);
                     updated_this_tick += 1;
                     if let Some(words) = self.client.component_words_at_rev(entity, component, rev) {
                         let (px, py, tp) = unpack_actor(words);
@@ -404,7 +406,7 @@ impl ModeBScene {
                     }
                 }
                 ClientRoomEvent::BaselineMissingSent { entity, .. } => {
-                    self.evicted_awaiting_heal.insert(entity);
+                    self.evicted_awaiting_heal.insert(*entity);
                     self.heal_requests = self.heal_requests.saturating_add(1);
                     if self.blips.len() < 48 {
                         self.blips.push(PacketBlip {

@@ -1,12 +1,105 @@
-//! Reelback — Pure-Rust, engine-agnostic, Sans-IO L5–L6 multiplayer synchronization,
-//! transactional rollback, and state-replication microkernel (ADR-0001..0006).
+//! Reelback — Pure-Rust, engine-agnostic, `#![no_std]` (`#![forbid(unsafe_code)]`) Sans-IO L5–L6
+//! multiplayer synchronization, transactional rollback, and Iris-style state-replication
+//! microkernel (ADR-0001..0006).
 //!
-//! # Preset-First Ergonomics (ADR-0006)
+//! # Synchronization Modes
 //!
-//! Start with [`RoomPreset::authoritative_action`] (recommended default for Mode B action,
-//! shooter, co-op, and open-world games) or [`RoomPreset::try_arena_rollback`] (Mode A bit-exact
-//! deterministic rooms), while keeping full low-level access to [`wire`], [`core`], and opt-in
-//! [`simnet`] / [`baryx`] adapters.
+//! | Mode | Preset | Best For |
+//! | --- | --- | --- |
+//! | **Mode B — Authoritative State** *(default)* | [`RoomPreset::authoritative_action`] | Action, shooter, physics sandbox, 2–128p cross-play |
+//! | **Mode A — Deterministic Rollback** | [`RoomPreset::try_arena_rollback`] | 2–8p fighting, sports, RTS, bit-exact `baryx` arenas |
+//! | **Mode C — Shared Relay Authority** | [`RelayPreset::cooperative_relay`] | Zero-physics co-op cloud relay (`reelback-relay`) |
+//!
+//! # Feature Flags
+//! - `std` *(default)*: Enables `std` support across re-exported crates (disable for `#![no_std]` / Wasm32).
+//! - `simnet` *(default)*: Re-exports deterministic virtual-time [`simnet`] weak-network conditioner.
+//! - `derive`: Re-exports [`Replicate`] procedural macro (`#[derive(Replicate)]`).
+//! - `verim`: Enables `verim` fixed-point math quantization helpers in [`wire`].
+//! - `baryx-2d` / `baryx-3d`: Re-exports Tier-3 [`baryx`] deterministic physics adapters.
+//!
+//! # Quickstart — Typed `#[derive(Replicate)]` Room & Listen-Server Host
+//!
+//! ```rust
+//! # #[cfg(feature = "derive")]
+//! # {
+//! use reelback::{Replicate, RoomPreset};
+//! use reelback::core::{
+//!     ClientRoom, ClientRoomEvent, CompletedTick, EntityKey, InMemoryConfig,
+//!     InMemoryServerDriver, Lane, NetDbgBitProfiler, NetworkEntityId, PollBudget,
+//!     PriorityCandidate, SequentialAuthHook, ServerRoom, Timestamp,
+//! };
+//! use reelback::wire::{SchemaTable, ViewMask};
+//!
+//! #[derive(Debug, Default, PartialEq, Replicate)]
+//! #[reelback(name = "Actor", version = 1, crate_path = "::reelback::wire")]
+//! struct Actor {
+//!     #[reelback(bounded_u32(min = 0, max = 1000), view = "public", residual_bits = 6)]
+//!     hp: u32,
+//!     #[reelback(bounded_u32(min = 0, max = 255), view = "owner")]
+//!     ammo: u32,
+//! }
+//!
+//! let preset = RoomPreset::authoritative_action(0xBEEF);
+//! preset.validate().unwrap();
+//!
+//! let mut schemas = SchemaTable::new();
+//! let comp_id = schemas.register_replicated::<Actor>().unwrap();
+//!
+//! let mem = InMemoryServerDriver::new(InMemoryConfig::default(), SequentialAuthHook::default());
+//! let connector = mem.connector();
+//! let mut server = ServerRoom::new(schemas.clone(), preset.server_room_config());
+//! server.add_driver(Box::new(mem));
+//!
+//! let mut host = ClientRoom::new(
+//!     connector.connect_local_client(Vec::new()),
+//!     schemas,
+//!     preset.client_room_config(),
+//! );
+//!
+//! let (mut se, mut ce, mut prof) = (Vec::new(), Vec::new(), NetDbgBitProfiler::new());
+//! let t0 = Timestamp::from_millis(16);
+//! server.poll(t0, PollBudget::default(), &mut se);
+//! host.poll(t0, PollBudget::default(), &mut ce);
+//! host.signal_in_game().unwrap();
+//! server.poll(t0, PollBudget::default(), &mut se);
+//!
+//! let hero = EntityKey::new(NetworkEntityId::new(1).unwrap(), 0);
+//! let state = Actor { hp: 920, ammo: 24 };
+//! for tick in 1..=4u64 {
+//!     let now = Timestamp::from_millis(tick * 16 + 16);
+//!     server.upsert_replicated(hero, comp_id, CompletedTick(tick), &state, false).unwrap();
+//!     server.poll(now, PollBudget::default(), &mut se);
+//!     server.broadcast_tick(
+//!         CompletedTick(tick),
+//!         now,
+//!         |_, _, vis, cands| {
+//!             vis.push((hero, ViewMask::PUBLIC.union(ViewMask::OWNER)));
+//!             cands.push(PriorityCandidate {
+//!                 entity: hero,
+//!                 component: comp_id,
+//!                 view: ViewMask::PUBLIC.union(ViewMask::OWNER),
+//!                 base_relevance: 2000,
+//!                 spawn_gen: 0,
+//!             });
+//!         },
+//!         &mut prof,
+//!     ).unwrap();
+//!     ce.clear();
+//!     host.poll(now, PollBudget::default(), &mut ce);
+//! }
+//!
+//! assert_eq!(host.decode_latest_replicated::<Actor>(hero, comp_id).unwrap(), Some(state));
+//! let (sid, _) = server.in_game_peers().next().unwrap();
+//! server.send_app_message(sid, Lane::ReliableOrdered, b"ready").unwrap();
+//! ce.clear();
+//! host.poll(Timestamp::from_millis(96), PollBudget::default(), &mut ce);
+//! assert!(ce.iter().any(|e| matches!(
+//!     e,
+//!     ClientRoomEvent::AppMessageReceived { lane: Lane::ReliableOrdered, payload }
+//!     if payload == b"ready"
+//! )));
+//! # }
+//! ```
 
 #![no_std]
 #![forbid(unsafe_code)]
@@ -41,9 +134,10 @@ pub use reelback_baryx as baryx;
 pub use reelback_derive::Replicate;
 
 use reelback_core::{
-    ClockDilationController, DesyncPolicy, DualRadiusInterest, InputDelayController, PeerId,
-    ReconcileThresholds, RelayAuthorityTable, RelayConfig, RelayError, RollbackConfig,
-    SessionConfigError, SessionMode,
+    ClientRoomConfig, ClockDilationController, DesyncPolicy, DualRadiusInterest,
+    InputDelayController, InterpConfig, PeerId, ReconcileThresholds, RelayAuthorityTable,
+    RelayConfig, RelayError, RollbackConfig, ServerRoomConfig, SessionConfigError, SessionMode,
+    SmoothingAction,
 };
 
 /// Opinionated preset bundle encapsulating recommended Reelback defaults (ADR-0006).
@@ -140,6 +234,44 @@ impl RoomPreset {
         };
         preset.validate()?;
         Ok(preset)
+    }
+
+    /// Derives a [`ServerRoomConfig`] aligned with this preset.
+    #[must_use]
+    pub const fn server_room_config(&self) -> ServerRoomConfig {
+        ServerRoomConfig {
+            max_datagram_bytes: 1200,
+            max_lifecycle_cmds_per_tick: 64,
+            require_spawn_ack_before_state: true,
+            batch_ring_record_capacity: 64,
+        }
+    }
+
+    /// Derives a [`ClientRoomConfig`] aligned with this preset's interpolation & reconciliation
+    /// thresholds (`SmoothingAction::Clamp` for pure deterministic Mode A, bounded extrapolation
+    /// for Mode B).
+    #[must_use]
+    pub fn client_room_config(&self) -> ClientRoomConfig {
+        let interp = match self.rollback.mode {
+            SessionMode::DeterministicRollback => InterpConfig {
+                interpolation_delay_ticks: 0,
+                smoothing_action: SmoothingAction::Clamp,
+                max_smoothing_distance_m: 4.0,
+                ring_capacity: 16,
+            },
+            SessionMode::AuthoritativeState | SessionMode::SharedRelayAuthority => InterpConfig {
+                interpolation_delay_ticks: 2,
+                smoothing_action: SmoothingAction::InterpolateAndExtrapolate {
+                    max_extrapolation_ticks: 2,
+                },
+                max_smoothing_distance_m: 4.0,
+                ring_capacity: 16,
+            },
+        };
+        ClientRoomConfig {
+            decode_budget: reelback_wire::DecodeBudget::default(),
+            interp,
+        }
     }
 
     /// Validates all cross-field invariants on this preset before constructing a session:

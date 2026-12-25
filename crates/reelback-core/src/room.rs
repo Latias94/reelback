@@ -10,7 +10,7 @@ use alloc::vec::Vec;
 
 use reelback_wire::{
     BudgetTracker, ComponentId, ComponentSchema, DecodeBudget, DecodeError, EncodeError,
-    SchemaFingerprint, SchemaTable, StateEncoding, ViewMask,
+    ReplicateShadow, SchemaFingerprint, SchemaTable, StateEncoding, ViewMask,
 };
 
 use crate::diagnostics::{TelemetryEvent, TelemetrySink};
@@ -26,6 +26,7 @@ use crate::timeline::{ClockDilationController, CompletedTick, RttEstimator, Time
 use crate::transport::{
     DisconnectReason, FastAckMessage, Lane, OutboundMessage, PayloadLimits, PollBudget,
     PollOutcome, SendError, TransportCapabilities, TransportDriver, TransportEvent, TransportMux,
+    TransportTelemetry,
 };
 
 /// Wire tag on `Lane::ReliableOrdered` carrying client readiness + 32-byte schema fingerprint.
@@ -42,6 +43,9 @@ pub const WIRE_TAG_CLIENT_INPUT: u8 = 0x49; // 'I'
 pub const WIRE_TAG_CLOCK_PING: u8 = 0x50; // 'P'
 /// Wire tag on `Lane::UnreliableFast` carrying server clock pong `(client_sent_us, server_tick)`.
 pub const WIRE_TAG_CLOCK_PONG: u8 = 0x51; // 'Q'
+/// Wire tag on any [`Lane`] carrying opaque host-application RPCs or `Lane::ReliableBulk`
+/// checkpoints (`BARYXWLD v1`, join blobs) cleanly isolated from internal room protocol frames.
+pub const WIRE_TAG_APP_MESSAGE: u8 = 0x58; // 'X'
 
 /// Disconnect reason code passed to [`DisconnectReason::AuthRejected`] when a client presents a
 /// mismatched [`SchemaFingerprint`] during the `Loading -> InGame` handshake.
@@ -154,6 +158,18 @@ pub enum ServerRoomEvent {
         /// Opaque encoded input bytes.
         payload: Vec<u8>,
     },
+    /// Opaque host application message (reliable RPC, bulk checkpoint, or custom cue) arrived
+    /// from an `InGame` peer via [`ClientRoom::send_app_message`].
+    AppMessageReceived {
+        /// Sender session handle.
+        session: SessionId,
+        /// Sender peer ID.
+        peer: PeerId,
+        /// Semantic delivery lane on which the message arrived.
+        lane: Lane,
+        /// Opaque host payload bytes (with internal wire tag stripped).
+        payload: Vec<u8>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -200,6 +216,7 @@ pub struct ServerRoom {
     filtered_candidates_scratch: Vec<PriorityCandidate>,
     to_send_cmds_scratch: Vec<ScopeLifecycleCmd>,
     unsent_despawns_scratch: Vec<EntityKey>,
+    replicated_words_scratch: Vec<u32>,
     datagram_buf: Vec<u8>,
 }
 
@@ -208,6 +225,12 @@ impl ServerRoom {
     #[must_use]
     pub fn new(schemas: SchemaTable, config: ServerRoomConfig) -> Self {
         let buf = vec![0u8; config.max_datagram_bytes.max(DEFAULT_MAX_DATAGRAM_BYTES)];
+        let max_words = schemas
+            .schemas()
+            .iter()
+            .map(|s| s.word_count())
+            .max()
+            .unwrap_or(16);
         Self {
             config,
             mux: TransportMux::new(),
@@ -226,6 +249,7 @@ impl ServerRoom {
             filtered_candidates_scratch: Vec::new(),
             to_send_cmds_scratch: Vec::new(),
             unsent_despawns_scratch: Vec::new(),
+            replicated_words_scratch: Vec::with_capacity(max_words),
             datagram_buf: buf,
         }
     }
@@ -298,6 +322,119 @@ impl ServerRoom {
             .values()
             .filter(|p| !p.disconnecting && p.stage == PeerStage::InGame)
             .count()
+    }
+
+    /// Iterates over all active `(SessionId, PeerId)` pairs currently in [`PeerStage::InGame`]
+    /// in deterministic `SessionId` order (useful for broadcasting host RPCs or bulk checkpoints).
+    pub fn in_game_peers(&self) -> impl Iterator<Item = (SessionId, PeerId)> + '_ {
+        self.peers
+            .iter()
+            .filter(|(_, p)| !p.disconnecting && p.stage == PeerStage::InGame)
+            .map(|(&sid, p)| (sid, p.peer))
+    }
+
+    /// Looks up the active [`SessionId`] assigned to `peer`, if connected and not disconnecting.
+    #[must_use]
+    pub fn session_for_peer(&self, peer: PeerId) -> Option<SessionId> {
+        let &sid = self.peer_to_session.get(&peer)?;
+        self.peers
+            .get(&sid)
+            .filter(|p| !p.disconnecting)
+            .map(|_| sid)
+    }
+
+    /// Live transport telemetry (RTT, jitter, loss, lane queues) for `session`, if connected.
+    #[must_use]
+    pub fn peer_telemetry(&self, session: SessionId) -> Option<TransportTelemetry> {
+        self.mux.telemetry(session)
+    }
+
+    /// Current dynamic [`PayloadLimits`] (path MTU & reliable message cap) for `session`.
+    #[must_use]
+    pub fn peer_limits(&self, session: SessionId) -> Option<PayloadLimits> {
+        self.peers
+            .get(&session)
+            .filter(|p| !p.disconnecting)
+            .map(|p| p.limits)
+    }
+
+    /// Immediately marks `session` disconnecting (blocking further inbound inputs/RPCs and
+    /// outbound broadcasts fail-closed) and initiates transport teardown with `reason`.
+    pub fn disconnect_peer(&mut self, session: SessionId, reason: DisconnectReason) -> bool {
+        let Some(p) = self.peers.get_mut(&session) else {
+            return false;
+        };
+        if p.disconnecting {
+            return false;
+        }
+        p.disconnecting = true;
+        p.stage = PeerStage::Loading;
+        self.mux.disconnect(session, reason);
+        true
+    }
+
+    /// Pre-warms a peer's [`PriorityAccumulator`] map entry for `(entity, component)` so tight-MTU
+    /// deferred ticks perform strictly zero heap allocations even on the first deferral.
+    pub fn warm_peer_priority(
+        &mut self,
+        session: SessionId,
+        entity: EntityKey,
+        component: ComponentId,
+    ) -> bool {
+        let Some(p) = self.peers.get_mut(&session).filter(|p| !p.disconnecting) else {
+            return false;
+        };
+        p.priority.warm_entity(entity, component);
+        true
+    }
+
+    /// Sends an opaque host application payload (game RPC on `Lane::ReliableOrdered`,
+    /// `PortableCheckpoint` / hot-join blob on `Lane::ReliableBulk`, or custom unreliable cue on
+    /// `Lane::UnreliableFast`) to an `InGame` peer.
+    ///
+    /// Fails closed with [`SendError::NotConnected`] if `session` is still in [`PeerStage::Loading`],
+    /// disconnecting, or unknown.
+    pub fn send_app_message(
+        &mut self,
+        session: SessionId,
+        lane: Lane,
+        payload: &[u8],
+    ) -> Result<(), SendError> {
+        let Some(p) = self.peers.get(&session) else {
+            return Err(SendError::NotConnected);
+        };
+        if p.disconnecting || p.stage != PeerStage::InGame {
+            return Err(SendError::NotConnected);
+        }
+        let msg = build_app_outbound_message(lane, payload);
+        self.mux.try_send(session, msg).map_err(|r| r.error)
+    }
+
+    /// Encodes a typed `#[derive(Replicate)]` / [`ReplicateShadow`] component directly into a
+    /// reused scratch buffer (zero heap allocations once warmed) and upserts it into the shared
+    /// [`ShadowTable`].
+    pub fn upsert_replicated<T: ReplicateShadow>(
+        &mut self,
+        entity: EntityKey,
+        component: ComponentId,
+        tick: CompletedTick,
+        value: &T,
+        is_sleeping: bool,
+    ) -> Result<u64, ReplicationError> {
+        let word_len = T::word_count()?;
+        self.replicated_words_scratch.clear();
+        self.replicated_words_scratch.resize(word_len, 0);
+        value.encode_shadow(&mut self.replicated_words_scratch)?;
+        let rev = self.shadow.upsert(
+            &self.schemas,
+            entity,
+            component,
+            tick,
+            &self.replicated_words_scratch,
+            is_sleeping,
+        )?;
+        self.globally_despawned.remove(&entity);
+        Ok(rev)
     }
 
     /// Upserts pre-quantized words for `(entity, component)` into the shared [`ShadowTable`].
@@ -821,6 +958,22 @@ impl ServerRoom {
                         .try_send(session, OutboundMessage::fast_input(pong, None));
                 }
             }
+            (lane, WIRE_TAG_APP_MESSAGE) => {
+                let Some(p) = self.peers.get(&session) else {
+                    return;
+                };
+                if p.stage != PeerStage::InGame {
+                    return;
+                }
+                if let Some(body) = payload.get(1..) {
+                    out_events.push(ServerRoomEvent::AppMessageReceived {
+                        session,
+                        peer: p.peer,
+                        lane,
+                        payload: body.to_vec(),
+                    });
+                }
+            }
             // Enforce strict lane purity: ignore misplaced tags fail-closed.
             _ => {}
         }
@@ -853,7 +1006,7 @@ pub struct ClientRoomConfig {
 }
 
 /// Events surfaced by [`ClientRoom::poll`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ClientRoomEvent {
     /// Underlying transport connected; caller may now load level assets and call `signal_in_game`.
     Connected {
@@ -912,6 +1065,14 @@ pub enum ClientRoomEvent {
         rtt_us: u64,
         /// Latest broadcast tick reported by the server.
         server_tick: CompletedTick,
+    },
+    /// Opaque host application message (reliable RPC, `Lane::ReliableBulk` hot-join checkpoint,
+    /// or custom cue) arrived from the server via [`ServerRoom::send_app_message`].
+    AppMessageReceived {
+        /// Semantic delivery lane on which the message arrived.
+        lane: Lane,
+        /// Opaque host payload bytes (with internal wire tag stripped).
+        payload: Vec<u8>,
     },
 }
 
@@ -1382,6 +1543,107 @@ impl<D: TransportDriver> ClientRoom<D> {
             .and_then(|ring| ring.lookup_rev(rev))
     }
 
+    /// Decodes a typed `#[derive(Replicate)]` / [`ReplicateShadow`] component from the exact
+    /// historical `rev` materialized on this client (use when all fields are visible to this peer).
+    pub fn decode_replicated_at_rev<T: ReplicateShadow>(
+        &self,
+        entity: EntityKey,
+        component: ComponentId,
+        rev: u64,
+    ) -> Result<Option<T>, DecodeError> {
+        let Some(words) = self.component_words_at_rev(entity, component, rev) else {
+            return Ok(None);
+        };
+        T::decode_shadow(words).map(Some)
+    }
+
+    /// Decodes a typed `#[derive(Replicate)]` / [`ReplicateShadow`] component from the latest
+    /// materialized revision on this client.
+    pub fn decode_latest_replicated<T: ReplicateShadow>(
+        &self,
+        entity: EntityKey,
+        component: ComponentId,
+    ) -> Result<Option<T>, DecodeError> {
+        let Some(words) = self.latest_component_words(entity, component) else {
+            return Ok(None);
+        };
+        T::decode_shadow(words).map(Some)
+    }
+
+    /// Applies ONLY the fields visible under `view` from materialized revision `rev` onto `target`,
+    /// preserving hidden fields unchanged (recommended for partial-view spectators receiving
+    /// `ViewMask::PUBLIC` updates on structs containing `ViewMask::OWNER` fields).
+    ///
+    /// Returns `Ok(true)` if `rev` existed and was applied, or `Ok(false)` if `rev` was absent.
+    pub fn apply_replicated_at_rev<T: ReplicateShadow>(
+        &self,
+        entity: EntityKey,
+        component: ComponentId,
+        rev: u64,
+        view: ViewMask,
+        target: &mut T,
+    ) -> Result<bool, DecodeError> {
+        let Some(words) = self.component_words_at_rev(entity, component, rev) else {
+            return Ok(false);
+        };
+        target.apply_shadow_for_view(words, view)?;
+        Ok(true)
+    }
+
+    /// Recommended prediction lead ahead of authoritative `last_server_tick` in fixed ticks
+    /// (`ceil((srtt / 2 + jitter) / tick_duration_us)`, clamped to `1..=16`).
+    #[must_use]
+    pub fn recommended_input_lead_ticks(&self, tick_duration_us: u64) -> u16 {
+        if tick_duration_us == 0 {
+            return 1;
+        }
+        let half_rtt = self.rtt.srtt_us().unwrap_or(0) / 2;
+        let jitter = self.rtt.jitter_us().unwrap_or(0);
+        let lead_us = half_rtt.saturating_add(jitter);
+        let ticks = lead_us.saturating_add(tick_duration_us - 1) / tick_duration_us;
+        ticks.clamp(1, 16) as u16
+    }
+
+    /// Convenience render-cursor base tick (`last_server_tick`) for feeding into
+    /// [`SnapshotInterpolationBuffer::sample_at`].
+    #[inline]
+    #[must_use]
+    pub const fn recommended_render_tick(&self) -> Option<u64> {
+        match self.last_server_tick {
+            Some(t) => Some(t.get()),
+            None => None,
+        }
+    }
+
+    /// Feeds the current `(local_predicted_tick, last_server_tick + recommended_input_lead_ticks)`
+    /// error into [`ClockDilationController`] and returns the bounded speed multiplier in per-mille
+    /// (`1000` = `1.000x`, `> 1000` = speed up slightly, `< 1000` = slow down slightly).
+    pub fn update_clock_dilation(
+        &mut self,
+        local_predicted_tick: u64,
+        tick_duration_us: u64,
+    ) -> u16 {
+        let Some(server_tick) = self.last_server_tick else {
+            return self.clock.speed_permille();
+        };
+        let lead = u64::from(self.recommended_input_lead_ticks(tick_duration_us));
+        let target_tick = server_tick.get().saturating_add(lead);
+        let diff_ticks = i128::from(target_tick) - i128::from(local_predicted_tick);
+        let err_milli = diff_ticks
+            .saturating_mul(1000)
+            .clamp(i128::from(i32::MIN), i128::from(i32::MAX)) as i32;
+        self.clock.update(err_milli)
+    }
+
+    /// Sends an opaque host application payload (reliable RPC on `Lane::ReliableOrdered`, bulk
+    /// payload on `Lane::ReliableBulk`, or custom unreliable cue on `Lane::UnreliableFast`) to
+    /// the server.
+    pub fn send_app_message(&mut self, lane: Lane, payload: &[u8]) -> Result<(), SendError> {
+        let session = self.session.ok_or(SendError::NotConnected)?;
+        let msg = build_app_outbound_message(lane, payload);
+        self.driver.try_send(session, msg).map_err(|r| r.error)
+    }
+
     /// Evicts cached local baseline words for `(entity, component)` while preserving its revision
     /// high-watermark so delayed older `Full` packets can never roll back materialized state.
     pub fn evict_local_baseline(&mut self, entity: EntityKey, component: ComponentId) -> bool {
@@ -1712,6 +1974,14 @@ impl<D: TransportDriver> ClientRoom<D> {
                     });
                 }
             }
+            (lane, WIRE_TAG_APP_MESSAGE) => {
+                if let Some(body) = payload.get(1..) {
+                    out_events.push(ClientRoomEvent::AppMessageReceived {
+                        lane,
+                        payload: body.to_vec(),
+                    });
+                }
+            }
             // Enforce strict lane purity: ignore misplaced tags fail-closed.
             _ => {}
         }
@@ -1936,6 +2206,17 @@ impl StateBatchSink for ClientBatchSink<'_> {
                 RecordApplyOutcome::Rejected
             }
         }
+    }
+}
+
+fn build_app_outbound_message(lane: Lane, payload: &[u8]) -> OutboundMessage {
+    let mut framed = Vec::with_capacity(1 + payload.len());
+    framed.push(WIRE_TAG_APP_MESSAGE);
+    framed.extend_from_slice(payload);
+    match lane {
+        Lane::UnreliableFast => OutboundMessage::fast_input(framed, None),
+        Lane::ReliableBulk => OutboundMessage::reliable_bulk(framed),
+        Lane::ReliableOrdered => OutboundMessage::reliable_ordered(framed),
     }
 }
 

@@ -2988,3 +2988,204 @@ fn server_client_room_stateful_baseline_parity_fuzz() {
         }
     }
 }
+
+#[test]
+fn host_ergonomics_typed_replicate_app_messages_peer_control_and_clock_dilation() {
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    struct ToyActor {
+        hp: u32,
+        ammo: u32,
+    }
+    static TOY_FIELDS: [FieldDesc; 2] = [
+        FieldDesc::new("hp", FieldKind::BoundedU32 { min: 0, max: 1000 })
+            .with_view(ViewMask::PUBLIC)
+            .with_residual_bits(6),
+        FieldDesc::new("ammo", FieldKind::BoundedU32 { min: 0, max: 255 })
+            .with_view(ViewMask::OWNER),
+    ];
+    impl reelback_wire::ReplicateShadow for ToyActor {
+        fn component_schema() -> Result<ComponentSchema, EncodeError> {
+            ComponentSchema::new("ToyActor", 1, &TOY_FIELDS)
+        }
+        fn word_count() -> Result<usize, EncodeError> {
+            Ok(2)
+        }
+        fn encode_shadow(&self, words: &mut [u32]) -> Result<(), EncodeError> {
+            words[0] = self.hp;
+            words[1] = self.ammo;
+            Ok(())
+        }
+        fn decode_shadow(words: &[u32]) -> Result<Self, DecodeError> {
+            Ok(Self {
+                hp: words[0],
+                ammo: words[1],
+            })
+        }
+        fn apply_shadow_for_view(
+            &mut self,
+            words: &[u32],
+            view: ViewMask,
+        ) -> Result<(), DecodeError> {
+            if (view.0 & ViewMask::PUBLIC.0) != 0 {
+                self.hp = words[0];
+            }
+            if (view.0 & ViewMask::OWNER.0) != 0 {
+                self.ammo = words[1];
+            }
+            Ok(())
+        }
+    }
+
+    let mut schemas = SchemaTable::new();
+    let comp_id = schemas.register_replicated::<ToyActor>().unwrap();
+
+    let mem = InMemoryServerDriver::new(InMemoryConfig::default(), SequentialAuthHook::default());
+    let connector = mem.connector();
+    let mut server = ServerRoom::new(schemas.clone(), ServerRoomConfig::default());
+    server.add_driver(Box::new(mem));
+    let mut client = ClientRoom::new(
+        connector.connect_local_client(Vec::new()),
+        schemas,
+        ClientRoomConfig::default(),
+    );
+
+    let (mut s_evs, mut c_evs, mut noop) = (Vec::new(), Vec::new(), NoopTelemetrySink);
+    let t0 = Timestamp::from_millis(16);
+    server.poll(t0, PollBudget::default(), &mut s_evs);
+    client.poll(t0, PollBudget::default(), &mut c_evs);
+
+    // Loading peer MUST NOT receive app messages before entering InGame.
+    let sid = SessionId::new(1, 1);
+    assert_eq!(
+        server.send_app_message(sid, Lane::ReliableOrdered, b"early"),
+        Err(SendError::NotConnected)
+    );
+
+    client.signal_in_game().unwrap();
+    server.poll(t0, PollBudget::default(), &mut s_evs);
+    let peers: Vec<(SessionId, PeerId)> = server.in_game_peers().collect();
+    assert_eq!(peers.len(), 1);
+    let (active_sid, active_peer) = peers[0];
+    assert_eq!(server.session_for_peer(active_peer), Some(active_sid));
+    assert!(server.peer_telemetry(active_sid).is_some());
+    assert!(server.peer_limits(active_sid).is_some());
+
+    // Bidirectional AppMessageReceived across Lane::ReliableOrdered and Lane::ReliableBulk!
+    server
+        .send_app_message(active_sid, Lane::ReliableOrdered, b"rpc:start")
+        .unwrap();
+    server
+        .send_app_message(active_sid, Lane::ReliableBulk, b"BARYXWLDv1-blob")
+        .unwrap();
+    client
+        .send_app_message(Lane::ReliableOrdered, b"rpc:ready")
+        .unwrap();
+
+    c_evs.clear();
+    client.poll(
+        Timestamp::from_millis(32),
+        PollBudget::default(),
+        &mut c_evs,
+    );
+    assert!(c_evs.iter().any(|e| matches!(
+        e,
+        ClientRoomEvent::AppMessageReceived { lane: Lane::ReliableOrdered, payload } if payload == b"rpc:start"
+    )));
+    assert!(c_evs.iter().any(|e| matches!(
+        e,
+        ClientRoomEvent::AppMessageReceived { lane: Lane::ReliableBulk, payload } if payload == b"BARYXWLDv1-blob"
+    )));
+
+    s_evs.clear();
+    server.poll(
+        Timestamp::from_millis(32),
+        PollBudget::default(),
+        &mut s_evs,
+    );
+    assert!(s_evs.iter().any(|e| matches!(
+        e,
+        ServerRoomEvent::AppMessageReceived { lane: Lane::ReliableOrdered, payload, .. } if payload == b"rpc:ready"
+    )));
+
+    // Typed `upsert_replicated` + partial-view `apply_replicated_at_rev` preserves hidden OWNER ammo!
+    let e = entity(42, 0);
+    assert!(server.warm_peer_priority(active_sid, e, comp_id));
+    server
+        .upsert_replicated(
+            e,
+            comp_id,
+            CompletedTick(10),
+            &ToyActor { hp: 750, ammo: 30 },
+            false,
+        )
+        .unwrap();
+    let mut last_rev = None;
+    for tick in 10..=13u64 {
+        let now = Timestamp::from_millis(tick * 16);
+        server.poll(now, PollBudget::default(), &mut s_evs);
+        server
+            .broadcast_tick(
+                CompletedTick(tick),
+                now,
+                |_, _, vis, cands| {
+                    vis.push((e, ViewMask::PUBLIC));
+                    cands.push(PriorityCandidate {
+                        entity: e,
+                        component: comp_id,
+                        view: ViewMask::PUBLIC,
+                        base_relevance: 2000,
+                        spawn_gen: 0,
+                    });
+                },
+                &mut noop,
+            )
+            .unwrap();
+        c_evs.clear();
+        client.poll(now, PollBudget::default(), &mut c_evs);
+        for ev in &c_evs {
+            if let ClientRoomEvent::ComponentUpdated { rev, .. } = ev {
+                last_rev = Some(*rev);
+            }
+        }
+    }
+    let rev = last_rev.expect("component update must materialize");
+    let mut spectator_view = ToyActor { hp: 0, ammo: 99 };
+    assert!(
+        client
+            .apply_replicated_at_rev(e, comp_id, rev, ViewMask::PUBLIC, &mut spectator_view)
+            .unwrap()
+    );
+    assert_eq!(spectator_view, ToyActor { hp: 750, ammo: 99 });
+
+    // Clock ping -> recommended_render_tick / recommended_input_lead_ticks / update_clock_dilation.
+    client.send_clock_ping(Timestamp::from_millis(300)).unwrap();
+    server.poll(
+        Timestamp::from_millis(350),
+        PollBudget::default(),
+        &mut s_evs,
+    );
+    client.poll(
+        Timestamp::from_millis(400),
+        PollBudget::default(),
+        &mut c_evs,
+    );
+    assert!(client.recommended_render_tick().is_some());
+    assert!(client.recommended_input_lead_ticks(16_667) >= 2);
+    // Repeatedly behind target -> dilation speeds up (> 1000 permille) after streak!
+    let mut speed = 1000;
+    for _ in 0..4 {
+        speed = client.update_clock_dilation(0, 16_667);
+    }
+    assert!(
+        speed > 1000,
+        "clock dilation must speed up when behind target (got {speed})"
+    );
+
+    // `disconnect_peer` freezes immediately fail-closed before next transport poll!
+    assert!(server.disconnect_peer(active_sid, DisconnectReason::LocalClose(42)));
+    assert_eq!(server.in_game_peer_count(), 0);
+    assert_eq!(
+        server.send_app_message(active_sid, Lane::ReliableOrdered, b"after"),
+        Err(SendError::NotConnected)
+    );
+}

@@ -357,6 +357,30 @@ impl EntityInterpTrack {
 }
 
 /// Multi-entity remote snapshot interpolation manager (M4.2).
+///
+/// # Example
+///
+/// ```rust
+/// use reelback_core::{
+///     CompletedTick, EntityKey, InterpConfig, InterpTransformSample, NetworkEntityId,
+///     SnapshotInterpolationBuffer,
+/// };
+///
+/// let mut interp = SnapshotInterpolationBuffer::new(InterpConfig::default());
+/// let e = EntityKey::new(NetworkEntityId::new(1).unwrap(), 0);
+/// interp.push_sample(e, InterpTransformSample {
+///     tick: CompletedTick(10),
+///     position_f64: [100_000.0, 0.0, 0.0],
+///     ..Default::default()
+/// });
+/// interp.push_sample(e, InterpTransformSample {
+///     tick: CompletedTick(12),
+///     position_f64: [100_002.0, 0.0, 0.0],
+///     ..Default::default()
+/// });
+/// let mid = interp.sample_at(e, 13, 0.0, 1.0 / 60.0).unwrap();
+/// assert!((mid.position_f64[0] - 100_001.0).abs() < 1e-9);
+/// ```
 #[derive(Debug, Default, Clone)]
 pub struct SnapshotInterpolationBuffer {
     config: InterpConfig,

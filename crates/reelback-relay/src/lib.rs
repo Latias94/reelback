@@ -3,6 +3,16 @@
 //! Runs strictly `#![no_std]` (`alloc`-only) and `#![forbid(unsafe_code)]`, driving any
 //! [`reelback_core::TransportDriver`] or [`reelback_core::TransportMux`] without pulling any
 //! physics engine or async runtime.
+//!
+//! # Example
+//!
+//! ```rust
+//! use reelback_core::{PeerId, RelayConfig};
+//! use reelback_relay::RoomRelayServer;
+//!
+//! let relay = RoomRelayServer::new(RelayConfig::default(), PeerId(1)).unwrap();
+//! assert_eq!(relay.stats().forwarded_states, 0);
+//! ```
 
 #![no_std]
 #![forbid(unsafe_code)]

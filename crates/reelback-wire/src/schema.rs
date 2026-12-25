@@ -602,6 +602,15 @@ pub trait ReplicateShadow: Sized {
     /// fingerprint.
     fn component_schema() -> Result<ComponentSchema, EncodeError>;
 
+    /// Returns the flat `[u32]` shadow word count required by [`Self::encode_shadow`] and
+    /// [`Self::decode_shadow`].
+    ///
+    /// `#[derive(Replicate)]` generates an `O(1)` constant override; custom implementations inherit
+    /// a default fallback via [`Self::component_schema`].
+    fn word_count() -> Result<usize, EncodeError> {
+        Ok(Self::component_schema()?.word_count())
+    }
+
     /// Encodes `self` into aligned `[u32]` shadow words with unused high bits zeroed and all
     /// deterministic wire gates enforced.
     fn encode_shadow(&self, words: &mut [u32]) -> Result<(), EncodeError>;
@@ -1609,6 +1618,13 @@ impl SchemaTable {
                 Ok(schema.id())
             }
         }
+    }
+
+    /// Registers a `#[derive(Replicate)]` (or manual [`ReplicateShadow`]) component type directly
+    /// and returns its deterministic [`ComponentId`].
+    pub fn register_replicated<T: ReplicateShadow>(&mut self) -> Result<ComponentId, EncodeError> {
+        let schema = T::component_schema()?;
+        self.register(schema)
     }
 
     /// Looks up a registered component schema by ID in `O(log N)`.

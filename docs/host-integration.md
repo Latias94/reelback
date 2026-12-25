@@ -1,5 +1,7 @@
 # Host Engine Integration Best Practices
 
+> **Languages**: **English** | [简体中文 (docs/host-integration.zh-CN.md)](https://github.com/Latias94/reelback/blob/main/docs/host-integration.zh-CN.md)
+
 Practical engineering rules for integrating Reelback (`reelback`, `reelback-core`, `reelback-wire`,
 and opt-in transport or physics adapters) into a custom Rust game engine, ECS schedule,
 Listen-Server, or Native + Browser Wasm32 cross-play stack.
@@ -19,7 +21,8 @@ before wiring custom adapters:
   minor cross-ISA floating-point drift outside a short prediction window, scales smoothly with AOI
   interest management and late-join, and mixes predicted local actors with interpolated remote actors
   in the same room.
-- **Always call `preset.validate()?`** after modifying any preset field; it checks cross-field
+- **Always call `preset.validate()?`** after modifying any preset field, then construct rooms via
+  `preset.server_room_config()` and `preset.client_room_config()`. Validation checks cross-field
   invariants across `RollbackConfig`, `InputDelayController`, `ClockDilationController`,
   `DualRadiusInterest` (`exit_radius >= 1.25 * enter_radius`), and `ReconcileThresholds`.
 
@@ -34,92 +37,105 @@ Authoritative Server / Listen-Server Host (fixed tick T):
   1. room.poll(now, budget, &mut server_events)
      - Admit new sessions (they enter PeerStage::Loading — zero state sent yet)
      - Verify BLAKE3 SchemaFingerprint on ClientInGame -> PeerStage::InGame
-     - Consume ClientInputReceived, Lane 0 StateAck / BaselineMissing / ClockPing, Lane 2 ScopeAck
+     - Consume ClientInputReceived, AppMessageReceived (RPCs / bulk), Lane 0 ACKs, Lane 2 ScopeAck
+     - Kick misbehaving or idle peers immediately via room.disconnect_peer(session, reason)
   2. Step authoritative gameplay & physics simulation (tick T)
-  3. Export dirty quantized components into ShadowTable:
-     - room.upsert_component(entity, comp_id, CompletedTick(T), &words, is_sleeping)?
+  3. Export dirty components into ShadowTable:
+     - Typed: room.upsert_replicated(entity, comp_id, CompletedTick(T), &component, is_sleeping)?
+     - Raw:   room.upsert_component(entity, comp_id, CompletedTick(T), &words, is_sleeping)?
      - Call room.despawn_entity(entity) for destroyed entities
-  4. room.broadcast_tick(CompletedTick(T), now, |session, peer, visible, candidates| { ... }, &mut telemetry)?
-     - Reconciles ScopedEntities (chunks Spawn/Despawn within max_reliable_message)
+  4. Send host RPCs or hot-join checkpoints via room.send_app_message(session, lane, payload)?
+     (iterate active peers with room.in_game_peers())
+  5. room.broadcast_tick(CompletedTick(T), now, |session, peer, visible, candidates| { ... }, &mut telemetry)?
+     - Reconciles ScopedEntities (round-robin fairness, chunked within max_reliable_message)
      - Packs highest-priority dirty deltas strictly within each peer's dynamic MTU
      - Commits SentBatchRing & resets priority debt ONLY when transport try_send succeeds
 
 Client (Local Host Peer 0 or Remote Native/Wasm Client):
   1. client.poll(now, budget, &mut client_events)
      - On Connected -> load level assets -> call client.signal_in_game()?
+     - Handle AppMessageReceived (reliable RPCs / Lane::ReliableBulk hot-join checkpoints)
      - Handle EntitySpawned / EntityDespawned (guaranteed Spawn before ComponentUpdated)
-     - On ComponentUpdated { entity, component, rev, tick, .. }:
-       read exact words via client.component_words_at_rev(entity, component, rev)
+     - On ComponentUpdated { entity, component, rev, view, tick, .. }:
+       - Typed partial-view merge: client.apply_replicated_at_rev(entity, component, rev, view, &mut comp)?
+       - Or raw exact words:       client.component_words_at_rev(entity, component, rev)
        - Owned/predicted entity -> feed 3-zone reconciler / RollbackSession
-       - Remote entity -> push InterpTransformSample into client.interpolation_mut()
-  2. Sample local input -> client.send_input(tick, &encoded_input)?
-  3. Periodically probe RTT -> client.send_clock_ping(now)?
-  4. Render phase (variable Hz, presentation-only):
+       - Remote entity          -> push InterpTransformSample into client.interpolation_mut()
+  2. Adjust local simulation cadence via client.update_clock_dilation(local_tick, tick_dt_us)
+  3. Sample local input -> client.send_input(tick, &encoded_input)?
+  4. Periodically probe RTT -> client.send_clock_ping(now)?
+  5. Render phase (variable Hz, presentation-only):
      - Query client.interpolation().sample_at(entity, render_tick, render_frac, dt_secs)
+       using client.recommended_render_tick()
      - Apply PresentationSmoother::step_visual(render_dt, vel) to predicted entities
 ```
 
 - **Readiness fence (`PeerStage::Loading` -> `InGame`)**: Never disable or bypass `signal_in_game()`.
-  `ServerRoom` sends zero entity spawns or state snapshots while a peer is loading level assets, and
-  disconnects schema-mismatched clients fail-closed with `DisconnectReason::AuthRejected(SCHEMA_MISMATCH_DISCONNECT_CODE)`.
+  `ServerRoom` sends zero entity spawns, state snapshots, or app messages while a peer is loading
+  level assets, and freezes + disconnects schema-mismatched clients fail-closed with
+  `DisconnectReason::AuthRejected(SCHEMA_MISMATCH_DISCONNECT_CODE)`.
 - **Read exact revision words on multi-packet polls**: When a network burst delivers two batches in a
-  single `client.poll()`, always read `client.component_words_at_rev(entity, comp, rev)` (instead of
-  `latest_component_words`) when pushing historical samples into `SnapshotInterpolationBuffer` so each
-  sample pairs with its exact authoritative tick.
+  single `client.poll()`, always read `client.apply_replicated_at_rev(...)` or
+  `client.component_words_at_rev(entity, comp, rev)` (instead of `latest_component_words`) when
+  pushing historical samples into `SnapshotInterpolationBuffer` so each sample pairs with its exact
+  authoritative tick.
 
-## Listen-Server & Cross-Play `TransportMux`
+## Typed `#[derive(Replicate)]`, Listen-Server `TransportMux` & App RPCs
 
-Mount heterogeneous [`TransportDriver`] implementations inside one `ServerRoom` so a local Host
+Mount heterogeneous `TransportDriver` implementations inside one `ServerRoom` so a local Host
 player (Player 0) runs the exact same `ClientRoom` gameplay code as remote Native QUIC, Browser
-WebTransport, WebRTC, WebSocket, or Steam SDR players:
+WebTransport, WebRTC, WebSocket, or Steam SDR players. Use `#[derive(Replicate)]` to eliminate
+manual `[u32]` word packing and magic field indices, and use `send_app_message` for game RPCs
+(`Lane::ReliableOrdered`) or hot-join checkpoints (`Lane::ReliableBulk`):
 
 ```rust
+use reelback::{Replicate, RoomPreset};
 use reelback::core::{
-    ClientRoom, ClientRoomConfig, ClientRoomEvent, CompletedTick, EntityKey, InMemoryConfig,
-    InMemoryServerDriver, NetDbgBitProfiler, NetworkEntityId, PollBudget, PriorityCandidate,
-    SequentialAuthHook, ServerRoom, ServerRoomConfig, Timestamp,
+    ClientRoom, ClientRoomEvent, CompletedTick, EntityKey, InMemoryConfig, InMemoryServerDriver,
+    Lane, NetDbgBitProfiler, NetworkEntityId, PollBudget, PriorityCandidate, SequentialAuthHook,
+    ServerRoom, Timestamp,
 };
-use reelback::wire::{
-    ComponentSchema, DyadicAxisConfig, FieldDesc, FieldKind, SchemaTable, ViewMask,
-    q_abs_from_f64,
-};
+use reelback::wire::{SchemaTable, ViewMask, q_abs_from_f64};
 
-const AXIS: DyadicAxisConfig = DyadicAxisConfig {
-    frac_bits: 10,
-    cell_bits: 18,
-    cell_min: -512,
-    cell_max: 511,
-};
-
-static POS_FIELDS: [FieldDesc; 3] = [
-    FieldDesc::new("px", FieldKind::DyadicI64(AXIS))
-        .with_view(ViewMask::PUBLIC)
-        .with_residual_bits(12),
-    FieldDesc::new("py", FieldKind::DyadicI64(AXIS))
-        .with_view(ViewMask::PUBLIC)
-        .with_residual_bits(12),
-    FieldDesc::new("hp", FieldKind::BoundedU32 { min: 0, max: 1023 })
-        .with_view(ViewMask::PUBLIC)
-        .with_residual_bits(4),
-];
+#[derive(Debug, Default, PartialEq, Replicate)]
+#[reelback(name = "ActorState", version = 1, crate_path = "::reelback::wire")]
+struct ActorState {
+    #[reelback(
+        dyadic_i64(frac_bits = 10, cell_bits = 18, cell_min = -512, cell_max = 511),
+        view = "public",
+        residual_bits = 12
+    )]
+    px: i64,
+    #[reelback(
+        dyadic_i64(frac_bits = 10, cell_bits = 18, cell_min = -512, cell_max = 511),
+        view = "public",
+        residual_bits = 12
+    )]
+    py: i64,
+    #[reelback(bounded_u32(min = 0, max = 1023), view = "public", residual_bits = 4)]
+    hp: u32,
+    #[reelback(bounded_u32(min = 0, max = 255), view = "owner")]
+    ammo: u32,
+}
 
 fn main() {
-    let schema = ComponentSchema::new("ActorState", 1, &POS_FIELDS).unwrap();
-    let comp_id = schema.id();
+    let preset = RoomPreset::authoritative_action(0xBEEF);
+    preset.validate().unwrap();
+
     let mut schemas = SchemaTable::new();
-    schemas.register(schema).unwrap();
+    let comp_id = schemas.register_replicated::<ActorState>().unwrap();
 
     // 1. Mount InMemoryServerDriver for Host Player 0 (add QUIC/WebRTC/WS/Steam drivers alongside).
     let mem_srv = InMemoryServerDriver::new(InMemoryConfig::default(), SequentialAuthHook::default());
     let connector = mem_srv.connector();
 
-    let mut server = ServerRoom::new(schemas.clone(), ServerRoomConfig::default());
+    let mut server = ServerRoom::new(schemas.clone(), preset.server_room_config());
     server.add_driver(Box::new(mem_srv));
 
     let mut host_client = ClientRoom::new(
         connector.connect_local_client(Vec::new()),
         schemas,
-        ClientRoomConfig::default(),
+        preset.client_room_config(),
     );
 
     let mut s_evs = Vec::new();
@@ -134,18 +150,31 @@ fn main() {
     server.poll(t0, PollBudget::default(), &mut s_evs);
     assert_eq!(server.in_game_peer_count(), 1);
 
-    // 3. Upsert quantized shadow words and run the Spawn -> ScopeAck -> Full -> Residual loop.
+    // 3. Send reliable game RPCs or Lane::ReliableBulk hot-join blobs to active InGame peers.
+    for (sid, _peer) in server.in_game_peers().collect::<Vec<_>>() {
+        server
+            .send_app_message(sid, Lane::ReliableOrdered, b"match_start")
+            .unwrap();
+    }
+
+    // 4. Upsert typed components via reused scratch and apply partial views cleanly on the client.
     let hero = EntityKey::new(NetworkEntityId::new(1).unwrap(), 0);
-    let pack = |x: f64, y: f64, hp: u32| -> [u32; 5] {
-        let qx = q_abs_from_f64(x, AXIS.frac_bits).unwrap() as u64;
-        let qy = q_abs_from_f64(y, AXIS.frac_bits).unwrap() as u64;
-        [qx as u32, (qx >> 32) as u32, qy as u32, (qy >> 32) as u32, hp]
+    let mut observed = ActorState {
+        ammo: 99, // Hidden from PUBLIC-only spectators; preserved by `apply_replicated_at_rev`!
+        ..Default::default()
     };
+    let mut saw_rpc = false;
 
     for tick in 1..=4u64 {
         let now = Timestamp::from_millis(tick * 16 + 16);
+        let state = ActorState {
+            px: q_abs_from_f64(tick as f64 * 0.25, 10).unwrap(),
+            py: q_abs_from_f64(1.0, 10).unwrap(),
+            hp: 100,
+            ammo: 30,
+        };
         server
-            .upsert_component(hero, comp_id, CompletedTick(tick), &pack(tick as f64 * 0.25, 1.0, 100), false)
+            .upsert_replicated(hero, comp_id, CompletedTick(tick), &state, false)
             .unwrap();
         server.poll(now, PollBudget::default(), &mut s_evs);
         server
@@ -167,12 +196,28 @@ fn main() {
             .unwrap();
         c_evs.clear();
         host_client.poll(now, PollBudget::default(), &mut c_evs);
+        for ev in &c_evs {
+            match ev {
+                ClientRoomEvent::AppMessageReceived { lane: Lane::ReliableOrdered, payload }
+                    if payload == b"match_start" =>
+                {
+                    saw_rpc = true;
+                }
+                ClientRoomEvent::ComponentUpdated { entity, component, rev, view, .. } => {
+                    host_client
+                        .apply_replicated_at_rev(*entity, *component, *rev, *view, &mut observed)
+                        .unwrap();
+                }
+                _ => {}
+            }
+        }
     }
 
+    assert!(saw_rpc);
     assert!(host_client.is_entity_spawned(hero));
-    assert_eq!(host_client.latest_component_words(hero, comp_id).unwrap()[4], 100);
+    assert_eq!(observed.hp, 100);
+    assert_eq!(observed.ammo, 99); // OWNER field untouched by PUBLIC update!
     assert!(profiler.total_component_bits() > 0);
-    let _ = c_evs.iter().any(|e| matches!(e, ClientRoomEvent::ComponentUpdated { .. }));
 }
 ```
 
@@ -269,7 +314,8 @@ fn main() {
 
 - **Field-level view filtering (`ViewMask`)**: Mark prediction-only velocity/cooldown fields with
   `ViewMask::PREDICTED` or `ViewMask::OWNER` so remote interpolated spectators receive only
-  `ViewMask::PUBLIC` transform/state fields — cutting spectator bandwidth by 30%–50%.
+  `ViewMask::PUBLIC` transform/state fields — cutting spectator component payload bandwidth by
+  30%–50%.
 - **Per-field wire profiling (`FieldBitStats` & `NetDbgBitProfiler`)**: Pass `NetDbgBitProfiler`
   as the `TelemetrySink` to `ServerRoom::broadcast_tick` for passive per-component bit budgets, or
   call `encode_component_delta_profiled` in debug tools to inspect exact bit cost per field index
@@ -278,16 +324,17 @@ fn main() {
   `MtuStateDatagramPacker` directly in tight server loops, call `peer.reserve_batch_ring_capacity(64)`,
   `priority.reserve_scratch(n)`, `packer.reserve_candidates(n)`, `scoped.reserve_scratch(n)`, and
   `StateBatchDecodeScratch::with_capacity(max_words)` once at startup, and call
-  `priority.warm_entity(entity, component)` when an entity spawns so even tight-MTU deferred ticks
-  perform strictly zero heap allocations.
+  `priority.warm_entity(entity, component)` (or `server.warm_peer_priority(session, entity, comp_id)`)
+  when an entity spawns so even tight-MTU deferred ticks perform strictly zero heap allocations.
 
 ## Common Pitfalls & Contract Reference
 
 | Pitfall | Symptom | Reelback Contract & Fix |
 | --- | --- | --- |
 | **Sending ACKs on `Lane::ReliableOrdered`** | Head-of-line stalls freeze delta baseline advancement during burst loss | `InputAck`, `StateAck`, and `BaselineMissing` MUST stay strictly on `Lane::UnreliableFast`. `ServerRoom` rejects misplaced ACK lanes fail-closed. |
-| **Overwriting one client baseline slot** | Multi-frame in-flight deltas sharing one `base_rev` double-apply residuals over 100+ ms RTT | `ClientRoom` indexes baselines in a 32-slot `rev`-keyed ring and records `base_rev` + `record_rev` on every wire record. |
-| **Ignoring `spawn_gen` on late Lane 0 packets** | Delayed `Full` datagram resurrects a despawned entity or contaminates re-entry | Every state record carries `spawn_gen`; `ClientRoom` rejects mismatched or unspawned records and omits them from `StateAck::applied_mask`. |
+| **Overwriting one client baseline slot** | Multi-frame in-flight deltas sharing one `base_rev` double-apply residuals over 100+ ms RTT | `ClientRoom` indexes baselines in a 32-slot `rev`-keyed ring, merges same-rev views monotonically, and records `(base_rev, record_rev)` on every wire record. |
+| **Ignoring `spawn_gen` on late Lane 0 packets** | Delayed `Full` datagram resurrects a despawned entity or contaminates re-entry | Every state record carries non-zero `spawn_gen`; `ClientRoom` rejects `spawn_gen == 0`, mismatched, or unspawned records and omits them from `StateAck::applied_mask`. |
 | **Resetting priority before `try_send` succeeds** | Transport `WouldBlock` wipes starvation debt and burns `SentBatchRing` slots | Use two-phase `prepare_for_peer` -> `try_send` -> `commit_prepared` / `discard_prepared` (handled automatically inside `ServerRoom::broadcast_tick`). |
 | **Static `input_redundancy > 1` on `wss://`** | TCP retransmission + redundant input bundles cause congestion meltdown | Always query `TransportCapabilities::effective_input_redundancy(desired)` — automatically clamps to `1` on `ReliableFallback`. |
 | **Leaving AOI-exited rigid bodies enabled** | Exited moving bodies collide invisibly as phantom walls until rollback commit | Place exited bodies into `QuarantineTable::quarantine_on_exit` AND immediately disable live physics collision; reclaim only once `exit_tick < committed`. |
+| **Calling `mux.disconnect` instead of `server.disconnect_peer`** | Already-fetched messages in the same `poll()` batch can still promote or deliver input | Always kick peers via `ServerRoom::disconnect_peer(session, reason)` so the peer freezes fail-closed immediately. |

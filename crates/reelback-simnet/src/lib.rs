@@ -1,5 +1,30 @@
 //! Deterministic virtual-time network conditioner implementing `reelback-core`'s
 //! [`TransportDriver`] for reproducible chaos, rollback, and backpressure testing.
+//!
+//! # Example
+//!
+//! ```rust
+//! use reelback_core::{
+//!     OutboundMessage, PollBudget, Timestamp, TransportDriver, TransportEvent,
+//! };
+//! use reelback_simnet::{LinkProfile, SimNetwork};
+//!
+//! let net = SimNetwork::new(42);
+//! let mut srv = net.create_endpoint();
+//! let mut cli = net.create_endpoint();
+//! let (s_sid, _) = net.connect_pair(&srv, &cli, LinkProfile::lan(), LinkProfile::lan());
+//!
+//! let mut evs = Vec::new();
+//! srv.poll(Timestamp::ZERO, &mut evs, PollBudget::default());
+//! cli.poll(Timestamp::ZERO, &mut evs, PollBudget::default());
+//!
+//! srv.try_send(s_sid, OutboundMessage::reliable_ordered(b"ping".to_vec())).unwrap();
+//! srv.flush(Timestamp::from_millis(1));
+//!
+//! evs.clear();
+//! cli.poll(Timestamp::from_millis(20), &mut evs, PollBudget::default());
+//! assert!(evs.iter().any(|e| matches!(e, TransportEvent::Message(m) if m.payload == b"ping")));
+//! ```
 
 #![no_std]
 #![forbid(unsafe_code)]

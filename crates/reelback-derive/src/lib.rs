@@ -23,6 +23,38 @@
 //! - `#[reelback(interned_id(bits = 16))]` (`u32`)
 //! - Optional modifiers: `name = "wire_field"`, `view = "public" | "interpolated" | "predicted" | "owner" | "all"`,
 //!   `residual_bits = 8` (`2..=24`, only on `bounded_u32`, `bounded_i32`, `unit_i16`, or `dyadic_i64`).
+//!
+//! # Example
+//!
+//! ```rust
+//! use reelback_derive::Replicate;
+//! use reelback_wire::{ReplicateShadow, SchemaTable, ViewMask};
+//!
+//! #[derive(Debug, Default, PartialEq, Replicate)]
+//! #[reelback(name = "PlayerStats", version = 1)]
+//! struct PlayerStats {
+//!     #[reelback(bounded_u32(min = 0, max = 1000), view = "public", residual_bits = 6)]
+//!     hp: u32,
+//!     #[reelback(bool, view = "public")]
+//!     alive: bool,
+//!     #[reelback(bounded_u32(min = 0, max = 255), view = "owner")]
+//!     ammo: u32,
+//! }
+//!
+//! let mut schemas = SchemaTable::new();
+//! let comp_id = schemas.register_replicated::<PlayerStats>().unwrap();
+//! assert!(schemas.get(comp_id).is_some());
+//!
+//! let src = PlayerStats { hp: 850, alive: true, ammo: 24 };
+//! let mut words = vec![0u32; PlayerStats::word_count().unwrap()];
+//! src.encode_shadow(&mut words).unwrap();
+//! assert_eq!(PlayerStats::decode_shadow(&words).unwrap(), src);
+//!
+//! // Spectators decode only PUBLIC fields without touching hidden OWNER values:
+//! let mut spectator = PlayerStats { hp: 0, alive: false, ammo: 99 };
+//! spectator.apply_shadow_for_view(&words, ViewMask::PUBLIC).unwrap();
+//! assert_eq!(spectator, PlayerStats { hp: 850, alive: true, ammo: 99 });
+//! ```
 
 #![forbid(unsafe_code)]
 #![cfg_attr(
@@ -942,6 +974,10 @@ fn expand_replicate(ast: &DeriveInput) -> syn::Result<TokenStream2> {
                     #( #desc_tokens ),*
                 ];
                 #wire_crate::ComponentSchema::new(#schema_name, #schema_version, __REELBACK_SCHEMA_FIELDS)
+            }
+
+            fn word_count() -> ::core::result::Result<::core::primitive::usize, #wire_crate::EncodeError> {
+                ::core::result::Result::Ok(#total_words)
             }
 
             fn encode_shadow(

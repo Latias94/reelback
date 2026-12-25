@@ -47,6 +47,7 @@ export default defineConfig({
           label: 'Engine Recipes',
           items: [
             'recipes/host-best-practices',
+            'recipes/host-best-practices-zh',
             'recipes/troubleshooting',
           ],
         },

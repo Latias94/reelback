@@ -5,6 +5,22 @@
 //! `recycle_snapshot`, non-destructive `reconcile_body_state`, `BARYXWLD v1` portable
 //! checkpoints, 6-stage `DeterminismLog` diagnostics, `DeterministicFpGuard`, zero-phantom-wall
 //! AOI quarantine, and 100 km `f64`-rebased swept `[T, T+1]` `Bvh4Tree3d` lag compensation.
+//!
+//! # Example — Capacity Parity Handshake Gate
+//!
+//! ```rust
+//! use reelback_baryx::{BaryxCapacityParity, BaryxError};
+//!
+//! let server_parity = BaryxCapacityParity { bodies: 256, shapes: 512, pairs: 1024, pages: 64 };
+//! let client_parity = server_parity;
+//! assert_eq!(server_parity.verify_matches(client_parity), Ok(()));
+//!
+//! let mismatched = BaryxCapacityParity { pages: 16, ..server_parity };
+//! assert_eq!(
+//!     server_parity.verify_matches(mismatched),
+//!     Err(BaryxError::CapacityParityMismatch)
+//! );
+//! ```
 
 #![no_std]
 #![forbid(unsafe_code)]
