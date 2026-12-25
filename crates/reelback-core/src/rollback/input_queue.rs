@@ -225,17 +225,27 @@ impl<I: Clone + PartialEq> InputQueue<I> {
         if target <= self.floor_frame {
             return;
         }
-        let kept = self.confirmed.split_off(&target);
-        if let Some((last_f, last_v)) = self.confirmed.iter().next_back()
-            && self
-                .evicted_predecessor
-                .as_ref()
-                .is_none_or(|(pf, _)| *last_f >= *pf)
-        {
-            self.evicted_predecessor = Some((*last_f, last_v.clone()));
+        while let Some((&oldest, _)) = self.confirmed.first_key_value() {
+            if oldest < target {
+                if let Some((f, v)) = self.confirmed.pop_first()
+                    && self
+                        .evicted_predecessor
+                        .as_ref()
+                        .is_none_or(|(pf, _)| f >= *pf)
+                {
+                    self.evicted_predecessor = Some((f, v));
+                }
+            } else {
+                break;
+            }
         }
-        self.confirmed = kept;
-        self.predicted_used = self.predicted_used.split_off(&target);
+        while let Some((&oldest, _)) = self.predicted_used.first_key_value() {
+            if oldest < target {
+                let _ = self.predicted_used.pop_first();
+            } else {
+                break;
+            }
+        }
         self.floor_frame = target;
     }
 
@@ -246,17 +256,27 @@ impl<I: Clone + PartialEq> InputQueue<I> {
         if keep_from <= self.floor_frame {
             return;
         }
-        let kept = self.confirmed.split_off(&keep_from);
-        if let Some((last_f, last_v)) = self.confirmed.iter().next_back()
-            && self
-                .evicted_predecessor
-                .as_ref()
-                .is_none_or(|(pf, _)| *last_f >= *pf)
-        {
-            self.evicted_predecessor = Some((*last_f, last_v.clone()));
+        while let Some((&oldest, _)) = self.confirmed.first_key_value() {
+            if oldest < keep_from {
+                if let Some((f, v)) = self.confirmed.pop_first()
+                    && self
+                        .evicted_predecessor
+                        .as_ref()
+                        .is_none_or(|(pf, _)| f >= *pf)
+                {
+                    self.evicted_predecessor = Some((f, v));
+                }
+            } else {
+                break;
+            }
         }
-        self.confirmed = kept;
-        self.predicted_used = self.predicted_used.split_off(&keep_from);
+        while let Some((&oldest, _)) = self.predicted_used.first_key_value() {
+            if oldest < keep_from {
+                let _ = self.predicted_used.pop_first();
+            } else {
+                break;
+            }
+        }
         self.floor_frame = keep_from;
         if self.confirmed_contiguous.is_some_and(|c| c < keep_from) {
             self.confirmed_contiguous = None;

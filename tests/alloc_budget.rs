@@ -14,11 +14,14 @@ use baryx_3d::{
     World3d,
 };
 use reelback::core::{
-    BeforeFrame, CompletedTick, DecodedRecordAction, EntityKey, FastAckMessage, InterpConfig,
+    BeforeFrame, ClientRoom, ClientRoomConfig, CompletedTick, DecodedRecordAction, DesyncPolicy,
+    EntityKey, FastAckMessage, InMemoryConfig, InMemoryServerDriver, InterpConfig,
     InterpTransformSample, MtuStateDatagramPacker, NetworkEntityId, NonDestructiveOutcome,
-    NonDestructiveReconcile, PeerId, PeerReplicationState, PriorityAccumulator, PriorityCandidate,
-    ReconcileKinematics, RecordApplyOutcome, RollbackBackend, ScopedEntities, ShadowTable,
-    SnapshotInterpolationBuffer, StateBatchDecodeScratch, StateBatchSink,
+    NonDestructiveReconcile, NoopTelemetrySink, PeerId, PeerReplicationState, PollBudget,
+    PriorityAccumulator, PriorityCandidate, ReconcileKinematics, RecordApplyOutcome,
+    RepeatLastInputPredictor, RollbackBackend, RollbackConfig, RollbackSession, ScopedEntities,
+    SequentialAuthHook, ServerRoom, ServerRoomConfig, SessionMode, ShadowTable,
+    SnapshotInterpolationBuffer, StateBatchDecodeScratch, StateBatchSink, Timestamp,
     decode_state_batch_datagram,
 };
 use reelback::wire::{
@@ -672,6 +675,191 @@ fn check_m4_priority_packer_decode_and_interp_zero_alloc() {
     );
 }
 
+fn check_rollback_session_warm_advance_and_reconcile_alloc_budget() {
+    #[derive(Clone, Copy)]
+    struct ScalarBackend {
+        frame: BeforeFrame,
+        acc: i64,
+    }
+    impl RollbackBackend for ScalarBackend {
+        type Snapshot = (BeforeFrame, i64);
+        type Input = i32;
+        type Error = ();
+
+        fn tick(&self) -> Result<BeforeFrame, Self::Error> {
+            Ok(self.frame)
+        }
+        fn capture(&mut self, slot: &mut Option<Self::Snapshot>) -> Result<(), Self::Error> {
+            *slot = Some((self.frame, self.acc));
+            Ok(())
+        }
+        fn restore(&mut self, snapshot: &Self::Snapshot) -> Result<(), Self::Error> {
+            self.frame = snapshot.0;
+            self.acc = snapshot.1;
+            Ok(())
+        }
+        fn step(&mut self, frame: BeforeFrame, inputs: &[Self::Input]) -> Result<(), Self::Error> {
+            self.frame = BeforeFrame(frame.get() + 1);
+            for &x in inputs {
+                self.acc = self.acc.wrapping_add(i64::from(x));
+            }
+            Ok(())
+        }
+        fn state_digest(&self) -> Result<[u8; 32], Self::Error> {
+            let mut out = [0u8; 32];
+            out[..8].copy_from_slice(&self.acc.to_le_bytes());
+            Ok(out)
+        }
+    }
+
+    let cfg = RollbackConfig {
+        mode: SessionMode::DeterministicRollback,
+        player_count: 2,
+        local_player: 0,
+        max_prediction: 8,
+        max_input_delay: 2,
+        initial_input_delay: 0,
+        snapshot_capacity: 12,
+        input_capacity: 24,
+        settled_log_capacity: 128,
+        digest_interval: 1,
+        match_seed: 0xA110_C001,
+        desync_policy: DesyncPolicy::DetectAndReport,
+    };
+    let mut host = ScalarBackend {
+        frame: BeforeFrame(0),
+        acc: 0,
+    };
+    let mut sess: RollbackSession<(BeforeFrame, i64), i32> = RollbackSession::new(cfg, 0).unwrap();
+    sess.initialize_from_host(&mut host).unwrap();
+    let pred = RepeatLastInputPredictor;
+    let mut sink = NoopTelemetrySink;
+
+    // Warm up session scratch buffers (reconcile + advance + settled log).
+    for t in 0..16u64 {
+        sess.submit_local_input(1).unwrap();
+        if t >= 3 {
+            sess.receive_remote_input(1, BeforeFrame(t - 3), if t % 2 == 0 { 5 } else { -3 });
+        }
+        sess.execute_advance(&mut host, &pred, &mut sink).unwrap();
+    }
+
+    let (_, allocs, bytes) = measure_allocs(|| {
+        for t in 16..40u64 {
+            sess.submit_local_input((t & 7) as i32).unwrap();
+            sess.receive_remote_input(1, BeforeFrame(t - 3), if t % 2 == 0 { 7 } else { -2 });
+            sess.execute_advance(&mut host, &pred, &mut sink).unwrap();
+        }
+    });
+    // Bounded steady-state budget (BTreeMap node reuse + reused staging Vecs -> <= 4 allocs/tick).
+    assert!(
+        allocs <= 96,
+        "warm RollbackSession advance+reconcile exceeded allocation budget (saw {allocs} allocs, {bytes} bytes over 24 rollback ticks)"
+    );
+}
+
+fn check_room_warm_empty_poll_and_tick_alloc_budget() {
+    let schema = ComponentSchema::new("HotTransform", 1, &HOT_SCHEMA_FIELDS).unwrap();
+    let comp_id = schema.id();
+    let mut schemas = SchemaTable::new();
+    schemas.register(schema).unwrap();
+
+    let mem = InMemoryServerDriver::new(InMemoryConfig::default(), SequentialAuthHook::default());
+    let connector = mem.connector();
+    let mut server = ServerRoom::new(schemas.clone(), ServerRoomConfig::default());
+    server.add_driver(Box::new(mem));
+    let mut client = ClientRoom::new(
+        connector.connect_local_client(Vec::new()),
+        schemas,
+        ClientRoomConfig::default(),
+    );
+    let (mut s_evs, mut c_evs) = (Vec::with_capacity(16), Vec::with_capacity(16));
+    let mut noop = NoopTelemetrySink;
+
+    let t0 = Timestamp::from_millis(10);
+    server.poll(t0, PollBudget::default(), &mut s_evs);
+    client.poll(t0, PollBudget::default(), &mut c_evs);
+    client.signal_in_game().unwrap();
+    server.poll(
+        Timestamp::from_millis(16),
+        PollBudget::default(),
+        &mut s_evs,
+    );
+    client.poll(
+        Timestamp::from_millis(16),
+        PollBudget::default(),
+        &mut c_evs,
+    );
+
+    let e1 = EntityKey::new(NetworkEntityId::new(1).unwrap(), 0);
+    let w = pack_hot_words([1024, 512, 0], 100, 10);
+    server
+        .upsert_component(e1, comp_id, CompletedTick(1), &w, false)
+        .unwrap();
+    // Warm spawn + ACK + clean baseline.
+    for tick in 1..=4u64 {
+        let now = Timestamp::from_millis(16 + tick * 16);
+        server.poll(now, PollBudget::default(), &mut s_evs);
+        server
+            .broadcast_tick(
+                CompletedTick(tick),
+                now,
+                |_, _, vis, cands| {
+                    vis.push((e1, ViewMask::PUBLIC));
+                    cands.push(PriorityCandidate {
+                        entity: e1,
+                        component: comp_id,
+                        view: ViewMask::PUBLIC,
+                        base_relevance: 1000,
+                        spawn_gen: 0,
+                    });
+                },
+                &mut noop,
+            )
+            .unwrap();
+        c_evs.clear();
+        client.poll(now, PollBudget::default(), &mut c_evs);
+    }
+    server.poll(
+        Timestamp::from_millis(100),
+        PollBudget::default(),
+        &mut s_evs,
+    );
+
+    // Warm clean Room poll + unchanged broadcast_tick MUST perform strictly 0 heap allocations!
+    let (_, allocs, bytes) = measure_allocs(|| {
+        for tick in 5..=20u64 {
+            let now = Timestamp::from_millis(100 + tick * 16);
+            s_evs.clear();
+            c_evs.clear();
+            server.poll(now, PollBudget::default(), &mut s_evs);
+            let sent = server
+                .broadcast_tick(
+                    CompletedTick(tick),
+                    now,
+                    |_, _, vis, cands| {
+                        vis.push((e1, ViewMask::PUBLIC));
+                        cands.push(PriorityCandidate {
+                            entity: e1,
+                            component: comp_id,
+                            view: ViewMask::PUBLIC,
+                            base_relevance: 1000,
+                            spawn_gen: 0,
+                        });
+                    },
+                    &mut noop,
+                )
+                .unwrap();
+            assert_eq!(sent, 0);
+            client.poll(now, PollBudget::default(), &mut c_evs);
+        }
+    });
+    assert_eq!(
+        allocs, 0,
+        "warm idle ServerRoom/ClientRoom poll + clean broadcast_tick must perform 0 allocs (saw {allocs} allocs, {bytes} bytes)"
+    );
+}
+
 /// Single test entry so `#[global_allocator]` counting has zero concurrent `libtest` thread noise
 /// under both `cargo nextest` and single-process `cargo test --test alloc_budget`.
 #[test]
@@ -681,4 +869,6 @@ fn all_hot_paths_are_zero_allocation() {
     check_iris_fanout_warm_zero_alloc();
     check_m4_priority_packer_decode_and_interp_zero_alloc();
     check_baryx3d_warm_cow_and_sleeping_reconcile_zero_alloc();
+    check_rollback_session_warm_advance_and_reconcile_alloc_budget();
+    check_room_warm_empty_poll_and_tick_alloc_budget();
 }

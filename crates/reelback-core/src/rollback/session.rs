@@ -1799,10 +1799,17 @@ impl<S, I: Clone + PartialEq, E> RollbackSession<S, I, E> {
             }
         }
 
-        // Safely prune speculative digests and committed input history strictly behind `committed + 1`.
+        // Safely prune speculative digests and committed input history strictly behind `committed + 1`
+        // in place (avoiding per-tick `BTreeMap::split_off` root allocations).
         if let Some(comm) = self.frontier.committed {
             let keep_tick = CompletedTick(comm.get().saturating_add(1));
-            self.speculative_digests = self.speculative_digests.split_off(&keep_tick);
+            while let Some((&oldest, _)) = self.speculative_digests.first_key_value() {
+                if oldest < keep_tick {
+                    let _ = self.speculative_digests.pop_first();
+                } else {
+                    break;
+                }
+            }
             let mut keep_frame = BeforeFrame(comm.get().saturating_add(1));
             if let Some(bad) = self.first_incorrect_frame
                 && bad < keep_frame
