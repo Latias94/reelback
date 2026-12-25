@@ -74,11 +74,8 @@ Client (Local Host Peer 0 or Remote Native/Wasm Client):
   `ServerRoom` sends zero entity spawns, state snapshots, or app messages while a peer is loading
   level assets, and freezes + disconnects schema-mismatched clients fail-closed with
   `DisconnectReason::AuthRejected(SCHEMA_MISMATCH_DISCONNECT_CODE)`.
-- **Read exact revision words on multi-packet polls**: When a network burst delivers two batches in a
-  single `client.poll()`, always read `client.apply_replicated_at_rev(...)` or
-  `client.component_words_at_rev(entity, comp, rev)` (instead of `latest_component_words`) when
-  pushing historical samples into `SnapshotInterpolationBuffer` so each sample pairs with its exact
-  authoritative tick.
+- **Prefer `ClientRoom::poll_with` for zero-copy, race-free bursts (or read exact `rev` words)**:
+  Use `client.poll_with(now, budget, |ev| ...)` to inspect borrowed `ClientEventRef::ComponentUpdated(ComponentUpdate<'_>)` slices inline with zero per-event heap allocation and zero risk of ring overwrite or despawn/reset races within a multi-packet burst. When using the buffered `client.poll(...)` API instead, read `client.apply_replicated_at_rev(...)` or `client.component_words_at_rev(entity, comp, rev)` (never `latest_component_words`) when pushing historical samples into `SnapshotInterpolationBuffer` so each sample pairs with its exact authoritative tick.
 
 ## Typed `#[derive(Replicate)]`, Listen-Server `TransportMux` & App RPCs
 
@@ -144,12 +141,12 @@ fn main() {
 
     // 2. Connect & cross the schema-verified Loading -> Entering -> InGame readiness fence.
     let t0 = Timestamp::from_millis(16);
-    server.poll(t0, PollBudget::default(), &mut s_evs);
-    host_client.poll(t0, PollBudget::default(), &mut c_evs);
+    let _ = server.poll(t0, PollBudget::default(), &mut s_evs);
+    let _ = host_client.poll(t0, PollBudget::default(), &mut c_evs);
     host_client.signal_in_game().unwrap();
     assert_eq!(host_client.stage(), reelback::core::PeerStage::Entering);
-    server.poll(t0, PollBudget::default(), &mut s_evs);
-    host_client.poll(t0, PollBudget::default(), &mut c_evs);
+    let _ = server.poll(t0, PollBudget::default(), &mut s_evs);
+    let _ = host_client.poll(t0, PollBudget::default(), &mut c_evs);
     assert!(c_evs.iter().any(|ev| matches!(ev, ClientRoomEvent::InGameConfirmed)));
     assert_eq!(server.in_game_peer_count(), 1);
 
@@ -179,7 +176,7 @@ fn main() {
         server
             .upsert_replicated(hero, actor, CompletedTick(tick), &state, false)
             .unwrap();
-        server.poll(now, PollBudget::default(), &mut s_evs);
+        let _ = server.poll(now, PollBudget::default(), &mut s_evs);
         server
             .broadcast_tick(
                 CompletedTick(tick),
@@ -198,7 +195,7 @@ fn main() {
             )
             .unwrap();
         c_evs.clear();
-        host_client.poll(now, PollBudget::default(), &mut c_evs);
+        let _ = host_client.poll(now, PollBudget::default(), &mut c_evs);
         for ev in &c_evs {
             match ev {
                 ClientRoomEvent::AppMessageReceived { lane: Lane::ReliableOrdered, payload }
@@ -313,38 +310,50 @@ fn main() {
 }
 ```
 
-## M5 Host Ergonomics: Enums/Arrays/Options, Compact Batches, AOI Closure, Turnkey Rooms & Replay
+## M5–M6 Host Ergonomics: Typed Rooms, Rollback Patches, Turnkey Sync, Replay & Hardened UDP
 
-Beyond the core `ServerRoom` / `ClientRoom` loop, M5 adds first-class primitives that eliminate
-remaining boilerplate across Mode A, Mode B, and Mode C hosts:
+Beyond the core `ServerRoom` / `ClientRoom` loop, Reelback provides first-class host primitives
+and idiomatic Rust abstractions across Mode A, Mode B, and Mode C:
 
-- **Rich `#[derive(Replicate)]` types**: Derive dense wire enums with `#[derive(ReplicateEnum)]`
-  (`#[reelback(enum_u32)]`), fixed arrays `[T; N]` (`1..=64`), and `Option<T>` on any field codec
-  while keeping zero-panic `#![no_std]` output and deterministic BLAKE3 schema fingerprints.
-- **Compact `0x54` state batches & Mode B redundant input loop**: `ServerRoom` binds live scoped
-  entities to per-peer `SessionEntitySlot` handles (`0x54`, 6–8B prefix instead of 47B), while
-  `ClientRoom::send_input` sends sliding redundant `WIRE_TAG_CLIENT_INPUT_BUNDLE` (`0x4A`) frames
-  (auto-clamped to `1` on `ReliableFallback`) into `ServerRoom`'s `PeerInputBuffer`, receiving
-  `WIRE_TAG_SERVER_INPUT_ACK` (`0x4E`) feedback to steer `ClockDilationController` automatically.
-- **AOI dependency closure & atomic `ReplicationGroup`**: Register parent attachments
-  (`server.set_entity_parent`) and `FieldKind::EntityRef` fields so `ScopeDependencies` expands
-  attached hierarchies (8-hop cycle-safe BFS, filtered by each peer's `ViewMask` so `OWNER`-only
-  references never leak into `PUBLIC` scopes), and bind co-dependent entities into atomic
-  `ReplicationGroup`s so MTU packing never splits a rider from their vehicle.
-- **Per-entity `SyncTier` & bulk interpolation**: Assign `SyncTier::PredictedRollback`,
-  `Interpolated`, or `DeterministicSpawnOnly` per entity; use `PredictedEntityController` for local
-  prediction/reconciliation and `ClientRoom::sample_interpolated_batch` for single-pass remote
-  presentation sampling.
-- **Turnkey rooms, replay & transports**:
-  - Mode A: `ArenaRoom<D, B, P>` bundles `RollbackSession` + `TransportDriver` + `InputAck` +
-    basis-tagged `WIRE_TAG_ARENA_DIGEST` comparison; `ReplayRecorder` / `ReplayPlayer` (`RBRPLY01`)
-    provide `#![no_std]` BLAKE3-authenticated portable replay files with keyframe seeking.
-  - Mode C: `RelayClient<D>` pairs with `RoomRelayServer` for client-side ownership requests,
-    collaborator pulls, and `TopologyBarrier` transitions.
-  - Transports: `reelback-udp` provides a pure-Rust `#![no_std]` AEAD + BLAKE3 anti-amplification
-    cookie + selective ARQ 3-lane UDP transport (zero `tokio`); `reelback-steam` provides
-    `SteamworksGnsBackend<S>`; `reelback-webtransport-native` provides `CertBootstrapServer` for
-    local 14-day self-signed WebTransport dev certificates.
+- **Rich `#[derive(Replicate)]` types & variant-order fingerprinting**: Derive dense wire enums
+  with `#[derive(ReplicateEnum)]` (`#[reelback(enum_u32)]`, implementing `ReplicatedEnum` with
+  variant-name/order BLAKE3 semantic tags so reordering variants never silently corrupts wire state),
+  fixed arrays `[T; N]` (`1..=64`), and `Option<T>` on any field codec while keeping zero-panic
+  `#![no_std]` output.
+- **Compact `0x54` state batches, typed RPCs & borrowed event polling**: `ServerRoom` binds live
+  scoped entities to per-peer `SessionEntitySlot` handles (`0x54`, 6–8B prefix instead of 47B),
+  supports typed `AppMessage` broadcast via `ServerRoom::broadcast_app_message`, and pairs with
+  `ClientRoom::poll_with` (`ClientEventRef<'_>` / `ComponentUpdate<'_>`) for zero-copy bursts.
+  `ClientRoom::send_input` sends sliding redundant `WIRE_TAG_CLIENT_INPUT_BUNDLE` (`0x4A`,
+  auto-clamped to `1` on `ReliableFallback`) into `ServerRoom`'s `PeerInputBuffer`, steering
+  `ClockDilationController` and `InterpolationClock` (`RenderTime`) automatically via `RoomPreset`.
+- **AOI dependency closure, atomic `ReplicationGroup` & host identity maps**: Register parent
+  attachments (`server.set_entity_parent`) and `FieldKind::EntityRef` fields so `ScopeDependencies`
+  expands attached hierarchies (8-hop cycle-safe BFS, filtered per peer `ViewMask` so `OWNER`-only
+  references never leak into `PUBLIC` scopes), bind co-dependent entities into atomic
+  `ReplicationGroup`s, map local ECS handles via `EntityMap<K>` / `EntityResolver<K>`, and reconcile
+  optimistic client spawns with `PredictedSpawns<K>`.
+- **Per-entity `SyncTier`, Mode B patches & effectful simulation**: Assign `SyncTier::Predicted`,
+  `Interpolated`, or `DeterministicSpawnOnly` per entity; use `PredictedEntityController::classify`
+  + `commit_correction` for presentation smoothing, `ClientRoom::sample_interpolated_batch` for
+  bulk remote sampling, `RollbackSession::execute_authoritative_reconcile` /
+  `execute_authoritative_reconcile_effectful` (`AuthoritativePatch` + `AuthoritativeEffects`) for
+  branch-isolated Mode B state/effect reconciliation, and `SimulationPass` / `StepContext<'a, E>` /
+  `EffectfulBackend<E>` to separate live vs replay side effects.
+- **Typed `TransportMux`, turnkey rooms, zero-copy replay & hardened UDP**:
+  - `TransportMux`: Mount concrete drivers via `mux.mount(driver) -> DriverKey<D>` for typed
+    `driver_ref` / `driver_mut` access and `register_outbound_session_for(key, local_session)`.
+  - Mode A: `ArenaRoom<D, B, P, E = ()>` bundles `RollbackSession` + `TransportDriver` +
+    timeline-isolated `InputAck` + basis-tagged `WIRE_TAG_ARENA_DIGEST` comparison, plus atomic
+    `ArenaRoom::resume_from_checkpoint`; `ReplayRecorder::into_bytes` / `ReplayPlayer::record_ref`
+    (`RBRPLY01`) provide zero-copy `#![no_std]` BLAKE3-authenticated replays with keyframe seeking.
+  - Mode C: `RelayClient<D>` + `RoomRelayServer` provide `despawn_entity` / `EntityDespawned`
+    tombstones, fair round-robin incremental late-join/failover snapshot sync (`InitialStateReady` /
+    `latest_state`), and `local_peer_id` / `has_state_authority` / `AuthorityStatus` write guards.
+  - Transports: `reelback-udp` provides a pure-Rust `#![no_std]` 3-way fresh-salt transcript-bound
+    AEAD + BLAKE3 anti-amplification cookie + unified `OrderedStreamReceiver` + asymmetric-MTU
+    3-lane UDP transport (zero `tokio`); `reelback-steam` provides `SteamworksGnsBackend<S>`;
+    `reelback-webtransport-native` provides `CertBootstrapServer` for 14-day self-signed WebTransport dev certs.
 
 ```rust
 use reelback::{Replicate, ReplicateEnum};
@@ -352,6 +361,7 @@ use reelback::core::{ReplayPlayer, ReplayRecorder};
 use reelback::wire::{ReplicateShadow, SchemaTable};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ReplicateEnum)]
+#[reelback(crate_path = "::reelback::wire")]
 enum Stance { Idle, Sprint, Crouch }
 
 #[derive(Debug, PartialEq, Replicate)]

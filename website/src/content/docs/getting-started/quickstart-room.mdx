@@ -77,9 +77,9 @@ fn main() {
             .upsert_component(ent, comp_id, CompletedTick(tick), &[qx as u32, (qx >> 32) as u32, 95], false)
             .unwrap();
 
-        server.poll(now, PollBudget::default(), &mut se);
-        host.poll(now, PollBudget::default(), &mut he);
-        remote.poll(now, PollBudget::default(), &mut re);
+        let _ = server.poll(now, PollBudget::default(), &mut se);
+        let _ = host.poll(now, PollBudget::default(), &mut he);
+        let _ = remote.poll(now, PollBudget::default(), &mut re);
 
         if host.session_id().is_some() && host.stage() == reelback::core::PeerStage::Loading {
             host.signal_in_game().unwrap();

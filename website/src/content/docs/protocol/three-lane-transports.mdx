@@ -53,8 +53,8 @@ fn main() {
     let mut local_client = connector.connect_local_client(Vec::new());
     let mut srv_evs = Vec::new();
     let mut cli_evs = Vec::new();
-    mux.poll(Timestamp::ZERO, &mut srv_evs, PollBudget::default());
-    local_client.poll(Timestamp::ZERO, &mut cli_evs, PollBudget::default());
+    let _ = mux.poll(Timestamp::ZERO, &mut srv_evs, PollBudget::default());
+    let _ = local_client.poll(Timestamp::ZERO, &mut cli_evs, PollBudget::default());
 
     let mux_sid = srv_evs
         .iter()
@@ -66,7 +66,7 @@ fn main() {
 
     mux.try_send(mux_sid, OutboundMessage::fast_input(b"hello".to_vec(), None)).unwrap();
     cli_evs.clear();
-    local_client.poll(Timestamp::from_millis(1), &mut cli_evs, PollBudget::default());
+    let _ = local_client.poll(Timestamp::from_millis(1), &mut cli_evs, PollBudget::default());
     assert!(matches!(cli_evs.first(), Some(TransportEvent::Message(m)) if m.payload == b"hello"));
 }
 ```

@@ -209,8 +209,8 @@ impl ModeBScene {
         for _ in 0..40 {
             now_us += TICK_US;
             let now = Timestamp::from_micros(now_us);
-            server.poll(now, PollBudget::default(), &mut s_evs);
-            client.poll(now, PollBudget::default(), &mut c_evs);
+            let _ = server.poll(now, PollBudget::default(), &mut s_evs);
+            let _ = client.poll(now, PollBudget::default(), &mut c_evs);
             if client.session_id().is_some() && client.stage() == reelback_core::PeerStage::Loading
             {
                 let _ = client.signal_in_game();
@@ -298,7 +298,8 @@ impl ModeBScene {
         }
 
         self.s_evs.clear();
-        self.server
+        let _ = self
+            .server
             .poll(now, PollBudget::default(), &mut self.s_evs);
 
         let actors = &self.actors;
@@ -349,7 +350,8 @@ impl ModeBScene {
         }
 
         self.c_evs.clear();
-        self.client
+        let _ = self
+            .client
             .poll(now, PollBudget::default(), &mut self.c_evs);
         if self.client.session_id().is_some()
             && self.client.stage() == reelback_core::PeerStage::Loading

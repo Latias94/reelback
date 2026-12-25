@@ -59,7 +59,8 @@
 ```
 
 - **严守 `Loading -> Entering -> InGame` 就绪栅栏**：切勿绕过 `signal_in_game()`。在客户端完成资源加载并通过 BLAKE3 Schema 指纹校验前，`ServerRoom` 不会推送任何 Spawn、快照或应用消息；指纹不匹配会立即冻结 peer 并以 `DisconnectReason::AuthRejected(SCHEMA_MISMATCH_DISCONNECT_CODE)` 断开。
-- **突发多包到达时按精确 `rev` 取字**：弱网突发时单次 `client.poll()` 可能连续交付多个批次，写入 `SnapshotInterpolationBuffer` 时务必使用 `apply_replicated_at_rev` 或 `component_words_at_rev(entity, comp, rev)`（而非 `latest_component_words`），确保每个历史样本都与对应权威 `tick` 精确对齐。
+- **突发多包优先用 `ClientRoom::poll_with` 零拷贝就地消费（或按精确 `rev` 取字）**：
+  推荐使用 `client.poll_with(now, budget, |ev| ...)` 在轮询回调内直接借用 `ClientEventRef::ComponentUpdated(ComponentUpdate<'_>)` 切片，零堆分配且完全避免同批次超过 32 次修订覆写或销毁重置造成的竞态；若改用缓冲式 `client.poll(...)`，写入 `SnapshotInterpolationBuffer` 时务必使用 `apply_replicated_at_rev` 或 `component_words_at_rev(entity, comp, rev)`（而非 `latest_component_words`），确保每个历史样本都与对应权威 `tick` 精确对齐。
 
 ## 3. `#[derive(Replicate)]`、Listen-Server 同构 `TransportMux` 与应用 RPC
 
@@ -119,12 +120,12 @@ fn main() {
 
     // 2. 建立连接并跨过 BLAKE3 指纹校验的 Loading -> Entering -> InGame 栅栏
     let t0 = Timestamp::from_millis(16);
-    server.poll(t0, PollBudget::default(), &mut s_evs);
-    host_client.poll(t0, PollBudget::default(), &mut c_evs);
+    let _ = server.poll(t0, PollBudget::default(), &mut s_evs);
+    let _ = host_client.poll(t0, PollBudget::default(), &mut c_evs);
     host_client.signal_in_game().unwrap();
     assert_eq!(host_client.stage(), reelback::core::PeerStage::Entering);
-    server.poll(t0, PollBudget::default(), &mut s_evs);
-    host_client.poll(t0, PollBudget::default(), &mut c_evs);
+    let _ = server.poll(t0, PollBudget::default(), &mut s_evs);
+    let _ = host_client.poll(t0, PollBudget::default(), &mut c_evs);
     assert!(c_evs.iter().any(|ev| matches!(ev, ClientRoomEvent::InGameConfirmed)));
 
     // 3. 向已就绪玩家发送可靠游戏 RPC 或 Lane::ReliableBulk 热加入检查点
@@ -147,7 +148,7 @@ fn main() {
             ammo: 30,
         };
         server.upsert_replicated(hero, actor, CompletedTick(tick), &state, false).unwrap();
-        server.poll(now, PollBudget::default(), &mut s_evs);
+        let _ = server.poll(now, PollBudget::default(), &mut s_evs);
         server
             .broadcast_tick(
                 CompletedTick(tick),
@@ -166,7 +167,7 @@ fn main() {
             )
             .unwrap();
         c_evs.clear();
-        host_client.poll(now, PollBudget::default(), &mut c_evs);
+        let _ = host_client.poll(now, PollBudget::default(), &mut c_evs);
         for ev in &c_evs {
             if let ClientRoomEvent::ComponentUpdated { entity, component, rev, view, .. } = ev && *component == actor.id() {
                 host_client
@@ -201,18 +202,19 @@ Reelback 不锁死任何 ECS 或物理引擎，宿主按自身能力实现对应
 - **双精度 `f64` 插值（`SnapshotInterpolationBuffer`）**：远端插值全程使用 `f64` 位置 + 精确 `u64` tick 区间定位（即使超过 `2^55` 帧仍保持平移不变性）+ 最短路径四元数 NLERP。
 - **彻底消灭传送/复活穿墙拉丝**：实体传送、复活或瞬移时递增 `InterpTransformSample::teleport_epoch`，并配合 `InterpConfig::max_smoothing_distance_m` 作为空间兜底阈值，触发瞬移截断（`output.snapped == true`）。
 
-## 6. M5 宿主人体工学：枚举/数组/Option、紧凑编码、AOI 闭包、开箱房间与录像
+## 6. M5–M6 宿主人体工学：类型安全房间、权威补丁、开箱同步、零拷贝录像与加固 UDP
 
-在基础 `ServerRoom` / `ClientRoom` 循环之上，M5 补齐了 Mode A/B/C 宿主高频使用的开箱原语：
+在基础 `ServerRoom` / `ClientRoom` 循环之上，Reelback 补齐了 Mode A/B/C 宿主高频使用的开箱原语与地道 Rust 零拷贝抽象：
 
-- **更丰富的 `#[derive(Replicate)]` 类型**：通过 `#[derive(ReplicateEnum)]`（`#[reelback(enum_u32)]`）派生紧凑枚举，并支持任意字段编码上的定长数组 `[T; N]`（`1..=64`）与 `Option<T>`，全程保持零 panic `#![no_std]` 与确定性 BLAKE3 Schema 指纹。
-- **紧凑 `0x54` 编码与 Mode B 滑动冗余输入闭环**：`ServerRoom` 为每个 peer 的可见实体分配紧凑 `SessionEntitySlot`（`0x54` 前缀仅 6–8 B）；`ClientRoom::send_input` 自动按滑动冗余窗口发送 `WIRE_TAG_CLIENT_INPUT_BUNDLE`（`0x4A`，`ReliableFallback` 自动钳制为 `1`）给服务端 `PeerInputBuffer`，并接收 `WIRE_TAG_SERVER_INPUT_ACK`（`0x4E`）驱动 `ClockDilationController`。
-- **AOI 依赖闭包与原子 `ReplicationGroup`**：支持父子挂接（`server.set_entity_parent`）与 `FieldKind::EntityRef` 8 跳防环依赖扩展（按每个 peer 的 `ViewMask` 过滤，绝不将 `OWNER` 字段引用泄漏给 `PUBLIC` 旁观者），并通过 `ReplicationGroup` 保证载具与乘员在 MTU 装箱时原子同帧到达。
-- **按实体分级 `SyncTier` 与批量插值**：支持 `PredictedRollback` / `Interpolated` / `DeterministicSpawnOnly` 实体分级，配合 `PredictedEntityController` 与 `ClientRoom::sample_interpolated_batch` 简化本地预测与远端批量渲染采样。
-- **开箱房间、录像与纯 Rust 传输**：
-  - Mode A：`ArenaRoom<D, B, P>` 一键整合 `RollbackSession` + 传输 + `InputAck` + 带 `basis_token` 的摘要比对；`ReplayRecorder` / `ReplayPlayer`（`RBRPLY01`）提供 `#![no_std]` BLAKE3 整包防篡改录像与关键帧跳转。
-  - Mode C：`RelayClient<D>` 与 `RoomRelayServer` 配套提供所有权申请、协作者拉力与 `TopologyBarrier` 状态机。
-  - 传输层：新增纯 Rust `#![no_std]` AEAD 3-Lane 传输 `reelback-udp`（BLAKE3 抗放大 Cookie + ChaCha20-Poly1305 + 选择性 ARQ，零 `tokio`）、`reelback-steam` 的 `SteamworksGnsBackend<S>`，以及 `reelback-webtransport-native` 的 14 天开发态证书引导服务 `CertBootstrapServer`。
+- **更丰富的 `#[derive(Replicate)]` 类型与枚举变体顺序指纹**：通过 `#[derive(ReplicateEnum)]`（`#[reelback(enum_u32)]`，实现 `ReplicatedEnum` 并把变体名与顺序纳入 BLAKE3 语义标签，避免重排变体静默错位）派生紧凑枚举，并支持任意字段编码上的定长数组 `[T; N]`（`1..=64`）与 `Option<T>`，全程保持零 panic `#![no_std]`。
+- **紧凑 `0x54` 编码、类型安全广播 RPC 与借用轮询**：`ServerRoom` 为每个 peer 的可见实体分配紧凑 `SessionEntitySlot`（`0x54` 前缀仅 6–8 B），提供 `ServerRoom::broadcast_app_message` / `AppMessage` 广播原语，并配合 `ClientRoom::poll_with`（`ClientEventRef<'_>` / `ComponentUpdate<'_>`）实现突发零分配就地消费；`ClientRoom::send_input` 自动按滑动冗余窗口发送 `WIRE_TAG_CLIENT_INPUT_BUNDLE`（`0x4A`，`ReliableFallback` 自动钳制为 `1`）给服务端 `PeerInputBuffer`，通过 `RoomPreset` 自动驱动 `ClockDilationController` 与 `InterpolationClock`（`RenderTime`）。
+- **AOI 依赖闭包、原子 `ReplicationGroup` 与宿主实体映射**：支持父子挂接（`server.set_entity_parent`）与 `FieldKind::EntityRef` 8 跳防环依赖扩展（按每个 peer 的 `ViewMask` 过滤，绝不将 `OWNER` 引用泄漏给 `PUBLIC` 旁观者）、通过 `ReplicationGroup` 保证载具与乘员原子同帧到达，并提供 `EntityMap<K>` / `EntityResolver<K>` 双向世代句柄映射与 `PredictedSpawns<K>` 客户端乐观生成对账。
+- **按实体分级 `SyncTier`、Mode B 权威补丁与副作用隔离**：支持 `SyncTier::Predicted` / `Interpolated` / `DeterministicSpawnOnly` 实体分级，配合 `PredictedEntityController::classify` / `commit_correction`、`ClientRoom::sample_interpolated_batch`、`RollbackSession::execute_authoritative_reconcile` / `execute_authoritative_reconcile_effectful`（`AuthoritativePatch` + `AuthoritativeEffects` 事务性效果保留/取消/替换与分支失效追踪）以及 `SimulationPass` / `StepContext<'a, E>` / `EffectfulBackend<E>` 彻底区分实时模拟与回滚重演副作用。
+- **类型安全 `TransportMux`、开箱房间、零拷贝录像与加固 UDP**：
+  - `TransportMux`：通过 `mux.mount(driver) -> DriverKey<D>` 提供强类型 `driver_ref` / `driver_mut` 访问与 `register_outbound_session_for(key, local_session)` 预登记。
+  - Mode A：`ArenaRoom<D, B, P, E = ()>` 一键整合 `RollbackSession` + 传输 + 时间线隔离 `InputAck` + 带 `basis_token` 的摘要比对，并支持原子 `ArenaRoom::resume_from_checkpoint`；`ReplayRecorder::into_bytes` / `ReplayPlayer::record_ref`（`RBRPLY01`）提供零拷贝 `#![no_std]` BLAKE3 整包防篡改录像与关键帧跳转。
+  - Mode C：`RelayClient<D>` 与 `RoomRelayServer` 配套提供 `despawn_entity` / `EntityDespawned` 墓碑回收、背压公平轮转分页快照同步（`InitialStateReady` / `latest_state`）与 `local_peer_id` / `has_state_authority` / `AuthorityStatus` 迁移写保护。
+  - 传输层：`reelback-udp` 提供纯 Rust `#![no_std]` 三次握手新盐转录绑定 AEAD + BLAKE3 抗放大 Cookie + 统一 `OrderedStreamReceiver` + 异构 MTU 发送钳制 3-Lane UDP 传输（零 `tokio`）；`reelback-steam` 提供 `SteamworksGnsBackend<S>`；`reelback-webtransport-native` 提供 14 天开发态证书引导服务 `CertBootstrapServer`。
 
 ## 7. 带宽核算与零堆分配纪律
 
