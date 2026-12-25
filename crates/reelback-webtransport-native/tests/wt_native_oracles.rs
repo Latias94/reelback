@@ -91,7 +91,7 @@ fn native_quic_three_lane_loopback_auth_backpressure_and_fixed_bulk_pool() {
     let identity = SelfSignedIdentity::build_dev_lan(["localhost", "127.0.0.1"], 12).unwrap();
     let auth = TokenAuthHook {
         expected: b"secret-match-token".to_vec(),
-        next_peer: 1,
+        next_peer: 73,
     };
     let cfg = WebTransportConfig {
         bulk_stream_pool_size: 3,
@@ -141,7 +141,11 @@ fn native_quic_three_lane_loopback_auth_backpressure_and_fixed_bulk_pool() {
     })
     .expect("client must connect");
     let cli_sid = match cli_connected {
-        TransportEvent::Connected { session, .. } => session,
+        TransportEvent::Connected {
+            session,
+            peer_id: None,
+            ..
+        } => session,
         _ => unreachable!(),
     };
 
@@ -150,7 +154,11 @@ fn native_quic_three_lane_loopback_auth_backpressure_and_fixed_bulk_pool() {
     })
     .expect("server must accept client");
     let srv_sid = match srv_connected {
-        TransportEvent::Connected { session, .. } => session,
+        TransportEvent::Connected {
+            session,
+            peer_id: Some(PeerId(73)),
+            ..
+        } => session,
         _ => unreachable!(),
     };
 
@@ -167,7 +175,7 @@ fn native_quic_three_lane_loopback_auth_backpressure_and_fixed_bulk_pool() {
         SendError::TooLarge { actual: 4096, .. }
     ));
     assert_eq!(rej.message.payload, huge_dgram);
-    assert_eq!(server.peer_id(srv_sid), Some(PeerId(1)));
+    assert_eq!(server.peer_id(srv_sid), Some(PeerId(73)));
 
     // 4. Lane 0 UnreliableFast datagram roundtrip (`FastAckMessage::InputAck`).
     let ack = FastAckMessage::InputAck {

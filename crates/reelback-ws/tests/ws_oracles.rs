@@ -105,6 +105,7 @@ fn ws_reliable_fallback_auth_redundancy_clamp_and_selective_snapshot_drop() {
     let (cli_sid, cli_caps) = match cli_ev {
         TransportEvent::Connected {
             session,
+            peer_id: None,
             capabilities,
             ..
         } => (session, capabilities),
@@ -121,7 +122,11 @@ fn ws_reliable_fallback_auth_redundancy_clamp_and_selective_snapshot_drop() {
     })
     .expect("ws server must accept client")
     {
-        TransportEvent::Connected { session, .. } => session,
+        TransportEvent::Connected {
+            session,
+            peer_id: Some(PeerId(10)),
+            ..
+        } => session,
         _ => unreachable!(),
     };
     assert_eq!(server.peer_id(srv_sid), Some(PeerId(10)));
