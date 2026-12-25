@@ -1,0 +1,54 @@
+---
+title: Installation
+description: Add Reelback to a native Rust engine, dedicated server, or no_std / Wasm32 target.
+---
+
+Reelback is organized as a shallow workspace DAG (`depth <= 3`) with `#![no_std]` and
+`#![forbid(unsafe_code)]` across every core crate. Add only the facade features and isolated
+transport crates you need:
+
+```toml
+[dependencies]
+reelback = { version = "0.1", features = ["std", "simnet", "derive"] }
+```
+
+## Feature Flags on `reelback`
+
+| Feature | Enables | Notes |
+| --- | --- | --- |
+| `std` *(default)* | `std` support in `wire`, `core`, `simnet`, `baryx` | Disable (`default-features = false`) for bare `#![no_std] + alloc` and Wasm32 targets. |
+| `simnet` *(default)* | Deterministic `reelback::simnet` weak-network conditioner | Zero sockets; ideal for 100×-speed chaos testing in `cargo nextest`. |
+| `derive` | `#[derive(Replicate)]` procedural macro | Generates static `ComponentSchema` and zero-panic `ReplicateShadow` codecs. |
+| `verim` | `verim` deterministic math quantization helpers | Keeps `reelback-wire` cross-ISA bit-exact. |
+| `baryx-2d` / `baryx-3d` | First-party Tier-3 `reelback::baryx` physics adapters | Zero-alloc CoW rollback, zero-wake sleeping reconcile, `BARYXWLD v1` checkpoints. |
+
+## Isolated Transport & Relay Crates
+
+Transports live in separate crates so async runtimes (`tokio`), `wtransport`, `str0m`, or `web-sys`
+never pollute your simulation or Wasm build graph:
+
+- `reelback-webtransport-native` — Native QUIC / WebTransport (`wtransport` + `rustls`, fixed bulk stream pool, 10–13 day self-signed certs).
+- `reelback-webtransport-web` — Browser Wasm32 WebTransport + zero-COOP/COEP Dedicated Worker.
+- `reelback-ws` — `ws://`/`wss://` `ReliableFallback` with automatic `input_redundancy = 1` clamping.
+- `reelback-webrtc` — Sans-IO ICE-Lite + DTLS + SCTP DataChannels (`str0m`, zero `tokio`).
+- `reelback-steam` — `#![no_std]` Valve GameNetworkingSockets / Steam SDR 3-lane driver.
+- `reelback-relay` — `#![no_std]` Mode C zero-physics co-op `RoomRelayServer`.
+
+## Validating a Preset
+
+Every opinionated preset validates cross-field invariants up front:
+
+```rust
+use reelback::{RelayPreset, RoomPreset};
+
+fn main() {
+    let action = RoomPreset::authoritative_action(0xBEEF);
+    action.validate().unwrap();
+
+    let arena = RoomPreset::try_arena_rollback(2, 0, 0xCAFE).unwrap();
+    assert_eq!(arena.rollback.player_count, 2);
+
+    let relay = RelayPreset::cooperative_relay();
+    relay.validate().unwrap();
+}
+```

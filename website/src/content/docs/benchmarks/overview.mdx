@@ -1,0 +1,42 @@
+---
+title: Benchmarks & Verification
+description: Measured codec latency, 10k-entity Iris fanout, rollback throughput, and real Linux tc netem load tests.
+---
+
+All microbenchmarks run back-to-back in isolated release binaries (`cargo bench -p reelback-stress`
+and `benchmarks/compare`), and zero-allocation invariants are enforced continuously by
+`tests/alloc_budget.rs` (`CountingAlloc == 0` heap allocations).
+
+## Wire Codec & Iris Fanout
+
+| Benchmark | Reelback (P50) | Notes |
+| --- | --- | --- |
+| `wire_fast_ack` round-trip | **13.3 ns** | Branchless sliding-window `BitReader` + unified `write_bits_u64`, 0 alloc |
+| `wire_schema_full` (transform + gameplay) | **58.7 ns** | Full wire gates (NaN/subnormal/quat sphere/bounds), 0 alloc |
+| `wire_schema_residual` delta | **85.4–96.0 ns** | **47 bits (5.88 B/entity)** vs 49 B `bincode` / 15 B `bitcode` full, 0 alloc |
+| `iris_10000e_100c_5pct_aoi150` fanout | **473–683 µs** | 10,000 entities × 100 clients × 5% dirty × 150 AOI, **0 heap allocs** |
+
+## Deterministic Rollback vs `ggrs 0.13` (1,000 Frames, 100 Rollbacks)
+
+| Contender | P50 | P99 | Warm Allocs | Safety Features |
+| --- | --- | --- | --- | --- |
+| `ggrs 0.13` (no hash) | 874.0 µs | 1.220 ms | 449 | Basic input rollback |
+| **Reelback (`digest_interval = 0`)** | **876.5 µs** | **1.011 ms** *(17% lower)* | **0** | Transactional rescue + FP guard |
+| **Reelback (`digest_interval = 8`)** | **978.3 µs** *(41% faster than `ggrs + BLAKE3`)* | **1.14 ms** | **0** | Cumulative BLAKE3 prefix bisection |
+
+## Real Kernel Impairment (`tc netem`: 60 ms ± 15 ms RTT, 2% Loss, 5% Reorder)
+
+Measured on isolated Linux `ip netns` loopback pairs at 60 Hz (`reelback_loadgen` vs `renet 2.0.1`
+`renet_netcode` UDP):
+
+| Stack | P50 Latency | P99 Latency | Delivery | Software Retransmits |
+| --- | --- | --- | --- | --- |
+| `renet 2.0.1` (`renet_netcode` UDP) | 160.5 ms | 320.8 ms | 100% | N/A |
+| **Reelback QUIC (`wtransport` 3-lane)** | **102 ms** | **177.5 ms** *(1.81× lower)* | **100%** | **0** (Zero Double-ARQ) |
+
+## Cross-Architecture Verification
+
+Every release gate verifies bit-exact determinism and 0-alloc hot paths across:
+- **Windows x86_64 MSVC** (`84/84` `nextest` + `alloc_budget` + 6 `wasm32-unknown-unknown` targets)
+- **Linux x86_64** (WSL2 + real kernel `ip netns` / `tc netem`)
+- **macOS Apple Silicon ARM64** (`determinism_golden` cross-ISA BLAKE3 parity + `alloc_budget`)

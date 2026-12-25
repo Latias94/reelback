@@ -1,0 +1,50 @@
+---
+const { mini = false } = Astro.props;
+---
+<netcode-lab class:list={['lab', { mini }]}>
+  <div class="lab-head">
+    <span class="signal">WASM</span>
+    <select data-scene aria-label="Netcode scenario">
+      <option value="0">Mode B: Weak-WiFi Interpolation &amp; Heal</option>
+      <option value="1">Mode A: Bit-Exact Rollback Arena</option>
+      <option value="2">Tight-MTU Priority Anti-Starvation</option>
+    </select>
+    <span class="rate">60 Hz Sans-IO</span>
+  </div>
+  <div class="viewport">
+    <canvas aria-label="Live Reelback WASM multiplayer synchronization lab"></canvas>
+    <span class="hint">Drag inside arena to steer hero · Dashed = Authoritative Server · Solid = Client View</span>
+    <span class="loading" role="status">Loading reelback_demo.wasm…</span>
+  </div>
+  <div class="telemetry">
+    <span>Tick <b data-tick>0</b></span>
+    <span>RTT <b data-rtt>—</b></span>
+    <span>Wire <b data-bits>—</b></span>
+    <span><span data-metric-label>Heals</span> <b data-metric>0</b></span>
+    <span>BLAKE3 <b data-digest>—</b></span>
+  </div>
+  <div class="controls">
+    <button data-play>Pause</button>
+    <button data-step>Step</button>
+    <button data-reset>Reset</button>
+    <button data-action>Teleport Cut</button>
+    <button data-evict>Evict Baseline</button>
+  </div>
+  <div class="controls net">
+    <label>
+      Profile
+      <select data-preset aria-label="Network impairment profile">
+        <option value="lan">Clean LAN (10 ms, 0%)</option>
+        <option value="wifi">Home Wi-Fi (60 ms, 1%)</option>
+        <option value="chaos" selected>Bad Wi-Fi (120 ms, 5% burst)</option>
+        <option value="cell">Extreme Cell (240 ms, 12% burst)</option>
+      </select>
+    </label>
+    <label>RTT <input data-rtt-slider type="range" min="10" max="300" step="10" value="120" /><b data-rtt-val>120 ms</b></label>
+    <label>Loss <input data-loss-slider type="range" min="0" max="25" step="1" value="5" /><b data-loss-val>5%</b></label>
+    <label>MTU <input data-mtu-slider type="range" min="180" max="1200" step="20" value="340" /><b data-mtu-val>340 B</b></label>
+  </div>
+</netcode-lab>
+<script>
+  import './playground.js';
+</script>

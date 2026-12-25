@@ -1,0 +1,38 @@
+---
+title: Troubleshooting
+description: Fast diagnosis of common schema mismatches, baseline healing loops, MTU stalls, and desyncs.
+---
+
+## Client Immediately Disconnects with `AuthRejected(0x5343)`
+
+`0x5343` (`SCHEMA_MISMATCH_DISCONNECT_CODE`) means the client's 256-bit BLAKE3 `SchemaTable`
+fingerprint disagreed with the server during `ClientRoom::signal_in_game()`.
+
+- Verify identical field names, `FieldKind` bounds, `ViewMask`, `residual_bits`, and schema
+  versions across Native and Wasm32 builds (`SchemaTable::fingerprint()` is registration-order
+  independent).
+
+## Remote Entities Never Receive State After Connecting
+
+1. Confirm the client called `client.signal_in_game()` after receiving `ClientRoomEvent::Connected`
+   (peers in `PeerStage::Loading` intentionally receive zero spawns or snapshots).
+2. Confirm `ServerRoom::broadcast_tick` includes the entity in `visible` AND in `candidates` with a
+   non-zero intersection between `cand.view` and the peer's authorized `ViewMask`.
+3. Check `NetDbgBitProfiler::budget_drops()` and `PackedBatchSummary::oversized_count`: if a single
+   component exceeds `max_unreliable_payload - (14 + 47)`, trim fields with `ViewMask` or raise MTU.
+
+## Frequent `BaselineMissingSent` Events
+
+- Under extreme burst loss (> 32 consecutive revisions unacknowledged), the client's 32-slot
+  `ClientBaselineRing` may evict an older `base_rev`. `ClientRoom` prioritizes `BaselineMissing`
+  ahead of `StateAck` and automatically recovers on the next server `Full` tick.
+- Verify your transport routes `WIRE_TAG_FAST_ACK` strictly on `Lane::UnreliableFast`; any ACK sent
+  on `Lane::ReliableOrdered` is rejected fail-closed by `ServerRoom`.
+
+## Pinpointing Mode A Desyncs Across Architectures
+
+1. Enable `RollbackConfig::digest_interval = 1` (or `8`) and pass `RemoteDigestSample` into
+   `RollbackSession::verify_remote_digest`.
+2. Read `DesyncReport::first_divergent_tick` from `SettledPrefixLog` bisection.
+3. With Tier-3 `DeterminismDiagnostics` (`reelback-baryx`), compare per-stage digests via
+   `first_divergent_stage` to isolate which physics pipeline stage diverged first.

@@ -1,0 +1,1421 @@
+//! Live browser WASM netcode lab powered by real `reelback-wire`, `reelback-core`,
+//! and `reelback-simnet` with zero JS/WASI imports.
+
+use std::cell::RefCell;
+
+use reelback_core::{
+    BeforeFrame, ClientRoom, ClientRoomConfig, ClientRoomEvent, CompletedTick, DecodedRecordAction,
+    DesyncPolicy, EntityKey, InterpConfig, InterpTransformSample, MtuStateDatagramPacker,
+    NetDbgBitProfiler, NetworkEntityId, OutboundMessage, PeerId, PeerReplicationState, PollBudget,
+    PriorityAccumulator, PriorityCandidate, RecordApplyOutcome, RepeatLastInputPredictor,
+    RollbackBackend, RollbackConfig, RollbackSession, ServerRoom, ServerRoomConfig, SessionId,
+    SessionMode, ShadowTable, SmoothingAction, StateBatchDecodeScratch, StateBatchSink, Timestamp,
+    TransportDriver, TransportEvent, compute_base_relevance, decode_state_batch_datagram,
+};
+use reelback_simnet::{LinkProfile, SimDriver, SimNetwork};
+use reelback_wire::{
+    BudgetTracker, ComponentId, ComponentSchema, DecodeBudget, DyadicAxisConfig, FieldDesc,
+    FieldKind, SchemaTable, StateEncoding, ViewMask, q_abs_from_f64, q_abs_to_f64,
+};
+
+const TICK_US: u64 = 16_667;
+const DT: f32 = 1.0 / 60.0;
+
+const POS_AXIS: DyadicAxisConfig = DyadicAxisConfig {
+    frac_bits: 10,
+    cell_bits: 18,
+    cell_min: -512,
+    cell_max: 511,
+};
+
+static ACTOR_FIELDS: [FieldDesc; 4] = [
+    FieldDesc::new("px", FieldKind::DyadicI64(POS_AXIS))
+        .with_view(ViewMask::PUBLIC)
+        .with_residual_bits(12),
+    FieldDesc::new("py", FieldKind::DyadicI64(POS_AXIS))
+        .with_view(ViewMask::PUBLIC)
+        .with_residual_bits(12),
+    FieldDesc::new("tp", FieldKind::BoundedU32 { min: 0, max: 1023 })
+        .with_view(ViewMask::PUBLIC),
+    FieldDesc::new("vel_flag", FieldKind::BoundedU32 { min: 0, max: 255 })
+        .with_view(ViewMask::OWNER),
+];
+
+fn build_actor_schemas() -> (SchemaTable, ComponentId) {
+    let schema = ComponentSchema::new("LabActor", 1, &ACTOR_FIELDS).unwrap();
+    let id = schema.id();
+    let mut table = SchemaTable::new();
+    table.register(schema).unwrap();
+    (table, id)
+}
+
+fn pack_actor(x: f64, y: f64, tp: u32, flag: u32) -> [u32; 6] {
+    let qx = q_abs_from_f64(x, POS_AXIS.frac_bits).unwrap_or(0) as u64;
+    let qy = q_abs_from_f64(y, POS_AXIS.frac_bits).unwrap_or(0) as u64;
+    [
+        qx as u32,
+        (qx >> 32) as u32,
+        qy as u32,
+        (qy >> 32) as u32,
+        tp.min(1023),
+        flag.min(255),
+    ]
+}
+
+fn unpack_actor(words: &[u32]) -> (f64, f64, u32) {
+    if words.len() < 5 {
+        return (0.0, 0.0, 0);
+    }
+    let qx = (u64::from(words[0]) | (u64::from(words[1]) << 32)) as i64;
+    let qy = (u64::from(words[2]) | (u64::from(words[3]) << 32)) as i64;
+    (
+        q_abs_to_f64(qx, POS_AXIS.frac_bits),
+        q_abs_to_f64(qy, POS_AXIS.frac_bits),
+        words[4],
+    )
+}
+
+fn make_link_profile(rtt_ms: u32, loss_pct: u32, mtu: usize) -> LinkProfile {
+    let one_way = u64::from(rtt_ms.max(2)) * 500;
+    let loss_ppm = (loss_pct.min(45) * 10_000).min(450_000);
+    LinkProfile {
+        one_way_latency_us: one_way,
+        jitter_us: (one_way / 5).min(25_000),
+        random_loss_ppm: loss_ppm / 2,
+        burst_enter_ppm: if loss_pct > 0 {
+            (loss_pct.min(20) * 2_500).min(80_000)
+        } else {
+            0
+        },
+        burst_exit_ppm: 350_000,
+        burst_loss_ppm: if loss_pct > 0 { 650_000 } else { 0 },
+        reorder_ppm: if rtt_ms >= 40 { 40_000 } else { 0 },
+        reorder_extra_delay_us: if rtt_ms >= 40 { 20_000 } else { 0 },
+        duplicate_ppm: if rtt_ms >= 40 { 15_000 } else { 0 },
+        bandwidth_bytes_per_sec: None,
+        max_unreliable_payload: mtu.clamp(128, 1400),
+        max_reliable_message: 128 * 1024,
+        max_send_queue_bytes: 512 * 1024,
+        reliable_fallback_mode: false,
+        ws_backpressure_bytes: 32 * 1024,
+    }
+}
+
+/// Visual packet blip flying across the top network telemetry lane.
+#[derive(Clone, Copy)]
+struct PacketBlip {
+    progress: f32,
+    speed: f32,
+    to_client: bool,
+    kind: u8, // 0 = state delta, 1 = full/heal, 2 = dropped, 3 = ack/input
+}
+
+#[derive(Clone, Copy)]
+struct ActorSim {
+    entity: EntityKey,
+    x: f32,
+    y: f32,
+    vx: f32,
+    vy: f32,
+    tp_epoch: u32,
+}
+
+struct ModeBScene {
+    comp_id: ComponentId,
+    server: ServerRoom,
+    client: ClientRoom<SimDriver>,
+    actors: Vec<ActorSim>,
+    profiler: NetDbgBitProfiler,
+    s_evs: Vec<reelback_core::ServerRoomEvent>,
+    c_evs: Vec<ClientRoomEvent>,
+    tick: u64,
+    now_us: u64,
+    steer: [f32; 2],
+    baseline_heals: u32,
+    last_heal_flash: u32,
+    last_teleport_flash: u32,
+    blips: Vec<PacketBlip>,
+    digest: [u8; 32],
+    last_client_rx_count: u32,
+    total_sent_batches: u32,
+}
+
+impl ModeBScene {
+    fn new(rtt_ms: u32, loss_pct: u32, mtu: usize) -> Self {
+        let (schemas, comp_id) = build_actor_schemas();
+        let sim = SimNetwork::new(0x5245_454C_0001);
+        let srv_drv = sim.create_endpoint();
+        let cli_drv = sim.create_endpoint();
+        let profile = make_link_profile(rtt_ms, loss_pct, mtu);
+        let _ = sim.connect_pair(&srv_drv, &cli_drv, profile, profile);
+
+        let mut server = ServerRoom::new(
+            schemas.clone(),
+            ServerRoomConfig {
+                max_datagram_bytes: mtu.clamp(128, 1400),
+                ..ServerRoomConfig::default()
+            },
+        );
+        server.add_driver(Box::new(srv_drv));
+
+        let mut client = ClientRoom::new(
+            cli_drv,
+            schemas,
+            ClientRoomConfig {
+                decode_budget: DecodeBudget::default(),
+                interp: InterpConfig {
+                    interpolation_delay_ticks: 2,
+                    smoothing_action: SmoothingAction::InterpolateAndExtrapolate {
+                        max_extrapolation_ticks: 2,
+                    },
+                    max_smoothing_distance_m: 3.5,
+                    ring_capacity: 24,
+                },
+            },
+        );
+
+        let mut actors = Vec::with_capacity(10);
+        for i in 0..10u64 {
+            let angle = (i as f32) * 0.628_318_5;
+            let r = if i == 0 { 0.0 } else { 4.2 + (i % 3) as f32 * 1.1 };
+            let speed = if i == 0 { 2.4 } else { 2.1 + (i % 4) as f32 * 0.55 };
+            actors.push(ActorSim {
+                entity: EntityKey::new(NetworkEntityId::new(i + 1).unwrap(), 0),
+                x: r * angle.cos(),
+                y: r * angle.sin(),
+                vx: -speed * angle.sin(),
+                vy: speed * angle.cos(),
+                tp_epoch: 0,
+            });
+        }
+
+        let mut s_evs = Vec::new();
+        let mut c_evs = Vec::new();
+        let mut now_us = 0u64;
+        // Bootstrap connection & InGame handshake cleanly.
+        for _ in 0..40 {
+            now_us += TICK_US;
+            let now = Timestamp::from_micros(now_us);
+            server.poll(now, PollBudget::default(), &mut s_evs);
+            client.poll(now, PollBudget::default(), &mut c_evs);
+            if client.session_id().is_some() && client.stage() != reelback_core::PeerStage::InGame {
+                let _ = client.signal_in_game();
+            }
+            if server.in_game_peer_count() > 0 {
+                break;
+            }
+        }
+
+        let mut scene = Self {
+            comp_id,
+            server,
+            client,
+            actors,
+            profiler: NetDbgBitProfiler::new(),
+            s_evs,
+            c_evs,
+            tick: 0,
+            now_us,
+            steer: [0.0, 0.0],
+            baseline_heals: 0,
+            last_heal_flash: 0,
+            last_teleport_flash: 0,
+            blips: Vec::new(),
+            digest: [0u8; 32],
+            last_client_rx_count: 0,
+            total_sent_batches: 0,
+        };
+        scene.recompute_digest();
+        scene
+    }
+
+    fn step(&mut self) {
+        self.tick += 1;
+        self.now_us += TICK_US;
+        let now = Timestamp::from_micros(self.now_us);
+        self.last_heal_flash = self.last_heal_flash.saturating_sub(1);
+        self.last_teleport_flash = self.last_teleport_flash.saturating_sub(1);
+
+        // Advance authoritative actors inside [-8.0, 8.0] x [-5.0, 5.0] arena.
+        for (idx, a) in self.actors.iter_mut().enumerate() {
+            if idx == 0 {
+                let target_vx = if self.steer[0].abs() + self.steer[1].abs() > 0.05 {
+                    self.steer[0] * 6.5
+                } else {
+                    let phase = (self.tick as f32) * 0.032;
+                    5.2 * phase.cos()
+                };
+                let target_vy = if self.steer[0].abs() + self.steer[1].abs() > 0.05 {
+                    self.steer[1] * 6.5
+                } else {
+                    let phase = (self.tick as f32) * 0.064;
+                    3.2 * phase.cos()
+                };
+                a.vx += (target_vx - a.vx) * 0.14;
+                a.vy += (target_vy - a.vy) * 0.14;
+            }
+            a.x += a.vx * DT;
+            a.y += a.vy * DT;
+            if a.x > 7.8 {
+                a.x = 7.8;
+                a.vx = -a.vx.abs();
+            } else if a.x < -7.8 {
+                a.x = -7.8;
+                a.vx = a.vx.abs();
+            }
+            if a.y > 4.6 {
+                a.y = 4.6;
+                a.vy = -a.vy.abs();
+            } else if a.y < -4.6 {
+                a.y = -4.6;
+                a.vy = a.vy.abs();
+            }
+            let words = pack_actor(f64::from(a.x), f64::from(a.y), a.tp_epoch, 1);
+            let _ = self.server.upsert_component(
+                a.entity,
+                self.comp_id,
+                CompletedTick(self.tick),
+                &words,
+                false,
+            );
+        }
+
+        self.s_evs.clear();
+        self.server.poll(now, PollBudget::default(), &mut self.s_evs);
+
+        let actors = &self.actors;
+        let comp_id = self.comp_id;
+        let sent = self
+            .server
+            .broadcast_tick(
+                CompletedTick(self.tick),
+                now,
+                |_sid, _peer, vis, cands| {
+                    for (idx, a) in actors.iter().enumerate() {
+                        vis.push((a.entity, ViewMask::PUBLIC));
+                        let dist_sq = ((idx as u64) * 18).pow(2);
+                        cands.push(PriorityCandidate {
+                            entity: a.entity,
+                            component: comp_id,
+                            view: ViewMask::PUBLIC,
+                            base_relevance: compute_base_relevance(
+                                dist_sq,
+                                100 * 100,
+                                120,
+                                500,
+                                idx == 0,
+                            ),
+                            spawn_gen: 0,
+                        });
+                    }
+                },
+                &mut self.profiler,
+            )
+            .unwrap_or(0);
+
+        if sent > 0 {
+            self.total_sent_batches = self.total_sent_batches.saturating_add(sent as u32);
+            if self.blips.len() < 48 {
+                let kind = if self.last_heal_flash > 0 { 1 } else { 0 };
+                self.blips.push(PacketBlip {
+                    progress: 0.0,
+                    speed: 0.06,
+                    to_client: true,
+                    kind,
+                });
+            }
+        }
+
+        if self.tick.is_multiple_of(12) {
+            let _ = self.client.send_clock_ping(now);
+        }
+
+        self.c_evs.clear();
+        self.client.poll(now, PollBudget::default(), &mut self.c_evs);
+        let mut updated_this_tick = 0u32;
+        for ev in &self.c_evs {
+            match *ev {
+                ClientRoomEvent::ComponentUpdated {
+                    entity,
+                    component,
+                    rev,
+                    tick,
+                    encoding,
+                    ..
+                } => {
+                    updated_this_tick += 1;
+                    if let Some(words) = self.client.component_words_at_rev(entity, component, rev) {
+                        let (px, py, tp) = unpack_actor(words);
+                        let (vx, vy) = self
+                            .actors
+                            .iter()
+                            .find(|a| a.entity == entity)
+                            .map_or((0.0, 0.0), |a| (a.vx, a.vy));
+                        self.client.interpolation_mut().push_sample(
+                            entity,
+                            InterpTransformSample {
+                                tick,
+                                position_f64: [px, py, 0.0],
+                                linear_velocity: [vx, vy, 0.0],
+                                teleport_epoch: tp,
+                                ..Default::default()
+                            },
+                        );
+                    }
+                    if encoding == StateEncoding::Full && self.blips.len() < 48 {
+                        self.blips.push(PacketBlip {
+                            progress: 0.0,
+                            speed: 0.08,
+                            to_client: false,
+                            kind: 3,
+                        });
+                    }
+                }
+                ClientRoomEvent::BaselineMissingSent { .. } => {
+                    self.baseline_heals = self.baseline_heals.saturating_add(1);
+                    self.last_heal_flash = 35;
+                    if self.blips.len() < 48 {
+                        self.blips.push(PacketBlip {
+                            progress: 0.0,
+                            speed: 0.07,
+                            to_client: false,
+                            kind: 1,
+                        });
+                    }
+                }
+                _ => {}
+            }
+        }
+        self.last_client_rx_count = updated_this_tick;
+        for b in &mut self.blips {
+            b.progress += b.speed;
+        }
+        self.blips.retain(|b| b.progress <= 1.0);
+        self.recompute_digest();
+    }
+
+    fn trigger_teleport(&mut self) {
+        if let Some(hero) = self.actors.first_mut() {
+            hero.x = -hero.x.signum() * 6.4;
+            hero.y = -hero.y.signum() * 3.4;
+            hero.tp_epoch = (hero.tp_epoch + 1) % 1024;
+            self.last_teleport_flash = 30;
+        }
+    }
+
+    fn trigger_baseline_evict(&mut self) {
+        for a in &self.actors {
+            let _ = self.client.evict_local_baseline(a.entity, self.comp_id);
+        }
+        self.last_heal_flash = 30;
+    }
+
+    fn recompute_digest(&mut self) {
+        let mut h = blake3::Hasher::new_derive_key("reelback.demo.mode_b.v1");
+        h.update(&self.tick.to_le_bytes());
+        for a in &self.actors {
+            h.update(&a.x.to_bits().to_le_bytes());
+            h.update(&a.y.to_bits().to_le_bytes());
+            h.update(&a.tp_epoch.to_le_bytes());
+        }
+        self.digest = *h.finalize().as_bytes();
+    }
+}
+
+// ============================================================================
+// Scene 1: Mode A Bit-Exact Rollback Arena (Two Real RollbackSessions + SimNet)
+// ============================================================================
+
+#[derive(Clone, PartialEq)]
+struct PuckWorld {
+    frame: BeforeFrame,
+    // 6 deterministic colliding pucks (fixed-point integer milli-units for bit-exact cross-ISA parity!)
+    x: [i32; 6],
+    y: [i32; 6],
+    vx: [i32; 6],
+    vy: [i32; 6],
+}
+
+impl PuckWorld {
+    fn new() -> Self {
+        Self {
+            frame: BeforeFrame::ZERO,
+            x: [-4500, 4500, -1800, 1800, 0, 0],
+            y: [0, 0, -2400, 2400, -1200, 1200],
+            vx: [120, -120, 80, -80, 95, -95],
+            vy: [65, -65, 110, -110, -70, 70],
+        }
+    }
+
+    fn step_deterministic(&mut self, inputs: &[u8]) {
+        let p0 = inputs.first().copied().unwrap_or(0);
+        let p1 = inputs.get(1).copied().unwrap_or(0);
+        // Apply player 0 (puck 0) & player 1 (puck 1) steering bits.
+        Self::apply_input(&mut self.vx[0], &mut self.vy[0], p0);
+        Self::apply_input(&mut self.vx[1], &mut self.vy[1], p1);
+
+        for i in 0..6 {
+            self.x[i] = self.x[i].saturating_add(self.vx[i]);
+            self.y[i] = self.y[i].saturating_add(self.vy[i]);
+            // Gentle damping
+            self.vx[i] = (self.vx[i] * 995) / 1000;
+            self.vy[i] = (self.vy[i] * 995) / 1000;
+            if self.x[i] > 7400 {
+                self.x[i] = 7400;
+                self.vx[i] = -self.vx[i].abs();
+            } else if self.x[i] < -7400 {
+                self.x[i] = -7400;
+                self.vx[i] = self.vx[i].abs();
+            }
+            if self.y[i] > 4200 {
+                self.y[i] = 4200;
+                self.vy[i] = -self.vy[i].abs();
+            } else if self.y[i] < -4200 {
+                self.y[i] = -4200;
+                self.vy[i] = self.vy[i].abs();
+            }
+        }
+        // Pairwise elastic integer separation (radius = 650 milli-units -> min_dist = 1300).
+        for i in 0..6 {
+            for j in (i + 1)..6 {
+                let dx = i64::from(self.x[j] - self.x[i]);
+                let dy = i64::from(self.y[j] - self.y[i]);
+                let d2 = dx * dx + dy * dy;
+                if d2 > 0 && d2 < 1300 * 1300 {
+                    let nx = (dx * 120) / 1300;
+                    let ny = (dy * 120) / 1300;
+                    self.vx[i] = self.vx[i].saturating_sub(nx as i32);
+                    self.vy[i] = self.vy[i].saturating_sub(ny as i32);
+                    self.vx[j] = self.vx[j].saturating_add(nx as i32);
+                    self.vy[j] = self.vy[j].saturating_add(ny as i32);
+                    self.x[i] = self.x[i].saturating_sub((nx * 2) as i32);
+                    self.y[i] = self.y[i].saturating_sub((ny * 2) as i32);
+                    self.x[j] = self.x[j].saturating_add((nx * 2) as i32);
+                    self.y[j] = self.y[j].saturating_add((ny * 2) as i32);
+                }
+            }
+        }
+    }
+
+    fn apply_input(vx: &mut i32, vy: &mut i32, bits: u8) {
+        if (bits & 1) != 0 {
+            *vx = vx.saturating_sub(26);
+        }
+        if (bits & 2) != 0 {
+            *vx = vx.saturating_add(26);
+        }
+        if (bits & 4) != 0 {
+            *vy = vy.saturating_sub(26);
+        }
+        if (bits & 8) != 0 {
+            *vy = vy.saturating_add(26);
+        }
+        if (bits & 16) != 0 {
+            // Sudden dash impulse!
+            *vx = (*vx * 3) / 2 + 180;
+            *vy = (*vy * 3) / 2 - 140;
+        }
+        *vx = (*vx).clamp(-420, 420);
+        *vy = (*vy).clamp(-420, 420);
+    }
+
+    fn state_digest(&self) -> [u8; 32] {
+        let mut h = blake3::Hasher::new_derive_key("reelback.demo.mode_a.v1");
+        for i in 0..6 {
+            h.update(&self.x[i].to_le_bytes());
+            h.update(&self.y[i].to_le_bytes());
+            h.update(&self.vx[i].to_le_bytes());
+            h.update(&self.vy[i].to_le_bytes());
+        }
+        *h.finalize().as_bytes()
+    }
+}
+
+struct PuckHost {
+    world: PuckWorld,
+}
+
+impl RollbackBackend for PuckHost {
+    type Snapshot = PuckWorld;
+    type Input = u8;
+    type Error = ();
+
+    fn tick(&self) -> Result<BeforeFrame, Self::Error> {
+        Ok(self.world.frame)
+    }
+
+    fn capture(&mut self, slot: &mut Option<Self::Snapshot>) -> Result<(), Self::Error> {
+        *slot = Some(self.world.clone());
+        Ok(())
+    }
+
+    fn restore(&mut self, snapshot: &Self::Snapshot) -> Result<(), Self::Error> {
+        self.world = snapshot.clone();
+        Ok(())
+    }
+
+    fn step(&mut self, frame: BeforeFrame, inputs: &[Self::Input]) -> Result<(), Self::Error> {
+        self.world.step_deterministic(inputs);
+        self.world.frame = BeforeFrame(frame.get().saturating_add(1));
+        Ok(())
+    }
+
+    fn state_digest(&self) -> Result<[u8; 32], Self::Error> {
+        Ok(self.world.state_digest())
+    }
+}
+
+struct ModeAScene {
+    host0: PuckHost,
+    host1: PuckHost,
+    sess0: RollbackSession<PuckWorld, u8>,
+    sess1: RollbackSession<PuckWorld, u8>,
+    drv0: SimDriver,
+    drv1: SimDriver,
+    sid0: SessionId,
+    sid1: SessionId,
+    evs0: Vec<TransportEvent>,
+    evs1: Vec<TransportEvent>,
+    tick: u64,
+    now_us: u64,
+    burst_p1: bool,
+    rewind_flash: u32,
+    p0_last_replay_steps: u64,
+    digest_match: bool,
+    confirmed_digest: [u8; 32],
+    blips: Vec<PacketBlip>,
+}
+
+impl ModeAScene {
+    fn new(rtt_ms: u32, loss_pct: u32) -> Self {
+        let cfg0 = RollbackConfig {
+            mode: SessionMode::DeterministicRollback,
+            player_count: 2,
+            local_player: 0,
+            max_prediction: 18,
+            max_input_delay: 4,
+            initial_input_delay: 1,
+            snapshot_capacity: 24,
+            input_capacity: 48,
+            settled_log_capacity: 128,
+            digest_interval: 1,
+            match_seed: 0xA11C_E001,
+            desync_policy: DesyncPolicy::DetectAndReport,
+        };
+        let cfg1 = RollbackConfig {
+            local_player: 1,
+            ..cfg0
+        };
+        let sim = SimNetwork::new(0x5245_454C_0002);
+        let mut drv0 = sim.create_endpoint();
+        let mut drv1 = sim.create_endpoint();
+        let profile = make_link_profile(rtt_ms.min(180), loss_pct.min(15), 1150);
+        let (sid0, sid1) = sim.connect_pair(&drv0, &drv1, profile, profile);
+
+        let mut evs0 = Vec::new();
+        let mut evs1 = Vec::new();
+        let _ = drv0.poll(Timestamp::ZERO, &mut evs0, PollBudget::default());
+        let _ = drv1.poll(Timestamp::ZERO, &mut evs1, PollBudget::default());
+
+        let mut host0 = PuckHost {
+            world: PuckWorld::new(),
+        };
+        let mut host1 = PuckHost {
+            world: PuckWorld::new(),
+        };
+        let mut sess0 = RollbackSession::new(cfg0, 0).unwrap();
+        let mut sess1 = RollbackSession::new(cfg1, 0).unwrap();
+        let _ = sess0.initialize_from_host(&mut host0);
+        let _ = sess1.initialize_from_host(&mut host1);
+        let confirmed_digest = host0.world.state_digest();
+
+        Self {
+            host0,
+            host1,
+            sess0,
+            sess1,
+            drv0,
+            drv1,
+            sid0,
+            sid1,
+            evs0,
+            evs1,
+            tick: 0,
+            now_us: 0,
+            burst_p1: false,
+            rewind_flash: 0,
+            p0_last_replay_steps: 0,
+            digest_match: true,
+            confirmed_digest,
+            blips: Vec::new(),
+        }
+    }
+
+    fn synth_input(player: usize, tick: u64, burst: bool) -> u8 {
+        let mut bits = 0u8;
+        let phase = (tick / 18 + (player as u64) * 3) % 4;
+        bits |= match phase {
+            0 => 2 | 4,
+            1 => 2 | 8,
+            2 => 1 | 8,
+            _ => 1 | 4,
+        };
+        if burst || (tick % 47 == (player as u64) * 19) {
+            bits |= 16;
+        }
+        bits
+    }
+
+    fn encode_input_bundle(hist: &std::collections::BTreeMap<BeforeFrame, u8>) -> Vec<u8> {
+        let items: Vec<(u64, u8)> = hist
+            .iter()
+            .rev()
+            .take(12)
+            .map(|(f, &v)| (f.get(), v))
+            .collect();
+        let mut buf = Vec::with_capacity(1 + items.len() * 9);
+        buf.push(items.len() as u8);
+        for (frame, val) in items {
+            buf.extend_from_slice(&frame.to_le_bytes());
+            buf.push(val);
+        }
+        buf
+    }
+
+    fn ingest_bundles(
+        evs: &[TransportEvent],
+        remote_player: usize,
+        sess: &mut RollbackSession<PuckWorld, u8>,
+    ) {
+        for ev in evs {
+            if let TransportEvent::Message(m) = ev
+                && let Some(&count) = m.payload.first()
+            {
+                let mut cur = 1usize;
+                for _ in 0..usize::from(count) {
+                    if cur + 9 > m.payload.len() {
+                        break;
+                    }
+                    let frame = u64::from_le_bytes(m.payload[cur..cur + 8].try_into().unwrap());
+                    let val = m.payload[cur + 8];
+                    cur += 9;
+                    let _ = sess.receive_remote_input(remote_player, BeforeFrame(frame), val);
+                }
+            }
+        }
+    }
+
+    fn step(&mut self) {
+        self.tick += 1;
+        self.now_us += TICK_US;
+        let now = Timestamp::from_micros(self.now_us);
+        self.rewind_flash = self.rewind_flash.saturating_sub(1);
+
+        let inp0 = Self::synth_input(0, self.tick, false);
+        let inp1 = Self::synth_input(1, self.tick, self.burst_p1);
+        self.burst_p1 = false;
+
+        let _ = self.sess0.submit_local_input(inp0);
+        let _ = self.sess1.submit_local_input(inp1);
+
+        let b0 = Self::encode_input_bundle(self.sess0.local_sent_history());
+        let b1 = Self::encode_input_bundle(self.sess1.local_sent_history());
+        let _ = self
+            .drv0
+            .try_send(self.sid0, OutboundMessage::fast_input(b0, None));
+        let _ = self
+            .drv1
+            .try_send(self.sid1, OutboundMessage::fast_input(b1, None));
+        self.drv0.flush(now);
+        self.drv1.flush(now);
+
+        if self.blips.len() < 40 {
+            self.blips.push(PacketBlip {
+                progress: 0.0,
+                speed: 0.07,
+                to_client: true,
+                kind: 3,
+            });
+        }
+
+        self.evs0.clear();
+        self.evs1.clear();
+        let _ = self.drv0.poll(now, &mut self.evs0, PollBudget::default());
+        let _ = self.drv1.poll(now, &mut self.evs1, PollBudget::default());
+
+        Self::ingest_bundles(&self.evs0, 1, &mut self.sess0);
+        Self::ingest_bundles(&self.evs1, 0, &mut self.sess1);
+
+        let mut sink0 = NetDbgBitProfiler::new();
+        let mut sink1 = NetDbgBitProfiler::new();
+        let predictor = RepeatLastInputPredictor;
+        let _ = self
+            .sess0
+            .execute_advance(&mut self.host0, &predictor, &mut sink0);
+        let _ = self
+            .sess1
+            .execute_advance(&mut self.host1, &predictor, &mut sink1);
+
+        if self.sess0.total_replay_steps() > self.p0_last_replay_steps {
+            self.p0_last_replay_steps = self.sess0.total_replay_steps();
+            self.rewind_flash = 20;
+        }
+
+        // Compare settled BLAKE3 digest at the highest tick confirmed on BOTH peers!
+        if let (Some(c0), Some(c1)) = (
+            self.sess0.frontier().committed,
+            self.sess1.frontier().committed,
+        ) {
+            let shared = c0.min(c1);
+            if let (Some(e0), Some(e1)) = (
+                self.sess0.settled_log().get(shared),
+                self.sess1.settled_log().get(shared),
+            ) {
+                self.digest_match = e0.cumulative_prefix == e1.cumulative_prefix;
+                self.confirmed_digest = e0.cumulative_prefix;
+            }
+        }
+
+        for b in &mut self.blips {
+            b.progress += b.speed;
+        }
+        self.blips.retain(|b| b.progress <= 1.0);
+    }
+}
+
+// ============================================================================
+// Scene 2: Tight-MTU Priority Anti-Starvation & Residual Bit-Budget Lab
+// ============================================================================
+
+struct PriorityLabSink {
+    baselines: std::collections::BTreeMap<(EntityKey, ComponentId, u64), Vec<u32>>,
+    sent_this_tick: Vec<EntityKey>,
+}
+
+impl StateBatchSink for PriorityLabSink {
+    fn load_baseline(
+        &mut self,
+        entity: EntityKey,
+        component: ComponentId,
+        base_rev: u64,
+        out_words: &mut Vec<u32>,
+    ) -> bool {
+        if let Some(words) = self.baselines.get(&(entity, component, base_rev)) {
+            out_words.clear();
+            out_words.extend_from_slice(words);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn on_record(
+        &mut self,
+        _batch_id: u32,
+        entity: EntityKey,
+        _spawn_gen: u64,
+        component: ComponentId,
+        record_rev: u64,
+        _view: ViewMask,
+        _tick: CompletedTick,
+        action: DecodedRecordAction,
+        decoded_words: &[u32],
+    ) -> RecordApplyOutcome {
+        if let DecodedRecordAction::Applied(_) = action {
+            self.baselines
+                .insert((entity, component, record_rev), decoded_words.to_vec());
+            self.sent_this_tick.push(entity);
+            RecordApplyOutcome::Applied
+        } else {
+            RecordApplyOutcome::Rejected
+        }
+    }
+}
+
+struct MtuPriorityScene {
+    schemas: SchemaTable,
+    comp_id: ComponentId,
+    shadow: ShadowTable,
+    peer: PeerReplicationState,
+    priority: PriorityAccumulator,
+    packer: MtuStateDatagramPacker,
+    decode_scratch: StateBatchDecodeScratch,
+    sink: PriorityLabSink,
+    profiler: NetDbgBitProfiler,
+    actors: Vec<ActorSim>,
+    mtu_bytes: usize,
+    tick: u64,
+    sent_flags: [bool; 24],
+    send_counts: [u32; 24],
+    datagram_buf: Vec<u8>,
+    digest: [u8; 32],
+}
+
+impl MtuPriorityScene {
+    fn new(mtu_bytes: usize) -> Self {
+        let (schemas, comp_id) = build_actor_schemas();
+        let mut peer = PeerReplicationState::new(PeerId(1));
+        peer.reserve_batch_ring_capacity(64);
+        let mut actors = Vec::with_capacity(24);
+        for i in 0..24u64 {
+            let ring = (i / 8) as f32;
+            let angle = ((i % 8) as f32) * 0.785_398_2 + ring * 0.4;
+            let radius = 1.8 + ring * 2.1;
+            actors.push(ActorSim {
+                entity: EntityKey::new(NetworkEntityId::new(i + 1).unwrap(), 0),
+                x: radius * angle.cos(),
+                y: radius * angle.sin() * 0.68,
+                vx: angle,
+                vy: radius,
+                tp_epoch: 0,
+            });
+        }
+        Self {
+            schemas,
+            comp_id,
+            shadow: ShadowTable::new(),
+            peer,
+            priority: PriorityAccumulator::new(),
+            packer: MtuStateDatagramPacker::new(),
+            decode_scratch: StateBatchDecodeScratch::with_capacity(6),
+            sink: PriorityLabSink {
+                baselines: std::collections::BTreeMap::new(),
+                sent_this_tick: Vec::new(),
+            },
+            profiler: NetDbgBitProfiler::new(),
+            actors,
+            mtu_bytes: mtu_bytes.clamp(140, 1200),
+            tick: 0,
+            sent_flags: [false; 24],
+            send_counts: [0; 24],
+            datagram_buf: vec![0u8; 1400],
+            digest: [0u8; 32],
+        }
+    }
+
+    fn step(&mut self) {
+        self.tick += 1;
+        let mut cands = Vec::with_capacity(24);
+        for (idx, a) in self.actors.iter_mut().enumerate() {
+            let omega = 0.025 + ((idx % 3) as f32) * 0.01;
+            a.vx += omega;
+            a.x = a.vy * a.vx.cos();
+            a.y = a.vy * a.vx.sin() * 0.68;
+            let words = pack_actor(f64::from(a.x), f64::from(a.y), a.tp_epoch, 0);
+            let _ = self.shadow.upsert(
+                &self.schemas,
+                a.entity,
+                self.comp_id,
+                CompletedTick(self.tick),
+                &words,
+                false,
+            );
+            let dist_sq = ((a.x * 10.0) as i64).unsigned_abs().pow(2)
+                + ((a.y * 10.0) as i64).unsigned_abs().pow(2);
+            cands.push(PriorityCandidate {
+                entity: a.entity,
+                component: self.comp_id,
+                view: ViewMask::PUBLIC,
+                base_relevance: compute_base_relevance(dist_sq, 50 * 50, 80, 500, idx == 0),
+                spawn_gen: 1,
+            });
+        }
+
+        self.sent_flags = [false; 24];
+        let summary = self
+            .packer
+            .pack_for_peer(
+                &self.shadow,
+                &self.schemas,
+                &mut self.peer,
+                &mut self.priority,
+                &cands,
+                CompletedTick(self.tick),
+                self.mtu_bytes,
+                &mut self.datagram_buf,
+                |comp, enc, bits| {
+                    reelback_core::TelemetrySink::on_event(
+                        &mut self.profiler,
+                        reelback_core::TelemetryEvent::ComponentEncoded {
+                            component: comp,
+                            encoding: enc as u8,
+                            bits,
+                        },
+                    );
+                },
+            )
+            .unwrap();
+
+        if summary.record_count > 0 {
+            self.sink.sent_this_tick.clear();
+            let mut budget = BudgetTracker::new(DecodeBudget::default());
+            if let Ok((hdr, mask)) = decode_state_batch_datagram(
+                &self.schemas,
+                &self.datagram_buf[..summary.bytes_written],
+                &mut budget,
+                &mut self.decode_scratch,
+                &mut self.sink,
+            ) {
+                let _ = self.peer.on_state_ack(hdr.batch_id, mask);
+                for &ent in &self.sink.sent_this_tick {
+                    let i = (ent.network_id.get() as usize).saturating_sub(1);
+                    if i < 24 {
+                        self.sent_flags[i] = true;
+                        self.send_counts[i] = self.send_counts[i].saturating_add(1);
+                    }
+                }
+            }
+        }
+
+        let mut h = blake3::Hasher::new_derive_key("reelback.demo.mtu.v1");
+        h.update(&self.tick.to_le_bytes());
+        for c in &self.send_counts {
+            h.update(&c.to_le_bytes());
+        }
+        self.digest = *h.finalize().as_bytes();
+    }
+}
+
+// ============================================================================
+// Unified Demo Container + Flat 2D Draw Buffers
+// ============================================================================
+
+enum ActiveScene {
+    ModeB(Box<ModeBScene>),
+    ModeA(Box<ModeAScene>),
+    MtuPriority(Box<MtuPriorityScene>),
+}
+
+struct DemoState {
+    scene_id: u32,
+    rtt_ms: u32,
+    loss_pct: u32,
+    mtu_bytes: usize,
+    scene: ActiveScene,
+    /// Flat line buffer: `[x0, y0, x1, y1, rgba_bits]` (stride 5)
+    lines: Vec<f32>,
+    /// Flat circle buffer: `[x, y, radius, fill_rgba_bits, stroke_rgba_bits, flags]` (stride 6)
+    circles: Vec<f32>,
+}
+
+impl DemoState {
+    fn new() -> Self {
+        let mut s = Self {
+            scene_id: 0,
+            rtt_ms: 120,
+            loss_pct: 5,
+            mtu_bytes: 340,
+            scene: ActiveScene::ModeB(Box::new(ModeBScene::new(120, 5, 340))),
+            lines: Vec::with_capacity(512),
+            circles: Vec::with_capacity(512),
+        };
+        s.rebuild_scene(0);
+        s
+    }
+
+    fn rebuild_scene(&mut self, id: u32) -> bool {
+        if id > 2 {
+            return false;
+        }
+        self.scene_id = id;
+        self.scene = match id {
+            0 => ActiveScene::ModeB(Box::new(ModeBScene::new(
+                self.rtt_ms,
+                self.loss_pct,
+                self.mtu_bytes,
+            ))),
+            1 => ActiveScene::ModeA(Box::new(ModeAScene::new(self.rtt_ms, self.loss_pct))),
+            _ => ActiveScene::MtuPriority(Box::new(MtuPriorityScene::new(self.mtu_bytes))),
+        };
+        true
+    }
+
+    fn push_line(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, rgba: u32) {
+        self.lines.push(x0);
+        self.lines.push(y0);
+        self.lines.push(x1);
+        self.lines.push(y1);
+        self.lines.push(f32::from_bits(rgba));
+    }
+
+    fn push_circle(&mut self, x: f32, y: f32, r: f32, fill: u32, stroke: u32, flags: u32) {
+        self.circles.push(x);
+        self.circles.push(y);
+        self.circles.push(r);
+        self.circles.push(f32::from_bits(fill));
+        self.circles.push(f32::from_bits(stroke));
+        self.circles.push(f32::from_bits(flags));
+    }
+
+    fn render(&mut self) {
+        self.lines.clear();
+        self.circles.clear();
+
+        // Subtle arena boundary frame in [-8.2, 8.2] x [-4.8, 4.8].
+        let frame_c = 0x243b_4aff;
+        self.push_line(-8.2, -4.8, 8.2, -4.8, frame_c);
+        self.push_line(8.2, -4.8, 8.2, 4.8, frame_c);
+        self.push_line(8.2, 4.8, -8.2, 4.8, frame_c);
+        self.push_line(-8.2, 4.8, -8.2, -4.8, frame_c);
+
+        match &self.scene {
+            ActiveScene::ModeB(s) => {
+                // Wire bridge indicator at y = +5.45 from Server (-6.5) to Client (+6.5).
+                let bridge_c = 0x2a4d_5eff;
+                let mut lines_tmp: Vec<(f32, f32, f32, f32, u32)> = Vec::new();
+                let mut circles_tmp: Vec<(f32, f32, f32, u32, u32, u32)> = Vec::new();
+                lines_tmp.push((-6.5, 5.45, 6.5, 5.45, bridge_c));
+                circles_tmp.push((-6.5, 5.45, 0.24, 0x2dd4_bfff, 0x99f6_e4ff, 2));
+                circles_tmp.push((6.5, 5.45, 0.24, 0xfbbf_24ff, 0xfef0_8aff, 2));
+
+                for b in &s.blips {
+                    let px = if b.to_client {
+                        -6.5 + 13.0 * b.progress
+                    } else {
+                        6.5 - 13.0 * b.progress
+                    };
+                    let color = match b.kind {
+                        1 => 0xf472_b6ff, // Full / BaselineMissing heal
+                        2 => 0xf871_71ff, // Dropped
+                        3 => 0x38bd_f8ff, // ACK
+                        _ => 0x34d3_99ff, // Residual delta
+                    };
+                    circles_tmp.push((px, 5.45, 0.14, color, color, 2));
+                }
+
+                // Render authoritative server ground truth (dashed) + client interpolated orbs!
+                let render_tick = s.client.last_server_tick().map_or(s.tick, |t| t.get());
+                for (idx, a) in s.actors.iter().enumerate() {
+                    let r = if idx == 0 { 0.44 } else { 0.30 };
+                    // Authoritative Server ghost ring (dashed white/cyan).
+                    circles_tmp.push((a.x, a.y, r, 0x0000_0000, 0x94a3_b8aa, 1));
+
+                    // Client interpolated presentation position!
+                    if let Some(out) =
+                        s.client
+                            .interpolation()
+                            .sample_at(a.entity, render_tick, 0.5, DT)
+                    {
+                        let cx = out.position_f64[0] as f32;
+                        let cy = out.position_f64[1] as f32;
+                        let err_c = if out.snapped {
+                            0xf472_b6dd
+                        } else if idx == 0 {
+                            0x2dd4_bf88
+                        } else {
+                            0xfbbf_2466
+                        };
+                        lines_tmp.push((a.x, a.y, cx, cy, err_c));
+                        let (fill, stroke) = if idx == 0 {
+                            if s.last_teleport_flash > 0 {
+                                (0xf472_b6ff, 0xfdf2_f8ff)
+                            } else {
+                                (0x14b8_a6ff, 0x99f6_e4ff)
+                            }
+                        } else if s.last_heal_flash > 0 {
+                            (0x38bd_f8ff, 0xe0f2_feff)
+                        } else {
+                            (0xf59e_0bff, 0xfde6_8aff)
+                        };
+                        circles_tmp.push((cx, cy, r * 0.86, fill, stroke, 2));
+                    }
+                }
+                for (x0, y0, x1, y1, c) in lines_tmp {
+                    self.push_line(x0, y0, x1, y1, c);
+                }
+                for (x, y, r, f, st, fl) in circles_tmp {
+                    self.push_circle(x, y, r, f, st, fl);
+                }
+            }
+            ActiveScene::ModeA(s) => {
+                let mut lines_tmp = Vec::new();
+                let mut circles_tmp = Vec::new();
+                // Network bridge
+                lines_tmp.push((-6.5, 5.45, 6.5, 5.45, 0x2a4d_5eff));
+                circles_tmp.push((-6.5, 5.45, 0.24, 0x2dd4_bfff, 0x99f6_e4ff, 2));
+                circles_tmp.push((6.5, 5.45, 0.24, 0xfbbf_24ff, 0xfef0_8aff, 2));
+                for b in &s.blips {
+                    let px = -6.5 + 13.0 * b.progress;
+                    circles_tmp.push((px, 5.45, 0.12, 0x38bd_f8ff, 0x38bd_f8ff, 2));
+                }
+                // Draw Peer 0 world (emerald solid) vs Peer 1 world (amber dashed) + rewind vectors!
+                for i in 0..6 {
+                    let x0 = (s.host0.world.x[i] as f32) / 1000.0;
+                    let y0 = (s.host0.world.y[i] as f32) / 1000.0;
+                    let x1 = (s.host1.world.x[i] as f32) / 1000.0;
+                    let y1 = (s.host1.world.y[i] as f32) / 1000.0;
+                    let r = 0.62;
+                    lines_tmp.push((x0, y0, x1, y1, 0xf472_b6aa));
+                    circles_tmp.push((x1, y1, r, 0x0000_0000, 0xfbbf_24cc, 1));
+                    let fill = if s.rewind_flash > 0 && i <= 1 {
+                        0xf472_b6ff
+                    } else if i == 0 {
+                        0x14b8_a6ff
+                    } else if i == 1 {
+                        0x38bd_f8ff
+                    } else {
+                        0x4755_69ff
+                    };
+                    let stroke = if i <= 1 { 0x99f6_e4ff } else { 0x94a3_b8ff };
+                    circles_tmp.push((x0, y0, r * 0.88, fill, stroke, 2));
+                }
+                for (x0, y0, x1, y1, c) in lines_tmp {
+                    self.push_line(x0, y0, x1, y1, c);
+                }
+                for (x, y, r, f, st, fl) in circles_tmp {
+                    self.push_circle(x, y, r, f, st, fl);
+                }
+            }
+            ActiveScene::MtuPriority(s) => {
+                let mut lines_tmp = Vec::new();
+                let mut circles_tmp = Vec::new();
+                // Observer center beacon at (0, 0)
+                circles_tmp.push((0.0, 0.0, 0.35, 0x14b8_a6ff, 0x99f6_e4ff, 2));
+                circles_tmp.push((0.0, 0.0, 2.8, 0x0000_0000, 0x1e3a_4a99, 1));
+                circles_tmp.push((0.0, 0.0, 5.4, 0x0000_0000, 0x1e3a_4a66, 1));
+
+                for (idx, a) in s.actors.iter().enumerate() {
+                    let sent_now = s.sent_flags.get(idx).copied().unwrap_or(false);
+                    let (_, waited) = s
+                        .priority
+                        .inspect(a.entity, s.comp_id)
+                        .unwrap_or((0, 0));
+                    if sent_now {
+                        lines_tmp.push((0.0, 0.0, a.x, a.y, 0x2dd4_bf88));
+                    }
+                    // Priority starvation halo grows smoothly with unsent ticks until transmitted!
+                    let halo_r = 0.32 + (waited.min(12) as f32) * 0.05;
+                    let halo_c = if sent_now {
+                        0x5eead4ff
+                    } else if waited >= 6 {
+                        0xf871_71cc
+                    } else {
+                        0xfbbf_2499
+                    };
+                    circles_tmp.push((a.x, a.y, halo_r, 0x0000_0000, halo_c, 1));
+                    let fill = if sent_now {
+                        0x2dd4_bfff
+                    } else if waited >= 6 {
+                        0xf59e_0bff
+                    } else {
+                        0x3341_55ff
+                    };
+                    circles_tmp.push((a.x, a.y, 0.28, fill, 0xcbd5_e1ff, 2));
+                }
+                for (x0, y0, x1, y1, c) in lines_tmp {
+                    self.push_line(x0, y0, x1, y1, c);
+                }
+                for (x, y, r, f, st, fl) in circles_tmp {
+                    self.push_circle(x, y, r, f, st, fl);
+                }
+            }
+        }
+    }
+
+    fn current_digest(&self) -> [u8; 32] {
+        match &self.scene {
+            ActiveScene::ModeB(s) => s.digest,
+            ActiveScene::ModeA(s) => s.confirmed_digest,
+            ActiveScene::MtuPriority(s) => s.digest,
+        }
+    }
+}
+
+thread_local! {
+    static DEMO: RefCell<DemoState> = RefCell::new(DemoState::new());
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn init_scene(id: u32) -> u32 {
+    DEMO.with(|d| u32::from(d.borrow_mut().rebuild_scene(id)))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn reset_scene() -> u32 {
+    DEMO.with(|d| {
+        let mut state = d.borrow_mut();
+        let id = state.scene_id;
+        u32::from(state.rebuild_scene(id))
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn set_network_params(rtt_ms: u32, loss_pct: u32, mtu_bytes: u32) -> u32 {
+    DEMO.with(|d| {
+        let mut state = d.borrow_mut();
+        state.rtt_ms = rtt_ms.clamp(2, 400);
+        state.loss_pct = loss_pct.min(40);
+        state.mtu_bytes = (mtu_bytes as usize).clamp(160, 1200);
+        let id = state.scene_id;
+        u32::from(state.rebuild_scene(id))
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn step_scene() -> u32 {
+    DEMO.with(|d| {
+        let mut state = d.borrow_mut();
+        match &mut state.scene {
+            ActiveScene::ModeB(s) => s.step(),
+            ActiveScene::ModeA(s) => s.step(),
+            ActiveScene::MtuPriority(s) => s.step(),
+        }
+        1
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn trigger_teleport() -> u32 {
+    DEMO.with(|d| {
+        let mut state = d.borrow_mut();
+        match &mut state.scene {
+            ActiveScene::ModeB(s) => {
+                s.trigger_teleport();
+                1
+            }
+            ActiveScene::ModeA(s) => {
+                s.burst_p1 = true;
+                1
+            }
+            ActiveScene::MtuPriority(_) => 0,
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn trigger_baseline_evict() -> u32 {
+    DEMO.with(|d| {
+        let mut state = d.borrow_mut();
+        match &mut state.scene {
+            ActiveScene::ModeB(s) => {
+                s.trigger_baseline_evict();
+                1
+            }
+            _ => 0,
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn set_steer(dx: f32, dy: f32) {
+    DEMO.with(|d| {
+        let mut state = d.borrow_mut();
+        if let ActiveScene::ModeB(s) = &mut state.scene {
+            s.steer = [
+                if dx.is_finite() { dx.clamp(-1.0, 1.0) } else { 0.0 },
+                if dy.is_finite() { dy.clamp(-1.0, 1.0) } else { 0.0 },
+            ];
+        }
+    });
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn render_frame() {
+    DEMO.with(|d| d.borrow_mut().render());
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn get_tick() -> u32 {
+    DEMO.with(|d| match &d.borrow().scene {
+        ActiveScene::ModeB(s) => s.tick as u32,
+        ActiveScene::ModeA(s) => s.tick as u32,
+        ActiveScene::MtuPriority(s) => s.tick as u32,
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn get_rtt_ms() -> u32 {
+    DEMO.with(|d| {
+        let state = d.borrow();
+        match &state.scene {
+            ActiveScene::ModeB(s) => {
+                (s.client.rtt().srtt_us().unwrap_or(u64::from(state.rtt_ms) * 1000) / 1000) as u32
+            }
+            ActiveScene::ModeA(_) => state.rtt_ms,
+            ActiveScene::MtuPriority(_) => 0,
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn get_bits_per_record_x100() -> u32 {
+    DEMO.with(|d| match &d.borrow().scene {
+        ActiveScene::ModeB(s) => s
+            .profiler
+            .component_stats(s.comp_id)
+            .map_or(0, |st| st.avg_bits_x100() as u32),
+        ActiveScene::ModeA(_) => 7200, // 9 bytes per input sample (frame u64 + input u8)
+        ActiveScene::MtuPriority(s) => s
+            .profiler
+            .component_stats(s.comp_id)
+            .map_or(0, |st| st.avg_bits_x100() as u32),
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn get_rollbacks() -> u32 {
+    DEMO.with(|d| match &d.borrow().scene {
+        ActiveScene::ModeB(s) => s.baseline_heals,
+        ActiveScene::ModeA(s) => s.sess0.total_replay_steps() as u32,
+        ActiveScene::MtuPriority(s) => s.send_counts.iter().copied().min().unwrap_or(0),
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn get_entity_count() -> u32 {
+    DEMO.with(|d| match &d.borrow().scene {
+        ActiveScene::ModeB(s) => s.actors.len() as u32,
+        ActiveScene::ModeA(_) => 6,
+        ActiveScene::MtuPriority(s) => s.actors.len() as u32,
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn get_digest_match() -> u32 {
+    DEMO.with(|d| match &d.borrow().scene {
+        ActiveScene::ModeA(s) => u32::from(s.digest_match),
+        _ => 1,
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn get_digest_word(index: u32) -> u32 {
+    DEMO.with(|d| {
+        let dig = d.borrow().current_digest();
+        let i = (index as usize) * 4;
+        if i + 4 > 32 {
+            return 0;
+        }
+        u32::from_be_bytes([dig[i], dig[i + 1], dig[i + 2], dig[i + 3]])
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn get_digest_hi() -> u32 {
+    get_digest_word(0)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn get_digest_lo() -> u32 {
+    get_digest_word(1)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn line_buf_ptr() -> *const f32 {
+    DEMO.with(|d| d.borrow().lines.as_ptr())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn line_count() -> u32 {
+    DEMO.with(|d| (d.borrow().lines.len() / 5) as u32)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn circle_buf_ptr() -> *const f32 {
+    DEMO.with(|d| d.borrow().circles.as_ptr())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn circle_count() -> u32 {
+    DEMO.with(|d| (d.borrow().circles.len() / 6) as u32)
+}

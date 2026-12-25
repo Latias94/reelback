@@ -1,0 +1,62 @@
+---
+title: Transactional Rollback & 3-Zone Reconciliation
+description: Off-ring pre-plan rescue, digest_interval tuning, and zero-wake Mode B reconciliation.
+---
+
+## Single History Ownership & Transactional Rescue
+
+`RollbackSession` owns the snapshot ring, frame/generation tags, and the four-stage
+`VerificationFrontier` (`received -> materialized -> reconciled -> committed`). Your host engine
+owns the live world and implements `RollbackBackend`.
+
+Before replaying any rollback plan, `execute_reconcile` captures an off-ring `pre_plan_rescue`
+snapshot. If a host step fails mid-replay, Reelback restores the rescue snapshot and returns a
+typed `RollbackAbort` — or fails closed into `SessionStatus::Poisoned` if rescue itself fails,
+guaranteeing you never silently simulate from corrupted half-replayed state.
+
+## Configurable `digest_interval`
+
+Hashing every single frame with BLAKE3 is optional:
+
+- `digest_interval = 1`: hash every settled frame (strictest Mode A forensics).
+- `digest_interval = 8`: hash every 8th settled frame (~41% faster than per-frame hashing while
+  retaining exact cumulative prefix bisection and hot-join parity).
+- `digest_interval = 0`: skip periodic hashing (~876 µs/1000-frame P50, matching `ggrs 0.13` P50
+  and beating `ggrs` P99 by 17% with 0 heap allocations).
+
+## Mode B Three-Zone Reconciliation
+
+Avoid waking sleeping rigid-body stacks on sub-millimeter quantization noise by classifying
+authoritative divergence before touching your physics world:
+
+```rust
+use reelback::core::{ReconcileThresholds, ReconcileZone, classify_reconcile_zone};
+
+fn main() {
+    let t = ReconcileThresholds::default();
+
+    // 1. Inside deadband -> zero physics writes, zero island wakes!
+    assert_eq!(
+        classify_reconcile_zone(true, true, 0.002, 0.004, 0.01, &t),
+        ReconcileZone::SkipNoOp
+    );
+
+    // 2. Medium error on owned entity with Tier-3 backend -> soft non-destructive reconcile.
+    assert_eq!(
+        classify_reconcile_zone(true, false, 0.08, 0.05, 0.2, &t),
+        ReconcileZone::SoftReconcile
+    );
+
+    // 3. Severe collision divergence -> full transactional rollback.
+    assert_eq!(
+        classify_reconcile_zone(true, false, 0.80, 0.1, 1.0, &t),
+        ReconcileZone::HardRollback
+    );
+
+    // 4. Remote awake entity -> interpolate smoothly in presentation space.
+    assert_eq!(
+        classify_reconcile_zone(false, false, 0.12, 0.05, 0.5, &t),
+        ReconcileZone::PredictiveInterpolate
+    );
+}
+```

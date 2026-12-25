@@ -1,0 +1,25 @@
+---
+title: Reelback
+description: Pure-Rust, engine-agnostic, Sans-IO multiplayer synchronization, rollback, and state replication microkernel for Native and Wasm32.
+template: splash
+---
+import Playground from '../../components/Playground.astro';
+
+<div class="splash">
+  <div>
+    <p class="kicker">Reelback / Sans-IO Rust netcode</p>
+    <h1>Any engine.<br/><em>Deterministic sync.</em></h1>
+    <p class="intro">Bit-packed residual snapshots, transactional rollback, priority-budgeted AOI, and three-lane Native + Wasm transports in one `#![no_std]` microkernel.</p>
+    <nav class="actions" aria-label="Explore Reelback">
+      <a href="/reelback/getting-started/installation/">Get Started →</a>
+      <a href="/reelback/showcase/playground/">Live WASM Lab</a>
+      <a href="/reelback/api/reelback/">API Reference ↗</a>
+    </nav>
+  </div>
+  <Playground mini />
+</div>
+<div class="features">
+  <a href="/reelback/protocol/wire-and-schemas/"><span class="feature-id">01 / Pack</span><strong>5.9 bytes per entity</strong>Flat `[u32]` Iris shadows, `DyadicI64` coordinates, `ViewMask` trimming, and 0-alloc residual bitstreams.</a>
+  <a href="/reelback/sync/modes-and-presets/"><span class="feature-id">02 / Sync</span><strong>Three modes, one core</strong>Mix authoritative Mode B, bit-exact Mode A rollback, and Mode C co-op relay without ECS lock-in.</a>
+  <a href="/reelback/protocol/three-lane-transports/"><span class="feature-id">03 / Cross-Play</span><strong>Native + Browser Wasm</strong>Multiplex Listen-Server memory, QUIC WebTransport, WebRTC, WebSocket, and Steam SDR in one room.</a>
+</div>

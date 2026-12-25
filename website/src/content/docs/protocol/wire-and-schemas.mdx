@@ -1,0 +1,72 @@
+---
+title: Wire Codec & Runtime Schemas
+description: Allocation-free bit-packing, flat [u32] Iris shadow tables, ViewMask trimming, and FieldBitStats profiling.
+---
+
+`reelback-wire` replaces per-connection `serde` serialization with a closed-algebra runtime
+`SchemaTable` over flat `[u32]` pre-quantized words:
+
+- **10 deterministic `FieldKind` variants**: `Bool`, `BoundedU32`, `BoundedI32`, `UnitI16`,
+  `Quat32`, `Quat62`, `DyadicI64`, `SimF32`, `EntityRef`, and `InternedId`.
+- **Strict wire gates**: Rejects `NaN`, `±Inf`, subnormals (`< 1e-20`), reserved codes,
+  quaternion unit-sphere overflow, and non-zero trailing bit padding fail-closed.
+- **View-filtered `SendTypeOptimization`**: Tag owner/prediction-only fields with `ViewMask::OWNER`
+  or `ViewMask::PREDICTED` so remote spectators never pay bandwidth for hidden state.
+- **Zero-cost opt-in per-field bit accounting (`FieldBitStats`)**: Measure exact header and
+  per-field bit costs without adding branches to production encoders.
+
+```rust
+use reelback::wire::{
+    BitReader, BitWriter, BudgetTracker, ComponentSchema, DecodeBudget, FieldBitStats, FieldDesc,
+    FieldKind, ViewMask, decode_component, encode_component_delta_profiled,
+    encode_component_full_profiled,
+};
+
+static FIELDS: [FieldDesc; 3] = [
+    FieldDesc::new("hp", FieldKind::BoundedU32 { min: 0, max: 1023 })
+        .with_view(ViewMask::PUBLIC)
+        .with_residual_bits(4),
+    FieldDesc::new("grounded", FieldKind::Bool).with_view(ViewMask::PUBLIC),
+    FieldDesc::new("ammo", FieldKind::BoundedU32 { min: 0, max: 255 }).with_view(ViewMask::OWNER),
+];
+
+fn main() {
+    let schema = ComponentSchema::new("Combat", 1, &FIELDS).unwrap();
+    let w0 = [100u32, 1, 30];
+    let w1 = [98u32, 1, 29];
+    let mut buf = [0u8; 32];
+    let mut stats = FieldBitStats::new();
+
+    // 1. Encode Full for PUBLIC view (ammo excluded automatically).
+    let mut w = BitWriter::new(&mut buf);
+    encode_component_full_profiled(&schema, &w0, ViewMask::PUBLIC, &mut w, &mut stats).unwrap();
+    let full_len = w.finish().unwrap();
+    assert_eq!(stats.field_bits[2], 0); // OWNER field cost = 0 bits for spectators!
+
+    // 2. Encode Residual delta (only hp changed by -2 -> 1-bit selector + 4-bit residual = 5 bits!).
+    let mut d_stats = FieldBitStats::new();
+    let mut wd = BitWriter::new(&mut buf);
+    let dirty = encode_component_delta_profiled(
+        &schema,
+        &w0,
+        &w1,
+        ViewMask::PUBLIC,
+        ViewMask::PUBLIC,
+        true,
+        &mut wd,
+        &mut d_stats,
+    )
+    .unwrap();
+    let delta_len = wd.finish().unwrap();
+    assert_eq!(dirty, 1); // only field 0 (hp) changed
+    assert_eq!(d_stats.field_bits[0], 5);
+
+    let mut out = [0u32; 3];
+    let mut r = BitReader::new(&buf[..delta_len]);
+    let mut budget = BudgetTracker::new(DecodeBudget::default());
+    decode_component(&schema, Some(&w0), ViewMask::PUBLIC, &mut r, &mut budget, &mut out).unwrap();
+    r.finish().unwrap();
+    assert_eq!(out[0], 98);
+    assert!(full_len >= delta_len);
+}
+```

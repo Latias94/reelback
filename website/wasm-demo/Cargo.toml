@@ -1,0 +1,22 @@
+[package]
+name = "reelback-demo"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+blake3 = { version = "1.8.9", default-features = false, features = ["pure"] }
+reelback-core = { path = "../../crates/reelback-core", default-features = false }
+reelback-simnet = { path = "../../crates/reelback-simnet", default-features = false }
+reelback-wire = { path = "../../crates/reelback-wire", default-features = false, features = ["alloc"] }
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = true
+panic = "abort"

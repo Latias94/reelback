@@ -1,0 +1,63 @@
+---
+title: Semantic Three-Lane Transports
+description: Zero double-ARQ across InMemory, QUIC WebTransport, WebRTC DataChannels, WebSocket fallback, and Steam SDR.
+---
+
+Every transport in Reelback implements the `!Send`-friendly Sans-IO `TransportDriver` trait over
+exactly **three semantic lanes** (ADR-0003):
+
+| Lane | Semantics | Traffic |
+| --- | --- | --- |
+| `Lane::UnreliableFast` *(0)* | Unordered, unreliable, no-Nagle datagrams (never drops OOO packets) | Inputs, `InputAck`, `StateAck`, `BaselineMissing`, delta state batches, clock pings |
+| `Lane::ReliableBulk` *(1)* | Reliable unordered/multiplexed bulk transfers (`2..=4` persistent QUIC streams) | `PortableCheckpoint`, full join snapshots, replay chunks |
+| `Lane::ReliableOrdered` *(2)* | Strictly ordered reliable control channel | `AuthHook` handshake, `ClientInGame` + schema fingerprint, `ScopeLifecycle` Spawn/Despawn |
+
+## Zero Double-ARQ & ACK Purity
+
+- **Smart transports never run software retransmission**: QUIC, Steam GNS, WebRTC SCTP, and TCP/WS
+  own reliability natively (`software_retransmits == 0`).
+- **ACK lane purity**: `InputAck`, `StateAck`, and `BaselineMissing` travel strictly on
+  `Lane::UnreliableFast` so a dropped Lane 2 control message can never head-of-line block delta
+  baseline advancement.
+- **Automatic `ReliableFallback` (`wss://`) safety**: `TransportCapabilities::effective_input_redundancy`
+  automatically clamps input redundancy to `1` on TCP fallback transports while shedding only
+  `is_replaceable_snapshot` payloads under send-queue backpressure.
+
+## Listen-Server Zero-Network Transport
+
+Mount `InMemoryServerDriver` inside `TransportMux` alongside remote drivers so your local Host
+player exercises the identical `AuthHook`, `PayloadLimits`, and `ClientRoom` codepath with 0 µs
+wire overhead:
+
+```rust
+use reelback::core::{
+    InMemoryConfig, InMemoryServerDriver, OutboundMessage, PollBudget, SequentialAuthHook,
+    Timestamp, TransportDriver, TransportEvent, TransportMux,
+};
+
+fn main() {
+    let mem = InMemoryServerDriver::new(InMemoryConfig::default(), SequentialAuthHook::default());
+    let connector = mem.connector();
+    let mut mux = TransportMux::new();
+    mux.add_driver(Box::new(mem));
+
+    let mut local_client = connector.connect_local_client(Vec::new());
+    let mut srv_evs = Vec::new();
+    let mut cli_evs = Vec::new();
+    mux.poll(Timestamp::ZERO, &mut srv_evs, PollBudget::default());
+    local_client.poll(Timestamp::ZERO, &mut cli_evs, PollBudget::default());
+
+    let mux_sid = srv_evs
+        .iter()
+        .find_map(|e| match e {
+            TransportEvent::Connected { session, .. } => Some(*session),
+            _ => None,
+        })
+        .unwrap();
+
+    mux.try_send(mux_sid, OutboundMessage::fast_input(b"hello".to_vec(), None)).unwrap();
+    cli_evs.clear();
+    local_client.poll(Timestamp::from_millis(1), &mut cli_evs, PollBudget::default());
+    assert!(matches!(cli_evs.first(), Some(TransportEvent::Message(m)) if m.payload == b"hello"));
+}
+```

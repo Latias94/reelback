@@ -1,0 +1,49 @@
+---
+title: Priority AOI, MTU Packing & Interpolation
+description: Anti-starvation bandwidth scheduling, ACK-confirmed Spawn/Despawn scopes, and f64 open-world interpolation.
+---
+
+## Priority Accumulator & MTU Datagram Packing
+
+Under congested rooms or shrinking path MTUs, naive entity iteration starves distant actors.
+`PriorityAccumulator` accumulates deterministic integer `base_relevance` every unsent tick
+(`Priority += BaseRelevance`), deduplicates repeated candidates, and feeds
+`MtuStateDatagramPacker` strictly within each peer's dynamic `PayloadLimits::max_unreliable_payload`.
+
+Two-phase `prepare_for_peer` -> `try_send` -> `commit_prepared` / `discard_prepared` ensures
+transport backpressure (`WouldBlock`) never resets starvation debt or burns `SentBatchRing` slots.
+
+## ACK-Confirmed `ScopedEntities`
+
+`ScopedEntities` tracks each `(peer, entity)` across `PendingSpawn -> Active -> PendingDespawn`
+using a strictly monotonic per-peer `spawn_gen: u64`:
+
+- Exiting while `PendingSpawn` transitions conservatively to `PendingDespawn`.
+- Re-entering allocates a strictly higher `spawn_gen`, rejecting delayed stale ACKs and delayed
+  Lane 0 state packets from prior generations.
+- Every state batch record carries `(spawn_gen, base_rev, record_rev)` so `ClientRoom` validates
+  lifecycle generation atomically before materializing or acknowledging state.
+
+```rust
+use reelback::core::{EntityKey, NetworkEntityId, ScopedEntities, ScopedEntityPhase};
+use reelback::wire::ViewMask;
+
+fn main() {
+    let mut scope = ScopedEntities::new();
+    let e = EntityKey::new(NetworkEntityId::new(42).unwrap(), 0);
+
+    let g1 = scope.on_enter_or_update(e, ViewMask::PUBLIC);
+    assert!(matches!(scope.phase(e), Some(ScopedEntityPhase::PendingSpawn { spawn_gen, .. }) if spawn_gen == g1));
+
+    // Wrong generation ACK is ignored fail-closed.
+    assert!(!scope.confirm_spawn_acked(e, g1 + 1));
+    assert!(scope.confirm_spawn_acked(e, g1));
+    assert!(matches!(scope.phase(e), Some(ScopedEntityPhase::Active { .. })));
+
+    // Exit -> PendingDespawn -> re-enter allocates higher gen and rejects stale Despawn ACK.
+    assert_eq!(scope.on_exit(e), Some(g1));
+    let g2 = scope.on_enter_or_update(e, ViewMask::PUBLIC);
+    assert!(g2 > g1);
+    assert!(!scope.confirm_despawn_acked(e, g1));
+}
+```

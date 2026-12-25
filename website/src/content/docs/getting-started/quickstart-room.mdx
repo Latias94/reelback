@@ -1,0 +1,110 @@
+---
+title: Quickstart Room
+description: Wire a Listen-Server host and remote weak-WiFi client inside one ServerRoom TransportMux.
+---
+
+`ServerRoom` and `ClientRoom` compose Reelback's `TransportMux`, `ShadowTable`, `ScopedEntities`,
+`PriorityAccumulator`, `MtuStateDatagramPacker`, `SnapshotInterpolationBuffer`, and
+`Loading -> InGame` BLAKE3 schema verification fence into one Sans-IO tick loop.
+
+```rust
+use reelback::core::{
+    ClientRoom, ClientRoomConfig, CompletedTick, EntityKey, InMemoryConfig, InMemoryServerDriver,
+    NetDbgBitProfiler, NetworkEntityId, PollBudget, PriorityCandidate, SequentialAuthHook,
+    ServerRoom, ServerRoomConfig, Timestamp,
+};
+use reelback::simnet::{LinkProfile, SimNetwork};
+use reelback::wire::{
+    ComponentSchema, DyadicAxisConfig, FieldDesc, FieldKind, SchemaTable, ViewMask, q_abs_from_f64,
+};
+
+const AXIS: DyadicAxisConfig = DyadicAxisConfig {
+    frac_bits: 10,
+    cell_bits: 18,
+    cell_min: -512,
+    cell_max: 511,
+};
+
+static FIELDS: [FieldDesc; 2] = [
+    FieldDesc::new("x", FieldKind::DyadicI64(AXIS))
+        .with_view(ViewMask::PUBLIC)
+        .with_residual_bits(12),
+    FieldDesc::new("hp", FieldKind::BoundedU32 { min: 0, max: 100 })
+        .with_view(ViewMask::PUBLIC)
+        .with_residual_bits(4),
+];
+
+fn main() {
+    let schema = ComponentSchema::new("Player", 1, &FIELDS).unwrap();
+    let comp_id = schema.id();
+    let mut schemas = SchemaTable::new();
+    schemas.register(schema).unwrap();
+
+    // Mix Listen-Server Host (InMemory) + Remote Player (impaired SimNetwork) in ONE ServerRoom!
+    let mem = InMemoryServerDriver::new(InMemoryConfig::default(), SequentialAuthHook::default());
+    let connector = mem.connector();
+
+    let sim = SimNetwork::new(42);
+    let sim_srv = sim.create_endpoint();
+    let sim_cli = sim.create_endpoint();
+    let _ = sim.connect_pair(&sim_srv, &sim_cli, LinkProfile::lan(), LinkProfile::lan());
+
+    let mut server = ServerRoom::new(schemas.clone(), ServerRoomConfig::default());
+    server.add_driver(Box::new(mem));
+    server.add_driver(Box::new(sim_srv));
+
+    let mut host = ClientRoom::new(
+        connector.connect_local_client(Vec::new()),
+        schemas.clone(),
+        ClientRoomConfig::default(),
+    );
+    let mut remote = ClientRoom::new(sim_cli, schemas, ClientRoomConfig::default());
+
+    let (mut se, mut he, mut re) = (Vec::new(), Vec::new(), Vec::new());
+    let mut profiler = NetDbgBitProfiler::new();
+    let ent = EntityKey::new(NetworkEntityId::new(1).unwrap(), 0);
+
+    for tick in 1..=25u64 {
+        let now = Timestamp::from_millis(tick * 16);
+        let qx = q_abs_from_f64(tick as f64 * 0.25, AXIS.frac_bits).unwrap() as u64;
+        server
+            .upsert_component(ent, comp_id, CompletedTick(tick), &[qx as u32, (qx >> 32) as u32, 95], false)
+            .unwrap();
+
+        server.poll(now, PollBudget::default(), &mut se);
+        host.poll(now, PollBudget::default(), &mut he);
+        remote.poll(now, PollBudget::default(), &mut re);
+
+        if host.session_id().is_some() && host.stage() == reelback::core::PeerStage::Loading {
+            host.signal_in_game().unwrap();
+        }
+        if remote.session_id().is_some() && remote.stage() == reelback::core::PeerStage::Loading {
+            remote.signal_in_game().unwrap();
+        }
+
+        server
+            .broadcast_tick(
+                CompletedTick(tick),
+                now,
+                |_, _, vis, cands| {
+                    vis.push((ent, ViewMask::PUBLIC));
+                    cands.push(PriorityCandidate {
+                        entity: ent,
+                        component: comp_id,
+                        view: ViewMask::PUBLIC,
+                        base_relevance: 1500,
+                        spawn_gen: 0,
+                    });
+                },
+                &mut profiler,
+            )
+            .unwrap();
+    }
+
+    assert_eq!(server.in_game_peer_count(), 2);
+    assert!(host.is_entity_spawned(ent));
+    assert!(remote.is_entity_spawned(ent));
+    assert_eq!(host.latest_component_words(ent, comp_id).unwrap()[2], 95);
+    assert_eq!(remote.latest_component_words(ent, comp_id).unwrap()[2], 95);
+}
+```

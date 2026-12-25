@@ -1,0 +1,6 @@
+node_modules/
+dist/
+.astro/
+wasm-demo/target/
+public/wasm/
+*.log
