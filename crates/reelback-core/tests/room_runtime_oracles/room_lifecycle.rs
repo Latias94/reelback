@@ -1,552 +1,26 @@
-//! M4 Oracle & Regression Tests — `PriorityAccumulator`, `MtuStateDatagramPacker`,
-//! `ScopedEntities`, `SnapshotInterpolationBuffer`, `InMemoryTransport`,
-//! `FieldBitStats`/`NetDbgBitProfiler`, and `ServerRoom`/`ClientRoom` session runtime.
-
-use std::cell::RefCell;
-use std::collections::BTreeMap;
-use std::rc::Rc;
+use super::*;
+use std::collections::VecDeque;
 
 use reelback_core::{
-    AuthHook, ClientRoom, ClientRoomConfig, ClientRoomEvent, CompletedTick, DecodedRecordAction,
-    DisconnectReason, EntityKey, FastAckMessage, InMemoryConfig, InMemoryConnector,
-    InMemoryServerDriver, InterpConfig, InterpTransformSample, Lane, MtuStateDatagramPacker,
-    NetDbgBitProfiler, NetDbgComponentStats, NetworkEntityId, NoopTelemetrySink, OutboundMessage,
-    PayloadLimits, PeerId, PeerReplicationState, PeerStage, PollBudget, PriorityAccumulator,
-    PriorityCandidate, RecordApplyOutcome, ReplicationError, SCHEMA_MISMATCH_DISCONNECT_CODE,
-    ScopeLifecycleCmd, ScopedEntities, ScopedEntityPhase, SendError, SequentialAuthHook,
-    ServerRoom, ServerRoomConfig, ServerRoomEvent, SessionId, ShadowTable, SmoothingAction,
-    SnapshotInterpolationBuffer, StateBatchDecodeScratch, StateBatchSink, Timestamp,
-    TransportDriver, TransportEvent, TransportMux, WIRE_TAG_CLIENT_IN_GAME, WIRE_TAG_CLIENT_INPUT,
-    WIRE_TAG_FAST_ACK, WIRE_TAG_STATE_BATCH, compute_base_relevance, decode_state_batch_datagram,
-};
-use reelback_wire::{
-    BitWriter, BudgetTracker, ComponentId, ComponentSchema, DecodeBudget, DecodeError,
-    DyadicAxisConfig, EncodeError, FieldBitStats, FieldDesc, FieldKind, SchemaTable, StateEncoding,
-    ViewMask, encode_component_delta, encode_component_delta_profiled, encode_component_full,
-    encode_component_full_profiled, q_abs_from_f64,
+    BulkCapability, InboundMessage, PollOutcome, RejectedMessage, ReliabilityOwner,
+    TransportCapabilities, TransportTelemetry, UnreliableCapability, WIRE_TAG_APP_MESSAGE,
+    WIRE_TAG_CLOCK_PING, WIRE_TAG_CLOCK_PONG, WIRE_TAG_SERVER_IN_GAME_ACK,
+    drain_session_fenced_events,
 };
 
-const POS_AXIS: DyadicAxisConfig = DyadicAxisConfig {
-    frac_bits: 10,
-    cell_bits: 18,
-    cell_min: -512,
-    cell_max: 511,
-};
-
-static TRANSFORM_FIELDS: [FieldDesc; 6] = [
-    FieldDesc::new("px", FieldKind::DyadicI64(POS_AXIS))
-        .with_view(ViewMask::PUBLIC)
-        .with_residual_bits(12),
-    FieldDesc::new("py", FieldKind::DyadicI64(POS_AXIS))
-        .with_view(ViewMask::PUBLIC)
-        .with_residual_bits(12),
-    FieldDesc::new("pz", FieldKind::DyadicI64(POS_AXIS))
-        .with_view(ViewMask::PUBLIC)
-        .with_residual_bits(12),
-    FieldDesc::new("hp", FieldKind::BoundedU32 { min: 0, max: 1023 })
-        .with_view(ViewMask::PUBLIC)
-        .with_residual_bits(4),
-    FieldDesc::new("ammo", FieldKind::BoundedU32 { min: 0, max: 255 }).with_view(ViewMask::OWNER),
-    FieldDesc::new("stamina", FieldKind::BoundedU32 { min: 0, max: 255 })
-        .with_view(ViewMask::PREDICTED),
-];
-
-static ALT_FIELDS: [FieldDesc; 2] = [
-    FieldDesc::new("score", FieldKind::BoundedU32 { min: 0, max: 65535 })
-        .with_view(ViewMask::PUBLIC),
-    FieldDesc::new("alive", FieldKind::Bool).with_view(ViewMask::PUBLIC),
-];
-
-fn make_schema_table() -> (SchemaTable, ComponentId) {
-    let schema = ComponentSchema::new("M4Transform", 1, &TRANSFORM_FIELDS).unwrap();
-    let id = schema.id();
-    let mut table = SchemaTable::new();
-    table.register(schema).unwrap();
-    (table, id)
-}
-
-fn pack_words_full(pos_m: [f64; 3], hp: u32, ammo: u32, stamina: u32) -> [u32; 9] {
-    let p0 = q_abs_from_f64(pos_m[0], POS_AXIS.frac_bits).unwrap() as u64;
-    let p1 = q_abs_from_f64(pos_m[1], POS_AXIS.frac_bits).unwrap() as u64;
-    let p2 = q_abs_from_f64(pos_m[2], POS_AXIS.frac_bits).unwrap() as u64;
-    [
-        p0 as u32,
-        (p0 >> 32) as u32,
-        p1 as u32,
-        (p1 >> 32) as u32,
-        p2 as u32,
-        (p2 >> 32) as u32,
-        hp,
-        ammo,
-        stamina,
-    ]
-}
-
-fn pack_words(pos_m: [f64; 3], hp: u32, ammo: u32) -> [u32; 9] {
-    pack_words_full(pos_m, hp, ammo, 50)
-}
-
-fn entity(id: u64, inc: u32) -> EntityKey {
-    EntityKey::new(NetworkEntityId::new(id).unwrap(), inc)
-}
-
-#[derive(Default)]
-struct TestDecodeSink {
-    baselines: BTreeMap<(EntityKey, ComponentId, u64), Vec<u32>>,
-    applied: Vec<(EntityKey, StateEncoding)>,
-    missing: Vec<EntityKey>,
-    reject_entities: Vec<EntityKey>,
-}
-
-impl StateBatchSink for TestDecodeSink {
-    fn load_baseline(
-        &mut self,
-        entity: EntityKey,
-        component: ComponentId,
-        base_rev: u64,
-        out_words: &mut Vec<u32>,
-    ) -> bool {
-        if let Some(words) = self.baselines.get(&(entity, component, base_rev)) {
-            out_words.clear();
-            out_words.extend_from_slice(words);
-            true
-        } else {
-            false
-        }
+fn test_caps(unreliable: UnreliableCapability) -> TransportCapabilities {
+    TransportCapabilities {
+        unreliable,
+        bulk: BulkCapability::ReliableUnordered,
+        reliability_owner: [
+            ReliabilityOwner::None,
+            ReliabilityOwner::Native,
+            ReliabilityOwner::Native,
+        ],
+        max_reliable_message: 64 * 1024,
+        encrypted: true,
+        native_telemetry: false,
     }
-
-    fn on_record(
-        &mut self,
-        _batch_id: u32,
-        entity: EntityKey,
-        _spawn_gen: u64,
-        component: ComponentId,
-        record_rev: u64,
-        _view: ViewMask,
-        _tick: CompletedTick,
-        action: DecodedRecordAction,
-        decoded_words: &[u32],
-    ) -> RecordApplyOutcome {
-        if self.reject_entities.contains(&entity) {
-            return RecordApplyOutcome::Rejected;
-        }
-        match action {
-            DecodedRecordAction::Applied(enc) => {
-                let slot = self
-                    .baselines
-                    .entry((entity, component, record_rev))
-                    .or_default();
-                slot.clear();
-                slot.extend_from_slice(decoded_words);
-                self.applied.push((entity, enc));
-                RecordApplyOutcome::Applied
-            }
-            DecodedRecordAction::MissingBaseline => {
-                self.missing.push(entity);
-                RecordApplyOutcome::Rejected
-            }
-        }
-    }
-}
-
-#[test]
-fn priority_accumulator_prevents_starvation_dedups_and_handles_oversized_and_wouldblock() {
-    let (schemas, comp_id) = make_schema_table();
-    let mut shadow = ShadowTable::new();
-    let mut peer = PeerReplicationState::new(PeerId(1));
-    peer.reserve_batch_ring_capacity(64);
-    let mut priority = PriorityAccumulator::new();
-    let mut packer = MtuStateDatagramPacker::new();
-    let mut decode_scratch = StateBatchDecodeScratch::with_capacity(9);
-    let mut sink = TestDecodeSink::default();
-
-    // 24 dirty entities packed under a tight 320-byte MTU cap (~4 records per tick at 47B prefix + payload).
-    let entities: Vec<EntityKey> = (1..=24u64).map(|id| entity(id, 0)).collect();
-    let mut send_counts = [0u32; 24];
-    let mut datagram_buf = [0u8; 320];
-
-    for tick in 1..=30u64 {
-        let mut candidates = Vec::with_capacity(26);
-        for (idx, &ent) in entities.iter().enumerate() {
-            let w = pack_words([idx as f64 * 5.0 + tick as f64 * 0.25, 1.0, 0.0], 100, 10);
-            shadow
-                .upsert(&schemas, ent, comp_id, CompletedTick(tick), &w, false)
-                .unwrap();
-            let dist_sq = ((idx as u64) * 20).pow(2);
-            let rel = compute_base_relevance(dist_sq, 100 * 100, 100, 500, idx == 0);
-            candidates.push(PriorityCandidate {
-                entity: ent,
-                component: comp_id,
-                view: ViewMask::PUBLIC,
-                base_relevance: rel,
-                spawn_gen: 1,
-            });
-        }
-        // Inject a duplicate candidate for entity 0: MUST deduplicate (no double-pack or double-boost!).
-        candidates.push(PriorityCandidate {
-            entity: entities[0],
-            component: comp_id,
-            view: ViewMask::PUBLIC,
-            base_relevance: 50,
-            spawn_gen: 1,
-        });
-
-        let summary = packer
-            .pack_for_peer(
-                &shadow,
-                &schemas,
-                &mut peer,
-                &mut priority,
-                &candidates,
-                CompletedTick(tick),
-                320,
-                &mut datagram_buf,
-                |_, _, _| {},
-            )
-            .unwrap();
-        assert!(summary.record_count > 0);
-        assert_eq!(summary.oversized_count, 0);
-        assert!(summary.bytes_written <= 320);
-        assert!(summary.deferred_count > 0);
-
-        let mut budget = BudgetTracker::new(DecodeBudget::default());
-        sink.applied.clear();
-        let (hdr, applied_mask) = decode_state_batch_datagram(
-            &schemas,
-            &datagram_buf[..summary.bytes_written],
-            &mut budget,
-            &mut decode_scratch,
-            &mut sink,
-        )
-        .unwrap();
-        assert_eq!(hdr.batch_id, summary.batch_id);
-        assert_eq!(hdr.record_count as usize, summary.record_count);
-        assert_eq!(sink.applied.len(), summary.record_count);
-        assert!(sink.missing.is_empty());
-
-        for &(ent, _) in &sink.applied {
-            let idx = (ent.network_id.get() - 1) as usize;
-            send_counts[idx] += 1;
-        }
-        assert_eq!(
-            peer.on_state_ack(hdr.batch_id, applied_mask),
-            summary.record_count
-        );
-    }
-
-    assert!(send_counts[0] > send_counts[23]);
-    for (idx, &count) in send_counts.iter().enumerate() {
-        assert!(
-            count >= 2,
-            "entity {idx} starved under tight MTU (only {count} sends in 30 ticks)"
-        );
-    }
-
-    // Oversized single component (MTU=64 < 14 header + 47 prefix + 12 payload) must report oversized_count.
-    let e_big = entity(99, 0);
-    shadow
-        .upsert(
-            &schemas,
-            e_big,
-            comp_id,
-            CompletedTick(31),
-            &pack_words([1.0, 2.0, 3.0], 50, 10),
-            false,
-        )
-        .unwrap();
-    let mut tiny_buf = [0u8; 64];
-    let over = packer
-        .prepare_for_peer(
-            &shadow,
-            &schemas,
-            &peer,
-            &mut priority,
-            &[PriorityCandidate {
-                entity: e_big,
-                component: comp_id,
-                view: ViewMask::PUBLIC,
-                base_relevance: 1000,
-                spawn_gen: 1,
-            }],
-            CompletedTick(31),
-            64,
-            &mut tiny_buf,
-        )
-        .unwrap();
-    assert_eq!(over.record_count, 0);
-    assert_eq!(over.oversized_count, 1);
-
-    // Two-phase prepare + discard (WouldBlock simulation) MUST NOT burn batch_id or wipe priority!
-    let next_before = peer.peek_next_batch_id();
-    let prep = packer
-        .prepare_for_peer(
-            &shadow,
-            &schemas,
-            &peer,
-            &mut priority,
-            &[PriorityCandidate {
-                entity: e_big,
-                component: comp_id,
-                view: ViewMask::PUBLIC,
-                base_relevance: 1000,
-                spawn_gen: 1,
-            }],
-            CompletedTick(31),
-            320,
-            &mut datagram_buf,
-        )
-        .unwrap();
-    assert_eq!(prep.record_count, 1);
-    assert_eq!(prep.batch_id, next_before);
-    packer.discard_prepared();
-    assert_eq!(peer.peek_next_batch_id(), next_before);
-
-    // Whole-batch atomicity: if DecodeBudget fails mid-batch, ZERO sink.on_record calls occur!
-    let e_a = entity(201, 0);
-    let e_b = entity(202, 0);
-    shadow
-        .upsert(
-            &schemas,
-            e_a,
-            comp_id,
-            CompletedTick(32),
-            &pack_words([1.0, 0.0, 0.0], 10, 1),
-            false,
-        )
-        .unwrap();
-    shadow
-        .upsert(
-            &schemas,
-            e_b,
-            comp_id,
-            CompletedTick(32),
-            &pack_words([2.0, 0.0, 0.0], 20, 2),
-            false,
-        )
-        .unwrap();
-    let two_sum = packer
-        .pack_for_peer(
-            &shadow,
-            &schemas,
-            &mut peer,
-            &mut priority,
-            &[
-                PriorityCandidate {
-                    entity: e_a,
-                    component: comp_id,
-                    view: ViewMask::PUBLIC,
-                    base_relevance: 1000,
-                    spawn_gen: 1,
-                },
-                PriorityCandidate {
-                    entity: e_b,
-                    component: comp_id,
-                    view: ViewMask::PUBLIC,
-                    base_relevance: 1000,
-                    spawn_gen: 1,
-                },
-            ],
-            CompletedTick(32),
-            320,
-            &mut datagram_buf,
-            |_, _, _| {},
-        )
-        .unwrap();
-    assert_eq!(two_sum.record_count, 2);
-
-    sink.applied.clear();
-    let mut tight_budget = BudgetTracker::new(DecodeBudget {
-        max_records_per_packet: 1, // fails on record #2
-        ..DecodeBudget::default()
-    });
-    let err = decode_state_batch_datagram(
-        &schemas,
-        &datagram_buf[..two_sum.bytes_written],
-        &mut tight_budget,
-        &mut decode_scratch,
-        &mut sink,
-    )
-    .unwrap_err();
-    assert_eq!(err, DecodeError::BudgetExceeded);
-    assert!(
-        sink.applied.is_empty(),
-        "mid-batch BudgetExceeded must leave zero partial sink commits"
-    );
-
-    // RecordApplyOutcome::Rejected clears corresponding applied_mask bit!
-    sink.reject_entities.push(e_a);
-    let mut ok_budget = BudgetTracker::new(DecodeBudget::default());
-    let (_hdr, mask) = decode_state_batch_datagram(
-        &schemas,
-        &datagram_buf[..two_sum.bytes_written],
-        &mut ok_budget,
-        &mut decode_scratch,
-        &mut sink,
-    )
-    .unwrap();
-    assert_eq!(mask.count_ones(), 1);
-}
-
-#[test]
-fn scoped_entities_ack_lifecycle_rejects_stale_acks_and_prevents_ghosts() {
-    let mut scoped = ScopedEntities::new();
-    let e1 = entity(1, 0);
-    let e2 = entity(2, 0);
-    let mut cmds = Vec::new();
-
-    scoped.sync_visible(&[(e1, ViewMask::PUBLIC), (e2, ViewMask::OWNER)]);
-    scoped.collect_pending_commands(&mut cmds, 16);
-    assert_eq!(cmds.len(), 2);
-    let gen1 = match cmds[0] {
-        ScopeLifecycleCmd::Spawn {
-            entity: e,
-            spawn_gen,
-            view,
-        } => {
-            assert_eq!(e, e1);
-            assert_eq!(view, ViewMask::PUBLIC);
-            spawn_gen
-        }
-        other => panic!("expected Spawn, got {other:?}"),
-    };
-
-    assert!(!scoped.confirm_spawn_acked(e1, gen1 + 99));
-    assert!(matches!(
-        scoped.phase(e1),
-        Some(ScopedEntityPhase::PendingSpawn { .. })
-    ));
-
-    assert!(scoped.confirm_spawn_acked(e1, gen1));
-    assert_eq!(
-        scoped.phase(e1),
-        Some(ScopedEntityPhase::Active {
-            spawn_gen: gen1,
-            view: ViewMask::PUBLIC
-        })
-    );
-
-    // Exit e2 while still PendingSpawn -> PendingDespawn.
-    scoped.sync_visible(&[(e1, ViewMask::PUBLIC)]);
-    let gen2_despawn = match scoped.phase(e2) {
-        Some(ScopedEntityPhase::PendingDespawn { spawn_gen }) => spawn_gen,
-        other => panic!("expected PendingDespawn for e2, got {other:?}"),
-    };
-
-    // Re-enter e2 before Despawn ACK arrives -> fresh strictly-higher spawn_gen!
-    let gen2_reenter = scoped.on_enter_or_update(e2, ViewMask::PUBLIC);
-    assert!(gen2_reenter > gen2_despawn);
-    assert!(!scoped.confirm_despawn_acked(e2, gen2_despawn));
-    assert!(matches!(
-        scoped.phase(e2),
-        Some(ScopedEntityPhase::PendingSpawn { spawn_gen, .. }) if spawn_gen == gen2_reenter
-    ));
-
-    let e1_despawn_gen = scoped.on_exit(e1).unwrap();
-    assert_eq!(e1_despawn_gen, gen1);
-    assert!(scoped.confirm_despawn_acked(e1, gen1));
-    assert_eq!(scoped.phase(e1), None);
-}
-
-#[test]
-fn snapshot_interpolation_buffer_covers_100km_precision_large_ticks_quat_teleport_and_extrap_cap() {
-    let mut cfg = InterpConfig {
-        interpolation_delay_ticks: 2,
-        smoothing_action: SmoothingAction::InterpolateAndExtrapolate {
-            max_extrapolation_ticks: 20, // internally clamped to 8
-        },
-        max_smoothing_distance_m: 10.0,
-        ring_capacity: 8,
-    };
-    let mut buf = SnapshotInterpolationBuffer::new(cfg);
-    let e = entity(42, 0);
-
-    // Reject non-finite sample fail-closed.
-    assert!(!buf.push_sample(
-        e,
-        InterpTransformSample {
-            tick: CompletedTick(1),
-            position_f64: [f64::NAN, 0.0, 0.0],
-            ..Default::default()
-        }
-    ));
-    assert_eq!(buf.entity_count(), 0);
-
-    // Large u64 tick translation invariance (>= 2^55 where absolute f64 loses unit precision!).
-    let base_tick: u64 = 1u64 << 55;
-    let base_x = 100_000.0f64;
-    // Out-of-order insertion (base+12 before base+10) + antipodal quaternion (-q == q).
-    assert!(buf.push_sample(
-        e,
-        InterpTransformSample {
-            tick: CompletedTick(base_tick + 12),
-            position_f64: [base_x + 2.0, 0.0, 0.0],
-            rotation_quat: [0.0, 0.0, 0.0, -1.0],
-            linear_velocity: [60.0, 0.0, 0.0], // 1 m/tick
-            teleport_epoch: 0,
-        }
-    ));
-    assert!(buf.push_sample(
-        e,
-        InterpTransformSample {
-            tick: CompletedTick(base_tick + 10),
-            position_f64: [base_x, 0.0, 0.0],
-            rotation_quat: [0.0, 0.0, 0.0, 1.0],
-            linear_velocity: [60.0, 0.0, 0.0],
-            teleport_epoch: 0,
-        }
-    ));
-
-    // Render tick base+13.5 with delay 2 -> target base+11.5 (alpha = 0.75, exact even at 2^55!).
-    let three_quarters = buf.sample_at(e, base_tick + 13, 0.5, 1.0 / 60.0).unwrap();
-    assert!(!three_quarters.snapped);
-    assert!(!three_quarters.extrapolating);
-    assert!((three_quarters.position_f64[0] - (base_x + 1.5)).abs() < 1e-6);
-    assert!(three_quarters.rotation_quat[3].abs() > 0.9999);
-
-    // Bounded extrapolation past base+12: target base+25 (13 ticks ahead) clamps to <= 8 ticks!
-    let extrap = buf.sample_at(e, base_tick + 27, 0.0, 1.0 / 60.0).unwrap();
-    assert!(extrap.extrapolating);
-    assert!(!extrap.snapped);
-    assert!((extrap.position_f64[0] - (base_x + 2.0 + 8.0)).abs() < 1e-6);
-
-    // Teleport cut by `teleport_epoch` bump; exact hit on base+12 must NOT teleport 1 tick early!
-    assert!(buf.push_sample(
-        e,
-        InterpTransformSample {
-            tick: CompletedTick(base_tick + 14),
-            position_f64: [base_x + 2.5, 0.0, 0.0],
-            rotation_quat: [0.0, 0.0, 0.0, 1.0],
-            linear_velocity: [0.0; 3],
-            teleport_epoch: 1,
-        }
-    ));
-    let at_12 = buf.sample_at(e, base_tick + 14, 0.0, 1.0 / 60.0).unwrap();
-    assert!(!at_12.snapped);
-    assert!((at_12.position_f64[0] - (base_x + 2.0)).abs() < 1e-9);
-    let tp_cut = buf.sample_at(e, base_tick + 15, 0.0, 1.0 / 60.0).unwrap();
-    assert!(tp_cut.snapped);
-    assert!((tp_cut.position_f64[0] - (base_x + 2.5)).abs() < 1e-9);
-
-    // Distance-based teleport cut (> 10 m) even with same epoch.
-    assert!(buf.push_sample(
-        e,
-        InterpTransformSample {
-            tick: CompletedTick(base_tick + 16),
-            position_f64: [base_x + 500.0, 0.0, 0.0],
-            rotation_quat: [0.0, 0.0, 0.0, 1.0],
-            linear_velocity: [0.0; 3],
-            teleport_epoch: 1,
-        }
-    ));
-    let dist_cut = buf.sample_at(e, base_tick + 17, 0.0, 1.0 / 60.0).unwrap();
-    assert!(dist_cut.snapped);
-    assert!((dist_cut.position_f64[0] - (base_x + 500.0)).abs() < 1e-9);
-
-    cfg.smoothing_action = SmoothingAction::Clamp;
-    *buf.config_mut() = cfg;
-    let clamped = buf.sample_at(e, base_tick + 13, 0.5, 1.0 / 60.0).unwrap();
-    assert!(clamped.snapped);
-    assert!((clamped.position_f64[0] - base_x).abs() < 1e-9);
 }
 
 struct ReentrantCheckingAuth {
@@ -734,91 +208,6 @@ fn in_memory_transport_handles_reentrant_auth_disconnect_barrier_and_fair_pollin
 }
 
 #[test]
-fn profiled_wire_encoders_and_u128_stats_match_fast_encoders_and_remain_atomic_on_error() {
-    let schema = ComponentSchema::new("M4Transform", 1, &TRANSFORM_FIELDS).unwrap();
-    let w0 = pack_words_full([100.0, 2.0, -50.0], 100, 30, 80);
-    let w1 = pack_words_full([100.25, 2.0, -50.0], 98, 29, 80);
-
-    let mut fast_buf = [0u8; 64];
-    let mut prof_buf = [0u8; 64];
-    let mut stats = FieldBitStats::new();
-
-    // Full bit-for-bit parity.
-    let mut wf = BitWriter::new(&mut fast_buf);
-    encode_component_full(&schema, &w0, ViewMask::ALL, &mut wf).unwrap();
-    let fast_bits = wf.bits_written() as u64;
-    let fast_len = wf.finish().unwrap();
-
-    let mut wp = BitWriter::new(&mut prof_buf);
-    encode_component_full_profiled(&schema, &w0, ViewMask::ALL, &mut wp, &mut stats).unwrap();
-    let prof_len = wp.finish().unwrap();
-
-    assert_eq!(fast_len, prof_len);
-    assert_eq!(&fast_buf[..fast_len], &prof_buf[..prof_len]);
-    assert_eq!(stats.record_count, 1);
-    assert_eq!(stats.header_bits, 2);
-    assert_eq!(stats.total_bits(), fast_bits);
-    assert_eq!(stats.field_writes[..6], [1, 1, 1, 1, 1, 1]);
-
-    // BufferFull failure MUST leave stats completely untouched!
-    let snap_before = stats;
-    let mut tiny = [0u8; 2];
-    let mut wt = BitWriter::new(&mut tiny);
-    let err = encode_component_full_profiled(&schema, &w0, ViewMask::ALL, &mut wt, &mut stats)
-        .unwrap_err();
-    assert_eq!(err, EncodeError::BufferFull);
-    assert_eq!(stats, snap_before);
-
-    // Residual AND FieldMask delta parity.
-    for use_residual in [true, false] {
-        let mut delta_stats = FieldBitStats::new();
-        let mut wdf = BitWriter::new(&mut fast_buf);
-        let fast_changed = encode_component_delta(
-            &schema,
-            &w0,
-            &w1,
-            ViewMask::ALL,
-            ViewMask::ALL,
-            use_residual,
-            &mut wdf,
-        )
-        .unwrap();
-        let delta_fast_bits = wdf.bits_written() as u64;
-        let df_len = wdf.finish().unwrap();
-
-        let mut wdp = BitWriter::new(&mut prof_buf);
-        let dirty_mask = encode_component_delta_profiled(
-            &schema,
-            &w0,
-            &w1,
-            ViewMask::ALL,
-            ViewMask::ALL,
-            use_residual,
-            &mut wdp,
-            &mut delta_stats,
-        )
-        .unwrap();
-        let dp_len = wdp.finish().unwrap();
-
-        assert!(fast_changed);
-        assert_eq!(dirty_mask, (1 << 0) | (1 << 3) | (1 << 4));
-        assert_eq!(df_len, dp_len);
-        assert_eq!(&fast_buf[..df_len], &prof_buf[..dp_len]);
-        assert_eq!(delta_stats.total_bits(), delta_fast_bits);
-    }
-
-    // u128 intermediate avg_bits_x100 must NOT prematurely saturate when total_bits > u64::MAX / 100!
-    let huge_stats = NetDbgComponentStats {
-        record_count: 1u64 << 50,
-        full_count: 0,
-        delta_count: 1u64 << 50,
-        total_bits: 1u64 << 58, // exact average = 256 bits -> 25600 x100
-        max_record_bits: 512,
-    };
-    assert_eq!(huge_stats.avg_bits_x100(), 25_600);
-}
-
-#[test]
 fn server_and_client_room_enforce_fence_schema_wrong_lane_ack_and_single_queue_recovery() {
     let (schemas, comp_id) = make_schema_table();
 
@@ -916,8 +305,18 @@ fn server_and_client_room_enforce_fence_schema_wrong_lane_ack_and_single_queue_r
         0
     );
 
-    // Signal InGame -> bad_schema_client rejected fail-closed!
+    // Signal InGame -> host enters `Entering` (still blocked from sending gameplay input/RPC
+    // until server sends `WIRE_TAG_SERVER_IN_GAME_ACK`), bad_schema_client rejected fail-closed!
     host_client.signal_in_game().unwrap();
+    assert_eq!(host_client.stage(), PeerStage::Entering);
+    assert_eq!(
+        host_client.send_input(CompletedTick(1), b"too_early"),
+        Err(SendError::NotConnected)
+    );
+    assert_eq!(
+        host_client.send_app_message(Lane::ReliableOrdered, b"too_early"),
+        Err(SendError::NotConnected)
+    );
     bad_schema_client.signal_in_game().unwrap();
 
     s_evs.clear();
@@ -928,6 +327,21 @@ fn server_and_client_room_enforce_fence_schema_wrong_lane_ack_and_single_queue_r
     );
     assert_eq!(server.in_game_peer_count(), 1);
     assert_eq!(server.peer_stage(host_srv_sid), Some(PeerStage::InGame));
+
+    // Poll host_client to receive `WIRE_TAG_SERVER_IN_GAME_ACK` (freeing the 1-slot queue)
+    // and transition `Entering -> InGame`.
+    c_evs.clear();
+    host_client.poll(
+        Timestamp::from_millis(20),
+        PollBudget::default(),
+        &mut c_evs,
+    );
+    assert_eq!(host_client.stage(), PeerStage::InGame);
+    assert!(
+        c_evs
+            .iter()
+            .any(|e| matches!(e, ClientRoomEvent::InGameConfirmed))
+    );
 
     bad_evs.clear();
     bad_schema_client.poll(
@@ -2295,897 +1709,606 @@ fn audit_p1_schema_mismatch_same_poll_freeze_and_stationary_resync_retry() {
 }
 
 #[test]
-fn audit_p2_packer_binding_tiebreak_view_dedup_lifecycle_fairness_and_poll_budget() {
-    let (schemas, comp_id) = make_schema_table();
-    let mut shadow = ShadowTable::new();
-    let e1 = entity(1, 0);
-    let e2 = entity(2, 0);
-    shadow
-        .upsert(
-            &schemas,
-            e1,
-            comp_id,
-            CompletedTick(1),
-            &pack_words([1.0, 0.0, 0.0], 100, 10),
-            false,
-        )
-        .unwrap();
-    shadow
-        .upsert(
-            &schemas,
-            e2,
-            comp_id,
-            CompletedTick(1),
-            &pack_words([2.0, 0.0, 0.0], 90, 20),
-            false,
-        )
-        .unwrap();
-
-    // P2-1: commit_prepared rejects mismatched peer or intervening batch_id without corrupting priority.
-    let mut peer_a = PeerReplicationState::new(PeerId(1));
-    let mut peer_b = PeerReplicationState::new(PeerId(2));
-    let mut prio = PriorityAccumulator::new();
-    let mut packer = MtuStateDatagramPacker::new();
-    let mut buf = [0u8; 256];
-    let prep = packer
-        .prepare_for_peer(
-            &shadow,
-            &schemas,
-            &peer_a,
-            &mut prio,
-            &[PriorityCandidate {
-                entity: e1,
-                component: comp_id,
-                view: ViewMask::PUBLIC,
-                base_relevance: 1000,
-                spawn_gen: 1,
-            }],
-            CompletedTick(1),
-            256,
-            &mut buf,
-        )
-        .unwrap();
-    assert_eq!(prep.record_count, 1);
-    assert_eq!(
-        packer.commit_prepared(&mut peer_b, &mut prio),
-        Err(ReplicationError::PreparedBatchMismatch)
-    );
-    // P2-2: mid-prepare error leaves 0 committable records.
-    let err = packer.prepare_for_peer(
-        &shadow,
-        &SchemaTable::new(), // missing comp_id!
-        &peer_a,
-        &mut prio,
-        &[PriorityCandidate {
-            entity: e1,
-            component: comp_id,
-            view: ViewMask::PUBLIC,
-            base_relevance: 1000,
-            spawn_gen: 1,
-        }],
-        CompletedTick(1),
-        256,
-        &mut buf,
-    );
-    assert!(err.is_err());
-    assert_eq!(packer.commit_prepared(&mut peer_a, &mut prio).unwrap(), 0);
-
-    // P2-3: mtu < 14 with clean entities reports 0 oversized; oversized dirty entity builds debt.
-    let mut clean_peer = PeerReplicationState::new(PeerId(5));
-    let s_clean = packer
-        .pack_for_peer(
-            &shadow,
-            &schemas,
-            &mut clean_peer,
-            &mut prio,
-            &[PriorityCandidate {
-                entity: e1,
-                component: comp_id,
-                view: ViewMask::PUBLIC,
-                base_relevance: 1000,
-                spawn_gen: 1,
-            }],
-            CompletedTick(1),
-            256,
-            &mut buf,
-            |_, _, _| {},
-        )
-        .unwrap();
-    assert_eq!(clean_peer.on_state_ack(s_clean.batch_id, 1), 1);
-    let mut tiny = [0u8; 8];
-    let clean_tiny = packer
-        .prepare_for_peer(
-            &shadow,
-            &schemas,
-            &clean_peer,
-            &mut prio,
-            &[PriorityCandidate {
-                entity: e1,
-                component: comp_id,
-                view: ViewMask::PUBLIC,
-                base_relevance: 1000,
-                spawn_gen: 1,
-            }],
-            CompletedTick(2),
-            8,
-            &mut tiny,
-        )
-        .unwrap();
-    assert_eq!(clean_tiny.oversized_count, 0);
-
-    let mut prio_over = PriorityAccumulator::new();
-    let over_sum = packer
-        .pack_for_peer(
-            &shadow,
-            &schemas,
-            &mut peer_a,
-            &mut prio_over,
-            &[PriorityCandidate {
-                entity: e2,
-                component: comp_id,
-                view: ViewMask::PUBLIC,
-                base_relevance: 500,
-                spawn_gen: 1,
-            }],
-            CompletedTick(2),
-            8,
-            &mut tiny,
-            |_, _, _| {},
-        )
-        .unwrap();
-    assert_eq!(over_sum.oversized_count, 1);
-    assert_eq!(prio_over.inspect(e2, comp_id), Some((500, 1)));
-
-    // P2-4: Saturated `u32::MAX` candidates alternate fairly via `ticks_unsent` tie-breaker!
-    let mut sat_prio = PriorityAccumulator::new();
-    let cands_sat = [
-        PriorityCandidate {
-            entity: e1,
-            component: comp_id,
-            view: ViewMask::PUBLIC,
-            base_relevance: u32::MAX,
-            spawn_gen: 1,
-        },
-        PriorityCandidate {
-            entity: e2,
-            component: comp_id,
-            view: ViewMask::PUBLIC,
-            base_relevance: u32::MAX,
-            spawn_gen: 1,
-        },
-    ];
-    let mut wins = [0u32; 2];
-    for _ in 0..6 {
-        let ranked = sat_prio.accumulate_and_rank(&cands_sat);
-        let winner = ranked[0].entity;
-        sat_prio.mark_sent(winner, comp_id);
-        if winner == e1 {
-            wins[0] += 1;
-        } else {
-            wins[1] += 1;
-        }
-    }
-    assert_eq!(wins, [3, 3], "saturated candidates must alternate fairly");
-
-    // P2-5: Disjoint duplicate views (OWNER vs PUBLIC) intersect to NONE in BOTH orders!
-    let mut disjoint_prio = PriorityAccumulator::new();
-    for pair in [
-        [
-            PriorityCandidate {
-                entity: e1,
-                component: comp_id,
-                view: ViewMask::OWNER,
-                base_relevance: 1000,
-                spawn_gen: 1,
-            },
-            PriorityCandidate {
-                entity: e1,
-                component: comp_id,
-                view: ViewMask::PUBLIC,
-                base_relevance: 1000,
-                spawn_gen: 1,
-            },
-        ],
-        [
-            PriorityCandidate {
-                entity: e1,
-                component: comp_id,
-                view: ViewMask::PUBLIC,
-                base_relevance: 1000,
-                spawn_gen: 1,
-            },
-            PriorityCandidate {
-                entity: e1,
-                component: comp_id,
-                view: ViewMask::OWNER,
-                base_relevance: 1000,
-                spawn_gen: 1,
-            },
-        ],
-    ] {
-        assert!(
-            disjoint_prio.accumulate_and_rank(&pair).is_empty(),
-            "disjoint duplicate views must collapse to empty regardless of input order"
-        );
-    }
-
-    // P2-8, P2-9, P2-10: Failed upsert preserves global despawn tombstone; flapping low-key entity
-    // under max_lifecycle_cmds_per_tick=1 never starves high-key entity; unsent spawn exits cleanly.
-    let mem = InMemoryServerDriver::new(InMemoryConfig::default(), SequentialAuthHook::default());
-    let connector = mem.connector();
-    let mut server = ServerRoom::new(
-        schemas.clone(),
-        ServerRoomConfig {
-            max_lifecycle_cmds_per_tick: 1,
-            ..ServerRoomConfig::default()
-        },
-    );
-    server.add_driver(Box::new(mem));
-    let mut client = ClientRoom::new(
-        connector.connect_local_client(Vec::new()),
-        schemas.clone(),
-        ClientRoomConfig::default(),
-    );
-    let mut s_evs = Vec::new();
-    let mut c_evs = Vec::new();
-    let mut noop = NoopTelemetrySink;
-    let t0 = Timestamp::from_millis(16);
-    server.poll(t0, PollBudget::default(), &mut s_evs);
-    client.poll(t0, PollBudget::default(), &mut c_evs);
-    client.signal_in_game().unwrap();
-    server.poll(t0, PollBudget::default(), &mut s_evs);
-
-    // Global despawn + failed upsert (wrong word len) must NOT allow ghost re-spawn!
-    let ghost = entity(50, 0);
-    server.despawn_entity(ghost);
-    assert!(
-        server
-            .upsert_component(ghost, comp_id, CompletedTick(1), &[1, 2], false)
-            .is_err()
-    );
-
-    // Flapping low-key e1 + persistent high-key e2 under max_lifecycle_cmds_per_tick=1!
-    for tick in 1..=8u64 {
-        let now = Timestamp::from_millis(tick * 16 + 16);
-        server.poll(now, PollBudget::default(), &mut s_evs);
-        server
-            .broadcast_tick(
-                CompletedTick(tick),
-                now,
-                |_, _, vis, _| {
-                    vis.push((ghost, ViewMask::PUBLIC)); // stale host AOI list!
-                    if tick % 2 == 1 {
-                        vis.push((e1, ViewMask::PUBLIC));
-                    }
-                    vis.push((e2, ViewMask::PUBLIC));
-                },
-                &mut noop,
-            )
-            .unwrap();
-        client.poll(now, PollBudget::default(), &mut c_evs);
-    }
-    assert!(
-        !client.is_entity_spawned(ghost),
-        "failed upsert must not clear global despawn tombstone"
-    );
-    assert!(
-        client.is_entity_spawned(e2),
-        "low-key AOI flapping must NOT starve higher-key entity lifecycle scheduling"
-    );
-
-    // P2-13: InMemoryServerDriver & InMemoryClientDriver enforce PollBudget::max_bytes on first event!
-    let mut drv_s =
+fn in_memory_server_driver_preserves_large_session_fairness_under_bytes_exhausted() {
+    let mut srv =
         InMemoryServerDriver::new(InMemoryConfig::default(), SequentialAuthHook::default());
-    let mut drv_c = drv_s.connect_local_client(Vec::new());
+    let conn = srv.connector();
+    let mut ca = conn.connect_local_client(Vec::new());
+    let mut cb = conn.connect_local_client(Vec::new());
+    let mut cc = conn.connect_local_client(Vec::new());
+
     let mut evs = Vec::new();
-    // 0-byte Connected still passes even with max_bytes=0!
-    drv_c.poll(
-        Timestamp::ZERO,
-        &mut evs,
-        PollBudget {
-            max_events: 8,
-            max_bytes: 0,
-        },
-    );
-    assert_eq!(evs.len(), 1);
-    drv_c
-        .try_send(
-            drv_c.session_id(),
-            OutboundMessage::fast_input(vec![1, 2, 3, 4], None),
-        )
+    let now = Timestamp::from_millis(1);
+    srv.poll(now, &mut evs, PollBudget::default());
+    let mut tmp = Vec::new();
+    ca.poll(now, &mut tmp, PollBudget::default());
+    cb.poll(now, &mut tmp, PollBudget::default());
+    cc.poll(now, &mut tmp, PollBudget::default());
+    let sa = ca.session_id();
+    let sb = cb.session_id();
+    let sc = cc.session_id();
+
+    let server_sessions: Vec<SessionId> = evs
+        .iter()
+        .filter_map(|e| match e {
+            TransportEvent::Connected { session, .. } => Some(*session),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(server_sessions.len(), 3);
+    let srv_b = server_sessions[1];
+
+    // Queue 10B on A, 60B on B, 10B on C; continuously refill A and C on every poll under
+    // `max_bytes = 64`. B MUST NOT starve!
+    ca.try_send(sa, OutboundMessage::reliable_ordered(vec![1; 10]))
         .unwrap();
+    cb.try_send(sb, OutboundMessage::reliable_ordered(vec![2; 60]))
+        .unwrap();
+    cc.try_send(sc, OutboundMessage::reliable_ordered(vec![3; 10]))
+        .unwrap();
+
     evs.clear();
-    // Drain Connecting + Connected (0 bytes) first, then verify 4-byte Message is blocked at max_bytes=2!
-    let outcome = drv_s.poll(
-        Timestamp::ZERO,
+    let out1 = srv.poll(
+        now,
         &mut evs,
         PollBudget {
-            max_events: 8,
-            max_bytes: 2,
+            max_events: 16,
+            max_bytes: 64,
         },
     );
-    assert!(outcome.has_pending_work);
+    assert!(out1.has_pending_work);
+    assert_eq!(out1.blocked_event_min_bytes, None);
+    // Poll 1 drains A (10B) and C (10B), deferring B (60B) while saving B as the next cursor!
+    assert_eq!(evs.len(), 2);
+
+    // Refill A and C immediately before Poll 2!
+    ca.try_send(sa, OutboundMessage::reliable_ordered(vec![1; 10]))
+        .unwrap();
+    cc.try_send(sc, OutboundMessage::reliable_ordered(vec![3; 10]))
+        .unwrap();
+
+    evs.clear();
+    let _out2 = srv.poll(
+        now,
+        &mut evs,
+        PollBudget {
+            max_events: 16,
+            max_bytes: 64,
+        },
+    );
     assert!(
-        !evs.iter().any(|e| matches!(e, TransportEvent::Message(_))),
-        "first positive-byte message exceeding max_bytes must not bypass PollBudget::max_bytes"
+        evs.iter()
+            .any(|e| matches!(e, TransportEvent::Message(m) if m.session == srv_b && m.payload.len() == 60)),
+        "session B (60B) must drain on poll 2 instead of starving behind A/C"
     );
 }
 
 #[test]
-fn server_client_room_stateful_baseline_parity_fuzz() {
-    // Universal stateful model oracle across 4 deterministic seeds covering simultaneous:
-    // - moving AND stationary entities
-    // - random view promotions & demotions (PUBLIC / OWNER / PREDICTED / ALL)
-    // - random bidirectional packet loss, reordering, duplication, AND selective ACK dropping
-    // - random local baseline evictions + proactive request_baseline_resync
-    // - random AOI enter/exit flapping
-    // Asserts exact bit-for-bit convergence of EVERY visible field after quiescence!
-    let (schemas, comp_id) = make_schema_table();
+fn transport_mux_filters_blocked_event_min_bytes_against_fresh_budget() {
+    let srv0 = InMemoryServerDriver::new(InMemoryConfig::default(), SequentialAuthHook::default());
+    let srv1 = InMemoryServerDriver::new(InMemoryConfig::default(), SequentialAuthHook::default());
+    let c0_conn = srv0.connector();
+    let c1_conn = srv1.connector();
+    let mut c0 = c0_conn.connect_local_client(Vec::new());
+    let mut c1 = c1_conn.connect_local_client(Vec::new());
 
-    struct SplitMix(u64);
-    impl SplitMix {
-        fn next(&mut self) -> u64 {
-            self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
-            let mut z = self.0;
-            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-            z ^ (z >> 31)
+    let mut mux = TransportMux::new();
+    mux.add_driver(Box::new(srv0));
+    mux.add_driver(Box::new(srv1));
+    let mut evs = Vec::new();
+    let now = Timestamp::from_millis(1);
+    mux.poll(now, &mut evs, PollBudget::default());
+    c0.poll(now, &mut Vec::new(), PollBudget::default());
+    c1.poll(now, &mut Vec::new(), PollBudget::default());
+
+    // Driver 0 sends 40B, Driver 1 sends 50B. Under `max_bytes = 64`, 50B fits a fresh poll so
+    // `blocked_event_min_bytes` MUST be `None` (not `Some(50)`).
+    c0.try_send(
+        c0.session_id(),
+        OutboundMessage::reliable_ordered(vec![0xA; 40]),
+    )
+    .unwrap();
+    c1.try_send(
+        c1.session_id(),
+        OutboundMessage::reliable_ordered(vec![0xB; 50]),
+    )
+    .unwrap();
+
+    evs.clear();
+    let out1 = mux.poll(
+        now,
+        &mut evs,
+        PollBudget {
+            max_events: 16,
+            max_bytes: 64,
+        },
+    );
+    assert_eq!(evs.len(), 1);
+    assert!(out1.has_pending_work);
+    assert_eq!(out1.blocked_event_min_bytes, None);
+
+    // Drain the 50B message, then queue a truly oversized 100B message (> 64B) -> MUST report Some(100)!
+    evs.clear();
+    mux.poll(now, &mut evs, PollBudget::default());
+    assert_eq!(evs.len(), 1);
+    c1.try_send(
+        c1.session_id(),
+        OutboundMessage::reliable_ordered(vec![0xC; 100]),
+    )
+    .unwrap();
+    evs.clear();
+    let out2 = mux.poll(
+        now,
+        &mut evs,
+        PollBudget {
+            max_events: 16,
+            max_bytes: 64,
+        },
+    );
+    assert!(evs.is_empty());
+    assert_eq!(out2.blocked_event_min_bytes, Some(100));
+}
+
+struct ScriptedRoomDriver {
+    inbound: VecDeque<TransportEvent>,
+    staged_outbound: Vec<(SessionId, OutboundMessage)>,
+    flushed_outbound: Vec<(SessionId, OutboundMessage)>,
+    disconnected: Vec<(SessionId, DisconnectReason)>,
+    caps: TransportCapabilities,
+    limits: PayloadLimits,
+    fail_reliable_with: Option<SendError>,
+    fail_fast_with: Option<SendError>,
+}
+
+impl Default for ScriptedRoomDriver {
+    fn default() -> Self {
+        Self {
+            inbound: VecDeque::new(),
+            staged_outbound: Vec::new(),
+            flushed_outbound: Vec::new(),
+            disconnected: Vec::new(),
+            caps: test_caps(UnreliableCapability::Datagram),
+            limits: PayloadLimits::default(),
+            fail_reliable_with: None,
+            fail_fast_with: None,
         }
-        fn pct(&mut self, p: u64) -> bool {
-            (self.next() % 100) < p
+    }
+}
+
+impl TransportDriver for ScriptedRoomDriver {
+    fn poll(
+        &mut self,
+        _now: Timestamp,
+        events: &mut Vec<TransportEvent>,
+        budget: PollBudget,
+    ) -> PollOutcome {
+        drain_session_fenced_events(
+            &mut self.inbound,
+            budget,
+            TransportEvent::session_id,
+            TransportEvent::budget_bytes,
+            |ev| events.push(ev),
+        )
+    }
+
+    fn try_send(
+        &mut self,
+        session: SessionId,
+        message: OutboundMessage,
+    ) -> Result<(), RejectedMessage> {
+        if message.lane == Lane::ReliableOrdered
+            && let Some(err) = self.fail_reliable_with
+        {
+            return Err(RejectedMessage {
+                message,
+                error: err,
+            });
         }
+        if message.lane == Lane::UnreliableFast
+            && let Some(err) = self.fail_fast_with
+        {
+            return Err(RejectedMessage {
+                message,
+                error: err,
+            });
+        }
+        self.staged_outbound.push((session, message));
+        Ok(())
     }
 
-    struct ChaosBridge {
-        rng: SplitMix,
-        chaos_enabled: bool,
-        to_client_lane0: Vec<(u64, Vec<u8>)>,
-        to_server_lane0: Vec<(u64, Vec<u8>)>,
-        to_client_lane2: Vec<Vec<u8>>,
-        to_server_lane2: Vec<Vec<u8>>,
+    fn capabilities(&self, _session: SessionId) -> Option<TransportCapabilities> {
+        Some(self.caps)
     }
 
-    struct ChaosEndpoint {
-        is_server: bool,
-        connected_sent: bool,
-        sid: SessionId,
-        bridge: Rc<RefCell<ChaosBridge>>,
+    fn payload_limits(&self, _session: SessionId) -> Option<PayloadLimits> {
+        Some(self.limits)
     }
 
-    impl TransportDriver for ChaosEndpoint {
+    fn telemetry(&self, _session: SessionId) -> Option<TransportTelemetry> {
+        None
+    }
+
+    fn flush(&mut self, _now: Timestamp) {
+        self.flushed_outbound.append(&mut self.staged_outbound);
+    }
+
+    fn disconnect(&mut self, session: SessionId, reason: DisconnectReason) {
+        self.disconnected.push((session, reason));
+    }
+}
+
+#[test]
+fn server_room_poll_flushes_ack_rejects_server_peer_id_and_fails_closed_on_fatal_ack() {
+    let (schemas, _) = make_schema_table();
+    let fp = schemas.fingerprint();
+
+    // 1. Flush-gated driver: `ServerRoom::poll` alone MUST flush `WIRE_TAG_SERVER_IN_GAME_ACK`
+    //    and `WIRE_TAG_CLOCK_PONG` without needing `broadcast_tick`, AND reject `PeerId::SERVER`.
+    let s1 = SessionId::new(1, 1);
+    let s_bad = SessionId::new(2, 1);
+    let mut in_game_msg = vec![WIRE_TAG_CLIENT_IN_GAME];
+    in_game_msg.extend_from_slice(&fp.0);
+    let mut ping_msg = vec![WIRE_TAG_CLOCK_PING];
+    ping_msg.extend_from_slice(&1234u64.to_le_bytes());
+
+    let shared_flushed = Rc::new(RefCell::new(Vec::<(SessionId, OutboundMessage)>::new()));
+    let shared_disc = Rc::new(RefCell::new(Vec::<(SessionId, DisconnectReason)>::new()));
+
+    struct SharedFlushDriver {
+        inner: ScriptedRoomDriver,
+        flushed: Rc<RefCell<Vec<(SessionId, OutboundMessage)>>>,
+        disc: Rc<RefCell<Vec<(SessionId, DisconnectReason)>>>,
+    }
+    impl TransportDriver for SharedFlushDriver {
         fn poll(
             &mut self,
             now: Timestamp,
             events: &mut Vec<TransportEvent>,
-            _budget: PollBudget,
-        ) -> reelback_core::PollOutcome {
-            if !self.connected_sent {
-                self.connected_sent = true;
-                events.push(TransportEvent::Connected {
-                    session: self.sid,
-                    capabilities: reelback_core::TransportCapabilities {
-                        unreliable: reelback_core::UnreliableCapability::Datagram,
-                        bulk: reelback_core::BulkCapability::IndependentStreams,
-                        reliability_owner: [
-                            reelback_core::ReliabilityOwner::None,
-                            reelback_core::ReliabilityOwner::Native,
-                            reelback_core::ReliabilityOwner::Native,
-                        ],
-                        max_reliable_message: PayloadLimits::default().max_reliable_message,
-                        encrypted: true,
-                        native_telemetry: true,
-                    },
-                    limits: PayloadLimits::default(),
-                });
-            }
-            let mut b = self.bridge.borrow_mut();
-            let lane2 = if self.is_server {
-                &mut b.to_server_lane2
-            } else {
-                &mut b.to_client_lane2
-            };
-            for payload in lane2.drain(..) {
-                events.push(TransportEvent::Message(reelback_core::InboundMessage {
-                    session: self.sid,
-                    lane: Lane::ReliableOrdered,
-                    received_at: now,
-                    payload,
-                }));
-            }
-            let lane0 = if self.is_server {
-                &mut b.to_server_lane0
-            } else {
-                &mut b.to_client_lane0
-            };
-            let mut remaining = Vec::new();
-            let mut due = Vec::new();
-            for (deliver_us, payload) in lane0.drain(..) {
-                if deliver_us <= now.as_micros() {
-                    due.push(payload);
-                } else {
-                    remaining.push((deliver_us, payload));
-                }
-            }
-            *lane0 = remaining;
-            for payload in due {
-                events.push(TransportEvent::Message(reelback_core::InboundMessage {
-                    session: self.sid,
-                    lane: Lane::UnreliableFast,
-                    received_at: now,
-                    payload,
-                }));
-            }
-            reelback_core::PollOutcome::default()
+            budget: PollBudget,
+        ) -> PollOutcome {
+            self.inner.poll(now, events, budget)
         }
-
         fn try_send(
             &mut self,
-            _session: SessionId,
+            session: SessionId,
             message: OutboundMessage,
-        ) -> Result<(), reelback_core::RejectedMessage> {
-            let mut b = self.bridge.borrow_mut();
-            if message.lane == Lane::ReliableOrdered {
-                if self.is_server {
-                    b.to_client_lane2.push(message.payload);
-                } else {
-                    b.to_server_lane2.push(message.payload);
-                }
-                return Ok(());
-            }
-            // Lane 0 chaos: drop 20% (including ACKs & BaselineMissing!), reorder up to 80 ms, dup 10%!
-            if b.chaos_enabled && b.rng.pct(20) {
-                return Ok(());
-            }
-            let delay_us = if b.chaos_enabled {
-                (b.rng.next() % 5) * 16_000
-            } else {
-                0
-            };
-            let dup = b.chaos_enabled && b.rng.pct(10);
-            let dup_delay = delay_us + 32_000;
-            let q = if self.is_server {
-                &mut b.to_client_lane0
-            } else {
-                &mut b.to_server_lane0
-            };
-            q.push((delay_us, message.payload.clone()));
-            if dup {
-                q.push((dup_delay, message.payload));
-            }
-            Ok(())
+        ) -> Result<(), RejectedMessage> {
+            self.inner.try_send(session, message)
         }
-
-        fn capabilities(
-            &self,
-            _session: SessionId,
-        ) -> Option<reelback_core::TransportCapabilities> {
-            Some(reelback_core::TransportCapabilities {
-                unreliable: reelback_core::UnreliableCapability::Datagram,
-                bulk: reelback_core::BulkCapability::IndependentStreams,
-                reliability_owner: [
-                    reelback_core::ReliabilityOwner::None,
-                    reelback_core::ReliabilityOwner::Native,
-                    reelback_core::ReliabilityOwner::Native,
-                ],
-                max_reliable_message: PayloadLimits::default().max_reliable_message,
-                encrypted: true,
-                native_telemetry: true,
-            })
+        fn capabilities(&self, session: SessionId) -> Option<TransportCapabilities> {
+            self.inner.capabilities(session)
         }
-        fn payload_limits(&self, _session: SessionId) -> Option<PayloadLimits> {
-            Some(PayloadLimits::default())
+        fn payload_limits(&self, session: SessionId) -> Option<PayloadLimits> {
+            self.inner.payload_limits(session)
         }
-        fn telemetry(&self, _session: SessionId) -> Option<reelback_core::TransportTelemetry> {
-            Some(reelback_core::TransportTelemetry::default())
+        fn telemetry(&self, session: SessionId) -> Option<TransportTelemetry> {
+            self.inner.telemetry(session)
         }
-        fn flush(&mut self, _now: Timestamp) {}
-        fn disconnect(&mut self, _session: SessionId, _reason: DisconnectReason) {}
-    }
-
-    let view_palette = [
-        ViewMask::PUBLIC,
-        ViewMask::PUBLIC.union(ViewMask::OWNER),
-        ViewMask::PUBLIC.union(ViewMask::PREDICTED),
-        ViewMask::ALL,
-    ];
-
-    for seed in [0xA11C_0001u64, 0xB22D_0002, 0xC33E_0003, 0xD44F_0004] {
-        let bridge = Rc::new(RefCell::new(ChaosBridge {
-            rng: SplitMix(seed),
-            chaos_enabled: true,
-            to_client_lane0: Vec::new(),
-            to_server_lane0: Vec::new(),
-            to_client_lane2: Vec::new(),
-            to_server_lane2: Vec::new(),
-        }));
-        let mut server = ServerRoom::new(
-            schemas.clone(),
-            ServerRoomConfig {
-                max_datagram_bytes: 260, // tight MTU forcing multi-tick deferral!
-                ..ServerRoomConfig::default()
-            },
-        );
-        server.add_driver(Box::new(ChaosEndpoint {
-            is_server: true,
-            connected_sent: false,
-            sid: SessionId::new(1, 1),
-            bridge: Rc::clone(&bridge),
-        }));
-        let mut client = ClientRoom::new(
-            ChaosEndpoint {
-                is_server: false,
-                connected_sent: false,
-                sid: SessionId::new(1, 1),
-                bridge: Rc::clone(&bridge),
-            },
-            schemas.clone(),
-            ClientRoomConfig::default(),
-        );
-
-        let ents: Vec<EntityKey> = (1..=8u64).map(|id| entity(id, 0)).collect();
-        let mut views = [ViewMask::PUBLIC; 8];
-        let mut in_scope = [true; 8];
-        let mut rng = SplitMix(seed ^ 0x55AA_55AA);
-        let mut s_evs = Vec::new();
-        let mut c_evs = Vec::new();
-        let mut noop = NoopTelemetrySink;
-
-        // Seed initial state (entities 6, 7 stay STATIONARY after tick 1!).
-        for (idx, &e) in ents.iter().enumerate() {
-            server
-                .upsert_component(
-                    e,
-                    comp_id,
-                    CompletedTick(1),
-                    &pack_words_full(
-                        [idx as f64 * 2.0, 1.0, 0.0],
-                        100 + idx as u32,
-                        20 + idx as u32,
-                        40 + idx as u32,
-                    ),
-                    idx >= 6,
-                )
-                .unwrap();
+        fn flush(&mut self, now: Timestamp) {
+            self.inner.flush(now);
+            self.flushed
+                .borrow_mut()
+                .append(&mut self.inner.flushed_outbound);
         }
-
-        // Chaos phase: 160 ticks of concurrent mutations, view toggles, evictions, and AOI flaps.
-        let mut now_ms = 0u64;
-        for tick in 1..=160u64 {
-            now_ms += 16;
-            let now = Timestamp::from_millis(now_ms);
-            // Offset queued packet delivery timestamps to absolute clock inside bridge.
-            {
-                let mut b = bridge.borrow_mut();
-                for (t, _) in &mut b.to_client_lane0 {
-                    if *t < 100_000 {
-                        *t += now.as_micros();
-                    }
-                }
-                for (t, _) in &mut b.to_server_lane0 {
-                    if *t < 100_000 {
-                        *t += now.as_micros();
-                    }
-                }
-            }
-
-            // Mutate moving entities (0..6); keep entities 6..8 stationary!
-            for (idx, &ent) in ents.iter().enumerate().take(6) {
-                if rng.pct(50) {
-                    let w = pack_words_full(
-                        [
-                            idx as f64 * 2.0 + tick as f64 * 0.125,
-                            1.0,
-                            (tick % 7) as f64 * 0.25,
-                        ],
-                        (100 + (tick as u32 + idx as u32)) % 1000,
-                        ((tick as u32 * 3 + idx as u32) % 250) + 1,
-                        ((tick as u32 * 5 + idx as u32) % 250) + 1,
-                    );
-                    server
-                        .upsert_component(ent, comp_id, CompletedTick(tick), &w, false)
-                        .unwrap();
-                }
-            }
-            if tick % 7 == 0 {
-                let idx = (rng.next() as usize) % 8;
-                views[idx] = view_palette[(rng.next() as usize) % view_palette.len()];
-            }
-            if tick % 13 == 0 {
-                let idx = (rng.next() as usize) % 5; // flap entities 0..5
-                in_scope[idx] = !in_scope[idx];
-            }
-            if tick % 19 == 0 {
-                let idx = (rng.next() as usize) % 8;
-                if client.evict_local_baseline(ents[idx], comp_id) {
-                    let _ = client.request_baseline_resync(ents[idx], comp_id);
-                }
-            }
-
-            server.poll(now, PollBudget::default(), &mut s_evs);
-            client.poll(now, PollBudget::default(), &mut c_evs);
-            if client.session_id().is_some() && client.stage() == PeerStage::Loading {
-                client.signal_in_game().unwrap();
-            }
-            server
-                .broadcast_tick(
-                    CompletedTick(tick),
-                    now,
-                    |_, _, vis, cands| {
-                        for idx in 0..8usize {
-                            if in_scope[idx] {
-                                vis.push((ents[idx], views[idx]));
-                                cands.push(PriorityCandidate {
-                                    entity: ents[idx],
-                                    component: comp_id,
-                                    view: views[idx],
-                                    base_relevance: 500 + (idx as u32) * 100,
-                                    spawn_gen: 0,
-                                });
-                            }
-                        }
-                    },
-                    &mut noop,
-                )
-                .unwrap();
-        }
-
-        // Quiescence phase: disable loss/reordering, keep all 8 entities in scope at stable views
-        // (including promoting stationary entities to wide views!), and verify 100% exact convergence!
-        bridge.borrow_mut().chaos_enabled = false;
-        for tick in 161..=220u64 {
-            now_ms += 25; // advance past backoff retry intervals so dropped resyncs fire cleanly!
-            let now = Timestamp::from_millis(now_ms);
-            server.poll(now, PollBudget::default(), &mut s_evs);
-            client.poll(now, PollBudget::default(), &mut c_evs);
-            server
-                .broadcast_tick(
-                    CompletedTick(tick),
-                    now,
-                    |_, _, vis, cands| {
-                        for idx in 0..8usize {
-                            vis.push((ents[idx], views[idx]));
-                            cands.push(PriorityCandidate {
-                                entity: ents[idx],
-                                component: comp_id,
-                                view: views[idx],
-                                base_relevance: 1000,
-                                spawn_gen: 0,
-                            });
-                        }
-                    },
-                    &mut noop,
-                )
-                .unwrap();
-        }
-
-        let schema = schemas.get(comp_id).unwrap();
-        for (idx, &e) in ents.iter().enumerate() {
-            assert!(
-                client.is_entity_spawned(e),
-                "seed={seed:#x} entity {idx} must be spawned after quiescence"
-            );
-            let srv_w = server.shadow().latest_words(e, comp_id).unwrap();
-            let cli_w = client
-                .latest_component_words(e, comp_id)
-                .unwrap_or_else(|| {
-                    panic!(
-                        "seed={seed:#x} entity {idx} missing materialized baseline after quiescence"
-                    )
-                });
-            let mut rem = schema.fields_for_view(views[idx]);
-            while rem != 0 {
-                let f_idx = rem.trailing_zeros() as usize;
-                rem &= rem - 1;
-                let off = schema.field_word_offset(f_idx).unwrap();
-                let wc = usize::from(schema.fields()[f_idx].kind.word_count());
-                assert_eq!(
-                    &cli_w[off..off + wc],
-                    &srv_w[off..off + wc],
-                    "seed={seed:#x} entity {idx} field {f_idx} diverged under view {:?}",
-                    views[idx]
-                );
-            }
+        fn disconnect(&mut self, session: SessionId, reason: DisconnectReason) {
+            self.inner.disconnect(session, reason);
+            self.disc.borrow_mut().push((session, reason));
         }
     }
+
+    let mut drv = ScriptedRoomDriver::default();
+    drv.inbound.push_back(TransportEvent::Connected {
+        session: s_bad,
+        peer_id: Some(PeerId::SERVER),
+        capabilities: test_caps(UnreliableCapability::Datagram),
+        limits: PayloadLimits::default(),
+    });
+    drv.inbound.push_back(TransportEvent::Connected {
+        session: s1,
+        peer_id: Some(PeerId(7)),
+        capabilities: test_caps(UnreliableCapability::Datagram),
+        limits: PayloadLimits::default(),
+    });
+    drv.inbound
+        .push_back(TransportEvent::Message(InboundMessage {
+            session: s1,
+            lane: Lane::ReliableOrdered,
+            received_at: Timestamp::from_millis(10),
+            payload: in_game_msg.clone(),
+        }));
+    drv.inbound
+        .push_back(TransportEvent::Message(InboundMessage {
+            session: s1,
+            lane: Lane::UnreliableFast,
+            received_at: Timestamp::from_millis(10),
+            payload: ping_msg,
+        }));
+
+    let mut server = ServerRoom::new(schemas.clone(), ServerRoomConfig::default());
+    server.add_driver(Box::new(SharedFlushDriver {
+        inner: drv,
+        flushed: Rc::clone(&shared_flushed),
+        disc: Rc::clone(&shared_disc),
+    }));
+    let mut s_evs = Vec::new();
+    server.poll(
+        Timestamp::from_millis(10),
+        PollBudget::default(),
+        &mut s_evs,
+    );
+
+    // Reserved PeerId::SERVER rejected with AuthRejected(403).
+    assert_eq!(
+        shared_disc.borrow().as_slice(),
+        &[(s_bad, DisconnectReason::AuthRejected(403))]
+    );
+    // Peer 7 promoted to InGame AND both ACK + PONG were flushed directly by `ServerRoom::poll()`!
+    assert_eq!(server.in_game_peer_count(), 1);
+    assert!(shared_flushed.borrow().iter().any(
+        |(_, m)| m.lane == Lane::ReliableOrdered && m.payload == [WIRE_TAG_SERVER_IN_GAME_ACK]
+    ));
+    assert!(
+        shared_flushed
+            .borrow()
+            .iter()
+            .any(|(_, m)| m.lane == Lane::UnreliableFast
+                && m.payload.first() == Some(&WIRE_TAG_CLOCK_PONG))
+    );
+
+    // 2. Fatal non-WouldBlock ACK failure: server MUST fail closed and NEVER promote to InGame!
+    let fatal_disc = Rc::new(RefCell::new(Vec::<(SessionId, DisconnectReason)>::new()));
+    let mut fatal_drv = ScriptedRoomDriver {
+        fail_reliable_with: Some(SendError::TooLarge {
+            actual: 1,
+            maximum: 0,
+        }),
+        ..ScriptedRoomDriver::default()
+    };
+    fatal_drv.inbound.push_back(TransportEvent::Connected {
+        session: s1,
+        peer_id: Some(PeerId(9)),
+        capabilities: test_caps(UnreliableCapability::Datagram),
+        limits: PayloadLimits::default(),
+    });
+    fatal_drv
+        .inbound
+        .push_back(TransportEvent::Message(InboundMessage {
+            session: s1,
+            lane: Lane::ReliableOrdered,
+            received_at: Timestamp::from_millis(20),
+            payload: in_game_msg,
+        }));
+    let mut fatal_server = ServerRoom::new(schemas, ServerRoomConfig::default());
+    fatal_server.add_driver(Box::new(SharedFlushDriver {
+        inner: fatal_drv,
+        flushed: Rc::new(RefCell::new(Vec::new())),
+        disc: Rc::clone(&fatal_disc),
+    }));
+    s_evs.clear();
+    fatal_server.poll(
+        Timestamp::from_millis(20),
+        PollBudget::default(),
+        &mut s_evs,
+    );
+    assert_eq!(fatal_server.in_game_peer_count(), 0);
+    assert!(
+        !s_evs
+            .iter()
+            .any(|e| matches!(e, ServerRoomEvent::PeerInGame { .. })),
+        "fatal ACK error must never emit PeerInGame"
+    );
+    assert_eq!(
+        fatal_disc.borrow().as_slice(),
+        &[(s1, DisconnectReason::TransportFault(0x4947))]
+    );
 }
 
 #[test]
-fn host_ergonomics_typed_replicate_app_messages_peer_control_and_clock_dilation() {
-    #[derive(Debug, Clone, PartialEq, Eq)]
-    struct ToyActor {
-        hp: u32,
-        ammo: u32,
-    }
-    static TOY_FIELDS: [FieldDesc; 2] = [
-        FieldDesc::new("hp", FieldKind::BoundedU32 { min: 0, max: 1000 })
-            .with_view(ViewMask::PUBLIC)
-            .with_residual_bits(6),
-        FieldDesc::new("ammo", FieldKind::BoundedU32 { min: 0, max: 255 })
-            .with_view(ViewMask::OWNER),
-    ];
-    impl reelback_wire::ReplicateShadow for ToyActor {
-        fn component_schema() -> Result<ComponentSchema, EncodeError> {
-            ComponentSchema::new("ToyActor", 1, &TOY_FIELDS)
-        }
-        fn word_count() -> Result<usize, EncodeError> {
-            Ok(2)
-        }
-        fn encode_shadow(&self, words: &mut [u32]) -> Result<(), EncodeError> {
-            words[0] = self.hp;
-            words[1] = self.ammo;
-            Ok(())
-        }
-        fn decode_shadow(words: &[u32]) -> Result<Self, DecodeError> {
-            Ok(Self {
-                hp: words[0],
-                ammo: words[1],
-            })
-        }
-        fn apply_shadow_for_view(
-            &mut self,
-            words: &[u32],
-            view: ViewMask,
-        ) -> Result<(), DecodeError> {
-            if (view.0 & ViewMask::PUBLIC.0) != 0 {
-                self.hp = words[0];
-            }
-            if (view.0 & ViewMask::OWNER.0) != 0 {
-                self.ammo = words[1];
-            }
-            Ok(())
-        }
-    }
-
-    let mut schemas = SchemaTable::new();
-    let comp_id = schemas.register_replicated::<ToyActor>().unwrap();
-
-    let mem = InMemoryServerDriver::new(InMemoryConfig::default(), SequentialAuthHook::default());
-    let connector = mem.connector();
-    let mut server = ServerRoom::new(schemas.clone(), ServerRoomConfig::default());
-    server.add_driver(Box::new(mem));
-    let mut client = ClientRoom::new(
-        connector.connect_local_client(Vec::new()),
-        schemas,
-        ClientRoomConfig::default(),
-    );
-
-    let (mut s_evs, mut c_evs, mut noop) = (Vec::new(), Vec::new(), NoopTelemetrySink);
-    let t0 = Timestamp::from_millis(16);
-    server.poll(t0, PollBudget::default(), &mut s_evs);
-    client.poll(t0, PollBudget::default(), &mut c_evs);
-
-    // Loading peer MUST NOT receive app messages before entering InGame.
+fn client_room_hardens_early_bulk_app_msg_unsolicited_ack_mtu_pause_and_scope_ack_overflow() {
+    let (schemas, comp_id) = make_schema_table();
     let sid = SessionId::new(1, 1);
-    assert_eq!(
-        server.send_app_message(sid, Lane::ReliableOrdered, b"early"),
-        Err(SendError::NotConnected)
+    let mut drv = ScriptedRoomDriver {
+        caps: test_caps(UnreliableCapability::Datagram),
+        limits: PayloadLimits::default(),
+        ..ScriptedRoomDriver::default()
+    };
+    drv.inbound.push_back(TransportEvent::Connected {
+        session: sid,
+        peer_id: None,
+        capabilities: drv.caps,
+        limits: drv.limits,
+    });
+    // Unsolicited `WIRE_TAG_SERVER_IN_GAME_ACK` while still in `Loading` MUST be ignored!
+    drv.inbound
+        .push_back(TransportEvent::Message(InboundMessage {
+            session: sid,
+            lane: Lane::ReliableOrdered,
+            received_at: Timestamp::from_millis(1),
+            payload: vec![WIRE_TAG_SERVER_IN_GAME_ACK],
+        }));
+
+    let mut client = ClientRoom::new(drv, schemas, ClientRoomConfig::default());
+    let mut c_evs = Vec::new();
+    client.poll(Timestamp::from_millis(1), PollBudget::default(), &mut c_evs);
+    assert_eq!(client.stage(), PeerStage::Loading);
+    assert!(
+        !c_evs
+            .iter()
+            .any(|e| matches!(e, ClientRoomEvent::InGameConfirmed))
     );
 
+    // Enter `Entering`, receive a `Lane::ReliableBulk` hot-join `AppMessage` BEFORE `InGameAck`.
     client.signal_in_game().unwrap();
-    server.poll(t0, PollBudget::default(), &mut s_evs);
-    let peers: Vec<(SessionId, PeerId)> = server.in_game_peers().collect();
-    assert_eq!(peers.len(), 1);
-    let (active_sid, active_peer) = peers[0];
-    assert_eq!(server.session_for_peer(active_peer), Some(active_sid));
-    assert!(server.peer_telemetry(active_sid).is_some());
-    assert!(server.peer_limits(active_sid).is_some());
-
-    // Bidirectional AppMessageReceived across Lane::ReliableOrdered and Lane::ReliableBulk!
-    server
-        .send_app_message(active_sid, Lane::ReliableOrdered, b"rpc:start")
-        .unwrap();
-    server
-        .send_app_message(active_sid, Lane::ReliableBulk, b"BARYXWLDv1-blob")
-        .unwrap();
+    assert_eq!(client.stage(), PeerStage::Entering);
+    let mut bulk_app = vec![WIRE_TAG_APP_MESSAGE];
+    bulk_app.extend_from_slice(b"hot-join-checkpoint");
     client
-        .send_app_message(Lane::ReliableOrdered, b"rpc:ready")
-        .unwrap();
+        .driver_mut()
+        .inbound
+        .push_back(TransportEvent::Message(InboundMessage {
+            session: sid,
+            lane: Lane::ReliableBulk,
+            received_at: Timestamp::from_millis(2),
+            payload: bulk_app,
+        }));
+    c_evs.clear();
+    client.poll(Timestamp::from_millis(2), PollBudget::default(), &mut c_evs);
+    assert_eq!(client.stage(), PeerStage::Entering);
+    assert!(
+        c_evs.is_empty(),
+        "early ReliableBulk AppMessage must buffer during Entering instead of emitting early"
+    );
+
+    // Now `WIRE_TAG_SERVER_IN_GAME_ACK` arrives -> emits `InGameConfirmed` FIRST, then buffered checkpoint!
+    client
+        .driver_mut()
+        .inbound
+        .push_back(TransportEvent::Message(InboundMessage {
+            session: sid,
+            lane: Lane::ReliableOrdered,
+            received_at: Timestamp::from_millis(3),
+            payload: vec![WIRE_TAG_SERVER_IN_GAME_ACK],
+        }));
+    c_evs.clear();
+    client.poll(Timestamp::from_millis(3), PollBudget::default(), &mut c_evs);
+    assert_eq!(client.stage(), PeerStage::InGame);
+    assert_eq!(c_evs.len(), 2);
+    assert!(matches!(c_evs[0], ClientRoomEvent::InGameConfirmed));
+    assert!(matches!(
+        &c_evs[1],
+        ClientRoomEvent::AppMessageReceived {
+            lane: Lane::ReliableBulk,
+            payload,
+        } if payload == b"hot-join-checkpoint"
+    ));
+
+    // Capabilities refresh on `PayloadLimitsChanged` + `BaselineMissing` pauses on `UnsupportedLane`!
+    client.driver_mut().caps.unreliable = UnreliableCapability::Unsupported;
+    client.driver_mut().fail_fast_with = Some(SendError::UnsupportedLane);
+    let zero_mtu = PayloadLimits {
+        max_unreliable_payload: 0,
+        revision: 2,
+        ..PayloadLimits::default()
+    };
+    client.driver_mut().limits = zero_mtu;
+    client
+        .driver_mut()
+        .inbound
+        .push_back(TransportEvent::PayloadLimitsChanged {
+            session: sid,
+            limits: zero_mtu,
+        });
+    assert!(client.request_baseline_resync(entity(55, 0), comp_id));
+    c_evs.clear();
+    let paused_out = client.poll(Timestamp::from_millis(4), PollBudget::default(), &mut c_evs);
+    assert_eq!(
+        client.capabilities().unwrap().unreliable,
+        UnreliableCapability::Unsupported
+    );
+    assert!(!paused_out.has_pending_work);
+    assert_eq!(paused_out.next_wakeup, None);
+
+    // Recover MTU > 0 -> capabilities refresh back to Datagram AND BaselineMissing resumes!
+    client.driver_mut().caps.unreliable = UnreliableCapability::Datagram;
+    client.driver_mut().fail_fast_with = None;
+    let recovered_mtu = PayloadLimits {
+        max_unreliable_payload: 1150,
+        revision: 3,
+        ..PayloadLimits::default()
+    };
+    client.driver_mut().limits = recovered_mtu;
+    client
+        .driver_mut()
+        .inbound
+        .push_back(TransportEvent::PayloadLimitsChanged {
+            session: sid,
+            limits: recovered_mtu,
+        });
+    c_evs.clear();
+    let resumed_out = client.poll(Timestamp::from_millis(5), PollBudget::default(), &mut c_evs);
+    assert_eq!(
+        client.capabilities().unwrap().unreliable,
+        UnreliableCapability::Datagram
+    );
+    assert!(
+        c_evs
+            .iter()
+            .any(|e| matches!(e, ClientRoomEvent::BaselineMissingSent { .. })),
+        "paused BaselineMissing must resume once MTU recovers"
+    );
+    assert!(resumed_out.next_wakeup.is_some());
+
+    // ScopeAck overflow check BEFORE mutating `spawned` + immediate disconnect freeze within same poll!
+    client.driver_mut().fail_reliable_with = Some(SendError::WouldBlock);
+    let mut batch = Vec::new();
+    let mut make_spawn_batch = |start: u64, count: u64| {
+        batch.clear();
+        batch.push(WIRE_TAG_SCOPE_LIFECYCLE);
+        batch.extend_from_slice(&(count as u16).to_le_bytes());
+        for i in start..(start + count) {
+            batch.push(0); // Spawn kind
+            batch.extend_from_slice(&i.to_le_bytes()); // network_id
+            batch.extend_from_slice(&0u32.to_le_bytes()); // incarnation
+            batch.extend_from_slice(&1u64.to_le_bytes()); // spawn_gen
+            batch.push(ViewMask::PUBLIC.0);
+        }
+        batch.clone()
+    };
+    // Queue 4096 distinct spawns (16 * 256) to hit `MAX_PENDING_SCOPE_ACKS` exactly.
+    for chunk_idx in 0..16u64 {
+        let p = make_spawn_batch(1 + chunk_idx * 256, 256);
+        client
+            .driver_mut()
+            .inbound
+            .push_back(TransportEvent::Message(InboundMessage {
+                session: sid,
+                lane: Lane::ReliableOrdered,
+                received_at: Timestamp::from_millis(10),
+                payload: p,
+            }));
+    }
+    // 4097th spawn followed immediately by an AppMessage in the SAME poll batch!
+    let overflow_spawn = make_spawn_batch(4097, 1);
+    client
+        .driver_mut()
+        .inbound
+        .push_back(TransportEvent::Message(InboundMessage {
+            session: sid,
+            lane: Lane::ReliableOrdered,
+            received_at: Timestamp::from_millis(10),
+            payload: overflow_spawn,
+        }));
+    let mut trailing_app = vec![WIRE_TAG_APP_MESSAGE];
+    trailing_app.extend_from_slice(b"must-be-frozen");
+    client
+        .driver_mut()
+        .inbound
+        .push_back(TransportEvent::Message(InboundMessage {
+            session: sid,
+            lane: Lane::ReliableOrdered,
+            received_at: Timestamp::from_millis(10),
+            payload: trailing_app,
+        }));
 
     c_evs.clear();
     client.poll(
-        Timestamp::from_millis(32),
+        Timestamp::from_millis(10),
         PollBudget::default(),
         &mut c_evs,
     );
-    assert!(c_evs.iter().any(|e| matches!(
-        e,
-        ClientRoomEvent::AppMessageReceived { lane: Lane::ReliableOrdered, payload } if payload == b"rpc:start"
-    )));
-    assert!(c_evs.iter().any(|e| matches!(
-        e,
-        ClientRoomEvent::AppMessageReceived { lane: Lane::ReliableBulk, payload } if payload == b"BARYXWLDv1-blob"
-    )));
-
-    s_evs.clear();
-    server.poll(
-        Timestamp::from_millis(32),
-        PollBudget::default(),
-        &mut s_evs,
-    );
-    assert!(s_evs.iter().any(|e| matches!(
-        e,
-        ServerRoomEvent::AppMessageReceived { lane: Lane::ReliableOrdered, payload, .. } if payload == b"rpc:ready"
-    )));
-
-    // Typed `upsert_replicated` + partial-view `apply_replicated_at_rev` preserves hidden OWNER ammo!
-    let e = entity(42, 0);
-    assert!(server.warm_peer_priority(active_sid, e, comp_id));
-    server
-        .upsert_replicated(
-            e,
-            comp_id,
-            CompletedTick(10),
-            &ToyActor { hp: 750, ammo: 30 },
-            false,
-        )
-        .unwrap();
-    let mut last_rev = None;
-    for tick in 10..=13u64 {
-        let now = Timestamp::from_millis(tick * 16);
-        server.poll(now, PollBudget::default(), &mut s_evs);
-        server
-            .broadcast_tick(
-                CompletedTick(tick),
-                now,
-                |_, _, vis, cands| {
-                    vis.push((e, ViewMask::PUBLIC));
-                    cands.push(PriorityCandidate {
-                        entity: e,
-                        component: comp_id,
-                        view: ViewMask::PUBLIC,
-                        base_relevance: 2000,
-                        spawn_gen: 0,
-                    });
-                },
-                &mut noop,
-            )
-            .unwrap();
-        c_evs.clear();
-        client.poll(now, PollBudget::default(), &mut c_evs);
-        for ev in &c_evs {
-            if let ClientRoomEvent::ComponentUpdated { rev, .. } = ev {
-                last_rev = Some(*rev);
-            }
-        }
-    }
-    let rev = last_rev.expect("component update must materialize");
-    let mut spectator_view = ToyActor { hp: 0, ammo: 99 };
+    assert_eq!(client.spawned_entity_count(), 4096);
     assert!(
-        client
-            .apply_replicated_at_rev(e, comp_id, rev, ViewMask::PUBLIC, &mut spectator_view)
-            .unwrap()
+        !client.is_entity_spawned(entity(4097, 0)),
+        "4097th entity must NOT be mutated into `spawned` on ScopeAck overflow"
     );
-    assert_eq!(spectator_view, ToyActor { hp: 750, ammo: 99 });
-
-    // Clock ping -> recommended_render_tick / recommended_input_lead_ticks / update_clock_dilation.
-    client.send_clock_ping(Timestamp::from_millis(300)).unwrap();
-    server.poll(
-        Timestamp::from_millis(350),
-        PollBudget::default(),
-        &mut s_evs,
-    );
-    client.poll(
-        Timestamp::from_millis(400),
-        PollBudget::default(),
-        &mut c_evs,
-    );
-    assert!(client.recommended_render_tick().is_some());
-    assert!(client.recommended_input_lead_ticks(16_667) >= 2);
-    // Repeatedly behind target -> dilation speeds up (> 1000 permille) after streak!
-    let mut speed = 1000;
-    for _ in 0..4 {
-        speed = client.update_clock_dilation(0, 16_667);
-    }
     assert!(
-        speed > 1000,
-        "clock dilation must speed up when behind target (got {speed})"
+        !c_evs
+            .iter()
+            .any(|e| matches!(e, ClientRoomEvent::AppMessageReceived { .. })),
+        "remaining messages in the same poll batch must be frozen after fail-closed disconnect"
     );
-
-    // `disconnect_peer` freezes immediately fail-closed before next transport poll!
-    assert!(server.disconnect_peer(active_sid, DisconnectReason::LocalClose(42)));
-    assert_eq!(server.in_game_peer_count(), 0);
     assert_eq!(
-        server.send_app_message(active_sid, Lane::ReliableOrdered, b"after"),
-        Err(SendError::NotConnected)
+        client.driver().disconnected.as_slice(),
+        &[(sid, DisconnectReason::TransportFault(0x5341))]
     );
 }

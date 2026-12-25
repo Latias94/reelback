@@ -94,11 +94,26 @@ impl WebTransportWebDriver {
         let core = Rc::new(RefCell::new(core_inner));
 
         let core_rx = Rc::clone(&core);
+        let worker_rx = worker.clone();
         let on_message = Closure::wrap(Box::new(move |ev: MessageEvent| {
             if let Some(parsed) = parse_worker_event(&ev.data()) {
-                core_rx
-                    .borrow_mut()
-                    .push_worker_event(parsed, Timestamp::ZERO);
+                let ack = match &parsed {
+                    WorkerEvent::Message {
+                        lane: Lane::UnreliableFast,
+                        ..
+                    } => Some("fast_ack"),
+                    WorkerEvent::PayloadLimitsChanged { .. } => Some("mtu_ack"),
+                    _ => None,
+                };
+                let mut state = core_rx.borrow_mut();
+                let handled = state.push_worker_event(parsed, Timestamp::ZERO);
+                if handled
+                    && let Some(ack) = ack
+                    && worker_rx.post_message(&JsValue::from_str(ack)).is_err()
+                {
+                    state.ipc_failed();
+                    worker_rx.terminate();
+                }
             }
         }) as Box<dyn FnMut(MessageEvent)>);
         worker.set_onmessage(Some(on_message.as_ref().unchecked_ref()));
@@ -155,12 +170,11 @@ impl WebTransportWebDriver {
     }
 
     fn pump_commands(&mut self) -> Result<(), WebTransportWebError> {
-        loop {
-            let next = self.core.borrow_mut().pop_worker_command();
-            let Some(cmd) = next else {
-                break;
-            };
-            post_worker_command(&self.worker, cmd)?;
+        let mut state = self.core.borrow_mut();
+        if let Err(err) = state.post_commands(|cmd| post_worker_command(&self.worker, cmd)) {
+            state.ipc_failed();
+            self.worker.terminate();
+            return Err(err);
         }
         Ok(())
     }
@@ -168,7 +182,7 @@ impl WebTransportWebDriver {
 
 impl Drop for WebTransportWebDriver {
     fn drop(&mut self) {
-        let _ = post_worker_command(&self.worker, WorkerCommand::Disconnect { code: 0 });
+        let _ = post_worker_command(&self.worker, &WorkerCommand::Disconnect { code: 0 });
         self.worker.set_onmessage(None);
         self.worker.set_onerror(None);
         self.worker.set_onmessageerror(None);
@@ -187,8 +201,11 @@ impl TransportDriver for WebTransportWebDriver {
         budget: PollBudget,
     ) -> PollOutcome {
         let _ = self.pump_commands();
-        let outcome = self.core.borrow_mut().poll(now, events, budget);
-        let _ = self.pump_commands();
+        let mut outcome = self.core.borrow_mut().poll(now, events, budget);
+        if self.pump_commands().is_err() {
+            outcome.has_pending_work = true;
+            outcome.blocked_event_min_bytes = None;
+        }
         outcome
     }
 
@@ -216,6 +233,8 @@ impl TransportDriver for WebTransportWebDriver {
                 )
                 .is_err()
                 {
+                    self.core.borrow_mut().ipc_failed();
+                    self.worker.terminate();
                     return Err(RejectedMessage {
                         message,
                         error: SendError::Closed,
@@ -288,7 +307,7 @@ fn post_worker_send(
         .map_err(|e| WebTransportWebError::BrowserError(js_err(e)))
 }
 
-fn post_worker_command(worker: &Worker, cmd: WorkerCommand) -> Result<(), WebTransportWebError> {
+fn post_worker_command(worker: &Worker, cmd: &WorkerCommand) -> Result<(), WebTransportWebError> {
     let obj = Object::new();
     let transfer = Array::new();
     match cmd {
@@ -303,31 +322,31 @@ fn post_worker_command(worker: &Worker, cmd: WorkerCommand) -> Result<(), WebTra
             server_certificate_hashes,
         } => {
             set_prop(&obj, "type", &JsValue::from_str("connect"))?;
-            set_prop(&obj, "url", &JsValue::from_str(&url))?;
+            set_prop(&obj, "url", &JsValue::from_str(url))?;
             set_prop(
                 &obj,
                 "bulkStreams",
-                &JsValue::from_f64(f64::from(bulk_streams)),
+                &JsValue::from_f64(f64::from(*bulk_streams)),
             )?;
             set_prop(
                 &obj,
                 "maxReliable",
-                &JsValue::from_f64(max_reliable_message as f64),
+                &JsValue::from_f64(*max_reliable_message as f64),
             )?;
             set_prop(
                 &obj,
                 "preferredBulkChunk",
-                &JsValue::from_f64(preferred_bulk_chunk as f64),
+                &JsValue::from_f64(*preferred_bulk_chunk as f64),
             )?;
             set_prop(
                 &obj,
                 "keepaliveIntervalMs",
-                &JsValue::from_f64(f64::from(keepalive_interval_ms)),
+                &JsValue::from_f64(f64::from(*keepalive_interval_ms)),
             )?;
             set_prop(
                 &obj,
                 "initialRxCredits",
-                &JsValue::from_f64(initial_rx_credits as f64),
+                &JsValue::from_f64(*initial_rx_credits as f64),
             )?;
 
             let auth_u8 = Uint8Array::from(auth_payload.as_slice());
@@ -336,7 +355,7 @@ fn post_worker_command(worker: &Worker, cmd: WorkerCommand) -> Result<(), WebTra
             transfer.push(&auth_buf);
 
             let hashes_arr = Array::new();
-            for h in &server_certificate_hashes {
+            for h in server_certificate_hashes {
                 let h_u8 = Uint8Array::from(h.as_slice());
                 let h_buf = h_u8.buffer();
                 hashes_arr.push(&h_buf);
@@ -349,19 +368,19 @@ fn post_worker_command(worker: &Worker, cmd: WorkerCommand) -> Result<(), WebTra
             is_replaceable_snapshot,
             payload,
         } => {
-            return post_worker_send(worker, lane, is_replaceable_snapshot, &payload);
+            return post_worker_send(worker, *lane, *is_replaceable_snapshot, payload);
         }
         WorkerCommand::GrantRxCredit { count } => {
             set_prop(&obj, "type", &JsValue::from_str("rx_credit"))?;
-            set_prop(&obj, "count", &JsValue::from_f64(count as f64))?;
+            set_prop(&obj, "count", &JsValue::from_f64(*count as f64))?;
         }
         WorkerCommand::SetVisibility { hidden } => {
             set_prop(&obj, "type", &JsValue::from_str("visibility"))?;
-            set_prop(&obj, "hidden", &JsValue::from_bool(hidden))?;
+            set_prop(&obj, "hidden", &JsValue::from_bool(*hidden))?;
         }
         WorkerCommand::Disconnect { code } => {
             set_prop(&obj, "type", &JsValue::from_str("disconnect"))?;
-            set_prop(&obj, "code", &JsValue::from_f64(f64::from(code)))?;
+            set_prop(&obj, "code", &JsValue::from_f64(f64::from(*code)))?;
         }
     }
 

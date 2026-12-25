@@ -174,10 +174,12 @@ pub fn encode_handshake_ok(max_reliable_message: u32, max_unreliable_payload: u3
     out
 }
 
+const MAX_REASON_BYTES: usize = 256;
+
 /// Encodes a server handshake rejection binary WebSocket frame.
 #[must_use]
 pub fn encode_handshake_reject(reason_code: u16, reason: &str) -> Vec<u8> {
-    let mut end = reason.len().min(256);
+    let mut end = reason.len().min(MAX_REASON_BYTES);
     while end > 0 && !reason.is_char_boundary(end) {
         end -= 1;
     }
@@ -233,7 +235,12 @@ pub fn decode_handshake_response(raw: &[u8]) -> Result<HandshakeResponse, Protoc
                 .ok_or(ProtocolError::MalformedFrame)?;
             let reason_code = u16::from_be_bytes(code_arr);
             let reason_slice = rest.get(2..).ok_or(ProtocolError::MalformedFrame)?;
-            let reason = String::from_utf8_lossy(reason_slice).into_owned();
+            if reason_slice.len() > MAX_REASON_BYTES {
+                return Err(ProtocolError::MalformedFrame);
+            }
+            let reason = std::str::from_utf8(reason_slice)
+                .map_err(|_| ProtocolError::MalformedFrame)?
+                .to_owned();
             Ok(HandshakeResponse::Rejected {
                 reason_code,
                 reason,
@@ -351,5 +358,26 @@ mod tests {
             .and_then(|f| decode_data_frame(f, 1200, 512).ok());
         assert!(dec.is_some());
         assert_eq!(dec.as_ref().map(|d| d.payload.len()), Some(800));
+    }
+
+    #[test]
+    fn rejection_reason_boundaries() -> Result<(), ProtocolError> {
+        let decode = decode_handshake_response;
+        for length in [0, 1, 256, 257] {
+            let mut frame = encode_handshake_reject(403, "");
+            frame.extend(std::iter::repeat_n(b'x', length));
+            assert_eq!(decode(&frame).is_ok(), length <= 256);
+        }
+        let prefix = "x".repeat(255);
+        let text = format!("{prefix}\u{e9}");
+        let frame = encode_handshake_reject(403, &text);
+        assert_eq!(
+            decode(&frame)?,
+            HandshakeResponse::Rejected {
+                reason_code: 403,
+                reason: prefix
+            }
+        );
+        Ok(())
     }
 }

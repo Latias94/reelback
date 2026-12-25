@@ -71,6 +71,8 @@ impl WebRtcServerDriver {
     }
 
     /// Optional non-blocking `std::net::UdpSocket` pump for hosts running without an async runtime.
+    /// Enables nonblocking mode before any I/O and leaves it enabled (including on
+    /// cloned socket handles). Pumps up to 256 packets in each direction per call.
     pub fn pump_udp_socket(
         &mut self,
         socket: &UdpSocket,
@@ -191,6 +193,8 @@ impl WebRtcClientDriver {
     }
 
     /// Optional non-blocking `std::net::UdpSocket` pump for hosts running without an async runtime.
+    /// Enables nonblocking mode before any I/O and leaves it enabled (including on
+    /// cloned socket handles). Pumps up to 256 packets in each direction per call.
     pub fn pump_udp_socket(
         &mut self,
         socket: &UdpSocket,

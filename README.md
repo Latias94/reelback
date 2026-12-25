@@ -62,6 +62,16 @@ cargo test --workspace --doc --all-features
 RUSTDOCFLAGS="-D warnings" cargo doc --locked --workspace --no-deps --all-features
 ```
 
+## Typed replication and readiness
+
+`schemas.register_replicated::<T>()` returns a `TypedComponent<T>`. Keep this handle as `actor`
+for `upsert_replicated`, `decode_latest_replicated` and `apply_replicated_at_rev`. Pass `actor.id()`
+to `PriorityCandidate::component` and compare that ID with the raw component ID on update events.
+
+After loading assets, call `signal_in_game()` once. The client moves from `PeerStage::Loading`
+to `PeerStage::Entering` and waits for the server's schema check. Start sending inputs and app
+messages when `ClientRoomEvent::InGameConfirmed` changes the stage to `PeerStage::InGame`.
+
 ## License
 
 Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option.

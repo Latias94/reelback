@@ -8,9 +8,9 @@ use core::fmt;
 
 use reelback_core::{
     BulkCapability, DisconnectReason, InboundMessage, Lane, LaneTelemetry, OutboundMessage,
-    PayloadLimits, PollBudget, PollOutcome, RejectedMessage, ReliabilityOwner, SendError,
-    SessionId, Timestamp, TransportCapabilities, TransportDriver, TransportEvent,
-    TransportTelemetry, UnreliableCapability,
+    PayloadLimits, PollBudget, PollBudgetDecision, PollBudgetTracker, PollOutcome, RejectedMessage,
+    ReliabilityOwner, SendError, SessionId, Timestamp, TransportCapabilities, TransportDriver,
+    TransportEvent, TransportTelemetry, UnreliableCapability,
 };
 
 use crate::protocol::{MAX_AUTH_PAYLOAD_BYTES, clamp_bulk_streams};
@@ -79,9 +79,14 @@ impl WebTransportWebConfig {
                 "max_reliable_message must be > 0",
             ));
         }
-        if self.max_outbound_commands == 0 || self.max_pending_events == 0 {
+        if self.max_outbound_commands == 0 {
             return Err(WebTransportWebError::InvalidConfig(
-                "queue capacities must be > 0",
+                "max_outbound_commands must be > 0",
+            ));
+        }
+        if self.max_pending_events < 2 {
+            return Err(WebTransportWebError::InvalidConfig(
+                "max_pending_events must be >= 2",
             ));
         }
         Ok(())
@@ -345,6 +350,7 @@ pub struct WebTransportWebCore {
     limits: PayloadLimits,
     outbound_commands: VecDeque<WorkerCommand>,
     pending_events: VecDeque<TransportEvent>,
+    deferred_mtu: bool,
     visibility: VisibilityResilienceController,
     rtt_us: Option<u64>,
     tx_bytes: u64,
@@ -404,6 +410,7 @@ impl WebTransportWebCore {
             limits,
             outbound_commands,
             pending_events: VecDeque::new(),
+            deferred_mtu: false,
             rtt_us: None,
             tx_bytes: 0,
             rx_bytes: 0,
@@ -452,6 +459,40 @@ impl WebTransportWebCore {
     /// Pops the next queued [`WorkerCommand`] to post to the Dedicated Web Worker.
     pub fn pop_worker_command(&mut self) -> Option<WorkerCommand> {
         self.outbound_commands.pop_front()
+    }
+
+    #[cfg(any(target_arch = "wasm32", test))]
+    pub(crate) fn post_commands<E>(
+        &mut self,
+        mut post: impl FnMut(&WorkerCommand) -> Result<(), E>,
+    ) -> Result<(), E> {
+        while let Some(cmd) = self.outbound_commands.front() {
+            post(cmd)?;
+            self.outbound_commands.pop_front();
+        }
+        Ok(())
+    }
+
+    #[cfg(any(target_arch = "wasm32", test))]
+    pub(crate) fn ipc_failed(&mut self) {
+        self.outbound_commands.clear();
+        // Replace an unreported local close if its Disconnect command failed.
+        if self.lifecycle == SessionLifecycle::Closed
+            && !self
+                .pending_events
+                .iter()
+                .any(|ev| matches!(ev, TransportEvent::Disconnected { .. }))
+        {
+            return;
+        }
+        self.lifecycle = SessionLifecycle::Closed;
+        self.in_flight_sends = 0;
+        self.lanes = [LaneTelemetry::default(); 3];
+        self.pending_events.clear();
+        self.pending_events.push_back(TransportEvent::Disconnected {
+            session: self.session_id,
+            reason: DisconnectReason::TransportFault(23),
+        });
     }
 
     /// Pre-validates an outbound message without taking ownership (used by Wasm32 direct-post
@@ -503,14 +544,18 @@ impl WebTransportWebCore {
     }
 
     /// Feeds an inbound [`WorkerEvent`] from the Dedicated Web Worker into the Sans-IO state machine.
-    pub fn push_worker_event(&mut self, event: WorkerEvent, now: Timestamp) {
+    ///
+    /// Returns `true` if the session was still open and processed the event, or `false` if the
+    /// session was already closed (in which case callers must NOT post acks back to a terminated
+    /// worker).
+    pub fn push_worker_event(&mut self, event: WorkerEvent, now: Timestamp) -> bool {
         if now > self.last_now {
             self.last_now = now;
         }
         // Once closed/cancelled, ignore ALL stale in-flight worker events so a terminated session
         // can NEVER resurrect or emit duplicate `Disconnected` events.
         if matches!(self.lifecycle, SessionLifecycle::Closed) {
-            return;
+            return false;
         }
         match event {
             WorkerEvent::Connected {
@@ -520,7 +565,7 @@ impl WebTransportWebCore {
                 preferred_bulk_chunk,
             } => {
                 if !matches!(self.lifecycle, SessionLifecycle::Connecting) {
-                    return;
+                    return true;
                 }
                 self.lifecycle = SessionLifecycle::Connected;
                 self.negotiated_bulk_streams = clamp_bulk_streams(bulk_streams);
@@ -536,13 +581,14 @@ impl WebTransportWebCore {
                 };
                 self.pending_events.push_back(TransportEvent::Connected {
                     session: self.session_id,
+                    peer_id: None,
                     capabilities: self.capabilities,
                     limits: self.limits,
                 });
             }
             WorkerEvent::Message { lane, payload } => {
                 if !matches!(self.lifecycle, SessionLifecycle::Connected) {
-                    return;
+                    return true;
                 }
                 // Enforce strict `pending_events` bound: shed `UnreliableFast` when saturated; if
                 // a reliable frame arrives with zero `UnreliableFast` headroom, fail closed cleanly
@@ -550,7 +596,7 @@ impl WebTransportWebCore {
                 if self.pending_events.len() >= self.config.max_pending_events {
                     if lane == Lane::UnreliableFast {
                         self.application_drops = self.application_drops.saturating_add(1);
-                        return;
+                        return true;
                     }
                     if let Some(pos) = self.pending_events.iter().position(|ev| {
                         matches!(
@@ -560,9 +606,17 @@ impl WebTransportWebCore {
                     }) {
                         let _ = self.pending_events.remove(pos);
                         self.application_drops = self.application_drops.saturating_add(1);
+                    } else if let Some(pos) = self
+                        .pending_events
+                        .iter()
+                        .position(|e| matches!(e, TransportEvent::PayloadLimitsChanged { .. }))
+                    {
+                        // A control update must never consume a granted reliable credit.
+                        self.pending_events.remove(pos);
+                        self.deferred_mtu = true;
                     } else {
                         self.fail_closed(DisconnectReason::TransportFault(22));
-                        return;
+                        return true;
                     }
                 }
                 self.rx_bytes = self.rx_bytes.saturating_add(payload.len() as u64);
@@ -588,6 +642,17 @@ impl WebTransportWebCore {
                     } else {
                         UnreliableCapability::Unsupported
                     };
+                    if let Some(TransportEvent::PayloadLimitsChanged { limits, .. }) =
+                        self.pending_events.back_mut()
+                    {
+                        *limits = self.limits;
+                        return true;
+                    }
+                    if self.pending_events.len() >= self.config.max_pending_events {
+                        self.deferred_mtu = true;
+                        return true;
+                    }
+                    self.deferred_mtu = false;
                     self.pending_events
                         .push_back(TransportEvent::PayloadLimitsChanged {
                             session: self.session_id,
@@ -625,6 +690,7 @@ impl WebTransportWebCore {
                 });
             }
         }
+        true
     }
 
     fn fail_closed(&mut self, reason: DisconnectReason) {
@@ -660,11 +726,10 @@ impl TransportDriver for WebTransportWebCore {
         if now > self.last_now {
             self.last_now = now;
         }
-        let mut emitted_events = 0usize;
-        let mut emitted_bytes = 0usize;
+        let mut tracker = PollBudgetTracker::new(budget);
         let mut drained_reliable = 0usize;
 
-        while emitted_events < budget.max_events {
+        while !tracker.events_exhausted() {
             let Some(front) = self.pending_events.front() else {
                 break;
             };
@@ -672,7 +737,7 @@ impl TransportDriver for WebTransportWebCore {
                 TransportEvent::Message(m) => m.payload.len(),
                 _ => 0,
             };
-            if msg_bytes > 0 && emitted_bytes.saturating_add(msg_bytes) > budget.max_bytes {
+            if tracker.try_consume(msg_bytes) != PollBudgetDecision::Accept {
                 break;
             }
             if let Some(mut ev) = self.pending_events.pop_front() {
@@ -684,12 +749,27 @@ impl TransportDriver for WebTransportWebCore {
                         drained_reliable = drained_reliable.saturating_add(1);
                     }
                 }
-                emitted_events += 1;
-                emitted_bytes = emitted_bytes.saturating_add(msg_bytes);
                 events.push(ev);
             }
         }
 
+        if self.deferred_mtu
+            && self.lifecycle == SessionLifecycle::Connected
+            && self.pending_events.len() < self.config.max_pending_events
+        {
+            self.deferred_mtu = false;
+            let event = TransportEvent::PayloadLimitsChanged {
+                session: self.session_id,
+                limits: self.limits,
+            };
+            if self.pending_events.is_empty()
+                && tracker.try_consume(0) == PollBudgetDecision::Accept
+            {
+                events.push(event);
+            } else {
+                self.pending_events.push_back(event);
+            }
+        }
         if drained_reliable > 0 && matches!(self.lifecycle, SessionLifecycle::Connected) {
             self.outbound_commands
                 .push_back(WorkerCommand::GrantRxCredit {
@@ -700,6 +780,7 @@ impl TransportDriver for WebTransportWebCore {
         PollOutcome {
             next_wakeup: None,
             has_pending_work: !self.pending_events.is_empty(),
+            blocked_event_min_bytes: tracker.blocked_event_min_bytes(),
         }
     }
 
@@ -768,5 +849,48 @@ impl TransportDriver for WebTransportWebCore {
             );
         }
         self.fail_closed(reason);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn ipc_post_commits_only_on_success_and_fault_is_terminal() -> Result<(), WebTransportWebError>
+    {
+        let mut core = WebTransportWebCore::connect(
+            "https://example.test".into(),
+            Vec::new(),
+            WebTransportWebConfig::default(),
+        )?;
+        core.set_visibility(PageVisibility::Hidden, Timestamp::ZERO);
+        let result = core.post_commands(|cmd| {
+            if matches!(cmd, WorkerCommand::Connect { .. }) {
+                Ok(())
+            } else {
+                Err(())
+            }
+        });
+        assert!(result.is_err());
+        assert!(matches!(
+            core.outbound_commands.front(),
+            Some(WorkerCommand::SetVisibility { .. })
+        ));
+        core.disconnect(core.session_id(), DisconnectReason::LocalClose(7));
+        core.ipc_failed();
+        let mut events = Vec::new();
+        for _ in 0..2 {
+            core.poll(Timestamp::ZERO, &mut events, PollBudget::default());
+            core.ipc_failed();
+        }
+        assert!(matches!(
+            events.as_slice(),
+            [TransportEvent::Disconnected {
+                reason: DisconnectReason::TransportFault(23),
+                ..
+            }]
+        ));
+        assert!(core.pop_worker_command().is_none());
+        Ok(())
     }
 }

@@ -41,7 +41,7 @@ Authoritative Server / Listen-Server Host (fixed tick T):
      - Kick misbehaving or idle peers immediately via room.disconnect_peer(session, reason)
   2. Step authoritative gameplay & physics simulation (tick T)
   3. Export dirty components into ShadowTable:
-     - Typed: room.upsert_replicated(entity, comp_id, CompletedTick(T), &component, is_sleeping)?
+     - Typed: room.upsert_replicated(entity, actor, CompletedTick(T), &component, is_sleeping)?
      - Raw:   room.upsert_component(entity, comp_id, CompletedTick(T), &words, is_sleeping)?
      - Call room.despawn_entity(entity) for destroyed entities
   4. Send host RPCs or hot-join checkpoints via room.send_app_message(session, lane, payload)?
@@ -57,7 +57,7 @@ Client (Local Host Peer 0 or Remote Native/Wasm Client):
      - Handle AppMessageReceived (reliable RPCs / Lane::ReliableBulk hot-join checkpoints)
      - Handle EntitySpawned / EntityDespawned (guaranteed Spawn before ComponentUpdated)
      - On ComponentUpdated { entity, component, rev, view, tick, .. }:
-       - Typed partial-view merge: client.apply_replicated_at_rev(entity, component, rev, view, &mut comp)?
+       - Typed partial-view merge: client.apply_replicated_at_rev(entity, actor, rev, view, &mut comp)?
        - Or raw exact words:       client.component_words_at_rev(entity, component, rev)
        - Owned/predicted entity -> feed 3-zone reconciler / RollbackSession
        - Remote entity          -> push InterpTransformSample into client.interpolation_mut()
@@ -70,7 +70,7 @@ Client (Local Host Peer 0 or Remote Native/Wasm Client):
      - Apply PresentationSmoother::step_visual(render_dt, vel) to predicted entities
 ```
 
-- **Readiness fence (`PeerStage::Loading` -> `InGame`)**: Never disable or bypass `signal_in_game()`.
+- **Readiness fence (`PeerStage::Loading` -> `Entering` -> `InGame`)**: Never disable or bypass `signal_in_game()`.
   `ServerRoom` sends zero entity spawns, state snapshots, or app messages while a peer is loading
   level assets, and freezes + disconnects schema-mismatched clients fail-closed with
   `DisconnectReason::AuthRejected(SCHEMA_MISMATCH_DISCONNECT_CODE)`.
@@ -123,7 +123,7 @@ fn main() {
     preset.validate().unwrap();
 
     let mut schemas = SchemaTable::new();
-    let comp_id = schemas.register_replicated::<ActorState>().unwrap();
+    let actor = schemas.register_replicated::<ActorState>().unwrap();
 
     // 1. Mount InMemoryServerDriver for Host Player 0 (add QUIC/WebRTC/WS/Steam drivers alongside).
     let mem_srv = InMemoryServerDriver::new(InMemoryConfig::default(), SequentialAuthHook::default());
@@ -142,12 +142,15 @@ fn main() {
     let mut c_evs = Vec::new();
     let mut profiler = NetDbgBitProfiler::new();
 
-    // 2. Connect & cross the schema-verified Loading -> InGame readiness fence.
+    // 2. Connect & cross the schema-verified Loading -> Entering -> InGame readiness fence.
     let t0 = Timestamp::from_millis(16);
     server.poll(t0, PollBudget::default(), &mut s_evs);
     host_client.poll(t0, PollBudget::default(), &mut c_evs);
     host_client.signal_in_game().unwrap();
+    assert_eq!(host_client.stage(), reelback::core::PeerStage::Entering);
     server.poll(t0, PollBudget::default(), &mut s_evs);
+    host_client.poll(t0, PollBudget::default(), &mut c_evs);
+    assert!(c_evs.iter().any(|ev| matches!(ev, ClientRoomEvent::InGameConfirmed)));
     assert_eq!(server.in_game_peer_count(), 1);
 
     // 3. Send reliable game RPCs or Lane::ReliableBulk hot-join blobs to active InGame peers.
@@ -174,7 +177,7 @@ fn main() {
             ammo: 30,
         };
         server
-            .upsert_replicated(hero, comp_id, CompletedTick(tick), &state, false)
+            .upsert_replicated(hero, actor, CompletedTick(tick), &state, false)
             .unwrap();
         server.poll(now, PollBudget::default(), &mut s_evs);
         server
@@ -185,7 +188,7 @@ fn main() {
                     vis.push((hero, ViewMask::PUBLIC));
                     cands.push(PriorityCandidate {
                         entity: hero,
-                        component: comp_id,
+                        component: actor.id(),
                         view: ViewMask::PUBLIC,
                         base_relevance: 2000,
                         spawn_gen: 0,
@@ -203,9 +206,9 @@ fn main() {
                 {
                     saw_rpc = true;
                 }
-                ClientRoomEvent::ComponentUpdated { entity, component, rev, view, .. } => {
+                ClientRoomEvent::ComponentUpdated { entity, component, rev, view, .. } if *component == actor.id() => {
                     host_client
-                        .apply_replicated_at_rev(*entity, *component, *rev, *view, &mut observed)
+                        .apply_replicated_at_rev(*entity, actor, *rev, *view, &mut observed)
                         .unwrap();
                 }
                 _ => {}
@@ -242,7 +245,7 @@ host engine supports:
   return `ReconcileZone::SkipNoOp` and must never wake sleeping islands.
 - **Periodic hashing (`digest_interval`)**: For 60 Hz rollback arenas where per-frame BLAKE3 hashing
   is unnecessary overhead, set `RollbackConfig::digest_interval = 8` (hashes every 8th settled frame,
-  ~41% faster than per-frame hashing while pinpointing the first divergent *sampled* tick via
+  reduces hashing frequency while locating the first divergent *sampled* tick via
   `SettledPrefixLog::locate_first_divergence`; use `digest_interval = 1` or replay the 8-tick
   window for exact single-frame bisection), or set `0` to disable periodic hashing during pure
   throughput runs.

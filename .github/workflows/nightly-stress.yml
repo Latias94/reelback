@@ -63,13 +63,15 @@ jobs:
       - name: Build loadgen & run isolated Linux tc netem real-kernel impairment stress
         run: |
           cargo build --locked --release -p reelback-stress --bin reelback_loadgen
-          sudo bash tools/netem_stress.sh target/release/reelback_loadgen --json bench-artifacts/loadgen_netem.json
+          target_dir="${CARGO_TARGET_DIR:-target}"
+          sudo bash tools/netem_stress.sh "$target_dir/release/reelback_loadgen" --profile website --json bench-artifacts/loadgen_netem.json
 
       - name: Upload nightly benchmark & netem reports
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: nightly-bench-and-netem-reports
-          path: bench-artifacts/*.json
+          path: bench-artifacts/
           retention-days: 14
 
   # Off-peak full cross-OS matrix including full macOS ARM64 workspace tests.

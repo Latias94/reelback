@@ -249,6 +249,9 @@ pub fn encode_handshake_ok(
     bulk_streams: u8,
     max_reliable_message: u32,
 ) -> Result<Vec<u8>, ProtocolError> {
+    if max_reliable_message == 0 {
+        return Err(ProtocolError::FrameTooLargeOrEmpty);
+    }
     let clamped = clamp_bulk_streams(bulk_streams);
     let ver = WT_PROTOCOL_VERSION.to_be_bytes();
     let max_b = max_reliable_message.to_be_bytes();
@@ -305,7 +308,7 @@ pub fn decode_handshake_response(tag: u8, body: &[u8]) -> Result<HandshakeRespon
             })
         }
         FRAME_TAG_HANDSHAKE_REJECT => {
-            if body.len() < 2 {
+            if !(2..=258).contains(&body.len()) {
                 return Err(ProtocolError::MalformedFrame);
             }
             let reason_code = u16::from_be_bytes([
@@ -313,7 +316,9 @@ pub fn decode_handshake_response(tag: u8, body: &[u8]) -> Result<HandshakeRespon
                 *body.get(1).ok_or(ProtocolError::MalformedFrame)?,
             ]);
             let reason_slice = body.get(2..).ok_or(ProtocolError::MalformedFrame)?;
-            let reason = String::from_utf8_lossy(reason_slice).into_owned();
+            let reason = core::str::from_utf8(reason_slice)
+                .map_err(|_| ProtocolError::MalformedFrame)?
+                .into();
             Ok(HandshakeResponse::Rejected {
                 reason_code,
                 reason,

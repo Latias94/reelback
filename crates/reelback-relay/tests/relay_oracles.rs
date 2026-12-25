@@ -735,3 +735,345 @@ fn mode_c_codex_p1_transport_mux_rebind_reject_same_tick_pull_and_zero_time_budg
         "PollOutcome must advertise upcoming guest lease expiry wakeup"
     );
 }
+
+mod scripted {
+    use super::*;
+    use reelback_core::{
+        InboundMessage, PayloadLimits, PollOutcome, RejectedMessage, SendError, SessionId,
+        TransportCapabilities, TransportTelemetry,
+    };
+
+    #[derive(Default)]
+    struct Driver {
+        events: Vec<TransportEvent>,
+        sent: Vec<(SessionId, Vec<u8>)>,
+        fail_through: u32,
+        blocked: Option<SessionId>,
+        closed: Vec<SessionId>,
+    }
+    fn sid(n: u32) -> SessionId {
+        SessionId::new(n, 1)
+    }
+    fn key(n: u64) -> EntityKey {
+        EntityKey::new(NetworkEntityId::new(n).unwrap(), 0)
+    }
+    impl Driver {
+        fn enqueue(&mut self, n: u32, msg: RelayWireMessage) {
+            self.events.push(TransportEvent::Message(InboundMessage {
+                session: sid(n),
+                lane: msg.required_lane(),
+                received_at: Timestamp::from_micros(1),
+                payload: encode_relay_message(&msg).unwrap(),
+            }));
+        }
+        fn register(&mut self, n: u64) {
+            self.enqueue(
+                1,
+                RelayWireMessage::RegisterEntity {
+                    entity: key(n),
+                    position_m: [0.0; 3],
+                },
+            );
+        }
+        fn poll_relay(&mut self, relay: &mut RoomRelayServer, tick: u64) -> PollOutcome {
+            self.sent.clear();
+            relay.tick(
+                self,
+                Timestamp::from_micros(tick + 1),
+                BeforeFrame(tick),
+                PollBudget::default(),
+            )
+        }
+    }
+    impl TransportDriver for Driver {
+        fn poll(
+            &mut self,
+            _: Timestamp,
+            out: &mut Vec<TransportEvent>,
+            _: PollBudget,
+        ) -> PollOutcome {
+            out.append(&mut self.events);
+            PollOutcome::default()
+        }
+        fn try_send(
+            &mut self,
+            session: SessionId,
+            message: OutboundMessage,
+        ) -> Result<(), RejectedMessage> {
+            if session.index <= self.fail_through {
+                return Err(RejectedMessage {
+                    message,
+                    error: SendError::Closed,
+                });
+            }
+            if self.blocked == Some(session) {
+                return Err(RejectedMessage {
+                    message,
+                    error: SendError::WouldBlock,
+                });
+            }
+            self.sent.push((session, message.payload));
+            Ok(())
+        }
+        fn capabilities(&self, _: SessionId) -> Option<TransportCapabilities> {
+            None
+        }
+        fn payload_limits(&self, _: SessionId) -> Option<PayloadLimits> {
+            None
+        }
+        fn telemetry(&self, _: SessionId) -> Option<TransportTelemetry> {
+            None
+        }
+        fn flush(&mut self, _: Timestamp) {}
+        fn disconnect(&mut self, session: SessionId, _: DisconnectReason) {
+            self.closed.push(session);
+        }
+    }
+    fn room() -> (RoomRelayServer, Driver) {
+        let mut relay = RoomRelayServer::new(RelayConfig::default(), PeerId(1)).unwrap();
+        for n in 1..=4 {
+            relay.bind_session_peer(sid(n), PeerId(n)).unwrap();
+        }
+        let mut driver = Driver::default();
+        driver.poll_relay(&mut relay, 0);
+        (relay, driver)
+    }
+    #[test]
+    fn simultaneous_failures_and_blocked_peer_converge_to_latest_epoch() {
+        let (mut relay, mut d) = room();
+        d.fail_through = 2;
+        d.blocked = Some(sid(4));
+        d.register(1);
+        d.poll_relay(&mut relay, 1);
+        assert_eq!(d.closed, [sid(1), sid(2)]);
+        assert_eq!(relay.authority().session_owner(), PeerId(3));
+        d.blocked = None;
+        d.poll_relay(&mut relay, 2);
+        let frames: Vec<_> = d
+            .sent
+            .iter()
+            .filter(|(s, _)| *s == sid(4))
+            .map(|(_, b)| decode_relay_message(b).unwrap())
+            .collect();
+        assert!(
+            matches!(frames.as_slice(),[RelayWireMessage::TopologySync{topology_epoch,session_owner:PeerId(3)},RelayWireMessage::AuthorityGrant{binding}] if *topology_epoch==relay.authority().topology_epoch() && binding.owner==PeerId(3))
+        );
+    }
+    #[test]
+    fn blocked_snapshot_retry_decouples_outbound_budget_from_inbound_poll_budget() {
+        let (mut relay, mut d) = room();
+        d.register(1);
+        d.poll_relay(&mut relay, 1);
+        relay.bind_session_peer(sid(5), PeerId(5)).unwrap();
+        d.blocked = Some(sid(5));
+        assert!(d.poll_relay(&mut relay, 2).has_pending_work);
+        d.blocked = None;
+        // Even with caller inbound `max_bytes: 0`, outbound snapshot pacing still drains cleanly
+        // and never pollutes `PollOutcome::blocked_event_min_bytes` with outbound frame sizes.
+        d.sent.clear();
+        let outcome = relay.tick(
+            &mut d,
+            Timestamp::from_micros(3),
+            BeforeFrame(3),
+            PollBudget {
+                max_events: 1,
+                max_bytes: 0,
+            },
+        );
+        assert_eq!(outcome.blocked_event_min_bytes, None);
+        assert!(!outcome.has_pending_work);
+        let frames: Vec<_> = d
+            .sent
+            .iter()
+            .filter(|(s, _)| *s == sid(5))
+            .map(|(_, b)| decode_relay_message(b).unwrap())
+            .collect();
+        assert!(matches!(
+            frames.as_slice(),
+            [
+                RelayWireMessage::TopologySync { .. },
+                RelayWireMessage::AuthorityGrant { .. }
+            ]
+        ));
+    }
+    #[test]
+    fn late_join_pages_past_fifo_capacity_without_duplicates() {
+        let (mut relay, mut d) = room();
+        for n in 1..=300 {
+            d.register(n);
+            if n % 100 == 0 {
+                d.poll_relay(&mut relay, n);
+            }
+        }
+        relay.bind_session_peer(sid(5), PeerId(5)).unwrap();
+        let mut grants = Vec::new();
+        let mut pages = 0usize;
+        for t in 301..365 {
+            d.sent.clear();
+            let result = relay.tick(
+                &mut d,
+                Timestamp::from_micros(t),
+                BeforeFrame(t),
+                PollBudget {
+                    max_events: 9,
+                    max_bytes: 512,
+                },
+            );
+            pages += 1;
+            assert!(
+                d.sent.len() <= 64
+                    && d.sent.iter().map(|(_, b)| b.len()).sum::<usize>() <= 16 * 1024
+            );
+            for (_, bytes) in &d.sent {
+                if let RelayWireMessage::AuthorityGrant { binding } =
+                    decode_relay_message(bytes).unwrap()
+                {
+                    grants.push(binding.entity);
+                }
+            }
+            if !result.has_pending_work {
+                break;
+            }
+        }
+        assert!(
+            pages >= 5,
+            "300 entities must paginate across multiple ticks"
+        );
+        assert_eq!(grants, (1..=300).map(key).collect::<Vec<_>>());
+    }
+    #[test]
+    fn connected_event_preserves_authenticated_peer_id_and_rejects_server_or_duplicate() {
+        use reelback_core::{BulkCapability, ReliabilityOwner, UnreliableCapability};
+        let caps = TransportCapabilities {
+            unreliable: UnreliableCapability::Datagram,
+            bulk: BulkCapability::ReliableUnordered,
+            reliability_owner: [
+                ReliabilityOwner::None,
+                ReliabilityOwner::Native,
+                ReliabilityOwner::Native,
+            ],
+            max_reliable_message: 64 * 1024,
+            encrypted: true,
+            native_telemetry: false,
+        };
+        let mut relay = RoomRelayServer::new(RelayConfig::default(), PeerId(1)).unwrap();
+        let mut d = Driver::default();
+        // 1. Authenticated PeerId(42) is preserved and promoted to live session_owner.
+        d.events.push(TransportEvent::Connected {
+            session: sid(10),
+            peer_id: Some(PeerId(42)),
+            capabilities: caps,
+            limits: PayloadLimits::default(),
+        });
+        // 2. Reserved PeerId::SERVER (0) is rejected fail-closed.
+        d.events.push(TransportEvent::Connected {
+            session: sid(11),
+            peer_id: Some(PeerId::SERVER),
+            capabilities: caps,
+            limits: PayloadLimits::default(),
+        });
+        // 3. Duplicate live PeerId(42) is rejected fail-closed.
+        d.events.push(TransportEvent::Connected {
+            session: sid(12),
+            peer_id: Some(PeerId(42)),
+            capabilities: caps,
+            limits: PayloadLimits::default(),
+        });
+        d.poll_relay(&mut relay, 1);
+        assert_eq!(relay.peer_for_session(sid(10)), Some(PeerId(42)));
+        assert_eq!(relay.authority().session_owner(), PeerId(42));
+        assert_eq!(relay.peer_for_session(sid(11)), None);
+        assert_eq!(relay.peer_for_session(sid(12)), None);
+        assert_eq!(d.closed, [sid(11), sid(12)]);
+    }
+    #[test]
+    fn barrier_hides_overdue_lease_until_final_ack() {
+        let (mut relay, mut d) = room();
+        d.register(1);
+        d.enqueue(
+            3,
+            RelayWireMessage::RequestGuestLease {
+                entity: key(1),
+                hop_depth: 1,
+            },
+        );
+        let expiry = d.poll_relay(&mut relay, 1).next_wakeup.unwrap();
+        d.events.push(TransportEvent::Disconnected {
+            session: sid(1),
+            reason: DisconnectReason::RemoteClose(0),
+        });
+        let barrier = d.poll_relay(&mut relay, 2).next_wakeup.unwrap();
+        assert!(barrier > expiry);
+        let epoch = relay.authority().topology_epoch();
+        for peer in [2, 3] {
+            d.enqueue(
+                peer,
+                RelayWireMessage::TopologyAck {
+                    topology_epoch: epoch,
+                },
+            );
+        }
+        assert_eq!(
+            relay
+                .tick(&mut d, expiry, BeforeFrame(3), PollBudget::default())
+                .next_wakeup,
+            Some(barrier)
+        );
+        assert_eq!(
+            relay.authority().lease(key(1)).unwrap().binding.owner,
+            PeerId(3)
+        );
+        d.enqueue(
+            4,
+            RelayWireMessage::TopologyAck {
+                topology_epoch: epoch,
+            },
+        );
+        assert_eq!(
+            relay
+                .tick(&mut d, expiry, BeforeFrame(3), PollBudget::default())
+                .next_wakeup,
+            None
+        );
+        assert_eq!(
+            relay.authority().lease(key(1)).unwrap().binding.owner,
+            PeerId(2)
+        );
+    }
+
+    #[test]
+    fn skipped_ticks_age_only_historical_pulls() {
+        let run = |skip: bool| {
+            let (mut relay, mut d) = room();
+            d.register(1);
+            d.enqueue(
+                2,
+                RelayWireMessage::CollaboratorPull {
+                    entity: key(1),
+                    pull_xyz: [1.0, 0.0, 0.0],
+                    ttl_ticks: 5,
+                },
+            );
+            d.poll_relay(&mut relay, 1);
+            if !skip {
+                for t in 2..4 {
+                    d.poll_relay(&mut relay, t);
+                }
+            }
+            d.enqueue(
+                3,
+                RelayWireMessage::CollaboratorPull {
+                    entity: key(1),
+                    pull_xyz: [0.0, 1.0, 0.0],
+                    ttl_ticks: 1,
+                },
+            );
+            d.poll_relay(&mut relay, 4);
+            assert!(
+                matches!(decode_relay_message(&d.sent[0].1).unwrap(),RelayWireMessage::CollaboratorPull{pull_xyz,..} if pull_xyz[1]>0.0)
+            );
+            d.sent
+        };
+        assert_eq!(run(false), run(true));
+    }
+}

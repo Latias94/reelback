@@ -4,7 +4,7 @@
 //! across clean LAN, random loss, Gilbert-Elliott burst loss, reorder/duplication, high jitter,
 //! mid-match 48-byte MTU shrink, and TCP/WebSocket `ReliableFallback`.
 
-use reelback::simnet::LinkProfile;
+use reelback_simnet::LinkProfile;
 
 use crate::{dst_mode_a, dst_mode_b, dst_mode_c};
 

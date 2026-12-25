@@ -1,34 +1,36 @@
 //! Core Sans-IO `str0m` WebRTC state machine (`WebRtcEngine`).
 
 use std::collections::{BTreeMap, VecDeque};
-use std::io;
-use std::net::{SocketAddr, UdpSocket};
+use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
 use reelback_core::{
     AuthHook, BulkCapability, DisconnectReason, InboundMessage, Lane, OutboundMessage,
     PayloadLimits, PollBudget, PollOutcome, RejectedMessage, ReliabilityOwner, SendError,
-    SessionId, Timestamp, TransportCapabilities, TransportEvent, TransportTelemetry,
-    UnreliableCapability,
+    SessionId, SessionIdAllocator, Timestamp, TransportCapabilities, TransportEvent,
+    TransportTelemetry, UnreliableCapability, drain_session_fenced_events,
 };
 use str0m::change::{SdpAnswer, SdpOffer};
 use str0m::channel::{ChannelConfig, Reliability};
-use str0m::net::{Protocol, Receive};
+use str0m::net::Protocol;
 use str0m::{Candidate, Event, IceConnectionState, Input, Output, Rtc};
 
 use crate::protocol::{
-    HandshakeRequest, HandshakeResponse, LABEL_BULK, LABEL_FAST, LABEL_ORDERED,
-    MAX_AUTH_PAYLOAD_BYTES, MAX_SDP_BYTES, OrderedFrame, decode_ordered_frame, encode_handshake_ok,
-    encode_handshake_reject, encode_handshake_request, encode_ordered_data, lane_from_label,
+    LABEL_BULK, LABEL_FAST, LABEL_ORDERED, MAX_AUTH_PAYLOAD_BYTES, MAX_SDP_BYTES, OrderedFrame,
+    decode_ordered_frame, encode_ordered_data, lane_from_label,
 };
 
 use super::{
     DEFAULT_SDP_MAX_MESSAGE_SIZE, HANDSHAKE_REQ_HEADER_BYTES, MAX_EARLY_FRAMES,
-    MAX_GRACEFUL_CLOSE_STEPS, MAX_POLL_STEPS_PER_SESSION, MAX_UDP_PUMP_PACKETS, MAX_UDP_RECV_BYTES,
-    ORDERED_FRAME_OVERHEAD, PeerLifecycle, PendingServerAccept, REJECT_LINGER_US, Role, TimeAnchor,
-    WebRtcConfig, WebRtcDatagram, WebRtcError, WebRtcSession, channel_config_matches_lane,
-    parse_sdp_max_message_size, validate_config,
+    MAX_GRACEFUL_CLOSE_STEPS, MAX_POLL_STEPS_PER_SESSION, ORDERED_FRAME_OVERHEAD, PeerLifecycle,
+    Role, TimeAnchor, WebRtcConfig, WebRtcDatagram, WebRtcError, WebRtcSession,
+    channel_config_matches_lane, parse_sdp_max_message_size, validate_config,
 };
+
+#[path = "handshake.rs"]
+mod handshake;
+#[path = "routing.rs"]
+mod routing;
 
 pub(super) struct WebRtcEngine {
     role: Role,
@@ -42,8 +44,7 @@ pub(super) struct WebRtcEngine {
     outbound_datagrams: VecDeque<WebRtcDatagram>,
     pending_events: VecDeque<TransportEvent>,
     udp_recv_buf: Vec<u8>,
-    next_slot: u32,
-    next_gen: u32,
+    ids: SessionIdAllocator,
 }
 
 impl WebRtcEngine {
@@ -84,8 +85,7 @@ impl WebRtcEngine {
             outbound_datagrams: VecDeque::new(),
             pending_events: VecDeque::new(),
             udp_recv_buf: Vec::new(),
-            next_slot: 1,
-            next_gen: 1,
+            ids: SessionIdAllocator::new(),
         })
     }
 
@@ -164,14 +164,9 @@ impl WebRtcEngine {
         Ok((rtc, next_timeout))
     }
 
-    fn alloc_session_id(&mut self) -> SessionId {
-        let id = SessionId {
-            index: self.next_slot,
-            generation: self.next_gen,
-        };
-        self.next_slot = self.next_slot.wrapping_add(1).max(1);
-        self.next_gen = self.next_gen.wrapping_add(1).max(1);
-        id
+    fn alloc_session_id(&mut self) -> Option<SessionId> {
+        self.ids
+            .alloc_unused(|i| self.sessions.keys().any(|s| s.index == i))
     }
 
     fn effective_reliable_limit(
@@ -226,7 +221,9 @@ impl WebRtcEngine {
             .apply()
             .ok_or_else(|| WebRtcError::InvalidSdp("SDP offer produced no changes".to_owned()))?;
         let sdp = offer.to_sdp_string();
-        let session_id = self.alloc_session_id();
+        let session_id = self
+            .alloc_session_id()
+            .ok_or(WebRtcError::SessionLimitReached)?;
         let limits = PayloadLimits {
             max_unreliable_payload: self.config.max_unreliable_payload,
             max_reliable_message: self.config.max_reliable_message,
@@ -263,6 +260,7 @@ impl WebRtcEngine {
                 rx_bytes: 0,
                 application_drops: 0,
                 lane_buffered_bytes: [0; 3],
+                timed_fast: VecDeque::new(),
             },
         );
         self.drain_session(session_id, now);
@@ -324,7 +322,9 @@ impl WebRtcEngine {
             .accept_offer(offer)
             .map_err(|e| WebRtcError::InvalidSdp(e.to_string()))?;
         let sdp = answer.to_sdp_string();
-        let session_id = self.alloc_session_id();
+        let session_id = self
+            .alloc_session_id()
+            .ok_or(WebRtcError::SessionLimitReached)?;
         let limits = PayloadLimits {
             max_unreliable_payload: self.config.max_unreliable_payload,
             max_reliable_message: self.config.max_reliable_message,
@@ -361,143 +361,11 @@ impl WebRtcEngine {
                 rx_bytes: 0,
                 application_drops: 0,
                 lane_buffered_bytes: [0; 3],
+                timed_fast: VecDeque::new(),
             },
         );
         self.drain_session(session_id, now);
         Ok((session_id, sdp))
-    }
-
-    pub(super) fn handle_datagram(
-        &mut self,
-        source: SocketAddr,
-        destination: SocketAddr,
-        payload: &[u8],
-        now: Timestamp,
-    ) -> Result<bool, WebRtcError> {
-        let recv_instant = self.time.instant_for(now);
-        let Ok(receive) = Receive::new(Protocol::Udp, source, destination, payload) else {
-            return Ok(false);
-        };
-        let input = Input::Receive(recv_instant, receive);
-
-        let mut target: Option<SessionId> = None;
-        if let Some(&cached) = self.remote_index.get(&source)
-            && let Some(sess) = self.sessions.get(&cached)
-            && sess.rtc.is_alive()
-            && sess.rtc.accepts(&input)
-        {
-            target = Some(cached);
-        }
-        if target.is_none() {
-            for (&sid, sess) in &self.sessions {
-                if sess.rtc.is_alive() && sess.rtc.accepts(&input) {
-                    target = Some(sid);
-                    break;
-                }
-            }
-        }
-        let Some(session_id) = target else {
-            return Ok(false);
-        };
-
-        if self
-            .sessions
-            .get(&session_id)
-            .is_some_and(|s| s.needs_drain)
-        {
-            self.drain_session(session_id, now);
-            if !self.sessions.contains_key(&session_id) {
-                return Ok(true);
-            }
-            if self
-                .sessions
-                .get(&session_id)
-                .is_some_and(|s| s.needs_drain)
-            {
-                return Ok(false);
-            }
-        }
-
-        let mut disconnect_reason: Option<DisconnectReason> = None;
-        if let Some(sess) = self.sessions.get_mut(&session_id) {
-            if sess.remote_addr != Some(source) {
-                if let Some(old) = sess.remote_addr
-                    && self.remote_index.get(&old) == Some(&session_id)
-                {
-                    self.remote_index.remove(&old);
-                }
-                sess.remote_addr = Some(source);
-                self.remote_index.insert(source, session_id);
-            }
-            if sess.rtc.handle_input(input).is_err() {
-                disconnect_reason = Some(DisconnectReason::TransportFault(1));
-            } else {
-                sess.needs_drain = true;
-            }
-        }
-        if let Some(reason) = disconnect_reason {
-            self.teardown_session(session_id, reason);
-        } else {
-            self.drain_session(session_id, now);
-        }
-        Ok(true)
-    }
-
-    pub(super) fn poll_transmit(&mut self) -> Option<WebRtcDatagram> {
-        self.outbound_datagrams.pop_front()
-    }
-
-    pub(super) fn drain_transmits(&mut self, out: &mut Vec<WebRtcDatagram>) {
-        out.extend(self.outbound_datagrams.drain(..));
-    }
-
-    pub(super) fn pump_udp_socket(
-        &mut self,
-        socket: &UdpSocket,
-        now: Timestamp,
-    ) -> Result<(), WebRtcError> {
-        let local = socket
-            .local_addr()
-            .map_err(|e| WebRtcError::Io(e.to_string()))?;
-        if self.udp_recv_buf.len() < MAX_UDP_RECV_BYTES {
-            self.udp_recv_buf.resize(MAX_UDP_RECV_BYTES, 0);
-        }
-        let mut buf = core::mem::take(&mut self.udp_recv_buf);
-        let mut result = Ok(());
-        for _ in 0..MAX_UDP_PUMP_PACKETS {
-            match socket.recv_from(&mut buf) {
-                Ok((len, src)) => {
-                    if let Some(slice) = buf.get(..len)
-                        && let Err(e) = self.handle_datagram(src, local, slice, now)
-                    {
-                        result = Err(e);
-                        break;
-                    }
-                }
-                Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
-                Err(err) => {
-                    result = Err(WebRtcError::Io(err.to_string()));
-                    break;
-                }
-            }
-        }
-        self.udp_recv_buf = buf;
-        result?;
-
-        self.flush(now);
-        for _ in 0..MAX_UDP_PUMP_PACKETS {
-            let Some(dgram) = self.outbound_datagrams.front() else {
-                break;
-            };
-            match socket.send_to(&dgram.payload, dgram.destination) {
-                Ok(_) => {
-                    let _ = self.outbound_datagrams.pop_front();
-                }
-                Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
-                Err(err) => return Err(WebRtcError::Io(err.to_string())),
-            }
-        }
-        Ok(())
     }
 
     /// Pushes `event` into `pending_events` while bounding queue growth against reliable floods.
@@ -534,353 +402,6 @@ impl WebRtcEngine {
             return true;
         }
         false
-    }
-
-    fn process_pending_server_auth(&mut self, session_id: SessionId, now: Timestamp) -> bool {
-        if self.role != Role::Server {
-            return false;
-        }
-        let (req, remote_sdp_max_msg) = {
-            let Some(sess) = self.sessions.get_mut(&session_id) else {
-                return false;
-            };
-            if !sess.all_channels_open() {
-                return false;
-            }
-            let sdp_max = sess.remote_sdp_max_message_size;
-            let PeerLifecycle::Handshaking {
-                pending_req,
-                pending_accept,
-                ..
-            } = &mut sess.lifecycle
-            else {
-                return false;
-            };
-            if pending_accept.is_some() {
-                return self.try_finish_server_accept(session_id);
-            }
-            let Some(req) = pending_req.take() else {
-                return false;
-            };
-            (req, sdp_max)
-        };
-
-        let negotiated_rel = Self::effective_reliable_limit(
-            &self.config,
-            req.max_reliable_message as usize,
-            remote_sdp_max_msg,
-        );
-        let negotiated_unrel = self
-            .config
-            .max_unreliable_payload
-            .min(req.max_unreliable_payload as usize)
-            .min(remote_sdp_max_msg);
-        if negotiated_rel == 0 || negotiated_unrel == 0 {
-            self.teardown_session(session_id, DisconnectReason::TransportFault(2));
-            return false;
-        }
-
-        if !self.push_event(TransportEvent::Connecting {
-            session: session_id,
-            auth_payload: req.auth_payload.clone(),
-        }) {
-            self.teardown_session(session_id, DisconnectReason::TransportFault(7));
-            return false;
-        }
-
-        let auth_result = match self.auth_hook.as_mut() {
-            Some(hook) => hook.authenticate(&req.auth_payload),
-            None => Err(1),
-        };
-        match auth_result {
-            Ok(peer_id) => {
-                let limits = PayloadLimits {
-                    max_unreliable_payload: negotiated_unrel,
-                    max_reliable_message: negotiated_rel,
-                    preferred_bulk_chunk: self.config.preferred_bulk_chunk.min(negotiated_rel),
-                    revision: 0,
-                };
-                if let Some(sess) = self.sessions.get_mut(&session_id)
-                    && let PeerLifecycle::Handshaking { pending_accept, .. } = &mut sess.lifecycle
-                {
-                    *pending_accept = Some(PendingServerAccept { peer_id, limits });
-                }
-                self.try_finish_server_accept(session_id)
-            }
-            Err(code) => {
-                let reject_frame = encode_handshake_reject(code, "authentication rejected");
-                let mut wrote = false;
-                if let Some(sess) = self.sessions.get_mut(&session_id) {
-                    if let Some(ord_id) = sess.channel_id(Lane::ReliableOrdered)
-                        && let Some(mut ch) = sess.rtc.channel(ord_id)
-                    {
-                        wrote = matches!(ch.write(true, &reject_frame), Ok(true));
-                    }
-                    if wrote {
-                        sess.needs_drain = true;
-                        sess.lifecycle = PeerLifecycle::Rejecting {
-                            reason_code: code,
-                            close_at: Timestamp::from_micros(
-                                now.as_micros().saturating_add(REJECT_LINGER_US),
-                            ),
-                        };
-                    }
-                }
-                if !wrote {
-                    self.teardown_session(session_id, DisconnectReason::AuthRejected(code));
-                }
-                wrote
-            }
-        }
-    }
-
-    fn try_finish_server_accept(&mut self, session_id: SessionId) -> bool {
-        let Some(sess) = self.sessions.get_mut(&session_id) else {
-            return false;
-        };
-        if !sess.all_channels_open() {
-            return false;
-        }
-        let PeerLifecycle::Handshaking {
-            pending_accept: Some(pending),
-            ..
-        } = &sess.lifecycle
-        else {
-            return false;
-        };
-        let Some(ord_id) = sess.channel_id(Lane::ReliableOrdered) else {
-            return false;
-        };
-        let max_rel = u32::try_from(pending.limits.max_reliable_message).unwrap_or(u32::MAX);
-        let max_unrel = u32::try_from(pending.limits.max_unreliable_payload).unwrap_or(u32::MAX);
-        let ok_frame = encode_handshake_ok(max_rel, max_unrel);
-        let Some(mut ch) = sess.rtc.channel(ord_id) else {
-            return false;
-        };
-        match ch.write(true, &ok_frame) {
-            Ok(true) => {}
-            Ok(false) => return false,
-            Err(_) => {
-                self.teardown_session(session_id, DisconnectReason::TransportFault(3));
-                return false;
-            }
-        }
-        let Some(sess) = self.sessions.get_mut(&session_id) else {
-            return false;
-        };
-        sess.needs_drain = true;
-        let PeerLifecycle::Handshaking {
-            pending_accept: Some(accepted),
-            ..
-        } = core::mem::replace(&mut sess.lifecycle, PeerLifecycle::Connected)
-        else {
-            return false;
-        };
-        sess.peer_id = Some(accepted.peer_id);
-        sess.limits = accepted.limits;
-        sess.capabilities.max_reliable_message = accepted.limits.max_reliable_message;
-        let caps = sess.capabilities;
-        let limits = sess.limits;
-        if !self.push_event(TransportEvent::Connected {
-            session: session_id,
-            capabilities: caps,
-            limits,
-        }) {
-            self.teardown_session(session_id, DisconnectReason::TransportFault(7));
-            return false;
-        }
-        true
-    }
-
-    fn try_send_client_handshake(&mut self, session_id: SessionId) -> bool {
-        if self.role != Role::Client {
-            return false;
-        }
-        let Some(sess) = self.sessions.get_mut(&session_id) else {
-            return false;
-        };
-        if !sess.all_channels_open() {
-            return false;
-        }
-        let PeerLifecycle::Handshaking {
-            client_handshake_sent: false,
-            ..
-        } = sess.lifecycle
-        else {
-            return false;
-        };
-        let Some(ord_id) = sess.channel_id(Lane::ReliableOrdered) else {
-            return false;
-        };
-        let eff_rel = Self::effective_reliable_limit(
-            &self.config,
-            self.config.max_reliable_message,
-            sess.remote_sdp_max_message_size,
-        );
-        let eff_unrel = self
-            .config
-            .max_unreliable_payload
-            .min(sess.remote_sdp_max_message_size);
-        let max_rel = u32::try_from(eff_rel).unwrap_or(u32::MAX);
-        let max_unrel = u32::try_from(eff_unrel).unwrap_or(u32::MAX);
-        let Ok(frame) = encode_handshake_request(max_rel, max_unrel, &self.client_auth_payload)
-        else {
-            self.teardown_session(session_id, DisconnectReason::TransportFault(4));
-            return false;
-        };
-        let Some(mut ch) = sess.rtc.channel(ord_id) else {
-            return false;
-        };
-        match ch.write(true, &frame) {
-            Ok(true) => {
-                sess.needs_drain = true;
-                if let PeerLifecycle::Handshaking {
-                    client_handshake_sent,
-                    ..
-                } = &mut sess.lifecycle
-                {
-                    *client_handshake_sent = true;
-                }
-                true
-            }
-            Ok(false) => false,
-            Err(_) => {
-                self.teardown_session(session_id, DisconnectReason::TransportFault(4));
-                false
-            }
-        }
-    }
-
-    fn handle_server_handshake_req(
-        &mut self,
-        session_id: SessionId,
-        req: HandshakeRequest,
-        now: Timestamp,
-    ) {
-        let Some(sess) = self.sessions.get_mut(&session_id) else {
-            return;
-        };
-        let PeerLifecycle::Handshaking {
-            pending_req,
-            pending_accept,
-            ..
-        } = &mut sess.lifecycle
-        else {
-            self.teardown_session(session_id, DisconnectReason::TransportFault(2));
-            return;
-        };
-        if pending_req.is_some() || pending_accept.is_some() {
-            self.teardown_session(session_id, DisconnectReason::TransportFault(2));
-            return;
-        }
-        *pending_req = Some(req);
-        let _ = self.process_pending_server_auth(session_id, now);
-    }
-
-    fn handle_client_handshake_resp(
-        &mut self,
-        session_id: SessionId,
-        resp: HandshakeResponse,
-        now: Timestamp,
-    ) {
-        let Some((sent, all_open, remote_sdp_max_msg)) =
-            self.sessions.get(&session_id).map(|sess| {
-                let sent = matches!(
-                    sess.lifecycle,
-                    PeerLifecycle::Handshaking {
-                        client_handshake_sent: true,
-                        ..
-                    }
-                );
-                (
-                    sent,
-                    sess.all_channels_open(),
-                    sess.remote_sdp_max_message_size,
-                )
-            })
-        else {
-            return;
-        };
-        if !sent || !all_open {
-            self.teardown_session(session_id, DisconnectReason::TransportFault(2));
-            return;
-        }
-        match resp {
-            HandshakeResponse::Accepted {
-                max_reliable_message,
-                max_unreliable_payload,
-                ..
-            } => {
-                let negotiated_rel = Self::effective_reliable_limit(
-                    &self.config,
-                    max_reliable_message as usize,
-                    remote_sdp_max_msg,
-                );
-                let negotiated_unrel = self
-                    .config
-                    .max_unreliable_payload
-                    .min(max_unreliable_payload as usize)
-                    .min(remote_sdp_max_msg);
-                if negotiated_rel == 0 || negotiated_unrel == 0 {
-                    self.teardown_session(session_id, DisconnectReason::TransportFault(2));
-                    return;
-                }
-                let mut early_replay = VecDeque::new();
-                let (caps, limits) = {
-                    let Some(sess) = self.sessions.get_mut(&session_id) else {
-                        return;
-                    };
-                    if let PeerLifecycle::Handshaking { early_frames, .. } =
-                        core::mem::replace(&mut sess.lifecycle, PeerLifecycle::Connected)
-                    {
-                        early_replay = early_frames;
-                    }
-                    sess.limits = PayloadLimits {
-                        max_unreliable_payload: negotiated_unrel,
-                        max_reliable_message: negotiated_rel,
-                        preferred_bulk_chunk: self.config.preferred_bulk_chunk.min(negotiated_rel),
-                        revision: 0,
-                    };
-                    sess.capabilities.max_reliable_message = negotiated_rel;
-                    (sess.capabilities, sess.limits)
-                };
-                if !self.push_event(TransportEvent::Connected {
-                    session: session_id,
-                    capabilities: caps,
-                    limits,
-                }) {
-                    self.teardown_session(session_id, DisconnectReason::TransportFault(7));
-                    return;
-                }
-                // Replay any early cross-channel frames that raced ahead of `HandshakeOk` (P1-10).
-                for (lane, payload) in early_replay {
-                    let ceiling = if lane == Lane::UnreliableFast {
-                        limits.max_unreliable_payload
-                    } else {
-                        limits.max_reliable_message
-                    };
-                    if payload.len() > ceiling {
-                        self.teardown_session(session_id, DisconnectReason::TransportFault(2));
-                        return;
-                    }
-                    if let Some(sess) = self.sessions.get_mut(&session_id) {
-                        sess.rx_bytes = sess.rx_bytes.saturating_add(payload.len() as u64);
-                    }
-                    if !self.push_event(TransportEvent::Message(InboundMessage {
-                        session: session_id,
-                        lane,
-                        received_at: now,
-                        payload,
-                    })) {
-                        self.teardown_session(session_id, DisconnectReason::TransportFault(7));
-                        return;
-                    }
-                }
-            }
-            HandshakeResponse::Rejected { reason_code, .. } => {
-                self.teardown_session(session_id, DisconnectReason::AuthRejected(reason_code));
-            }
-        }
     }
 
     fn drain_session(&mut self, session_id: SessionId, now: Timestamp) {
@@ -1260,6 +781,7 @@ impl WebRtcEngine {
         budget: PollBudget,
     ) -> PollOutcome {
         let now_instant = self.time.instant_for(now);
+        self.drain_timed_fast();
         let session_ids: Vec<SessionId> = self.sessions.keys().copied().collect();
 
         for sid in session_ids {
@@ -1352,27 +874,14 @@ impl WebRtcEngine {
             }
         }
 
-        let mut emitted_events = 0usize;
-        let mut emitted_bytes = 0usize;
-        while emitted_events < budget.max_events {
-            let Some(front) = self.pending_events.front() else {
-                break;
-            };
-            let ev_bytes = match front {
-                TransportEvent::Message(m) => m.payload.len(),
-                TransportEvent::Connecting { auth_payload, .. } => auth_payload.len(),
-                _ => 0,
-            };
-            if emitted_events > 0 && emitted_bytes.saturating_add(ev_bytes) > budget.max_bytes {
-                break;
-            }
-            let Some(ev) = self.pending_events.pop_front() else {
-                break;
-            };
-            emitted_events += 1;
-            emitted_bytes = emitted_bytes.saturating_add(ev_bytes);
-            events.push(ev);
-        }
+        self.drain_timed_fast();
+        let drain_out = drain_session_fenced_events(
+            &mut self.pending_events,
+            budget,
+            TransportEvent::session_id,
+            TransportEvent::budget_bytes,
+            |ev| events.push(ev),
+        );
 
         let mut next_wakeup: Option<Timestamp> = None;
         let mut any_undrained = false;
@@ -1387,6 +896,15 @@ impl WebRtcEngine {
                     Some(cur) if cur < w => cur,
                     _ => w,
                 });
+            }
+            for msg in &sess.timed_fast {
+                if let Some(dl) = msg.deadline {
+                    let expiry_wake = dl.saturating_add_micros(1);
+                    next_wakeup = Some(match next_wakeup {
+                        Some(cur) if cur < expiry_wake => cur,
+                        _ => expiry_wake,
+                    });
+                }
             }
             match sess.lifecycle {
                 PeerLifecycle::Handshaking { created_at, .. } => {
@@ -1412,11 +930,98 @@ impl WebRtcEngine {
 
         PollOutcome {
             next_wakeup,
+            // Do not spin `has_pending_work` on `timed_fast` blocked on external UDP/SCTP draining;
+            // their earliest deadline is already surfaced via `next_wakeup`.
             has_pending_work: !self.pending_events.is_empty() || any_undrained,
+            blocked_event_min_bytes: drain_out.blocked_event_min_bytes,
         }
     }
 
     pub(super) fn try_send(
+        &mut self,
+        session: SessionId,
+        message: OutboundMessage,
+    ) -> Result<(), RejectedMessage> {
+        if message.lane == Lane::UnreliableFast
+            && let Some(deadline) = message.deadline
+        {
+            let per_session_cap = if self.config.max_sessions <= 1 {
+                self.config.max_outbound_datagrams
+            } else {
+                (self.config.max_outbound_datagrams / 2).clamp(1, 256)
+            };
+            let Some(sess) = self
+                .sessions
+                .get_mut(&session)
+                .filter(|s| matches!(s.lifecycle, PeerLifecycle::Connected))
+            else {
+                return Err(RejectedMessage {
+                    message,
+                    error: SendError::NotConnected,
+                });
+            };
+            if self.time.last_ts > deadline {
+                sess.application_drops = sess.application_drops.saturating_add(1);
+                return Ok(());
+            }
+            let actual = message.payload.len();
+            let maximum = sess.limits.max_unreliable_payload;
+            if actual > maximum {
+                return Err(RejectedMessage {
+                    message,
+                    error: SendError::TooLarge { actual, maximum },
+                });
+            }
+            if sess.timed_fast.len() >= per_session_cap {
+                return Err(RejectedMessage {
+                    message,
+                    error: SendError::WouldBlock,
+                });
+            }
+            sess.timed_fast.push_back(message);
+            return Ok(());
+        }
+        self.write_channel(session, message)
+    }
+
+    fn drain_timed_fast(&mut self) {
+        let sids: Vec<SessionId> = self
+            .sessions
+            .iter()
+            .filter(|(_, s)| !s.timed_fast.is_empty())
+            .map(|(&id, _)| id)
+            .collect();
+        for sid in sids {
+            loop {
+                let next = self
+                    .sessions
+                    .get_mut(&sid)
+                    .and_then(|s| s.timed_fast.pop_front());
+                let Some(message) = next else {
+                    break;
+                };
+                if message.deadline.is_some_and(|dl| self.time.last_ts > dl) {
+                    if let Some(sess) = self.sessions.get_mut(&sid) {
+                        sess.application_drops = sess.application_drops.saturating_add(1);
+                    }
+                    continue;
+                }
+                if let Err(rejected) = self.write_channel(sid, message) {
+                    if let Some(sess) = self.sessions.get_mut(&sid) {
+                        if rejected.error == SendError::WouldBlock {
+                            sess.timed_fast.push_front(rejected.message);
+                            break;
+                        }
+                        sess.application_drops = sess.application_drops.saturating_add(1);
+                    } else {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    fn write_channel(
         &mut self,
         session: SessionId,
         message: OutboundMessage,
@@ -1556,11 +1161,19 @@ impl WebRtcEngine {
 
     pub(super) fn telemetry_for(&self, session: SessionId) -> Option<TransportTelemetry> {
         let sess = self.sessions.get(&session)?;
-        Some(sess.telemetry(self.time.last_ts))
+        let mut telemetry = sess.telemetry(self.time.last_ts);
+        if let Some(fast) = telemetry.lanes.get_mut(Lane::UnreliableFast.index()) {
+            for m in &sess.timed_fast {
+                fast.queued_messages += 1;
+                fast.queued_bytes = fast.queued_bytes.saturating_add(m.payload.len());
+            }
+        }
+        Some(telemetry)
     }
 
     pub(super) fn flush(&mut self, now: Timestamp) {
         let _ = self.time.instant_for(now);
+        self.drain_timed_fast();
         let ids: Vec<SessionId> = self.sessions.keys().copied().collect();
         for sid in ids {
             self.drain_session(sid, now);
@@ -1569,5 +1182,154 @@ impl WebRtcEngine {
 
     pub(super) fn disconnect(&mut self, session: SessionId, reason: DisconnectReason) {
         self.teardown_session(session, reason);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn strict_poll_budget_skips_only_blocked_sessions() {
+        let mut engine = WebRtcEngine::new(
+            Role::Server,
+            WebRtcConfig::default(),
+            "127.0.0.1:3456".parse().unwrap(),
+            None,
+            vec![],
+        )
+        .unwrap();
+        let a = SessionId::new(1, 1);
+        let b = SessionId::new(2, 1);
+        let now = Timestamp::ZERO;
+        let zero = PollBudget {
+            max_events: 10,
+            max_bytes: 0,
+        };
+        let mut events = Vec::new();
+        engine.push_event(TransportEvent::Connecting {
+            session: a,
+            auth_payload: vec![1; 10],
+        });
+        engine.push_event(TransportEvent::Connected {
+            session: a,
+            peer_id: None,
+            capabilities: WebRtcEngine::capabilities(256),
+            limits: PayloadLimits {
+                max_unreliable_payload: 128,
+                max_reliable_message: 256,
+                preferred_bulk_chunk: 128,
+                revision: 0,
+            },
+        });
+        for (sid, len) in [(a, 9), (a, 1), (b, 2), (b, 2)] {
+            engine.push_event(TransportEvent::Message(InboundMessage {
+                session: sid,
+                lane: Lane::ReliableOrdered,
+                received_at: now,
+                payload: vec![0; len],
+            }));
+        }
+        // `Connecting` carries 10 auth bytes so under `max_bytes: 0` it fences session `a`
+        // consistently with `TransportMux`, reporting smallest blocker `2` from session `b`.
+        let out = engine.poll(now, &mut events, zero);
+        assert!(events.is_empty());
+        assert_eq!(out.blocked_event_min_bytes, Some(2));
+        for _ in 0..2 {
+            events.clear();
+            let out = engine.poll(
+                now,
+                &mut events,
+                PollBudget {
+                    max_bytes: 3,
+                    ..zero
+                },
+            );
+            assert!(out.has_pending_work);
+            assert_eq!(out.blocked_event_min_bytes, Some(10));
+            assert!(matches!(events.as_slice(),[TransportEvent::Message(m)] if m.session==b));
+        }
+        engine.push_event(TransportEvent::Disconnected {
+            session: b,
+            reason: DisconnectReason::LocalClose(0),
+        });
+        events.clear();
+        engine.poll(now, &mut events, zero);
+        assert!(matches!(
+            events.as_slice(),
+            [TransportEvent::Disconnected { .. }]
+        ));
+        events.clear();
+        engine.poll(now, &mut events, PollBudget::default());
+        assert_eq!(events.len(), 4);
+    }
+
+    #[test]
+    fn timed_fast_is_isolated_per_session_and_exposes_deadline_wakeup() {
+        let cfg = WebRtcConfig {
+            max_outbound_datagrams: 8,
+            max_sessions: 4,
+            ..WebRtcConfig::default()
+        };
+        let mut engine = WebRtcEngine::new(
+            Role::Server,
+            cfg,
+            "127.0.0.1:3457".parse().unwrap(),
+            None,
+            vec![],
+        )
+        .unwrap();
+        let now = Timestamp::from_micros(1_000);
+        let (s1, _) = engine.create_offer(now).unwrap();
+        let (s2, _) = engine.create_offer(now).unwrap();
+        for sid in [s1, s2] {
+            if let Some(sess) = engine.sessions.get_mut(&sid) {
+                sess.lifecycle = PeerLifecycle::Connected;
+            }
+        }
+        // Saturate outbound datagrams so `write_channel` hits `WouldBlock`.
+        while engine.outbound_datagrams.len() < cfg.max_outbound_datagrams {
+            engine.outbound_datagrams.push_back(WebRtcDatagram {
+                source: "127.0.0.1:3457".parse().unwrap(),
+                destination: "127.0.0.1:3458".parse().unwrap(),
+                payload: vec![0u8; 4],
+            });
+        }
+        let dl1 = Timestamp::from_micros(5_000);
+        let dl2 = Timestamp::from_micros(4_000);
+        // Fill s1's per-session cap (`max_outbound_datagrams / 2 == 4`).
+        for _ in 0..4 {
+            engine
+                .try_send(s1, OutboundMessage::fast_snapshot(vec![1; 8], Some(dl1)))
+                .unwrap();
+        }
+        assert_eq!(
+            engine
+                .try_send(s1, OutboundMessage::fast_snapshot(vec![1; 8], Some(dl1)))
+                .unwrap_err()
+                .error,
+            SendError::WouldBlock
+        );
+        // Sibling s2 MUST NOT be starved by s1's full `timed_fast` queue!
+        engine
+            .try_send(s2, OutboundMessage::fast_snapshot(vec![2; 8], Some(dl2)))
+            .unwrap();
+
+        let mut events = Vec::new();
+        let out = engine.poll(now, &mut events, PollBudget::default());
+        assert!(
+            !out.has_pending_work,
+            "stalled timed_fast must not spin has_pending_work"
+        );
+        assert!(
+            out.next_wakeup
+                .is_some_and(|w| w <= dl2.saturating_add_micros(1)),
+            "earliest timed_fast deadline must be surfaced via next_wakeup"
+        );
+
+        // Advance past both deadlines -> expired datagrams drop cleanly!
+        let later = Timestamp::from_micros(6_000);
+        let _ = engine.poll(later, &mut events, PollBudget::default());
+        assert_eq!(engine.telemetry_for(s1).unwrap().application_drops, 4);
+        assert_eq!(engine.telemetry_for(s2).unwrap().application_drops, 1);
     }
 }

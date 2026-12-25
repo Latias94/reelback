@@ -48,7 +48,7 @@ let preset = RoomPreset::authoritative_action(0xBEEF);
 preset.validate().unwrap();
 
 let mut schemas = SchemaTable::new();
-let comp_id = schemas.register_replicated::<Actor>().unwrap();
+let actor = schemas.register_replicated::<Actor>().unwrap();
 
 let mem = InMemoryServerDriver::new(InMemoryConfig::default(), SequentialAuthHook::default());
 let connector = mem.connector();
@@ -80,6 +80,15 @@ cargo nextest run --workspace --all-features
 cargo test --workspace --doc --all-features
 RUSTDOCFLAGS="-D warnings" cargo doc --locked --workspace --no-deps --all-features
 ```
+
+## 类型化复制与就绪确认
+
+`schemas.register_replicated::<T>()` 返回 `TypedComponent<T>`。将句柄保存为 `actor`，直接传给
+`upsert_replicated`、`decode_latest_replicated` 和 `apply_replicated_at_rev`。填写 `PriorityCandidate::component`
+或与更新事件里的组件 ID 比较时用 `actor.id()`。
+
+资源就绪后调用一次 `signal_in_game()`，客户端从 `PeerStage::Loading` 进入 `PeerStage::Entering`，
+等待服务端校验模式指纹。收到 `ClientRoomEvent::InGameConfirmed`、进入 `PeerStage::InGame` 后再发送输入与应用消息。
 
 ## 开源协议
 

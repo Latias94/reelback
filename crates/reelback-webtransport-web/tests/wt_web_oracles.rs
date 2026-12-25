@@ -190,6 +190,7 @@ fn core_driver_handles_handshake_zero_double_arq_and_background_tab_hard_resync(
             session,
             capabilities,
             limits,
+            ..
         } => {
             assert_eq!(session, sid);
             assert_eq!(capabilities.unreliable, UnreliableCapability::Datagram);
@@ -420,4 +421,257 @@ fn core_driver_handles_handshake_zero_double_arq_and_background_tab_hard_resync(
         Timestamp::from_micros(5_000_000),
     );
     assert!(core.capabilities(sid).is_none());
+}
+
+#[test]
+fn node_worker_matches_native_and_web_vectors() {
+    use reelback_webtransport_native::protocol as native;
+    let mut cmd = std::process::Command::new("node");
+    cmd.arg(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/worker_runtime.mjs"
+    ));
+    let mut vector = |web: Vec<u8>, other: Vec<u8>| {
+        assert_eq!(web, other);
+        use std::fmt::Write;
+        let mut hex = String::new();
+        for b in web {
+            write!(hex, "{b:02x}").unwrap();
+        }
+        cmd.arg(hex);
+    };
+    let payload = &[0xab, 0xcd];
+    vector(
+        encode_handshake_request(2, 65536, payload).unwrap(),
+        native::encode_handshake_request(2, 65536, payload).unwrap(),
+    );
+    vector(
+        encode_handshake_ok(2, 65536).unwrap(),
+        native::encode_handshake_ok(2, 65536).unwrap(),
+    );
+    vector(
+        encode_stream_frame(FRAME_TAG_DATA, payload, 65536).unwrap(),
+        native::encode_stream_frame(FRAME_TAG_DATA, payload, 65536).unwrap(),
+    );
+    vector(
+        encode_datagram_data(payload),
+        native::encode_datagram_data(payload),
+    );
+    for len in [0, 1, 256] {
+        let reason = "a".repeat(len);
+        vector(
+            encode_handshake_reject(403, &reason).unwrap(),
+            native::encode_handshake_reject(403, &reason).unwrap(),
+        );
+    }
+    match cmd.status() {
+        Ok(status) => assert!(status.success(), "Worker runtime failed: {status}"),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            assert!(
+                std::env::var_os("CI").is_none(),
+                "Node.js is required in CI to execute worker_runtime.mjs"
+            );
+            eprintln!("Node unavailable, skipping worker runtime");
+        }
+        Err(e) => panic!("Node startup failed: {e}"),
+    }
+}
+
+#[test]
+fn strict_budget_coalesces_mtu_and_returns_credit_only_after_delivery() {
+    let cfg = WebTransportWebConfig {
+        max_pending_events: 2,
+        ..Default::default()
+    };
+    assert_eq!(cfg.initial_rx_credits(), 1);
+    let mut d = WebTransportWebCore::connect("https://example.test".into(), vec![], cfg).unwrap();
+    d.pop_worker_command();
+    let sid = d.session_id();
+    let now = Timestamp::ZERO;
+    let mut events = Vec::new();
+    let zero = PollBudget {
+        max_events: 8,
+        max_bytes: 0,
+    };
+    d.push_worker_event(
+        WorkerEvent::Connected {
+            bulk_streams: 2,
+            max_reliable_message: 512,
+            max_unreliable_payload: 1200,
+            preferred_bulk_chunk: 128,
+        },
+        now,
+    );
+    for n in (0..100).rev() {
+        d.push_worker_event(
+            WorkerEvent::PayloadLimitsChanged {
+                max_unreliable_payload: n,
+            },
+            now,
+        );
+    }
+    d.poll(now, &mut events, zero);
+    assert!(
+        matches!(events.as_slice(),[TransportEvent::Connected{peer_id:None,..}, TransportEvent::PayloadLimitsChanged{limits,..}] if limits.max_unreliable_payload==0)
+    );
+    assert_eq!(
+        d.capabilities(sid).unwrap().unreliable,
+        UnreliableCapability::Unsupported
+    );
+    events.clear();
+    for lane in [Lane::ReliableOrdered, Lane::UnreliableFast] {
+        d.push_worker_event(
+            WorkerEvent::Message {
+                lane,
+                payload: vec![1; 7],
+            },
+            now,
+        );
+    }
+    let out = d.poll(now, &mut events, zero);
+    assert!(events.is_empty() && out.has_pending_work && d.pop_worker_command().is_none());
+    assert_eq!(out.blocked_event_min_bytes, Some(7));
+    let out = d.poll(
+        now,
+        &mut events,
+        PollBudget {
+            max_bytes: 10,
+            ..zero
+        },
+    );
+    assert!(out.has_pending_work);
+    assert_eq!(events.len(), 1);
+    assert_eq!(out.blocked_event_min_bytes, None);
+    assert_eq!(
+        d.pop_worker_command(),
+        Some(WorkerCommand::GrantRxCredit { count: 1 })
+    );
+    d.poll(now, &mut events, PollBudget::default());
+    d.disconnect(sid, DisconnectReason::LocalClose(0));
+    events.clear();
+    d.poll(now, &mut events, zero);
+    assert!(matches!(
+        events.as_slice(),
+        [TransportEvent::Disconnected { .. }]
+    ));
+}
+
+#[test]
+fn reject_reason_limits_are_symmetric_and_utf8_safe() {
+    for input in [
+        String::new(),
+        "a".into(),
+        "x".repeat(256),
+        "x".repeat(257),
+        "x".repeat(255) + "é",
+        "x".repeat(254) + "é",
+    ] {
+        let frame = encode_handshake_reject(403, &input).unwrap();
+        assert_eq!(
+            frame,
+            reelback_webtransport_native::protocol::encode_handshake_reject(403, &input).unwrap()
+        );
+        let (tag, body, _) = decode_stream_frame(&frame, 512).unwrap();
+        let decoded = decode_handshake_response(tag, body).unwrap();
+        let expected = &input[..input.floor_char_boundary(256)];
+        assert!(
+            matches!(decoded,HandshakeResponse::Rejected{reason,reason_code:403} if reason==expected)
+        );
+    }
+    assert!(decode_handshake_response(3, &[0; 259]).is_err());
+}
+
+#[test]
+fn mtu_jitter_cannot_spend_the_last_reliable_credit() {
+    let mut core = WebTransportWebCore::connect(
+        "https://example.test".into(),
+        vec![],
+        WebTransportWebConfig {
+            max_pending_events: 2,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let now = Timestamp::ZERO;
+    core.push_worker_event(
+        WorkerEvent::Connected {
+            bulk_streams: 2,
+            max_reliable_message: 1024,
+            max_unreliable_payload: 900,
+            preferred_bulk_chunk: 100,
+        },
+        now,
+    );
+    core.push_worker_event(
+        WorkerEvent::PayloadLimitsChanged {
+            max_unreliable_payload: 800,
+        },
+        now,
+    );
+    core.push_worker_event(
+        WorkerEvent::Message {
+            lane: Lane::ReliableOrdered,
+            payload: vec![42],
+        },
+        now,
+    );
+    core.push_worker_event(
+        WorkerEvent::PayloadLimitsChanged {
+            max_unreliable_payload: 700,
+        },
+        now,
+    );
+    let mut events = vec![];
+    core.poll(now, &mut events, PollBudget::default());
+    assert!(
+        matches!(events.as_slice(),[TransportEvent::Connected{..},TransportEvent::Message(m),TransportEvent::PayloadLimitsChanged{limits,..}] if m.payload==[42] && limits.max_unreliable_payload==700)
+    );
+}
+
+#[test]
+fn phase4_config_protocol_and_closed_push_worker_event_guards() {
+    // `max_pending_events == 1` must be rejected (Connected + 1 credit requires >= 2 slots).
+    let bad_cfg = WebTransportWebConfig {
+        max_pending_events: 1,
+        ..Default::default()
+    };
+    assert!(bad_cfg.validate().is_err());
+
+    // Symmetric protocol validation with `wt-native`.
+    assert!(encode_handshake_ok(2, 0).is_err());
+    assert!(encode_handshake_ok(2, 1).is_ok());
+    // Invalid UTF-8 in rejection reason must be rejected strictly (no lossy fallback).
+    assert!(decode_handshake_response(3, &[0x01, 0x93, 0xFF, 0xFE]).is_err());
+
+    // `push_worker_event` returns `true` while open and `false` once closed so Wasm32 skips ACKs.
+    let mut core = WebTransportWebCore::connect(
+        "https://example.test".into(),
+        vec![],
+        WebTransportWebConfig::default(),
+    )
+    .unwrap();
+    let sid = core.session_id();
+    assert!(core.push_worker_event(
+        WorkerEvent::Connected {
+            bulk_streams: 2,
+            max_reliable_message: 1024,
+            max_unreliable_payload: 1000,
+            preferred_bulk_chunk: 256,
+        },
+        Timestamp::ZERO,
+    ));
+    core.disconnect(sid, DisconnectReason::LocalClose(0));
+    assert!(!core.push_worker_event(
+        WorkerEvent::Message {
+            lane: Lane::UnreliableFast,
+            payload: vec![1, 2, 3],
+        },
+        Timestamp::ZERO,
+    ));
+    assert!(!core.push_worker_event(
+        WorkerEvent::PayloadLimitsChanged {
+            max_unreliable_payload: 900,
+        },
+        Timestamp::ZERO,
+    ));
 }

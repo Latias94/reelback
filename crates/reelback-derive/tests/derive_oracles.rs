@@ -295,4 +295,75 @@ mod hygiene_and_partial_view {
         assert_eq!(observer_comp.public_score, 88);
         assert_eq!(observer_comp.owner_secret_coord, 15 * (1i64 << 12) + 9);
     }
+
+    #[derive(Debug, Clone, PartialEq, Replicate)]
+    struct AtomicPartialViewComponent {
+        #[reelback(bounded_u32(min = 0, max = 100), view = "public")]
+        first: u32,
+        #[reelback(bounded_u32(min = 10, max = 20), view = "public")]
+        second: u32,
+        #[reelback(bounded_u32(min = 0, max = 50), view = "owner")]
+        hidden: u32,
+    }
+
+    struct ManualFullOnly(u32);
+    static MANUAL_FIELDS: [reelback_wire::FieldDesc; 1] = [reelback_wire::FieldDesc::new(
+        "v",
+        reelback_wire::FieldKind::BoundedU32 { min: 0, max: 10 },
+    )
+    .with_view(ViewMask::PUBLIC)];
+
+    impl ReplicateShadow for ManualFullOnly {
+        fn component_schema() -> Result<reelback_wire::ComponentSchema, reelback_wire::EncodeError>
+        {
+            reelback_wire::ComponentSchema::new("ManualFullOnly", 1, &MANUAL_FIELDS)
+        }
+        fn encode_shadow(&self, out_words: &mut [u32]) -> Result<(), reelback_wire::EncodeError> {
+            out_words[0] = self.0;
+            Ok(())
+        }
+        fn decode_shadow(words: &[u32]) -> Result<Self, DecodeError> {
+            Ok(Self(words[0]))
+        }
+    }
+
+    #[test]
+    fn td04_apply_shadow_for_view_is_atomic_and_default_fails_closed_on_partial_views() {
+        // 1. Derived two-phase apply must NOT partially mutate `first` when `second` is invalid!
+        let mut target = AtomicPartialViewComponent {
+            first: 7,
+            second: 15,
+            hidden: 42,
+        };
+        let bad_words = [99u32, 250u32, 0u32]; // `first` valid (99), `second` out of [10, 20]!
+        assert_eq!(
+            target.apply_shadow_for_view(&bad_words, ViewMask::PUBLIC),
+            Err(DecodeError::ValueOutOfRange)
+        );
+        assert_eq!(
+            target,
+            AtomicPartialViewComponent {
+                first: 7,
+                second: 15,
+                hidden: 42
+            },
+            "failed partial-view apply must leave target completely untouched"
+        );
+        // Invalid reserved view bits fail closed too.
+        assert_eq!(
+            target.apply_shadow_for_view(&[10, 12, 5], ViewMask(0x10)),
+            Err(DecodeError::ValueOutOfRange)
+        );
+
+        // 2. Default `ReplicateShadow::apply_shadow_for_view` rejects partial views fail-closed
+        //    so manual impls cannot silently overwrite hidden fields!
+        let mut manual = ManualFullOnly(3);
+        assert_eq!(
+            manual.apply_shadow_for_view(&[9], ViewMask::PUBLIC),
+            Err(DecodeError::SchemaMismatch)
+        );
+        assert_eq!(manual.0, 3);
+        manual.apply_shadow_for_view(&[9], ViewMask::ALL).unwrap();
+        assert_eq!(manual.0, 9);
+    }
 }

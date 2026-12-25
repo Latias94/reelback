@@ -11,10 +11,10 @@ use reelback::core::{
     BeforeFrame, DisconnectReason, EntityKey, Lane, NetworkEntityId, OutboundMessage, PeerId,
     PollBudget, RelayConfig, RelayError, SessionId, Timestamp, TransportDriver, TransportEvent,
 };
-use reelback::simnet::{LinkProfile, SimDriver, SimNetwork, SplitMix64};
 use reelback_relay::{
     RelayWireMessage, RoomRelayServer, decode_relay_message, encode_relay_message,
 };
+use reelback_simnet::{LinkProfile, SimDriver, SimNetwork, SplitMix64};
 
 fn send_relay(drv: &mut SimDriver, sid: SessionId, msg: &RelayWireMessage) {
     let bytes = encode_relay_message(msg).unwrap();

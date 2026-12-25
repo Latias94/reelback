@@ -216,6 +216,9 @@ pub fn encode_handshake_ok(
     bulk_streams: u8,
     max_reliable_message: u32,
 ) -> Result<Vec<u8>, ProtocolError> {
+    if max_reliable_message == 0 {
+        return Err(ProtocolError::FrameTooLargeOrEmpty);
+    }
     let clamped = clamp_bulk_streams(bulk_streams);
     let mut body = [0u8; 7];
     let ver = WT_PROTOCOL_VERSION.to_be_bytes();
@@ -230,9 +233,11 @@ pub fn encode_handshake_ok(
     encode_stream_frame(FRAME_TAG_HANDSHAKE_OK, &body, 64)
 }
 
+const MAX_REASON_BYTES: usize = 256;
+
 /// Encodes a server handshake reject frame.
 pub fn encode_handshake_reject(reason_code: u16, reason: &str) -> Result<Vec<u8>, ProtocolError> {
-    let mut end = reason.len().min(256);
+    let mut end = reason.len().min(MAX_REASON_BYTES);
     while end > 0 && !reason.is_char_boundary(end) {
         end -= 1;
     }
@@ -283,7 +288,12 @@ pub fn decode_handshake_response(tag: u8, body: &[u8]) -> Result<HandshakeRespon
                 .ok_or(ProtocolError::MalformedFrame)?;
             let reason_code = u16::from_be_bytes(code_arr);
             let msg_bytes = body.get(2..).ok_or(ProtocolError::MalformedFrame)?;
-            let reason = String::from_utf8_lossy(msg_bytes).into_owned();
+            if msg_bytes.len() > MAX_REASON_BYTES {
+                return Err(ProtocolError::MalformedFrame);
+            }
+            let reason = std::str::from_utf8(msg_bytes)
+                .map_err(|_| ProtocolError::MalformedFrame)?
+                .to_owned();
             Ok(HandshakeResponse::Rejected {
                 reason_code,
                 reason,
@@ -362,4 +372,41 @@ pub async fn read_stream_frame(
             .map_err(|_| ProtocolError::MalformedFrame)?;
     }
     Ok((tag_buf[0], payload))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn acceptance_requires_nonzero_reliable_limit() {
+        assert!(encode_handshake_ok(2, 0).is_err());
+        assert!(encode_handshake_ok(2, 1).is_ok());
+    }
+
+    #[test]
+    fn rejection_reason_boundaries() -> Result<(), ProtocolError> {
+        let decode = |raw: &[u8]| {
+            decode_handshake_response(
+                FRAME_TAG_HANDSHAKE_REJECT,
+                raw.get(5..).ok_or(ProtocolError::MalformedFrame)?,
+            )
+        };
+        for length in [0, 1, 256, 257] {
+            let mut frame = encode_handshake_reject(403, "")?;
+            frame.extend(std::iter::repeat_n(b'x', length));
+            assert_eq!(decode(&frame).is_ok(), length <= 256);
+        }
+        let prefix = "x".repeat(255);
+        let text = format!("{prefix}\u{e9}");
+        let frame = encode_handshake_reject(403, &text)?;
+        assert_eq!(
+            decode(&frame)?,
+            HandshakeResponse::Rejected {
+                reason_code: 403,
+                reason: prefix
+            }
+        );
+        Ok(())
+    }
 }

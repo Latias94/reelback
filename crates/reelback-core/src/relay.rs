@@ -471,8 +471,15 @@ impl RelayAuthorityTable {
     }
 
     /// Earliest upcoming guest lease expiration timestamp across all active guest leases.
+    ///
+    /// Returns `None` while [`TopologyBarrier`] is active (because `expire_guest_leases` is
+    /// suspended during failover barriers), preventing wakeup-driven loops from busy-spinning on
+    /// already-elapsed timestamps.
     #[must_use]
     pub fn next_lease_expiry(&self) -> Option<Timestamp> {
+        if self.barrier.is_active() {
+            return None;
+        }
         let mut earliest: Option<Timestamp> = None;
         for lease in self.leases.values() {
             if lease.is_guest
@@ -580,15 +587,16 @@ impl RelayAuthorityTable {
         {
             return Err(RelayError::IslandHopLimitExceeded);
         }
-        let current_guest_count = self.guest_count_for_peer(requester);
+        let mut current_guest_count = self.guest_count_for_peer(requester);
         let lease = self
             .leases
             .get_mut(&entity)
             .ok_or(RelayError::UnknownEntity)?;
 
         // If requester already owns the entity and the guest lease has NOT expired, refresh TTL.
-        // If an existing guest lease already expired, reclaim it first so `authority_epoch` bumps
-        // and quota/expiry invariants are never skipped!
+        // If an existing guest lease already expired, reclaim it first (decrementing
+        // `current_guest_count` so a full-quota requester renewing its own expired lease is not
+        // falsely rejected by its own just-reclaimed entry!).
         if lease.binding.owner == requester {
             if lease.is_guest {
                 let expired = lease.leased_until.is_some_and(|until| now >= until);
@@ -608,6 +616,7 @@ impl RelayAuthorityTable {
                 lease.is_guest = false;
                 lease.island_hop = 0;
                 lease.leased_until = None;
+                current_guest_count = current_guest_count.saturating_sub(1);
             } else {
                 return Ok(lease.binding);
             }
@@ -898,6 +907,10 @@ impl RelayAuthorityTable {
     /// Advances all active collaborator pull TTLs by `elapsed_ticks` simulation frames (at least 1)
     /// and returns one aggregated, magnitude-clamped [`OwnerPullBatch`] per entity for the latest
     /// active frame, preventing poll-frequency inflation from accelerating or slowing TTL decay.
+    ///
+    /// Specifically, when `elapsed_ticks > 1`, intermediate ticks (`elapsed_ticks - 1`) are aged
+    /// out FIRST so pulls that already expired before the target frame do NOT contribute a phantom
+    /// pulse on the target frame, matching single-tick polling bit-for-bit.
     pub fn tick_and_collect_owner_pulls_for_ticks(
         &mut self,
         elapsed_ticks: u64,
@@ -927,6 +940,23 @@ impl RelayAuthorityTable {
         batches
     }
 
+    /// Advances active collaborator pull TTLs by `elapsed_ticks` WITHOUT emitting a batch (used by
+    /// relay servers when skipping forward across idle ticks BEFORE ingesting new pulls submitted
+    /// at the new `sim_tick`).
+    pub fn decay_pulls_without_emit(&mut self, elapsed_ticks: u64) {
+        if self.barrier.is_active() || self.pulls.is_empty() || elapsed_ticks == 0 {
+            return;
+        }
+        let step_u16 = u16::try_from(elapsed_ticks).unwrap_or(u16::MAX);
+        self.pulls.retain(|_, list| {
+            for p in list.iter_mut() {
+                p.remaining_ttl = p.remaining_ttl.saturating_sub(step_u16);
+            }
+            list.retain(|p| p.remaining_ttl > 0);
+            !list.is_empty()
+        });
+    }
+
     /// Number of entities that currently hold active collaborator pulls.
     #[must_use]
     pub fn active_pull_entity_count(&self) -> usize {
@@ -941,6 +971,15 @@ impl RelayAuthorityTable {
         let Some(list) = self.pulls.get_mut(&entity) else {
             return Ok(None);
         };
+        // Age intermediate skipped ticks (`step_ticks - 1`) BEFORE evaluating the target frame so
+        // pulls that expired on earlier skipped ticks never emit on the target frame.
+        let prior_ticks = step_ticks.saturating_sub(1);
+        if prior_ticks > 0 {
+            for p in list.iter_mut() {
+                p.remaining_ttl = p.remaining_ttl.saturating_sub(prior_ticks);
+            }
+            list.retain(|p| p.remaining_ttl > 0);
+        }
         let mut sum = [0.0f64; 3];
         let mut max_ttl = 0u16;
         for p in list.iter_mut() {
@@ -951,7 +990,7 @@ impl RelayAuthorityTable {
             sum[0] += f64::from(d[0]);
             sum[1] += f64::from(d[1]);
             sum[2] += f64::from(d[2]);
-            p.remaining_ttl = p.remaining_ttl.saturating_sub(step_ticks);
+            p.remaining_ttl = p.remaining_ttl.saturating_sub(1);
         }
         list.retain(|p| p.remaining_ttl > 0);
         if list.is_empty() {

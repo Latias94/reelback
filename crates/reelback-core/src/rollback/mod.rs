@@ -190,6 +190,8 @@ pub enum SessionConfigError {
     InsufficientInputCapacity,
     /// `initial_input_delay` exceeds `max_input_delay`.
     InvalidInitialDelay,
+    /// Configured capacity or player count exceeded safe allocation bounds (`P2-16`).
+    CapacityLimitExceeded,
     /// Cross-field preset constraint violated (AOI hysteresis, delay bounds, clock bounds, or thresholds).
     InvalidPresetConstraint,
 }
@@ -207,6 +209,9 @@ impl fmt::Display for SessionConfigError {
                 f.write_str("input_capacity must be >= max_prediction + max_input_delay + 1")
             }
             Self::InvalidInitialDelay => f.write_str("initial_input_delay exceeds max_input_delay"),
+            Self::CapacityLimitExceeded => {
+                f.write_str("configured player_count or ring/queue capacity exceeds safe ceiling")
+            }
             Self::InvalidPresetConstraint => {
                 f.write_str("cross-field room preset constraint violated")
             }

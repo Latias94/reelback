@@ -1,0 +1,1007 @@
+//! Authoritative Sans-IO `ServerRoom` orchestrating `TransportMux`, `ShadowTable`, per-peer
+//! `ScopedEntities`, `PriorityAccumulator`, `MtuStateDatagramPacker`, authenticated `PeerId`
+//! preservation, versioned despawn tombstones, and the `Loading -> InGame` schema fence.
+
+use alloc::boxed::Box;
+use alloc::collections::{BTreeMap, VecDeque};
+use alloc::vec;
+use alloc::vec::Vec;
+
+use reelback_wire::{
+    ComponentId, EncodeError, ReplicateShadow, SchemaTable, TypedComponent, ViewMask,
+};
+
+use crate::diagnostics::{TelemetryEvent, TelemetrySink};
+use crate::identity::{EntityKey, PeerId, SessionId};
+use crate::priority::{
+    MtuStateDatagramPacker, PriorityAccumulator, PriorityCandidate, ScopeLifecycleCmd,
+    ScopedEntities, ScopedEntityPhase,
+};
+use crate::replication::{PeerReplicationState, ReplicationError, ShadowTable};
+use crate::timeline::{CompletedTick, Timestamp};
+use crate::transport::{
+    DisconnectReason, FastAckMessage, Lane, OutboundMessage, PayloadLimits, PollBudget,
+    PollOutcome, SendError, TransportDriver, TransportEvent, TransportMux, TransportTelemetry,
+};
+
+use super::wire::{
+    build_app_outbound_message, decode_client_input, decode_scope_ack_batch_into,
+    encode_scope_lifecycle_batch, read_u64_le,
+};
+use super::{
+    DEFAULT_MAX_DATAGRAM_BYTES, DUPLICATE_PEER_DISCONNECT_CODE, MAX_SCOPE_RECORDS_PER_MSG,
+    PeerStage, SCHEMA_MISMATCH_DISCONNECT_CODE, SCOPE_BATCH_HEADER_BYTES,
+    SCOPE_DESPAWN_OR_ACK_RECORD_BYTES, SCOPE_SPAWN_RECORD_BYTES, ServerRoomConfig, ServerRoomEvent,
+    WIRE_TAG_APP_MESSAGE, WIRE_TAG_CLIENT_IN_GAME, WIRE_TAG_CLIENT_INPUT, WIRE_TAG_CLOCK_PING,
+    WIRE_TAG_CLOCK_PONG, WIRE_TAG_FAST_ACK, WIRE_TAG_SCOPE_ACK, WIRE_TAG_SERVER_IN_GAME_ACK,
+};
+
+/// Bounded server tombstone retention preventing stale host AOI lists from undoing global despawns.
+const MAX_GLOBAL_DESPAWN_TOMBSTONES: usize = 4096;
+/// Disconnect fault code raised if `WIRE_TAG_SERVER_IN_GAME_ACK` hits a fatal non-`WouldBlock`
+/// transport error so server and client can never split-brain across `Entering` / `InGame`.
+const IN_GAME_ACK_FAULT_CODE: u16 = 0x4947;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SentLifecycleMark {
+    spawn_gen: u64,
+    is_despawn: bool,
+}
+
+struct ServerPeerState {
+    peer: PeerId,
+    stage: PeerStage,
+    /// Set immediately on fail-closed rejection (e.g. schema mismatch) so buffered messages
+    /// already fetched in the same `poll()` batch can never promote or deliver input.
+    disconnecting: bool,
+    /// Set when `WIRE_TAG_SERVER_IN_GAME_ACK` needs to be flushed on `Lane::ReliableOrdered`.
+    pending_in_game_ack: bool,
+    limits: PayloadLimits,
+    replication: PeerReplicationState,
+    scoped: ScopedEntities,
+    priority: PriorityAccumulator,
+    /// Tracks which `(spawn_gen, is_despawn)` was already enqueued on reliable Lane 2 to prevent
+    /// redundant reliable resends while waiting for `WIRE_TAG_SCOPE_ACK`.
+    sent_lifecycle: BTreeMap<EntityKey, SentLifecycleMark>,
+    /// Round-robin cursor preventing low-key AOI flapping from starving higher-key lifecycle cmds.
+    lifecycle_cursor: Option<EntityKey>,
+}
+
+/// Authoritative Sans-IO server room orchestrating [`TransportMux`], [`ShadowTable`],
+/// per-peer [`ScopedEntities`], [`PriorityAccumulator`], [`MtuStateDatagramPacker`], and the
+/// `Loading -> InGame` readiness + schema fingerprint fence (M4.4).
+pub struct ServerRoom {
+    config: ServerRoomConfig,
+    mux: TransportMux,
+    schemas: SchemaTable,
+    shadow: ShadowTable,
+    /// Versioned despawn tombstones (`EntityKey -> monotonic seq`) preventing repeated
+    /// `despawn -> upsert -> despawn` cycles from inflating the FIFO or evicting active tombstones
+    /// (`TD-06`).
+    globally_despawned: BTreeMap<EntityKey, u64>,
+    globally_despawned_order: VecDeque<(EntityKey, u64)>,
+    next_despawn_seq: u64,
+    peers: BTreeMap<SessionId, ServerPeerState>,
+    peer_to_session: BTreeMap<PeerId, SessionId>,
+    packer: MtuStateDatagramPacker,
+    last_broadcast_tick: CompletedTick,
+    next_peer_id: u32,
+    transport_events_scratch: Vec<TransportEvent>,
+    visible_scratch: Vec<(EntityKey, ViewMask)>,
+    candidates_scratch: Vec<PriorityCandidate>,
+    filtered_candidates_scratch: Vec<PriorityCandidate>,
+    to_send_cmds_scratch: Vec<ScopeLifecycleCmd>,
+    unsent_despawns_scratch: Vec<EntityKey>,
+    scope_acks_scratch: Vec<(bool, EntityKey, u64)>,
+    replicated_words_scratch: Vec<u32>,
+    datagram_buf: Vec<u8>,
+}
+
+impl ServerRoom {
+    /// Creates an authoritative server room for `schemas` governed by `config`.
+    #[must_use]
+    pub fn new(schemas: SchemaTable, config: ServerRoomConfig) -> Self {
+        let buf = vec![0u8; config.max_datagram_bytes.max(DEFAULT_MAX_DATAGRAM_BYTES)];
+        let max_words = schemas
+            .schemas()
+            .iter()
+            .map(|s| s.word_count())
+            .max()
+            .unwrap_or(16);
+        Self {
+            config,
+            mux: TransportMux::new(),
+            schemas,
+            shadow: ShadowTable::new(),
+            globally_despawned: BTreeMap::new(),
+            globally_despawned_order: VecDeque::new(),
+            next_despawn_seq: 1,
+            peers: BTreeMap::new(),
+            peer_to_session: BTreeMap::new(),
+            packer: MtuStateDatagramPacker::new(),
+            last_broadcast_tick: CompletedTick(0),
+            next_peer_id: 1,
+            transport_events_scratch: Vec::new(),
+            visible_scratch: Vec::new(),
+            candidates_scratch: Vec::new(),
+            filtered_candidates_scratch: Vec::new(),
+            to_send_cmds_scratch: Vec::new(),
+            unsent_despawns_scratch: Vec::new(),
+            scope_acks_scratch: Vec::new(),
+            replicated_words_scratch: Vec::with_capacity(max_words),
+            datagram_buf: buf,
+        }
+    }
+
+    /// Mounts a [`TransportDriver`] (e.g., `InMemoryServerDriver`, WebTransport, WebRTC, Steam)
+    /// into this room's internal [`TransportMux`].
+    pub fn add_driver(&mut self, driver: Box<dyn TransportDriver>) -> usize {
+        self.mux.add_driver(driver)
+    }
+
+    /// Read-only access to the underlying [`TransportMux`].
+    #[inline]
+    #[must_use]
+    pub const fn mux(&self) -> &TransportMux {
+        &self.mux
+    }
+
+    /// Mutable access to the underlying [`TransportMux`].
+    #[inline]
+    pub fn mux_mut(&mut self) -> &mut TransportMux {
+        &mut self.mux
+    }
+
+    /// Read-only access to the room's [`SchemaTable`].
+    #[inline]
+    #[must_use]
+    pub const fn schemas(&self) -> &SchemaTable {
+        &self.schemas
+    }
+
+    /// Read-only access to the authoritative shared [`ShadowTable`].
+    #[inline]
+    #[must_use]
+    pub const fn shadow(&self) -> &ShadowTable {
+        &self.shadow
+    }
+
+    /// Mutable access to the authoritative shared [`ShadowTable`].
+    #[inline]
+    pub fn shadow_mut(&mut self) -> &mut ShadowTable {
+        &mut self.shadow
+    }
+
+    /// Current readiness stage of `session`, if connected and not disconnecting.
+    #[must_use]
+    pub fn peer_stage(&self, session: SessionId) -> Option<PeerStage> {
+        self.peers
+            .get(&session)
+            .filter(|p| !p.disconnecting)
+            .map(|p| p.stage)
+    }
+
+    /// Authenticated (when supplied by `AuthHook`) or assigned [`PeerId`] for `session`.
+    #[must_use]
+    pub fn peer_id(&self, session: SessionId) -> Option<PeerId> {
+        self.peers.get(&session).map(|p| p.peer)
+    }
+
+    /// Current number of connected sessions (both `Loading` and `InGame`).
+    #[inline]
+    #[must_use]
+    pub fn peer_count(&self) -> usize {
+        self.peers.len()
+    }
+
+    /// Number of peers currently in [`PeerStage::InGame`].
+    #[must_use]
+    pub fn in_game_peer_count(&self) -> usize {
+        self.peers
+            .values()
+            .filter(|p| !p.disconnecting && p.stage == PeerStage::InGame)
+            .count()
+    }
+
+    /// Iterates over all active `(SessionId, PeerId)` pairs currently in [`PeerStage::InGame`]
+    /// in deterministic `SessionId` order (useful for broadcasting host RPCs or bulk checkpoints).
+    pub fn in_game_peers(&self) -> impl Iterator<Item = (SessionId, PeerId)> + '_ {
+        self.peers
+            .iter()
+            .filter(|(_, p)| !p.disconnecting && p.stage == PeerStage::InGame)
+            .map(|(&sid, p)| (sid, p.peer))
+    }
+
+    /// Looks up the active [`SessionId`] assigned to `peer`, if connected and not disconnecting.
+    #[must_use]
+    pub fn session_for_peer(&self, peer: PeerId) -> Option<SessionId> {
+        let &sid = self.peer_to_session.get(&peer)?;
+        self.peers
+            .get(&sid)
+            .filter(|p| !p.disconnecting)
+            .map(|_| sid)
+    }
+
+    /// Live transport telemetry (RTT, jitter, loss, lane queues) for `session`, if connected.
+    #[must_use]
+    pub fn peer_telemetry(&self, session: SessionId) -> Option<TransportTelemetry> {
+        self.mux.telemetry(session)
+    }
+
+    /// Current dynamic [`PayloadLimits`] (path MTU & reliable message cap) for `session`.
+    #[must_use]
+    pub fn peer_limits(&self, session: SessionId) -> Option<PayloadLimits> {
+        self.peers
+            .get(&session)
+            .filter(|p| !p.disconnecting)
+            .map(|p| p.limits)
+    }
+
+    /// Immediately marks `session` disconnecting (blocking further inbound inputs/RPCs and
+    /// outbound broadcasts fail-closed) and initiates transport teardown with `reason`.
+    pub fn disconnect_peer(&mut self, session: SessionId, reason: DisconnectReason) -> bool {
+        let Some(p) = self.peers.get_mut(&session) else {
+            return false;
+        };
+        if p.disconnecting {
+            return false;
+        }
+        p.disconnecting = true;
+        p.stage = PeerStage::Loading;
+        p.pending_in_game_ack = false;
+        self.mux.disconnect(session, reason);
+        true
+    }
+
+    /// Pre-warms a peer's [`PriorityAccumulator`] map entry for `(entity, component)` so tight-MTU
+    /// deferred ticks perform strictly zero heap allocations even on the first deferral.
+    pub fn warm_peer_priority(
+        &mut self,
+        session: SessionId,
+        entity: EntityKey,
+        component: ComponentId,
+    ) -> bool {
+        let Some(p) = self.peers.get_mut(&session).filter(|p| !p.disconnecting) else {
+            return false;
+        };
+        p.priority.warm_entity(entity, component);
+        true
+    }
+
+    /// Sends an opaque host application payload (game RPC on `Lane::ReliableOrdered`,
+    /// `PortableCheckpoint` / hot-join blob on `Lane::ReliableBulk`, or custom unreliable cue on
+    /// `Lane::UnreliableFast`) to an `InGame` peer.
+    ///
+    /// Fails closed with [`SendError::NotConnected`] if `session` is still in [`PeerStage::Loading`],
+    /// [`PeerStage::Entering`], disconnecting, or unknown.
+    pub fn send_app_message(
+        &mut self,
+        session: SessionId,
+        lane: Lane,
+        payload: &[u8],
+    ) -> Result<(), SendError> {
+        let Some(p) = self.peers.get(&session) else {
+            return Err(SendError::NotConnected);
+        };
+        if p.disconnecting || p.stage != PeerStage::InGame || p.pending_in_game_ack {
+            return Err(SendError::NotConnected);
+        }
+        let msg = build_app_outbound_message(lane, payload);
+        self.mux.try_send(session, msg).map_err(|r| r.error)
+    }
+
+    /// Encodes a typed `#[derive(Replicate)]` / [`ReplicateShadow`] component bound via
+    /// [`TypedComponent<T>`] directly into a reused scratch buffer (zero heap allocations once
+    /// warmed) and upserts it into the shared [`ShadowTable`].
+    pub fn upsert_replicated<T: ReplicateShadow>(
+        &mut self,
+        entity: EntityKey,
+        component: TypedComponent<T>,
+        tick: CompletedTick,
+        value: &T,
+        is_sleeping: bool,
+    ) -> Result<u64, ReplicationError> {
+        let word_len = T::word_count()?;
+        self.replicated_words_scratch.clear();
+        self.replicated_words_scratch.resize(word_len, 0);
+        value.encode_shadow(&mut self.replicated_words_scratch)?;
+        let rev = self.shadow.upsert(
+            &self.schemas,
+            entity,
+            component.id(),
+            tick,
+            &self.replicated_words_scratch,
+            is_sleeping,
+        )?;
+        self.globally_despawned.remove(&entity);
+        Ok(rev)
+    }
+
+    /// Upserts pre-quantized words for `(entity, component)` into the shared [`ShadowTable`].
+    ///
+    /// Clears any global despawn tombstone for `entity` ONLY if `ShadowTable::upsert` succeeds.
+    pub fn upsert_component(
+        &mut self,
+        entity: EntityKey,
+        component: ComponentId,
+        tick: CompletedTick,
+        raw_words: &[u32],
+        is_sleeping: bool,
+    ) -> Result<u64, ReplicationError> {
+        let rev = self.shadow.upsert(
+            &self.schemas,
+            entity,
+            component,
+            tick,
+            raw_words,
+            is_sleeping,
+        )?;
+        self.globally_despawned.remove(&entity);
+        Ok(rev)
+    }
+
+    /// Despawns `entity` globally: removes its shadow entries, records a versioned tombstone so
+    /// stale host AOI lists cannot accidentally re-spawn it, and transitions every peer that had
+    /// it in scope to `PendingDespawn` (or immediately cancels unsent `PendingSpawn` entries).
+    pub fn despawn_entity(&mut self, entity: EntityKey) {
+        self.shadow.remove_entity(entity);
+        let seq = self.next_despawn_seq;
+        self.next_despawn_seq = seq.saturating_add(1);
+        self.globally_despawned.insert(entity, seq);
+        self.globally_despawned_order.push_back((entity, seq));
+
+        while self.globally_despawned.len() > MAX_GLOBAL_DESPAWN_TOMBSTONES {
+            let Some((old_entity, old_seq)) = self.globally_despawned_order.pop_front() else {
+                break;
+            };
+            if self.globally_despawned.get(&old_entity).copied() == Some(old_seq) {
+                self.globally_despawned.remove(&old_entity);
+            }
+        }
+        // Compact superseded queue items using exact version matching so repeated
+        // `despawn -> upsert -> despawn` cycles stay strictly O(1) bounded (`TD-06`).
+        if self.globally_despawned_order.len() > MAX_GLOBAL_DESPAWN_TOMBSTONES * 2 {
+            self.globally_despawned_order
+                .retain(|&(e, s)| self.globally_despawned.get(&e).copied() == Some(s));
+        }
+
+        for peer in self.peers.values_mut() {
+            if peer.scoped.on_exit(entity).is_some() {
+                if !peer.sent_lifecycle.contains_key(&entity) {
+                    let _ = peer.scoped.cancel_unsent_despawn(entity);
+                }
+                peer.replication.clear_entity(entity);
+                peer.priority.clear_entity(entity);
+            }
+        }
+    }
+
+    fn try_send_in_game_ack(
+        &mut self,
+        session: SessionId,
+        out_events: &mut Vec<ServerRoomEvent>,
+    ) -> bool {
+        let Some(peer_state) = self.peers.get_mut(&session) else {
+            return false;
+        };
+        if peer_state.disconnecting || !peer_state.pending_in_game_ack {
+            return false;
+        }
+        let msg = OutboundMessage::reliable_ordered(vec![WIRE_TAG_SERVER_IN_GAME_ACK]);
+        match self.mux.try_send(session, msg) {
+            Ok(()) => {
+                peer_state.pending_in_game_ack = false;
+                peer_state.stage = PeerStage::InGame;
+                out_events.push(ServerRoomEvent::PeerInGame {
+                    session,
+                    peer: peer_state.peer,
+                });
+                false
+            }
+            Err(rej) if rej.error == SendError::WouldBlock => true,
+            Err(_) => {
+                // Fail closed on fatal non-`WouldBlock` error (e.g. `TooLarge`/`UnsupportedLane`)
+                // instead of promoting to `InGame` while the client stays stuck in `Entering`.
+                peer_state.disconnecting = true;
+                peer_state.stage = PeerStage::Loading;
+                peer_state.pending_in_game_ack = false;
+                self.mux.disconnect(
+                    session,
+                    DisconnectReason::TransportFault(IN_GAME_ACK_FAULT_CODE),
+                );
+                false
+            }
+        }
+    }
+
+    fn flush_pending_in_game_acks(&mut self, out_events: &mut Vec<ServerRoomEvent>) -> bool {
+        let mut any_pending = false;
+        for (&session, peer_state) in &mut self.peers {
+            if peer_state.disconnecting || !peer_state.pending_in_game_ack {
+                continue;
+            }
+            let msg = OutboundMessage::reliable_ordered(vec![WIRE_TAG_SERVER_IN_GAME_ACK]);
+            match self.mux.try_send(session, msg) {
+                Ok(()) => {
+                    peer_state.pending_in_game_ack = false;
+                    peer_state.stage = PeerStage::InGame;
+                    out_events.push(ServerRoomEvent::PeerInGame {
+                        session,
+                        peer: peer_state.peer,
+                    });
+                }
+                Err(rej) if rej.error == SendError::WouldBlock => {
+                    any_pending = true;
+                }
+                Err(_) => {
+                    peer_state.disconnecting = true;
+                    peer_state.stage = PeerStage::Loading;
+                    peer_state.pending_in_game_ack = false;
+                    self.mux.disconnect(
+                        session,
+                        DisconnectReason::TransportFault(IN_GAME_ACK_FAULT_CODE),
+                    );
+                }
+            }
+        }
+        any_pending
+    }
+
+    /// Polls all mounted transports, preserves authenticated [`PeerId`]s, handles handshake
+    /// readiness + schema verification + `WIRE_TAG_SERVER_IN_GAME_ACK`, Lane 0
+    /// `StateAck`/`BaselineMissing`/`ClockPing`/`ClientInput`, and Lane 2 `ScopeAck`, then
+    /// flushes mounted transports so handshake ACKs and clock pongs never stall when
+    /// `broadcast_tick` is not called.
+    pub fn poll(
+        &mut self,
+        now: Timestamp,
+        budget: PollBudget,
+        out_events: &mut Vec<ServerRoomEvent>,
+    ) -> PollOutcome {
+        let _ = self.flush_pending_in_game_acks(out_events);
+        let mut events = core::mem::take(&mut self.transport_events_scratch);
+        events.clear();
+        let mut outcome = self.mux.poll(now, &mut events, budget);
+
+        for ev in events.drain(..) {
+            match ev {
+                TransportEvent::Connecting { .. } => {}
+                TransportEvent::Connected {
+                    session,
+                    peer_id,
+                    limits,
+                    ..
+                } => {
+                    if self.peers.contains_key(&session) {
+                        continue;
+                    }
+                    // Preserve AuthHook-authenticated PeerId when supplied; reject reserved
+                    // `PeerId::SERVER` (0) and fail closed on duplicate live identities (`TD-02`).
+                    let resolved_peer = match peer_id {
+                        Some(auth_peer) => {
+                            if auth_peer == PeerId::SERVER {
+                                self.mux
+                                    .disconnect(session, DisconnectReason::AuthRejected(403));
+                                continue;
+                            }
+                            if self.peer_to_session.contains_key(&auth_peer) {
+                                self.mux.disconnect(
+                                    session,
+                                    DisconnectReason::AuthRejected(DUPLICATE_PEER_DISCONNECT_CODE),
+                                );
+                                continue;
+                            }
+                            Some(auth_peer)
+                        }
+                        None => self.alloc_peer_id(),
+                    };
+                    if let Some(peer) = resolved_peer {
+                        let mut repl = PeerReplicationState::new(peer);
+                        repl.reserve_batch_ring_capacity(self.config.batch_ring_record_capacity);
+                        self.peers.insert(
+                            session,
+                            ServerPeerState {
+                                peer,
+                                stage: PeerStage::Loading,
+                                disconnecting: false,
+                                pending_in_game_ack: false,
+                                limits,
+                                replication: repl,
+                                scoped: ScopedEntities::new(),
+                                priority: PriorityAccumulator::new(),
+                                sent_lifecycle: BTreeMap::new(),
+                                lifecycle_cursor: None,
+                            },
+                        );
+                        self.peer_to_session.insert(peer, session);
+                        out_events.push(ServerRoomEvent::PeerConnected {
+                            session,
+                            peer,
+                            limits,
+                        });
+                    } else {
+                        self.mux
+                            .disconnect(session, DisconnectReason::TransportFault(8));
+                    }
+                }
+                TransportEvent::PayloadLimitsChanged { session, limits } => {
+                    if let Some(p) = self.peers.get_mut(&session) {
+                        p.limits = limits;
+                    }
+                }
+                TransportEvent::Disconnected { session, reason } => {
+                    if let Some(removed) = self.peers.remove(&session) {
+                        self.peer_to_session.remove(&removed.peer);
+                        out_events.push(ServerRoomEvent::PeerDisconnected {
+                            session,
+                            peer: removed.peer,
+                            reason,
+                        });
+                    }
+                }
+                TransportEvent::Message(msg) => {
+                    self.handle_inbound_message(msg.session, msg.lane, &msg.payload, out_events);
+                }
+            }
+        }
+        self.transport_events_scratch = events;
+        if self
+            .peers
+            .values()
+            .any(|p| !p.disconnecting && p.pending_in_game_ack)
+        {
+            outcome.has_pending_work = true;
+        }
+        self.mux.flush(now);
+        outcome
+    }
+
+    /// Reconciles AOI scopes, emits pending `Spawn`/`Despawn` commands on `Lane::ReliableOrdered`
+    /// respecting per-peer `PayloadLimits::max_reliable_message`, packs MTU-bounded prioritized
+    /// dirty deltas on `Lane::UnreliableFast` (two-phase send-then-commit so `WouldBlock` preserves
+    /// priority debt), and flushes all mounted transports.
+    ///
+    /// Peers still in [`PeerStage::Loading`] or [`PeerStage::Entering`] are skipped completely
+    /// (zero packets sent before schema-verified `InGame`).
+    pub fn broadcast_tick<F>(
+        &mut self,
+        tick: CompletedTick,
+        now: Timestamp,
+        mut interest_and_candidates: F,
+        telemetry: &mut impl TelemetrySink,
+    ) -> Result<usize, ReplicationError>
+    where
+        F: FnMut(SessionId, PeerId, &mut Vec<(EntityKey, ViewMask)>, &mut Vec<PriorityCandidate>),
+    {
+        self.last_broadcast_tick = tick;
+        let mut batches_sent = 0usize;
+        let max_cmds_cfg = self
+            .config
+            .max_lifecycle_cmds_per_tick
+            .min(MAX_SCOPE_RECORDS_PER_MSG);
+
+        for (&session, peer_state) in &mut self.peers {
+            if peer_state.disconnecting
+                || peer_state.stage != PeerStage::InGame
+                || peer_state.pending_in_game_ack
+            {
+                continue;
+            }
+
+            // 1. Gather current visible scope & dirty candidate relevance scores from host engine.
+            self.visible_scratch.clear();
+            self.candidates_scratch.clear();
+            interest_and_candidates(
+                session,
+                peer_state.peer,
+                &mut self.visible_scratch,
+                &mut self.candidates_scratch,
+            );
+            // Enforce strict 4-bit ViewMask contract on host AOI & candidates (`TD-05`).
+            for &(_, view) in &self.visible_scratch {
+                if !view.is_valid() {
+                    return Err(ReplicationError::Encode(EncodeError::InvalidSchema));
+                }
+            }
+            for cand in &self.candidates_scratch {
+                if !cand.view.is_valid() {
+                    return Err(ReplicationError::Encode(EncodeError::InvalidSchema));
+                }
+            }
+            // Guard against stale host AOI lists re-entering globally despawned entities.
+            if !self.globally_despawned.is_empty() {
+                self.visible_scratch
+                    .retain(|(e, _)| !self.globally_despawned.contains_key(e));
+            }
+
+            // 2. Reconcile `ScopedEntities`, immediately cancelling any `PendingDespawn` whose
+            //    `Spawn` was never transmitted to the peer.
+            peer_state.scoped.sync_visible(&self.visible_scratch);
+            self.unsent_despawns_scratch.clear();
+            for cmd in peer_state.scoped.iter_pending_commands() {
+                if let ScopeLifecycleCmd::Despawn { entity, .. } = cmd
+                    && !peer_state.sent_lifecycle.contains_key(&entity)
+                {
+                    self.unsent_despawns_scratch.push(entity);
+                }
+            }
+            for &entity in &self.unsent_despawns_scratch {
+                if peer_state.scoped.cancel_unsent_despawn(entity) {
+                    peer_state.replication.clear_entity(entity);
+                    peer_state.priority.clear_entity(entity);
+                }
+            }
+
+            self.to_send_cmds_scratch.clear();
+            let reliable_limit = peer_state.limits.max_reliable_message;
+            let mut batch_bytes = SCOPE_BATCH_HEADER_BYTES;
+
+            for cmd in peer_state
+                .scoped
+                .iter_pending_commands_from(peer_state.lifecycle_cursor)
+            {
+                let (entity, mark, rec_bytes) = match cmd {
+                    ScopeLifecycleCmd::Spawn {
+                        entity, spawn_gen, ..
+                    } => (
+                        entity,
+                        SentLifecycleMark {
+                            spawn_gen,
+                            is_despawn: false,
+                        },
+                        SCOPE_SPAWN_RECORD_BYTES,
+                    ),
+                    ScopeLifecycleCmd::Despawn { entity, spawn_gen } => (
+                        entity,
+                        SentLifecycleMark {
+                            spawn_gen,
+                            is_despawn: true,
+                        },
+                        SCOPE_DESPAWN_OR_ACK_RECORD_BYTES,
+                    ),
+                };
+
+                if peer_state.sent_lifecycle.get(&entity).copied() == Some(mark) {
+                    continue;
+                }
+                match cmd {
+                    ScopeLifecycleCmd::Spawn {
+                        entity, spawn_gen, ..
+                    } => {
+                        if peer_state
+                            .sent_lifecycle
+                            .get(&entity)
+                            .is_some_and(|m| m.spawn_gen != spawn_gen)
+                        {
+                            peer_state.replication.clear_entity(entity);
+                            peer_state.priority.clear_entity(entity);
+                        }
+                    }
+                    ScopeLifecycleCmd::Despawn { entity, .. } => {
+                        peer_state.replication.clear_entity(entity);
+                        peer_state.priority.clear_entity(entity);
+                    }
+                }
+                if self.to_send_cmds_scratch.len() >= max_cmds_cfg {
+                    break;
+                }
+                if batch_bytes.saturating_add(rec_bytes) > reliable_limit {
+                    if self.to_send_cmds_scratch.is_empty() {
+                        telemetry.on_event(TelemetryEvent::BudgetDrop {
+                            lane: Lane::ReliableOrdered as u8,
+                            bytes: SCOPE_BATCH_HEADER_BYTES + rec_bytes,
+                        });
+                    }
+                    break;
+                }
+                batch_bytes += rec_bytes;
+                self.to_send_cmds_scratch.push(cmd);
+            }
+
+            if !self.to_send_cmds_scratch.is_empty()
+                && let Ok(payload) = encode_scope_lifecycle_batch(&self.to_send_cmds_scratch)
+            {
+                let msg = OutboundMessage::reliable_ordered(payload);
+                match self.mux.try_send(session, msg) {
+                    Ok(()) => {
+                        let mut last_entity = None;
+                        for cmd in &self.to_send_cmds_scratch {
+                            match *cmd {
+                                ScopeLifecycleCmd::Spawn {
+                                    entity, spawn_gen, ..
+                                } => {
+                                    last_entity = Some(entity);
+                                    peer_state.sent_lifecycle.insert(
+                                        entity,
+                                        SentLifecycleMark {
+                                            spawn_gen,
+                                            is_despawn: false,
+                                        },
+                                    );
+                                }
+                                ScopeLifecycleCmd::Despawn { entity, spawn_gen } => {
+                                    last_entity = Some(entity);
+                                    peer_state.sent_lifecycle.insert(
+                                        entity,
+                                        SentLifecycleMark {
+                                            spawn_gen,
+                                            is_despawn: true,
+                                        },
+                                    );
+                                }
+                            }
+                        }
+                        if last_entity.is_some() {
+                            peer_state.lifecycle_cursor = last_entity;
+                        }
+                    }
+                    Err(rej) => {
+                        telemetry.on_event(TelemetryEvent::BudgetDrop {
+                            lane: Lane::ReliableOrdered as u8,
+                            bytes: rej.message.payload.len(),
+                        });
+                    }
+                }
+            }
+
+            // 3. Filter candidates by scope readiness, bind exact `spawn_gen`, and clamp
+            //    `cand.view` against the peer's authorized AOI `ViewMask` — keeping zero-view
+            //    entries so packer deduplication preserves strict view intersection (`TD-03`).
+            self.filtered_candidates_scratch.clear();
+            for &cand in &self.candidates_scratch {
+                let authorized = match peer_state.scoped.phase(cand.entity) {
+                    Some(ScopedEntityPhase::Active { spawn_gen, view }) => Some((spawn_gen, view)),
+                    Some(ScopedEntityPhase::PendingSpawn { spawn_gen, view })
+                        if !self.config.require_spawn_ack_before_state =>
+                    {
+                        Some((spawn_gen, view))
+                    }
+                    _ => None,
+                };
+                if let Some((spawn_gen, scoped_view)) = authorized {
+                    let effective_view = ViewMask(cand.view.0 & scoped_view.0);
+                    if effective_view != ViewMask::NONE {
+                        peer_state.replication.refresh_sleeping_debt(
+                            &self.shadow,
+                            cand.entity,
+                            cand.component,
+                        );
+                    }
+                    self.filtered_candidates_scratch.push(PriorityCandidate {
+                        view: effective_view,
+                        spawn_gen,
+                        ..cand
+                    });
+                }
+            }
+
+            if self.filtered_candidates_scratch.is_empty() {
+                continue;
+            }
+
+            // 4. Two-phase pack -> try_send -> commit (preserves starvation debt on WouldBlock).
+            let peer_mtu = peer_state
+                .limits
+                .max_unreliable_payload
+                .min(self.config.max_datagram_bytes);
+            if self.datagram_buf.len() < peer_mtu {
+                self.datagram_buf.resize(peer_mtu, 0);
+            }
+            let summary = self.packer.prepare_for_peer(
+                &self.shadow,
+                &self.schemas,
+                &peer_state.replication,
+                &mut peer_state.priority,
+                &self.filtered_candidates_scratch,
+                tick,
+                peer_mtu,
+                &mut self.datagram_buf,
+            )?;
+
+            if summary.oversized_count > 0 {
+                telemetry.on_event(TelemetryEvent::BudgetDrop {
+                    lane: Lane::UnreliableFast as u8,
+                    bytes: peer_mtu,
+                });
+            }
+
+            if summary.record_count > 0
+                && let Some(slice) = self.datagram_buf.get(..summary.bytes_written)
+            {
+                let msg = OutboundMessage::fast_snapshot(slice.to_vec(), None);
+                match self.mux.try_send(session, msg) {
+                    Ok(()) => {
+                        let _ = self.packer.commit_prepared(
+                            &mut peer_state.replication,
+                            &mut peer_state.priority,
+                        )?;
+                        for t in self.packer.prepared_telemetry() {
+                            telemetry.on_event(TelemetryEvent::ComponentEncoded {
+                                component: t.component,
+                                encoding: t.encoding as u8,
+                                bits: t.bits_written,
+                            });
+                        }
+                        batches_sent += 1;
+                    }
+                    Err(rej) => {
+                        self.packer.discard_prepared();
+                        telemetry.on_event(TelemetryEvent::BudgetDrop {
+                            lane: Lane::UnreliableFast as u8,
+                            bytes: rej.message.payload.len(),
+                        });
+                    }
+                }
+            } else if summary.deferred_count > 0 {
+                self.packer.commit_deferred_only(&mut peer_state.priority);
+            }
+        }
+
+        self.mux.flush(now);
+        Ok(batches_sent)
+    }
+
+    fn handle_inbound_message(
+        &mut self,
+        session: SessionId,
+        lane: Lane,
+        payload: &[u8],
+        out_events: &mut Vec<ServerRoomEvent>,
+    ) {
+        let Some(&tag) = payload.first() else {
+            return;
+        };
+        if self.peers.get(&session).is_some_and(|p| p.disconnecting) {
+            return;
+        }
+        match (lane, tag) {
+            (Lane::ReliableOrdered, WIRE_TAG_CLIENT_IN_GAME) => {
+                let Some(fp_bytes) = payload.get(1..33) else {
+                    return;
+                };
+                if payload.len() != 33 {
+                    return;
+                }
+                let expected = self.schemas.fingerprint().0;
+                if fp_bytes != expected.as_slice() {
+                    if let Some(p) = self.peers.get_mut(&session) {
+                        p.disconnecting = true;
+                        p.stage = PeerStage::Loading;
+                        p.pending_in_game_ack = false;
+                        out_events.push(ServerRoomEvent::SchemaMismatchRejected {
+                            session,
+                            peer: p.peer,
+                        });
+                    }
+                    self.mux.disconnect(
+                        session,
+                        DisconnectReason::AuthRejected(SCHEMA_MISMATCH_DISCONNECT_CODE),
+                    );
+                    return;
+                }
+                let should_promote = if let Some(p) = self.peers.get_mut(&session)
+                    && p.stage == PeerStage::Loading
+                {
+                    p.stage = PeerStage::Entering;
+                    p.pending_in_game_ack = true;
+                    true
+                } else {
+                    false
+                };
+                if should_promote {
+                    let _ = self.try_send_in_game_ack(session, out_events);
+                }
+            }
+            (Lane::ReliableOrdered, WIRE_TAG_SCOPE_ACK) => {
+                if self
+                    .peers
+                    .get(&session)
+                    .is_none_or(|p| p.stage != PeerStage::InGame)
+                {
+                    return;
+                }
+                let mut acks = core::mem::take(&mut self.scope_acks_scratch);
+                if decode_scope_ack_batch_into(payload, &mut acks).is_ok()
+                    && let Some(p) = self.peers.get_mut(&session)
+                {
+                    for &(is_spawn, entity, spawn_gen) in &acks {
+                        if is_spawn {
+                            let _ = p.scoped.confirm_spawn_acked(entity, spawn_gen);
+                        } else if p.scoped.confirm_despawn_acked(entity, spawn_gen) {
+                            p.sent_lifecycle.remove(&entity);
+                        }
+                    }
+                }
+                self.scope_acks_scratch = acks;
+            }
+            (Lane::UnreliableFast, WIRE_TAG_FAST_ACK) => {
+                let Some(p) = self.peers.get_mut(&session) else {
+                    return;
+                };
+                if p.stage != PeerStage::InGame {
+                    return;
+                }
+                let Some(body) = payload.get(1..) else {
+                    return;
+                };
+                if let Ok(ack) = FastAckMessage::decode(body) {
+                    match ack {
+                        FastAckMessage::StateAck {
+                            batch_id,
+                            applied_mask,
+                        } => {
+                            let _ = p.replication.on_state_ack(batch_id, applied_mask);
+                        }
+                        FastAckMessage::BaselineMissing { entity, component } => {
+                            p.replication.on_baseline_missing(entity, component);
+                        }
+                        FastAckMessage::InputAck { .. } => {}
+                    }
+                }
+            }
+            (Lane::UnreliableFast, WIRE_TAG_CLIENT_INPUT) => {
+                let Some(p) = self.peers.get(&session) else {
+                    return;
+                };
+                if p.stage != PeerStage::InGame {
+                    return;
+                }
+                if let Ok((tick, data)) = decode_client_input(payload) {
+                    out_events.push(ServerRoomEvent::ClientInputReceived {
+                        session,
+                        peer: p.peer,
+                        tick,
+                        payload: data.to_vec(),
+                    });
+                }
+            }
+            (Lane::UnreliableFast, WIRE_TAG_CLOCK_PING) => {
+                if payload.len() != 9 || !self.peers.contains_key(&session) {
+                    return;
+                }
+                if let Ok(client_sent_us) = read_u64_le(payload, 1) {
+                    let mut pong = Vec::with_capacity(17);
+                    pong.push(WIRE_TAG_CLOCK_PONG);
+                    pong.extend_from_slice(&client_sent_us.to_le_bytes());
+                    pong.extend_from_slice(&self.last_broadcast_tick.get().to_le_bytes());
+                    let _ = self
+                        .mux
+                        .try_send(session, OutboundMessage::fast_input(pong, None));
+                }
+            }
+            (lane, WIRE_TAG_APP_MESSAGE) => {
+                let Some(p) = self.peers.get(&session) else {
+                    return;
+                };
+                if p.stage != PeerStage::InGame {
+                    return;
+                }
+                if let Some(body) = payload.get(1..) {
+                    out_events.push(ServerRoomEvent::AppMessageReceived {
+                        session,
+                        peer: p.peer,
+                        lane,
+                        payload: body.to_vec(),
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn alloc_peer_id(&mut self) -> Option<PeerId> {
+        let start = self.next_peer_id.max(1);
+        let mut candidate = start;
+        loop {
+            let pid = PeerId(candidate);
+            if !self.peer_to_session.contains_key(&pid) {
+                self.next_peer_id = candidate.wrapping_add(1).max(1);
+                return Some(pid);
+            }
+            candidate = candidate.wrapping_add(1).max(1);
+            if candidate == start {
+                return None;
+            }
+        }
+    }
+}

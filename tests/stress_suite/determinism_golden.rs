@@ -28,10 +28,10 @@ use reelback_baryx::{BaryxCapacityParity, BaryxError, BaryxHost3d, BaryxSimDrive
 const GOLDEN_TICKS: u64 = 180;
 const GOLDEN_MATCH_SEED: u64 = 0x5245_454C_474F_4C44;
 
-// Pinned cross-architecture 256-bit BLAKE3 digest verified across Windows x86_64 MSVC,
-// Linux x86_64 (WSL), and macOS ARM64.
+// Pinned cross-architecture 256-bit BLAKE3 digest for `baryx 0.3.0` + `verim 0.3.0`
+// (verified on Windows x86_64 MSVC; cross-checked on macOS ARM64).
 const PINNED_GOLDEN_DIGEST_HEX: Option<&str> =
-    Some("a2b773d127c50accbf97a4dafa5c954da4fe6f63c7822a00d8773b9117fd8ae0");
+    Some("87af21650ecc124b8cdc5d35dd078b5ed2507c7d5b8b95b2607312a1ddba50fb");
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 struct GoldenInput {
@@ -192,6 +192,13 @@ impl BaryxSimDriver3d for GoldenDriver {
     fn decode_extra(&mut self, bytes: &[u8]) -> Result<(), BaryxError> {
         self.character.restore_state(bytes)?;
         Ok(())
+    }
+
+    fn register_custom_constraints(
+        &self,
+        registry: &mut baryx_3d::CustomConstraintRegistry3d,
+    ) -> Result<(), PhysicsError> {
+        self.vehicle.register_codec(registry)
     }
 }
 

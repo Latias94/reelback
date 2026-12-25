@@ -1,18 +1,23 @@
 //! Shared error types, Mode A capacity parity descriptors, single-owner floating-origin
 //! registry, and bounded portable-checkpoint envelope framing for `reelback-baryx`.
 
+#[cfg(any(feature = "2d", feature = "3d"))]
 use alloc::collections::{BTreeMap, BTreeSet};
+#[cfg(any(feature = "2d", feature = "3d"))]
 use alloc::vec::Vec;
 use core::fmt;
 
 use baryx_foundation::error::PhysicsError;
 use baryx_foundation::id::BodyId;
-use reelback_core::{CompletedTick, EntityKey, NetworkEntityId, QuarantineTable};
+use reelback_core::EntityKey;
+#[cfg(any(feature = "2d", feature = "3d"))]
+use reelback_core::{CompletedTick, NetworkEntityId, QuarantineTable};
 
 /// Default defensive cap (`4 MiB`) on encoded/decoded `reelback-baryx` portable checkpoint envelopes.
 pub const DEFAULT_MAX_CHECKPOINT_ENVELOPE_BYTES: usize = 4 * 1024 * 1024;
 
 /// Maximum warmed snapshot shells retained in per-host `recycled_pool` for steady-state reuse.
+#[cfg(any(feature = "2d", feature = "3d"))]
 pub(crate) const MAX_RECYCLED_SNAPSHOT_POOL: usize = 16;
 
 /// Adapter error surfaced from `reelback-baryx` operations to `reelback-core` transactions.
@@ -232,14 +237,17 @@ impl OriginRegistry {
     }
 }
 
+#[cfg(any(feature = "2d", feature = "3d"))]
 pub(crate) struct DecodedEnvelope<'a> {
     pub origin: OriginRegistry,
     pub entities: BTreeMap<EntityKey, BodyId>,
+    pub reverse: BTreeMap<BodyId, EntityKey>,
     pub quarantine: QuarantineTable,
     pub world_bytes: &'a [u8],
     pub extra_bytes: &'a [u8],
 }
 
+#[cfg(any(feature = "2d", feature = "3d"))]
 pub(crate) struct EnvelopeEncodeInputs<'a> {
     pub magic: &'static [u8; 8],
     pub origin: &'a OriginRegistry,
@@ -250,6 +258,7 @@ pub(crate) struct EnvelopeEncodeInputs<'a> {
     pub max_envelope_bytes: usize,
 }
 
+#[cfg(any(feature = "2d", feature = "3d"))]
 pub(crate) fn encode_adapter_envelope(
     inputs: EnvelopeEncodeInputs<'_>,
     out: &mut Vec<u8>,
@@ -317,6 +326,7 @@ pub(crate) fn encode_adapter_envelope(
     Ok(())
 }
 
+#[cfg(any(feature = "2d", feature = "3d"))]
 pub(crate) fn decode_adapter_envelope<'a>(
     expected_magic: &'static [u8; 8],
     bytes: &'a [u8],
@@ -374,7 +384,7 @@ pub(crate) fn decode_adapter_envelope<'a>(
         return Err(BaryxError::MalformedCheckpointFrame);
     }
     let mut entities = BTreeMap::new();
-    let mut seen_bodies = BTreeSet::new();
+    let mut reverse = BTreeMap::new();
     for _ in 0..entity_count {
         let net_raw = read_u64(&mut cursor)?;
         let net_id = NetworkEntityId::new(net_raw).ok_or(BaryxError::MalformedCheckpointFrame)?;
@@ -383,7 +393,10 @@ pub(crate) fn decode_adapter_envelope<'a>(
         let generation = read_u32(&mut cursor)?;
         let key = EntityKey::new(net_id, inc);
         let body = BodyId::from_raw(idx, generation);
-        if body.is_null() || !seen_bodies.insert(body) || entities.insert(key, body).is_some() {
+        if body.is_null()
+            || reverse.insert(body, key).is_some()
+            || entities.insert(key, body).is_some()
+        {
             return Err(BaryxError::MalformedCheckpointFrame);
         }
     }
@@ -422,8 +435,45 @@ pub(crate) fn decode_adapter_envelope<'a>(
     Ok(DecodedEnvelope {
         origin,
         entities,
+        reverse,
         quarantine,
         world_bytes,
         extra_bytes,
     })
+}
+
+#[cfg(any(feature = "2d", feature = "3d"))]
+pub(crate) fn next_host_id() -> u64 {
+    use core::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+#[cfg(any(feature = "2d", feature = "3d"))]
+pub(crate) fn metadata_digest(
+    magic: &[u8],
+    entities: &BTreeMap<EntityKey, BodyId>,
+    quarantine: &QuarantineTable,
+    origin: &OriginRegistry,
+) -> [u8; 32] {
+    let mut h = blake3::Hasher::new_derive_key("reelback.baryx.adapter_metadata.v1");
+    h.update(magic);
+    h.update(&(entities.len() as u64).to_le_bytes());
+    for (key, body) in entities {
+        h.update(&key.network_id.get().to_le_bytes());
+        h.update(&key.spawn_incarnation.to_le_bytes());
+        h.update(&body.index.to_le_bytes());
+        h.update(&body.generation.to_le_bytes());
+    }
+    h.update(&(quarantine.len() as u64).to_le_bytes());
+    for (key, entry) in quarantine.iter() {
+        h.update(&key.network_id.get().to_le_bytes());
+        h.update(&key.spawn_incarnation.to_le_bytes());
+        h.update(&entry.exit_tick.get().to_le_bytes());
+    }
+    for coord in origin.origin_f64() {
+        h.update(&coord.to_le_bytes());
+    }
+    h.update(&origin.epoch().to_le_bytes());
+    *h.finalize().as_bytes()
 }

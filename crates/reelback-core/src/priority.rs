@@ -78,6 +78,7 @@ pub enum ScopeLifecycleCmd {
 pub struct ScopedEntities {
     entries: BTreeMap<EntityKey, ScopedEntityPhase>,
     exit_scratch: Vec<EntityKey>,
+    visible_keys_scratch: Vec<EntityKey>,
     next_spawn_gen: u64,
 }
 
@@ -88,16 +89,21 @@ impl ScopedEntities {
         Self {
             entries: BTreeMap::new(),
             exit_scratch: Vec::new(),
+            visible_keys_scratch: Vec::new(),
             next_spawn_gen: 1,
         }
     }
 
-    /// Pre-reserves exit reconciliation scratch capacity so warm [`Self::sync_visible`] calls
-    /// perform zero heap allocations.
+    /// Pre-reserves exit & visible-key reconciliation scratch capacities so warm
+    /// [`Self::sync_visible`] calls perform zero heap allocations.
     pub fn reserve_scratch(&mut self, capacity: usize) {
         if self.exit_scratch.capacity() < capacity {
             self.exit_scratch
                 .reserve(capacity - self.exit_scratch.len());
+        }
+        if self.visible_keys_scratch.capacity() < capacity {
+            self.visible_keys_scratch
+                .reserve(capacity - self.visible_keys_scratch.len());
         }
     }
 
@@ -105,6 +111,7 @@ impl ScopedEntities {
     pub fn clear(&mut self) {
         self.entries.clear();
         self.exit_scratch.clear();
+        self.visible_keys_scratch.clear();
     }
 
     fn alloc_spawn_gen(&mut self) -> u64 {
@@ -146,8 +153,10 @@ impl ScopedEntities {
     }
 
     /// Marks `entity` as visible under `view`, transitioning to `PendingSpawn` on new entry or
-    /// updating `view` in-place when already visible.
+    /// updating `view` in-place when already visible. Reserved upper `ViewMask` bits (`0xF0`) are
+    /// masked out defensively so only valid 4-bit views can enter scope.
     pub fn on_enter_or_update(&mut self, entity: EntityKey, view: ViewMask) -> u64 {
+        let view = ViewMask(view.0 & ViewMask::ALL.0);
         match self.entries.get_mut(&entity) {
             Some(ScopedEntityPhase::PendingSpawn {
                 spawn_gen,
@@ -187,15 +196,34 @@ impl ScopedEntities {
     /// enters/updates all entities in `visible`, and marks any previously visible entity absent
     /// from `visible` as `PendingDespawn`.
     ///
-    /// Reuses an internal exit scratch buffer so warmed ticks perform zero heap allocations.
+    /// Sorts visible keys into a reused scratch buffer and performs a linear two-pointer merge
+    /// against the sorted `entries` map (`O(N log N)` worst-case, zero heap allocations once
+    /// warmed, eliminating `O(N^2)` per-peer steady-state scans).
     pub fn sync_visible(&mut self, visible: &[(EntityKey, ViewMask)]) {
         self.exit_scratch.clear();
+        self.visible_keys_scratch.clear();
+        for &(e, _) in visible {
+            self.visible_keys_scratch.push(e);
+        }
+        self.visible_keys_scratch.sort_unstable();
+        self.visible_keys_scratch.dedup();
+
+        let mut vis_idx = 0usize;
         for (&ent, &phase) in &self.entries {
-            if matches!(
+            if !matches!(
                 phase,
                 ScopedEntityPhase::PendingSpawn { .. } | ScopedEntityPhase::Active { .. }
-            ) && !visible.iter().any(|&(e, _)| e == ent)
-            {
+            ) {
+                continue;
+            }
+            while let Some(&vk) = self.visible_keys_scratch.get(vis_idx) {
+                if vk < ent {
+                    vis_idx += 1;
+                } else {
+                    break;
+                }
+            }
+            if self.visible_keys_scratch.get(vis_idx) != Some(&ent) {
                 self.exit_scratch.push(ent);
             }
         }
@@ -545,13 +573,29 @@ impl PriorityAccumulator {
             .map(|e| (e.accumulated, e.ticks_unsent))
     }
 
-    /// Drops all accumulator entries belonging to an exited/despawned entity.
+    /// Drops all accumulator entries belonging to an exited/despawned entity in `O(log N + K)`
+    /// via compound key range scanning rather than scanning all unrelated entities.
     pub fn clear_entity(&mut self, entity: EntityKey) {
-        self.entries.retain(|&(e, _), _| e != entity);
+        let mut to_remove = Vec::new();
+        for (&key, _) in self
+            .entries
+            .range((entity, ComponentId(0))..=(entity, ComponentId(u64::MAX)))
+        {
+            to_remove.push(key);
+        }
+        for key in to_remove {
+            self.entries.remove(&key);
+        }
     }
 }
 
 fn dedup_candidates_in_place(cands: &mut Vec<PriorityCandidate>) {
+    // Strip invalid upper reserved ViewMask bits (`0xF0`) fail-closed before intersection.
+    for c in cands.iter_mut() {
+        if !c.view.is_valid() {
+            c.view = ViewMask::NONE;
+        }
+    }
     if cands.len() <= 1 {
         cands.retain(|c| c.view != ViewMask::NONE);
         return;
@@ -688,16 +732,20 @@ impl MtuStateDatagramPacker {
         self.telemetry_scratch.clear();
         self.candidates_scratch.clear();
 
-        // 1. Collect only dirty candidates and deduplicate repeated `(entity, component)` keys
-        //    BEFORE checking MTU so clean confirmed entities are never misreported as oversized.
+        // 1. Deduplicate ALL candidates and intersect repeated `(entity, component)` ViewMasks
+        //    BEFORE filtering by `needs_send` so a clean `PUBLIC` candidate paired with a dirty
+        //    `OWNER` candidate always intersects to `NONE` regardless of ACK history!
         for &cand in candidates {
-            if cand.view != ViewMask::NONE
-                && peer.needs_send(shadow, cand.entity, cand.component, cand.view)
-            {
-                self.candidates_scratch.push(cand);
+            if !cand.view.is_valid() {
+                return Err(ReplicationError::Encode(EncodeError::InvalidSchema));
             }
+            self.candidates_scratch.push(cand);
         }
         dedup_candidates_in_place(&mut self.candidates_scratch);
+        self.candidates_scratch.retain(|cand| {
+            cand.view != ViewMask::NONE
+                && peer.needs_send(shadow, cand.entity, cand.component, cand.view)
+        });
         if self.candidates_scratch.is_empty() {
             return Ok(PackedBatchSummary {
                 batch_id: 0,

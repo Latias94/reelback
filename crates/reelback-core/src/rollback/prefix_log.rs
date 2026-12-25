@@ -1,6 +1,6 @@
 //! Transactional `ConfirmedEffectQueue`, `ChecksumBasis`, and settled BLAKE3 `SettledPrefixLog`.
 
-use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::vec::Vec;
 
 use crate::identity::EffectId;
@@ -83,9 +83,22 @@ impl<E> ConfirmedEffectQueue<E> {
                 .retain(|id| id.frame.get() == committed.get());
         }
         let mut ready = Vec::new();
-        let mut keep = BTreeMap::new();
-        let pending = core::mem::take(&mut self.pending);
-        for (id, eff) in pending {
+        let next_pending = match committed.next_before() {
+            Some(next_frame) => {
+                let split_key = EffectId {
+                    frame: next_frame,
+                    source: crate::identity::EntityKey::new(
+                        crate::identity::NetworkEntityId(core::num::NonZeroU64::MIN),
+                        0,
+                    ),
+                    ordinal: 0,
+                };
+                self.pending.split_off(&split_key)
+            }
+            None => BTreeMap::new(),
+        };
+        let due = core::mem::replace(&mut self.pending, next_pending);
+        for (id, eff) in due {
             if id.frame.get() <= committed.get() {
                 if id.frame.get() == committed.get() {
                     if self.delivered_boundary.insert(id) {
@@ -95,10 +108,9 @@ impl<E> ConfirmedEffectQueue<E> {
                     ready.push((id, eff));
                 }
             } else {
-                keep.insert(id, eff);
+                self.pending.insert(id, eff);
             }
         }
-        self.pending = keep;
         ready
     }
 
@@ -211,7 +223,7 @@ pub struct SettledPrefixEntry {
 #[derive(Debug, Clone)]
 pub struct SettledPrefixLog {
     capacity: usize,
-    entries: Vec<SettledPrefixEntry>,
+    entries: VecDeque<SettledPrefixEntry>,
     origin_prefix: [u8; 32],
     running_prefix: [u8; 32],
 }
@@ -220,9 +232,10 @@ impl SettledPrefixLog {
     /// Creates an empty settled prefix log retaining up to `capacity` recent settled ticks.
     #[must_use]
     pub fn new(capacity: usize) -> Self {
+        let cap = capacity.max(16);
         Self {
-            capacity: capacity.max(16),
-            entries: Vec::new(),
+            capacity: cap,
+            entries: VecDeque::with_capacity(cap.min(1024)),
             origin_prefix: [0u8; 32],
             running_prefix: [0u8; 32],
         }
@@ -235,7 +248,7 @@ impl SettledPrefixLog {
         state_digest: [u8; 32],
         basis_token: u64,
     ) -> Option<SettledPrefixEntry> {
-        if let Some(last) = self.entries.last()
+        if let Some(last) = self.entries.back()
             && tick <= last.tick
         {
             return None;
@@ -256,13 +269,13 @@ impl SettledPrefixLog {
             basis_token,
         };
         if self.entries.len() >= self.capacity {
-            self.entries.remove(0);
+            let _ = self.entries.pop_front();
         }
-        self.entries.push(entry);
+        self.entries.push_back(entry);
         Some(entry)
     }
 
-    /// Looks up a settled entry by `tick` via binary search.
+    /// Looks up a settled entry by `tick` via `O(log N)` binary search over the ring.
     #[must_use]
     pub fn get(&self, tick: CompletedTick) -> Option<&SettledPrefixEntry> {
         let idx = self.entries.binary_search_by_key(&tick, |e| e.tick).ok()?;
@@ -272,7 +285,7 @@ impl SettledPrefixLog {
     /// Latest recorded settled entry.
     #[must_use]
     pub fn latest(&self) -> Option<&SettledPrefixEntry> {
-        self.entries.last()
+        self.entries.back()
     }
 
     /// Binary-searches remote `(tick, cumulative_prefix)` pairs matching `expected_basis` to locate

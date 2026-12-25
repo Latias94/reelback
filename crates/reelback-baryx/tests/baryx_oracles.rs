@@ -46,6 +46,40 @@ mod tests_3d {
     }
 
     #[test]
+    fn cross_host_slot_and_restore_use_host_local_revisions() {
+        let make = |n, tick| {
+            let mut host = BaryxHost3d::new(World3d::new(), NoopDriver3d, 1.0 / 60.0);
+            let key = EntityKey::new(NetworkEntityId::new(n).unwrap(), 0);
+            host.create_replicated_body(key, BodyDesc3d::dynamic_at(Vec3::ZERO))
+                .unwrap();
+            host.quarantine_entity(key, CompletedTick(tick)).unwrap();
+            (host, key)
+        };
+        let (mut a, ka) = make(1, 3);
+        let (mut b, kb) = make(2, 4);
+        let (c, _) = make(1, 5);
+        assert_eq!(a.state_digest().unwrap(), c.state_digest().unwrap());
+        assert_ne!(a.adapter_metadata_digest(), c.adapter_metadata_digest());
+        let mut slot = None;
+        a.capture(&mut slot).unwrap();
+        b.capture(&mut slot).unwrap();
+        let snap = slot.as_ref().unwrap();
+        assert_eq!(snap.entities(), b.entities());
+        assert!(snap.quarantine().is_quarantined(kb));
+        a.restore(snap).unwrap();
+        assert_eq!(a.adapter_metadata_digest(), b.adapter_metadata_digest());
+        let body = a.body_id(kb).unwrap();
+        assert_eq!(
+            a.bind_existing_body(ka, body),
+            Err(BaryxError::DuplicateBody(body))
+        );
+        assert_eq!(
+            NoopDriver3d.decode_extra(&[1]),
+            Err(BaryxError::MalformedCheckpointFrame)
+        );
+    }
+
+    #[test]
     fn mode_b_noop_reconciliation_causes_zero_wakes_on_sleeping_stack() {
         let mut world = World3d::new();
         let floor = world
@@ -774,6 +808,13 @@ mod tests_3d_extensions {
             self.character.restore_state(bytes)?;
             Ok(())
         }
+
+        fn register_custom_constraints(
+            &self,
+            registry: &mut baryx_3d::CustomConstraintRegistry3d,
+        ) -> Result<(), PhysicsError> {
+            self.vehicle.register_codec(registry)
+        }
     }
 
     #[test]
@@ -968,6 +1009,14 @@ mod tests_2d {
         BeforeFrame, CompletedTick, EntityKey, NetworkEntityId, NonDestructiveOutcome,
         NonDestructiveReconcile, PortableCheckpoint, ReconcileKinematics, RollbackBackend,
     };
+
+    #[test]
+    fn reject_unhandled_extra() {
+        assert_eq!(
+            SimpleDriver2d.decode_extra(&[1]),
+            Err(reelback_baryx::BaryxError::MalformedCheckpointFrame)
+        );
+    }
 
     struct SimpleDriver2d;
 

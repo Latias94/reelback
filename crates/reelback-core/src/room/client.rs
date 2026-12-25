@@ -1,0 +1,1145 @@
+//! Sans-IO single-session `ClientRoom` runtime pairing any `TransportDriver` with
+//! `Loading -> Entering -> InGame` server-confirmed readiness, `spawn_gen`-verified revision-keyed
+//! baseline history, wakeup-scheduled `BaselineMissing` recovery, bounded `ScopeAck` flushing,
+//! automatic Lane 0 `StateAck`, RTT/clock dilation, and `SnapshotInterpolationBuffer`.
+
+use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
+use alloc::vec::Vec;
+
+use reelback_wire::{
+    BudgetTracker, ComponentId, DecodeError, ReplicateShadow, SchemaFingerprint, SchemaTable,
+    StateEncoding, TypedComponent, ViewMask,
+};
+
+use crate::identity::{EntityKey, SessionId};
+use crate::interp::SnapshotInterpolationBuffer;
+use crate::priority::{
+    DecodedRecordAction, RecordApplyOutcome, ScopeLifecycleCmd, StateBatchDecodeScratch,
+    StateBatchSink, WIRE_TAG_STATE_BATCH, decode_state_batch_datagram,
+};
+use crate::timeline::{ClockDilationController, CompletedTick, RttEstimator, Timestamp};
+use crate::transport::{
+    DisconnectReason, FastAckMessage, Lane, OutboundMessage, PayloadLimits, PollBudget,
+    PollOutcome, SendError, TransportCapabilities, TransportDriver, TransportEvent,
+};
+
+use super::baseline::{BaselineInsertOutcome, ClientBaselineRing};
+use super::wire::{
+    build_app_outbound_message, decode_scope_lifecycle_batch_into, encode_scope_ack_batch,
+    encode_tagged_fast_ack, read_u64_le,
+};
+use super::{
+    ClientRoomConfig, ClientRoomEvent, MAX_CLIENT_INPUT_PAYLOAD_BYTES, MAX_SCOPE_RECORDS_PER_MSG,
+    PeerStage, SCOPE_BATCH_HEADER_BYTES, SCOPE_DESPAWN_OR_ACK_RECORD_BYTES, WIRE_TAG_APP_MESSAGE,
+    WIRE_TAG_CLIENT_IN_GAME, WIRE_TAG_CLIENT_INPUT, WIRE_TAG_CLOCK_PING, WIRE_TAG_CLOCK_PONG,
+    WIRE_TAG_SCOPE_LIFECYCLE, WIRE_TAG_SERVER_IN_GAME_ACK,
+};
+
+/// Bounded client tombstone retention for despawned entities so long sessions stay O(1) bounded.
+const MAX_DESPAWN_TOMBSTONES: usize = 1024;
+/// Maximum deduplicated pending `BaselineMissing` recovery hints queued on `ClientRoom`.
+const MAX_PENDING_BASELINE_MISSING: usize = 256;
+/// Hard bound on queued unacknowledged `ScopeAck` entries under sustained backpressure (`TD-09`).
+const MAX_PENDING_SCOPE_ACKS: usize = 4096;
+/// Disconnect fault code raised if `pending_scope_acks` exceeds `MAX_PENDING_SCOPE_ACKS`.
+const SCOPE_ACK_OVERFLOW_FAULT_CODE: u16 = 0x5341;
+/// Minimum retry backoff for unhealed Lane 0 `BaselineMissing` recovery requests (100 ms).
+const MIN_BASELINE_RESYNC_RETRY_US: u64 = 100_000;
+/// Maximum retry backoff for unhealed Lane 0 `BaselineMissing` recovery requests (1 s).
+const MAX_BASELINE_RESYNC_RETRY_US: u64 = 1_000_000;
+/// Bounded tracking cap for extra rejected sessions on muxed `ClientRoom` drivers.
+const MAX_REJECTED_SESSIONS: usize = 64;
+/// Maximum cross-lane early `AppMessage`s buffered while awaiting `WIRE_TAG_SERVER_IN_GAME_ACK`.
+const MAX_EARLY_APP_MESSAGES: usize = 16;
+/// Maximum cumulative bytes of early `AppMessage`s buffered during `PeerStage::Entering`.
+const MAX_EARLY_APP_BYTES: usize = 512 * 1024;
+/// Disconnect fault code raised if early `AppMessage` buffering overflows during `Entering`.
+const EARLY_APP_OVERFLOW_FAULT_CODE: u16 = 0x4150;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct BaselineRecoveryState {
+    next_send_at: Option<Timestamp>,
+    retry_delay_us: u64,
+    paused_for_mtu: bool,
+}
+
+/// High-level Sans-IO single-session client room runtime pairing any [`TransportDriver`]
+/// (including [`crate::InMemoryClientDriver`] for Listen-Server Host Player 0, WebTransport,
+/// WebRTC, or `SimNetwork`) with schema-checked `InGame` readiness, `spawn_gen`-verified
+/// revision-keyed local baseline history, wakeup-scheduled `BaselineMissing` recovery, automatic
+/// Lane 0 `StateAck` replies, RTT/clock controllers, and [`SnapshotInterpolationBuffer`] (M4.4).
+pub struct ClientRoom<D: TransportDriver> {
+    driver: D,
+    schemas: SchemaTable,
+    config: ClientRoomConfig,
+    session: Option<SessionId>,
+    rejected_sessions: BTreeSet<SessionId>,
+    capabilities: Option<TransportCapabilities>,
+    limits: Option<PayloadLimits>,
+    stage: PeerStage,
+    /// Set immediately on fail-closed client disconnect so remaining events in the same `poll()`
+    /// batch cannot mutate state or emit further events.
+    disconnecting: bool,
+    /// Bounded FIFO buffering cross-lane (`ReliableBulk`/`UnreliableFast`) `AppMessage`s arriving
+    /// during `PeerStage::Entering` ahead of `ReliableOrdered` `WIRE_TAG_SERVER_IN_GAME_ACK`.
+    early_app_messages: VecDeque<(Lane, Vec<u8>)>,
+    early_app_bytes: usize,
+    last_server_tick: Option<CompletedTick>,
+    /// Currently spawned entities mapped to their active per-peer `spawn_gen` (`P2-13`).
+    spawned: BTreeMap<EntityKey, u64>,
+    max_despawn_gen: BTreeMap<EntityKey, u64>,
+    despawn_order: VecDeque<(EntityKey, u64)>,
+    baselines: BTreeMap<(EntityKey, ComponentId), ClientBaselineRing>,
+    interpolation: SnapshotInterpolationBuffer,
+    rtt: RttEstimator,
+    clock: ClockDilationController,
+    /// Coalesced per-entity reliable `ScopeAck` table dynamically chunked by `max_reliable_message`.
+    pending_scope_acks: BTreeMap<EntityKey, (bool, u64)>,
+    /// Retryable `BaselineMissing` recovery table retained with exponential backoff until healed.
+    pending_baseline_missing: BTreeMap<(EntityKey, ComponentId), BaselineRecoveryState>,
+    transport_events_scratch: Vec<TransportEvent>,
+    decode_scratch: StateBatchDecodeScratch,
+    missing_baselines_scratch: Vec<(EntityKey, ComponentId)>,
+    scope_cmds_scratch: Vec<ScopeLifecycleCmd>,
+    scope_ack_chunk_scratch: Vec<(bool, EntityKey, u64)>,
+    resync_sent_scratch: Vec<((EntityKey, ComponentId), u64)>,
+}
+
+impl<D: TransportDriver> ClientRoom<D> {
+    /// Creates a new client room wrapping `driver` and `schemas`.
+    #[must_use]
+    pub fn new(driver: D, schemas: SchemaTable, config: ClientRoomConfig) -> Self {
+        let max_words = schemas
+            .schemas()
+            .iter()
+            .map(|s| s.word_count())
+            .max()
+            .unwrap_or(16);
+        Self {
+            driver,
+            schemas,
+            config,
+            session: None,
+            rejected_sessions: BTreeSet::new(),
+            capabilities: None,
+            limits: None,
+            stage: PeerStage::Loading,
+            disconnecting: false,
+            early_app_messages: VecDeque::new(),
+            early_app_bytes: 0,
+            last_server_tick: None,
+            spawned: BTreeMap::new(),
+            max_despawn_gen: BTreeMap::new(),
+            despawn_order: VecDeque::new(),
+            baselines: BTreeMap::new(),
+            interpolation: SnapshotInterpolationBuffer::new(config.interp),
+            rtt: RttEstimator::default(),
+            clock: ClockDilationController::new(),
+            pending_scope_acks: BTreeMap::new(),
+            pending_baseline_missing: BTreeMap::new(),
+            transport_events_scratch: Vec::new(),
+            decode_scratch: StateBatchDecodeScratch::with_capacity(max_words),
+            missing_baselines_scratch: Vec::new(),
+            scope_cmds_scratch: Vec::new(),
+            scope_ack_chunk_scratch: Vec::new(),
+            resync_sent_scratch: Vec::new(),
+        }
+    }
+
+    fn reset_session_state(&mut self) {
+        self.session = None;
+        self.capabilities = None;
+        self.limits = None;
+        self.stage = PeerStage::Loading;
+        self.disconnecting = false;
+        self.early_app_messages.clear();
+        self.early_app_bytes = 0;
+        self.last_server_tick = None;
+        self.spawned.clear();
+        self.max_despawn_gen.clear();
+        self.despawn_order.clear();
+        self.baselines.clear();
+        self.interpolation.clear();
+        self.rtt = RttEstimator::default();
+        self.clock = ClockDilationController::new();
+        self.pending_scope_acks.clear();
+        self.pending_baseline_missing.clear();
+    }
+
+    /// Read-only access to the underlying [`TransportDriver`].
+    #[inline]
+    #[must_use]
+    pub const fn driver(&self) -> &D {
+        &self.driver
+    }
+
+    /// Mutable access to the underlying [`TransportDriver`].
+    #[inline]
+    pub fn driver_mut(&mut self) -> &mut D {
+        &mut self.driver
+    }
+
+    /// Active client [`SessionId`], once connected.
+    #[inline]
+    #[must_use]
+    pub const fn session_id(&self) -> Option<SessionId> {
+        self.session
+    }
+
+    /// Negotiated transport capabilities, once connected.
+    #[inline]
+    #[must_use]
+    pub const fn capabilities(&self) -> Option<TransportCapabilities> {
+        self.capabilities
+    }
+
+    /// Current dynamic payload limits, once connected.
+    #[inline]
+    #[must_use]
+    pub const fn payload_limits(&self) -> Option<PayloadLimits> {
+        self.limits
+    }
+
+    /// Current local readiness stage (`Loading` -> `Entering` on `signal_in_game` -> `InGame` upon
+    /// server confirmation).
+    #[inline]
+    #[must_use]
+    pub const fn stage(&self) -> PeerStage {
+        self.stage
+    }
+
+    /// Client's [`SchemaTable`].
+    #[inline]
+    #[must_use]
+    pub const fn schemas(&self) -> &SchemaTable {
+        &self.schemas
+    }
+
+    /// Latest server tick observed from state batches or clock pongs.
+    #[inline]
+    #[must_use]
+    pub const fn last_server_tick(&self) -> Option<CompletedTick> {
+        self.last_server_tick
+    }
+
+    /// Loop 1 RTT & jitter estimator fed by [`Self::send_clock_ping`].
+    #[inline]
+    #[must_use]
+    pub const fn rtt(&self) -> &RttEstimator {
+        &self.rtt
+    }
+
+    /// Loop 2 bounded anti-oscillation clock dilation controller.
+    #[inline]
+    #[must_use]
+    pub const fn clock_dilation(&self) -> &ClockDilationController {
+        &self.clock
+    }
+
+    /// Mutable access to the Loop 2 clock dilation controller.
+    #[inline]
+    pub fn clock_dilation_mut(&mut self) -> &mut ClockDilationController {
+        &mut self.clock
+    }
+
+    /// Remote entity presentation-space [`SnapshotInterpolationBuffer`].
+    #[inline]
+    #[must_use]
+    pub const fn interpolation(&self) -> &SnapshotInterpolationBuffer {
+        &self.interpolation
+    }
+
+    /// Mutable access to [`SnapshotInterpolationBuffer`].
+    #[inline]
+    pub fn interpolation_mut(&mut self) -> &mut SnapshotInterpolationBuffer {
+        &mut self.interpolation
+    }
+
+    /// Returns whether `entity` is currently spawned in this client's scope.
+    #[must_use]
+    pub fn is_entity_spawned(&self, entity: EntityKey) -> bool {
+        self.spawned.contains_key(&entity)
+    }
+
+    /// Total number of entities currently spawned on this client.
+    #[inline]
+    #[must_use]
+    pub fn spawned_entity_count(&self) -> usize {
+        self.spawned.len()
+    }
+
+    /// Reads the latest materialized quantized words for `(entity, component)`.
+    #[must_use]
+    pub fn latest_component_words(
+        &self,
+        entity: EntityKey,
+        component: ComponentId,
+    ) -> Option<&[u32]> {
+        self.baselines
+            .get(&(entity, component))
+            .and_then(ClientBaselineRing::latest_words)
+    }
+
+    /// Reads materialized quantized words at an exact `rev` (e.g. matching
+    /// [`ClientRoomEvent::ComponentUpdated::rev`] when multiple packets arrive in one poll).
+    #[must_use]
+    pub fn component_words_at_rev(
+        &self,
+        entity: EntityKey,
+        component: ComponentId,
+        rev: u64,
+    ) -> Option<&[u32]> {
+        self.baselines
+            .get(&(entity, component))
+            .and_then(|ring| ring.lookup_rev(rev))
+    }
+
+    /// Decodes a typed `#[derive(Replicate)]` / [`ReplicateShadow`] component bound via
+    /// [`TypedComponent<T>`] from the exact historical `rev` materialized on this client.
+    pub fn decode_replicated_at_rev<T: ReplicateShadow>(
+        &self,
+        entity: EntityKey,
+        component: TypedComponent<T>,
+        rev: u64,
+    ) -> Result<Option<T>, DecodeError> {
+        let Some(words) = self.component_words_at_rev(entity, component.id(), rev) else {
+            return Ok(None);
+        };
+        T::decode_shadow(words).map(Some)
+    }
+
+    /// Decodes a typed `#[derive(Replicate)]` / [`ReplicateShadow`] component bound via
+    /// [`TypedComponent<T>`] from the latest materialized revision on this client.
+    pub fn decode_latest_replicated<T: ReplicateShadow>(
+        &self,
+        entity: EntityKey,
+        component: TypedComponent<T>,
+    ) -> Result<Option<T>, DecodeError> {
+        let Some(words) = self.latest_component_words(entity, component.id()) else {
+            return Ok(None);
+        };
+        T::decode_shadow(words).map(Some)
+    }
+
+    /// Applies ONLY the fields visible under `view` from materialized revision `rev` onto `target`,
+    /// preserving hidden fields unchanged (recommended for partial-view spectators receiving
+    /// `ViewMask::PUBLIC` updates on structs containing `ViewMask::OWNER` fields).
+    pub fn apply_replicated_at_rev<T: ReplicateShadow>(
+        &self,
+        entity: EntityKey,
+        component: TypedComponent<T>,
+        rev: u64,
+        view: ViewMask,
+        target: &mut T,
+    ) -> Result<bool, DecodeError> {
+        let Some(words) = self.component_words_at_rev(entity, component.id(), rev) else {
+            return Ok(false);
+        };
+        target.apply_shadow_for_view(words, view)?;
+        Ok(true)
+    }
+
+    /// Recommended prediction lead ahead of authoritative `last_server_tick` in fixed ticks
+    /// (`ceil((srtt / 2 + jitter) / tick_duration_us)`, clamped to `1..=16`).
+    #[must_use]
+    pub fn recommended_input_lead_ticks(&self, tick_duration_us: u64) -> u16 {
+        if tick_duration_us == 0 {
+            return 1;
+        }
+        let half_rtt = self.rtt.srtt_us().unwrap_or(0) / 2;
+        let jitter = self.rtt.jitter_us().unwrap_or(0);
+        let lead_us = half_rtt.saturating_add(jitter);
+        let ticks = lead_us.saturating_add(tick_duration_us - 1) / tick_duration_us;
+        ticks.clamp(1, 16) as u16
+    }
+
+    /// Convenience render-cursor base tick (`last_server_tick`) for feeding into
+    /// [`SnapshotInterpolationBuffer::sample_at`].
+    #[inline]
+    #[must_use]
+    pub const fn recommended_render_tick(&self) -> Option<u64> {
+        match self.last_server_tick {
+            Some(t) => Some(t.get()),
+            None => None,
+        }
+    }
+
+    /// Feeds the current `(local_predicted_tick, last_server_tick + recommended_input_lead_ticks)`
+    /// error into [`ClockDilationController`] and returns the bounded speed multiplier in per-mille
+    /// (`1000` = `1.000x`, `> 1000` = speed up slightly, `< 1000` = slow down slightly).
+    pub fn update_clock_dilation(
+        &mut self,
+        local_predicted_tick: u64,
+        tick_duration_us: u64,
+    ) -> u16 {
+        let Some(server_tick) = self.last_server_tick else {
+            return self.clock.speed_permille();
+        };
+        let lead = u64::from(self.recommended_input_lead_ticks(tick_duration_us));
+        let target_tick = server_tick.get().saturating_add(lead);
+        let diff_ticks = i128::from(target_tick) - i128::from(local_predicted_tick);
+        let err_milli = diff_ticks
+            .saturating_mul(1000)
+            .clamp(i128::from(i32::MIN), i128::from(i32::MAX)) as i32;
+        self.clock.update(err_milli)
+    }
+
+    /// Sends an opaque host application payload (reliable RPC on `Lane::ReliableOrdered`, bulk
+    /// payload on `Lane::ReliableBulk`, or custom unreliable cue on `Lane::UnreliableFast`) to
+    /// the server.
+    ///
+    /// Fails closed with [`SendError::NotConnected`] until server confirms [`PeerStage::InGame`]
+    /// so cross-lane gameplay messages can never arrive while the server is still in `Loading`
+    /// (`TD-09`).
+    pub fn send_app_message(&mut self, lane: Lane, payload: &[u8]) -> Result<(), SendError> {
+        let session = self.session.ok_or(SendError::NotConnected)?;
+        if self.disconnecting || self.stage != PeerStage::InGame {
+            return Err(SendError::NotConnected);
+        }
+        let msg = build_app_outbound_message(lane, payload);
+        self.driver.try_send(session, msg).map_err(|r| r.error)
+    }
+
+    /// Evicts cached local baseline words for `(entity, component)` while preserving its revision
+    /// high-watermark so delayed older `Full` packets can never roll back materialized state.
+    pub fn evict_local_baseline(&mut self, entity: EntityKey, component: ComponentId) -> bool {
+        self.baselines
+            .get_mut(&(entity, component))
+            .is_some_and(ClientBaselineRing::evict_words)
+    }
+
+    /// Proactively queues a retryable Lane 0 `FastAckMessage::BaselineMissing` recovery request
+    /// (retried with bounded exponential backoff until healed or despawned).
+    pub fn request_baseline_resync(&mut self, entity: EntityKey, component: ComponentId) -> bool {
+        let initial_delay = self.initial_resync_retry_us();
+        if let Some(state) = self.pending_baseline_missing.get_mut(&(entity, component)) {
+            state.next_send_at = None;
+            state.retry_delay_us = initial_delay;
+            state.paused_for_mtu = false;
+            return true;
+        }
+        if self.pending_baseline_missing.len() >= MAX_PENDING_BASELINE_MISSING {
+            return false;
+        }
+        self.pending_baseline_missing.insert(
+            (entity, component),
+            BaselineRecoveryState {
+                next_send_at: None,
+                retry_delay_us: initial_delay,
+                paused_for_mtu: false,
+            },
+        );
+        true
+    }
+
+    fn initial_resync_retry_us(&self) -> u64 {
+        self.rtt
+            .srtt_us()
+            .map_or(MIN_BASELINE_RESYNC_RETRY_US, |s| {
+                s.saturating_mul(2).clamp(
+                    MIN_BASELINE_RESYNC_RETRY_US,
+                    MAX_BASELINE_RESYNC_RETRY_US / 2,
+                )
+            })
+    }
+
+    /// Signals that the client has loaded its level/assets and is ready to receive AOI spawns and
+    /// state snapshots, transmitting the 32-byte BLAKE3 [`SchemaFingerprint`] on
+    /// `Lane::ReliableOrdered` and entering [`PeerStage::Entering`] until the server replies with
+    /// `WIRE_TAG_SERVER_IN_GAME_ACK` (promoting to [`PeerStage::InGame`] and emitting
+    /// [`ClientRoomEvent::InGameConfirmed`]).
+    ///
+    /// Idempotent when already `Entering` or `InGame`.
+    pub fn signal_in_game(&mut self) -> Result<(), SendError> {
+        let session = self.session.ok_or(SendError::NotConnected)?;
+        if self.disconnecting {
+            return Err(SendError::NotConnected);
+        }
+        if matches!(self.stage, PeerStage::Entering | PeerStage::InGame) {
+            return Ok(());
+        }
+        let fp: SchemaFingerprint = self.schemas.fingerprint();
+        let mut payload = Vec::with_capacity(33);
+        payload.push(WIRE_TAG_CLIENT_IN_GAME);
+        payload.extend_from_slice(&fp.0);
+        self.driver
+            .try_send(session, OutboundMessage::reliable_ordered(payload))
+            .map_err(|r| r.error)?;
+        self.stage = PeerStage::Entering;
+        Ok(())
+    }
+
+    /// Sends one tick-stamped opaque client input payload on `Lane::UnreliableFast`
+    /// (`is_replaceable_snapshot = false`, never dropped by `wss://` snapshot backpressure).
+    ///
+    /// Fails closed with [`SendError::NotConnected`] until server confirms [`PeerStage::InGame`]
+    /// (`TD-09`).
+    pub fn send_input(&mut self, tick: CompletedTick, input_bytes: &[u8]) -> Result<(), SendError> {
+        let session = self.session.ok_or(SendError::NotConnected)?;
+        if self.disconnecting || self.stage != PeerStage::InGame {
+            return Err(SendError::NotConnected);
+        }
+        if input_bytes.len() > MAX_CLIENT_INPUT_PAYLOAD_BYTES {
+            return Err(SendError::TooLarge {
+                actual: input_bytes.len(),
+                maximum: MAX_CLIENT_INPUT_PAYLOAD_BYTES,
+            });
+        }
+        let mut payload = Vec::with_capacity(11 + input_bytes.len());
+        payload.push(WIRE_TAG_CLIENT_INPUT);
+        payload.extend_from_slice(&tick.get().to_le_bytes());
+        payload.extend_from_slice(&(input_bytes.len() as u16).to_le_bytes());
+        payload.extend_from_slice(input_bytes);
+        self.driver
+            .try_send(session, OutboundMessage::fast_input(payload, None))
+            .map_err(|r| r.error)
+    }
+
+    /// Sends one Lane 0 clock ping carrying `now` microseconds to measure RTT and server tick.
+    pub fn send_clock_ping(&mut self, now: Timestamp) -> Result<(), SendError> {
+        let session = self.session.ok_or(SendError::NotConnected)?;
+        if self.disconnecting {
+            return Err(SendError::NotConnected);
+        }
+        let mut payload = Vec::with_capacity(9);
+        payload.push(WIRE_TAG_CLOCK_PING);
+        payload.extend_from_slice(&now.as_micros().to_le_bytes());
+        self.driver
+            .try_send(session, OutboundMessage::fast_input(payload, None))
+            .map_err(|r| r.error)
+    }
+
+    /// Polls the underlying transport, enforces single-session isolation, processes
+    /// `InGameAck`/`ScopeLifecycle`/`StateBatch`/`ClockPong`/`AppMessage`, prioritizes
+    /// `BaselineMissing` recovery before `StateAck`, merges recovery deadlines into
+    /// [`PollOutcome::next_wakeup`], and flushes.
+    pub fn poll(
+        &mut self,
+        now: Timestamp,
+        budget: PollBudget,
+        out_events: &mut Vec<ClientRoomEvent>,
+    ) -> PollOutcome {
+        if !self.disconnecting {
+            let _ = self.flush_pending_scope_acks();
+            let _ = self.flush_pending_baseline_missing(now, out_events);
+        }
+
+        let mut events = core::mem::take(&mut self.transport_events_scratch);
+        events.clear();
+        let mut outcome = self.driver.poll(now, &mut events, budget);
+
+        for ev in events.drain(..) {
+            match ev {
+                TransportEvent::Connecting { .. } => {}
+                TransportEvent::Connected {
+                    session,
+                    capabilities,
+                    limits,
+                    ..
+                } => {
+                    if let Some(active) = self.session {
+                        if active != session {
+                            if self.rejected_sessions.len() >= MAX_REJECTED_SESSIONS
+                                && let Some(&oldest) = self.rejected_sessions.first()
+                            {
+                                self.rejected_sessions.remove(&oldest);
+                            }
+                            self.rejected_sessions.insert(session);
+                            self.driver
+                                .disconnect(session, DisconnectReason::LocalClose(0));
+                            continue;
+                        }
+                    } else {
+                        self.reset_session_state();
+                        self.rejected_sessions.remove(&session);
+                        self.session = Some(session);
+                    }
+                    self.capabilities = Some(capabilities);
+                    self.limits = Some(limits);
+                    self.stage = PeerStage::Loading;
+                    out_events.push(ClientRoomEvent::Connected { session, limits });
+                }
+                TransportEvent::PayloadLimitsChanged { session, limits } => {
+                    if self.session == Some(session) && !self.disconnecting {
+                        self.limits = Some(limits);
+                        if let Some(caps) = self.driver.capabilities(session) {
+                            self.capabilities = Some(caps);
+                        }
+                        if limits.max_unreliable_payload > 0 {
+                            for state in self.pending_baseline_missing.values_mut() {
+                                if state.paused_for_mtu {
+                                    state.paused_for_mtu = false;
+                                    state.next_send_at = None;
+                                }
+                            }
+                        }
+                    }
+                }
+                TransportEvent::Disconnected { session, reason } => {
+                    if self.rejected_sessions.remove(&session) {
+                        continue;
+                    }
+                    if self.session.is_some() && self.session != Some(session) {
+                        continue;
+                    }
+                    self.reset_session_state();
+                    out_events.push(ClientRoomEvent::Disconnected { reason });
+                }
+                TransportEvent::Message(msg) => {
+                    if self.session != Some(msg.session) || self.disconnecting {
+                        continue;
+                    }
+                    self.handle_inbound_message(now, msg.lane, &msg.payload, out_events);
+                }
+            }
+        }
+        self.transport_events_scratch = events;
+
+        let scope_retryable = !self.disconnecting && self.flush_pending_scope_acks();
+        let resync_retryable =
+            !self.disconnecting && self.flush_pending_baseline_missing(now, out_events);
+        self.driver.flush(now);
+
+        // Merge client-side retryable control/recovery work & earliest retry deadline into
+        // `PollOutcome` so wakeup-driven event loops never stall (`TD-09`).
+        if scope_retryable || resync_retryable {
+            outcome.has_pending_work = true;
+        }
+        if self.session.is_some() && !self.disconnecting {
+            for state in self.pending_baseline_missing.values() {
+                if state.paused_for_mtu {
+                    continue;
+                }
+                match state.next_send_at {
+                    Some(due) => {
+                        outcome.next_wakeup = Some(match outcome.next_wakeup {
+                            Some(cur) if cur < due => cur,
+                            _ => due,
+                        });
+                    }
+                    None => {
+                        outcome.has_pending_work = true;
+                    }
+                }
+            }
+        }
+
+        outcome
+    }
+
+    fn clear_entity_state(&mut self, entity: EntityKey) {
+        let range = (entity, ComponentId(0))..=(entity, ComponentId(u64::MAX));
+        let base_keys: Vec<(EntityKey, ComponentId)> = self
+            .baselines
+            .range(range.clone())
+            .map(|(&k, _)| k)
+            .collect();
+        for k in base_keys {
+            self.baselines.remove(&k);
+        }
+        let resync_keys: Vec<(EntityKey, ComponentId)> = self
+            .pending_baseline_missing
+            .range(range)
+            .map(|(&k, _)| k)
+            .collect();
+        for k in resync_keys {
+            self.pending_baseline_missing.remove(&k);
+        }
+        self.interpolation.remove_entity(entity);
+    }
+
+    fn handle_inbound_message(
+        &mut self,
+        now: Timestamp,
+        lane: Lane,
+        payload: &[u8],
+        out_events: &mut Vec<ClientRoomEvent>,
+    ) {
+        let Some(&tag) = payload.first() else {
+            return;
+        };
+        match (lane, tag) {
+            (Lane::ReliableOrdered, WIRE_TAG_SERVER_IN_GAME_ACK) => {
+                if payload.len() != 1 {
+                    return;
+                }
+                if self.stage == PeerStage::Entering {
+                    self.stage = PeerStage::InGame;
+                    out_events.push(ClientRoomEvent::InGameConfirmed);
+                    while let Some((early_lane, early_payload)) =
+                        self.early_app_messages.pop_front()
+                    {
+                        out_events.push(ClientRoomEvent::AppMessageReceived {
+                            lane: early_lane,
+                            payload: early_payload,
+                        });
+                    }
+                    self.early_app_bytes = 0;
+                }
+            }
+            (Lane::ReliableOrdered, WIRE_TAG_SCOPE_LIFECYCLE) => {
+                let mut cmds = core::mem::take(&mut self.scope_cmds_scratch);
+                let mut ack_overflow = false;
+                let ok = decode_scope_lifecycle_batch_into(payload, &mut cmds).is_ok();
+                if ok {
+                    for cmd in cmds.drain(..) {
+                        let cmd_entity = match cmd {
+                            ScopeLifecycleCmd::Spawn { entity, .. }
+                            | ScopeLifecycleCmd::Despawn { entity, .. } => entity,
+                        };
+                        // Check ScopeAck capacity BEFORE mutating local scope or emitting events
+                        // so overflow fails closed cleanly without leaving unacknowledged state.
+                        if !self.can_record_pending_scope_ack(cmd_entity) {
+                            ack_overflow = true;
+                            break;
+                        }
+                        match cmd {
+                            ScopeLifecycleCmd::Spawn {
+                                entity,
+                                spawn_gen,
+                                view,
+                            } => {
+                                let stale_despawn = self
+                                    .max_despawn_gen
+                                    .get(&entity)
+                                    .is_some_and(|&d| spawn_gen <= d);
+                                let already_newer = self
+                                    .spawned
+                                    .get(&entity)
+                                    .is_some_and(|&cur_gen| spawn_gen < cur_gen);
+                                if !stale_despawn && !already_newer {
+                                    if let Some(&prev_gen) = self.spawned.get(&entity) {
+                                        if prev_gen < spawn_gen {
+                                            self.record_despawn_tombstone(entity, prev_gen);
+                                            self.clear_entity_state(entity);
+                                            out_events.push(ClientRoomEvent::EntityDespawned {
+                                                entity,
+                                                spawn_gen: prev_gen,
+                                            });
+                                            self.spawned.insert(entity, spawn_gen);
+                                            out_events.push(ClientRoomEvent::EntitySpawned {
+                                                entity,
+                                                spawn_gen,
+                                                view,
+                                            });
+                                        }
+                                    } else {
+                                        self.spawned.insert(entity, spawn_gen);
+                                        out_events.push(ClientRoomEvent::EntitySpawned {
+                                            entity,
+                                            spawn_gen,
+                                            view,
+                                        });
+                                    }
+                                }
+                                let _ = self.record_pending_scope_ack(entity, true, spawn_gen);
+                            }
+                            ScopeLifecycleCmd::Despawn { entity, spawn_gen } => {
+                                self.record_despawn_tombstone(entity, spawn_gen);
+                                let should_remove = self
+                                    .spawned
+                                    .get(&entity)
+                                    .is_some_and(|&cur_gen| cur_gen <= spawn_gen);
+                                if should_remove {
+                                    self.spawned.remove(&entity);
+                                    self.clear_entity_state(entity);
+                                    out_events.push(ClientRoomEvent::EntityDespawned {
+                                        entity,
+                                        spawn_gen,
+                                    });
+                                }
+                                let _ = self.record_pending_scope_ack(entity, false, spawn_gen);
+                            }
+                        }
+                    }
+                }
+                self.scope_cmds_scratch = cmds;
+                if ack_overflow {
+                    self.fail_closed(SCOPE_ACK_OVERFLOW_FAULT_CODE);
+                }
+            }
+            (Lane::UnreliableFast, WIRE_TAG_STATE_BATCH) => {
+                let mut budget = BudgetTracker::new(self.config.decode_budget);
+                self.missing_baselines_scratch.clear();
+                let mut sink = ClientBatchSink {
+                    schemas: &self.schemas,
+                    spawned: &self.spawned,
+                    baselines: &mut self.baselines,
+                    pending_baseline_missing: &mut self.pending_baseline_missing,
+                    missing: &mut self.missing_baselines_scratch,
+                    out_events,
+                };
+                if let Ok((header, applied_mask)) = decode_state_batch_datagram(
+                    &self.schemas,
+                    payload,
+                    &mut budget,
+                    &mut self.decode_scratch,
+                    &mut sink,
+                ) {
+                    if self.last_server_tick.is_none_or(|t| header.tick > t) {
+                        self.last_server_tick = Some(header.tick);
+                    }
+                    let initial_delay = self.initial_resync_retry_us();
+                    for idx in 0..self.missing_baselines_scratch.len() {
+                        if let Some(&key) = self.missing_baselines_scratch.get(idx)
+                            && !self.pending_baseline_missing.contains_key(&key)
+                            && self.pending_baseline_missing.len() < MAX_PENDING_BASELINE_MISSING
+                        {
+                            self.pending_baseline_missing.insert(
+                                key,
+                                BaselineRecoveryState {
+                                    next_send_at: None,
+                                    retry_delay_us: initial_delay,
+                                    paused_for_mtu: false,
+                                },
+                            );
+                        }
+                    }
+                    let _ = self.flush_pending_baseline_missing(now, out_events);
+
+                    if applied_mask != 0
+                        && let Some(session) = self.session
+                        && let Ok(ack_msg) = encode_tagged_fast_ack(FastAckMessage::StateAck {
+                            batch_id: header.batch_id,
+                            applied_mask,
+                        })
+                    {
+                        let _ = self.driver.try_send(session, ack_msg);
+                    }
+                }
+            }
+            (Lane::UnreliableFast, WIRE_TAG_CLOCK_PONG) => {
+                if payload.len() != 17 {
+                    return;
+                }
+                if let (Ok(sent_us), Ok(raw_tick)) =
+                    (read_u64_le(payload, 1), read_u64_le(payload, 9))
+                {
+                    let rtt_us = now.saturating_sub(Timestamp::from_micros(sent_us));
+                    self.rtt.observe(rtt_us);
+                    let server_tick = CompletedTick(raw_tick);
+                    if self.last_server_tick.is_none_or(|t| server_tick > t) {
+                        self.last_server_tick = Some(server_tick);
+                    }
+                    out_events.push(ClientRoomEvent::ClockPongReceived {
+                        rtt_us,
+                        server_tick,
+                    });
+                }
+            }
+            (lane, WIRE_TAG_APP_MESSAGE) => {
+                if let Some(body) = payload.get(1..) {
+                    match self.stage {
+                        PeerStage::Loading => {}
+                        PeerStage::Entering => {
+                            let next_bytes = self.early_app_bytes.saturating_add(body.len());
+                            if self.early_app_messages.len() >= MAX_EARLY_APP_MESSAGES
+                                || next_bytes > MAX_EARLY_APP_BYTES
+                            {
+                                self.fail_closed(EARLY_APP_OVERFLOW_FAULT_CODE);
+                            } else {
+                                self.early_app_bytes = next_bytes;
+                                self.early_app_messages.push_back((lane, body.to_vec()));
+                            }
+                        }
+                        PeerStage::InGame => {
+                            out_events.push(ClientRoomEvent::AppMessageReceived {
+                                lane,
+                                payload: body.to_vec(),
+                            });
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn fail_closed(&mut self, fault_code: u16) {
+        self.disconnecting = true;
+        self.stage = PeerStage::Loading;
+        self.early_app_messages.clear();
+        self.early_app_bytes = 0;
+        if let Some(session) = self.session {
+            self.driver
+                .disconnect(session, DisconnectReason::TransportFault(fault_code));
+        }
+    }
+
+    fn record_despawn_tombstone(&mut self, entity: EntityKey, spawn_gen: u64) {
+        if let Some(cur) = self.max_despawn_gen.get_mut(&entity) {
+            if spawn_gen <= *cur {
+                return;
+            }
+            *cur = spawn_gen;
+        } else {
+            self.max_despawn_gen.insert(entity, spawn_gen);
+        }
+        self.despawn_order.push_back((entity, spawn_gen));
+        while self.max_despawn_gen.len() > MAX_DESPAWN_TOMBSTONES {
+            let Some((old_entity, old_gen)) = self.despawn_order.pop_front() else {
+                break;
+            };
+            if self.max_despawn_gen.get(&old_entity).copied() == Some(old_gen) {
+                self.max_despawn_gen.remove(&old_entity);
+            }
+        }
+        if self.despawn_order.len() > MAX_DESPAWN_TOMBSTONES * 2 {
+            self.despawn_order
+                .retain(|&(e, g)| self.max_despawn_gen.get(&e).copied() == Some(g));
+        }
+    }
+
+    fn can_record_pending_scope_ack(&self, entity: EntityKey) -> bool {
+        self.pending_scope_acks.contains_key(&entity)
+            || self.pending_scope_acks.len() < MAX_PENDING_SCOPE_ACKS
+    }
+
+    fn record_pending_scope_ack(
+        &mut self,
+        entity: EntityKey,
+        is_spawn: bool,
+        spawn_gen: u64,
+    ) -> bool {
+        if !self.pending_scope_acks.contains_key(&entity) {
+            if self.pending_scope_acks.len() >= MAX_PENDING_SCOPE_ACKS {
+                return false;
+            }
+            self.pending_scope_acks
+                .insert(entity, (is_spawn, spawn_gen));
+            return true;
+        }
+        let replace = match self.pending_scope_acks.get(&entity).copied() {
+            Some((prev_is_spawn, prev_gen)) => {
+                spawn_gen > prev_gen || (spawn_gen == prev_gen && prev_is_spawn && !is_spawn)
+            }
+            None => true,
+        };
+        if replace {
+            self.pending_scope_acks
+                .insert(entity, (is_spawn, spawn_gen));
+        }
+        true
+    }
+
+    /// Flushes queued `ScopeAck` batches, returning `true` only if retryable `WouldBlock` backlog
+    /// remains.
+    fn flush_pending_scope_acks(&mut self) -> bool {
+        let Some(session) = self.session else {
+            return false;
+        };
+        if self.pending_scope_acks.is_empty() {
+            return false;
+        }
+        let reliable_limit = self
+            .limits
+            .map_or(PayloadLimits::default().max_reliable_message, |l| {
+                l.max_reliable_message
+            });
+        let max_per_msg = reliable_limit.saturating_sub(SCOPE_BATCH_HEADER_BYTES)
+            / SCOPE_DESPAWN_OR_ACK_RECORD_BYTES;
+        let chunk_cap = max_per_msg.min(MAX_SCOPE_RECORDS_PER_MSG);
+        if chunk_cap == 0 {
+            return false;
+        }
+
+        let mut chunk = core::mem::take(&mut self.scope_ack_chunk_scratch);
+        let mut retryable = false;
+        while !self.pending_scope_acks.is_empty() {
+            chunk.clear();
+            for (&entity, &(is_spawn, spawn_gen)) in &self.pending_scope_acks {
+                if chunk.len() >= chunk_cap {
+                    break;
+                }
+                chunk.push((is_spawn, entity, spawn_gen));
+            }
+            let Ok(payload) = encode_scope_ack_batch(&chunk) else {
+                break;
+            };
+            match self
+                .driver
+                .try_send(session, OutboundMessage::reliable_ordered(payload))
+            {
+                Ok(()) => {
+                    for &(_, entity, _) in &chunk {
+                        self.pending_scope_acks.remove(&entity);
+                    }
+                }
+                Err(rej) if rej.error == SendError::WouldBlock => {
+                    retryable = true;
+                    break;
+                }
+                Err(_) => break,
+            }
+        }
+        self.scope_ack_chunk_scratch = chunk;
+        retryable
+    }
+
+    /// Flushes due `BaselineMissing` recovery hints, returning `true` if retryable `WouldBlock`
+    /// backpressure deferred remaining due hints.
+    fn flush_pending_baseline_missing(
+        &mut self,
+        now: Timestamp,
+        out_events: &mut Vec<ClientRoomEvent>,
+    ) -> bool {
+        let Some(session) = self.session else {
+            return false;
+        };
+        if self.pending_baseline_missing.is_empty() {
+            return false;
+        }
+        let mut sent_updates = core::mem::take(&mut self.resync_sent_scratch);
+        sent_updates.clear();
+        let mut retryable = false;
+        let mut pause_for_mtu = false;
+        for (&(entity, component), state) in &self.pending_baseline_missing {
+            if state.paused_for_mtu || state.next_send_at.is_some_and(|due| now < due) {
+                continue;
+            }
+            let Ok(bm_msg) =
+                encode_tagged_fast_ack(FastAckMessage::BaselineMissing { entity, component })
+            else {
+                continue;
+            };
+            match self.driver.try_send(session, bm_msg) {
+                Ok(()) => {
+                    sent_updates.push(((entity, component), state.retry_delay_us));
+                    out_events.push(ClientRoomEvent::BaselineMissingSent { entity, component });
+                }
+                Err(rej) if rej.error == SendError::WouldBlock => {
+                    retryable = true;
+                    break;
+                }
+                Err(rej)
+                    if matches!(
+                        rej.error,
+                        SendError::UnsupportedLane | SendError::TooLarge { .. }
+                    ) =>
+                {
+                    pause_for_mtu = true;
+                    break;
+                }
+                Err(_) => break,
+            }
+        }
+        for (key, delay_us) in sent_updates.drain(..) {
+            if let Some(ring) = self.baselines.get_mut(&key) {
+                ring.on_resync_sent();
+            }
+            if let Some(state) = self.pending_baseline_missing.get_mut(&key) {
+                state.next_send_at = Some(now.saturating_add_micros(delay_us));
+                state.retry_delay_us = delay_us
+                    .saturating_mul(2)
+                    .clamp(MIN_BASELINE_RESYNC_RETRY_US, MAX_BASELINE_RESYNC_RETRY_US);
+            }
+        }
+        if pause_for_mtu {
+            for state in self.pending_baseline_missing.values_mut() {
+                state.paused_for_mtu = true;
+                state.next_send_at = None;
+            }
+        }
+        self.resync_sent_scratch = sent_updates;
+        retryable
+    }
+}
+
+struct ClientBatchSink<'a> {
+    schemas: &'a SchemaTable,
+    spawned: &'a BTreeMap<EntityKey, u64>,
+    baselines: &'a mut BTreeMap<(EntityKey, ComponentId), ClientBaselineRing>,
+    pending_baseline_missing: &'a mut BTreeMap<(EntityKey, ComponentId), BaselineRecoveryState>,
+    missing: &'a mut Vec<(EntityKey, ComponentId)>,
+    out_events: &'a mut Vec<ClientRoomEvent>,
+}
+
+impl StateBatchSink for ClientBatchSink<'_> {
+    fn load_baseline(
+        &mut self,
+        entity: EntityKey,
+        component: ComponentId,
+        base_rev: u64,
+        out_words: &mut Vec<u32>,
+    ) -> bool {
+        if let Some(ring) = self.baselines.get(&(entity, component))
+            && let Some(words) = ring.lookup_rev(base_rev)
+        {
+            out_words.clear();
+            out_words.extend_from_slice(words);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn on_record(
+        &mut self,
+        batch_id: u32,
+        entity: EntityKey,
+        spawn_gen: u64,
+        component: ComponentId,
+        record_rev: u64,
+        view: ViewMask,
+        tick: CompletedTick,
+        action: DecodedRecordAction,
+        decoded_words: &[u32],
+    ) -> RecordApplyOutcome {
+        let Some(&cur_spawn_gen) = self.spawned.get(&entity) else {
+            return RecordApplyOutcome::Rejected;
+        };
+        if spawn_gen == 0 || cur_spawn_gen != spawn_gen {
+            return RecordApplyOutcome::Rejected;
+        }
+
+        match action {
+            DecodedRecordAction::Applied(encoding) => {
+                let Some(schema) = self.schemas.get(component) else {
+                    return RecordApplyOutcome::Rejected;
+                };
+                let ring = self
+                    .baselines
+                    .entry((entity, component))
+                    .or_insert_with(|| ClientBaselineRing::new(decoded_words.len()));
+                match ring.insert(
+                    schema,
+                    batch_id,
+                    record_rev,
+                    view,
+                    matches!(encoding, StateEncoding::Full),
+                    decoded_words,
+                ) {
+                    BaselineInsertOutcome::Applied { emit_updated } => {
+                        self.pending_baseline_missing.remove(&(entity, component));
+                        if emit_updated {
+                            self.out_events.push(ClientRoomEvent::ComponentUpdated {
+                                entity,
+                                component,
+                                rev: record_rev,
+                                view,
+                                tick,
+                                encoding,
+                            });
+                        }
+                        RecordApplyOutcome::Applied
+                    }
+                    BaselineInsertOutcome::AlreadyMaterialized => {
+                        if ring.latest_words().is_some() {
+                            self.pending_baseline_missing.remove(&(entity, component));
+                        }
+                        RecordApplyOutcome::AlreadyMaterialized
+                    }
+                    BaselineInsertOutcome::NeedsBaselineResync => {
+                        self.missing.push((entity, component));
+                        RecordApplyOutcome::Rejected
+                    }
+                    BaselineInsertOutcome::Rejected => RecordApplyOutcome::Rejected,
+                }
+            }
+            DecodedRecordAction::MissingBaseline => {
+                self.missing.push((entity, component));
+                RecordApplyOutcome::Rejected
+            }
+        }
+    }
+}

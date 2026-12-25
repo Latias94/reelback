@@ -120,6 +120,37 @@ fn webrtc_ice_lite_dtls_sctp_three_lanes_and_limits() {
         "client should complete ICE/DTLS/SCTP/Auth"
     );
     assert_eq!(server.peer_id(server_sid), Some(PeerId(10)));
+    assert!(server_events.iter().any(|e| matches!(
+        e,
+        TransportEvent::Connected {
+            peer_id: Some(PeerId(10)),
+            ..
+        }
+    )));
+    assert!(
+        client_events
+            .iter()
+            .any(|e| matches!(e, TransportEvent::Connected { peer_id: None, .. }))
+    );
+    let before = client.telemetry(client_sid).unwrap().application_drops;
+    for deadline in [Timestamp::ZERO, now.saturating_add_micros(10)] {
+        client
+            .try_send(
+                client_sid,
+                OutboundMessage::fast_input(vec![9], Some(deadline)),
+            )
+            .unwrap();
+    }
+    assert_eq!(
+        client.telemetry(client_sid).unwrap().application_drops,
+        before + 1
+    );
+    now = now.saturating_add_micros(20);
+    client.flush(now);
+    assert_eq!(
+        client.telemetry(client_sid).unwrap().application_drops,
+        before + 2
+    );
 
     let caps = client.capabilities(client_sid).expect("client caps");
     assert_eq!(caps.unreliable, UnreliableCapability::PartialReliability);
@@ -159,7 +190,10 @@ fn webrtc_ice_lite_dtls_sctp_three_lanes_and_limits() {
     client
         .try_send(
             client_sid,
-            OutboundMessage::fast_input(b"fast-input-42".to_vec(), None),
+            OutboundMessage::fast_input(
+                b"fast-input-42".to_vec(),
+                Some(now.saturating_add_micros(100_000)),
+            ),
         )
         .expect("send fast");
     let bulk_blob: Vec<u8> = (0..12_000usize).map(|i| (i % 251) as u8).collect();
@@ -465,5 +499,48 @@ fn webrtc_sdp_max_message_size_deducts_ordered_overhead_and_config_gates_handsha
                 if m.lane == Lane::ReliableOrdered && m.payload == max_ord_payload
         )),
         "65535B ReliableOrdered payload must arrive intact over RFC 8841 64KiB SCTP default"
+    );
+}
+
+#[test]
+fn reject_reason_limits_are_symmetric_and_utf8_safe() {
+    for input in [
+        String::new(),
+        "a".into(),
+        "x".repeat(256),
+        "x".repeat(257),
+        "x".repeat(255) + "é",
+        "x".repeat(254) + "é",
+    ] {
+        use reelback_webrtc::protocol::*;
+        let frame = encode_handshake_reject(403, &input);
+        let decoded = decode_ordered_frame(&frame, 512).unwrap();
+        let expected = &input[..input.floor_char_boundary(256)];
+        assert!(
+            matches!(decoded,OrderedFrame::HandshakeResp(HandshakeResponse::Rejected{reason,reason_code:403}) if reason==expected)
+        );
+    }
+    use reelback_webrtc::protocol::*;
+    let mut oversized = encode_handshake_reject(403, &"x".repeat(256));
+    oversized.push(1);
+    assert!(decode_ordered_frame(&oversized, 512).is_err());
+}
+
+#[test]
+fn udp_pump_sets_nonblocking_before_reading_an_empty_socket() {
+    let socket = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    socket
+        .set_read_timeout(Some(std::time::Duration::from_secs(1)))
+        .unwrap();
+    let mut server = WebRtcServerDriver::new(
+        WebRtcConfig::default(),
+        socket.local_addr().unwrap(),
+        PrefixTokenAuth { next_peer: 1 },
+    )
+    .unwrap();
+    server.pump_udp_socket(&socket, Timestamp::ZERO).unwrap();
+    assert_eq!(
+        socket.recv_from(&mut [0; 1]).unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
     );
 }

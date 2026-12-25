@@ -4,6 +4,9 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
+documentation.workspace = true
+readme = "README.md"
 description = "Zero-physics Mode C SharedRelayAuthority room server driving any Reelback TransportDriver (ADR-0004)."
 
 [dependencies]

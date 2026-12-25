@@ -43,7 +43,7 @@
 //! preset.validate().unwrap();
 //!
 //! let mut schemas = SchemaTable::new();
-//! let comp_id = schemas.register_replicated::<Actor>().unwrap();
+//! let actor = schemas.register_replicated::<Actor>().unwrap();
 //!
 //! let mem = InMemoryServerDriver::new(InMemoryConfig::default(), SequentialAuthHook::default());
 //! let connector = mem.connector();
@@ -67,7 +67,7 @@
 //! let state = Actor { hp: 920, ammo: 24 };
 //! for tick in 1..=4u64 {
 //!     let now = Timestamp::from_millis(tick * 16 + 16);
-//!     server.upsert_replicated(hero, comp_id, CompletedTick(tick), &state, false).unwrap();
+//!     server.upsert_replicated(hero, actor, CompletedTick(tick), &state, false).unwrap();
 //!     server.poll(now, PollBudget::default(), &mut se);
 //!     server.broadcast_tick(
 //!         CompletedTick(tick),
@@ -76,7 +76,7 @@
 //!             vis.push((hero, ViewMask::PUBLIC.union(ViewMask::OWNER)));
 //!             cands.push(PriorityCandidate {
 //!                 entity: hero,
-//!                 component: comp_id,
+//!                 component: actor.id(),
 //!                 view: ViewMask::PUBLIC.union(ViewMask::OWNER),
 //!                 base_relevance: 2000,
 //!                 spawn_gen: 0,
@@ -88,7 +88,7 @@
 //!     host.poll(now, PollBudget::default(), &mut ce);
 //! }
 //!
-//! assert_eq!(host.decode_latest_replicated::<Actor>(hero, comp_id).unwrap(), Some(state));
+//! assert_eq!(host.decode_latest_replicated::<Actor>(hero, actor).unwrap(), Some(state));
 //! let (sid, _) = server.in_game_peers().next().unwrap();
 //! server.send_app_message(sid, Lane::ReliableOrdered, b"ready").unwrap();
 //! ce.clear();

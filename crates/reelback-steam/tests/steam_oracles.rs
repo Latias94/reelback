@@ -104,6 +104,7 @@ fn gns_steam_ticket_auth_three_lane_isolation_telemetry_and_mux_interop() {
                 session,
                 capabilities,
                 limits,
+                ..
             } => Some((*session, *capabilities, *limits)),
             _ => None,
         })
@@ -213,12 +214,23 @@ fn gns_steam_ticket_auth_three_lane_isolation_telemetry_and_mux_interop() {
         .try_send(cli_sid, OutboundMessage::reliable_bulk(vec![0x7C; 16_384]))
         .unwrap();
     srv_evs.clear();
-    let _ = mux.poll(
+    let blocked = mux.poll(
         now,
         &mut srv_evs,
         PollBudget {
             max_events: 8,
             max_bytes: 1024,
+        },
+    );
+    assert!(blocked.has_pending_work);
+    assert_eq!(blocked.blocked_event_min_bytes, Some(16_384));
+    assert!(srv_evs.is_empty());
+    mux.poll(
+        now,
+        &mut srv_evs,
+        PollBudget {
+            max_events: 8,
+            max_bytes: 16_384,
         },
     );
     assert!(
@@ -227,7 +239,7 @@ fn gns_steam_ticket_auth_three_lane_isolation_telemetry_and_mux_interop() {
             TransportEvent::Message(m)
                 if m.lane == Lane::ReliableBulk && m.payload.len() == 16_384
         )),
-        "single large reliable message exceeding max_bytes must still make forward progress"
+        "the deferred message must drain once the advertised budget is available"
     );
 }
 
@@ -371,4 +383,222 @@ fn gns_cross_lane_early_bulk_before_handshake_ok_and_asymmetric_mtu_inbound_ok()
         )),
         "asymmetric local outbound MTU shrink must not reject valid 900B inbound datagram"
     );
+}
+
+#[test]
+fn reject_reason_limits_are_symmetric_and_utf8_safe() {
+    for input in [
+        String::new(),
+        "a".into(),
+        "x".repeat(256),
+        "x".repeat(257),
+        "x".repeat(255) + "é",
+        "x".repeat(254) + "é",
+    ] {
+        use reelback_steam::protocol::*;
+        let frame = encode_handshake_reject(403, &input);
+        let decoded = decode_handshake_response(&frame).unwrap();
+        let expected = &input[..input.floor_char_boundary(256)];
+        assert!(
+            matches!(decoded,HandshakeResponse::Rejected{reason,reason_code:403} if reason==expected)
+        );
+    }
+    use reelback_steam::protocol::*;
+    let mut oversized = encode_handshake_reject(403, &"x".repeat(256));
+    oversized.push(1);
+    assert!(decode_handshake_response(&oversized).is_err());
+}
+
+#[test]
+fn bounded_handshake_budget_siblings_mtu_deadlines_and_drop() {
+    let net = MockGnsNetwork::new();
+    let backend = net.create_backend();
+    let cfg = GnsConfig {
+        max_pending_events: 4,
+        ..Default::default()
+    };
+    let mut srv = GnsTransportDriver::new_server(
+        backend.clone(),
+        cfg,
+        SteamTicketAuth {
+            expected: vec![7],
+            next_peer: 42,
+        },
+    )
+    .unwrap();
+    let zero = PollBudget {
+        max_bytes: 0,
+        max_events: 8,
+    };
+    let now = Timestamp::from_millis(5);
+    let mut clients = Vec::new();
+    let mut events = Vec::new();
+    for id in [42, 43] {
+        let cb = net.create_backend();
+        let mut cli = GnsTransportDriver::new_client(cb.clone(), cfg, vec![7]).unwrap();
+        let (handle, _) = net.connect(&backend, &cb, GnsQuickStatus::default());
+        cli.poll(now, &mut events, zero);
+        let blocked = srv.poll(now, &mut events, zero);
+        assert!(events.is_empty());
+        assert_eq!(blocked.blocked_event_min_bytes, Some(1));
+        srv.poll(
+            now,
+            &mut events,
+            PollBudget {
+                max_bytes: 1,
+                ..zero
+            },
+        );
+        assert!(
+            matches!(events.as_slice(),[TransportEvent::Connecting{..},TransportEvent::Connected{peer_id:Some(PeerId(n)),..}] if *n==id)
+        );
+        let TransportEvent::Connected {
+            session: server, ..
+        } = events[1]
+        else {
+            panic!()
+        };
+        events.clear();
+        cli.poll(now, &mut events, zero);
+        let [
+            TransportEvent::Connected {
+                session,
+                peer_id: None,
+                ..
+            },
+        ] = events.as_slice()
+        else {
+            panic!()
+        };
+        clients.push((cli, *session, server, handle));
+        events.clear();
+    }
+    for ((cli, sid, _, _), len) in clients.iter_mut().zip([9, 2]) {
+        cli.try_send(
+            *sid,
+            OutboundMessage::fast_input(vec![0], Some(Timestamp::ZERO)),
+        )
+        .unwrap();
+        assert_eq!(cli.telemetry(*sid).unwrap().application_drops, 1);
+        cli.try_send(*sid, OutboundMessage::reliable_ordered(vec![1; len]))
+            .unwrap();
+    }
+    let out = srv.poll(
+        now,
+        &mut events,
+        PollBudget {
+            max_bytes: 2,
+            ..zero
+        },
+    );
+    assert_eq!(out.blocked_event_min_bytes, Some(9));
+    assert!(out.has_pending_work);
+    assert!(matches!(events.as_slice(),[TransportEvent::Message(m)] if m.session==clients[1].2));
+    events.clear();
+    srv.poll(now, &mut events, PollBudget::default());
+    assert!(matches!(events.as_slice(),[TransportEvent::Message(m)] if m.payload.len()==9));
+    events.clear();
+    let (_, _, sid, handle) = &clients[0];
+    for size in [700, 1, 500, 2] {
+        backend.set_status(
+            *handle,
+            GnsQuickStatus {
+                max_unreliable_payload: Some(size),
+                ..Default::default()
+            },
+        );
+        srv.poll(
+            now,
+            &mut events,
+            PollBudget {
+                max_events: 0,
+                ..zero
+            },
+        );
+    }
+    srv.poll(now, &mut events, zero);
+    assert!(
+        matches!(events.as_slice(),[TransportEvent::PayloadLimitsChanged{limits,..}] if limits.max_unreliable_payload==0)
+    );
+    assert_eq!(
+        srv.capabilities(*sid).unwrap().unreliable,
+        UnreliableCapability::Unsupported
+    );
+    events.clear();
+    srv.disconnect(*sid, DisconnectReason::LocalClose(7));
+    srv.poll(now, &mut events, zero);
+    assert!(matches!(
+        events.as_slice(),
+        [TransportEvent::Disconnected { .. }]
+    ));
+    assert_eq!(backend.active_link_count(), 1);
+    drop(srv);
+    assert_eq!(backend.active_link_count(), 0);
+}
+
+#[test]
+fn early_replay_is_batched_without_losing_frames() {
+    use reelback_steam::{GnsInboundFrame, GnsSendFlags, GnsSocketBackend};
+    let net = MockGnsNetwork::new();
+    let server = net.create_backend();
+    let mut client = net.create_backend();
+    let cfg = GnsConfig {
+        max_pending_events: 4,
+        ..Default::default()
+    };
+    let mut srv = GnsTransportDriver::new_server(
+        server.clone(),
+        cfg,
+        SteamTicketAuth {
+            expected: vec![],
+            next_peer: 1,
+        },
+    )
+    .unwrap();
+    let mut cli = GnsTransportDriver::new_client(client.clone(), cfg, vec![]).unwrap();
+    let (handle, _) = net.connect(&server, &client, GnsQuickStatus::default());
+    let now = Timestamp::ZERO;
+    let mut events = vec![];
+    cli.poll(now, &mut events, PollBudget::default());
+    srv.poll(now, &mut events, PollBudget::default());
+    let TransportEvent::Connected { session, .. } = events[1] else {
+        panic!()
+    };
+    events.clear();
+    let mut frames = vec![];
+    client.poll_events(&mut frames, 1);
+    let GnsInboundFrame::Message { payload, .. } = &frames[0] else {
+        panic!()
+    };
+    for i in 0..10 {
+        srv.try_send(session, OutboundMessage::reliable_bulk(vec![i]))
+            .unwrap();
+    }
+    srv.backend_mut()
+        .send_message(handle, 0, GnsSendFlags::RELIABLE_NO_NAGLE, payload)
+        .unwrap();
+    for _ in 0..12 {
+        let before = events.len();
+        let out = cli.poll(now, &mut events, PollBudget::default());
+        assert!(events.len() - before <= cfg.max_pending_events);
+        if !out.has_pending_work {
+            break;
+        }
+    }
+    assert!(matches!(
+        events.first(),
+        Some(TransportEvent::Connected { .. })
+    ));
+    assert_eq!(
+        events
+            .iter()
+            .filter_map(|ev| match ev {
+                TransportEvent::Message(m) => Some(m.payload[0]),
+                _ => None,
+            })
+            .collect::<Vec<_>>(),
+        (0..10).collect::<Vec<_>>()
+    );
+    srv.close_all();
+    assert_eq!(server.active_link_count(), 0);
 }

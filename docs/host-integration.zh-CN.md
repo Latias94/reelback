@@ -30,7 +30,7 @@
      - 异常或作弊连接立刻调用 room.disconnect_peer(session, reason) 闭环冻结并断连
   2. 推进权威玩法与物理世界模拟（第 T 帧）
   3. 导出本帧脏组件写入共享 ShadowTable：
-     - 类型安全（推荐）：room.upsert_replicated(entity, comp_id, CompletedTick(T), &comp, is_sleeping)?
+     - 类型安全（推荐）：room.upsert_replicated(entity, actor, CompletedTick(T), &comp, is_sleeping)?
      - 底层字数组：      room.upsert_component(entity, comp_id, CompletedTick(T), &words, is_sleeping)?
      - 销毁实体调用：    room.despawn_entity(entity)
   4. 按需发送游戏 RPC（Lane::ReliableOrdered）或热加入检查点（Lane::ReliableBulk）：
@@ -46,7 +46,7 @@
      - 处理 AppMessageReceived（可靠 RPC / Lane::ReliableBulk 热加入检查点）
      - 处理 EntitySpawned / EntityDespawned（严格保证 Spawn 先于 ComponentUpdated）
      - 收到 ComponentUpdated { entity, component, rev, view, tick, .. }：
-       - 局部视野解包（推荐）：client.apply_replicated_at_rev(entity, component, rev, view, &mut comp)?
+       - 局部视野解包（推荐）：client.apply_replicated_at_rev(entity, actor, rev, view, &mut comp)?
        - 底层精确版本读取：    client.component_words_at_rev(entity, component, rev)
        - 本地预测实体 -> 交给三区纠偏器 / RollbackSession
        - 远端实体     -> 推入 InterpTransformSample 至 client.interpolation_mut()
@@ -58,7 +58,7 @@
      - 对预测实体执行 PresentationSmoother::step_visual(render_dt, vel) 衰减视觉纠偏残差
 ```
 
-- **严守 `Loading -> InGame` 就绪栅栏**：切勿绕过 `signal_in_game()`。在客户端完成资源加载并通过 BLAKE3 Schema 指纹校验前，`ServerRoom` 不会推送任何 Spawn、快照或应用消息；指纹不匹配会立即冻结 peer 并以 `DisconnectReason::AuthRejected(SCHEMA_MISMATCH_DISCONNECT_CODE)` 断开。
+- **严守 `Loading -> Entering -> InGame` 就绪栅栏**：切勿绕过 `signal_in_game()`。在客户端完成资源加载并通过 BLAKE3 Schema 指纹校验前，`ServerRoom` 不会推送任何 Spawn、快照或应用消息；指纹不匹配会立即冻结 peer 并以 `DisconnectReason::AuthRejected(SCHEMA_MISMATCH_DISCONNECT_CODE)` 断开。
 - **突发多包到达时按精确 `rev` 取字**：弱网突发时单次 `client.poll()` 可能连续交付多个批次，写入 `SnapshotInterpolationBuffer` 时务必使用 `apply_replicated_at_rev` 或 `component_words_at_rev(entity, comp, rev)`（而非 `latest_component_words`），确保每个历史样本都与对应权威 `tick` 精确对齐。
 
 ## 3. `#[derive(Replicate)]`、Listen-Server 同构 `TransportMux` 与应用 RPC
@@ -100,7 +100,7 @@ fn main() {
     preset.validate().unwrap();
 
     let mut schemas = SchemaTable::new();
-    let comp_id = schemas.register_replicated::<ActorState>().unwrap();
+    let actor = schemas.register_replicated::<ActorState>().unwrap();
 
     // 1. 挂载 InMemoryServerDriver 服务本地房主（可同场并行挂载 QUIC / WebRTC / WS / Steam）
     let mem_srv = InMemoryServerDriver::new(InMemoryConfig::default(), SequentialAuthHook::default());
@@ -117,12 +117,15 @@ fn main() {
 
     let (mut s_evs, mut c_evs, mut profiler) = (Vec::new(), Vec::new(), NetDbgBitProfiler::new());
 
-    // 2. 建立连接并跨过 BLAKE3 指纹校验的 Loading -> InGame 栅栏
+    // 2. 建立连接并跨过 BLAKE3 指纹校验的 Loading -> Entering -> InGame 栅栏
     let t0 = Timestamp::from_millis(16);
     server.poll(t0, PollBudget::default(), &mut s_evs);
     host_client.poll(t0, PollBudget::default(), &mut c_evs);
     host_client.signal_in_game().unwrap();
+    assert_eq!(host_client.stage(), reelback::core::PeerStage::Entering);
     server.poll(t0, PollBudget::default(), &mut s_evs);
+    host_client.poll(t0, PollBudget::default(), &mut c_evs);
+    assert!(c_evs.iter().any(|ev| matches!(ev, ClientRoomEvent::InGameConfirmed)));
 
     // 3. 向已就绪玩家发送可靠游戏 RPC 或 Lane::ReliableBulk 热加入检查点
     for (sid, _peer) in server.in_game_peers().collect::<Vec<_>>() {
@@ -143,7 +146,7 @@ fn main() {
             hp: 100,
             ammo: 30,
         };
-        server.upsert_replicated(hero, comp_id, CompletedTick(tick), &state, false).unwrap();
+        server.upsert_replicated(hero, actor, CompletedTick(tick), &state, false).unwrap();
         server.poll(now, PollBudget::default(), &mut s_evs);
         server
             .broadcast_tick(
@@ -153,7 +156,7 @@ fn main() {
                     vis.push((hero, ViewMask::PUBLIC));
                     cands.push(PriorityCandidate {
                         entity: hero,
-                        component: comp_id,
+                        component: actor.id(),
                         view: ViewMask::PUBLIC,
                         base_relevance: 2000,
                         spawn_gen: 0,
@@ -165,9 +168,9 @@ fn main() {
         c_evs.clear();
         host_client.poll(now, PollBudget::default(), &mut c_evs);
         for ev in &c_evs {
-            if let ClientRoomEvent::ComponentUpdated { entity, component, rev, view, .. } = ev {
+            if let ClientRoomEvent::ComponentUpdated { entity, component, rev, view, .. } = ev && *component == actor.id() {
                 host_client
-                    .apply_replicated_at_rev(*entity, *component, *rev, *view, &mut observed)
+                    .apply_replicated_at_rev(*entity, actor, *rev, *view, &mut observed)
                     .unwrap();
             }
         }
@@ -190,7 +193,7 @@ Reelback 不锁死任何 ECS 或物理引擎，宿主按自身能力实现对应
 
 - **事务性救援不变量**：`RollbackSession::execute_reconcile` 与 `execute_advance` 在改动宿主世界前都会捕获一份环外救援快照 `pre_plan_rescue`。务必在 `RollbackBackend::capture` / `restore` 中复用预分配快照槽位（`recycle_slot`），确保热态 CoW 物理捕获与恢复 0 堆分配。
 - **休眠堆叠零唤醒（Mode B）**：在修改刚体前先用 `classify_reconcile_zone` 分类误差；落在 `ReconcileThresholds` 死区内的对象返回 `ReconcileZone::SkipNoOp`，绝不写入刚体或唤醒休眠岛。
-- **稀疏摘要配置（`digest_interval`）**：对 60 Hz 竞技场而言，设置 `digest_interval = 8` 可比逐帧 BLAKE3 快约 41%，并可通过交换远端前缀调用 `SettledPrefixLog::locate_first_divergence` 定位首个分歧**采样点**；需要精确到单帧时改为 `digest_interval = 1` 或对该 8 帧区间重放即可。
+- **稀疏摘要配置（`digest_interval`）**：对 60 Hz 竞技场而言，设置 `digest_interval = 8` 可降低哈希频率，并可通过交换远端前缀调用 `SettledPrefixLog::locate_first_divergence` 定位首个分歧**采样点**；需要精确到单帧时改为 `digest_interval = 1` 或对该 8 帧区间重放即可。
 
 ## 5. 大世界精度、远端插值与防瞬移拉扯
 
