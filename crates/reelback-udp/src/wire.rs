@@ -113,6 +113,17 @@ pub enum UdpPeerAddr {
 }
 
 impl UdpPeerAddr {
+    /// Returns whether two peer addresses belong to the same host IP (ignoring UDP source port).
+    #[must_use]
+    pub fn same_host(&self, other: &Self) -> bool {
+        match (*self, *other) {
+            (Self::V4(a, _), Self::V4(b, _)) => a == b,
+            (Self::V6(a, _, sa), Self::V6(b, _, sb)) => a == b && sa == sb,
+            (Self::Virtual(a), Self::Virtual(b)) => a == b,
+            _ => false,
+        }
+    }
+
     /// Feeds a canonical, domain-separated representation of this address into `hasher`.
     pub fn hash_into(&self, hasher: &mut blake3::Hasher) {
         match *self {

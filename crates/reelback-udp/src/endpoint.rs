@@ -35,6 +35,9 @@ const MAX_CONNECT_RETRIES_BEFORE_HELLO: u8 = 2;
 /// Maximum simultaneous half-open or cached-rejected pending handshakes per remote address so
 /// one misbehaving client cannot evict legitimate peers from the global pending table.
 const MAX_PENDING_PER_ADDR: usize = 2;
+/// Maximum simultaneous pending handshakes across all ephemeral ports of a single host IP so
+/// a rogue host possessing a shared room PSK cannot exhaust the global pending table.
+const MAX_PENDING_PER_IP: usize = 16;
 
 /// Configuration governing [`UdpServerCore`], [`UdpClientCore`], and socket drivers.
 #[derive(Debug, Clone)]
@@ -179,6 +182,8 @@ struct UdpSessionState {
     replay: ReplayWindow,
     limits: PayloadLimits,
     caps: TransportCapabilities,
+    /// Effective maximum plaintext payload per encrypted TX datagram (clamped to server limits).
+    max_tx_plaintext: usize,
     fast_tx: VecDeque<OutboundMessage>,
     fast_tx_bytes: usize,
     bulk: ReliableLaneState,
@@ -210,15 +215,27 @@ impl UdpSessionState {
         tx_dir: Direction,
         rx_dir: Direction,
         config: &UdpConfig,
-        limits: PayloadLimits,
+        mut limits: PayloadLimits,
         now: Timestamp,
     ) -> Self {
-        let mut reliable_cfg = config.reliable;
-        let max_chunk_fit = config
+        let max_tx_plaintext = config
             .max_plaintext_bytes()
+            .min(
+                limits
+                    .max_unreliable_payload
+                    .saturating_add(INNER_FAST_HEADER_BYTES),
+            )
+            .max(crate::wire::INNER_RELIABLE_CHUNK_HEADER_BYTES + 64);
+        let mut reliable_cfg = config.reliable;
+        let max_chunk_fit = max_tx_plaintext
             .saturating_sub(crate::wire::INNER_RELIABLE_CHUNK_HEADER_BYTES)
             .max(64);
         reliable_cfg.max_chunk_payload = reliable_cfg.max_chunk_payload.min(max_chunk_fit);
+        limits.preferred_bulk_chunk = limits
+            .preferred_bulk_chunk
+            .min(reliable_cfg.max_chunk_payload);
+        let mut caps = config.capabilities();
+        caps.max_reliable_message = limits.max_reliable_message;
         let bulk = ReliableLaneState::new(
             Lane::ReliableBulk,
             false,
@@ -244,7 +261,8 @@ impl UdpSessionState {
             tx_seq: 1,
             replay: ReplayWindow::new(),
             limits,
-            caps: config.capabilities(),
+            caps,
+            max_tx_plaintext,
             fast_tx: VecDeque::new(),
             fast_tx_bytes: 0,
             bulk,
@@ -272,6 +290,17 @@ impl UdpSessionState {
             .min(server_unrel as usize);
         self.limits.max_reliable_message =
             self.limits.max_reliable_message.min(server_rel as usize);
+        self.max_tx_plaintext = self
+            .max_tx_plaintext
+            .min((server_unrel as usize).saturating_add(INNER_FAST_HEADER_BYTES))
+            .max(crate::wire::INNER_RELIABLE_CHUNK_HEADER_BYTES + 64);
+        let max_chunk_fit = self
+            .max_tx_plaintext
+            .saturating_sub(crate::wire::INNER_RELIABLE_CHUNK_HEADER_BYTES)
+            .max(64);
+        self.bulk.update_max_chunk_payload(max_chunk_fit);
+        self.ordered.update_max_chunk_payload(max_chunk_fit);
+        self.limits.preferred_bulk_chunk = self.limits.preferred_bulk_chunk.min(max_chunk_fit);
         self.caps.max_reliable_message = self.limits.max_reliable_message;
         self.bulk
             .update_max_reliable_message(self.limits.max_reliable_message);
@@ -582,7 +611,7 @@ impl UdpSessionState {
         config: &UdpConfig,
         out_datagrams: &mut VecDeque<UdpDatagram>,
     ) {
-        let max_pt = config.max_plaintext_bytes();
+        let max_pt = self.max_tx_plaintext;
         let max_packets = config.max_packets_per_flush.max(1);
         let max_frames = usize::from(config.decode_budget.max_messages_per_packet.max(1));
         let mut packets_emitted = 0usize;
@@ -883,36 +912,39 @@ struct PendingAccept {
     created_at: Timestamp,
 }
 
+struct RejectedPending {
+    remote_addr: UdpPeerAddr,
+    data_keys: SessionKeys,
+    reject_packet: Vec<u8>,
+    created_at: Timestamp,
+}
+
 enum PendingEntry {
     AwaitingConfirm(Box<PendingAccept>),
     /// Brief cached rejection so a lost `AuthReject` UDP packet can be resent verbatim on retried
-    /// `HandshakeConfirm` without re-invoking `AuthHook` or reusing a nonce.
-    Rejected {
-        remote_addr: UdpPeerAddr,
-        reject_packet: Vec<u8>,
-        created_at: Timestamp,
-    },
+    /// authenticated `HandshakeConfirm` without re-invoking `AuthHook` or reusing a nonce.
+    Rejected(Box<RejectedPending>),
 }
 
 impl PendingEntry {
     fn remote_addr(&self) -> UdpPeerAddr {
         match self {
             Self::AwaitingConfirm(p) => p.remote_addr,
-            Self::Rejected { remote_addr, .. } => *remote_addr,
+            Self::Rejected(r) => r.remote_addr,
         }
     }
 
     fn created_at(&self) -> Timestamp {
         match self {
             Self::AwaitingConfirm(p) => p.created_at,
-            Self::Rejected { created_at, .. } => *created_at,
+            Self::Rejected(r) => r.created_at,
         }
     }
 
     fn hs_conn_id(&self) -> Option<u64> {
         match self {
             Self::AwaitingConfirm(p) => Some(p.hs_conn_id),
-            Self::Rejected { .. } => None,
+            Self::Rejected(_) => None,
         }
     }
 }
@@ -1090,16 +1122,27 @@ impl<A: AuthHook> UdpServerCore<A> {
             return;
         }
 
-        // Per-address pending cap: evict only this same address's oldest entry so one peer can
-        // never starve or evict innocent peers from the global table.
+        // Per-address and per-host pending caps: evict only this same address's or host IP's
+        // oldest entry so one peer (even across ephemeral ports) cannot starve innocent peers.
+        let max_pending = self.config.max_sessions.max(64);
+        let max_per_ip = MAX_PENDING_PER_IP.min((max_pending / 4).max(MAX_PENDING_PER_ADDR));
         let mut same_addr_count = 0usize;
         let mut oldest_for_addr: Option<(u64, Option<u64>, Timestamp)> = None;
+        let mut same_host_count = 0usize;
+        let mut oldest_for_host: Option<(u64, Option<u64>, Timestamp)> = None;
         for (&cid, entry) in &self.pending_accepts {
-            if entry.remote_addr() == from {
+            let entry_addr = entry.remote_addr();
+            let ts = entry.created_at();
+            if entry_addr == from {
                 same_addr_count += 1;
-                let ts = entry.created_at();
                 if oldest_for_addr.is_none_or(|(_, _, cur)| ts < cur) {
                     oldest_for_addr = Some((cid, entry.hs_conn_id(), ts));
+                }
+            }
+            if entry_addr.same_host(&from) {
+                same_host_count += 1;
+                if oldest_for_host.is_none_or(|(_, _, cur)| ts < cur) {
+                    oldest_for_host = Some((cid, entry.hs_conn_id(), ts));
                 }
             }
         }
@@ -1110,10 +1153,17 @@ impl<A: AuthHook> UdpServerCore<A> {
             if let Some(hs) = old_hs {
                 self.hs_to_pending.remove(&hs);
             }
+            same_host_count = same_host_count.saturating_sub(1);
+        }
+        if same_host_count >= max_per_ip
+            && let Some((old_cid, old_hs, _)) = oldest_for_host
+            && self.pending_accepts.remove(&old_cid).is_some()
+            && let Some(hs) = old_hs
+        {
+            self.hs_to_pending.remove(&hs);
         }
 
         // If the global cap is full of other peers' unexpired handshakes, drop instead of evicting them.
-        let max_pending = self.config.max_sessions.max(64);
         if self.pending_accepts.len() >= max_pending {
             return;
         }
@@ -1216,22 +1266,6 @@ impl<A: AuthHook> UdpServerCore<A> {
             return;
         }
 
-        // If this `data_conn_id` was already rejected recently, resend cached `AuthReject` verbatim.
-        if let Some(PendingEntry::Rejected {
-            remote_addr,
-            reject_packet,
-            ..
-        }) = self.pending_accepts.get(&data_conn_id)
-        {
-            if self.config.allow_address_migration || from == *remote_addr {
-                self.outbound.push_back(UdpDatagram {
-                    peer: from,
-                    payload: reject_packet.clone(),
-                });
-            }
-            return;
-        }
-
         let ct_end = data.len() - AEAD_TAG_BYTES;
         let Some(aad) = data.get(..DATA_HEADER_BYTES) else {
             return;
@@ -1242,6 +1276,34 @@ impl<A: AuthHook> UdpServerCore<A> {
         let Ok(tag) = read_array::<AEAD_TAG_BYTES>(data, ct_end) else {
             return;
         };
+
+        // If this `data_conn_id` was already rejected recently, require valid AEAD proof under
+        // `data_keys` before resending cached `AuthReject` verbatim (prevents reflection).
+        if let Some(PendingEntry::Rejected(rejected)) = self.pending_accepts.get(&data_conn_id) {
+            if !self.config.allow_address_migration && from != rejected.remote_addr {
+                return;
+            }
+            self.rx_scratch.clear();
+            self.rx_scratch.extend_from_slice(ciphertext);
+            let verified = rejected
+                .data_keys
+                .decrypt_in_place_detached(
+                    Direction::ClientToServer,
+                    seq,
+                    aad,
+                    &mut self.rx_scratch,
+                    &tag,
+                )
+                .is_ok();
+            self.rx_scratch.clear();
+            if verified {
+                self.outbound.push_back(UdpDatagram {
+                    peer: from,
+                    payload: rejected.reject_packet.clone(),
+                });
+            }
+            return;
+        }
 
         self.rx_scratch.clear();
         self.rx_scratch.extend_from_slice(ciphertext);
@@ -1298,20 +1360,14 @@ impl<A: AuthHook> UdpServerCore<A> {
 
         // Client proved live possession of `psk` + `server_session_salt` + `client_connect_tag`.
         let peer_id = if self.sessions.len() >= self.config.max_sessions {
-            self.reject_pending(
-                data_conn_id,
-                from,
-                &pending.data_keys,
-                CODE_SERVER_FULL,
-                now,
-            );
+            self.reject_pending(data_conn_id, from, pending.data_keys, CODE_SERVER_FULL, now);
             self.rx_scratch = plaintext;
             return;
         } else {
             match self.auth_hook.authenticate(&pending.auth_payload) {
                 Ok(pid) => pid,
                 Err(code) => {
-                    self.reject_pending(data_conn_id, from, &pending.data_keys, code, now);
+                    self.reject_pending(data_conn_id, from, pending.data_keys, code, now);
                     self.rx_scratch = plaintext;
                     return;
                 }
@@ -1323,13 +1379,7 @@ impl<A: AuthHook> UdpServerCore<A> {
             .id_alloc
             .alloc_unused(|idx| active_sessions.keys().any(|s| s.index == idx))
         else {
-            self.reject_pending(
-                data_conn_id,
-                from,
-                &pending.data_keys,
-                CODE_SERVER_FULL,
-                now,
-            );
+            self.reject_pending(data_conn_id, from, pending.data_keys, CODE_SERVER_FULL, now);
             self.rx_scratch = plaintext;
             return;
         };
@@ -1392,7 +1442,7 @@ impl<A: AuthHook> UdpServerCore<A> {
         &mut self,
         data_conn_id: u64,
         to: UdpPeerAddr,
-        data_keys: &SessionKeys,
+        data_keys: SessionKeys,
         code: u16,
         now: Timestamp,
     ) {
@@ -1403,7 +1453,7 @@ impl<A: AuthHook> UdpServerCore<A> {
             dst.copy_from_slice(&code_bytes);
         }
         if let Some(packet) =
-            encrypt_small_data_packet(data_keys, Direction::ServerToClient, 1, &mut pt)
+            encrypt_small_data_packet(&data_keys, Direction::ServerToClient, 1, &mut pt)
         {
             self.outbound.push_back(UdpDatagram {
                 peer: to,
@@ -1411,11 +1461,12 @@ impl<A: AuthHook> UdpServerCore<A> {
             });
             self.pending_accepts.insert(
                 data_conn_id,
-                PendingEntry::Rejected {
+                PendingEntry::Rejected(Box::new(RejectedPending {
                     remote_addr: to,
+                    data_keys,
                     reject_packet: packet,
                     created_at: now,
-                },
+                })),
             );
         }
     }
@@ -1515,8 +1566,8 @@ impl<A: AuthHook> TransportDriver for UdpServerCore<A> {
         self.cookie_secret
             .maybe_rotate(now.as_micros(), self.config.cookie_rotation_us);
         self.prune_pending_accepts(now);
-        self.flush(now);
         self.check_idle_timeouts(now);
+        self.flush(now);
 
         let mut outcome = drain_session_fenced_events(
             &mut self.events,
@@ -2080,8 +2131,8 @@ impl TransportDriver for UdpClientCore {
         budget: PollBudget,
     ) -> PollOutcome {
         self.last_now = now;
-        self.flush(now);
         self.drive_timers(now);
+        self.flush(now);
 
         let mut outcome = drain_session_fenced_events(
             &mut self.events,

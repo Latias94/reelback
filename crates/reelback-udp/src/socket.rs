@@ -190,14 +190,20 @@ impl UdpClientDriver {
         let client_nonce = os_random_bytes::<NONCE_ENTROPY_BYTES>()?;
         let rx_cap = config.max_datagram_bytes.max(2048);
         let max_rx_per_poll = config.max_rx_datagrams_per_poll.max(1);
-        let core = UdpClientCore::new(
+        let core = UdpClientCore::try_new(
             UdpPeerAddr::from(server_addr),
             psk,
             client_nonce,
             auth_payload,
             config,
             now,
-        );
+        )
+        .map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "auth_payload exceeds MAX_AUTH_PAYLOAD_BYTES",
+            )
+        })?;
         let mut driver = Self {
             socket,
             core,

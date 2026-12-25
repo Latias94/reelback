@@ -1146,3 +1146,272 @@ fn p0_fallback_ratchets_client_nonce_and_lost_auth_reject_recovers_cached() {
         "lost AuthReject must be recovered verbatim via cached Rejected pending entry"
     );
 }
+
+#[test]
+fn audit_p1_asymmetric_mtu_clamps_tx_coalescing_and_chunk_size() {
+    let psk = UdpPsk::new([0xABu8; 32]);
+    let server_addr = UdpPeerAddr::Virtual(1);
+    let client_addr = UdpPeerAddr::Virtual(2);
+
+    let srv_cfg = UdpConfig {
+        max_datagram_bytes: 512,
+        ..UdpConfig::default()
+    };
+    let cli_cfg = UdpConfig {
+        max_datagram_bytes: 1200,
+        ..UdpConfig::default()
+    };
+
+    let mut server = UdpServerCore::new(
+        psk.clone(),
+        [0x11u8; 32],
+        SequentialAuthHook::default(),
+        srv_cfg,
+        Timestamp::ZERO,
+    );
+    let mut client = UdpClientCore::new(
+        server_addr,
+        psk,
+        [0x22u8; 24],
+        b"asym-mtu".to_vec(),
+        cli_cfg,
+        Timestamp::ZERO,
+    );
+    let (mut sev, mut cev) = (Vec::new(), Vec::new());
+    for step in 0u64..8 {
+        pump_virtual(
+            &mut server,
+            &mut client,
+            (server_addr, client_addr),
+            Timestamp::from_millis(step * 10),
+            |_, _, _| false,
+            &mut sev,
+            &mut cev,
+        );
+    }
+    assert!(
+        cev.iter()
+            .any(|e| matches!(e, TransportEvent::Connected { .. }))
+    );
+
+    let csid = client.session_id();
+    let lim = client.payload_limits(csid).unwrap();
+    assert!(lim.max_unreliable_payload <= 512 - 33 - 3);
+    assert!(lim.preferred_bulk_chunk <= 512 - 33 - 20);
+
+    // Queue two 300B fast datagrams in the same tick (must NOT coalesce past 512B wire limit!)
+    // plus a 2048B ordered and 2048B bulk transfer.
+    client
+        .try_send(csid, OutboundMessage::fast_input(vec![0xA1; 300], None))
+        .unwrap();
+    client
+        .try_send(csid, OutboundMessage::fast_input(vec![0xB2; 300], None))
+        .unwrap();
+    let ordered_blob: Vec<u8> = (0..2048).map(|i| (i & 0xFF) as u8).collect();
+    let bulk_blob: Vec<u8> = (0..2048).map(|i| ((i * 3) & 0xFF) as u8).collect();
+    client
+        .try_send(
+            csid,
+            OutboundMessage::reliable_ordered(ordered_blob.clone()),
+        )
+        .unwrap();
+    client
+        .try_send(csid, OutboundMessage::reliable_bulk(bulk_blob.clone()))
+        .unwrap();
+
+    sev.clear();
+    let mut max_c2s_wire = 0usize;
+    for step in 8u64..40 {
+        pump_virtual(
+            &mut server,
+            &mut client,
+            (server_addr, client_addr),
+            Timestamp::from_millis(step * 15),
+            |c2s, _, d| {
+                if c2s {
+                    max_c2s_wire = max_c2s_wire.max(d.payload.len());
+                }
+                false
+            },
+            &mut sev,
+            &mut cev,
+        );
+    }
+    assert!(
+        max_c2s_wire <= 512,
+        "client exceeded server 512B wire MTU: observed {max_c2s_wire}B"
+    );
+    let fast_rx = sev
+        .iter()
+        .filter(|e| matches!(e, TransportEvent::Message(m) if m.lane == Lane::UnreliableFast))
+        .count();
+    assert_eq!(fast_rx, 2, "both 300B fast datagrams must arrive cleanly");
+    assert!(sev.iter().any(
+        |e| matches!(e, TransportEvent::Message(m) if m.lane == Lane::ReliableOrdered && m.payload == ordered_blob)
+    ));
+    assert!(sev.iter().any(
+        |e| matches!(e, TransportEvent::Message(m) if m.lane == Lane::ReliableBulk && m.payload == bulk_blob)
+    ));
+}
+
+#[test]
+fn audit_p1_rejected_pending_requires_aead_and_blocks_reflection() {
+    let psk = UdpPsk::new([0xABu8; 32]);
+    let server_addr = UdpPeerAddr::Virtual(1);
+    let client_addr = UdpPeerAddr::Virtual(2);
+    let victim_addr = UdpPeerAddr::V4([203, 0, 113, 9], 5555);
+
+    let cfg = UdpConfig {
+        allow_address_migration: true,
+        handshake_timeout_us: 5_000_000,
+        ..UdpConfig::default()
+    };
+    let mut server = UdpServerCore::new(
+        psk.clone(),
+        [0x55u8; 32],
+        RejectingAuth(403),
+        cfg.clone(),
+        Timestamp::ZERO,
+    );
+    let mut bad_client = UdpClientCore::new(
+        server_addr,
+        psk,
+        [0x66u8; 24],
+        b"bad".to_vec(),
+        cfg,
+        Timestamp::ZERO,
+    );
+    let (mut sev, mut cev) = (Vec::new(), Vec::new());
+    let mut observed_data_cid = None;
+    for step in 0u64..4 {
+        pump_virtual(
+            &mut server,
+            &mut bad_client,
+            (server_addr, client_addr),
+            Timestamp::from_millis(step * 10),
+            |c2s, _, d| {
+                if c2s && d.payload.first() == Some(&TAG_DATA) && d.payload.len() >= 9 {
+                    let cid = u64::from_le_bytes(d.payload[1..9].try_into().unwrap());
+                    observed_data_cid = Some(cid);
+                }
+                false
+            },
+            &mut sev,
+            &mut cev,
+        );
+    }
+    let data_cid = observed_data_cid.expect("must observe cleartext data_conn_id");
+    // Drain any server outbound packets from the real rejection first.
+    while server.pop_outbound().is_some() {}
+
+    // Forge an unauthenticated 33-byte TAG_DATA packet from `victim_addr`.
+    let mut forged = vec![0u8; 33];
+    forged[0] = TAG_DATA;
+    forged[1..9].copy_from_slice(&data_cid.to_le_bytes());
+    forged[9..17].copy_from_slice(&1u64.to_le_bytes());
+    server.receive_datagram(victim_addr, &forged, Timestamp::from_millis(50));
+    assert!(
+        server.pop_outbound().is_none(),
+        "unauthenticated forged TAG_DATA must never trigger reflection to victim_addr"
+    );
+}
+
+#[test]
+fn audit_p1_kcp_second_fast_retransmit_works_on_multichunk_transfer() {
+    let psk = UdpPsk::new([0xABu8; 32]);
+    let server_addr = UdpPeerAddr::Virtual(1);
+    let client_addr = UdpPeerAddr::Virtual(2);
+
+    // Use a huge RTO (5 seconds) so any recovery within 200ms MUST come from fast-retransmit!
+    let mut cfg = UdpConfig::default();
+    cfg.reliable.min_rto_us = 5_000_000;
+    cfg.reliable.max_rto_us = 10_000_000;
+    cfg.reliable.fast_resend_threshold = 2;
+    cfg.max_packets_per_flush = 8;
+
+    let mut server = UdpServerCore::new(
+        psk.clone(),
+        [0x33u8; 32],
+        SequentialAuthHook::default(),
+        cfg.clone(),
+        Timestamp::ZERO,
+    );
+    let mut client = UdpClientCore::new(
+        server_addr,
+        psk,
+        [0x44u8; 24],
+        b"kcp-fast".to_vec(),
+        cfg,
+        Timestamp::ZERO,
+    );
+    let (mut sev, mut cev) = (Vec::new(), Vec::new());
+    for step in 0u64..6 {
+        pump_virtual(
+            &mut server,
+            &mut client,
+            (server_addr, client_addr),
+            Timestamp::from_millis(step * 5),
+            |_, _, _| false,
+            &mut sev,
+            &mut cev,
+        );
+    }
+    let csid = client.session_id();
+    // 100 KiB > 64-chunk ARQ window (`next_chunk_seq` advances past 95 immediately on enqueue).
+    let big_blob: Vec<u8> = (0..(100 * 1024)).map(|i| ((i * 7) & 0xFF) as u8).collect();
+    client
+        .try_send(csid, OutboundMessage::reliable_bulk(big_blob.clone()))
+        .unwrap();
+
+    // Drop the 1st c2s data packet (contains chunk 1) AND drop the 1st fast-retransmit packet
+    // (detected once `software_retransmits` increments to 1!), while advancing time only 5ms/step
+    // (total < 300ms << 5000ms RTO!).
+    let mut dropped_initial = false;
+    let mut dropped_first_fast = false;
+    sev.clear();
+    for step in 6u64..80 {
+        let now = Timestamp::from_millis(step * 5);
+        let prior_retx = client
+            .telemetry(csid)
+            .map_or(0, |t| t.lanes[1].software_retransmits);
+        let _ = client.poll(now, &mut cev, PollBudget::default());
+        let after_retx = client
+            .telemetry(csid)
+            .map_or(0, |t| t.lanes[1].software_retransmits);
+        let is_first_fast_batch = prior_retx == 0 && after_retx >= 1 && !dropped_first_fast;
+        let mut first_in_batch = true;
+        while let Some(d) = client.pop_outbound() {
+            let mut drop_pkt = false;
+            if !dropped_initial && d.payload.first() == Some(&TAG_DATA) {
+                dropped_initial = true;
+                drop_pkt = true;
+            } else if is_first_fast_batch && first_in_batch && d.payload.first() == Some(&TAG_DATA)
+            {
+                dropped_first_fast = true;
+                drop_pkt = true;
+            }
+            first_in_batch = false;
+            if !drop_pkt {
+                server.receive_datagram(client_addr, &d.payload, now);
+            }
+        }
+        let _ = server.poll(now, &mut sev, PollBudget::default());
+        while let Some(d) = server.pop_outbound() {
+            client.receive_datagram(server_addr, &d.payload, now);
+        }
+    }
+    assert!(dropped_initial && dropped_first_fast);
+    let final_retx = client
+        .telemetry(csid)
+        .map_or(0, |t| t.lanes[1].software_retransmits);
+    assert!(
+        final_retx >= 2,
+        "chunk 1 must execute 2nd fast-retransmit before 5s RTO (retx={final_retx})"
+    );
+    assert!(
+        sev.iter().any(
+            |e| matches!(e, TransportEvent::Message(m) if m.lane == Lane::ReliableBulk && m.payload == big_blob)
+        ),
+        "100 KiB bulk transfer must finish cleanly via 2nd fast-retransmit well before 5s RTO"
+    );
+}

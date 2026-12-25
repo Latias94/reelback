@@ -445,6 +445,7 @@ pub(crate) struct ReliableLaneState {
     // Transmit state
     next_msg_id: u32,
     next_chunk_seq: u32,
+    highest_sent_seq: u32,
     peer_una: u32,
     pending_chunks: VecDeque<ChunkData>,
     in_flight: BTreeMap<u32, InFlightChunk>,
@@ -476,12 +477,17 @@ impl ReliableLaneState {
         cfg.fast_resend_threshold = cfg.fast_resend_threshold.max(1);
         cfg.max_ordered_window = cfg.max_ordered_window.max(1);
 
-        // Keep `LazyFragmentPool` aligned with configured `max_reliable_message` so raising
-        // `UdpConfig::max_reliable_message` never creates a split-brain receiver rejection wedge.
+        // Keep `LazyFragmentPool` aligned with configured `max_reliable_message` (including
+        // per-transfer 128 B + per-part 64 B metadata accounting) so raising
+        // `UdpConfig::max_reliable_message` or using small chunks never creates a receiver wedge.
         decode_budget.max_reliable_message_bytes = decode_budget
             .max_reliable_message_bytes
             .max(max_reliable_message);
-        let min_peer_budget = max_reliable_message.saturating_mul(2);
+        let max_parts = max_reliable_message.div_ceil(64).min(usize::from(u16::MAX));
+        let min_peer_budget = max_reliable_message
+            .saturating_add(128)
+            .saturating_add(max_parts.saturating_mul(64))
+            .saturating_mul(2);
         decode_budget.max_per_peer_reassembly_bytes = decode_budget
             .max_per_peer_reassembly_bytes
             .max(min_peer_budget);
@@ -506,6 +512,7 @@ impl ReliableLaneState {
             max_reliable_message,
             next_msg_id: 1,
             next_chunk_seq: 1,
+            highest_sent_seq: 0,
             peer_una: 0,
             pending_chunks: VecDeque::new(),
             in_flight: BTreeMap::new(),
@@ -528,6 +535,11 @@ impl ReliableLaneState {
         if let LaneReceiver::OrderedStream(stream) = &mut self.receiver {
             stream.update_max_reliable_message(max_reliable_message);
         }
+    }
+
+    pub(crate) fn update_max_chunk_payload(&mut self, max_chunk_payload: usize) {
+        self.config.max_chunk_payload =
+            self.config.max_chunk_payload.min(max_chunk_payload).max(64);
     }
 
     pub(crate) fn enqueue(&mut self, message: OutboundMessage) -> Result<(), RejectedMessage> {
@@ -863,10 +875,11 @@ impl ReliableLaneState {
             entry.last_sent_at = now;
             entry.retransmit_count = entry.retransmit_count.saturating_add(1);
             entry.fastack_skips = 0;
-            if is_fast {
-                // Recovery ceiling: ignore ACKs for chunks sent prior to this fast-retransmit.
-                entry.fast_resend_after_seq = self.next_chunk_seq;
-            } else {
+            // Recovery ceiling: ignore ACKs for chunks already transmitted prior to this
+            // retransmit (both fast and RTO), while allowing subsequent fast recovery once newer
+            // post-retransmit chunks are sent and ACKed.
+            entry.fast_resend_after_seq = self.highest_sent_seq.saturating_add(1);
+            if !is_fast {
                 // KCP 1.5x RTO backoff (gentler than TCP's 2x backoff).
                 entry.rto_us = (entry.rto_us.saturating_mul(3) / 2)
                     .clamp(self.config.min_rto_us, self.config.max_rto_us);
@@ -907,6 +920,7 @@ impl ReliableLaneState {
             return false;
         }
         let payload_len = chunk.payload.len();
+        self.highest_sent_seq = self.highest_sent_seq.max(chunk.chunk_seq);
         self.unacked_bytes = self.unacked_bytes.saturating_add(payload_len);
         self.in_flight.insert(
             chunk.chunk_seq,
