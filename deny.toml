@@ -22,15 +22,23 @@ allow = [
 multiple-versions = "deny"
 wildcards = "deny"
 skip = [
-    # Unavoidable upstream transitive duplicates across wtransport / quinn / tokio-tungstenite:
+    # Unavoidable upstream transitive duplicates across wtransport / quinn / tokio-tungstenite / str0m:
     { name = "getrandom", version = "0.2" },
+    { name = "getrandom", version = "0.3" },
+    { name = "nom", version = "7" },
+    { name = "r-efi", version = "5" },
+    { name = "rand", version = "0.9" },
+    { name = "rand_core", version = "0.9" },
     { name = "syn", version = "2" },
     { name = "synstructure", version = "0.13" },
     { name = "windows-link", version = "0.2" },
     { name = "windows-sys", version = "0.52" },
 ]
 deny = [
+    # `js-sys` is listed because `cargo-deny` with `all-features = true` sees `js-sys`'s optional
+    # feature edge to `tokio`; `tools/check_boundaries.py` enforces per-crate `cargo tree` isolation.
     { name = "tokio", wrappers = ["reelback-webtransport-native", "reelback-ws", "wtransport", "quinn", "tokio-tungstenite", "tokio-rustls", "js-sys"], reason = "Keep reelback core crates Sans-IO and runtime-free (ADR-0001)" },
+    { name = "str0m", wrappers = ["reelback-webrtc"], reason = "Keep WebRTC ICE/DTLS/SCTP engine isolated in reelback-webrtc (ADR-0001)" },
     { name = "web-sys", wrappers = ["reelback-webtransport-web"], reason = "Keep browser Web APIs isolated in dedicated -web transport crates (ADR-0001)" },
     { name = "bevy_ecs", reason = "Keep reelback ECS-agnostic (ADR-0001)" },
     { name = "wgpu", reason = "Keep reelback GPU-free (ADR-0001)" },

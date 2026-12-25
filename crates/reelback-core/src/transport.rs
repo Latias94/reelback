@@ -895,6 +895,45 @@ impl TransportMux {
     }
 }
 
+impl TransportDriver for TransportMux {
+    fn poll(
+        &mut self,
+        now: Timestamp,
+        events: &mut Vec<TransportEvent>,
+        budget: PollBudget,
+    ) -> PollOutcome {
+        TransportMux::poll(self, now, events, budget)
+    }
+
+    fn try_send(
+        &mut self,
+        session: SessionId,
+        message: OutboundMessage,
+    ) -> Result<(), RejectedMessage> {
+        TransportMux::try_send(self, session, message)
+    }
+
+    fn capabilities(&self, session: SessionId) -> Option<TransportCapabilities> {
+        TransportMux::capabilities(self, session)
+    }
+
+    fn payload_limits(&self, session: SessionId) -> Option<PayloadLimits> {
+        TransportMux::payload_limits(self, session)
+    }
+
+    fn telemetry(&self, session: SessionId) -> Option<TransportTelemetry> {
+        TransportMux::telemetry(self, session)
+    }
+
+    fn flush(&mut self, now: Timestamp) {
+        TransportMux::flush(self, now);
+    }
+
+    fn disconnect(&mut self, session: SessionId, reason: DisconnectReason) {
+        TransportMux::disconnect(self, session, reason);
+    }
+}
+
 /// Conservative per-transfer metadata overhead billed to prevent 1-byte chunk OOM amplification.
 const FRAGMENT_ENTRY_OVERHEAD_BYTES: usize = 128;
 /// Conservative per-chunk metadata overhead billed alongside raw chunk bytes.

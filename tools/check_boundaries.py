@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import pathlib
 import re
+import subprocess
 import sys
 import tomllib
 
@@ -19,11 +20,21 @@ ALLOWED_INTERNAL_DEPS: dict[str, set[str]] = {
     "reelback-core": {"reelback-wire"},
     "reelback-simnet": {"reelback-wire", "reelback-core"},
     "reelback-baryx": {"reelback-wire", "reelback-core"},
-    "reelback": {"reelback-wire", "reelback-core", "reelback-simnet", "reelback-baryx"},
-    # Isolated M2 transport drivers (ADR-0001, ADR-0003): never pulled into core or root facade.
+    "reelback-derive": set(),
+    "reelback": {
+        "reelback-wire",
+        "reelback-core",
+        "reelback-simnet",
+        "reelback-baryx",
+        "reelback-derive",
+    },
+    # Isolated M2/M3 transport drivers & Mode C relay server (ADR-0001, ADR-0003, ADR-0004).
     "reelback-webtransport-native": {"reelback-wire", "reelback-core"},
     "reelback-ws": {"reelback-wire", "reelback-core"},
     "reelback-webtransport-web": {"reelback-wire", "reelback-core"},
+    "reelback-relay": {"reelback-wire", "reelback-core"},
+    "reelback-steam": {"reelback-wire", "reelback-core"},
+    "reelback-webrtc": {"reelback-wire", "reelback-core"},
 }
 
 CORE_AND_FACADE_CRATES: set[str] = {
@@ -31,12 +42,19 @@ CORE_AND_FACADE_CRATES: set[str] = {
     "reelback-core",
     "reelback-simnet",
     "reelback-baryx",
+    "reelback-derive",
+    "reelback-relay",
+    "reelback-steam",
     "reelback",
 }
 
 NATIVE_TRANSPORT_CRATES: set[str] = {
     "reelback-webtransport-native",
     "reelback-ws",
+}
+
+SANS_IO_TRANSPORT_CRATES: set[str] = {
+    "reelback-webrtc",
 }
 
 WEB_TRANSPORT_CRATES: set[str] = {
@@ -57,6 +75,7 @@ CORE_FACADE_BANNED_EXTERNAL_DEPS: set[str] = {
     "smol",
     "wtransport",
     "tokio-tungstenite",
+    "str0m",
     "web-sys",
     "wasm-bindgen",
     "js-sys",
@@ -68,18 +87,34 @@ NATIVE_TRANSPORT_BANNED_EXTERNAL_DEPS: set[str] = {
     "js-sys",
 }
 
+SANS_IO_TRANSPORT_BANNED_EXTERNAL_DEPS: set[str] = {
+    "tokio",
+    "async-std",
+    "smol",
+    "wtransport",
+    "tokio-tungstenite",
+    "web-sys",
+    "wasm-bindgen",
+    "js-sys",
+}
+
 WEB_TRANSPORT_BANNED_EXTERNAL_DEPS: set[str] = {
     "tokio",
     "async-std",
     "smol",
     "wtransport",
     "tokio-tungstenite",
+    "str0m",
 }
 
 CORE_NO_PHYSICS_CRATES: set[str] = {
     "reelback-wire",
     "reelback-core",
     "reelback-simnet",
+    "reelback-derive",
+    "reelback-relay",
+    "reelback-steam",
+    "reelback-webrtc",
     "reelback-webtransport-native",
     "reelback-ws",
     "reelback-webtransport-web",
@@ -91,6 +126,9 @@ NO_STD_LIBS: list[pathlib.Path] = [
     ROOT / "crates" / "reelback-core" / "src" / "lib.rs",
     ROOT / "crates" / "reelback-simnet" / "src" / "lib.rs",
     ROOT / "crates" / "reelback-baryx" / "src" / "lib.rs",
+    ROOT / "crates" / "reelback-relay" / "src" / "lib.rs",
+    ROOT / "crates" / "reelback-steam" / "src" / "lib.rs",
+    ROOT / "crates" / "reelback-webtransport-web" / "src" / "lib.rs",
 ]
 
 MAX_FACADE_DAG_DEPTH = 3
@@ -120,7 +158,16 @@ def check_crate_dag(errors: list[str]) -> None:
     root_manifest = ROOT / "Cargo.toml"
     root = parse_toml(root_manifest)
     workspace_deps = root["workspace"]["dependencies"]
-    manifests = [root_manifest, *sorted((ROOT / "crates").glob("*/Cargo.toml"))]
+    member_manifests = [
+        (ROOT / m / "Cargo.toml").resolve() for m in root["workspace"]["members"]
+    ]
+    disk_manifests = {root_manifest.resolve(), *(p.resolve() for p in (ROOT / "crates").glob("*/Cargo.toml"))}
+    unregistered = disk_manifests - set(member_manifests)
+    if unregistered:
+        errors.append(
+            f"[DAG] unregistered crate manifest(s) on disk: {sorted(rel(p) for p in unregistered)}"
+        )
+    manifests = sorted(set(member_manifests))
     graph: dict[str, set[str]] = {}
 
     for manifest in manifests:
@@ -153,6 +200,8 @@ def check_crate_dag(errors: list[str]) -> None:
             banned |= all_deps & CORE_FACADE_BANNED_EXTERNAL_DEPS
         elif pkg_name in NATIVE_TRANSPORT_CRATES:
             banned |= publish_deps & NATIVE_TRANSPORT_BANNED_EXTERNAL_DEPS
+        elif pkg_name in SANS_IO_TRANSPORT_CRATES:
+            banned |= publish_deps & SANS_IO_TRANSPORT_BANNED_EXTERNAL_DEPS
         elif pkg_name in WEB_TRANSPORT_CRATES:
             banned |= publish_deps & WEB_TRANSPORT_BANNED_EXTERNAL_DEPS
 
@@ -187,49 +236,87 @@ def check_lockfile_transitive_purity(
     lock_path = ROOT / "Cargo.lock"
     if not lock_path.exists():
         return
-    lock = parse_toml(lock_path)
-    adj: dict[str, set[str]] = {}
-    for pkg in lock.get("package", []):
-        name = pkg["name"]
-        edges = adj.setdefault(name, set())
-        for dep in pkg.get("dependencies", []):
-            edges.add(dep.split(" ", 1)[0])
-
-    # Collect non-dev (normal + build) direct dependencies for each workspace manifest.
-    manifests = [ROOT / "Cargo.toml", *sorted((ROOT / "crates").glob("*/Cargo.toml"))]
-    direct_normal: dict[str, set[str]] = {}
-    for manifest in manifests:
-        data = root if manifest == ROOT / "Cargo.toml" else parse_toml(manifest)
-        pkg_name = data["package"]["name"]
-        deps: set[str] = set()
-        for table in [data, *data.get("target", {}).values()]:
-            for kind in ("dependencies", "build-dependencies"):
-                for name, dep in table.get(kind, {}).items():
-                    deps.add(dependency_package(name, dep, workspace_deps))
-        direct_normal[pkg_name] = deps
 
     core_banned = CORE_FACADE_BANNED_EXTERNAL_DEPS | GLOBAL_BANNED_EXTERNAL_DEPS | {
         "quinn",
         "quinn-proto",
         "tokio-rustls",
     }
-    for core_crate in sorted(CORE_AND_FACADE_CRATES):
-        visited: set[str] = set()
-        stack = list(direct_normal.get(core_crate, set()))
-        while stack:
-            node = stack.pop()
-            if node in visited:
-                continue
-            visited.add(node)
-            if node in direct_normal:
-                stack.extend(direct_normal[node])
-            else:
-                stack.extend(adj.get(node, set()))
-        leaked = visited & core_banned
-        if leaked:
-            errors.append(
-                f"[TRANSITIVE_DEPS] `{core_crate}` transitively reaches banned crates: {sorted(leaked)}"
+    sans_io_banned = SANS_IO_TRANSPORT_BANNED_EXTERNAL_DEPS | GLOBAL_BANNED_EXTERNAL_DEPS | {
+        "quinn",
+        "quinn-proto",
+        "tokio-rustls",
+    }
+    native_banned = NATIVE_TRANSPORT_BANNED_EXTERNAL_DEPS | GLOBAL_BANNED_EXTERNAL_DEPS
+    web_banned = WEB_TRANSPORT_BANNED_EXTERNAL_DEPS | GLOBAL_BANNED_EXTERNAL_DEPS | {
+        "quinn",
+        "quinn-proto",
+        "tokio-rustls",
+    }
+
+    checks: list[tuple[str, set[str], list[str | None]]] = [
+        *((crate, core_banned, [None, "wasm32-unknown-unknown"]) for crate in sorted(CORE_AND_FACADE_CRATES) if crate != "reelback-derive"),
+        ("reelback-derive", core_banned, [None]),
+        *((crate, sans_io_banned, [None]) for crate in sorted(SANS_IO_TRANSPORT_CRATES)),
+        *((crate, native_banned, [None]) for crate in sorted(NATIVE_TRANSPORT_CRATES)),
+        *((crate, web_banned, [None, "wasm32-unknown-unknown"]) for crate in sorted(WEB_TRANSPORT_CRATES)),
+    ]
+
+    offline = "--offline" in sys.argv[1:]
+    for crate, banned_set, targets in checks:
+        for target in targets:
+            cmd = [
+                "cargo",
+                "tree",
+                "--locked",
+                "-p",
+                crate,
+                "--edges",
+                "normal,build",
+                "--all-features",
+                "--prefix",
+                "none",
+                "--format",
+                "{p}",
+            ]
+            if offline:
+                cmd.insert(3, "--offline")
+            if target is not None:
+                cmd.extend(["--target", target])
+            proc = subprocess.run(
+                cmd,
+                cwd=ROOT,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                check=False,
             )
+            if proc.returncode != 0:
+                stderr = (proc.stderr or "").strip()
+                errors.append(
+                    f"[TRANSITIVE_DEPS] `cargo tree` failed for `{crate}` (target={target or 'host'}): {stderr}"
+                )
+                continue
+            reached: set[str] = set()
+            for line in (proc.stdout or "").splitlines():
+                line = line.strip()
+                if not line:
+                    continue
+                pkg_name = line.split(" ", 1)[0]
+                if pkg_name != crate:
+                    reached.add(pkg_name)
+            leaked = reached & banned_set
+            if leaked:
+                errors.append(
+                    f"[TRANSITIVE_DEPS] `{crate}` (target={target or 'host'}) transitively reaches banned crates: {sorted(leaked)}"
+                )
+            if crate in CORE_NO_PHYSICS_CRATES:
+                phys = {d for d in reached if d.startswith("baryx") or d.startswith("rapier")}
+                if phys:
+                    errors.append(
+                        f"[TRANSITIVE_PHYSICS] `{crate}` (target={target or 'host'}) transitively reaches physics crates: {sorted(phys)}"
+                    )
 
 
 def check_lib_attributes_and_source(errors: list[str]) -> None:
@@ -241,21 +328,19 @@ def check_lib_attributes_and_source(errors: list[str]) -> None:
         if "#![no_std]" not in code:
             errors.append(f"[NO_STD] missing `#![no_std]` in {rel(path)}")
 
-    # Every workspace library crate (including M2 transports) MUST forbid unsafe_code.
-    all_libs = [ROOT / "src" / "lib.rs", *sorted((ROOT / "crates").glob("*/src/lib.rs"))]
+    # Every workspace library crate (including M2/M3 transports & derive) MUST forbid unsafe_code.
+    all_libs = [
+        ROOT / "src" / "lib.rs",
+        *sorted((ROOT / "crates").glob("*/src/lib.rs")),
+        *sorted((ROOT / "crates").glob("*/src/main.rs")),
+        *sorted((ROOT / "crates").glob("*/build.rs")),
+    ]
     for path in all_libs:
         code = strip_comments(path.read_text(encoding="utf-8"))
         if "#![forbid(unsafe_code)]" not in code:
             errors.append(f"[UNSAFE] missing `#![forbid(unsafe_code)]` in {rel(path)}")
 
-    # Web transport crate must also remain `#![no_std]` (with alloc) for Wasm32 purity.
-    web_lib = ROOT / "crates" / "reelback-webtransport-web" / "src" / "lib.rs"
-    if web_lib.exists():
-        code = strip_comments(web_lib.read_text(encoding="utf-8"))
-        if "#![no_std]" not in code:
-            errors.append(f"[NO_STD] missing `#![no_std]` in {rel(web_lib)}")
-
-    unsafe_re = re.compile(r"\bunsafe\s*(\{|fn\b|impl\b|trait\b)")
+    unsafe_re = re.compile(r"(?:\bunsafe\s*(?:\{|fn\b|impl\b|trait\b|extern\b)|#\[\s*unsafe\s*\()")
     forbidden: list[tuple[re.Pattern[str], str]] = [
         (re.compile(r"\bprocess::abort\b"), "library code must not call process::abort"),
         (re.compile(r"\bmem::forget\b"), "library code must not call mem::forget"),
@@ -263,12 +348,16 @@ def check_lib_attributes_and_source(errors: list[str]) -> None:
     ]
     privacy_re = re.compile(r"(?:_agent-scratch|_repo-ref|100\.\d+\.\d+\.\d+|[A-Z]:\\\\)")
 
-    rs_files = list((ROOT / "src").rglob("*.rs")) + list((ROOT / "crates").rglob("*.rs"))
-    for path in sorted(rs_files):
+    rs_files = [
+        *(ROOT / "src").rglob("*.rs"),
+        *(ROOT / "crates").rglob("*.rs"),
+        *(ROOT.glob("build.rs")),
+    ]
+    for path in sorted(set(rs_files)):
         rpath = rel(path)
         raw = path.read_text(encoding="utf-8")
         code = strip_comments(raw)
-        is_src = "/src/" in rpath or rpath.startswith("src/")
+        is_src = "/src/" in rpath or rpath.startswith("src/") or rpath.endswith("build.rs")
         if is_src and unsafe_re.search(code):
             errors.append(f"[UNSAFE] `unsafe` is forbidden in library source {rpath}")
         if is_src:

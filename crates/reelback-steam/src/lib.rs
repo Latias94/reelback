@@ -1,0 +1,44 @@
+//! Isolated `#![no_std]` Valve GameNetworkingSockets (GNS) / Steamworks semantic three-lane
+//! [`reelback_core::TransportDriver`] adapter (ADR-0003).
+//!
+//! # Architecture
+//! Keeps proprietary C++ Steamworks SDK binaries out of the open-source dependency graph:
+//! - Games bind their `steamworks::NetworkingSockets` or Open-Source `GameNetworkingSockets`
+//!   handle via the minimal 6-method [`GnsSocketBackend`] trait.
+//! - [`GnsTransportDriver`] maps Reelback's 3 semantic lanes natively onto GNS flags & lane
+//!   priorities with **Zero Double-ARQ** (`software_retransmits == 0`):
+//!   - `Lane::UnreliableFast` -> `k_nSteamNetworkingSend_UnreliableNoDelay` (`UnreliableCapability::Datagram`)
+//!   - `Lane::ReliableBulk` -> GNS Lane 1 (`k_nSteamNetworkingSend_Reliable`, lower weight, `BulkCapability::ReliableOrdered`)
+//!   - `Lane::ReliableOrdered` -> GNS Lane 0 (`k_nSteamNetworkingSend_Reliable`, highest priority, carries symmetric `AuthHook` Steam Auth Session Ticket handshake)
+//! - Maps native `SteamNetConnectionRealTimeStatus_t` ([`GnsQuickStatus`]) directly into
+//!   [`reelback_core::TransportTelemetry`].
+//! - Includes [`MockGnsBackend`] for deterministic in-process loopback and `TransportMux` tests.
+
+#![no_std]
+#![forbid(unsafe_code)]
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        clippy::todo,
+        clippy::unimplemented,
+        clippy::unreachable,
+        clippy::indexing_slicing
+    )
+)]
+
+extern crate alloc;
+
+pub mod driver;
+pub mod protocol;
+
+pub use driver::{
+    GnsConfig, GnsConnHandle, GnsError, GnsInboundFrame, GnsLaneSpec, GnsQuickStatus, GnsSendError,
+    GnsSendFlags, GnsSocketBackend, GnsTransportDriver, MockGnsBackend, MockGnsNetwork,
+};
+pub use protocol::{
+    GNS_PROTOCOL_VERSION, HandshakeRequest, HandshakeResponse, MAX_STEAM_TICKET_BYTES,
+    ProtocolError,
+};

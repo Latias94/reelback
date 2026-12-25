@@ -499,6 +499,31 @@ impl ComponentSchema {
     }
 }
 
+/// Trait implemented by `#[derive(Replicate)]` (from `reelback-derive`) bridging typed Rust
+/// component structs directly to [`ComponentSchema`] and flat `[u32]` pre-quantized shadow words
+/// (ADR-0002).
+pub trait ReplicateShadow: Sized {
+    /// Constructs the validated static [`ComponentSchema`] descriptor with deterministic BLAKE3
+    /// fingerprint.
+    fn component_schema() -> Result<ComponentSchema, EncodeError>;
+
+    /// Encodes `self` into aligned `[u32]` shadow words with unused high bits zeroed and all
+    /// deterministic wire gates enforced.
+    fn encode_shadow(&self, words: &mut [u32]) -> Result<(), EncodeError>;
+
+    /// Decodes a typed component value from aligned `[u32]` shadow words (validating all fields).
+    fn decode_shadow(words: &[u32]) -> Result<Self, DecodeError>;
+
+    /// Applies only the fields visible to `view` from aligned `[u32]` shadow words onto `self`,
+    /// preserving hidden fields unchanged so partial-view decodes (whose hidden words are zeroed)
+    /// never fail domain checks on non-zero-origin fields (e.g. `DyadicI64` with `cell_min > 0`).
+    fn apply_shadow_for_view(&mut self, words: &[u32], view: ViewMask) -> Result<(), DecodeError> {
+        let _ = view;
+        *self = Self::decode_shadow(words)?;
+        Ok(())
+    }
+}
+
 /// Masks unused high bits in every word of `words` to zero so `Eq`, `memcmp`, and BLAKE3 hashing
 /// are strictly immune to uninitialized padding bits (ADR-0002).
 pub fn mask_unused_high_bits(

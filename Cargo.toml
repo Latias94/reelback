@@ -19,6 +19,10 @@ members = [
     "crates/reelback-webtransport-native",
     "crates/reelback-ws",
     "crates/reelback-webtransport-web",
+    "crates/reelback-relay",
+    "crates/reelback-derive",
+    "crates/reelback-steam",
+    "crates/reelback-webrtc",
 ]
 
 [workspace.package]
@@ -43,7 +47,12 @@ reelback-core = { version = "0.1.0", path = "crates/reelback-core", default-feat
 reelback-simnet = { version = "0.1.0", path = "crates/reelback-simnet", default-features = false }
 reelback-baryx = { version = "0.1.0", path = "crates/reelback-baryx", default-features = false }
 reelback-webtransport-native = { version = "0.1.0", path = "crates/reelback-webtransport-native" }
+reelback-derive = { version = "0.1.0", path = "crates/reelback-derive" }
 blake3 = { version = "1.8.9", default-features = false, features = ["pure"] }
+proc-macro2 = "1.0.107"
+quote = "1.0.47"
+syn = { version = "3.0.10", default-features = false }
+str0m = { version = "0.26.0", default-features = false, features = ["rust-crypto"] }
 verim = { version = "0.2.0", default-features = false }
 baryx-foundation = { version = "0.2.0", default-features = false }
 baryx-core = { version = "0.2.0", default-features = false }
@@ -69,6 +78,7 @@ std = [
     "reelback-baryx?/std",
 ]
 verim = ["reelback-wire/verim", "reelback-core/verim"]
+derive = ["dep:reelback-derive"]
 simnet = ["dep:reelback-simnet"]
 baryx = ["dep:reelback-baryx", "verim"]
 baryx-2d = ["baryx", "reelback-baryx/2d"]
@@ -82,6 +92,7 @@ reelback-wire = { workspace = true }
 reelback-core = { workspace = true }
 reelback-simnet = { workspace = true, optional = true }
 reelback-baryx = { workspace = true, optional = true }
+reelback-derive = { workspace = true, optional = true }
 
 [dev-dependencies]
 blake3 = { workspace = true }

@@ -23,6 +23,7 @@ extern crate std;
 
 pub mod diagnostics;
 pub mod identity;
+pub mod relay;
 pub mod replication;
 pub mod rollback;
 pub mod timeline;
@@ -37,6 +38,10 @@ pub use identity::{
     SessionEntitySlot, SessionId, SpawnKey,
 };
 pub use reelback_wire as wire;
+pub use relay::{
+    AuthorityLease, BarrierTimeoutReport, CollaboratorPull, KinematicSample, OwnerPullBatch,
+    PeerDisconnectReport, RelayAuthorityTable, RelayConfig, RelayError, TopologyBarrier,
+};
 pub use replication::{
     ConfirmationCutPart, ConfirmationCutTracker, DefaultAllowVetoPolicy, DualRadiusInterest,
     HistoryHandle, InterestDecision, InterestEvaluator, LagCompBackend, LagCompHit, LagCompQuery,

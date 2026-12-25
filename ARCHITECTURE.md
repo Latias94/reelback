@@ -7,27 +7,29 @@ three-lane transports and transactional rollback, scaling from bit-exact determi
 (`verim` + `baryx`) to server-authoritative cross-play (Native + Wasm32) and future shared-relay
 or cross-language bindings.
 
-## 1. Workspace Dependency DAG (M1 Core + M2 Real Transports + Planned M3 Extensions)
+## 1. Workspace Dependency DAG (M1 Core + M2 Real Transports + M3 Ecosystem Extensions)
 
 Core dependency depth stays `<= 2` inside `reelback` so downstream engines with strict workspace
 DAG depth gates (such as Nara's `depth <= 7`) can adopt `reelback` cleanly.
 
 | Depth | Crate | Ownership and dependencies |
 | ---: | --- | --- |
-| 0 | `reelback-wire` | `#![no_std]` checked `BitWriter`/`BitReader`/`BitMeasure`, runtime `SchemaTable`, flat `[u32]` quantized records, `blake3` (`pure`) fingerprints, global dyadic `CellPosition`, integer sphere quat gate, `DecodeBudget`, optional `verim` quantization. |
-| 1 | `reelback-core` | `#![no_std] + alloc` microkernel: three-domain identity, `BeforeFrame`/`CompletedTick` timelines & 3-loop clock, semantic 3-lane transport & `TransportMux`, single-owner transactional rollback & `InputAck`, Iris-style read-only `&ShadowTable` & per-scope `ConfirmationCut`, lag-comp traits, `TelemetrySink`. Depends only on `reelback-wire`. |
+| 0 | `reelback-wire` | `#![no_std]` checked `BitWriter`/`BitReader`/`BitMeasure`, runtime `SchemaTable`, flat `[u32]` quantized records (`ReplicateShadow`), `blake3` (`pure`) fingerprints, global dyadic `CellPosition`, integer sphere quat gate, `DecodeBudget`, optional `verim` quantization. |
+| 0 | `reelback-derive` | Opt-in procedural `#[derive(Replicate)]` macro (`syn 3`) generating static `ComponentSchema` and zero-panic `ReplicateShadow` codecs for all 10 `FieldKind` variants (`#![no_std]`-compatible output). |
+| 1 | `reelback-core` | `#![no_std] + alloc` microkernel: three-domain identity, `BeforeFrame`/`CompletedTick` timelines & 3-loop clock, semantic 3-lane transport & `TransportMux`, single-owner transactional rollback & `InputAck`, Iris-style read-only `&ShadowTable` & per-scope `ConfirmationCut`, Mode C `RelayAuthorityTable` & `TopologyBarrier`, lag-comp traits, `TelemetrySink`. Depends only on `reelback-wire`. |
 | 2 | `reelback-simnet` | Deterministic virtual-time network conditioner (`SplitMix64` RNG, latency, jitter, burst/Gilbert-Elliott loss, reorder, duplication, dynamic MTU shrinkage, bandwidth caps, TCP `ReliableFallback` simulation). |
 | 2 | `reelback-baryx` | First-party Tier-3 adapter for `baryx` (`baryx-2d`, `baryx-3d`, `baryx-character`, `baryx-vehicle`, `verim`): 0-alloc CoW rollback + `recycle_snapshot`, non-destructive `reconcile_body_state`, `BARYXWLD v1` `PortableCheckpoint`, 6-stage `DeterminismLog` diagnostics, `DeterministicFpGuard`, and swept `[T, T+1]` `Bvh4` lag compensation. |
+| 2 | `reelback-relay` | `#![no_std] + alloc` zero-physics Mode C `RoomRelayServer` driving any `TransportDriver`: enforces single-owner `AuthorityBinding`, bounded guest contact-island leases, clamped TTL-decayed collaborator pulls, `DeltaT + teleport_epoch` kinematic envelope sentinel, and atomic `TopologyBarrier` failover. |
+| 2 | `reelback-steam` | `#![no_std] + alloc` Valve GameNetworkingSockets / Steamworks 3-lane `TransportDriver` (`GnsSocketBackend`, `GnsTransportDriver`, `MockGnsBackend`): maps `UnreliableNoDelay`, `Lane 1` bulk, and `Lane 0` ordered control + Steam Auth Session Ticket `AuthHook` with zero proprietary C++ SDK blobs. |
+| 2 | `reelback-webrtc` | Isolated Sans-IO WebRTC (ICE-Lite + DTLS + SCTP) 3-lane `TransportDriver` built on `str0m` (`rust-crypto` feature; zero `tokio`, zero `openssl-sys`, zero `web-sys`): maps `"rb-fast"` (`PartialReliability`), `"rb-bulk"` (`ReliableUnordered`), and `"rb-ordered"` (`AuthHook` + control) with deterministic `Timestamp` time-anchor. |
 | 2 | `reelback-webtransport-native` | Isolated native QUIC/WebTransport driver (`wtransport` + `tokio`, `ring`/`rustls`): fixed `2..=4` long-lived multiplexed `ReliableBulk` stream pool, clock-skew-safe `SelfSignedIdentity` (`now - 1h`, `10..=13d`), `AuthHook`, zero Double-ARQ. Never pulled into `reelback-core` or root `reelback`. |
 | 2 | `reelback-ws` | Isolated native `ws://`/`wss://` `ReliableFallback` driver (`tokio-tungstenite` + pure `rustls`/`webpki-roots`): auto-clamps input redundancy to `1`, sheds stale `is_replaceable_snapshot` frames under `ws_backpressure_bytes`, interoperates via `TransportMux` with QUIC. |
 | 2 | `reelback-webtransport-web` | Isolated `#![no_std] + alloc` Wasm32 WebTransport driver + embedded zero-COOP/COEP Dedicated Web Worker (`Transferable` `ArrayBuffer` `postMessage`, `allowPooling: false`, fixed `2..=4` bulk stream pool byte-for-byte compatible with `reelback-webtransport-native`, background-tab keepalive + foreground `HardResync`). |
-| 3 | `reelback` | Thin public facade re-exporting `wire`, `core`, and opt-in `simnet` / `baryx` adapters. Never pulls `tokio` or `web-sys`. |
+| 3 | `reelback` | Thin public facade re-exporting `wire`, `core`, `RoomPreset`/`RelayPreset`, and opt-in `derive` / `simnet` / `baryx` adapters. Never pulls `tokio`, `str0m`, or `web-sys`. |
 
-Planned M3+ isolated extension crates (separate crates so platform/FFI deps never leak into
+Future cross-language FFI extension crates (kept separate so language/FFI deps never leak into
 `reelback-core` or `reelback`):
-- `reelback-derive`, `reelback-steam` (`SteamworksDriver` / `OpenGnsDriver`),
-  `reelback-webrtc` (`str0m` ICE-Lite + browser RTC), `reelback-relay`, `reelback-ffi` /
-  `reelback-gdext` / `reelback-wasm-js`.
+- `reelback-ffi`, `reelback-gdext`, `reelback-wasm-js`.
 
 ## 2. Six Orthogonal Extension Seams
 
@@ -57,7 +59,7 @@ Planned M3+ isolated extension crates (separate crates so platform/FFI deps neve
 2. **Three Mode Correctness Contracts**:
    - **Mode A (`DeterministicRollback`)**: `Replay(ExactCheckpoint[K], SettledTranscript[K..T]) == DirectSim[T]`, liveness via semantic `InputAck` gap repair, verification via `ChecksumBasis` + settled cumulative BLAKE3 prefix, hot-join / foreground recovery via `PortableCheckpoint`.
    - **Mode B (`AuthoritativeState`)**: `Project(MaterializedAuthority[T]) == ServerProjection[T]`, per-scope structural dependency epochs + `ConfirmationCut`, `PeerBaseline.acked_view_mask` preventing view-promotion corruption, sleeping final-state debt queue, and 3-zone reconciliation (`Deadband/Skip` -> `NonDestructiveReconcile` / `Resimulation` -> `PredictiveInterpolation`).
-   - **Mode C (`SharedRelayAuthority`, M3+)**: Single-owner per-entity/bounded-island authority with monotonic `owner_epoch`, single-owner lock + TTL-decayed collaborator pull vectors, and `DeltaT`/epoch-guarded kinematic envelope sentinel.
+   - **Mode C (`SharedRelayAuthority`)**: Single-owner per-entity/bounded-island authority with monotonic `authority_epoch`, single-owner lock + TTL-decayed collaborator pull vectors, `DeltaT + teleport_epoch` kinematic envelope sentinel, and atomic `TopologyBarrier` failover (`reelback-core::relay` + `reelback-relay`).
 3. **Single History Owner & Transactional Rollback**:
    - `reelback-core` exclusively owns the `SnapshotRing`, slot generations, and `VerificationFrontier` (`received` / `materialized` / `reconciled` / `committed`).
    - `execute_plan` captures an off-ring `pre_plan_rescue` slot and stages replay history, digests, and pending `ConfirmedEffect`s before committing atomically; mid-plan host failures return typed `AbortDisposition` and fail closed (`Poisoned` / `Halted`) whenever rescue cannot prove host consistency.

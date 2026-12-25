@@ -1,0 +1,17 @@
+[package]
+name = "reelback-relay"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Zero-physics Mode C SharedRelayAuthority room server driving any Reelback TransportDriver (ADR-0004)."
+
+[dependencies]
+reelback-wire = { workspace = true }
+reelback-core = { workspace = true }
+
+[dev-dependencies]
+reelback-simnet = { workspace = true, features = ["std"] }
+
+[lints]
+workspace = true

@@ -1,0 +1,469 @@
+//! End-to-end pure-Rust Sans-IO WebRTC (ICE-Lite + DTLS + SCTP) loopback oracle tests.
+
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+
+use reelback_core::{
+    AuthHook, BulkCapability, DisconnectReason, Lane, OutboundMessage, PeerId, PollBudget,
+    ReliabilityOwner, SendError, SessionId, Timestamp, TransportDriver, TransportEvent,
+    TransportMux, UnreliableCapability,
+};
+use reelback_webrtc::{WebRtcClientDriver, WebRtcConfig, WebRtcServerDriver};
+
+struct PrefixTokenAuth {
+    next_peer: u32,
+}
+
+impl AuthHook for PrefixTokenAuth {
+    fn authenticate(&mut self, auth_payload: &[u8]) -> Result<PeerId, u16> {
+        if auth_payload.starts_with(b"WEBRTC-OK:") {
+            let id = self.next_peer;
+            self.next_peer += 1;
+            Ok(PeerId(id))
+        } else {
+            Err(403)
+        }
+    }
+}
+
+fn pump_pair(
+    server: &mut WebRtcServerDriver,
+    client: &mut WebRtcClientDriver,
+    now: Timestamp,
+    server_events: &mut Vec<TransportEvent>,
+    client_events: &mut Vec<TransportEvent>,
+) {
+    let mut tx_s = Vec::new();
+    let mut tx_c = Vec::new();
+    for _ in 0..8 {
+        server.poll(now, server_events, PollBudget::default());
+        client.poll(now, client_events, PollBudget::default());
+        tx_s.clear();
+        tx_c.clear();
+        server.drain_transmits(&mut tx_s);
+        client.drain_transmits(&mut tx_c);
+        if tx_s.is_empty() && tx_c.is_empty() {
+            break;
+        }
+        for d in &tx_s {
+            let _ = client.handle_datagram(d.source, d.destination, &d.payload, now);
+        }
+        for d in &tx_c {
+            let _ = server.handle_datagram(d.source, d.destination, &d.payload, now);
+        }
+    }
+}
+
+#[test]
+fn webrtc_ice_lite_dtls_sctp_three_lanes_and_limits() {
+    let server_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 34_001);
+    let client_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 34_002);
+
+    let server_cfg = WebRtcConfig {
+        max_reliable_message: 32 * 1024,
+        max_unreliable_payload: 1100,
+        ..WebRtcConfig::default()
+    };
+    let client_cfg = WebRtcConfig {
+        max_reliable_message: 16 * 1024,
+        max_unreliable_payload: 1200,
+        ..WebRtcConfig::default()
+    };
+
+    let mut server =
+        WebRtcServerDriver::new(server_cfg, server_addr, PrefixTokenAuth { next_peer: 10 })
+            .expect("server init");
+    let mut client = WebRtcClientDriver::new(client_cfg, client_addr, b"WEBRTC-OK:alice".to_vec())
+        .expect("client init");
+
+    let mut now = Timestamp::from_micros(1_000);
+    let (client_sid, offer_sdp) = client.create_offer(now).expect("create offer");
+    let (server_sid, answer_sdp) = server.accept_offer(&offer_sdp, now).expect("accept offer");
+    client
+        .accept_answer(client_sid, &answer_sdp, now)
+        .expect("accept answer");
+
+    let mut server_events = Vec::new();
+    let mut client_events = Vec::new();
+    let mut server_connected = false;
+    let mut client_connected = false;
+
+    for _ in 0..200 {
+        pump_pair(
+            &mut server,
+            &mut client,
+            now,
+            &mut server_events,
+            &mut client_events,
+        );
+        if server_events.iter().any(
+            |e| matches!(e, TransportEvent::Connected { session, .. } if *session == server_sid),
+        ) {
+            server_connected = true;
+        }
+        if client_events.iter().any(
+            |e| matches!(e, TransportEvent::Connected { session, .. } if *session == client_sid),
+        ) {
+            client_connected = true;
+        }
+        if server_connected && client_connected {
+            break;
+        }
+        now = Timestamp::from_micros(now.as_micros() + 10_000);
+    }
+
+    assert!(
+        server_connected,
+        "server should complete ICE/DTLS/SCTP/Auth"
+    );
+    assert!(
+        client_connected,
+        "client should complete ICE/DTLS/SCTP/Auth"
+    );
+    assert_eq!(server.peer_id(server_sid), Some(PeerId(10)));
+
+    let caps = client.capabilities(client_sid).expect("client caps");
+    assert_eq!(caps.unreliable, UnreliableCapability::PartialReliability);
+    assert_eq!(caps.bulk, BulkCapability::ReliableUnordered);
+    assert_eq!(
+        caps.reliability_owner,
+        [
+            ReliabilityOwner::None,
+            ReliabilityOwner::Native,
+            ReliabilityOwner::Native,
+        ]
+    );
+    assert!(caps.obeys_zero_double_arq());
+    assert!(caps.encrypted);
+
+    // Symmetric negotiated minimum ceilings: min(32KiB, 16KiB) and min(1100, 1200).
+    let limits = client.payload_limits(client_sid).expect("client limits");
+    assert_eq!(limits.max_reliable_message, 16 * 1024);
+    assert_eq!(limits.max_unreliable_payload, 1100);
+    assert_eq!(server.payload_limits(server_sid), Some(limits));
+
+    // Ownership-preserving TooLarge rejection on Lane::UnreliableFast.
+    let oversized = OutboundMessage::fast_input(vec![0xAA; 1101], None);
+    let rej = client
+        .try_send(client_sid, oversized.clone())
+        .expect_err("oversized fast payload rejected");
+    assert_eq!(
+        rej.error,
+        SendError::TooLarge {
+            actual: 1101,
+            maximum: 1100,
+        }
+    );
+    assert_eq!(rej.message, oversized);
+
+    // Exercise all 3 lanes bidirectionally.
+    client
+        .try_send(
+            client_sid,
+            OutboundMessage::fast_input(b"fast-input-42".to_vec(), None),
+        )
+        .expect("send fast");
+    let bulk_blob: Vec<u8> = (0..12_000usize).map(|i| (i % 251) as u8).collect();
+    client
+        .try_send(
+            client_sid,
+            OutboundMessage::reliable_bulk(bulk_blob.clone()),
+        )
+        .expect("send bulk");
+    client
+        .try_send(
+            client_sid,
+            OutboundMessage::reliable_ordered(b"ordered-ctrl".to_vec()),
+        )
+        .expect("send ordered");
+    server
+        .try_send(
+            server_sid,
+            OutboundMessage::reliable_ordered(b"server-welcome".to_vec()),
+        )
+        .expect("server send ordered");
+
+    server_events.clear();
+    client_events.clear();
+    for _ in 0..40 {
+        pump_pair(
+            &mut server,
+            &mut client,
+            now,
+            &mut server_events,
+            &mut client_events,
+        );
+        now = Timestamp::from_micros(now.as_micros() + 10_000);
+    }
+
+    let mut saw_fast = false;
+    let mut saw_bulk = false;
+    let mut saw_ordered = false;
+    for ev in &server_events {
+        if let TransportEvent::Message(m) = ev {
+            match m.lane {
+                Lane::UnreliableFast if m.payload == b"fast-input-42" => saw_fast = true,
+                Lane::ReliableBulk if m.payload == bulk_blob => saw_bulk = true,
+                Lane::ReliableOrdered if m.payload == b"ordered-ctrl" => saw_ordered = true,
+                _ => {}
+            }
+        }
+    }
+    assert!(saw_fast, "server must receive Lane::UnreliableFast payload");
+    assert!(
+        saw_bulk,
+        "server must receive 12 KiB Lane::ReliableBulk payload"
+    );
+    assert!(
+        saw_ordered,
+        "server must receive Lane::ReliableOrdered payload"
+    );
+    assert!(client_events.iter().any(|e| matches!(
+        e,
+        TransportEvent::Message(m)
+            if m.lane == Lane::ReliableOrdered && m.payload == b"server-welcome"
+    )));
+
+    let tele = client.telemetry(client_sid).expect("telemetry");
+    assert!(tele.tx_bytes >= 12_000);
+    assert!(tele.rx_bytes >= b"server-welcome".len() as u64);
+    assert_eq!(tele.lanes[0].software_retransmits, 0);
+    assert_eq!(tele.lanes[1].software_retransmits, 0);
+    assert_eq!(tele.lanes[2].software_retransmits, 0);
+
+    // Graceful LocalClose must emit DTLS close_notify so remote server observes closure promptly.
+    server_events.clear();
+    client_events.clear();
+    client.disconnect(client_sid, DisconnectReason::LocalClose(0));
+    for _ in 0..20 {
+        pump_pair(
+            &mut server,
+            &mut client,
+            now,
+            &mut server_events,
+            &mut client_events,
+        );
+        now = Timestamp::from_micros(now.as_micros() + 10_000);
+    }
+    assert!(
+        server_events.iter().any(
+            |e| matches!(e, TransportEvent::Disconnected { session, .. } if *session == server_sid)
+        ),
+        "remote server must observe prompt DTLS close_notify teardown, got: {server_events:?}"
+    );
+    assert_eq!(server.session_count(), 0);
+}
+
+#[test]
+fn webrtc_auth_rejection_surfaces_auth_rejected_on_both_ends() {
+    let server_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 34_101);
+    let client_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 34_102);
+
+    let mut server = WebRtcServerDriver::new(
+        WebRtcConfig::default(),
+        server_addr,
+        PrefixTokenAuth { next_peer: 1 },
+    )
+    .expect("server");
+    let mut client =
+        WebRtcClientDriver::new(WebRtcConfig::default(), client_addr, b"BAD-TOKEN".to_vec())
+            .expect("client");
+
+    let mut now = Timestamp::from_micros(1_000);
+    let (client_sid, offer) = client.create_offer(now).expect("offer");
+    let (server_sid, answer) = server.accept_offer(&offer, now).expect("answer");
+    client
+        .accept_answer(client_sid, &answer, now)
+        .expect("accept");
+
+    let mut server_events = Vec::new();
+    let mut client_events = Vec::new();
+    for _ in 0..160 {
+        pump_pair(
+            &mut server,
+            &mut client,
+            now,
+            &mut server_events,
+            &mut client_events,
+        );
+        now = Timestamp::from_micros(now.as_micros() + 10_000);
+    }
+
+    assert!(
+        client_events.iter().any(|e| matches!(
+            e,
+            TransportEvent::Disconnected {
+                session,
+                reason: DisconnectReason::AuthRejected(403),
+            } if *session == client_sid
+        )),
+        "client must observe AuthRejected(403), got: {client_events:?}"
+    );
+    assert!(
+        server_events.iter().any(|e| matches!(
+            e,
+            TransportEvent::Disconnected {
+                session,
+                reason: DisconnectReason::AuthRejected(403),
+            } if *session == server_sid
+        )),
+        "server must emit AuthRejected(403) after reject linger, got: {server_events:?}"
+    );
+    assert_eq!(server.session_count(), 0);
+}
+
+#[test]
+fn webrtc_handshake_timeout_and_mux_integration() {
+    let server_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 34_201);
+    let client_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 34_202);
+    let cfg = WebRtcConfig {
+        handshake_timeout_us: 200_000,
+        ..WebRtcConfig::default()
+    };
+
+    let mut client =
+        WebRtcClientDriver::new(cfg, client_addr, b"WEBRTC-OK:timeout".to_vec()).expect("client");
+    let mut server = WebRtcServerDriver::new(cfg, server_addr, PrefixTokenAuth { next_peer: 1 })
+        .expect("server");
+
+    let t0 = Timestamp::from_micros(5_000);
+    let (client_sid, offer) = client.create_offer(t0).expect("offer");
+    let (_server_sid, answer) = server.accept_offer(&offer, t0).expect("answer");
+    client
+        .accept_answer(client_sid, &answer, t0)
+        .expect("accept");
+
+    // Mount client into TransportMux and pre-register outbound session without delivering UDP packets.
+    let mut mux = TransportMux::new();
+    let drv_idx = mux.add_driver(Box::new(client));
+    let mux_sid: SessionId = mux.register_outbound_session(drv_idx, client_sid);
+
+    let mut events = Vec::new();
+    mux.poll(
+        Timestamp::from_micros(5_000 + 250_000),
+        &mut events,
+        PollBudget::default(),
+    );
+    assert!(
+        events.iter().any(|e| matches!(
+            e,
+            TransportEvent::Disconnected {
+                session,
+                reason: DisconnectReason::TimedOut,
+            } if *session == mux_sid
+        )),
+        "stalled handshake must time out cleanly via TransportMux, got: {events:?}"
+    );
+}
+
+#[test]
+fn webrtc_sdp_max_message_size_deducts_ordered_overhead_and_config_gates_handshake_capacity() {
+    let server_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 34_301);
+    let client_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 34_302);
+
+    // P2-15: max_pending_events < 4 rejected upfront.
+    let bad_ev_cfg = WebRtcConfig {
+        max_pending_events: 1,
+        ..WebRtcConfig::default()
+    };
+    assert!(
+        WebRtcServerDriver::new(bad_ev_cfg, server_addr, PrefixTokenAuth { next_peer: 1 }).is_err()
+    );
+
+    // P2-16: client auth_payload larger than sctp_max_buffered_amount - 11 rejected upfront.
+    let tiny_buf_cfg = WebRtcConfig {
+        max_reliable_message: 1024,
+        max_unreliable_payload: 1000,
+        sctp_max_buffered_amount: 1040,
+        ..WebRtcConfig::default()
+    };
+    assert!(WebRtcClientDriver::new(tiny_buf_cfg, client_addr, vec![0x42; 2048]).is_err());
+
+    // P1-12: Both sides configure 64 KiB; strip `a=max-message-size:` from SDP to emulate a
+    // browser advertising RFC 8841 default 65536 B -> negotiated limit must deduct 1-byte ordered
+    // framing overhead (65535 B) so max-size ReliableOrdered transfers succeed end-to-end!
+    let cfg_64k = WebRtcConfig {
+        max_reliable_message: 65_536,
+        max_unreliable_payload: 1150,
+        sctp_max_buffered_amount: 256 * 1024,
+        ..WebRtcConfig::default()
+    };
+    let mut server =
+        WebRtcServerDriver::new(cfg_64k, server_addr, PrefixTokenAuth { next_peer: 1 }).unwrap();
+    let mut client =
+        WebRtcClientDriver::new(cfg_64k, client_addr, b"WEBRTC-OK:64k".to_vec()).unwrap();
+
+    let mut now = Timestamp::from_micros(1_000);
+    let (client_sid, offer_sdp) = client.create_offer(now).unwrap();
+    let stripped_offer: String = offer_sdp
+        .lines()
+        .filter(|l| !l.trim_start().starts_with("a=max-message-size:"))
+        .map(|l| format!("{l}\r\n"))
+        .collect();
+    let (server_sid, answer_sdp) = server.accept_offer(&stripped_offer, now).unwrap();
+    let stripped_answer: String = answer_sdp
+        .lines()
+        .filter(|l| !l.trim_start().starts_with("a=max-message-size:"))
+        .map(|l| format!("{l}\r\n"))
+        .collect();
+    client
+        .accept_answer(client_sid, &stripped_answer, now)
+        .unwrap();
+
+    let mut server_events = Vec::new();
+    let mut client_events = Vec::new();
+    for _ in 0..200 {
+        pump_pair(
+            &mut server,
+            &mut client,
+            now,
+            &mut server_events,
+            &mut client_events,
+        );
+        if client.payload_limits(client_sid).is_some()
+            && server.payload_limits(server_sid).is_some()
+        {
+            break;
+        }
+        now = Timestamp::from_micros(now.as_micros() + 10_000);
+    }
+
+    let limits = client.payload_limits(client_sid).expect("connected limits");
+    assert_eq!(limits.max_reliable_message, 65_535);
+    assert_eq!(server.payload_limits(server_sid), Some(limits));
+
+    // Verify P2-14: WebRTC telemetry reports buffered bytes only in `queued_bytes` (`unacked_bytes: None`).
+    let tele = client.telemetry(client_sid).expect("telemetry");
+    for lane in &tele.lanes {
+        assert_eq!(lane.unacked_bytes, None);
+    }
+
+    // Sending exact negotiated max (65535 bytes) over ReliableOrdered succeeds (65536 on wire)!
+    let max_ord_payload = vec![0x5A; 65_535];
+    client
+        .try_send(
+            client_sid,
+            OutboundMessage::reliable_ordered(max_ord_payload.clone()),
+        )
+        .expect("exact negotiated max ReliableOrdered must succeed");
+
+    server_events.clear();
+    client_events.clear();
+    for _ in 0..80 {
+        pump_pair(
+            &mut server,
+            &mut client,
+            now,
+            &mut server_events,
+            &mut client_events,
+        );
+        now = Timestamp::from_micros(now.as_micros() + 10_000);
+    }
+    assert!(
+        server_events.iter().any(|e| matches!(
+            e,
+            TransportEvent::Message(m)
+                if m.lane == Lane::ReliableOrdered && m.payload == max_ord_payload
+        )),
+        "65535B ReliableOrdered payload must arrive intact over RFC 8841 64KiB SCTP default"
+    );
+}

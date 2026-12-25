@@ -37,9 +37,13 @@ pub use reelback_simnet as simnet;
 #[cfg(feature = "baryx")]
 pub use reelback_baryx as baryx;
 
+#[cfg(feature = "derive")]
+pub use reelback_derive::Replicate;
+
 use reelback_core::{
-    ClockDilationController, DesyncPolicy, DualRadiusInterest, InputDelayController,
-    ReconcileThresholds, RollbackConfig, SessionConfigError, SessionMode,
+    ClockDilationController, DesyncPolicy, DualRadiusInterest, InputDelayController, PeerId,
+    ReconcileThresholds, RelayAuthorityTable, RelayConfig, RelayError, RollbackConfig,
+    SessionConfigError, SessionMode,
 };
 
 /// Opinionated preset bundle encapsulating recommended Reelback defaults (ADR-0006).
@@ -184,5 +188,57 @@ impl RoomPreset {
             return Err(SessionConfigError::InvalidPresetConstraint);
         }
         Ok(())
+    }
+}
+
+/// Opinionated Mode C (`SharedRelayAuthority`) preset for zero-physics co-op relay rooms (ADR-0004,
+/// ADR-0006).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RelayPreset {
+    /// Mode C single-owner & bounded-island authority configuration.
+    pub relay: RelayConfig,
+    /// Dual-radius AOI hysteresis policy for relay interest filtering.
+    pub interest: DualRadiusInterest,
+}
+
+impl RelayPreset {
+    /// Default validated Mode C co-op relay preset (single-owner lock, bounded guest islands,
+    /// clamped TTL-decayed collaborator pulls, kinematic envelope sentinel).
+    #[must_use]
+    pub const fn cooperative_relay() -> Self {
+        Self {
+            relay: RelayConfig {
+                max_entities: 2048,
+                max_guest_entities_per_peer: 12,
+                max_island_hops: 2,
+                max_pull_magnitude: 40.0,
+                max_pull_ttl_ticks: 12,
+                max_pulls_per_entity: 8,
+                max_speed_mps: 35.0,
+                kinematic_margin_m: 0.5,
+                guest_lease_duration_us: 4_000_000,
+                topology_barrier_timeout_us: 5_000_000,
+            },
+            interest: DualRadiusInterest::new(120 * 120, 150 * 150),
+        }
+    }
+
+    /// Validates both [`RelayConfig`] and [`DualRadiusInterest`] hysteresis invariants.
+    pub fn validate(&self) -> Result<(), RelayError> {
+        self.relay.validate()?;
+        let min_exit = DualRadiusInterest::new(self.interest.enter_radius_sq, 0).exit_radius_sq;
+        if self.interest.exit_radius_sq < min_exit {
+            return Err(RelayError::InvalidConfig);
+        }
+        Ok(())
+    }
+
+    /// Builds a validated [`RelayAuthorityTable`] rooted at `session_owner`.
+    pub fn build_authority_table(
+        &self,
+        session_owner: PeerId,
+    ) -> Result<RelayAuthorityTable, RelayError> {
+        self.validate()?;
+        RelayAuthorityTable::new(self.relay, session_owner)
     }
 }

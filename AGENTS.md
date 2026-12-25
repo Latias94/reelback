@@ -8,14 +8,16 @@ Cargo invocation per `CARGO_TARGET_DIR` and leave Cargo's default multi-core bui
 ```powershell
 python tools/check_boundaries.py
 cargo fmt --all -- --check
+cargo deny --workspace check
 cargo clippy --workspace --all-targets --all-features -- -D warnings
-cargo nextest run --workspace
-cargo test --workspace --doc
-cargo check --target wasm32-unknown-unknown -p reelback-wire --no-default-features
+cargo nextest run --workspace --all-features
+cargo test --workspace --doc --all-features
 cargo check --target wasm32-unknown-unknown -p reelback-wire --no-default-features --features verim
 cargo check --target wasm32-unknown-unknown -p reelback-core --no-default-features
-cargo check --target wasm32-unknown-unknown -p reelback --no-default-features
-cargo check --target wasm32-unknown-unknown -p reelback-webtransport-web
+cargo check --target wasm32-unknown-unknown -p reelback-relay --no-default-features
+cargo check --target wasm32-unknown-unknown -p reelback-steam --no-default-features
+cargo check --target wasm32-unknown-unknown -p reelback --no-default-features --features derive
+cargo clippy --target wasm32-unknown-unknown -p reelback-webtransport-web -- -D warnings
 ```
 
 For fast inner-loop test feedback, run `cargo nextest run --workspace --profile fast`.
@@ -23,11 +25,12 @@ For fast inner-loop test feedback, run `cargo nextest run --workspace --profile 
 ## Hard Repository Invariants
 
 - **Core purity & `#![no_std]` boundary.** Keep `reelback-wire`, `reelback-core`, `reelback-simnet`,
-  `reelback-baryx`, `reelback-webtransport-web`, and root `reelback` `#![no_std]` (with `alloc`
-  where needed; `reelback-wire` core bit-codec stays allocation-free on caller slices) and keep
-  `#![forbid(unsafe_code)]` on every workspace crate. Keep `tokio`, `wtransport`,
-  `tokio-tungstenite`, `web-sys`, `bevy_ecs`, `wgpu`, `winit`, and `openssl-sys` out of the core
-  and facade dependency graphs (enforced by `tools/check_boundaries.py` and `deny.toml`).
+  `reelback-baryx`, `reelback-relay`, `reelback-steam`, `reelback-webtransport-web`, and root
+  `reelback` `#![no_std]` (with `alloc` where needed; `reelback-wire` core bit-codec stays
+  allocation-free on caller slices) and keep `#![forbid(unsafe_code)]` on every workspace crate.
+  Keep `tokio`, `wtransport`, `tokio-tungstenite`, `str0m`, `web-sys`, `bevy_ecs`, `wgpu`, `winit`,
+  and `openssl-sys` out of the core and facade dependency graphs (enforced by
+  `tools/check_boundaries.py` and `deny.toml`).
 - **Engine & physics extensibility by capability tiers.** Keep `reelback-core` free of any physics
   engine or ECS dependency. Integrate physics engines exclusively through orthogonal traits
   (`ReplicationBridge`, `RollbackBackend`, and optional `NonDestructiveReconcile`,

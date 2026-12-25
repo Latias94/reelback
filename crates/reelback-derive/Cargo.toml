@@ -1,0 +1,21 @@
+[package]
+name = "reelback-derive"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Procedural #[derive(Replicate)] macro generating Reelback ComponentSchema and flat [u32] shadow codecs (ADR-0002)."
+
+[lib]
+proc-macro = true
+
+[dependencies]
+proc-macro2 = { workspace = true }
+quote = { workspace = true }
+syn = { workspace = true, features = ["derive", "parsing", "printing", "proc-macro"] }
+
+[dev-dependencies]
+reelback-wire = { workspace = true, features = ["alloc"] }
+
+[lints]
+workspace = true
