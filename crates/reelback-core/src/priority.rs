@@ -559,33 +559,6 @@ impl PriorityAccumulator {
         self.entries.entry((entity, component)).or_default();
     }
 
-    /// Ranks already-deduplicated candidates by projected priority `(stored + base_relevance)`
-    /// WITHOUT mutating stored starvation debt yet (used for two-phase send-then-commit).
-    fn preview_rank(&mut self, unique_candidates: &[PriorityCandidate]) -> &[ScheduledRecord] {
-        self.scratch.clear();
-        for cand in unique_candidates {
-            let key = (cand.entity, cand.component);
-            let rel = cand.base_relevance.max(1);
-            let existing = self.entries.get(&key).copied().unwrap_or_default();
-            self.scratch.push(ScheduledRecord {
-                entity: cand.entity,
-                component: cand.component,
-                view: cand.view,
-                spawn_gen: cand.spawn_gen,
-                accumulated_priority: existing.accumulated.saturating_add(rel),
-                ticks_unsent: existing.ticks_unsent.saturating_add(1),
-            });
-        }
-        self.scratch.sort_unstable_by(|a, b| {
-            b.accumulated_priority
-                .cmp(&a.accumulated_priority)
-                .then_with(|| b.ticks_unsent.cmp(&a.ticks_unsent))
-                .then_with(|| a.entity.cmp(&b.entity))
-                .then_with(|| a.component.cmp(&b.component))
-        });
-        &self.scratch
-    }
-
     /// Commits one tick's starvation accumulation for deferred (unsent) candidates while resetting
     /// sent candidates to zero.
     fn commit_deferred_and_sent(
@@ -704,7 +677,7 @@ pub struct PackedBatchSummary {
     pub bytes_written: usize,
     /// Number of dirty candidates deferred to a future tick due to MTU or 64-record cap.
     pub deferred_count: usize,
-    /// Number of single records whose encoded size exceeded even an empty datagram at this MTU.
+    /// Number of records in units too large for an empty datagram or its record limit.
     pub oversized_count: usize,
 }
 
@@ -719,6 +692,19 @@ pub struct PreparedRecordTelemetry {
     pub bits_written: u32,
 }
 
+#[derive(Debug)]
+struct RankedCandidate {
+    candidate: PriorityCandidate,
+    group: u32,
+    rank: (u32, u32),
+}
+
+impl RankedCandidate {
+    fn same_unit(&self, other: &Self) -> bool {
+        self.group != 0 && self.group == other.group
+    }
+}
+
 /// Reusable zero-allocation MTU-bounded datagram packer combining [`PriorityAccumulator`],
 /// [`ShadowTable`], and [`PeerReplicationState`] (M4.1).
 ///
@@ -730,6 +716,8 @@ pub struct MtuStateDatagramPacker {
     metas_scratch: Vec<SentRecordMeta>,
     telemetry_scratch: Vec<PreparedRecordTelemetry>,
     candidates_scratch: Vec<PriorityCandidate>,
+    ranked: Vec<RankedCandidate>,
+    group_bytes: Vec<u8>,
     prepared_binding: Option<(PeerId, u32)>,
     deferred_ready: bool,
 }
@@ -742,6 +730,8 @@ impl MtuStateDatagramPacker {
             metas_scratch: Vec::with_capacity(MAX_RECORDS_PER_STATE_BATCH),
             telemetry_scratch: Vec::with_capacity(MAX_RECORDS_PER_STATE_BATCH),
             candidates_scratch: Vec::new(),
+            ranked: Vec::new(),
+            group_bytes: Vec::new(),
             prepared_binding: None,
             deferred_ready: false,
         }
@@ -749,6 +739,9 @@ impl MtuStateDatagramPacker {
 
     /// Pre-reserves candidate scratch buffer so warm ticks perform zero heap allocations.
     pub fn reserve_candidates(&mut self, capacity: usize) {
+        if self.ranked.capacity() < capacity {
+            self.ranked.reserve(capacity - self.ranked.len());
+        }
         if self.candidates_scratch.capacity() < capacity {
             self.candidates_scratch
                 .reserve(capacity - self.candidates_scratch.len());
@@ -781,176 +774,18 @@ impl MtuStateDatagramPacker {
         max_unreliable_payload: usize,
         out_buf: &mut [u8],
     ) -> Result<PackedBatchSummary, ReplicationError> {
-        self.prepared_binding = None;
-        self.deferred_ready = false;
-        self.metas_scratch.clear();
-        self.telemetry_scratch.clear();
-        self.candidates_scratch.clear();
-
-        // 1. Deduplicate ALL candidates and intersect repeated `(entity, component)` ViewMasks
-        //    BEFORE filtering by `needs_send` so a clean `PUBLIC` candidate paired with a dirty
-        //    `OWNER` candidate always intersects to `NONE` regardless of ACK history!
-        for &cand in candidates {
-            if !cand.view.is_valid() {
-                return Err(ReplicationError::Encode(EncodeError::InvalidSchema));
-            }
-            self.candidates_scratch.push(cand);
-        }
-        dedup_candidates_in_place(&mut self.candidates_scratch);
-        self.candidates_scratch.retain(|cand| {
-            cand.view != ViewMask::NONE
-                && peer.needs_send(shadow, cand.entity, cand.component, cand.view)
-        });
-        if self.candidates_scratch.is_empty() {
-            return Ok(PackedBatchSummary {
-                batch_id: 0,
-                record_count: 0,
-                bytes_written: 0,
-                deferred_count: 0,
-                oversized_count: 0,
-            });
-        }
-
-        let mtu = max_unreliable_payload.min(out_buf.len());
-        if mtu < STATE_BATCH_HEADER_BYTES {
-            self.deferred_ready = true;
-            let count = self.candidates_scratch.len();
-            return Ok(PackedBatchSummary {
-                batch_id: 0,
-                record_count: 0,
-                bytes_written: 0,
-                deferred_count: count,
-                oversized_count: count,
-            });
-        }
-
-        // 2. Preview priority ranking without mutating debt until transport accepts the packet.
-        let ranked_len = priority.preview_rank(&self.candidates_scratch).len();
-
-        // 3. Pack highest-priority records within MTU & 64-record limits.
-        let mut cursor = STATE_BATCH_HEADER_BYTES;
-        let max_single_budget = mtu.saturating_sub(STATE_BATCH_HEADER_BYTES);
-        let mut rec_buf = [0u8; MAX_SINGLE_RECORD_BYTES];
-        let mut deferred = 0usize;
-        let mut oversized = 0usize;
-
-        for rank_idx in 0..ranked_len {
-            let Some(&sched) = priority.scratch.get(rank_idx) else {
-                break;
-            };
-            let remaining = mtu.saturating_sub(cursor);
-            if self.metas_scratch.len() >= MAX_RECORDS_PER_STATE_BATCH {
-                deferred += ranked_len - rank_idx;
-                break;
-            }
-            if remaining <= STATE_RECORD_PREFIX_BYTES {
-                if max_single_budget <= STATE_RECORD_PREFIX_BYTES {
-                    oversized += ranked_len - rank_idx;
-                }
-                deferred += ranked_len - rank_idx;
-                break;
-            }
-
-            let mut writer = BitWriter::new(&mut rec_buf);
-            let encoded = peer.encode_component_for_peer(
-                shadow,
-                schemas,
-                sched.entity,
-                sched.component,
-                sched.view,
-                &mut writer,
-            );
-            let (encoding, meta) = match encoded {
-                Ok(pair) => pair,
-                Err(ReplicationError::Encode(EncodeError::BufferFull)) => {
-                    deferred += 1;
-                    oversized += 1;
-                    continue;
-                }
-                Err(e) => {
-                    self.discard_prepared();
-                    return Err(e);
-                }
-            };
-            let bits_written = writer.bits_written() as u32;
-            let payload_len = match writer.finish() {
-                Ok(len) => len,
-                Err(e) => {
-                    self.discard_prepared();
-                    return Err(e.into());
-                }
-            };
-            let total_rec_bytes = STATE_RECORD_PREFIX_BYTES.saturating_add(payload_len);
-            if total_rec_bytes > max_single_budget || payload_len > usize::from(u16::MAX) {
-                deferred += 1;
-                oversized += 1;
-                continue;
-            }
-            if total_rec_bytes > remaining {
-                deferred += 1;
-                continue;
-            }
-
-            let prefix_end = cursor + STATE_RECORD_PREFIX_BYTES;
-            let payload_end = prefix_end + payload_len;
-            if let Some(dst) = out_buf.get_mut(cursor..prefix_end) {
-                let mut p = [0u8; STATE_RECORD_PREFIX_BYTES];
-                p[0..8].copy_from_slice(&sched.entity.network_id.get().to_le_bytes());
-                p[8..12].copy_from_slice(&sched.entity.spawn_incarnation.to_le_bytes());
-                p[12..20].copy_from_slice(&sched.spawn_gen.to_le_bytes());
-                p[20..28].copy_from_slice(&sched.component.0.to_le_bytes());
-                p[28..36].copy_from_slice(&meta.base_rev.to_le_bytes());
-                p[36..44].copy_from_slice(&meta.rev.to_le_bytes());
-                p[44] = sched.view.0;
-                p[45..47].copy_from_slice(&(payload_len as u16).to_le_bytes());
-                dst.copy_from_slice(&p);
-            }
-            if let (Some(dst), Some(src)) = (
-                out_buf.get_mut(prefix_end..payload_end),
-                rec_buf.get(..payload_len),
-            ) {
-                dst.copy_from_slice(src);
-            }
-            cursor = payload_end;
-            self.metas_scratch.push(meta);
-            self.telemetry_scratch.push(PreparedRecordTelemetry {
-                component: sched.component,
-                encoding,
-                bits_written,
-            });
-        }
-
-        if self.metas_scratch.is_empty() {
-            self.deferred_ready = deferred > 0;
-            return Ok(PackedBatchSummary {
-                batch_id: 0,
-                record_count: 0,
-                bytes_written: 0,
-                deferred_count: deferred,
-                oversized_count: oversized,
-            });
-        }
-
-        let batch_id = peer.peek_next_batch_id();
-        let record_count = self.metas_scratch.len();
-        if let Some(hdr) = out_buf.get_mut(0..STATE_BATCH_HEADER_BYTES) {
-            let mut h = [0u8; STATE_BATCH_HEADER_BYTES];
-            h[0] = WIRE_TAG_STATE_BATCH;
-            h[1] = record_count as u8;
-            h[2..6].copy_from_slice(&batch_id.to_le_bytes());
-            h[6..14].copy_from_slice(&tick.get().to_le_bytes());
-            hdr.copy_from_slice(&h);
-        }
-        self.prepared_binding = Some((peer.peer(), batch_id));
-        self.deferred_ready = true;
-
-        Ok(PackedBatchSummary {
-            batch_id,
-            record_count,
-            bytes_written: cursor,
-            deferred_count: deferred,
-            oversized_count: oversized,
-        })
+        self.prepare_grouped(
+            shadow,
+            schemas,
+            peer,
+            priority,
+            None,
+            candidates,
+            tick,
+            max_unreliable_payload,
+            out_buf,
+            |_, _| 0,
+        )
     }
 
     /// Phase 1 compact variant (ADR-0005): encodes dirty scoped candidates using 6–8 byte
@@ -973,12 +808,122 @@ impl MtuStateDatagramPacker {
         max_unreliable_payload: usize,
         out_buf: &mut [u8],
     ) -> Result<PackedBatchSummary, ReplicationError> {
+        self.prepare_compact_grouped_for_peer(
+            shadow,
+            schemas,
+            peer,
+            priority,
+            scoped,
+            candidates,
+            tick,
+            max_unreliable_payload,
+            out_buf,
+            |_, _| 0,
+        )
+    }
+
+    /// Packs all dirty records with the same nonzero group ID atomically, including
+    /// when the batch falls back to full keys. Group zero schedules each record independently.
+    #[allow(clippy::too_many_arguments)]
+    pub fn prepare_compact_grouped_for_peer<G>(
+        &mut self,
+        shadow: &ShadowTable,
+        schemas: &SchemaTable,
+        peer: &PeerReplicationState,
+        priority: &mut PriorityAccumulator,
+        scoped: &ScopedEntities,
+        candidates: &[PriorityCandidate],
+        tick: CompletedTick,
+        max_unreliable_payload: usize,
+        out_buf: &mut [u8],
+        group_of: G,
+    ) -> Result<PackedBatchSummary, ReplicationError>
+    where
+        G: Fn(EntityKey, ComponentId) -> u32,
+    {
+        self.prepare_grouped(
+            shadow,
+            schemas,
+            peer,
+            priority,
+            Some(scoped),
+            candidates,
+            tick,
+            max_unreliable_payload,
+            out_buf,
+            group_of,
+        )
+    }
+
+    /// Project starvation debt without committing it until the transport accepts the batch.
+    fn rank_units(
+        &mut self,
+        priority: &PriorityAccumulator,
+        group_of: impl Fn(EntityKey, ComponentId) -> u32,
+    ) {
+        self.ranked.clear();
+        let mut grouped = false;
+        for &candidate in &self.candidates_scratch {
+            let (score, ticks) = priority
+                .inspect(candidate.entity, candidate.component)
+                .unwrap_or_default();
+            let group = group_of(candidate.entity, candidate.component);
+            grouped |= group != 0;
+            self.ranked.push(RankedCandidate {
+                candidate,
+                group,
+                rank: (
+                    score.saturating_add(candidate.base_relevance.max(1)),
+                    ticks.saturating_add(1),
+                ),
+            });
+        }
+        if grouped {
+            self.ranked.sort_unstable_by_key(|item| item.group);
+            for unit in self.ranked.chunk_by_mut(RankedCandidate::same_unit) {
+                if unit.len() > 1
+                    && let Some(best) = unit.iter().map(|item| item.rank).max()
+                {
+                    for item in unit {
+                        item.rank = best;
+                    }
+                }
+            }
+        }
+        self.ranked.sort_unstable_by_key(|item| {
+            (
+                core::cmp::Reverse(item.rank),
+                item.group,
+                item.candidate.entity,
+                item.candidate.component,
+            )
+        });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_grouped<G>(
+        &mut self,
+        shadow: &ShadowTable,
+        schemas: &SchemaTable,
+        peer: &PeerReplicationState,
+        priority: &mut PriorityAccumulator,
+        scoped: Option<&ScopedEntities>,
+        candidates: &[PriorityCandidate],
+        tick: CompletedTick,
+        max_unreliable_payload: usize,
+        out_buf: &mut [u8],
+        group_of: G,
+    ) -> Result<PackedBatchSummary, ReplicationError>
+    where
+        G: Fn(EntityKey, ComponentId) -> u32,
+    {
         self.prepared_binding = None;
         self.deferred_ready = false;
         self.metas_scratch.clear();
         self.telemetry_scratch.clear();
         self.candidates_scratch.clear();
 
+        // Intersect duplicate views before filtering clean records.
         for &cand in candidates {
             if !cand.view.is_valid() {
                 return Err(ReplicationError::Encode(EncodeError::InvalidSchema));
@@ -1000,25 +945,6 @@ impl MtuStateDatagramPacker {
             });
         }
 
-        // Verify every dirty candidate has a compact slot & schema index; otherwise fall back to
-        // full-key `0x53` batch encoding cleanly.
-        let all_compact = self.candidates_scratch.iter().all(|cand| {
-            scoped.slot_for(cand.entity).is_some()
-                && schemas.compact_index(cand.component).is_some()
-        });
-        if !all_compact {
-            return self.prepare_for_peer(
-                shadow,
-                schemas,
-                peer,
-                priority,
-                candidates,
-                tick,
-                max_unreliable_payload,
-                out_buf,
-            );
-        }
-
         let mtu = max_unreliable_payload.min(out_buf.len());
         if mtu < STATE_BATCH_HEADER_BYTES {
             self.deferred_ready = true;
@@ -1032,116 +958,130 @@ impl MtuStateDatagramPacker {
             });
         }
 
-        let ranked_len = priority.preview_rank(&self.candidates_scratch).len();
-
+        // Choose a single wire format for the entire batch before scheduling groups.
+        let compact = scoped.filter(|scope| {
+            self.candidates_scratch.iter().all(|cand| {
+                scope.slot_for(cand.entity).is_some()
+                    && schemas.compact_index(cand.component).is_some()
+            })
+        });
+        self.rank_units(priority, group_of);
         let mut cursor = STATE_BATCH_HEADER_BYTES;
-        let max_single_budget = mtu.saturating_sub(STATE_BATCH_HEADER_BYTES);
+        let max_single_budget = mtu - STATE_BATCH_HEADER_BYTES;
+        let min_prefix = if compact.is_some() {
+            COMPACT_STATE_RECORD_MIN_PREFIX_BYTES
+        } else {
+            STATE_RECORD_PREFIX_BYTES
+        };
         let mut rec_buf = [0u8; MAX_SINGLE_RECORD_BYTES];
-        let mut prefix_buf = [0u8; COMPACT_STATE_RECORD_MAX_PREFIX_BYTES];
-        let mut deferred = 0usize;
-        let mut oversized = 0usize;
-
-        for rank_idx in 0..ranked_len {
-            let Some(&sched) = priority.scratch.get(rank_idx) else {
-                break;
-            };
-            let remaining = mtu.saturating_sub(cursor);
-            if self.metas_scratch.len() >= MAX_RECORDS_PER_STATE_BATCH {
-                deferred += ranked_len - rank_idx;
-                break;
+        let mut prefix = [0u8; STATE_RECORD_PREFIX_BYTES];
+        let mut oversized = 0;
+        for unit in self.ranked.chunk_by(RankedCandidate::same_unit) {
+            if unit.len() > MAX_RECORDS_PER_STATE_BATCH || max_single_budget <= min_prefix {
+                oversized += unit.len();
+                continue;
             }
-            if remaining <= COMPACT_STATE_RECORD_MIN_PREFIX_BYTES {
-                if max_single_budget <= COMPACT_STATE_RECORD_MIN_PREFIX_BYTES {
-                    oversized += ranked_len - rank_idx;
+            let before = self.metas_scratch.len();
+            let slots_fit = before + unit.len() <= MAX_RECORDS_PER_STATE_BATCH;
+            if unit.first().is_some_and(|item| item.group == 0)
+                && (!slots_fit || mtu - cursor <= min_prefix)
+            {
+                continue;
+            }
+            // Stage multi-record units so a rejected group leaves even the unused
+            // tail of the caller's buffer untouched. Singletons write directly.
+            let stage = unit.len() > 1;
+            if stage {
+                self.group_bytes.clear();
+                self.group_bytes.reserve(max_single_budget.min(
+                    MAX_RECORDS_PER_STATE_BATCH
+                        * (STATE_RECORD_PREFIX_BYTES + MAX_SINGLE_RECORD_BYTES),
+                ));
+            }
+            let mut bytes = 0;
+            let mut too_large = false;
+            for item in unit {
+                let cand = item.candidate;
+                let mut writer = BitWriter::new(&mut rec_buf);
+                let (encoding, meta) = match peer.encode_component_for_peer(
+                    shadow,
+                    schemas,
+                    cand.entity,
+                    cand.component,
+                    cand.view,
+                    &mut writer,
+                ) {
+                    Ok(pair) => pair,
+                    Err(ReplicationError::Encode(EncodeError::BufferFull)) => {
+                        too_large = true;
+                        break;
+                    }
+                    Err(e) => {
+                        self.discard_prepared();
+                        return Err(e);
+                    }
+                };
+                let bits_written = writer.bits_written() as u32;
+                let payload_len = match writer.finish() {
+                    Ok(len) => len,
+                    Err(e) => {
+                        self.discard_prepared();
+                        return Err(e.into());
+                    }
+                };
+                let Some(prefix_len) =
+                    encode_record_prefix(compact, schemas, cand, &meta, payload_len, &mut prefix)
+                else {
+                    too_large = true;
+                    break;
+                };
+                bytes += prefix_len + payload_len;
+                if bytes > max_single_budget {
+                    too_large = true;
+                    break;
                 }
-                deferred += ranked_len - rank_idx;
-                break;
-            }
-            let Some(slot) = scoped.slot_for(sched.entity) else {
-                deferred += 1;
-                continue;
-            };
-            let Some(schema_idx) = schemas.compact_index(sched.component) else {
-                deferred += 1;
-                continue;
-            };
-
-            let mut writer = BitWriter::new(&mut rec_buf);
-            let encoded = peer.encode_component_for_peer(
-                shadow,
-                schemas,
-                sched.entity,
-                sched.component,
-                sched.view,
-                &mut writer,
-            );
-            let (encoding, meta) = match encoded {
-                Ok(pair) => pair,
-                Err(ReplicationError::Encode(EncodeError::BufferFull)) => {
-                    deferred += 1;
-                    oversized += 1;
+                // Keep measuring after running out of room to distinguish deferral
+                // from a group that would exceed even an empty datagram.
+                if !slots_fit || bytes > mtu - cursor {
                     continue;
                 }
-                Err(e) => {
-                    self.discard_prepared();
-                    return Err(e);
+                let (Some(header), Some(payload)) =
+                    (prefix.get(..prefix_len), rec_buf.get(..payload_len))
+                else {
+                    too_large = true;
+                    break;
+                };
+                if stage {
+                    self.group_bytes.extend_from_slice(header);
+                    self.group_bytes.extend_from_slice(payload);
+                } else if let Some((head, body)) = out_buf
+                    .get_mut(cursor..cursor + bytes)
+                    .and_then(|record| record.split_at_mut_checked(prefix_len))
+                {
+                    head.copy_from_slice(header);
+                    body.copy_from_slice(payload);
                 }
-            };
-            let bits_written = writer.bits_written() as u32;
-            let payload_len = match writer.finish() {
-                Ok(len) => len,
-                Err(e) => {
-                    self.discard_prepared();
-                    return Err(e.into());
+                self.metas_scratch.push(meta);
+                self.telemetry_scratch.push(PreparedRecordTelemetry {
+                    component: cand.component,
+                    encoding,
+                    bits_written,
+                });
+            }
+            if too_large {
+                oversized += unit.len();
+            }
+            if self.metas_scratch.len() - before == unit.len() {
+                if stage && let Some(dst) = out_buf.get_mut(cursor..cursor + bytes) {
+                    dst.copy_from_slice(&self.group_bytes);
                 }
-            };
-            let Some(prefix_len) = encode_compact_record_prefix(
-                slot,
-                sched.view,
-                schema_idx,
-                meta.base_rev,
-                meta.rev,
-                payload_len,
-                &mut prefix_buf,
-            ) else {
-                deferred += 1;
-                oversized += 1;
-                continue;
-            };
-            let total_rec_bytes = prefix_len.saturating_add(payload_len);
-            if total_rec_bytes > max_single_budget || payload_len > MAX_SINGLE_RECORD_BYTES {
-                deferred += 1;
-                oversized += 1;
-                continue;
+                cursor += bytes;
+            } else {
+                self.metas_scratch.truncate(before);
+                self.telemetry_scratch.truncate(before);
             }
-            if total_rec_bytes > remaining {
-                deferred += 1;
-                continue;
-            }
-
-            let prefix_end = cursor + prefix_len;
-            let payload_end = prefix_end + payload_len;
-            if let (Some(dst), Some(src)) = (
-                out_buf.get_mut(cursor..prefix_end),
-                prefix_buf.get(..prefix_len),
-            ) {
-                dst.copy_from_slice(src);
-            }
-            if let (Some(dst), Some(src)) = (
-                out_buf.get_mut(prefix_end..payload_end),
-                rec_buf.get(..payload_len),
-            ) {
-                dst.copy_from_slice(src);
-            }
-            cursor = payload_end;
-            self.metas_scratch.push(meta);
-            self.telemetry_scratch.push(PreparedRecordTelemetry {
-                component: sched.component,
-                encoding,
-                bits_written,
-            });
         }
-
+        let deferred = self.ranked.len() - self.metas_scratch.len();
         if self.metas_scratch.is_empty() {
             self.deferred_ready = deferred > 0;
             return Ok(PackedBatchSummary {
@@ -1157,7 +1097,11 @@ impl MtuStateDatagramPacker {
         let record_count = self.metas_scratch.len();
         if let Some(hdr) = out_buf.get_mut(0..STATE_BATCH_HEADER_BYTES) {
             let mut h = [0u8; STATE_BATCH_HEADER_BYTES];
-            h[0] = WIRE_TAG_STATE_BATCH_COMPACT;
+            h[0] = if compact.is_some() {
+                WIRE_TAG_STATE_BATCH_COMPACT
+            } else {
+                WIRE_TAG_STATE_BATCH
+            };
             h[1] = record_count as u8;
             h[2..6].copy_from_slice(&batch_id.to_le_bytes());
             h[6..14].copy_from_slice(&tick.get().to_le_bytes());
@@ -1789,6 +1733,36 @@ pub fn decode_compact_state_batch_datagram(
     Ok((header, applied_mask))
 }
 
+fn encode_record_prefix(
+    compact: Option<&ScopedEntities>,
+    schemas: &SchemaTable,
+    cand: PriorityCandidate,
+    meta: &SentRecordMeta,
+    payload_len: usize,
+    dst: &mut [u8; STATE_RECORD_PREFIX_BYTES],
+) -> Option<usize> {
+    if let Some(scope) = compact {
+        return encode_compact_record_prefix(
+            scope.slot_for(cand.entity)?,
+            cand.view,
+            schemas.compact_index(cand.component)?,
+            meta.base_rev,
+            meta.rev,
+            payload_len,
+            dst,
+        );
+    }
+    dst[0..8].copy_from_slice(&cand.entity.network_id.get().to_le_bytes());
+    dst[8..12].copy_from_slice(&cand.entity.spawn_incarnation.to_le_bytes());
+    dst[12..20].copy_from_slice(&cand.spawn_gen.to_le_bytes());
+    dst[20..28].copy_from_slice(&cand.component.0.to_le_bytes());
+    dst[28..36].copy_from_slice(&meta.base_rev.to_le_bytes());
+    dst[36..44].copy_from_slice(&meta.rev.to_le_bytes());
+    dst[44] = cand.view.0;
+    dst[45..47].copy_from_slice(&u16::try_from(payload_len).ok()?.to_le_bytes());
+    Some(STATE_RECORD_PREFIX_BYTES)
+}
+
 fn encode_compact_record_prefix(
     slot: SessionEntitySlot,
     view: ViewMask,
@@ -1796,7 +1770,7 @@ fn encode_compact_record_prefix(
     base_rev: u64,
     record_rev: u64,
     payload_len: usize,
-    dst: &mut [u8; COMPACT_STATE_RECORD_MAX_PREFIX_BYTES],
+    dst: &mut [u8; STATE_RECORD_PREFIX_BYTES],
 ) -> Option<usize> {
     if !view.is_valid() || view == ViewMask::NONE || record_rev == 0 {
         return None;

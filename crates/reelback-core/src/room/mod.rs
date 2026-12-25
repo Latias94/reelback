@@ -6,6 +6,7 @@
 mod baseline;
 mod client;
 mod input_buffer;
+mod prediction;
 mod server;
 mod wire;
 
@@ -20,6 +21,9 @@ use crate::transport::{DisconnectReason, Lane, PayloadLimits};
 
 pub use client::ClientRoom;
 pub use input_buffer::{InputIngestOutcome, PeerInputBuffer, PeerInputBufferConfig};
+pub use prediction::{
+    PredictedCorrectionResult, PredictedEntityController, PredictedPose, SyncTier,
+};
 pub use server::ServerRoom;
 
 /// Wire tag on `Lane::ReliableOrdered` carrying client readiness + 32-byte schema fingerprint.

@@ -152,6 +152,7 @@ impl StateBatchSink for TestDecodeSink {
 }
 
 mod baseline_fuzz;
+mod host_ergonomics_m5;
 mod priority_packing;
 mod room_lifecycle;
 mod typed_api;
