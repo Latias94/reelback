@@ -24,7 +24,7 @@ members = [
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.88"
+rust-version = "1.95"
 license = "MIT OR Apache-2.0"
 
 [workspace.lints.rust]
@@ -43,7 +43,7 @@ reelback-core = { version = "0.1.0", path = "crates/reelback-core", default-feat
 reelback-simnet = { version = "0.1.0", path = "crates/reelback-simnet", default-features = false }
 reelback-baryx = { version = "0.1.0", path = "crates/reelback-baryx", default-features = false }
 reelback-webtransport-native = { version = "0.1.0", path = "crates/reelback-webtransport-native" }
-blake3 = { version = "1.8", default-features = false, features = ["pure"] }
+blake3 = { version = "1.8.9", default-features = false, features = ["pure"] }
 verim = { version = "0.2.0", default-features = false }
 baryx-foundation = { version = "0.2.0", default-features = false }
 baryx-core = { version = "0.2.0", default-features = false }
@@ -51,14 +51,14 @@ baryx-2d = { version = "0.2.0", default-features = false }
 baryx-3d = { version = "0.2.0", default-features = false }
 baryx-character = { version = "0.2.0", default-features = false }
 baryx-vehicle = { version = "0.2.0", default-features = false }
-tokio = { version = "1.45", default-features = false }
+tokio = { version = "1.55", default-features = false }
 wtransport = { version = "0.7.2", default-features = false, features = ["self-signed", "ring"] }
 tokio-tungstenite = { version = "0.30.0", default-features = false }
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
-futures-util = { version = "0.3.31", default-features = false }
-wasm-bindgen = { version = "0.2", default-features = false }
-js-sys = { version = "0.3", default-features = false }
-web-sys = { version = "0.3", default-features = false }
+rustls = { version = "0.23.49", default-features = false, features = ["ring", "std", "tls12"] }
+futures-util = { version = "0.3.34", default-features = false }
+wasm-bindgen = { version = "0.2.131", default-features = false }
+js-sys = { version = "0.3.108", default-features = false }
+web-sys = { version = "0.3.108", default-features = false }
 
 [features]
 default = ["std", "simnet"]
