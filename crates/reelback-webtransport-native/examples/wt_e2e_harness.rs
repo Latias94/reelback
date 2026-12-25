@@ -71,7 +71,7 @@ fn main() {
     while start.elapsed() < Duration::from_secs(20) {
         let now = Timestamp::from_micros(start.elapsed().as_micros() as u64);
         events.clear();
-        wt_server.poll(now, &mut events, PollBudget::default());
+        let _ = wt_server.poll(now, &mut events, PollBudget::default());
 
         let mut saw_disconnect = false;
         for ev in events.drain(..) {

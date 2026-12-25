@@ -1298,7 +1298,13 @@ impl<A: AuthHook> UdpServerCore<A> {
 
         // Client proved live possession of `psk` + `server_session_salt` + `client_connect_tag`.
         let peer_id = if self.sessions.len() >= self.config.max_sessions {
-            self.reject_pending(data_conn_id, from, &pending.data_keys, CODE_SERVER_FULL, now);
+            self.reject_pending(
+                data_conn_id,
+                from,
+                &pending.data_keys,
+                CODE_SERVER_FULL,
+                now,
+            );
             self.rx_scratch = plaintext;
             return;
         } else {
@@ -1317,7 +1323,13 @@ impl<A: AuthHook> UdpServerCore<A> {
             .id_alloc
             .alloc_unused(|idx| active_sessions.keys().any(|s| s.index == idx))
         else {
-            self.reject_pending(data_conn_id, from, &pending.data_keys, CODE_SERVER_FULL, now);
+            self.reject_pending(
+                data_conn_id,
+                from,
+                &pending.data_keys,
+                CODE_SERVER_FULL,
+                now,
+            );
             self.rx_scratch = plaintext;
             return;
         };
@@ -1781,8 +1793,9 @@ impl UdpClientCore {
             dst.copy_from_slice(&auth_len.to_le_bytes());
         }
 
-        let mut pkt =
-            Vec::with_capacity(CLIENT_CONNECT_HEADER_BYTES + self.auth_payload.len() + AEAD_TAG_BYTES);
+        let mut pkt = Vec::with_capacity(
+            CLIENT_CONNECT_HEADER_BYTES + self.auth_payload.len() + AEAD_TAG_BYTES,
+        );
         pkt.extend_from_slice(&aad);
         pkt.extend_from_slice(&self.auth_payload);
         let ct_slice = pkt.get_mut(CLIENT_CONNECT_HEADER_BYTES..)?;
@@ -1946,13 +1959,8 @@ impl UdpClientCore {
             }
             ClientPhase::Connected(mut sess) => {
                 if sess.keys.conn_id() == conn_id {
-                    let outcome = sess.receive_data_packet(
-                        from,
-                        data,
-                        now,
-                        &self.config,
-                        &mut self.events,
-                    );
+                    let outcome =
+                        sess.receive_data_packet(from, data, now, &self.config, &mut self.events);
                     if let Some(reason) = outcome.remote_disconnect {
                         self.phase = ClientPhase::Closed;
                         self.events.push_back(TransportEvent::Disconnected {
@@ -2098,8 +2106,7 @@ impl TransportDriver for UdpClientCore {
                 ..
             } => {
                 let retry_at = last_sent_at.saturating_add_micros(self.config.handshake_retry_us);
-                let timeout_at =
-                    started_at.saturating_add_micros(self.config.handshake_timeout_us);
+                let timeout_at = started_at.saturating_add_micros(self.config.handshake_timeout_us);
                 Some(if retry_at < timeout_at {
                     retry_at
                 } else {

@@ -155,6 +155,7 @@ pub use reelback_wire as wire;
 pub use relay::{
     AuthorityLease, BarrierTimeoutReport, CollaboratorPull, KinematicSample, OwnerPullBatch,
     PeerDisconnectReport, RelayAuthorityTable, RelayConfig, RelayError, TopologyBarrier,
+    UnregisterOutcome,
 };
 pub use replication::{
     ConfirmationCutPart, ConfirmationCutTracker, DefaultAllowVetoPolicy, DualRadiusInterest,

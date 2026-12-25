@@ -234,6 +234,7 @@ pub fn run_mode_c_seed(seed: u64, ticks: u64, profile: LinkProfile, trigger_fail
                             &RelayWireMessage::StateUpdate {
                                 entity: ent,
                                 authority_epoch: ent_auth_epoch,
+                                state_seq: t as u32,
                                 teleport_epoch: ent_tp_epoch,
                                 position_m: [pos[0] + 500.0, pos[1], pos[2]],
                                 payload: vec![0xDE, 0xAD],
@@ -248,6 +249,7 @@ pub fn run_mode_c_seed(seed: u64, ticks: u64, profile: LinkProfile, trigger_fail
                             &RelayWireMessage::StateUpdate {
                                 entity: ent,
                                 authority_epoch: ent_auth_epoch,
+                                state_seq: t as u32,
                                 teleport_epoch: ent_tp_epoch,
                                 position_m: *pos,
                                 payload: vec![(t & 0xFF) as u8; 16],

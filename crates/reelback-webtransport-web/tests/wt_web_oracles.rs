@@ -510,7 +510,7 @@ fn strict_budget_coalesces_mtu_and_returns_credit_only_after_delivery() {
             now,
         );
     }
-    d.poll(now, &mut events, zero);
+    let _ = d.poll(now, &mut events, zero);
     assert!(
         matches!(events.as_slice(),[TransportEvent::Connected{peer_id:None,..}, TransportEvent::PayloadLimitsChanged{limits,..}] if limits.max_unreliable_payload==0)
     );
@@ -546,10 +546,10 @@ fn strict_budget_coalesces_mtu_and_returns_credit_only_after_delivery() {
         d.pop_worker_command(),
         Some(WorkerCommand::GrantRxCredit { count: 1 })
     );
-    d.poll(now, &mut events, PollBudget::default());
+    let _ = d.poll(now, &mut events, PollBudget::default());
     d.disconnect(sid, DisconnectReason::LocalClose(0));
     events.clear();
-    d.poll(now, &mut events, zero);
+    let _ = d.poll(now, &mut events, zero);
     assert!(matches!(
         events.as_slice(),
         [TransportEvent::Disconnected { .. }]
@@ -622,7 +622,7 @@ fn mtu_jitter_cannot_spend_the_last_reliable_credit() {
         now,
     );
     let mut events = vec![];
-    core.poll(now, &mut events, PollBudget::default());
+    let _ = core.poll(now, &mut events, PollBudget::default());
     assert!(
         matches!(events.as_slice(),[TransportEvent::Connected{..},TransportEvent::Message(m),TransportEvent::PayloadLimitsChanged{limits,..}] if m.payload==[42] && limits.max_unreliable_payload==700)
     );

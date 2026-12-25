@@ -49,7 +49,7 @@ fn pump_virtual(
             server.receive_datagram(client_addr, &d.payload, now);
         }
     }
-    server.poll(now, server_events, PollBudget::default());
+    let _ = server.poll(now, server_events, PollBudget::default());
 
     let mut s2c_idx = 0usize;
     for d in server.drain_outbound() {
@@ -58,7 +58,7 @@ fn pump_virtual(
             client.receive_datagram(server_addr, &d.payload, now);
         }
     }
-    client.poll(now, client_events, PollBudget::default());
+    let _ = client.poll(now, client_events, PollBudget::default());
 }
 
 #[test]
@@ -273,7 +273,7 @@ fn anti_amplification_cookie_rotation_and_zero_pre_auth_state() {
         Timestamp::from_micros(10_015_000),
     );
     let mut client_connect_evs = Vec::new();
-    client.poll(
+    let _ = client.poll(
         Timestamp::from_micros(10_015_000),
         &mut client_connect_evs,
         PollBudget::default(),
@@ -402,7 +402,7 @@ fn anti_replay_window_and_unauthenticated_high_seq_dos_defense() {
     // Authentic packet `seq = 1` MUST still succeed!
     server.receive_datagram(client_addr, &real_pkt.payload, Timestamp::from_millis(56));
     sev.clear();
-    server.poll(Timestamp::from_millis(56), &mut sev, PollBudget::default());
+    let _ = server.poll(Timestamp::from_millis(56), &mut sev, PollBudget::default());
     assert!(sev.iter().any(|e| matches!(
         e,
         TransportEvent::Message(m) if m.lane == Lane::UnreliableFast && m.payload == b"pkt-1"
@@ -411,7 +411,7 @@ fn anti_replay_window_and_unauthenticated_high_seq_dos_defense() {
     // Replaying `real_pkt` MUST be rejected!
     server.receive_datagram(client_addr, &real_pkt.payload, Timestamp::from_millis(57));
     sev.clear();
-    server.poll(Timestamp::from_millis(57), &mut sev, PollBudget::default());
+    let _ = server.poll(Timestamp::from_millis(57), &mut sev, PollBudget::default());
     assert!(sev.is_empty());
 }
 
@@ -595,8 +595,8 @@ fn real_os_udp_socket_loopback_and_transport_mux_interop() {
         let t = now();
         sev.clear();
         cev.clear();
-        mux.poll(t, &mut sev, PollBudget::default());
-        client.poll(t, &mut cev, PollBudget::default());
+        let _ = mux.poll(t, &mut sev, PollBudget::default());
+        let _ = client.poll(t, &mut cev, PollBudget::default());
 
         for ev in &sev {
             if let TransportEvent::Connected {
@@ -649,8 +649,8 @@ fn real_os_udp_socket_loopback_and_transport_mux_interop() {
         let t = now();
         sev.clear();
         cev.clear();
-        client.poll(t, &mut cev, PollBudget::default());
-        mux.poll(t, &mut sev, PollBudget::default());
+        let _ = client.poll(t, &mut cev, PollBudget::default());
+        let _ = mux.poll(t, &mut sev, PollBudget::default());
 
         for ev in &sev {
             if let TransportEvent::Message(m) = ev {
@@ -686,7 +686,7 @@ fn real_os_udp_socket_loopback_and_transport_mux_interop() {
     let mut server_saw_disconnect = false;
     for _ in 0..100 {
         sev.clear();
-        mux.poll(now(), &mut sev, PollBudget::default());
+        let _ = mux.poll(now(), &mut sev, PollBudget::default());
         if sev.iter().any(|e| {
             matches!(
                 e,
@@ -783,7 +783,7 @@ fn audit_p0_post_disconnect_replay_blocked_and_ordered_hol_never_deadlocks() {
 
     let mut sev = Vec::new();
     let mut cev = Vec::new();
-    server.poll(Timestamp::from_millis(25), &mut sev, PollBudget::default());
+    let _ = server.poll(Timestamp::from_millis(25), &mut sev, PollBudget::default());
     let server_sid = sev
         .iter()
         .find_map(|e| match e {
@@ -798,7 +798,7 @@ fn audit_p0_post_disconnect_replay_blocked_and_ordered_hol_never_deadlocks() {
         &auth_accept.payload,
         Timestamp::from_millis(28),
     );
-    client.poll(Timestamp::from_millis(28), &mut cev, PollBudget::default());
+    let _ = client.poll(Timestamp::from_millis(28), &mut cev, PollBudget::default());
     assert!(
         cev.iter()
             .any(|e| matches!(e, TransportEvent::Connected { .. }))
@@ -833,7 +833,7 @@ fn audit_p0_post_disconnect_replay_blocked_and_ordered_hol_never_deadlocks() {
         let now = Timestamp::from_millis(30 + step * 20);
         sev.clear();
         cev.clear();
-        client.poll(now, &mut cev, PollBudget::default());
+        let _ = client.poll(now, &mut cev, PollBudget::default());
         for d in client.drain_outbound() {
             if !dropped_first {
                 dropped_first = true;
@@ -841,7 +841,7 @@ fn audit_p0_post_disconnect_replay_blocked_and_ordered_hol_never_deadlocks() {
             }
             server.receive_datagram(client_addr, &d.payload, now);
         }
-        server.poll(now, &mut sev, PollBudget::default());
+        let _ = server.poll(now, &mut sev, PollBudget::default());
         for ev in &sev {
             if let TransportEvent::Message(m) = ev
                 && m.lane == Lane::ReliableOrdered
@@ -900,7 +900,7 @@ fn audit_p0_post_disconnect_replay_blocked_and_ordered_hol_never_deadlocks() {
     let replay_accept_retry = server.drain_outbound().pop().unwrap();
     assert_eq!(replay_accept_retry.payload, replay_accept.payload);
     // Expires automatically after `handshake_timeout_us`.
-    server.poll(
+    let _ = server.poll(
         Timestamp::from_millis(2700),
         &mut sev,
         PollBudget::default(),
@@ -1018,7 +1018,7 @@ fn ordered_multipart_never_silently_evicts_past_bulk_ttl_and_enforces_unified_bu
         let now = Timestamp::from_millis(50 + step * 50);
         sev.clear();
         cev.clear();
-        client.poll(now, &mut cev, PollBudget::default());
+        let _ = client.poll(now, &mut cev, PollBudget::default());
         for d in client.drain_outbound() {
             if !dropped_first {
                 dropped_first = true;
@@ -1026,7 +1026,7 @@ fn ordered_multipart_never_silently_evicts_past_bulk_ttl_and_enforces_unified_bu
             }
             server.receive_datagram(client_addr, &d.payload, now);
         }
-        server.poll(now, &mut sev, PollBudget::default());
+        let _ = server.poll(now, &mut sev, PollBudget::default());
         for ev in &sev {
             match ev {
                 TransportEvent::Message(m) if m.lane == Lane::ReliableOrdered => {
@@ -1068,12 +1068,8 @@ fn p0_fallback_ratchets_client_nonce_and_lost_auth_reject_recovers_cached() {
     );
     let hello1 = client.drain_outbound().pop().unwrap();
     let nonce1 = hello1.payload[1..25].to_vec();
-    let fake_ch = reelback_udp::wire::encode_cookie_challenge(
-        1,
-        &[0x12u8; 24],
-        &[0xAAu8; 24],
-        &[0xFFu8; 16],
-    );
+    let fake_ch =
+        reelback_udp::wire::encode_cookie_challenge(1, &[0x12u8; 24], &[0xAAu8; 24], &[0xFFu8; 16]);
     client.receive_datagram(server_addr, &fake_ch, Timestamp::from_millis(10));
     let _connect1 = client.drain_outbound().pop().unwrap();
 
@@ -1081,7 +1077,7 @@ fn p0_fallback_ratchets_client_nonce_and_lost_auth_reject_recovers_cached() {
     let mut cev = Vec::new();
     let mut fallback_hello = None;
     for step in 1u64..=4 {
-        client.poll(
+        let _ = client.poll(
             Timestamp::from_millis(10 + step * 210),
             &mut cev,
             PollBudget::default(),

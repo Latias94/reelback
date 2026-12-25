@@ -156,7 +156,9 @@ async fn serve(
                 .filter(|line| !line.contains(&b'\r') && !line.contains(&b'\n'));
             break match line {
                 Some(b"GET /cert-hash HTTP/1.1" | b"GET /cert-hash HTTP/1.0") => ok_response,
-                Some(b"OPTIONS /cert-hash HTTP/1.1" | b"OPTIONS /cert-hash HTTP/1.0") => RESPONSE_204,
+                Some(b"OPTIONS /cert-hash HTTP/1.1" | b"OPTIONS /cert-hash HTTP/1.0") => {
+                    RESPONSE_204
+                }
                 _ => RESPONSE_404,
             };
         }

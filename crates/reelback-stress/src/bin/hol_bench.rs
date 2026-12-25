@@ -108,7 +108,7 @@ fn run_client_side(
     while start.elapsed() < Duration::from_secs(10) {
         let t = now();
         cev.clear();
-        client.poll(t, &mut cev, budget);
+        let _ = client.poll(t, &mut cev, budget);
         if cev
             .iter()
             .any(|e| matches!(e, TransportEvent::Connected { .. }))
@@ -146,7 +146,7 @@ fn run_client_side(
         }
 
         cev.clear();
-        client.poll(t, &mut cev, budget);
+        let _ = client.poll(t, &mut cev, budget);
         for ev in &cev {
             if let TransportEvent::Message(msg) = ev {
                 match msg.lane {
@@ -203,7 +203,7 @@ fn pump_server(
         max_bytes: 4 * 1024 * 1024,
     };
     evs.clear();
-    srv.poll(t, evs, budget);
+    let _ = srv.poll(t, evs, budget);
     for ev in evs.drain(..) {
         match ev {
             TransportEvent::Message(msg)

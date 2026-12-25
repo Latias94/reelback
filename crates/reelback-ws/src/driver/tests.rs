@@ -96,7 +96,7 @@ async fn churn_reclaims_sessions_and_discards_stale_generations() {
             assert!(tx.send(event).await.is_ok());
         }
         let mut events = Vec::new();
-        core.poll(Timestamp::ZERO, &mut events, budget(0));
+        let _ = core.poll(Timestamp::ZERO, &mut events, budget(0));
         assert!(matches!(
             events.as_slice(),
             [
@@ -124,9 +124,9 @@ async fn cancellation_drops_staged_ready_and_delivers_one_terminal() {
     client.disconnect(session_id, DisconnectReason::LocalClose(5));
     assert!(tx.send(ready(&tx, session_id).0).await.is_err());
     let mut events = Vec::new();
-    client.poll(Timestamp::ZERO, &mut events, budget(0));
+    let _ = client.poll(Timestamp::ZERO, &mut events, budget(0));
     client.disconnect(session_id, DisconnectReason::LocalClose(6));
-    client.poll(Timestamp::ZERO, &mut events, budget(0));
+    let _ = client.poll(Timestamp::ZERO, &mut events, budget(0));
     assert!(matches!(
         events.as_slice(),
         [TransportEvent::Disconnected {
@@ -199,9 +199,9 @@ async fn inbound_credits_span_staging_and_leave_control_headroom() {
             .is_ok()
     );
     let mut events = Vec::new();
-    core.poll(Timestamp::ZERO, &mut events, budget(0));
+    let _ = core.poll(Timestamp::ZERO, &mut events, budget(0));
     assert_eq!(events.len(), 2);
-    core.poll(Timestamp::ZERO, &mut events, budget(32));
+    let _ = core.poll(Timestamp::ZERO, &mut events, budget(32));
     assert!(tx.send(inbound(id, 32)).await.is_ok());
 }
 
@@ -328,7 +328,7 @@ async fn slow_auth_and_queued_wait_share_deadline_without_stalling_runtime() -> 
         assert!(tx.send(ready(&tx, id).0).await.is_ok());
         assert!(tx.send(inbound(id, 3)).await.is_ok());
         let mut events = Vec::new();
-        core.poll(Timestamp::ZERO, &mut events, budget(3));
+        let _ = core.poll(Timestamp::ZERO, &mut events, budget(3));
         assert_eq!(events.len(), 2);
         assert!(Deadline::now() < deadline);
     };
@@ -462,7 +462,7 @@ async fn in_memory_handshake_and_stalled_reliable_write_close_session()
         Ok(HandshakeResponse::Accepted { .. })
     ));
     let mut events = Vec::new();
-    core.poll(Timestamp::ZERO, &mut events, budget(0));
+    let _ = core.poll(Timestamp::ZERO, &mut events, budget(0));
     assert!(matches!(
         events.as_slice(),
         [TransportEvent::Connected {
@@ -477,7 +477,7 @@ async fn in_memory_handshake_and_stalled_reliable_write_close_session()
     );
     tokio::time::timeout(Duration::from_secs(2), session).await??;
     events.clear();
-    core.poll(Timestamp::ZERO, &mut events, budget(0));
+    let _ = core.poll(Timestamp::ZERO, &mut events, budget(0));
     assert!(matches!(
         events.as_slice(),
         [TransportEvent::Disconnected {

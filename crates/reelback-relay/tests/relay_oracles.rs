@@ -67,7 +67,7 @@ fn mode_c_relay_single_owner_kinematic_sentinel_clamped_pulls_and_atomic_failove
         p3.flush(*now);
         srv.flush(*now);
         *now = now.saturating_add_micros(50_000);
-        relay.tick(srv, *now, BeforeFrame(tick), PollBudget::default());
+        let _ = relay.tick(srv, *now, BeforeFrame(tick), PollBudget::default());
         srv.flush(*now);
         *now = now.saturating_add_micros(50_000);
     };
@@ -596,13 +596,13 @@ fn mode_c_topology_barrier_timeout_evicts_stalled_peer_without_deadlock() {
     relay.bind_session_peer(s_p3, PeerId(3)).unwrap();
 
     let mut now = Timestamp::from_micros(100_000);
-    relay.tick(&mut srv_drv, now, BeforeFrame(0), PollBudget::default());
+    let _ = relay.tick(&mut srv_drv, now, BeforeFrame(0), PollBudget::default());
 
     // Owner Peer 1 disconnects -> barrier activates waiting on Peer 2 and Peer 3.
     p1_drv.disconnect(c_p1, DisconnectReason::LocalClose(0));
     p1_drv.flush(now);
     now = now.saturating_add_micros(50_000);
-    relay.tick(&mut srv_drv, now, BeforeFrame(1), PollBudget::default());
+    let _ = relay.tick(&mut srv_drv, now, BeforeFrame(1), PollBudget::default());
     assert!(relay.authority().barrier().is_active());
     assert_eq!(relay.authority().session_owner(), PeerId(2));
 
@@ -614,12 +614,12 @@ fn mode_c_topology_barrier_timeout_evicts_stalled_peer_without_deadlock() {
     );
     p2_drv.flush(now);
     now = now.saturating_add_micros(50_000);
-    relay.tick(&mut srv_drv, now, BeforeFrame(2), PollBudget::default());
+    let _ = relay.tick(&mut srv_drv, now, BeforeFrame(2), PollBudget::default());
     assert!(relay.authority().barrier().is_active());
 
     // Advance past `topology_barrier_timeout_us` -> stalled Peer 3 is evicted and barrier lifts!
     now = now.saturating_add_micros(350_000);
-    relay.tick(&mut srv_drv, now, BeforeFrame(3), PollBudget::default());
+    let _ = relay.tick(&mut srv_drv, now, BeforeFrame(3), PollBudget::default());
     assert!(!relay.authority().barrier().is_active());
     assert_eq!(relay.stats().barrier_evictions, 1);
     assert!(!relay.authority().is_peer_live(PeerId(3)));
@@ -888,7 +888,7 @@ mod scripted {
             received_at: Timestamp::ZERO,
             payload,
         }));
-        d.poll_relay(&mut relay, 1);
+        let _ = d.poll_relay(&mut relay, 1);
         let recipients: Vec<_> = d
             .sent
             .iter()
@@ -916,13 +916,13 @@ mod scripted {
                 payload: b"saved".to_vec(),
             },
         );
-        d.poll_relay(&mut relay, 1);
+        let _ = d.poll_relay(&mut relay, 1);
         let saved = relay.latest_state(key(1)).unwrap().clone();
         d.events.push(TransportEvent::Disconnected {
             session: sid(1),
             reason: DisconnectReason::RemoteClose(0),
         });
-        d.poll_relay(&mut relay, 2);
+        let _ = d.poll_relay(&mut relay, 2);
         assert_eq!(relay.authority().live_peer_count(), 0);
         relay.bind_session_peer(sid(2), PeerId(2)).unwrap();
         assert!(!d.poll_relay(&mut relay, 3).has_pending_work);
@@ -953,7 +953,7 @@ mod scripted {
         assert!(current.authority_epoch > saved.binding.authority_epoch);
         c.send_state_update(key(1), saved.position_m, b"resume")
             .unwrap();
-        poll_client(&mut c);
+        let _ = poll_client(&mut c);
         let bytes = &c.driver_mut().sent.last().unwrap().1;
         assert!(
             matches!(decode_relay_message(bytes).unwrap(), RelayWireMessage::StateUpdate {
@@ -969,7 +969,7 @@ mod scripted {
         d.register(2);
         d.enqueue(1, state(1, 1, 1, &[4; 128]));
         d.enqueue(1, state(2, 1, 1, b"keep"));
-        d.poll_relay(&mut relay, 1);
+        let _ = d.poll_relay(&mut relay, 1);
         relay.bind_session_peer(sid(5), PeerId(5)).unwrap();
         let page = |r: &mut RoomRelayServer, d: &mut Driver, max_events, max_bytes| {
             d.sent.clear();
@@ -1070,7 +1070,7 @@ mod scripted {
             },
         );
         let mut client = RelayClient::new(d);
-        poll_client(&mut client);
+        let _ = poll_client(&mut client);
         assert_eq!(client.authority_status(entity), AuthorityStatus::Migrating);
         assert_eq!(
             client.send_state_update(entity, [0.0; 3], []),
@@ -1079,7 +1079,7 @@ mod scripted {
         client
             .driver_mut()
             .enqueue(1, RelayWireMessage::TopologyReady { topology_epoch: 2 });
-        poll_client(&mut client);
+        let _ = poll_client(&mut client);
         assert!(client.has_state_authority(entity));
         client.driver_mut().reject = Some(SendError::WouldBlock);
         assert_eq!(
@@ -1091,7 +1091,7 @@ mod scripted {
         client
             .driver_mut()
             .enqueue(1, RelayWireMessage::AuthorityGrant { binding });
-        poll_client(&mut client);
+        let _ = poll_client(&mut client);
         assert_eq!(
             decode_relay_message(&client.driver_mut().sent.last().unwrap().1).unwrap(),
             state(1, 3, u32::MAX, b"last")
@@ -1109,11 +1109,11 @@ mod scripted {
                 },
             },
         );
-        poll_client(&mut client);
+        let _ = poll_client(&mut client);
         client
             .send_state_update(entity, [0.0; 3], b"first")
             .unwrap();
-        poll_client(&mut client);
+        let _ = poll_client(&mut client);
         assert_eq!(
             decode_relay_message(&client.driver_mut().sent.last().unwrap().1).unwrap(),
             state(1, 4, 1, b"first")
@@ -1200,7 +1200,7 @@ mod scripted {
         for n in 1..=3 {
             relay.bind_session_peer(sid(n), PeerId(n)).unwrap();
         }
-        d.poll_relay(&mut relay, 0);
+        let _ = d.poll_relay(&mut relay, 0);
         assert_eq!(d.sent.len(), 6);
         d.register(1);
         d.register(2);
@@ -1209,7 +1209,7 @@ mod scripted {
         d.enqueue(1, state(1, 1, 5, b"dup"));
         d.enqueue(1, state(1, 1, 6, b"long"));
         d.enqueue(1, state(2, 1, 1, b"ab"));
-        d.poll_relay(&mut relay, 1);
+        let _ = d.poll_relay(&mut relay, 1);
         assert_eq!(d.sent.len(), 8);
         for n in 2..=3 {
             assert!(d.sent.iter().any(|(id, b)| *id == sid(n)
@@ -1241,7 +1241,7 @@ mod scripted {
         );
         d.enqueue(2, state(1, 2, 1, b"z"));
         d.enqueue(1, state(1, 1, 7, b"a"));
-        d.poll_relay(&mut relay, 2);
+        let _ = d.poll_relay(&mut relay, 2);
         assert_eq!(relay.latest_state(key(1)).unwrap().payload, b"z");
         assert_eq!(relay.latest_state(key(2)).unwrap().payload, b"abc");
         d.enqueue(
@@ -1252,7 +1252,7 @@ mod scripted {
             },
         );
         d.enqueue(2, state(1, 2, 2, b"new"));
-        d.poll_relay(&mut relay, 3);
+        let _ = d.poll_relay(&mut relay, 3);
         assert_eq!(relay.latest_state(key(1)).unwrap().payload, b"new");
         assert!(relay.latest_state(key(2)).is_none());
     }
@@ -1271,7 +1271,7 @@ mod scripted {
                 hop_depth: 1,
             },
         );
-        d.poll_relay(&mut relay, 1);
+        let _ = d.poll_relay(&mut relay, 1);
         let mut client = RelayClient::new(Driver::default());
         for id in [5, 6] {
             relay.bind_session_peer(sid(id), PeerId(42)).unwrap();
@@ -1352,8 +1352,8 @@ mod scripted {
             };
             client.driver_mut().events.push(disconnect());
             d.events.push(disconnect());
-            d.poll_relay(&mut relay, 3);
-            poll_client(&mut client);
+            let _ = d.poll_relay(&mut relay, 3);
+            let _ = poll_client(&mut client);
             assert!(client.latest_state(key(1)).is_none());
             assert_eq!(client.local_peer_id(), None);
         }
@@ -1365,7 +1365,7 @@ mod scripted {
             relay.bind_session_peer(sid(n), PeerId(n)).unwrap();
         }
         let mut driver = Driver::default();
-        driver.poll_relay(&mut relay, 0);
+        let _ = driver.poll_relay(&mut relay, 0);
         (relay, driver)
     }
     #[test]
@@ -1374,11 +1374,11 @@ mod scripted {
         d.fail_through = 2;
         d.blocked = Some(sid(4));
         d.register(1);
-        d.poll_relay(&mut relay, 1);
+        let _ = d.poll_relay(&mut relay, 1);
         assert_eq!(d.closed, [sid(1), sid(2)]);
         assert_eq!(relay.authority().session_owner(), PeerId(3));
         d.blocked = None;
-        d.poll_relay(&mut relay, 2);
+        let _ = d.poll_relay(&mut relay, 2);
         let frames: Vec<_> = d
             .sent
             .iter()
@@ -1393,7 +1393,7 @@ mod scripted {
     fn blocked_snapshot_retry_decouples_outbound_budget_from_inbound_poll_budget() {
         let (mut relay, mut d) = room();
         d.register(1);
-        d.poll_relay(&mut relay, 1);
+        let _ = d.poll_relay(&mut relay, 1);
         relay.bind_session_peer(sid(5), PeerId(5)).unwrap();
         d.blocked = Some(sid(5));
         assert!(d.poll_relay(&mut relay, 2).has_pending_work);
@@ -1436,7 +1436,7 @@ mod scripted {
         for n in 1..=300 {
             d.register(n);
             if n % 100 == 0 {
-                d.poll_relay(&mut relay, n);
+                let _ = d.poll_relay(&mut relay, n);
             }
         }
         relay.bind_session_peer(sid(5), PeerId(5)).unwrap();
@@ -1506,7 +1506,7 @@ mod scripted {
         d.events.push(connected(11, Some(PeerId::SERVER)));
         // 3. Duplicate live PeerId(42) is rejected fail-closed.
         d.events.push(connected(12, Some(PeerId(42))));
-        d.poll_relay(&mut relay, 1);
+        let _ = d.poll_relay(&mut relay, 1);
         assert_eq!(relay.peer_for_session(sid(10)), Some(PeerId(42)));
         assert_eq!(relay.authority().session_owner(), PeerId(42));
         assert_eq!(relay.peer_for_session(sid(11)), None);
@@ -1581,10 +1581,10 @@ mod scripted {
                     ttl_ticks: 5,
                 },
             );
-            d.poll_relay(&mut relay, 1);
+            let _ = d.poll_relay(&mut relay, 1);
             if !skip {
                 for t in 2..4 {
-                    d.poll_relay(&mut relay, t);
+                    let _ = d.poll_relay(&mut relay, t);
                 }
             }
             d.enqueue(
@@ -1595,7 +1595,7 @@ mod scripted {
                     ttl_ticks: 1,
                 },
             );
-            d.poll_relay(&mut relay, 4);
+            let _ = d.poll_relay(&mut relay, 4);
             assert!(
                 matches!(decode_relay_message(&d.sent[0].1).unwrap(),RelayWireMessage::CollaboratorPull{pull_xyz,..} if pull_xyz[1]>0.0)
             );
@@ -1629,9 +1629,9 @@ fn relay_client_roundtrip_and_automatic_failover_ack() {
         for _ in 0..4 {
             tick += 1;
             let now = Timestamp::from_millis(tick * 25);
-            a.poll(now, PollBudget::default(), &mut ae);
-            b.poll(now, PollBudget::default(), &mut be);
-            relay.tick(&mut server, now, BeforeFrame(tick), PollBudget::default());
+            let _ = a.poll(now, PollBudget::default(), &mut ae);
+            let _ = b.poll(now, PollBudget::default(), &mut be);
+            let _ = relay.tick(&mut server, now, BeforeFrame(tick), PollBudget::default());
         }
         (ae, be)
     };

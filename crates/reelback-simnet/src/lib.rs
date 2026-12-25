@@ -1141,7 +1141,7 @@ mod tests {
             b.disconnect(sb, DisconnectReason::LocalClose(2));
         }
         for driver in [&mut a, &mut b] {
-            driver.poll(
+            let _ = driver.poll(
                 Timestamp::from_millis(100),
                 &mut events,
                 PollBudget {

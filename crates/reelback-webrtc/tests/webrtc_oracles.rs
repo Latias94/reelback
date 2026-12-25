@@ -35,8 +35,8 @@ fn pump_pair(
     let mut tx_s = Vec::new();
     let mut tx_c = Vec::new();
     for _ in 0..8 {
-        server.poll(now, server_events, PollBudget::default());
-        client.poll(now, client_events, PollBudget::default());
+        let _ = server.poll(now, server_events, PollBudget::default());
+        let _ = client.poll(now, client_events, PollBudget::default());
         tx_s.clear();
         tx_c.clear();
         server.drain_transmits(&mut tx_s);
@@ -372,7 +372,7 @@ fn webrtc_handshake_timeout_and_mux_integration() {
     let mux_sid: SessionId = mux.register_outbound_session(drv_idx, client_sid);
 
     let mut events = Vec::new();
-    mux.poll(
+    let _ = mux.poll(
         Timestamp::from_micros(5_000 + 250_000),
         &mut events,
         PollBudget::default(),

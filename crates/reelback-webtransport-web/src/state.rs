@@ -880,7 +880,7 @@ mod tests {
         core.ipc_failed();
         let mut events = Vec::new();
         for _ in 0..2 {
-            core.poll(Timestamp::ZERO, &mut events, PollBudget::default());
+            let _ = core.poll(Timestamp::ZERO, &mut events, PollBudget::default());
             core.ipc_failed();
         }
         assert!(matches!(

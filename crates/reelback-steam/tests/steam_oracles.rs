@@ -225,7 +225,7 @@ fn gns_steam_ticket_auth_three_lane_isolation_telemetry_and_mux_interop() {
     assert!(blocked.has_pending_work);
     assert_eq!(blocked.blocked_event_min_bytes, Some(16_384));
     assert!(srv_evs.is_empty());
-    mux.poll(
+    let _ = mux.poll(
         now,
         &mut srv_evs,
         PollBudget {
@@ -272,13 +272,13 @@ fn gns_rejected_auth_and_timeout_leave_zero_leaked_sessions() {
 
     let mut evs = Vec::new();
     let t0 = Timestamp::from_micros(10_000);
-    bad_cli.poll(t0, &mut evs, PollBudget::default());
-    srv.poll(t0, &mut evs, PollBudget::default());
+    let _ = bad_cli.poll(t0, &mut evs, PollBudget::default());
+    let _ = srv.poll(t0, &mut evs, PollBudget::default());
     // Bad client was rejected and evicted immediately; only silent client remains handshaking.
     assert_eq!(srv.session_count(), 1);
 
     // Advance past handshake_timeout_us -> silent peer timed out and removed cleanly!
-    srv.poll(
+    let _ = srv.poll(
         Timestamp::from_micros(10_000 + 250_000),
         &mut evs,
         PollBudget::default(),
@@ -322,8 +322,8 @@ fn gns_cross_lane_early_bulk_before_handshake_ok_and_asymmetric_mtu_inbound_ok()
 
     // Client connects and sends HandshakeReq; server validates, enqueues HandshakeOk AND
     // immediately sends a ReliableBulk message on GNS Lane 1!
-    cli.poll(now, &mut cli_evs, PollBudget::default());
-    srv.poll(now, &mut srv_evs, PollBudget::default());
+    let _ = cli.poll(now, &mut cli_evs, PollBudget::default());
+    let _ = srv.poll(now, &mut srv_evs, PollBudget::default());
     let srv_sid = srv_evs
         .iter()
         .find_map(|ev| match ev {
@@ -340,7 +340,7 @@ fn gns_cross_lane_early_bulk_before_handshake_ok_and_asymmetric_mtu_inbound_ok()
     // Deliberately reorder client's inbox so Lane 1 Bulk arrives BEFORE Lane 0 HandshakeOk (P1-10)!
     cli_backend.swap_first_two_inbox_frames();
     cli_evs.clear();
-    cli.poll(now, &mut cli_evs, PollBudget::default());
+    let _ = cli.poll(now, &mut cli_evs, PollBudget::default());
 
     let cli_sid = cli_evs
         .iter()
@@ -370,11 +370,11 @@ fn gns_cross_lane_early_bulk_before_handshake_ok_and_asymmetric_mtu_inbound_ok()
         },
     );
     cli_evs.clear();
-    cli.poll(now, &mut cli_evs, PollBudget::default());
+    let _ = cli.poll(now, &mut cli_evs, PollBudget::default());
     srv.try_send(srv_sid, OutboundMessage::fast_input(vec![0x33; 900], None))
         .unwrap();
     cli_evs.clear();
-    cli.poll(now, &mut cli_evs, PollBudget::default());
+    let _ = cli.poll(now, &mut cli_evs, PollBudget::default());
     assert!(
         cli_evs.iter().any(|ev| matches!(
             ev,
@@ -437,11 +437,11 @@ fn bounded_handshake_budget_siblings_mtu_deadlines_and_drop() {
         let cb = net.create_backend();
         let mut cli = GnsTransportDriver::new_client(cb.clone(), cfg, vec![7]).unwrap();
         let (handle, _) = net.connect(&backend, &cb, GnsQuickStatus::default());
-        cli.poll(now, &mut events, zero);
+        let _ = cli.poll(now, &mut events, zero);
         let blocked = srv.poll(now, &mut events, zero);
         assert!(events.is_empty());
         assert_eq!(blocked.blocked_event_min_bytes, Some(1));
-        srv.poll(
+        let _ = srv.poll(
             now,
             &mut events,
             PollBudget {
@@ -459,7 +459,7 @@ fn bounded_handshake_budget_siblings_mtu_deadlines_and_drop() {
             panic!()
         };
         events.clear();
-        cli.poll(now, &mut events, zero);
+        let _ = cli.poll(now, &mut events, zero);
         let [
             TransportEvent::Connected {
                 session,
@@ -495,7 +495,7 @@ fn bounded_handshake_budget_siblings_mtu_deadlines_and_drop() {
     assert!(out.has_pending_work);
     assert!(matches!(events.as_slice(),[TransportEvent::Message(m)] if m.session==clients[1].2));
     events.clear();
-    srv.poll(now, &mut events, PollBudget::default());
+    let _ = srv.poll(now, &mut events, PollBudget::default());
     assert!(matches!(events.as_slice(),[TransportEvent::Message(m)] if m.payload.len()==9));
     events.clear();
     let (_, _, sid, handle) = &clients[0];
@@ -507,7 +507,7 @@ fn bounded_handshake_budget_siblings_mtu_deadlines_and_drop() {
                 ..Default::default()
             },
         );
-        srv.poll(
+        let _ = srv.poll(
             now,
             &mut events,
             PollBudget {
@@ -516,7 +516,7 @@ fn bounded_handshake_budget_siblings_mtu_deadlines_and_drop() {
             },
         );
     }
-    srv.poll(now, &mut events, zero);
+    let _ = srv.poll(now, &mut events, zero);
     assert!(
         matches!(events.as_slice(),[TransportEvent::PayloadLimitsChanged{limits,..}] if limits.max_unreliable_payload==0)
     );
@@ -526,7 +526,7 @@ fn bounded_handshake_budget_siblings_mtu_deadlines_and_drop() {
     );
     events.clear();
     srv.disconnect(*sid, DisconnectReason::LocalClose(7));
-    srv.poll(now, &mut events, zero);
+    let _ = srv.poll(now, &mut events, zero);
     assert!(matches!(
         events.as_slice(),
         [TransportEvent::Disconnected { .. }]
@@ -559,8 +559,8 @@ fn early_replay_is_batched_without_losing_frames() {
     let (handle, _) = net.connect(&server, &client, GnsQuickStatus::default());
     let now = Timestamp::ZERO;
     let mut events = vec![];
-    cli.poll(now, &mut events, PollBudget::default());
-    srv.poll(now, &mut events, PollBudget::default());
+    let _ = cli.poll(now, &mut events, PollBudget::default());
+    let _ = srv.poll(now, &mut events, PollBudget::default());
     let TransportEvent::Connected { session, .. } = events[1] else {
         panic!()
     };
@@ -726,7 +726,7 @@ fn server_suppresses_teardown_when_both_lifecycle_events_are_still_queued() {
     let mut remote =
         GnsTransportDriver::new_client(client.clone(), GnsConfig::default(), vec![42]).unwrap();
     net.connect(&server, &client, GnsQuickStatus::default());
-    remote.poll(Timestamp::ZERO, &mut Vec::new(), PollBudget::default());
+    let _ = remote.poll(Timestamp::ZERO, &mut Vec::new(), PollBudget::default());
     let mut events = Vec::new();
     let budget = PollBudget {
         max_events: 0,
@@ -740,7 +740,7 @@ fn server_suppresses_teardown_when_both_lifecycle_events_are_still_queued() {
     let session = reelback_core::SessionId::new(1, 1);
     assert!(driver.capabilities(session).is_some());
     driver.disconnect(session, DisconnectReason::LocalClose(2));
-    driver.poll(Timestamp::ZERO, &mut events, PollBudget::default());
+    let _ = driver.poll(Timestamp::ZERO, &mut events, PollBudget::default());
     assert!(events.is_empty());
     assert_eq!(driver.session_count(), 0);
 }
@@ -765,7 +765,7 @@ fn mux_retires_connecting_route_before_connected_is_delivered() {
     let index = mux.add_driver(Box::new(driver));
     net.connect(&server, &client, GnsQuickStatus::default());
     let now = Timestamp::from_micros(1);
-    remote.poll(now, &mut Vec::new(), PollBudget::default());
+    let _ = remote.poll(now, &mut Vec::new(), PollBudget::default());
     let budget = PollBudget {
         max_events: 1,
         ..PollBudget::default()
@@ -780,7 +780,7 @@ fn mux_retires_connecting_route_before_connected_is_delivered() {
     mux.disconnect(route, DisconnectReason::LocalClose(17));
     events.clear();
     for _ in 0..3 {
-        mux.poll(now, &mut events, budget);
+        let _ = mux.poll(now, &mut events, budget);
     }
     assert!(
         matches!(events.as_slice(), [TransportEvent::Disconnected {session, reason: DisconnectReason::LocalClose(17)}] if *session == route)

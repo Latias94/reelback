@@ -330,9 +330,7 @@ impl OrderedStreamReceiver {
         }
 
         let slot_budget = ordered_slot_budget(declared_len, part_count);
-        if is_ooo
-            && self.ooo_reserved_bytes.saturating_add(slot_budget) > self.max_buffered_bytes
-        {
+        if is_ooo && self.ooo_reserved_bytes.saturating_add(slot_budget) > self.max_buffered_bytes {
             return OrderedChunkOutcome::RejectNoAck;
         }
 

@@ -1253,13 +1253,13 @@ mod tests {
             reason: DisconnectReason::LocalClose(0),
         });
         events.clear();
-        engine.poll(now, &mut events, zero);
+        let _ = engine.poll(now, &mut events, zero);
         assert!(matches!(
             events.as_slice(),
             [TransportEvent::Disconnected { .. }]
         ));
         events.clear();
-        engine.poll(now, &mut events, PollBudget::default());
+        let _ = engine.poll(now, &mut events, PollBudget::default());
         assert_eq!(events.len(), 4);
     }
 

@@ -169,8 +169,8 @@ fn transport_mux_unifies_sim_drivers_and_preserves_lane_isolation() {
 
     let mut ev_a = Vec::new();
     let mut ev_b = Vec::new();
-    mux_a.poll(Timestamp::ZERO, &mut ev_a, PollBudget::default());
-    mux_b.poll(Timestamp::ZERO, &mut ev_b, PollBudget::default());
+    let _ = mux_a.poll(Timestamp::ZERO, &mut ev_a, PollBudget::default());
+    let _ = mux_b.poll(Timestamp::ZERO, &mut ev_b, PollBudget::default());
 
     let mux_sess_a = ev_a
         .iter()
@@ -194,7 +194,7 @@ fn transport_mux_unifies_sim_drivers_and_preserves_lane_isolation() {
     mux_a.flush(Timestamp::from_millis(1));
 
     ev_b.clear();
-    mux_b.poll(
+    let _ = mux_b.poll(
         Timestamp::from_millis(100),
         &mut ev_b,
         PollBudget::default(),
@@ -225,9 +225,9 @@ fn poll_budget_preserves_reliable_ordered_fifo_and_disconnect_causality() {
     let (sa, sb) = net.connect_pair(&a, &b, p, p);
 
     let mut evs = Vec::new();
-    a.poll(Timestamp::ZERO, &mut evs, PollBudget::default());
+    let _ = a.poll(Timestamp::ZERO, &mut evs, PollBudget::default());
     evs.clear();
-    b.poll(Timestamp::ZERO, &mut evs, PollBudget::default());
+    let _ = b.poll(Timestamp::ZERO, &mut evs, PollBudget::default());
     evs.clear();
 
     // Send 3 ReliableOrdered messages of sizes 4, 8, 2 bytes.
@@ -300,7 +300,7 @@ fn poll_budget_preserves_reliable_ordered_fifo_and_disconnect_causality() {
     shrunk.max_unreliable_payload = 600;
     assert!(net.set_link_profile(&c, sc, shrunk));
     evs.clear();
-    c.poll(Timestamp::from_millis(100), &mut evs, PollBudget::default());
+    let _ = c.poll(Timestamp::from_millis(100), &mut evs, PollBudget::default());
     assert!(evs.iter().any(|e| matches!(
         e,
         TransportEvent::PayloadLimitsChanged { limits, .. }
@@ -369,7 +369,7 @@ fn strict_budget_skips_blocked_sessions_only() {
         max_bytes: 0,
         max_events: 10,
     };
-    b.poll(Timestamp::ZERO, &mut events, zero);
+    let _ = b.poll(Timestamp::ZERO, &mut events, zero);
     assert_eq!(events.len(), 2);
     events.clear();
     for (d, sid, len) in [(&mut a, sa, 9), (&mut c, sc, 2)] {
@@ -391,6 +391,6 @@ fn strict_budget_skips_blocked_sessions_only() {
     assert!(matches!(events.as_slice(),[TransportEvent::Message(m)] if m.session==bc));
     events.clear();
     b.disconnect(bc, reelback_core::DisconnectReason::LocalClose(0));
-    b.poll(t, &mut events, zero);
+    let _ = b.poll(t, &mut events, zero);
     assert!(matches!(events.as_slice(),[TransportEvent::Disconnected{session,..}] if *session==bc));
 }

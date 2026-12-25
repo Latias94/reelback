@@ -128,10 +128,10 @@ fn bench_ccu(ccu: usize, total_entities: usize, visible_per_peer: usize, active_
         now_us += 16_667;
         let now = Timestamp::from_micros(now_us);
         s_evs.clear();
-        server.poll(now, poll_budget, &mut s_evs);
+        let _ = server.poll(now, poll_budget, &mut s_evs);
         for c in &mut clients {
             c_evs.clear();
-            c.poll(now, poll_budget, &mut c_evs);
+            let _ = c.poll(now, poll_budget, &mut c_evs);
             if c.session_id().is_some() && c.stage() == reelback_core::PeerStage::Loading {
                 let _ = c.signal_in_game();
             }
@@ -179,7 +179,7 @@ fn bench_ccu(ccu: usize, total_entities: usize, visible_per_peer: usize, active_
             .unwrap();
         for c in &mut clients {
             c_evs.clear();
-            c.poll(now, poll_budget, &mut c_evs);
+            let _ = c.poll(now, poll_budget, &mut c_evs);
         }
     }
     assert_eq!(server.in_game_peer_count(), ccu);
@@ -200,13 +200,13 @@ fn bench_ccu(ccu: usize, total_entities: usize, visible_per_peer: usize, active_
         for c in &mut clients {
             let _ = c.send_input(tick, &inp);
             c_evs.clear();
-            c.poll(now, poll_budget, &mut c_evs);
+            let _ = c.poll(now, poll_budget, &mut c_evs);
         }
 
         // Time the full server-side tick: poll inputs + shadow upserts + broadcast_tick!
         let t0 = Instant::now();
         s_evs.clear();
-        server.poll(now, poll_budget, &mut s_evs);
+        let _ = server.poll(now, poll_budget, &mut s_evs);
 
         for (i, &ent) in entities.iter().take(active_entities).enumerate() {
             let words = pack_actor(
@@ -270,7 +270,7 @@ fn bench_ccu(ccu: usize, total_entities: usize, visible_per_peer: usize, active_
         // Clients drain and emit StateAck so baselines keep advancing cleanly.
         for c in &mut clients {
             c_evs.clear();
-            c.poll(now, poll_budget, &mut c_evs);
+            let _ = c.poll(now, poll_budget, &mut c_evs);
         }
     }
 

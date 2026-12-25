@@ -102,9 +102,7 @@ impl fmt::Debug for UdpPsk {
 /// Deterministically ratchets a 192-bit client nonce to a fresh value on handshake fallback so
 /// two `ClientHello` / `ClientConnect` attempts can never reuse the same `client_nonce`.
 #[must_use]
-pub(crate) fn ratchet_client_nonce(
-    prev: &[u8; NONCE_ENTROPY_BYTES],
-) -> [u8; NONCE_ENTROPY_BYTES] {
+pub(crate) fn ratchet_client_nonce(prev: &[u8; NONCE_ENTROPY_BYTES]) -> [u8; NONCE_ENTROPY_BYTES] {
     let digest = blake3::derive_key(KDF_CONTEXT_CLIENT_RATCHET, prev);
     let mut out = [0u8; NONCE_ENTROPY_BYTES];
     if let Some(prefix) = digest.get(..NONCE_ENTROPY_BYTES) {
