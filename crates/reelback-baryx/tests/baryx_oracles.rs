@@ -1,0 +1,1073 @@
+//! Tier-3 `reelback-baryx` mechanical oracle tests (ADR-0001, ADR-0004, ADR-0005).
+//!
+//! Feature-gated cleanly so `--no-default-features --features 3d`, `--no-default-features --features 2d`,
+//! and `--all-features` all compile and run independent oracle tests.
+
+#[cfg(feature = "3d")]
+mod tests_3d {
+    use std::collections::BTreeMap;
+
+    use baryx_3d::{
+        BodyDesc3d, BodyId, Box3d, HalfSpace3d, PhysicsError, Quat, QueryFilter3d, Ray3d,
+        ReconcilePolicy, Shape3d, ShapeDesc3d, Sphere3d, Vec3, World3d,
+    };
+    use reelback_baryx::{
+        BaryxError, BaryxHost3d, BaryxSimDriver3d, LagCompRing3d, LagCompVolume3d,
+    };
+    use reelback_core::{
+        BeforeFrame, CompletedTick, DesyncPolicy, EntityKey, LagCompBackend, LagCompQuery,
+        LagCompRay, NetworkEntityId, NonDestructiveOutcome, NonDestructiveReconcile,
+        NoopTelemetrySink, PeerId, PortableCheckpoint, ReconcileKinematics,
+        RepeatLastInputPredictor, RollbackBackend, RollbackConfig, RollbackSession, SessionMode,
+    };
+
+    struct NoopDriver3d;
+
+    impl BaryxSimDriver3d for NoopDriver3d {
+        type Input = u8;
+        type ExtraSnapshot = ();
+
+        fn step_world(
+            &mut self,
+            world: &mut World3d,
+            _entities: &BTreeMap<EntityKey, BodyId>,
+            _frame: BeforeFrame,
+            dt: f32,
+            _inputs: &[Self::Input],
+        ) -> Result<(), PhysicsError> {
+            world.step(dt)
+        }
+
+        fn capture_extra(&self, _slot: &mut Option<Self::ExtraSnapshot>) {}
+
+        fn restore_extra(&mut self, _snapshot: &Self::ExtraSnapshot) -> Result<(), PhysicsError> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn mode_b_noop_reconciliation_causes_zero_wakes_on_sleeping_stack() {
+        let mut world = World3d::new();
+        let floor = world
+            .create_body(BodyDesc3d::static_at(Vec3::ZERO))
+            .unwrap();
+        world
+            .attach_shape(
+                floor,
+                ShapeDesc3d::new(Shape3d::HalfSpace(
+                    HalfSpace3d::try_new(Vec3::Y, 0.0).unwrap(),
+                )),
+            )
+            .unwrap();
+
+        let mut host = BaryxHost3d::new(world, NoopDriver3d, 1.0 / 60.0);
+        let mut stack = Vec::new();
+        for i in 0..4u64 {
+            let key = EntityKey::new(NetworkEntityId::new(100 + i).unwrap(), 0);
+            let id = host
+                .create_replicated_body(
+                    key,
+                    BodyDesc3d::dynamic_at(Vec3::new(0.0, 0.5 + (i as f32) * 1.01, 0.0)),
+                )
+                .unwrap();
+            host.world_mut()
+                .attach_shape(
+                    id,
+                    ShapeDesc3d::new(Shape3d::Box(Box3d::try_new(Vec3::splat(0.5)).unwrap())),
+                )
+                .unwrap();
+            stack.push((key, id));
+        }
+
+        // Duplicate EntityKey creation is rejected cleanly without leaking a body!
+        assert_eq!(
+            host.create_replicated_body(stack[0].0, BodyDesc3d::dynamic_at(Vec3::ZERO)),
+            Err(BaryxError::DuplicateEntity(stack[0].0))
+        );
+
+        // Step until all 4 stacked boxes settle and fall asleep.
+        for t in 0..300u64 {
+            host.step(BeforeFrame(t), &[0]).unwrap();
+            if stack
+                .iter()
+                .all(|&(_, id)| !host.world().is_body_awake(id).unwrap())
+            {
+                break;
+            }
+        }
+        assert!(
+            stack
+                .iter()
+                .all(|&(_, id)| !host.world().is_body_awake(id).unwrap()),
+            "all 4 resting boxes must be asleep before reconciliation gate"
+        );
+
+        // Apply 100 rounds of Mode B reconciliation with sub-deadband (1mm) quantization jitter.
+        let mut total_wakes = 0u64;
+        for round in 0..100u64 {
+            for &(key, id) in &stack {
+                let tf = host.world().body_transform(id).unwrap();
+                let jitter = if round % 2 == 0 { 0.001 } else { -0.001 };
+                let target = ReconcileKinematics {
+                    position: [
+                        f64::from(tf.p.x) + jitter,
+                        f64::from(tf.p.y),
+                        f64::from(tf.p.z),
+                    ],
+                    rotation: [tf.q.x, tf.q.y, tf.q.z, tf.q.w],
+                    linear_velocity: [0.0; 3],
+                    angular_velocity: [0.0; 3],
+                    authoritative_sleeping: true,
+                };
+                let out = host.reconcile_entity(key, &target).unwrap();
+                assert_eq!(out, NonDestructiveOutcome::SkippedNoOp);
+                if host.world().is_body_awake(id).unwrap() {
+                    total_wakes += 1;
+                }
+            }
+        }
+        assert_eq!(total_wakes, 0);
+
+        // Rotation-threshold escalation returns RequiresHardRollback WITHOUT mutating live world!
+        let (top_key, top_id) = stack[3];
+        let before_pose = host.world().body_transform(top_id).unwrap();
+        let big_rot = Quat::from_axis_angle(Vec3::Y, 1.5);
+        let rot_target = ReconcileKinematics {
+            position: [
+                f64::from(before_pose.p.x),
+                f64::from(before_pose.p.y),
+                f64::from(before_pose.p.z),
+            ],
+            rotation: [big_rot.x, big_rot.y, big_rot.z, big_rot.w],
+            linear_velocity: [0.0; 3],
+            angular_velocity: [0.0; 3],
+            authoritative_sleeping: true,
+        };
+        assert_eq!(
+            host.reconcile_entity(top_key, &rot_target).unwrap(),
+            NonDestructiveOutcome::RequiresHardRollback
+        );
+        assert_eq!(host.world().body_transform(top_id).unwrap(), before_pose);
+        assert!(!host.world().is_body_awake(top_id).unwrap());
+
+        // Sleep-state mismatch (server reports awake while client sleeps) wakes body AND applies
+        // small non-zero velocity (< wake_velocity_threshold) atomically!
+        let wake_target = ReconcileKinematics {
+            position: [
+                f64::from(before_pose.p.x),
+                f64::from(before_pose.p.y),
+                f64::from(before_pose.p.z),
+            ],
+            rotation: [
+                before_pose.q.x,
+                before_pose.q.y,
+                before_pose.q.z,
+                before_pose.q.w,
+            ],
+            linear_velocity: [0.005, 0.0, 0.0],
+            angular_velocity: [0.0; 3],
+            authoritative_sleeping: false,
+        };
+        let wake_out = host.reconcile_entity(top_key, &wake_target).unwrap();
+        assert_eq!(
+            wake_out,
+            NonDestructiveOutcome::ReconciledPreservingWarmStart { woke_body: true }
+        );
+        assert!(host.world().is_body_awake(top_id).unwrap());
+        let (lv_after, _) = host.world().body_velocity(top_id).unwrap();
+        assert!((lv_after.x - 0.005).abs() < 1e-5);
+
+        // Kinematic body with authoritative_sleeping=true soft-reconciles cleanly!
+        let kin_key = EntityKey::new(NetworkEntityId::new(150).unwrap(), 0);
+        let kin_id = host
+            .create_replicated_body(kin_key, BodyDesc3d::kinematic_at(Vec3::new(10.0, 1.0, 0.0)))
+            .unwrap();
+        host.world_mut()
+            .attach_shape(
+                kin_id,
+                ShapeDesc3d::new(Shape3d::Sphere(Sphere3d::try_new(0.5).unwrap())),
+            )
+            .unwrap();
+        let kin_target = ReconcileKinematics {
+            position: [10.05, 1.0, 0.0],
+            rotation: [0.0, 0.0, 0.0, 1.0],
+            linear_velocity: [0.0; 3],
+            angular_velocity: [0.0; 3],
+            authoritative_sleeping: true,
+        };
+        assert_eq!(
+            host.reconcile_entity(kin_key, &kin_target).unwrap(),
+            NonDestructiveOutcome::ReconciledPreservingWarmStart { woke_body: false }
+        );
+
+        // Duplicate BodyId aliasing & mismatched user_data rejected cleanly by bind_existing_body!
+        let alias_key = EntityKey::new(NetworkEntityId::new(999).unwrap(), 0);
+        assert_eq!(
+            host.bind_existing_body(alias_key, top_id),
+            Err(BaryxError::DuplicateBody(top_id))
+        );
+        let raw_body = host
+            .world_mut()
+            .create_body(BodyDesc3d::dynamic_at(Vec3::new(20.0, 2.0, 0.0)))
+            .unwrap();
+        assert_eq!(
+            host.bind_existing_body(alias_key, raw_body),
+            Err(BaryxError::UserDataMismatch)
+        );
+    }
+
+    #[test]
+    fn aoi_quarantine_rollback_origin_shift_and_empty_host_checkpoint_restore() {
+        let mut host = BaryxHost3d::new(World3d::new(), NoopDriver3d, 1.0 / 60.0);
+        let blocker_key = EntityKey::new(NetworkEntityId::new(77).unwrap(), 0);
+        let blocker_id = host
+            .create_replicated_body(
+                blocker_key,
+                BodyDesc3d::dynamic_at(Vec3::new(0.0, 1.0, 5.0)),
+            )
+            .unwrap();
+        host.world_mut()
+            .attach_shape(
+                blocker_id,
+                ShapeDesc3d::new(Shape3d::Sphere(Sphere3d::try_new(1.0).unwrap())),
+            )
+            .unwrap();
+        host.world_mut().sync_queries().unwrap();
+
+        // Capture frame 0 snapshot BEFORE quarantine and origin shift.
+        let mut snap0 = None;
+        host.capture(&mut snap0).unwrap();
+
+        let ray = Ray3d {
+            origin: Vec3::new(0.0, 1.0, 0.0),
+            dir: Vec3::new(0.0, 0.0, 1.0),
+            max_t: 20.0,
+        };
+        assert!(
+            host.world()
+                .cast_ray(ray, QueryFilter3d::ALL)
+                .unwrap()
+                .is_some()
+        );
+
+        // On AOI exit at tick 10: immediately disables live collision (ZERO phantom wall!).
+        host.quarantine_entity(blocker_key, CompletedTick(10))
+            .unwrap();
+        assert!(
+            host.world()
+                .cast_ray(ray, QueryFilter3d::ALL)
+                .unwrap()
+                .is_none()
+        );
+        assert!(host.world().body_transform(blocker_id).is_some());
+        host.shift_origin(Vec3::new(100.0, 0.0, 0.0)).unwrap();
+        assert_eq!(host.origin().origin_f64(), [100.0, 0.0, 0.0]);
+        assert_eq!(host.origin().epoch(), 1);
+
+        // NonDestructiveReconcile safely skips disabled quarantined body instead of erroring!
+        let target = ReconcileKinematics {
+            position: [100.0, 1.0, 5.0],
+            rotation: [0.0, 0.0, 0.0, 1.0],
+            linear_velocity: [0.0; 3],
+            angular_velocity: [0.0; 3],
+            authoritative_sleeping: false,
+        };
+        assert_eq!(
+            host.reconcile_entity(blocker_key, &target).unwrap(),
+            NonDestructiveOutcome::SkippedDisabledOrStatic
+        );
+
+        // Export portable checkpoint WITH quarantine & origin shift, decode into EMPTY host!
+        let mut ckpt = Vec::new();
+        let ckpt_f = host.encode_checkpoint(&mut ckpt).unwrap();
+        let mut empty_host = BaryxHost3d::new(World3d::new(), NoopDriver3d, 1.0 / 60.0);
+        assert!(empty_host.entities().is_empty());
+        assert_eq!(empty_host.decode_checkpoint(&ckpt).unwrap(), ckpt_f);
+        assert_eq!(empty_host.body_id(blocker_key), Some(blocker_id));
+        assert!(empty_host.quarantine().is_quarantined(blocker_key));
+        assert_eq!(empty_host.origin().origin_f64(), [100.0, 0.0, 0.0]);
+        assert_eq!(empty_host.origin().epoch(), 1);
+
+        // Restore pre-quarantine/pre-shift snapshot: restores quarantine AND origin atomically!
+        host.restore(snap0.as_ref().unwrap()).unwrap();
+        assert!(!host.quarantine().is_quarantined(blocker_key));
+        assert_eq!(host.origin().origin_f64(), [0.0, 0.0, 0.0]);
+        assert_eq!(host.origin().epoch(), 0);
+        assert!(
+            host.world()
+                .cast_ray(ray, QueryFilter3d::ALL)
+                .unwrap()
+                .is_some()
+        );
+
+        // Recycled snapshot shell returns to host pool for steady-state reuse!
+        host.recycle_slot(&mut snap0);
+        assert_eq!(host.recycled_pool_len(), 1);
+        host.capture(&mut snap0).unwrap();
+        assert_eq!(host.recycled_pool_len(), 0);
+        host.recycle_slot(&mut snap0);
+
+        // Re-quarantine & verify commit-gated destruction.
+        host.quarantine_entity(blocker_key, CompletedTick(10))
+            .unwrap();
+        assert!(
+            host.reclaim_quarantined(CompletedTick(10))
+                .unwrap()
+                .is_empty()
+        );
+        let destroyed = host.reclaim_quarantined(CompletedTick(11)).unwrap();
+        assert_eq!(destroyed, vec![blocker_key]);
+        assert!(host.world().body_transform(blocker_id).is_none());
+    }
+
+    #[test]
+    fn lag_comp_ring_100km_cache_invalidation_multipart_rtt_clamp_and_occluder_tiebreak() {
+        let mut ring = LagCompRing3d::new(16).with_tick_duration_ms(16);
+        let origin_prop = EntityKey::new(NetworkEntityId::new(99).unwrap(), 0);
+        let target_key = EntityKey::new(NetworkEntityId::new(1).unwrap(), 0);
+        let door_key = EntityKey::new(NetworkEntityId::new(2).unwrap(), 0);
+
+        // Push tick 10 FIRST (with Volume 0 at world origin AND target/door at 100 km -> tests
+        // Codex P0 wide-span f64 fallback AND cache invalidation when tick 11 arrives later!).
+        ring.push_frame(
+            CompletedTick(10),
+            vec![
+                LagCompVolume3d {
+                    entity: origin_prop,
+                    volume_id: 0,
+                    center_f64: [0.0, 0.0, 0.0],
+                    half_extents: [1.0, 1.0, 1.0],
+                    is_occluder: false,
+                },
+                // Multi-part hitboxes (torso volume_id=0 + head volume_id=1) on SAME entity!
+                LagCompVolume3d {
+                    entity: target_key,
+                    volume_id: 0,
+                    center_f64: [100_000.0, 1.0, 0.0],
+                    half_extents: [0.5, 0.5, 0.5],
+                    is_occluder: false,
+                },
+                LagCompVolume3d {
+                    entity: target_key,
+                    volume_id: 1,
+                    center_f64: [100_000.0, 1.8, 0.0],
+                    half_extents: [0.25, 0.25, 0.25],
+                    is_occluder: false,
+                },
+                LagCompVolume3d {
+                    entity: door_key,
+                    volume_id: 0,
+                    center_f64: [99_995.0, 1.5, 4.0],
+                    half_extents: [0.5, 2.0, 1.0],
+                    is_occluder: true,
+                },
+            ],
+        );
+
+        let head_ray = LagCompRay {
+            origin_f64: [99_990.0, 1.8, 0.0],
+            dir_f64: [2.0, 0.0, 0.0], // Unnormalized direction -> must normalize to exact meters!
+            max_distance: 50.0,
+        };
+
+        // Query tick 10 at alpha=0 BEFORE tick 11 arrives -> hits head at 9.75 m without poisoning cache!
+        let pre_hit = ring
+            .query_swept_ray(&LagCompQuery {
+                shooter: PeerId(1),
+                target_tick: CompletedTick(10),
+                alpha_permille: 0,
+                claimed_rewind_ms: 80,
+                verified_rtt_ms: 100,
+                max_rewind_ms: 200,
+                ray: head_ray,
+            })
+            .unwrap();
+        assert_eq!(pre_hit.entity, target_key);
+        assert!((pre_hit.distance - 9.75).abs() < 1e-6);
+
+        // Query alpha > 0 before tick 11 arrives -> returns None (no fake [T, T] interpolation!).
+        assert!(
+            ring.query_swept_ray(&LagCompQuery {
+                shooter: PeerId(1),
+                target_tick: CompletedTick(10),
+                alpha_permille: 500,
+                claimed_rewind_ms: 80,
+                verified_rtt_ms: 100,
+                max_rewind_ms: 200,
+                ray: head_ray,
+            })
+            .is_none()
+        );
+
+        // Now push tick 11: blast door slides closed across (99_995.0, 1.5, 0.0)!
+        ring.push_frame(
+            CompletedTick(11),
+            vec![
+                LagCompVolume3d {
+                    entity: origin_prop,
+                    volume_id: 0,
+                    center_f64: [0.0, 0.0, 0.0],
+                    half_extents: [1.0, 1.0, 1.0],
+                    is_occluder: false,
+                },
+                LagCompVolume3d {
+                    entity: target_key,
+                    volume_id: 0,
+                    center_f64: [100_000.0, 1.0, 0.0],
+                    half_extents: [0.5, 0.5, 0.5],
+                    is_occluder: false,
+                },
+                LagCompVolume3d {
+                    entity: target_key,
+                    volume_id: 1,
+                    center_f64: [100_000.0, 1.8, 0.0],
+                    half_extents: [0.25, 0.25, 0.25],
+                    is_occluder: false,
+                },
+                LagCompVolume3d {
+                    entity: door_key,
+                    volume_id: 0,
+                    center_f64: [99_995.0, 1.5, 0.0],
+                    half_extents: [0.5, 2.0, 1.0],
+                    is_occluder: true,
+                },
+            ],
+        );
+
+        // At alpha = 0.25: door open -> ray hits head hitbox at 9.75 m despite origin_prop at [0,0,0]!
+        let hit_open = ring
+            .query_swept_ray(&LagCompQuery {
+                shooter: PeerId(1),
+                target_tick: CompletedTick(10),
+                alpha_permille: 250,
+                claimed_rewind_ms: 80,
+                verified_rtt_ms: 100,
+                max_rewind_ms: 200,
+                ray: head_ray,
+            })
+            .unwrap();
+        assert_eq!(hit_open.entity, target_key);
+        assert!(!hit_open.is_occluder);
+        assert!((hit_open.distance - 9.75).abs() < 1e-6);
+
+        // At alpha = 0.90: door closed -> ray strikes occluder at exact 4.5 m!
+        let hit_blocked = ring
+            .query_swept_ray(&LagCompQuery {
+                shooter: PeerId(1),
+                target_tick: CompletedTick(10),
+                alpha_permille: 900,
+                claimed_rewind_ms: 80,
+                verified_rtt_ms: 100,
+                max_rewind_ms: 200,
+                ray: head_ray,
+            })
+            .unwrap();
+        assert_eq!(hit_blocked.entity, door_key);
+        assert!(hit_blocked.is_occluder);
+        assert!((hit_blocked.distance - 4.5).abs() < 1e-6);
+
+        // RTT rewind cap enforcement: requesting rewind exceeding `verified_rtt_ms` returns None!
+        assert!(
+            ring.query_swept_ray(&LagCompQuery {
+                shooter: PeerId(1),
+                target_tick: CompletedTick(10),
+                alpha_permille: 0,
+                claimed_rewind_ms: 100,
+                verified_rtt_ms: 5, // < 16 ms needed for tick 10 when latest is tick 11!
+                max_rewind_ms: 200,
+                ray: head_ray,
+            })
+            .is_none()
+        );
+
+        // Exact integer endpoint equivalence `(T, 1000) == (T+1, 0)` across new door spawn at T+1!
+        let mut ep_ring = LagCompRing3d::new(8).with_tick_duration_ms(16);
+        ep_ring.push_frame(
+            CompletedTick(10),
+            vec![LagCompVolume3d {
+                entity: target_key,
+                volume_id: 0,
+                center_f64: [10.0, 0.0, 0.0],
+                half_extents: [1.0, 1.0, 1.0],
+                is_occluder: false,
+            }],
+        );
+        ep_ring.push_frame(
+            CompletedTick(11),
+            vec![
+                LagCompVolume3d {
+                    entity: target_key,
+                    volume_id: 0,
+                    center_f64: [10.0, 0.0, 0.0],
+                    half_extents: [1.0, 1.0, 1.0],
+                    is_occluder: false,
+                },
+                LagCompVolume3d {
+                    entity: door_key,
+                    volume_id: 0,
+                    center_f64: [5.0, 0.0, 0.0],
+                    half_extents: [1.0, 1.0, 1.0],
+                    is_occluder: true,
+                },
+            ],
+        );
+        let ep_ray = LagCompRay {
+            origin_f64: [0.0, 0.0, 0.0],
+            dir_f64: [1.0, 0.0, 0.0],
+            max_distance: 20.0,
+        };
+        let h_end = ep_ring
+            .query_swept_ray(&LagCompQuery {
+                shooter: PeerId(1),
+                target_tick: CompletedTick(10),
+                alpha_permille: 1000,
+                claimed_rewind_ms: 100,
+                verified_rtt_ms: 100,
+                max_rewind_ms: 200,
+                ray: ep_ray,
+            })
+            .unwrap();
+        let h_next0 = ep_ring
+            .query_swept_ray(&LagCompQuery {
+                shooter: PeerId(1),
+                target_tick: CompletedTick(11),
+                alpha_permille: 0,
+                claimed_rewind_ms: 100,
+                verified_rtt_ms: 100,
+                max_rewind_ms: 200,
+                ray: ep_ray,
+            })
+            .unwrap();
+        assert_eq!(h_end, h_next0);
+        assert_eq!(h_end.entity, door_key);
+
+        // Exact zero-truncation RTT bound: 140.8 ms requested > 140 ms cap MUST be rejected!
+        let mut rtt_ring = LagCompRing3d::new(20).with_tick_duration_ms(16);
+        for t in 10..=19u64 {
+            rtt_ring.push_frame(
+                CompletedTick(t),
+                vec![LagCompVolume3d {
+                    entity: target_key,
+                    volume_id: 0,
+                    center_f64: [10.0, 0.0, 0.0],
+                    half_extents: [1.0, 1.0, 1.0],
+                    is_occluder: false,
+                }],
+            );
+        }
+        assert!(
+            rtt_ring
+                .query_swept_ray(&LagCompQuery {
+                    shooter: PeerId(1),
+                    target_tick: CompletedTick(10),
+                    alpha_permille: 200, // 8.8 ticks * 16 ms = 140.8 ms > 140 ms!
+                    claimed_rewind_ms: 140,
+                    verified_rtt_ms: 140,
+                    max_rewind_ms: 200,
+                    ray: ep_ray,
+                })
+                .is_none()
+        );
+        let _hz60 = LagCompRing3d::new(16).with_tick_rate_hz(60);
+
+        // Exact distance tie-break: occluder (net_id=2) MUST beat target (net_id=1) at identical distance!
+        let mut tie_ring = LagCompRing3d::new(4);
+        let vols = vec![
+            LagCompVolume3d {
+                entity: target_key,
+                volume_id: 0,
+                center_f64: [10.0, 0.0, 0.0],
+                half_extents: [1.0, 1.0, 1.0],
+                is_occluder: false,
+            },
+            LagCompVolume3d {
+                entity: door_key,
+                volume_id: 0,
+                center_f64: [10.0, 0.0, 0.0],
+                half_extents: [1.0, 1.0, 1.0],
+                is_occluder: true,
+            },
+        ];
+        tie_ring.push_frame(CompletedTick(1), vols.clone());
+        tie_ring.push_frame(CompletedTick(2), vols);
+        let tie_hit = tie_ring
+            .query_swept_ray(&LagCompQuery {
+                shooter: PeerId(1),
+                target_tick: CompletedTick(1),
+                alpha_permille: 500,
+                claimed_rewind_ms: 50,
+                verified_rtt_ms: 50,
+                max_rewind_ms: 200,
+                ray: LagCompRay {
+                    origin_f64: [0.0, 0.0, 0.0],
+                    dir_f64: [1.0, 0.0, 0.0],
+                    max_distance: 20.0,
+                },
+            })
+            .unwrap();
+        assert_eq!(tie_hit.entity, door_key);
+        assert!(tie_hit.is_occluder);
+
+        // Silence unused imports when running without extra features.
+        let _ = (
+            ReconcilePolicy::default(),
+            DesyncPolicy::Halt,
+            RollbackConfig {
+                mode: SessionMode::DeterministicRollback,
+                player_count: 1,
+                local_player: 0,
+                max_prediction: 2,
+                max_input_delay: 0,
+                initial_input_delay: 0,
+                snapshot_capacity: 4,
+                input_capacity: 8,
+                settled_log_capacity: 16,
+                match_seed: 1,
+                desync_policy: DesyncPolicy::Halt,
+            },
+            RepeatLastInputPredictor,
+            NoopTelemetrySink,
+            std::marker::PhantomData::<RollbackSession<(), u8>>,
+        );
+    }
+}
+
+#[cfg(all(feature = "3d", feature = "character", feature = "vehicle"))]
+mod tests_3d_extensions {
+    use std::collections::BTreeMap;
+
+    use baryx_3d::{
+        BodyDesc3d, BodyId, Box3d, CommandBuffer3d, HalfSpace3d, PhysicsError, ReconcilePolicy,
+        Shape3d, ShapeDesc3d, Sphere3d, Vec3, World3d,
+    };
+    use baryx_character::{CharacterSettings3d, CharacterVirtual3d, UpdateSettings};
+    use baryx_vehicle::{VehicleController3d, VehicleDesc3d, VehicleInput, WheelDesc3d};
+    use reelback_baryx::{BaryxCapacityParity, BaryxError, BaryxHost3d, BaryxSimDriver3d};
+    use reelback_core::{
+        BeforeFrame, CheckpointDelayPolicy, CompletedTick, DesyncPolicy, DeterminismDiagnostics,
+        EntityKey, NetworkEntityId, NonDestructiveOutcome, NoopTelemetrySink,
+        RepeatLastInputPredictor, RollbackBackend, RollbackConfig, RollbackSession, SessionMode,
+    };
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+    struct ArenaInput {
+        throttle_i8: i8,
+        steer_i8: i8,
+        char_dir_x: i8,
+    }
+
+    struct ArenaDriver {
+        character: CharacterVirtual3d,
+        vehicle: VehicleController3d,
+        commands: CommandBuffer3d,
+    }
+
+    impl ArenaDriver {
+        fn setup(world: &mut World3d, steer_entity: EntityKey) -> (Self, BodyId) {
+            let floor = world
+                .create_body(BodyDesc3d::static_at(Vec3::ZERO))
+                .unwrap();
+            world
+                .attach_shape(
+                    floor,
+                    ShapeDesc3d::new(Shape3d::HalfSpace(
+                        HalfSpace3d::try_new(Vec3::Y, 0.0).unwrap(),
+                    )),
+                )
+                .unwrap();
+
+            let mut chassis_desc = BodyDesc3d::dynamic_at(Vec3::new(0.0, 1.0, 0.0));
+            chassis_desc.user_data = steer_entity.network_id.get();
+            let chassis = world.create_body(chassis_desc).unwrap();
+            let mut hull = ShapeDesc3d::new(Shape3d::Box(
+                Box3d::try_new(Vec3::new(0.8, 0.25, 1.5)).unwrap(),
+            ));
+            hull.density = 500.0;
+            world.attach_shape(chassis, hull).unwrap();
+
+            let wheels = [(-0.8, 1.1), (0.8, 1.1), (-0.8, -1.1), (0.8, -1.1)]
+                .map(|(x, z)| WheelDesc3d::new(Vec3::new(x, 0.0, z)));
+            let vehicle =
+                VehicleController3d::register(world, 1, chassis, VehicleDesc3d::new(wheels.into()))
+                    .unwrap();
+
+            world.sync_queries().unwrap();
+            let character =
+                CharacterVirtual3d::new(CharacterSettings3d::default(), Vec3::new(5.0, 1.2, 0.0))
+                    .unwrap();
+
+            (
+                Self {
+                    character,
+                    vehicle,
+                    commands: CommandBuffer3d::default(),
+                },
+                chassis,
+            )
+        }
+    }
+
+    impl BaryxSimDriver3d for ArenaDriver {
+        type Input = ArenaInput;
+        type ExtraSnapshot = Vec<u8>;
+
+        fn step_world(
+            &mut self,
+            world: &mut World3d,
+            _entities: &BTreeMap<EntityKey, BodyId>,
+            frame: BeforeFrame,
+            dt: f32,
+            inputs: &[Self::Input],
+        ) -> Result<(), PhysicsError> {
+            let p0 = inputs.first().copied().unwrap_or_default();
+            let p1 = inputs.get(1).copied().unwrap_or_default();
+
+            world.sync_queries()?;
+            let char_vx = f32::from(p1.char_dir_x) * 3.0;
+            self.character
+                .set_relative_velocity(Vec3::new(char_vx, 0.0, 0.0))?;
+            self.commands.clear(frame.get());
+            self.character.extended_update(
+                dt,
+                Vec3::new(0.0, -9.81, 0.0),
+                UpdateSettings::default(),
+                &world.query_view()?,
+                &mut self.commands,
+            )?;
+            world.apply_batch_ordered(core::slice::from_mut(&mut self.commands))?;
+
+            let v_in = VehicleInput {
+                throttle: f32::from(p0.throttle_i8) * 0.01,
+                steer: f32::from(p0.steer_i8) * 0.01,
+                ..VehicleInput::default()
+            };
+            self.vehicle.prepare_step(world, dt, v_in)?;
+            world.step(dt)?;
+            Ok(())
+        }
+
+        fn capture_extra(&self, slot: &mut Option<Self::ExtraSnapshot>) {
+            let buf = slot.get_or_insert_with(Vec::new);
+            self.character.capture_state(buf);
+        }
+
+        fn restore_extra(&mut self, snapshot: &Self::ExtraSnapshot) -> Result<(), PhysicsError> {
+            self.character.restore_state(snapshot)
+        }
+
+        fn extra_digest(&self) -> Option<[u8; 32]> {
+            let mut raw = Vec::new();
+            self.character.capture_state(&mut raw);
+            let mut h = blake3::Hasher::new();
+            h.update(b"arena.char_full.v1");
+            h.update(&raw);
+            Some(*h.finalize().as_bytes())
+        }
+
+        fn encode_extra(&self, out: &mut Vec<u8>) -> Result<(), BaryxError> {
+            self.character.capture_state(out);
+            Ok(())
+        }
+
+        fn decode_extra(&mut self, bytes: &[u8]) -> Result<(), BaryxError> {
+            self.character.restore_state(bytes)?;
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn baryxwld_v1_mid_match_hot_join_into_empty_adapter_achieves_bit_exact_and_prefix_parity() {
+        let parity = BaryxCapacityParity {
+            bodies: 64,
+            shapes: 128,
+            pairs: 256,
+            pages: 32,
+        };
+        let steer_key = EntityKey::new(NetworkEntityId::new(10).unwrap(), 0);
+
+        let build_host = |populate_props: bool| {
+            let mut world = World3d::new();
+            let (driver, chassis) = ArenaDriver::setup(&mut world, steer_key);
+            let mut host = BaryxHost3d::new(world, driver, 1.0 / 60.0);
+            if populate_props {
+                host.bind_existing_body(steer_key, chassis).unwrap();
+                for i in 0..8u64 {
+                    let k = EntityKey::new(NetworkEntityId::new(200 + i).unwrap(), 0);
+                    let id = host
+                        .create_replicated_body(
+                            k,
+                            BodyDesc3d::dynamic_at(Vec3::new(-4.0 + (i as f32) * 1.1, 2.0, 4.0)),
+                        )
+                        .unwrap();
+                    host.world_mut()
+                        .attach_shape(
+                            id,
+                            ShapeDesc3d::new(Shape3d::Sphere(Sphere3d::try_new(0.4).unwrap())),
+                        )
+                        .unwrap();
+                }
+            }
+            host.reserve_capacity_parity(parity).unwrap();
+            host.set_determinism_log_enabled(true).unwrap();
+            host
+        };
+
+        let cfg = RollbackConfig {
+            mode: SessionMode::DeterministicRollback,
+            player_count: 2,
+            local_player: 0,
+            max_prediction: 8,
+            max_input_delay: 2,
+            initial_input_delay: 0,
+            snapshot_capacity: 12,
+            input_capacity: 24,
+            settled_log_capacity: 128,
+            match_seed: 0xB412_7701,
+            desync_policy: DesyncPolicy::Halt,
+        };
+
+        let mut host_a = build_host(true);
+        let mut sess_a: RollbackSession<_, _, ()> =
+            RollbackSession::new(cfg, ArenaInput::default()).unwrap();
+        sess_a.initialize_from_host(&mut host_a).unwrap();
+
+        let pred = RepeatLastInputPredictor;
+        let mut sink = NoopTelemetrySink;
+
+        let input_for = |tick: u64| -> (ArenaInput, ArenaInput) {
+            let p0 = ArenaInput {
+                throttle_i8: if tick < 90 { 65 } else { 20 },
+                steer_i8: if (tick / 20).is_multiple_of(2) {
+                    25
+                } else {
+                    -25
+                },
+                char_dir_x: 0,
+            };
+            let p1 = ArenaInput {
+                throttle_i8: 0,
+                steer_i8: 0,
+                char_dir_x: if tick % 30 < 15 { 1 } else { -1 },
+            };
+            (p0, p1)
+        };
+
+        for t in 0..60u64 {
+            let (p0, p1) = input_for(t);
+            sess_a.submit_local_input(p0).unwrap();
+            sess_a.receive_remote_input(1, BeforeFrame(t), p1);
+            sess_a
+                .execute_advance(&mut host_a, &pred, &mut sink)
+                .unwrap();
+        }
+
+        let mut ckpt_bytes = Vec::new();
+        let (ckpt_frame, anchor) = sess_a
+            .export_confirmed_portable_checkpoint(&mut host_a, &mut ckpt_bytes, &mut sink)
+            .unwrap();
+        assert_eq!(ckpt_frame, BeforeFrame(60));
+        assert!(!ckpt_bytes.is_empty());
+
+        // Hot-join Peer C with ZERO pre-populated props or entity bindings!
+        let mut host_c = build_host(false);
+        assert!(host_c.entities().is_empty());
+        let mut sess_c: RollbackSession<_, _, ()> =
+            RollbackSession::new(cfg, ArenaInput::default()).unwrap();
+        let installed = sess_c
+            .apply_portable_checkpoint(
+                &mut host_c,
+                &ckpt_bytes,
+                Some(anchor),
+                CheckpointDelayPolicy::SeedWithDefault,
+                &mut sink,
+            )
+            .unwrap();
+        assert_eq!(installed, BeforeFrame(60));
+        assert_eq!(host_c.entities(), host_a.entities());
+        assert_eq!(
+            host_a.state_digest().unwrap(),
+            host_c.state_digest().unwrap()
+        );
+
+        for t in 60..120u64 {
+            let (p0, p1) = input_for(t);
+            sess_a.submit_local_input(p0).unwrap();
+            sess_a.receive_remote_input(1, BeforeFrame(t), p1);
+            sess_a
+                .execute_advance(&mut host_a, &pred, &mut sink)
+                .unwrap();
+
+            sess_c.submit_local_input(p0).unwrap();
+            if t >= 63 {
+                let late_t = t - 3;
+                let (_, late_p1) = input_for(late_t);
+                sess_c.receive_remote_input(1, BeforeFrame(late_t), late_p1);
+            }
+            sess_c
+                .execute_advance(&mut host_c, &pred, &mut sink)
+                .unwrap();
+        }
+        for t in 117..120u64 {
+            let (_, late_p1) = input_for(t);
+            sess_c.receive_remote_input(1, BeforeFrame(t), late_p1);
+        }
+        sess_c
+            .execute_reconcile(&mut host_c, &pred, &mut sink)
+            .unwrap();
+
+        assert_eq!(
+            host_a.state_digest().unwrap(),
+            host_c.state_digest().unwrap()
+        );
+        assert_eq!(host_a.stage_digests().len(), 6);
+        assert_eq!(host_a.stage_digests(), host_c.stage_digests());
+        assert_eq!(host_a.parity_digest(), host_c.parity_digest());
+
+        // Verify exact SettledPrefixLog cumulative prefix parity across hot-join!
+        let a_latest = sess_a.settled_log().get(CompletedTick(119)).unwrap();
+        let c_latest = sess_c.settled_log().get(CompletedTick(119)).unwrap();
+        assert_eq!(a_latest.cumulative_prefix, c_latest.cumulative_prefix);
+        let remote_prefixes: Vec<_> = (60..120u64)
+            .map(|t| {
+                let e = sess_c.settled_log().get(CompletedTick(t)).unwrap();
+                (e.tick, e.cumulative_prefix)
+            })
+            .collect();
+        assert_eq!(
+            sess_a
+                .settled_log()
+                .locate_first_divergence(sess_a.basis().token, &remote_prefixes),
+            None
+        );
+
+        let char_pos = host_c.driver().character.position();
+        let char_vel = host_c.driver().character.linear_velocity();
+        let out = reelback_baryx::reconcile_character_3d(
+            &mut host_c.driver_mut().character,
+            char_pos,
+            char_vel,
+            ReconcilePolicy::default(),
+        )
+        .unwrap();
+        assert_eq!(out, NonDestructiveOutcome::SkippedNoOp);
+
+        sess_a.close(&mut host_a);
+        sess_c.close(&mut host_c);
+    }
+}
+
+#[cfg(feature = "2d")]
+mod tests_2d {
+    use std::collections::BTreeMap;
+
+    use baryx_2d::{BodyDesc2d, BodyId, Box2d, PhysicsError, Shape2d, ShapeDesc2d, Vec2, World2d};
+    use reelback_baryx::{BaryxError, BaryxHost2d, BaryxSimDriver2d};
+    use reelback_core::{
+        BeforeFrame, CompletedTick, EntityKey, NetworkEntityId, NonDestructiveOutcome,
+        NonDestructiveReconcile, PortableCheckpoint, ReconcileKinematics, RollbackBackend,
+    };
+
+    struct SimpleDriver2d;
+
+    impl BaryxSimDriver2d for SimpleDriver2d {
+        type Input = i8;
+        type ExtraSnapshot = ();
+
+        fn step_world(
+            &mut self,
+            world: &mut World2d,
+            entities: &BTreeMap<EntityKey, BodyId>,
+            _frame: BeforeFrame,
+            dt: f32,
+            inputs: &[Self::Input],
+        ) -> Result<(), PhysicsError> {
+            let fx = f32::from(inputs.first().copied().unwrap_or(0)) * 2.0;
+            for &id in entities.values() {
+                if world.is_body_enabled(id).unwrap_or(false) {
+                    let _ = world.apply_force(id, Vec2::new(fx, 0.0));
+                }
+            }
+            world.step_default(dt)
+        }
+    }
+
+    #[test]
+    fn baryx_2d_rollback_non_destructive_reconcile_quarantine_and_portable_checkpoint() {
+        let mut host = BaryxHost2d::new(World2d::new(), SimpleDriver2d, 1.0 / 60.0);
+        let k1 = EntityKey::new(NetworkEntityId::new(1).unwrap(), 0);
+        let id1 = host
+            .create_replicated_body(k1, BodyDesc2d::dynamic_at(Vec2::new(0.0, 2.0)))
+            .unwrap();
+        host.world_mut()
+            .attach_shape(
+                id1,
+                ShapeDesc2d::new(Shape2d::Box(Box2d::try_new(Vec2::splat(0.5)).unwrap())),
+            )
+            .unwrap();
+        host.world_mut().sync_queries();
+
+        // Duplicate EntityKey rejected cleanly.
+        assert_eq!(
+            host.create_replicated_body(k1, BodyDesc2d::dynamic_at(Vec2::ZERO)),
+            Err(BaryxError::DuplicateEntity(k1))
+        );
+
+        let mut snap = None;
+        host.capture(&mut snap).unwrap();
+        let d0 = host.state_digest().unwrap();
+
+        for f in 0..10u64 {
+            host.step(BeforeFrame(f), &[5]).unwrap();
+        }
+        assert_ne!(host.state_digest().unwrap(), d0);
+
+        // Non-planar 3D rotation (non-zero qx) rejected as InvalidKinematics!
+        let bad_rot = ReconcileKinematics {
+            position: [0.0, 2.0, 0.0],
+            rotation: [0.5, 0.0, 0.0, 0.866],
+            linear_velocity: [0.0; 3],
+            angular_velocity: [0.0; 3],
+            authoritative_sleeping: false,
+        };
+        assert_eq!(
+            host.reconcile_entity(k1, &bad_rot),
+            Err(BaryxError::InvalidKinematics)
+        );
+
+        // Large rotation (> snap threshold) escalates to RequiresHardRollback without mutation!
+        let pre_tf = host.world().body_transform(id1).unwrap();
+        let big_rot = ReconcileKinematics {
+            position: [f64::from(pre_tf.p.x), f64::from(pre_tf.p.y), 0.0],
+            rotation: [0.0, 0.0, 0.70710677, 0.70710677], // 90 degrees
+            linear_velocity: [0.0; 3],
+            angular_velocity: [0.0; 3],
+            authoritative_sleeping: false,
+        };
+        assert_eq!(
+            host.reconcile_entity(k1, &big_rot).unwrap(),
+            NonDestructiveOutcome::RequiresHardRollback
+        );
+        assert_eq!(host.world().body_transform(id1).unwrap(), pre_tf);
+
+        // Quarantine, export RBBX2D01 checkpoint, decode into empty 2D host!
+        host.quarantine_entity(k1, CompletedTick(9)).unwrap();
+        let mut ckpt = Vec::new();
+        let f_ckpt = host.encode_checkpoint(&mut ckpt).unwrap();
+        assert_eq!(f_ckpt, BeforeFrame(10));
+
+        let mut empty = BaryxHost2d::new(World2d::new(), SimpleDriver2d, 1.0 / 60.0);
+        assert_eq!(empty.decode_checkpoint(&ckpt).unwrap(), BeforeFrame(10));
+        assert_eq!(empty.body_id(k1), Some(id1));
+        assert!(empty.quarantine().is_quarantined(k1));
+        assert_eq!(empty.state_digest().unwrap(), host.state_digest().unwrap());
+
+        // Re-entry cancels quarantine; rollback restores exact pre-step digest!
+        empty.reenter_entity(k1).unwrap();
+        assert!(!empty.quarantine().is_quarantined(k1));
+
+        host.restore(snap.as_ref().unwrap()).unwrap();
+        assert!(!host.quarantine().is_quarantined(k1));
+        assert_eq!(host.state_digest().unwrap(), d0);
+        host.recycle_slot(&mut snap);
+    }
+}

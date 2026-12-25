@@ -1,0 +1,1792 @@
+//! Core invariant & anti-Goodhart oracle tests for `reelback-core`.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use reelback_core::{
+    AbortDisposition, AdvanceOutcome, BeforeFrame, CheckpointAnchor, CheckpointDelayPolicy,
+    ClockDilationController, CompletedTick, ConfirmationCutPart, ConfirmationCutTracker,
+    DesyncPolicy, DigestVerifyOutcome, DualRadiusInterest, EffectId, EntityKey, FastAckMessage,
+    FragmentHeader, InputBundleLimits, InputDelayController, InputQueue, InsertInputOutcome,
+    InterestDecision, InterestEvaluator, LagCompQuery, LagCompRay, Lane, LazyFragmentPool,
+    LostRunTracker, NetworkEntityId, NoopTelemetrySink, OutboundMessage, PeerId, PeerInputAckState,
+    PeerReplicationState, PollBudget, PortableCheckpoint, PresentationSmoother, QuarantineTable,
+    ReconcileOutcome, ReconcileThresholds, ReconcileZone, ReliabilityOwner, RemoteDigestSample,
+    RepeatLastInputPredictor, RollbackAbortReason, RollbackBackend, RollbackConfig,
+    RollbackSession, ScopeEpochTracker, ScopeId, SessionConfigError, SessionId, SessionMode,
+    SessionStatus, ShadowTable, SubmitInputError, TelemetryEvent, TelemetrySink, Timestamp,
+    TransportCapabilities, TransportDriver, TransportEvent, TransportMux, UnreliableCapability,
+    classify_reconcile_zone, decay_analog_input_mode_b, pack_adaptive_input_bundle,
+};
+use reelback_wire::{
+    BitReader, BitWriter, BudgetTracker, ComponentSchema, DecodeBudget, DecodeError, FieldDesc,
+    FieldKind, SchemaTable, StateEncoding, ViewMask,
+};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ToySnap {
+    frame: BeforeFrame,
+    state: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FaultKind {
+    None,
+    FailCapture,
+    FailCaptureNth(usize),
+    FailRestore,
+    FailStepAt(u64),
+    FailDigestAt(u64),
+    FailDecode,
+}
+
+struct ToyBackend {
+    frame: BeforeFrame,
+    state: i64,
+    fault: FaultKind,
+    capture_calls: usize,
+    fail_rescue_restore: bool,
+    allocated_snaps: usize,
+    recycled_snaps: usize,
+}
+
+impl ToyBackend {
+    fn new() -> Self {
+        Self {
+            frame: BeforeFrame::ZERO,
+            state: 100,
+            fault: FaultKind::None,
+            capture_calls: 0,
+            fail_rescue_restore: false,
+            allocated_snaps: 0,
+            recycled_snaps: 0,
+        }
+    }
+}
+
+impl RollbackBackend for ToyBackend {
+    type Snapshot = ToySnap;
+    type Input = i32;
+    type Error = &'static str;
+
+    fn tick(&self) -> Result<BeforeFrame, Self::Error> {
+        Ok(self.frame)
+    }
+
+    fn capture(&mut self, slot: &mut Option<Self::Snapshot>) -> Result<(), Self::Error> {
+        self.capture_calls += 1;
+        if self.fault == FaultKind::FailCapture {
+            self.fault = FaultKind::None;
+            return Err("injected capture fault");
+        }
+        if self.fault == FaultKind::FailCaptureNth(self.capture_calls) {
+            self.fault = FaultKind::None;
+            return Err("injected nth capture fault");
+        }
+        if slot.is_none() {
+            self.allocated_snaps += 1;
+        }
+        *slot = Some(ToySnap {
+            frame: self.frame,
+            state: self.state,
+        });
+        Ok(())
+    }
+
+    fn restore(&mut self, snapshot: &Self::Snapshot) -> Result<(), Self::Error> {
+        if self.fault == FaultKind::FailRestore {
+            self.fault = FaultKind::None;
+            return Err("injected restore fault");
+        }
+        if self.fail_rescue_restore {
+            return Err("injected rescue restore fault");
+        }
+        self.frame = snapshot.frame;
+        self.state = snapshot.state;
+        Ok(())
+    }
+
+    fn recycle_slot(&mut self, slot: &mut Option<Self::Snapshot>) {
+        if slot.take().is_some() {
+            self.recycled_snaps += 1;
+        }
+    }
+
+    fn step(&mut self, frame: BeforeFrame, inputs: &[Self::Input]) -> Result<(), Self::Error> {
+        if self.fault == FaultKind::FailStepAt(frame.get()) {
+            self.fault = FaultKind::None;
+            self.state = -999_999;
+            self.frame = BeforeFrame(frame.get() + 1);
+            return Err("injected step fault");
+        }
+        assert_eq!(self.frame, frame);
+        let sum: i64 = inputs.iter().map(|&v| i64::from(v)).sum();
+        self.state = self
+            .state
+            .wrapping_mul(3)
+            .wrapping_add(sum)
+            .wrapping_add(frame.get() as i64);
+        self.frame = BeforeFrame(frame.get() + 1);
+        Ok(())
+    }
+
+    fn state_digest(&self) -> Result<[u8; 32], Self::Error> {
+        if self.fault == FaultKind::FailDigestAt(self.frame.get()) {
+            return Err("injected digest fault");
+        }
+        let mut h = blake3::Hasher::new();
+        h.update(&self.frame.get().to_le_bytes());
+        h.update(&self.state.to_le_bytes());
+        Ok(*h.finalize().as_bytes())
+    }
+}
+
+impl PortableCheckpoint for ToyBackend {
+    type Error = &'static str;
+
+    fn checkpoint_format_tag(&self) -> &'static [u8] {
+        b"TOYCKPT\x01"
+    }
+
+    fn encode_checkpoint(&self, out: &mut Vec<u8>) -> Result<BeforeFrame, Self::Error> {
+        out.extend_from_slice(&self.frame.get().to_le_bytes());
+        out.extend_from_slice(&self.state.to_le_bytes());
+        Ok(self.frame)
+    }
+
+    fn decode_checkpoint(&mut self, bytes: &[u8]) -> Result<BeforeFrame, Self::Error> {
+        if self.fault == FaultKind::FailDecode {
+            self.fault = FaultKind::None;
+            return Err("injected decode fault");
+        }
+        if bytes.len() != 16 {
+            return Err("invalid checkpoint len");
+        }
+        let f = u64::from_le_bytes(bytes[0..8].try_into().unwrap());
+        let s = i64::from_le_bytes(bytes[8..16].try_into().unwrap());
+        self.frame = BeforeFrame(f);
+        self.state = s;
+        Ok(self.frame)
+    }
+}
+
+fn default_cfg() -> RollbackConfig {
+    RollbackConfig {
+        mode: SessionMode::DeterministicRollback,
+        player_count: 2,
+        local_player: 0,
+        max_prediction: 6,
+        max_input_delay: 4,
+        initial_input_delay: 0,
+        snapshot_capacity: 8,
+        input_capacity: 16,
+        settled_log_capacity: 64,
+        match_seed: 0xDEAD_BEEF,
+        desync_policy: DesyncPolicy::Halt,
+    }
+}
+
+struct RecordingSink {
+    events: Vec<TelemetryEvent>,
+}
+
+impl TelemetrySink for RecordingSink {
+    fn on_event(&mut self, event: TelemetryEvent) {
+        self.events.push(event);
+    }
+}
+
+#[test]
+fn transactional_rollback_fault_injection_rescues_cleanly_and_poisons_when_rescue_fails() {
+    let mut backend = ToyBackend::new();
+    let mut session: RollbackSession<ToySnap, i32, u32> =
+        RollbackSession::new(default_cfg(), 0).unwrap();
+    session.initialize_from_host(&mut backend).unwrap();
+    let predictor = RepeatLastInputPredictor;
+    let mut sink = RecordingSink { events: Vec::new() };
+
+    let e1 = EntityKey::new(NetworkEntityId::new(1).unwrap(), 0);
+    for f in 0..5 {
+        session.submit_local_input(f + 1).unwrap();
+        session.effects_mut().emit_live(
+            EffectId {
+                frame: BeforeFrame(f as u64),
+                source: e1,
+                ordinal: 0,
+            },
+            f as u32,
+        );
+        let out = session
+            .execute_advance(&mut backend, &predictor, &mut sink)
+            .unwrap();
+        assert!(matches!(out, AdvanceOutcome::Advanced { .. }));
+    }
+    let pre_plan_state = backend.state;
+    let pre_plan_frame = backend.frame;
+    assert_eq!(pre_plan_frame, BeforeFrame(5));
+    assert_eq!(session.effects().pending_len(), 5);
+
+    assert!(!session.receive_remote_input(1, BeforeFrame(0), 0));
+    assert!(session.receive_remote_input(1, BeforeFrame(1), 7));
+    assert_eq!(session.pending_rollback_frame(), Some(BeforeFrame(1)));
+
+    // Pre-mutation capture failure MUST also discard staged replay effects!
+    session.effects_mut().stage_replay(
+        EffectId {
+            frame: BeforeFrame(2),
+            source: e1,
+            ordinal: 77,
+        },
+        777,
+    );
+    backend.fault = FaultKind::FailCapture;
+    let cap_abort = session
+        .execute_reconcile(&mut backend, &predictor, &mut sink)
+        .unwrap_err();
+    assert_eq!(cap_abort.disposition, AbortDisposition::CleanPreMutation);
+    assert_eq!(backend.state, pre_plan_state);
+
+    // Mid-replay step failure at frame 3 rescues host & preserves pre-plan effects AND prediction ledger!
+    session.effects_mut().stage_replay(
+        EffectId {
+            frame: BeforeFrame(2),
+            source: e1,
+            ordinal: 99,
+        },
+        999,
+    );
+    backend.fault = FaultKind::FailStepAt(3);
+    let abort = session
+        .execute_reconcile(&mut backend, &predictor, &mut sink)
+        .unwrap_err();
+    assert_eq!(abort.disposition, AbortDisposition::RescuedToPrePlan);
+    assert!(matches!(
+        abort.reason,
+        RollbackAbortReason::Backend("injected step fault")
+    ));
+    assert_eq!(backend.frame, pre_plan_frame);
+    assert_eq!(backend.state, pre_plan_state);
+    assert_eq!(session.status(), SessionStatus::Running);
+    assert_eq!(session.effects().pending_len(), 5);
+
+    // Next reconcile without fault succeeds cleanly and does NOT leak old staged effects (77 or 99)!
+    let rec = session
+        .execute_reconcile(&mut backend, &predictor, &mut sink)
+        .unwrap();
+    assert!(matches!(
+        rec,
+        ReconcileOutcome::Replayed {
+            restore_frame: BeforeFrame(1),
+            replayed_steps: 4,
+            ..
+        }
+    ));
+    // Partial confirmation (only remote frames 0 & 1 arrived) MUST NOT advance frontier past tick 1!
+    assert_eq!(session.frontier().received, Some(CompletedTick(1)));
+    assert_eq!(session.frontier().materialized, Some(CompletedTick(1)));
+    assert_eq!(session.frontier().reconciled, Some(CompletedTick(1)));
+    assert_eq!(session.frontier().committed, Some(CompletedTick(1)));
+    // Frame 0 effect survives commit_staged(BeforeFrame(1)); frames 1..5 were replaced on the new branch.
+    let drained = session.effects_mut().drain_confirmed(CompletedTick(1));
+    assert_eq!(drained.len(), 1);
+    assert_eq!(drained[0].0.frame, BeforeFrame(0));
+    assert_eq!(session.effects().pending_len(), 0);
+
+    let mut truth = ToyBackend::new();
+    for f in 0..5 {
+        let p1 = if f >= 1 { 7 } else { 0 };
+        truth.step(BeforeFrame(f), &[f as i32 + 1, p1]).unwrap();
+    }
+    assert_eq!(backend.state, truth.state);
+    assert_eq!(
+        backend.state_digest().unwrap(),
+        truth.state_digest().unwrap()
+    );
+
+    // Test unrescued failure -> fail-closed Poisoned!
+    assert!(session.receive_remote_input(1, BeforeFrame(2), 99));
+    backend.fault = FaultKind::FailStepAt(3);
+    backend.fail_rescue_restore = true;
+    let poison_abort = session
+        .execute_reconcile(&mut backend, &predictor, &mut sink)
+        .unwrap_err();
+    assert!(matches!(
+        poison_abort.disposition,
+        AbortDisposition::WorldMutated { .. }
+    ));
+    assert_eq!(session.status(), SessionStatus::Poisoned);
+
+    let err = session
+        .execute_advance(&mut backend, &predictor, &mut sink)
+        .unwrap_err();
+    assert_eq!(
+        err.reason,
+        RollbackAbortReason::InvalidStatus(SessionStatus::Poisoned)
+    );
+
+    // PortableCheckpoint recovers cleanly from Poisoned with shared anchor!
+    let mut ckpt_bytes = Vec::new();
+    truth.encode_checkpoint(&mut ckpt_bytes).unwrap();
+    backend.fail_rescue_restore = false;
+    let recovered = session
+        .apply_portable_checkpoint(
+            &mut backend,
+            &ckpt_bytes,
+            Some(CheckpointAnchor {
+                basis: session.basis(),
+                running_prefix: session.settled_log().running_prefix(),
+            }),
+            CheckpointDelayPolicy::SeedWithDefault,
+            &mut sink,
+        )
+        .unwrap();
+    assert_eq!(recovered, BeforeFrame(5));
+    assert_eq!(session.status(), SessionStatus::Running);
+    assert_eq!(backend.state, truth.state);
+
+    session.close(&mut backend);
+    assert_eq!(backend.allocated_snaps, backend.recycled_snaps);
+}
+
+#[test]
+fn codex_p0_min_capacity_input_retention_never_evicts_unreplayed_frames() {
+    // Exact Codex P0-1 counterexample: max_prediction=2, max_input_delay=0, input_capacity=3.
+    let cfg = RollbackConfig {
+        mode: SessionMode::DeterministicRollback,
+        player_count: 2,
+        local_player: 0,
+        max_prediction: 2,
+        max_input_delay: 0,
+        initial_input_delay: 0,
+        snapshot_capacity: 3,
+        input_capacity: 3,
+        settled_log_capacity: 16,
+        match_seed: 1,
+        desync_policy: DesyncPolicy::Halt,
+    };
+    let mut backend = ToyBackend::new();
+    let mut session: RollbackSession<ToySnap, i32> = RollbackSession::new(cfg, 0).unwrap();
+    session.initialize_from_host(&mut backend).unwrap();
+    let pred = RepeatLastInputPredictor;
+    let mut sink = NoopTelemetrySink;
+
+    // Predict frames 0 and 1 with local=0, remote predicted=0.
+    session.submit_local_input(0).unwrap();
+    session
+        .execute_advance(&mut backend, &pred, &mut sink)
+        .unwrap();
+    session.submit_local_input(0).unwrap();
+    session
+        .execute_advance(&mut backend, &pred, &mut sink)
+        .unwrap();
+
+    // Receive remote frames 0..=3 = [7, 8, 9, 10] in one burst before replay!
+    assert!(session.receive_remote_input(1, BeforeFrame(0), 7));
+    assert!(session.receive_remote_input(1, BeforeFrame(1), 8));
+    let _ = session.receive_remote_input(1, BeforeFrame(2), 9);
+    let _ = session.receive_remote_input(1, BeforeFrame(3), 10);
+
+    session
+        .execute_reconcile(&mut backend, &pred, &mut sink)
+        .unwrap();
+    // Exact ToyBackend ground truth: frame 0 => 100*3 + 7 + 0 = 307; frame 1 => 307*3 + 8 + 1 = 930!
+    assert_eq!(backend.state, 930);
+    session.close(&mut backend);
+}
+
+#[test]
+fn codex_p0_portable_checkpoint_is_transactional_seeds_delay_and_syncs_basis() {
+    let mut cfg = default_cfg();
+    cfg.initial_input_delay = 2;
+    let mut host_a = ToyBackend::new();
+    let mut sess_a: RollbackSession<ToySnap, i32> = RollbackSession::new(cfg, 0).unwrap();
+    sess_a.initialize_from_host(&mut host_a).unwrap();
+    let pred = RepeatLastInputPredictor;
+    let mut sink = NoopTelemetrySink;
+
+    // Advance host_a to frame 5.
+    for f in 0..5u64 {
+        let _ = sess_a.submit_local_input(f as i32 + 1).unwrap();
+        let _ = sess_a.receive_remote_input(1, BeforeFrame(f), 2);
+        sess_a
+            .execute_advance(&mut host_a, &pred, &mut sink)
+            .unwrap();
+    }
+    let mut ckpt = Vec::new();
+    let (ckpt_frame, shared_anchor) = sess_a
+        .export_portable_checkpoint(&host_a, &mut ckpt)
+        .unwrap();
+    assert_eq!(ckpt_frame, BeforeFrame(5));
+
+    // Host B running at frame 5 with different state attempts checkpoint install, but `state_digest` fails!
+    let mut host_b = ToyBackend::new();
+    let mut sess_b: RollbackSession<ToySnap, i32> = RollbackSession::new(cfg, 0).unwrap();
+    sess_b.initialize_from_host(&mut host_b).unwrap();
+    for f in 0..5u64 {
+        let _ = sess_b.submit_local_input(10).unwrap();
+        let _ = sess_b.receive_remote_input(1, BeforeFrame(f), 10);
+        sess_b
+            .execute_advance(&mut host_b, &pred, &mut sink)
+            .unwrap();
+    }
+    let pre_state_b = host_b.state;
+    host_b.fault = FaultKind::FailDigestAt(5);
+    let err = sess_b
+        .apply_portable_checkpoint(
+            &mut host_b,
+            &ckpt,
+            Some(shared_anchor),
+            CheckpointDelayPolicy::SeedWithDefault,
+            &mut sink,
+        )
+        .unwrap_err();
+    assert_eq!(err.disposition, AbortDisposition::RescuedToPrePlan);
+    assert_eq!(host_b.state, pre_state_b);
+    assert_eq!(sess_b.status(), SessionStatus::Running);
+
+    // Retry cleanly: succeeds, seeds [5, 6] local delay frames (no permanent gap!), and matches basis!
+    host_b.fault = FaultKind::None;
+    let installed = sess_b
+        .apply_portable_checkpoint(
+            &mut host_b,
+            &ckpt,
+            Some(shared_anchor),
+            CheckpointDelayPolicy::SeedWithDefault,
+            &mut sink,
+        )
+        .unwrap();
+    assert_eq!(installed, BeforeFrame(5));
+    assert_eq!(sess_b.basis(), shared_anchor.basis);
+    // Next local submission targets frame 7 (5 + delay 2); frames 5 & 6 were seeded automatically!
+    let (f7, _) = sess_b.submit_local_input(3).unwrap();
+    assert_eq!(f7, BeforeFrame(7));
+    sess_b.receive_remote_input(1, BeforeFrame(5), 2);
+    assert_eq!(sess_b.all_players_confirmed_through(), Some(BeforeFrame(5)));
+
+    sess_a.close(&mut host_a);
+    sess_b.close(&mut host_b);
+}
+
+#[test]
+fn codex_p0_mode_b_requires_authoritative_cut_and_mode_c_is_rejected() {
+    // Mode C is explicitly rejected until M3+.
+    let mut mode_c = default_cfg();
+    mode_c.mode = SessionMode::SharedRelayAuthority;
+    assert_eq!(
+        RollbackSession::<ToySnap, i32>::new(mode_c, 0).err(),
+        Some(SessionConfigError::UnsupportedMode(
+            SessionMode::SharedRelayAuthority
+        ))
+    );
+
+    // Mode B single-player session MUST NOT advance `committed` from local input alone!
+    let mut mode_b = default_cfg();
+    mode_b.mode = SessionMode::AuthoritativeState;
+    mode_b.player_count = 1;
+    let mut backend = ToyBackend::new();
+    let mut session: RollbackSession<ToySnap, i32> = RollbackSession::new(mode_b, 0).unwrap();
+    session.initialize_from_host(&mut backend).unwrap();
+    let pred = RepeatLastInputPredictor;
+    let mut sink = NoopTelemetrySink;
+
+    session.submit_local_input(42).unwrap();
+    let out = session
+        .execute_advance(&mut backend, &pred, &mut sink)
+        .unwrap();
+    assert!(matches!(
+        out,
+        AdvanceOutcome::Advanced {
+            committed: None,
+            ..
+        }
+    ));
+    assert_eq!(session.frontier().committed, None);
+
+    // Only once authoritative cut materializes AND reconciles does `committed` advance!
+    session.record_authoritative_cut(CompletedTick(0));
+    assert_eq!(session.frontier().committed, None);
+    assert!(session.confirm_authoritative_reconciled(CompletedTick(0)));
+    assert_eq!(session.frontier().committed, Some(CompletedTick(0)));
+    session.close(&mut backend);
+}
+
+#[test]
+fn p1_lockstep_zero_prediction_conflicting_duplicate_and_causal_input_queue() {
+    // 1. Lockstep `max_prediction == 0` advances cleanly when all inputs confirmed.
+    let mut lock_cfg = default_cfg();
+    lock_cfg.max_prediction = 0;
+    lock_cfg.snapshot_capacity = 1;
+    lock_cfg.input_capacity = 8;
+    let mut backend = ToyBackend::new();
+    let mut session: RollbackSession<ToySnap, i32> = RollbackSession::new(lock_cfg, 0).unwrap();
+    session.initialize_from_host(&mut backend).unwrap();
+    let pred = RepeatLastInputPredictor;
+    let mut sink = NoopTelemetrySink;
+
+    session.submit_local_input(5).unwrap();
+    // Conflicting duplicate for same frame MUST return error and NOT overwrite local_sent_history!
+    assert_eq!(
+        session.submit_local_input(99),
+        Err(SubmitInputError::ConflictingDuplicate)
+    );
+    assert_eq!(session.local_sent_history().get(&BeforeFrame(0)), Some(&5));
+    // Identical duplicate is idempotent.
+    assert_eq!(session.submit_local_input(5), Ok((BeforeFrame(0), 5)));
+
+    // Without remote input, lockstep waits.
+    assert_eq!(
+        session
+            .execute_advance(&mut backend, &pred, &mut sink)
+            .unwrap(),
+        AdvanceOutcome::WaitingForInputs
+    );
+    // Once remote input arrives, even with zero misprediction, execute_reconcile unblocks Running!
+    assert!(!session.receive_remote_input(1, BeforeFrame(0), 3));
+    session
+        .execute_reconcile(&mut backend, &pred, &mut sink)
+        .unwrap();
+    assert_eq!(session.status(), SessionStatus::Running);
+    assert!(matches!(
+        session
+            .execute_advance(&mut backend, &pred, &mut sink)
+            .unwrap(),
+        AdvanceOutcome::Advanced {
+            stepped_frame: BeforeFrame(0),
+            committed: Some(CompletedTick(0)),
+            ..
+        }
+    ));
+    session.close(&mut backend);
+
+    // 2. InputQueue rejects OOM future spam and NEVER predicts from future frames!
+    let mut q = InputQueue::new(8, BeforeFrame::ZERO);
+    assert_eq!(
+        q.insert_confirmed(BeforeFrame(5), 42),
+        InsertInputOutcome::Inserted {
+            mispredicted: false
+        }
+    );
+    // Out-of-window spam rejected!
+    assert_eq!(
+        q.insert_confirmed(BeforeFrame(1000), 1),
+        InsertInputOutcome::OutOfWindow
+    );
+    // Predicting frame 0 MUST use default_input (0), NOT future frame 5's value (42)!
+    let (val, used_pred) = q.peek_for_sim(1, BeforeFrame(0), &pred, &0).unwrap();
+    assert_eq!(val, 0);
+    assert_eq!(used_pred, Some(0));
+}
+
+#[test]
+fn reconcile_operates_while_paused_at_max_prediction_window() {
+    let mut backend = ToyBackend::new();
+    let mut cfg = default_cfg();
+    cfg.max_prediction = 3;
+    cfg.snapshot_capacity = 4;
+    let mut session: RollbackSession<ToySnap, i32> = RollbackSession::new(cfg, 0).unwrap();
+    session.initialize_from_host(&mut backend).unwrap();
+    let predictor = RepeatLastInputPredictor;
+    let mut sink = NoopTelemetrySink;
+
+    for f in 0..3 {
+        session.submit_local_input(f).unwrap();
+        assert!(matches!(
+            session
+                .execute_advance(&mut backend, &predictor, &mut sink)
+                .unwrap(),
+            AdvanceOutcome::Advanced { .. }
+        ));
+    }
+    session.submit_local_input(3).unwrap();
+    assert_eq!(
+        session
+            .execute_advance(&mut backend, &predictor, &mut sink)
+            .unwrap(),
+        AdvanceOutcome::WaitingForInputs
+    );
+    assert_eq!(session.status(), SessionStatus::WaitingForInputs);
+
+    assert!(session.receive_remote_input(1, BeforeFrame(0), 5));
+    let out = session
+        .execute_reconcile(&mut backend, &predictor, &mut sink)
+        .unwrap();
+    assert!(matches!(
+        out,
+        ReconcileOutcome::Replayed {
+            restore_frame: BeforeFrame(0),
+            replayed_steps: 3,
+            committed: Some(CompletedTick(0)),
+        }
+    ));
+    assert_eq!(session.status(), SessionStatus::Running);
+    session.close(&mut backend);
+}
+
+#[test]
+fn mode_a_input_ack_mtu_shrink_reliable_cursor_and_delay_filler() {
+    let mut backend = ToyBackend::new();
+    let mut session: RollbackSession<ToySnap, i32> =
+        RollbackSession::new(default_cfg(), 0).unwrap();
+    session.initialize_from_host(&mut backend).unwrap();
+
+    let mut local_hist = BTreeMap::new();
+    for f in 0..=8u64 {
+        local_hist.insert(BeforeFrame(f), f as i32 * 10);
+    }
+    let mut remote_q = InputQueue::new(32, BeforeFrame::ZERO);
+    for f in [0u64, 1, 5, 6, 7, 8] {
+        let _ = remote_q.insert_confirmed(BeforeFrame(f), f as i32 * 10);
+    }
+
+    let ack_msg = remote_q.build_input_ack(1);
+    let wire_msg = ack_msg.into_fast_message().unwrap();
+    assert_eq!(wire_msg.lane, Lane::UnreliableFast);
+    let decoded = FastAckMessage::decode(&wire_msg.payload).unwrap();
+    assert_eq!(decoded, ack_msg);
+
+    let mut peer_ack = PeerInputAckState::default();
+    peer_ack.apply_ack(decoded);
+
+    let datagram_caps = TransportCapabilities {
+        unreliable: UnreliableCapability::Datagram,
+        bulk: reelback_core::BulkCapability::MultiplexedLongStreams,
+        reliability_owner: [
+            ReliabilityOwner::None,
+            ReliabilityOwner::Native,
+            ReliabilityOwner::Native,
+        ],
+        max_reliable_message: 65536,
+        encrypted: true,
+        native_telemetry: true,
+    };
+
+    // Extreme MTU shrink: only 2 frames fit -> prioritizes oldest gap (2) + newest unacked (4).
+    let bundle = pack_adaptive_input_bundle(
+        &local_hist,
+        BeforeFrame::ZERO,
+        &peer_ack,
+        &datagram_caps,
+        InputBundleLimits {
+            desired_redundancy: 8,
+            max_payload_bytes: 32,
+            per_frame_bytes: 8,
+            header_bytes: 16,
+        },
+    );
+    assert_eq!(bundle.len(), 2);
+    assert_eq!(bundle[0].0, BeforeFrame(2));
+    assert_eq!(bundle[1].0, BeforeFrame(4));
+
+    // ReliableFallback (wss://) advances `last_sent_reliable` cursor without stop-and-wait stall!
+    let ws_caps = TransportCapabilities {
+        unreliable: UnreliableCapability::ReliableFallback,
+        ..datagram_caps
+    };
+    assert_eq!(ws_caps.effective_input_redundancy(8), 1);
+    let mut ws_ack = PeerInputAckState::default();
+    let limits = InputBundleLimits {
+        desired_redundancy: 8,
+        max_payload_bytes: 1200,
+        per_frame_bytes: 8,
+        header_bytes: 16,
+    };
+    // Even with zero incoming InputAck, ReliableFallback streams frames 0, 1, 2 in order once each!
+    for expected_f in 0..3u64 {
+        let b =
+            pack_adaptive_input_bundle(&local_hist, BeforeFrame::ZERO, &ws_ack, &ws_caps, limits);
+        assert_eq!(b.len(), 1);
+        assert_eq!(b[0].0, BeforeFrame(expected_f));
+        ws_ack.mark_reliable_sent(b[0].0);
+    }
+
+    let fillers = session.increase_input_delay(3, &0);
+    assert_eq!(fillers.len(), 3);
+    assert_eq!(fillers[0].0, BeforeFrame(0));
+    assert_eq!(fillers[2].0, BeforeFrame(2));
+    session.close(&mut backend);
+}
+
+#[test]
+fn settled_prefix_log_pinpoints_first_divergent_tick_and_reports_explicit_outcome() {
+    let mut b1 = ToyBackend::new();
+    let mut b2 = ToyBackend::new();
+    let mut s1: RollbackSession<ToySnap, i32> = RollbackSession::new(default_cfg(), 0).unwrap();
+    let mut s2: RollbackSession<ToySnap, i32> = RollbackSession::new(default_cfg(), 0).unwrap();
+    s1.initialize_from_host(&mut b1).unwrap();
+    s2.initialize_from_host(&mut b2).unwrap();
+    let pred = RepeatLastInputPredictor;
+    let mut sink = NoopTelemetrySink;
+
+    for f in 0..12u64 {
+        s1.submit_local_input(f as i32).unwrap();
+        s1.receive_remote_input(1, BeforeFrame(f), 1);
+        s2.submit_local_input(f as i32).unwrap();
+        s2.receive_remote_input(1, BeforeFrame(f), 1);
+
+        if f == 7 {
+            b2.state ^= 0x1;
+        }
+        s1.execute_advance(&mut b1, &pred, &mut sink).unwrap();
+        s2.execute_advance(&mut b2, &pred, &mut sink).unwrap();
+    }
+
+    // Reverse input order to verify `locate_first_divergence` handles unsorted wire prefixes cleanly.
+    let remote_prefixes: Vec<(CompletedTick, [u8; 32])> = (0..12u64)
+        .rev()
+        .map(|t| {
+            let e = s2.settled_log().get(CompletedTick(t)).unwrap();
+            (e.tick, e.cumulative_prefix)
+        })
+        .collect();
+    let first_div = s1
+        .settled_log()
+        .locate_first_divergence(s1.basis().token, &remote_prefixes)
+        .unwrap();
+    assert_eq!(first_div, CompletedTick(7));
+
+    let bad = s2.settled_log().get(CompletedTick(9)).unwrap();
+    // Basis mismatch returns explicit BasisMismatch instead of silent None!
+    assert!(matches!(
+        s1.verify_remote_digest(
+            RemoteDigestSample {
+                peer: PeerId(2),
+                tick: CompletedTick(9),
+                digest: bad.state_digest,
+                basis_token: bad.basis_token ^ 1,
+                stage_digests: None,
+            },
+            None,
+            &mut sink,
+        ),
+        DigestVerifyOutcome::BasisMismatch { .. }
+    ));
+
+    // Matching basis detects divergence without fabricating `first_divergent_tick` or stage!
+    let outcome = s1.verify_remote_digest(
+        RemoteDigestSample {
+            peer: PeerId(2),
+            tick: CompletedTick(9),
+            digest: bad.state_digest,
+            basis_token: bad.basis_token,
+            stage_digests: None,
+        },
+        None,
+        &mut sink,
+    );
+    match outcome {
+        DigestVerifyOutcome::Diverged(report) => {
+            assert_eq!(report.detected_tick, CompletedTick(9));
+            assert_eq!(report.first_divergent_tick, None);
+            assert_eq!(report.first_divergent_stage, None);
+        }
+        other => panic!("expected Diverged, got {other:?}"),
+    }
+    assert_eq!(s1.status(), SessionStatus::Halted);
+
+    s1.close(&mut b1);
+    s2.close(&mut b2);
+}
+
+#[test]
+fn mode_b_view_demotion_repromotion_stale_ack_sleeping_debt_race_and_arena_reuse() {
+    static FIELDS: [FieldDesc; 2] = [
+        FieldDesc::new("hp_public", FieldKind::BoundedU32 { min: 0, max: 1023 })
+            .with_view(ViewMask::PUBLIC)
+            .with_residual_bits(5),
+        FieldDesc::new(
+            "secret_ammo_owner",
+            FieldKind::BoundedU32 { min: 0, max: 4095 },
+        )
+        .with_view(ViewMask::OWNER)
+        .with_residual_bits(5),
+    ];
+    let schema = ComponentSchema::new("ActorState", 1, &FIELDS).unwrap();
+    let comp_id = schema.id();
+    let mut schemas = SchemaTable::new();
+    schemas.register(schema).unwrap();
+
+    let entity = EntityKey::new(NetworkEntityId::new(42).unwrap(), 0);
+    let mut shadow = ShadowTable::new();
+    let mut peer = PeerReplicationState::new(PeerId(7));
+    let mut budget = BudgetTracker::new(DecodeBudget::default());
+    let both_views = ViewMask::PUBLIC.union(ViewMask::OWNER);
+
+    // 1. Tick 1: Peer owns entity (PUBLIC|OWNER) -> decodes (10, 10) and ACKs.
+    shadow
+        .upsert(
+            &schemas,
+            entity,
+            comp_id,
+            CompletedTick(1),
+            &[10, 10],
+            false,
+        )
+        .unwrap();
+    let mut buf = [0u8; 64];
+    let mut w = BitWriter::new(&mut buf);
+    let (enc1, meta1) = peer
+        .encode_component_for_peer(&shadow, &schemas, entity, comp_id, both_views, &mut w)
+        .unwrap();
+    assert_eq!(enc1, StateEncoding::Full);
+    let len1 = w.finish().unwrap();
+    let b1 = peer.record_sent_batch(vec![meta1]).unwrap();
+    let mut client_words = [0u32; 2];
+    let mut r1 = BitReader::new(&buf[..len1]);
+    PeerReplicationState::decode_component_from_wire(
+        &schemas,
+        comp_id,
+        both_views,
+        None,
+        &mut r1,
+        &mut budget,
+        &mut client_words,
+    )
+    .unwrap();
+    assert_eq!(client_words, [10, 10]);
+    assert_eq!(peer.on_state_ack(b1, 1), 1);
+
+    // 2. Tick 2: Peer DEMOTED to PUBLIC; server updates to (20, 50). Client receives PUBLIC only!
+    shadow
+        .upsert(
+            &schemas,
+            entity,
+            comp_id,
+            CompletedTick(2),
+            &[20, 50],
+            false,
+        )
+        .unwrap();
+    let mut buf2 = [0u8; 64];
+    let mut w2 = BitWriter::new(&mut buf2);
+    let (_, meta2) = peer
+        .encode_component_for_peer(
+            &shadow,
+            &schemas,
+            entity,
+            comp_id,
+            ViewMask::PUBLIC,
+            &mut w2,
+        )
+        .unwrap();
+    let len2 = w2.finish().unwrap();
+    let b2 = peer.record_sent_batch(vec![meta2]).unwrap();
+    let prev = client_words;
+    let mut r2 = BitReader::new(&buf2[..len2]);
+    PeerReplicationState::decode_component_from_wire(
+        &schemas,
+        comp_id,
+        ViewMask::PUBLIC,
+        Some(&prev),
+        &mut r2,
+        &mut budget,
+        &mut client_words,
+    )
+    .unwrap();
+    assert_eq!(client_words, [20, 10]); // Client still has stale ammo=10!
+    assert_eq!(peer.on_state_ack(b2, 1), 1);
+    // acked_view_mask MUST now be replaced with PUBLIC (NOT unioned with stale OWNER!).
+    assert_eq!(
+        peer.baseline(entity, comp_id).unwrap().acked_view_mask,
+        ViewMask::PUBLIC
+    );
+
+    // 3. Tick 3: Peer RE-PROMOTED to PUBLIC|OWNER; ammo changes 50 -> 51.
+    // Server MUST force absolute encoding of ammo=51 instead of residual +1 against 10!
+    shadow
+        .upsert(
+            &schemas,
+            entity,
+            comp_id,
+            CompletedTick(3),
+            &[20, 51],
+            false,
+        )
+        .unwrap();
+    assert!(peer.needs_send(&shadow, entity, comp_id, both_views));
+    let mut buf3 = [0u8; 64];
+    let mut w3 = BitWriter::new(&mut buf3);
+    let (enc3, meta3) = peer
+        .encode_component_for_peer(&shadow, &schemas, entity, comp_id, both_views, &mut w3)
+        .unwrap();
+    assert_eq!(enc3, StateEncoding::Residual);
+    let len3 = w3.finish().unwrap();
+    let b3 = peer.record_sent_batch(vec![meta3]).unwrap();
+    let prev3 = client_words;
+    let mut r3 = BitReader::new(&buf3[..len3]);
+    PeerReplicationState::decode_component_from_wire(
+        &schemas,
+        comp_id,
+        both_views,
+        Some(&prev3),
+        &mut r3,
+        &mut budget,
+        &mut client_words,
+    )
+    .unwrap();
+    assert_eq!(client_words, [20, 51]); // Exact 51 (NOT corrupted 11)!
+    assert_eq!(peer.on_state_ack(b3, 1), 1);
+
+    // 4. Sleeping debt race: sleep rev A -> wake -> re-sleep rev B; delayed ACK of A MUST NOT clear B!
+    shadow
+        .upsert(&schemas, entity, comp_id, CompletedTick(4), &[20, 51], true)
+        .unwrap();
+    peer.refresh_sleeping_debt(&shadow, entity, comp_id);
+    let mut tmp = [0u8; 64];
+    let mut wt = BitWriter::new(&mut tmp);
+    let (_, meta_sleep_a) = peer
+        .encode_component_for_peer(&shadow, &schemas, entity, comp_id, both_views, &mut wt)
+        .unwrap();
+    let b_sleep_a = peer.record_sent_batch(vec![meta_sleep_a]).unwrap();
+    // Wake with IDENTICAL words -> must mark views dirty!
+    let wake_rev = shadow
+        .upsert(
+            &schemas,
+            entity,
+            comp_id,
+            CompletedTick(5),
+            &[20, 51],
+            false,
+        )
+        .unwrap();
+    assert!(shadow.has_changes_for_view(entity, comp_id, ViewMask::PUBLIC, wake_rev - 1));
+    // Re-sleep at rev B.
+    let sleep_b_rev = shadow
+        .upsert(&schemas, entity, comp_id, CompletedTick(6), &[25, 51], true)
+        .unwrap();
+    peer.refresh_sleeping_debt(&shadow, entity, comp_id);
+    assert_eq!(
+        peer.sleeping_debt().get(&(entity, comp_id)),
+        Some(&sleep_b_rev)
+    );
+    // Delayed ACK of sleep A arrives -> MUST NOT clear rev B's debt!
+    let _ = peer.on_state_ack(b_sleep_a, 1);
+    assert_eq!(
+        peer.sleeping_debt().get(&(entity, comp_id)),
+        Some(&sleep_b_rev)
+    );
+
+    // 5. Delayed ACK after `on_baseline_missing` or `clear_entity` MUST NOT resurrect old baseline!
+    let mut wt2 = BitWriter::new(&mut tmp);
+    let (_, meta_inflight) = peer
+        .encode_component_for_peer(&shadow, &schemas, entity, comp_id, both_views, &mut wt2)
+        .unwrap();
+    let b_inflight = peer.record_sent_batch(vec![meta_inflight]).unwrap();
+    peer.clear_entity(entity);
+    assert_eq!(peer.on_state_ack(b_inflight, 1), 0);
+    assert_eq!(peer.baseline(entity, comp_id), None);
+
+    // 6. ShadowTable recycles flat words arena on churn AND never aliases history handles after remove!
+    let (_, _, old_handle, _, _) = shadow.metadata(entity, comp_id).unwrap();
+    let old_handle = old_handle.unwrap();
+    let arena_before = shadow.arena_word_len();
+    shadow.remove_entity(entity);
+    shadow
+        .upsert(&schemas, entity, comp_id, CompletedTick(7), &[1, 2], false)
+        .unwrap();
+    assert_eq!(shadow.arena_word_len(), arena_before); // Free-list reused!
+    assert!(old_handle.generation_id() > 0);
+    assert_eq!(shadow.lookup_history(entity, comp_id, old_handle), None); // No handle alias!
+}
+
+#[test]
+fn mode_b_scoped_confirmation_cut_isolates_lane2_hol_prunes_old_and_dedups() {
+    let mut epochs = ScopeEpochTracker::new();
+    let mut cuts = ConfirmationCutTracker::new();
+    let scope_a = ScopeId(1);
+    let scope_b = ScopeId(2);
+
+    // Incomplete tick 9 on scope B gets pruned cleanly once tick 10 materializes!
+    assert_eq!(
+        cuts.record_part(
+            ConfirmationCutPart {
+                tick: CompletedTick(9),
+                scope: scope_b,
+                required_structural_epoch: 0,
+                part_index: 0,
+                expected_parts: 2,
+            },
+            &epochs,
+        ),
+        None
+    );
+    assert_eq!(
+        cuts.record_part(
+            ConfirmationCutPart {
+                tick: CompletedTick(10),
+                scope: scope_a,
+                required_structural_epoch: 2,
+                part_index: 0,
+                expected_parts: 1,
+            },
+            &epochs,
+        ),
+        None
+    );
+    assert_eq!(
+        cuts.record_part(
+            ConfirmationCutPart {
+                tick: CompletedTick(10),
+                scope: scope_b,
+                required_structural_epoch: 0,
+                part_index: 1,
+                expected_parts: 2,
+            },
+            &epochs,
+        ),
+        None
+    );
+    assert_eq!(
+        cuts.record_part(
+            ConfirmationCutPart {
+                tick: CompletedTick(10),
+                scope: scope_b,
+                required_structural_epoch: 0,
+                part_index: 0,
+                expected_parts: 2,
+            },
+            &epochs,
+        ),
+        Some(CompletedTick(10))
+    );
+    assert_eq!(cuts.materialized_tick(scope_b), Some(CompletedTick(10)));
+    // Superseded tick 9 was pruned! Only scope_a tick 10 remains pending.
+    assert_eq!(cuts.pending_len(), 1);
+    // Late stale part for tick 9 is ignored and does NOT re-enter pending.
+    assert_eq!(
+        cuts.record_part(
+            ConfirmationCutPart {
+                tick: CompletedTick(9),
+                scope: scope_b,
+                required_structural_epoch: 0,
+                part_index: 1,
+                expected_parts: 2,
+            },
+            &epochs,
+        ),
+        None
+    );
+    assert_eq!(cuts.pending_len(), 1);
+
+    epochs.advance_to(scope_a, 2);
+    assert_eq!(
+        cuts.try_materialize_scope(scope_a, &epochs),
+        Some(CompletedTick(10))
+    );
+    assert_eq!(cuts.pending_len(), 0);
+}
+
+#[test]
+fn lazy_fragment_pool_blocks_1byte_metadata_oom_and_suppresses_completed_duplicates() {
+    let budget = DecodeBudget {
+        max_reliable_message_bytes: 256 * 1024,
+        max_per_peer_reassembly_bytes: 4096,
+        max_global_reassembly_bytes: 8192,
+        ..DecodeBudget::default()
+    };
+    let mut pool = LazyFragmentPool::new(budget, 5_000_000);
+    let attacker = SessionId::new(1, 1);
+
+    // 1. Metadata OOM amplification defense: 1-byte chunks with distinct transfer_ids MUST cap quickly!
+    let mut accepted = 0usize;
+    for transfer_id in 0..1000u32 {
+        match pool.insert_fragment(
+            attacker,
+            FragmentHeader {
+                transfer_id,
+                part_idx: 0,
+                part_count: 2,
+                declared_total_bytes: 2,
+            },
+            &[0xAA],
+            Timestamp::from_millis(100),
+        ) {
+            Ok(None) => accepted += 1,
+            Err(DecodeError::BudgetExceeded) => {}
+            other => panic!("unexpected: {other:?}"),
+        }
+    }
+    // 1 + 64 + 128 = 193 bytes accounted per transfer -> at most 21 transfers fit in 4096 B!
+    assert!(accepted <= 21);
+    assert!(pool.global_accounted_bytes() <= 4096);
+    assert_eq!(pool.evict_expired(Timestamp::from_millis(6000)), accepted);
+    assert_eq!(pool.global_accounted_bytes(), 0);
+
+    // 2. Impossible `part_count > declared_total_bytes` rejected immediately.
+    assert_eq!(
+        pool.insert_fragment(
+            attacker,
+            FragmentHeader {
+                transfer_id: 9999,
+                part_idx: 0,
+                part_count: 10,
+                declared_total_bytes: 5,
+            },
+            &[1],
+            Timestamp::from_millis(7000),
+        ),
+        Err(DecodeError::BudgetExceeded)
+    );
+
+    // 3. Completed transfer duplicates are suppressed (never re-delivered or zombie-stored!).
+    let h0 = FragmentHeader {
+        transfer_id: 77,
+        part_idx: 0,
+        part_count: 2,
+        declared_total_bytes: 4,
+    };
+    let h1 = FragmentHeader {
+        transfer_id: 77,
+        part_idx: 1,
+        part_count: 2,
+        declared_total_bytes: 4,
+    };
+    assert_eq!(
+        pool.insert_fragment(attacker, h0, b"AB", Timestamp::from_millis(7000)),
+        Ok(None)
+    );
+    assert_eq!(
+        pool.insert_fragment(attacker, h1, b"CD", Timestamp::from_millis(7000)),
+        Ok(Some(b"ABCD".to_vec()))
+    );
+    // Duplicate replay of both fragments within TTL yields Ok(None) and 0 retained bytes!
+    assert_eq!(
+        pool.insert_fragment(attacker, h0, b"AB", Timestamp::from_millis(7100)),
+        Ok(None)
+    );
+    assert_eq!(
+        pool.insert_fragment(attacker, h1, b"CD", Timestamp::from_millis(7100)),
+        Ok(None)
+    );
+    assert_eq!(pool.global_bytes(), 0);
+}
+
+struct BusyStubDriver {
+    session: SessionId,
+    tag: u8,
+}
+
+impl TransportDriver for BusyStubDriver {
+    fn poll(
+        &mut self,
+        now: Timestamp,
+        events: &mut Vec<TransportEvent>,
+        budget: PollBudget,
+    ) -> reelback_core::PollOutcome {
+        if budget.max_events > 0 {
+            events.push(TransportEvent::Connected {
+                session: self.session,
+                capabilities: TransportCapabilities {
+                    unreliable: UnreliableCapability::Datagram,
+                    bulk: reelback_core::BulkCapability::MultiplexedLongStreams,
+                    reliability_owner: [
+                        ReliabilityOwner::None,
+                        ReliabilityOwner::Native,
+                        ReliabilityOwner::Native,
+                    ],
+                    max_reliable_message: 1024,
+                    encrypted: true,
+                    native_telemetry: false,
+                },
+                limits: reelback_core::PayloadLimits::default(),
+            });
+            let _ = (now, self.tag);
+        }
+        reelback_core::PollOutcome {
+            next_wakeup: None,
+            has_pending_work: true,
+        }
+    }
+
+    fn try_send(
+        &mut self,
+        _session: SessionId,
+        _message: OutboundMessage,
+    ) -> Result<(), reelback_core::RejectedMessage> {
+        Ok(())
+    }
+
+    fn capabilities(&self, _session: SessionId) -> Option<TransportCapabilities> {
+        None
+    }
+
+    fn payload_limits(&self, _session: SessionId) -> Option<reelback_core::PayloadLimits> {
+        None
+    }
+
+    fn telemetry(&self, _session: SessionId) -> Option<reelback_core::TransportTelemetry> {
+        None
+    }
+
+    fn flush(&mut self, _now: Timestamp) {}
+
+    fn disconnect(&mut self, _session: SessionId, _reason: reelback_core::DisconnectReason) {}
+}
+
+#[test]
+fn transport_mux_round_robin_clock_quarantine_reentry_and_smoother_nan_guard() {
+    // 1. TransportMux round-robin fairness under max_events=1 serves both drivers!
+    let mut mux = TransportMux::new();
+    mux.add_driver(Box::new(BusyStubDriver {
+        session: SessionId::new(1, 1),
+        tag: 1,
+    }));
+    mux.add_driver(Box::new(BusyStubDriver {
+        session: SessionId::new(2, 1),
+        tag: 2,
+    }));
+    let mut ev1 = Vec::new();
+    let mut ev2 = Vec::new();
+    mux.poll(
+        Timestamp::ZERO,
+        &mut ev1,
+        PollBudget {
+            max_events: 1,
+            max_bytes: 1024,
+        },
+    );
+    mux.poll(
+        Timestamp::ZERO,
+        &mut ev2,
+        PollBudget {
+            max_events: 1,
+            max_bytes: 1024,
+        },
+    );
+    let s1 = match ev1[0] {
+        TransportEvent::Connected { session, .. } => session,
+        _ => panic!("expected Connected"),
+    };
+    let s2 = match ev2[0] {
+        TransportEvent::Connected { session, .. } => session,
+        _ => panic!("expected Connected"),
+    };
+    assert_ne!(s1, s2);
+
+    // 2. Clock anti-oscillation + edge i32::MIN / inverted speed bounds never panic.
+    let mut clock = ClockDilationController::default();
+    for i in 0..20 {
+        let err = if i % 2 == 0 { 600 } else { -600 };
+        assert_eq!(clock.update(err), 1000);
+    }
+    let mut edge_clock = ClockDilationController::default();
+    edge_clock.min_speed_permille = 1020;
+    edge_clock.max_speed_permille = 980;
+    edge_clock.deadband_milli_ticks = i32::MIN;
+    let _ = edge_clock.update(500);
+
+    // 3. DualRadiusInterest ceiling & transitive island closure + Quarantine re-entry & staging!
+    assert_eq!(DualRadiusInterest::new(1, 1).exit_radius_sq, 2);
+    assert!(DualRadiusInterest::new(u64::MAX / 2, 0).exit_radius_sq > u64::MAX / 2);
+    assert_eq!(
+        DualRadiusInterest::new(u64::MAX - 10, 0).exit_radius_sq,
+        u64::MAX
+    );
+    let e1 = EntityKey::new(NetworkEntityId::new(1).unwrap(), 0);
+    let e2 = EntityKey::new(NetworkEntityId::new(2).unwrap(), 0);
+    let e3 = EntityKey::new(NetworkEntityId::new(3).unwrap(), 0);
+    let mut visible = BTreeSet::new();
+    visible.insert(e3);
+    let mut islands = BTreeMap::new();
+    // Reverse order: island 1=[e1, e2] comes BEFORE island 2=[e2, e3]!
+    islands.insert(1u32, vec![e1, e2]);
+    islands.insert(2u32, vec![e2, e3]);
+    DualRadiusInterest::expand_atomic_islands(&mut visible, &islands);
+    assert!(visible.contains(&e1) && visible.contains(&e2) && visible.contains(&e3));
+
+    let mut q = QuarantineTable::new();
+    q.quarantine_on_exit(e1, CompletedTick(10));
+    assert!(q.cancel_on_reentry(e1)); // Re-entering AOI cancels destruction!
+    assert!(q.reclaim_committed(CompletedTick(12)).is_empty());
+
+    // Staged rollback discard leaves quarantine intact on aborted rollback!
+    q.quarantine_on_exit(e2, CompletedTick(15));
+    assert_eq!(
+        q.stage_rollback_cancellations(BeforeFrame(15)),
+        &[(e2, CompletedTick(15))]
+    );
+    q.discard_staged_cancellations();
+    assert!(q.is_quarantined(e2));
+
+    // Staged cancellation bound to tick 15 MUST NOT erase a newer exit at tick 20!
+    assert_eq!(
+        q.stage_rollback_cancellations(BeforeFrame(15)),
+        &[(e2, CompletedTick(15))]
+    );
+    q.quarantine_on_exit(e2, CompletedTick(20));
+    assert!(q.commit_staged_cancellations().is_empty());
+    assert!(q.is_quarantined(e2));
+
+    // 4. PresentationSmoother NaN guard + deadband + LagComp clamp.
+    let mut smoother = PresentationSmoother::default();
+    smoother.on_simulation_correction([f32::NAN, 0.0, 0.0]);
+    assert_eq!(smoother.visual_offset, [0.0; 3]);
+    smoother.on_simulation_correction([0.2, 0.2, 0.0]);
+    smoother.step_visual(1.0 / 60.0, [10.0, 0.0, 0.0]);
+    assert!(smoother.visual_offset[0] < smoother.visual_offset[1]);
+    assert!(decay_analog_input_mode_b(1.0, 5, 800) < 0.4);
+
+    let th = ReconcileThresholds::default();
+    assert_eq!(
+        classify_reconcile_zone(true, true, 0.001, 0.002, 0.005, &th),
+        ReconcileZone::SkipNoOp
+    );
+    let aoi = DualRadiusInterest::new(100, 110);
+    assert_eq!(
+        aoi.evaluate(PeerId(1), e1, 90, false),
+        InterestDecision::Enter
+    );
+    let mut lost = LostRunTracker::new();
+    for ok in [true, false, false, false] {
+        lost.observe(ok);
+    }
+    assert_eq!(lost.max_consecutive_lost_run(), 3);
+    let mut delay_ctrl = InputDelayController::new(0, 4, 1);
+    assert_eq!(delay_ctrl.evaluate(60, 3, false), None);
+    assert_eq!(delay_ctrl.evaluate(60, 3, false), None);
+    assert_eq!(delay_ctrl.evaluate(60, 3, false), Some(2));
+    let query = LagCompQuery {
+        shooter: PeerId(1),
+        target_tick: CompletedTick(50),
+        alpha_permille: 500,
+        claimed_rewind_ms: 900,
+        verified_rtt_ms: 120,
+        max_rewind_ms: 200,
+        ray: LagCompRay {
+            origin_f64: [100_000.0, 1.5, -50_000.0],
+            dir_f64: [1.0, 0.0, 0.0],
+            max_distance: 500.0,
+        },
+    };
+    assert_eq!(query.clamped_rewind_ms(), 120);
+}
+
+#[test]
+fn final_audit_checkpoint_anchor_bridge_validation_closed_guard_and_confirmed_export() {
+    let mut cfg = default_cfg();
+    cfg.initial_input_delay = 2;
+    let mut host_a = ToyBackend::new();
+    let mut sess_a: RollbackSession<ToySnap, i32> = RollbackSession::new(cfg, 0).unwrap();
+    sess_a.initialize_from_host(&mut host_a).unwrap();
+    let pred = RepeatLastInputPredictor;
+    let mut sink = RecordingSink { events: Vec::new() };
+
+    // Confirm ticks 0..3, then step ticks 3..5 speculatively ahead (remote stops at 2).
+    for f in 0..5u64 {
+        let _ = sess_a.submit_local_input(f as i32 + 1).unwrap();
+        if f < 3 {
+            let _ = sess_a.receive_remote_input(1, BeforeFrame(f), 4);
+        }
+        sess_a
+            .execute_advance(&mut host_a, &pred, &mut sink)
+            .unwrap();
+    }
+    assert_eq!(sess_a.frontier().committed, Some(CompletedTick(2)));
+    assert!(!sess_a.is_live_world_settled());
+
+    // Drifted live host tick is rejected pre-mutation by `export_confirmed_portable_checkpoint`.
+    host_a.frame = BeforeFrame(99);
+    let mut out = vec![0xAA, 0xBB];
+    let drift_err = sess_a
+        .export_confirmed_portable_checkpoint(&mut host_a, &mut out, &mut sink)
+        .unwrap_err();
+    assert_eq!(drift_err.disposition, AbortDisposition::CleanPreMutation);
+    assert!(matches!(
+        drift_err.reason,
+        RollbackAbortReason::TickMismatch {
+            expected: BeforeFrame(5),
+            actual: BeforeFrame(99),
+        }
+    ));
+    assert_eq!(out, vec![0xAA, 0xBB]);
+    host_a.frame = BeforeFrame(5);
+
+    // Clean confirmed export returns settled frame 3 + CheckpointAnchor without disturbing live frame 5!
+    let (settled_f, anchor) = sess_a
+        .export_confirmed_portable_checkpoint(&mut host_a, &mut out, &mut sink)
+        .unwrap();
+    assert_eq!(settled_f, BeforeFrame(3));
+    assert_eq!(host_a.frame, BeforeFrame(5));
+    assert_eq!(
+        anchor.running_prefix,
+        sess_a
+            .settled_log()
+            .get(CompletedTick(2))
+            .unwrap()
+            .cumulative_prefix
+    );
+
+    // Synchronizing peer receiving corrupt wire packet stays Synchronizing (NOT Poisoned!)
+    // and verified pre-plan rescue restores exact host state.
+    let mut host_b = ToyBackend::new();
+    let mut sess_b: RollbackSession<ToySnap, i32> = RollbackSession::new(cfg, 0).unwrap();
+    let pre_b_state = host_b.state;
+    let corrupt_err = sess_b
+        .apply_portable_checkpoint(
+            &mut host_b,
+            b"bad",
+            Some(anchor),
+            CheckpointDelayPolicy::SeedWithDefault,
+            &mut sink,
+        )
+        .unwrap_err();
+    assert_eq!(corrupt_err.disposition, AbortDisposition::RescuedToPrePlan);
+    assert_eq!(corrupt_err.rescue_failure, None);
+    assert_eq!(sess_b.status(), SessionStatus::Synchronizing);
+    assert_eq!(host_b.state, pre_b_state);
+
+    // Non-empty incomplete BridgeInputs while Synchronizing rescues host cleanly & stays Synchronizing!
+    let missing_bridge_err = sess_b
+        .apply_portable_checkpoint(
+            &mut host_b,
+            &out,
+            Some(anchor),
+            CheckpointDelayPolicy::BridgeInputs(&[(BeforeFrame(3), 1)]),
+            &mut sink,
+        )
+        .unwrap_err();
+    assert_eq!(
+        missing_bridge_err.reason,
+        RollbackAbortReason::InvalidBridgeInputs
+    );
+    assert_eq!(
+        missing_bridge_err.disposition,
+        AbortDisposition::RescuedToPrePlan
+    );
+    assert_eq!(sess_b.status(), SessionStatus::Synchronizing);
+    assert_eq!(host_b.frame, BeforeFrame::ZERO);
+    assert_eq!(host_b.state, pre_b_state);
+
+    // BridgeInputs with conflicting duplicates rejected pre-mutation.
+    let conflict_err = sess_b
+        .apply_portable_checkpoint(
+            &mut host_b,
+            &out,
+            Some(anchor),
+            CheckpointDelayPolicy::BridgeInputs(&[(BeforeFrame(3), 1), (BeforeFrame(3), 2)]),
+            &mut sink,
+        )
+        .unwrap_err();
+    assert_eq!(
+        conflict_err.reason,
+        RollbackAbortReason::InvalidBridgeInputs
+    );
+    assert_eq!(conflict_err.disposition, AbortDisposition::CleanPreMutation);
+
+    // Valid BridgeInputs covering [3, 4] installs cleanly AND preserves cumulative SettledPrefixLog parity!
+    let b3 = *sess_a.local_sent_history().get(&BeforeFrame(3)).unwrap();
+    let b4 = *sess_a.local_sent_history().get(&BeforeFrame(4)).unwrap();
+    let installed = sess_b
+        .apply_portable_checkpoint(
+            &mut host_b,
+            &out,
+            Some(anchor),
+            CheckpointDelayPolicy::BridgeInputs(&[(BeforeFrame(3), b3), (BeforeFrame(4), b4)]),
+            &mut sink,
+        )
+        .unwrap();
+    assert_eq!(installed, BeforeFrame(3));
+    assert!(sess_b.is_live_world_settled());
+
+    // Finish ticks 3..5 on both peers and verify exact cumulative prefix parity!
+    for f in 3..5u64 {
+        let _ = sess_a.receive_remote_input(1, BeforeFrame(f), 4);
+    }
+    sess_a
+        .execute_reconcile(&mut host_a, &pred, &mut sink)
+        .unwrap();
+    for f in 3..5u64 {
+        let _ = sess_b.submit_local_input(f as i32 + 1).unwrap();
+        let _ = sess_b.receive_remote_input(1, BeforeFrame(f), 4);
+        sess_b
+            .execute_advance(&mut host_b, &pred, &mut sink)
+            .unwrap();
+    }
+    assert_eq!(
+        sess_a.settled_log().latest().unwrap().cumulative_prefix,
+        sess_b.settled_log().latest().unwrap().cumulative_prefix
+    );
+    let remote_prefixes: Vec<_> = (3..5u64)
+        .map(|t| {
+            let e = sess_b.settled_log().get(CompletedTick(t)).unwrap();
+            (e.tick, e.cumulative_prefix)
+        })
+        .collect();
+    assert_eq!(
+        sess_a
+            .settled_log()
+            .locate_first_divergence(sess_a.basis().token, &remote_prefixes),
+        None
+    );
+
+    // Same-epoch older checkpoint rewind behind `committed` is rejected cleanly!
+    let stale_err = sess_a
+        .apply_portable_checkpoint(
+            &mut host_a,
+            &out,
+            Some(anchor),
+            CheckpointDelayPolicy::BridgeInputs(&[(BeforeFrame(3), b3), (BeforeFrame(4), b4)]),
+            &mut sink,
+        )
+        .unwrap_err();
+    assert!(matches!(
+        stale_err.reason,
+        RollbackAbortReason::StaleCheckpointRewind {
+            committed: CompletedTick(4),
+            checkpoint_frame: BeforeFrame(3),
+        }
+    ));
+    assert_eq!(stale_err.disposition, AbortDisposition::RescuedToPrePlan);
+    assert_eq!(sess_a.status(), SessionStatus::Running);
+
+    // Closed session rejects apply_portable_checkpoint AND ignores late digest status transitions!
+    sess_b.close(&mut host_b);
+    let _ = sess_b.verify_remote_digest(
+        RemoteDigestSample {
+            peer: PeerId(9),
+            tick: CompletedTick(4),
+            digest: [0xFFu8; 32],
+            basis_token: sess_b.basis().token,
+            stage_digests: None,
+        },
+        None,
+        &mut sink,
+    );
+    assert_eq!(sess_b.status(), SessionStatus::Closed);
+    let closed_err = sess_b
+        .apply_portable_checkpoint(
+            &mut host_b,
+            &out,
+            Some(anchor),
+            CheckpointDelayPolicy::SeedWithDefault,
+            &mut sink,
+        )
+        .unwrap_err();
+    assert_eq!(
+        closed_err.reason,
+        RollbackAbortReason::InvalidStatus(SessionStatus::Closed)
+    );
+    assert_eq!(closed_err.disposition, AbortDisposition::CleanPreMutation);
+    sess_a.close(&mut host_a);
+}
+
+#[test]
+fn final_audit_mode_b_multi_scope_irreversible_commit_and_baseline_missing_same_rev_recovery() {
+    // 1. Mode B multi-scope commit requires ALL declared scopes before advancing committed!
+    let mut cfg = default_cfg();
+    cfg.mode = SessionMode::AuthoritativeState;
+    cfg.player_count = 1;
+    let mut backend = ToyBackend::new();
+    let mut session: RollbackSession<ToySnap, i32> = RollbackSession::new(cfg, 0).unwrap();
+    session.initialize_from_host(&mut backend).unwrap();
+    let s_a = ScopeId(1);
+    let s_b = ScopeId(2);
+    session.set_required_mode_b_scopes(&[s_a, s_b]);
+    let pred = RepeatLastInputPredictor;
+    let mut sink = NoopTelemetrySink;
+
+    for f in 0..3 {
+        session.submit_local_input(f).unwrap();
+        session
+            .execute_advance(&mut backend, &pred, &mut sink)
+            .unwrap();
+    }
+
+    assert!(session.record_authoritative_cut_for_scope(s_a, CompletedTick(2)));
+    assert!(session.confirm_authoritative_reconciled_for_scope(s_a, CompletedTick(2), None));
+    assert_eq!(session.frontier().committed, None); // Scope B hasn't reconciled yet!
+
+    let custom_digest = [0x5Au8; 32];
+    assert!(session.record_authoritative_cut_for_scope(s_b, CompletedTick(1)));
+    assert!(session.confirm_authoritative_reconciled_for_scope(
+        s_b,
+        CompletedTick(1),
+        Some(custom_digest),
+    ));
+    assert_eq!(session.frontier().committed, Some(CompletedTick(1)));
+    assert_eq!(
+        session
+            .settled_log()
+            .get(CompletedTick(1))
+            .unwrap()
+            .state_digest,
+        custom_digest
+    );
+
+    // 2. Irreversible commit guard: late conflicting input at `<= committed` is ignored!
+    assert!(!session.receive_remote_input(0, BeforeFrame(0), 9999));
+    assert_eq!(session.pending_rollback_frame(), None);
+    session.close(&mut backend);
+
+    // 3. PeerReplicationState::on_baseline_missing on unchanged entity recovers back to Residual!
+    static FIELDS: [FieldDesc; 1] =
+        [
+            FieldDesc::new("score", FieldKind::BoundedU32 { min: 0, max: 1023 })
+                .with_view(ViewMask::PUBLIC)
+                .with_residual_bits(5),
+        ];
+    let schema = ComponentSchema::new("ScoreComp", 1, &FIELDS).unwrap();
+    let comp_id = schema.id();
+    let mut schemas = SchemaTable::new();
+    schemas.register(schema).unwrap();
+    let entity = EntityKey::new(NetworkEntityId::new(9).unwrap(), 0);
+    let mut shadow = ShadowTable::new();
+    let mut peer = PeerReplicationState::new(PeerId(1));
+
+    shadow
+        .upsert(&schemas, entity, comp_id, CompletedTick(1), &[100], false)
+        .unwrap();
+    let mut buf = [0u8; 32];
+    let mut w = BitWriter::new(&mut buf);
+    let (enc1, m1) = peer
+        .encode_component_for_peer(&shadow, &schemas, entity, comp_id, ViewMask::PUBLIC, &mut w)
+        .unwrap();
+    assert_eq!(enc1, StateEncoding::Full);
+    let b1 = peer.record_sent_batch(vec![m1]).unwrap();
+    assert_eq!(peer.on_state_ack(b1, 1), 1);
+
+    // Client loses baseline while entity has NOT mutated since rev 1!
+    peer.on_baseline_missing(entity, comp_id);
+    assert!(peer.needs_send(&shadow, entity, comp_id, ViewMask::PUBLIC));
+    let mut w2 = BitWriter::new(&mut buf);
+    let (enc2, m2) = peer
+        .encode_component_for_peer(
+            &shadow,
+            &schemas,
+            entity,
+            comp_id,
+            ViewMask::PUBLIC,
+            &mut w2,
+        )
+        .unwrap();
+    assert_eq!(enc2, StateEncoding::Full);
+    let b2 = peer.record_sent_batch(vec![m2]).unwrap();
+    assert_eq!(peer.on_state_ack(b2, 1), 1); // Same rev restores `acked_history`!
+
+    // Now entity mutates 100 -> 101: server MUST encode as Residual (not stuck in Full-forever)!
+    shadow
+        .upsert(&schemas, entity, comp_id, CompletedTick(2), &[101], false)
+        .unwrap();
+    let mut w3 = BitWriter::new(&mut buf);
+    let (enc3, m3) = peer
+        .encode_component_for_peer(
+            &shadow,
+            &schemas,
+            entity,
+            comp_id,
+            ViewMask::PUBLIC,
+            &mut w3,
+        )
+        .unwrap();
+    assert_eq!(enc3, StateEncoding::Residual);
+
+    // 4. Encode BEFORE clear_entity/on_baseline_missing, register AFTER -> auto-invalidated!
+    peer.clear_entity(entity);
+    let b3 = peer.record_sent_batch(vec![m3]).unwrap();
+    assert_eq!(peer.on_state_ack(b3, 1), 0);
+    assert_eq!(peer.baseline(entity, comp_id), None);
+
+    // 5. Same-rev two Full records where second has NARROWER view replaces `acked_view_mask`!
+    static TWO_FIELDS: [FieldDesc; 2] = [
+        FieldDesc::new("pub_v", FieldKind::BoundedU32 { min: 0, max: 255 })
+            .with_view(ViewMask::PUBLIC),
+        FieldDesc::new("own_v", FieldKind::BoundedU32 { min: 0, max: 255 })
+            .with_view(ViewMask::OWNER),
+    ];
+    let schema2 = ComponentSchema::new("TwoView", 1, &TWO_FIELDS).unwrap();
+    let c2 = schema2.id();
+    let mut schemas2 = SchemaTable::new();
+    schemas2.register(schema2).unwrap();
+    let mut shadow2 = ShadowTable::new();
+    shadow2
+        .upsert(&schemas2, entity, c2, CompletedTick(1), &[10, 20], false)
+        .unwrap();
+    let mut peer2 = PeerReplicationState::new(PeerId(2));
+    let mut wb = [0u8; 32];
+    let mut w_wide = BitWriter::new(&mut wb);
+    let (_, m_wide) = peer2
+        .encode_component_for_peer(
+            &shadow2,
+            &schemas2,
+            entity,
+            c2,
+            ViewMask::PUBLIC.union(ViewMask::OWNER),
+            &mut w_wide,
+        )
+        .unwrap();
+    let mut w_narrow = BitWriter::new(&mut wb);
+    let (_, m_narrow) = peer2
+        .encode_component_for_peer(
+            &shadow2,
+            &schemas2,
+            entity,
+            c2,
+            ViewMask::PUBLIC,
+            &mut w_narrow,
+        )
+        .unwrap();
+    let bw = peer2.record_sent_batch(vec![m_wide]).unwrap();
+    let bn = peer2.record_sent_batch(vec![m_narrow]).unwrap();
+    assert_eq!(peer2.on_state_ack(bw, 1), 1);
+    assert_eq!(
+        peer2.baseline(entity, c2).unwrap().acked_view_mask,
+        ViewMask::PUBLIC.union(ViewMask::OWNER)
+    );
+    assert_eq!(peer2.on_state_ack(bn, 1), 1);
+    assert_eq!(
+        peer2.baseline(entity, c2).unwrap().acked_view_mask,
+        ViewMask::PUBLIC
+    );
+
+    // 6. Mode B replay invalidates stale scope_reconciled + Mode B prunes across remote input gap!
+    let mut mb_cfg = default_cfg();
+    mb_cfg.mode = SessionMode::AuthoritativeState;
+    mb_cfg.player_count = 2;
+    mb_cfg.max_prediction = 4;
+    mb_cfg.max_input_delay = 2;
+    mb_cfg.input_capacity = 8;
+    let mut mb_host = ToyBackend::new();
+    let mut mb_sess: RollbackSession<ToySnap, i32> = RollbackSession::new(mb_cfg, 0).unwrap();
+    mb_sess.initialize_from_host(&mut mb_host).unwrap();
+    mb_sess.set_required_mode_b_scopes(&[s_a, s_b]);
+    mb_sess.submit_local_input(1).unwrap();
+    mb_sess
+        .execute_advance(&mut mb_host, &pred, &mut sink)
+        .unwrap();
+    assert!(mb_sess.record_authoritative_cut_for_scope(s_a, CompletedTick(0)));
+    assert!(mb_sess.confirm_authoritative_reconciled_for_scope(s_a, CompletedTick(0), None));
+    assert!(mb_sess.receive_remote_input(1, BeforeFrame(0), 77));
+    mb_sess
+        .execute_reconcile(&mut mb_host, &pred, &mut sink)
+        .unwrap();
+    assert!(mb_sess.record_authoritative_cut_for_scope(s_b, CompletedTick(0)));
+    assert!(mb_sess.confirm_authoritative_reconciled_for_scope(s_b, CompletedTick(0), None));
+    assert_eq!(mb_sess.frontier().committed, None);
+    assert!(mb_sess.confirm_authoritative_reconciled_for_scope(s_a, CompletedTick(0), None));
+    assert_eq!(mb_sess.frontier().committed, Some(CompletedTick(0)));
+
+    for f in 1..25u64 {
+        mb_sess.submit_local_input(f as i32).unwrap();
+        if f != 1 {
+            let _ = mb_sess.receive_remote_input(1, BeforeFrame(f), 3);
+        }
+        mb_sess
+            .execute_advance(&mut mb_host, &pred, &mut sink)
+            .unwrap();
+        let t = CompletedTick(f);
+        assert!(mb_sess.record_authoritative_cut_for_scope(s_a, t));
+        assert!(mb_sess.record_authoritative_cut_for_scope(s_b, t));
+        assert!(mb_sess.confirm_authoritative_reconciled_for_scope(s_a, t, None));
+        assert!(mb_sess.confirm_authoritative_reconciled_for_scope(s_b, t, None));
+    }
+    assert_eq!(mb_sess.frontier().committed, Some(CompletedTick(24)));
+    mb_sess.close(&mut mb_host);
+
+    // 7. QuarantineTable two-phase token prevents stale confirm_reclaimed from erasing newer exit!
+    let mut qt = QuarantineTable::new();
+    qt.quarantine_on_exit(entity, CompletedTick(10));
+    let tokens = qt.eligible_for_reclaim(CompletedTick(11));
+    assert_eq!(tokens, vec![(entity, CompletedTick(10))]);
+    assert!(qt.cancel_on_reentry(entity));
+    qt.quarantine_on_exit(entity, CompletedTick(20));
+    assert!(!qt.confirm_reclaimed(entity, CompletedTick(10)));
+    assert!(qt.is_quarantined(entity));
+}

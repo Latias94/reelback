@@ -1,0 +1,53 @@
+//! First-party Tier-3 `baryx` + `verim` physics adapter for Reelback (ADR-0001, ADR-0005).
+//!
+//! Connects `baryx-3d` (and optional `baryx-2d`, `baryx-character`, `baryx-vehicle`) to
+//! `reelback-core`'s capability-tiered traits with zero-allocation CoW snapshot reuse +
+//! `recycle_snapshot`, non-destructive `reconcile_body_state`, `BARYXWLD v1` portable
+//! checkpoints, 6-stage `DeterminismLog` diagnostics, `DeterministicFpGuard`, zero-phantom-wall
+//! AOI quarantine, and 100 km `f64`-rebased swept `[T, T+1]` `Bvh4Tree3d` lag compensation.
+
+#![no_std]
+#![forbid(unsafe_code)]
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        clippy::todo,
+        clippy::unimplemented,
+        clippy::unreachable,
+        clippy::indexing_slicing
+    )
+)]
+
+extern crate alloc;
+
+#[cfg(feature = "std")]
+extern crate std;
+
+pub mod origin;
+
+#[cfg(feature = "3d")]
+pub mod host3d;
+#[cfg(feature = "3d")]
+pub mod lag_comp;
+
+#[cfg(feature = "2d")]
+pub mod host2d;
+
+pub use origin::{
+    BaryxCapacityParity, BaryxError, DEFAULT_MAX_CHECKPOINT_ENVELOPE_BYTES, OriginRegistry,
+};
+
+#[cfg(all(feature = "3d", feature = "character"))]
+pub use host3d::reconcile_character_3d;
+#[cfg(all(feature = "3d", feature = "vehicle"))]
+pub use host3d::reconcile_vehicle_3d;
+#[cfg(feature = "3d")]
+pub use host3d::{BaryxHost3d, BaryxSimDriver3d, BaryxSnapshot3d};
+#[cfg(feature = "3d")]
+pub use lag_comp::{LagCompRing3d, LagCompVolume3d};
+
+#[cfg(feature = "2d")]
+pub use host2d::{BaryxHost2d, BaryxSimDriver2d, BaryxSnapshot2d};

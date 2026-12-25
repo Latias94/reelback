@@ -1,0 +1,19 @@
+[package]
+name = "reelback-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Sans-IO multiplayer timeline, semantic three-lane transport, transactional rollback, and Iris-style shadow replication kernel."
+
+[features]
+default = []
+std = ["reelback-wire/std"]
+verim = ["reelback-wire/verim"]
+
+[dependencies]
+blake3 = { workspace = true }
+reelback-wire = { workspace = true, features = ["alloc"] }
+
+[lints]
+workspace = true

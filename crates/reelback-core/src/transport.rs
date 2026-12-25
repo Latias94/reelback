@@ -1,0 +1,1211 @@
+//! Semantic three-lane Sans-IO transport abstraction, ACK-lane purity, `TransportMux`,
+//! and lazy bounded fragment reassembly (ADR-0003).
+
+use alloc::boxed::Box;
+use alloc::collections::BTreeMap;
+use alloc::vec::Vec;
+use core::fmt;
+
+use reelback_wire::{BitReader, BitWriter, ComponentId, DecodeBudget, DecodeError, EncodeError};
+
+use crate::identity::{EntityKey, PeerId, SessionId};
+use crate::timeline::{BeforeFrame, Timestamp};
+
+/// Fixed semantic transport lanes avoiding double-ARQ across QUIC, GNS, WebRTC, and UDP (ADR-0003).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum Lane {
+    /// Lane 0: unordered, unreliable, no-Nagle fast path for inputs, ACKs, and delta snapshots.
+    ///
+    /// Out-of-order datagrams MUST NOT be dropped at transport level so rollback `InputHistory`
+    /// can fill missing historical frames.
+    UnreliableFast = 0,
+    /// Lane 1: reliable bulk transfers (full snapshots, `PortableCheckpoint`, replays).
+    ///
+    /// Unordered delivery is permitted; WebTransport drivers multiplex over 2–4 persistent streams.
+    ReliableBulk = 1,
+    /// Lane 2: strictly ordered reliable lightweight control and structural updates.
+    ReliableOrdered = 2,
+}
+
+impl Lane {
+    /// Zero-based array index `0..3`.
+    #[inline]
+    #[must_use]
+    pub const fn index(self) -> usize {
+        self as usize
+    }
+}
+
+/// Declares which layer owns retransmission for a lane (Zero Double-ARQ Gate).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReliabilityOwner {
+    /// No retransmission (Lane 0 fast datagrams).
+    None,
+    /// Underlying protocol owns reliability natively (QUIC, Steam GNS, WebRTC SCTP, TCP/WS).
+    Native,
+    /// Driver runs software selective ARQ (Raw UDP Lanes 1 & 2 only).
+    Software,
+}
+
+/// Underlying capability of `Lane::UnreliableFast`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnreliableCapability {
+    /// True unordered datagrams (QUIC Datagram, UDP, GNS UnreliableNoDelay).
+    Datagram,
+    /// Partial-reliability SCTP (`maxRetransmits = 0`, shares association cwnd).
+    PartialReliability,
+    /// Reliable TCP stream fallback (`wss://`): core MUST drop `input_redundancy` to `1`.
+    ReliableFallback,
+    /// Fast lane unavailable.
+    Unsupported,
+}
+
+/// Underlying capability of `Lane::ReliableBulk`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BulkCapability {
+    /// Fixed pool of 2–4 long-lived multiplexed streams (Safari `#317084`-safe WebTransport).
+    MultiplexedLongStreams,
+    /// Independent per-transfer streams.
+    IndependentStreams,
+    /// Reliable unordered messages.
+    ReliableUnordered,
+    /// Reliable ordered lane (e.g. GNS Lane 1 or TCP).
+    ReliableOrdered,
+}
+
+/// Capabilities reported by a [`TransportDriver`] for an active session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TransportCapabilities {
+    /// Fast-lane delivery semantics.
+    pub unreliable: UnreliableCapability,
+    /// Bulk-lane delivery semantics.
+    pub bulk: BulkCapability,
+    /// Per-lane reliability owner `[Fast, Bulk, Ordered]`.
+    pub reliability_owner: [ReliabilityOwner; 3],
+    /// Maximum logical reliable message size accepted by the driver.
+    pub max_reliable_message: usize,
+    /// Whether transport payload is authenticated & encrypted on the wire.
+    pub encrypted: bool,
+    /// Whether the driver supplies native RTT/loss telemetry.
+    pub native_telemetry: bool,
+}
+
+impl TransportCapabilities {
+    /// Clamps rollback input redundancy to `1` automatically on `ReliableFallback` (`wss://`),
+    /// preventing TCP congestion meltdown under packet loss (ADR-0003).
+    #[inline]
+    #[must_use]
+    pub const fn effective_input_redundancy(&self, desired: u8) -> u8 {
+        match self.unreliable {
+            UnreliableCapability::ReliableFallback => 1,
+            _ => {
+                if desired == 0 {
+                    1
+                } else {
+                    desired
+                }
+            }
+        }
+    }
+
+    /// Returns true if no lane runs redundant software ARQ over a native-reliable transport.
+    #[inline]
+    #[must_use]
+    pub const fn obeys_zero_double_arq(&self) -> bool {
+        !matches!(self.reliability_owner[0], ReliabilityOwner::Software)
+    }
+}
+
+/// Dynamic payload limits negotiated or updated when path MTU changes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PayloadLimits {
+    /// Maximum application payload accepted on `Lane::UnreliableFast` (after all framing overhead).
+    pub max_unreliable_payload: usize,
+    /// Maximum single message accepted on `Lane::ReliableBulk` / `Lane::ReliableOrdered`.
+    pub max_reliable_message: usize,
+    /// Preferred bulk chunk size for fair interleaving.
+    pub preferred_bulk_chunk: usize,
+    /// Monotonically incremented whenever limits change.
+    pub revision: u32,
+}
+
+impl Default for PayloadLimits {
+    fn default() -> Self {
+        Self {
+            max_unreliable_payload: 1150,
+            max_reliable_message: 256 * 1024,
+            preferred_bulk_chunk: 8 * 1024,
+            revision: 0,
+        }
+    }
+}
+
+/// Per-lane queue and retransmission counters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct LaneTelemetry {
+    /// Messages currently buffered inside the driver.
+    pub queued_messages: usize,
+    /// Bytes currently buffered inside the driver.
+    pub queued_bytes: usize,
+    /// Unacknowledged bytes in flight, if observable.
+    pub unacked_bytes: Option<usize>,
+    /// Cumulative software-layer retransmissions (must stay `0` for smart transports).
+    pub software_retransmits: u64,
+}
+
+/// Aggregated per-session telemetry including `max_consecutive_lost_run`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct TransportTelemetry {
+    /// Timestamp when this sample was captured.
+    pub sampled_at: Timestamp,
+    /// Smoothed round-trip time in microseconds.
+    pub smoothed_rtt_us: Option<u64>,
+    /// Jitter estimate in microseconds.
+    pub jitter_us: Option<u64>,
+    /// Packet loss in parts-per-million (`1_000_000` = 100%).
+    pub packet_loss_ppm: Option<u32>,
+    /// Longest consecutive lost packet run in the recent telemetry window.
+    pub max_consecutive_lost_run: u16,
+    /// Cumulative transmitted payload bytes.
+    pub tx_bytes: u64,
+    /// Cumulative received payload bytes.
+    pub rx_bytes: u64,
+    /// Packets proactively dropped by backpressure (e.g., stale state snapshots on `wss://`).
+    pub application_drops: u64,
+    /// Per-lane counters `[Fast, Bulk, Ordered]`.
+    pub lanes: [LaneTelemetry; 3],
+}
+
+/// Compact sliding-window tracker for `Longest Consecutive Lost Packet Run`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LostRunTracker {
+    window: u64,
+    filled: u8,
+    current_run: u16,
+    max_run: u16,
+}
+
+impl Default for LostRunTracker {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl LostRunTracker {
+    /// Creates an empty tracker covering a 64-packet sliding window.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            window: 0,
+            filled: 0,
+            current_run: 0,
+            max_run: 0,
+        }
+    }
+
+    /// Records whether the latest observed packet was delivered (`true`) or lost (`false`).
+    pub fn observe(&mut self, delivered: bool) {
+        self.window = (self.window << 1) | u64::from(!delivered);
+        if self.filled < 64 {
+            self.filled += 1;
+        }
+        if delivered {
+            self.current_run = 0;
+        } else {
+            self.current_run = self.current_run.saturating_add(1);
+        }
+        self.max_run = Self::compute_max_run(self.window, self.filled);
+    }
+
+    /// Longest consecutive lost-packet streak within the recent 64-packet window.
+    #[inline]
+    #[must_use]
+    pub const fn max_consecutive_lost_run(&self) -> u16 {
+        self.max_run
+    }
+
+    /// Current active consecutive loss streak.
+    #[inline]
+    #[must_use]
+    pub const fn current_lost_run(&self) -> u16 {
+        self.current_run
+    }
+
+    const fn compute_max_run(mut bits: u64, filled: u8) -> u16 {
+        let mut best = 0u16;
+        let mut cur = 0u16;
+        let mut i = 0u8;
+        while i < filled {
+            if (bits & 1) != 0 {
+                cur += 1;
+                if cur > best {
+                    best = cur;
+                }
+            } else {
+                cur = 0;
+            }
+            bits >>= 1;
+            i += 1;
+        }
+        best
+    }
+}
+
+/// Outbound semantic message submitted to a [`TransportDriver`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutboundMessage {
+    /// Semantic delivery lane.
+    pub lane: Lane,
+    /// Encoded payload bytes.
+    pub payload: Vec<u8>,
+    /// Optional expiration deadline for time-sensitive `UnreliableFast` payloads.
+    pub deadline: Option<Timestamp>,
+    /// Marks replaceable state snapshots that `ReliableFallback` (`wss://`) may safely drop under
+    /// `bufferedAmount` backpressure without ever dropping player inputs or Lane 2 updates.
+    pub is_replaceable_snapshot: bool,
+}
+
+impl OutboundMessage {
+    /// Constructs an unreliable fast input/control message (never dropped as a replaceable snapshot).
+    #[must_use]
+    pub fn fast_input(payload: Vec<u8>, deadline: Option<Timestamp>) -> Self {
+        Self {
+            lane: Lane::UnreliableFast,
+            payload,
+            deadline,
+            is_replaceable_snapshot: false,
+        }
+    }
+
+    /// Constructs a replaceable unreliable state snapshot message.
+    #[must_use]
+    pub fn fast_snapshot(payload: Vec<u8>, deadline: Option<Timestamp>) -> Self {
+        Self {
+            lane: Lane::UnreliableFast,
+            payload,
+            deadline,
+            is_replaceable_snapshot: true,
+        }
+    }
+
+    /// Constructs a `Lane::ReliableBulk` message.
+    #[must_use]
+    pub fn reliable_bulk(payload: Vec<u8>) -> Self {
+        Self {
+            lane: Lane::ReliableBulk,
+            payload,
+            deadline: None,
+            is_replaceable_snapshot: false,
+        }
+    }
+
+    /// Constructs a `Lane::ReliableOrdered` structural/control message.
+    #[must_use]
+    pub fn reliable_ordered(payload: Vec<u8>) -> Self {
+        Self {
+            lane: Lane::ReliableOrdered,
+            payload,
+            deadline: None,
+            is_replaceable_snapshot: false,
+        }
+    }
+}
+
+/// Semantic ACK messages statically restricted to `Lane::UnreliableFast` (ADR-0003).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FastAckMessage {
+    /// Mode A input receipt acknowledgment driving gap-repair liveness.
+    InputAck {
+        /// Active membership epoch.
+        membership_epoch: u32,
+        /// Highest contiguous received input frame (`None` if none yet).
+        contiguous_through: Option<BeforeFrame>,
+        /// Selective bitmap for frames `[contiguous + 1 ..= contiguous + 64]`.
+        selective_bitmap: u64,
+    },
+    /// Mode B materialized state batch acknowledgment advancing peer baselines.
+    StateAck {
+        /// Monotonic batch identifier.
+        batch_id: u32,
+        /// Optional applied record mask (`u64::MAX` = all live records committed).
+        applied_mask: u64,
+    },
+    /// Client notification that a referenced baseline was evicted locally and needs `Full`.
+    BaselineMissing {
+        /// Missing entity identity.
+        entity: EntityKey,
+        /// Missing component identifier.
+        component: ComponentId,
+    },
+}
+
+impl FastAckMessage {
+    /// Encodes and wraps this ACK exclusively into a `Lane::UnreliableFast` message.
+    ///
+    /// Guarantees by construction that ACK traffic never pollutes `Lane::ReliableOrdered`.
+    pub fn into_fast_message(self) -> Result<OutboundMessage, EncodeError> {
+        let mut buf = [0u8; 32];
+        let mut w = BitWriter::new(&mut buf);
+        match self {
+            Self::InputAck {
+                membership_epoch,
+                contiguous_through,
+                selective_bitmap,
+            } => {
+                w.write_bits(0, 2)?;
+                w.write_bits(membership_epoch, 32)?;
+                w.write_bool(contiguous_through.is_some())?;
+                if let Some(f) = contiguous_through {
+                    w.write_bits_u64(f.get(), 64)?;
+                }
+                w.write_bits_u64(selective_bitmap, 64)?;
+            }
+            Self::StateAck {
+                batch_id,
+                applied_mask,
+            } => {
+                w.write_bits(1, 2)?;
+                w.write_bits(batch_id, 32)?;
+                w.write_bits_u64(applied_mask, 64)?;
+            }
+            Self::BaselineMissing { entity, component } => {
+                w.write_bits(2, 2)?;
+                w.write_bits_u64(entity.network_id.get(), 64)?;
+                w.write_bits(entity.spawn_incarnation, 32)?;
+                w.write_bits_u64(component.0, 64)?;
+            }
+        }
+        let len = w.finish()?;
+        let payload = buf.get(..len).ok_or(EncodeError::BufferFull)?.to_vec();
+        Ok(OutboundMessage {
+            lane: Lane::UnreliableFast,
+            payload,
+            deadline: None,
+            is_replaceable_snapshot: false,
+        })
+    }
+
+    /// Decodes a [`FastAckMessage`] from a `Lane::UnreliableFast` payload.
+    pub fn decode(bytes: &[u8]) -> Result<Self, DecodeError> {
+        let mut r = BitReader::new(bytes);
+        let tag = r.read_bits(2)?;
+        let msg = match tag {
+            0 => {
+                let membership_epoch = r.read_bits(32)?;
+                let has_contig = r.read_bool()?;
+                let contiguous_through = if has_contig {
+                    Some(BeforeFrame(r.read_bits_u64(64)?))
+                } else {
+                    None
+                };
+                let selective_bitmap = r.read_bits_u64(64)?;
+                Self::InputAck {
+                    membership_epoch,
+                    contiguous_through,
+                    selective_bitmap,
+                }
+            }
+            1 => {
+                let batch_id = r.read_bits(32)?;
+                let applied_mask = r.read_bits_u64(64)?;
+                Self::StateAck {
+                    batch_id,
+                    applied_mask,
+                }
+            }
+            2 => {
+                let raw_id = r.read_bits_u64(64)?;
+                let net_id = crate::identity::NetworkEntityId::new(raw_id)
+                    .ok_or(DecodeError::ValueOutOfRange)?;
+                let spawn_incarnation = r.read_bits(32)?;
+                let component = ComponentId(r.read_bits_u64(64)?);
+                Self::BaselineMissing {
+                    entity: EntityKey::new(net_id, spawn_incarnation),
+                    component,
+                }
+            }
+            _ => return Err(DecodeError::ValueOutOfRange),
+        };
+        r.finish()?;
+        Ok(msg)
+    }
+}
+
+/// Inbound message delivered by a [`TransportDriver`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InboundMessage {
+    /// Sender session handle.
+    pub session: SessionId,
+    /// Semantic lane on which the message arrived.
+    pub lane: Lane,
+    /// Monotonic timestamp when the driver received this payload.
+    pub received_at: Timestamp,
+    /// Raw payload bytes.
+    pub payload: Vec<u8>,
+}
+
+/// Explicit reason a [`TransportDriver::try_send`] refused to take ownership of a message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SendError {
+    /// Bounded driver queue or underlying SCTP/GNS/QUIC buffer is full.
+    WouldBlock,
+    /// Target session is not currently connected.
+    NotConnected,
+    /// Driver does not support the requested semantic lane.
+    UnsupportedLane,
+    /// Payload exceeds the current dynamic lane limit.
+    TooLarge {
+        /// Attempted payload size in bytes.
+        actual: usize,
+        /// Current permitted maximum in bytes.
+        maximum: usize,
+    },
+    /// Session or driver is closed.
+    Closed,
+}
+
+impl fmt::Display for SendError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::WouldBlock => f.write_str("transport send queue full (would block)"),
+            Self::NotConnected => f.write_str("session not connected"),
+            Self::UnsupportedLane => f.write_str("unsupported semantic lane"),
+            Self::TooLarge { actual, maximum } => {
+                write!(f, "payload too large ({actual} > {maximum} bytes)")
+            }
+            Self::Closed => f.write_str("transport closed"),
+        }
+    }
+}
+
+/// Ownership-preserving rejection returned from [`TransportDriver::try_send`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RejectedMessage {
+    /// Original outbound message returned to caller for retry or drop.
+    pub message: OutboundMessage,
+    /// Typed rejection cause.
+    pub error: SendError,
+}
+
+/// Structured disconnect reason surfaced by transport drivers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DisconnectReason {
+    /// Clean local shutdown.
+    LocalClose(u16),
+    /// Peer initiated close.
+    RemoteClose(u16),
+    /// Handshake or authentication rejected.
+    AuthRejected(u16),
+    /// Idle or keepalive timeout.
+    TimedOut,
+    /// Underlying protocol or I/O error.
+    TransportFault(u16),
+}
+
+/// Polling budget bounding per-frame event processing work.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PollBudget {
+    /// Maximum transport events emitted in one `poll()` call.
+    pub max_events: usize,
+    /// Maximum cumulative inbound payload bytes emitted in one `poll()` call.
+    pub max_bytes: usize,
+}
+
+impl Default for PollBudget {
+    fn default() -> Self {
+        Self {
+            max_events: 256,
+            max_bytes: 512 * 1024,
+        }
+    }
+}
+
+/// Summary returned by [`TransportDriver::poll`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct PollOutcome {
+    /// Earliest future timestamp when the driver needs to be polled again.
+    pub next_wakeup: Option<Timestamp>,
+    /// True if more queued events remain beyond `PollBudget`.
+    pub has_pending_work: bool,
+}
+
+/// Event emitted by a [`TransportDriver`] during `poll()`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TransportEvent {
+    /// Incoming connection presenting opaque authentication payload for [`AuthHook`].
+    Connecting {
+        /// Candidate session handle.
+        session: SessionId,
+        /// Opaque authentication payload (Steam ticket, EOS token, JWT, etc.).
+        auth_payload: Vec<u8>,
+    },
+    /// Session finished handshake and is ready for traffic.
+    Connected {
+        /// Active session handle.
+        session: SessionId,
+        /// Negotiated transport capabilities.
+        capabilities: TransportCapabilities,
+        /// Initial dynamic payload limits.
+        limits: PayloadLimits,
+    },
+    /// Dynamic path MTU or payload limits changed mid-session.
+    PayloadLimitsChanged {
+        /// Target session handle.
+        session: SessionId,
+        /// Updated limits with bumped `revision`.
+        limits: PayloadLimits,
+    },
+    /// Inbound semantic message ready for consumption.
+    Message(InboundMessage),
+    /// Session disconnected.
+    Disconnected {
+        /// Closed session handle.
+        session: SessionId,
+        /// Disconnect cause.
+        reason: DisconnectReason,
+    },
+}
+
+/// Sans-IO semantic transport driver trait (ADR-0003).
+///
+/// Intentionally omits `Send + Sync` so browser Wasm `!Send` JS objects implement it directly.
+pub trait TransportDriver {
+    /// Non-blocking poll advancing internal timers/I/O and pushing events up to `budget`.
+    fn poll(
+        &mut self,
+        now: Timestamp,
+        events: &mut Vec<TransportEvent>,
+        budget: PollBudget,
+    ) -> PollOutcome;
+
+    /// Attempts to enqueue `message` on `session`, returning ownership on rejection.
+    fn try_send(
+        &mut self,
+        session: SessionId,
+        message: OutboundMessage,
+    ) -> Result<(), RejectedMessage>;
+
+    /// Returns capabilities for `session`, if connected.
+    fn capabilities(&self, session: SessionId) -> Option<TransportCapabilities>;
+
+    /// Returns current dynamic payload limits for `session`, if connected.
+    fn payload_limits(&self, session: SessionId) -> Option<PayloadLimits>;
+
+    /// Returns latest telemetry snapshot for `session`, if available.
+    fn telemetry(&self, session: SessionId) -> Option<TransportTelemetry>;
+
+    /// Flushes queued outbound messages at `now`.
+    fn flush(&mut self, now: Timestamp);
+
+    /// Initiates session disconnect with `reason`.
+    fn disconnect(&mut self, session: SessionId, reason: DisconnectReason);
+}
+
+/// Extension slot for opaque handshake ticket validation (Steam, EOS, JWT, custom).
+pub trait AuthHook {
+    /// Validates `auth_payload` and assigns an authenticated [`PeerId`], or rejects with a code.
+    fn authenticate(&mut self, auth_payload: &[u8]) -> Result<PeerId, u16>;
+}
+
+/// Permissive development [`AuthHook`] assigning sequential `PeerId`s starting at `1`.
+#[derive(Debug, Clone, Copy)]
+pub struct SequentialAuthHook {
+    next_peer: u32,
+}
+
+impl Default for SequentialAuthHook {
+    fn default() -> Self {
+        Self { next_peer: 1 }
+    }
+}
+
+impl AuthHook for SequentialAuthHook {
+    fn authenticate(&mut self, _auth_payload: &[u8]) -> Result<PeerId, u16> {
+        let id = self.next_peer;
+        self.next_peer = self.next_peer.checked_add(1).ok_or(1u16)?;
+        Ok(PeerId(id))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct MuxRoute {
+    driver_idx: usize,
+    local_session: SessionId,
+    mux_generation: u32,
+}
+
+/// Multiplexes heterogeneous [`TransportDriver`] instances (e.g., Memory + WebTransport + Steam)
+/// into one unified generational [`SessionId`] namespace (ADR-0003).
+#[derive(Default)]
+pub struct TransportMux {
+    drivers: Vec<Box<dyn TransportDriver>>,
+    routes: BTreeMap<u32, MuxRoute>,
+    reverse: BTreeMap<(usize, SessionId), SessionId>,
+    next_index: u32,
+    next_generation: u32,
+    poll_cursor: usize,
+}
+
+impl TransportMux {
+    /// Creates an empty multiplexer.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            drivers: Vec::new(),
+            routes: BTreeMap::new(),
+            reverse: BTreeMap::new(),
+            next_index: 1,
+            next_generation: 1,
+            poll_cursor: 0,
+        }
+    }
+
+    /// Registers a transport driver and returns its driver index.
+    pub fn add_driver(&mut self, driver: Box<dyn TransportDriver>) -> usize {
+        let idx = self.drivers.len();
+        self.drivers.push(driver);
+        idx
+    }
+
+    /// Polls all mounted drivers in round-robin order so busy drivers never starve sibling drivers,
+    /// translating driver-local session handles into mux `SessionId`s.
+    pub fn poll(
+        &mut self,
+        now: Timestamp,
+        events: &mut Vec<TransportEvent>,
+        budget: PollBudget,
+    ) -> PollOutcome {
+        let driver_count = self.drivers.len();
+        if driver_count == 0 {
+            return PollOutcome::default();
+        }
+        let mut next_wakeup: Option<Timestamp> = None;
+        let mut has_pending_work = false;
+        let mut scratch = Vec::new();
+        let mut emitted_events = 0usize;
+        let mut emitted_bytes = 0usize;
+        let start = self.poll_cursor % driver_count;
+        self.poll_cursor = (start + 1) % driver_count;
+
+        for offset in 0..driver_count {
+            let driver_idx = (start + offset) % driver_count;
+            if emitted_events >= budget.max_events || emitted_bytes >= budget.max_bytes {
+                has_pending_work = true;
+                break;
+            }
+            let remaining = PollBudget {
+                max_events: budget.max_events - emitted_events,
+                max_bytes: budget.max_bytes - emitted_bytes,
+            };
+            scratch.clear();
+            let Some(driver) = self.drivers.get_mut(driver_idx) else {
+                continue;
+            };
+            let outcome = driver.poll(now, &mut scratch, remaining);
+            if outcome.has_pending_work {
+                has_pending_work = true;
+            }
+            if let Some(w) = outcome.next_wakeup {
+                next_wakeup = Some(match next_wakeup {
+                    Some(cur) if cur < w => cur,
+                    _ => w,
+                });
+            }
+
+            for ev in scratch.drain(..) {
+                match ev {
+                    TransportEvent::Connecting {
+                        session,
+                        auth_payload,
+                    } => {
+                        let len = auth_payload.len();
+                        let mux_id = self.get_or_bind_route(driver_idx, session);
+                        emitted_events += 1;
+                        emitted_bytes = emitted_bytes.saturating_add(len);
+                        events.push(TransportEvent::Connecting {
+                            session: mux_id,
+                            auth_payload,
+                        });
+                    }
+                    TransportEvent::Connected {
+                        session,
+                        capabilities,
+                        limits,
+                    } => {
+                        let mux_id = self.get_or_bind_route(driver_idx, session);
+                        emitted_events += 1;
+                        events.push(TransportEvent::Connected {
+                            session: mux_id,
+                            capabilities,
+                            limits,
+                        });
+                    }
+                    TransportEvent::PayloadLimitsChanged { session, limits } => {
+                        if let Some(&mux_id) = self.reverse.get(&(driver_idx, session)) {
+                            emitted_events += 1;
+                            events.push(TransportEvent::PayloadLimitsChanged {
+                                session: mux_id,
+                                limits,
+                            });
+                        }
+                    }
+                    TransportEvent::Message(mut msg) => {
+                        if let Some(&mux_id) = self.reverse.get(&(driver_idx, msg.session)) {
+                            emitted_events += 1;
+                            emitted_bytes = emitted_bytes.saturating_add(msg.payload.len());
+                            msg.session = mux_id;
+                            events.push(TransportEvent::Message(msg));
+                        }
+                    }
+                    TransportEvent::Disconnected { session, reason } => {
+                        if let Some(mux_id) = self.reverse.remove(&(driver_idx, session)) {
+                            self.routes.remove(&mux_id.index);
+                            emitted_events += 1;
+                            events.push(TransportEvent::Disconnected {
+                                session: mux_id,
+                                reason,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        PollOutcome {
+            next_wakeup,
+            has_pending_work,
+        }
+    }
+
+    /// Routes an outbound message to the driver owning `session`.
+    pub fn try_send(
+        &mut self,
+        session: SessionId,
+        message: OutboundMessage,
+    ) -> Result<(), RejectedMessage> {
+        let Some(&route) = self.routes.get(&session.index) else {
+            return Err(RejectedMessage {
+                message,
+                error: SendError::NotConnected,
+            });
+        };
+        if route.mux_generation != session.generation {
+            return Err(RejectedMessage {
+                message,
+                error: SendError::NotConnected,
+            });
+        }
+        let Some(driver) = self.drivers.get_mut(route.driver_idx) else {
+            return Err(RejectedMessage {
+                message,
+                error: SendError::Closed,
+            });
+        };
+        driver.try_send(route.local_session, message)
+    }
+
+    /// Looks up dynamic payload limits for a muxed session.
+    #[must_use]
+    pub fn payload_limits(&self, session: SessionId) -> Option<PayloadLimits> {
+        let route = self.routes.get(&session.index)?;
+        if route.mux_generation != session.generation {
+            return None;
+        }
+        self.drivers
+            .get(route.driver_idx)?
+            .payload_limits(route.local_session)
+    }
+
+    /// Looks up transport capabilities for a muxed session.
+    #[must_use]
+    pub fn capabilities(&self, session: SessionId) -> Option<TransportCapabilities> {
+        let route = self.routes.get(&session.index)?;
+        if route.mux_generation != session.generation {
+            return None;
+        }
+        self.drivers
+            .get(route.driver_idx)?
+            .capabilities(route.local_session)
+    }
+
+    /// Looks up telemetry for a muxed session.
+    #[must_use]
+    pub fn telemetry(&self, session: SessionId) -> Option<TransportTelemetry> {
+        let route = self.routes.get(&session.index)?;
+        if route.mux_generation != session.generation {
+            return None;
+        }
+        self.drivers
+            .get(route.driver_idx)?
+            .telemetry(route.local_session)
+    }
+
+    /// Flushes all mounted drivers.
+    pub fn flush(&mut self, now: Timestamp) {
+        for d in &mut self.drivers {
+            d.flush(now);
+        }
+    }
+
+    /// Disconnects a muxed session.
+    pub fn disconnect(&mut self, session: SessionId, reason: DisconnectReason) {
+        if let Some(&route) = self.routes.get(&session.index)
+            && route.mux_generation == session.generation
+            && let Some(driver) = self.drivers.get_mut(route.driver_idx)
+        {
+            driver.disconnect(route.local_session, reason);
+        }
+    }
+
+    fn get_or_bind_route(&mut self, driver_idx: usize, local_session: SessionId) -> SessionId {
+        if let Some(&existing) = self.reverse.get(&(driver_idx, local_session)) {
+            return existing;
+        }
+        // Probe for an unused slot index so `u32` wraparound never overwrites an active session.
+        let mut idx = self.next_index.max(1);
+        while self.routes.contains_key(&idx) {
+            idx = idx.wrapping_add(1).max(1);
+        }
+        self.next_index = idx.wrapping_add(1).max(1);
+        let gen_val = self.next_generation.max(1);
+        self.next_generation = gen_val.wrapping_add(1).max(1);
+        let mux_id = SessionId::new(idx, gen_val);
+        self.routes.insert(
+            idx,
+            MuxRoute {
+                driver_idx,
+                local_session,
+                mux_generation: gen_val,
+            },
+        );
+        self.reverse.insert((driver_idx, local_session), mux_id);
+        mux_id
+    }
+}
+
+/// Conservative per-transfer metadata overhead billed to prevent 1-byte chunk OOM amplification.
+const FRAGMENT_ENTRY_OVERHEAD_BYTES: usize = 128;
+/// Conservative per-chunk metadata overhead billed alongside raw chunk bytes.
+const FRAGMENT_PART_OVERHEAD_BYTES: usize = 64;
+/// Hard cap on simultaneous incomplete transfers per peer.
+const MAX_PENDING_TRANSFERS_PER_PEER: usize = 64;
+/// Hard cap on recently-completed transfer IDs retained per peer for UDP duplicate suppression.
+const MAX_COMPLETED_IDS_PER_PEER: usize = 256;
+
+/// Lazy-chunked fragment reassembly pool defending against 1st-fragment and metadata OOM amplification (ADR-0003).
+///
+/// Unlike pre-allocating `num_fragments * fragment_size` on fragment 0, this pool allocates ONLY
+/// for chunks that actually arrive, bills both payload and metadata overhead against strict
+/// per-peer and global caps, and suppresses duplicated delivery of completed transfers.
+#[derive(Debug, Default)]
+pub struct LazyFragmentPool {
+    budget: DecodeBudget,
+    ttl_us: u64,
+    global_payload_bytes: usize,
+    global_accounted_bytes: usize,
+    peer_payload_bytes: BTreeMap<SessionId, usize>,
+    peer_accounted_bytes: BTreeMap<SessionId, usize>,
+    peer_transfer_counts: BTreeMap<SessionId, usize>,
+    entries: BTreeMap<(SessionId, u32), FragmentEntry>,
+    completed_ids: BTreeMap<(SessionId, u32), Timestamp>,
+}
+
+#[derive(Debug)]
+struct FragmentEntry {
+    part_count: u16,
+    declared_total_bytes: usize,
+    received_bytes: usize,
+    accounted_bytes: usize,
+    created_at: Timestamp,
+    parts: BTreeMap<u16, Vec<u8>>,
+}
+
+/// Framing header describing one chunk submitted to [`LazyFragmentPool`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FragmentHeader {
+    /// Sender-assigned transfer identifier.
+    pub transfer_id: u32,
+    /// Zero-based fragment index (`0..part_count`).
+    pub part_idx: u16,
+    /// Total fragments declared for this transfer.
+    pub part_count: u16,
+    /// Total reassembled payload length in bytes declared by sender.
+    pub declared_total_bytes: usize,
+}
+
+impl LazyFragmentPool {
+    /// Creates a lazy reassembly pool governed by `budget` and fragment entry `ttl_us`.
+    #[must_use]
+    pub const fn new(budget: DecodeBudget, ttl_us: u64) -> Self {
+        Self {
+            budget,
+            ttl_us,
+            global_payload_bytes: 0,
+            global_accounted_bytes: 0,
+            peer_payload_bytes: BTreeMap::new(),
+            peer_accounted_bytes: BTreeMap::new(),
+            peer_transfer_counts: BTreeMap::new(),
+            entries: BTreeMap::new(),
+            completed_ids: BTreeMap::new(),
+        }
+    }
+
+    /// Total unfinished payload bytes currently retained across all peers.
+    #[inline]
+    #[must_use]
+    pub const fn global_bytes(&self) -> usize {
+        self.global_payload_bytes
+    }
+
+    /// Total unfinished accounted bytes (payload + metadata overhead) retained across all peers.
+    #[inline]
+    #[must_use]
+    pub const fn global_accounted_bytes(&self) -> usize {
+        self.global_accounted_bytes
+    }
+
+    /// Unfinished payload bytes currently retained for `session`.
+    #[inline]
+    #[must_use]
+    pub fn peer_bytes(&self, session: SessionId) -> usize {
+        self.peer_payload_bytes.get(&session).copied().unwrap_or(0)
+    }
+
+    /// Unfinished accounted bytes (payload + metadata overhead) retained for `session`.
+    #[inline]
+    #[must_use]
+    pub fn peer_accounted_bytes(&self, session: SessionId) -> usize {
+        self.peer_accounted_bytes
+            .get(&session)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// Inserts one fragment chunk lazily, returning `Ok(Some(reassembled))` once all parts arrive.
+    pub fn insert_fragment(
+        &mut self,
+        session: SessionId,
+        header: FragmentHeader,
+        chunk: &[u8],
+        now: Timestamp,
+    ) -> Result<Option<Vec<u8>>, DecodeError> {
+        let FragmentHeader {
+            transfer_id,
+            part_idx,
+            part_count,
+            declared_total_bytes,
+        } = header;
+        // Reject impossible counts (`part_count` non-empty chunks require >= `part_count` bytes).
+        if part_count == 0
+            || part_idx >= part_count
+            || declared_total_bytes == 0
+            || usize::from(part_count) > declared_total_bytes
+            || declared_total_bytes > self.budget.max_reliable_message_bytes
+            || chunk.is_empty()
+            || chunk.len() > declared_total_bytes
+        {
+            return Err(DecodeError::BudgetExceeded);
+        }
+
+        let key = (session, transfer_id);
+        // Suppress delayed UDP duplicates of transfers already completed within TTL.
+        if let Some(&done_at) = self.completed_ids.get(&key) {
+            if now.saturating_sub(done_at) < self.ttl_us {
+                return Ok(None);
+            }
+            self.completed_ids.remove(&key);
+        }
+
+        let is_new_entry = !self.entries.contains_key(&key);
+        if let Some(existing) = self.entries.get(&key) {
+            if existing.part_count != part_count
+                || existing.declared_total_bytes != declared_total_bytes
+            {
+                return Err(DecodeError::SchemaMismatch);
+            }
+            if existing.parts.contains_key(&part_idx) {
+                return Ok(None); // Idempotent duplicate fragment.
+            }
+            let remaining_after = usize::from(existing.part_count)
+                .saturating_sub(existing.parts.len().saturating_add(1));
+            let min_final_bytes = existing
+                .received_bytes
+                .checked_add(chunk.len())
+                .and_then(|s| s.checked_add(remaining_after))
+                .ok_or(DecodeError::BudgetExceeded)?;
+            if min_final_bytes > existing.declared_total_bytes {
+                return Err(DecodeError::BudgetExceeded);
+            }
+        } else {
+            let cur_transfers = self
+                .peer_transfer_counts
+                .get(&session)
+                .copied()
+                .unwrap_or(0);
+            if cur_transfers >= MAX_PENDING_TRANSFERS_PER_PEER {
+                return Err(DecodeError::BudgetExceeded);
+            }
+            let remaining_after = usize::from(part_count).saturating_sub(1);
+            let min_final_bytes = chunk
+                .len()
+                .checked_add(remaining_after)
+                .ok_or(DecodeError::BudgetExceeded)?;
+            if min_final_bytes > declared_total_bytes {
+                return Err(DecodeError::BudgetExceeded);
+            }
+        }
+
+        // Enforce per-peer and global caps on payload + metadata overhead BEFORE allocating.
+        let charge = chunk
+            .len()
+            .checked_add(FRAGMENT_PART_OVERHEAD_BYTES)
+            .and_then(|c| {
+                if is_new_entry {
+                    c.checked_add(FRAGMENT_ENTRY_OVERHEAD_BYTES)
+                } else {
+                    Some(c)
+                }
+            })
+            .ok_or(DecodeError::BudgetExceeded)?;
+        let cur_peer_acct = self.peer_accounted_bytes(session);
+        let next_peer_acct = cur_peer_acct
+            .checked_add(charge)
+            .ok_or(DecodeError::BudgetExceeded)?;
+        let next_global_acct = self
+            .global_accounted_bytes
+            .checked_add(charge)
+            .ok_or(DecodeError::BudgetExceeded)?;
+        if next_peer_acct > self.budget.max_per_peer_reassembly_bytes
+            || next_global_acct > self.budget.max_global_reassembly_bytes
+        {
+            return Err(DecodeError::BudgetExceeded);
+        }
+
+        let next_peer_payload = self
+            .peer_bytes(session)
+            .checked_add(chunk.len())
+            .ok_or(DecodeError::BudgetExceeded)?;
+        let next_global_payload = self
+            .global_payload_bytes
+            .checked_add(chunk.len())
+            .ok_or(DecodeError::BudgetExceeded)?;
+
+        let entry = self.entries.entry(key).or_insert_with(|| FragmentEntry {
+            part_count,
+            declared_total_bytes,
+            received_bytes: 0,
+            accounted_bytes: 0,
+            created_at: now,
+            parts: BTreeMap::new(),
+        });
+        entry.parts.insert(part_idx, chunk.to_vec());
+        entry.received_bytes += chunk.len();
+        entry.accounted_bytes += charge;
+        self.global_payload_bytes = next_global_payload;
+        self.global_accounted_bytes = next_global_acct;
+        self.peer_payload_bytes.insert(session, next_peer_payload);
+        self.peer_accounted_bytes.insert(session, next_peer_acct);
+        if is_new_entry {
+            let cnt = self.peer_transfer_counts.entry(session).or_insert(0);
+            *cnt += 1;
+        }
+
+        if entry.parts.len() == usize::from(entry.part_count) {
+            let Some(completed) = self.entries.remove(&key) else {
+                return Ok(None);
+            };
+            self.release_entry(session, completed.received_bytes, completed.accounted_bytes);
+            if completed.received_bytes != completed.declared_total_bytes {
+                return Err(DecodeError::ValueOutOfRange);
+            }
+            self.record_completed(session, transfer_id, now);
+            let mut out = Vec::with_capacity(completed.received_bytes);
+            for (_, part) in completed.parts {
+                out.extend_from_slice(&part);
+            }
+            return Ok(Some(out));
+        }
+
+        Ok(None)
+    }
+
+    /// Evicts expired incomplete transfers and completed-ID tombstones, returning reclaimed payload bytes.
+    pub fn evict_expired(&mut self, now: Timestamp) -> usize {
+        let mut expired = Vec::new();
+        for (&key, entry) in &self.entries {
+            if now.saturating_sub(entry.created_at) >= self.ttl_us {
+                expired.push(key);
+            }
+        }
+        let mut freed = 0usize;
+        for key in expired {
+            if let Some(entry) = self.entries.remove(&key) {
+                freed += entry.received_bytes;
+                self.release_entry(key.0, entry.received_bytes, entry.accounted_bytes);
+            }
+        }
+        self.completed_ids
+            .retain(|_, &mut done_at| now.saturating_sub(done_at) < self.ttl_us);
+        freed
+    }
+
+    /// Releases all unfinished transfers and tombstones belonging to a disconnected `session`.
+    pub fn clear_session(&mut self, session: SessionId) {
+        let mut keys = Vec::new();
+        for &key in self.entries.keys() {
+            if key.0 == session {
+                keys.push(key);
+            }
+        }
+        for key in keys {
+            if let Some(entry) = self.entries.remove(&key) {
+                self.release_entry(session, entry.received_bytes, entry.accounted_bytes);
+            }
+        }
+        self.completed_ids.retain(|&(s, _), _| s != session);
+    }
+
+    fn record_completed(&mut self, session: SessionId, transfer_id: u32, now: Timestamp) {
+        // Bound per-peer tombstones by evicting the oldest entry if cap reached.
+        let mut peer_count = 0usize;
+        let mut oldest: Option<((SessionId, u32), Timestamp)> = None;
+        for (&k, &ts) in &self.completed_ids {
+            if k.0 == session {
+                peer_count += 1;
+                if oldest.is_none_or(|(_, old_ts)| ts < old_ts) {
+                    oldest = Some((k, ts));
+                }
+            }
+        }
+        if peer_count >= MAX_COMPLETED_IDS_PER_PEER
+            && let Some((old_key, _)) = oldest
+        {
+            self.completed_ids.remove(&old_key);
+        }
+        self.completed_ids.insert((session, transfer_id), now);
+    }
+
+    fn release_entry(&mut self, session: SessionId, payload: usize, accounted: usize) {
+        self.global_payload_bytes = self.global_payload_bytes.saturating_sub(payload);
+        self.global_accounted_bytes = self.global_accounted_bytes.saturating_sub(accounted);
+        if let Some(cur) = self.peer_payload_bytes.get_mut(&session) {
+            *cur = cur.saturating_sub(payload);
+            if *cur == 0 {
+                self.peer_payload_bytes.remove(&session);
+            }
+        }
+        if let Some(cur) = self.peer_accounted_bytes.get_mut(&session) {
+            *cur = cur.saturating_sub(accounted);
+            if *cur == 0 {
+                self.peer_accounted_bytes.remove(&session);
+            }
+        }
+        if let Some(cnt) = self.peer_transfer_counts.get_mut(&session) {
+            *cnt = cnt.saturating_sub(1);
+            if *cnt == 0 {
+                self.peer_transfer_counts.remove(&session);
+            }
+        }
+    }
+}

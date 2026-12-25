@@ -1,0 +1,18 @@
+[package]
+name = "reelback-simnet"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Deterministic virtual-time network conditioner for Reelback chaos and rollback testing."
+
+[features]
+default = []
+std = ["reelback-core/std"]
+
+[dependencies]
+reelback-wire = { workspace = true, features = ["alloc"] }
+reelback-core = { workspace = true }
+
+[lints]
+workspace = true

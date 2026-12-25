@@ -1,0 +1,20 @@
+[package]
+name = "reelback-wire"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Allocation-free deterministic bit-packing, runtime SchemaTable, and wire validation gates for Reelback."
+
+[features]
+default = []
+std = ["alloc", "verim?/std"]
+alloc = []
+verim = ["dep:verim"]
+
+[dependencies]
+blake3 = { workspace = true }
+verim = { workspace = true, optional = true }
+
+[lints]
+workspace = true

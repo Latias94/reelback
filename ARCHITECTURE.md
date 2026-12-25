@@ -1,0 +1,75 @@
+# Reelback Architecture Overview
+
+`reelback` is a pure-Rust, engine-agnostic, Sans-IO L5–L6 multiplayer synchronization, rollback,
+and state-replication microkernel. Its `#![no_std]` (`#![forbid(unsafe_code)]`) core pairs a
+data-driven runtime `SchemaTable` over flat `[u32]` pre-quantized shadow tables with semantic
+three-lane transports and transactional rollback, scaling from bit-exact deterministic physics
+(`verim` + `baryx`) to server-authoritative cross-play (Native + Wasm32) and future shared-relay
+or cross-language bindings.
+
+## 1. Workspace Dependency DAG (M1 Core + Planned M2/M3 Extensions)
+
+Core dependency depth stays `<= 2` inside `reelback` so downstream engines with strict workspace
+DAG depth gates (such as Nara's `depth <= 7`) can adopt `reelback` cleanly.
+
+| Depth | Crate | Ownership and dependencies |
+| ---: | --- | --- |
+| 0 | `reelback-wire` | `#![no_std]` checked `BitWriter`/`BitReader`/`BitMeasure`, runtime `SchemaTable`, flat `[u32]` quantized records, `blake3` (`pure`) fingerprints, global dyadic `CellPosition`, integer sphere quat gate, `DecodeBudget`, optional `verim` quantization. |
+| 1 | `reelback-core` | `#![no_std] + alloc` microkernel: three-domain identity, `BeforeFrame`/`CompletedTick` timelines & 3-loop clock, semantic 3-lane transport & `TransportMux`, single-owner transactional rollback & `InputAck`, Iris-style read-only `&ShadowTable` & per-scope `ConfirmationCut`, lag-comp traits, `TelemetrySink`. Depends only on `reelback-wire`. |
+| 2 | `reelback-simnet` | Deterministic virtual-time network conditioner (`SplitMix64` RNG, latency, jitter, burst/Gilbert-Elliott loss, reorder, duplication, dynamic MTU shrinkage, bandwidth caps, TCP `ReliableFallback` simulation). |
+| 2 | `reelback-baryx` | First-party Tier-3 adapter for `baryx` (`baryx-2d`, `baryx-3d`, `baryx-character`, `baryx-vehicle`, `verim`): 0-alloc CoW rollback + `recycle_snapshot`, non-destructive `reconcile_body_state`, `BARYXWLD v1` `PortableCheckpoint`, 6-stage `DeterminismLog` diagnostics, `DeterministicFpGuard`, and swept `[T, T+1]` `Bvh4` lag compensation. |
+| 3 | `reelback` | Thin public facade re-exporting `wire`, `core`, and opt-in `simnet` / `baryx` adapters. Never pulls `tokio` or `web-sys`. |
+
+Planned isolated extension crates (separate crates so runtime/browser/platform deps never leak
+into `reelback-core` or `reelback`):
+- **M2**: `reelback-webtransport-native` (`wtransport`, 2–4 long-lived multiplexed Bulk streams,
+  `now - 1h` / `10..=13d` ECDSA certs), `reelback-webtransport-web` (zero-COOP/COEP pure-JS
+  Dedicated Web Worker + `allowPooling: false`), `reelback-ws` (`wss://` `ReliableFallback`).
+- **M3+**: `reelback-derive`, `reelback-steam` (`SteamworksDriver` / `OpenGnsDriver`),
+  `reelback-webrtc` (`str0m` ICE-Lite + browser RTC), `reelback-relay`, `reelback-ffi` /
+  `reelback-gdext` / `reelback-wasm-js`.
+
+## 2. Six Orthogonal Extension Seams
+
+1. **`TransportDriver`**: Sans-IO message-level interface over three semantic lanes
+   (`UnreliableFast`, `ReliableBulk`, `ReliableOrdered`), ownership-preserving
+   `try_send -> Result<(), RejectedMessage>`, dynamic `PayloadLimits`, and `TransportTelemetry`
+   (including `Longest Consecutive Lost Packet Run`).
+2. **`AuthHook`**: Opaque `auth_payload: &[u8]` validation at handshake (Steam Ticket, EOS, JWT,
+   or custom match token).
+3. **`InterestEvaluator`**: Pluggable AOI / relevance policy (full-room, dual-radius hysteresis,
+   contact-island atomic groups, spatial hash grids for large worlds).
+4. **Capability-Tiered Simulation & Physics Backend**:
+   - *Tier 1*: `ReplicationBridge` (any physics engine or logic-only sim: Mode B `PredictiveInterpolation` + Mode C).
+   - *Tier 2*: + `RollbackBackend` (host snapshot `capture`/`restore`/`recycle_slot` for Mode A/B hard rollback).
+   - *Tier 3*: + optional `NonDestructiveReconcile`, `PortableCheckpoint`, and `DeterminismDiagnostics` (unlocked natively by `baryx` + `verim`, open to any physics engine implementing the same traits).
+5. **`LagCompBackend` & `LagCompVetoPolicy`**: Side-effect-free historical hitbox/occluder queries
+   with RTT-clamped lookback and optional Favor-the-Defender veto hooks.
+6. **`TelemetrySink`**: Zero-cost observability hook feeding NetDbg timelines, bit budgets, wake
+   counters, and 6-stage desync bisect reports.
+
+## 3. Core Ownership & Data Flow
+
+1. **Three-State Separation**:
+   - `SimulationState`: full-precision host world + RNG + entity map (never directly overwritten by lossy quantized wire state without going through an explicit reconciliation policy).
+   - `ReplicationShadow`: Iris-style flat `[u32]` pre-quantized arena (`&ShadowTable` read-only shared across peers, supporting future multi-threaded server packet encoding while staying single-threaded `!Send`-friendly on Wasm).
+   - `PresentationState`: remote snapshot interpolation + directional visual correction decay (`DirectionalDecayMultiplier`, velocity-scaled snap cut), strictly isolated from simulation inputs.
+2. **Three Mode Correctness Contracts**:
+   - **Mode A (`DeterministicRollback`)**: `Replay(ExactCheckpoint[K], SettledTranscript[K..T]) == DirectSim[T]`, liveness via semantic `InputAck` gap repair, verification via `ChecksumBasis` + settled cumulative BLAKE3 prefix, hot-join / foreground recovery via `PortableCheckpoint`.
+   - **Mode B (`AuthoritativeState`)**: `Project(MaterializedAuthority[T]) == ServerProjection[T]`, per-scope structural dependency epochs + `ConfirmationCut`, `PeerBaseline.acked_view_mask` preventing view-promotion corruption, sleeping final-state debt queue, and 3-zone reconciliation (`Deadband/Skip` -> `NonDestructiveReconcile` / `Resimulation` -> `PredictiveInterpolation`).
+   - **Mode C (`SharedRelayAuthority`, M3+)**: Single-owner per-entity/bounded-island authority with monotonic `owner_epoch`, single-owner lock + TTL-decayed collaborator pull vectors, and `DeltaT`/epoch-guarded kinematic envelope sentinel.
+3. **Single History Owner & Transactional Rollback**:
+   - `reelback-core` exclusively owns the `SnapshotRing`, slot generations, and `VerificationFrontier` (`received` / `materialized` / `reconciled` / `committed`).
+   - `execute_plan` captures an off-ring `pre_plan_rescue` slot and stages replay history, digests, and pending `ConfirmedEffect`s before committing atomically; mid-plan host failures return typed `AbortDisposition` and fail closed (`Poisoned` / `Halted`) whenever rescue cannot prove host consistency.
+
+## 4. Verification
+
+- **Mechanical Boundaries**: `ci/check_boundaries.py` enforces crate DAG, `#![no_std]`,
+  `#![forbid(unsafe_code)]`, banned runtime/ECS dependencies, and zero-panic hygiene.
+- **Protocol & Math Oracles**: Bit-measure exactness (`BitMeasure(offset) == written_bits`),
+  delta algebraic closure (`Apply(Base, Delta) == Target`), dyadic `CellPosition` zero-flip
+  boundary jitter, wire gate fuzzing (NaN/Inf/subnormals/sphere overflow/lazy fragment OOM), and
+  ACK-lane purity.
+- **Rollback & Chaos Oracles**: Fault-injected transactional abort recovery, Mode A `InputAck`
+  burst-loss liveness, Mode B `ConfirmationCut` & no-op zero-wake reconciliation, AOI zero-phantom-wall
+  quarantine, and `BARYXWLD v1` mid-match hot-join BLAKE3 parity.

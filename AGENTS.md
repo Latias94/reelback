@@ -1,0 +1,60 @@
+# AGENTS.md
+
+## Verified Commands
+
+Run from the repository root with Rust `1.100.0` (pinned in `rust-toolchain.toml`). Keep one active
+Cargo invocation per `CARGO_TARGET_DIR` and leave Cargo's default multi-core build parallelism intact.
+
+```powershell
+python ci/check_boundaries.py
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets --all-features -- -D warnings
+cargo nextest run --workspace
+cargo test --workspace --doc
+cargo check --target wasm32-unknown-unknown -p reelback-wire --no-default-features
+cargo check --target wasm32-unknown-unknown -p reelback-wire --no-default-features --features verim
+cargo check --target wasm32-unknown-unknown -p reelback-core --no-default-features
+cargo check --target wasm32-unknown-unknown -p reelback --no-default-features
+```
+
+For fast inner-loop test feedback, run `cargo nextest run --workspace --profile fast`.
+
+## Hard Repository Invariants
+
+- **Core purity & `#![no_std]` boundary.** Keep `reelback-wire`, `reelback-core`, `reelback-simnet`,
+  `reelback-baryx`, and root `reelback` `#![no_std]` (with `alloc` where needed; `reelback-wire`
+  core bit-codec stays allocation-free on caller slices) and `#![forbid(unsafe_code)]`. Keep
+  `tokio`, `web-sys`, `bevy_ecs`, `wgpu`, `winit`, and `openssl-sys` out of the core and facade
+  dependency graphs (enforced by `ci/check_boundaries.py` and `deny.toml`).
+- **Engine & physics extensibility by capability tiers.** Keep `reelback-core` free of any physics
+  engine or ECS dependency. Integrate physics engines exclusively through orthogonal traits
+  (`ReplicationBridge`, `RollbackBackend`, and optional `NonDestructiveReconcile`,
+  `PortableCheckpoint`, `DeterminismDiagnostics`) in separate adapter crates (`reelback-baryx` for
+  Tier-3 `baryx` integration; host engines own their own adapters).
+- **Zero-panic library discipline.** Return typed errors (`EncodeError`, `DecodeError`,
+  `SessionError`, `TransportError`) on untrusted input, capacity limits, or host failures; keep
+  `unwrap`, `expect`, `panic`, and unchecked `indexing_slicing` denied in library crates.
+- **Deterministic wire & hash contracts.** Use domain-separated `blake3` (`pure`) for schema and
+  state digests, canonical global dyadic fixed-point `i64` coordinates (via `verim` when enabled)
+  with unwrapped `dq: i64` residuals, and strict wire gates rejecting `NaN`, `±Inf`, subnormals,
+  `< 1e-20`, reserved codes, non-zero trailing bit padding, and quaternion sphere overflow.
+- **Single history ownership & transactional rollback.** `reelback-core` owns rollback history
+  slots, frame/generation tags, and confirmation frontiers; the host owns the live world. Execute
+  rollbacks through `execute_plan` with off-ring rescue capture and typed `AbortDisposition`,
+  failing closed (`Poisoned` / `Halted`) if rescue fails.
+- **Semantic three-lane transport & ACK purity.** Route `InputAck`, `StateAck`, and
+  `BaselineMissing` strictly on `Lane::UnreliableFast` (never `Lane::ReliableOrdered`). Keep smart
+  transports free of software retransmission (zero double-ARQ) and keep fragment reassembly strictly
+  lazy and bounded.
+- **Public repository hygiene.** Keep `pub mod __private`, `process::abort()`, and `mem::forget()`
+  out of library code; keep `/repo-ref` untracked and read-only.
+
+## Architecture Map
+
+| Read for | Source |
+| --- | --- |
+| Subsystem boundaries, M1–M3 DAG, and 6 extension seams | [ARCHITECTURE.md](ARCHITECTURE.md) |
+| Accepted architectural contracts (ADR-0001 through ADR-0006) | [docs/adr/README.md](docs/adr/README.md) |
+| Dependency purity, `no_std`, and `unsafe` enforcement | [ci/check_boundaries.py](ci/check_boundaries.py) |
+| Determinism clippy bans and dependency supply-chain policy | [clippy.toml](clippy.toml), [deny.toml](deny.toml) |
+| Layered test profiles and anti-hang timeouts | [.config/nextest.toml](.config/nextest.toml) |

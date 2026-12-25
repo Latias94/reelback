@@ -1,0 +1,23 @@
+disallowed-methods = [
+    { path = "f32::min", reason = "Platform -0.0/NaN handling varies; use deterministic comparisons or verim::math" },
+    { path = "f32::max", reason = "Platform -0.0/NaN handling varies; use deterministic comparisons or verim::math" },
+    { path = "f32::mul_add", reason = "Hardware FMA diverges across targets; use separate multiply and add" },
+    { path = "f32::sin", reason = "OS libm diverges across targets; use deterministic math" },
+    { path = "f32::cos", reason = "OS libm diverges across targets; use deterministic math" },
+    { path = "f32::atan2", reason = "OS libm diverges across targets; use deterministic math" },
+    { path = "f32::powf", reason = "OS libm diverges across targets; use deterministic math" },
+    { path = "f32::exp", reason = "OS libm diverges across targets; use deterministic math" },
+    { path = "f32::ln", reason = "OS libm diverges across targets; use deterministic math" },
+    { path = "f64::min", reason = "Platform -0.0/NaN handling varies; use deterministic comparisons" },
+    { path = "f64::max", reason = "Platform -0.0/NaN handling varies; use deterministic comparisons" },
+    { path = "f64::mul_add", reason = "Hardware FMA diverges across targets; use separate multiply and add" },
+    { path = "f64::sin", reason = "OS libm diverges across targets; use deterministic math" },
+    { path = "f64::cos", reason = "OS libm diverges across targets; use deterministic math" },
+    { path = "f64::atan2", reason = "OS libm diverges across targets; use deterministic math" },
+    { path = "f64::powf", reason = "OS libm diverges across targets; use deterministic math" },
+]
+
+disallowed-types = [
+    { path = "std::collections::HashMap", reason = "RandomState breaks determinism; use dense arenas, BTreeMap, or sorted slices" },
+    { path = "std::collections::HashSet", reason = "RandomState breaks determinism; use BitSet, BTreeSet, or sorted slices" },
+]

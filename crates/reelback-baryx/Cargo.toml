@@ -1,0 +1,45 @@
+[package]
+name = "reelback-baryx"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "First-party Tier-3 deterministic physics rollback, reconciliation, portable checkpoint, and lag-compensation adapter for Baryx."
+
+[features]
+default = ["3d"]
+std = [
+    "reelback-core/std",
+    "verim/std",
+    "baryx-foundation/std",
+    "baryx-core/std",
+    "baryx-2d?/std",
+    "baryx-3d?/std",
+    "baryx-character?/std",
+    "baryx-vehicle?/std",
+]
+"2d" = ["dep:baryx-2d", "baryx-character?/2d"]
+"3d" = ["dep:baryx-3d", "baryx-character?/3d"]
+f64-world = [
+    "baryx-2d?/f64-world",
+    "baryx-3d?/f64-world",
+    "baryx-character?/f64-world",
+    "baryx-vehicle?/f64-world",
+]
+character = ["dep:baryx-character"]
+vehicle = ["dep:baryx-vehicle", "3d"]
+
+[dependencies]
+blake3 = { workspace = true }
+reelback-wire = { workspace = true, features = ["alloc", "verim"] }
+reelback-core = { workspace = true, features = ["verim"] }
+verim = { workspace = true }
+baryx-foundation = { workspace = true }
+baryx-core = { workspace = true }
+baryx-2d = { workspace = true, optional = true }
+baryx-3d = { workspace = true, optional = true }
+baryx-character = { workspace = true, optional = true }
+baryx-vehicle = { workspace = true, optional = true }
+
+[lints]
+workspace = true

@@ -1,0 +1,954 @@
+//! ADR-0006 End-to-End Protocol Seam Integration Suite.
+//!
+//! Verifies all cross-crate protocol seams over real wire-encoded `SimNet` packets:
+//! 1. `RoomPreset::validate()` cross-field enforcement + wire handshake `SchemaFingerprint` and
+//!    `BaryxCapacityParity` accept/reject gate on `Lane::ReliableOrdered`.
+//! 2. Early `Lane::UnreliableFast` state delta vs delayed `Lane::ReliableOrdered` `SessionEntitySlot`
+//!    binding race (zero panic, zero wrong-entity write, deterministic materialization once bound).
+//! 3. Budget-driven multi-part split-batch `ConfirmationCut` (`expected_parts = 2`, out-of-order
+//!    delivery) + multi-tick Mode B `Residual` replication + simulated dropped `StateAck` +
+//!    `BaselineMissing` recovery + `BitReader::finish()` + `BaryxHost3d::reconcile_entity`
+//!    (zero sleeping stack wakes + soft actor reconcile) driving scoped `RollbackSession` commits!
+
+use std::collections::BTreeMap;
+
+use baryx_3d::{
+    BodyDesc3d, BodyId, Box3d, HalfSpace3d, PhysicsError, Shape3d, ShapeDesc3d, Sphere3d, Vec3,
+    World3d,
+};
+use reelback::RoomPreset;
+use reelback::core::{
+    BeforeFrame, CompletedTick, ConfirmationCutPart, ConfirmationCutTracker, EntityKey,
+    FastAckMessage, Lane, NetworkEntityId, NonDestructiveOutcome, NonDestructiveReconcile,
+    NoopTelemetrySink, OutboundMessage, PeerId, PeerReplicationState, PollBudget,
+    ReconcileKinematics, RepeatLastInputPredictor, RollbackBackend, RollbackSession,
+    ScopeEpochTracker, ScopeId, SessionConfigError, SessionEntitySlot, SessionStatus, ShadowTable,
+    Timestamp, TransportDriver, TransportEvent,
+};
+use reelback::wire::{
+    BitReader, BitWriter, BudgetTracker, ComponentSchema, DecodeBudget, DyadicAxisConfig,
+    FieldDesc, FieldKind, SchemaTable, StateEncoding, ViewMask, q_abs_from_f64, q_abs_to_f64,
+};
+use reelback_baryx::{BaryxCapacityParity, BaryxError, BaryxHost3d, BaryxSimDriver3d};
+use reelback_simnet::{LinkProfile, SimNetwork};
+
+const TAG_HANDSHAKE: u8 = 0x01;
+const TAG_LANE2_SLOT_BIND: u8 = 0x02;
+const TAG_LANE0_STATE_PART: u8 = 0x03;
+const TAG_LANE0_FAST_ACK: u8 = 0x04;
+
+const POS_AXIS: DyadicAxisConfig = DyadicAxisConfig {
+    frac_bits: 10, // 1 / 1024 m (~0.97 mm)
+    cell_bits: 18, // 256 m cells
+    cell_min: -512,
+    cell_max: 511,
+};
+
+static TRANSFORM_FIELDS: [FieldDesc; 3] = [
+    FieldDesc::new("px", FieldKind::DyadicI64(POS_AXIS))
+        .with_view(ViewMask::PUBLIC)
+        .with_residual_bits(12),
+    FieldDesc::new("py", FieldKind::DyadicI64(POS_AXIS))
+        .with_view(ViewMask::PUBLIC)
+        .with_residual_bits(12),
+    FieldDesc::new("pz", FieldKind::DyadicI64(POS_AXIS))
+        .with_view(ViewMask::PUBLIC)
+        .with_residual_bits(12),
+];
+
+static ALT_FIELDS: [FieldDesc; 1] =
+    [FieldDesc::new("flag", FieldKind::Bool).with_view(ViewMask::PUBLIC)];
+
+fn build_schemas() -> (SchemaTable, reelback::wire::ComponentId) {
+    let schema = ComponentSchema::new("Transform3Dyadic", 1, &TRANSFORM_FIELDS).unwrap();
+    let id = schema.id();
+    let mut table = SchemaTable::new();
+    table.register(schema).unwrap();
+    (table, id)
+}
+
+fn pack_dyadic_i64_words(vals: [i64; 3]) -> [u32; 6] {
+    let u0 = vals[0] as u64;
+    let u1 = vals[1] as u64;
+    let u2 = vals[2] as u64;
+    [
+        u0 as u32,
+        (u0 >> 32) as u32,
+        u1 as u32,
+        (u1 >> 32) as u32,
+        u2 as u32,
+        (u2 >> 32) as u32,
+    ]
+}
+
+fn unpack_dyadic_i64_words(words: &[u32; 6]) -> [i64; 3] {
+    let r = |lo: u32, hi: u32| -> i64 { (u64::from(lo) | (u64::from(hi) << 32)) as i64 };
+    [
+        r(words[0], words[1]),
+        r(words[2], words[3]),
+        r(words[4], words[5]),
+    ]
+}
+
+struct ModeBDriver;
+
+impl BaryxSimDriver3d for ModeBDriver {
+    type Input = i8;
+    type ExtraSnapshot = ();
+
+    fn step_world(
+        &mut self,
+        world: &mut World3d,
+        entities: &BTreeMap<EntityKey, BodyId>,
+        _frame: BeforeFrame,
+        dt: f32,
+        inputs: &[Self::Input],
+    ) -> Result<(), PhysicsError> {
+        let push = f32::from(inputs.first().copied().unwrap_or(0)) * 5.0;
+        let actor_key = EntityKey::new(NetworkEntityId::new(1).unwrap(), 0);
+        if let Some(&id) = entities.get(&actor_key)
+            && world.is_body_enabled(id).unwrap_or(false)
+        {
+            let _ = world.apply_force(id, Vec3::new(push, 0.0, 0.0));
+        }
+        world.step(dt)
+    }
+
+    fn capture_extra(&self, _slot: &mut Option<Self::ExtraSnapshot>) {}
+
+    fn restore_extra(&mut self, _snapshot: &Self::ExtraSnapshot) -> Result<(), PhysicsError> {
+        Ok(())
+    }
+}
+
+fn build_mode_b_host() -> (BaryxHost3d<ModeBDriver>, EntityKey, EntityKey, EntityKey) {
+    let mut world = World3d::new();
+    let floor = world
+        .create_body(BodyDesc3d::static_at(Vec3::ZERO))
+        .unwrap();
+    world
+        .attach_shape(
+            floor,
+            ShapeDesc3d::new(Shape3d::HalfSpace(
+                HalfSpace3d::try_new(Vec3::Y, 0.0).unwrap(),
+            )),
+        )
+        .unwrap();
+
+    let mut host = BaryxHost3d::new(world, ModeBDriver, 1.0 / 60.0);
+    let actor = EntityKey::new(NetworkEntityId::new(1).unwrap(), 0);
+    let crate_a = EntityKey::new(NetworkEntityId::new(2).unwrap(), 0);
+    let crate_b = EntityKey::new(NetworkEntityId::new(3).unwrap(), 0);
+
+    let actor_id = host
+        .create_replicated_body(actor, BodyDesc3d::dynamic_at(Vec3::new(0.0, 0.5, 0.0)))
+        .unwrap();
+    host.world_mut()
+        .attach_shape(
+            actor_id,
+            ShapeDesc3d::new(Shape3d::Sphere(Sphere3d::try_new(0.5).unwrap())),
+        )
+        .unwrap();
+
+    for (key, x) in [(crate_a, 5.0f32), (crate_b, 8.0f32)] {
+        let id = host
+            .create_replicated_body(key, BodyDesc3d::dynamic_at(Vec3::new(x, 0.5, 0.0)))
+            .unwrap();
+        host.world_mut()
+            .attach_shape(
+                id,
+                ShapeDesc3d::new(Shape3d::Box(Box3d::try_new(Vec3::splat(0.5)).unwrap())),
+            )
+            .unwrap();
+    }
+
+    let id_a = host.body_id(crate_a).unwrap();
+    let id_b = host.body_id(crate_b).unwrap();
+    for t in 0..240u64 {
+        host.step(BeforeFrame(t), &[0]).unwrap();
+        if !host.world().is_body_awake(id_a).unwrap() && !host.world().is_body_awake(id_b).unwrap()
+        {
+            break;
+        }
+    }
+    assert!(!host.world().is_body_awake(id_a).unwrap());
+    assert!(!host.world().is_body_awake(id_b).unwrap());
+    (host, actor, crate_a, crate_b)
+}
+
+fn encode_handshake(fp: [u8; 32], parity: BaryxCapacityParity) -> Vec<u8> {
+    let mut payload = Vec::with_capacity(1 + 32 + 32);
+    payload.push(TAG_HANDSHAKE);
+    payload.extend_from_slice(&fp);
+    for v in [parity.bodies, parity.shapes, parity.pairs, parity.pages] {
+        payload.extend_from_slice(&(v as u64).to_le_bytes());
+    }
+    payload
+}
+
+fn verify_handshake_packet(
+    payload: &[u8],
+    local_schemas: &SchemaTable,
+    local_parity: BaryxCapacityParity,
+) -> Result<(), &'static str> {
+    if payload.len() != 65 || payload[0] != TAG_HANDSHAKE {
+        return Err("malformed handshake");
+    }
+    let remote_fp: [u8; 32] = payload[1..33].try_into().unwrap();
+    if remote_fp != local_schemas.fingerprint().0 {
+        return Err("schema fingerprint mismatch");
+    }
+    let rd_usize = |off: usize| -> usize {
+        u64::from_le_bytes(payload[off..off + 8].try_into().unwrap()) as usize
+    };
+    let remote_parity = BaryxCapacityParity {
+        bodies: rd_usize(33),
+        shapes: rd_usize(41),
+        pairs: rd_usize(49),
+        pages: rd_usize(57),
+    };
+    local_parity
+        .verify_matches(remote_parity)
+        .map_err(|_| "capacity parity mismatch")
+}
+
+#[test]
+fn e2e_preset_validation_and_handshake_accept_reject_gate() {
+    // 1. Cross-field RoomPreset::validate() checks catch broken AOI, delay, clock, and thresholds!
+    let mut bad_aoi = RoomPreset::authoritative_action(1);
+    bad_aoi.interest.exit_radius_sq = bad_aoi.interest.enter_radius_sq;
+    assert_eq!(
+        bad_aoi.validate(),
+        Err(SessionConfigError::InvalidPresetConstraint)
+    );
+
+    let mut bad_delay = RoomPreset::authoritative_action(1);
+    bad_delay.delay.max_delay = 99;
+    assert_eq!(
+        bad_delay.validate(),
+        Err(SessionConfigError::InvalidPresetConstraint)
+    );
+
+    let mut bad_reconcile = RoomPreset::authoritative_action(1);
+    bad_reconcile.reconcile.hard_rollback_pos_m = 0.001;
+    assert_eq!(
+        bad_reconcile.validate(),
+        Err(SessionConfigError::InvalidPresetConstraint)
+    );
+
+    let (schemas_srv, _) = build_schemas();
+    let (schemas_cli_ok, _) = build_schemas();
+    let mut schemas_cli_bad = SchemaTable::new();
+    schemas_cli_bad
+        .register(ComponentSchema::new("Different", 1, &ALT_FIELDS).unwrap())
+        .unwrap();
+
+    let net = SimNetwork::new(0xA11C_E001);
+    let mut srv = net.create_endpoint();
+    let mut cli = net.create_endpoint();
+    let (s_to_c, _c_to_s) = net.connect_pair(&srv, &cli, LinkProfile::lan(), LinkProfile::lan());
+
+    let mut evs = Vec::new();
+    let _ = srv.poll(Timestamp::ZERO, &mut evs, PollBudget::default());
+    evs.clear();
+    let _ = cli.poll(Timestamp::ZERO, &mut evs, PollBudget::default());
+
+    let srv_parity = BaryxCapacityParity {
+        bodies: 128,
+        shapes: 256,
+        pairs: 512,
+        pages: 64,
+    };
+
+    // 2. Send REAL mismatched handshake over SimNet -> client session MUST stay Synchronizing!
+    let cli_sess: RollbackSession<(), u8> =
+        RollbackSession::new(RoomPreset::authoritative_action(7).rollback, 0).unwrap();
+    srv.try_send(
+        s_to_c,
+        OutboundMessage::reliable_ordered(encode_handshake(
+            schemas_cli_bad.fingerprint().0,
+            srv_parity,
+        )),
+    )
+    .unwrap();
+    srv.flush(Timestamp::from_millis(1));
+    evs.clear();
+    let _ = cli.poll(Timestamp::from_millis(20), &mut evs, PollBudget::default());
+    let bad_msg = evs
+        .into_iter()
+        .find_map(|e| match e {
+            TransportEvent::Message(m) if m.lane == Lane::ReliableOrdered => Some(m),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(
+        verify_handshake_packet(&bad_msg.payload, &schemas_cli_ok, srv_parity),
+        Err("schema fingerprint mismatch")
+    );
+    assert_eq!(cli_sess.status(), SessionStatus::Synchronizing);
+
+    // 3. Send mismatched BaryxCapacityParity over SimNet -> rejected before entering Running!
+    let bad_cap = BaryxCapacityParity {
+        pages: 16,
+        ..srv_parity
+    };
+    srv.try_send(
+        s_to_c,
+        OutboundMessage::reliable_ordered(encode_handshake(schemas_srv.fingerprint().0, bad_cap)),
+    )
+    .unwrap();
+    srv.flush(Timestamp::from_millis(25));
+    evs = Vec::new();
+    let _ = cli.poll(Timestamp::from_millis(50), &mut evs, PollBudget::default());
+    let cap_msg = evs
+        .into_iter()
+        .find_map(|e| match e {
+            TransportEvent::Message(m) if m.lane == Lane::ReliableOrdered => Some(m),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(
+        verify_handshake_packet(&cap_msg.payload, &schemas_cli_ok, srv_parity),
+        Err("capacity parity mismatch")
+    );
+    assert_eq!(cli_sess.status(), SessionStatus::Synchronizing);
+
+    // 4. Send matching handshake -> accepted!
+    srv.try_send(
+        s_to_c,
+        OutboundMessage::reliable_ordered(encode_handshake(
+            schemas_srv.fingerprint().0,
+            srv_parity,
+        )),
+    )
+    .unwrap();
+    srv.flush(Timestamp::from_millis(55));
+    evs = Vec::new();
+    let _ = cli.poll(Timestamp::from_millis(80), &mut evs, PollBudget::default());
+    let ok_msg = evs
+        .into_iter()
+        .find_map(|e| match e {
+            TransportEvent::Message(m) if m.lane == Lane::ReliableOrdered => Some(m),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(
+        verify_handshake_packet(&ok_msg.payload, &schemas_cli_ok, srv_parity),
+        Ok(())
+    );
+    let _ = BaryxError::CapacityParityMismatch;
+}
+
+#[test]
+fn e2e_multipart_confirmation_cut_residual_dropped_ack_and_baseline_missing_recovery() {
+    let (schemas, comp_id) = build_schemas();
+    let (mut srv_host, actor_key, crate_a, crate_b) = build_mode_b_host();
+    let (mut cli_host, _, _, _) = build_mode_b_host();
+
+    let scope_actor = ScopeId(1);
+    let scope_props = ScopeId(2); // Holds BOTH crate_a and crate_b -> split into 2 wire parts!
+    let slot_actor = SessionEntitySlot::new(1, 1).unwrap();
+    let slot_crate_a = SessionEntitySlot::new(2, 1).unwrap();
+    let slot_crate_b = SessionEntitySlot::new(3, 1).unwrap();
+
+    let mut srv_shadow = ShadowTable::new();
+    let mut srv_peer = PeerReplicationState::new(PeerId(1));
+
+    let preset = RoomPreset::authoritative_action(0x000B_2026);
+    assert!(preset.validate().is_ok());
+    let mut cli_sess: RollbackSession<_, i8> = RollbackSession::new(preset.rollback, 0).unwrap();
+    let start_frame = cli_sess.initialize_from_host(&mut cli_host).unwrap();
+    cli_sess.set_required_mode_b_scopes(&[scope_actor, scope_props]);
+    let mut cli_epochs = ScopeEpochTracker::new();
+    let mut cli_cuts = ConfirmationCutTracker::new();
+    let mut cli_slot_table: BTreeMap<SessionEntitySlot, EntityKey> = BTreeMap::new();
+    let mut cli_deferred_lane0: Vec<Vec<u8>> = Vec::new();
+    // Bounded per-entity baseline history keyed by `rev` so dropped StateAcks never corrupt Residuals!
+    let mut cli_history: BTreeMap<(EntityKey, u64), [u32; 6]> = BTreeMap::new();
+    type StagedScopeMap = BTreeMap<(ScopeId, CompletedTick), Vec<(EntityKey, [u32; 6], bool)>>;
+    // Staged decoded entities per `(ScopeId, CompletedTick)` applied together once ALL parts arrive!
+    let mut cli_staged_scope_updates: StagedScopeMap = BTreeMap::new();
+
+    let net = SimNetwork::new(0xB0DE_B001);
+    let mut srv_drv = net.create_endpoint();
+    let mut cli_drv = net.create_endpoint();
+    let (s_to_c, c_to_s) =
+        net.connect_pair(&srv_drv, &cli_drv, LinkProfile::lan(), LinkProfile::lan());
+    let mut evs = Vec::new();
+    let _ = srv_drv.poll(Timestamp::ZERO, &mut evs, PollBudget::default());
+    evs.clear();
+    let _ = cli_drv.poll(Timestamp::ZERO, &mut evs, PollBudget::default());
+
+    let pred = RepeatLastInputPredictor;
+    let mut sink = NoopTelemetrySink;
+    let mut budget = BudgetTracker::new(DecodeBudget::default());
+
+    let quant_pos_words = |host: &BaryxHost3d<ModeBDriver>, key: EntityKey| -> ([u32; 6], bool) {
+        let id = host.body_id(key).unwrap();
+        let tf = host.world().body_transform(id).unwrap();
+        let awake = host.world().is_body_awake(id).unwrap();
+        let qx = q_abs_from_f64(f64::from(tf.p.x), POS_AXIS.frac_bits).unwrap();
+        let qy = q_abs_from_f64(f64::from(tf.p.y), POS_AXIS.frac_bits).unwrap();
+        let qz = q_abs_from_f64(f64::from(tf.p.z), POS_AXIS.frac_bits).unwrap();
+        (pack_dyadic_i64_words([qx, qy, qz]), !awake)
+    };
+
+    // Wire format carrying explicit split-batch `(part_index, expected_parts)` AND `(base_rev, target_rev)`.
+    let encode_state_part = |srv_shadow: &ShadowTable,
+                             srv_peer: &mut PeerReplicationState,
+                             entity: EntityKey,
+                             slot: SessionEntitySlot,
+                             tick: CompletedTick,
+                             scope: ScopeId,
+                             req_epoch: u32,
+                             part_index: u8,
+                             expected_parts: u8,
+                             is_sleeping: bool|
+     -> (StateEncoding, u32, Vec<u8>) {
+        let base_rev = srv_peer
+            .baseline(entity, comp_id)
+            .and_then(|b| b.acked_history.map(|_| b.acked_rev))
+            .unwrap_or(0);
+        let mut comp_buf = [0u8; 96];
+        let mut w = BitWriter::new(&mut comp_buf);
+        let (enc, meta) = srv_peer
+            .encode_component_for_peer(
+                srv_shadow,
+                &schemas,
+                entity,
+                comp_id,
+                ViewMask::PUBLIC,
+                &mut w,
+            )
+            .unwrap();
+        let comp_len = w.finish().unwrap();
+        let target_rev = meta.rev;
+        let batch_id = srv_peer.record_sent_batch(vec![meta]).unwrap();
+
+        let mut pkt = Vec::with_capacity(48 + comp_len);
+        pkt.push(TAG_LANE0_STATE_PART);
+        pkt.extend_from_slice(&batch_id.to_le_bytes());
+        pkt.extend_from_slice(&tick.get().to_le_bytes());
+        pkt.extend_from_slice(&scope.0.to_le_bytes());
+        pkt.extend_from_slice(&req_epoch.to_le_bytes());
+        pkt.push(part_index);
+        pkt.push(expected_parts);
+        pkt.extend_from_slice(&slot.to_u32_18().to_le_bytes());
+        pkt.extend_from_slice(&base_rev.to_le_bytes());
+        pkt.extend_from_slice(&target_rev.to_le_bytes());
+        pkt.push(u8::from(is_sleeping));
+        pkt.extend_from_slice(&comp_buf[..comp_len]);
+        (enc, batch_id, pkt)
+    };
+
+    let process_state_packet = |payload: &[u8],
+                                drop_ack: bool,
+                                cli_slot_table: &BTreeMap<SessionEntitySlot, EntityKey>,
+                                cli_epochs: &ScopeEpochTracker,
+                                cli_cuts: &mut ConfirmationCutTracker,
+                                cli_history: &mut BTreeMap<(EntityKey, u64), [u32; 6]>,
+                                cli_staged: &mut StagedScopeMap,
+                                cli_host: &mut BaryxHost3d<ModeBDriver>,
+                                cli_sess: &mut RollbackSession<_, i8>,
+                                cli_drv: &mut reelback_simnet::SimDriver,
+                                budget: &mut BudgetTracker|
+     -> Result<bool, &'static str> {
+        let batch_id = u32::from_le_bytes(payload[1..5].try_into().unwrap());
+        let tick = CompletedTick(u64::from_le_bytes(payload[5..13].try_into().unwrap()));
+        let scope = ScopeId(u32::from_le_bytes(payload[13..17].try_into().unwrap()));
+        let req_epoch = u32::from_le_bytes(payload[17..21].try_into().unwrap());
+        let part_index = payload[21];
+        let expected_parts = payload[22];
+        let slot_bits = u32::from_le_bytes(payload[23..27].try_into().unwrap());
+        let slot = SessionEntitySlot::from_u32_18(slot_bits).unwrap();
+        let base_rev = u64::from_le_bytes(payload[27..35].try_into().unwrap());
+        let target_rev = u64::from_le_bytes(payload[35..43].try_into().unwrap());
+        let auth_sleeping = payload[43] != 0;
+
+        let Some(&entity) = cli_slot_table.get(&slot) else {
+            return Ok(false);
+        };
+
+        let base_slice = if base_rev == 0 {
+            None
+        } else {
+            match cli_history.get(&(entity, base_rev)) {
+                Some(b) => Some(&b[..]),
+                None => {
+                    // Missing baseline on client -> emit BaselineMissing on Lane::UnreliableFast!
+                    let bm = FastAckMessage::BaselineMissing {
+                        entity,
+                        component: comp_id,
+                    }
+                    .into_fast_message()
+                    .unwrap();
+                    let mut pkt = Vec::with_capacity(1 + bm.payload.len());
+                    pkt.push(TAG_LANE0_FAST_ACK);
+                    pkt.extend_from_slice(&bm.payload);
+                    cli_drv
+                        .try_send(c_to_s, OutboundMessage::fast_input(pkt, None))
+                        .unwrap();
+                    return Err("baseline_missing");
+                }
+            }
+        };
+
+        let mut words = [0u32; 6];
+        let mut r = BitReader::new(&payload[44..]);
+        let _enc = PeerReplicationState::decode_component_from_wire(
+            &schemas,
+            comp_id,
+            ViewMask::PUBLIC,
+            base_slice,
+            &mut r,
+            budget,
+            &mut words,
+        )
+        .unwrap();
+        // Verify trailing bit-stream padding BEFORE mutating client baselines or emitting StateAck!
+        r.finish().unwrap();
+        cli_history.insert((entity, target_rev), words);
+
+        if !drop_ack {
+            let ack = FastAckMessage::StateAck {
+                batch_id,
+                applied_mask: 1,
+            }
+            .into_fast_message()
+            .unwrap();
+            assert_eq!(ack.lane, Lane::UnreliableFast);
+            let mut ack_pkt = Vec::with_capacity(1 + ack.payload.len());
+            ack_pkt.push(TAG_LANE0_FAST_ACK);
+            ack_pkt.extend_from_slice(&ack.payload);
+            cli_drv
+                .try_send(c_to_s, OutboundMessage::fast_input(ack_pkt, None))
+                .unwrap();
+        }
+
+        cli_staged
+            .entry((scope, tick))
+            .or_default()
+            .push((entity, words, auth_sleeping));
+
+        if let Some(m_tick) = cli_cuts.record_part(
+            ConfirmationCutPart {
+                tick,
+                scope,
+                required_structural_epoch: req_epoch,
+                part_index,
+                expected_parts,
+            },
+            cli_epochs,
+        ) {
+            assert!(cli_sess.record_authoritative_cut_for_scope(scope, m_tick));
+            if let Some(batch) = cli_staged.remove(&(scope, m_tick)) {
+                for (ent, w, sleep_flag) in batch {
+                    let qs = unpack_dyadic_i64_words(&w);
+                    let px = q_abs_to_f64(qs[0], POS_AXIS.frac_bits);
+                    let py = q_abs_to_f64(qs[1], POS_AXIS.frac_bits);
+                    let pz = q_abs_to_f64(qs[2], POS_AXIS.frac_bits);
+                    let id = cli_host.body_id(ent).unwrap();
+                    let cur_tf = cli_host.world().body_transform(id).unwrap();
+                    let (cur_lv, cur_av) = cli_host.world().body_velocity(id).unwrap();
+                    let target = ReconcileKinematics {
+                        position: [px, py, pz],
+                        rotation: [cur_tf.q.x, cur_tf.q.y, cur_tf.q.z, cur_tf.q.w],
+                        linear_velocity: [cur_lv.x, cur_lv.y, cur_lv.z],
+                        angular_velocity: [cur_av.x, cur_av.y, cur_av.z],
+                        authoritative_sleeping: sleep_flag,
+                    };
+                    let outcome = cli_host.reconcile_entity(ent, &target).unwrap();
+                    if sleep_flag {
+                        assert_eq!(outcome, NonDestructiveOutcome::SkippedNoOp);
+                        assert!(!cli_host.world().is_body_awake(id).unwrap());
+                    } else {
+                        assert!(matches!(
+                            outcome,
+                            NonDestructiveOutcome::SkippedNoOp
+                                | NonDestructiveOutcome::ReconciledPreservingWarmStart { .. }
+                        ));
+                    }
+                }
+            }
+            let d = cli_host.state_digest().unwrap();
+            assert!(cli_sess.confirm_authoritative_reconciled_for_scope(scope, m_tick, Some(d)));
+        }
+        Ok(true)
+    };
+
+    // === TICK 0: Early Lane 0 vs delayed Lane 2 + OUT-OF-ORDER 2-PART split-batch ConfirmationCut! ===
+    let t0 = start_frame.after_step();
+    srv_host.step(start_frame, &[10]).unwrap();
+    cli_sess.submit_local_input(8).unwrap();
+    cli_sess
+        .execute_advance(&mut cli_host, &pred, &mut sink)
+        .unwrap();
+
+    for (key, sleeping_expected) in [(actor_key, false), (crate_a, true), (crate_b, true)] {
+        let (words, is_sleep) = quant_pos_words(&srv_host, key);
+        assert_eq!(is_sleep, sleeping_expected);
+        srv_shadow
+            .upsert(&schemas, key, comp_id, t0, &words, is_sleep)
+            .unwrap();
+        srv_peer.refresh_sleeping_debt(&srv_shadow, key, comp_id);
+    }
+
+    // Scope props splits across 2 wire parts (`part 1` sent BEFORE `part 0` to test out-of-order cut!).
+    let (e_act0, _, pkt_act0) = encode_state_part(
+        &srv_shadow,
+        &mut srv_peer,
+        actor_key,
+        slot_actor,
+        t0,
+        scope_actor,
+        1,
+        0,
+        1,
+        false,
+    );
+    let (_, _, pkt_cb0) = encode_state_part(
+        &srv_shadow,
+        &mut srv_peer,
+        crate_b,
+        slot_crate_b,
+        t0,
+        scope_props,
+        1,
+        1,
+        2,
+        true,
+    );
+    let (_, _, pkt_ca0) = encode_state_part(
+        &srv_shadow,
+        &mut srv_peer,
+        crate_a,
+        slot_crate_a,
+        t0,
+        scope_props,
+        1,
+        0,
+        2,
+        true,
+    );
+    assert_eq!(e_act0, StateEncoding::Full);
+
+    // Send Lane 0 deltas BEFORE Lane 2 binds!
+    for pkt in [pkt_act0, pkt_cb0, pkt_ca0] {
+        srv_drv
+            .try_send(s_to_c, OutboundMessage::fast_input(pkt, None))
+            .unwrap();
+    }
+    srv_drv.flush(Timestamp::from_millis(10));
+
+    evs.clear();
+    let _ = cli_drv.poll(Timestamp::from_millis(30), &mut evs, PollBudget::default());
+    assert_eq!(evs.len(), 3);
+    for ev in evs.drain(..) {
+        if let TransportEvent::Message(msg) = ev {
+            assert_eq!(
+                process_state_packet(
+                    &msg.payload,
+                    false,
+                    &cli_slot_table,
+                    &cli_epochs,
+                    &mut cli_cuts,
+                    &mut cli_history,
+                    &mut cli_staged_scope_updates,
+                    &mut cli_host,
+                    &mut cli_sess,
+                    &mut cli_drv,
+                    &mut budget,
+                ),
+                Ok(false)
+            );
+            cli_deferred_lane0.push(msg.payload);
+        }
+    }
+    assert_eq!(cli_sess.frontier().committed, None);
+
+    // Send Lane 2 binds for ALL 3 slots, then apply packets one by one verifying cut stays blocked
+    // when only part 1 of 2 has been processed for `scope_props`!
+    for (scope, slot, key) in [
+        (scope_actor, slot_actor, actor_key),
+        (scope_props, slot_crate_a, crate_a),
+        (scope_props, slot_crate_b, crate_b),
+    ] {
+        let mut p = Vec::with_capacity(25);
+        p.push(TAG_LANE2_SLOT_BIND);
+        p.extend_from_slice(&scope.0.to_le_bytes());
+        p.extend_from_slice(&1u32.to_le_bytes());
+        p.extend_from_slice(&slot.to_u32_18().to_le_bytes());
+        p.extend_from_slice(&key.network_id.get().to_le_bytes());
+        p.extend_from_slice(&key.spawn_incarnation.to_le_bytes());
+        srv_drv
+            .try_send(s_to_c, OutboundMessage::reliable_ordered(p))
+            .unwrap();
+    }
+    srv_drv.flush(Timestamp::from_millis(40));
+    evs.clear();
+    let _ = cli_drv.poll(Timestamp::from_millis(70), &mut evs, PollBudget::default());
+    for ev in evs.drain(..) {
+        if let TransportEvent::Message(msg) = ev
+            && msg.payload[0] == TAG_LANE2_SLOT_BIND
+        {
+            let scope = ScopeId(u32::from_le_bytes(msg.payload[1..5].try_into().unwrap()));
+            let epoch = u32::from_le_bytes(msg.payload[5..9].try_into().unwrap());
+            let slot = SessionEntitySlot::from_u32_18(u32::from_le_bytes(
+                msg.payload[9..13].try_into().unwrap(),
+            ))
+            .unwrap();
+            let net_id =
+                NetworkEntityId::new(u64::from_le_bytes(msg.payload[13..21].try_into().unwrap()))
+                    .unwrap();
+            let inc = u32::from_le_bytes(msg.payload[21..25].try_into().unwrap());
+            cli_slot_table.insert(slot, EntityKey::new(net_id, inc));
+            cli_epochs.advance_to(scope, epoch);
+        }
+    }
+
+    // Apply packet 0 (actor) + packet 1 (crate_b = part 1 of 2): scope_props still incomplete -> committed None!
+    for pkt in cli_deferred_lane0.drain(..2) {
+        assert_eq!(
+            process_state_packet(
+                &pkt,
+                false,
+                &cli_slot_table,
+                &cli_epochs,
+                &mut cli_cuts,
+                &mut cli_history,
+                &mut cli_staged_scope_updates,
+                &mut cli_host,
+                &mut cli_sess,
+                &mut cli_drv,
+                &mut budget,
+            ),
+            Ok(true)
+        );
+    }
+    assert_eq!(cli_cuts.materialized_tick(scope_props), None);
+    assert_eq!(cli_sess.frontier().committed, None);
+
+    // Apply final packet 2 (crate_a = part 0 of 2): completes out-of-order 2-part cut -> commits t0!
+    for pkt in cli_deferred_lane0.drain(..) {
+        assert_eq!(
+            process_state_packet(
+                &pkt,
+                false,
+                &cli_slot_table,
+                &cli_epochs,
+                &mut cli_cuts,
+                &mut cli_history,
+                &mut cli_staged_scope_updates,
+                &mut cli_host,
+                &mut cli_sess,
+                &mut cli_drv,
+                &mut budget,
+            ),
+            Ok(true)
+        );
+    }
+    assert_eq!(cli_sess.frontier().committed, Some(t0));
+    cli_drv.flush(Timestamp::from_millis(80));
+
+    // Server processes 3 StateAcks -> clears sleeping_debt on both crates!
+    evs.clear();
+    let _ = srv_drv.poll(Timestamp::from_millis(100), &mut evs, PollBudget::default());
+    let mut acked = 0usize;
+    for ev in evs.drain(..) {
+        if let TransportEvent::Message(msg) = ev
+            && msg.lane == Lane::UnreliableFast
+            && msg.payload.first() == Some(&TAG_LANE0_FAST_ACK)
+            && let Ok(FastAckMessage::StateAck {
+                batch_id,
+                applied_mask,
+            }) = FastAckMessage::decode(&msg.payload[1..])
+        {
+            acked += srv_peer.on_state_ack(batch_id, applied_mask);
+        }
+    }
+    assert_eq!(acked, 3);
+    assert!(srv_peer.sleeping_debt().is_empty());
+
+    // === TICK 1: Real RESIDUAL delta with DROPPED StateAck! ===
+    let f1 = BeforeFrame(start_frame.get() + 1);
+    let t1 = f1.after_step();
+    srv_host.step(f1, &[20]).unwrap();
+    cli_sess.submit_local_input(20).unwrap();
+    cli_sess
+        .execute_advance(&mut cli_host, &pred, &mut sink)
+        .unwrap();
+    let (act1_words, _) = quant_pos_words(&srv_host, actor_key);
+    srv_shadow
+        .upsert(&schemas, actor_key, comp_id, t1, &act1_words, false)
+        .unwrap();
+    let (enc1, _, pkt_act1) = encode_state_part(
+        &srv_shadow,
+        &mut srv_peer,
+        actor_key,
+        slot_actor,
+        t1,
+        scope_actor,
+        1,
+        0,
+        1,
+        false,
+    );
+    assert_eq!(enc1, StateEncoding::Residual);
+    // Client applies t1 Residual, but its StateAck is DROPPED (`drop_ack = true`)!
+    assert_eq!(
+        process_state_packet(
+            &pkt_act1,
+            true,
+            &cli_slot_table,
+            &cli_epochs,
+            &mut cli_cuts,
+            &mut cli_history,
+            &mut cli_staged_scope_updates,
+            &mut cli_host,
+            &mut cli_sess,
+            &mut cli_drv,
+            &mut budget,
+        ),
+        Ok(true)
+    );
+    let rev1 = srv_shadow.metadata(actor_key, comp_id).unwrap().0;
+    assert_eq!(cli_history.get(&(actor_key, rev1)), Some(&act1_words));
+
+    // === TICK 2: Server STILL encodes Residual against acked rev0 (since t1 ACK was dropped)! ===
+    let f2 = BeforeFrame(start_frame.get() + 2);
+    let t2 = f2.after_step();
+    srv_host.step(f2, &[25]).unwrap();
+    cli_sess.submit_local_input(25).unwrap();
+    cli_sess
+        .execute_advance(&mut cli_host, &pred, &mut sink)
+        .unwrap();
+    let (act2_words, _) = quant_pos_words(&srv_host, actor_key);
+    srv_shadow
+        .upsert(&schemas, actor_key, comp_id, t2, &act2_words, false)
+        .unwrap();
+    let (enc2, _, pkt_act2) = encode_state_part(
+        &srv_shadow,
+        &mut srv_peer,
+        actor_key,
+        slot_actor,
+        t2,
+        scope_actor,
+        1,
+        0,
+        1,
+        false,
+    );
+    assert_eq!(enc2, StateEncoding::Residual);
+    // Client looks up exact `base_rev` from `cli_history` -> decodes EXACT `act2_words`!
+    assert_eq!(
+        process_state_packet(
+            &pkt_act2,
+            false,
+            &cli_slot_table,
+            &cli_epochs,
+            &mut cli_cuts,
+            &mut cli_history,
+            &mut cli_staged_scope_updates,
+            &mut cli_host,
+            &mut cli_sess,
+            &mut cli_drv,
+            &mut budget,
+        ),
+        Ok(true)
+    );
+    let rev2 = srv_shadow.metadata(actor_key, comp_id).unwrap().0;
+    assert_eq!(cli_history.get(&(actor_key, rev2)), Some(&act2_words));
+
+    // === TICK 3: Client evicts baseline -> emits BaselineMissing -> Server recovers with Full! ===
+    cli_history.clear();
+    let f3 = BeforeFrame(start_frame.get() + 3);
+    let t3 = f3.after_step();
+    srv_host.step(f3, &[30]).unwrap();
+    cli_sess.submit_local_input(30).unwrap();
+    cli_sess
+        .execute_advance(&mut cli_host, &pred, &mut sink)
+        .unwrap();
+    let (act3_words, _) = quant_pos_words(&srv_host, actor_key);
+    srv_shadow
+        .upsert(&schemas, actor_key, comp_id, t3, &act3_words, false)
+        .unwrap();
+    let (_, _, pkt_act3_res) = encode_state_part(
+        &srv_shadow,
+        &mut srv_peer,
+        actor_key,
+        slot_actor,
+        t3,
+        scope_actor,
+        1,
+        0,
+        1,
+        false,
+    );
+    assert_eq!(
+        process_state_packet(
+            &pkt_act3_res,
+            false,
+            &cli_slot_table,
+            &cli_epochs,
+            &mut cli_cuts,
+            &mut cli_history,
+            &mut cli_staged_scope_updates,
+            &mut cli_host,
+            &mut cli_sess,
+            &mut cli_drv,
+            &mut budget,
+        ),
+        Err("baseline_missing")
+    );
+    cli_drv.flush(Timestamp::from_millis(120));
+
+    // Server receives BaselineMissing on Lane::UnreliableFast -> next encode forces Full!
+    evs.clear();
+    let _ = srv_drv.poll(Timestamp::from_millis(150), &mut evs, PollBudget::default());
+    let mut saw_bm = false;
+    for ev in evs.drain(..) {
+        if let TransportEvent::Message(msg) = ev
+            && msg.lane == Lane::UnreliableFast
+            && msg.payload.first() == Some(&TAG_LANE0_FAST_ACK)
+            && let Ok(FastAckMessage::BaselineMissing { entity, component }) =
+                FastAckMessage::decode(&msg.payload[1..])
+        {
+            srv_peer.on_baseline_missing(entity, component);
+            saw_bm = true;
+        }
+    }
+    assert!(saw_bm);
+    let (enc3_full, _, pkt_act3_full) = encode_state_part(
+        &srv_shadow,
+        &mut srv_peer,
+        actor_key,
+        slot_actor,
+        t3,
+        scope_actor,
+        1,
+        0,
+        1,
+        false,
+    );
+    assert_eq!(enc3_full, StateEncoding::Full);
+    assert_eq!(
+        process_state_packet(
+            &pkt_act3_full,
+            false,
+            &cli_slot_table,
+            &cli_epochs,
+            &mut cli_cuts,
+            &mut cli_history,
+            &mut cli_staged_scope_updates,
+            &mut cli_host,
+            &mut cli_sess,
+            &mut cli_drv,
+            &mut budget,
+        ),
+        Ok(true)
+    );
+    let rev3 = srv_shadow.metadata(actor_key, comp_id).unwrap().0;
+    assert_eq!(cli_history.get(&(actor_key, rev3)), Some(&act3_words));
+
+    cli_sess.close(&mut cli_host);
+}

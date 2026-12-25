@@ -1,0 +1,102 @@
+[package]
+name = "reelback"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Engine-agnostic, Sans-IO multiplayer synchronization, rollback, and state-replication microkernel."
+keywords = ["networking", "rollback", "gamedev", "deterministic", "wasm"]
+categories = ["game-development", "network-programming", "no-std", "wasm"]
+
+[workspace]
+resolver = "3"
+members = [
+    ".",
+    "crates/reelback-wire",
+    "crates/reelback-core",
+    "crates/reelback-simnet",
+    "crates/reelback-baryx",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "MIT OR Apache-2.0"
+
+[workspace.lints.rust]
+missing_docs = "warn"
+unsafe_op_in_unsafe_fn = "deny"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+undocumented_unsafe_blocks = "deny"
+disallowed_methods = "deny"
+disallowed_types = "deny"
+
+[workspace.dependencies]
+reelback-wire = { version = "0.1.0", path = "crates/reelback-wire", default-features = false }
+reelback-core = { version = "0.1.0", path = "crates/reelback-core", default-features = false }
+reelback-simnet = { version = "0.1.0", path = "crates/reelback-simnet", default-features = false }
+reelback-baryx = { version = "0.1.0", path = "crates/reelback-baryx", default-features = false }
+blake3 = { version = "1.8", default-features = false, features = ["pure"] }
+verim = { version = "0.2.0", default-features = false }
+baryx-foundation = { version = "0.2.0", default-features = false }
+baryx-core = { version = "0.2.0", default-features = false }
+baryx-2d = { version = "0.2.0", default-features = false }
+baryx-3d = { version = "0.2.0", default-features = false }
+baryx-character = { version = "0.2.0", default-features = false }
+baryx-vehicle = { version = "0.2.0", default-features = false }
+
+[features]
+default = ["std", "simnet"]
+std = [
+    "reelback-wire/std",
+    "reelback-core/std",
+    "reelback-simnet?/std",
+    "reelback-baryx?/std",
+]
+verim = ["reelback-wire/verim", "reelback-core/verim"]
+simnet = ["dep:reelback-simnet"]
+baryx = ["dep:reelback-baryx", "verim"]
+baryx-2d = ["baryx", "reelback-baryx/2d"]
+baryx-3d = ["baryx", "reelback-baryx/3d"]
+baryx-f64 = ["baryx", "reelback-baryx/f64-world"]
+baryx-character = ["baryx", "reelback-baryx/character"]
+baryx-vehicle = ["baryx-3d", "reelback-baryx/vehicle"]
+
+[dependencies]
+reelback-wire = { workspace = true }
+reelback-core = { workspace = true }
+reelback-simnet = { workspace = true, optional = true }
+reelback-baryx = { workspace = true, optional = true }
+
+[dev-dependencies]
+blake3 = { workspace = true }
+reelback-simnet = { workspace = true }
+reelback-baryx = { workspace = true, features = ["3d", "character", "vehicle", "f64-world"] }
+baryx-3d = { workspace = true, features = ["std", "f64-world"] }
+baryx-character = { workspace = true, features = ["std", "3d"] }
+baryx-vehicle = { workspace = true, features = ["std"] }
+verim = { workspace = true, features = ["std"] }
+
+[lints]
+workspace = true
+
+[[example]]
+name = "chaos_arena_3d"
+required-features = ["std", "simnet", "baryx-3d", "baryx-character", "baryx-vehicle"]
+
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.release]
+lto = "thin"
+
+[profile.wasm-release]
+inherits = "release"
+opt-level = "z"
+lto = "thin"
+codegen-units = 1
+strip = "debuginfo"
+panic = "abort"
