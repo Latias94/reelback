@@ -1,0 +1,518 @@
+//! Wire framing, canonical peer address representation, and inner 3-lane packet codecs.
+
+use alloc::vec::Vec;
+use core::fmt;
+
+use reelback_core::Lane;
+
+/// Protocol version nibble encoded into the upper 4 bits of the outer packet tag.
+pub const UDP_PROTOCOL_VERSION: u8 = 1;
+
+/// Packet tag: padded client hello (`>= 128 B`, triggers stateless cookie challenge).
+pub const TAG_CLIENT_HELLO: u8 = (UDP_PROTOCOL_VERSION << 4) | 0x01;
+/// Packet tag: stateless server cookie challenge (`73 B`, `< 0.58x` amplification).
+pub const TAG_COOKIE_CHALLENGE: u8 = (UDP_PROTOCOL_VERSION << 4) | 0x02;
+/// Packet tag: client connect echoing cookie + AEAD-encrypted `auth_payload`.
+pub const TAG_CLIENT_CONNECT: u8 = (UDP_PROTOCOL_VERSION << 4) | 0x03;
+/// Packet tag: AEAD-encrypted multiplexed 3-lane session data packet.
+pub const TAG_DATA: u8 = (UDP_PROTOCOL_VERSION << 4) | 0x04;
+/// Packet tag: AEAD-encrypted server accept assigning `PeerId` and limits.
+pub const TAG_SERVER_ACCEPT: u8 = (UDP_PROTOCOL_VERSION << 4) | 0x05;
+/// Packet tag: AEAD-encrypted server auth rejection.
+pub const TAG_SERVER_REJECT: u8 = (UDP_PROTOCOL_VERSION << 4) | 0x06;
+
+/// Minimum byte length required for `ClientHello` to enforce anti-amplification (`< 0.58x`).
+pub const MIN_CLIENT_HELLO_BYTES: usize = 128;
+/// Exact byte length of `CookieChallenge`: `1 + 8 + 24 + 24 + 16 = 73` bytes.
+pub const COOKIE_CHALLENGE_BYTES: usize = 73;
+/// Nonce entropy length (192 bits) used for client and server handshake nonces.
+pub const NONCE_ENTROPY_BYTES: usize = 24;
+/// Truncated BLAKE3 keyed MAC cookie length (128 bits).
+pub const COOKIE_BYTES: usize = 16;
+/// Poly1305 AEAD tag size in bytes.
+pub const AEAD_TAG_BYTES: usize = 16;
+/// Cleartext outer header size of an encrypted `Data` packet (`1 + 8 + 8 = 17` bytes).
+pub const DATA_HEADER_BYTES: usize = 17;
+/// Total per-packet outer overhead on encrypted `Data` packets (`17 B header + 16 B tag = 33 B`).
+pub const DATA_OVERHEAD_BYTES: usize = DATA_HEADER_BYTES + AEAD_TAG_BYTES;
+/// Cleartext AAD header size of `ClientConnect` (`1 + 8 + 24 + 24 + 16 + 2 = 75` bytes).
+pub const CLIENT_CONNECT_HEADER_BYTES: usize = 75;
+/// Cleartext AAD header size of `ServerAccept` / `ServerReject` (`1 + 8 = 9` bytes).
+pub const SERVER_CTRL_HEADER_BYTES: usize = 9;
+/// Maximum opaque `auth_payload` size carried inside `ClientConnect`.
+pub const MAX_AUTH_PAYLOAD_BYTES: usize = 1024;
+/// Maximum inner fast-datagram frame header overhead (`1 B kind + 2 B len`).
+pub const INNER_FAST_HEADER_BYTES: usize = 3;
+/// Maximum inner reliable-chunk frame header overhead (`1 + 1 + 4 + 4 + 2 + 2 + 4 + 2 = 20 B`).
+pub const INNER_RELIABLE_CHUNK_HEADER_BYTES: usize = 20;
+/// Exact byte length of an inner `ReliableAck` frame (`1 + 1 + 4 + 8 + 4 = 18 B`).
+pub const INNER_RELIABLE_ACK_BYTES: usize = 18;
+/// Exact byte length of an inner `Ping` or `Pong` frame (`1 + 8 = 9 B`).
+pub const INNER_PING_PONG_BYTES: usize = 9;
+/// Exact byte length of an inner `Disconnect` frame (`1 + 2 = 3 B`).
+pub const INNER_DISCONNECT_BYTES: usize = 3;
+
+/// Inner frame kind tags inside an encrypted `Data` packet payload.
+pub const INNER_FAST_DATAGRAM: u8 = 0x01;
+/// Inner frame kind: reliable chunk (Lane 1 bulk or Lane 2 ordered).
+pub const INNER_RELIABLE_CHUNK: u8 = 0x02;
+/// Inner frame kind: KCP-style UNA + 64-bit selective ACK for Lane 1 or Lane 2.
+pub const INNER_RELIABLE_ACK: u8 = 0x03;
+/// Inner frame kind: keepalive + RTT probe.
+pub const INNER_PING: u8 = 0x04;
+/// Inner frame kind: keepalive + RTT reply.
+pub const INNER_PONG: u8 = 0x05;
+/// Inner frame kind: authenticated graceful disconnect.
+pub const INNER_DISCONNECT: u8 = 0x06;
+
+/// Wire decoding or encoding error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WireError {
+    /// Buffer truncated before a complete header or payload could be parsed.
+    Truncated,
+    /// Unknown packet or inner-frame tag or unsupported protocol version.
+    InvalidTag,
+    /// Trailing unparsed bytes or length mismatch.
+    TrailingBytes,
+    /// Field value outside permitted protocol bounds.
+    OutOfBounds,
+}
+
+impl fmt::Display for WireError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Truncated => f.write_str("UDP packet truncated"),
+            Self::InvalidTag => f.write_str("invalid UDP packet or frame tag"),
+            Self::TrailingBytes => f.write_str("unexpected trailing bytes in UDP packet"),
+            Self::OutOfBounds => f.write_str("UDP wire field out of bounds"),
+        }
+    }
+}
+
+/// `#![no_std]` peer address key used to bind stateless cookies and route datagrams.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum UdpPeerAddr {
+    /// IPv4 address + UDP port.
+    V4([u8; 4], u16),
+    /// IPv6 address + UDP port.
+    V6([u8; 16], u16),
+    /// Virtual in-memory peer identifier for Sans-IO / `#![no_std]` / Wasm simulations.
+    Virtual(u64),
+}
+
+impl UdpPeerAddr {
+    /// Feeds a canonical, domain-separated representation of this address into `hasher`.
+    pub fn hash_into(&self, hasher: &mut blake3::Hasher) {
+        match *self {
+            Self::V4(ip, port) => {
+                hasher.update(&[4u8]);
+                hasher.update(&ip);
+                hasher.update(&port.to_le_bytes());
+            }
+            Self::V6(ip, port) => {
+                hasher.update(&[6u8]);
+                hasher.update(&ip);
+                hasher.update(&port.to_le_bytes());
+            }
+            Self::Virtual(id) => {
+                hasher.update(&[0u8]);
+                hasher.update(&id.to_le_bytes());
+            }
+        }
+    }
+}
+
+#[cfg(feature = "std")]
+impl From<std::net::SocketAddr> for UdpPeerAddr {
+    fn from(addr: std::net::SocketAddr) -> Self {
+        match addr {
+            std::net::SocketAddr::V4(v4) => Self::V4(v4.ip().octets(), v4.port()),
+            std::net::SocketAddr::V6(v6) => Self::V6(v6.ip().octets(), v6.port()),
+        }
+    }
+}
+
+#[cfg(feature = "std")]
+impl TryFrom<UdpPeerAddr> for std::net::SocketAddr {
+    type Error = WireError;
+
+    fn try_from(addr: UdpPeerAddr) -> Result<Self, Self::Error> {
+        match addr {
+            UdpPeerAddr::V4(ip, port) => Ok(std::net::SocketAddr::V4(std::net::SocketAddrV4::new(
+                std::net::Ipv4Addr::from(ip),
+                port,
+            ))),
+            UdpPeerAddr::V6(ip, port) => Ok(std::net::SocketAddr::V6(std::net::SocketAddrV6::new(
+                std::net::Ipv6Addr::from(ip),
+                port,
+                0,
+                0,
+            ))),
+            UdpPeerAddr::Virtual(_) => Err(WireError::OutOfBounds),
+        }
+    }
+}
+
+/// Decoded inner frame carried inside an authenticated `Data` datagram.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InnerFrame<'a> {
+    /// `Lane::UnreliableFast` payload (never retransmitted).
+    FastDatagram(&'a [u8]),
+    /// Chunk for `Lane::ReliableBulk` (`lane == ReliableBulk`) or `Lane::ReliableOrdered`.
+    ReliableChunk {
+        /// Semantic lane (`ReliableBulk` or `ReliableOrdered`).
+        lane: Lane,
+        /// Per-lane monotonic chunk sequence number (`>= 1`).
+        chunk_seq: u32,
+        /// Per-lane logical message identifier (`>= 1`).
+        msg_id: u32,
+        /// Zero-based fragment index.
+        part_idx: u16,
+        /// Total fragments belonging to `msg_id`.
+        part_count: u16,
+        /// Total reassembled payload byte length.
+        declared_total_bytes: u32,
+        /// Chunk payload slice.
+        data: &'a [u8],
+    },
+    /// KCP-style UNA + 64-bit selective ACK for `Lane::ReliableBulk` or `Lane::ReliableOrdered`.
+    ReliableAck {
+        /// Acknowledged reliable lane.
+        lane: Lane,
+        /// Highest contiguous chunk sequence received on `lane`.
+        una: u32,
+        /// Selective ACK bitmask for `[una + 1 ..= una + 64]`.
+        sack_bits: u64,
+        /// Most recently received chunk sequence for Karn's RTT sampling.
+        echo_seq: u32,
+    },
+    /// Keepalive & RTT probe carrying sender's timestamp in microseconds.
+    Ping(u64),
+    /// Echoed keepalive & RTT probe timestamp.
+    Pong(u64),
+    /// Authenticated graceful disconnect with application reason code.
+    Disconnect(u16),
+}
+
+/// Encodes a padded `ClientHello` packet (`128` bytes).
+#[must_use]
+pub fn encode_client_hello(client_nonce: &[u8; NONCE_ENTROPY_BYTES]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(MIN_CLIENT_HELLO_BYTES);
+    out.push(TAG_CLIENT_HELLO);
+    out.extend_from_slice(client_nonce);
+    out.resize(MIN_CLIENT_HELLO_BYTES, 0);
+    out
+}
+
+/// Parses a `ClientHello` enforcing the anti-amplification minimum size (`>= 128` bytes).
+pub fn decode_client_hello(data: &[u8]) -> Result<[u8; NONCE_ENTROPY_BYTES], WireError> {
+    if data.len() < MIN_CLIENT_HELLO_BYTES {
+        return Err(WireError::Truncated);
+    }
+    if data.first().copied() != Some(TAG_CLIENT_HELLO) {
+        return Err(WireError::InvalidTag);
+    }
+    let slice = data
+        .get(1..1 + NONCE_ENTROPY_BYTES)
+        .ok_or(WireError::Truncated)?;
+    let mut nonce = [0u8; NONCE_ENTROPY_BYTES];
+    nonce.copy_from_slice(slice);
+    Ok(nonce)
+}
+
+/// Encodes a 73-byte stateless `CookieChallenge`.
+#[must_use]
+pub fn encode_cookie_challenge(
+    epoch: u64,
+    client_nonce: &[u8; NONCE_ENTROPY_BYTES],
+    server_nonce: &[u8; NONCE_ENTROPY_BYTES],
+    cookie: &[u8; COOKIE_BYTES],
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(COOKIE_CHALLENGE_BYTES);
+    out.push(TAG_COOKIE_CHALLENGE);
+    out.extend_from_slice(&epoch.to_le_bytes());
+    out.extend_from_slice(client_nonce);
+    out.extend_from_slice(server_nonce);
+    out.extend_from_slice(cookie);
+    out
+}
+
+/// Decoded `CookieChallenge`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CookieChallenge {
+    /// Server cookie epoch echoed back in `ClientConnect`.
+    pub epoch: u64,
+    /// Client's original nonce.
+    pub client_nonce: [u8; NONCE_ENTROPY_BYTES],
+    /// Server's stateless nonce.
+    pub server_nonce: [u8; NONCE_ENTROPY_BYTES],
+    /// Address-bound 128-bit cookie MAC.
+    pub cookie: [u8; COOKIE_BYTES],
+}
+
+/// Parses a strict 73-byte `CookieChallenge`.
+pub fn decode_cookie_challenge(data: &[u8]) -> Result<CookieChallenge, WireError> {
+    if data.len() != COOKIE_CHALLENGE_BYTES {
+        return Err(WireError::Truncated);
+    }
+    if data.first().copied() != Some(TAG_COOKIE_CHALLENGE) {
+        return Err(WireError::InvalidTag);
+    }
+    let epoch = read_u64_le(data, 1)?;
+    let client_nonce = read_array::<NONCE_ENTROPY_BYTES>(data, 9)?;
+    let server_nonce = read_array::<NONCE_ENTROPY_BYTES>(data, 33)?;
+    let cookie = read_array::<COOKIE_BYTES>(data, 57)?;
+    Ok(CookieChallenge {
+        epoch,
+        client_nonce,
+        server_nonce,
+        cookie,
+    })
+}
+
+/// Parsed cleartext header and ciphertext/tag slices of `ClientConnect`.
+#[derive(Debug, Clone, Copy)]
+pub struct ClientConnectView<'a> {
+    /// Cookie epoch echoed by client.
+    pub epoch: u64,
+    /// Client ephemeral nonce.
+    pub client_nonce: [u8; NONCE_ENTROPY_BYTES],
+    /// Server stateless nonce.
+    pub server_nonce: [u8; NONCE_ENTROPY_BYTES],
+    /// Echoed stateless cookie.
+    pub cookie: [u8; COOKIE_BYTES],
+    /// Cleartext AAD slice (`75` bytes).
+    pub aad: &'a [u8],
+    /// Encrypted `auth_payload` ciphertext bytes.
+    pub ciphertext: &'a [u8],
+    /// 16-byte Poly1305 tag.
+    pub tag: [u8; AEAD_TAG_BYTES],
+}
+
+/// Parses a `ClientConnect` wire packet without allocating.
+pub fn decode_client_connect(data: &[u8]) -> Result<ClientConnectView<'_>, WireError> {
+    if data.len() < CLIENT_CONNECT_HEADER_BYTES + AEAD_TAG_BYTES {
+        return Err(WireError::Truncated);
+    }
+    if data.first().copied() != Some(TAG_CLIENT_CONNECT) {
+        return Err(WireError::InvalidTag);
+    }
+    let epoch = read_u64_le(data, 1)?;
+    let client_nonce = read_array::<NONCE_ENTROPY_BYTES>(data, 9)?;
+    let server_nonce = read_array::<NONCE_ENTROPY_BYTES>(data, 33)?;
+    let cookie = read_array::<COOKIE_BYTES>(data, 57)?;
+    let auth_len = usize::from(read_u16_le(data, 73)?);
+    if auth_len > MAX_AUTH_PAYLOAD_BYTES {
+        return Err(WireError::OutOfBounds);
+    }
+    let expected_total = CLIENT_CONNECT_HEADER_BYTES
+        .checked_add(auth_len)
+        .and_then(|n| n.checked_add(AEAD_TAG_BYTES))
+        .ok_or(WireError::OutOfBounds)?;
+    if data.len() != expected_total {
+        return Err(WireError::TrailingBytes);
+    }
+    let aad = data
+        .get(..CLIENT_CONNECT_HEADER_BYTES)
+        .ok_or(WireError::Truncated)?;
+    let ct_end = CLIENT_CONNECT_HEADER_BYTES + auth_len;
+    let ciphertext = data
+        .get(CLIENT_CONNECT_HEADER_BYTES..ct_end)
+        .ok_or(WireError::Truncated)?;
+    let tag = read_array::<AEAD_TAG_BYTES>(data, ct_end)?;
+    Ok(ClientConnectView {
+        epoch,
+        client_nonce,
+        server_nonce,
+        cookie,
+        aad,
+        ciphertext,
+        tag,
+    })
+}
+
+/// Appends one [`InnerFrame`] into `out`.
+pub fn encode_inner_frame(frame: &InnerFrame<'_>, out: &mut Vec<u8>) -> Result<(), WireError> {
+    match *frame {
+        InnerFrame::FastDatagram(payload) => {
+            let len = u16::try_from(payload.len()).map_err(|_| WireError::OutOfBounds)?;
+            out.push(INNER_FAST_DATAGRAM);
+            out.extend_from_slice(&len.to_le_bytes());
+            out.extend_from_slice(payload);
+        }
+        InnerFrame::ReliableChunk {
+            lane,
+            chunk_seq,
+            msg_id,
+            part_idx,
+            part_count,
+            declared_total_bytes,
+            data,
+        } => {
+            let lane_byte = match lane {
+                Lane::ReliableBulk => 1u8,
+                Lane::ReliableOrdered => 2u8,
+                Lane::UnreliableFast => return Err(WireError::OutOfBounds),
+            };
+            let len = u16::try_from(data.len()).map_err(|_| WireError::OutOfBounds)?;
+            out.push(INNER_RELIABLE_CHUNK);
+            out.push(lane_byte);
+            out.extend_from_slice(&chunk_seq.to_le_bytes());
+            out.extend_from_slice(&msg_id.to_le_bytes());
+            out.extend_from_slice(&part_idx.to_le_bytes());
+            out.extend_from_slice(&part_count.to_le_bytes());
+            out.extend_from_slice(&declared_total_bytes.to_le_bytes());
+            out.extend_from_slice(&len.to_le_bytes());
+            out.extend_from_slice(data);
+        }
+        InnerFrame::ReliableAck {
+            lane,
+            una,
+            sack_bits,
+            echo_seq,
+        } => {
+            let lane_byte = match lane {
+                Lane::ReliableBulk => 1u8,
+                Lane::ReliableOrdered => 2u8,
+                Lane::UnreliableFast => return Err(WireError::OutOfBounds),
+            };
+            out.push(INNER_RELIABLE_ACK);
+            out.push(lane_byte);
+            out.extend_from_slice(&una.to_le_bytes());
+            out.extend_from_slice(&sack_bits.to_le_bytes());
+            out.extend_from_slice(&echo_seq.to_le_bytes());
+        }
+        InnerFrame::Ping(ts) => {
+            out.push(INNER_PING);
+            out.extend_from_slice(&ts.to_le_bytes());
+        }
+        InnerFrame::Pong(ts) => {
+            out.push(INNER_PONG);
+            out.extend_from_slice(&ts.to_le_bytes());
+        }
+        InnerFrame::Disconnect(code) => {
+            out.push(INNER_DISCONNECT);
+            out.extend_from_slice(&code.to_le_bytes());
+        }
+    }
+    Ok(())
+}
+
+/// Decodes all coalesced [`InnerFrame`]s from a decrypted `Data` payload, rejecting trailing junk.
+pub fn decode_inner_frames<'a>(
+    plaintext: &'a [u8],
+    out: &mut Vec<InnerFrame<'a>>,
+) -> Result<(), WireError> {
+    out.clear();
+    let mut pos = 0usize;
+    while pos < plaintext.len() {
+        let kind = *plaintext.get(pos).ok_or(WireError::Truncated)?;
+        pos += 1;
+        match kind {
+            INNER_FAST_DATAGRAM => {
+                let len = usize::from(read_u16_le(plaintext, pos)?);
+                pos += 2;
+                let end = pos.checked_add(len).ok_or(WireError::OutOfBounds)?;
+                let payload = plaintext.get(pos..end).ok_or(WireError::Truncated)?;
+                pos = end;
+                out.push(InnerFrame::FastDatagram(payload));
+            }
+            INNER_RELIABLE_CHUNK => {
+                let lane = parse_reliable_lane(*plaintext.get(pos).ok_or(WireError::Truncated)?)?;
+                pos += 1;
+                let chunk_seq = read_u32_le(plaintext, pos)?;
+                pos += 4;
+                let msg_id = read_u32_le(plaintext, pos)?;
+                pos += 4;
+                let part_idx = read_u16_le(plaintext, pos)?;
+                pos += 2;
+                let part_count = read_u16_le(plaintext, pos)?;
+                pos += 2;
+                let declared_total_bytes = read_u32_le(plaintext, pos)?;
+                pos += 4;
+                let len = usize::from(read_u16_le(plaintext, pos)?);
+                pos += 2;
+                let end = pos.checked_add(len).ok_or(WireError::OutOfBounds)?;
+                let data = plaintext.get(pos..end).ok_or(WireError::Truncated)?;
+                pos = end;
+                out.push(InnerFrame::ReliableChunk {
+                    lane,
+                    chunk_seq,
+                    msg_id,
+                    part_idx,
+                    part_count,
+                    declared_total_bytes,
+                    data,
+                });
+            }
+            INNER_RELIABLE_ACK => {
+                let lane = parse_reliable_lane(*plaintext.get(pos).ok_or(WireError::Truncated)?)?;
+                pos += 1;
+                let una = read_u32_le(plaintext, pos)?;
+                pos += 4;
+                let sack_bits = read_u64_le(plaintext, pos)?;
+                pos += 8;
+                let echo_seq = read_u32_le(plaintext, pos)?;
+                pos += 4;
+                out.push(InnerFrame::ReliableAck {
+                    lane,
+                    una,
+                    sack_bits,
+                    echo_seq,
+                });
+            }
+            INNER_PING => {
+                let ts = read_u64_le(plaintext, pos)?;
+                pos += 8;
+                out.push(InnerFrame::Ping(ts));
+            }
+            INNER_PONG => {
+                let ts = read_u64_le(plaintext, pos)?;
+                pos += 8;
+                out.push(InnerFrame::Pong(ts));
+            }
+            INNER_DISCONNECT => {
+                let code = read_u16_le(plaintext, pos)?;
+                pos += 2;
+                out.push(InnerFrame::Disconnect(code));
+            }
+            _ => return Err(WireError::InvalidTag),
+        }
+    }
+    Ok(())
+}
+
+fn parse_reliable_lane(byte: u8) -> Result<Lane, WireError> {
+    match byte {
+        1 => Ok(Lane::ReliableBulk),
+        2 => Ok(Lane::ReliableOrdered),
+        _ => Err(WireError::OutOfBounds),
+    }
+}
+
+/// Reads a little-endian `u16` safely without unchecked indexing.
+pub(crate) fn read_u16_le(buf: &[u8], offset: usize) -> Result<u16, WireError> {
+    let arr = read_array::<2>(buf, offset)?;
+    Ok(u16::from_le_bytes(arr))
+}
+
+/// Reads a little-endian `u32` safely without unchecked indexing.
+pub(crate) fn read_u32_le(buf: &[u8], offset: usize) -> Result<u32, WireError> {
+    let arr = read_array::<4>(buf, offset)?;
+    Ok(u32::from_le_bytes(arr))
+}
+
+/// Reads a little-endian `u64` safely without unchecked indexing.
+pub(crate) fn read_u64_le(buf: &[u8], offset: usize) -> Result<u64, WireError> {
+    let arr = read_array::<8>(buf, offset)?;
+    Ok(u64::from_le_bytes(arr))
+}
+
+/// Copies a fixed-size array from `buf[offset..offset + N]` without unchecked indexing.
+pub(crate) fn read_array<const N: usize>(buf: &[u8], offset: usize) -> Result<[u8; N], WireError> {
+    let end = offset.checked_add(N).ok_or(WireError::OutOfBounds)?;
+    let slice = buf.get(offset..end).ok_or(WireError::Truncated)?;
+    let mut out = [0u8; N];
+    out.copy_from_slice(slice);
+    Ok(out)
+}

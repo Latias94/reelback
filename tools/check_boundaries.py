@@ -35,6 +35,7 @@ ALLOWED_INTERNAL_DEPS: dict[str, set[str]] = {
     "reelback-webtransport-web": {"reelback-wire", "reelback-core"},
     "reelback-relay": {"reelback-wire", "reelback-core"},
     "reelback-steam": {"reelback-wire", "reelback-core"},
+    "reelback-udp": {"reelback-wire", "reelback-core"},
     "reelback-webrtc": {"reelback-wire", "reelback-core"},
     # Non-published stress testing, multi-transport loadgen, and benchmark harness crate.
     "reelback-stress": {
@@ -45,6 +46,7 @@ ALLOWED_INTERNAL_DEPS: dict[str, set[str]] = {
         "reelback-baryx",
         "reelback-relay",
         "reelback-steam",
+        "reelback-udp",
         "reelback-webrtc",
         "reelback-webtransport-native",
         "reelback-ws",
@@ -72,6 +74,7 @@ NATIVE_TRANSPORT_CRATES: set[str] = {
 }
 
 SANS_IO_TRANSPORT_CRATES: set[str] = {
+    "reelback-udp",
     "reelback-webrtc",
 }
 
@@ -132,6 +135,7 @@ CORE_NO_PHYSICS_CRATES: set[str] = {
     "reelback-derive",
     "reelback-relay",
     "reelback-steam",
+    "reelback-udp",
     "reelback-webrtc",
     "reelback-webtransport-native",
     "reelback-ws",
@@ -146,6 +150,7 @@ NO_STD_LIBS: list[pathlib.Path] = [
     ROOT / "crates" / "reelback-baryx" / "src" / "lib.rs",
     ROOT / "crates" / "reelback-relay" / "src" / "lib.rs",
     ROOT / "crates" / "reelback-steam" / "src" / "lib.rs",
+    ROOT / "crates" / "reelback-udp" / "src" / "lib.rs",
     ROOT / "crates" / "reelback-webtransport-web" / "src" / "lib.rs",
 ]
 

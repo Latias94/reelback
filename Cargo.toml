@@ -26,6 +26,7 @@ members = [
     "crates/reelback-relay",
     "crates/reelback-derive",
     "crates/reelback-steam",
+    "crates/reelback-udp",
     "crates/reelback-webrtc",
     "crates/reelback-stress",
 ]
@@ -60,6 +61,10 @@ reelback-webtransport-native = { version = "0.1.0", path = "crates/reelback-webt
 reelback-ws = { version = "0.1.0", path = "crates/reelback-ws" }
 reelback-derive = { version = "0.1.0", path = "crates/reelback-derive" }
 blake3 = { version = "1.8.9", default-features = false, features = ["pure"] }
+chacha20poly1305 = { version = "0.11.0", default-features = false, features = ["zeroize"] }
+subtle = { version = "2.6.1", default-features = false }
+zeroize = { version = "1.9.2", default-features = false }
+getrandom = { version = "0.4.4" }
 proc-macro2 = "1.0.107"
 quote = "1.0.47"
 syn = { version = "3.0.10", default-features = false }
