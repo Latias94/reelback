@@ -23,10 +23,12 @@
     )
 )]
 
+pub mod bootstrap;
 pub mod driver;
 pub mod identity;
 pub mod protocol;
 
+pub use bootstrap::CertBootstrapServer;
 pub use driver::{
     ClientTlsConfig, WebTransportClientDriver, WebTransportConfig, WebTransportError,
     WebTransportServerDriver,

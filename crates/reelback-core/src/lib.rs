@@ -142,11 +142,13 @@ pub use memory_transport::{
     InMemoryClientDriver, InMemoryConfig, InMemoryConnector, InMemoryServerDriver,
 };
 pub use priority::{
+    COMPACT_STATE_RECORD_MAX_PREFIX_BYTES, COMPACT_STATE_RECORD_MIN_PREFIX_BYTES,
     DecodedBatchHeader, DecodedRecordAction, MAX_SINGLE_RECORD_BYTES, MtuStateDatagramPacker,
     PackedBatchSummary, PreparedRecordTelemetry, PriorityAccumulator, PriorityCandidate,
     RecordApplyOutcome, STATE_BATCH_HEADER_BYTES, STATE_RECORD_PREFIX_BYTES, ScheduledRecord,
     ScopeLifecycleCmd, ScopedEntities, ScopedEntityPhase, StateBatchDecodeScratch, StateBatchSink,
-    WIRE_TAG_STATE_BATCH, compute_base_relevance, decode_state_batch_datagram,
+    WIRE_TAG_STATE_BATCH, WIRE_TAG_STATE_BATCH_COMPACT, compute_base_relevance,
+    decode_compact_state_batch_datagram, decode_state_batch_datagram,
 };
 pub use reelback_wire as wire;
 pub use relay::{
@@ -173,11 +175,14 @@ pub use rollback::{
     pack_adaptive_input_bundle,
 };
 pub use room::{
-    ClientRoom, ClientRoomConfig, ClientRoomEvent, DUPLICATE_PEER_DISCONNECT_CODE, PeerStage,
-    SCHEMA_MISMATCH_DISCONNECT_CODE, ServerRoom, ServerRoomConfig, ServerRoomEvent,
-    WIRE_TAG_APP_MESSAGE, WIRE_TAG_CLIENT_IN_GAME, WIRE_TAG_CLIENT_INPUT, WIRE_TAG_CLOCK_PING,
-    WIRE_TAG_CLOCK_PONG, WIRE_TAG_FAST_ACK, WIRE_TAG_SCOPE_ACK, WIRE_TAG_SCOPE_LIFECYCLE,
-    WIRE_TAG_SERVER_IN_GAME_ACK,
+    ClientRoom, ClientRoomConfig, ClientRoomEvent, DUPLICATE_PEER_DISCONNECT_CODE,
+    InputIngestOutcome, PeerInputBuffer, PeerInputBufferConfig, PeerStage,
+    PredictedCorrectionResult, PredictedEntityController, PredictedPose,
+    SCHEMA_MISMATCH_DISCONNECT_CODE, ServerRoom, ServerRoomConfig, ServerRoomEvent, SyncTier,
+    WIRE_TAG_APP_MESSAGE, WIRE_TAG_CLIENT_IN_GAME, WIRE_TAG_CLIENT_INPUT,
+    WIRE_TAG_CLIENT_INPUT_BUNDLE, WIRE_TAG_CLOCK_PING, WIRE_TAG_CLOCK_PONG, WIRE_TAG_FAST_ACK,
+    WIRE_TAG_SCOPE_ACK, WIRE_TAG_SCOPE_LIFECYCLE, WIRE_TAG_SERVER_IN_GAME_ACK,
+    WIRE_TAG_SERVER_INPUT_ACK,
 };
 pub use timeline::{
     BeforeFrame, ClockDilationController, CompletedTick, InputDelayController, RttEstimator,
@@ -190,4 +195,15 @@ pub use transport::{
     ReliabilityOwner, SendError, SequentialAuthHook, SessionIdAllocator, TransportCapabilities,
     TransportDriver, TransportEvent, TransportMux, TransportTelemetry, UnreliableCapability,
     drain_session_fenced_events,
+};
+
+pub mod arena;
+pub mod replay;
+
+pub use arena::{
+    ArenaRoom, ArenaRoomError, ArenaRoomEvent, InputCodec, WIRE_TAG_ARENA_DIGEST,
+    WIRE_TAG_ARENA_INPUT_ACK, WIRE_TAG_ARENA_INPUT_BUNDLE,
+};
+pub use replay::{
+    REELBACK_REPLAY_MAGIC, ReplayHeader, ReplayPlayer, ReplayRecordKind, ReplayRecorder,
 };

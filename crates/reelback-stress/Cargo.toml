@@ -9,6 +9,7 @@ description = "Isolated non-published stress-testing, micro/Iris benchmark harne
 
 [dependencies]
 reelback-core = { workspace = true, features = ["std", "verim"] }
+reelback-udp = { workspace = true, features = ["std"] }
 reelback-webrtc = { workspace = true }
 reelback-webtransport-native = { workspace = true }
 reelback-ws = { workspace = true }
@@ -32,9 +33,17 @@ harness = false
 name = "iris_fanout"
 harness = false
 
+[[bench]]
+name = "server_room_tick_budget"
+harness = false
+
 [[bin]]
 name = "reelback_loadgen"
 path = "src/bin/reelback_loadgen.rs"
+
+[[bin]]
+name = "hol_bench"
+path = "src/bin/hol_bench.rs"
 
 [lints]
 workspace = true

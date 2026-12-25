@@ -31,9 +31,11 @@
 
 extern crate alloc;
 
+pub mod client;
 pub mod protocol;
 pub mod server;
 
+pub use client::{RelayClient, RelayClientError, RelayClientEvent};
 pub use protocol::{
     MAX_RELAY_STATE_PAYLOAD, RelayCodecError, RelayWireMessage, decode_relay_message,
     encode_relay_message,

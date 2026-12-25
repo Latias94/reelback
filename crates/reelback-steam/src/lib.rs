@@ -33,6 +33,7 @@ extern crate alloc;
 
 pub mod driver;
 pub mod protocol;
+pub mod steamworks_bridge;
 
 pub use driver::{
     GnsConfig, GnsConnHandle, GnsError, GnsInboundFrame, GnsLaneSpec, GnsQuickStatus, GnsSendError,
@@ -41,4 +42,7 @@ pub use driver::{
 pub use protocol::{
     GNS_PROTOCOL_VERSION, HandshakeRequest, HandshakeResponse, MAX_STEAM_TICKET_BYTES,
     ProtocolError,
+};
+pub use steamworks_bridge::{
+    SteamEResult, SteamNetRealTimeStatus, SteamworksGnsBackend, SteamworksSocketsApi,
 };

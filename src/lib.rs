@@ -13,7 +13,7 @@
 //! # Feature Flags
 //! - `std` *(default)*: Enables `std` support across re-exported crates (disable for `#![no_std]` / Wasm32).
 //! - `simnet` *(default)*: Re-exports deterministic virtual-time [`simnet`] weak-network conditioner.
-//! - `derive`: Re-exports [`Replicate`] procedural macro (`#[derive(Replicate)]`).
+//! - `derive`: Re-exports [`Replicate`] and [`ReplicateEnum`] procedural macros (`#[derive(Replicate)]`, `#[derive(ReplicateEnum)]`).
 //! - `verim`: Enables `verim` fixed-point math quantization helpers in [`wire`].
 //! - `baryx-2d` / `baryx-3d`: Re-exports Tier-3 [`baryx`] deterministic physics adapters.
 //!
@@ -131,13 +131,13 @@ pub use reelback_simnet as simnet;
 pub use reelback_baryx as baryx;
 
 #[cfg(feature = "derive")]
-pub use reelback_derive::Replicate;
+pub use reelback_derive::{Replicate, ReplicateEnum};
 
 use reelback_core::{
     ClientRoomConfig, ClockDilationController, DesyncPolicy, DualRadiusInterest,
-    InputDelayController, InterpConfig, PeerId, ReconcileThresholds, RelayAuthorityTable,
-    RelayConfig, RelayError, RollbackConfig, ServerRoomConfig, SessionConfigError, SessionMode,
-    SmoothingAction,
+    InputDelayController, InterpConfig, PeerId, PeerInputBufferConfig, ReconcileThresholds,
+    RelayAuthorityTable, RelayConfig, RelayError, RollbackConfig, ServerRoomConfig,
+    SessionConfigError, SessionMode, SmoothingAction,
 };
 
 /// Opinionated preset bundle encapsulating recommended Reelback defaults (ADR-0006).
@@ -244,6 +244,7 @@ impl RoomPreset {
             max_lifecycle_cmds_per_tick: 64,
             require_spawn_ack_before_state: true,
             batch_ring_record_capacity: 64,
+            input_buffer: PeerInputBufferConfig::default_config(),
         }
     }
 
@@ -271,6 +272,7 @@ impl RoomPreset {
         ClientRoomConfig {
             decode_budget: reelback_wire::DecodeBudget::default(),
             interp,
+            desired_input_redundancy: self.desired_input_redundancy,
         }
     }
 

@@ -578,11 +578,22 @@ impl ComponentSchema {
         words: &[u32],
         out: &mut [u64],
     ) -> Result<usize, EncodeError> {
+        self.collect_entity_refs_for_view(words, ViewMask::ALL, out)
+    }
+
+    /// Extracts non-zero `EntityRef` (`u64`) values visible under `observer_view` into `out`,
+    /// ensuring `OWNER`- or `PREDICTED`-restricted references never leak into `PUBLIC` scopes.
+    pub fn collect_entity_refs_for_view(
+        &self,
+        words: &[u32],
+        observer_view: ViewMask,
+        out: &mut [u64],
+    ) -> Result<usize, EncodeError> {
         if words.len() != self.word_count() {
             return Err(EncodeError::WordCountMismatch);
         }
         let mut written = 0usize;
-        let mut refs = self.entity_ref_mask;
+        let mut refs = self.entity_ref_mask & self.fields_for_view(observer_view);
         while refs != 0 {
             let idx = refs.trailing_zeros() as usize;
             refs &= refs - 1;
@@ -1739,10 +1750,31 @@ impl SchemaTable {
                 Ok(schema.id())
             }
             Err(insert_at) => {
+                if self.schemas.len() >= usize::from(u16::MAX) {
+                    return Err(EncodeError::InvalidSchema);
+                }
                 self.schemas.insert(insert_at, schema);
                 Ok(schema.id())
             }
         }
+    }
+
+    /// Returns the deterministic compact `u16` wire index for `id` (registration-order
+    /// independent because `SchemaTable` maintains schemas strictly sorted by [`ComponentId`]).
+    #[inline]
+    #[must_use]
+    pub fn compact_index(&self, id: ComponentId) -> Option<u16> {
+        self.schemas
+            .binary_search_by_key(&id, |s| s.id())
+            .ok()
+            .and_then(|idx| u16::try_from(idx).ok())
+    }
+
+    /// Looks up a registered [`ComponentSchema`] by its compact `u16` wire index in `O(1)`.
+    #[inline]
+    #[must_use]
+    pub fn get_by_compact_index(&self, idx: u16) -> Option<&ComponentSchema> {
+        self.schemas.get(usize::from(idx))
     }
 
     /// Registers a `#[derive(Replicate)]` (or manual [`ReplicateShadow`]) component type directly

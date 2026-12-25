@@ -5,6 +5,8 @@
 
 mod baseline;
 mod client;
+mod input_buffer;
+mod prediction;
 mod server;
 mod wire;
 
@@ -18,6 +20,10 @@ use crate::timeline::CompletedTick;
 use crate::transport::{DisconnectReason, Lane, PayloadLimits};
 
 pub use client::ClientRoom;
+pub use input_buffer::{InputIngestOutcome, PeerInputBuffer, PeerInputBufferConfig};
+pub use prediction::{
+    PredictedCorrectionResult, PredictedEntityController, PredictedPose, SyncTier,
+};
 pub use server::ServerRoom;
 
 /// Wire tag on `Lane::ReliableOrdered` carrying client readiness + 32-byte schema fingerprint.
@@ -30,8 +36,14 @@ pub const WIRE_TAG_SCOPE_LIFECYCLE: u8 = 0x4C; // 'L'
 pub const WIRE_TAG_SCOPE_ACK: u8 = 0x4B; // 'K'
 /// Wire tag on `Lane::UnreliableFast` wrapping [`crate::FastAckMessage`] (`InputAck`/`StateAck`/`BaselineMissing`).
 pub const WIRE_TAG_FAST_ACK: u8 = 0x41; // 'A'
-/// Wire tag on `Lane::UnreliableFast` carrying tick-stamped opaque client input bytes.
+/// Wire tag on `Lane::UnreliableFast` carrying single tick-stamped opaque client input bytes.
 pub const WIRE_TAG_CLIENT_INPUT: u8 = 0x49; // 'I'
+/// Wire tag on `Lane::UnreliableFast` carrying a sliding redundant bundle of recent unacknowledged
+/// client inputs (auto-clamped to single input on `ReliableFallback` transports).
+pub const WIRE_TAG_CLIENT_INPUT_BUNDLE: u8 = 0x4A; // 'J'
+/// Wire tag on `Lane::UnreliableFast` carrying server Mode B `InputAck` (`contiguous_through`,
+/// 64-bit selective bitmap, and arrival-lead `clock_error_milli` for Loop 2 dilation).
+pub const WIRE_TAG_SERVER_INPUT_ACK: u8 = 0x4E; // 'N'
 /// Wire tag on `Lane::UnreliableFast` carrying client clock ping timestamp (`u64` microseconds).
 pub const WIRE_TAG_CLOCK_PING: u8 = 0x50; // 'P'
 /// Wire tag on `Lane::UnreliableFast` carrying server clock pong `(client_sent_us, server_tick)`.
@@ -50,12 +62,16 @@ pub const DUPLICATE_PEER_DISCONNECT_CODE: u16 = 409;
 pub(crate) const MAX_SCOPE_RECORDS_PER_MSG: usize = 256;
 /// Fixed header bytes for lifecycle batch messages (`tag + u16 count`).
 pub(crate) const SCOPE_BATCH_HEADER_BYTES: usize = 3;
-/// Wire bytes for one `Spawn` command (`kind + net_id + inc + spawn_gen + view`).
-pub(crate) const SCOPE_SPAWN_RECORD_BYTES: usize = 22;
+/// Wire bytes for one `Spawn` command (`kind + net_id + inc + spawn_gen + view + compact_slot24`).
+pub(crate) const SCOPE_SPAWN_RECORD_BYTES: usize = 25;
 /// Wire bytes for one `Despawn` or `ScopeAck` command (`kind + net_id + inc + spawn_gen`).
 pub(crate) const SCOPE_DESPAWN_OR_ACK_RECORD_BYTES: usize = 21;
-/// Maximum opaque client input payload length in one `WIRE_TAG_CLIENT_INPUT` datagram.
+/// Maximum opaque client input payload length in one input record.
 pub(crate) const MAX_CLIENT_INPUT_PAYLOAD_BYTES: usize = 1024;
+/// Maximum redundant inputs packed into a single `WIRE_TAG_CLIENT_INPUT_BUNDLE` datagram.
+pub(crate) const MAX_INPUT_BUNDLE_ENTRIES: usize = 16;
+/// Fixed wire size of a `WIRE_TAG_SERVER_INPUT_ACK` datagram on `Lane::UnreliableFast`.
+pub(crate) const SERVER_INPUT_ACK_BYTES: usize = 20;
 /// Default safety ceiling on packed state datagram payload bytes.
 pub(crate) const DEFAULT_MAX_DATAGRAM_BYTES: usize = 1200;
 
@@ -87,6 +103,8 @@ pub struct ServerRoomConfig {
     pub require_spawn_ack_before_state: bool,
     /// Pre-reserved `SentBatchRing` per-slot record capacity for zero-alloc steady-state packing.
     pub batch_ring_record_capacity: usize,
+    /// Per-peer Mode B input jitter buffer & arrival-lead estimation policy.
+    pub input_buffer: PeerInputBufferConfig,
 }
 
 impl Default for ServerRoomConfig {
@@ -96,6 +114,7 @@ impl Default for ServerRoomConfig {
             max_lifecycle_cmds_per_tick: 64,
             require_spawn_ack_before_state: true,
             batch_ring_record_capacity: 64,
+            input_buffer: PeerInputBufferConfig::default_config(),
         }
     }
 }
@@ -161,12 +180,26 @@ pub enum ServerRoomEvent {
 }
 
 /// Configuration governing [`ClientRoom`].
-#[derive(Debug, Clone, Copy, PartialEq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ClientRoomConfig {
     /// Decode budget bounding untrusted state datagrams.
     pub decode_budget: DecodeBudget,
     /// Remote entity interpolation policy (`SmoothingAction`, delay, `MaxSmoothingDistance`).
     pub interp: InterpConfig,
+    /// Desired sliding-window input redundancy (`1..=16`, default `4`). Automatically clamped to
+    /// `1` on `ReliableFallback` transports (`ws://`/`wss://`) via
+    /// [`crate::TransportCapabilities::effective_input_redundancy`].
+    pub desired_input_redundancy: u8,
+}
+
+impl Default for ClientRoomConfig {
+    fn default() -> Self {
+        Self {
+            decode_budget: DecodeBudget::default(),
+            interp: InterpConfig::default(),
+            desired_input_redundancy: 4,
+        }
+    }
 }
 
 /// Events surfaced by [`ClientRoom::poll`].

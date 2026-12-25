@@ -313,6 +313,81 @@ fn main() {
 }
 ```
 
+## M5 Host Ergonomics: Enums/Arrays/Options, Compact Batches, AOI Closure, Turnkey Rooms & Replay
+
+Beyond the core `ServerRoom` / `ClientRoom` loop, M5 adds first-class primitives that eliminate
+remaining boilerplate across Mode A, Mode B, and Mode C hosts:
+
+- **Rich `#[derive(Replicate)]` types**: Derive dense wire enums with `#[derive(ReplicateEnum)]`
+  (`#[reelback(enum_u32)]`), fixed arrays `[T; N]` (`1..=64`), and `Option<T>` on any field codec
+  while keeping zero-panic `#![no_std]` output and deterministic BLAKE3 schema fingerprints.
+- **Compact `0x54` state batches & Mode B redundant input loop**: `ServerRoom` binds live scoped
+  entities to per-peer `SessionEntitySlot` handles (`0x54`, 6–8B prefix instead of 47B), while
+  `ClientRoom::send_input` sends sliding redundant `WIRE_TAG_CLIENT_INPUT_BUNDLE` (`0x4A`) frames
+  (auto-clamped to `1` on `ReliableFallback`) into `ServerRoom`'s `PeerInputBuffer`, receiving
+  `WIRE_TAG_SERVER_INPUT_ACK` (`0x4E`) feedback to steer `ClockDilationController` automatically.
+- **AOI dependency closure & atomic `ReplicationGroup`**: Register parent attachments
+  (`server.set_entity_parent`) and `FieldKind::EntityRef` fields so `ScopeDependencies` expands
+  attached hierarchies (8-hop cycle-safe BFS, filtered by each peer's `ViewMask` so `OWNER`-only
+  references never leak into `PUBLIC` scopes), and bind co-dependent entities into atomic
+  `ReplicationGroup`s so MTU packing never splits a rider from their vehicle.
+- **Per-entity `SyncTier` & bulk interpolation**: Assign `SyncTier::PredictedRollback`,
+  `Interpolated`, or `DeterministicSpawnOnly` per entity; use `PredictedEntityController` for local
+  prediction/reconciliation and `ClientRoom::sample_interpolated_batch` for single-pass remote
+  presentation sampling.
+- **Turnkey rooms, replay & transports**:
+  - Mode A: `ArenaRoom<D, B, P>` bundles `RollbackSession` + `TransportDriver` + `InputAck` +
+    basis-tagged `WIRE_TAG_ARENA_DIGEST` comparison; `ReplayRecorder` / `ReplayPlayer` (`RBRPLY01`)
+    provide `#![no_std]` BLAKE3-authenticated portable replay files with keyframe seeking.
+  - Mode C: `RelayClient<D>` pairs with `RoomRelayServer` for client-side ownership requests,
+    collaborator pulls, and `TopologyBarrier` transitions.
+  - Transports: `reelback-udp` provides a pure-Rust `#![no_std]` AEAD + BLAKE3 anti-amplification
+    cookie + selective ARQ 3-lane UDP transport (zero `tokio`); `reelback-steam` provides
+    `SteamworksGnsBackend<S>`; `reelback-webtransport-native` provides `CertBootstrapServer` for
+    local 14-day self-signed WebTransport dev certificates.
+
+```rust
+use reelback::{Replicate, ReplicateEnum};
+use reelback::core::{ReplayPlayer, ReplayRecorder};
+use reelback::wire::{ReplicateShadow, SchemaTable};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ReplicateEnum)]
+enum Stance { Idle, Sprint, Crouch }
+
+#[derive(Debug, PartialEq, Replicate)]
+#[reelback(name = "Loadout", version = 1, crate_path = "::reelback::wire")]
+struct Loadout {
+    #[reelback(enum_u32, view = "public")]
+    stance: Stance,
+    #[reelback(bounded_u32(min = 0, max = 99), view = "owner")]
+    slots: [u32; 3],
+    #[reelback(enum_u32, view = "public")]
+    queued_stance: Option<Stance>,
+}
+
+fn main() {
+    let mut schemas = SchemaTable::new();
+    let _comp = schemas.register_replicated::<Loadout>().unwrap();
+    let sample = Loadout {
+        stance: Stance::Sprint,
+        slots: [10, 20, 30],
+        queued_stance: Some(Stance::Crouch),
+    };
+    let mut words = vec![0u32; Loadout::word_count().unwrap()];
+    sample.encode_shadow(&mut words).unwrap();
+    assert_eq!(Loadout::decode_shadow(&words).unwrap(), sample);
+
+    // Record and validate a portable #![no_std] BLAKE3-authenticated replay (RBRPLY01).
+    let mut rec = ReplayRecorder::new(42, 60, schemas.fingerprint().0, 4096);
+    rec.record_keyframe(0, b"kf0").unwrap();
+    rec.record_input(1, 0, [1, 0, 0, 0]).unwrap();
+    let bytes = rec.finalize().unwrap();
+    let player = ReplayPlayer::from_bytes(&bytes, bytes.len()).unwrap();
+    assert_eq!(player.total_records(), 2);
+    assert_eq!(player.seek_keyframe_at_or_before(1), Some((0, 0, &b"kf0"[..])));
+}
+```
+
 ## Bandwidth Accounting & Zero-Allocation Discipline
 
 - **Field-level view filtering (`ViewMask`)**: Mark prediction-only velocity/cooldown fields with

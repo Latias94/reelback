@@ -7,12 +7,13 @@ use alloc::collections::{BTreeMap, VecDeque};
 use alloc::vec;
 use alloc::vec::Vec;
 
+use reelback_wire::schema::MAX_FIELDS_PER_SCHEMA;
 use reelback_wire::{
     ComponentId, EncodeError, ReplicateShadow, SchemaTable, TypedComponent, ViewMask,
 };
 
 use crate::diagnostics::{TelemetryEvent, TelemetrySink};
-use crate::identity::{EntityKey, PeerId, SessionId};
+use crate::identity::{EntityKey, NetworkEntityId, PeerId, SessionEntitySlot, SessionId};
 use crate::priority::{
     MtuStateDatagramPacker, PriorityAccumulator, PriorityCandidate, ScopeLifecycleCmd,
     ScopedEntities, ScopedEntityPhase,
@@ -24,16 +25,19 @@ use crate::transport::{
     PollOutcome, SendError, TransportDriver, TransportEvent, TransportMux, TransportTelemetry,
 };
 
+use super::input_buffer::{InputIngestOutcome, PeerInputBuffer};
 use super::wire::{
-    build_app_outbound_message, decode_client_input, decode_scope_ack_batch_into,
-    encode_scope_lifecycle_batch, read_u64_le,
+    build_app_outbound_message, decode_client_input, decode_client_input_bundle_into,
+    decode_scope_ack_batch_into, encode_scope_lifecycle_batch, encode_server_input_ack,
+    read_u64_le,
 };
 use super::{
     DEFAULT_MAX_DATAGRAM_BYTES, DUPLICATE_PEER_DISCONNECT_CODE, MAX_SCOPE_RECORDS_PER_MSG,
     PeerStage, SCHEMA_MISMATCH_DISCONNECT_CODE, SCOPE_BATCH_HEADER_BYTES,
     SCOPE_DESPAWN_OR_ACK_RECORD_BYTES, SCOPE_SPAWN_RECORD_BYTES, ServerRoomConfig, ServerRoomEvent,
-    WIRE_TAG_APP_MESSAGE, WIRE_TAG_CLIENT_IN_GAME, WIRE_TAG_CLIENT_INPUT, WIRE_TAG_CLOCK_PING,
-    WIRE_TAG_CLOCK_PONG, WIRE_TAG_FAST_ACK, WIRE_TAG_SCOPE_ACK, WIRE_TAG_SERVER_IN_GAME_ACK,
+    WIRE_TAG_APP_MESSAGE, WIRE_TAG_CLIENT_IN_GAME, WIRE_TAG_CLIENT_INPUT,
+    WIRE_TAG_CLIENT_INPUT_BUNDLE, WIRE_TAG_CLOCK_PING, WIRE_TAG_CLOCK_PONG, WIRE_TAG_FAST_ACK,
+    WIRE_TAG_SCOPE_ACK, WIRE_TAG_SERVER_IN_GAME_ACK,
 };
 
 /// Bounded server tombstone retention preventing stale host AOI lists from undoing global despawns.
@@ -65,6 +69,104 @@ struct ServerPeerState {
     sent_lifecycle: BTreeMap<EntityKey, SentLifecycleMark>,
     /// Round-robin cursor preventing low-key AOI flapping from starving higher-key lifecycle cmds.
     lifecycle_cursor: Option<EntityKey>,
+    /// Server-side Mode B input jitter buffer, deduplicator, and arrival-lead clock estimator.
+    input_buffer: PeerInputBuffer,
+    /// Set when a new input packet arrived and a Lane 0 `WIRE_TAG_SERVER_INPUT_ACK` should be sent.
+    input_ack_dirty: bool,
+}
+
+struct ScopeDependencies {
+    entity_parents: BTreeMap<EntityKey, EntityKey>,
+    live_entity_by_net_id: BTreeMap<NetworkEntityId, EntityKey>,
+    auto_entity_ref_closure: bool,
+    ref_schema_indices: Vec<usize>,
+    visited: Vec<EntityKey>,
+    next: Vec<EntityKey>,
+}
+
+impl ScopeDependencies {
+    fn new(schemas: &SchemaTable) -> Self {
+        Self {
+            entity_parents: BTreeMap::new(),
+            live_entity_by_net_id: BTreeMap::new(),
+            auto_entity_ref_closure: true,
+            // Schemas are immutable. Probe only reference-bearing types, including
+            // components updated through shadow_mut().
+            ref_schema_indices: schemas
+                .schemas()
+                .iter()
+                .enumerate()
+                .filter_map(|(i, schema)| (schema.entity_ref_mask() != 0).then_some(i))
+                .collect(),
+            visited: Vec::new(),
+            next: Vec::new(),
+        }
+    }
+
+    /// Breadth-first expansion preserves the shortest path to each dependency across cycles.
+    fn expand(
+        &mut self,
+        visible: &mut Vec<(EntityKey, ViewMask)>,
+        despawned: &BTreeMap<EntityKey, u64>,
+        schemas: &SchemaTable,
+        shadow: &ShadowTable,
+    ) -> Result<(), EncodeError> {
+        let follow_refs = self.auto_entity_ref_closure && !self.ref_schema_indices.is_empty();
+        if visible.is_empty() || (self.entity_parents.is_empty() && !follow_refs) {
+            return Ok(());
+        }
+        self.visited.clear();
+        self.visited
+            .extend(visible.iter().map(|&(entity, _)| entity));
+        self.visited.sort_unstable();
+        self.visited.dedup();
+        let mut refs = [0; MAX_FIELDS_PER_SCHEMA];
+        let mut start = 0;
+        for _ in 0..8 {
+            self.next.clear();
+            for &(entity, view) in visible.iter().skip(start) {
+                if let Some(&parent) = self.entity_parents.get(&entity) {
+                    self.next.push(parent);
+                }
+                if !follow_refs {
+                    continue;
+                }
+                for &index in &self.ref_schema_indices {
+                    let schema = schemas
+                        .schemas()
+                        .get(index)
+                        .ok_or(EncodeError::InvalidSchema)?;
+                    let Some(words) = shadow.latest_words(entity, schema.id()) else {
+                        continue;
+                    };
+                    let count = schema.collect_entity_refs_for_view(words, view, &mut refs)?;
+                    for &raw in refs.iter().take(count) {
+                        if let Some(id) = NetworkEntityId::new(raw)
+                            && let Some(&target) = self.live_entity_by_net_id.get(&id)
+                        {
+                            self.next.push(target);
+                        }
+                    }
+                }
+            }
+            self.next.sort_unstable();
+            self.next.dedup();
+            start = visible.len();
+            for &target in &self.next {
+                if !despawned.contains_key(&target) && self.visited.binary_search(&target).is_err()
+                {
+                    visible.push((target, ViewMask::PUBLIC));
+                }
+            }
+            if visible.len() == start {
+                break;
+            }
+            self.visited
+                .extend(visible.iter().skip(start).map(|&(key, _)| key));
+            self.visited.sort_unstable();
+        }
+        Ok(())
+    }
 }
 
 /// Authoritative Sans-IO server room orchestrating [`TransportMux`], [`ShadowTable`],
@@ -75,6 +177,9 @@ pub struct ServerRoom {
     mux: TransportMux,
     schemas: SchemaTable,
     shadow: ShadowTable,
+    dependencies: ScopeDependencies,
+    entity_groups: BTreeMap<EntityKey, u32>,
+    component_groups: BTreeMap<(EntityKey, ComponentId), u32>,
     /// Versioned despawn tombstones (`EntityKey -> monotonic seq`) preventing repeated
     /// `despawn -> upsert -> despawn` cycles from inflating the FIFO or evicting active tombstones
     /// (`TD-06`).
@@ -90,9 +195,10 @@ pub struct ServerRoom {
     visible_scratch: Vec<(EntityKey, ViewMask)>,
     candidates_scratch: Vec<PriorityCandidate>,
     filtered_candidates_scratch: Vec<PriorityCandidate>,
-    to_send_cmds_scratch: Vec<ScopeLifecycleCmd>,
+    to_send_cmds_scratch: Vec<(ScopeLifecycleCmd, Option<SessionEntitySlot>)>,
     unsent_despawns_scratch: Vec<EntityKey>,
     scope_acks_scratch: Vec<(bool, EntityKey, u64)>,
+    input_bundle_scratch: Vec<(CompletedTick, usize, usize)>,
     replicated_words_scratch: Vec<u32>,
     datagram_buf: Vec<u8>,
 }
@@ -111,6 +217,9 @@ impl ServerRoom {
         Self {
             config,
             mux: TransportMux::new(),
+            dependencies: ScopeDependencies::new(&schemas),
+            entity_groups: BTreeMap::new(),
+            component_groups: BTreeMap::new(),
             schemas,
             shadow: ShadowTable::new(),
             globally_despawned: BTreeMap::new(),
@@ -128,6 +237,7 @@ impl ServerRoom {
             to_send_cmds_scratch: Vec::new(),
             unsent_despawns_scratch: Vec::new(),
             scope_acks_scratch: Vec::new(),
+            input_bundle_scratch: Vec::new(),
             replicated_words_scratch: Vec::with_capacity(max_words),
             datagram_buf: buf,
         }
@@ -167,6 +277,7 @@ impl ServerRoom {
     }
 
     /// Mutable access to the authoritative shared [`ShadowTable`].
+    /// Register new reference targets with a room upsert so the live ID index is updated.
     #[inline]
     pub fn shadow_mut(&mut self) -> &mut ShadowTable {
         &mut self.shadow
@@ -237,6 +348,35 @@ impl ServerRoom {
             .map(|p| p.limits)
     }
 
+    /// Sets the authoritative simulation tick used by per-peer [`PeerInputBuffer`] instances when
+    /// measuring client input arrival lead and bounding future lookahead (also updated
+    /// automatically by [`Self::broadcast_tick`]).
+    #[inline]
+    pub fn set_simulation_tick(&mut self, tick: CompletedTick) {
+        self.last_broadcast_tick = tick;
+    }
+
+    /// Consumes the buffered client input for `(session, sim_tick)` from that peer's
+    /// [`PeerInputBuffer`], advancing the peer's consumed simulation frontier.
+    pub fn take_peer_input(
+        &mut self,
+        session: SessionId,
+        sim_tick: CompletedTick,
+    ) -> Option<Vec<u8>> {
+        let peer = self.peers.get_mut(&session).filter(|p| !p.disconnecting)?;
+        peer.input_buffer.take_for_tick(sim_tick)
+    }
+
+    /// Read-only view of `session`'s Mode B [`PeerInputBuffer`] (jitter stats, contiguous frontier,
+    /// and arrival-lead clock error).
+    #[must_use]
+    pub fn peer_input_buffer(&self, session: SessionId) -> Option<&PeerInputBuffer> {
+        self.peers
+            .get(&session)
+            .filter(|p| !p.disconnecting)
+            .map(|p| &p.input_buffer)
+    }
+
     /// Immediately marks `session` disconnecting (blocking further inbound inputs/RPCs and
     /// outbound broadcasts fail-closed) and initiates transport teardown with `reason`.
     pub fn disconnect_peer(&mut self, session: SessionId, reason: DisconnectReason) -> bool {
@@ -290,6 +430,64 @@ impl ServerRoom {
         self.mux.try_send(session, msg).map_err(|r| r.error)
     }
 
+    /// Includes the parent in the child's visible scope. Passing None removes the link.
+    pub fn set_entity_parent(&mut self, child: EntityKey, parent: Option<EntityKey>) {
+        if let Some(parent) = parent {
+            self.dependencies.entity_parents.insert(child, parent);
+        } else {
+            self.dependencies.entity_parents.remove(&child);
+        }
+    }
+
+    /// Returns the child's explicit parent, if any.
+    #[must_use]
+    pub fn entity_parent(&self, child: EntityKey) -> Option<EntityKey> {
+        self.dependencies.entity_parents.get(&child).copied()
+    }
+
+    /// Follows live entity references during scope expansion (enabled by default).
+    /// Explicit parent links remain active independently. Both share an eight-hop limit.
+    pub fn set_auto_entity_ref_closure(&mut self, enabled: bool) {
+        self.dependencies.auto_entity_ref_closure = enabled;
+    }
+
+    /// Overrides the entity's atomic group for one component. Zero clears the override.
+    pub fn set_replication_group(
+        &mut self,
+        entity: EntityKey,
+        component: ComponentId,
+        group_id: u32,
+    ) {
+        if group_id == 0 {
+            self.component_groups.remove(&(entity, component));
+        } else {
+            self.component_groups.insert((entity, component), group_id);
+        }
+    }
+
+    /// Sets the default group for current and future components. Zero clears the default.
+    pub fn set_entity_replication_group(&mut self, entity: EntityKey, group_id: u32) {
+        if group_id == 0 {
+            self.entity_groups.remove(&entity);
+        } else {
+            self.entity_groups.insert(entity, group_id);
+        }
+    }
+
+    fn mark_live(&mut self, entity: EntityKey) {
+        self.globally_despawned.remove(&entity);
+        let should_update = self
+            .dependencies
+            .live_entity_by_net_id
+            .get(&entity.network_id)
+            .is_none_or(|cur| entity.spawn_incarnation >= cur.spawn_incarnation);
+        if should_update {
+            self.dependencies
+                .live_entity_by_net_id
+                .insert(entity.network_id, entity);
+        }
+    }
+
     /// Encodes a typed `#[derive(Replicate)]` / [`ReplicateShadow`] component bound via
     /// [`TypedComponent<T>`] directly into a reused scratch buffer (zero heap allocations once
     /// warmed) and upserts it into the shared [`ShadowTable`].
@@ -313,7 +511,7 @@ impl ServerRoom {
             &self.replicated_words_scratch,
             is_sleeping,
         )?;
-        self.globally_despawned.remove(&entity);
+        self.mark_live(entity);
         Ok(rev)
     }
 
@@ -336,7 +534,7 @@ impl ServerRoom {
             raw_words,
             is_sleeping,
         )?;
-        self.globally_despawned.remove(&entity);
+        self.mark_live(entity);
         Ok(rev)
     }
 
@@ -345,6 +543,15 @@ impl ServerRoom {
     /// it in scope to `PendingDespawn` (or immediately cancels unsent `PendingSpawn` entries).
     pub fn despawn_entity(&mut self, entity: EntityKey) {
         self.shadow.remove_entity(entity);
+        let live = &mut self.dependencies.live_entity_by_net_id;
+        if live.get(&entity.network_id) == Some(&entity) {
+            live.remove(&entity.network_id);
+        }
+        self.dependencies
+            .entity_parents
+            .retain(|&child, parent| child != entity && *parent != entity);
+        self.entity_groups.remove(&entity);
+        self.component_groups.retain(|&(key, _), _| key != entity);
         let seq = self.next_despawn_seq;
         self.next_despawn_seq = seq.saturating_add(1);
         self.globally_despawned.insert(entity, seq);
@@ -511,6 +718,8 @@ impl ServerRoom {
                                 priority: PriorityAccumulator::new(),
                                 sent_lifecycle: BTreeMap::new(),
                                 lifecycle_cursor: None,
+                                input_buffer: PeerInputBuffer::new(self.config.input_buffer),
+                                input_ack_dirty: false,
                             },
                         );
                         self.peer_to_session.insert(peer, session);
@@ -545,6 +754,17 @@ impl ServerRoom {
             }
         }
         self.transport_events_scratch = events;
+        for (&session, peer_state) in &mut self.peers {
+            if !peer_state.disconnecting
+                && peer_state.stage == PeerStage::InGame
+                && peer_state.input_ack_dirty
+            {
+                let (contig, bitmap, err_milli) = peer_state.input_buffer.build_ack_summary();
+                let ack = encode_server_input_ack(contig, bitmap, err_milli);
+                let _ = self.mux.try_send(session, ack);
+                peer_state.input_ack_dirty = false;
+            }
+        }
         if self
             .peers
             .values()
@@ -613,6 +833,17 @@ impl ServerRoom {
                 self.visible_scratch
                     .retain(|(e, _)| !self.globally_despawned.contains_key(e));
             }
+
+            self.dependencies.expand(
+                &mut self.visible_scratch,
+                &self.globally_despawned,
+                &self.schemas,
+                &self.shadow,
+            )?;
+
+            // Keep event-driven hosts (which read `ClientInputReceived` without calling
+            // `take_peer_input`) from hitting `max_buffered_ticks` after 32 frames.
+            peer_state.input_buffer.prune_before(tick);
 
             // 2. Reconcile `ScopedEntities`, immediately cancelling any `PendingDespawn` whose
             //    `Spawn` was never transmitted to the peer.
@@ -695,7 +926,11 @@ impl ServerRoom {
                     break;
                 }
                 batch_bytes += rec_bytes;
-                self.to_send_cmds_scratch.push(cmd);
+                let slot = match cmd {
+                    ScopeLifecycleCmd::Spawn { entity, .. } => peer_state.scoped.slot_for(entity),
+                    ScopeLifecycleCmd::Despawn { .. } => None,
+                };
+                self.to_send_cmds_scratch.push((cmd, slot));
             }
 
             if !self.to_send_cmds_scratch.is_empty()
@@ -705,8 +940,8 @@ impl ServerRoom {
                 match self.mux.try_send(session, msg) {
                     Ok(()) => {
                         let mut last_entity = None;
-                        for cmd in &self.to_send_cmds_scratch {
-                            match *cmd {
+                        for &(cmd, _) in &self.to_send_cmds_scratch {
+                            match cmd {
                                 ScopeLifecycleCmd::Spawn {
                                     entity, spawn_gen, ..
                                 } => {
@@ -787,15 +1022,23 @@ impl ServerRoom {
             if self.datagram_buf.len() < peer_mtu {
                 self.datagram_buf.resize(peer_mtu, 0);
             }
-            let summary = self.packer.prepare_for_peer(
+            let summary = self.packer.prepare_compact_grouped_for_peer(
                 &self.shadow,
                 &self.schemas,
                 &peer_state.replication,
                 &mut peer_state.priority,
+                &peer_state.scoped,
                 &self.filtered_candidates_scratch,
                 tick,
                 peer_mtu,
                 &mut self.datagram_buf,
+                |entity, component| {
+                    self.component_groups
+                        .get(&(entity, component))
+                        .or_else(|| self.entity_groups.get(&entity))
+                        .copied()
+                        .unwrap_or(0)
+                },
             )?;
 
             if summary.oversized_count > 0 {
@@ -940,20 +1183,53 @@ impl ServerRoom {
                 }
             }
             (Lane::UnreliableFast, WIRE_TAG_CLIENT_INPUT) => {
-                let Some(p) = self.peers.get(&session) else {
+                let sim_tick = self.last_broadcast_tick;
+                let Some(p) = self.peers.get_mut(&session) else {
                     return;
                 };
                 if p.stage != PeerStage::InGame {
                     return;
                 }
                 if let Ok((tick, data)) = decode_client_input(payload) {
-                    out_events.push(ServerRoomEvent::ClientInputReceived {
-                        session,
-                        peer: p.peer,
-                        tick,
-                        payload: data.to_vec(),
-                    });
+                    let outcome = p.input_buffer.ingest(tick, data, sim_tick, true);
+                    p.input_ack_dirty = true;
+                    if outcome == InputIngestOutcome::Accepted {
+                        out_events.push(ServerRoomEvent::ClientInputReceived {
+                            session,
+                            peer: p.peer,
+                            tick,
+                            payload: data.to_vec(),
+                        });
+                    }
                 }
+            }
+            (Lane::UnreliableFast, WIRE_TAG_CLIENT_INPUT_BUNDLE) => {
+                let sim_tick = self.last_broadcast_tick;
+                let mut spans = core::mem::take(&mut self.input_bundle_scratch);
+                if decode_client_input_bundle_into(payload, &mut spans).is_ok()
+                    && let Some(p) = self.peers.get_mut(&session)
+                    && p.stage == PeerStage::InGame
+                {
+                    // Bundle entries arrive newest-first; ingest oldest-to-newest so emitted
+                    // `ClientInputReceived` events preserve chronological tick order while
+                    // observing arrival lead strictly on the newest frame (`idx == 0`).
+                    for (idx, &(tick, start, end)) in spans.iter().enumerate().rev() {
+                        let Some(data) = payload.get(start..end) else {
+                            continue;
+                        };
+                        let outcome = p.input_buffer.ingest(tick, data, sim_tick, idx == 0);
+                        if outcome == InputIngestOutcome::Accepted {
+                            out_events.push(ServerRoomEvent::ClientInputReceived {
+                                session,
+                                peer: p.peer,
+                                tick,
+                                payload: data.to_vec(),
+                            });
+                        }
+                    }
+                    p.input_ack_dirty = true;
+                }
+                self.input_bundle_scratch = spans;
             }
             (Lane::UnreliableFast, WIRE_TAG_CLOCK_PING) => {
                 if payload.len() != 9 || !self.peers.contains_key(&session) {

@@ -1,0 +1,32 @@
+[package]
+name = "reelback-udp"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+documentation.workspace = true
+readme = "README.md"
+description = "Pure-Rust #![no_std] authenticated UDP TransportDriver for Reelback with stateless BLAKE3 anti-amplification cookies, ChaCha20-Poly1305 AEAD, 64-bit anti-replay, and 3-lane KCP-style selective ARQ."
+
+[features]
+default = ["std"]
+std = [
+    "reelback-wire/std",
+    "reelback-core/std",
+    "dep:getrandom",
+]
+
+[dependencies]
+reelback-wire = { workspace = true }
+reelback-core = { workspace = true }
+blake3 = { workspace = true }
+chacha20poly1305 = { workspace = true }
+subtle = { workspace = true }
+zeroize = { workspace = true }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+getrandom = { workspace = true, optional = true }
+
+[lints]
+workspace = true

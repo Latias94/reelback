@@ -602,3 +602,109 @@ fn early_replay_is_batched_without_losing_frames() {
     srv.close_all();
     assert_eq!(server.active_link_count(), 0);
 }
+
+#[test]
+fn steamworks_bridge_preserves_callbacks_flags_status_and_linger() {
+    use reelback_steam::{
+        GnsConnHandle, GnsInboundFrame, GnsLaneSpec, GnsSendError, GnsSendFlags, GnsSocketBackend,
+        SteamEResult, SteamNetRealTimeStatus, SteamworksGnsBackend, SteamworksSocketsApi,
+    };
+    #[derive(Default)]
+    struct Api {
+        flushed: bool,
+        closed: bool,
+        configured: bool,
+    }
+    impl SteamworksSocketsApi for Api {
+        fn send_message_to_connection(
+            &mut self,
+            h: u32,
+            payload: &[u8],
+            flags: u32,
+            lane: u16,
+        ) -> SteamEResult {
+            assert_eq!((h, flags, lane), (7, 8, 1));
+            assert_eq!(payload, b"hello");
+            SteamEResult::LimitExceeded
+        }
+        fn receive_messages_on_connection(&mut self, h: u32, max: usize) -> Vec<(u16, Vec<u8>)> {
+            assert_eq!((h, max), (7, 1));
+            vec![(1, b"reply".to_vec())]
+        }
+        fn configure_connection_lanes(&mut self, h: u32, lanes: &[GnsLaneSpec]) -> SteamEResult {
+            assert_eq!(h, 7);
+            assert_eq!(lanes[0].weight, 10);
+            self.configured = true;
+            SteamEResult::Ok
+        }
+        fn get_connection_real_time_status(&self, _: u32) -> Option<SteamNetRealTimeStatus> {
+            Some(SteamNetRealTimeStatus {
+                ping_ms: 25,
+                connection_quality_local: 0.875,
+                pending_reliable: 10,
+                sent_unacked_reliable: 2,
+                pending_unreliable: -1,
+                max_unreliable_payload: Some(1200),
+            })
+        }
+        fn flush_messages_on_connection(&mut self, h: u32) {
+            assert_eq!(h, 7);
+            self.flushed = true;
+        }
+        fn close_connection(&mut self, h: u32, code: i32, linger: bool) {
+            assert_eq!((h, code, linger), (7, 495, true));
+            assert!(!self.closed);
+            self.closed = true;
+        }
+    }
+    let mut backend = SteamworksGnsBackend::new(Api::default());
+    let h = GnsConnHandle(7);
+    backend.connected(h, false);
+    let mut events = vec![];
+    backend.poll_events(&mut events, 0);
+    assert!(events.is_empty());
+    backend.poll_events(&mut events, 1);
+    assert!(matches!(
+        events.as_slice(),
+        [GnsInboundFrame::Connected { inbound: false, .. }]
+    ));
+    backend.configure_lanes(
+        h,
+        &[GnsLaneSpec {
+            lane_idx: 0,
+            priority: 0,
+            weight: 10,
+        }],
+    );
+    assert!(backend.api_mut().configured);
+    assert_eq!(
+        backend.send_message(h, 1, GnsSendFlags::RELIABLE, b"hello"),
+        Err(GnsSendError::BufferFull)
+    );
+    assert_eq!(
+        SteamEResult::InvalidParam.into_send_result(),
+        Err(GnsSendError::TooLarge)
+    );
+    assert_eq!(
+        SteamEResult::NoConnection.into_send_result(),
+        Err(GnsSendError::NotConnected)
+    );
+    backend.poll_events(&mut events, 1);
+    assert!(
+        matches!(events.last(),Some(GnsInboundFrame::Message{gns_lane:1,payload,..}) if payload==b"reply")
+    );
+    assert_eq!(
+        backend.quick_status(h),
+        Some(GnsQuickStatus {
+            ping_ms: Some(25),
+            packet_loss_ppm: Some(125000),
+            pending_reliable_bytes: 12,
+            pending_unreliable_bytes: 0,
+            max_unreliable_payload: Some(1200)
+        })
+    );
+    backend.flush_connection(h);
+    assert!(backend.api_mut().flushed);
+    backend.close_connection(h, 495, true);
+    assert!(backend.api_mut().closed);
+}

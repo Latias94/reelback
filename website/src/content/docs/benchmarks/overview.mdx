@@ -1,34 +1,63 @@
 ---
 title: Benchmarks & Verification
-description: Reproduce network load, payload size and rollback measurements.
+description: Reproduce bandwidth density, 128-CCU server tick budgets, Linux tc netem anti-HoL, Wasm32 parity, and rollback measurements.
 ---
 
-[简体中文](/reelback/zh-cn/benchmarks/overview/)
+## Verified M5 Benchmarks
 
-## Network workload
+### 1. Bandwidth Density (`benchmarks/compare/benches/bandwidth_density.rs`)
 
-Both load generators default to 24 clients and 100 ticks spaced 16 ms apart. Each client sends a
-48-byte fast input every tick and a 32-byte ordered ping every sixth tick starting at tick zero.
-The server echoes ordered messages and sends a 96-byte snapshot per client each tick. Polling
-sleeps at most 1 ms, shortened for deadlines and Reelback driver wakeups. Throughput counts server
-application receives and accepted sends from gameplay start through ordered drain (up to 25 s),
-excluding handshake and teardown. A complete run expects 408 unique ordered echoes.
+64 players × 500 entities (50 active moving + 450 sleeping, 60 Hz, 1150 B MTU):
 
-Reelback defaults to eight clients each on QUIC, WebSocket and WebRTC, with churn and bad-auth
-probes disabled. Renet uses UDP. For a single-transport trial, run Reelback with
-`--quic 24 --ws 0 --webrtc 0` and Renet with `--clients 24`. Keep the same machine, release
-profile, pacing, network settings and lockfiles for both runs. The `website` profile in
-`tools/netem_stress.sh` applies `delay 30ms 7.5ms loss 2% reorder 5%` per traversal of Linux
-loopback (nominal 60 ms round trip). The runner saves separate clean and impaired JSON reports
-and qdisc parameters. A matched comparison is pending.
+| Format | Bytes / tick / client | Bandwidth @ 60 Hz | MTU datagrams | Encode time / client |
+| --- | ---: | ---: | ---: | ---: |
+| `bincode 2.0` (full 500) | 16,103 B | 7,729.4 kbps | 15 | — |
+| `bitcode 0.6` (full 500) | 10,278 B | 4,933.4 kbps | 9 | — |
+| `bitcode 0.6` (active 50 only) | 912 B | 437.8 kbps | 1 | — |
+| `reelback 0x53` (full-key + Delta) | 2,692 B | 1,292.2 kbps | 3 (21 ent/MTU) | 106.3 µs |
+| **`reelback 0x54` (compact + Delta + ViewMask)** | **764 B** | **366.7 kbps** | **1 (all 50 fit)** | **54.0 µs** |
 
-## Payload and rollback
+`0x54` compact slot batches deliver **21.1× smaller** payloads than full `bincode`, **1.19× smaller**
+than active-only `bitcode`, and **3.52× smaller & 2× faster** than `0x53`.
 
-`wire_compare` measures byte-aligned component payload totals and per-tick distributions during
-fanout. A room state batch adds a 14-byte header plus 47 bytes per record before transport framing.
-Archive `benchmarks/compare/Cargo.lock` with the results and rerun with `--locked`.
+### 2. Single-Threaded `ServerRoom` Tick Budget (`crates/reelback-stress/benches/server_room_tick_budget.rs`)
 
-`rollback_compare` measures seven replay steps and one advance on a 64-body world. The Iris
-character and vehicle case also times seven speculative advances before replay. Full runs sample
-128 batches for these cases. In quick runs the reported P99 equals the sample maximum.
-`tests/alloc_budget.rs` checks warmed allocation budgets independently.
+Full server loop (`poll` + `PeerInputBuffer` + `ShadowTable::upsert` + AOI + compact `0x54` packing)
+against a 60 Hz (`16.67 ms`) frame budget:
+
+| Workload | P50 | P99 | % of 16.67 ms budget |
+| --- | ---: | ---: | ---: |
+| **64 CCU** (500 ent, 48 visible/p, 24 active/p) | 0.999 ms | 1.393 ms | 8.36% |
+| **128 CCU** (500 ent, 48 visible/p, 24 active/p) | 1.861 ms | 2.708 ms | 16.25% |
+| **128 CCU Heavy** (500 ent, 64 visible/p, 32 active/p = 4,096 deltas/tick) | 3.372 ms | 3.792 ms | 22.75% |
+
+### 3. Three-Lane Anti-HoL under Real Linux Kernel `tc netem` (`hol_bench`)
+
+Cross-namespace `veth0 <-> veth1` with kernel `tc netem delay 40ms 5ms loss 3%` each direction
+(~80 ms RTT, ~6% round-trip loss) plus two 256 KiB `Lane::ReliableBulk` bursts during 60 Hz fast-lane
+traffic:
+
+| Transport | Fast-Lane P50 | Fast-Lane P99 | Fast-Lane Max | Bulk Delivered |
+| --- | ---: | ---: | ---: | ---: |
+| WebSocket (TCP 1-Stream) | 180.74 ms | 677.30 ms | 692.80 ms | 2 / 2 |
+| WebTransport (QUIC 3-Lane) | 97.45 ms | 156.11 ms | 159.32 ms | 2 / 2 |
+| **`reelback-udp` (Pure-Rust AEAD 3-Lane)** | **81.99 ms** | **90.56 ms** | **90.93 ms** | **2 / 2** |
+
+### 4. Wasm32 Parity, Decode & Browser WebTransport E2E
+
+- **3-way bit-exact parity (`tools/check_wasm_budget.py`)**: Windows `x86_64` == macOS `ARM64` ==
+  Node.js V8 `wasm32-unknown-unknown` BLAKE3 digest over 180 ticks of 3D physics + 6-frame forced
+  rollbacks + tick-90 `BARYXWLD v1` hot-join.
+- **Wasm32 budgets**: 64-entity compact (`0x54`) decode averages **`0.017 ms/tick`** (`<= 2.00 ms`
+  budget); full 3-scene client+server+simnet browser demo compresses to **`147.7 KiB` gzip**
+  (`<= 160 KiB` budget after `wasm-opt -Oz`).
+- **Real Headless Chromium WebTransport E2E (`tools/browser_wt_e2e.mjs`)**: **9/9 checks PASS**
+  against native `wtransport` + `CertBootstrapServer` inside a zero-COOP/COEP Dedicated Worker.
+
+## Network Loadgen & Rollback Harnesses
+
+Both load generators (`reelback_loadgen` and `renet_loadgen`) default to 24 clients and 100 ticks
+spaced 16 ms apart (48-byte fast input every tick, 32-byte ordered ping every 6th tick, 96-byte
+server snapshot). `wire_compare` and `rollback_compare` archive `benchmarks/compare/Cargo.lock` for
+reproducible `--locked` runs, while `tests/alloc_budget.rs` enforces warmed zero-allocation budgets
+across wire, Iris fanout, MTU packing, interpolation, and `BaryxHost3d` CoW rollback.

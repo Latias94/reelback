@@ -1,0 +1,26 @@
+[workspace]
+
+[package]
+name = "reelback-wasm32-golden"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Isolated #![no_std] wasm32-unknown-unknown golden determinism parity and 60 Hz compact-decode runner."
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+blake3 = { version = "1.8.9", default-features = false, features = ["pure"] }
+reelback = { path = "../..", default-features = false, features = ["baryx-3d", "baryx-character", "baryx-vehicle", "baryx-f64"] }
+reelback-baryx = { path = "../../crates/reelback-baryx", default-features = false, features = ["3d", "character", "vehicle", "f64-world"] }
+baryx-3d = { version = "0.3.0", default-features = false, features = ["f64-world"] }
+baryx-character = { version = "0.3.0", default-features = false, features = ["3d"] }
+baryx-vehicle = { version = "0.3.0", default-features = false }
+
+[profile.release]
+opt-level = "z"
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+strip = true

@@ -1,6 +1,6 @@
 ---
 title: Semantic Three-Lane Transports
-description: Zero double-ARQ across InMemory, QUIC WebTransport, WebRTC DataChannels, WebSocket fallback, and Steam SDR.
+description: Zero double-ARQ across InMemory, pure-Rust AEAD UDP, QUIC WebTransport, WebRTC DataChannels, WebSocket fallback, and Steam SDR.
 ---
 
 Every transport in Reelback implements the `!Send`-friendly Sans-IO `TransportDriver` trait over
@@ -22,6 +22,15 @@ exactly **three semantic lanes** (ADR-0003):
 - **Automatic `ReliableFallback` (`wss://`) safety**: `TransportCapabilities::effective_input_redundancy`
   automatically clamps input redundancy to `1` on TCP fallback transports while shedding only
   `is_replaceable_snapshot` payloads under send-queue backpressure.
+- **Pure-Rust AEAD UDP (`reelback-udp`)**: For native deployments that want zero `tokio` and zero
+  TLS handshake bloat, `reelback-udp` implements a `#![no_std]` Sans-IO 3-lane protocol with
+  stateless BLAKE3 anti-amplification cookies (`< 0.58x`), RFC 8439 ChaCha20-Poly1305 AEAD, a
+  64-bit replay window, raw datagrams on `Lane::UnreliableFast`, and KCP-style selective ARQ
+  (`1.5x` RTO backoff, fast retransmit after 2 skips) + `LazyFragmentPool` on Lanes 1/2.
+- **14-day self-signed dev cert bootstrap (`CertBootstrapServer`)**: Native WebTransport servers
+  can expose a lightweight CORS-enabled HTTP `/cert-hash` endpoint (`reelback-webtransport-native`)
+  so local/LAN browser clients fetch the SHA-256 fingerprint for W3C `serverCertificateHashes`
+  without manual certificate wiring.
 
 ## Listen-Server Zero-Network Transport
 

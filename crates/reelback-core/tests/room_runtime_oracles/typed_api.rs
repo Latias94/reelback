@@ -492,7 +492,7 @@ fn td09_client_scope_ack_overflow_fails_closed() {
     let mut disconnected_fault = false;
     for batch in 0..18u64 {
         if batch < 17 {
-            let mut payload = Vec::with_capacity(3 + 256 * 22);
+            let mut payload = Vec::with_capacity(3 + 256 * 25);
             payload.push(WIRE_TAG_SCOPE_LIFECYCLE);
             payload.extend_from_slice(&256u16.to_le_bytes());
             for j in 0..256u64 {
@@ -502,6 +502,7 @@ fn td09_client_scope_ack_overflow_fails_closed() {
                 payload.extend_from_slice(&0u32.to_le_bytes());
                 payload.extend_from_slice(&1u64.to_le_bytes());
                 payload.push(ViewMask::PUBLIC.0);
+                payload.extend_from_slice(&[0, 0, 0]);
             }
             srv_tight
                 .mux_mut()

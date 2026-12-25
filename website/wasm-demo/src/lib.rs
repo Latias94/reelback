@@ -175,6 +175,7 @@ impl ModeBScene {
                     max_smoothing_distance_m: 3.5,
                     ring_capacity: 24,
                 },
+                ..ClientRoomConfig::default()
             },
         );
 
