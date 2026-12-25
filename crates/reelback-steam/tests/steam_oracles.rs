@@ -708,3 +708,93 @@ fn steamworks_bridge_preserves_callbacks_flags_status_and_linger() {
     backend.close_connection(h, 495, true);
     assert!(backend.api_mut().closed);
 }
+
+#[test]
+fn server_suppresses_teardown_when_both_lifecycle_events_are_still_queued() {
+    let net = MockGnsNetwork::new();
+    let server = net.create_backend();
+    let client = net.create_backend();
+    let mut driver = GnsTransportDriver::new_server(
+        server.clone(),
+        GnsConfig::default(),
+        SteamTicketAuth {
+            expected: vec![42],
+            next_peer: 1,
+        },
+    )
+    .unwrap();
+    let mut remote =
+        GnsTransportDriver::new_client(client.clone(), GnsConfig::default(), vec![42]).unwrap();
+    net.connect(&server, &client, GnsQuickStatus::default());
+    remote.poll(Timestamp::ZERO, &mut Vec::new(), PollBudget::default());
+    let mut events = Vec::new();
+    let budget = PollBudget {
+        max_events: 0,
+        ..Default::default()
+    };
+    assert!(
+        driver
+            .poll(Timestamp::ZERO, &mut events, budget)
+            .has_pending_work
+    );
+    let session = reelback_core::SessionId::new(1, 1);
+    assert!(driver.capabilities(session).is_some());
+    driver.disconnect(session, DisconnectReason::LocalClose(2));
+    driver.poll(Timestamp::ZERO, &mut events, PollBudget::default());
+    assert!(events.is_empty());
+    assert_eq!(driver.session_count(), 0);
+}
+
+#[test]
+fn mux_retires_connecting_route_before_connected_is_delivered() {
+    let net = MockGnsNetwork::new();
+    let server = net.create_backend();
+    let client = net.create_backend();
+    let driver = GnsTransportDriver::new_server(
+        server.clone(),
+        GnsConfig::default(),
+        SteamTicketAuth {
+            expected: vec![42],
+            next_peer: 1,
+        },
+    )
+    .unwrap();
+    let mut remote =
+        GnsTransportDriver::new_client(client.clone(), GnsConfig::default(), vec![42]).unwrap();
+    let mut mux = TransportMux::new();
+    let index = mux.add_driver(Box::new(driver));
+    net.connect(&server, &client, GnsQuickStatus::default());
+    let now = Timestamp::from_micros(1);
+    remote.poll(now, &mut Vec::new(), PollBudget::default());
+    let budget = PollBudget {
+        max_events: 1,
+        ..PollBudget::default()
+    };
+    let mut events = Vec::new();
+    assert!(mux.poll(now, &mut events, budget).has_pending_work);
+    let [TransportEvent::Connecting { session, .. }] = events.as_slice() else {
+        panic!("expected Connecting, got {events:?}")
+    };
+    let route = *session;
+    assert!(mux.capabilities(route).is_some());
+    mux.disconnect(route, DisconnectReason::LocalClose(17));
+    events.clear();
+    for _ in 0..3 {
+        mux.poll(now, &mut events, budget);
+    }
+    assert!(
+        matches!(events.as_slice(), [TransportEvent::Disconnected {session, reason: DisconnectReason::LocalClose(17)}] if *session == route)
+    );
+    assert!(mux.capabilities(route).is_none());
+    assert_eq!(
+        mux.try_send(route, OutboundMessage::reliable_ordered(vec![1]))
+            .unwrap_err()
+            .error,
+        SendError::NotConnected
+    );
+    // A leaked reverse mapping would return the original route for the first GNS handle.
+    assert_ne!(
+        mux.register_outbound_session(index, reelback_core::SessionId::new(1, 1)),
+        route
+    );
+}

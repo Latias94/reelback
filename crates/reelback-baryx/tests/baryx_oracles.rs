@@ -251,6 +251,54 @@ mod tests_3d {
     }
 
     #[test]
+    fn exhausted_origin_rejects_before_world_mutation() {
+        let mut large = reelback_baryx::OriginRegistry::from_parts([f64::MAX; 3], 7).unwrap();
+        let unchanged = large;
+        assert_eq!(
+            large.record_shift([f64::MAX; 3]),
+            Err(BaryxError::InvalidKinematics)
+        );
+        assert_eq!(large, unchanged);
+        let mut registry =
+            reelback_baryx::OriginRegistry::from_parts([1.0; 3], u32::MAX - 1).unwrap();
+        assert!(registry.prepare_shift([f64::INFINITY; 3]).is_err());
+        let prepared = registry.prepare_shift([1.0; 3]).unwrap();
+        assert_eq!(registry.epoch(), u32::MAX - 1);
+        assert_eq!(registry.record_shift([1.0; 3]), Ok(u32::MAX));
+        assert_eq!(registry, prepared);
+        assert_eq!(
+            registry.record_shift([1.0; 3]),
+            Err(BaryxError::OriginEpochExhausted)
+        );
+        assert_eq!(registry.origin_f64(), [2.0; 3]);
+        assert_eq!(registry.epoch(), u32::MAX);
+        let mut host = BaryxHost3d::new(World3d::new(), NoopDriver3d, 1.0 / 60.0);
+        host.create_replicated_body(
+            EntityKey::new(NetworkEntityId::new(1).unwrap(), 0),
+            BodyDesc3d::dynamic_at(Vec3::new(1.0, 2.0, 3.0)),
+        )
+        .unwrap();
+        let mut bytes = vec![1, 2, 3];
+        host.encode_checkpoint(&mut bytes).unwrap();
+        bytes[32..36].copy_from_slice(&u32::MAX.to_le_bytes());
+        host.decode_checkpoint(&bytes).unwrap();
+        host.encode_checkpoint(&mut bytes).unwrap();
+        let before = bytes.clone();
+        assert_eq!(
+            host.shift_origin(Vec3::new(3.0, 0.0, 0.0)),
+            Err(BaryxError::OriginEpochExhausted)
+        );
+        host.encode_checkpoint(&mut bytes).unwrap();
+        assert_eq!(bytes, before);
+        host.set_max_checkpoint_envelope_bytes(1);
+        assert_eq!(
+            host.encode_checkpoint(&mut bytes),
+            Err(BaryxError::CheckpointTooLarge)
+        );
+        assert_eq!(bytes, before);
+    }
+
+    #[test]
     fn aoi_quarantine_rollback_origin_shift_and_empty_host_checkpoint_restore() {
         let mut host = BaryxHost3d::new(World3d::new(), NoopDriver3d, 1.0 / 60.0);
         let blocker_key = EntityKey::new(NetworkEntityId::new(77).unwrap(), 0);
@@ -1104,6 +1152,13 @@ mod tests_2d {
         host.quarantine_entity(k1, CompletedTick(9)).unwrap();
         let mut ckpt = Vec::new();
         let f_ckpt = host.encode_checkpoint(&mut ckpt).unwrap();
+        let mut unchanged = vec![42];
+        host.set_max_checkpoint_envelope_bytes(1);
+        assert_eq!(
+            host.encode_checkpoint(&mut unchanged),
+            Err(BaryxError::CheckpointTooLarge)
+        );
+        assert_eq!(unchanged, [42]);
         assert_eq!(f_ckpt, BeforeFrame(10));
 
         let mut empty = BaryxHost2d::new(World2d::new(), SimpleDriver2d, 1.0 / 60.0);

@@ -1,5 +1,6 @@
 //! Compact binary wire framing for Mode C `SharedRelayAuthority` messages (ADR-0004).
 //!
+//! Bootstrap snapshots, completion markers and despawns use reliable ordered delivery.
 //! Lane discipline:
 //! - `Lane::UnreliableFast`: [`RelayWireMessage::StateUpdate`], [`RelayWireMessage::CollaboratorPull`]
 //! - `Lane::ReliableOrdered`: [`RelayWireMessage::TopologySync`], [`RelayWireMessage::TopologyAck`],
@@ -24,7 +25,14 @@ const TAG_AUTHORIZE_TELEPORT: u8 = 0x05;
 const TAG_TELEPORT_AUTHORIZED: u8 = 0x06;
 const TAG_TOPOLOGY_SYNC: u8 = 0x07;
 const TAG_TOPOLOGY_ACK: u8 = 0x08;
-const TAG_STATE_UPDATE: u8 = 0x10;
+const TAG_DESPAWN: u8 = 0x09;
+const TAG_DESPAWNED: u8 = 0x0a;
+const TAG_INITIAL_READY: u8 = 0x0b;
+const TAG_TOPOLOGY_READY: u8 = 0x0c;
+const TAG_STATE_SNAPSHOT: u8 = 0x0d;
+// Leave 0x10 (pre-sequence datagrams) unassigned. Variable-length payloads can
+// otherwise make an old packet appear to be a valid new frame.
+const TAG_STATE_UPDATE: u8 = 0x12;
 const TAG_COLLABORATOR_PULL: u8 = 0x11;
 
 /// Wire framing error for Mode C relay messages.
@@ -43,6 +51,21 @@ impl fmt::Display for RelayCodecError {
             Self::PayloadInvalid => f.write_str("invalid Mode C relay payload or non-finite float"),
         }
     }
+}
+
+/// Latest validated sample, retaining its original grant across handoffs.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RelayStateSample {
+    /// Sequence within the grant's epoch.
+    pub state_seq: u32,
+    /// Grant used for validation.
+    pub binding: AuthorityBinding,
+    /// Teleport counter consumed by this update.
+    pub teleport_epoch: u32,
+    /// Verified world position in meters.
+    pub position_m: [f32; 3],
+    /// Opaque application state.
+    pub payload: Vec<u8>,
 }
 
 /// Wire messages exchanged between Mode C peers and [`crate::RoomRelayServer`].
@@ -90,6 +113,38 @@ pub enum RelayWireMessage {
         topology_epoch: u32,
         /// Elected `session_owner`.
         session_owner: PeerId,
+        /// Assigned identity of the recipient.
+        local_peer_id: PeerId,
+    },
+    /// Lease or session owner requests permanent removal.
+    EntityDespawn {
+        /// Exact incarnation.
+        entity: EntityKey,
+        /// Expected grant generation.
+        authority_epoch: u32,
+    },
+    /// Confirmation broadcast to every observer, including the caller.
+    EntityDespawned {
+        /// Retired incarnation.
+        entity: EntityKey,
+        /// Last grant generation.
+        authority_epoch: u32,
+    },
+    /// Reliable bootstrap copy of a verified state sample.
+    StateSnapshot(RelayStateSample),
+    /// End of the ordered lease and state stream.
+    InitialStateReady {
+        /// Header generation.
+        topology_epoch: u32,
+        /// Number of live entities, including those without a sample.
+        entity_count: u32,
+        /// Whether the relay is waiting for topology acknowledgments.
+        migrating: bool,
+    },
+    /// All outstanding acknowledgments have arrived or timed out.
+    TopologyReady {
+        /// Completed barrier generation.
+        topology_epoch: u32,
     },
     /// Peer acknowledgment lifting the `TopologyBarrier` once all live peers reply.
     TopologyAck {
@@ -102,6 +157,8 @@ pub enum RelayWireMessage {
         entity: EntityKey,
         /// Authoritative ownership epoch.
         authority_epoch: u32,
+        /// Strictly increasing within the authority epoch.
+        state_seq: u32,
         /// Active teleport epoch.
         teleport_epoch: u32,
         /// World-space position in meters verified by `KinematicEnvelopeSentinel`.
@@ -134,6 +191,11 @@ impl RelayWireMessage {
             | Self::AuthorizeTeleport { .. }
             | Self::TeleportAuthorized { .. }
             | Self::TopologySync { .. }
+            | Self::EntityDespawn { .. }
+            | Self::EntityDespawned { .. }
+            | Self::StateSnapshot(_)
+            | Self::InitialStateReady { .. }
+            | Self::TopologyReady { .. }
             | Self::TopologyAck { .. } => Lane::ReliableOrdered,
         }
     }
@@ -187,6 +249,69 @@ fn read_vec3(buf: &[u8], off: &mut usize) -> Result<[f32; 3], RelayCodecError> {
     Ok([x, y, z])
 }
 
+/// Copies borrowed application bytes directly into a single fast-lane frame.
+pub fn encode_state_update(
+    entity: EntityKey,
+    authority_epoch: u32,
+    state_seq: u32,
+    teleport_epoch: u32,
+    position_m: [f32; 3],
+    payload: &[u8],
+) -> Result<Vec<u8>, RelayCodecError> {
+    encode_sample(
+        entity,
+        authority_epoch,
+        state_seq,
+        teleport_epoch,
+        position_m,
+        payload,
+        None,
+    )
+}
+
+pub(crate) fn encode_snapshot(sample: &RelayStateSample) -> Result<Vec<u8>, RelayCodecError> {
+    let binding = sample.binding;
+    encode_sample(
+        binding.entity,
+        binding.authority_epoch,
+        sample.state_seq,
+        sample.teleport_epoch,
+        sample.position_m,
+        &sample.payload,
+        Some(binding),
+    )
+}
+
+fn encode_sample(
+    entity: EntityKey,
+    authority_epoch: u32,
+    state_seq: u32,
+    teleport_epoch: u32,
+    position_m: [f32; 3],
+    payload: &[u8],
+    source: Option<AuthorityBinding>,
+) -> Result<Vec<u8>, RelayCodecError> {
+    if payload.len() > MAX_RELAY_STATE_PAYLOAD {
+        return Err(RelayCodecError::PayloadInvalid);
+    }
+    let mut out = Vec::with_capacity(if source.is_some() { 51 } else { 39 } + payload.len());
+    if let Some(binding) = source {
+        out.push(TAG_STATE_SNAPSHOT);
+        out.extend_from_slice(&binding.owner.0.to_le_bytes());
+        out.extend_from_slice(&binding.effective_tick.get().to_le_bytes());
+    } else {
+        out.push(TAG_STATE_UPDATE);
+    }
+    push_entity(&mut out, entity);
+    out.extend_from_slice(&authority_epoch.to_le_bytes());
+    out.extend_from_slice(&state_seq.to_le_bytes());
+    out.extend_from_slice(&teleport_epoch.to_le_bytes());
+    push_vec3(&mut out, position_m)?;
+    out.extend_from_slice(&(payload.len() as u16).to_le_bytes());
+    out.extend_from_slice(payload);
+    Ok(out)
+}
+
 /// Encodes a [`RelayWireMessage`] into compact little-endian bytes.
 pub fn encode_relay_message(msg: &RelayWireMessage) -> Result<Vec<u8>, RelayCodecError> {
     let mut out = Vec::new();
@@ -227,32 +352,64 @@ pub fn encode_relay_message(msg: &RelayWireMessage) -> Result<Vec<u8>, RelayCode
         RelayWireMessage::TopologySync {
             topology_epoch,
             session_owner,
+            local_peer_id,
         } => {
             out.push(TAG_TOPOLOGY_SYNC);
             out.extend_from_slice(&topology_epoch.to_le_bytes());
             out.extend_from_slice(&session_owner.0.to_le_bytes());
+            out.extend_from_slice(&local_peer_id.0.to_le_bytes());
+        }
+        RelayWireMessage::EntityDespawn {
+            entity,
+            authority_epoch,
+        }
+        | RelayWireMessage::EntityDespawned {
+            entity,
+            authority_epoch,
+        } => {
+            out.push(if matches!(msg, RelayWireMessage::EntityDespawn { .. }) {
+                TAG_DESPAWN
+            } else {
+                TAG_DESPAWNED
+            });
+            push_entity(&mut out, *entity);
+            out.extend_from_slice(&authority_epoch.to_le_bytes());
+        }
+        RelayWireMessage::InitialStateReady {
+            topology_epoch,
+            entity_count,
+            migrating,
+        } => {
+            out.push(TAG_INITIAL_READY);
+            out.extend_from_slice(&topology_epoch.to_le_bytes());
+            out.extend_from_slice(&entity_count.to_le_bytes());
+            out.push(u8::from(*migrating));
+        }
+        RelayWireMessage::TopologyReady { topology_epoch } => {
+            out.push(TAG_TOPOLOGY_READY);
+            out.extend_from_slice(&topology_epoch.to_le_bytes());
         }
         RelayWireMessage::TopologyAck { topology_epoch } => {
             out.push(TAG_TOPOLOGY_ACK);
             out.extend_from_slice(&topology_epoch.to_le_bytes());
         }
+        RelayWireMessage::StateSnapshot(sample) => return encode_snapshot(sample),
         RelayWireMessage::StateUpdate {
             entity,
             authority_epoch,
+            state_seq,
             teleport_epoch,
             position_m,
             payload,
         } => {
-            if payload.len() > MAX_RELAY_STATE_PAYLOAD {
-                return Err(RelayCodecError::PayloadInvalid);
-            }
-            out.push(TAG_STATE_UPDATE);
-            push_entity(&mut out, *entity);
-            out.extend_from_slice(&authority_epoch.to_le_bytes());
-            out.extend_from_slice(&teleport_epoch.to_le_bytes());
-            push_vec3(&mut out, *position_m)?;
-            out.extend_from_slice(&(payload.len() as u16).to_le_bytes());
-            out.extend_from_slice(payload);
+            return encode_state_update(
+                *entity,
+                *authority_epoch,
+                *state_seq,
+                *teleport_epoch,
+                *position_m,
+                payload,
+            );
         }
         RelayWireMessage::CollaboratorPull {
             entity,
@@ -323,15 +480,58 @@ pub fn decode_relay_message(raw: &[u8]) -> Result<RelayWireMessage, RelayCodecEr
             RelayWireMessage::TopologySync {
                 topology_epoch,
                 session_owner,
+                local_peer_id: PeerId(read_u32(raw, &mut off)?),
+            }
+        }
+        TAG_DESPAWN | TAG_DESPAWNED => {
+            let entity = read_entity(raw, &mut off)?;
+            let authority_epoch = read_u32(raw, &mut off)?;
+            if tag == TAG_DESPAWN {
+                RelayWireMessage::EntityDespawn {
+                    entity,
+                    authority_epoch,
+                }
+            } else {
+                RelayWireMessage::EntityDespawned {
+                    entity,
+                    authority_epoch,
+                }
+            }
+        }
+        TAG_TOPOLOGY_READY => RelayWireMessage::TopologyReady {
+            topology_epoch: read_u32(raw, &mut off)?,
+        },
+        TAG_INITIAL_READY => {
+            let topology_epoch = read_u32(raw, &mut off)?;
+            let entity_count = read_u32(raw, &mut off)?;
+            let migrating = match raw.get(off) {
+                Some(0) => false,
+                Some(1) => true,
+                _ => return Err(RelayCodecError::Malformed),
+            };
+            off += 1;
+            RelayWireMessage::InitialStateReady {
+                topology_epoch,
+                entity_count,
+                migrating,
             }
         }
         TAG_TOPOLOGY_ACK => {
             let topology_epoch = read_u32(raw, &mut off)?;
             RelayWireMessage::TopologyAck { topology_epoch }
         }
-        TAG_STATE_UPDATE => {
+        TAG_STATE_UPDATE | TAG_STATE_SNAPSHOT => {
+            let source = if tag == TAG_STATE_SNAPSHOT {
+                Some((
+                    PeerId(read_u32(raw, &mut off)?),
+                    BeforeFrame(read_u64(raw, &mut off)?),
+                ))
+            } else {
+                None
+            };
             let entity = read_entity(raw, &mut off)?;
             let authority_epoch = read_u32(raw, &mut off)?;
+            let state_seq = read_u32(raw, &mut off)?;
             let teleport_epoch = read_u32(raw, &mut off)?;
             let position_m = read_vec3(raw, &mut off)?;
             let len = usize::from(read_u16(raw, &mut off)?);
@@ -343,12 +543,28 @@ pub fn decode_relay_message(raw: &[u8]) -> Result<RelayWireMessage, RelayCodecEr
                 .ok_or(RelayCodecError::Malformed)?
                 .to_vec();
             off += len;
-            RelayWireMessage::StateUpdate {
-                entity,
-                authority_epoch,
-                teleport_epoch,
-                position_m,
-                payload,
+            if let Some((owner, effective_tick)) = source {
+                RelayWireMessage::StateSnapshot(RelayStateSample {
+                    binding: AuthorityBinding {
+                        entity,
+                        owner,
+                        authority_epoch,
+                        effective_tick,
+                    },
+                    state_seq,
+                    teleport_epoch,
+                    position_m,
+                    payload,
+                })
+            } else {
+                RelayWireMessage::StateUpdate {
+                    entity,
+                    authority_epoch,
+                    state_seq,
+                    teleport_epoch,
+                    position_m,
+                    payload,
+                }
             }
         }
         TAG_COLLABORATOR_PULL => {

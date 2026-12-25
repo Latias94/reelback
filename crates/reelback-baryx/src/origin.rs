@@ -43,6 +43,8 @@ pub enum BaryxError {
     RollbackRescueFailed,
     /// Non-finite or zero-length quaternion or kinematics rejected before mutating physics.
     InvalidKinematics,
+    /// No further origin shifts can be represented.
+    OriginEpochExhausted,
 }
 
 impl From<PhysicsError> for BaryxError {
@@ -94,6 +96,7 @@ impl fmt::Display for BaryxError {
             Self::RollbackRescueFailed => {
                 f.write_str("internal rollback rescue failed; host world consistency unverified")
             }
+            Self::OriginEpochExhausted => f.write_str("origin epoch exhausted"),
             Self::InvalidKinematics => f.write_str("non-finite or invalid kinematics"),
         }
     }
@@ -206,11 +209,20 @@ impl OriginRegistry {
         Ok(next)
     }
 
-    /// Records a relative origin shift `delta_f64` atomically after validating finite sums.
+    /// Computes a complete replacement before the host mutates any physics state.
+    pub fn prepare_shift(&self, delta_f64: [f64; 3]) -> Result<Self, BaryxError> {
+        Ok(Self {
+            origin_f64: self.validate_shift(delta_f64)?,
+            origin_epoch: self
+                .origin_epoch
+                .checked_add(1)
+                .ok_or(BaryxError::OriginEpochExhausted)?,
+        })
+    }
+
+    /// Records a relative origin shift atomically.
     pub fn record_shift(&mut self, delta_f64: [f64; 3]) -> Result<u32, BaryxError> {
-        let next = self.validate_shift(delta_f64)?;
-        self.origin_f64 = next;
-        self.origin_epoch = self.origin_epoch.wrapping_add(1);
+        *self = self.prepare_shift(delta_f64)?;
         Ok(self.origin_epoch)
     }
 
@@ -321,8 +333,7 @@ pub(crate) fn encode_adapter_envelope(
     staged.extend_from_slice(&extra_len.to_le_bytes());
     staged.extend_from_slice(inputs.extra_bytes);
 
-    out.clear();
-    out.extend_from_slice(&staged);
+    *out = staged;
     Ok(())
 }
 

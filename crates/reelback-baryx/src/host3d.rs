@@ -478,7 +478,7 @@ impl<D: BaryxSimDriver3d> BaryxHost3d<D> {
             return Err(BaryxError::InvalidKinematics);
         }
         let delta_f64 = [f64::from(delta.x), f64::from(delta.y), f64::from(delta.z)];
-        let _ = self.origin.validate_shift(delta_f64)?;
+        let next_origin = self.origin.prepare_shift(delta_f64)?;
 
         let mut backup_world = World3dSnapshot::default();
         self.world.capture_snapshot(&mut backup_world);
@@ -506,7 +506,8 @@ impl<D: BaryxSimDriver3d> BaryxHost3d<D> {
         }
 
         self.world.recycle_snapshot(&mut backup_world);
-        self.origin.record_shift(delta_f64)
+        self.origin = next_origin;
+        Ok(self.origin.epoch())
     }
 
     fn set_enabled_checked(
