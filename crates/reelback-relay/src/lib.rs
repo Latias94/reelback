@@ -35,9 +35,9 @@ pub mod client;
 pub mod protocol;
 pub mod server;
 
-pub use client::{RelayClient, RelayClientError, RelayClientEvent};
+pub use client::{AuthorityStatus, RelayClient, RelayClientError, RelayClientEvent};
 pub use protocol::{
-    MAX_RELAY_STATE_PAYLOAD, RelayCodecError, RelayWireMessage, decode_relay_message,
-    encode_relay_message,
+    MAX_RELAY_STATE_PAYLOAD, RelayCodecError, RelayStateSample, RelayWireMessage,
+    decode_relay_message, encode_relay_message, encode_state_update,
 };
-pub use server::{RelayRejectNotice, RelayServerStats, RoomRelayServer};
+pub use server::{RelayRejectNotice, RelayServerConfig, RelayServerStats, RoomRelayServer};

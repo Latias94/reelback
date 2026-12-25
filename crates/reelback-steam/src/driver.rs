@@ -210,6 +210,7 @@ struct GnsSession {
     handle: GnsConnHandle,
     peer_id: Option<PeerId>,
     lifecycle: PeerLifecycle,
+    lifecycle_delivered: bool,
     capabilities: TransportCapabilities,
     /// Symmetric handshake-negotiated inbound/outbound fast-lane ceiling (never shrinks inbound
     /// decoding gate below what the peer was authorized to send).
@@ -388,12 +389,8 @@ impl<B: GnsSocketBackend> GnsTransportDriver<B> {
             self.replay.retain(|(id, _, _)| *id != sid);
             // Cancel any queued undelivered `Connected` / `PayloadLimitsChanged` / `Message` events
             // for this now-dead session so callers never observe activity on a non-existent handle.
-            let mut had_undelivered_connect = false;
             self.pending_events.retain(|ev| match ev {
-                TransportEvent::Connected { session, .. } if *session == sid => {
-                    had_undelivered_connect = true;
-                    false
-                }
+                TransportEvent::Connected { session, .. } if *session == sid => false,
                 TransportEvent::PayloadLimitsChanged { session, .. } if *session == sid => false,
                 TransportEvent::Message(m) if m.session == sid => false,
                 TransportEvent::Connecting { session, .. } if *session == sid => false,
@@ -409,9 +406,8 @@ impl<B: GnsSocketBackend> GnsTransportDriver<B> {
                 };
                 self.backend.close_connection(sess.handle, code, linger);
             }
-            let suppress_server_never_connected =
-                self.auth_hook.is_some() && had_undelivered_connect;
-            if emit_event && !suppress_server_never_connected {
+            // Outbound callers also need pre-connect failures (ticket rejection, timeout).
+            if sess.lifecycle_delivered || (emit_event && self.auth_hook.is_none()) {
                 self.queue_event(TransportEvent::Disconnected {
                     session: sid,
                     reason,
@@ -695,6 +691,7 @@ impl<B: GnsSocketBackend> GnsTransportDriver<B> {
                         GnsSession {
                             handle,
                             peer_id: None,
+                            lifecycle_delivered: false,
                             lifecycle: PeerLifecycle::Handshaking {
                                 created_at: now,
                                 client_handshake_sent: false,
@@ -1047,7 +1044,16 @@ impl<B: GnsSocketBackend> TransportDriver for GnsTransportDriver<B> {
             budget,
             TransportEvent::session_id,
             TransportEvent::budget_bytes,
-            |ev| events.push(ev),
+            |ev| {
+                if matches!(
+                    ev,
+                    TransportEvent::Connecting { .. } | TransportEvent::Connected { .. }
+                ) && let Some(session) = self.sessions.get_mut(&ev.session_id())
+                {
+                    session.lifecycle_delivered = true;
+                }
+                events.push(ev);
+            },
         );
         let blocked_event_min_bytes = drain_out.blocked_event_min_bytes;
 

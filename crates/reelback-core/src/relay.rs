@@ -14,7 +14,7 @@
 //! - Atomic reconnect/failover [`TopologyBarrier`] with timeout enforcement freezing mutations
 //!   during `session_owner` migration until all live peers acknowledge `topology_epoch`.
 
-use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::vec::Vec;
 use core::fmt;
 
@@ -111,6 +111,12 @@ pub enum RelayError {
     UnknownEntity,
     /// Entity was already registered.
     DuplicateEntity,
+    /// A retained tombstone prevents reuse of this exact incarnation.
+    EntityDespawned,
+    /// Duplicate or older sample in the same authority generation.
+    StaleStateSequence,
+    /// Per-entity or aggregate payload limit would be exceeded.
+    StateCapacityExceeded,
     /// Room entity table reached `max_entities`.
     EntityCapacityExceeded,
     /// Peer exceeded `max_guest_entities_per_peer`.
@@ -143,6 +149,9 @@ impl fmt::Display for RelayError {
             }
             Self::UnauthorizedPeer => f.write_str("peer not authorized for entity action"),
             Self::UnknownEntity => f.write_str("unknown relay entity"),
+            Self::EntityDespawned => f.write_str("entity incarnation was despawned"),
+            Self::StaleStateSequence => f.write_str("stale relay state sequence"),
+            Self::StateCapacityExceeded => f.write_str("relay state payload capacity exceeded"),
             Self::DuplicateEntity => f.write_str("duplicate relay entity registration"),
             Self::EntityCapacityExceeded => f.write_str("relay entity capacity exceeded"),
             Self::GuestQuotaExceeded => f.write_str("guest island entity quota exceeded"),
@@ -153,6 +162,15 @@ impl fmt::Display for RelayError {
             Self::EpochExhausted => f.write_str("monotonic u32 relay epoch exhausted"),
         }
     }
+}
+
+impl core::error::Error for RelayError {}
+
+/// The lease retired by a successful permanent unregistration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UnregisterOutcome {
+    /// Exact authority generation that was removed.
+    pub binding: AuthorityBinding,
 }
 
 /// Authoritative kinematic sample checked by the Mode C envelope sentinel.
@@ -354,6 +372,8 @@ pub struct RelayAuthorityTable {
     live_peers: BTreeSet<PeerId>,
     leases: BTreeMap<EntityKey, AuthorityLease>,
     pulls: BTreeMap<EntityKey, Vec<CollaboratorPull>>,
+    despawned: BTreeSet<EntityKey>,
+    despawn_order: VecDeque<EntityKey>,
 }
 
 impl RelayAuthorityTable {
@@ -368,6 +388,8 @@ impl RelayAuthorityTable {
             live_peers,
             leases: BTreeMap::new(),
             pulls: BTreeMap::new(),
+            despawned: BTreeSet::new(),
+            despawn_order: VecDeque::new(),
         })
     }
 
@@ -381,6 +403,8 @@ impl RelayAuthorityTable {
             live_peers: BTreeSet::new(),
             leases: BTreeMap::new(),
             pulls: BTreeMap::new(),
+            despawned: BTreeSet::new(),
+            despawn_order: VecDeque::new(),
         })
     }
 
@@ -525,6 +549,9 @@ impl RelayAuthorityTable {
         if caller != self.barrier.session_owner || !self.live_peers.contains(&caller) {
             return Err(RelayError::UnauthorizedPeer);
         }
+        if self.is_despawned(entity) {
+            return Err(RelayError::EntityDespawned);
+        }
         if self.leases.contains_key(&entity) {
             return Err(RelayError::DuplicateEntity);
         }
@@ -562,6 +589,43 @@ impl RelayAuthorityTable {
             },
         );
         Ok(binding)
+    }
+
+    /// Whether this incarnation is among the last twice max_entities despawns.
+    #[must_use]
+    pub fn is_despawned(&self, entity: EntityKey) -> bool {
+        self.despawned.contains(&entity)
+    }
+
+    /// Retires an incarnation and its pulls. Respawns must use a fresh incarnation.
+    pub fn unregister_entity(
+        &mut self,
+        entity: EntityKey,
+        caller: PeerId,
+        authority_epoch: u32,
+    ) -> Result<UnregisterOutcome, RelayError> {
+        self.ensure_barrier_open()?;
+        let binding = self.lease(entity).ok_or(RelayError::UnknownEntity)?.binding;
+        if !self.is_peer_live(caller) || (caller != binding.owner && caller != self.session_owner())
+        {
+            return Err(RelayError::UnauthorizedPeer);
+        }
+        if binding.authority_epoch != authority_epoch {
+            return Err(RelayError::StaleAuthorityEpoch {
+                expected: binding.authority_epoch,
+                received: authority_epoch,
+            });
+        }
+        self.leases.remove(&entity);
+        self.pulls.remove(&entity);
+        if self.despawn_order.len() >= self.config.max_entities.saturating_mul(2)
+            && let Some(oldest) = self.despawn_order.pop_front()
+        {
+            self.despawned.remove(&oldest);
+        }
+        self.despawn_order.push_back(entity);
+        self.despawned.insert(entity);
+        Ok(UnregisterOutcome { binding })
     }
 
     /// Grants a bounded guest contact-island lease on `entity` to `requester` at `hop_depth`.
@@ -918,7 +982,11 @@ impl RelayAuthorityTable {
         if self.barrier.is_active() || self.pulls.is_empty() || elapsed_ticks == 0 {
             return Vec::new();
         }
-        let step_u16 = u16::try_from(elapsed_ticks).unwrap_or(u16::MAX);
+        let Ok(step_u16) = u16::try_from(elapsed_ticks) else {
+            // Even a maximum-TTL pull expired before the target tick.
+            self.pulls.clear();
+            return Vec::new();
+        };
         let entities: Vec<EntityKey> = self.pulls.keys().copied().collect();
         let mut batches = Vec::new();
         for entity in entities {
