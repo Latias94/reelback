@@ -1,0 +1,453 @@
+use super::handshake::run_until_deadline_or_shutdown;
+use super::*;
+use tokio::time::Instant as Deadline;
+
+fn config() -> WebTransportConfig {
+    WebTransportConfig {
+        max_reliable_message: 32,
+
+        max_inbound_bytes: 32,
+        max_outbound_bytes_per_session: 32,
+        ..WebTransportConfig::default()
+    }
+}
+
+fn harness() -> (DriverCore, EventSender) {
+    let (tx, rx) = EventSender::channel(config());
+    (
+        DriverCore::new(rx, tx.clock.clone(), watch::channel(false).0),
+        tx,
+    )
+}
+
+fn ready(
+    tx: &EventSender,
+    session: SessionId,
+) -> (InternalEvent, [mpsc::Receiver<QueuedMessage>; 3]) {
+    let config = config();
+    let limits = PayloadLimits {
+        max_reliable_message: 32,
+        max_unreliable_payload: 32,
+        preferred_bulk_chunk: 16,
+        revision: 1,
+    };
+    let (lane0_tx, fast) = mpsc::channel(8);
+    let (lane1_tx, bulk) = mpsc::channel(8);
+    let (lane2_tx, ordered) = mpsc::channel(8);
+    let handle = SessionHandle {
+        peer_id: Some(PeerId(71)),
+        lane0_tx,
+        lane2_tx,
+        bulk_slot_txs: vec![lane1_tx],
+        bulk_rr_low: AtomicUsize::new(0),
+        close_tx: mpsc::channel(1).0,
+        capabilities: config.capabilities(),
+        limits,
+        stats: Arc::new(SharedSessionStats::new(limits, config, tx.clock.clone())),
+        connected: true,
+        terminal_pending: false,
+    };
+    (
+        InternalEvent::SessionReady {
+            session,
+            handle,
+            limits,
+        },
+        [ordered, fast, bulk],
+    )
+}
+
+fn inbound(session: SessionId, size: usize) -> InternalEvent {
+    InternalEvent::Inbound(InboundMessage {
+        session,
+        lane: Lane::ReliableOrdered,
+        payload: vec![0; size],
+        received_at: Timestamp::ZERO,
+    })
+}
+
+fn terminal(session: SessionId) -> InternalEvent {
+    InternalEvent::Disconnected {
+        session,
+        reason: DisconnectReason::RemoteClose(0),
+    }
+}
+
+fn budget(max_bytes: usize) -> PollBudget {
+    PollBudget {
+        max_bytes,
+        max_events: 8,
+    }
+}
+
+#[tokio::test]
+async fn churn_reclaims_sessions_and_discards_stale_generations() {
+    let (mut core, tx) = harness();
+    for generation in 1..=512 {
+        let id = SessionId::new(7, generation);
+        let stale = SessionId::new(7, generation - 1);
+        for event in [
+            ready(&tx, id).0,
+            inbound(stale, 1),
+            terminal(stale),
+            terminal(id),
+            inbound(id, 1),
+            terminal(id),
+        ] {
+            assert!(tx.send(event).await.is_ok());
+        }
+        let mut events = Vec::new();
+        core.poll(Timestamp::ZERO, &mut events, budget(0));
+        assert!(matches!(
+            events.as_slice(),
+            [
+                TransportEvent::Connected {
+                    peer_id: Some(PeerId(71)),
+                    ..
+                },
+                TransportEvent::Disconnected { .. }
+            ]
+        ));
+        assert!(
+            core.sessions.is_empty() && core.opening.is_none() && core.pending_events.is_empty()
+        );
+    }
+}
+
+#[tokio::test]
+async fn cancellation_drops_staged_ready_and_delivers_one_terminal() {
+    let (mut core, tx) = harness();
+    let session_id = SessionId::new(1, 1);
+    core.opening = Some(session_id);
+    assert!(tx.send(ready(&tx, session_id).0).await.is_ok());
+    core.drain_channel_bounded(Timestamp::ZERO);
+    let mut client = WebTransportClientDriver { core, session_id };
+    client.disconnect(session_id, DisconnectReason::LocalClose(5));
+    assert!(tx.send(ready(&tx, session_id).0).await.is_err());
+    let mut events = Vec::new();
+    client.poll(Timestamp::ZERO, &mut events, budget(0));
+    client.disconnect(session_id, DisconnectReason::LocalClose(6));
+    client.poll(Timestamp::ZERO, &mut events, budget(0));
+    assert!(matches!(
+        events.as_slice(),
+        [TransportEvent::Disconnected {
+            reason: DisconnectReason::LocalClose(5),
+            ..
+        }]
+    ));
+    assert!(client.core.sessions.is_empty() && client.core.opening.is_none());
+}
+
+#[tokio::test]
+async fn poll_skips_blocked_sessions_preserving_fifo_and_cumulative_budget() {
+    let (mut core, tx) = harness();
+    let a = SessionId::new(1, 1);
+    let b = SessionId::new(2, 1);
+    for event in [
+        ready(&tx, a).0,
+        ready(&tx, b).0,
+        inbound(a, 16),
+        inbound(a, 1),
+        terminal(a),
+        inbound(b, 3),
+        inbound(b, 3),
+    ] {
+        assert!(tx.send(event).await.is_ok());
+    }
+    let mut events = Vec::new();
+    let outcome = core.poll(Timestamp::ZERO, &mut events, budget(0));
+    assert_eq!(events.len(), 2);
+    assert_eq!(outcome.blocked_event_min_bytes, Some(3));
+    for max_events in [1, 8] {
+        events.clear();
+        let outcome = core.poll(
+            Timestamp::ZERO,
+            &mut events,
+            PollBudget {
+                max_events,
+                max_bytes: 5,
+            },
+        );
+        assert!(matches!(events.as_slice(), [TransportEvent::Message(msg)] if msg.session == b));
+        assert!(outcome.has_pending_work);
+        assert_eq!(outcome.blocked_event_min_bytes, Some(16));
+    }
+    events.clear();
+    let outcome = core.poll(Timestamp::ZERO, &mut events, budget(17));
+    assert!(!outcome.has_pending_work);
+    assert!(
+        matches!(events.as_slice(), [TransportEvent::Message(big),TransportEvent::Message(small),TransportEvent::Disconnected { .. }] if big.payload.len() == 16 && small.payload.len() == 1)
+    );
+}
+
+#[tokio::test]
+async fn inbound_credits_span_staging_and_leave_control_headroom() {
+    let (mut core, tx) = harness();
+    let id = SessionId::new(1, 1);
+    assert!(tx.send(ready(&tx, id).0).await.is_ok());
+    assert!(tx.send(inbound(id, 32)).await.is_ok());
+    core.drain_channel_bounded(Timestamp::ZERO);
+    let sibling = tx.for_session();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(10), sibling.send(inbound(id, 1)))
+            .await
+            .is_err()
+    );
+    assert!(
+        sibling
+            .send(ready(&sibling, SessionId::new(2, 1)).0)
+            .await
+            .is_ok()
+    );
+    let mut events = Vec::new();
+    core.poll(Timestamp::ZERO, &mut events, budget(0));
+    assert_eq!(events.len(), 2);
+    core.poll(Timestamp::ZERO, &mut events, budget(32));
+    assert!(tx.send(inbound(id, 32)).await.is_ok());
+}
+
+#[tokio::test]
+async fn outbound_credits_survive_rejection_and_return_on_dequeue_and_close()
+-> Result<(), RejectedMessage> {
+    let (mut core, tx) = harness();
+    let id = SessionId::new(1, 1);
+    let (event, [mut ordered, _fast, bulk]) = ready(&tx, id);
+    assert!(tx.send(event).await.is_ok());
+    core.drain_channel_bounded(Timestamp::ZERO);
+    core.try_send(id, OutboundMessage::reliable_ordered(vec![1; 30]))?;
+    let rejected = core.try_send(id, OutboundMessage::reliable_bulk(vec![2; 3]));
+    assert!(
+        matches!(rejected, Err(RejectedMessage { error: SendError::WouldBlock, message }) if message.payload == vec![2;3])
+    );
+    let queued = || {
+        core.telemetry(id)
+            .map(|t| t.lanes.iter().map(|l| l.queued_bytes).sum::<usize>())
+    };
+    assert_eq!(queued(), Some(30));
+    assert!(
+        ordered
+            .recv()
+            .await
+            .and_then(QueuedMessage::dequeue)
+            .is_some()
+    );
+    assert_eq!(queued(), Some(0));
+    core.try_send(id, OutboundMessage::reliable_bulk(vec![3; 32]))?;
+    core.disconnect(id, DisconnectReason::LocalClose(0));
+    drop(bulk);
+    assert!(core.telemetry(id).is_some_and(|t| {
+        t.lanes
+            .iter()
+            .all(|l| l.queued_bytes == 0 && l.queued_messages == 0)
+    }));
+    Ok(())
+}
+
+#[tokio::test]
+async fn fast_deadlines_expire_at_enqueue_and_dequeue() -> Result<(), RejectedMessage> {
+    let (mut core, tx) = harness();
+    let id = SessionId::new(1, 1);
+    let (event, [_, mut fast, _]) = ready(&tx, id);
+    assert!(tx.send(event).await.is_ok());
+    core.drain_channel_bounded(Timestamp(5));
+    core.try_send(id, OutboundMessage::fast_input(vec![0], Some(Timestamp(5))))?;
+    assert!(fast.is_empty());
+    core.try_send(id, OutboundMessage::fast_input(vec![1], Some(Timestamp(6))))?;
+    core.drain_channel_bounded(Timestamp(6));
+    core.drain_channel_bounded(Timestamp(1));
+    assert!(fast.recv().await.is_some_and(|msg| msg.dequeue().is_none()));
+    assert_eq!(core.telemetry(id).map(|t| t.application_drops), Some(2));
+    Ok(())
+}
+
+#[test]
+fn rejects_invalid_capacities_frames_and_timers() {
+    let base = config();
+    assert!(base.validate().is_ok());
+    for bad in [
+        WebTransportConfig {
+            max_reliable_message: u32::MAX as usize,
+            max_inbound_bytes: u32::MAX as usize,
+            max_outbound_bytes_per_session: u32::MAX as usize,
+            ..base
+        },
+        WebTransportConfig {
+            max_sessions: Semaphore::MAX_PERMITS + 1,
+            ..base
+        },
+        WebTransportConfig {
+            per_lane_queue_capacity: usize::MAX,
+            ..base
+        },
+        WebTransportConfig {
+            inbound_event_capacity: usize::MAX,
+            ..base
+        },
+        WebTransportConfig {
+            max_inbound_bytes: 31,
+            ..base
+        },
+        WebTransportConfig {
+            max_outbound_bytes_per_session: 31,
+            ..base
+        },
+        WebTransportConfig {
+            reliable_write_timeout: Duration::MAX,
+            ..base
+        },
+        WebTransportConfig {
+            reliable_write_timeout: Duration::ZERO,
+            ..base
+        },
+    ] {
+        assert!(matches!(
+            bad.validate(),
+            Err(WebTransportError::InvalidConfig(_))
+        ));
+    }
+}
+struct BlockingHook(std::sync::mpsc::Receiver<()>);
+impl AuthHook for BlockingHook {
+    fn authenticate(&mut self, _: &[u8]) -> Result<PeerId, u16> {
+        let _ = self.0.recv_timeout(Duration::from_secs(3));
+        Ok(PeerId(23))
+    }
+}
+
+#[tokio::test]
+async fn slow_auth_and_queued_wait_share_deadline_without_stalling_runtime() -> std::io::Result<()>
+{
+    let (release, gate) = std::sync::mpsc::channel();
+    let auth = AuthExecutor::start(BlockingHook(gate), 1)?;
+    let (_stop, mut shutdown) = watch::channel(false);
+    let mut shutdown2 = shutdown.clone();
+    let deadline = Deadline::now() + Duration::from_millis(100);
+    let other = async {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        let (mut core, tx) = harness();
+        let id = SessionId::new(1, 1);
+        assert!(tx.send(ready(&tx, id).0).await.is_ok());
+        assert!(tx.send(inbound(id, 3)).await.is_ok());
+        let mut events = Vec::new();
+        core.poll(Timestamp::ZERO, &mut events, budget(3));
+        assert_eq!(events.len(), 2);
+        assert!(Deadline::now() < deadline);
+    };
+    let (first, waiting, ()) = tokio::join!(
+        run_until_deadline_or_shutdown(
+            deadline,
+            &mut shutdown,
+            auth.authenticate(vec![], deadline)
+        ),
+        run_until_deadline_or_shutdown(
+            deadline,
+            &mut shutdown2,
+            auth.authenticate(vec![], deadline)
+        ),
+        other
+    );
+    assert_eq!(first, Err(false));
+    assert_eq!(waiting, Err(false));
+    drop(release);
+    let later = Deadline::now() + Duration::from_secs(1);
+    assert_eq!(
+        run_until_deadline_or_shutdown(later, &mut shutdown, auth.authenticate(vec![], later))
+            .await,
+        Ok(Ok(PeerId(23)))
+    );
+    Ok(())
+}
+
+struct FaultyHook;
+impl AuthHook for FaultyHook {
+    fn authenticate(&mut self, _: &[u8]) -> Result<PeerId, u16> {
+        std::panic::resume_unwind(Box::new("hook failure"))
+    }
+}
+
+#[tokio::test]
+async fn panic_faults_only_the_owning_auth_worker() -> std::io::Result<()> {
+    let auth = AuthExecutor::start(FaultyHook, 1)?;
+    let deadline = Deadline::now() + Duration::from_secs(1);
+    for _ in 0..2 {
+        assert_eq!(auth.authenticate(vec![], deadline).await, Err(500));
+    }
+    let fresh = AuthExecutor::start(reelback_core::SequentialAuthHook::default(), 1)?;
+    assert_eq!(fresh.authenticate(vec![], deadline).await, Ok(PeerId(1)));
+    Ok(())
+}
+
+#[tokio::test]
+async fn zero_mtu_disables_fast_until_a_newer_revision_recovers() {
+    let (mut core, tx) = harness();
+    let id = SessionId::new(1, 1);
+    assert!(tx.send(ready(&tx, id).0).await.is_ok());
+    for (revision, size, expected) in [
+        (3, 0, UnreliableCapability::Unsupported),
+        (2, 32, UnreliableCapability::Unsupported),
+        (4, 32, UnreliableCapability::Datagram),
+    ] {
+        let limits = PayloadLimits {
+            max_unreliable_payload: size,
+            max_reliable_message: 32,
+            preferred_bulk_chunk: 16,
+            revision,
+        };
+        assert!(
+            tx.send(InternalEvent::LimitsChanged {
+                session: id,
+                limits
+            })
+            .await
+            .is_ok()
+        );
+        core.poll(Timestamp::ZERO, &mut Vec::new(), budget(0));
+        assert_eq!(core.capabilities(id).map(|c| c.unreliable), Some(expected));
+        if expected == UnreliableCapability::Unsupported {
+            assert!(matches!(
+                core.try_send(id, OutboundMessage::fast_input(vec![0], None)),
+                Err(RejectedMessage {
+                    error: SendError::UnsupportedLane,
+                    ..
+                })
+            ));
+        }
+    }
+}
+
+#[tokio::test]
+async fn reliable_writer_fails_closed_on_encoding_error_or_stalled_partial_frame()
+-> Result<(), RejectedMessage> {
+    for (limit, expected) in [
+        (1, DisconnectReason::TransportFault(10)),
+        (32, DisconnectReason::TimedOut),
+    ] {
+        let (mut core, tx) = harness();
+        let id = SessionId::new(1, 1);
+        let (event, [ordered, _, _]) = ready(&tx, id);
+        assert!(tx.send(event).await.is_ok());
+        core.drain_channel_bounded(Timestamp::ZERO);
+        let Some(handle) = core.sessions.get(&id) else {
+            return Err(RejectedMessage {
+                message: OutboundMessage::reliable_ordered(vec![]),
+                error: SendError::NotConnected,
+            });
+        };
+        let stats = handle.stats.clone();
+        core.try_send(id, OutboundMessage::reliable_ordered(vec![1; 16]))?;
+        core.try_send(id, OutboundMessage::reliable_ordered(vec![2; 16]))?;
+        let (writer, _stalled_peer) = tokio::io::duplex(1);
+        let reason = supervisor::write_reliable(
+            writer,
+            ordered,
+            stats.clone(),
+            limit,
+            Duration::from_millis(10),
+        )
+        .await;
+        assert_eq!(reason, expected);
+        assert_eq!(stats.tx_bytes.load(Ordering::Relaxed), 0);
+        assert_eq!(stats.total_queued_bytes.load(Ordering::Relaxed), 0);
+    }
+    Ok(())
+}
