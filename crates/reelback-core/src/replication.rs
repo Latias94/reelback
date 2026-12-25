@@ -168,6 +168,7 @@ pub struct ShadowTable {
     words: Vec<u32>,
     free_word_offsets: BTreeMap<usize, Vec<usize>>,
     entries: BTreeMap<(EntityKey, ComponentId), ShadowEntry>,
+    scratch_words: Vec<u32>,
     global_rev: u64,
     next_history_gen: u64,
 }
@@ -180,6 +181,7 @@ impl ShadowTable {
             words: Vec::new(),
             free_word_offsets: BTreeMap::new(),
             entries: BTreeMap::new(),
+            scratch_words: Vec::new(),
             global_rev: 0,
             next_history_gen: 1,
         }
@@ -223,9 +225,10 @@ impl ShadowTable {
             });
         }
 
-        let mut canonical = raw_words.to_vec();
-        mask_unused_high_bits(schema, &mut canonical)?;
-        validate_component_words(schema, &canonical)?;
+        self.scratch_words.clear();
+        self.scratch_words.extend_from_slice(raw_words);
+        mask_unused_high_bits(schema, &mut self.scratch_words)?;
+        validate_component_words(schema, &self.scratch_words)?;
 
         let key = (entity, component);
         if let Some(entry) = self.entries.get_mut(&key) {
@@ -233,7 +236,14 @@ impl ShadowTable {
             let end = start + entry.word_len;
             let changed_mask = match self.words.get(start..end) {
                 Some(prev) => {
-                    diff_component_words(schema, prev, &canonical, ViewMask::ALL, ViewMask::ALL)?.0
+                    diff_component_words(
+                        schema,
+                        prev,
+                        &self.scratch_words,
+                        ViewMask::ALL,
+                        ViewMask::ALL,
+                    )?
+                    .0
                 }
                 None => u64::MAX,
             };
@@ -248,7 +258,7 @@ impl ShadowTable {
             self.global_rev = self.global_rev.saturating_add(1).max(1);
             let rev = self.global_rev;
             if let Some(dst) = self.words.get_mut(start..end) {
-                dst.copy_from_slice(&canonical);
+                dst.copy_from_slice(&self.scratch_words);
             }
 
             // Update per-view dirty revision for any changed field OR sleep-state transition.
@@ -276,13 +286,22 @@ impl ShadowTable {
             }
             let gen_val = self.next_history_gen.max(1);
             self.next_history_gen = gen_val.saturating_add(1);
-            entry.latest_handle =
-                Some(Self::archive_history(entry, gen_val, tick, rev, &canonical));
+            entry.latest_handle = Some(Self::archive_history(
+                entry,
+                gen_val,
+                tick,
+                rev,
+                &self.scratch_words,
+            ));
             Ok(rev)
         } else {
             self.global_rev = self.global_rev.saturating_add(1).max(1);
             let rev = self.global_rev;
-            let word_offset = self.alloc_word_span(&canonical);
+            let word_offset = Self::alloc_word_span_into(
+                &mut self.words,
+                &mut self.free_word_offsets,
+                &self.scratch_words,
+            );
 
             let mut entry = ShadowEntry {
                 word_offset,
@@ -304,7 +323,11 @@ impl ShadowTable {
             };
             let gen_val = self.alloc_history_gen();
             entry.latest_handle = Some(Self::archive_history(
-                &mut entry, gen_val, tick, rev, &canonical,
+                &mut entry,
+                gen_val,
+                tick,
+                rev,
+                &self.scratch_words,
             ));
             self.entries.insert(key, entry);
             Ok(rev)
@@ -317,17 +340,21 @@ impl ShadowTable {
         g
     }
 
-    fn alloc_word_span(&mut self, words: &[u32]) -> usize {
+    fn alloc_word_span_into(
+        arena: &mut Vec<u32>,
+        free_word_offsets: &mut BTreeMap<usize, Vec<usize>>,
+        words: &[u32],
+    ) -> usize {
         let len = words.len();
-        if let Some(free_list) = self.free_word_offsets.get_mut(&len)
+        if let Some(free_list) = free_word_offsets.get_mut(&len)
             && let Some(offset) = free_list.pop()
-            && let Some(dst) = self.words.get_mut(offset..offset + len)
+            && let Some(dst) = arena.get_mut(offset..offset + len)
         {
             dst.copy_from_slice(words);
             return offset;
         }
-        let offset = self.words.len();
-        self.words.extend_from_slice(words);
+        let offset = arena.len();
+        arena.extend_from_slice(words);
         offset
     }
 

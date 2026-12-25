@@ -35,6 +35,23 @@ ALLOWED_INTERNAL_DEPS: dict[str, set[str]] = {
     "reelback-relay": {"reelback-wire", "reelback-core"},
     "reelback-steam": {"reelback-wire", "reelback-core"},
     "reelback-webrtc": {"reelback-wire", "reelback-core"},
+    # Non-published stress testing, multi-transport loadgen, and benchmark harness crate.
+    "reelback-stress": {
+        "reelback",
+        "reelback-wire",
+        "reelback-core",
+        "reelback-simnet",
+        "reelback-baryx",
+        "reelback-relay",
+        "reelback-steam",
+        "reelback-webrtc",
+        "reelback-webtransport-native",
+        "reelback-ws",
+    },
+}
+
+STRESS_BENCH_CRATES: set[str] = {
+    "reelback-stress",
 }
 
 CORE_AND_FACADE_CRATES: set[str] = {
@@ -204,6 +221,10 @@ def check_crate_dag(errors: list[str]) -> None:
             banned |= publish_deps & SANS_IO_TRANSPORT_BANNED_EXTERNAL_DEPS
         elif pkg_name in WEB_TRANSPORT_CRATES:
             banned |= publish_deps & WEB_TRANSPORT_BANNED_EXTERNAL_DEPS
+        elif pkg_name in STRESS_BENCH_CRATES:
+            banned |= publish_deps & NATIVE_TRANSPORT_BANNED_EXTERNAL_DEPS
+            if data.get("package", {}).get("publish") is not False:
+                errors.append(f"[PUBLISH] `{pkg_name}` stress/bench crate must set `publish = false`")
 
         if banned:
             errors.append(f"[DEPS] `{pkg_name}` depends on banned crates: {sorted(banned)}")
@@ -221,6 +242,8 @@ def check_crate_dag(errors: list[str]) -> None:
         return 0 if not children else 1 + max(depth(c, trail | {node}) for c in children)
 
     for crate in graph:
+        if crate in STRESS_BENCH_CRATES:
+            continue
         d = depth(crate, set())
         if d > MAX_FACADE_DAG_DEPTH:
             errors.append(f"[DAG] `{crate}` depth is {d}, exceeding max {MAX_FACADE_DAG_DEPTH}")
@@ -258,7 +281,7 @@ def check_lockfile_transitive_purity(
         *((crate, core_banned, [None, "wasm32-unknown-unknown"]) for crate in sorted(CORE_AND_FACADE_CRATES) if crate != "reelback-derive"),
         ("reelback-derive", core_banned, [None]),
         *((crate, sans_io_banned, [None]) for crate in sorted(SANS_IO_TRANSPORT_CRATES)),
-        *((crate, native_banned, [None]) for crate in sorted(NATIVE_TRANSPORT_CRATES)),
+        *((crate, native_banned, [None]) for crate in sorted(NATIVE_TRANSPORT_CRATES | STRESS_BENCH_CRATES)),
         *((crate, web_banned, [None, "wasm32-unknown-unknown"]) for crate in sorted(WEB_TRANSPORT_CRATES)),
     ]
 

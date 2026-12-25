@@ -341,13 +341,10 @@ pub enum FastAckMessage {
 }
 
 impl FastAckMessage {
-    /// Encodes and wraps this ACK exclusively into a `Lane::UnreliableFast` message.
-    ///
-    /// Guarantees by construction that ACK traffic never pollutes `Lane::ReliableOrdered`.
-    pub fn into_fast_message(self) -> Result<OutboundMessage, EncodeError> {
-        let mut buf = [0u8; 32];
-        let mut w = BitWriter::new(&mut buf);
-        match self {
+    /// Encodes this ACK directly into a caller-provided slice without heap allocation.
+    pub fn encode_into(&self, dst: &mut [u8]) -> Result<usize, EncodeError> {
+        let mut w = BitWriter::new(dst);
+        match *self {
             Self::InputAck {
                 membership_epoch,
                 contiguous_through,
@@ -376,7 +373,15 @@ impl FastAckMessage {
                 w.write_bits_u64(component.0, 64)?;
             }
         }
-        let len = w.finish()?;
+        w.finish()
+    }
+
+    /// Encodes and wraps this ACK exclusively into a `Lane::UnreliableFast` message.
+    ///
+    /// Guarantees by construction that ACK traffic never pollutes `Lane::ReliableOrdered`.
+    pub fn into_fast_message(self) -> Result<OutboundMessage, EncodeError> {
+        let mut buf = [0u8; 32];
+        let len = self.encode_into(&mut buf)?;
         let payload = buf.get(..len).ok_or(EncodeError::BufferFull)?.to_vec();
         Ok(OutboundMessage {
             lane: Lane::UnreliableFast,

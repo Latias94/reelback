@@ -1,0 +1,431 @@
+//! Cross-Architecture Golden Determinism Parity Vector.
+//!
+//! Executes a fixed deterministic 3D scene exercising `verim` FP guard, `reelback-wire` bit-packed
+//! inputs + dyadic transforms, `baryx-3d` (16 rigid bodies + `CharacterVirtual3d` +
+//! `VehicleController3d`), `reelback-core` forced rollbacks + `SettledPrefixLog`, and
+//! `BARYXWLD v1` portable checkpoint round-trip.
+//!
+//! Must produce the exact identical 256-bit BLAKE3 digest across Windows x86_64 MSVC,
+//! Linux x86_64, macOS ARM64, and `wasm32-unknown-unknown`.
+
+use std::collections::BTreeMap;
+
+use baryx_3d::{
+    BodyDesc3d, BodyId, Box3d, CommandBuffer3d, HalfSpace3d, PhysicsError, Shape3d, ShapeDesc3d,
+    Sphere3d, Vec3, World3d,
+};
+use baryx_character::{CharacterSettings3d, CharacterVirtual3d, UpdateSettings};
+use baryx_vehicle::{VehicleController3d, VehicleDesc3d, VehicleInput, WheelDesc3d};
+use reelback::RoomPreset;
+use reelback::core::{
+    BeforeFrame, CheckpointDelayPolicy, CompletedTick, EntityKey, NetworkEntityId,
+    NoopTelemetrySink, PortableCheckpoint, RepeatLastInputPredictor, RollbackBackend,
+    RollbackSession,
+};
+use reelback::wire::{BitReader, BitWriter, DyadicAxisConfig, dyadic_residual, q_abs_from_f64};
+use reelback_baryx::{BaryxCapacityParity, BaryxError, BaryxHost3d, BaryxSimDriver3d};
+
+const GOLDEN_TICKS: u64 = 180;
+const GOLDEN_MATCH_SEED: u64 = 0x5245_454C_474F_4C44;
+
+// Pinned cross-architecture 256-bit BLAKE3 digest verified across Windows x86_64 MSVC,
+// Linux x86_64 (WSL), and macOS ARM64.
+const PINNED_GOLDEN_DIGEST_HEX: Option<&str> =
+    Some("a2b773d127c50accbf97a4dafa5c954da4fe6f63c7822a00d8773b9117fd8ae0");
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct GoldenInput {
+    throttle: i8,
+    steer: i8,
+    move_x: i8,
+    move_z: i8,
+}
+
+struct GoldenDriver {
+    character: CharacterVirtual3d,
+    vehicle: VehicleController3d,
+    commands: CommandBuffer3d,
+}
+
+impl GoldenDriver {
+    fn build() -> BaryxHost3d<Self> {
+        let mut world = World3d::new();
+        let floor = world
+            .create_body(BodyDesc3d::static_at(Vec3::ZERO))
+            .unwrap();
+        world
+            .attach_shape(
+                floor,
+                ShapeDesc3d::new(Shape3d::HalfSpace(
+                    HalfSpace3d::try_new(Vec3::Y, 0.0).unwrap(),
+                )),
+            )
+            .unwrap();
+
+        let vehicle_key = EntityKey::new(NetworkEntityId::new(1).unwrap(), 0);
+        let mut chassis_desc = BodyDesc3d::dynamic_at(Vec3::new(0.0, 1.0, 0.0));
+        chassis_desc.user_data = vehicle_key.network_id.get();
+        let chassis = world.create_body(chassis_desc).unwrap();
+        let mut hull = ShapeDesc3d::new(Shape3d::Box(
+            Box3d::try_new(Vec3::new(0.8, 0.25, 1.5)).unwrap(),
+        ));
+        hull.density = 500.0;
+        world.attach_shape(chassis, hull).unwrap();
+        let wheels = [(-0.8, 1.1), (0.8, 1.1), (-0.8, -1.1), (0.8, -1.1)]
+            .map(|(x, z)| WheelDesc3d::new(Vec3::new(x, 0.0, z)));
+        let vehicle = VehicleController3d::register(
+            &mut world,
+            1,
+            chassis,
+            VehicleDesc3d::new(wheels.into()),
+        )
+        .unwrap();
+
+        world.sync_queries().unwrap();
+        let character =
+            CharacterVirtual3d::new(CharacterSettings3d::default(), Vec3::new(5.0, 1.2, 0.0))
+                .unwrap();
+
+        let mut host = BaryxHost3d::new(
+            world,
+            Self {
+                character,
+                vehicle,
+                commands: CommandBuffer3d::default(),
+            },
+            1.0 / 60.0,
+        );
+        host.bind_existing_body(vehicle_key, chassis).unwrap();
+
+        for i in 0..16u64 {
+            let key = EntityKey::new(NetworkEntityId::new(100 + i).unwrap(), 0);
+            let row = (i / 4) as f32;
+            let col = (i % 4) as f32;
+            let pos = Vec3::new(-3.0 + col * 2.0, 0.6 + row * 1.05, 5.0 + row * 1.6);
+            let id = host
+                .create_replicated_body(key, BodyDesc3d::dynamic_at(pos))
+                .unwrap();
+            let shape = if i % 2 == 0 {
+                Shape3d::Box(Box3d::try_new(Vec3::splat(0.45)).unwrap())
+            } else {
+                Shape3d::Sphere(Sphere3d::try_new(0.45).unwrap())
+            };
+            host.world_mut()
+                .attach_shape(id, ShapeDesc3d::new(shape))
+                .unwrap();
+        }
+
+        host.reserve_capacity_parity(BaryxCapacityParity {
+            bodies: 64,
+            shapes: 128,
+            pairs: 256,
+            pages: 64,
+        })
+        .unwrap();
+        host
+    }
+}
+
+impl BaryxSimDriver3d for GoldenDriver {
+    type Input = GoldenInput;
+    type ExtraSnapshot = Vec<u8>;
+
+    fn step_world(
+        &mut self,
+        world: &mut World3d,
+        _entities: &BTreeMap<EntityKey, BodyId>,
+        frame: BeforeFrame,
+        dt: f32,
+        inputs: &[Self::Input],
+    ) -> Result<(), PhysicsError> {
+        let p0 = inputs.first().copied().unwrap_or_default();
+        let p1 = inputs.get(1).copied().unwrap_or_default();
+
+        world.sync_queries()?;
+        self.character.set_relative_velocity(Vec3::new(
+            f32::from(p1.move_x) * 0.08,
+            0.0,
+            f32::from(p1.move_z) * 0.08,
+        ))?;
+        self.commands.clear(frame.get());
+        self.character.extended_update(
+            dt,
+            Vec3::new(0.0, -9.81, 0.0),
+            UpdateSettings::default(),
+            &world.query_view()?,
+            &mut self.commands,
+        )?;
+        world.apply_batch_ordered(core::slice::from_mut(&mut self.commands))?;
+
+        let vin = VehicleInput {
+            throttle: f32::from(p0.throttle) * 0.01,
+            steer: f32::from(p0.steer) * 0.01,
+            ..VehicleInput::default()
+        };
+        self.vehicle.prepare_step(world, dt, vin)?;
+        world.step(dt)
+    }
+
+    fn capture_extra(&self, slot: &mut Option<Self::ExtraSnapshot>) {
+        let buf = slot.get_or_insert_with(Vec::new);
+        self.character.capture_state(buf);
+    }
+
+    fn restore_extra(&mut self, snapshot: &Self::ExtraSnapshot) -> Result<(), PhysicsError> {
+        self.character.restore_state(snapshot)
+    }
+
+    fn extra_digest(&self) -> Option<[u8; 32]> {
+        let mut raw = Vec::new();
+        self.character.capture_state(&mut raw);
+        let mut h = blake3::Hasher::new();
+        h.update(b"reelback.golden.char.v1");
+        h.update(&raw);
+        Some(*h.finalize().as_bytes())
+    }
+
+    fn encode_extra(&self, out: &mut Vec<u8>) -> Result<(), BaryxError> {
+        self.character.capture_state(out);
+        Ok(())
+    }
+
+    fn decode_extra(&mut self, bytes: &[u8]) -> Result<(), BaryxError> {
+        self.character.restore_state(bytes)?;
+        Ok(())
+    }
+}
+
+fn golden_input(player: usize, step: u64) -> GoldenInput {
+    if player == 0 {
+        GoldenInput {
+            throttle: if (step / 30) % 3 == 2 { 20 } else { 75 },
+            steer: if (step / 20).is_multiple_of(2) {
+                28
+            } else {
+                -28
+            },
+            move_x: 0,
+            move_z: 0,
+        }
+    } else {
+        GoldenInput {
+            throttle: 0,
+            steer: 0,
+            move_x: if (step / 18).is_multiple_of(2) {
+                40
+            } else {
+                -40
+            },
+            move_z: if (step / 27).is_multiple_of(2) {
+                32
+            } else {
+                -24
+            },
+        }
+    }
+}
+
+fn wire_roundtrip_input(inp: GoldenInput) -> GoldenInput {
+    let mut buf = [0u8; 8];
+    let mut w = BitWriter::new(&mut buf);
+    w.write_bits(u32::from(inp.throttle as u8), 8).unwrap();
+    w.write_bits(u32::from(inp.steer as u8), 8).unwrap();
+    w.write_bits(u32::from(inp.move_x as u8), 8).unwrap();
+    w.write_bits(u32::from(inp.move_z as u8), 8).unwrap();
+    let len = w.finish().unwrap();
+    let mut r = BitReader::new(&buf[..len]);
+    let out = GoldenInput {
+        throttle: r.read_bits(8).unwrap() as u8 as i8,
+        steer: r.read_bits(8).unwrap() as u8 as i8,
+        move_x: r.read_bits(8).unwrap() as u8 as i8,
+        move_z: r.read_bits(8).unwrap() as u8 as i8,
+    };
+    r.finish().unwrap();
+    out
+}
+
+fn hex_encode(bytes: &[u8; 32]) -> String {
+    let mut out = String::with_capacity(64);
+    for &b in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+#[test]
+fn cross_arch_golden_determinism_parity_vector() {
+    let pred = RepeatLastInputPredictor;
+    let mut sink = NoopTelemetrySink;
+
+    // 1. Direct zero-rollback reference timeline + wire-quantized dyadic transcript digest.
+    let preset = RoomPreset::try_arena_rollback(2, 0, GOLDEN_MATCH_SEED).unwrap();
+    let mut ref_host = GoldenDriver::build();
+    let mut ref_sess: RollbackSession<_, _, ()> =
+        RollbackSession::new(preset.rollback, GoldenInput::default()).unwrap();
+    ref_sess.initialize_from_host(&mut ref_host).unwrap();
+    let initial_frames: Vec<BeforeFrame> = ref_sess.local_sent_history().keys().copied().collect();
+    for f in initial_frames {
+        ref_sess.receive_remote_input(1, f, GoldenInput::default());
+    }
+
+    let axis = DyadicAxisConfig {
+        frac_bits: 10,
+        cell_bits: 18,
+        cell_min: -512,
+        cell_max: 511,
+    };
+    let mut wire_hasher = blake3::Hasher::new();
+    wire_hasher.update(b"reelback.golden.wire_dyadic.v1");
+    let mut prev_q = 0i64;
+
+    let mut p0_log = BTreeMap::new();
+    let mut p1_log = BTreeMap::new();
+    for (&f, &v) in ref_sess.local_sent_history() {
+        p0_log.insert(f, v);
+        p1_log.insert(f, GoldenInput::default());
+    }
+
+    for t in 0..GOLDEN_TICKS {
+        let i0 = wire_roundtrip_input(golden_input(0, t));
+        let i1 = wire_roundtrip_input(golden_input(1, t));
+        let (tf, _) = ref_sess.submit_local_input(i0).unwrap();
+        p0_log.insert(tf, i0);
+        p1_log.insert(tf, i1);
+        ref_sess.receive_remote_input(1, tf, i1);
+        ref_sess
+            .execute_advance(&mut ref_host, &pred, &mut sink)
+            .unwrap();
+
+        let vid = ref_host
+            .body_id(EntityKey::new(NetworkEntityId::new(1).unwrap(), 0))
+            .unwrap();
+        let tf_v = ref_host.world().body_transform(vid).unwrap();
+        let qx = q_abs_from_f64(f64::from(tf_v.p.x) + 50_000.0, axis.frac_bits).unwrap();
+        let dq = dyadic_residual(prev_q, qx).unwrap();
+        prev_q = qx;
+        wire_hasher.update(&qx.to_le_bytes());
+        wire_hasher.update(&dq.to_le_bytes());
+    }
+    let _ = ref_sess
+        .execute_reconcile(&mut ref_host, &pred, &mut sink)
+        .unwrap();
+    assert_eq!(
+        ref_sess.frontier().committed,
+        Some(CompletedTick(GOLDEN_TICKS - 1))
+    );
+    let ref_state_digest = ref_host.state_digest().unwrap();
+    let ref_prefix = ref_sess.settled_log().running_prefix();
+
+    // 2. Rollback timeline (delays remote inputs by 6 frames to force frequent multi-frame rollbacks)
+    //    AND mid-match `BARYXWLD v1` portable checkpoint hot-join at tick 90!
+    let mut rb_host = GoldenDriver::build();
+    let mut rb_sess: RollbackSession<_, _, ()> =
+        RollbackSession::new(preset.rollback, GoldenInput::default()).unwrap();
+    rb_sess.initialize_from_host(&mut rb_host).unwrap();
+
+    let mut hj_host = GoldenDriver::build();
+    let mut hj_sess: RollbackSession<_, _, ()> =
+        RollbackSession::new(preset.rollback, GoldenInput::default()).unwrap();
+    let mut hj_joined = false;
+    let mut ckpt_digest = [0u8; 32];
+
+    for t in 0..GOLDEN_TICKS {
+        let i0 = wire_roundtrip_input(golden_input(0, t));
+        let _ = rb_sess.submit_local_input(i0).unwrap();
+        // Deliver remote input delayed by 6 frames to force continuous rollbacks.
+        if t >= 6 {
+            let deliver_f = BeforeFrame(t - 6);
+            if let Some(&inp1) = p1_log.get(&deliver_f) {
+                rb_sess.receive_remote_input(1, deliver_f, inp1);
+            }
+        }
+        rb_sess
+            .execute_advance(&mut rb_host, &pred, &mut sink)
+            .unwrap();
+
+        if !hj_joined && rb_sess.frontier().committed.is_some_and(|c| c.get() >= 90) {
+            let mut ckpt_bytes = Vec::new();
+            let (ckpt_f, anchor) = rb_sess
+                .export_confirmed_portable_checkpoint(&mut rb_host, &mut ckpt_bytes, &mut sink)
+                .unwrap();
+            ckpt_digest = *blake3::hash(&ckpt_bytes).as_bytes();
+            let installed = hj_sess
+                .apply_portable_checkpoint(
+                    &mut hj_host,
+                    &ckpt_bytes,
+                    Some(anchor),
+                    CheckpointDelayPolicy::NoLocalSeed,
+                    &mut sink,
+                )
+                .unwrap();
+            assert_eq!(installed, ckpt_f);
+            hj_joined = true;
+            // Also verify direct `PortableCheckpoint` round-trip bytes consistency.
+            let mut direct_bytes = Vec::new();
+            hj_host.encode_checkpoint(&mut direct_bytes).unwrap();
+            assert!(!direct_bytes.is_empty());
+        }
+    }
+    // Deliver remaining delayed remote inputs and settle rb_sess.
+    for (&f, &inp1) in &p1_log {
+        rb_sess.receive_remote_input(1, f, inp1);
+    }
+    let _ = rb_sess
+        .execute_reconcile(&mut rb_host, &pred, &mut sink)
+        .unwrap();
+
+    // Advance hot-joined peer tick-by-tick from `hj_ckpt_frame` to `GOLDEN_TICKS` so `InputQueue`
+    // stays within its bounded ring capacity just like live wire streaming.
+    assert!(hj_joined);
+    while hj_sess.current_frame().get() < GOLDEN_TICKS {
+        let f = hj_sess.current_frame();
+        if let Some(&i0) = p0_log.get(&f) {
+            hj_sess.receive_remote_input(0, f, i0);
+        }
+        if let Some(&i1) = p1_log.get(&f) {
+            hj_sess.receive_remote_input(1, f, i1);
+        }
+        hj_sess
+            .execute_advance(&mut hj_host, &pred, &mut sink)
+            .unwrap();
+    }
+    let _ = hj_sess
+        .execute_reconcile(&mut hj_host, &pred, &mut sink)
+        .unwrap();
+
+    assert_eq!(
+        rb_host.state_digest().unwrap(),
+        ref_state_digest,
+        "rollback timeline diverged from reference"
+    );
+    assert_eq!(
+        hj_host.state_digest().unwrap(),
+        ref_state_digest,
+        "BARYXWLD v1 hot-join timeline diverged from reference"
+    );
+    assert_eq!(rb_sess.settled_log().running_prefix(), ref_prefix);
+    assert_eq!(hj_sess.settled_log().running_prefix(), ref_prefix);
+
+    let mut composite = blake3::Hasher::new();
+    composite.update(b"reelback.cross_arch_golden.v1");
+    composite.update(&ref_state_digest);
+    composite.update(&ref_prefix);
+    composite.update(wire_hasher.finalize().as_bytes());
+    composite.update(&ckpt_digest);
+    let final_hex = hex_encode(composite.finalize().as_bytes());
+
+    if std::env::var("REELBACK_PRINT_GOLDEN").is_ok() {
+        eprintln!("REELBACK_GOLDEN_DIGEST={final_hex}");
+    }
+
+    if let Some(pinned) = PINNED_GOLDEN_DIGEST_HEX {
+        assert_eq!(
+            final_hex,
+            pinned,
+            "Cross-architecture determinism mismatch! arch={} os={}",
+            std::env::consts::ARCH,
+            std::env::consts::OS
+        );
+    }
+}

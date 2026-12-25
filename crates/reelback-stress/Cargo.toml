@@ -1,0 +1,40 @@
+[package]
+name = "reelback-stress"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+description = "Isolated non-published stress-testing, micro/Iris benchmark harness, and real multi-transport mixed load generator for Reelback."
+
+[dependencies]
+reelback-core = { workspace = true, features = ["std", "verim"] }
+reelback-webrtc = { workspace = true }
+reelback-webtransport-native = { workspace = true }
+reelback-ws = { workspace = true }
+tokio = { workspace = true, features = ["rt-multi-thread", "net", "sync", "time", "macros"] }
+
+[dev-dependencies]
+reelback = { version = "0.1.0", path = "../..", features = ["std", "simnet", "baryx-3d", "baryx-character", "baryx-vehicle", "baryx-f64"] }
+reelback-wire = { workspace = true, features = ["std", "verim"] }
+reelback-simnet = { workspace = true, features = ["std"] }
+reelback-baryx = { workspace = true, features = ["std", "3d", "character", "vehicle", "f64-world"] }
+reelback-steam = { workspace = true }
+baryx-3d = { workspace = true, features = ["std", "f64-world"] }
+baryx-character = { workspace = true, features = ["std", "3d"] }
+baryx-vehicle = { workspace = true, features = ["std"] }
+
+[[bench]]
+name = "micro_hotpath"
+harness = false
+
+[[bench]]
+name = "iris_fanout"
+harness = false
+
+[[bin]]
+name = "reelback_loadgen"
+path = "src/bin/reelback_loadgen.rs"
+
+[lints]
+workspace = true

@@ -21,6 +21,9 @@ cargo clippy --target wasm32-unknown-unknown -p reelback-webtransport-web -- -D 
 ```
 
 For fast inner-loop test feedback, run `cargo nextest run --workspace --profile fast`.
+For release benchmarks and real multi-transport load testing, run `cargo bench -p reelback-stress`
+and `cargo run --release -p reelback-stress --bin reelback_loadgen` (scale VOPR DST sweeps via
+`REELBACK_DST_SEEDS=<N>` or reproduce one seed via `REELBACK_DST_SEED=<u64|0xhex>`).
 
 ## Hard Repository Invariants
 

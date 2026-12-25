@@ -23,6 +23,7 @@ members = [
     "crates/reelback-derive",
     "crates/reelback-steam",
     "crates/reelback-webrtc",
+    "crates/reelback-stress",
 ]
 
 [workspace.package]
@@ -46,7 +47,11 @@ reelback-wire = { version = "0.1.0", path = "crates/reelback-wire", default-feat
 reelback-core = { version = "0.1.0", path = "crates/reelback-core", default-features = false }
 reelback-simnet = { version = "0.1.0", path = "crates/reelback-simnet", default-features = false }
 reelback-baryx = { version = "0.1.0", path = "crates/reelback-baryx", default-features = false }
+reelback-relay = { version = "0.1.0", path = "crates/reelback-relay", default-features = false }
+reelback-steam = { version = "0.1.0", path = "crates/reelback-steam", default-features = false }
+reelback-webrtc = { version = "0.1.0", path = "crates/reelback-webrtc" }
 reelback-webtransport-native = { version = "0.1.0", path = "crates/reelback-webtransport-native" }
+reelback-ws = { version = "0.1.0", path = "crates/reelback-ws" }
 reelback-derive = { version = "0.1.0", path = "crates/reelback-derive" }
 blake3 = { version = "1.8.9", default-features = false, features = ["pure"] }
 proc-macro2 = "1.0.107"
@@ -97,6 +102,7 @@ reelback-derive = { workspace = true, optional = true }
 [dev-dependencies]
 blake3 = { workspace = true }
 reelback-simnet = { workspace = true }
+reelback-relay = { workspace = true }
 reelback-baryx = { workspace = true, features = ["3d", "character", "vehicle", "f64-world"] }
 baryx-3d = { workspace = true, features = ["std", "f64-world"] }
 baryx-character = { workspace = true, features = ["std", "3d"] }

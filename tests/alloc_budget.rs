@@ -1,0 +1,390 @@
+//! Process-isolated zero-allocation hot-path verification gate (`CountingAlloc`).
+//!
+//! Runs safely under both `cargo nextest run` (one OS process per test) and single-process
+//! `cargo test --test alloc_budget` via `ALLOC_LOCK` serialization. Every assertion verifies
+//! that warmed-up hot paths perform strictly zero heap allocations.
+
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::collections::BTreeMap;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+use baryx_3d::{
+    BodyDesc3d, BodyId, Box3d, HalfSpace3d, PhysicsError, Shape3d, ShapeDesc3d, Sphere3d, Vec3,
+    World3d,
+};
+use reelback::core::{
+    BeforeFrame, CompletedTick, EntityKey, FastAckMessage, NetworkEntityId, NonDestructiveOutcome,
+    NonDestructiveReconcile, ReconcileKinematics, RollbackBackend, ShadowTable,
+};
+use reelback::wire::{
+    BitMeasure, BitReader, BitWriter, BudgetTracker, ComponentSchema, DecodeBudget,
+    DyadicAxisConfig, FieldDesc, FieldKind, SchemaTable, ViewMask, decode_component,
+    encode_component_delta, encode_component_full, q_abs_from_f64,
+};
+use reelback_baryx::{BaryxCapacityParity, BaryxHost3d, BaryxSimDriver3d};
+
+struct CountingAlloc;
+
+static TRACKING: AtomicBool = AtomicBool::new(false);
+static ALLOC_COUNT: AtomicUsize = AtomicUsize::new(0);
+static ALLOC_BYTES: AtomicUsize = AtomicUsize::new(0);
+static ALLOC_LOCK: Mutex<()> = Mutex::new(());
+
+// SAFETY: Delegates directly to `std::alloc::System` while incrementing relaxed atomic counters.
+// Never invokes allocating std facilities inside `alloc`/`dealloc`/`realloc`.
+unsafe impl GlobalAlloc for CountingAlloc {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        if TRACKING.load(Ordering::Relaxed) {
+            ALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
+            ALLOC_BYTES.fetch_add(layout.size(), Ordering::Relaxed);
+        }
+        // SAFETY: Preconditions forwarded verbatim from `GlobalAlloc::alloc`.
+        unsafe { System.alloc(layout) }
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        // SAFETY: Preconditions forwarded verbatim from `GlobalAlloc::dealloc`.
+        unsafe { System.dealloc(ptr, layout) }
+    }
+
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        if TRACKING.load(Ordering::Relaxed) {
+            ALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
+            ALLOC_BYTES.fetch_add(layout.size(), Ordering::Relaxed);
+        }
+        // SAFETY: Preconditions forwarded verbatim from `GlobalAlloc::alloc_zeroed`.
+        unsafe { System.alloc_zeroed(layout) }
+    }
+
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        if TRACKING.load(Ordering::Relaxed) {
+            ALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
+            ALLOC_BYTES.fetch_add(new_size, Ordering::Relaxed);
+        }
+        // SAFETY: Preconditions forwarded verbatim from `GlobalAlloc::realloc`.
+        unsafe { System.realloc(ptr, layout, new_size) }
+    }
+}
+
+#[global_allocator]
+static GLOBAL: CountingAlloc = CountingAlloc;
+
+#[track_caller]
+fn measure_allocs<T>(f: impl FnOnce() -> T) -> (T, usize, usize) {
+    let _guard = ALLOC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    ALLOC_COUNT.store(0, Ordering::SeqCst);
+    ALLOC_BYTES.store(0, Ordering::SeqCst);
+    TRACKING.store(true, Ordering::SeqCst);
+    let out = f();
+    TRACKING.store(false, Ordering::SeqCst);
+    let count = ALLOC_COUNT.load(Ordering::SeqCst);
+    let bytes = ALLOC_BYTES.load(Ordering::SeqCst);
+    (out, count, bytes)
+}
+
+const POS_AXIS: DyadicAxisConfig = DyadicAxisConfig {
+    frac_bits: 10,
+    cell_bits: 18,
+    cell_min: -512,
+    cell_max: 511,
+};
+
+static HOT_SCHEMA_FIELDS: [FieldDesc; 5] = [
+    FieldDesc::new("px", FieldKind::DyadicI64(POS_AXIS))
+        .with_view(ViewMask::PUBLIC)
+        .with_residual_bits(12),
+    FieldDesc::new("py", FieldKind::DyadicI64(POS_AXIS))
+        .with_view(ViewMask::PUBLIC)
+        .with_residual_bits(12),
+    FieldDesc::new("pz", FieldKind::DyadicI64(POS_AXIS))
+        .with_view(ViewMask::PUBLIC)
+        .with_residual_bits(12),
+    FieldDesc::new("hp", FieldKind::BoundedU32 { min: 0, max: 1023 })
+        .with_view(ViewMask::PUBLIC)
+        .with_residual_bits(4),
+    FieldDesc::new("ammo", FieldKind::BoundedU32 { min: 0, max: 255 }).with_view(ViewMask::OWNER),
+];
+
+fn pack_hot_words(pos: [i64; 3], hp: u32, ammo: u32) -> [u32; 8] {
+    let p0 = pos[0] as u64;
+    let p1 = pos[1] as u64;
+    let p2 = pos[2] as u64;
+    [
+        p0 as u32,
+        (p0 >> 32) as u32,
+        p1 as u32,
+        (p1 >> 32) as u32,
+        p2 as u32,
+        (p2 >> 32) as u32,
+        hp,
+        ammo,
+    ]
+}
+
+fn check_wire_bitcodec_schema_and_fast_ack_zero_alloc() {
+    let schema = ComponentSchema::new("HotTransform", 1, &HOT_SCHEMA_FIELDS).unwrap();
+    let base_words = pack_hot_words(
+        [
+            q_abs_from_f64(10_250.5, POS_AXIS.frac_bits).unwrap(),
+            q_abs_from_f64(42.25, POS_AXIS.frac_bits).unwrap(),
+            q_abs_from_f64(-8_192.125, POS_AXIS.frac_bits).unwrap(),
+        ],
+        100,
+        30,
+    );
+    let next_words = pack_hot_words(
+        [
+            q_abs_from_f64(10_250.6, POS_AXIS.frac_bits).unwrap(),
+            q_abs_from_f64(42.25, POS_AXIS.frac_bits).unwrap(),
+            q_abs_from_f64(-8_192.0, POS_AXIS.frac_bits).unwrap(),
+        ],
+        98,
+        29,
+    );
+
+    let mut wire_buf = [0u8; 128];
+    let mut ack_buf = [0u8; 64];
+    let mut decoded_words = [0u32; 8];
+
+    let (_, allocs, bytes) = measure_allocs(|| {
+        for i in 0..256u32 {
+            // 1. Raw BitWriter / BitReader / BitMeasure
+            let mut m = BitMeasure::new();
+            m.measure_bits(12).unwrap();
+            m.measure_var_u32(i * 17, 10_000).unwrap();
+            assert!(m.bits_measured() > 0);
+
+            let mut w = BitWriter::new(&mut wire_buf);
+            w.write_bits(i, 12).unwrap();
+            w.write_var_u32(i * 17, 10_000).unwrap();
+            w.write_bits_u64(0x1234_5678_9ABC_DEF0, 64).unwrap();
+            let raw_len = w.finish().unwrap();
+
+            let mut r = BitReader::new(&wire_buf[..raw_len]);
+            assert_eq!(r.read_bits(12).unwrap(), i);
+            assert_eq!(r.read_var_u32(10_000).unwrap(), i * 17);
+            assert_eq!(r.read_bits_u64(64).unwrap(), 0x1234_5678_9ABC_DEF0);
+            r.finish().unwrap();
+
+            // 2. Schema full + residual delta encode/decode
+            let mut w_full = BitWriter::new(&mut wire_buf);
+            encode_component_full(&schema, &base_words, ViewMask::PUBLIC, &mut w_full).unwrap();
+            let full_len = w_full.finish().unwrap();
+
+            let mut r_full = BitReader::new(&wire_buf[..full_len]);
+            let mut budget = BudgetTracker::new(DecodeBudget::default());
+            decode_component(
+                &schema,
+                None,
+                ViewMask::PUBLIC,
+                &mut r_full,
+                &mut budget,
+                &mut decoded_words,
+            )
+            .unwrap();
+            r_full.finish().unwrap();
+
+            let mut w_delta = BitWriter::new(&mut wire_buf);
+            encode_component_delta(
+                &schema,
+                &base_words,
+                &next_words,
+                ViewMask::PUBLIC.union(ViewMask::OWNER),
+                ViewMask::PUBLIC,
+                true,
+                &mut w_delta,
+            )
+            .unwrap();
+            let delta_len = w_delta.finish().unwrap();
+
+            let mut r_delta = BitReader::new(&wire_buf[..delta_len]);
+            let mut budget = BudgetTracker::new(DecodeBudget::default());
+            decode_component(
+                &schema,
+                Some(&base_words),
+                ViewMask::PUBLIC.union(ViewMask::OWNER),
+                &mut r_delta,
+                &mut budget,
+                &mut decoded_words,
+            )
+            .unwrap();
+            r_delta.finish().unwrap();
+
+            // 3. FastAckMessage encode/decode into caller buffer
+            let ack = FastAckMessage::InputAck {
+                membership_epoch: 1,
+                contiguous_through: Some(BeforeFrame(u64::from(i) + 10)),
+                selective_bitmap: 0x00FF_00AA_5500_0001,
+            };
+            let ack_len = ack.encode_into(&mut ack_buf).unwrap();
+            let decoded_ack = FastAckMessage::decode(&ack_buf[..ack_len]).unwrap();
+            assert_eq!(decoded_ack, ack);
+        }
+    });
+
+    assert_eq!(
+        allocs, 0,
+        "wire hot path must perform 0 heap allocations (saw {allocs} allocs, {bytes} bytes)"
+    );
+}
+
+fn check_shadow_table_warm_upsert_zero_alloc() {
+    let schema = ComponentSchema::new("HotTransform", 1, &HOT_SCHEMA_FIELDS).unwrap();
+    let comp_id = schema.id();
+    let mut table = SchemaTable::new();
+    table.register(schema).unwrap();
+
+    let mut shadow = ShadowTable::new();
+    let entities: Vec<EntityKey> = (1..=64u64)
+        .map(|id| EntityKey::new(NetworkEntityId::new(id).unwrap(), 0))
+        .collect();
+
+    // Warm up entries first (initial insert allocates arena & history rings).
+    for (idx, &e) in entities.iter().enumerate() {
+        let w = pack_hot_words([idx as i64 * 1024, 512, -(idx as i64) * 512], 100, 12);
+        shadow
+            .upsert(&table, e, comp_id, CompletedTick(0), &w, false)
+            .unwrap();
+    }
+
+    let (_, allocs, bytes) = measure_allocs(|| {
+        for tick in 1..=32u64 {
+            for (idx, &e) in entities.iter().enumerate() {
+                let w = pack_hot_words(
+                    [
+                        idx as i64 * 1024 + tick as i64 * 8,
+                        512,
+                        -(idx as i64) * 512 + tick as i64 * 4,
+                    ],
+                    100 - (tick as u32 % 5),
+                    12,
+                );
+                shadow
+                    .upsert(&table, e, comp_id, CompletedTick(tick), &w, false)
+                    .unwrap();
+            }
+        }
+    });
+
+    assert_eq!(
+        allocs, 0,
+        "warm ShadowTable::upsert must perform 0 heap allocations (saw {allocs} allocs, {bytes} bytes)"
+    );
+}
+
+struct ZeroAllocDriver;
+
+impl BaryxSimDriver3d for ZeroAllocDriver {
+    type Input = i8;
+    type ExtraSnapshot = ();
+
+    fn step_world(
+        &mut self,
+        world: &mut World3d,
+        _entities: &BTreeMap<EntityKey, BodyId>,
+        _frame: BeforeFrame,
+        dt: f32,
+        _inputs: &[Self::Input],
+    ) -> Result<(), PhysicsError> {
+        world.step(dt)
+    }
+
+    fn capture_extra(&self, _slot: &mut Option<Self::ExtraSnapshot>) {}
+
+    fn restore_extra(&mut self, _snapshot: &Self::ExtraSnapshot) -> Result<(), PhysicsError> {
+        Ok(())
+    }
+}
+
+fn check_baryx3d_warm_cow_and_sleeping_reconcile_zero_alloc() {
+    let mut world = World3d::new();
+    let floor = world
+        .create_body(BodyDesc3d::static_at(Vec3::ZERO))
+        .unwrap();
+    world
+        .attach_shape(
+            floor,
+            ShapeDesc3d::new(Shape3d::HalfSpace(
+                HalfSpace3d::try_new(Vec3::Y, 0.0).unwrap(),
+            )),
+        )
+        .unwrap();
+
+    let mut host = BaryxHost3d::new(world, ZeroAllocDriver, 1.0 / 60.0);
+    let mut keys = Vec::new();
+    for i in 0..32u64 {
+        let key = EntityKey::new(NetworkEntityId::new(10 + i).unwrap(), 0);
+        let x = (i % 8) as f32 * 2.0 - 7.0;
+        let z = (i / 8) as f32 * 2.0 - 3.0;
+        let id = host
+            .create_replicated_body(key, BodyDesc3d::dynamic_at(Vec3::new(x, 0.5, z)))
+            .unwrap();
+        let shape = if i % 2 == 0 {
+            Shape3d::Box(Box3d::try_new(Vec3::splat(0.45)).unwrap())
+        } else {
+            Shape3d::Sphere(Sphere3d::try_new(0.45).unwrap())
+        };
+        host.world_mut()
+            .attach_shape(id, ShapeDesc3d::new(shape))
+            .unwrap();
+        keys.push(key);
+    }
+    host.reserve_capacity_parity(BaryxCapacityParity {
+        bodies: 64,
+        shapes: 128,
+        pairs: 256,
+        pages: 64,
+    })
+    .unwrap();
+
+    // Settle all bodies into sleep first so sleeping reconcile can also be verified.
+    for t in 0..240u64 {
+        host.step(BeforeFrame(t), &[0]).unwrap();
+    }
+    let sleep_key = keys[0];
+    let sleep_id = host.body_id(sleep_key).unwrap();
+    assert!(
+        !host.world().is_body_awake(sleep_id).unwrap(),
+        "body 0 must be asleep after settling"
+    );
+    let tf = host.world().body_transform(sleep_id).unwrap();
+    let target = ReconcileKinematics {
+        position: [f64::from(tf.p.x), f64::from(tf.p.y), f64::from(tf.p.z)],
+        rotation: [tf.q.x, tf.q.y, tf.q.z, tf.q.w],
+        linear_velocity: [0.0; 3],
+        angular_velocity: [0.0; 3],
+        authoritative_sleeping: true,
+    };
+
+    // Warm up two snapshot ring slots once.
+    let mut slot_a = None;
+    let mut slot_b = None;
+    host.capture(&mut slot_a).unwrap();
+    host.capture(&mut slot_b).unwrap();
+    host.restore(slot_a.as_ref().unwrap()).unwrap();
+
+    let (_, allocs, bytes) = measure_allocs(|| {
+        for _ in 0..64 {
+            host.capture(&mut slot_a).unwrap();
+            host.capture(&mut slot_b).unwrap();
+            host.restore(slot_a.as_ref().unwrap()).unwrap();
+            let outcome = host.reconcile_entity(sleep_key, &target).unwrap();
+            assert_eq!(outcome, NonDestructiveOutcome::SkippedNoOp);
+        }
+    });
+
+    assert_eq!(
+        allocs, 0,
+        "warm BaryxHost3d capture/restore/sleeping-reconcile must perform 0 heap allocations (saw {allocs} allocs, {bytes} bytes)"
+    );
+}
+
+/// Single test entry so `#[global_allocator]` counting has zero concurrent `libtest` thread noise
+/// under both `cargo nextest` and single-process `cargo test --test alloc_budget`.
+#[test]
+fn all_hot_paths_are_zero_allocation() {
+    check_wire_bitcodec_schema_and_fast_ack_zero_alloc();
+    check_shadow_table_warm_upsert_zero_alloc();
+    check_baryx3d_warm_cow_and_sleeping_reconcile_zero_alloc();
+}

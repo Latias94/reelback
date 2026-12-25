@@ -1426,6 +1426,7 @@ dependencies = [
  "reelback-baryx",
  "reelback-core",
  "reelback-derive",
+ "reelback-relay",
  "reelback-simnet",
  "reelback-wire",
  "verim",
@@ -1488,6 +1489,25 @@ version = "0.1.0"
 dependencies = [
  "reelback-core",
  "reelback-wire",
+]
+
+[[package]]
+name = "reelback-stress"
+version = "0.1.0"
+dependencies = [
+ "baryx-3d",
+ "baryx-character",
+ "baryx-vehicle",
+ "reelback",
+ "reelback-baryx",
+ "reelback-core",
+ "reelback-simnet",
+ "reelback-steam",
+ "reelback-webrtc",
+ "reelback-webtransport-native",
+ "reelback-wire",
+ "reelback-ws",
+ "tokio",
 ]
 
 [[package]]
