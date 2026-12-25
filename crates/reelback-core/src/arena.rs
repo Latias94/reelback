@@ -10,16 +10,18 @@ use crate::{
 use alloc::{collections::BTreeMap, vec, vec::Vec};
 use reelback_wire::{DecodeError, EncodeError};
 
-/// Fast-lane input bundle.
+/// Fast-lane input bundle. The tag and sender are followed by the little-endian
+/// timeline epoch (u32), frame count (u8), and length-prefixed frame records.
 pub const WIRE_TAG_ARENA_INPUT_BUNDLE: u8 = 0x61;
-/// Fast-lane receipt bitmap.
+/// Fast-lane receipt bitmap. The tag and sender are followed by the little-endian
+/// input window origin (u64) and an InputAck stamped with the timeline epoch.
 pub const WIRE_TAG_ARENA_INPUT_ACK: u8 = 0x62;
 /// Fast-lane cumulative settled prefix.
 pub const WIRE_TAG_ARENA_DIGEST: u8 = 0x63;
-const MEMBERSHIP_EPOCH: u32 = 1;
+const BUNDLE_HEADER: usize = 2 + 4 + 1; // tag, sender, epoch, count
 const MAX_EARLY_PACKETS: usize = 32;
-// Sender and tag followed by the 163-bit contiguous InputAck.
-const ACK_MTU: usize = 23;
+// Tag, sender, input window origin, and the largest (163-bit) InputAck.
+const ACK_MTU: usize = 2 + 8 + 21;
 
 /// Implement on the backend input type. Decoders must consume the entire payload.
 pub trait InputCodec<I> {
@@ -189,7 +191,15 @@ where
         };
         self.session.effects_mut().drain_confirmed(tick)
     }
+    /// Nonzero wire epoch derived from the currently installed checksum basis.
+    #[must_use]
+    pub fn timeline_epoch(&self) -> u32 {
+        let token = self.session.basis().token;
+        ((token as u32) ^ ((token >> 32) as u32)).max(1)
+    }
+
     /// Installs a checkpoint atomically. Transport bindings survive, old ACKs and samples do not.
+    /// Same-basis recovery retains confirmed remote inputs at and beyond the checkpoint.
     pub fn resume_from_checkpoint<T: crate::TelemetrySink, Err>(
         &mut self,
         backend: &mut B,
@@ -348,6 +358,7 @@ where
         ) {
             return;
         }
+        let epoch = self.timeline_epoch();
         let Some(PeerState::Bound(peer)) = self.peers.get_mut(&id) else {
             return;
         };
@@ -359,7 +370,12 @@ where
         }
         match *tag {
             WIRE_TAG_ARENA_INPUT_BUNDLE => {
-                if decode_bundle(rest, &mut self.decoded).is_err() {
+                let Some((wire_epoch, bundle)) = rest.split_first_chunk() else {
+                    return;
+                };
+                if u32::from_le_bytes(*wire_epoch) != epoch
+                    || decode_bundle(bundle, &mut self.decoded).is_err()
+                {
                     return;
                 };
                 for (frame, input) in self.decoded.drain(..) {
@@ -370,15 +386,15 @@ where
                         mispredicted,
                     });
                 }
-                if let Some(ack) = self
-                    .session
-                    .build_input_ack_for(peer.player, MEMBERSHIP_EPOCH)
+                if let Some(ack) = self.session.build_input_ack_for(peer.player, epoch)
                     && let Ok(msg) = ack.into_fast_message()
                 {
                     let mut bytes = vec![
                         WIRE_TAG_ARENA_INPUT_ACK,
                         self.session.config().local_player as u8,
                     ];
+                    bytes
+                        .extend_from_slice(&self.session.input_window_origin().get().to_le_bytes());
                     bytes.extend_from_slice(&msg.payload);
                     if let Err(rejected) = self
                         .driver
@@ -389,21 +405,23 @@ where
                 }
             }
             WIRE_TAG_ARENA_INPUT_ACK => {
+                let Some((origin, rest)) = rest.split_first_chunk() else {
+                    return;
+                };
+                let origin = BeforeFrame(u64::from_le_bytes(*origin));
                 if let Ok(
                     ack @ FastAckMessage::InputAck {
-                        membership_epoch: MEMBERSHIP_EPOCH,
+                        membership_epoch,
                         contiguous_through,
                         ..
                     },
                 ) = FastAckMessage::decode(rest)
-                    && contiguous_through.is_none_or(|frame| {
-                        self.session
-                            .local_sent_history()
-                            .last_key_value()
-                            .is_some_and(|(&last, _)| frame <= last)
-                    })
+                    && membership_epoch == epoch
+                    && let Some((&last, _)) = self.session.local_sent_history().last_key_value()
+                    && origin.get() <= last.get().saturating_add(1)
+                    && contiguous_through.is_none_or(|frame| frame >= origin && frame <= last)
                 {
-                    peer.ack.apply_ack(ack);
+                    peer.ack.apply_window_ack(origin, ack);
                 }
             }
             WIRE_TAG_ARENA_DIGEST => {
@@ -548,6 +566,7 @@ where
                 .map_err(ArenaRoomError::Submit)?;
         }
         let mut frames = Vec::new();
+        let epoch = self.timeline_epoch();
         let sender = self.session.config().local_player as u8;
         for (&id, state) in &mut self.peers {
             let PeerState::Bound(peer) = state else {
@@ -575,22 +594,28 @@ where
                 // The frame prefix is the lower bound for variable-length codecs. Check actual lengths below.
                 pack_adaptive_input_bundle_into(
                     self.session.local_sent_history(),
-                    self.session.basis().origin_frame,
+                    self.session.input_window_origin(),
                     &peer.ack,
                     &caps,
                     InputBundleLimits {
                         desired_redundancy: self.desired_redundancy,
                         max_payload_bytes: mtu,
                         per_frame_bytes: 10,
-                        header_bytes: 3,
+                        header_bytes: BUNDLE_HEADER,
                     },
                     &mut frames,
                 );
                 if frames.is_empty() {
                     break;
                 }
-                let (packet, last) =
-                    encode_bundle(sender, &frames, mtu, &mut self.live, &mut self.encoded)?;
+                let (packet, last) = encode_bundle(
+                    sender,
+                    epoch,
+                    &frames,
+                    mtu,
+                    &mut self.live,
+                    &mut self.encoded,
+                )?;
                 self.driver
                     .try_send(id, OutboundMessage::fast_input(packet, None))
                     .map_err(|r| ArenaRoomError::Send(r.error))?;
@@ -673,6 +698,7 @@ fn encode_input<I: InputCodec<I>>(input: &I, bytes: &mut Vec<u8>) -> Result<u16,
 
 fn encode_bundle<I: InputCodec<I>>(
     sender: u8,
+    epoch: u32,
     frames: &[(BeforeFrame, &I)],
     mtu: usize,
     live: &mut Vec<u8>,
@@ -684,14 +710,17 @@ fn encode_bundle<I: InputCodec<I>>(
         .split_last()
         .ok_or(ArenaRoomError::Encode(EncodeError::ValueOutOfRange))?;
     let live_len = encode_input(input, live)?;
-    if 13 + live.len() > mtu {
+    if BUNDLE_HEADER + 10 + live.len() > mtu {
         return Err(ArenaRoomError::Send(SendError::TooLarge {
-            actual: 13 + live.len(),
+            actual: BUNDLE_HEADER + 10 + live.len(),
             maximum: mtu,
         }));
     }
-    let mut bytes = Vec::with_capacity(mtu.min(3 + (frames.len() + 1) * (10 + live.len())));
-    bytes.extend_from_slice(&[WIRE_TAG_ARENA_INPUT_BUNDLE, sender, 0]);
+    let mut bytes =
+        Vec::with_capacity(mtu.min(BUNDLE_HEADER + (frames.len() + 1) * (10 + live.len())));
+    bytes.extend_from_slice(&[WIRE_TAG_ARENA_INPUT_BUNDLE, sender]);
+    bytes.extend_from_slice(&epoch.to_le_bytes());
+    bytes.push(0);
     let mut count = 0u8;
 
     let mut last = newest;
@@ -721,7 +750,7 @@ fn encode_bundle<I: InputCodec<I>>(
         count = count.saturating_add(1);
         last = newest;
     }
-    if let Some(n) = bytes.get_mut(2) {
+    if let Some(n) = bytes.get_mut(BUNDLE_HEADER - 1) {
         *n = count;
     }
     Ok((bytes, last))

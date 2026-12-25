@@ -1182,7 +1182,12 @@ impl TransportDriver for BusyStubDriver {
         events: &mut Vec<TransportEvent>,
         budget: PollBudget,
     ) -> reelback_core::PollOutcome {
-        if budget.max_events > 0 {
+        if budget.max_events > 0 && self.tag == 0 {
+            events.push(TransportEvent::Disconnected {
+                session: self.session,
+                reason: reelback_core::DisconnectReason::TimedOut,
+            });
+        } else if budget.max_events > 0 {
             events.push(TransportEvent::Connected {
                 session: self.session,
                 peer_id: None,
@@ -1743,6 +1748,12 @@ fn final_audit_mode_b_multi_scope_irreversible_commit_and_baseline_missing_same_
         peer2.baseline(entity, c2).unwrap().acked_view_mask,
         ViewMask::PUBLIC.union(ViewMask::OWNER)
     );
+    assert!(peer2.needs_send(
+        &shadow2,
+        entity,
+        c2,
+        ViewMask::PUBLIC.union(ViewMask::OWNER)
+    ));
     assert_eq!(peer2.on_state_ack(bn, 1), 1);
     assert_eq!(
         peer2.baseline(entity, c2).unwrap().acked_view_mask,
@@ -1773,6 +1784,8 @@ fn final_audit_mode_b_multi_scope_irreversible_commit_and_baseline_missing_same_
     assert!(mb_sess.record_authoritative_cut_for_scope(s_b, CompletedTick(0)));
     assert!(mb_sess.confirm_authoritative_reconciled_for_scope(s_b, CompletedTick(0), None));
     assert_eq!(mb_sess.frontier().committed, None);
+    assert!(!mb_sess.confirm_authoritative_reconciled_for_scope(s_a, CompletedTick(0), None));
+    assert!(mb_sess.record_authoritative_cut_for_scope(s_a, CompletedTick(0)));
     assert!(mb_sess.confirm_authoritative_reconciled_for_scope(s_a, CompletedTick(0), None));
     assert_eq!(mb_sess.frontier().committed, Some(CompletedTick(0)));
 
@@ -2386,4 +2399,309 @@ fn failed_authoritative_rescue_poison_is_sticky() {
     assert_eq!(session.status(), SessionStatus::Poisoned);
     assert!(session.initialize_from_host(&mut host).is_err());
     assert!(session.frontier().committed.is_none());
+}
+
+#[test]
+fn typed_mux_routes_pre_connect_disconnect_only_for_its_own_key() {
+    let local = SessionId::new(42, 3);
+    let driver = || BusyStubDriver {
+        session: local,
+        tag: 0,
+    };
+    let mut mux = TransportMux::new();
+    let key = mux.mount(driver());
+    let foreign = TransportMux::new().mount(driver());
+    assert_eq!(mux.register_outbound_session_for(foreign, local), None);
+    let route = mux.register_outbound_session_for(key, local).unwrap();
+    assert_eq!(mux.register_outbound_session_for(key, local), Some(route));
+    let mut events = Vec::new();
+    let _ = mux.poll(Timestamp::ZERO, &mut events, PollBudget::default());
+    assert!(matches!(events.as_slice(), [TransportEvent::Disconnected {
+        session, reason: reelback_core::DisconnectReason::TimedOut,
+    }] if *session == route));
+    events.clear();
+    let _ = mux.poll(Timestamp::ZERO, &mut events, PollBudget::default());
+    assert!(events.is_empty());
+}
+
+fn authoritative_session<E>(
+    host: &mut ToyBackend,
+    players: usize,
+) -> RollbackSession<ToySnap, i32, E> {
+    let mut session = RollbackSession::new(
+        RollbackConfig {
+            mode: SessionMode::AuthoritativeState,
+            player_count: players,
+            ..default_cfg()
+        },
+        0,
+    )
+    .unwrap();
+    session.initialize_from_host(host).unwrap();
+    session
+}
+
+#[test]
+fn multi_scope_patches_are_unique_and_transactional_per_branch() {
+    let (a, b) = (ScopeId(1), ScopeId(2));
+    let mut host = ToyBackend::new();
+    let mut session = authoritative_session::<()>(&mut host, 1);
+    session.set_required_mode_b_scopes(&[a, b]);
+    for _ in 0..4 {
+        session.submit_local_input(0).unwrap();
+        session
+            .execute_advance(&mut host, &RepeatLastInputPredictor, &mut NoopTelemetrySink)
+            .unwrap();
+    }
+    let apply = |s: &mut RollbackSession<ToySnap, i32>, h: &mut ToyBackend, scope, tick| {
+        s.execute_authoritative_reconcile(
+            h,
+            scope,
+            CompletedTick(tick),
+            |_, w: &mut ToyBackend| {
+                w.state += 5;
+                Ok(())
+            },
+            &RepeatLastInputPredictor,
+            &mut NoopTelemetrySink,
+        )
+    };
+    apply(&mut session, &mut host, a, 2).unwrap();
+    let before = (
+        host.state,
+        host.frame,
+        host.capture_calls,
+        session.frontier(),
+    );
+    let duplicate = apply(&mut session, &mut host, a, 2).unwrap_err();
+    assert_eq!(duplicate.disposition, AbortDisposition::CleanPreMutation);
+    assert_eq!(
+        duplicate.reason,
+        RollbackAbortReason::DuplicateAuthoritativePatch {
+            scope: a,
+            tick: CompletedTick(2),
+        }
+    );
+    assert_eq!(
+        (
+            host.state,
+            host.frame,
+            host.capture_calls,
+            session.frontier()
+        ),
+        before
+    );
+    host.fault = FaultKind::FailStepAt(3);
+    assert!(apply(&mut session, &mut host, b, 1).is_err());
+    assert_eq!(host.state, before.0);
+    assert!(session.invalidated_authoritative_patches().is_empty());
+    assert!(apply(&mut session, &mut host, a, 2).is_err());
+    apply(&mut session, &mut host, b, 1).unwrap();
+    assert_eq!(
+        session.invalidated_authoritative_patches(),
+        &[(a, CompletedTick(2))]
+    );
+    assert_eq!(
+        session.drain_invalidated_authoritative_patches(),
+        [(a, CompletedTick(2))]
+    );
+    assert!(session.invalidated_authoritative_patches().is_empty());
+    apply(&mut session, &mut host, b, 2).unwrap();
+    assert_eq!(session.frontier().materialized, Some(CompletedTick(1)));
+    assert_eq!(session.frontier().committed, Some(CompletedTick(1)));
+    assert!(!session.confirm_authoritative_reconciled_for_scope(a, CompletedTick(2), None));
+    let with_b = host.state;
+    apply(&mut session, &mut host, a, 2).unwrap();
+    assert_eq!(host.state, with_b + 15);
+    assert_eq!(session.frontier().committed, Some(CompletedTick(2)));
+    assert!(session.invalidated_authoritative_patches().is_empty());
+    assert!(matches!(
+        apply(&mut session, &mut host, a, 2).unwrap_err().reason,
+        RollbackAbortReason::InvalidAuthoritativeCut
+    ));
+}
+
+#[test]
+fn same_tick_patches_compose_and_input_replay_invalidates_later_patches() {
+    let (a, b) = (ScopeId(1), ScopeId(2));
+    let mut host = ToyBackend::new();
+    let mut session = authoritative_session::<()>(&mut host, 2);
+    session.set_required_mode_b_scopes(&[a, b]);
+    for _ in 0..3 {
+        session.submit_local_input(0).unwrap();
+        session
+            .execute_advance(&mut host, &RepeatLastInputPredictor, &mut NoopTelemetrySink)
+            .unwrap();
+    }
+    let before = host.state;
+    for scope in [a, b] {
+        session
+            .execute_authoritative_reconcile(
+                &mut host,
+                scope,
+                CompletedTick(1),
+                |_, w: &mut ToyBackend| {
+                    w.state += 10;
+                    Ok(())
+                },
+                &RepeatLastInputPredictor,
+                &mut NoopTelemetrySink,
+            )
+            .unwrap();
+    }
+    assert_eq!(host.state, before + 60);
+    assert_eq!(session.frontier().committed, Some(CompletedTick(1)));
+    assert!(session.invalidated_authoritative_patches().is_empty());
+    session
+        .execute_authoritative_reconcile(
+            &mut host,
+            a,
+            CompletedTick(2),
+            |_, _: &mut ToyBackend| Ok(()),
+            &RepeatLastInputPredictor,
+            &mut NoopTelemetrySink,
+        )
+        .unwrap();
+    assert!(session.receive_remote_input(1, BeforeFrame(2), 9));
+    session
+        .execute_reconcile(&mut host, &RepeatLastInputPredictor, &mut NoopTelemetrySink)
+        .unwrap();
+    assert_eq!(
+        session.invalidated_authoritative_patches(),
+        &[(a, CompletedTick(2))]
+    );
+    let mut bytes = Vec::new();
+    host.encode_checkpoint(&mut bytes).unwrap();
+    session
+        .apply_portable_checkpoint(
+            &mut host,
+            &bytes,
+            None,
+            CheckpointDelayPolicy::NoLocalSeed,
+            &mut NoopTelemetrySink,
+        )
+        .unwrap();
+    assert!(session.invalidated_authoritative_patches().is_empty());
+}
+
+#[test]
+fn cut_rewind_discards_incomplete_suffix_and_permits_reapplication() {
+    let mut cuts = ConfirmationCutTracker::new();
+    let epochs = ScopeEpochTracker::default();
+    let part = ConfirmationCutPart {
+        scope: ScopeId(1),
+        tick: CompletedTick(2),
+        required_structural_epoch: 0,
+        part_index: 0,
+        expected_parts: 1,
+    };
+    assert_eq!(cuts.record_part(part, &epochs), Some(part.tick));
+    assert_eq!(
+        cuts.record_part(
+            ConfirmationCutPart {
+                tick: CompletedTick(3),
+                expected_parts: 2,
+                ..part
+            },
+            &epochs
+        ),
+        None
+    );
+    cuts.rewind_to(BeforeFrame(2));
+    assert_eq!(cuts.pending_len(), 0);
+    assert_eq!(cuts.materialized_tick(part.scope), Some(CompletedTick(1)));
+    assert_eq!(cuts.record_part(part, &epochs), Some(part.tick));
+    cuts.rewind_to(BeforeFrame::ZERO);
+    assert_eq!(cuts.materialized_tick(part.scope), None);
+}
+
+#[test]
+fn authoritative_effect_edits_publish_only_on_success() {
+    use reelback_core::{AuthoritativeEffects, AuthoritativePatch, SimulationPass};
+    struct CancelHit {
+        fail: bool,
+        replace: bool,
+    }
+    impl AuthoritativePatch<ToyBackend, SimulationPass> for CancelHit {
+        fn apply_after_step(
+            &mut self,
+            _: CompletedTick,
+            host: &mut ToyBackend,
+        ) -> Result<(), &'static str> {
+            host.state = 0;
+            if self.fail { Err("patch") } else { Ok(()) }
+        }
+        fn reconcile_effects(&mut self, effects: &mut AuthoritativeEffects<'_, SimulationPass>) {
+            let source = EntityKey::new(NetworkEntityId::new(1).unwrap(), 0);
+            effects.remove(source, 0);
+            if self.replace {
+                effects.emit(source, 0, SimulationPass::Replay);
+            }
+        }
+    }
+    for (fail_patch, fail_replay, replace) in [
+        (true, false, false),
+        (false, true, true),
+        (false, false, false),
+        (false, false, true),
+    ] {
+        let mut host = ToyBackend::new();
+        let mut session = authoritative_session::<SimulationPass>(&mut host, 1);
+        for _ in 0..2 {
+            session.submit_local_input(1).unwrap();
+            session
+                .execute_advance_effectful(
+                    &mut host,
+                    &RepeatLastInputPredictor,
+                    &mut NoopTelemetrySink,
+                )
+                .unwrap();
+        }
+        let unrelated = EffectId {
+            frame: BeforeFrame(0),
+            source: EntityKey::new(NetworkEntityId::new(2).unwrap(), 0),
+            ordinal: 0,
+        };
+        session
+            .effects_mut()
+            .emit_live(unrelated, SimulationPass::Live);
+        if fail_replay {
+            host.fault = FaultKind::FailStepAt(1);
+        }
+        let result = session.execute_authoritative_reconcile_effectful(
+            &mut host,
+            ScopeId::DEFAULT,
+            CompletedTick(0),
+            CancelHit {
+                fail: fail_patch,
+                replace,
+            },
+            &RepeatLastInputPredictor,
+            &mut NoopTelemetrySink,
+        );
+        let aborted = fail_patch || fail_replay;
+        assert_eq!(result.is_err(), aborted);
+        if aborted {
+            assert_eq!(session.frontier().committed, None);
+            session.record_authoritative_cut(CompletedTick(0));
+            assert!(session.confirm_authoritative_reconciled(CompletedTick(0)));
+        }
+        let committed = session.frontier().committed.unwrap();
+        let mut delivered = session.effects_mut().drain_confirmed(committed);
+        assert_eq!(delivered.pop(), Some((unrelated, SimulationPass::Live)));
+        let hit = EffectId {
+            source: EntityKey::new(NetworkEntityId::new(1).unwrap(), 0),
+            ..unrelated
+        };
+        let expected = if aborted {
+            Some((hit, SimulationPass::Live))
+        } else if replace {
+            Some((hit, SimulationPass::Replay))
+        } else {
+            None
+        };
+        assert_eq!(delivered.pop(), expected);
+        assert!(delivered.is_empty());
+        assert_eq!(session.effects().pending_len(), 1);
+    }
 }

@@ -921,17 +921,46 @@ struct MuxRoute {
     mux_generation: u32,
 }
 
+#[cfg(target_has_atomic = "ptr")]
+type MuxIdentity = usize;
+#[cfg(not(target_has_atomic = "ptr"))]
+type MuxIdentity = alloc::rc::Rc<()>;
+
+#[cfg(target_has_atomic = "ptr")]
+fn new_mux_identity() -> MuxIdentity {
+    use core::sync::atomic::{AtomicUsize, Ordering};
+    static NEXT: AtomicUsize = AtomicUsize::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+#[cfg(not(target_has_atomic = "ptr"))]
+fn new_mux_identity() -> MuxIdentity {
+    // Keys keep the token alive, so even a dropped mux cannot alias a later one.
+    alloc::rc::Rc::new(())
+}
+
 /// Driver handle scoped to the originating multiplexer.
+/// Clone the key for repeated use on targets without pointer-width atomics.
 #[derive(Debug)]
 pub struct DriverKey<D> {
-    mux: usize,
+    mux: MuxIdentity,
     index: usize,
     marker: core::marker::PhantomData<fn() -> D>,
 }
+#[cfg(target_has_atomic = "ptr")]
 impl<D> Copy for DriverKey<D> {}
 impl<D> Clone for DriverKey<D> {
+    #[cfg(target_has_atomic = "ptr")]
     fn clone(&self) -> Self {
         *self
+    }
+    #[cfg(not(target_has_atomic = "ptr"))]
+    fn clone(&self) -> Self {
+        Self {
+            mux: self.mux.clone(),
+            index: self.index,
+            marker: core::marker::PhantomData,
+        }
     }
 }
 trait TypedDriver: TransportDriver + core::any::Any {}
@@ -961,7 +990,7 @@ impl core::ops::DerefMut for Mounted {
 /// into one unified generational [`SessionId`] namespace (ADR-0003).
 #[derive(Default)]
 pub struct TransportMux {
-    identity: usize,
+    identity: Option<MuxIdentity>,
     drivers: Vec<Mounted>,
     routes: BTreeMap<u32, MuxRoute>,
     reverse: BTreeMap<(usize, SessionId), SessionId>,
@@ -975,7 +1004,7 @@ impl TransportMux {
     #[must_use]
     pub const fn new() -> Self {
         Self {
-            identity: 0,
+            identity: None,
             drivers: Vec::new(),
             routes: BTreeMap::new(),
             reverse: BTreeMap::new(),
@@ -987,23 +1016,36 @@ impl TransportMux {
 
     /// Mounts a driver and retains its concrete type for later host access.
     pub fn mount<D: TransportDriver + 'static>(&mut self, driver: D) -> DriverKey<D> {
-        use core::sync::atomic::{AtomicUsize, Ordering};
-        static NEXT: AtomicUsize = AtomicUsize::new(1);
-        if self.identity == 0 {
-            self.identity = NEXT.fetch_add(1, Ordering::Relaxed);
-        }
+        let identity = self.identity.get_or_insert_with(new_mux_identity);
         let index = self.drivers.len();
         self.drivers.push(Mounted::Typed(Box::new(driver)));
         DriverKey {
-            mux: self.identity,
+            #[cfg(target_has_atomic = "ptr")]
+            mux: *identity,
+            #[cfg(not(target_has_atomic = "ptr"))]
+            mux: alloc::rc::Rc::clone(identity),
             index,
             marker: core::marker::PhantomData,
         }
     }
+    fn owns_key<D>(&self, key: &DriverKey<D>) -> bool {
+        let Some(identity) = &self.identity else {
+            return false;
+        };
+        #[cfg(target_has_atomic = "ptr")]
+        {
+            *identity == key.mux
+        }
+        #[cfg(not(target_has_atomic = "ptr"))]
+        {
+            alloc::rc::Rc::ptr_eq(identity, &key.mux)
+        }
+    }
+
     /// Resolves a handle issued by this mux.
     #[must_use]
     pub fn driver_ref<D: 'static>(&self, key: DriverKey<D>) -> Option<&D> {
-        if self.identity != key.mux {
+        if !self.owns_key(&key) {
             return None;
         }
         let Mounted::Typed(driver) = self.drivers.get(key.index)? else {
@@ -1013,7 +1055,7 @@ impl TransportMux {
     }
     /// Mutably borrows a mounted driver without invalidating its routes.
     pub fn driver_mut<D: 'static>(&mut self, key: DriverKey<D>) -> Option<&mut D> {
-        if self.identity != key.mux {
+        if !self.owns_key(&key) {
             return None;
         }
         let Mounted::Typed(driver) = self.drivers.get_mut(key.index)? else {
@@ -1026,6 +1068,18 @@ impl TransportMux {
         let idx = self.drivers.len();
         self.drivers.push(Mounted::Legacy(driver));
         idx
+    }
+
+    /// Binds an outbound route before connection so an early disconnect reaches the host.
+    /// Returns None for a foreign key or a driver of the wrong type.
+    pub fn register_outbound_session_for<D: TransportDriver + 'static>(
+        &mut self,
+        key: DriverKey<D>,
+        local_session: SessionId,
+    ) -> Option<SessionId> {
+        let index = key.index;
+        self.driver_ref(key)?;
+        Some(self.get_or_bind_route(index, local_session))
     }
 
     /// Pre-registers an outbound client session handle on `driver_idx` so pre-connect failures

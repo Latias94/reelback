@@ -85,6 +85,24 @@ pub struct SentRecordMeta {
 struct PeerBaselineEntry {
     baseline: PeerBaseline,
     shadow_slot: Option<ShadowSlot>,
+    // Materialized words can outlive the observer view that exposed them.
+    last_sent_view: Option<ViewMask>,
+    view_change_seq: u64,
+    acked_observer_view: Option<ViewMask>,
+}
+
+impl PeerBaselineEntry {
+    fn covers_view(&self, view: ViewMask) -> bool {
+        self.acked_observer_view == Some(view) && (view.0 & !self.baseline.acked_view_mask.0) == 0
+    }
+
+    fn record_view(&mut self, rec: &SentRecordMeta) {
+        if self.last_sent_view != Some(rec.sent_view) {
+            self.last_sent_view = Some(rec.sent_view);
+            self.view_change_seq = rec.send_seq;
+            self.acked_observer_view = None;
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -159,7 +177,10 @@ impl PeerReplicationState {
     /// Returns the peer's current acknowledged baseline for `(entity, component)`.
     #[must_use]
     pub fn baseline(&self, entity: EntityKey, component: ComponentId) -> Option<PeerBaseline> {
-        self.baselines.get(&(entity, component)).map(|e| e.baseline)
+        self.baselines
+            .get(&(entity, component))
+            .filter(|e| e.baseline.acked_rev != 0)
+            .map(|e| e.baseline)
     }
 
     /// Pending sleeping final-state debt map (`(entity, component) -> required_sleep_rev`).
@@ -173,12 +194,6 @@ impl PeerReplicationState {
         let g = self.next_projection_gen.max(1);
         self.next_projection_gen = g.saturating_add(1);
         g
-    }
-
-    fn alloc_send_seq(&mut self) -> u64 {
-        let s = self.next_send_seq.max(1);
-        self.next_send_seq = s.saturating_add(1);
-        s
     }
 
     /// Refreshes sleeping final-state debt against `&ShadowTable` for `(entity, component)`.
@@ -229,7 +244,7 @@ impl PeerReplicationState {
                 .resolve_entry(entity, component, base_entry.shadow_slot)
                 .is_some();
         }
-        if (current_view.0 & !base.acked_view_mask.0) != 0 {
+        if !base_entry.covers_view(current_view) {
             return true;
         }
         let Some((_, shadow_entry)) =
@@ -269,7 +284,7 @@ impl PeerReplicationState {
         if !has_sleep_debt
             && let Some(be) = base_entry
             && be.baseline.acked_history.is_some()
-            && (current_view.0 & !be.baseline.acked_view_mask.0) == 0
+            && be.covers_view(current_view)
             && !shadow_entry.has_changes_for_view(current_view, be.baseline.acked_rev)
         {
             return Ok(None);
@@ -426,30 +441,10 @@ impl PeerReplicationState {
         &mut self,
         records: &[SentRecordMeta],
     ) -> Result<u32, ReplicationError> {
-        if records.len() > MAX_RECORDS_PER_STATE_BATCH {
-            return Err(ReplicationError::BatchTooLarge {
-                actual: records.len(),
-            });
-        }
-        let live_epoch = self.invalidation_epoch;
-        let batch_id = self.next_batch_id;
-        self.next_batch_id = self.next_batch_id.wrapping_add(1).max(1);
-        let idx = (batch_id as usize) % SENT_BATCH_RING_CAPACITY;
-        let start_seq = self.next_send_seq.max(1);
-        self.next_send_seq = start_seq.saturating_add(records.len() as u64);
-
-        if let Some(slot) = self.batch_ring.get_mut(idx) {
-            slot.batch_id = Some(batch_id);
-            slot.records.clear();
-            slot.records.extend_from_slice(records);
-            for (i, rec) in slot.records.iter_mut().enumerate() {
-                if rec.encode_epoch != live_epoch {
-                    rec.invalidated = true;
-                }
-                rec.send_seq = start_seq.saturating_add(i as u64);
-            }
-        }
-        Ok(batch_id)
+        self.record_batch(records.len(), |slot| {
+            slot.clear();
+            slot.extend_from_slice(records);
+        })
     }
 
     /// Records an outbound batch (at most [`MAX_RECORDS_PER_STATE_BATCH`] records) in the 64-slot
@@ -459,26 +454,48 @@ impl PeerReplicationState {
     /// steady-state Iris fanout.
     pub fn record_sent_batch(
         &mut self,
-        mut records: Vec<SentRecordMeta>,
+        records: Vec<SentRecordMeta>,
     ) -> Result<u32, ReplicationError> {
-        if records.len() > MAX_RECORDS_PER_STATE_BATCH {
-            return Err(ReplicationError::BatchTooLarge {
-                actual: records.len(),
-            });
+        self.record_batch(records.len(), |slot| *slot = records)
+    }
+
+    fn record_batch(
+        &mut self,
+        count: usize,
+        fill: impl FnOnce(&mut Vec<SentRecordMeta>),
+    ) -> Result<u32, ReplicationError> {
+        if count > MAX_RECORDS_PER_STATE_BATCH {
+            return Err(ReplicationError::BatchTooLarge { actual: count });
         }
         let live_epoch = self.invalidation_epoch;
-        for rec in &mut records {
-            if rec.encode_epoch != live_epoch {
-                rec.invalidated = true;
-            }
-            rec.send_seq = self.alloc_send_seq();
-        }
         let batch_id = self.next_batch_id;
         self.next_batch_id = self.next_batch_id.wrapping_add(1).max(1);
         let idx = (batch_id as usize) % SENT_BATCH_RING_CAPACITY;
+        let start_seq = self.next_send_seq.max(1);
+        self.next_send_seq = start_seq.saturating_add(count as u64);
+
         if let Some(slot) = self.batch_ring.get_mut(idx) {
             slot.batch_id = Some(batch_id);
-            slot.records = records;
+            fill(&mut slot.records);
+            for (i, rec) in slot.records.iter_mut().enumerate() {
+                if rec.encode_epoch != live_epoch {
+                    rec.invalidated = true;
+                }
+                rec.send_seq = start_seq.saturating_add(i as u64);
+                if !rec.invalidated {
+                    self.baselines
+                        .entry((rec.entity, rec.component))
+                        .or_insert_with(|| PeerBaselineEntry {
+                            baseline: PeerBaseline {
+                                projection_gen: rec.projection_gen,
+                                ..PeerBaseline::default()
+                            },
+                            shadow_slot: rec.shadow_slot,
+                            ..PeerBaselineEntry::default()
+                        })
+                        .record_view(rec);
+                }
+            }
         }
         Ok(batch_id)
     }
@@ -506,16 +523,17 @@ impl PeerReplicationState {
                 continue;
             }
             let key = (rec.entity, rec.component);
-            let slot_entry = self
-                .baselines
-                .entry(key)
-                .or_insert_with(|| PeerBaselineEntry {
-                    baseline: PeerBaseline {
-                        projection_gen: rec.projection_gen,
-                        ..PeerBaseline::default()
-                    },
-                    shadow_slot: rec.shadow_slot,
-                });
+            let Some(slot_entry) = self.baselines.get_mut(&key) else {
+                continue;
+            };
+            // An older ACK can still establish a delta base, but cannot prove that
+            // the client has not since applied a different observer view.
+            let observer_advanced = rec.send_seq >= slot_entry.view_change_seq
+                && slot_entry.acked_observer_view != Some(rec.sent_view);
+            if observer_advanced {
+                slot_entry.acked_observer_view = Some(rec.sent_view);
+            }
+            let mut changed = observer_advanced;
             if rec.shadow_slot.is_some() {
                 slot_entry.shadow_slot = rec.shadow_slot;
             }
@@ -526,8 +544,7 @@ impl PeerReplicationState {
                 entry.acked_history = rec.history;
                 entry.acked_view_mask = rec.sent_view;
                 entry.projection_gen = rec.projection_gen;
-                entry.acked_send_seq = rec.send_seq;
-                advanced += 1;
+                changed = true;
             } else if rec.rev == entry.acked_rev {
                 if rec.is_full {
                     let needs_history_restore =
@@ -538,22 +555,22 @@ impl PeerReplicationState {
                         // A newer same-rev Full overwrote hidden fields on the client -> REPLACE view mask!
                         entry.acked_view_mask = rec.sent_view;
                         entry.projection_gen = rec.projection_gen;
-                        entry.acked_send_seq = rec.send_seq;
-                        advanced += 1;
+                        changed = true;
                     }
                 } else {
                     let view_expanded = (rec.sent_view.0 & !entry.acked_view_mask.0) != 0;
                     if view_expanded {
                         entry.acked_view_mask = entry.acked_view_mask.union(rec.sent_view);
                         entry.projection_gen = rec.projection_gen;
-                        if rec.send_seq > entry.acked_send_seq {
-                            entry.acked_send_seq = rec.send_seq;
-                        }
-                        advanced += 1;
+                        changed = true;
                     }
                 }
             }
 
+            if changed {
+                entry.acked_send_seq = entry.acked_send_seq.max(rec.send_seq);
+                advanced += 1;
+            }
             if !self.sleeping_debt.is_empty()
                 && let Some(&required_sleep_rev) = self.sleeping_debt.get(&key)
                 && entry.acked_rev >= required_sleep_rev
@@ -577,6 +594,7 @@ impl PeerReplicationState {
         }
         let next_gen = self.alloc_projection_gen();
         if let Some(entry) = self.baselines.get_mut(&(entity, component)) {
+            entry.acked_observer_view = None;
             entry.baseline.acked_history = None;
             entry.baseline.acked_view_mask = ViewMask::NONE;
             entry.baseline.projection_gen = next_gen;

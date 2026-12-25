@@ -78,6 +78,16 @@ impl<I: Clone + PartialEq> InputQueue<I> {
         self.evicted_predecessor = None;
     }
 
+    /// A reliable sender may already have handed off future inputs exactly once.
+    pub(super) fn resume_confirmed(&mut self, start: BeforeFrame) {
+        self.confirmed.retain(|&frame, _| frame >= start);
+        self.floor_frame = start;
+        self.confirmed_contiguous = None;
+        self.predicted_used.clear();
+        self.evicted_predecessor = None;
+        self.advance_contiguous();
+    }
+
     /// Earliest frame still eligible for retention and replay.
     #[inline]
     #[must_use]
@@ -304,6 +314,8 @@ impl<I: Clone + PartialEq> InputQueue<I> {
 pub struct PeerInputAckState {
     /// Active membership epoch.
     pub membership_epoch: u32,
+    /// The peer's checkpoint boundary. Bit zero starts here until a contiguous frame exists.
+    pub window_origin: Option<BeforeFrame>,
     /// Highest contiguous frame acknowledged by the remote peer.
     pub contiguous_through: Option<BeforeFrame>,
     /// Selective bitmap for the 64 frames immediately following `contiguous_through`.
@@ -363,6 +375,21 @@ impl PeerInputAckState {
         }
     }
 
+    /// Arena validates the epoch before merging ACKs. Never combine bitmaps across
+    /// checkpoint origins, or rewind TCP's cursor on ordinary delayed ACKs.
+    pub(crate) fn apply_window_ack(&mut self, origin: BeforeFrame, ack: FastAckMessage) {
+        if Some(origin) < self.window_origin {
+            return;
+        }
+        if origin > self.window_origin.unwrap_or_default() {
+            // A forward resume can expose a gap below the old reliable handoff.
+            // Start again at the new window, skipping everything explicitly ACKed.
+            *self = Self::default();
+        }
+        self.window_origin = Some(origin);
+        self.apply_ack(ack);
+    }
+
     /// Advances the reliable-stream send cursor strictly after `try_send` succeeds on `ReliableFallback`.
     pub fn mark_reliable_sent(&mut self, frame: BeforeFrame) {
         if self.last_sent_reliable.is_none_or(|cur| frame > cur) {
@@ -373,7 +400,11 @@ impl PeerInputAckState {
     /// Returns whether `frame` has already been acknowledged by this peer.
     #[must_use]
     pub const fn is_acked(&self, floor_frame: BeforeFrame, frame: BeforeFrame) -> bool {
-        if frame.get() < floor_frame.get() {
+        let origin = match self.window_origin {
+            Some(origin) => origin,
+            None => floor_frame,
+        };
+        if frame.get() < floor_frame.get() || frame.get() < origin.get() {
             return true;
         }
         let base = match self.contiguous_through {
@@ -383,7 +414,7 @@ impl PeerInputAckState {
                 }
                 c.get().saturating_add(1)
             }
-            None => floor_frame.get(),
+            None => origin.get(),
         };
         let offset = frame.get().saturating_sub(base);
         if offset >= 64 {
@@ -465,6 +496,8 @@ pub fn pack_adaptive_input_bundle_into<'a, I>(
         return;
     }
 
+    // Even the all-ACKed datagram fallback must stay inside both active windows.
+    let floor_frame = floor_frame.max(peer_ack.window_origin.unwrap_or_default());
     if is_reliable_fallback {
         // TCP/WebSocket is already reliable & ordered: emit strictly the next unsent frame
         // (`> last_sent_reliable`) without re-sending in-flight frames awaiting `InputAck`.
