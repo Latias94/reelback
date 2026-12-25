@@ -9,8 +9,9 @@ use core::fmt;
 
 use reelback_wire::{
     BitReader, BitWriter, BudgetTracker, ComponentId, DecodeError, EncodeError, SchemaTable,
-    StateEncoding, ViewMask, decode_component, diff_component_words, encode_component_delta,
-    encode_component_full, mask_unused_high_bits, validate_component_words,
+    StateEncoding, ViewMask, decode_component, diff_component_words,
+    encode_component_delta_prevalidated, encode_component_full_prevalidated, mask_unused_high_bits,
+    validate_component_words,
 };
 
 use crate::identity::{EntityKey, PeerId, ScopeId};
@@ -117,32 +118,32 @@ impl HistoryHandle {
     }
 }
 
-#[derive(Debug, Clone)]
-struct HistorySlot {
+/// Opaque generational handle referencing a live `(EntityKey, ComponentId)` slot in [`ShadowTable`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ShadowSlot {
+    index: u32,
+    generation: u64,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct HistorySlotMeta {
     generation: u64,
     tick: CompletedTick,
     rev: u64,
-    words: Vec<u32>,
-}
-
-impl HistorySlot {
-    fn empty(word_len: usize) -> Self {
-        Self {
-            generation: 0,
-            tick: CompletedTick(0),
-            rev: 0,
-            words: vec![0u32; word_len],
-        }
-    }
 }
 
 const DENSE_HISTORY_SLOTS: usize = 24;
 const STRIDED_HISTORY_SLOTS: usize = 8;
+const TOTAL_HISTORY_SLOTS: usize = DENSE_HISTORY_SLOTS + STRIDED_HISTORY_SLOTS;
 const STRIDE_INTERVAL_TICKS: u64 = 4;
 
 /// Single `(EntityKey, ComponentId)` entry stored inside [`ShadowTable`].
+///
+/// Packs all `DENSE_HISTORY_SLOTS + STRIDED_HISTORY_SLOTS` historical snapshots into one flat
+/// contiguous `history_words` buffer (1 heap allocation per entry instead of 34).
 #[derive(Debug, Clone)]
 struct ShadowEntry {
+    slot_generation: u64,
     word_offset: usize,
     word_len: usize,
     latest_rev: u64,
@@ -154,23 +155,73 @@ struct ShadowEntry {
     sleep_enter_rev: u64,
     dense_cursor: usize,
     strided_cursor: usize,
-    dense: Vec<HistorySlot>,
-    strided: Vec<HistorySlot>,
+    history_meta: [HistorySlotMeta; TOTAL_HISTORY_SLOTS],
+    history_words: Vec<u32>,
+}
+
+impl ShadowEntry {
+    #[inline]
+    fn has_changes_for_view(&self, view: ViewMask, acked_rev: u64) -> bool {
+        // Fast O(1) reject: `max(view_changed_rev) <= latest_rev` always holds.
+        if self.latest_rev <= acked_rev {
+            return false;
+        }
+        let bits = view.0;
+        ((bits & 0b0001) != 0 && self.view_changed_rev[0] > acked_rev)
+            || ((bits & 0b0010) != 0 && self.view_changed_rev[1] > acked_rev)
+            || ((bits & 0b0100) != 0 && self.view_changed_rev[2] > acked_rev)
+            || ((bits & 0b1000) != 0 && self.view_changed_rev[3] > acked_rev)
+    }
+
+    #[inline]
+    fn lookup_history(&self, handle: HistoryHandle) -> Option<&[u32]> {
+        if handle.generation == 0 {
+            return None;
+        }
+        let wl = self.word_len;
+        if handle.is_dense {
+            let idx = usize::from(handle.slot);
+            if idx < DENSE_HISTORY_SLOTS
+                && self
+                    .history_meta
+                    .get(idx)
+                    .is_some_and(|m| m.generation == handle.generation)
+            {
+                let start = idx * wl;
+                return self.history_words.get(start..start + wl);
+            }
+        }
+        for s in DENSE_HISTORY_SLOTS..TOTAL_HISTORY_SLOTS {
+            if self
+                .history_meta
+                .get(s)
+                .is_some_and(|m| m.generation == handle.generation)
+            {
+                let start = s * wl;
+                return self.history_words.get(start..start + wl);
+            }
+        }
+        None
+    }
 }
 
 /// Iris-style read-only shared flat `[u32]` shadow table with two-tier sparse history (ADR-0004).
 ///
 /// Server simulation mutates [`ShadowTable`] once per tick; per-peer packet encoders borrow
-/// strictly `&ShadowTable` immutably. Removed entity word spans are recycled via a per-`word_len`
-/// free-list so long-running entity churn never leaks arena memory.
+/// strictly `&ShadowTable` immutably and resolve hot entries in `O(1)` via generational
+/// [`ShadowSlot`] handles cached on each peer baseline. Removed entity word spans and entry slots
+/// are recycled via free-lists so long-running entity churn never leaks arena memory.
 #[derive(Debug, Default)]
 pub struct ShadowTable {
     words: Vec<u32>,
     free_word_offsets: BTreeMap<usize, Vec<usize>>,
-    entries: BTreeMap<(EntityKey, ComponentId), ShadowEntry>,
+    entries: Vec<Option<ShadowEntry>>,
+    free_slots: Vec<u32>,
+    index: BTreeMap<(EntityKey, ComponentId), ShadowSlot>,
     scratch_words: Vec<u32>,
     global_rev: u64,
     next_history_gen: u64,
+    next_slot_gen: u64,
 }
 
 impl ShadowTable {
@@ -180,10 +231,13 @@ impl ShadowTable {
         Self {
             words: Vec::new(),
             free_word_offsets: BTreeMap::new(),
-            entries: BTreeMap::new(),
+            entries: Vec::new(),
+            free_slots: Vec::new(),
+            index: BTreeMap::new(),
             scratch_words: Vec::new(),
             global_rev: 0,
             next_history_gen: 1,
+            next_slot_gen: 1,
         }
     }
 
@@ -199,6 +253,38 @@ impl ShadowTable {
     #[must_use]
     pub fn arena_word_len(&self) -> usize {
         self.words.len()
+    }
+
+    /// Returns the generational [`ShadowSlot`] handle for `(entity, component)`, if resident.
+    #[inline]
+    #[must_use]
+    pub fn slot_of(&self, entity: EntityKey, component: ComponentId) -> Option<ShadowSlot> {
+        self.index.get(&(entity, component)).copied()
+    }
+
+    #[inline]
+    fn entry_by_slot(&self, slot: ShadowSlot) -> Option<&ShadowEntry> {
+        self.entries
+            .get(slot.index as usize)?
+            .as_ref()
+            .filter(|e| e.slot_generation == slot.generation)
+    }
+
+    #[inline]
+    fn resolve_entry(
+        &self,
+        entity: EntityKey,
+        component: ComponentId,
+        hint: Option<ShadowSlot>,
+    ) -> Option<(ShadowSlot, &ShadowEntry)> {
+        if let Some(slot) = hint
+            && let Some(entry) = self.entry_by_slot(slot)
+        {
+            return Some((slot, entry));
+        }
+        let slot = self.slot_of(entity, component)?;
+        let entry = self.entry_by_slot(slot)?;
+        Some((slot, entry))
     }
 
     /// Inserts or updates the pre-quantized words for `(entity, component)` at `tick`.
@@ -231,10 +317,13 @@ impl ShadowTable {
         validate_component_words(schema, &self.scratch_words)?;
 
         let key = (entity, component);
-        if let Some(entry) = self.entries.get_mut(&key) {
+        if let Some(&slot) = self.index.get(&key)
+            && let Some(Some(entry)) = self.entries.get_mut(slot.index as usize)
+        {
             let start = entry.word_offset;
             let end = start + entry.word_len;
             let changed_mask = match self.words.get(start..end) {
+                Some(prev) if prev == self.scratch_words.as_slice() => 0,
                 Some(prev) => {
                     diff_component_words(
                         schema,
@@ -261,20 +350,14 @@ impl ShadowTable {
                 dst.copy_from_slice(&self.scratch_words);
             }
 
-            // Update per-view dirty revision for any changed field OR sleep-state transition.
+            // O(4) per-view dirty revision update using precompiled schema view masks.
             let sleep_changed = sleep_entered || sleep_exited;
-            for (field_idx, field) in schema.fields().iter().enumerate() {
-                let field_changed = ((changed_mask >> field_idx) & 1) != 0;
-                if field_changed || sleep_changed {
-                    for view_bit in 0..4u8 {
-                        let mask = ViewMask(1u8 << view_bit);
-                        if field.view_mask.intersects(mask)
-                            && let Some(slot) =
-                                entry.view_changed_rev.get_mut(usize::from(view_bit))
-                        {
-                            *slot = rev;
-                        }
-                    }
+            for view_bit in 0..4u8 {
+                let vmask = schema.fields_for_view(ViewMask(1u8 << view_bit));
+                if ((changed_mask & vmask) != 0 || (sleep_changed && vmask != 0))
+                    && let Some(rev_slot) = entry.view_changed_rev.get_mut(usize::from(view_bit))
+                {
+                    *rev_slot = rev;
                 }
             }
 
@@ -302,8 +385,11 @@ impl ShadowTable {
                 &mut self.free_word_offsets,
                 &self.scratch_words,
             );
+            let slot_gen = self.next_slot_gen.max(1);
+            self.next_slot_gen = slot_gen.saturating_add(1);
 
             let mut entry = ShadowEntry {
+                slot_generation: slot_gen,
                 word_offset,
                 word_len,
                 latest_rev: rev,
@@ -314,12 +400,8 @@ impl ShadowTable {
                 sleep_enter_rev: if is_sleeping { rev } else { 0 },
                 dense_cursor: 0,
                 strided_cursor: 0,
-                dense: (0..DENSE_HISTORY_SLOTS)
-                    .map(|_| HistorySlot::empty(word_len))
-                    .collect(),
-                strided: (0..STRIDED_HISTORY_SLOTS)
-                    .map(|_| HistorySlot::empty(word_len))
-                    .collect(),
+                history_meta: [HistorySlotMeta::default(); TOTAL_HISTORY_SLOTS],
+                history_words: vec![0u32; TOTAL_HISTORY_SLOTS * word_len],
             };
             let gen_val = self.alloc_history_gen();
             entry.latest_handle = Some(Self::archive_history(
@@ -329,7 +411,24 @@ impl ShadowTable {
                 rev,
                 &self.scratch_words,
             ));
-            self.entries.insert(key, entry);
+
+            let slot_idx = if let Some(reused) = self.free_slots.pop() {
+                if let Some(cell) = self.entries.get_mut(reused as usize) {
+                    *cell = Some(entry);
+                }
+                reused
+            } else {
+                let idx = self.entries.len() as u32;
+                self.entries.push(Some(entry));
+                idx
+            };
+            self.index.insert(
+                key,
+                ShadowSlot {
+                    index: slot_idx,
+                    generation: slot_gen,
+                },
+            );
             Ok(rev)
         }
     }
@@ -365,23 +464,31 @@ impl ShadowTable {
         rev: u64,
         words: &[u32],
     ) -> HistoryHandle {
+        let wl = entry.word_len;
         let dense_idx = entry.dense_cursor % DENSE_HISTORY_SLOTS;
         entry.dense_cursor = (dense_idx + 1) % DENSE_HISTORY_SLOTS;
-        if let Some(slot) = entry.dense.get_mut(dense_idx) {
-            slot.generation = gen_val;
-            slot.tick = tick;
-            slot.rev = rev;
-            slot.words.copy_from_slice(words);
+        if let Some(meta) = entry.history_meta.get_mut(dense_idx) {
+            meta.generation = gen_val;
+            meta.tick = tick;
+            meta.rev = rev;
+        }
+        let d_start = dense_idx * wl;
+        if let Some(dst) = entry.history_words.get_mut(d_start..d_start + wl) {
+            dst.copy_from_slice(words);
         }
 
         if tick.get().is_multiple_of(STRIDE_INTERVAL_TICKS) {
-            let stride_idx = entry.strided_cursor % STRIDED_HISTORY_SLOTS;
-            entry.strided_cursor = (stride_idx + 1) % STRIDED_HISTORY_SLOTS;
-            if let Some(slot) = entry.strided.get_mut(stride_idx) {
-                slot.generation = gen_val;
-                slot.tick = tick;
-                slot.rev = rev;
-                slot.words.copy_from_slice(words);
+            let stride_rel = entry.strided_cursor % STRIDED_HISTORY_SLOTS;
+            entry.strided_cursor = (stride_rel + 1) % STRIDED_HISTORY_SLOTS;
+            let stride_idx = DENSE_HISTORY_SLOTS + stride_rel;
+            if let Some(meta) = entry.history_meta.get_mut(stride_idx) {
+                meta.generation = gen_val;
+                meta.tick = tick;
+                meta.rev = rev;
+            }
+            let s_start = stride_idx * wl;
+            if let Some(dst) = entry.history_words.get_mut(s_start..s_start + wl) {
+                dst.copy_from_slice(words);
             }
         }
 
@@ -395,7 +502,7 @@ impl ShadowTable {
     /// Reads the latest pre-quantized words for `(entity, component)` immutably.
     #[must_use]
     pub fn latest_words(&self, entity: EntityKey, component: ComponentId) -> Option<&[u32]> {
-        let entry = self.entries.get(&(entity, component))?;
+        let (_, entry) = self.resolve_entry(entity, component, None)?;
         self.words
             .get(entry.word_offset..entry.word_offset + entry.word_len)
     }
@@ -409,23 +516,8 @@ impl ShadowTable {
         component: ComponentId,
         handle: HistoryHandle,
     ) -> Option<&[u32]> {
-        if handle.generation == 0 {
-            return None;
-        }
-        let entry = self.entries.get(&(entity, component))?;
-        let idx = usize::from(handle.slot);
-        if handle.is_dense
-            && let Some(slot) = entry.dense.get(idx)
-            && slot.generation == handle.generation
-        {
-            return Some(&slot.words);
-        }
-        for slot in &entry.strided {
-            if slot.generation == handle.generation {
-                return Some(&slot.words);
-            }
-        }
-        None
+        let (_, entry) = self.resolve_entry(entity, component, None)?;
+        entry.lookup_history(handle)
     }
 
     /// Returns whether any field visible under `view` changed strictly after `acked_rev`.
@@ -437,20 +529,10 @@ impl ShadowTable {
         view: ViewMask,
         acked_rev: u64,
     ) -> bool {
-        let Some(entry) = self.entries.get(&(entity, component)) else {
+        let Some((_, entry)) = self.resolve_entry(entity, component, None) else {
             return false;
         };
-        for bit in 0..4u8 {
-            if view.intersects(ViewMask(1u8 << bit))
-                && entry
-                    .view_changed_rev
-                    .get(usize::from(bit))
-                    .is_some_and(|&rev| rev > acked_rev)
-            {
-                return true;
-            }
-        }
-        false
+        entry.has_changes_for_view(view, acked_rev)
     }
 
     /// Returns `(latest_rev, latest_tick, latest_handle, is_sleeping, sleep_enter_rev)`.
@@ -460,7 +542,7 @@ impl ShadowTable {
         entity: EntityKey,
         component: ComponentId,
     ) -> Option<(u64, CompletedTick, Option<HistoryHandle>, bool, u64)> {
-        let e = self.entries.get(&(entity, component))?;
+        let (_, e) = self.resolve_entry(entity, component, None)?;
         Some((
             e.latest_rev,
             e.latest_tick,
@@ -470,20 +552,24 @@ impl ShadowTable {
         ))
     }
 
-    /// Removes all components belonging to `entity`, returning their flat word spans to the free-list.
+    /// Removes all components belonging to `entity`, returning their flat word spans and entry slots
+    /// to their respective free-lists in `O(log N + K)`.
     pub fn remove_entity(&mut self, entity: EntityKey) {
-        let mut keys = Vec::new();
-        for &k in self.entries.keys() {
-            if k.0 == entity {
-                keys.push(k);
-            }
-        }
+        let keys: Vec<(EntityKey, ComponentId)> = self
+            .index
+            .range((entity, ComponentId(0))..=(entity, ComponentId(u64::MAX)))
+            .map(|(&k, _)| k)
+            .collect();
         for k in keys {
-            if let Some(entry) = self.entries.remove(&k) {
+            if let Some(slot) = self.index.remove(&k)
+                && let Some(cell) = self.entries.get_mut(slot.index as usize)
+                && let Some(entry) = cell.take()
+            {
                 self.free_word_offsets
                     .entry(entry.word_len)
                     .or_default()
                     .push(entry.word_offset);
+                self.free_slots.push(slot.index);
             }
         }
     }
@@ -550,6 +636,13 @@ pub struct SentRecordMeta {
     pub send_seq: u64,
     /// True if superseded in-place by `clear_entity` or `on_baseline_missing` (O(64) bounded guard).
     pub invalidated: bool,
+    shadow_slot: Option<ShadowSlot>,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct PeerBaselineEntry {
+    baseline: PeerBaseline,
+    shadow_slot: Option<ShadowSlot>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -567,7 +660,7 @@ pub const MAX_RECORDS_PER_STATE_BATCH: usize = 64;
 #[derive(Debug)]
 pub struct PeerReplicationState {
     peer: PeerId,
-    baselines: BTreeMap<(EntityKey, ComponentId), PeerBaseline>,
+    baselines: BTreeMap<(EntityKey, ComponentId), PeerBaselineEntry>,
     /// Map of `(EntityKey, ComponentId) -> required sleep_enter_rev` awaiting confirmation.
     sleeping_debt: BTreeMap<(EntityKey, ComponentId), u64>,
     batch_ring: Vec<SentBatchSlot>,
@@ -595,6 +688,17 @@ impl PeerReplicationState {
         }
     }
 
+    /// Pre-reserves per-slot `SentBatchRing` capacity (clamped to [`MAX_RECORDS_PER_STATE_BATCH`])
+    /// so [`Self::record_sent_batch_slice`] performs strictly zero heap allocations from tick 0.
+    pub fn reserve_batch_ring_capacity(&mut self, records_per_batch: usize) {
+        let cap = records_per_batch.min(MAX_RECORDS_PER_STATE_BATCH);
+        for slot in &mut self.batch_ring {
+            if slot.records.capacity() < cap {
+                slot.records.reserve(cap - slot.records.len());
+            }
+        }
+    }
+
     /// Associated [`PeerId`].
     #[inline]
     #[must_use]
@@ -605,7 +709,7 @@ impl PeerReplicationState {
     /// Returns the peer's current acknowledged baseline for `(entity, component)`.
     #[must_use]
     pub fn baseline(&self, entity: EntityKey, component: ComponentId) -> Option<PeerBaseline> {
-        self.baselines.get(&(entity, component)).copied()
+        self.baselines.get(&(entity, component)).map(|e| e.baseline)
     }
 
     /// Pending sleeping final-state debt map (`(entity, component) -> required_sleep_rev`).
@@ -635,21 +739,22 @@ impl PeerReplicationState {
         component: ComponentId,
     ) {
         let key = (entity, component);
-        let Some((_, _, _, is_sleeping, sleep_enter_rev)) = shadow.metadata(entity, component)
-        else {
+        let hint = self.baselines.get(&key).and_then(|e| e.shadow_slot);
+        let Some((_, entry)) = shadow.resolve_entry(entity, component, hint) else {
             self.sleeping_debt.remove(&key);
             return;
         };
-        let acked_rev = self.baselines.get(&key).map_or(0, |b| b.acked_rev);
-        if is_sleeping && sleep_enter_rev > acked_rev {
-            self.sleeping_debt.insert(key, sleep_enter_rev);
-        } else if !is_sleeping || acked_rev >= sleep_enter_rev {
+        let acked_rev = self.baselines.get(&key).map_or(0, |e| e.baseline.acked_rev);
+        if entry.is_sleeping && entry.sleep_enter_rev > acked_rev {
+            self.sleeping_debt.insert(key, entry.sleep_enter_rev);
+        } else if !entry.is_sleeping || acked_rev >= entry.sleep_enter_rev {
             self.sleeping_debt.remove(&key);
         }
     }
 
     /// Returns whether `(entity, component)` needs transmission under `current_view` (due to
     /// dirty fields, view promotion, missing/invalidated baseline, or unacknowledged sleeping final state).
+    #[inline]
     #[must_use]
     pub fn needs_send(
         &self,
@@ -659,19 +764,73 @@ impl PeerReplicationState {
         current_view: ViewMask,
     ) -> bool {
         let key = (entity, component);
-        if self.sleeping_debt.contains_key(&key) {
+        if !self.sleeping_debt.is_empty() && self.sleeping_debt.contains_key(&key) {
             return true;
         }
-        let Some(base) = self.baselines.get(&key) else {
-            return shadow.latest_words(entity, component).is_some();
+        let Some(base_entry) = self.baselines.get(&key) else {
+            return shadow.slot_of(entity, component).is_some();
         };
+        let base = &base_entry.baseline;
         if base.acked_history.is_none() {
-            return shadow.latest_words(entity, component).is_some();
+            return shadow
+                .resolve_entry(entity, component, base_entry.shadow_slot)
+                .is_some();
         }
         if (current_view.0 & !base.acked_view_mask.0) != 0 {
             return true;
         }
-        shadow.has_changes_for_view(entity, component, current_view, base.acked_rev)
+        let Some((_, shadow_entry)) =
+            shadow.resolve_entry(entity, component, base_entry.shadow_slot)
+        else {
+            return false;
+        };
+        shadow_entry.has_changes_for_view(current_view, base.acked_rev)
+    }
+
+    /// Checks whether `(entity, component)` needs transmission and, if so, encodes it directly
+    /// into `writer` in a single `baselines` lookup and `O(1)` cached [`ShadowSlot`] dereference.
+    ///
+    /// Returns `Ok(None)` without touching `writer` when the peer's baseline is already up to date.
+    #[inline]
+    pub fn encode_if_needed_for_peer(
+        &self,
+        shadow: &ShadowTable,
+        schemas: &SchemaTable,
+        entity: EntityKey,
+        component: ComponentId,
+        current_view: ViewMask,
+        writer: &mut BitWriter<'_>,
+    ) -> Result<Option<(StateEncoding, SentRecordMeta)>, ReplicationError> {
+        let key = (entity, component);
+        let has_sleep_debt =
+            !self.sleeping_debt.is_empty() && self.sleeping_debt.contains_key(&key);
+        let base_entry = self.baselines.get(&key);
+        let hint = base_entry.and_then(|e| e.shadow_slot);
+        let Some((slot, shadow_entry)) = shadow.resolve_entry(entity, component, hint) else {
+            return Ok(None);
+        };
+
+        if !has_sleep_debt
+            && let Some(be) = base_entry
+            && be.baseline.acked_history.is_some()
+            && (current_view.0 & !be.baseline.acked_view_mask.0) == 0
+            && !shadow_entry.has_changes_for_view(current_view, be.baseline.acked_rev)
+        {
+            return Ok(None);
+        }
+
+        self.encode_resolved_for_peer(
+            shadow,
+            schemas,
+            entity,
+            component,
+            slot,
+            shadow_entry,
+            base_entry.map(|e| &e.baseline),
+            current_view,
+            writer,
+        )
+        .map(Some)
     }
 
     /// Encodes one component record for this peer using strictly immutable `&ShadowTable`.
@@ -688,33 +847,61 @@ impl PeerReplicationState {
         current_view: ViewMask,
         writer: &mut BitWriter<'_>,
     ) -> Result<(StateEncoding, SentRecordMeta), ReplicationError> {
+        let key = (entity, component);
+        let base_entry = self.baselines.get(&key);
+        let hint = base_entry.and_then(|e| e.shadow_slot);
+        let (slot, shadow_entry) = shadow
+            .resolve_entry(entity, component, hint)
+            .ok_or(ReplicationError::MissingShadowEntry)?;
+
+        self.encode_resolved_for_peer(
+            shadow,
+            schemas,
+            entity,
+            component,
+            slot,
+            shadow_entry,
+            base_entry.map(|e| &e.baseline),
+            current_view,
+            writer,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    fn encode_resolved_for_peer(
+        &self,
+        shadow: &ShadowTable,
+        schemas: &SchemaTable,
+        entity: EntityKey,
+        component: ComponentId,
+        slot: ShadowSlot,
+        shadow_entry: &ShadowEntry,
+        base: Option<&PeerBaseline>,
+        current_view: ViewMask,
+        writer: &mut BitWriter<'_>,
+    ) -> Result<(StateEncoding, SentRecordMeta), ReplicationError> {
         let schema = schemas
             .get(component)
             .ok_or(ReplicationError::UnknownSchema(component))?;
         let current_words = shadow
-            .latest_words(entity, component)
-            .ok_or(ReplicationError::MissingShadowEntry)?;
-        let (rev, tick, history, is_sleeping, _) = shadow
-            .metadata(entity, component)
+            .words
+            .get(shadow_entry.word_offset..shadow_entry.word_offset + shadow_entry.word_len)
             .ok_or(ReplicationError::MissingShadowEntry)?;
 
-        let key = (entity, component);
-        let proj_gen = self
-            .baselines
-            .get(&key)
-            .map_or(self.next_projection_gen, |b| b.projection_gen);
-        let maybe_base = self.baselines.get(&key).and_then(|b| {
+        let proj_gen = base.map_or(self.next_projection_gen, |b| b.projection_gen);
+        let maybe_base = base.and_then(|b| {
             let handle = b.acked_history?;
-            let words = shadow.lookup_history(entity, component, handle)?;
+            let words = shadow_entry.lookup_history(handle)?;
             Some((words, b.acked_view_mask))
         });
 
         let encoding = if let Some((base_words, acked_view)) = maybe_base {
             if acked_view == ViewMask::NONE {
-                encode_component_full(schema, current_words, current_view, writer)?;
+                encode_component_full_prevalidated(schema, current_words, current_view, writer)?;
                 StateEncoding::Full
             } else {
-                let _ = encode_component_delta(
+                let _ = encode_component_delta_prevalidated(
                     schema,
                     base_words,
                     current_words,
@@ -726,23 +913,24 @@ impl PeerReplicationState {
                 StateEncoding::Residual
             }
         } else {
-            encode_component_full(schema, current_words, current_view, writer)?;
+            encode_component_full_prevalidated(schema, current_words, current_view, writer)?;
             StateEncoding::Full
         };
 
         let meta = SentRecordMeta {
             entity,
             component,
-            rev,
-            tick,
-            history,
+            rev: shadow_entry.latest_rev,
+            tick: shadow_entry.latest_tick,
+            history: shadow_entry.latest_handle,
             sent_view: current_view,
             projection_gen: proj_gen,
-            is_sleeping,
+            is_sleeping: shadow_entry.is_sleeping,
             is_full: matches!(encoding, StateEncoding::Full),
             encode_epoch: self.invalidation_epoch,
             send_seq: 0,
             invalidated: false,
+            shadow_slot: Some(slot),
         };
         Ok((encoding, meta))
     }
@@ -771,11 +959,47 @@ impl PeerReplicationState {
         Ok(encoding)
     }
 
-    /// Records an outbound batch (at most [`MAX_RECORDS_PER_STATE_BATCH`] records) in the 64-slot
-    /// ring and returns its monotonic `batch_id`.
+    /// Records an outbound batch (at most [`MAX_RECORDS_PER_STATE_BATCH`] records) from a caller
+    /// slice into the 64-slot ring, reusing each ring slot's backing `Vec` capacity (zero heap
+    /// allocations once warmed or pre-reserved via [`Self::reserve_batch_ring_capacity`]).
     ///
     /// Any record encoded prior to an intervening `clear_entity` or `on_baseline_missing`
     /// (`rec.encode_epoch != self.invalidation_epoch`) is automatically marked `invalidated = true`.
+    pub fn record_sent_batch_slice(
+        &mut self,
+        records: &[SentRecordMeta],
+    ) -> Result<u32, ReplicationError> {
+        if records.len() > MAX_RECORDS_PER_STATE_BATCH {
+            return Err(ReplicationError::BatchTooLarge {
+                actual: records.len(),
+            });
+        }
+        let live_epoch = self.invalidation_epoch;
+        let batch_id = self.next_batch_id;
+        self.next_batch_id = self.next_batch_id.wrapping_add(1).max(1);
+        let idx = (batch_id as usize) % SENT_BATCH_RING_CAPACITY;
+        let start_seq = self.next_send_seq.max(1);
+        self.next_send_seq = start_seq.saturating_add(records.len() as u64);
+
+        if let Some(slot) = self.batch_ring.get_mut(idx) {
+            slot.batch_id = Some(batch_id);
+            slot.records.clear();
+            slot.records.extend_from_slice(records);
+            for (i, rec) in slot.records.iter_mut().enumerate() {
+                if rec.encode_epoch != live_epoch {
+                    rec.invalidated = true;
+                }
+                rec.send_seq = start_seq.saturating_add(i as u64);
+            }
+        }
+        Ok(batch_id)
+    }
+
+    /// Records an outbound batch (at most [`MAX_RECORDS_PER_STATE_BATCH`] records) in the 64-slot
+    /// ring and returns its monotonic `batch_id`.
+    ///
+    /// Prefer [`Self::record_sent_batch_slice`] with a caller-reused scratch buffer for zero-alloc
+    /// steady-state Iris fanout.
     pub fn record_sent_batch(
         &mut self,
         mut records: Vec<SentRecordMeta>,
@@ -825,10 +1049,20 @@ impl PeerReplicationState {
                 continue;
             }
             let key = (rec.entity, rec.component);
-            let entry = self.baselines.entry(key).or_insert_with(|| PeerBaseline {
-                projection_gen: rec.projection_gen,
-                ..PeerBaseline::default()
-            });
+            let slot_entry = self
+                .baselines
+                .entry(key)
+                .or_insert_with(|| PeerBaselineEntry {
+                    baseline: PeerBaseline {
+                        projection_gen: rec.projection_gen,
+                        ..PeerBaseline::default()
+                    },
+                    shadow_slot: rec.shadow_slot,
+                });
+            if rec.shadow_slot.is_some() {
+                slot_entry.shadow_slot = rec.shadow_slot;
+            }
+            let entry = &mut slot_entry.baseline;
             if rec.rev > entry.acked_rev {
                 entry.acked_rev = rec.rev;
                 entry.acked_tick = rec.tick;
@@ -863,7 +1097,8 @@ impl PeerReplicationState {
                 }
             }
 
-            if let Some(&required_sleep_rev) = self.sleeping_debt.get(&key)
+            if !self.sleeping_debt.is_empty()
+                && let Some(&required_sleep_rev) = self.sleeping_debt.get(&key)
                 && entry.acked_rev >= required_sleep_rev
             {
                 self.sleeping_debt.remove(&key);
@@ -884,10 +1119,10 @@ impl PeerReplicationState {
             }
         }
         let next_gen = self.alloc_projection_gen();
-        if let Some(base) = self.baselines.get_mut(&(entity, component)) {
-            base.acked_history = None;
-            base.acked_view_mask = ViewMask::NONE;
-            base.projection_gen = next_gen;
+        if let Some(entry) = self.baselines.get_mut(&(entity, component)) {
+            entry.baseline.acked_history = None;
+            entry.baseline.acked_view_mask = ViewMask::NONE;
+            entry.baseline.projection_gen = next_gen;
         }
     }
 

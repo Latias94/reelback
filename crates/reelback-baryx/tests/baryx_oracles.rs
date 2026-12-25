@@ -622,6 +622,7 @@ mod tests_3d {
                 snapshot_capacity: 4,
                 input_capacity: 8,
                 settled_log_capacity: 16,
+                digest_interval: 1,
                 match_seed: 1,
                 desync_policy: DesyncPolicy::Halt,
             },
@@ -822,6 +823,7 @@ mod tests_3d_extensions {
             snapshot_capacity: 12,
             input_capacity: 24,
             settled_log_capacity: 128,
+            digest_interval: 1,
             match_seed: 0xB412_7701,
             desync_policy: DesyncPolicy::Halt,
         };

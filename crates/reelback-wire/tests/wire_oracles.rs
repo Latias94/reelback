@@ -138,6 +138,31 @@ fn bitstream_rejects_bad_padding_trailing_bytes_and_non_canonical_varints() {
     for v in [0i64, -1, 1, -2, 2, i64::MIN, i64::MAX] {
         assert_eq!(zigzag_decode_i64(zigzag_encode_i64(v)), v);
     }
+
+    // Sub-reader with non-byte-aligned bit limits crossing 64-bit refill boundary.
+    let mut wide_buf = [0u8; 16];
+    let mut w = BitWriter::new(&mut wide_buf);
+    w.write_bits(0x1555_5555, 30).unwrap();
+    w.write_bits(0x2AAA_AAAA, 30).unwrap();
+    w.write_bits(0b101_0110, 7).unwrap();
+    let total_bits = w.bits_written();
+    assert_eq!(total_bits, 67);
+    let _ = w.finish().unwrap();
+    let mut r = BitReader::with_bit_limit(&wide_buf, total_bits).unwrap();
+    assert_eq!(r.read_bits(30).unwrap(), 0x1555_5555);
+    assert_eq!(r.read_bits(30).unwrap(), 0x2AAA_AAAA);
+    assert_eq!(r.read_bits(7).unwrap(), 0b101_0110);
+    assert_eq!(r.read_bool(), Err(DecodeError::UnexpectedEof));
+    // Sticky latch must hold on subsequent reads.
+    assert_eq!(r.read_bits(0), Err(DecodeError::UnexpectedEof));
+
+    // Exact bit-limit finish accepts 0..7 zero pad bits and rejects non-zero pad bits.
+    let mut r2 = BitReader::with_bit_limit(&[0b0010_0101, 0xFF], 6).unwrap();
+    assert_eq!(r2.read_bits(3).unwrap(), 0b101);
+    assert_eq!(r2.finish(), Err(DecodeError::InvalidPadding));
+    let mut r3 = BitReader::with_bit_limit(&[0b0000_0101, 0xFF], 6).unwrap();
+    assert_eq!(r3.read_bits(3).unwrap(), 0b101);
+    r3.finish().unwrap();
 }
 
 #[test]

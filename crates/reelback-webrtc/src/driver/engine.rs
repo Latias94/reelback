@@ -1,20 +1,18 @@
-//! Sans-IO WebRTC (ICE-Lite + DTLS + SCTP) [`TransportDriver`] built on `str0m`
-//! (ADR-0001, ADR-0003).
+//! Core Sans-IO `str0m` WebRTC state machine (`WebRtcEngine`).
 
-use core::fmt;
 use std::collections::{BTreeMap, VecDeque};
 use std::io;
 use std::net::{SocketAddr, UdpSocket};
 use std::time::{Duration, Instant};
 
 use reelback_core::{
-    AuthHook, BulkCapability, DisconnectReason, InboundMessage, Lane, LaneTelemetry,
-    OutboundMessage, PayloadLimits, PeerId, PollBudget, PollOutcome, RejectedMessage,
-    ReliabilityOwner, SendError, SessionId, Timestamp, TransportCapabilities, TransportDriver,
-    TransportEvent, TransportTelemetry, UnreliableCapability,
+    AuthHook, BulkCapability, DisconnectReason, InboundMessage, Lane, OutboundMessage,
+    PayloadLimits, PollBudget, PollOutcome, RejectedMessage, ReliabilityOwner, SendError,
+    SessionId, Timestamp, TransportCapabilities, TransportEvent, TransportTelemetry,
+    UnreliableCapability,
 };
-use str0m::change::{SdpAnswer, SdpOffer, SdpPendingOffer};
-use str0m::channel::{ChannelConfig, ChannelId, Reliability};
+use str0m::change::{SdpAnswer, SdpOffer};
+use str0m::channel::{ChannelConfig, Reliability};
 use str0m::net::{Protocol, Receive};
 use str0m::{Candidate, Event, IceConnectionState, Input, Output, Rtc};
 
@@ -24,352 +22,22 @@ use crate::protocol::{
     encode_handshake_reject, encode_handshake_request, encode_ordered_data, lane_from_label,
 };
 
-/// Upper bound on synthetic timestamp span anchored against a process `Instant` (~100 years).
-const MAX_ANCHOR_SPAN_US: u64 = 100 * 365 * 24 * 3600 * 1_000_000;
-/// Timeout values farther than 24 hours ahead are treated as `str0m`'s sentinel "not happening".
-const MAX_REPORTED_WAKEUP_HORIZON_US: u64 = 24 * 3600 * 1_000_000;
-/// Per-session upper bound on `Rtc::poll_output` iterations inside one drain cycle.
-const MAX_POLL_STEPS_PER_SESSION: usize = 4096;
-/// Maximum drain steps during graceful `Rtc::close()` to capture DTLS `close_notify` datagrams.
-const MAX_GRACEFUL_CLOSE_STEPS: usize = 32;
-/// Grace linger duration (`250 ms`) after writing `HandshakeReject` before tearing down DTLS/SCTP.
-const REJECT_LINGER_US: u64 = 250_000;
-/// Maximum UDP packet receive buffer size for the optional `UdpSocket` helper.
-const MAX_UDP_RECV_BYTES: usize = 65_535;
-/// Maximum UDP packets pumped per direction in one `pump_udp_socket` call.
-const MAX_UDP_PUMP_PACKETS: usize = 256;
-/// RFC 8841 default `a=max-message-size` when omitted from remote SDP (`64 KiB`).
-const DEFAULT_SDP_MAX_MESSAGE_SIZE: usize = 65_536;
-/// Framing header overhead on `"rb-ordered"` (`[TAG_ORDERED_DATA]`).
-const ORDERED_FRAME_OVERHEAD: usize = 1;
-/// Framing header overhead on client handshake request (`[TAG, version:2, max_rel:4, max_unrel:4]`).
-const HANDSHAKE_REQ_HEADER_BYTES: usize = 11;
-/// Maximum early cross-channel frames buffered on a client while awaiting `HandshakeOk` (P1-10).
-const MAX_EARLY_FRAMES: usize = 32;
+use super::{
+    DEFAULT_SDP_MAX_MESSAGE_SIZE, HANDSHAKE_REQ_HEADER_BYTES, MAX_EARLY_FRAMES,
+    MAX_GRACEFUL_CLOSE_STEPS, MAX_POLL_STEPS_PER_SESSION, MAX_UDP_PUMP_PACKETS, MAX_UDP_RECV_BYTES,
+    ORDERED_FRAME_OVERHEAD, PeerLifecycle, PendingServerAccept, REJECT_LINGER_US, Role, TimeAnchor,
+    WebRtcConfig, WebRtcDatagram, WebRtcError, WebRtcSession, channel_config_matches_lane,
+    parse_sdp_max_message_size, validate_config,
+};
 
-/// Configuration for [`WebRtcServerDriver`] and [`WebRtcClientDriver`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct WebRtcConfig {
-    /// Maximum single reliable message byte length (`Lane::ReliableBulk` / `Lane::ReliableOrdered`).
-    pub max_reliable_message: usize,
-    /// Maximum single unreliable fast payload byte length (`Lane::UnreliableFast`).
-    pub max_unreliable_payload: usize,
-    /// Preferred bulk chunk size advertised in [`PayloadLimits`].
-    pub preferred_bulk_chunk: usize,
-    /// Total SCTP send buffer ceiling across all DataChannels (must be `>= max(max_reliable, max_unreliable) + 16`).
-    pub sctp_max_buffered_amount: usize,
-    /// Maximum concurrent sessions (server capacity bound; client typically uses `1` per offer).
-    pub max_sessions: usize,
-    /// Maximum time allowed for ICE + DTLS + SCTP + `AuthHook` handshake completion in microseconds.
-    pub handshake_timeout_us: u64,
-    /// Maximum queued outbound UDP datagrams (top 25% reserved for STUN/DTLS/control packets).
-    pub max_outbound_datagrams: usize,
-    /// Hard cap on queued inbound [`TransportEvent`]s (must be `>= 4`).
-    pub max_pending_events: usize,
-    /// Statistics emission interval in milliseconds (`0` disables periodic `PeerStats`).
-    pub stats_interval_ms: u64,
-}
-
-impl Default for WebRtcConfig {
-    fn default() -> Self {
-        Self {
-            max_reliable_message: 64 * 1024,
-            max_unreliable_payload: 1150,
-            preferred_bulk_chunk: 8 * 1024,
-            sctp_max_buffered_amount: 256 * 1024,
-            max_sessions: 128,
-            handshake_timeout_us: 10_000_000,
-            max_outbound_datagrams: 2048,
-            max_pending_events: 4096,
-            stats_interval_ms: 1000,
-        }
-    }
-}
-
-/// Errors returned by WebRTC driver setup, SDP signaling, or UDP packet ingestion.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum WebRtcError {
-    /// Invalid driver configuration or oversized auth ticket.
-    InvalidConfig(&'static str),
-    /// Server reached `WebRtcConfig::max_sessions` or event queue saturation.
-    SessionLimitReached,
-    /// SDP string exceeded [`MAX_SDP_BYTES`] or failed SDP parsing/negotiation.
-    InvalidSdp(String),
-    /// Local host ICE candidate construction failed.
-    InvalidCandidate(String),
-    /// Referenced session does not exist or has no pending offer.
-    UnknownSession(SessionId),
-    /// Underlying `str0m` protocol engine returned an error.
-    Rtc(String),
-    /// Non-blocking `UdpSocket` helper encountered an I/O error.
-    Io(String),
-}
-
-impl fmt::Display for WebRtcError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::InvalidConfig(msg) => write!(f, "invalid WebRTC config: {msg}"),
-            Self::SessionLimitReached => f.write_str("WebRTC server session capacity reached"),
-            Self::InvalidSdp(msg) => write!(f, "invalid SDP: {msg}"),
-            Self::InvalidCandidate(msg) => write!(f, "invalid ICE candidate: {msg}"),
-            Self::UnknownSession(id) => write!(f, "unknown WebRTC session {id:?}"),
-            Self::Rtc(msg) => write!(f, "str0m engine error: {msg}"),
-            Self::Io(msg) => write!(f, "UDP I/O error: {msg}"),
-        }
-    }
-}
-
-impl std::error::Error for WebRtcError {}
-
-/// Outbound UDP datagram emitted by `str0m` for transmission on the host's UDP socket.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct WebRtcDatagram {
-    /// Local UDP source socket address.
-    pub source: SocketAddr,
-    /// Remote UDP destination socket address.
-    pub destination: SocketAddr,
-    /// Encrypted DTLS/SCTP or STUN wire datagram payload.
-    pub payload: Vec<u8>,
-}
-
-/// Parses RFC 8841 `a=max-message-size:<N>` from a remote SDP string.
-///
-/// Per RFC 8841 §6.1:
-/// - Missing attribute defaults to `65_536` bytes.
-/// - `0` indicates no arbitrary size cap (`usize::MAX`, subject to local buffers).
-fn parse_sdp_max_message_size(sdp: &str) -> usize {
-    for raw_line in sdp.lines() {
-        let line = raw_line.trim();
-        if let Some(rest) = line.strip_prefix("a=max-message-size:")
-            && let Ok(val) = rest.trim().parse::<u64>()
-        {
-            return if val == 0 {
-                usize::MAX
-            } else {
-                usize::try_from(val).unwrap_or(usize::MAX)
-            };
-        }
-    }
-    DEFAULT_SDP_MAX_MESSAGE_SIZE
-}
-
-/// Maps Reelback's monotonic microsecond [`Timestamp`] cleanly onto `std::time::Instant`
-/// so `str0m` advances deterministically without wall-clock sleeps.
-#[derive(Debug, Clone, Copy)]
-struct TimeAnchor {
-    origin_instant: Instant,
-    origin_ts: Option<Timestamp>,
-    last_ts: Timestamp,
-}
-
-impl TimeAnchor {
-    fn new() -> Self {
-        Self {
-            origin_instant: Instant::now(),
-            origin_ts: None,
-            last_ts: Timestamp::ZERO,
-        }
-    }
-
-    fn instant_for(&mut self, ts: Timestamp) -> Instant {
-        let origin = match self.origin_ts {
-            Some(base) => base,
-            None => {
-                self.origin_ts = Some(ts);
-                self.last_ts = ts;
-                return self.origin_instant;
-            }
-        };
-        let effective = if ts < self.last_ts { self.last_ts } else { ts };
-        self.last_ts = effective;
-        let delta_us = effective
-            .as_micros()
-            .saturating_sub(origin.as_micros())
-            .min(MAX_ANCHOR_SPAN_US);
-        self.origin_instant
-            .checked_add(Duration::from_micros(delta_us))
-            .unwrap_or(self.origin_instant)
-    }
-
-    fn wakeup_for(&self, timeout: Instant, now: Timestamp) -> Option<Timestamp> {
-        let base = self.origin_ts.unwrap_or(Timestamp::ZERO);
-        let delta_us = timeout
-            .saturating_duration_since(self.origin_instant)
-            .as_micros();
-        let delta_u64 = u64::try_from(delta_us).unwrap_or(u64::MAX);
-        let ts = Timestamp::from_micros(base.as_micros().saturating_add(delta_u64));
-        let horizon = Timestamp::from_micros(
-            now.as_micros()
-                .saturating_add(MAX_REPORTED_WAKEUP_HORIZON_US),
-        );
-        if ts > horizon {
-            None
-        } else if ts < now {
-            Some(now)
-        } else {
-            Some(ts)
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Role {
-    Server,
-    Client,
-}
-
-#[derive(Debug, Clone)]
-struct PendingServerAccept {
-    peer_id: PeerId,
-    limits: PayloadLimits,
-}
-
-#[derive(Debug, Clone)]
-enum PeerLifecycle {
-    Handshaking {
-        created_at: Timestamp,
-        client_handshake_sent: bool,
-        early_frames: VecDeque<(Lane, Vec<u8>)>,
-        early_bytes: usize,
-        pending_req: Option<HandshakeRequest>,
-        pending_accept: Option<PendingServerAccept>,
-    },
-    Connected,
-    Rejecting {
-        reason_code: u16,
-        close_at: Timestamp,
-    },
-    Closed,
-}
-
-struct WebRtcSession {
-    rtc: Rtc,
-    pending_offer: Option<SdpPendingOffer>,
-    peer_id: Option<PeerId>,
-    lifecycle: PeerLifecycle,
-    channels: [Option<ChannelId>; 3],
-    capabilities: TransportCapabilities,
-    remote_sdp_max_message_size: usize,
-    limits: PayloadLimits,
-    remote_addr: Option<SocketAddr>,
-    next_timeout: Option<Instant>,
-    /// True whenever `Rtc` has pending output because `drain_session` hit its per-step ceiling.
-    needs_drain: bool,
-    smoothed_rtt_us: Option<u64>,
-    packet_loss_ppm: Option<u32>,
-    tx_bytes: u64,
-    rx_bytes: u64,
-    application_drops: u64,
-    lane_buffered_bytes: [usize; 3],
-}
-
-impl WebRtcSession {
-    fn channel_id(&self, lane: Lane) -> Option<ChannelId> {
-        match lane {
-            Lane::UnreliableFast => self.channels[0],
-            Lane::ReliableBulk => self.channels[1],
-            Lane::ReliableOrdered => self.channels[2],
-        }
-    }
-
-    fn set_channel_id(&mut self, lane: Lane, id: ChannelId) {
-        match lane {
-            Lane::UnreliableFast => self.channels[0] = Some(id),
-            Lane::ReliableBulk => self.channels[1] = Some(id),
-            Lane::ReliableOrdered => self.channels[2] = Some(id),
-        }
-    }
-
-    fn lane_for_channel(&self, id: ChannelId) -> Option<Lane> {
-        if self.channels[0] == Some(id) {
-            Some(Lane::UnreliableFast)
-        } else if self.channels[1] == Some(id) {
-            Some(Lane::ReliableBulk)
-        } else if self.channels[2] == Some(id) {
-            Some(Lane::ReliableOrdered)
-        } else {
-            None
-        }
-    }
-
-    fn all_channels_open(&self) -> bool {
-        self.channels[0].is_some() && self.channels[1].is_some() && self.channels[2].is_some()
-    }
-
-    fn refresh_buffered_amounts(&mut self) {
-        for (idx, lane) in [
-            (0usize, Lane::UnreliableFast),
-            (1usize, Lane::ReliableBulk),
-            (2usize, Lane::ReliableOrdered),
-        ] {
-            let buffered = self
-                .channel_id(lane)
-                .and_then(|id| self.rtc.channel(id))
-                .map_or(0, |mut ch| ch.buffered_amount());
-            if let Some(slot) = self.lane_buffered_bytes.get_mut(idx) {
-                *slot = buffered;
-            }
-        }
-    }
-
-    fn telemetry(&self, now: Timestamp) -> TransportTelemetry {
-        // `str0m::Channel::buffered_amount()` reports combined queued + in-flight bytes; expose it
-        // once under `queued_bytes` and keep `unacked_bytes: None` so callers never double-count.
-        TransportTelemetry {
-            sampled_at: now,
-            smoothed_rtt_us: self.smoothed_rtt_us,
-            jitter_us: None,
-            packet_loss_ppm: self.packet_loss_ppm,
-            max_consecutive_lost_run: 0,
-            tx_bytes: self.tx_bytes,
-            rx_bytes: self.rx_bytes,
-            application_drops: self.application_drops,
-            lanes: [
-                LaneTelemetry {
-                    queued_messages: 0,
-                    queued_bytes: self.lane_buffered_bytes[0],
-                    unacked_bytes: None,
-                    software_retransmits: 0,
-                },
-                LaneTelemetry {
-                    queued_messages: 0,
-                    queued_bytes: self.lane_buffered_bytes[1],
-                    unacked_bytes: None,
-                    software_retransmits: 0,
-                },
-                LaneTelemetry {
-                    queued_messages: 0,
-                    queued_bytes: self.lane_buffered_bytes[2],
-                    unacked_bytes: None,
-                    software_retransmits: 0,
-                },
-            ],
-        }
-    }
-}
-
-fn channel_config_matches_lane(lane: Lane, cfg: &ChannelConfig) -> bool {
-    match lane {
-        Lane::UnreliableFast => {
-            !cfg.ordered
-                && matches!(
-                    cfg.reliability,
-                    Reliability::MaxRetransmits { retransmits: 0 }
-                )
-        }
-        Lane::ReliableBulk => !cfg.ordered && matches!(cfg.reliability, Reliability::Reliable),
-        Lane::ReliableOrdered => cfg.ordered && matches!(cfg.reliability, Reliability::Reliable),
-    }
-}
-
-struct WebRtcEngine {
+pub(super) struct WebRtcEngine {
     role: Role,
     config: WebRtcConfig,
     local_addr: SocketAddr,
     auth_hook: Option<Box<dyn AuthHook>>,
     client_auth_payload: Vec<u8>,
     time: TimeAnchor,
-    sessions: BTreeMap<SessionId, WebRtcSession>,
+    pub(super) sessions: BTreeMap<SessionId, WebRtcSession>,
     remote_index: BTreeMap<SocketAddr, SessionId>,
     outbound_datagrams: VecDeque<WebRtcDatagram>,
     pending_events: VecDeque<TransportEvent>,
@@ -379,7 +47,7 @@ struct WebRtcEngine {
 }
 
 impl WebRtcEngine {
-    fn new(
+    pub(super) fn new(
         role: Role,
         config: WebRtcConfig,
         local_addr: SocketAddr,
@@ -522,7 +190,10 @@ impl WebRtcEngine {
             )
     }
 
-    fn create_offer(&mut self, now: Timestamp) -> Result<(SessionId, String), WebRtcError> {
+    pub(super) fn create_offer(
+        &mut self,
+        now: Timestamp,
+    ) -> Result<(SessionId, String), WebRtcError> {
         if self.sessions.len() >= self.config.max_sessions
             || self.pending_events.len() >= self.config.max_pending_events
         {
@@ -598,7 +269,7 @@ impl WebRtcEngine {
         Ok((session_id, sdp))
     }
 
-    fn accept_answer(
+    pub(super) fn accept_answer(
         &mut self,
         session: SessionId,
         answer_sdp: &str,
@@ -629,7 +300,7 @@ impl WebRtcEngine {
         Ok(())
     }
 
-    fn accept_offer(
+    pub(super) fn accept_offer(
         &mut self,
         offer_sdp: &str,
         now: Timestamp,
@@ -696,7 +367,7 @@ impl WebRtcEngine {
         Ok((session_id, sdp))
     }
 
-    fn handle_datagram(
+    pub(super) fn handle_datagram(
         &mut self,
         source: SocketAddr,
         destination: SocketAddr,
@@ -772,15 +443,19 @@ impl WebRtcEngine {
         Ok(true)
     }
 
-    fn poll_transmit(&mut self) -> Option<WebRtcDatagram> {
+    pub(super) fn poll_transmit(&mut self) -> Option<WebRtcDatagram> {
         self.outbound_datagrams.pop_front()
     }
 
-    fn drain_transmits(&mut self, out: &mut Vec<WebRtcDatagram>) {
+    pub(super) fn drain_transmits(&mut self, out: &mut Vec<WebRtcDatagram>) {
         out.extend(self.outbound_datagrams.drain(..));
     }
 
-    fn pump_udp_socket(&mut self, socket: &UdpSocket, now: Timestamp) -> Result<(), WebRtcError> {
+    pub(super) fn pump_udp_socket(
+        &mut self,
+        socket: &UdpSocket,
+        now: Timestamp,
+    ) -> Result<(), WebRtcError> {
         let local = socket
             .local_addr()
             .map_err(|e| WebRtcError::Io(e.to_string()))?;
@@ -1578,7 +1253,7 @@ impl WebRtcEngine {
         }
     }
 
-    fn poll(
+    pub(super) fn poll(
         &mut self,
         now: Timestamp,
         events: &mut Vec<TransportEvent>,
@@ -1741,7 +1416,7 @@ impl WebRtcEngine {
         }
     }
 
-    fn try_send(
+    pub(super) fn try_send(
         &mut self,
         session: SessionId,
         message: OutboundMessage,
@@ -1869,22 +1544,22 @@ impl WebRtcEngine {
         }
     }
 
-    fn capabilities_for(&self, session: SessionId) -> Option<TransportCapabilities> {
+    pub(super) fn capabilities_for(&self, session: SessionId) -> Option<TransportCapabilities> {
         let sess = self.sessions.get(&session)?;
         matches!(sess.lifecycle, PeerLifecycle::Connected).then_some(sess.capabilities)
     }
 
-    fn payload_limits_for(&self, session: SessionId) -> Option<PayloadLimits> {
+    pub(super) fn payload_limits_for(&self, session: SessionId) -> Option<PayloadLimits> {
         let sess = self.sessions.get(&session)?;
         matches!(sess.lifecycle, PeerLifecycle::Connected).then_some(sess.limits)
     }
 
-    fn telemetry_for(&self, session: SessionId) -> Option<TransportTelemetry> {
+    pub(super) fn telemetry_for(&self, session: SessionId) -> Option<TransportTelemetry> {
         let sess = self.sessions.get(&session)?;
         Some(sess.telemetry(self.time.last_ts))
     }
 
-    fn flush(&mut self, now: Timestamp) {
+    pub(super) fn flush(&mut self, now: Timestamp) {
         let _ = self.time.instant_for(now);
         let ids: Vec<SessionId> = self.sessions.keys().copied().collect();
         for sid in ids {
@@ -1892,260 +1567,7 @@ impl WebRtcEngine {
         }
     }
 
-    fn disconnect(&mut self, session: SessionId, reason: DisconnectReason) {
+    pub(super) fn disconnect(&mut self, session: SessionId, reason: DisconnectReason) {
         self.teardown_session(session, reason);
-    }
-}
-
-fn validate_config(config: &WebRtcConfig) -> Result<(), WebRtcError> {
-    if config.max_reliable_message == 0
-        || config.max_unreliable_payload == 0
-        || config.preferred_bulk_chunk == 0
-        || config.max_sessions == 0
-        || config.handshake_timeout_us == 0
-        || config.max_outbound_datagrams == 0
-        || config.max_pending_events < 4
-    {
-        return Err(WebRtcError::InvalidConfig(
-            "capacities/limits/timeouts must be non-zero and max_pending_events >= 4",
-        ));
-    }
-    let min_sctp_buf = config
-        .max_reliable_message
-        .max(config.max_unreliable_payload)
-        .saturating_add(16);
-    if config.sctp_max_buffered_amount < min_sctp_buf {
-        return Err(WebRtcError::InvalidConfig(
-            "sctp_max_buffered_amount must be >= max(max_reliable_message, max_unreliable_payload) + 16",
-        ));
-    }
-    Ok(())
-}
-
-/// Sans-IO ICE-Lite WebRTC server [`TransportDriver`] powered by `str0m` (ADR-0003).
-///
-/// Accepts SDP offers from browsers or native WebRTC clients over any signaling channel (HTTP POST,
-/// WebSocket, matchmaking service), validates `AuthHook` tickets on `"rb-ordered"`, and exposes
-/// all 3 Reelback semantic lanes over DTLS + SCTP without requiring `tokio` or `openssl-sys`.
-pub struct WebRtcServerDriver {
-    engine: WebRtcEngine,
-}
-
-impl WebRtcServerDriver {
-    /// Creates an ICE-Lite WebRTC server driver bound logically to `local_addr`.
-    pub fn new(
-        config: WebRtcConfig,
-        local_addr: SocketAddr,
-        auth: impl AuthHook + 'static,
-    ) -> Result<Self, WebRtcError> {
-        Ok(Self {
-            engine: WebRtcEngine::new(
-                Role::Server,
-                config,
-                local_addr,
-                Some(Box::new(auth)),
-                Vec::new(),
-            )?,
-        })
-    }
-
-    /// Accepts a client SDP offer and returns `(SessionId, answer_sdp)`.
-    pub fn accept_offer(
-        &mut self,
-        offer_sdp: &str,
-        now: Timestamp,
-    ) -> Result<(SessionId, String), WebRtcError> {
-        self.engine.accept_offer(offer_sdp, now)
-    }
-
-    /// Feeds one incoming UDP datagram from `source` to `destination` into the matching `Rtc` session.
-    pub fn handle_datagram(
-        &mut self,
-        source: SocketAddr,
-        destination: SocketAddr,
-        payload: &[u8],
-        now: Timestamp,
-    ) -> Result<bool, WebRtcError> {
-        self.engine
-            .handle_datagram(source, destination, payload, now)
-    }
-
-    /// Pops the next outbound UDP datagram produced by `str0m`.
-    #[must_use]
-    pub fn poll_transmit(&mut self) -> Option<WebRtcDatagram> {
-        self.engine.poll_transmit()
-    }
-
-    /// Drains all queued outbound UDP datagrams into `out`.
-    pub fn drain_transmits(&mut self, out: &mut Vec<WebRtcDatagram>) {
-        self.engine.drain_transmits(out);
-    }
-
-    /// Optional non-blocking `std::net::UdpSocket` pump for hosts running without an async runtime.
-    pub fn pump_udp_socket(
-        &mut self,
-        socket: &UdpSocket,
-        now: Timestamp,
-    ) -> Result<(), WebRtcError> {
-        self.engine.pump_udp_socket(socket, now)
-    }
-
-    /// Returns the authenticated [`PeerId`] assigned by [`AuthHook`], once connected.
-    #[must_use]
-    pub fn peer_id(&self, session: SessionId) -> Option<PeerId> {
-        self.engine.sessions.get(&session).and_then(|s| s.peer_id)
-    }
-
-    /// Number of active (handshaking + connected) WebRTC sessions.
-    #[must_use]
-    pub fn session_count(&self) -> usize {
-        self.engine.sessions.len()
-    }
-}
-
-impl TransportDriver for WebRtcServerDriver {
-    fn poll(
-        &mut self,
-        now: Timestamp,
-        events: &mut Vec<TransportEvent>,
-        budget: PollBudget,
-    ) -> PollOutcome {
-        self.engine.poll(now, events, budget)
-    }
-
-    fn try_send(
-        &mut self,
-        session: SessionId,
-        message: OutboundMessage,
-    ) -> Result<(), RejectedMessage> {
-        self.engine.try_send(session, message)
-    }
-
-    fn capabilities(&self, session: SessionId) -> Option<TransportCapabilities> {
-        self.engine.capabilities_for(session)
-    }
-
-    fn payload_limits(&self, session: SessionId) -> Option<PayloadLimits> {
-        self.engine.payload_limits_for(session)
-    }
-
-    fn telemetry(&self, session: SessionId) -> Option<TransportTelemetry> {
-        self.engine.telemetry_for(session)
-    }
-
-    fn flush(&mut self, now: Timestamp) {
-        self.engine.flush(now);
-    }
-
-    fn disconnect(&mut self, session: SessionId, reason: DisconnectReason) {
-        self.engine.disconnect(session, reason);
-    }
-}
-
-/// Sans-IO WebRTC client [`TransportDriver`] powered by `str0m` (ADR-0003).
-///
-/// Opens the three canonical Reelback DataChannels (`"rb-fast"`, `"rb-bulk"`, `"rb-ordered"`),
-/// presents `auth_payload` over `"rb-ordered"` upon SCTP establishment, and exchanges raw UDP
-/// datagrams through [`Self::handle_datagram`] / [`Self::poll_transmit`].
-pub struct WebRtcClientDriver {
-    engine: WebRtcEngine,
-}
-
-impl WebRtcClientDriver {
-    /// Creates a full-ICE WebRTC client driver bound logically to `local_addr`.
-    pub fn new(
-        config: WebRtcConfig,
-        local_addr: SocketAddr,
-        auth_payload: Vec<u8>,
-    ) -> Result<Self, WebRtcError> {
-        Ok(Self {
-            engine: WebRtcEngine::new(Role::Client, config, local_addr, None, auth_payload)?,
-        })
-    }
-
-    /// Creates an SDP offer negotiating all three Reelback SCTP DataChannels.
-    pub fn create_offer(&mut self, now: Timestamp) -> Result<(SessionId, String), WebRtcError> {
-        self.engine.create_offer(now)
-    }
-
-    /// Applies the remote server's SDP answer to `session` and immediately drains `str0m`.
-    pub fn accept_answer(
-        &mut self,
-        session: SessionId,
-        answer_sdp: &str,
-        now: Timestamp,
-    ) -> Result<(), WebRtcError> {
-        self.engine.accept_answer(session, answer_sdp, now)
-    }
-
-    /// Feeds one incoming UDP datagram from `source` to `destination` into the matching `Rtc` session.
-    pub fn handle_datagram(
-        &mut self,
-        source: SocketAddr,
-        destination: SocketAddr,
-        payload: &[u8],
-        now: Timestamp,
-    ) -> Result<bool, WebRtcError> {
-        self.engine
-            .handle_datagram(source, destination, payload, now)
-    }
-
-    /// Pops the next outbound UDP datagram produced by `str0m`.
-    #[must_use]
-    pub fn poll_transmit(&mut self) -> Option<WebRtcDatagram> {
-        self.engine.poll_transmit()
-    }
-
-    /// Drains all queued outbound UDP datagrams into `out`.
-    pub fn drain_transmits(&mut self, out: &mut Vec<WebRtcDatagram>) {
-        self.engine.drain_transmits(out);
-    }
-
-    /// Optional non-blocking `std::net::UdpSocket` pump for hosts running without an async runtime.
-    pub fn pump_udp_socket(
-        &mut self,
-        socket: &UdpSocket,
-        now: Timestamp,
-    ) -> Result<(), WebRtcError> {
-        self.engine.pump_udp_socket(socket, now)
-    }
-}
-
-impl TransportDriver for WebRtcClientDriver {
-    fn poll(
-        &mut self,
-        now: Timestamp,
-        events: &mut Vec<TransportEvent>,
-        budget: PollBudget,
-    ) -> PollOutcome {
-        self.engine.poll(now, events, budget)
-    }
-
-    fn try_send(
-        &mut self,
-        session: SessionId,
-        message: OutboundMessage,
-    ) -> Result<(), RejectedMessage> {
-        self.engine.try_send(session, message)
-    }
-
-    fn capabilities(&self, session: SessionId) -> Option<TransportCapabilities> {
-        self.engine.capabilities_for(session)
-    }
-
-    fn payload_limits(&self, session: SessionId) -> Option<PayloadLimits> {
-        self.engine.payload_limits_for(session)
-    }
-
-    fn telemetry(&self, session: SessionId) -> Option<TransportTelemetry> {
-        self.engine.telemetry_for(session)
-    }
-
-    fn flush(&mut self, now: Timestamp) {
-        self.engine.flush(now);
-    }
-
-    fn disconnect(&mut self, session: SessionId, reason: DisconnectReason) {
-        self.engine.disconnect(session, reason);
     }
 }

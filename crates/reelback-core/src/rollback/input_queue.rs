@@ -1,0 +1,475 @@
+//! Per-player causal `InputQueue`, input predictors, `PeerInputAckState`, and MTU-adaptive bundler.
+
+use alloc::collections::BTreeMap;
+use alloc::vec;
+use alloc::vec::Vec;
+
+use crate::timeline::BeforeFrame;
+use crate::transport::{FastAckMessage, TransportCapabilities, UnreliableCapability};
+
+use super::{InsertInputOutcome, MissingConfirmedInput};
+
+/// Deterministic input prediction strategy used when remote inputs have not arrived yet.
+pub trait InputPredictor<I> {
+    /// Produces a predicted input for `(player, frame)` given the latest confirmed input strictly
+    /// before `frame` (if any).
+    fn predict(
+        &self,
+        player: usize,
+        frame: BeforeFrame,
+        last_confirmed: Option<&I>,
+        default_input: &I,
+    ) -> I;
+}
+
+/// Standard Mode A predictor repeating the player's last confirmed input strictly before `frame`.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct RepeatLastInputPredictor;
+
+impl<I: Clone> InputPredictor<I> for RepeatLastInputPredictor {
+    fn predict(
+        &self,
+        _player: usize,
+        _frame: BeforeFrame,
+        last_confirmed: Option<&I>,
+        default_input: &I,
+    ) -> I {
+        last_confirmed
+            .cloned()
+            .unwrap_or_else(|| default_input.clone())
+    }
+}
+
+/// Per-player bounded input queue enforcing causal prediction, hard OOM lookahead bounds,
+/// and commit-gated pruning (never evicting un-committed replay frames).
+#[derive(Debug, Clone)]
+pub struct InputQueue<I> {
+    max_future_window: u64,
+    floor_frame: BeforeFrame,
+    confirmed_contiguous: Option<BeforeFrame>,
+    confirmed: BTreeMap<BeforeFrame, I>,
+    predicted_used: BTreeMap<BeforeFrame, I>,
+    /// Most recent confirmed input strictly older than `floor_frame`, retained across pruning.
+    evicted_predecessor: Option<(BeforeFrame, I)>,
+}
+
+impl<I: Clone + PartialEq> InputQueue<I> {
+    /// Creates an empty queue with bounded future lookahead derived from `capacity`.
+    #[must_use]
+    pub fn new(capacity: usize, floor_frame: BeforeFrame) -> Self {
+        let cap = capacity.max(1);
+        let max_future_window = (cap as u64).saturating_mul(2).max(16);
+        Self {
+            max_future_window,
+            floor_frame,
+            confirmed_contiguous: None,
+            confirmed: BTreeMap::new(),
+            predicted_used: BTreeMap::new(),
+            evicted_predecessor: None,
+        }
+    }
+
+    /// Resets the queue cleanly to `new_floor` (e.g. after applying a [`PortableCheckpoint`]).
+    pub fn reset(&mut self, new_floor: BeforeFrame) {
+        self.floor_frame = new_floor;
+        self.confirmed_contiguous = None;
+        self.confirmed.clear();
+        self.predicted_used.clear();
+        self.evicted_predecessor = None;
+    }
+
+    /// Earliest frame still eligible for retention and replay.
+    #[inline]
+    #[must_use]
+    pub const fn floor_frame(&self) -> BeforeFrame {
+        self.floor_frame
+    }
+
+    /// Highest frame `F` such that every frame in `[initial_floor ..= F]` has a confirmed input.
+    #[inline]
+    #[must_use]
+    pub const fn confirmed_contiguous(&self) -> Option<BeforeFrame> {
+        self.confirmed_contiguous
+    }
+
+    /// Returns the confirmed input for `frame`, if still retained.
+    #[must_use]
+    pub fn get_confirmed(&self, frame: BeforeFrame) -> Option<&I> {
+        self.confirmed.get(&frame)
+    }
+
+    /// Inserts an authoritative confirmed input for `frame` without ever evicting un-committed frames.
+    pub fn insert_confirmed(&mut self, frame: BeforeFrame, input: I) -> InsertInputOutcome {
+        if frame < self.floor_frame {
+            return InsertInputOutcome::IdenticalDuplicate;
+        }
+        let max_allowed = self
+            .floor_frame
+            .get()
+            .saturating_add(self.max_future_window);
+        if frame.get() >= max_allowed {
+            return InsertInputOutcome::OutOfWindow;
+        }
+        if let Some(existing) = self.confirmed.get(&frame) {
+            return if *existing == input {
+                InsertInputOutcome::IdenticalDuplicate
+            } else {
+                InsertInputOutcome::ConflictingDuplicate
+            };
+        }
+
+        self.confirmed.insert(frame, input.clone());
+        self.advance_contiguous();
+
+        let mispredicted = self
+            .predicted_used
+            .remove(&frame)
+            .is_some_and(|pred| pred != input);
+        InsertInputOutcome::Inserted { mispredicted }
+    }
+
+    /// Resolves the input to simulate for `frame` WITHOUT mutating `predicted_used` (staging-safe).
+    ///
+    /// Returns `Ok((input, used_prediction))` where `used_prediction == Some(input)` if predicted,
+    /// or `Err(())` if `frame` was marked confirmed-contiguous yet lacks actual retained input data.
+    pub fn peek_for_sim<P: InputPredictor<I>>(
+        &self,
+        player: usize,
+        frame: BeforeFrame,
+        predictor: &P,
+        default_input: &I,
+    ) -> Result<(I, Option<I>), MissingConfirmedInput> {
+        if let Some(conf) = self.confirmed.get(&frame) {
+            return Ok((conf.clone(), None));
+        }
+        // Fail-closed: if `frame` is supposedly confirmed but missing from retention, refuse to
+        // substitute a prediction as authoritative!
+        if frame < self.floor_frame || self.confirmed_contiguous.is_some_and(|c| frame <= c) {
+            return Err(MissingConfirmedInput { frame });
+        }
+        // Strictly causal predecessor: ONLY consider confirmed inputs at `< frame`.
+        let pred_source = self
+            .confirmed
+            .range(..frame)
+            .next_back()
+            .map(|(_, v)| v)
+            .or_else(|| {
+                self.evicted_predecessor
+                    .as_ref()
+                    .and_then(|(f, v)| if *f < frame { Some(v) } else { None })
+            });
+        let predicted = predictor.predict(player, frame, pred_source, default_input);
+        Ok((predicted.clone(), Some(predicted)))
+    }
+
+    /// Commits a staged prediction ledger update atomically after simulation succeeds.
+    pub fn apply_prediction_record(&mut self, frame: BeforeFrame, predicted: Option<I>) {
+        match predicted {
+            Some(val) => {
+                if !self.confirmed.contains_key(&frame) {
+                    self.predicted_used.insert(frame, val);
+                }
+            }
+            None => {
+                self.predicted_used.remove(&frame);
+            }
+        }
+    }
+
+    /// Convenience non-staged resolver combining [`Self::peek_for_sim`] + [`Self::apply_prediction_record`].
+    pub fn resolve_for_sim<P: InputPredictor<I>>(
+        &mut self,
+        player: usize,
+        frame: BeforeFrame,
+        predictor: &P,
+        default_input: &I,
+    ) -> Result<I, MissingConfirmedInput> {
+        let (input, pred) = self.peek_for_sim(player, frame, predictor, default_input)?;
+        self.apply_prediction_record(frame, pred);
+        Ok(input)
+    }
+
+    /// Builds a semantic Mode A [`FastAckMessage::InputAck`] summarizing receipt gaps.
+    #[must_use]
+    pub fn build_input_ack(&self, membership_epoch: u32) -> FastAckMessage {
+        let base = match self.confirmed_contiguous {
+            Some(c) => BeforeFrame(c.get().saturating_add(1)),
+            None => self.floor_frame,
+        };
+        let mut bitmap = 0u64;
+        for bit in 0..64u64 {
+            let f = BeforeFrame(base.get().saturating_add(bit));
+            if self.confirmed.contains_key(&f) {
+                bitmap |= 1u64 << bit;
+            }
+        }
+        FastAckMessage::InputAck {
+            membership_epoch,
+            contiguous_through: self.confirmed_contiguous,
+            selective_bitmap: bitmap,
+        }
+    }
+
+    /// Prunes entries strictly older than `keep_from` (clamped safely to `<= confirmed_contiguous + 1`),
+    /// monotonically advancing `floor_frame` and preserving the causal predecessor for predictions.
+    pub fn prune_before(&mut self, keep_from: BeforeFrame) {
+        let safe_max = match self.confirmed_contiguous {
+            Some(c) => BeforeFrame(c.get().saturating_add(1)),
+            None => self.floor_frame,
+        };
+        let target = if keep_from < safe_max {
+            keep_from
+        } else {
+            safe_max
+        };
+        if target <= self.floor_frame {
+            return;
+        }
+        let kept = self.confirmed.split_off(&target);
+        if let Some((last_f, last_v)) = self.confirmed.iter().next_back()
+            && self
+                .evicted_predecessor
+                .as_ref()
+                .is_none_or(|(pf, _)| *last_f >= *pf)
+        {
+            self.evicted_predecessor = Some((*last_f, last_v.clone()));
+        }
+        self.confirmed = kept;
+        self.predicted_used = self.predicted_used.split_off(&target);
+        self.floor_frame = target;
+    }
+
+    /// Mode B: Prunes entries strictly older than `keep_from` based on authoritative irreversible
+    /// commitment, allowing the queue to advance past unconfirmed remote input gaps while preserving
+    /// the latest causal predecessor strictly before `keep_from`.
+    pub fn prune_before_committed(&mut self, keep_from: BeforeFrame) {
+        if keep_from <= self.floor_frame {
+            return;
+        }
+        let kept = self.confirmed.split_off(&keep_from);
+        if let Some((last_f, last_v)) = self.confirmed.iter().next_back()
+            && self
+                .evicted_predecessor
+                .as_ref()
+                .is_none_or(|(pf, _)| *last_f >= *pf)
+        {
+            self.evicted_predecessor = Some((*last_f, last_v.clone()));
+        }
+        self.confirmed = kept;
+        self.predicted_used = self.predicted_used.split_off(&keep_from);
+        self.floor_frame = keep_from;
+        if self.confirmed_contiguous.is_some_and(|c| c < keep_from) {
+            self.confirmed_contiguous = None;
+        }
+        self.advance_contiguous();
+    }
+
+    fn advance_contiguous(&mut self) {
+        let mut next = match self.confirmed_contiguous {
+            Some(c) => BeforeFrame(c.get().saturating_add(1)),
+            None => self.floor_frame,
+        };
+        while self.confirmed.contains_key(&next) {
+            self.confirmed_contiguous = Some(next);
+            let Some(n) = next.checked_add(1) else {
+                break;
+            };
+            next = n;
+        }
+    }
+}
+
+/// Peer's last reported Mode A input receipt state + reliable-send cursor used by the gap-repair scheduler.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct PeerInputAckState {
+    /// Active membership epoch.
+    pub membership_epoch: u32,
+    /// Highest contiguous frame acknowledged by the remote peer.
+    pub contiguous_through: Option<BeforeFrame>,
+    /// Selective bitmap for the 64 frames immediately following `contiguous_through`.
+    pub selective_bitmap: u64,
+    /// Highest frame successfully handed to a `ReliableFallback` (`wss://`) transport via `try_send`.
+    ///
+    /// Prevents stop-and-wait retransmission of in-flight frames already owned by TCP.
+    pub last_sent_reliable: Option<BeforeFrame>,
+}
+
+impl PeerInputAckState {
+    /// Updates receipt state monotonically from an incoming [`FastAckMessage::InputAck`].
+    pub fn apply_ack(&mut self, ack: FastAckMessage) {
+        if let FastAckMessage::InputAck {
+            membership_epoch,
+            contiguous_through,
+            selective_bitmap,
+        } = ack
+        {
+            if membership_epoch < self.membership_epoch {
+                return;
+            }
+            if membership_epoch > self.membership_epoch {
+                let initial_handshake = self.membership_epoch == 0;
+                self.membership_epoch = membership_epoch;
+                self.contiguous_through = contiguous_through;
+                self.selective_bitmap = selective_bitmap;
+                if initial_handshake {
+                    // First non-zero ACK on a fresh connection must NOT rewind in-flight reliable cursor.
+                    if let Some(c) = contiguous_through
+                        && self.last_sent_reliable.is_none_or(|cur| c > cur)
+                    {
+                        self.last_sent_reliable = Some(c);
+                    }
+                } else {
+                    self.last_sent_reliable = contiguous_through;
+                }
+                return;
+            }
+            match (self.contiguous_through, contiguous_through) {
+                (None, Some(new_c)) => {
+                    self.contiguous_through = Some(new_c);
+                    self.selective_bitmap = selective_bitmap;
+                }
+                (Some(old_c), Some(new_c)) if new_c > old_c => {
+                    self.contiguous_through = Some(new_c);
+                    self.selective_bitmap = selective_bitmap;
+                }
+                (Some(old_c), Some(new_c)) if new_c == old_c => {
+                    self.selective_bitmap |= selective_bitmap;
+                }
+                (None, None) => {
+                    self.selective_bitmap |= selective_bitmap;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Advances the reliable-stream send cursor strictly after `try_send` succeeds on `ReliableFallback`.
+    pub fn mark_reliable_sent(&mut self, frame: BeforeFrame) {
+        if self.last_sent_reliable.is_none_or(|cur| frame > cur) {
+            self.last_sent_reliable = Some(frame);
+        }
+    }
+
+    /// Returns whether `frame` has already been acknowledged by this peer.
+    #[must_use]
+    pub const fn is_acked(&self, floor_frame: BeforeFrame, frame: BeforeFrame) -> bool {
+        if frame.get() < floor_frame.get() {
+            return true;
+        }
+        let base = match self.contiguous_through {
+            Some(c) => {
+                if frame.get() <= c.get() {
+                    return true;
+                }
+                c.get().saturating_add(1)
+            }
+            None => floor_frame.get(),
+        };
+        let offset = frame.get().saturating_sub(base);
+        if offset >= 64 {
+            return false;
+        }
+        ((self.selective_bitmap >> offset) & 1) != 0
+    }
+}
+
+/// Wire framing and redundancy parameters for [`pack_adaptive_input_bundle`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InputBundleLimits {
+    /// Desired redundancy frames on datagram transports (auto-clamped to `1` on `ReliableFallback`).
+    pub desired_redundancy: u8,
+    /// Active dynamic `PayloadLimits::max_unreliable_payload`.
+    pub max_payload_bytes: usize,
+    /// Encoded size of one input frame in bytes.
+    pub per_frame_bytes: usize,
+    /// Fixed datagram header overhead in bytes.
+    pub header_bytes: usize,
+}
+
+/// MTU-adaptive Mode A input bundle packer prioritizing oldest missing gaps + newest live frame.
+///
+/// Automatically respects `TransportCapabilities::effective_input_redundancy`: on `ReliableFallback`
+/// (`wss://`), emits strictly frames strictly greater than `peer_ack.last_sent_reliable` (`1` frame
+/// per send) so reliable TCP never suffers stop-and-wait stalls or duplicate retransmissions.
+#[must_use]
+pub fn pack_adaptive_input_bundle<I: Clone>(
+    local_history: &BTreeMap<BeforeFrame, I>,
+    floor_frame: BeforeFrame,
+    peer_ack: &PeerInputAckState,
+    capabilities: &TransportCapabilities,
+    limits: InputBundleLimits,
+) -> Vec<(BeforeFrame, I)> {
+    if local_history.is_empty()
+        || limits.per_frame_bytes == 0
+        || limits.max_payload_bytes < limits.header_bytes + limits.per_frame_bytes
+    {
+        return Vec::new();
+    }
+    let mtu_cap = (limits.max_payload_bytes - limits.header_bytes) / limits.per_frame_bytes;
+    let eff_redundancy =
+        usize::from(capabilities.effective_input_redundancy(limits.desired_redundancy));
+    let is_reliable_fallback = matches!(
+        capabilities.unreliable,
+        UnreliableCapability::ReliableFallback
+    );
+    let budget = if is_reliable_fallback {
+        1.min(mtu_cap)
+    } else {
+        mtu_cap.min(eff_redundancy.max(2))
+    };
+    if budget == 0 {
+        return Vec::new();
+    }
+
+    if is_reliable_fallback {
+        // TCP/WebSocket is already reliable & ordered: emit strictly the next unsent frame
+        // (`> last_sent_reliable`) without re-sending in-flight frames awaiting `InputAck`.
+        for (&frame, input) in local_history {
+            if frame < floor_frame {
+                continue;
+            }
+            if peer_ack.last_sent_reliable.is_none_or(|sent| frame > sent)
+                && !peer_ack.is_acked(floor_frame, frame)
+            {
+                return vec![(frame, input.clone())];
+            }
+        }
+        return Vec::new();
+    }
+
+    let mut unacked: Vec<(BeforeFrame, I)> = Vec::new();
+    for (&frame, input) in local_history {
+        if !peer_ack.is_acked(floor_frame, frame) {
+            unacked.push((frame, input.clone()));
+        }
+    }
+
+    if unacked.is_empty() {
+        return local_history
+            .iter()
+            .next_back()
+            .map(|(&f, v)| vec![(f, v.clone())])
+            .unwrap_or_default();
+    }
+
+    let mut out = Vec::with_capacity(budget);
+    if let Some(oldest) = unacked.first() {
+        out.push(oldest.clone());
+    }
+    if budget >= 2
+        && let Some(newest) = unacked.last()
+        && out.first().is_none_or(|(f, _)| *f != newest.0)
+    {
+        out.push(newest.clone());
+    }
+    for item in unacked.into_iter().skip(1) {
+        if out.len() >= budget {
+            break;
+        }
+        if !out.iter().any(|(f, _)| *f == item.0) {
+            out.push(item);
+        }
+    }
+    out.sort_unstable_by_key(|(f, _)| *f);
+    out
+}

@@ -529,6 +529,68 @@ fn main() {
         );
     }
 
+    for (bench_name, interval, note) in [
+        (
+            "rollback_8step_reelback_digest_interval_8",
+            8u32,
+            "64b | 1 restore + 7 resim + 1 advance (digest_interval=8, 7.5Hz audit)",
+        ),
+        (
+            "rollback_8step_reelback_no_hash",
+            0u32,
+            "64b | 1 restore + 7 resim + 1 advance (digest_interval=0, max-FPS)",
+        ),
+    ] {
+        let mut preset = RoomPreset::try_arena_rollback(2, 0, 0xCAFE_1234).unwrap();
+        preset.rollback.digest_interval = interval;
+        let mut host = build_reelback_64_host();
+        let mut sess: RollbackSession<_, _, ()> =
+            RollbackSession::new(preset.rollback, RollbackInput::default()).unwrap();
+        sess.initialize_from_host(&mut host).unwrap();
+        let pred = RepeatLastInputPredictor;
+        let mut sink = NoopTelemetrySink;
+        let init_frames: Vec<BeforeFrame> = sess.local_sent_history().keys().copied().collect();
+        for f in init_frames {
+            sess.receive_remote_input(1, f, RollbackInput::default());
+        }
+        for _ in 0..7u64 {
+            let _ = sess
+                .submit_local_input(RollbackInput { fx: 10, fz: 5 })
+                .unwrap();
+            sess.execute_advance(&mut host, &pred, &mut sink).unwrap();
+        }
+        let mut toggle = 1i8;
+        runner.bench(
+            BenchSpec {
+                name: bench_name,
+                warmup_batches: 2,
+                samples: 25,
+                batch_iters: 1,
+                bytes_per_op: 0,
+            },
+            note,
+            || {
+                let oldest_unconfirmed = BeforeFrame(sess.current_frame().get() - 7);
+                toggle = -toggle;
+                sess.receive_remote_input(
+                    1,
+                    oldest_unconfirmed,
+                    RollbackInput {
+                        fx: -25 * toggle,
+                        fz: 20 * toggle,
+                    },
+                );
+                let _ = sess
+                    .submit_local_input(RollbackInput {
+                        fx: 30 * toggle,
+                        fz: 10 * toggle,
+                    })
+                    .unwrap();
+                sess.execute_advance(&mut host, &pred, &mut sink).unwrap()
+            },
+        );
+    }
+
     {
         let (mut world, players) = build_64_body_world();
         let mut sess = SessionBuilder::<GgrsCowConfig>::new()

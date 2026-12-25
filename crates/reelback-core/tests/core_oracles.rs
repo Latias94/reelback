@@ -44,6 +44,7 @@ struct ToyBackend {
     state: i64,
     fault: FaultKind,
     capture_calls: usize,
+    digest_calls: std::cell::Cell<usize>,
     fail_rescue_restore: bool,
     allocated_snaps: usize,
     recycled_snaps: usize,
@@ -56,6 +57,7 @@ impl ToyBackend {
             state: 100,
             fault: FaultKind::None,
             capture_calls: 0,
+            digest_calls: std::cell::Cell::new(0),
             fail_rescue_restore: false,
             allocated_snaps: 0,
             recycled_snaps: 0,
@@ -130,6 +132,7 @@ impl RollbackBackend for ToyBackend {
     }
 
     fn state_digest(&self) -> Result<[u8; 32], Self::Error> {
+        self.digest_calls.set(self.digest_calls.get() + 1);
         if self.fault == FaultKind::FailDigestAt(self.frame.get()) {
             return Err("injected digest fault");
         }
@@ -180,6 +183,7 @@ fn default_cfg() -> RollbackConfig {
         snapshot_capacity: 8,
         input_capacity: 16,
         settled_log_capacity: 64,
+        digest_interval: 1,
         match_seed: 0xDEAD_BEEF,
         desync_policy: DesyncPolicy::Halt,
     }
@@ -360,6 +364,7 @@ fn codex_p0_min_capacity_input_retention_never_evicts_unreplayed_frames() {
         snapshot_capacity: 3,
         input_capacity: 3,
         settled_log_capacity: 16,
+        digest_interval: 1,
         match_seed: 1,
         desync_policy: DesyncPolicy::Halt,
     };
@@ -1789,4 +1794,167 @@ fn final_audit_mode_b_multi_scope_irreversible_commit_and_baseline_missing_same_
     qt.quarantine_on_exit(entity, CompletedTick(20));
     assert!(!qt.confirm_reclaimed(entity, CompletedTick(10)));
     assert!(qt.is_quarantined(entity));
+}
+
+#[test]
+fn digest_interval_periodic_and_zero_preserve_determinism_and_hot_join_prefix() {
+    let pred = RepeatLastInputPredictor;
+    let mut sink = NoopTelemetrySink;
+
+    let run_scenario = |interval: u32| -> (i64, usize, RollbackSession<ToySnap, i32>, ToyBackend) {
+        let mut local_sink = NoopTelemetrySink;
+        let mut cfg = default_cfg();
+        cfg.digest_interval = interval;
+        let mut host = ToyBackend::new();
+        let mut sess: RollbackSession<ToySnap, i32> = RollbackSession::new(cfg, 0).unwrap();
+        sess.initialize_from_host(&mut host).unwrap();
+
+        // Run 32 ticks with 3-frame delayed remote inputs (causing repeated rollbacks!).
+        for f in 0..32u64 {
+            let local_in = (f as i32 * 5) - 11;
+            sess.submit_local_input(local_in).unwrap();
+            if f >= 3 {
+                let late_f = f - 3;
+                let remote_in = if late_f % 4 == 0 { 19 } else { -7 };
+                sess.receive_remote_input(1, BeforeFrame(late_f), remote_in);
+            }
+            let out = sess
+                .execute_advance(&mut host, &pred, &mut local_sink)
+                .unwrap();
+            if let AdvanceOutcome::Advanced { digest, .. } = out {
+                let expected_some = interval > 0 && f.is_multiple_of(u64::from(interval));
+                assert_eq!(digest.is_some(), expected_some);
+            }
+        }
+        // Deliver final 3 frames so every tick through 31 commits cleanly.
+        for late_f in 29..32u64 {
+            let remote_in = if late_f % 4 == 0 { 19 } else { -7 };
+            sess.receive_remote_input(1, BeforeFrame(late_f), remote_in);
+        }
+        sess.execute_reconcile(&mut host, &pred, &mut local_sink)
+            .unwrap();
+        assert_eq!(sess.frontier().committed, Some(CompletedTick(31)));
+        let calls = host.digest_calls.get();
+        (host.state, calls, sess, host)
+    };
+
+    let (state_1, calls_1, mut sess_1, mut host_1) = run_scenario(1);
+    let (state_8, calls_8, mut sess_8, mut host_8) = run_scenario(8);
+    let (state_0, calls_0, mut sess_0, mut host_0) = run_scenario(0);
+
+    // 1. All three cadences produce bit-exact final world state!
+    assert_eq!(state_1, state_8);
+    assert_eq!(state_1, state_0);
+
+    // 2. Digest call count drops dramatically (~8x fewer for interval=8, strictly 0 for interval=0)!
+    assert_eq!(calls_0, 0);
+    assert!(
+        calls_8 * 4 < calls_1,
+        "expected interval=8 ({calls_8}) to be >4x fewer digest calls than interval=1 ({calls_1})"
+    );
+    assert!(sess_0.settled_log().latest().is_none());
+    assert!(sess_8.settled_log().get(CompletedTick(0)).is_some());
+    assert!(sess_8.settled_log().get(CompletedTick(7)).is_none());
+    assert!(sess_8.settled_log().get(CompletedTick(8)).is_some());
+    assert!(sess_8.settled_log().get(CompletedTick(24)).is_some());
+    assert_eq!(
+        sess_8
+            .settled_log()
+            .get(CompletedTick(24))
+            .unwrap()
+            .state_digest,
+        sess_1
+            .settled_log()
+            .get(CompletedTick(24))
+            .unwrap()
+            .state_digest
+    );
+
+    // 3. Hot-join at a NON-multiple frame (frame 20 with digest_interval=8) MUST inherit tick 16's
+    // cumulative prefix and produce bit-exact cumulative prefix parity at tick 24 & 32!
+    let mut cfg8 = default_cfg();
+    cfg8.digest_interval = 8;
+    let mut host_a = ToyBackend::new();
+    let mut sess_a: RollbackSession<ToySnap, i32> = RollbackSession::new(cfg8, 0).unwrap();
+    sess_a.initialize_from_host(&mut host_a).unwrap();
+    for f in 0..20u64 {
+        sess_a.submit_local_input(f as i32 + 1).unwrap();
+        sess_a.receive_remote_input(1, BeforeFrame(f), 3);
+        sess_a
+            .execute_advance(&mut host_a, &pred, &mut sink)
+            .unwrap();
+    }
+    assert_eq!(sess_a.frontier().committed, Some(CompletedTick(19)));
+    let mut ckpt_bytes = Vec::new();
+    let (ckpt_frame, anchor) = sess_a
+        .export_confirmed_portable_checkpoint(&mut host_a, &mut ckpt_bytes, &mut sink)
+        .unwrap();
+    assert_eq!(ckpt_frame, BeforeFrame(20));
+    assert_eq!(
+        anchor.running_prefix,
+        sess_a
+            .settled_log()
+            .get(CompletedTick(16))
+            .unwrap()
+            .cumulative_prefix
+    );
+
+    let mut host_b = ToyBackend::new();
+    let mut sess_b: RollbackSession<ToySnap, i32> = RollbackSession::new(cfg8, 0).unwrap();
+    sess_b
+        .apply_portable_checkpoint(
+            &mut host_b,
+            &ckpt_bytes,
+            Some(anchor),
+            CheckpointDelayPolicy::SeedWithDefault,
+            &mut sink,
+        )
+        .unwrap();
+
+    for f in 20..33u64 {
+        let l = (f as i32) * 2 - 5;
+        let r = if f % 3 == 0 { 9 } else { -4 };
+        sess_a.submit_local_input(l).unwrap();
+        sess_a.receive_remote_input(1, BeforeFrame(f), r);
+        sess_a
+            .execute_advance(&mut host_a, &pred, &mut sink)
+            .unwrap();
+
+        sess_b.submit_local_input(l).unwrap();
+        sess_b.receive_remote_input(1, BeforeFrame(f), r);
+        sess_b
+            .execute_advance(&mut host_b, &pred, &mut sink)
+            .unwrap();
+    }
+    assert_eq!(host_a.state, host_b.state);
+    assert_eq!(
+        sess_a
+            .settled_log()
+            .get(CompletedTick(24))
+            .unwrap()
+            .cumulative_prefix,
+        sess_b
+            .settled_log()
+            .get(CompletedTick(24))
+            .unwrap()
+            .cumulative_prefix
+    );
+    assert_eq!(
+        sess_a
+            .settled_log()
+            .get(CompletedTick(32))
+            .unwrap()
+            .cumulative_prefix,
+        sess_b
+            .settled_log()
+            .get(CompletedTick(32))
+            .unwrap()
+            .cumulative_prefix
+    );
+
+    sess_1.close(&mut host_1);
+    sess_8.close(&mut host_8);
+    sess_0.close(&mut host_0);
+    sess_a.close(&mut host_a);
+    sess_b.close(&mut host_b);
 }

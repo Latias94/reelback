@@ -12,11 +12,14 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::hint::black_box;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
+use reelback_core::{
+    CompletedTick, EntityKey, NetworkEntityId, PeerId, PeerReplicationState, ShadowTable,
+};
 use reelback_stress::{BenchRunner, BenchSpec};
 use reelback_wire::{
     BitReader, BitWriter, BudgetTracker, ComponentSchema, DecodeBudget, DyadicAxisConfig,
-    FieldDesc, FieldKind, ViewMask, decode_component, encode_component_delta,
-    encode_component_full, q_abs_from_f64,
+    FieldDesc, FieldKind, SchemaTable, ViewMask, decode_component, encode_component_delta,
+    encode_component_delta_prevalidated, encode_component_full, q_abs_from_f64,
 };
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use serde::{Deserialize, Serialize};
@@ -88,6 +91,8 @@ fn count_allocs<R>(f: impl FnOnce() -> R) -> (R, usize, usize) {
     Deserialize,
     bincode::Encode,
     bincode::Decode,
+    bitcode::Encode,
+    bitcode::Decode,
     Archive,
     RkyvSerialize,
     RkyvDeserialize,
@@ -293,6 +298,25 @@ fn main() {
         }
     });
 
+    // 6. bitcode 0.6 (pure bit-packing ceiling: default encode vs reused Buffer!)
+    let bitcode_bytes = bitcode::encode(&next_actor).len();
+    let (_, bitcode_vec_allocs, _) = count_allocs(|| {
+        for _ in 0..1000 {
+            let bytes = bitcode::encode(&next_actor);
+            let val: ActorState = bitcode::decode(&bytes).unwrap();
+            black_box(val);
+        }
+    });
+    let mut bitcode_buf = bitcode::Buffer::new();
+    let _ = bitcode_buf.encode(&next_actor);
+    let (_, bitcode_reuse_allocs, _) = count_allocs(|| {
+        for _ in 0..1000 {
+            let slice = bitcode_buf.encode(&next_actor);
+            let val: ActorState = bitcode::decode(slice).unwrap();
+            black_box(val);
+        }
+    });
+
     let mut runner = BenchRunner::new("wire_competitor_compare");
 
     let rb_res_b = rb_res_bits as f64 / 8.0;
@@ -313,6 +337,47 @@ fn main() {
         || {
             let mut w = BitWriter::new(&mut wire_buf);
             encode_component_delta(
+                &schema,
+                &base_words,
+                &next_words,
+                ViewMask::PUBLIC,
+                ViewMask::PUBLIC,
+                true,
+                &mut w,
+            )
+            .unwrap();
+            let len = w.finish().unwrap();
+            let mut r = BitReader::new(&wire_buf[..len]);
+            let mut budget = BudgetTracker::new(DecodeBudget::default());
+            decode_component(
+                &schema,
+                Some(&base_words),
+                ViewMask::PUBLIC,
+                &mut r,
+                &mut budget,
+                &mut decoded_words,
+            )
+            .unwrap();
+            r.finish().unwrap();
+            decoded_words[0]
+        },
+    );
+
+    runner.bench(
+        BenchSpec {
+            name: "reelback_wire_residual_100km_prevalidated",
+            warmup_batches: 5,
+            samples: 40,
+            batch_iters: 2000,
+            bytes_per_op: rb_res_bits.div_ceil(8),
+        },
+        format!(
+            "{rb_res_bits} bits ({rb_res_b:.2} B/e) | ShadowTable hot path | 100c@60Hz={:.2} Mbps | allocs/1k=0",
+            egress_mbps(rb_res_b)
+        ),
+        || {
+            let mut w = BitWriter::new(&mut wire_buf);
+            encode_component_delta_prevalidated(
                 &schema,
                 &base_words,
                 &next_words,
@@ -456,6 +521,301 @@ fn main() {
             archived.hp.to_native()
         },
     );
+
+    runner.bench(
+        BenchSpec {
+            name: "bitcode_0_6_buffer_reuse_roundtrip",
+            warmup_batches: 5,
+            samples: 40,
+            batch_iters: 2000,
+            bytes_per_op: bitcode_bytes,
+        },
+        format!(
+            "{} bits ({bitcode_bytes} B/e, {:.2}x larger) | 100c@60Hz={:.2} Mbps | allocs/1k={bitcode_reuse_allocs}",
+            bitcode_bytes * 8,
+            bitcode_bytes as f64 / rb_res_b,
+            egress_mbps(bitcode_bytes as f64)
+        ),
+        || {
+            let slice = bitcode_buf.encode(&next_actor);
+            let val: ActorState = bitcode::decode(slice).unwrap();
+            val.hp
+        },
+    );
+
+    runner.bench(
+        BenchSpec {
+            name: "bitcode_0_6_default_encode_roundtrip",
+            warmup_batches: 5,
+            samples: 40,
+            batch_iters: 2000,
+            bytes_per_op: bitcode_bytes,
+        },
+        format!(
+            "{} bits ({bitcode_bytes} B/e, {:.2}x larger) | 100c@60Hz={:.2} Mbps | allocs/1k={bitcode_vec_allocs}",
+            bitcode_bytes * 8,
+            bitcode_bytes as f64 / rb_res_b,
+            egress_mbps(bitcode_bytes as f64)
+        ),
+        || {
+            let bytes = bitcode::encode(&next_actor);
+            let val: ActorState = bitcode::decode(&bytes).unwrap();
+            val.hp
+        },
+    );
+
+    // 7. 10,000-entity x 100-client (150 AOI, 5% dirty/tick) fanout head-to-head:
+    // Reelback Iris ShadowTable (single-pass quant + per-peer residual delta + baseline ACK)
+    // vs per-client bitcode::Buffer vs per-client postcard::to_slice!
+    {
+        const TOTAL_ENTITIES: usize = 10_000;
+        const CLIENTS: usize = 100;
+        const AOI: usize = 150;
+        const DIRTY_COUNT: usize = 500; // 5%
+
+        let comp_id = schema.id();
+        let mut schemas = SchemaTable::new();
+        schemas.register(schema).unwrap();
+        let mut shadow = ShadowTable::new();
+        let entities: Vec<EntityKey> = (1..=(TOTAL_ENTITIES as u64))
+            .map(|i| EntityKey::new(NetworkEntityId::new(i).unwrap(), 0))
+            .collect();
+        let mut world_actors: Vec<ActorState> = (0..TOTAL_ENTITIES)
+            .map(|idx| ActorState {
+                px: (idx % 200) as f64 * 4.0,
+                py: 1.0,
+                pz: (idx / 200) as f64 * 4.0,
+                vx: 500,
+                hp: 800,
+                flags: 7,
+            })
+            .collect();
+        for (idx, &ent) in entities.iter().enumerate() {
+            let w = pack_actor(world_actors[idx]);
+            shadow
+                .upsert(&schemas, ent, comp_id, CompletedTick(0), &w, false)
+                .unwrap();
+        }
+
+        let mut peers: Vec<(PeerReplicationState, Vec<EntityKey>, Vec<usize>)> =
+            Vec::with_capacity(CLIENTS);
+        let mut metas = Vec::with_capacity(64);
+        for c in 0..CLIENTS {
+            let mut st = PeerReplicationState::new(PeerId((c + 1) as u32));
+            st.reserve_batch_ring_capacity(64);
+            let start = (c * 97) % TOTAL_ENTITIES;
+            let mut vis_keys = Vec::with_capacity(AOI);
+            let mut vis_idx = Vec::with_capacity(AOI);
+            for k in 0..AOI {
+                let idx = (start + k) % TOTAL_ENTITIES;
+                vis_keys.push(entities[idx]);
+                vis_idx.push(idx);
+            }
+            for chunk in vis_keys.chunks(64) {
+                metas.clear();
+                for &ent in chunk {
+                    let mut w = BitWriter::new(&mut wire_buf);
+                    let (_, meta) = st
+                        .encode_component_for_peer(
+                            &shadow,
+                            &schemas,
+                            ent,
+                            comp_id,
+                            ViewMask::PUBLIC,
+                            &mut w,
+                        )
+                        .unwrap();
+                    let _ = w.finish().unwrap();
+                    metas.push(meta);
+                }
+                let mask = if metas.len() == 64 {
+                    u64::MAX
+                } else {
+                    (1u64 << metas.len()) - 1
+                };
+                let bid = st.record_sent_batch_slice(&metas).unwrap();
+                let _ = st.on_state_ack(bid, mask);
+            }
+            peers.push((st, vis_keys, vis_idx));
+        }
+
+        let mut dirty_flags = vec![0u64; TOTAL_ENTITIES];
+        let mut tick = 1u64;
+
+        // Pre-compute representative egress bytes/tick for each fanout contender.
+        let sample_dirty_recs: usize = {
+            for i in 0..DIRTY_COUNT {
+                dirty_flags[(13 + i * 7) % TOTAL_ENTITIES] = 1;
+            }
+            peers
+                .iter()
+                .map(|(_, _, vis_idx)| vis_idx.iter().filter(|&&i| dirty_flags[i] == 1).count())
+                .sum()
+        };
+        let rb_fanout_bytes = sample_dirty_recs * rb_res_bits.div_ceil(8);
+        let bc_fanout_bytes = sample_dirty_recs * bitcode_bytes;
+        let pc_fanout_bytes = sample_dirty_recs * pc_bytes;
+
+        runner.bench(
+            BenchSpec {
+                name: "fanout_10k_100c_reelback_iris_shadow",
+                warmup_batches: 2,
+                samples: 20,
+                batch_iters: 1,
+                bytes_per_op: rb_fanout_bytes,
+            },
+            format!(
+                "{sample_dirty_recs} dirty sends/tick | {:.1} KiB/tick ({:.2} Mbps@60Hz, 0-alloc delta)",
+                rb_fanout_bytes as f64 / 1024.0,
+                (rb_fanout_bytes as f64 * 60.0 * 8.0) / 1_000_000.0
+            ),
+            || {
+                tick += 1;
+                let base_shift = (tick as usize * 13) % TOTAL_ENTITIES;
+                let dx = ((tick % 16) as f64) * 0.05;
+                for i in 0..DIRTY_COUNT {
+                    let idx = (base_shift + i * 7) % TOTAL_ENTITIES;
+                    let w = pack_actor(ActorState {
+                        px: (idx % 200) as f64 * 4.0 + dx,
+                        py: 1.0,
+                        pz: (idx / 200) as f64 * 4.0 + dx,
+                        vx: 500 + (tick as i16 % 40),
+                        hp: 800 - (tick as u16 % 8),
+                        flags: 7,
+                    });
+                    shadow
+                        .upsert(
+                            &schemas,
+                            entities[idx],
+                            comp_id,
+                            CompletedTick(tick),
+                            &w,
+                            false,
+                        )
+                        .unwrap();
+                }
+                let mut total_bytes = 0usize;
+                for (st, vis_keys, _) in &mut peers {
+                    metas.clear();
+                    for &ent in vis_keys.iter() {
+                        let mut w = BitWriter::new(&mut wire_buf);
+                        let Some((_, meta)) = st
+                            .encode_if_needed_for_peer(
+                                &shadow,
+                                &schemas,
+                                ent,
+                                comp_id,
+                                ViewMask::PUBLIC,
+                                &mut w,
+                            )
+                            .unwrap()
+                        else {
+                            continue;
+                        };
+                        total_bytes += w.finish().unwrap();
+                        metas.push(meta);
+                        if metas.len() == 64 {
+                            let bid = st.record_sent_batch_slice(&metas).unwrap();
+                            let _ = st.on_state_ack(bid, u64::MAX);
+                            metas.clear();
+                        }
+                    }
+                    if !metas.is_empty() {
+                        let m = (1u64 << metas.len()) - 1;
+                        let bid = st.record_sent_batch_slice(&metas).unwrap();
+                        let _ = st.on_state_ack(bid, m);
+                    }
+                }
+                total_bytes
+            },
+        );
+
+        runner.bench(
+            BenchSpec {
+                name: "fanout_10k_100c_bitcode_per_client",
+                warmup_batches: 2,
+                samples: 20,
+                batch_iters: 1,
+                bytes_per_op: bc_fanout_bytes,
+            },
+            format!(
+                "{sample_dirty_recs} dirty sends/tick | {:.1} KiB/tick ({:.2} Mbps@60Hz, full state)",
+                bc_fanout_bytes as f64 / 1024.0,
+                (bc_fanout_bytes as f64 * 60.0 * 8.0) / 1_000_000.0
+            ),
+            || {
+                tick += 1;
+                let base_shift = (tick as usize * 13) % TOTAL_ENTITIES;
+                let dx = ((tick % 16) as f64) * 0.05;
+                for i in 0..DIRTY_COUNT {
+                    let idx = (base_shift + i * 7) % TOTAL_ENTITIES;
+                    world_actors[idx] = ActorState {
+                        px: (idx % 200) as f64 * 4.0 + dx,
+                        py: 1.0,
+                        pz: (idx / 200) as f64 * 4.0 + dx,
+                        vx: 500 + (tick as i16 % 40),
+                        hp: 800 - (tick as u16 % 8),
+                        flags: 7,
+                    };
+                    dirty_flags[idx] = tick;
+                }
+                let mut total_bytes = 0usize;
+                for (_, _, vis_idx) in &peers {
+                    for &idx in vis_idx {
+                        if dirty_flags[idx] != tick {
+                            continue;
+                        }
+                        let slice = bitcode_buf.encode(&world_actors[idx]);
+                        total_bytes += slice.len();
+                    }
+                }
+                total_bytes
+            },
+        );
+
+        runner.bench(
+            BenchSpec {
+                name: "fanout_10k_100c_postcard_per_client",
+                warmup_batches: 2,
+                samples: 20,
+                batch_iters: 1,
+                bytes_per_op: pc_fanout_bytes,
+            },
+            format!(
+                "{sample_dirty_recs} dirty sends/tick | {:.1} KiB/tick ({:.2} Mbps@60Hz, full state)",
+                pc_fanout_bytes as f64 / 1024.0,
+                (pc_fanout_bytes as f64 * 60.0 * 8.0) / 1_000_000.0
+            ),
+            || {
+                tick += 1;
+                let base_shift = (tick as usize * 13) % TOTAL_ENTITIES;
+                let dx = ((tick % 16) as f64) * 0.05;
+                for i in 0..DIRTY_COUNT {
+                    let idx = (base_shift + i * 7) % TOTAL_ENTITIES;
+                    world_actors[idx] = ActorState {
+                        px: (idx % 200) as f64 * 4.0 + dx,
+                        py: 1.0,
+                        pz: (idx / 200) as f64 * 4.0 + dx,
+                        vx: 500 + (tick as i16 % 40),
+                        hp: 800 - (tick as u16 % 8),
+                        flags: 7,
+                    };
+                    dirty_flags[idx] = tick;
+                }
+                let mut total_bytes = 0usize;
+                for (_, _, vis_idx) in &peers {
+                    for &idx in vis_idx {
+                        if dirty_flags[idx] != tick {
+                            continue;
+                        }
+                        let slice = postcard::to_slice(&world_actors[idx], &mut wire_buf).unwrap();
+                        total_bytes += slice.len();
+                    }
+                }
+                total_bytes
+            },
+        );
+    }
 
     runner.finish();
 }

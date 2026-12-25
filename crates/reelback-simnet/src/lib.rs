@@ -584,7 +584,7 @@ impl TransportDriver for SimDriver {
                 }
             }
         }
-        due.sort_by_key(|e| (e.deliver_at, e.seq));
+        due.sort_unstable_by_key(|e| (e.deliver_at, e.seq));
 
         let mut emitted_events = 0usize;
         let mut emitted_bytes = 0usize;

@@ -1,0 +1,385 @@
+//! Sans-IO WebRTC (ICE-Lite + DTLS + SCTP) [`TransportDriver`] built on `str0m`
+//! (ADR-0001, ADR-0003).
+
+mod endpoints;
+mod engine;
+
+pub use endpoints::{WebRtcClientDriver, WebRtcServerDriver};
+
+use core::fmt;
+use std::collections::VecDeque;
+use std::net::SocketAddr;
+use std::time::{Duration, Instant};
+
+use reelback_core::{
+    Lane, LaneTelemetry, PayloadLimits, PeerId, SessionId, Timestamp, TransportCapabilities,
+    TransportTelemetry,
+};
+use str0m::Rtc;
+use str0m::change::SdpPendingOffer;
+use str0m::channel::{ChannelConfig, ChannelId, Reliability};
+
+use crate::protocol::HandshakeRequest;
+
+/// Upper bound on synthetic timestamp span anchored against a process `Instant` (~100 years).
+pub(super) const MAX_ANCHOR_SPAN_US: u64 = 100 * 365 * 24 * 3600 * 1_000_000;
+/// Timeout values farther than 24 hours ahead are treated as `str0m`'s sentinel "not happening".
+pub(super) const MAX_REPORTED_WAKEUP_HORIZON_US: u64 = 24 * 3600 * 1_000_000;
+/// Per-session upper bound on `Rtc::poll_output` iterations inside one drain cycle.
+pub(super) const MAX_POLL_STEPS_PER_SESSION: usize = 4096;
+/// Maximum drain steps during graceful `Rtc::close()` to capture DTLS `close_notify` datagrams.
+pub(super) const MAX_GRACEFUL_CLOSE_STEPS: usize = 32;
+/// Grace linger duration (`250 ms`) after writing `HandshakeReject` before tearing down DTLS/SCTP.
+pub(super) const REJECT_LINGER_US: u64 = 250_000;
+/// Maximum UDP packet receive buffer size for the optional `UdpSocket` helper.
+pub(super) const MAX_UDP_RECV_BYTES: usize = 65_535;
+/// Maximum UDP packets pumped per direction in one `pump_udp_socket` call.
+pub(super) const MAX_UDP_PUMP_PACKETS: usize = 256;
+/// RFC 8841 default `a=max-message-size` when omitted from remote SDP (`64 KiB`).
+pub(super) const DEFAULT_SDP_MAX_MESSAGE_SIZE: usize = 65_536;
+/// Framing header overhead on `"rb-ordered"` (`[TAG_ORDERED_DATA]`).
+pub(super) const ORDERED_FRAME_OVERHEAD: usize = 1;
+/// Framing header overhead on client handshake request (`[TAG, version:2, max_rel:4, max_unrel:4]`).
+pub(super) const HANDSHAKE_REQ_HEADER_BYTES: usize = 11;
+/// Maximum early cross-channel frames buffered on a client while awaiting `HandshakeOk` (P1-10).
+pub(super) const MAX_EARLY_FRAMES: usize = 32;
+
+/// Configuration for [`WebRtcServerDriver`] and [`WebRtcClientDriver`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WebRtcConfig {
+    /// Maximum single reliable message byte length (`Lane::ReliableBulk` / `Lane::ReliableOrdered`).
+    pub max_reliable_message: usize,
+    /// Maximum single unreliable fast payload byte length (`Lane::UnreliableFast`).
+    pub max_unreliable_payload: usize,
+    /// Preferred bulk chunk size advertised in [`PayloadLimits`].
+    pub preferred_bulk_chunk: usize,
+    /// Total SCTP send buffer ceiling across all DataChannels (must be `>= max(max_reliable, max_unreliable) + 16`).
+    pub sctp_max_buffered_amount: usize,
+    /// Maximum concurrent sessions (server capacity bound; client typically uses `1` per offer).
+    pub max_sessions: usize,
+    /// Maximum time allowed for ICE + DTLS + SCTP + `AuthHook` handshake completion in microseconds.
+    pub handshake_timeout_us: u64,
+    /// Maximum queued outbound UDP datagrams (top 25% reserved for STUN/DTLS/control packets).
+    pub max_outbound_datagrams: usize,
+    /// Hard cap on queued inbound [`TransportEvent`]s (must be `>= 4`).
+    pub max_pending_events: usize,
+    /// Statistics emission interval in milliseconds (`0` disables periodic `PeerStats`).
+    pub stats_interval_ms: u64,
+}
+
+impl Default for WebRtcConfig {
+    fn default() -> Self {
+        Self {
+            max_reliable_message: 64 * 1024,
+            max_unreliable_payload: 1150,
+            preferred_bulk_chunk: 8 * 1024,
+            sctp_max_buffered_amount: 256 * 1024,
+            max_sessions: 128,
+            handshake_timeout_us: 10_000_000,
+            max_outbound_datagrams: 2048,
+            max_pending_events: 4096,
+            stats_interval_ms: 1000,
+        }
+    }
+}
+
+/// Errors returned by WebRTC driver setup, SDP signaling, or UDP packet ingestion.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WebRtcError {
+    /// Invalid driver configuration or oversized auth ticket.
+    InvalidConfig(&'static str),
+    /// Server reached `WebRtcConfig::max_sessions` or event queue saturation.
+    SessionLimitReached,
+    /// SDP string exceeded [`MAX_SDP_BYTES`] or failed SDP parsing/negotiation.
+    InvalidSdp(String),
+    /// Local host ICE candidate construction failed.
+    InvalidCandidate(String),
+    /// Referenced session does not exist or has no pending offer.
+    UnknownSession(SessionId),
+    /// Underlying `str0m` protocol engine returned an error.
+    Rtc(String),
+    /// Non-blocking `UdpSocket` helper encountered an I/O error.
+    Io(String),
+}
+
+impl fmt::Display for WebRtcError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidConfig(msg) => write!(f, "invalid WebRTC config: {msg}"),
+            Self::SessionLimitReached => f.write_str("WebRTC server session capacity reached"),
+            Self::InvalidSdp(msg) => write!(f, "invalid SDP: {msg}"),
+            Self::InvalidCandidate(msg) => write!(f, "invalid ICE candidate: {msg}"),
+            Self::UnknownSession(id) => write!(f, "unknown WebRTC session {id:?}"),
+            Self::Rtc(msg) => write!(f, "str0m engine error: {msg}"),
+            Self::Io(msg) => write!(f, "UDP I/O error: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for WebRtcError {}
+
+/// Outbound UDP datagram emitted by `str0m` for transmission on the host's UDP socket.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WebRtcDatagram {
+    /// Local UDP source socket address.
+    pub source: SocketAddr,
+    /// Remote UDP destination socket address.
+    pub destination: SocketAddr,
+    /// Encrypted DTLS/SCTP or STUN wire datagram payload.
+    pub payload: Vec<u8>,
+}
+
+/// Parses RFC 8841 `a=max-message-size:<N>` from a remote SDP string.
+///
+/// Per RFC 8841 §6.1:
+/// - Missing attribute defaults to `65_536` bytes.
+/// - `0` indicates no arbitrary size cap (`usize::MAX`, subject to local buffers).
+pub(super) fn parse_sdp_max_message_size(sdp: &str) -> usize {
+    for raw_line in sdp.lines() {
+        let line = raw_line.trim();
+        if let Some(rest) = line.strip_prefix("a=max-message-size:")
+            && let Ok(val) = rest.trim().parse::<u64>()
+        {
+            return if val == 0 {
+                usize::MAX
+            } else {
+                usize::try_from(val).unwrap_or(usize::MAX)
+            };
+        }
+    }
+    DEFAULT_SDP_MAX_MESSAGE_SIZE
+}
+
+/// Maps Reelback's monotonic microsecond [`Timestamp`] cleanly onto `std::time::Instant`
+/// so `str0m` advances deterministically without wall-clock sleeps.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct TimeAnchor {
+    origin_instant: Instant,
+    origin_ts: Option<Timestamp>,
+    pub(super) last_ts: Timestamp,
+}
+
+impl TimeAnchor {
+    pub(super) fn new() -> Self {
+        Self {
+            origin_instant: Instant::now(),
+            origin_ts: None,
+            last_ts: Timestamp::ZERO,
+        }
+    }
+
+    fn instant_for(&mut self, ts: Timestamp) -> Instant {
+        let origin = match self.origin_ts {
+            Some(base) => base,
+            None => {
+                self.origin_ts = Some(ts);
+                self.last_ts = ts;
+                return self.origin_instant;
+            }
+        };
+        let effective = if ts < self.last_ts { self.last_ts } else { ts };
+        self.last_ts = effective;
+        let delta_us = effective
+            .as_micros()
+            .saturating_sub(origin.as_micros())
+            .min(MAX_ANCHOR_SPAN_US);
+        self.origin_instant
+            .checked_add(Duration::from_micros(delta_us))
+            .unwrap_or(self.origin_instant)
+    }
+
+    fn wakeup_for(&self, timeout: Instant, now: Timestamp) -> Option<Timestamp> {
+        let base = self.origin_ts.unwrap_or(Timestamp::ZERO);
+        let delta_us = timeout
+            .saturating_duration_since(self.origin_instant)
+            .as_micros();
+        let delta_u64 = u64::try_from(delta_us).unwrap_or(u64::MAX);
+        let ts = Timestamp::from_micros(base.as_micros().saturating_add(delta_u64));
+        let horizon = Timestamp::from_micros(
+            now.as_micros()
+                .saturating_add(MAX_REPORTED_WAKEUP_HORIZON_US),
+        );
+        if ts > horizon {
+            None
+        } else if ts < now {
+            Some(now)
+        } else {
+            Some(ts)
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Role {
+    Server,
+    Client,
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct PendingServerAccept {
+    pub(super) peer_id: PeerId,
+    pub(super) limits: PayloadLimits,
+}
+
+#[derive(Debug, Clone)]
+pub(super) enum PeerLifecycle {
+    Handshaking {
+        created_at: Timestamp,
+        client_handshake_sent: bool,
+        early_frames: VecDeque<(Lane, Vec<u8>)>,
+        early_bytes: usize,
+        pending_req: Option<HandshakeRequest>,
+        pending_accept: Option<PendingServerAccept>,
+    },
+    Connected,
+    Rejecting {
+        reason_code: u16,
+        close_at: Timestamp,
+    },
+    Closed,
+}
+
+pub(super) struct WebRtcSession {
+    pub(super) rtc: Rtc,
+    pub(super) pending_offer: Option<SdpPendingOffer>,
+    pub(super) peer_id: Option<PeerId>,
+    pub(super) lifecycle: PeerLifecycle,
+    pub(super) channels: [Option<ChannelId>; 3],
+    pub(super) capabilities: TransportCapabilities,
+    pub(super) remote_sdp_max_message_size: usize,
+    pub(super) limits: PayloadLimits,
+    pub(super) remote_addr: Option<SocketAddr>,
+    pub(super) next_timeout: Option<Instant>,
+    /// True whenever `Rtc` has pending output because `drain_session` hit its per-step ceiling.
+    pub(super) needs_drain: bool,
+    pub(super) smoothed_rtt_us: Option<u64>,
+    pub(super) packet_loss_ppm: Option<u32>,
+    pub(super) tx_bytes: u64,
+    pub(super) rx_bytes: u64,
+    pub(super) application_drops: u64,
+    pub(super) lane_buffered_bytes: [usize; 3],
+}
+
+impl WebRtcSession {
+    pub(super) fn channel_id(&self, lane: Lane) -> Option<ChannelId> {
+        match lane {
+            Lane::UnreliableFast => self.channels[0],
+            Lane::ReliableBulk => self.channels[1],
+            Lane::ReliableOrdered => self.channels[2],
+        }
+    }
+
+    pub(super) fn set_channel_id(&mut self, lane: Lane, id: ChannelId) {
+        match lane {
+            Lane::UnreliableFast => self.channels[0] = Some(id),
+            Lane::ReliableBulk => self.channels[1] = Some(id),
+            Lane::ReliableOrdered => self.channels[2] = Some(id),
+        }
+    }
+
+    pub(super) fn lane_for_channel(&self, id: ChannelId) -> Option<Lane> {
+        if self.channels[0] == Some(id) {
+            Some(Lane::UnreliableFast)
+        } else if self.channels[1] == Some(id) {
+            Some(Lane::ReliableBulk)
+        } else if self.channels[2] == Some(id) {
+            Some(Lane::ReliableOrdered)
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn all_channels_open(&self) -> bool {
+        self.channels[0].is_some() && self.channels[1].is_some() && self.channels[2].is_some()
+    }
+
+    pub(super) fn refresh_buffered_amounts(&mut self) {
+        for (idx, lane) in [
+            (0usize, Lane::UnreliableFast),
+            (1usize, Lane::ReliableBulk),
+            (2usize, Lane::ReliableOrdered),
+        ] {
+            let buffered = self
+                .channel_id(lane)
+                .and_then(|id| self.rtc.channel(id))
+                .map_or(0, |mut ch| ch.buffered_amount());
+            if let Some(slot) = self.lane_buffered_bytes.get_mut(idx) {
+                *slot = buffered;
+            }
+        }
+    }
+
+    pub(super) fn telemetry(&self, now: Timestamp) -> TransportTelemetry {
+        // `str0m::Channel::buffered_amount()` reports combined queued + in-flight bytes; expose it
+        // once under `queued_bytes` and keep `unacked_bytes: None` so callers never double-count.
+        TransportTelemetry {
+            sampled_at: now,
+            smoothed_rtt_us: self.smoothed_rtt_us,
+            jitter_us: None,
+            packet_loss_ppm: self.packet_loss_ppm,
+            max_consecutive_lost_run: 0,
+            tx_bytes: self.tx_bytes,
+            rx_bytes: self.rx_bytes,
+            application_drops: self.application_drops,
+            lanes: [
+                LaneTelemetry {
+                    queued_messages: 0,
+                    queued_bytes: self.lane_buffered_bytes[0],
+                    unacked_bytes: None,
+                    software_retransmits: 0,
+                },
+                LaneTelemetry {
+                    queued_messages: 0,
+                    queued_bytes: self.lane_buffered_bytes[1],
+                    unacked_bytes: None,
+                    software_retransmits: 0,
+                },
+                LaneTelemetry {
+                    queued_messages: 0,
+                    queued_bytes: self.lane_buffered_bytes[2],
+                    unacked_bytes: None,
+                    software_retransmits: 0,
+                },
+            ],
+        }
+    }
+}
+
+pub(super) fn channel_config_matches_lane(lane: Lane, cfg: &ChannelConfig) -> bool {
+    match lane {
+        Lane::UnreliableFast => {
+            !cfg.ordered
+                && matches!(
+                    cfg.reliability,
+                    Reliability::MaxRetransmits { retransmits: 0 }
+                )
+        }
+        Lane::ReliableBulk => !cfg.ordered && matches!(cfg.reliability, Reliability::Reliable),
+        Lane::ReliableOrdered => cfg.ordered && matches!(cfg.reliability, Reliability::Reliable),
+    }
+}
+
+pub(super) fn validate_config(config: &WebRtcConfig) -> Result<(), WebRtcError> {
+    if config.max_reliable_message == 0
+        || config.max_unreliable_payload == 0
+        || config.preferred_bulk_chunk == 0
+        || config.max_sessions == 0
+        || config.handshake_timeout_us == 0
+        || config.max_outbound_datagrams == 0
+        || config.max_pending_events < 4
+    {
+        return Err(WebRtcError::InvalidConfig(
+            "capacities/limits/timeouts must be non-zero and max_pending_events >= 4",
+        ));
+    }
+    let min_sctp_buf = config
+        .max_reliable_message
+        .max(config.max_unreliable_payload)
+        .saturating_add(16);
+    if config.sctp_max_buffered_amount < min_sctp_buf {
+        return Err(WebRtcError::InvalidConfig(
+            "sctp_max_buffered_amount must be >= max(max_reliable_message, max_unreliable_payload) + 16",
+        ));
+    }
+    Ok(())
+}

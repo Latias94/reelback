@@ -26,21 +26,16 @@ const MAX_EXACT_F64_INT: i64 = 1i64 << 53;
 pub fn encode_sim_f32(value: f32) -> Result<u32, EncodeError> {
     let bits = value.to_bits();
     let mag = bits & 0x7fff_ffff;
-    let exp = mag & 0x7f80_0000;
-    let frac = mag & 0x007f_ffff;
-    if exp == 0x7f80_0000 {
-        return Err(EncodeError::NonFiniteFloat);
-    }
-    if exp == 0 && frac != 0 {
-        return Err(EncodeError::NonCanonicalFloat);
+    if mag.wrapping_sub(SUBNORMAL_FLUSH_BITS) < (0x7f80_0000 - SUBNORMAL_FLUSH_BITS) {
+        return Ok(bits);
     }
     if mag == 0 {
         return Ok(0);
     }
-    if mag < SUBNORMAL_FLUSH_BITS {
-        return Err(EncodeError::NonCanonicalFloat);
+    if mag >= 0x7f80_0000 {
+        return Err(EncodeError::NonFiniteFloat);
     }
-    Ok(bits)
+    Err(EncodeError::NonCanonicalFloat)
 }
 
 /// Validates wire `f32` bits against the deterministic simulation domain.
@@ -48,25 +43,14 @@ pub fn encode_sim_f32(value: f32) -> Result<u32, EncodeError> {
 /// Rejects `NaN`, `±Inf`, subnormals, `-0.0`, and tiny normals `0 < |x| < 1e-20`.
 #[inline]
 pub fn decode_sim_f32(bits: u32) -> Result<f32, DecodeError> {
-    if bits == 0x8000_0000 {
-        return Err(DecodeError::NonCanonicalFloat);
-    }
     let mag = bits & 0x7fff_ffff;
-    let exp = mag & 0x7f80_0000;
-    let frac = mag & 0x007f_ffff;
-    if exp == 0x7f80_0000 {
+    if mag.wrapping_sub(SUBNORMAL_FLUSH_BITS) < (0x7f80_0000 - SUBNORMAL_FLUSH_BITS) || bits == 0 {
+        return Ok(f32::from_bits(bits));
+    }
+    if mag >= 0x7f80_0000 {
         return Err(DecodeError::NonFiniteFloat);
     }
-    if exp == 0 && frac != 0 {
-        return Err(DecodeError::NonCanonicalFloat);
-    }
-    if mag == 0 {
-        return Ok(0.0);
-    }
-    if mag < SUBNORMAL_FLUSH_BITS {
-        return Err(DecodeError::NonCanonicalFloat);
-    }
-    Ok(f32::from_bits(bits))
+    Err(DecodeError::NonCanonicalFloat)
 }
 
 /// Validates a signed unit-interval `i16` code (`-32767..=32767`), rejecting reserved `i16::MIN`.
@@ -84,11 +68,11 @@ pub const fn validate_unit_i16(code: i16) -> Result<i16, DecodeError> {
 /// bound `a^2 + b^2 + c^2 <= 2 * 511^2` (exact integer check, zero floating-point drift).
 #[inline]
 pub const fn validate_quat_smallest_three_u32(packed: u32) -> Result<u32, DecodeError> {
-    const MAX_CODE: i64 = 511;
-    const MAX_SQ_SUM: i64 = 2 * MAX_CODE * MAX_CODE;
-    let a = sign_extend_i32((packed >> 2) & 0x3ff, 10) as i64;
-    let b = sign_extend_i32((packed >> 12) & 0x3ff, 10) as i64;
-    let c = sign_extend_i32((packed >> 22) & 0x3ff, 10) as i64;
+    const MAX_CODE: i32 = 511;
+    const MAX_SQ_SUM: i32 = 2 * MAX_CODE * MAX_CODE;
+    let a = sign_extend_i32((packed >> 2) & 0x3ff, 10);
+    let b = sign_extend_i32((packed >> 12) & 0x3ff, 10);
+    let c = sign_extend_i32((packed >> 22) & 0x3ff, 10);
     if a < -MAX_CODE || b < -MAX_CODE || c < -MAX_CODE {
         return Err(DecodeError::ReservedCode);
     }
@@ -101,17 +85,17 @@ pub const fn validate_quat_smallest_three_u32(packed: u32) -> Result<u32, Decode
 /// Validates a 62-bit smallest-three quaternion wire word (2-bit index + 3 × 20-bit signed codes).
 ///
 /// Rejects non-zero top 2 bits, reserved `-524288` component codes, and unit-sphere overflow
-/// `a^2 + b^2 + c^2 > 2 * 524287^2` using exact `i128` arithmetic.
+/// `a^2 + b^2 + c^2 > 2 * 524287^2` using exact `i64` arithmetic (`3 * 524288^2 < 2^40`).
 #[inline]
 pub const fn validate_quat_smallest_three_u64(packed: u64) -> Result<u64, DecodeError> {
-    const MAX_CODE: i128 = 524_287;
-    const MAX_SQ_SUM: i128 = 2 * MAX_CODE * MAX_CODE;
+    const MAX_CODE: i64 = 524_287;
+    const MAX_SQ_SUM: i64 = 2 * MAX_CODE * MAX_CODE;
     if (packed >> 62) != 0 {
         return Err(DecodeError::InvalidPadding);
     }
-    let a = sign_extend_i32(((packed >> 2) & 0xf_ffff) as u32, 20) as i128;
-    let b = sign_extend_i32(((packed >> 22) & 0xf_ffff) as u32, 20) as i128;
-    let c = sign_extend_i32(((packed >> 42) & 0xf_ffff) as u32, 20) as i128;
+    let a = sign_extend_i32(((packed >> 2) & 0xf_ffff) as u32, 20) as i64;
+    let b = sign_extend_i32(((packed >> 22) & 0xf_ffff) as u32, 20) as i64;
+    let c = sign_extend_i32(((packed >> 42) & 0xf_ffff) as u32, 20) as i64;
     if a < -MAX_CODE || b < -MAX_CODE || c < -MAX_CODE {
         return Err(DecodeError::ReservedCode);
     }
@@ -233,21 +217,45 @@ fn round_ties_even_f64(x: f64) -> i64 {
 }
 
 /// Splits canonical `q_abs` into its unique half-open `(cell, local)` pair.
-pub fn split_cell(q_abs: i64, config: DyadicAxisConfig) -> Result<CellCoord, EncodeError> {
-    config.validate()?;
-    let span = 1i64 << config.cell_bits;
-    let cell_i64 = q_abs.div_euclid(span);
-    let local_i64 = q_abs.rem_euclid(span);
-    let cell = i32::try_from(cell_i64).map_err(|_| EncodeError::ValueOutOfRange)?;
-    if cell < config.cell_min || cell > config.cell_max {
+///
+/// Uses power-of-two arithmetic right shift and masking (exact Euclidean division for
+/// `1 <= cell_bits <= 30` across the entire `i64` domain, zero hardware division).
+#[inline]
+pub const fn split_cell(q_abs: i64, config: DyadicAxisConfig) -> Result<CellCoord, EncodeError> {
+    if let Err(e) = config.validate() {
+        return Err(e);
+    }
+    split_cell_validated(q_abs, config)
+}
+
+/// Fast power-of-two cell split assuming `config.validate().is_ok()`.
+#[inline(always)]
+pub(crate) const fn split_cell_validated(
+    q_abs: i64,
+    config: DyadicAxisConfig,
+) -> Result<CellCoord, EncodeError> {
+    let shift = config.cell_bits;
+    let cell_i64 = q_abs >> shift;
+    if cell_i64 < (config.cell_min as i64) || cell_i64 > (config.cell_max as i64) {
         return Err(EncodeError::ValueOutOfRange);
     }
-    let local = u32::try_from(local_i64).map_err(|_| EncodeError::ValueOutOfRange)?;
-    Ok(CellCoord { cell, local })
+    let local = (q_abs as u32) & ((1u32 << shift) - 1);
+    Ok(CellCoord {
+        cell: cell_i64 as i32,
+        local,
+    })
+}
+
+/// Fast power-of-two domain check assuming `config.validate().is_ok()`.
+#[inline(always)]
+pub(crate) const fn dyadic_in_bounds_validated(q_abs: i64, config: DyadicAxisConfig) -> bool {
+    let cell_i64 = q_abs >> config.cell_bits;
+    cell_i64 >= (config.cell_min as i64) && cell_i64 <= (config.cell_max as i64)
 }
 
 /// Recombines a validated half-open `(cell, local)` pair into canonical `q_abs: i64`.
-pub fn join_cell(coord: CellCoord, config: DyadicAxisConfig) -> Result<i64, DecodeError> {
+#[inline]
+pub const fn join_cell(coord: CellCoord, config: DyadicAxisConfig) -> Result<i64, DecodeError> {
     if config.validate().is_err() {
         return Err(DecodeError::SchemaMismatch);
     }
@@ -258,11 +266,8 @@ pub fn join_cell(coord: CellCoord, config: DyadicAxisConfig) -> Result<i64, Deco
     if coord.local >= span {
         return Err(DecodeError::ValueOutOfRange);
     }
-    let base = i64::from(coord.cell)
-        .checked_mul(i64::from(span))
-        .ok_or(DecodeError::ValueOutOfRange)?;
-    base.checked_add(i64::from(coord.local))
-        .ok_or(DecodeError::ValueOutOfRange)
+    // `cell: i32` shifted left by `cell_bits <= 30` fits strictly inside `[-2^61, 2^61)` (no overflow).
+    Ok(((coord.cell as i64) << config.cell_bits) | (coord.local as i64))
 }
 
 /// Computes the seamless unwrapped lattice residual `target_q - base_q` across cell boundaries.

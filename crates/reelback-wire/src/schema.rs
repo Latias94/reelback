@@ -5,12 +5,14 @@
 //! filtering, residual delta compression, zero-physics relay execution, and zero-callback bulk FFI.
 
 use crate::bits::{
-    BitMeasure, BitReader, BitWriter, bits_required_u32, zigzag_decode_i64, zigzag_encode_i64,
+    BitMeasure, BitReader, BitWriter, bits_required_u32, mask_u64, zigzag_decode_i64,
+    zigzag_encode_i64,
 };
 use crate::error::{BudgetTracker, DecodeError, EncodeError};
 use crate::quant::{
-    CellCoord, DyadicAxisConfig, decode_sim_f32, dyadic_residual, join_cell, split_cell,
-    validate_quat_smallest_three_u32, validate_quat_smallest_three_u64, validate_unit_i16,
+    DyadicAxisConfig, decode_sim_f32, dyadic_in_bounds_validated, dyadic_residual,
+    split_cell_validated, validate_quat_smallest_three_u32, validate_quat_smallest_three_u64,
+    validate_unit_i16,
 };
 
 #[cfg(feature = "alloc")]
@@ -316,9 +318,19 @@ pub struct ComponentSchema {
     fingerprint: SchemaFingerprint,
     fields: &'static [FieldDesc],
     word_offsets: [u16; MAX_FIELDS_PER_SCHEMA],
+    /// Precomputed bit width per field (`cell_bits_req` for `DyadicI64`, full width for others).
+    field_bit_widths: [u8; MAX_FIELDS_PER_SCHEMA],
+    /// Precomputed word-0 mask for single-word fields with unused high bits (`u32::MAX` otherwise).
+    field_word_masks: [u32; MAX_FIELDS_PER_SCHEMA],
+    /// Precomputed visible field bitmask for every 4-bit `ViewMask(0..16)`.
+    view_field_masks: [u64; 16],
     word_count: u16,
     max_full_bits: u32,
     entity_ref_mask: u64,
+    /// Bitmask of fields that have unused high bits requiring masking in `mask_unused_high_bits`.
+    partial_word_mask: u64,
+    /// True if any field uses non-standard upper bits (`0xF0`) in its `ViewMask`.
+    has_high_view_bits: bool,
 }
 
 impl ComponentSchema {
@@ -332,11 +344,16 @@ impl ComponentSchema {
             return Err(EncodeError::InvalidSchema);
         }
         let mut word_offsets = [0u16; MAX_FIELDS_PER_SCHEMA];
+        let mut field_bit_widths = [0u8; MAX_FIELDS_PER_SCHEMA];
+        let mut field_word_masks = [u32::MAX; MAX_FIELDS_PER_SCHEMA];
+        let mut view_field_masks = [0u64; 16];
         let mut word_count = 0u16;
         // Start with the 2-bit `StateEncoding::Full` discriminant so `max_full_bits()` bounds
         // the complete record encoded by `encode_component_full`.
         let mut max_full_bits = 2u32;
         let mut entity_ref_mask = 0u64;
+        let mut partial_word_mask = 0u64;
+        let mut has_high_view_bits = false;
 
         let mut hasher = blake3::Hasher::new_derive_key("reelback.schema.v1");
         hasher.update(&(name.len() as u32).to_le_bytes());
@@ -359,6 +376,66 @@ impl ComponentSchema {
             if let Some(slot) = word_offsets.get_mut(idx) {
                 *slot = word_count;
             }
+            let (width, word_mask, is_partial) = match field.kind {
+                FieldKind::Bool => (1u8, 1u32, true),
+                FieldKind::BoundedU32 { min, max } => {
+                    let b = bits_required_u32(max - min);
+                    let m = if b == 0 {
+                        0
+                    } else if b >= 32 {
+                        u32::MAX
+                    } else {
+                        (1u32 << b) - 1
+                    };
+                    (b, m, b < 32)
+                }
+                FieldKind::BoundedI32 { min, max } => {
+                    let b = bits_required_u32(max.abs_diff(min));
+                    let m = if b == 0 {
+                        0
+                    } else if b >= 32 {
+                        u32::MAX
+                    } else {
+                        (1u32 << b) - 1
+                    };
+                    (b, m, b < 32)
+                }
+                FieldKind::UnitI16 => (16u8, 0xffffu32, true),
+                FieldKind::Quat32 | FieldKind::SimF32 => (32u8, u32::MAX, false),
+                FieldKind::Quat62 => (62u8, u32::MAX, true),
+                FieldKind::DyadicI64(cfg) => (
+                    bits_required_u32(cfg.cell_max.abs_diff(cfg.cell_min)),
+                    u32::MAX,
+                    false,
+                ),
+                FieldKind::EntityRef => (64u8, u32::MAX, false),
+                FieldKind::InternedId { bits } => {
+                    let m = if bits >= 32 {
+                        u32::MAX
+                    } else {
+                        (1u32 << bits) - 1
+                    };
+                    (bits, m, bits < 32)
+                }
+            };
+            if let Some(slot) = field_bit_widths.get_mut(idx) {
+                *slot = width;
+            }
+            if let Some(slot) = field_word_masks.get_mut(idx) {
+                *slot = word_mask;
+            }
+            let bit = 1u64 << idx;
+            if is_partial {
+                partial_word_mask |= bit;
+            }
+            if (field.view_mask.0 & 0xf0) != 0 {
+                has_high_view_bits = true;
+            }
+            for (v, mask_slot) in view_field_masks.iter_mut().enumerate() {
+                if (field.view_mask.0 & (v as u8)) != 0 {
+                    *mask_slot |= bit;
+                }
+            }
             word_count = word_count
                 .checked_add(field.kind.word_count())
                 .ok_or(EncodeError::InvalidSchema)?;
@@ -366,7 +443,7 @@ impl ComponentSchema {
                 .checked_add(field.kind.full_bits())
                 .ok_or(EncodeError::InvalidSchema)?;
             if matches!(field.kind, FieldKind::EntityRef) {
-                entity_ref_mask |= 1u64 << idx;
+                entity_ref_mask |= bit;
             }
             hasher.update(&(field.name.len() as u32).to_le_bytes());
             hasher.update(field.name.as_bytes());
@@ -385,9 +462,14 @@ impl ComponentSchema {
             fingerprint: SchemaFingerprint(digest),
             fields,
             word_offsets,
+            field_bit_widths,
+            field_word_masks,
+            view_field_masks,
             word_count,
             max_full_bits,
             entity_ref_mask,
+            partial_word_mask,
+            has_high_view_bits,
         })
     }
 
@@ -457,9 +539,17 @@ impl ComponentSchema {
         self.entity_ref_mask
     }
 
-    /// Computes the bitmask of fields visible under `observer_view`.
+    /// Computes the bitmask of fields visible under `observer_view` in `O(1)`.
+    #[inline]
     #[must_use]
     pub fn fields_for_view(&self, observer_view: ViewMask) -> u64 {
+        if !self.has_high_view_bits {
+            return self
+                .view_field_masks
+                .get(usize::from(observer_view.0 & 0x0f))
+                .copied()
+                .unwrap_or(0);
+        }
         let mut mask = 0u64;
         for (idx, field) in self.fields.iter().enumerate() {
             if field.view_mask.intersects(observer_view) {
@@ -467,6 +557,11 @@ impl ComponentSchema {
             }
         }
         mask
+    }
+
+    #[inline(always)]
+    fn field_width(&self, idx: usize) -> u8 {
+        self.field_bit_widths.get(idx).copied().unwrap_or(0)
     }
 
     /// Extracts all non-zero `EntityRef` (`u64`) values present in `words` into `out` up to capacity.
@@ -526,6 +621,7 @@ pub trait ReplicateShadow: Sized {
 
 /// Masks unused high bits in every word of `words` to zero so `Eq`, `memcmp`, and BLAKE3 hashing
 /// are strictly immune to uninitialized padding bits (ADR-0002).
+#[inline]
 pub fn mask_unused_high_bits(
     schema: &ComponentSchema,
     words: &mut [u32],
@@ -533,68 +629,94 @@ pub fn mask_unused_high_bits(
     if words.len() != schema.word_count() {
         return Err(EncodeError::WordCountMismatch);
     }
-    for (idx, field) in schema.fields().iter().enumerate() {
+    let mut rem = schema.partial_word_mask;
+    if rem == 0 {
+        return Ok(());
+    }
+    while rem != 0 {
+        let idx = rem.trailing_zeros() as usize;
+        rem &= rem - 1;
+        let field = schema.fields.get(idx).ok_or(EncodeError::InvalidSchema)?;
         let off = schema
             .field_word_offset(idx)
             .ok_or(EncodeError::InvalidSchema)?;
-        match field.kind {
-            FieldKind::Bool => {
-                let w = words.get_mut(off).ok_or(EncodeError::WordCountMismatch)?;
-                *w &= 1;
+        if matches!(field.kind, FieldKind::Quat62) {
+            let hi = words
+                .get_mut(off + 1)
+                .ok_or(EncodeError::WordCountMismatch)?;
+            *hi &= 0x3fff_ffff;
+        } else {
+            let mask = schema
+                .field_word_masks
+                .get(idx)
+                .copied()
+                .unwrap_or(u32::MAX);
+            let w = words.get_mut(off).ok_or(EncodeError::WordCountMismatch)?;
+            *w &= mask;
+        }
+    }
+    Ok(())
+}
+
+#[inline(always)]
+fn validate_field_at(field: &FieldDesc, words: &[u32], off: usize) -> Result<(), EncodeError> {
+    let w0 = *words.get(off).ok_or(EncodeError::WordCountMismatch)?;
+    match field.kind {
+        FieldKind::Bool => {
+            if w0 > 1 {
+                return Err(EncodeError::ValueOutOfRange);
             }
-            FieldKind::BoundedU32 { min, max } => {
-                let bits = bits_required_u32(max - min);
-                let mask = if bits == 0 {
-                    0
-                } else if bits >= 32 {
-                    u32::MAX
-                } else {
-                    (1u32 << bits) - 1
-                };
-                let w = words.get_mut(off).ok_or(EncodeError::WordCountMismatch)?;
-                *w &= mask;
+        }
+        FieldKind::BoundedU32 { min, max } => {
+            if w0 > (max - min) {
+                return Err(EncodeError::ValueOutOfRange);
             }
-            FieldKind::BoundedI32 { min, max } => {
-                let bits = bits_required_u32(max.abs_diff(min));
-                let mask = if bits == 0 {
-                    0
-                } else if bits >= 32 {
-                    u32::MAX
-                } else {
-                    (1u32 << bits) - 1
-                };
-                let w = words.get_mut(off).ok_or(EncodeError::WordCountMismatch)?;
-                *w &= mask;
+        }
+        FieldKind::BoundedI32 { min, max } => {
+            if w0 > max.abs_diff(min) {
+                return Err(EncodeError::ValueOutOfRange);
             }
-            FieldKind::UnitI16 => {
-                let w = words.get_mut(off).ok_or(EncodeError::WordCountMismatch)?;
-                *w &= 0xffff;
+        }
+        FieldKind::UnitI16 => {
+            if w0 > 0xffff {
+                return Err(EncodeError::ValueOutOfRange);
             }
-            FieldKind::Quat62 => {
-                let hi = words
-                    .get_mut(off + 1)
-                    .ok_or(EncodeError::WordCountMismatch)?;
-                *hi &= 0x3fff_ffff;
+            validate_unit_i16(w0 as u16 as i16).map_err(|_| EncodeError::InvalidQuantizedState)?;
+        }
+        FieldKind::Quat32 => {
+            validate_quat_smallest_three_u32(w0).map_err(|_| EncodeError::InvalidQuantizedState)?;
+        }
+        FieldKind::Quat62 => {
+            let w1 = *words.get(off + 1).ok_or(EncodeError::WordCountMismatch)?;
+            let packed = u64::from(w0) | (u64::from(w1) << 32);
+            validate_quat_smallest_three_u64(packed)
+                .map_err(|_| EncodeError::InvalidQuantizedState)?;
+        }
+        FieldKind::DyadicI64(cfg) => {
+            let w1 = *words.get(off + 1).ok_or(EncodeError::WordCountMismatch)?;
+            let q_abs = (u64::from(w0) | (u64::from(w1) << 32)) as i64;
+            if !dyadic_in_bounds_validated(q_abs, cfg) {
+                return Err(EncodeError::ValueOutOfRange);
             }
-            FieldKind::InternedId { bits } => {
-                let mask = if bits >= 32 {
-                    u32::MAX
-                } else {
-                    (1u32 << bits) - 1
-                };
-                let w = words.get_mut(off).ok_or(EncodeError::WordCountMismatch)?;
-                *w &= mask;
+        }
+        FieldKind::SimF32 => {
+            decode_sim_f32(w0).map_err(|e| match e {
+                DecodeError::NonFiniteFloat => EncodeError::NonFiniteFloat,
+                _ => EncodeError::NonCanonicalFloat,
+            })?;
+        }
+        FieldKind::EntityRef => {}
+        FieldKind::InternedId { bits } => {
+            if bits < 32 && w0 >= (1u32 << bits) {
+                return Err(EncodeError::ValueOutOfRange);
             }
-            FieldKind::Quat32
-            | FieldKind::DyadicI64(_)
-            | FieldKind::SimF32
-            | FieldKind::EntityRef => {}
         }
     }
     Ok(())
 }
 
 /// Validates that every field in `words` satisfies its schema domain and wire invariants.
+#[inline]
 pub fn validate_component_words(
     schema: &ComponentSchema,
     words: &[u32],
@@ -612,66 +734,15 @@ pub fn validate_component_words_for_view(
     if words.len() != schema.word_count() {
         return Err(EncodeError::WordCountMismatch);
     }
-    let visible = schema.fields_for_view(observer_view);
-    for (idx, field) in schema.fields().iter().enumerate() {
-        if (visible & (1u64 << idx)) == 0 {
-            continue;
-        }
+    let mut rem = schema.fields_for_view(observer_view);
+    while rem != 0 {
+        let idx = rem.trailing_zeros() as usize;
+        rem &= rem - 1;
+        let field = schema.fields.get(idx).ok_or(EncodeError::InvalidSchema)?;
         let off = schema
             .field_word_offset(idx)
             .ok_or(EncodeError::InvalidSchema)?;
-        let w0 = *words.get(off).ok_or(EncodeError::WordCountMismatch)?;
-        match field.kind {
-            FieldKind::Bool => {
-                if w0 > 1 {
-                    return Err(EncodeError::ValueOutOfRange);
-                }
-            }
-            FieldKind::BoundedU32 { min, max } => {
-                if w0 > (max - min) {
-                    return Err(EncodeError::ValueOutOfRange);
-                }
-            }
-            FieldKind::BoundedI32 { min, max } => {
-                if w0 > max.abs_diff(min) {
-                    return Err(EncodeError::ValueOutOfRange);
-                }
-            }
-            FieldKind::UnitI16 => {
-                if w0 > 0xffff {
-                    return Err(EncodeError::ValueOutOfRange);
-                }
-                validate_unit_i16(w0 as u16 as i16)
-                    .map_err(|_| EncodeError::InvalidQuantizedState)?;
-            }
-            FieldKind::Quat32 => {
-                validate_quat_smallest_three_u32(w0)
-                    .map_err(|_| EncodeError::InvalidQuantizedState)?;
-            }
-            FieldKind::Quat62 => {
-                let w1 = *words.get(off + 1).ok_or(EncodeError::WordCountMismatch)?;
-                let packed = u64::from(w0) | (u64::from(w1) << 32);
-                validate_quat_smallest_three_u64(packed)
-                    .map_err(|_| EncodeError::InvalidQuantizedState)?;
-            }
-            FieldKind::DyadicI64(cfg) => {
-                let w1 = *words.get(off + 1).ok_or(EncodeError::WordCountMismatch)?;
-                let q_abs = (u64::from(w0) | (u64::from(w1) << 32)) as i64;
-                let _ = split_cell(q_abs, cfg)?;
-            }
-            FieldKind::SimF32 => {
-                decode_sim_f32(w0).map_err(|e| match e {
-                    DecodeError::NonFiniteFloat => EncodeError::NonFiniteFloat,
-                    _ => EncodeError::NonCanonicalFloat,
-                })?;
-            }
-            FieldKind::EntityRef => {}
-            FieldKind::InternedId { bits } => {
-                if bits < 32 && w0 >= (1u32 << bits) {
-                    return Err(EncodeError::ValueOutOfRange);
-                }
-            }
-        }
+        validate_field_at(field, words, off)?;
     }
     Ok(())
 }
@@ -693,23 +764,21 @@ pub fn diff_component_words(
     let newly_exposed = visible & !prev_visible;
     let mut dirty = newly_exposed;
 
-    for (idx, field) in schema.fields().iter().enumerate() {
-        let bit = 1u64 << idx;
-        if (visible & bit) == 0 || (dirty & bit) != 0 {
-            continue;
-        }
+    let mut check = visible & !dirty;
+    while check != 0 {
+        let idx = check.trailing_zeros() as usize;
+        check &= check - 1;
+        let field = schema.fields.get(idx).ok_or(EncodeError::InvalidSchema)?;
         let off = schema
             .field_word_offset(idx)
             .ok_or(EncodeError::InvalidSchema)?;
-        let count = usize::from(field.kind.word_count());
-        let b_slice = base
-            .get(off..off + count)
-            .ok_or(EncodeError::WordCountMismatch)?;
-        let c_slice = current
-            .get(off..off + count)
-            .ok_or(EncodeError::WordCountMismatch)?;
-        if b_slice != c_slice {
-            dirty |= bit;
+        let differs = if field.kind.word_count() == 1 {
+            base.get(off) != current.get(off)
+        } else {
+            base.get(off) != current.get(off) || base.get(off + 1) != current.get(off + 1)
+        };
+        if differs {
+            dirty |= 1u64 << idx;
         }
     }
     Ok((dirty, newly_exposed))
@@ -725,11 +794,11 @@ pub fn measure_component_full(
     validate_component_words_for_view(schema, words, observer_view)?;
     let mut m = BitMeasure::from_bit_offset(start_bit_offset);
     m.measure_bits(2)?; // StateEncoding::Full
-    let visible = schema.fields_for_view(observer_view);
-    for (idx, field) in schema.fields().iter().enumerate() {
-        if (visible & (1u64 << idx)) == 0 {
-            continue;
-        }
+    let mut rem = schema.fields_for_view(observer_view);
+    while rem != 0 {
+        let idx = rem.trailing_zeros() as usize;
+        rem &= rem - 1;
+        let field = schema.fields.get(idx).ok_or(EncodeError::InvalidSchema)?;
         let off = schema
             .field_word_offset(idx)
             .ok_or(EncodeError::InvalidSchema)?;
@@ -746,16 +815,31 @@ pub fn encode_component_full(
     writer: &mut BitWriter<'_>,
 ) -> Result<(), EncodeError> {
     validate_component_words_for_view(schema, words, observer_view)?;
+    encode_component_full_prevalidated(schema, words, observer_view, writer)
+}
+
+/// Encodes all fields visible under `observer_view` in `StateEncoding::Full` mode when `words`
+/// has already been validated by [`validate_component_words`] (e.g., inside `ShadowTable`).
+pub fn encode_component_full_prevalidated(
+    schema: &ComponentSchema,
+    words: &[u32],
+    observer_view: ViewMask,
+    writer: &mut BitWriter<'_>,
+) -> Result<(), EncodeError> {
+    if words.len() != schema.word_count() {
+        return Err(EncodeError::WordCountMismatch);
+    }
     writer.write_bits(StateEncoding::Full as u32, 2)?;
-    let visible = schema.fields_for_view(observer_view);
-    for (idx, field) in schema.fields().iter().enumerate() {
-        if (visible & (1u64 << idx)) == 0 {
-            continue;
-        }
+    let mut rem = schema.fields_for_view(observer_view);
+    while rem != 0 {
+        let idx = rem.trailing_zeros() as usize;
+        rem &= rem - 1;
+        let field = schema.fields.get(idx).ok_or(EncodeError::InvalidSchema)?;
         let off = schema
             .field_word_offset(idx)
             .ok_or(EncodeError::InvalidSchema)?;
-        write_field_full(field, words, off, writer)?;
+        let width = schema.field_width(idx);
+        write_field_full(field, width, words, off, writer)?;
     }
     Ok(())
 }
@@ -782,11 +866,12 @@ pub fn measure_component_delta(
     if visible_count > 0 {
         m.measure_bits_u64(visible_count)?;
     }
-    for (idx, field) in schema.fields().iter().enumerate() {
+    let mut rem_dirty = dirty;
+    while rem_dirty != 0 {
+        let idx = rem_dirty.trailing_zeros() as usize;
+        rem_dirty &= rem_dirty - 1;
         let bit = 1u64 << idx;
-        if (dirty & bit) == 0 {
-            continue;
-        }
+        let field = schema.fields.get(idx).ok_or(EncodeError::InvalidSchema)?;
         let off = schema
             .field_word_offset(idx)
             .ok_or(EncodeError::InvalidSchema)?;
@@ -818,49 +903,138 @@ pub fn encode_component_delta(
     use_residual: bool,
     writer: &mut BitWriter<'_>,
 ) -> Result<bool, EncodeError> {
-    let base_view = ViewMask(observer_view.0 & acked_view.0);
-    validate_component_words_for_view(schema, base, base_view)?;
-    validate_component_words_for_view(schema, current, observer_view)?;
-    let (dirty, newly_exposed) =
-        diff_component_words(schema, base, current, observer_view, acked_view)?;
-    let mode = if use_residual {
-        StateEncoding::Residual
-    } else {
-        StateEncoding::FieldMask
-    };
-    writer.write_bits(mode as u32, 2)?;
-    let visible = schema.fields_for_view(observer_view);
-    let mut compact_mask = 0u64;
-    let mut compact_bits = 0u8;
-    for idx in 0..schema.fields().len() {
-        let bit = 1u64 << idx;
-        if (visible & bit) != 0 {
-            if (dirty & bit) != 0 {
-                compact_mask |= 1u64 << compact_bits;
-            }
-            compact_bits += 1;
-        }
-    }
-    if compact_bits > 0 {
-        writer.write_bits_u64(compact_mask, compact_bits)?;
+    encode_component_delta_inner(
+        schema,
+        base,
+        current,
+        observer_view,
+        acked_view,
+        use_residual,
+        true,
+        writer,
+    )
+}
+
+/// Encodes a delta between `base` and `current` for `observer_view` when both slices were already
+/// validated by [`validate_component_words`] (e.g., words stored inside `ShadowTable`).
+pub fn encode_component_delta_prevalidated(
+    schema: &ComponentSchema,
+    base: &[u32],
+    current: &[u32],
+    observer_view: ViewMask,
+    acked_view: ViewMask,
+    use_residual: bool,
+    writer: &mut BitWriter<'_>,
+) -> Result<bool, EncodeError> {
+    encode_component_delta_inner(
+        schema,
+        base,
+        current,
+        observer_view,
+        acked_view,
+        use_residual,
+        false,
+        writer,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn encode_component_delta_inner(
+    schema: &ComponentSchema,
+    base: &[u32],
+    current: &[u32],
+    observer_view: ViewMask,
+    acked_view: ViewMask,
+    use_residual: bool,
+    validate: bool,
+    writer: &mut BitWriter<'_>,
+) -> Result<bool, EncodeError> {
+    let wc = schema.word_count();
+    if base.len() != wc || current.len() != wc {
+        return Err(EncodeError::WordCountMismatch);
     }
 
-    for (idx, field) in schema.fields().iter().enumerate() {
+    let visible = schema.fields_for_view(observer_view);
+    let prev_visible = schema.fields_for_view(acked_view);
+    let newly_exposed = visible & !prev_visible;
+    let shared_visible = visible & prev_visible;
+
+    let mut dirty = newly_exposed;
+    let mut compact_mask = 0u64;
+    let mut compact_bits = 0u8;
+
+    let mut rem_vis = visible;
+    while rem_vis != 0 {
+        let idx = rem_vis.trailing_zeros() as usize;
+        rem_vis &= rem_vis - 1;
         let bit = 1u64 << idx;
-        if (dirty & bit) == 0 {
-            continue;
-        }
+        let field = schema.fields.get(idx).ok_or(EncodeError::InvalidSchema)?;
         let off = schema
             .field_word_offset(idx)
             .ok_or(EncodeError::InvalidSchema)?;
+        if validate {
+            validate_field_at(field, current, off)?;
+        }
+        let is_dirty = if (newly_exposed & bit) != 0 {
+            true
+        } else {
+            let differs = if field.kind.word_count() == 1 {
+                base.get(off) != current.get(off)
+            } else {
+                base.get(off) != current.get(off) || base.get(off + 1) != current.get(off + 1)
+            };
+            if differs {
+                if validate && (shared_visible & bit) != 0 {
+                    validate_field_at(field, base, off)?;
+                }
+                dirty |= bit;
+                true
+            } else {
+                // `base == current` and `current` is already validated => `base` is valid too.
+                false
+            }
+        };
+        if is_dirty {
+            compact_mask |= 1u64 << compact_bits;
+        }
+        compact_bits += 1;
+    }
+
+    let mode = if use_residual {
+        StateEncoding::Residual as u32
+    } else {
+        StateEncoding::FieldMask as u32
+    };
+    if compact_bits == 0 {
+        writer.write_bits(mode, 2)?;
+    } else if compact_bits <= 30 {
+        writer.write_bits(mode | ((compact_mask as u32) << 2), compact_bits + 2)?;
+    } else if compact_bits <= 62 {
+        writer.write_bits_u64(u64::from(mode) | (compact_mask << 2), compact_bits + 2)?;
+    } else {
+        writer.write_bits(mode, 2)?;
+        writer.write_bits_u64(compact_mask, compact_bits)?;
+    }
+
+    let mut rem_dirty = dirty;
+    while rem_dirty != 0 {
+        let idx = rem_dirty.trailing_zeros() as usize;
+        rem_dirty &= rem_dirty - 1;
+        let bit = 1u64 << idx;
+        let field = schema.fields.get(idx).ok_or(EncodeError::InvalidSchema)?;
+        let off = schema
+            .field_word_offset(idx)
+            .ok_or(EncodeError::InvalidSchema)?;
+        let width = schema.field_width(idx);
         let force_absolute = (newly_exposed & bit) != 0;
         if use_residual && field.kind.supports_residual() && !force_absolute {
-            write_field_residual(field, base, current, off, writer)?;
+            write_field_residual(field, width, base, current, off, writer)?;
         } else if use_residual && field.kind.supports_residual() && force_absolute {
             writer.write_bool(true)?; // 1 = absolute
-            write_field_full(field, current, off, writer)?;
+            write_field_full(field, width, current, off, writer)?;
         } else {
-            write_field_full(field, current, off, writer)?;
+            write_field_full(field, width, current, off, writer)?;
         }
     }
     Ok(dirty != 0)
@@ -887,17 +1061,24 @@ pub fn decode_component(
 
     match mode {
         StateEncoding::Full => {
+            let visible_count = visible.count_ones();
+            if visible_count > 0 {
+                budget.charge_work(visible_count)?;
+            }
             out_words.fill(0);
-            for (idx, field) in schema.fields().iter().enumerate() {
-                if (visible & (1u64 << idx)) == 0 {
-                    continue;
-                }
-                budget.charge_work(1)?;
+            let mut rem = visible;
+            while rem != 0 {
+                let idx = rem.trailing_zeros() as usize;
+                rem &= rem - 1;
+                let field = schema.fields.get(idx).ok_or(DecodeError::SchemaMismatch)?;
                 let off = schema
                     .field_word_offset(idx)
                     .ok_or(DecodeError::SchemaMismatch)?;
-                read_field_full(field, reader, out_words, off)?;
+                let width = schema.field_width(idx);
+                read_field_full(field, width, reader, out_words, off)?;
             }
+            // `out_words` was zeroed and `read_field_full` only writes canonically masked values.
+            Ok(mode)
         }
         StateEncoding::FieldMask | StateEncoding::Residual => {
             let base = baseline.ok_or(DecodeError::SchemaMismatch)?;
@@ -911,31 +1092,38 @@ pub fn decode_component(
             } else {
                 0
             };
-            let mut compact_bit = 0u8;
-            for (idx, field) in schema.fields().iter().enumerate() {
-                let bit = 1u64 << idx;
-                if (visible & bit) == 0 {
-                    continue;
-                }
-                let changed = ((compact_mask >> compact_bit) & 1) != 0;
-                compact_bit += 1;
-                if !changed {
-                    continue;
-                }
-                budget.charge_work(1)?;
-                let off = schema
-                    .field_word_offset(idx)
-                    .ok_or(DecodeError::SchemaMismatch)?;
-                if mode == StateEncoding::Residual && field.kind.supports_residual() {
-                    read_field_residual(field, base, reader, out_words, off)?;
-                } else {
-                    read_field_full(field, reader, out_words, off)?;
+            let dirty_count = compact_mask.count_ones();
+            if dirty_count > 0 {
+                budget.charge_work(dirty_count)?;
+                let mut rem = visible;
+                let mut compact_bit = 0u8;
+                while rem != 0 {
+                    let idx = rem.trailing_zeros() as usize;
+                    rem &= rem - 1;
+                    let changed = ((compact_mask >> compact_bit) & 1) != 0;
+                    compact_bit += 1;
+                    if !changed {
+                        continue;
+                    }
+                    let field = schema.fields.get(idx).ok_or(DecodeError::SchemaMismatch)?;
+                    let off = schema
+                        .field_word_offset(idx)
+                        .ok_or(DecodeError::SchemaMismatch)?;
+                    let width = schema.field_width(idx);
+                    if mode == StateEncoding::Residual && field.kind.supports_residual() {
+                        read_field_residual(field, width, base, reader, out_words, off)?;
+                    } else {
+                        read_field_full(field, width, reader, out_words, off)?;
+                    }
                 }
             }
+            if schema.partial_word_mask != 0 {
+                mask_unused_high_bits(schema, out_words)
+                    .map_err(|_| DecodeError::WordCountMismatch)?;
+            }
+            Ok(mode)
         }
     }
-    mask_unused_high_bits(schema, out_words).map_err(|_| DecodeError::WordCountMismatch)?;
-    Ok(mode)
 }
 
 fn measure_field_full(
@@ -954,7 +1142,10 @@ fn measure_field_full(
         FieldKind::DyadicI64(cfg) => {
             let lo = *words.get(off).ok_or(EncodeError::WordCountMismatch)?;
             let hi = *words.get(off + 1).ok_or(EncodeError::WordCountMismatch)?;
-            let _ = split_cell((u64::from(lo) | (u64::from(hi) << 32)) as i64, cfg)?;
+            let q_abs = (u64::from(lo) | (u64::from(hi) << 32)) as i64;
+            if !dyadic_in_bounds_validated(q_abs, cfg) {
+                return Err(EncodeError::ValueOutOfRange);
+            }
             m.measure_bounded_i32(cfg.cell_min, cfg.cell_max)?;
             m.measure_bits(cfg.cell_bits)
         }
@@ -963,8 +1154,10 @@ fn measure_field_full(
     }
 }
 
+#[inline(always)]
 fn write_field_full(
     field: &FieldDesc,
+    width: u8,
     words: &[u32],
     off: usize,
     writer: &mut BitWriter<'_>,
@@ -972,20 +1165,11 @@ fn write_field_full(
     let w0 = *words.get(off).ok_or(EncodeError::WordCountMismatch)?;
     match field.kind {
         FieldKind::Bool => writer.write_bool(w0 != 0),
-        FieldKind::BoundedU32 { min, max } => {
-            let bits = bits_required_u32(max - min);
-            if bits == 0 {
+        FieldKind::BoundedU32 { .. } | FieldKind::BoundedI32 { .. } => {
+            if width == 0 {
                 Ok(())
             } else {
-                writer.write_bits(w0, bits)
-            }
-        }
-        FieldKind::BoundedI32 { min, max } => {
-            let bits = bits_required_u32(max.abs_diff(min));
-            if bits == 0 {
-                Ok(())
-            } else {
-                writer.write_bits(w0, bits)
+                writer.write_bits(w0, width)
             }
         }
         FieldKind::UnitI16 => writer.write_bits(w0 & 0xffff, 16),
@@ -998,9 +1182,15 @@ fn write_field_full(
         FieldKind::DyadicI64(cfg) => {
             let w1 = *words.get(off + 1).ok_or(EncodeError::WordCountMismatch)?;
             let q_abs = (u64::from(w0) | (u64::from(w1) << 32)) as i64;
-            let coord = split_cell(q_abs, cfg)?;
-            writer.write_bounded_i32(coord.cell, cfg.cell_min, cfg.cell_max)?;
-            writer.write_bits(coord.local, cfg.cell_bits)
+            let coord = split_cell_validated(q_abs, cfg)?;
+            let cell_offset = coord.cell.abs_diff(cfg.cell_min);
+            let total_bits = width + cfg.cell_bits;
+            let packed = u64::from(cell_offset) | (u64::from(coord.local) << width);
+            if total_bits <= 32 {
+                writer.write_bits(packed as u32, total_bits)
+            } else {
+                writer.write_bits_u64(packed, total_bits)
+            }
         }
         FieldKind::EntityRef => {
             let w1 = *words.get(off + 1).ok_or(EncodeError::WordCountMismatch)?;
@@ -1011,8 +1201,10 @@ fn write_field_full(
     }
 }
 
+#[inline(always)]
 fn read_field_full(
     field: &FieldDesc,
+    width: u8,
     reader: &mut BitReader<'_>,
     out_words: &mut [u32],
     off: usize,
@@ -1027,19 +1219,35 @@ fn read_field_full(
             Ok(())
         }
         FieldKind::BoundedU32 { min, max } => {
-            let val = reader.read_bounded_u32(min, max)?;
+            let offset = if width == 0 {
+                0
+            } else {
+                let raw = reader.read_bits(width)?;
+                if raw > (max - min) {
+                    return Err(DecodeError::ValueOutOfRange);
+                }
+                raw
+            };
             let dst = out_words
                 .get_mut(off)
                 .ok_or(DecodeError::WordCountMismatch)?;
-            *dst = val - min;
+            *dst = offset;
             Ok(())
         }
         FieldKind::BoundedI32 { min, max } => {
-            let val = reader.read_bounded_i32(min, max)?;
+            let offset = if width == 0 {
+                0
+            } else {
+                let raw = reader.read_bits(width)?;
+                if raw > max.abs_diff(min) {
+                    return Err(DecodeError::ValueOutOfRange);
+                }
+                raw
+            };
             let dst = out_words
                 .get_mut(off)
                 .ok_or(DecodeError::WordCountMismatch)?;
-            *dst = val.abs_diff(min);
+            *dst = offset;
             Ok(())
         }
         FieldKind::UnitI16 => {
@@ -1074,9 +1282,23 @@ fn read_field_full(
             Ok(())
         }
         FieldKind::DyadicI64(cfg) => {
-            let cell = reader.read_bounded_i32(cfg.cell_min, cfg.cell_max)?;
-            let local = reader.read_bits(cfg.cell_bits)?;
-            let q_abs = join_cell(CellCoord { cell, local }, cfg)? as u64;
+            let total_bits = width + cfg.cell_bits;
+            let raw = if total_bits <= 32 {
+                u64::from(reader.read_bits(total_bits)?)
+            } else {
+                reader.read_bits_u64(total_bits)?
+            };
+            let cell_offset = if width == 0 {
+                0u32
+            } else {
+                (raw & mask_u64(width)) as u32
+            };
+            if cell_offset > cfg.cell_max.abs_diff(cfg.cell_min) {
+                return Err(DecodeError::ValueOutOfRange);
+            }
+            let local = (raw >> width) as u32;
+            let cell = cfg.cell_min.wrapping_add_unsigned(cell_offset);
+            let q_abs = ((i64::from(cell) << cfg.cell_bits) | i64::from(local)) as u64;
             let lo = out_words
                 .get_mut(off)
                 .ok_or(DecodeError::WordCountMismatch)?;
@@ -1119,6 +1341,7 @@ fn read_field_full(
     }
 }
 
+#[inline(always)]
 fn signed_delta_for_field(
     field: &FieldDesc,
     base: &[u32],
@@ -1147,7 +1370,7 @@ fn signed_delta_for_field(
     }
 }
 
-#[inline]
+#[inline(always)]
 fn small_residual_bounds(bits: u8) -> (i64, i64) {
     let min = -(1i64 << (bits - 1));
     let max = (1i64 << (bits - 1)) - 1;
@@ -1182,8 +1405,10 @@ fn measure_field_residual(
     }
 }
 
+#[inline(always)]
 fn write_field_residual(
     field: &FieldDesc,
+    width: u8,
     base: &[u32],
     current: &[u32],
     off: usize,
@@ -1193,12 +1418,13 @@ fn write_field_residual(
     if field.residual_bits != 0 {
         let (rmin, rmax) = small_residual_bounds(field.residual_bits);
         if delta >= rmin && delta <= rmax {
-            writer.write_bool(false)?; // 0 = compact residual
+            // Fused 1-bit `0` selector + `residual_bits` payload (`<= 25` bits) in one write.
             let mask = (1u32 << field.residual_bits) - 1;
-            return writer.write_bits((delta as i32 as u32) & mask, field.residual_bits);
+            let payload = ((delta as i32 as u32) & mask) << 1;
+            return writer.write_bits(payload, field.residual_bits + 1);
         }
         writer.write_bool(true)?; // 1 = absolute fallback
-        return write_field_full(field, current, off, writer);
+        return write_field_full(field, width, current, off, writer);
     }
     let mut var_probe = BitMeasure::from_bit_offset(writer.bits_written() + 1);
     var_probe.measure_zigzag_i64(delta, u64::MAX)?;
@@ -1209,12 +1435,14 @@ fn write_field_residual(
         writer.write_zigzag_i64(delta, u64::MAX)
     } else {
         writer.write_bool(true)?;
-        write_field_full(field, current, off, writer)
+        write_field_full(field, width, current, off, writer)
     }
 }
 
+#[inline(always)]
 fn read_field_residual(
     field: &FieldDesc,
+    width: u8,
     base: &[u32],
     reader: &mut BitReader<'_>,
     out_words: &mut [u32],
@@ -1222,7 +1450,7 @@ fn read_field_residual(
 ) -> Result<(), DecodeError> {
     let is_absolute = reader.read_bool()?;
     if is_absolute {
-        return read_field_full(field, reader, out_words, off);
+        return read_field_full(field, width, reader, out_words, off);
     }
     let delta = if field.residual_bits != 0 {
         let raw = reader.read_bits(field.residual_bits)?;
@@ -1275,8 +1503,10 @@ fn read_field_residual(
             let b1 = *base.get(off + 1).ok_or(DecodeError::WordCountMismatch)?;
             let bq = (u64::from(b0) | (u64::from(b1) << 32)) as i64;
             let next = bq.checked_add(delta).ok_or(DecodeError::ValueOutOfRange)?;
-            // Enforce configured global cell bounds after applying unwrapped residual.
-            let _ = split_cell(next, cfg).map_err(|_| DecodeError::ValueOutOfRange)?;
+            // Enforce configured global cell bounds after applying unwrapped residual (zero idiv).
+            if !dyadic_in_bounds_validated(next, cfg) {
+                return Err(DecodeError::ValueOutOfRange);
+            }
             let raw = next as u64;
             let lo = out_words
                 .get_mut(off)

@@ -46,7 +46,7 @@ fn poll_until<D: TransportDriver>(
                 return Some(ev);
             }
         }
-        std::thread::sleep(Duration::from_millis(5));
+        std::thread::yield_now();
     }
     None
 }
@@ -200,7 +200,7 @@ fn ws_reliable_fallback_auth_redundancy_clamp_and_selective_snapshot_drop() {
                 }
             }
         }
-        std::thread::sleep(Duration::from_millis(5));
+        std::thread::yield_now();
     }
     assert_eq!(rx_inputs, (0..8u8).collect::<Vec<_>>());
     assert_eq!(rx_ordered, (0..4u8).collect::<Vec<_>>());
@@ -302,7 +302,7 @@ fn transport_mux_unifies_native_webtransport_quic_and_websocket_fallback_servers
                 mux_sessions.push((session, capabilities.unreliable));
             }
         }
-        std::thread::sleep(Duration::from_millis(5));
+        std::thread::yield_now();
     }
     assert_eq!(mux_sessions.len(), 2);
     assert_ne!(mux_sessions[0].0, mux_sessions[1].0);
@@ -368,7 +368,7 @@ fn transport_mux_unifies_native_webtransport_quic_and_websocket_fallback_servers
                 mux.try_send(m.session, echo).unwrap();
             }
         }
-        std::thread::sleep(Duration::from_millis(5));
+        std::thread::yield_now();
     }
     assert_eq!(mux_rx, 4);
 
@@ -494,7 +494,7 @@ fn ws_symmetric_limit_negotiation_and_mux_client_auth_rejection() {
                 rejected = true;
             }
         }
-        std::thread::sleep(Duration::from_millis(5));
+        std::thread::yield_now();
     }
     assert!(
         rejected,

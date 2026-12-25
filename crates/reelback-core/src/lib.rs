@@ -48,7 +48,7 @@ pub use replication::{
     LagCompRay, LagCompVetoDecision, LagCompVetoPolicy, MAX_RECORDS_PER_STATE_BATCH, PeerBaseline,
     PeerReplicationState, PresentationSmoother, QuarantineEntry, QuarantineTable,
     ReconcileThresholds, ReconcileZone, ReplicationBridge, ReplicationError, ScopeEpochTracker,
-    SentRecordMeta, ShadowTable, classify_reconcile_zone, decay_analog_input_mode_b,
+    SentRecordMeta, ShadowSlot, ShadowTable, classify_reconcile_zone, decay_analog_input_mode_b,
 };
 pub use rollback::{
     AbortDisposition, AdvanceOutcome, CheckpointAnchor, CheckpointDelayPolicy, ChecksumBasis,

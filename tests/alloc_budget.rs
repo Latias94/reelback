@@ -15,7 +15,8 @@ use baryx_3d::{
 };
 use reelback::core::{
     BeforeFrame, CompletedTick, EntityKey, FastAckMessage, NetworkEntityId, NonDestructiveOutcome,
-    NonDestructiveReconcile, ReconcileKinematics, RollbackBackend, ShadowTable,
+    NonDestructiveReconcile, PeerId, PeerReplicationState, ReconcileKinematics, RollbackBackend,
+    ShadowTable,
 };
 use reelback::wire::{
     BitMeasure, BitReader, BitWriter, BudgetTracker, ComponentSchema, DecodeBudget,
@@ -380,11 +381,103 @@ fn check_baryx3d_warm_cow_and_sleeping_reconcile_zero_alloc() {
     );
 }
 
+fn check_iris_fanout_warm_zero_alloc() {
+    let schema = ComponentSchema::new("HotTransform", 1, &HOT_SCHEMA_FIELDS).unwrap();
+    let comp_id = schema.id();
+    let mut table = SchemaTable::new();
+    table.register(schema).unwrap();
+
+    let mut shadow = ShadowTable::new();
+    let entities: Vec<EntityKey> = (1..=64u64)
+        .map(|id| EntityKey::new(NetworkEntityId::new(id).unwrap(), 0))
+        .collect();
+    for (idx, &e) in entities.iter().enumerate() {
+        let w = pack_hot_words([idx as i64 * 1024, 512, -(idx as i64) * 512], 100, 12);
+        shadow
+            .upsert(&table, e, comp_id, CompletedTick(0), &w, false)
+            .unwrap();
+    }
+
+    let mut peer = PeerReplicationState::new(PeerId(1));
+    peer.reserve_batch_ring_capacity(64);
+    let mut scratch_buf = [0u8; 128];
+    let mut batch_metas = Vec::with_capacity(64);
+
+    // Initial Full sync + StateAck to warm all 64 peer baselines.
+    for &e in &entities {
+        let mut w = BitWriter::new(&mut scratch_buf);
+        let (_, meta) = peer
+            .encode_component_for_peer(&shadow, &table, e, comp_id, ViewMask::PUBLIC, &mut w)
+            .unwrap();
+        let _ = w.finish().unwrap();
+        batch_metas.push(meta);
+    }
+    let bid = peer.record_sent_batch_slice(&batch_metas).unwrap();
+    assert_eq!(peer.on_state_ack(bid, u64::MAX), 64);
+
+    // Steady-state Iris fanout loop (upsert + encode_if_needed_for_peer + record_sent_batch_slice + on_state_ack)
+    // MUST perform strictly 0 heap allocations!
+    let (_, allocs, bytes) = measure_allocs(|| {
+        for tick in 1..=32u64 {
+            for idx in 0..8usize {
+                let target = (idx * 7 + tick as usize) % entities.len();
+                let w = pack_hot_words(
+                    [
+                        target as i64 * 1024 + tick as i64 * 8,
+                        512,
+                        -(target as i64) * 512 + tick as i64 * 4,
+                    ],
+                    100 - (tick as u32 % 5),
+                    12,
+                );
+                shadow
+                    .upsert(
+                        &table,
+                        entities[target],
+                        comp_id,
+                        CompletedTick(tick),
+                        &w,
+                        false,
+                    )
+                    .unwrap();
+            }
+            batch_metas.clear();
+            for &e in &entities {
+                let mut w = BitWriter::new(&mut scratch_buf);
+                if let Some((_, meta)) = peer
+                    .encode_if_needed_for_peer(
+                        &shadow,
+                        &table,
+                        e,
+                        comp_id,
+                        ViewMask::PUBLIC,
+                        &mut w,
+                    )
+                    .unwrap()
+                {
+                    let _ = w.finish().unwrap();
+                    batch_metas.push(meta);
+                }
+            }
+            assert_eq!(batch_metas.len(), 8);
+            let mask = (1u64 << batch_metas.len()) - 1;
+            let bid = peer.record_sent_batch_slice(&batch_metas).unwrap();
+            assert_eq!(peer.on_state_ack(bid, mask), 8);
+        }
+    });
+
+    assert_eq!(
+        allocs, 0,
+        "warm Iris fanout pipeline must perform 0 heap allocations (saw {allocs} allocs, {bytes} bytes)"
+    );
+}
+
 /// Single test entry so `#[global_allocator]` counting has zero concurrent `libtest` thread noise
 /// under both `cargo nextest` and single-process `cargo test --test alloc_budget`.
 #[test]
 fn all_hot_paths_are_zero_allocation() {
     check_wire_bitcodec_schema_and_fast_ack_zero_alloc();
     check_shadow_table_warm_upsert_zero_alloc();
+    check_iris_fanout_warm_zero_alloc();
     check_baryx3d_warm_cow_and_sleeping_reconcile_zero_alloc();
 }

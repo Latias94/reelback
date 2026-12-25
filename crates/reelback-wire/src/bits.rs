@@ -28,8 +28,8 @@ pub const fn bits_required_u64(range: u64) -> u8 {
     }
 }
 
-#[inline]
-const fn mask_u64(bits: u8) -> u64 {
+#[inline(always)]
+pub(crate) const fn mask_u64(bits: u8) -> u64 {
     if bits >= 64 {
         u64::MAX
     } else {
@@ -65,6 +65,7 @@ pub struct BitWriter<'a> {
 
 impl<'a> BitWriter<'a> {
     /// Creates a writer over `buf`.
+    #[inline]
     #[must_use]
     pub fn new(buf: &'a mut [u8]) -> Self {
         let bit_capacity = buf.len().saturating_mul(8);
@@ -79,20 +80,21 @@ impl<'a> BitWriter<'a> {
     }
 
     /// Total bits written so far (including bits still in the scratch register).
-    #[inline]
+    #[inline(always)]
     #[must_use]
     pub const fn bits_written(&self) -> usize {
         self.bits_written
     }
 
     /// Remaining writable bit capacity in the destination buffer.
-    #[inline]
+    #[inline(always)]
     #[must_use]
     pub const fn remaining_bits(&self) -> usize {
         self.bit_capacity.saturating_sub(self.bits_written)
     }
 
     /// Writes the low `bits` (`1..=32`) of `value` in LSB-first order.
+    #[inline(always)]
     pub fn write_bits(&mut self, value: u32, bits: u8) -> Result<(), EncodeError> {
         if bits == 0 || bits > 32 {
             return Err(EncodeError::InvalidBitWidth);
@@ -105,10 +107,7 @@ impl<'a> BitWriter<'a> {
         let shift = self.scratch_bits;
         self.scratch |= masked << shift;
         let total = shift.wrapping_add(bits);
-        self.bits_written = self
-            .bits_written
-            .checked_add(bits_usize)
-            .ok_or(EncodeError::BufferFull)?;
+        self.bits_written += bits_usize;
 
         if total >= 64 {
             self.flush_full_qword()?;
@@ -126,22 +125,37 @@ impl<'a> BitWriter<'a> {
     }
 
     /// Writes the low `bits` (`1..=64`) of `value` in LSB-first order atomically.
+    #[inline(always)]
     pub fn write_bits_u64(&mut self, value: u64, bits: u8) -> Result<(), EncodeError> {
         if bits == 0 || bits > 64 {
             return Err(EncodeError::InvalidBitWidth);
         }
-        if usize::from(bits) > self.remaining_bits() {
+        let bits_usize = usize::from(bits);
+        if bits_usize > self.remaining_bits() {
             return Err(EncodeError::BufferFull);
         }
-        if bits <= 32 {
-            return self.write_bits(value as u32, bits);
+        let masked = value & mask_u64(bits);
+        let shift = self.scratch_bits;
+        self.scratch |= masked << shift;
+        let total = shift.wrapping_add(bits);
+        self.bits_written += bits_usize;
+
+        if total >= 64 {
+            self.flush_full_qword()?;
+            self.scratch = if shift == 0 {
+                0
+            } else {
+                masked >> (64 - shift)
+            };
+            self.scratch_bits = total - 64;
+        } else {
+            self.scratch_bits = total;
         }
-        self.write_bits(value as u32, 32)?;
-        self.write_bits((value >> 32) as u32, bits - 32)
+        Ok(())
     }
 
     /// Writes a single boolean bit.
-    #[inline]
+    #[inline(always)]
     pub fn write_bool(&mut self, value: bool) -> Result<(), EncodeError> {
         self.write_bits(u32::from(value), 1)
     }
@@ -264,11 +278,13 @@ impl<'a> BitWriter<'a> {
     }
 
     /// Flushes all buffered bits (zero-padding the final partial byte) and returns exact byte length.
+    #[inline]
     pub fn finish(mut self) -> Result<usize, EncodeError> {
         self.flush_remaining_bytes()?;
         Ok(self.bits_written.div_ceil(8))
     }
 
+    #[inline]
     fn flush_full_qword(&mut self) -> Result<(), EncodeError> {
         let bytes = self.scratch.to_le_bytes();
         let end = self
@@ -336,29 +352,65 @@ impl<'a> BitWriter<'a> {
     }
 }
 
-/// Checked sliding-window bitstream reader over any `&[u8]` (zero hidden padding requirement).
+/// Loads an unaligned little-endian `u64` at `byte_off` (caller ensures `byte_off + 8 <= bytes.len()`).
+#[inline(always)]
+fn load_u64_le_at(bytes: &[u8], byte_off: usize) -> u64 {
+    if let Some(slice) = bytes.get(byte_off..byte_off + 8) {
+        let mut arr = [0u8; 8];
+        arr.copy_from_slice(slice);
+        u64::from_le_bytes(arr)
+    } else {
+        0
+    }
+}
+
+/// Preloads a short (`< 8`-byte) slice into a single little-endian `u64` register once at construction.
+#[inline]
+fn preload_short_bytes(bytes: &[u8]) -> u64 {
+    let mut arr = [0u8; 8];
+    let len = bytes.len();
+    if let Some(dst) = arr.get_mut(..len) {
+        dst.copy_from_slice(bytes);
+    }
+    u64::from_le_bytes(arr)
+}
+
+/// Checked branchless sliding-window bitstream reader over any `&[u8]` (zero hidden padding).
 ///
-/// Latches the first encountered error so subsequent reads cannot silently recover mid-stream.
+/// - For buffers `>= 8` bytes: clamps the 8-byte window start to `len - 8`, eliminating both
+///   per-read scratch-refill branches and end-of-packet byte-copy loops right up to the final bit.
+/// - For short buffers `< 8` bytes (e.g., 6-byte residual records): preloads the entire slice
+///   once into `small_word` so every subsequent `read_bits` performs zero memory loads.
+/// - Latches the first encountered error so subsequent reads cannot silently recover mid-stream.
 pub struct BitReader<'a> {
     bytes: &'a [u8],
     bit_pos: usize,
     bit_limit: usize,
+    small_word: u64,
     latched_error: Option<DecodeError>,
 }
 
 impl<'a> BitReader<'a> {
     /// Creates a reader spanning all bytes of `bytes`.
+    #[inline]
     #[must_use]
-    pub const fn new(bytes: &'a [u8]) -> Self {
+    pub fn new(bytes: &'a [u8]) -> Self {
+        let small_word = if bytes.len() < 8 {
+            preload_short_bytes(bytes)
+        } else {
+            0
+        };
         Self {
             bytes,
             bit_pos: 0,
             bit_limit: bytes.len().saturating_mul(8),
+            small_word,
             latched_error: None,
         }
     }
 
     /// Creates a sub-reader constrained to `bit_len` bits starting at byte 0.
+    #[inline]
     pub fn with_bit_limit(bytes: &'a [u8], bit_len: usize) -> Result<Self, DecodeError> {
         let total = bytes
             .len()
@@ -367,23 +419,29 @@ impl<'a> BitReader<'a> {
         if bit_len > total {
             return Err(DecodeError::UnexpectedEof);
         }
+        let small_word = if bytes.len() < 8 {
+            preload_short_bytes(bytes)
+        } else {
+            0
+        };
         Ok(Self {
             bytes,
             bit_pos: 0,
             bit_limit: bit_len,
+            small_word,
             latched_error: None,
         })
     }
 
     /// Number of bits consumed so far.
-    #[inline]
+    #[inline(always)]
     #[must_use]
     pub const fn bits_read(&self) -> usize {
         self.bit_pos
     }
 
     /// Number of unread bits remaining before `bit_limit`.
-    #[inline]
+    #[inline(always)]
     #[must_use]
     pub const fn remaining_bits(&self) -> usize {
         self.bit_limit.saturating_sub(self.bit_pos)
@@ -398,49 +456,71 @@ impl<'a> BitReader<'a> {
         err
     }
 
-    /// Reads `bits` (`1..=32`) in LSB-first order.
-    pub fn read_bits(&mut self, bits: u8) -> Result<u32, DecodeError> {
+    #[cold]
+    fn fail_read(&mut self, bits: u8, max_bits: u8) -> DecodeError {
         if let Some(err) = self.latched_error {
-            return Err(err);
+            return err;
         }
-        if bits == 0 || bits > 32 {
-            return Err(self.fail(DecodeError::InvalidBitWidth));
+        if bits == 0 || bits > max_bits {
+            return self.fail(DecodeError::InvalidBitWidth);
         }
+        self.fail(DecodeError::UnexpectedEof)
+    }
+
+    /// Reads `bits` (`1..=32`) in LSB-first order.
+    #[inline(always)]
+    pub fn read_bits(&mut self, bits: u8) -> Result<u32, DecodeError> {
         let bits_usize = usize::from(bits);
-        if bits_usize > self.remaining_bits() {
-            return Err(self.fail(DecodeError::UnexpectedEof));
+        if bits == 0 || bits > 32 || bits_usize > self.remaining_bits() {
+            return Err(self.fail_read(bits, 32));
         }
-        let byte_offset = self.bit_pos >> 3;
-        let bit_offset = (self.bit_pos & 7) as u32;
-        let window = self.load_window(byte_offset);
-        let value = ((window >> bit_offset) & mask_u64(bits)) as u32;
+        let raw = if self.bytes.len() < 8 {
+            self.small_word >> self.bit_pos
+        } else {
+            let max_off = self.bytes.len() - 8;
+            let byte_off = (self.bit_pos >> 3).min(max_off);
+            let shift = self.bit_pos - (byte_off << 3);
+            load_u64_le_at(self.bytes, byte_off) >> shift
+        };
         self.bit_pos += bits_usize;
-        Ok(value)
+        Ok((raw & mask_u64(bits)) as u32)
     }
 
     /// Reads `bits` (`1..=64`) in LSB-first order.
+    #[inline(always)]
     pub fn read_bits_u64(&mut self, bits: u8) -> Result<u64, DecodeError> {
-        if let Some(err) = self.latched_error {
-            return Err(err);
+        let bits_usize = usize::from(bits);
+        if bits == 0 || bits > 64 || bits_usize > self.remaining_bits() {
+            return Err(self.fail_read(bits, 64));
         }
-        if bits == 0 || bits > 64 {
-            return Err(self.fail(DecodeError::InvalidBitWidth));
-        }
-        if bits <= 32 {
-            return self.read_bits(bits).map(u64::from);
-        }
-        let lo = u64::from(self.read_bits(32)?);
-        let hi = u64::from(self.read_bits(bits - 32)?);
-        Ok(lo | (hi << 32))
+        let raw = if self.bytes.len() < 8 {
+            self.small_word >> self.bit_pos
+        } else {
+            let max_off = self.bytes.len() - 8;
+            let byte_off = (self.bit_pos >> 3).min(max_off);
+            let shift = self.bit_pos - (byte_off << 3);
+            let lo = load_u64_le_at(self.bytes, byte_off) >> shift;
+            if shift + bits_usize <= 64 {
+                lo
+            } else {
+                // `shift + bits > 64` with `bit_pos + bits <= bytes.len() * 8` guarantees
+                // `byte_off + 8 < bytes.len()`, and `shift <= 7` so 1 extra byte suffices.
+                let hi_byte = self.bytes.get(byte_off + 8).copied().unwrap_or(0);
+                lo | (u64::from(hi_byte) << (64 - shift))
+            }
+        };
+        self.bit_pos += bits_usize;
+        Ok(raw & mask_u64(bits))
     }
 
     /// Reads a single boolean bit.
-    #[inline]
+    #[inline(always)]
     pub fn read_bool(&mut self) -> Result<bool, DecodeError> {
         Ok(self.read_bits(1)? != 0)
     }
 
     /// Advances to the next byte boundary, rejecting non-zero padding bits.
+    #[inline]
     pub fn align_zero(&mut self) -> Result<(), DecodeError> {
         if let Some(err) = self.latched_error {
             return Err(err);
@@ -475,6 +555,7 @@ impl<'a> BitReader<'a> {
     }
 
     /// Decodes a bounded `u32` in `[min, max]`, rejecting out-of-range bit patterns.
+    #[inline]
     pub fn read_bounded_u32(&mut self, min: u32, max: u32) -> Result<u32, DecodeError> {
         if let Some(err) = self.latched_error {
             return Err(err);
@@ -495,6 +576,7 @@ impl<'a> BitReader<'a> {
     }
 
     /// Decodes a bounded signed `i32` in `[min, max]`, rejecting out-of-range bit patterns.
+    #[inline]
     pub fn read_bounded_i32(&mut self, min: i32, max: i32) -> Result<i32, DecodeError> {
         if let Some(err) = self.latched_error {
             return Err(err);
@@ -574,6 +656,7 @@ impl<'a> BitReader<'a> {
     }
 
     /// Verifies that no latched error occurred, fewer than 8 bits remain, and trailing padding is zero.
+    #[inline]
     pub fn finish(mut self) -> Result<(), DecodeError> {
         if let Some(err) = self.latched_error {
             return Err(err);
@@ -589,23 +672,6 @@ impl<'a> BitReader<'a> {
             }
         }
         Ok(())
-    }
-
-    fn load_window(&self, byte_offset: usize) -> u64 {
-        if let Some(slice) = self.bytes.get(byte_offset..byte_offset.saturating_add(8)) {
-            let mut arr = [0u8; 8];
-            arr.copy_from_slice(slice);
-            u64::from_le_bytes(arr)
-        } else {
-            let mut arr = [0u8; 8];
-            if let Some(tail) = self.bytes.get(byte_offset..) {
-                let len = tail.len().min(8);
-                if let (Some(dst), Some(src)) = (arr.get_mut(..len), tail.get(..len)) {
-                    dst.copy_from_slice(src);
-                }
-            }
-            u64::from_le_bytes(arr)
-        }
     }
 }
 

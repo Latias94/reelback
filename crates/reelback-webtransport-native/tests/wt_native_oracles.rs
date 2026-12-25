@@ -52,7 +52,7 @@ fn poll_until<D: TransportDriver>(
                 return Some(ev);
             }
         }
-        std::thread::sleep(Duration::from_millis(5));
+        std::thread::yield_now();
     }
     None
 }
@@ -211,7 +211,7 @@ fn native_quic_three_lane_loopback_auth_backpressure_and_fixed_bulk_pool() {
                 received_ord.push(u32::from_le_bytes(m.payload.try_into().unwrap()));
             }
         }
-        std::thread::sleep(Duration::from_millis(2));
+        std::thread::yield_now();
     }
     let expected_ord: Vec<u32> = (0..24u32).collect();
     assert_eq!(received_ord, expected_ord);
@@ -242,7 +242,7 @@ fn native_quic_three_lane_loopback_auth_backpressure_and_fixed_bulk_pool() {
                 received_bulk.push(m.payload);
             }
         }
-        std::thread::sleep(Duration::from_millis(5));
+        std::thread::yield_now();
     }
     assert_eq!(received_bulk.len(), 3);
     assert!(received_bulk.contains(&small_bulk));
@@ -376,6 +376,7 @@ fn native_quic_end_to_end_baryx_3d_hot_join_over_real_webtransport() {
         snapshot_capacity: 8,
         input_capacity: 16,
         settled_log_capacity: 64,
+        digest_interval: 1,
         match_seed: 0x0002_CAFE,
         desync_policy: DesyncPolicy::Halt,
     };
@@ -661,8 +662,15 @@ fn native_quic_symmetric_max_reliable_negotiation_and_disconnect_no_resurrection
     )
     .unwrap();
     let cancel_sid = cancelled.session_id();
-    // Wait briefly so background handshake can even race SessionReady into inbound_rx!
-    std::thread::sleep(Duration::from_millis(80));
+    // Deterministically wait until the server accepts the QUIC handshake so `SessionReady` races
+    // into the client's inbound queue BEFORE `disconnect()` is invoked!
+    assert!(
+        poll_until(&mut server, Duration::from_secs(5), |ev| {
+            matches!(ev, TransportEvent::Connected { .. })
+        })
+        .is_some(),
+        "server must accept handshake before pre-poll client cancel"
+    );
     cancelled.disconnect(cancel_sid, DisconnectReason::LocalClose(9));
 
     let mut evs = Vec::new();
@@ -675,12 +683,17 @@ fn native_quic_symmetric_max_reliable_negotiation_and_disconnect_no_resurrection
             reason: DisconnectReason::LocalClose(9),
         } if session == cancel_sid
     ));
-    // Polling again must never emit Connected or duplicate Disconnected.
-    std::thread::sleep(Duration::from_millis(50));
-    evs.clear();
-    let _ = cancelled.poll(Timestamp::ZERO, &mut evs, PollBudget::default());
-    assert!(
-        evs.is_empty(),
-        "cancelled client must not resurrect: {evs:?}"
-    );
+    // Polling again across yields (and after server observes teardown) must never resurrect.
+    let _ = poll_until(&mut server, Duration::from_secs(3), |ev| {
+        matches!(ev, TransportEvent::Disconnected { .. })
+    });
+    for _ in 0..32 {
+        std::thread::yield_now();
+        evs.clear();
+        let _ = cancelled.poll(Timestamp::ZERO, &mut evs, PollBudget::default());
+        assert!(
+            evs.is_empty(),
+            "cancelled client must not resurrect: {evs:?}"
+        );
+    }
 }

@@ -106,6 +106,7 @@ fn run_iris_case(
 
     for c in 0..client_count {
         let mut st = PeerReplicationState::new(PeerId((c + 1) as u32));
+        st.reserve_batch_ring_capacity(64);
         let start = (c * 97) % total_entities;
         let mut vis = Vec::with_capacity(aoi_visible_per_client);
         for k in 0..aoi_visible_per_client {
@@ -113,8 +114,9 @@ fn run_iris_case(
         }
 
         // Initial Full sync + StateAck so steady-state fanout uses Residual delta encoding!
+        let mut metas = Vec::with_capacity(64);
         for chunk in vis.chunks(64) {
-            let mut metas = Vec::with_capacity(chunk.len());
+            metas.clear();
             for &ent in chunk {
                 let mut w = BitWriter::new(&mut scratch_buf);
                 let (_, meta) = st
@@ -138,7 +140,7 @@ fn run_iris_case(
             } else {
                 (1u64 << metas.len()) - 1
             };
-            let bid = st.record_sent_batch(metas).unwrap();
+            let bid = st.record_sent_batch_slice(&metas).unwrap();
             let _ = st.on_state_ack(bid, mask);
         }
         peers.push((st, vis));
@@ -146,6 +148,7 @@ fn run_iris_case(
 
     let dirty_count = (total_entities * dirty_pct / 100).max(1);
     let mut tick = 1u64;
+    let mut batch_metas = Vec::with_capacity(64);
 
     // Run 1 pre-measurement tick to capture representative wire footprint & compression ratio.
     let (last_bytes_per_client, last_records_per_client) = {
@@ -175,14 +178,11 @@ fn run_iris_case(
         let mut total_bytes = 0usize;
         let mut total_recs = 0usize;
         for (st, vis) in &mut peers {
-            let mut batch_metas = Vec::with_capacity(64);
+            batch_metas.clear();
             for &ent in vis.iter() {
-                if !st.needs_send(&shadow, ent, comp_id, ViewMask::PUBLIC) {
-                    continue;
-                }
                 let mut w = BitWriter::new(&mut scratch_buf);
-                let (_, meta) = st
-                    .encode_component_for_peer(
+                let Some((_, meta)) = st
+                    .encode_if_needed_for_peer(
                         &shadow,
                         &schemas,
                         ent,
@@ -190,20 +190,22 @@ fn run_iris_case(
                         ViewMask::PUBLIC,
                         &mut w,
                     )
-                    .unwrap();
+                    .unwrap()
+                else {
+                    continue;
+                };
                 total_bytes += w.finish().unwrap();
                 total_recs += 1;
                 batch_metas.push(meta);
                 if batch_metas.len() == 64 {
-                    let bid = st
-                        .record_sent_batch(std::mem::take(&mut batch_metas))
-                        .unwrap();
+                    let bid = st.record_sent_batch_slice(&batch_metas).unwrap();
                     let _ = st.on_state_ack(bid, u64::MAX);
+                    batch_metas.clear();
                 }
             }
             if !batch_metas.is_empty() {
                 let m = (1u64 << batch_metas.len()) - 1;
-                let bid = st.record_sent_batch(batch_metas).unwrap();
+                let bid = st.record_sent_batch_slice(&batch_metas).unwrap();
                 let _ = st.on_state_ack(bid, m);
             }
         }
@@ -265,17 +267,14 @@ fn run_iris_case(
                     )
                     .unwrap();
             }
-            // 2. Per-peer immutable `&ShadowTable` residual fanout + StateAck advance.
+            // 2. Per-peer immutable `&ShadowTable` zero-alloc residual fanout + StateAck advance.
             let mut total_wire_bytes = 0usize;
             for (st, vis) in &mut peers {
-                let mut batch_metas = Vec::with_capacity(64);
+                batch_metas.clear();
                 for &ent in vis.iter() {
-                    if !st.needs_send(&shadow, ent, comp_id, ViewMask::PUBLIC) {
-                        continue;
-                    }
                     let mut w = BitWriter::new(&mut scratch_buf);
-                    let (_, meta) = st
-                        .encode_component_for_peer(
+                    let Some((_, meta)) = st
+                        .encode_if_needed_for_peer(
                             &shadow,
                             &schemas,
                             ent,
@@ -283,19 +282,21 @@ fn run_iris_case(
                             ViewMask::PUBLIC,
                             &mut w,
                         )
-                        .unwrap();
+                        .unwrap()
+                    else {
+                        continue;
+                    };
                     total_wire_bytes += w.finish().unwrap();
                     batch_metas.push(meta);
                     if batch_metas.len() == 64 {
-                        let bid = st
-                            .record_sent_batch(std::mem::take(&mut batch_metas))
-                            .unwrap();
+                        let bid = st.record_sent_batch_slice(&batch_metas).unwrap();
                         let _ = st.on_state_ack(bid, u64::MAX);
+                        batch_metas.clear();
                     }
                 }
                 if !batch_metas.is_empty() {
                     let m = (1u64 << batch_metas.len()) - 1;
-                    let bid = st.record_sent_batch(batch_metas).unwrap();
+                    let bid = st.record_sent_batch_slice(&batch_metas).unwrap();
                     let _ = st.on_state_ack(bid, m);
                 }
             }
