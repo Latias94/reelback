@@ -1008,9 +1008,9 @@ fn e2e_m4_listen_server_host_and_impaired_remote_client_converge_under_single_mu
     for _ in 0..20 {
         now_us += 16_667;
         let now = Timestamp::from_micros(now_us);
-        server.poll(now, PollBudget::default(), &mut s_evs);
-        host_client.poll(now, PollBudget::default(), &mut h_evs);
-        remote_client.poll(now, PollBudget::default(), &mut r_evs);
+        let _ = server.poll(now, PollBudget::default(), &mut s_evs);
+        let _ = host_client.poll(now, PollBudget::default(), &mut h_evs);
+        let _ = remote_client.poll(now, PollBudget::default(), &mut r_evs);
         if host_client.session_id().is_some() && remote_client.session_id().is_some() {
             break;
         }
@@ -1046,7 +1046,7 @@ fn e2e_m4_listen_server_host_and_impaired_remote_client_converge_under_single_mu
         }
 
         s_evs.clear();
-        server.poll(now, PollBudget::default(), &mut s_evs);
+        let _ = server.poll(now, PollBudget::default(), &mut s_evs);
 
         let _ = server
             .broadcast_tick(
@@ -1081,7 +1081,7 @@ fn e2e_m4_listen_server_host_and_impaired_remote_client_converge_under_single_mu
         }
 
         h_evs.clear();
-        host_client.poll(now, PollBudget::default(), &mut h_evs);
+        let _ = host_client.poll(now, PollBudget::default(), &mut h_evs);
         for ev in &h_evs {
             if let ClientRoomEvent::ComponentUpdated {
                 encoding: StateEncoding::Residual,
@@ -1093,7 +1093,7 @@ fn e2e_m4_listen_server_host_and_impaired_remote_client_converge_under_single_mu
         }
 
         r_evs.clear();
-        remote_client.poll(now, PollBudget::default(), &mut r_evs);
+        let _ = remote_client.poll(now, PollBudget::default(), &mut r_evs);
         for ev in &r_evs {
             if let ClientRoomEvent::ComponentUpdated {
                 entity,
@@ -1176,7 +1176,7 @@ fn e2e_m4_listen_server_host_and_impaired_remote_client_converge_under_single_mu
     for tick in 151..=180u64 {
         now_us += 16_667;
         let now = Timestamp::from_micros(now_us);
-        server.poll(now, PollBudget::default(), &mut s_evs);
+        let _ = server.poll(now, PollBudget::default(), &mut s_evs);
         let _ = server
             .broadcast_tick(
                 CompletedTick(tick),
@@ -1189,8 +1189,8 @@ fn e2e_m4_listen_server_host_and_impaired_remote_client_converge_under_single_mu
                 &mut profiler,
             )
             .unwrap();
-        host_client.poll(now, PollBudget::default(), &mut h_evs);
-        remote_client.poll(now, PollBudget::default(), &mut r_evs);
+        let _ = host_client.poll(now, PollBudget::default(), &mut h_evs);
+        let _ = remote_client.poll(now, PollBudget::default(), &mut r_evs);
     }
     assert_eq!(host_client.spawned_entity_count(), 6);
     assert_eq!(remote_client.spawned_entity_count(), 6);
@@ -1261,19 +1261,19 @@ fn e2e_m5_mid_match_hot_join_baryx_bulk_and_reconnect_isolation() {
     let mut prof = NetDbgBitProfiler::new();
     let mut now_us = 16_667u64;
 
-    server.poll(
+    let _ = server.poll(
         Timestamp::from_micros(now_us),
         PollBudget::default(),
         &mut s_evs,
     );
-    p1_client.poll(
+    let _ = p1_client.poll(
         Timestamp::from_micros(now_us),
         PollBudget::default(),
         &mut c1_evs,
     );
     p1_client.signal_in_game().unwrap();
     now_us += 16_667;
-    server.poll(
+    let _ = server.poll(
         Timestamp::from_micros(now_us),
         PollBudget::default(),
         &mut s_evs,
@@ -1288,7 +1288,7 @@ fn e2e_m5_mid_match_hot_join_baryx_bulk_and_reconnect_isolation() {
         sync_phys_to_shadow(&srv_phys, &mut server, CompletedTick(t));
         now_us += 16_667;
         let now = Timestamp::from_micros(now_us);
-        server.poll(now, PollBudget::default(), &mut s_evs);
+        let _ = server.poll(now, PollBudget::default(), &mut s_evs);
         let _ = server
             .broadcast_tick(
                 CompletedTick(t),
@@ -1308,7 +1308,7 @@ fn e2e_m5_mid_match_hot_join_baryx_bulk_and_reconnect_isolation() {
                 &mut prof,
             )
             .unwrap();
-        p1_client.poll(now, PollBudget::default(), &mut c1_evs);
+        let _ = p1_client.poll(now, PollBudget::default(), &mut c1_evs);
     }
     assert_eq!(
         srv_phys.state_digest().unwrap(),
@@ -1326,8 +1326,8 @@ fn e2e_m5_mid_match_hot_join_baryx_bulk_and_reconnect_isolation() {
     for _ in 0..3 {
         now_us += 16_667;
         let now = Timestamp::from_micros(now_us);
-        server.poll(now, PollBudget::default(), &mut s_evs);
-        p2_client_old.poll(now, PollBudget::default(), &mut c2_evs);
+        let _ = server.poll(now, PollBudget::default(), &mut s_evs);
+        let _ = p2_client_old.poll(now, PollBudget::default(), &mut c2_evs);
         if p2_client_old.session_id().is_some() && p2_client_old.stage() == PeerStage::Loading {
             let _ = p2_client_old.signal_in_game();
         }
@@ -1349,9 +1349,9 @@ fn e2e_m5_mid_match_hot_join_baryx_bulk_and_reconnect_isolation() {
     let mut p2_applied_bulk = false;
     now_us += 16_667;
     let now = Timestamp::from_micros(now_us);
-    server.poll(now, PollBudget::default(), &mut s_evs);
+    let _ = server.poll(now, PollBudget::default(), &mut s_evs);
     c2_evs.clear();
-    p2_client_old.poll(now, PollBudget::default(), &mut c2_evs);
+    let _ = p2_client_old.poll(now, PollBudget::default(), &mut c2_evs);
     for ev in &c2_evs {
         if let ClientRoomEvent::AppMessageReceived {
             lane: Lane::ReliableBulk,
@@ -1382,7 +1382,7 @@ fn e2e_m5_mid_match_hot_join_baryx_bulk_and_reconnect_isolation() {
         sync_phys_to_shadow(&srv_phys, &mut server, CompletedTick(t));
         now_us += 16_667;
         let now = Timestamp::from_micros(now_us);
-        server.poll(now, PollBudget::default(), &mut s_evs);
+        let _ = server.poll(now, PollBudget::default(), &mut s_evs);
         let _ = server
             .broadcast_tick(
                 CompletedTick(t),
@@ -1402,9 +1402,9 @@ fn e2e_m5_mid_match_hot_join_baryx_bulk_and_reconnect_isolation() {
                 &mut prof,
             )
             .unwrap();
-        p1_client.poll(now, PollBudget::default(), &mut c1_evs);
+        let _ = p1_client.poll(now, PollBudget::default(), &mut c1_evs);
         c2_evs.clear();
-        p2_client_old.poll(now, PollBudget::default(), &mut c2_evs);
+        let _ = p2_client_old.poll(now, PollBudget::default(), &mut c2_evs);
         for ev in &c2_evs {
             if let ClientRoomEvent::ComponentUpdated {
                 encoding: StateEncoding::Residual,
@@ -1437,9 +1437,9 @@ fn e2e_m5_mid_match_hot_join_baryx_bulk_and_reconnect_isolation() {
     for _ in 0..3 {
         now_us += 16_667;
         let now = Timestamp::from_micros(now_us);
-        server.poll(now, PollBudget::default(), &mut s_evs);
+        let _ = server.poll(now, PollBudget::default(), &mut s_evs);
         hijack_evs.clear();
-        hijack_client.poll(now, PollBudget::default(), &mut hijack_evs);
+        let _ = hijack_client.poll(now, PollBudget::default(), &mut hijack_evs);
         if hijack_evs.iter().any(|ev| {
             matches!(
                 ev,
@@ -1465,7 +1465,7 @@ fn e2e_m5_mid_match_hot_join_baryx_bulk_and_reconnect_isolation() {
     server.disconnect_peer(p2_old_sid, reelback::core::DisconnectReason::TimedOut);
     now_us += 16_667;
     s_evs.clear();
-    server.poll(
+    let _ = server.poll(
         Timestamp::from_micros(now_us),
         PollBudget::default(),
         &mut s_evs,
@@ -1496,7 +1496,7 @@ fn e2e_m5_mid_match_hot_join_baryx_bulk_and_reconnect_isolation() {
         now_us += 16_667;
         let now = Timestamp::from_micros(now_us);
         s_evs.clear();
-        server.poll(now, PollBudget::default(), &mut s_evs);
+        let _ = server.poll(now, PollBudget::default(), &mut s_evs);
         for ev in &s_evs {
             if let ServerRoomEvent::PeerInGame {
                 session,
@@ -1507,8 +1507,8 @@ fn e2e_m5_mid_match_hot_join_baryx_bulk_and_reconnect_isolation() {
                 p2_new_sid = Some(session);
             }
         }
-        p2_client_old.poll(now, PollBudget::default(), &mut c2_evs);
-        p2_client_new.poll(now, PollBudget::default(), &mut c2_evs);
+        let _ = p2_client_old.poll(now, PollBudget::default(), &mut c2_evs);
+        let _ = p2_client_new.poll(now, PollBudget::default(), &mut c2_evs);
         if p2_client_new.session_id().is_some() && p2_client_new.stage() == PeerStage::Loading {
             let _ = p2_client_new.signal_in_game();
         }
@@ -1544,7 +1544,7 @@ fn e2e_m5_mid_match_hot_join_baryx_bulk_and_reconnect_isolation() {
         now_us += 16_667;
         let now = Timestamp::from_micros(now_us);
         s_evs.clear();
-        server.poll(now, PollBudget::default(), &mut s_evs);
+        let _ = server.poll(now, PollBudget::default(), &mut s_evs);
         for ev in &s_evs {
             if let ServerRoomEvent::ClientInputReceived {
                 session, payload, ..
@@ -1577,9 +1577,9 @@ fn e2e_m5_mid_match_hot_join_baryx_bulk_and_reconnect_isolation() {
                 &mut prof,
             )
             .unwrap();
-        p1_client.poll(now, PollBudget::default(), &mut c1_evs);
+        let _ = p1_client.poll(now, PollBudget::default(), &mut c1_evs);
         c2_evs.clear();
-        p2_client_new.poll(now, PollBudget::default(), &mut c2_evs);
+        let _ = p2_client_new.poll(now, PollBudget::default(), &mut c2_evs);
         for ev in &c2_evs {
             if let ClientRoomEvent::AppMessageReceived {
                 lane: Lane::ReliableBulk,
@@ -1617,4 +1617,136 @@ fn e2e_m5_mid_match_hot_join_baryx_bulk_and_reconnect_isolation() {
         p1_phys.state_digest().unwrap(),
         srv_phys.state_digest().unwrap()
     );
+}
+
+#[test]
+fn host_identity_bindings_expiry_and_clock_preset_round_trip() {
+    use reelback::core::SessionId;
+    use reelback::{
+        EntityMap, EntityMapError, EntityResolver, InterpolationClock, PredictedSpawns, SpawnKey,
+    };
+    let id = EntityKey::new(NetworkEntityId::new(42).unwrap(), 2);
+    let other = EntityKey::new(id.network_id, 3);
+    let mut map = EntityMap::new();
+    map.bind(id, 100u32).unwrap();
+    assert_eq!(map.bind(id, 200), Err(EntityMapError::DuplicateEntity));
+    assert_eq!(map.bind(other, 100), Err(EntityMapError::DuplicateLocal));
+    assert_eq!(map.resolve(id), Some(&100));
+    assert_eq!(map.network_key(&100), Some(id));
+    assert_eq!(map.unbind_local(&100), Some(id));
+    map.bind(other, 100).unwrap();
+    assert_eq!(map.unbind(other), Some(100));
+    assert!(map.is_empty());
+    let key = |n| SpawnKey {
+        owner_session: SessionId::new(1, 1),
+        input_command_id: n,
+        emitter_id: 2,
+        emission_ordinal: 0,
+        archetype_schema_id: reelback::wire::ComponentId(1),
+    };
+    let mut spawns = PredictedSpawns::new();
+    for n in [3, 4, 1, 2] {
+        spawns.insert(key(n), n, BeforeFrame(4)).unwrap();
+    }
+    assert!(spawns.insert(key(2), 22, BeforeFrame(1)).is_err());
+    assert_eq!(spawns.confirm(key(1)), Some(1));
+    assert_eq!(spawns.reject(key(4)), Some(4));
+    let mut expired = vec![];
+    spawns.expire_into(BeforeFrame(3), &mut expired);
+    assert!(expired.is_empty());
+    spawns.expire_into(BeforeFrame(4), &mut expired);
+    assert_eq!(expired, [(key(2), 2), (key(3), 3)]);
+    assert!(spawns.is_empty());
+    let mut clock = InterpolationClock::new();
+    let dt = std::num::NonZeroU64::new(10).unwrap();
+    assert!(clock.advance_render_time(Timestamp::ZERO, dt).is_none());
+    clock.reset(CompletedTick(1 << 56), Timestamp(5));
+    let time = clock.advance_render_time(Timestamp(20), dt).unwrap();
+    assert_eq!(time.whole, CompletedTick((1 << 56) + 1));
+    assert_eq!(time.fraction, 0.5);
+    assert_eq!(clock.advance_render_time(Timestamp(19), dt), Some(time));
+    let mut preset = RoomPreset::authoritative_action(1);
+    preset.clock.max_slew_per_step = 7;
+    let mem = InMemoryServerDriver::new(Default::default(), SequentialAuthHook::default());
+    let mut client = ClientRoom::new(
+        mem.connect_local_client(vec![]),
+        SchemaTable::new(),
+        preset.client_room_config(),
+    );
+    assert_eq!(*client.clock_dilation(), preset.clock);
+    client.clock_dilation_mut().max_slew_per_step = 99;
+    let _ = client.poll(Timestamp::ZERO, PollBudget::default(), &mut vec![]);
+    assert_eq!(*client.clock_dilation(), preset.clock);
+    assert!(client.interpolation().sample(id, time, 0.016).is_none());
+}
+#[test]
+fn typed_mux_and_application_broadcast_enforce_lane_and_exclusion() {
+    use reelback::wire::{DecodeError, EncodeError};
+    use reelback::{AppMessage, decode_typed_app_message};
+    #[derive(Debug, PartialEq)]
+    struct Notice(u8);
+    impl AppMessage for Notice {
+        const ID: u16 = 123;
+        const LANE: Lane = Lane::ReliableOrdered;
+        fn encode(&self, out: &mut Vec<u8>) -> Result<(), EncodeError> {
+            out.push(self.0);
+            Ok(())
+        }
+        fn decode(bytes: &[u8]) -> Result<Self, DecodeError> {
+            match bytes {
+                [v] => Ok(Self(*v)),
+                _ => Err(DecodeError::ValueOutOfRange),
+            }
+        }
+    }
+    let driver = || InMemoryServerDriver::new(Default::default(), SequentialAuthHook::default());
+    let mut server = ServerRoom::new(SchemaTable::new(), Default::default());
+    let key = server.mount_driver(driver());
+    let mut other = reelback::core::TransportMux::new();
+    let foreign = other.mount(driver());
+    assert!(server.mux().driver_ref(foreign).is_none());
+    assert!(other.driver_mut(key).is_none());
+    let connector = server.mux_mut().driver_mut(key).unwrap().connector();
+    let mut clients = [0, 1].map(|_| {
+        ClientRoom::new(
+            connector.connect_local_client(vec![]),
+            SchemaTable::new(),
+            Default::default(),
+        )
+    });
+    let now = Timestamp::ZERO;
+    let budget = PollBudget::default();
+    let _ = server.poll(now, budget, &mut vec![]);
+    for client in &mut clients {
+        let _ = client.poll(now, budget, &mut vec![]);
+        client.signal_in_game().unwrap();
+    }
+    let _ = server.poll(now, budget, &mut vec![]);
+    let excluded = server.in_game_peers().next().unwrap().0;
+    let mut sent = vec![];
+    server
+        .broadcast_typed_app_message(&Notice(7), Some(excluded), |id, result| {
+            result.unwrap();
+            sent.push(id);
+        })
+        .unwrap();
+    assert_eq!(sent.len(), 1);
+    assert_ne!(sent[0], excluded);
+    server.send_typed_app_message(excluded, &Notice(8)).unwrap();
+    let mut received = vec![];
+    for client in &mut clients {
+        let _ = client.poll_with(now, budget, |ev| {
+            if let reelback::ClientEventRef::AppMessageReceived { lane, payload } = ev {
+                received.push(decode_typed_app_message::<Notice>(lane, payload).unwrap().0);
+                assert!(decode_typed_app_message::<Notice>(Lane::ReliableBulk, payload).is_err());
+            }
+        });
+        client.send_typed_app_message(&Notice(9)).unwrap();
+    }
+    received.sort();
+    assert_eq!(received, [7, 8]);
+    assert!(decode_typed_app_message::<Notice>(Notice::LANE, &[1, 0, 7]).is_err());
+    let mut events = vec![];
+    let _ = server.poll(now, budget, &mut events);
+    assert_eq!(events.iter().filter(|e|matches!(e,reelback::core::ServerRoomEvent::AppMessageReceived{lane,payload,..} if decode_typed_app_message::<Notice>(*lane,payload)==Ok(Notice(9)))).count(),2);
 }

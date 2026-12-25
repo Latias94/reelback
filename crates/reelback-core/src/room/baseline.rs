@@ -12,7 +12,10 @@ const CLIENT_BASELINE_RING_SLOTS: usize = 32;
 #[derive(Debug, Clone, Copy)]
 struct ClientBaselineSlotMeta {
     rev: u64,
+    // Union of successfully materialized fields for same-revision wire references.
     view: ViewMask,
+    // The newest observer view gates typed reads even if an older ACK is still in flight.
+    observer: ViewMask,
     batch_id: u32,
 }
 
@@ -21,6 +24,7 @@ impl Default for ClientBaselineSlotMeta {
         Self {
             rev: 0,
             view: ViewMask::NONE,
+            observer: ViewMask::NONE,
             batch_id: 0,
         }
     }
@@ -61,6 +65,7 @@ impl ClientBaselineRing {
         let empty = ClientBaselineSlotMeta {
             rev: 0,
             view: ViewMask::NONE,
+            observer: ViewMask::NONE,
             batch_id: 0,
         };
         Self {
@@ -83,6 +88,7 @@ impl ClientBaselineRing {
         let empty = ClientBaselineSlotMeta {
             rev: 0,
             view: ViewMask::NONE,
+            observer: ViewMask::NONE,
             batch_id: 0,
         };
         self.meta.fill(empty);
@@ -102,6 +108,19 @@ impl ClientBaselineRing {
         }
     }
 
+    pub(super) fn view_at(&self, rev: Option<u64>) -> Option<ViewMask> {
+        let meta = match rev {
+            Some(rev) => self.meta.iter().find(|m| m.rev == rev && rev != 0)?,
+            None => self.meta.get(self.latest_slot?)?,
+        };
+        Some(meta.observer)
+    }
+    pub(super) fn materialized_view(&self, rev: u64) -> Option<ViewMask> {
+        self.meta
+            .iter()
+            .find(|m| m.rev == rev && rev != 0)
+            .map(|m| m.view)
+    }
     pub(super) fn lookup_rev(&self, rev: u64) -> Option<&[u32]> {
         if rev == 0 {
             return None;
@@ -155,6 +174,7 @@ impl ClientBaselineRing {
             {
                 let view_expanded = (view.0 & !m.view.0) != 0;
                 let newer_batch = batch_id_is_newer(batch_id, m.batch_id);
+                let observer_changed = newer_batch && m.observer != view;
                 if is_full && !view_expanded && !newer_batch {
                     if batch_id == m.batch_id {
                         return BaselineInsertOutcome::AlreadyMaterialized;
@@ -169,6 +189,7 @@ impl ClientBaselineRing {
                     m.view = m.view.union(view);
                     if newer_batch {
                         m.batch_id = batch_id;
+                        m.observer = view;
                     }
                     if rev == self.high_water_rev {
                         self.high_water_view = self.high_water_view.union(view);
@@ -179,7 +200,7 @@ impl ClientBaselineRing {
                     }
                     self.latest_slot = Some(idx);
                     return BaselineInsertOutcome::Applied {
-                        emit_updated: view_expanded,
+                        emit_updated: observer_changed || (view_expanded && batch_id == m.batch_id),
                     };
                 }
                 return BaselineInsertOutcome::AlreadyMaterialized;
@@ -195,6 +216,7 @@ impl ClientBaselineRing {
         if let Some(m) = self.meta.get_mut(slot) {
             m.rev = rev;
             m.view = view;
+            m.observer = view;
             m.batch_id = batch_id;
         }
         let start = slot * wl;

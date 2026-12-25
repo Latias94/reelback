@@ -1,7 +1,7 @@
 //! Per-player causal `InputQueue`, input predictors, `PeerInputAckState`, and MTU-adaptive bundler.
 
 use alloc::collections::BTreeMap;
-use alloc::vec;
+
 use alloc::vec::Vec;
 
 use crate::timeline::BeforeFrame;
@@ -419,14 +419,35 @@ pub fn pack_adaptive_input_bundle<I: Clone>(
     capabilities: &TransportCapabilities,
     limits: InputBundleLimits,
 ) -> Vec<(BeforeFrame, I)> {
+    let mut out = Vec::new();
+    pack_adaptive_input_bundle_into(
+        local_history,
+        floor_frame,
+        peer_ack,
+        capabilities,
+        limits,
+        &mut out,
+    );
+    out.into_iter().map(|(f, i)| (f, i.clone())).collect()
+}
+/// Fills reusable selection storage with references into the retained input history.
+pub fn pack_adaptive_input_bundle_into<'a, I>(
+    local_history: &'a BTreeMap<BeforeFrame, I>,
+    floor_frame: BeforeFrame,
+    peer_ack: &PeerInputAckState,
+    capabilities: &TransportCapabilities,
+    limits: InputBundleLimits,
+    out: &mut Vec<(BeforeFrame, &'a I)>,
+) {
+    out.clear();
     let Some(avail_bytes) = limits.max_payload_bytes.checked_sub(limits.header_bytes) else {
-        return Vec::new();
+        return;
     };
     if local_history.is_empty()
         || limits.per_frame_bytes == 0
         || avail_bytes < limits.per_frame_bytes
     {
-        return Vec::new();
+        return;
     }
     let mtu_cap = avail_bytes / limits.per_frame_bytes;
     let eff_redundancy =
@@ -441,7 +462,7 @@ pub fn pack_adaptive_input_bundle<I: Clone>(
         mtu_cap.min(eff_redundancy.max(2))
     };
     if budget == 0 {
-        return Vec::new();
+        return;
     }
 
     if is_reliable_fallback {
@@ -451,10 +472,11 @@ pub fn pack_adaptive_input_bundle<I: Clone>(
             if peer_ack.last_sent_reliable.is_none_or(|sent| frame > sent)
                 && !peer_ack.is_acked(floor_frame, frame)
             {
-                return vec![(frame, input.clone())];
+                out.push((frame, input));
+                return;
             }
         }
-        return Vec::new();
+        return;
     }
 
     // Select only from `floor_frame..` without cloning the entire unacked history:
@@ -467,14 +489,11 @@ pub fn pack_adaptive_input_bundle<I: Clone>(
     let Some((&newest_frame, newest_val)) = newest_unacked else {
         // All frames at or above `floor_frame` are ACKed: send the newest live frame `>= floor_frame`
         // (never falling back to stale history strictly below `floor_frame`).
-        return local_history
-            .range(floor_frame..)
-            .next_back()
-            .map(|(&f, v)| vec![(f, v.clone())])
-            .unwrap_or_default();
+        if let Some((&frame, v)) = local_history.range(floor_frame..).next_back() {
+            out.push((frame, v));
+        }
+        return;
     };
-
-    let mut out = Vec::with_capacity(budget);
     let oldest_limit = if budget >= 2 { budget - 1 } else { 1 };
     let mut included_newest = false;
 
@@ -486,13 +505,12 @@ pub fn pack_adaptive_input_bundle<I: Clone>(
             if frame == newest_frame {
                 included_newest = true;
             }
-            out.push((frame, input.clone()));
+            out.push((frame, input));
         }
     }
     if budget >= 2 && !included_newest {
-        out.push((newest_frame, newest_val.clone()));
+        out.push((newest_frame, newest_val));
     }
     // `local_history` iterates in ascending frame order and `newest_frame` is strictly the maximum
     // unacked frame, so `out` is already strictly sorted & duplicate-free.
-    out
 }

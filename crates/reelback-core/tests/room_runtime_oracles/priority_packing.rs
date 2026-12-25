@@ -721,10 +721,10 @@ fn audit_p2_packer_binding_tiebreak_view_dedup_lifecycle_fairness_and_poll_budge
     let mut c_evs = Vec::new();
     let mut noop = NoopTelemetrySink;
     let t0 = Timestamp::from_millis(16);
-    server.poll(t0, PollBudget::default(), &mut s_evs);
-    client.poll(t0, PollBudget::default(), &mut c_evs);
+    let _ = server.poll(t0, PollBudget::default(), &mut s_evs);
+    let _ = client.poll(t0, PollBudget::default(), &mut c_evs);
     client.signal_in_game().unwrap();
-    server.poll(t0, PollBudget::default(), &mut s_evs);
+    let _ = server.poll(t0, PollBudget::default(), &mut s_evs);
 
     // Global despawn + failed upsert (wrong word len) must NOT allow ghost re-spawn!
     let ghost = entity(50, 0);
@@ -738,7 +738,7 @@ fn audit_p2_packer_binding_tiebreak_view_dedup_lifecycle_fairness_and_poll_budge
     // Flapping low-key e1 + persistent high-key e2 under max_lifecycle_cmds_per_tick=1!
     for tick in 1..=8u64 {
         let now = Timestamp::from_millis(tick * 16 + 16);
-        server.poll(now, PollBudget::default(), &mut s_evs);
+        let _ = server.poll(now, PollBudget::default(), &mut s_evs);
         server
             .broadcast_tick(
                 CompletedTick(tick),
@@ -753,7 +753,7 @@ fn audit_p2_packer_binding_tiebreak_view_dedup_lifecycle_fairness_and_poll_budge
                 &mut noop,
             )
             .unwrap();
-        client.poll(now, PollBudget::default(), &mut c_evs);
+        let _ = client.poll(now, PollBudget::default(), &mut c_evs);
     }
     assert!(
         !client.is_entity_spawned(ghost),
@@ -770,7 +770,7 @@ fn audit_p2_packer_binding_tiebreak_view_dedup_lifecycle_fairness_and_poll_budge
     let mut drv_c = drv_s.connect_local_client(Vec::new());
     let mut evs = Vec::new();
     // 0-byte Connected still passes even with max_bytes=0!
-    drv_c.poll(
+    let _ = drv_c.poll(
         Timestamp::ZERO,
         &mut evs,
         PollBudget {

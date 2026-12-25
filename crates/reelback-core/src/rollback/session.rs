@@ -9,13 +9,30 @@ use crate::timeline::{BeforeFrame, CompletedTick, VerificationFrontier};
 use crate::transport::FastAckMessage;
 
 use super::{
-    CheckpointAnchor, CheckpointDelayPolicy, ChecksumBasis, ConfirmedEffectQueue, DesyncPolicy,
-    DeterminismDiagnostics, DigestVerifyOutcome, InputPredictor, InputQueue, InsertInputOutcome,
-    PortableCheckpoint, RemoteDigestSample, RescueFailure, RollbackAbort, RollbackAbortReason,
-    RollbackBackend, SessionConfigError, SessionMode, SessionStatus, SettledPrefixLog,
-    SnapshotRing, SubmitInputError, first_divergent_stage,
+    AuthoritativeDigest, AuthoritativePatch, CheckpointAnchor, CheckpointDelayPolicy,
+    ChecksumBasis, ConfirmedEffectQueue, DesyncPolicy, DeterminismDiagnostics, DigestVerifyOutcome,
+    EffectfulBackend, InputPredictor, InputQueue, InsertInputOutcome, PortableCheckpoint,
+    RemoteDigestSample, RemoteInputError, RescueFailure, RollbackAbort, RollbackAbortReason,
+    RollbackBackend, SessionConfigError, SessionError, SessionMode, SessionStatus,
+    SettledPrefixLog, SimulationPass, SnapshotRing, StepContext, SubmitInputError,
+    first_divergent_stage,
 };
 
+type StepFn<B, E> = fn(
+    &mut B,
+    BeforeFrame,
+    &[<B as RollbackBackend>::Input],
+    &mut StepContext<'_, E>,
+) -> Result<(), <B as RollbackBackend>::Error>;
+fn plain_step<B: RollbackBackend, E>(
+    backend: &mut B,
+    f: BeforeFrame,
+    inputs: &[B::Input],
+    _: &mut StepContext<'_, E>,
+) -> Result<(), B::Error> {
+    backend.step(f, inputs)
+}
+type Patch<'a, B> = (ScopeId, CompletedTick, &'a mut dyn AuthoritativePatch<B>);
 /// Configuration for [`RollbackSession`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RollbackConfig {
@@ -225,15 +242,24 @@ impl<S, I: Clone + PartialEq, E> RollbackSession<S, I, E> {
     ///
     /// Stages `backend.capture` BEFORE clearing any prior ring/metadata so a capture error leaves
     /// existing session state intact.
-    pub fn initialize_from_host<B>(&mut self, backend: &mut B) -> Result<BeforeFrame, B::Error>
+    pub fn initialize_from_host<B>(
+        &mut self,
+        backend: &mut B,
+    ) -> Result<BeforeFrame, SessionError<B::Error>>
     where
         B: RollbackBackend<Snapshot = S, Input = I>,
     {
-        let start = backend.tick()?;
+        if matches!(
+            self.status,
+            SessionStatus::Poisoned | SessionStatus::Halted | SessionStatus::Closed
+        ) {
+            return Err(SessionError::InvalidStatus(self.status));
+        }
+        let start = backend.tick().map_err(SessionError::Backend)?;
         let mut staged: Option<S> = None;
         if let Err(err) = backend.capture(&mut staged) {
             backend.recycle_slot(&mut staged);
-            return Err(err);
+            return Err(SessionError::Backend(err));
         }
         self.ring.clear(backend);
         backend.recycle_slot(&mut self.rescue_slot);
@@ -479,6 +505,21 @@ impl<S, I: Clone + PartialEq, E> RollbackSession<S, I, E> {
         self.confirm_authoritative_reconciled_for_scope(ScopeId::DEFAULT, tick, None)
     }
 
+    /// Confirms an unchanged or corrected single-scope world.
+    pub fn confirm_authoritative_reconciled_with_digest(
+        &mut self,
+        tick: CompletedTick,
+        digest: AuthoritativeDigest,
+    ) -> bool {
+        self.confirm_authoritative_reconciled_for_scope(
+            ScopeId::DEFAULT,
+            tick,
+            match digest {
+                AuthoritativeDigest::Unchanged => None,
+                AuthoritativeDigest::Corrected(d) => Some(d),
+            },
+        )
+    }
     fn min_scope_tick(
         required: &BTreeSet<ScopeId>,
         map: &BTreeMap<ScopeId, CompletedTick>,
@@ -580,20 +621,47 @@ impl<S, I: Clone + PartialEq, E> RollbackSession<S, I, E> {
     /// rollback. Inputs targeting an already-committed tick (`frame <= committed`) are ignored to
     /// preserve irreversible commit semantics.
     pub fn receive_remote_input(&mut self, player: usize, frame: BeforeFrame, input: I) -> bool {
+        matches!(
+            self.try_receive_remote_input(player, frame, input),
+            Ok(InsertInputOutcome::Inserted { mispredicted: true })
+        )
+    }
+    /// Inserts an authenticated remote input with explicit rejection diagnostics.
+    pub fn try_receive_remote_input(
+        &mut self,
+        player: usize,
+        frame: BeforeFrame,
+        input: I,
+    ) -> Result<InsertInputOutcome, RemoteInputError> {
+        if !matches!(
+            self.status,
+            SessionStatus::Running | SessionStatus::WaitingForInputs
+        ) {
+            return Err(RemoteInputError::InvalidStatus(self.status));
+        }
         if self
             .frontier
             .committed
             .is_some_and(|c| frame.get() <= c.get())
         {
-            return false;
+            return Err(RemoteInputError::Committed);
         }
-        let Some(q) = self.queues.get_mut(player) else {
-            return false;
+        if frame < self.floor_frame {
+            return Err(RemoteInputError::OutOfWindow);
+        }
+        let q = self
+            .queues
+            .get_mut(player)
+            .ok_or(RemoteInputError::InvalidPlayer)?;
+        let outcome = q.insert_confirmed(frame, input);
+        let mispredicted = match outcome {
+            InsertInputOutcome::Inserted { mispredicted } => mispredicted,
+            InsertInputOutcome::IdenticalDuplicate => false,
+            InsertInputOutcome::ConflictingDuplicate => {
+                return Err(RemoteInputError::ConflictingDuplicate);
+            }
+            InsertInputOutcome::OutOfWindow => return Err(RemoteInputError::OutOfWindow),
         };
-        let mispredicted = matches!(
-            q.insert_confirmed(frame, input),
-            InsertInputOutcome::Inserted { mispredicted: true }
-        );
         if mispredicted {
             self.mark_incorrect(frame);
         }
@@ -603,7 +671,7 @@ impl<S, I: Clone + PartialEq, E> RollbackSession<S, I, E> {
             self.frontier.mark_received(all_conf.after_step());
             self.frontier.mark_materialized(all_conf.after_step());
         }
-        mispredicted
+        Ok(outcome)
     }
 
     /// Executes pending reconciliation independently of [`Self::execute_advance`].
@@ -616,6 +684,83 @@ impl<S, I: Clone + PartialEq, E> RollbackSession<S, I, E> {
         backend: &mut B,
         predictor: &P,
         telemetry: &mut T,
+    ) -> Result<ReconcileOutcome, RollbackAbort<B::Error>>
+    where
+        B: RollbackBackend<Snapshot = S, Input = I>,
+        P: InputPredictor<I>,
+        T: TelemetrySink,
+    {
+        self.reconcile_inner(backend, predictor, telemetry, None, plain_step)
+    }
+    /// Replays pending predictions with transactional host effects.
+    pub fn execute_reconcile_effectful<B, P, T>(
+        &mut self,
+        backend: &mut B,
+        predictor: &P,
+        telemetry: &mut T,
+    ) -> Result<ReconcileOutcome, RollbackAbort<B::Error>>
+    where
+        B: EffectfulBackend<E> + RollbackBackend<Snapshot = S, Input = I>,
+        P: InputPredictor<I>,
+        T: TelemetrySink,
+    {
+        self.reconcile_inner(backend, predictor, telemetry, None, B::step_with_context)
+    }
+    /// Applies a materialized Mode B patch after tick, then replays the speculative suffix.
+    #[allow(clippy::too_many_arguments)]
+    pub fn execute_authoritative_reconcile<B, P, T>(
+        &mut self,
+        backend: &mut B,
+        scope: ScopeId,
+        tick: CompletedTick,
+        mut patch: impl AuthoritativePatch<B>,
+        predictor: &P,
+        telemetry: &mut T,
+    ) -> Result<ReconcileOutcome, RollbackAbort<B::Error>>
+    where
+        B: RollbackBackend<Snapshot = S, Input = I>,
+        P: InputPredictor<I>,
+        T: TelemetrySink,
+    {
+        self.reconcile_inner(
+            backend,
+            predictor,
+            telemetry,
+            Some((scope, tick, &mut patch)),
+            plain_step,
+        )
+    }
+    /// Applies an authoritative patch with context-aware replay of the predicted suffix.
+    #[allow(clippy::too_many_arguments)]
+    pub fn execute_authoritative_reconcile_effectful<B, P, T>(
+        &mut self,
+        backend: &mut B,
+        scope: ScopeId,
+        tick: CompletedTick,
+        mut patch: impl AuthoritativePatch<B>,
+        predictor: &P,
+        telemetry: &mut T,
+    ) -> Result<ReconcileOutcome, RollbackAbort<B::Error>>
+    where
+        B: EffectfulBackend<E> + RollbackBackend<Snapshot = S, Input = I>,
+        P: InputPredictor<I>,
+        T: TelemetrySink,
+    {
+        self.reconcile_inner(
+            backend,
+            predictor,
+            telemetry,
+            Some((scope, tick, &mut patch)),
+            B::step_with_context,
+        )
+    }
+    fn reconcile_inner<B, P, T>(
+        &mut self,
+        backend: &mut B,
+        predictor: &P,
+        telemetry: &mut T,
+        mut patch: Option<Patch<'_, B>>,
+        step: StepFn<B, E>,
     ) -> Result<ReconcileOutcome, RollbackAbort<B::Error>>
     where
         B: RollbackBackend<Snapshot = S, Input = I>,
@@ -647,7 +792,24 @@ impl<S, I: Clone + PartialEq, E> RollbackSession<S, I, E> {
             }));
         }
 
-        let Some(first_bad) = self.pending_rollback_frame() else {
+        let mut required = self.pending_rollback_frame();
+        if let Some((_, tick, _)) = &patch {
+            let anchor = tick
+                .next_before()
+                .ok_or_else(|| RollbackAbort::clean(RollbackAbortReason::FrameOverflow))?;
+            if self.config.mode != SessionMode::AuthoritativeState
+                || tick.get() < self.floor_frame.get()
+                || anchor > self.current_frame
+                || self.frontier.committed.is_some_and(|t| *tick <= t)
+                || required.is_some_and(|bad| bad < anchor)
+            {
+                return Err(RollbackAbort::clean(
+                    RollbackAbortReason::InvalidAuthoritativeCut,
+                ));
+            }
+            required = Some(anchor);
+        }
+        let Some(first_bad) = required else {
             self.effects.discard_staged();
             self.try_advance_committed();
             self.prune_committed_snapshots(backend);
@@ -659,7 +821,7 @@ impl<S, I: Clone + PartialEq, E> RollbackSession<S, I, E> {
 
         // INV-06 fail-closed: restore_frame MUST satisfy `restore_frame <= first_bad` and exist in ring.
         let restore_frame = first_bad;
-        if !self.ring.contains(restore_frame) {
+        if restore_frame != self.current_frame && !self.ring.contains(restore_frame) {
             self.effects.discard_staged();
             self.status = SessionStatus::Resynchronizing;
             return Err(RollbackAbort::clean(
@@ -733,19 +895,23 @@ impl<S, I: Clone + PartialEq, E> RollbackSession<S, I, E> {
         }
 
         // Step 2: Restore historical anchor `restore_frame`.
-        let restore_res = match self.ring.get(restore_frame) {
-            Some((snap, _)) => backend.restore(snap),
-            None => {
-                backend.recycle_slot(&mut self.rescue_slot);
-                self.reconcile_inputs_scratch = reconcile_inputs;
-                self.staged_preds_scratch = staged_preds;
-                self.effects.discard_staged();
-                self.status = SessionStatus::Resynchronizing;
-                return Err(RollbackAbort::clean(
-                    RollbackAbortReason::SnapshotUnreachable {
-                        required: restore_frame,
-                    },
-                ));
+        let restore_res = if restore_frame == self.current_frame {
+            Ok(())
+        } else {
+            match self.ring.get(restore_frame) {
+                Some((snap, _)) => backend.restore(snap),
+                None => {
+                    backend.recycle_slot(&mut self.rescue_slot);
+                    self.reconcile_inputs_scratch = reconcile_inputs;
+                    self.staged_preds_scratch = staged_preds;
+                    self.effects.discard_staged();
+                    self.status = SessionStatus::Resynchronizing;
+                    return Err(RollbackAbort::clean(
+                        RollbackAbortReason::SnapshotUnreachable {
+                            required: restore_frame,
+                        },
+                    ));
+                }
             }
         };
         if let Err(err) = restore_res {
@@ -765,6 +931,46 @@ impl<S, I: Clone + PartialEq, E> RollbackSession<S, I, E> {
         staged_snaps.clear();
         staged_digests.clear();
 
+        if let Some((_, tick, correction)) = patch.as_mut() {
+            let result = (|| {
+                let verify = |backend: &B| {
+                    let actual = backend.tick().map_err(RollbackAbortReason::Backend)?;
+                    if actual != restore_frame {
+                        return Err(RollbackAbortReason::TickMismatch {
+                            expected: restore_frame,
+                            actual,
+                        });
+                    }
+                    Ok(())
+                };
+                verify(backend)?;
+                correction
+                    .apply_after_step(*tick, backend)
+                    .map_err(RollbackAbortReason::Backend)?;
+                verify(backend)?;
+                if self.should_digest_tick(*tick) {
+                    staged_digests.push((
+                        *tick,
+                        backend
+                            .state_digest()
+                            .map_err(RollbackAbortReason::Backend)?,
+                    ));
+                }
+                let mut snap = None;
+                if let Err(e) = backend.capture(&mut snap) {
+                    backend.recycle_slot(&mut snap);
+                    return Err(RollbackAbortReason::Backend(e));
+                }
+                staged_snaps.push((restore_frame, snap));
+                Ok(())
+            })();
+            if let Err(reason) = result {
+                self.reconcile_inputs_scratch = reconcile_inputs;
+                self.staged_preds_scratch = staged_preds;
+                self.staged_digests_scratch = staged_digests;
+                return Err(self.abort_with_rescue(backend, telemetry, reason, staged_snaps));
+            }
+        }
         for offset in 0..steps_usize {
             let f = BeforeFrame(restore_frame.get() + offset as u64);
             if offset > 0 {
@@ -798,7 +1004,16 @@ impl<S, I: Clone + PartialEq, E> RollbackSession<S, I, E> {
                 ));
             };
 
-            if let Err(err) = backend.step(f, row) {
+            if let Err(err) = step(
+                backend,
+                f,
+                row,
+                &mut StepContext {
+                    pass: SimulationPass::Replay,
+                    frame: f,
+                    effects: &mut self.effects,
+                },
+            ) {
                 self.reconcile_inputs_scratch = reconcile_inputs;
                 self.staged_preds_scratch = staged_preds;
                 self.staged_digests_scratch = staged_digests;
@@ -891,15 +1106,22 @@ impl<S, I: Clone + PartialEq, E> RollbackSession<S, I, E> {
                 .checked_sub(1)
                 .filter(|&p| p >= self.floor_frame)
                 .map(BeforeFrame::after_step);
-            let mut updated = BTreeMap::new();
-            for (&scope, &tick) in &self.scope_reconciled {
+            self.scope_reconciled.retain(|_, tick| {
                 if tick.get() < restore_frame.get() {
-                    updated.insert(scope, tick);
-                } else if let Some(safe_t) = prev_safe {
-                    updated.insert(scope, safe_t);
+                    return true;
                 }
+                if let Some(safe) = prev_safe {
+                    *tick = safe;
+                    true
+                } else {
+                    false
+                }
+            });
+            if let Some((scope, tick, _)) = patch {
+                self.record_authoritative_cut_for_scope(scope, tick);
+                self.scope_reconciled.insert(scope, tick);
             }
-            self.scope_reconciled = updated;
+            self.frontier.reconciled = self.effective_mode_b_reconciled();
         }
 
         // Advance `frontier.reconciled` strictly within confirmed/materialized bounds (never speculative!).
@@ -948,6 +1170,34 @@ impl<S, I: Clone + PartialEq, E> RollbackSession<S, I, E> {
         P: InputPredictor<I>,
         T: TelemetrySink,
     {
+        self.advance_inner(backend, predictor, telemetry, plain_step)
+    }
+    /// Advances using context-aware steps for both replay and live simulation.
+    pub fn execute_advance_effectful<B, P, T>(
+        &mut self,
+        backend: &mut B,
+        predictor: &P,
+        telemetry: &mut T,
+    ) -> Result<AdvanceOutcome, RollbackAbort<B::Error>>
+    where
+        B: EffectfulBackend<E> + RollbackBackend<Snapshot = S, Input = I>,
+        P: InputPredictor<I>,
+        T: TelemetrySink,
+    {
+        self.advance_inner(backend, predictor, telemetry, B::step_with_context)
+    }
+    fn advance_inner<B, P, T>(
+        &mut self,
+        backend: &mut B,
+        predictor: &P,
+        telemetry: &mut T,
+        step: StepFn<B, E>,
+    ) -> Result<AdvanceOutcome, RollbackAbort<B::Error>>
+    where
+        B: RollbackBackend<Snapshot = S, Input = I>,
+        P: InputPredictor<I>,
+        T: TelemetrySink,
+    {
         if !matches!(
             self.status,
             SessionStatus::Running | SessionStatus::WaitingForInputs
@@ -957,7 +1207,27 @@ impl<S, I: Clone + PartialEq, E> RollbackSession<S, I, E> {
             )));
         }
 
-        let replayed_steps = match self.execute_reconcile(backend, predictor, telemetry)? {
+        let reconciled = self.reconcile_inner(backend, predictor, telemetry, None, step)?;
+        self.advance_forward(backend, predictor, telemetry, step, reconciled)
+            .map_err(|mut abort| {
+                abort.reconciled_before_abort = Some(reconciled);
+                abort
+            })
+    }
+    fn advance_forward<B, P, T>(
+        &mut self,
+        backend: &mut B,
+        predictor: &P,
+        telemetry: &mut T,
+        step: StepFn<B, E>,
+        reconciled: ReconcileOutcome,
+    ) -> Result<AdvanceOutcome, RollbackAbort<B::Error>>
+    where
+        B: RollbackBackend<Snapshot = S, Input = I>,
+        P: InputPredictor<I>,
+        T: TelemetrySink,
+    {
+        let replayed_steps = match reconciled {
             ReconcileOutcome::UpToDate { .. } => 0,
             ReconcileOutcome::Replayed { replayed_steps, .. } => replayed_steps,
         };
@@ -1019,7 +1289,16 @@ impl<S, I: Clone + PartialEq, E> RollbackSession<S, I, E> {
             return Err(RollbackAbort::clean(RollbackAbortReason::Backend(err)));
         }
 
-        if let Err(err) = backend.step(frame, &frame_inputs) {
+        if let Err(err) = step(
+            backend,
+            frame,
+            &frame_inputs,
+            &mut StepContext {
+                frame,
+                pass: SimulationPass::Live,
+                effects: &mut self.effects,
+            },
+        ) {
             self.frame_inputs_scratch = frame_inputs;
             self.staged_preds_scratch = staged_preds;
             return Err(self.abort_with_rescue(
@@ -1077,6 +1356,7 @@ impl<S, I: Clone + PartialEq, E> RollbackSession<S, I, E> {
         };
 
         // Atomic commit: install pre-step snapshot, publish predictions, advance frame & frontiers.
+        self.effects.publish_staged();
         let pre_step = self.rescue_slot.take();
         self.ring.install_committed(backend, frame, pre_step);
         for (p, f, pred_opt) in staged_preds.drain(..) {
@@ -1140,6 +1420,11 @@ impl<S, I: Clone + PartialEq, E> RollbackSession<S, I, E> {
             peer: sample.peer,
             tick: sample.tick,
         });
+        self.record_desync_detected();
+        DigestVerifyOutcome::Diverged(report)
+    }
+    /// Applies the configured policy to a verified digest mismatch.
+    pub fn record_desync_detected(&mut self) {
         // Terminal/fault statuses (`Closed`, `Poisoned`, `Halted`) MUST NOT be overwritten by a
         // late arriving digest comparison.
         if matches!(
@@ -1152,7 +1437,6 @@ impl<S, I: Clone + PartialEq, E> RollbackSession<S, I, E> {
                 DesyncPolicy::Halt => self.status = SessionStatus::Halted,
             }
         }
-        DigestVerifyOutcome::Diverged(report)
     }
 
     /// Exports a Tier-3 [`PortableCheckpoint`] from the live host world paired with this session's
@@ -1171,8 +1455,7 @@ impl<S, I: Clone + PartialEq, E> RollbackSession<S, I, E> {
     {
         let mut staged = Vec::new();
         let frame = backend.encode_checkpoint(&mut staged)?;
-        out.clear();
-        out.extend_from_slice(&staged);
+        *out = staged;
         let anchor = CheckpointAnchor {
             basis: self.basis,
             running_prefix: self
@@ -1269,8 +1552,7 @@ impl<S, I: Clone + PartialEq, E> RollbackSession<S, I, E> {
                     actual: encoded,
                 }));
             }
-            out.clear();
-            out.extend_from_slice(&staged);
+            *out = staged;
             return Ok((encoded, anchor));
         }
 
@@ -1369,8 +1651,7 @@ impl<S, I: Clone + PartialEq, E> RollbackSession<S, I, E> {
 
         match encode_outcome {
             Ok(f) => {
-                out.clear();
-                out.extend_from_slice(&staged);
+                *out = staged;
                 Ok((f, anchor))
             }
             Err(reason) => {
@@ -1401,9 +1682,9 @@ impl<S, I: Clone + PartialEq, E> RollbackSession<S, I, E> {
         B: RollbackBackend<Snapshot = S, Input = I, Error = Err> + PortableCheckpoint<Error = Err>,
         T: TelemetrySink,
     {
-        if self.status == SessionStatus::Closed {
+        if matches!(self.status, SessionStatus::Closed | SessionStatus::Halted) {
             return Err(RollbackAbort::clean(RollbackAbortReason::InvalidStatus(
-                SessionStatus::Closed,
+                self.status,
             )));
         }
 
@@ -1658,6 +1939,11 @@ impl<S, I: Clone + PartialEq, E> RollbackSession<S, I, E> {
         self.reset_metadata_with_effect_policy(start, basis, running_prefix, false);
     }
 
+    pub(crate) fn confirmed_effect_horizon(&self) -> Option<CompletedTick> {
+        self.frontier
+            .committed
+            .or_else(|| self.floor_frame.checked_sub(1).map(BeforeFrame::after_step))
+    }
     fn reset_metadata_with_effect_policy(
         &mut self,
         start: BeforeFrame,
@@ -1665,6 +1951,7 @@ impl<S, I: Clone + PartialEq, E> RollbackSession<S, I, E> {
         running_prefix: [u8; 32],
         preserve_same_epoch_effects: bool,
     ) {
+        let confirmed = self.confirmed_effect_horizon();
         self.current_frame = start;
         self.floor_frame = start;
         for q in &mut self.queues {
@@ -1679,8 +1966,7 @@ impl<S, I: Clone + PartialEq, E> RollbackSession<S, I, E> {
         self.basis = basis;
         self.settled_log.reset_with_prefix(running_prefix);
         if preserve_same_epoch_effects {
-            let through = start.checked_sub(1).map(BeforeFrame::after_step);
-            self.effects.advance_watermark_reset_pending(through);
+            self.effects.retain_confirmed(confirmed);
         } else {
             self.effects.reset_all();
         }

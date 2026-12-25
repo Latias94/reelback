@@ -327,6 +327,12 @@ fn transactional_rollback_fault_injection_rescues_cleanly_and_poisons_when_rescu
         RollbackAbortReason::InvalidStatus(SessionStatus::Poisoned)
     );
 
+    assert!(matches!(
+        session.initialize_from_host(&mut backend),
+        Err(reelback_core::SessionError::InvalidStatus(
+            SessionStatus::Poisoned
+        ))
+    ));
     // PortableCheckpoint recovers cleanly from Poisoned with shared anchor!
     let mut ckpt_bytes = Vec::new();
     truth.encode_checkpoint(&mut ckpt_bytes).unwrap();
@@ -886,7 +892,7 @@ fn mode_b_view_demotion_repromotion_stale_ack_sleeping_debt_race_and_arena_reuse
         &mut client_words,
     )
     .unwrap();
-    assert_eq!(client_words, [20, 10]); // Client still has stale ammo=10!
+    assert_eq!(client_words, [20, 0]); // Demotion discards hidden OWNER words.
     assert_eq!(peer.on_state_ack(b2, 1), 1);
     // acked_view_mask MUST now be replaced with PUBLIC (NOT unioned with stale OWNER!).
     assert_eq!(
@@ -895,7 +901,7 @@ fn mode_b_view_demotion_repromotion_stale_ack_sleeping_debt_race_and_arena_reuse
     );
 
     // 3. Tick 3: Peer RE-PROMOTED to PUBLIC|OWNER; ammo changes 50 -> 51.
-    // Server MUST force absolute encoding of ammo=51 instead of residual +1 against 10!
+    // Server MUST force absolute encoding of ammo=51 because the previous view was PUBLIC.
     shadow
         .upsert(
             &schemas,
@@ -1242,7 +1248,7 @@ fn transport_mux_round_robin_clock_quarantine_reentry_and_smoother_nan_guard() {
     }));
     let mut ev1 = Vec::new();
     let mut ev2 = Vec::new();
-    mux.poll(
+    let _ = mux.poll(
         Timestamp::ZERO,
         &mut ev1,
         PollBudget {
@@ -1250,7 +1256,7 @@ fn transport_mux_round_robin_clock_quarantine_reentry_and_smoother_nan_guard() {
             max_bytes: 1024,
         },
     );
-    mux.poll(
+    let _ = mux.poll(
         Timestamp::ZERO,
         &mut ev2,
         PollBudget {
@@ -2108,4 +2114,276 @@ fn td01_same_basis_checkpoint_rewind_is_rejected_and_relay_pull_ages_prior_ticks
     assert_eq!(table.active_pull_entity_count(), 0);
     let batches2 = table.tick_and_collect_owner_pulls_for_ticks(1);
     assert!(batches2.is_empty());
+}
+
+#[test]
+fn authoritative_transaction_restores_correct_boundary_and_rescues_failures() {
+    use reelback_core::{AuthoritativeDigest, SnapshotRing};
+    let mut host = ToyBackend::new();
+    let mut ring = SnapshotRing::new(1);
+    let generation = ring
+        .capture_from_backend(&mut host, BeforeFrame(0))
+        .unwrap();
+    host.fault = FaultKind::FailCapture;
+    assert!(
+        ring.capture_from_backend(&mut host, BeforeFrame(1))
+            .is_err()
+    );
+    assert_eq!(ring.get(BeforeFrame(0)).unwrap().1, generation);
+    let mut session = RollbackSession::<ToySnap, i32>::new(
+        RollbackConfig {
+            mode: SessionMode::AuthoritativeState,
+            player_count: 1,
+            ..default_cfg()
+        },
+        0,
+    )
+    .unwrap();
+    session.initialize_from_host(&mut host).unwrap();
+    let mut sink = NoopTelemetrySink;
+    let predictor = RepeatLastInputPredictor;
+    for _ in 0..3 {
+        session.submit_local_input(2).unwrap();
+        session
+            .execute_advance(&mut host, &predictor, &mut sink)
+            .unwrap();
+    }
+    let before = host.state;
+    let frontier = session.frontier();
+    for fail_patch in [true, false] {
+        if !fail_patch {
+            host.fault = FaultKind::FailStepAt(2);
+        }
+        let err = session
+            .execute_authoritative_reconcile(
+                &mut host,
+                ScopeId::DEFAULT,
+                CompletedTick(0),
+                |_, b: &mut ToyBackend| {
+                    b.state = 10;
+                    if fail_patch { Err("patch") } else { Ok(()) }
+                },
+                &predictor,
+                &mut sink,
+            )
+            .unwrap_err();
+        assert_eq!(err.disposition, AbortDisposition::RescuedToPrePlan);
+        assert_eq!(host.state, before);
+        assert_eq!(host.frame, BeforeFrame(3));
+        assert_eq!(session.frontier(), frontier);
+        assert!(session.settled_log().latest().is_none());
+    }
+    let mut digest = [0; 32];
+    let result = session
+        .execute_authoritative_reconcile(
+            &mut host,
+            ScopeId::DEFAULT,
+            CompletedTick(0),
+            |tick: CompletedTick, b: &mut ToyBackend| {
+                assert_eq!(tick.next_before(), Some(b.frame));
+                b.state = 10;
+                digest = b.state_digest()?;
+                Ok(())
+            },
+            &predictor,
+            &mut sink,
+        )
+        .unwrap();
+    assert!(matches!(
+        result,
+        ReconcileOutcome::Replayed {
+            replayed_steps: 2,
+            committed: Some(CompletedTick(0)),
+            ..
+        }
+    ));
+    assert_eq!(host.state, 103);
+    assert_eq!(session.settled_log().latest().unwrap().state_digest, digest);
+    session.record_authoritative_cut(CompletedTick(1));
+    assert!(session.confirm_authoritative_reconciled_with_digest(
+        CompletedTick(1),
+        AuthoritativeDigest::Corrected([17; 32])
+    ));
+    assert_eq!(
+        session.settled_log().latest().unwrap().state_digest,
+        [17; 32]
+    );
+    session.record_authoritative_cut(CompletedTick(2));
+    assert!(session.confirm_authoritative_reconciled_with_digest(
+        CompletedTick(2),
+        AuthoritativeDigest::Unchanged
+    ));
+    assert_eq!(
+        session.settled_log().latest().unwrap().state_digest,
+        host.state_digest().unwrap()
+    );
+    session.close(&mut host);
+    assert!(matches!(
+        session.initialize_from_host(&mut host),
+        Err(reelback_core::SessionError::InvalidStatus(
+            SessionStatus::Closed
+        ))
+    ));
+}
+
+impl reelback_core::EffectfulBackend<reelback_core::SimulationPass> for ToyBackend {
+    fn step_with_context(
+        &mut self,
+        frame: BeforeFrame,
+        inputs: &[i32],
+        ctx: &mut reelback_core::StepContext<'_, reelback_core::SimulationPass>,
+    ) -> Result<(), Self::Error> {
+        assert_eq!(frame, ctx.frame);
+        ctx.emit(
+            EntityKey::new(NetworkEntityId::new(1).unwrap(), 0),
+            0,
+            ctx.pass,
+        );
+        self.step(frame, inputs)
+    }
+}
+#[test]
+fn effectful_replay_commits_even_when_forward_step_aborts_and_survives_same_basis_install() {
+    use reelback_core::{RemoteInputError, SimulationPass};
+    let mut host = ToyBackend::new();
+    let mut session =
+        RollbackSession::<ToySnap, i32, SimulationPass>::new(default_cfg(), 0).unwrap();
+    session.initialize_from_host(&mut host).unwrap();
+    let mut sink = NoopTelemetrySink;
+    assert_eq!(
+        session.try_receive_remote_input(2, BeforeFrame(0), 2),
+        Err(RemoteInputError::InvalidPlayer)
+    );
+    assert_eq!(
+        session.try_receive_remote_input(1, BeforeFrame(200), 2),
+        Err(RemoteInputError::OutOfWindow)
+    );
+    session.submit_local_input(1).unwrap();
+    session
+        .execute_advance_effectful(&mut host, &RepeatLastInputPredictor, &mut sink)
+        .unwrap();
+    assert_eq!(session.effects().pending_len(), 1);
+    assert_eq!(
+        session.try_receive_remote_input(1, BeforeFrame(0), 2),
+        Ok(InsertInputOutcome::Inserted { mispredicted: true })
+    );
+    assert_eq!(
+        session.try_receive_remote_input(1, BeforeFrame(0), 2),
+        Ok(InsertInputOutcome::IdenticalDuplicate)
+    );
+    assert_eq!(
+        session.try_receive_remote_input(1, BeforeFrame(0), 3),
+        Err(RemoteInputError::ConflictingDuplicate)
+    );
+    session.submit_local_input(3).unwrap();
+    host.fault = FaultKind::FailStepAt(1);
+    let err = session
+        .execute_advance_effectful(&mut host, &RepeatLastInputPredictor, &mut sink)
+        .unwrap_err();
+    assert!(matches!(
+        err.reconciled_before_abort,
+        Some(ReconcileOutcome::Replayed {
+            replayed_steps: 1,
+            ..
+        })
+    ));
+    assert_eq!(host.state, 303);
+    assert_eq!(session.effects().pending_len(), 1);
+    assert_eq!(
+        session.try_receive_remote_input(1, BeforeFrame(0), 2),
+        Err(RemoteInputError::Committed)
+    );
+    let mut bytes = vec![1];
+    let (_, anchor) = session
+        .export_confirmed_portable_checkpoint(&mut host, &mut bytes, &mut sink)
+        .unwrap();
+    session
+        .apply_portable_checkpoint(
+            &mut host,
+            &bytes,
+            Some(anchor),
+            CheckpointDelayPolicy::SeedWithDefault,
+            &mut sink,
+        )
+        .unwrap();
+    let delivered = session.effects_mut().drain_confirmed(CompletedTick(0));
+    assert_eq!(delivered.len(), 1);
+    assert_eq!(delivered[0].1, SimulationPass::Replay);
+    assert!(
+        session
+            .effects_mut()
+            .drain_confirmed(CompletedTick(0))
+            .is_empty()
+    );
+    session.record_desync_detected();
+    assert_eq!(session.status(), SessionStatus::Halted);
+    assert!(session.initialize_from_host(&mut host).is_err());
+}
+
+#[test]
+fn failed_forward_capture_reports_prior_reconciliation() {
+    let mut host = ToyBackend::new();
+    let mut session = RollbackSession::<ToySnap, i32>::new(default_cfg(), 0).unwrap();
+    session.initialize_from_host(&mut host).unwrap();
+    session.submit_local_input(1).unwrap();
+    session
+        .execute_advance(&mut host, &RepeatLastInputPredictor, &mut NoopTelemetrySink)
+        .unwrap();
+    assert!(session.receive_remote_input(1, BeforeFrame(0), 9));
+    session.submit_local_input(2).unwrap();
+    host.fault = FaultKind::FailCaptureNth(host.capture_calls + 2);
+    let abort = session
+        .execute_advance(&mut host, &RepeatLastInputPredictor, &mut NoopTelemetrySink)
+        .unwrap_err();
+    assert_eq!(abort.disposition, AbortDisposition::CleanPreMutation);
+    assert!(matches!(
+        abort.reconciled_before_abort,
+        Some(ReconcileOutcome::Replayed {
+            replayed_steps: 1,
+            ..
+        })
+    ));
+    assert_eq!(host.state, 310);
+    assert_eq!(host.frame, BeforeFrame(1));
+    assert_eq!(session.frontier().committed, Some(CompletedTick(0)));
+}
+
+#[test]
+fn failed_authoritative_rescue_poison_is_sticky() {
+    let mut host = ToyBackend::new();
+    let mut session = RollbackSession::<ToySnap, i32, reelback_core::SimulationPass>::new(
+        RollbackConfig {
+            mode: SessionMode::AuthoritativeState,
+            player_count: 1,
+            ..default_cfg()
+        },
+        0,
+    )
+    .unwrap();
+    session.initialize_from_host(&mut host).unwrap();
+    session.submit_local_input(1).unwrap();
+    session
+        .execute_advance_effectful(&mut host, &RepeatLastInputPredictor, &mut NoopTelemetrySink)
+        .unwrap();
+    let abort = session
+        .execute_authoritative_reconcile_effectful(
+            &mut host,
+            ScopeId::DEFAULT,
+            CompletedTick(0),
+            |_, b: &mut ToyBackend| {
+                b.state = 500;
+                b.fail_rescue_restore = true;
+                Err("patch")
+            },
+            &RepeatLastInputPredictor,
+            &mut NoopTelemetrySink,
+        )
+        .unwrap_err();
+    assert!(matches!(
+        abort.disposition,
+        AbortDisposition::WorldMutated { .. }
+    ));
+    assert_eq!(session.status(), SessionStatus::Poisoned);
+    assert!(session.initialize_from_host(&mut host).is_err());
+    assert!(session.frontier().committed.is_none());
 }

@@ -61,12 +61,16 @@ impl<E> ConfirmedEffectQueue<E> {
     /// Atomically replaces the pending suffix `[restore_frame..]` with staged replay effects.
     pub fn commit_staged(&mut self, restore_frame: BeforeFrame) {
         self.pending.retain(|id, _| id.frame < restore_frame);
-        let staged = core::mem::take(&mut self.staged);
-        for (id, eff) in staged {
+        self.publish_staged();
+    }
+    pub(super) fn publish_staged(&mut self) {
+        let mut staged = core::mem::take(&mut self.staged);
+        for (id, eff) in staged.drain(..) {
             if !self.is_already_delivered(id) {
                 self.pending.insert(id, eff);
             }
         }
+        self.staged = staged;
     }
 
     /// Discards staged replay effects on abort, preserving pre-plan `pending` and delivered watermark.
@@ -136,6 +140,11 @@ impl<E> ConfirmedEffectQueue<E> {
         self.staged.clear();
     }
 
+    pub(super) fn retain_confirmed(&mut self, confirmed: Option<CompletedTick>) {
+        self.staged.clear();
+        self.pending
+            .retain(|id, _| confirmed.is_some_and(|t| id.frame.get() <= t.get()));
+    }
     /// Discards unconfirmed pending/staged effects while advancing or preserving the delivered
     /// watermark across a forward same-epoch checkpoint catch-up so already-delivered irreversible
     /// side effects are never re-emitted.
