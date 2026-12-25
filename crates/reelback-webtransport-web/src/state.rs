@@ -318,7 +318,7 @@ pub enum WorkerEvent {
     },
 }
 
-/// Outcome of pre-flight send validation used by [`crate::WebTransportWebDriver`] on Wasm32.
+/// Outcome of pre-flight send validation used by `WebTransportWebDriver` on Wasm32.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PreparedSend {
     /// Message is valid and must be posted to the Dedicated Web Worker.

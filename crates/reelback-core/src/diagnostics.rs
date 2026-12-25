@@ -1,5 +1,9 @@
 //! Zero-cost telemetry sink, desync forensics DTOs, and NetDbg snapshot types.
 
+use alloc::collections::BTreeMap;
+
+use reelback_wire::{ComponentId, FieldBitStats, StateEncoding};
+
 use crate::identity::PeerId;
 use crate::timeline::{BeforeFrame, CompletedTick, VerificationFrontier};
 
@@ -88,6 +92,15 @@ pub enum TelemetryEvent {
         /// Dropped payload size in bytes.
         bytes: usize,
     },
+    /// One replicated component state record was packed onto the wire (NetDbg bit accounting).
+    ComponentEncoded {
+        /// Component protocol identifier.
+        component: ComponentId,
+        /// Wire encoding mode (`0` = Full, `1` = FieldMask, `2` = Residual).
+        encoding: u8,
+        /// Exact wire bits written for this component payload.
+        bits: u32,
+    },
 }
 
 /// Zero-cost observability hook (default [`NoopTelemetrySink`] inlines away completely).
@@ -103,4 +116,167 @@ pub struct NoopTelemetrySink;
 impl TelemetrySink for NoopTelemetrySink {
     #[inline(always)]
     fn on_event(&mut self, _event: TelemetryEvent) {}
+}
+
+/// Aggregated per-component wire bit statistics collected by [`NetDbgBitProfiler`] (M4.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct NetDbgComponentStats {
+    /// Total encoded records observed for this component.
+    pub record_count: u64,
+    /// Records encoded in `StateEncoding::Full` mode.
+    pub full_count: u64,
+    /// Records encoded in `StateEncoding::FieldMask` or `StateEncoding::Residual` mode.
+    pub delta_count: u64,
+    /// Cumulative wire payload bits across all records.
+    pub total_bits: u64,
+    /// Largest single record observed in bits.
+    pub max_record_bits: u32,
+}
+
+impl NetDbgComponentStats {
+    /// Average bits per record scaled by `100` (integer fixed-point `0.01 bit` precision).
+    #[must_use]
+    pub const fn avg_bits_x100(&self) -> u64 {
+        let Some(q) = (self.total_bits as u128)
+            .saturating_mul(100)
+            .checked_div(self.record_count as u128)
+        else {
+            return 0;
+        };
+        if q > (u64::MAX as u128) {
+            u64::MAX
+        } else {
+            q as u64
+        }
+    }
+}
+
+/// Opt-in NetDbg bit-accounting sink (`egui` / `Dear ImGui` / CLI overlay friendly, M4.3).
+///
+/// Implements [`TelemetrySink`] to passively aggregate per-component wire costs emitted by
+/// [`crate::ServerRoom`] / [`crate::MtuStateDatagramPacker`], and also stores optional deep
+/// per-field [`FieldBitStats`] snapshots from `reelback_wire::encode_component_*_profiled`.
+#[derive(Debug, Clone, Default)]
+pub struct NetDbgBitProfiler {
+    components: BTreeMap<ComponentId, NetDbgComponentStats>,
+    field_stats: BTreeMap<ComponentId, FieldBitStats>,
+    budget_drops: u64,
+    rollbacks: u64,
+    replay_steps: u64,
+}
+
+impl NetDbgBitProfiler {
+    /// Creates an empty NetDbg bit profiler.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            components: BTreeMap::new(),
+            field_stats: BTreeMap::new(),
+            budget_drops: 0,
+            rollbacks: 0,
+            replay_steps: 0,
+        }
+    }
+
+    /// Merges per-field [`FieldBitStats`] produced by profiled wire encoders into `component`.
+    pub fn record_field_stats(&mut self, component: ComponentId, stats: &FieldBitStats) {
+        self.field_stats.entry(component).or_default().merge(stats);
+    }
+
+    /// Returns aggregated component wire statistics for `component`.
+    #[must_use]
+    pub fn component_stats(&self, component: ComponentId) -> Option<&NetDbgComponentStats> {
+        self.components.get(&component)
+    }
+
+    /// Returns merged per-field wire bit breakdown for `component`, if recorded.
+    #[must_use]
+    pub fn field_stats(&self, component: ComponentId) -> Option<&FieldBitStats> {
+        self.field_stats.get(&component)
+    }
+
+    /// Iterates over all profiled components in deterministic `ComponentId` order.
+    pub fn iter_components(&self) -> impl Iterator<Item = (ComponentId, &NetDbgComponentStats)> {
+        self.components.iter().map(|(&id, s)| (id, s))
+    }
+
+    /// Total wire bits observed across all components.
+    #[must_use]
+    pub fn total_component_bits(&self) -> u64 {
+        self.components
+            .values()
+            .fold(0u64, |acc, s| acc.saturating_add(s.total_bits))
+    }
+
+    /// Total component records observed across all components.
+    #[must_use]
+    pub fn total_component_records(&self) -> u64 {
+        self.components
+            .values()
+            .fold(0u64, |acc, s| acc.saturating_add(s.record_count))
+    }
+
+    /// Cumulative budget drop count observed via telemetry.
+    #[inline]
+    #[must_use]
+    pub const fn budget_drops(&self) -> u64 {
+        self.budget_drops
+    }
+
+    /// Cumulative rollback executions observed via telemetry.
+    #[inline]
+    #[must_use]
+    pub const fn rollbacks(&self) -> u64 {
+        self.rollbacks
+    }
+
+    /// Cumulative rollback replay steps observed via telemetry.
+    #[inline]
+    #[must_use]
+    pub const fn replay_steps(&self) -> u64 {
+        self.replay_steps
+    }
+
+    /// Resets all accumulated counters.
+    pub fn reset(&mut self) {
+        self.components.clear();
+        self.field_stats.clear();
+        self.budget_drops = 0;
+        self.rollbacks = 0;
+        self.replay_steps = 0;
+    }
+}
+
+impl TelemetrySink for NetDbgBitProfiler {
+    fn on_event(&mut self, event: TelemetryEvent) {
+        match event {
+            TelemetryEvent::ComponentEncoded {
+                component,
+                encoding,
+                bits,
+            } => {
+                let entry = self.components.entry(component).or_default();
+                entry.record_count = entry.record_count.saturating_add(1);
+                if encoding == StateEncoding::Full as u8 {
+                    entry.full_count = entry.full_count.saturating_add(1);
+                } else {
+                    entry.delta_count = entry.delta_count.saturating_add(1);
+                }
+                entry.total_bits = entry.total_bits.saturating_add(u64::from(bits));
+                if bits > entry.max_record_bits {
+                    entry.max_record_bits = bits;
+                }
+            }
+            TelemetryEvent::BudgetDrop { .. } => {
+                self.budget_drops = self.budget_drops.saturating_add(1);
+            }
+            TelemetryEvent::RollbackExecuted { steps, .. } => {
+                self.rollbacks = self.rollbacks.saturating_add(1);
+                self.replay_steps = self.replay_steps.saturating_add(u64::from(steps));
+            }
+            TelemetryEvent::RollbackAborted { .. }
+            | TelemetryEvent::ReconciliationApplied { .. }
+            | TelemetryEvent::DesyncDetected { .. } => {}
+        }
+    }
 }

@@ -276,7 +276,7 @@ impl<S, I: Clone + PartialEq, E> RollbackSession<S, I, E> {
         self.total_replay_steps
     }
 
-    /// Local player's sent input history for [`pack_adaptive_input_bundle`].
+    /// Local player's sent input history for [`super::pack_adaptive_input_bundle`].
     #[inline]
     #[must_use]
     pub const fn local_sent_history(&self) -> &BTreeMap<BeforeFrame, I> {

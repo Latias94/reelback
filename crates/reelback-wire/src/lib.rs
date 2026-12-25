@@ -35,9 +35,12 @@ pub use quant::{
     validate_quat_smallest_three_u32, validate_quat_smallest_three_u64, validate_unit_i16,
 };
 pub use schema::{
-    ComponentId, ComponentSchema, FieldDesc, FieldKind, ReplicateShadow, SchemaFingerprint,
-    StateEncoding, ViewMask, decode_component, diff_component_words, encode_component_delta,
-    encode_component_delta_prevalidated, encode_component_full, encode_component_full_prevalidated,
+    ComponentId, ComponentSchema, FieldBitStats, FieldDesc, FieldKind, ReplicateShadow,
+    SchemaFingerprint, StateEncoding, ViewMask, decode_component, diff_component_words,
+    encode_component_delta, encode_component_delta_prevalidated,
+    encode_component_delta_prevalidated_profiled, encode_component_delta_profiled,
+    encode_component_full, encode_component_full_prevalidated,
+    encode_component_full_prevalidated_profiled, encode_component_full_profiled,
     mask_unused_high_bits, measure_component_delta, measure_component_full,
     validate_component_words, validate_component_words_for_view,
 };

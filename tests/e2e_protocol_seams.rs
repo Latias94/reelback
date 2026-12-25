@@ -18,12 +18,14 @@ use baryx_3d::{
 };
 use reelback::RoomPreset;
 use reelback::core::{
-    BeforeFrame, CompletedTick, ConfirmationCutPart, ConfirmationCutTracker, EntityKey,
-    FastAckMessage, Lane, NetworkEntityId, NonDestructiveOutcome, NonDestructiveReconcile,
-    NoopTelemetrySink, OutboundMessage, PeerId, PeerReplicationState, PollBudget,
-    ReconcileKinematics, RepeatLastInputPredictor, RollbackBackend, RollbackSession,
-    ScopeEpochTracker, ScopeId, SessionConfigError, SessionEntitySlot, SessionStatus, ShadowTable,
-    Timestamp, TransportDriver, TransportEvent,
+    BeforeFrame, ClientRoom, ClientRoomConfig, ClientRoomEvent, CompletedTick, ConfirmationCutPart,
+    ConfirmationCutTracker, EntityKey, FastAckMessage, InMemoryConfig, InMemoryServerDriver,
+    InterpTransformSample, Lane, NetDbgBitProfiler, NetworkEntityId, NonDestructiveOutcome,
+    NonDestructiveReconcile, NoopTelemetrySink, OutboundMessage, PeerId, PeerReplicationState,
+    PollBudget, PriorityCandidate, ReconcileKinematics, RepeatLastInputPredictor, RollbackBackend,
+    RollbackSession, ScopeEpochTracker, ScopeId, SequentialAuthHook, ServerRoom, ServerRoomConfig,
+    SessionConfigError, SessionEntitySlot, SessionStatus, ShadowTable, Timestamp, TransportDriver,
+    TransportEvent, compute_base_relevance,
 };
 use reelback::wire::{
     BitReader, BitWriter, BudgetTracker, ComponentSchema, DecodeBudget, DyadicAxisConfig,
@@ -951,4 +953,256 @@ fn e2e_multipart_confirmation_cut_residual_dropped_ack_and_baseline_missing_reco
     assert_eq!(cli_history.get(&(actor_key, rev3)), Some(&act3_words));
 
     cli_sess.close(&mut cli_host);
+}
+
+#[test]
+fn e2e_m4_listen_server_host_and_impaired_remote_client_converge_under_single_mux() {
+    let (schemas, comp_id) = build_schemas();
+
+    // 1. Mount TWO heterogeneous transports into ONE ServerRoom TransportMux:
+    //    - InMemoryServerDriver for Host Player 0 (zero-network Listen-Server local client)
+    //    - SimNetwork bad_wifi_chaos (~150 ms RTT, burst loss, reorder, dup) for Remote Player 1
+    let mem_srv =
+        InMemoryServerDriver::new(InMemoryConfig::default(), SequentialAuthHook::default());
+    let mem_connector = mem_srv.connector();
+
+    let sim = SimNetwork::new(0x4D34_C0DE);
+    let sim_srv_drv = sim.create_endpoint();
+    let sim_cli_drv = sim.create_endpoint();
+    let _ = sim.connect_pair(
+        &sim_srv_drv,
+        &sim_cli_drv,
+        LinkProfile::bad_wifi_chaos(),
+        LinkProfile::bad_wifi_chaos(),
+    );
+
+    let mut server = ServerRoom::new(
+        schemas.clone(),
+        ServerRoomConfig {
+            max_datagram_bytes: 340, // tight MTU to exercise priority accumulation across 12 entities
+            ..ServerRoomConfig::default()
+        },
+    );
+    server.add_driver(Box::new(mem_srv));
+    server.add_driver(Box::new(sim_srv_drv));
+
+    let mut host_client = ClientRoom::new(
+        mem_connector.connect_local_client(Vec::new()),
+        schemas.clone(),
+        ClientRoomConfig::default(),
+    );
+    let mut remote_client =
+        ClientRoom::new(sim_cli_drv, schemas.clone(), ClientRoomConfig::default());
+
+    let mut s_evs = Vec::new();
+    let mut h_evs = Vec::new();
+    let mut r_evs = Vec::new();
+    let mut profiler = NetDbgBitProfiler::new();
+
+    let entities: Vec<EntityKey> = (1..=12u64)
+        .map(|i| EntityKey::new(NetworkEntityId::new(100 + i).unwrap(), 0))
+        .collect();
+
+    // Phase 1: Establish transport connections while both remain in `PeerStage::Loading`.
+    let mut now_us = 0u64;
+    for _ in 0..20 {
+        now_us += 16_667;
+        let now = Timestamp::from_micros(now_us);
+        server.poll(now, PollBudget::default(), &mut s_evs);
+        host_client.poll(now, PollBudget::default(), &mut h_evs);
+        remote_client.poll(now, PollBudget::default(), &mut r_evs);
+        if host_client.session_id().is_some() && remote_client.session_id().is_some() {
+            break;
+        }
+    }
+    assert_eq!(server.peer_count(), 2);
+    assert_eq!(server.in_game_peer_count(), 0);
+
+    // Signal InGame on BOTH Host and Remote clients!
+    host_client.signal_in_game().unwrap();
+    remote_client.signal_in_game().unwrap();
+
+    // Phase 2: Run 150 ticks (2.5 s at 60 Hz) moving all 12 entities smoothly; feed remote client
+    // updates into `SnapshotInterpolationBuffer` and measure RTT via clock pings.
+    let mut remote_delta_count = 0usize;
+    let mut host_delta_count = 0usize;
+    for tick in 1..=150u64 {
+        now_us += 16_667;
+        let now = Timestamp::from_micros(now_us);
+
+        // Update 12 entities smoothly for first 120 ticks, then hold steady for final 30 ticks so
+        // the impaired ~150ms burst-loss remote link cleanly converges on the exact final words!
+        let sim_step = tick.min(120);
+        for (idx, &ent) in entities.iter().enumerate() {
+            let x = (idx as f64) * 4.0 + (sim_step as f64) * 0.125;
+            let words = pack_dyadic_i64_words([
+                q_abs_from_f64(x, POS_AXIS.frac_bits).unwrap(),
+                q_abs_from_f64(1.0, POS_AXIS.frac_bits).unwrap(),
+                q_abs_from_f64(-(idx as f64), POS_AXIS.frac_bits).unwrap(),
+            ]);
+            server
+                .upsert_component(ent, comp_id, CompletedTick(tick), &words, false)
+                .unwrap();
+        }
+
+        s_evs.clear();
+        server.poll(now, PollBudget::default(), &mut s_evs);
+
+        let _ = server
+            .broadcast_tick(
+                CompletedTick(tick),
+                now,
+                |_session, _peer, vis, cands| {
+                    for (idx, &ent) in entities.iter().enumerate() {
+                        vis.push((ent, ViewMask::PUBLIC));
+                        let dist_sq = ((idx as u64) * 15).pow(2);
+                        cands.push(PriorityCandidate {
+                            entity: ent,
+                            component: comp_id,
+                            view: ViewMask::PUBLIC,
+                            base_relevance: compute_base_relevance(
+                                dist_sq,
+                                100 * 100,
+                                64,
+                                500,
+                                idx == 0,
+                            ),
+                            spawn_gen: 0,
+                        });
+                    }
+                },
+                &mut profiler,
+            )
+            .unwrap();
+
+        if tick % 20 == 0 {
+            let _ = host_client.send_clock_ping(now);
+            let _ = remote_client.send_clock_ping(now);
+        }
+
+        h_evs.clear();
+        host_client.poll(now, PollBudget::default(), &mut h_evs);
+        for ev in &h_evs {
+            if let ClientRoomEvent::ComponentUpdated {
+                encoding: StateEncoding::Residual,
+                ..
+            } = ev
+            {
+                host_delta_count += 1;
+            }
+        }
+
+        r_evs.clear();
+        remote_client.poll(now, PollBudget::default(), &mut r_evs);
+        for ev in &r_evs {
+            if let ClientRoomEvent::ComponentUpdated {
+                entity,
+                component,
+                rev,
+                tick: rec_tick,
+                encoding,
+                ..
+            } = *ev
+            {
+                if encoding == StateEncoding::Residual {
+                    remote_delta_count += 1;
+                }
+                if let Some(words) = remote_client.component_words_at_rev(entity, component, rev) {
+                    let qx = (u64::from(words[0]) | (u64::from(words[1]) << 32)) as i64;
+                    let px = q_abs_to_f64(qx, POS_AXIS.frac_bits);
+                    let vx = if rec_tick.get() < 120 { 7.5 } else { 0.0 };
+                    remote_client.interpolation_mut().push_sample(
+                        entity,
+                        InterpTransformSample {
+                            tick: rec_tick,
+                            position_f64: [px, 1.0, 0.0],
+                            linear_velocity: [vx, 0.0, 0.0],
+                            ..Default::default()
+                        },
+                    );
+                }
+            }
+        }
+    }
+
+    assert_eq!(server.in_game_peer_count(), 2);
+    assert_eq!(host_client.spawned_entity_count(), 12);
+    assert_eq!(remote_client.spawned_entity_count(), 12);
+    assert!(host_delta_count > 50, "host must enter Residual delta mode");
+    assert!(
+        remote_delta_count > 20,
+        "remote impaired client must advance baselines and receive Residual deltas"
+    );
+    assert!(
+        remote_client.rtt().srtt_us().unwrap_or(0) > 80_000,
+        "remote client RTT must reflect ~150 ms impaired link"
+    );
+    assert_eq!(
+        host_client.rtt().srtt_us(),
+        Some(16_667),
+        "host local client RTT must equal exact 1-tick 60 Hz cadence"
+    );
+    assert!(profiler.total_component_bits() > 0);
+
+    // Verify exact final convergence on EVERY entity for BOTH Host and Remote clients!
+    for (idx, &ent) in entities.iter().enumerate() {
+        let expected_x = (idx as f64) * 4.0 + 120.0 * 0.125;
+        let expected = pack_dyadic_i64_words([
+            q_abs_from_f64(expected_x, POS_AXIS.frac_bits).unwrap(),
+            q_abs_from_f64(1.0, POS_AXIS.frac_bits).unwrap(),
+            q_abs_from_f64(-(idx as f64), POS_AXIS.frac_bits).unwrap(),
+        ]);
+        assert_eq!(
+            host_client.latest_component_words(ent, comp_id),
+            Some(expected.as_slice()),
+            "host mismatch on entity {idx}"
+        );
+        assert_eq!(
+            remote_client.latest_component_words(ent, comp_id),
+            Some(expected.as_slice()),
+            "remote mismatch on entity {idx}"
+        );
+        let sampled = remote_client
+            .interpolation()
+            .sample_at(ent, 150, 0.5, 1.0 / 60.0)
+            .expect("remote interpolation sample must exist");
+        assert!((sampled.position_f64[0] - expected_x).abs() < 0.02);
+    }
+
+    // Phase 3: Global despawn of half the entities -> zero ghosts remain on both clients!
+    for &ent in &entities[6..] {
+        server.despawn_entity(ent);
+    }
+    for tick in 151..=180u64 {
+        now_us += 16_667;
+        let now = Timestamp::from_micros(now_us);
+        server.poll(now, PollBudget::default(), &mut s_evs);
+        let _ = server
+            .broadcast_tick(
+                CompletedTick(tick),
+                now,
+                |_, _, vis, _| {
+                    for &ent in &entities[..6] {
+                        vis.push((ent, ViewMask::PUBLIC));
+                    }
+                },
+                &mut profiler,
+            )
+            .unwrap();
+        host_client.poll(now, PollBudget::default(), &mut h_evs);
+        remote_client.poll(now, PollBudget::default(), &mut r_evs);
+    }
+    assert_eq!(host_client.spawned_entity_count(), 6);
+    assert_eq!(remote_client.spawned_entity_count(), 6);
+    for &ent in &entities[6..] {
+        assert!(!host_client.is_entity_spawned(ent));
+        assert!(!remote_client.is_entity_spawned(ent));
+        assert!(remote_client.latest_component_words(ent, comp_id).is_none());
+        assert!(
+            remote_client
+                .interpolation()
+                .sample_at(ent, 180, 0.0, 1.0 / 60.0)
+                .is_none()
+        );
+    }
 }

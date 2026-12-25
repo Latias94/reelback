@@ -338,7 +338,7 @@ impl SettledPrefixLog {
         }
     }
 
-    /// Resets the log to a fresh prefix anchor (e.g. `[0u8; 32]` or an exported [`CheckpointAnchor`]).
+    /// Resets the log to a fresh prefix anchor (e.g. `[0u8; 32]` or an exported [`super::CheckpointAnchor`]).
     pub fn reset_with_prefix(&mut self, prefix: [u8; 32]) {
         self.entries.clear();
         self.origin_prefix = prefix;

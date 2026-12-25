@@ -615,6 +615,8 @@ pub struct SentRecordMeta {
     pub entity: EntityKey,
     /// Target component.
     pub component: ComponentId,
+    /// Baseline shadow revision referenced by delta encoding (`0` when `is_full == true`).
+    pub base_rev: u64,
     /// Shadow revision transmitted.
     pub rev: u64,
     /// Tick transmitted.
@@ -704,6 +706,14 @@ impl PeerReplicationState {
     #[must_use]
     pub const fn peer(&self) -> PeerId {
         self.peer
+    }
+
+    /// Returns the monotonic `batch_id` that will be assigned to the next committed batch,
+    /// enabling two-phase datagram packing before transport `try_send` succeeds.
+    #[inline]
+    #[must_use]
+    pub const fn peek_next_batch_id(&self) -> u32 {
+        self.next_batch_id
     }
 
     /// Returns the peer's current acknowledged baseline for `(entity, component)`.
@@ -893,13 +903,13 @@ impl PeerReplicationState {
         let maybe_base = base.and_then(|b| {
             let handle = b.acked_history?;
             let words = shadow_entry.lookup_history(handle)?;
-            Some((words, b.acked_view_mask))
+            Some((words, b.acked_view_mask, b.acked_rev))
         });
 
-        let encoding = if let Some((base_words, acked_view)) = maybe_base {
-            if acked_view == ViewMask::NONE {
+        let (encoding, base_rev) = if let Some((base_words, acked_view, acked_rev)) = maybe_base {
+            if acked_view == ViewMask::NONE || acked_rev == 0 {
                 encode_component_full_prevalidated(schema, current_words, current_view, writer)?;
-                StateEncoding::Full
+                (StateEncoding::Full, 0)
             } else {
                 let _ = encode_component_delta_prevalidated(
                     schema,
@@ -910,16 +920,17 @@ impl PeerReplicationState {
                     true,
                     writer,
                 )?;
-                StateEncoding::Residual
+                (StateEncoding::Residual, acked_rev)
             }
         } else {
             encode_component_full_prevalidated(schema, current_words, current_view, writer)?;
-            StateEncoding::Full
+            (StateEncoding::Full, 0)
         };
 
         let meta = SentRecordMeta {
             entity,
             component,
+            base_rev,
             rev: shadow_entry.latest_rev,
             tick: shadow_entry.latest_tick,
             history: shadow_entry.latest_handle,

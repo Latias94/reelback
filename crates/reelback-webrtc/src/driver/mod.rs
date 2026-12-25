@@ -1,4 +1,4 @@
-//! Sans-IO WebRTC (ICE-Lite + DTLS + SCTP) [`TransportDriver`] built on `str0m`
+//! Sans-IO WebRTC (ICE-Lite + DTLS + SCTP) [`reelback_core::TransportDriver`] built on `str0m`
 //! (ADR-0001, ADR-0003).
 
 mod endpoints;
@@ -61,7 +61,7 @@ pub struct WebRtcConfig {
     pub handshake_timeout_us: u64,
     /// Maximum queued outbound UDP datagrams (top 25% reserved for STUN/DTLS/control packets).
     pub max_outbound_datagrams: usize,
-    /// Hard cap on queued inbound [`TransportEvent`]s (must be `>= 4`).
+    /// Hard cap on queued inbound [`reelback_core::TransportEvent`]s (must be `>= 4`).
     pub max_pending_events: usize,
     /// Statistics emission interval in milliseconds (`0` disables periodic `PeerStats`).
     pub stats_interval_ms: u64,
@@ -90,7 +90,7 @@ pub enum WebRtcError {
     InvalidConfig(&'static str),
     /// Server reached `WebRtcConfig::max_sessions` or event queue saturation.
     SessionLimitReached,
-    /// SDP string exceeded [`MAX_SDP_BYTES`] or failed SDP parsing/negotiation.
+    /// SDP string exceeded [`crate::protocol::MAX_SDP_BYTES`] or failed SDP parsing/negotiation.
     InvalidSdp(String),
     /// Local host ICE candidate construction failed.
     InvalidCandidate(String),

@@ -1,4 +1,4 @@
-//! Isolated Sans-IO WebRTC (ICE-Lite + DTLS + SCTP) 3-lane [`TransportDriver`] for Reelback
+//! Isolated Sans-IO WebRTC (ICE-Lite + DTLS + SCTP) 3-lane [`reelback_core::TransportDriver`] for Reelback
 //! built on `str0m` (`rust-crypto` feature; zero `tokio`, zero `openssl-sys`, zero `web-sys`)
 //! (ADR-0001, ADR-0003).
 //!

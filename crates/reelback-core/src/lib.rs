@@ -23,19 +23,37 @@ extern crate std;
 
 pub mod diagnostics;
 pub mod identity;
+pub mod interp;
+pub mod memory_transport;
+pub mod priority;
 pub mod relay;
 pub mod replication;
 pub mod rollback;
+pub mod room;
 pub mod timeline;
 pub mod transport;
 
 pub use diagnostics::{
-    DesyncReport, NetDbgSnapshot, NoopTelemetrySink, StageDigestEntry, TelemetryEvent,
-    TelemetrySink,
+    DesyncReport, NetDbgBitProfiler, NetDbgComponentStats, NetDbgSnapshot, NoopTelemetrySink,
+    StageDigestEntry, TelemetryEvent, TelemetrySink,
 };
 pub use identity::{
     AuthorityBinding, EffectId, EntityKey, NetworkEntityId, PeerId, PeerProjection, ScopeId,
     SessionEntitySlot, SessionId, SpawnKey,
+};
+pub use interp::{
+    EntityInterpTrack, InterpConfig, InterpOutput, InterpTransformSample, SmoothingAction,
+    SnapshotInterpolationBuffer,
+};
+pub use memory_transport::{
+    InMemoryClientDriver, InMemoryConfig, InMemoryConnector, InMemoryServerDriver,
+};
+pub use priority::{
+    DecodedBatchHeader, DecodedRecordAction, MAX_SINGLE_RECORD_BYTES, MtuStateDatagramPacker,
+    PackedBatchSummary, PreparedRecordTelemetry, PriorityAccumulator, PriorityCandidate,
+    RecordApplyOutcome, STATE_BATCH_HEADER_BYTES, STATE_RECORD_PREFIX_BYTES, ScheduledRecord,
+    ScopeLifecycleCmd, ScopedEntities, ScopedEntityPhase, StateBatchDecodeScratch, StateBatchSink,
+    WIRE_TAG_STATE_BATCH, compute_base_relevance, decode_state_batch_datagram,
 };
 pub use reelback_wire as wire;
 pub use relay::{
@@ -60,6 +78,12 @@ pub use rollback::{
     RollbackSession, SessionConfigError, SessionMode, SessionStatus, SettledPrefixEntry,
     SettledPrefixLog, SnapshotRing, SubmitInputError, first_divergent_stage,
     pack_adaptive_input_bundle,
+};
+pub use room::{
+    ClientRoom, ClientRoomConfig, ClientRoomEvent, PeerStage, SCHEMA_MISMATCH_DISCONNECT_CODE,
+    ServerRoom, ServerRoomConfig, ServerRoomEvent, WIRE_TAG_CLIENT_IN_GAME, WIRE_TAG_CLIENT_INPUT,
+    WIRE_TAG_CLOCK_PING, WIRE_TAG_CLOCK_PONG, WIRE_TAG_FAST_ACK, WIRE_TAG_SCOPE_ACK,
+    WIRE_TAG_SCOPE_LIFECYCLE,
 };
 pub use timeline::{
     BeforeFrame, ClockDilationController, CompletedTick, InputDelayController, RttEstimator,

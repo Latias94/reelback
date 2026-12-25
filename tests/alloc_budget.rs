@@ -14,9 +14,12 @@ use baryx_3d::{
     World3d,
 };
 use reelback::core::{
-    BeforeFrame, CompletedTick, EntityKey, FastAckMessage, NetworkEntityId, NonDestructiveOutcome,
-    NonDestructiveReconcile, PeerId, PeerReplicationState, ReconcileKinematics, RollbackBackend,
-    ShadowTable,
+    BeforeFrame, CompletedTick, DecodedRecordAction, EntityKey, FastAckMessage, InterpConfig,
+    InterpTransformSample, MtuStateDatagramPacker, NetworkEntityId, NonDestructiveOutcome,
+    NonDestructiveReconcile, PeerId, PeerReplicationState, PriorityAccumulator, PriorityCandidate,
+    ReconcileKinematics, RecordApplyOutcome, RollbackBackend, ScopedEntities, ShadowTable,
+    SnapshotInterpolationBuffer, StateBatchDecodeScratch, StateBatchSink,
+    decode_state_batch_datagram,
 };
 use reelback::wire::{
     BitMeasure, BitReader, BitWriter, BudgetTracker, ComponentSchema, DecodeBudget,
@@ -472,6 +475,202 @@ fn check_iris_fanout_warm_zero_alloc() {
     );
 }
 
+struct WarmZeroAllocDecodeSink {
+    /// Stores `(rev, words)` in a pre-allocated ring per entity so `base_rev` lookup is authentic
+    /// AND strictly zero-allocation.
+    baselines: BTreeMap<(EntityKey, reelback::wire::ComponentId), (u64, Vec<u32>)>,
+    applied_count: usize,
+}
+
+impl StateBatchSink for WarmZeroAllocDecodeSink {
+    fn load_baseline(
+        &mut self,
+        entity: EntityKey,
+        component: reelback::wire::ComponentId,
+        base_rev: u64,
+        out_words: &mut Vec<u32>,
+    ) -> bool {
+        if let Some((rev, words)) = self.baselines.get(&(entity, component))
+            && *rev == base_rev
+        {
+            out_words.clear();
+            out_words.extend_from_slice(words);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn on_record(
+        &mut self,
+        _batch_id: u32,
+        entity: EntityKey,
+        _spawn_gen: u64,
+        component: reelback::wire::ComponentId,
+        record_rev: u64,
+        _view: ViewMask,
+        _tick: CompletedTick,
+        action: DecodedRecordAction,
+        decoded_words: &[u32],
+    ) -> RecordApplyOutcome {
+        if let DecodedRecordAction::Applied(_) = action
+            && let Some((rev, slot)) = self.baselines.get_mut(&(entity, component))
+        {
+            *rev = record_rev;
+            slot.clear();
+            slot.extend_from_slice(decoded_words);
+            self.applied_count += 1;
+            RecordApplyOutcome::Applied
+        } else {
+            RecordApplyOutcome::Rejected
+        }
+    }
+}
+
+fn check_m4_priority_packer_decode_and_interp_zero_alloc() {
+    let schema = ComponentSchema::new("HotTransform", 1, &HOT_SCHEMA_FIELDS).unwrap();
+    let comp_id = schema.id();
+    let mut table = SchemaTable::new();
+    table.register(schema).unwrap();
+
+    let mut shadow = ShadowTable::new();
+    let entities: Vec<EntityKey> = (1..=32u64)
+        .map(|id| EntityKey::new(NetworkEntityId::new(id).unwrap(), 0))
+        .collect();
+    let visible: Vec<(EntityKey, ViewMask)> =
+        entities.iter().map(|&e| (e, ViewMask::PUBLIC)).collect();
+    let candidates: Vec<PriorityCandidate> = entities
+        .iter()
+        .enumerate()
+        .map(|(i, &e)| PriorityCandidate {
+            entity: e,
+            component: comp_id,
+            view: ViewMask::PUBLIC,
+            base_relevance: 500 + (i as u32) * 10,
+            spawn_gen: (i as u64) + 1,
+        })
+        .collect();
+
+    let mut scoped = ScopedEntities::new();
+    scoped.reserve_scratch(32);
+    scoped.sync_visible(&visible);
+
+    let mut peer = PeerReplicationState::new(PeerId(1));
+    peer.reserve_batch_ring_capacity(64);
+    let mut priority = PriorityAccumulator::new();
+    priority.reserve_scratch(32);
+    let mut packer = MtuStateDatagramPacker::new();
+    packer.reserve_candidates(32);
+    let mut decode_scratch = StateBatchDecodeScratch::with_capacity(8);
+    let mut sink = WarmZeroAllocDecodeSink {
+        baselines: BTreeMap::new(),
+        applied_count: 0,
+    };
+    let mut interp = SnapshotInterpolationBuffer::new(InterpConfig::default());
+    let mut datagram = [0u8; 2560];
+
+    // Warm all shadow entries, baselines, priority entries, and interpolation tracks once.
+    for (idx, &e) in entities.iter().enumerate() {
+        let w = pack_hot_words([idx as i64 * 1024, 512, 0], 100, 10);
+        let rev = shadow
+            .upsert(&table, e, comp_id, CompletedTick(0), &w, false)
+            .unwrap();
+        sink.baselines.insert((e, comp_id), (rev, w.to_vec()));
+        interp.push_sample(
+            e,
+            InterpTransformSample {
+                tick: CompletedTick(0),
+                position_f64: [idx as f64, 0.5, 0.0],
+                ..Default::default()
+            },
+        );
+    }
+    let warm_summary = packer
+        .pack_for_peer(
+            &shadow,
+            &table,
+            &mut peer,
+            &mut priority,
+            &candidates,
+            CompletedTick(0),
+            2560,
+            &mut datagram,
+            |_, _, _| {},
+        )
+        .unwrap();
+    assert_eq!(warm_summary.record_count, 32);
+    assert_eq!(peer.on_state_ack(warm_summary.batch_id, u64::MAX), 32);
+
+    // Steady-state M4 loop: sync_visible + upsert + PriorityAccumulator + MtuStateDatagramPacker
+    // + decode_state_batch_datagram + on_state_ack + SnapshotInterpolationBuffer MUST perform 0 allocs!
+    let (_, allocs, bytes) = measure_allocs(|| {
+        for tick in 1..=24u64 {
+            scoped.sync_visible(&visible);
+            for idx in 0..8usize {
+                let target = (idx * 3 + tick as usize) % entities.len();
+                let w = pack_hot_words(
+                    [target as i64 * 1024 + tick as i64 * 8, 512, 0],
+                    100 - (tick as u32 % 4),
+                    10,
+                );
+                shadow
+                    .upsert(
+                        &table,
+                        entities[target],
+                        comp_id,
+                        CompletedTick(tick),
+                        &w,
+                        false,
+                    )
+                    .unwrap();
+            }
+            let summary = packer
+                .pack_for_peer(
+                    &shadow,
+                    &table,
+                    &mut peer,
+                    &mut priority,
+                    &candidates,
+                    CompletedTick(tick),
+                    1200,
+                    &mut datagram,
+                    |_, _, _| {},
+                )
+                .unwrap();
+            assert_eq!(summary.record_count, 8);
+            let mut budget = BudgetTracker::new(DecodeBudget::default());
+            sink.applied_count = 0;
+            let (hdr, mask) = decode_state_batch_datagram(
+                &table,
+                &datagram[..summary.bytes_written],
+                &mut budget,
+                &mut decode_scratch,
+                &mut sink,
+            )
+            .unwrap();
+            assert_eq!(sink.applied_count, 8);
+            assert_eq!(peer.on_state_ack(hdr.batch_id, mask), 8);
+
+            for (idx, &e) in entities.iter().enumerate() {
+                assert!(interp.push_sample(
+                    e,
+                    InterpTransformSample {
+                        tick: CompletedTick(tick),
+                        position_f64: [idx as f64 + tick as f64 * 0.1, 0.5, 0.0],
+                        ..Default::default()
+                    }
+                ));
+                let _ = interp.sample_at(e, tick + 1, 0.5, 1.0 / 60.0).unwrap();
+            }
+        }
+    });
+
+    assert_eq!(
+        allocs, 0,
+        "warm M4 priority/MTU/decode/interp hot paths must perform 0 heap allocations (saw {allocs} allocs, {bytes} bytes)"
+    );
+}
+
 /// Single test entry so `#[global_allocator]` counting has zero concurrent `libtest` thread noise
 /// under both `cargo nextest` and single-process `cargo test --test alloc_budget`.
 #[test]
@@ -479,5 +678,6 @@ fn all_hot_paths_are_zero_allocation() {
     check_wire_bitcodec_schema_and_fast_ack_zero_alloc();
     check_shadow_table_warm_upsert_zero_alloc();
     check_iris_fanout_warm_zero_alloc();
+    check_m4_priority_packer_decode_and_interp_zero_alloc();
     check_baryx3d_warm_cow_and_sleeping_reconcile_zero_alloc();
 }

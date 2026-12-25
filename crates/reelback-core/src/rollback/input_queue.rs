@@ -69,7 +69,7 @@ impl<I: Clone + PartialEq> InputQueue<I> {
         }
     }
 
-    /// Resets the queue cleanly to `new_floor` (e.g. after applying a [`PortableCheckpoint`]).
+    /// Resets the queue cleanly to `new_floor` (e.g. after applying a [`super::PortableCheckpoint`]).
     pub fn reset(&mut self, new_floor: BeforeFrame) {
         self.floor_frame = new_floor;
         self.confirmed_contiguous = None;

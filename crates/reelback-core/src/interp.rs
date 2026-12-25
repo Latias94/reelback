@@ -1,0 +1,500 @@
+//! Remote entity `SnapshotInterpolationBuffer` with configurable `SmoothingAction`,
+//! bounded extrapolation, `teleport_epoch`, and `MaxSmoothingDistance` anti-rubberband cut
+//! (M4.2, ADR-0004).
+//!
+//! Strictly isolated in presentation space (never mutates simulation state) and uses double-precision
+//! `f64` world positions so 100 km open-world remote interpolation stays jitter-free.
+
+use alloc::collections::BTreeMap;
+use alloc::vec::Vec;
+
+use crate::identity::EntityKey;
+use crate::timeline::CompletedTick;
+
+/// Interpolation policy applied when sampling remote non-predicted entities (Unity DOTS Netcode
+/// `SmoothingAction` equivalent).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SmoothingAction {
+    /// Discrete snap to the latest sample at or behind target render time (no blending).
+    Clamp,
+    /// Smooth linear position + shortest-path quaternion NLERP strictly within `[from, to]`.
+    Interpolate,
+    /// Smooth interpolation within `[from, to]`, plus bounded linear extrapolation up to
+    /// `max_extrapolation_ticks` (clamped internally to `<= 8`) when packets arrive late.
+    InterpolateAndExtrapolate {
+        /// Maximum ticks allowed to extrapolate beyond the newest received sample (`0..=8`).
+        max_extrapolation_ticks: u8,
+    },
+}
+
+/// Configuration governing [`EntityInterpTrack`] and [`SnapshotInterpolationBuffer`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct InterpConfig {
+    /// Target render delay behind authoritative head tick (typically `2..=3` ticks).
+    pub interpolation_delay_ticks: u16,
+    /// Blending / bounded extrapolation policy.
+    pub smoothing_action: SmoothingAction,
+    /// Maximum spatial displacement (meters) between two consecutive samples before automatically
+    /// cutting interpolation and snapping directly (prevents teleport rubberbanding across maps).
+    pub max_smoothing_distance_m: f64,
+    /// Fixed sample ring capacity per entity (`>= 2`, default `16`).
+    pub ring_capacity: usize,
+}
+
+impl Default for InterpConfig {
+    fn default() -> Self {
+        Self {
+            interpolation_delay_ticks: 2,
+            smoothing_action: SmoothingAction::InterpolateAndExtrapolate {
+                max_extrapolation_ticks: 2,
+            },
+            max_smoothing_distance_m: 4.0,
+            ring_capacity: 16,
+        }
+    }
+}
+
+/// One authoritative remote transform snapshot stored in an interpolation track.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct InterpTransformSample {
+    /// Authoritative simulation tick of this sample.
+    pub tick: CompletedTick,
+    /// High-precision 64-bit world position `[x, y, z]` (100 km jitter-free).
+    pub position_f64: [f64; 3],
+    /// Unit quaternion `[x, y, z, w]`.
+    pub rotation_quat: [f32; 4],
+    /// Authoritative linear velocity `[vx, vy, vz]` in meters/second (used only when extrapolating).
+    pub linear_velocity: [f32; 3],
+    /// Monotonic teleport/respawn counter: any epoch mismatch between bracketing samples forces
+    /// an immediate snap even when distance is smaller than `max_smoothing_distance_m`.
+    pub teleport_epoch: u32,
+}
+
+impl Default for InterpTransformSample {
+    fn default() -> Self {
+        Self {
+            tick: CompletedTick(0),
+            position_f64: [0.0; 3],
+            rotation_quat: [0.0, 0.0, 0.0, 1.0],
+            linear_velocity: [0.0; 3],
+            teleport_epoch: 0,
+        }
+    }
+}
+
+/// Evaluated presentation-space transform returned by [`SnapshotInterpolationBuffer::sample_at`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct InterpOutput {
+    /// Interpolated or snapped world position `[x, y, z]` in double precision.
+    pub position_f64: [f64; 3],
+    /// Interpolated or snapped unit quaternion `[x, y, z, w]`.
+    pub rotation_quat: [f32; 4],
+    /// True if interpolation was cut and snapped (`Clamp`, `teleport_epoch` bump, or distance
+    /// exceeded `max_smoothing_distance_m`).
+    pub snapped: bool,
+    /// True if the render cursor ran past the newest sample and applied bounded extrapolation.
+    pub extrapolating: bool,
+}
+
+/// Fixed-capacity sorted ring track storing historical snapshots for one remote entity.
+///
+/// Handles out-of-order and duplicate packet arrivals deterministically with zero heap allocations
+/// once constructed.
+#[derive(Debug, Clone)]
+pub struct EntityInterpTrack {
+    samples: Vec<InterpTransformSample>,
+    capacity: usize,
+}
+
+impl EntityInterpTrack {
+    /// Creates an empty track pre-allocated to `capacity` (`>= 2`).
+    #[must_use]
+    pub fn new(capacity: usize) -> Self {
+        let cap = capacity.max(2);
+        Self {
+            samples: Vec::with_capacity(cap),
+            capacity: cap,
+        }
+    }
+
+    /// Number of retained samples.
+    #[inline]
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.samples.len()
+    }
+
+    /// Returns `true` if no samples have been pushed.
+    #[inline]
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.samples.is_empty()
+    }
+
+    /// Latest authoritative tick received for this entity, if any.
+    #[inline]
+    #[must_use]
+    pub fn latest_tick(&self) -> Option<CompletedTick> {
+        self.samples.last().map(|s| s.tick)
+    }
+
+    /// Inserts a snapshot sample in canonical ascending `tick` order, evicting the oldest entry
+    /// when full. Rejects non-finite coordinates/quaternions fail-closed (`false`).
+    pub fn push(&mut self, sample: InterpTransformSample) -> bool {
+        if !is_sample_finite(&sample) {
+            return false;
+        }
+        let sanitized = InterpTransformSample {
+            rotation_quat: normalize_quat_or_identity(sample.rotation_quat),
+            ..sample
+        };
+
+        // Fast path: strictly newer than current tail (99% of steady-state packets).
+        if let Some(last) = self.samples.last() {
+            if sanitized.tick > last.tick {
+                if self.samples.len() >= self.capacity {
+                    self.samples.remove(0);
+                }
+                self.samples.push(sanitized);
+                return true;
+            }
+            if sanitized.tick == last.tick {
+                if let Some(slot) = self.samples.last_mut() {
+                    *slot = sanitized;
+                }
+                return true;
+            }
+        } else {
+            self.samples.push(sanitized);
+            return true;
+        }
+
+        // Out-of-order packet: insert or replace by tick; drop if older than full window.
+        match self
+            .samples
+            .binary_search_by_key(&sanitized.tick, |s| s.tick)
+        {
+            Ok(idx) => {
+                if let Some(slot) = self.samples.get_mut(idx) {
+                    *slot = sanitized;
+                }
+                true
+            }
+            Err(0) if self.samples.len() >= self.capacity => false,
+            Err(insert_at) => {
+                if self.samples.len() >= self.capacity {
+                    self.samples.remove(0);
+                    let shifted = insert_at.saturating_sub(1);
+                    self.samples.insert(shifted, sanitized);
+                } else {
+                    self.samples.insert(insert_at, sanitized);
+                }
+                true
+            }
+        }
+    }
+
+    /// Evaluates presentation transform at fractional authoritative render tick
+    /// `(render_tick_whole + render_tick_frac)` with `dt_secs` tick duration.
+    #[must_use]
+    pub fn sample_at(
+        &self,
+        render_tick_whole: u64,
+        render_tick_frac: f32,
+        dt_secs: f32,
+        config: &InterpConfig,
+    ) -> Option<InterpOutput> {
+        let first = self.samples.first()?;
+        let last = self.samples.last()?;
+
+        let frac = if render_tick_frac.is_finite() {
+            render_tick_frac.clamp(0.0, 0.999_999)
+        } else {
+            0.0
+        };
+        let delay = u64::from(config.interpolation_delay_ticks);
+        let target_whole = render_tick_whole.saturating_sub(delay);
+        let target_frac = if render_tick_whole < delay { 0.0 } else { frac };
+        let target_frac_f64 = f64::from(target_frac);
+
+        // Clamp mode: always snap to newest sample at or behind target (or oldest if behind all).
+        if matches!(config.smoothing_action, SmoothingAction::Clamp) {
+            let idx = self
+                .samples
+                .partition_point(|s| s.tick.get() <= target_whole);
+            let chosen = idx
+                .checked_sub(1)
+                .and_then(|i| self.samples.get(i))
+                .unwrap_or(first);
+            return Some(InterpOutput {
+                position_f64: chosen.position_f64,
+                rotation_quat: chosen.rotation_quat,
+                snapped: true,
+                extrapolating: false,
+            });
+        }
+
+        // Exact u64 comparison avoids f64 mantissa loss on large absolute ticks (>= 2^52).
+        // Before or at earliest retained sample -> hold earliest.
+        if target_whole < first.tick.get()
+            || (target_whole == first.tick.get() && target_frac_f64 <= 0.0)
+        {
+            return Some(InterpOutput {
+                position_f64: first.position_f64,
+                rotation_quat: first.rotation_quat,
+                snapped: true,
+                extrapolating: false,
+            });
+        }
+
+        // At or past newest retained sample -> clamp or bounded linear extrapolation.
+        if target_whole >= last.tick.get() {
+            let max_extrap_ticks = match config.smoothing_action {
+                SmoothingAction::InterpolateAndExtrapolate {
+                    max_extrapolation_ticks,
+                } => max_extrapolation_ticks.min(8),
+                SmoothingAction::Interpolate | SmoothingAction::Clamp => 0,
+            };
+            let ahead_whole = target_whole - last.tick.get();
+            let cap_f64 = f64::from(max_extrap_ticks);
+            let ahead_ticks = if ahead_whole > u64::from(max_extrap_ticks) {
+                cap_f64
+            } else {
+                let raw = (ahead_whole as f64) + target_frac_f64;
+                if raw > cap_f64 { cap_f64 } else { raw }
+            };
+            if max_extrap_ticks == 0
+                || ahead_ticks <= 1e-6
+                || !dt_secs.is_finite()
+                || dt_secs <= 0.0
+            {
+                return Some(InterpOutput {
+                    position_f64: last.position_f64,
+                    rotation_quat: last.rotation_quat,
+                    snapped: false,
+                    extrapolating: false,
+                });
+            }
+            let dt_total = ahead_ticks * f64::from(dt_secs);
+            let mut pos = [
+                last.position_f64[0] + f64::from(last.linear_velocity[0]) * dt_total,
+                last.position_f64[1] + f64::from(last.linear_velocity[1]) * dt_total,
+                last.position_f64[2] + f64::from(last.linear_velocity[2]) * dt_total,
+            ];
+            // Enforce MaxSmoothingDistance on extrapolated offset too so velocity spikes never fly away.
+            if config.max_smoothing_distance_m.is_finite()
+                && config.max_smoothing_distance_m >= 0.0
+                && dist_sq_f64(last.position_f64, pos)
+                    > config.max_smoothing_distance_m * config.max_smoothing_distance_m
+            {
+                pos = last.position_f64;
+                return Some(InterpOutput {
+                    position_f64: pos,
+                    rotation_quat: last.rotation_quat,
+                    snapped: true,
+                    extrapolating: false,
+                });
+            }
+            return Some(InterpOutput {
+                position_f64: pos,
+                rotation_quat: last.rotation_quat,
+                snapped: false,
+                extrapolating: true,
+            });
+        }
+
+        // Normal interpolation: locate bracketing pair `from.tick <= target_whole < to.tick` in u64.
+        let upper_idx = self
+            .samples
+            .partition_point(|s| s.tick.get() <= target_whole);
+        let to = self.samples.get(upper_idx)?;
+        let from = upper_idx.checked_sub(1).and_then(|i| self.samples.get(i))?;
+
+        // Exact hit on `from.tick` -> return `from` without teleporting 1 tick early.
+        if target_whole == from.tick.get() && target_frac_f64 <= 0.0 {
+            return Some(InterpOutput {
+                position_f64: from.position_f64,
+                rotation_quat: from.rotation_quat,
+                snapped: false,
+                extrapolating: false,
+            });
+        }
+
+        // Teleport cut: explicit teleport_epoch change OR displacement > max_smoothing_distance_m.
+        let dist_sq = dist_sq_f64(from.position_f64, to.position_f64);
+        let exceeds_max_dist = config.max_smoothing_distance_m.is_finite()
+            && config.max_smoothing_distance_m >= 0.0
+            && dist_sq > config.max_smoothing_distance_m * config.max_smoothing_distance_m;
+        if from.teleport_epoch != to.teleport_epoch || exceeds_max_dist {
+            return Some(InterpOutput {
+                position_f64: to.position_f64,
+                rotation_quat: to.rotation_quat,
+                snapped: true,
+                extrapolating: false,
+            });
+        }
+
+        let span = to.tick.get().saturating_sub(from.tick.get());
+        let rel_whole = target_whole.saturating_sub(from.tick.get());
+        let alpha = if span == 0 {
+            1.0
+        } else {
+            (((rel_whole as f64) + target_frac_f64) / (span as f64)).clamp(0.0, 1.0)
+        };
+        let pos = [
+            from.position_f64[0] + (to.position_f64[0] - from.position_f64[0]) * alpha,
+            from.position_f64[1] + (to.position_f64[1] - from.position_f64[1]) * alpha,
+            from.position_f64[2] + (to.position_f64[2] - from.position_f64[2]) * alpha,
+        ];
+        let rot = nlerp_shortest_path(from.rotation_quat, to.rotation_quat, alpha as f32);
+        Some(InterpOutput {
+            position_f64: pos,
+            rotation_quat: rot,
+            snapped: false,
+            extrapolating: false,
+        })
+    }
+}
+
+/// Multi-entity remote snapshot interpolation manager (M4.2).
+#[derive(Debug, Default, Clone)]
+pub struct SnapshotInterpolationBuffer {
+    config: InterpConfig,
+    tracks: BTreeMap<EntityKey, EntityInterpTrack>,
+}
+
+impl SnapshotInterpolationBuffer {
+    /// Creates an interpolation buffer governed by `config`.
+    #[must_use]
+    pub const fn new(config: InterpConfig) -> Self {
+        Self {
+            config,
+            tracks: BTreeMap::new(),
+        }
+    }
+
+    /// Active interpolation configuration.
+    #[inline]
+    #[must_use]
+    pub const fn config(&self) -> &InterpConfig {
+        &self.config
+    }
+
+    /// Mutable access to interpolation configuration (e.g., dynamically adapting delay to jitter).
+    #[inline]
+    pub fn config_mut(&mut self) -> &mut InterpConfig {
+        &mut self.config
+    }
+
+    /// Number of remote entities currently tracked.
+    #[inline]
+    #[must_use]
+    pub fn entity_count(&self) -> usize {
+        self.tracks.len()
+    }
+
+    /// Pushes one authoritative snapshot sample for `entity` (zero allocations once entity track
+    /// is created and warmed).
+    pub fn push_sample(&mut self, entity: EntityKey, sample: InterpTransformSample) -> bool {
+        if let Some(track) = self.tracks.get_mut(&entity) {
+            track.push(sample)
+        } else {
+            let mut track = EntityInterpTrack::new(self.config.ring_capacity);
+            let ok = track.push(sample);
+            if ok {
+                self.tracks.insert(entity, track);
+            }
+            ok
+        }
+    }
+
+    /// Samples the smoothed presentation transform for `entity` at fractional authoritative render
+    /// time `(render_tick_whole + render_tick_frac)`.
+    #[must_use]
+    pub fn sample_at(
+        &self,
+        entity: EntityKey,
+        render_tick_whole: u64,
+        render_tick_frac: f32,
+        dt_secs: f32,
+    ) -> Option<InterpOutput> {
+        let track = self.tracks.get(&entity)?;
+        track.sample_at(render_tick_whole, render_tick_frac, dt_secs, &self.config)
+    }
+
+    /// Removes all retained samples for `entity` on despawn or AOI exit.
+    pub fn remove_entity(&mut self, entity: EntityKey) -> bool {
+        self.tracks.remove(&entity).is_some()
+    }
+
+    /// Clears every tracked entity (e.g. on room reset or full checkpoint load).
+    pub fn clear(&mut self) {
+        self.tracks.clear();
+    }
+}
+
+#[inline]
+fn is_sample_finite(s: &InterpTransformSample) -> bool {
+    s.position_f64[0].is_finite()
+        && s.position_f64[1].is_finite()
+        && s.position_f64[2].is_finite()
+        && s.rotation_quat[0].is_finite()
+        && s.rotation_quat[1].is_finite()
+        && s.rotation_quat[2].is_finite()
+        && s.rotation_quat[3].is_finite()
+        && s.linear_velocity[0].is_finite()
+        && s.linear_velocity[1].is_finite()
+        && s.linear_velocity[2].is_finite()
+}
+
+#[inline]
+fn dist_sq_f64(a: [f64; 3], b: [f64; 3]) -> f64 {
+    let dx = b[0] - a[0];
+    let dy = b[1] - a[1];
+    let dz = b[2] - a[2];
+    dx * dx + dy * dy + dz * dz
+}
+
+#[inline]
+fn normalize_quat_or_identity(q: [f32; 4]) -> [f32; 4] {
+    let len_sq = q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3];
+    if !len_sq.is_finite() || len_sq <= 1e-12 {
+        return [0.0, 0.0, 0.0, 1.0];
+    }
+    let inv_len = inv_sqrt_f32(len_sq);
+    [
+        q[0] * inv_len,
+        q[1] * inv_len,
+        q[2] * inv_len,
+        q[3] * inv_len,
+    ]
+}
+
+#[inline]
+fn nlerp_shortest_path(a: [f32; 4], b: [f32; 4], alpha: f32) -> [f32; 4] {
+    let dot = a[0] * b[0] + a[1] * b[1] + a[2] * b[2] + a[3] * b[3];
+    let sign = if dot < 0.0 { -1.0f32 } else { 1.0f32 };
+    let t = alpha.clamp(0.0, 1.0);
+    let omt = 1.0 - t;
+    let raw = [
+        a[0] * omt + b[0] * sign * t,
+        a[1] * omt + b[1] * sign * t,
+        a[2] * omt + b[2] * sign * t,
+        a[3] * omt + b[3] * sign * t,
+    ];
+    normalize_quat_or_identity(raw)
+}
+
+/// `#![no_std]` deterministic inverse square root using 3 Newton-Raphson iterations in `f64`
+/// (~1 ULP in `f32` across all ISAs without requiring `libm`/`std`).
+#[inline]
+fn inv_sqrt_f32(x: f32) -> f32 {
+    let xf = f64::from(x);
+    let i = 0x5fe6_eb50_c7b5_37a9u64.wrapping_sub(xf.to_bits() >> 1);
+    let mut y = f64::from_bits(i);
+    let half_x = 0.5 * xf;
+    y *= 1.5 - half_x * y * y;
+    y *= 1.5 - half_x * y * y;
+    y *= 1.5 - half_x * y * y;
+    y as f32
+}
