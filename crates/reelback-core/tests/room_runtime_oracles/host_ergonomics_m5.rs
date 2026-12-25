@@ -475,3 +475,85 @@ fn batch_interpolation_skips_missing_tracks_and_reuses_output() {
     client.sample_interpolated_batch(&[], 3, 0.5, 0.016, &mut out);
     assert!(out.is_empty());
 }
+
+#[test]
+fn audit_p1_owner_entity_ref_does_not_leak_to_public_and_slots_exhaust_fresh_indices_first() {
+    use reelback_core::ScopedEntities;
+    use reelback_wire::{ComponentSchema, FieldDesc, FieldKind};
+
+    // 1. A7: `OWNER`-only EntityRef MUST NOT pull target into a `PUBLIC`-only observer's AOI.
+    static OWNER_REF_FIELDS: [FieldDesc; 1] =
+        [FieldDesc::new("secret_target", FieldKind::EntityRef).with_view(ViewMask::OWNER)];
+    let ref_schema = ComponentSchema::new("OwnerSecretRef", 1, &OWNER_REF_FIELDS).unwrap();
+    let ref_id = ref_schema.id();
+    let mut schemas = SchemaTable::new();
+    schemas.register(ref_schema).unwrap();
+
+    let (mut server, mut client) = rooms(schemas, 1200);
+    let actor = entity(10, 0);
+    let secret = entity(20, 0);
+    let raw = secret.network_id.get();
+    server
+        .upsert_component(
+            actor,
+            ref_id,
+            CompletedTick(1),
+            &[raw as u32, (raw >> 32) as u32],
+            false,
+        )
+        .unwrap();
+    server
+        .upsert_component(secret, ref_id, CompletedTick(1), &[0, 0], false)
+        .unwrap();
+
+    let mut prof = NetDbgBitProfiler::new();
+    let mut s_evs = Vec::new();
+    let mut c_evs = Vec::new();
+    for tick in 1..=3u64 {
+        let now = Timestamp::from_millis(tick * 16 + 100);
+        server.poll(now, PollBudget::default(), &mut s_evs);
+        let _ = server
+            .broadcast_tick(
+                CompletedTick(tick),
+                now,
+                |_, _, vis, _| {
+                    vis.push((actor, ViewMask::PUBLIC));
+                },
+                &mut prof,
+            )
+            .unwrap();
+        client.poll(now, PollBudget::default(), &mut c_evs);
+    }
+    assert!(client.is_entity_spawned(actor));
+    assert!(
+        !client.is_entity_spawned(secret),
+        "OWNER-only EntityRef must NOT leak target entity into PUBLIC observer scope"
+    );
+
+    // 2. A6: `ScopedEntities::alloc_slot` MUST allocate fresh indices 0, 1, 2... before recycling
+    //    freed slot 0, avoiding 16-spawn 4-bit generation wraparound.
+    let mut scoped = ScopedEntities::new();
+    let e1 = entity(100, 0);
+    let e2 = entity(101, 0);
+    scoped.sync_visible(&[(e1, ViewMask::PUBLIC)]);
+    let s1 = scoped.slot_for(e1).unwrap();
+    assert_eq!((s1.slot(), s1.generation()), (0, 0));
+    let g1 = match scoped.iter_pending_commands().next().unwrap() {
+        reelback_core::ScopeLifecycleCmd::Spawn { spawn_gen, .. } => spawn_gen,
+        _ => panic!("expected spawn"),
+    };
+    assert!(scoped.confirm_spawn_acked(e1, g1));
+    scoped.sync_visible(&[]);
+    let d1 = match scoped.iter_pending_commands().next().unwrap() {
+        reelback_core::ScopeLifecycleCmd::Despawn { spawn_gen, .. } => spawn_gen,
+        _ => panic!("expected despawn"),
+    };
+    assert!(scoped.confirm_despawn_acked(e1, d1));
+    scoped.sync_visible(&[(e2, ViewMask::PUBLIC)]);
+    let s2 = scoped.slot_for(e2).unwrap();
+    assert_eq!(
+        (s2.slot(), s2.generation()),
+        (1, 0),
+        "alloc_slot must exhaust fresh slot indices before recycling slot 0"
+    );
+}

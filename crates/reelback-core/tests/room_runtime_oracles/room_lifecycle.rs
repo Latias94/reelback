@@ -2693,3 +2693,112 @@ fn mode_b_redundant_input_bundle_recovers_dropped_frames_dedups_and_drives_clock
         "ReliableFallback transport must strictly clamp input redundancy to 1 (never send bundles)"
     );
 }
+
+#[test]
+fn audit_p0_input_buffer_late_clock_feedback_u64_max_and_event_driven_no_wedge() {
+    // 1. A5: Unseen late tick behind `last_consumed_tick` MUST return `Late` and update
+    //    `clock_error_milli` positively (speed up lagging client), while truly-received consumed
+    //    ticks still return `Duplicate`.
+    let mut buf = PeerInputBuffer::new(PeerInputBufferConfig {
+        target_buffer_ticks: 2,
+        ..PeerInputBufferConfig::default()
+    });
+    assert_eq!(
+        buf.ingest(CompletedTick(8), b"t8", CompletedTick(8), true),
+        InputIngestOutcome::Accepted
+    );
+    assert_eq!(buf.take_for_tick(CompletedTick(8)), Some(b"t8".to_vec()));
+    // Tick 9 was lost; server consumes tick 9 (None) and tick 10 (present).
+    assert_eq!(buf.take_for_tick(CompletedTick(9)), None);
+    assert_eq!(
+        buf.ingest(CompletedTick(10), b"t10", CompletedTick(10), true),
+        InputIngestOutcome::Accepted
+    );
+    assert_eq!(buf.take_for_tick(CompletedTick(10)), Some(b"t10".to_vec()));
+    // Duplicate of truly-received tick 10 -> Duplicate!
+    assert_eq!(
+        buf.ingest(CompletedTick(10), b"t10", CompletedTick(10), false),
+        InputIngestOutcome::Duplicate
+    );
+    // Unseen late tick 9 arrives behind consumed tick 10 -> Late + positive clock_error_milli!
+    assert_eq!(
+        buf.ingest(CompletedTick(9), b"t9-late", CompletedTick(10), true),
+        InputIngestOutcome::Late
+    );
+    assert_eq!(buf.total_late_dropped(), 1);
+    assert!(buf.clock_error_milli() > 2000);
+
+    // 2. P1-3: Startup out-of-order tick 11 before tick 10 at sim_tick 8 MUST NOT drop tick 10!
+    let mut ooo = PeerInputBuffer::new(PeerInputBufferConfig::default());
+    assert_eq!(
+        ooo.ingest(CompletedTick(11), b"t11", CompletedTick(8), true),
+        InputIngestOutcome::Accepted
+    );
+    assert_eq!(
+        ooo.ingest(CompletedTick(10), b"t10", CompletedTick(8), false),
+        InputIngestOutcome::Accepted
+    );
+    assert_eq!(ooo.take_for_tick(CompletedTick(10)), Some(b"t10".to_vec()));
+    assert_eq!(ooo.take_for_tick(CompletedTick(11)), Some(b"t11".to_vec()));
+
+    // 3. A3: `CompletedTick(u64::MAX)` MUST NOT infinite-loop!
+    let mut edge = PeerInputBuffer::new(PeerInputBufferConfig {
+        max_future_ticks: u64::MAX,
+        ..PeerInputBufferConfig::default()
+    });
+    assert_eq!(
+        edge.ingest(
+            CompletedTick(u64::MAX),
+            b"max",
+            CompletedTick(u64::MAX),
+            true
+        ),
+        InputIngestOutcome::Accepted
+    );
+    assert_eq!(edge.contiguous_through(), Some(CompletedTick(u64::MAX)));
+
+    // 4. A4: Event-driven `ServerRoom` consuming `ClientInputReceived` WITHOUT calling
+    //    `take_peer_input` MUST NOT wedge after 32 inputs!
+    let (schemas, _) = make_schema_table();
+    let mem = InMemoryServerDriver::new(InMemoryConfig::default(), SequentialAuthHook::default());
+    let conn = mem.connector();
+    let mut server = ServerRoom::new(schemas.clone(), ServerRoomConfig::default());
+    server.add_driver(Box::new(mem));
+    let mut client = ClientRoom::new(
+        conn.connect_local_client(Vec::new()),
+        schemas,
+        ClientRoomConfig::default(),
+    );
+    let mut s_evs = Vec::new();
+    let mut c_evs = Vec::new();
+    let mut prof = NetDbgBitProfiler::new();
+    let t0 = Timestamp::from_millis(16);
+    server.poll(t0, PollBudget::default(), &mut s_evs);
+    client.poll(t0, PollBudget::default(), &mut c_evs);
+    client.signal_in_game().unwrap();
+    server.poll(t0, PollBudget::default(), &mut s_evs);
+    client.poll(t0, PollBudget::default(), &mut c_evs);
+
+    let mut received_events = 0usize;
+    for tick in 1..=50u64 {
+        let now = Timestamp::from_millis(tick * 16 + 16);
+        client
+            .send_input(CompletedTick(tick), &tick.to_le_bytes())
+            .unwrap();
+        client.poll(now, PollBudget::default(), &mut c_evs);
+        s_evs.clear();
+        server.poll(now, PollBudget::default(), &mut s_evs);
+        for ev in &s_evs {
+            if matches!(ev, ServerRoomEvent::ClientInputReceived { .. }) {
+                received_events += 1;
+            }
+        }
+        let _ = server
+            .broadcast_tick(CompletedTick(tick), now, |_, _, _, _| {}, &mut prof)
+            .unwrap();
+    }
+    assert_eq!(
+        received_events, 50,
+        "event-driven ServerRoom must accept all 50 inputs without wedging at 32"
+    );
+}

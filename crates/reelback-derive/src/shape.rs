@@ -180,6 +180,16 @@ impl ParsedField<'_> {
     }
 
     fn absent_words(&self, wire: &syn::Path, width: usize) -> TokenStream {
+        let enum_zero_check = match &self.kind {
+            ParsedFieldKind::EnumU32 { max: Some(_) } => {
+                let ty = self.value_type;
+                quote! {
+                    <#ty as ::core::convert::TryFrom<::core::primitive::u32>>::try_from(0u32)
+                        .map_err(|_| #wire::EncodeError::InvalidQuantizedState)?;
+                }
+            }
+            _ => quote! {},
+        };
         let bits = match &self.kind {
             ParsedFieldKind::DyadicI64 {
                 cell_min,
@@ -204,6 +214,7 @@ impl ParsedField<'_> {
             }
         });
         quote! {
+            #enum_zero_check
             let __bits = #bits;
             #(#writes)*
         }

@@ -255,6 +255,9 @@ impl<S: SteamworksSocketsApi> GnsSocketBackend for SteamworksGnsBackend<S> {
     }
 
     fn quick_status(&self, h: GnsConnHandle) -> Option<GnsQuickStatus> {
+        if !self.handles.contains(&h) {
+            return None;
+        }
         self.api
             .get_connection_real_time_status(h.0)
             .map(Into::into)

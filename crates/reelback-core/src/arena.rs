@@ -109,7 +109,7 @@ struct Peer {
     player: usize,
     ack: PeerInputAckState,
     last_digest: Option<CompletedTick>,
-    samples: BTreeMap<CompletedTick, [u8; 32]>,
+    samples: BTreeMap<CompletedTick, (u64, [u8; 32])>,
 }
 
 /// A deterministic room. The host retains the live world. Initialize the session
@@ -246,6 +246,9 @@ where
     }
 
     fn receive(&mut self, id: SessionId, packet: &[u8], out: &mut Vec<ArenaRoomEvent<B::Error>>) {
+        if self.stopped.is_some() {
+            return;
+        }
         let Some(peer) = self.peers.get_mut(&id) else {
             return;
         };
@@ -302,10 +305,12 @@ where
                 }
             }
             WIRE_TAG_ARENA_DIGEST => {
-                if let Some((tick, bytes)) = rest.split_first_chunk()
+                if let Some((tick, rest)) = rest.split_first_chunk()
+                    && let Some((basis, bytes)) = rest.split_first_chunk()
                     && let Ok(digest) = bytes.try_into()
                 {
                     let tick = CompletedTick(u64::from_le_bytes(*tick));
+                    let basis_token = u64::from_le_bytes(*basis);
                     if tick.get()
                         <= self
                             .session
@@ -313,7 +318,7 @@ where
                             .get()
                             .saturating_add(self.session.config().input_capacity as u64)
                     {
-                        peer.samples.insert(tick, digest);
+                        peer.samples.insert(tick, (basis_token, digest));
                         if peer.samples.len() > 64 {
                             peer.samples.pop_last();
                         }
@@ -325,11 +330,15 @@ where
     }
 
     fn compare_samples(&mut self, out: &mut Vec<ArenaRoomEvent<B::Error>>) {
+        if self.stopped.is_some() {
+            return;
+        }
         let Some(committed) = self.session.frontier().committed else {
             return;
         };
         for peer in self.peers.values_mut() {
-            while let Some((&tick, &remote_digest)) = peer.samples.first_key_value() {
+            while let Some((&tick, &(remote_basis, remote_digest))) = peer.samples.first_key_value()
+            {
                 if tick > committed {
                     break;
                 }
@@ -337,6 +346,9 @@ where
                 let Some(entry) = self.session.settled_log().get(tick) else {
                     continue;
                 };
+                if entry.basis_token != remote_basis {
+                    continue;
+                }
                 if entry.cumulative_prefix != remote_digest {
                     out.push(ArenaRoomEvent::DesyncDetected(DesyncReport {
                         detected_tick: tick,
@@ -349,6 +361,7 @@ where
                     let policy = self.session.config().desync_policy;
                     if policy != DesyncPolicy::DetectAndReport {
                         self.stopped = Some(policy);
+                        return;
                     }
                 }
             }
@@ -410,34 +423,41 @@ where
                 .payload_limits(id)
                 .ok_or(ArenaRoomError::Send(SendError::NotConnected))?
                 .max_unreliable_payload;
-            // The frame prefix is the lower bound for variable-length codecs. Check actual lengths below.
-            let frames = pack_adaptive_input_bundle(
-                self.session.local_sent_history(),
-                self.session.basis().origin_frame,
-                &peer.ack,
-                &caps,
-                InputBundleLimits {
-                    desired_redundancy: self.desired_redundancy,
-                    max_payload_bytes: mtu,
-                    per_frame_bytes: 10,
-                    header_bytes: 3,
-                },
-            );
             if mtu < 13 {
                 return Err(ArenaRoomError::Send(SendError::TooLarge {
                     actual: 13,
                     maximum: mtu,
                 }));
             }
-            if frames.is_empty() {
-                continue;
-            }
-            let (packet, last) = encode_bundle(sender, frames, mtu)?;
-            self.driver
-                .try_send(id, OutboundMessage::fast_input(packet, None))
-                .map_err(|r| ArenaRoomError::Send(r.error))?;
-            if caps.unreliable == UnreliableCapability::ReliableFallback {
-                peer.ack.mark_reliable_sent(last);
+            // On `ReliableFallback`, drain all unsent frames (including seeded `initial_input_delay`
+            // / `increase_input_delay` frames) so TCP peers never lag permanently by `input_delay`.
+            let is_reliable_fallback = caps.unreliable == UnreliableCapability::ReliableFallback;
+            loop {
+                // The frame prefix is the lower bound for variable-length codecs. Check actual lengths below.
+                let frames = pack_adaptive_input_bundle(
+                    self.session.local_sent_history(),
+                    self.session.basis().origin_frame,
+                    &peer.ack,
+                    &caps,
+                    InputBundleLimits {
+                        desired_redundancy: self.desired_redundancy,
+                        max_payload_bytes: mtu,
+                        per_frame_bytes: 10,
+                        header_bytes: 3,
+                    },
+                );
+                if frames.is_empty() {
+                    break;
+                }
+                let (packet, last) = encode_bundle(sender, frames, mtu)?;
+                self.driver
+                    .try_send(id, OutboundMessage::fast_input(packet, None))
+                    .map_err(|r| ArenaRoomError::Send(r.error))?;
+                if is_reliable_fallback {
+                    peer.ack.mark_reliable_sent(last);
+                } else {
+                    break;
+                }
             }
         }
         // execute_advance invokes execute_reconcile first and preserves its replay count.
@@ -455,6 +475,7 @@ where
                 }
                 let mut bytes = vec![WIRE_TAG_ARENA_DIGEST, sender];
                 bytes.extend_from_slice(&entry.tick.get().to_le_bytes());
+                bytes.extend_from_slice(&entry.basis_token.to_le_bytes());
                 bytes.extend_from_slice(&entry.cumulative_prefix);
                 if self
                     .driver

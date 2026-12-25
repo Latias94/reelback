@@ -22,6 +22,32 @@ fn os_random_bytes<const N: usize>() -> io::Result<[u8; N]> {
     Ok(buf)
 }
 
+/// Returns `true` for recoverable per-datagram `recv_from` errors (e.g. Windows `WSAEMSGSIZE`
+/// 10040 on an oversized >2048 B datagram, Unix `EMSGSIZE`, ICMP `ConnectionReset`, `Interrupted`)
+/// that must NOT terminate the bounded polling loop.
+#[inline]
+fn is_ignorable_recv_err(err: &io::Error) -> bool {
+    if matches!(
+        err.kind(),
+        io::ErrorKind::Interrupted | io::ErrorKind::ConnectionReset
+    ) {
+        return true;
+    }
+    #[cfg(windows)]
+    if err.raw_os_error() == Some(10040) {
+        return true;
+    }
+    #[cfg(target_os = "linux")]
+    if err.raw_os_error() == Some(90) {
+        return true;
+    }
+    #[cfg(target_os = "macos")]
+    if err.raw_os_error() == Some(40) {
+        return true;
+    }
+    false
+}
+
 /// Non-blocking OS UDP server driver wrapping [`UdpServerCore`] over `std::net::UdpSocket`.
 pub struct UdpServerDriver<A: AuthHook> {
     socket: UdpSocket,
@@ -74,14 +100,7 @@ impl<A: AuthHook> UdpServerDriver<A> {
                             .receive_datagram(UdpPeerAddr::from(src), slice, now);
                     }
                 }
-                Err(err)
-                    if matches!(
-                        err.kind(),
-                        io::ErrorKind::Interrupted | io::ErrorKind::ConnectionReset
-                    ) =>
-                {
-                    continue;
-                }
+                Err(err) if is_ignorable_recv_err(&err) => continue,
                 Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
                 Err(_) => break,
             }
@@ -207,14 +226,7 @@ impl UdpClientDriver {
                             .receive_datagram(UdpPeerAddr::from(src), slice, now);
                     }
                 }
-                Err(err)
-                    if matches!(
-                        err.kind(),
-                        io::ErrorKind::Interrupted | io::ErrorKind::ConnectionReset
-                    ) =>
-                {
-                    continue;
-                }
+                Err(err) if is_ignorable_recv_err(&err) => continue,
                 Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
                 Err(_) => break,
             }

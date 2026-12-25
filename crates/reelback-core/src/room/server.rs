@@ -124,7 +124,7 @@ impl ScopeDependencies {
         let mut start = 0;
         for _ in 0..8 {
             self.next.clear();
-            for &(entity, _) in visible.iter().skip(start) {
+            for &(entity, view) in visible.iter().skip(start) {
                 if let Some(&parent) = self.entity_parents.get(&entity) {
                     self.next.push(parent);
                 }
@@ -139,7 +139,7 @@ impl ScopeDependencies {
                     let Some(words) = shadow.latest_words(entity, schema.id()) else {
                         continue;
                     };
-                    let count = schema.collect_entity_refs(words, &mut refs)?;
+                    let count = schema.collect_entity_refs_for_view(words, view, &mut refs)?;
                     for &raw in refs.iter().take(count) {
                         if let Some(id) = NetworkEntityId::new(raw)
                             && let Some(&target) = self.live_entity_by_net_id.get(&id)
@@ -476,9 +476,16 @@ impl ServerRoom {
 
     fn mark_live(&mut self, entity: EntityKey) {
         self.globally_despawned.remove(&entity);
-        self.dependencies
+        let should_update = self
+            .dependencies
             .live_entity_by_net_id
-            .insert(entity.network_id, entity);
+            .get(&entity.network_id)
+            .is_none_or(|cur| entity.spawn_incarnation >= cur.spawn_incarnation);
+        if should_update {
+            self.dependencies
+                .live_entity_by_net_id
+                .insert(entity.network_id, entity);
+        }
     }
 
     /// Encodes a typed `#[derive(Replicate)]` / [`ReplicateShadow`] component bound via
@@ -833,6 +840,10 @@ impl ServerRoom {
                 &self.schemas,
                 &self.shadow,
             )?;
+
+            // Keep event-driven hosts (which read `ClientInputReceived` without calling
+            // `take_peer_input`) from hitting `max_buffered_ticks` after 32 frames.
+            peer_state.input_buffer.prune_before(tick);
 
             // 2. Reconcile `ScopedEntities`, immediately cancelling any `PendingDespawn` whose
             //    `Spawn` was never transmitted to the peer.

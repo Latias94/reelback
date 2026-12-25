@@ -40,14 +40,22 @@ impl fmt::Display for CryptoError {
     }
 }
 
-/// Direction tag mixed into the 96-bit ChaCha20-Poly1305 nonce alongside directional keys.
+/// Direction and control-domain tag mixed into the 96-bit ChaCha20-Poly1305 nonce alongside
+/// directional keys so handshake control messages and post-handshake `Data` packets can never
+/// share a `(key, nonce)` pair.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum Direction {
-    /// Client to server traffic.
-    ClientToServer = 1,
-    /// Server to client traffic.
-    ServerToClient = 2,
+    /// Post-handshake client-to-server `Data` traffic (`seq >= 1`).
+    ClientToServer = 0x01,
+    /// Post-handshake server-to-client `Data` traffic (`seq >= 1`).
+    ServerToClient = 0x02,
+    /// `ClientConnect` handshake payload (`seq = 0`, encrypted under `c2s`).
+    ClientConnectCtrl = 0x81,
+    /// `ServerAccept` handshake reply (`seq = 0`, encrypted under `s2c`).
+    ServerAcceptCtrl = 0x82,
+    /// `ServerReject` handshake reply (`seq = 0`, encrypted under `s2c`).
+    ServerRejectCtrl = 0x42,
 }
 
 /// 256-bit pre-shared room/match key shared between server and authorized clients.
@@ -342,8 +350,10 @@ impl SessionKeys {
     #[inline]
     fn cipher_for(&self, dir: Direction) -> &ChaCha20Poly1305 {
         match dir {
-            Direction::ClientToServer => &self.c2s,
-            Direction::ServerToClient => &self.s2c,
+            Direction::ClientToServer | Direction::ClientConnectCtrl => &self.c2s,
+            Direction::ServerToClient
+            | Direction::ServerAcceptCtrl
+            | Direction::ServerRejectCtrl => &self.s2c,
         }
     }
 }

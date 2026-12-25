@@ -110,7 +110,7 @@ use shape::Shape;
 /// commands.encode_shadow(&mut words).unwrap();
 /// assert_eq!(words, [1, 2, 0, 0]);
 /// ```
-#[proc_macro_derive(ReplicateEnum, attributes(reelback))]
+#[proc_macro_derive(ReplicateEnum)]
 pub fn derive_replicate_enum(input: TokenStream) -> TokenStream {
     let ast = parse_macro_input!(input as DeriveInput);
     match replicate_enum::expand(&ast) {

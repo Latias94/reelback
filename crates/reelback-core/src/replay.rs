@@ -7,9 +7,6 @@ use reelback_wire::{DecodeError, EncodeError};
 pub const REELBACK_REPLAY_MAGIC: [u8; 8] = *b"RBRPLY01";
 const HEADER_BYTES: usize = 88;
 const VERSION: u16 = 1;
-fn digest(body: &[u8]) -> [u8; 32] {
-    blake3::derive_key("reelback.replay.body.v1", body)
-}
 
 /// Metadata in the fixed 88-byte header.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -191,7 +188,11 @@ impl ReplayRecorder {
         out.extend_from_slice(&self.rate.to_le_bytes());
         out.extend_from_slice(&self.schema);
         out.extend_from_slice(&self.count.to_le_bytes());
-        out.extend_from_slice(&digest(&self.body));
+        let mut h = blake3::Hasher::new();
+        h.update(b"reelback.replay.v1");
+        h.update(&out);
+        h.update(&self.body);
+        out.extend_from_slice(h.finalize().as_bytes());
         out.extend_from_slice(&self.body);
         Ok(out)
     }
@@ -215,18 +216,21 @@ fn read<const N: usize>(bytes: &mut &[u8]) -> Result<[u8; N], DecodeError> {
 
 fn payload(bytes: &mut &[u8]) -> Result<Vec<u8>, DecodeError> {
     let len = u32::from_le_bytes(read(bytes)?) as usize;
-    Ok(bytes
-        .split_off(..len)
-        .ok_or(DecodeError::UnexpectedEof)?
-        .to_vec())
+    let slice = bytes.split_off(..len).ok_or(DecodeError::UnexpectedEof)?;
+    let mut out = Vec::new();
+    out.try_reserve_exact(len)
+        .map_err(|_| DecodeError::BudgetExceeded)?;
+    out.extend_from_slice(slice);
+    Ok(out)
 }
 
 impl ReplayPlayer {
-    /// Validates the file and its body checksum before exposing any records.
+    /// Validates the file header metadata and body checksum before exposing any records.
     pub fn from_bytes(mut bytes: &[u8], max_bytes: usize) -> Result<Self, DecodeError> {
         if bytes.len() > max_bytes {
             return Err(DecodeError::BudgetExceeded);
         }
+        let header_prefix = bytes.get(..56).ok_or(DecodeError::UnexpectedEof)?;
         if read::<8>(&mut bytes)? != REELBACK_REPLAY_MAGIC {
             return Err(DecodeError::SchemaMismatch);
         }
@@ -238,7 +242,11 @@ impl ReplayPlayer {
             record_count: u32::from_le_bytes(read(&mut bytes)?),
             blake3_body_digest: read(&mut bytes)?,
         };
-        if header.version != VERSION || header.blake3_body_digest != digest(bytes) {
+        let mut h = blake3::Hasher::new();
+        h.update(b"reelback.replay.v1");
+        h.update(header_prefix);
+        h.update(bytes);
+        if header.version != VERSION || header.blake3_body_digest != *h.finalize().as_bytes() {
             return Err(DecodeError::SchemaMismatch);
         }
         if header.tick_rate_hz == 0 {

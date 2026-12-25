@@ -788,9 +788,12 @@ impl<D: TransportDriver> ClientRoom<D> {
             self.slot_bindings.resize(idx + 1, None);
         }
         if let Some(entry) = self.slot_bindings.get_mut(idx) {
-            if let Some((_, old_entity, _)) = *entry
+            if let Some((old_gen, old_entity, _)) = *entry
                 && old_entity != entity
-                && self.entity_slots.get(&old_entity) == Some(&slot)
+                && self
+                    .entity_slots
+                    .get(&old_entity)
+                    .is_some_and(|s| s.slot() == slot.slot() && s.generation() == old_gen)
             {
                 self.entity_slots.remove(&old_entity);
             }
@@ -999,16 +1002,39 @@ impl<D: TransportDriver> ClientRoom<D> {
             }
             (Lane::UnreliableFast, WIRE_TAG_SERVER_INPUT_ACK) => {
                 if let Ok((contig, bitmap, clock_err)) = decode_server_input_ack(payload) {
-                    self.last_input_ack = Some((contig, bitmap));
-                    self.last_clock_error_milli = Some(clock_err);
-                    let base = contig.map_or(0, |c| c.get().saturating_add(1));
+                    // Reject out-of-order Lane 0 InputAck regression so `last_input_ack` and
+                    // `last_clock_error_milli` never move backward on reordered datagrams.
+                    let accept_clock = match self.last_input_ack {
+                        Some((prev_contig, prev_bitmap)) => {
+                            if contig < prev_contig {
+                                false
+                            } else if contig == prev_contig {
+                                let merged = prev_bitmap | bitmap;
+                                let advanced = merged != prev_bitmap;
+                                self.last_input_ack = Some((contig, merged));
+                                advanced
+                            } else {
+                                self.last_input_ack = Some((contig, bitmap));
+                                true
+                            }
+                        }
+                        None => {
+                            self.last_input_ack = Some((contig, bitmap));
+                            true
+                        }
+                    };
+                    if accept_clock {
+                        self.last_clock_error_milli = Some(clock_err);
+                    }
+                    let (eff_contig, eff_bitmap) = self.last_input_ack.unwrap_or((contig, bitmap));
+                    let base = eff_contig.map_or(0, |c| c.get().saturating_add(1));
                     self.pending_inputs.retain(|(t, _)| {
-                        if contig.is_some_and(|c| *t <= c) {
+                        if eff_contig.is_some_and(|c| *t <= c) {
                             return false;
                         }
                         if let Some(delta) = t.get().checked_sub(base)
                             && delta < 64
-                            && ((bitmap >> delta) & 1) != 0
+                            && ((eff_bitmap >> delta) & 1) != 0
                         {
                             return false;
                         }

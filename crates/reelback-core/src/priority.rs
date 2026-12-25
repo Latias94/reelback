@@ -142,13 +142,16 @@ impl ScopedEntities {
     }
 
     fn alloc_slot(&mut self) -> Option<SessionEntitySlot> {
-        if let Some((slot_idx, gen_val)) = self.free_slots.pop_front() {
-            return SessionEntitySlot::new(slot_idx, gen_val);
-        }
+        // Exhaust fresh slot indices `0..=MAX_SLOT` BEFORE recycling `free_slots` FIFO so 4-bit
+        // generations take 16,384 × 16 = 262,144 spawns (~72 min at 60/s) instead of 16 spawns
+        // (~266 ms) to wrap under short-lived projectile churn.
         if self.next_slot_index <= SessionEntitySlot::MAX_SLOT {
             let slot_idx = self.next_slot_index;
             self.next_slot_index = self.next_slot_index.saturating_add(1);
             return SessionEntitySlot::new(slot_idx, 0);
+        }
+        if let Some((slot_idx, gen_val)) = self.free_slots.pop_front() {
+            return SessionEntitySlot::new(slot_idx, gen_val);
         }
         None
     }

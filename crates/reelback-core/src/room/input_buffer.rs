@@ -64,7 +64,11 @@ pub struct PeerInputBuffer {
     config: PeerInputBufferConfig,
     entries: BTreeMap<CompletedTick, Vec<u8>>,
     last_consumed_tick: Option<CompletedTick>,
-    contiguous_through: Option<CompletedTick>,
+    /// Genuine contiguous received frontier (never jumped past missing gaps on consumption).
+    received_contiguous: Option<CompletedTick>,
+    /// 64-bit mask of actually-received ticks at or behind `last_consumed_tick`
+    /// (bit `k` corresponds to `last_consumed_tick - k` for `0 <= k < 64`).
+    consumed_seen_mask: u64,
     highest_received_tick: Option<CompletedTick>,
     smoothed_clock_error_milli: i16,
     has_clock_sample: bool,
@@ -81,7 +85,8 @@ impl PeerInputBuffer {
             config,
             entries: BTreeMap::new(),
             last_consumed_tick: None,
-            contiguous_through: None,
+            received_contiguous: None,
+            consumed_seen_mask: 0,
             highest_received_tick: None,
             smoothed_clock_error_milli: 0,
             has_clock_sample: false,
@@ -105,11 +110,23 @@ impl PeerInputBuffer {
         self.entries.len()
     }
 
-    /// Highest contiguous received tick known to the server.
+    /// Highest contiguous ACK frontier known to the server (`max(received_contiguous, last_consumed_tick)`),
+    /// telling the client which ticks no longer need to be retransmitted.
     #[inline]
     #[must_use]
     pub const fn contiguous_through(&self) -> Option<CompletedTick> {
-        self.contiguous_through
+        match (self.received_contiguous, self.last_consumed_tick) {
+            (Some(r), Some(c)) => {
+                if r.get() >= c.get() {
+                    Some(r)
+                } else {
+                    Some(c)
+                }
+            }
+            (Some(r), None) => Some(r),
+            (None, Some(c)) => Some(c),
+            (None, None) => None,
+        }
     }
 
     /// Highest tick ever accepted from this peer.
@@ -155,6 +172,24 @@ impl PeerInputBuffer {
         self.total_late_dropped
     }
 
+    /// Returns `true` if `tick` was already received previously (contiguous, buffered, or consumed).
+    fn was_received(&self, tick: CompletedTick) -> bool {
+        if self.entries.contains_key(&tick) {
+            return true;
+        }
+        if self.received_contiguous.is_some_and(|r| tick <= r) {
+            return true;
+        }
+        if let Some(consumed) = self.last_consumed_tick
+            && let Some(delta) = consumed.get().checked_sub(tick.get())
+            && delta < 64
+            && ((self.consumed_seen_mask >> delta) & 1) != 0
+        {
+            return true;
+        }
+        false
+    }
+
     /// Ingests one client input frame stamped with `tick`, measuring arrival lead against
     /// `server_sim_tick`.
     ///
@@ -170,16 +205,13 @@ impl PeerInputBuffer {
         if payload.len() > self.config.max_input_bytes {
             return InputIngestOutcome::Rejected;
         }
-        // Reject already-received ticks (redundant resend of contiguous or buffered frame).
-        if self.entries.contains_key(&tick) {
+        // 1. Suppress genuinely redelivered ticks (buffered, contiguous, or previously consumed).
+        if self.was_received(tick) {
             self.total_duplicates = self.total_duplicates.saturating_add(1);
             return InputIngestOutcome::Duplicate;
         }
-        if self.contiguous_through.is_some_and(|c| tick <= c) {
-            self.total_duplicates = self.total_duplicates.saturating_add(1);
-            return InputIngestOutcome::Duplicate;
-        }
-        // Drop late inputs behind the consumed frontier (updating clock error so client speeds up).
+        // 2. Drop previously-unseen late inputs behind the consumed simulation frontier while
+        //    recording negative arrival lead so Loop 2 clock dilation accelerates the lagging client.
         if self.last_consumed_tick.is_some_and(|c| tick <= c) {
             self.total_late_dropped = self.total_late_dropped.saturating_add(1);
             if observe_clock {
@@ -193,7 +225,14 @@ impl PeerInputBuffer {
         if tick.get() > max_allowed {
             return InputIngestOutcome::Rejected;
         }
-        if self.entries.len() >= self.config.max_buffered_ticks.max(1) {
+
+        // If an event-driven host reads `ClientInputReceived` without calling `take_for_tick`,
+        // evict entries strictly behind `server_sim_tick` before enforcing the buffer cap.
+        let max_buf = self.config.max_buffered_ticks.max(1);
+        if self.entries.len() >= max_buf {
+            self.prune_before(server_sim_tick);
+        }
+        if self.entries.len() >= max_buf {
             return InputIngestOutcome::Rejected;
         }
 
@@ -207,7 +246,7 @@ impl PeerInputBuffer {
         } else if observe_clock && !self.has_clock_sample {
             self.observe_arrival_lead(tick, server_sim_tick);
         }
-        self.advance_contiguous(tick);
+        self.advance_received_contiguous(tick, server_sim_tick);
         InputIngestOutcome::Accepted
     }
 
@@ -217,26 +256,64 @@ impl PeerInputBuffer {
         self.entries.get(&sim_tick).map(Vec::as_slice)
     }
 
+    /// Prunes buffered entries strictly older than `min_tick` without advancing `last_consumed_tick`
+    /// or skipping unreceived gaps, preventing event-driven `ServerRoom` hosts from wedging after
+    /// `max_buffered_ticks` inputs.
+    pub fn prune_before(&mut self, min_tick: CompletedTick) {
+        while let Some((&oldest, _)) = self.entries.first_key_value() {
+            if oldest < min_tick {
+                let _ = self.entries.pop_first();
+                if self.received_contiguous.is_none_or(|r| oldest > r) {
+                    self.received_contiguous = Some(oldest);
+                }
+            } else {
+                break;
+            }
+        }
+        self.advance_received_contiguous_from_existing();
+    }
+
     /// Consumes the buffered payload for `sim_tick` (if present), advances the consumed frontier,
     /// and prunes any obsolete entries strictly older than `sim_tick`.
     pub fn take_for_tick(&mut self, sim_tick: CompletedTick) -> Option<Vec<u8>> {
-        if self.last_consumed_tick.is_none_or(|c| sim_tick > c) {
+        let prev_consumed = self.last_consumed_tick;
+        if prev_consumed.is_none_or(|c| sim_tick > c) {
+            if let Some(prev) = prev_consumed {
+                let shift = sim_tick.get().saturating_sub(prev.get());
+                self.consumed_seen_mask = if shift >= 64 {
+                    0
+                } else {
+                    self.consumed_seen_mask << shift
+                };
+            }
             self.last_consumed_tick = Some(sim_tick);
         }
+        let consumed = self.last_consumed_tick.unwrap_or(sim_tick);
+
+        // Move any buffered ticks `<= sim_tick` out of `entries` while preserving their genuine
+        // received status in `consumed_seen_mask` (never falsely marking unreceived gaps as seen).
         while let Some((&oldest, _)) = self.entries.first_key_value() {
             if oldest < sim_tick {
                 let _ = self.entries.pop_first();
+                if let Some(delta) = consumed.get().checked_sub(oldest.get())
+                    && delta < 64
+                {
+                    self.consumed_seen_mask |= 1u64 << delta;
+                }
             } else {
                 break;
             }
         }
         let taken = self.entries.remove(&sim_tick);
-        // Advance `contiguous_through` past any skipped gaps <= `sim_tick` so the client stops
-        // retransmitting ticks that the server has already moved past.
-        if self.contiguous_through.is_none_or(|c| c < sim_tick) {
-            self.contiguous_through = Some(sim_tick);
-            self.advance_contiguous_from_existing();
+        if taken.is_some()
+            && let Some(delta) = consumed.get().checked_sub(sim_tick.get())
+            && delta < 64
+        {
+            self.consumed_seen_mask |= 1u64 << delta;
         }
+        // Advance `received_contiguous` across any contiguous received ticks in `consumed_seen_mask`
+        // + `entries` without ever jumping over an unreceived gap.
+        self.advance_received_contiguous_from_existing();
         taken
     }
 
@@ -247,8 +324,12 @@ impl PeerInputBuffer {
     /// where `base = contiguous_through.map_or(0, |c| c + 1)`.
     #[must_use]
     pub fn build_ack_summary(&self) -> (Option<CompletedTick>, u64, i16) {
-        let base = match self.contiguous_through {
-            Some(c) => c.get().saturating_add(1),
+        let ack_contig = self.contiguous_through();
+        let base = match ack_contig {
+            Some(c) => match c.get().checked_add(1) {
+                Some(b) => b,
+                None => return (ack_contig, 0, self.smoothed_clock_error_milli),
+            },
             None => 0,
         };
         let mut bitmap = 0u64;
@@ -259,32 +340,43 @@ impl PeerInputBuffer {
                 bitmap |= 1u64 << delta;
             }
         }
-        (
-            self.contiguous_through,
-            bitmap,
-            self.smoothed_clock_error_milli,
-        )
+        (ack_contig, bitmap, self.smoothed_clock_error_milli)
     }
 
-    fn advance_contiguous(&mut self, newly_inserted: CompletedTick) {
-        if self.contiguous_through.is_none() {
-            // Seed contiguous frontier at the first tick when it's the oldest available frame
-            // (and strictly >= last_consumed_tick + 1 if any tick was consumed).
-            let expected_first = self
-                .last_consumed_tick
-                .map_or(newly_inserted.get(), |c| c.get().saturating_add(1));
+    fn advance_received_contiguous(
+        &mut self,
+        newly_inserted: CompletedTick,
+        server_sim_tick: CompletedTick,
+    ) {
+        if self.received_contiguous.is_none() {
+            // Only seed `received_contiguous` when `newly_inserted` is at the immediate frontier
+            // (`<= last_consumed_tick + 1`, or at startup `<= server_sim_tick + 1`), so an early
+            // out-of-order future packet (e.g. tick 11 arriving before tick 10 at sim_tick 8)
+            // never drops earlier on-time ticks as `Duplicate`.
+            let expected_first = match self.last_consumed_tick {
+                Some(c) => c.get().saturating_add(1),
+                None => server_sim_tick.get().saturating_add(1),
+            };
             if newly_inserted.get() <= expected_first {
-                self.contiguous_through = Some(newly_inserted);
+                self.received_contiguous = Some(newly_inserted);
             }
         }
-        self.advance_contiguous_from_existing();
+        self.advance_received_contiguous_from_existing();
     }
 
-    fn advance_contiguous_from_existing(&mut self) {
-        while let Some(cur) = self.contiguous_through {
-            let next = CompletedTick(cur.get().saturating_add(1));
-            if self.entries.contains_key(&next) {
-                self.contiguous_through = Some(next);
+    fn advance_received_contiguous_from_existing(&mut self) {
+        while let Some(cur) = self.received_contiguous {
+            let Some(next_raw) = cur.get().checked_add(1) else {
+                break;
+            };
+            let next = CompletedTick(next_raw);
+            let in_consumed_seen = self.last_consumed_tick.is_some_and(|consumed| {
+                consumed.get().checked_sub(next_raw).is_some_and(|delta| {
+                    delta < 64 && ((self.consumed_seen_mask >> delta) & 1) != 0
+                })
+            });
+            if self.entries.contains_key(&next) || in_consumed_seen {
+                self.received_contiguous = Some(next);
             } else {
                 break;
             }

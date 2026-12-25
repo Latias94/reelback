@@ -112,8 +112,31 @@ fn late_inputs_reconcile_ack_and_compare_prefixes() {
             .any(|e| matches!(e, ArenaRoomEvent::DesyncDetected(_)))
     );
     let now = Timestamp::from_millis(200);
+    let basis_token = left
+        .session()
+        .settled_log()
+        .get(CompletedTick(5))
+        .unwrap()
+        .basis_token;
+    // A digest from a different checkpoint basis must be ignored without a false desync.
+    let mut foreign_basis = vec![WIRE_TAG_ARENA_DIGEST, 1];
+    foreign_basis.extend(5u64.to_le_bytes());
+    foreign_basis.extend((basis_token ^ 1).to_le_bytes());
+    foreign_basis.extend([0; 32]);
+    right
+        .driver_mut()
+        .try_send(id, OutboundMessage::fast_input(foreign_basis, None))
+        .unwrap();
+    left.poll(now, PollBudget::default(), &mut events);
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, ArenaRoomEvent::DesyncDetected(_)))
+    );
+
     let mut digest = vec![WIRE_TAG_ARENA_DIGEST, 1];
     digest.extend(5u64.to_le_bytes());
+    digest.extend(basis_token.to_le_bytes());
     digest.extend([0; 32]);
     right
         .driver_mut()
@@ -227,7 +250,7 @@ fn replay_rejects_corruption_counts_truncation_trailing_and_invalid_lengths() {
     for n in 0..bytes.len() {
         assert!(ReplayPlayer::from_bytes(&bytes[..n], 256).is_err());
     }
-    for offset in [0, 8, 52, 56, 88, 102] {
+    for offset in [0, 8, 10, 18, 20, 52, 56, 88, 102] {
         let mut tampered = bytes.clone();
         tampered[offset] ^= 1;
         assert!(ReplayPlayer::from_bytes(&tampered, 256).is_err());
@@ -239,8 +262,11 @@ fn replay_rejects_corruption_counts_truncation_trailing_and_invalid_lengths() {
         } else {
             bad[offset] = 255;
         }
-        let hash = blake3::derive_key("reelback.replay.body.v1", &bad[88..]);
-        bad[56..88].copy_from_slice(&hash);
+        let mut h = blake3::Hasher::new();
+        h.update(b"reelback.replay.v1");
+        h.update(&bad[..56]);
+        h.update(&bad[88..]);
+        bad[56..88].copy_from_slice(h.finalize().as_bytes());
         assert!(ReplayPlayer::from_bytes(&bad, 256).is_err());
     }
 }

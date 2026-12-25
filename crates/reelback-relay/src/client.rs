@@ -86,6 +86,7 @@ pub struct RelayClient<D> {
     session_owner: Option<PeerId>,
     leases: BTreeMap<EntityKey, AuthorityBinding>,
     teleport_epochs: BTreeMap<EntityKey, u32>,
+    consumed_teleport_epochs: BTreeMap<EntityKey, u32>,
     pending_ack: Option<u32>,
 }
 
@@ -99,6 +100,7 @@ impl<D: TransportDriver> RelayClient<D> {
             session_owner: None,
             leases: BTreeMap::new(),
             teleport_epochs: BTreeMap::new(),
+            consumed_teleport_epochs: BTreeMap::new(),
             pending_ack: None,
         }
     }
@@ -250,6 +252,7 @@ impl<D: TransportDriver> RelayClient<D> {
                     self.topology_epoch = 0;
                     self.leases.clear();
                     self.teleport_epochs.clear();
+                    self.consumed_teleport_epochs.clear();
                     self.pending_ack = None;
                     out.push(RelayClientEvent::Disconnected {
                         session_id: session,
@@ -308,8 +311,22 @@ impl<D: TransportDriver> RelayClient<D> {
                 position_m,
                 payload,
             } if self.lease(entity)?.authority_epoch == authority_epoch
-                && self.teleport_epoch(entity) == teleport_epoch =>
+                && teleport_epoch
+                    >= self
+                        .consumed_teleport_epochs
+                        .get(&entity)
+                        .copied()
+                        .unwrap_or(0)
+                && teleport_epoch <= self.teleport_epoch(entity) =>
             {
+                let cur_consumed = self
+                    .consumed_teleport_epochs
+                    .get(&entity)
+                    .copied()
+                    .unwrap_or(0);
+                if teleport_epoch > cur_consumed {
+                    self.consumed_teleport_epochs.insert(entity, teleport_epoch);
+                }
                 RelayClientEvent::RemoteStateUpdated {
                     entity,
                     authority_epoch,

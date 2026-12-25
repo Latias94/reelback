@@ -112,6 +112,8 @@ pub(crate) struct ReliableLaneState {
     next_ordered_msg_id: u32,
     ordered_pending: BTreeMap<u32, (Timestamp, Vec<u8>)>,
     ordered_pending_bytes: usize,
+    ordered_inflight_msgs: BTreeMap<u32, usize>,
+    ordered_inflight_bytes: usize,
 }
 
 /// Borrowed incoming chunk descriptor passed from wire frame decoding into [`ReliableLaneState::on_chunk`].
@@ -162,6 +164,8 @@ impl ReliableLaneState {
             next_ordered_msg_id: 1,
             ordered_pending: BTreeMap::new(),
             ordered_pending_bytes: 0,
+            ordered_inflight_msgs: BTreeMap::new(),
+            ordered_inflight_bytes: 0,
         }
     }
 
@@ -357,7 +361,11 @@ impl ReliableLaneState {
             return;
         }
 
-        // Ordered lane bounds check BEFORE ACKing so we never ACK a message we cannot buffer.
+        // Ordered lane bounds check BEFORE ACKing so we never ACK a message we cannot store.
+        // Only out-of-order messages (`msg_id > next_ordered_msg_id`) consume reorder buffer
+        // budget; the head-of-line message (`msg_id == next_ordered_msg_id`) is always accepted so
+        // it can deliver immediately and drain `ordered_pending` without deadlocking.
+        let mut newly_reserved_inflight = false;
         if self.ordered {
             if msg_id < self.next_ordered_msg_id {
                 self.accept_rx_seq(chunk_seq, delta, now);
@@ -367,11 +375,21 @@ impl ReliableLaneState {
                 self.mark_ack_dirty(now, true);
                 return;
             }
-            if part_count == 1
-                && self.ordered_pending_bytes.saturating_add(declared_len)
-                    > self.config.max_ordered_pending_bytes
+            if msg_id > self.next_ordered_msg_id
+                && !self.ordered_pending.contains_key(&msg_id)
+                && !self.ordered_inflight_msgs.contains_key(&msg_id)
             {
-                return;
+                let reserved = self
+                    .ordered_pending_bytes
+                    .saturating_add(self.ordered_inflight_bytes)
+                    .saturating_add(declared_len);
+                if reserved > self.config.max_ordered_pending_bytes {
+                    self.mark_ack_dirty(now, true);
+                    return;
+                }
+                if part_count > 1 {
+                    newly_reserved_inflight = true;
+                }
             }
         }
 
@@ -394,11 +412,22 @@ impl ReliableLaneState {
             }
         };
 
+        if newly_reserved_inflight && completed_payload.is_none() {
+            self.ordered_inflight_msgs.insert(msg_id, declared_len);
+            self.ordered_inflight_bytes = self.ordered_inflight_bytes.saturating_add(declared_len);
+        }
+
         self.accept_rx_seq(chunk_seq, delta, now);
 
         let Some(payload) = completed_payload else {
             return;
         };
+
+        if self.ordered
+            && let Some(prev_reserved) = self.ordered_inflight_msgs.remove(&msg_id)
+        {
+            self.ordered_inflight_bytes = self.ordered_inflight_bytes.saturating_sub(prev_reserved);
+        }
 
         if !self.ordered {
             out_messages.push(InboundMessage {
@@ -432,10 +461,12 @@ impl ReliableLaneState {
                 });
                 self.next_ordered_msg_id = self.next_ordered_msg_id.saturating_add(1);
             }
-        } else if !self.ordered_pending.contains_key(&msg_id)
-            && self.ordered_pending_bytes.saturating_add(payload.len())
-                <= self.config.max_ordered_pending_bytes
-        {
+            if let Some(hol_reserved) = self.ordered_inflight_msgs.remove(&self.next_ordered_msg_id)
+            {
+                self.ordered_inflight_bytes =
+                    self.ordered_inflight_bytes.saturating_sub(hol_reserved);
+            }
+        } else if !self.ordered_pending.contains_key(&msg_id) {
             self.ordered_pending_bytes = self.ordered_pending_bytes.saturating_add(payload.len());
             self.ordered_pending.insert(msg_id, (now, payload));
         }
@@ -575,14 +606,19 @@ impl ReliableLaneState {
         Some(tx)
     }
 
-    pub(crate) fn evict_expired(&mut self, now: Timestamp) {
-        let _ = self.reassembly.evict_expired(now);
+    /// Evicts expired incomplete transfers. Returns `true` when an already-ACKed ordered-lane
+    /// transfer timed out (unrecoverable head-of-line gap requiring fail-closed disconnect).
+    pub(crate) fn evict_expired(&mut self, now: Timestamp) -> bool {
+        let freed = self.reassembly.evict_expired(now);
+        self.ordered && freed > 0
     }
 
     pub(crate) fn clear_session(&mut self, session: SessionId) {
         self.reassembly.clear_session(session);
         self.ordered_pending.clear();
         self.ordered_pending_bytes = 0;
+        self.ordered_inflight_msgs.clear();
+        self.ordered_inflight_bytes = 0;
     }
 
     pub(crate) fn next_wakeup(&self, now: Timestamp) -> Option<Timestamp> {

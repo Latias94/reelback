@@ -42,11 +42,29 @@ impl CertBootstrapServer {
                     _ = stop.changed() => break,
                     _ = requests.join_next(), if !requests.is_empty() => {},
                     accepted = listener.accept(), if requests.len() < 64 => {
-                        let Ok((stream, _)) = accepted else { break };
-                        let json = json.clone();
-                        requests.spawn(async move {
-                            let _ = timeout(Duration::from_secs(2), serve(stream, &json)).await;
-                        });
+                        match accepted {
+                            Ok((stream, _)) => {
+                                let json = json.clone();
+                                requests.spawn(async move {
+                                    let _ = timeout(Duration::from_secs(2), serve(stream, &json)).await;
+                                });
+                            }
+                            Err(err)
+                                if matches!(
+                                    err.kind(),
+                                    io::ErrorKind::ConnectionReset
+                                        | io::ErrorKind::ConnectionAborted
+                                        | io::ErrorKind::Interrupted
+                                        | io::ErrorKind::WouldBlock
+                                ) =>
+                            {
+                                continue;
+                            }
+                            Err(_) => {
+                                tokio::time::sleep(Duration::from_millis(50)).await;
+                                continue;
+                            }
+                        }
                     }
                 }
             }
@@ -113,7 +131,12 @@ async fn serve(mut stream: impl AsyncRead + AsyncWrite + Unpin, json: &str) -> i
             .get(start..used)
             .is_some_and(|s| s.windows(4).any(|w| w == b"\r\n\r\n"))
         {
-            let line = buffer.split(|&c| c == b'\r').next();
+            let head = buffer.get(..used).unwrap_or(&[]);
+            let line = head
+                .windows(2)
+                .position(|w| w == b"\r\n")
+                .and_then(|idx| head.get(..idx))
+                .filter(|line| !line.contains(&b'\r') && !line.contains(&b'\n'));
             break match line {
                 Some(b"GET /cert-hash HTTP/1.1" | b"GET /cert-hash HTTP/1.0") => ("200 OK", json),
                 Some(b"OPTIONS /cert-hash HTTP/1.1" | b"OPTIONS /cert-hash HTTP/1.0") => {
@@ -131,7 +154,9 @@ async fn serve(mut stream: impl AsyncRead + AsyncWrite + Unpin, json: &str) -> i
     let response = format!(
         "HTTP/1.1 {status}\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, OPTIONS\r\nAccess-Control-Allow-Headers: *\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nConnection: close\r\n{length}\r\n{body}"
     );
-    stream.write_all(response.as_bytes()).await
+    stream.write_all(response.as_bytes()).await?;
+    let _ = stream.shutdown().await;
+    Ok(())
 }
 
 #[cfg(test)]

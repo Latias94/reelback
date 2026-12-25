@@ -645,3 +645,175 @@ fn real_os_udp_socket_loopback_and_transport_mux_interop() {
     }
     assert!(server_saw_disconnect);
 }
+
+#[test]
+fn audit_p0_post_disconnect_replay_blocked_and_ordered_hol_never_deadlocks() {
+    // 1. A1: Replaying captured `ClientConnect` after session disconnect within the 60s cookie
+    //    window MUST NOT resurrect the session or reset `tx_seq = 1` (prevents nonce reuse).
+    let psk = UdpPsk::new([0x61u8; 32]);
+    let mut cfg = UdpConfig::default();
+    cfg.reliable.max_ordered_pending_bytes = 256;
+    cfg.reliable.initial_rto_us = 25_000;
+    cfg.reliable.min_rto_us = 15_000;
+    let server_addr = UdpPeerAddr::Virtual(100);
+    let client_addr = UdpPeerAddr::Virtual(200);
+
+    let mut server = UdpServerCore::new(
+        psk.clone(),
+        [0x88u8; 32],
+        SequentialAuthHook::default(),
+        cfg.clone(),
+        Timestamp::ZERO,
+    );
+    let mut client = UdpClientCore::new(
+        server_addr,
+        psk.clone(),
+        [0x77u8; 24],
+        b"tok".to_vec(),
+        cfg.clone(),
+        Timestamp::ZERO,
+    );
+
+    // Step handshake manually to capture the exact `ClientConnect` packet.
+    let hello = client.drain_outbound().pop().unwrap();
+    server.receive_datagram(client_addr, &hello.payload, Timestamp::from_millis(5));
+    let challenge = server.drain_outbound().pop().unwrap();
+    client.receive_datagram(server_addr, &challenge.payload, Timestamp::from_millis(10));
+    let connect_pkt = client.drain_outbound().pop().unwrap();
+
+    server.receive_datagram(
+        client_addr,
+        &connect_pkt.payload,
+        Timestamp::from_millis(15),
+    );
+    let mut sev = Vec::new();
+    let mut cev = Vec::new();
+    server.poll(Timestamp::from_millis(15), &mut sev, PollBudget::default());
+    let server_sid = sev
+        .iter()
+        .find_map(|e| match e {
+            TransportEvent::Connected { session, .. } => Some(*session),
+            _ => None,
+        })
+        .expect("server accepted initial ClientConnect");
+    let accept = server.drain_outbound().pop().unwrap();
+    client.receive_datagram(server_addr, &accept.payload, Timestamp::from_millis(20));
+    client.poll(Timestamp::from_millis(20), &mut cev, PollBudget::default());
+    assert_eq!(server.active_session_count(), 1);
+
+    // 2. A2: Fill `ReliableOrdered` reorder buffer to its exact 256 B cap with out-of-order
+    //    messages (msg 2 & msg 3 arriving while msg 1 is dropped). When msg 1 retransmits and
+    //    arrives, it MUST NOT deadlock against `max_ordered_pending_bytes` and MUST drain 1, 2, 3!
+    let client_sid = client.session_id();
+    client
+        .try_send(
+            client_sid,
+            OutboundMessage::reliable_ordered(vec![0x11; 128]),
+        )
+        .unwrap();
+    client
+        .try_send(
+            client_sid,
+            OutboundMessage::reliable_ordered(vec![0x22; 128]),
+        )
+        .unwrap();
+    client
+        .try_send(
+            client_sid,
+            OutboundMessage::reliable_ordered(vec![0x33; 128]),
+        )
+        .unwrap();
+
+    // Flush packets separately so msg 1 is dropped once while msg 2 & 3 fill the 256 B reorder cap.
+    let mut delivered = Vec::new();
+    let mut dropped_first = false;
+    for step in 0u64..25 {
+        let now = Timestamp::from_millis(30 + step * 20);
+        sev.clear();
+        cev.clear();
+        client.poll(now, &mut cev, PollBudget::default());
+        for d in client.drain_outbound() {
+            if !dropped_first {
+                dropped_first = true;
+                continue; // drop packet carrying msg 1 first
+            }
+            server.receive_datagram(client_addr, &d.payload, now);
+        }
+        server.poll(now, &mut sev, PollBudget::default());
+        for ev in &sev {
+            if let TransportEvent::Message(m) = ev
+                && m.lane == Lane::ReliableOrdered
+            {
+                delivered.push(m.payload[0]);
+            }
+        }
+        for d in server.drain_outbound() {
+            client.receive_datagram(server_addr, &d.payload, now);
+        }
+        if delivered.len() == 3 {
+            break;
+        }
+    }
+    assert_eq!(
+        delivered,
+        vec![0x11, 0x22, 0x33],
+        "head-of-line msg 1 must drain full ordered_pending buffer without deadlocking"
+    );
+
+    // Now disconnect session and replay the captured `ClientConnect` within the same cookie epoch!
+    server.disconnect(server_sid, DisconnectReason::LocalClose(0));
+    let _ = server.drain_outbound();
+    assert_eq!(server.active_session_count(), 0);
+    server.receive_datagram(
+        client_addr,
+        &connect_pkt.payload,
+        Timestamp::from_millis(600),
+    );
+    assert_eq!(
+        server.active_session_count(),
+        0,
+        "replayed ClientConnect after disconnect MUST NOT resurrect session"
+    );
+    assert!(server.drain_outbound().is_empty());
+
+    // 3. A10: Spoofed CookieChallenge followed by real server responses recovers automatically!
+    let mut client2 = UdpClientCore::new(
+        server_addr,
+        psk,
+        [0x55u8; 24],
+        b"recover".to_vec(),
+        cfg,
+        Timestamp::from_millis(1000),
+    );
+    let _ = client2.drain_outbound();
+    // Feed bogus CookieChallenge matching client_nonce -> forces ConnectSent with invalid cookie.
+    let bogus =
+        reelback_udp::wire::encode_cookie_challenge(1, &[0x55u8; 24], &[0xAAu8; 24], &[0xFFu8; 16]);
+    client2.receive_datagram(server_addr, &bogus, Timestamp::from_millis(1010));
+    let mut recovered = false;
+    for step in 1u64..15 {
+        let now = Timestamp::from_millis(1010 + step * 210);
+        sev.clear();
+        cev.clear();
+        pump_virtual(
+            &mut server,
+            &mut client2,
+            (server_addr, UdpPeerAddr::Virtual(201)),
+            now,
+            |_, _, _| false,
+            &mut sev,
+            &mut cev,
+        );
+        if cev
+            .iter()
+            .any(|e| matches!(e, TransportEvent::Connected { .. }))
+        {
+            recovered = true;
+            break;
+        }
+    }
+    assert!(
+        recovered,
+        "UdpClientCore must recover from spoofed CookieChallenge by falling back to ClientHello"
+    );
+}

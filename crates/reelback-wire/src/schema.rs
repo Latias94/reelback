@@ -578,11 +578,22 @@ impl ComponentSchema {
         words: &[u32],
         out: &mut [u64],
     ) -> Result<usize, EncodeError> {
+        self.collect_entity_refs_for_view(words, ViewMask::ALL, out)
+    }
+
+    /// Extracts non-zero `EntityRef` (`u64`) values visible under `observer_view` into `out`,
+    /// ensuring `OWNER`- or `PREDICTED`-restricted references never leak into `PUBLIC` scopes.
+    pub fn collect_entity_refs_for_view(
+        &self,
+        words: &[u32],
+        observer_view: ViewMask,
+        out: &mut [u64],
+    ) -> Result<usize, EncodeError> {
         if words.len() != self.word_count() {
             return Err(EncodeError::WordCountMismatch);
         }
         let mut written = 0usize;
-        let mut refs = self.entity_ref_mask;
+        let mut refs = self.entity_ref_mask & self.fields_for_view(observer_view);
         while refs != 0 {
             let idx = refs.trailing_zeros() as usize;
             refs &= refs - 1;
