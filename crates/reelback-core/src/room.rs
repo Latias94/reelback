@@ -4,7 +4,7 @@
 //! Lane 0 `StateAck` / `BaselineMissing` / RTT loops (M4.4).
 
 use alloc::boxed::Box;
-use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::vec;
 use alloc::vec::Vec;
 
@@ -65,6 +65,12 @@ const MAX_DESPAWN_TOMBSTONES: usize = 1024;
 const MAX_GLOBAL_DESPAWN_TOMBSTONES: usize = 4096;
 /// Maximum deduplicated pending `BaselineMissing` recovery hints queued on `ClientRoom`.
 const MAX_PENDING_BASELINE_MISSING: usize = 256;
+/// Minimum retry backoff for unhealed Lane 0 `BaselineMissing` recovery requests (100 ms).
+const MIN_BASELINE_RESYNC_RETRY_US: u64 = 100_000;
+/// Maximum retry backoff for unhealed Lane 0 `BaselineMissing` recovery requests (1 s).
+const MAX_BASELINE_RESYNC_RETRY_US: u64 = 1_000_000;
+/// Bounded tracking cap for extra rejected sessions on muxed `ClientRoom` drivers.
+const MAX_REJECTED_SESSIONS: usize = 64;
 
 /// Peer lifecycle readiness stage gating AOI & state replication (Unity DOTS `NetworkStreamInGame`
 /// / Mirror `Ready` fence equivalent, M4.4).
@@ -159,6 +165,9 @@ struct SentLifecycleMark {
 struct ServerPeerState {
     peer: PeerId,
     stage: PeerStage,
+    /// Set immediately on fail-closed rejection (e.g. schema mismatch) so buffered messages
+    /// already fetched in the same `poll()` batch can never promote or deliver input.
+    disconnecting: bool,
     limits: PayloadLimits,
     replication: PeerReplicationState,
     scoped: ScopedEntities,
@@ -166,6 +175,8 @@ struct ServerPeerState {
     /// Tracks which `(spawn_gen, is_despawn)` was already enqueued on reliable Lane 2 to prevent
     /// redundant reliable resends while waiting for `WIRE_TAG_SCOPE_ACK`.
     sent_lifecycle: BTreeMap<EntityKey, SentLifecycleMark>,
+    /// Round-robin cursor preventing low-key AOI flapping from starving higher-key lifecycle cmds.
+    lifecycle_cursor: Option<EntityKey>,
 }
 
 /// Authoritative Sans-IO server room orchestrating [`TransportMux`], [`ShadowTable`],
@@ -177,6 +188,7 @@ pub struct ServerRoom {
     schemas: SchemaTable,
     shadow: ShadowTable,
     globally_despawned: BTreeSet<EntityKey>,
+    globally_despawned_order: VecDeque<EntityKey>,
     peers: BTreeMap<SessionId, ServerPeerState>,
     peer_to_session: BTreeMap<PeerId, SessionId>,
     packer: MtuStateDatagramPacker,
@@ -187,6 +199,7 @@ pub struct ServerRoom {
     candidates_scratch: Vec<PriorityCandidate>,
     filtered_candidates_scratch: Vec<PriorityCandidate>,
     to_send_cmds_scratch: Vec<ScopeLifecycleCmd>,
+    unsent_despawns_scratch: Vec<EntityKey>,
     datagram_buf: Vec<u8>,
 }
 
@@ -201,6 +214,7 @@ impl ServerRoom {
             schemas,
             shadow: ShadowTable::new(),
             globally_despawned: BTreeSet::new(),
+            globally_despawned_order: VecDeque::new(),
             peers: BTreeMap::new(),
             peer_to_session: BTreeMap::new(),
             packer: MtuStateDatagramPacker::new(),
@@ -211,6 +225,7 @@ impl ServerRoom {
             candidates_scratch: Vec::new(),
             filtered_candidates_scratch: Vec::new(),
             to_send_cmds_scratch: Vec::new(),
+            unsent_despawns_scratch: Vec::new(),
             datagram_buf: buf,
         }
     }
@@ -254,10 +269,13 @@ impl ServerRoom {
         &mut self.shadow
     }
 
-    /// Current readiness stage of `session`, if connected.
+    /// Current readiness stage of `session`, if connected and not disconnecting.
     #[must_use]
     pub fn peer_stage(&self, session: SessionId) -> Option<PeerStage> {
-        self.peers.get(&session).map(|p| p.stage)
+        self.peers
+            .get(&session)
+            .filter(|p| !p.disconnecting)
+            .map(|p| p.stage)
     }
 
     /// Authenticated [`PeerId`] assigned to `session`, if connected.
@@ -278,11 +296,13 @@ impl ServerRoom {
     pub fn in_game_peer_count(&self) -> usize {
         self.peers
             .values()
-            .filter(|p| p.stage == PeerStage::InGame)
+            .filter(|p| !p.disconnecting && p.stage == PeerStage::InGame)
             .count()
     }
 
     /// Upserts pre-quantized words for `(entity, component)` into the shared [`ShadowTable`].
+    ///
+    /// Clears any global despawn tombstone for `entity` ONLY if `ShadowTable::upsert` succeeds.
     pub fn upsert_component(
         &mut self,
         entity: EntityKey,
@@ -291,30 +311,42 @@ impl ServerRoom {
         raw_words: &[u32],
         is_sleeping: bool,
     ) -> Result<u64, ReplicationError> {
-        self.globally_despawned.remove(&entity);
-        self.shadow.upsert(
+        let rev = self.shadow.upsert(
             &self.schemas,
             entity,
             component,
             tick,
             raw_words,
             is_sleeping,
-        )
+        )?;
+        self.globally_despawned.remove(&entity);
+        Ok(rev)
     }
 
-    /// Despawns `entity` globally: removes its shadow entries, records it so stale host AOI lists
-    /// cannot accidentally re-spawn it, and transitions every peer that had it in scope to
-    /// `PendingDespawn` (clearing peer baselines & priority entries immediately).
+    /// Despawns `entity` globally: removes its shadow entries, records it in FIFO order so stale
+    /// host AOI lists cannot accidentally re-spawn it, and transitions every peer that had it in
+    /// scope to `PendingDespawn` (or immediately cancels unsent `PendingSpawn` entries).
     pub fn despawn_entity(&mut self, entity: EntityKey) {
         self.shadow.remove_entity(entity);
-        if self.globally_despawned.len() >= MAX_GLOBAL_DESPAWN_TOMBSTONES
-            && let Some(&oldest) = self.globally_despawned.first()
-        {
-            self.globally_despawned.remove(&oldest);
+        if self.globally_despawned.insert(entity) {
+            self.globally_despawned_order.push_back(entity);
+            while self.globally_despawned.len() > MAX_GLOBAL_DESPAWN_TOMBSTONES {
+                let Some(oldest) = self.globally_despawned_order.pop_front() else {
+                    break;
+                };
+                self.globally_despawned.remove(&oldest);
+            }
+            // Compact stale queue entries (entities later re-upserted) if queue grew over 2x cap.
+            if self.globally_despawned_order.len() > MAX_GLOBAL_DESPAWN_TOMBSTONES * 2 {
+                self.globally_despawned_order
+                    .retain(|e| self.globally_despawned.contains(e));
+            }
         }
-        self.globally_despawned.insert(entity);
         for peer in self.peers.values_mut() {
             if peer.scoped.on_exit(entity).is_some() {
+                if !peer.sent_lifecycle.contains_key(&entity) {
+                    let _ = peer.scoped.cancel_unsent_despawn(entity);
+                }
                 peer.replication.clear_entity(entity);
                 peer.priority.clear_entity(entity);
             }
@@ -349,11 +381,13 @@ impl ServerRoom {
                             ServerPeerState {
                                 peer,
                                 stage: PeerStage::Loading,
+                                disconnecting: false,
                                 limits,
                                 replication: repl,
                                 scoped: ScopedEntities::new(),
                                 priority: PriorityAccumulator::new(),
                                 sent_lifecycle: BTreeMap::new(),
+                                lifecycle_cursor: None,
                             },
                         );
                         self.peer_to_session.insert(peer, session);
@@ -413,7 +447,7 @@ impl ServerRoom {
             .min(MAX_SCOPE_RECORDS_PER_MSG);
 
         for (&session, peer_state) in &mut self.peers {
-            if peer_state.stage != PeerStage::InGame {
+            if peer_state.disconnecting || peer_state.stage != PeerStage::InGame {
                 continue;
             }
 
@@ -432,49 +466,79 @@ impl ServerRoom {
                     .retain(|(e, _)| !self.globally_despawned.contains(e));
             }
 
-            // 2. Reconcile `ScopedEntities`; collect unsent commands FIRST (zero HOL blocking)
-            //    and chunk strictly within `max_reliable_message` and `max_cmds_cfg`.
+            // 2. Reconcile `ScopedEntities`, immediately cancelling any `PendingDespawn` whose
+            //    `Spawn` was never transmitted to the peer (avoids spurious reliable Despawns and
+            //    unbounded churn under backpressure/flapping).
             peer_state.scoped.sync_visible(&self.visible_scratch);
+            self.unsent_despawns_scratch.clear();
+            for cmd in peer_state.scoped.iter_pending_commands() {
+                if let ScopeLifecycleCmd::Despawn { entity, .. } = cmd
+                    && !peer_state.sent_lifecycle.contains_key(&entity)
+                {
+                    self.unsent_despawns_scratch.push(entity);
+                }
+            }
+            for &entity in &self.unsent_despawns_scratch {
+                if peer_state.scoped.cancel_unsent_despawn(entity) {
+                    peer_state.replication.clear_entity(entity);
+                    peer_state.priority.clear_entity(entity);
+                }
+            }
+
+            // Collect unsent lifecycle commands starting from `lifecycle_cursor` (round-robin
+            // fairness prevents low-key AOI flapping from starving higher-key entities), chunked
+            // strictly within `max_reliable_message` and `max_cmds_cfg`.
             self.to_send_cmds_scratch.clear();
             let reliable_limit = peer_state.limits.max_reliable_message;
             let mut batch_bytes = SCOPE_BATCH_HEADER_BYTES;
 
-            for cmd in peer_state.scoped.iter_pending_commands() {
+            for cmd in peer_state
+                .scoped
+                .iter_pending_commands_from(peer_state.lifecycle_cursor)
+            {
                 let (entity, mark, rec_bytes) = match cmd {
                     ScopeLifecycleCmd::Spawn {
                         entity, spawn_gen, ..
+                    } => (
+                        entity,
+                        SentLifecycleMark {
+                            spawn_gen,
+                            is_despawn: false,
+                        },
+                        SCOPE_SPAWN_RECORD_BYTES,
+                    ),
+                    ScopeLifecycleCmd::Despawn { entity, spawn_gen } => (
+                        entity,
+                        SentLifecycleMark {
+                            spawn_gen,
+                            is_despawn: true,
+                        },
+                        SCOPE_DESPAWN_OR_ACK_RECORD_BYTES,
+                    ),
+                };
+
+                // Skip already-sent commands FIRST before mutating replication/priority state
+                // (prevents redundant O(64) `clear_entity` churn every tick while waiting for ACK).
+                if peer_state.sent_lifecycle.get(&entity).copied() == Some(mark) {
+                    continue;
+                }
+                match cmd {
+                    ScopeLifecycleCmd::Spawn {
+                        entity, spawn_gen, ..
                     } => {
-                        let prev = peer_state.sent_lifecycle.get(&entity).copied();
-                        // Clear stale baselines/priority if re-entering at a higher spawn_gen.
-                        if prev.is_some_and(|m| m.spawn_gen != spawn_gen) {
+                        if peer_state
+                            .sent_lifecycle
+                            .get(&entity)
+                            .is_some_and(|m| m.spawn_gen != spawn_gen)
+                        {
                             peer_state.replication.clear_entity(entity);
                             peer_state.priority.clear_entity(entity);
                         }
-                        (
-                            entity,
-                            SentLifecycleMark {
-                                spawn_gen,
-                                is_despawn: false,
-                            },
-                            SCOPE_SPAWN_RECORD_BYTES,
-                        )
                     }
-                    ScopeLifecycleCmd::Despawn { entity, spawn_gen } => {
+                    ScopeLifecycleCmd::Despawn { entity, .. } => {
                         peer_state.replication.clear_entity(entity);
                         peer_state.priority.clear_entity(entity);
-                        (
-                            entity,
-                            SentLifecycleMark {
-                                spawn_gen,
-                                is_despawn: true,
-                            },
-                            SCOPE_DESPAWN_OR_ACK_RECORD_BYTES,
-                        )
                     }
-                };
-
-                if peer_state.sent_lifecycle.get(&entity).copied() == Some(mark) {
-                    continue;
                 }
                 if self.to_send_cmds_scratch.len() >= max_cmds_cfg {
                     break;
@@ -498,11 +562,13 @@ impl ServerRoom {
                 let msg = OutboundMessage::reliable_ordered(payload);
                 match self.mux.try_send(session, msg) {
                     Ok(()) => {
+                        let mut last_entity = None;
                         for cmd in &self.to_send_cmds_scratch {
                             match *cmd {
                                 ScopeLifecycleCmd::Spawn {
                                     entity, spawn_gen, ..
                                 } => {
+                                    last_entity = Some(entity);
                                     peer_state.sent_lifecycle.insert(
                                         entity,
                                         SentLifecycleMark {
@@ -512,6 +578,7 @@ impl ServerRoom {
                                     );
                                 }
                                 ScopeLifecycleCmd::Despawn { entity, spawn_gen } => {
+                                    last_entity = Some(entity);
                                     peer_state.sent_lifecycle.insert(
                                         entity,
                                         SentLifecycleMark {
@@ -521,6 +588,9 @@ impl ServerRoom {
                                     );
                                 }
                             }
+                        }
+                        if last_entity.is_some() {
+                            peer_state.lifecycle_cursor = last_entity;
                         }
                     }
                     Err(rej) => {
@@ -620,6 +690,9 @@ impl ServerRoom {
                         });
                     }
                 }
+            } else if summary.deferred_count > 0 {
+                // Accumulate priority debt across zero-record oversized ticks without burning a batch slot.
+                self.packer.commit_deferred_only(&mut peer_state.priority);
             }
         }
 
@@ -637,6 +710,11 @@ impl ServerRoom {
         let Some(&tag) = payload.first() else {
             return;
         };
+        // Fail closed immediately on any peer already marked disconnecting (blocks buffered
+        // follow-up messages fetched in the same `poll()` batch after schema rejection!).
+        if self.peers.get(&session).is_some_and(|p| p.disconnecting) {
+            return;
+        }
         match (lane, tag) {
             (Lane::ReliableOrdered, WIRE_TAG_CLIENT_IN_GAME) => {
                 let Some(fp_bytes) = payload.get(1..33) else {
@@ -647,7 +725,9 @@ impl ServerRoom {
                 }
                 let expected = self.schemas.fingerprint().0;
                 if fp_bytes != expected.as_slice() {
-                    if let Some(p) = self.peers.get(&session) {
+                    if let Some(p) = self.peers.get_mut(&session) {
+                        p.disconnecting = true;
+                        p.stage = PeerStage::Loading;
                         out_events.push(ServerRoomEvent::SchemaMismatchRejected {
                             session,
                             peer: p.peer,
@@ -855,6 +935,18 @@ impl Default for ClientBaselineSlotMeta {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BaselineInsertOutcome {
+    Applied {
+        emit_updated: bool,
+    },
+    AlreadyMaterialized,
+    Rejected,
+    /// Post-eviction same-revision `Full` arrived narrower than previously ACKed view before
+    /// server processed `BaselineMissing`: reject and trigger recovery without ACKing.
+    NeedsBaselineResync,
+}
+
 #[derive(Debug, Clone)]
 struct ClientBaselineRing {
     word_len: usize,
@@ -862,6 +954,13 @@ struct ClientBaselineRing {
     /// Monotonic revision high-watermark preserved across `evict_words()` so delayed older
     /// `Full` packets can never roll back state after eviction.
     high_water_rev: u64,
+    /// Newest accepted `batch_id` observed at `high_water_rev` (preserved across `evict_words()`).
+    high_water_batch_id: u32,
+    /// Monotonic union of views accepted at `high_water_rev` (guards against pre-`BaselineMissing`
+    /// narrower `Full` recovery races).
+    high_water_view: ViewMask,
+    /// Set when `evict_words()` clears resident slots while `high_water_rev > 0`.
+    evicted_at_high_water: bool,
     latest_slot: Option<usize>,
     meta: [ClientBaselineSlotMeta; CLIENT_BASELINE_RING_SLOTS],
     words: Vec<u32>,
@@ -869,7 +968,7 @@ struct ClientBaselineRing {
 
 #[inline]
 fn batch_id_is_newer(new_id: u32, old_id: u32) -> bool {
-    (new_id.wrapping_sub(old_id) as i32) > 0
+    old_id == 0 || (new_id.wrapping_sub(old_id) as i32) > 0
 }
 
 impl ClientBaselineRing {
@@ -878,20 +977,36 @@ impl ClientBaselineRing {
             word_len,
             cursor: 0,
             high_water_rev: 0,
+            high_water_batch_id: 0,
+            high_water_view: ViewMask::NONE,
+            evicted_at_high_water: false,
             latest_slot: None,
             meta: [ClientBaselineSlotMeta::default(); CLIENT_BASELINE_RING_SLOTS],
             words: vec![0u32; CLIENT_BASELINE_RING_SLOTS.saturating_mul(word_len)],
         }
     }
 
-    /// Evicts cached word slots while preserving `high_water_rev` against stale `Full` rollback.
+    /// Evicts cached word slots while preserving `(high_water_rev, high_water_batch_id,
+    /// high_water_view)` against stale rollback and pre-resync narrow `Full` races.
     fn evict_words(&mut self) -> bool {
         let had_any = self.latest_slot.is_some() || self.meta.iter().any(|m| m.rev != 0);
         for m in &mut self.meta {
             *m = ClientBaselineSlotMeta::default();
         }
         self.latest_slot = None;
+        if self.high_water_rev != 0 {
+            self.evicted_at_high_water = true;
+        }
         had_any
+    }
+
+    /// Marks that a `BaselineMissing` recovery hint has actually been transmitted after eviction,
+    /// allowing a legitimately demoted post-recovery `Full` at `high_water_rev` once its
+    /// `batch_id` strictly exceeds `high_water_batch_id`.
+    fn on_resync_sent(&mut self) {
+        if self.evicted_at_high_water {
+            self.high_water_view = ViewMask::NONE;
+        }
     }
 
     fn lookup_rev(&self, rev: u64) -> Option<&[u32]> {
@@ -914,10 +1029,12 @@ impl ClientBaselineRing {
         self.words.get(start..start + self.word_len)
     }
 
-    /// Inserts or merges `(batch_id, rev, view, src_words)`, preserving orthogonal partial views
-    /// on same-revision delta merges and rejecting out-of-order stale same-rev `Full` overwrites.
+    /// Inserts or merges `(batch_id, rev, view, src_words)`.
     ///
-    /// Returns `(RecordApplyOutcome, emit_component_updated)`.
+    /// Preserves the invariant `server.acked_view_mask <= client.slot[rev].view` by merging
+    /// same-revision fields monotonically across both `Full` and delta packets (so a newer narrow
+    /// `Full` whose ACK is lost can never zero fields already acknowledged at `rev`), and enforces
+    /// strict `batch_id` + view monotonicity after `evict_words()`.
     fn insert(
         &mut self,
         schema: &ComponentSchema,
@@ -926,14 +1043,25 @@ impl ClientBaselineRing {
         view: ViewMask,
         is_full: bool,
         src_words: &[u32],
-    ) -> (RecordApplyOutcome, bool) {
-        if src_words.len() != self.word_len || rev == 0 {
-            return (RecordApplyOutcome::Rejected, false);
+    ) -> BaselineInsertOutcome {
+        if src_words.len() != self.word_len || rev == 0 || batch_id == 0 {
+            return BaselineInsertOutcome::Rejected;
         }
-        // Reject stale older revisions strictly behind the accepted high-watermark (protects
-        // both steady-state out-of-order arrivals and post-eviction recovery).
+        // Reject stale older revisions strictly behind the accepted high-watermark.
         if rev < self.high_water_rev {
-            return (RecordApplyOutcome::Rejected, false);
+            return BaselineInsertOutcome::Rejected;
+        }
+        // After local eviction, reject any same-rev packet whose `batch_id` is not strictly newer
+        // than `high_water_batch_id`, and reject pre-`BaselineMissing` narrower `Full` packets so
+        // server & client never diverge on previously ACKed wide baselines.
+        if rev == self.high_water_rev && self.evicted_at_high_water {
+            if !is_full || !batch_id_is_newer(batch_id, self.high_water_batch_id) {
+                return BaselineInsertOutcome::Rejected;
+            }
+            if (self.high_water_view.0 & !view.0) != 0 {
+                self.high_water_batch_id = batch_id;
+                return BaselineInsertOutcome::NeedsBaselineResync;
+            }
         }
         let wl = self.word_len;
 
@@ -942,41 +1070,38 @@ impl ClientBaselineRing {
             if let Some(m) = self.meta.get_mut(idx)
                 && m.rev == rev
             {
-                if is_full {
-                    // Reject older out-of-order narrow `Full` so it cannot clobber a newer wider `Full`.
-                    if batch_id_is_newer(batch_id, m.batch_id) {
-                        let start = idx * wl;
-                        if let Some(dst) = self.words.get_mut(start..start + wl) {
-                            dst.copy_from_slice(src_words);
-                        }
-                        m.view = view;
-                        m.batch_id = batch_id;
-                        self.latest_slot = Some(idx);
-                        return (RecordApplyOutcome::Applied, true);
-                    }
-                    if batch_id == m.batch_id {
-                        return (RecordApplyOutcome::AlreadyMaterialized, false);
-                    }
-                    return (RecordApplyOutcome::Rejected, false);
-                }
-
-                // Same-revision non-Full delta merge: copy ONLY the fields visible under `view`
-                // so previously materialized fields from orthogonal views (e.g. OWNER vs PREDICTED)
-                // are preserved instead of overwritten by stale base copies!
                 let view_expanded = (view.0 & !m.view.0) != 0;
-                if view_expanded || batch_id_is_newer(batch_id, m.batch_id) {
+                let newer_batch = batch_id_is_newer(batch_id, m.batch_id);
+                if is_full && !view_expanded && !newer_batch {
+                    if batch_id == m.batch_id {
+                        return BaselineInsertOutcome::AlreadyMaterialized;
+                    }
+                    return BaselineInsertOutcome::Rejected;
+                }
+                if view_expanded || newer_batch {
                     let start = idx * wl;
                     if let Some(dst) = self.words.get_mut(start..start + wl) {
+                        // Monotonic per-field merge for BOTH Full and delta at identical `rev`:
+                        // never zeroes previously materialized fields if a narrow Full's ACK drops.
                         copy_view_fields(schema, view, src_words, dst);
                     }
                     m.view = m.view.union(view);
-                    if batch_id_is_newer(batch_id, m.batch_id) {
+                    if newer_batch {
                         m.batch_id = batch_id;
                     }
+                    if rev == self.high_water_rev {
+                        self.high_water_view = self.high_water_view.union(view);
+                        if batch_id_is_newer(batch_id, self.high_water_batch_id) {
+                            self.high_water_batch_id = batch_id;
+                        }
+                        self.evicted_at_high_water = false;
+                    }
                     self.latest_slot = Some(idx);
-                    return (RecordApplyOutcome::Applied, view_expanded);
+                    return BaselineInsertOutcome::Applied {
+                        emit_updated: view_expanded,
+                    };
                 }
-                return (RecordApplyOutcome::AlreadyMaterialized, false);
+                return BaselineInsertOutcome::AlreadyMaterialized;
             }
         }
 
@@ -997,11 +1122,19 @@ impl ClientBaselineRing {
             dst.copy_from_slice(src_words);
         }
 
-        if rev >= self.high_water_rev {
+        if rev > self.high_water_rev {
             self.high_water_rev = rev;
+            self.high_water_batch_id = batch_id;
+            self.high_water_view = view;
+            self.evicted_at_high_water = false;
+            self.latest_slot = Some(slot);
+        } else if rev == self.high_water_rev {
+            self.high_water_batch_id = batch_id;
+            self.high_water_view = self.high_water_view.union(view);
+            self.evicted_at_high_water = false;
             self.latest_slot = Some(slot);
         }
-        (RecordApplyOutcome::Applied, true)
+        BaselineInsertOutcome::Applied { emit_updated: true }
     }
 }
 
@@ -1033,6 +1166,12 @@ struct ClientEntityScope {
     view: ViewMask,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct BaselineRecoveryState {
+    next_send_at: Option<Timestamp>,
+    retry_delay_us: u64,
+}
+
 /// High-level Sans-IO single-session client room runtime pairing any [`TransportDriver`]
 /// (including [`crate::InMemoryClientDriver`] for Listen-Server Host Player 0, WebTransport,
 /// WebRTC, or `SimNetwork`) with schema-checked `InGame` readiness, `spawn_gen`-verified
@@ -1043,6 +1182,9 @@ pub struct ClientRoom<D: TransportDriver> {
     schemas: SchemaTable,
     config: ClientRoomConfig,
     session: Option<SessionId>,
+    /// Extra sessions proactively disconnected to enforce single-session isolation so their
+    /// delayed `Disconnected` events never trigger spurious duplicate disconnects.
+    rejected_sessions: BTreeSet<SessionId>,
     capabilities: Option<TransportCapabilities>,
     limits: Option<PayloadLimits>,
     stage: PeerStage,
@@ -1055,8 +1197,9 @@ pub struct ClientRoom<D: TransportDriver> {
     clock: ClockDilationController,
     /// Coalesced per-entity reliable `ScopeAck` table dynamically chunked by `max_reliable_message`.
     pending_scope_acks: BTreeMap<EntityKey, (bool, u64)>,
-    /// Deduplicated retryable `BaselineMissing` recovery set flushed BEFORE `StateAck`.
-    pending_baseline_missing: BTreeSet<(EntityKey, ComponentId)>,
+    /// Retryable `BaselineMissing` recovery table retained with exponential backoff until the
+    /// component actually materializes a valid baseline or exits scope.
+    pending_baseline_missing: BTreeMap<(EntityKey, ComponentId), BaselineRecoveryState>,
     transport_events_scratch: Vec<TransportEvent>,
     decode_scratch: StateBatchDecodeScratch,
     missing_baselines_scratch: Vec<(EntityKey, ComponentId)>,
@@ -1077,6 +1220,7 @@ impl<D: TransportDriver> ClientRoom<D> {
             schemas,
             config,
             session: None,
+            rejected_sessions: BTreeSet::new(),
             capabilities: None,
             limits: None,
             stage: PeerStage::Loading,
@@ -1088,7 +1232,7 @@ impl<D: TransportDriver> ClientRoom<D> {
             rtt: RttEstimator::default(),
             clock: ClockDilationController::new(),
             pending_scope_acks: BTreeMap::new(),
-            pending_baseline_missing: BTreeSet::new(),
+            pending_baseline_missing: BTreeMap::new(),
             transport_events_scratch: Vec::new(),
             decode_scratch: StateBatchDecodeScratch::with_capacity(max_words),
             missing_baselines_scratch: Vec::new(),
@@ -1247,11 +1391,40 @@ impl<D: TransportDriver> ClientRoom<D> {
     }
 
     /// Proactively queues a retryable Lane 0 `FastAckMessage::BaselineMissing` recovery request
-    /// (useful after [`Self::evict_local_baseline`] when a component may be stationary).
-    pub fn request_baseline_resync(&mut self, entity: EntityKey, component: ComponentId) {
-        if self.pending_baseline_missing.len() < MAX_PENDING_BASELINE_MISSING {
-            self.pending_baseline_missing.insert((entity, component));
+    /// (retried with bounded exponential backoff until healed or despawned; useful after
+    /// [`Self::evict_local_baseline`] when a component may be stationary).
+    ///
+    /// Returns `true` if queued or already tracked, or `false` if the bounded recovery queue
+    /// (`256` entries) is full.
+    pub fn request_baseline_resync(&mut self, entity: EntityKey, component: ComponentId) -> bool {
+        let initial_delay = self.initial_resync_retry_us();
+        if let Some(state) = self.pending_baseline_missing.get_mut(&(entity, component)) {
+            state.next_send_at = None;
+            state.retry_delay_us = initial_delay;
+            return true;
         }
+        if self.pending_baseline_missing.len() >= MAX_PENDING_BASELINE_MISSING {
+            return false;
+        }
+        self.pending_baseline_missing.insert(
+            (entity, component),
+            BaselineRecoveryState {
+                next_send_at: None,
+                retry_delay_us: initial_delay,
+            },
+        );
+        true
+    }
+
+    fn initial_resync_retry_us(&self) -> u64 {
+        self.rtt
+            .srtt_us()
+            .map_or(MIN_BASELINE_RESYNC_RETRY_US, |s| {
+                s.saturating_mul(2).clamp(
+                    MIN_BASELINE_RESYNC_RETRY_US,
+                    MAX_BASELINE_RESYNC_RETRY_US / 2,
+                )
+            })
     }
 
     /// Signals that the client has loaded its level/assets and is ready to receive AOI spawns and
@@ -1311,7 +1484,7 @@ impl<D: TransportDriver> ClientRoom<D> {
         out_events: &mut Vec<ClientRoomEvent>,
     ) -> PollOutcome {
         self.flush_pending_scope_acks();
-        self.flush_pending_baseline_missing(out_events);
+        self.flush_pending_baseline_missing(now, out_events);
 
         let mut events = core::mem::take(&mut self.transport_events_scratch);
         events.clear();
@@ -1327,13 +1500,21 @@ impl<D: TransportDriver> ClientRoom<D> {
                 } => {
                     if let Some(active) = self.session {
                         if active != session {
-                            // Enforce single-session isolation on muxed drivers.
+                            // Enforce single-session isolation on muxed drivers and remember the
+                            // rejected session so its delayed Disconnected never double-fires.
+                            if self.rejected_sessions.len() >= MAX_REJECTED_SESSIONS
+                                && let Some(&oldest) = self.rejected_sessions.first()
+                            {
+                                self.rejected_sessions.remove(&oldest);
+                            }
+                            self.rejected_sessions.insert(session);
                             self.driver
                                 .disconnect(session, DisconnectReason::LocalClose(0));
                             continue;
                         }
                     } else {
                         self.reset_session_state();
+                        self.rejected_sessions.remove(&session);
                         self.session = Some(session);
                     }
                     self.capabilities = Some(capabilities);
@@ -1347,6 +1528,9 @@ impl<D: TransportDriver> ClientRoom<D> {
                     }
                 }
                 TransportEvent::Disconnected { session, reason } => {
+                    if self.rejected_sessions.remove(&session) {
+                        continue;
+                    }
                     if self.session.is_some() && self.session != Some(session) {
                         continue;
                     }
@@ -1364,7 +1548,7 @@ impl<D: TransportDriver> ClientRoom<D> {
         self.transport_events_scratch = events;
 
         self.flush_pending_scope_acks();
-        self.flush_pending_baseline_missing(out_events);
+        self.flush_pending_baseline_missing(now, out_events);
         self.driver.flush(now);
         outcome
     }
@@ -1403,9 +1587,13 @@ impl<D: TransportDriver> ClientRoom<D> {
                                 if let Some(prev) = self.spawned.get(&entity).copied() {
                                     if prev.spawn_gen < spawn_gen {
                                         // Atomic generational replacement if an unsent Despawn was
-                                        // superseded by rapid re-entry: clear old state cleanly first.
+                                        // superseded by rapid re-entry: clear old state & pending
+                                        // recovery requests cleanly first.
+                                        self.record_despawn_tombstone(entity, prev.spawn_gen);
                                         self.baselines.retain(|&(e, _), _| e != entity);
                                         self.interpolation.remove_entity(entity);
+                                        self.pending_baseline_missing
+                                            .retain(|&(e, _), _| e != entity);
                                         out_events.push(ClientRoomEvent::EntityDespawned {
                                             entity,
                                             spawn_gen: prev.spawn_gen,
@@ -1443,7 +1631,8 @@ impl<D: TransportDriver> ClientRoom<D> {
                                 self.spawned.remove(&entity);
                                 self.baselines.retain(|&(e, _), _| e != entity);
                                 self.interpolation.remove_entity(entity);
-                                self.pending_baseline_missing.retain(|&(e, _)| e != entity);
+                                self.pending_baseline_missing
+                                    .retain(|&(e, _), _| e != entity);
                                 out_events
                                     .push(ClientRoomEvent::EntityDespawned { entity, spawn_gen });
                             }
@@ -1459,6 +1648,7 @@ impl<D: TransportDriver> ClientRoom<D> {
                     schemas: &self.schemas,
                     spawned: &self.spawned,
                     baselines: &mut self.baselines,
+                    pending_baseline_missing: &mut self.pending_baseline_missing,
                     missing: &mut self.missing_baselines_scratch,
                     out_events,
                 };
@@ -1474,14 +1664,22 @@ impl<D: TransportDriver> ClientRoom<D> {
                     }
                     // Queue any missing baselines FIRST so recovery has priority over StateAck
                     // under tiny send queues (e.g. max_pending_messages = 1).
+                    let initial_delay = self.initial_resync_retry_us();
                     for idx in 0..self.missing_baselines_scratch.len() {
                         if let Some(&key) = self.missing_baselines_scratch.get(idx)
+                            && !self.pending_baseline_missing.contains_key(&key)
                             && self.pending_baseline_missing.len() < MAX_PENDING_BASELINE_MISSING
                         {
-                            self.pending_baseline_missing.insert(key);
+                            self.pending_baseline_missing.insert(
+                                key,
+                                BaselineRecoveryState {
+                                    next_send_at: None,
+                                    retry_delay_us: initial_delay,
+                                },
+                            );
                         }
                     }
-                    self.flush_pending_baseline_missing(out_events);
+                    self.flush_pending_baseline_missing(now, out_events);
 
                     // Only emit `StateAck` when at least one record was actually accepted/materialized!
                     if applied_mask != 0
@@ -1597,15 +1795,22 @@ impl<D: TransportDriver> ClientRoom<D> {
         }
     }
 
-    fn flush_pending_baseline_missing(&mut self, out_events: &mut Vec<ClientRoomEvent>) {
+    fn flush_pending_baseline_missing(
+        &mut self,
+        now: Timestamp,
+        out_events: &mut Vec<ClientRoomEvent>,
+    ) {
         let Some(session) = self.session else {
             return;
         };
         if self.pending_baseline_missing.is_empty() {
             return;
         }
-        let mut sent = Vec::new();
-        for &(entity, component) in &self.pending_baseline_missing {
+        let mut sent_updates: Vec<((EntityKey, ComponentId), u64)> = Vec::new();
+        for (&(entity, component), state) in &self.pending_baseline_missing {
+            if state.next_send_at.is_some_and(|due| now < due) {
+                continue;
+            }
             let Ok(bm_msg) =
                 encode_tagged_fast_ack(FastAckMessage::BaselineMissing { entity, component })
             else {
@@ -1613,14 +1818,22 @@ impl<D: TransportDriver> ClientRoom<D> {
             };
             match self.driver.try_send(session, bm_msg) {
                 Ok(()) => {
-                    sent.push((entity, component));
+                    sent_updates.push(((entity, component), state.retry_delay_us));
                     out_events.push(ClientRoomEvent::BaselineMissingSent { entity, component });
                 }
                 Err(_) => break,
             }
         }
-        for key in sent {
-            self.pending_baseline_missing.remove(&key);
+        for (key, delay_us) in sent_updates {
+            if let Some(ring) = self.baselines.get_mut(&key) {
+                ring.on_resync_sent();
+            }
+            if let Some(state) = self.pending_baseline_missing.get_mut(&key) {
+                state.next_send_at = Some(now.saturating_add_micros(delay_us));
+                state.retry_delay_us = delay_us
+                    .saturating_mul(2)
+                    .clamp(MIN_BASELINE_RESYNC_RETRY_US, MAX_BASELINE_RESYNC_RETRY_US);
+            }
         }
     }
 }
@@ -1629,6 +1842,7 @@ struct ClientBatchSink<'a> {
     schemas: &'a SchemaTable,
     spawned: &'a BTreeMap<EntityKey, ClientEntityScope>,
     baselines: &'a mut BTreeMap<(EntityKey, ComponentId), ClientBaselineRing>,
+    pending_baseline_missing: &'a mut BTreeMap<(EntityKey, ComponentId), BaselineRecoveryState>,
     missing: &'a mut Vec<(EntityKey, ComponentId)>,
     out_events: &'a mut Vec<ClientRoomEvent>,
 }
@@ -1664,13 +1878,12 @@ impl StateBatchSink for ClientBatchSink<'_> {
         action: DecodedRecordAction,
         decoded_words: &[u32],
     ) -> RecordApplyOutcome {
-        // Gate state materialization strictly against currently spawned entity & matching spawn_gen!
-        // Prevents delayed Lane 0 Full datagrams from resurrecting baselines after Despawn or
-        // contaminating a re-entered entity generation.
+        // Gate state materialization strictly against currently spawned entity & non-zero matching
+        // `spawn_gen` (rejects standalone unscoped `spawn_gen == 0` datagrams and stale ghosts).
         let Some(&scope) = self.spawned.get(&entity) else {
             return RecordApplyOutcome::Rejected;
         };
-        if spawn_gen != 0 && scope.spawn_gen != spawn_gen {
+        if spawn_gen == 0 || scope.spawn_gen != spawn_gen {
             return RecordApplyOutcome::Rejected;
         }
 
@@ -1683,25 +1896,40 @@ impl StateBatchSink for ClientBatchSink<'_> {
                     .baselines
                     .entry((entity, component))
                     .or_insert_with(|| ClientBaselineRing::new(decoded_words.len()));
-                let (outcome, emit_updated) = ring.insert(
+                match ring.insert(
                     schema,
                     batch_id,
                     record_rev,
                     view,
                     matches!(encoding, StateEncoding::Full),
                     decoded_words,
-                );
-                if emit_updated {
-                    self.out_events.push(ClientRoomEvent::ComponentUpdated {
-                        entity,
-                        component,
-                        rev: record_rev,
-                        view,
-                        tick,
-                        encoding,
-                    });
+                ) {
+                    BaselineInsertOutcome::Applied { emit_updated } => {
+                        self.pending_baseline_missing.remove(&(entity, component));
+                        if emit_updated {
+                            self.out_events.push(ClientRoomEvent::ComponentUpdated {
+                                entity,
+                                component,
+                                rev: record_rev,
+                                view,
+                                tick,
+                                encoding,
+                            });
+                        }
+                        RecordApplyOutcome::Applied
+                    }
+                    BaselineInsertOutcome::AlreadyMaterialized => {
+                        if ring.latest_words().is_some() {
+                            self.pending_baseline_missing.remove(&(entity, component));
+                        }
+                        RecordApplyOutcome::AlreadyMaterialized
+                    }
+                    BaselineInsertOutcome::NeedsBaselineResync => {
+                        self.missing.push((entity, component));
+                        RecordApplyOutcome::Rejected
+                    }
+                    BaselineInsertOutcome::Rejected => RecordApplyOutcome::Rejected,
                 }
-                outcome
             }
             DecodedRecordAction::MissingBaseline => {
                 self.missing.push((entity, component));
@@ -1773,6 +2001,9 @@ fn decode_scope_lifecycle_batch(bytes: &[u8]) -> Result<Vec<ScopeLifecycleCmd>, 
         let net_id = NetworkEntityId::new(raw_id).ok_or(DecodeError::ValueOutOfRange)?;
         let spawn_incarnation = read_u32_le(bytes, cursor + 8)?;
         let spawn_gen = read_u64_le(bytes, cursor + 12)?;
+        if spawn_gen == 0 {
+            return Err(DecodeError::ValueOutOfRange);
+        }
         cursor += 20;
         let entity = EntityKey::new(net_id, spawn_incarnation);
         match kind {
@@ -1849,6 +2080,9 @@ fn decode_scope_ack_batch(bytes: &[u8]) -> Result<Vec<(bool, EntityKey, u64)>, D
         let net_id = NetworkEntityId::new(raw_id).ok_or(DecodeError::ValueOutOfRange)?;
         let spawn_incarnation = read_u32_le(bytes, cursor + 9)?;
         let spawn_gen = read_u64_le(bytes, cursor + 13)?;
+        if spawn_gen == 0 {
+            return Err(DecodeError::ValueOutOfRange);
+        }
         cursor += SCOPE_DESPAWN_OR_ACK_RECORD_BYTES;
         out.push((
             is_spawn,

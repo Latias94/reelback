@@ -1,0 +1,11 @@
+[package]
+name = "reelback-doc-snippets"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+reelback = { path = "../../..", features = ["std", "simnet", "derive"] }
+reelback-relay = { path = "../../../crates/reelback-relay" }

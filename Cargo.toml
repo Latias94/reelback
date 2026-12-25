@@ -10,7 +10,7 @@ categories = ["game-development", "network-programming", "no-std", "wasm"]
 
 [workspace]
 resolver = "3"
-exclude = ["benchmarks/compare", "website/wasm-demo"]
+exclude = ["benchmarks/compare", "website/wasm-demo", "website/scripts/snippets-harness"]
 members = [
     ".",
     "crates/reelback-wire",

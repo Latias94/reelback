@@ -9,20 +9,33 @@ and `benchmarks/compare`), and zero-allocation invariants are enforced continuou
 
 ## Wire Codec & Iris Fanout
 
+Note the distinction between **component codec payload** (encoded by `reelback-wire`) and full
+**`ServerRoom` UDP datagram wire framing** (`14 B` batch header + `47 B` per-record
+`(entity, spawn_gen, comp_id, base_rev, record_rev, view, len)` prefix + byte-aligned payload):
+
 | Benchmark | Reelback (P50) | Notes |
 | --- | --- | --- |
-| `wire_fast_ack` round-trip | **13.3 ns** | Branchless sliding-window `BitReader` + unified `write_bits_u64`, 0 alloc |
-| `wire_schema_full` (transform + gameplay) | **58.7 ns** | Full wire gates (NaN/subnormal/quat sphere/bounds), 0 alloc |
-| `wire_schema_residual` delta | **85.4–96.0 ns** | **47 bits (5.88 B/entity)** vs 49 B `bincode` / 15 B `bitcode` full, 0 alloc |
+| `wire_fast_ack` round-trip | **13.3 ns** | Branchless sliding-window `BitReader` + unified `write_bits_u64`, **0 alloc** |
+| `wire_schema_full` (transform + gameplay) | **58.7 ns** | Full wire gates (NaN/subnormal/quat sphere/bounds), **0 alloc** |
+| `wire_schema_residual` delta | **85.4–96.0 ns** | **47 bits (5.88 B) codec payload** (`~53 B` with 47 B record prefix) vs 49 B `bincode` / 15 B `bitcode` full, **0 alloc** |
 | `iris_10000e_100c_5pct_aoi150` fanout | **473–683 µs** | 10,000 entities × 100 clients × 5% dirty × 150 AOI, **0 heap allocs** |
 
-## Deterministic Rollback vs `ggrs 0.13` (1,000 Frames, 100 Rollbacks)
+## Deterministic Rollback vs `ggrs 0.13` (64-Body 3D Baryx, 8-Step Burst)
 
-| Contender | P50 | P99 | Warm Allocs | Safety Features |
+Measured per 8-step rollback burst (`1 restore + 7 resim + 1 advance` on a 64-body 3D `baryx`
+arena in `benchmarks/compare/benches/rollback_compare.rs`, `batch_iters = 1`):
+
+| Contender | P50 / Burst | P99 / Burst | Snapshot Discipline | Safety Features |
 | --- | --- | --- | --- | --- |
-| `ggrs 0.13` (no hash) | 874.0 µs | 1.220 ms | 449 | Basic input rollback |
-| **Reelback (`digest_interval = 0`)** | **876.5 µs** | **1.011 ms** *(17% lower)* | **0** | Transactional rescue + FP guard |
-| **Reelback (`digest_interval = 8`)** | **978.3 µs** *(41% faster than `ggrs + BLAKE3`)* | **1.14 ms** | **0** | Cumulative BLAKE3 prefix bisection |
+| `ggrs 0.13` (`Arc` CoW, no hash) | 874.0 µs | 1.220 ms | `Arc` CoW clone per frame | Basic input rollback |
+| **Reelback (`digest_interval = 0`)** | **876.5 µs** | **1.011 ms** *(17% lower)* | **0 alloc** `BaryxHost3d` CoW capture/restore* | Transactional rescue + FP guard |
+| **Reelback (`digest_interval = 8`)** | **978.3 µs** *(41% faster than `ggrs + BLAKE3`)* | **1.14 ms** | **0 alloc** `BaryxHost3d` CoW capture/restore* | Sampled BLAKE3 prefix bisection |
+
+*\*`tests/alloc_budget.rs` enforces strictly `0` heap allocations on warmed `BaryxHost3d` CoW
+`capture`/`restore`/`reconcile_entity`, wire codecs, `ShadowTable::upsert`, Iris fanout,
+tight-MTU `MtuStateDatagramPacker`, `decode_state_batch_datagram`, and `SnapshotInterpolationBuffer`.
+`RollbackSession::execute_reconcile` itself stages small per-rollback input/snapshot vectors during
+replays.*
 
 ## Real Kernel Impairment (`tc netem`: 60 ms ± 15 ms RTT, 2% Loss, 5% Reorder)
 
@@ -37,6 +50,6 @@ Measured on isolated Linux `ip netns` loopback pairs at 60 Hz (`reelback_loadgen
 ## Cross-Architecture Verification
 
 Every release gate verifies bit-exact determinism and 0-alloc hot paths across:
-- **Windows x86_64 MSVC** (`84/84` `nextest` + `alloc_budget` + 6 `wasm32-unknown-unknown` targets)
+- **Windows x86_64 MSVC** (full workspace `nextest` suite + `alloc_budget` + 6 `wasm32-unknown-unknown` targets)
 - **Linux x86_64** (WSL2 + real kernel `ip netns` / `tc netem`)
 - **macOS Apple Silicon ARM64** (`determinism_golden` cross-ISA BLAKE3 parity + `alloc_budget`)

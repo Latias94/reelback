@@ -125,6 +125,8 @@ struct ModeBScene {
     server: ServerRoom,
     client: ClientRoom<SimDriver>,
     actors: Vec<ActorSim>,
+    client_prev_samples: std::collections::BTreeMap<EntityKey, (u64, f64, f64)>,
+    evicted_awaiting_heal: std::collections::BTreeSet<EntityKey>,
     profiler: NetDbgBitProfiler,
     s_evs: Vec<reelback_core::ServerRoomEvent>,
     c_evs: Vec<ClientRoomEvent>,
@@ -132,6 +134,7 @@ struct ModeBScene {
     now_us: u64,
     steer: [f32; 2],
     baseline_heals: u32,
+    heal_requests: u32,
     last_heal_flash: u32,
     last_teleport_flash: u32,
     blips: Vec<PacketBlip>,
@@ -211,6 +214,8 @@ impl ModeBScene {
             server,
             client,
             actors,
+            client_prev_samples: std::collections::BTreeMap::new(),
+            evicted_awaiting_heal: std::collections::BTreeSet::new(),
             profiler: NetDbgBitProfiler::new(),
             s_evs,
             c_evs,
@@ -218,6 +223,7 @@ impl ModeBScene {
             now_us,
             steer: [0.0, 0.0],
             baseline_heals: 0,
+            heal_requests: 0,
             last_heal_flash: 0,
             last_teleport_flash: 0,
             blips: Vec::new(),
@@ -332,6 +338,11 @@ impl ModeBScene {
 
         self.c_evs.clear();
         self.client.poll(now, PollBudget::default(), &mut self.c_evs);
+        if self.client.session_id().is_some()
+            && self.client.stage() != reelback_core::PeerStage::InGame
+        {
+            let _ = self.client.signal_in_game();
+        }
         let mut updated_this_tick = 0u32;
         for ev in &self.c_evs {
             match *ev {
@@ -346,11 +357,26 @@ impl ModeBScene {
                     updated_this_tick += 1;
                     if let Some(words) = self.client.component_words_at_rev(entity, component, rev) {
                         let (px, py, tp) = unpack_actor(words);
-                        let (vx, vy) = self
-                            .actors
-                            .iter()
-                            .find(|a| a.entity == entity)
-                            .map_or((0.0, 0.0), |a| (a.vx, a.vy));
+                        // Estimate client-side velocity strictly from previously received client
+                        // snapshots (never peeking at live authoritative server velocity!).
+                        let (vx, vy) = match self.client_prev_samples.get(&entity).copied() {
+                            Some((prev_tick, prev_x, prev_y)) if tick.get() > prev_tick => {
+                                let dt_s = (tick.get() - prev_tick) as f64 * f64::from(DT);
+                                if dt_s > 0.0 {
+                                    (((px - prev_x) / dt_s) as f32, ((py - prev_y) / dt_s) as f32)
+                                } else {
+                                    (0.0, 0.0)
+                                }
+                            }
+                            _ => (0.0, 0.0),
+                        };
+                        if self
+                            .client_prev_samples
+                            .get(&entity)
+                            .is_none_or(|&(prev_t, _, _)| tick.get() >= prev_t)
+                        {
+                            self.client_prev_samples.insert(entity, (tick.get(), px, py));
+                        }
                         self.client.interpolation_mut().push_sample(
                             entity,
                             InterpTransformSample {
@@ -362,18 +388,24 @@ impl ModeBScene {
                             },
                         );
                     }
-                    if encoding == StateEncoding::Full && self.blips.len() < 48 {
-                        self.blips.push(PacketBlip {
-                            progress: 0.0,
-                            speed: 0.08,
-                            to_client: false,
-                            kind: 3,
-                        });
+                    if encoding == StateEncoding::Full {
+                        if self.evicted_awaiting_heal.remove(&entity) {
+                            self.baseline_heals = self.baseline_heals.saturating_add(1);
+                            self.last_heal_flash = 35;
+                        }
+                        if self.blips.len() < 48 {
+                            self.blips.push(PacketBlip {
+                                progress: 0.0,
+                                speed: 0.08,
+                                to_client: false,
+                                kind: 3,
+                            });
+                        }
                     }
                 }
-                ClientRoomEvent::BaselineMissingSent { .. } => {
-                    self.baseline_heals = self.baseline_heals.saturating_add(1);
-                    self.last_heal_flash = 35;
+                ClientRoomEvent::BaselineMissingSent { entity, .. } => {
+                    self.evicted_awaiting_heal.insert(entity);
+                    self.heal_requests = self.heal_requests.saturating_add(1);
                     if self.blips.len() < 48 {
                         self.blips.push(PacketBlip {
                             progress: 0.0,
@@ -405,7 +437,10 @@ impl ModeBScene {
 
     fn trigger_baseline_evict(&mut self) {
         for a in &self.actors {
-            let _ = self.client.evict_local_baseline(a.entity, self.comp_id);
+            if self.client.evict_local_baseline(a.entity, self.comp_id) {
+                self.evicted_awaiting_heal.insert(a.entity);
+                let _ = self.client.request_baseline_resync(a.entity, self.comp_id);
+            }
         }
         self.last_heal_flash = 30;
     }
@@ -581,6 +616,10 @@ struct ModeAScene {
     burst_p1: bool,
     rewind_flash: u32,
     p0_last_replay_steps: u64,
+    verified_ticks: u64,
+    last_shared_committed: u64,
+    ticks_since_commit: u32,
+    stalled: bool,
     digest_match: bool,
     confirmed_digest: [u8; 32],
     blips: Vec<PacketBlip>,
@@ -592,11 +631,11 @@ impl ModeAScene {
             mode: SessionMode::DeterministicRollback,
             player_count: 2,
             local_player: 0,
-            max_prediction: 18,
+            max_prediction: 24,
             max_input_delay: 4,
             initial_input_delay: 1,
-            snapshot_capacity: 24,
-            input_capacity: 48,
+            snapshot_capacity: 32,
+            input_capacity: 64,
             settled_log_capacity: 128,
             digest_interval: 1,
             match_seed: 0xA11C_E001,
@@ -609,7 +648,7 @@ impl ModeAScene {
         let sim = SimNetwork::new(0x5245_454C_0002);
         let mut drv0 = sim.create_endpoint();
         let mut drv1 = sim.create_endpoint();
-        let profile = make_link_profile(rtt_ms.min(180), loss_pct.min(15), 1150);
+        let profile = make_link_profile(rtt_ms.clamp(2, 300), loss_pct.min(25), 1150);
         let (sid0, sid1) = sim.connect_pair(&drv0, &drv1, profile, profile);
 
         let mut evs0 = Vec::new();
@@ -645,7 +684,11 @@ impl ModeAScene {
             burst_p1: false,
             rewind_flash: 0,
             p0_last_replay_steps: 0,
-            digest_match: true,
+            verified_ticks: 0,
+            last_shared_committed: 0,
+            ticks_since_commit: 0,
+            stalled: false,
+            digest_match: false,
             confirmed_digest,
             blips: Vec::new(),
         }
@@ -670,7 +713,7 @@ impl ModeAScene {
         let items: Vec<(u64, u8)> = hist
             .iter()
             .rev()
-            .take(12)
+            .take(16)
             .map(|(f, &v)| (f.get(), v))
             .collect();
         let mut buf = Vec::with_capacity(1 + items.len() * 9);
@@ -749,12 +792,15 @@ impl ModeAScene {
         let mut sink0 = NetDbgBitProfiler::new();
         let mut sink1 = NetDbgBitProfiler::new();
         let predictor = RepeatLastInputPredictor;
-        let _ = self
+        let adv0 = self
             .sess0
             .execute_advance(&mut self.host0, &predictor, &mut sink0);
-        let _ = self
+        let adv1 = self
             .sess1
             .execute_advance(&mut self.host1, &predictor, &mut sink1);
+        if adv0.is_err() || adv1.is_err() {
+            self.stalled = true;
+        }
 
         if self.sess0.total_replay_steps() > self.p0_last_replay_steps {
             self.p0_last_replay_steps = self.sess0.total_replay_steps();
@@ -762,6 +808,8 @@ impl ModeAScene {
         }
 
         // Compare settled BLAKE3 digest at the highest tick confirmed on BOTH peers!
+        // Never report `digest_match = true` until a shared committed tick is verified and advancing.
+        let mut progressed = false;
         if let (Some(c0), Some(c1)) = (
             self.sess0.frontier().committed,
             self.sess1.frontier().committed,
@@ -771,8 +819,21 @@ impl ModeAScene {
                 self.sess0.settled_log().get(shared),
                 self.sess1.settled_log().get(shared),
             ) {
+                if shared.get() > self.last_shared_committed || self.verified_ticks == 0 {
+                    self.last_shared_committed = shared.get();
+                    self.verified_ticks = self.verified_ticks.saturating_add(1);
+                    self.ticks_since_commit = 0;
+                    self.stalled = false;
+                    progressed = true;
+                }
                 self.digest_match = e0.cumulative_prefix == e1.cumulative_prefix;
                 self.confirmed_digest = e0.cumulative_prefix;
+            }
+        }
+        if !progressed {
+            self.ticks_since_commit = self.ticks_since_commit.saturating_add(1);
+            if self.ticks_since_commit >= 90 {
+                self.stalled = true;
             }
         }
 
@@ -788,7 +849,8 @@ impl ModeAScene {
 // ============================================================================
 
 struct PriorityLabSink {
-    baselines: std::collections::BTreeMap<(EntityKey, ComponentId, u64), Vec<u32>>,
+    /// Bounded O(N_entities) latest-rev baseline table (reuses word buffers; never grows over time!).
+    baselines: std::collections::BTreeMap<(EntityKey, ComponentId), (u64, Vec<u32>)>,
     sent_this_tick: Vec<EntityKey>,
 }
 
@@ -800,7 +862,9 @@ impl StateBatchSink for PriorityLabSink {
         base_rev: u64,
         out_words: &mut Vec<u32>,
     ) -> bool {
-        if let Some(words) = self.baselines.get(&(entity, component, base_rev)) {
+        if let Some((rev, words)) = self.baselines.get(&(entity, component))
+            && *rev == base_rev
+        {
             out_words.clear();
             out_words.extend_from_slice(words);
             true
@@ -822,8 +886,13 @@ impl StateBatchSink for PriorityLabSink {
         decoded_words: &[u32],
     ) -> RecordApplyOutcome {
         if let DecodedRecordAction::Applied(_) = action {
-            self.baselines
-                .insert((entity, component, record_rev), decoded_words.to_vec());
+            let entry = self
+                .baselines
+                .entry((entity, component))
+                .or_insert_with(|| (0, Vec::with_capacity(decoded_words.len())));
+            entry.0 = record_rev;
+            entry.1.clear();
+            entry.1.extend_from_slice(decoded_words);
             self.sent_this_tick.push(entity);
             RecordApplyOutcome::Applied
         } else {
@@ -922,31 +991,27 @@ impl MtuPriorityScene {
         }
 
         self.sent_flags = [false; 24];
-        let summary = self
-            .packer
-            .pack_for_peer(
-                &self.shadow,
-                &self.schemas,
-                &mut self.peer,
-                &mut self.priority,
-                &cands,
-                CompletedTick(self.tick),
-                self.mtu_bytes,
-                &mut self.datagram_buf,
-                |comp, enc, bits| {
-                    reelback_core::TelemetrySink::on_event(
-                        &mut self.profiler,
-                        reelback_core::TelemetryEvent::ComponentEncoded {
-                            component: comp,
-                            encoding: enc as u8,
-                            bits,
-                        },
-                    );
-                },
-            )
-            .unwrap();
-
-        if summary.record_count > 0 {
+        if let Ok(summary) = self.packer.pack_for_peer(
+            &self.shadow,
+            &self.schemas,
+            &mut self.peer,
+            &mut self.priority,
+            &cands,
+            CompletedTick(self.tick),
+            self.mtu_bytes,
+            &mut self.datagram_buf,
+            |comp, enc, bits| {
+                reelback_core::TelemetrySink::on_event(
+                    &mut self.profiler,
+                    reelback_core::TelemetryEvent::ComponentEncoded {
+                        component: comp,
+                        encoding: enc as u8,
+                        bits,
+                    },
+                );
+            },
+        ) && summary.record_count > 0
+        {
             self.sink.sent_this_tick.clear();
             let mut budget = BudgetTracker::new(DecodeBudget::default());
             if let Ok((hdr, mask)) = decode_state_batch_datagram(
@@ -1000,7 +1065,7 @@ struct DemoState {
 
 impl DemoState {
     fn new() -> Self {
-        let mut s = Self {
+        Self {
             scene_id: 0,
             rtt_ms: 120,
             loss_pct: 5,
@@ -1008,9 +1073,7 @@ impl DemoState {
             scene: ActiveScene::ModeB(Box::new(ModeBScene::new(120, 5, 340))),
             lines: Vec::with_capacity(512),
             circles: Vec::with_capacity(512),
-        };
-        s.rebuild_scene(0);
-        s
+        }
     }
 
     fn rebuild_scene(&mut self, id: u32) -> bool {
@@ -1243,11 +1306,25 @@ pub extern "C" fn reset_scene() -> u32 {
 pub extern "C" fn set_network_params(rtt_ms: u32, loss_pct: u32, mtu_bytes: u32) -> u32 {
     DEMO.with(|d| {
         let mut state = d.borrow_mut();
-        state.rtt_ms = rtt_ms.clamp(2, 400);
-        state.loss_pct = loss_pct.min(40);
-        state.mtu_bytes = (mtu_bytes as usize).clamp(160, 1200);
-        let id = state.scene_id;
-        u32::from(state.rebuild_scene(id))
+        let next_rtt = rtt_ms.clamp(2, 300);
+        let next_loss = loss_pct.min(25);
+        let next_mtu = (mtu_bytes as usize).clamp(180, 1200);
+        let needs_rebuild = match state.scene_id {
+            0 => {
+                next_rtt != state.rtt_ms || next_loss != state.loss_pct || next_mtu != state.mtu_bytes
+            }
+            1 => next_rtt != state.rtt_ms || next_loss != state.loss_pct,
+            _ => next_mtu != state.mtu_bytes,
+        };
+        state.rtt_ms = next_rtt;
+        state.loss_pct = next_loss;
+        state.mtu_bytes = next_mtu;
+        if needs_rebuild {
+            let id = state.scene_id;
+            u32::from(state.rebuild_scene(id))
+        } else {
+            1
+        }
     })
 }
 
@@ -1373,19 +1450,56 @@ pub extern "C" fn get_entity_count() -> u32 {
 #[unsafe(no_mangle)]
 pub extern "C" fn get_digest_match() -> u32 {
     DEMO.with(|d| match &d.borrow().scene {
-        ActiveScene::ModeA(s) => u32::from(s.digest_match),
+        ActiveScene::ModeA(s) => u32::from(s.verified_ticks > 0 && s.digest_match && !s.stalled),
+        _ => 1,
+    })
+}
+
+/// Returns Mode A verification status: `0` = awaiting first shared commit, `1` = verified BLAKE3
+/// parity, `2` = desync detected, `3` = stalled (no committed progress).
+#[unsafe(no_mangle)]
+pub extern "C" fn get_digest_status() -> u32 {
+    DEMO.with(|d| match &d.borrow().scene {
+        ActiveScene::ModeA(s) => {
+            if s.stalled {
+                3
+            } else if s.verified_ticks == 0 {
+                0
+            } else if s.digest_match {
+                1
+            } else {
+                2
+            }
+        }
         _ => 1,
     })
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn get_verified_tick() -> u32 {
+    DEMO.with(|d| match &d.borrow().scene {
+        ActiveScene::ModeA(s) => s.last_shared_committed as u32,
+        ActiveScene::ModeB(s) => s.tick as u32,
+        ActiveScene::MtuPriority(s) => s.tick as u32,
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn get_priority_history_len() -> u32 {
+    DEMO.with(|d| match &d.borrow().scene {
+        ActiveScene::MtuPriority(s) => s.sink.baselines.len() as u32,
+        _ => 0,
+    })
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn get_digest_word(index: u32) -> u32 {
+    if index >= 8 {
+        return 0;
+    }
     DEMO.with(|d| {
         let dig = d.borrow().current_digest();
         let i = (index as usize) * 4;
-        if i + 4 > 32 {
-            return 0;
-        }
         u32::from_be_bytes([dig[i], dig[i + 1], dig[i + 2], dig[i + 3]])
     })
 }

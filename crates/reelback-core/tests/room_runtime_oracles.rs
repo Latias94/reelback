@@ -9,15 +9,15 @@ use std::rc::Rc;
 use reelback_core::{
     AuthHook, ClientRoom, ClientRoomConfig, ClientRoomEvent, CompletedTick, DecodedRecordAction,
     DisconnectReason, EntityKey, FastAckMessage, InMemoryConfig, InMemoryConnector,
-    InMemoryServerDriver, InterpConfig, InterpTransformSample, MtuStateDatagramPacker,
-    NetDbgBitProfiler, NetDbgComponentStats, NetworkEntityId, OutboundMessage, PayloadLimits,
-    PeerId, PeerReplicationState, PeerStage, PollBudget, PriorityAccumulator, PriorityCandidate,
-    RecordApplyOutcome, SCHEMA_MISMATCH_DISCONNECT_CODE, ScopeLifecycleCmd, ScopedEntities,
-    ScopedEntityPhase, SendError, SequentialAuthHook, ServerRoom, ServerRoomConfig,
-    ServerRoomEvent, SessionId, ShadowTable, SmoothingAction, SnapshotInterpolationBuffer,
-    StateBatchDecodeScratch, StateBatchSink, Timestamp, TransportDriver, TransportEvent,
-    TransportMux, WIRE_TAG_FAST_ACK, WIRE_TAG_STATE_BATCH, compute_base_relevance,
-    decode_state_batch_datagram,
+    InMemoryServerDriver, InterpConfig, InterpTransformSample, Lane, MtuStateDatagramPacker,
+    NetDbgBitProfiler, NetDbgComponentStats, NetworkEntityId, NoopTelemetrySink, OutboundMessage,
+    PayloadLimits, PeerId, PeerReplicationState, PeerStage, PollBudget, PriorityAccumulator,
+    PriorityCandidate, RecordApplyOutcome, ReplicationError, SCHEMA_MISMATCH_DISCONNECT_CODE,
+    ScopeLifecycleCmd, ScopedEntities, ScopedEntityPhase, SendError, SequentialAuthHook,
+    ServerRoom, ServerRoomConfig, ServerRoomEvent, SessionId, ShadowTable, SmoothingAction,
+    SnapshotInterpolationBuffer, StateBatchDecodeScratch, StateBatchSink, Timestamp,
+    TransportDriver, TransportEvent, TransportMux, WIRE_TAG_CLIENT_IN_GAME, WIRE_TAG_CLIENT_INPUT,
+    WIRE_TAG_FAST_ACK, WIRE_TAG_STATE_BATCH, compute_base_relevance, decode_state_batch_datagram,
 };
 use reelback_wire::{
     BitWriter, BudgetTracker, ComponentId, ComponentSchema, DecodeBudget, DecodeError,
@@ -552,7 +552,14 @@ fn snapshot_interpolation_buffer_covers_100km_precision_large_ticks_quat_telepor
 struct ReentrantCheckingAuth {
     expected: &'static [u8],
     connector_slot: Rc<RefCell<Option<InMemoryConnector>>>,
+    dropped: Rc<RefCell<bool>>,
     next_peer: u32,
+}
+
+impl Drop for ReentrantCheckingAuth {
+    fn drop(&mut self) {
+        *self.dropped.borrow_mut() = true;
+    }
 }
 
 impl AuthHook for ReentrantCheckingAuth {
@@ -584,11 +591,13 @@ fn in_memory_transport_handles_reentrant_auth_disconnect_barrier_and_fair_pollin
         max_sessions: 4,
     };
     let conn_slot: Rc<RefCell<Option<InMemoryConnector>>> = Rc::new(RefCell::new(None));
+    let auth_dropped = Rc::new(RefCell::new(false));
     let server = InMemoryServerDriver::new(
         cfg,
         ReentrantCheckingAuth {
             expected: b"secret-host",
             connector_slot: Rc::clone(&conn_slot),
+            dropped: Rc::clone(&auth_dropped),
             next_peer: 1,
         },
     );
@@ -708,8 +717,13 @@ fn in_memory_transport_handles_reentrant_auth_disconnect_barrier_and_fair_pollin
         }
     ));
 
-    // Dropping mux/server must NOT produce a second Disconnected on already-closed c1.
+    // Dropping mux/server must NOT produce a second Disconnected on already-closed c1,
+    // AND must actually drop `ReentrantCheckingAuth` (Weak auth in connector prevents Rc cycle!).
     drop(mux);
+    assert!(
+        *auth_dropped.borrow(),
+        "AuthHook holding InMemoryConnector must drop cleanly without Rc cycle"
+    );
     c1_evs.clear();
     c1.poll(
         Timestamp::from_millis(11),
@@ -1596,4 +1610,1381 @@ fn server_and_client_room_guard_same_rev_full_view_merge_despawn_ghost_and_relia
         "mismatched spawn_gen state record must be rejected"
     );
     assert_ne!(WIRE_TAG_STATE_BATCH, WIRE_TAG_FAST_ACK);
+}
+
+#[test]
+fn audit_p1_same_rev_narrow_full_lost_ack_post_evict_batch_watermark_and_zero_gen_reject() {
+    let (schemas, comp_id) = make_schema_table();
+    let mem = InMemoryServerDriver::new(InMemoryConfig::default(), SequentialAuthHook::default());
+    let connector = mem.connector();
+    let mut server = ServerRoom::new(schemas.clone(), ServerRoomConfig::default());
+    server.add_driver(Box::new(mem));
+    let mut client = ClientRoom::new(
+        connector.connect_local_client(Vec::new()),
+        schemas.clone(),
+        ClientRoomConfig::default(),
+    );
+
+    let mut s_evs = Vec::new();
+    let mut c_evs = Vec::new();
+    let mut noop = NoopTelemetrySink;
+    let t0 = Timestamp::from_millis(16);
+    server.poll(t0, PollBudget::default(), &mut s_evs);
+    client.poll(t0, PollBudget::default(), &mut c_evs);
+    client.signal_in_game().unwrap();
+    server.poll(t0, PollBudget::default(), &mut s_evs);
+
+    let e = entity(1, 0);
+    // Spawn entity e (spawn_gen = 1) and ACK it.
+    server
+        .broadcast_tick(
+            CompletedTick(1),
+            t0,
+            |_, _, vis, _| vis.push((e, ViewMask::PUBLIC.union(ViewMask::OWNER))),
+            &mut noop,
+        )
+        .unwrap();
+    client.poll(t0, PollBudget::default(), &mut c_evs);
+    server.poll(t0, PollBudget::default(), &mut s_evs);
+    assert!(client.is_entity_spawned(e));
+    let client_srv_sid = SessionId::new(1, 1);
+
+    // --- P1-1 Exact Trigger ---
+    // Server sends Full A (rev=1, PUBLIC|OWNER, batch=1) AND Full B (rev=1, PUBLIC, batch=2)
+    // before receiving any ACK. Client receives A then B in order; ONLY A's ACK reaches Server!
+    let mut shadow = ShadowTable::new();
+    shadow
+        .upsert(
+            &schemas,
+            e,
+            comp_id,
+            CompletedTick(2),
+            &pack_words_full([10.0, 2.0, 0.0], 100, 77, 50),
+            false,
+        )
+        .unwrap();
+    let mut peer_sim = PeerReplicationState::new(PeerId(1));
+    let mut prio = PriorityAccumulator::new();
+    let mut packer = MtuStateDatagramPacker::new();
+    let mut buf_a = [0u8; 512];
+    let mut buf_b = [0u8; 512];
+    let sum_a = packer
+        .pack_for_peer(
+            &shadow,
+            &schemas,
+            &mut peer_sim,
+            &mut prio,
+            &[PriorityCandidate {
+                entity: e,
+                component: comp_id,
+                view: ViewMask::PUBLIC.union(ViewMask::OWNER),
+                base_relevance: 1000,
+                spawn_gen: 1,
+            }],
+            CompletedTick(2),
+            512,
+            &mut buf_a,
+            |_, _, _| {},
+        )
+        .unwrap();
+    let sum_b = packer
+        .pack_for_peer(
+            &shadow,
+            &schemas,
+            &mut peer_sim,
+            &mut prio,
+            &[PriorityCandidate {
+                entity: e,
+                component: comp_id,
+                view: ViewMask::PUBLIC,
+                base_relevance: 1000,
+                spawn_gen: 1,
+            }],
+            CompletedTick(2),
+            512,
+            &mut buf_b,
+            |_, _, _| {},
+        )
+        .unwrap();
+
+    // Deliver A then B to Client; ACK ONLY A on peer_sim (simulating lost ACK for B).
+    server
+        .mux_mut()
+        .try_send(
+            client_srv_sid,
+            OutboundMessage::fast_snapshot(buf_a[..sum_a.bytes_written].to_vec(), None),
+        )
+        .unwrap();
+    server
+        .mux_mut()
+        .try_send(
+            client_srv_sid,
+            OutboundMessage::fast_snapshot(buf_b[..sum_b.bytes_written].to_vec(), None),
+        )
+        .unwrap();
+    client.poll(
+        Timestamp::from_millis(32),
+        PollBudget::default(),
+        &mut c_evs,
+    );
+    assert_eq!(peer_sim.on_state_ack(sum_a.batch_id, 1), 1);
+
+    // Server updates ONLY PUBLIC `px` (rev=2, ammo STILL 77) and encodes Residual under PUBLIC|OWNER.
+    shadow
+        .upsert(
+            &schemas,
+            e,
+            comp_id,
+            CompletedTick(3),
+            &pack_words_full([10.5, 2.0, 0.0], 100, 77, 50),
+            false,
+        )
+        .unwrap();
+    let mut buf_res = [0u8; 512];
+    let mut saw_residual = false;
+    let sum_res = packer
+        .pack_for_peer(
+            &shadow,
+            &schemas,
+            &mut peer_sim,
+            &mut prio,
+            &[PriorityCandidate {
+                entity: e,
+                component: comp_id,
+                view: ViewMask::PUBLIC.union(ViewMask::OWNER),
+                base_relevance: 1000,
+                spawn_gen: 1,
+            }],
+            CompletedTick(3),
+            512,
+            &mut buf_res,
+            |_, enc, _| saw_residual = enc == StateEncoding::Residual,
+        )
+        .unwrap();
+    assert!(saw_residual);
+    server
+        .mux_mut()
+        .try_send(
+            client_srv_sid,
+            OutboundMessage::fast_snapshot(buf_res[..sum_res.bytes_written].to_vec(), None),
+        )
+        .unwrap();
+    client.poll(
+        Timestamp::from_millis(48),
+        PollBudget::default(),
+        &mut c_evs,
+    );
+    let words = client.latest_component_words(e, comp_id).unwrap();
+    assert_eq!(
+        words[7], 77,
+        "narrow same-rev Full with lost ACK must NEVER zero OWNER field on subsequent Residual"
+    );
+
+    // --- P1-2 Exact Trigger ---
+    // Client has rev=2, batch=sum_res.batch_id (PUBLIC|OWNER). Evict baseline, then inject
+    // delayed SAME-REV narrow Full with LOWER batch_id -> MUST be rejected!
+    let mut peer_old = PeerReplicationState::new(PeerId(2));
+    let mut buf_old = [0u8; 512];
+    // sum_res.batch_id == 3; peer_old starts at batch_id == 1 (< 3), same rev=2, PUBLIC narrow!
+    let sum_old = packer
+        .pack_for_peer(
+            &shadow,
+            &schemas,
+            &mut peer_old,
+            &mut prio,
+            &[PriorityCandidate {
+                entity: e,
+                component: comp_id,
+                view: ViewMask::PUBLIC,
+                base_relevance: 1000,
+                spawn_gen: 1,
+            }],
+            CompletedTick(3),
+            512,
+            &mut buf_old,
+            |_, _, _| {},
+        )
+        .unwrap();
+    assert!(sum_old.batch_id < sum_res.batch_id);
+    assert!(client.evict_local_baseline(e, comp_id));
+    server
+        .mux_mut()
+        .try_send(
+            client_srv_sid,
+            OutboundMessage::fast_snapshot(buf_old[..sum_old.bytes_written].to_vec(), None),
+        )
+        .unwrap();
+    c_evs.clear();
+    client.poll(
+        Timestamp::from_millis(64),
+        PollBudget::default(),
+        &mut c_evs,
+    );
+    assert!(
+        client.latest_component_words(e, comp_id).is_none(),
+        "post-eviction same-rev Full with older batch_id must be rejected"
+    );
+
+    // --- P2-7 Exact Trigger ---
+    // Standalone unscoped `spawn_gen == 0` datagram MUST be rejected by ClientRoom!
+    let mut buf_zero_gen = [0u8; 512];
+    let mut peer_zero = PeerReplicationState::new(PeerId(3));
+    shadow
+        .upsert(
+            &schemas,
+            e,
+            comp_id,
+            CompletedTick(4),
+            &pack_words_full([11.0, 2.0, 0.0], 99, 77, 50),
+            false,
+        )
+        .unwrap();
+    let sum_zero = packer
+        .pack_for_peer(
+            &shadow,
+            &schemas,
+            &mut peer_zero,
+            &mut prio,
+            &[PriorityCandidate {
+                entity: e,
+                component: comp_id,
+                view: ViewMask::PUBLIC,
+                base_relevance: 1000,
+                spawn_gen: 0,
+            }],
+            CompletedTick(4),
+            512,
+            &mut buf_zero_gen,
+            |_, _, _| {},
+        )
+        .unwrap();
+    server
+        .mux_mut()
+        .try_send(
+            client_srv_sid,
+            OutboundMessage::fast_snapshot(buf_zero_gen[..sum_zero.bytes_written].to_vec(), None),
+        )
+        .unwrap();
+    c_evs.clear();
+    client.poll(
+        Timestamp::from_millis(80),
+        PollBudget::default(),
+        &mut c_evs,
+    );
+    assert!(
+        client.latest_component_words(e, comp_id).is_none(),
+        "ClientRoom must reject unscoped spawn_gen == 0 state records"
+    );
+}
+
+#[test]
+fn audit_p1_missing_baseline_malformed_delta_atomicity_and_header_gates() {
+    let (schemas, comp_id) = make_schema_table();
+    let mut shadow = ShadowTable::new();
+    let e1 = entity(1, 0);
+    let e2 = entity(2, 0);
+    shadow
+        .upsert(
+            &schemas,
+            e1,
+            comp_id,
+            CompletedTick(1),
+            &pack_words([1.0, 2.0, 3.0], 100, 10),
+            false,
+        )
+        .unwrap();
+    shadow
+        .upsert(
+            &schemas,
+            e2,
+            comp_id,
+            CompletedTick(1),
+            &pack_words([4.0, 5.0, 6.0], 90, 20),
+            false,
+        )
+        .unwrap();
+
+    // Pack valid Record 0 (Full e1) and valid Record 1 (Residual e2 with base_rev=1 -> missing on sink!).
+    let mut peer = PeerReplicationState::new(PeerId(1));
+    let mut prio = PriorityAccumulator::new();
+    let mut packer = MtuStateDatagramPacker::new();
+    let mut tmp = [0u8; 512];
+    let s_e2_init = packer
+        .pack_for_peer(
+            &shadow,
+            &schemas,
+            &mut peer,
+            &mut prio,
+            &[PriorityCandidate {
+                entity: e2,
+                component: comp_id,
+                view: ViewMask::PUBLIC,
+                base_relevance: 1000,
+                spawn_gen: 1,
+            }],
+            CompletedTick(1),
+            512,
+            &mut tmp,
+            |_, _, _| {},
+        )
+        .unwrap();
+    assert_eq!(peer.on_state_ack(s_e2_init.batch_id, 1), 1);
+
+    // Update ONLY `px` (not `hp`) so the Residual payload is 2 + 4 + 1 + 12 = 19 bits (5 zero
+    // trailing padding bits in the 3rd byte), allowing us to test BOTH InvalidPadding AND EOF!
+    shadow
+        .upsert(
+            &schemas,
+            e2,
+            comp_id,
+            CompletedTick(2),
+            &pack_words([4.25, 5.0, 6.0], 90, 20),
+            false,
+        )
+        .unwrap();
+    let mut batch_buf = [0u8; 512];
+    let sum = packer
+        .pack_for_peer(
+            &shadow,
+            &schemas,
+            &mut peer,
+            &mut prio,
+            &[
+                PriorityCandidate {
+                    entity: e1,
+                    component: comp_id,
+                    view: ViewMask::PUBLIC,
+                    base_relevance: 2000,
+                    spawn_gen: 1,
+                },
+                PriorityCandidate {
+                    entity: e2,
+                    component: comp_id,
+                    view: ViewMask::PUBLIC,
+                    base_relevance: 1000,
+                    spawn_gen: 1,
+                },
+            ],
+            CompletedTick(2),
+            512,
+            &mut batch_buf,
+            |_, _, _| {},
+        )
+        .unwrap();
+    assert_eq!(sum.record_count, 2);
+
+    // 1. Corrupt Record 1 (missing-baseline Residual) by setting a non-zero trailing padding bit!
+    let mut malformed = batch_buf[..sum.bytes_written].to_vec();
+    let last_idx = malformed.len() - 1;
+    malformed[last_idx] |= 0x80;
+
+    let mut scratch = StateBatchDecodeScratch::with_capacity(9);
+    let mut sink = TestDecodeSink::default();
+    let mut budget = BudgetTracker::new(DecodeBudget::default());
+    let err =
+        decode_state_batch_datagram(&schemas, &malformed, &mut budget, &mut scratch, &mut sink)
+            .unwrap_err();
+    assert_eq!(err, DecodeError::InvalidPadding);
+    assert!(
+        sink.applied.is_empty() && sink.missing.is_empty(),
+        "malformed missing-baseline record must fail whole batch atomically with 0 sink mutations"
+    );
+
+    // 2. Truncate Record 1's payload length by 1 byte -> UnexpectedEof with 0 sink mutations!
+    let mut truncated = batch_buf[..sum.bytes_written - 1].to_vec();
+    // Record 1's payload_len is the last 2 bytes of its 47-byte prefix (3 bytes before original end -> 5 bytes before end).
+    let rec1_len_off = sum.bytes_written - 3 - 2;
+    let orig_len = u16::from_le_bytes([truncated[rec1_len_off], truncated[rec1_len_off + 1]]);
+    truncated[rec1_len_off..rec1_len_off + 2].copy_from_slice(&(orig_len - 1).to_le_bytes());
+    let mut budget2 = BudgetTracker::new(DecodeBudget::default());
+    assert_eq!(
+        decode_state_batch_datagram(&schemas, &truncated, &mut budget2, &mut scratch, &mut sink),
+        Err(DecodeError::UnexpectedEof)
+    );
+    assert!(sink.applied.is_empty() && sink.missing.is_empty());
+
+    // P2-6 Header & Budget gates:
+    // 1. max_messages_per_packet = 0 must reject with BudgetExceeded.
+    let mut zero_msg_budget = BudgetTracker::new(DecodeBudget {
+        max_messages_per_packet: 0,
+        ..DecodeBudget::default()
+    });
+    assert_eq!(
+        decode_state_batch_datagram(
+            &schemas,
+            &batch_buf[..sum.bytes_written],
+            &mut zero_msg_budget,
+            &mut scratch,
+            &mut sink,
+        ),
+        Err(DecodeError::BudgetExceeded)
+    );
+
+    // 2. batch_id == 0 rejected.
+    let mut bad_bid = batch_buf[..sum.bytes_written].to_vec();
+    bad_bid[2..6].copy_from_slice(&0u32.to_le_bytes());
+    let mut b = BudgetTracker::new(DecodeBudget::default());
+    assert_eq!(
+        decode_state_batch_datagram(&schemas, &bad_bid, &mut b, &mut scratch, &mut sink),
+        Err(DecodeError::ValueOutOfRange)
+    );
+
+    // 3. Full record carrying non-zero base_rev rejected.
+    let mut bad_full_base = batch_buf[..sum.bytes_written].to_vec();
+    // Record 0 starts at offset 14; base_rev is at prefix offset 28..36 -> byte 42..50.
+    bad_full_base[42..50].copy_from_slice(&99u64.to_le_bytes());
+    let mut b = BudgetTracker::new(DecodeBudget::default());
+    assert_eq!(
+        decode_state_batch_datagram(&schemas, &bad_full_base, &mut b, &mut scratch, &mut sink),
+        Err(DecodeError::ValueOutOfRange)
+    );
+
+    // 4. Undefined view bits (0x80) and ViewMask::NONE (0x00) rejected.
+    for bad_view in [0u8, 0x80u8] {
+        let mut bv = batch_buf[..sum.bytes_written].to_vec();
+        bv[14 + 44] = bad_view;
+        let mut b = BudgetTracker::new(DecodeBudget::default());
+        assert_eq!(
+            decode_state_batch_datagram(&schemas, &bv, &mut b, &mut scratch, &mut sink),
+            Err(DecodeError::ValueOutOfRange)
+        );
+    }
+}
+
+#[test]
+fn audit_p1_schema_mismatch_same_poll_freeze_and_stationary_resync_retry() {
+    let (schemas, comp_id) = make_schema_table();
+    let mem = InMemoryServerDriver::new(InMemoryConfig::default(), SequentialAuthHook::default());
+    let connector = mem.connector();
+    let mut server = ServerRoom::new(schemas.clone(), ServerRoomConfig::default());
+    server.add_driver(Box::new(mem));
+
+    // --- P1-4 Exact Trigger ---
+    // Queue WRONG fingerprint, GOOD fingerprint, AND ClientInput in the SAME poll batch!
+    let mut raw_cli = connector.connect_local_client(Vec::new());
+    let mut s_evs = Vec::new();
+    let mut raw_evs = Vec::new();
+    let t0 = Timestamp::from_millis(16);
+    server.poll(t0, PollBudget::default(), &mut s_evs);
+    raw_cli.poll(t0, &mut raw_evs, PollBudget::default());
+
+    let mut bad_ig = vec![WIRE_TAG_CLIENT_IN_GAME];
+    bad_ig.extend_from_slice(&[0xEE; 32]);
+    let mut good_ig = vec![WIRE_TAG_CLIENT_IN_GAME];
+    good_ig.extend_from_slice(&schemas.fingerprint().0);
+    let mut inp = vec![WIRE_TAG_CLIENT_INPUT];
+    inp.extend_from_slice(&1u64.to_le_bytes());
+    inp.extend_from_slice(&2u16.to_le_bytes());
+    inp.extend_from_slice(&[0xAA, 0xBB]);
+
+    raw_cli
+        .try_send(
+            raw_cli.session_id(),
+            OutboundMessage::reliable_ordered(bad_ig),
+        )
+        .unwrap();
+    raw_cli
+        .try_send(
+            raw_cli.session_id(),
+            OutboundMessage::reliable_ordered(good_ig),
+        )
+        .unwrap();
+    raw_cli
+        .try_send(raw_cli.session_id(), OutboundMessage::fast_input(inp, None))
+        .unwrap();
+
+    s_evs.clear();
+    server.poll(
+        Timestamp::from_millis(32),
+        PollBudget::default(),
+        &mut s_evs,
+    );
+    assert!(
+        s_evs
+            .iter()
+            .any(|e| matches!(e, ServerRoomEvent::SchemaMismatchRejected { .. }))
+    );
+    assert!(
+        !s_evs
+            .iter()
+            .any(|e| matches!(e, ServerRoomEvent::PeerInGame { .. })),
+        "rejected peer must NEVER promote to InGame in the same poll batch"
+    );
+    assert!(
+        !s_evs
+            .iter()
+            .any(|e| matches!(e, ServerRoomEvent::ClientInputReceived { .. })),
+        "rejected peer must NEVER deliver ClientInput in the same poll batch"
+    );
+    assert_eq!(server.in_game_peer_count(), 0);
+
+    // --- P1-5 Exact Trigger ---
+    // Stationary entity evicted on client; first Lane 0 BaselineMissing is DROPPED -> automatic
+    // backoff retry must heal the stationary entity without any further shadow mutation!
+    struct DropOnceBaselineDriver {
+        inner: reelback_core::InMemoryClientDriver,
+        dropped_first_bm: bool,
+    }
+    impl TransportDriver for DropOnceBaselineDriver {
+        fn poll(
+            &mut self,
+            now: Timestamp,
+            events: &mut Vec<TransportEvent>,
+            budget: PollBudget,
+        ) -> reelback_core::PollOutcome {
+            self.inner.poll(now, events, budget)
+        }
+        fn try_send(
+            &mut self,
+            session: SessionId,
+            message: OutboundMessage,
+        ) -> Result<(), reelback_core::RejectedMessage> {
+            // Silently drop ONLY the first Lane 0 BaselineMissing!
+            if !self.dropped_first_bm
+                && message.lane == Lane::UnreliableFast
+                && message.payload.first() == Some(&WIRE_TAG_FAST_ACK)
+                && matches!(
+                    FastAckMessage::decode(&message.payload[1..]),
+                    Ok(FastAckMessage::BaselineMissing { .. })
+                )
+            {
+                self.dropped_first_bm = true;
+                return Ok(());
+            }
+            self.inner.try_send(session, message)
+        }
+        fn capabilities(&self, session: SessionId) -> Option<reelback_core::TransportCapabilities> {
+            self.inner.capabilities(session)
+        }
+        fn payload_limits(&self, session: SessionId) -> Option<PayloadLimits> {
+            self.inner.payload_limits(session)
+        }
+        fn telemetry(&self, session: SessionId) -> Option<reelback_core::TransportTelemetry> {
+            self.inner.telemetry(session)
+        }
+        fn flush(&mut self, now: Timestamp) {
+            self.inner.flush(now);
+        }
+        fn disconnect(&mut self, session: SessionId, reason: DisconnectReason) {
+            self.inner.disconnect(session, reason);
+        }
+    }
+
+    let mut client = ClientRoom::new(
+        DropOnceBaselineDriver {
+            inner: connector.connect_local_client(Vec::new()),
+            dropped_first_bm: false,
+        },
+        schemas.clone(),
+        ClientRoomConfig::default(),
+    );
+    let mut c_evs = Vec::new();
+    let mut noop = NoopTelemetrySink;
+    let e = entity(7, 0);
+    server
+        .upsert_component(
+            e,
+            comp_id,
+            CompletedTick(1),
+            &pack_words([5.0, 1.0, 0.0], 88, 12),
+            true,
+        )
+        .unwrap();
+
+    // Handshake + initial sync of stationary entity `e`.
+    for step in 1..=5u64 {
+        let now = Timestamp::from_millis(step * 16 + 100);
+        server.poll(now, PollBudget::default(), &mut s_evs);
+        client.poll(now, PollBudget::default(), &mut c_evs);
+        if client.session_id().is_some() && client.stage() == PeerStage::Loading {
+            client.signal_in_game().unwrap();
+        }
+        server
+            .broadcast_tick(
+                CompletedTick(step),
+                now,
+                |_, _, vis, cands| {
+                    vis.push((e, ViewMask::PUBLIC));
+                    cands.push(PriorityCandidate {
+                        entity: e,
+                        component: comp_id,
+                        view: ViewMask::PUBLIC,
+                        base_relevance: 1000,
+                        spawn_gen: 0,
+                    });
+                },
+                &mut noop,
+            )
+            .unwrap();
+    }
+    // Drain final StateAck so Server has confirmed stationary `e` and has ZERO in-flight packets!
+    let t_quiesce = Timestamp::from_millis(200);
+    server.poll(t_quiesce, PollBudget::default(), &mut s_evs);
+    client.poll(t_quiesce, PollBudget::default(), &mut c_evs);
+    server.poll(t_quiesce, PollBudget::default(), &mut s_evs);
+    assert_eq!(
+        server
+            .broadcast_tick(
+                CompletedTick(5),
+                t_quiesce,
+                |_, _, vis, cands| {
+                    vis.push((e, ViewMask::PUBLIC));
+                    cands.push(PriorityCandidate {
+                        entity: e,
+                        component: comp_id,
+                        view: ViewMask::PUBLIC,
+                        base_relevance: 1000,
+                        spawn_gen: 0,
+                    });
+                },
+                &mut noop,
+            )
+            .unwrap(),
+        0,
+        "stationary entity must be completely clean/quiescent before eviction"
+    );
+    assert_eq!(client.latest_component_words(e, comp_id).unwrap()[6], 88);
+
+    // Evict local baseline on stationary `e` and request resync. First packet drops silently!
+    assert!(client.evict_local_baseline(e, comp_id));
+    assert!(client.request_baseline_resync(e, comp_id));
+
+    let mut total_bm_sent = 0usize;
+    for step in 6..=25u64 {
+        let now = Timestamp::from_millis(step * 20 + 200);
+        c_evs.clear();
+        client.poll(now, PollBudget::default(), &mut c_evs);
+        total_bm_sent += c_evs
+            .iter()
+            .filter(|ev| matches!(ev, ClientRoomEvent::BaselineMissingSent { .. }))
+            .count();
+        server.poll(now, PollBudget::default(), &mut s_evs);
+        server
+            .broadcast_tick(
+                CompletedTick(step),
+                now,
+                |_, _, vis, cands| {
+                    vis.push((e, ViewMask::PUBLIC));
+                    cands.push(PriorityCandidate {
+                        entity: e,
+                        component: comp_id,
+                        view: ViewMask::PUBLIC,
+                        base_relevance: 1000,
+                        spawn_gen: 0,
+                    });
+                },
+                &mut noop,
+            )
+            .unwrap();
+    }
+    assert!(
+        total_bm_sent >= 2,
+        "dropped BaselineMissing must automatically retry with backoff (saw {total_bm_sent})"
+    );
+    assert_eq!(
+        client.latest_component_words(e, comp_id).unwrap()[6],
+        88,
+        "stationary entity must recover after first Lane 0 BaselineMissing drops"
+    );
+
+    // Bounded capacity check: 256 queued entries succeed, 257th returns `false` explicitly!
+    for i in 1..=256u64 {
+        assert!(client.request_baseline_resync(entity(1000 + i, 0), comp_id));
+    }
+    assert!(!client.request_baseline_resync(entity(2000, 0), comp_id));
+}
+
+#[test]
+fn audit_p2_packer_binding_tiebreak_view_dedup_lifecycle_fairness_and_poll_budget() {
+    let (schemas, comp_id) = make_schema_table();
+    let mut shadow = ShadowTable::new();
+    let e1 = entity(1, 0);
+    let e2 = entity(2, 0);
+    shadow
+        .upsert(
+            &schemas,
+            e1,
+            comp_id,
+            CompletedTick(1),
+            &pack_words([1.0, 0.0, 0.0], 100, 10),
+            false,
+        )
+        .unwrap();
+    shadow
+        .upsert(
+            &schemas,
+            e2,
+            comp_id,
+            CompletedTick(1),
+            &pack_words([2.0, 0.0, 0.0], 90, 20),
+            false,
+        )
+        .unwrap();
+
+    // P2-1: commit_prepared rejects mismatched peer or intervening batch_id without corrupting priority.
+    let mut peer_a = PeerReplicationState::new(PeerId(1));
+    let mut peer_b = PeerReplicationState::new(PeerId(2));
+    let mut prio = PriorityAccumulator::new();
+    let mut packer = MtuStateDatagramPacker::new();
+    let mut buf = [0u8; 256];
+    let prep = packer
+        .prepare_for_peer(
+            &shadow,
+            &schemas,
+            &peer_a,
+            &mut prio,
+            &[PriorityCandidate {
+                entity: e1,
+                component: comp_id,
+                view: ViewMask::PUBLIC,
+                base_relevance: 1000,
+                spawn_gen: 1,
+            }],
+            CompletedTick(1),
+            256,
+            &mut buf,
+        )
+        .unwrap();
+    assert_eq!(prep.record_count, 1);
+    assert_eq!(
+        packer.commit_prepared(&mut peer_b, &mut prio),
+        Err(ReplicationError::PreparedBatchMismatch)
+    );
+    // P2-2: mid-prepare error leaves 0 committable records.
+    let err = packer.prepare_for_peer(
+        &shadow,
+        &SchemaTable::new(), // missing comp_id!
+        &peer_a,
+        &mut prio,
+        &[PriorityCandidate {
+            entity: e1,
+            component: comp_id,
+            view: ViewMask::PUBLIC,
+            base_relevance: 1000,
+            spawn_gen: 1,
+        }],
+        CompletedTick(1),
+        256,
+        &mut buf,
+    );
+    assert!(err.is_err());
+    assert_eq!(packer.commit_prepared(&mut peer_a, &mut prio).unwrap(), 0);
+
+    // P2-3: mtu < 14 with clean entities reports 0 oversized; oversized dirty entity builds debt.
+    let mut clean_peer = PeerReplicationState::new(PeerId(5));
+    let s_clean = packer
+        .pack_for_peer(
+            &shadow,
+            &schemas,
+            &mut clean_peer,
+            &mut prio,
+            &[PriorityCandidate {
+                entity: e1,
+                component: comp_id,
+                view: ViewMask::PUBLIC,
+                base_relevance: 1000,
+                spawn_gen: 1,
+            }],
+            CompletedTick(1),
+            256,
+            &mut buf,
+            |_, _, _| {},
+        )
+        .unwrap();
+    assert_eq!(clean_peer.on_state_ack(s_clean.batch_id, 1), 1);
+    let mut tiny = [0u8; 8];
+    let clean_tiny = packer
+        .prepare_for_peer(
+            &shadow,
+            &schemas,
+            &clean_peer,
+            &mut prio,
+            &[PriorityCandidate {
+                entity: e1,
+                component: comp_id,
+                view: ViewMask::PUBLIC,
+                base_relevance: 1000,
+                spawn_gen: 1,
+            }],
+            CompletedTick(2),
+            8,
+            &mut tiny,
+        )
+        .unwrap();
+    assert_eq!(clean_tiny.oversized_count, 0);
+
+    let mut prio_over = PriorityAccumulator::new();
+    let over_sum = packer
+        .pack_for_peer(
+            &shadow,
+            &schemas,
+            &mut peer_a,
+            &mut prio_over,
+            &[PriorityCandidate {
+                entity: e2,
+                component: comp_id,
+                view: ViewMask::PUBLIC,
+                base_relevance: 500,
+                spawn_gen: 1,
+            }],
+            CompletedTick(2),
+            8,
+            &mut tiny,
+            |_, _, _| {},
+        )
+        .unwrap();
+    assert_eq!(over_sum.oversized_count, 1);
+    assert_eq!(prio_over.inspect(e2, comp_id), Some((500, 1)));
+
+    // P2-4: Saturated `u32::MAX` candidates alternate fairly via `ticks_unsent` tie-breaker!
+    let mut sat_prio = PriorityAccumulator::new();
+    let cands_sat = [
+        PriorityCandidate {
+            entity: e1,
+            component: comp_id,
+            view: ViewMask::PUBLIC,
+            base_relevance: u32::MAX,
+            spawn_gen: 1,
+        },
+        PriorityCandidate {
+            entity: e2,
+            component: comp_id,
+            view: ViewMask::PUBLIC,
+            base_relevance: u32::MAX,
+            spawn_gen: 1,
+        },
+    ];
+    let mut wins = [0u32; 2];
+    for _ in 0..6 {
+        let ranked = sat_prio.accumulate_and_rank(&cands_sat);
+        let winner = ranked[0].entity;
+        sat_prio.mark_sent(winner, comp_id);
+        if winner == e1 {
+            wins[0] += 1;
+        } else {
+            wins[1] += 1;
+        }
+    }
+    assert_eq!(wins, [3, 3], "saturated candidates must alternate fairly");
+
+    // P2-5: Disjoint duplicate views (OWNER vs PUBLIC) intersect to NONE in BOTH orders!
+    let mut disjoint_prio = PriorityAccumulator::new();
+    for pair in [
+        [
+            PriorityCandidate {
+                entity: e1,
+                component: comp_id,
+                view: ViewMask::OWNER,
+                base_relevance: 1000,
+                spawn_gen: 1,
+            },
+            PriorityCandidate {
+                entity: e1,
+                component: comp_id,
+                view: ViewMask::PUBLIC,
+                base_relevance: 1000,
+                spawn_gen: 1,
+            },
+        ],
+        [
+            PriorityCandidate {
+                entity: e1,
+                component: comp_id,
+                view: ViewMask::PUBLIC,
+                base_relevance: 1000,
+                spawn_gen: 1,
+            },
+            PriorityCandidate {
+                entity: e1,
+                component: comp_id,
+                view: ViewMask::OWNER,
+                base_relevance: 1000,
+                spawn_gen: 1,
+            },
+        ],
+    ] {
+        assert!(
+            disjoint_prio.accumulate_and_rank(&pair).is_empty(),
+            "disjoint duplicate views must collapse to empty regardless of input order"
+        );
+    }
+
+    // P2-8, P2-9, P2-10: Failed upsert preserves global despawn tombstone; flapping low-key entity
+    // under max_lifecycle_cmds_per_tick=1 never starves high-key entity; unsent spawn exits cleanly.
+    let mem = InMemoryServerDriver::new(InMemoryConfig::default(), SequentialAuthHook::default());
+    let connector = mem.connector();
+    let mut server = ServerRoom::new(
+        schemas.clone(),
+        ServerRoomConfig {
+            max_lifecycle_cmds_per_tick: 1,
+            ..ServerRoomConfig::default()
+        },
+    );
+    server.add_driver(Box::new(mem));
+    let mut client = ClientRoom::new(
+        connector.connect_local_client(Vec::new()),
+        schemas.clone(),
+        ClientRoomConfig::default(),
+    );
+    let mut s_evs = Vec::new();
+    let mut c_evs = Vec::new();
+    let mut noop = NoopTelemetrySink;
+    let t0 = Timestamp::from_millis(16);
+    server.poll(t0, PollBudget::default(), &mut s_evs);
+    client.poll(t0, PollBudget::default(), &mut c_evs);
+    client.signal_in_game().unwrap();
+    server.poll(t0, PollBudget::default(), &mut s_evs);
+
+    // Global despawn + failed upsert (wrong word len) must NOT allow ghost re-spawn!
+    let ghost = entity(50, 0);
+    server.despawn_entity(ghost);
+    assert!(
+        server
+            .upsert_component(ghost, comp_id, CompletedTick(1), &[1, 2], false)
+            .is_err()
+    );
+
+    // Flapping low-key e1 + persistent high-key e2 under max_lifecycle_cmds_per_tick=1!
+    for tick in 1..=8u64 {
+        let now = Timestamp::from_millis(tick * 16 + 16);
+        server.poll(now, PollBudget::default(), &mut s_evs);
+        server
+            .broadcast_tick(
+                CompletedTick(tick),
+                now,
+                |_, _, vis, _| {
+                    vis.push((ghost, ViewMask::PUBLIC)); // stale host AOI list!
+                    if tick % 2 == 1 {
+                        vis.push((e1, ViewMask::PUBLIC));
+                    }
+                    vis.push((e2, ViewMask::PUBLIC));
+                },
+                &mut noop,
+            )
+            .unwrap();
+        client.poll(now, PollBudget::default(), &mut c_evs);
+    }
+    assert!(
+        !client.is_entity_spawned(ghost),
+        "failed upsert must not clear global despawn tombstone"
+    );
+    assert!(
+        client.is_entity_spawned(e2),
+        "low-key AOI flapping must NOT starve higher-key entity lifecycle scheduling"
+    );
+
+    // P2-13: InMemoryServerDriver & InMemoryClientDriver enforce PollBudget::max_bytes on first event!
+    let mut drv_s =
+        InMemoryServerDriver::new(InMemoryConfig::default(), SequentialAuthHook::default());
+    let mut drv_c = drv_s.connect_local_client(Vec::new());
+    let mut evs = Vec::new();
+    // 0-byte Connected still passes even with max_bytes=0!
+    drv_c.poll(
+        Timestamp::ZERO,
+        &mut evs,
+        PollBudget {
+            max_events: 8,
+            max_bytes: 0,
+        },
+    );
+    assert_eq!(evs.len(), 1);
+    drv_c
+        .try_send(
+            drv_c.session_id(),
+            OutboundMessage::fast_input(vec![1, 2, 3, 4], None),
+        )
+        .unwrap();
+    evs.clear();
+    // Drain Connecting + Connected (0 bytes) first, then verify 4-byte Message is blocked at max_bytes=2!
+    let outcome = drv_s.poll(
+        Timestamp::ZERO,
+        &mut evs,
+        PollBudget {
+            max_events: 8,
+            max_bytes: 2,
+        },
+    );
+    assert!(outcome.has_pending_work);
+    assert!(
+        !evs.iter().any(|e| matches!(e, TransportEvent::Message(_))),
+        "first positive-byte message exceeding max_bytes must not bypass PollBudget::max_bytes"
+    );
+}
+
+#[test]
+fn server_client_room_stateful_baseline_parity_fuzz() {
+    // Universal stateful model oracle across 4 deterministic seeds covering simultaneous:
+    // - moving AND stationary entities
+    // - random view promotions & demotions (PUBLIC / OWNER / PREDICTED / ALL)
+    // - random bidirectional packet loss, reordering, duplication, AND selective ACK dropping
+    // - random local baseline evictions + proactive request_baseline_resync
+    // - random AOI enter/exit flapping
+    // Asserts exact bit-for-bit convergence of EVERY visible field after quiescence!
+    let (schemas, comp_id) = make_schema_table();
+
+    struct SplitMix(u64);
+    impl SplitMix {
+        fn next(&mut self) -> u64 {
+            self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        }
+        fn pct(&mut self, p: u64) -> bool {
+            (self.next() % 100) < p
+        }
+    }
+
+    struct ChaosBridge {
+        rng: SplitMix,
+        chaos_enabled: bool,
+        to_client_lane0: Vec<(u64, Vec<u8>)>,
+        to_server_lane0: Vec<(u64, Vec<u8>)>,
+        to_client_lane2: Vec<Vec<u8>>,
+        to_server_lane2: Vec<Vec<u8>>,
+    }
+
+    struct ChaosEndpoint {
+        is_server: bool,
+        connected_sent: bool,
+        sid: SessionId,
+        bridge: Rc<RefCell<ChaosBridge>>,
+    }
+
+    impl TransportDriver for ChaosEndpoint {
+        fn poll(
+            &mut self,
+            now: Timestamp,
+            events: &mut Vec<TransportEvent>,
+            _budget: PollBudget,
+        ) -> reelback_core::PollOutcome {
+            if !self.connected_sent {
+                self.connected_sent = true;
+                events.push(TransportEvent::Connected {
+                    session: self.sid,
+                    capabilities: reelback_core::TransportCapabilities {
+                        unreliable: reelback_core::UnreliableCapability::Datagram,
+                        bulk: reelback_core::BulkCapability::IndependentStreams,
+                        reliability_owner: [
+                            reelback_core::ReliabilityOwner::None,
+                            reelback_core::ReliabilityOwner::Native,
+                            reelback_core::ReliabilityOwner::Native,
+                        ],
+                        max_reliable_message: PayloadLimits::default().max_reliable_message,
+                        encrypted: true,
+                        native_telemetry: true,
+                    },
+                    limits: PayloadLimits::default(),
+                });
+            }
+            let mut b = self.bridge.borrow_mut();
+            let lane2 = if self.is_server {
+                &mut b.to_server_lane2
+            } else {
+                &mut b.to_client_lane2
+            };
+            for payload in lane2.drain(..) {
+                events.push(TransportEvent::Message(reelback_core::InboundMessage {
+                    session: self.sid,
+                    lane: Lane::ReliableOrdered,
+                    received_at: now,
+                    payload,
+                }));
+            }
+            let lane0 = if self.is_server {
+                &mut b.to_server_lane0
+            } else {
+                &mut b.to_client_lane0
+            };
+            let mut remaining = Vec::new();
+            let mut due = Vec::new();
+            for (deliver_us, payload) in lane0.drain(..) {
+                if deliver_us <= now.as_micros() {
+                    due.push(payload);
+                } else {
+                    remaining.push((deliver_us, payload));
+                }
+            }
+            *lane0 = remaining;
+            for payload in due {
+                events.push(TransportEvent::Message(reelback_core::InboundMessage {
+                    session: self.sid,
+                    lane: Lane::UnreliableFast,
+                    received_at: now,
+                    payload,
+                }));
+            }
+            reelback_core::PollOutcome::default()
+        }
+
+        fn try_send(
+            &mut self,
+            _session: SessionId,
+            message: OutboundMessage,
+        ) -> Result<(), reelback_core::RejectedMessage> {
+            let mut b = self.bridge.borrow_mut();
+            if message.lane == Lane::ReliableOrdered {
+                if self.is_server {
+                    b.to_client_lane2.push(message.payload);
+                } else {
+                    b.to_server_lane2.push(message.payload);
+                }
+                return Ok(());
+            }
+            // Lane 0 chaos: drop 20% (including ACKs & BaselineMissing!), reorder up to 80 ms, dup 10%!
+            if b.chaos_enabled && b.rng.pct(20) {
+                return Ok(());
+            }
+            let delay_us = if b.chaos_enabled {
+                (b.rng.next() % 5) * 16_000
+            } else {
+                0
+            };
+            let dup = b.chaos_enabled && b.rng.pct(10);
+            let dup_delay = delay_us + 32_000;
+            let q = if self.is_server {
+                &mut b.to_client_lane0
+            } else {
+                &mut b.to_server_lane0
+            };
+            q.push((delay_us, message.payload.clone()));
+            if dup {
+                q.push((dup_delay, message.payload));
+            }
+            Ok(())
+        }
+
+        fn capabilities(
+            &self,
+            _session: SessionId,
+        ) -> Option<reelback_core::TransportCapabilities> {
+            Some(reelback_core::TransportCapabilities {
+                unreliable: reelback_core::UnreliableCapability::Datagram,
+                bulk: reelback_core::BulkCapability::IndependentStreams,
+                reliability_owner: [
+                    reelback_core::ReliabilityOwner::None,
+                    reelback_core::ReliabilityOwner::Native,
+                    reelback_core::ReliabilityOwner::Native,
+                ],
+                max_reliable_message: PayloadLimits::default().max_reliable_message,
+                encrypted: true,
+                native_telemetry: true,
+            })
+        }
+        fn payload_limits(&self, _session: SessionId) -> Option<PayloadLimits> {
+            Some(PayloadLimits::default())
+        }
+        fn telemetry(&self, _session: SessionId) -> Option<reelback_core::TransportTelemetry> {
+            Some(reelback_core::TransportTelemetry::default())
+        }
+        fn flush(&mut self, _now: Timestamp) {}
+        fn disconnect(&mut self, _session: SessionId, _reason: DisconnectReason) {}
+    }
+
+    let view_palette = [
+        ViewMask::PUBLIC,
+        ViewMask::PUBLIC.union(ViewMask::OWNER),
+        ViewMask::PUBLIC.union(ViewMask::PREDICTED),
+        ViewMask::ALL,
+    ];
+
+    for seed in [0xA11C_0001u64, 0xB22D_0002, 0xC33E_0003, 0xD44F_0004] {
+        let bridge = Rc::new(RefCell::new(ChaosBridge {
+            rng: SplitMix(seed),
+            chaos_enabled: true,
+            to_client_lane0: Vec::new(),
+            to_server_lane0: Vec::new(),
+            to_client_lane2: Vec::new(),
+            to_server_lane2: Vec::new(),
+        }));
+        let mut server = ServerRoom::new(
+            schemas.clone(),
+            ServerRoomConfig {
+                max_datagram_bytes: 260, // tight MTU forcing multi-tick deferral!
+                ..ServerRoomConfig::default()
+            },
+        );
+        server.add_driver(Box::new(ChaosEndpoint {
+            is_server: true,
+            connected_sent: false,
+            sid: SessionId::new(1, 1),
+            bridge: Rc::clone(&bridge),
+        }));
+        let mut client = ClientRoom::new(
+            ChaosEndpoint {
+                is_server: false,
+                connected_sent: false,
+                sid: SessionId::new(1, 1),
+                bridge: Rc::clone(&bridge),
+            },
+            schemas.clone(),
+            ClientRoomConfig::default(),
+        );
+
+        let ents: Vec<EntityKey> = (1..=8u64).map(|id| entity(id, 0)).collect();
+        let mut views = [ViewMask::PUBLIC; 8];
+        let mut in_scope = [true; 8];
+        let mut rng = SplitMix(seed ^ 0x55AA_55AA);
+        let mut s_evs = Vec::new();
+        let mut c_evs = Vec::new();
+        let mut noop = NoopTelemetrySink;
+
+        // Seed initial state (entities 6, 7 stay STATIONARY after tick 1!).
+        for (idx, &e) in ents.iter().enumerate() {
+            server
+                .upsert_component(
+                    e,
+                    comp_id,
+                    CompletedTick(1),
+                    &pack_words_full(
+                        [idx as f64 * 2.0, 1.0, 0.0],
+                        100 + idx as u32,
+                        20 + idx as u32,
+                        40 + idx as u32,
+                    ),
+                    idx >= 6,
+                )
+                .unwrap();
+        }
+
+        // Chaos phase: 160 ticks of concurrent mutations, view toggles, evictions, and AOI flaps.
+        let mut now_ms = 0u64;
+        for tick in 1..=160u64 {
+            now_ms += 16;
+            let now = Timestamp::from_millis(now_ms);
+            // Offset queued packet delivery timestamps to absolute clock inside bridge.
+            {
+                let mut b = bridge.borrow_mut();
+                for (t, _) in &mut b.to_client_lane0 {
+                    if *t < 100_000 {
+                        *t += now.as_micros();
+                    }
+                }
+                for (t, _) in &mut b.to_server_lane0 {
+                    if *t < 100_000 {
+                        *t += now.as_micros();
+                    }
+                }
+            }
+
+            // Mutate moving entities (0..6); keep entities 6..8 stationary!
+            for (idx, &ent) in ents.iter().enumerate().take(6) {
+                if rng.pct(50) {
+                    let w = pack_words_full(
+                        [
+                            idx as f64 * 2.0 + tick as f64 * 0.125,
+                            1.0,
+                            (tick % 7) as f64 * 0.25,
+                        ],
+                        (100 + (tick as u32 + idx as u32)) % 1000,
+                        ((tick as u32 * 3 + idx as u32) % 250) + 1,
+                        ((tick as u32 * 5 + idx as u32) % 250) + 1,
+                    );
+                    server
+                        .upsert_component(ent, comp_id, CompletedTick(tick), &w, false)
+                        .unwrap();
+                }
+            }
+            if tick % 7 == 0 {
+                let idx = (rng.next() as usize) % 8;
+                views[idx] = view_palette[(rng.next() as usize) % view_palette.len()];
+            }
+            if tick % 13 == 0 {
+                let idx = (rng.next() as usize) % 5; // flap entities 0..5
+                in_scope[idx] = !in_scope[idx];
+            }
+            if tick % 19 == 0 {
+                let idx = (rng.next() as usize) % 8;
+                if client.evict_local_baseline(ents[idx], comp_id) {
+                    let _ = client.request_baseline_resync(ents[idx], comp_id);
+                }
+            }
+
+            server.poll(now, PollBudget::default(), &mut s_evs);
+            client.poll(now, PollBudget::default(), &mut c_evs);
+            if client.session_id().is_some() && client.stage() == PeerStage::Loading {
+                client.signal_in_game().unwrap();
+            }
+            server
+                .broadcast_tick(
+                    CompletedTick(tick),
+                    now,
+                    |_, _, vis, cands| {
+                        for idx in 0..8usize {
+                            if in_scope[idx] {
+                                vis.push((ents[idx], views[idx]));
+                                cands.push(PriorityCandidate {
+                                    entity: ents[idx],
+                                    component: comp_id,
+                                    view: views[idx],
+                                    base_relevance: 500 + (idx as u32) * 100,
+                                    spawn_gen: 0,
+                                });
+                            }
+                        }
+                    },
+                    &mut noop,
+                )
+                .unwrap();
+        }
+
+        // Quiescence phase: disable loss/reordering, keep all 8 entities in scope at stable views
+        // (including promoting stationary entities to wide views!), and verify 100% exact convergence!
+        bridge.borrow_mut().chaos_enabled = false;
+        for tick in 161..=220u64 {
+            now_ms += 25; // advance past backoff retry intervals so dropped resyncs fire cleanly!
+            let now = Timestamp::from_millis(now_ms);
+            server.poll(now, PollBudget::default(), &mut s_evs);
+            client.poll(now, PollBudget::default(), &mut c_evs);
+            server
+                .broadcast_tick(
+                    CompletedTick(tick),
+                    now,
+                    |_, _, vis, cands| {
+                        for idx in 0..8usize {
+                            vis.push((ents[idx], views[idx]));
+                            cands.push(PriorityCandidate {
+                                entity: ents[idx],
+                                component: comp_id,
+                                view: views[idx],
+                                base_relevance: 1000,
+                                spawn_gen: 0,
+                            });
+                        }
+                    },
+                    &mut noop,
+                )
+                .unwrap();
+        }
+
+        let schema = schemas.get(comp_id).unwrap();
+        for (idx, &e) in ents.iter().enumerate() {
+            assert!(
+                client.is_entity_spawned(e),
+                "seed={seed:#x} entity {idx} must be spawned after quiescence"
+            );
+            let srv_w = server.shadow().latest_words(e, comp_id).unwrap();
+            let cli_w = client
+                .latest_component_words(e, comp_id)
+                .unwrap_or_else(|| {
+                    panic!(
+                        "seed={seed:#x} entity {idx} missing materialized baseline after quiescence"
+                    )
+                });
+            let mut rem = schema.fields_for_view(views[idx]);
+            while rem != 0 {
+                let f_idx = rem.trailing_zeros() as usize;
+                rem &= rem - 1;
+                let off = schema.field_word_offset(f_idx).unwrap();
+                let wc = usize::from(schema.fields()[f_idx].kind.word_count());
+                assert_eq!(
+                    &cli_w[off..off + wc],
+                    &srv_w[off..off + wc],
+                    "seed={seed:#x} entity {idx} field {f_idx} diverged under view {:?}",
+                    views[idx]
+                );
+            }
+        }
+    }
 }

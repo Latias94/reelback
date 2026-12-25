@@ -18,11 +18,13 @@ guaranteeing you never silently simulate from corrupted half-replayed state.
 
 Hashing every single frame with BLAKE3 is optional:
 
-- `digest_interval = 1`: hash every settled frame (strictest Mode A forensics).
-- `digest_interval = 8`: hash every 8th settled frame (~41% faster than per-frame hashing while
-  retaining exact cumulative prefix bisection and hot-join parity).
-- `digest_interval = 0`: skip periodic hashing (~876 µs/1000-frame P50, matching `ggrs 0.13` P50
-  and beating `ggrs` P99 by 17% with 0 heap allocations).
+- `digest_interval = 1`: hash every settled frame (exact single-frame Mode A forensics).
+- `digest_interval = 8`: hash every 8th settled frame (~41% faster than `ggrs + BLAKE3`, locating
+  the first divergent *sampled* tick via `SettledPrefixLog::locate_first_divergence`; replay the
+  preceding 8-tick window or switch to `digest_interval = 1` for single-frame isolation).
+- `digest_interval = 0`: skip periodic hashing (~876.5 µs P50 per 64-body 8-step rollback burst,
+  matching `ggrs 0.13` P50 and beating `ggrs` P99 by 17% with 0-alloc `BaryxHost3d` CoW
+  capture/restore).
 
 ## Mode B Three-Zone Reconciliation
 

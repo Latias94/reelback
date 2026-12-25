@@ -5,7 +5,8 @@ on:
     branches: [main]
     paths:
       - 'website/**'
-      - 'docs/*.md'
+      - 'docs/**'
+      - 'README.md'
       - 'crates/**'
       - 'src/**'
       - 'Cargo.toml'
@@ -75,8 +76,10 @@ jobs:
         env:
           RUSTDOCFLAGS: -D warnings
         run: |
-          cargo doc --locked --workspace --no-deps --all-features
-          cp -R target/doc website/dist/api
+          DOC_TARGET="${CARGO_TARGET_DIR:-target}"
+          cargo doc --locked --workspace --no-deps --all-features --target-dir "$DOC_TARGET"
+          rm -rf website/dist/api
+          cp -R "$DOC_TARGET/doc" website/dist/api
           test -s website/dist/api/reelback/index.html
           test -s website/dist/api/reelback_core/index.html
           test -s website/dist/api/reelback_wire/index.html

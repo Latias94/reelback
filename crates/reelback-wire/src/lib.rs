@@ -42,7 +42,8 @@ pub use schema::{
     encode_component_full, encode_component_full_prevalidated,
     encode_component_full_prevalidated_profiled, encode_component_full_profiled,
     mask_unused_high_bits, measure_component_delta, measure_component_full,
-    validate_component_words, validate_component_words_for_view,
+    validate_component_delta_without_baseline, validate_component_words,
+    validate_component_words_for_view,
 };
 
 #[cfg(feature = "alloc")]

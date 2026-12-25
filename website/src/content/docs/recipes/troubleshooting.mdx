@@ -31,8 +31,14 @@ fingerprint disagreed with the server during `ClientRoom::signal_in_game()`.
 
 ## Pinpointing Mode A Desyncs Across Architectures
 
-1. Enable `RollbackConfig::digest_interval = 1` (or `8`) and pass `RemoteDigestSample` into
+1. Enable `RollbackConfig::digest_interval = 1` for exact single-frame coverage (or `8` for
+   sampled coverage every 8th tick) and pass `RemoteDigestSample` into
    `RollbackSession::verify_remote_digest`.
-2. Read `DesyncReport::first_divergent_tick` from `SettledPrefixLog` bisection.
-3. With Tier-3 `DeterminismDiagnostics` (`reelback-baryx`), compare per-stage digests via
-   `first_divergent_stage` to isolate which physics pipeline stage diverged first.
+2. Note that `verify_remote_digest` sets `DesyncReport::first_divergent_tick = None` until prefix
+   bisection runs: exchange the peer's settled `(tick, cumulative_prefix)` slice and call
+   `session.settled_log().locate_first_divergence(&remote_prefixes)` to locate the earliest
+   divergent sampled tick (with `digest_interval > 1`, replay that interval at `digest_interval = 1`
+   to isolate the exact frame).
+3. With Tier-3 `DeterminismDiagnostics` (`reelback-baryx`), supply `sample.stage_digests` to
+   `verify_remote_digest` to populate `DesyncReport::first_divergent_stage` and isolate which
+   physics pipeline stage diverged first.

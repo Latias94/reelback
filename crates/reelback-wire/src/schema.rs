@@ -1126,6 +1126,61 @@ pub fn decode_component(
     }
 }
 
+/// Structurally validates a delta component record (`StateEncoding::FieldMask` or
+/// `StateEncoding::Residual`) WITHOUT a local baseline, enforcing framing, decode work budgets,
+/// full-field wire gates (bounds, `UnitI16`, `Quat32/62` sphere, `DyadicI64`, `SimF32`), and
+/// residual bit widths so malformed missing-baseline records fail whole-batch decode atomically.
+pub fn validate_component_delta_without_baseline(
+    schema: &ComponentSchema,
+    observer_view: ViewMask,
+    reader: &mut BitReader<'_>,
+    budget: &mut BudgetTracker,
+) -> Result<StateEncoding, DecodeError> {
+    budget.charge_record()?;
+    let mode = StateEncoding::from_bits(reader.read_bits(2)?)?;
+    if matches!(mode, StateEncoding::Full) {
+        return Err(DecodeError::SchemaMismatch);
+    }
+    let visible = schema.fields_for_view(observer_view);
+    let visible_count = visible.count_ones() as u8;
+    let compact_mask = if visible_count > 0 {
+        reader.read_bits_u64(visible_count)?
+    } else {
+        0
+    };
+    let dirty_count = compact_mask.count_ones();
+    if dirty_count > 0 {
+        budget.charge_work(dirty_count)?;
+        let mut scratch = [0u32; 2];
+        let mut rem = visible;
+        let mut compact_bit = 0u8;
+        while rem != 0 {
+            let idx = rem.trailing_zeros() as usize;
+            rem &= rem - 1;
+            let changed = ((compact_mask >> compact_bit) & 1) != 0;
+            compact_bit += 1;
+            if !changed {
+                continue;
+            }
+            let field = schema.fields.get(idx).ok_or(DecodeError::SchemaMismatch)?;
+            let width = schema.field_width(idx);
+            if mode == StateEncoding::Residual && field.kind.supports_residual() {
+                let is_absolute = reader.read_bool()?;
+                if is_absolute {
+                    read_field_full(field, width, reader, &mut scratch, 0)?;
+                } else if field.residual_bits != 0 {
+                    let _ = reader.read_bits(field.residual_bits)?;
+                } else {
+                    let _ = reader.read_var_u64(u64::MAX)?;
+                }
+            } else {
+                read_field_full(field, width, reader, &mut scratch, 0)?;
+            }
+        }
+    }
+    Ok(mode)
+}
+
 fn measure_field_full(
     field: &FieldDesc,
     words: &[u32],

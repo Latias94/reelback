@@ -26,4 +26,5 @@ This playground compiles `reelback-wire`, `reelback-core`, `reelback-simnet`, an
 3. **Tight-MTU Priority Anti-Starvation** — Streams 24 orbiting entities through
    `PriorityAccumulator` + `MtuStateDatagramPacker` + `NetDbgBitProfiler`.
    - Lower the **MTU** slider to `220 B` and watch unsent entities' priority halos grow until they
-     win transmission — proving zero starvation and ~32 bits/entity residual compression.
+     win transmission — proving zero starvation and ~32 bits/record residual component payload
+     (plus the 47 B per-record routing prefix and 14 B batch header).

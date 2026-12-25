@@ -187,16 +187,20 @@ host engine supports:
 | **Tier 2** | + `RollbackBackend` | Full transactional `RollbackSession` (off-ring `pre_plan_rescue`, `AbortDisposition`, `Poisoned` fail-closed guard) | Jolt (`StateRecorder`), Box2D v3, Rapier, custom deterministic steppers |
 | **Tier 3** | + `NonDestructiveReconcile`, `PortableCheckpoint`, `DeterminismDiagnostics` | Zero-wake sleeping-stack reconciliation, mid-match hot-join checkpoints (`BARYXWLD v1`), 6-stage desync bisection | First-party `reelback-baryx` (`BaryxHost2d` / `BaryxHost3d`) or custom engines |
 
-- **Transactional rescue invariant**: `RollbackSession::execute_plan` captures an off-ring rescue
-  snapshot before mutating your host world. Always implement `RollbackBackend::capture` / `restore`
-  to reuse pre-allocated snapshot slots (`recycle_slot`) so warm rollbacks allocate zero heap bytes.
+- **Transactional rescue invariant**: `RollbackSession::execute_reconcile` (and
+  `RollbackSession::execute_advance`) captures an off-ring `pre_plan_rescue` snapshot before
+  mutating your host world. Always implement `RollbackBackend::capture` / `restore` to reuse
+  pre-allocated snapshot slots (`recycle_slot`) so warm CoW physics captures and restores allocate
+  zero heap bytes.
 - **Zero-wake sleeping stacks (Mode B)**: In Tier-3 reconciliation, classify divergence via
   `classify_reconcile_zone` before touching physics bodies. Entities inside `ReconcileThresholds`
   return `ReconcileZone::SkipNoOp` and must never wake sleeping islands.
 - **Periodic hashing (`digest_interval`)**: For 60 Hz rollback arenas where per-frame BLAKE3 hashing
   is unnecessary overhead, set `RollbackConfig::digest_interval = 8` (hashes every 8th settled frame,
-  ~41% faster while retaining exact prefix bisection) or `0` to disable periodic hashing during
-  pure throughput runs.
+  ~41% faster than per-frame hashing while pinpointing the first divergent *sampled* tick via
+  `SettledPrefixLog::locate_first_divergence`; use `digest_interval = 1` or replay the 8-tick
+  window for exact single-frame bisection), or set `0` to disable periodic hashing during pure
+  throughput runs.
 
 ## Large Worlds, Interpolation & Teleport Hygiene
 
@@ -270,10 +274,12 @@ fn main() {
   as the `TelemetrySink` to `ServerRoom::broadcast_tick` for passive per-component bit budgets, or
   call `encode_component_delta_profiled` in debug tools to inspect exact bit cost per field index
   without adding a single branch to the unprofiled production encoder.
-- **Pre-reserve scratch buffers for 0-alloc ticks**: When driving `MtuStateDatagramPacker` directly
-  in tight server loops, call `peer.reserve_batch_ring_capacity(64)`, `priority.reserve_scratch(n)`,
-  `packer.reserve_candidates(n)`, `scoped.reserve_scratch(n)`, and
-  `StateBatchDecodeScratch::with_capacity(max_words)` once at startup.
+- **Pre-reserve scratch buffers & warm entity slots for 0-alloc ticks**: When driving
+  `MtuStateDatagramPacker` directly in tight server loops, call `peer.reserve_batch_ring_capacity(64)`,
+  `priority.reserve_scratch(n)`, `packer.reserve_candidates(n)`, `scoped.reserve_scratch(n)`, and
+  `StateBatchDecodeScratch::with_capacity(max_words)` once at startup, and call
+  `priority.warm_entity(entity, component)` when an entity spawns so even tight-MTU deferred ticks
+  perform strictly zero heap allocations.
 
 ## Common Pitfalls & Contract Reference
 

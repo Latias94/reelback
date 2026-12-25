@@ -48,8 +48,8 @@ and `cargo run --release -p reelback-stress --bin reelback_loadgen` (scale VOPR 
   `< 1e-20`, reserved codes, non-zero trailing bit padding, and quaternion sphere overflow.
 - **Single history ownership & transactional rollback.** `reelback-core` owns rollback history
   slots, frame/generation tags, and confirmation frontiers; the host owns the live world. Execute
-  rollbacks through `execute_plan` with off-ring rescue capture and typed `AbortDisposition`,
-  failing closed (`Poisoned` / `Halted`) if rescue fails.
+  rollbacks through `execute_reconcile` / `execute_advance` with off-ring rescue capture and typed
+  `AbortDisposition`, failing closed (`Poisoned` / `Halted`) if rescue fails.
 - **Semantic three-lane transport & ACK purity.** Route `InputAck`, `StateAck`, and
   `BaselineMissing` strictly on `Lane::UnreliableFast` (never `Lane::ReliableOrdered`). Keep smart
   transports free of software retransmission (zero double-ARQ) and keep fragment reassembly strictly

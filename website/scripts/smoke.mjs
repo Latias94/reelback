@@ -34,18 +34,18 @@ function assertRenderFinite() {
   }
 }
 
-// Scene 0: Mode B Authoritative Sync + Weak-WiFi Interpolation + Teleport + Baseline Heal
+// Scene 0: Mode B Authoritative Sync + Weak-WiFi Interpolation + Teleport + True End-to-End Heal
 assert.equal(api.init_scene(0), 1);
 assert.equal(api.set_network_params(120, 5, 340), 1);
-for (let t = 0; t < 140; t++) {
+for (let t = 0; t < 160; t++) {
   assert.equal(api.step_scene(), 1);
   if (t === 60) assert.equal(api.trigger_teleport(), 1);
   if (t === 85) assert.equal(api.trigger_baseline_evict(), 1);
 }
 assertRenderFinite();
-assert.equal(api.get_tick(), 140);
+assert.equal(api.get_tick(), 160);
 assert(api.get_bits_per_record_x100() > 0, 'Mode B profiler must record wire bits');
-assert(api.get_rollbacks() >= 1, 'Baseline eviction must trigger automatic Lane 0 heal');
+assert(api.get_rollbacks() >= 1, 'Baseline eviction must complete end-to-end Full recovery');
 console.log({
   scene: 'mode-b',
   tick: api.get_tick(),
@@ -54,7 +54,7 @@ console.log({
   heals: api.get_rollbacks(),
 });
 
-// Scene 1: Mode A Bit-Exact Rollback Arena
+// Scene 1: Mode A Bit-Exact Rollback Arena (must advance shared verified committed frontier!)
 assert.equal(api.init_scene(1), 1);
 assert.equal(api.set_network_params(90, 4, 1150), 1);
 for (let t = 0; t < 180; t++) {
@@ -62,30 +62,42 @@ for (let t = 0; t < 180; t++) {
   assert.equal(api.step_scene(), 1);
 }
 assertRenderFinite();
+assert.equal(api.get_digest_status(), 1, 'Mode A must reach verified BLAKE3 parity (not pending/stalled/desync)');
 assert.equal(api.get_digest_match(), 1, 'Mode A peers must maintain bit-exact BLAKE3 parity');
+assert(api.get_verified_tick() >= 60, `Mode A verified committed frontier stalled at ${api.get_verified_tick()}`);
 assert(api.get_rollbacks() > 0, 'Impaired Mode A arena must execute real rollback replays');
 console.log({
   scene: 'mode-a',
   tick: api.get_tick(),
+  verifiedTick: api.get_verified_tick(),
   replaySteps: api.get_rollbacks(),
   digestMatch: api.get_digest_match() === 1,
 });
 
-// Scene 2: Tight-MTU Priority Anti-Starvation Lab
+// Scene 2: Tight-MTU Priority Anti-Starvation Lab (600-tick endurance + bounded O(N) history!)
 assert.equal(api.init_scene(2), 1);
 assert.equal(api.set_network_params(0, 0, 280), 1);
-for (let t = 0; t < 120; t++) {
+for (let t = 0; t < 600; t++) {
   assert.equal(api.step_scene(), 1);
 }
 assertRenderFinite();
-assert(api.get_rollbacks() >= 3, 'Every entity must be sent >= 3 times under tight MTU (zero starvation)');
+assert(api.get_rollbacks() >= 20, 'Every entity must be sent >= 20 times in 600 ticks under tight MTU');
+assert(
+  api.get_priority_history_len() <= 24,
+  `PriorityLabSink history must remain O(N_entities) bounded (saw ${api.get_priority_history_len()})`,
+);
 assert(api.get_bits_per_record_x100() > 0 && api.get_bits_per_record_x100() < 8000);
 console.log({
   scene: 'mtu-priority',
   tick: api.get_tick(),
   minEntitySends: api.get_rollbacks(),
+  historyEntries: api.get_priority_history_len(),
   avgBits: (api.get_bits_per_record_x100() / 100).toFixed(2),
 });
 
+// Untrusted boundary checks: invalid scene ID + u32 overflow digest index must NEVER trap!
 assert.equal(api.init_scene(3), 0);
+assert.equal(api.get_digest_word(8), 0);
+assert.equal(api.get_digest_word(0x3fffffff), 0);
+assert.equal(api.get_digest_word(0xffffffff), 0);
 console.log(`ALL 3 REELBACK WASM SCENES PASSED (${(bytes.length / 1024).toFixed(1)} KiB).`);

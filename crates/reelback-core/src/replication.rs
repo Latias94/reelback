@@ -60,6 +60,8 @@ pub enum ReplicationError {
         /// Attempted record count.
         actual: usize,
     },
+    /// Two-phase `commit_prepared` did not match the peer or `batch_id` captured in `prepare_for_peer`.
+    PreparedBatchMismatch,
     /// Wire encoding or validation failure.
     Encode(EncodeError),
     /// Wire decoding failure.
@@ -91,6 +93,9 @@ impl fmt::Display for ReplicationError {
             }
             Self::BatchTooLarge { actual } => {
                 write!(f, "sent batch exceeds 64-record mask limit ({actual} > 64)")
+            }
+            Self::PreparedBatchMismatch => {
+                f.write_str("prepared batch does not match target peer or next batch_id")
             }
             Self::Encode(e) => write!(f, "replication encode error: {e}"),
             Self::Decode(e) => write!(f, "replication decode error: {e}"),

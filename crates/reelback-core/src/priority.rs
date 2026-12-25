@@ -3,13 +3,14 @@
 
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
+use core::ops::Bound;
 
 use reelback_wire::{
     BitReader, BitWriter, BudgetTracker, ComponentId, DecodeError, EncodeError, SchemaTable,
-    StateEncoding, ViewMask, decode_component,
+    StateEncoding, ViewMask, decode_component, validate_component_delta_without_baseline,
 };
 
-use crate::identity::{EntityKey, NetworkEntityId};
+use crate::identity::{EntityKey, NetworkEntityId, PeerId};
 use crate::replication::{
     MAX_RECORDS_PER_STATE_BATCH, PeerReplicationState, ReplicationError, SentRecordMeta,
     ShadowTable,
@@ -211,21 +212,53 @@ impl ScopedEntities {
     /// Iterates over all unacknowledged `Spawn` and `Despawn` commands in deterministic `EntityKey`
     /// order so callers can filter out already-transmitted commands before applying count/byte caps.
     pub fn iter_pending_commands(&self) -> impl Iterator<Item = ScopeLifecycleCmd> + '_ {
-        self.entries
-            .iter()
-            .filter_map(|(&entity, &phase)| match phase {
-                ScopedEntityPhase::PendingSpawn { spawn_gen, view } => {
-                    Some(ScopeLifecycleCmd::Spawn {
-                        entity,
-                        spawn_gen,
-                        view,
-                    })
-                }
-                ScopedEntityPhase::PendingDespawn { spawn_gen } => {
-                    Some(ScopeLifecycleCmd::Despawn { entity, spawn_gen })
-                }
-                ScopedEntityPhase::Active { .. } => None,
-            })
+        self.iter_pending_commands_from(None)
+    }
+
+    /// Iterates over all unacknowledged `Spawn` and `Despawn` commands starting strictly after
+    /// `after` and wrapping around in deterministic `EntityKey` order, preventing starvation when
+    /// low-key entities flap rapidly under tight `max_lifecycle_cmds_per_tick` caps.
+    pub fn iter_pending_commands_from(
+        &self,
+        after: Option<EntityKey>,
+    ) -> impl Iterator<Item = ScopeLifecycleCmd> + '_ {
+        let map_entry = |(&entity, &phase): (&EntityKey, &ScopedEntityPhase)| match phase {
+            ScopedEntityPhase::PendingSpawn { spawn_gen, view } => Some(ScopeLifecycleCmd::Spawn {
+                entity,
+                spawn_gen,
+                view,
+            }),
+            ScopedEntityPhase::PendingDespawn { spawn_gen } => {
+                Some(ScopeLifecycleCmd::Despawn { entity, spawn_gen })
+            }
+            ScopedEntityPhase::Active { .. } => None,
+        };
+        let (tail, head) = match after {
+            Some(cursor) => (
+                self.entries
+                    .range((Bound::Excluded(cursor), Bound::Unbounded)),
+                Some(
+                    self.entries
+                        .range((Bound::Unbounded, Bound::Included(cursor))),
+                ),
+            ),
+            None => (self.entries.range(..), None),
+        };
+        tail.chain(head.into_iter().flatten()).filter_map(map_entry)
+    }
+
+    /// Removes a `PendingDespawn` entry that was never transmitted to the peer (e.g. an entity
+    /// entered `PendingSpawn` and exited before any `Spawn` or prior generation was ever sent).
+    pub fn cancel_unsent_despawn(&mut self, entity: EntityKey) -> bool {
+        if matches!(
+            self.entries.get(&entity),
+            Some(ScopedEntityPhase::PendingDespawn { .. })
+        ) {
+            self.entries.remove(&entity);
+            true
+        } else {
+            false
+        }
     }
 
     /// Collects unacknowledged `Spawn` and `Despawn` commands into caller-reused `out`
@@ -430,10 +463,17 @@ impl PriorityAccumulator {
         self.scratch.sort_unstable_by(|a, b| {
             b.accumulated_priority
                 .cmp(&a.accumulated_priority)
+                .then_with(|| b.ticks_unsent.cmp(&a.ticks_unsent))
                 .then_with(|| a.entity.cmp(&b.entity))
                 .then_with(|| a.component.cmp(&b.component))
         });
         &self.scratch
+    }
+
+    /// Pre-warms a persistent map entry for `(entity, component)` so tight-MTU deferred ticks
+    /// perform strictly zero heap allocations even on the first deferral.
+    pub fn warm_entity(&mut self, entity: EntityKey, component: ComponentId) {
+        self.entries.entry((entity, component)).or_default();
     }
 
     /// Ranks already-deduplicated candidates by projected priority `(stored + base_relevance)`
@@ -456,6 +496,7 @@ impl PriorityAccumulator {
         self.scratch.sort_unstable_by(|a, b| {
             b.accumulated_priority
                 .cmp(&a.accumulated_priority)
+                .then_with(|| b.ticks_unsent.cmp(&a.ticks_unsent))
                 .then_with(|| a.entity.cmp(&b.entity))
                 .then_with(|| a.component.cmp(&b.component))
         });
@@ -512,6 +553,7 @@ impl PriorityAccumulator {
 
 fn dedup_candidates_in_place(cands: &mut Vec<PriorityCandidate>) {
     if cands.len() <= 1 {
+        cands.retain(|c| c.view != ViewMask::NONE);
         return;
     }
     cands.sort_unstable_by(|a, b| {
@@ -535,11 +577,9 @@ fn dedup_candidates_in_place(cands: &mut Vec<PriorityCandidate>) {
                 if next.spawn_gen > cur.spawn_gen {
                     cur.spawn_gen = next.spawn_gen;
                 }
-                // Conservative view intersection if duplicates disagreed on view; keeps identical views untouched.
-                let inter = ViewMask(cur.view.0 & next.view.0);
-                if inter != ViewMask::NONE {
-                    cur.view = inter;
-                }
+                // Strict order-independent view intersection; disjoint views collapse to NONE
+                // and are removed below so hidden fields are never leaked.
+                cur.view = ViewMask(cur.view.0 & next.view.0);
             }
         } else {
             write += 1;
@@ -551,6 +591,7 @@ fn dedup_candidates_in_place(cands: &mut Vec<PriorityCandidate>) {
         }
     }
     cands.truncate(write + 1);
+    cands.retain(|c| c.view != ViewMask::NONE);
 }
 
 /// Summary of one MTU-bounded state batch datagram produced by [`MtuStateDatagramPacker`].
@@ -590,6 +631,8 @@ pub struct MtuStateDatagramPacker {
     metas_scratch: Vec<SentRecordMeta>,
     telemetry_scratch: Vec<PreparedRecordTelemetry>,
     candidates_scratch: Vec<PriorityCandidate>,
+    prepared_binding: Option<(PeerId, u32)>,
+    deferred_ready: bool,
 }
 
 impl MtuStateDatagramPacker {
@@ -600,6 +643,8 @@ impl MtuStateDatagramPacker {
             metas_scratch: Vec::with_capacity(MAX_RECORDS_PER_STATE_BATCH),
             telemetry_scratch: Vec::with_capacity(MAX_RECORDS_PER_STATE_BATCH),
             candidates_scratch: Vec::new(),
+            prepared_binding: None,
+            deferred_ready: false,
         }
     }
 
@@ -622,7 +667,8 @@ impl MtuStateDatagramPacker {
     /// into `out_buf` within `max_unreliable_payload`, and stamps `peer.peek_next_batch_id()`
     /// WITHOUT mutating `peer`'s `SentBatchRing` or resetting `priority` yet.
     ///
-    /// Call [`Self::commit_prepared`] once the transport accepts the datagram, or
+    /// Call [`Self::commit_prepared`] once the transport accepts the datagram,
+    /// [`Self::commit_deferred_only`] when `record_count == 0 && deferred_count > 0`, or
     /// [`Self::discard_prepared`] if `try_send` rejects with `WouldBlock`.
     #[allow(clippy::too_many_arguments)]
     pub fn prepare_for_peer(
@@ -636,22 +682,14 @@ impl MtuStateDatagramPacker {
         max_unreliable_payload: usize,
         out_buf: &mut [u8],
     ) -> Result<PackedBatchSummary, ReplicationError> {
+        self.prepared_binding = None;
+        self.deferred_ready = false;
         self.metas_scratch.clear();
         self.telemetry_scratch.clear();
         self.candidates_scratch.clear();
 
-        let mtu = max_unreliable_payload.min(out_buf.len());
-        if mtu < STATE_BATCH_HEADER_BYTES {
-            return Ok(PackedBatchSummary {
-                batch_id: 0,
-                record_count: 0,
-                bytes_written: 0,
-                deferred_count: candidates.len(),
-                oversized_count: candidates.len(),
-            });
-        }
-
-        // 1. Collect only dirty candidates and deduplicate repeated `(entity, component)` keys.
+        // 1. Collect only dirty candidates and deduplicate repeated `(entity, component)` keys
+        //    BEFORE checking MTU so clean confirmed entities are never misreported as oversized.
         for &cand in candidates {
             if cand.view != ViewMask::NONE
                 && peer.needs_send(shadow, cand.entity, cand.component, cand.view)
@@ -667,6 +705,19 @@ impl MtuStateDatagramPacker {
                 bytes_written: 0,
                 deferred_count: 0,
                 oversized_count: 0,
+            });
+        }
+
+        let mtu = max_unreliable_payload.min(out_buf.len());
+        if mtu < STATE_BATCH_HEADER_BYTES {
+            self.deferred_ready = true;
+            let count = self.candidates_scratch.len();
+            return Ok(PackedBatchSummary {
+                batch_id: 0,
+                record_count: 0,
+                bytes_written: 0,
+                deferred_count: count,
+                oversized_count: count,
             });
         }
 
@@ -713,10 +764,19 @@ impl MtuStateDatagramPacker {
                     oversized += 1;
                     continue;
                 }
-                Err(e) => return Err(e),
+                Err(e) => {
+                    self.discard_prepared();
+                    return Err(e);
+                }
             };
             let bits_written = writer.bits_written() as u32;
-            let payload_len = writer.finish()?;
+            let payload_len = match writer.finish() {
+                Ok(len) => len,
+                Err(e) => {
+                    self.discard_prepared();
+                    return Err(e.into());
+                }
+            };
             let total_rec_bytes = STATE_RECORD_PREFIX_BYTES.saturating_add(payload_len);
             if total_rec_bytes > max_single_budget || payload_len > usize::from(u16::MAX) {
                 deferred += 1;
@@ -758,6 +818,7 @@ impl MtuStateDatagramPacker {
         }
 
         if self.metas_scratch.is_empty() {
+            self.deferred_ready = deferred > 0;
             return Ok(PackedBatchSummary {
                 batch_id: 0,
                 record_count: 0,
@@ -777,6 +838,8 @@ impl MtuStateDatagramPacker {
             h[6..14].copy_from_slice(&tick.get().to_le_bytes());
             hdr.copy_from_slice(&h);
         }
+        self.prepared_binding = Some((peer.peer(), batch_id));
+        self.deferred_ready = true;
 
         Ok(PackedBatchSummary {
             batch_id,
@@ -787,27 +850,48 @@ impl MtuStateDatagramPacker {
         })
     }
 
-    /// Phase 2 (commit): registers the prepared batch in `peer`'s `SentBatchRing`, resets sent
-    /// record priority, and commits one tick of starvation debt for deferred records.
+    /// Phase 2 (commit): verifies that `(peer.peer(), peer.peek_next_batch_id())` still matches
+    /// the prepared datagram, registers the batch in `peer`'s `SentBatchRing`, resets sent record
+    /// priority, and commits one tick of starvation debt for deferred records.
     pub fn commit_prepared(
         &mut self,
         peer: &mut PeerReplicationState,
         priority: &mut PriorityAccumulator,
     ) -> Result<u32, ReplicationError> {
-        if self.metas_scratch.is_empty() {
+        let Some((expected_peer, expected_batch_id)) = self.prepared_binding else {
             return Ok(0);
+        };
+        if peer.peer() != expected_peer || peer.peek_next_batch_id() != expected_batch_id {
+            self.discard_prepared();
+            return Err(ReplicationError::PreparedBatchMismatch);
         }
-        priority.commit_deferred_and_sent(&self.candidates_scratch, &self.metas_scratch);
         let batch_id = peer.record_sent_batch_slice(&self.metas_scratch)?;
+        priority.commit_deferred_and_sent(&self.candidates_scratch, &self.metas_scratch);
+        self.prepared_binding = None;
+        self.deferred_ready = false;
         self.metas_scratch.clear();
         Ok(batch_id)
+    }
+
+    /// Phase 2 (zero-record deferred tick): when [`Self::prepare_for_peer`] packed zero records
+    /// because all dirty candidates exceeded the current MTU, commits one tick of priority debt
+    /// without consuming a `SentBatchRing` slot.
+    pub fn commit_deferred_only(&mut self, priority: &mut PriorityAccumulator) {
+        if self.deferred_ready && self.prepared_binding.is_none() {
+            priority.commit_deferred_and_sent(&self.candidates_scratch, &[]);
+            self.deferred_ready = false;
+            self.candidates_scratch.clear();
+        }
     }
 
     /// Phase 2 (abort): clears prepared metadata after transport backpressure without resetting
     /// priority or consuming a `SentBatchRing` slot.
     pub fn discard_prepared(&mut self) {
+        self.prepared_binding = None;
+        self.deferred_ready = false;
         self.metas_scratch.clear();
         self.telemetry_scratch.clear();
+        self.candidates_scratch.clear();
     }
 
     /// Convenience one-step pack + commit for standalone callers (immediately commits batch &
@@ -840,6 +924,8 @@ impl MtuStateDatagramPacker {
             for t in &self.telemetry_scratch {
                 on_record_encoded(t.component, t.encoding, t.bits_written);
             }
+        } else if summary.deferred_count > 0 {
+            self.commit_deferred_only(priority);
         }
         Ok(summary)
     }
@@ -962,6 +1048,7 @@ pub fn decode_state_batch_datagram(
     sink: &mut impl StateBatchSink,
 ) -> Result<(DecodedBatchHeader, u64), DecodeError> {
     budget.check_datagram_len(datagram.len())?;
+    budget.charge_message()?;
     if datagram.len() < STATE_BATCH_HEADER_BYTES {
         return Err(DecodeError::UnexpectedEof);
     }
@@ -977,6 +1064,9 @@ pub fn decode_state_batch_datagram(
         return Err(DecodeError::BudgetExceeded);
     }
     let batch_id = read_u32_le(datagram, 2)?;
+    if batch_id == 0 {
+        return Err(DecodeError::ValueOutOfRange);
+    }
     let tick = CompletedTick(read_u64_le(datagram, 6)?);
     let header = DecodedBatchHeader {
         batch_id,
@@ -1006,11 +1096,13 @@ pub fn decode_state_batch_datagram(
         if record_rev == 0 {
             return Err(DecodeError::ValueOutOfRange);
         }
-        let view = ViewMask(
-            *datagram
-                .get(cursor + 44)
-                .ok_or(DecodeError::UnexpectedEof)?,
-        );
+        let raw_view = *datagram
+            .get(cursor + 44)
+            .ok_or(DecodeError::UnexpectedEof)?;
+        if raw_view == 0 || (raw_view & !ViewMask::ALL.0) != 0 {
+            return Err(DecodeError::ValueOutOfRange);
+        }
+        let view = ViewMask(raw_view);
         let payload_len = usize::from(read_u16_le(datagram, cursor + 45)?);
         let payload_end = prefix_end
             .checked_add(payload_len)
@@ -1032,6 +1124,9 @@ pub fn decode_state_batch_datagram(
 
         scratch.baseline_words.clear();
         let has_base = if matches!(mode, StateEncoding::Full) {
+            if base_rev != 0 {
+                return Err(DecodeError::ValueOutOfRange);
+            }
             false
         } else if base_rev == 0 {
             return Err(DecodeError::ValueOutOfRange);
@@ -1040,7 +1135,12 @@ pub fn decode_state_batch_datagram(
         };
 
         if !matches!(mode, StateEncoding::Full) && !has_base {
-            budget.charge_record()?;
+            // Structurally validate the missing-baseline delta record end-to-end (masks, field
+            // wire gates, decode work budget, and trailing bit padding) to preserve whole-batch
+            // atomicity against malformed payloads.
+            let mut reader = BitReader::new(payload);
+            let _ = validate_component_delta_without_baseline(schema, view, &mut reader, budget)?;
+            reader.finish()?;
             scratch.staged_records.push(StagedRecord {
                 rec_idx,
                 entity,

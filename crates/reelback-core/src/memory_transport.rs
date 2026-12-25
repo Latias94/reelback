@@ -13,7 +13,7 @@
 
 use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, VecDeque};
-use alloc::rc::Rc;
+use alloc::rc::{Rc, Weak};
 use alloc::vec::Vec;
 use core::cell::RefCell;
 
@@ -282,10 +282,13 @@ pub struct InMemoryServerDriver {
 
 /// Handle cloned from [`InMemoryServerDriver::connector`] allowing local Host clients to attach
 /// even after [`InMemoryServerDriver`] has been moved into a [`crate::TransportMux`].
+///
+/// Holds a [`Weak`] reference to the server's [`AuthHook`] so an [`AuthHook`] inspecting or
+/// holding an [`InMemoryConnector`] can never create a strong `Rc` reference cycle.
 #[derive(Clone)]
 pub struct InMemoryConnector {
     hub: Rc<RefCell<InMemoryHub>>,
-    auth: Rc<RefCell<Box<dyn AuthHook>>>,
+    auth: Weak<RefCell<Box<dyn AuthHook>>>,
 }
 
 impl InMemoryConnector {
@@ -321,7 +324,14 @@ impl InMemoryConnector {
 
         // 2. Invoke external AuthHook with ZERO borrow held on `hub` (prevents RefCell panic!).
         let auth_result = {
-            let Ok(mut auth) = self.auth.try_borrow_mut() else {
+            let Some(auth_rc) = self.auth.upgrade() else {
+                return Self::rejected_client(
+                    Rc::clone(&self.hub),
+                    session_id,
+                    DisconnectReason::TransportFault(2),
+                );
+            };
+            let Ok(mut auth) = auth_rc.try_borrow_mut() else {
                 return Self::rejected_client(
                     Rc::clone(&self.hub),
                     session_id,
@@ -465,7 +475,7 @@ impl InMemoryServerDriver {
     pub fn connector(&self) -> InMemoryConnector {
         InMemoryConnector {
             hub: Rc::clone(&self.hub),
-            auth: Rc::clone(&self.auth),
+            auth: Rc::downgrade(&self.auth),
         }
     }
 
@@ -541,9 +551,7 @@ impl TransportDriver for InMemoryServerDriver {
                 };
                 let cost = front.byte_cost();
                 if emitted_events >= budget.max_events
-                    || (emitted_events > 0
-                        && cost > 0
-                        && emitted_bytes.saturating_add(cost) > budget.max_bytes)
+                    || (cost > 0 && emitted_bytes.saturating_add(cost) > budget.max_bytes)
                 {
                     has_pending_work = true;
                     next_cursor = idx;
@@ -783,9 +791,7 @@ impl TransportDriver for InMemoryClientDriver {
             while let Some(front) = sess.to_client_events.front() {
                 let cost = front.byte_cost();
                 if emitted_events >= budget.max_events
-                    || (emitted_events > 0
-                        && cost > 0
-                        && emitted_bytes.saturating_add(cost) > budget.max_bytes)
+                    || (cost > 0 && emitted_bytes.saturating_add(cost) > budget.max_bytes)
                 {
                     has_pending_work = true;
                     break;

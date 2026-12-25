@@ -164,6 +164,11 @@ class NetcodeLab extends HTMLElement {
       actionBtn.hidden = sceneId === 2;
       evictBtn.hidden = !meta.showEvict || mini;
       if (hintEl) hintEl.textContent = meta.hint;
+      // Disable inactive network controls per scenario so UI sliders always reflect live state.
+      if (presetSel) presetSel.disabled = sceneId === 2;
+      if (rttSlider) rttSlider.disabled = sceneId === 2;
+      if (lossSlider) lossSlider.disabled = sceneId === 2;
+      if (mtuSlider) mtuSlider.disabled = sceneId === 1;
     };
 
     const syncTelemetry = () => {
@@ -171,9 +176,13 @@ class NetcodeLab extends HTMLElement {
       q('[data-rtt]').textContent = sceneId === 2 ? '0 ms' : `${api.get_rtt_ms()} ms`;
       const bitsX100 = api.get_bits_per_record_x100();
       q('[data-bits]').textContent =
-        sceneId === 1 ? '9 B/input' : `${(bitsX100 / 100).toFixed(1)} b/e`;
+        sceneId === 1 ? '9 B/input' : `${(bitsX100 / 100).toFixed(1)} b/rec`;
       q('[data-metric]').textContent = String(api.get_rollbacks());
-      const matchBadge = sceneId === 1 ? (api.get_digest_match() ? 'OK ' : 'DESYNC ') : '';
+      let matchBadge = '';
+      if (sceneId === 1) {
+        const st = typeof api.get_digest_status === 'function' ? api.get_digest_status() : api.get_digest_match();
+        matchBadge = st === 1 ? 'OK ' : st === 0 ? 'SYNC ' : st === 3 ? 'STALL ' : 'DESYNC ';
+      }
       q('[data-digest]').textContent =
         matchBadge + hex(api.get_digest_hi()).slice(0, 6) + hex(api.get_digest_lo()).slice(0, 4);
     };
@@ -192,6 +201,13 @@ class NetcodeLab extends HTMLElement {
 
     const loadScene = (id) => {
       sceneId = Number(id) || 0;
+      const rtt = Number(rttSlider?.value ?? 120);
+      const loss = Number(lossSlider?.value ?? 5);
+      const mtu = Number(mtuSlider?.value ?? 340);
+      if (q('[data-rtt-val]')) q('[data-rtt-val]').textContent = `${rtt} ms`;
+      if (q('[data-loss-val]')) q('[data-loss-val]').textContent = `${loss}%`;
+      if (q('[data-mtu-val]')) q('[data-mtu-val]').textContent = `${mtu} B`;
+      api.set_network_params(rtt, loss, mtu);
       api.init_scene(sceneId);
       syncSceneChrome();
       paint(canvas, api, sceneId);

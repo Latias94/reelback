@@ -576,6 +576,7 @@ fn check_m4_priority_packer_decode_and_interp_zero_alloc() {
             .upsert(&table, e, comp_id, CompletedTick(0), &w, false)
             .unwrap();
         sink.baselines.insert((e, comp_id), (rev, w.to_vec()));
+        priority.warm_entity(e, comp_id);
         interp.push_sample(
             e,
             InterpTransformSample {
@@ -632,12 +633,12 @@ fn check_m4_priority_packer_decode_and_interp_zero_alloc() {
                     &mut priority,
                     &candidates,
                     CompletedTick(tick),
-                    1200,
+                    280, // tight MTU: forces continuous deferred_count > 0 every tick!
                     &mut datagram,
                     |_, _, _| {},
                 )
                 .unwrap();
-            assert_eq!(summary.record_count, 8);
+            assert!(summary.record_count > 0 && summary.deferred_count > 0);
             let mut budget = BudgetTracker::new(DecodeBudget::default());
             sink.applied_count = 0;
             let (hdr, mask) = decode_state_batch_datagram(
@@ -648,8 +649,8 @@ fn check_m4_priority_packer_decode_and_interp_zero_alloc() {
                 &mut sink,
             )
             .unwrap();
-            assert_eq!(sink.applied_count, 8);
-            assert_eq!(peer.on_state_ack(hdr.batch_id, mask), 8);
+            assert_eq!(sink.applied_count, summary.record_count);
+            assert_eq!(peer.on_state_ack(hdr.batch_id, mask), summary.record_count);
 
             for (idx, &e) in entities.iter().enumerate() {
                 assert!(interp.push_sample(

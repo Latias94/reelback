@@ -60,8 +60,8 @@ html:has(.splash) .content-panel { border: 0; }
 .signal::before { content: ''; display: inline-block; width: 7px; height: 7px; border-radius: 50%; background: currentColor; margin-right: .45rem; }
 .lab button, .lab select { color: #e8faf7; padding: .42rem .72rem; border-color: #2f4e5e; background: #102430; font-size: .83rem; }
 .lab select { max-width: 100%; }
-.lab button:disabled { opacity: .5; cursor: default; }
-.lab button:enabled:hover, .lab select:hover { border-color: #5eead4; filter: brightness(1.16); }
+.lab button:disabled, .lab select:disabled, .lab input:disabled { opacity: .42; cursor: not-allowed; }
+.lab button:enabled:hover, .lab select:enabled:hover { border-color: #5eead4; filter: brightness(1.16); }
 .rate { margin-left: auto; color: #94b5c2; }
 .viewport { position: relative; background: radial-gradient(ellipse at 50% 52%,#0f2936,#070e17 78%); }
 .lab canvas { display: block; height: clamp(19rem,52vh,32rem); width: 100%; touch-action: none; cursor: crosshair; }
