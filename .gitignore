@@ -2,6 +2,10 @@
 /repo-ref
 /target-*/
 /benchmarks/compare/target/
+/tools/wasm32-golden/target/
+/fuzz/target/
+/fuzz/artifacts/
+/fuzz/corpus/
 # Capture benchmarks/compare/Cargo.lock with each comparison run and rerun with --locked.
 Cargo.lock.bak
 *.log

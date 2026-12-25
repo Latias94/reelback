@@ -1206,3 +1206,415 @@ fn e2e_m4_listen_server_host_and_impaired_remote_client_converge_under_single_mu
         );
     }
 }
+
+#[test]
+fn e2e_m5_mid_match_hot_join_baryx_bulk_and_reconnect_isolation() {
+    use reelback::core::{PeerStage, PortableCheckpoint, ServerRoomEvent};
+    use reelback::wire::StateEncoding;
+
+    // AuthHook that reads a 4-byte little-endian PeerId from auth_payload so a reconnecting
+    // client can legitimately reclaim the same logical PeerId on a fresh SessionId.
+    struct FixedPeerAuthHook;
+    impl reelback::core::AuthHook for FixedPeerAuthHook {
+        fn authenticate(&mut self, auth_payload: &[u8]) -> Result<PeerId, u16> {
+            let bytes: [u8; 4] = auth_payload.try_into().map_err(|_| 401u16)?;
+            Ok(PeerId(u32::from_le_bytes(bytes)))
+        }
+    }
+
+    let (schemas, comp_id) = build_schemas();
+    let preset = RoomPreset::authoritative_action(0x5A5A);
+    let mem = InMemoryServerDriver::new(InMemoryConfig::default(), FixedPeerAuthHook);
+    let connector = mem.connector();
+
+    let mut server = ServerRoom::new(schemas.clone(), preset.server_room_config());
+    server.add_driver(Box::new(mem));
+
+    // Build authoritative 3D physics world + Peer 1 mirror world from tick 0.
+    let (mut srv_phys, actor, crate_a, crate_b) = build_mode_b_host();
+    let (mut p1_phys, _, _, _) = build_mode_b_host();
+    let tracked = [actor, crate_a, crate_b];
+
+    let sync_phys_to_shadow =
+        |phys: &BaryxHost3d<ModeBDriver>, srv: &mut ServerRoom, tick: CompletedTick| {
+            for &ent in &tracked {
+                let bid = phys.body_id(ent).unwrap();
+                let tf = phys.world().body_transform(bid).unwrap();
+                let words = pack_dyadic_i64_words([
+                    q_abs_from_f64(f64::from(tf.p.x), POS_AXIS.frac_bits).unwrap(),
+                    q_abs_from_f64(f64::from(tf.p.y), POS_AXIS.frac_bits).unwrap(),
+                    q_abs_from_f64(f64::from(tf.p.z), POS_AXIS.frac_bits).unwrap(),
+                ]);
+                srv.upsert_component(ent, comp_id, tick, &words, false)
+                    .unwrap();
+            }
+        };
+
+    // Connect Peer 1 at tick 0.
+    let mut p1_client = ClientRoom::new(
+        connector.connect_local_client(1u32.to_le_bytes().to_vec()),
+        schemas.clone(),
+        preset.client_room_config(),
+    );
+    let mut s_evs = Vec::new();
+    let mut c1_evs = Vec::new();
+    let mut prof = NetDbgBitProfiler::new();
+    let mut now_us = 16_667u64;
+
+    server.poll(
+        Timestamp::from_micros(now_us),
+        PollBudget::default(),
+        &mut s_evs,
+    );
+    p1_client.poll(
+        Timestamp::from_micros(now_us),
+        PollBudget::default(),
+        &mut c1_evs,
+    );
+    p1_client.signal_in_game().unwrap();
+    now_us += 16_667;
+    server.poll(
+        Timestamp::from_micros(now_us),
+        PollBudget::default(),
+        &mut s_evs,
+    );
+    assert_eq!(server.in_game_peer_count(), 1);
+
+    // Phase 1 (ticks 0..90): Authoritative server & Peer 1 simulate 90 ticks of real 3D physics.
+    for t in 0..90u64 {
+        let input = if t < 60 { 12i8 } else { -6i8 };
+        srv_phys.step(BeforeFrame(t), &[input]).unwrap();
+        p1_phys.step(BeforeFrame(t), &[input]).unwrap();
+        sync_phys_to_shadow(&srv_phys, &mut server, CompletedTick(t));
+        now_us += 16_667;
+        let now = Timestamp::from_micros(now_us);
+        server.poll(now, PollBudget::default(), &mut s_evs);
+        let _ = server
+            .broadcast_tick(
+                CompletedTick(t),
+                now,
+                |_, _, vis, cands| {
+                    for &ent in &tracked {
+                        vis.push((ent, ViewMask::PUBLIC));
+                        cands.push(PriorityCandidate {
+                            entity: ent,
+                            component: comp_id,
+                            view: ViewMask::PUBLIC,
+                            base_relevance: 2000,
+                            spawn_gen: 0,
+                        });
+                    }
+                },
+                &mut prof,
+            )
+            .unwrap();
+        p1_client.poll(now, PollBudget::default(), &mut c1_evs);
+    }
+    assert_eq!(
+        srv_phys.state_digest().unwrap(),
+        p1_phys.state_digest().unwrap()
+    );
+
+    // Phase 2 (tick 90): Peer 2 joins MID-MATCH! Server exports `BARYXWLD v1` portable checkpoint
+    // over `Lane::ReliableBulk` (`send_app_message`).
+    let mut p2_client_old = ClientRoom::new(
+        connector.connect_local_client(2u32.to_le_bytes().to_vec()),
+        schemas.clone(),
+        preset.client_room_config(),
+    );
+    let mut c2_evs = Vec::new();
+    for _ in 0..3 {
+        now_us += 16_667;
+        let now = Timestamp::from_micros(now_us);
+        server.poll(now, PollBudget::default(), &mut s_evs);
+        p2_client_old.poll(now, PollBudget::default(), &mut c2_evs);
+        if p2_client_old.session_id().is_some() && p2_client_old.stage() == PeerStage::Loading {
+            let _ = p2_client_old.signal_in_game();
+        }
+    }
+    assert_eq!(server.in_game_peer_count(), 2);
+    let p2_old_sid = server
+        .in_game_peers()
+        .find_map(|(sid, pid)| (pid == PeerId(2)).then_some(sid))
+        .expect("Peer 2 InGame session");
+
+    let mut ckpt_v1 = Vec::new();
+    srv_phys.encode_checkpoint(&mut ckpt_v1).unwrap();
+    assert!(!ckpt_v1.is_empty());
+    server
+        .send_app_message(p2_old_sid, Lane::ReliableBulk, &ckpt_v1)
+        .unwrap();
+
+    let (mut p2_phys, _, _, _) = build_mode_b_host();
+    let mut p2_applied_bulk = false;
+    now_us += 16_667;
+    let now = Timestamp::from_micros(now_us);
+    server.poll(now, PollBudget::default(), &mut s_evs);
+    c2_evs.clear();
+    p2_client_old.poll(now, PollBudget::default(), &mut c2_evs);
+    for ev in &c2_evs {
+        if let ClientRoomEvent::AppMessageReceived {
+            lane: Lane::ReliableBulk,
+            payload,
+        } = ev
+        {
+            p2_phys.decode_checkpoint(payload).unwrap();
+            p2_applied_bulk = true;
+        }
+    }
+    assert!(
+        p2_applied_bulk,
+        "Peer 2 must receive BARYXWLD v1 over Lane::ReliableBulk"
+    );
+    assert_eq!(
+        p2_phys.state_digest().unwrap(),
+        srv_phys.state_digest().unwrap(),
+        "hot-joined Peer 2 must match server digest immediately after bulk checkpoint"
+    );
+
+    // Simulate ticks 90..140 with all 3 worlds + ServerRoom compact replication.
+    let mut p2_residual_count = 0usize;
+    for t in 90..140u64 {
+        let input = if t % 20 < 10 { 9i8 } else { -4i8 };
+        srv_phys.step(BeforeFrame(t), &[input]).unwrap();
+        p1_phys.step(BeforeFrame(t), &[input]).unwrap();
+        p2_phys.step(BeforeFrame(t), &[input]).unwrap();
+        sync_phys_to_shadow(&srv_phys, &mut server, CompletedTick(t));
+        now_us += 16_667;
+        let now = Timestamp::from_micros(now_us);
+        server.poll(now, PollBudget::default(), &mut s_evs);
+        let _ = server
+            .broadcast_tick(
+                CompletedTick(t),
+                now,
+                |_, _, vis, cands| {
+                    for &ent in &tracked {
+                        vis.push((ent, ViewMask::PUBLIC));
+                        cands.push(PriorityCandidate {
+                            entity: ent,
+                            component: comp_id,
+                            view: ViewMask::PUBLIC,
+                            base_relevance: 2000,
+                            spawn_gen: 0,
+                        });
+                    }
+                },
+                &mut prof,
+            )
+            .unwrap();
+        p1_client.poll(now, PollBudget::default(), &mut c1_evs);
+        c2_evs.clear();
+        p2_client_old.poll(now, PollBudget::default(), &mut c2_evs);
+        for ev in &c2_evs {
+            if let ClientRoomEvent::ComponentUpdated {
+                encoding: StateEncoding::Residual,
+                ..
+            } = ev
+            {
+                p2_residual_count += 1;
+            }
+        }
+    }
+    assert_eq!(
+        p2_phys.state_digest().unwrap(),
+        srv_phys.state_digest().unwrap()
+    );
+    assert!(
+        p2_residual_count > 10,
+        "hot-joined Peer 2 must transition into Residual compact deltas"
+    );
+
+    // Phase 3 (tick 140): Verify BOTH (a) active duplicate-PeerId hijack rejection (409) AND
+    // (b) clean disconnect -> reconnect with the SAME PeerId(2) on a BRAND NEW SessionId while
+    // delayed stale input from `p2_client_old` arrives right as the old session disconnects!
+    let mut hijack_client = ClientRoom::new(
+        connector.connect_local_client(2u32.to_le_bytes().to_vec()),
+        schemas.clone(),
+        preset.client_room_config(),
+    );
+    let mut hijack_evs = Vec::new();
+    let mut saw_duplicate_reject = false;
+    for _ in 0..3 {
+        now_us += 16_667;
+        let now = Timestamp::from_micros(now_us);
+        server.poll(now, PollBudget::default(), &mut s_evs);
+        hijack_evs.clear();
+        hijack_client.poll(now, PollBudget::default(), &mut hijack_evs);
+        if hijack_evs.iter().any(|ev| {
+            matches!(
+                ev,
+                ClientRoomEvent::Disconnected {
+                    reason: reelback::core::DisconnectReason::RemoteClose(
+                        reelback::core::DUPLICATE_PEER_DISCONNECT_CODE
+                    ) | reelback::core::DisconnectReason::AuthRejected(
+                        reelback::core::DUPLICATE_PEER_DISCONNECT_CODE
+                    )
+                }
+            )
+        }) {
+            saw_duplicate_reject = true;
+        }
+    }
+    assert!(
+        saw_duplicate_reject,
+        "duplicate PeerId while original session is live must be rejected with code 409"
+    );
+
+    // Now simulate Peer 2 timing out and reconnecting cleanly on a brand new SessionId.
+    let _ = p2_client_old.send_input(CompletedTick(139), b"stale-old-session-input");
+    server.disconnect_peer(p2_old_sid, reelback::core::DisconnectReason::TimedOut);
+    now_us += 16_667;
+    s_evs.clear();
+    server.poll(
+        Timestamp::from_micros(now_us),
+        PollBudget::default(),
+        &mut s_evs,
+    );
+    let saw_old_disconnect = s_evs.iter().any(|ev| {
+        matches!(
+            ev,
+            ServerRoomEvent::PeerDisconnected {
+                session,
+                peer: PeerId(2),
+                ..
+            } if *session == p2_old_sid
+        )
+    });
+    assert!(
+        saw_old_disconnect,
+        "old session disconnect must be emitted and cleaned up"
+    );
+    assert_eq!(server.in_game_peer_count(), 1);
+
+    let mut p2_client_new = ClientRoom::new(
+        connector.connect_local_client(2u32.to_le_bytes().to_vec()),
+        schemas.clone(),
+        preset.client_room_config(),
+    );
+    let mut p2_new_sid: Option<reelback::core::SessionId> = None;
+    for _ in 0..4 {
+        now_us += 16_667;
+        let now = Timestamp::from_micros(now_us);
+        s_evs.clear();
+        server.poll(now, PollBudget::default(), &mut s_evs);
+        for ev in &s_evs {
+            if let ServerRoomEvent::PeerInGame {
+                session,
+                peer: PeerId(2),
+            } = *ev
+                && session != p2_old_sid
+            {
+                p2_new_sid = Some(session);
+            }
+        }
+        p2_client_old.poll(now, PollBudget::default(), &mut c2_evs);
+        p2_client_new.poll(now, PollBudget::default(), &mut c2_evs);
+        if p2_client_new.session_id().is_some() && p2_client_new.stage() == PeerStage::Loading {
+            let _ = p2_client_new.signal_in_game();
+        }
+    }
+    let p2_new_sid = p2_new_sid.expect("reconnected Peer 2 must enter InGame on fresh SessionId");
+    assert_ne!(p2_new_sid, p2_old_sid);
+    assert_eq!(server.in_game_peer_count(), 2);
+
+    // Re-send fresh BARYXWLD v1 checkpoint to the reconnected session + verify stale old-session
+    // writes cannot deliver inputs or corrupt server state.
+    let mut ckpt_reconn = Vec::new();
+    srv_phys.encode_checkpoint(&mut ckpt_reconn).unwrap();
+    server
+        .send_app_message(p2_new_sid, Lane::ReliableBulk, &ckpt_reconn)
+        .unwrap();
+    let (mut p2_reconn_phys, _, _, _) = build_mode_b_host();
+    let mut reconn_bulk_ok = false;
+    let mut saw_stale_input = false;
+    let mut saw_fresh_input = false;
+
+    p2_client_new
+        .send_input(CompletedTick(140), b"fresh-new-session-input")
+        .unwrap();
+
+    for t in 140..180u64 {
+        let input = 7i8;
+        srv_phys.step(BeforeFrame(t), &[input]).unwrap();
+        p1_phys.step(BeforeFrame(t), &[input]).unwrap();
+        if reconn_bulk_ok {
+            p2_reconn_phys.step(BeforeFrame(t), &[input]).unwrap();
+        }
+        sync_phys_to_shadow(&srv_phys, &mut server, CompletedTick(t));
+        now_us += 16_667;
+        let now = Timestamp::from_micros(now_us);
+        s_evs.clear();
+        server.poll(now, PollBudget::default(), &mut s_evs);
+        for ev in &s_evs {
+            if let ServerRoomEvent::ClientInputReceived {
+                session, payload, ..
+            } = ev
+            {
+                if *session == p2_old_sid || payload == b"stale-old-session-input" {
+                    saw_stale_input = true;
+                }
+                if *session == p2_new_sid && payload == b"fresh-new-session-input" {
+                    saw_fresh_input = true;
+                }
+            }
+        }
+        let _ = server
+            .broadcast_tick(
+                CompletedTick(t),
+                now,
+                |_, _, vis, cands| {
+                    for &ent in &tracked {
+                        vis.push((ent, ViewMask::PUBLIC));
+                        cands.push(PriorityCandidate {
+                            entity: ent,
+                            component: comp_id,
+                            view: ViewMask::PUBLIC,
+                            base_relevance: 2000,
+                            spawn_gen: 0,
+                        });
+                    }
+                },
+                &mut prof,
+            )
+            .unwrap();
+        p1_client.poll(now, PollBudget::default(), &mut c1_evs);
+        c2_evs.clear();
+        p2_client_new.poll(now, PollBudget::default(), &mut c2_evs);
+        for ev in &c2_evs {
+            if let ClientRoomEvent::AppMessageReceived {
+                lane: Lane::ReliableBulk,
+                payload,
+            } = ev
+                && !reconn_bulk_ok
+            {
+                p2_reconn_phys.decode_checkpoint(payload).unwrap();
+                // Checkpoint was encoded immediately before tick 140, so step tick 140 now.
+                p2_reconn_phys.step(BeforeFrame(t), &[input]).unwrap();
+                reconn_bulk_ok = true;
+            }
+        }
+    }
+
+    assert!(
+        reconn_bulk_ok,
+        "reconnected Peer 2 must receive fresh BARYXWLD v1 checkpoint"
+    );
+    assert!(
+        !saw_stale_input,
+        "stale old-session input must never leak into live room"
+    );
+    assert!(
+        saw_fresh_input,
+        "reconnected session input must arrive cleanly"
+    );
+    assert_eq!(p2_client_new.spawned_entity_count(), 3);
+    assert_eq!(
+        p2_reconn_phys.state_digest().unwrap(),
+        srv_phys.state_digest().unwrap(),
+        "reconnected Peer 2 must converge bit-for-bit with server physics at tick 180"
+    );
+    assert_eq!(
+        p1_phys.state_digest().unwrap(),
+        srv_phys.state_digest().unwrap()
+    );
+}
