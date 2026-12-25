@@ -1,4 +1,5 @@
 /target
 /repo-ref
+/benchmarks/compare/Cargo.lock
 Cargo.lock.bak
 *.log

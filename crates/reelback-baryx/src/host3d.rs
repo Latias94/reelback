@@ -524,10 +524,9 @@ impl<D: BaryxSimDriver3d> RollbackBackend for BaryxHost3d<D> {
     fn recycle_slot(&mut self, slot: &mut Option<Self::Snapshot>) {
         if let Some(mut snap) = slot.take() {
             self.world.recycle_snapshot(&mut snap.world_snap);
-            snap.entities.clear();
-            snap.entities_rev = 0;
-            snap.quarantine = QuarantineTable::new();
-            snap.quarantine_rev = 0;
+            // Retain warmed `entities` / `quarantine` maps with their monotonic revision tags inside
+            // this host's private pool so staged rollback captures skip redundant BTreeMap clones
+            // whenever topology is unchanged; stale revisions are overwritten on next capture().
             snap.origin = OriginRegistry::new();
             snap.cached_stages.clear();
             snap.extra = None;

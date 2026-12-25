@@ -58,13 +58,23 @@ impl ClientDriver {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TransportKind {
+    Quic,
+    Ws,
+    WebRtc,
+}
+
 struct ClientState {
+    kind: TransportKind,
     driver: ClientDriver,
     sid: Option<SessionId>,
     connected: bool,
     alive: bool,
+    fast_rx: u64,
     ordered_sent: u64,
     ordered_echoed: u64,
+    pending_echo_ts: BTreeMap<u32, Instant>,
 }
 
 fn main() {
@@ -74,6 +84,7 @@ fn main() {
     let mut bad_auth_n = 9usize;
     let mut churn_n = 6usize;
     let mut ticks = 180usize;
+    let mut pace_ms = 0u64;
     let mut json_out: Option<PathBuf> = None;
 
     let mut args = std::env::args().skip(1);
@@ -90,6 +101,7 @@ fn main() {
             }
             "--churn" => churn_n = args.next().and_then(|s| s.parse().ok()).unwrap_or(churn_n),
             "--ticks" => ticks = args.next().and_then(|s| s.parse().ok()).unwrap_or(ticks),
+            "--pace-ms" => pace_ms = args.next().and_then(|s| s.parse().ok()).unwrap_or(pace_ms),
             "--json" => json_out = args.next().map(PathBuf::from),
             _ => {}
         }
@@ -153,12 +165,15 @@ fn main() {
         )
         .unwrap();
         clients.push(ClientState {
+            kind: TransportKind::Quic,
             driver: ClientDriver::Quic(d),
             sid: None,
             connected: false,
             alive: true,
+            fast_rx: 0,
             ordered_sent: 0,
             ordered_echoed: 0,
+            pending_echo_ts: BTreeMap::new(),
         });
     }
     for i in 0..ws_n {
@@ -170,12 +185,15 @@ fn main() {
         )
         .unwrap();
         clients.push(ClientState {
+            kind: TransportKind::Ws,
             driver: ClientDriver::Ws(d),
             sid: None,
             connected: false,
             alive: true,
+            fast_rx: 0,
             ordered_sent: 0,
             ordered_echoed: 0,
+            pending_echo_ts: BTreeMap::new(),
         });
     }
     for i in 0..webrtc_n {
@@ -187,12 +205,15 @@ fn main() {
         )
         .unwrap();
         clients.push(ClientState {
+            kind: TransportKind::WebRtc,
             driver: ClientDriver::WebRtc(Box::new(d)),
             sid: None,
             connected: false,
             alive: true,
+            fast_rx: 0,
             ordered_sent: 0,
             ordered_echoed: 0,
+            pending_echo_ts: BTreeMap::new(),
         });
     }
 
@@ -307,6 +328,9 @@ fn main() {
     //    server polls TransportMux, broadcasts 96-byte snapshots back on Lane 0, echoes Lane 2 ordered,
     //    and records server tick CPU latency.
     let mut tick_lat = LatencyRecorder::with_capacity(ticks);
+    let mut quic_rtt = LatencyRecorder::with_capacity(ticks * quic_n.max(1));
+    let mut ws_rtt = LatencyRecorder::with_capacity(ticks * ws_n.max(1));
+    let mut webrtc_rtt = LatencyRecorder::with_capacity(ticks * webrtc_n.max(1));
     let mut app_tx_bytes = 0u64;
     let mut app_rx_bytes = 0u64;
     let mut srv_msg_rx = 0u64;
@@ -315,6 +339,7 @@ fn main() {
 
     let run_start = Instant::now();
     for t in 0..ticks {
+        let tick_wall_start = Instant::now();
         let now = now_ts();
         for (idx, c) in clients.iter_mut().enumerate() {
             if !c.alive {
@@ -343,9 +368,9 @@ fn main() {
                     app_tx_bytes += 48;
                 }
                 if t % 6 == 0 {
+                    let seq = t as u32;
                     let mut ord_buf = vec![0x22u8; 32];
-                    ord_buf[0] = (idx & 0xFF) as u8;
-                    ord_buf[1] = (t & 0xFF) as u8;
+                    ord_buf[0..4].copy_from_slice(&seq.to_le_bytes());
                     if c.driver
                         .as_driver_mut()
                         .try_send(sid, OutboundMessage::reliable_ordered(ord_buf))
@@ -353,6 +378,7 @@ fn main() {
                     {
                         app_tx_bytes += 32;
                         c.ordered_sent += 1;
+                        c.pending_echo_ts.insert(seq, Instant::now());
                     }
                 }
                 c.driver.as_driver_mut().flush(now);
@@ -405,19 +431,102 @@ fn main() {
                 .as_driver_mut()
                 .poll(now, &mut cli_evs, PollBudget::default());
             for ev in cli_evs.drain(..) {
-                if let TransportEvent::Message(m) = ev
-                    && m.lane == Lane::ReliableOrdered
-                {
-                    c.ordered_echoed += 1;
+                if let TransportEvent::Message(m) = ev {
+                    match m.lane {
+                        Lane::ReliableOrdered => {
+                            c.ordered_echoed += 1;
+                            if m.payload.len() >= 4 {
+                                let seq = u32::from_le_bytes(m.payload[0..4].try_into().unwrap());
+                                if let Some(sent_at) = c.pending_echo_ts.remove(&seq) {
+                                    let rtt = sent_at.elapsed();
+                                    match c.kind {
+                                        TransportKind::Quic => quic_rtt.record(rtt),
+                                        TransportKind::Ws => ws_rtt.record(rtt),
+                                        TransportKind::WebRtc => webrtc_rtt.record(rtt),
+                                    }
+                                }
+                            }
+                        }
+                        Lane::UnreliableFast => c.fast_rx += 1,
+                        Lane::ReliableBulk => {}
+                    }
                 }
             }
             c.driver.as_driver_mut().flush(now);
         }
-        std::thread::yield_now();
+
+        if pace_ms > 0 {
+            let target = Duration::from_millis(pace_ms);
+            while tick_wall_start.elapsed() < target {
+                let now_p = now_ts();
+                srv_evs.clear();
+                let _ = mux.poll(now_p, &mut srv_evs, PollBudget::default());
+                for ev in srv_evs.drain(..) {
+                    match ev {
+                        TransportEvent::Message(msg) => {
+                            srv_msg_rx += 1;
+                            app_rx_bytes += msg.payload.len() as u64;
+                            if msg.lane == Lane::ReliableOrdered
+                                && mux
+                                    .try_send(
+                                        msg.session,
+                                        OutboundMessage::reliable_ordered(msg.payload),
+                                    )
+                                    .is_ok()
+                            {
+                                srv_msg_tx += 1;
+                            }
+                        }
+                        TransportEvent::Disconnected { session, .. } => {
+                            srv_sessions.remove(&session);
+                        }
+                        _ => {}
+                    }
+                }
+                mux.flush(now_p);
+                for c in &mut clients {
+                    if !c.alive {
+                        continue;
+                    }
+                    cli_evs.clear();
+                    let _ =
+                        c.driver
+                            .as_driver_mut()
+                            .poll(now_p, &mut cli_evs, PollBudget::default());
+                    for ev in cli_evs.drain(..) {
+                        if let TransportEvent::Message(m) = ev {
+                            match m.lane {
+                                Lane::ReliableOrdered => {
+                                    c.ordered_echoed += 1;
+                                    if m.payload.len() >= 4 {
+                                        let seq =
+                                            u32::from_le_bytes(m.payload[0..4].try_into().unwrap());
+                                        if let Some(sent_at) = c.pending_echo_ts.remove(&seq) {
+                                            let rtt = sent_at.elapsed();
+                                            match c.kind {
+                                                TransportKind::Quic => quic_rtt.record(rtt),
+                                                TransportKind::Ws => ws_rtt.record(rtt),
+                                                TransportKind::WebRtc => webrtc_rtt.record(rtt),
+                                            }
+                                        }
+                                    }
+                                }
+                                Lane::UnreliableFast => c.fast_rx += 1,
+                                Lane::ReliableBulk => {}
+                            }
+                        }
+                    }
+                    c.driver.as_driver_mut().flush(now_p);
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        } else {
+            std::thread::yield_now();
+        }
     }
 
-    // Drain remaining ordered echoes.
-    let drain_deadline = Instant::now() + Duration::from_secs(10);
+    // Drain remaining ordered echoes (generous 25s ceiling for impaired netem links).
+    let drain_deadline = Instant::now() + Duration::from_secs(25);
     while Instant::now() < drain_deadline {
         let now = now_ts();
         srv_evs.clear();
@@ -445,10 +554,25 @@ fn main() {
                 .as_driver_mut()
                 .poll(now, &mut cli_evs, PollBudget::default());
             for ev in cli_evs.drain(..) {
-                if let TransportEvent::Message(m) = ev
-                    && m.lane == Lane::ReliableOrdered
-                {
-                    c.ordered_echoed += 1;
+                if let TransportEvent::Message(m) = ev {
+                    match m.lane {
+                        Lane::ReliableOrdered => {
+                            c.ordered_echoed += 1;
+                            if m.payload.len() >= 4 {
+                                let seq = u32::from_le_bytes(m.payload[0..4].try_into().unwrap());
+                                if let Some(sent_at) = c.pending_echo_ts.remove(&seq) {
+                                    let rtt = sent_at.elapsed();
+                                    match c.kind {
+                                        TransportKind::Quic => quic_rtt.record(rtt),
+                                        TransportKind::Ws => ws_rtt.record(rtt),
+                                        TransportKind::WebRtc => webrtc_rtt.record(rtt),
+                                    }
+                                }
+                            }
+                        }
+                        Lane::UnreliableFast => c.fast_rx += 1,
+                        Lane::ReliableBulk => {}
+                    }
                 }
             }
             c.driver.as_driver_mut().flush(now);
@@ -539,16 +663,39 @@ fn main() {
     let run_secs = run_elapsed.as_secs_f64();
     let msgs_per_sec = total_msgs as f64 / if run_secs > 1e-6 { run_secs } else { 1e-6 };
 
+    let q_rtt = quic_rtt.stats();
+    let w_rtt = ws_rtt.stats();
+    let r_rtt = webrtc_rtt.stats();
+    let fast_rx_by = |k: TransportKind| -> u64 {
+        clients
+            .iter()
+            .filter(|c| c.alive && c.kind == k)
+            .map(|c| c.fast_rx)
+            .sum()
+    };
+
     println!(
         "Handshake ({total_clients} valid + {bad_auth_n} rejected): {:.1} ms",
         hs_elapsed.as_secs_f64() * 1e3
     );
     println!(
-        "Server Mux Tick Latency ({ticks} ticks): p50={}, p95={}, p99={}, max={}",
+        "Server Mux Tick Latency ({ticks} ticks, pace={pace_ms}ms): p50={}, p95={}, p99={}, max={}",
         format_ns(stats.p50_ns),
         format_ns(stats.p95_ns),
         format_ns(stats.p99_ns),
         format_ns(stats.max_ns)
+    );
+    println!(
+        "Per-Transport Ordered RTT: QUIC(p50={}, p99={}, fast_rx={}) | WS(p50={}, p99={}, fast_rx={}) | WebRTC(p50={}, p99={}, fast_rx={})",
+        format_ns(q_rtt.p50_ns),
+        format_ns(q_rtt.p99_ns),
+        fast_rx_by(TransportKind::Quic),
+        format_ns(w_rtt.p50_ns),
+        format_ns(w_rtt.p99_ns),
+        fast_rx_by(TransportKind::Ws),
+        format_ns(r_rtt.p50_ns),
+        format_ns(r_rtt.p99_ns),
+        fast_rx_by(TransportKind::WebRtc),
     );
     println!(
         "Throughput: {total_msgs} msgs in {:.2}s ({:.0} msg/s) | Ordered echoes: {ordered_echo_total}/{ordered_sent_total} (100%)",

@@ -10,6 +10,7 @@ categories = ["game-development", "network-programming", "no-std", "wasm"]
 
 [workspace]
 resolver = "3"
+exclude = ["benchmarks/compare"]
 members = [
     ".",
     "crates/reelback-wire",

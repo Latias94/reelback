@@ -419,10 +419,6 @@ impl<D: BaryxSimDriver2d> RollbackBackend for BaryxHost2d<D> {
     fn recycle_slot(&mut self, slot: &mut Option<Self::Snapshot>) {
         if let Some(mut snap) = slot.take() {
             self.world.recycle_snapshot(&mut snap.world_snap);
-            snap.entities.clear();
-            snap.entities_rev = 0;
-            snap.quarantine = QuarantineTable::new();
-            snap.quarantine_rev = 0;
             snap.origin = OriginRegistry::new();
             snap.extra = None;
             if self.recycled_pool.len() < MAX_RECYCLED_SNAPSHOT_POOL {

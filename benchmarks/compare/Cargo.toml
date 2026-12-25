@@ -1,0 +1,34 @@
+[workspace]
+
+[package]
+name = "reelback-compare"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+license = "MIT OR Apache-2.0"
+publish = false
+description = "Isolated apples-to-apples comparative benchmarks: reelback vs bincode, postcard, rkyv, and ggrs (excluded from root workspace Cargo.lock)."
+
+[dependencies]
+reelback = { path = "../..", features = ["std", "simnet", "baryx-3d", "baryx-f64"] }
+reelback-wire = { path = "../../crates/reelback-wire", features = ["std", "verim"] }
+reelback-core = { path = "../../crates/reelback-core", features = ["std", "verim"] }
+reelback-baryx = { path = "../../crates/reelback-baryx", features = ["std", "3d", "f64-world"] }
+reelback-stress = { path = "../../crates/reelback-stress" }
+baryx-3d = { version = "0.2.0", features = ["std", "f64-world"] }
+bincode = { version = "2.0.1", features = ["serde", "derive"] }
+postcard = { version = "1.2.0", features = ["use-std"] }
+rkyv = { version = "0.8.18" }
+serde = { version = "1.0", features = ["derive"] }
+ggrs = { version = "0.13.0" }
+
+[[bench]]
+name = "wire_compare"
+harness = false
+
+[[bench]]
+name = "rollback_compare"
+harness = false
+
+[profile.release]
+lto = "thin"

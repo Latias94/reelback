@@ -1,0 +1,176 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  RUST_BACKTRACE: "1"
+
+jobs:
+  # Deduplicated OS-independent gates run ONCE on fast/cheap Linux runners.
+  lint-boundaries-wasm:
+    name: Lint, Boundaries, Docs, MSRV & Wasm32 (Linux)
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install pinned Rust toolchain + wasm32 target
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.0"
+          components: rustfmt, clippy
+          targets: wasm32-unknown-unknown
+
+      - name: Install cargo-deny
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny
+
+      - name: Prune older rust-cache entries on main
+        if: github.ref == 'refs/heads/main'
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh cache list --limit 100 --json id,key,createdAt \
+            --jq '.[] | select(.key | startswith("v0-rust-ci-lint-")) | .id' \
+            | tail -n +3 | xargs -r -n1 gh cache delete || true
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "ci-lint"
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-on-failure: true
+
+      - name: Enforce workspace boundaries & dependency purity
+        run: python3 tools/check_boundaries.py
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Supply-chain & ban policy (cargo-deny)
+        run: cargo deny --workspace check
+
+      - name: Check rustdoc & doctests
+        env:
+          RUSTDOCFLAGS: "-D warnings"
+        run: |
+          cargo doc --locked --workspace --no-deps --all-features
+          cargo test --locked --workspace --doc --all-features
+
+      - name: Check all no_std & web Wasm32 targets
+        run: |
+          cargo check --locked --target wasm32-unknown-unknown -p reelback-wire --no-default-features --features verim
+          cargo check --locked --target wasm32-unknown-unknown -p reelback-core --no-default-features
+          cargo check --locked --target wasm32-unknown-unknown -p reelback-relay --no-default-features
+          cargo check --locked --target wasm32-unknown-unknown -p reelback-steam --no-default-features
+          cargo check --locked --target wasm32-unknown-unknown -p reelback --no-default-features --features derive
+          cargo clippy --locked --target wasm32-unknown-unknown -p reelback-webtransport-web -- -D warnings
+
+  # Fast cross-OS verification on every PR & push (Linux + Windows — zero macOS queue delay on PRs).
+  test-linux-windows:
+    name: Test & Clippy (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install pinned Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.0"
+          components: clippy
+
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@v2
+        with:
+          tool: nextest
+
+      - name: Prune older rust-cache entries on main
+        if: github.ref == 'refs/heads/main'
+        continue-on-error: true
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh cache list --limit 100 --json id,key,createdAt \
+            --jq '.[] | select(.key | startswith("v0-rust-ci-test-'${{ runner.os }}'-")) | .id' \
+            | tail -n +3 | xargs -r -n1 gh cache delete || true
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "ci-test-${{ runner.os }}"
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-on-failure: true
+
+      - name: Clippy all targets & features
+        run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+
+      - name: Nextest workspace (ci profile)
+        run: cargo nextest run --locked --workspace --profile ci --all-features
+
+      - name: Verify single-process zero-allocation hot-path gate
+        run: cargo test --locked -p reelback --test alloc_budget
+
+  # Economical macOS ARM64 determinism & zero-alloc gate:
+  # - Skipped on normal PRs to avoid GitHub macOS runner queues & 10x billing overhead
+  # - Always runs on `main` pushes, manual dispatch, or PRs explicitly labeled `ci:macos`
+  # - Compiles ONLY lightweight Sans-IO `reelback` + `baryx` (~15 crates, <1 min) rather than
+  #   heavy native TLS/QUIC/WebRTC stacks (full macOS workspace matrix runs off-peak in nightly).
+  determinism-macos-arm64:
+    name: Determinism & Zero-Alloc Gate (macOS ARM64)
+    if: >-
+      github.event_name == 'push' ||
+      github.event_name == 'workflow_dispatch' ||
+      contains(github.event.pull_request.labels.*.name, 'ci:macos')
+    runs-on: macos-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install pinned Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.0"
+          components: clippy
+
+      - name: Prune older macOS rust-cache entries on main
+        if: github.ref == 'refs/heads/main'
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh cache list --limit 100 --json id,key,createdAt \
+            --jq '.[] | select(.key | startswith("v0-rust-ci-macos-core-")) | .id' \
+            | tail -n +3 | xargs -r -n1 gh cache delete || true
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "ci-macos-core"
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-on-failure: true
+
+      - name: Verify ARM64 bit-exact golden determinism & VOPR suite
+        env:
+          REELBACK_PRINT_GOLDEN: "1"
+        run: |
+          cargo clippy --locked -p reelback --tests -- -D warnings
+          cargo test --locked -p reelback --test stress_suite determinism_golden -- --nocapture
+          cargo test --locked -p reelback --test alloc_budget

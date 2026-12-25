@@ -1,0 +1,108 @@
+name: Nightly Stress & Cross-OS Matrix
+
+on:
+  schedule:
+    # Off-peak UTC slot when macOS runner queues are minimal.
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+    inputs:
+      dst_seeds:
+        description: "Number of VOPR DST seeds per suite"
+        required: false
+        default: "300"
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nightly-stress-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  RUST_BACKTRACE: "1"
+
+jobs:
+  # Heavy release-mode VOPR DST sweep, Iris benchmarks, and real Linux kernel `tc netem` loadgen.
+  linux-release-stress-and-netem:
+    name: Release DST, Iris Bench & tc netem (Linux)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install pinned Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.0"
+
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@v2
+        with:
+          tool: nextest
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "nightly-linux-release"
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-on-failure: true
+
+      - name: Run release-mode VOPR DST sweep
+        env:
+          REELBACK_DST_SEEDS: ${{ inputs.dst_seeds || '300' }}
+        run: cargo nextest run --locked --release --workspace --profile ci -E 'binary(stress_suite) | binary(transport_chaos)'
+
+      - name: Run micro & Iris benchmarks (JSON export)
+        run: |
+          mkdir -p bench-artifacts
+          cargo bench --locked -p reelback-stress --bench micro_hotpath -- --json bench-artifacts/micro_hotpath.json
+          cargo bench --locked -p reelback-stress --bench iris_fanout -- --json bench-artifacts/iris_fanout.json
+
+      - name: Build loadgen & run isolated Linux tc netem real-kernel impairment stress
+        run: |
+          cargo build --locked --release -p reelback-stress --bin reelback_loadgen
+          sudo bash tools/netem_stress.sh target/release/reelback_loadgen --json bench-artifacts/loadgen_netem.json
+
+      - name: Upload nightly benchmark & netem reports
+        uses: actions/upload-artifact@v4
+        with:
+          name: nightly-bench-and-netem-reports
+          path: bench-artifacts/*.json
+          retention-days: 14
+
+  # Off-peak full cross-OS matrix including full macOS ARM64 workspace tests.
+  cross-os-full-matrix:
+    name: Full Workspace Matrix (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install pinned Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.0"
+
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@v2
+        with:
+          tool: nextest
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "nightly-full-${{ runner.os }}"
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-on-failure: true
+
+      - name: Full workspace nextest & cross-arch golden determinism
+        env:
+          REELBACK_PRINT_GOLDEN: "1"
+        run: |
+          cargo nextest run --locked --workspace --profile ci --all-features
+          cargo test --locked -p reelback --test alloc_budget
