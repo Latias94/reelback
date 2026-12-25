@@ -1,52 +1,47 @@
 use super::*;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ToyActor {
+    hp: u32,
+    ammo: u32,
+}
+static TOY_FIELDS: [FieldDesc; 2] = [
+    FieldDesc::new("hp", FieldKind::BoundedU32 { min: 0, max: 1000 })
+        .with_view(ViewMask::PUBLIC)
+        .with_residual_bits(6),
+    FieldDesc::new("ammo", FieldKind::BoundedU32 { min: 0, max: 255 }).with_view(ViewMask::OWNER),
+];
+impl reelback_wire::ReplicateShadow for ToyActor {
+    fn component_schema() -> Result<ComponentSchema, EncodeError> {
+        ComponentSchema::new("ToyActor", 1, &TOY_FIELDS)
+    }
+    fn word_count() -> Result<usize, EncodeError> {
+        Ok(2)
+    }
+    fn encode_shadow(&self, words: &mut [u32]) -> Result<(), EncodeError> {
+        words[0] = self.hp;
+        words[1] = self.ammo;
+        Ok(())
+    }
+    fn decode_shadow(words: &[u32]) -> Result<Self, DecodeError> {
+        Ok(Self {
+            hp: words[0],
+            ammo: words[1],
+        })
+    }
+    fn apply_shadow_for_view(&mut self, words: &[u32], view: ViewMask) -> Result<(), DecodeError> {
+        if (view.0 & ViewMask::PUBLIC.0) != 0 {
+            self.hp = words[0];
+        }
+        if (view.0 & ViewMask::OWNER.0) != 0 {
+            self.ammo = words[1];
+        }
+        Ok(())
+    }
+}
+
 #[test]
 fn host_ergonomics_typed_replicate_app_messages_peer_control_and_clock_dilation() {
-    #[derive(Debug, Clone, PartialEq, Eq)]
-    struct ToyActor {
-        hp: u32,
-        ammo: u32,
-    }
-    static TOY_FIELDS: [FieldDesc; 2] = [
-        FieldDesc::new("hp", FieldKind::BoundedU32 { min: 0, max: 1000 })
-            .with_view(ViewMask::PUBLIC)
-            .with_residual_bits(6),
-        FieldDesc::new("ammo", FieldKind::BoundedU32 { min: 0, max: 255 })
-            .with_view(ViewMask::OWNER),
-    ];
-    impl reelback_wire::ReplicateShadow for ToyActor {
-        fn component_schema() -> Result<ComponentSchema, EncodeError> {
-            ComponentSchema::new("ToyActor", 1, &TOY_FIELDS)
-        }
-        fn word_count() -> Result<usize, EncodeError> {
-            Ok(2)
-        }
-        fn encode_shadow(&self, words: &mut [u32]) -> Result<(), EncodeError> {
-            words[0] = self.hp;
-            words[1] = self.ammo;
-            Ok(())
-        }
-        fn decode_shadow(words: &[u32]) -> Result<Self, DecodeError> {
-            Ok(Self {
-                hp: words[0],
-                ammo: words[1],
-            })
-        }
-        fn apply_shadow_for_view(
-            &mut self,
-            words: &[u32],
-            view: ViewMask,
-        ) -> Result<(), DecodeError> {
-            if (view.0 & ViewMask::PUBLIC.0) != 0 {
-                self.hp = words[0];
-            }
-            if (view.0 & ViewMask::OWNER.0) != 0 {
-                self.ammo = words[1];
-            }
-            Ok(())
-        }
-    }
-
     let mut schemas = SchemaTable::new();
     let actor_comp = schemas.register_replicated::<ToyActor>().unwrap();
 
@@ -663,4 +658,89 @@ fn pruned_holes_remain_late_and_reordered_submissions_reserve_a_bundle_slot() {
         .map(|f| (u64::from_le_bytes(f[..8].try_into().unwrap()), f[10]))
         .collect::<Vec<_>>();
     assert_eq!(ticks, [(9, 9), (8, 8), (7, 7), (5, 42)]);
+}
+
+#[test]
+fn stationary_reupgrade_after_only_the_first_wide_ack_reaches_server() {
+    let mut schemas = SchemaTable::new();
+    let actor = schemas.register_replicated::<ToyActor>().unwrap();
+    let (mut server, mut client) = super::host_ergonomics_m5::rooms(schemas, 1200);
+    let e = entity(42, 0);
+    let now = Timestamp::ZERO;
+    let broadcast = |server: &mut ServerRoom, tick, view| {
+        server
+            .broadcast_tick(
+                CompletedTick(tick),
+                now,
+                |_, _, vis, candidates| {
+                    vis.push((e, view));
+                    if tick > 1 {
+                        candidates.push(PriorityCandidate {
+                            entity: e,
+                            component: actor.id(),
+                            view,
+                            base_relevance: 1000,
+                            spawn_gen: 0,
+                        });
+                    }
+                },
+                &mut NoopTelemetrySink,
+            )
+            .unwrap();
+    };
+    broadcast(&mut server, 1, ViewMask::ALL);
+    let _ = client.poll(now, PollBudget::default(), &mut vec![]);
+    let _ = server.poll(now, PollBudget::default(), &mut vec![]);
+    let original = ToyActor { hp: 750, ammo: 77 };
+    server
+        .upsert_replicated(e, actor, CompletedTick(2), &original, false)
+        .unwrap();
+    broadcast(&mut server, 2, ViewMask::ALL);
+    broadcast(&mut server, 3, ViewMask::PUBLIC);
+    let mut views = Vec::new();
+    let _ = client.poll_with(now, PollBudget::default(), |event| {
+        if let reelback_core::ClientEventRef::ComponentUpdated(update) = event {
+            assert_eq!(update.encoding, StateEncoding::Full);
+            views.push((update.rev, update.view));
+        }
+    });
+    assert_eq!(views, [(1, ViewMask::ALL), (1, ViewMask::PUBLIC)]);
+    assert!(client.decode_latest_replicated(e, actor).is_err());
+    let _ = server.poll(
+        now,
+        PollBudget {
+            max_events: 1,
+            ..Default::default()
+        },
+        &mut vec![],
+    );
+    let mut dropped = vec![];
+    let _ = server
+        .mux_mut()
+        .poll(now, &mut dropped, PollBudget::default());
+    let [TransportEvent::Message(msg)] = dropped.as_slice() else {
+        panic!("expected exactly one unprocessed ACK");
+    };
+    assert_eq!(msg.payload[0], WIRE_TAG_FAST_ACK);
+    assert!(matches!(
+        FastAckMessage::decode(&msg.payload[1..]),
+        Ok(FastAckMessage::StateAck { batch_id: 2, .. })
+    ));
+    broadcast(&mut server, 4, ViewMask::ALL);
+    let mut upgrades = Vec::new();
+    let _ = client.poll_with(now, PollBudget::default(), |event| {
+        if let reelback_core::ClientEventRef::ComponentUpdated(update) = event {
+            assert_eq!(update.rev, 1);
+            assert_eq!(update.view, ViewMask::ALL);
+            upgrades.push(update.decode(actor).unwrap());
+        }
+    });
+    assert_eq!(upgrades, [original]);
+    let _ = server.poll(now, PollBudget::default(), &mut vec![]);
+    broadcast(&mut server, 5, ViewMask::ALL);
+    let mut events = vec![];
+    let _ = client
+        .driver_mut()
+        .poll(now, &mut events, PollBudget::default());
+    assert!(events.is_empty(), "a confirmed view should not be resent");
 }

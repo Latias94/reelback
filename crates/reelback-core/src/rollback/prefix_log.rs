@@ -6,6 +6,40 @@ use alloc::vec::Vec;
 use crate::identity::EffectId;
 use crate::timeline::{BeforeFrame, CompletedTick};
 
+/// Commit-time access to pending effects at a single authoritative tick.
+/// Use source and ordinal to leave other scopes' effects intact.
+pub struct AuthoritativeEffects<'a, E> {
+    pub(super) tick: CompletedTick,
+    pub(super) queue: &'a mut ConfirmedEffectQueue<E>,
+}
+
+impl<E> AuthoritativeEffects<'_, E> {
+    fn id(&self, source: crate::EntityKey, ordinal: u16) -> EffectId {
+        EffectId {
+            frame: BeforeFrame(self.tick.get()),
+            source,
+            ordinal,
+        }
+    }
+
+    /// Removes all pending effects at this tick, across all sources.
+    pub fn clear(&mut self) {
+        self.queue
+            .pending
+            .retain(|id, _| id.frame.get() != self.tick.get());
+    }
+
+    /// Cancels one predicted effect.
+    pub fn remove(&mut self, source: crate::EntityKey, ordinal: u16) {
+        self.queue.pending.remove(&self.id(source, ordinal));
+    }
+
+    /// Inserts or replaces one effect.
+    pub fn emit(&mut self, source: crate::EntityKey, ordinal: u16, effect: E) {
+        self.queue.emit_live(self.id(source, ordinal), effect);
+    }
+}
+
 /// Transactional side-effect deduplication queue safe against mid-rollback aborts and bounded
 /// against unbounded `delivered` memory growth (ADR-0004).
 #[derive(Debug, Clone)]

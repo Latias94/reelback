@@ -202,6 +202,21 @@ impl ConfirmationCutTracker {
         }
     }
 
+    /// Rewinds an external split-batch tracker alongside a restored rollback branch.
+    /// Incomplete parts from the discarded suffix must not combine with new arrivals.
+    pub fn rewind_to(&mut self, restore_frame: BeforeFrame) {
+        self.pending
+            .retain(|&(_, tick), _| tick.get() < restore_frame.get());
+        self.materialized.retain(|_, tick| {
+            if let Some(previous) = restore_frame.checked_sub(1) {
+                *tick = (*tick).min(previous.after_step());
+                true
+            } else {
+                false
+            }
+        });
+    }
+
     /// Highest materialized tick for `scope`.
     #[must_use]
     pub fn materialized_tick(&self, scope: ScopeId) -> Option<CompletedTick> {

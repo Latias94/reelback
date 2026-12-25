@@ -32,7 +32,7 @@ fn plain_step<B: RollbackBackend, E>(
 ) -> Result<(), B::Error> {
     backend.step(f, inputs)
 }
-type Patch<'a, B> = (ScopeId, CompletedTick, &'a mut dyn AuthoritativePatch<B>);
+type Patch<'a, B, E> = (ScopeId, CompletedTick, &'a mut dyn AuthoritativePatch<B, E>);
 /// Configuration for [`RollbackSession`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RollbackConfig {
@@ -182,6 +182,8 @@ pub struct RollbackSession<S, I, E = ()> {
     required_mode_b_scopes: BTreeSet<ScopeId>,
     scope_materialized: BTreeMap<ScopeId, CompletedTick>,
     scope_reconciled: BTreeMap<ScopeId, CompletedTick>,
+    applied_authoritative_patches: BTreeSet<(ScopeId, CompletedTick)>,
+    invalidated_authoritative_patches: Vec<(ScopeId, CompletedTick)>,
     frontier: VerificationFrontier,
     basis: ChecksumBasis,
     settled_log: SettledPrefixLog,
@@ -223,6 +225,8 @@ impl<S, I: Clone + PartialEq, E> RollbackSession<S, I, E> {
             required_mode_b_scopes,
             scope_materialized: BTreeMap::new(),
             scope_reconciled: BTreeMap::new(),
+            applied_authoritative_patches: BTreeSet::new(),
+            invalidated_authoritative_patches: Vec::new(),
             frontier: VerificationFrontier::default(),
             basis: ChecksumBasis::new(config.match_seed, BeforeFrame::ZERO),
             settled_log: SettledPrefixLog::new(config.settled_log_capacity),
@@ -263,10 +267,11 @@ impl<S, I: Clone + PartialEq, E> RollbackSession<S, I, E> {
         }
         self.ring.clear(backend);
         backend.recycle_slot(&mut self.rescue_slot);
-        self.reset_metadata_to(
+        self.reset_timeline(
             start,
             ChecksumBasis::new(self.config.match_seed, start),
             [0u8; 32],
+            false,
         );
         self.ring.install_committed(backend, start, staged);
         self.seed_local_delay_window(start);
@@ -382,6 +387,23 @@ impl<S, I: Clone + PartialEq, E> RollbackSession<S, I, E> {
         self.queues
             .get(player)
             .map(|q| q.build_input_ack(membership_epoch))
+    }
+
+    /// First input frame of the active window, independent of the checksum epoch's origin.
+    #[must_use]
+    pub const fn input_window_origin(&self) -> BeforeFrame {
+        self.floor_frame
+    }
+
+    /// Corrections lost to replay since the last drain or checkpoint installation.
+    #[must_use]
+    pub fn invalidated_authoritative_patches(&self) -> &[(ScopeId, CompletedTick)] {
+        &self.invalidated_authoritative_patches
+    }
+
+    /// Takes the invalidation notifications. Reapply needed corrections in tick order.
+    pub fn drain_invalidated_authoritative_patches(&mut self) -> Vec<(ScopeId, CompletedTick)> {
+        core::mem::take(&mut self.invalidated_authoritative_patches)
     }
 
     /// Mode B: Declares the set of required authoritative [`ScopeId`]s that must ALL materialize
@@ -713,7 +735,7 @@ impl<S, I: Clone + PartialEq, E> RollbackSession<S, I, E> {
         backend: &mut B,
         scope: ScopeId,
         tick: CompletedTick,
-        mut patch: impl AuthoritativePatch<B>,
+        mut patch: impl AuthoritativePatch<B, E>,
         predictor: &P,
         telemetry: &mut T,
     ) -> Result<ReconcileOutcome, RollbackAbort<B::Error>>
@@ -737,7 +759,7 @@ impl<S, I: Clone + PartialEq, E> RollbackSession<S, I, E> {
         backend: &mut B,
         scope: ScopeId,
         tick: CompletedTick,
-        mut patch: impl AuthoritativePatch<B>,
+        mut patch: impl AuthoritativePatch<B, E>,
         predictor: &P,
         telemetry: &mut T,
     ) -> Result<ReconcileOutcome, RollbackAbort<B::Error>>
@@ -759,7 +781,7 @@ impl<S, I: Clone + PartialEq, E> RollbackSession<S, I, E> {
         backend: &mut B,
         predictor: &P,
         telemetry: &mut T,
-        mut patch: Option<Patch<'_, B>>,
+        mut patch: Option<Patch<'_, B, E>>,
         step: StepFn<B, E>,
     ) -> Result<ReconcileOutcome, RollbackAbort<B::Error>>
     where
@@ -793,7 +815,18 @@ impl<S, I: Clone + PartialEq, E> RollbackSession<S, I, E> {
         }
 
         let mut required = self.pending_rollback_frame();
-        if let Some((_, tick, _)) = &patch {
+        if let Some((scope, tick, _)) = &patch {
+            if self
+                .applied_authoritative_patches
+                .contains(&(*scope, *tick))
+            {
+                return Err(RollbackAbort::clean(
+                    RollbackAbortReason::DuplicateAuthoritativePatch {
+                        scope: *scope,
+                        tick: *tick,
+                    },
+                ));
+            }
             let anchor = tick
                 .next_before()
                 .ok_or_else(|| RollbackAbort::clean(RollbackAbortReason::FrameOverflow))?;
@@ -1097,16 +1130,20 @@ impl<S, I: Clone + PartialEq, E> RollbackSession<S, I, E> {
         self.first_incorrect_frame = None;
         self.total_replay_steps = self.total_replay_steps.saturating_add(steps);
 
-        // Mode B branch safety: rollback replay re-stepped `[restore_frame .. current_frame)` from
-        // inputs alone, overwriting any un-committed authoritative reconciliations applied to the
-        // old branch. Clamp `scope_reconciled` strictly behind `restore_frame` so affected scopes
-        // MUST re-apply authoritative reconciliation on the new branch before committing!
+        // Replaying inputs replaces all corrections at and beyond the restore frame.
         if self.config.mode == SessionMode::AuthoritativeState {
             let prev_safe = restore_frame
                 .checked_sub(1)
                 .filter(|&p| p >= self.floor_frame)
                 .map(BeforeFrame::after_step);
-            self.scope_reconciled.retain(|_, tick| {
+            self.applied_authoritative_patches.retain(|&(scope, tick)| {
+                if tick.get() < restore_frame.get() {
+                    return true;
+                }
+                self.invalidated_authoritative_patches.push((scope, tick));
+                false
+            });
+            let clamp = |_: &ScopeId, tick: &mut CompletedTick| {
                 if tick.get() < restore_frame.get() {
                     return true;
                 }
@@ -1116,8 +1153,16 @@ impl<S, I: Clone + PartialEq, E> RollbackSession<S, I, E> {
                 } else {
                     false
                 }
-            });
-            if let Some((scope, tick, _)) = patch {
+            };
+            self.scope_reconciled.retain(clamp);
+            self.scope_materialized.retain(clamp);
+            self.frontier.materialized = self.effective_mode_b_materialized();
+            if let Some((scope, tick, correction)) = patch {
+                correction.reconcile_effects(&mut super::AuthoritativeEffects {
+                    tick,
+                    queue: &mut self.effects,
+                });
+                self.applied_authoritative_patches.insert((scope, tick));
                 self.record_authoritative_cut_for_scope(scope, tick);
                 self.scope_reconciled.insert(scope, tick);
             }
@@ -1669,7 +1714,8 @@ impl<S, I: Clone + PartialEq, E> RollbackSession<S, I, E> {
     ///   incomplete `BridgeInputs`, or same-epoch `StaleCheckpointRewind` restore the host world
     ///   atomically and verify `backend.tick() == pre_tick` without poisoning, while any failed
     ///   rescue fails closed into `Poisoned` + `WorldMutated`.
-    /// - Preserves delivered side-effect watermarks across forward same-epoch catch-ups.
+    /// - Preserves delivered side-effect watermarks and confirmed remote inputs at or beyond
+    ///   the new window origin across forward same-epoch catch-ups.
     pub fn apply_portable_checkpoint<B, T, Err>(
         &mut self,
         backend: &mut B,
@@ -1895,12 +1941,7 @@ impl<S, I: Clone + PartialEq, E> RollbackSession<S, I, E> {
                 false,
             ),
         };
-        self.reset_metadata_with_effect_policy(
-            checkpoint_frame,
-            next_basis,
-            next_prefix,
-            same_epoch,
-        );
+        self.reset_timeline(checkpoint_frame, next_basis, next_prefix, same_epoch);
         match delay_policy {
             CheckpointDelayPolicy::SeedWithDefault => {
                 self.seed_local_delay_window(checkpoint_frame)
@@ -1930,42 +1971,39 @@ impl<S, I: Clone + PartialEq, E> RollbackSession<S, I, E> {
         self.status = SessionStatus::Closed;
     }
 
-    fn reset_metadata_to(
-        &mut self,
-        start: BeforeFrame,
-        basis: ChecksumBasis,
-        running_prefix: [u8; 32],
-    ) {
-        self.reset_metadata_with_effect_policy(start, basis, running_prefix, false);
-    }
-
     pub(crate) fn confirmed_effect_horizon(&self) -> Option<CompletedTick> {
         self.frontier
             .committed
             .or_else(|| self.floor_frame.checked_sub(1).map(BeforeFrame::after_step))
     }
-    fn reset_metadata_with_effect_policy(
+    fn reset_timeline(
         &mut self,
         start: BeforeFrame,
         basis: ChecksumBasis,
         running_prefix: [u8; 32],
-        preserve_same_epoch_effects: bool,
+        same_epoch: bool,
     ) {
         let confirmed = self.confirmed_effect_horizon();
         self.current_frame = start;
         self.floor_frame = start;
-        for q in &mut self.queues {
-            q.reset(start);
+        for (player, q) in self.queues.iter_mut().enumerate() {
+            if same_epoch && player != self.config.local_player {
+                q.resume_confirmed(start);
+            } else {
+                q.reset(start);
+            }
         }
         self.local_sent_history.clear();
         self.speculative_digests.clear();
         self.first_incorrect_frame = None;
         self.scope_materialized.clear();
         self.scope_reconciled.clear();
+        self.applied_authoritative_patches.clear();
+        self.invalidated_authoritative_patches.clear();
         self.frontier = VerificationFrontier::default();
         self.basis = basis;
         self.settled_log.reset_with_prefix(running_prefix);
-        if preserve_same_epoch_effects {
+        if same_epoch {
             self.effects.retain_confirmed(confirmed);
         } else {
             self.effects.reset_all();
@@ -2088,6 +2126,8 @@ impl<S, I: Clone + PartialEq, E> RollbackSession<S, I, E> {
         // Safely prune speculative digests and committed input history strictly behind `committed + 1`
         // in place (avoiding per-tick `BTreeMap::split_off` root allocations).
         if let Some(comm) = self.frontier.committed {
+            self.applied_authoritative_patches
+                .retain(|&(_, tick)| tick > comm);
             let keep_tick = CompletedTick(comm.get().saturating_add(1));
             while let Some((&oldest, _)) = self.speculative_digests.first_key_value() {
                 if oldest < keep_tick {

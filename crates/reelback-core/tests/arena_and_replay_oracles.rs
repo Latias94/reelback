@@ -50,6 +50,13 @@ fn room<D: TransportDriver>(
     ArenaRoom::new(driver, session, RepeatLastInputPredictor, 0, 4)
 }
 
+fn bundle_header(sender: u8, epoch: u32, count: u8) -> Vec<u8> {
+    let mut bytes = vec![WIRE_TAG_ARENA_INPUT_BUNDLE, sender];
+    bytes.extend(epoch.to_le_bytes());
+    bytes.push(count);
+    bytes
+}
+
 fn link() -> (InMemoryServerDriver, InMemoryClientDriver, SessionId) {
     let server =
         InMemoryServerDriver::new(InMemoryConfig::default(), SequentialAuthHook::default());
@@ -152,14 +159,14 @@ fn malformed_or_spoofed_bundles_are_atomic_and_abort_is_rescued() {
     let mut events = vec![];
     let _ = arena.poll(now, PollBudget::default(), &mut events);
     let _ = client.poll(now, &mut vec![], PollBudget::default());
-    let mut bytes = vec![0x61, 1, 1];
+    let mut bytes = bundle_header(1, arena.timeline_epoch(), 1);
     bytes.extend(0u64.to_le_bytes());
     bytes.extend(4u16.to_le_bytes());
     bytes.extend(7u32.to_le_bytes());
     let mut spoof = bytes.clone();
     spoof[1] = 0;
     let mut truncated = bytes.clone();
-    truncated[2] = 2;
+    truncated[6] = 2;
     for packet in [
         OutboundMessage::fast_input(spoof, None),
         OutboundMessage::fast_input(truncated, None),
@@ -268,7 +275,7 @@ fn mtu_preserves_oldest_gap_and_live_frame_and_reacts_to_ack() {
     let _ = arena.poll(now, PollBudget::default(), &mut vec![]);
     let _ = client.poll(now, &mut vec![], PollBudget::default());
     let limits = PayloadLimits {
-        max_unreliable_payload: 31,
+        max_unreliable_payload: 35,
         ..PayloadLimits::default()
     };
     assert!(arena.driver_mut().set_payload_limits(id, limits));
@@ -277,8 +284,9 @@ fn mtu_preserves_oldest_gap_and_live_frame_and_reacts_to_ack() {
     }
     let mut events = vec![];
     let _ = client.poll(now, &mut events, PollBudget::default());
+    let epoch = arena.timeline_epoch();
     let packet = |frames: [u64; 2]| {
-        let mut bytes = vec![0x61, 0, 2];
+        let mut bytes = bundle_header(0, epoch, 2);
         for f in frames {
             bytes.extend(f.to_le_bytes());
             bytes.extend(4u16.to_le_bytes());
@@ -291,11 +299,12 @@ fn mtu_preserves_oldest_gap_and_live_frame_and_reacts_to_ack() {
             if m.lane == Lane::UnreliableFast && m.payload == packet([0, 2])
     ));
     let ack = FastAckMessage::InputAck {
-        membership_epoch: 1,
+        membership_epoch: arena.timeline_epoch(),
         contiguous_through: Some(BeforeFrame(0)),
         selective_bitmap: 2,
     };
-    let mut bytes = vec![0x62, 1];
+    let mut bytes = vec![WIRE_TAG_ARENA_INPUT_ACK, 1];
+    bytes.extend(0u64.to_le_bytes());
     bytes.extend(ack.into_fast_message().unwrap().payload);
     client
         .try_send(id, OutboundMessage::fast_input(bytes, None))
@@ -343,7 +352,7 @@ fn early_binding_replays_in_order_and_resync_commits_only_after_success() {
         let now = Timestamp::ZERO;
         let _ = client.poll(now, &mut vec![], PollBudget::default());
         for frame in 0..2u64 {
-            let mut data = vec![WIRE_TAG_ARENA_INPUT_BUNDLE, 1, 1];
+            let mut data = bundle_header(1, arena.timeline_epoch(), 1);
             data.extend(frame.to_le_bytes());
             data.extend(4u16.to_le_bytes());
             data.extend(7u32.to_le_bytes());
@@ -368,11 +377,12 @@ fn early_binding_replays_in_order_and_resync_commits_only_after_success() {
         arena.advance_local_frame(&mut world, 2, now).unwrap();
         assert_eq!(world.sum, 9);
         let ack = FastAckMessage::InputAck {
-            membership_epoch: 1,
+            membership_epoch: arena.timeline_epoch(),
             contiguous_through: Some(BeforeFrame(0)),
             selective_bitmap: 0,
         };
         let mut bytes = vec![WIRE_TAG_ARENA_INPUT_ACK, 1];
+        bytes.extend(0u64.to_le_bytes());
         bytes.extend(ack.into_fast_message().unwrap().payload);
         client
             .try_send(id, OutboundMessage::fast_input(bytes, None))
@@ -439,18 +449,18 @@ fn arena_requires_full_ack_mtu_and_reports_failed_ack() {
     assert!(arena.driver_mut().set_payload_limits(
         id,
         PayloadLimits {
-            max_unreliable_payload: 22,
+            max_unreliable_payload: 30,
             ..Default::default()
         }
     ));
     assert_eq!(
         arena.advance_local_frame(&mut world, 5, now),
         Err(ArenaRoomError::Send(SendError::TooLarge {
-            actual: 23,
-            maximum: 22
+            actual: 31,
+            maximum: 30
         }))
     );
-    let mut bytes = vec![WIRE_TAG_ARENA_INPUT_BUNDLE, 1, 1];
+    let mut bytes = bundle_header(1, arena.timeline_epoch(), 1);
     bytes.extend(0u64.to_le_bytes());
     bytes.extend(4u16.to_le_bytes());
     bytes.extend(5u32.to_le_bytes());
@@ -461,7 +471,7 @@ fn arena_requires_full_ack_mtu_and_reports_failed_ack() {
     let _ = arena.poll(now, PollBudget::default(), &mut events);
     assert!(events.iter().any(|e| matches!(
         e,
-        ArenaRoomEvent::AckRejected(_, SendError::TooLarge { actual: 23, .. })
+        ArenaRoomEvent::AckRejected(_, SendError::TooLarge { actual: 31, .. })
     )));
 }
 #[test]
@@ -652,4 +662,272 @@ fn reliable_fallback_drains_seeded_delay_before_receiver_binding() {
         sender.peer_ack(id).unwrap().contiguous_through,
         Some(BeforeFrame(2))
     );
+}
+
+fn resume_at<D: TransportDriver>(
+    arena: &mut ArenaRoom<D, World, RepeatLastInputPredictor>,
+    world: &mut World,
+    frame: u64,
+    same_basis: bool,
+) {
+    let mut bytes = vec![];
+    World {
+        frame,
+        ..World::default()
+    }
+    .encode_checkpoint(&mut bytes)
+    .unwrap();
+    let anchor = same_basis.then_some(CheckpointAnchor {
+        basis: arena.session().basis(),
+        running_prefix: [0; 32],
+    });
+    arena
+        .resume_from_checkpoint(
+            world,
+            &bytes,
+            anchor,
+            CheckpointDelayPolicy::SeedWithDefault,
+            &mut NoopTelemetrySink,
+        )
+        .unwrap();
+}
+
+#[test]
+fn queued_bundles_and_acks_cannot_cross_an_arena_epoch() {
+    let (server, client, id) = link();
+    let (mut a, mut b) = (World::default(), World::default());
+    let mut left = room(server, 0, &mut a);
+    let mut right = room(client, 1, &mut b);
+    let now = Timestamp::ZERO;
+    left.bind_peer_player(id, 1).unwrap();
+    right.bind_peer_player(id, 0).unwrap();
+    let _ = left.poll(now, PollBudget::default(), &mut vec![]);
+    let _ = right.poll(now, PollBudget::default(), &mut vec![]);
+    let old = left.timeline_epoch();
+    assert_ne!(old, 0);
+    left.advance_local_frame(&mut a, 1, now).unwrap();
+    // Queue an ACK for frame zero and a conflicting bundle on the same driver.
+    let _ = right.poll(now, PollBudget::default(), &mut vec![]);
+    right.advance_local_frame(&mut b, 99, now).unwrap();
+    assert!(
+        left.resume_from_checkpoint(
+            &mut a,
+            &[],
+            None,
+            CheckpointDelayPolicy::NoLocalSeed,
+            &mut NoopTelemetrySink
+        )
+        .is_err()
+    );
+    assert_eq!(left.timeline_epoch(), old);
+    resume_at(&mut left, &mut a, 0, false);
+    resume_at(&mut right, &mut b, 0, false);
+    assert_ne!(left.timeline_epoch(), old);
+    assert_eq!(left.timeline_epoch(), right.timeline_epoch());
+    // Make the old ACK numerically plausible before polling it.
+    left.advance_local_frame(&mut a, 2, now).unwrap();
+    let mut events = vec![];
+    let _ = left.poll(now, PollBudget::default(), &mut events);
+    assert!(events.is_empty());
+    assert_eq!(left.peer_ack(id), Some(&PeerInputAckState::default()));
+    assert_eq!(left.session().all_players_confirmed_through(), None);
+    right.advance_local_frame(&mut b, 7, now).unwrap();
+    let _ = left.poll(now, PollBudget::default(), &mut events);
+    left.advance_local_frame(&mut a, 3, now).unwrap();
+    assert_eq!(a.sum, 19);
+    let _ = right.poll(now, PollBudget::default(), &mut events);
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| matches!(
+                e,
+                ArenaRoomEvent::RemoteInputReceived {
+                    player_idx: 0,
+                    frame: BeforeFrame(0),
+                    ..
+                }
+            ))
+            .count(),
+        2
+    );
+}
+
+#[test]
+fn selective_ack_uses_receivers_checkpoint_origin_even_on_asymmetric_resume() {
+    for both in [true, false] {
+        let (server, client, id) = link();
+        let (mut a, mut b) = (World::default(), World::default());
+        let mut sender = room(server, 0, &mut a);
+        let mut receiver = room(client, 1, &mut b);
+        let now = Timestamp::ZERO;
+        sender.bind_peer_player(id, 1).unwrap();
+        receiver.bind_peer_player(id, 0).unwrap();
+        let _ = sender.poll(now, PollBudget::default(), &mut vec![]);
+        let _ = receiver.poll(now, PollBudget::default(), &mut vec![]);
+        if both {
+            resume_at(&mut sender, &mut a, 2, true);
+        }
+        resume_at(&mut receiver, &mut b, 2, true);
+        assert_eq!(receiver.session().basis().origin_frame, BeforeFrame(0));
+        assert_eq!(receiver.session().input_window_origin(), BeforeFrame(2));
+        assert_eq!(receiver.timeline_epoch(), sender.timeline_epoch());
+        sender.increase_input_delay(2);
+        for _ in 0..if both { 1 } else { 3 } {
+            sender.advance_local_frame(&mut a, 4, now).unwrap();
+        }
+        // Drop all redundancy, forwarding only the live sample for frame four.
+        let mut packets = Vec::new();
+        let _ = receiver
+            .driver_mut()
+            .poll(now, &mut packets, PollBudget::default());
+        let Some(TransportEvent::Message(packet)) = packets.last() else {
+            panic!()
+        };
+        let live = &packet.payload[packet.payload.len() - 14..];
+        assert_eq!(live[..8], 4u64.to_le_bytes());
+        let mut data = bundle_header(0, sender.timeline_epoch(), 1);
+        data.extend(live);
+        sender
+            .driver_mut()
+            .try_send(id, OutboundMessage::fast_input(data, None))
+            .unwrap();
+        let _ = receiver.poll(now, PollBudget::default(), &mut vec![]);
+        let _ = sender.poll(now, PollBudget::default(), &mut vec![]);
+        let ack = sender.peer_ack(id).unwrap();
+        assert_eq!(ack.contiguous_through, None);
+        assert_eq!(ack.window_origin, Some(BeforeFrame(2)));
+        assert_eq!(ack.selective_bitmap, 1 << 2);
+        assert!(!ack.is_acked(sender.session().input_window_origin(), BeforeFrame(2)));
+        assert!(ack.is_acked(sender.session().input_window_origin(), BeforeFrame(4)));
+        sender.advance_local_frame(&mut a, 5, now).unwrap();
+        let mut events = vec![];
+        let _ = receiver.poll(now, PollBudget::default(), &mut events);
+        let frames: Vec<_> = events
+            .iter()
+            .filter_map(|e| match e {
+                ArenaRoomEvent::RemoteInputReceived { frame, .. } => Some(frame.get()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(frames, [2, 3, 5]);
+    }
+}
+
+#[test]
+fn one_sided_reliable_resume_preserves_delivered_future_inputs_in_lockstep() {
+    let (server, client, id) = link();
+    let (mut a, mut b) = (World::default(), World::default());
+    let mut session = RollbackSession::<World, u32>::new(
+        RollbackConfig {
+            max_prediction: 0,
+            ..arena_config(0)
+        },
+        0,
+    )
+    .unwrap();
+    session.initialize_from_host(&mut a).unwrap();
+    let mut receiver =
+        ArenaRoom::<_, World, _>::new(server, session, RepeatLastInputPredictor, 0, 4);
+    let mut sender = room(Reliable(client), 1, &mut b);
+    receiver.bind_peer_player(id, 1).unwrap();
+    sender.bind_peer_player(id, 0).unwrap();
+    let now = Timestamp::ZERO;
+    let _ = receiver.poll(now, PollBudget::default(), &mut vec![]);
+    let _ = sender.poll(now, PollBudget::default(), &mut vec![]);
+    resume_at(&mut sender, &mut b, 9, true);
+    for value in 9..=12 {
+        sender.advance_local_frame(&mut b, value, now).unwrap();
+    }
+    let _ = receiver.poll(now, PollBudget::default(), &mut vec![]);
+    let _ = sender.poll(now, PollBudget::default(), &mut vec![]);
+    assert_eq!(
+        sender.peer_ack(id).unwrap().last_sent_reliable,
+        Some(BeforeFrame(12))
+    );
+    resume_at(&mut receiver, &mut a, 10, true);
+    assert!(matches!(
+        receiver
+            .session()
+            .build_input_ack_for(1, receiver.timeline_epoch()),
+        Some(FastAckMessage::InputAck {
+            contiguous_through: Some(BeforeFrame(12)),
+            ..
+        })
+    ));
+    for frame in 10..=12 {
+        let outcome = receiver.advance_local_frame(&mut a, 1, now).unwrap();
+        assert!(
+            matches!(outcome, AdvanceOutcome::Advanced { stepped_frame, .. }
+            if stepped_frame == BeforeFrame(frame))
+        );
+    }
+    assert_eq!(a.sum, 36);
+    assert_eq!(
+        receiver.session().frontier().committed,
+        Some(CompletedTick(12))
+    );
+}
+
+#[test]
+fn reliable_handoff_restarts_once_for_a_new_window_with_a_gap() {
+    let (mut driver, client, id) = link();
+    let mut world = World::default();
+    let mut sender = room(Reliable(client), 1, &mut world);
+    let now = Timestamp::ZERO;
+    sender.bind_peer_player(id, 0).unwrap();
+    let _ = driver.poll(now, &mut vec![], PollBudget::default());
+    let _ = sender.poll(now, PollBudget::default(), &mut vec![]);
+    sender.increase_input_delay(2);
+    sender.advance_local_frame(&mut world, 2, now).unwrap();
+    let _ = driver.poll(now, &mut vec![], PollBudget::default());
+    let epoch = sender.timeline_epoch();
+    let ack = |driver: &mut InMemoryServerDriver, origin: u64, through, bitmap| {
+        let mut bytes = vec![WIRE_TAG_ARENA_INPUT_ACK, 0];
+        bytes.extend(origin.to_le_bytes());
+        bytes.extend(
+            FastAckMessage::InputAck {
+                membership_epoch: epoch,
+                contiguous_through: through,
+                selective_bitmap: bitmap,
+            }
+            .into_fast_message()
+            .unwrap()
+            .payload,
+        );
+        driver
+            .try_send(id, OutboundMessage::fast_input(bytes, None))
+            .unwrap();
+    };
+    // A normal ACK can lag queued TCP data. The cursor must stay at frame two.
+    ack(&mut driver, 0, Some(BeforeFrame(0)), 0);
+    let _ = sender.poll(now, PollBudget::default(), &mut vec![]);
+    assert_eq!(
+        sender.peer_ack(id).unwrap().last_sent_reliable,
+        Some(BeforeFrame(2))
+    );
+    // The new checkpoint window reports frame two but lacks one. A stale
+    // pre-resume ACK must not cover the gap, even if it arrives last.
+    ack(&mut driver, 1, None, 2);
+    ack(&mut driver, 0, Some(BeforeFrame(2)), 0);
+    let _ = sender.poll(now, PollBudget::default(), &mut vec![]);
+    let sent_frames = |driver: &mut InMemoryServerDriver| {
+        let mut events = vec![];
+        let _ = driver.poll(now, &mut events, PollBudget::default());
+        events
+            .iter()
+            .filter_map(|event| match event {
+                TransportEvent::Message(msg) if msg.payload[0] == WIRE_TAG_ARENA_INPUT_BUNDLE => {
+                    assert_eq!(msg.payload[6], 1);
+                    Some(u64::from_le_bytes(msg.payload[7..15].try_into().unwrap()))
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    sender.advance_local_frame(&mut world, 3, now).unwrap();
+    assert_eq!(sent_frames(&mut driver), [1, 3]);
+    ack(&mut driver, 1, None, 2);
+    let _ = sender.poll(now, PollBudget::default(), &mut vec![]);
+    sender.advance_local_frame(&mut world, 4, now).unwrap();
+    assert_eq!(sent_frames(&mut driver), [4]);
 }

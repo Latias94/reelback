@@ -11,14 +11,16 @@ use alloc::vec::Vec;
 use core::fmt;
 
 use crate::diagnostics::{DesyncReport, StageDigestEntry};
-use crate::identity::{EntityKey, PeerId};
+use crate::identity::{EntityKey, PeerId, ScopeId};
 use crate::timeline::{BeforeFrame, CompletedTick};
 
 pub use input_queue::{
     InputBundleLimits, InputPredictor, InputQueue, PeerInputAckState, RepeatLastInputPredictor,
     pack_adaptive_input_bundle, pack_adaptive_input_bundle_into,
 };
-pub use prefix_log::{ChecksumBasis, ConfirmedEffectQueue, SettledPrefixEntry, SettledPrefixLog};
+pub use prefix_log::{
+    AuthoritativeEffects, ChecksumBasis, ConfirmedEffectQueue, SettledPrefixEntry, SettledPrefixLog,
+};
 pub use ring::SnapshotRing;
 pub use session::{AdvanceOutcome, ReconcileOutcome, RollbackConfig, RollbackSession};
 
@@ -107,6 +109,13 @@ pub enum RollbackAbortReason<E> {
     InvalidBridgeInputs,
     /// Patch would rewrite committed history or skip pending corrections.
     InvalidAuthoritativeCut,
+    /// The active branch already includes this uncommitted correction.
+    DuplicateAuthoritativePatch {
+        /// Corrected scope.
+        scope: ScopeId,
+        /// Corrected tick.
+        tick: CompletedTick,
+    },
     /// Attempted to install an older checkpoint on the same [`ChecksumBasis`] epoch behind `committed + 1`.
     StaleCheckpointRewind {
         /// Currently committed irreversible tick.
@@ -481,12 +490,16 @@ pub enum AuthoritativeDigest {
     Corrected([u8; 32]),
 }
 /// Transactional host correction applied at the boundary immediately after a completed step.
-pub trait AuthoritativePatch<B: RollbackBackend> {
+pub trait AuthoritativePatch<B: RollbackBackend, E = ()> {
     /// Mutate only the rescued backend and preserve its tick.
     fn apply_after_step(&mut self, tick: CompletedTick, backend: &mut B) -> Result<(), B::Error>;
+
+    /// Edits only this tick's effects at commit, after all fallible replay work succeeds.
+    /// By default corrections (including closures) keep all effects at the patched tick.
+    fn reconcile_effects(&mut self, _effects: &mut AuthoritativeEffects<'_, E>) {}
 }
-impl<B: RollbackBackend, F: FnMut(CompletedTick, &mut B) -> Result<(), B::Error>>
-    AuthoritativePatch<B> for F
+impl<B: RollbackBackend, E, F: FnMut(CompletedTick, &mut B) -> Result<(), B::Error>>
+    AuthoritativePatch<B, E> for F
 {
     fn apply_after_step(&mut self, tick: CompletedTick, backend: &mut B) -> Result<(), B::Error> {
         self(tick, backend)

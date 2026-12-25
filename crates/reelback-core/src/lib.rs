@@ -166,16 +166,16 @@ pub use replication::{
     SentRecordMeta, ShadowSlot, ShadowTable, classify_reconcile_zone, decay_analog_input_mode_b,
 };
 pub use rollback::{
-    AbortDisposition, AdvanceOutcome, AuthoritativeDigest, AuthoritativePatch, CheckpointAnchor,
-    CheckpointDelayPolicy, ChecksumBasis, ConfirmedEffectQueue, DesyncPolicy,
-    DeterminismDiagnostics, DigestVerifyOutcome, EffectfulBackend, InputBundleLimits,
-    InputPredictor, InputQueue, InsertInputOutcome, MissingConfirmedInput, NonDestructiveOutcome,
-    NonDestructiveReconcile, PeerInputAckState, PortableCheckpoint, ReconcileKinematics,
-    ReconcileOutcome, RemoteDigestSample, RemoteInputError, RepeatLastInputPredictor,
-    RescueFailure, RollbackAbort, RollbackAbortReason, RollbackBackend, RollbackConfig,
-    RollbackSession, SessionConfigError, SessionError, SessionMode, SessionStatus,
-    SettledPrefixEntry, SettledPrefixLog, SimulationPass, SnapshotRing, StepContext,
-    SubmitInputError, first_divergent_stage, pack_adaptive_input_bundle,
+    AbortDisposition, AdvanceOutcome, AuthoritativeDigest, AuthoritativeEffects,
+    AuthoritativePatch, CheckpointAnchor, CheckpointDelayPolicy, ChecksumBasis,
+    ConfirmedEffectQueue, DesyncPolicy, DeterminismDiagnostics, DigestVerifyOutcome,
+    EffectfulBackend, InputBundleLimits, InputPredictor, InputQueue, InsertInputOutcome,
+    MissingConfirmedInput, NonDestructiveOutcome, NonDestructiveReconcile, PeerInputAckState,
+    PortableCheckpoint, ReconcileKinematics, ReconcileOutcome, RemoteDigestSample,
+    RemoteInputError, RepeatLastInputPredictor, RescueFailure, RollbackAbort, RollbackAbortReason,
+    RollbackBackend, RollbackConfig, RollbackSession, SessionConfigError, SessionError,
+    SessionMode, SessionStatus, SettledPrefixEntry, SettledPrefixLog, SimulationPass, SnapshotRing,
+    StepContext, SubmitInputError, first_divergent_stage, pack_adaptive_input_bundle,
     pack_adaptive_input_bundle_into,
 };
 pub use room::{
