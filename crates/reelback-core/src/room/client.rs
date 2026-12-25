@@ -11,11 +11,12 @@ use reelback_wire::{
     StateEncoding, TypedComponent, ViewMask,
 };
 
-use crate::identity::{EntityKey, SessionId};
+use crate::identity::{EntityKey, SessionEntitySlot, SessionId};
 use crate::interp::SnapshotInterpolationBuffer;
 use crate::priority::{
     DecodedRecordAction, RecordApplyOutcome, ScopeLifecycleCmd, StateBatchDecodeScratch,
-    StateBatchSink, WIRE_TAG_STATE_BATCH, decode_state_batch_datagram,
+    StateBatchSink, WIRE_TAG_STATE_BATCH, WIRE_TAG_STATE_BATCH_COMPACT,
+    decode_compact_state_batch_datagram, decode_state_batch_datagram,
 };
 use crate::timeline::{ClockDilationController, CompletedTick, RttEstimator, Timestamp};
 use crate::transport::{
@@ -25,14 +26,15 @@ use crate::transport::{
 
 use super::baseline::{BaselineInsertOutcome, ClientBaselineRing};
 use super::wire::{
-    build_app_outbound_message, decode_scope_lifecycle_batch_into, encode_scope_ack_batch,
-    encode_tagged_fast_ack, read_u64_le,
+    build_app_outbound_message, decode_scope_lifecycle_batch_into, decode_server_input_ack,
+    encode_scope_ack_batch, encode_tagged_fast_ack, read_u64_le,
 };
 use super::{
-    ClientRoomConfig, ClientRoomEvent, MAX_CLIENT_INPUT_PAYLOAD_BYTES, MAX_SCOPE_RECORDS_PER_MSG,
-    PeerStage, SCOPE_BATCH_HEADER_BYTES, SCOPE_DESPAWN_OR_ACK_RECORD_BYTES, WIRE_TAG_APP_MESSAGE,
-    WIRE_TAG_CLIENT_IN_GAME, WIRE_TAG_CLIENT_INPUT, WIRE_TAG_CLOCK_PING, WIRE_TAG_CLOCK_PONG,
-    WIRE_TAG_SCOPE_LIFECYCLE, WIRE_TAG_SERVER_IN_GAME_ACK,
+    ClientRoomConfig, ClientRoomEvent, DEFAULT_MAX_DATAGRAM_BYTES, MAX_CLIENT_INPUT_PAYLOAD_BYTES,
+    MAX_INPUT_BUNDLE_ENTRIES, MAX_SCOPE_RECORDS_PER_MSG, PeerStage, SCOPE_BATCH_HEADER_BYTES,
+    SCOPE_DESPAWN_OR_ACK_RECORD_BYTES, WIRE_TAG_APP_MESSAGE, WIRE_TAG_CLIENT_IN_GAME,
+    WIRE_TAG_CLIENT_INPUT, WIRE_TAG_CLIENT_INPUT_BUNDLE, WIRE_TAG_CLOCK_PING, WIRE_TAG_CLOCK_PONG,
+    WIRE_TAG_SCOPE_LIFECYCLE, WIRE_TAG_SERVER_IN_GAME_ACK, WIRE_TAG_SERVER_INPUT_ACK,
 };
 
 /// Bounded client tombstone retention for despawned entities so long sessions stay O(1) bounded.
@@ -55,6 +57,8 @@ const MAX_EARLY_APP_MESSAGES: usize = 16;
 const MAX_EARLY_APP_BYTES: usize = 512 * 1024;
 /// Disconnect fault code raised if early `AppMessage` buffering overflows during `Entering`.
 const EARLY_APP_OVERFLOW_FAULT_CODE: u16 = 0x4150;
+/// Maximum unacknowledged client inputs retained in the sliding redundancy ring.
+const MAX_RETAINED_CLIENT_INPUTS: usize = 64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct BaselineRecoveryState {
@@ -87,12 +91,22 @@ pub struct ClientRoom<D: TransportDriver> {
     last_server_tick: Option<CompletedTick>,
     /// Currently spawned entities mapped to their active per-peer `spawn_gen` (`P2-13`).
     spawned: BTreeMap<EntityKey, u64>,
+    /// O(1) slot lookup table mapping 14-bit `SessionEntitySlot` -> `(gen, EntityKey, spawn_gen)`.
+    slot_bindings: Vec<Option<(u8, EntityKey, u64)>>,
+    /// Reverse map from `EntityKey` to its active `SessionEntitySlot` for O(log N) despawn cleanup.
+    entity_slots: BTreeMap<EntityKey, SessionEntitySlot>,
     max_despawn_gen: BTreeMap<EntityKey, u64>,
     despawn_order: VecDeque<(EntityKey, u64)>,
     baselines: BTreeMap<(EntityKey, ComponentId), ClientBaselineRing>,
     interpolation: SnapshotInterpolationBuffer,
     rtt: RttEstimator,
     clock: ClockDilationController,
+    /// Bounded sliding ring of recent unacknowledged local inputs for Lane 0 redundancy bundling.
+    pending_inputs: VecDeque<(CompletedTick, Vec<u8>)>,
+    /// Latest Mode B `WIRE_TAG_SERVER_INPUT_ACK` summary (`(contiguous_through, selective_bitmap)`).
+    last_input_ack: Option<(Option<CompletedTick>, u64)>,
+    /// Latest server-observed input arrival-lead clock error in milli-ticks (`> 0` = speed up).
+    last_clock_error_milli: Option<i16>,
     /// Coalesced per-entity reliable `ScopeAck` table dynamically chunked by `max_reliable_message`.
     pending_scope_acks: BTreeMap<EntityKey, (bool, u64)>,
     /// Retryable `BaselineMissing` recovery table retained with exponential backoff until healed.
@@ -100,7 +114,7 @@ pub struct ClientRoom<D: TransportDriver> {
     transport_events_scratch: Vec<TransportEvent>,
     decode_scratch: StateBatchDecodeScratch,
     missing_baselines_scratch: Vec<(EntityKey, ComponentId)>,
-    scope_cmds_scratch: Vec<ScopeLifecycleCmd>,
+    scope_cmds_scratch: Vec<(ScopeLifecycleCmd, Option<SessionEntitySlot>)>,
     scope_ack_chunk_scratch: Vec<(bool, EntityKey, u64)>,
     resync_sent_scratch: Vec<((EntityKey, ComponentId), u64)>,
 }
@@ -129,12 +143,17 @@ impl<D: TransportDriver> ClientRoom<D> {
             early_app_bytes: 0,
             last_server_tick: None,
             spawned: BTreeMap::new(),
+            slot_bindings: Vec::new(),
+            entity_slots: BTreeMap::new(),
             max_despawn_gen: BTreeMap::new(),
             despawn_order: VecDeque::new(),
             baselines: BTreeMap::new(),
             interpolation: SnapshotInterpolationBuffer::new(config.interp),
             rtt: RttEstimator::default(),
             clock: ClockDilationController::new(),
+            pending_inputs: VecDeque::new(),
+            last_input_ack: None,
+            last_clock_error_milli: None,
             pending_scope_acks: BTreeMap::new(),
             pending_baseline_missing: BTreeMap::new(),
             transport_events_scratch: Vec::new(),
@@ -156,12 +175,17 @@ impl<D: TransportDriver> ClientRoom<D> {
         self.early_app_bytes = 0;
         self.last_server_tick = None;
         self.spawned.clear();
+        self.slot_bindings.clear();
+        self.entity_slots.clear();
         self.max_despawn_gen.clear();
         self.despawn_order.clear();
         self.baselines.clear();
         self.interpolation.clear();
         self.rtt = RttEstimator::default();
         self.clock = ClockDilationController::new();
+        self.pending_inputs.clear();
+        self.last_input_ack = None;
+        self.last_clock_error_milli = None;
         self.pending_scope_acks.clear();
         self.pending_baseline_missing.clear();
     }
@@ -364,14 +388,40 @@ impl<D: TransportDriver> ClientRoom<D> {
         }
     }
 
-    /// Feeds the current `(local_predicted_tick, last_server_tick + recommended_input_lead_ticks)`
-    /// error into [`ClockDilationController`] and returns the bounded speed multiplier in per-mille
-    /// (`1000` = `1.000x`, `> 1000` = speed up slightly, `< 1000` = slow down slightly).
+    /// Latest server Mode B input acknowledgment `(contiguous_through, selective_bitmap)`.
+    #[inline]
+    #[must_use]
+    pub const fn last_input_ack(&self) -> Option<(Option<CompletedTick>, u64)> {
+        self.last_input_ack
+    }
+
+    /// Latest server-measured input arrival-lead clock error in milli-ticks (`> 0` = client behind
+    /// target → speed up; `< 0` = client ahead of target → slow down).
+    #[inline]
+    #[must_use]
+    pub const fn last_clock_error_milli(&self) -> Option<i16> {
+        self.last_clock_error_milli
+    }
+
+    /// Number of unacknowledged local inputs currently retained in the client redundancy ring.
+    #[inline]
+    #[must_use]
+    pub fn pending_input_count(&self) -> usize {
+        self.pending_inputs.len()
+    }
+
+    /// Feeds the latest server-measured input arrival-lead error (preferred when `InputAck` has
+    /// arrived) or falls back to `(last_server_tick + recommended_input_lead_ticks) -
+    /// local_predicted_tick` into [`ClockDilationController`], returning the bounded speed
+    /// multiplier in per-mille (`1000` = `1.000x`, `> 1000` = speed up, `< 1000` = slow down).
     pub fn update_clock_dilation(
         &mut self,
         local_predicted_tick: u64,
         tick_duration_us: u64,
     ) -> u16 {
+        if let Some(server_err) = self.last_clock_error_milli {
+            return self.clock.update(i32::from(server_err));
+        }
         let Some(server_tick) = self.last_server_tick else {
             return self.clock.speed_permille();
         };
@@ -472,6 +522,11 @@ impl<D: TransportDriver> ClientRoom<D> {
     /// Sends one tick-stamped opaque client input payload on `Lane::UnreliableFast`
     /// (`is_replaceable_snapshot = false`, never dropped by `wss://` snapshot backpressure).
     ///
+    /// Automatically packs up to `effective_input_redundancy(desired_input_redundancy)` recent
+    /// unacknowledged inputs newest-first within the current path MTU (`WIRE_TAG_CLIENT_INPUT_BUNDLE`)
+    /// on datagram transports, and clamps redundancy strictly to `1` (`WIRE_TAG_CLIENT_INPUT`) on
+    /// `ReliableFallback` transports (`ws://`/`wss://`, ADR-0003).
+    ///
     /// Fails closed with [`SendError::NotConnected`] until server confirms [`PeerStage::InGame`]
     /// (`TD-09`).
     pub fn send_input(&mut self, tick: CompletedTick, input_bytes: &[u8]) -> Result<(), SendError> {
@@ -485,11 +540,68 @@ impl<D: TransportDriver> ClientRoom<D> {
                 maximum: MAX_CLIENT_INPUT_PAYLOAD_BYTES,
             });
         }
-        let mut payload = Vec::with_capacity(11 + input_bytes.len());
-        payload.push(WIRE_TAG_CLIENT_INPUT);
-        payload.extend_from_slice(&tick.get().to_le_bytes());
-        payload.extend_from_slice(&(input_bytes.len() as u16).to_le_bytes());
-        payload.extend_from_slice(input_bytes);
+        let redundancy = self.capabilities.map_or(1usize, |caps| {
+            usize::from(
+                caps.effective_input_redundancy(self.config.desired_input_redundancy.max(1)),
+            )
+        });
+        let mtu = self
+            .limits
+            .map_or(DEFAULT_MAX_DATAGRAM_BYTES, |l| l.max_unreliable_payload);
+
+        // Record into bounded sliding redundancy ring (replacing if same tick, trimming oldest).
+        if let Some(pos) = self.pending_inputs.iter().position(|(t, _)| *t == tick) {
+            if let Some(entry) = self.pending_inputs.get_mut(pos) {
+                entry.1.clear();
+                entry.1.extend_from_slice(input_bytes);
+            }
+        } else {
+            while self.pending_inputs.len() >= MAX_RETAINED_CLIENT_INPUTS {
+                let _ = self.pending_inputs.pop_front();
+            }
+            self.pending_inputs.push_back((tick, input_bytes.to_vec()));
+        }
+
+        let max_bundle = redundancy.min(MAX_INPUT_BUNDLE_ENTRIES);
+        let payload = if max_bundle <= 1 || self.pending_inputs.len() <= 1 {
+            let mut single = Vec::with_capacity(11 + input_bytes.len());
+            single.push(WIRE_TAG_CLIENT_INPUT);
+            single.extend_from_slice(&tick.get().to_le_bytes());
+            single.extend_from_slice(&(input_bytes.len() as u16).to_le_bytes());
+            single.extend_from_slice(input_bytes);
+            single
+        } else {
+            // Pack newest-first within MTU so truncation never drops the freshest input.
+            let mut included = 0usize;
+            let mut bytes_used = 2usize; // tag + count
+            for (_, data) in self.pending_inputs.iter().rev().take(max_bundle) {
+                let entry_bytes = 10usize.saturating_add(data.len());
+                if included > 0 && bytes_used.saturating_add(entry_bytes) > mtu {
+                    break;
+                }
+                bytes_used = bytes_used.saturating_add(entry_bytes);
+                included += 1;
+            }
+            if included <= 1 {
+                let mut single = Vec::with_capacity(11 + input_bytes.len());
+                single.push(WIRE_TAG_CLIENT_INPUT);
+                single.extend_from_slice(&tick.get().to_le_bytes());
+                single.extend_from_slice(&(input_bytes.len() as u16).to_le_bytes());
+                single.extend_from_slice(input_bytes);
+                single
+            } else {
+                let mut bundle = Vec::with_capacity(bytes_used);
+                bundle.push(WIRE_TAG_CLIENT_INPUT_BUNDLE);
+                bundle.push(included as u8);
+                for (t, data) in self.pending_inputs.iter().rev().take(included) {
+                    bundle.extend_from_slice(&t.get().to_le_bytes());
+                    bundle.extend_from_slice(&(data.len() as u16).to_le_bytes());
+                    bundle.extend_from_slice(data);
+                }
+                bundle
+            }
+        };
+
         self.driver
             .try_send(session, OutboundMessage::fast_input(payload, None))
             .map_err(|r| r.error)
@@ -628,6 +740,7 @@ impl<D: TransportDriver> ClientRoom<D> {
     }
 
     fn clear_entity_state(&mut self, entity: EntityKey) {
+        self.unbind_entity_slot(entity);
         let range = (entity, ComponentId(0))..=(entity, ComponentId(u64::MAX));
         let base_keys: Vec<(EntityKey, ComponentId)> = self
             .baselines
@@ -646,6 +759,35 @@ impl<D: TransportDriver> ClientRoom<D> {
             self.pending_baseline_missing.remove(&k);
         }
         self.interpolation.remove_entity(entity);
+    }
+
+    fn bind_entity_slot(&mut self, entity: EntityKey, spawn_gen: u64, slot: SessionEntitySlot) {
+        self.unbind_entity_slot(entity);
+        let idx = usize::from(slot.slot());
+        if idx >= self.slot_bindings.len() {
+            self.slot_bindings.resize(idx + 1, None);
+        }
+        if let Some(entry) = self.slot_bindings.get_mut(idx) {
+            if let Some((_, old_entity, _)) = *entry
+                && old_entity != entity
+                && self.entity_slots.get(&old_entity) == Some(&slot)
+            {
+                self.entity_slots.remove(&old_entity);
+            }
+            *entry = Some((slot.generation(), entity, spawn_gen));
+        }
+        self.entity_slots.insert(entity, slot);
+    }
+
+    fn unbind_entity_slot(&mut self, entity: EntityKey) {
+        if let Some(old_slot) = self.entity_slots.remove(&entity) {
+            let idx = usize::from(old_slot.slot());
+            if let Some(entry) = self.slot_bindings.get_mut(idx)
+                && matches!(*entry, Some((g, e, _)) if g == old_slot.generation() && e == entity)
+            {
+                *entry = None;
+            }
+        }
     }
 
     fn handle_inbound_message(
@@ -682,7 +824,7 @@ impl<D: TransportDriver> ClientRoom<D> {
                 let mut ack_overflow = false;
                 let ok = decode_scope_lifecycle_batch_into(payload, &mut cmds).is_ok();
                 if ok {
-                    for cmd in cmds.drain(..) {
+                    for (cmd, slot) in cmds.drain(..) {
                         let cmd_entity = match cmd {
                             ScopeLifecycleCmd::Spawn { entity, .. }
                             | ScopeLifecycleCmd::Despawn { entity, .. } => entity,
@@ -717,6 +859,9 @@ impl<D: TransportDriver> ClientRoom<D> {
                                                 spawn_gen: prev_gen,
                                             });
                                             self.spawned.insert(entity, spawn_gen);
+                                            if let Some(s) = slot {
+                                                self.bind_entity_slot(entity, spawn_gen, s);
+                                            }
                                             out_events.push(ClientRoomEvent::EntitySpawned {
                                                 entity,
                                                 spawn_gen,
@@ -725,6 +870,9 @@ impl<D: TransportDriver> ClientRoom<D> {
                                         }
                                     } else {
                                         self.spawned.insert(entity, spawn_gen);
+                                        if let Some(s) = slot {
+                                            self.bind_entity_slot(entity, spawn_gen, s);
+                                        }
                                         out_events.push(ClientRoomEvent::EntitySpawned {
                                             entity,
                                             spawn_gen,
@@ -758,9 +906,10 @@ impl<D: TransportDriver> ClientRoom<D> {
                     self.fail_closed(SCOPE_ACK_OVERFLOW_FAULT_CODE);
                 }
             }
-            (Lane::UnreliableFast, WIRE_TAG_STATE_BATCH) => {
+            (Lane::UnreliableFast, WIRE_TAG_STATE_BATCH | WIRE_TAG_STATE_BATCH_COMPACT) => {
                 let mut budget = BudgetTracker::new(self.config.decode_budget);
                 self.missing_baselines_scratch.clear();
+                let slot_bindings = &self.slot_bindings;
                 let mut sink = ClientBatchSink {
                     schemas: &self.schemas,
                     spawned: &self.spawned,
@@ -769,13 +918,33 @@ impl<D: TransportDriver> ClientRoom<D> {
                     missing: &mut self.missing_baselines_scratch,
                     out_events,
                 };
-                if let Ok((header, applied_mask)) = decode_state_batch_datagram(
-                    &self.schemas,
-                    payload,
-                    &mut budget,
-                    &mut self.decode_scratch,
-                    &mut sink,
-                ) {
+                let decoded = if tag == WIRE_TAG_STATE_BATCH_COMPACT {
+                    decode_compact_state_batch_datagram(
+                        &self.schemas,
+                        payload,
+                        &mut budget,
+                        &mut self.decode_scratch,
+                        |slot| {
+                            slot_bindings
+                                .get(usize::from(slot.slot()))
+                                .copied()
+                                .flatten()
+                                .and_then(|(g, entity, spawn_gen)| {
+                                    (g == slot.generation()).then_some((entity, spawn_gen))
+                                })
+                        },
+                        &mut sink,
+                    )
+                } else {
+                    decode_state_batch_datagram(
+                        &self.schemas,
+                        payload,
+                        &mut budget,
+                        &mut self.decode_scratch,
+                        &mut sink,
+                    )
+                };
+                if let Ok((header, applied_mask)) = decoded {
                     if self.last_server_tick.is_none_or(|t| header.tick > t) {
                         self.last_server_tick = Some(header.tick);
                     }
@@ -806,6 +975,25 @@ impl<D: TransportDriver> ClientRoom<D> {
                     {
                         let _ = self.driver.try_send(session, ack_msg);
                     }
+                }
+            }
+            (Lane::UnreliableFast, WIRE_TAG_SERVER_INPUT_ACK) => {
+                if let Ok((contig, bitmap, clock_err)) = decode_server_input_ack(payload) {
+                    self.last_input_ack = Some((contig, bitmap));
+                    self.last_clock_error_milli = Some(clock_err);
+                    let base = contig.map_or(0, |c| c.get().saturating_add(1));
+                    self.pending_inputs.retain(|(t, _)| {
+                        if contig.is_some_and(|c| *t <= c) {
+                            return false;
+                        }
+                        if let Some(delta) = t.get().checked_sub(base)
+                            && delta < 64
+                            && ((bitmap >> delta) & 1) != 0
+                        {
+                            return false;
+                        }
+                        true
+                    });
                 }
             }
             (Lane::UnreliableFast, WIRE_TAG_CLOCK_PONG) => {

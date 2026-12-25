@@ -1,7 +1,7 @@
 //! Bandwidth-budgeted `PriorityAccumulator`, MTU-bounded state datagram packing, and
 //! ACK-confirmed per-peer `ScopedEntities` Spawn/Despawn lifecycle tracking (M4.1, ADR-0004/0005).
 
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, VecDeque};
 use alloc::vec::Vec;
 use core::ops::Bound;
 
@@ -10,21 +10,31 @@ use reelback_wire::{
     StateEncoding, ViewMask, decode_component, validate_component_delta_without_baseline,
 };
 
-use crate::identity::{EntityKey, NetworkEntityId, PeerId};
+use crate::identity::{EntityKey, NetworkEntityId, PeerId, SessionEntitySlot};
 use crate::replication::{
     MAX_RECORDS_PER_STATE_BATCH, PeerReplicationState, ReplicationError, SentRecordMeta,
     ShadowTable,
 };
 use crate::timeline::CompletedTick;
 
-/// Wire tag byte identifying a packed M4 state batch datagram on `Lane::UnreliableFast`.
+/// Wire tag byte identifying a packed M4 state batch datagram with full 47-byte `EntityKey` headers
+/// on `Lane::UnreliableFast`.
 pub const WIRE_TAG_STATE_BATCH: u8 = 0x53; // 'S'
+/// Wire tag byte identifying a compact `SessionEntitySlot` state batch datagram (~6–8 byte record
+/// headers) on `Lane::UnreliableFast` (ADR-0005, M5 Wave 1).
+pub const WIRE_TAG_STATE_BATCH_COMPACT: u8 = 0x54; // 'T'
 /// Fixed byte header size of a packed state batch:
 /// `[tag: u8 (1), record_count: u8 (1), batch_id: u32 (4), tick: u64 (8)] = 14 bytes`.
 pub const STATE_BATCH_HEADER_BYTES: usize = 14;
-/// Per-record fixed prefix inside a packed state batch:
+/// Per-record fixed prefix inside a full-key state batch (`0x53`):
 /// `[net_id: u64 (8), spawn_incarnation: u32 (4), spawn_gen: u64 (8), comp_id: u64 (8), base_rev: u64 (8), record_rev: u64 (8), view_mask: u8 (1), payload_len: u16 (2)] = 47 bytes`.
 pub const STATE_RECORD_PREFIX_BYTES: usize = 47;
+/// Minimum per-record prefix size inside a compact `SessionEntitySlot` state batch (`0x54`):
+/// `[hdr24: 3B | schema_idx: 1B+ | record_rev: 1B+ | payload_len: 1B+] = 6 bytes` (7–8 bytes typical
+/// for steady-state residual deltas with `rev_diff`).
+pub const COMPACT_STATE_RECORD_MIN_PREFIX_BYTES: usize = 6;
+/// Worst-case per-record prefix size inside a compact state batch (`3 + 3 + 10 + 10 + 2 = 28 bytes`).
+pub const COMPACT_STATE_RECORD_MAX_PREFIX_BYTES: usize = 28;
 /// Maximum encoded payload length for a single component record inside a fast state datagram.
 pub const MAX_SINGLE_RECORD_BYTES: usize = 1200;
 
@@ -73,10 +83,14 @@ pub enum ScopeLifecycleCmd {
     },
 }
 
-/// Per-peer ACK-tracked entity scope table preventing dropped Spawn/Despawn ghosts (ADR-0005).
+/// Per-peer ACK-tracked entity scope table preventing dropped Spawn/Despawn ghosts and assigning
+/// compact 18-bit [`SessionEntitySlot`] handles (`14-bit slot + 4-bit gen`, ADR-0005).
 #[derive(Debug, Default, Clone)]
 pub struct ScopedEntities {
     entries: BTreeMap<EntityKey, ScopedEntityPhase>,
+    entity_slots: BTreeMap<EntityKey, SessionEntitySlot>,
+    free_slots: VecDeque<(u16, u8)>,
+    next_slot_index: u16,
     exit_scratch: Vec<EntityKey>,
     visible_keys_scratch: Vec<EntityKey>,
     next_spawn_gen: u64,
@@ -88,6 +102,9 @@ impl ScopedEntities {
     pub const fn new() -> Self {
         Self {
             entries: BTreeMap::new(),
+            entity_slots: BTreeMap::new(),
+            free_slots: VecDeque::new(),
+            next_slot_index: 0,
             exit_scratch: Vec::new(),
             visible_keys_scratch: Vec::new(),
             next_spawn_gen: 1,
@@ -107,11 +124,40 @@ impl ScopedEntities {
         }
     }
 
-    /// Clears all tracked entities (e.g. on peer disconnect/reset).
+    /// Clears all tracked entities and compact slot bindings (e.g. on peer disconnect/reset).
     pub fn clear(&mut self) {
         self.entries.clear();
+        self.entity_slots.clear();
+        self.free_slots.clear();
+        self.next_slot_index = 0;
         self.exit_scratch.clear();
         self.visible_keys_scratch.clear();
+    }
+
+    /// Returns the compact [`SessionEntitySlot`] bound to `entity` in this peer's scope, if any.
+    #[inline]
+    #[must_use]
+    pub fn slot_for(&self, entity: EntityKey) -> Option<SessionEntitySlot> {
+        self.entity_slots.get(&entity).copied()
+    }
+
+    fn alloc_slot(&mut self) -> Option<SessionEntitySlot> {
+        if let Some((slot_idx, gen_val)) = self.free_slots.pop_front() {
+            return SessionEntitySlot::new(slot_idx, gen_val);
+        }
+        if self.next_slot_index <= SessionEntitySlot::MAX_SLOT {
+            let slot_idx = self.next_slot_index;
+            self.next_slot_index = self.next_slot_index.saturating_add(1);
+            return SessionEntitySlot::new(slot_idx, 0);
+        }
+        None
+    }
+
+    fn release_slot(&mut self, entity: EntityKey) {
+        if let Some(slot) = self.entity_slots.remove(&entity) {
+            let next_gen = slot.generation().wrapping_add(1) & SessionEntitySlot::MAX_GEN;
+            self.free_slots.push_back((slot.slot(), next_gen));
+        }
     }
 
     fn alloc_spawn_gen(&mut self) -> u64 {
@@ -170,6 +216,12 @@ impl ScopedEntities {
                 *spawn_gen
             }
             Some(ScopedEntityPhase::PendingDespawn { .. }) | None => {
+                // Release any prior slot (bumping its 4-bit generation) before allocating a fresh
+                // handle so delayed Lane 0 datagrams from a previous incarnation can never alias.
+                self.release_slot(entity);
+                if let Some(slot) = self.alloc_slot() {
+                    self.entity_slots.insert(entity, slot);
+                }
                 let spawn_gen = self.alloc_spawn_gen();
                 self.entries
                     .insert(entity, ScopedEntityPhase::PendingSpawn { spawn_gen, view });
@@ -283,6 +335,7 @@ impl ScopedEntities {
             Some(ScopedEntityPhase::PendingDespawn { .. })
         ) {
             self.entries.remove(&entity);
+            self.release_slot(entity);
             true
         } else {
             false
@@ -315,13 +368,15 @@ impl ScopedEntities {
     }
 
     /// Confirms client receipt of `Despawn(entity, spawn_gen)`, removing the entry ONLY if
-    /// `spawn_gen` still matches (stale ACKs after re-entry are rejected).
+    /// `spawn_gen` still matches (stale ACKs after re-entry are rejected) and returning its
+    /// [`SessionEntitySlot`] to the FIFO free list with an incremented 4-bit generation.
     pub fn confirm_despawn_acked(&mut self, entity: EntityKey, spawn_gen: u64) -> bool {
         if let Some(ScopedEntityPhase::PendingDespawn { spawn_gen: cur_gen }) =
             self.entries.get(&entity).copied()
             && cur_gen == spawn_gen
         {
             self.entries.remove(&entity);
+            self.release_slot(entity);
             return true;
         }
         false
@@ -898,6 +953,228 @@ impl MtuStateDatagramPacker {
         })
     }
 
+    /// Phase 1 compact variant (ADR-0005): encodes dirty scoped candidates using 6–8 byte
+    /// [`SessionEntitySlot`] + compact `SchemaTable` index + canonical LEB128 varint record
+    /// prefixes (`WIRE_TAG_STATE_BATCH_COMPACT = 0x54`), increasing entities-per-MTU by ~4–5x.
+    ///
+    /// Automatically falls back to full 47-byte [`Self::prepare_for_peer`] (`0x53`) if any dirty
+    /// candidate lacks a compact `SessionEntitySlot` (e.g. `> 16384` simultaneously scoped entities)
+    /// or `u16` schema index.
+    #[allow(clippy::too_many_arguments)]
+    pub fn prepare_compact_for_peer(
+        &mut self,
+        shadow: &ShadowTable,
+        schemas: &SchemaTable,
+        peer: &PeerReplicationState,
+        priority: &mut PriorityAccumulator,
+        scoped: &ScopedEntities,
+        candidates: &[PriorityCandidate],
+        tick: CompletedTick,
+        max_unreliable_payload: usize,
+        out_buf: &mut [u8],
+    ) -> Result<PackedBatchSummary, ReplicationError> {
+        self.prepared_binding = None;
+        self.deferred_ready = false;
+        self.metas_scratch.clear();
+        self.telemetry_scratch.clear();
+        self.candidates_scratch.clear();
+
+        for &cand in candidates {
+            if !cand.view.is_valid() {
+                return Err(ReplicationError::Encode(EncodeError::InvalidSchema));
+            }
+            self.candidates_scratch.push(cand);
+        }
+        dedup_candidates_in_place(&mut self.candidates_scratch);
+        self.candidates_scratch.retain(|cand| {
+            cand.view != ViewMask::NONE
+                && peer.needs_send(shadow, cand.entity, cand.component, cand.view)
+        });
+        if self.candidates_scratch.is_empty() {
+            return Ok(PackedBatchSummary {
+                batch_id: 0,
+                record_count: 0,
+                bytes_written: 0,
+                deferred_count: 0,
+                oversized_count: 0,
+            });
+        }
+
+        // Verify every dirty candidate has a compact slot & schema index; otherwise fall back to
+        // full-key `0x53` batch encoding cleanly.
+        let all_compact = self.candidates_scratch.iter().all(|cand| {
+            scoped.slot_for(cand.entity).is_some()
+                && schemas.compact_index(cand.component).is_some()
+        });
+        if !all_compact {
+            return self.prepare_for_peer(
+                shadow,
+                schemas,
+                peer,
+                priority,
+                candidates,
+                tick,
+                max_unreliable_payload,
+                out_buf,
+            );
+        }
+
+        let mtu = max_unreliable_payload.min(out_buf.len());
+        if mtu < STATE_BATCH_HEADER_BYTES {
+            self.deferred_ready = true;
+            let count = self.candidates_scratch.len();
+            return Ok(PackedBatchSummary {
+                batch_id: 0,
+                record_count: 0,
+                bytes_written: 0,
+                deferred_count: count,
+                oversized_count: count,
+            });
+        }
+
+        let ranked_len = priority.preview_rank(&self.candidates_scratch).len();
+
+        let mut cursor = STATE_BATCH_HEADER_BYTES;
+        let max_single_budget = mtu.saturating_sub(STATE_BATCH_HEADER_BYTES);
+        let mut rec_buf = [0u8; MAX_SINGLE_RECORD_BYTES];
+        let mut prefix_buf = [0u8; COMPACT_STATE_RECORD_MAX_PREFIX_BYTES];
+        let mut deferred = 0usize;
+        let mut oversized = 0usize;
+
+        for rank_idx in 0..ranked_len {
+            let Some(&sched) = priority.scratch.get(rank_idx) else {
+                break;
+            };
+            let remaining = mtu.saturating_sub(cursor);
+            if self.metas_scratch.len() >= MAX_RECORDS_PER_STATE_BATCH {
+                deferred += ranked_len - rank_idx;
+                break;
+            }
+            if remaining <= COMPACT_STATE_RECORD_MIN_PREFIX_BYTES {
+                if max_single_budget <= COMPACT_STATE_RECORD_MIN_PREFIX_BYTES {
+                    oversized += ranked_len - rank_idx;
+                }
+                deferred += ranked_len - rank_idx;
+                break;
+            }
+            let Some(slot) = scoped.slot_for(sched.entity) else {
+                deferred += 1;
+                continue;
+            };
+            let Some(schema_idx) = schemas.compact_index(sched.component) else {
+                deferred += 1;
+                continue;
+            };
+
+            let mut writer = BitWriter::new(&mut rec_buf);
+            let encoded = peer.encode_component_for_peer(
+                shadow,
+                schemas,
+                sched.entity,
+                sched.component,
+                sched.view,
+                &mut writer,
+            );
+            let (encoding, meta) = match encoded {
+                Ok(pair) => pair,
+                Err(ReplicationError::Encode(EncodeError::BufferFull)) => {
+                    deferred += 1;
+                    oversized += 1;
+                    continue;
+                }
+                Err(e) => {
+                    self.discard_prepared();
+                    return Err(e);
+                }
+            };
+            let bits_written = writer.bits_written() as u32;
+            let payload_len = match writer.finish() {
+                Ok(len) => len,
+                Err(e) => {
+                    self.discard_prepared();
+                    return Err(e.into());
+                }
+            };
+            let Some(prefix_len) = encode_compact_record_prefix(
+                slot,
+                sched.view,
+                schema_idx,
+                meta.base_rev,
+                meta.rev,
+                payload_len,
+                &mut prefix_buf,
+            ) else {
+                deferred += 1;
+                oversized += 1;
+                continue;
+            };
+            let total_rec_bytes = prefix_len.saturating_add(payload_len);
+            if total_rec_bytes > max_single_budget || payload_len > MAX_SINGLE_RECORD_BYTES {
+                deferred += 1;
+                oversized += 1;
+                continue;
+            }
+            if total_rec_bytes > remaining {
+                deferred += 1;
+                continue;
+            }
+
+            let prefix_end = cursor + prefix_len;
+            let payload_end = prefix_end + payload_len;
+            if let (Some(dst), Some(src)) = (
+                out_buf.get_mut(cursor..prefix_end),
+                prefix_buf.get(..prefix_len),
+            ) {
+                dst.copy_from_slice(src);
+            }
+            if let (Some(dst), Some(src)) = (
+                out_buf.get_mut(prefix_end..payload_end),
+                rec_buf.get(..payload_len),
+            ) {
+                dst.copy_from_slice(src);
+            }
+            cursor = payload_end;
+            self.metas_scratch.push(meta);
+            self.telemetry_scratch.push(PreparedRecordTelemetry {
+                component: sched.component,
+                encoding,
+                bits_written,
+            });
+        }
+
+        if self.metas_scratch.is_empty() {
+            self.deferred_ready = deferred > 0;
+            return Ok(PackedBatchSummary {
+                batch_id: 0,
+                record_count: 0,
+                bytes_written: 0,
+                deferred_count: deferred,
+                oversized_count: oversized,
+            });
+        }
+
+        let batch_id = peer.peek_next_batch_id();
+        let record_count = self.metas_scratch.len();
+        if let Some(hdr) = out_buf.get_mut(0..STATE_BATCH_HEADER_BYTES) {
+            let mut h = [0u8; STATE_BATCH_HEADER_BYTES];
+            h[0] = WIRE_TAG_STATE_BATCH_COMPACT;
+            h[1] = record_count as u8;
+            h[2..6].copy_from_slice(&batch_id.to_le_bytes());
+            h[6..14].copy_from_slice(&tick.get().to_le_bytes());
+            hdr.copy_from_slice(&h);
+        }
+        self.prepared_binding = Some((peer.peer(), batch_id));
+        self.deferred_ready = true;
+
+        Ok(PackedBatchSummary {
+            batch_id,
+            record_count,
+            bytes_written: cursor,
+            deferred_count: deferred,
+            oversized_count: oversized,
+        })
+    }
+
     /// Phase 2 (commit): verifies that `(peer.peer(), peer.peek_next_batch_id())` still matches
     /// the prepared datagram, registers the batch in `peer`'s `SentBatchRing`, resets sent record
     /// priority, and commits one tick of starvation debt for deferred records.
@@ -1274,6 +1551,321 @@ pub fn decode_state_batch_datagram(
     }
 
     Ok((header, applied_mask))
+}
+
+/// Decodes a compact `SessionEntitySlot` state batch datagram (`WIRE_TAG_STATE_BATCH_COMPACT`)
+/// produced by [`MtuStateDatagramPacker::prepare_compact_for_peer`], resolving each 18-bit slot via
+/// `resolve_slot` into `(EntityKey, spawn_gen)`.
+///
+/// Whole-batch atomic: validates framing, canonical LEB128 varints, reserved header bits, wire
+/// gates, decode budget, and exact trailing-byte boundaries before invoking `sink.on_record`.
+/// Delayed records referencing an unmapped/expired slot still pass structural wire validation so
+/// malformed payloads fail atomically while legitimate stale slots are ignored without rejecting
+/// live sibling records in the same datagram.
+pub fn decode_compact_state_batch_datagram(
+    schemas: &SchemaTable,
+    datagram: &[u8],
+    budget: &mut BudgetTracker,
+    scratch: &mut StateBatchDecodeScratch,
+    mut resolve_slot: impl FnMut(SessionEntitySlot) -> Option<(EntityKey, u64)>,
+    sink: &mut impl StateBatchSink,
+) -> Result<(DecodedBatchHeader, u64), DecodeError> {
+    budget.check_datagram_len(datagram.len())?;
+    budget.charge_message()?;
+    if datagram.len() < STATE_BATCH_HEADER_BYTES {
+        return Err(DecodeError::UnexpectedEof);
+    }
+    let tag = *datagram.first().ok_or(DecodeError::UnexpectedEof)?;
+    if tag != WIRE_TAG_STATE_BATCH_COMPACT {
+        return Err(DecodeError::SchemaMismatch);
+    }
+    let record_count = *datagram.get(1).ok_or(DecodeError::UnexpectedEof)?;
+    if record_count == 0 {
+        return Err(DecodeError::ValueOutOfRange);
+    }
+    if usize::from(record_count) > MAX_RECORDS_PER_STATE_BATCH {
+        return Err(DecodeError::BudgetExceeded);
+    }
+    let batch_id = read_u32_le(datagram, 2)?;
+    if batch_id == 0 {
+        return Err(DecodeError::ValueOutOfRange);
+    }
+    let tick = CompletedTick(read_u64_le(datagram, 6)?);
+    let header = DecodedBatchHeader {
+        batch_id,
+        tick,
+        record_count,
+    };
+
+    scratch.staged_records.clear();
+    scratch.staged_words.clear();
+    let mut cursor = STATE_BATCH_HEADER_BYTES;
+
+    // Phase 1: Decode and validate EVERY record into staging buffers (zero sink mutations on error).
+    for rec_idx in 0..usize::from(record_count) {
+        let b0 = *datagram.get(cursor).ok_or(DecodeError::UnexpectedEof)?;
+        let b1 = *datagram.get(cursor + 1).ok_or(DecodeError::UnexpectedEof)?;
+        let b2 = *datagram.get(cursor + 2).ok_or(DecodeError::UnexpectedEof)?;
+        cursor += 3;
+        let hdr24 = u32::from(b0) | (u32::from(b1) << 8) | (u32::from(b2) << 16);
+        // Bit 23 is reserved and MUST be zero.
+        if (hdr24 & (1 << 23)) != 0 {
+            return Err(DecodeError::ValueOutOfRange);
+        }
+        let slot =
+            SessionEntitySlot::from_u32_18(hdr24 & 0x3_ffff).ok_or(DecodeError::ValueOutOfRange)?;
+        let raw_view = ((hdr24 >> 18) & 0x0f) as u8;
+        if raw_view == 0 {
+            return Err(DecodeError::ValueOutOfRange);
+        }
+        let view = ViewMask(raw_view);
+        let has_base_rev = ((hdr24 >> 22) & 1) != 0;
+
+        let schema_idx_raw = read_canonical_varint_u64(datagram, &mut cursor)?;
+        let schema_idx = u16::try_from(schema_idx_raw).map_err(|_| DecodeError::SchemaMismatch)?;
+        let schema = schemas
+            .get_by_compact_index(schema_idx)
+            .ok_or(DecodeError::SchemaMismatch)?;
+        let comp_id = schema.id();
+
+        let record_rev = read_canonical_varint_u64(datagram, &mut cursor)?;
+        if record_rev == 0 {
+            return Err(DecodeError::ValueOutOfRange);
+        }
+        let base_rev = if has_base_rev {
+            let rev_diff = read_canonical_varint_u64(datagram, &mut cursor)?;
+            let base = record_rev
+                .checked_sub(rev_diff)
+                .ok_or(DecodeError::ValueOutOfRange)?;
+            if base == 0 {
+                return Err(DecodeError::ValueOutOfRange);
+            }
+            base
+        } else {
+            0
+        };
+
+        let payload_len_raw = read_canonical_varint_u64(datagram, &mut cursor)?;
+        let payload_len =
+            usize::try_from(payload_len_raw).map_err(|_| DecodeError::BudgetExceeded)?;
+        if payload_len > MAX_SINGLE_RECORD_BYTES {
+            return Err(DecodeError::BudgetExceeded);
+        }
+        let payload_end = cursor
+            .checked_add(payload_len)
+            .ok_or(DecodeError::UnexpectedEof)?;
+        let payload = datagram
+            .get(cursor..payload_end)
+            .ok_or(DecodeError::UnexpectedEof)?;
+        cursor = payload_end;
+
+        let word_len = schema.word_count();
+        scratch.decoded_words.clear();
+        scratch.decoded_words.resize(word_len, 0);
+
+        let mut peek_reader = BitReader::new(payload);
+        let mode_bits = peek_reader.read_bits(2)?;
+        let mode = StateEncoding::from_bits(mode_bits)?;
+        if matches!(mode, StateEncoding::Full) != (base_rev == 0) {
+            return Err(DecodeError::ValueOutOfRange);
+        }
+
+        let Some((entity, spawn_gen)) = resolve_slot(slot) else {
+            // Unmapped or stale slot: structurally validate the record payload so corrupt bytes
+            // still fail the batch atomically, then omit from staged sink delivery & applied_mask.
+            let mut reader = BitReader::new(payload);
+            if matches!(mode, StateEncoding::Full) {
+                let _ = decode_component(
+                    schema,
+                    None,
+                    view,
+                    &mut reader,
+                    budget,
+                    &mut scratch.decoded_words,
+                )?;
+            } else {
+                let _ =
+                    validate_component_delta_without_baseline(schema, view, &mut reader, budget)?;
+            }
+            reader.finish()?;
+            continue;
+        };
+
+        scratch.baseline_words.clear();
+        let has_base = if matches!(mode, StateEncoding::Full) {
+            false
+        } else {
+            sink.load_baseline(entity, comp_id, base_rev, &mut scratch.baseline_words)
+        };
+
+        if !matches!(mode, StateEncoding::Full) && !has_base {
+            let mut reader = BitReader::new(payload);
+            let _ = validate_component_delta_without_baseline(schema, view, &mut reader, budget)?;
+            reader.finish()?;
+            scratch.staged_records.push(StagedRecord {
+                rec_idx,
+                entity,
+                spawn_gen,
+                component: comp_id,
+                record_rev,
+                view,
+                action: DecodedRecordAction::MissingBaseline,
+                word_start: 0,
+                word_len: 0,
+            });
+            continue;
+        }
+
+        let base_slice = if has_base {
+            Some(scratch.baseline_words.as_slice())
+        } else {
+            None
+        };
+        let mut reader = BitReader::new(payload);
+        let enc = decode_component(
+            schema,
+            base_slice,
+            view,
+            &mut reader,
+            budget,
+            &mut scratch.decoded_words,
+        )?;
+        reader.finish()?;
+
+        let word_start = scratch.staged_words.len();
+        scratch
+            .staged_words
+            .extend_from_slice(&scratch.decoded_words);
+        scratch.staged_records.push(StagedRecord {
+            rec_idx,
+            entity,
+            spawn_gen,
+            component: comp_id,
+            record_rev,
+            view,
+            action: DecodedRecordAction::Applied(enc),
+            word_start,
+            word_len,
+        });
+    }
+
+    if cursor != datagram.len() {
+        return Err(DecodeError::TrailingData);
+    }
+
+    // Phase 2: Commit staged records to sink and build `applied_mask` strictly from sink outcomes.
+    let mut applied_mask = 0u64;
+    for idx in 0..scratch.staged_records.len() {
+        let Some(&rec) = scratch.staged_records.get(idx) else {
+            break;
+        };
+        let words = if rec.word_len == 0 {
+            &[]
+        } else {
+            scratch
+                .staged_words
+                .get(rec.word_start..rec.word_start + rec.word_len)
+                .unwrap_or(&[])
+        };
+        let outcome = sink.on_record(
+            batch_id,
+            rec.entity,
+            rec.spawn_gen,
+            rec.component,
+            rec.record_rev,
+            rec.view,
+            tick,
+            rec.action,
+            words,
+        );
+        if matches!(
+            outcome,
+            RecordApplyOutcome::Applied | RecordApplyOutcome::AlreadyMaterialized
+        ) {
+            applied_mask |= 1u64 << rec.rec_idx;
+        }
+    }
+
+    Ok((header, applied_mask))
+}
+
+fn encode_compact_record_prefix(
+    slot: SessionEntitySlot,
+    view: ViewMask,
+    schema_idx: u16,
+    base_rev: u64,
+    record_rev: u64,
+    payload_len: usize,
+    dst: &mut [u8; COMPACT_STATE_RECORD_MAX_PREFIX_BYTES],
+) -> Option<usize> {
+    if !view.is_valid() || view == ViewMask::NONE || record_rev == 0 {
+        return None;
+    }
+    let has_base_rev = base_rev != 0;
+    let rev_diff = if has_base_rev {
+        record_rev.checked_sub(base_rev)?
+    } else {
+        0
+    };
+    let hdr24 =
+        slot.to_u32_18() | ((u32::from(view.0) & 0x0f) << 18) | (u32::from(has_base_rev) << 22);
+    let hdr_bytes = hdr24.to_le_bytes();
+    dst[0] = hdr_bytes[0];
+    dst[1] = hdr_bytes[1];
+    dst[2] = hdr_bytes[2];
+    let mut pos = 3usize;
+    pos = write_varint_u64(u64::from(schema_idx), dst, pos)?;
+    pos = write_varint_u64(record_rev, dst, pos)?;
+    if has_base_rev {
+        pos = write_varint_u64(rev_diff, dst, pos)?;
+    }
+    pos = write_varint_u64(payload_len as u64, dst, pos)?;
+    Some(pos)
+}
+
+#[inline]
+fn write_varint_u64(mut val: u64, dst: &mut [u8], mut pos: usize) -> Option<usize> {
+    loop {
+        let mut byte = (val & 0x7f) as u8;
+        val >>= 7;
+        if val != 0 {
+            byte |= 0x80;
+        }
+        *dst.get_mut(pos)? = byte;
+        pos += 1;
+        if val == 0 {
+            return Some(pos);
+        }
+    }
+}
+
+#[inline]
+fn read_canonical_varint_u64(src: &[u8], cursor: &mut usize) -> Result<u64, DecodeError> {
+    let mut value = 0u64;
+    let mut shift = 0u32;
+    let mut byte_count = 0u8;
+    loop {
+        let byte = *src.get(*cursor).ok_or(DecodeError::UnexpectedEof)?;
+        *cursor += 1;
+        byte_count += 1;
+        let low = u64::from(byte & 0x7f);
+        // Reject overflow on the 10th LEB128 byte (only bit 0 is valid for u64).
+        if byte_count == 10 && low > 1 {
+            return Err(DecodeError::ValueOutOfRange);
+        }
+        // Reject non-canonical overlong varints (final byte after byte 1 cannot be 0).
+        if (byte & 0x80) == 0 && byte_count > 1 && low == 0 {
+            return Err(DecodeError::NonCanonicalVarint);
+        }
+        value |= low << shift;
+        if (byte & 0x80) == 0 {
+            return Ok(value);
+        }
+        if byte_count >= 10 {
+            return Err(DecodeError::ValueOutOfRange);
+        }
+        shift += 7;
+    }
 }
 
 #[inline]

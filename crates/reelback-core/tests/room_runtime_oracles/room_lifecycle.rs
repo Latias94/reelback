@@ -2,10 +2,11 @@ use super::*;
 use std::collections::VecDeque;
 
 use reelback_core::{
-    BulkCapability, InboundMessage, PollOutcome, RejectedMessage, ReliabilityOwner,
-    TransportCapabilities, TransportTelemetry, UnreliableCapability, WIRE_TAG_APP_MESSAGE,
+    BulkCapability, InboundMessage, InputIngestOutcome, PeerInputBuffer, PeerInputBufferConfig,
+    PollOutcome, RejectedMessage, ReliabilityOwner, SessionEntitySlot, TransportCapabilities,
+    TransportTelemetry, UnreliableCapability, WIRE_TAG_APP_MESSAGE, WIRE_TAG_CLIENT_INPUT_BUNDLE,
     WIRE_TAG_CLOCK_PING, WIRE_TAG_CLOCK_PONG, WIRE_TAG_SERVER_IN_GAME_ACK,
-    drain_session_fenced_events,
+    WIRE_TAG_STATE_BATCH_COMPACT, decode_compact_state_batch_datagram, drain_session_fenced_events,
 };
 
 fn test_caps(unreliable: UnreliableCapability) -> TransportCapabilities {
@@ -2251,6 +2252,7 @@ fn client_room_hardens_early_bulk_app_msg_unsolicited_ack_mtu_pause_and_scope_ac
             batch.extend_from_slice(&0u32.to_le_bytes()); // incarnation
             batch.extend_from_slice(&1u64.to_le_bytes()); // spawn_gen
             batch.push(ViewMask::PUBLIC.0);
+            batch.extend_from_slice(&[0, 0, 0]); // no compact slot
         }
         batch.clone()
     };
@@ -2310,5 +2312,384 @@ fn client_room_hardens_early_bulk_app_msg_unsolicited_ack_mtu_pause_and_scope_ac
     assert_eq!(
         client.driver().disconnected.as_slice(),
         &[(sid, DisconnectReason::TransportFault(0x5341))]
+    );
+}
+
+#[test]
+fn compact_session_entity_slot_achieves_high_density_and_rejects_stale_gen_and_bad_varints() {
+    let (schemas, comp_id) = make_schema_table();
+    let mut shadow = ShadowTable::new();
+    let mut scoped = ScopedEntities::new();
+    let mut peer = PeerReplicationState::new(PeerId(1));
+    let mut priority = PriorityAccumulator::new();
+    let mut packer = MtuStateDatagramPacker::new();
+
+    // Register 64 active entities -> full 47B header fits at most ~21 per 1200B MTU, while compact
+    // `SessionEntitySlot` (`0x54`) MUST pack ALL 64 entities in ONE single 1200B MTU datagram!
+    let mut cands = Vec::new();
+    for i in 1..=64u64 {
+        let e = entity(i, 0);
+        let gen_id = scoped.on_enter_or_update(e, ViewMask::PUBLIC);
+        assert!(scoped.confirm_spawn_acked(e, gen_id));
+        shadow
+            .upsert(
+                &schemas,
+                e,
+                comp_id,
+                CompletedTick(1),
+                &pack_words([i as f64 * 0.25, 1.0, 0.0], 100, 10),
+                false,
+            )
+            .unwrap();
+        cands.push(PriorityCandidate {
+            entity: e,
+            component: comp_id,
+            view: ViewMask::PUBLIC,
+            base_relevance: 1000,
+            spawn_gen: gen_id,
+        });
+    }
+
+    let mut full_buf = [0u8; 1200];
+    let full_sum = packer
+        .prepare_for_peer(
+            &shadow,
+            &schemas,
+            &peer,
+            &mut priority,
+            &cands,
+            CompletedTick(1),
+            1200,
+            &mut full_buf,
+        )
+        .unwrap();
+    packer.discard_prepared();
+
+    let mut compact_buf = [0u8; 1200];
+    let compact_sum = packer
+        .prepare_compact_for_peer(
+            &shadow,
+            &schemas,
+            &peer,
+            &mut priority,
+            &scoped,
+            &cands,
+            CompletedTick(1),
+            1200,
+            &mut compact_buf,
+        )
+        .unwrap();
+    assert_eq!(compact_buf[0], WIRE_TAG_STATE_BATCH_COMPACT);
+    assert_eq!(
+        compact_sum.record_count, 64,
+        "all 64 full entities must pack in ONE compact 1200B datagram"
+    );
+    assert!(
+        compact_sum.record_count >= full_sum.record_count * 3,
+        "compact ({}) must pack >=3x more entities per MTU than 47B full header ({})",
+        compact_sum.record_count,
+        full_sum.record_count
+    );
+    let b1 = packer.commit_prepared(&mut peer, &mut priority).unwrap();
+    assert_eq!(peer.on_state_ack(b1, u64::MAX), 64);
+
+    // Steady-state residual delta: move all 64 entities slightly -> fits ALL 64 in < 900 bytes!
+    for i in 1..=64u64 {
+        let e = entity(i, 0);
+        shadow
+            .upsert(
+                &schemas,
+                e,
+                comp_id,
+                CompletedTick(2),
+                &pack_words([i as f64 * 0.25 + 0.05, 1.0, 0.0], 100, 10),
+                false,
+            )
+            .unwrap();
+    }
+    let delta_sum = packer
+        .prepare_compact_for_peer(
+            &shadow,
+            &schemas,
+            &peer,
+            &mut priority,
+            &scoped,
+            &cands,
+            CompletedTick(2),
+            1200,
+            &mut compact_buf,
+        )
+        .unwrap();
+    assert_eq!(delta_sum.record_count, 64);
+    assert!(
+        delta_sum.bytes_written < 900,
+        "64 residual deltas should pack well below 900B (got {}B)",
+        delta_sum.bytes_written
+    );
+    let compact_packet = compact_buf[..delta_sum.bytes_written].to_vec();
+
+    // Despawn + ACK entity 1 -> slot 0 returns with bumped 4-bit generation!
+    let e1 = entity(1, 0);
+    let old_slot = scoped.slot_for(e1).unwrap();
+    let dgen = scoped.on_exit(e1).unwrap();
+    assert!(scoped.confirm_despawn_acked(e1, dgen));
+    assert!(scoped.slot_for(e1).is_none());
+    let g2 = scoped.on_enter_or_update(e1, ViewMask::PUBLIC);
+    assert!(scoped.confirm_spawn_acked(e1, g2));
+    let new_slot = scoped.slot_for(e1).unwrap();
+    assert_ne!(
+        old_slot, new_slot,
+        "re-entered entity must receive bumped generation or fresh slot"
+    );
+
+    // Wire-gate check: reserved bit 23 set in compact hdr24 MUST fail whole-batch atomically!
+    struct CountingSink {
+        seen: usize,
+    }
+    impl StateBatchSink for CountingSink {
+        fn load_baseline(
+            &mut self,
+            _: EntityKey,
+            _: ComponentId,
+            _: u64,
+            _: &mut Vec<u32>,
+        ) -> bool {
+            false
+        }
+        fn on_record(
+            &mut self,
+            _: u32,
+            _: EntityKey,
+            _: u64,
+            _: ComponentId,
+            _: u64,
+            _: ViewMask,
+            _: CompletedTick,
+            _: DecodedRecordAction,
+            _: &[u32],
+        ) -> RecordApplyOutcome {
+            self.seen += 1;
+            RecordApplyOutcome::Applied
+        }
+    }
+    let mut bad_reserved = compact_packet.clone();
+    bad_reserved[14 + 2] |= 0x80; // bit 23 in first record's hdr24
+    let mut scratch = StateBatchDecodeScratch::with_capacity(16);
+    let mut sink = CountingSink { seen: 0 };
+    let mut budget = BudgetTracker::new(DecodeBudget::default());
+    assert_eq!(
+        decode_compact_state_batch_datagram(
+            &schemas,
+            &bad_reserved,
+            &mut budget,
+            &mut scratch,
+            |_| Some((e1, g2)),
+            &mut sink,
+        ),
+        Err(DecodeError::ValueOutOfRange)
+    );
+    assert_eq!(sink.seen, 0);
+
+    // Stale slot (`resolve_slot` returns None for `old_slot`, Some for siblings) skips ONLY the
+    // stale slot while applying all 63 live siblings cleanly!
+    let mut live_sink = CountingSink { seen: 0 };
+    let mut budget2 = BudgetTracker::new(DecodeBudget::default());
+    let (_hdr, mask) = decode_compact_state_batch_datagram(
+        &schemas,
+        &compact_packet,
+        &mut budget2,
+        &mut scratch,
+        |slot| {
+            if slot == old_slot {
+                None
+            } else {
+                Some((entity(u64::from(slot.slot()) + 1, 0), 1))
+            }
+        },
+        &mut live_sink,
+    )
+    .unwrap();
+    assert_eq!(live_sink.seen, 63);
+    assert_eq!(mask.count_ones(), 63);
+
+    // Non-canonical overlong varint in `schema_idx` MUST return `NonCanonicalVarint`!
+    let mut bad_varint = vec![WIRE_TAG_STATE_BATCH_COMPACT, 1];
+    bad_varint.extend_from_slice(&1u32.to_le_bytes()); // batch_id = 1
+    bad_varint.extend_from_slice(&1u64.to_le_bytes()); // tick = 1
+    let hdr24 =
+        SessionEntitySlot::new(0, 0).unwrap().to_u32_18() | (u32::from(ViewMask::PUBLIC.0) << 18);
+    bad_varint.extend_from_slice(&hdr24.to_le_bytes()[..3]);
+    bad_varint.extend_from_slice(&[0x80, 0x00]); // non-canonical overlong 0!
+    let mut budget3 = BudgetTracker::new(DecodeBudget::default());
+    assert_eq!(
+        decode_compact_state_batch_datagram(
+            &schemas,
+            &bad_varint,
+            &mut budget3,
+            &mut scratch,
+            |_| Some((e1, g2)),
+            &mut sink,
+        ),
+        Err(DecodeError::NonCanonicalVarint)
+    );
+}
+
+#[test]
+fn mode_b_redundant_input_bundle_recovers_dropped_frames_dedups_and_drives_clock_dilation() {
+    // 1. Unit verification of `PeerInputBuffer` arrival-lead sign & deduplication.
+    let mut buf = PeerInputBuffer::new(PeerInputBufferConfig {
+        target_buffer_ticks: 2,
+        ..PeerInputBufferConfig::default()
+    });
+    // Input tick 10 arrives while server is at sim_tick 10 (lead = 0 < target 2 -> error = +2000 -> speed up!)
+    assert_eq!(
+        buf.ingest(CompletedTick(10), b"a", CompletedTick(10), true),
+        InputIngestOutcome::Accepted
+    );
+    assert_eq!(buf.clock_error_milli(), 2000);
+    // Duplicate resend MUST be suppressed cleanly.
+    assert_eq!(
+        buf.ingest(CompletedTick(10), b"a", CompletedTick(10), false),
+        InputIngestOutcome::Duplicate
+    );
+    assert_eq!(buf.total_duplicates(), 1);
+    assert_eq!(
+        buf.take_for_tick(CompletedTick(10)).as_deref(),
+        Some(b"a".as_slice())
+    );
+    assert_eq!(
+        buf.ingest(CompletedTick(9), b"old", CompletedTick(10), true),
+        InputIngestOutcome::Duplicate
+    );
+
+    // 2. End-to-end `ClientRoom` <-> `ServerRoom` redundant bundle recovery under dropped packets!
+    let (schemas, _) = make_schema_table();
+    let mem = InMemoryServerDriver::new(InMemoryConfig::default(), SequentialAuthHook::default());
+    let conn = mem.connector();
+    let mut server = ServerRoom::new(schemas.clone(), ServerRoomConfig::default());
+    server.add_driver(Box::new(mem));
+    let mut client = ClientRoom::new(
+        conn.connect_local_client(Vec::new()),
+        schemas.clone(),
+        ClientRoomConfig {
+            desired_input_redundancy: 4,
+            ..ClientRoomConfig::default()
+        },
+    );
+    let mut s_evs = Vec::new();
+    let mut c_evs = Vec::new();
+    let t0 = Timestamp::from_millis(10);
+    server.poll(t0, PollBudget::default(), &mut s_evs);
+    client.poll(t0, PollBudget::default(), &mut c_evs);
+    client.signal_in_game().unwrap();
+    server.poll(t0, PollBudget::default(), &mut s_evs);
+    client.poll(t0, PollBudget::default(), &mut c_evs);
+    assert_eq!(client.stage(), PeerStage::InGame);
+    let (srv_sid, _) = server.in_game_peers().next().unwrap();
+
+    // Send ticks 1..=4 without polling server in between -> packets for 2,3,4 are bundles!
+    // Server polls once, receives all 4 ticks deduplicated ONCE each in chronological order, and
+    // replies with `WIRE_TAG_SERVER_INPUT_ACK` trimming `client.pending_input_count()` to 0!
+    server.set_simulation_tick(CompletedTick(4));
+    client.send_input(CompletedTick(1), b"i1").unwrap();
+    client.send_input(CompletedTick(2), b"i2").unwrap();
+    client.send_input(CompletedTick(3), b"i3").unwrap();
+    client.send_input(CompletedTick(4), b"i4").unwrap();
+    assert_eq!(client.pending_input_count(), 4);
+
+    s_evs.clear();
+    server.poll(
+        Timestamp::from_millis(20),
+        PollBudget::default(),
+        &mut s_evs,
+    );
+    let rx_ticks: Vec<u64> = s_evs
+        .iter()
+        .filter_map(|e| match e {
+            ServerRoomEvent::ClientInputReceived { tick, .. } => Some(tick.get()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        rx_ticks,
+        vec![1, 2, 3, 4],
+        "redundant input bundles must emit each tick ONCE in chronological order"
+    );
+    assert_eq!(
+        server.take_peer_input(srv_sid, CompletedTick(3)).as_deref(),
+        Some(b"i3".as_slice())
+    );
+
+    // Client receives Lane 0 `WIRE_TAG_SERVER_INPUT_ACK`: trims redundancy ring & receives clock error!
+    c_evs.clear();
+    client.poll(
+        Timestamp::from_millis(25),
+        PollBudget::default(),
+        &mut c_evs,
+    );
+    assert_eq!(
+        client.pending_input_count(),
+        0,
+        "Server InputAck must trim acknowledged ticks from client redundancy ring"
+    );
+    assert!(
+        client.last_clock_error_milli().is_some_and(|err| err > 0),
+        "arriving at lead 0 vs target 2 must report positive clock_error_milli to speed up client"
+    );
+    // Feed 3 streak updates into `update_clock_dilation` -> speed must accelerate above 1000!
+    let mut speed = 1000;
+    for _ in 0..4 {
+        speed = client.update_clock_dilation(4, 16_667);
+    }
+    assert!(
+        speed > 1000,
+        "positive server lead error must speed up client clock (got {speed})"
+    );
+
+    // 3. ReliableFallback (`ws://`/`wss://`) MUST clamp input redundancy strictly to 1 (no bundles)!
+    let sid = SessionId::new(1, 1);
+    let mut ws_drv = ScriptedRoomDriver {
+        caps: test_caps(UnreliableCapability::ReliableFallback),
+        limits: PayloadLimits::default(),
+        ..ScriptedRoomDriver::default()
+    };
+    ws_drv.inbound.push_back(TransportEvent::Connected {
+        session: sid,
+        peer_id: None,
+        capabilities: ws_drv.caps,
+        limits: ws_drv.limits,
+    });
+    let mut ws_client = ClientRoom::new(
+        ws_drv,
+        schemas,
+        ClientRoomConfig {
+            desired_input_redundancy: 6,
+            ..ClientRoomConfig::default()
+        },
+    );
+    ws_client.poll(t0, PollBudget::default(), &mut c_evs);
+    ws_client.signal_in_game().unwrap();
+    ws_client
+        .driver_mut()
+        .inbound
+        .push_back(TransportEvent::Message(InboundMessage {
+            session: sid,
+            lane: Lane::ReliableOrdered,
+            received_at: t0,
+            payload: vec![WIRE_TAG_SERVER_IN_GAME_ACK],
+        }));
+    ws_client.poll(t0, PollBudget::default(), &mut c_evs);
+    ws_client.driver_mut().staged_outbound.clear();
+    ws_client.driver_mut().flushed_outbound.clear();
+    ws_client.send_input(CompletedTick(1), b"a").unwrap();
+    ws_client.send_input(CompletedTick(2), b"b").unwrap();
+    assert!(
+        ws_client
+            .driver()
+            .staged_outbound
+            .iter()
+            .all(|(_, m)| m.payload.first() == Some(&WIRE_TAG_CLIENT_INPUT)
+                && m.payload.first() != Some(&WIRE_TAG_CLIENT_INPUT_BUNDLE)),
+        "ReliableFallback transport must strictly clamp input redundancy to 1 (never send bundles)"
     );
 }

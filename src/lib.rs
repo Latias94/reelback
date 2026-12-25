@@ -135,9 +135,9 @@ pub use reelback_derive::Replicate;
 
 use reelback_core::{
     ClientRoomConfig, ClockDilationController, DesyncPolicy, DualRadiusInterest,
-    InputDelayController, InterpConfig, PeerId, ReconcileThresholds, RelayAuthorityTable,
-    RelayConfig, RelayError, RollbackConfig, ServerRoomConfig, SessionConfigError, SessionMode,
-    SmoothingAction,
+    InputDelayController, InterpConfig, PeerId, PeerInputBufferConfig, ReconcileThresholds,
+    RelayAuthorityTable, RelayConfig, RelayError, RollbackConfig, ServerRoomConfig,
+    SessionConfigError, SessionMode, SmoothingAction,
 };
 
 /// Opinionated preset bundle encapsulating recommended Reelback defaults (ADR-0006).
@@ -244,6 +244,7 @@ impl RoomPreset {
             max_lifecycle_cmds_per_tick: 64,
             require_spawn_ack_before_state: true,
             batch_ring_record_capacity: 64,
+            input_buffer: PeerInputBufferConfig::default_config(),
         }
     }
 
@@ -271,6 +272,7 @@ impl RoomPreset {
         ClientRoomConfig {
             decode_budget: reelback_wire::DecodeBudget::default(),
             interp,
+            desired_input_redundancy: self.desired_input_redundancy,
         }
     }
 
