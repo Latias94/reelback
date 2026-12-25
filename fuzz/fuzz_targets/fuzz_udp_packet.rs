@@ -29,4 +29,9 @@ fuzz_target!(|data: &[u8]| {
         0,
         "unauthenticated fuzzed single packet must never allocate a UDP session"
     );
+    assert_eq!(
+        server.pending_handshake_count(),
+        0,
+        "unauthenticated fuzzed single packet must never allocate a pending handshake"
+    );
 });

@@ -14,20 +14,22 @@ use reelback_core::{
 };
 use reelback_wire::DecodeBudget;
 
-use crate::crypto::{CookieSecret, Direction, ReplayWindow, SessionKeys, UdpPsk};
+use crate::crypto::{
+    CookieSecret, Direction, HandshakeKeys, ReplayWindow, SaltGenerator, SessionKeys, UdpPsk,
+};
 use crate::reliable::{IncomingChunk, ReliableLaneConfig, ReliableLaneState};
 use crate::wire::{
     AEAD_TAG_BYTES, CLIENT_CONNECT_HEADER_BYTES, CookieChallenge, DATA_HEADER_BYTES,
-    DATA_OVERHEAD_BYTES, INNER_DISCONNECT_BYTES, INNER_FAST_HEADER_BYTES, INNER_PING_PONG_BYTES,
+    DATA_OVERHEAD_BYTES, INNER_AUTH_ACCEPT_BYTES, INNER_AUTH_REJECT_BYTES, INNER_DISCONNECT_BYTES,
+    INNER_FAST_HEADER_BYTES, INNER_HANDSHAKE_CONFIRM_BYTES, INNER_PING_PONG_BYTES,
     INNER_RELIABLE_ACK_BYTES, InnerFrame, MAX_AUTH_PAYLOAD_BYTES, NONCE_ENTROPY_BYTES,
-    SERVER_CTRL_HEADER_BYTES, TAG_CLIENT_CONNECT, TAG_CLIENT_HELLO, TAG_COOKIE_CHALLENGE, TAG_DATA,
-    TAG_SERVER_ACCEPT, TAG_SERVER_REJECT, UdpPeerAddr, decode_client_connect, decode_client_hello,
+    SERVER_ACCEPT_HEADER_BYTES, TAG_CLIENT_CONNECT, TAG_CLIENT_HELLO, TAG_COOKIE_CHALLENGE,
+    TAG_DATA, TAG_SERVER_ACCEPT, UdpPeerAddr, decode_client_connect, decode_client_hello,
     decode_cookie_challenge, decode_inner_frames, encode_client_hello, encode_cookie_challenge,
-    encode_inner_frame, read_array, read_u16_le, read_u32_le, read_u64_le,
+    encode_inner_frame, read_array, read_u32_le, read_u64_le,
 };
 
 const CODE_SERVER_FULL: u16 = 503;
-const CODE_ORDERED_FRAGMENT_EXPIRED: u16 = 0x0E01;
 const MAX_CONNECT_RETRIES_BEFORE_HELLO: u8 = 2;
 
 /// Configuration governing [`UdpServerCore`], [`UdpClientCore`], and socket drivers.
@@ -45,7 +47,7 @@ pub struct UdpConfig {
     pub max_fast_queued_bytes: usize,
     /// Maximum encrypted UDP packets emitted per session per `flush()` call (pacing burst cap).
     pub max_packets_per_flush: usize,
-    /// Handshake retry interval for `ClientHello` / `ClientConnect` (microseconds).
+    /// Handshake retry interval for `ClientHello` / `ClientConnect` / `HandshakeConfirm` (microseconds).
     pub handshake_retry_us: u64,
     /// Maximum handshake duration before emitting `DisconnectReason::TimedOut` (microseconds).
     pub handshake_timeout_us: u64,
@@ -61,7 +63,7 @@ pub struct UdpConfig {
     pub allow_address_migration: bool,
     /// Reliable ARQ parameters shared by `Lane::ReliableBulk` and `Lane::ReliableOrdered`.
     pub reliable: ReliableLaneConfig,
-    /// Fragment reassembly memory budget passed to `LazyFragmentPool`.
+    /// Fragment reassembly memory budget passed to `LazyFragmentPool` on `Lane::ReliableBulk`.
     pub decode_budget: DecodeBudget,
     /// Maximum UDP datagrams drained from the OS socket per `poll()` call in `std` drivers.
     pub max_rx_datagrams_per_poll: usize,
@@ -144,12 +146,20 @@ pub struct UdpDatagram {
     pub payload: Vec<u8>,
 }
 
+/// Handshake/lifecycle signals extracted while decrypting an authenticated `TAG_DATA` packet.
+#[derive(Debug, Default)]
+struct DataPacketOutcome {
+    remote_disconnect: Option<DisconnectReason>,
+    saw_handshake_confirm: bool,
+    auth_accept: Option<(PeerId, u32, u32)>,
+    auth_reject: Option<u16>,
+}
+
 /// Shared encrypted 3-lane session state used by both server and client endpoints.
 struct UdpSessionState {
     session_id: SessionId,
+    hs_conn_id: u64,
     remote_addr: UdpPeerAddr,
-    client_nonce: [u8; NONCE_ENTROPY_BYTES],
-    handshake_epoch: u64,
     peer_id: Option<PeerId>,
     keys: SessionKeys,
     tx_dir: Direction,
@@ -170,8 +180,9 @@ struct UdpSessionState {
     last_rx_at: Timestamp,
     last_ping_sent_at: Timestamp,
     pending_pong: Option<u64>,
+    pending_handshake_confirm: bool,
+    pending_auth_accept: Option<(PeerId, PayloadLimits)>,
     disconnect_requested: Option<u16>,
-    ordered_fault: bool,
     closed: bool,
 }
 
@@ -179,9 +190,8 @@ impl UdpSessionState {
     #[allow(clippy::too_many_arguments)]
     fn new(
         session_id: SessionId,
+        hs_conn_id: u64,
         remote_addr: UdpPeerAddr,
-        client_nonce: [u8; NONCE_ENTROPY_BYTES],
-        handshake_epoch: u64,
         peer_id: Option<PeerId>,
         keys: SessionKeys,
         tx_dir: Direction,
@@ -212,9 +222,8 @@ impl UdpSessionState {
         );
         Self {
             session_id,
+            hs_conn_id,
             remote_addr,
-            client_nonce,
-            handshake_epoch,
             peer_id,
             keys,
             tx_dir,
@@ -235,8 +244,9 @@ impl UdpSessionState {
             last_rx_at: now,
             last_ping_sent_at: now,
             pending_pong: None,
+            pending_handshake_confirm: false,
+            pending_auth_accept: None,
             disconnect_requested: None,
-            ordered_fault: false,
             closed: false,
         }
     }
@@ -281,7 +291,7 @@ impl UdpSessionState {
         }
     }
 
-    /// Processes an incoming `TAG_DATA` packet; returns `Some(DisconnectReason)` if remote closed.
+    /// Processes an incoming `TAG_DATA` packet; returns lifecycle & handshake signals.
     fn receive_data_packet(
         &mut self,
         from: UdpPeerAddr,
@@ -289,29 +299,34 @@ impl UdpSessionState {
         now: Timestamp,
         config: &UdpConfig,
         out_events: &mut VecDeque<TransportEvent>,
-    ) -> Option<DisconnectReason> {
+    ) -> DataPacketOutcome {
+        let mut outcome = DataPacketOutcome::default();
         if self.closed {
-            return None;
+            return outcome;
         }
         if !config.allow_address_migration && from != self.remote_addr {
-            return None;
+            return outcome;
         }
         if data.len() < DATA_OVERHEAD_BYTES {
-            return None;
+            return outcome;
         }
         let Ok(seq) = read_u64_le(data, 9) else {
-            return None;
+            return outcome;
         };
         // Fast pre-AEAD replay check: reject obvious replays before spending Poly1305/ChaCha CPU.
         if !self.replay.check(seq) {
-            return None;
+            return outcome;
         }
 
         let ct_end = data.len() - AEAD_TAG_BYTES;
-        let aad = data.get(..DATA_HEADER_BYTES)?;
-        let ciphertext = data.get(DATA_HEADER_BYTES..ct_end)?;
+        let Some(aad) = data.get(..DATA_HEADER_BYTES) else {
+            return outcome;
+        };
+        let Some(ciphertext) = data.get(DATA_HEADER_BYTES..ct_end) else {
+            return outcome;
+        };
         let Ok(tag) = read_array::<AEAD_TAG_BYTES>(data, ct_end) else {
-            return None;
+            return outcome;
         };
 
         let mut plaintext = ciphertext.to_vec();
@@ -321,11 +336,11 @@ impl UdpSessionState {
             .is_err()
         {
             // AEAD verification failed: do NOT advance replay window or update address!
-            return None;
+            return outcome;
         }
 
         let Ok(skipped) = self.replay.accept(seq) else {
-            return None;
+            return outcome;
         };
         if config.allow_address_migration {
             self.remote_addr = from;
@@ -339,12 +354,22 @@ impl UdpSessionState {
 
         let mut frames = Vec::new();
         if decode_inner_frames(&plaintext, &mut frames).is_err() {
-            return None;
+            return outcome;
         }
+        self.process_decoded_frames(&frames, now, out_events, &mut outcome);
+        outcome
+    }
 
+    fn process_decoded_frames(
+        &mut self,
+        frames: &[InnerFrame<'_>],
+        now: Timestamp,
+        out_events: &mut VecDeque<TransportEvent>,
+        outcome: &mut DataPacketOutcome,
+    ) {
         let mut inbound = Vec::new();
         let mut remote_disconnect: Option<u16> = None;
-        for frame in frames {
+        for &frame in frames {
             match frame {
                 InnerFrame::FastDatagram(payload) => {
                     inbound.push(reelback_core::InboundMessage {
@@ -409,6 +434,25 @@ impl UdpSessionState {
                 InnerFrame::Disconnect(code) => {
                     remote_disconnect = Some(code);
                 }
+                InnerFrame::HandshakeConfirm => {
+                    if self.rx_dir == Direction::ClientToServer {
+                        outcome.saw_handshake_confirm = true;
+                    }
+                }
+                InnerFrame::AuthAccept {
+                    peer_id,
+                    max_unreliable,
+                    max_reliable,
+                } => {
+                    if self.rx_dir == Direction::ServerToClient {
+                        outcome.auth_accept = Some((PeerId(peer_id), max_unreliable, max_reliable));
+                    }
+                }
+                InnerFrame::AuthReject(code) => {
+                    if self.rx_dir == Direction::ServerToClient {
+                        outcome.auth_reject = Some(code);
+                    }
+                }
             }
         }
 
@@ -420,9 +464,8 @@ impl UdpSessionState {
             self.closed = true;
             self.bulk.clear_session(self.session_id);
             self.ordered.clear_session(self.session_id);
-            return Some(DisconnectReason::RemoteClose(code));
+            outcome.remote_disconnect = Some(DisconnectReason::RemoteClose(code));
         }
-        None
     }
 
     fn flush(
@@ -431,14 +474,8 @@ impl UdpSessionState {
         config: &UdpConfig,
         out_datagrams: &mut VecDeque<UdpDatagram>,
     ) {
-        let _ = self.bulk.evict_expired(now);
-        if self.ordered.evict_expired(now) {
-            self.ordered_fault = true;
-            self.closed = true;
-            self.bulk.clear_session(self.session_id);
-            self.ordered.clear_session(self.session_id);
-            return;
-        }
+        self.bulk.evict_expired(now);
+        self.ordered.evict_expired(now);
 
         let max_pt = config.max_plaintext_bytes();
         let mut packets_emitted = 0usize;
@@ -460,7 +497,25 @@ impl UdpSessionState {
         while packets_emitted < config.max_packets_per_flush {
             let mut pt = Vec::new();
 
-            // 1. Control frames (Pong, Ping, due ReliableAcks).
+            // 1. Handshake confirmation / approval & keepalive control frames.
+            if self.pending_handshake_confirm && pt.len() + INNER_HANDSHAKE_CONFIRM_BYTES <= max_pt
+            {
+                let _ = encode_inner_frame(&InnerFrame::HandshakeConfirm, &mut pt);
+                self.pending_handshake_confirm = false;
+            }
+            if let Some((pid, lim)) = self.pending_auth_accept
+                && pt.len() + INNER_AUTH_ACCEPT_BYTES <= max_pt
+            {
+                let _ = encode_inner_frame(
+                    &InnerFrame::AuthAccept {
+                        peer_id: pid.0,
+                        max_unreliable: lim.max_unreliable_payload as u32,
+                        max_reliable: lim.max_reliable_message as u32,
+                    },
+                    &mut pt,
+                );
+                self.pending_auth_accept = None;
+            }
             if let Some(pong_ts) = self.pending_pong
                 && pt.len() + INNER_PING_PONG_BYTES <= max_pt
             {
@@ -560,28 +615,9 @@ impl UdpSessionState {
         let seq = self.tx_seq;
         self.tx_seq = self.tx_seq.saturating_add(1);
 
-        let mut aad = [0u8; DATA_HEADER_BYTES];
-        if let Some(t) = aad.first_mut() {
-            *t = TAG_DATA;
-        }
-        if let Some(cid) = aad.get_mut(1..9) {
-            cid.copy_from_slice(&self.keys.conn_id().to_le_bytes());
-        }
-        if let Some(sq) = aad.get_mut(9..17) {
-            sq.copy_from_slice(&seq.to_le_bytes());
-        }
-
-        let Ok(tag) = self
-            .keys
-            .encrypt_in_place_detached(self.tx_dir, seq, &aad, plaintext)
-        else {
+        let Some(packet) = encrypt_data_packet(&self.keys, self.tx_dir, seq, plaintext) else {
             return false;
         };
-
-        let mut packet = Vec::with_capacity(DATA_HEADER_BYTES + plaintext.len() + AEAD_TAG_BYTES);
-        packet.extend_from_slice(&aad);
-        packet.extend_from_slice(plaintext);
-        packet.extend_from_slice(&tag);
         self.tx_bytes = self.tx_bytes.saturating_add(packet.len() as u64);
         out_datagrams.push_back(UdpDatagram {
             peer: self.remote_addr,
@@ -603,6 +639,8 @@ impl UdpSessionState {
         };
         if !self.fast_tx.is_empty()
             || self.pending_pong.is_some()
+            || self.pending_handshake_confirm
+            || self.pending_auth_accept.is_some()
             || self.disconnect_requested.is_some()
         {
             consider(now);
@@ -652,34 +690,61 @@ impl UdpSessionState {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ConsumedHandshake {
-    Rejected { epoch: u64, code: u16 },
-    Closed { epoch: u64 },
+fn encrypt_data_packet(
+    keys: &SessionKeys,
+    dir: Direction,
+    seq: u64,
+    plaintext: &mut [u8],
+) -> Option<Vec<u8>> {
+    let mut aad = [0u8; DATA_HEADER_BYTES];
+    if let Some(t) = aad.first_mut() {
+        *t = TAG_DATA;
+    }
+    if let Some(cid) = aad.get_mut(1..9) {
+        cid.copy_from_slice(&keys.conn_id().to_le_bytes());
+    }
+    if let Some(sq) = aad.get_mut(9..17) {
+        sq.copy_from_slice(&seq.to_le_bytes());
+    }
+    let tag = keys
+        .encrypt_in_place_detached(dir, seq, &aad, plaintext)
+        .ok()?;
+    let mut packet = Vec::with_capacity(DATA_HEADER_BYTES + plaintext.len() + AEAD_TAG_BYTES);
+    packet.extend_from_slice(&aad);
+    packet.extend_from_slice(plaintext);
+    packet.extend_from_slice(&tag);
+    Some(packet)
 }
 
-impl ConsumedHandshake {
-    const fn epoch(self) -> u64 {
-        match self {
-            Self::Rejected { epoch, .. } | Self::Closed { epoch } => epoch,
-        }
-    }
+/// Half-open server handshake awaiting the client's 3-way `HandshakeConfirm` under fresh data keys.
+///
+/// Never triggers `AuthHook` or allocates an active session slot until the client proves live
+/// possession of `psk` + the unique `server_session_salt` emitted in `ServerAccept`.
+struct PendingAccept {
+    hs_conn_id: u64,
+    remote_addr: UdpPeerAddr,
+    client_nonce: [u8; NONCE_ENTROPY_BYTES],
+    data_keys: SessionKeys,
+    auth_payload: Vec<u8>,
+    accept_packet: Vec<u8>,
+    created_at: Timestamp,
 }
 
 /// Pure `#![no_std]` Sans-IO authenticated UDP server implementing [`TransportDriver`].
 pub struct UdpServerCore<A: AuthHook> {
     psk: UdpPsk,
     cookie_secret: CookieSecret,
+    salt_gen: SaltGenerator,
     auth_hook: A,
     config: UdpConfig,
     id_alloc: SessionIdAllocator,
     sessions: BTreeMap<SessionId, UdpSessionState>,
     conn_id_to_session: BTreeMap<u64, SessionId>,
-    /// Bounded 2-epoch cache of already-rejected or closed authenticated `conn_id`s preventing
-    /// post-disconnect session resurrection and ChaCha20-Poly1305 nonce reuse within the cookie TTL.
-    /// Populated ONLY after both stateless cookie and AEAD verification succeed (0 pre-auth alloc).
-    consumed_handshakes: BTreeMap<u64, ConsumedHandshake>,
-    consumed_order: VecDeque<u64>,
+    active_hs_ids: BTreeMap<u64, SessionId>,
+    /// Half-open handshakes keyed by fresh `data_conn_id`, bounded and isolated from active sessions.
+    pending_accepts: BTreeMap<u64, PendingAccept>,
+    /// Index mapping `hs_conn_id -> data_conn_id` so `ClientConnect` retries resend cached `ServerAccept`.
+    hs_to_pending: BTreeMap<u64, u64>,
     events: VecDeque<TransportEvent>,
     outbound: VecDeque<UdpDatagram>,
     last_now: Timestamp,
@@ -698,24 +763,33 @@ impl<A: AuthHook> UdpServerCore<A> {
         Self {
             psk,
             cookie_secret: CookieSecret::new(cookie_seed, now.as_micros()),
+            salt_gen: SaltGenerator::new(cookie_seed),
             auth_hook,
             config,
             id_alloc: SessionIdAllocator::new(),
             sessions: BTreeMap::new(),
             conn_id_to_session: BTreeMap::new(),
-            consumed_handshakes: BTreeMap::new(),
-            consumed_order: VecDeque::new(),
+            active_hs_ids: BTreeMap::new(),
+            pending_accepts: BTreeMap::new(),
+            hs_to_pending: BTreeMap::new(),
             events: VecDeque::new(),
             outbound: VecDeque::new(),
             last_now: now,
         }
     }
 
-    /// Number of currently authenticated active sessions (0 prior to valid cookie + AEAD).
+    /// Number of currently authenticated active sessions (0 prior to valid 3-way confirmation).
     #[inline]
     #[must_use]
     pub fn active_session_count(&self) -> usize {
         self.sessions.len()
+    }
+
+    /// Number of half-open handshakes awaiting 3-way `HandshakeConfirm` from live clients.
+    #[inline]
+    #[must_use]
+    pub fn pending_handshake_count(&self) -> usize {
+        self.pending_accepts.len()
     }
 
     /// Current stateless cookie epoch (useful for tests & observability).
@@ -730,7 +804,7 @@ impl<A: AuthHook> UdpServerCore<A> {
         self.last_now = now;
         self.cookie_secret
             .maybe_rotate(now.as_micros(), self.config.cookie_rotation_us);
-        self.prune_consumed_handshakes();
+        self.prune_pending_accepts(now);
 
         let Some(&tag) = data.first() else {
             return;
@@ -757,14 +831,14 @@ impl<A: AuthHook> UdpServerCore<A> {
         let Ok(client_nonce) = decode_client_hello(data) else {
             return;
         };
-        let server_nonce = self.cookie_secret.derive_server_nonce(from, &client_nonce);
+        let cookie_nonce = self.cookie_secret.derive_server_nonce(from, &client_nonce);
         let cookie = self
             .cookie_secret
-            .compute_current(from, &client_nonce, &server_nonce);
+            .compute_current(from, &client_nonce, &cookie_nonce);
         let challenge = encode_cookie_challenge(
             self.cookie_secret.epoch(),
             &client_nonce,
-            &server_nonce,
+            &cookie_nonce,
             &cookie,
         );
         self.outbound.push_back(UdpDatagram {
@@ -787,71 +861,183 @@ impl<A: AuthHook> UdpServerCore<A> {
             return;
         }
 
-        let keys = SessionKeys::derive(&self.psk, &view.client_nonce, &view.server_nonce);
+        let hs_keys = HandshakeKeys::derive(&self.psk, &view.client_nonce, &view.server_nonce);
         let mut auth_payload = view.ciphertext.to_vec();
-        if keys
-            .decrypt_in_place_detached(
-                Direction::ClientConnectCtrl,
-                0,
-                view.aad,
-                &mut auth_payload,
-                &view.tag,
-            )
+        if hs_keys
+            .decrypt_client_connect(view.aad, &mut auth_payload, &view.tag)
             .is_err()
         {
             return;
         }
 
-        // Prevent post-disconnect resurrection (`tx_seq = 1` nonce reuse) and `ServerReject ->
-        // ServerAccept` nonce reuse on replayed `ClientConnect` within the 2-epoch cookie window.
-        if let Some(&consumed) = self.consumed_handshakes.get(&keys.conn_id()) {
-            if let ConsumedHandshake::Rejected { code, .. } = consumed {
-                self.send_server_reject(from, &keys, code);
+        // Ignore delayed duplicate `ClientConnect` for an already-confirmed active session.
+        if self.active_hs_ids.contains_key(&hs_keys.hs_conn_id()) {
+            return;
+        }
+
+        // Idempotent retry if `ServerAccept` was lost in transit: resend the exact cached bytes
+        // with the same `server_session_salt` (zero extra state, zero nonce reuse).
+        if let Some(&data_cid) = self.hs_to_pending.get(&hs_keys.hs_conn_id()) {
+            if let Some(existing) = self.pending_accepts.get(&data_cid)
+                && existing.remote_addr == from
+                && existing.client_nonce == view.client_nonce
+            {
+                self.outbound.push_back(UdpDatagram {
+                    peer: from,
+                    payload: existing.accept_packet.clone(),
+                });
             }
             return;
         }
 
-        // Idempotent retry if `ServerAccept` was lost in transit.
-        if let Some(&existing_sid) = self.conn_id_to_session.get(&keys.conn_id()) {
-            let resend = self.sessions.get(&existing_sid).and_then(|existing| {
-                if existing.remote_addr == from && existing.client_nonce == view.client_nonce {
-                    existing
-                        .peer_id
-                        .map(|pid| (existing.keys.clone(), pid, existing.limits))
-                } else {
-                    None
+        // Keep half-open handshakes strictly bounded and isolated from active sessions.
+        let max_pending = self.config.max_sessions.max(64);
+        if self.pending_accepts.len() >= max_pending {
+            self.evict_oldest_pending();
+        }
+
+        let server_session_salt = self.salt_gen.next_salt();
+        let data_keys = SessionKeys::derive(
+            &self.psk,
+            &view.client_nonce,
+            &view.server_nonce,
+            &server_session_salt,
+        );
+        let limits = self.config.payload_limits();
+        let Some(accept_packet) =
+            build_server_accept_packet(&hs_keys, &server_session_salt, limits)
+        else {
+            return;
+        };
+
+        let data_cid = data_keys.conn_id();
+        let hs_cid = hs_keys.hs_conn_id();
+        self.outbound.push_back(UdpDatagram {
+            peer: from,
+            payload: accept_packet.clone(),
+        });
+        self.hs_to_pending.insert(hs_cid, data_cid);
+        self.pending_accepts.insert(
+            data_cid,
+            PendingAccept {
+                hs_conn_id: hs_cid,
+                remote_addr: from,
+                client_nonce: view.client_nonce,
+                data_keys,
+                auth_payload,
+                accept_packet,
+                created_at: now,
+            },
+        );
+    }
+
+    fn handle_data(&mut self, from: UdpPeerAddr, data: &[u8], now: Timestamp) {
+        let Ok(conn_id) = read_u64_le(data, 1) else {
+            return;
+        };
+
+        if let Some(&session_id) = self.conn_id_to_session.get(&conn_id) {
+            let outcome = if let Some(sess) = self.sessions.get_mut(&session_id) {
+                let outcome =
+                    sess.receive_data_packet(from, data, now, &self.config, &mut self.events);
+                if outcome.saw_handshake_confirm
+                    && let Some(pid) = sess.peer_id
+                {
+                    sess.pending_auth_accept = Some((pid, sess.limits));
+                    sess.flush(now, &self.config, &mut self.outbound);
                 }
-            });
-            if let Some((existing_keys, peer_id, limits)) = resend {
-                self.send_server_accept(from, &existing_keys, peer_id, limits);
+                outcome
+            } else {
+                DataPacketOutcome::default()
+            };
+            if let Some(reason) = outcome.remote_disconnect {
+                self.remove_session(session_id, reason);
             }
             return;
         }
 
-        if self.sessions.len() >= self.config.max_sessions {
-            self.record_consumed_handshake(
-                keys.conn_id(),
-                ConsumedHandshake::Rejected {
-                    epoch: view.epoch,
-                    code: CODE_SERVER_FULL,
-                },
-            );
-            self.send_server_reject(from, &keys, CODE_SERVER_FULL);
+        if self.pending_accepts.contains_key(&conn_id) {
+            self.handle_pending_confirm(conn_id, from, data, now);
+        }
+    }
+
+    fn handle_pending_confirm(
+        &mut self,
+        data_conn_id: u64,
+        from: UdpPeerAddr,
+        data: &[u8],
+        now: Timestamp,
+    ) {
+        if data.len() < DATA_OVERHEAD_BYTES {
+            return;
+        }
+        let Ok(seq) = read_u64_le(data, 9) else {
+            return;
+        };
+        if seq == 0 {
+            return;
+        }
+        let ct_end = data.len() - AEAD_TAG_BYTES;
+        let Some(aad) = data.get(..DATA_HEADER_BYTES) else {
+            return;
+        };
+        let Some(ciphertext) = data.get(DATA_HEADER_BYTES..ct_end) else {
+            return;
+        };
+        let Ok(tag) = read_array::<AEAD_TAG_BYTES>(data, ct_end) else {
+            return;
+        };
+
+        // Verify source address & AEAD under the fresh `data_keys` BEFORE removing `PendingAccept`
+        // so spoofed garbage can never cancel a legitimate client's in-progress handshake.
+        let mut plaintext = ciphertext.to_vec();
+        {
+            let Some(pending) = self.pending_accepts.get(&data_conn_id) else {
+                return;
+            };
+            if !self.config.allow_address_migration && from != pending.remote_addr {
+                return;
+            }
+            if pending
+                .data_keys
+                .decrypt_in_place_detached(
+                    Direction::ClientToServer,
+                    seq,
+                    aad,
+                    &mut plaintext,
+                    &tag,
+                )
+                .is_err()
+            {
+                return;
+            }
+        }
+
+        let mut frames = Vec::new();
+        if decode_inner_frames(&plaintext, &mut frames).is_err()
+            || !frames
+                .iter()
+                .any(|f| matches!(f, InnerFrame::HandshakeConfirm))
+        {
             return;
         }
 
-        let peer_id = match self.auth_hook.authenticate(&auth_payload) {
-            Ok(pid) => pid,
-            Err(code) => {
-                self.record_consumed_handshake(
-                    keys.conn_id(),
-                    ConsumedHandshake::Rejected {
-                        epoch: view.epoch,
-                        code,
-                    },
-                );
-                self.send_server_reject(from, &keys, code);
-                return;
+        let Some(pending) = self.pending_accepts.remove(&data_conn_id) else {
+            return;
+        };
+        self.hs_to_pending.remove(&pending.hs_conn_id);
+
+        // Client proved live possession of `psk` + fresh `server_session_salt`: NOW run AuthHook.
+        let peer_id = if self.sessions.len() >= self.config.max_sessions {
+            self.emit_auth_reject(from, &pending.data_keys, CODE_SERVER_FULL);
+            return;
+        } else {
+            match self.auth_hook.authenticate(&pending.auth_payload) {
+                Ok(pid) => pid,
+                Err(code) => {
+                    self.emit_auth_reject(from, &pending.data_keys, code);
+                    return;
+                }
             }
         };
 
@@ -860,39 +1046,38 @@ impl<A: AuthHook> UdpServerCore<A> {
             .id_alloc
             .alloc_unused(|idx| active_sessions.keys().any(|s| s.index == idx))
         else {
-            self.record_consumed_handshake(
-                keys.conn_id(),
-                ConsumedHandshake::Rejected {
-                    epoch: view.epoch,
-                    code: CODE_SERVER_FULL,
-                },
-            );
-            self.send_server_reject(from, &keys, CODE_SERVER_FULL);
+            self.emit_auth_reject(from, &pending.data_keys, CODE_SERVER_FULL);
             return;
         };
 
         let limits = self.config.payload_limits();
         let caps = self.config.capabilities();
-        let conn_id = keys.conn_id();
-        let state = UdpSessionState::new(
+        let peer_addr = if self.config.allow_address_migration {
+            from
+        } else {
+            pending.remote_addr
+        };
+        let mut state = UdpSessionState::new(
             session_id,
-            from,
-            view.client_nonce,
-            view.epoch,
+            pending.hs_conn_id,
+            peer_addr,
             Some(peer_id),
-            keys.clone(),
+            pending.data_keys,
             Direction::ServerToClient,
             Direction::ClientToServer,
             &self.config,
             limits,
             now,
         );
-        self.sessions.insert(session_id, state);
-        self.conn_id_to_session.insert(conn_id, session_id);
+        let _ = state.replay.accept(seq);
+        state.lost_run.observe(true);
+        state.rx_bytes = state.rx_bytes.saturating_add(data.len() as u64);
+        state.last_rx_at = now;
+        state.pending_auth_accept = Some((peer_id, limits));
 
         self.events.push_back(TransportEvent::Connecting {
             session: session_id,
-            auth_payload,
+            auth_payload: pending.auth_payload,
         });
         self.events.push_back(TransportEvent::Connected {
             session: session_id,
@@ -900,114 +1085,70 @@ impl<A: AuthHook> UdpServerCore<A> {
             capabilities: caps,
             limits,
         });
-        self.send_server_accept(from, &keys, peer_id, limits);
+
+        let mut outcome = DataPacketOutcome::default();
+        state.process_decoded_frames(&frames, now, &mut self.events, &mut outcome);
+        state.flush(now, &self.config, &mut self.outbound);
+
+        if let Some(reason) = outcome.remote_disconnect {
+            self.events.push_back(TransportEvent::Disconnected {
+                session: session_id,
+                reason,
+            });
+            return;
+        }
+
+        self.conn_id_to_session.insert(data_conn_id, session_id);
+        self.active_hs_ids.insert(pending.hs_conn_id, session_id);
+        self.sessions.insert(session_id, state);
     }
 
-    fn handle_data(&mut self, from: UdpPeerAddr, data: &[u8], now: Timestamp) {
-        let Ok(conn_id) = read_u64_le(data, 1) else {
-            return;
-        };
-        let Some(&session_id) = self.conn_id_to_session.get(&conn_id) else {
-            return;
-        };
-        let disconnected_reason = if let Some(sess) = self.sessions.get_mut(&session_id) {
-            sess.receive_data_packet(from, data, now, &self.config, &mut self.events)
-        } else {
-            None
-        };
-        if let Some(reason) = disconnected_reason {
-            self.remove_session(session_id, reason);
+    fn emit_auth_reject(&mut self, to: UdpPeerAddr, data_keys: &SessionKeys, code: u16) {
+        let mut pt = Vec::with_capacity(INNER_AUTH_REJECT_BYTES);
+        let _ = encode_inner_frame(&InnerFrame::AuthReject(code), &mut pt);
+        if let Some(packet) = encrypt_data_packet(data_keys, Direction::ServerToClient, 1, &mut pt)
+        {
+            self.outbound.push_back(UdpDatagram {
+                peer: to,
+                payload: packet,
+            });
         }
     }
 
-    fn send_server_accept(
-        &mut self,
-        to: UdpPeerAddr,
-        keys: &SessionKeys,
-        peer_id: PeerId,
-        limits: PayloadLimits,
-    ) {
-        let mut aad = [0u8; SERVER_CTRL_HEADER_BYTES];
-        if let Some(t) = aad.first_mut() {
-            *t = TAG_SERVER_ACCEPT;
-        }
-        if let Some(cid) = aad.get_mut(1..9) {
-            cid.copy_from_slice(&keys.conn_id().to_le_bytes());
-        }
-        let mut pt = Vec::with_capacity(12);
-        pt.extend_from_slice(&peer_id.0.to_le_bytes());
-        pt.extend_from_slice(&(limits.max_unreliable_payload as u32).to_le_bytes());
-        pt.extend_from_slice(&(limits.max_reliable_message as u32).to_le_bytes());
-        let Ok(tag) = keys.encrypt_in_place_detached(Direction::ServerAcceptCtrl, 0, &aad, &mut pt)
-        else {
+    fn prune_pending_accepts(&mut self, now: Timestamp) {
+        let timeout = self.config.handshake_timeout_us;
+        if timeout == 0 || self.pending_accepts.is_empty() {
             return;
-        };
-        let mut pkt = Vec::with_capacity(SERVER_CTRL_HEADER_BYTES + pt.len() + AEAD_TAG_BYTES);
-        pkt.extend_from_slice(&aad);
-        pkt.extend_from_slice(&pt);
-        pkt.extend_from_slice(&tag);
-        self.outbound.push_back(UdpDatagram {
-            peer: to,
-            payload: pkt,
-        });
-    }
-
-    fn send_server_reject(&mut self, to: UdpPeerAddr, keys: &SessionKeys, code: u16) {
-        let mut aad = [0u8; SERVER_CTRL_HEADER_BYTES];
-        if let Some(t) = aad.first_mut() {
-            *t = TAG_SERVER_REJECT;
         }
-        if let Some(cid) = aad.get_mut(1..9) {
-            cid.copy_from_slice(&keys.conn_id().to_le_bytes());
-        }
-        let mut pt = code.to_le_bytes().to_vec();
-        let Ok(tag) = keys.encrypt_in_place_detached(Direction::ServerRejectCtrl, 0, &aad, &mut pt)
-        else {
-            return;
-        };
-        let mut pkt = Vec::with_capacity(SERVER_CTRL_HEADER_BYTES + pt.len() + AEAD_TAG_BYTES);
-        pkt.extend_from_slice(&aad);
-        pkt.extend_from_slice(&pt);
-        pkt.extend_from_slice(&tag);
-        self.outbound.push_back(UdpDatagram {
-            peer: to,
-            payload: pkt,
-        });
-    }
-
-    fn record_consumed_handshake(&mut self, conn_id: u64, state: ConsumedHandshake) {
-        let cap = self.config.max_sessions.saturating_mul(16).max(256);
-        if !self.consumed_handshakes.contains_key(&conn_id) {
-            while self.consumed_handshakes.len() >= cap {
-                let Some(old_id) = self.consumed_order.pop_front() else {
-                    break;
-                };
-                self.consumed_handshakes.remove(&old_id);
+        let mut expired = Vec::new();
+        for (&data_cid, p) in &self.pending_accepts {
+            if now.saturating_sub(p.created_at) >= timeout {
+                expired.push((data_cid, p.hs_conn_id));
             }
-            self.consumed_order.push_back(conn_id);
         }
-        self.consumed_handshakes.insert(conn_id, state);
+        for (data_cid, hs_cid) in expired {
+            self.pending_accepts.remove(&data_cid);
+            self.hs_to_pending.remove(&hs_cid);
+        }
     }
 
-    fn prune_consumed_handshakes(&mut self) {
-        let cur_epoch = self.cookie_secret.epoch();
-        let min_valid_epoch = cur_epoch.saturating_sub(1);
-        self.consumed_handshakes
-            .retain(|_, state| state.epoch() >= min_valid_epoch);
-        self.consumed_order
-            .retain(|cid| self.consumed_handshakes.contains_key(cid));
+    fn evict_oldest_pending(&mut self) {
+        let oldest = self
+            .pending_accepts
+            .iter()
+            .min_by_key(|(_, p)| p.created_at)
+            .map(|(&data_cid, p)| (data_cid, p.hs_conn_id));
+        if let Some((data_cid, hs_cid)) = oldest {
+            self.pending_accepts.remove(&data_cid);
+            self.hs_to_pending.remove(&hs_cid);
+        }
     }
 
     fn remove_session(&mut self, session_id: SessionId, reason: DisconnectReason) {
         if let Some(mut sess) = self.sessions.remove(&session_id) {
             let conn_id = sess.keys.conn_id();
             self.conn_id_to_session.remove(&conn_id);
-            self.record_consumed_handshake(
-                conn_id,
-                ConsumedHandshake::Closed {
-                    epoch: sess.handshake_epoch,
-                },
-            );
+            self.active_hs_ids.remove(&sess.hs_conn_id);
             sess.bulk.clear_session(session_id);
             sess.ordered.clear_session(session_id);
             self.events.push_back(TransportEvent::Disconnected {
@@ -1018,16 +1159,12 @@ impl<A: AuthHook> UdpServerCore<A> {
     }
 
     fn check_idle_timeouts(&mut self, now: Timestamp) {
+        if self.config.idle_timeout_us == 0 {
+            return;
+        }
         let mut to_remove = Vec::new();
         for (&sid, sess) in &self.sessions {
-            if sess.ordered_fault {
-                to_remove.push((
-                    sid,
-                    DisconnectReason::TransportFault(CODE_ORDERED_FRAGMENT_EXPIRED),
-                ));
-            } else if self.config.idle_timeout_us > 0
-                && now.saturating_sub(sess.last_rx_at) >= self.config.idle_timeout_us
-            {
+            if now.saturating_sub(sess.last_rx_at) >= self.config.idle_timeout_us {
                 to_remove.push((sid, DisconnectReason::TimedOut));
             }
         }
@@ -1035,6 +1172,34 @@ impl<A: AuthHook> UdpServerCore<A> {
             self.remove_session(sid, reason);
         }
     }
+}
+
+fn build_server_accept_packet(
+    hs_keys: &HandshakeKeys,
+    server_session_salt: &[u8; NONCE_ENTROPY_BYTES],
+    limits: PayloadLimits,
+) -> Option<Vec<u8>> {
+    let mut aad = [0u8; SERVER_ACCEPT_HEADER_BYTES];
+    if let Some(t) = aad.first_mut() {
+        *t = TAG_SERVER_ACCEPT;
+    }
+    if let Some(cid) = aad.get_mut(1..9) {
+        cid.copy_from_slice(&hs_keys.hs_conn_id().to_le_bytes());
+    }
+    if let Some(salt) = aad.get_mut(9..SERVER_ACCEPT_HEADER_BYTES) {
+        salt.copy_from_slice(server_session_salt);
+    }
+    let mut pt = Vec::with_capacity(8);
+    pt.extend_from_slice(&(limits.max_unreliable_payload as u32).to_le_bytes());
+    pt.extend_from_slice(&(limits.max_reliable_message as u32).to_le_bytes());
+    let tag = hs_keys
+        .encrypt_server_accept(server_session_salt, &aad, &mut pt)
+        .ok()?;
+    let mut pkt = Vec::with_capacity(SERVER_ACCEPT_HEADER_BYTES + pt.len() + AEAD_TAG_BYTES);
+    pkt.extend_from_slice(&aad);
+    pkt.extend_from_slice(&pt);
+    pkt.extend_from_slice(&tag);
+    Some(pkt)
 }
 
 impl<A: AuthHook> TransportDriver for UdpServerCore<A> {
@@ -1047,7 +1212,7 @@ impl<A: AuthHook> TransportDriver for UdpServerCore<A> {
         self.last_now = now;
         self.cookie_secret
             .maybe_rotate(now.as_micros(), self.config.cookie_rotation_us);
-        self.prune_consumed_handshakes();
+        self.prune_pending_accepts(now);
         self.flush(now);
         self.check_idle_timeouts(now);
 
@@ -1062,6 +1227,18 @@ impl<A: AuthHook> TransportDriver for UdpServerCore<A> {
             if let Some(ts) = sess.next_wakeup(now, &self.config) {
                 outcome.merge(PollOutcome {
                     next_wakeup: Some(ts),
+                    has_pending_work: false,
+                    blocked_event_min_bytes: None,
+                });
+            }
+        }
+        if self.config.handshake_timeout_us > 0 {
+            for p in self.pending_accepts.values() {
+                outcome.merge(PollOutcome {
+                    next_wakeup: Some(
+                        p.created_at
+                            .saturating_add_micros(self.config.handshake_timeout_us),
+                    ),
                     has_pending_work: false,
                     blocked_event_min_bytes: None,
                 });
@@ -1130,9 +1307,15 @@ enum ClientPhase {
         started_at: Timestamp,
         last_sent_at: Timestamp,
         retries: u8,
-        epoch: u64,
-        keys: SessionKeys,
+        cookie_nonce: [u8; NONCE_ENTROPY_BYTES],
+        hs_keys: HandshakeKeys,
         connect_packet: Vec<u8>,
+    },
+    Confirming {
+        started_at: Timestamp,
+        last_sent_at: Timestamp,
+        sess: Box<UdpSessionState>,
+        buffered_events: VecDeque<TransportEvent>,
     },
     Connected(Box<UdpSessionState>),
     Closed,
@@ -1199,10 +1382,7 @@ impl UdpClientCore {
     /// Feeds one received UDP datagram into the client state machine.
     pub fn receive_datagram(&mut self, from: UdpPeerAddr, data: &[u8], now: Timestamp) {
         self.last_now = now;
-        let pre_auth = matches!(
-            self.phase,
-            ClientPhase::HelloSent { .. } | ClientPhase::ConnectSent { .. }
-        );
+        let pre_auth = !matches!(self.phase, ClientPhase::Connected(_));
         if (pre_auth || !self.config.allow_address_migration) && from != self.server_addr {
             return;
         }
@@ -1212,7 +1392,6 @@ impl UdpClientCore {
         match tag {
             TAG_COOKIE_CHALLENGE => self.handle_cookie_challenge(data, now),
             TAG_SERVER_ACCEPT => self.handle_server_accept(data, now),
-            TAG_SERVER_REJECT => self.handle_server_reject(data),
             TAG_DATA => self.handle_data(from, data, now),
             _ => {}
         }
@@ -1239,8 +1418,8 @@ impl UdpClientCore {
         if ch.client_nonce != self.client_nonce {
             return;
         }
-        let keys = SessionKeys::derive(&self.psk, &self.client_nonce, &ch.server_nonce);
-        let Some(connect_packet) = self.build_client_connect(&ch, &keys) else {
+        let hs_keys = HandshakeKeys::derive(&self.psk, &self.client_nonce, &ch.server_nonce);
+        let Some(connect_packet) = self.build_client_connect(&ch, &hs_keys) else {
             return;
         };
         self.outbound.push_back(UdpDatagram {
@@ -1251,13 +1430,17 @@ impl UdpClientCore {
             started_at,
             last_sent_at: now,
             retries: 0,
-            epoch: ch.epoch,
-            keys,
+            cookie_nonce: ch.server_nonce,
+            hs_keys,
             connect_packet,
         };
     }
 
-    fn build_client_connect(&self, ch: &CookieChallenge, keys: &SessionKeys) -> Option<Vec<u8>> {
+    fn build_client_connect(
+        &self,
+        ch: &CookieChallenge,
+        hs_keys: &HandshakeKeys,
+    ) -> Option<Vec<u8>> {
         let auth_len = u16::try_from(self.auth_payload.len()).ok()?;
         let mut aad = Vec::with_capacity(CLIENT_CONNECT_HEADER_BYTES);
         aad.push(TAG_CLIENT_CONNECT);
@@ -1268,9 +1451,7 @@ impl UdpClientCore {
         aad.extend_from_slice(&auth_len.to_le_bytes());
 
         let mut ct = self.auth_payload.clone();
-        let tag = keys
-            .encrypt_in_place_detached(Direction::ClientConnectCtrl, 0, &aad, &mut ct)
-            .ok()?;
+        let tag = hs_keys.encrypt_client_connect(&aad, &mut ct).ok()?;
         let mut pkt = Vec::with_capacity(aad.len() + ct.len() + AEAD_TAG_BYTES);
         pkt.extend_from_slice(&aad);
         pkt.extend_from_slice(&ct);
@@ -1279,43 +1460,48 @@ impl UdpClientCore {
     }
 
     fn handle_server_accept(&mut self, data: &[u8], now: Timestamp) {
-        let (keys, epoch) = match &self.phase {
-            ClientPhase::ConnectSent { keys, epoch, .. } => (keys.clone(), *epoch),
+        let (started_at, hs_keys, cookie_nonce) = match &self.phase {
+            ClientPhase::ConnectSent {
+                started_at,
+                hs_keys,
+                cookie_nonce,
+                ..
+            } => (*started_at, hs_keys.clone(), *cookie_nonce),
             _ => return,
         };
-        if data.len() != SERVER_CTRL_HEADER_BYTES + 12 + AEAD_TAG_BYTES {
+        if data.len() != SERVER_ACCEPT_HEADER_BYTES + 8 + AEAD_TAG_BYTES {
             return;
         }
-        let Ok(conn_id) = read_u64_le(data, 1) else {
+        let Ok(hs_conn_id) = read_u64_le(data, 1) else {
             return;
         };
-        if conn_id != keys.conn_id() {
+        if hs_conn_id != hs_keys.hs_conn_id() {
             return;
         }
-        let Some(aad) = data.get(..SERVER_CTRL_HEADER_BYTES) else {
+        let Ok(server_session_salt) = read_array::<NONCE_ENTROPY_BYTES>(data, 9) else {
             return;
         };
-        let ct_end = SERVER_CTRL_HEADER_BYTES + 12;
-        let Some(ciphertext) = data.get(SERVER_CTRL_HEADER_BYTES..ct_end) else {
+        let Some(aad) = data.get(..SERVER_ACCEPT_HEADER_BYTES) else {
+            return;
+        };
+        let ct_end = SERVER_ACCEPT_HEADER_BYTES + 8;
+        let Some(ciphertext) = data.get(SERVER_ACCEPT_HEADER_BYTES..ct_end) else {
             return;
         };
         let Ok(tag) = read_array::<AEAD_TAG_BYTES>(data, ct_end) else {
             return;
         };
         let mut pt = ciphertext.to_vec();
-        if keys
-            .decrypt_in_place_detached(Direction::ServerAcceptCtrl, 0, aad, &mut pt, &tag)
+        if hs_keys
+            .decrypt_server_accept(&server_session_salt, aad, &mut pt, &tag)
             .is_err()
         {
             return;
         }
-        let Ok(peer_raw) = read_u32_le(&pt, 0) else {
+        let Ok(server_max_unreliable) = read_u32_le(&pt, 0) else {
             return;
         };
-        let Ok(server_max_unreliable) = read_u32_le(&pt, 4) else {
-            return;
-        };
-        let Ok(server_max_reliable) = read_u32_le(&pt, 8) else {
+        let Ok(server_max_reliable) = read_u32_le(&pt, 4) else {
             return;
         };
 
@@ -1329,86 +1515,127 @@ impl UdpClientCore {
             .min(server_max_reliable as usize)
             .max(1024);
 
-        let caps = self.config.capabilities();
-        let state = UdpSessionState::new(
+        let data_keys = SessionKeys::derive(
+            &self.psk,
+            &self.client_nonce,
+            &cookie_nonce,
+            &server_session_salt,
+        );
+        let mut sess = Box::new(UdpSessionState::new(
             self.session_id,
+            hs_conn_id,
             self.server_addr,
-            self.client_nonce,
-            epoch,
-            Some(PeerId(peer_raw)),
-            keys,
+            None,
+            data_keys,
             Direction::ClientToServer,
             Direction::ServerToClient,
             &self.config,
             limits,
             now,
-        );
-        self.phase = ClientPhase::Connected(Box::new(state));
-        self.events.push_back(TransportEvent::Connected {
-            session: self.session_id,
-            peer_id: None,
-            capabilities: caps,
-            limits,
-        });
-    }
+        ));
+        sess.pending_handshake_confirm = true;
+        sess.flush(now, &self.config, &mut self.outbound);
 
-    fn handle_server_reject(&mut self, data: &[u8]) {
-        let keys = match &self.phase {
-            ClientPhase::ConnectSent { keys, .. } => keys.clone(),
-            _ => return,
+        self.phase = ClientPhase::Confirming {
+            started_at,
+            last_sent_at: now,
+            sess,
+            buffered_events: VecDeque::new(),
         };
-        if data.len() != SERVER_CTRL_HEADER_BYTES + 2 + AEAD_TAG_BYTES {
-            return;
-        }
-        let Ok(conn_id) = read_u64_le(data, 1) else {
-            return;
-        };
-        if conn_id != keys.conn_id() {
-            return;
-        }
-        let Some(aad) = data.get(..SERVER_CTRL_HEADER_BYTES) else {
-            return;
-        };
-        let ct_end = SERVER_CTRL_HEADER_BYTES + 2;
-        let Some(ciphertext) = data.get(SERVER_CTRL_HEADER_BYTES..ct_end) else {
-            return;
-        };
-        let Ok(tag) = read_array::<AEAD_TAG_BYTES>(data, ct_end) else {
-            return;
-        };
-        let mut pt = ciphertext.to_vec();
-        if keys
-            .decrypt_in_place_detached(Direction::ServerRejectCtrl, 0, aad, &mut pt, &tag)
-            .is_err()
-        {
-            return;
-        }
-        let Ok(code) = read_u16_le(&pt, 0) else {
-            return;
-        };
-        self.phase = ClientPhase::Closed;
-        self.events.push_back(TransportEvent::Disconnected {
-            session: self.session_id,
-            reason: DisconnectReason::AuthRejected(code),
-        });
     }
 
     fn handle_data(&mut self, from: UdpPeerAddr, data: &[u8], now: Timestamp) {
         let Ok(conn_id) = read_u64_le(data, 1) else {
             return;
         };
-        let disconnect = match &mut self.phase {
-            ClientPhase::Connected(sess) if sess.keys.conn_id() == conn_id => {
-                sess.receive_data_packet(from, data, now, &self.config, &mut self.events)
+        let phase = core::mem::replace(&mut self.phase, ClientPhase::Closed);
+        match phase {
+            ClientPhase::Confirming {
+                started_at,
+                last_sent_at,
+                mut sess,
+                mut buffered_events,
+            } => {
+                if sess.keys.conn_id() != conn_id {
+                    self.phase = ClientPhase::Confirming {
+                        started_at,
+                        last_sent_at,
+                        sess,
+                        buffered_events,
+                    };
+                    return;
+                }
+                let outcome =
+                    sess.receive_data_packet(from, data, now, &self.config, &mut buffered_events);
+                if let Some(code) = outcome.auth_reject {
+                    sess.bulk.clear_session(self.session_id);
+                    sess.ordered.clear_session(self.session_id);
+                    self.phase = ClientPhase::Closed;
+                    self.events.push_back(TransportEvent::Disconnected {
+                        session: self.session_id,
+                        reason: DisconnectReason::AuthRejected(code),
+                    });
+                } else if let Some((peer_id, server_unrel, server_rel)) = outcome.auth_accept {
+                    sess.peer_id = Some(peer_id);
+                    sess.limits.max_unreliable_payload = sess
+                        .limits
+                        .max_unreliable_payload
+                        .min(server_unrel as usize)
+                        .max(64);
+                    sess.limits.max_reliable_message = sess
+                        .limits
+                        .max_reliable_message
+                        .min(server_rel as usize)
+                        .max(1024);
+                    self.events.push_back(TransportEvent::Connected {
+                        session: self.session_id,
+                        peer_id: None,
+                        capabilities: sess.caps,
+                        limits: sess.limits,
+                    });
+                    self.events.extend(buffered_events);
+                    if let Some(reason) = outcome.remote_disconnect {
+                        self.phase = ClientPhase::Closed;
+                        self.events.push_back(TransportEvent::Disconnected {
+                            session: self.session_id,
+                            reason,
+                        });
+                    } else {
+                        self.phase = ClientPhase::Connected(sess);
+                    }
+                } else if let Some(reason) = outcome.remote_disconnect {
+                    self.phase = ClientPhase::Closed;
+                    self.events.push_back(TransportEvent::Disconnected {
+                        session: self.session_id,
+                        reason,
+                    });
+                } else {
+                    self.phase = ClientPhase::Confirming {
+                        started_at,
+                        last_sent_at,
+                        sess,
+                        buffered_events,
+                    };
+                }
             }
-            _ => None,
-        };
-        if let Some(reason) = disconnect {
-            self.phase = ClientPhase::Closed;
-            self.events.push_back(TransportEvent::Disconnected {
-                session: self.session_id,
-                reason,
-            });
+            ClientPhase::Connected(mut sess) => {
+                if sess.keys.conn_id() == conn_id {
+                    let outcome =
+                        sess.receive_data_packet(from, data, now, &self.config, &mut self.events);
+                    if let Some(reason) = outcome.remote_disconnect {
+                        self.phase = ClientPhase::Closed;
+                        self.events.push_back(TransportEvent::Disconnected {
+                            session: self.session_id,
+                            reason,
+                        });
+                        return;
+                    }
+                }
+                self.phase = ClientPhase::Connected(sess);
+            }
+            other => {
+                self.phase = other;
+            }
         }
     }
 
@@ -1466,16 +1693,28 @@ impl UdpClientCore {
                     }
                 }
             }
-            ClientPhase::Connected(sess) => {
-                if sess.ordered_fault {
+            ClientPhase::Confirming {
+                started_at,
+                last_sent_at,
+                sess,
+                ..
+            } => {
+                if now.saturating_sub(*started_at) >= self.config.handshake_timeout_us {
                     sess.bulk.clear_session(self.session_id);
                     sess.ordered.clear_session(self.session_id);
                     self.phase = ClientPhase::Closed;
                     self.events.push_back(TransportEvent::Disconnected {
                         session: self.session_id,
-                        reason: DisconnectReason::TransportFault(CODE_ORDERED_FRAGMENT_EXPIRED),
+                        reason: DisconnectReason::TimedOut,
                     });
-                } else if self.config.idle_timeout_us > 0
+                } else if now.saturating_sub(*last_sent_at) >= self.config.handshake_retry_us {
+                    *last_sent_at = now;
+                    sess.pending_handshake_confirm = true;
+                    sess.flush(now, &self.config, &mut self.outbound);
+                }
+            }
+            ClientPhase::Connected(sess) => {
+                if self.config.idle_timeout_us > 0
                     && now.saturating_sub(sess.last_rx_at) >= self.config.idle_timeout_us
                 {
                     sess.bulk.clear_session(self.session_id);
@@ -1512,7 +1751,8 @@ impl TransportDriver for UdpClientCore {
         );
         let wakeup = match &self.phase {
             ClientPhase::HelloSent { last_sent_at, .. }
-            | ClientPhase::ConnectSent { last_sent_at, .. } => {
+            | ClientPhase::ConnectSent { last_sent_at, .. }
+            | ClientPhase::Confirming { last_sent_at, .. } => {
                 Some(last_sent_at.saturating_add_micros(self.config.handshake_retry_us))
             }
             ClientPhase::Connected(sess) => sess.next_wakeup(now, &self.config),
@@ -1545,12 +1785,12 @@ impl TransportDriver for UdpClientCore {
                 message,
                 error: SendError::Closed,
             }),
-            ClientPhase::HelloSent { .. } | ClientPhase::ConnectSent { .. } => {
-                Err(RejectedMessage {
-                    message,
-                    error: SendError::NotConnected,
-                })
-            }
+            ClientPhase::HelloSent { .. }
+            | ClientPhase::ConnectSent { .. }
+            | ClientPhase::Confirming { .. } => Err(RejectedMessage {
+                message,
+                error: SendError::NotConnected,
+            }),
         }
     }
 
@@ -1605,6 +1845,9 @@ impl TransportDriver for UdpClientCore {
         if let ClientPhase::Connected(sess) = &mut self.phase {
             sess.disconnect_requested = Some(code);
             sess.flush(self.last_now, &self.config, &mut self.outbound);
+        } else if let ClientPhase::Confirming { sess, .. } = &mut self.phase {
+            sess.bulk.clear_session(self.session_id);
+            sess.ordered.clear_session(self.session_id);
         }
         self.phase = ClientPhase::Closed;
         self.events.push_back(TransportEvent::Disconnected {

@@ -1,5 +1,9 @@
 //! Per-lane KCP-style selective ARQ (UNA + 64-bit SACK, 1.5x RTO backoff, fast retransmit
-//! after 2 out-of-order skips) paired with [`reelback_core::LazyFragmentPool`].
+//! after 2 out-of-order skips) with semantically separated receivers:
+//! - `Lane::ReliableBulk`: unordered [`reelback_core::LazyFragmentPool`] with bounded TTL eviction.
+//! - `Lane::ReliableOrdered`: single-source-of-truth `OrderedStreamReceiver` combining partial
+//!   multi-part assembly and out-of-order FIFO buffering under one byte budget and zero silent
+//!   fragment TTL eviction.
 
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::vec::Vec;
@@ -38,9 +42,9 @@ pub struct ReliableLaneConfig {
     pub delayed_ack_us: u64,
     /// Maximum out-of-order messages buffered ahead of `next_ordered_msg_id` on `ReliableOrdered`.
     pub max_ordered_window: u32,
-    /// Maximum total buffered bytes waiting for ordered delivery on `ReliableOrdered`.
+    /// Maximum total buffered bytes waiting for out-of-order delivery on `ReliableOrdered`.
     pub max_ordered_pending_bytes: usize,
-    /// Fragment reassembly TTL in microseconds.
+    /// Fragment reassembly TTL in microseconds (applies to unordered `ReliableBulk` only).
     pub fragment_ttl_us: u64,
 }
 
@@ -83,12 +87,302 @@ struct InFlightChunk {
     fastack_skips: u16,
 }
 
+/// Borrowed incoming chunk descriptor passed from wire frame decoding into [`ReliableLaneState::on_chunk`].
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct IncomingChunk<'a> {
+    pub(crate) chunk_seq: u32,
+    pub(crate) msg_id: u32,
+    pub(crate) part_idx: u16,
+    pub(crate) part_count: u16,
+    pub(crate) declared_total_bytes: u32,
+    pub(crate) data: &'a [u8],
+}
+
+#[derive(Debug)]
+enum OrderedSlot {
+    /// Partially reassembled multi-part ordered message (allocated lazily as chunks arrive).
+    Inflight {
+        part_count: u16,
+        declared_total_bytes: usize,
+        received_parts: u16,
+        received_bytes: usize,
+        parts: BTreeMap<u16, Vec<u8>>,
+    },
+    /// Completed out-of-order message awaiting `next_msg_id` to advance to its `msg_id`.
+    Complete {
+        received_at: Timestamp,
+        payload: Vec<u8>,
+    },
+}
+
+/// Single-source-of-truth ordered stream receiver for `Lane::ReliableOrdered`.
+///
+/// Invariant: `ooo_reserved_bytes` ALWAYS equals the sum of `declared_total_bytes` (for `Inflight`)
+/// and `payload.len()` (for `Complete`) across all entries in `slots` with `msg_id > next_msg_id`.
+/// The head-of-line message (`msg_id == next_msg_id`) never consumes `ooo_reserved_bytes`, so the
+/// ordered stream can never deadlock against `max_buffered_bytes`.
+#[derive(Debug)]
+struct OrderedStreamReceiver {
+    next_msg_id: u32,
+    max_window: u32,
+    max_buffered_bytes: usize,
+    ooo_reserved_bytes: usize,
+    slots: BTreeMap<u32, OrderedSlot>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OrderedChunkOutcome {
+    /// Chunk accepted (or redundant duplicate of an already-received/delivered message): ACK `chunk_seq`.
+    Ack,
+    /// Chunk rejected (outside window, over budget, or malformed): do NOT ACK `chunk_seq`.
+    RejectNoAck,
+}
+
+impl OrderedStreamReceiver {
+    fn new(max_window: u32, max_buffered_bytes: usize) -> Self {
+        Self {
+            next_msg_id: 1,
+            max_window: max_window.max(1),
+            max_buffered_bytes,
+            ooo_reserved_bytes: 0,
+            slots: BTreeMap::new(),
+        }
+    }
+
+    fn clear(&mut self) {
+        self.slots.clear();
+        self.ooo_reserved_bytes = 0;
+    }
+
+    fn on_chunk(
+        &mut self,
+        session: SessionId,
+        lane: Lane,
+        chunk: IncomingChunk<'_>,
+        now: Timestamp,
+        out_messages: &mut Vec<InboundMessage>,
+    ) -> OrderedChunkOutcome {
+        let IncomingChunk {
+            msg_id,
+            part_idx,
+            part_count,
+            declared_total_bytes,
+            data,
+            ..
+        } = chunk;
+        let declared_len = declared_total_bytes as usize;
+
+        if msg_id < self.next_msg_id {
+            return OrderedChunkOutcome::Ack;
+        }
+        if msg_id - self.next_msg_id >= self.max_window {
+            return OrderedChunkOutcome::RejectNoAck;
+        }
+        if part_count > 1 && data.is_empty() {
+            return OrderedChunkOutcome::RejectNoAck;
+        }
+        if part_count == 1 && data.len() != declared_len {
+            return OrderedChunkOutcome::RejectNoAck;
+        }
+        if data.len() > declared_len {
+            return OrderedChunkOutcome::RejectNoAck;
+        }
+
+        let is_ooo = msg_id > self.next_msg_id;
+
+        if let Some(existing) = self.slots.get(&msg_id) {
+            match existing {
+                OrderedSlot::Complete { .. } => return OrderedChunkOutcome::Ack,
+                OrderedSlot::Inflight {
+                    part_count: cur_pc,
+                    declared_total_bytes: cur_len,
+                    received_parts,
+                    received_bytes,
+                    parts,
+                } => {
+                    if *cur_pc != part_count || *cur_len != declared_len {
+                        return OrderedChunkOutcome::RejectNoAck;
+                    }
+                    if parts.contains_key(&part_idx) {
+                        return OrderedChunkOutcome::Ack;
+                    }
+                    let Some(new_bytes) = received_bytes.checked_add(data.len()) else {
+                        return OrderedChunkOutcome::RejectNoAck;
+                    };
+                    if new_bytes > declared_len {
+                        return OrderedChunkOutcome::RejectNoAck;
+                    }
+                    let new_parts = received_parts.saturating_add(1);
+                    if new_parts == part_count && new_bytes != declared_len {
+                        return OrderedChunkOutcome::RejectNoAck;
+                    }
+                }
+            }
+
+            let mut chunk_buf = Vec::new();
+            if chunk_buf.try_reserve_exact(data.len()).is_err() {
+                return OrderedChunkOutcome::RejectNoAck;
+            }
+            chunk_buf.extend_from_slice(data);
+
+            let mut completed_now = false;
+            if let Some(OrderedSlot::Inflight {
+                part_count: cur_pc,
+                received_parts,
+                received_bytes,
+                parts,
+                ..
+            }) = self.slots.get_mut(&msg_id)
+            {
+                parts.insert(part_idx, chunk_buf);
+                *received_parts = received_parts.saturating_add(1);
+                *received_bytes = received_bytes.saturating_add(data.len());
+                completed_now = *received_parts == *cur_pc;
+            }
+
+            if completed_now
+                && let Some(OrderedSlot::Inflight {
+                    declared_total_bytes: total,
+                    parts,
+                    ..
+                }) = self.slots.remove(&msg_id)
+            {
+                let mut assembled = Vec::new();
+                if assembled.try_reserve_exact(total).is_err() {
+                    if is_ooo {
+                        self.ooo_reserved_bytes = self.ooo_reserved_bytes.saturating_sub(total);
+                    }
+                    return OrderedChunkOutcome::RejectNoAck;
+                }
+                for part in parts.into_values() {
+                    assembled.extend_from_slice(&part);
+                }
+                if is_ooo {
+                    // `total == assembled.len()`, so `ooo_reserved_bytes` stays exact!
+                    self.slots.insert(
+                        msg_id,
+                        OrderedSlot::Complete {
+                            received_at: now,
+                            payload: assembled,
+                        },
+                    );
+                } else {
+                    self.deliver_head_and_drain(session, lane, now, assembled, out_messages);
+                }
+            }
+            return OrderedChunkOutcome::Ack;
+        }
+
+        // Brand-new `msg_id`: enforce unified out-of-order byte budget ONLY for `msg_id > next_msg_id`.
+        if is_ooo && self.ooo_reserved_bytes.saturating_add(declared_len) > self.max_buffered_bytes
+        {
+            return OrderedChunkOutcome::RejectNoAck;
+        }
+
+        let mut payload = Vec::new();
+        if payload.try_reserve_exact(data.len()).is_err() {
+            return OrderedChunkOutcome::RejectNoAck;
+        }
+        payload.extend_from_slice(data);
+
+        if part_count == 1 {
+            if is_ooo {
+                self.ooo_reserved_bytes = self.ooo_reserved_bytes.saturating_add(declared_len);
+                self.slots.insert(
+                    msg_id,
+                    OrderedSlot::Complete {
+                        received_at: now,
+                        payload,
+                    },
+                );
+            } else {
+                self.deliver_head_and_drain(session, lane, now, payload, out_messages);
+            }
+        } else {
+            let mut parts = BTreeMap::new();
+            parts.insert(part_idx, payload);
+            if is_ooo {
+                self.ooo_reserved_bytes = self.ooo_reserved_bytes.saturating_add(declared_len);
+            }
+            self.slots.insert(
+                msg_id,
+                OrderedSlot::Inflight {
+                    part_count,
+                    declared_total_bytes: declared_len,
+                    received_parts: 1,
+                    received_bytes: data.len(),
+                    parts,
+                },
+            );
+        }
+        OrderedChunkOutcome::Ack
+    }
+
+    fn deliver_head_and_drain(
+        &mut self,
+        session: SessionId,
+        lane: Lane,
+        now: Timestamp,
+        head_payload: Vec<u8>,
+        out_messages: &mut Vec<InboundMessage>,
+    ) {
+        out_messages.push(InboundMessage {
+            session,
+            lane,
+            received_at: now,
+            payload: head_payload,
+        });
+        self.next_msg_id = self.next_msg_id.saturating_add(1);
+
+        loop {
+            let is_complete = matches!(
+                self.slots.get(&self.next_msg_id),
+                Some(OrderedSlot::Complete { .. })
+            );
+            if !is_complete {
+                break;
+            }
+            if let Some(OrderedSlot::Complete {
+                received_at,
+                payload,
+            }) = self.slots.remove(&self.next_msg_id)
+            {
+                self.ooo_reserved_bytes = self.ooo_reserved_bytes.saturating_sub(payload.len());
+                out_messages.push(InboundMessage {
+                    session,
+                    lane,
+                    received_at,
+                    payload,
+                });
+                self.next_msg_id = self.next_msg_id.saturating_add(1);
+            }
+        }
+
+        // If the new head-of-line message is already in-flight, release its out-of-order reservation
+        // so the invariant `ooo_reserved_bytes == sum_{id > next_msg_id}` holds strictly.
+        if let Some(OrderedSlot::Inflight {
+            declared_total_bytes,
+            ..
+        }) = self.slots.get(&self.next_msg_id)
+        {
+            self.ooo_reserved_bytes = self
+                .ooo_reserved_bytes
+                .saturating_sub(*declared_total_bytes);
+        }
+    }
+}
+
+#[derive(Debug)]
+enum LaneReceiver {
+    UnorderedBulk(LazyFragmentPool),
+    OrderedStream(OrderedStreamReceiver),
+}
+
 /// Independent reliable channel engine serving either `Lane::ReliableBulk` (unordered) or
 /// `Lane::ReliableOrdered` (strict FIFO by `msg_id`).
 #[derive(Debug)]
 pub(crate) struct ReliableLaneState {
     lane: Lane,
-    ordered: bool,
     config: ReliableLaneConfig,
     max_reliable_message: usize,
     // Transmit state
@@ -108,23 +402,7 @@ pub(crate) struct ReliableLaneState {
     ack_dirty: bool,
     ack_immediate: bool,
     ack_dirty_since: Timestamp,
-    reassembly: LazyFragmentPool,
-    next_ordered_msg_id: u32,
-    ordered_pending: BTreeMap<u32, (Timestamp, Vec<u8>)>,
-    ordered_pending_bytes: usize,
-    ordered_inflight_msgs: BTreeMap<u32, usize>,
-    ordered_inflight_bytes: usize,
-}
-
-/// Borrowed incoming chunk descriptor passed from wire frame decoding into [`ReliableLaneState::on_chunk`].
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct IncomingChunk<'a> {
-    pub(crate) chunk_seq: u32,
-    pub(crate) msg_id: u32,
-    pub(crate) part_idx: u16,
-    pub(crate) part_count: u16,
-    pub(crate) declared_total_bytes: u32,
-    pub(crate) data: &'a [u8],
+    receiver: LaneReceiver,
 }
 
 impl ReliableLaneState {
@@ -140,9 +418,16 @@ impl ReliableLaneState {
         cfg.max_chunk_payload = cfg.max_chunk_payload.max(64);
         cfg.fast_resend_threshold = cfg.fast_resend_threshold.max(1);
         cfg.max_ordered_window = cfg.max_ordered_window.max(1);
+        let receiver = if ordered {
+            LaneReceiver::OrderedStream(OrderedStreamReceiver::new(
+                cfg.max_ordered_window,
+                cfg.max_ordered_pending_bytes,
+            ))
+        } else {
+            LaneReceiver::UnorderedBulk(LazyFragmentPool::new(decode_budget, cfg.fragment_ttl_us))
+        };
         Self {
             lane,
-            ordered,
             config: cfg,
             max_reliable_message,
             next_msg_id: 1,
@@ -160,12 +445,7 @@ impl ReliableLaneState {
             ack_dirty: false,
             ack_immediate: false,
             ack_dirty_since: Timestamp::ZERO,
-            reassembly: LazyFragmentPool::new(decode_budget, cfg.fragment_ttl_us),
-            next_ordered_msg_id: 1,
-            ordered_pending: BTreeMap::new(),
-            ordered_pending_bytes: 0,
-            ordered_inflight_msgs: BTreeMap::new(),
-            ordered_inflight_bytes: 0,
+            receiver,
         }
     }
 
@@ -361,114 +641,42 @@ impl ReliableLaneState {
             return;
         }
 
-        // Ordered lane bounds check BEFORE ACKing so we never ACK a message we cannot store.
-        // Only out-of-order messages (`msg_id > next_ordered_msg_id`) consume reorder buffer
-        // budget; the head-of-line message (`msg_id == next_ordered_msg_id`) is always accepted so
-        // it can deliver immediately and drain `ordered_pending` without deadlocking.
-        let mut newly_reserved_inflight = false;
-        if self.ordered {
-            if msg_id < self.next_ordered_msg_id {
+        let lane = self.lane;
+        match &mut self.receiver {
+            LaneReceiver::UnorderedBulk(pool) => {
+                let completed_payload = if part_count == 1 {
+                    if data.len() != declared_len {
+                        return;
+                    }
+                    Some(data.to_vec())
+                } else {
+                    let header = reelback_core::FragmentHeader {
+                        transfer_id: msg_id,
+                        part_idx,
+                        part_count,
+                        declared_total_bytes: declared_len,
+                    };
+                    match pool.insert_fragment(session, header, data, now) {
+                        Ok(maybe_payload) => maybe_payload,
+                        Err(_) => return,
+                    }
+                };
                 self.accept_rx_seq(chunk_seq, delta, now);
-                return;
-            }
-            if msg_id - self.next_ordered_msg_id >= self.config.max_ordered_window {
-                self.mark_ack_dirty(now, true);
-                return;
-            }
-            if msg_id > self.next_ordered_msg_id
-                && !self.ordered_pending.contains_key(&msg_id)
-                && !self.ordered_inflight_msgs.contains_key(&msg_id)
-            {
-                let reserved = self
-                    .ordered_pending_bytes
-                    .saturating_add(self.ordered_inflight_bytes)
-                    .saturating_add(declared_len);
-                if reserved > self.config.max_ordered_pending_bytes {
-                    self.mark_ack_dirty(now, true);
-                    return;
-                }
-                if part_count > 1 {
-                    newly_reserved_inflight = true;
+                if let Some(payload) = completed_payload {
+                    out_messages.push(InboundMessage {
+                        session,
+                        lane,
+                        received_at: now,
+                        payload,
+                    });
                 }
             }
-        }
-
-        // Reassemble or accept single-part payload before committing `rx_sack` bit.
-        let completed_payload = if part_count == 1 {
-            if data.len() != declared_len {
-                return;
+            LaneReceiver::OrderedStream(stream) => {
+                match stream.on_chunk(session, lane, chunk, now, out_messages) {
+                    OrderedChunkOutcome::Ack => self.accept_rx_seq(chunk_seq, delta, now),
+                    OrderedChunkOutcome::RejectNoAck => self.mark_ack_dirty(now, true),
+                }
             }
-            Some(data.to_vec())
-        } else {
-            let header = reelback_core::FragmentHeader {
-                transfer_id: msg_id,
-                part_idx,
-                part_count,
-                declared_total_bytes: declared_len,
-            };
-            match self.reassembly.insert_fragment(session, header, data, now) {
-                Ok(maybe_payload) => maybe_payload,
-                Err(_) => return,
-            }
-        };
-
-        if newly_reserved_inflight && completed_payload.is_none() {
-            self.ordered_inflight_msgs.insert(msg_id, declared_len);
-            self.ordered_inflight_bytes = self.ordered_inflight_bytes.saturating_add(declared_len);
-        }
-
-        self.accept_rx_seq(chunk_seq, delta, now);
-
-        let Some(payload) = completed_payload else {
-            return;
-        };
-
-        if self.ordered
-            && let Some(prev_reserved) = self.ordered_inflight_msgs.remove(&msg_id)
-        {
-            self.ordered_inflight_bytes = self.ordered_inflight_bytes.saturating_sub(prev_reserved);
-        }
-
-        if !self.ordered {
-            out_messages.push(InboundMessage {
-                session,
-                lane: self.lane,
-                received_at: now,
-                payload,
-            });
-            return;
-        }
-
-        if msg_id == self.next_ordered_msg_id {
-            out_messages.push(InboundMessage {
-                session,
-                lane: self.lane,
-                received_at: now,
-                payload,
-            });
-            self.next_ordered_msg_id = self.next_ordered_msg_id.saturating_add(1);
-            while let Some((ts, next_payload)) =
-                self.ordered_pending.remove(&self.next_ordered_msg_id)
-            {
-                self.ordered_pending_bytes = self
-                    .ordered_pending_bytes
-                    .saturating_sub(next_payload.len());
-                out_messages.push(InboundMessage {
-                    session,
-                    lane: self.lane,
-                    received_at: ts,
-                    payload: next_payload,
-                });
-                self.next_ordered_msg_id = self.next_ordered_msg_id.saturating_add(1);
-            }
-            if let Some(hol_reserved) = self.ordered_inflight_msgs.remove(&self.next_ordered_msg_id)
-            {
-                self.ordered_inflight_bytes =
-                    self.ordered_inflight_bytes.saturating_sub(hol_reserved);
-            }
-        } else if !self.ordered_pending.contains_key(&msg_id) {
-            self.ordered_pending_bytes = self.ordered_pending_bytes.saturating_add(payload.len());
-            self.ordered_pending.insert(msg_id, (now, payload));
         }
     }
 
@@ -606,19 +814,19 @@ impl ReliableLaneState {
         Some(tx)
     }
 
-    /// Evicts expired incomplete transfers. Returns `true` when an already-ACKed ordered-lane
-    /// transfer timed out (unrecoverable head-of-line gap requiring fail-closed disconnect).
-    pub(crate) fn evict_expired(&mut self, now: Timestamp) -> bool {
-        let freed = self.reassembly.evict_expired(now);
-        self.ordered && freed > 0
+    /// Evicts expired partial transfers on unordered `ReliableBulk`. Ordered streams never silently
+    /// evict already-ACKed fragments (dead peers are reclaimed by session-level `idle_timeout_us`).
+    pub(crate) fn evict_expired(&mut self, now: Timestamp) {
+        if let LaneReceiver::UnorderedBulk(pool) = &mut self.receiver {
+            let _ = pool.evict_expired(now);
+        }
     }
 
     pub(crate) fn clear_session(&mut self, session: SessionId) {
-        self.reassembly.clear_session(session);
-        self.ordered_pending.clear();
-        self.ordered_pending_bytes = 0;
-        self.ordered_inflight_msgs.clear();
-        self.ordered_inflight_bytes = 0;
+        match &mut self.receiver {
+            LaneReceiver::UnorderedBulk(pool) => pool.clear_session(session),
+            LaneReceiver::OrderedStream(stream) => stream.clear(),
+        }
     }
 
     pub(crate) fn next_wakeup(&self, now: Timestamp) -> Option<Timestamp> {

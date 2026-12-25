@@ -16,10 +16,8 @@ pub const TAG_COOKIE_CHALLENGE: u8 = (UDP_PROTOCOL_VERSION << 4) | 0x02;
 pub const TAG_CLIENT_CONNECT: u8 = (UDP_PROTOCOL_VERSION << 4) | 0x03;
 /// Packet tag: AEAD-encrypted multiplexed 3-lane session data packet.
 pub const TAG_DATA: u8 = (UDP_PROTOCOL_VERSION << 4) | 0x04;
-/// Packet tag: AEAD-encrypted server accept assigning `PeerId` and limits.
+/// Packet tag: AEAD-encrypted server accept carrying fresh `server_session_salt` and limits.
 pub const TAG_SERVER_ACCEPT: u8 = (UDP_PROTOCOL_VERSION << 4) | 0x05;
-/// Packet tag: AEAD-encrypted server auth rejection.
-pub const TAG_SERVER_REJECT: u8 = (UDP_PROTOCOL_VERSION << 4) | 0x06;
 
 /// Minimum byte length required for `ClientHello` to enforce anti-amplification (`< 0.58x`).
 pub const MIN_CLIENT_HELLO_BYTES: usize = 128;
@@ -37,8 +35,8 @@ pub const DATA_HEADER_BYTES: usize = 17;
 pub const DATA_OVERHEAD_BYTES: usize = DATA_HEADER_BYTES + AEAD_TAG_BYTES;
 /// Cleartext AAD header size of `ClientConnect` (`1 + 8 + 24 + 24 + 16 + 2 = 75` bytes).
 pub const CLIENT_CONNECT_HEADER_BYTES: usize = 75;
-/// Cleartext AAD header size of `ServerAccept` / `ServerReject` (`1 + 8 = 9` bytes).
-pub const SERVER_CTRL_HEADER_BYTES: usize = 9;
+/// Cleartext AAD header size of `ServerAccept` (`1 + 8 + 24 = 33` bytes: tag + `hs_conn_id` + `server_session_salt`).
+pub const SERVER_ACCEPT_HEADER_BYTES: usize = 1 + 8 + NONCE_ENTROPY_BYTES;
 /// Maximum opaque `auth_payload` size carried inside `ClientConnect`.
 pub const MAX_AUTH_PAYLOAD_BYTES: usize = 1024;
 /// Maximum inner fast-datagram frame header overhead (`1 B kind + 2 B len`).
@@ -51,6 +49,12 @@ pub const INNER_RELIABLE_ACK_BYTES: usize = 18;
 pub const INNER_PING_PONG_BYTES: usize = 9;
 /// Exact byte length of an inner `Disconnect` frame (`1 + 2 = 3 B`).
 pub const INNER_DISCONNECT_BYTES: usize = 3;
+/// Exact byte length of an inner `HandshakeConfirm` frame (`1 B`).
+pub const INNER_HANDSHAKE_CONFIRM_BYTES: usize = 1;
+/// Exact byte length of an inner `AuthAccept` frame (`1 + 4 + 4 + 4 = 13 B`).
+pub const INNER_AUTH_ACCEPT_BYTES: usize = 13;
+/// Exact byte length of an inner `AuthReject` frame (`1 + 2 = 3 B`).
+pub const INNER_AUTH_REJECT_BYTES: usize = 3;
 
 /// Inner frame kind tags inside an encrypted `Data` packet payload.
 pub const INNER_FAST_DATAGRAM: u8 = 0x01;
@@ -64,6 +68,12 @@ pub const INNER_PING: u8 = 0x04;
 pub const INNER_PONG: u8 = 0x05;
 /// Inner frame kind: authenticated graceful disconnect.
 pub const INNER_DISCONNECT: u8 = 0x06;
+/// Inner frame kind: client 3-way handshake liveness confirmation under fresh `server_session_salt`.
+pub const INNER_HANDSHAKE_CONFIRM: u8 = 0x07;
+/// Inner frame kind: server post-confirmation authentication approval with assigned peer & limits.
+pub const INNER_AUTH_ACCEPT: u8 = 0x08;
+/// Inner frame kind: server post-confirmation authentication rejection with application reason code.
+pub const INNER_AUTH_REJECT: u8 = 0x09;
 
 /// Wire decoding or encoding error.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -192,6 +202,19 @@ pub enum InnerFrame<'a> {
     Pong(u64),
     /// Authenticated graceful disconnect with application reason code.
     Disconnect(u16),
+    /// Client 3-way confirmation proving live possession of `psk` + `server_session_salt`.
+    HandshakeConfirm,
+    /// Server authentication acceptance confirming peer assignment and negotiated payload limits.
+    AuthAccept {
+        /// Server-assigned `PeerId` raw value.
+        peer_id: u32,
+        /// Negotiated maximum unreliable payload bytes.
+        max_unreliable: u32,
+        /// Negotiated maximum reliable message bytes.
+        max_reliable: u32,
+    },
+    /// Server authentication rejection carrying application reason code.
+    AuthReject(u16),
 }
 
 /// Encodes a padded `ClientHello` packet (`128` bytes).
@@ -394,6 +417,23 @@ pub fn encode_inner_frame(frame: &InnerFrame<'_>, out: &mut Vec<u8>) -> Result<(
             out.push(INNER_DISCONNECT);
             out.extend_from_slice(&code.to_le_bytes());
         }
+        InnerFrame::HandshakeConfirm => {
+            out.push(INNER_HANDSHAKE_CONFIRM);
+        }
+        InnerFrame::AuthAccept {
+            peer_id,
+            max_unreliable,
+            max_reliable,
+        } => {
+            out.push(INNER_AUTH_ACCEPT);
+            out.extend_from_slice(&peer_id.to_le_bytes());
+            out.extend_from_slice(&max_unreliable.to_le_bytes());
+            out.extend_from_slice(&max_reliable.to_le_bytes());
+        }
+        InnerFrame::AuthReject(code) => {
+            out.push(INNER_AUTH_REJECT);
+            out.extend_from_slice(&code.to_le_bytes());
+        }
     }
     Ok(())
 }
@@ -475,6 +515,27 @@ pub fn decode_inner_frames<'a>(
                 let code = read_u16_le(plaintext, pos)?;
                 pos += 2;
                 out.push(InnerFrame::Disconnect(code));
+            }
+            INNER_HANDSHAKE_CONFIRM => {
+                out.push(InnerFrame::HandshakeConfirm);
+            }
+            INNER_AUTH_ACCEPT => {
+                let peer_id = read_u32_le(plaintext, pos)?;
+                pos += 4;
+                let max_unreliable = read_u32_le(plaintext, pos)?;
+                pos += 4;
+                let max_reliable = read_u32_le(plaintext, pos)?;
+                pos += 4;
+                out.push(InnerFrame::AuthAccept {
+                    peer_id,
+                    max_unreliable,
+                    max_reliable,
+                });
+            }
+            INNER_AUTH_REJECT => {
+                let code = read_u16_le(plaintext, pos)?;
+                pos += 2;
+                out.push(InnerFrame::AuthReject(code));
             }
             _ => return Err(WireError::InvalidTag),
         }

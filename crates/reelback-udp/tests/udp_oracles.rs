@@ -103,8 +103,20 @@ fn rfc8439_aead_vector_and_directional_key_separation() {
     assert_eq!(buf.as_slice(), expected_ct.as_slice());
     assert_eq!(tag.as_slice(), expected_tag.as_slice());
 
-    // SessionKeys directional separation & AAD/tag tamper rejection.
-    let keys = SessionKeys::derive(&UdpPsk::new([0x5Au8; 32]), &[0x11u8; 24], &[0x22u8; 24]);
+    // SessionKeys directional separation, server-salt uniqueness & AAD/tag tamper rejection.
+    let keys = SessionKeys::derive(
+        &UdpPsk::new([0x5Au8; 32]),
+        &[0x11u8; 24],
+        &[0x22u8; 24],
+        &[0x33u8; 24],
+    );
+    let keys_diff_salt = SessionKeys::derive(
+        &UdpPsk::new([0x5Au8; 32]),
+        &[0x11u8; 24],
+        &[0x22u8; 24],
+        &[0x34u8; 24],
+    );
+    assert_ne!(keys.conn_id(), keys_diff_salt.conn_id());
     let mut msg = b"reelback-udp-payload".to_vec();
     let tag = keys
         .encrypt_in_place_detached(Direction::ClientToServer, 42, b"header-aad", &mut msg)
@@ -216,15 +228,51 @@ fn anti_amplification_cookie_rotation_and_zero_pre_auth_state() {
     assert!(server.drain_outbound().is_empty());
 
     // Advance by ONE rotation period (epoch 1 -> 2): cookie from epoch 1 MUST still succeed via grace window!
+    // Server must keep session half-open (active == 0, pending == 1) until 3-way HandshakeConfirm arrives.
     server.receive_datagram(
         client_addr,
         &connect_pkts[0].payload,
         Timestamp::from_micros(10_000_000),
     );
     assert_eq!(server.cookie_epoch(), 2);
-    assert_eq!(server.active_session_count(), 1);
+    assert_eq!(server.active_session_count(), 0);
+    assert_eq!(server.pending_handshake_count(), 1);
     let accept_pkts = server.drain_outbound();
     assert_eq!(accept_pkts.len(), 1);
+
+    // Client completes 3-way HandshakeConfirm under the fresh `server_session_salt` data keys.
+    client.receive_datagram(
+        server_addr,
+        &accept_pkts[0].payload,
+        Timestamp::from_micros(10_005_000),
+    );
+    let confirm_pkts = client.drain_outbound();
+    assert_eq!(confirm_pkts.len(), 1);
+    server.receive_datagram(
+        client_addr,
+        &confirm_pkts[0].payload,
+        Timestamp::from_micros(10_010_000),
+    );
+    assert_eq!(server.pending_handshake_count(), 0);
+    assert_eq!(server.active_session_count(), 1);
+    let auth_accept_pkts = server.drain_outbound();
+    assert_eq!(auth_accept_pkts.len(), 1);
+    client.receive_datagram(
+        server_addr,
+        &auth_accept_pkts[0].payload,
+        Timestamp::from_micros(10_015_000),
+    );
+    let mut client_connect_evs = Vec::new();
+    client.poll(
+        Timestamp::from_micros(10_015_000),
+        &mut client_connect_evs,
+        PollBudget::default(),
+    );
+    assert!(
+        client_connect_evs
+            .iter()
+            .any(|e| matches!(e, TransportEvent::Connected { .. }))
+    );
 
     // Verify CookieSecret rejects cookies older than previous epoch (2 rotations).
     let mut secret = CookieSecret::new([0xBBu8; 32], 0);
@@ -648,20 +696,42 @@ fn real_os_udp_socket_loopback_and_transport_mux_interop() {
 
 #[test]
 fn audit_p0_post_disconnect_replay_blocked_and_ordered_hol_never_deadlocks() {
-    // 1. A1: Replaying captured `ClientConnect` after session disconnect within the 60s cookie
-    //    window MUST NOT resurrect the session or reset `tx_seq = 1` (prevents nonce reuse).
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    struct CountingAuth {
+        inner: SequentialAuthHook,
+        calls: Arc<AtomicUsize>,
+    }
+    impl AuthHook for CountingAuth {
+        fn authenticate(&mut self, auth_payload: &[u8]) -> Result<PeerId, u16> {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            self.inner.authenticate(auth_payload)
+        }
+    }
+
+    // 1. Fresh `server_session_salt` + 3-way confirmation guarantees zero AEAD nonce reuse,
+    //    zero post-disconnect resurrection, and zero AuthHook calls on replayed `ClientConnect`.
     let psk = UdpPsk::new([0x61u8; 32]);
     let mut cfg = UdpConfig::default();
     cfg.reliable.max_ordered_pending_bytes = 256;
     cfg.reliable.initial_rto_us = 25_000;
     cfg.reliable.min_rto_us = 15_000;
+    cfg.reliable.fragment_ttl_us = 150_000; // short bulk TTL; ordered stream must NOT silently evict!
+    cfg.handshake_timeout_us = 2_000_000;
     let server_addr = UdpPeerAddr::Virtual(100);
     let client_addr = UdpPeerAddr::Virtual(200);
 
+    let auth_calls = Arc::new(AtomicUsize::new(0));
     let mut server = UdpServerCore::new(
         psk.clone(),
         [0x88u8; 32],
-        SequentialAuthHook::default(),
+        CountingAuth {
+            inner: SequentialAuthHook::default(),
+            calls: Arc::clone(&auth_calls),
+        },
         cfg.clone(),
         Timestamp::ZERO,
     );
@@ -674,7 +744,7 @@ fn audit_p0_post_disconnect_replay_blocked_and_ordered_hol_never_deadlocks() {
         Timestamp::ZERO,
     );
 
-    // Step handshake manually to capture the exact `ClientConnect` packet.
+    // Step 3-way handshake manually to capture the exact `ClientConnect` and first `ServerAccept`.
     let hello = client.drain_outbound().pop().unwrap();
     server.receive_datagram(client_addr, &hello.payload, Timestamp::from_millis(5));
     let challenge = server.drain_outbound().pop().unwrap();
@@ -686,24 +756,46 @@ fn audit_p0_post_disconnect_replay_blocked_and_ordered_hol_never_deadlocks() {
         &connect_pkt.payload,
         Timestamp::from_millis(15),
     );
+    assert_eq!(server.active_session_count(), 0);
+    assert_eq!(server.pending_handshake_count(), 1);
+    assert_eq!(auth_calls.load(Ordering::Relaxed), 0);
+
+    let accept1 = server.drain_outbound().pop().unwrap();
+    let salt1 = accept1.payload[9..33].to_vec();
+    client.receive_datagram(server_addr, &accept1.payload, Timestamp::from_millis(20));
+    let confirm_pkt = client.drain_outbound().pop().unwrap();
+    server.receive_datagram(
+        client_addr,
+        &confirm_pkt.payload,
+        Timestamp::from_millis(25),
+    );
+
     let mut sev = Vec::new();
     let mut cev = Vec::new();
-    server.poll(Timestamp::from_millis(15), &mut sev, PollBudget::default());
+    server.poll(Timestamp::from_millis(25), &mut sev, PollBudget::default());
     let server_sid = sev
         .iter()
         .find_map(|e| match e {
             TransportEvent::Connected { session, .. } => Some(*session),
             _ => None,
         })
-        .expect("server accepted initial ClientConnect");
-    let accept = server.drain_outbound().pop().unwrap();
-    client.receive_datagram(server_addr, &accept.payload, Timestamp::from_millis(20));
-    client.poll(Timestamp::from_millis(20), &mut cev, PollBudget::default());
+        .expect("server promoted session after 3-way HandshakeConfirm");
+    assert_eq!(auth_calls.load(Ordering::Relaxed), 1);
+    let auth_accept = server.drain_outbound().pop().unwrap();
+    client.receive_datagram(
+        server_addr,
+        &auth_accept.payload,
+        Timestamp::from_millis(28),
+    );
+    client.poll(Timestamp::from_millis(28), &mut cev, PollBudget::default());
+    assert!(
+        cev.iter()
+            .any(|e| matches!(e, TransportEvent::Connected { .. }))
+    );
     assert_eq!(server.active_session_count(), 1);
 
-    // 2. A2: Fill `ReliableOrdered` reorder buffer to its exact 256 B cap with out-of-order
-    //    messages (msg 2 & msg 3 arriving while msg 1 is dropped). When msg 1 retransmits and
-    //    arrives, it MUST NOT deadlock against `max_ordered_pending_bytes` and MUST drain 1, 2, 3!
+    // 2. Unified OrderedStreamReceiver: fill reorder cap (256 B) with out-of-order messages 2 & 3
+    //    while msg 1 is dropped. Retransmitted head-of-line msg 1 MUST NOT deadlock and MUST drain 1, 2, 3.
     let client_sid = client.session_id();
     client
         .try_send(
@@ -724,7 +816,6 @@ fn audit_p0_post_disconnect_replay_blocked_and_ordered_hol_never_deadlocks() {
         )
         .unwrap();
 
-    // Flush packets separately so msg 1 is dropped once while msg 2 & 3 fill the 256 B reorder cap.
     let mut delivered = Vec::new();
     let mut dropped_first = false;
     for step in 0u64..25 {
@@ -760,7 +851,10 @@ fn audit_p0_post_disconnect_replay_blocked_and_ordered_hol_never_deadlocks() {
         "head-of-line msg 1 must drain full ordered_pending buffer without deadlocking"
     );
 
-    // Now disconnect session and replay the captured `ClientConnect` within the same cookie epoch!
+    // 3. Disconnect and replay captured `ClientConnect` within the same cookie epoch:
+    //    - Must generate a strictly fresh `server_session_salt` (zero AEAD nonce reuse)
+    //    - Must NEVER resurrect an active session or invoke `AuthHook`
+    //    - Must expire cleanly after `handshake_timeout_us` with zero tombstone cache
     server.disconnect(server_sid, DisconnectReason::LocalClose(0));
     let _ = server.drain_outbound();
     assert_eq!(server.active_session_count(), 0);
@@ -772,27 +866,52 @@ fn audit_p0_post_disconnect_replay_blocked_and_ordered_hol_never_deadlocks() {
     assert_eq!(
         server.active_session_count(),
         0,
-        "replayed ClientConnect after disconnect MUST NOT resurrect session"
+        "replayed ClientConnect after disconnect MUST NOT resurrect active session"
     );
-    assert!(server.drain_outbound().is_empty());
+    assert_eq!(
+        auth_calls.load(Ordering::Relaxed),
+        1,
+        "replayed ClientConnect MUST NOT invoke AuthHook before 3-way confirmation"
+    );
+    let replay_accept = server.drain_outbound().pop().unwrap();
+    let salt2 = replay_accept.payload[9..33].to_vec();
+    assert_ne!(
+        salt1, salt2,
+        "post-disconnect ServerAccept must use a strictly unique server_session_salt"
+    );
+    // Repeated replay hits the single existing PendingAccept (no duplicate allocation, identical bytes).
+    server.receive_datagram(
+        client_addr,
+        &connect_pkt.payload,
+        Timestamp::from_millis(650),
+    );
+    assert_eq!(server.pending_handshake_count(), 1);
+    let replay_accept_retry = server.drain_outbound().pop().unwrap();
+    assert_eq!(replay_accept_retry.payload, replay_accept.payload);
+    // Expires automatically after `handshake_timeout_us`.
+    server.poll(
+        Timestamp::from_millis(2700),
+        &mut sev,
+        PollBudget::default(),
+    );
+    assert_eq!(server.pending_handshake_count(), 0);
 
-    // 3. A10: Spoofed CookieChallenge followed by real server responses recovers automatically!
+    // 4. Spoofed CookieChallenge followed by real server responses recovers automatically!
     let mut client2 = UdpClientCore::new(
         server_addr,
         psk,
         [0x55u8; 24],
         b"recover".to_vec(),
         cfg,
-        Timestamp::from_millis(1000),
+        Timestamp::from_millis(3000),
     );
     let _ = client2.drain_outbound();
-    // Feed bogus CookieChallenge matching client_nonce -> forces ConnectSent with invalid cookie.
     let bogus =
         reelback_udp::wire::encode_cookie_challenge(1, &[0x55u8; 24], &[0xAAu8; 24], &[0xFFu8; 16]);
-    client2.receive_datagram(server_addr, &bogus, Timestamp::from_millis(1010));
+    client2.receive_datagram(server_addr, &bogus, Timestamp::from_millis(3010));
     let mut recovered = false;
     for step in 1u64..15 {
-        let now = Timestamp::from_millis(1010 + step * 210);
+        let now = Timestamp::from_millis(3010 + step * 210);
         sev.clear();
         cev.clear();
         pump_virtual(
@@ -816,4 +935,103 @@ fn audit_p0_post_disconnect_replay_blocked_and_ordered_hol_never_deadlocks() {
         recovered,
         "UdpClientCore must recover from spoofed CookieChallenge by falling back to ClientHello"
     );
+}
+
+#[test]
+fn ordered_multipart_never_silently_evicts_past_bulk_ttl_and_enforces_unified_budget() {
+    let psk = UdpPsk::new([0x92u8; 32]);
+    let mut cfg = UdpConfig::default();
+    cfg.reliable.max_chunk_payload = 256;
+    cfg.reliable.max_ordered_pending_bytes = 700;
+    cfg.reliable.fragment_ttl_us = 100_000; // 100ms bulk TTL
+    cfg.reliable.initial_rto_us = 500_000; // slow RTO so msg 1 stays missing past 100ms bulk TTL
+    cfg.reliable.min_rto_us = 400_000;
+    cfg.idle_timeout_us = 5_000_000;
+
+    let server_addr = UdpPeerAddr::Virtual(300);
+    let client_addr = UdpPeerAddr::Virtual(301);
+    let mut server = UdpServerCore::new(
+        psk.clone(),
+        [0x44u8; 32],
+        SequentialAuthHook::default(),
+        cfg.clone(),
+        Timestamp::ZERO,
+    );
+    let mut client = UdpClientCore::new(
+        server_addr,
+        psk,
+        [0x33u8; 24],
+        b"multi".to_vec(),
+        cfg,
+        Timestamp::ZERO,
+    );
+    let mut sev = Vec::new();
+    let mut cev = Vec::new();
+    for i in 0..4 {
+        pump_virtual(
+            &mut server,
+            &mut client,
+            (server_addr, client_addr),
+            Timestamp::from_millis(i * 10),
+            |_, _, _| false,
+            &mut sev,
+            &mut cev,
+        );
+    }
+    assert_eq!(server.active_session_count(), 1);
+    let client_sid = client.session_id();
+
+    // Send 3 multi-part ordered messages (600 B each = 3 chunks each).
+    // Msg 1 is head-of-line; Msg 2 (600 B) fits inside 700 B OOO cap; Msg 3 (600 B) exceeds 700 B
+    // until Msg 1 completes and drains Msg 2!
+    let m1 = vec![0xA1u8; 600];
+    let m2 = vec![0xB2u8; 600];
+    let m3 = vec![0xC3u8; 600];
+    client
+        .try_send(client_sid, OutboundMessage::reliable_ordered(m1.clone()))
+        .unwrap();
+    client
+        .try_send(client_sid, OutboundMessage::reliable_ordered(m2.clone()))
+        .unwrap();
+    client
+        .try_send(client_sid, OutboundMessage::reliable_ordered(m3.clone()))
+        .unwrap();
+
+    // Drop the very first data packet (carrying msg 1 chunks) so msg 2 partial/complete sits
+    // in OrderedStreamReceiver for > 250ms (2.5x longer than `fragment_ttl_us = 100ms`), then
+    // let RTO retransmit msg 1 & msg 3 and verify all 3 deliver intact in exact FIFO order!
+    let mut received: Vec<Vec<u8>> = Vec::new();
+    let mut dropped_first = false;
+    for step in 0u64..40 {
+        let now = Timestamp::from_millis(50 + step * 50);
+        sev.clear();
+        cev.clear();
+        client.poll(now, &mut cev, PollBudget::default());
+        for d in client.drain_outbound() {
+            if !dropped_first {
+                dropped_first = true;
+                continue;
+            }
+            server.receive_datagram(client_addr, &d.payload, now);
+        }
+        server.poll(now, &mut sev, PollBudget::default());
+        for ev in &sev {
+            match ev {
+                TransportEvent::Message(m) if m.lane == Lane::ReliableOrdered => {
+                    received.push(m.payload.clone());
+                }
+                TransportEvent::Disconnected { reason, .. } => {
+                    panic!("ordered stream must never fault/disconnect past bulk TTL: {reason:?}");
+                }
+                _ => {}
+            }
+        }
+        for d in server.drain_outbound() {
+            client.receive_datagram(server_addr, &d.payload, now);
+        }
+        if received.len() == 3 {
+            break;
+        }
+    }
+    assert_eq!(received, vec![m1, m2, m3]);
 }

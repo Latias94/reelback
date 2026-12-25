@@ -9,10 +9,13 @@
 //!   [`MIN_CLIENT_HELLO_BYTES`] (128 B) are silently dropped; valid `ClientHello` packets receive
 //!   a 73-byte BLAKE3-keyed, source-address-bound `CookieChallenge` (`< 0.58x` amplification)
 //!   with zero server session allocation until authenticated `ClientConnect` completes.
-//! - **Authenticated encryption & anti-replay**: Every `ClientConnect`, `ServerAccept`,
-//!   `ServerReject`, and `Data` packet is authenticated and encrypted with RFC 8439
-//!   ChaCha20-Poly1305 using domain-separated BLAKE3-derived directional keys and a 64-bit
-//!   sliding anti-replay window updated strictly after AEAD verification.
+//! - **Authenticated encryption & 3-way fresh-salt key schedule**: Every `ClientConnect`,
+//!   `ServerAccept`, and `Data` packet is authenticated and encrypted with RFC 8439
+//!   ChaCha20-Poly1305. Each `ServerAccept` mixes a strictly unique server-generated 192-bit
+//!   `server_session_salt` into both its own AEAD key and the data-plane [`SessionKeys`], and
+//!   sessions promote (and invoke [`reelback_core::AuthHook`]) only after the client's 3-way
+//!   `HandshakeConfirm` proves live possession of the fresh session keys — preventing AEAD nonce
+//!   reuse and post-disconnect replay resurrection without stateful tombstone caches.
 //! - **Three-lane isolation**:
 //!   - `Lane::UnreliableFast`: unretried datagrams (`software_retransmits == 0`) with deadline drop.
 //!   - `Lane::ReliableBulk`: unordered chunked transfer with lazy bounded reassembly and selective ARQ.
@@ -45,7 +48,9 @@ pub mod reliable;
 pub mod socket;
 pub mod wire;
 
-pub use crypto::{CookieSecret, CryptoError, Direction, ReplayWindow, SessionKeys, UdpPsk};
+pub use crypto::{
+    CookieSecret, CryptoError, Direction, HandshakeKeys, ReplayWindow, SessionKeys, UdpPsk,
+};
 pub use endpoint::{UdpClientCore, UdpConfig, UdpDatagram, UdpServerCore};
 pub use reliable::ReliableLaneConfig;
 #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
