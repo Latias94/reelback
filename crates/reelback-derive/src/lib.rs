@@ -21,8 +21,16 @@
 //! - `#[reelback(sim_f32)]` (`f32`)
 //! - `#[reelback(entity_ref)]` (`u64`)
 //! - `#[reelback(interned_id(bits = 16))]` (`u32`)
+//! - `#[reelback(enum_u32)]` (see [`ReplicateEnum`]) or `#[reelback(enum_u32(max = LIMIT))]`
+//!   for a `Copy + Into<u32> + TryFrom<u32>` type with a custom wire mapping.
 //! - Optional modifiers: `name = "wire_field"`, `view = "public" | "interpolated" | "predicted" | "owner" | "all"`,
-//!   `residual_bits = 8` (`2..=24`, only on `bounded_u32`, `bounded_i32`, `unit_i16`, or `dyadic_i64`).
+//!   `residual_bits = 8` (`2..=24`, only on `enum_u32`, `bounded_u32`, `bounded_i32`, `unit_i16`, or `dyadic_i64`).
+//!
+//! Any codec can be used on `[T; N]` (literal length 1..=64) or `Option<T>`. Arrays expand
+//! to fields named `name_0` through `name_{N-1}`. Options expand to `name_present` and
+//! `name_value`. The payload is validated even for `None`.
+//! Custom enum mappings used in options must accept wire code zero.
+//! The schema allows at most 64 fields after expansion.
 //!
 //! # Example
 //!
@@ -75,6 +83,42 @@ use proc_macro2::TokenStream as TokenStream2;
 use quote::quote;
 use syn::{Data, DeriveInput, Expr, Fields, Ident, LitInt, LitStr, Path, parse_macro_input};
 
+mod replicate_enum;
+mod shape;
+use shape::Shape;
+
+/// Derives dense wire ordinals for a unit enum. Declaration order is part of the protocol,
+/// regardless of explicit Rust discriminants. Derive `Copy` as well to use it in a component.
+///
+/// ```rust
+/// use reelback_derive::{Replicate, ReplicateEnum};
+/// use reelback_wire::ReplicateShadow;
+///
+/// #[derive(Clone, Copy, ReplicateEnum)]
+/// enum Action { Idle, Run, Jump }
+///
+/// #[derive(Replicate)]
+/// struct Commands {
+///     #[reelback(enum_u32)]
+///     recent: [Action; 2],
+///     #[reelback(enum_u32)]
+///     pending: Option<Action>,
+/// }
+///
+/// let commands = Commands { recent: [Action::Run, Action::Jump], pending: None };
+/// let mut words = [0; 4];
+/// commands.encode_shadow(&mut words).unwrap();
+/// assert_eq!(words, [1, 2, 0, 0]);
+/// ```
+#[proc_macro_derive(ReplicateEnum, attributes(reelback))]
+pub fn derive_replicate_enum(input: TokenStream) -> TokenStream {
+    let ast = parse_macro_input!(input as DeriveInput);
+    match replicate_enum::expand(&ast) {
+        Ok(ts) => ts.into(),
+        Err(err) => err.to_compile_error().into(),
+    }
+}
+
 /// Maximum number of fields supported by `reelback_wire::ComponentSchema` (64-bit dirty mask).
 const MAX_SCHEMA_FIELDS: usize = 64;
 
@@ -90,6 +134,9 @@ pub fn derive_replicate(input: TokenStream) -> TokenStream {
 
 enum ParsedFieldKind {
     Bool,
+    EnumU32 {
+        max: Option<Box<Expr>>,
+    },
     BoundedU32 {
         min: Box<Expr>,
         max: Box<Expr>,
@@ -118,7 +165,8 @@ impl ParsedFieldKind {
     const fn supports_residual(&self) -> bool {
         matches!(
             self,
-            Self::BoundedU32 { .. }
+            Self::EnumU32 { .. }
+                | Self::BoundedU32 { .. }
                 | Self::BoundedI32 { .. }
                 | Self::UnitI16
                 | Self::DyadicI64 { .. }
@@ -126,7 +174,9 @@ impl ParsedFieldKind {
     }
 }
 
-struct ParsedField {
+struct ParsedField<'a> {
+    shape: Shape,
+    value_type: &'a syn::Type,
     ident: Ident,
     wire_name: String,
     kind: ParsedFieldKind,
@@ -215,18 +265,20 @@ fn expand_replicate(ast: &DeriveInput) -> syn::Result<TokenStream2> {
         ));
     };
 
-    if named.named.len() > MAX_SCHEMA_FIELDS {
-        return Err(syn::Error::new_spanned(
-            struct_ident,
-            "#[derive(Replicate)] supports at most 64 fields per ComponentSchema",
-        ));
-    }
-
+    let mut field_count = 0;
     let mut parsed_fields = Vec::with_capacity(named.named.len());
     for field in &named.named {
         let Some(ident) = field.ident.clone() else {
             return Err(syn::Error::new_spanned(field, "expected named field"));
         };
+        let (shape, value_type) = Shape::parse(&field.ty)?;
+        field_count += shape.field_count();
+        if field_count > MAX_SCHEMA_FIELDS {
+            return Err(syn::Error::new_spanned(
+                field,
+                "#[derive(Replicate)] supports at most 64 fields per ComponentSchema after array and Option expansion",
+            ));
+        }
         let mut wire_name = ident.to_string();
         let mut view = String::from("public");
         let mut residual_bits: u8 = 0;
@@ -252,6 +304,21 @@ fn expand_replicate(ast: &DeriveInput) -> syn::Result<TokenStream2> {
                     set_kind_once(&mut kind, ParsedFieldKind::SimF32, &meta)
                 } else if meta.path.is_ident("entity_ref") {
                     set_kind_once(&mut kind, ParsedFieldKind::EntityRef, &meta)
+                } else if meta.path.is_ident("enum_u32") {
+                    let mut max = None;
+                    if meta.input.peek(syn::token::Paren) {
+                        meta.parse_nested_meta(|nested| {
+                            if !nested.path.is_ident("max") {
+                                return Err(nested.error("expected `max` inside enum_u32(...)"));
+                            }
+                            if max.is_some() {
+                                return Err(nested.error("duplicate `max` inside enum_u32(...)"));
+                            }
+                            max = Some(nested.value()?.parse()?);
+                            Ok(())
+                        })?;
+                    }
+                    set_kind_once(&mut kind, ParsedFieldKind::EnumU32 { max }, &meta)
                 } else if meta.path.is_ident("bounded_u32") {
                     let mut min: Option<Expr> = None;
                     let mut max: Option<Expr> = None;
@@ -431,7 +498,7 @@ fn expand_replicate(ast: &DeriveInput) -> syn::Result<TokenStream2> {
             if !kind.supports_residual() {
                 return Err(syn::Error::new_spanned(
                     &ident,
-                    "`residual_bits` is only valid on bounded_u32, bounded_i32, unit_i16, or dyadic_i64 fields",
+                    "`residual_bits` is only valid on enum_u32, bounded_u32, bounded_i32, unit_i16, or dyadic_i64 fields",
                 ));
             }
             if !(2..=24).contains(&residual_bits) {
@@ -442,6 +509,8 @@ fn expand_replicate(ast: &DeriveInput) -> syn::Result<TokenStream2> {
             }
         }
         parsed_fields.push(ParsedField {
+            shape,
+            value_type,
             ident,
             wire_name,
             kind,
@@ -450,7 +519,7 @@ fn expand_replicate(ast: &DeriveInput) -> syn::Result<TokenStream2> {
         });
     }
 
-    let mut desc_tokens = Vec::with_capacity(parsed_fields.len());
+    let mut desc_tokens = Vec::with_capacity(field_count);
     let mut const_asserts = Vec::new();
     let mut encode_stmts = Vec::with_capacity(parsed_fields.len());
     let mut decode_stmts = Vec::with_capacity(parsed_fields.len());
@@ -463,7 +532,6 @@ fn expand_replicate(ast: &DeriveInput) -> syn::Result<TokenStream2> {
     for (field_idx, pf) in parsed_fields.iter().enumerate() {
         let ident = &pf.ident;
         let tmp_ident = Ident::new(&format!("__reelback_f{field_idx}"), ident.span());
-        let wire_name = &pf.wire_name;
         let view_expr = match pf.view.as_str() {
             "public" => quote!(#wire_crate::ViewMask::PUBLIC),
             "interpolated" => quote!(#wire_crate::ViewMask::INTERPOLATED),
@@ -479,480 +547,15 @@ fn expand_replicate(ast: &DeriveInput) -> syn::Result<TokenStream2> {
                 ));
             }
         };
-        let residual_bits = pf.residual_bits;
-        let off = word_cursor;
-
-        let decode_value_expr: TokenStream2 = match &pf.kind {
-            ParsedFieldKind::Bool => {
-                word_cursor += 1;
-                desc_tokens.push(quote! {
-                    #wire_crate::FieldDesc::new(#wire_name, #wire_crate::FieldKind::Bool)
-                        .with_view(#view_expr)
-                        .with_residual_bits(#residual_bits)
-                });
-                encode_stmts.push(quote! {
-                    *__reelback_words
-                        .get_mut(#off)
-                        .ok_or(#wire_crate::EncodeError::WordCountMismatch)? =
-                        <::core::primitive::u32 as ::core::convert::From<::core::primitive::bool>>::from(
-                            self.#ident,
-                        );
-                });
-                quote! {
-                    match *__reelback_words
-                        .get(#off)
-                        .ok_or(#wire_crate::DecodeError::WordCountMismatch)?
-                    {
-                        0 => false,
-                        1 => true,
-                        _ => {
-                            return ::core::result::Result::Err(
-                                #wire_crate::DecodeError::ValueOutOfRange,
-                            );
-                        }
-                    }
-                }
-            }
-            ParsedFieldKind::BoundedU32 { min, max } => {
-                word_cursor += 1;
-                const_asserts.push(quote! {
-                    const _: () = {
-                        let __min: ::core::primitive::u32 = #min;
-                        let __max: ::core::primitive::u32 = #max;
-                        ::core::assert!(
-                            __min <= __max,
-                            "#[reelback(bounded_u32(...))] requires min <= max",
-                        );
-                    };
-                });
-                desc_tokens.push(quote! {
-                    #wire_crate::FieldDesc::new(
-                        #wire_name,
-                        #wire_crate::FieldKind::BoundedU32 { min: #min, max: #max },
-                    )
-                    .with_view(#view_expr)
-                    .with_residual_bits(#residual_bits)
-                });
-                encode_stmts.push(quote! {
-                    {
-                        let __min: ::core::primitive::u32 = #min;
-                        let __max: ::core::primitive::u32 = #max;
-                        if __min > __max {
-                            return ::core::result::Result::Err(
-                                #wire_crate::EncodeError::InvalidSchema,
-                            );
-                        }
-                        let __v: ::core::primitive::u32 = self.#ident;
-                        if __v < __min || __v > __max {
-                            return ::core::result::Result::Err(
-                                #wire_crate::EncodeError::ValueOutOfRange,
-                            );
-                        }
-                        *__reelback_words
-                            .get_mut(#off)
-                            .ok_or(#wire_crate::EncodeError::WordCountMismatch)? = __v - __min;
-                    }
-                });
-                quote! {
-                    {
-                        let __min: ::core::primitive::u32 = #min;
-                        let __max: ::core::primitive::u32 = #max;
-                        if __min > __max {
-                            return ::core::result::Result::Err(
-                                #wire_crate::DecodeError::SchemaMismatch,
-                            );
-                        }
-                        let __raw = *__reelback_words
-                            .get(#off)
-                            .ok_or(#wire_crate::DecodeError::WordCountMismatch)?;
-                        let __span = __max - __min;
-                        if __raw > __span {
-                            return ::core::result::Result::Err(
-                                #wire_crate::DecodeError::ValueOutOfRange,
-                            );
-                        }
-                        __min.wrapping_add(__raw)
-                    }
-                }
-            }
-            ParsedFieldKind::BoundedI32 { min, max } => {
-                word_cursor += 1;
-                const_asserts.push(quote! {
-                    const _: () = {
-                        let __min: ::core::primitive::i32 = #min;
-                        let __max: ::core::primitive::i32 = #max;
-                        ::core::assert!(
-                            __min <= __max,
-                            "#[reelback(bounded_i32(...))] requires min <= max",
-                        );
-                    };
-                });
-                desc_tokens.push(quote! {
-                    #wire_crate::FieldDesc::new(
-                        #wire_name,
-                        #wire_crate::FieldKind::BoundedI32 { min: #min, max: #max },
-                    )
-                    .with_view(#view_expr)
-                    .with_residual_bits(#residual_bits)
-                });
-                encode_stmts.push(quote! {
-                    {
-                        let __min: ::core::primitive::i32 = #min;
-                        let __max: ::core::primitive::i32 = #max;
-                        if __min > __max {
-                            return ::core::result::Result::Err(
-                                #wire_crate::EncodeError::InvalidSchema,
-                            );
-                        }
-                        let __v: ::core::primitive::i32 = self.#ident;
-                        if __v < __min || __v > __max {
-                            return ::core::result::Result::Err(
-                                #wire_crate::EncodeError::ValueOutOfRange,
-                            );
-                        }
-                        *__reelback_words
-                            .get_mut(#off)
-                            .ok_or(#wire_crate::EncodeError::WordCountMismatch)? =
-                            __v.abs_diff(__min);
-                    }
-                });
-                quote! {
-                    {
-                        let __min: ::core::primitive::i32 = #min;
-                        let __max: ::core::primitive::i32 = #max;
-                        if __min > __max {
-                            return ::core::result::Result::Err(
-                                #wire_crate::DecodeError::SchemaMismatch,
-                            );
-                        }
-                        let __raw = *__reelback_words
-                            .get(#off)
-                            .ok_or(#wire_crate::DecodeError::WordCountMismatch)?;
-                        let __span = __max.abs_diff(__min);
-                        if __raw > __span {
-                            return ::core::result::Result::Err(
-                                #wire_crate::DecodeError::ValueOutOfRange,
-                            );
-                        }
-                        __min.wrapping_add_unsigned(__raw)
-                    }
-                }
-            }
-            ParsedFieldKind::UnitI16 => {
-                word_cursor += 1;
-                desc_tokens.push(quote! {
-                    #wire_crate::FieldDesc::new(#wire_name, #wire_crate::FieldKind::UnitI16)
-                        .with_view(#view_expr)
-                        .with_residual_bits(#residual_bits)
-                });
-                encode_stmts.push(quote! {
-                    {
-                        let __v: ::core::primitive::i16 = self.#ident;
-                        #wire_crate::validate_unit_i16(__v)
-                            .map_err(|_| #wire_crate::EncodeError::InvalidQuantizedState)?;
-                        *__reelback_words
-                            .get_mut(#off)
-                            .ok_or(#wire_crate::EncodeError::WordCountMismatch)? =
-                            <::core::primitive::u32 as ::core::convert::From<::core::primitive::u16>>::from(
-                                __v as ::core::primitive::u16,
-                            );
-                    }
-                });
-                quote! {
-                    {
-                        let __w = *__reelback_words
-                            .get(#off)
-                            .ok_or(#wire_crate::DecodeError::WordCountMismatch)?;
-                        if (__w >> 16) != 0 {
-                            return ::core::result::Result::Err(
-                                #wire_crate::DecodeError::ValueOutOfRange,
-                            );
-                        }
-                        let __v = (__w as ::core::primitive::u16) as ::core::primitive::i16;
-                        #wire_crate::validate_unit_i16(__v)?;
-                        __v
-                    }
-                }
-            }
-            ParsedFieldKind::Quat32 => {
-                word_cursor += 1;
-                desc_tokens.push(quote! {
-                    #wire_crate::FieldDesc::new(#wire_name, #wire_crate::FieldKind::Quat32)
-                        .with_view(#view_expr)
-                        .with_residual_bits(#residual_bits)
-                });
-                encode_stmts.push(quote! {
-                    {
-                        let __q: ::core::primitive::u32 = self.#ident;
-                        #wire_crate::validate_quat_smallest_three_u32(__q)
-                            .map_err(|_| #wire_crate::EncodeError::InvalidQuantizedState)?;
-                        *__reelback_words
-                            .get_mut(#off)
-                            .ok_or(#wire_crate::EncodeError::WordCountMismatch)? = __q;
-                    }
-                });
-                quote! {
-                    {
-                        let __q = *__reelback_words
-                            .get(#off)
-                            .ok_or(#wire_crate::DecodeError::WordCountMismatch)?;
-                        #wire_crate::validate_quat_smallest_three_u32(__q)?;
-                        __q
-                    }
-                }
-            }
-            ParsedFieldKind::Quat62 => {
-                let off1 = off + 1;
-                word_cursor += 2;
-                desc_tokens.push(quote! {
-                    #wire_crate::FieldDesc::new(#wire_name, #wire_crate::FieldKind::Quat62)
-                        .with_view(#view_expr)
-                        .with_residual_bits(#residual_bits)
-                });
-                encode_stmts.push(quote! {
-                    {
-                        let __q: ::core::primitive::u64 = self.#ident;
-                        if (__q >> 62) != 0 {
-                            return ::core::result::Result::Err(
-                                #wire_crate::EncodeError::InvalidQuantizedState,
-                            );
-                        }
-                        #wire_crate::validate_quat_smallest_three_u64(__q)
-                            .map_err(|_| #wire_crate::EncodeError::InvalidQuantizedState)?;
-                        *__reelback_words
-                            .get_mut(#off)
-                            .ok_or(#wire_crate::EncodeError::WordCountMismatch)? =
-                            (__q & 0xffff_ffff) as ::core::primitive::u32;
-                        *__reelback_words
-                            .get_mut(#off1)
-                            .ok_or(#wire_crate::EncodeError::WordCountMismatch)? =
-                            ((__q >> 32) & 0x3fff_ffff) as ::core::primitive::u32;
-                    }
-                });
-                quote! {
-                    {
-                        let __lo = *__reelback_words
-                            .get(#off)
-                            .ok_or(#wire_crate::DecodeError::WordCountMismatch)?;
-                        let __hi = *__reelback_words
-                            .get(#off1)
-                            .ok_or(#wire_crate::DecodeError::WordCountMismatch)?;
-                        if (__hi >> 30) != 0 {
-                            return ::core::result::Result::Err(
-                                #wire_crate::DecodeError::ValueOutOfRange,
-                            );
-                        }
-                        let __q = <::core::primitive::u64 as ::core::convert::From<::core::primitive::u32>>::from(__lo)
-                            | (<::core::primitive::u64 as ::core::convert::From<::core::primitive::u32>>::from(__hi) << 32);
-                        #wire_crate::validate_quat_smallest_three_u64(__q)?;
-                        __q
-                    }
-                }
-            }
-            ParsedFieldKind::DyadicI64 {
-                frac_bits,
-                cell_bits,
-                cell_min,
-                cell_max,
-            } => {
-                let off1 = off + 1;
-                word_cursor += 2;
-                const_asserts.push(quote! {
-                    const _: () = {
-                        let __cfg = #wire_crate::DyadicAxisConfig {
-                            frac_bits: #frac_bits,
-                            cell_bits: #cell_bits,
-                            cell_min: #cell_min,
-                            cell_max: #cell_max,
-                        };
-                        ::core::assert!(
-                            __cfg.validate().is_ok(),
-                            "#[reelback(dyadic_i64(...))] has invalid DyadicAxisConfig",
-                        );
-                    };
-                });
-                desc_tokens.push(quote! {
-                    #wire_crate::FieldDesc::new(
-                        #wire_name,
-                        #wire_crate::FieldKind::DyadicI64(#wire_crate::DyadicAxisConfig {
-                            frac_bits: #frac_bits,
-                            cell_bits: #cell_bits,
-                            cell_min: #cell_min,
-                            cell_max: #cell_max,
-                        }),
-                    )
-                    .with_view(#view_expr)
-                    .with_residual_bits(#residual_bits)
-                });
-                encode_stmts.push(quote! {
-                    {
-                        let __cfg = #wire_crate::DyadicAxisConfig {
-                            frac_bits: #frac_bits,
-                            cell_bits: #cell_bits,
-                            cell_min: #cell_min,
-                            cell_max: #cell_max,
-                        };
-                        let __q: ::core::primitive::i64 = self.#ident;
-                        let _ = #wire_crate::split_cell(__q, __cfg)?;
-                        let __bits = __q as ::core::primitive::u64;
-                        *__reelback_words
-                            .get_mut(#off)
-                            .ok_or(#wire_crate::EncodeError::WordCountMismatch)? =
-                            (__bits & 0xffff_ffff) as ::core::primitive::u32;
-                        *__reelback_words
-                            .get_mut(#off1)
-                            .ok_or(#wire_crate::EncodeError::WordCountMismatch)? =
-                            (__bits >> 32) as ::core::primitive::u32;
-                    }
-                });
-                quote! {
-                    {
-                        let __cfg = #wire_crate::DyadicAxisConfig {
-                            frac_bits: #frac_bits,
-                            cell_bits: #cell_bits,
-                            cell_min: #cell_min,
-                            cell_max: #cell_max,
-                        };
-                        let __lo = *__reelback_words
-                            .get(#off)
-                            .ok_or(#wire_crate::DecodeError::WordCountMismatch)?;
-                        let __hi = *__reelback_words
-                            .get(#off1)
-                            .ok_or(#wire_crate::DecodeError::WordCountMismatch)?;
-                        let __q = (<::core::primitive::u64 as ::core::convert::From<::core::primitive::u32>>::from(__lo)
-                            | (<::core::primitive::u64 as ::core::convert::From<::core::primitive::u32>>::from(__hi) << 32))
-                            as ::core::primitive::i64;
-                        let _ = #wire_crate::split_cell(__q, __cfg)
-                            .map_err(|_| #wire_crate::DecodeError::ValueOutOfRange)?;
-                        __q
-                    }
-                }
-            }
-            ParsedFieldKind::SimF32 => {
-                word_cursor += 1;
-                desc_tokens.push(quote! {
-                    #wire_crate::FieldDesc::new(#wire_name, #wire_crate::FieldKind::SimF32)
-                        .with_view(#view_expr)
-                        .with_residual_bits(#residual_bits)
-                });
-                encode_stmts.push(quote! {
-                    *__reelback_words
-                        .get_mut(#off)
-                        .ok_or(#wire_crate::EncodeError::WordCountMismatch)? =
-                        #wire_crate::encode_sim_f32(self.#ident)?;
-                });
-                quote! {
-                    #wire_crate::decode_sim_f32(
-                        *__reelback_words
-                            .get(#off)
-                            .ok_or(#wire_crate::DecodeError::WordCountMismatch)?,
-                    )?
-                }
-            }
-            ParsedFieldKind::EntityRef => {
-                let off1 = off + 1;
-                word_cursor += 2;
-                desc_tokens.push(quote! {
-                    #wire_crate::FieldDesc::new(#wire_name, #wire_crate::FieldKind::EntityRef)
-                        .with_view(#view_expr)
-                        .with_residual_bits(#residual_bits)
-                });
-                encode_stmts.push(quote! {
-                    {
-                        let __id: ::core::primitive::u64 = self.#ident;
-                        *__reelback_words
-                            .get_mut(#off)
-                            .ok_or(#wire_crate::EncodeError::WordCountMismatch)? =
-                            (__id & 0xffff_ffff) as ::core::primitive::u32;
-                        *__reelback_words
-                            .get_mut(#off1)
-                            .ok_or(#wire_crate::EncodeError::WordCountMismatch)? =
-                            (__id >> 32) as ::core::primitive::u32;
-                    }
-                });
-                quote! {
-                    {
-                        let __lo = *__reelback_words
-                            .get(#off)
-                            .ok_or(#wire_crate::DecodeError::WordCountMismatch)?;
-                        let __hi = *__reelback_words
-                            .get(#off1)
-                            .ok_or(#wire_crate::DecodeError::WordCountMismatch)?;
-                        <::core::primitive::u64 as ::core::convert::From<::core::primitive::u32>>::from(__lo)
-                            | (<::core::primitive::u64 as ::core::convert::From<::core::primitive::u32>>::from(__hi) << 32)
-                    }
-                }
-            }
-            ParsedFieldKind::InternedId { bits } => {
-                word_cursor += 1;
-                const_asserts.push(quote! {
-                    const _: () = {
-                        let __bits: ::core::primitive::u8 = #bits;
-                        ::core::assert!(
-                            __bits >= 1 && __bits <= 32,
-                            "#[reelback(interned_id(bits = ...))] requires bits in 1..=32",
-                        );
-                    };
-                });
-                desc_tokens.push(quote! {
-                    #wire_crate::FieldDesc::new(
-                        #wire_name,
-                        #wire_crate::FieldKind::InternedId { bits: #bits },
-                    )
-                    .with_view(#view_expr)
-                    .with_residual_bits(#residual_bits)
-                });
-                encode_stmts.push(quote! {
-                    {
-                        let __bits: ::core::primitive::u8 = #bits;
-                        if __bits == 0 || __bits > 32 {
-                            return ::core::result::Result::Err(
-                                #wire_crate::EncodeError::InvalidSchema,
-                            );
-                        }
-                        let __v: ::core::primitive::u32 = self.#ident;
-                        let __max: ::core::primitive::u32 = if __bits == 32 {
-                            ::core::primitive::u32::MAX
-                        } else {
-                            (1u32 << __bits) - 1
-                        };
-                        if __v > __max {
-                            return ::core::result::Result::Err(
-                                #wire_crate::EncodeError::ValueOutOfRange,
-                            );
-                        }
-                        *__reelback_words
-                            .get_mut(#off)
-                            .ok_or(#wire_crate::EncodeError::WordCountMismatch)? = __v;
-                    }
-                });
-                quote! {
-                    {
-                        let __bits: ::core::primitive::u8 = #bits;
-                        if __bits == 0 || __bits > 32 {
-                            return ::core::result::Result::Err(
-                                #wire_crate::DecodeError::SchemaMismatch,
-                            );
-                        }
-                        let __v = *__reelback_words
-                            .get(#off)
-                            .ok_or(#wire_crate::DecodeError::WordCountMismatch)?;
-                        let __max: ::core::primitive::u32 = if __bits == 32 {
-                            ::core::primitive::u32::MAX
-                        } else {
-                            (1u32 << __bits) - 1
-                        };
-                        if __v > __max {
-                            return ::core::result::Result::Err(
-                                #wire_crate::DecodeError::ValueOutOfRange,
-                            );
-                        }
-                        __v
-                    }
-                }
-            }
-        };
-
+        let codec = pf.scalar_codec(&wire_crate, &mut const_asserts);
+        let (encode_field, decode_value_expr) = pf.expand_shape(
+            &wire_crate,
+            &view_expr,
+            codec,
+            &mut desc_tokens,
+            &mut word_cursor,
+        );
+        encode_stmts.push(encode_field);
         decode_stmts.push(quote! {
             let #tmp_ident = #decode_value_expr;
         });
@@ -1028,4 +631,498 @@ fn expand_replicate(ast: &DeriveInput) -> syn::Result<TokenStream2> {
             }
         }
     })
+}
+
+impl ParsedField<'_> {
+    fn scalar_codec(
+        &self,
+        wire_crate: &Path,
+        const_asserts: &mut Vec<TokenStream2>,
+    ) -> shape::ScalarCodec {
+        let value_type = self.value_type;
+        let width;
+        let kind;
+        let encode;
+
+        let decode = match &self.kind {
+            ParsedFieldKind::Bool => {
+                width = 1;
+                kind = quote!(#wire_crate::FieldKind::Bool);
+                encode = quote! {
+                    *__reelback_words
+                        .get_mut(__reelback_offset)
+                        .ok_or(#wire_crate::EncodeError::WordCountMismatch)? =
+                        <::core::primitive::u32 as ::core::convert::From<::core::primitive::bool>>::from(
+                            __reelback_value,
+                        );
+                };
+                quote! {
+                    match *__reelback_words
+                        .get(__reelback_offset)
+                        .ok_or(#wire_crate::DecodeError::WordCountMismatch)?
+                    {
+                        0 => false,
+                        1 => true,
+                        _ => {
+                            return ::core::result::Result::Err(
+                                #wire_crate::DecodeError::ValueOutOfRange,
+                            );
+                        }
+                    }
+                }
+            }
+            ParsedFieldKind::EnumU32 { max } => {
+                width = 1;
+                let max = match max {
+                    Some(expr) => quote!(#expr),
+                    None => quote!(<#value_type>::REELBACK_ENUM_MAX),
+                };
+                kind = quote!(#wire_crate::FieldKind::BoundedU32 { min: 0, max: #max });
+                encode = quote! {
+                    let __raw = <#value_type as ::core::convert::Into<::core::primitive::u32>>::into(__reelback_value);
+                    if __raw > (#max) {
+                        return ::core::result::Result::Err(#wire_crate::EncodeError::ValueOutOfRange);
+                    }
+                    *__reelback_words.get_mut(__reelback_offset)
+                        .ok_or(#wire_crate::EncodeError::WordCountMismatch)? = __raw;
+                };
+                quote! {{
+                    let __raw = *__reelback_words.get(__reelback_offset)
+                        .ok_or(#wire_crate::DecodeError::WordCountMismatch)?;
+                    if __raw > (#max) {
+                        return ::core::result::Result::Err(#wire_crate::DecodeError::ValueOutOfRange);
+                    }
+                    <#value_type as ::core::convert::TryFrom<::core::primitive::u32>>::try_from(__raw)
+                        .map_err(|_| #wire_crate::DecodeError::ValueOutOfRange)?
+                }}
+            }
+            ParsedFieldKind::BoundedU32 { min, max } => {
+                width = 1;
+                const_asserts.push(quote! {
+                    const _: () = {
+                        let __min: ::core::primitive::u32 = #min;
+                        let __max: ::core::primitive::u32 = #max;
+                        ::core::assert!(
+                            __min <= __max,
+                            "#[reelback(bounded_u32(...))] requires min <= max",
+                        );
+                    };
+                });
+                kind = quote!(#wire_crate::FieldKind::BoundedU32 { min: #min, max: #max });
+                encode = quote! {
+                    {
+                        let __min: ::core::primitive::u32 = #min;
+                        let __max: ::core::primitive::u32 = #max;
+                        if __min > __max {
+                            return ::core::result::Result::Err(
+                                #wire_crate::EncodeError::InvalidSchema,
+                            );
+                        }
+                        let __v: ::core::primitive::u32 = __reelback_value;
+                        if __v < __min || __v > __max {
+                            return ::core::result::Result::Err(
+                                #wire_crate::EncodeError::ValueOutOfRange,
+                            );
+                        }
+                        *__reelback_words
+                            .get_mut(__reelback_offset)
+                            .ok_or(#wire_crate::EncodeError::WordCountMismatch)? = __v - __min;
+                    }
+                };
+                quote! {
+                    {
+                        let __min: ::core::primitive::u32 = #min;
+                        let __max: ::core::primitive::u32 = #max;
+                        if __min > __max {
+                            return ::core::result::Result::Err(
+                                #wire_crate::DecodeError::SchemaMismatch,
+                            );
+                        }
+                        let __raw = *__reelback_words
+                            .get(__reelback_offset)
+                            .ok_or(#wire_crate::DecodeError::WordCountMismatch)?;
+                        let __span = __max - __min;
+                        if __raw > __span {
+                            return ::core::result::Result::Err(
+                                #wire_crate::DecodeError::ValueOutOfRange,
+                            );
+                        }
+                        __min.wrapping_add(__raw)
+                    }
+                }
+            }
+            ParsedFieldKind::BoundedI32 { min, max } => {
+                width = 1;
+                const_asserts.push(quote! {
+                    const _: () = {
+                        let __min: ::core::primitive::i32 = #min;
+                        let __max: ::core::primitive::i32 = #max;
+                        ::core::assert!(
+                            __min <= __max,
+                            "#[reelback(bounded_i32(...))] requires min <= max",
+                        );
+                    };
+                });
+                kind = quote!(#wire_crate::FieldKind::BoundedI32 { min: #min, max: #max });
+                encode = quote! {
+                    {
+                        let __min: ::core::primitive::i32 = #min;
+                        let __max: ::core::primitive::i32 = #max;
+                        if __min > __max {
+                            return ::core::result::Result::Err(
+                                #wire_crate::EncodeError::InvalidSchema,
+                            );
+                        }
+                        let __v: ::core::primitive::i32 = __reelback_value;
+                        if __v < __min || __v > __max {
+                            return ::core::result::Result::Err(
+                                #wire_crate::EncodeError::ValueOutOfRange,
+                            );
+                        }
+                        *__reelback_words
+                            .get_mut(__reelback_offset)
+                            .ok_or(#wire_crate::EncodeError::WordCountMismatch)? =
+                            __v.abs_diff(__min);
+                    }
+                };
+                quote! {
+                    {
+                        let __min: ::core::primitive::i32 = #min;
+                        let __max: ::core::primitive::i32 = #max;
+                        if __min > __max {
+                            return ::core::result::Result::Err(
+                                #wire_crate::DecodeError::SchemaMismatch,
+                            );
+                        }
+                        let __raw = *__reelback_words
+                            .get(__reelback_offset)
+                            .ok_or(#wire_crate::DecodeError::WordCountMismatch)?;
+                        let __span = __max.abs_diff(__min);
+                        if __raw > __span {
+                            return ::core::result::Result::Err(
+                                #wire_crate::DecodeError::ValueOutOfRange,
+                            );
+                        }
+                        __min.wrapping_add_unsigned(__raw)
+                    }
+                }
+            }
+            ParsedFieldKind::UnitI16 => {
+                width = 1;
+                kind = quote!(#wire_crate::FieldKind::UnitI16);
+                encode = quote! {
+                    {
+                        let __v: ::core::primitive::i16 = __reelback_value;
+                        #wire_crate::validate_unit_i16(__v)
+                            .map_err(|_| #wire_crate::EncodeError::InvalidQuantizedState)?;
+                        *__reelback_words
+                            .get_mut(__reelback_offset)
+                            .ok_or(#wire_crate::EncodeError::WordCountMismatch)? =
+                            <::core::primitive::u32 as ::core::convert::From<::core::primitive::u16>>::from(
+                                __v as ::core::primitive::u16,
+                            );
+                    }
+                };
+                quote! {
+                    {
+                        let __w = *__reelback_words
+                            .get(__reelback_offset)
+                            .ok_or(#wire_crate::DecodeError::WordCountMismatch)?;
+                        if (__w >> 16) != 0 {
+                            return ::core::result::Result::Err(
+                                #wire_crate::DecodeError::ValueOutOfRange,
+                            );
+                        }
+                        let __v = (__w as ::core::primitive::u16) as ::core::primitive::i16;
+                        #wire_crate::validate_unit_i16(__v)?;
+                        __v
+                    }
+                }
+            }
+            ParsedFieldKind::Quat32 => {
+                width = 1;
+                kind = quote!(#wire_crate::FieldKind::Quat32);
+                encode = quote! {
+                    {
+                        let __q: ::core::primitive::u32 = __reelback_value;
+                        #wire_crate::validate_quat_smallest_three_u32(__q)
+                            .map_err(|_| #wire_crate::EncodeError::InvalidQuantizedState)?;
+                        *__reelback_words
+                            .get_mut(__reelback_offset)
+                            .ok_or(#wire_crate::EncodeError::WordCountMismatch)? = __q;
+                    }
+                };
+                quote! {
+                    {
+                        let __q = *__reelback_words
+                            .get(__reelback_offset)
+                            .ok_or(#wire_crate::DecodeError::WordCountMismatch)?;
+                        #wire_crate::validate_quat_smallest_three_u32(__q)?;
+                        __q
+                    }
+                }
+            }
+            ParsedFieldKind::Quat62 => {
+                width = 2;
+                kind = quote!(#wire_crate::FieldKind::Quat62);
+                encode = quote! {
+                    {
+                        let __q: ::core::primitive::u64 = __reelback_value;
+                        if (__q >> 62) != 0 {
+                            return ::core::result::Result::Err(
+                                #wire_crate::EncodeError::InvalidQuantizedState,
+                            );
+                        }
+                        #wire_crate::validate_quat_smallest_three_u64(__q)
+                            .map_err(|_| #wire_crate::EncodeError::InvalidQuantizedState)?;
+                        *__reelback_words
+                            .get_mut(__reelback_offset)
+                            .ok_or(#wire_crate::EncodeError::WordCountMismatch)? =
+                            (__q & 0xffff_ffff) as ::core::primitive::u32;
+                        *__reelback_words
+                            .get_mut(__reelback_offset + 1)
+                            .ok_or(#wire_crate::EncodeError::WordCountMismatch)? =
+                            ((__q >> 32) & 0x3fff_ffff) as ::core::primitive::u32;
+                    }
+                };
+                quote! {
+                    {
+                        let __lo = *__reelback_words
+                            .get(__reelback_offset)
+                            .ok_or(#wire_crate::DecodeError::WordCountMismatch)?;
+                        let __hi = *__reelback_words
+                            .get(__reelback_offset + 1)
+                            .ok_or(#wire_crate::DecodeError::WordCountMismatch)?;
+                        if (__hi >> 30) != 0 {
+                            return ::core::result::Result::Err(
+                                #wire_crate::DecodeError::ValueOutOfRange,
+                            );
+                        }
+                        let __q = <::core::primitive::u64 as ::core::convert::From<::core::primitive::u32>>::from(__lo)
+                            | (<::core::primitive::u64 as ::core::convert::From<::core::primitive::u32>>::from(__hi) << 32);
+                        #wire_crate::validate_quat_smallest_three_u64(__q)?;
+                        __q
+                    }
+                }
+            }
+            ParsedFieldKind::DyadicI64 {
+                frac_bits,
+                cell_bits,
+                cell_min,
+                cell_max,
+            } => {
+                width = 2;
+                let config = quote!(#wire_crate::DyadicAxisConfig {
+                    frac_bits: #frac_bits,
+                    cell_bits: #cell_bits,
+                    cell_min: #cell_min,
+                    cell_max: #cell_max,
+                });
+                const_asserts.push(quote! {
+                    const _: () = {
+                        let __cfg = #config;
+                        ::core::assert!(
+                            __cfg.validate().is_ok(),
+                            "#[reelback(dyadic_i64(...))] has invalid DyadicAxisConfig",
+                        );
+                    };
+                });
+                kind = quote!(#wire_crate::FieldKind::DyadicI64(#config));
+                encode = quote! {
+                    {
+                        let __cfg = #config;
+                        let __q: ::core::primitive::i64 = __reelback_value;
+                        let _ = #wire_crate::split_cell(__q, __cfg)?;
+                        let __bits = __q as ::core::primitive::u64;
+                        *__reelback_words
+                            .get_mut(__reelback_offset)
+                            .ok_or(#wire_crate::EncodeError::WordCountMismatch)? =
+                            (__bits & 0xffff_ffff) as ::core::primitive::u32;
+                        *__reelback_words
+                            .get_mut(__reelback_offset + 1)
+                            .ok_or(#wire_crate::EncodeError::WordCountMismatch)? =
+                            (__bits >> 32) as ::core::primitive::u32;
+                    }
+                };
+                quote! {
+                    {
+                        let __cfg = #config;
+                        let __lo = *__reelback_words
+                            .get(__reelback_offset)
+                            .ok_or(#wire_crate::DecodeError::WordCountMismatch)?;
+                        let __hi = *__reelback_words
+                            .get(__reelback_offset + 1)
+                            .ok_or(#wire_crate::DecodeError::WordCountMismatch)?;
+                        let __q = (<::core::primitive::u64 as ::core::convert::From<::core::primitive::u32>>::from(__lo)
+                            | (<::core::primitive::u64 as ::core::convert::From<::core::primitive::u32>>::from(__hi) << 32))
+                            as ::core::primitive::i64;
+                        let _ = #wire_crate::split_cell(__q, __cfg)
+                            .map_err(|_| #wire_crate::DecodeError::ValueOutOfRange)?;
+                        __q
+                    }
+                }
+            }
+            ParsedFieldKind::SimF32 => {
+                width = 1;
+                kind = quote!(#wire_crate::FieldKind::SimF32);
+                encode = quote! {
+                    *__reelback_words
+                        .get_mut(__reelback_offset)
+                        .ok_or(#wire_crate::EncodeError::WordCountMismatch)? =
+                        #wire_crate::encode_sim_f32(__reelback_value)?;
+                };
+                quote! {
+                    #wire_crate::decode_sim_f32(
+                        *__reelback_words
+                            .get(__reelback_offset)
+                            .ok_or(#wire_crate::DecodeError::WordCountMismatch)?,
+                    )?
+                }
+            }
+            ParsedFieldKind::EntityRef => {
+                width = 2;
+                kind = quote!(#wire_crate::FieldKind::EntityRef);
+                encode = quote! {
+                    {
+                        let __id: ::core::primitive::u64 = __reelback_value;
+                        *__reelback_words
+                            .get_mut(__reelback_offset)
+                            .ok_or(#wire_crate::EncodeError::WordCountMismatch)? =
+                            (__id & 0xffff_ffff) as ::core::primitive::u32;
+                        *__reelback_words
+                            .get_mut(__reelback_offset + 1)
+                            .ok_or(#wire_crate::EncodeError::WordCountMismatch)? =
+                            (__id >> 32) as ::core::primitive::u32;
+                    }
+                };
+                quote! {
+                    {
+                        let __lo = *__reelback_words
+                            .get(__reelback_offset)
+                            .ok_or(#wire_crate::DecodeError::WordCountMismatch)?;
+                        let __hi = *__reelback_words
+                            .get(__reelback_offset + 1)
+                            .ok_or(#wire_crate::DecodeError::WordCountMismatch)?;
+                        <::core::primitive::u64 as ::core::convert::From<::core::primitive::u32>>::from(__lo)
+                            | (<::core::primitive::u64 as ::core::convert::From<::core::primitive::u32>>::from(__hi) << 32)
+                    }
+                }
+            }
+            ParsedFieldKind::InternedId { bits } => {
+                width = 1;
+                const_asserts.push(quote! {
+                    const _: () = {
+                        let __bits: ::core::primitive::u8 = #bits;
+                        ::core::assert!(
+                            __bits >= 1 && __bits <= 32,
+                            "#[reelback(interned_id(bits = ...))] requires bits in 1..=32",
+                        );
+                    };
+                });
+                kind = quote!(#wire_crate::FieldKind::InternedId { bits: #bits });
+                encode = quote! {
+                    {
+                        let __bits: ::core::primitive::u8 = #bits;
+                        if __bits == 0 || __bits > 32 {
+                            return ::core::result::Result::Err(
+                                #wire_crate::EncodeError::InvalidSchema,
+                            );
+                        }
+                        let __v: ::core::primitive::u32 = __reelback_value;
+                        let __max: ::core::primitive::u32 = if __bits == 32 {
+                            ::core::primitive::u32::MAX
+                        } else {
+                            (1u32 << __bits) - 1
+                        };
+                        if __v > __max {
+                            return ::core::result::Result::Err(
+                                #wire_crate::EncodeError::ValueOutOfRange,
+                            );
+                        }
+                        *__reelback_words
+                            .get_mut(__reelback_offset)
+                            .ok_or(#wire_crate::EncodeError::WordCountMismatch)? = __v;
+                    }
+                };
+                quote! {
+                    {
+                        let __bits: ::core::primitive::u8 = #bits;
+                        if __bits == 0 || __bits > 32 {
+                            return ::core::result::Result::Err(
+                                #wire_crate::DecodeError::SchemaMismatch,
+                            );
+                        }
+                        let __v = *__reelback_words
+                            .get(__reelback_offset)
+                            .ok_or(#wire_crate::DecodeError::WordCountMismatch)?;
+                        let __max: ::core::primitive::u32 = if __bits == 32 {
+                            ::core::primitive::u32::MAX
+                        } else {
+                            (1u32 << __bits) - 1
+                        };
+                        if __v > __max {
+                            return ::core::result::Result::Err(
+                                #wire_crate::DecodeError::ValueOutOfRange,
+                            );
+                        }
+                        __v
+                    }
+                }
+            }
+        };
+
+        shape::ScalarCodec {
+            width,
+            kind,
+            encode,
+            decode,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_invalid_lengths_and_excess_expanded_fields() {
+        for length in ["0", "65", "COUNT", "1 + 1"] {
+            let input = format!("struct State {{ #[reelback(bool)] flags: [bool; {length}] }}");
+            let ast = syn::parse_str(&input).unwrap();
+            let error = expand_replicate(&ast).unwrap_err();
+            assert!(error.to_string().contains("integer literal in 1..=64"));
+        }
+        let ast = syn::parse_str(
+            "struct State {
+            #[reelback(bool)] flags: [bool; 63],
+            #[reelback(bool)] extra: Option<bool>,
+        }",
+        )
+        .unwrap();
+        let error = expand_replicate(&ast).unwrap_err();
+        assert!(error.to_string().contains("at most 64 fields"));
+    }
+
+    #[test]
+    fn rejects_unsupported_enum_shapes_and_attributes() {
+        for input in [
+            "struct State;",
+            "enum State {}",
+            "enum State { Value(u8) }",
+            "enum State { Data { flag: bool } }",
+            "#[repr(i32)] enum State { First }",
+        ] {
+            let ast = syn::parse_str(input).unwrap();
+            assert!(replicate_enum::expand(&ast).is_err(), "{input}");
+        }
+        for attr in [
+            "enum_u32(max = 1, max = 2)",
+            "enum_u32(min = 1)",
+            "enum_u32, bool",
+        ] {
+            let input = format!("struct State {{ #[reelback({attr})] mode: Mode }}");
+            let ast = syn::parse_str(&input).unwrap();
+            assert!(expand_replicate(&ast).is_err(), "{attr}");
+        }
+    }
 }
