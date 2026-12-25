@@ -307,3 +307,90 @@ fn poll_budget_preserves_reliable_ordered_fifo_and_disconnect_causality() {
             if limits.max_unreliable_payload == 600
     )));
 }
+
+#[test]
+fn fallback_limits_message_cap_and_foreign_network_rejection() {
+    let net = SimNetwork::new(1);
+    let mut a = net.create_endpoint();
+    let b = net.create_endpoint();
+    let foreign = SimNetwork::new(2).create_endpoint();
+    let mut p = LinkProfile::websocket_fallback();
+    assert!(net.try_connect_pair(&foreign, &b, p, p).is_err());
+    assert_eq!(net.connect_pair(&a, &foreign, p, p).0.index, 0);
+    let (sid, _) = net.connect_pair(&a, &b, p, p);
+    assert_eq!(sid.index, 1);
+    assert!(!net.set_link_profile(&foreign, sid, LinkProfile::lan()));
+    assert!(net.set_max_unreliable_payload(&foreign, sid, 1).is_none());
+    a.try_send(
+        sid,
+        OutboundMessage::reliable_ordered(vec![1; p.max_reliable_message]),
+    )
+    .unwrap();
+    assert!(matches!(
+        a.try_send(sid, OutboundMessage::fast_input(vec![0; 1201], None))
+            .unwrap_err()
+            .error,
+        SendError::TooLarge { maximum: 1200, .. }
+    ));
+    p.max_send_queue_bytes = 32;
+    let (other, _) = net.connect_pair(&a, &b, p, p);
+    assert_eq!(a.payload_limits(other).unwrap().max_reliable_message, 32);
+    assert_eq!(a.capabilities(other).unwrap().max_reliable_message, 32);
+    for _ in 0..reelback_simnet::MAX_QUEUED_MESSAGES {
+        a.try_send(other, OutboundMessage::reliable_bulk(vec![]))
+            .unwrap();
+    }
+    assert_eq!(
+        a.try_send(other, OutboundMessage::reliable_bulk(vec![]))
+            .unwrap_err()
+            .error,
+        SendError::WouldBlock
+    );
+    assert_eq!(
+        a.telemetry(other).unwrap().lanes[Lane::ReliableBulk.index()].queued_messages,
+        reelback_simnet::MAX_QUEUED_MESSAGES
+    );
+}
+
+#[test]
+fn strict_budget_skips_blocked_sessions_only() {
+    let net = SimNetwork::new(1);
+    let mut a = net.create_endpoint();
+    let mut b = net.create_endpoint();
+    let mut c = net.create_endpoint();
+    let p = LinkProfile {
+        jitter_us: 0,
+        ..LinkProfile::lan()
+    };
+    let (sa, _) = net.connect_pair(&a, &b, p, p);
+    let (sc, bc) = net.connect_pair(&c, &b, p, p);
+    let mut events = vec![];
+    let zero = PollBudget {
+        max_bytes: 0,
+        max_events: 10,
+    };
+    b.poll(Timestamp::ZERO, &mut events, zero);
+    assert_eq!(events.len(), 2);
+    events.clear();
+    for (d, sid, len) in [(&mut a, sa, 9), (&mut c, sc, 2)] {
+        d.try_send(sid, OutboundMessage::reliable_ordered(vec![0; len]))
+            .unwrap();
+        d.flush(Timestamp::ZERO);
+    }
+    let t = Timestamp::from_millis(10);
+    let out = b.poll(
+        t,
+        &mut events,
+        PollBudget {
+            max_bytes: 2,
+            ..zero
+        },
+    );
+    assert!(out.has_pending_work);
+    assert_eq!(out.blocked_event_min_bytes, Some(9));
+    assert!(matches!(events.as_slice(),[TransportEvent::Message(m)] if m.session==bc));
+    events.clear();
+    b.disconnect(bc, reelback_core::DisconnectReason::LocalClose(0));
+    b.poll(t, &mut events, zero);
+    assert!(matches!(events.as_slice(),[TransportEvent::Disconnected{session,..}] if *session==bc));
+}
