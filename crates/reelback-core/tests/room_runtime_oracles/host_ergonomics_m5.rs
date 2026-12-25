@@ -1,0 +1,477 @@
+use super::*;
+use reelback_core::{
+    InMemoryClientDriver, PredictedEntityController, PredictedPose, ReconcileThresholds,
+    ReconcileZone, STATE_BATCH_HEADER_BYTES, WIRE_TAG_STATE_BATCH_COMPACT,
+};
+
+type Client = ClientRoom<InMemoryClientDriver>;
+
+fn rooms(schemas: SchemaTable, mtu: usize) -> (ServerRoom, Client) {
+    let driver =
+        InMemoryServerDriver::new(InMemoryConfig::default(), SequentialAuthHook::default());
+    let mut client = ClientRoom::new(
+        driver.connector().connect_local_client(Vec::new()),
+        schemas.clone(),
+        ClientRoomConfig::default(),
+    );
+    let mut server = ServerRoom::new(
+        schemas,
+        ServerRoomConfig {
+            max_datagram_bytes: mtu,
+            ..Default::default()
+        },
+    );
+    server.add_driver(Box::new(driver));
+    server.poll(Timestamp::ZERO, PollBudget::default(), &mut Vec::new());
+    client.poll(Timestamp::ZERO, PollBudget::default(), &mut Vec::new());
+    client.signal_in_game().unwrap();
+    server.poll(Timestamp::ZERO, PollBudget::default(), &mut Vec::new());
+    (server, client)
+}
+
+fn broadcast(
+    server: &mut ServerRoom,
+    client: &mut Client,
+    tick: u64,
+    visible: &[(EntityKey, ViewMask)],
+    candidates: &[PriorityCandidate],
+) -> Vec<ClientRoomEvent> {
+    let now = Timestamp::from_millis(tick * 16);
+    server
+        .broadcast_tick(
+            CompletedTick(tick),
+            now,
+            |_, _, scope, state| {
+                scope.extend_from_slice(visible);
+                state.extend_from_slice(candidates);
+            },
+            &mut NoopTelemetrySink,
+        )
+        .unwrap();
+    let mut events = Vec::new();
+    client.poll(now, PollBudget::default(), &mut events);
+    server.poll(now, PollBudget::default(), &mut Vec::new());
+    events
+}
+
+#[test]
+fn mixed_parent_and_reference_closure_preserves_views_and_live_incarnations() {
+    static FIELDS: [FieldDesc; 2] = [
+        FieldDesc::new("target", FieldKind::EntityRef),
+        FieldDesc::new("other", FieldKind::EntityRef),
+    ];
+    let schema = ComponentSchema::new("Links", 1, &FIELDS).unwrap();
+    let links = schema.id();
+    let mut schemas = SchemaTable::new();
+    schemas.register(schema).unwrap();
+    let (mut server, mut client) = rooms(schemas, 1200);
+    let child = entity(1, 0);
+    let holder = entity(2, 0);
+    let id = (1u64 << 36) + 3;
+    let target = entity(id, 1);
+    let owner = entity(4, 0);
+    let ancestor = entity(5, 0);
+    for (key, words) in [
+        (holder, [3, 16, 4, 0]),
+        (entity(id, 0), [0; 4]),
+        (target, [2, 0, 0, 0]),
+        (owner, [0; 4]),
+    ] {
+        server
+            .upsert_component(key, links, CompletedTick(1), &words, false)
+            .unwrap();
+    }
+    server.despawn_entity(entity(id, 0));
+    server.set_entity_parent(child, Some(holder));
+    server.set_entity_parent(target, Some(ancestor));
+    assert_eq!(server.entity_parent(child), Some(holder));
+    let visible = [(child, ViewMask::PUBLIC), (owner, ViewMask::OWNER)];
+    let events = broadcast(&mut server, &mut client, 1, &visible, &[]);
+    let views: BTreeMap<_, _> = events
+        .iter()
+        .filter_map(|ev| match ev {
+            ClientRoomEvent::EntitySpawned { entity, view, .. } => Some((*entity, *view)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(views.len(), 5);
+    assert_eq!(views[&owner], ViewMask::OWNER);
+    for key in [holder, target, ancestor] {
+        assert_eq!(views[&key], ViewMask::PUBLIC);
+    }
+    server.set_auto_entity_ref_closure(false);
+    broadcast(&mut server, &mut client, 2, &visible, &[]);
+    assert!(client.is_entity_spawned(holder));
+    assert!(!client.is_entity_spawned(target));
+    assert!(!client.is_entity_spawned(ancestor));
+    server.set_auto_entity_ref_closure(true);
+    server.despawn_entity(target);
+    assert_eq!(server.entity_parent(target), None);
+    server.set_entity_parent(holder, Some(target));
+    broadcast(&mut server, &mut client, 3, &visible, &[]);
+    assert!(!client.is_entity_spawned(target));
+    server.set_entity_parent(holder, None);
+    assert_eq!(server.entity_parent(holder), None);
+    server.despawn_entity(holder);
+    assert_eq!(server.entity_parent(child), None);
+}
+
+#[test]
+fn closure_stops_after_eight_edges_and_uses_all_explicit_roots() {
+    let (mut server, mut client) = rooms(SchemaTable::new(), 1200);
+    for i in 1..=10 {
+        server.set_entity_parent(entity(i, 0), Some(entity(i + 1, 0)));
+    }
+    broadcast(
+        &mut server,
+        &mut client,
+        1,
+        &[(entity(1, 0), ViewMask::PUBLIC)],
+        &[],
+    );
+    assert_eq!(client.spawned_entity_count(), 9);
+    assert!(client.is_entity_spawned(entity(9, 0)));
+    assert!(!client.is_entity_spawned(entity(10, 0)));
+    broadcast(
+        &mut server,
+        &mut client,
+        2,
+        &[
+            (entity(1, 0), ViewMask::PUBLIC),
+            (entity(3, 0), ViewMask::OWNER),
+        ],
+        &[],
+    );
+    assert!(client.is_entity_spawned(entity(11, 0)));
+}
+
+fn components() -> (SchemaTable, [ComponentId; 3]) {
+    let mut schemas = SchemaTable::new();
+    let mut ids = ["Left", "Right", "Independent"].map(|name| {
+        let schema = ComponentSchema::new(name, 1, &ALT_FIELDS).unwrap();
+        let id = schema.id();
+        schemas.register(schema).unwrap();
+        id
+    });
+    ids.sort_unstable();
+    (schemas, ids)
+}
+
+fn candidate(entity: EntityKey, component: ComponentId, base_relevance: u32) -> PriorityCandidate {
+    PriorityCandidate {
+        entity,
+        component,
+        base_relevance,
+        view: ViewMask::PUBLIC,
+        spawn_gen: 1,
+    }
+}
+
+#[test]
+fn atomic_group_uses_best_priority_and_rolls_back_metadata_in_both_formats() {
+    let (schemas, [a, b, c]) = components();
+    let mut shadow = ShadowTable::new();
+    let key = entity(1, 0);
+    let tick = CompletedTick(1);
+    for component in [a, b, c] {
+        shadow
+            .upsert(&schemas, key, component, tick, &[42, 1], false)
+            .unwrap();
+    }
+    let group = |_, component| if component == c { 0 } else { 7 };
+    let candidates = [
+        candidate(key, b, 100),
+        candidate(key, c, 50),
+        candidate(key, a, 1),
+    ];
+    for compact in [false, true] {
+        let mut scoped = ScopedEntities::new();
+        if compact {
+            scoped.on_enter_or_update(key, ViewMask::PUBLIC);
+        }
+        let mut peer = PeerReplicationState::new(PeerId(1));
+        let mut priority = PriorityAccumulator::new();
+        let mut packer = MtuStateDatagramPacker::new();
+        let mut buf = [0; 1200];
+        let one = packer
+            .prepare_compact_for_peer(
+                &shadow,
+                &schemas,
+                &peer,
+                &mut priority,
+                &scoped,
+                &candidates[..1],
+                tick,
+                1200,
+                &mut buf,
+            )
+            .unwrap()
+            .bytes_written;
+        let two = 2 * one - STATE_BATCH_HEADER_BYTES;
+        let tight = packer
+            .prepare_compact_grouped_for_peer(
+                &shadow,
+                &schemas,
+                &peer,
+                &mut priority,
+                &scoped,
+                &candidates,
+                tick,
+                one,
+                &mut buf,
+                group,
+            )
+            .unwrap();
+        assert_eq!(
+            (
+                tight.record_count,
+                tight.deferred_count,
+                tight.oversized_count,
+                tight.bytes_written
+            ),
+            (1, 2, 2, one)
+        );
+        assert_eq!(
+            buf[0],
+            if compact {
+                WIRE_TAG_STATE_BATCH_COMPACT
+            } else {
+                WIRE_TAG_STATE_BATCH
+            }
+        );
+        assert_eq!(packer.prepared_telemetry().len(), 1);
+        assert_eq!(packer.prepared_telemetry()[0].component, c);
+        packer.commit_prepared(&mut peer, &mut priority).unwrap();
+        assert_eq!(priority.inspect(key, a), Some((1, 1)));
+        assert_eq!(priority.inspect(key, b), Some((100, 1)));
+        let both = packer
+            .prepare_compact_grouped_for_peer(
+                &shadow,
+                &schemas,
+                &peer,
+                &mut priority,
+                &scoped,
+                &candidates,
+                tick,
+                two,
+                &mut buf,
+                group,
+            )
+            .unwrap();
+        assert_eq!(
+            (
+                both.record_count,
+                both.deferred_count,
+                both.oversized_count,
+                both.bytes_written
+            ),
+            (2, 1, 0, two)
+        );
+        assert_eq!(buf[1], 2);
+        assert_eq!(
+            packer
+                .prepared_telemetry()
+                .iter()
+                .map(|t| t.component)
+                .collect::<Vec<_>>(),
+            [a, b]
+        );
+        let mut high = candidates;
+        high[1].base_relevance = 1000;
+        buf.fill(0xcd);
+        let partial = packer
+            .prepare_compact_grouped_for_peer(
+                &shadow,
+                &schemas,
+                &peer,
+                &mut priority,
+                &scoped,
+                &high,
+                tick,
+                two,
+                &mut buf,
+                group,
+            )
+            .unwrap();
+        assert_eq!(
+            (
+                partial.record_count,
+                partial.deferred_count,
+                partial.oversized_count,
+                partial.bytes_written
+            ),
+            (1, 2, 0, one)
+        );
+        assert_eq!(packer.prepared_telemetry().len(), 1);
+        assert_eq!(packer.prepared_telemetry()[0].component, c);
+        assert!(buf[one..].iter().all(|&byte| byte == 0xcd));
+    }
+}
+
+#[test]
+fn group_record_cap_and_remaining_slots_never_split_entities() {
+    let (schemas, [id, _, _]) = components();
+    let mut shadow = ShadowTable::new();
+    let mut scoped = ScopedEntities::new();
+    let tick = CompletedTick(1);
+    let mut candidates = Vec::new();
+    for i in 1..=66 {
+        let key = entity(i, 0);
+        shadow
+            .upsert(&schemas, key, id, tick, &[42, 1], false)
+            .unwrap();
+        scoped.on_enter_or_update(key, ViewMask::PUBLIC);
+        candidates.push(candidate(key, id, (67 - i) as u32));
+    }
+    let peer = PeerReplicationState::new(PeerId(1));
+    let mut packer = MtuStateDatagramPacker::new();
+    for (first, last, sent, oversized) in [(1, 65, 1, 65), (64, 65, 64, 0), (1, 64, 64, 0)] {
+        let summary = packer
+            .prepare_compact_grouped_for_peer(
+                &shadow,
+                &schemas,
+                &peer,
+                &mut PriorityAccumulator::new(),
+                &scoped,
+                &candidates,
+                tick,
+                4096,
+                &mut [0; 4096],
+                |key, _| u32::from((first..=last).contains(&key.network_id.get())),
+            )
+            .unwrap();
+        assert_eq!(
+            (
+                summary.record_count,
+                summary.deferred_count,
+                summary.oversized_count
+            ),
+            (sent, 66 - sent, oversized)
+        );
+        assert_eq!(packer.prepared_telemetry().len(), sent);
+    }
+}
+
+#[test]
+fn room_honors_component_override_and_entity_default_under_tight_mtu() {
+    let (schemas, [a, b, c]) = components();
+    let (mut server, mut client) = rooms(schemas, STATE_BATCH_HEADER_BYTES + 14);
+    let key = entity(1, 0);
+    server.set_entity_replication_group(key, 7);
+    server.set_replication_group(key, c, 9);
+    server.set_replication_group(key, b, 9);
+    server.set_replication_group(key, b, 0);
+    for component in [a, b, c] {
+        server
+            .upsert_component(key, component, CompletedTick(1), &[42, 1], false)
+            .unwrap();
+    }
+    let visible = [(key, ViewMask::PUBLIC)];
+    let candidates = [
+        candidate(key, a, 100),
+        candidate(key, b, 50),
+        candidate(key, c, 1),
+    ];
+    for tick in 1..=2 {
+        broadcast(&mut server, &mut client, tick, &visible, &candidates);
+    }
+    assert!(client.latest_component_words(key, a).is_none());
+    assert!(client.latest_component_words(key, b).is_none());
+    assert_eq!(
+        client.latest_component_words(key, c),
+        Some([42, 1].as_slice())
+    );
+    server.set_entity_replication_group(key, 0);
+    broadcast(&mut server, &mut client, 3, &visible, &candidates);
+    assert!(client.latest_component_words(key, a).is_some());
+}
+
+#[test]
+fn prediction_deadband_decay_rollback_and_teleport_are_render_only() {
+    let mut controller = PredictedEntityController::new(ReconcileThresholds::default(), 0.1, 2.0);
+    let auth = PredictedPose {
+        position_m: [1.0e8, 0.0, 0.0],
+        rotation_xyzw: [0.0, 0.0, 0.0, 1.0],
+        linear_velocity_mps: [0.0; 3],
+        angular_velocity_rps: [0.0; 3],
+    };
+    let mut predicted = PredictedPose {
+        rotation_xyzw: [0.0, 0.0, 0.0, -1.0],
+        ..auth
+    };
+    predicted.position_m[0] += 0.001;
+    let skip = controller.evaluate_authoritative(CompletedTick(1), &predicted, &auth);
+    assert_eq!(skip.zone, ReconcileZone::SkipNoOp);
+    assert_eq!(skip.visual_offset_m, [0.0; 3]);
+    predicted.position_m[0] = auth.position_m[0] - 0.125;
+    let soft = controller.evaluate_authoritative(CompletedTick(2), &predicted, &auth);
+    assert_eq!(soft.zone, ReconcileZone::SoftReconcile);
+    assert!(!soft.should_hard_rollback);
+    assert_eq!(soft.visual_offset_m, [-0.125, 0.0, 0.0]);
+    let offset = controller.step_visual_offset(0.016, [1.0, 0.0, 0.0]);
+    assert!(offset[0] > -0.125 && offset[0] < 0.0);
+    assert_eq!(
+        controller
+            .evaluate_authoritative(CompletedTick(3), &auth, &auth)
+            .visual_offset_m,
+        offset
+    );
+    predicted.position_m[0] = auth.position_m[0] + 0.5;
+    let hard = controller.evaluate_authoritative(CompletedTick(4), &predicted, &auth);
+    assert_eq!(hard.zone, ReconcileZone::HardRollback);
+    assert!(hard.should_hard_rollback);
+    assert_eq!(hard.visual_offset_m[0], offset[0] + 0.5);
+    predicted.position_m[0] += 4.0;
+    assert_eq!(
+        controller
+            .evaluate_authoritative(CompletedTick(5), &predicted, &auth)
+            .visual_offset_m,
+        [0.0; 3]
+    );
+    predicted = auth;
+    predicted.linear_velocity_mps[1] = 0.1;
+    assert_eq!(
+        controller
+            .evaluate_authoritative(CompletedTick(6), &predicted, &auth)
+            .zone,
+        ReconcileZone::SoftReconcile
+    );
+    predicted = auth;
+    predicted.rotation_xyzw = [0.0, 0.0, 0.2, 0.9797959];
+    assert!(
+        controller
+            .evaluate_authoritative(CompletedTick(7), &predicted, &auth)
+            .should_hard_rollback
+    );
+    assert_eq!(controller.last_authoritative_tick(), Some(CompletedTick(7)));
+}
+
+#[test]
+fn batch_interpolation_skips_missing_tracks_and_reuses_output() {
+    let (_, mut client) = rooms(SchemaTable::new(), 1200);
+    let keys = [entity(2, 0), entity(3, 0), entity(1, 0)];
+    for key in [keys[0], keys[2]] {
+        for tick in 1..=2 {
+            assert!(client.interpolation_mut().push_sample(
+                key,
+                InterpTransformSample {
+                    tick: CompletedTick(tick),
+                    position_f64: [tick as f64, key.network_id.get() as f64, 0.0],
+                    ..Default::default()
+                }
+            ));
+        }
+    }
+    let mut out = Vec::with_capacity(2);
+    let ptr = out.as_ptr();
+    for _ in 0..2 {
+        client.sample_interpolated_batch(&keys, 3, 0.5, 0.016, &mut out);
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0].0, keys[0]);
+        assert_eq!(out[0].1.position_f64, [1.5, 2.0, 0.0]);
+        assert_eq!(out[1].0, keys[2]);
+        assert_eq!(out.as_ptr(), ptr);
+    }
+    client.sample_interpolated_batch(&[], 3, 0.5, 0.016, &mut out);
+    assert!(out.is_empty());
+}

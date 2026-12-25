@@ -12,7 +12,7 @@ use reelback_wire::{
 };
 
 use crate::identity::{EntityKey, SessionEntitySlot, SessionId};
-use crate::interp::SnapshotInterpolationBuffer;
+use crate::interp::{InterpOutput, SnapshotInterpolationBuffer};
 use crate::priority::{
     DecodedRecordAction, RecordApplyOutcome, ScopeLifecycleCmd, StateBatchDecodeScratch,
     StateBatchSink, WIRE_TAG_STATE_BATCH, WIRE_TAG_STATE_BATCH_COMPACT,
@@ -277,6 +277,26 @@ impl<D: TransportDriver> ClientRoom<D> {
     #[inline]
     pub fn interpolation_mut(&mut self) -> &mut SnapshotInterpolationBuffer {
         &mut self.interpolation
+    }
+
+    /// Samples available tracks in input order, reusing the caller's output allocation.
+    pub fn sample_interpolated_batch(
+        &self,
+        entities: &[EntityKey],
+        render_tick: u64,
+        render_frac: f32,
+        dt_secs: f32,
+        out: &mut Vec<(EntityKey, InterpOutput)>,
+    ) {
+        out.clear();
+        for &entity in entities {
+            if let Some(sample) =
+                self.interpolation
+                    .sample_at(entity, render_tick, render_frac, dt_secs)
+            {
+                out.push((entity, sample));
+            }
+        }
     }
 
     /// Returns whether `entity` is currently spawned in this client's scope.

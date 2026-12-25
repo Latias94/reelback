@@ -7,12 +7,13 @@ use alloc::collections::{BTreeMap, VecDeque};
 use alloc::vec;
 use alloc::vec::Vec;
 
+use reelback_wire::schema::MAX_FIELDS_PER_SCHEMA;
 use reelback_wire::{
     ComponentId, EncodeError, ReplicateShadow, SchemaTable, TypedComponent, ViewMask,
 };
 
 use crate::diagnostics::{TelemetryEvent, TelemetrySink};
-use crate::identity::{EntityKey, PeerId, SessionEntitySlot, SessionId};
+use crate::identity::{EntityKey, NetworkEntityId, PeerId, SessionEntitySlot, SessionId};
 use crate::priority::{
     MtuStateDatagramPacker, PriorityAccumulator, PriorityCandidate, ScopeLifecycleCmd,
     ScopedEntities, ScopedEntityPhase,
@@ -74,6 +75,100 @@ struct ServerPeerState {
     input_ack_dirty: bool,
 }
 
+struct ScopeDependencies {
+    entity_parents: BTreeMap<EntityKey, EntityKey>,
+    live_entity_by_net_id: BTreeMap<NetworkEntityId, EntityKey>,
+    auto_entity_ref_closure: bool,
+    ref_schema_indices: Vec<usize>,
+    visited: Vec<EntityKey>,
+    next: Vec<EntityKey>,
+}
+
+impl ScopeDependencies {
+    fn new(schemas: &SchemaTable) -> Self {
+        Self {
+            entity_parents: BTreeMap::new(),
+            live_entity_by_net_id: BTreeMap::new(),
+            auto_entity_ref_closure: true,
+            // Schemas are immutable. Probe only reference-bearing types, including
+            // components updated through shadow_mut().
+            ref_schema_indices: schemas
+                .schemas()
+                .iter()
+                .enumerate()
+                .filter_map(|(i, schema)| (schema.entity_ref_mask() != 0).then_some(i))
+                .collect(),
+            visited: Vec::new(),
+            next: Vec::new(),
+        }
+    }
+
+    /// Breadth-first expansion preserves the shortest path to each dependency across cycles.
+    fn expand(
+        &mut self,
+        visible: &mut Vec<(EntityKey, ViewMask)>,
+        despawned: &BTreeMap<EntityKey, u64>,
+        schemas: &SchemaTable,
+        shadow: &ShadowTable,
+    ) -> Result<(), EncodeError> {
+        let follow_refs = self.auto_entity_ref_closure && !self.ref_schema_indices.is_empty();
+        if visible.is_empty() || (self.entity_parents.is_empty() && !follow_refs) {
+            return Ok(());
+        }
+        self.visited.clear();
+        self.visited
+            .extend(visible.iter().map(|&(entity, _)| entity));
+        self.visited.sort_unstable();
+        self.visited.dedup();
+        let mut refs = [0; MAX_FIELDS_PER_SCHEMA];
+        let mut start = 0;
+        for _ in 0..8 {
+            self.next.clear();
+            for &(entity, _) in visible.iter().skip(start) {
+                if let Some(&parent) = self.entity_parents.get(&entity) {
+                    self.next.push(parent);
+                }
+                if !follow_refs {
+                    continue;
+                }
+                for &index in &self.ref_schema_indices {
+                    let schema = schemas
+                        .schemas()
+                        .get(index)
+                        .ok_or(EncodeError::InvalidSchema)?;
+                    let Some(words) = shadow.latest_words(entity, schema.id()) else {
+                        continue;
+                    };
+                    let count = schema.collect_entity_refs(words, &mut refs)?;
+                    for &raw in refs.iter().take(count) {
+                        if let Some(id) = NetworkEntityId::new(raw)
+                            && let Some(&target) = self.live_entity_by_net_id.get(&id)
+                        {
+                            self.next.push(target);
+                        }
+                    }
+                }
+            }
+            self.next.sort_unstable();
+            self.next.dedup();
+            start = visible.len();
+            for &target in &self.next {
+                if !despawned.contains_key(&target) && self.visited.binary_search(&target).is_err()
+                {
+                    visible.push((target, ViewMask::PUBLIC));
+                }
+            }
+            if visible.len() == start {
+                break;
+            }
+            self.visited
+                .extend(visible.iter().skip(start).map(|&(key, _)| key));
+            self.visited.sort_unstable();
+        }
+        Ok(())
+    }
+}
+
 /// Authoritative Sans-IO server room orchestrating [`TransportMux`], [`ShadowTable`],
 /// per-peer [`ScopedEntities`], [`PriorityAccumulator`], [`MtuStateDatagramPacker`], and the
 /// `Loading -> InGame` readiness + schema fingerprint fence (M4.4).
@@ -82,6 +177,9 @@ pub struct ServerRoom {
     mux: TransportMux,
     schemas: SchemaTable,
     shadow: ShadowTable,
+    dependencies: ScopeDependencies,
+    entity_groups: BTreeMap<EntityKey, u32>,
+    component_groups: BTreeMap<(EntityKey, ComponentId), u32>,
     /// Versioned despawn tombstones (`EntityKey -> monotonic seq`) preventing repeated
     /// `despawn -> upsert -> despawn` cycles from inflating the FIFO or evicting active tombstones
     /// (`TD-06`).
@@ -119,6 +217,9 @@ impl ServerRoom {
         Self {
             config,
             mux: TransportMux::new(),
+            dependencies: ScopeDependencies::new(&schemas),
+            entity_groups: BTreeMap::new(),
+            component_groups: BTreeMap::new(),
             schemas,
             shadow: ShadowTable::new(),
             globally_despawned: BTreeMap::new(),
@@ -176,6 +277,7 @@ impl ServerRoom {
     }
 
     /// Mutable access to the authoritative shared [`ShadowTable`].
+    /// Register new reference targets with a room upsert so the live ID index is updated.
     #[inline]
     pub fn shadow_mut(&mut self) -> &mut ShadowTable {
         &mut self.shadow
@@ -328,6 +430,57 @@ impl ServerRoom {
         self.mux.try_send(session, msg).map_err(|r| r.error)
     }
 
+    /// Includes the parent in the child's visible scope. Passing None removes the link.
+    pub fn set_entity_parent(&mut self, child: EntityKey, parent: Option<EntityKey>) {
+        if let Some(parent) = parent {
+            self.dependencies.entity_parents.insert(child, parent);
+        } else {
+            self.dependencies.entity_parents.remove(&child);
+        }
+    }
+
+    /// Returns the child's explicit parent, if any.
+    #[must_use]
+    pub fn entity_parent(&self, child: EntityKey) -> Option<EntityKey> {
+        self.dependencies.entity_parents.get(&child).copied()
+    }
+
+    /// Follows live entity references during scope expansion (enabled by default).
+    /// Explicit parent links remain active independently. Both share an eight-hop limit.
+    pub fn set_auto_entity_ref_closure(&mut self, enabled: bool) {
+        self.dependencies.auto_entity_ref_closure = enabled;
+    }
+
+    /// Overrides the entity's atomic group for one component. Zero clears the override.
+    pub fn set_replication_group(
+        &mut self,
+        entity: EntityKey,
+        component: ComponentId,
+        group_id: u32,
+    ) {
+        if group_id == 0 {
+            self.component_groups.remove(&(entity, component));
+        } else {
+            self.component_groups.insert((entity, component), group_id);
+        }
+    }
+
+    /// Sets the default group for current and future components. Zero clears the default.
+    pub fn set_entity_replication_group(&mut self, entity: EntityKey, group_id: u32) {
+        if group_id == 0 {
+            self.entity_groups.remove(&entity);
+        } else {
+            self.entity_groups.insert(entity, group_id);
+        }
+    }
+
+    fn mark_live(&mut self, entity: EntityKey) {
+        self.globally_despawned.remove(&entity);
+        self.dependencies
+            .live_entity_by_net_id
+            .insert(entity.network_id, entity);
+    }
+
     /// Encodes a typed `#[derive(Replicate)]` / [`ReplicateShadow`] component bound via
     /// [`TypedComponent<T>`] directly into a reused scratch buffer (zero heap allocations once
     /// warmed) and upserts it into the shared [`ShadowTable`].
@@ -351,7 +504,7 @@ impl ServerRoom {
             &self.replicated_words_scratch,
             is_sleeping,
         )?;
-        self.globally_despawned.remove(&entity);
+        self.mark_live(entity);
         Ok(rev)
     }
 
@@ -374,7 +527,7 @@ impl ServerRoom {
             raw_words,
             is_sleeping,
         )?;
-        self.globally_despawned.remove(&entity);
+        self.mark_live(entity);
         Ok(rev)
     }
 
@@ -383,6 +536,15 @@ impl ServerRoom {
     /// it in scope to `PendingDespawn` (or immediately cancels unsent `PendingSpawn` entries).
     pub fn despawn_entity(&mut self, entity: EntityKey) {
         self.shadow.remove_entity(entity);
+        let live = &mut self.dependencies.live_entity_by_net_id;
+        if live.get(&entity.network_id) == Some(&entity) {
+            live.remove(&entity.network_id);
+        }
+        self.dependencies
+            .entity_parents
+            .retain(|&child, parent| child != entity && *parent != entity);
+        self.entity_groups.remove(&entity);
+        self.component_groups.retain(|&(key, _), _| key != entity);
         let seq = self.next_despawn_seq;
         self.next_despawn_seq = seq.saturating_add(1);
         self.globally_despawned.insert(entity, seq);
@@ -665,6 +827,13 @@ impl ServerRoom {
                     .retain(|(e, _)| !self.globally_despawned.contains_key(e));
             }
 
+            self.dependencies.expand(
+                &mut self.visible_scratch,
+                &self.globally_despawned,
+                &self.schemas,
+                &self.shadow,
+            )?;
+
             // 2. Reconcile `ScopedEntities`, immediately cancelling any `PendingDespawn` whose
             //    `Spawn` was never transmitted to the peer.
             peer_state.scoped.sync_visible(&self.visible_scratch);
@@ -842,7 +1011,7 @@ impl ServerRoom {
             if self.datagram_buf.len() < peer_mtu {
                 self.datagram_buf.resize(peer_mtu, 0);
             }
-            let summary = self.packer.prepare_compact_for_peer(
+            let summary = self.packer.prepare_compact_grouped_for_peer(
                 &self.shadow,
                 &self.schemas,
                 &peer_state.replication,
@@ -852,6 +1021,13 @@ impl ServerRoom {
                 tick,
                 peer_mtu,
                 &mut self.datagram_buf,
+                |entity, component| {
+                    self.component_groups
+                        .get(&(entity, component))
+                        .or_else(|| self.entity_groups.get(&entity))
+                        .copied()
+                        .unwrap_or(0)
+                },
             )?;
 
             if summary.oversized_count > 0 {
