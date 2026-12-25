@@ -1,19 +1,44 @@
 //! Zero-physics Mode C `RoomRelayServer` driving any [`reelback_core::TransportDriver`]
 //! (including [`reelback_core::TransportMux`]).
 
-use alloc::collections::{BTreeMap, VecDeque};
+use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::vec::Vec;
 
 use reelback_core::{
-    BeforeFrame, DisconnectReason, KinematicSample, Lane, OutboundMessage, PeerId, PollBudget,
-    PollOutcome, RelayAuthorityTable, RelayConfig, RelayError, SendError, SessionId, Timestamp,
-    TransportDriver, TransportEvent,
+    BeforeFrame, DisconnectReason, EntityKey, KinematicSample, Lane, OutboundMessage, PeerId,
+    PollBudget, PollBudgetDecision, PollBudgetTracker, PollOutcome, RelayAuthorityTable,
+    RelayConfig, RelayError, SendError, SessionId, Timestamp, TransportDriver, TransportEvent,
 };
 
 use crate::protocol::{RelayWireMessage, decode_relay_message, encode_relay_message};
 
 /// Maximum queued reliable control messages per peer awaiting `WouldBlock` retry.
 const MAX_PENDING_CONTROL_PER_PEER: usize = 256;
+
+// Per tick, shared by all joining peers. Keep headroom for live control traffic.
+const SNAPSHOT_MESSAGES: usize = 64;
+const SNAPSHOT_BYTES: usize = 16 * 1024;
+
+#[derive(Default)]
+struct SnapshotCursor {
+    epoch: u32,
+    topology_sent: bool,
+    last_grant: Option<EntityKey>,
+    teleport_pending: bool,
+}
+
+impl SnapshotCursor {
+    fn covers(&self, message: &RelayWireMessage) -> bool {
+        match message {
+            RelayWireMessage::AuthorityGrant { binding } => Some(binding.entity) > self.last_grant,
+            RelayWireMessage::TeleportAuthorized { entity, .. } => {
+                Some(*entity) > self.last_grant
+                    || (self.teleport_pending && Some(*entity) == self.last_grant)
+            }
+            _ => false,
+        }
+    }
+}
 
 /// Diagnostic record emitted whenever the relay rejects an invalid or unauthorized peer message.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -46,7 +71,13 @@ pub struct RoomRelayServer {
     authority: RelayAuthorityTable,
     session_to_peer: BTreeMap<SessionId, PeerId>,
     peer_to_session: BTreeMap<PeerId, SessionId>,
-    pending_control: BTreeMap<PeerId, VecDeque<RelayWireMessage>>,
+    pending_control: BTreeMap<PeerId, VecDeque<(u32, OutboundMessage)>>,
+    // Registered entities are never removed from the authority table. This index allows
+    // range seeks without materializing a room-sized lease vector for every new peer.
+    registered: BTreeSet<EntityKey>,
+    snapshots: BTreeMap<PeerId, SnapshotCursor>,
+    recipients: Vec<PeerId>,
+    failures: BTreeMap<PeerId, SessionId>,
     last_pull_tick: Option<BeforeFrame>,
     next_peer_id: u32,
     stats: RelayServerStats,
@@ -65,6 +96,10 @@ impl RoomRelayServer {
             session_to_peer: BTreeMap::new(),
             peer_to_session: BTreeMap::new(),
             pending_control: BTreeMap::new(),
+            registered: BTreeSet::new(),
+            snapshots: BTreeMap::new(),
+            failures: BTreeMap::new(),
+            recipients: Vec::new(),
             last_pull_tick: None,
             next_peer_id: initial_owner.0.wrapping_add(1).max(1),
             stats: RelayServerStats::default(),
@@ -116,15 +151,15 @@ impl RoomRelayServer {
         }
         self.session_to_peer.insert(session, peer);
         self.peer_to_session.insert(peer, session);
-        let reassigned = self.authority.join_peer(peer);
-        if !reassigned.is_empty() {
-            let queue = self.pending_control.entry(peer).or_default();
-            for binding in reassigned {
-                if queue.len() < MAX_PENDING_CONTROL_PER_PEER {
-                    queue.push_back(RelayWireMessage::AuthorityGrant { binding });
-                }
-            }
-        }
+        // Reassignments on the first join are already included in the cursor.
+        self.authority.join_peer(peer);
+        self.snapshots.insert(
+            peer,
+            SnapshotCursor {
+                epoch: self.authority.topology_epoch(),
+                ..Default::default()
+            },
+        );
         Ok(())
     }
 
@@ -174,6 +209,7 @@ impl RoomRelayServer {
             }
         }
         self.pending_control.remove(&peer);
+        self.snapshots.remove(&peer);
         if !self.authority.is_peer_live(peer) {
             return;
         }
@@ -187,69 +223,116 @@ impl RoomRelayServer {
                     topology_epoch: epoch,
                     session_owner: new_owner,
                 },
-                now,
-                sim_tick,
             );
         }
-        for binding in report.released_entities {
-            let _ = self.broadcast(
-                driver,
-                None,
-                &RelayWireMessage::AuthorityGrant { binding },
-                now,
-                sim_tick,
-            );
+        for binding in report
+            .released_entities
+            .into_iter()
+            .chain(self.authority.expire_guest_leases(now, sim_tick))
+        {
+            let _ = self.broadcast(driver, None, &RelayWireMessage::AuthorityGrant { binding });
         }
     }
 
-    /// Sends current topology epoch, all active entity `AuthorityGrant`s, and active
-    /// `TeleportAuthorized` epochs to a newly connected peer so late joiners and empty-room
-    /// reconnects start with exact authority state.
-    fn sync_peer_snapshot<D: TransportDriver>(
+    fn drain_failures<D: TransportDriver>(
         &mut self,
         driver: &mut D,
-        peer: PeerId,
         now: Timestamp,
-        sim_tick: BeforeFrame,
+        tick: BeforeFrame,
     ) {
-        let sync = RelayWireMessage::TopologySync {
-            topology_epoch: self.authority.topology_epoch(),
-            session_owner: self.authority.session_owner(),
-        };
-        if !self.send_to_peer(driver, peer, &sync, now, sim_tick) {
-            return;
-        }
-        let snapshots: Vec<(reelback_core::AuthorityBinding, u32)> = self
-            .authority
-            .leases()
-            .map(|l| (l.binding, l.teleport_epoch))
-            .collect();
-        for (binding, teleport_epoch) in snapshots {
-            let entity = binding.entity;
-            if !self.send_to_peer(
-                driver,
-                peer,
-                &RelayWireMessage::AuthorityGrant { binding },
-                now,
-                sim_tick,
-            ) {
-                return;
-            }
-            if teleport_epoch > 0
-                && !self.send_to_peer(
+        while let Some((peer, session)) = self.failures.pop_first() {
+            if self.peer_to_session.get(&peer) == Some(&session) {
+                self.disconnect_peer(
                     driver,
                     peer,
-                    &RelayWireMessage::TeleportAuthorized {
-                        entity,
-                        teleport_epoch,
-                    },
+                    Some(DisconnectReason::TransportFault(9)),
                     now,
-                    sim_tick,
-                )
-            {
-                return;
+                    tick,
+                );
             }
         }
+    }
+
+    fn sync_peer_snapshots<D: TransportDriver>(
+        &mut self,
+        driver: &mut D,
+        budget: &mut PollBudgetTracker,
+    ) {
+        use core::ops::Bound::{Excluded, Unbounded};
+        let epoch = self.authority.topology_epoch();
+        let mut peers = core::mem::take(&mut self.recipients);
+        peers.clear();
+        peers.extend(self.snapshots.keys().copied());
+        for peer in peers.iter().copied() {
+            if budget.events_exhausted() {
+                break;
+            }
+            let Some(mut cursor) = self.snapshots.remove(&peer) else {
+                continue;
+            };
+            if cursor.epoch != epoch {
+                cursor = SnapshotCursor {
+                    epoch,
+                    ..Default::default()
+                };
+            }
+            let mut done = false;
+            while !self.pending_control.contains_key(&peer) {
+                let message = if !cursor.topology_sent {
+                    RelayWireMessage::TopologySync {
+                        topology_epoch: epoch,
+                        session_owner: self.authority.session_owner(),
+                    }
+                } else if cursor.teleport_pending {
+                    let Some(lease) = cursor.last_grant.and_then(|k| self.authority.lease(k))
+                    else {
+                        break;
+                    };
+                    RelayWireMessage::TeleportAuthorized {
+                        entity: lease.binding.entity,
+                        teleport_epoch: lease.teleport_epoch,
+                    }
+                } else {
+                    let start = cursor.last_grant.map_or(Unbounded, Excluded);
+                    let Some(&key) = self.registered.range((start, Unbounded)).next() else {
+                        done = true;
+                        break;
+                    };
+                    let Some(lease) = self.authority.lease(key) else {
+                        break;
+                    };
+                    RelayWireMessage::AuthorityGrant {
+                        binding: lease.binding,
+                    }
+                };
+                if budget.events_exhausted() {
+                    break;
+                }
+                let Ok(payload) = encode_relay_message(&message) else {
+                    break;
+                };
+                if budget.try_consume(payload.len()) != PollBudgetDecision::Accept {
+                    break;
+                }
+                if !self.send_to_peer(driver, peer, OutboundMessage::reliable_ordered(payload)) {
+                    break;
+                }
+                if let RelayWireMessage::AuthorityGrant { binding } = message {
+                    cursor.last_grant = Some(binding.entity);
+                    cursor.teleport_pending = self
+                        .authority
+                        .lease(binding.entity)
+                        .is_some_and(|l| l.teleport_epoch > 0);
+                } else {
+                    cursor.topology_sent = true;
+                    cursor.teleport_pending = false;
+                }
+            }
+            if !done {
+                self.snapshots.insert(peer, cursor);
+            }
+        }
+        self.recipients = peers;
     }
 
     /// Advances the relay server by flushing pending reliable control messages, enforcing
@@ -264,7 +347,17 @@ impl RoomRelayServer {
         budget: PollBudget,
     ) -> PollOutcome {
         // 0. Retry any reliable control frames deferred by transient `WouldBlock`.
-        self.flush_pending_controls(driver, now, sim_tick);
+        let elapsed_sim_ticks = self
+            .last_pull_tick
+            .map_or(1, |prev| sim_tick.get().saturating_sub(prev.get()));
+        self.authority
+            .decay_pulls_without_emit(elapsed_sim_ticks.saturating_sub(1));
+        let mut snapshot_budget = PollBudgetTracker::new(PollBudget {
+            max_events: budget.max_events.min(SNAPSHOT_MESSAGES),
+            max_bytes: budget.max_bytes.min(SNAPSHOT_BYTES),
+        });
+        self.flush_pending_controls(driver, &mut snapshot_budget);
+        self.drain_failures(driver, now, sim_tick);
 
         // 1. Evict stalled peers if `TopologyBarrier` exceeded `topology_barrier_timeout_us`.
         let timeout_report = self.authority.poll_barrier_timeout(now, sim_tick);
@@ -275,6 +368,7 @@ impl RoomRelayServer {
                 .saturating_add(timeout_report.evicted_peers.len() as u64);
             for evicted in timeout_report.evicted_peers {
                 self.pending_control.remove(&evicted);
+                self.snapshots.remove(&evicted);
                 if let Some(sess) = self.peer_to_session.remove(&evicted) {
                     if self.session_to_peer.get(&sess) == Some(&evicted) {
                         self.session_to_peer.remove(&sess);
@@ -291,33 +385,21 @@ impl RoomRelayServer {
                         topology_epoch: epoch,
                         session_owner: new_owner,
                     },
-                    now,
-                    sim_tick,
                 );
             }
             for binding in timeout_report.released_entities {
-                let _ = self.broadcast(
-                    driver,
-                    None,
-                    &RelayWireMessage::AuthorityGrant { binding },
-                    now,
-                    sim_tick,
-                );
+                let _ = self.broadcast(driver, None, &RelayWireMessage::AuthorityGrant { binding });
             }
         }
 
+        self.drain_failures(driver, now, sim_tick);
         // 2. Auto-release expired guest leases back to `session_owner` and broadcast new epochs.
         let expired = self.authority.expire_guest_leases(now, sim_tick);
         for binding in expired {
-            let _ = self.broadcast(
-                driver,
-                None,
-                &RelayWireMessage::AuthorityGrant { binding },
-                now,
-                sim_tick,
-            );
+            let _ = self.broadcast(driver, None, &RelayWireMessage::AuthorityGrant { binding });
         }
 
+        self.drain_failures(driver, now, sim_tick);
         // 3. Poll transport events reusing `self.event_scratch` allocation capacity.
         self.event_scratch.clear();
         let mut outcome = driver.poll(now, &mut self.event_scratch, budget);
@@ -326,42 +408,15 @@ impl RoomRelayServer {
         for ev in events.drain(..) {
             match ev {
                 TransportEvent::Connected { session, .. } => {
-                    let (peer, reassigned) =
-                        if let Some(&existing) = self.session_to_peer.get(&session) {
-                            let reassigned = if !self.authority.is_peer_live(existing) {
-                                self.authority.join_peer(existing)
-                            } else {
-                                Vec::new()
-                            };
-                            (existing, reassigned)
+                    if !self.session_to_peer.contains_key(&session) {
+                        let peer = if self.session_to_peer.is_empty() {
+                            Some(self.authority.session_owner())
                         } else {
-                            let preferred = self.authority.session_owner();
-                            let assigned = if self.session_to_peer.is_empty()
-                                && !self.authority.is_peer_live(preferred)
-                            {
-                                preferred
-                            } else if let Some(pid) = self.alloc_peer_id() {
-                                pid
-                            } else {
-                                driver.disconnect(session, DisconnectReason::TransportFault(8));
-                                continue;
-                            };
-                            self.session_to_peer.insert(session, assigned);
-                            self.peer_to_session.insert(assigned, session);
-                            let reassigned = self.authority.join_peer(assigned);
-                            (assigned, reassigned)
+                            self.alloc_peer_id()
                         };
-                    // Sync complete room topology + existing authority bindings to the new peer.
-                    self.sync_peer_snapshot(driver, peer, now, sim_tick);
-                    // Broadcast any empty-room reassignments to other peers if any exist.
-                    for binding in reassigned {
-                        let _ = self.broadcast(
-                            driver,
-                            Some(peer),
-                            &RelayWireMessage::AuthorityGrant { binding },
-                            now,
-                            sim_tick,
-                        );
+                        if peer.is_none_or(|id| self.bind_session_peer(session, id).is_err()) {
+                            driver.disconnect(session, DisconnectReason::TransportFault(8));
+                        }
                     }
                 }
                 TransportEvent::Disconnected { session, .. } => {
@@ -387,35 +442,39 @@ impl RoomRelayServer {
                 TransportEvent::Connecting { .. } | TransportEvent::PayloadLimitsChanged { .. } => {
                 }
             }
+            self.drain_failures(driver, now, sim_tick);
         }
         self.event_scratch = events;
+        self.sync_peer_snapshots(driver, &mut snapshot_budget);
+        outcome.merge(PollOutcome {
+            blocked_event_min_bytes: snapshot_budget.blocked_event_min_bytes(),
+            ..Default::default()
+        });
+        self.drain_failures(driver, now, sim_tick);
 
-        // 4. Advance collaborator pull TTL strictly by simulation tick `BeforeFrame` (never
-        //    double-decaying when `tick()` is polled multiple times within the same `BeforeFrame`).
-        let elapsed_sim_ticks = match self.last_pull_tick {
-            None => 1u64,
-            Some(prev) if sim_tick.get() > prev.get() => sim_tick.get() - prev.get(),
-            Some(_) => 0u64,
-        };
         if elapsed_sim_ticks > 0 {
             self.last_pull_tick = Some(sim_tick);
-            let pull_batches = self
-                .authority
-                .tick_and_collect_owner_pulls_for_ticks(elapsed_sim_ticks);
+            let pull_batches = self.authority.tick_and_collect_owner_pulls();
             for batch in pull_batches {
                 let fwd = RelayWireMessage::CollaboratorPull {
                     entity: batch.entity,
                     pull_xyz: batch.pull_xyz,
                     ttl_ticks: batch.ttl_ticks,
                 };
-                if self.send_to_peer(driver, batch.owner, &fwd, now, sim_tick) {
+                if let Ok(payload) = encode_relay_message(&fwd)
+                    && self.send_to_peer(
+                        driver,
+                        batch.owner,
+                        OutboundMessage::fast_input(payload, None),
+                    )
+                {
                     self.stats.forwarded_pulls = self.stats.forwarded_pulls.saturating_add(1);
                 }
             }
         }
 
         // Report pending control retries, barrier timeout, and earliest guest lease expiry.
-        if self.pending_control.values().any(|q| !q.is_empty()) {
+        if !self.snapshots.is_empty() || !self.pending_control.is_empty() {
             outcome.has_pending_work = true;
         }
         if let Some(started) = self.authority.barrier().started_at() {
@@ -450,12 +509,11 @@ impl RoomRelayServer {
                     .register_entity(entity, peer, sim_tick, Some(position_m), now)
                 {
                     Ok(binding) => {
+                        self.registered.insert(entity);
                         let _ = self.broadcast(
                             driver,
                             None,
                             &RelayWireMessage::AuthorityGrant { binding },
-                            now,
-                            sim_tick,
                         );
                     }
                     Err(err) => self.record_reject(peer, err),
@@ -471,8 +529,6 @@ impl RoomRelayServer {
                             driver,
                             None,
                             &RelayWireMessage::AuthorityGrant { binding },
-                            now,
-                            sim_tick,
                         );
                     }
                     Err(err) => self.record_reject(peer, err),
@@ -488,8 +544,6 @@ impl RoomRelayServer {
                             driver,
                             None,
                             &RelayWireMessage::AuthorityGrant { binding },
-                            now,
-                            sim_tick,
                         );
                     }
                     Err(err) => self.record_reject(peer, err),
@@ -505,8 +559,6 @@ impl RoomRelayServer {
                                 entity,
                                 teleport_epoch,
                             },
-                            now,
-                            sim_tick,
                         );
                     }
                     Err(err) => self.record_reject(peer, err),
@@ -524,8 +576,6 @@ impl RoomRelayServer {
                                     driver,
                                     None,
                                     &RelayWireMessage::AuthorityGrant { binding },
-                                    now,
-                                    sim_tick,
                                 );
                             }
                         }
@@ -559,7 +609,7 @@ impl RoomRelayServer {
                             position_m,
                             payload,
                         };
-                        if self.broadcast(driver, Some(peer), &fwd, now, sim_tick) > 0 {
+                        if self.broadcast(driver, Some(peer), &fwd) > 0 {
                             self.stats.forwarded_states =
                                 self.stats.forwarded_states.saturating_add(1);
                         }
@@ -598,49 +648,35 @@ impl RoomRelayServer {
     fn flush_pending_controls<D: TransportDriver>(
         &mut self,
         driver: &mut D,
-        now: Timestamp,
-        sim_tick: BeforeFrame,
+        budget: &mut PollBudgetTracker,
     ) {
-        let peers: Vec<PeerId> = self.pending_control.keys().copied().collect();
-        for peer in peers {
-            let Some(&session) = self.peer_to_session.get(&peer) else {
-                self.pending_control.remove(&peer);
-                continue;
+        let epoch = self.authority.topology_epoch();
+        self.pending_control.retain(|peer, queue| {
+            let Some(&session) = self.peer_to_session.get(peer) else {
+                return false;
             };
-            let mut fatal_error = false;
-            let mut empty_queue = false;
-            if let Some(queue) = self.pending_control.get_mut(&peer) {
-                while let Some(msg) = queue.front() {
-                    let Ok(bytes) = encode_relay_message(msg) else {
-                        let _ = queue.pop_front();
-                        continue;
-                    };
-                    let out = OutboundMessage::reliable_ordered(bytes);
-                    match driver.try_send(session, out) {
-                        Ok(()) => {
-                            let _ = queue.pop_front();
-                        }
-                        Err(rej) if rej.error == SendError::WouldBlock => break,
-                        Err(_) => {
-                            fatal_error = true;
-                            break;
-                        }
-                    }
+            while let Some((tag, message)) = queue.pop_front() {
+                if tag != epoch {
+                    continue;
                 }
-                empty_queue = queue.is_empty();
+                // A joining peer's FIFO and cursor share one allowance, including retries.
+                if self.snapshots.contains_key(peer)
+                    && budget.try_consume(message.payload.len()) != PollBudgetDecision::Accept
+                {
+                    queue.push_front((tag, message));
+                    return true;
+                }
+                if let Err(rejected) = driver.try_send(session, message) {
+                    if rejected.error == SendError::WouldBlock {
+                        queue.push_front((tag, rejected.message));
+                        return true;
+                    }
+                    self.failures.insert(*peer, session);
+                    return false;
+                }
             }
-            if fatal_error {
-                self.disconnect_peer(
-                    driver,
-                    peer,
-                    Some(DisconnectReason::TransportFault(9)),
-                    now,
-                    sim_tick,
-                );
-            } else if empty_queue {
-                self.pending_control.remove(&peer);
-            }
-        }
+            false
+        });
     }
 
     fn broadcast<D: TransportDriver>(
@@ -648,102 +684,81 @@ impl RoomRelayServer {
         driver: &mut D,
         exclude: Option<PeerId>,
         msg: &RelayWireMessage,
-        now: Timestamp,
-        sim_tick: BeforeFrame,
     ) -> usize {
-        let peers: Vec<PeerId> = self.peer_to_session.keys().copied().collect();
-        let mut sent = 0usize;
-        for peer in peers {
-            if exclude == Some(peer) {
+        let Ok(payload) = encode_relay_message(msg) else {
+            return 0;
+        };
+        let out = if msg.required_lane() == Lane::ReliableOrdered {
+            OutboundMessage::reliable_ordered(payload)
+        } else {
+            OutboundMessage::fast_snapshot(payload, None)
+        };
+        let mut peers = core::mem::take(&mut self.recipients);
+        peers.clear();
+        peers.extend(self.peer_to_session.keys().copied());
+        let mut sent = 0;
+        for peer in peers.iter().copied() {
+            if exclude == Some(peer) || self.failures.contains_key(&peer) {
                 continue;
             }
-            if self.send_to_peer(driver, peer, msg, now, sim_tick) {
+            if let RelayWireMessage::TopologySync { topology_epoch, .. } = msg {
+                // An interrupted cursor or stale FIFO may contain the only copy of a grant.
+                // Rebuild from current leases after sending the new epoch header.
+                if self.pending_control.remove(&peer).is_some()
+                    || self.snapshots.contains_key(&peer)
+                {
+                    self.snapshots.insert(
+                        peer,
+                        SnapshotCursor {
+                            epoch: *topology_epoch,
+                            topology_sent: true,
+                            ..Default::default()
+                        },
+                    );
+                }
+            } else if self
+                .snapshots
+                .get(&peer)
+                .is_some_and(|cursor| cursor.covers(msg))
+            {
+                continue;
+            }
+            if self.send_to_peer(driver, peer, out.clone()) {
                 sent += 1;
             }
         }
+        self.recipients = peers;
         sent
     }
 
-    /// Sends `msg` to `peer`, returning `true` if successfully enqueued to transport or deferred in
-    /// the bounded reliable-control retry queue. Permanent Lane-2 control failures or retry-queue
-    /// overflow invoke [`Self::disconnect_peer`] atomically so authority tables never retain ghosts.
     fn send_to_peer<D: TransportDriver>(
         &mut self,
         driver: &mut D,
         peer: PeerId,
-        msg: &RelayWireMessage,
-        now: Timestamp,
-        sim_tick: BeforeFrame,
+        mut out: OutboundMessage,
     ) -> bool {
         let Some(&session) = self.peer_to_session.get(&peer) else {
             return false;
         };
-        let lane = msg.required_lane();
-        if lane == Lane::ReliableOrdered
-            && self
-                .pending_control
-                .get(&peer)
-                .is_some_and(|q| !q.is_empty())
-        {
-            // Preserve strict FIFO ordering on Lane 2 when earlier control frames await retry.
-            let queue = self.pending_control.entry(peer).or_default();
-            if queue.len() < MAX_PENDING_CONTROL_PER_PEER {
-                queue.push_back(msg.clone());
-                return true;
-            }
-            self.disconnect_peer(
-                driver,
-                peer,
-                Some(DisconnectReason::TransportFault(9)),
-                now,
-                sim_tick,
-            );
-            return false;
+        if out.lane != Lane::ReliableOrdered {
+            return driver.try_send(session, out).is_ok();
         }
-        let Ok(bytes) = encode_relay_message(msg) else {
-            return false;
-        };
-        let out = match lane {
-            Lane::UnreliableFast => {
-                if matches!(msg, RelayWireMessage::StateUpdate { .. }) {
-                    OutboundMessage::fast_snapshot(bytes, None)
-                } else {
-                    OutboundMessage::fast_input(bytes, None)
+        if !self.pending_control.contains_key(&peer) {
+            match driver.try_send(session, out) {
+                Ok(()) => return true,
+                Err(rej) if rej.error == SendError::WouldBlock => out = rej.message,
+                Err(_) => {
+                    self.failures.insert(peer, session);
+                    return false;
                 }
             }
-            Lane::ReliableBulk => OutboundMessage::reliable_bulk(bytes),
-            Lane::ReliableOrdered => OutboundMessage::reliable_ordered(bytes),
-        };
-        match driver.try_send(session, out) {
-            Ok(()) => true,
-            Err(rej) if lane == Lane::ReliableOrdered && rej.error == SendError::WouldBlock => {
-                let queue = self.pending_control.entry(peer).or_default();
-                if queue.len() < MAX_PENDING_CONTROL_PER_PEER {
-                    queue.push_back(msg.clone());
-                    true
-                } else {
-                    self.disconnect_peer(
-                        driver,
-                        peer,
-                        Some(DisconnectReason::TransportFault(9)),
-                        now,
-                        sim_tick,
-                    );
-                    false
-                }
-            }
-            Err(_) if lane == Lane::ReliableOrdered => {
-                // Permanent Lane-2 structural control failure: fail closed and migrate ownership.
-                self.disconnect_peer(
-                    driver,
-                    peer,
-                    Some(DisconnectReason::TransportFault(9)),
-                    now,
-                    sim_tick,
-                );
-                false
-            }
-            Err(_) => false,
         }
+        let queue = self.pending_control.entry(peer).or_default();
+        if queue.len() >= MAX_PENDING_CONTROL_PER_PEER {
+            self.failures.insert(peer, session);
+            return false;
+        }
+        queue.push_back((self.authority.topology_epoch(), out));
+        true
     }
 }

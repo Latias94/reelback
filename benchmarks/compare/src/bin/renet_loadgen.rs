@@ -1,7 +1,8 @@
 //! Real UDP competitor load generator using `renet 2.0.1` + `renet_netcode 2.0.1` matching
-//! `reelback_loadgen`'s exact workload (24 clients @ 60 Hz unreliable inputs + reliable ordered
+//! `reelback_loadgen`'s exact workload (24 clients at 16 ms per tick, unreliable inputs + reliable ordered
 //! RTT echoes) so both can be compared apples-to-apples inside Linux kernel `tc netem`.
 
+use std::collections::BTreeSet;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -59,9 +60,7 @@ fn main() {
     struct ClientEntry {
         client: RenetClient,
         transport: NetcodeClientTransport,
-        ordered_sent: usize,
-        ordered_echoed: usize,
-        fast_sent: usize,
+        pending: BTreeSet<u32>,
     }
 
     let mut clients: Vec<ClientEntry> = Vec::with_capacity(clients_n);
@@ -79,9 +78,7 @@ fn main() {
         clients.push(ClientEntry {
             client,
             transport,
-            ordered_sent: 0,
-            ordered_echoed: 0,
-            fast_sent: 0,
+            pending: BTreeSet::new(),
         });
     }
 
@@ -89,8 +86,8 @@ fn main() {
     let mut last_tick = t0;
     let mut server_connected_count = 0usize;
 
-    // 1. Handshake all clients (generous 10s ceiling for impaired netem links).
-    let connect_deadline = Instant::now() + Duration::from_secs(10);
+    // 1. Handshake all clients (generous 30s ceiling for impaired netem links).
+    let connect_deadline = Instant::now() + Duration::from_secs(30);
     while (server_connected_count < clients_n || clients.iter().any(|c| !c.client.is_connected()))
         && Instant::now() < connect_deadline
     {
@@ -110,9 +107,9 @@ fn main() {
         for c in &mut clients {
             c.client.update(dt);
             c.transport.update(dt, &mut c.client).unwrap();
-            let _ = c.transport.send_packets(&mut c.client);
+            c.transport.send_packets(&mut c.client).unwrap();
         }
-        std::thread::sleep(Duration::from_millis(pace_ms.max(4)));
+        std::thread::sleep(Duration::from_millis(1));
     }
     let connect_ms = t0.elapsed().as_secs_f64() * 1000.0;
     assert_eq!(
@@ -120,8 +117,9 @@ fn main() {
         "expected all {clients_n} renet clients to connect"
     );
 
-    // 2. Drive `ticks` at `pace_ms` (strict 60 Hz cadence: one update + send_packets per tick,
-    // matching a real game loop and `reelback_loadgen`'s tick cadence without flooding netem queues).
+    assert!(clients_n > 0 && ticks > 0 && u32::try_from(ticks).is_ok());
+    assert!(clients.iter().all(|c| c.client.is_connected()));
+    assert_eq!(server.clients_id().len(), clients_n);
     let mut rtt_us_samples: Vec<u64> = Vec::new();
     let mut server_fast_rx = 0usize;
     let mut server_ordered_rx = 0usize;
@@ -130,21 +128,22 @@ fn main() {
     let mut total_ordered_echoed = 0usize;
 
     let run_start = Instant::now();
-    for tick in 0..ticks {
-        let target_time = run_start + Duration::from_millis(tick as u64 * pace_ms);
-        let now_before = Instant::now();
-        if target_time > now_before {
-            std::thread::sleep(target_time - now_before);
-        }
-
+    let mut tick = 0usize;
+    let mut next_tick = run_start;
+    let mut snapshots = 0usize;
+    loop {
         let now = Instant::now();
         let dt = now.saturating_duration_since(last_tick);
         last_tick = now;
 
-        // Server receives & echoes on 60 Hz tick.
+        let active = tick < ticks && now >= next_tick;
         server.update(dt);
         server_transport.update(dt, &mut server).unwrap();
         for cid in server.clients_id() {
+            if active {
+                server.send_message(cid, DefaultChannel::Unreliable, vec![0x55u8; 96]);
+                snapshots += 1;
+            }
             while server
                 .receive_message(cid, DefaultChannel::Unreliable)
                 .is_some()
@@ -163,76 +162,67 @@ fn main() {
         for (idx, c) in clients.iter_mut().enumerate() {
             c.client.update(dt);
             c.transport.update(dt, &mut c.client).unwrap();
+            while c
+                .client
+                .receive_message(DefaultChannel::Unreliable)
+                .is_some()
+            {}
             while let Some(echo) = c.client.receive_message(DefaultChannel::ReliableOrdered) {
                 if echo.len() >= 16 && &echo[0..4] == b"PING" {
                     let sent_us = u64::from_le_bytes(echo[8..16].try_into().unwrap());
                     rtt_us_samples.push(now_us.saturating_sub(sent_us));
-                    c.ordered_echoed += 1;
+                    let seq = u32::from_le_bytes(echo[4..8].try_into().unwrap());
+                    assert!(
+                        c.pending.remove(&seq),
+                        "duplicate or unexpected ordered echo"
+                    );
                     total_ordered_echoed += 1;
                 }
             }
 
+            if !active {
+                c.transport.send_packets(&mut c.client).unwrap();
+                continue;
+            }
             let mut fast = vec![0u8; 48];
             fast[0..8].copy_from_slice(&(tick as u64).to_le_bytes());
             fast[8..16].copy_from_slice(&(idx as u64).to_le_bytes());
             c.client.send_message(DefaultChannel::Unreliable, fast);
-            c.fast_sent += 1;
+
             total_fast_sent += 1;
 
-            if tick % 5 == 0 {
-                let mut ping = vec![0u8; 24];
+            if tick.is_multiple_of(6) {
+                let mut ping = vec![0u8; 32];
                 ping[0..4].copy_from_slice(b"PING");
                 ping[4..8].copy_from_slice(&(tick as u32).to_le_bytes());
                 ping[8..16].copy_from_slice(&now_us.to_le_bytes());
                 c.client.send_message(DefaultChannel::ReliableOrdered, ping);
-                c.ordered_sent += 1;
+                c.pending.insert(tick as u32);
                 total_ordered_sent += 1;
             }
-            let _ = c.transport.send_packets(&mut c.client);
+            c.transport.send_packets(&mut c.client).unwrap();
         }
+        if active {
+            tick += 1;
+            next_tick = run_start + Duration::from_millis(tick as u64 * pace_ms);
+        }
+        let deadline = if tick == ticks && now >= next_tick {
+            let deadline = next_tick + Duration::from_secs(25);
+            if clients.iter().all(|c| c.pending.is_empty()) || now >= deadline {
+                break;
+            }
+            deadline
+        } else {
+            next_tick
+        };
+        std::thread::sleep(
+            Duration::from_millis(1).min(deadline.saturating_duration_since(Instant::now())),
+        );
     }
-
-    // 3. Drain in-flight reliable ordered echoes at the same 60 Hz cadence up to 5s ceiling.
-    let drain_deadline = Instant::now() + Duration::from_secs(5);
-    while total_ordered_echoed < total_ordered_sent && Instant::now() < drain_deadline {
-        std::thread::sleep(Duration::from_millis(pace_ms.max(4)));
-        let now = Instant::now();
-        let dt = now.saturating_duration_since(last_tick);
-        last_tick = now;
-
-        server.update(dt);
-        server_transport.update(dt, &mut server).unwrap();
-        for cid in server.clients_id() {
-            while server
-                .receive_message(cid, DefaultChannel::Unreliable)
-                .is_some()
-            {
-                server_fast_rx += 1;
-            }
-            while let Some(msg) = server.receive_message(cid, DefaultChannel::ReliableOrdered) {
-                server_ordered_rx += 1;
-                server.send_message(cid, DefaultChannel::ReliableOrdered, msg);
-            }
-        }
-        server_transport.send_packets(&mut server);
-
-        let now_us = t0.elapsed().as_micros() as u64;
-        for c in &mut clients {
-            c.client.update(dt);
-            c.transport.update(dt, &mut c.client).unwrap();
-            while let Some(echo) = c.client.receive_message(DefaultChannel::ReliableOrdered) {
-                if echo.len() >= 16 && &echo[0..4] == b"PING" {
-                    let sent_us = u64::from_le_bytes(echo[8..16].try_into().unwrap());
-                    rtt_us_samples.push(now_us.saturating_sub(sent_us));
-                    c.ordered_echoed += 1;
-                    total_ordered_echoed += 1;
-                }
-            }
-            let _ = c.transport.send_packets(&mut c.client);
-        }
-    }
-
-    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    let elapsed_ms = run_start.elapsed().as_secs_f64() * 1000.0;
+    let msgs_per_sec =
+        (server_fast_rx + 2 * server_ordered_rx + snapshots) as f64 * 1000.0 / elapsed_ms;
+    assert!(!rtt_us_samples.is_empty(), "no samples");
     rtt_us_samples.sort_unstable();
     let p50_ms = percentile(&rtt_us_samples, 0.50) / 1000.0;
     let p95_ms = percentile(&rtt_us_samples, 0.95) / 1000.0;
@@ -250,7 +240,7 @@ fn main() {
 
     println!("=== Renet 2.0.1 + Netcode UDP Loadgen Report ===");
     println!(
-        "clients={clients_n} ticks={ticks} pace_ms={pace_ms} connect={connect_ms:.1} ms total={elapsed_ms:.1} ms"
+        "clients={clients_n} ticks={ticks} pace_ms={pace_ms} connect={connect_ms:.1} ms gameplay+drain={elapsed_ms:.1} ms throughput={msgs_per_sec:.1} msg/s"
     );
     println!("unreliable_fast: sent={total_fast_sent} server_rx={server_fast_rx} ({fast_pct:.1}%)");
     println!(
@@ -263,7 +253,7 @@ fn main() {
 
     if let Some(path) = json_path {
         let json = format!(
-            "{{\n  \"contender\": \"renet_2_0_1_udp\",\n  \"clients\": {clients_n},\n  \"ticks\": {ticks},\n  \"pace_ms\": {pace_ms},\n  \"connect_ms\": {connect_ms:.3},\n  \"elapsed_ms\": {elapsed_ms:.3},\n  \"fast_sent\": {total_fast_sent},\n  \"fast_server_rx\": {server_fast_rx},\n  \"ordered_sent\": {total_ordered_sent},\n  \"ordered_echoed\": {total_ordered_echoed},\n  \"rtt_p50_ms\": {p50_ms:.3},\n  \"rtt_p95_ms\": {p95_ms:.3},\n  \"rtt_p99_ms\": {p99_ms:.3}\n}}\n"
+            "{{\n  \"contender\": \"renet_2_0_1_udp\",\n  \"clients\": {clients_n},\n  \"ticks\": {ticks},\n  \"pace_ms\": {pace_ms},\n  \"connect_ms\": {connect_ms:.3},\n  \"elapsed_ms\": {elapsed_ms:.3},\n  \"msgs_per_sec\": {msgs_per_sec:.1},\n  \"fast_sent\": {total_fast_sent},\n  \"fast_server_rx\": {server_fast_rx},\n  \"ordered_sent\": {total_ordered_sent},\n  \"ordered_echoed\": {total_ordered_echoed},\n  \"rtt_p50_ms\": {p50_ms:.3},\n  \"rtt_p95_ms\": {p95_ms:.3},\n  \"rtt_p99_ms\": {p99_ms:.3}\n}}\n"
         );
         std::fs::write(&path, json).expect("write json report");
     }

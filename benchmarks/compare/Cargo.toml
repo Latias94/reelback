@@ -15,7 +15,9 @@ reelback-wire = { path = "../../crates/reelback-wire", features = ["std", "verim
 reelback-core = { path = "../../crates/reelback-core", features = ["std", "verim"] }
 reelback-baryx = { path = "../../crates/reelback-baryx", features = ["std", "3d", "f64-world"] }
 reelback-stress = { path = "../../crates/reelback-stress" }
-baryx-3d = { version = "0.2.0", features = ["std", "f64-world"] }
+baryx-3d = { version = "0.3.0", features = ["std", "f64-world"] }
+baryx-character = "0.3.0"
+baryx-vehicle = "0.3.0"
 bincode = { version = "2.0.1", features = ["serde", "derive"] }
 bitcode = { version = "0.6.9", features = ["derive", "serde"] }
 postcard = { version = "1.2.0", features = ["use-std"] }

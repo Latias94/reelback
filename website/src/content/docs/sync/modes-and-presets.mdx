@@ -3,6 +3,8 @@ title: Sync Modes & Presets
 description: Mode A Deterministic Rollback, Mode B Authoritative State, and Mode C Shared Relay Authority.
 ---
 
+[简体中文](/reelback/zh-cn/sync/modes-and-presets/)
+
 Reelback unifies the three real-time multiplayer architectures behind one `#![no_std]` kernel so
 studios never have to rewrite their wire codec or transport layer when game modes diverge:
 
@@ -10,14 +12,16 @@ studios never have to rewrite their wire codec or transport layer when game mode
 | --- | --- | --- | --- |
 | **Typical player count** | 2–8 | 2–128 | 2–16 co-op |
 | **Server runs physics?** | Optional / P2P | Yes (authoritative) | **No** (zero-physics relay) |
-| **AOI & Fog of War** | Full-world visibility | Full `DualRadiusInterest` + `ViewMask` | Full `DualRadiusInterest` |
-| **Late-join / Hot-join** | `PortableCheckpoint` (`BARYXWLD v1`) | Native Spawn + Full state | Lease sync + checkpoint |
+| **AOI & Fog of War** | Full-world visibility | Full `DualRadiusInterest` + `ViewMask` | Host-composed interest filtering |
+| **Late-join / Hot-join** | `PortableCheckpoint` (`BARYXWLD v1`) | Native Spawn + Full state | Topology and leases, host transfers checkpoint |
 | **Float drift tolerance** | Bit-exact required (`verim` + `baryx`) | Short-window prediction + authoritative correction | Kinematic envelope sentinel |
 
 ## Mode C Zero-Physics Co-op Relay
 
-Run dozens of physics co-op rooms on a single cheap relay core without compiling a physics engine
-into the server:
+`RoomRelayServer` synchronizes topology, authority grants and teleport epochs. It manages
+lease expiry and owner failover. Its default fanout covers the room. Hosts can compose
+`DualRadiusInterest` in their own routing layer and must arrange checkpoint capture,
+transfer and restoration for physics or gameplay state.
 
 ```rust
 use reelback::RelayPreset;

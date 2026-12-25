@@ -1,11 +1,17 @@
 ---
 title: Quickstart Room
-description: Wire a Listen-Server host and remote weak-WiFi client inside one ServerRoom TransportMux.
+description: Wire a Listen-Server host and remote simulated LAN client inside one ServerRoom TransportMux.
 ---
+
+[简体中文](/reelback/zh-cn/getting-started/quickstart-room/)
 
 `ServerRoom` and `ClientRoom` compose Reelback's `TransportMux`, `ShadowTable`, `ScopedEntities`,
 `PriorityAccumulator`, `MtuStateDatagramPacker`, `SnapshotInterpolationBuffer`, and
-`Loading -> InGame` BLAKE3 schema verification fence into one Sans-IO tick loop.
+`Loading -> Entering -> InGame` BLAKE3 schema verification fence into one Sans-IO tick loop.
+
+After loading assets, call `signal_in_game()` once. The client moves from `PeerStage::Loading`
+to `PeerStage::Entering` and waits for the server's schema check. Start sending inputs and app
+messages when `ClientRoomEvent::InGameConfirmed` changes the stage to `PeerStage::InGame`.
 
 ```rust
 use reelback::core::{
@@ -40,7 +46,7 @@ fn main() {
     let mut schemas = SchemaTable::new();
     schemas.register(schema).unwrap();
 
-    // Mix Listen-Server Host (InMemory) + Remote Player (impaired SimNetwork) in ONE ServerRoom!
+    // Mix Listen-Server Host (InMemory) + Remote Player (LAN SimNetwork) in ONE ServerRoom!
     let mem = InMemoryServerDriver::new(InMemoryConfig::default(), SequentialAuthHook::default());
     let connector = mem.connector();
 
@@ -101,6 +107,8 @@ fn main() {
             .unwrap();
     }
 
+    assert_eq!(host.stage(), reelback::core::PeerStage::InGame);
+    assert_eq!(remote.stage(), reelback::core::PeerStage::InGame);
     assert_eq!(server.in_game_peer_count(), 2);
     assert!(host.is_entity_spawned(ent));
     assert!(remote.is_entity_spawned(ent));

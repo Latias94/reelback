@@ -61,8 +61,12 @@ pub trait BaryxSimDriver2d {
     }
 
     /// Decodes optional external 2D controller state from a portable checkpoint trailer.
-    fn decode_extra(&mut self, _bytes: &[u8]) -> Result<(), BaryxError> {
-        Ok(())
+    fn decode_extra(&mut self, bytes: &[u8]) -> Result<(), BaryxError> {
+        if bytes.is_empty() {
+            Ok(())
+        } else {
+            Err(BaryxError::MalformedCheckpointFrame)
+        }
     }
 }
 
@@ -70,25 +74,61 @@ pub trait BaryxSimDriver2d {
 /// entity/quarantine/origin state and optional external controller state.
 pub struct BaryxSnapshot2d<X = ()> {
     /// Pooled `baryx-2d` world snapshot recycled via `World2d::recycle_snapshot`.
-    pub world_snap: World2dSnapshot,
+    world_snap: World2dSnapshot,
     /// Snapshotted `EntityKey -> BodyId` registry.
-    pub entities: BTreeMap<EntityKey, BodyId>,
+    entities: BTreeMap<EntityKey, BodyId>,
     /// Snapshotted zero-phantom-wall quarantine table.
-    pub quarantine: QuarantineTable,
+    quarantine: QuarantineTable,
     /// Snapshotted single-owner floating-origin registry.
-    pub origin: OriginRegistry,
+    origin: OriginRegistry,
     /// Optional external controller snapshot.
-    pub extra: Option<X>,
+    extra: Option<X>,
+    reverse: BTreeMap<BodyId, EntityKey>,
+    host_id: u64,
     entities_rev: u64,
     quarantine_rev: u64,
 }
 
+impl<X> BaryxSnapshot2d<X> {
+    /// Pooled `baryx-2d` world snapshot recycled via `World2d::recycle_snapshot`.
+    #[must_use]
+    pub fn world_snap(&self) -> &World2dSnapshot {
+        &self.world_snap
+    }
+    /// Snapshotted `EntityKey -> BodyId` registry.
+    #[must_use]
+    pub fn entities(&self) -> &BTreeMap<EntityKey, BodyId> {
+        &self.entities
+    }
+    /// Snapshotted zero-phantom-wall quarantine table.
+    #[must_use]
+    pub fn quarantine(&self) -> &QuarantineTable {
+        &self.quarantine
+    }
+    /// Snapshotted single-owner floating-origin registry.
+    #[must_use]
+    pub fn origin(&self) -> &OriginRegistry {
+        &self.origin
+    }
+    /// Optional external controller snapshot.
+    #[must_use]
+    pub fn extra(&self) -> Option<&X> {
+        self.extra.as_ref()
+    }
+}
+
 /// First-party Tier-3 `baryx-2d` physics host adapter for `reelback-core`.
+///
+/// RollbackBackend::state_digest covers the ExactInternal physics world and optional
+/// driver extra digest. Compare [Self::adapter_metadata_digest] separately for bindings,
+/// quarantine and origin. Neither digest includes revision counters or cached diagnostics.
 pub struct BaryxHost2d<D: BaryxSimDriver2d> {
     world: World2d,
     driver: D,
     dt: f32,
     entities: BTreeMap<EntityKey, BodyId>,
+    reverse: BTreeMap<BodyId, EntityKey>,
+    host_id: u64,
     entities_rev: u64,
     next_entities_rev: u64,
     quarantine: QuarantineTable,
@@ -114,6 +154,8 @@ impl<D: BaryxSimDriver2d> BaryxHost2d<D> {
             driver,
             dt,
             entities: BTreeMap::new(),
+            reverse: BTreeMap::new(),
+            host_id: crate::origin::next_host_id(),
             entities_rev: 1,
             next_entities_rev: 1,
             quarantine: QuarantineTable::new(),
@@ -129,6 +171,17 @@ impl<D: BaryxSimDriver2d> BaryxHost2d<D> {
             max_envelope_bytes: DEFAULT_MAX_CHECKPOINT_ENVELOPE_BYTES,
             recycled_pool: Vec::new(),
         }
+    }
+
+    /// Hashes ordered entity/body bindings, quarantine exit ticks and the origin offset and epoch.
+    #[must_use]
+    pub fn adapter_metadata_digest(&self) -> [u8; 32] {
+        crate::origin::metadata_digest(
+            CHECKPOINT_ENVELOPE_MAGIC_2D,
+            &self.entities,
+            &self.quarantine,
+            &self.origin,
+        )
     }
 
     fn bump_entities_rev(&mut self) {
@@ -242,6 +295,7 @@ impl<D: BaryxSimDriver2d> BaryxHost2d<D> {
         desc.user_data = entity.network_id.get();
         let id = self.world.create_body(desc)?;
         self.entities.insert(entity, id);
+        self.reverse.insert(id, entity);
         self.bump_entities_rev();
         Ok(id)
     }
@@ -255,13 +309,14 @@ impl<D: BaryxSimDriver2d> BaryxHost2d<D> {
         if self.entities.contains_key(&entity) {
             return Err(BaryxError::DuplicateEntity(entity));
         }
-        if self.entities.values().any(|&existing| existing == id) {
+        if self.reverse.contains_key(&id) {
             return Err(BaryxError::DuplicateBody(id));
         }
         if self.world.body_user_data(id) != Some(entity.network_id.get()) {
             return Err(BaryxError::UserDataMismatch);
         }
         self.entities.insert(entity, id);
+        self.reverse.insert(id, entity);
         self.bump_entities_rev();
         Ok(())
     }
@@ -332,6 +387,7 @@ impl<D: BaryxSimDriver2d> BaryxHost2d<D> {
                 self.bump_quarantine_rev();
             }
             if self.entities.remove(&entity).is_some() {
+                self.reverse.remove(&id);
                 self.bump_entities_rev();
             }
             destroyed.push(entity);
@@ -379,19 +435,23 @@ impl<D: BaryxSimDriver2d> RollbackBackend for BaryxHost2d<D> {
                 quarantine: QuarantineTable::new(),
                 origin: OriginRegistry::new(),
                 extra: None,
+                reverse: BTreeMap::new(),
+                host_id: 0,
                 entities_rev: 0,
                 quarantine_rev: 0,
             })
         });
         self.world.capture_snapshot(&mut entry.world_snap);
-        if entry.entities_rev != self.entities_rev {
+        if entry.host_id != self.host_id || entry.entities_rev != self.entities_rev {
             entry.entities.clone_from(&self.entities);
+            entry.reverse.clone_from(&self.reverse);
             entry.entities_rev = self.entities_rev;
         }
-        if entry.quarantine_rev != self.quarantine_rev {
+        if entry.host_id != self.host_id || entry.quarantine_rev != self.quarantine_rev {
             entry.quarantine = self.quarantine.clone();
             entry.quarantine_rev = self.quarantine_rev;
         }
+        entry.host_id = self.host_id;
         entry.origin = self.origin;
         self.driver.capture_extra(&mut entry.extra);
         Ok(())
@@ -404,13 +464,28 @@ impl<D: BaryxSimDriver2d> RollbackBackend for BaryxHost2d<D> {
             self.driver.restore_extra(extra)?;
         }
         self.world.sync_queries();
-        if self.entities_rev != snapshot.entities_rev || snapshot.entities_rev == 0 {
+        if self.host_id != snapshot.host_id
+            || self.entities_rev != snapshot.entities_rev
+            || snapshot.entities_rev == 0
+        {
             self.entities.clone_from(&snapshot.entities);
-            self.entities_rev = snapshot.entities_rev;
+            self.reverse.clone_from(&snapshot.reverse);
+            if self.host_id == snapshot.host_id {
+                self.entities_rev = snapshot.entities_rev;
+            } else {
+                self.bump_entities_rev();
+            }
         }
-        if self.quarantine_rev != snapshot.quarantine_rev || snapshot.quarantine_rev == 0 {
+        if self.host_id != snapshot.host_id
+            || self.quarantine_rev != snapshot.quarantine_rev
+            || snapshot.quarantine_rev == 0
+        {
             self.quarantine = snapshot.quarantine.clone();
-            self.quarantine_rev = snapshot.quarantine_rev;
+            if self.host_id == snapshot.host_id {
+                self.quarantine_rev = snapshot.quarantine_rev;
+            } else {
+                self.bump_quarantine_rev();
+            }
         }
         self.origin = snapshot.origin;
         Ok(())
@@ -717,6 +792,7 @@ impl<D: BaryxSimDriver2d> PortableCheckpoint for BaryxHost2d<D> {
         self.world.recycle_snapshot(&mut backup_world);
         self.origin = decoded.origin;
         self.entities = decoded.entities;
+        self.reverse = decoded.reverse;
         self.bump_entities_rev();
         self.quarantine = decoded.quarantine;
         self.bump_quarantine_rev();

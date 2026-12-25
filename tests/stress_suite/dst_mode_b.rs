@@ -13,12 +13,12 @@ use reelback::core::{
     PeerReplicationState, PollBudget, QuarantineTable, ReconcileKinematics, RollbackBackend,
     ScopeEpochTracker, ScopeId, ShadowTable, Timestamp, TransportDriver, TransportEvent,
 };
-use reelback::simnet::{LinkProfile, SimNetwork, SplitMix64};
 use reelback::wire::{
     BitReader, BitWriter, BudgetTracker, ComponentSchema, DecodeBudget, DyadicAxisConfig,
     FieldDesc, FieldKind, SchemaTable, ViewMask, q_abs_from_f64, q_abs_to_f64,
 };
 use reelback_baryx::{BaryxHost3d, BaryxSimDriver3d, LagCompRing3d, LagCompVolume3d};
+use reelback_simnet::{LinkProfile, SimNetwork, SplitMix64};
 
 const POS_AXIS: DyadicAxisConfig = DyadicAxisConfig {
     frac_bits: 10,

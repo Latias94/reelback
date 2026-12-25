@@ -1,5 +1,7 @@
 /target
 /repo-ref
-/benchmarks/compare/Cargo.lock
+/target-*/
+/benchmarks/compare/target/
+# Capture benchmarks/compare/Cargo.lock with each comparison run and rerun with --locked.
 Cargo.lock.bak
 *.log

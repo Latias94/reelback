@@ -1,11 +1,11 @@
-//! Apples-to-apples Wire & Replication Serializer Comparative Benchmark:
+//! Wire and replication serializer benchmark:
 //! `reelback-wire` (100 km Dyadic Residual & Full) vs `bincode 2.0` vs `postcard 1.2` vs `rkyv 0.8`.
 //!
 //! Measures four orthogonal engineering dimensions on the exact same 6-field 3D actor state
 //! (100 km double-precision world position, velocity, health, flags):
 //! 1. Encode + Decode roundtrip latency (P50 / P99 ns/entity)
-//! 2. On-the-wire payload size (bits & bytes/entity)
-//! 3. 100-player @ 60 Hz server egress bandwidth (MiB/s & Mbps for 50 dirty visible entities/client)
+//! 2. Byte-aligned component payload size, excluding room headers and transport framing
+//! 3. Sampled payload totals for 100 peers across changing dirty sets
 //! 4. Exact heap allocations per 1,000 encode+decode roundtrips (`CountingAlloc`)
 
 use std::alloc::{GlobalAlloc, Layout, System};
@@ -149,11 +149,6 @@ fn pack_actor(s: ActorState) -> [u32; 9] {
     ]
 }
 
-fn egress_mbps(bytes_per_entity: f64) -> f64 {
-    // 100 clients × 50 visible dirty entities/tick × 60 Hz
-    (bytes_per_entity * 50.0 * 100.0 * 60.0 * 8.0) / 1_000_000.0
-}
-
 fn main() {
     let base_actor = ActorState {
         px: 48_120.25,
@@ -181,22 +176,6 @@ fn main() {
 
     // Measure exact bit/byte sizes & heap allocations per 1,000 ops for every contender!
     // 1. reelback-wire Residual
-    let rb_res_bits = {
-        let mut w = BitWriter::new(&mut wire_buf);
-        encode_component_delta(
-            &schema,
-            &base_words,
-            &next_words,
-            ViewMask::PUBLIC,
-            ViewMask::PUBLIC,
-            true,
-            &mut w,
-        )
-        .unwrap();
-        let bits = w.bits_written();
-        let _ = w.finish().unwrap();
-        bits
-    };
     let (_, rb_res_allocs, _) = count_allocs(|| {
         for _ in 0..1000 {
             let mut w = BitWriter::new(&mut wire_buf);
@@ -228,13 +207,6 @@ fn main() {
     });
 
     // 2. reelback-wire Full
-    let rb_full_bits = {
-        let mut w = BitWriter::new(&mut wire_buf);
-        encode_component_full(&schema, &next_words, ViewMask::PUBLIC, &mut w).unwrap();
-        let bits = w.bits_written();
-        let _ = w.finish().unwrap();
-        bits
-    };
     let (_, rb_full_allocs, _) = count_allocs(|| {
         for _ in 0..1000 {
             let mut w = BitWriter::new(&mut wire_buf);
@@ -258,7 +230,6 @@ fn main() {
 
     // 3. bincode 2.0 (encode_into_slice + decode_from_slice, standard config)
     let bc_cfg = bincode::config::standard();
-    let bc_bytes = bincode::encode_into_slice(next_actor, &mut wire_buf, bc_cfg).unwrap();
     let (_, bc_slice_allocs, _) = count_allocs(|| {
         for _ in 0..1000 {
             let len = bincode::encode_into_slice(next_actor, &mut wire_buf, bc_cfg).unwrap();
@@ -276,9 +247,6 @@ fn main() {
     });
 
     // 4. postcard 1.2 (to_slice + from_bytes)
-    let pc_bytes = postcard::to_slice(&next_actor, &mut wire_buf)
-        .unwrap()
-        .len();
     let (_, pc_allocs, _) = count_allocs(|| {
         for _ in 0..1000 {
             let slice = postcard::to_slice(&next_actor, &mut wire_buf).unwrap();
@@ -288,8 +256,6 @@ fn main() {
     });
 
     // 5. rkyv 0.8 (to_bytes + validated access zero-copy)
-    let rkyv_sample = rkyv::to_bytes::<rkyv::rancor::Error>(&next_actor).unwrap();
-    let rkyv_bytes = rkyv_sample.len();
     let (_, rkyv_allocs, _) = count_allocs(|| {
         for _ in 0..1000 {
             let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&next_actor).unwrap();
@@ -299,7 +265,6 @@ fn main() {
     });
 
     // 6. bitcode 0.6 (pure bit-packing ceiling: default encode vs reused Buffer!)
-    let bitcode_bytes = bitcode::encode(&next_actor).len();
     let (_, bitcode_vec_allocs, _) = count_allocs(|| {
         for _ in 0..1000 {
             let bytes = bitcode::encode(&next_actor);
@@ -319,21 +284,15 @@ fn main() {
 
     let mut runner = BenchRunner::new("wire_competitor_compare");
 
-    let rb_res_b = rb_res_bits as f64 / 8.0;
-    let rb_full_b = rb_full_bits as f64 / 8.0;
-
-    runner.bench(
+    runner.bench_payload(
         BenchSpec {
             name: "reelback_wire_residual_100km",
             warmup_batches: 5,
             samples: 40,
             batch_iters: 2000,
-            bytes_per_op: rb_res_bits.div_ceil(8),
+            bytes_per_op: 0,
         },
-        format!(
-            "{rb_res_bits} bits ({rb_res_b:.2} B/e) | 100c@60Hz={:.2} Mbps | allocs/1k={rb_res_allocs}",
-            egress_mbps(rb_res_b)
-        ),
+        format!("allocs/1k={rb_res_allocs}"),
         || {
             let mut w = BitWriter::new(&mut wire_buf);
             encode_component_delta(
@@ -359,22 +318,20 @@ fn main() {
             )
             .unwrap();
             r.finish().unwrap();
-            decoded_words[0]
+            black_box(decoded_words[0]);
+            len
         },
     );
 
-    runner.bench(
+    runner.bench_payload(
         BenchSpec {
             name: "reelback_wire_residual_100km_prevalidated",
             warmup_batches: 5,
             samples: 40,
             batch_iters: 2000,
-            bytes_per_op: rb_res_bits.div_ceil(8),
+            bytes_per_op: 0,
         },
-        format!(
-            "{rb_res_bits} bits ({rb_res_b:.2} B/e) | ShadowTable hot path | 100c@60Hz={:.2} Mbps | allocs/1k=0",
-            egress_mbps(rb_res_b)
-        ),
+        "prevalidated baseline",
         || {
             let mut w = BitWriter::new(&mut wire_buf);
             encode_component_delta_prevalidated(
@@ -400,22 +357,20 @@ fn main() {
             )
             .unwrap();
             r.finish().unwrap();
-            decoded_words[0]
+            black_box(decoded_words[0]);
+            len
         },
     );
 
-    runner.bench(
+    runner.bench_payload(
         BenchSpec {
             name: "reelback_wire_full_100km",
             warmup_batches: 5,
             samples: 40,
             batch_iters: 2000,
-            bytes_per_op: rb_full_bits.div_ceil(8),
+            bytes_per_op: 0,
         },
-        format!(
-            "{rb_full_bits} bits ({rb_full_b:.2} B/e) | 100c@60Hz={:.2} Mbps | allocs/1k={rb_full_allocs}",
-            egress_mbps(rb_full_b)
-        ),
+        format!("allocs/1k={rb_full_allocs}"),
         || {
             let mut w = BitWriter::new(&mut wire_buf);
             encode_component_full(&schema, &next_words, ViewMask::PUBLIC, &mut w).unwrap();
@@ -432,135 +387,111 @@ fn main() {
             )
             .unwrap();
             r.finish().unwrap();
-            decoded_words[0]
+            black_box(decoded_words[0]);
+            len
         },
     );
 
-    runner.bench(
+    runner.bench_payload(
         BenchSpec {
             name: "bincode_2_slice_roundtrip",
             warmup_batches: 5,
             samples: 40,
             batch_iters: 2000,
-            bytes_per_op: bc_bytes,
+            bytes_per_op: 0,
         },
-        format!(
-            "{} bits ({bc_bytes} B/e, {:.2}x larger) | 100c@60Hz={:.2} Mbps | allocs/1k={bc_slice_allocs}",
-            bc_bytes * 8,
-            bc_bytes as f64 / rb_res_b,
-            egress_mbps(bc_bytes as f64)
-        ),
+        format!("allocs/1k={bc_slice_allocs}"),
         || {
             let len = bincode::encode_into_slice(next_actor, &mut wire_buf, bc_cfg).unwrap();
             let (val, _): (ActorState, usize) =
                 bincode::decode_from_slice(&wire_buf[..len], bc_cfg).unwrap();
-            val.hp
+            black_box(val.hp);
+            len
         },
     );
 
-    runner.bench(
+    runner.bench_payload(
         BenchSpec {
             name: "bincode_2_to_vec_roundtrip",
             warmup_batches: 5,
             samples: 40,
             batch_iters: 2000,
-            bytes_per_op: bc_bytes,
+            bytes_per_op: 0,
         },
-        format!(
-            "{} bits ({bc_bytes} B/e, {:.2}x larger) | 100c@60Hz={:.2} Mbps | allocs/1k={bc_vec_allocs}",
-            bc_bytes * 8,
-            bc_bytes as f64 / rb_res_b,
-            egress_mbps(bc_bytes as f64)
-        ),
+        format!("allocs/1k={bc_vec_allocs}"),
         || {
             let v = bincode::encode_to_vec(next_actor, bc_cfg).unwrap();
             let (val, _): (ActorState, usize) = bincode::decode_from_slice(&v, bc_cfg).unwrap();
-            val.hp
+            black_box(val.hp);
+            v.len()
         },
     );
 
-    runner.bench(
+    runner.bench_payload(
         BenchSpec {
             name: "postcard_1_2_slice_roundtrip",
             warmup_batches: 5,
             samples: 40,
             batch_iters: 2000,
-            bytes_per_op: pc_bytes,
+            bytes_per_op: 0,
         },
-        format!(
-            "{} bits ({pc_bytes} B/e, {:.2}x larger) | 100c@60Hz={:.2} Mbps | allocs/1k={pc_allocs}",
-            pc_bytes * 8,
-            pc_bytes as f64 / rb_res_b,
-            egress_mbps(pc_bytes as f64)
-        ),
+        format!("allocs/1k={pc_allocs}"),
         || {
             let slice = postcard::to_slice(&next_actor, &mut wire_buf).unwrap();
             let val: ActorState = postcard::from_bytes(slice).unwrap();
-            val.hp
+            black_box(val.hp);
+            slice.len()
         },
     );
 
-    runner.bench(
+    runner.bench_payload(
         BenchSpec {
             name: "rkyv_0_8_to_bytes_validated_access",
             warmup_batches: 5,
             samples: 40,
             batch_iters: 2000,
-            bytes_per_op: rkyv_bytes,
+            bytes_per_op: 0,
         },
-        format!(
-            "{} bits ({rkyv_bytes} B/e, {:.2}x larger) | 100c@60Hz={:.2} Mbps | allocs/1k={rkyv_allocs}",
-            rkyv_bytes * 8,
-            rkyv_bytes as f64 / rb_res_b,
-            egress_mbps(rkyv_bytes as f64)
-        ),
+        format!("allocs/1k={rkyv_allocs}"),
         || {
             let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&next_actor).unwrap();
-            let archived =
-                rkyv::access::<ArchivedActorState, rkyv::rancor::Error>(&bytes).unwrap();
-            archived.hp.to_native()
+            let archived = rkyv::access::<ArchivedActorState, rkyv::rancor::Error>(&bytes).unwrap();
+            black_box(archived.hp.to_native());
+            bytes.len()
         },
     );
 
-    runner.bench(
+    runner.bench_payload(
         BenchSpec {
             name: "bitcode_0_6_buffer_reuse_roundtrip",
             warmup_batches: 5,
             samples: 40,
             batch_iters: 2000,
-            bytes_per_op: bitcode_bytes,
+            bytes_per_op: 0,
         },
-        format!(
-            "{} bits ({bitcode_bytes} B/e, {:.2}x larger) | 100c@60Hz={:.2} Mbps | allocs/1k={bitcode_reuse_allocs}",
-            bitcode_bytes * 8,
-            bitcode_bytes as f64 / rb_res_b,
-            egress_mbps(bitcode_bytes as f64)
-        ),
+        format!("allocs/1k={bitcode_reuse_allocs}"),
         || {
             let slice = bitcode_buf.encode(&next_actor);
             let val: ActorState = bitcode::decode(slice).unwrap();
-            val.hp
+            black_box(val.hp);
+            slice.len()
         },
     );
 
-    runner.bench(
+    runner.bench_payload(
         BenchSpec {
             name: "bitcode_0_6_default_encode_roundtrip",
             warmup_batches: 5,
             samples: 40,
             batch_iters: 2000,
-            bytes_per_op: bitcode_bytes,
+            bytes_per_op: 0,
         },
-        format!(
-            "{} bits ({bitcode_bytes} B/e, {:.2}x larger) | 100c@60Hz={:.2} Mbps | allocs/1k={bitcode_vec_allocs}",
-            bitcode_bytes * 8,
-            bitcode_bytes as f64 / rb_res_b,
-            egress_mbps(bitcode_bytes as f64)
-        ),
+        format!("allocs/1k={bitcode_vec_allocs}"),
         || {
             let bytes = bitcode::encode(&next_actor);
             let val: ActorState = bitcode::decode(&bytes).unwrap();
-            val.hp
+            black_box(val.hp);
+            bytes.len()
         },
     );
 
@@ -640,35 +571,19 @@ fn main() {
         }
 
         let mut dirty_flags = vec![0u64; TOTAL_ENTITIES];
-        let mut tick = 1u64;
+        let mut tick: u64;
 
-        // Pre-compute representative egress bytes/tick for each fanout contender.
-        let sample_dirty_recs: usize = {
-            for i in 0..DIRTY_COUNT {
-                dirty_flags[(13 + i * 7) % TOTAL_ENTITIES] = 1;
-            }
-            peers
-                .iter()
-                .map(|(_, _, vis_idx)| vis_idx.iter().filter(|&&i| dirty_flags[i] == 1).count())
-                .sum()
-        };
-        let rb_fanout_bytes = sample_dirty_recs * rb_res_bits.div_ceil(8);
-        let bc_fanout_bytes = sample_dirty_recs * bitcode_bytes;
-        let pc_fanout_bytes = sample_dirty_recs * pc_bytes;
-
-        runner.bench(
+        dirty_flags.fill(0);
+        tick = 1;
+        runner.bench_payload(
             BenchSpec {
                 name: "fanout_10k_100c_reelback_iris_shadow",
                 warmup_batches: 2,
                 samples: 20,
                 batch_iters: 1,
-                bytes_per_op: rb_fanout_bytes,
+                bytes_per_op: 0,
             },
-            format!(
-                "{sample_dirty_recs} dirty sends/tick | {:.1} KiB/tick ({:.2} Mbps@60Hz, 0-alloc delta)",
-                rb_fanout_bytes as f64 / 1024.0,
-                (rb_fanout_bytes as f64 * 60.0 * 8.0) / 1_000_000.0
-            ),
+            "fanout per tick",
             || {
                 tick += 1;
                 let base_shift = (tick as usize * 13) % TOTAL_ENTITIES;
@@ -730,19 +645,17 @@ fn main() {
             },
         );
 
-        runner.bench(
+        dirty_flags.fill(0);
+        tick = 1;
+        runner.bench_payload(
             BenchSpec {
                 name: "fanout_10k_100c_bitcode_per_client",
                 warmup_batches: 2,
                 samples: 20,
                 batch_iters: 1,
-                bytes_per_op: bc_fanout_bytes,
+                bytes_per_op: 0,
             },
-            format!(
-                "{sample_dirty_recs} dirty sends/tick | {:.1} KiB/tick ({:.2} Mbps@60Hz, full state)",
-                bc_fanout_bytes as f64 / 1024.0,
-                (bc_fanout_bytes as f64 * 60.0 * 8.0) / 1_000_000.0
-            ),
+            "fanout per tick",
             || {
                 tick += 1;
                 let base_shift = (tick as usize * 13) % TOTAL_ENTITIES;
@@ -773,19 +686,17 @@ fn main() {
             },
         );
 
-        runner.bench(
+        dirty_flags.fill(0);
+        tick = 1;
+        runner.bench_payload(
             BenchSpec {
                 name: "fanout_10k_100c_postcard_per_client",
                 warmup_batches: 2,
                 samples: 20,
                 batch_iters: 1,
-                bytes_per_op: pc_fanout_bytes,
+                bytes_per_op: 0,
             },
-            format!(
-                "{sample_dirty_recs} dirty sends/tick | {:.1} KiB/tick ({:.2} Mbps@60Hz, full state)",
-                pc_fanout_bytes as f64 / 1024.0,
-                (pc_fanout_bytes as f64 * 60.0 * 8.0) / 1_000_000.0
-            ),
+            "fanout per tick",
             || {
                 tick += 1;
                 let base_shift = (tick as usize * 13) % TOTAL_ENTITIES;

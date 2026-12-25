@@ -381,7 +381,7 @@ fn main() {
             BenchSpec {
                 name: "cost_baryx3d_step_64b",
                 warmup_batches: 3,
-                samples: 30,
+                samples: 128,
                 batch_iters: 1,
                 bytes_per_op: 0,
             },
@@ -402,7 +402,7 @@ fn main() {
             BenchSpec {
                 name: "cost_baryx3d_state_digest_64b",
                 warmup_batches: 3,
-                samples: 30,
+                samples: 128,
                 batch_iters: 10,
                 bytes_per_op: 0,
             },
@@ -420,7 +420,7 @@ fn main() {
             BenchSpec {
                 name: "snapshot_pair_reelback_cow_in_place",
                 warmup_batches: 5,
-                samples: 30,
+                samples: 128,
                 batch_iters: 40,
                 bytes_per_op: 0,
             },
@@ -437,7 +437,7 @@ fn main() {
             BenchSpec {
                 name: "snapshot_pair_ggrs_cow_by_value",
                 warmup_batches: 5,
-                samples: 30,
+                samples: 128,
                 batch_iters: 40,
                 bytes_per_op: 0,
             },
@@ -458,7 +458,7 @@ fn main() {
             BenchSpec {
                 name: "snapshot_pair_ggrs_binary_vec",
                 warmup_batches: 3,
-                samples: 20,
+                samples: 128,
                 batch_iters: 4,
                 bytes_per_op: 0,
             },
@@ -477,7 +477,8 @@ fn main() {
     // Bench B: Full 7-Frame Rollback + 1 New Frame (= 8 physics steps total, 1:1 identical work
     // to GGRS `SyncTestSession` with `check_distance = 7`!) on the exact same 64-body world.
     {
-        let preset = RoomPreset::try_arena_rollback(2, 0, 0xCAFE_1234).unwrap();
+        let mut preset = RoomPreset::try_arena_rollback(2, 0, 0xCAFE_1234).unwrap();
+        preset.rollback.initial_input_delay = 0;
         let mut host = build_reelback_64_host();
         let mut sess: RollbackSession<_, _, ()> =
             RollbackSession::new(preset.rollback, RollbackInput::default()).unwrap();
@@ -500,7 +501,7 @@ fn main() {
             BenchSpec {
                 name: "rollback_8step_reelback_session",
                 warmup_batches: 2,
-                samples: 25,
+                samples: 128,
                 batch_iters: 1,
                 bytes_per_op: 0,
             },
@@ -524,7 +525,10 @@ fn main() {
                         fz: 10 * toggle,
                     })
                     .unwrap();
-                sess.execute_advance(&mut host, &pred, &mut sink).unwrap()
+                let before = sess.total_replay_steps();
+                let outcome = sess.execute_advance(&mut host, &pred, &mut sink).unwrap();
+                assert_eq!(sess.total_replay_steps() - before, 7);
+                outcome
             },
         );
     }
@@ -542,6 +546,7 @@ fn main() {
         ),
     ] {
         let mut preset = RoomPreset::try_arena_rollback(2, 0, 0xCAFE_1234).unwrap();
+        preset.rollback.initial_input_delay = 0;
         preset.rollback.digest_interval = interval;
         let mut host = build_reelback_64_host();
         let mut sess: RollbackSession<_, _, ()> =
@@ -564,7 +569,7 @@ fn main() {
             BenchSpec {
                 name: bench_name,
                 warmup_batches: 2,
-                samples: 25,
+                samples: 128,
                 batch_iters: 1,
                 bytes_per_op: 0,
             },
@@ -586,7 +591,10 @@ fn main() {
                         fz: 10 * toggle,
                     })
                     .unwrap();
-                sess.execute_advance(&mut host, &pred, &mut sink).unwrap()
+                let before = sess.total_replay_steps();
+                let outcome = sess.execute_advance(&mut host, &pred, &mut sink).unwrap();
+                assert_eq!(sess.total_replay_steps() - before, 7);
+                outcome
             },
         );
     }
@@ -614,11 +622,11 @@ fn main() {
             BenchSpec {
                 name: "rollback_8step_ggrs_0_13_cow_no_hash",
                 warmup_batches: 2,
-                samples: 25,
+                samples: 128,
                 batch_iters: 1,
                 bytes_per_op: 0,
             },
-            "64b | GGRS SyncTest 7-frame load+resim (Arc snap, NO checksum)",
+            "64b | GGRS SyncTest 7-frame load+resim + 1 advance (Arc snap, NO checksum)",
             || {
                 toggle = -toggle;
                 run_ggrs_cow_step(
@@ -657,11 +665,11 @@ fn main() {
             BenchSpec {
                 name: "rollback_8step_ggrs_0_13_cow_with_hash",
                 warmup_batches: 2,
-                samples: 25,
+                samples: 128,
                 batch_iters: 1,
                 bytes_per_op: 0,
             },
-            "64b | GGRS SyncTest 7-frame load+resim (Arc snap + ExactInternal BLAKE3)",
+            "64b | GGRS SyncTest 7-frame load+resim + 1 advance (Arc snap + ExactInternal BLAKE3)",
             || {
                 toggle = -toggle;
                 run_ggrs_cow_step(
@@ -699,11 +707,11 @@ fn main() {
             BenchSpec {
                 name: "rollback_8frame_ggrs_0_13_binary_vec",
                 warmup_batches: 2,
-                samples: 15,
+                samples: 128,
                 batch_iters: 1,
                 bytes_per_op: 0,
             },
-            "64b | GGRS SyncTest 7-frame load+resim (Vec<u8> snap)",
+            "64b | GGRS SyncTest 7-frame load+resim + 1 advance (Vec<u8> snap)",
             || {
                 toggle = -toggle;
                 run_ggrs_bin_step(

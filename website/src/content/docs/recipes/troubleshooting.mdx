@@ -3,10 +3,19 @@ title: Troubleshooting
 description: Fast diagnosis of common schema mismatches, baseline healing loops, MTU stalls, and desyncs.
 ---
 
-## Client Immediately Disconnects with `AuthRejected(0x5343)`
+[简体中文](/reelback/zh-cn/recipes/troubleshooting/)
 
-`0x5343` (`SCHEMA_MISMATCH_DISCONNECT_CODE`) means the client's 256-bit BLAKE3 `SchemaTable`
-fingerprint disagreed with the server during `ClientRoom::signal_in_game()`.
+## Diagnosing schema rejection
+
+The authoritative diagnostic is `ServerRoomEvent::SchemaMismatchRejected`. The server requests
+`AuthRejected(0x5343)`. In-memory and SimNet peers preserve this reason. Native WebSocket and
+WebTransport can report `RemoteClose(0)`. Browser WebTransport depends on the worker close event,
+Steam on the platform callback, and WebRTC on the channel/ICE lifecycle. A transport handshake
+rejection can carry its own authentication code. Correlate the client session with server logs.
+
+After loading assets, call `signal_in_game()` once. The client moves from `PeerStage::Loading`
+to `PeerStage::Entering` and waits for the server's schema check. Start sending inputs and app
+messages when `ClientRoomEvent::InGameConfirmed` changes the stage to `PeerStage::InGame`.
 
 - Verify identical field names, `FieldKind` bounds, `ViewMask`, `residual_bits`, and schema
   versions across Native and Wasm32 builds (`SchemaTable::fingerprint()` is registration-order
@@ -36,9 +45,25 @@ fingerprint disagreed with the server during `ClientRoom::signal_in_game()`.
    `RollbackSession::verify_remote_digest`.
 2. Note that `verify_remote_digest` sets `DesyncReport::first_divergent_tick = None` until prefix
    bisection runs: exchange the peer's settled `(tick, cumulative_prefix)` slice and call
-   `session.settled_log().locate_first_divergence(&remote_prefixes)` to locate the earliest
+   `session.settled_log().locate_first_divergence(expected_basis, &remote_prefixes)` to locate the earliest
    divergent sampled tick (with `digest_interval > 1`, replay that interval at `digest_interval = 1`
    to isolate the exact frame).
 3. With Tier-3 `DeterminismDiagnostics` (`reelback-baryx`), supply `sample.stage_digests` to
    `verify_remote_digest` to populate `DesyncReport::first_divergent_stage` and isolate which
    physics pipeline stage diverged first.
+
+```rust
+use reelback::core::{CompletedTick, SettledPrefixLog};
+
+fn main() {
+    let mut log = SettledPrefixLog::new(16);
+    let expected_basis = 7;
+    let tick = CompletedTick(8);
+    let local = log.record_settled(tick, [1; 32], expected_basis).unwrap();
+    let mut other = local.cumulative_prefix;
+    other[0] ^= 1;
+    let remote_prefixes = [(tick, other)];
+    assert_eq!(log.locate_first_divergence(expected_basis, &remote_prefixes), Some(tick));
+    assert_eq!(log.locate_first_divergence(expected_basis + 1, &remote_prefixes), None);
+}
+```

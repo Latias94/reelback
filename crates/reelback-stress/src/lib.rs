@@ -3,7 +3,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::BTreeMap;
+mod baseline;
 use std::fs;
 use std::hint::black_box;
 use std::path::PathBuf;
@@ -24,6 +24,11 @@ pub struct BenchCli {
     pub max_regression_pct: f64,
 }
 
+fn fail_report(reason: &str) -> ! {
+    eprintln!("Benchmark error: {reason}");
+    std::process::exit(1)
+}
+
 impl BenchCli {
     /// Parses CLI arguments forwarded by `cargo bench -- <args>`.
     #[must_use]
@@ -36,16 +41,21 @@ impl BenchCli {
 
         let mut args = std::env::args().skip(1);
         while let Some(arg) = args.next() {
+            let mut required = || {
+                args.next()
+                    .filter(|v| !v.is_empty() && !v.starts_with("--"))
+                    .unwrap_or_else(|| fail_report(&format!("missing value for {arg}")))
+            };
             match arg.as_str() {
                 "--bench" => {}
                 "--quick" => quick = true,
-                "--filter" => filter = args.next(),
-                "--json" => json_out = args.next().map(PathBuf::from),
-                "--baseline" => baseline_path = args.next().map(PathBuf::from),
+                "--filter" => filter = Some(required()),
+                "--json" => json_out = Some(PathBuf::from(required())),
+                "--baseline" => baseline_path = Some(PathBuf::from(required())),
                 "--max-regression-pct" => {
-                    if let Some(v) = args.next().and_then(|s| s.parse::<f64>().ok()) {
-                        max_regression_pct = v;
-                    }
+                    max_regression_pct = required()
+                        .parse()
+                        .unwrap_or_else(|_| fail_report("invalid regression threshold"));
                 }
                 other if !other.starts_with('-') && filter.is_none() => {
                     filter = Some(other.to_string());
@@ -198,7 +208,27 @@ impl BenchRunner {
         &mut self,
         spec: BenchSpec<'_>,
         note: impl Into<String>,
+        op: impl FnMut() -> R,
+    ) {
+        self.measure(spec, note.into(), op, |_| None);
+    }
+
+    /// Records byte-aligned component payload totals for each timed operation (excluding warmup).
+    pub fn bench_payload(
+        &mut self,
+        spec: BenchSpec<'_>,
+        note: impl Into<String>,
+        op: impl FnMut() -> usize,
+    ) {
+        self.measure(spec, note.into(), op, |n| Some(*n));
+    }
+
+    fn measure<R>(
+        &mut self,
+        spec: BenchSpec<'_>,
+        mut note: String,
         mut op: impl FnMut() -> R,
+        payload: impl Fn(&R) -> Option<usize>,
     ) {
         if !self.cli.matches(spec.name) {
             return;
@@ -215,17 +245,23 @@ impl BenchRunner {
         };
         let eff_iters = spec.batch_iters.max(1);
 
+        let mut lengths: Vec<usize> = Vec::new();
         for _ in 0..eff_warmup {
             for _ in 0..eff_iters {
-                black_box(op());
+                if payload(&black_box(op())).is_some() && lengths.capacity() == 0 {
+                    lengths.reserve_exact(eff_samples * eff_iters);
+                }
             }
         }
 
         let mut per_op_ns = Vec::with_capacity(eff_samples);
+
         for _ in 0..eff_samples {
             let t0 = Instant::now();
             for _ in 0..eff_iters {
-                black_box(op());
+                if let Some(n) = payload(&black_box(op())) {
+                    lengths.push(n);
+                }
             }
             let elapsed = t0.elapsed();
             per_op_ns.push(elapsed.as_secs_f64() * 1e9 / eff_iters as f64);
@@ -237,8 +273,23 @@ impl BenchRunner {
         } else {
             0.0
         };
-        let mib_per_sec = if spec.bytes_per_op > 0 && stats.p50_ns > 0.0 {
-            Some((spec.bytes_per_op as f64 * ops_per_sec) / (1024.0 * 1024.0))
+        let bytes_per_op = if lengths.is_empty() {
+            spec.bytes_per_op as f64
+        } else {
+            let total: usize = lengths.iter().sum();
+            let bytes =
+                LatencyStats::from_samples_ns(lengths.into_iter().map(|n| n as f64).collect());
+            note = format!(
+                "{note} | component payload only, no transport framing: total={total} B, per op min/p50/p95/max={:.0}/{:.0}/{:.0}/{:.0} B",
+                bytes.min_ns, bytes.p50_ns, bytes.p95_ns, bytes.max_ns
+            );
+            bytes.mean_ns
+        };
+        if stats.samples <= 50 {
+            note.push_str(" | small sample: p99 is max");
+        }
+        let mib_per_sec = if bytes_per_op > 0.0 && stats.p50_ns > 0.0 {
+            Some((bytes_per_op * ops_per_sec) / (1024.0 * 1024.0))
         } else {
             None
         };
@@ -248,7 +299,7 @@ impl BenchRunner {
             stats,
             ops_per_sec,
             mib_per_sec,
-            note: note.into(),
+            note,
         });
     }
 
@@ -281,8 +332,19 @@ impl BenchRunner {
             );
         }
 
+        if !self.cli.max_regression_pct.is_finite() || self.cli.max_regression_pct < 0.0 {
+            fail_report("invalid regression threshold");
+        }
+        let json = self.to_json();
+        let current = baseline::parse(&json).unwrap_or_else(|reason| fail_report(reason));
+        if let Some(ref base_path) = self.cli.baseline_path {
+            let mut baseline = baseline::read(base_path, self.cli.json_out.as_deref())
+                .unwrap_or_else(|reason| fail_report(reason));
+            baseline.retain(|name, _| self.cli.matches(name));
+            baseline::coverage(&current, &baseline).unwrap_or_else(|reason| fail_report(reason));
+            self.compare_baseline(&baseline);
+        }
         if let Some(ref json_path) = self.cli.json_out {
-            let json = self.to_json();
             if let Some(parent) = json_path.parent()
                 && !parent.as_os_str().is_empty()
             {
@@ -296,10 +358,6 @@ impl BenchRunner {
                 std::process::exit(1);
             }
             println!("\nWrote JSON benchmark report -> {}", json_path.display());
-        }
-
-        if let Some(ref base_path) = self.cli.baseline_path {
-            self.compare_baseline(base_path);
         }
     }
 
@@ -338,20 +396,9 @@ impl BenchRunner {
         out
     }
 
-    fn compare_baseline(&self, base_path: &PathBuf) {
-        let raw = match fs::read_to_string(base_path) {
-            Ok(s) => s,
-            Err(err) => {
-                eprintln!(
-                    "ERROR: failed reading baseline JSON {}: {err}",
-                    base_path.display()
-                );
-                std::process::exit(1);
-            }
-        };
-        let baseline = parse_baseline_p50_map(&raw);
+    fn compare_baseline(&self, baseline: &std::collections::BTreeMap<String, f64>) {
         let mut regressions = Vec::new();
-        println!("\n--- Baseline Comparison ({}) ---", base_path.display());
+        println!("--- Baseline Comparison ---");
         for r in &self.records {
             if let Some(&base_p50) = baseline.get(&r.name)
                 && base_p50 > 0.0
@@ -426,34 +473,18 @@ pub fn format_ns(ns: f64) -> String {
 }
 
 fn escape_json(s: &str) -> String {
-    s.replace('\\', "\\\\").replace('"', "\\\"")
-}
-
-fn parse_baseline_p50_map(raw: &str) -> BTreeMap<String, f64> {
-    let mut map = BTreeMap::new();
-    for line in raw.lines() {
-        let Some(name_pos) = line.find("\"name\": \"") else {
-            continue;
-        };
-        let rest_name = &line[name_pos + 9..];
-        let Some(name_end) = rest_name.find('"') else {
-            continue;
-        };
-        let name = rest_name[..name_end].to_string();
-
-        let Some(p50_pos) = line.find("\"p50_ns\": ") else {
-            continue;
-        };
-        let rest_p50 = &line[p50_pos + 10..];
-        let num_str: String = rest_p50
-            .chars()
-            .take_while(|c| c.is_ascii_digit() || *c == '.' || *c == 'e' || *c == 'E' || *c == '-')
-            .collect();
-        if let Ok(val) = num_str.parse::<f64>() {
-            map.insert(name, val);
+    let mut escaped = String::new();
+    for c in s.chars() {
+        match c {
+            '"' | '\\' => {
+                escaped.push('\\');
+                escaped.push(c);
+            }
+            c if c < ' ' => escaped.push_str(&format!("\\u{:04x}", c as u32)),
+            c => escaped.push(c),
         }
     }
-    map
+    escaped
 }
 
 /// Real non-blocking UDP socket wrappers around `reelback-webrtc` so live WebRTC sessions mount
@@ -469,25 +500,56 @@ pub mod webrtc_udp {
     };
     use reelback_webrtc::{WebRtcClientDriver, WebRtcConfig, WebRtcError, WebRtcServerDriver};
 
+    use std::sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    };
+
+    #[derive(Clone, Default)]
+    struct Errors {
+        udp: Arc<AtomicU64>,
+        signaling: Arc<AtomicU64>,
+    }
+    impl Errors {
+        fn signal(&self) {
+            self.signaling.fetch_add(1, Ordering::Relaxed);
+        }
+        fn pump<T, E>(&self, result: Result<T, E>) {
+            if result.is_err() {
+                self.udp.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
     type OfferAnswer = Result<(SessionId, String), WebRtcError>;
     type OfferAnswerRx = mpsc::Receiver<OfferAnswer>;
-    type OfferRequest = (String, mpsc::Sender<OfferAnswer>);
+    type OfferRequest = (String, mpsc::SyncSender<OfferAnswer>);
 
     /// Out-of-band signaling handle for submitting client SDP offers into a mux-mounted
     /// [`UdpWebRtcServerAdapter`].
     #[derive(Clone)]
     pub struct WebRtcSignalingHandle {
-        tx: mpsc::Sender<OfferRequest>,
+        errors: Errors,
+        tx: mpsc::SyncSender<OfferRequest>,
     }
 
     impl WebRtcSignalingHandle {
+        /// Returns cumulative UDP and signaling failures across both ends of this run.
+        #[must_use]
+        pub fn error_counts(&self) -> (u64, u64) {
+            (
+                self.errors.udp.load(Ordering::Relaxed),
+                self.errors.signaling.load(Ordering::Relaxed),
+            )
+        }
+
         /// Sends a client SDP offer into the server adapter's next `poll()` cycle and returns a
         /// channel that yields the server's `(SessionId, answer_sdp)`.
         pub fn submit_offer(&self, offer_sdp: String) -> Result<OfferAnswerRx, &'static str> {
-            let (resp_tx, resp_rx) = mpsc::channel();
-            self.tx
-                .send((offer_sdp, resp_tx))
-                .map_err(|_| "signaling channel closed")?;
+            let (resp_tx, resp_rx) = mpsc::sync_channel(1);
+            self.tx.try_send((offer_sdp, resp_tx)).map_err(|_| {
+                self.errors.signal();
+                "signaling channel full or closed"
+            })?;
             Ok(resp_rx)
         }
     }
@@ -495,6 +557,7 @@ pub mod webrtc_udp {
     /// `TransportDriver` adapter binding a real non-blocking `UdpSocket` to `WebRtcServerDriver`
     /// so it can be mounted directly inside [`reelback_core::TransportMux`].
     pub struct UdpWebRtcServerAdapter {
+        errors: Errors,
         inner: WebRtcServerDriver,
         socket: UdpSocket,
         sig_rx: mpsc::Receiver<OfferRequest>,
@@ -512,14 +575,16 @@ pub mod webrtc_udp {
             let local_addr = socket.local_addr().map_err(|e| e.to_string())?;
             let inner =
                 WebRtcServerDriver::new(cfg, local_addr, auth).map_err(|e| e.to_string())?;
-            let (sig_tx, sig_rx) = mpsc::channel();
+            let (sig_tx, sig_rx) = mpsc::sync_channel(256);
+            let errors = Errors::default();
             Ok((
                 Self {
                     inner,
                     socket,
+                    errors: errors.clone(),
                     sig_rx,
                 },
-                WebRtcSignalingHandle { tx: sig_tx },
+                WebRtcSignalingHandle { tx: sig_tx, errors },
             ))
         }
     }
@@ -531,13 +596,26 @@ pub mod webrtc_udp {
             events: &mut Vec<TransportEvent>,
             budget: PollBudget,
         ) -> PollOutcome {
-            while let Ok((offer, reply)) = self.sig_rx.try_recv() {
+            let mut handled = 0;
+            for _ in 0..8 {
+                let Ok((offer, reply)) = self.sig_rx.try_recv() else {
+                    break;
+                };
+                handled += 1;
                 let res = self.inner.accept_offer(&offer, now);
-                let _ = reply.send(res);
+                if res.is_err() {
+                    self.errors.signal();
+                }
+                if reply.try_send(res).is_err() {
+                    self.errors.signal();
+                }
             }
-            let _ = self.inner.pump_udp_socket(&self.socket, now);
-            let out = self.inner.poll(now, events, budget);
-            let _ = self.inner.pump_udp_socket(&self.socket, now);
+            self.errors
+                .pump(self.inner.pump_udp_socket(&self.socket, now));
+            let mut out = self.inner.poll(now, events, budget);
+            out.has_pending_work |= handled == 8;
+            self.errors
+                .pump(self.inner.pump_udp_socket(&self.socket, now));
             out
         }
 
@@ -563,7 +641,8 @@ pub mod webrtc_udp {
 
         fn flush(&mut self, now: Timestamp) {
             self.inner.flush(now);
-            let _ = self.inner.pump_udp_socket(&self.socket, now);
+            self.errors
+                .pump(self.inner.pump_udp_socket(&self.socket, now));
         }
 
         fn disconnect(&mut self, session: SessionId, reason: DisconnectReason) {
@@ -573,6 +652,7 @@ pub mod webrtc_udp {
 
     /// `TransportDriver` client wrapper pairing `WebRtcClientDriver` with a real non-blocking UDP socket.
     pub struct UdpWebRtcClientAdapter {
+        errors: Errors,
         inner: WebRtcClientDriver,
         socket: UdpSocket,
         pending_answer: Option<(SessionId, OfferAnswerRx)>,
@@ -598,6 +678,7 @@ pub mod webrtc_udp {
                 Self {
                     inner,
                     socket,
+                    errors: sig.errors.clone(),
                     pending_answer: Some((sid, rx)),
                 },
                 sid,
@@ -615,18 +696,22 @@ pub mod webrtc_udp {
             if let Some((sid, rx)) = self.pending_answer.take() {
                 match rx.try_recv() {
                     Ok(Ok((_, answer))) => {
-                        let _ = self.inner.accept_answer(sid, &answer, now);
+                        if self.inner.accept_answer(sid, &answer, now).is_err() {
+                            self.errors.signal();
+                        }
                     }
-                    Ok(Err(_)) => {}
+                    Ok(Err(_)) => {} // Counted once at the server.
                     Err(mpsc::TryRecvError::Empty) => {
                         self.pending_answer = Some((sid, rx));
                     }
-                    Err(mpsc::TryRecvError::Disconnected) => {}
+                    Err(mpsc::TryRecvError::Disconnected) => self.errors.signal(),
                 }
             }
-            let _ = self.inner.pump_udp_socket(&self.socket, now);
+            self.errors
+                .pump(self.inner.pump_udp_socket(&self.socket, now));
             let out = self.inner.poll(now, events, budget);
-            let _ = self.inner.pump_udp_socket(&self.socket, now);
+            self.errors
+                .pump(self.inner.pump_udp_socket(&self.socket, now));
             out
         }
 
@@ -652,7 +737,8 @@ pub mod webrtc_udp {
 
         fn flush(&mut self, now: Timestamp) {
             self.inner.flush(now);
-            let _ = self.inner.pump_udp_socket(&self.socket, now);
+            self.errors
+                .pump(self.inner.pump_udp_socket(&self.socket, now));
         }
 
         fn disconnect(&mut self, session: SessionId, reason: DisconnectReason) {

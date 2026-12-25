@@ -7,6 +7,7 @@ Exits non-zero on any Enforced violation; prints Measured warnings without faili
 
 from __future__ import annotations
 
+import json
 import pathlib
 import re
 import subprocess
@@ -257,7 +258,8 @@ def check_lockfile_transitive_purity(
     errors: list[str],
 ) -> None:
     lock_path = ROOT / "Cargo.lock"
-    if not lock_path.exists():
+    if not lock_path.is_file():
+        errors.append("[LOCK] missing checked-in Cargo.lock")
         return
 
     core_banned = CORE_FACADE_BANNED_EXTERNAL_DEPS | GLOBAL_BANNED_EXTERNAL_DEPS | {
@@ -351,14 +353,21 @@ def check_lib_attributes_and_source(errors: list[str]) -> None:
         if "#![no_std]" not in code:
             errors.append(f"[NO_STD] missing `#![no_std]` in {rel(path)}")
 
-    # Every workspace library crate (including M2/M3 transports & derive) MUST forbid unsafe_code.
-    all_libs = [
-        ROOT / "src" / "lib.rs",
-        *sorted((ROOT / "crates").glob("*/src/lib.rs")),
-        *sorted((ROOT / "crates").glob("*/src/main.rs")),
-        *sorted((ROOT / "crates").glob("*/build.rs")),
-    ]
-    for path in all_libs:
+    # Cargo resolves explicit paths, implicit src/bin and benches, and custom build scripts.
+    metadata = subprocess.run(
+        ["cargo", "metadata", "--no-deps", "--locked", "--format-version", "1"],
+        cwd=ROOT, capture_output=True, encoding="utf-8", check=False,
+    )
+    if metadata.returncode:
+        errors.append(f"[TARGETS] cargo metadata failed: {metadata.stderr.strip()}")
+        return
+    production = {
+        pathlib.Path(target["src_path"])
+        for package in json.loads(metadata.stdout)["packages"]
+        for target in package["targets"]
+        if not set(target["kind"]) & {"test", "example"}
+    }
+    for path in sorted(production):
         code = strip_comments(path.read_text(encoding="utf-8"))
         if "#![forbid(unsafe_code)]" not in code:
             errors.append(f"[UNSAFE] missing `#![forbid(unsafe_code)]` in {rel(path)}")
@@ -369,7 +378,17 @@ def check_lib_attributes_and_source(errors: list[str]) -> None:
         (re.compile(r"\bmem::forget\b"), "library code must not call mem::forget"),
         (re.compile(r"\bpub\s+mod\s+__private\b"), "forbidden `pub mod __private` escape hatch"),
     ]
-    privacy_re = re.compile(r"(?:_agent-scratch|_repo-ref|100\.\d+\.\d+\.\d+|[A-Z]:\\\\)")
+    privacy_re = re.compile(
+        r"(?:_agent[-]scratch|_repo[-]ref|\b100\.\d{1,3}\.\d{1,3}\.\d{1,3}\b|"
+        r"\b[a-z]:[\\/]|\bssh\s+(?:win|mac(?:book)?)\b)", re.IGNORECASE,
+    )
+    public = {ROOT / "AGENTS.md", ROOT / "ARCHITECTURE.md", *ROOT.glob("README*")}
+    public.update((ROOT / "crates").glob("*/README*"))
+    for tree in ("docs", "website/src", "tools", ".github"):
+        public.update((ROOT / tree).rglob("*"))
+    for path in sorted(public):
+        if path.is_file() and privacy_re.search(path.read_text(encoding="utf-8", errors="ignore")):
+            errors.append(f"[PRIVACY] private path/IP pattern detected in {rel(path)}")
 
     rs_files = [
         *(ROOT / "src").rglob("*.rs"),
@@ -410,12 +429,6 @@ def check_governance(errors: list[str], warnings: list[str]) -> None:
             errors.append(f"[DOCS] AGENTS.md has {lines} lines (max {MAX_AGENTS_LINES})")
         elif lines > 100:
             warnings.append(f"[MEASURED] AGENTS.md has {lines} lines (target <= 100)")
-
-    for doc_path in [agents, ROOT / "ARCHITECTURE.md", *sorted((ROOT / "docs").rglob("*.md"))]:
-        if doc_path.exists():
-            txt = doc_path.read_text(encoding="utf-8")
-            if re.search(r"(?:_agent-scratch|_repo-ref|100\.\d+\.\d+\.\d+|[C-Z]:\\)", txt):
-                errors.append(f"[PRIVACY] private host path/IP leaked in {rel(doc_path)}")
 
 
 def main() -> int:

@@ -1,4 +1,4 @@
-//! UE5 Iris-Scale Replication Fanout, Mode A 8-Frame Rollback Storm, Mode B Sleeping Zero-Wake,
+//! UE5 Iris-Scale Replication Fanout, Mode A 7-Frame Prediction and Replay, Mode B Sleeping Zero-Wake,
 //! and Mode C Relay Macro-Benchmarks (`cargo bench -p reelback-stress --bench iris_fanout`).
 
 #![forbid(unsafe_code)]
@@ -234,7 +234,7 @@ fn run_iris_case(
         BenchSpec {
             name,
             warmup_batches: 2,
-            samples: 18,
+            samples: 128,
             batch_iters: 1,
             bytes_per_op: last_bytes_per_client * client_count,
         },
@@ -434,6 +434,13 @@ impl BaryxSimDriver3d for ArenaDriver {
         world.step(dt)
     }
 
+    fn register_custom_constraints(
+        &self,
+        registry: &mut baryx_3d::CustomConstraintRegistry3d,
+    ) -> Result<(), PhysicsError> {
+        self.vehicle.register_codec(registry)
+    }
+
     fn capture_extra(&self, slot: &mut Option<Self::ExtraSnapshot>) {
         let buf = slot.get_or_insert_with(Vec::new);
         self.character.capture_state(buf);
@@ -497,9 +504,10 @@ fn main() {
         150,
     );
 
-    // 2. Mode A 8-Frame Rollback Storm (64 dynamic bodies + CharacterVirtual3d + VehicleController3d).
+    // 2. Mode A 7-Frame Prediction and Replay (64 dynamic bodies + CharacterVirtual3d + VehicleController3d).
     {
-        let preset = RoomPreset::try_arena_rollback(2, 0, 0xCAFE_BEEF).unwrap();
+        let mut preset = RoomPreset::try_arena_rollback(2, 0, 0xCAFE_BEEF).unwrap();
+        preset.rollback.initial_input_delay = 0;
         let mut host = ArenaDriver::build(64);
         let mut sess: RollbackSession<_, _, ()> =
             RollbackSession::new(preset.rollback, ArenaInput::default()).unwrap();
@@ -536,13 +544,13 @@ fn main() {
         let mut toggle = 1i8;
         runner.bench(
             BenchSpec {
-                name: "mode_a_8frame_rollback_64b_char_veh",
+                name: "mode_a_7_predict_7_replay_64b_char_veh",
                 warmup_batches: 2,
-                samples: 15,
+                samples: 128,
                 batch_iters: 1,
                 bytes_per_op: 0,
             },
-            "8-frame restore + 8 resim ticks (vs 16.67 ms budget)",
+            "7 predicted advances + late inputs + restore + 7 resimulations",
             || {
                 let start_f = sess.current_frame();
                 // Predict 7 frames ahead without Player 1's inputs.
@@ -557,7 +565,7 @@ fn main() {
                         .unwrap();
                     sess.execute_advance(&mut host, &pred, &mut sink).unwrap();
                 }
-                // Late mispredicted remote input arrives for `start_f` -> triggers 7-8 frame rollback!
+                // Late mispredicted remote input arrives for `start_f` -> triggers exactly seven replay steps.
                 toggle = -toggle;
                 for k in 0..7u64 {
                     sess.receive_remote_input(
@@ -571,7 +579,10 @@ fn main() {
                         },
                     );
                 }
-                sess.execute_reconcile(&mut host, &pred, &mut sink).unwrap()
+                let before = sess.total_replay_steps();
+                let outcome = sess.execute_reconcile(&mut host, &pred, &mut sink).unwrap();
+                assert_eq!(sess.total_replay_steps() - before, 7);
+                outcome
             },
         );
     }
@@ -633,7 +644,7 @@ fn main() {
             BenchSpec {
                 name: "mode_b_200_sleeping_reconcile_zero_wake",
                 warmup_batches: 3,
-                samples: 30,
+                samples: 128,
                 batch_iters: 20,
                 bytes_per_op: 0,
             },
