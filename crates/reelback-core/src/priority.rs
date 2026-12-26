@@ -518,6 +518,12 @@ struct AccumulatorEntry {
     ticks_unsent: u32,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct RoomIntervals<'a> {
+    pub entities: &'a BTreeMap<EntityKey, u16>,
+    pub components: &'a BTreeMap<(EntityKey, ComponentId), u16>,
+}
+
 /// Anti-starvation per-peer priority accumulator (`Priority += BaseRelevance` each unsent tick).
 ///
 /// Deduplicates repeated `(EntityKey, ComponentId)` candidates within one tick (taking maximum
@@ -546,6 +552,8 @@ impl PriorityAccumulator {
     }
 
     /// Overrides the entity default for this component. Zero and one allow every tick.
+    /// A near-to-far transition measures the longer interval from the last committed send
+    /// (`last_sent_tick`), including a send at full rate. Changing the rate does not restart it.
     pub fn set_min_send_interval(
         &mut self,
         entity: EntityKey,
@@ -566,6 +574,8 @@ impl PriorityAccumulator {
     }
 
     /// Sets a default for all components without an explicit override.
+    /// Moving from near to far applies the longer interval to each component's own
+    /// `last_sent_tick`. Time since its last committed send already counts toward the interval.
     pub fn set_entity_min_send_interval(&mut self, entity: EntityKey, ticks: u16) {
         self.entity_intervals.insert(entity, ticks.max(1));
     }
@@ -577,13 +587,21 @@ impl PriorityAccumulator {
 
     // Read the pending debt and committed clock in one map lookup. A host rewind
     // starts a new interval instead of holding the record until the old tick catches up.
-    fn projection(&self, cand: PriorityCandidate, tick: CompletedTick) -> (u32, u32, bool) {
-        let Some(entry) = self.entries.get(&(cand.entity, cand.component)) else {
+    fn projection(
+        &self,
+        cand: PriorityCandidate,
+        tick: CompletedTick,
+        room: Option<RoomIntervals<'_>>,
+    ) -> (u32, u32, bool) {
+        let key = (cand.entity, cand.component);
+        let Some(entry) = self.entries.get(&key) else {
             return (0, 0, false);
         };
         let cooling_down = entry.last_sent_tick.is_some_and(|last| {
-            let interval = entry
-                .min_interval
+            let interval = room
+                .and_then(|r| r.components.get(&key).copied())
+                .or(entry.min_interval)
+                .or_else(|| room.and_then(|r| r.entities.get(&cand.entity).copied()))
                 .or_else(|| self.entity_intervals.get(&cand.entity).copied())
                 .unwrap_or(1);
             interval > 1
@@ -660,18 +678,14 @@ impl PriorityAccumulator {
             let was_sent = sent_metas
                 .iter()
                 .any(|m| m.entity == cand.entity && m.component == cand.component);
+            // A room override can apply even when this peer has no interval configured.
+            let entry = self.entries.entry(key).or_default();
             if was_sent {
-                if self.entity_intervals.contains_key(&cand.entity) {
-                    self.entries.entry(key).or_default();
-                }
-                if let Some(entry) = self.entries.get_mut(&key) {
-                    entry.last_sent_tick = Some(tick);
-                    entry.accumulated = 0;
-                    entry.ticks_unsent = 0;
-                }
+                entry.last_sent_tick = Some(tick);
+                entry.accumulated = 0;
+                entry.ticks_unsent = 0;
             } else {
                 let rel = cand.base_relevance.max(1);
-                let entry = self.entries.entry(key).or_default();
                 entry.accumulated = entry.accumulated.saturating_add(rel);
                 entry.ticks_unsent = entry.ticks_unsent.saturating_add(1);
             }
@@ -692,6 +706,16 @@ impl PriorityAccumulator {
         self.entries
             .get(&(entity, component))
             .map(|e| (e.accumulated, e.ticks_unsent))
+    }
+
+    /// Clears debt and send clocks for a new spawn generation, preserving configured intervals.
+    pub fn reset_entity_scheduling(&mut self, entity: EntityKey) {
+        let range = (entity, ComponentId(0))..=(entity, ComponentId(u64::MAX));
+        for (_, entry) in self.entries.range_mut(range) {
+            entry.accumulated = 0;
+            entry.ticks_unsent = 0;
+            entry.last_sent_tick = None;
+        }
     }
 
     /// Drops all accumulator entries belonging to an exited/despawned entity using
@@ -869,6 +893,7 @@ impl MtuStateDatagramPacker {
             peer,
             priority,
             None,
+            None,
             candidates,
             tick,
             max_unreliable_payload,
@@ -938,6 +963,7 @@ impl MtuStateDatagramPacker {
             peer,
             priority,
             Some(scoped),
+            None,
             candidates,
             tick,
             max_unreliable_payload,
@@ -950,6 +976,7 @@ impl MtuStateDatagramPacker {
     fn rank_units(
         &mut self,
         priority: &PriorityAccumulator,
+        room: Option<RoomIntervals<'_>>,
         peer: &PeerReplicationState,
         shadow: &ShadowTable,
         tick: CompletedTick,
@@ -958,7 +985,7 @@ impl MtuStateDatagramPacker {
         self.ranked.clear();
         let mut grouped = false;
         for &candidate in &self.candidates_scratch {
-            let (score, ticks, throttled) = priority.projection(candidate, tick);
+            let (score, ticks, throttled) = priority.projection(candidate, tick, room);
             let group = group_of(candidate.entity, candidate.component);
             if group == 0
                 && throttled
@@ -1011,13 +1038,14 @@ impl MtuStateDatagramPacker {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn prepare_grouped<G>(
+    pub(crate) fn prepare_grouped<G>(
         &mut self,
         shadow: &ShadowTable,
         schemas: &SchemaTable,
         peer: &PeerReplicationState,
-        priority: &mut PriorityAccumulator,
+        priority: &PriorityAccumulator,
         scoped: Option<&ScopedEntities>,
+        room: Option<RoomIntervals<'_>>,
         candidates: &[PriorityCandidate],
         tick: CompletedTick,
         max_unreliable_payload: usize,
@@ -1045,7 +1073,7 @@ impl MtuStateDatagramPacker {
             cand.view != ViewMask::NONE
                 && peer.needs_send(shadow, cand.entity, cand.component, cand.view)
         });
-        self.rank_units(priority, peer, shadow, tick, group_of);
+        self.rank_units(priority, room, peer, shadow, tick, group_of);
         if self.ranked.is_empty() {
             return Ok(PackedBatchSummary::default());
         }

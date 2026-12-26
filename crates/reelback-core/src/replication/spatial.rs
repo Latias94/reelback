@@ -234,6 +234,9 @@ impl SpatialGridInterest {
     ) -> Result<(), SpatialGridError> {
         out.clear();
         let radius = u32::try_from(radius).map_err(|_| SpatialGridError::InvalidRadius)?;
+        if self.non_planar == 0 && center.y.unsigned_abs() > u64::from(radius) {
+            return Ok(());
+        }
         self.query(center, u64::from(radius).pow(2), out, |_, _| true)
     }
 

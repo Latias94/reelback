@@ -16,7 +16,7 @@ use crate::diagnostics::{TelemetryEvent, TelemetrySink};
 use crate::identity::{EntityKey, NetworkEntityId, PeerId, SessionEntitySlot, SessionId};
 use crate::priority::{
     MtuStateDatagramPacker, PackedBatchSummary, PriorityAccumulator, PriorityCandidate,
-    ScopeLifecycleCmd, ScopedEntities, ScopedEntityPhase,
+    RoomIntervals, ScopeLifecycleCmd, ScopedEntities, ScopedEntityPhase,
 };
 use crate::replication::{PeerReplicationState, ReplicationError, ShadowTable};
 use crate::timeline::{CompletedTick, Timestamp};
@@ -585,23 +585,17 @@ impl ServerRoom {
         self.component_intervals
             .insert((entity, component), ticks.max(1));
     }
-    /// Restores the entity-wide interval for this component.
+    /// Removes the room override, revealing the peer component interval or entity default.
     pub fn clear_min_send_interval(&mut self, entity: EntityKey, component: ComponentId) {
         self.component_intervals.remove(&(entity, component));
-        for peer in self.peers.values_mut() {
-            peer.priority.clear_min_send_interval(entity, component);
-        }
     }
     /// Sets the default send interval for all components of an entity across peers.
     pub fn set_entity_min_send_interval(&mut self, entity: EntityKey, ticks: u16) {
         self.entity_intervals.insert(entity, ticks.max(1));
     }
-    /// Restores full rate for components without overrides.
+    /// Removes the room default, revealing any per-peer entity interval.
     pub fn clear_entity_min_send_interval(&mut self, entity: EntityKey) {
         self.entity_intervals.remove(&entity);
-        for peer in self.peers.values_mut() {
-            peer.priority.clear_entity_min_send_interval(entity);
-        }
     }
 
     fn mark_live(&mut self, entity: EntityKey) {
@@ -706,13 +700,11 @@ impl ServerRoom {
         }
 
         for peer in self.peers.values_mut() {
-            if peer.scoped.on_exit(entity).is_some() {
-                if !peer.sent_lifecycle.contains_key(&entity) {
-                    let _ = peer.scoped.cancel_unsent_despawn(entity);
-                }
-                peer.replication.clear_entity(entity);
-                peer.priority.clear_entity(entity);
+            if peer.scoped.on_exit(entity).is_some() && !peer.sent_lifecycle.contains_key(&entity) {
+                let _ = peer.scoped.cancel_unsent_despawn(entity);
             }
+            peer.replication.clear_entity(entity);
+            peer.priority.clear_entity(entity);
         }
     }
 
@@ -959,10 +951,40 @@ impl ServerRoom {
             globally_despawned: &self.globally_despawned,
             entity_groups: &self.entity_groups,
             component_groups: &self.component_groups,
-            entity_intervals: &self.entity_intervals,
-            component_intervals: &self.component_intervals,
+            intervals: RoomIntervals {
+                entities: &self.entity_intervals,
+                components: &self.component_intervals,
+            },
         };
         context.prepare_all(&mut self.peers);
+        self.dispatch_prepared(now, telemetry)
+    }
+
+    fn discard_prepared(&mut self) {
+        for peer in self.peers.values_mut() {
+            peer.work.packer.discard_prepared();
+            peer.work.prepared = None;
+        }
+    }
+
+    fn dispatch_prepared(
+        &mut self,
+        now: Timestamp,
+        telemetry: &mut impl TelemetrySink,
+    ) -> Result<usize, ReplicationError> {
+        // Validate the entire tick before allowing the first irreversible send.
+        for peer in self.peers.values() {
+            if peer.state != ServerLifecycle::InGame {
+                continue;
+            }
+            let error = match peer.work.prepared {
+                Some(Ok(_)) => continue,
+                Some(Err(error)) => error,
+                None => ReplicationError::PreparedBatchMismatch,
+            };
+            self.discard_prepared();
+            return Err(error);
+        }
 
         // Phase 3: the BTreeMap preserves session order for both the mux and telemetry.
         let mut batches_sent = 0;
@@ -970,7 +992,14 @@ impl ServerRoom {
             if peer.state != ServerLifecycle::InGame {
                 continue;
             }
-            batches_sent += usize::from(peer.dispatch(session, &mut self.mux, telemetry)?);
+            match peer.dispatch(session, &mut self.mux, telemetry) {
+                Ok(sent) => batches_sent += usize::from(sent),
+                Err(error) => {
+                    self.discard_prepared();
+                    self.mux.flush(now);
+                    return Err(error);
+                }
+            }
         }
         self.mux.flush(now);
         Ok(batches_sent)
@@ -1179,8 +1208,7 @@ struct PackContext<'a> {
     globally_despawned: &'a BTreeMap<EntityKey, u64>,
     entity_groups: &'a BTreeMap<EntityKey, u32>,
     component_groups: &'a BTreeMap<(EntityKey, ComponentId), u32>,
-    entity_intervals: &'a BTreeMap<EntityKey, u16>,
-    component_intervals: &'a BTreeMap<(EntityKey, ComponentId), u16>,
+    intervals: RoomIntervals<'a>,
 }
 
 impl PackContext<'_> {
@@ -1195,7 +1223,12 @@ impl PackContext<'_> {
                 .count();
             if count >= self.config.parallel_peer_threshold.max(2) {
                 let workers = match self.config.parallel_max_threads {
-                    0 => std::thread::available_parallelism().map_or(1, usize::from),
+                    0 => {
+                        static WORKERS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+                        *WORKERS.get_or_init(|| {
+                            std::thread::available_parallelism().map_or(1, usize::from)
+                        })
+                    }
                     n => n,
                 }
                 .clamp(1, count);
@@ -1322,24 +1355,6 @@ impl PackContext<'_> {
             if peer_state.sent_lifecycle.get(&entity).copied() == Some(mark) {
                 continue;
             }
-            match cmd {
-                ScopeLifecycleCmd::Spawn {
-                    entity, spawn_gen, ..
-                } => {
-                    if peer_state
-                        .sent_lifecycle
-                        .get(&entity)
-                        .is_some_and(|m| m.spawn_gen != spawn_gen)
-                    {
-                        peer_state.replication.clear_entity(entity);
-                        peer_state.priority.clear_entity(entity);
-                    }
-                }
-                ScopeLifecycleCmd::Despawn { entity, .. } => {
-                    peer_state.replication.clear_entity(entity);
-                    peer_state.priority.clear_entity(entity);
-                }
-            }
             if work.to_send_cmds_scratch.len() >= max_cmds_cfg {
                 break;
             }
@@ -1351,6 +1366,24 @@ impl PackContext<'_> {
                     });
                 }
                 break;
+            }
+            match cmd {
+                ScopeLifecycleCmd::Spawn {
+                    entity, spawn_gen, ..
+                } => {
+                    if peer_state
+                        .sent_lifecycle
+                        .get(&entity)
+                        .is_some_and(|m| m.spawn_gen != spawn_gen)
+                    {
+                        peer_state.replication.clear_entity(entity);
+                        peer_state.priority.reset_entity_scheduling(entity);
+                    }
+                }
+                ScopeLifecycleCmd::Despawn { entity, .. } => {
+                    peer_state.replication.clear_entity(entity);
+                    peer_state.priority.clear_entity(entity);
+                }
             }
             batch_bytes += rec_bytes;
             let slot = match cmd {
@@ -1382,16 +1415,6 @@ impl PackContext<'_> {
                 _ => None,
             };
             if let Some((spawn_gen, scoped_view)) = authorized {
-                if let Some(&ticks) = self.entity_intervals.get(&cand.entity) {
-                    peer_state
-                        .priority
-                        .set_entity_min_send_interval(cand.entity, ticks);
-                }
-                if let Some(&ticks) = self.component_intervals.get(&(cand.entity, cand.component)) {
-                    peer_state
-                        .priority
-                        .set_min_send_interval(cand.entity, cand.component, ticks);
-                }
                 let effective_view = ViewMask(cand.view.0 & scoped_view.0);
                 if effective_view != ViewMask::NONE {
                     peer_state.replication.refresh_sleeping_debt(
@@ -1420,12 +1443,13 @@ impl PackContext<'_> {
         if work.datagram_buf.len() < peer_mtu {
             work.datagram_buf.resize(peer_mtu, 0);
         }
-        let summary = work.packer.prepare_compact_grouped_for_peer(
+        let summary = work.packer.prepare_grouped(
             self.shadow,
             self.schemas,
             &peer_state.replication,
-            &mut peer_state.priority,
-            &peer_state.scoped,
+            &peer_state.priority,
+            Some(&peer_state.scoped),
+            Some(self.intervals),
             &work.filtered_candidates_scratch,
             tick,
             peer_mtu,
@@ -1530,4 +1554,91 @@ impl ServerPeerState {
         }
         Ok(false)
     }
+}
+
+// Only a test inside the room can invalidate a batch between preparation and dispatch.
+#[cfg(test)]
+#[test]
+fn dispatch_errors_release_all_bindings_and_flush_accepted_sends() -> Result<(), ReplicationError> {
+    use crate::{InMemoryConfig, InMemoryServerDriver, NoopTelemetrySink, SequentialAuthHook};
+    use reelback_wire::{ComponentSchema, FieldDesc, FieldKind};
+
+    static FIELDS: [FieldDesc; 1] = [FieldDesc::new("active", FieldKind::Bool)];
+    let mut schemas = SchemaTable::new();
+    let component = schemas.register(ComponentSchema::new("Flag", 1, &FIELDS)?)?;
+    let mut server = ServerRoom::new(schemas, ServerRoomConfig::default());
+    let driver =
+        InMemoryServerDriver::new(InMemoryConfig::default(), SequentialAuthHook::default());
+    let _clients: Vec<_> = (0..3)
+        .map(|_| driver.connect_local_client(Vec::new()))
+        .collect();
+    server.add_driver(Box::new(driver));
+    let _ = server.poll(Timestamp::ZERO, PollBudget::default(), &mut Vec::new());
+    assert_eq!(server.peers.len(), 3);
+    let entity = EntityKey::new(
+        NetworkEntityId::new(1).ok_or(EncodeError::InvalidSchema)?,
+        0,
+    );
+    server.upsert_component(entity, component, CompletedTick(1), &[1], false)?;
+    let candidate = PriorityCandidate {
+        entity,
+        component,
+        view: ViewMask::PUBLIC,
+        base_relevance: 1,
+        spawn_gen: 0,
+    };
+    for fail_before_dispatch in [true, false] {
+        for (i, peer) in server.peers.values_mut().enumerate() {
+            peer.state = ServerLifecycle::InGame;
+            let work = &mut peer.work;
+            let summary = work.packer.prepare_for_peer(
+                &server.shadow,
+                &server.schemas,
+                &peer.replication,
+                &mut peer.priority,
+                &[candidate],
+                CompletedTick(1),
+                work.datagram_buf.len(),
+                &mut work.datagram_buf,
+            )?;
+            assert_eq!(summary.record_count, 1);
+            work.prepared = Some(Ok(summary));
+            if i == 1 {
+                if fail_before_dispatch {
+                    work.prepared = Some(Err(ReplicationError::MissingShadowEntry));
+                } else {
+                    // Advance the batch ID to force a commit error after the mux accepts the send.
+                    peer.replication.record_sent_batch_slice(&[])?;
+                }
+            }
+        }
+        let now = Timestamp::from_millis(16);
+        let error = if fail_before_dispatch {
+            ReplicationError::MissingShadowEntry
+        } else {
+            ReplicationError::PreparedBatchMismatch
+        };
+        assert_eq!(
+            server.dispatch_prepared(now, &mut NoopTelemetrySink),
+            Err(error)
+        );
+        for (i, (&session, peer)) in server.peers.iter_mut().enumerate() {
+            assert!(peer.work.prepared.is_none());
+            assert_eq!(
+                peer.work
+                    .packer
+                    .commit_prepared(&mut peer.replication, &mut peer.priority)?,
+                0
+            );
+            let stats = server
+                .mux
+                .telemetry(session)
+                .ok_or(ReplicationError::PreparedBatchMismatch)?;
+            assert_eq!(stats.tx_bytes > 0, !fail_before_dispatch && i < 2);
+            if !fail_before_dispatch {
+                assert_eq!(stats.sampled_at, now);
+            }
+        }
+    }
+    Ok(())
 }

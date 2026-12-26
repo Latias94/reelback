@@ -55,6 +55,28 @@ fn iris_dyadic_world_negative_cells_and_integer_extremes() {
 }
 
 #[test]
+fn planar_query_outside_vertical_reach_skips_the_cell_budget() {
+    let key = entity(1, 0);
+    let mut g = grid(1, 1, 1);
+    g.upsert_entity(key, SpatialPos::default()).unwrap();
+    let mut result = vec![(key, 0)];
+    for y in [3, -3, i64::MIN] {
+        g.query_radius_into(SpatialPos::xyz(0, y, 0), 2, &mut result)
+            .unwrap();
+        assert!(result.is_empty());
+    }
+    // A sphere touching the plane still needs to check cells.
+    assert_eq!(
+        g.query_radius_into(SpatialPos::xyz(0, 2, 0), 2, &mut result),
+        Err(SpatialGridError::QueryBudgetExceeded)
+    );
+    let center = SpatialPos::xyz(0, 3, 0);
+    g.upsert_entity(key, center).unwrap();
+    g.query_radius_into(center, 0, &mut result).unwrap();
+    assert_eq!(result, [(key, 0)]);
+}
+
+#[test]
 fn iris_capacity_reuse_hysteresis_and_query_budget() {
     use SpatialGridError::*;
     for size in [0, -1] {
@@ -286,6 +308,22 @@ fn dots_four_tick_interval_cuts_records_by_three_quarters() {
     assert_eq!(ticks, (1..=60).step_by(4).collect::<Vec<_>>());
 }
 #[test]
+fn slower_rate_counts_from_the_last_full_rate_send() {
+    let mut s = Sender::new();
+    s.priority = PriorityAccumulator::new();
+    let c = s.candidate;
+    assert!(s.send(1, false, false).is_some());
+    s.priority.set_entity_min_send_interval(c.entity, 4);
+    assert!(s.send(4, false, false).is_none());
+    assert!(s.send(5, false, false).is_some());
+    s.priority.set_min_send_interval(c.entity, c.component, 1);
+    assert!(s.send(6, false, false).is_some());
+    s.priority.set_min_send_interval(c.entity, c.component, 5);
+    assert!(s.send(10, false, false).is_none());
+    assert!(s.send(11, false, false).is_some());
+}
+
+#[test]
 fn dots_discard_preserves_send_clock_and_component_override() {
     let mut s = Sender::new();
     let c = s.candidate;
@@ -369,7 +407,8 @@ fn dots_mixed_rate_group_waits_as_one_and_flushes_for_sleep() {
 fn dots_room_defaults_override_clear_and_reentry() {
     let (schemas, component) = make_schema_table();
     let (mut server, mut client) = super::host_ergonomics_m5::rooms(schemas, 512);
-    let e = entity(3, 0);
+    let c = rate_candidate(component);
+    let e = c.entity;
     server.set_entity_min_send_interval(e, 8);
     server.set_min_send_interval(e, component, 2);
     let mut sent = Vec::new();
@@ -384,39 +423,185 @@ fn dots_room_defaults_override_clear_and_reentry() {
         if tick == 9 {
             server.set_entity_min_send_interval(e, 8);
         }
-        server
-            .upsert_component(
-                e,
-                component,
-                CompletedTick(tick),
-                &pack_words([0.; 3], tick as u32, 1),
-                false,
-            )
-            .unwrap();
-        let n = server
-            .broadcast_tick(
-                CompletedTick(tick),
-                now,
-                |_, _, vis, cands| {
-                    if tick != 10 {
-                        vis.push((e, ViewMask::PUBLIC));
-                        cands.push(PriorityCandidate {
-                            entity: e,
-                            component,
-                            view: ViewMask::PUBLIC,
-                            base_relevance: 1,
-                            spawn_gen: 0,
-                        });
-                    }
-                },
-                &mut NoopTelemetrySink,
-            )
-            .unwrap();
-        if n > 0 {
+        if rate_tick(&mut server, tick, c, tick != 10, |_, _| {}) > 0 {
             sent.push(tick);
         }
         let _ = client.poll(now, PollBudget::default(), &mut Vec::new());
         let _ = server.poll(now, PollBudget::default(), &mut Vec::new());
     }
     assert_eq!(sent, [2, 4, 7, 8, 12]);
+}
+
+fn rate_candidate(component: ComponentId) -> PriorityCandidate {
+    PriorityCandidate {
+        entity: entity(1, 0),
+        component,
+        view: ViewMask::PUBLIC,
+        base_relevance: 1,
+        spawn_gen: 0,
+    }
+}
+
+fn rate_tick(
+    server: &mut ServerRoom,
+    tick: u64,
+    candidate: PriorityCandidate,
+    visible: bool,
+    configure: impl Fn(&ScopedEntities, &mut PriorityAccumulator),
+) -> usize {
+    server
+        .upsert_component(
+            candidate.entity,
+            candidate.component,
+            CompletedTick(tick),
+            &pack_words([0.; 3], tick as u32, 1),
+            false,
+        )
+        .unwrap();
+    server
+        .broadcast_tick_with_interest(
+            CompletedTick(tick),
+            Timestamp::from_millis(tick * 16),
+            |_, _, scope, priority, entities, candidates| {
+                configure(scope, priority);
+                if visible {
+                    entities.push((candidate.entity, candidate.view));
+                    candidates.push(candidate);
+                }
+            },
+            &mut NoopTelemetrySink,
+        )
+        .unwrap()
+}
+
+#[test]
+fn clearing_room_rates_reveals_each_peer_rate_in_precedence_order() {
+    let (schemas, component) = make_schema_table();
+    let (mut server, mut client) = super::host_ergonomics_m5::rooms(schemas, 512);
+    let c = rate_candidate(component);
+    server.set_min_send_interval(c.entity, component, 2);
+    server.set_entity_min_send_interval(c.entity, 4);
+    let mut sent = Vec::new();
+    for tick in 1..=17 {
+        match tick {
+            5 => server.clear_min_send_interval(c.entity, component),
+            12 => server.clear_entity_min_send_interval(c.entity),
+            _ => {}
+        }
+        let count = rate_tick(&mut server, tick, c, true, |_, priority| match tick {
+            1 => {
+                priority.set_min_send_interval(c.entity, component, 3);
+                priority.set_entity_min_send_interval(c.entity, 5);
+            }
+            8 => priority.clear_min_send_interval(c.entity, component),
+            17 => priority.clear_entity_min_send_interval(c.entity),
+            _ => {}
+        });
+        if count > 0 {
+            sent.push(tick);
+        }
+        let now = Timestamp::from_millis(tick * 16);
+        let _ = client.poll(now, PollBudget::default(), &mut Vec::new());
+        let _ = server.poll(now, PollBudget::default(), &mut Vec::new());
+    }
+    // Spawn ACK, then room component, peer component, room entity, peer entity, full rate.
+    assert_eq!(sent, [2, 4, 7, 11, 16, 17]);
+}
+
+#[test]
+fn reentry_before_despawn_ack_keeps_phase_one_rates_and_resets_debt() {
+    let (schemas, component) = make_schema_table();
+    let (mut server, mut client) = super::host_ergonomics_m5::rooms(schemas, 512);
+    let c = rate_candidate(component);
+    let mut sent = Vec::new();
+    for tick in 1..=13 {
+        let count = rate_tick(
+            &mut server,
+            tick,
+            c,
+            tick != 3,
+            |scope, priority| match tick {
+                4 => {
+                    assert!(matches!(
+                        scope.phase(c.entity),
+                        Some(ScopedEntityPhase::PendingDespawn { .. })
+                    ));
+                    priority.set_min_send_interval(c.entity, component, 3);
+                    priority.set_entity_min_send_interval(c.entity, 5);
+                    priority.accumulate_and_rank(&[c]);
+                }
+                5 => assert_eq!(priority.inspect(c.entity, component), Some((0, 0))),
+                9 => priority.clear_min_send_interval(c.entity, component),
+                _ => {}
+            },
+        );
+        if count > 0 {
+            sent.push(tick);
+        }
+        if tick != 3 {
+            let now = Timestamp::from_millis(tick * 16);
+            let _ = client.poll(now, PollBudget::default(), &mut Vec::new());
+            let _ = server.poll(now, PollBudget::default(), &mut Vec::new());
+        }
+    }
+    assert_eq!(sent, [2, 5, 8, 13]);
+}
+
+#[test]
+fn lifecycle_cap_preserves_deferred_despawn_until_its_turn() {
+    let (schemas, component) = make_schema_table();
+    let (mut server, _client) = super::host_ergonomics_m5::rooms(schemas, 512);
+    let last = ServerRoomConfig::default().max_lifecycle_cmds_per_tick as u64 + 1;
+    let deferred = entity(last, 0);
+    for tick in 1..=5 {
+        server
+            .broadcast_tick_with_interest(
+                CompletedTick(tick),
+                Timestamp::from_millis(tick * 16),
+                |_, _, _, priority, visible, _| {
+                    if tick <= 2 {
+                        visible.extend((1..=last).map(|i| (entity(i, 0), ViewMask::PUBLIC)));
+                    }
+                    match tick {
+                        3 => {
+                            for key in [entity(1, 0), deferred] {
+                                priority.set_min_send_interval(key, component, 3);
+                            }
+                        }
+                        4 => {
+                            assert_eq!(priority.inspect(entity(1, 0), component), None);
+                            assert_eq!(priority.inspect(deferred, component), Some((0, 0)));
+                        }
+                        5 => assert_eq!(priority.inspect(deferred, component), None),
+                        _ => {}
+                    }
+                },
+                &mut NoopTelemetrySink,
+            )
+            .unwrap();
+    }
+}
+
+#[test]
+fn global_despawn_clears_peer_intervals_even_without_scope() {
+    let (schemas, component) = make_schema_table();
+    let (mut server, mut client) = super::host_ergonomics_m5::rooms(schemas, 512);
+    let c = rate_candidate(component);
+    rate_tick(&mut server, 1, c, false, |_, priority| {
+        priority.set_entity_min_send_interval(c.entity, 10);
+        priority.set_min_send_interval(c.entity, component, 8);
+    });
+    server.despawn_entity(c.entity);
+    for tick in 2..=4 {
+        let sent = rate_tick(&mut server, tick, c, true, |scope, priority| {
+            if tick == 2 {
+                assert_eq!(scope.phase(c.entity), None);
+                assert_eq!(priority.inspect(c.entity, component), None);
+            }
+        });
+        assert_eq!(sent, usize::from(tick >= 3));
+        let now = Timestamp::from_millis(tick * 16);
+        let _ = client.poll(now, PollBudget::default(), &mut Vec::new());
+        let _ = server.poll(now, PollBudget::default(), &mut Vec::new());
+    }
 }
