@@ -135,6 +135,8 @@ pub struct WebSocketWebConfig {
     pub preferred_bulk_chunk: usize,
     /// Shed replaceable snapshots at this WebSocket bufferedAmount threshold.
     pub ws_backpressure_bytes: usize,
+    /// Maximum time without write progress before closing a stalled socket. Zero uses 5000 ms.
+    pub ws_write_stall_timeout_ms: u32,
     /// Maximum sends in flight to the Worker across all lanes.
     pub max_outbound_commands: usize,
     /// Inbound event capacity, also used to derive RX credits.
@@ -152,6 +154,7 @@ impl Default for WebSocketWebConfig {
             max_unreliable_payload: 1200,
             preferred_bulk_chunk: 16 * 1024,
             ws_backpressure_bytes: 64 * 1024,
+            ws_write_stall_timeout_ms: 5000,
             max_outbound_commands: 256,
             max_pending_events: 4096,
             handshake_timeout_ms: 5000,
@@ -345,6 +348,8 @@ pub enum WorkerCommand {
         preferred_bulk_chunk: usize,
         /// Backlog threshold for replaceable snapshots.
         ws_backpressure_bytes: usize,
+        /// Maximum time without socket write progress.
+        ws_write_stall_timeout_ms: u32,
         /// Overall handshake deadline.
         handshake_timeout_ms: u32,
         /// Reliable RX credit window.
@@ -437,8 +442,8 @@ pub enum WorkerEvent {
 pub enum PreparedSend {
     /// Message is valid and must be posted to the Dedicated Web Worker.
     Dispatch,
-    /// Message was a replaceable `Lane::UnreliableFast` snapshot shed while background-tabbed.
-    ShedWhileHidden,
+    /// Expired fast message or replaceable snapshot shed while hidden.
+    Shed,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -508,7 +513,7 @@ impl WebTransportWebCore {
             bulk_streams: clamped_pool,
             max_reliable_message: config.max_reliable_message,
             preferred_bulk_chunk: config.preferred_bulk_chunk,
-            keepalive_interval_ms: config.keepalive_interval_ms,
+            keepalive_interval_ms: config.keepalive_interval_ms.min(i32::MAX as u32),
             initial_rx_credits,
             auth_payload,
             server_certificate_hashes: config.server_certificate_hashes,
@@ -565,6 +570,7 @@ impl WebSocketWebCore {
             max_unreliable_payload: config.max_unreliable_payload,
             preferred_bulk_chunk: config.preferred_bulk_chunk,
             ws_backpressure_bytes: config.ws_backpressure_bytes,
+            ws_write_stall_timeout_ms: config.ws_write_stall_timeout_ms,
             handshake_timeout_ms: config.handshake_timeout_ms,
             initial_rx_credits: config.initial_rx_credits(),
         };
@@ -696,6 +702,13 @@ impl<const WS: bool> BrowserCore<WS> {
         if !matches!(self.lifecycle, SessionLifecycle::Connected) || session != self.session_id {
             return Err(SendError::NotConnected);
         }
+        if message.lane == Lane::UnreliableFast
+            && (message.deadline.is_some_and(|dl| self.last_now > dl)
+                || (self.visibility.is_hidden() && message.is_replaceable_snapshot))
+        {
+            self.application_drops = self.application_drops.saturating_add(1);
+            return Ok(PreparedSend::Shed);
+        }
         let max_len = match message.lane {
             Lane::UnreliableFast => {
                 if self.limits.max_unreliable_payload == 0 {
@@ -710,13 +723,6 @@ impl<const WS: bool> BrowserCore<WS> {
                 actual: message.payload.len(),
                 maximum: max_len,
             });
-        }
-        if self.visibility.is_hidden()
-            && message.lane == Lane::UnreliableFast
-            && message.is_replaceable_snapshot
-        {
-            self.application_drops = self.application_drops.saturating_add(1);
-            return Ok(PreparedSend::ShedWhileHidden);
         }
         if self.in_flight_sends >= self.max_outbound_commands {
             return Err(SendError::WouldBlock);
@@ -830,7 +836,13 @@ impl<const WS: bool> BrowserCore<WS> {
                     }));
             }
             WorkerEvent::RttSample { rtt_us } => {
-                self.rtt_us = Some(rtt_us);
+                // Ignore suspended timers and bound the influence of short scheduling spikes.
+                if !self.visibility.is_hidden() && rtt_us < 5_000_000 {
+                    self.rtt_us = Some(self.rtt_us.map_or(rtt_us, |old| {
+                        let sample = rtt_us.min((old * 8).max(250_000));
+                        (old * 7 + sample) / 8
+                    }));
+                }
             }
             WorkerEvent::PayloadLimitsChanged {
                 max_unreliable_payload,
@@ -882,25 +894,34 @@ impl<const WS: bool> BrowserCore<WS> {
                 self.visibility.mark_worker_hidden_coalesced();
             }
             WorkerEvent::Disconnected { reason } => {
-                self.lifecycle = SessionLifecycle::Closed;
-                self.in_flight_sends = 0;
-                self.lanes = [LaneTelemetry::default(); 3];
-                self.pending_events.push_back(TransportEvent::Disconnected {
-                    session: self.session_id,
-                    reason,
-                });
+                self.stage_disconnect(reason);
             }
         }
         true
+    }
+
+    fn stage_disconnect(&mut self, reason: DisconnectReason) {
+        if self
+            .pending_events
+            .iter()
+            .any(|ev| matches!(ev, TransportEvent::Connected { .. }))
+        {
+            self.pending_events.clear();
+        }
+        self.lifecycle = SessionLifecycle::Closed;
+        self.in_flight_sends = 0;
+        self.lanes = [LaneTelemetry::default(); 3];
+        self.pending_events.push_back(TransportEvent::Disconnected {
+            session: self.session_id,
+            reason,
+        });
     }
 
     fn fail_closed(&mut self, reason: DisconnectReason) {
         if matches!(self.lifecycle, SessionLifecycle::Closed) {
             return;
         }
-        self.lifecycle = SessionLifecycle::Closed;
-        self.in_flight_sends = 0;
-        self.lanes = [LaneTelemetry::default(); 3];
+        self.stage_disconnect(reason);
         let code = match reason {
             DisconnectReason::LocalClose(c)
             | DisconnectReason::RemoteClose(c)
@@ -910,10 +931,6 @@ impl<const WS: bool> BrowserCore<WS> {
         };
         self.outbound_commands
             .push_back(WorkerCommand::Disconnect { code });
-        self.pending_events.push_back(TransportEvent::Disconnected {
-            session: self.session_id,
-            reason,
-        });
     }
 }
 
@@ -991,7 +1008,7 @@ impl<const WS: bool> TransportDriver for BrowserCore<WS> {
         message: OutboundMessage,
     ) -> Result<(), RejectedMessage> {
         match self.prepare_send(session, &message) {
-            Ok(PreparedSend::ShedWhileHidden) => Ok(()),
+            Ok(PreparedSend::Shed) => Ok(()),
             Ok(PreparedSend::Dispatch) => {
                 self.record_dispatched(message.lane, message.payload.len());
                 self.outbound_commands.push_back(WorkerCommand::Send {
@@ -1043,12 +1060,6 @@ impl<const WS: bool> TransportDriver for BrowserCore<WS> {
     fn disconnect(&mut self, session: SessionId, reason: DisconnectReason) {
         if session != self.session_id || matches!(self.lifecycle, SessionLifecycle::Closed) {
             return;
-        }
-        let was_connecting = matches!(self.lifecycle, SessionLifecycle::Connecting);
-        if was_connecting {
-            self.pending_events.retain(
-                |ev| !matches!(ev, TransportEvent::Connected { session: s, .. } if *s == session),
-            );
         }
         self.fail_closed(reason);
     }

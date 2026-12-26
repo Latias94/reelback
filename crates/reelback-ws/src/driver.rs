@@ -297,7 +297,7 @@ impl SharedWsStats {
         if message.lane == Lane::UnreliableFast
             && message
                 .deadline
-                .is_some_and(|deadline| deadline.as_micros() <= self.clock.load(Ordering::Acquire))
+                .is_some_and(|deadline| deadline.as_micros() < self.clock.load(Ordering::Acquire))
         {
             self.application_drops.fetch_add(1, Ordering::Relaxed);
             return true;
@@ -559,11 +559,17 @@ impl WsDriverCore {
     }
 
     fn capabilities(&self, session: SessionId) -> Option<TransportCapabilities> {
-        self.sessions.get(&session).map(|s| s.capabilities)
+        self.sessions
+            .get(&session)
+            .filter(|s| s.connected)
+            .map(|s| s.capabilities)
     }
 
     fn payload_limits(&self, session: SessionId) -> Option<PayloadLimits> {
-        self.sessions.get(&session).map(|s| s.limits)
+        self.sessions
+            .get(&session)
+            .filter(|s| s.connected)
+            .map(|s| s.limits)
     }
 
     fn telemetry(&self, session: SessionId) -> Option<TransportTelemetry> {
@@ -616,6 +622,13 @@ pub struct WebSocketServerDriver {
 impl WebSocketServerDriver {
     /// Binds a TCP WebSocket server listener on `bind_addr` (plain `ws://` for dev/LAN or behind a
     /// TLS reverse proxy when `config.behind_tls_proxy = true`).
+    ///
+    /// One dedicated OS thread per server invokes the synchronous AuthHook serially,
+    /// outside the Tokio runtime and the polling thread. Queueing and execution share
+    /// the handshake deadline. Cancellation skips queued work but cannot interrupt a
+    /// running hook, so callbacks should bound their own I/O. Dropping the last sender
+    /// lets the worker exit after its current callback without joining on the caller.
+    /// A panic retires the worker and subsequent requests fail closed with code 500.
     pub fn bind(
         bind_addr: SocketAddr,
         config: WebSocketConfig,

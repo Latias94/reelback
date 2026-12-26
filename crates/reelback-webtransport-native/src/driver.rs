@@ -296,7 +296,7 @@ impl SharedSessionStats {
         if message.lane == Lane::UnreliableFast
             && message
                 .deadline
-                .is_some_and(|deadline| deadline.as_micros() <= self.clock.load(Ordering::Acquire))
+                .is_some_and(|deadline| deadline.as_micros() < self.clock.load(Ordering::Acquire))
         {
             self.application_drops.fetch_add(1, Ordering::Relaxed);
             return true;
@@ -374,6 +374,7 @@ struct DriverCore {
     clock: Arc<AtomicU64>,
     shutdown_tx: watch::Sender<bool>,
     tasks: Vec<JoinHandle<()>>,
+    client_task: Option<JoinHandle<()>>,
     last_now: Timestamp,
 }
 
@@ -391,6 +392,7 @@ impl DriverCore {
             clock,
             shutdown_tx,
             tasks: Vec::new(),
+            client_task: None,
             last_now: Timestamp::ZERO,
         }
     }
@@ -597,11 +599,17 @@ impl DriverCore {
     }
 
     fn capabilities(&self, session: SessionId) -> Option<TransportCapabilities> {
-        self.sessions.get(&session).map(|s| s.capabilities)
+        self.sessions
+            .get(&session)
+            .filter(|s| s.connected)
+            .map(|s| s.capabilities)
     }
 
     fn payload_limits(&self, session: SessionId) -> Option<PayloadLimits> {
-        self.sessions.get(&session).map(|s| s.limits)
+        self.sessions
+            .get(&session)
+            .filter(|s| s.connected)
+            .map(|s| s.limits)
     }
 
     fn telemetry(&self, session: SessionId) -> Option<TransportTelemetry> {
@@ -628,9 +636,18 @@ impl Drop for DriverCore {
         // cleanly even if they have not been inserted into `self.sessions` yet.
         let _ = self.shutdown_tx.send(true);
         for sess in self.sessions.values() {
-            let _ = sess.close_tx.try_send(DisconnectReason::LocalClose(0));
+            if sess.connected {
+                let _ = sess.close_tx.try_send(DisconnectReason::LocalClose(0));
+            }
         }
         for task in &self.tasks {
+            task.abort();
+        }
+        // An established client supervisor drains the explicit close reason first.
+        // Detach it so its Connection guard cannot replace the code with zero.
+        if self.opening.is_some()
+            && let Some(task) = self.client_task.take()
+        {
             task.abort();
         }
     }
@@ -646,6 +663,13 @@ pub struct WebTransportServerDriver {
 impl WebTransportServerDriver {
     /// Binds a native WebTransport server endpoint on `bind_addr` using `identity`, `config`,
     /// `auth`, and Tokio runtime handle `rt`.
+    ///
+    /// One dedicated OS thread per server invokes the synchronous AuthHook serially,
+    /// outside the Tokio runtime and the polling thread. Queueing and execution share
+    /// the handshake deadline. Cancellation skips queued work but cannot interrupt a
+    /// running hook, so callbacks should bound their own I/O. Dropping the last sender
+    /// lets the worker exit after its current callback without joining on the caller.
+    /// A panic retires the worker and subsequent requests fail closed with code 500.
     pub fn bind(
         bind_addr: SocketAddr,
         identity: &SelfSignedIdentity,
@@ -855,7 +879,7 @@ impl WebTransportClientDriver {
             )
             .await;
         });
-        core.tasks.push(conn_task);
+        core.client_task = Some(conn_task);
 
         Ok(Self { session_id, core })
     }
@@ -908,7 +932,7 @@ impl TransportDriver for WebTransportClientDriver {
             // the task, so even a previously reserved SessionReady cannot resurrect it.
             self.core.opening = None;
             let _ = self.core.shutdown_tx.send(true);
-            for task in &self.core.tasks {
+            if let Some(task) = self.core.client_task.take() {
                 task.abort();
             }
             self.core.inbound_rx = mpsc::channel(1).1;

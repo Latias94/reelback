@@ -466,4 +466,6 @@ pub(super) async fn run_client_session(
         false,
     )
     .await;
+    // Keep the client endpoint alive while QUIC transmits the application close.
+    let _ = tokio::time::timeout(Duration::from_secs(1), endpoint.wait_idle()).await;
 }

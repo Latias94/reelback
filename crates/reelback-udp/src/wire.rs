@@ -33,8 +33,8 @@ pub const AEAD_TAG_BYTES: usize = 16;
 pub const DATA_HEADER_BYTES: usize = 17;
 /// Total per-packet outer overhead on encrypted `Data` packets (`17 B header + 16 B tag = 33 B`).
 pub const DATA_OVERHEAD_BYTES: usize = DATA_HEADER_BYTES + AEAD_TAG_BYTES;
-/// Cleartext AAD header size of `ClientConnect` (`1 + 8 + 24 + 24 + 16 + 2 = 75` bytes).
-pub const CLIENT_CONNECT_HEADER_BYTES: usize = 75;
+/// Cleartext AAD header size of `ClientConnect` (`1 + 8 + 24 + 24 + 16 + 2 + 8 = 83` bytes).
+pub const CLIENT_CONNECT_HEADER_BYTES: usize = 83;
 /// Cleartext AAD header size of `ServerAccept` (`1 + 8 + 24 = 33` bytes: tag + `hs_conn_id` + `server_session_salt`).
 pub const SERVER_ACCEPT_HEADER_BYTES: usize = 1 + 8 + NONCE_ENTROPY_BYTES;
 /// Maximum opaque `auth_payload` size carried inside `ClientConnect`.
@@ -51,7 +51,7 @@ pub const INNER_PING_PONG_BYTES: usize = 9;
 pub const INNER_DISCONNECT_BYTES: usize = 3;
 /// Exact byte length of an inner `HandshakeConfirm` frame (`1 B`).
 pub const INNER_HANDSHAKE_CONFIRM_BYTES: usize = 1;
-/// Exact byte length of an inner `AuthAccept` frame (`1 + 4 + 4 + 4 = 13 B`).
+/// Exact byte length of an inner `AuthAccept` frame (`1 + 4 + 8 = 13 B`).
 pub const INNER_AUTH_ACCEPT_BYTES: usize = 13;
 /// Exact byte length of an inner `AuthReject` frame (`1 + 2 = 3 B`).
 pub const INNER_AUTH_REJECT_BYTES: usize = 3;
@@ -224,10 +224,8 @@ pub enum InnerFrame<'a> {
     AuthAccept {
         /// Server-assigned `PeerId` raw value.
         peer_id: u32,
-        /// Negotiated maximum unreliable payload bytes.
-        max_unreliable: u32,
-        /// Negotiated maximum reliable message bytes.
-        max_reliable: u32,
+        /// Negotiated data-plane limits.
+        params: UdpTransportParams,
     },
     /// Server authentication rejection carrying application reason code.
     AuthReject(u16),
@@ -316,9 +314,57 @@ pub fn decode_cookie_challenge(data: &[u8]) -> Result<CookieChallenge, WireError
     })
 }
 
+/// Authenticated v1 data-plane limits shared by all three handshake packets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UdpTransportParams {
+    /// UDP payload including header and authentication tag.
+    pub max_datagram_bytes: u16,
+    /// Maximum bytes per reliable message.
+    pub max_reliable_message: u32,
+    /// Includes ACKs and other control frames.
+    pub max_messages_per_packet: u16,
+}
+
+impl UdpTransportParams {
+    pub(crate) const MIN_DATAGRAM: usize =
+        DATA_OVERHEAD_BYTES + INNER_RELIABLE_CHUNK_HEADER_BYTES + 64;
+    pub(crate) const MAX_DATAGRAM: usize = 65_507;
+    pub(crate) fn negotiate(self, peer: Self) -> Self {
+        Self {
+            max_datagram_bytes: self.max_datagram_bytes.min(peer.max_datagram_bytes),
+            max_reliable_message: self.max_reliable_message.min(peer.max_reliable_message),
+            max_messages_per_packet: self
+                .max_messages_per_packet
+                .min(peer.max_messages_per_packet),
+        }
+    }
+    pub(crate) fn encode(self) -> [u8; 8] {
+        let [a, b] = self.max_datagram_bytes.to_le_bytes();
+        let [c, d, e, f] = self.max_reliable_message.to_le_bytes();
+        let [g, h] = self.max_messages_per_packet.to_le_bytes();
+        [a, b, c, d, e, f, g, h]
+    }
+    pub(crate) fn decode(bytes: &[u8]) -> Result<Self, WireError> {
+        let params = Self {
+            max_datagram_bytes: read_u16_le(bytes, 0)?,
+            max_reliable_message: read_u32_le(bytes, 2)?,
+            max_messages_per_packet: read_u16_le(bytes, 6)?,
+        };
+        if !(Self::MIN_DATAGRAM..=Self::MAX_DATAGRAM)
+            .contains(&usize::from(params.max_datagram_bytes))
+            || params.max_messages_per_packet == 0
+        {
+            return Err(WireError::OutOfBounds);
+        }
+        Ok(params)
+    }
+}
+
 /// Parsed cleartext header and ciphertext/tag slices of `ClientConnect`.
 #[derive(Debug, Clone, Copy)]
 pub struct ClientConnectView<'a> {
+    /// Client limits bound to the authenticated header.
+    pub params: UdpTransportParams,
     /// Cookie epoch echoed by client.
     pub epoch: u64,
     /// Client ephemeral nonce.
@@ -327,7 +373,7 @@ pub struct ClientConnectView<'a> {
     pub server_nonce: [u8; NONCE_ENTROPY_BYTES],
     /// Echoed stateless cookie.
     pub cookie: [u8; COOKIE_BYTES],
-    /// Cleartext AAD slice (`75` bytes).
+    /// Cleartext AAD slice (`83` bytes).
     pub aad: &'a [u8],
     /// Encrypted `auth_payload` ciphertext bytes.
     pub ciphertext: &'a [u8],
@@ -367,6 +413,10 @@ pub fn decode_client_connect(data: &[u8]) -> Result<ClientConnectView<'_>, WireE
         .ok_or(WireError::Truncated)?;
     let tag = read_array::<AEAD_TAG_BYTES>(data, ct_end)?;
     Ok(ClientConnectView {
+        params: UdpTransportParams::decode(
+            data.get(75..CLIENT_CONNECT_HEADER_BYTES)
+                .ok_or(WireError::Truncated)?,
+        )?,
         epoch,
         client_nonce,
         server_nonce,
@@ -443,15 +493,10 @@ pub fn encode_inner_frame(frame: &InnerFrame<'_>, out: &mut Vec<u8>) -> Result<(
         InnerFrame::HandshakeConfirm => {
             out.push(INNER_HANDSHAKE_CONFIRM);
         }
-        InnerFrame::AuthAccept {
-            peer_id,
-            max_unreliable,
-            max_reliable,
-        } => {
+        InnerFrame::AuthAccept { peer_id, params } => {
             out.push(INNER_AUTH_ACCEPT);
             out.extend_from_slice(&peer_id.to_le_bytes());
-            out.extend_from_slice(&max_unreliable.to_le_bytes());
-            out.extend_from_slice(&max_reliable.to_le_bytes());
+            out.extend_from_slice(&params.encode());
         }
         InnerFrame::AuthReject(code) => {
             out.push(INNER_AUTH_REJECT);
@@ -560,15 +605,10 @@ pub fn decode_inner_frames_bounded<'a>(
             INNER_AUTH_ACCEPT => {
                 let peer_id = read_u32_le(plaintext, pos)?;
                 pos += 4;
-                let max_unreliable = read_u32_le(plaintext, pos)?;
-                pos += 4;
-                let max_reliable = read_u32_le(plaintext, pos)?;
-                pos += 4;
-                out.push(InnerFrame::AuthAccept {
-                    peer_id,
-                    max_unreliable,
-                    max_reliable,
-                });
+                let params =
+                    UdpTransportParams::decode(plaintext.get(pos..).ok_or(WireError::Truncated)?)?;
+                pos += 8;
+                out.push(InnerFrame::AuthAccept { peer_id, params });
             }
             INNER_AUTH_REJECT => {
                 let code = read_u16_le(plaintext, pos)?;

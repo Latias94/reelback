@@ -827,3 +827,85 @@ fn post_connect_auth_rejection_survives_lane_shutdown_and_is_server_only() {
         8,
     );
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn immediate_disconnect_after_queued_ordered_rpc_tears_down_without_partial_frame_fault() {
+    async fn next(driver: &mut impl TransportDriver) -> TransportEvent {
+        tokio::time::timeout(Duration::from_secs(4), async {
+            let mut ev = vec![];
+            loop {
+                let _ = driver.poll(
+                    Timestamp::ZERO,
+                    &mut ev,
+                    PollBudget {
+                        max_events: 1,
+                        max_bytes: usize::MAX,
+                    },
+                );
+                if let Some(event) = ev.pop() {
+                    return event;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap()
+    }
+    let rt = tokio::runtime::Handle::current();
+    let identity = SelfSignedIdentity::build_dev_lan(["localhost", "127.0.0.1"], 12).unwrap();
+    let cfg = WebTransportConfig::default();
+    let mut server = WebTransportServerDriver::bind(
+        (Ipv4Addr::LOCALHOST, 0).into(),
+        &identity,
+        cfg,
+        TokenAuthHook {
+            expected: vec![],
+            next_peer: 1,
+        },
+        &rt,
+    )
+    .unwrap();
+    let mut client = WebTransportClientDriver::connect(
+        format!("https://{}", server.local_addr()),
+        ClientTlsConfig::ServerCertificateHashes(vec![server.cert_sha256()]),
+        vec![],
+        cfg,
+        &rt,
+    )
+    .unwrap();
+    let TransportEvent::Connected { session: cid, .. } = next(&mut client).await else {
+        panic!("client handshake")
+    };
+    let TransportEvent::Connected { session: sid, .. } = next(&mut server).await else {
+        panic!("server handshake")
+    };
+    for msg in [
+        OutboundMessage::fast_input(vec![], Some(Timestamp::ZERO)),
+        OutboundMessage::reliable_bulk(vec![]),
+        OutboundMessage::reliable_ordered(vec![]),
+    ] {
+        let lane = msg.lane;
+        client.try_send(cid, msg).unwrap();
+        assert!(
+            matches!(next(&mut server).await,TransportEvent::Message(m) if m.session==sid && m.lane==lane && m.payload.is_empty())
+        );
+    }
+    client
+        .try_send(cid, OutboundMessage::reliable_ordered(vec![42; 8192]))
+        .unwrap();
+    client.disconnect(cid, DisconnectReason::LocalClose(42));
+    assert!(client.capabilities(cid).is_none() && client.payload_limits(cid).is_none());
+    drop(client);
+    let mut terminal = next(&mut server).await;
+    if let TransportEvent::Message(m) = &terminal {
+        assert_eq!(m.payload, vec![42; 8192]);
+        terminal = next(&mut server).await;
+    }
+    assert_eq!(
+        terminal,
+        TransportEvent::Disconnected {
+            session: sid,
+            reason: DisconnectReason::RemoteClose(42)
+        }
+    );
+}

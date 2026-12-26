@@ -250,13 +250,20 @@ async fn fast_deadlines_expire_at_enqueue_and_dequeue() -> Result<(), RejectedMe
     let (event, [_, mut fast, _]) = ready(&tx, id);
     assert!(tx.send(event).await.is_ok());
     core.drain_channel_bounded(Timestamp(5));
-    core.try_send(id, OutboundMessage::fast_input(vec![0], Some(Timestamp(5))))?;
+    core.try_send(id, OutboundMessage::fast_input(vec![], Some(Timestamp(5))))?;
+    assert!(fast.try_recv().is_ok_and(|msg| msg.dequeue().is_some()));
+    core.try_send(id, OutboundMessage::fast_input(vec![0], Some(Timestamp(4))))?;
     assert!(fast.is_empty());
     core.try_send(id, OutboundMessage::fast_input(vec![1], Some(Timestamp(6))))?;
-    core.drain_channel_bounded(Timestamp(6));
+    core.drain_channel_bounded(Timestamp(7));
     core.drain_channel_bounded(Timestamp(1));
     assert!(fast.recv().await.is_some_and(|msg| msg.dequeue().is_none()));
     assert_eq!(core.telemetry(id).map(|t| t.application_drops), Some(2));
+    assert!(core.capabilities(id).is_some());
+    assert!(tx.send(terminal(id)).await.is_ok());
+    core.drain_channel_bounded(Timestamp(8));
+    assert!(core.capabilities(id).is_none());
+    assert!(core.payload_limits(id).is_none());
     Ok(())
 }
 
@@ -306,9 +313,15 @@ fn rejects_invalid_capacities_frames_and_timers() {
         ));
     }
 }
-struct BlockingHook(std::sync::mpsc::Receiver<()>);
+struct BlockingHook(
+    std::sync::mpsc::Receiver<()>,
+    Option<tokio::sync::oneshot::Sender<()>>,
+);
 impl AuthHook for BlockingHook {
     fn authenticate(&mut self, _: &[u8]) -> Result<PeerId, u16> {
+        if let Some(tx) = self.1.take() {
+            let _ = tx.send(());
+        }
         let _ = self.0.recv_timeout(Duration::from_secs(3));
         Ok(PeerId(23))
     }
@@ -318,12 +331,16 @@ impl AuthHook for BlockingHook {
 async fn slow_auth_and_queued_wait_share_deadline_without_stalling_runtime() -> std::io::Result<()>
 {
     let (release, gate) = std::sync::mpsc::channel();
-    let auth = AuthExecutor::start(BlockingHook(gate), 1)?;
+    let (started, entered) = tokio::sync::oneshot::channel();
+    let auth = AuthExecutor::start(BlockingHook(gate, Some(started)), 1)?;
     let (_stop, mut shutdown) = watch::channel(false);
     let mut shutdown2 = shutdown.clone();
     let deadline = Deadline::now() + Duration::from_millis(100);
     let other = async {
-        tokio::time::sleep(Duration::from_millis(5)).await;
+        assert!(matches!(
+            tokio::time::timeout_at(deadline, entered).await,
+            Ok(Ok(()))
+        ));
         let (mut core, tx) = harness();
         let id = SessionId::new(1, 1);
         assert!(tx.send(ready(&tx, id).0).await.is_ok());
@@ -546,4 +563,36 @@ async fn limits_changed_coalesces_in_place_without_exhausting_control_permits() 
     assert_eq!(limit_events.len(), 1);
     assert_eq!(limit_events[0].revision, 40);
     assert_eq!(limit_events[0].max_unreliable_payload, 540);
+}
+
+#[tokio::test]
+async fn established_client_drop_leaves_supervisor_alive_to_take_explicit_code()
+-> Result<(), &'static str> {
+    let (mut core, tx) = harness();
+    let id = SessionId::new(1, 1);
+    core.opening = Some(id);
+    let (event, _channels) = ready(&tx, id);
+    assert!(tx.send(event).await.is_ok());
+    let _ = core.poll(Timestamp::ZERO, &mut Vec::new(), budget(0));
+    let (close_tx, mut close_rx) = mpsc::channel(4);
+    core.sessions
+        .get_mut(&id)
+        .ok_or("missing session")?
+        .close_tx = close_tx;
+    let mut shutdown = core.shutdown_tx.subscribe();
+    let (sent, observed) = tokio::sync::oneshot::channel();
+    core.client_task = Some(tokio::spawn(async move {
+        let _ = sent.send(supervisor::local_close(&mut close_rx, &mut shutdown).await);
+    }));
+    let mut client = WebTransportClientDriver {
+        core,
+        session_id: id,
+    };
+    let reason = DisconnectReason::LocalClose(42);
+    client.disconnect(id, reason);
+    assert!(client.capabilities(id).is_none());
+    assert!(client.payload_limits(id).is_none());
+    drop(client);
+    assert_eq!(observed.await, Ok(reason));
+    Ok(())
 }

@@ -218,6 +218,10 @@ fn core_driver_handles_handshake_zero_double_arq_and_background_tab_hard_resync(
     );
     assert_eq!(rej.message.payload, big);
 
+    core.push_worker_event(
+        WorkerEvent::RttSample { rtt_us: 24_500 },
+        Timestamp::from_micros(20_000),
+    );
     // Background tab transition -> sheds replaceable snapshots, preserves inputs, keeps Worker alive.
     core.set_visibility(PageVisibility::Hidden, Timestamp::from_micros(1_000_000));
     assert!(matches!(
@@ -329,9 +333,9 @@ fn core_driver_handles_handshake_zero_double_arq_and_background_tab_hard_resync(
         UnreliableCapability::Datagram
     );
 
-    // Worker reports keepalive RTT while tab is hidden (keeps QUIC connection alive!).
+    // A background sample must not overwrite the last visible RTT.
     core.push_worker_event(
-        WorkerEvent::RttSample { rtt_us: 24_500 },
+        WorkerEvent::RttSample { rtt_us: 200_000 },
         Timestamp::from_micros(2_000_000),
     );
     core.push_worker_event(
@@ -897,15 +901,59 @@ fn browser_candidate_failover_stops_on_auth_rejection_before_or_after_connect() 
             FallbackEvent::FailedOver { from_index: 0, to_index: 1, reason } if *reason == first_failure
         ));
         assert_eq!(failed_over, first_failure != auth);
-        if first_failure != auth {
-            assert!(
-                matches!(events.as_slice(), [TransportEvent::Connected {session,capabilities,..}, TransportEvent::Disconnected {session:closed,..}] if session == closed && capabilities.unreliable == UnreliableCapability::ReliableFallback)
-            );
-        } else {
-            assert_eq!(events.len(), 1);
-        }
+        assert_eq!(events.len(), 1);
         assert!(
             matches!(events.last(),Some(TransportEvent::Disconnected {reason,..}) if *reason == auth)
         );
+    }
+}
+
+#[test]
+fn browser_staged_connect_cancel_deadlines_and_thaw_samples() {
+    let cfg = WebTransportWebConfig {
+        keepalive_interval_ms: u32::MAX,
+        ..Default::default()
+    };
+    let mut wt = WebTransportWebCore::connect("https://example.test".into(), vec![], cfg).unwrap();
+    assert!(
+        matches!(wt.pop_worker_command(),Some(WorkerCommand::Connect {keepalive_interval_ms,..}) if keepalive_interval_ms == i32::MAX as u32)
+    );
+    let now = Timestamp::from_micros(10);
+    for local in [true, false] {
+        let mut core =
+            WebSocketWebCore::connect("wss://example.test".into(), vec![], Default::default())
+                .unwrap();
+        let sid = core.session_id();
+        core.pop_worker_command();
+        core.push_worker_event(ws_connected(), now);
+        for sample in [16_000, 32_000, 5_000_000] {
+            core.push_worker_event(WorkerEvent::RttSample { rtt_us: sample }, now);
+        }
+        assert_eq!(core.telemetry(sid).unwrap().smoothed_rtt_us, Some(18_000));
+        for dl in [Timestamp::ZERO, now] {
+            core.try_send(sid, OutboundMessage::fast_input(vec![], Some(dl)))
+                .unwrap();
+            assert_eq!(
+                matches!(core.pop_worker_command(), Some(WorkerCommand::Send { .. })),
+                dl == now
+            );
+        }
+        assert_eq!(core.telemetry(sid).unwrap().application_drops, 1);
+        if local {
+            core.disconnect(sid, DisconnectReason::LocalClose(9));
+        } else {
+            core.push_worker_event(
+                WorkerEvent::Disconnected {
+                    reason: DisconnectReason::RemoteClose(9),
+                },
+                now,
+            );
+        }
+        let mut events = vec![];
+        let _ = core.poll(now, &mut events, PollBudget::default());
+        assert!(matches!(
+            events.as_slice(),
+            [TransportEvent::Disconnected { .. }]
+        ));
     }
 }

@@ -31,7 +31,7 @@ function stream() {
       cancel() { io.cancelled = true; },
     }),
     writable: new WritableStream({
-      write(b) { io.writes.push(hex(b)); },
+      write(b) { io.writes.push(hex(b)); return io.write?.(); },
       abort() { io.aborted = true; },
     }),
   };
@@ -39,15 +39,15 @@ function stream() {
 }
 
 function fixture({ response = ok, stall = -1, holdReady = false } = {}) {
-  let now = 0, timer, tick, ready, resolveClosed, opened = 0, closes = 0;
+  let now = 0, selfCloses = 0, timer, tick, ready, failReady, resumeOpen, resolveClosed, opened = 0, closes = 0;
   const posted = [], streams = [stream(), stream(), stream()];
   const datagrams = Object.assign(stream(), { maxDatagramSize: 1200 });
   const transport = {
-    ready: new Promise(resolve => { ready = resolve; }),
+    ready: new Promise((resolve, reject) => { ready = resolve; failReady = reject; }),
     closed: new Promise(resolve => { resolveClosed = resolve; }), datagrams,
     createBidirectionalStream() {
       const i = opened++;
-      return i === stall ? new Promise(() => {}) : streams[i];
+      return i === stall ? new Promise(resolve => { resumeOpen = () => resolve(streams[i]); }) : streams[i];
     },
     close() { closes++; },
   };
@@ -57,6 +57,7 @@ function fixture({ response = ok, stall = -1, holdReady = false } = {}) {
     streams[0].feed(response.slice(6));
   }
   const { dispatch } = createWorkerRuntime({
+    closeSelf() { selfCloses++; },
     createWebTransport(url, opts) {
       assert.equal(opts.allowPooling, false);
       return transport;
@@ -71,7 +72,8 @@ function fixture({ response = ok, stall = -1, holdReady = false } = {}) {
   const connected = dispatch({ type: 'connect', url: 'https://example.test',
     handshakeTimeoutMs: 100, bulkStreams: 2, maxReliable: 65536,
     preferredBulkChunk: 16, initialRxCredits: 1, authPayload: bytes('abcd').buffer });
-  return { dispatch, streams, ready, resolveClosed, connected, datagrams, posted,
+  return { dispatch, streams, ready, failReady, resolveClosed, connected, datagrams, posted,
+    resumeOpen: () => resumeOpen(), get selfCloses() { return selfCloses; },
     get closes() { return closes; }, get opened() { return opened; },
     of: type => posted.filter(m => m.type === type), tick: () => tick(),
     advance(ms) { now += ms; if (timer && now >= timer.at) timer.fn(); },
@@ -213,7 +215,7 @@ test('WT stream EOF and reset let the transport close reason win for up to 25 ms
   }
 });
 
-function socketFixture({ url = 'ws://example.test', transport, openAt = 0, maxOutboundCommands } = {}) {
+function socketFixture({ url = 'ws://example.test', transport, openAt = 0, wsWriteStallTimeoutMs, maxOutboundCommands } = {}) {
   const posted = [], writes = [], closes = [];
   const ws = {
     bufferedAmount: 0,
@@ -234,7 +236,7 @@ function socketFixture({ url = 'ws://example.test', transport, openAt = 0, maxOu
     setInterval(fn, delay) { assert.equal(delay, 10); tick = fn; return 2; },
     clearInterval() { tick = undefined; },
   });
-  dispatch({ type: 'connect', url, transport, maxOutboundCommands,
+  dispatch({ type: 'connect', url, transport, wsWriteStallTimeoutMs, maxOutboundCommands,
     handshakeTimeoutMs: 100, initialRxCredits: 1, preferredBulkChunk: 16,
     maxReliable: 65536, maxUnreliable: 1200, wsBackpressureBytes: 1024, authPayload: bytes('abcd').buffer });
   assert.equal(ws.binaryType, 'arraybuffer');
@@ -502,4 +504,94 @@ test('WS RFC 6455 and application close mapping', () => {
     f.dispatch({ type: 'disconnect', code });
     assert.deepEqual(f.closes, [expected]);
   }
+});
+
+test('WT ready failure is immediately distinct from handshake timeout', async () => {
+  const f = fixture({ holdReady: true });
+  f.failReady(new Error('certificate mismatch'));
+  await f.connected;
+  assert.deepEqual(f.of('disconnected').map(m => m.kind), ['transport_fault']);
+});
+
+test('thaw and visibility changes invalidate delayed pongs and retain at most 32 probes', async () => {
+  const f = fixture();
+  await f.connected;
+  for (let i = 0; i < 33; ++i) f.tick();
+  const pong = n => f.datagrams.feed('22' + n.toString(16).padStart(2, '0') + '00'.repeat(7));
+  f.advance(10);
+  pong(1); pong(2); await settle();
+  f.advance(5000);
+  pong(3);
+  await settle();
+  assert.deepEqual(f.of('rtt').map(m => m.rttUs), [10000]);
+  f.tick();
+  f.dispatch({type:'visibility', hidden:true});
+  f.dispatch({type:'visibility', hidden:false});
+  pong(34);
+  f.tick(); f.advance(20); pong(35);
+  await settle();
+  assert.deepEqual(f.of('rtt').map(m => m.rttUs), [10000,20000]);
+});
+
+test('WS write deadline returns each queued credit before timeout', async () => {
+  for (const timeout of [undefined, 75]) {
+    const f = socketFixture({ wsWriteStallTimeoutMs: timeout });
+    f.feed(wsOk);
+    f.ws.bufferedAmount = 1 << 20;
+    await f.send(2); await f.send(1);
+    f.setNow((timeout ?? 5000) - 1); f.tick();
+    assert.equal(f.of('tx_ack').length, 0);
+    f.setNow(timeout ?? 5000); f.tick();
+    assert.deepEqual(f.of('tx_ack').map(m => [m.lane,m.delivered]), [[2,false],[1,false]]);
+    assert.equal(f.posted.at(-1).kind, 'timed_out');
+    assert.equal(f.tick, undefined);
+  }
+});
+
+test('WT datagram size shrink and rejected write each release a credit', async () => {
+  const f = fixture(); await f.connected;
+  const send = lane => f.dispatch({type:'send', lane, payload:bytes('abcd').buffer});
+  f.datagrams.maxDatagramSize = 2;
+  await send(0);
+  f.datagrams.maxDatagramSize = 1200;
+  f.datagrams.write = () => Promise.reject(new Error('stale MTU'));
+  await send(0); await send(2);
+  assert.equal(f.of('payload_limits_changed')[0].maxUnreliable, 1);
+  assert.deepEqual(f.of('tx_ack').map(m => m.delivered), [false,false,true]);
+  assert.equal(f.of('disconnected').length, 0);
+});
+
+test('WT suspended writes and WS backlog racing remote and local close terminate once', async () => {
+  for (const lane of [0,1,2]) {
+    const f = fixture(); await f.connected;
+    let finish;
+    const io = [f.datagrams,f.streams[1],f.streams[0]][lane];
+    io.write = () => new Promise((resolve,reject) => { finish = lane ? resolve : reject; });
+    const send = f.dispatch({ type:'send',lane,payload:bytes('ab').buffer });
+    await settle();
+    f.dispatch({type:'disconnect',code:7});
+    f.resolveClosed({closeCode:8}); finish(); await send; await settle();
+    assert.equal(f.of('disconnected').length,1);
+    assert.equal(f.of('tx_ack').length,0);
+    assert.equal(f.selfCloses,1);
+  }
+  const f = socketFixture(); f.feed(wsOk); f.ws.bufferedAmount = 1 << 20;
+  await f.send(2); const tick = f.tick;
+  f.dispatch({type:'disconnect',code:7}); f.ws.onclose({code:4008}); tick();
+  assert.deepEqual(f.posted.slice(1).map(m => m.type), ['tx_ack','disconnected']);
+  assert.equal(f.selfCloses,1);
+});
+
+test('late stream creation after cancellation closes both halves without notifications', async () => {
+  const f = fixture({ stall: 1 });
+  await settle();
+  assert.equal(f.opened, 2);
+  f.dispatch({type: 'disconnect', code: 7});
+  f.resumeOpen();
+  f.resolveClosed({closeCode: 8});
+  await f.connected;
+  await settle();
+  assert.ok(f.streams[1].cancelled && f.streams[1].aborted);
+  assert.deepEqual(f.posted, [{type: 'disconnected', kind: 'local_close', code: 7}]);
+  assert.equal(f.selfCloses, 1);
 });

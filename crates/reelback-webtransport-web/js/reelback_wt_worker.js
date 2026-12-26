@@ -200,6 +200,8 @@ function createWorkerRuntime({
   let wsMaxReliableBufferedBytes;
   let wsTxLimit;
   let wsTxTimer = null;
+  let wsWriteStallTimeoutMs = 5000;
+  let wsWriteDeadline = 0;
   let wsClosingReason = null;
   const wsPending = [];
   const wsTxQueue = [];
@@ -486,7 +488,7 @@ function createWorkerRuntime({
           if (sentMs !== undefined) {
             pendingPings.delete(seq);
             const rttUs = Math.max(0, Math.round((nowMs() - sentMs) * 1000));
-            postMessage({ type: "rtt", rttUs });
+            if (!hidden && rttUs < 5000000) postMessage({ type: "rtt", rttUs });
           }
         }
       }
@@ -568,6 +570,7 @@ function createWorkerRuntime({
     const auth = new Uint8Array(cmd.authPayload);
     lastMaxUnreliable = (cmd.maxUnreliable ?? 1200) >>> 0;
     wsBackpressureBytes = cmd.wsBackpressureBytes ?? wsBackpressureBytes;
+    wsWriteStallTimeoutMs = (cmd.wsWriteStallTimeoutMs >>> 0) || 5000;
     wsTxLimit = Math.max(1, (cmd.maxOutboundCommands ?? 256) >>> 0);
     if (!lastMaxUnreliable || auth.length > MAX_AUTH_PAYLOAD_BYTES) {
       return cleanupAndNotify("transport_fault", 6);
@@ -613,7 +616,7 @@ function createWorkerRuntime({
 
   async function connect(cmd, deadline) {
     const reqPool = clampBulkStreams(cmd.bulkStreams);
-    const keepaliveMs = Math.max(250, cmd.keepaliveIntervalMs >>> 0);
+    const keepaliveMs = Math.min(0x7fffffff, Math.max(250, cmd.keepaliveIntervalMs >>> 0));
 
     // Timer callbacks may be delayed by a long chain of stream microtasks.
     function expired() {
@@ -647,7 +650,7 @@ function createWorkerRuntime({
       await localTransport.ready;
       if (expired()) return;
     } catch (_) {
-      cleanupAndNotify("timed_out", 0);
+      if (!expired()) cleanupAndNotify("transport_fault", 1);
       return;
     }
 
@@ -734,9 +737,7 @@ function createWorkerRuntime({
         if (lastMaxUnreliable === 0) return;
         const seq = pingSeq;
         pingSeq += 1n;
-        if (pendingPings.size > 32) {
-          pendingPings.clear();
-        }
+        if (pendingPings.size >= 32) pendingPings.delete(pendingPings.keys().next().value);
         pendingPings.set(seq, nowMs());
         datagramWriter
           .write(encodeKeepaliveDatagram(DATAGRAM_TAG_PING, seq))
@@ -772,8 +773,11 @@ function createWorkerRuntime({
   }
 
   function drainSocketSends() {
+    if (closed || !socket) return;
+    if (wsTxQueue.length && nowMs() >= wsWriteDeadline) return cleanupAndNotify("timed_out", 0);
     while (wsTxQueue.length && socket.bufferedAmount < wsMaxReliableBufferedBytes) {
       sendSocketFrame(wsTxQueue.shift());
+      wsWriteDeadline = nowMs() + wsWriteStallTimeoutMs;
     }
     if (!wsTxQueue.length) stopSocketSends();
   }
@@ -810,6 +814,7 @@ function createWorkerRuntime({
       if (!wsTxQueue.length && socket.bufferedAmount < wsMaxReliableBufferedBytes) {
         return sendSocketFrame(item);
       }
+      if (!wsTxQueue.length) wsWriteDeadline = nowMs() + wsWriteStallTimeoutMs;
       wsTxQueue.push(item);
       if (wsTxTimer === null) wsTxTimer = setInterval(drainSocketSends, 10);
       return;
@@ -824,8 +829,10 @@ function createWorkerRuntime({
       }
       try {
         await datagramWriter.write(encodeDatagramData(payload));
+        if (closed) return;
         postMessage({ type: "tx_ack", lane, bytes, delivered: true });
       } catch (_) {
+        if (closed) return;
         syncMaxDatagramSize();
         postMessage({ type: "app_drop", count: 1 });
         postMessage({ type: "tx_ack", lane, bytes, delivered: false });
@@ -853,8 +860,9 @@ function createWorkerRuntime({
         }
         await bulkWriters[slot].write(encodeStreamFrame(FRAME_TAG_DATA, payload, maxReliable));
       }
-      postMessage({ type: "tx_ack", lane, bytes, delivered: true });
+      if (!closed) postMessage({ type: "tx_ack", lane, bytes, delivered: true });
     } catch (_) {
+      if (closed) return;
       postMessage({ type: "tx_ack", lane, bytes, delivered: false });
       cleanupAndNotify("transport_fault", 10);
     }
@@ -882,6 +890,7 @@ function createWorkerRuntime({
     } else if (cmd.type === "rx_credit") {
       grantRxCredits(cmd.count);
     } else if (cmd.type === "visibility") {
+      if (hidden !== !!cmd.hidden) pendingPings.clear();
       hidden = !!cmd.hidden;
       if (hidden && latestFast) {
         hiddenLatestDatagram = latestFast;

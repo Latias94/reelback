@@ -1,6 +1,8 @@
 //! Non-blocking `std::net::UdpSocket` wrappers ([`UdpServerDriver`] and [`UdpClientDriver`])
 //! plugging directly into [`reelback_core::TransportMux`] with zero `tokio` or background threads.
 
+use crate::UdpDatagram;
+use alloc::collections::VecDeque;
 use alloc::vec;
 use alloc::vec::Vec;
 use std::io;
@@ -15,6 +17,24 @@ use reelback_core::{
 use crate::crypto::UdpPsk;
 use crate::endpoint::{UdpClientCore, UdpConfig, UdpServerCore};
 use crate::wire::{NONCE_ENTROPY_BYTES, UdpPeerAddr};
+
+fn flush_datagrams(
+    queue: &mut VecDeque<UdpDatagram>,
+    mut send: impl FnMut(&[u8], SocketAddr) -> io::Result<usize>,
+) {
+    while let Some(packet) = queue.front() {
+        if let Ok(dst) = SocketAddr::try_from(packet.peer)
+            && let Err(err) = send(&packet.payload, dst)
+            && matches!(
+                err.kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+            )
+        {
+            break;
+        }
+        queue.pop_front();
+    }
+}
 
 fn os_random_bytes<const N: usize>() -> io::Result<[u8; N]> {
     let mut buf = [0u8; N];
@@ -63,7 +83,7 @@ impl<A: AuthHook> UdpServerDriver<A> {
         let socket = UdpSocket::bind(bind_addr)?;
         socket.set_nonblocking(true)?;
         let cookie_seed = os_random_bytes::<32>()?;
-        let rx_cap = config.max_datagram_bytes.max(2048);
+        let rx_cap = config.max_wire_data_bytes().max(2048);
         let max_rx_per_poll = config.max_rx_datagrams_per_poll.max(1);
         let core = UdpServerCore::new(psk, cookie_seed, auth_hook, config, now);
         Ok(Self {
@@ -104,12 +124,9 @@ impl<A: AuthHook> UdpServerDriver<A> {
     }
 
     fn pump_socket_tx(&mut self) {
-        while let Some(dgram) = self.core.pop_outbound() {
-            let Ok(dst) = SocketAddr::try_from(dgram.peer) else {
-                continue;
-            };
-            let _ = self.socket.send_to(&dgram.payload, dst);
-        }
+        flush_datagrams(&mut self.core.outbound, |bytes, dst| {
+            self.socket.send_to(bytes, dst)
+        });
     }
 }
 
@@ -188,7 +205,7 @@ impl UdpClientDriver {
         let socket = UdpSocket::bind(bind_addr)?;
         socket.set_nonblocking(true)?;
         let client_nonce = os_random_bytes::<NONCE_ENTROPY_BYTES>()?;
-        let rx_cap = config.max_datagram_bytes.max(2048);
+        let rx_cap = config.max_wire_data_bytes().max(2048);
         let max_rx_per_poll = config.max_rx_datagrams_per_poll.max(1);
         let core = UdpClientCore::try_new(
             UdpPeerAddr::from(server_addr),
@@ -244,12 +261,9 @@ impl UdpClientDriver {
     }
 
     fn pump_socket_tx(&mut self) {
-        while let Some(dgram) = self.core.pop_outbound() {
-            let Ok(dst) = SocketAddr::try_from(dgram.peer) else {
-                continue;
-            };
-            let _ = self.socket.send_to(&dgram.payload, dst);
-        }
+        flush_datagrams(&mut self.core.outbound, |bytes, dst| {
+            self.socket.send_to(bytes, dst)
+        });
     }
 }
 
@@ -302,4 +316,24 @@ impl TransportDriver for UdpClientDriver {
         self.core.disconnect(session, reason);
         self.pump_socket_tx();
     }
+}
+
+#[test]
+fn transient_send_errors_preserve_fifo() {
+    let peer = UdpPeerAddr::from(SocketAddr::from(([127, 0, 0, 1], 9000)));
+    let mut queue = VecDeque::from([1, 2].map(|id| UdpDatagram {
+        peer,
+        payload: vec![id],
+    }));
+    for kind in [io::ErrorKind::Interrupted, io::ErrorKind::WouldBlock] {
+        flush_datagrams(&mut queue, |_, _| Err(kind.into()));
+        assert_eq!(queue.len(), 2);
+    }
+    let mut sent = Vec::new();
+    flush_datagrams(&mut queue, |bytes, _| {
+        sent.extend_from_slice(bytes);
+        Ok(bytes.len())
+    });
+    assert_eq!(sent, [1, 2]);
+    assert!(queue.is_empty());
 }

@@ -112,11 +112,16 @@ pub enum GnsInboundFrame {
     },
 }
 
-/// Thin 6-method bridge trait implemented by hosts over `steamworks-rs` or `GameNetworkingSockets`.
+/// Thin bridge trait implemented by hosts over `steamworks-rs` or `GameNetworkingSockets`.
 /// The backend owns unreported connections. Returning Connected transfers exclusive
 /// close responsibility to the driver until Closed or close_connection. In particular,
 /// close_connection with linger=false must release the handle without waiting for I/O.
 pub trait GnsSocketBackend {
+    /// True while draining a terminal callback with a native handle that is no longer writable.
+    fn close_pending(&self, _handle: GnsConnHandle) -> bool {
+        false
+    }
+
     /// Configures GNS native lane scheduling (`ConfigureConnectionLanes`) on a new connection.
     fn configure_lanes(&mut self, handle: GnsConnHandle, lanes: &[GnsLaneSpec]);
     /// Sends one raw frame on `gns_lane` with `flags`.
@@ -404,6 +409,9 @@ impl<B: GnsSocketBackend> GnsTransportDriver<B> {
                     | DisconnectReason::TransportFault(c) => c,
                     DisconnectReason::TimedOut => 0,
                 };
+                if linger {
+                    self.backend.flush_connection(sess.handle);
+                }
                 self.backend.close_connection(sess.handle, code, linger);
             }
             // Outbound callers also need pre-connect failures (ticket rejection, timeout).
@@ -429,7 +437,7 @@ impl<B: GnsSocketBackend> GnsTransportDriver<B> {
         }) else {
             return;
         };
-        if already_sent || self.auth_hook.is_some() {
+        if already_sent || self.auth_hook.is_some() || self.backend.close_pending(handle) {
             return;
         }
         let max_rel = u32::try_from(self.config.max_reliable_message).unwrap_or(u32::MAX);
@@ -803,6 +811,11 @@ impl<B: GnsSocketBackend> GnsTransportDriver<B> {
                                 || matches!(s.lifecycle, PeerLifecycle::Connected)
                         });
                         self.teardown_session(sid, reason, false, false, emit);
+                    } else if self.auth_hook.is_none()
+                        && let Some(session) = self.alloc_session_id()
+                    {
+                        // A native outbound dial may fail before ever yielding Connected.
+                        self.queue_event(TransportEvent::Disconnected { session, reason });
                     }
                 }
             }
@@ -876,7 +889,6 @@ impl<B: GnsSocketBackend> GnsTransportDriver<B> {
                     let _ =
                         self.backend
                             .send_message(handle, 0, GnsSendFlags::RELIABLE_NO_NAGLE, &rej);
-                    self.backend.flush_connection(handle);
                     self.teardown_session(
                         sid,
                         DisconnectReason::AuthRejected(code),
@@ -896,6 +908,22 @@ impl<B: GnsSocketBackend> GnsTransportDriver<B> {
                     }
                 )
             });
+            if !sent && self.backend.close_pending(handle) {
+                // A terminal ticket rejection can precede the first host poll. Accept
+                // only the rejection, never an unsolicited successful handshake.
+                if let Ok(HandshakeResponse::Rejected { reason_code, .. }) =
+                    decode_handshake_response(payload)
+                {
+                    self.teardown_session(
+                        sid,
+                        DisconnectReason::AuthRejected(reason_code),
+                        true,
+                        false,
+                        true,
+                    );
+                }
+                return;
+            }
             if !sent {
                 self.teardown_session(sid, DisconnectReason::TransportFault(6), true, false, true);
                 return;

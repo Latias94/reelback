@@ -127,6 +127,7 @@ pub(crate) struct UdpCongestionControl {
     /// Blackhole MTU detector state (tracks any valid authenticated inbound peer traffic).
     last_peer_rx_at: Timestamp,
     consecutive_large_rtos: u8,
+    blackhole_failing_wire_bytes: Option<usize>,
     last_blackhole_rto_at: Option<Timestamp>,
 }
 
@@ -156,6 +157,7 @@ impl UdpCongestionControl {
             any_ack_observed: false,
             last_peer_rx_at: now,
             consecutive_large_rtos: 0,
+            blackhole_failing_wire_bytes: None,
             last_blackhole_rto_at: None,
         }
     }
@@ -178,11 +180,16 @@ impl UdpCongestionControl {
             && self.consecutive_large_rtos.saturating_add(1) >= threshold
     }
 
+    fn reset_blackhole_strikes(&mut self) {
+        self.consecutive_large_rtos = 0;
+        self.blackhole_failing_wire_bytes = None;
+        self.last_blackhole_rto_at = None;
+    }
+
     /// Updates tracked wire MTU when limits narrow (handshake or blackhole fallback).
     pub(crate) fn set_max_datagram_bytes(&mut self, max_datagram_bytes: usize) {
         self.max_datagram_bytes = max_datagram_bytes.max(128);
-        self.consecutive_large_rtos = 0;
-        self.last_blackhole_rto_at = None;
+        self.reset_blackhole_strikes();
         let cap = Self::burst_cap_bytes(self.config.burst_overage_packets, self.max_datagram_bytes);
         if self.token_bucket_bytes > cap {
             self.token_bucket_bytes = cap;
@@ -287,12 +294,12 @@ impl UdpCongestionControl {
         if acked_bytes == 0 {
             return;
         }
-        // If a wire datagram larger than the safe floor succeeded across the path, reset blackhole
-        // consecutive RTO strikes.
-        let floor = self.config.blackhole_floor_datagram_bytes.max(128);
-        if max_acked_wire_bytes > floor {
-            self.consecutive_large_rtos = 0;
-            self.last_blackhole_rto_at = None;
+        // Smaller successful packets prove liveness, not reachability at the failing size.
+        if self
+            .blackhole_failing_wire_bytes
+            .is_some_and(|size| max_acked_wire_bytes >= size)
+        {
+            self.reset_blackhole_strikes();
         }
         self.any_ack_observed = true;
         let slot_id = now.as_micros() / ACK_BUCKET_US;
@@ -413,9 +420,13 @@ impl UdpCongestionControl {
             .is_none_or(|last| now.saturating_sub(last) >= rto_spacing);
         if last_tx_wire_bytes > floor && self.last_peer_rx_at >= chunk_first_sent_at && spacing_ok {
             self.last_blackhole_rto_at = Some(now);
+            self.blackhole_failing_wire_bytes = Some(
+                self.blackhole_failing_wire_bytes
+                    .map_or(last_tx_wire_bytes, |size| size.min(last_tx_wire_bytes)),
+            );
             self.consecutive_large_rtos = self.consecutive_large_rtos.saturating_add(1);
             if self.consecutive_large_rtos >= threshold {
-                self.consecutive_large_rtos = 0;
+                self.reset_blackhole_strikes();
                 let next_mtu = if self.max_datagram_bytes > BLACKHOLE_STEP_DATAGRAM_BYTES
                     && BLACKHOLE_STEP_DATAGRAM_BYTES > floor
                 {
@@ -529,6 +540,28 @@ impl UdpCongestionControl {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_ack_at_or_above_smallest_failure_resets_strikes() {
+        let mut cc = UdpCongestionControl::new(Default::default(), 1200, Timestamp::ZERO);
+        for (ms, size) in [(100, 1100), (200, 1000)] {
+            assert!(
+                cc.on_reliable_retransmit(
+                    Timestamp::from_millis(ms),
+                    None,
+                    true,
+                    size,
+                    Timestamp::ZERO
+                )
+                .is_none()
+            );
+        }
+        cc.on_reliable_acked(Timestamp::from_millis(201), 500, 999);
+        assert_eq!(cc.consecutive_large_rtos, 2);
+        cc.on_reliable_acked(Timestamp::from_millis(202), 500, 1000);
+        assert_eq!(cc.consecutive_large_rtos, 0);
+        assert_eq!(cc.blackhole_failing_wire_bytes, None);
+    }
 
     #[test]
     fn gns_token_bucket_caps_idle_burst_and_computes_exact_wakeup() {

@@ -311,13 +311,20 @@ async fn fast_deadlines_expire_at_enqueue_and_dequeue() -> Result<(), RejectedMe
     let (event, [_, mut fast, _]) = ready(&tx, id);
     assert!(tx.send(event).await.is_ok());
     core.drain_channel_bounded(Timestamp(5));
-    core.try_send(id, OutboundMessage::fast_input(vec![0], Some(Timestamp(5))))?;
+    core.try_send(id, OutboundMessage::fast_input(vec![], Some(Timestamp(5))))?;
+    assert!(fast.try_recv().is_ok_and(|msg| msg.dequeue().is_some()));
+    core.try_send(id, OutboundMessage::fast_input(vec![0], Some(Timestamp(4))))?;
     assert!(fast.is_empty());
     core.try_send(id, OutboundMessage::fast_input(vec![1], Some(Timestamp(6))))?;
-    core.drain_channel_bounded(Timestamp(6));
+    core.drain_channel_bounded(Timestamp(7));
     core.drain_channel_bounded(Timestamp(1));
     assert!(fast.recv().await.is_some_and(|msg| msg.dequeue().is_none()));
     assert_eq!(core.telemetry(id).map(|t| t.application_drops), Some(2));
+    assert!(core.capabilities(id).is_some());
+    assert!(tx.send(terminal(id)).await.is_ok());
+    core.drain_channel_bounded(Timestamp(8));
+    assert!(core.capabilities(id).is_none());
+    assert!(core.payload_limits(id).is_none());
     Ok(())
 }
 
@@ -367,9 +374,15 @@ fn rejects_invalid_capacities_frames_and_timers() {
         ));
     }
 }
-struct BlockingHook(std::sync::mpsc::Receiver<()>);
+struct BlockingHook(
+    std::sync::mpsc::Receiver<()>,
+    Option<tokio::sync::oneshot::Sender<()>>,
+);
 impl AuthHook for BlockingHook {
     fn authenticate(&mut self, _: &[u8]) -> Result<PeerId, u16> {
+        if let Some(tx) = self.1.take() {
+            let _ = tx.send(());
+        }
         let _ = self.0.recv_timeout(Duration::from_secs(3));
         Ok(PeerId(23))
     }
@@ -379,12 +392,16 @@ impl AuthHook for BlockingHook {
 async fn slow_auth_and_queued_wait_share_deadline_without_stalling_runtime() -> std::io::Result<()>
 {
     let (release, gate) = std::sync::mpsc::channel();
-    let auth = AuthExecutor::start(BlockingHook(gate), 1)?;
+    let (started, entered) = tokio::sync::oneshot::channel();
+    let auth = AuthExecutor::start(BlockingHook(gate, Some(started)), 1)?;
     let (_stop, mut shutdown) = watch::channel(false);
     let mut shutdown2 = shutdown.clone();
     let deadline = Deadline::now() + Duration::from_millis(100);
     let other = async {
-        tokio::time::sleep(Duration::from_millis(5)).await;
+        assert!(matches!(
+            tokio::time::timeout_at(deadline, entered).await,
+            Ok(Ok(()))
+        ));
         let (mut core, tx) = harness();
         let id = SessionId::new(1, 1);
         assert!(tx.send(ready(&tx, id).0).await.is_ok());
@@ -815,6 +832,7 @@ async fn full_input_fifo_does_not_block_snapshot_replacement_or_lose_inputs()
 #[test]
 fn expired_and_oversized_snapshots_preserve_the_pending_credit() -> Result<(), RejectedMessage> {
     let mut h = OutboundHarness::new(128);
+    h.core.drain_channel_bounded(Timestamp(1));
     h.core.try_send(
         h.id,
         OutboundMessage::fast_snapshot(vec![1; 16], Some(Timestamp(10))),
@@ -828,12 +846,70 @@ fn expired_and_oversized_snapshots_preserve_the_pending_credit() -> Result<(), R
         Err(RejectedMessage { error: SendError::TooLarge {actual: 33, maximum: 32}, message }) if message.payload == [3; 33])
     );
     check_queue(&h.stats, [(1, 16), (0, 0), (0, 0)], 1);
-    h.core.drain_channel_bounded(Timestamp(10));
+    h.core.drain_channel_bounded(Timestamp(11));
     assert!(
         h.snapshots
             .try_take()
             .is_some_and(|q| q.dequeue().is_none())
     );
     check_queue(&h.stats, [(0, 0); 3], 2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn silent_duplex_socket_releases_the_only_permit_after_idle_timeout()
+-> Result<(), Box<dyn std::error::Error>> {
+    let config = WebSocketConfig {
+        keepalive_interval_ms: 250,
+        idle_timeout_ms: 1000,
+        ..config()
+    };
+    let (mut core, tx) = harness();
+    let id = SessionId::new(1, 1);
+    let permits = Arc::new(Semaphore::new(1));
+    let (server, client) = tokio::io::duplex(4096);
+    let auth = AuthExecutor::start(reelback_core::SequentialAuthHook::default(), 1)?;
+    let session = tokio::spawn(run_server_ws_session(
+        server,
+        id,
+        config,
+        auth,
+        Arc::new(Semaphore::new(1)).try_acquire_owned()?,
+        permits.clone(),
+        core.shutdown_tx.subscribe(),
+        tx,
+        Handle::current(),
+    ));
+    let (mut socket, _) = tokio_tungstenite::client_async("ws://localhost/", client).await?;
+    socket
+        .send(Message::Binary(
+            encode_handshake_request(32, 32, b"token")?.into(),
+        ))
+        .await?;
+    let reply = socket.next().await.ok_or("missing handshake")??;
+    assert!(matches!(
+        decode_handshake_response(&reply.into_data()),
+        Ok(HandshakeResponse::Accepted { .. })
+    ));
+    assert_eq!(permits.available_permits(), 0);
+    let mut events = Vec::new();
+    let _ = core.poll(Timestamp::ZERO, &mut events, budget(0));
+    assert!(core.capabilities(id).is_some());
+    // Keep the transport alive but stop reading so there are no automatic Pong replies.
+    tokio::time::timeout(Duration::from_secs(3), session).await??;
+    assert_eq!(permits.available_permits(), 1);
+    core.drain_channel_bounded(Timestamp::from_millis(1001));
+    assert!(core.payload_limits(id).is_none());
+    assert!(core.capabilities(id).is_none());
+    events.clear();
+    let _ = core.poll(Timestamp::from_millis(1001), &mut events, budget(0));
+    assert_eq!(
+        events,
+        [TransportEvent::Disconnected {
+            session: id,
+            reason: DisconnectReason::TimedOut
+        }]
+    );
+    drop(socket);
     Ok(())
 }

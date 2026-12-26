@@ -797,6 +797,27 @@ mod rfc6455 {
         })
     }
 
+    #[tokio::test]
+    async fn ws_half_open_silent_peer_times_out_and_releases_session_permit() {
+        let mut server = loopback_server(WebSocketConfig {
+            max_sessions: 1,
+            max_reliable_message: LIMIT,
+            max_unreliable_payload: LIMIT,
+            keepalive_interval_ms: 250,
+            idle_timeout_ms: 1000,
+            ..WebSocketConfig::wan_fallback()
+        });
+        // Retain the TCP socket but never drive tungstenite's automatic Pong replies.
+        let (silent, id) = open(&mut server).await;
+        disconnected(&mut server, id, DisconnectReason::TimedOut).await;
+        let (mut next, second) = open(&mut server).await;
+        assert_ne!(id, second);
+        let frame = encode_data_frame(Lane::ReliableOrdered, false, b"still live", LIMIT).unwrap();
+        next.send(Message::Binary(frame.into())).await.unwrap();
+        assert_data(&mut server, second, b"still live").await;
+        drop(silent);
+    }
+
     async fn fragmented(ws: &mut Socket, bytes: &[u8]) {
         for (data, opcode, fin) in [
             (&bytes[..1], Data::Binary, false),
@@ -1068,4 +1089,48 @@ mod rfc6455 {
             assert!(srv_closed);
         }
     }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn immediate_disconnect_after_queued_ordered_rpc_tears_down_without_partial_frame_fault() {
+    let cfg = WebSocketConfig::default();
+    let mut server = loopback_server(cfg);
+    let mut client = WebSocketClientDriver::connect(
+        format!("ws://{}/", server.local_addr()),
+        b"oracle".to_vec(),
+        cfg,
+        &Handle::current(),
+    )
+    .unwrap();
+    let cid = connected(&mut client).await;
+    let sid = connected(&mut server).await;
+    for msg in [
+        OutboundMessage::fast_input(vec![], Some(Timestamp::ZERO)),
+        OutboundMessage::reliable_bulk(vec![]),
+        OutboundMessage::reliable_ordered(vec![]),
+    ] {
+        let lane = msg.lane;
+        client.try_send(cid, msg).unwrap();
+        assert!(
+            matches!(next_event(&mut server).await,TransportEvent::Message(m) if m.session==sid && m.lane==lane && m.payload.is_empty())
+        );
+    }
+    client
+        .try_send(cid, OutboundMessage::reliable_ordered(vec![42; 8192]))
+        .unwrap();
+    client.disconnect(cid, DisconnectReason::LocalClose(42));
+    assert!(client.capabilities(cid).is_none() && client.payload_limits(cid).is_none());
+    drop(client);
+    let mut terminal = next_event(&mut server).await;
+    if let TransportEvent::Message(m) = &terminal {
+        assert_eq!(m.payload, vec![42; 8192]);
+        terminal = next_event(&mut server).await;
+    }
+    assert_eq!(
+        terminal,
+        TransportEvent::Disconnected {
+            session: sid,
+            reason: DisconnectReason::RemoteClose(42)
+        }
+    );
 }
