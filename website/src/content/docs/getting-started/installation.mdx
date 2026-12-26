@@ -17,7 +17,7 @@ reelback = { version = "0.1", features = ["std", "simnet", "derive"] }
 | Feature | Enables | Notes |
 | --- | --- | --- |
 | `std` *(default)* | `std` support in `wire`, `core`, `simnet`, `baryx` | Disable (`default-features = false`) for bare `#![no_std] + alloc` and Wasm32 targets. |
-| `simnet` *(default)* | Deterministic `reelback::simnet` weak-network conditioner | Zero sockets; ideal for 100×-speed chaos testing in `cargo nextest`. |
+| `simnet` | Deterministic `reelback::simnet` weak-network conditioner | Zero sockets; ideal in `[dev-dependencies]` for 100×-speed chaos testing in `cargo nextest`. |
 | `derive` | `#[derive(Replicate)]` procedural macro | Generates static `ComponentSchema` and zero-panic `ReplicateShadow` codecs. |
 | `verim` | `verim` deterministic math quantization helpers | Keeps `reelback-wire` cross-ISA bit-exact. |
 | `baryx-2d` / `baryx-3d` | First-party Tier-3 `reelback::baryx` physics adapters | Zero-alloc CoW rollback, zero-wake sleeping reconcile, `BARYXWLD v1` checkpoints. |

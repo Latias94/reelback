@@ -15,7 +15,7 @@ reelback = { version = "0.1", features = ["std", "simnet", "derive"] }
 | 功能 | 用途 | 何时启用 |
 | --- | --- | --- |
 | `std`（默认） | 为已启用的核心库和适配器提供标准库支持 | 构建 `no_std + alloc` 或精简 Wasm32 目标时可设置 `default-features = false`。 |
-| `simnet`（默认） | 导出 `reelback::simnet` | 用虚拟时间复现延迟和丢包，无需打开套接字。 |
+| `simnet` | 导出 `reelback::simnet` | 推荐放在 `[dev-dependencies]`，用虚拟时间复现延迟和丢包，无需打开套接字。 |
 | `derive` | 导出 `#[derive(Replicate)]` | 自动生成 `ComponentSchema` 和 `ReplicateShadow` 编解码实现。 |
 | `verim` | 确定性数值量化 | 需要跨指令集保持位级一致时使用。 |
 | `baryx-2d` / `baryx-3d` | 三级物理适配器 | 需要写时复制回滚、休眠物体无唤醒纠偏或 `BARYXWLD v1` 检查点时使用。 |

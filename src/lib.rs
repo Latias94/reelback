@@ -15,10 +15,10 @@
 //!
 //! # Feature Flags
 //! - `std` *(default)*: Enables `std` support across re-exported crates (disable for `#![no_std]` / Wasm32).
-//! - `simnet` *(default)*: Re-exports deterministic virtual-time [`simnet`] weak-network conditioner.
+//! - `simnet`: Re-exports deterministic virtual-time [`simnet`] weak-network conditioner (recommended in `[dev-dependencies]`).
 //! - `derive`: Re-exports [`Replicate`] and [`ReplicateEnum`] procedural macros (`#[derive(Replicate)]`, `#[derive(ReplicateEnum)]`).
 //! - `verim`: Enables `verim` fixed-point math quantization helpers in [`wire`].
-//! - `baryx-2d` / `baryx-3d`: Re-exports Tier-3 [`baryx`] deterministic physics adapters.
+//! - `baryx-2d` / `baryx-3d`: Re-exports Tier-3 [`baryx`] deterministic physics adapters (optionally paired with `baryx-f64`, `baryx-character`, `baryx-vehicle`).
 //!
 //! # Quickstart — Typed `#[derive(Replicate)]` Room & Listen-Server Host
 //!
@@ -145,8 +145,8 @@ pub use reelback_wire::ReplicatedEnum;
 #[cfg_attr(docsrs, doc(cfg(feature = "simnet")))]
 pub use reelback_simnet as simnet;
 
-#[cfg(feature = "baryx")]
-#[cfg_attr(docsrs, doc(cfg(feature = "baryx")))]
+#[cfg(any(feature = "baryx-2d", feature = "baryx-3d"))]
+#[cfg_attr(docsrs, doc(cfg(any(feature = "baryx-2d", feature = "baryx-3d"))))]
 pub use reelback_baryx as baryx;
 
 #[cfg(feature = "derive")]

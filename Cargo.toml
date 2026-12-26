@@ -92,7 +92,7 @@ all-features = true
 rustdoc-args = ["--cfg", "docsrs"]
 
 [features]
-default = ["std", "simnet"]
+default = ["std"]
 std = [
     "reelback-wire/std",
     "reelback-core/std",
@@ -103,10 +103,9 @@ parallel = ["std", "reelback-core/parallel"]
 verim = ["reelback-wire/verim", "reelback-core/verim"]
 derive = ["dep:reelback-derive"]
 simnet = ["dep:reelback-simnet"]
-baryx = ["dep:reelback-baryx", "verim"]
-baryx-2d = ["baryx", "reelback-baryx/2d"]
-baryx-3d = ["baryx", "reelback-baryx/3d"]
-baryx-f64 = ["baryx", "reelback-baryx/f64-world"]
+baryx-2d = ["dep:reelback-baryx", "verim", "reelback-baryx/2d"]
+baryx-3d = ["dep:reelback-baryx", "verim", "reelback-baryx/3d"]
+baryx-f64 = ["reelback-baryx?/f64-world"]
 baryx-character = ["baryx-3d", "reelback-baryx/character"]
 baryx-vehicle = ["baryx-3d", "reelback-baryx/vehicle"]
 
