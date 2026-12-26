@@ -82,9 +82,8 @@ pub fn frame_to_json(f: &TraceTickFrame, dict: &TraceSchemaDict) -> String {
     let components = array(&f.components, |c| {
         let name = dict
             .components
-            .binary_search_by_key(&c.component, |d| d.id)
-            .ok()
-            .and_then(|i| dict.components.get(i))
+            .iter()
+            .find(|d| d.id == c.component)
             .map_or_else(|| c.component.0.to_string(), |d| d.name.clone());
         alloc::format!(
             r#"{{"component":"{}","name":{},"record_count":{},"full_count":{},"delta_count":{},"total_bits":{},"max_record_bits":{},"field_bits":{}}}"#,

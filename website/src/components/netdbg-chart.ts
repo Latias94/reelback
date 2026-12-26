@@ -7,8 +7,10 @@ export function palette() {
 }
 
 export function draw(canvas: HTMLCanvasElement, frames: Frame[], selected: number, color: (id: string) => string) {
+  const w = canvas.clientWidth, h = canvas.clientHeight;
+  if (w <= 0 || h <= 0) return () => 0;
   const ctx = canvas.getContext('2d')!;
-  const w = canvas.clientWidth, h = canvas.clientHeight, ratio = devicePixelRatio;
+  const ratio = devicePixelRatio;
   canvas.width = Math.round(w * ratio);
   canvas.height = Math.round(h * ratio);
   ctx.scale(ratio, ratio);

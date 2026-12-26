@@ -44,8 +44,19 @@
   </div>
 </section>
 <script>
-  import { mount } from './netdbg';
-  mount(document.querySelector<HTMLElement>('.dbg')!);
+  import { initNetDbg } from './netdbg';
+
+  let destroy: (() => void) | undefined;
+  function mount() {
+    const root = document.querySelector<HTMLElement>('.dbg');
+    if (root && !destroy) destroy = initNetDbg(root);
+  }
+  document.addEventListener('astro:before-swap', () => {
+    destroy?.();
+    destroy = undefined;
+  });
+  document.addEventListener('astro:page-load', mount);
+  mount();
 </script>
 <style>
   .dbg {

@@ -323,59 +323,180 @@ fn json_escapes_controls_and_retains_wide_integers() {
     assert!(!s.chars().any(char::is_control));
 }
 
-#[cfg(feature = "std")]
 #[test]
-fn loopback_http_replay_live_limit_and_shutdown() {
+fn json_resolves_unsorted_dictionary_and_preserves_sparse_field_order() {
+    use reelback_wire::ComponentId;
+    let dict = TraceSchemaDict {
+        components: [9, 3, 5]
+            .map(|id| ComponentDictEntry {
+                id: ComponentId(id),
+                name: format!("name-{id}"),
+                field_names: vec![],
+            })
+            .into(),
+    };
+    let frame = TraceTickFrame {
+        components: [3, 9, 5, 7]
+            .map(|id| TraceComponentSample {
+                component: ComponentId(id),
+                record_count: 1,
+                full_count: 1,
+                delta_count: 0,
+                total_bits: 8,
+                max_record_bits: 8,
+                field_bits: vec![(4, 2), (1, 6)],
+            })
+            .into(),
+        ..Default::default()
+    };
+    let json = frame_to_json(&frame, &dict);
+    for id in [3, 9, 5] {
+        assert!(json.contains(&format!(r#""component":"{id}","name":"name-{id}""#)));
+    }
+    assert!(json.contains(r#""component":"7","name":"7""#));
+    assert_eq!(json.matches(r#""field_bits":[[4,2],[1,6]]"#).count(), 4);
+}
+
+#[cfg(feature = "std")]
+mod http {
+    use super::*;
     use std::{
         io::{BufRead, BufReader, Read, Write},
-        net::{Ipv4Addr, TcpStream},
-        time::Duration,
+        net::{Ipv4Addr, Shutdown, TcpStream},
+        time::{Duration, Instant},
     };
-    let server = TraceSseServer::bind((Ipv4Addr::LOCALHOST, 0).into(), 1).unwrap();
-    let addr = server.local_addr();
-    let request = |path: &str| {
-        let mut s = TcpStream::connect(addr).unwrap();
+
+    fn bind(limit: usize) -> TraceSseServer {
+        TraceSseServer::bind((Ipv4Addr::LOCALHOST, 0).into(), limit).unwrap()
+    }
+    fn request(server: &TraceSseServer, path: &str) -> BufReader<TcpStream> {
+        let mut s = TcpStream::connect(server.local_addr()).unwrap();
         s.set_read_timeout(Some(Duration::from_secs(4))).unwrap();
         write!(s, "{path} HTTP/1.1\r\n\r\n").unwrap();
         BufReader::new(s)
-    };
-    let get = |path: &str| {
+    }
+    fn get(server: &TraceSseServer, path: &str) -> String {
         let mut s = String::new();
-        request(path).read_to_string(&mut s).unwrap();
+        request(server, path).read_to_string(&mut s).unwrap();
         assert!(s.contains("Access-Control-Allow-Origin: *"));
         s
-    };
-    server.publish_document_header(r#"{"tick_hz":60}"#.into());
-    server.publish_frame_json("1".into());
-    let health = get("GET /health");
-    assert!(health.contains("200 OK") && health.ends_with(r#"{"ok":true}"#));
-    let options = get("OPTIONS /stream");
-    assert!(options.contains("204 No Content") && !options.contains("Content-Length"));
-    assert!(get("GET /snapshot").ends_with(r#"{"header":{"tick_hz":60},"frames":[1]}"#));
-    let suffix = " HTTP/1.1\r\n\r\n";
-    assert!(get(&"a".repeat(4097 - suffix.len())).contains("431"));
-    let mut live = request("GET /stream");
-    let mut block = || {
+    }
+    fn block(live: &mut BufReader<TcpStream>) -> String {
         let mut buf = String::new();
         while !buf.ends_with("\n\n") && !buf.ends_with("\r\n\r\n") {
             assert_ne!(live.read_line(&mut buf).unwrap(), 0);
         }
         buf
-    };
-    let headers = block();
-    assert!(
-        headers.contains("text/event-stream; charset=utf-8")
-            && headers.contains("Cache-Control: no-cache")
-    );
-    assert_eq!(block(), "event: header\ndata: {\"tick_hz\":60}\n\n");
-    assert_eq!(block(), "event: frame\ndata: 1\n\n");
-    server.publish_frame_json("2".into());
-    assert_eq!(block(), "event: frame\ndata: 2\n\n");
-    let mut busy = String::new();
-    request("GET /health").read_line(&mut busy).unwrap();
-    assert!(busy.contains("503"));
-    drop(server);
-    assert!(TcpStream::connect(addr).is_err());
+    }
+    fn idle_stream(server: &TraceSseServer) -> BufReader<TcpStream> {
+        let mut live = request(server, "GET /stream?client=viewer");
+        assert!(block(&mut live).contains("text/event-stream"));
+        assert!(block(&mut live).starts_with("event: header\n"));
+        live
+    }
+
+    #[test]
+    fn loopback_http_replay_live_limit_and_shutdown() {
+        let server = bind(1);
+        let addr = server.local_addr();
+        server.publish_document_header(r#"{"tick_hz":60}"#.into());
+        server.publish_frame_json("1".into());
+        let health = get(&server, "GET /health");
+        assert!(health.contains("200 OK") && health.ends_with(r#"{"ok":true}"#));
+        let options = get(&server, "OPTIONS /stream");
+        assert!(options.contains("204 No Content") && !options.contains("Content-Length"));
+        assert!(
+            get(&server, "GET /snapshot").ends_with(r#"{"header":{"tick_hz":60},"frames":[1]}"#)
+        );
+        let suffix = " HTTP/1.1\r\n\r\n";
+        assert!(get(&server, &"a".repeat(4097 - suffix.len())).contains("431"));
+        let mut live = request(&server, "GET /stream");
+        let headers = block(&mut live);
+        assert!(
+            headers.contains("text/event-stream; charset=utf-8")
+                && headers.contains("Cache-Control: no-cache")
+        );
+        assert_eq!(
+            block(&mut live),
+            "event: header\ndata: {\"tick_hz\":60}\n\n"
+        );
+        assert_eq!(block(&mut live), "event: frame\ndata: 1\n\n");
+        server.publish_frame_json("2".into());
+        assert_eq!(block(&mut live), "event: frame\ndata: 2\n\n");
+        let busy = get(&server, "GET /health");
+        let (headers, body) = busy.split_once("\r\n\r\n").unwrap();
+        assert!(headers.starts_with("HTTP/1.1 503 Service Unavailable\r\n"));
+        assert_eq!(body, r#"{"error":"Service Unavailable"}"#);
+        assert!(headers.ends_with(&format!("Content-Length: {}", body.len())));
+        drop(server);
+        assert!(TcpStream::connect(addr).is_err());
+    }
+
+    #[test]
+    fn slot_is_reusable_as_soon_as_the_peer_observes_eof() {
+        let server = bind(1);
+        for _ in 0..32 {
+            assert!(get(&server, "GET /health").starts_with("HTTP/1.1 200 OK"));
+        }
+    }
+
+    #[test]
+    fn idle_stream_close_releases_slot_before_keepalive() {
+        let server = bind(1);
+        let mut live = idle_stream(&server);
+        live.get_ref()
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .unwrap();
+        live.get_ref().shutdown(Shutdown::Write).unwrap();
+        // EOF synchronizes with the worker's slot release, without sleeps or retries.
+        assert_eq!(live.read(&mut [0]).unwrap(), 0);
+        assert!(get(&server, "GET /health").contains("200 OK"));
+    }
+
+    #[test]
+    fn drop_interrupts_all_pending_requests_and_idle_streams() {
+        let server = bind(12);
+        let mut clients = Vec::new();
+        for _ in 0..6 {
+            let mut pending = TcpStream::connect(server.local_addr()).unwrap();
+            pending.write_all(b"GET /health HTTP/1.1\r\n").unwrap();
+            clients.push(BufReader::new(pending));
+            clients.push(idle_stream(&server));
+        }
+        // The last connection is accepted and all twelve slots are occupied.
+        assert!(get(&server, "GET /health").contains("503 Service Unavailable"));
+        let start = Instant::now();
+        drop(server);
+        assert!(
+            start.elapsed() < Duration::from_secs(1),
+            "{:?}",
+            start.elapsed()
+        );
+        drop(clients);
+    }
+
+    #[test]
+    fn queries_preserve_health_json_and_binary_routes() {
+        let server = bind(1);
+        let mut r = recorder(1);
+        r.begin_tick(CompletedTick(42), 9);
+        let frame = r.finish_tick().unwrap().clone();
+        server.publish_document_header(r.header_to_json());
+        server.publish_frame_json(frame_to_json(&frame, r.dict()));
+        server.publish_binary_snapshot(&r).unwrap();
+        assert!(get(&server, "GET /health?check").ends_with(r#"{"ok":true}"#));
+        for path in ["GET /snapshot?x=1", "GET /trace.json?x=1&y=2"] {
+            assert!(get(&server, path).ends_with(&r.to_json()));
+        }
+        let mut response = Vec::new();
+        request(&server, "GET /trace.rbtrace?download")
+            .read_to_end(&mut response)
+            .unwrap();
+        assert!(response.starts_with(b"HTTP/1.1 200 OK\r\n"));
+        assert!(response.ends_with(&r.encode_rbtrace().unwrap()));
+        server.publish_document_header(r.header_to_json());
+        assert!(get(&server, "GET /trace.rbtrace").contains("404 Not Found"));
+    }
 }
 
 #[test]
