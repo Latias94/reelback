@@ -54,6 +54,7 @@ struct RoomEgressController {
     timestamps: [Timestamp; EGRESS_WINDOW],
     head: usize,
     len: usize,
+    room_share_cursor: u64,
     above_high_ticks: u16,
     below_low_ticks: u16,
     status: EgressBudgetStatus,
@@ -159,6 +160,10 @@ impl ServerRoomConfig {
     }
 }
 
+fn safe_mtu_tokens(mtu: usize) -> i64 {
+    i64::try_from(mtu).unwrap_or(i64::MAX / 4).min(i64::MAX / 4)
+}
+
 struct ServerPeerState {
     peer: PeerId,
     state: ServerLifecycle,
@@ -176,6 +181,7 @@ struct ServerPeerState {
     /// Set when a new input packet arrived and a Lane 0 `WIRE_TAG_SERVER_INPUT_ACK` should be sent.
     input_ack_dirty: bool,
     egress_tokens: i64,
+    egress_rem_bits: u64,
     last_interval_multiplier: u16,
     work: PeerWork,
 }
@@ -923,7 +929,8 @@ impl ServerRoom {
                                 lifecycle_cursor: None,
                                 input_buffer: PeerInputBuffer::new(self.config.input_buffer),
                                 input_ack_dirty: false,
-                                egress_tokens: self.config.peer_mtu(limits) as i64,
+                                egress_tokens: safe_mtu_tokens(self.config.peer_mtu(limits)),
+                                egress_rem_bits: 0,
                                 last_interval_multiplier: 1,
                                 work: PeerWork::new(&self.config, limits),
                             },
@@ -1087,18 +1094,30 @@ impl ServerRoom {
     // Sample telemetry in session order only after all host views have passed validation.
     fn plan_egress(&mut self, cfg: EgressBudgetConfig) {
         let count = self.in_game_peer_count().max(1) as u64;
-        let mut cap = if cfg.max_room_egress_bps == 0 {
-            u64::MAX
+        let (base_share, rem_bps) = if cfg.max_room_egress_bps == 0 {
+            (u64::MAX, 0)
         } else {
-            cfg.max_room_egress_bps / count
+            (
+                cfg.max_room_egress_bps / count,
+                cfg.max_room_egress_bps % count,
+            )
         };
-        if cfg.max_peer_egress_bps > 0 {
-            cap = cap.min(cfg.max_peer_egress_bps);
-        }
+        let cursor = self.egress.room_share_cursor % count;
         let mut allowance = None;
+        let mut peer_idx = 0u64;
         for (&session, peer) in &mut self.peers {
             if peer.state != ServerLifecycle::InGame {
                 continue;
+            }
+            let mut cap = if base_share == u64::MAX {
+                u64::MAX
+            } else {
+                let extra = u64::from(((peer_idx + cursor) % count) < rem_bps);
+                base_share.saturating_add(extra)
+            };
+            peer_idx += 1;
+            if cfg.max_peer_egress_bps > 0 {
+                cap = cap.min(cfg.max_peer_egress_bps);
             }
             let sample = if cfg.respect_peer_telemetry {
                 self.mux.telemetry(session)
@@ -1114,6 +1133,9 @@ impl ServerRoom {
             ) {
                 allowance = Some(refill.min(allowance.unwrap_or(refill)));
             }
+        }
+        if rem_bps > 0 {
+            self.egress.room_share_cursor = (cursor + rem_bps) % count;
         }
         self.egress.status.active_peer_budget_bytes = allowance.unwrap_or(0);
     }
@@ -1160,11 +1182,9 @@ impl ServerRoom {
             // A commit can fail after the transport has already accepted the payload.
             if self.config.egress_budget.is_some() {
                 total_bytes = total_bytes.saturating_add(peer.work.dispatched_bytes);
-                let mtu = self.config.peer_mtu(peer.limits);
-                peer.egress_tokens = peer
-                    .egress_tokens
-                    .saturating_sub(peer.work.dispatched_bytes as i64)
-                    .max(-(mtu as i64));
+                let mtu_tokens = safe_mtu_tokens(self.config.peer_mtu(peer.limits));
+                let spent = i64::try_from(peer.work.dispatched_bytes).unwrap_or(i64::MAX / 4);
+                peer.egress_tokens = peer.egress_tokens.saturating_sub(spent).max(-mtu_tokens);
             }
             match dispatched {
                 Ok(sent) => batches_sent += usize::from(sent),
@@ -1474,10 +1494,6 @@ impl PackContext<'_> {
         peer_state.input_buffer.prune_before(tick);
 
         self.reconcile_scope(peer_state);
-        if !peer_state.work.state_egress_allowed {
-            // Preserve debt, send clocks and batch IDs while reliable lifecycle traffic proceeds.
-            return Ok(PackedBatchSummary::default());
-        }
         self.pack_state(peer_state)
     }
 
@@ -1616,6 +1632,67 @@ impl PackContext<'_> {
             return Ok(PackedBatchSummary::default());
         }
 
+        if !work.state_egress_allowed {
+            // Under token deficit, still honor `requires_immediate_send` (sleep final state,
+            // view upgrades, baseline repair) along with their complete atomic replication groups.
+            let group_of = |entity: EntityKey, component: ComponentId| {
+                self.component_groups
+                    .get(&(entity, component))
+                    .or_else(|| self.entity_groups.get(&entity))
+                    .copied()
+                    .unwrap_or(0)
+            };
+            let mut immediate_groups = [0u32; 64];
+            let mut group_count = 0usize;
+            let mut groups_overflow = false;
+            let mut has_immediate = false;
+            for cand in &work.filtered_candidates_scratch {
+                if cand.view != ViewMask::NONE
+                    && peer_state.replication.requires_deficit_bypass(
+                        self.shadow,
+                        cand.entity,
+                        cand.component,
+                        cand.view,
+                    )
+                {
+                    has_immediate = true;
+                    let g = group_of(cand.entity, cand.component);
+                    if g != 0 && !immediate_groups.iter().take(group_count).any(|&id| id == g) {
+                        if let Some(slot) = immediate_groups.get_mut(group_count) {
+                            *slot = g;
+                            group_count += 1;
+                        } else {
+                            groups_overflow = true;
+                        }
+                    }
+                }
+            }
+            if !has_immediate {
+                // Preserve debt, send clocks and batch IDs while reliable lifecycle traffic proceeds.
+                return Ok(PackedBatchSummary::default());
+            }
+            work.filtered_candidates_scratch.retain(|cand| {
+                if cand.view == ViewMask::NONE {
+                    return true;
+                }
+                if peer_state.replication.requires_deficit_bypass(
+                    self.shadow,
+                    cand.entity,
+                    cand.component,
+                    cand.view,
+                ) {
+                    return true;
+                }
+                let g = group_of(cand.entity, cand.component);
+                g != 0
+                    && (groups_overflow
+                        || immediate_groups.iter().take(group_count).any(|&id| id == g))
+            });
+            if work.filtered_candidates_scratch.is_empty() {
+                return Ok(PackedBatchSummary::default());
+            }
+        }
+
         // Two-phase pack -> try_send -> commit (preserves starvation debt on WouldBlock).
         let peer_mtu = self.config.peer_mtu(peer_state.limits);
         if work.datagram_buf.len() < peer_mtu {
@@ -1665,28 +1742,30 @@ impl ServerPeerState {
         room_multiplier: u16,
         sample: Option<TransportTelemetry>,
     ) -> Option<usize> {
+        let mtu_tokens = safe_mtu_tokens(mtu);
         let bits_per_tick_byte = 8 * u128::from(cfg.nominal_tick_hz.max(1));
         let mut bps = cap;
         let mut multiplier = room_multiplier;
         if let Some(tel) = sample {
+            // Prefer positive CC capacity estimate over sliding goodput so light-traffic healthy
+            // peers never self-throttle; ignore zero placeholders before falling back to ACK rate.
             if let Some(rate) = tel
-                .acked_bandwidth_bps
-                .or(tel.estimated_bandwidth_bps)
+                .estimated_bandwidth_bps
                 .filter(|&n| n > 0)
+                .or_else(|| tel.acked_bandwidth_bps.filter(|&n| n > 0))
             {
                 bps = bps.min(rate);
                 let allowance = u128::from(rate) / bits_per_tick_byte;
                 let floor = cfg.min_peer_datagram_bytes as u128;
                 if allowance < floor {
                     multiplier = multiplier.max(4);
-                } else if allowance < floor * 2
-                    || (cap != u64::MAX && rate < cap)
-                    || u128::from(rate) * 1000 < mtu as u128 * bits_per_tick_byte * 850
-                {
+                } else if allowance < floor * 2 || (cap != u64::MAX && rate < cap) {
                     multiplier = multiplier.saturating_mul(2);
                 }
             }
-            if tel.packet_loss_ppm.is_some_and(|loss| loss >= 100_000) {
+            if tel.packet_loss_ppm.is_some_and(|loss| loss >= 100_000)
+                || tel.queue_delay_us.is_some_and(|q| q >= 50_000)
+            {
                 multiplier = multiplier.max(2);
             }
         }
@@ -1694,18 +1773,29 @@ impl ServerPeerState {
         self.work.effective_interval_multiplier = self.last_interval_multiplier;
         if bps == u64::MAX {
             // Unlimited ticks must not accumulate debt against a future bandwidth sample.
-            self.egress_tokens = mtu as i64;
+            self.egress_tokens = mtu_tokens;
+            self.egress_rem_bits = 0;
             self.work.state_egress_allowed = true;
             return None;
         }
-        let refill = (u128::from(bps) / bits_per_tick_byte).max(1) as i64;
-        let burst = mtu
-            .saturating_mul(2)
-            .max(cfg.min_peer_datagram_bytes)
-            .min(i64::MAX as usize);
-        self.egress_tokens = self.egress_tokens.saturating_add(refill).min(burst as i64);
+        let total_bits = u128::from(self.egress_rem_bits).saturating_add(u128::from(bps));
+        let refill = i64::try_from(total_bits / bits_per_tick_byte)
+            .unwrap_or(i64::MAX / 4)
+            .min(i64::MAX / 4);
+        self.egress_rem_bits = (total_bits % bits_per_tick_byte) as u64;
+        let floor_tokens = safe_mtu_tokens(cfg.min_peer_datagram_bytes);
+        let burst = mtu_tokens.saturating_mul(2).max(floor_tokens);
+        let next_tokens = self.egress_tokens.saturating_add(refill);
+        if next_tokens >= burst {
+            self.egress_tokens = burst;
+            self.egress_rem_bits = 0;
+        } else {
+            self.egress_tokens = next_tokens;
+        }
         self.work.state_egress_allowed = self.egress_tokens > 0;
-        Some(usize::try_from(refill).unwrap_or(usize::MAX))
+        let steady_bytes =
+            usize::try_from(u128::from(bps) / bits_per_tick_byte).unwrap_or(usize::MAX);
+        Some(steady_bytes)
     }
 
     fn dispatch(

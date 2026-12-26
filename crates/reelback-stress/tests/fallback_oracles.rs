@@ -346,3 +346,198 @@ fn live_websocket_reconnects_and_replication_resumes() {
     assert_ne!(first, second);
     assert!(client.driver().capabilities(first).is_none());
 }
+
+#[test]
+fn post_connect_schema_mismatch_and_duplicate_peer_never_reconnect_over_ws() {
+    let rt = runtime();
+    let mut game = Game::new();
+    let url = listen(&rt, &mut game.server, SequentialAuthHook::default());
+
+    // 1. Schema mismatch (`AuthRejected(0x5343)`) over real WS with `retry_on_remote_close: true`:
+    //    MUST terminate fail-closed after exactly 1 dial (P1 #2).
+    let wrong_schemas = SchemaTable::new();
+    let calls = Cell::new(0);
+    let policy = ReconnectPolicy {
+        retry_on_remote_close: true,
+        initial_backoff_us: 20_000,
+        jitter_permille: 0,
+        ..ReconnectPolicy::default()
+    };
+    let driver = FallbackTransportDriver::new(vec![WS], policy, |_| {
+        calls.set(calls.get() + 1);
+        Ok(ws_client(&rt, &url))
+    })
+    .unwrap();
+    let mut client = ClientRoom::new(driver, wrong_schemas, ClientRoomConfig::default());
+    let (mut se, mut ce) = (Vec::new(), Vec::new());
+    let mut disc_reason = None;
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while disc_reason.is_none() && Instant::now() < deadline {
+        let now = game.now();
+        let _ = game.server.poll(now, PollBudget::default(), &mut se);
+        let _ = client.poll(now, PollBudget::default(), &mut ce);
+        for ev in ce.drain(..) {
+            match ev {
+                ClientRoomEvent::Connected { .. } => client.signal_in_game().unwrap(),
+                ClientRoomEvent::Disconnected { reason } => disc_reason = Some(reason),
+                _ => {}
+            }
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(
+        disc_reason,
+        Some(DisconnectReason::AuthRejected(
+            reelback_core::SCHEMA_MISMATCH_DISCONNECT_CODE
+        ))
+    );
+    let out = client.poll(
+        Timestamp::from_millis(60_000),
+        PollBudget::default(),
+        &mut ce,
+    );
+    assert_eq!(out.next_wakeup, None);
+    assert_eq!(calls.get(), 1);
+    assert_eq!(
+        client.driver().phase(),
+        FallbackPhase::Stopped {
+            reason: FallbackStopReason::AuthRejected(
+                reelback_core::SCHEMA_MISMATCH_DISCONNECT_CODE
+            )
+        }
+    );
+
+    // 2. Duplicate authenticated `PeerId` (`AuthRejected(409)`) over real WS with
+    //    `retry_on_remote_close: true`: MUST stop after 1 dial!
+    struct FixedPeer;
+    impl AuthHook for FixedPeer {
+        fn authenticate(&mut self, _: &[u8]) -> Result<PeerId, u16> {
+            Ok(PeerId(77))
+        }
+    }
+    let dup_url = listen(&rt, &mut game.server, FixedPeer);
+    let mut holder = ClientRoom::new(
+        WebSocketClientDriver::connect(
+            dup_url.clone(),
+            Vec::new(),
+            WebSocketConfig::default(),
+            rt.handle(),
+        )
+        .unwrap(),
+        game.schemas.clone(),
+        ClientRoomConfig::default(),
+    );
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while holder.session_id().is_none() && Instant::now() < deadline {
+        let now = game.now();
+        let _ = game.server.poll(now, PollBudget::default(), &mut se);
+        let _ = holder.poll(now, PollBudget::default(), &mut ce);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(holder.session_id().is_some());
+
+    let dup_calls = Cell::new(0);
+    let dup_drv = FallbackTransportDriver::new(vec![WS], policy, |_| {
+        dup_calls.set(dup_calls.get() + 1);
+        Ok(ws_client(&rt, &dup_url))
+    })
+    .unwrap();
+    let mut dup_client =
+        ClientRoom::new(dup_drv, game.schemas.clone(), ClientRoomConfig::default());
+    let mut dup_reason = None;
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while dup_reason.is_none() && Instant::now() < deadline {
+        let now = game.now();
+        let _ = game.server.poll(now, PollBudget::default(), &mut se);
+        let _ = dup_client.poll(now, PollBudget::default(), &mut ce);
+        for ev in ce.drain(..) {
+            if let ClientRoomEvent::Disconnected { reason } = ev {
+                dup_reason = Some(reason);
+            }
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(
+        dup_reason,
+        Some(DisconnectReason::AuthRejected(
+            reelback_core::DUPLICATE_PEER_DISCONNECT_CODE
+        ))
+    );
+    let _ = dup_client.poll(
+        Timestamp::from_millis(60_000),
+        PollBudget::default(),
+        &mut ce,
+    );
+    assert_eq!(dup_calls.get(), 1);
+}
+
+#[test]
+fn current_thread_fallback_disconnect_flushes_ws_close_code_to_server() {
+    // P1 #5: On a single-threaded runtime, `FallbackTransportDriver::disconnect` calls
+    // `inner.disconnect` and immediately drops `WebSocketClientDriver`; the active WS session
+    // task MUST still flush its RFC 6455 Close frame with code 42 instead of aborting!
+    let rt = Builder::new_current_thread().enable_all().build().unwrap();
+    rt.block_on(async {
+        let mut server = WebSocketServerDriver::bind(
+            (Ipv4Addr::LOCALHOST, 0).into(),
+            WebSocketConfig::default(),
+            SequentialAuthHook::default(),
+            &tokio::runtime::Handle::current(),
+        )
+        .unwrap();
+        let url = format!("ws://{}", server.local_addr());
+        let handle = tokio::runtime::Handle::current();
+        let mut drv =
+            FallbackTransportDriver::new(vec![WS], ReconnectPolicy::no_reconnect(), |_| {
+                Ok(Box::new(
+                    WebSocketClientDriver::connect(
+                        url.clone(),
+                        Vec::new(),
+                        WebSocketConfig::default(),
+                        &handle,
+                    )
+                    .unwrap(),
+                ))
+            })
+            .unwrap();
+
+        let (mut se, mut ce) = (Vec::new(), Vec::new());
+        let mut cli_sid = None;
+        let mut srv_connected = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while (cli_sid.is_none() || !srv_connected) && tokio::time::Instant::now() < deadline {
+            se.clear();
+            let _ = server.poll(Timestamp::ZERO, &mut se, PollBudget::default());
+            if se
+                .iter()
+                .any(|e| matches!(e, reelback_core::TransportEvent::Connected { .. }))
+            {
+                srv_connected = true;
+            }
+            ce.clear();
+            let _ = drv.poll(Timestamp::ZERO, &mut ce, PollBudget::default());
+            for ev in ce.drain(..) {
+                if let reelback_core::TransportEvent::Connected { session, .. } = ev {
+                    cli_sid = Some(session);
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        let sid = cli_sid.expect("fallback ws must connect");
+        drv.disconnect(sid, DisconnectReason::LocalClose(42));
+
+        let mut observed = None;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while observed.is_none() && tokio::time::Instant::now() < deadline {
+            se.clear();
+            let _ = server.poll(Timestamp::ZERO, &mut se, PollBudget::default());
+            for ev in se.drain(..) {
+                if let reelback_core::TransportEvent::Disconnected { reason, .. } = ev {
+                    observed = Some(reason);
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        assert_eq!(observed, Some(DisconnectReason::RemoteClose(42)));
+    });
+}

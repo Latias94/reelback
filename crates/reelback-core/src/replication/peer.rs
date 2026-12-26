@@ -236,22 +236,43 @@ impl PeerReplicationState {
         component: ComponentId,
         view: ViewMask,
     ) -> bool {
+        if self.requires_deficit_bypass(shadow, entity, component, view) {
+            return true;
+        }
+        let Some(entry) = self.baselines.get(&(entity, component)) else {
+            return true;
+        };
+        let Some(handle) = entry.baseline.acked_history else {
+            return true;
+        };
+        shadow
+            .resolve_entry(entity, component, entry.shadow_slot)
+            .is_none_or(|(_, state)| state.lookup_history(handle).is_none())
+    }
+
+    /// Urgent state transitions that bypass token-bucket egress deficits (initial baseline,
+    /// explicit `BaselineMissing` repair, view promotion, and sleep final-state fences).
+    ///
+    /// Unlike [`Self::requires_immediate_send`], routine 16-tick `ShadowTable` history aging does
+    /// NOT bypass hard bandwidth caps so ultra-low-budget rooms stay strictly bounded and simply
+    /// transmit a `Full` update once tokens refill.
+    pub(crate) fn requires_deficit_bypass(
+        &self,
+        shadow: &ShadowTable,
+        entity: EntityKey,
+        component: ComponentId,
+        view: ViewMask,
+    ) -> bool {
         let Some(entry) = self.baselines.get(&(entity, component)) else {
             return true;
         };
         let base = entry.baseline;
-        let Some(handle) = base.acked_history else {
-            return true;
-        };
-        if !entry.covers_view(view) {
+        if base.acked_history.is_none() || !entry.covers_view(view) {
             return true;
         }
         shadow
             .resolve_entry(entity, component, entry.shadow_slot)
-            .is_none_or(|(_, state)| {
-                (state.is_sleeping && state.sleep_enter_rev > base.acked_rev)
-                    || state.lookup_history(handle).is_none()
-            })
+            .is_some_and(|(_, state)| state.is_sleeping && state.sleep_enter_rev > base.acked_rev)
     }
 
     /// Returns whether `(entity, component)` needs transmission under `current_view` (due to

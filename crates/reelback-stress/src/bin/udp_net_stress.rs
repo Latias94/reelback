@@ -869,10 +869,13 @@ fn run_high_bdp(server_ip: IpAddr, udp_port: u16) {
     let mut events = Vec::new();
     let mut requested = None;
     let mut bulk_time = None;
+    let mut bulk_done_probe_idx: Option<usize> = None;
     let mut ordered = 0;
     let mut sent = 0;
     let mut sent_at = [None; PROBES];
+    let mut probe_acked = [false; PROBES];
     let mut rtts = Vec::with_capacity(PROBES);
+    let mut rtts_during_bulk = Vec::with_capacity(PROBES);
     let mut drain_until = None;
 
     while start.elapsed() < Duration::from_secs(25) {
@@ -907,6 +910,7 @@ fn run_high_bdp(server_ip: IpAddr, udp_port: u16) {
                             "corrupt bulk"
                         );
                         assert!(bulk_time.replace(elapsed).is_none(), "duplicate bulk");
+                        bulk_done_probe_idx = Some(sent);
                     }
                     Lane::ReliableOrdered => {
                         assert_eq!(
@@ -920,8 +924,16 @@ fn run_high_bdp(server_ip: IpAddr, udp_port: u16) {
                         let seq = u32::from_le_bytes(
                             msg.payload.as_slice().try_into().expect("invalid probe"),
                         );
-                        if let Some(stamp) = sent_at.get_mut(seq as usize).and_then(Option::take) {
-                            rtts.push(now().saturating_sub(stamp) as f64 / 1000.0);
+                        let idx = seq as usize;
+                        if let Some(stamp) = sent_at.get_mut(idx).and_then(Option::take) {
+                            let rtt_ms = now().saturating_sub(stamp) as f64 / 1000.0;
+                            rtts.push(rtt_ms);
+                            if let Some(slot) = probe_acked.get_mut(idx) {
+                                *slot = true;
+                            }
+                            if bulk_done_probe_idx.is_none_or(|cutoff| idx < cutoff) {
+                                rtts_during_bulk.push(rtt_ms);
+                            }
                         }
                     }
                 },
@@ -958,7 +970,20 @@ fn run_high_bdp(server_ip: IpAddr, udp_port: u16) {
         std::thread::sleep(Duration::from_millis(1));
     }
     rtts.sort_by(f64::total_cmp);
+    rtts_during_bulk.sort_by(f64::total_cmp);
     let p99 = percentile(&rtts, 0.99);
+    let bulk_sent_probes = bulk_done_probe_idx.unwrap_or(sent).min(PROBES);
+    let bulk_p99 = percentile(&rtts_during_bulk, 0.99);
+    let mut cur_lost = 0usize;
+    let mut max_consecutive_lost = 0usize;
+    for &ok in &probe_acked[..sent] {
+        if ok {
+            cur_lost = 0;
+        } else {
+            cur_lost += 1;
+            max_consecutive_lost = max_consecutive_lost.max(cur_lost);
+        }
+    }
     let tel = client.telemetry(sid).expect("high-BDP telemetry");
     let metric = |value: Option<u64>| {
         value.map_or_else(|| "-".into(), |v| format!("{:.2}", v as f64 / 1000.0))
@@ -975,11 +1000,16 @@ fn run_high_bdp(server_ip: IpAddr, udp_port: u16) {
     }
     println!("Ordered FIFO   | {ordered}/{RPCS}");
     println!(
-        "Fast Rx        | {}/{PROBES} | sent {sent} | P50 {:.2} | P95 {:.2} | P99 {p99:.2} | Max {:.2} ms",
+        "Fast Rx        | {}/{PROBES} | sent {sent} | max_lost_run {max_consecutive_lost} | P50 {:.2} | P95 {:.2} | P99 {p99:.2} | Max {:.2} ms",
         rtts.len(),
         percentile(&rtts, 0.50),
         percentile(&rtts, 0.95),
         percentile(&rtts, 1.0)
+    );
+    println!(
+        "During Bulk    | {}/{bulk_sent_probes} | P50 {:.2} | P99 {bulk_p99:.2} ms",
+        rtts_during_bulk.len(),
+        percentile(&rtts_during_bulk, 0.50),
     );
     println!(
         "Client path    | est_bw_kbps {} | acked_bw_kbps {} | queue_delay_ms {}",
@@ -996,6 +1026,22 @@ fn run_high_bdp(server_ip: IpAddr, udp_port: u16) {
     assert_eq!(sent, PROBES, "probe schedule incomplete");
     assert!(rtts.len() >= 220, "fewer than 220 distinct replies");
     assert!(p99 < 500.0, "Fast P99 exceeded budget at {p99:.2} ms");
+    if bulk_sent_probes >= 20 {
+        let min_during_bulk = (bulk_sent_probes * 70) / 100;
+        assert!(
+            rtts_during_bulk.len() >= min_during_bulk,
+            "Fast lane stalled during active Bulk: only {}/{bulk_sent_probes} arrived",
+            rtts_during_bulk.len()
+        );
+        assert!(
+            bulk_p99 < 500.0,
+            "During-Bulk Fast P99 exceeded budget at {bulk_p99:.2} ms"
+        );
+    }
+    assert!(
+        max_consecutive_lost <= 12,
+        "Fast lane suffered clustered stall: max_consecutive_lost={max_consecutive_lost}"
+    );
 }
 
 fn main() {

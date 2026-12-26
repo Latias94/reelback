@@ -270,16 +270,30 @@ fn peer_bandwidth_and_loss_are_isolated_and_optional() {
             },
         );
         let ids: Vec<_> = room.server.in_game_peers().map(|(sid, _)| sid).collect();
-        for (tick, acked, estimated, loss, factor) in [
-            (1, Some(48_000), Some(8_000_000), None, 4),
-            (2, None, Some(180_000), None, 2),
-            (3, None, None, Some(150_000), 2),
-            (4, Some(8_000_000), Some(48_000), Some(99_999), 1),
+        for (tick, acked, estimated, loss, queue_delay_us, factor) in [
+            // Light-traffic healthy peer: low idle acked goodput MUST NOT override high CC estimate.
+            (1, Some(48_000), Some(8_000_000), None, None, 1),
+            // Congested CC estimate overrides stale higher acked window.
+            (2, Some(8_000_000), Some(48_000), None, None, 4),
+            // Driver exposing only acked_bandwidth_bps falls back cleanly.
+            (3, Some(180_000), None, None, None, 2),
+            // High packet loss or bottleneck queue delay independently throttles the peer.
+            (4, None, None, Some(150_000), None, 2),
+            (5, None, Some(8_000_000), Some(99_999), Some(60_000), 2),
+            (
+                6,
+                Some(48_000),
+                Some(8_000_000),
+                Some(99_999),
+                Some(10_000),
+                1,
+            ),
         ] {
             room.capture_mut().degraded = Some(TransportTelemetry {
                 acked_bandwidth_bps: acked,
                 estimated_bandwidth_bps: estimated,
                 packet_loss_ppm: loss,
+                queue_delay_us,
                 ..Default::default()
             });
             room.step(tick, 4);
@@ -446,4 +460,93 @@ fn parallel_matches_serial_packets_and_budget_per_tick() {
     }
     assert!(serial.server.egress_status().throttled_ticks > 0);
     assert_eq!(serial.updates, parallel.updates);
+}
+
+#[test]
+fn ultra_low_bandwidth_room_stays_within_budget_and_large_mtu_never_panics() {
+    // P1 #4: 9_600 bps across 40 peers at 60 Hz => 240 bps/peer = 0.5 B/peer/tick (< 1 B/tick!).
+    let mut room = Room::new(40, EgressBudgetConfig::cloud_wan(9_600));
+    let mut sustained_bytes = 0usize;
+    for tick in 1..=900 {
+        let sent = room.step(tick, 4);
+        if tick > 180 {
+            sustained_bytes += sent;
+        }
+    }
+    // 720 ticks = 12 seconds steady state; 9_600 bps * 12s = 14_400 bytes.
+    let steady_bps = sustained_bytes * 8 / 12;
+    assert!(
+        steady_bps <= 10_500,
+        "ultra-low budget overshot: {steady_bps} bps (expected ~9_600 bps, NOT 19_200+ bps)"
+    );
+
+    // P2 #6: `estimated_bandwidth_bps = Some(0)` MUST fall back to positive `acked_bandwidth_bps`.
+    let mut iso = Room::new(1, EgressBudgetConfig::cloud_wan(8_000_000));
+    let (sid, _) = iso.server.in_game_peers().next().unwrap();
+    iso.capture_mut().degraded = Some(TransportTelemetry {
+        estimated_bandwidth_bps: Some(0),
+        acked_bandwidth_bps: Some(48_000),
+        ..Default::default()
+    });
+    iso.step(1, 2);
+    assert_eq!(iso.server.peer_interval_multiplier(sid), 4);
+
+    // P2 #4: Dynamic `PayloadLimitsChanged` with `1usize << 63` MUST NOT panic on token clamp.
+    let mut huge_mtu = Room::with_schema(
+        1,
+        ServerRoomConfig {
+            egress_budget: Some(EgressBudgetConfig::cloud_wan(100_000)),
+            max_datagram_bytes: usize::MAX,
+            ..Default::default()
+        },
+        make_schema_table(),
+    );
+    let sid = huge_mtu.clients[0].session_id().unwrap();
+    assert!(huge_mtu.capture_mut().inner.set_payload_limits(
+        sid,
+        reelback_core::PayloadLimits {
+            max_unreliable_payload: (usize::MAX / 2) + 1,
+            ..Default::default()
+        },
+    ));
+    let _ = huge_mtu
+        .server
+        .poll(Timestamp(16_666), PollBudget::default(), &mut Vec::new());
+    let _ = huge_mtu.send(1, Timestamp(33_333), 0);
+}
+
+#[test]
+fn token_deficit_still_flushes_sleep_and_view_upgrade_with_atomic_group() {
+    // P2 #5: Build a large deficit on tick 2, then verify tick 3 normal delta is paced while
+    // tick 4 sleep transition + atomic group sibling flush immediately without stalling.
+    let mut room = Room::with_schema(
+        1,
+        ServerRoomConfig {
+            egress_budget: Some(EgressBudgetConfig::cloud_wan(9_600)),
+            max_datagram_bytes: 600,
+            ..Default::default()
+        },
+        make_schema_table(),
+    );
+    let a = entity(1, 0);
+    let b = entity(2, 0);
+    room.server.set_entity_replication_group(a, 7);
+    room.server.set_entity_replication_group(b, 7);
+    // Spawn & establish initial baselines, consuming tokens into deficit.
+    room.step(1, 10);
+    room.step(2, 10);
+    let before_a = room.updates.get(&a).copied().unwrap_or(0);
+    let before_b = room.updates.get(&b).copied().unwrap_or(0);
+    // Transition `a` into sleeping state while `b` also updates in the same atomic group.
+    let words = pack_words([3.0, 0.0, 0.0], 99, 12);
+    room.server
+        .upsert_component(a, room.component, CompletedTick(3), &words, true)
+        .unwrap();
+    room.server
+        .upsert_component(b, room.component, CompletedTick(3), &words, false)
+        .unwrap();
+    let sent = room.send(3, Timestamp::from_micros(50_000), 10);
+    assert!(sent > 0, "sleep transition must bypass token deficit");
+    assert!(room.updates.get(&a).copied().unwrap_or(0) > before_a);
+    assert!(room.updates.get(&b).copied().unwrap_or(0) > before_b);
 }

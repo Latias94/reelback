@@ -28,7 +28,7 @@ use reelback_core::{
     drain_session_fenced_events,
 };
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::net::TcpListener;
+use tokio::net::TcpSocket;
 use tokio::runtime::Handle;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
 use tokio::task::{JoinHandle, JoinSet};
@@ -96,6 +96,14 @@ pub struct WebSocketConfig {
     pub idle_timeout_ms: u64,
     /// Whether the server listener sits behind a TLS reverse proxy (advertises `encrypted: true`).
     pub behind_tls_proxy: bool,
+    /// Optional OS TCP send buffer (`SO_SNDBUF`) ceiling in bytes applied to server sockets.
+    ///
+    /// Leaving this `None` uses the OS default (often 256 KiB–4 MiB with Linux `tcp_wmem`
+    /// autotuning), which lets the kernel swallow hundreds of stale 60 Hz snapshots before
+    /// user-space `LatestSnapshotSlot` backpressure can engage. Setting a tight bound (e.g.
+    /// `Some(16 * 1024)` in [`Self::wan_fallback`]) forces congestion backpressure up into
+    /// Latest-Wins snapshot coalescing promptly.
+    pub tcp_send_buffer_bytes: Option<u32>,
 }
 
 impl Default for WebSocketConfig {
@@ -115,17 +123,19 @@ impl Default for WebSocketConfig {
             keepalive_interval_ms: 2_000,
             idle_timeout_ms: 30_000,
             behind_tls_proxy: false,
+            tcp_send_buffer_bytes: None,
         }
     }
 }
 
 impl WebSocketConfig {
-    /// Tighter FIFO and snapshot backlog limits for public WAN fallback connections.
+    /// Tighter FIFO, snapshot backlog, and OS `SO_SNDBUF` limits for public WAN fallback links.
     #[must_use]
     pub fn wan_fallback() -> Self {
         Self {
             ws_backpressure_bytes: 16 * 1024,
             per_lane_queue_capacity: 64,
+            tcp_send_buffer_bytes: Some(16 * 1024),
             ..Self::default()
         }
     }
@@ -179,6 +189,11 @@ impl WebSocketConfig {
         .any(|&timeout| timeout.is_zero() || now.checked_add(timeout).is_none())
         {
             return Err(WebSocketError::InvalidConfig("invalid timeout"));
+        }
+        if self.tcp_send_buffer_bytes == Some(0) {
+            return Err(WebSocketError::InvalidConfig(
+                "tcp_send_buffer_bytes must be > 0",
+            ));
         }
         Ok(())
     }
@@ -359,7 +374,11 @@ struct WsDriverCore {
     pending_events: VecDeque<(TransportEvent, Option<InboundCredit>)>,
     clock: Arc<AtomicU64>,
     shutdown_tx: watch::Sender<bool>,
+    /// Tasks that must abort immediately on Drop (e.g. server `accept_task`).
     tasks: Vec<JoinHandle<()>>,
+    /// Client session task: aborted on pre-connect cancellation, but allowed to finish its
+    /// bounded RFC 6455 closing handshake once established (`P1 #5`).
+    client_task: Option<JoinHandle<()>>,
     last_now: Timestamp,
 }
 
@@ -377,6 +396,7 @@ impl WsDriverCore {
             clock,
             shutdown_tx,
             tasks: Vec::new(),
+            client_task: None,
             last_now: Timestamp::ZERO,
         }
     }
@@ -570,9 +590,18 @@ impl Drop for WsDriverCore {
         let _ = self.shutdown_tx.send(true);
         for sess in self.sessions.values() {
             sess.snapshot_slot.close();
-            let _ = sess.close_tx.try_send(DisconnectReason::LocalClose(0));
+            if sess.connected {
+                let _ = sess.close_tx.try_send(DisconnectReason::LocalClose(0));
+            }
         }
         for task in &self.tasks {
+            task.abort();
+        }
+        // Only abort a client task if it has not yet established a session; established
+        // sessions flush their bounded RFC 6455 Close frame via `shutdown_tx` / `close_tx`.
+        if self.opening.is_some()
+            && let Some(task) = self.client_task.take()
+        {
             task.abort();
         }
     }
@@ -594,14 +623,20 @@ impl WebSocketServerDriver {
         rt: &Handle,
     ) -> Result<Self, WebSocketError> {
         config.validate()?;
-        let std_listener = std::net::TcpListener::bind(bind_addr).map_err(WebSocketError::Io)?;
-        std_listener
-            .set_nonblocking(true)
-            .map_err(WebSocketError::Io)?;
-        let local_addr = std_listener.local_addr().map_err(WebSocketError::Io)?;
-
         let _enter = rt.enter();
-        let listener = TcpListener::from_std(std_listener).map_err(WebSocketError::Io)?;
+        let socket = match bind_addr {
+            SocketAddr::V4(_) => TcpSocket::new_v4(),
+            SocketAddr::V6(_) => TcpSocket::new_v6(),
+        }
+        .map_err(WebSocketError::Io)?;
+        #[cfg(not(windows))]
+        let _ = socket.set_reuseaddr(true);
+        if let Some(sndbuf) = config.tcp_send_buffer_bytes {
+            let _ = socket.set_send_buffer_size(sndbuf);
+        }
+        socket.bind(bind_addr).map_err(WebSocketError::Io)?;
+        let listener = socket.listen(1024).map_err(WebSocketError::Io)?;
+        let local_addr = listener.local_addr().map_err(WebSocketError::Io)?;
         let (event_tx, event_rx) = EventSender::channel(config);
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
         let mut core = WsDriverCore::new(event_rx, event_tx.clock.clone(), shutdown_tx);
@@ -767,7 +802,7 @@ impl WebSocketClientDriver {
             )
             .await;
         });
-        core.tasks.push(conn_task);
+        core.client_task = Some(conn_task);
 
         Ok(Self { session_id, core })
     }
@@ -821,6 +856,9 @@ impl TransportDriver for WebSocketClientDriver {
             self.core.opening = None;
             let _ = self.core.shutdown_tx.send(true);
             for task in &self.core.tasks {
+                task.abort();
+            }
+            if let Some(task) = self.core.client_task.take() {
                 task.abort();
             }
             self.core.inbound_rx = mpsc::channel(1).1;
@@ -1180,33 +1218,70 @@ async fn run_client_ws_session(
     .await;
 }
 
+const AUTH_CLOSE_PREFIX: &str = "AUTH:";
+
 fn ws_close_frame(reason: DisconnectReason) -> CloseFrame {
-    let code = match reason {
+    match reason {
+        DisconnectReason::AuthRejected(c) => {
+            // Preserve the full `u16` rejection code unambiguously across RFC 6455 close frames
+            // (including `0x5343` schema mismatch & `409` duplicate identity) so clients never
+            // confuse post-connect auth rejection with a retryable `RemoteClose`.
+            let code = if (1..=899).contains(&c) {
+                CloseCode::Library(4000 + c)
+            } else {
+                CloseCode::Library(4900)
+            };
+            CloseFrame {
+                code,
+                reason: format!("{AUTH_CLOSE_PREFIX}{c}").into(),
+            }
+        }
         DisconnectReason::LocalClose(c)
         | DisconnectReason::RemoteClose(c)
-        | DisconnectReason::AuthRejected(c)
         | DisconnectReason::TransportFault(c)
             if (1..=999).contains(&c) =>
         {
-            CloseCode::Library(4000 + c)
+            CloseFrame {
+                code: CloseCode::Library(4000 + c),
+                reason: Default::default(),
+            }
         }
-        _ => CloseCode::Normal,
-    };
-    CloseFrame {
-        code,
-        reason: Default::default(),
+        _ => CloseFrame {
+            code: CloseCode::Normal,
+            reason: Default::default(),
+        },
     }
 }
 
 fn decode_ws_close_code(frame: Option<CloseFrame>) -> DisconnectReason {
-    match frame.map(|f| f.code) {
+    match frame {
         // Tungstenite normalizes forbidden wire codes to a protocol error.
-        Some(CloseCode::Protocol) => DisconnectReason::TransportFault(15),
-        Some(CloseCode::Library(code)) if (4001..=4999).contains(&code) => {
-            DisconnectReason::RemoteClose(code - 4000)
+        Some(CloseFrame {
+            code: CloseCode::Protocol,
+            ..
+        }) => DisconnectReason::TransportFault(15),
+        Some(CloseFrame {
+            code: CloseCode::Library(code),
+            reason,
+        }) if (4000..=4999).contains(&code) => {
+            if let Some(raw) = reason.as_str().strip_prefix(AUTH_CLOSE_PREFIX)
+                && let Ok(auth_code) = raw.parse::<u16>()
+            {
+                return DisconnectReason::AuthRejected(auth_code);
+            }
+            if (4001..=4999).contains(&code) {
+                DisconnectReason::RemoteClose(code - 4000)
+            } else {
+                DisconnectReason::RemoteClose(0)
+            }
         }
         _ => DisconnectReason::RemoteClose(0),
     }
+}
+
+enum WriterCloseCmd {
+    SendAndClose(CloseFrame),
+    FlushPeerClose,
 }
 
 // Poll in rotating order and advance only on delivery. A closed source must
@@ -1308,11 +1383,11 @@ async fn run_active_ws_session<S>(
     let idle_limit = Duration::from_millis(config.idle_timeout_ms.max(1_000));
     let (mut ws_tx, mut ws_rx) = ws.split();
     let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<Message>(16);
-    let (graceful_close_tx, mut graceful_close_rx) = oneshot::channel::<CloseFrame>();
+    let (graceful_close_tx, mut graceful_close_rx) = oneshot::channel::<WriterCloseCmd>();
     let (close_flushed_tx, close_flushed_rx) = oneshot::channel::<()>();
     let pending_ping: Arc<Mutex<Option<(u64, Instant)>>> = Arc::new(Mutex::new(None));
 
-    let mut sub_tasks: JoinSet<DisconnectReason> = JoinSet::new();
+    let mut sub_tasks: JoinSet<(DisconnectReason, bool)> = JoinSet::new();
 
     // Control traffic has priority over the round-robin data scheduler.
     {
@@ -1328,14 +1403,21 @@ async fn run_active_ws_session<S>(
             loop {
                 let (wire_msg, payload_len) = tokio::select! {
                     biased;
-                    Ok(frame) = &mut graceful_close_rx => {
-                        let _ = tokio::time::timeout(
-                            Duration::from_millis(100),
-                            ws_tx.send(Message::Close(Some(frame))),
-                        )
+                    Ok(cmd) = &mut graceful_close_rx => {
+                        let _ = tokio::time::timeout(Duration::from_millis(100), async {
+                            match cmd {
+                                WriterCloseCmd::SendAndClose(frame) => {
+                                    let _ = ws_tx.send(Message::Close(Some(frame))).await;
+                                    let _ = ws_tx.close().await;
+                                }
+                                WriterCloseCmd::FlushPeerClose => {
+                                    let _ = ws_tx.close().await;
+                                }
+                            }
+                        })
                         .await;
                         let _ = close_flushed_tx.send(());
-                        return DisconnectReason::LocalClose(0);
+                        return (DisconnectReason::LocalClose(0), false);
                     }
                     Some(ctrl) = ctrl_rx.recv() => (ctrl, 0),
                     _ = ping_ticker.tick() => {
@@ -1349,15 +1431,15 @@ async fn run_active_ws_session<S>(
                         let Some(msg) = queued.dequeue() else { continue };
                         let max = if msg.lane == Lane::UnreliableFast { max_unreliable_payload } else { max_reliable_message };
                         let Ok(bytes) = encode_data_frame(msg.lane, msg.is_replaceable_snapshot, &msg.payload, max) else {
-                            return DisconnectReason::TransportFault(11);
+                            return (DisconnectReason::TransportFault(11), false);
                         };
                         (Message::Binary(bytes.into()), msg.payload.len())
                     }
                 };
                 match tokio::time::timeout(config.reliable_write_timeout, ws_tx.send(wire_msg)).await {
                     Ok(Ok(())) => { st.tx_bytes.fetch_add(payload_len as u64, Ordering::Relaxed); }
-                    Ok(Err(_)) => return DisconnectReason::TransportFault(10),
-                    Err(_) => return DisconnectReason::TimedOut,
+                    Ok(Err(_)) => return (DisconnectReason::TransportFault(10), false),
+                    Err(_) => return (DisconnectReason::TimedOut, false),
                 }
             }
         }, &rt);
@@ -1373,7 +1455,7 @@ async fn run_active_ws_session<S>(
                 loop {
                     let inbound = match tokio::time::timeout(idle_limit, ws_rx.next()).await {
                         Ok(item) => item,
-                        Err(_) => return DisconnectReason::TimedOut,
+                        Err(_) => return (DisconnectReason::TimedOut, false),
                     };
                     match inbound {
                         Some(Ok(Message::Binary(raw))) => {
@@ -1394,10 +1476,10 @@ async fn run_active_ws_session<S>(
                                         .await
                                         .is_err()
                                     {
-                                        return DisconnectReason::LocalClose(0);
+                                        return (DisconnectReason::LocalClose(0), false);
                                     }
                                 }
-                                Err(_) => return DisconnectReason::TransportFault(12),
+                                Err(_) => return (DisconnectReason::TransportFault(12), false),
                             }
                         }
                         Some(Ok(Message::Ping(data))) => {
@@ -1422,16 +1504,16 @@ async fn run_active_ws_session<S>(
                             }
                         }
                         Some(Ok(Message::Close(frame))) => {
-                            return decode_ws_close_code(frame);
+                            return (decode_ws_close_code(frame), true);
                         }
                         None => {
-                            return DisconnectReason::RemoteClose(0);
+                            return (DisconnectReason::RemoteClose(0), false);
                         }
                         Some(Ok(Message::Text(_))) => {
-                            return DisconnectReason::TransportFault(14);
+                            return (DisconnectReason::TransportFault(14), false);
                         }
                         Some(Ok(Message::Frame(_))) => {}
-                        Some(Err(_)) => return DisconnectReason::TransportFault(15),
+                        Some(Err(_)) => return (DisconnectReason::TransportFault(15), false),
                     }
                 }
             },
@@ -1439,27 +1521,53 @@ async fn run_active_ws_session<S>(
         );
     }
 
-    // Coordinator: sends bounded RFC 6455 Close frame on local close/shutdown, then aborts tasks.
-    let (disconnect_reason, send_close_frame) = if *shutdown_rx.borrow() {
-        (DisconnectReason::LocalClose(0), true)
+    // Coordinator: sends bounded RFC 6455 Close frame on local close/shutdown, or flushes
+    // tungstenite's auto-queued Close reply on peer-initiated close, then cleans up tasks.
+    let (disconnect_reason, close_cmd) = if let Ok(explicit) = close_rx.try_recv() {
+        (
+            explicit,
+            Some(WriterCloseCmd::SendAndClose(ws_close_frame(explicit))),
+        )
+    } else if *shutdown_rx.borrow() {
+        (
+            DisconnectReason::LocalClose(0),
+            Some(WriterCloseCmd::SendAndClose(ws_close_frame(
+                DisconnectReason::LocalClose(0),
+            ))),
+        )
     } else {
         tokio::select! {
-            res = close_rx.recv() => (res.unwrap_or(DisconnectReason::LocalClose(0)), true),
-            _ = shutdown_rx.changed() => (DisconnectReason::LocalClose(0), true),
+            biased;
+            res = close_rx.recv() => {
+                let reason = res.unwrap_or(DisconnectReason::LocalClose(0));
+                (reason, Some(WriterCloseCmd::SendAndClose(ws_close_frame(reason))))
+            }
+            _ = shutdown_rx.changed() => {
+                let reason = close_rx.try_recv().unwrap_or(DisconnectReason::LocalClose(0));
+                (reason, Some(WriterCloseCmd::SendAndClose(ws_close_frame(reason))))
+            }
             done = sub_tasks.join_next() => match done {
-                Some(Ok(reason)) => (reason, false),
-                _ => (DisconnectReason::TransportFault(16), false),
+                Some(Ok((reason, true))) => (reason, Some(WriterCloseCmd::FlushPeerClose)),
+                Some(Ok((reason, false))) => (reason, None),
+                _ => (DisconnectReason::TransportFault(16), None),
             },
         }
     };
 
     snapshot_slot.close();
-    if send_close_frame
-        && graceful_close_tx
-            .send(ws_close_frame(disconnect_reason))
-            .is_ok()
-    {
-        let _ = tokio::time::timeout(Duration::from_millis(120), close_flushed_rx).await;
+    if let Some(cmd) = close_cmd {
+        let wait_for_peer_echo = matches!(cmd, WriterCloseCmd::SendAndClose(_));
+        if graceful_close_tx.send(cmd).is_ok() {
+            let _ = tokio::time::timeout(Duration::from_millis(120), close_flushed_rx).await;
+            if wait_for_peer_echo {
+                // Complete the RFC 6455 closing handshake briefly so in-flight peer frames/Close
+                // echoes drain cleanly instead of triggering an OS TCP RST on unread socket bytes.
+                let _ = tokio::time::timeout(Duration::from_millis(80), async {
+                    while sub_tasks.join_next().await.is_some() {}
+                })
+                .await;
+            }
+        }
     }
 
     sub_tasks.shutdown().await;

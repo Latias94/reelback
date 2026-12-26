@@ -619,8 +619,17 @@ fn wan_fallback_only_tightens_queue_limits() {
         WebSocketConfig {
             ws_backpressure_bytes: 16 * 1024,
             per_lane_queue_capacity: 64,
+            tcp_send_buffer_bytes: Some(16 * 1024),
             ..WebSocketConfig::default()
         }
+    );
+    assert!(
+        WebSocketConfig {
+            tcp_send_buffer_bytes: Some(0),
+            ..WebSocketConfig::default()
+        }
+        .validate()
+        .is_err()
     );
 }
 

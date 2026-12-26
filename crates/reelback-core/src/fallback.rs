@@ -416,7 +416,7 @@ impl FallbackConnector {
         self.wakeup()
     }
 
-    /// Accept a handshake only for the current outstanding dial.
+    /// Accept a handshake only for the current outstanding dial before its deadline.
     pub fn on_connected(
         &mut self,
         attempt_id: u64,
@@ -426,7 +426,7 @@ impl FallbackConnector {
         let FallbackPhase::Connecting {
             candidate_index,
             attempt_id: current,
-            ..
+            deadline,
         } = self.phase
         else {
             return false;
@@ -434,7 +434,7 @@ impl FallbackConnector {
         let Some(spec) = self.candidates.get(candidate_index) else {
             return false;
         };
-        if attempt_id != current {
+        if attempt_id != current || now >= deadline {
             return false;
         }
         self.phase = FallbackPhase::Connected {
@@ -497,15 +497,19 @@ impl FallbackConnector {
                 } else {
                     let next_cycle = self.cycle.saturating_add(1);
                     let resume_at = now.saturating_add_micros(self.delay());
-                    self.phase = FallbackPhase::WaitingBackoff {
-                        next_cycle,
-                        resume_at,
-                    };
-                    out_events.push(FallbackEvent::ReconnectScheduled {
-                        cycle: next_cycle,
-                        resume_at,
-                        last_reason: reason,
-                    });
+                    if resume_at <= now {
+                        self.stop(FallbackStopReason::Exhausted, out_events);
+                    } else {
+                        self.phase = FallbackPhase::WaitingBackoff {
+                            next_cycle,
+                            resume_at,
+                        };
+                        out_events.push(FallbackEvent::ReconnectScheduled {
+                            cycle: next_cycle,
+                            resume_at,
+                            last_reason: reason,
+                        });
+                    }
                 }
             }
         }
@@ -556,7 +560,7 @@ pub struct FallbackTransportDriver<F> {
     observations: Vec<FallbackEvent>,
     history: VecDeque<FallbackEvent>,
     scratch: Vec<TransportEvent>,
-    pending_disconnect: Option<TransportEvent>,
+    pending_outbound: VecDeque<TransportEvent>,
 }
 
 impl<F: FnMut(usize) -> Result<Box<dyn TransportDriver>, DisconnectReason>>
@@ -577,7 +581,7 @@ impl<F: FnMut(usize) -> Result<Box<dyn TransportDriver>, DisconnectReason>>
             observations: Vec::new(),
             history: VecDeque::new(),
             scratch: Vec::new(),
-            pending_disconnect: None,
+            pending_outbound: VecDeque::new(),
         })
     }
 
@@ -643,7 +647,102 @@ impl<F: FnMut(usize) -> Result<Box<dyn TransportDriver>, DisconnectReason>>
             }
             None => return,
         };
-        self.pending_disconnect = Some(TransportEvent::Disconnected { session, reason });
+        if self.pending_outbound.len() < 4 {
+            self.pending_outbound
+                .push_back(TransportEvent::Disconnected { session, reason });
+        }
+    }
+
+    fn drain_pending_outbound(
+        &mut self,
+        events: &mut Vec<TransportEvent>,
+        remaining: &mut PollBudget,
+    ) {
+        while remaining.max_events > 0 {
+            let Some(event) = self.pending_outbound.pop_front() else {
+                break;
+            };
+            events.push(event);
+            remaining.max_events -= 1;
+        }
+    }
+
+    /// Probes only zero-byte handshake control events (`Connecting`/`Connected`/`Disconnected`)
+    /// from an in-flight connecting driver BEFORE deadline expiration or when `max_events == 0`
+    /// so an already-queued `AuthRejected` always takes precedence over a connect timeout.
+    fn probe_connecting_control(&mut self, now: Timestamp) -> PollOutcome {
+        let mut combined = PollOutcome::default();
+        for _ in 0..4 {
+            if !matches!(self.phase(), FallbackPhase::Connecting { .. }) {
+                break;
+            }
+            let Some(active) = self.active.as_mut() else {
+                break;
+            };
+            let id = active.attempt_id;
+            let mut failure = None;
+            let mut saw_connecting_only = false;
+            self.scratch.clear();
+            let outcome = active.driver.poll(
+                now,
+                &mut self.scratch,
+                PollBudget {
+                    max_events: 1,
+                    max_bytes: 0,
+                },
+            );
+            combined.merge(outcome);
+            if self.scratch.is_empty() {
+                break;
+            }
+            for event in self.scratch.drain(..) {
+                match event {
+                    TransportEvent::Connected {
+                        session,
+                        peer_id,
+                        capabilities,
+                        limits,
+                    } => {
+                        if self.connector.on_connected(id, now, &mut self.observations) {
+                            let external = self.session_ids.alloc();
+                            active.sessions = Some((session, external));
+                            if self.pending_outbound.len() < 4 {
+                                self.pending_outbound.push_back(TransportEvent::Connected {
+                                    session: external,
+                                    peer_id,
+                                    capabilities,
+                                    limits,
+                                });
+                            }
+                        }
+                    }
+                    TransportEvent::Disconnected { session, reason } => {
+                        if active.sessions.is_some_and(|(inner, _)| inner != session) {
+                            continue;
+                        }
+                        failure = Some(reason);
+                        break;
+                    }
+                    TransportEvent::Connecting { .. } => {
+                        saw_connecting_only = true;
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(reason) = failure {
+                let external = active.sessions.map(|(_, sid)| sid);
+                self.active = None;
+                self.disconnected(id, external, reason, now);
+                self.execute(now, DisconnectReason::TimedOut);
+                combined.has_pending_work |= self.active.is_some();
+                break;
+            }
+            self.record();
+            if !saw_connecting_only {
+                break;
+            }
+        }
+        combined
     }
 
     fn execute(&mut self, now: Timestamp, abort_reason: DisconnectReason) {
@@ -777,7 +876,26 @@ impl<F: FnMut(usize) -> Result<Box<dyn TransportDriver>, DisconnectReason>> Tran
         events: &mut Vec<TransportEvent>,
         budget: PollBudget,
     ) -> PollOutcome {
-        let before = events.len();
+        let mut remaining = budget;
+        // 1. Drain any previously staged control events first so `Disconnected(old)` ALWAYS
+        //    precedes `Connected(new)` regardless of tight `PollBudget::max_events`.
+        self.drain_pending_outbound(events, &mut remaining);
+
+        let mut outcome = PollOutcome::default();
+        // 2. If a connecting driver is at/past deadline or caller passed zero event budget,
+        //    probe its queued control result BEFORE letting `connector.poll` time it out so
+        //    an already-arrived `AuthRejected` always terminates fail-closed (`P1 #1`).
+        let probed_connecting = matches!(
+            self.phase(),
+            FallbackPhase::Connecting { deadline, .. }
+                if now >= deadline || remaining.max_events == 0
+        ) && self.active.is_some();
+        if probed_connecting {
+            outcome.merge(self.probe_connecting_control(now));
+            self.drain_pending_outbound(events, &mut remaining);
+        }
+
+        // 3. Advance the Sans-IO fallback/reconnect state machine and execute dial/abort cmds.
         if self.phase() == FallbackPhase::Idle {
             self.connector
                 .start(now, &mut self.commands, &mut self.observations);
@@ -786,15 +904,35 @@ impl<F: FnMut(usize) -> Result<Box<dyn TransportDriver>, DisconnectReason>> Tran
                 .poll(now, &mut self.commands, &mut self.observations);
         }
         self.execute(now, DisconnectReason::TimedOut);
-        let mut outcome = self.poll_active(now, events, budget);
-        if events.len().saturating_sub(before) < budget.max_events
-            && let Some(event) = self.pending_disconnect.take()
-        {
-            events.push(event);
+        self.drain_pending_outbound(events, &mut remaining);
+
+        // 4. Poll the active child driver:
+        //    - When `pending_outbound` still holds an undelivered event (e.g. `max_events == 0`),
+        //      still pass a zero-event budget to the child so its socket/timers advance (`P2 #1`)
+        //      without emitting events out of order!
+        //    - Skip re-polling the exact same connecting driver that was just probed with 0 budget.
+        let child_budget = if self.pending_outbound.is_empty() {
+            remaining
+        } else {
+            PollBudget {
+                max_events: 0,
+                max_bytes: 0,
+            }
+        };
+        let skip_reprobe = probed_connecting
+            && matches!(self.phase(), FallbackPhase::Connecting { .. })
+            && child_budget.max_events == 0;
+        if !skip_reprobe {
+            let emitted_before = events.len();
+            outcome.merge(self.poll_active(now, events, child_budget));
+            let emitted = events.len().saturating_sub(emitted_before);
+            remaining.max_events = remaining.max_events.saturating_sub(emitted);
         }
+
+        self.drain_pending_outbound(events, &mut remaining);
         outcome.merge(PollOutcome {
             next_wakeup: self.connector.wakeup(),
-            has_pending_work: self.pending_disconnect.is_some(),
+            has_pending_work: !self.pending_outbound.is_empty(),
             blocked_event_min_bytes: None,
         });
         outcome
@@ -834,10 +972,10 @@ impl<F: FnMut(usize) -> Result<Box<dyn TransportDriver>, DisconnectReason>> Tran
         }
     }
     fn disconnect(&mut self, session: SessionId, reason: DisconnectReason) {
-        if self.route(session).is_some()
-            || (self.active.as_ref().is_none_or(|a| a.sessions.is_none())
-                && matches!(reason, DisconnectReason::LocalClose(_)))
-        {
+        // Strictly scope `disconnect` to the currently live external `SessionId` so a stale
+        // session handle can never cancel an unrelated `Idle`/`WaitingBackoff`/`Connecting` run.
+        // Use `cancel()` for session-less global termination.
+        if self.route(session).is_some() {
             self.close(reason);
         }
     }
@@ -1407,6 +1545,232 @@ mod tests {
             }
         }
         assert_eq!(count.get(), 3);
+        Ok(())
+    }
+
+    #[test]
+    fn deferred_disconnect_always_precedes_next_connected_under_tight_budget()
+    -> Result<(), FallbackConfigError> {
+        let a = InMemoryServerDriver::new(InMemoryConfig::default(), SequentialAuthHook::default());
+        let b = InMemoryServerDriver::new(InMemoryConfig::default(), SequentialAuthHook::default());
+        let mut server = ServerRoom::new(SchemaTable::new(), ServerRoomConfig::default());
+        let (a_conn, b_conn) = (a.connector(), b.connector());
+        server.add_driver(Box::new(a));
+        server.add_driver(Box::new(b));
+        let count = Cell::new(0);
+        let policy = ReconnectPolicy {
+            initial_backoff_us: 50,
+            max_backoff_us: 50,
+            jitter_permille: 0,
+            ..ReconnectPolicy::default()
+        };
+        let mut drv =
+            FallbackTransportDriver::new(vec![CandidateSpec::new("mem", 1000)], policy, |_| {
+                let n = count.get() + 1;
+                count.set(n);
+                Ok(Box::new(if n == 1 {
+                    a_conn.connect_local_client(vec![])
+                } else {
+                    b_conn.connect_local_client(vec![])
+                }))
+            })?;
+        let mut evs = Vec::new();
+        let _ = drv.poll(Timestamp(0), &mut evs, PollBudget::default());
+        let first_sid = match evs.as_slice() {
+            [TransportEvent::Connected { session, .. }] => *session,
+            other => panic!("expected initial Connected, got {other:?}"),
+        };
+        let _ = server.poll(Timestamp(0), PollBudget::default(), &mut Vec::new());
+
+        // Queue one message + disconnect on server, then poll with `max_events = 1` AFTER backoff
+        // so `pending_disconnect` is staged before the replacement driver connects.
+        let (srv_sid, _) = server
+            .mux()
+            .telemetry(SessionId::new(1, 1))
+            .map(|_| (SessionId::new(1, 1), ()))
+            .unwrap_or((SessionId::new(1, 1), ()));
+        server.disconnect_peer(srv_sid, FAULT);
+        evs.clear();
+        // Queue a deferred disconnect as if tight budget prevented emission in the prior poll.
+        drv.pending_outbound
+            .push_back(TransportEvent::Disconnected {
+                session: first_sid,
+                reason: FAULT,
+            });
+        let _ = drv.connector.on_disconnected(
+            1,
+            FAULT,
+            Timestamp(10),
+            &mut drv.commands,
+            &mut drv.observations,
+        );
+        drv.active = None;
+        drv.record();
+
+        // Advance past backoff (`10 + 50 = 60`): replacement dials & connects immediately,
+        // yet `Disconnected(first_sid)` MUST appear strictly before `Connected(second_sid)`!
+        evs.clear();
+        let _ = drv.poll(Timestamp(60), &mut evs, PollBudget::default());
+        assert!(
+            matches!(
+                evs.as_slice(),
+                [
+                    TransportEvent::Disconnected { session: s1, reason: FAULT },
+                    TransportEvent::Connected { session: s2, .. }
+                ] if *s1 == first_sid && *s2 != first_sid
+            ),
+            "unexpected ordering: {evs:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn queued_auth_rejection_beats_handshake_timeout_and_zero_budget()
+    -> Result<(), FallbackConfigError> {
+        struct RejectAuth;
+        impl crate::AuthHook for RejectAuth {
+            fn authenticate(&mut self, _: &[u8]) -> Result<crate::PeerId, u16> {
+                Err(401)
+            }
+        }
+        let srv = InMemoryServerDriver::new(InMemoryConfig::default(), RejectAuth);
+        let conn = srv.connector();
+        let dials = Cell::new(0);
+        let mut drv = FallbackTransportDriver::new(
+            vec![CandidateSpec::new("auth-fail", 100), WS],
+            ReconnectPolicy::default(),
+            |_| {
+                dials.set(dials.get() + 1);
+                Ok(Box::new(conn.connect_local_client(vec![])))
+            },
+        )?;
+        let mut evs = Vec::new();
+        // First poll starts dial at t=0 with zero event budget (`AuthRejected` queued inside child).
+        let out0 = drv.poll(
+            Timestamp(0),
+            &mut evs,
+            PollBudget {
+                max_events: 0,
+                max_bytes: 0,
+            },
+        );
+        assert!(evs.is_empty());
+        assert!(out0.has_pending_work || out0.next_wakeup.is_some());
+        // Server processes handshake and queues `AuthRejected(401)` to client.
+        let mut srv_owned = srv;
+        let _ = srv_owned.poll(Timestamp(0), &mut Vec::new(), PollBudget::default());
+
+        // Next poll occurs AT/PAST the 100ms connect deadline: `AuthRejected(401)` MUST win over
+        // timeout failover and candidate 1 MUST NEVER be dialed (`P1 #1`).
+        let _ = drv.poll(Timestamp::from_millis(200), &mut evs, PollBudget::default());
+        assert_eq!(dials.get(), 1);
+        assert_eq!(
+            drv.phase(),
+            FallbackPhase::Stopped {
+                reason: FallbackStopReason::AuthRejected(401)
+            }
+        );
+        assert!(matches!(
+            evs.as_slice(),
+            [TransportEvent::Disconnected {
+                reason: DisconnectReason::AuthRejected(401),
+                ..
+            }]
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn stale_session_disconnect_never_cancels_idle_backoff_or_connecting()
+    -> Result<(), FallbackConfigError> {
+        let a = InMemoryServerDriver::new(InMemoryConfig::default(), SequentialAuthHook::default());
+        let b = InMemoryServerDriver::new(InMemoryConfig::default(), SequentialAuthHook::default());
+        let (a_conn, b_conn) = (a.connector(), b.connector());
+        let mut server = ServerRoom::new(SchemaTable::new(), ServerRoomConfig::default());
+        server.add_driver(Box::new(a));
+        server.add_driver(Box::new(b));
+        let dials = Cell::new(0);
+        let policy = ReconnectPolicy {
+            initial_backoff_us: 100,
+            max_backoff_us: 100,
+            jitter_permille: 0,
+            ..ReconnectPolicy::default()
+        };
+        let mut drv = FallbackTransportDriver::new(vec![UDP], policy, |_| {
+            let n = dials.get() + 1;
+            dials.set(n);
+            Ok(Box::new(if n == 1 {
+                a_conn.connect_local_client(vec![])
+            } else {
+                b_conn.connect_local_client(vec![])
+            }))
+        })?;
+        let stale = SessionId::new(99, 1);
+        // Idle phase ignores stale disconnect.
+        drv.disconnect(stale, DisconnectReason::LocalClose(0));
+        assert_eq!(drv.phase(), FallbackPhase::Idle);
+
+        let mut evs = Vec::new();
+        let _ = drv.poll(Timestamp(0), &mut evs, PollBudget::default());
+        let first_sid = match evs.as_slice() {
+            [TransportEvent::Connected { session, .. }] => *session,
+            other => panic!("expected Connected, got {other:?}"),
+        };
+        let _ = server.poll(Timestamp(0), PollBudget::default(), &mut Vec::new());
+        server.disconnect_peer(SessionId::new(1, 1), FAULT);
+        evs.clear();
+        let _ = drv.poll(Timestamp(10), &mut evs, PollBudget::default());
+        assert!(matches!(drv.phase(), FallbackPhase::WaitingBackoff { .. }));
+
+        // WaitingBackoff ignores stale `first_sid` disconnect (`P1 #3`)!
+        drv.disconnect(first_sid, DisconnectReason::LocalClose(0));
+        assert!(matches!(drv.phase(), FallbackPhase::WaitingBackoff { .. }));
+
+        // Backoff elapses -> dials replacement and connects cleanly!
+        evs.clear();
+        let _ = drv.poll(Timestamp(110), &mut evs, PollBudget::default());
+        assert!(matches!(
+            evs.as_slice(),
+            [TransportEvent::Connected { session, .. }] if *session != first_sid
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn late_on_connected_and_timestamp_max_backoff_terminate_cleanly()
+    -> Result<(), FallbackConfigError> {
+        let mut c = FallbackConnector::new(vec![UDP], ReconnectPolicy::no_reconnect())?;
+        let (mut cmds, mut evs) = (Vec::new(), Vec::new());
+        assert!(c.start(Timestamp(100), &mut cmds, &mut evs));
+        // P2 #2: `on_connected` at/past deadline MUST be rejected so `poll` expires uniformly.
+        let deadline = Timestamp(100).saturating_add_micros(UDP.connect_timeout_us);
+        assert!(!c.on_connected(1, deadline, &mut evs));
+        assert!(matches!(c.phase(), FallbackPhase::Connecting { .. }));
+        assert_eq!(c.poll(deadline, &mut cmds, &mut evs), None);
+        assert_eq!(
+            c.phase(),
+            FallbackPhase::Stopped {
+                reason: FallbackStopReason::Exhausted
+            }
+        );
+
+        // P2 #3: Infinite cycles at `Timestamp(u64::MAX)` MUST NOT hot-spin on saturated `resume_at`.
+        let inf = ReconnectPolicy {
+            max_cycles: None,
+            ..ReconnectPolicy::default()
+        };
+        let mut c2 = FallbackConnector::new(vec![UDP], inf)?;
+        cmds.clear();
+        evs.clear();
+        assert!(c2.start(Timestamp(u64::MAX), &mut cmds, &mut evs));
+        assert!(c2.on_disconnected(1, FAULT, Timestamp(u64::MAX), &mut cmds, &mut evs));
+        assert_eq!(
+            c2.phase(),
+            FallbackPhase::Stopped {
+                reason: FallbackStopReason::Exhausted
+            }
+        );
+        assert_eq!(c2.poll(Timestamp(u64::MAX), &mut cmds, &mut evs), None);
         Ok(())
     }
 }

@@ -973,4 +973,99 @@ mod rfc6455 {
         ws.send(Message::Binary(data.into())).await.unwrap();
         assert_data(&mut server, id, b"ok").await;
     }
+
+    #[tokio::test]
+    async fn peer_initiated_close_receives_server_rfc6455_close_echo() {
+        let mut server = server();
+        let (mut ws, id) = open(&mut server).await;
+        ws.send(Message::Close(Some(
+            tokio_tungstenite::tungstenite::protocol::CloseFrame {
+                code: tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode::Normal,
+                reason: "bye".into(),
+            },
+        )))
+        .await
+        .unwrap();
+        disconnected(&mut server, id, DisconnectReason::RemoteClose(0)).await;
+        // Peer MUST receive the server's flushed RFC 6455 Close echo before TCP EOF (P2 #7).
+        let mut saw_close_echo = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while tokio::time::Instant::now() < deadline {
+            match tokio::time::timeout(Duration::from_millis(500), ws.next()).await {
+                Ok(Some(Ok(Message::Close(_)))) => {
+                    saw_close_echo = true;
+                    break;
+                }
+                Ok(Some(Ok(Message::Ping(_) | Message::Pong(_)))) => continue,
+                _ => break,
+            }
+        }
+        assert!(
+            saw_close_echo,
+            "expected RFC 6455 Close echo frame from server"
+        );
+    }
+
+    #[tokio::test]
+    async fn post_connect_auth_rejected_preserves_full_u16_code() {
+        let rt = tokio::runtime::Handle::current();
+        let mut server = server();
+        let url = format!("ws://{}", server.local_addr());
+        for auth_code in [409u16, 0x5343u16] {
+            let mut client = WebSocketClientDriver::connect(
+                url.clone(),
+                b"oracle".to_vec(),
+                WebSocketConfig::default(),
+                &rt,
+            )
+            .unwrap();
+            let mut srv_sid = None;
+            let mut cli_connected = false;
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+            let mut evs = Vec::new();
+            while (srv_sid.is_none() || !cli_connected) && tokio::time::Instant::now() < deadline {
+                evs.clear();
+                let _ = server.poll(Timestamp::ZERO, &mut evs, PollBudget::default());
+                for ev in evs.drain(..) {
+                    if let TransportEvent::Connected { session, .. } = ev {
+                        srv_sid = Some(session);
+                    }
+                }
+                evs.clear();
+                let _ = client.poll(Timestamp::ZERO, &mut evs, PollBudget::default());
+                if evs
+                    .iter()
+                    .any(|e| matches!(e, TransportEvent::Connected { .. }))
+                {
+                    cli_connected = true;
+                }
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+            let sid = srv_sid.unwrap();
+            server.disconnect(sid, DisconnectReason::AuthRejected(auth_code));
+            let mut observed = None;
+            let mut srv_closed = false;
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+            while (observed.is_none() || !srv_closed) && tokio::time::Instant::now() < deadline {
+                evs.clear();
+                let _ = server.poll(Timestamp::ZERO, &mut evs, PollBudget::default());
+                if evs
+                    .iter()
+                    .any(|e| matches!(e, TransportEvent::Disconnected { session, .. } if *session == sid))
+                {
+                    srv_closed = true;
+                }
+                evs.clear();
+                let _ = client.poll(Timestamp::ZERO, &mut evs, PollBudget::default());
+                for ev in evs.drain(..) {
+                    if let TransportEvent::Disconnected { reason, .. } = ev {
+                        observed = Some(reason);
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+            assert_eq!(observed, Some(DisconnectReason::AuthRejected(auth_code)));
+            assert!(srv_closed);
+        }
+    }
 }
