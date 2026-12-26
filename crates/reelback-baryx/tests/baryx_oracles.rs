@@ -12,7 +12,8 @@ mod tests_3d {
         ReconcilePolicy, Shape3d, ShapeDesc3d, Sphere3d, Vec3, World3d,
     };
     use reelback_baryx::{
-        BaryxError, BaryxHost3d, BaryxSimDriver3d, LagCompRing3d, LagCompVolume3d,
+        BaryxCapacityParity, BaryxError, BaryxHost3d, BaryxSimDriver3d, LagCompRing3d,
+        LagCompVolume3d,
     };
     use reelback_core::{
         BeforeFrame, CompletedTick, DesyncPolicy, EntityKey, LagCompBackend, LagCompQuery,
@@ -713,6 +714,73 @@ mod tests_3d {
             std::marker::PhantomData::<RollbackSession<(), u8>>,
         );
     }
+
+    #[test]
+    fn deep_cow_rollback_32_live_snapshots_with_capacity_parity() {
+        // Exercises `baryx 0.4.0` dynamic CoW directory scaling (> old 0.3.0 17-directory cap)
+        // while keeping all 32 snapshots simultaneously alive across sleeping/waking writes.
+        let mut world = World3d::new();
+        let floor = world
+            .create_body(BodyDesc3d::static_at(Vec3::ZERO))
+            .unwrap();
+        world
+            .attach_shape(
+                floor,
+                ShapeDesc3d::new(Shape3d::HalfSpace(
+                    HalfSpace3d::try_new(Vec3::Y, 0.0).unwrap(),
+                )),
+            )
+            .unwrap();
+
+        let mut host = BaryxHost3d::new(world, NoopDriver3d, 1.0 / 60.0);
+        host.reserve_capacity_parity(BaryxCapacityParity {
+            bodies: 256,
+            shapes: 512,
+            pairs: 1024,
+            pages: 64,
+        })
+        .unwrap();
+
+        for i in 1..=16u64 {
+            let key = EntityKey::new(NetworkEntityId::new(i).unwrap(), 0);
+            let id = host
+                .create_replicated_body(
+                    key,
+                    BodyDesc3d::dynamic_at(Vec3::new((i as f32) * 1.5, 2.0, 0.0)),
+                )
+                .unwrap();
+            host.world_mut()
+                .attach_shape(
+                    id,
+                    ShapeDesc3d::new(Shape3d::Sphere(Sphere3d::try_new(0.4).unwrap())),
+                )
+                .unwrap();
+        }
+        host.world_mut().sync_queries().unwrap();
+
+        let mut snapshots = Vec::with_capacity(32);
+        let mut digests = Vec::with_capacity(32);
+        for frame in 0..32u64 {
+            let mut slot = None;
+            host.capture(&mut slot).unwrap();
+            digests.push(host.state_digest().unwrap());
+            snapshots.push(slot);
+            host.step(BeforeFrame(frame), &[if frame % 2 == 0 { 4 } else { 3 }])
+                .unwrap();
+        }
+
+        // Restore deeply into the past (frame 0 & frame 16) and verify bit-exact parity.
+        host.restore(snapshots[0].as_ref().unwrap()).unwrap();
+        assert_eq!(host.state_digest().unwrap(), digests[0]);
+
+        host.restore(snapshots[16].as_ref().unwrap()).unwrap();
+        assert_eq!(host.state_digest().unwrap(), digests[16]);
+
+        for mut slot in snapshots {
+            host.recycle_slot(&mut slot);
+        }
+        assert!(host.recycled_pool_len() > 0);
+    }
 }
 
 #[cfg(all(feature = "3d", feature = "character", feature = "vehicle"))]
@@ -1175,5 +1243,89 @@ mod tests_2d {
         assert!(!host.quarantine().is_quarantined(k1));
         assert_eq!(host.state_digest().unwrap(), d0);
         host.recycle_slot(&mut snap);
+        assert_eq!(host.recycled_pool_len(), 1);
+    }
+
+    #[test]
+    fn baryx_2d_tier3_parity_shift_origin_and_determinism_diagnostics() {
+        use reelback_core::DeterminismDiagnostics;
+
+        let mut host = BaryxHost2d::new(World2d::new(), SimpleDriver2d, 1.0 / 60.0);
+        host.set_determinism_log_enabled(true).unwrap();
+
+        let k1 = EntityKey::new(NetworkEntityId::new(7).unwrap(), 0);
+        let id1 = host
+            .create_replicated_body(k1, BodyDesc2d::dynamic_at(Vec2::new(10.0, 4.0)))
+            .unwrap();
+        host.world_mut()
+            .attach_shape(
+                id1,
+                ShapeDesc2d::new(Shape2d::Box(Box2d::try_new(Vec2::splat(0.5)).unwrap())),
+            )
+            .unwrap();
+        host.world_mut().sync_queries();
+
+        host.step(BeforeFrame(0), &[3]).unwrap();
+        assert!(
+            !host.stage_digests().is_empty(),
+            "2D determinism log should capture stage digests when enabled"
+        );
+        let parity_2d = host.parity_digest();
+        assert_ne!(parity_2d, [0u8; 32]);
+
+        let pre_local = host.world().body_transform(id1).unwrap().p;
+        let epoch = host.shift_origin(Vec2::new(64.0, -32.0)).unwrap();
+        assert_eq!(epoch, 1);
+        assert_eq!(host.origin().origin_f64(), [64.0, -32.0, 0.0]);
+        let post_local = host.world().body_transform(id1).unwrap().p;
+        assert!((post_local.x - (pre_local.x - 64.0)).abs() < 1e-4);
+        assert!((post_local.y - (pre_local.y + 32.0)).abs() < 1e-4);
+
+        let mut ckpt = Vec::new();
+        host.encode_checkpoint(&mut ckpt).unwrap();
+        let mut restored = BaryxHost2d::new(World2d::new(), SimpleDriver2d, 1.0 / 60.0);
+        restored.decode_checkpoint(&ckpt).unwrap();
+        assert_eq!(restored.origin().epoch(), 1);
+        assert_eq!(restored.origin().origin_f64(), [64.0, -32.0, 0.0]);
+        assert_eq!(
+            restored.state_digest().unwrap(),
+            host.state_digest().unwrap()
+        );
+    }
+}
+
+#[cfg(all(feature = "2d", feature = "character"))]
+mod tests_2d_character {
+    use baryx_2d::{ReconcilePolicy, Rot2, Vec2};
+    use baryx_character::{CharacterSettings2d, CharacterVirtual2d};
+    use reelback_baryx::{reconcile_character_2d, reconcile_character_2d_with_rotation};
+    use reelback_core::NonDestructiveOutcome;
+
+    #[test]
+    fn reconcile_character_2d_soft_noop_and_rotation_teleport() {
+        let mut ch =
+            CharacterVirtual2d::new(CharacterSettings2d::default(), Vec2::new(1.0, 2.0)).unwrap();
+        let policy = ReconcilePolicy::default();
+
+        assert_eq!(
+            reconcile_character_2d(&mut ch, Vec2::new(1.0, 2.0), Vec2::ZERO, policy).unwrap(),
+            NonDestructiveOutcome::SkippedNoOp
+        );
+        assert_eq!(
+            reconcile_character_2d(&mut ch, Vec2::new(1.02, 2.0), Vec2::new(0.5, 0.0), policy)
+                .unwrap(),
+            NonDestructiveOutcome::ReconciledPreservingWarmStart { woke_body: false }
+        );
+        assert_eq!(
+            reconcile_character_2d_with_rotation(
+                &mut ch,
+                Vec2::new(50.0, 2.0),
+                Rot2::from_radians(0.5),
+                Vec2::ZERO,
+                policy,
+            )
+            .unwrap(),
+            NonDestructiveOutcome::Teleported
+        );
     }
 }

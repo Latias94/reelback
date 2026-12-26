@@ -5,7 +5,8 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-documentation.workspace = true
+homepage.workspace = true
+documentation = "https://docs.rs/reelback-wire"
 readme = "README.md"
 description = "Allocation-free deterministic bit-packing, runtime SchemaTable, and wire validation gates for Reelback."
 

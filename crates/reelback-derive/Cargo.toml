@@ -5,7 +5,8 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-documentation.workspace = true
+homepage.workspace = true
+documentation = "https://docs.rs/reelback-derive"
 readme = "README.md"
 description = "Procedural #[derive(Replicate)] macro generating Reelback ComponentSchema and flat [u32] shadow codecs (ADR-0002)."
 

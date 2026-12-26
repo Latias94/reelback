@@ -5,11 +5,24 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+homepage.workspace = true
 documentation.workspace = true
 readme = "README.md"
 description = "Engine-agnostic, Sans-IO multiplayer synchronization, rollback, and state-replication microkernel."
 keywords = ["networking", "rollback", "gamedev", "deterministic", "wasm"]
 categories = ["game-development", "network-programming", "no-std", "wasm"]
+exclude = [
+    ".config/",
+    ".github/",
+    "AGENTS.md",
+    "benchmarks/",
+    "clippy.toml",
+    "deny.toml",
+    "fuzz/",
+    "rust-toolchain.toml",
+    "tools/",
+    "website/",
+]
 
 [workspace]
 resolver = "3"
@@ -38,6 +51,7 @@ edition = "2024"
 rust-version = "1.95"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/Latias94/reelback"
+homepage = "https://frankorz.com/reelback/"
 documentation = "https://docs.rs/reelback"
 
 [workspace.lints.rust]
@@ -72,12 +86,12 @@ proc-macro2 = "1.0.107"
 quote = "1.0.47"
 syn = { version = "3.0.10", default-features = false }
 str0m = { version = "0.26.0", default-features = false, features = ["rust-crypto"] }
-verim = { version = "0.3.0", default-features = false }
-baryx-foundation = { version = "0.3.0", default-features = false }
-baryx-2d = { version = "0.3.0", default-features = false }
-baryx-3d = { version = "0.3.0", default-features = false }
-baryx-character = { version = "0.3.0", default-features = false }
-baryx-vehicle = { version = "0.3.0", default-features = false }
+verim = { version = "0.4.0", default-features = false }
+baryx-foundation = { version = "0.4.0", default-features = false }
+baryx-2d = { version = "0.4.0", default-features = false }
+baryx-3d = { version = "0.4.0", default-features = false }
+baryx-character = { version = "0.4.0", default-features = false }
+baryx-vehicle = { version = "0.4.0", default-features = false }
 tokio = { version = "1.55", default-features = false }
 wtransport = { version = "0.7.2", default-features = false, features = ["self-signed", "ring"] }
 tokio-tungstenite = { version = "0.30.0", default-features = false }
@@ -106,7 +120,7 @@ simnet = ["dep:reelback-simnet"]
 baryx-2d = ["dep:reelback-baryx", "verim", "reelback-baryx/2d"]
 baryx-3d = ["dep:reelback-baryx", "verim", "reelback-baryx/3d"]
 baryx-f64 = ["reelback-baryx?/f64-world"]
-baryx-character = ["baryx-3d", "reelback-baryx/character"]
+baryx-character = ["reelback-baryx?/character"]
 baryx-vehicle = ["baryx-3d", "reelback-baryx/vehicle"]
 
 [dependencies]

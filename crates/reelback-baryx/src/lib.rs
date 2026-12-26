@@ -24,6 +24,8 @@
 
 #![no_std]
 #![forbid(unsafe_code)]
+#![doc(html_logo_url = "https://frankorz.com/reelback/mark.svg")]
+#![doc(html_favicon_url = "https://frankorz.com/reelback/mark.svg")]
 #![cfg_attr(
     not(test),
     deny(
@@ -56,14 +58,16 @@ pub use origin::{
     BaryxCapacityParity, BaryxError, DEFAULT_MAX_CHECKPOINT_ENVELOPE_BYTES, OriginRegistry,
 };
 
-#[cfg(all(feature = "3d", feature = "character"))]
-pub use host3d::reconcile_character_3d;
 #[cfg(all(feature = "3d", feature = "vehicle"))]
 pub use host3d::reconcile_vehicle_3d;
 #[cfg(feature = "3d")]
 pub use host3d::{BaryxHost3d, BaryxSimDriver3d, BaryxSnapshot3d};
+#[cfg(all(feature = "3d", feature = "character"))]
+pub use host3d::{reconcile_character_3d, reconcile_character_3d_with_rotation};
 #[cfg(feature = "3d")]
 pub use lag_comp::{LagCompRing3d, LagCompVolume3d};
 
 #[cfg(feature = "2d")]
 pub use host2d::{BaryxHost2d, BaryxSimDriver2d, BaryxSnapshot2d};
+#[cfg(all(feature = "2d", feature = "character"))]
+pub use host2d::{reconcile_character_2d, reconcile_character_2d_with_rotation};

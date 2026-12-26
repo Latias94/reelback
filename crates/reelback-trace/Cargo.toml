@@ -5,7 +5,9 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-documentation.workspace = true
+homepage.workspace = true
+documentation = "https://docs.rs/reelback-trace"
+readme = "README.md"
 description = "Structured `#![no_std]` NetTrace binary recorder/reader and zero-dependency live SSE bridge for Reelback NetDbg."
 
 [package.metadata.docs.rs]

@@ -18,7 +18,7 @@
 //! - `simnet`: Re-exports deterministic virtual-time [`simnet`] weak-network conditioner (recommended in `[dev-dependencies]`).
 //! - `derive`: Re-exports [`Replicate`] and [`ReplicateEnum`] procedural macros (`#[derive(Replicate)]`, `#[derive(ReplicateEnum)]`).
 //! - `verim`: Enables `verim` fixed-point math quantization helpers in [`wire`].
-//! - `baryx-2d` / `baryx-3d`: Re-exports Tier-3 [`baryx`] deterministic physics adapters (optionally paired with `baryx-f64`, `baryx-character`, `baryx-vehicle`).
+//! - `baryx-2d` / `baryx-3d`: Re-exports Tier-3 [`baryx`] deterministic physics adapters (optionally paired with `baryx-f64`, `baryx-character`, and `baryx-vehicle` for 3D).
 //!
 //! # Quickstart — Typed `#[derive(Replicate)]` Room & Listen-Server Host
 //!
@@ -106,6 +106,8 @@
 #![no_std]
 #![cfg_attr(docsrs, feature(doc_cfg))]
 #![forbid(unsafe_code)]
+#![doc(html_logo_url = "https://frankorz.com/reelback/mark.svg")]
+#![doc(html_favicon_url = "https://frankorz.com/reelback/mark.svg")]
 #![cfg_attr(
     not(test),
     deny(

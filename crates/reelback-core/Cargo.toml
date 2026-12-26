@@ -5,7 +5,8 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-documentation.workspace = true
+homepage.workspace = true
+documentation = "https://docs.rs/reelback-core"
 readme = "README.md"
 description = "Sans-IO multiplayer timeline, semantic three-lane transport, transactional rollback, and Iris-style shadow replication kernel."
 

@@ -5,7 +5,8 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-documentation.workspace = true
+homepage.workspace = true
+documentation = "https://docs.rs/reelback-webtransport-web"
 readme = "README.md"
 description = "Isolated Wasm32 WebTransport TransportDriver with zero-COOP/COEP Dedicated Web Worker (ADR-0003)."
 

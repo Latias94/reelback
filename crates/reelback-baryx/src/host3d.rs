@@ -982,6 +982,7 @@ impl<D: BaryxSimDriver3d> DeterminismDiagnostics for BaryxHost3d<D> {
         let mut h = blake3::Hasher::new();
         h.update(b"reelback.verim.parity.v1");
         h.update(&verim::parity_digest(SimdMode::Auto).to_le_bytes());
+        h.update(&verim::parity_digest_f64(SimdMode::Auto).to_le_bytes());
         *h.finalize().as_bytes()
     }
 }
@@ -996,6 +997,26 @@ pub fn reconcile_character_3d(
 ) -> Result<NonDestructiveOutcome, BaryxError> {
     let _guard = DeterministicFpGuard::enter();
     let outcome = character.reconcile_state(position, velocity, policy)?;
+    Ok(match outcome {
+        BaryxReconcileOutcome::Skipped => NonDestructiveOutcome::SkippedNoOp,
+        BaryxReconcileOutcome::SoftReconciled => {
+            NonDestructiveOutcome::ReconciledPreservingWarmStart { woke_body: false }
+        }
+        BaryxReconcileOutcome::Teleported => NonDestructiveOutcome::Teleported,
+    })
+}
+
+/// Helper wrapping `baryx_character::CharacterVirtual3d::reconcile_state_with_rotation` into `NonDestructiveOutcome`.
+#[cfg(feature = "character")]
+pub fn reconcile_character_3d_with_rotation(
+    character: &mut baryx_character::CharacterVirtual3d,
+    position: Vec3,
+    rotation: Quat,
+    velocity: Vec3,
+    policy: ReconcilePolicy,
+) -> Result<NonDestructiveOutcome, BaryxError> {
+    let _guard = DeterministicFpGuard::enter();
+    let outcome = character.reconcile_state_with_rotation(position, rotation, velocity, policy)?;
     Ok(match outcome {
         BaryxReconcileOutcome::Skipped => NonDestructiveOutcome::SkippedNoOp,
         BaryxReconcileOutcome::SoftReconciled => {

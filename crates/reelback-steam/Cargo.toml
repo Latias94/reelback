@@ -5,7 +5,8 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-documentation.workspace = true
+homepage.workspace = true
+documentation = "https://docs.rs/reelback-steam"
 readme = "README.md"
 description = "Isolated #![no_std] Valve GameNetworkingSockets / Steamworks semantic 3-lane TransportDriver adapter for Reelback (ADR-0003)."
 

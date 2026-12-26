@@ -5,7 +5,8 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-documentation.workspace = true
+homepage.workspace = true
+documentation = "https://docs.rs/reelback-ws"
 readme = "README.md"
 description = "Isolated native ws:// and wss:// ReliableFallback TransportDriver for Reelback (ADR-0003)."
 

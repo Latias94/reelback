@@ -28,6 +28,8 @@
 
 #![no_std]
 #![forbid(unsafe_code)]
+#![doc(html_logo_url = "https://frankorz.com/reelback/mark.svg")]
+#![doc(html_favicon_url = "https://frankorz.com/reelback/mark.svg")]
 #![cfg_attr(
     not(test),
     deny(

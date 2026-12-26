@@ -50,6 +50,8 @@
 #![no_std]
 #![cfg_attr(docsrs, feature(doc_cfg))]
 #![forbid(unsafe_code)]
+#![doc(html_logo_url = "https://frankorz.com/reelback/mark.svg")]
+#![doc(html_favicon_url = "https://frankorz.com/reelback/mark.svg")]
 #![deny(
     clippy::unwrap_used,
     clippy::expect_used,
