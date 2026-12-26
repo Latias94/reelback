@@ -233,6 +233,7 @@ fn main() {
     let psk = UdpPsk::new([0x42; 32]); // Loopback fixture only.
     let udp_cfg = UdpConfig {
         max_sessions: (udp_n + bad_auth_n).max(128),
+        max_pending_per_ip: (udp_n + bad_auth_n).max(16),
         ..UdpConfig::default()
     };
     let udp_srv = UdpServerDriver::bind(

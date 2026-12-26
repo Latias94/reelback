@@ -91,7 +91,10 @@ fuzz_target!(|data: &[u8]| {
         &mut sink,
     );
     if res_compact.is_err() {
-        assert_eq!(sink.invocations, 0, "compact batch decode must be atomic on error");
+        assert_eq!(
+            sink.invocations, 0,
+            "compact batch decode must be atomic on error"
+        );
     }
 
     let mut sink2 = FuzzSink {
@@ -102,6 +105,9 @@ fuzz_target!(|data: &[u8]| {
     let res_full =
         decode_state_batch_datagram(&schemas, data, &mut budget2, &mut scratch, &mut sink2);
     if res_full.is_err() {
-        assert_eq!(sink2.invocations, 0, "full batch decode must be atomic on error");
+        assert_eq!(
+            sink2.invocations, 0,
+            "full batch decode must be atomic on error"
+        );
     }
 });

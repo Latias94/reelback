@@ -1504,6 +1504,7 @@ dependencies = [
  "reelback-core",
  "reelback-simnet",
  "reelback-steam",
+ "reelback-trace",
  "reelback-udp",
  "reelback-webrtc",
  "reelback-webtransport-native",

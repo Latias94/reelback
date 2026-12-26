@@ -11,9 +11,11 @@ description = "Isolated coverage-guided libFuzzer targets for Reelback wire, com
 cargo-fuzz = true
 
 [dependencies]
+blake3 = { version = "1.8", default-features = false, features = ["pure"] }
 libfuzzer-sys = "0.4"
 reelback-wire = { path = "../crates/reelback-wire", features = ["std", "verim"] }
 reelback-core = { path = "../crates/reelback-core", features = ["std", "verim"] }
+reelback-trace = { path = "../crates/reelback-trace", features = ["std"] }
 reelback-udp = { path = "../crates/reelback-udp", features = ["std"] }
 reelback-webtransport-native = { path = "../crates/reelback-webtransport-native" }
 reelback-ws = { path = "../crates/reelback-ws" }
@@ -50,6 +52,13 @@ bench = false
 [[bin]]
 name = "fuzz_transport_handshakes"
 path = "fuzz_targets/fuzz_transport_handshakes.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_trace_decode"
+path = "fuzz_targets/fuzz_trace_decode.rs"
 test = false
 doc = false
 bench = false

@@ -108,8 +108,9 @@ pub fn run_mode_b_seed(seed: u64, ticks: u64, profile: LinkProfile) {
     let mut cli_epochs = ScopeEpochTracker::new();
     cli_epochs.advance_to(scope, 1);
     let mut cli_cuts = ConfirmationCutTracker::new();
-    let mut cli_history: BTreeMap<(EntityKey, u64), [u32; 8]> = BTreeMap::new();
+    let mut cli_history: BTreeMap<(EntityKey, u64), (u32, [u32; 8])> = BTreeMap::new();
     let mut cli_latest: BTreeMap<EntityKey, [u32; 8]> = BTreeMap::new();
+    let mut cli_latest_meta: BTreeMap<EntityKey, (u64, u32)> = BTreeMap::new();
 
     // 16 entities spanning near-origin AND 50 km cell boundaries (±50_000 m).
     let entities: Vec<EntityKey> = (1..=16u64)
@@ -182,6 +183,7 @@ pub fn run_mode_b_seed(seed: u64, ticks: u64, profile: LinkProfile) {
                         quarantine.quarantine_on_exit(entity, tick);
                         peer.clear_entity(entity);
                         cli_latest.remove(&entity);
+                        cli_latest_meta.remove(&entity);
                     }
                 }
             }
@@ -219,10 +221,6 @@ pub fn run_mode_b_seed(seed: u64, ticks: u64, profile: LinkProfile) {
                 pkt.extend_from_slice(&0u32.to_le_bytes()); // batch_id placeholder
 
                 for &(entity, view) in chunk {
-                    let base_rev = peer
-                        .baseline(entity, comp_id)
-                        .and_then(|b| b.acked_history.map(|_| b.acked_rev))
-                        .unwrap_or(0);
                     let mut comp_buf = [0u8; 96];
                     let mut w = BitWriter::new(&mut comp_buf);
                     let (_, meta) = peer
@@ -231,7 +229,7 @@ pub fn run_mode_b_seed(seed: u64, ticks: u64, profile: LinkProfile) {
                     let comp_len = w.finish().unwrap();
                     pkt.extend_from_slice(&entity.network_id.get().to_le_bytes());
                     pkt.push(view.0);
-                    pkt.extend_from_slice(&base_rev.to_le_bytes());
+                    pkt.extend_from_slice(&meta.base_rev.to_le_bytes());
                     pkt.extend_from_slice(&meta.rev.to_le_bytes());
                     pkt.extend_from_slice(&(comp_len as u16).to_le_bytes());
                     pkt.extend_from_slice(&comp_buf[..comp_len]);
@@ -286,7 +284,7 @@ pub fn run_mode_b_seed(seed: u64, ticks: u64, profile: LinkProfile) {
                         None
                     } else {
                         match cli_history.get(&(entity, base_rev)) {
-                            Some(w) => Some(&w[..]),
+                            Some((_, w)) => Some(&w[..]),
                             None => {
                                 let bm = FastAckMessage::BaselineMissing {
                                     entity,
@@ -317,8 +315,28 @@ pub fn run_mode_b_seed(seed: u64, ticks: u64, profile: LinkProfile) {
                         &mut decoded,
                     );
                     if dec_res.is_ok() && r.finish().is_ok() {
-                        cli_history.insert((entity, target_rev), decoded);
-                        cli_latest.insert(entity, decoded);
+                        // Enforce only batch_id monotonicity per `(entity, target_rev)` so older
+                        // reordered datagrams never overwrite newer baselines — while deliberately
+                        // replacing the full slot on NEWER demotions (zeroing hidden OWNER words)
+                        // to prove `PeerReplicationState` itself handles same-rev demotions safely!
+                        let update_hist = cli_history
+                            .get(&(entity, target_rev))
+                            .is_none_or(|&(cur_b, _)| (batch_id.wrapping_sub(cur_b) as i32) >= 0);
+                        if update_hist {
+                            cli_history.insert((entity, target_rev), (batch_id, decoded));
+                        }
+                        let advance_latest = match cli_latest_meta.get(&entity).copied() {
+                            None => true,
+                            Some((cur_rev, cur_batch)) => {
+                                target_rev > cur_rev
+                                    || (target_rev == cur_rev
+                                        && (batch_id.wrapping_sub(cur_batch) as i32) >= 0)
+                            }
+                        };
+                        if advance_latest {
+                            cli_latest_meta.insert(entity, (target_rev, batch_id));
+                            cli_latest.insert(entity, decoded);
+                        }
                         applied_mask |= 1u64 << rec_i;
                     } else {
                         let bm = FastAckMessage::BaselineMissing {

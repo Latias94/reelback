@@ -18,10 +18,12 @@ fuzz_target!(|data: &[u8]| {
     while pos + 14 <= data.len() {
         let op = data[pos] % 4;
         let sess = SessionId::new(u32::from(data[pos + 1] % 4) + 1, 1);
-        let transfer_id = u32::from_le_bytes([data[pos + 2], data[pos + 3], data[pos + 4], data[pos + 5]]);
+        let transfer_id =
+            u32::from_le_bytes([data[pos + 2], data[pos + 3], data[pos + 4], data[pos + 5]]);
         let part_idx = u16::from_le_bytes([data[pos + 6], data[pos + 7]]);
         let part_count = u16::from_le_bytes([data[pos + 8], data[pos + 9]]);
-        let declared_total_bytes = usize::from(u16::from_le_bytes([data[pos + 10], data[pos + 11]]));
+        let declared_total_bytes =
+            usize::from(u16::from_le_bytes([data[pos + 10], data[pos + 11]]));
         let chunk_len = usize::from(data[pos + 12]);
         now_us = now_us.saturating_add(u64::from(data[pos + 13]) * 50_000);
         pos += 14;

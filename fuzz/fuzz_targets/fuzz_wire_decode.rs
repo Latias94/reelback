@@ -36,7 +36,14 @@ fuzz_target!(|data: &[u8]| {
     // 1. Decode component without baseline (Full).
     let mut reader = BitReader::new(data);
     let mut budget = BudgetTracker::new(DecodeBudget::default());
-    let _ = decode_component(&schema, None, ViewMask::ALL, &mut reader, &mut budget, &mut out);
+    let _ = decode_component(
+        &schema,
+        None,
+        ViewMask::ALL,
+        &mut reader,
+        &mut budget,
+        &mut out,
+    );
 
     // 2. Decode component with baseline (Residual / Sparse / Full).
     let mut reader2 = BitReader::new(data);

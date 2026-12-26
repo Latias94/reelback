@@ -1360,13 +1360,24 @@ dependencies = [
 name = "reelback-fuzz"
 version = "0.1.0"
 dependencies = [
+ "blake3",
  "libfuzzer-sys",
  "reelback-core",
+ "reelback-trace",
  "reelback-udp",
  "reelback-webrtc",
  "reelback-webtransport-native",
  "reelback-wire",
  "reelback-ws",
+]
+
+[[package]]
+name = "reelback-trace"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "reelback-core",
+ "reelback-wire",
 ]
 
 [[package]]
