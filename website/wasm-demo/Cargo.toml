@@ -16,7 +16,7 @@ reelback-simnet = { path = "../../crates/reelback-simnet", default-features = fa
 reelback-wire = { path = "../../crates/reelback-wire", default-features = false, features = ["alloc"] }
 
 [profile.release]
-opt-level = "s"
-lto = true
+opt-level = "z"
+lto = "fat"
 strip = true
 panic = "abort"

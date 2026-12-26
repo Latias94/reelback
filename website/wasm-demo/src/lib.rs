@@ -6,11 +6,12 @@ use std::cell::RefCell;
 use reelback_core::{
     BeforeFrame, ClientRoom, ClientRoomConfig, ClientRoomEvent, CompletedTick, DecodedRecordAction,
     DesyncPolicy, EntityKey, FastAckMessage, InputBundleLimits, InterpConfig,
-    InterpTransformSample, MtuStateDatagramPacker, NetDbgBitProfiler, NetworkEntityId,
-    OutboundMessage, PeerId, PeerInputAckState, PeerReplicationState, PollBudget,
-    PriorityAccumulator, PriorityCandidate, RecordApplyOutcome, RepeatLastInputPredictor,
-    RollbackBackend, RollbackConfig, RollbackSession, ServerRoom, ServerRoomConfig, SessionId,
-    SessionMode, ShadowTable, SmoothingAction, StateBatchDecodeScratch, StateBatchSink, Timestamp,
+    InterpTransformSample, MtuStateDatagramPacker, NetDbgComponentStats, NetworkEntityId,
+    NoopTelemetrySink, OutboundMessage, PeerId, PeerInputAckState, PeerReplicationState,
+    PollBudget, PriorityAccumulator, PriorityCandidate, RecordApplyOutcome,
+    RepeatLastInputPredictor, RollbackBackend, RollbackConfig, RollbackSession, ServerRoom,
+    ServerRoomConfig, SessionConfigError, SessionId, SessionMode, ShadowTable, SmoothingAction,
+    StateBatchDecodeScratch, StateBatchSink, TelemetryEvent, TelemetrySink, Timestamp,
     TransportDriver, TransportEvent, compute_base_relevance, decode_state_batch_datagram,
     pack_adaptive_input_bundle,
 };
@@ -50,7 +51,9 @@ fn build_actor_schemas() -> (SchemaTable, ComponentId) {
     (table, id)
 }
 
-fn pack_actor(x: f64, y: f64, tp: u32, flag: u32) -> [u32; 6] {
+type ActorWords = [u32; 6];
+
+fn pack_actor(x: f64, y: f64, tp: u32, flag: u32) -> ActorWords {
     let qx = q_abs_from_f64(x, POS_AXIS.frac_bits).unwrap_or(0) as u64;
     let qy = q_abs_from_f64(y, POS_AXIS.frac_bits).unwrap_or(0) as u64;
     [
@@ -121,14 +124,62 @@ struct ActorSim {
     tp_epoch: u32,
 }
 
+// Both actor scenes assign consecutive IDs starting at one and never respawn actors.
+fn actor_index(entity: EntityKey) -> Option<usize> {
+    if entity.spawn_incarnation != 0 {
+        return None;
+    }
+    usize::try_from(entity.network_id.get() - 1).ok()
+}
+
+const MODE_B_ACTORS: usize = 10;
+
+#[derive(Clone, Copy, Default)]
+struct ClientActor {
+    previous: Option<(u64, f64, f64)>,
+    awaiting_heal: bool,
+}
+
+// The lab displays only LabActor's average wire cost, so no per-component map is needed.
+struct ActorBitMeter {
+    component: ComponentId,
+    stats: NetDbgComponentStats,
+}
+
+impl ActorBitMeter {
+    fn new(component: ComponentId) -> Self {
+        Self {
+            component,
+            stats: NetDbgComponentStats::default(),
+        }
+    }
+
+    fn record(&mut self, component: ComponentId, bits: u32) {
+        if component == self.component {
+            self.stats.record_count = self.stats.record_count.saturating_add(1);
+            self.stats.total_bits = self.stats.total_bits.saturating_add(u64::from(bits));
+        }
+    }
+}
+
+impl TelemetrySink for ActorBitMeter {
+    fn on_event(&mut self, event: TelemetryEvent) {
+        if let TelemetryEvent::ComponentEncoded {
+            component, bits, ..
+        } = event
+        {
+            self.record(component, bits);
+        }
+    }
+}
+
 struct ModeBScene {
     comp_id: ComponentId,
     server: ServerRoom,
     client: ClientRoom<SimDriver>,
     actors: Vec<ActorSim>,
-    client_prev_samples: std::collections::BTreeMap<EntityKey, (u64, f64, f64)>,
-    evicted_awaiting_heal: std::collections::BTreeSet<EntityKey>,
-    profiler: NetDbgBitProfiler,
+    client_actors: [ClientActor; MODE_B_ACTORS],
+    profiler: ActorBitMeter,
     s_evs: Vec<reelback_core::ServerRoomEvent>,
     c_evs: Vec<ClientRoomEvent>,
     tick: u64,
@@ -179,8 +230,8 @@ impl ModeBScene {
             },
         );
 
-        let mut actors = Vec::with_capacity(10);
-        for i in 0..10u64 {
+        let mut actors = Vec::with_capacity(MODE_B_ACTORS);
+        for i in 0..MODE_B_ACTORS as u64 {
             let angle = (i as f32) * 0.628_318_5;
             let r = if i == 0 {
                 0.0
@@ -225,9 +276,8 @@ impl ModeBScene {
             server,
             client,
             actors,
-            client_prev_samples: std::collections::BTreeMap::new(),
-            evicted_awaiting_heal: std::collections::BTreeSet::new(),
-            profiler: NetDbgBitProfiler::new(),
+            client_actors: [ClientActor::default(); MODE_B_ACTORS],
+            profiler: ActorBitMeter::new(comp_id),
             s_evs,
             c_evs,
             tick: 0,
@@ -371,13 +421,18 @@ impl ModeBScene {
                 } => {
                     let (entity, component, rev, tick, encoding) =
                         (*entity, *component, *rev, *tick, *encoding);
+                    let Some(actor) =
+                        actor_index(entity).and_then(|i| self.client_actors.get_mut(i))
+                    else {
+                        continue;
+                    };
                     updated_this_tick += 1;
                     if let Some(words) = self.client.component_words_at_rev(entity, component, rev)
                     {
                         let (px, py, tp) = unpack_actor(words);
                         // Estimate client-side velocity strictly from previously received client
                         // snapshots (never peeking at live authoritative server velocity!).
-                        let (vx, vy) = match self.client_prev_samples.get(&entity).copied() {
+                        let (vx, vy) = match actor.previous {
                             Some((prev_tick, prev_x, prev_y)) if tick.get() > prev_tick => {
                                 let dt_s = (tick.get() - prev_tick) as f64 * f64::from(DT);
                                 if dt_s > 0.0 {
@@ -388,13 +443,11 @@ impl ModeBScene {
                             }
                             _ => (0.0, 0.0),
                         };
-                        if self
-                            .client_prev_samples
-                            .get(&entity)
-                            .is_none_or(|&(prev_t, _, _)| tick.get() >= prev_t)
+                        if actor
+                            .previous
+                            .is_none_or(|(prev_t, _, _)| tick.get() >= prev_t)
                         {
-                            self.client_prev_samples
-                                .insert(entity, (tick.get(), px, py));
+                            actor.previous = Some((tick.get(), px, py));
                         }
                         self.client.interpolation_mut().push_sample(
                             entity,
@@ -408,7 +461,7 @@ impl ModeBScene {
                         );
                     }
                     if encoding == StateEncoding::Full {
-                        if self.evicted_awaiting_heal.remove(&entity) {
+                        if std::mem::take(&mut actor.awaiting_heal) {
                             self.baseline_heals = self.baseline_heals.saturating_add(1);
                             self.last_heal_flash = 35;
                         }
@@ -423,7 +476,11 @@ impl ModeBScene {
                     }
                 }
                 ClientRoomEvent::BaselineMissingSent { entity, .. } => {
-                    self.evicted_awaiting_heal.insert(*entity);
+                    if let Some(actor) =
+                        actor_index(*entity).and_then(|i| self.client_actors.get_mut(i))
+                    {
+                        actor.awaiting_heal = true;
+                    }
                     self.heal_requests = self.heal_requests.saturating_add(1);
                     if self.blips.len() < 48 {
                         self.blips.push(PacketBlip {
@@ -455,9 +512,9 @@ impl ModeBScene {
     }
 
     fn trigger_baseline_evict(&mut self) {
-        for a in &self.actors {
+        for (a, actor) in self.actors.iter().zip(&mut self.client_actors) {
             if self.client.evict_local_baseline(a.entity, self.comp_id) {
-                self.evicted_awaiting_heal.insert(a.entity);
+                actor.awaiting_heal = true;
                 let _ = self.client.request_baseline_resync(a.entity, self.comp_id);
             }
         }
@@ -656,7 +713,7 @@ struct ModeAScene {
 }
 
 impl ModeAScene {
-    fn new(rtt_ms: u32, loss_pct: u32) -> Self {
+    fn new(rtt_ms: u32, loss_pct: u32) -> Result<Self, SessionConfigError> {
         let cfg0 = RollbackConfig {
             mode: SessionMode::DeterministicRollback,
             player_count: 2,
@@ -692,13 +749,13 @@ impl ModeAScene {
         let mut host1 = PuckHost {
             world: PuckWorld::new(),
         };
-        let mut sess0 = RollbackSession::new(cfg0, 0).unwrap();
-        let mut sess1 = RollbackSession::new(cfg1, 0).unwrap();
+        let mut sess0 = RollbackSession::new(cfg0, 0)?;
+        let mut sess1 = RollbackSession::new(cfg1, 0)?;
         let _ = sess0.initialize_from_host(&mut host0);
         let _ = sess1.initialize_from_host(&mut host1);
         let confirmed_digest = host0.world.state_digest();
 
-        Self {
+        Ok(Self {
             host0,
             host1,
             sess0,
@@ -724,7 +781,7 @@ impl ModeAScene {
             digest_match: false,
             confirmed_digest,
             blips: Vec::new(),
-        }
+        })
     }
 
     fn synth_input(player: usize, tick: u64, burst: bool) -> u8 {
@@ -899,15 +956,13 @@ impl ModeAScene {
         Self::ingest_bundles(&self.evs0, 1, &mut self.sess0, &mut self.ack0)?;
         Self::ingest_bundles(&self.evs1, 0, &mut self.sess1, &mut self.ack1)?;
 
-        let mut sink0 = NetDbgBitProfiler::new();
-        let mut sink1 = NetDbgBitProfiler::new();
         let predictor = RepeatLastInputPredictor;
         let adv0 = self
             .sess0
-            .execute_advance(&mut self.host0, &predictor, &mut sink0);
+            .execute_advance(&mut self.host0, &predictor, &mut NoopTelemetrySink);
         let adv1 = self
             .sess1
-            .execute_advance(&mut self.host1, &predictor, &mut sink1);
+            .execute_advance(&mut self.host1, &predictor, &mut NoopTelemetrySink);
         if adv0.is_err() || adv1.is_err() {
             return Err(ResetReason::History);
         }
@@ -962,10 +1017,13 @@ impl ModeAScene {
 // Scene 2: Tight-MTU Priority Anti-Starvation & Residual Bit-Budget Lab
 // ============================================================================
 
+const PRIORITY_ACTORS: usize = 24;
+
 struct PriorityLabSink {
-    /// Bounded O(N_entities) latest-rev baseline table (reuses word buffers; never grows over time!).
-    baselines: std::collections::BTreeMap<(EntityKey, ComponentId), (u64, Vec<u32>)>,
-    sent_this_tick: Vec<EntityKey>,
+    // Only LabActor is replicated. Keep the latest revision inline.
+    comp_id: ComponentId,
+    baselines: [Option<(u64, ActorWords)>; PRIORITY_ACTORS],
+    sent_this_tick: Vec<usize>,
 }
 
 impl StateBatchSink for PriorityLabSink {
@@ -976,7 +1034,9 @@ impl StateBatchSink for PriorityLabSink {
         base_rev: u64,
         out_words: &mut Vec<u32>,
     ) -> bool {
-        if let Some((rev, words)) = self.baselines.get(&(entity, component))
+        if component == self.comp_id
+            && let Some(Some((rev, words))) =
+                actor_index(entity).and_then(|i| self.baselines.get(i))
             && *rev == base_rev
         {
             out_words.clear();
@@ -999,15 +1059,16 @@ impl StateBatchSink for PriorityLabSink {
         action: DecodedRecordAction,
         decoded_words: &[u32],
     ) -> RecordApplyOutcome {
-        if let DecodedRecordAction::Applied(_) = action {
-            let entry = self
-                .baselines
-                .entry((entity, component))
-                .or_insert_with(|| (0, Vec::with_capacity(decoded_words.len())));
-            entry.0 = record_rev;
-            entry.1.clear();
-            entry.1.extend_from_slice(decoded_words);
-            self.sent_this_tick.push(entity);
+        if let DecodedRecordAction::Applied(_) = action
+            && component == self.comp_id
+            && let Some(index) = actor_index(entity)
+            && let Some(slot) = self.baselines.get_mut(index)
+        {
+            let Ok(words) = ActorWords::try_from(decoded_words) else {
+                return RecordApplyOutcome::Rejected;
+            };
+            *slot = Some((record_rev, words));
+            self.sent_this_tick.push(index);
             RecordApplyOutcome::Applied
         } else {
             RecordApplyOutcome::Rejected
@@ -1024,12 +1085,13 @@ struct MtuPriorityScene {
     packer: MtuStateDatagramPacker,
     decode_scratch: StateBatchDecodeScratch,
     sink: PriorityLabSink,
-    profiler: NetDbgBitProfiler,
+    profiler: ActorBitMeter,
     actors: Vec<ActorSim>,
     mtu_bytes: usize,
     tick: u64,
-    sent_flags: [bool; 24],
-    send_counts: [u32; 24],
+    sent_flags: [bool; PRIORITY_ACTORS],
+    send_counts: [u32; PRIORITY_ACTORS],
+    candidates: Vec<PriorityCandidate>,
     datagram_buf: Vec<u8>,
     digest: [u8; 32],
 }
@@ -1039,8 +1101,8 @@ impl MtuPriorityScene {
         let (schemas, comp_id) = build_actor_schemas();
         let mut peer = PeerReplicationState::new(PeerId(1));
         peer.reserve_batch_ring_capacity(64);
-        let mut actors = Vec::with_capacity(24);
-        for i in 0..24u64 {
+        let mut actors = Vec::with_capacity(PRIORITY_ACTORS);
+        for i in 0..PRIORITY_ACTORS as u64 {
             let ring = (i / 8) as f32;
             let angle = ((i % 8) as f32) * 0.785_398_2 + ring * 0.4;
             let radius = 1.8 + ring * 2.1;
@@ -1062,15 +1124,17 @@ impl MtuPriorityScene {
             packer: MtuStateDatagramPacker::new(),
             decode_scratch: StateBatchDecodeScratch::with_capacity(6),
             sink: PriorityLabSink {
-                baselines: std::collections::BTreeMap::new(),
+                comp_id,
+                baselines: [None; PRIORITY_ACTORS],
                 sent_this_tick: Vec::new(),
             },
-            profiler: NetDbgBitProfiler::new(),
+            profiler: ActorBitMeter::new(comp_id),
             actors,
             mtu_bytes: mtu_bytes.clamp(140, 1200),
             tick: 0,
-            sent_flags: [false; 24],
-            send_counts: [0; 24],
+            sent_flags: [false; PRIORITY_ACTORS],
+            send_counts: [0; PRIORITY_ACTORS],
+            candidates: Vec::with_capacity(PRIORITY_ACTORS),
             datagram_buf: vec![0u8; 1400],
             digest: [0u8; 32],
         }
@@ -1078,7 +1142,7 @@ impl MtuPriorityScene {
 
     fn step(&mut self) {
         self.tick += 1;
-        let mut cands = Vec::with_capacity(24);
+        self.candidates.clear();
         for (idx, a) in self.actors.iter_mut().enumerate() {
             let omega = 0.025 + ((idx % 3) as f32) * 0.01;
             a.vx += omega;
@@ -1095,7 +1159,7 @@ impl MtuPriorityScene {
             );
             let dist_sq = ((a.x * 10.0) as i64).unsigned_abs().pow(2)
                 + ((a.y * 10.0) as i64).unsigned_abs().pow(2);
-            cands.push(PriorityCandidate {
+            self.candidates.push(PriorityCandidate {
                 entity: a.entity,
                 component: self.comp_id,
                 view: ViewMask::PUBLIC,
@@ -1104,26 +1168,17 @@ impl MtuPriorityScene {
             });
         }
 
-        self.sent_flags = [false; 24];
+        self.sent_flags = [false; PRIORITY_ACTORS];
         if let Ok(summary) = self.packer.pack_for_peer(
             &self.shadow,
             &self.schemas,
             &mut self.peer,
             &mut self.priority,
-            &cands,
+            &self.candidates,
             CompletedTick(self.tick),
             self.mtu_bytes,
             &mut self.datagram_buf,
-            |comp, enc, bits| {
-                reelback_core::TelemetrySink::on_event(
-                    &mut self.profiler,
-                    reelback_core::TelemetryEvent::ComponentEncoded {
-                        component: comp,
-                        encoding: enc as u8,
-                        bits,
-                    },
-                );
-            },
+            |comp, _, bits| self.profiler.record(comp, bits),
         ) && summary.record_count > 0
         {
             self.sink.sent_this_tick.clear();
@@ -1136,12 +1191,9 @@ impl MtuPriorityScene {
                 &mut self.sink,
             ) {
                 let _ = self.peer.on_state_ack(hdr.batch_id, mask);
-                for &ent in &self.sink.sent_this_tick {
-                    let i = (ent.network_id.get() as usize).saturating_sub(1);
-                    if i < 24 {
-                        self.sent_flags[i] = true;
-                        self.send_counts[i] = self.send_counts[i].saturating_add(1);
-                    }
+                for &i in &self.sink.sent_this_tick {
+                    self.sent_flags[i] = true;
+                    self.send_counts[i] = self.send_counts[i].saturating_add(1);
                 }
             }
         }
@@ -1172,9 +1224,9 @@ struct DemoState {
     mtu_bytes: usize,
     scene: ActiveScene,
     /// Flat line buffer: `[x0, y0, x1, y1, rgba_bits]` (stride 5)
-    lines: Vec<f32>,
+    lines: Vec<[f32; 5]>,
     /// Flat circle buffer: `[x, y, radius, fill_rgba_bits, stroke_rgba_bits, flags]` (stride 6)
-    circles: Vec<f32>,
+    circles: Vec<[f32; 6]>,
 }
 
 impl DemoState {
@@ -1185,8 +1237,8 @@ impl DemoState {
             loss_pct: 5,
             mtu_bytes: 340,
             scene: ActiveScene::ModeB(Box::new(ModeBScene::new(120, 5, 340))),
-            lines: Vec::with_capacity(512),
-            circles: Vec::with_capacity(512),
+            lines: Vec::with_capacity(96),
+            circles: Vec::with_capacity(96),
         }
     }
 
@@ -1194,57 +1246,59 @@ impl DemoState {
         if id > 2 {
             return false;
         }
-        self.scene_id = id;
         self.scene = match id {
             0 => ActiveScene::ModeB(Box::new(ModeBScene::new(
                 self.rtt_ms,
                 self.loss_pct,
                 self.mtu_bytes,
             ))),
-            1 => ActiveScene::ModeA(Box::new(ModeAScene::new(self.rtt_ms, self.loss_pct))),
+            1 => {
+                let Ok(scene) = ModeAScene::new(self.rtt_ms, self.loss_pct) else {
+                    return false;
+                };
+                ActiveScene::ModeA(Box::new(scene))
+            }
             _ => ActiveScene::MtuPriority(Box::new(MtuPriorityScene::new(self.mtu_bytes))),
         };
+        self.scene_id = id;
         true
     }
 
-    fn push_line(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, rgba: u32) {
-        self.lines.push(x0);
-        self.lines.push(y0);
-        self.lines.push(x1);
-        self.lines.push(y1);
-        self.lines.push(f32::from_bits(rgba));
-    }
-
-    fn push_circle(&mut self, x: f32, y: f32, r: f32, fill: u32, stroke: u32, flags: u32) {
-        self.circles.push(x);
-        self.circles.push(y);
-        self.circles.push(r);
-        self.circles.push(f32::from_bits(fill));
-        self.circles.push(f32::from_bits(stroke));
-        self.circles.push(f32::from_bits(flags));
-    }
-
     fn render(&mut self) {
-        self.lines.clear();
-        self.circles.clear();
+        let lines = &mut self.lines;
+        let circles = &mut self.circles;
+        lines.clear();
+        circles.clear();
+        let mut line = |x0, y0, x1, y1, rgba| {
+            lines.push([x0, y0, x1, y1, f32::from_bits(rgba)]);
+        };
+        let mut circle = |x, y, r, fill, stroke, flags| {
+            circles.push([
+                x,
+                y,
+                r,
+                f32::from_bits(fill),
+                f32::from_bits(stroke),
+                f32::from_bits(flags),
+            ]);
+        };
 
         // Subtle arena boundary frame in [-8.2, 8.2] x [-4.8, 4.8].
         let frame_c = 0x243b_4aff;
-        self.push_line(-8.2, -4.8, 8.2, -4.8, frame_c);
-        self.push_line(8.2, -4.8, 8.2, 4.8, frame_c);
-        self.push_line(8.2, 4.8, -8.2, 4.8, frame_c);
-        self.push_line(-8.2, 4.8, -8.2, -4.8, frame_c);
+        line(-8.2, -4.8, 8.2, -4.8, frame_c);
+        line(8.2, -4.8, 8.2, 4.8, frame_c);
+        line(8.2, 4.8, -8.2, 4.8, frame_c);
+        line(-8.2, 4.8, -8.2, -4.8, frame_c);
+
+        if !matches!(self.scene, ActiveScene::MtuPriority(_)) {
+            // Shared network bridge and endpoints.
+            line(-6.5, 5.45, 6.5, 5.45, 0x2a4d_5eff);
+            circle(-6.5, 5.45, 0.24, 0x2dd4_bfff, 0x99f6_e4ff, 2);
+            circle(6.5, 5.45, 0.24, 0xfbbf_24ff, 0xfef0_8aff, 2);
+        }
 
         match &self.scene {
             ActiveScene::ModeB(s) => {
-                // Wire bridge indicator at y = +5.45 from Server (-6.5) to Client (+6.5).
-                let bridge_c = 0x2a4d_5eff;
-                let mut lines_tmp: Vec<(f32, f32, f32, f32, u32)> = Vec::new();
-                let mut circles_tmp: Vec<(f32, f32, f32, u32, u32, u32)> = Vec::new();
-                lines_tmp.push((-6.5, 5.45, 6.5, 5.45, bridge_c));
-                circles_tmp.push((-6.5, 5.45, 0.24, 0x2dd4_bfff, 0x99f6_e4ff, 2));
-                circles_tmp.push((6.5, 5.45, 0.24, 0xfbbf_24ff, 0xfef0_8aff, 2));
-
                 for b in &s.blips {
                     let px = if b.to_client {
                         -6.5 + 13.0 * b.progress
@@ -1257,7 +1311,7 @@ impl DemoState {
                         3 => 0x38bd_f8ff, // ACK
                         _ => 0x34d3_99ff, // Residual delta
                     };
-                    circles_tmp.push((px, 5.45, 0.14, color, color, 2));
+                    circle(px, 5.45, 0.14, color, color, 2);
                 }
 
                 // Render authoritative server ground truth (dashed) + client interpolated orbs!
@@ -1265,7 +1319,7 @@ impl DemoState {
                 for (idx, a) in s.actors.iter().enumerate() {
                     let r = if idx == 0 { 0.44 } else { 0.30 };
                     // Authoritative Server ghost ring (dashed white/cyan).
-                    circles_tmp.push((a.x, a.y, r, 0x0000_0000, 0x94a3_b8aa, 1));
+                    circle(a.x, a.y, r, 0x0000_0000, 0x94a3_b8aa, 1);
 
                     // Client interpolated presentation position!
                     if let Some(out) =
@@ -1282,7 +1336,7 @@ impl DemoState {
                         } else {
                             0xfbbf_2466
                         };
-                        lines_tmp.push((a.x, a.y, cx, cy, err_c));
+                        line(a.x, a.y, cx, cy, err_c);
                         let (fill, stroke) = if idx == 0 {
                             if s.last_teleport_flash > 0 {
                                 (0xf472_b6ff, 0xfdf2_f8ff)
@@ -1294,26 +1348,14 @@ impl DemoState {
                         } else {
                             (0xf59e_0bff, 0xfde6_8aff)
                         };
-                        circles_tmp.push((cx, cy, r * 0.86, fill, stroke, 2));
+                        circle(cx, cy, r * 0.86, fill, stroke, 2);
                     }
-                }
-                for (x0, y0, x1, y1, c) in lines_tmp {
-                    self.push_line(x0, y0, x1, y1, c);
-                }
-                for (x, y, r, f, st, fl) in circles_tmp {
-                    self.push_circle(x, y, r, f, st, fl);
                 }
             }
             ActiveScene::ModeA(s) => {
-                let mut lines_tmp = Vec::new();
-                let mut circles_tmp = Vec::new();
-                // Network bridge
-                lines_tmp.push((-6.5, 5.45, 6.5, 5.45, 0x2a4d_5eff));
-                circles_tmp.push((-6.5, 5.45, 0.24, 0x2dd4_bfff, 0x99f6_e4ff, 2));
-                circles_tmp.push((6.5, 5.45, 0.24, 0xfbbf_24ff, 0xfef0_8aff, 2));
                 for b in &s.blips {
                     let px = -6.5 + 13.0 * b.progress;
-                    circles_tmp.push((px, 5.45, 0.12, 0x38bd_f8ff, 0x38bd_f8ff, 2));
+                    circle(px, 5.45, 0.12, 0x38bd_f8ff, 0x38bd_f8ff, 2);
                 }
                 // Draw Peer 0 world (emerald solid) vs Peer 1 world (amber dashed) + rewind vectors!
                 for i in 0..6 {
@@ -1322,8 +1364,8 @@ impl DemoState {
                     let x1 = (s.host1.world.x[i] as f32) / 1000.0;
                     let y1 = (s.host1.world.y[i] as f32) / 1000.0;
                     let r = 0.62;
-                    lines_tmp.push((x0, y0, x1, y1, 0xf472_b6aa));
-                    circles_tmp.push((x1, y1, r, 0x0000_0000, 0xfbbf_24cc, 1));
+                    line(x0, y0, x1, y1, 0xf472_b6aa);
+                    circle(x1, y1, r, 0x0000_0000, 0xfbbf_24cc, 1);
                     let fill = if s.rewind_flash > 0 && i <= 1 {
                         0xf472_b6ff
                     } else if i == 0 {
@@ -1334,28 +1376,20 @@ impl DemoState {
                         0x4755_69ff
                     };
                     let stroke = if i <= 1 { 0x99f6_e4ff } else { 0x94a3_b8ff };
-                    circles_tmp.push((x0, y0, r * 0.88, fill, stroke, 2));
-                }
-                for (x0, y0, x1, y1, c) in lines_tmp {
-                    self.push_line(x0, y0, x1, y1, c);
-                }
-                for (x, y, r, f, st, fl) in circles_tmp {
-                    self.push_circle(x, y, r, f, st, fl);
+                    circle(x0, y0, r * 0.88, fill, stroke, 2);
                 }
             }
             ActiveScene::MtuPriority(s) => {
-                let mut lines_tmp = Vec::new();
-                let mut circles_tmp = Vec::new();
                 // Observer center beacon at (0, 0)
-                circles_tmp.push((0.0, 0.0, 0.35, 0x14b8_a6ff, 0x99f6_e4ff, 2));
-                circles_tmp.push((0.0, 0.0, 2.8, 0x0000_0000, 0x1e3a_4a99, 1));
-                circles_tmp.push((0.0, 0.0, 5.4, 0x0000_0000, 0x1e3a_4a66, 1));
+                circle(0.0, 0.0, 0.35, 0x14b8_a6ff, 0x99f6_e4ff, 2);
+                circle(0.0, 0.0, 2.8, 0x0000_0000, 0x1e3a_4a99, 1);
+                circle(0.0, 0.0, 5.4, 0x0000_0000, 0x1e3a_4a66, 1);
 
                 for (idx, a) in s.actors.iter().enumerate() {
                     let sent_now = s.sent_flags.get(idx).copied().unwrap_or(false);
                     let (_, waited) = s.priority.inspect(a.entity, s.comp_id).unwrap_or((0, 0));
                     if sent_now {
-                        lines_tmp.push((0.0, 0.0, a.x, a.y, 0x2dd4_bf88));
+                        line(0.0, 0.0, a.x, a.y, 0x2dd4_bf88);
                     }
                     // Priority starvation halo grows smoothly with unsent ticks until transmitted!
                     let halo_r = 0.32 + (waited.min(12) as f32) * 0.05;
@@ -1366,7 +1400,7 @@ impl DemoState {
                     } else {
                         0xfbbf_2499
                     };
-                    circles_tmp.push((a.x, a.y, halo_r, 0x0000_0000, halo_c, 1));
+                    circle(a.x, a.y, halo_r, 0x0000_0000, halo_c, 1);
                     let fill = if sent_now {
                         0x2dd4_bfff
                     } else if waited >= 6 {
@@ -1374,13 +1408,7 @@ impl DemoState {
                     } else {
                         0x3341_55ff
                     };
-                    circles_tmp.push((a.x, a.y, 0.28, fill, 0xcbd5_e1ff, 2));
-                }
-                for (x0, y0, x1, y1, c) in lines_tmp {
-                    self.push_line(x0, y0, x1, y1, c);
-                }
-                for (x, y, r, f, st, fl) in circles_tmp {
-                    self.push_circle(x, y, r, f, st, fl);
+                    circle(a.x, a.y, 0.28, fill, 0xcbd5_e1ff, 2);
                 }
             }
         }
@@ -1542,15 +1570,9 @@ pub extern "C" fn get_rtt_ms() -> u32 {
 #[unsafe(no_mangle)]
 pub extern "C" fn get_bits_per_record_x100() -> u32 {
     DEMO.with(|d| match &d.borrow().scene {
-        ActiveScene::ModeB(s) => s
-            .profiler
-            .component_stats(s.comp_id)
-            .map_or(0, |st| st.avg_bits_x100() as u32),
+        ActiveScene::ModeB(s) => s.profiler.stats.avg_bits_x100() as u32,
         ActiveScene::ModeA(_) => 7200, // 9 bytes per input sample (frame u64 + input u8)
-        ActiveScene::MtuPriority(s) => s
-            .profiler
-            .component_stats(s.comp_id)
-            .map_or(0, |st| st.avg_bits_x100() as u32),
+        ActiveScene::MtuPriority(s) => s.profiler.stats.avg_bits_x100() as u32,
     })
 }
 
@@ -1615,7 +1637,7 @@ pub extern "C" fn get_verified_tick() -> u32 {
 #[unsafe(no_mangle)]
 pub extern "C" fn get_priority_history_len() -> u32 {
     DEMO.with(|d| match &d.borrow().scene {
-        ActiveScene::MtuPriority(s) => s.sink.baselines.len() as u32,
+        ActiveScene::MtuPriority(s) => s.sink.baselines.iter().flatten().count() as u32,
         _ => 0,
     })
 }
@@ -1644,30 +1666,77 @@ pub extern "C" fn get_digest_lo() -> u32 {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn line_buf_ptr() -> *const f32 {
-    DEMO.with(|d| d.borrow().lines.as_ptr())
+    DEMO.with(|d| d.borrow().lines.as_ptr().cast())
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn line_count() -> u32 {
-    DEMO.with(|d| (d.borrow().lines.len() / 5) as u32)
+    DEMO.with(|d| d.borrow().lines.len() as u32)
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn circle_buf_ptr() -> *const f32 {
-    DEMO.with(|d| d.borrow().circles.as_ptr())
+    DEMO.with(|d| d.borrow().circles.as_ptr().cast())
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn circle_count() -> u32 {
-    DEMO.with(|d| (d.borrow().circles.len() / 6) as u32)
+    DEMO.with(|d| d.borrow().circles.len() as u32)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn priority_baselines_match_only_the_current_actor_component_and_revision() {
+        let mut scene = MtuPriorityScene::new(280);
+        for _ in 0..60 {
+            scene.step();
+        }
+        let mut words = Vec::new();
+        let component = scene.comp_id;
+        for (i, actor) in scene.actors.iter().enumerate() {
+            let (rev, expected) = scene.sink.baselines[i].unwrap();
+            let key = actor.entity;
+            assert!(scene.sink.load_baseline(key, component, rev, &mut words));
+            assert_eq!(words, expected);
+            assert!(
+                !scene
+                    .sink
+                    .load_baseline(key, component, rev + 1, &mut words)
+            );
+            let respawn = EntityKey::new(key.network_id, 1);
+            assert!(
+                !scene
+                    .sink
+                    .load_baseline(respawn, component, rev, &mut words)
+            );
+            let other = ComponentId(component.0 ^ 1);
+            assert!(!scene.sink.load_baseline(key, other, rev, &mut words));
+        }
+    }
+
+    #[test]
+    fn actor_bit_meter_matches_the_full_profiler() {
+        let mut meter = ActorBitMeter::new(ComponentId(1));
+        let mut reference = reelback_core::NetDbgBitProfiler::new();
+        for (id, bits) in [(1, 77), (2, 150), (1, 40), (1, 59)] {
+            let event = TelemetryEvent::ComponentEncoded {
+                component: ComponentId(id),
+                encoding: StateEncoding::Full as u8,
+                bits,
+            };
+            meter.on_event(event);
+            reference.on_event(event);
+            let stats = reference.component_stats(meter.component).unwrap();
+            assert_eq!(meter.stats.avg_bits_x100(), stats.avg_bits_x100());
+        }
+    }
+
     #[test]
     fn first_packet_after_twenty_lost_ticks_carries_the_original_gap() {
-        let mut s = ModeAScene::new(2, 0);
+        let mut s = ModeAScene::new(2, 0).unwrap();
         // Drop the first twenty bundles before the network, with no ACKs flowing back.
         for _ in 0..20 {
             s.sess0.submit_local_input(3).unwrap();
@@ -1675,7 +1744,7 @@ mod tests {
                 .execute_advance(
                     &mut s.host0,
                     &RepeatLastInputPredictor,
-                    &mut NetDbgBitProfiler::new(),
+                    &mut NoopTelemetrySink,
                 )
                 .unwrap();
         }
@@ -1700,7 +1769,7 @@ mod tests {
 
     #[test]
     fn loss_preserves_early_input_and_converges() {
-        let mut s = ModeAScene::new(300, 25);
+        let mut s = ModeAScene::new(300, 25).unwrap();
         for _ in 0..600 {
             s.step();
         }
