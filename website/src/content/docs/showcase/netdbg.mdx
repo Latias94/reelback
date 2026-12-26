@@ -1,0 +1,20 @@
+---
+title: NetDbg timeline
+description: Inspect Reelback wire costs, transport samples and replay events on a shared tick axis.
+tableOfContents: false
+---
+import NetDbgViewer from '../../../components/NetDbgViewer.astro';
+
+<NetDbgViewer />
+
+## Reading a capture
+
+Scrub the window, then select a bar or use the arrow keys to inspect the same tick across all six tracks. Each line uses its own visible range. Gaps mean the transport supplied no reading. The two bandwidth lines share a scale.
+
+The presets are synthetic. In Mode B a 256 KiB transfer enters the bulk queue at tick 1248. Watch the queue drain while fast state updates continue. Switch to Mode A to follow the replay steps after a burst of prediction misses.
+
+## Recording and streaming
+
+Open a tick with `TraceRecorder::begin_tick`, pass the recorder as the telemetry sink to your room or rollback session, then call `finish_tick`. Attach optional field counters with `record_field_bits` before finishing. Save `encode_rbtrace()` or `to_json()` locally and drop the file onto the viewer. Files up to 32 MiB are decoded in this tab. The binary reader verifies the BLAKE3 trailer.
+
+With the `std` feature, bind `TraceSseServer` on a trusted loopback interface. Publish `header_to_json()` once with `publish_document_header` and send each committed `frame_to_json` result with `publish_frame_json`. Paste the HTTP URL ending in `/stream` under **Live stream**. The server allows cross-origin reads and has no authentication. Keep private session data off shared networks.

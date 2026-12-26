@@ -1709,3 +1709,40 @@ mod tests {
         assert!(s.ack0.contiguous_through.is_some() && s.ack1.contiguous_through.is_some());
     }
 }
+
+// NetDbg streams the body through one reusable window, then writes the trailer
+// into the same window. No caller-provided addresses are dereferenced.
+thread_local! {
+    static TRACE_WINDOW: RefCell<[u8; 16384]> = const { RefCell::new([0; 16384]) };
+    static TRACE_HASH: RefCell<blake3::Hasher> = RefCell::new(blake3::Hasher::new());
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn trace_begin() -> *mut u8 {
+    TRACE_HASH.with_borrow_mut(|hash| {
+        hash.reset();
+    });
+    TRACE_WINDOW.with_borrow_mut(|buf| buf.as_mut_ptr())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn trace_update(len: usize) -> bool {
+    TRACE_WINDOW.with_borrow(|buf| {
+        let Some(chunk) = buf.get(..len) else {
+            return false;
+        };
+        TRACE_HASH.with_borrow_mut(|hash| {
+            hash.update(chunk);
+        });
+        true
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn trace_verify() -> bool {
+    TRACE_WINDOW.with_borrow(|buf| {
+        buf.first_chunk::<32>().is_some_and(|tail| {
+            TRACE_HASH.with_borrow(|hash| hash.finalize().eq(&blake3::Hash::from_bytes(*tail)))
+        })
+    })
+}
