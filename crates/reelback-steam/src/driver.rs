@@ -1229,6 +1229,7 @@ impl<B: GnsSocketBackend> TransportDriver for GnsTransportDriver<B> {
             rx_bytes: sess.rx_bytes,
             application_drops: sess.application_drops,
             lanes,
+            ..TransportTelemetry::default()
         })
     }
 

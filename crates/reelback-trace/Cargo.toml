@@ -1,0 +1,21 @@
+[package]
+name = "reelback-trace"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+documentation.workspace = true
+description = "Structured `#![no_std]` NetTrace binary recorder/reader and zero-dependency live SSE bridge for Reelback NetDbg."
+
+[features]
+default = ["std"]
+std = ["reelback-wire/std", "reelback-core/std"]
+
+[dependencies]
+blake3 = { workspace = true }
+reelback-core = { workspace = true }
+reelback-wire = { workspace = true, features = ["alloc"] }
+
+[lints]
+workspace = true

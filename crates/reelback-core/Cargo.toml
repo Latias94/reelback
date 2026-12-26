@@ -12,6 +12,7 @@ description = "Sans-IO multiplayer timeline, semantic three-lane transport, tran
 [features]
 default = []
 std = ["reelback-wire/std"]
+parallel = ["std"]
 verim = ["reelback-wire/verim"]
 
 [dependencies]

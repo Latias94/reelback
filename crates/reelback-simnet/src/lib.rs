@@ -887,6 +887,7 @@ impl TransportDriver for SimDriver {
             rx_bytes: link.rx_bytes,
             application_drops: link.application_drops,
             lanes,
+            ..TransportTelemetry::default()
         })
     }
 

@@ -1513,6 +1513,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "reelback-trace"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "reelback-core",
+ "reelback-wire",
+]
+
+[[package]]
 name = "reelback-udp"
 version = "0.1.0"
 dependencies = [

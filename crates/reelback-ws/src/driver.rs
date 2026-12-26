@@ -302,6 +302,7 @@ impl SharedWsStats {
             rx_bytes: self.rx_bytes.load(Ordering::Relaxed),
             application_drops: self.application_drops.load(Ordering::Relaxed),
             lanes,
+            ..TransportTelemetry::default()
         }
     }
 }

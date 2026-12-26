@@ -829,6 +829,7 @@ impl TransportDriver for WebTransportWebCore {
             rx_bytes: self.rx_bytes,
             application_drops: self.application_drops,
             lanes: self.lanes,
+            ..TransportTelemetry::default()
         })
     }
 

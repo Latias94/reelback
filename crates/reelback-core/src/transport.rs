@@ -173,6 +173,12 @@ pub struct TransportTelemetry {
     pub rx_bytes: u64,
     /// Packets proactively dropped by backpressure (e.g., stale state snapshots on `wss://`).
     pub application_drops: u64,
+    /// Current congestion-controller estimated send bandwidth in bits per second, if available.
+    pub estimated_bandwidth_bps: Option<u64>,
+    /// Recently confirmed receiver-acked goodput in bits per second (`yojimbo`-style feedback).
+    pub acked_bandwidth_bps: Option<u64>,
+    /// Estimated bottleneck queueing delay above baseline `min_rtt` in microseconds.
+    pub queue_delay_us: Option<u64>,
     /// Per-lane counters `[Fast, Bulk, Ordered]`.
     pub lanes: [LaneTelemetry; 3],
 }

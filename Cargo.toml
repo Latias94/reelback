@@ -28,6 +28,7 @@ members = [
     "crates/reelback-steam",
     "crates/reelback-udp",
     "crates/reelback-webrtc",
+    "crates/reelback-trace",
     "crates/reelback-stress",
 ]
 
@@ -57,6 +58,7 @@ reelback-baryx = { version = "0.1.0", path = "crates/reelback-baryx", default-fe
 reelback-relay = { version = "0.1.0", path = "crates/reelback-relay", default-features = false }
 reelback-steam = { version = "0.1.0", path = "crates/reelback-steam", default-features = false }
 reelback-udp = { version = "0.1.0", path = "crates/reelback-udp", default-features = false }
+reelback-trace = { version = "0.1.0", path = "crates/reelback-trace", default-features = false }
 reelback-webrtc = { version = "0.1.0", path = "crates/reelback-webrtc" }
 reelback-webtransport-native = { version = "0.1.0", path = "crates/reelback-webtransport-native" }
 reelback-ws = { version = "0.1.0", path = "crates/reelback-ws" }
@@ -93,6 +95,7 @@ std = [
     "reelback-simnet?/std",
     "reelback-baryx?/std",
 ]
+parallel = ["std", "reelback-core/parallel"]
 verim = ["reelback-wire/verim", "reelback-core/verim"]
 derive = ["dep:reelback-derive"]
 simnet = ["dep:reelback-simnet"]

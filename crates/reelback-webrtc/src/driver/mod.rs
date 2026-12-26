@@ -344,6 +344,7 @@ impl WebRtcSession {
                     software_retransmits: 0,
                 },
             ],
+            ..TransportTelemetry::default()
         }
     }
 }

@@ -865,6 +865,7 @@ impl UdpSessionState {
                 self.bulk.telemetry(),
                 self.ordered.telemetry(),
             ],
+            ..TransportTelemetry::default()
         }
     }
 }
