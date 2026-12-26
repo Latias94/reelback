@@ -122,6 +122,10 @@ extern crate alloc;
 extern crate std;
 
 pub use reelback_core as core;
+pub use reelback_core::fallback::{
+    CandidateSpec, FallbackCommand, FallbackConfigError, FallbackConnector, FallbackEvent,
+    FallbackPhase, FallbackStopReason, FallbackTransportDriver, ReconnectPolicy,
+};
 pub use reelback_core::{
     AppMessage, AppMessageError, AuthoritativeDigest, AuthoritativeEffects, AuthoritativePatch,
     ClientEventRef, ComponentUpdate, CorrectionOutcome, CorrectionPlan, DistanceSendRatePolicy,
