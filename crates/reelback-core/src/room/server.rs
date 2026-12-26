@@ -15,8 +15,8 @@ use reelback_wire::{
 use crate::diagnostics::{TelemetryEvent, TelemetrySink};
 use crate::identity::{EntityKey, NetworkEntityId, PeerId, SessionEntitySlot, SessionId};
 use crate::priority::{
-    MtuStateDatagramPacker, PriorityAccumulator, PriorityCandidate, ScopeLifecycleCmd,
-    ScopedEntities, ScopedEntityPhase,
+    MtuStateDatagramPacker, PackedBatchSummary, PriorityAccumulator, PriorityCandidate,
+    ScopeLifecycleCmd, ScopedEntities, ScopedEntityPhase,
 };
 use crate::replication::{PeerReplicationState, ReplicationError, ShadowTable};
 use crate::timeline::{CompletedTick, Timestamp};
@@ -32,12 +32,12 @@ use super::wire::{
     read_u64_le,
 };
 use super::{
-    DEFAULT_MAX_DATAGRAM_BYTES, DUPLICATE_PEER_DISCONNECT_CODE, MAX_SCOPE_RECORDS_PER_MSG,
-    PeerStage, SCHEMA_MISMATCH_DISCONNECT_CODE, SCOPE_BATCH_HEADER_BYTES,
-    SCOPE_DESPAWN_OR_ACK_RECORD_BYTES, SCOPE_SPAWN_RECORD_BYTES, ServerRoomConfig, ServerRoomEvent,
-    WIRE_TAG_APP_MESSAGE, WIRE_TAG_CLIENT_IN_GAME, WIRE_TAG_CLIENT_INPUT,
-    WIRE_TAG_CLIENT_INPUT_BUNDLE, WIRE_TAG_CLOCK_PING, WIRE_TAG_CLOCK_PONG, WIRE_TAG_FAST_ACK,
-    WIRE_TAG_SCOPE_ACK, WIRE_TAG_SERVER_IN_GAME_ACK,
+    DUPLICATE_PEER_DISCONNECT_CODE, MAX_SCOPE_RECORDS_PER_MSG, PeerStage,
+    SCHEMA_MISMATCH_DISCONNECT_CODE, SCOPE_BATCH_HEADER_BYTES, SCOPE_DESPAWN_OR_ACK_RECORD_BYTES,
+    SCOPE_SPAWN_RECORD_BYTES, ServerRoomConfig, ServerRoomEvent, WIRE_TAG_APP_MESSAGE,
+    WIRE_TAG_CLIENT_IN_GAME, WIRE_TAG_CLIENT_INPUT, WIRE_TAG_CLIENT_INPUT_BUNDLE,
+    WIRE_TAG_CLOCK_PING, WIRE_TAG_CLOCK_PONG, WIRE_TAG_FAST_ACK, WIRE_TAG_SCOPE_ACK,
+    WIRE_TAG_SERVER_IN_GAME_ACK,
 };
 
 /// Bounded server tombstone retention preventing stale host AOI lists from undoing global despawns.
@@ -85,6 +85,48 @@ struct ServerPeerState {
     input_buffer: PeerInputBuffer,
     /// Set when a new input packet arrived and a Lane 0 `WIRE_TAG_SERVER_INPUT_ACK` should be sent.
     input_ack_dirty: bool,
+    work: PeerWork,
+}
+
+struct PeerWork {
+    visible_scratch: Vec<(EntityKey, ViewMask)>,
+    candidates_scratch: Vec<PriorityCandidate>,
+    filtered_candidates_scratch: Vec<PriorityCandidate>,
+    to_send_cmds_scratch: Vec<(ScopeLifecycleCmd, Option<SessionEntitySlot>)>,
+    unsent_despawns_scratch: Vec<EntityKey>,
+    closure: ClosureScratch,
+    packer: MtuStateDatagramPacker,
+    datagram_buf: Vec<u8>,
+    events: Vec<TelemetryEvent>,
+    prepared: Option<Result<PackedBatchSummary, ReplicationError>>,
+}
+impl PeerWork {
+    fn new(config: &ServerRoomConfig, limits: PayloadLimits) -> Self {
+        let n = config
+            .batch_ring_record_capacity
+            .min(crate::MAX_RECORDS_PER_STATE_BATCH);
+        let mut packer = MtuStateDatagramPacker::new();
+        packer.reserve_candidates(n);
+        Self {
+            visible_scratch: Vec::with_capacity(n),
+            candidates_scratch: Vec::with_capacity(n),
+            filtered_candidates_scratch: Vec::with_capacity(n),
+            to_send_cmds_scratch: Vec::with_capacity(
+                config
+                    .max_lifecycle_cmds_per_tick
+                    .min(MAX_SCOPE_RECORDS_PER_MSG),
+            ),
+            unsent_despawns_scratch: Vec::with_capacity(n),
+            closure: ClosureScratch {
+                visited: Vec::with_capacity(n),
+                next: Vec::with_capacity(n),
+            },
+            packer,
+            datagram_buf: vec![0; config.max_datagram_bytes.min(limits.max_unreliable_payload)],
+            events: Vec::with_capacity(2),
+            prepared: None,
+        }
+    }
 }
 
 struct ScopeDependencies {
@@ -92,6 +134,9 @@ struct ScopeDependencies {
     live_entity_by_net_id: BTreeMap<NetworkEntityId, EntityKey>,
     auto_entity_ref_closure: bool,
     ref_schema_indices: Vec<usize>,
+}
+
+struct ClosureScratch {
     visited: Vec<EntityKey>,
     next: Vec<EntityKey>,
 }
@@ -110,14 +155,13 @@ impl ScopeDependencies {
                 .enumerate()
                 .filter_map(|(i, schema)| (schema.entity_ref_mask() != 0).then_some(i))
                 .collect(),
-            visited: Vec::new(),
-            next: Vec::new(),
         }
     }
 
     /// Breadth-first expansion preserves the shortest path to each dependency across cycles.
     fn expand(
-        &mut self,
+        &self,
+        scratch: &mut ClosureScratch,
         visible: &mut Vec<(EntityKey, ViewMask)>,
         despawned: &BTreeMap<EntityKey, u64>,
         schemas: &SchemaTable,
@@ -127,18 +171,19 @@ impl ScopeDependencies {
         if visible.is_empty() || (self.entity_parents.is_empty() && !follow_refs) {
             return Ok(());
         }
-        self.visited.clear();
-        self.visited
+        scratch.visited.clear();
+        scratch
+            .visited
             .extend(visible.iter().map(|&(entity, _)| entity));
-        self.visited.sort_unstable();
-        self.visited.dedup();
+        scratch.visited.sort_unstable();
+        scratch.visited.dedup();
         let mut refs = [0; MAX_FIELDS_PER_SCHEMA];
         let mut start = 0;
         for _ in 0..8 {
-            self.next.clear();
+            scratch.next.clear();
             for &(entity, view) in visible.iter().skip(start) {
                 if let Some(&parent) = self.entity_parents.get(&entity) {
-                    self.next.push(parent);
+                    scratch.next.push(parent);
                 }
                 if !follow_refs {
                     continue;
@@ -156,16 +201,17 @@ impl ScopeDependencies {
                         if let Some(id) = NetworkEntityId::new(raw)
                             && let Some(&target) = self.live_entity_by_net_id.get(&id)
                         {
-                            self.next.push(target);
+                            scratch.next.push(target);
                         }
                     }
                 }
             }
-            self.next.sort_unstable();
-            self.next.dedup();
+            scratch.next.sort_unstable();
+            scratch.next.dedup();
             start = visible.len();
-            for &target in &self.next {
-                if !despawned.contains_key(&target) && self.visited.binary_search(&target).is_err()
+            for &target in &scratch.next {
+                if !despawned.contains_key(&target)
+                    && scratch.visited.binary_search(&target).is_err()
                 {
                     visible.push((target, ViewMask::PUBLIC));
                 }
@@ -173,9 +219,10 @@ impl ScopeDependencies {
             if visible.len() == start {
                 break;
             }
-            self.visited
+            scratch
+                .visited
                 .extend(visible.iter().skip(start).map(|&(key, _)| key));
-            self.visited.sort_unstable();
+            scratch.visited.sort_unstable();
         }
         Ok(())
     }
@@ -192,6 +239,8 @@ pub struct ServerRoom {
     dependencies: ScopeDependencies,
     entity_groups: BTreeMap<EntityKey, u32>,
     component_groups: BTreeMap<(EntityKey, ComponentId), u32>,
+    entity_intervals: BTreeMap<EntityKey, u16>,
+    component_intervals: BTreeMap<(EntityKey, ComponentId), u16>,
     /// Versioned despawn tombstones (`EntityKey -> monotonic seq`) preventing repeated
     /// `despawn -> upsert -> despawn` cycles from inflating the FIFO or evicting active tombstones
     /// (`TD-06`).
@@ -200,26 +249,18 @@ pub struct ServerRoom {
     next_despawn_seq: u64,
     peers: BTreeMap<SessionId, ServerPeerState>,
     peer_to_session: BTreeMap<PeerId, SessionId>,
-    packer: MtuStateDatagramPacker,
     last_broadcast_tick: CompletedTick,
     next_peer_id: u32,
     transport_events_scratch: Vec<TransportEvent>,
-    visible_scratch: Vec<(EntityKey, ViewMask)>,
-    candidates_scratch: Vec<PriorityCandidate>,
-    filtered_candidates_scratch: Vec<PriorityCandidate>,
-    to_send_cmds_scratch: Vec<(ScopeLifecycleCmd, Option<SessionEntitySlot>)>,
-    unsent_despawns_scratch: Vec<EntityKey>,
     scope_acks_scratch: Vec<(bool, EntityKey, u64)>,
     input_bundle_scratch: Vec<(CompletedTick, usize, usize)>,
     replicated_words_scratch: Vec<u32>,
-    datagram_buf: Vec<u8>,
 }
 
 impl ServerRoom {
     /// Creates an authoritative server room for `schemas` governed by `config`.
     #[must_use]
     pub fn new(schemas: SchemaTable, config: ServerRoomConfig) -> Self {
-        let buf = vec![0u8; config.max_datagram_bytes.max(DEFAULT_MAX_DATAGRAM_BYTES)];
         let max_words = schemas
             .schemas()
             .iter()
@@ -232,6 +273,8 @@ impl ServerRoom {
             dependencies: ScopeDependencies::new(&schemas),
             entity_groups: BTreeMap::new(),
             component_groups: BTreeMap::new(),
+            entity_intervals: BTreeMap::new(),
+            component_intervals: BTreeMap::new(),
             schemas,
             shadow: ShadowTable::new(),
             globally_despawned: BTreeMap::new(),
@@ -239,19 +282,12 @@ impl ServerRoom {
             next_despawn_seq: 1,
             peers: BTreeMap::new(),
             peer_to_session: BTreeMap::new(),
-            packer: MtuStateDatagramPacker::new(),
             last_broadcast_tick: CompletedTick(0),
             next_peer_id: 1,
             transport_events_scratch: Vec::new(),
-            visible_scratch: Vec::new(),
-            candidates_scratch: Vec::new(),
-            filtered_candidates_scratch: Vec::new(),
-            to_send_cmds_scratch: Vec::new(),
-            unsent_despawns_scratch: Vec::new(),
             scope_acks_scratch: Vec::new(),
             input_bundle_scratch: Vec::new(),
             replicated_words_scratch: Vec::with_capacity(max_words),
-            datagram_buf: buf,
         }
     }
 
@@ -466,6 +502,18 @@ impl ServerRoom {
         true
     }
 
+    /// Read-only ACK baselines and sent history for one peer.
+    #[must_use]
+    pub fn peer_replication(&self, session: SessionId) -> Option<&PeerReplicationState> {
+        self.peers.get(&session).map(|p| &p.replication)
+    }
+
+    /// Current resolved scope, including pending lifecycle transitions.
+    #[must_use]
+    pub fn peer_scope(&self, session: SessionId) -> Option<&ScopedEntities> {
+        self.peers.get(&session).map(|p| &p.scoped)
+    }
+
     /// Sends an opaque host application payload (game RPC on `Lane::ReliableOrdered`,
     /// `PortableCheckpoint` / hot-join blob on `Lane::ReliableBulk`, or custom unreliable cue on
     /// `Lane::UnreliableFast`) to an `InGame` peer.
@@ -529,6 +577,30 @@ impl ServerRoom {
             self.entity_groups.remove(&entity);
         } else {
             self.entity_groups.insert(entity, group_id);
+        }
+    }
+
+    /// Sets a component override across current and future peers. Zero and one mean full rate.
+    pub fn set_min_send_interval(&mut self, entity: EntityKey, component: ComponentId, ticks: u16) {
+        self.component_intervals
+            .insert((entity, component), ticks.max(1));
+    }
+    /// Restores the entity-wide interval for this component.
+    pub fn clear_min_send_interval(&mut self, entity: EntityKey, component: ComponentId) {
+        self.component_intervals.remove(&(entity, component));
+        for peer in self.peers.values_mut() {
+            peer.priority.clear_min_send_interval(entity, component);
+        }
+    }
+    /// Sets the default send interval for all components of an entity across peers.
+    pub fn set_entity_min_send_interval(&mut self, entity: EntityKey, ticks: u16) {
+        self.entity_intervals.insert(entity, ticks.max(1));
+    }
+    /// Restores full rate for components without overrides.
+    pub fn clear_entity_min_send_interval(&mut self, entity: EntityKey) {
+        self.entity_intervals.remove(&entity);
+        for peer in self.peers.values_mut() {
+            peer.priority.clear_entity_min_send_interval(entity);
         }
     }
 
@@ -610,6 +682,9 @@ impl ServerRoom {
             .retain(|&child, parent| child != entity && *parent != entity);
         self.entity_groups.remove(&entity);
         self.component_groups.retain(|&(key, _), _| key != entity);
+        self.entity_intervals.remove(&entity);
+        self.component_intervals
+            .retain(|&(key, _), _| key != entity);
         let seq = self.next_despawn_seq;
         self.next_despawn_seq = seq.saturating_add(1);
         self.globally_despawned.insert(entity, seq);
@@ -742,6 +817,7 @@ impl ServerRoom {
                                 lifecycle_cursor: None,
                                 input_buffer: PeerInputBuffer::new(self.config.input_buffer),
                                 input_ack_dirty: false,
+                                work: PeerWork::new(&self.config, limits),
                             },
                         );
                         self.peer_to_session.insert(peer, session);
@@ -812,298 +888,90 @@ impl ServerRoom {
     where
         F: FnMut(SessionId, PeerId, &mut Vec<(EntityKey, ViewMask)>, &mut Vec<PriorityCandidate>),
     {
-        self.last_broadcast_tick = tick;
-        let mut batches_sent = 0usize;
-        let max_cmds_cfg = self
-            .config
-            .max_lifecycle_cmds_per_tick
-            .min(MAX_SCOPE_RECORDS_PER_MSG);
+        self.broadcast_tick_with_interest(
+            tick,
+            now,
+            |session, peer, _, _, visible, candidates| {
+                interest_and_candidates(session, peer, visible, candidates);
+            },
+            telemetry,
+        )
+    }
 
-        for (&session, peer_state) in &mut self.peers {
-            if peer_state.state != ServerLifecycle::InGame {
+    /// Like [Self::broadcast_tick], also exposing the prior scope for hysteresis and the
+    /// per-peer scheduler for distance-based rates. Component intervals override entity defaults.
+    /// At each level a room setting takes precedence over the corresponding per-peer setting.
+    pub fn broadcast_tick_with_interest<F>(
+        &mut self,
+        tick: CompletedTick,
+        now: Timestamp,
+        mut interest: F,
+        telemetry: &mut impl TelemetrySink,
+    ) -> Result<usize, ReplicationError>
+    where
+        F: FnMut(
+            SessionId,
+            PeerId,
+            &ScopedEntities,
+            &mut PriorityAccumulator,
+            &mut Vec<(EntityKey, ViewMask)>,
+            &mut Vec<PriorityCandidate>,
+        ),
+    {
+        self.last_broadcast_tick = tick;
+        // Phase 1: callbacks never cross a thread boundary, even when the host captures Rc.
+        for (&session, peer) in &mut self.peers {
+            if peer.state != ServerLifecycle::InGame {
                 continue;
             }
-
-            // 1. Gather current visible scope & dirty candidate relevance scores from host engine.
-            self.visible_scratch.clear();
-            self.candidates_scratch.clear();
-            interest_and_candidates(
+            let work = &mut peer.work;
+            work.visible_scratch.clear();
+            work.candidates_scratch.clear();
+            work.events.clear();
+            work.prepared = None;
+            interest(
                 session,
-                peer_state.peer,
-                &mut self.visible_scratch,
-                &mut self.candidates_scratch,
+                peer.peer,
+                &peer.scoped,
+                &mut peer.priority,
+                &mut work.visible_scratch,
+                &mut work.candidates_scratch,
             );
             // Enforce strict 4-bit ViewMask contract on host AOI & candidates (`TD-05`).
-            for &(_, view) in &self.visible_scratch {
+            for &(_, view) in &work.visible_scratch {
                 if !view.is_valid() {
                     return Err(ReplicationError::Encode(EncodeError::InvalidSchema));
                 }
             }
-            for cand in &self.candidates_scratch {
+            for cand in &work.candidates_scratch {
                 if !cand.view.is_valid() {
                     return Err(ReplicationError::Encode(EncodeError::InvalidSchema));
                 }
             }
-            // Guard against stale host AOI lists re-entering globally despawned entities.
-            if !self.globally_despawned.is_empty() {
-                self.visible_scratch
-                    .retain(|(e, _)| !self.globally_despawned.contains_key(e));
-            }
+        }
+        // Phase 2: exclusively owned peer state, immutable world and configuration.
+        let context = PackContext {
+            tick,
+            config: &self.config,
+            schemas: &self.schemas,
+            shadow: &self.shadow,
+            dependencies: &self.dependencies,
+            globally_despawned: &self.globally_despawned,
+            entity_groups: &self.entity_groups,
+            component_groups: &self.component_groups,
+            entity_intervals: &self.entity_intervals,
+            component_intervals: &self.component_intervals,
+        };
+        context.prepare_all(&mut self.peers);
 
-            self.visible_scratch.sort_unstable_by_key(|v| v.0);
-            self.visible_scratch.dedup_by(|next, prev| {
-                if next.0 != prev.0 {
-                    return false;
-                }
-                prev.1.0 &= next.1.0;
-                true
-            });
-            self.dependencies.expand(
-                &mut self.visible_scratch,
-                &self.globally_despawned,
-                &self.schemas,
-                &self.shadow,
-            )?;
-
-            // Keep event-driven hosts (which read `ClientInputReceived` without calling
-            // `take_peer_input`) from hitting `max_buffered_ticks` after 32 frames.
-            peer_state.input_buffer.prune_before(tick);
-
-            // 2. Reconcile `ScopedEntities`, immediately cancelling any `PendingDespawn` whose
-            //    `Spawn` was never transmitted to the peer.
-            peer_state.scoped.sync_visible(&self.visible_scratch);
-            self.unsent_despawns_scratch.clear();
-            for cmd in peer_state.scoped.iter_pending_commands() {
-                if let ScopeLifecycleCmd::Despawn { entity, .. } = cmd
-                    && !peer_state.sent_lifecycle.contains_key(&entity)
-                {
-                    self.unsent_despawns_scratch.push(entity);
-                }
-            }
-            for &entity in &self.unsent_despawns_scratch {
-                if peer_state.scoped.cancel_unsent_despawn(entity) {
-                    peer_state.replication.clear_entity(entity);
-                    peer_state.priority.clear_entity(entity);
-                }
-            }
-
-            self.to_send_cmds_scratch.clear();
-            let reliable_limit = peer_state.limits.max_reliable_message;
-            let mut batch_bytes = SCOPE_BATCH_HEADER_BYTES;
-
-            for cmd in peer_state
-                .scoped
-                .iter_pending_commands_from(peer_state.lifecycle_cursor)
-            {
-                let (entity, mark, rec_bytes) = match cmd {
-                    ScopeLifecycleCmd::Spawn {
-                        entity, spawn_gen, ..
-                    } => (
-                        entity,
-                        SentLifecycleMark {
-                            spawn_gen,
-                            is_despawn: false,
-                        },
-                        SCOPE_SPAWN_RECORD_BYTES,
-                    ),
-                    ScopeLifecycleCmd::Despawn { entity, spawn_gen } => (
-                        entity,
-                        SentLifecycleMark {
-                            spawn_gen,
-                            is_despawn: true,
-                        },
-                        SCOPE_DESPAWN_OR_ACK_RECORD_BYTES,
-                    ),
-                };
-
-                if peer_state.sent_lifecycle.get(&entity).copied() == Some(mark) {
-                    continue;
-                }
-                match cmd {
-                    ScopeLifecycleCmd::Spawn {
-                        entity, spawn_gen, ..
-                    } => {
-                        if peer_state
-                            .sent_lifecycle
-                            .get(&entity)
-                            .is_some_and(|m| m.spawn_gen != spawn_gen)
-                        {
-                            peer_state.replication.clear_entity(entity);
-                            peer_state.priority.clear_entity(entity);
-                        }
-                    }
-                    ScopeLifecycleCmd::Despawn { entity, .. } => {
-                        peer_state.replication.clear_entity(entity);
-                        peer_state.priority.clear_entity(entity);
-                    }
-                }
-                if self.to_send_cmds_scratch.len() >= max_cmds_cfg {
-                    break;
-                }
-                if batch_bytes.saturating_add(rec_bytes) > reliable_limit {
-                    if self.to_send_cmds_scratch.is_empty() {
-                        telemetry.on_event(TelemetryEvent::BudgetDrop {
-                            lane: Lane::ReliableOrdered as u8,
-                            bytes: SCOPE_BATCH_HEADER_BYTES + rec_bytes,
-                        });
-                    }
-                    break;
-                }
-                batch_bytes += rec_bytes;
-                let slot = match cmd {
-                    ScopeLifecycleCmd::Spawn { entity, .. } => peer_state.scoped.slot_for(entity),
-                    ScopeLifecycleCmd::Despawn { .. } => None,
-                };
-                self.to_send_cmds_scratch.push((cmd, slot));
-            }
-
-            if !self.to_send_cmds_scratch.is_empty()
-                && let Ok(payload) = encode_scope_lifecycle_batch(&self.to_send_cmds_scratch)
-            {
-                let msg = OutboundMessage::reliable_ordered(payload);
-                match self.mux.try_send(session, msg) {
-                    Ok(()) => {
-                        let mut last_entity = None;
-                        for &(cmd, _) in &self.to_send_cmds_scratch {
-                            match cmd {
-                                ScopeLifecycleCmd::Spawn {
-                                    entity, spawn_gen, ..
-                                } => {
-                                    last_entity = Some(entity);
-                                    peer_state.sent_lifecycle.insert(
-                                        entity,
-                                        SentLifecycleMark {
-                                            spawn_gen,
-                                            is_despawn: false,
-                                        },
-                                    );
-                                }
-                                ScopeLifecycleCmd::Despawn { entity, spawn_gen } => {
-                                    last_entity = Some(entity);
-                                    peer_state.sent_lifecycle.insert(
-                                        entity,
-                                        SentLifecycleMark {
-                                            spawn_gen,
-                                            is_despawn: true,
-                                        },
-                                    );
-                                }
-                            }
-                        }
-                        if last_entity.is_some() {
-                            peer_state.lifecycle_cursor = last_entity;
-                        }
-                    }
-                    Err(rej) => {
-                        telemetry.on_event(TelemetryEvent::BudgetDrop {
-                            lane: Lane::ReliableOrdered as u8,
-                            bytes: rej.message.payload.len(),
-                        });
-                    }
-                }
-            }
-
-            // 3. Filter candidates by scope readiness, bind exact `spawn_gen`, and clamp
-            //    `cand.view` against the peer's authorized AOI `ViewMask` — keeping zero-view
-            //    entries so packer deduplication preserves strict view intersection (`TD-03`).
-            self.filtered_candidates_scratch.clear();
-            for &cand in &self.candidates_scratch {
-                let authorized = match peer_state.scoped.phase(cand.entity) {
-                    Some(ScopedEntityPhase::Active { spawn_gen, view }) => Some((spawn_gen, view)),
-                    Some(ScopedEntityPhase::PendingSpawn { spawn_gen, view })
-                        if !self.config.require_spawn_ack_before_state =>
-                    {
-                        Some((spawn_gen, view))
-                    }
-                    _ => None,
-                };
-                if let Some((spawn_gen, scoped_view)) = authorized {
-                    let effective_view = ViewMask(cand.view.0 & scoped_view.0);
-                    if effective_view != ViewMask::NONE {
-                        peer_state.replication.refresh_sleeping_debt(
-                            &self.shadow,
-                            cand.entity,
-                            cand.component,
-                        );
-                    }
-                    self.filtered_candidates_scratch.push(PriorityCandidate {
-                        view: effective_view,
-                        spawn_gen,
-                        ..cand
-                    });
-                }
-            }
-
-            if self.filtered_candidates_scratch.is_empty() {
+        // Phase 3: the BTreeMap preserves session order for both the mux and telemetry.
+        let mut batches_sent = 0;
+        for (&session, peer) in &mut self.peers {
+            if peer.state != ServerLifecycle::InGame {
                 continue;
             }
-
-            // 4. Two-phase pack -> try_send -> commit (preserves starvation debt on WouldBlock).
-            let peer_mtu = peer_state
-                .limits
-                .max_unreliable_payload
-                .min(self.config.max_datagram_bytes);
-            if self.datagram_buf.len() < peer_mtu {
-                self.datagram_buf.resize(peer_mtu, 0);
-            }
-            let summary = self.packer.prepare_compact_grouped_for_peer(
-                &self.shadow,
-                &self.schemas,
-                &peer_state.replication,
-                &mut peer_state.priority,
-                &peer_state.scoped,
-                &self.filtered_candidates_scratch,
-                tick,
-                peer_mtu,
-                &mut self.datagram_buf,
-                |entity, component| {
-                    self.component_groups
-                        .get(&(entity, component))
-                        .or_else(|| self.entity_groups.get(&entity))
-                        .copied()
-                        .unwrap_or(0)
-                },
-            )?;
-
-            if summary.oversized_count > 0 {
-                telemetry.on_event(TelemetryEvent::BudgetDrop {
-                    lane: Lane::UnreliableFast as u8,
-                    bytes: peer_mtu,
-                });
-            }
-
-            if summary.record_count > 0
-                && let Some(slice) = self.datagram_buf.get(..summary.bytes_written)
-            {
-                let msg = OutboundMessage::fast_snapshot(slice.to_vec(), None);
-                match self.mux.try_send(session, msg) {
-                    Ok(()) => {
-                        let _ = self.packer.commit_prepared(
-                            &mut peer_state.replication,
-                            &mut peer_state.priority,
-                        )?;
-                        for t in self.packer.prepared_telemetry() {
-                            telemetry.on_event(TelemetryEvent::ComponentEncoded {
-                                component: t.component,
-                                encoding: t.encoding as u8,
-                                bits: t.bits_written,
-                            });
-                        }
-                        batches_sent += 1;
-                    }
-                    Err(rej) => {
-                        self.packer.discard_prepared();
-                        telemetry.on_event(TelemetryEvent::BudgetDrop {
-                            lane: Lane::UnreliableFast as u8,
-                            bytes: rej.message.payload.len(),
-                        });
-                    }
-                }
-            } else if summary.deferred_count > 0 {
-                self.packer.commit_deferred_only(&mut peer_state.priority);
-            }
+            batches_sent += usize::from(peer.dispatch(session, &mut self.mux, telemetry)?);
         }
-
         self.mux.flush(now);
         Ok(batches_sent)
     }
@@ -1299,5 +1167,367 @@ impl ServerRoom {
                 return None;
             }
         }
+    }
+}
+
+struct PackContext<'a> {
+    tick: CompletedTick,
+    config: &'a ServerRoomConfig,
+    schemas: &'a SchemaTable,
+    shadow: &'a ShadowTable,
+    dependencies: &'a ScopeDependencies,
+    globally_despawned: &'a BTreeMap<EntityKey, u64>,
+    entity_groups: &'a BTreeMap<EntityKey, u32>,
+    component_groups: &'a BTreeMap<(EntityKey, ComponentId), u32>,
+    entity_intervals: &'a BTreeMap<EntityKey, u16>,
+    component_intervals: &'a BTreeMap<(EntityKey, ComponentId), u16>,
+}
+
+impl PackContext<'_> {
+    fn prepare_all(&self, peers: &mut BTreeMap<SessionId, ServerPeerState>) {
+        #[cfg(all(feature = "parallel", not(target_family = "wasm")))]
+        if peers.len() >= self.config.parallel_peer_threshold
+            && self.config.parallel_max_threads != 1
+        {
+            let count = peers
+                .values()
+                .filter(|p| p.state == ServerLifecycle::InGame)
+                .count();
+            if count >= self.config.parallel_peer_threshold.max(2) {
+                let workers = match self.config.parallel_max_threads {
+                    0 => std::thread::available_parallelism().map_or(1, usize::from),
+                    n => n,
+                }
+                .clamp(1, count);
+                if workers > 1 {
+                    let mut eligible: Vec<_> = peers
+                        .values_mut()
+                        .filter(|p| p.state == ServerLifecycle::InGame)
+                        .collect();
+                    std::thread::scope(|scope| {
+                        let mut chunks = eligible.chunks_mut(count.div_ceil(workers));
+                        let local = chunks.next();
+                        for chunk in chunks {
+                            // Resource exhaustion leaves this chunk for the caller after joining.
+                            let _ = std::thread::Builder::new().spawn_scoped(scope, move || {
+                                for peer in chunk {
+                                    peer.work.prepared = Some(self.prepare(peer));
+                                }
+                            });
+                        }
+                        if let Some(chunk) = local {
+                            for peer in chunk {
+                                peer.work.prepared = Some(self.prepare(peer));
+                            }
+                        }
+                    });
+                }
+            }
+        }
+        for peer in peers.values_mut() {
+            if peer.state == ServerLifecycle::InGame && peer.work.prepared.is_none() {
+                peer.work.prepared = Some(self.prepare(peer));
+            }
+        }
+    }
+
+    fn prepare(
+        &self,
+        peer_state: &mut ServerPeerState,
+    ) -> Result<PackedBatchSummary, ReplicationError> {
+        let tick = self.tick;
+        let work = &mut peer_state.work;
+        // Guard against stale host AOI lists re-entering globally despawned entities.
+        if !self.globally_despawned.is_empty() {
+            work.visible_scratch
+                .retain(|(e, _)| !self.globally_despawned.contains_key(e));
+        }
+
+        work.visible_scratch.sort_unstable_by_key(|v| v.0);
+        work.visible_scratch.dedup_by(|next, prev| {
+            if next.0 != prev.0 {
+                return false;
+            }
+            prev.1.0 &= next.1.0;
+            true
+        });
+        self.dependencies.expand(
+            &mut work.closure,
+            &mut work.visible_scratch,
+            self.globally_despawned,
+            self.schemas,
+            self.shadow,
+        )?;
+
+        // Keep event-driven hosts (which read `ClientInputReceived` without calling
+        // `take_peer_input`) from hitting `max_buffered_ticks` after 32 frames.
+        peer_state.input_buffer.prune_before(tick);
+
+        self.reconcile_scope(peer_state);
+        self.pack_state(peer_state)
+    }
+
+    fn reconcile_scope(&self, peer_state: &mut ServerPeerState) {
+        let work = &mut peer_state.work;
+        let max_cmds_cfg = self
+            .config
+            .max_lifecycle_cmds_per_tick
+            .min(MAX_SCOPE_RECORDS_PER_MSG);
+        // Cancel pending despawns whose spawn was never transmitted.
+        peer_state.scoped.sync_visible(&work.visible_scratch);
+        work.unsent_despawns_scratch.clear();
+        for cmd in peer_state.scoped.iter_pending_commands() {
+            if let ScopeLifecycleCmd::Despawn { entity, .. } = cmd
+                && !peer_state.sent_lifecycle.contains_key(&entity)
+            {
+                work.unsent_despawns_scratch.push(entity);
+            }
+        }
+        for &entity in &work.unsent_despawns_scratch {
+            if peer_state.scoped.cancel_unsent_despawn(entity) {
+                peer_state.replication.clear_entity(entity);
+                peer_state.priority.clear_entity(entity);
+            }
+        }
+
+        work.to_send_cmds_scratch.clear();
+        let reliable_limit = peer_state.limits.max_reliable_message;
+        let mut batch_bytes = SCOPE_BATCH_HEADER_BYTES;
+
+        for cmd in peer_state
+            .scoped
+            .iter_pending_commands_from(peer_state.lifecycle_cursor)
+        {
+            let (entity, mark, rec_bytes) = match cmd {
+                ScopeLifecycleCmd::Spawn {
+                    entity, spawn_gen, ..
+                } => (
+                    entity,
+                    SentLifecycleMark {
+                        spawn_gen,
+                        is_despawn: false,
+                    },
+                    SCOPE_SPAWN_RECORD_BYTES,
+                ),
+                ScopeLifecycleCmd::Despawn { entity, spawn_gen } => (
+                    entity,
+                    SentLifecycleMark {
+                        spawn_gen,
+                        is_despawn: true,
+                    },
+                    SCOPE_DESPAWN_OR_ACK_RECORD_BYTES,
+                ),
+            };
+
+            if peer_state.sent_lifecycle.get(&entity).copied() == Some(mark) {
+                continue;
+            }
+            match cmd {
+                ScopeLifecycleCmd::Spawn {
+                    entity, spawn_gen, ..
+                } => {
+                    if peer_state
+                        .sent_lifecycle
+                        .get(&entity)
+                        .is_some_and(|m| m.spawn_gen != spawn_gen)
+                    {
+                        peer_state.replication.clear_entity(entity);
+                        peer_state.priority.clear_entity(entity);
+                    }
+                }
+                ScopeLifecycleCmd::Despawn { entity, .. } => {
+                    peer_state.replication.clear_entity(entity);
+                    peer_state.priority.clear_entity(entity);
+                }
+            }
+            if work.to_send_cmds_scratch.len() >= max_cmds_cfg {
+                break;
+            }
+            if batch_bytes.saturating_add(rec_bytes) > reliable_limit {
+                if work.to_send_cmds_scratch.is_empty() {
+                    work.events.push(TelemetryEvent::BudgetDrop {
+                        lane: Lane::ReliableOrdered as u8,
+                        bytes: SCOPE_BATCH_HEADER_BYTES + rec_bytes,
+                    });
+                }
+                break;
+            }
+            batch_bytes += rec_bytes;
+            let slot = match cmd {
+                ScopeLifecycleCmd::Spawn { entity, .. } => peer_state.scoped.slot_for(entity),
+                ScopeLifecycleCmd::Despawn { .. } => None,
+            };
+            work.to_send_cmds_scratch.push((cmd, slot));
+        }
+    }
+
+    fn pack_state(
+        &self,
+        peer_state: &mut ServerPeerState,
+    ) -> Result<PackedBatchSummary, ReplicationError> {
+        let work = &mut peer_state.work;
+        let tick = self.tick;
+        // Filter candidates by scope readiness, bind exact `spawn_gen`, and clamp
+        //    `cand.view` against the peer's authorized AOI `ViewMask` — keeping zero-view
+        //    entries so packer deduplication preserves strict view intersection (`TD-03`).
+        work.filtered_candidates_scratch.clear();
+        for &cand in &work.candidates_scratch {
+            let authorized = match peer_state.scoped.phase(cand.entity) {
+                Some(ScopedEntityPhase::Active { spawn_gen, view }) => Some((spawn_gen, view)),
+                Some(ScopedEntityPhase::PendingSpawn { spawn_gen, view })
+                    if !self.config.require_spawn_ack_before_state =>
+                {
+                    Some((spawn_gen, view))
+                }
+                _ => None,
+            };
+            if let Some((spawn_gen, scoped_view)) = authorized {
+                if let Some(&ticks) = self.entity_intervals.get(&cand.entity) {
+                    peer_state
+                        .priority
+                        .set_entity_min_send_interval(cand.entity, ticks);
+                }
+                if let Some(&ticks) = self.component_intervals.get(&(cand.entity, cand.component)) {
+                    peer_state
+                        .priority
+                        .set_min_send_interval(cand.entity, cand.component, ticks);
+                }
+                let effective_view = ViewMask(cand.view.0 & scoped_view.0);
+                if effective_view != ViewMask::NONE {
+                    peer_state.replication.refresh_sleeping_debt(
+                        self.shadow,
+                        cand.entity,
+                        cand.component,
+                    );
+                }
+                work.filtered_candidates_scratch.push(PriorityCandidate {
+                    view: effective_view,
+                    spawn_gen,
+                    ..cand
+                });
+            }
+        }
+
+        if work.filtered_candidates_scratch.is_empty() {
+            return Ok(PackedBatchSummary::default());
+        }
+
+        // Two-phase pack -> try_send -> commit (preserves starvation debt on WouldBlock).
+        let peer_mtu = peer_state
+            .limits
+            .max_unreliable_payload
+            .min(self.config.max_datagram_bytes);
+        if work.datagram_buf.len() < peer_mtu {
+            work.datagram_buf.resize(peer_mtu, 0);
+        }
+        let summary = work.packer.prepare_compact_grouped_for_peer(
+            self.shadow,
+            self.schemas,
+            &peer_state.replication,
+            &mut peer_state.priority,
+            &peer_state.scoped,
+            &work.filtered_candidates_scratch,
+            tick,
+            peer_mtu,
+            &mut work.datagram_buf,
+            |entity, component| {
+                self.component_groups
+                    .get(&(entity, component))
+                    .or_else(|| self.entity_groups.get(&entity))
+                    .copied()
+                    .unwrap_or(0)
+            },
+        )?;
+
+        if summary.oversized_count > 0 {
+            work.events.push(TelemetryEvent::BudgetDrop {
+                lane: Lane::UnreliableFast as u8,
+                bytes: peer_mtu,
+            });
+        }
+
+        Ok(summary)
+    }
+}
+
+impl ServerPeerState {
+    fn dispatch(
+        &mut self,
+        session: SessionId,
+        mux: &mut TransportMux,
+        telemetry: &mut impl TelemetrySink,
+    ) -> Result<bool, ReplicationError> {
+        let work = &mut self.work;
+        let summary = work
+            .prepared
+            .take()
+            .ok_or(ReplicationError::PreparedBatchMismatch)??;
+        if !work.to_send_cmds_scratch.is_empty()
+            && let Ok(payload) = encode_scope_lifecycle_batch(&work.to_send_cmds_scratch)
+        {
+            let msg = OutboundMessage::reliable_ordered(payload);
+            match mux.try_send(session, msg) {
+                Ok(()) => {
+                    for &(cmd, _) in &work.to_send_cmds_scratch {
+                        let (entity, spawn_gen, is_despawn) = match cmd {
+                            ScopeLifecycleCmd::Spawn {
+                                entity, spawn_gen, ..
+                            } => (entity, spawn_gen, false),
+                            ScopeLifecycleCmd::Despawn { entity, spawn_gen } => {
+                                (entity, spawn_gen, true)
+                            }
+                        };
+                        self.sent_lifecycle.insert(
+                            entity,
+                            SentLifecycleMark {
+                                spawn_gen,
+                                is_despawn,
+                            },
+                        );
+                        self.lifecycle_cursor = Some(entity);
+                    }
+                }
+                Err(rej) => {
+                    telemetry.on_event(TelemetryEvent::BudgetDrop {
+                        lane: Lane::ReliableOrdered as u8,
+                        bytes: rej.message.payload.len(),
+                    });
+                }
+            }
+        }
+
+        for event in work.events.drain(..) {
+            telemetry.on_event(event);
+        }
+        if summary.record_count > 0
+            && let Some(slice) = work.datagram_buf.get(..summary.bytes_written)
+        {
+            let msg = OutboundMessage::fast_snapshot(slice.to_vec(), None);
+            match mux.try_send(session, msg) {
+                Ok(()) => {
+                    let _ = work
+                        .packer
+                        .commit_prepared(&mut self.replication, &mut self.priority)?;
+                    for t in work.packer.prepared_telemetry() {
+                        telemetry.on_event(TelemetryEvent::ComponentEncoded {
+                            component: t.component,
+                            encoding: t.encoding as u8,
+                            bits: t.bits_written,
+                        });
+                    }
+                    return Ok(true);
+                }
+                Err(rej) => {
+                    work.packer.discard_prepared();
+                    telemetry.on_event(TelemetryEvent::BudgetDrop {
+                        lane: Lane::UnreliableFast as u8,
+                        bytes: rej.message.payload.len(),
+                    });
+                }
+            }
+        } else if summary.deferred_count > 0 {
+            work.packer.commit_deferred_only(&mut self.priority);
+        }
+        Ok(false)
     }
 }

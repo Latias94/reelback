@@ -124,10 +124,11 @@ extern crate std;
 pub use reelback_core as core;
 pub use reelback_core::{
     AppMessage, AppMessageError, AuthoritativeDigest, AuthoritativeEffects, AuthoritativePatch,
-    ClientEventRef, ComponentUpdate, CorrectionOutcome, CorrectionPlan, DriverKey,
-    EffectfulBackend, EntityKey, EntityMap, EntityMapError, EntityResolver, InterpolationClock,
-    PredictedSpawns, RemoteInputError, RenderTime, ReplayRecordRef, SessionError, SimulationPass,
-    SpawnError, SpawnKey, StepContext, TransportError, decode_typed_app_message,
+    ClientEventRef, ComponentUpdate, CorrectionOutcome, CorrectionPlan, DistanceSendRatePolicy,
+    DriverKey, EffectfulBackend, EntityKey, EntityMap, EntityMapError, EntityResolver,
+    InterpolationClock, PredictedSpawns, RemoteInputError, RenderTime, ReplayRecordRef,
+    SessionError, SimulationPass, SpatialGridConfig, SpatialGridError, SpatialGridInterest,
+    SpatialPos, SpawnError, SpawnKey, StepContext, TransportError, decode_typed_app_message,
 };
 pub use reelback_wire as wire;
 pub use reelback_wire::ReplicatedEnum;

@@ -144,11 +144,11 @@ pub use memory_transport::{
 };
 pub use priority::{
     COMPACT_STATE_RECORD_MAX_PREFIX_BYTES, COMPACT_STATE_RECORD_MIN_PREFIX_BYTES,
-    DecodedBatchHeader, DecodedRecordAction, MAX_SINGLE_RECORD_BYTES, MtuStateDatagramPacker,
-    PackedBatchSummary, PreparedRecordTelemetry, PriorityAccumulator, PriorityCandidate,
-    RecordApplyOutcome, STATE_BATCH_HEADER_BYTES, STATE_RECORD_PREFIX_BYTES, ScheduledRecord,
-    ScopeLifecycleCmd, ScopedEntities, ScopedEntityPhase, StateBatchDecodeScratch, StateBatchSink,
-    WIRE_TAG_STATE_BATCH, WIRE_TAG_STATE_BATCH_COMPACT, compute_base_relevance,
+    DecodedBatchHeader, DecodedRecordAction, DistanceSendRatePolicy, MAX_SINGLE_RECORD_BYTES,
+    MtuStateDatagramPacker, PackedBatchSummary, PreparedRecordTelemetry, PriorityAccumulator,
+    PriorityCandidate, RecordApplyOutcome, STATE_BATCH_HEADER_BYTES, STATE_RECORD_PREFIX_BYTES,
+    ScheduledRecord, ScopeLifecycleCmd, ScopedEntities, ScopedEntityPhase, StateBatchDecodeScratch,
+    StateBatchSink, WIRE_TAG_STATE_BATCH, WIRE_TAG_STATE_BATCH_COMPACT, compute_base_relevance,
     decode_compact_state_batch_datagram, decode_state_batch_datagram,
 };
 pub use reelback_wire as wire;
@@ -163,7 +163,8 @@ pub use replication::{
     LagCompRay, LagCompVetoDecision, LagCompVetoPolicy, MAX_RECORDS_PER_STATE_BATCH, PeerBaseline,
     PeerReplicationState, PresentationSmoother, QuarantineEntry, QuarantineTable,
     ReconcileThresholds, ReconcileZone, ReplicationBridge, ReplicationError, ScopeEpochTracker,
-    SentRecordMeta, ShadowSlot, ShadowTable, classify_reconcile_zone, decay_analog_input_mode_b,
+    SentRecordMeta, ShadowSlot, ShadowTable, SpatialGridConfig, SpatialGridError,
+    SpatialGridInterest, SpatialPos, classify_reconcile_zone, decay_analog_input_mode_b,
 };
 pub use rollback::{
     AbortDisposition, AdvanceOutcome, AuthoritativeDigest, AuthoritativeEffects,
@@ -183,10 +184,10 @@ pub use room::{
     ComponentUpdate, CorrectionOutcome, CorrectionPlan, DUPLICATE_PEER_DISCONNECT_CODE,
     InputIngestOutcome, PeerInputBuffer, PeerInputBufferConfig, PeerStage,
     PredictedCorrectionResult, PredictedEntityController, PredictedPose,
-    SCHEMA_MISMATCH_DISCONNECT_CODE, ServerRoom, ServerRoomConfig, ServerRoomEvent, SyncTier,
-    WIRE_TAG_APP_MESSAGE, WIRE_TAG_CLIENT_IN_GAME, WIRE_TAG_CLIENT_INPUT,
-    WIRE_TAG_CLIENT_INPUT_BUNDLE, WIRE_TAG_CLOCK_PING, WIRE_TAG_CLOCK_PONG, WIRE_TAG_FAST_ACK,
-    WIRE_TAG_SCOPE_ACK, WIRE_TAG_SCOPE_LIFECYCLE, WIRE_TAG_SERVER_IN_GAME_ACK,
+    SCHEMA_MISMATCH_DISCONNECT_CODE, ServerPackingConfig, ServerRoom, ServerRoomConfig,
+    ServerRoomEvent, SyncTier, WIRE_TAG_APP_MESSAGE, WIRE_TAG_CLIENT_IN_GAME,
+    WIRE_TAG_CLIENT_INPUT, WIRE_TAG_CLIENT_INPUT_BUNDLE, WIRE_TAG_CLOCK_PING, WIRE_TAG_CLOCK_PONG,
+    WIRE_TAG_FAST_ACK, WIRE_TAG_SCOPE_ACK, WIRE_TAG_SCOPE_LIFECYCLE, WIRE_TAG_SERVER_IN_GAME_ACK,
     WIRE_TAG_SERVER_INPUT_ACK, decode_typed_app_message,
 };
 pub use timeline::{

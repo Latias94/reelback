@@ -452,6 +452,32 @@ pub const fn compute_base_relevance(
     }
 }
 
+/// Distance tiers in the same squared units as the spatial grid. Both upper bounds are inclusive.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DistanceSendRatePolicy {
+    /// Full-rate range.
+    pub near_dist_sq: u64,
+    /// Outer edge of the middle range.
+    pub mid_dist_sq: u64,
+    /// Minimum ticks between middle-range sends.
+    pub mid_interval_ticks: u16,
+    /// Minimum ticks between far-range sends.
+    pub far_interval_ticks: u16,
+}
+impl DistanceSendRatePolicy {
+    /// Returns one for full rate. Zero intervals also mean full rate.
+    #[must_use]
+    pub fn interval_for_dist_sq(&self, dist_sq: u64) -> u16 {
+        if dist_sq <= self.near_dist_sq {
+            1
+        } else if dist_sq <= self.mid_dist_sq {
+            self.mid_interval_ticks.max(1)
+        } else {
+            self.far_interval_ticks.max(1)
+        }
+    }
+}
+
 /// One candidate entity-component submitted to [`PriorityAccumulator`] for this tick.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PriorityCandidate {
@@ -486,6 +512,8 @@ pub struct ScheduledRecord {
 
 #[derive(Debug, Clone, Copy, Default)]
 struct AccumulatorEntry {
+    min_interval: Option<u16>,
+    last_sent_tick: Option<CompletedTick>,
     accumulated: u32,
     ticks_unsent: u32,
 }
@@ -494,9 +522,12 @@ struct AccumulatorEntry {
 ///
 /// Deduplicates repeated `(EntityKey, ComponentId)` candidates within one tick (taking maximum
 /// `base_relevance` and conservative view intersection if conflicting) so one entity can never
-/// double-accumulate or double-pack within a single tick.
+/// double-accumulate or double-pack within a single tick. The packer applies send intervals
+/// after deduplication, when both the broadcast tick and ACK state are available. The standalone
+/// [Self::accumulate_and_rank] scorer has no clock and ignores intervals.
 #[derive(Debug, Default, Clone)]
 pub struct PriorityAccumulator {
+    entity_intervals: BTreeMap<EntityKey, u16>,
     entries: BTreeMap<(EntityKey, ComponentId), AccumulatorEntry>,
     scratch: Vec<ScheduledRecord>,
     dedup_scratch: Vec<PriorityCandidate>,
@@ -508,9 +539,60 @@ impl PriorityAccumulator {
     pub const fn new() -> Self {
         Self {
             entries: BTreeMap::new(),
+            entity_intervals: BTreeMap::new(),
             scratch: Vec::new(),
             dedup_scratch: Vec::new(),
         }
+    }
+
+    /// Overrides the entity default for this component. Zero and one allow every tick.
+    pub fn set_min_send_interval(
+        &mut self,
+        entity: EntityKey,
+        component: ComponentId,
+        min_interval_ticks: u16,
+    ) {
+        self.entries
+            .entry((entity, component))
+            .or_default()
+            .min_interval = Some(min_interval_ticks.max(1));
+    }
+
+    /// Restores the entity default while preserving committed send history.
+    pub fn clear_min_send_interval(&mut self, entity: EntityKey, component: ComponentId) {
+        if let Some(entry) = self.entries.get_mut(&(entity, component)) {
+            entry.min_interval = None;
+        }
+    }
+
+    /// Sets a default for all components without an explicit override.
+    pub fn set_entity_min_send_interval(&mut self, entity: EntityKey, ticks: u16) {
+        self.entity_intervals.insert(entity, ticks.max(1));
+    }
+
+    /// Removes the default for an entity.
+    pub fn clear_entity_min_send_interval(&mut self, entity: EntityKey) {
+        self.entity_intervals.remove(&entity);
+    }
+
+    // Read the pending debt and committed clock in one map lookup. A host rewind
+    // starts a new interval instead of holding the record until the old tick catches up.
+    fn projection(&self, cand: PriorityCandidate, tick: CompletedTick) -> (u32, u32, bool) {
+        let Some(entry) = self.entries.get(&(cand.entity, cand.component)) else {
+            return (0, 0, false);
+        };
+        let cooling_down = entry.last_sent_tick.is_some_and(|last| {
+            let interval = entry
+                .min_interval
+                .or_else(|| self.entity_intervals.get(&cand.entity).copied())
+                .unwrap_or(1);
+            interval > 1
+                && tick
+                    .get()
+                    .checked_sub(last.get())
+                    .is_some_and(|elapsed| elapsed < u64::from(interval))
+        });
+        (entry.accumulated, entry.ticks_unsent, cooling_down)
     }
 
     /// Pre-reserves scratch scheduling capacity so warm ticks perform zero allocations.
@@ -568,16 +650,22 @@ impl PriorityAccumulator {
     /// sent candidates to zero.
     fn commit_deferred_and_sent(
         &mut self,
-        unique_candidates: &[PriorityCandidate],
+        ranked: &[RankedCandidate],
+        tick: CompletedTick,
         sent_metas: &[SentRecordMeta],
     ) {
-        for cand in unique_candidates {
+        for item in ranked {
+            let cand = item.candidate;
             let key = (cand.entity, cand.component);
             let was_sent = sent_metas
                 .iter()
                 .any(|m| m.entity == cand.entity && m.component == cand.component);
             if was_sent {
+                if self.entity_intervals.contains_key(&cand.entity) {
+                    self.entries.entry(key).or_default();
+                }
                 if let Some(entry) = self.entries.get_mut(&key) {
+                    entry.last_sent_tick = Some(tick);
                     entry.accumulated = 0;
                     entry.ticks_unsent = 0;
                 }
@@ -606,17 +694,12 @@ impl PriorityAccumulator {
             .map(|e| (e.accumulated, e.ticks_unsent))
     }
 
-    /// Drops all accumulator entries belonging to an exited/despawned entity in `O(log N + K)`
-    /// via compound key range scanning rather than scanning all unrelated entities.
+    /// Drops all accumulator entries belonging to an exited/despawned entity using
+    /// a compound key range and no temporary allocation.
     pub fn clear_entity(&mut self, entity: EntityKey) {
-        let mut to_remove = Vec::new();
-        for (&key, _) in self
-            .entries
-            .range((entity, ComponentId(0))..=(entity, ComponentId(u64::MAX)))
-        {
-            to_remove.push(key);
-        }
-        for key in to_remove {
+        self.entity_intervals.remove(&entity);
+        let range = (entity, ComponentId(0))..=(entity, ComponentId(u64::MAX));
+        while let Some((&key, _)) = self.entries.range(range.clone()).next() {
             self.entries.remove(&key);
         }
     }
@@ -672,7 +755,7 @@ fn dedup_candidates_in_place(cands: &mut Vec<PriorityCandidate>) {
 }
 
 /// Summary of one MTU-bounded state batch datagram produced by [`MtuStateDatagramPacker`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct PackedBatchSummary {
     /// Monotonic batch ID registered in `PeerReplicationState` (`0` if zero records were packed).
     pub batch_id: u32,
@@ -702,6 +785,7 @@ struct RankedCandidate {
     candidate: PriorityCandidate,
     group: u32,
     rank: (u32, u32),
+    throttled: bool,
 }
 
 impl RankedCandidate {
@@ -723,7 +807,7 @@ pub struct MtuStateDatagramPacker {
     candidates_scratch: Vec<PriorityCandidate>,
     ranked: Vec<RankedCandidate>,
     group_bytes: Vec<u8>,
-    prepared_binding: Option<(PeerId, u32)>,
+    prepared_binding: Option<(PeerId, u32, CompletedTick)>,
     deferred_ready: bool,
 }
 
@@ -827,6 +911,8 @@ impl MtuStateDatagramPacker {
         )
     }
 
+    /// A group waits for every dirty member's interval unless one requires an immediate
+    /// baseline, view transition or sleep fence. In that case the whole dirty group is due.
     /// Packs all dirty records with the same nonzero group ID atomically, including
     /// when the batch falls back to full keys. Group zero schedules each record independently.
     #[allow(clippy::too_many_arguments)]
@@ -864,19 +950,32 @@ impl MtuStateDatagramPacker {
     fn rank_units(
         &mut self,
         priority: &PriorityAccumulator,
+        peer: &PeerReplicationState,
+        shadow: &ShadowTable,
+        tick: CompletedTick,
         group_of: impl Fn(EntityKey, ComponentId) -> u32,
     ) {
         self.ranked.clear();
         let mut grouped = false;
         for &candidate in &self.candidates_scratch {
-            let (score, ticks) = priority
-                .inspect(candidate.entity, candidate.component)
-                .unwrap_or_default();
+            let (score, ticks, throttled) = priority.projection(candidate, tick);
             let group = group_of(candidate.entity, candidate.component);
+            if group == 0
+                && throttled
+                && !peer.requires_immediate_send(
+                    shadow,
+                    candidate.entity,
+                    candidate.component,
+                    candidate.view,
+                )
+            {
+                continue;
+            }
             grouped |= group != 0;
             self.ranked.push(RankedCandidate {
                 candidate,
                 group,
+                throttled: group != 0 && throttled,
                 rank: (
                     score.saturating_add(candidate.base_relevance.max(1)),
                     ticks.saturating_add(1),
@@ -886,14 +985,20 @@ impl MtuStateDatagramPacker {
         if grouped {
             self.ranked.sort_unstable_by_key(|item| item.group);
             for unit in self.ranked.chunk_by_mut(RankedCandidate::same_unit) {
-                if unit.len() > 1
-                    && let Some(best) = unit.iter().map(|item| item.rank).max()
-                {
+                // Throttle the whole dirty group unless a member requires an immediate send.
+                let wait = unit.iter().any(|item| item.throttled)
+                    && !unit.iter().any(|item| {
+                        let c = item.candidate;
+                        peer.requires_immediate_send(shadow, c.entity, c.component, c.view)
+                    });
+                if let Some(best) = unit.iter().map(|item| item.rank).max() {
                     for item in unit {
                         item.rank = best;
+                        item.throttled = wait;
                     }
                 }
             }
+            self.ranked.retain(|item| !item.throttled);
         }
         self.ranked.sort_unstable_by_key(|item| {
             (
@@ -940,20 +1045,15 @@ impl MtuStateDatagramPacker {
             cand.view != ViewMask::NONE
                 && peer.needs_send(shadow, cand.entity, cand.component, cand.view)
         });
-        if self.candidates_scratch.is_empty() {
-            return Ok(PackedBatchSummary {
-                batch_id: 0,
-                record_count: 0,
-                bytes_written: 0,
-                deferred_count: 0,
-                oversized_count: 0,
-            });
+        self.rank_units(priority, peer, shadow, tick, group_of);
+        if self.ranked.is_empty() {
+            return Ok(PackedBatchSummary::default());
         }
 
         let mtu = max_unreliable_payload.min(out_buf.len());
         if mtu < STATE_BATCH_HEADER_BYTES {
             self.deferred_ready = true;
-            let count = self.candidates_scratch.len();
+            let count = self.ranked.len();
             return Ok(PackedBatchSummary {
                 batch_id: 0,
                 record_count: 0,
@@ -965,12 +1065,12 @@ impl MtuStateDatagramPacker {
 
         // Choose a single wire format for the entire batch before scheduling groups.
         let compact = scoped.filter(|scope| {
-            self.candidates_scratch.iter().all(|cand| {
+            self.ranked.iter().all(|item| {
+                let cand = item.candidate;
                 scope.slot_for(cand.entity).is_some()
                     && schemas.compact_index(cand.component).is_some()
             })
         });
-        self.rank_units(priority, group_of);
         let mut cursor = STATE_BATCH_HEADER_BYTES;
         let max_single_budget = mtu - STATE_BATCH_HEADER_BYTES;
         let min_prefix = if compact.is_some() {
@@ -1112,7 +1212,7 @@ impl MtuStateDatagramPacker {
             h[6..14].copy_from_slice(&tick.get().to_le_bytes());
             hdr.copy_from_slice(&h);
         }
-        self.prepared_binding = Some((peer.peer(), batch_id));
+        self.prepared_binding = Some((peer.peer(), batch_id, tick));
         self.deferred_ready = true;
 
         Ok(PackedBatchSummary {
@@ -1132,7 +1232,7 @@ impl MtuStateDatagramPacker {
         peer: &mut PeerReplicationState,
         priority: &mut PriorityAccumulator,
     ) -> Result<u32, ReplicationError> {
-        let Some((expected_peer, expected_batch_id)) = self.prepared_binding else {
+        let Some((expected_peer, expected_batch_id, tick)) = self.prepared_binding else {
             return Ok(0);
         };
         if peer.peer() != expected_peer || peer.peek_next_batch_id() != expected_batch_id {
@@ -1140,7 +1240,7 @@ impl MtuStateDatagramPacker {
             return Err(ReplicationError::PreparedBatchMismatch);
         }
         let batch_id = peer.record_sent_batch_slice(&self.metas_scratch)?;
-        priority.commit_deferred_and_sent(&self.candidates_scratch, &self.metas_scratch);
+        priority.commit_deferred_and_sent(&self.ranked, tick, &self.metas_scratch);
         self.prepared_binding = None;
         self.deferred_ready = false;
         self.metas_scratch.clear();
@@ -1152,7 +1252,7 @@ impl MtuStateDatagramPacker {
     /// without consuming a `SentBatchRing` slot.
     pub fn commit_deferred_only(&mut self, priority: &mut PriorityAccumulator) {
         if self.deferred_ready && self.prepared_binding.is_none() {
-            priority.commit_deferred_and_sent(&self.candidates_scratch, &[]);
+            priority.commit_deferred_and_sent(&self.ranked, CompletedTick(0), &[]);
             self.deferred_ready = false;
             self.candidates_scratch.clear();
         }

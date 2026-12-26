@@ -81,7 +81,7 @@ pub struct SentRecordMeta {
     shadow_slot: Option<ShadowSlot>,
 }
 
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct PeerBaselineEntry {
     baseline: PeerBaseline,
     shadow_slot: Option<ShadowSlot>,
@@ -105,7 +105,7 @@ impl PeerBaselineEntry {
     }
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct SentBatchSlot {
     batch_id: Option<u32>,
     records: Vec<SentRecordMeta>,
@@ -117,7 +117,7 @@ pub const MAX_RECORDS_PER_STATE_BATCH: usize = 64;
 
 /// Per-peer replication tracker managing baselines, view promotion/demotion, O(64) in-place
 /// stale-ACK invalidation, sleeping final-state debt, and 64-slot `SentBatchRing` resolution (ADR-0004).
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct PeerReplicationState {
     peer: PeerId,
     baselines: BTreeMap<(EntityKey, ComponentId), PeerBaselineEntry>,
@@ -215,6 +215,32 @@ impl PeerReplicationState {
         } else if !entry.is_sleeping || acked_rev >= entry.sleep_enter_rev {
             self.sleeping_debt.remove(&key);
         }
+    }
+
+    /// A rate cap must never delay baseline repair, a view transition or a sleep fence.
+    pub(crate) fn requires_immediate_send(
+        &self,
+        shadow: &ShadowTable,
+        entity: EntityKey,
+        component: ComponentId,
+        view: ViewMask,
+    ) -> bool {
+        let Some(entry) = self.baselines.get(&(entity, component)) else {
+            return true;
+        };
+        let base = entry.baseline;
+        let Some(handle) = base.acked_history else {
+            return true;
+        };
+        if !entry.covers_view(view) {
+            return true;
+        }
+        shadow
+            .resolve_entry(entity, component, entry.shadow_slot)
+            .is_none_or(|(_, state)| {
+                (state.is_sleeping && state.sleep_enter_rev > base.acked_rev)
+                    || state.lookup_history(handle).is_none()
+            })
     }
 
     /// Returns whether `(entity, component)` needs transmission under `current_view` (due to

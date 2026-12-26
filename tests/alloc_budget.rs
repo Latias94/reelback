@@ -387,6 +387,48 @@ fn check_baryx3d_warm_cow_and_sleeping_reconcile_zero_alloc() {
     );
 }
 
+fn check_spatial_grid_zero_alloc() {
+    use reelback::core::DualRadiusInterest;
+    use reelback::{SpatialGridConfig, SpatialGridInterest, SpatialPos};
+    let mut grid = SpatialGridInterest::new(SpatialGridConfig {
+        cell_size: 10,
+        max_entities: 64,
+        max_query_cells: 512,
+    })
+    .unwrap();
+    let mut scope = ScopedEntities::new();
+    let keys: Vec<_> = (1..=64)
+        .map(|i| EntityKey::new(NetworkEntityId::new(i).unwrap(), 0))
+        .collect();
+    for &key in &keys {
+        scope.on_enter_or_update(key, ViewMask::PUBLIC);
+        grid.upsert_entity(key, SpatialPos::default()).unwrap();
+    }
+    let mut out = Vec::with_capacity(keys.len());
+    let policy = DualRadiusInterest::new(400, 900);
+    let (_, count, bytes) = measure_allocs(|| {
+        for step in 0..128 {
+            let center = SpatialPos::xz(-step * 31, step * 7);
+            for (i, &key) in keys.iter().enumerate() {
+                grid.upsert_entity(
+                    key,
+                    SpatialPos::xyz(center.x + i as i64 % 16, i as i64 % 8, center.z),
+                )
+                .unwrap();
+            }
+            assert!(grid.remove_entity(keys[0]));
+            grid.upsert_entity(keys[0], center).unwrap();
+            grid.upsert_entity(keys[0], center).unwrap();
+            grid.query_hysteresis_into(center, &policy, &scope, &mut out)
+                .unwrap();
+            assert_eq!(out.len(), 64);
+            grid.query_radius_into(center, 20, &mut out).unwrap();
+            assert_eq!(out.len(), 64);
+        }
+    });
+    assert_eq!((count, bytes), (0, 0));
+}
+
 fn check_iris_fanout_warm_zero_alloc() {
     let schema = ComponentSchema::new("HotTransform", 1, &HOT_SCHEMA_FIELDS).unwrap();
     let comp_id = schema.id();
@@ -796,6 +838,7 @@ fn check_room_warm_empty_poll_and_tick_alloc_budget() {
     server
         .upsert_component(e1, comp_id, CompletedTick(1), &w, false)
         .unwrap();
+    server.set_min_send_interval(e1, comp_id, 64);
     // Warm spawn + ACK + clean baseline.
     for tick in 1..=4u64 {
         let now = Timestamp::from_millis(16 + tick * 16);
@@ -853,6 +896,31 @@ fn check_room_warm_empty_poll_and_tick_alloc_budget() {
             assert_eq!(sent, 0);
             let _ = client.poll(now, PollBudget::default(), &mut c_evs);
         }
+        // Keep moving while the last accepted baseline is inside the send interval.
+        for tick in 21..=28u64 {
+            let w = pack_hot_words([1024 + tick as i64, 512, 0], 100, 10);
+            server
+                .upsert_component(e1, comp_id, CompletedTick(tick), &w, false)
+                .unwrap();
+            let sent = server
+                .broadcast_tick(
+                    CompletedTick(tick),
+                    Timestamp::from_millis(100 + tick * 16),
+                    |_, _, vis, cands| {
+                        vis.push((e1, ViewMask::PUBLIC));
+                        cands.push(PriorityCandidate {
+                            entity: e1,
+                            component: comp_id,
+                            view: ViewMask::PUBLIC,
+                            base_relevance: 1000,
+                            spawn_gen: 0,
+                        });
+                    },
+                    &mut noop,
+                )
+                .unwrap();
+            assert_eq!(sent, 0);
+        }
     });
     assert_eq!(
         allocs, 0,
@@ -867,6 +935,7 @@ fn all_hot_paths_are_zero_allocation() {
     check_borrowed_history_and_replay();
     check_wire_bitcodec_schema_and_fast_ack_zero_alloc();
     check_shadow_table_warm_upsert_zero_alloc();
+    check_spatial_grid_zero_alloc();
     check_iris_fanout_warm_zero_alloc();
     check_m4_priority_packer_decode_and_interp_zero_alloc();
     check_baryx3d_warm_cow_and_sleeping_reconcile_zero_alloc();
