@@ -295,9 +295,7 @@ impl SharedWsStats {
 
     fn drop_expired(&self, message: &OutboundMessage) -> bool {
         if message.lane == Lane::UnreliableFast
-            && message
-                .deadline
-                .is_some_and(|deadline| deadline.as_micros() < self.clock.load(Ordering::Acquire))
+            && message.is_expired(Timestamp::from_micros(self.clock.load(Ordering::Acquire)))
         {
             self.application_drops.fetch_add(1, Ordering::Relaxed);
             return true;
@@ -504,13 +502,16 @@ impl WsDriverCore {
                 error: SendError::NotConnected,
             });
         }
-        if handle.stats.drop_expired(&message) {
-            return Ok(());
-        }
         let max_len = match message.lane {
             Lane::UnreliableFast => handle.limits.max_unreliable_payload,
             Lane::ReliableBulk | Lane::ReliableOrdered => handle.limits.max_reliable_message,
         };
+        if message.lane == Lane::UnreliableFast && max_len == 0 {
+            return Err(RejectedMessage {
+                message,
+                error: SendError::UnsupportedLane,
+            });
+        }
         if message.payload.len() > max_len {
             let actual = message.payload.len();
             return Err(RejectedMessage {
@@ -520,6 +521,9 @@ impl WsDriverCore {
                     maximum: max_len,
                 },
             });
+        }
+        if handle.stats.drop_expired(&message) {
+            return Ok(());
         }
 
         if message.lane == Lane::UnreliableFast && message.is_replaceable_snapshot {

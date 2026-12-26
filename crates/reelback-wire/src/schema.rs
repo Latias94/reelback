@@ -302,6 +302,8 @@ pub struct FieldDesc {
     pub residual_bits: u8,
     /// Zero preserves the legacy fingerprint.
     pub semantic_tag: u64,
+    /// Index of the Boolean presence field for an optional payload.
+    pub optional_presence_field: Option<u8>,
 }
 
 impl FieldDesc {
@@ -314,7 +316,15 @@ impl FieldDesc {
             view_mask: ViewMask::ALL,
             residual_bits: 0,
             semantic_tag: 0,
+            optional_presence_field: None,
         }
+    }
+
+    /// Marks a payload as guarded by an earlier Boolean in the same view.
+    #[must_use]
+    pub const fn with_optional_presence_index(mut self, index: u8) -> Self {
+        self.optional_presence_field = Some(index);
+        self
     }
 
     /// Sets the observer view mask (`SendTypeOptimization`).
@@ -356,7 +366,6 @@ pub struct ComponentSchema {
     word_count: u16,
     max_full_bits: u32,
     entity_ref_mask: u64,
-    optional_ref_mask: u64,
     /// Bitmask of fields that have unused high bits requiring masking in `mask_unused_high_bits`.
     partial_word_mask: u64,
 }
@@ -380,7 +389,6 @@ impl ComponentSchema {
         // the complete record encoded by `encode_component_full`.
         let mut max_full_bits = 2u32;
         let mut entity_ref_mask = 0u64;
-        let mut optional_ref_mask = 0u64;
         let mut partial_word_mask = 0u64;
 
         let mut hasher = blake3::Hasher::new_derive_key("reelback.schema.v1");
@@ -475,17 +483,20 @@ impl ComponentSchema {
                 .ok_or(EncodeError::InvalidSchema)?;
             if matches!(field.kind, FieldKind::EntityRef) {
                 entity_ref_mask |= bit;
-                // The derive expands Option<T> into adjacent name_present/name_value fields.
-                if let Some(base) = field.name.strip_suffix("_value")
-                    && let Some(flag) = idx.checked_sub(1).and_then(|i| fields.get(i))
-                    && flag.name.strip_suffix("_present") == Some(base)
-                    && matches!(flag.kind, FieldKind::Bool)
+            }
+            if let Some(index) = field.optional_presence_field {
+                let flag = fields
+                    .get(..idx)
+                    .and_then(|prefix| prefix.get(usize::from(index)))
+                    .ok_or(EncodeError::InvalidSchema)?;
+                if !matches!(flag.kind, FieldKind::Bool)
+                    || flag.view_mask != field.view_mask
+                    || flag.optional_presence_field.is_some()
                 {
-                    if flag.view_mask != field.view_mask {
-                        return Err(EncodeError::InvalidSchema);
-                    }
-                    optional_ref_mask |= bit;
+                    return Err(EncodeError::InvalidSchema);
                 }
+                hasher.update(b"reelback.optional.v1");
+                hasher.update(&[index]);
             }
             hasher.update(&(field.name.len() as u32).to_le_bytes());
             hasher.update(field.name.as_bytes());
@@ -514,7 +525,6 @@ impl ComponentSchema {
             word_count,
             max_full_bits,
             entity_ref_mask,
-            optional_ref_mask,
             partial_word_mask,
         })
     }
@@ -633,10 +643,17 @@ impl ComponentSchema {
             let off = self
                 .field_word_offset(idx)
                 .ok_or(EncodeError::InvalidSchema)?;
-            if self.optional_ref_mask & (1u64 << idx) != 0
-                && off.checked_sub(1).and_then(|i| words.get(i)) != Some(&1)
+            if let Some(index) = self
+                .fields
+                .get(idx)
+                .and_then(|field| field.optional_presence_field)
             {
-                continue;
+                let flag = self
+                    .field_word_offset(usize::from(index))
+                    .ok_or(EncodeError::InvalidSchema)?;
+                if words.get(flag) != Some(&1) {
+                    continue;
+                }
             }
             let lo = *words.get(off).ok_or(EncodeError::WordCountMismatch)?;
             let hi = *words.get(off + 1).ok_or(EncodeError::WordCountMismatch)?;

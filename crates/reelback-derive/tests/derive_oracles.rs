@@ -763,6 +763,7 @@ fn optional_scalar_gates_and_positive_cell_origin() {
     Inputs::default().encode_shadow(&mut words).unwrap();
     assert_eq!(words, [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 10 << 12, 0]);
     let schema = Inputs::component_schema().unwrap();
+    assert_eq!(schema.fields()[7].optional_presence_field, Some(6));
     words[7] = 42;
     let mut refs = [0];
     assert_eq!(schema.collect_entity_refs(&words, &mut refs), Ok(0));

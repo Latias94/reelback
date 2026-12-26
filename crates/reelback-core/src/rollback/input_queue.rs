@@ -396,6 +396,18 @@ impl PeerInputAckState {
         self.apply_ack(ack);
     }
 
+    pub(crate) fn next_reliable_frame(&self, floor: BeforeFrame) -> Option<BeforeFrame> {
+        let floor = floor.max(self.window_origin.unwrap_or_default());
+        let mut next = floor;
+        if let Some(prior) = self.last_sent_reliable.max(self.contiguous_through) {
+            next = next.max(prior.checked_add(1)?);
+        }
+        while self.is_acked(floor, next) {
+            next = next.checked_add(1)?;
+        }
+        Some(next)
+    }
+
     /// Advances the reliable-stream send cursor strictly after `try_send` succeeds on `ReliableFallback`.
     pub fn mark_reliable_sent(&mut self, frame: BeforeFrame) {
         if self.last_sent_reliable.is_none_or(|cur| frame > cur) {
@@ -506,19 +518,9 @@ pub fn pack_adaptive_input_bundle_into<'a, I>(
     let floor_frame = floor_frame.max(peer_ack.window_origin.unwrap_or_default());
     if is_reliable_fallback {
         // Never hand off a higher frame while an earlier unsent slot is empty.
-        let mut next = floor_frame;
-        if let Some(prior) = peer_ack.last_sent_reliable.max(peer_ack.contiguous_through) {
-            let Some(after) = prior.checked_add(1) else {
-                return;
-            };
-            next = next.max(after);
-        }
-        while peer_ack.is_acked(floor_frame, next) {
-            let Some(after) = next.checked_add(1) else {
-                return;
-            };
-            next = after;
-        }
+        let Some(next) = peer_ack.next_reliable_frame(floor_frame) else {
+            return;
+        };
         if let Some(input) = local_history.get(&next) {
             out.push((next, input));
         }

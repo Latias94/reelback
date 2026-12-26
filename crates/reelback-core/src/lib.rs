@@ -121,13 +121,7 @@ pub mod diagnostics;
 pub mod fallback;
 pub mod identity;
 pub mod interp;
-#[path = "memory_transport.rs"]
-mod memory_queues;
-/// In-process transport drivers with the same deadline rules in both directions.
-pub mod memory_transport {
-    pub use crate::memory_queues::InMemoryConfig;
-    pub use crate::transport::{InMemoryClientDriver, InMemoryConnector, InMemoryServerDriver};
-}
+pub mod memory_transport;
 pub mod priority;
 pub mod relay;
 pub mod replication;

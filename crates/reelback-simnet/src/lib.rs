@@ -766,6 +766,7 @@ impl TransportDriver for SimDriver {
         message: OutboundMessage,
     ) -> Result<(), RejectedMessage> {
         let mut w = self.world.borrow_mut();
+        let now = w.now;
         let Some(ep) = w.endpoints.get_mut(self.endpoint_id) else {
             return Err(RejectedMessage {
                 message,
@@ -809,6 +810,10 @@ impl TransportDriver for SimDriver {
             });
         }
 
+        if message.lane == Lane::UnreliableFast && message.is_expired(now) {
+            link.application_drops = link.application_drops.saturating_add(1);
+            return Ok(());
+        }
         let queued = link.total_queued_bytes();
         // WebSocket / TCP ReliableFallback backpressure: drop ONLY Lane 0 replaceable snapshots!
         if link.profile.reliable_fallback_mode
@@ -898,6 +903,7 @@ impl TransportDriver for SimDriver {
             w.now = now;
         }
 
+        let now = w.now;
         let mut to_deliver = core::mem::take(&mut w.scheduled);
         let mut rng = w.rng;
         let Some(ep) = w.endpoints.get_mut(self.endpoint_id) else {
@@ -909,10 +915,7 @@ impl TransportDriver for SimDriver {
             link.pending_bytes = [0; 3];
             for msg in outbound.drain(..) {
                 // Expire past-deadline UnreliableFast datagrams before sending.
-                if msg.lane == Lane::UnreliableFast
-                    && !link.profile.reliable_fallback_mode
-                    && msg.deadline.is_some_and(|dl| now > dl)
-                {
+                if msg.lane == Lane::UnreliableFast && msg.is_expired(now) {
                     link.application_drops = link.application_drops.saturating_add(1);
                     continue;
                 }

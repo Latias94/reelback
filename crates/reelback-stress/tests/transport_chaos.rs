@@ -781,7 +781,7 @@ fn replicate(
                         component,
                         view: ViewMask::PUBLIC,
                         base_relevance: 100,
-                        spawn_gen: 1,
+                        spawn_gen: 0,
                     });
                 }
             },
@@ -1038,7 +1038,9 @@ fn churn_udp() {
     }
 }
 
-fn churn_sse() {
+// Keep the OS loopback requirement independent of the deterministic churn checks.
+#[test]
+fn soak_sse_loopback_slot_retirement() {
     use std::io::{BufRead, BufReader, Read, Write};
     use std::net::{Shutdown, TcpStream};
     // Reuse twenty slots in waves. EOF synchronizes with each worker releasing its slot.
@@ -1080,7 +1082,6 @@ fn soak_high_churn_slot_retirement_and_memory_flatness() {
     check_slot_retirement();
     churn_memory_rooms();
     churn_udp();
-    churn_sse();
 }
 
 #[test]

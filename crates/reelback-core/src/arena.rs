@@ -2,10 +2,11 @@
 //! player slot. Bind transport sessions explicitly before accepting peer data.
 use crate::{
     AdvanceOutcome, BeforeFrame, CompletedTick, DesyncPolicy, DesyncReport, DisconnectReason,
-    FastAckMessage, InputBundleLimits, InputPredictor, Lane, NoopTelemetrySink, OutboundMessage,
-    PeerInputAckState, PollBudget, PollOutcome, RollbackAbort, RollbackBackend, RollbackSession,
-    SendError, SessionId, SessionMode, SessionStatus, SubmitInputError, Timestamp, TransportDriver,
-    TransportEvent, UnreliableCapability, pack_adaptive_input_bundle_into,
+    FastAckMessage, InputBundleLimits, InputPredictor, InsertInputOutcome, Lane, NoopTelemetrySink,
+    OutboundMessage, PeerInputAckState, PollBudget, PollOutcome, RemoteInputError, RollbackAbort,
+    RollbackBackend, RollbackSession, SendError, SessionId, SessionMode, SessionStatus,
+    SubmitInputError, Timestamp, TransportDriver, TransportEvent, UnreliableCapability,
+    pack_adaptive_input_bundle_into,
 };
 use alloc::{collections::BTreeMap, vec, vec::Vec};
 use reelback_wire::{DecodeError, EncodeError};
@@ -98,6 +99,8 @@ pub enum ArenaRoomEvent<E> {
 pub enum ArenaRoomError {
     /// Invalid, occupied or local player slot.
     InvalidBinding,
+    /// The peer needs a checkpoint because required inputs have already been trimmed.
+    NeedsResync,
     /// Only initialized deterministic rollback sessions can advance.
     InvalidSession,
     /// Failed to submit the requested local input.
@@ -112,11 +115,12 @@ pub enum ArenaRoomError {
     Desync(DesyncPolicy),
 }
 
-enum PeerState {
+enum PeerState<I> {
     AwaitingBinding(Vec<Vec<u8>>),
-    Bound(Peer),
+    Bound(Peer<I>),
 }
-struct Peer {
+struct Peer<I> {
+    future: BTreeMap<BeforeFrame, I>,
     recovery_inputs: Vec<Vec<u8>>,
     player: usize,
     ack: PeerInputAckState,
@@ -132,7 +136,7 @@ pub struct ArenaRoom<D, B: RollbackBackend, P, E = ()> {
     predictor: P,
     default_input: B::Input,
     desired_redundancy: u8,
-    peers: BTreeMap<SessionId, PeerState>,
+    peers: BTreeMap<SessionId, PeerState<B::Input>>,
     abort: Option<RollbackAbort<B::Error>>,
     deferred: Vec<ArenaRoomEvent<B::Error>>,
     live: Vec<u8>,
@@ -229,6 +233,7 @@ where
                 crate::RollbackAbortReason::InvalidBridgeInputs,
             ));
         }
+        let previous_basis = self.session.basis();
         let frame = self
             .session
             .apply_portable_checkpoint(backend, bytes, anchor, delay, telemetry)?;
@@ -238,7 +243,18 @@ where
                 PeerState::Bound(p) => {
                     recovery.extend(p.recovery_inputs.drain(..).map(|packet| (id, packet)));
                     p.samples.clear();
+                    let same_basis = previous_basis == self.session.basis();
+                    p.future.retain(|&f, _| same_basis && f >= frame);
+                    let cursor = p.ack.last_sent_reliable;
                     p.ack = PeerInputAckState::default();
+                    if same_basis
+                        && self
+                            .driver
+                            .capabilities(id)
+                            .is_some_and(|c| c.unreliable == UnreliableCapability::ReliableFallback)
+                    {
+                        p.ack.last_sent_reliable = cursor;
+                    }
                     p.last_digest = None;
                 }
                 PeerState::AwaitingBinding(packets) => {
@@ -253,6 +269,7 @@ where
             self.receive(id, &packet, &mut events);
         }
         self.deferred = events;
+        self.retry_future();
         self.decoded.clear();
         self.abort = None;
         Ok(frame)
@@ -286,9 +303,20 @@ where
         {
             return Err(ArenaRoomError::InvalidBinding);
         }
+        if self
+            .driver
+            .capabilities(session_id)
+            .is_some_and(|c| c.unreliable == UnreliableCapability::ReliableFallback)
+            && self
+                .session
+                .was_local_frame_trimmed(self.session.input_window_origin())
+        {
+            return Err(ArenaRoomError::NeedsResync);
+        }
         let prior = self.peers.insert(
             session_id,
             PeerState::Bound(Peer {
+                future: BTreeMap::new(),
                 recovery_inputs: Vec::new(),
                 player: player_idx,
                 ack: PeerInputAckState::default(),
@@ -323,6 +351,7 @@ where
         budget: PollBudget,
         out: &mut Vec<ArenaRoomEvent<B::Error>>,
     ) -> PollOutcome {
+        self.retry_future();
         out.append(&mut self.deferred);
         if let Some(abort) = self.abort.take() {
             out.push(ArenaRoomEvent::RollbackAborted(abort));
@@ -369,6 +398,80 @@ where
         self.compare_samples(out);
         self.driver.flush(now);
         outcome
+    }
+
+    fn send_ack(
+        session: &RollbackSession<B::Snapshot, B::Input, E>,
+        driver: &mut D,
+        id: SessionId,
+        player: usize,
+        epoch: u32,
+        out: &mut Vec<ArenaRoomEvent<B::Error>>,
+    ) {
+        if let Some(ack) = session.build_input_ack_for(player, epoch)
+            && let Ok(msg) = ack.into_fast_message()
+        {
+            let mut bytes = vec![
+                WIRE_TAG_ARENA_INPUT_ACK,
+                session.config().local_player as u8,
+            ];
+            bytes.extend_from_slice(&session.input_window_origin().get().to_le_bytes());
+            bytes.extend_from_slice(&msg.payload);
+            if let Err(rejected) = driver.try_send(id, OutboundMessage::fast_input(bytes, None)) {
+                out.push(ArenaRoomEvent::AckRejected(id, rejected.error));
+            }
+        }
+    }
+
+    // Retry in frame order. The first future miss fences all later frames.
+    fn retry_future(&mut self) {
+        if !matches!(
+            self.session.status(),
+            SessionStatus::Running | SessionStatus::WaitingForInputs
+        ) {
+            return;
+        }
+        let epoch = self.timeline_epoch();
+        self.peers.retain(|&id, state| {
+            let PeerState::Bound(peer) = state else {
+                return true;
+            };
+            let mut inserted = false;
+            while let Some((&frame, input)) = peer.future.first_key_value() {
+                match self
+                    .session
+                    .try_receive_remote_input(peer.player, frame, input.clone())
+                {
+                    Ok(InsertInputOutcome::Inserted { mispredicted }) => {
+                        inserted = true;
+                        self.deferred.push(ArenaRoomEvent::RemoteInputReceived {
+                            player_idx: peer.player,
+                            frame,
+                            mispredicted,
+                        });
+                    }
+                    Err(RemoteInputError::OutOfWindow) => break,
+                    Err(RemoteInputError::ConflictingDuplicate) => {
+                        self.driver
+                            .disconnect(id, DisconnectReason::TransportFault(409));
+                        return false;
+                    }
+                    _ => {}
+                }
+                peer.future.pop_first();
+            }
+            if inserted {
+                Self::send_ack(
+                    &self.session,
+                    &mut self.driver,
+                    id,
+                    peer.player,
+                    epoch,
+                    &mut self.deferred,
+                );
+            }
+            true
+        });
     }
 
     fn receive(&mut self, id: SessionId, packet: &[u8], out: &mut Vec<ArenaRoomEvent<B::Error>>) {
@@ -418,31 +521,50 @@ where
                 {
                     return;
                 };
+                let reliable = self
+                    .driver
+                    .capabilities(id)
+                    .is_some_and(|c| c.unreliable == UnreliableCapability::ReliableFallback);
+                let player = peer.player;
                 for (frame, input) in self.decoded.drain(..) {
-                    let mispredicted = self.session.receive_remote_input(peer.player, frame, input);
-                    out.push(ArenaRoomEvent::RemoteInputReceived {
-                        player_idx: peer.player,
-                        frame,
-                        mispredicted,
-                    });
+                    let fault = if let Some(prior) = peer.future.get(&frame) {
+                        if prior == &input {
+                            continue;
+                        }
+                        409
+                    } else {
+                        // Only stream inputs may need a second delivery attempt.
+                        let retry = (reliable && frame >= self.session.current_frame())
+                            .then(|| input.clone());
+                        match self.session.try_receive_remote_input(player, frame, input) {
+                            Ok(InsertInputOutcome::Inserted { mispredicted }) => {
+                                out.push(ArenaRoomEvent::RemoteInputReceived {
+                                    player_idx: player,
+                                    frame,
+                                    mispredicted,
+                                });
+                                continue;
+                            }
+                            Err(RemoteInputError::OutOfWindow) => {
+                                let Some(input) = retry else {
+                                    continue;
+                                };
+                                if peer.future.len() < MAX_EARLY_PACKETS {
+                                    peer.future.insert(frame, input);
+                                    continue;
+                                }
+                                413
+                            }
+                            Err(RemoteInputError::ConflictingDuplicate) => 409,
+                            _ => continue,
+                        }
+                    };
+                    self.peers.remove(&id);
+                    self.driver
+                        .disconnect(id, DisconnectReason::TransportFault(fault));
+                    return;
                 }
-                if let Some(ack) = self.session.build_input_ack_for(peer.player, epoch)
-                    && let Ok(msg) = ack.into_fast_message()
-                {
-                    let mut bytes = vec![
-                        WIRE_TAG_ARENA_INPUT_ACK,
-                        self.session.config().local_player as u8,
-                    ];
-                    bytes
-                        .extend_from_slice(&self.session.input_window_origin().get().to_le_bytes());
-                    bytes.extend_from_slice(&msg.payload);
-                    if let Err(rejected) = self
-                        .driver
-                        .try_send(id, OutboundMessage::fast_input(bytes, None))
-                    {
-                        out.push(ArenaRoomEvent::AckRejected(id, rejected.error));
-                    }
-                }
+                Self::send_ack(&self.session, &mut self.driver, id, player, epoch, out);
             }
             WIRE_TAG_ARENA_INPUT_ACK => {
                 let Some((origin, rest)) = rest.split_first_chunk() else {
@@ -542,6 +664,10 @@ where
         local_input: B::Input,
         now: Timestamp,
     ) -> Result<AdvanceOutcome, ArenaRoomError> {
+        if let Err(abort) = self.session.require_plain_api() {
+            self.abort.get_or_insert(abort);
+            return Err(ArenaRoomError::RollbackAborted);
+        }
         let result = self.advance(backend, local_input, RollbackSession::execute_advance);
         self.driver.flush(now);
         result
@@ -593,6 +719,21 @@ where
             )
         {
             return Err(ArenaRoomError::InvalidSession);
+        }
+        self.retry_future();
+        for (&id, state) in &self.peers {
+            if let PeerState::Bound(peer) = state
+                && self
+                    .driver
+                    .capabilities(id)
+                    .is_some_and(|c| c.unreliable == UnreliableCapability::ReliableFallback)
+                && peer
+                    .ack
+                    .next_reliable_frame(self.session.input_window_origin())
+                    .is_some_and(|f| self.session.was_local_frame_trimmed(f))
+            {
+                return Err(ArenaRoomError::NeedsResync);
+            }
         }
         let target = self
             .session

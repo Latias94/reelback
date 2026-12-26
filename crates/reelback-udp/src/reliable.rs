@@ -606,6 +606,11 @@ pub(crate) struct ReliableLaneState {
     receiver: LaneReceiver,
 }
 
+/// A v1 fragment count fits in sixteen bits, including after path MTU reduction.
+pub(crate) fn chunk_message_limit(payload: usize) -> usize {
+    usize::from(u16::MAX).saturating_mul(payload)
+}
+
 impl ReliableLaneState {
     pub(crate) fn new(
         lane: Lane,
@@ -902,12 +907,17 @@ impl ReliableLaneState {
 
     pub(crate) fn enqueue(&mut self, message: OutboundMessage) -> Result<(), RejectedMessage> {
         let len = message.payload.len();
-        if self.config.max_queued_messages == 0 || len > self.max_reliable_message {
+        // Path discovery tightens TX only. Continue accepting previously negotiated RX data.
+        let maximum = self
+            .max_reliable_message
+            .min(self.config.max_queued_bytes)
+            .min(chunk_message_limit(self.config.max_chunk_payload));
+        if self.config.max_queued_messages == 0 || len > maximum {
             return Err(RejectedMessage {
                 message,
                 error: SendError::TooLarge {
                     actual: len,
-                    maximum: self.max_reliable_message,
+                    maximum,
                 },
             });
         }
@@ -927,7 +937,7 @@ impl ReliableLaneState {
                 message,
                 error: SendError::TooLarge {
                     actual: len,
-                    maximum: usize::from(u16::MAX).saturating_mul(chunk_cap),
+                    maximum: chunk_message_limit(chunk_cap),
                 },
             });
         };
@@ -1519,6 +1529,35 @@ mod tests {
     use super::*;
     use alloc::vec;
 
+    #[test]
+    fn chunk_count_boundary_is_checked_before_queue_pressure() {
+        let cfg = ReliableLaneConfig {
+            max_chunk_payload: 64,
+            max_queued_bytes: usize::MAX,
+            ..Default::default()
+        };
+        let mut lane = ReliableLaneState::new(
+            Lane::ReliableOrdered,
+            true,
+            cfg,
+            5 * 1024 * 1024,
+            Default::default(),
+        );
+        let maximum = 65535 * 64;
+        lane.enqueue(OutboundMessage::reliable_ordered(vec![0; maximum]))
+            .unwrap();
+        assert_eq!(lane.pending_chunks.len(), 65535);
+        let rejected = lane
+            .enqueue(OutboundMessage::reliable_ordered(vec![0; 65536 * 64]))
+            .unwrap_err();
+        assert_eq!(
+            rejected.error,
+            SendError::TooLarge {
+                actual: 65536 * 64,
+                maximum
+            }
+        );
+    }
     #[test]
     fn cascade_preflight_reserves_even_unmodified_chunks_at_sequence_exhaustion() {
         let mut lane = ReliableLaneState::new(

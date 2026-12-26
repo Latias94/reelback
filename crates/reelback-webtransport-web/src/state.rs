@@ -702,13 +702,6 @@ impl<const WS: bool> BrowserCore<WS> {
         if !matches!(self.lifecycle, SessionLifecycle::Connected) || session != self.session_id {
             return Err(SendError::NotConnected);
         }
-        if message.lane == Lane::UnreliableFast
-            && (message.deadline.is_some_and(|dl| self.last_now > dl)
-                || (self.visibility.is_hidden() && message.is_replaceable_snapshot))
-        {
-            self.application_drops = self.application_drops.saturating_add(1);
-            return Ok(PreparedSend::Shed);
-        }
         let max_len = match message.lane {
             Lane::UnreliableFast => {
                 if self.limits.max_unreliable_payload == 0 {
@@ -723,6 +716,13 @@ impl<const WS: bool> BrowserCore<WS> {
                 actual: message.payload.len(),
                 maximum: max_len,
             });
+        }
+        if message.lane == Lane::UnreliableFast
+            && (message.is_expired(self.last_now)
+                || (self.visibility.is_hidden() && message.is_replaceable_snapshot))
+        {
+            self.application_drops = self.application_drops.saturating_add(1);
+            return Ok(PreparedSend::Shed);
         }
         if self.in_flight_sends >= self.max_outbound_commands {
             return Err(SendError::WouldBlock);
@@ -797,20 +797,20 @@ impl<const WS: bool> BrowserCore<WS> {
                 if !matches!(self.lifecycle, SessionLifecycle::Connected) {
                     return true;
                 }
-                // Enforce strict `pending_events` bound: shed `UnreliableFast` when saturated; if
-                // a reliable frame arrives with zero `UnreliableFast` headroom, fail closed cleanly
-                // rather than letting Wasm heap grow unboundedly.
+                // WS snapshots can only be shed in the worker, before consuming a credit.
                 if self.pending_events.len() >= self.max_pending_events {
-                    if lane == Lane::UnreliableFast {
+                    if !WS && lane == Lane::UnreliableFast {
                         self.application_drops = self.application_drops.saturating_add(1);
                         return true;
                     }
-                    if let Some(pos) = self.pending_events.iter().position(|ev| {
-                        matches!(
-                            ev,
-                            TransportEvent::Message(m) if m.lane == Lane::UnreliableFast
-                        )
-                    }) {
+                    if !WS
+                        && let Some(pos) = self.pending_events.iter().position(|ev| {
+                            matches!(
+                                ev,
+                                TransportEvent::Message(m) if m.lane == Lane::UnreliableFast
+                            )
+                        })
+                    {
                         let _ = self.pending_events.remove(pos);
                         self.application_drops = self.application_drops.saturating_add(1);
                     } else if let Some(pos) = self
@@ -905,6 +905,10 @@ impl<const WS: bool> BrowserCore<WS> {
             .pending_events
             .iter()
             .any(|ev| matches!(ev, TransportEvent::Connected { .. }))
+            && !self
+                .pending_events
+                .iter()
+                .any(|ev| matches!(ev, TransportEvent::Message(_)))
         {
             self.pending_events.clear();
         }
@@ -963,7 +967,7 @@ impl<const WS: bool> TransportDriver for BrowserCore<WS> {
                     if m.received_at == Timestamp::ZERO && now != Timestamp::ZERO {
                         m.received_at = now;
                     }
-                    if matches!(m.lane, Lane::ReliableOrdered | Lane::ReliableBulk) {
+                    if WS || matches!(m.lane, Lane::ReliableOrdered | Lane::ReliableBulk) {
                         drained_reliable = drained_reliable.saturating_add(1);
                     }
                 }

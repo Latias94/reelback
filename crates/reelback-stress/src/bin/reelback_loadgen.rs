@@ -968,7 +968,7 @@ fn run_room(
                                 component,
                                 view: ViewMask::PUBLIC,
                                 base_relevance: 2000,
-                                spawn_gen: 1,
+                                spawn_gen: 0,
                             });
                         }
                     },

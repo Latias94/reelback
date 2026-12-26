@@ -181,26 +181,34 @@ impl<S: SteamworksSocketsApi> SteamworksGnsBackend<S> {
     /// Report the native terminal callback while the SDK handle is still readable,
     /// before releasing it. Do not forward callbacks for locally released handles.
     /// A dial may fail before the first connected callback.
-    pub fn closed(&mut self, handle: GnsConnHandle, reason: DisconnectReason) {
+    pub fn closed(&mut self, handle: GnsConnHandle, mut reason: DisconnectReason) {
         if self.close_pending(handle) {
             return;
         }
         if self.handles.contains(&handle) {
-            // The native receive queue is finite after the terminal callback. Preserve
-            // its order relative to any Connected still waiting in the callback FIFO.
-            loop {
-                let batch = self.api.receive_messages_on_connection(handle.0, 32);
-                if batch.is_empty() {
+            // Bound termination work even if the SDK keeps producing data. Read one
+            // extra item to distinguish a full, drained queue from truncation.
+            const MAX_MESSAGES: usize = 256;
+            const MAX_BYTES: usize = 4 * 1024 * 1024;
+            let mut remaining = MAX_BYTES;
+            for i in 0..=MAX_MESSAGES {
+                let Some((gns_lane, payload)) =
+                    self.api.receive_messages_on_connection(handle.0, 1).pop()
+                else {
+                    break;
+                };
+                if i == MAX_MESSAGES || payload.len() > remaining {
+                    if !matches!(reason, DisconnectReason::AuthRejected(_)) {
+                        reason = DisconnectReason::TransportFault(413);
+                    }
                     break;
                 }
-                self.events
-                    .extend(batch.into_iter().map(|(gns_lane, payload)| {
-                        GnsInboundFrame::Message {
-                            handle,
-                            gns_lane,
-                            payload,
-                        }
-                    }));
+                remaining -= payload.len();
+                self.events.push_back(GnsInboundFrame::Message {
+                    handle,
+                    gns_lane,
+                    payload,
+                });
             }
             self.forget_handle(handle);
         }

@@ -2409,6 +2409,24 @@ fn compact_session_entity_slot_achieves_high_density_and_rejects_stale_gen_and_b
     packer.discard_prepared();
 
     let mut compact_buf = [0u8; 1200];
+    let stale = PriorityCandidate {
+        spawn_gen: cands[0].spawn_gen + 1,
+        ..cands[0]
+    };
+    let rejected = packer
+        .prepare_compact_for_peer(
+            &shadow,
+            &schemas,
+            &peer,
+            &mut priority,
+            &scoped,
+            &[stale],
+            CompletedTick(1),
+            1200,
+            &mut compact_buf,
+        )
+        .unwrap();
+    assert_eq!(rejected.record_count, 0);
     let compact_sum = packer
         .prepare_compact_for_peer(
             &shadow,
@@ -2984,15 +3002,35 @@ fn in_memory_deadline_is_inclusive_in_both_directions() {
     let deadline = Timestamp::from_micros(10);
     let now = Timestamp::from_micros(11);
     for driver in [&mut server as &mut dyn TransportDriver, &mut client] {
-        let _ = driver.poll(deadline, &mut vec![], PollBudget::default());
+        let _ = driver.poll(
+            Timestamp::from_micros(9),
+            &mut vec![],
+            PollBudget::default(),
+        );
     }
     for driver in [&mut server as &mut dyn TransportDriver, &mut client] {
         let message = OutboundMessage::fast_input(vec![1], Some(deadline));
+        driver
+            .try_send(id, OutboundMessage::fast_input(vec![0], Some(deadline)))
+            .unwrap();
+        driver.flush(deadline);
         assert!(!message.is_expired(deadline));
         assert!(message.is_expired(now));
         driver.try_send(id, message.clone()).unwrap();
         driver.flush(now);
+        driver.flush(Timestamp::ZERO);
         driver.try_send(id, message).unwrap();
+        let max = driver.payload_limits(id).unwrap().max_unreliable_payload;
+        assert!(matches!(
+            driver
+                .try_send(
+                    id,
+                    OutboundMessage::fast_input(vec![0; max + 1], Some(deadline))
+                )
+                .unwrap_err()
+                .error,
+            reelback_core::SendError::TooLarge { .. }
+        ));
         driver
             .try_send(id, OutboundMessage::fast_snapshot(vec![2], None))
             .unwrap();
@@ -3009,7 +3047,7 @@ fn in_memory_deadline_is_inclusive_in_both_directions() {
                     _ => None,
                 })
                 .collect::<Vec<_>>(),
-            [1, 2]
+            [0, 1, 2]
         );
     }
 }

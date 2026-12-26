@@ -216,6 +216,7 @@ struct GnsSession {
     peer_id: Option<PeerId>,
     lifecycle: PeerLifecycle,
     lifecycle_delivered: bool,
+    connected_delivered: bool,
     capabilities: TransportCapabilities,
     /// Symmetric handshake-negotiated inbound/outbound fast-lane ceiling (never shrinks inbound
     /// decoding gate below what the peer was authorized to send).
@@ -392,15 +393,10 @@ impl<B: GnsSocketBackend> GnsTransportDriver<B> {
                 self.handle_to_session.remove(&sess.handle);
             }
             self.replay.retain(|(id, _, _)| *id != sid);
-            // Cancel any queued undelivered `Connected` / `PayloadLimitsChanged` / `Message` events
-            // for this now-dead session so callers never observe activity on a non-existent handle.
-            self.pending_events.retain(|ev| match ev {
-                TransportEvent::Connected { session, .. } if *session == sid => false,
-                TransportEvent::PayloadLimitsChanged { session, .. } if *session == sid => false,
-                TransportEvent::Message(m) if m.session == sid => false,
-                TransportEvent::Connecting { session, .. } if *session == sid => false,
-                _ => true,
-            });
+            // A published session owns its received FIFO through the terminal event.
+            if !sess.connected_delivered {
+                self.pending_events.retain(|ev| ev.session_id() != sid);
+            }
             if close_backend {
                 let code = match reason {
                     DisconnectReason::LocalClose(c)
@@ -700,6 +696,7 @@ impl<B: GnsSocketBackend> GnsTransportDriver<B> {
                             handle,
                             peer_id: None,
                             lifecycle_delivered: false,
+                            connected_delivered: false,
                             lifecycle: PeerLifecycle::Handshaking {
                                 created_at: now,
                                 client_handshake_sent: false,
@@ -886,14 +883,25 @@ impl<B: GnsSocketBackend> GnsTransportDriver<B> {
                 }
                 Err(code) => {
                     let rej = encode_handshake_reject(code, "steam ticket rejected");
-                    let _ =
+                    // One bounded retry after asking the native queue to make progress.
+                    // Always carry the rejection code on the terminal callback as well.
+                    let mut result =
                         self.backend
                             .send_message(handle, 0, GnsSendFlags::RELIABLE_NO_NAGLE, &rej);
+                    if matches!(result, Err(GnsSendError::BufferFull)) {
+                        self.backend.flush_connection(handle);
+                        result = self.backend.send_message(
+                            handle,
+                            0,
+                            GnsSendFlags::RELIABLE_NO_NAGLE,
+                            &rej,
+                        );
+                    }
                     self.teardown_session(
                         sid,
                         DisconnectReason::AuthRejected(code),
                         true,
-                        true,
+                        result.is_ok(),
                         false,
                     );
                 }
@@ -1079,6 +1087,7 @@ impl<B: GnsSocketBackend> TransportDriver for GnsTransportDriver<B> {
                 ) && let Some(session) = self.sessions.get_mut(&ev.session_id())
                 {
                     session.lifecycle_delivered = true;
+                    session.connected_delivered |= matches!(ev, TransportEvent::Connected { .. });
                 }
                 events.push(ev);
             },
@@ -1160,9 +1169,7 @@ impl<B: GnsSocketBackend> TransportDriver for GnsTransportDriver<B> {
                 },
             });
         }
-        if message.lane == Lane::UnreliableFast
-            && message.deadline.is_some_and(|dl| self.last_now > dl)
-        {
+        if message.lane == Lane::UnreliableFast && message.is_expired(self.last_now) {
             sess.application_drops = sess.application_drops.saturating_add(1);
             return Ok(());
         }

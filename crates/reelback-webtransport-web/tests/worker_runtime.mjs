@@ -263,7 +263,8 @@ test('WS native binary frames, clamped negotiation and shared reliable FIFO', as
   }
   assert.deepEqual(f.writes, [wsRequest, ...wsFrames]);
   assert.deepEqual(f.of('tx_ack').map(m => m.delivered), [true, true, true]);
-  assert.deepEqual(f.of('message').map(m => m.lane), [0, 1]);
+  assert.deepEqual(f.of('message').map(m => m.lane), [0]);
+  f.dispatch({ type: 'rx_credit', count: 1 });
   f.dispatch({ type: 'rx_credit', count: 1 });
   assert.deepEqual(f.of('message').map(m => [m.lane, hex(m.payload)]), [[0, 'abcd'], [1, 'abcd'], [2, 'abcd']]);
   for (let i = 0; i < 4; ++i) f.feed(wsFrames[1]);
@@ -328,7 +329,7 @@ test('WS drain is bounded and faults or local disconnect terminate immediately',
     f.dispatch({ type: 'rx_credit', count: 1 });
     assert.equal(f.of('message').length, 1);
     assert.deepEqual(f.of('disconnected').map(m => m.kind),
-      [{ timeout: 'remote_close', fault: 'transport_fault', local: 'local_close' }[mode]]);
+      [{ timeout: 'transport_fault', fault: 'transport_fault', local: 'local_close' }[mode]]);
   }
 });
 
@@ -391,34 +392,46 @@ test('WS never confirms unsent frames on queue overflow, send failure or socket 
   }
 });
 
-test('WS hidden fast controls drain FIFO ahead of the latest replaceable snapshot', () => {
-  for (const ackWhileHidden of [true, false]) {
-    const f = socketFixture();
-    f.feed(wsOk);
-    f.feed('10000100');
-    f.dispatch({ type: 'visibility', hidden: true });
-    f.feed('10000001');
-    f.feed('10000102');
-    f.feed('10000003');
-    f.feed('10000104');
-    if (ackWhileHidden) f.dispatch('fast_ack');
-    assert.equal(f.of('message').length, 1);
-    f.dispatch({ type: 'visibility', hidden: false });
-    if (!ackWhileHidden) f.dispatch('fast_ack');
-    f.dispatch('fast_ack');
-    f.dispatch('fast_ack');
-    assert.deepEqual(f.of('message').map(m => hex(m.payload)), ['00', '01', '03', '04']);
-  }
-});
-
-test('WS fast control overflow keeps the bounded FIFO and batches drop telemetry', () => {
+test('WS hidden inputs wait for host consumption and stay FIFO across thaw', () => {
   const f = socketFixture();
   f.feed(wsOk);
-  for (let i = 0; i < 9; i++) f.feed('1000000' + i);
-  assert.equal(f.posted.length, 2);
-  for (let i = 0; i < 5; i++) f.dispatch('fast_ack');
-  assert.deepEqual(f.of('message').map(m => hex(m.payload)), ['00', '01', '02', '03', '04']);
-  assert.deepEqual(f.of('app_drop'), [{ type: 'app_drop', count: 4 }]);
+  f.dispatch({ type: 'visibility', hidden: true });
+  for (let i = 0; i < 5; ++i) f.feed('1000000' + i);
+  f.feed('10000109');
+  f.dispatch('fast_ack');
+  assert.equal(f.of('message').length, 1);
+  for (let i = 1; i <= 5; ++i) {
+    if (i === 3) f.dispatch({ type: 'visibility', hidden: false });
+    f.dispatch({ type: 'rx_credit', count: 1 });
+    assert.equal(f.of('message').length, i + 1);
+  }
+  assert.deepEqual(f.of('message').map(m => hex(m.payload)), ['00','01','02','03','04','09']);
+});
+
+test('WS input overflow requires resync', () => {
+  const f = socketFixture();
+  f.feed(wsOk);
+  f.dispatch({ type: 'visibility', hidden: true });
+  for (let i = 0; i < 6; ++i) f.feed('1000000' + i);
+  assert.deepEqual(f.posted.at(-1), { type: 'disconnected', kind: 'transport_fault', code: 22 });
+  assert.equal(f.of('app_drop').length, 0);
+});
+
+test('WS draining bytes and writable boundary both precede stall timeout', async () => {
+  const f = socketFixture({ wsWriteStallTimeoutMs: 75 });
+  f.feed(wsOk);
+  f.ws.bufferedAmount = 1 << 20;
+  await f.send(0, false);
+  for (const ms of [75, 150, 225]) {
+    f.setNow(ms);
+    f.ws.bufferedAmount--;
+    f.tick();
+    assert.equal(f.of('disconnected').length, 0);
+  }
+  f.setNow(300);
+  f.ws.bufferedAmount = 0;
+  f.tick();
+  assert.equal(f.of('tx_ack')[0].delivered, true);
 });
 
 test('WS absolute handshake deadline wins even when timer callback is delayed', () => {

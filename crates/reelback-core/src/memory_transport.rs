@@ -281,6 +281,7 @@ impl InMemoryHub {
 /// Server-side in-memory Listen-Server [`TransportDriver`] mountable directly inside
 /// [`crate::TransportMux`] alongside remote network transports (M4.3).
 pub struct InMemoryServerDriver {
+    now: Timestamp,
     hub: Rc<RefCell<InMemoryHub>>,
     auth: Rc<RefCell<Box<dyn AuthHook>>>,
 }
@@ -405,6 +406,7 @@ impl InMemoryConnector {
             hub: Rc::clone(&self.hub),
             session_id,
             rejected_events: VecDeque::new(),
+            now: Timestamp::ZERO,
             admitted: true,
         }
     }
@@ -423,6 +425,7 @@ impl InMemoryConnector {
             hub,
             session_id,
             rejected_events,
+            now: Timestamp::ZERO,
             admitted: false,
         }
     }
@@ -468,6 +471,7 @@ impl InMemoryServerDriver {
     #[must_use]
     pub fn new(config: InMemoryConfig, auth: impl AuthHook + 'static) -> Self {
         Self {
+            now: Timestamp::ZERO,
             hub: Rc::new(RefCell::new(InMemoryHub {
                 config,
                 id_alloc: SessionIdAllocator::new(),
@@ -528,6 +532,8 @@ impl TransportDriver for InMemoryServerDriver {
         events: &mut Vec<TransportEvent>,
         budget: PollBudget,
     ) -> PollOutcome {
+        self.now = self.now.max(now);
+        let now = self.now;
         let Ok(mut hub) = self.hub.try_borrow_mut() else {
             return PollOutcome::default();
         };
@@ -681,6 +687,11 @@ impl TransportDriver for InMemoryServerDriver {
             });
         }
         let message = InMemoryHub::validate_send_limits(sess.limits, message)?;
+        if message.lane == Lane::UnreliableFast && message.is_expired(self.now) {
+            let drops = &mut sess.server_telemetry.application_drops;
+            *drops = drops.saturating_add(1);
+            return Ok(());
+        }
         if sess.pending_to_client_msgs >= max_pending {
             return Err(RejectedMessage {
                 message,
@@ -724,6 +735,8 @@ impl TransportDriver for InMemoryServerDriver {
     }
 
     fn flush(&mut self, now: Timestamp) {
+        self.now = self.now.max(now);
+        let now = self.now;
         if let Ok(mut hub) = self.hub.try_borrow_mut() {
             for sess in hub.sessions.values_mut() {
                 sess.server_telemetry.sampled_at = now;
@@ -751,6 +764,7 @@ pub struct InMemoryClientDriver {
     hub: Rc<RefCell<InMemoryHub>>,
     session_id: SessionId,
     rejected_events: VecDeque<TransportEvent>,
+    now: Timestamp,
     admitted: bool,
 }
 
@@ -786,6 +800,8 @@ impl TransportDriver for InMemoryClientDriver {
         events: &mut Vec<TransportEvent>,
         budget: PollBudget,
     ) -> PollOutcome {
+        self.now = self.now.max(now);
+        let now = self.now;
         let mut tracker = PollBudgetTracker::new(budget);
         let mut has_pending_work = false;
 
@@ -903,6 +919,11 @@ impl TransportDriver for InMemoryClientDriver {
             });
         }
         let message = InMemoryHub::validate_send_limits(sess.limits, message)?;
+        if message.lane == Lane::UnreliableFast && message.is_expired(self.now) {
+            let drops = &mut sess.client_telemetry.application_drops;
+            *drops = drops.saturating_add(1);
+            return Ok(());
+        }
         if sess.pending_to_server_msgs >= max_pending {
             return Err(RejectedMessage {
                 message,
@@ -955,6 +976,8 @@ impl TransportDriver for InMemoryClientDriver {
     }
 
     fn flush(&mut self, now: Timestamp) {
+        self.now = self.now.max(now);
+        let now = self.now;
         if !self.admitted {
             return;
         }

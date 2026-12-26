@@ -413,53 +413,48 @@ impl ModeBScene {
             match ev {
                 ClientRoomEvent::ComponentUpdated {
                     entity,
-                    component,
-                    rev,
+                    words,
                     tick,
                     encoding,
                     ..
                 } => {
-                    let (entity, component, rev, tick, encoding) =
-                        (*entity, *component, *rev, *tick, *encoding);
+                    let (entity, tick, encoding) = (*entity, *tick, *encoding);
                     let Some(actor) =
                         actor_index(entity).and_then(|i| self.client_actors.get_mut(i))
                     else {
                         continue;
                     };
                     updated_this_tick += 1;
-                    if let Some(words) = self.client.component_words_at_rev(entity, component, rev)
-                    {
-                        let (px, py, tp) = unpack_actor(words);
-                        // Estimate client-side velocity strictly from previously received client
-                        // snapshots (never peeking at live authoritative server velocity!).
-                        let (vx, vy) = match actor.previous {
-                            Some((prev_tick, prev_x, prev_y)) if tick.get() > prev_tick => {
-                                let dt_s = (tick.get() - prev_tick) as f64 * f64::from(DT);
-                                if dt_s > 0.0 {
-                                    (((px - prev_x) / dt_s) as f32, ((py - prev_y) / dt_s) as f32)
-                                } else {
-                                    (0.0, 0.0)
-                                }
+                    let (px, py, tp) = unpack_actor(words);
+                    // Estimate client-side velocity strictly from previously received client
+                    // snapshots (never peeking at live authoritative server velocity!).
+                    let (vx, vy) = match actor.previous {
+                        Some((prev_tick, prev_x, prev_y)) if tick.get() > prev_tick => {
+                            let dt_s = (tick.get() - prev_tick) as f64 * f64::from(DT);
+                            if dt_s > 0.0 {
+                                (((px - prev_x) / dt_s) as f32, ((py - prev_y) / dt_s) as f32)
+                            } else {
+                                (0.0, 0.0)
                             }
-                            _ => (0.0, 0.0),
-                        };
-                        if actor
-                            .previous
-                            .is_none_or(|(prev_t, _, _)| tick.get() >= prev_t)
-                        {
-                            actor.previous = Some((tick.get(), px, py));
                         }
-                        self.client.interpolation_mut().push_sample(
-                            entity,
-                            InterpTransformSample {
-                                tick,
-                                position_f64: [px, py, 0.0],
-                                linear_velocity: [vx, vy, 0.0],
-                                teleport_epoch: tp,
-                                ..Default::default()
-                            },
-                        );
+                        _ => (0.0, 0.0),
+                    };
+                    if actor
+                        .previous
+                        .is_none_or(|(prev_t, _, _)| tick.get() >= prev_t)
+                    {
+                        actor.previous = Some((tick.get(), px, py));
                     }
+                    self.client.interpolation_mut().push_sample(
+                        entity,
+                        InterpTransformSample {
+                            tick,
+                            position_f64: [px, py, 0.0],
+                            linear_velocity: [vx, vy, 0.0],
+                            teleport_epoch: tp,
+                            ..Default::default()
+                        },
+                    );
                     if encoding == StateEncoding::Full {
                         if std::mem::take(&mut actor.awaiting_heal) {
                             self.baseline_heals = self.baseline_heals.saturating_add(1);

@@ -118,7 +118,7 @@ impl<const WS: bool> BrowserDriver<WS> {
                     WorkerEvent::Message {
                         lane: Lane::UnreliableFast,
                         ..
-                    } => Some("fast_ack"),
+                    } if !WS => Some("fast_ack"),
                     WorkerEvent::PayloadLimitsChanged { .. } => Some("mtu_ack"),
                     _ => None,
                 };

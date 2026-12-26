@@ -813,7 +813,7 @@ fn blackout_evicts_client_history_and_recovers_after_a_300_tick_stall() {
 fn lifecycle_budget_closes_optional_parent_refs_and_recycles_incarnations() {
     static FIELDS: [FieldDesc; 2] = [
         FieldDesc::new("parent_present", FieldKind::Bool),
-        FieldDesc::new("parent_value", FieldKind::EntityRef),
+        FieldDesc::new("parent_value", FieldKind::EntityRef).with_optional_presence_index(0),
     ];
     let mut schemas = SchemaTable::new();
     let component = schemas
@@ -901,4 +901,56 @@ fn owner_only_component_has_no_public_words_to_inherit() {
             .latest_component_words(key, component)
             .is_none_or(|w| w == [0])
     );
+}
+
+#[test]
+fn room_rebinds_dummy_generations_after_scope_reentry() {
+    for hint in [0, 1] {
+        let mut r = Room::with_schema(1, ServerRoomConfig::default(), make_schema_table());
+        let key = entity(1, 0);
+        let mut received = Vec::new();
+        let component = r.component;
+        for tick in 1..=9 {
+            let now = Timestamp::from_millis(tick * 16);
+            let _ = r.server.poll(now, POLL, &mut vec![]);
+            r.server
+                .upsert_component(
+                    key,
+                    component,
+                    CompletedTick(tick),
+                    &pack_words([0.; 3], tick as u32, 1),
+                    false,
+                )
+                .unwrap();
+            r.server
+                .broadcast_tick(
+                    CompletedTick(tick),
+                    now,
+                    |_, _, visible, candidates| {
+                        if !(4..=6).contains(&tick) {
+                            visible.push((key, ViewMask::PUBLIC));
+                            candidates.push(PriorityCandidate {
+                                entity: key,
+                                component,
+                                view: ViewMask::ALL,
+                                base_relevance: 1,
+                                spawn_gen: hint,
+                            });
+                        }
+                    },
+                    &mut r.drops,
+                )
+                .unwrap();
+            let mut events = vec![];
+            let _ = r.clients[0].poll(now, POLL, &mut events);
+            for ev in events {
+                if let ClientRoomEvent::ComponentUpdated { tick, view, .. } = ev {
+                    assert_eq!(view, ViewMask::PUBLIC);
+                    received.push(tick.0);
+                }
+            }
+        }
+        assert!(received.iter().any(|&t| t < 4));
+        assert!(received.iter().any(|&t| t >= 7));
+    }
 }

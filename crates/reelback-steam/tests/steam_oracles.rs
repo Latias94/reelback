@@ -814,6 +814,7 @@ mod callbacks {
     struct Api {
         pending: VecDeque<(u16, Vec<u8>)>,
         blocked: bool,
+        attempts: usize,
         sent: Vec<Vec<u8>>,
         flushed: usize,
         close: Option<(i32, bool, usize)>,
@@ -826,6 +827,7 @@ mod callbacks {
             _: u32,
             _: u16,
         ) -> SteamEResult {
+            self.attempts += 1;
             if self.blocked {
                 return SteamEResult::LimitExceeded;
             }
@@ -954,5 +956,69 @@ mod callbacks {
             decode_data_frame(&api.sent[1], 1200, 65536).unwrap(),
             (Lane::ReliableOrdered, &[42][..])
         );
+    }
+
+    #[test]
+    fn published_messages_precede_close_in_the_same_backend_pass() {
+        let (mut driver, sid) = admitted();
+        let backend = driver.backend_mut();
+        for n in 1..=2 {
+            backend.api_mut().pending.push_back((
+                0,
+                reelback_steam::protocol::encode_data_frame(Lane::ReliableOrdered, &[n], 65536)
+                    .unwrap(),
+            ));
+        }
+        backend.closed(GnsConnHandle(2), DisconnectReason::RemoteClose(5));
+        assert!(
+            matches!(poll(&mut driver).as_slice(),[TransportEvent::Message(a),TransportEvent::Message(b),TransportEvent::Disconnected{session,..}] if a.payload==[1]&& b.payload==[2]&& *session==sid)
+        );
+    }
+    #[test]
+    fn termination_is_bounded_by_messages_and_bytes() {
+        use reelback_steam::{GnsInboundFrame, GnsSocketBackend};
+        for (n, size) in [(300, 1), (6, 1024 * 1024)] {
+            let mut backend = SteamworksGnsBackend::new(Api::default());
+            let h = GnsConnHandle(2);
+            backend.connected(h, false);
+            backend
+                .api_mut()
+                .pending
+                .extend((0..n).map(|_| (0, vec![0; size])));
+            backend.closed(h, DisconnectReason::RemoteClose(0));
+            assert!(!backend.api_mut().pending.is_empty());
+            let mut events = vec![];
+            backend.poll_events(&mut events, 512);
+            assert!(matches!(
+                events.last(),
+                Some(GnsInboundFrame::Closed {
+                    reason: DisconnectReason::TransportFault(413),
+                    ..
+                })
+            ));
+        }
+    }
+    #[test]
+    fn blocked_ticket_rejection_retries_once_and_closes_with_code() {
+        let mut server = GnsTransportDriver::new_server(
+            SteamworksGnsBackend::new(Api::default()),
+            GnsConfig::default(),
+            SteamTicketAuth {
+                expected: vec![1],
+                next_peer: 1,
+            },
+        )
+        .unwrap();
+        let backend = server.backend_mut();
+        backend.connected(GnsConnHandle(1), true);
+        backend.api_mut().blocked = true;
+        backend.api_mut().pending.push_back((
+            0,
+            reelback_steam::protocol::encode_handshake_request(65536, 1200, &[]).unwrap(),
+        ));
+        assert!(poll(&mut server).is_empty());
+        let api = server.backend_mut().api_mut();
+        assert_eq!(api.attempts, 2);
+        assert_eq!(api.close, Some((403, false, 0)));
     }
 }

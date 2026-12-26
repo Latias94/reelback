@@ -696,17 +696,17 @@ impl<F: FnMut(usize) -> Result<Box<dyn TransportDriver>, DisconnectReason>>
         }
     }
 
-    /// Probes only zero-byte handshake control events (`Connecting`/`Connected`/`Disconnected`)
-    /// from an in-flight connecting driver BEFORE deadline expiration or when `max_events == 0`
-    /// so an already-queued `AuthRejected` always takes precedence over a connect timeout.
+    /// Drain the connecting FIFO before a deadline. A late Connected cannot publish a
+    /// session, but its payloads must not fence a queued authentication rejection.
     fn probe_connecting_control(&mut self, now: Timestamp) -> PollOutcome {
         let mut combined = PollOutcome::default();
-        for _ in 0..4 {
+        let mut bytes_left = 8 * 1024 * 1024;
+        for _ in 0..256 {
             if !matches!(self.phase(), FallbackPhase::Connecting { .. }) {
-                break;
+                return combined;
             }
             let Some(active) = self.active.as_mut() else {
-                break;
+                return combined;
             };
             let id = active.attempt_id;
             let mut failure = None;
@@ -717,14 +717,18 @@ impl<F: FnMut(usize) -> Result<Box<dyn TransportDriver>, DisconnectReason>>
                 &mut self.scratch,
                 PollBudget {
                     max_events: 1,
-                    max_bytes: 0,
+                    max_bytes: bytes_left,
                 },
             );
             combined.merge(outcome);
             if self.scratch.is_empty() {
-                break;
+                if outcome.blocked_event_min_bytes.is_some() {
+                    self.close(DisconnectReason::TransportFault(413));
+                }
+                return combined;
             }
             for event in self.scratch.drain(..) {
+                bytes_left = bytes_left.saturating_sub(event.budget_bytes());
                 match event {
                     TransportEvent::Connected {
                         session,
@@ -762,9 +766,12 @@ impl<F: FnMut(usize) -> Result<Box<dyn TransportDriver>, DisconnectReason>>
                 self.disconnected(id, external, reason, now);
                 self.execute(now, DisconnectReason::TimedOut);
                 combined.has_pending_work |= self.active.is_some();
-                break;
+                return combined;
             }
             self.record();
+        }
+        if matches!(self.phase(), FallbackPhase::Connecting { .. }) {
+            self.close(DisconnectReason::TransportFault(413));
         }
         combined
     }
@@ -1828,6 +1835,25 @@ mod tests {
                             limits: PayloadLimits::default(),
                         });
                     } else if n == 2 {
+                        if budget.max_bytes < 3 {
+                            self.polls.set(n);
+                            return PollOutcome {
+                                blocked_event_min_bytes: Some(3),
+                                ..Default::default()
+                            };
+                        }
+                        events.push(TransportEvent::Message(crate::InboundMessage {
+                            session,
+                            lane: crate::Lane::UnreliableFast,
+                            received_at: _now,
+                            payload: vec![1, 2, 3],
+                        }));
+                    } else if n < 10 {
+                        events.push(TransportEvent::PayloadLimitsChanged {
+                            session,
+                            limits: PayloadLimits::default(),
+                        });
+                    } else if n == 10 {
                         events.push(TransportEvent::Disconnected {
                             session,
                             reason: DisconnectReason::AuthRejected(403),

@@ -119,6 +119,14 @@ fn websocket_reliable_fallback_drops_only_replaceable_snapshots_under_backpressu
     );
     assert_eq!(a.capabilities(sa).unwrap().effective_input_redundancy(8), 1);
 
+    let deadline = Timestamp::from_micros(10);
+    a.flush(deadline);
+    a.try_send(sa, OutboundMessage::fast_input(vec![7], Some(deadline)))
+        .unwrap();
+    a.flush(Timestamp::from_micros(11));
+    a.try_send(sa, OutboundMessage::fast_input(vec![8], Some(deadline)))
+        .unwrap();
+    assert_eq!(a.telemetry(sa).unwrap().application_drops, 2);
     // Fill queue past ws_backpressure_bytes (2048 B) with a reliable control payload.
     a.try_send(sa, OutboundMessage::reliable_ordered(vec![1u8; 2500]))
         .unwrap();
@@ -130,7 +138,7 @@ fn websocket_reliable_fallback_drops_only_replaceable_snapshots_under_backpressu
         .unwrap();
 
     let tel = a.telemetry(sa).unwrap();
-    assert_eq!(tel.application_drops, 1);
+    assert_eq!(tel.application_drops, 3);
 
     a.flush(Timestamp::from_millis(10));
     let mut evs = Vec::new();

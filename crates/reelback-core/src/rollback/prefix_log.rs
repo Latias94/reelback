@@ -36,7 +36,11 @@ impl<E> AuthoritativeEffects<'_, E> {
 
     /// Inserts or replaces one effect.
     pub fn emit(&mut self, source: crate::EntityKey, ordinal: u16, effect: E) {
-        self.queue.emit_live(self.id(source, ordinal), effect);
+        let id = self.id(source, ordinal);
+        // A patch is reapplied explicitly and does not require effectful simulation steps.
+        if !self.queue.is_already_delivered(id) {
+            self.queue.pending.insert(id, effect);
+        }
     }
 }
 
@@ -172,6 +176,7 @@ impl<E> ConfirmedEffectQueue<E> {
 
     /// Resets pending, staged, and delivered queues (e.g. on a brand-new checkpoint epoch hard reset).
     pub fn reset_all(&mut self) {
+        self.recorded = false;
         self.delivered_through = None;
         self.delivered_boundary.clear();
         self.pending.clear();

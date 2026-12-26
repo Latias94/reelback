@@ -138,6 +138,7 @@ fn host_ergonomics_typed_replicate_app_messages_peer_control_and_clock_dilation(
             false,
         )
         .unwrap();
+    let mut buffered = ToyActor { hp: 0, ammo: 99 };
     let mut last_rev = None;
     for tick in 10..=13u64 {
         let now = Timestamp::from_millis(tick * 16);
@@ -162,11 +163,23 @@ fn host_ergonomics_typed_replicate_app_messages_peer_control_and_clock_dilation(
         c_evs.clear();
         let _ = client.poll(now, PollBudget::default(), &mut c_evs);
         for ev in &c_evs {
-            if let ClientRoomEvent::ComponentUpdated { rev, .. } = ev {
+            if let ClientRoomEvent::ComponentUpdated {
+                rev,
+                component,
+                words,
+                view,
+                ..
+            } = ev
+                && *component == actor_comp.id()
+            {
+                reelback_wire::ReplicateShadow::apply_shadow_for_view(&mut buffered, words, *view)
+                    .unwrap();
                 last_rev = Some(*rev);
             }
         }
     }
+    assert_eq!(buffered, ToyActor { hp: 750, ammo: 99 });
+    // Separately exercise the retained-revision query API.
     let rev = last_rev.expect("component update must materialize");
     assert_eq!(
         client.decode_latest_replicated(e, actor_comp),

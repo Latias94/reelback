@@ -177,6 +177,7 @@ pub struct RollbackSession<S, I, E = ()> {
     rescue_slot: Option<S>,
     queues: Vec<InputQueue<I>>,
     local_sent_history: BTreeMap<BeforeFrame, I>,
+    trimmed_through: Option<BeforeFrame>,
     speculative_digests: BTreeMap<CompletedTick, [u8; 32]>,
     first_incorrect_frame: Option<BeforeFrame>,
     required_mode_b_scopes: BTreeSet<ScopeId>,
@@ -221,6 +222,7 @@ impl<S, I: Clone + PartialEq, E> RollbackSession<S, I, E> {
             rescue_slot: None,
             queues,
             local_sent_history: BTreeMap::new(),
+            trimmed_through: None,
             speculative_digests: BTreeMap::new(),
             first_incorrect_frame: None,
             required_mode_b_scopes,
@@ -715,7 +717,7 @@ impl<S, I: Clone + PartialEq, E> RollbackSession<S, I, E> {
         T: TelemetrySink,
     {
         self.require_plain_api()?;
-        self.reconcile_inner(backend, predictor, telemetry, None, plain_step)
+        self.reconcile_inner::<false, _, _, _>(backend, predictor, telemetry, None, plain_step)
     }
     /// Replays pending predictions with transactional host effects.
     pub fn execute_reconcile_effectful<B, P, T>(
@@ -729,8 +731,13 @@ impl<S, I: Clone + PartialEq, E> RollbackSession<S, I, E> {
         P: InputPredictor<I>,
         T: TelemetrySink,
     {
-        self.effectful_active = true;
-        self.reconcile_inner(backend, predictor, telemetry, None, B::step_with_context)
+        self.reconcile_inner::<true, _, _, _>(
+            backend,
+            predictor,
+            telemetry,
+            None,
+            B::step_with_context,
+        )
     }
     /// Applies a materialized Mode B patch after tick, then replays the speculative suffix.
     #[allow(clippy::too_many_arguments)]
@@ -749,7 +756,7 @@ impl<S, I: Clone + PartialEq, E> RollbackSession<S, I, E> {
         T: TelemetrySink,
     {
         self.require_plain_api()?;
-        self.reconcile_inner(
+        self.reconcile_inner::<false, _, _, _>(
             backend,
             predictor,
             telemetry,
@@ -773,8 +780,7 @@ impl<S, I: Clone + PartialEq, E> RollbackSession<S, I, E> {
         P: InputPredictor<I>,
         T: TelemetrySink,
     {
-        self.effectful_active = true;
-        self.reconcile_inner(
+        self.reconcile_inner::<true, _, _, _>(
             backend,
             predictor,
             telemetry,
@@ -782,7 +788,7 @@ impl<S, I: Clone + PartialEq, E> RollbackSession<S, I, E> {
             B::step_with_context,
         )
     }
-    fn require_plain_api<Err>(&self) -> Result<(), RollbackAbort<Err>> {
+    pub(crate) fn require_plain_api<Err>(&self) -> Result<(), RollbackAbort<Err>> {
         if self.effectful_active || self.effects.recorded {
             Err(RollbackAbort::clean(
                 RollbackAbortReason::EffectfulApiMismatch,
@@ -792,7 +798,7 @@ impl<S, I: Clone + PartialEq, E> RollbackSession<S, I, E> {
         }
     }
 
-    fn reconcile_inner<B, P, T>(
+    fn reconcile_inner<const EFFECTFUL: bool, B, P, T>(
         &mut self,
         backend: &mut B,
         predictor: &P,
@@ -1056,6 +1062,7 @@ impl<S, I: Clone + PartialEq, E> RollbackSession<S, I, E> {
                 ));
             };
 
+            self.effectful_active |= EFFECTFUL;
             if let Err(err) = step(
                 backend,
                 f,
@@ -1235,7 +1242,7 @@ impl<S, I: Clone + PartialEq, E> RollbackSession<S, I, E> {
         T: TelemetrySink,
     {
         self.require_plain_api()?;
-        self.advance_inner(backend, predictor, telemetry, plain_step)
+        self.advance_inner::<false, _, _, _>(backend, predictor, telemetry, plain_step)
     }
     /// Advances using context-aware steps for both replay and live simulation.
     pub fn execute_advance_effectful<B, P, T>(
@@ -1249,10 +1256,9 @@ impl<S, I: Clone + PartialEq, E> RollbackSession<S, I, E> {
         P: InputPredictor<I>,
         T: TelemetrySink,
     {
-        self.effectful_active = true;
-        self.advance_inner(backend, predictor, telemetry, B::step_with_context)
+        self.advance_inner::<true, _, _, _>(backend, predictor, telemetry, B::step_with_context)
     }
-    fn advance_inner<B, P, T>(
+    fn advance_inner<const EFFECTFUL: bool, B, P, T>(
         &mut self,
         backend: &mut B,
         predictor: &P,
@@ -1273,14 +1279,15 @@ impl<S, I: Clone + PartialEq, E> RollbackSession<S, I, E> {
             )));
         }
 
-        let reconciled = self.reconcile_inner(backend, predictor, telemetry, None, step)?;
-        self.advance_forward(backend, predictor, telemetry, step, reconciled)
+        let reconciled =
+            self.reconcile_inner::<EFFECTFUL, _, _, _>(backend, predictor, telemetry, None, step)?;
+        self.advance_forward::<EFFECTFUL, _, _, _>(backend, predictor, telemetry, step, reconciled)
             .map_err(|mut abort| {
                 abort.reconciled_before_abort = Some(reconciled);
                 abort
             })
     }
-    fn advance_forward<B, P, T>(
+    fn advance_forward<const EFFECTFUL: bool, B, P, T>(
         &mut self,
         backend: &mut B,
         predictor: &P,
@@ -1355,6 +1362,7 @@ impl<S, I: Clone + PartialEq, E> RollbackSession<S, I, E> {
             return Err(RollbackAbort::clean(RollbackAbortReason::Backend(err)));
         }
 
+        self.effectful_active |= EFFECTFUL;
         if let Err(err) = step(
             backend,
             frame,
@@ -2043,6 +2051,9 @@ impl<S, I: Clone + PartialEq, E> RollbackSession<S, I, E> {
                 q.reset(start);
             }
         }
+        if !same_epoch {
+            self.trimmed_through = None;
+        }
         self.local_sent_history
             .retain(|&f, _| same_epoch && f >= start);
         self.speculative_digests.clear();
@@ -2058,6 +2069,7 @@ impl<S, I: Clone + PartialEq, E> RollbackSession<S, I, E> {
             self.effects.retain_confirmed(confirmed);
         } else {
             self.effects.reset_all();
+            self.effectful_active = false;
         }
     }
 
@@ -2227,11 +2239,17 @@ impl<S, I: Clone + PartialEq, E> RollbackSession<S, I, E> {
         self.ring.prune_before(backend, keep_frame);
     }
 
+    pub(crate) fn was_local_frame_trimmed(&self, required: BeforeFrame) -> bool {
+        self.trimmed_through.is_some_and(|last| required <= last)
+            && !self.local_sent_history.contains_key(&required)
+    }
+
     fn trim_local_sent_history(&mut self) {
         let max_keep = self.config.input_capacity.saturating_mul(2).max(64);
         while self.local_sent_history.len() > max_keep {
             if let Some((&oldest, _)) = self.local_sent_history.iter().next() {
                 self.local_sent_history.remove(&oldest);
+                self.trimmed_through = Some(oldest);
             } else {
                 break;
             }

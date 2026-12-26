@@ -2659,6 +2659,29 @@ fn authoritative_effect_edits_publish_only_on_success() {
             }
         }
     }
+    let mut host = ToyBackend::new();
+    let mut plain = authoritative_session::<SimulationPass>(&mut host, 1);
+    plain.submit_local_input(1).unwrap();
+    plain
+        .execute_advance(&mut host, &RepeatLastInputPredictor, &mut NoopTelemetrySink)
+        .unwrap();
+    plain
+        .execute_authoritative_reconcile(
+            &mut host,
+            ScopeId::DEFAULT,
+            CompletedTick(0),
+            CancelHit {
+                fail: false,
+                replace: true,
+            },
+            &RepeatLastInputPredictor,
+            &mut NoopTelemetrySink,
+        )
+        .unwrap();
+    plain.submit_local_input(2).unwrap();
+    plain
+        .execute_advance(&mut host, &RepeatLastInputPredictor, &mut NoopTelemetrySink)
+        .unwrap();
     for (fail_patch, fail_replay, replace) in [
         (true, false, false),
         (false, true, true),

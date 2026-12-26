@@ -1485,6 +1485,66 @@ mod scripted {
     }
 
     #[test]
+    fn teleport_every_tick_cannot_restart_one_slot_bootstrap() {
+        let (mut relay, mut d) = room();
+        d.register(1);
+        d.enqueue(1, state(1, 1, 1, b"seed"));
+        page(&mut relay, &mut d, 1, 64);
+        relay.bind_session_peer(sid(5), PeerId(5)).unwrap();
+        let mut client = observer(5);
+        let mut grants = 0;
+        for tick in 2..=8 {
+            d.enqueue(1, RelayWireMessage::AuthorizeTeleport { entity: key(1) });
+            page(&mut relay, &mut d, tick, 1);
+            let events = deliver_reliable(&mut d, 5, &mut client);
+            grants += events
+                .iter()
+                .filter(|e| matches!(e, Event::AuthorityGranted { .. }))
+                .count();
+            if events
+                .iter()
+                .any(|e| matches!(e, Event::InitialStateReady { .. }))
+            {
+                assert_eq!(grants, 1);
+                assert_eq!(client.latest_state(key(1)).unwrap().payload, b"seed");
+                page(&mut relay, &mut d, tick + 1, 8);
+                deliver_reliable(&mut d, 5, &mut client);
+                assert_eq!(client.teleport_epoch(key(1)), (tick - 1) as u32);
+                assert!(relay.drain_rejects().is_empty());
+                return;
+            }
+        }
+        panic!("teleport restarted bootstrap");
+    }
+
+    #[test]
+    fn independent_reliable_refreshes_survive_total_datagram_loss() {
+        let (mut relay, mut d) = room();
+        for n in 1..=2 {
+            d.register(n);
+            d.enqueue(1, state(n, 1, 1, b"seed"));
+        }
+        page(&mut relay, &mut d, 1, 64);
+        relay.bind_session_peer(sid(5), PeerId(5)).unwrap();
+        let mut client = observer(5);
+        page(&mut relay, &mut d, 2, 5);
+        deliver_reliable(&mut d, 5, &mut client);
+        for n in 1..=2 {
+            d.enqueue(1, state(n, 1, 2, b"fresh"));
+            page(&mut relay, &mut d, n + 2, 1);
+            deliver_reliable(&mut d, 5, &mut client);
+            assert_eq!(client.latest_state(key(n)).unwrap().state_seq, 2);
+        }
+        page(&mut relay, &mut d, 5, 1);
+        assert!(
+            deliver_reliable(&mut d, 5, &mut client)
+                .iter()
+                .any(|e| matches!(e, Event::InitialStateReady { .. }))
+        );
+        assert_mirror(&relay, &client);
+    }
+
+    #[test]
     fn continuous_updates_finish_one_slot_bootstrap_without_replaying_grants() {
         let (mut relay, mut d) = room();
         for n in 1..=10 {

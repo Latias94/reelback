@@ -1,8 +1,9 @@
 //! Non-blocking `std::net::UdpSocket` wrappers ([`UdpServerDriver`] and [`UdpClientDriver`])
 //! plugging directly into [`reelback_core::TransportMux`] with zero `tokio` or background threads.
 
+#[cfg(test)]
 use crate::UdpDatagram;
-use alloc::collections::VecDeque;
+use crate::endpoint::OutboundDatagrams;
 use alloc::vec;
 use alloc::vec::Vec;
 use std::io;
@@ -18,11 +19,31 @@ use crate::crypto::UdpPsk;
 use crate::endpoint::{UdpClientCore, UdpConfig, UdpServerCore};
 use crate::wire::{NONCE_ENTROPY_BYTES, UdpPeerAddr};
 
+const MAX_OUTBOUND_DATAGRAMS: usize = 1024;
+const MAX_OUTBOUND_BYTES: usize = 4 * 1024 * 1024;
+
+fn limit_queue(queue: &mut OutboundDatagrams, max_wire_bytes: usize) {
+    // Reserve the full allocation even for short packets. The minimum covers all handshakes.
+    queue.slot_limit =
+        Some(MAX_OUTBOUND_DATAGRAMS.min(MAX_OUTBOUND_BYTES / max_wire_bytes.max(2048)));
+}
+
+fn schedule_retry(queue: &OutboundDatagrams, now: Timestamp, outcome: &mut PollOutcome) {
+    if !queue.packets.is_empty() {
+        outcome.merge(PollOutcome {
+            has_pending_work: true,
+            next_wakeup: Some(now.saturating_add_micros(1_000)),
+            blocked_event_min_bytes: None,
+        });
+    }
+}
+
 fn flush_datagrams(
-    queue: &mut VecDeque<UdpDatagram>,
+    queue: &mut OutboundDatagrams,
     mut send: impl FnMut(&[u8], SocketAddr) -> io::Result<usize>,
 ) {
-    while let Some(packet) = queue.front() {
+    queue.blocked = false;
+    while let Some(packet) = queue.packets.front() {
         if let Ok(dst) = SocketAddr::try_from(packet.peer)
             && let Err(err) = send(&packet.payload, dst)
             && matches!(
@@ -30,6 +51,7 @@ fn flush_datagrams(
                 io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
             )
         {
+            queue.blocked = true;
             break;
         }
         queue.pop_front();
@@ -85,7 +107,8 @@ impl<A: AuthHook> UdpServerDriver<A> {
         let cookie_seed = os_random_bytes::<32>()?;
         let rx_cap = config.max_wire_data_bytes().max(2048);
         let max_rx_per_poll = config.max_rx_datagrams_per_poll.max(1);
-        let core = UdpServerCore::new(psk, cookie_seed, auth_hook, config, now);
+        let mut core = UdpServerCore::new(psk, cookie_seed, auth_hook, config, now);
+        limit_queue(&mut core.outbound, rx_cap);
         Ok(Self {
             socket,
             core,
@@ -137,9 +160,11 @@ impl<A: AuthHook> TransportDriver for UdpServerDriver<A> {
         events: &mut Vec<TransportEvent>,
         budget: PollBudget,
     ) -> PollOutcome {
+        self.pump_socket_tx();
         let rx_saturated = self.pump_socket_rx(now);
         let mut outcome = self.core.poll(now, events, budget);
         self.pump_socket_tx();
+        schedule_retry(&self.core.outbound, now, &mut outcome);
         if rx_saturated {
             outcome.merge(PollOutcome {
                 next_wakeup: Some(now),
@@ -171,8 +196,11 @@ impl<A: AuthHook> TransportDriver for UdpServerDriver<A> {
     }
 
     fn flush(&mut self, now: Timestamp) {
-        self.core.flush(now);
         self.pump_socket_tx();
+        if !self.core.outbound.blocked {
+            self.core.flush(now);
+            self.pump_socket_tx();
+        }
     }
 
     fn disconnect(&mut self, session: SessionId, reason: DisconnectReason) {
@@ -227,6 +255,7 @@ impl UdpClientDriver {
             rx_buf: vec![0u8; rx_cap],
             max_rx_per_poll,
         };
+        limit_queue(&mut driver.core.outbound, rx_cap);
         driver.pump_socket_tx();
         Ok(driver)
     }
@@ -274,9 +303,11 @@ impl TransportDriver for UdpClientDriver {
         events: &mut Vec<TransportEvent>,
         budget: PollBudget,
     ) -> PollOutcome {
+        self.pump_socket_tx();
         let rx_saturated = self.pump_socket_rx(now);
         let mut outcome = self.core.poll(now, events, budget);
         self.pump_socket_tx();
+        schedule_retry(&self.core.outbound, now, &mut outcome);
         if rx_saturated {
             outcome.merge(PollOutcome {
                 next_wakeup: Some(now),
@@ -308,8 +339,11 @@ impl TransportDriver for UdpClientDriver {
     }
 
     fn flush(&mut self, now: Timestamp) {
-        self.core.flush(now);
         self.pump_socket_tx();
+        if !self.core.outbound.blocked {
+            self.core.flush(now);
+            self.pump_socket_tx();
+        }
     }
 
     fn disconnect(&mut self, session: SessionId, reason: DisconnectReason) {
@@ -321,13 +355,17 @@ impl TransportDriver for UdpClientDriver {
 #[test]
 fn transient_send_errors_preserve_fifo() {
     let peer = UdpPeerAddr::from(SocketAddr::from(([127, 0, 0, 1], 9000)));
-    let mut queue = VecDeque::from([1, 2].map(|id| UdpDatagram {
-        peer,
-        payload: vec![id],
-    }));
+    let mut queue = OutboundDatagrams::default();
+    limit_queue(&mut queue, 1200);
+    for id in [1, 2] {
+        queue.push_back(UdpDatagram {
+            peer,
+            payload: vec![id],
+        });
+    }
     for kind in [io::ErrorKind::Interrupted, io::ErrorKind::WouldBlock] {
         flush_datagrams(&mut queue, |_, _| Err(kind.into()));
-        assert_eq!(queue.len(), 2);
+        assert_eq!(queue.packets.len(), 2);
     }
     let mut sent = Vec::new();
     flush_datagrams(&mut queue, |bytes, _| {
@@ -335,5 +373,39 @@ fn transient_send_errors_preserve_fifo() {
         Ok(bytes.len())
     });
     assert_eq!(sent, [1, 2]);
-    assert!(queue.is_empty());
+    assert!(queue.packets.is_empty());
+}
+
+#[test]
+fn persistent_would_block_bounds_ciphertext_and_schedules_retry() {
+    let peer = UdpPeerAddr::from(SocketAddr::from(([127, 0, 0, 1], 9000)));
+    for mtu in [1200, 65507] {
+        let mut queue = OutboundDatagrams::default();
+        limit_queue(&mut queue, mtu);
+        for _ in 0..MAX_OUTBOUND_DATAGRAMS + 10 {
+            queue.push_back(UdpDatagram {
+                peer,
+                payload: vec![0; mtu],
+            });
+            flush_datagrams(&mut queue, |_, _| Err(io::ErrorKind::WouldBlock.into()));
+            assert!(queue.blocked);
+        }
+        let mut outcome = PollOutcome::default();
+        schedule_retry(&queue, Timestamp::ZERO, &mut outcome);
+        assert!(outcome.has_pending_work && outcome.next_wakeup.is_some());
+        assert!(queue.packets.len() <= MAX_OUTBOUND_DATAGRAMS);
+        assert!(
+            queue
+                .packets
+                .iter()
+                .map(|p| p.payload.capacity())
+                .sum::<usize>()
+                <= MAX_OUTBOUND_BYTES
+        );
+        flush_datagrams(&mut queue, |bytes, _| Ok(bytes.len()));
+        assert!(!queue.blocked && queue.packets.is_empty());
+        let mut outcome = PollOutcome::default();
+        schedule_retry(&queue, Timestamp::ZERO, &mut outcome);
+        assert!(!outcome.has_pending_work && outcome.next_wakeup.is_none());
+    }
 }

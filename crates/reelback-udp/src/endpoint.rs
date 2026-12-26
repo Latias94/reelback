@@ -19,7 +19,9 @@ use crate::crypto::{
     CookieSecret, Direction, HandshakeKeys, ReplayWindow, SaltGenerator, SessionKeys, UdpPsk,
     ratchet_client_nonce,
 };
-use crate::reliable::{IncomingChunk, ReliableLaneConfig, ReliableLaneState, TxChunkBudget};
+use crate::reliable::{
+    IncomingChunk, ReliableLaneConfig, ReliableLaneState, TxChunkBudget, chunk_message_limit,
+};
 use crate::wire::{
     AEAD_TAG_BYTES, CLIENT_CONNECT_HEADER_BYTES, CookieChallenge, DATA_HEADER_BYTES,
     DATA_OVERHEAD_BYTES, INNER_AUTH_ACCEPT_BYTES, INNER_AUTH_REJECT_BYTES, INNER_DISCONNECT_BYTES,
@@ -125,6 +127,14 @@ impl UdpConfig {
         )
     }
 
+    fn chunk_payload(&self, wire_bytes: usize) -> usize {
+        self.reliable.max_chunk_payload.max(64).min(
+            wire_bytes.saturating_sub(
+                DATA_OVERHEAD_BYTES + crate::wire::INNER_RELIABLE_CHUNK_HEADER_BYTES,
+            ),
+        )
+    }
+
     fn params(&self) -> UdpTransportParams {
         UdpTransportParams {
             max_datagram_bytes: self.max_wire_data_bytes() as u16,
@@ -133,7 +143,10 @@ impl UdpConfig {
             } else {
                 u32::try_from(
                     self.max_reliable_message
-                        .min(self.reliable.max_queued_bytes),
+                        .min(self.reliable.max_queued_bytes)
+                        .min(chunk_message_limit(
+                            self.chunk_payload(self.max_wire_data_bytes()),
+                        )),
                 )
                 .unwrap_or(u32::MAX)
             },
@@ -155,12 +168,10 @@ impl UdpConfig {
             } else {
                 (plaintext - INNER_FAST_HEADER_BYTES).min(self.max_fast_queued_bytes)
             },
-            max_reliable_message: params.max_reliable_message as usize,
-            preferred_bulk_chunk: self
-                .reliable
-                .max_chunk_payload
-                .max(64)
-                .min(plaintext - crate::wire::INNER_RELIABLE_CHUNK_HEADER_BYTES),
+            max_reliable_message: (params.max_reliable_message as usize).min(chunk_message_limit(
+                self.chunk_payload(usize::from(params.max_datagram_bytes)),
+            )),
+            preferred_bulk_chunk: self.chunk_payload(usize::from(params.max_datagram_bytes)),
             revision: 1,
         }
     }
@@ -190,6 +201,32 @@ pub struct UdpDatagram {
     pub peer: UdpPeerAddr,
     /// Complete wire-encoded UDP datagram payload.
     pub payload: Vec<u8>,
+}
+
+/// Socket mounts set a fixed slot limit using the worst-case allocation per datagram.
+/// Sans-IO callers continue to own the drain policy.
+#[derive(Default)]
+pub(crate) struct OutboundDatagrams {
+    pub(crate) packets: VecDeque<UdpDatagram>,
+    pub(crate) slot_limit: Option<usize>,
+    pub(crate) blocked: bool,
+}
+impl OutboundDatagrams {
+    fn has_space(&self) -> bool {
+        self.slot_limit.is_none_or(|cap| self.packets.len() < cap)
+    }
+    pub(crate) fn push_back(&mut self, packet: UdpDatagram) {
+        // Handshake and close packets are retried independently of session payloads.
+        if self.has_space() {
+            self.packets.push_back(packet);
+        }
+    }
+    pub(crate) fn pop_front(&mut self) -> Option<UdpDatagram> {
+        self.packets.pop_front()
+    }
+    fn drain_all(&mut self) -> Vec<UdpDatagram> {
+        self.packets.drain(..).collect()
+    }
 }
 
 /// Handshake/lifecycle signals extracted while decrypting an authenticated `TAG_DATA` packet.
@@ -337,6 +374,11 @@ impl UdpSessionState {
         self.ordered.refragment_for_max_chunk_payload(new_chunk);
         self.limits.max_unreliable_payload = self.limits.max_unreliable_payload.min(new_unrel);
         self.limits.preferred_bulk_chunk = self.limits.preferred_bulk_chunk.min(new_chunk);
+        self.limits.max_reliable_message = self
+            .limits
+            .max_reliable_message
+            .min(chunk_message_limit(self.limits.preferred_bulk_chunk));
+        self.caps.max_reliable_message = self.limits.max_reliable_message;
         self.limits.revision = self.limits.revision.saturating_add(1);
 
         // Prune any already-queued Lane 0 datagrams that now exceed the narrowed MTU so
@@ -391,6 +433,7 @@ impl UdpSessionState {
         &mut self,
         message: OutboundMessage,
         config: &UdpConfig,
+        now: Timestamp,
     ) -> Result<(), RejectedMessage> {
         if self.closed || self.tx_seq == u64::MAX {
             return Err(RejectedMessage {
@@ -410,6 +453,10 @@ impl UdpSessionState {
                             maximum: self.limits.max_unreliable_payload,
                         },
                     });
+                }
+                if message.is_expired(now) {
+                    self.application_drops = self.application_drops.saturating_add(1);
+                    return Ok(());
                 }
                 if self.fast_tx.len() >= config.max_fast_queued_messages
                     || self.fast_tx_bytes.saturating_add(len) > config.max_fast_queued_bytes
@@ -711,7 +758,7 @@ impl UdpSessionState {
         &mut self,
         now: Timestamp,
         reason: DisconnectReason,
-        out_datagrams: &mut VecDeque<UdpDatagram>,
+        out_datagrams: &mut OutboundDatagrams,
     ) {
         let frame = match reason {
             DisconnectReason::AuthRejected(code) if self.tx_dir == Direction::ServerToClient => {
@@ -736,7 +783,7 @@ impl UdpSessionState {
         &mut self,
         now: Timestamp,
         config: &UdpConfig,
-        out_datagrams: &mut VecDeque<UdpDatagram>,
+        out_datagrams: &mut OutboundDatagrams,
         out_events: &mut VecDeque<TransportEvent>,
     ) {
         let max_packets = config.max_packets_per_flush.max(1);
@@ -750,7 +797,8 @@ impl UdpSessionState {
         self.cc
             .accumulate_tokens(now, self.has_reliable_tx_work(now));
 
-        while packets_emitted < max_packets {
+        // Reserve ciphertext space before taking ACKs, fast frames or ARQ chunks.
+        while !out_datagrams.blocked && out_datagrams.has_space() && packets_emitted < max_packets {
             let max_pt = self.max_tx_plaintext;
             // Single-buffer TX construction: reserve header prefix at `0..DATA_HEADER_BYTES`,
             // encode frames directly after offset 17, encrypt in-place, and append 16B tag.
@@ -820,7 +868,7 @@ impl UdpSessionState {
                 let Some(front) = self.fast_tx.front() else {
                     break;
                 };
-                if front.deadline.is_some_and(|d| now > d) {
+                if front.is_expired(now) {
                     if let Some(expired) = self.fast_tx.pop_front() {
                         self.fast_tx_bytes =
                             self.fast_tx_bytes.saturating_sub(expired.payload.len());
@@ -997,9 +1045,10 @@ impl UdpSessionState {
         &mut self,
         now: Timestamp,
         mut packet: Vec<u8>,
-        out_datagrams: &mut VecDeque<UdpDatagram>,
+        out_datagrams: &mut OutboundDatagrams,
     ) -> Option<usize> {
-        if self.tx_seq == u64::MAX || packet.len() < DATA_HEADER_BYTES {
+        if !out_datagrams.has_space() || self.tx_seq == u64::MAX || packet.len() < DATA_HEADER_BYTES
+        {
             return None;
         }
         let seq = self.tx_seq;
@@ -1209,7 +1258,7 @@ pub struct UdpServerCore<A: AuthHook> {
     pending_accepts: BTreeMap<u64, PendingEntry>,
     hs_to_pending: BTreeMap<u64, u64>,
     events: VecDeque<TransportEvent>,
-    pub(crate) outbound: VecDeque<UdpDatagram>,
+    pub(crate) outbound: OutboundDatagrams,
     rx_scratch: Vec<u8>,
     last_now: Timestamp,
 }
@@ -1238,7 +1287,7 @@ impl<A: AuthHook> UdpServerCore<A> {
             pending_accepts: BTreeMap::new(),
             hs_to_pending: BTreeMap::new(),
             events: VecDeque::new(),
-            outbound: VecDeque::new(),
+            outbound: OutboundDatagrams::default(),
             rx_scratch: Vec::with_capacity(rx_cap),
             last_now: now,
         }
@@ -1293,7 +1342,7 @@ impl<A: AuthHook> UdpServerCore<A> {
 
     /// Drains all queued outbound UDP datagrams.
     pub fn drain_outbound(&mut self) -> Vec<UdpDatagram> {
-        self.outbound.drain(..).collect()
+        self.outbound.drain_all()
     }
 
     fn handle_client_hello(&mut self, from: UdpPeerAddr, data: &[u8]) {
@@ -1807,7 +1856,9 @@ impl<A: AuthHook> TransportDriver for UdpServerCore<A> {
             .maybe_rotate(now.as_micros(), self.config.cookie_rotation_us);
         self.prune_pending_accepts(now);
         self.check_idle_timeouts(now);
-        self.flush(now);
+        if !self.outbound.blocked {
+            self.flush(now);
+        }
 
         let mut outcome = drain_session_fenced_events(
             &mut self.events,
@@ -1852,7 +1903,7 @@ impl<A: AuthHook> TransportDriver for UdpServerCore<A> {
                 error: SendError::NotConnected,
             });
         };
-        sess.try_send(message, &self.config)
+        sess.try_send(message, &self.config, self.last_now)
     }
 
     fn capabilities(&self, session: SessionId) -> Option<TransportCapabilities> {
@@ -1917,7 +1968,7 @@ pub struct UdpClientCore {
     config: UdpConfig,
     phase: ClientPhase,
     events: VecDeque<TransportEvent>,
-    pub(crate) outbound: VecDeque<UdpDatagram>,
+    pub(crate) outbound: OutboundDatagrams,
     last_now: Timestamp,
 }
 
@@ -1956,7 +2007,7 @@ impl UdpClientCore {
         config: UdpConfig,
         now: Timestamp,
     ) -> Self {
-        let mut outbound = VecDeque::new();
+        let mut outbound = OutboundDatagrams::default();
         let mut events = VecDeque::new();
         let session_id = SessionId::new(1, 1);
         let phase = if auth_payload.len() > MAX_AUTH_PAYLOAD_BYTES {
@@ -2021,7 +2072,7 @@ impl UdpClientCore {
 
     /// Drains all queued outbound UDP datagrams.
     pub fn drain_outbound(&mut self) -> Vec<UdpDatagram> {
-        self.outbound.drain(..).collect()
+        self.outbound.drain_all()
     }
 
     fn handle_cookie_challenge(&mut self, data: &[u8], now: Timestamp) {
@@ -2366,7 +2417,9 @@ impl TransportDriver for UdpClientCore {
     ) -> PollOutcome {
         self.last_now = now;
         self.drive_timers(now);
-        self.flush(now);
+        if !self.outbound.blocked {
+            self.flush(now);
+        }
 
         let mut outcome = drain_session_fenced_events(
             &mut self.events,
@@ -2423,7 +2476,7 @@ impl TransportDriver for UdpClientCore {
             });
         }
         match &mut self.phase {
-            ClientPhase::Connected(sess) => sess.try_send(message, &self.config),
+            ClientPhase::Connected(sess) => sess.try_send(message, &self.config, self.last_now),
             ClientPhase::Closed => Err(RejectedMessage {
                 message,
                 error: SendError::Closed,
@@ -2496,10 +2549,13 @@ impl TransportDriver for UdpClientCore {
 mod tests {
     use super::*;
 
-    #[test]
-    fn client_auth_rejection_sends_only_disconnect_frames() -> Result<(), WireError> {
+    fn connected_pair(
+        cfg: UdpConfig,
+    ) -> (
+        UdpServerCore<reelback_core::SequentialAuthHook>,
+        UdpClientCore,
+    ) {
         let now = Timestamp::ZERO;
-        let cfg = UdpConfig::default();
         let psk = UdpPsk::new([42; 32]);
         let server_addr = UdpPeerAddr::Virtual(1);
         let client_addr = UdpPeerAddr::Virtual(2);
@@ -2522,6 +2578,86 @@ mod tests {
             }
             let _ = client.poll(now, &mut Vec::new(), PollBudget::default());
         }
+        (server, client)
+    }
+    #[test]
+    fn chunk_limit_tracks_negotiated_and_reduced_mtu() -> Result<(), WireError> {
+        let mut cfg = UdpConfig {
+            max_reliable_message: 128 * 1024 * 1024,
+            ..Default::default()
+        };
+        cfg.reliable.max_queued_bytes = cfg.max_reliable_message;
+        let initial = cfg.payload_limits();
+        assert_eq!(
+            initial.max_reliable_message,
+            65535 * initial.preferred_bulk_chunk
+        );
+        let (mut server, client) = connected_pair(cfg);
+        assert_eq!(client.payload_limits(client.session_id()), Some(initial));
+        let sess = server
+            .sessions
+            .values_mut()
+            .next()
+            .ok_or(WireError::OutOfBounds)?;
+        let mut events = VecDeque::new();
+        assert!(sess.apply_blackhole_mtu_shrink(576, &mut events));
+        let tightened = sess.limits;
+        assert!(tightened.max_reliable_message < initial.max_reliable_message);
+        assert_eq!(
+            tightened.max_reliable_message,
+            65535 * tightened.preferred_bulk_chunk
+        );
+        assert_eq!(
+            sess.caps.max_reliable_message,
+            tightened.max_reliable_message
+        );
+        assert!(
+            matches!(events.pop_front(),Some(TransportEvent::PayloadLimitsChanged{limits,..}) if limits==tightened)
+        );
+        Ok(())
+    }
+    #[test]
+    fn blocked_socket_does_not_consume_fast_queue_and_expiry_precedes_capacity()
+    -> Result<(), WireError> {
+        let (_, mut client) = connected_pair(UdpConfig {
+            max_fast_queued_messages: 1,
+            ..Default::default()
+        });
+        let id = client.session_id();
+        let now = Timestamp::from_micros(10);
+        client.flush(now);
+        client.drain_outbound();
+        client.outbound.blocked = true;
+        client
+            .try_send(
+                id,
+                OutboundMessage::fast_input(alloc::vec![1], Some(Timestamp::ZERO)),
+            )
+            .map_err(|_| WireError::OutOfBounds)?;
+        client
+            .try_send(id, OutboundMessage::fast_input(alloc::vec![2], None))
+            .map_err(|_| WireError::OutOfBounds)?;
+        for _ in 0..128 {
+            let _ = client.poll(now, &mut Vec::new(), PollBudget::default());
+            assert!(client.pop_outbound().is_none());
+            assert!(matches!(
+                client.try_send(id, OutboundMessage::fast_input(alloc::vec![3], None)),
+                Err(RejectedMessage {
+                    error: SendError::WouldBlock,
+                    ..
+                })
+            ));
+        }
+        client.outbound.blocked = false;
+        client.flush(now);
+        assert_eq!(client.drain_outbound().len(), 1);
+        Ok(())
+    }
+    #[test]
+    fn client_auth_rejection_sends_only_disconnect_frames() -> Result<(), WireError> {
+        let client_addr = UdpPeerAddr::Virtual(2);
+        let cfg = UdpConfig::default();
+        let (mut server, mut client) = connected_pair(cfg.clone());
         let session = client.session_id;
         let reason = DisconnectReason::AuthRejected(409);
         client.disconnect(session, reason);

@@ -204,7 +204,7 @@ fn bench_ccu(
                                 component: comp_id,
                                 view,
                                 base_relevance: 2000,
-                                spawn_gen: 1,
+                                spawn_gen: 0,
                             });
                         }
                     } else {
@@ -224,7 +224,7 @@ fn bench_ccu(
                                 component: comp_id,
                                 view,
                                 base_relevance: 2000,
-                                spawn_gen: 1,
+                                spawn_gen: 0,
                             });
                         }
                         let sleep_pool = total_entities.saturating_sub(active_entities).max(1);
@@ -237,7 +237,7 @@ fn bench_ccu(
                                 component: comp_id,
                                 view: ViewMask::PUBLIC,
                                 base_relevance: 1500,
-                                spawn_gen: 1,
+                                spawn_gen: 0,
                             });
                         }
                     }

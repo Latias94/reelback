@@ -1630,6 +1630,7 @@ impl PackContext<'_> {
             &work.candidates_scratch,
             Some(&peer_state.scoped),
             !self.config.require_spawn_ack_before_state,
+            false,
         )?;
         for cand in &work.filtered_candidates_scratch {
             peer_state
@@ -1721,7 +1722,7 @@ impl PackContext<'_> {
             (None, &mut *datagram)
         };
         let prepare = |packer: &mut MtuStateDatagramPacker, batch: &mut [u8]| {
-            packer.prepare_grouped(
+            packer.prepare_normalized_grouped(
                 self.shadow,
                 self.schemas,
                 &peer_state.replication,

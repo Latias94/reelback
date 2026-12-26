@@ -784,7 +784,7 @@ fn websocket_core_preserves_native_fallback_semantics_and_credits() {
         assert_eq!(events.len(), 3);
         assert_eq!(
             core.pop_worker_command(),
-            Some(WorkerCommand::GrantRxCredit { count: 2 })
+            Some(WorkerCommand::GrantRxCredit { count: 3 })
         );
         assert_eq!(core.telemetry(sid).unwrap().tx_bytes, 3);
         core.disconnect(sid, DisconnectReason::LocalClose(7));
@@ -955,5 +955,92 @@ fn browser_staged_connect_cancel_deadlines_and_thaw_samples() {
             events.as_slice(),
             [TransportEvent::Disconnected { .. }]
         ));
+    }
+}
+
+#[test]
+fn ws_one_credit_tracks_host_consumption_and_close_fences_app_data() {
+    let now = Timestamp::ZERO;
+    let mut core = WebSocketWebCore::connect(
+        "wss://example.test".into(),
+        vec![],
+        WebSocketWebConfig {
+            max_pending_events: 2,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    core.pop_worker_command();
+    core.push_worker_event(ws_connected(), now);
+    core.set_visibility(PageVisibility::Hidden, now);
+    core.pop_worker_command();
+    let one = PollBudget {
+        max_events: 1,
+        max_bytes: 1,
+    };
+    let mut events = vec![];
+    for n in 0..5 {
+        core.push_worker_event(
+            WorkerEvent::Message {
+                lane: Lane::UnreliableFast,
+                payload: vec![n],
+            },
+            now,
+        );
+        if n == 0 {
+            let _ = core.poll(now, &mut events, one);
+        }
+        let _ = core.poll(
+            now,
+            &mut events,
+            PollBudget {
+                max_bytes: 0,
+                ..one
+            },
+        );
+        assert_eq!(core.pop_worker_command(), None);
+        let _ = core.poll(now, &mut events, one);
+        assert!(matches!(events.last(),Some(TransportEvent::Message(m)) if m.payload==[n]));
+        assert_eq!(
+            core.pop_worker_command(),
+            Some(WorkerCommand::GrantRxCredit { count: 1 })
+        );
+    }
+    for overflow in [false, true] {
+        let mut core = WebSocketWebCore::connect(
+            "wss://example.test".into(),
+            vec![],
+            WebSocketWebConfig {
+                max_pending_events: 2,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        core.push_worker_event(ws_connected(), now);
+        core.push_worker_event(
+            WorkerEvent::Message {
+                lane: Lane::ReliableOrdered,
+                payload: vec![42],
+            },
+            now,
+        );
+        core.push_worker_event(
+            if overflow {
+                WorkerEvent::Message {
+                    lane: Lane::UnreliableFast,
+                    payload: vec![8],
+                }
+            } else {
+                WorkerEvent::Disconnected {
+                    reason: DisconnectReason::RemoteClose(0),
+                }
+            },
+            now,
+        );
+        events.clear();
+        let _ = core.poll(now, &mut events, PollBudget::default());
+        assert!(
+            matches!(events.as_slice(),[TransportEvent::Connected{..},TransportEvent::Message(m),TransportEvent::Disconnected{reason,..}] if m.payload==[42] && *reason==if overflow{DisconnectReason::TransportFault(22)}else{DisconnectReason::RemoteClose(0)})
+        );
     }
 }

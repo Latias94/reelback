@@ -489,7 +489,8 @@ pub struct PriorityCandidate {
     pub view: ViewMask,
     /// Single-tick base relevance (`>= 1`; e.g., from [`compute_base_relevance`]).
     pub base_relevance: u32,
-    /// Per-peer AOI lifecycle generation (`0` for standalone unscoped packing; `>= 1` in `ServerRoom`).
+    /// Scoped packers reject stale nonzero generations. Pass zero to bind the current one.
+    /// ServerRoom always supplies the authoritative generation, ignoring this hint.
     pub spawn_gen: u64,
 }
 
@@ -746,6 +747,7 @@ pub(crate) fn normalize_candidates(
     candidates: &[PriorityCandidate],
     scoped: Option<&ScopedEntities>,
     allow_pending: bool,
+    enforce_candidate_spawn_gen: bool,
 ) -> Result<(), ReplicationError> {
     out.clear();
     for mut cand in candidates.iter().copied() {
@@ -760,7 +762,7 @@ pub(crate) fn normalize_candidates(
                 }
                 _ => continue,
             };
-            if cand.spawn_gen != 0 && cand.spawn_gen != generation {
+            if enforce_candidate_spawn_gen && cand.spawn_gen != 0 && cand.spawn_gen != generation {
                 continue;
             }
             cand.spawn_gen = generation;
@@ -1016,8 +1018,10 @@ impl MtuStateDatagramPacker {
     }
 
     /// Project starvation debt without committing it until the transport accepts the batch.
+    #[allow(clippy::too_many_arguments)]
     fn rank_units(
         &mut self,
+        candidates: &[PriorityCandidate],
         priority: &PriorityAccumulator,
         room: Option<RoomIntervals<'_>>,
         peer: &PeerReplicationState,
@@ -1027,7 +1031,15 @@ impl MtuStateDatagramPacker {
     ) {
         self.ranked.clear();
         let mut grouped = false;
-        for &candidate in &self.candidates_scratch {
+        for &candidate in candidates {
+            if !peer.needs_send(
+                shadow,
+                candidate.entity,
+                candidate.component,
+                candidate.view,
+            ) {
+                continue;
+            }
             let (score, ticks, throttled) = priority.projection(candidate, tick, room);
             let group = group_of(candidate.entity, candidate.component);
             if group == 0
@@ -1081,7 +1093,7 @@ impl MtuStateDatagramPacker {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn prepare_grouped<G>(
+    fn prepare_grouped<G>(
         &mut self,
         shadow: &ShadowTable,
         schemas: &SchemaTable,
@@ -1102,12 +1114,48 @@ impl MtuStateDatagramPacker {
         self.deferred_ready = false;
         self.metas_scratch.clear();
         self.telemetry_scratch.clear();
-        normalize_candidates(&mut self.candidates_scratch, candidates, scoped, true)?;
-        self.candidates_scratch.retain(|cand| {
-            cand.view != ViewMask::NONE
-                && peer.needs_send(shadow, cand.entity, cand.component, cand.view)
-        });
-        self.rank_units(priority, room, peer, shadow, tick, group_of);
+        normalize_candidates(&mut self.candidates_scratch, candidates, scoped, true, true)?;
+        let normalized = core::mem::take(&mut self.candidates_scratch);
+        let result = self.prepare_normalized_grouped(
+            shadow,
+            schemas,
+            peer,
+            priority,
+            scoped,
+            room,
+            &normalized,
+            tick,
+            max_unreliable_payload,
+            out_buf,
+            group_of,
+        );
+        self.candidates_scratch = normalized;
+        result
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn prepare_normalized_grouped<G>(
+        &mut self,
+        shadow: &ShadowTable,
+        schemas: &SchemaTable,
+        peer: &PeerReplicationState,
+        priority: &PriorityAccumulator,
+        scoped: Option<&ScopedEntities>,
+        room: Option<RoomIntervals<'_>>,
+        candidates: &[PriorityCandidate],
+        tick: CompletedTick,
+        max_unreliable_payload: usize,
+        out_buf: &mut [u8],
+        group_of: G,
+    ) -> Result<PackedBatchSummary, ReplicationError>
+    where
+        G: Fn(EntityKey, ComponentId) -> u32,
+    {
+        self.prepared_binding = None;
+        self.deferred_ready = false;
+        self.metas_scratch.clear();
+        self.telemetry_scratch.clear();
+        self.rank_units(candidates, priority, room, peer, shadow, tick, group_of);
         if self.ranked.is_empty() {
             return Ok(PackedBatchSummary::default());
         }

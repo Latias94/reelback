@@ -45,9 +45,9 @@
      - 收到 Connected -> 加载关卡资源 -> 调用 client.signal_in_game()?
      - 处理 AppMessageReceived（可靠 RPC / Lane::ReliableBulk 热加入检查点）
      - 处理 EntitySpawned / EntityDespawned（严格保证 Spawn 先于 ComponentUpdated）
-     - 收到 ComponentUpdated { entity, component, rev, view, tick, .. }：
-       - 局部视野解包（推荐）：client.apply_replicated_at_rev(entity, actor, rev, view, &mut comp)?
-       - 底层精确版本读取：    client.component_words_at_rev(entity, component, rev)
+     - 收到 ComponentUpdated { entity, component, words, view, tick, .. }：
+       - 局部视野解包（推荐）：comp.apply_shadow_for_view(words, view)?
+       - 底层精确版本读取：    words
        - 本地预测实体 -> 交给三区纠偏器 / RollbackSession
        - 远端实体     -> 推入 InterpTransformSample 至 client.interpolation_mut()
   2. 调用 client.update_clock_dilation(local_tick, tick_dt_us) 获取 ±2% 平滑追帧倍率（permille）
@@ -59,8 +59,8 @@
 ```
 
 - **严守 `Loading -> Entering -> InGame` 就绪栅栏**：切勿绕过 `signal_in_game()`。在客户端完成资源加载并通过 BLAKE3 Schema 指纹校验前，`ServerRoom` 不会推送任何 Spawn、快照或应用消息；指纹不匹配会立即冻结 peer 并以 `DisconnectReason::AuthRejected(SCHEMA_MISMATCH_DISCONNECT_CODE)` 断开。
-- **突发多包优先用 `ClientRoom::poll_with` 零拷贝就地消费（或按精确 `rev` 取字）**：
-  推荐使用 `client.poll_with(now, budget, |ev| ...)` 在轮询回调内直接借用 `ClientEventRef::ComponentUpdated(ComponentUpdate<'_>)` 切片，零堆分配且完全避免同批次超过 32 次修订覆写或销毁重置造成的竞态；若改用缓冲式 `client.poll(...)`，写入 `SnapshotInterpolationBuffer` 时务必使用 `apply_replicated_at_rev` 或 `component_words_at_rev(entity, comp, rev)`（而非 `latest_component_words`），确保每个历史样本都与对应权威 `tick` 精确对齐。
+- **突发多包优先用 `ClientRoom::poll_with` 零拷贝就地消费（或读取事件自带的字数组）**：
+  推荐使用 `client.poll_with(now, budget, |ev| ...)` 在轮询回调内直接借用 `ClientEventRef::ComponentUpdated(ComponentUpdate<'_>)` 切片，零堆分配且完全避免同批次超过 32 次修订覆写或销毁重置造成的竞态；若使用缓冲式 `client.poll(...)`，请直接将 `ClientRoomEvent::ComponentUpdated` 中的 `words` 与同一事件的 `tick` 配对写入插值缓冲区。
 
 ## 3. `#[derive(Replicate)]`、Listen-Server 同构 `TransportMux` 与应用 RPC
 
@@ -73,7 +73,7 @@ use reelback::core::{
     Lane, NetDbgBitProfiler, NetworkEntityId, PollBudget, PriorityCandidate, SequentialAuthHook,
     ServerRoom, Timestamp,
 };
-use reelback::wire::{SchemaTable, ViewMask, q_abs_from_f64};
+use reelback::wire::{ReplicateShadow, SchemaTable, ViewMask, q_abs_from_f64};
 
 #[derive(Debug, Default, PartialEq, Replicate)]
 #[reelback(name = "ActorState", version = 1, crate_path = "::reelback::wire")]
@@ -169,10 +169,8 @@ fn main() {
         c_evs.clear();
         let _ = host_client.poll(now, PollBudget::default(), &mut c_evs);
         for ev in &c_evs {
-            if let ClientRoomEvent::ComponentUpdated { entity, component, rev, view, .. } = ev && *component == actor.id() {
-                host_client
-                    .apply_replicated_at_rev(*entity, actor, *rev, *view, &mut observed)
-                    .unwrap();
+            if let ClientRoomEvent::ComponentUpdated { component, words, view, .. } = ev && *component == actor.id() {
+                observed.apply_shadow_for_view(words, *view).unwrap();
             }
         }
     }

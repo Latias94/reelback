@@ -56,9 +56,9 @@ Client (Local Host Peer 0 or Remote Native/Wasm Client):
      - On Connected -> load level assets -> call client.signal_in_game()?
      - Handle AppMessageReceived (reliable RPCs / Lane::ReliableBulk hot-join checkpoints)
      - Handle EntitySpawned / EntityDespawned (guaranteed Spawn before ComponentUpdated)
-     - On ComponentUpdated { entity, component, rev, view, tick, .. }:
-       - Typed partial-view merge: client.apply_replicated_at_rev(entity, actor, rev, view, &mut comp)?
-       - Or raw exact words:       client.component_words_at_rev(entity, component, rev)
+     - On ComponentUpdated { entity, component, words, view, tick, .. }:
+       - Typed partial-view merge: comp.apply_shadow_for_view(words, view)?
+       - Or raw exact words:       words
        - Owned/predicted entity -> feed 3-zone reconciler / RollbackSession
        - Remote entity          -> push InterpTransformSample into client.interpolation_mut()
   2. Adjust local simulation cadence via client.update_clock_dilation(local_tick, tick_dt_us)
@@ -74,8 +74,8 @@ Client (Local Host Peer 0 or Remote Native/Wasm Client):
   `ServerRoom` sends zero entity spawns, state snapshots, or app messages while a peer is loading
   level assets, and freezes + disconnects schema-mismatched clients fail-closed with
   `DisconnectReason::AuthRejected(SCHEMA_MISMATCH_DISCONNECT_CODE)`.
-- **Prefer `ClientRoom::poll_with` for zero-copy, race-free bursts (or read exact `rev` words)**:
-  Use `client.poll_with(now, budget, |ev| ...)` to inspect borrowed `ClientEventRef::ComponentUpdated(ComponentUpdate<'_>)` slices inline with zero per-event heap allocation and zero risk of ring overwrite or despawn/reset races within a multi-packet burst. When using the buffered `client.poll(...)` API instead, read `client.apply_replicated_at_rev(...)` or `client.component_words_at_rev(entity, comp, rev)` (never `latest_component_words`) when pushing historical samples into `SnapshotInterpolationBuffer` so each sample pairs with its exact authoritative tick.
+- **Prefer `ClientRoom::poll_with` for zero-copy, race-free bursts (or read the words owned by each buffered event)**:
+  Use `client.poll_with(now, budget, |ev| ...)` to inspect borrowed `ClientEventRef::ComponentUpdated(ComponentUpdate<'_>)` slices inline with zero per-event heap allocation and zero risk of ring overwrite or despawn/reset races within a multi-packet burst. With buffered `client.poll(...)`, pair the `words` and `tick` from the same `ClientRoomEvent::ComponentUpdated` when pushing samples into `SnapshotInterpolationBuffer`.
 
 ## Typed `#[derive(Replicate)]`, Listen-Server `TransportMux` & App RPCs
 
@@ -92,7 +92,7 @@ use reelback::core::{
     Lane, NetDbgBitProfiler, NetworkEntityId, PollBudget, PriorityCandidate, SequentialAuthHook,
     ServerRoom, Timestamp,
 };
-use reelback::wire::{SchemaTable, ViewMask, q_abs_from_f64};
+use reelback::wire::{ReplicateShadow, SchemaTable, ViewMask, q_abs_from_f64};
 
 #[derive(Debug, Default, PartialEq, Replicate)]
 #[reelback(name = "ActorState", version = 1, crate_path = "::reelback::wire")]
@@ -160,7 +160,7 @@ fn main() {
     // 4. Upsert typed components via reused scratch and apply partial views cleanly on the client.
     let hero = EntityKey::new(NetworkEntityId::new(1).unwrap(), 0);
     let mut observed = ActorState {
-        ammo: 99, // Hidden from PUBLIC-only spectators; preserved by `apply_replicated_at_rev`!
+        ammo: 99, // Hidden from PUBLIC-only spectators; preserved by `apply_shadow_for_view`!
         ..Default::default()
     };
     let mut saw_rpc = false;
@@ -203,10 +203,8 @@ fn main() {
                 {
                     saw_rpc = true;
                 }
-                ClientRoomEvent::ComponentUpdated { entity, component, rev, view, .. } if *component == actor.id() => {
-                    host_client
-                        .apply_replicated_at_rev(*entity, actor, *rev, *view, &mut observed)
-                        .unwrap();
+                ClientRoomEvent::ComponentUpdated { component, words, view, .. } if *component == actor.id() => {
+                    observed.apply_shadow_for_view(words, *view).unwrap();
                 }
                 _ => {}
             }

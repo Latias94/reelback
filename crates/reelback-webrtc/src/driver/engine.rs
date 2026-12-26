@@ -945,35 +945,57 @@ impl WebRtcEngine {
         session: SessionId,
         message: OutboundMessage,
     ) -> Result<(), RejectedMessage> {
-        if message.lane == Lane::UnreliableFast
-            && let Some(deadline) = message.deadline
-        {
+        let Some(sess) = self.sessions.get_mut(&session) else {
+            return Err(RejectedMessage {
+                message,
+                error: SendError::NotConnected,
+            });
+        };
+        match sess.lifecycle {
+            PeerLifecycle::Connected => {}
+            PeerLifecycle::Handshaking { .. } => {
+                return Err(RejectedMessage {
+                    message,
+                    error: SendError::NotConnected,
+                });
+            }
+            PeerLifecycle::Rejecting { .. } | PeerLifecycle::Closed => {
+                return Err(RejectedMessage {
+                    message,
+                    error: SendError::Closed,
+                });
+            }
+        }
+
+        let max_payload = match message.lane {
+            Lane::UnreliableFast => sess.limits.max_unreliable_payload,
+            Lane::ReliableBulk | Lane::ReliableOrdered => sess.limits.max_reliable_message,
+        };
+        if message.lane == Lane::UnreliableFast && max_payload == 0 {
+            return Err(RejectedMessage {
+                message,
+                error: SendError::UnsupportedLane,
+            });
+        }
+        let actual = message.payload.len();
+        if actual > max_payload {
+            return Err(RejectedMessage {
+                message,
+                error: SendError::TooLarge {
+                    actual,
+                    maximum: max_payload,
+                },
+            });
+        }
+        if message.lane == Lane::UnreliableFast && message.deadline.is_some() {
             let per_session_cap = if self.config.max_sessions <= 1 {
                 self.config.max_outbound_datagrams
             } else {
                 (self.config.max_outbound_datagrams / 2).clamp(1, 256)
             };
-            let Some(sess) = self
-                .sessions
-                .get_mut(&session)
-                .filter(|s| matches!(s.lifecycle, PeerLifecycle::Connected))
-            else {
-                return Err(RejectedMessage {
-                    message,
-                    error: SendError::NotConnected,
-                });
-            };
-            if self.time.last_ts > deadline {
+            if message.is_expired(self.time.last_ts) {
                 sess.application_drops = sess.application_drops.saturating_add(1);
                 return Ok(());
-            }
-            let actual = message.payload.len();
-            let maximum = sess.limits.max_unreliable_payload;
-            if actual > maximum {
-                return Err(RejectedMessage {
-                    message,
-                    error: SendError::TooLarge { actual, maximum },
-                });
             }
             if sess.timed_fast.len() >= per_session_cap {
                 return Err(RejectedMessage {
@@ -999,8 +1021,7 @@ impl WebRtcEngine {
             // attempting a blocked head so a stale tail cannot schedule a past wakeup.
             if let Some(sess) = self.sessions.get_mut(&sid) {
                 let before = sess.timed_fast.len();
-                sess.timed_fast
-                    .retain(|m| m.deadline.is_none_or(|dl| self.time.last_ts <= dl));
+                sess.timed_fast.retain(|m| !m.is_expired(self.time.last_ts));
                 sess.application_drops = sess
                     .application_drops
                     .saturating_add((before - sess.timed_fast.len()) as u64);
@@ -1056,36 +1077,17 @@ impl WebRtcEngine {
                 error: SendError::NotConnected,
             });
         };
-        match sess.lifecycle {
-            PeerLifecycle::Connected => {}
-            PeerLifecycle::Handshaking { .. } => {
-                return Err(RejectedMessage {
-                    message,
-                    error: SendError::NotConnected,
-                });
-            }
-            PeerLifecycle::Rejecting { .. } | PeerLifecycle::Closed => {
-                return Err(RejectedMessage {
-                    message,
-                    error: SendError::Closed,
-                });
-            }
-        }
-
-        let max_payload = match message.lane {
-            Lane::UnreliableFast => sess.limits.max_unreliable_payload,
-            Lane::ReliableBulk | Lane::ReliableOrdered => sess.limits.max_reliable_message,
-        };
-        let actual = message.payload.len();
-        if actual > max_payload {
+        if !matches!(sess.lifecycle, PeerLifecycle::Connected) {
             return Err(RejectedMessage {
                 message,
-                error: SendError::TooLarge {
-                    actual,
-                    maximum: max_payload,
-                },
+                error: SendError::Closed,
             });
         }
+        let actual = message.payload.len();
+        let max_payload = match message.lane {
+            Lane::UnreliableFast => sess.limits.max_unreliable_payload,
+            _ => sess.limits.max_reliable_message,
+        };
         let Some(chan_id) = sess.channel_id(message.lane) else {
             return Err(RejectedMessage {
                 message,

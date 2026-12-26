@@ -156,11 +156,13 @@ impl ParsedField<'_> {
                 )
             }
             Shape::Optional => {
+                let presence = descriptors.len() as u8;
                 let present = self.shape.field_name(name, 0);
                 descriptors.push(quote! {
                     #wire::FieldDesc::new(#present, #wire::FieldKind::Bool).with_view(#view)
                 });
-                descriptors.push(desc(&self.shape.field_name(name, 1)));
+                let payload = desc(&self.shape.field_name(name, 1));
+                descriptors.push(quote!(#payload.with_optional_presence_index(#presence)));
                 let value_offset = start + 1;
                 *cursor += 1 + width;
                 let absent = self.absent_words(wire, width);

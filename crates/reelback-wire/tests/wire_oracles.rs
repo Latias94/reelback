@@ -713,7 +713,11 @@ fn schema_names_optional_references_and_signed_extreme() {
         FieldDesc::new("target_present", FieldKind::Bool),
         FieldDesc::new("target_value", FieldKind::EntityRef),
     ];
-    let schema = ComponentSchema::new("Ref", 1, FIELDS).unwrap();
+    let plain = ComponentSchema::new("Ref", 1, FIELDS).unwrap();
+    assert_eq!(plain.collect_entity_refs(&[0, 42, 0], &mut [0]), Ok(1));
+    const OPTIONAL: &[FieldDesc] = &[FIELDS[0], FIELDS[1].with_optional_presence_index(0)];
+    let schema = ComponentSchema::new("Ref", 1, OPTIONAL).unwrap();
+    assert_ne!(schema.fingerprint(), plain.fingerprint());
     let mut refs = [0];
     assert_eq!(schema.collect_entity_refs(&[0, 42, 0], &mut refs), Ok(0));
     assert_eq!(schema.collect_entity_refs(&[1, 42, 0], &mut refs), Ok(1));

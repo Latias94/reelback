@@ -202,11 +202,10 @@ function createWorkerRuntime({
   let wsTxTimer = null;
   let wsWriteStallTimeoutMs = 5000;
   let wsWriteDeadline = 0;
+  let wsLastBufferedAmount = 0;
   let wsClosingReason = null;
   const wsPending = [];
   const wsTxQueue = [];
-  const wsFastCtrlPending = [];
-  let wsFastCtrlDrops = 0;
   let orderedWriter = null;
   let bulkWriters = [];
   let datagramWriter = null;
@@ -301,29 +300,14 @@ function createWorkerRuntime({
 
   function drainFast() {
     if (hidden) return;
-    if (wsFastCtrlDrops) {
-      postMessage({ type: "app_drop", count: wsFastCtrlDrops });
-      wsFastCtrlDrops = 0;
-    }
-    while (fastInFlight < rxCreditLimit && wsFastCtrlPending.length) {
-      forwardFast(wsFastCtrlPending.shift());
-    }
+    if (socket || wsClosingReason) return drainSocketMessages();
     if (fastInFlight < rxCreditLimit && latestFast) {
       forwardFast(latestFast);
       latestFast = null;
     }
   }
 
-  function receiveFast(payload, replaceable = true) {
-    if (!replaceable) {
-      if (wsFastCtrlPending.length >= rxCreditLimit * 4) {
-        // Batch overflow telemetry until the main thread resumes consuming messages.
-        wsFastCtrlDrops++;
-        return;
-      }
-      wsFastCtrlPending.push(payload);
-      return drainFast();
-    }
+  function receiveFast(payload) {
     if (!hidden) {
       latestFast = payload;
       return drainFast();
@@ -400,7 +384,6 @@ function createWorkerRuntime({
     stopSocketSends();
     wsClosingReason = null;
     wsPending.length = 0;
-    wsFastCtrlPending.length = 0;
     if (socket) {
       const ws = socket;
       socket = null;
@@ -510,7 +493,7 @@ function createWorkerRuntime({
     if (!wsPending.length) return cleanupAndNotify(kind, appCode);
     stopSocketSends();
     wsClosingReason = { kind, code: appCode };
-    deferClose(kind, appCode, 5000);
+    deferClose("transport_fault", 22, 5000);
   }
 
   function drainSocketMessages() {
@@ -518,6 +501,12 @@ function createWorkerRuntime({
       rxInFlight++;
       const msg = wsPending.shift();
       postTransfer(msg, [msg.payload]);
+    }
+    if (wsReady && !hidden && latestFast && rxInFlight < rxCreditLimit) {
+      const payload = latestFast.buffer;
+      latestFast = null;
+      rxInFlight++;
+      postTransfer({ type: "message", lane: LANE_FAST, payload }, [payload]);
     }
     if (wsClosingReason && !wsPending.length) {
       cleanupAndNotify(wsClosingReason.kind, wsClosingReason.code);
@@ -559,8 +548,8 @@ function createWorkerRuntime({
         !validSocketPayload(lane, frame.length - 3)) {
       return cleanupAndNotify("transport_fault", 15);
     }
-    if (lane === LANE_FAST) return receiveFast(frame.slice(3), (frame[2] & 1) !== 0);
-    // Browser WebSocket has no pull API. Bound the FIFO shared by both reliable lanes.
+    if (lane === LANE_FAST && (frame[2] & 1)) return receiveFast(frame.slice(3));
+    // All one-shot frames share host-consumption credits, including Lane 0 while hidden.
     if (wsPending.length >= rxCreditLimit * 4) return cleanupAndNotify("transport_fault", 22);
     wsPending.push({ type: "message", lane, payload: data.slice(3) });
     drainSocketMessages();
@@ -774,12 +763,15 @@ function createWorkerRuntime({
 
   function drainSocketSends() {
     if (closed || !socket) return;
-    if (wsTxQueue.length && nowMs() >= wsWriteDeadline) return cleanupAndNotify("timed_out", 0);
+    if (socket.bufferedAmount < wsLastBufferedAmount) wsWriteDeadline = nowMs() + wsWriteStallTimeoutMs;
     while (wsTxQueue.length && socket.bufferedAmount < wsMaxReliableBufferedBytes) {
       sendSocketFrame(wsTxQueue.shift());
+      if (closed || !socket) return;
       wsWriteDeadline = nowMs() + wsWriteStallTimeoutMs;
     }
+    wsLastBufferedAmount = socket.bufferedAmount;
     if (!wsTxQueue.length) stopSocketSends();
+    else if (nowMs() >= wsWriteDeadline) cleanupAndNotify("timed_out", 0);
   }
 
   async function handleSend(cmd) {
@@ -814,7 +806,10 @@ function createWorkerRuntime({
       if (!wsTxQueue.length && socket.bufferedAmount < wsMaxReliableBufferedBytes) {
         return sendSocketFrame(item);
       }
-      if (!wsTxQueue.length) wsWriteDeadline = nowMs() + wsWriteStallTimeoutMs;
+      if (!wsTxQueue.length) {
+        wsLastBufferedAmount = socket.bufferedAmount;
+        wsWriteDeadline = nowMs() + wsWriteStallTimeoutMs;
+      }
       wsTxQueue.push(item);
       if (wsTxTimer === null) wsTxTimer = setInterval(drainSocketSends, 10);
       return;

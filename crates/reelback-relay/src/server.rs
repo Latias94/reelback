@@ -45,10 +45,9 @@ struct SnapshotCursor {
     topology_sent: bool,
     // High-water mark of the forward scan, unchanged by a dirty replay.
     last_grant: Option<EntityKey>,
-    teleport_pending: bool,
+    sent_teleport: Option<EntityKey>,
     state_pending: Option<EntityKey>,
-    // The first committed refresh closes admission for routine updates.
-    last_refresh: Option<EntityKey>,
+    sent_refresh: Option<EntityKey>,
 }
 
 #[derive(Default)]
@@ -58,22 +57,55 @@ struct SnapshotSyncState {
     dirty_behind_cursor: BTreeSet<EntityKey>,
     // Coalesce datagrams lost during the forward scan into one state-only pass.
     refresh: BTreeSet<EntityKey>,
+    refreshed_once: BTreeSet<EntityKey>,
+    // One bootstrap authorization per grant. Later epochs coalesce until Ready.
+    teleports: BTreeSet<EntityKey>,
+    authorized: BTreeSet<EntityKey>,
+    // Preserve the last authorized sample only if a later teleport would overtake
+    // a pending page. Never replay a bootstrap-only StateSnapshot after Ready.
+    after_ready: BTreeMap<EntityKey, Option<RelayStateSample>>,
 }
 
 impl SnapshotSyncState {
     fn invalidate(&mut self, entity: EntityKey) {
         if self.cursor.state_pending == Some(entity) {
             self.cursor.state_pending = None;
-            self.cursor.teleport_pending = false;
         }
         self.refresh.remove(&entity);
+        self.refreshed_once.remove(&entity);
+        self.teleports.remove(&entity);
+        self.authorized.remove(&entity);
+        self.after_ready.remove(&entity);
     }
 
     // Return true when the cursor will deliver this change on the reliable lane.
-    fn on_control(&mut self, message: &RelayWireMessage) -> bool {
+    fn on_control(
+        &mut self,
+        message: &RelayWireMessage,
+        states: &BTreeMap<EntityKey, RelayStateSample>,
+    ) -> bool {
         let entity = match message {
             RelayWireMessage::AuthorityGrant { binding } => binding.entity,
-            RelayWireMessage::TeleportAuthorized { entity, .. } => *entity,
+            RelayWireMessage::TeleportAuthorized { entity, .. } => {
+                if Some(*entity) <= self.cursor.last_grant
+                    && !self.dirty_behind_cursor.contains(entity)
+                {
+                    if self.authorized.contains(entity) {
+                        let pending = self.cursor.state_pending == Some(*entity)
+                            || self.refresh.contains(entity);
+                        self.after_ready.entry(*entity).or_insert_with(|| {
+                            if pending {
+                                states.get(entity).cloned()
+                            } else {
+                                None
+                            }
+                        });
+                    } else {
+                        self.teleports.insert(*entity);
+                    }
+                }
+                return true;
+            }
             RelayWireMessage::EntityDespawned { entity, .. } => {
                 self.invalidate(*entity);
                 self.dirty_behind_cursor.remove(entity);
@@ -95,15 +127,25 @@ impl SnapshotSyncState {
         if Some(entity) > self.cursor.last_grant
             || self.cursor.state_pending == Some(entity)
             || self.dirty_behind_cursor.contains(&entity)
+            || self.after_ready.contains_key(&entity)
         {
             return true;
         }
-        // Once the refresh pass starts only a previously absent sample can
-        // add work (once per key). Normal updates never replay a grant.
-        if first || self.cursor.last_refresh.is_none() {
+        if first || !self.refreshed_once.contains(&entity) {
             self.refresh.insert(entity);
         }
-        false
+        self.teleports.contains(&entity)
+    }
+
+    fn sample<'a>(
+        &'a self,
+        key: EntityKey,
+        states: &'a BTreeMap<EntityKey, RelayStateSample>,
+    ) -> Option<&'a RelayStateSample> {
+        match self.after_ready.get(&key) {
+            Some(frozen) => frozen.as_ref(),
+            None => states.get(&key),
+        }
     }
 }
 
@@ -408,6 +450,8 @@ impl RoomRelayServer {
     ) -> Result<(Vec<u8>, Option<SnapshotCursor>), RelayCodecError> {
         use core::ops::Bound::{Excluded, Unbounded};
         let mut cursor = sync.cursor;
+        cursor.sent_refresh = None;
+        cursor.sent_teleport = None;
         let topology_epoch = self.authority.topology_epoch();
         if !cursor.topology_sent {
             cursor.topology_sent = true;
@@ -418,21 +462,20 @@ impl RoomRelayServer {
             };
             return Ok((encode_relay_message(&header)?, Some(cursor)));
         }
-        if cursor.teleport_pending {
-            cursor.teleport_pending = false;
-            if let Some(lease) = cursor
-                .state_pending
-                .and_then(|key| self.authority.lease(key))
-            {
-                let teleport = RelayWireMessage::TeleportAuthorized {
-                    entity: lease.binding.entity,
-                    teleport_epoch: lease.teleport_epoch,
-                };
-                return Ok((encode_relay_message(&teleport)?, Some(cursor)));
-            }
+        if let Some(&key) = sync.teleports.first() {
+            let lease = self
+                .authority
+                .lease(key)
+                .ok_or(RelayCodecError::Malformed)?;
+            cursor.sent_teleport = Some(key);
+            let teleport = RelayWireMessage::TeleportAuthorized {
+                entity: key,
+                teleport_epoch: lease.teleport_epoch,
+            };
+            return Ok((encode_relay_message(&teleport)?, Some(cursor)));
         }
         if let Some(key) = cursor.state_pending.take()
-            && let Some(state) = self.latest_state(key)
+            && let Some(state) = sync.sample(key, &self.states)
         {
             return Ok((encode_snapshot(state)?, Some(cursor)));
         }
@@ -448,7 +491,7 @@ impl RoomRelayServer {
                 .lease(key)
                 .ok_or(RelayCodecError::Malformed)?;
             cursor.last_grant = cursor.last_grant.max(Some(key));
-            cursor.teleport_pending = lease.teleport_epoch > 0;
+
             cursor.state_pending = Some(key);
             let grant = RelayWireMessage::AuthorityGrant {
                 binding: lease.binding,
@@ -456,8 +499,10 @@ impl RoomRelayServer {
             return Ok((encode_relay_message(&grant)?, Some(cursor)));
         }
         if let Some(&key) = sync.refresh.first() {
-            let state = self.latest_state(key).ok_or(RelayCodecError::Malformed)?;
-            cursor.last_refresh = Some(key);
+            let state = sync
+                .sample(key, &self.states)
+                .ok_or(RelayCodecError::Malformed)?;
+            cursor.sent_refresh = Some(key);
             return Ok((encode_snapshot(state)?, Some(cursor)));
         }
         let ready = RelayWireMessage::InitialStateReady {
@@ -530,10 +575,21 @@ impl RoomRelayServer {
         *budget = charged;
         if let Some(next) = next {
             if let Some(sync) = self.snapshots.get_mut(&peer) {
-                if let Some(key) = next.state_pending {
-                    sync.dirty_behind_cursor.remove(&key);
-                } else if let Some(key) = next.last_refresh {
+                if let Some(key) = next.sent_teleport {
+                    sync.teleports.remove(&key);
+                    sync.authorized.insert(key);
+                } else if let Some(key) = next.sent_refresh {
                     sync.refresh.remove(&key);
+                    sync.refreshed_once.insert(key);
+                } else if let Some(key) = next.state_pending {
+                    sync.dirty_behind_cursor.remove(&key);
+                    if self
+                        .authority
+                        .lease(key)
+                        .is_some_and(|lease| lease.teleport_epoch > 0)
+                    {
+                        sync.teleports.insert(key);
+                    }
                 }
                 sync.cursor = next;
             }
@@ -544,7 +600,32 @@ impl RoomRelayServer {
             }
         } else {
             self.barrier_announced |= self.authority.barrier().is_active();
-            self.snapshots.remove(&peer);
+            if let Some(sync) = self.snapshots.remove(&peer) {
+                // Hand off coalesced updates to the ordered FIFO, behind Ready. Do not
+                // consume another slot of this tick's bootstrap budget.
+                for key in sync.after_ready.into_keys() {
+                    let Some(lease) = self.authority.lease(key) else {
+                        continue;
+                    };
+                    let control = RelayWireMessage::TeleportAuthorized {
+                        entity: key,
+                        teleport_epoch: lease.teleport_epoch,
+                    };
+                    let queue = self.pending_control.entry(peer).or_default();
+                    let Ok(bytes) = encode_relay_message(&control) else {
+                        self.failures.insert(peer, session);
+                        break;
+                    };
+                    if queue.len() >= MAX_PENDING_CONTROL_PER_PEER {
+                        self.failures.insert(peer, session);
+                        break;
+                    }
+                    queue.push_back((
+                        self.authority.topology_epoch(),
+                        OutboundMessage::reliable_ordered(bytes),
+                    ));
+                }
+            }
             SendStep::Sent
         }
     }
@@ -972,7 +1053,7 @@ impl RoomRelayServer {
             driver,
             Some(binding.owner),
             OutboundMessage::fast_snapshot(frame, None),
-            |sync| sync.on_state(entity, first),
+            |sync, _| sync.on_state(entity, first),
         );
         if sent > 0 {
             self.stats.forwarded_states = self.stats.forwarded_states.saturating_add(1);
@@ -1048,7 +1129,7 @@ impl RoomRelayServer {
             driver,
             exclude,
             OutboundMessage::reliable_ordered(payload),
-            |sync| sync.on_control(msg),
+            |sync, states| sync.on_control(msg, states),
         )
     }
 
@@ -1057,14 +1138,17 @@ impl RoomRelayServer {
         driver: &mut D,
         exclude: Option<PeerId>,
         out: OutboundMessage,
-        covered: impl Fn(&mut SnapshotSyncState) -> bool,
+        covered: impl Fn(&mut SnapshotSyncState, &BTreeMap<EntityKey, RelayStateSample>) -> bool,
     ) -> usize {
         let mut peers = core::mem::take(&mut self.recipients);
         peers.clear();
         peers.extend(self.peer_to_session.keys().copied().filter(|peer| {
             Some(*peer) != exclude
                 && !self.failures.contains_key(peer)
-                && !self.snapshots.get_mut(peer).is_some_and(&covered)
+                && !self
+                    .snapshots
+                    .get_mut(peer)
+                    .is_some_and(|sync| covered(sync, &self.states))
         }));
         let mut sent = 0;
         if let Some((&last, rest)) = peers.split_last() {
