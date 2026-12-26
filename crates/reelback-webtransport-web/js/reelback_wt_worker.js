@@ -1,4 +1,4 @@
-// Reelback Dedicated Web Worker for browser WebTransport (ADR-0003).
+// Reelback Dedicated Web Worker for WebTransport and WebSocket fallback (ADR-0003).
 //
 // Zero-COOP/COEP design:
 // - Uses Transferable ArrayBuffer postMessage (no shared-memory cross-origin isolation needed).
@@ -14,6 +14,7 @@
 "use strict";
 
 const WT_PROTOCOL_VERSION = 1;
+const WS_PROTOCOL_VERSION = 1;
 const MIN_BULK_STREAMS = 2;
 const MAX_BULK_STREAMS = 4;
 const MAX_AUTH_PAYLOAD_BYTES = 16 * 1024;
@@ -33,6 +34,12 @@ const DATAGRAM_TAG_PONG = 0x22;
 const LANE_FAST = 0;
 const LANE_BULK = 1;
 const LANE_ORDERED = 2;
+
+function authCloseCode(reason) {
+  if (typeof reason !== "string" || !/^AUTH:[0-9]+$/.test(reason)) return null;
+  const code = Number(reason.slice(5));
+  return code <= 0xffff ? code : null;
+}
 
 function clampBulkStreams(n) {
   const u = n >>> 0;
@@ -166,6 +173,7 @@ class StreamFrameReader {
 function createWorkerRuntime({
   postMessage,
   createWebTransport = (url, options) => new WebTransport(url, options),
+  createWebSocket = (url) => new WebSocket(url),
   nowMs = () => performance.now(),
   setTimeout = globalThis.setTimeout.bind(globalThis),
   clearTimeout = globalThis.clearTimeout.bind(globalThis),
@@ -182,6 +190,10 @@ function createWorkerRuntime({
   let mtuInFlight = false;
   let reportedMtu = null;
   let transport = null;
+  let socket = null;
+  let wsReady = false;
+  let wsBackpressureBytes = 64 * 1024;
+  const wsPending = [];
   let orderedWriter = null;
   let bulkWriters = [];
   let datagramWriter = null;
@@ -220,6 +232,7 @@ function createWorkerRuntime({
     const n = count >>> 0;
     if (closed || n === 0) return;
     rxInFlight = Math.max(0, rxInFlight - n);
+    if (socket) return drainSocketMessages();
     while (rxInFlight < rxCreditLimit && rxCreditWaiters.length) {
       // Transfer ownership synchronously, before a resumed reader can run.
       rxInFlight += 1;
@@ -277,6 +290,15 @@ function createWorkerRuntime({
     postTransfer({ type: "message", lane: LANE_FAST, payload: payload.buffer }, [payload.buffer]);
   }
 
+  function receiveFast(payload) {
+    if (!hidden) return forwardFast(payload);
+    if (hiddenLatestDatagram !== null && !hiddenCoalescedNotified) {
+      hiddenCoalescedNotified = true;
+      postMessage({ type: "hidden_coalesced" });
+    }
+    hiddenLatestDatagram = payload;
+  }
+
   function stopStream(stream, method) {
     try { Promise.resolve(stream[method]()).catch(() => {}); } catch (_) { /* already closed */ }
   }
@@ -319,6 +341,13 @@ function createWorkerRuntime({
     pendingPings.clear();
     rxInFlight = 0;
     releaseAllRxWaiters();
+    wsPending.length = 0;
+    if (socket) {
+      const ws = socket;
+      socket = null;
+      const appClose = kind === "local_close" && code >= 1 && code <= 999;
+      try { ws.close(appClose ? 4000 + code : 1000); } catch (_) { /* already closed */ }
+    }
     if (t) {
       try {
         t.close({ closeCode: (code >>> 0) & 0xffff, reason: kind });
@@ -369,15 +398,7 @@ function createWorkerRuntime({
         if (tag === DATAGRAM_TAG_DATA) {
           const payload = new Uint8Array(value.byteLength - 1);
           payload.set(value.subarray(1));
-          if (hidden) {
-            if (hiddenLatestDatagram !== null && !hiddenCoalescedNotified) {
-              hiddenCoalescedNotified = true;
-              postMessage({ type: "hidden_coalesced" });
-            }
-            hiddenLatestDatagram = payload;
-            continue;
-          }
-          forwardFast(payload);
+          receiveFast(payload);
         } else if (tag === DATAGRAM_TAG_PING && value.byteLength === 9) {
           const view = new DataView(value.buffer, value.byteOffset, 9);
           const seq = view.getBigUint64(1, true);
@@ -402,28 +423,119 @@ function createWorkerRuntime({
     }
   }
 
+  function socketClosed({ code, reason }) {
+    if (closed) return;
+    socket = null;
+    if (code >= 4000 && code <= 4999) {
+      const auth = authCloseCode(reason);
+      if (auth !== null) return cleanupAndNotify("auth_rejected", auth);
+      return cleanupAndNotify("remote_close", code - 4000);
+    }
+    if (code === 1000) return cleanupAndNotify("remote_close", 0);
+    cleanupAndNotify("transport_fault", code === 1002 ? 15 : 1);
+  }
+
+  function drainSocketMessages() {
+    while (rxInFlight < rxCreditLimit && wsPending.length) {
+      rxInFlight++;
+      const msg = wsPending.shift();
+      postTransfer(msg, [msg.payload]);
+    }
+  }
+
+  function socketHandshake(frame) {
+    const view = new DataView(frame.buffer);
+    if (frame[0] === FRAME_TAG_HANDSHAKE_REJECT && frame.length >= 3 && frame.length <= 259) {
+      try {
+        new TextDecoder("utf-8", { fatal: true }).decode(frame.subarray(3));
+      } catch (_) {
+        return cleanupAndNotify("transport_fault", 6);
+      }
+      return cleanupAndNotify("auth_rejected", view.getUint16(1));
+    }
+    if (frame[0] !== FRAME_TAG_HANDSHAKE_OK || frame.length !== 11 ||
+        view.getUint16(1) !== WS_PROTOCOL_VERSION || !view.getUint32(3) || !view.getUint32(7)) {
+      return cleanupAndNotify("transport_fault", 6);
+    }
+    maxReliable = Math.min(maxReliable, view.getUint32(3));
+    lastMaxUnreliable = Math.min(lastMaxUnreliable, view.getUint32(7));
+    clearTimeout(handshakeTimer);
+    handshakeTimer = null;
+    wsReady = true;
+    postMessage({ type: "connected", bulkStreams: 1, maxReliable,
+      maxUnreliable: lastMaxUnreliable, preferredBulkChunk });
+  }
+
+  function validSocketPayload(lane, bytes) {
+    return (lane === LANE_FAST || lane === LANE_BULK || lane === LANE_ORDERED) &&
+      bytes <= (lane === LANE_FAST ? lastMaxUnreliable : maxReliable);
+  }
+
+  function socketMessage({ data }) {
+    if (closed) return;
+    if (!(data instanceof ArrayBuffer)) return cleanupAndNotify("transport_fault", 15);
+    const frame = new Uint8Array(data);
+    if (!wsReady) return socketHandshake(frame);
+    const lane = frame[1];
+    if (frame.length < 3 || frame[0] !== FRAME_TAG_DATA || (frame[2] & ~1) !== 0 ||
+        !validSocketPayload(lane, frame.length - 3)) {
+      return cleanupAndNotify("transport_fault", 15);
+    }
+    if (lane === LANE_FAST) return receiveFast(frame.slice(3));
+    // Browser WebSocket has no pull API. Bound the FIFO shared by both reliable lanes.
+    if (wsPending.length >= rxCreditLimit * 4) return cleanupAndNotify("transport_fault", 22);
+    wsPending.push({ type: "message", lane, payload: data.slice(3) });
+    drainSocketMessages();
+  }
+
+  function connectSocket(cmd) {
+    const auth = new Uint8Array(cmd.authPayload);
+    lastMaxUnreliable = (cmd.maxUnreliable ?? 1200) >>> 0;
+    wsBackpressureBytes = cmd.wsBackpressureBytes ?? wsBackpressureBytes;
+    if (!lastMaxUnreliable || auth.length > MAX_AUTH_PAYLOAD_BYTES) {
+      return cleanupAndNotify("transport_fault", 6);
+    }
+    try {
+      const ws = createWebSocket(cmd.url);
+      socket = ws;
+      ws.binaryType = "arraybuffer";
+      ws.onopen = () => {
+        if (closed) return;
+        const request = new Uint8Array(11 + auth.length);
+        const view = new DataView(request.buffer);
+        request[0] = FRAME_TAG_HANDSHAKE_REQ;
+        view.setUint16(1, WS_PROTOCOL_VERSION);
+        view.setUint32(3, maxReliable);
+        view.setUint32(7, lastMaxUnreliable);
+        request.set(auth, 11);
+        try { ws.send(request); } catch (_) { cleanupAndNotify("transport_fault", 1); }
+      };
+      ws.onmessage = socketMessage;
+      // A browser error is followed by close, which carries the actual status and reason.
+      ws.onclose = socketClosed;
+    } catch (_) {
+      cleanupAndNotify("transport_fault", 1);
+    }
+  }
+
   function handleConnect(cmd) {
     if (started || closed) return;
     started = true;
     const timeout = Math.max(1, (cmd.handshakeTimeoutMs >>> 0) || 10000);
     const deadline = nowMs() + timeout;
-    const stopped = new Promise(resolve => { finishHandshake = resolve; });
     handshakeTimer = setTimeout(() => cleanupAndNotify("timed_out", 0), timeout);
+    maxReliable = (cmd.maxReliable ?? 256 * 1024) >>> 0;
+    if (!maxReliable) return cleanupAndNotify("transport_fault", 6);
+    preferredBulkChunk = Math.max(1, (cmd.preferredBulkChunk ?? 16 * 1024) >>> 0);
+    rxCreditLimit = Math.min(256, (cmd.initialRxCredits >>> 0) || 256);
+    if (cmd.transport === "websocket" || /^wss?:\/\//.test(cmd.url)) return connectSocket(cmd);
+    const stopped = new Promise(resolve => { finishHandshake = resolve; });
     return Promise.race([connect(cmd, deadline), stopped]);
   }
 
   async function connect(cmd, deadline) {
-    closed = false;
-    hidden = false;
-    hiddenLatestDatagram = null;
-    hiddenCoalescedNotified = false;
-    maxReliable = Math.max(1, cmd.maxReliable >>> 0);
-    preferredBulkChunk = Math.max(1, cmd.preferredBulkChunk >>> 0);
     const reqPool = clampBulkStreams(cmd.bulkStreams);
     const keepaliveMs = Math.max(250, cmd.keepaliveIntervalMs >>> 0);
-    rxCreditLimit = Math.max(1, (cmd.initialRxCredits >>> 0) || 256);
-    rxInFlight = 0;
-    rxCreditWaiters = [];
 
     // Timer callbacks may be delayed by a long chain of stream microtasks.
     function expired() {
@@ -444,6 +556,8 @@ function createWorkerRuntime({
       transport = localTransport;
       localTransport.closed.then(
         (info) => {
+          const auth = authCloseCode(info?.reason);
+          if (auth !== null) return cleanupAndNotify("auth_rejected", auth);
           const code =
             info && typeof info.closeCode === "number" && Number.isFinite(info.closeCode)
               ? Math.max(0, Math.min(0xffff, info.closeCode >>> 0))
@@ -565,14 +679,32 @@ function createWorkerRuntime({
     const lane = cmd.lane >>> 0;
     const payload = new Uint8Array(cmd.payload);
     const bytes = payload.byteLength;
-    if (closed || !transport) {
+    if (closed || (!transport && !wsReady)) {
       postMessage({ type: "tx_ack", lane, bytes, delivered: false });
       return;
     }
 
-    if (hidden && lane === LANE_FAST && cmd.isReplaceableSnapshot) {
+    if (socket && !validSocketPayload(cmd.lane, bytes)) {
+      return cleanupAndNotify("transport_fault", 15);
+    }
+    if (lane === LANE_FAST && cmd.isReplaceableSnapshot &&
+        (hidden || (socket && socket.bufferedAmount >= wsBackpressureBytes))) {
       postMessage({ type: "app_drop", count: 1 });
       postMessage({ type: "tx_ack", lane, bytes, delivered: false });
+      return;
+    }
+
+    if (socket) {
+      try {
+        const frame = new Uint8Array(3 + bytes);
+        frame.set([FRAME_TAG_DATA, lane, cmd.isReplaceableSnapshot ? 1 : 0]);
+        frame.set(payload, 3);
+        socket.send(frame);
+        postMessage({ type: "tx_ack", lane, bytes, delivered: true });
+      } catch (_) {
+        postMessage({ type: "tx_ack", lane, bytes, delivered: false });
+        cleanupAndNotify("transport_fault", 10);
+      }
       return;
     }
 

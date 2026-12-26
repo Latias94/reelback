@@ -11,10 +11,11 @@ use reelback_core::{
 };
 use reelback_webtransport_web::{
     DATAGRAM_TAG_PING, DATAGRAM_TAG_PONG, DecodedDatagram, FRAME_TAG_DATA, HandshakeResponse,
-    PageVisibility, WORKER_SCRIPT_SOURCE, WebTransportWebConfig, WebTransportWebCore,
-    WorkerCommand, WorkerEvent, bulk_role_for_slot, decode_datagram, decode_handshake_response,
-    decode_stream_frame, encode_datagram_data, encode_handshake_ok, encode_handshake_reject,
-    encode_handshake_request, encode_keepalive_datagram, encode_stream_frame,
+    PageVisibility, WORKER_SCRIPT_SOURCE, WebSocketWebConfig, WebSocketWebCore,
+    WebTransportWebConfig, WebTransportWebCore, WorkerCommand, WorkerEvent, bulk_role_for_slot,
+    decode_datagram, decode_handshake_response, decode_stream_frame, encode_datagram_data,
+    encode_handshake_ok, encode_handshake_reject, encode_handshake_request,
+    encode_keepalive_datagram, encode_stream_frame,
 };
 
 #[test]
@@ -430,14 +431,17 @@ fn node_worker_matches_native_and_web_vectors() {
         .unwrap_or_else(|_| env!("CARGO_MANIFEST_DIR").to_string());
     let mut cmd = std::process::Command::new("node");
     cmd.arg(std::path::Path::new(&manifest_dir).join("tests/worker_runtime.mjs"));
-    let mut vector = |web: Vec<u8>, other: Vec<u8>| {
-        assert_eq!(web, other);
+    let mut add_frame = |frame: Vec<u8>| {
         use std::fmt::Write;
         let mut hex = String::new();
-        for b in web {
+        for b in frame {
             write!(hex, "{b:02x}").unwrap();
         }
         cmd.arg(hex);
+    };
+    let mut vector = |web: Vec<u8>, other: Vec<u8>| {
+        assert_eq!(web, other);
+        add_frame(web);
     };
     let payload = &[0xab, 0xcd];
     vector(
@@ -462,6 +466,17 @@ fn node_worker_matches_native_and_web_vectors() {
             encode_handshake_reject(403, &reason).unwrap(),
             native::encode_handshake_reject(403, &reason).unwrap(),
         );
+    }
+    use reelback_ws::protocol as ws;
+    for bytes in [
+        ws::encode_handshake_request(65536, 1200, payload).unwrap(),
+        ws::encode_handshake_ok(131072, 1024),
+        ws::encode_handshake_reject(0x5343, &"a".repeat(256)),
+        ws::encode_data_frame(Lane::UnreliableFast, true, payload, 1200).unwrap(),
+        ws::encode_data_frame(Lane::ReliableBulk, false, payload, 65536).unwrap(),
+        ws::encode_data_frame(Lane::ReliableOrdered, false, payload, 65536).unwrap(),
+    ] {
+        add_frame(bytes);
     }
     match cmd.status() {
         Ok(status) => assert!(status.success(), "Worker runtime failed: {status}"),
@@ -673,4 +688,190 @@ fn phase4_config_protocol_and_closed_push_worker_event_guards() {
         },
         Timestamp::ZERO,
     ));
+}
+
+#[test]
+fn websocket_core_preserves_native_fallback_semantics_and_credits() {
+    use reelback_core::ReliabilityOwner;
+    let config = WebSocketWebConfig::wan_fallback();
+    for url in [
+        "https://example.test",
+        "ws://",
+        "wss:///path",
+        "ws://host/#fragment",
+    ] {
+        assert!(WebSocketWebCore::connect(url.into(), vec![], config).is_err());
+    }
+    for (url, encrypted) in [
+        ("ws://example.test", false),
+        ("wss://example.test/path", true),
+    ] {
+        let mut core = WebSocketWebCore::connect(url.into(), vec![42], config).unwrap();
+        let sid = core.session_id();
+        assert!(core.capabilities(sid).is_none());
+        assert!(
+            matches!(core.pop_worker_command(), Some(WorkerCommand::ConnectWebSocket {
+            ws_backpressure_bytes: 16384, max_unreliable_payload: 1200, initial_rx_credits: 256, auth_payload, ..
+        }) if auth_payload == [42])
+        );
+        let now = Timestamp::ZERO;
+        core.push_worker_event(ws_connected(), now);
+        let mut events = Vec::new();
+        let _ = core.poll(now, &mut events, PollBudget::default());
+        let caps = core.capabilities(sid).unwrap();
+        let limits = core.payload_limits(sid).unwrap();
+        assert!(
+            matches!(events.as_slice(), [TransportEvent::Connected {session, capabilities, ..}] if *session == sid && *capabilities == caps)
+        );
+        assert_eq!(caps.unreliable, UnreliableCapability::ReliableFallback);
+        assert_eq!(caps.bulk, BulkCapability::ReliableOrdered);
+        assert_eq!(core.negotiated_bulk_streams(), 1);
+        assert_eq!(caps.reliability_owner, [ReliabilityOwner::Native; 3]);
+        assert!(caps.obeys_zero_double_arq() && !caps.native_telemetry);
+        assert_eq!(caps.encrypted, encrypted);
+        assert_eq!(caps.max_reliable_message, 65536);
+        assert_eq!(limits.max_unreliable_payload, 1200);
+        core.push_worker_event(
+            WorkerEvent::PayloadLimitsChanged {
+                max_unreliable_payload: 0,
+            },
+            now,
+        );
+        assert_eq!(core.payload_limits(sid), Some(limits));
+        let rejected = core
+            .try_send(sid, OutboundMessage::fast_input(vec![7; 1201], None))
+            .unwrap_err();
+        assert_eq!(rejected.message.payload, vec![7; 1201]);
+        assert_eq!(
+            rejected.error,
+            SendError::TooLarge {
+                actual: 1201,
+                maximum: 1200
+            }
+        );
+        for msg in [
+            OutboundMessage::fast_snapshot(vec![1], None),
+            OutboundMessage::reliable_bulk(vec![2]),
+            OutboundMessage::reliable_ordered(vec![3]),
+        ] {
+            let lane = msg.lane;
+            core.try_send(sid, msg).unwrap();
+            assert!(
+                matches!(core.pop_worker_command(),Some(WorkerCommand::Send {lane: sent,..}) if sent == lane)
+            );
+            core.push_worker_event(
+                WorkerEvent::TxAck {
+                    lane,
+                    bytes: 1,
+                    delivered: true,
+                },
+                now,
+            );
+            core.push_worker_event(
+                WorkerEvent::Message {
+                    lane,
+                    payload: vec![42],
+                },
+                now,
+            );
+        }
+        events.clear();
+        let _ = core.poll(now, &mut events, PollBudget::default());
+        assert_eq!(events.len(), 3);
+        assert_eq!(
+            core.pop_worker_command(),
+            Some(WorkerCommand::GrantRxCredit { count: 2 })
+        );
+        assert_eq!(core.telemetry(sid).unwrap().tx_bytes, 3);
+        core.disconnect(sid, DisconnectReason::LocalClose(7));
+        assert_eq!(
+            core.pop_worker_command(),
+            Some(WorkerCommand::Disconnect { code: 7 })
+        );
+        assert!(!core.push_worker_event(ws_connected(), now));
+    }
+}
+
+fn ws_connected() -> WorkerEvent {
+    WorkerEvent::Connected {
+        bulk_streams: 1,
+        max_reliable_message: 65536,
+        max_unreliable_payload: 2048,
+        preferred_bulk_chunk: 16384,
+    }
+}
+
+#[test]
+fn browser_candidate_failover_stops_on_auth_rejection_before_or_after_connect() {
+    use reelback_core::{
+        CandidateSpec, FallbackEvent, FallbackPhase, FallbackStopReason, FallbackTransportDriver,
+        ReconnectPolicy,
+    };
+    let now = Timestamp::ZERO;
+    let auth = DisconnectReason::AuthRejected(0x5343);
+    for first_failure in [
+        auth,
+        DisconnectReason::TimedOut,
+        DisconnectReason::TransportFault(1),
+    ] {
+        let mut fallback = FallbackTransportDriver::new(
+            vec![CandidateSpec::new("wt", 100), CandidateSpec::new("ws", 100)],
+            ReconnectPolicy::default(),
+            |index| -> Result<Box<dyn TransportDriver>, DisconnectReason> {
+                if index == 0 {
+                    let mut wt = WebTransportWebCore::connect(
+                        "https://example.test".into(),
+                        vec![],
+                        Default::default(),
+                    )
+                    .unwrap();
+                    wt.push_worker_event(
+                        WorkerEvent::Disconnected {
+                            reason: first_failure,
+                        },
+                        now,
+                    );
+                    return Ok(Box::new(wt));
+                }
+                assert_ne!(first_failure, auth);
+                let mut ws = WebSocketWebCore::connect(
+                    "wss://example.test".into(),
+                    vec![],
+                    Default::default(),
+                )
+                .unwrap();
+                ws.push_worker_event(ws_connected(), now);
+                ws.push_worker_event(WorkerEvent::Disconnected { reason: auth }, now);
+                Ok(Box::new(ws))
+            },
+        )
+        .unwrap();
+        let mut events = vec![];
+        for _ in 0..4 {
+            let _ = fallback.poll(now, &mut events, PollBudget::default());
+        }
+        assert_eq!(
+            fallback.phase(),
+            FallbackPhase::Stopped {
+                reason: FallbackStopReason::AuthRejected(0x5343)
+            }
+        );
+        let mut history = vec![];
+        fallback.drain_fallback_events(&mut history);
+        let failed_over = history.iter().any(|e| matches!(
+            e,
+            FallbackEvent::FailedOver { from_index: 0, to_index: 1, reason } if *reason == first_failure
+        ));
+        assert_eq!(failed_over, first_failure != auth);
+        if first_failure != auth {
+            assert!(
+                matches!(events.as_slice(), [TransportEvent::Connected {session,capabilities,..}, TransportEvent::Disconnected {session:closed,..}] if session == closed && capabilities.unreliable == UnreliableCapability::ReliableFallback)
+            );
+        } else {
+            assert_eq!(events.len(), 1);
+        }
+        assert!(
+            matches!(events.last(),Some(TransportEvent::Disconnected {reason,..}) if *reason == auth)
+        );
+    }
 }
