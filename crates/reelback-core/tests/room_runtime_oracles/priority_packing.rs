@@ -801,3 +801,206 @@ fn audit_p2_packer_binding_tiebreak_view_dedup_lifecycle_fairness_and_poll_budge
         "first positive-byte message exceeding max_bytes must not bypass PollBudget::max_bytes"
     );
 }
+
+#[test]
+fn compact_authorization_precedes_intersection_and_slot_selection() {
+    let (schemas, component) = make_schema_table();
+    let key = entity(1, 0);
+    let mut shadow = ShadowTable::new();
+    shadow
+        .upsert(
+            &schemas,
+            key,
+            component,
+            CompletedTick(1),
+            &pack_words([0.; 3], 1, 42),
+            false,
+        )
+        .unwrap();
+    let mut scope = ScopedEntities::new();
+    let candidate = PriorityCandidate {
+        entity: key,
+        component,
+        view: ViewMask::ALL,
+        base_relevance: 1,
+        spawn_gen: 0,
+    };
+    let check = |scope: &ScopedEntities, candidates: &[PriorityCandidate], expected| {
+        let mut packer = MtuStateDatagramPacker::new();
+        let mut peer = PeerReplicationState::new(PeerId(1));
+        let mut priority = PriorityAccumulator::new();
+        let result = packer
+            .prepare_compact_for_peer(
+                &shadow,
+                &schemas,
+                &peer,
+                &mut priority,
+                scope,
+                candidates,
+                CompletedTick(1),
+                512,
+                &mut [0; 512],
+            )
+            .unwrap();
+        assert_eq!(result.record_count, expected);
+        if expected > 0 {
+            let id = packer.commit_prepared(&mut peer, &mut priority).unwrap();
+            peer.on_state_ack(id, 1);
+            assert_eq!(
+                peer.baseline(key, component).unwrap().acked_view_mask,
+                ViewMask::PUBLIC
+            );
+        }
+    };
+    check(&scope, &[candidate], 0);
+    let generation = scope.on_enter_or_update(key, ViewMask::PUBLIC);
+    check(&scope, &[candidate], 1);
+    check(
+        &scope,
+        &[
+            candidate,
+            PriorityCandidate {
+                view: ViewMask::OWNER,
+                ..candidate
+            },
+        ],
+        0,
+    );
+    assert!(scope.confirm_spawn_acked(key, generation));
+    check(
+        &scope,
+        &[PriorityCandidate {
+            spawn_gen: generation + 1,
+            ..candidate
+        }],
+        0,
+    );
+    check(
+        &scope,
+        &[PriorityCandidate {
+            spawn_gen: generation,
+            ..candidate
+        }],
+        1,
+    );
+    scope.on_exit(key);
+    assert!(scope.slot_for(key).is_some());
+    check(&scope, &[candidate], 0);
+}
+
+#[test]
+fn mixed_64_field_view_epoch_and_sent_ring_wrap() {
+    let fields = (0..64)
+        .map(|i| {
+            FieldDesc::new(format!("v{i}").leak(), FieldKind::Bool).with_view(if i % 2 == 0 {
+                ViewMask::PUBLIC
+            } else {
+                ViewMask::OWNER
+            })
+        })
+        .collect::<Vec<_>>()
+        .leak();
+    let mut schemas = SchemaTable::new();
+    let schema = ComponentSchema::new("Wide", 1, fields).unwrap();
+    assert_eq!(
+        schema.fields_for_view(ViewMask::OWNER),
+        0xaaaa_aaaa_aaaa_aaaa
+    );
+    let component = schemas.register(schema).unwrap();
+    let mut shadow = ShadowTable::new();
+    let key = entity(9, 1);
+    shadow
+        .upsert(&schemas, key, component, CompletedTick(1), &[1; 64], false)
+        .unwrap();
+    let mut peer = PeerReplicationState::new(PeerId(9));
+    let send = |peer: &mut PeerReplicationState, shadow: &ShadowTable, view| {
+        let (_, meta) = peer
+            .encode_component_for_peer(
+                shadow,
+                &schemas,
+                key,
+                component,
+                view,
+                &mut BitWriter::new(&mut [0; 512]),
+            )
+            .unwrap();
+        peer.record_sent_batch(vec![meta]).unwrap()
+    };
+    let wide = ViewMask::PUBLIC.union(ViewMask::OWNER);
+    let first = send(&mut peer, &shadow, wide);
+    peer.on_state_ack(first, 1);
+    for rev in 1..=2 {
+        if rev == 2 {
+            shadow
+                .upsert(&schemas, key, component, CompletedTick(2), &[0; 64], false)
+                .unwrap();
+        }
+        let late = send(&mut peer, &shadow, wide);
+        let _lost = send(&mut peer, &shadow, ViewMask::PUBLIC);
+        peer.on_state_ack(late, 1);
+        let base = peer.baseline(key, component).unwrap();
+        assert_eq!(base.acked_rev, rev);
+        assert_eq!(base.acked_view_mask.0 & ViewMask::OWNER.0, 0);
+        assert!(peer.needs_send(&shadow, key, component, wide));
+        let restored = send(&mut peer, &shadow, wide);
+        peer.on_state_ack(restored, 1);
+        assert_eq!(peer.baseline(key, component).unwrap().acked_view_mask, wide);
+    }
+    let old = send(&mut peer, &shadow, ViewMask::PUBLIC);
+    for _ in 0..64 {
+        send(&mut peer, &shadow, wide);
+    }
+    let before = peer.baseline(key, component);
+    assert_eq!(peer.on_state_ack(old, 1), 0);
+    assert_eq!(peer.baseline(key, component), before);
+}
+
+#[test]
+fn reentry_discards_old_motion_and_late_teleport_cuts_extrapolation() {
+    let mut track = SnapshotInterpolationBuffer::new(InterpConfig::default());
+    let a = entity(11, 0);
+    let b = entity(11, 1);
+    let sample = |tick, x, epoch| InterpTransformSample {
+        tick: CompletedTick(tick),
+        position_f64: [x, 0., 0.],
+        linear_velocity: [60., 0., 0.],
+        teleport_epoch: epoch,
+        ..Default::default()
+    };
+    track.push_sample(a, sample(1, 0., 0));
+    track.push_sample(a, sample(2, 1., 0));
+    let delay = u64::from(track.config().interpolation_delay_ticks);
+    assert!(
+        track
+            .sample_at(a, delay + 4, 0., 1. / 60.)
+            .unwrap()
+            .extrapolating
+    );
+    track.push_sample(a, sample(6, 101., 1));
+    track.push_sample(a, sample(5, 100., 1));
+    let cut = track.sample_at(a, delay + 4, 0., 1. / 60.).unwrap();
+    assert!(cut.snapped && !cut.extrapolating);
+    let mut quarantine = reelback_core::QuarantineTable::new();
+    quarantine.quarantine_on_exit(a, CompletedTick(7));
+    track.remove_entity(a);
+    track.push_sample(b, sample(8, -100., 0));
+    assert_eq!(
+        quarantine.cancel_on_rollback(reelback_core::BeforeFrame(6)),
+        [a]
+    );
+    assert!(!quarantine.is_quarantined(b));
+    assert!(track.sample_at(a, delay + 8, 0., 1. / 60.).is_none());
+    assert_eq!(
+        track
+            .sample_at(b, delay + 8, 0., 1. / 60.)
+            .unwrap()
+            .position_f64[0],
+        -100.
+    );
+    let mut smooth = reelback_core::PresentationSmoother::default();
+    smooth.on_simulation_correction([1., 0., 0.]);
+    for _ in 0..300 {
+        smooth.step_visual(1. / 60., [1., 0., 0.]);
+    }
+    assert_eq!(smooth.visual_offset, [0.; 3]);
+}

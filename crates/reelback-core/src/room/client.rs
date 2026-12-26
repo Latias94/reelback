@@ -114,6 +114,7 @@ pub struct ClientRoom<D: TransportDriver> {
     last_input_ack: Option<(Option<CompletedTick>, u64)>,
     /// Latest server-observed input arrival-lead clock error in milli-ticks (`> 0` = speed up).
     last_clock_error_milli: Option<i16>,
+    pending_clock_error_milli: Option<i16>,
     /// Coalesced per-entity reliable `ScopeAck` table dynamically chunked by `max_reliable_message`.
     pending_scope_acks: BTreeMap<EntityKey, (bool, u64)>,
     /// Retryable `BaselineMissing` recovery table retained with exponential backoff until healed.
@@ -158,6 +159,7 @@ impl<D: TransportDriver> ClientRoom<D> {
             pending_inputs: VecDeque::new(),
             last_input_ack: None,
             last_clock_error_milli: None,
+            pending_clock_error_milli: None,
             pending_scope_acks: BTreeMap::new(),
             pending_baseline_missing: BTreeMap::new(),
             transport_events_scratch: Vec::new(),
@@ -199,6 +201,7 @@ impl<D: TransportDriver> ClientRoom<D> {
         self.pending_inputs.clear();
         self.last_input_ack = None;
         self.last_clock_error_milli = None;
+        self.pending_clock_error_milli = None;
         self.pending_scope_acks.clear();
         self.pending_baseline_missing.clear();
     }
@@ -492,8 +495,7 @@ impl<D: TransportDriver> ClientRoom<D> {
         self.pending_inputs.len()
     }
 
-    /// Feeds the latest server-measured input arrival-lead error (preferred when `InputAck` has
-    /// arrived) or falls back to `(last_server_tick + recommended_input_lead_ticks) -
+    /// Consumes a fresh server-measured lead error once per advancing ACK, or falls back to `(last_server_tick + recommended_input_lead_ticks) -
     /// local_predicted_tick` into [`ClockDilationController`], returning the bounded speed
     /// multiplier in per-mille (`1000` = `1.000x`, `> 1000` = speed up, `< 1000` = slow down).
     pub fn update_clock_dilation(
@@ -501,7 +503,7 @@ impl<D: TransportDriver> ClientRoom<D> {
         local_predicted_tick: u64,
         tick_duration_us: u64,
     ) -> u16 {
-        if let Some(server_err) = self.last_clock_error_milli {
+        if let Some(server_err) = self.pending_clock_error_milli.take() {
             return self.clock.update(i32::from(server_err));
         }
         let Some(server_tick) = self.last_server_tick else {
@@ -633,20 +635,6 @@ impl<D: TransportDriver> ClientRoom<D> {
             .payload_limits()
             .map_or(DEFAULT_MAX_DATAGRAM_BYTES, |l| l.max_unreliable_payload);
 
-        // Record into bounded sliding redundancy ring (replacing if same tick, trimming oldest).
-        if let Some(pos) = self.pending_inputs.iter().position(|(t, _)| *t == tick) {
-            if let Some(entry) = self.pending_inputs.get_mut(pos) {
-                entry.1.clear();
-                entry.1.extend_from_slice(input_bytes);
-            }
-        } else {
-            let pos = self.pending_inputs.partition_point(|(t, _)| *t < tick);
-            self.pending_inputs
-                .insert(pos, (tick, input_bytes.to_vec()));
-            if self.pending_inputs.len() > MAX_RETAINED_CLIENT_INPUTS {
-                self.pending_inputs.pop_front();
-            }
-        }
         // Reserve space for the submitted tick even when it falls outside the retained window.
         let mut used = 12 + input_bytes.len();
         let mut count = 1;
@@ -694,7 +682,22 @@ impl<D: TransportDriver> ClientRoom<D> {
         }
         self.driver
             .try_send(session, OutboundMessage::fast_input(payload, None))
-            .map_err(|r| r.error)
+            .map_err(|r| r.error)?;
+        // Record into bounded sliding redundancy ring (replacing if same tick, trimming oldest).
+        if let Some(pos) = self.pending_inputs.iter().position(|(t, _)| *t == tick) {
+            if let Some(entry) = self.pending_inputs.get_mut(pos) {
+                entry.1.clear();
+                entry.1.extend_from_slice(input_bytes);
+            }
+        } else {
+            let pos = self.pending_inputs.partition_point(|(t, _)| *t < tick);
+            self.pending_inputs
+                .insert(pos, (tick, input_bytes.to_vec()));
+            if self.pending_inputs.len() > MAX_RETAINED_CLIENT_INPUTS {
+                self.pending_inputs.pop_front();
+            }
+        }
+        Ok(())
     }
 
     /// Sends one Lane 0 clock ping carrying `now` microseconds to measure RTT and server tick.
@@ -1204,6 +1207,7 @@ impl<D: TransportDriver> ClientRoom<D> {
         };
         if accept_clock {
             self.last_clock_error_milli = Some(clock_err);
+            self.pending_clock_error_milli = Some(clock_err);
         }
         let (eff_contig, eff_bitmap) = self.last_input_ack.unwrap_or((contig, bitmap));
         let base = eff_contig.map_or(0, |c| c.get().saturating_add(1));
@@ -1597,6 +1601,7 @@ impl ClientEvents for Vec<ClientRoomEvent> {
             view: u.view,
             tick: u.tick,
             encoding: u.encoding,
+            words: u.words.to_vec(),
         });
     }
     fn app(&mut self, lane: Lane, payload: &[u8]) {

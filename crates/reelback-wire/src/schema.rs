@@ -356,6 +356,7 @@ pub struct ComponentSchema {
     word_count: u16,
     max_full_bits: u32,
     entity_ref_mask: u64,
+    optional_ref_mask: u64,
     /// Bitmask of fields that have unused high bits requiring masking in `mask_unused_high_bits`.
     partial_word_mask: u64,
 }
@@ -379,6 +380,7 @@ impl ComponentSchema {
         // the complete record encoded by `encode_component_full`.
         let mut max_full_bits = 2u32;
         let mut entity_ref_mask = 0u64;
+        let mut optional_ref_mask = 0u64;
         let mut partial_word_mask = 0u64;
 
         let mut hasher = blake3::Hasher::new_derive_key("reelback.schema.v1");
@@ -389,7 +391,13 @@ impl ComponentSchema {
 
         for (idx, field) in fields.iter().enumerate() {
             field.kind.validate()?;
-            if field.name.is_empty() || !field.view_mask.is_valid() {
+            if field.name.is_empty()
+                || !field.view_mask.is_valid()
+                || fields
+                    .iter()
+                    .take(idx)
+                    .any(|prior| prior.name == field.name)
+            {
                 return Err(EncodeError::InvalidSchema);
             }
             if field.residual_bits != 0
@@ -467,6 +475,17 @@ impl ComponentSchema {
                 .ok_or(EncodeError::InvalidSchema)?;
             if matches!(field.kind, FieldKind::EntityRef) {
                 entity_ref_mask |= bit;
+                // The derive expands Option<T> into adjacent name_present/name_value fields.
+                if let Some(base) = field.name.strip_suffix("_value")
+                    && let Some(flag) = idx.checked_sub(1).and_then(|i| fields.get(i))
+                    && flag.name.strip_suffix("_present") == Some(base)
+                    && matches!(flag.kind, FieldKind::Bool)
+                {
+                    if flag.view_mask != field.view_mask {
+                        return Err(EncodeError::InvalidSchema);
+                    }
+                    optional_ref_mask |= bit;
+                }
             }
             hasher.update(&(field.name.len() as u32).to_le_bytes());
             hasher.update(field.name.as_bytes());
@@ -495,6 +514,7 @@ impl ComponentSchema {
             word_count,
             max_full_bits,
             entity_ref_mask,
+            optional_ref_mask,
             partial_word_mask,
         })
     }
@@ -613,6 +633,11 @@ impl ComponentSchema {
             let off = self
                 .field_word_offset(idx)
                 .ok_or(EncodeError::InvalidSchema)?;
+            if self.optional_ref_mask & (1u64 << idx) != 0
+                && off.checked_sub(1).and_then(|i| words.get(i)) != Some(&1)
+            {
+                continue;
+            }
             let lo = *words.get(off).ok_or(EncodeError::WordCountMismatch)?;
             let hi = *words.get(off + 1).ok_or(EncodeError::WordCountMismatch)?;
             let val = u64::from(lo) | (u64::from(hi) << 32);
@@ -2205,9 +2230,9 @@ fn encode_component_delta_profiled_inner(
 #[inline]
 #[must_use]
 pub const fn residual_wire_cost_bound(max_abs_delta: u64) -> u64 {
-    zigzag_encode_i64(if max_abs_delta > i64::MAX as u64 {
-        i64::MAX
+    if max_abs_delta > i64::MAX as u64 {
+        u64::MAX
     } else {
-        max_abs_delta as i64
-    })
+        zigzag_encode_i64(max_abs_delta as i64)
+    }
 }

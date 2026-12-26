@@ -44,6 +44,7 @@ impl<E> AuthoritativeEffects<'_, E> {
 /// against unbounded `delivered` memory growth (ADR-0004).
 #[derive(Debug, Clone)]
 pub struct ConfirmedEffectQueue<E> {
+    pub(super) recorded: bool,
     delivered_through: Option<CompletedTick>,
     delivered_boundary: BTreeSet<EffectId>,
     pending: BTreeMap<EffectId, E>,
@@ -61,6 +62,7 @@ impl<E> ConfirmedEffectQueue<E> {
     #[must_use]
     pub const fn new() -> Self {
         Self {
+            recorded: false,
             delivered_through: None,
             delivered_boundary: BTreeSet::new(),
             pending: BTreeMap::new(),
@@ -83,12 +85,14 @@ impl<E> ConfirmedEffectQueue<E> {
     /// Records a speculative effect during live advance (deduplicated against delivered watermark).
     pub fn emit_live(&mut self, id: EffectId, effect: E) {
         if !self.is_already_delivered(id) {
+            self.recorded = true;
             self.pending.insert(id, effect);
         }
     }
 
     /// Stages an effect emitted during a transactional rollback replay without mutating `pending`.
     pub fn stage_replay(&mut self, id: EffectId, effect: E) {
+        self.recorded = true;
         self.staged.push((id, effect));
     }
 

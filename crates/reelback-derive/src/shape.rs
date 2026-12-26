@@ -44,6 +44,15 @@ impl Shape {
         Ok((Self::Scalar, ty))
     }
 
+    pub(super) fn field_name(self, name: &str, index: usize) -> String {
+        match self {
+            Self::Scalar => name.to_owned(),
+            Self::Array(_) => format!("{name}_{index}"),
+            Self::Optional if index == 0 => format!("{name}_present"),
+            Self::Optional => format!("{name}_value"),
+        }
+    }
+
     pub(super) fn field_count(self) -> usize {
         match self {
             Self::Scalar => 1,
@@ -125,7 +134,7 @@ impl ParsedField<'_> {
                 )
             }
             Shape::Array(len) => {
-                descriptors.extend((0..len).map(|i| desc(&format!("{name}_{i}"))));
+                descriptors.extend((0..len).map(|i| desc(&self.shape.field_name(name, i))));
                 *cursor += len * width;
                 let offsets = (0..len).map(|i| start + i * width);
                 let ty = self.value_type;
@@ -147,11 +156,11 @@ impl ParsedField<'_> {
                 )
             }
             Shape::Optional => {
-                let present = format!("{name}_present");
+                let present = self.shape.field_name(name, 0);
                 descriptors.push(quote! {
                     #wire::FieldDesc::new(#present, #wire::FieldKind::Bool).with_view(#view)
                 });
-                descriptors.push(desc(&format!("{name}_value")));
+                descriptors.push(desc(&self.shape.field_name(name, 1)));
                 let value_offset = start + 1;
                 *cursor += 1 + width;
                 let absent = self.absent_words(wire, width);

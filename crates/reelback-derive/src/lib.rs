@@ -26,6 +26,8 @@
 //! - Optional modifiers: `name = "wire_field"`, `view = "public" | "interpolated" | "predicted" | "owner" | "all"`,
 //!   `residual_bits = 8` (`2..=24`, only on `enum_u32`, `bounded_u32`, `bounded_i32`, `unit_i16`, or `dyadic_i64`).
 //!
+//! Bare `#[reelback(enum_u32)]` hashes `ReplicatedEnum::VARIANT_SIGNATURE` into `SchemaFingerprint`.
+//!
 //! Any codec can be used on `[T; N]` (literal length 1..=64) or `Option<T>`. Arrays expand
 //! to fields named `name_0` through `name_{N-1}`. Options expand to `name_present` and
 //! `name_value`. The payload is validated even for `None`.
@@ -527,10 +529,20 @@ fn expand_replicate(ast: &DeriveInput) -> syn::Result<TokenStream2> {
     let mut apply_commit_stmts = Vec::with_capacity(parsed_fields.len());
     let mut field_inits = Vec::with_capacity(parsed_fields.len());
 
+    let mut names = std::collections::BTreeSet::new();
     let mut word_cursor: usize = 0;
 
     for (field_idx, pf) in parsed_fields.iter().enumerate() {
         let ident = &pf.ident;
+        for i in 0..pf.shape.field_count() {
+            let name = pf.shape.field_name(&pf.wire_name, i);
+            if !names.insert(name.clone()) {
+                return Err(syn::Error::new_spanned(
+                    ident,
+                    format!("duplicate expanded field name {name}"),
+                ));
+            }
+        }
         let tmp_ident = Ident::new(&format!("__reelback_f{field_idx}"), ident.span());
         let view_expr = match pf.view.as_str() {
             "public" => quote!(#wire_crate::ViewMask::PUBLIC),
@@ -680,7 +692,7 @@ impl ParsedField<'_> {
                 kind = quote!(#wire_crate::FieldKind::BoundedU32 { min: 0, max: #max });
                 encode = quote! {
                     let __raw = <#value_type as ::core::convert::Into<::core::primitive::u32>>::into(__reelback_value);
-                    if __raw > (#max) {
+                    if __raw > (#max) || <#value_type as ::core::convert::TryFrom<::core::primitive::u32>>::try_from(__raw).is_err() {
                         return ::core::result::Result::Err(#wire_crate::EncodeError::ValueOutOfRange);
                     }
                     *__reelback_words.get_mut(__reelback_offset)
@@ -1083,6 +1095,23 @@ impl ParsedField<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rejects_expanded_name_collisions() {
+        for fields in [
+            "#[reelback(bool)] slot: [bool; 1], #[reelback(bool)] slot_0: bool",
+            "#[reelback(bool)] x: Option<bool>, #[reelback(bool)] x_present: bool",
+            "#[reelback(bool)] x_value: bool, #[reelback(bool)] x: Option<bool>",
+        ] {
+            let ast = syn::parse_str(&format!("struct Collision {{ {fields} }}")).unwrap();
+            assert!(
+                expand_replicate(&ast)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("duplicate expanded field")
+            );
+        }
+    }
 
     #[test]
     fn rejects_invalid_lengths_and_excess_expanded_fields() {

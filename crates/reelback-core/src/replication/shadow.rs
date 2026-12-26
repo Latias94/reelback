@@ -260,7 +260,7 @@ impl ShadowTable {
             entry.latest_rev = rev;
             entry.latest_tick = tick;
             entry.is_sleeping = is_sleeping;
-            if sleep_entered {
+            if is_sleeping && (sleep_entered || changed_mask != 0) {
                 entry.sleep_enter_rev = rev;
             }
             let gen_val = self.next_history_gen.max(1);

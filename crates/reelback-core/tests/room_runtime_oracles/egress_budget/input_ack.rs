@@ -397,3 +397,26 @@ fn piggybacks_are_bit_identical_across_twenty_peers() {
     }
     assert_eq!(serial.updates, parallel.updates);
 }
+
+#[test]
+fn piggyback_clock_samples_are_consumed_once_then_use_local_lead() {
+    let mut room = single(ServerRoomConfig::wan_tuned(EgressBudgetConfig::default()));
+    room.step(1, 1);
+    room.clients[0]
+        .send_input(CompletedTick(2), b"input")
+        .unwrap();
+    room.step(2, 1);
+    assert_eq!(tags(&room), [WIRE_TAG_STATE_BATCH_WITH_INPUT_ACK]);
+    let c = &mut room.clients[0];
+    let latest = c.last_clock_error_milli().unwrap();
+    let target =
+        c.last_server_tick().unwrap().get() + u64::from(c.recommended_input_lead_ticks(16667));
+    for _ in 0..8 {
+        assert_eq!(c.update_clock_dilation(target, 16667), 1000);
+    }
+    assert_eq!(c.last_clock_error_milli(), Some(latest));
+    for _ in 0..8 {
+        c.update_clock_dilation(target + 8, 16667);
+    }
+    assert!(c.clock_dilation().speed_permille() < 1000);
+}

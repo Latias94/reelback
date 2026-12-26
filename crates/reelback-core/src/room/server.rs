@@ -16,7 +16,7 @@ use crate::diagnostics::{TelemetryEvent, TelemetrySink};
 use crate::identity::{EntityKey, NetworkEntityId, PeerId, SessionEntitySlot, SessionId};
 use crate::priority::{
     MtuStateDatagramPacker, PackedBatchSummary, PriorityAccumulator, PriorityCandidate,
-    RoomIntervals, ScopeLifecycleCmd, ScopedEntities, ScopedEntityPhase,
+    RoomIntervals, ScopeLifecycleCmd, ScopedEntities, normalize_candidates,
 };
 use crate::replication::{PeerReplicationState, ReplicationError, ShadowTable};
 use crate::timeline::{CompletedTick, Timestamp};
@@ -107,8 +107,9 @@ impl RoomEgressController {
 
     fn adapt(&mut self, cfg: EgressBudgetConfig, cap: u64) {
         let rate = u128::from(self.status.estimated_room_egress_bps) * 1000;
+        let (high, low) = cfg.thresholds();
         let multiplier = &mut self.status.room_interval_multiplier;
-        if cap > 0 && rate >= u128::from(cap) * u128::from(cfg.scale_up_permille.min(1000)) {
+        if cap > 0 && rate >= u128::from(cap) * u128::from(high) {
             self.below_low_ticks = 0;
             self.above_high_ticks = self.above_high_ticks.saturating_add(1);
             if self.above_high_ticks >= cfg.scale_up_hold_ticks.max(1) {
@@ -117,8 +118,7 @@ impl RoomEgressController {
                     .min(cfg.max_interval_multiplier.max(1));
                 self.above_high_ticks = 0;
             }
-        } else if cap > 0 && rate <= u128::from(cap) * u128::from(cfg.scale_down_permille.min(1000))
-        {
+        } else if cap > 0 && rate <= u128::from(cap) * u128::from(low) {
             self.above_high_ticks = 0;
             self.below_low_ticks = self.below_low_ticks.saturating_add(1);
             if self.below_low_ticks >= cfg.recovery_hold_ticks.max(1) {
@@ -1624,37 +1624,18 @@ impl PackContext<'_> {
         let work = &mut peer_state.work;
         let tick = self.tick;
         work.piggybacked_input_ack = false;
-        // Filter candidates by scope readiness, bind exact `spawn_gen`, and clamp
-        //    `cand.view` against the peer's authorized AOI `ViewMask` — keeping zero-view
-        //    entries so packer deduplication preserves strict view intersection (`TD-03`).
-        work.filtered_candidates_scratch.clear();
-        for &cand in &work.candidates_scratch {
-            let authorized = match peer_state.scoped.phase(cand.entity) {
-                Some(ScopedEntityPhase::Active { spawn_gen, view }) => Some((spawn_gen, view)),
-                Some(ScopedEntityPhase::PendingSpawn { spawn_gen, view })
-                    if !self.config.require_spawn_ack_before_state =>
-                {
-                    Some((spawn_gen, view))
-                }
-                _ => None,
-            };
-            if let Some((spawn_gen, scoped_view)) = authorized {
-                let effective_view = ViewMask(cand.view.0 & scoped_view.0);
-                if effective_view != ViewMask::NONE {
-                    peer_state.replication.refresh_sleeping_debt(
-                        self.shadow,
-                        cand.entity,
-                        cand.component,
-                    );
-                }
-                work.filtered_candidates_scratch.push(PriorityCandidate {
-                    view: effective_view,
-                    spawn_gen,
-                    ..cand
-                });
-            }
+        // A zero intersection must veto its whole key before any debt or deficit decisions.
+        normalize_candidates(
+            &mut work.filtered_candidates_scratch,
+            &work.candidates_scratch,
+            Some(&peer_state.scoped),
+            !self.config.require_spawn_ack_before_state,
+        )?;
+        for cand in &work.filtered_candidates_scratch {
+            peer_state
+                .replication
+                .refresh_sleeping_debt(self.shadow, cand.entity, cand.component);
         }
-
         if work.filtered_candidates_scratch.is_empty() {
             return Ok(PackedBatchSummary::default());
         }
@@ -1674,14 +1655,12 @@ impl PackContext<'_> {
             let mut groups_overflow = false;
             let mut has_immediate = false;
             for cand in &work.filtered_candidates_scratch {
-                if cand.view != ViewMask::NONE
-                    && peer_state.replication.requires_deficit_bypass(
-                        self.shadow,
-                        cand.entity,
-                        cand.component,
-                        cand.view,
-                    )
-                {
+                if peer_state.replication.requires_deficit_bypass(
+                    self.shadow,
+                    cand.entity,
+                    cand.component,
+                    cand.view,
+                ) {
                     has_immediate = true;
                     let g = group_of(cand.entity, cand.component);
                     if g != 0 && !immediate_groups.iter().take(group_count).any(|&id| id == g) {
@@ -1699,9 +1678,6 @@ impl PackContext<'_> {
                 return Ok(PackedBatchSummary::default());
             }
             work.filtered_candidates_scratch.retain(|cand| {
-                if cand.view == ViewMask::NONE {
-                    return true;
-                }
                 if peer_state.replication.requires_deficit_bypass(
                     self.shadow,
                     cand.entity,

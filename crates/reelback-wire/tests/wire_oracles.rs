@@ -700,3 +700,26 @@ fn shared_fields_intersect_after_projection_and_missing_inputs_only_block_inheri
         reader.finish().unwrap();
     }
 }
+
+#[test]
+fn schema_names_optional_references_and_signed_extreme() {
+    use reelback_wire::{ComponentSchema, EncodeError, FieldDesc, FieldKind};
+    const DUP: &[FieldDesc] = &[FieldDesc::new("a", FieldKind::Bool); 2];
+    assert!(matches!(
+        ComponentSchema::new("Dup", 1, DUP),
+        Err(EncodeError::InvalidSchema)
+    ));
+    const FIELDS: &[FieldDesc] = &[
+        FieldDesc::new("target_present", FieldKind::Bool),
+        FieldDesc::new("target_value", FieldKind::EntityRef),
+    ];
+    let schema = ComponentSchema::new("Ref", 1, FIELDS).unwrap();
+    let mut refs = [0];
+    assert_eq!(schema.collect_entity_refs(&[0, 42, 0], &mut refs), Ok(0));
+    assert_eq!(schema.collect_entity_refs(&[1, 42, 0], &mut refs), Ok(1));
+    assert_eq!(refs, [42]);
+    assert_eq!(
+        reelback_wire::schema::residual_wire_cost_bound(1u64 << 63),
+        u64::MAX
+    );
+}

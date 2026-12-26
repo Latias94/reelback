@@ -163,7 +163,7 @@ fn candidate(entity: EntityKey, component: ComponentId, base_relevance: u32) -> 
         component,
         base_relevance,
         view: ViewMask::PUBLIC,
-        spawn_gen: 1,
+        spawn_gen: 0,
     }
 }
 
@@ -186,9 +186,13 @@ fn atomic_group_uses_best_priority_and_rolls_back_metadata_in_both_formats() {
     ];
     for compact in [false, true] {
         let mut scoped = ScopedEntities::new();
-        if compact {
-            scoped.on_enter_or_update(key, ViewMask::PUBLIC);
+        if !compact {
+            // Exhaust compact slots while keeping the full-key candidate authorized.
+            for id in 2..=16385 {
+                scoped.on_enter_or_update(entity(id, 0), ViewMask::PUBLIC);
+            }
         }
+        scoped.on_enter_or_update(key, ViewMask::PUBLIC);
         let mut peer = PeerReplicationState::new(PeerId(1));
         let mut priority = PriorityAccumulator::new();
         let mut packer = MtuStateDatagramPacker::new();

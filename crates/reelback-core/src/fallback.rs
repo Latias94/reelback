@@ -710,7 +710,7 @@ impl<F: FnMut(usize) -> Result<Box<dyn TransportDriver>, DisconnectReason>>
             };
             let id = active.attempt_id;
             let mut failure = None;
-            let mut saw_connecting_only = false;
+
             self.scratch.clear();
             let outcome = active.driver.poll(
                 now,
@@ -752,9 +752,7 @@ impl<F: FnMut(usize) -> Result<Box<dyn TransportDriver>, DisconnectReason>>
                         failure = Some(reason);
                         break;
                     }
-                    TransportEvent::Connecting { .. } => {
-                        saw_connecting_only = true;
-                    }
+
                     _ => {}
                 }
             }
@@ -767,9 +765,6 @@ impl<F: FnMut(usize) -> Result<Box<dyn TransportDriver>, DisconnectReason>>
                 break;
             }
             self.record();
-            if !saw_connecting_only {
-                break;
-            }
         }
         combined
     }
@@ -919,6 +914,7 @@ impl<F: FnMut(usize) -> Result<Box<dyn TransportDriver>, DisconnectReason>> Tran
             FallbackPhase::Connecting { deadline, .. }
                 if now >= deadline || remaining.max_events == 0
         ) && self.active.is_some();
+        let probed_id = self.active.as_ref().map(|a| a.attempt_id);
         if probed_connecting {
             outcome.merge(self.probe_connecting_control(now));
             self.drain_pending_outbound(events, &mut remaining);
@@ -949,6 +945,7 @@ impl<F: FnMut(usize) -> Result<Box<dyn TransportDriver>, DisconnectReason>> Tran
             }
         };
         let skip_reprobe = probed_connecting
+            && self.active.as_ref().map(|a| a.attempt_id) == probed_id
             && matches!(self.phase(), FallbackPhase::Connecting { .. })
             && child_budget.max_events == 0;
         if !skip_reprobe {
@@ -1800,6 +1797,110 @@ mod tests {
             }
         );
         assert_eq!(c2.poll(Timestamp(u64::MAX), &mut cmds, &mut evs), None);
+        Ok(())
+    }
+
+    #[test]
+    fn deadline_drains_late_connected_and_only_skips_the_same_attempt()
+    -> Result<(), FallbackConfigError> {
+        use alloc::rc::Rc;
+        struct Child {
+            client: crate::InMemoryClientDriver,
+            polls: Rc<Cell<usize>>,
+            reject: bool,
+        }
+        impl TransportDriver for Child {
+            fn poll(
+                &mut self,
+                _now: Timestamp,
+                events: &mut Vec<TransportEvent>,
+                budget: PollBudget,
+            ) -> PollOutcome {
+                let n = self.polls.get();
+                self.polls.set(n + 1);
+                if self.reject && budget.max_events > 0 {
+                    let session = self.client.session_id();
+                    if n == 1 {
+                        events.push(TransportEvent::Connected {
+                            session,
+                            peer_id: None,
+                            capabilities: self.client.capabilities(session).unwrap(),
+                            limits: PayloadLimits::default(),
+                        });
+                    } else if n == 2 {
+                        events.push(TransportEvent::Disconnected {
+                            session,
+                            reason: DisconnectReason::AuthRejected(403),
+                        });
+                    }
+                }
+
+                PollOutcome::default()
+            }
+            fn try_send(
+                &mut self,
+                s: SessionId,
+                m: OutboundMessage,
+            ) -> Result<(), RejectedMessage> {
+                self.client.try_send(s, m)
+            }
+            fn capabilities(&self, s: SessionId) -> Option<TransportCapabilities> {
+                self.client.capabilities(s)
+            }
+            fn payload_limits(&self, s: SessionId) -> Option<PayloadLimits> {
+                self.client.payload_limits(s)
+            }
+            fn telemetry(&self, s: SessionId) -> Option<TransportTelemetry> {
+                self.client.telemetry(s)
+            }
+            fn flush(&mut self, now: Timestamp) {
+                self.client.flush(now);
+            }
+            fn disconnect(&mut self, s: SessionId, r: DisconnectReason) {
+                self.client.disconnect(s, r);
+            }
+        }
+        for reject in [true, false] {
+            let server =
+                InMemoryServerDriver::new(InMemoryConfig::default(), SequentialAuthHook::default());
+            let first = Rc::new(Cell::new(0));
+            let second = Rc::new(Cell::new(0));
+            let dials = Cell::new(0);
+            let mut d = FallbackTransportDriver::new(
+                vec![UDP, WS],
+                ReconnectPolicy::no_reconnect(),
+                |i| {
+                    dials.set(dials.get() + 1);
+                    Ok(Box::new(Child {
+                        client: server.connect_local_client(vec![]),
+                        polls: if i == 0 {
+                            first.clone()
+                        } else {
+                            second.clone()
+                        },
+                        reject,
+                    }))
+                },
+            )?;
+            let zero = PollBudget {
+                max_events: 0,
+                max_bytes: 0,
+            };
+            let _ = d.poll(Timestamp::ZERO, &mut vec![], zero);
+            let _ = d.poll(Timestamp(2_000_000), &mut vec![], zero);
+            if reject {
+                assert_eq!(dials.get(), 1);
+                assert_eq!(
+                    d.phase(),
+                    FallbackPhase::Stopped {
+                        reason: FallbackStopReason::AuthRejected(403)
+                    }
+                );
+            } else {
+                assert_eq!(d.active_candidate(), Some((1, "ws")));
+                assert_eq!(second.get(), 1);
+            }
+        }
         Ok(())
     }
 }

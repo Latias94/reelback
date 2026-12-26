@@ -505,15 +505,22 @@ pub fn pack_adaptive_input_bundle_into<'a, I>(
     // Even the all-ACKed datagram fallback must stay inside both active windows.
     let floor_frame = floor_frame.max(peer_ack.window_origin.unwrap_or_default());
     if is_reliable_fallback {
-        // TCP/WebSocket is already reliable & ordered: emit strictly the next unsent frame
-        // (`> last_sent_reliable`) without re-sending in-flight frames awaiting `InputAck`.
-        for (&frame, input) in local_history.range(floor_frame..) {
-            if peer_ack.last_sent_reliable.is_none_or(|sent| frame > sent)
-                && !peer_ack.is_acked(floor_frame, frame)
-            {
-                out.push((frame, input));
+        // Never hand off a higher frame while an earlier unsent slot is empty.
+        let mut next = floor_frame;
+        if let Some(prior) = peer_ack.last_sent_reliable.max(peer_ack.contiguous_through) {
+            let Some(after) = prior.checked_add(1) else {
                 return;
-            }
+            };
+            next = next.max(after);
+        }
+        while peer_ack.is_acked(floor_frame, next) {
+            let Some(after) = next.checked_add(1) else {
+                return;
+            };
+            next = after;
+        }
+        if let Some(input) = local_history.get(&next) {
+            out.push((next, input));
         }
         return;
     }
