@@ -75,6 +75,24 @@ impl EntityKey {
             spawn_incarnation,
         }
     }
+
+    /// Creates a first-incarnation (`spawn_incarnation = 0`) entity key.
+    #[inline]
+    #[must_use]
+    pub const fn initial(network_id: NetworkEntityId) -> Self {
+        Self::new(network_id, 0)
+    }
+
+    /// Constructs an entity key from a raw non-zero `u64` identifier and incarnation,
+    /// returning `None` if `raw_id == 0`.
+    #[inline]
+    #[must_use]
+    pub const fn try_from_raw(raw_id: u64, spawn_incarnation: u32) -> Option<Self> {
+        match NetworkEntityId::new(raw_id) {
+            Some(network_id) => Some(Self::new(network_id, spawn_incarnation)),
+            None => None,
+        }
+    }
 }
 
 /// Domain 2 — Temporal authority binding gating historical inputs and Mode C writes (ADR-0005).

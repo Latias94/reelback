@@ -9,6 +9,10 @@ documentation.workspace = true
 readme = "README.md"
 description = "Native QUIC/WebTransport semantic 3-lane TransportDriver for Reelback with fixed 2..=4 bulk stream pool and clock-skew-safe self-signed identities (ADR-0003)."
 
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+
 [dependencies]
 reelback-wire = { workspace = true, features = ["std"] }
 reelback-core = { workspace = true, features = ["std"] }

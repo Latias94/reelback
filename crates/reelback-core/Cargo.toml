@@ -9,6 +9,10 @@ documentation.workspace = true
 readme = "README.md"
 description = "Sans-IO multiplayer timeline, semantic three-lane transport, transactional rollback, and Iris-style shadow replication kernel."
 
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+
 [features]
 default = []
 std = ["reelback-wire/std"]

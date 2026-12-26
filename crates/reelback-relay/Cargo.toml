@@ -9,6 +9,10 @@ documentation.workspace = true
 readme = "README.md"
 description = "Zero-physics Mode C SharedRelayAuthority room server driving any Reelback TransportDriver (ADR-0004)."
 
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+
 [dependencies]
 reelback-wire = { workspace = true }
 reelback-core = { workspace = true }

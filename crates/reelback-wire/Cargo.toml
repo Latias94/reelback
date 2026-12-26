@@ -9,6 +9,10 @@ documentation.workspace = true
 readme = "README.md"
 description = "Allocation-free deterministic bit-packing, runtime SchemaTable, and wire validation gates for Reelback."
 
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+
 [features]
 default = []
 std = ["alloc", "verim?/std"]

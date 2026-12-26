@@ -494,6 +494,46 @@ pub struct PriorityCandidate {
     pub spawn_gen: u64,
 }
 
+impl PriorityCandidate {
+    /// Creates a candidate with `spawn_gen = 0` (automatically binds the active scoped generation).
+    #[inline]
+    #[must_use]
+    pub const fn new(
+        entity: EntityKey,
+        component: ComponentId,
+        view: ViewMask,
+        base_relevance: u32,
+    ) -> Self {
+        Self {
+            entity,
+            component,
+            view,
+            base_relevance,
+            spawn_gen: 0,
+        }
+    }
+
+    /// Creates a candidate for a [`reelback_wire::TypedComponent`] handle (`spawn_gen = 0`).
+    #[inline]
+    #[must_use]
+    pub fn typed<T: reelback_wire::ReplicateShadow>(
+        entity: EntityKey,
+        component: reelback_wire::TypedComponent<T>,
+        view: ViewMask,
+        base_relevance: u32,
+    ) -> Self {
+        Self::new(entity, component.id(), view, base_relevance)
+    }
+
+    /// Attaches an explicit per-peer AOI `spawn_gen` for direct [`MtuStateDatagramPacker`] calls.
+    #[inline]
+    #[must_use]
+    pub const fn with_spawn_gen(mut self, spawn_gen: u64) -> Self {
+        self.spawn_gen = spawn_gen;
+        self
+    }
+}
+
 /// Scheduled candidate ordered by descending accumulated priority with deterministic tie-break.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ScheduledRecord {

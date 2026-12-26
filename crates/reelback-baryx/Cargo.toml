@@ -9,6 +9,10 @@ documentation.workspace = true
 readme = "README.md"
 description = "First-party Tier-3 deterministic physics rollback, reconciliation, portable checkpoint, and lag-compensation adapter for Baryx."
 
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+
 [features]
 default = ["3d"]
 std = [

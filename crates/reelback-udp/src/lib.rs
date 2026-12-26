@@ -21,8 +21,53 @@
 //!   - `Lane::ReliableBulk`: unordered chunked transfer with lazy bounded reassembly and selective ARQ.
 //!   - `Lane::ReliableOrdered`: ordered reliable messages on an independent KCP-style selective ARQ
 //!     window (`1.5x` RTO backoff, fast retransmit after 2 out-of-order skips).
+//!
+//! # Example — Sans-IO 3-Way Authenticated Handshake
+//!
+//! ```rust
+//! use reelback_core::{PeerId, PollBudget, Timestamp, TransportDriver, TransportEvent};
+//! use reelback_udp::{UdpClientCore, UdpConfig, UdpPeerAddr, UdpPsk, UdpServerCore};
+//!
+//! let psk = UdpPsk::new([0x5A; 32]);
+//! let server_addr = UdpPeerAddr::V4([127, 0, 0, 1], 9000);
+//! let client_addr = UdpPeerAddr::V4([127, 0, 0, 1], 45000);
+//! let mut now = Timestamp::from_millis(16);
+//!
+//! let mut server = UdpServerCore::new(
+//!     psk.clone(),
+//!     [0x11; 32],
+//!     |token: &[u8]| if token == b"ok" { Ok(PeerId(7)) } else { Err(401) },
+//!     UdpConfig::default(),
+//!     now,
+//! );
+//! let mut client = UdpClientCore::try_new(
+//!     server_addr,
+//!     psk,
+//!     [0x22; 24],
+//!     b"ok".to_vec(),
+//!     UdpConfig::default(),
+//!     now,
+//! )
+//! .unwrap();
+//!
+//! let (mut s_evs, mut c_evs) = (Vec::new(), Vec::new());
+//! for _ in 0..8 {
+//!     now = now.saturating_add_micros(16_000);
+//!     client.poll(now, &mut c_evs, PollBudget::default());
+//!     while let Some(dg) = client.pop_outbound() {
+//!         server.receive_datagram(client_addr, &dg.payload, now);
+//!     }
+//!     server.poll(now, &mut s_evs, PollBudget::default());
+//!     while let Some(dg) = server.pop_outbound() {
+//!         client.receive_datagram(server_addr, &dg.payload, now);
+//!     }
+//! }
+//! assert!(s_evs.iter().any(|e| matches!(e, TransportEvent::Connected { peer_id: Some(PeerId(7)), .. })));
+//! assert!(c_evs.iter().any(|e| matches!(e, TransportEvent::Connected { .. })));
+//! ```
 
 #![no_std]
+#![cfg_attr(docsrs, feature(doc_cfg))]
 #![forbid(unsafe_code)]
 #![cfg_attr(
     not(test),

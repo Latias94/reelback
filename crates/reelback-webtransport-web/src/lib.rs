@@ -21,8 +21,34 @@
 //! - Framing matches `reelback-webtransport-native` and `reelback-ws` respectively.
 //! - Background-tab visibility controller ([`VisibilityResilienceController`]) preserves Worker
 //!   keepalives during 1 Hz tab throttling and signals foreground `HardResync` on tab resume.
+//!
+//! # Example — Sans-IO Browser Core (Host-Testable Without Browser APIs)
+//!
+//! ```rust
+//! use reelback_webtransport_web::{
+//!     WebSocketWebConfig, WebSocketWebCore, WebTransportWebConfig, WebTransportWebCore,
+//!     WorkerCommand,
+//! };
+//!
+//! let mut wt = WebTransportWebCore::connect(
+//!     "https://127.0.0.1:4433/".into(),
+//!     b"token".to_vec(),
+//!     WebTransportWebConfig::default(),
+//! )
+//! .unwrap();
+//! assert!(matches!(wt.pop_worker_command(), Some(WorkerCommand::Connect { .. })));
+//!
+//! let mut ws = WebSocketWebCore::connect(
+//!     "wss://example.com/ws".into(),
+//!     b"token".to_vec(),
+//!     WebSocketWebConfig::default(),
+//! )
+//! .unwrap();
+//! assert!(matches!(ws.pop_worker_command(), Some(WorkerCommand::ConnectWebSocket { .. })));
+//! ```
 
 #![no_std]
+#![cfg_attr(docsrs, feature(doc_cfg))]
 #![forbid(unsafe_code)]
 #![deny(
     clippy::unwrap_used,

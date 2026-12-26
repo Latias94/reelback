@@ -9,6 +9,10 @@ documentation.workspace = true
 readme = "README.md"
 description = "Isolated Wasm32 WebTransport TransportDriver with zero-COOP/COEP Dedicated Web Worker (ADR-0003)."
 
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+
 [dependencies]
 reelback-wire = { workspace = true }
 reelback-core = { workspace = true }

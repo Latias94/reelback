@@ -12,6 +12,27 @@
 //!   retain independent FIFO queues. See [`WebSocketConfig::wan_fallback`] for WAN limits.
 //! - Zero Double-ARQ (`software_retransmits == 0` across all lanes) and `TCP_NODELAY` enabled.
 //! - Seamless [`reelback_core::TransportMux`] interop alongside `reelback-webtransport-native`.
+//!
+//! # Example — Native WebSocket Fallback Server & Client
+//!
+//! ```rust,no_run
+//! use std::net::Ipv4Addr;
+//! use reelback_core::PeerId;
+//! use reelback_ws::{WebSocketClientDriver, WebSocketConfig, WebSocketServerDriver};
+//!
+//! let rt = tokio::runtime::Runtime::new().unwrap();
+//! let cfg = WebSocketConfig::wan_fallback();
+//! let server = WebSocketServerDriver::bind(
+//!     (Ipv4Addr::LOCALHOST, 0).into(),
+//!     cfg.clone(),
+//!     |token: &[u8]| if token == b"ok" { Ok(PeerId(1)) } else { Err(401) },
+//!     rt.handle(),
+//! )
+//! .unwrap();
+//!
+//! let url = format!("ws://{}", server.local_addr());
+//! let _client = WebSocketClientDriver::connect(url, b"ok".to_vec(), cfg, rt.handle()).unwrap();
+//! ```
 
 #![forbid(unsafe_code)]
 #![deny(

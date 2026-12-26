@@ -8,6 +8,10 @@ repository.workspace = true
 documentation.workspace = true
 description = "Structured `#![no_std]` NetTrace binary recorder/reader and zero-dependency live SSE bridge for Reelback NetDbg."
 
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+
 [features]
 default = ["std"]
 std = ["reelback-wire/std", "reelback-core/std"]

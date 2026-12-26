@@ -9,6 +9,10 @@ documentation.workspace = true
 readme = "README.md"
 description = "Deterministic virtual-time network conditioner for Reelback chaos and rollback testing."
 
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+
 [features]
 default = []
 std = ["reelback-core/std"]

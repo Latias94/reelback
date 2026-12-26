@@ -25,13 +25,7 @@
 //! ```rust
 //! # #[cfg(feature = "derive")]
 //! # {
-//! use reelback::{Replicate, RoomPreset};
-//! use reelback::core::{
-//!     ClientRoom, ClientRoomEvent, CompletedTick, EntityKey, InMemoryConfig,
-//!     InMemoryServerDriver, Lane, NetDbgBitProfiler, NetworkEntityId, PollBudget,
-//!     PriorityCandidate, SequentialAuthHook, ServerRoom, Timestamp,
-//! };
-//! use reelback::wire::{SchemaTable, ViewMask};
+//! use reelback::prelude::*;
 //!
 //! #[derive(Debug, Default, PartialEq, Replicate)]
 //! #[reelback(name = "Actor", version = 1, crate_path = "::reelback::wire")]
@@ -48,13 +42,16 @@
 //! let mut schemas = SchemaTable::new();
 //! let actor = schemas.register_replicated::<Actor>().unwrap();
 //!
-//! let mem = InMemoryServerDriver::new(InMemoryConfig::default(), SequentialAuthHook::default());
+//! // Closures implement `AuthHook` directly for lightweight token checks:
+//! let mem = InMemoryServerDriver::new(InMemoryConfig::default(), |token: &[u8]| {
+//!     if token == b"dev" { Ok(PeerId(1)) } else { Err(401) }
+//! });
 //! let connector = mem.connector();
 //! let mut server = ServerRoom::new(schemas.clone(), preset.server_room_config());
-//! server.add_driver(Box::new(mem));
+//! server.mount_driver(mem);
 //!
 //! let mut host = ClientRoom::new(
-//!     connector.connect_local_client(Vec::new()),
+//!     connector.connect_local_client(b"dev".to_vec()),
 //!     schemas,
 //!     preset.client_room_config(),
 //! );
@@ -66,8 +63,9 @@
 //! host.signal_in_game().unwrap();
 //! server.poll(t0, PollBudget::default(), &mut se);
 //!
-//! let hero = EntityKey::new(NetworkEntityId::new(1).unwrap(), 0);
+//! let hero = EntityKey::try_from_raw(1, 0).unwrap();
 //! let state = Actor { hp: 920, ammo: 24 };
+//! let mut observed = Actor::default();
 //! for tick in 1..=4u64 {
 //!     let now = Timestamp::from_millis(tick * 16 + 16);
 //!     server.upsert_replicated(hero, actor, CompletedTick(tick), &state, false).unwrap();
@@ -76,21 +74,22 @@
 //!         CompletedTick(tick),
 //!         now,
 //!         |_, _, vis, cands| {
-//!             vis.push((hero, ViewMask::PUBLIC.union(ViewMask::OWNER)));
-//!             cands.push(PriorityCandidate {
-//!                 entity: hero,
-//!                 component: actor.id(),
-//!                 view: ViewMask::PUBLIC.union(ViewMask::OWNER),
-//!                 base_relevance: 2000,
-//!                 spawn_gen: 0,
-//!             });
+//!             let full = ViewMask::PUBLIC.union(ViewMask::OWNER);
+//!             vis.push((hero, full));
+//!             cands.push(PriorityCandidate::typed(hero, actor, full, 2000));
 //!         },
 //!         &mut prof,
 //!     ).unwrap();
 //!     ce.clear();
 //!     host.poll(now, PollBudget::default(), &mut ce);
+//!     for ev in &ce {
+//!         if let Some(res) = ev.apply_component(actor, &mut observed) {
+//!             res.unwrap();
+//!         }
+//!     }
 //! }
 //!
+//! assert_eq!(observed, state);
 //! assert_eq!(host.decode_latest_replicated::<Actor>(hero, actor).unwrap(), Some(state));
 //! let (sid, _) = server.in_game_peers().next().unwrap();
 //! server.send_app_message(sid, Lane::ReliableOrdered, b"ready").unwrap();
@@ -105,6 +104,7 @@
 //! ```
 
 #![no_std]
+#![cfg_attr(docsrs, feature(doc_cfg))]
 #![forbid(unsafe_code)]
 #![cfg_attr(
     not(test),
@@ -142,13 +142,40 @@ pub use reelback_wire as wire;
 pub use reelback_wire::ReplicatedEnum;
 
 #[cfg(feature = "simnet")]
+#[cfg_attr(docsrs, doc(cfg(feature = "simnet")))]
 pub use reelback_simnet as simnet;
 
 #[cfg(feature = "baryx")]
+#[cfg_attr(docsrs, doc(cfg(feature = "baryx")))]
 pub use reelback_baryx as baryx;
 
 #[cfg(feature = "derive")]
+#[cfg_attr(docsrs, doc(cfg(feature = "derive")))]
 pub use reelback_derive::{Replicate, ReplicateEnum};
+
+/// Curated host-integration prelude exporting the highest-frequency room, identity, schema,
+/// and transport types behind one `use reelback::prelude::*;`.
+pub mod prelude {
+    pub use crate::{RelayPreset, RoomPreset};
+    pub use reelback_core::fallback::{
+        CandidateSpec, FallbackPhase, FallbackStopReason, FallbackTransportDriver, ReconnectPolicy,
+    };
+    pub use reelback_core::{
+        AppMessage, ArenaRoom, ArenaRoomEvent, AuthHook, BeforeFrame, ClientEventRef, ClientRoom,
+        ClientRoomConfig, ClientRoomEvent, CompletedTick, ComponentUpdate, DisconnectReason,
+        EgressBudgetConfig, EntityKey, InMemoryClientDriver, InMemoryConfig, InMemoryServerDriver,
+        InputAckPolicy, Lane, NetDbgBitProfiler, NetworkEntityId, NoopTelemetrySink, PeerId,
+        PeerStage, PollBudget, PriorityCandidate, SequentialAuthHook, ServerRoom, ServerRoomConfig,
+        ServerRoomEvent, SessionId, Timestamp, TransportDriver, TransportMux,
+    };
+    pub use reelback_wire::{
+        ComponentId, ReplicateShadow, ReplicatedEnum, SchemaTable, TypedComponent, ViewMask,
+    };
+
+    #[cfg(feature = "derive")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "derive")))]
+    pub use crate::{Replicate, ReplicateEnum};
+}
 
 use reelback_core::{
     ClientRoomConfig, ClockDilationController, DesyncPolicy, DualRadiusInterest,

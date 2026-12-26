@@ -424,6 +424,61 @@ pub enum ClientRoomEvent {
     },
 }
 
+impl ClientRoomEvent {
+    /// Applies a matching buffered [`Self::ComponentUpdated`] snapshot onto `target` using only
+    /// fields visible under the delivered [`ViewMask`], preserving hidden fields untouched.
+    ///
+    /// Returns `None` if this event is not a `ComponentUpdated` for `component`.
+    pub fn apply_component<T: reelback_wire::ReplicateShadow>(
+        &self,
+        component: reelback_wire::TypedComponent<T>,
+        target: &mut T,
+    ) -> Option<Result<CompletedTick, reelback_wire::DecodeError>> {
+        match self {
+            Self::ComponentUpdated {
+                component: comp_id,
+                words,
+                view,
+                tick,
+                ..
+            } if *comp_id == component.id() => {
+                Some(target.apply_shadow_for_view(words, *view).map(|()| *tick))
+            }
+            _ => None,
+        }
+    }
+
+    /// Decodes a matching buffered [`Self::ComponentUpdated`] snapshot into a full `T` value
+    /// strictly when the delivered [`ViewMask`] covers all fields in `schemas`.
+    ///
+    /// Returns `None` if this event is not a `ComponentUpdated` for `component`.
+    pub fn decode_component<T: reelback_wire::ReplicateShadow>(
+        &self,
+        component: reelback_wire::TypedComponent<T>,
+        schemas: &reelback_wire::SchemaTable,
+    ) -> Option<Result<(EntityKey, CompletedTick, ViewMask, T), reelback_wire::DecodeError>> {
+        match self {
+            Self::ComponentUpdated {
+                entity,
+                component: comp_id,
+                words,
+                view,
+                tick,
+                ..
+            } if *comp_id == component.id() => {
+                let Some(schema) = schemas.get(*comp_id) else {
+                    return Some(Err(reelback_wire::DecodeError::SchemaMismatch));
+                };
+                if schema.fields_for_view(*view).count_ones() as usize != schema.fields().len() {
+                    return Some(Err(reelback_wire::DecodeError::SchemaMismatch));
+                }
+                Some(T::decode_shadow(words).map(|value| (*entity, *tick, *view, value)))
+            }
+            _ => None,
+        }
+    }
+}
+
 /// A framed host message with a fixed semantic lane and little-endian ID.
 pub trait AppMessage: Sized {
     /// Unique protocol identifier.

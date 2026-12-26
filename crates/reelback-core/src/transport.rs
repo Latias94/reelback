@@ -910,6 +910,15 @@ pub trait AuthHook {
     fn authenticate(&mut self, auth_payload: &[u8]) -> Result<PeerId, u16>;
 }
 
+impl<F> AuthHook for F
+where
+    F: FnMut(&[u8]) -> Result<PeerId, u16>,
+{
+    fn authenticate(&mut self, auth_payload: &[u8]) -> Result<PeerId, u16> {
+        self(auth_payload)
+    }
+}
+
 /// Permissive development [`AuthHook`] assigning sequential `PeerId`s starting at `1`.
 #[derive(Debug, Clone, Copy)]
 pub struct SequentialAuthHook {

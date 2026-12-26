@@ -8,6 +8,34 @@
 //!   plus SHA-256 certificate hash pinning and ACME/PEM loader.
 //! - Zero Double-ARQ (`software_retransmits == 0`), `AuthHook` handshake gating, dynamic
 //!   `PayloadLimits` updates, and ownership-preserving `try_send`.
+//!
+//! # Example — Dev Self-Signed WebTransport Server & SHA-256 Pinned Client
+//!
+//! ```rust,no_run
+//! use std::net::Ipv4Addr;
+//! use reelback_core::PeerId;
+//! use reelback_webtransport_native::{
+//!     ClientTlsConfig, SelfSignedIdentity, WebTransportClientDriver, WebTransportConfig,
+//!     WebTransportServerDriver,
+//! };
+//!
+//! let rt = tokio::runtime::Runtime::new().unwrap();
+//! let identity = SelfSignedIdentity::build_dev_lan(["localhost", "127.0.0.1"], 12).unwrap();
+//! let cfg = WebTransportConfig::default();
+//! let server = WebTransportServerDriver::bind(
+//!     (Ipv4Addr::LOCALHOST, 0).into(),
+//!     &identity,
+//!     cfg,
+//!     |token: &[u8]| if token == b"ok" { Ok(PeerId(1)) } else { Err(401) },
+//!     rt.handle(),
+//! )
+//! .unwrap();
+//!
+//! let url = format!("https://{}", server.local_addr());
+//! let tls = ClientTlsConfig::ServerCertificateHashes(vec![server.cert_sha256()]);
+//! let _client =
+//!     WebTransportClientDriver::connect(url, tls, b"ok".to_vec(), cfg, rt.handle()).unwrap();
+//! ```
 
 #![forbid(unsafe_code)]
 #![cfg_attr(

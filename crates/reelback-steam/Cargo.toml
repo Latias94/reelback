@@ -9,6 +9,10 @@ documentation.workspace = true
 readme = "README.md"
 description = "Isolated #![no_std] Valve GameNetworkingSockets / Steamworks semantic 3-lane TransportDriver adapter for Reelback (ADR-0003)."
 
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+
 [dependencies]
 reelback-wire = { workspace = true }
 reelback-core = { workspace = true }

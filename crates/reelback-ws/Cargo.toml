@@ -9,6 +9,10 @@ documentation.workspace = true
 readme = "README.md"
 description = "Isolated native ws:// and wss:// ReliableFallback TransportDriver for Reelback (ADR-0003)."
 
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+
 [dependencies]
 reelback-wire = { workspace = true, features = ["std"] }
 reelback-core = { workspace = true, features = ["std"] }
