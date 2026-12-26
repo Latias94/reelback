@@ -1,0 +1,66 @@
+---
+title: Transport fallback & WAN tuning
+description: Choose when to retry WebTransport, handle authentication failures, and pace Mode B snapshots and input ACKs.
+---
+
+A player on a network that blocks QUIC can still join over WebSocket. A player whose schema was rejected needs a compatible build. Keep these outcomes separate when configuring `FallbackTransportDriver`.
+
+## Choose the next transport
+
+Order `CandidateSpec` entries by preference. The factory receives a zero-based index and returns a fresh boxed driver for each dial. `CandidateSpec::new` takes **milliseconds**. Poll with monotonic host time, including during backoff.
+
+| Result | Next action |
+| --- | --- |
+| Handshake timeout or transport fault | Try the next candidate in this cycle. |
+| All candidates failed to connect | `ReconnectPolicy::default()` allows five more cycles with jittered backoff. `no_reconnect()` still tries each candidate once. |
+| `AuthRejected(code)` during or after connection | Stop immediately. Keep the code and fix authentication or schema compatibility before starting a new run. |
+
+For example, `409` can indicate a duplicate `PeerId`. For `0x5343`, check the server's [schema rejection event](/reelback/recipes/troubleshooting/). The following test simulates both dial results without sockets. Even after a minute there is no third dial.
+
+```rust
+use reelback::prelude::*;
+
+fn main() {
+    let budget = EgressBudgetConfig::cloud_wan(8_000_000).with_packet_overhead(64);
+    let config = ServerRoomConfig::wan_tuned(budget);
+    assert_eq!(config.egress_budget, Some(budget));
+    assert_eq!(config.input_ack_policy, InputAckPolicy::PiggybackOnState {
+        max_standalone_interval_us: 50_000,
+    });
+
+    let mut attempts = Vec::new();
+    let candidates = vec![
+        CandidateSpec::new("WebTransport", 1500),
+        CandidateSpec::new("WebSocket", 3000),
+    ];
+    let mut driver = FallbackTransportDriver::new(
+        candidates, ReconnectPolicy::default(), |index| {
+            attempts.push(index);
+            match index {
+                0 => Err(DisconnectReason::TimedOut),
+                _ => Err(DisconnectReason::AuthRejected(0x5343)),
+            }
+        },
+    ).unwrap();
+    let mut events = Vec::new();
+    for now in [Timestamp::ZERO, Timestamp::from_millis(60_000)] {
+        let _ = driver.poll(now, &mut events, PollBudget::default());
+    }
+    assert_eq!(driver.phase(), FallbackPhase::Stopped {
+        reason: FallbackStopReason::AuthRejected(0x5343),
+    });
+    assert_eq!(attempts, [0, 1]);
+}
+```
+
+## Connect a browser worker
+
+1. On a trusted development LAN, run `CertBootstrapServer` alongside the native WT server with the same `SelfSignedIdentity`. Fetch the SHA-256 pin from `/cert-hash` for `serverCertificateHashes`. The JSON `valid_days` reports the **14-day** browser ceiling. Generated self-signed certificates last 10–13 days to allow for clock skew. Use an authenticated trust source in production.
+2. Try `WebTransportWebDriver` first, then `WebSocketWebDriver` with `WebSocketWebConfig::wan_fallback()`. Both use `WORKER_SCRIPT_SOURCE`. Each dial needs a new single-session Dedicated Worker. No COOP/COEP headers are required.
+3. Keep certificate verification enabled. The [live native test](https://github.com/Latias94/reelback/blob/main/crates/reelback-stress/tests/fallback_oracles.rs) checks that a wrong WT hash reports a transport fault and reaches WS in under one second with a three-second deadline. With the correct hash and an explicit `403` rejection, it asserts **zero WS dials**.
+
+## Budget a Mode B room
+
+`cloud_wan(8_000_000)` shares 8 Mbit/s among active peers. With eight peers at 60 Hz that starts at about 2,083 bytes per peer per tick, before packet overhead. `with_packet_overhead(64)` charges an estimated 64 bytes per accepted packet without raising the MTU. Inspect `server.egress_status()` for estimated bit rate and throttled ticks.
+
+`wan_tuned` enables `InputAckPolicy::PiggybackOnState`. Matching clients can read a 20-byte input ACK alongside state in a Lane 0 `0x55` envelope. Idle peers or small MTUs use rate-limited standalone ACKs with a 50 ms interval. `ReliableFallback` always sends non-replaceable standalone ACKs, so replacing a queued snapshot cannot erase an ACK. Keep all ACKs on the [fast lane](/reelback/protocol/three-lane-transports/).

@@ -1,0 +1,46 @@
+---
+title: 兴趣域、优先级与插值
+description: 在有限 MTU 下公平调度更新，确认实体生命周期，并平滑渲染远端实体。
+---
+
+## 在 MTU 内安排发送顺序
+
+房间拥塞或路径 MTU 变小时，按固定顺序遍历可能让远处的实体一直等不到更新。`PriorityAccumulator` 会合并重复候选，每个未发送的 tick 都把整数 `base_relevance` 加到优先级上。`MtuStateDatagramPacker` 再按各连接的 `PayloadLimits::max_unreliable_payload` 装包。
+
+先用 `prepare_for_peer` 准备数据，调用 `try_send` 后再选择 `commit_prepared` 或 `discard_prepared`。遇到 `WouldBlock` 时保留已积累的优先级，也不会占用 `SentBatchRing` 槽位。
+
+## 用确认消息管理可见实体
+
+`ScopedEntities` 为每个玩家与实体的组合跟踪 `PendingSpawn → Active → PendingDespawn`，并维护单调递增的 `spawn_gen: u64`。
+
+- 等待生成确认时离开兴趣域，实体仍会进入 `PendingDespawn`。
+- 再次进入时分配更大的 `spawn_gen`，上一代迟到的确认和通道 0 状态包都会被拒绝。
+- 每条状态记录关联 `spawn_gen`、`base_rev` 和 `record_rev`。`ClientRoom` 先验证生命周期代次，再应用和确认状态。
+
+```rust
+use reelback::core::{EntityKey, ScopedEntities, ScopedEntityPhase};
+use reelback::wire::ViewMask;
+
+fn main() {
+    let mut scope = ScopedEntities::new();
+    let e = EntityKey::try_from_raw(42, 0).unwrap();
+
+    let g1 = scope.on_enter_or_update(e, ViewMask::PUBLIC);
+    assert!(matches!(scope.phase(e), Some(ScopedEntityPhase::PendingSpawn { spawn_gen, .. }) if spawn_gen == g1));
+
+    // Wrong generation ACK is ignored fail-closed.
+    assert!(!scope.confirm_spawn_acked(e, g1 + 1));
+    assert!(scope.confirm_spawn_acked(e, g1));
+    assert!(matches!(scope.phase(e), Some(ScopedEntityPhase::Active { .. })));
+
+    // Exit -> PendingDespawn -> re-enter allocates higher gen and rejects stale Despawn ACK.
+    assert_eq!(scope.on_exit(e), Some(g1));
+    let g2 = scope.on_enter_or_update(e, ViewMask::PUBLIC);
+    assert!(g2 > g1);
+    assert!(!scope.confirm_despawn_acked(e, g1));
+}
+```
+
+## 在两次快照之间渲染
+
+把远端变换与本次更新的 tick 一起写入 `SnapshotInterpolationBuffer`。渲染时在 `f64` 世界坐标中采样。传送或重生时递增 `teleport_epoch`，让画面直接切换到新位置。可在 [Wasm 实验室](/reelback/zh-cn/showcase/playground/)中尝试瞬移。

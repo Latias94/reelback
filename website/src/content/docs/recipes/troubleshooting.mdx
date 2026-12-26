@@ -3,15 +3,12 @@ title: Troubleshooting
 description: Fast diagnosis of common schema mismatches, baseline healing loops, MTU stalls, and desyncs.
 ---
 
-[简体中文](/reelback/zh-cn/recipes/troubleshooting/)
-
 ## Diagnosing schema rejection
 
-The authoritative diagnostic is `ServerRoomEvent::SchemaMismatchRejected`. The server requests
-`AuthRejected(0x5343)`. In-memory and SimNet peers preserve this reason. Native WebSocket and
-WebTransport can report `RemoteClose(0)`. Browser WebTransport depends on the worker close event,
-Steam on the platform callback, and WebRTC on the channel/ICE lifecycle. A transport handshake
-rejection can carry its own authentication code. Correlate the client session with server logs.
+Look for `ServerRoomEvent::SchemaMismatchRejected` on the server. UDP, native WebTransport,
+WebSocket and the browser Worker propagate `AuthRejected(0x5343)` even after connection.
+Automatic fallback stops here. A handshake rejection can carry a different code.
+Correlate the session with server logs, especially for platform-driven Steam and WebRTC closes.
 
 After loading assets, call `signal_in_game()` once. The client moves from `PeerStage::Loading`
 to `PeerStage::Entering` and waits for the server's schema check. Start sending inputs and app
@@ -27,8 +24,9 @@ messages when `ClientRoomEvent::InGameConfirmed` changes the stage to `PeerStage
    (peers in `PeerStage::Loading` intentionally receive zero spawns or snapshots).
 2. Confirm `ServerRoom::broadcast_tick` includes the entity in `visible` AND in `candidates` with a
    non-zero intersection between `cand.view` and the peer's authorized `ViewMask`.
-3. Check `NetDbgBitProfiler::budget_drops()` and `PackedBatchSummary::oversized_count`: if a single
-   component exceeds `max_unreliable_payload - (14 + 47)`, trim fields with `ViewMask` or raise MTU.
+3. Check `NetDbgBitProfiler::budget_drops()` and `PackedBatchSummary::oversized_count`: allow for the
+   batch header and record prefix of the negotiated format. Trim fields with `ViewMask` if a
+   component cannot fit the path MTU.
 
 ## Frequent `BaselineMissingSent` Events
 

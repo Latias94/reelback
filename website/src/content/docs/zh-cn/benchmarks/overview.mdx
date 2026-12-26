@@ -1,0 +1,65 @@
+---
+title: 基准测试与验证
+description: 复现带宽、服务端帧预算、队头阻塞、跨平台一致性与浏览器测试。
+---
+
+## 验证结果
+
+| 检查项 | 已记录结果 | 复现命令 |
+| --- | --- | --- |
+| Windows x86_64 与 macOS ARM64 工作区 nextest | 各 **459/459** | `cargo nextest run --workspace --all-features` |
+| 真实无头 Chromium WT/WS 端到端测试 | **16/16** | `node tools/browser_wt_e2e.mjs` |
+| Dedicated Worker 运行时 | **34/34** | `node crates/reelback-webtransport-web/tests/worker_runtime.mjs` |
+| Wasm32 紧凑格式解码，64 个实体 | **0.0132 ms/tick** | `python tools/check_wasm_budget.py` |
+| 三场景 Wasm32 演示，经 `wasm-opt -Oz` 与 gzip 压缩 | **144.8 KiB** | `python tools/check_wasm_budget.py` |
+
+在仓库根目录运行这些命令。耗时随硬件而异。表中列出的是压缩后的体积，`npm run test:wasm` 输出的是原始二进制大小。
+
+## 测试负载
+
+### 1. 带宽密度
+
+`benchmarks/compare/benches/bandwidth_density.rs` 模拟 64 名玩家、500 个实体，其中 50 个移动、450 个休眠。更新频率为 60 Hz，MTU 为 1,150 字节。
+
+| 编码格式 | 每客户端每 tick | 60 Hz 带宽 | 数据报数 | 每客户端编码耗时 |
+| --- | ---: | ---: | ---: | ---: |
+| `bincode 2.0` (全量 500 个) | 16,103 B | 7,729.4 kbps | 15 | — |
+| `bitcode 0.6` (全量 500 个) | 10,278 B | 4,933.4 kbps | 9 | — |
+| `bitcode 0.6` (仅活动的 50 个) | 912 B | 437.8 kbps | 1 | — |
+| `reelback 0x53` (完整键 + Delta) | 2,692 B | 1,292.2 kbps | 3 (每包 21 个) | 106.3 µs |
+| **`reelback 0x54` (紧凑 + Delta + ViewMask)** | **764 B** | **366.7 kbps** | **1 (容纳全部 50 个)** | **54.0 µs** |
+
+`0x54` 一包就能容纳全部 50 个活动实体。载荷约为全量 `bincode` 的 1/21.1、仅活动实体 `bitcode` 的 1/1.19、`0x53` 的 1/3.52。编码耗时约为 `0x53` 的一半。
+
+### 2. 单线程房间帧预算
+
+`crates/reelback-stress/benches/server_room_tick_budget.rs` 覆盖轮询、输入缓冲、影子表更新、兴趣域过滤和 `0x54` 打包。60 Hz 时每帧可用 16.67 ms。
+
+| 负载 | P50 | P99 | P99 占帧预算 |
+| --- | ---: | ---: | ---: |
+| **64 CCU** (500 个实体, 48 个可见/人, 24 个活动/人) | 0.999 ms | 1.393 ms | 8.36% |
+| **128 CCU** (500 个实体, 48 个可见/人, 24 个活动/人) | 1.861 ms | 2.708 ms | 16.25% |
+| **128 CCU 重载** (500 个实体, 64 个可见/人, 32 个活动/人 = 4,096 条增量/tick) | 3.372 ms | 3.792 ms | 22.75% |
+
+### 3. Linux 内核下的队头阻塞
+
+`hol_bench` 在两个网络命名空间之间双向施加 `tc netem delay 40ms 5ms loss 3%`，往返约 80 ms，往返丢包率约 6%。快速通道以 60 Hz 运行，期间在 `Lane::ReliableBulk` 上突发发送两份 256 KiB 数据。
+
+| 传输 | 快速通道 P50 | 快速通道 P99 | 快速通道 最大值 | 大块传输完成数 |
+| --- | ---: | ---: | ---: | ---: |
+| WebSocket (TCP 单流) | 180.74 ms | 677.30 ms | 692.80 ms | 2 / 2 |
+| WebTransport (QUIC 三通道) | 97.45 ms | 156.11 ms | 159.32 ms | 2 / 2 |
+| **`reelback-udp` (纯 Rust AEAD 三通道)** | **81.99 ms** | **90.56 ms** | **90.93 ms** | **2 / 2** |
+
+### 4. 跨平台一致性与网络测试
+
+- Windows x86_64、macOS ARM64 和 Node.js V8 Wasm32 执行 180 tick 三维物理模拟，期间强制回滚 6 帧，并在第 90 个 tick 通过 `BARYXWLD v1` 中途加入。三端 BLAKE3 摘要逐位一致。
+- Wasm32 的 64 实体解码预算为每 tick 2.00 ms，演示包 gzip 体积预算为 160 KiB。
+- 无头 Chromium 在无需 COOP/COEP 的独立 Worker 中验证原生 WT 三通道回显、证书引导、WT 和 WS 连接后的 `AuthRejected(0x5343)`、WT 不可达时回退到 WS，以及 32 KiB 大块数据回显。
+- `udp_net_stress` 在 150 ms RTT、2 Mbit/s 限速下并发传输 256 KiB 数据与 60 Hz 快速消息。快速通道交付率为 95.2%，最多连续丢 1 包，排队延迟 15.6 ms，有序消息 64/64 按序到达。
+
+## 负载生成与回滚测试
+
+`reelback_loadgen` 和 `renet_loadgen` 默认模拟 24 个客户端，每隔 16 ms 推进一次，共运行 100 个 tick。每 tick 发送 48 字节输入，每 6 个 tick 发送 32 字节有序探测包，服务端快照为 96 字节。
+
+`wire_compare` 和 `rollback_compare` 使用 `benchmarks/compare/Cargo.lock` 配合 `--locked` 复现依赖版本。`tests/alloc_budget.rs` 检查预热后的编解码、影子数据分发、MTU 打包、插值与 `BaryxHost3d` 写时复制回滚是否保持零分配。

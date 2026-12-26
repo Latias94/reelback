@@ -1,0 +1,61 @@
+---
+title: Co-op relay & host migration
+description: Transfer a single write lease, reject stale commands and rebuild a late joiner's view in Mode C.
+---
+
+Imagine two players carrying one crate. One client simulates the crate and publishes its pose. The other contributes a pull. In Mode C, `RoomRelayServer` arbitrates these writes and caches accepted samples without running a physics world. Use `RelayClient` on each peer. Both live in [`reelback-relay`](/reelback/api/reelback_relay/).
+
+## Hand off one entity
+
+Only the session owner can register an entity. A guest can request a temporary lease for a nearby contact island. `RelayPreset::cooperative_relay` allows **12 entities per guest**, up to **two hops**, with a **four-second** lease. Another guest must wait for release or expiry. Ownership changes advance `authority_epoch`.
+
+`ReleaseAuthority` and `EntityDespawn` use the same **64-bit compare-and-swap (CAS) check**. The release carries a `u64` expected epoch. The grant and despawn carry `u32` values that are widened before comparison. Truncating a release would let an unrelated epoch pass. The example exercises both rejection paths directly on the authority table.
+
+```rust
+use reelback::prelude::*;
+use reelback::core::RelayError;
+
+fn main() {
+    let (host, guest) = (PeerId(1), PeerId(2));
+    let mut table = RelayPreset::cooperative_relay().build_authority_table(host).unwrap();
+    let _ = table.join_peer(guest);
+    let key = EntityKey::try_from_raw(1, 0).unwrap();
+    let now = Timestamp::ZERO;
+    let first = table.register_entity(key, host, BeforeFrame(1), Some([0.0; 3]), now).unwrap();
+    let grant = table.request_guest_island_lease(key, guest, 1, BeforeFrame(2), now).unwrap();
+    assert_eq!(grant.owner, guest);
+    assert!(grant.authority_epoch > first.authority_epoch);
+
+    let epoch = u64::from(grant.authority_epoch);
+    assert!(matches!(
+        table.release_to_session_owner(key, guest, epoch + (1 << 32), BeforeFrame(3)),
+        Err(RelayError::StaleAuthorityEpoch { .. })
+    ));
+    let returned = table.release_to_session_owner(key, guest, epoch, BeforeFrame(3)).unwrap();
+    assert_eq!(returned.owner, host);
+    assert!(matches!(
+        table.unregister_entity(key, host, grant.authority_epoch),
+        Err(RelayError::StaleAuthorityEpoch { .. })
+    ));
+
+    let report = table.on_peer_disconnected_at(host, BeforeFrame(4), now);
+    let (new_host, topology) = report.owner_migration.unwrap();
+    assert_eq!(new_host, guest);
+    assert!(table.barrier().is_active());
+    table.ack_topology_epoch(guest, topology).unwrap();
+    assert!(!table.barrier().is_active());
+    assert_eq!(table.lease(key).unwrap().binding.owner, guest);
+}
+```
+
+With `RelayClient`, use `release_authority` or `despawn_entity` to send the known epoch. Keep the local mirror until `EntityDespawned` confirms removal. Respawn with a fresh incarnation.
+
+## Bound the physics input
+
+The relay clamps collaborator pulls to magnitude 40 and a lifetime of 12 ticks. It retains at most eight per entity and forwards decaying contributions to the owner. The kinematic sentinel allows travel at 35 m/s plus up to 0.5 m of accumulated slack. Repeated updates at the same timestamp consume that slack. For a portal, have the session owner authorize a new `teleport_epoch` before sending the jump.
+
+## Resume after migration or late join
+
+1. When the session owner leaves, the lowest remaining `PeerId` takes over. `TopologyBarrier` freezes mutations while peers acknowledge the new `topology_epoch`. The preset evicts unresponsive peers after five seconds.
+2. Keep polling. The relay sends grants and available state snapshots on `ReliableOrdered`, sharing at most 64 messages and 16 KiB per poll across control retries and round-robin bootstrap work. A state payload is at most 1,024 bytes.
+3. On `InitialStateReady`, inspect `latest_state(entity)`. An entity can have a grant without a sample. A migration may still be pending, so check `has_state_authority(entity)` before publishing. Transfer any additional host physics checkpoint separately.

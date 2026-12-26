@@ -1,118 +1,97 @@
 ---
-title: Quickstart Room
-description: Wire a Listen-Server host and remote simulated LAN client inside one ServerRoom TransportMux.
+title: Your first room
+description: Replicate one player to a local host and a simulated LAN client in the same ServerRoom.
 ---
 
-[简体中文](/reelback/zh-cn/getting-started/quickstart-room/)
+Enable [`derive` and `simnet`](/reelback/getting-started/installation/) and paste this example into `src/main.rs`.
+Run `cargo run`. Both clients should enter the room and see **95 HP** within 25 ticks.
 
-`ServerRoom` and `ClientRoom` compose Reelback's `TransportMux`, `ShadowTable`, `ScopedEntities`,
-`PriorityAccumulator`, `MtuStateDatagramPacker`, `SnapshotInterpolationBuffer`, and
-`Loading -> Entering -> InGame` BLAKE3 schema verification fence into one Sans-IO tick loop.
+## Connect two clients
 
-After loading assets, call `signal_in_game()` once. The client moves from `PeerStage::Loading`
-to `PeerStage::Entering` and waits for the server's schema check. Start sending inputs and app
-messages when `ClientRoomEvent::InGameConfirmed` changes the stage to `PeerStage::InGame`.
+The local `AuthHook` closure recognizes one test token. The remote client uses a simulated LAN.
+Both drivers share a `ServerRoom` through its `TransportMux`. Assets are already loaded in this example,
+so each connected client calls `signal_in_game()` once while in `Loading`. Wait for `InGameConfirmed`
+before sending input. The server checks the schema fingerprint during `Entering`.
 
 ```rust
-use reelback::core::{
-    ClientRoom, ClientRoomConfig, CompletedTick, EntityKey, InMemoryConfig, InMemoryServerDriver,
-    NetDbgBitProfiler, NetworkEntityId, PollBudget, PriorityCandidate, SequentialAuthHook,
-    ServerRoom, ServerRoomConfig, Timestamp,
-};
+use reelback::prelude::*;
 use reelback::simnet::{LinkProfile, SimNetwork};
-use reelback::wire::{
-    ComponentSchema, DyadicAxisConfig, FieldDesc, FieldKind, SchemaTable, ViewMask, q_abs_from_f64,
-};
 
-const AXIS: DyadicAxisConfig = DyadicAxisConfig {
-    frac_bits: 10,
-    cell_bits: 18,
-    cell_min: -512,
-    cell_max: 511,
-};
-
-static FIELDS: [FieldDesc; 2] = [
-    FieldDesc::new("x", FieldKind::DyadicI64(AXIS))
-        .with_view(ViewMask::PUBLIC)
-        .with_residual_bits(12),
-    FieldDesc::new("hp", FieldKind::BoundedU32 { min: 0, max: 100 })
-        .with_view(ViewMask::PUBLIC)
-        .with_residual_bits(4),
-];
+#[derive(Default, Replicate)]
+#[reelback(name = "Player", version = 1, crate_path = "::reelback::wire")]
+struct Player {
+    #[reelback(bounded_u32(min = 0, max = 100), view = "public")]
+    hp: u32,
+}
 
 fn main() {
-    let schema = ComponentSchema::new("Player", 1, &FIELDS).unwrap();
-    let comp_id = schema.id();
     let mut schemas = SchemaTable::new();
-    schemas.register(schema).unwrap();
+    let player = schemas.register_replicated::<Player>().unwrap();
+    let hero = EntityKey::try_from_raw(1, 0).unwrap();
 
-    // Mix Listen-Server Host (InMemory) + Remote Player (LAN SimNetwork) in ONE ServerRoom!
-    let mem = InMemoryServerDriver::new(InMemoryConfig::default(), SequentialAuthHook::default());
+    let mem = InMemoryServerDriver::new(InMemoryConfig::default(), |token: &[u8]| {
+        if token == b"local" { Ok(PeerId(100)) } else { Err(401) }
+    });
     let connector = mem.connector();
-
     let sim = SimNetwork::new(42);
-    let sim_srv = sim.create_endpoint();
-    let sim_cli = sim.create_endpoint();
-    let _ = sim.connect_pair(&sim_srv, &sim_cli, LinkProfile::lan(), LinkProfile::lan());
+    let (srv, cli) = (sim.create_endpoint(), sim.create_endpoint());
+    sim.try_connect_pair(&srv, &cli, LinkProfile::lan(), LinkProfile::lan()).unwrap();
 
     let mut server = ServerRoom::new(schemas.clone(), ServerRoomConfig::default());
-    server.add_driver(Box::new(mem));
-    server.add_driver(Box::new(sim_srv));
-
+    server.mount_driver(mem);
+    server.mount_driver(srv);
     let mut host = ClientRoom::new(
-        connector.connect_local_client(Vec::new()),
-        schemas.clone(),
-        ClientRoomConfig::default(),
+        connector.connect_local_client(b"local".to_vec()),
+        schemas.clone(), ClientRoomConfig::default(),
     );
-    let mut remote = ClientRoom::new(sim_cli, schemas, ClientRoomConfig::default());
-
+    let mut remote = ClientRoom::new(cli, schemas, ClientRoomConfig::default());
+    let (mut local_view, mut remote_view) = (Player::default(), Player::default());
     let (mut se, mut he, mut re) = (Vec::new(), Vec::new(), Vec::new());
     let mut profiler = NetDbgBitProfiler::new();
-    let ent = EntityKey::new(NetworkEntityId::new(1).unwrap(), 0);
 
-    for tick in 1..=25u64 {
+    for tick in 1..=25 {
         let now = Timestamp::from_millis(tick * 16);
-        let qx = q_abs_from_f64(tick as f64 * 0.25, AXIS.frac_bits).unwrap() as u64;
-        server
-            .upsert_component(ent, comp_id, CompletedTick(tick), &[qx as u32, (qx >> 32) as u32, 95], false)
-            .unwrap();
-
+        se.clear();
+        he.clear();
+        re.clear();
         let _ = server.poll(now, PollBudget::default(), &mut se);
         let _ = host.poll(now, PollBudget::default(), &mut he);
         let _ = remote.poll(now, PollBudget::default(), &mut re);
-
-        if host.session_id().is_some() && host.stage() == reelback::core::PeerStage::Loading {
+        if host.session_id().is_some() && host.stage() == PeerStage::Loading {
             host.signal_in_game().unwrap();
         }
-        if remote.session_id().is_some() && remote.stage() == reelback::core::PeerStage::Loading {
+        if remote.session_id().is_some() && remote.stage() == PeerStage::Loading {
             remote.signal_in_game().unwrap();
         }
+        for (events, view) in [(&he, &mut local_view), (&re, &mut remote_view)] {
+            for ev in events {
+                if let Some(result) = ev.apply_component(player, view) {
+                    result.unwrap();
+                }
+            }
+        }
 
-        server
-            .broadcast_tick(
-                CompletedTick(tick),
-                now,
-                |_, _, vis, cands| {
-                    vis.push((ent, ViewMask::PUBLIC));
-                    cands.push(PriorityCandidate {
-                        entity: ent,
-                        component: comp_id,
-                        view: ViewMask::PUBLIC,
-                        base_relevance: 1500,
-                        spawn_gen: 0,
-                    });
-                },
-                &mut profiler,
-            )
+        server.upsert_replicated(hero, player, CompletedTick(tick), &Player { hp: 95 }, false)
             .unwrap();
+        server.broadcast_tick(
+            CompletedTick(tick), now,
+            |_, _, visible, candidates| {
+                visible.push((hero, ViewMask::PUBLIC));
+                candidates.push(PriorityCandidate::typed(hero, player, ViewMask::PUBLIC, 1500));
+            },
+            &mut profiler,
+        ).unwrap();
     }
-
-    assert_eq!(host.stage(), reelback::core::PeerStage::InGame);
-    assert_eq!(remote.stage(), reelback::core::PeerStage::InGame);
+    assert_eq!(host.stage(), PeerStage::InGame);
+    assert_eq!(remote.stage(), PeerStage::InGame);
     assert_eq!(server.in_game_peer_count(), 2);
-    assert!(host.is_entity_spawned(ent));
-    assert!(remote.is_entity_spawned(ent));
-    assert_eq!(host.latest_component_words(ent, comp_id).unwrap()[2], 95);
-    assert_eq!(remote.latest_component_words(ent, comp_id).unwrap()[2], 95);
+    assert_eq!((local_view.hp, remote_view.hp), (95, 95));
 }
 ```
+
+## Read the update
+
+`visible` schedules the spawn. `candidates` gives the component a send priority after the spawn ACK.
+`ev.apply_component` ignores unrelated components and returns the update tick on success.
+For more than one player, select the destination by entity before merging the update.
+The [host integration guide](/reelback/recipes/host-best-practices/) adds private fields and RPCs.

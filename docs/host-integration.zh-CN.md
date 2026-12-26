@@ -8,7 +8,7 @@
 
 在编写任何自定义适配器之前，先按房间玩法选择一种主同步模式并使用自带跨字段校验的预设（`RoomPreset` / `RelayPreset`）：
 
-| 模式 | 预设入口 | 典型场景 | 权威真相来源 |
+| 模式 | 预设入口 | 典型场景 | 谁决定最终状态 |
 | --- | --- | --- | --- |
 | **Mode B — 权威状态同步** *(默认推荐)* | `RoomPreset::authoritative_action` | 动作 RPG、射击、物理沙盒、多人合作、2–128 人跨端 | Dedicated 或 Listen-Server 侧 `ServerRoom` + `ShadowTable`；本地主角预测回滚，远端实体平滑插值。 |
 | **Mode A — 确定性回滚** | `RoomPreset::try_arena_rollback` | 2–8 人格斗、球类/体育、RTS、跨端比特一致 `baryx` 竞技场 | 共享确定性 `RollbackSession` + `InputAck` 补洞 + BLAKE3 累积前缀校验。 |
@@ -46,7 +46,7 @@
      - 处理 AppMessageReceived（可靠 RPC / Lane::ReliableBulk 热加入检查点）
      - 处理 EntitySpawned / EntityDespawned（严格保证 Spawn 先于 ComponentUpdated）
      - 收到 ComponentUpdated { entity, component, words, view, tick, .. }：
-       - 局部视野解包（推荐）：comp.apply_shadow_for_view(words, view)?
+       - 局部视野解包（推荐）：if let Some(result) = ev.apply_component(actor, &mut comp) { result? }
        - 底层精确版本读取：    words
        - 本地预测实体 -> 交给三区纠偏器 / RollbackSession
        - 远端实体     -> 推入 InterpTransformSample 至 client.interpolation_mut()
@@ -64,16 +64,13 @@
 
 ## 3. `#[derive(Replicate)]`、Listen-Server 同构 `TransportMux` 与应用 RPC
 
-在同一个 `ServerRoom` 中混挂载多个 `TransportDriver`（例如 `InMemoryServerDriver` 给房主 Player 0，搭配 Native QUIC WebTransport / WebRTC / WebSocket / Steam SDR 给远端玩家），房主客户端即可运行与远端玩家 100% 相同的 `ClientRoom` 业务代码：
+在同一个 `ServerRoom` 中混挂载多个 `TransportDriver`（例如 `InMemoryServerDriver` 给房主 Player 0，搭配 Native QUIC WebTransport / WebRTC / WebSocket / Steam SDR 给远端玩家），房主客户端即可运行与远端玩家 相同的 `ClientRoom` 业务代码。
+
+示例用闭包实现 `AuthHook`，只接纳一名本地玩家。上线时应验证会话令牌，为每个连接分配唯一的 `PeerId`。场景中有多个角色时，先按实体分发事件，再调用 `ev.apply_component` 检查组件类型并合并当前视图可见的字段。
 
 ```rust
-use reelback::{Replicate, RoomPreset};
-use reelback::core::{
-    ClientRoom, ClientRoomEvent, CompletedTick, EntityKey, InMemoryConfig, InMemoryServerDriver,
-    Lane, NetDbgBitProfiler, NetworkEntityId, PollBudget, PriorityCandidate, SequentialAuthHook,
-    ServerRoom, Timestamp,
-};
-use reelback::wire::{ReplicateShadow, SchemaTable, ViewMask, q_abs_from_f64};
+use reelback::prelude::*;
+use reelback::wire::q_abs_from_f64;
 
 #[derive(Debug, Default, PartialEq, Replicate)]
 #[reelback(name = "ActorState", version = 1, crate_path = "::reelback::wire")]
@@ -103,41 +100,50 @@ fn main() {
     let mut schemas = SchemaTable::new();
     let actor = schemas.register_replicated::<ActorState>().unwrap();
 
-    // 1. 挂载 InMemoryServerDriver 服务本地房主（可同场并行挂载 QUIC / WebRTC / WS / Steam）
-    let mem_srv = InMemoryServerDriver::new(InMemoryConfig::default(), SequentialAuthHook::default());
+    // 1. Mount InMemoryServerDriver for Host Player 0 (add QUIC/WebRTC/WS/Steam drivers alongside).
+    let mem_srv = InMemoryServerDriver::new(InMemoryConfig::default(), |token: &[u8]| {
+        if token == b"local" { Ok(PeerId(1)) } else { Err(401) }
+    });
     let connector = mem_srv.connector();
 
     let mut server = ServerRoom::new(schemas.clone(), preset.server_room_config());
-    server.add_driver(Box::new(mem_srv));
+    server.mount_driver(mem_srv);
 
     let mut host_client = ClientRoom::new(
-        connector.connect_local_client(Vec::new()),
+        connector.connect_local_client(b"local".to_vec()),
         schemas,
         preset.client_room_config(),
     );
 
-    let (mut s_evs, mut c_evs, mut profiler) = (Vec::new(), Vec::new(), NetDbgBitProfiler::new());
+    let mut s_evs = Vec::new();
+    let mut c_evs = Vec::new();
+    let mut profiler = NetDbgBitProfiler::new();
 
-    // 2. 建立连接并跨过 BLAKE3 指纹校验的 Loading -> Entering -> InGame 栅栏
+    // 2. Connect & cross the schema-verified Loading -> Entering -> InGame readiness fence.
     let t0 = Timestamp::from_millis(16);
     let _ = server.poll(t0, PollBudget::default(), &mut s_evs);
     let _ = host_client.poll(t0, PollBudget::default(), &mut c_evs);
     host_client.signal_in_game().unwrap();
-    assert_eq!(host_client.stage(), reelback::core::PeerStage::Entering);
+    assert_eq!(host_client.stage(), PeerStage::Entering);
     let _ = server.poll(t0, PollBudget::default(), &mut s_evs);
     let _ = host_client.poll(t0, PollBudget::default(), &mut c_evs);
     assert!(c_evs.iter().any(|ev| matches!(ev, ClientRoomEvent::InGameConfirmed)));
+    assert_eq!(server.in_game_peer_count(), 1);
 
-    // 3. 向已就绪玩家发送可靠游戏 RPC 或 Lane::ReliableBulk 热加入检查点
+    // 3. Send reliable game RPCs or Lane::ReliableBulk hot-join blobs to active InGame peers.
     for (sid, _peer) in server.in_game_peers().collect::<Vec<_>>() {
         server
             .send_app_message(sid, Lane::ReliableOrdered, b"match_start")
             .unwrap();
     }
 
-    // 4. 类型安全写入 ShadowTable，并在客户端按 ViewMask 安全局部合入
-    let hero = EntityKey::new(NetworkEntityId::new(1).unwrap(), 0);
-    let mut observed = ActorState { ammo: 99, ..Default::default() };
+    // 4. Upsert typed components via reused scratch and apply partial views cleanly on the client.
+    let hero = EntityKey::try_from_raw(1, 0).unwrap();
+    let mut observed = ActorState {
+        ammo: 99, // A PUBLIC update must preserve this local value.
+        ..Default::default()
+    };
+    let mut saw_rpc = false;
 
     for tick in 1..=4u64 {
         let now = Timestamp::from_millis(tick * 16 + 16);
@@ -147,7 +153,9 @@ fn main() {
             hp: 100,
             ammo: 30,
         };
-        server.upsert_replicated(hero, actor, CompletedTick(tick), &state, false).unwrap();
+        server
+            .upsert_replicated(hero, actor, CompletedTick(tick), &state, false)
+            .unwrap();
         let _ = server.poll(now, PollBudget::default(), &mut s_evs);
         server
             .broadcast_tick(
@@ -155,13 +163,7 @@ fn main() {
                 now,
                 |_sid, _peer, vis, cands| {
                     vis.push((hero, ViewMask::PUBLIC));
-                    cands.push(PriorityCandidate {
-                        entity: hero,
-                        component: actor.id(),
-                        view: ViewMask::PUBLIC,
-                        base_relevance: 2000,
-                        spawn_gen: 0,
-                    });
+                    cands.push(PriorityCandidate::typed(hero, actor, ViewMask::PUBLIC, 2000));
                 },
                 &mut profiler,
             )
@@ -169,14 +171,22 @@ fn main() {
         c_evs.clear();
         let _ = host_client.poll(now, PollBudget::default(), &mut c_evs);
         for ev in &c_evs {
-            if let ClientRoomEvent::ComponentUpdated { component, words, view, .. } = ev && *component == actor.id() {
-                observed.apply_shadow_for_view(words, *view).unwrap();
+            if matches!(ev, ClientRoomEvent::AppMessageReceived {
+                lane: Lane::ReliableOrdered, payload
+            } if payload == b"match_start") {
+                saw_rpc = true;
+            }
+            if let Some(result) = ev.apply_component(actor, &mut observed) {
+                result.unwrap();
             }
         }
     }
 
+    assert!(saw_rpc);
+    assert!(host_client.is_entity_spawned(hero));
     assert_eq!(observed.hp, 100);
-    assert_eq!(observed.ammo, 99); // PUBLIC 视野更新绝不覆盖本地隐藏的 OWNER 字段
+    assert_eq!(observed.ammo, 99); // OWNER field untouched by PUBLIC update!
+    assert!(profiler.total_component_bits() > 0);
 }
 ```
 
@@ -200,7 +210,57 @@ Reelback 不锁死任何 ECS 或物理引擎，宿主按自身能力实现对应
 - **双精度 `f64` 插值（`SnapshotInterpolationBuffer`）**：远端插值全程使用 `f64` 位置 + 精确 `u64` tick 区间定位（即使超过 `2^55` 帧仍保持平移不变性）+ 最短路径四元数 NLERP。
 - **彻底消灭传送/复活穿墙拉丝**：实体传送、复活或瞬移时递增 `InterpTransformSample::teleport_epoch`，并配合 `InterpConfig::max_smoothing_distance_m` 作为空间兜底阈值，触发瞬移截断（`output.snapped == true`）。
 
-## 6. M5–M6 宿主人体工学：类型安全房间、权威补丁、开箱同步、零拷贝录像与加固 UDP
+```rust
+use reelback::prelude::*;
+use reelback::core::{
+    InterpConfig, InterpTransformSample,
+    SmoothingAction, SnapshotInterpolationBuffer,
+};
+
+fn main() {
+    let mut interp = SnapshotInterpolationBuffer::new(InterpConfig {
+        interpolation_delay_ticks: 2,
+        smoothing_action: SmoothingAction::InterpolateAndExtrapolate {
+            max_extrapolation_ticks: 2,
+        },
+        max_smoothing_distance_m: 6.0,
+        ring_capacity: 16,
+    });
+    let entity = EntityKey::try_from_raw(7, 0).unwrap();
+
+    // 100 km open-world coordinates stay jitter-free in f64.
+    interp.push_sample(entity, InterpTransformSample {
+        tick: CompletedTick(10),
+        position_f64: [100_000.0, 2.0, -50_000.0],
+        teleport_epoch: 0,
+        ..Default::default()
+    });
+    interp.push_sample(entity, InterpTransformSample {
+        tick: CompletedTick(12),
+        position_f64: [100_002.0, 2.0, -50_000.0],
+        teleport_epoch: 0,
+        ..Default::default()
+    });
+
+    // Render tick 13.0 with delay 2 -> exact midpoint at tick 11.0.
+    let mid = interp.sample_at(entity, 13, 0.0, 1.0 / 60.0).unwrap();
+    assert!(!mid.snapped);
+    assert!((mid.position_f64[0] - 100_001.0).abs() < 1e-9);
+
+    // Portal jump bumps `teleport_epoch` -> immediate cut, zero wall smear.
+    interp.push_sample(entity, InterpTransformSample {
+        tick: CompletedTick(14),
+        position_f64: [100_003.0, 2.0, -50_000.0],
+        teleport_epoch: 1,
+        ..Default::default()
+    });
+    let cut = interp.sample_at(entity, 15, 0.0, 1.0 / 60.0).unwrap();
+    assert!(cut.snapped);
+    assert!((cut.position_f64[0] - 100_003.0).abs() < 1e-9);
+}
+```
+
+## 6. 类型安全的房间、回滚补丁与录像
 
 在基础 `ServerRoom` / `ClientRoom` 循环之上，Reelback 补齐了 Mode A/B/C 宿主高频使用的开箱原语与地道 Rust 零拷贝抽象：
 
@@ -212,16 +272,64 @@ Reelback 不锁死任何 ECS 或物理引擎，宿主按自身能力实现对应
   - `TransportMux`：通过 `mux.mount(driver) -> DriverKey<D>` 提供强类型 `driver_ref` / `driver_mut` 访问与 `register_outbound_session_for(key, local_session)` 预登记。
   - Mode A：`ArenaRoom<D, B, P, E = ()>` 一键整合 `RollbackSession` + 传输 + 时间线隔离 `InputAck` + 带 `basis_token` 的摘要比对，并支持原子 `ArenaRoom::resume_from_checkpoint`；`ReplayRecorder::into_bytes` / `ReplayPlayer::record_ref`（`RBRPLY01`）提供零拷贝 `#![no_std]` BLAKE3 整包防篡改录像与关键帧跳转。
   - Mode C：`RelayClient<D>` 与 `RoomRelayServer` 配套提供 `despawn_entity` / `EntityDespawned` 墓碑回收、背压公平轮转分页快照同步（`InitialStateReady` / `latest_state`）与 `local_peer_id` / `has_state_authority` / `AuthorityStatus` 迁移写保护。
-  - 传输层：`reelback-udp` 提供纯 Rust `#![no_std]` 三次握手新盐转录绑定 AEAD + BLAKE3 抗放大 Cookie + 统一 `OrderedStreamReceiver` + 异构 MTU 发送钳制 3-Lane UDP 传输（零 `tokio`），内置 Valve GNS 1-MTU 令牌桶平滑器、`str0m` 风格延迟/丢包/ALR 拥塞控制（`CongestionConfig`）、`yojimbo` 风格 `acked_bandwidth_bps` / `queue_delay_us` 遥测，以及 RFC 8899 静默路径 MTU 黑洞自动降级（`1200 → 1024 → 576`）与 `ReliableSkip` 在途无死锁重分片（`PayloadLimitsChanged`）；`reelback-steam` 提供 `SteamworksGnsBackend<S>`；`reelback-webtransport-native` 提供 14 天开发态证书引导服务 `CertBootstrapServer`。
-- **M7 规模扩展与可视化诊断（空间 AOI、距离频控、多核并行打包与 `NetDbg`）**：
+  - 传输层：`reelback-udp` 提供纯 Rust `#![no_std]` 三次握手新盐转录绑定 AEAD + BLAKE3 抗放大 Cookie + 统一 `OrderedStreamReceiver` + 异构 MTU 发送钳制 3-Lane UDP 传输（零 `tokio`），内置 Valve GNS 1-MTU 令牌桶平滑器、`str0m` 风格延迟/丢包/ALR 拥塞控制（`CongestionConfig`）、`yojimbo` 风格 `acked_bandwidth_bps` / `queue_delay_us` 遥测，以及 RFC 8899 静默路径 MTU 黑洞自动降级（`1200 → 1024 → 576`）与 `ReliableSkip` 在途无死锁重分片（`PayloadLimitsChanged`）；`reelback-steam` 提供 `SteamworksGnsBackend<S>`；`reelback-webtransport-native` 通过 `CertBootstrapServer` 提供开发证书指纹（有效期 10–13 天，低于浏览器的 14 天上限）。
+
+### 规模扩展与诊断
+
   - **空间 AOI 与距离分档频控（`reelback-core`）**：使用 `#![no_std]` 零分配 `SpatialGridInterest`（`SpatialGridConfig`、`SpatialPos`）执行定点格子半径查询与进出迟滞，配合 `ServerRoom::broadcast_tick_with_interest` 与 `DistanceSendRatePolicy`（或遵循严格四级“房间优先于单端、组件优先于实体”规则的 `set_min_send_interval` / `set_entity_min_send_interval`）按距离对远端实体做 1/2x–1/8x 降频；开启零第三方依赖的 `feature = "parallel"`（`ServerRoomConfig::parallel_peer_threshold` / `parallel_max_threads`）即可利用 `std::thread::scope` 多核并行打包且保证串行与并行输出比特完全一致。
-  - **二进制抓包与实时 NetDbg 面板（`reelback-trace`）**：通过 `#![no_std]` `TraceRecorder` / `TraceReader` 录制带 BLAKE3 校验尾的 `RBTRC01` 抓包（支持 JSON 导出与多端时间线对齐合并），用零依赖 `TraceSseServer`（`/stream`、`/trace.json`、`/trace.rbtrace`、`/health`）实时推流，并在交互式浏览器 NetDbg 面板（`/reelback/showcase/netdbg/`）中对齐排查 6 条网络与回滚时序轨道。
-- **M8–M9 公网弱网加固（出口带宽预算、`InputAck` 捎带、自动降级与浏览器 WS 回退）**：
+  - **二进制抓包与实时 NetDbg 面板（`reelback-trace`）**：通过 `#![no_std]` `TraceRecorder` / `TraceReader` 录制带 BLAKE3 校验尾的 `RBTRC01` 抓包（支持 JSON 导出与多端时间线对齐合并），用零依赖 `TraceSseServer`（`/stream`、`/trace.json`、`/trace.rbtrace`、`/health`）实时推流，并在交互式浏览器 NetDbg 面板（`/reelback/zh-cn/showcase/netdbg/`）中对齐排查 6 条网络与回滚时序轨道。
+
+### 公网带宽预算与传输回退
+
   - **出口预算与 `InputAck` 捎带（`reelback-core`）**。`ServerRoomConfig::wan_tuned(EgressBudgetConfig::cloud_wan(max_bps).with_packet_overhead(64))` 会把包头开销计入房间和单端预算，并启用 `InputAckPolicy::PiggybackOnState`，将 20 字节的 Mode B `InputAck` 与 `StateBatch` 合并为一个 Lane 0 数据报（`WIRE_TAG_STATE_BATCH_WITH_INPUT_ACK = 0x55`）。在 v0.1.0 发布前，使用 `0x55` 需要部署相同版本的 `ServerRoom` 和 `ClientRoom`。空闲或 MTU 不足时可按间隔单独发送 ACK。对于 `ReliableFallback` 连接，服务端始终按间隔发送不可替换的独立 ACK，以免快照被覆盖时丢失确认。
   - **抗队头阻塞的 `WebSocket` 回退（`reelback-ws` 与 `reelback-webtransport-web`）**。服务端使用 `WebSocketConfig::wan_fallback()`（开启快照 Latest-Wins 覆盖槽与 `tcp_send_buffer_bytes: Some(16 * 1024)`，减少内核 `SO_SNDBUF` 中的陈旧快照积压）。企业代理拦截 UDP/QUIC 时，浏览器可从 `WebTransportWebDriver` 回退到 `WebSocketWebDriver`（`WebSocketWebConfig::wan_fallback()`）。两种驱动共享内嵌的 Worker 脚本（`WORKER_SCRIPT_SOURCE`），无需 COOP/COEP 响应头。每次拨号都会创建独立的单会话 Dedicated Worker，重连或回退时不能复用上一次的 Worker 实例。
-  - **自动回退与三传输 `AuthRejected` 对称闭环**：使用 `FallbackTransportDriver`（底层为 `#![no_std]` `FallbackConnector`）串联有序候选传输（Native `UDP -> WebTransport -> WebSocket`，浏览器 `WebTransport -> WebSocket`）。`reelback-udp`、`reelback-webtransport-native`、`reelback-ws` 以及浏览器 Worker 均对称保留建连后 `DisconnectReason::AuthRejected(u16)`（如 `0x5343` 模式指纹不匹配、`409` 重复 `PeerId`），确保自动回退遇鉴权拒绝立刻闭环停止而不死循环重连。
+  - **认证拒绝时停止自动回退**：使用 `FallbackTransportDriver`（底层为 `#![no_std]` `FallbackConnector`）串联有序候选传输（Native `UDP -> WebTransport -> WebSocket`，浏览器 `WebTransport -> WebSocket`）。`reelback-udp`、`reelback-webtransport-native`、`reelback-ws` 以及浏览器 Worker 都保留建连后的 `DisconnectReason::AuthRejected(u16)`（如 `0x5343` 模式指纹不匹配、`409` 重复 `PeerId`），收到拒绝后立即停止回退和重连。
 
-## 7. 带宽核算与零堆分配纪律
+### 录制并验证回放
+
+```rust
+use reelback::prelude::*;
+use reelback::core::{ReplayPlayer, ReplayRecorder};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ReplicateEnum)]
+#[reelback(crate_path = "::reelback::wire")]
+enum Stance { Idle, Sprint, Crouch }
+
+#[derive(Debug, PartialEq, Replicate)]
+#[reelback(name = "Loadout", version = 1, crate_path = "::reelback::wire")]
+struct Loadout {
+    #[reelback(enum_u32, view = "public")]
+    stance: Stance,
+    #[reelback(bounded_u32(min = 0, max = 99), view = "owner")]
+    slots: [u32; 3],
+    #[reelback(enum_u32, view = "public")]
+    queued_stance: Option<Stance>,
+}
+
+fn main() {
+    let mut schemas = SchemaTable::new();
+    let _comp = schemas.register_replicated::<Loadout>().unwrap();
+    let sample = Loadout {
+        stance: Stance::Sprint,
+        slots: [10, 20, 30],
+        queued_stance: Some(Stance::Crouch),
+    };
+    let mut words = vec![0u32; Loadout::word_count().unwrap()];
+    sample.encode_shadow(&mut words).unwrap();
+    assert_eq!(Loadout::decode_shadow(&words).unwrap(), sample);
+
+    // Record and validate a portable #![no_std] BLAKE3-authenticated replay (RBRPLY01).
+    let mut rec = ReplayRecorder::new(42, 60, schemas.fingerprint().0, 4096);
+    rec.record_keyframe(0, b"kf0").unwrap();
+    rec.record_input(1, 0, [1, 0, 0, 0]).unwrap();
+    let bytes = rec.finalize().unwrap();
+    let player = ReplayPlayer::from_bytes(&bytes, bytes.len()).unwrap();
+    assert_eq!(player.total_records(), 2);
+    assert_eq!(player.seek_keyframe_at_or_before(1), Some((0, 0, &b"kf0"[..])));
+}
+```
+
+## 7. 带宽核算与零堆分配实践
 
 - **按视野裁剪字段（`ViewMask`）**：把仅本地预测所需的速度/技能冷却字段标为 `ViewMask::PREDICTED` 或 `ViewMask::OWNER`，远端围观客户端只收 `ViewMask::PUBLIC` 位置与公开状态，组件载荷带宽立省 30%–50%。
 - **字段级比特剖析（`FieldBitStats` & `NetDbgBitProfiler`）**：把 `NetDbgBitProfiler` 直接传给 `ServerRoom::broadcast_tick` 即可被动统计每个组件的实际比特开销；调试面板中调用 `encode_component_delta_profiled` 可精确查看每个字段的 bit 占比，对生产快速编码路径零分支开销。

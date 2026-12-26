@@ -1,0 +1,25 @@
+---
+title: Reelback
+description: 面向原生和浏览器 Wasm 的 Rust 多人游戏同步库，支持状态复制、确定性回滚与协作中继。
+template: splash
+---
+import Playground from '../../../components/Playground.astro';
+
+<div class="splash">
+  <div>
+    <p class="kicker">Reelback / Sans-IO Rust 联机库</p>
+    <h1>自选引擎，<br/><em>确定性同步。</em></h1>
+    <p class="intro">在 `#![no_std]` 内核中按位编码快照残差、执行事务式回滚、按优先级分配带宽。原生客户端和浏览器共用三条语义通道。</p>
+    <nav class="actions" aria-label="探索 Reelback">
+      <a href="/reelback/zh-cn/getting-started/installation/">快速上手 →</a>
+      <a href="/reelback/zh-cn/showcase/playground/">Wasm 实验室</a>
+      <a href="/reelback/api/reelback/">API 参考 ↗</a>
+    </nav>
+  </div>
+  <Playground mini />
+</div>
+<div class="features">
+  <a href="/reelback/zh-cn/protocol/wire-and-schemas/"><span class="feature-id">01 / 编码</span><strong>只发送变化的字段</strong>坐标只需量化一次。按视图过滤私有字段，再对照上次确认的状态发送残差。</a>
+  <a href="/reelback/zh-cn/sync/modes-and-presets/"><span class="feature-id">02 / 同步</span><strong>一个内核，三种模式</strong>根据房间玩法选择服务端权威同步、确定性回滚或协作中继。</a>
+  <a href="/reelback/zh-cn/protocol/three-lane-transports/"><span class="feature-id">03 / 跨端联机</span><strong>原生与浏览器同房</strong>通过 WebTransport、WebRTC、WebSocket、UDP 或 Steam SDR 接入远端玩家，与本地房主共享一个房间。</a>
+</div>

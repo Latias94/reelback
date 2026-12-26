@@ -19,7 +19,7 @@ import Playground from '../../components/Playground.astro';
   <Playground mini />
 </div>
 <div class="features">
-  <a href="/reelback/protocol/wire-and-schemas/"><span class="feature-id">01 / Pack</span><strong>5.9-byte residual payload</strong>Flat `[u32]` Iris shadows, `DyadicI64` coordinates, `ViewMask` trimming, and 0-alloc residual bitstreams.</a>
-  <a href="/reelback/sync/modes-and-presets/"><span class="feature-id">02 / Sync</span><strong>Three modes, one core</strong>Mix authoritative Mode B, bit-exact Mode A rollback, and Mode C co-op relay without ECS lock-in.</a>
-  <a href="/reelback/protocol/three-lane-transports/"><span class="feature-id">03 / Cross-Play</span><strong>Native + Browser Wasm</strong>Multiplex Listen-Server memory, QUIC WebTransport, WebRTC, WebSocket, and Steam SDR in one room.</a>
+  <a href="/reelback/protocol/wire-and-schemas/"><span class="feature-id">01 / Pack</span><strong>Pack only what changed</strong>Quantize coordinates once, filter private fields by view, and send residuals against the last acknowledged state.</a>
+  <a href="/reelback/sync/modes-and-presets/"><span class="feature-id">02 / Sync</span><strong>Three modes, one core</strong>Choose authoritative state, deterministic rollback, or co-op relay for each room.</a>
+  <a href="/reelback/protocol/three-lane-transports/"><span class="feature-id">03 / Cross-Play</span><strong>Native + Browser Wasm</strong>Connect local and remote players in one room with WebTransport, WebRTC, WebSocket, UDP, or Steam SDR.</a>
 </div>

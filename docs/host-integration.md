@@ -15,7 +15,7 @@ before wiring custom adapters:
 | --- | --- | --- | --- |
 | **Mode B — Authoritative State** *(default)* | `RoomPreset::authoritative_action` | Action RPG, shooters, physics sandboxes, co-op, 2–128p cross-play | Dedicated or Listen-Server `ServerRoom` + `ShadowTable`; local client predicts & reconciles while remote entities interpolate. |
 | **Mode A — Deterministic Rollback** | `RoomPreset::try_arena_rollback` | 2–8p fighting, sports, RTS, bit-exact `baryx` arenas | Shared deterministic `RollbackSession` + `InputAck` gap repair + BLAKE3 settled-prefix verification. |
-| **Mode C — Shared Relay Authority** | `RelayPreset::cooperative_relay` | Zero-physics cloud relay co-op (e.g. physics party games) | Stateless/lightweight `RoomRelayServer` mediating single-owner leases, collaborator pulls, and atomic `TopologyBarrier` failover. |
+| **Mode C — Shared Relay Authority** | `RelayPreset::cooperative_relay` | Zero-physics cloud relay co-op (e.g. physics party games) | Lightweight `RoomRelayServer` mediating single-owner leases, collaborator pulls, and atomic `TopologyBarrier` failover. |
 
 - **Start with Mode B unless you explicitly require bit-exact full-world lockstep**: Mode B tolerates
   minor cross-ISA floating-point drift outside a short prediction window, scales smoothly with AOI
@@ -57,7 +57,7 @@ Client (Local Host Peer 0 or Remote Native/Wasm Client):
      - Handle AppMessageReceived (reliable RPCs / Lane::ReliableBulk hot-join checkpoints)
      - Handle EntitySpawned / EntityDespawned (guaranteed Spawn before ComponentUpdated)
      - On ComponentUpdated { entity, component, words, view, tick, .. }:
-       - Typed partial-view merge: comp.apply_shadow_for_view(words, view)?
+       - Typed partial-view merge: if let Some(result) = ev.apply_component(actor, &mut comp) { result? }
        - Or raw exact words:       words
        - Owned/predicted entity -> feed 3-zone reconciler / RollbackSession
        - Remote entity          -> push InterpTransformSample into client.interpolation_mut()
@@ -83,16 +83,15 @@ Mount heterogeneous `TransportDriver` implementations inside one `ServerRoom` so
 player (Player 0) runs the exact same `ClientRoom` gameplay code as remote Native QUIC, Browser
 WebTransport, WebRTC, WebSocket, or Steam SDR players. Use `#[derive(Replicate)]` to eliminate
 manual `[u32]` word packing and magic field indices, and use `send_app_message` for game RPCs
-(`Lane::ReliableOrdered`) or hot-join checkpoints (`Lane::ReliableBulk`):
+(`Lane::ReliableOrdered`) or hot-join checkpoints (`Lane::ReliableBulk`).
+
+The closure implements `AuthHook` for a single local peer. In production, validate the session token
+and assign a unique `PeerId` per connection. With several actors, route updates by entity first.
+`ev.apply_component` checks the component type and merges only the fields in the received view.
 
 ```rust
-use reelback::{Replicate, RoomPreset};
-use reelback::core::{
-    ClientRoom, ClientRoomEvent, CompletedTick, EntityKey, InMemoryConfig, InMemoryServerDriver,
-    Lane, NetDbgBitProfiler, NetworkEntityId, PollBudget, PriorityCandidate, SequentialAuthHook,
-    ServerRoom, Timestamp,
-};
-use reelback::wire::{ReplicateShadow, SchemaTable, ViewMask, q_abs_from_f64};
+use reelback::prelude::*;
+use reelback::wire::q_abs_from_f64;
 
 #[derive(Debug, Default, PartialEq, Replicate)]
 #[reelback(name = "ActorState", version = 1, crate_path = "::reelback::wire")]
@@ -123,14 +122,16 @@ fn main() {
     let actor = schemas.register_replicated::<ActorState>().unwrap();
 
     // 1. Mount InMemoryServerDriver for Host Player 0 (add QUIC/WebRTC/WS/Steam drivers alongside).
-    let mem_srv = InMemoryServerDriver::new(InMemoryConfig::default(), SequentialAuthHook::default());
+    let mem_srv = InMemoryServerDriver::new(InMemoryConfig::default(), |token: &[u8]| {
+        if token == b"local" { Ok(PeerId(1)) } else { Err(401) }
+    });
     let connector = mem_srv.connector();
 
     let mut server = ServerRoom::new(schemas.clone(), preset.server_room_config());
-    server.add_driver(Box::new(mem_srv));
+    server.mount_driver(mem_srv);
 
     let mut host_client = ClientRoom::new(
-        connector.connect_local_client(Vec::new()),
+        connector.connect_local_client(b"local".to_vec()),
         schemas,
         preset.client_room_config(),
     );
@@ -144,7 +145,7 @@ fn main() {
     let _ = server.poll(t0, PollBudget::default(), &mut s_evs);
     let _ = host_client.poll(t0, PollBudget::default(), &mut c_evs);
     host_client.signal_in_game().unwrap();
-    assert_eq!(host_client.stage(), reelback::core::PeerStage::Entering);
+    assert_eq!(host_client.stage(), PeerStage::Entering);
     let _ = server.poll(t0, PollBudget::default(), &mut s_evs);
     let _ = host_client.poll(t0, PollBudget::default(), &mut c_evs);
     assert!(c_evs.iter().any(|ev| matches!(ev, ClientRoomEvent::InGameConfirmed)));
@@ -158,9 +159,9 @@ fn main() {
     }
 
     // 4. Upsert typed components via reused scratch and apply partial views cleanly on the client.
-    let hero = EntityKey::new(NetworkEntityId::new(1).unwrap(), 0);
+    let hero = EntityKey::try_from_raw(1, 0).unwrap();
     let mut observed = ActorState {
-        ammo: 99, // Hidden from PUBLIC-only spectators; preserved by `apply_shadow_for_view`!
+        ammo: 99, // A PUBLIC update must preserve this local value.
         ..Default::default()
     };
     let mut saw_rpc = false;
@@ -183,13 +184,7 @@ fn main() {
                 now,
                 |_sid, _peer, vis, cands| {
                     vis.push((hero, ViewMask::PUBLIC));
-                    cands.push(PriorityCandidate {
-                        entity: hero,
-                        component: actor.id(),
-                        view: ViewMask::PUBLIC,
-                        base_relevance: 2000,
-                        spawn_gen: 0,
-                    });
+                    cands.push(PriorityCandidate::typed(hero, actor, ViewMask::PUBLIC, 2000));
                 },
                 &mut profiler,
             )
@@ -197,16 +192,13 @@ fn main() {
         c_evs.clear();
         let _ = host_client.poll(now, PollBudget::default(), &mut c_evs);
         for ev in &c_evs {
-            match ev {
-                ClientRoomEvent::AppMessageReceived { lane: Lane::ReliableOrdered, payload }
-                    if payload == b"match_start" =>
-                {
-                    saw_rpc = true;
-                }
-                ClientRoomEvent::ComponentUpdated { component, words, view, .. } if *component == actor.id() => {
-                    observed.apply_shadow_for_view(words, *view).unwrap();
-                }
-                _ => {}
+            if matches!(ev, ClientRoomEvent::AppMessageReceived {
+                lane: Lane::ReliableOrdered, payload
+            } if payload == b"match_start") {
+                saw_rpc = true;
+            }
+            if let Some(result) = ev.apply_component(actor, &mut observed) {
+                result.unwrap();
             }
         }
     }
@@ -260,8 +252,9 @@ host engine supports:
   smearing across walls.
 
 ```rust
+use reelback::prelude::*;
 use reelback::core::{
-    CompletedTick, EntityKey, InterpConfig, InterpTransformSample, NetworkEntityId,
+    InterpConfig, InterpTransformSample,
     SmoothingAction, SnapshotInterpolationBuffer,
 };
 
@@ -274,7 +267,7 @@ fn main() {
         max_smoothing_distance_m: 6.0,
         ring_capacity: 16,
     });
-    let entity = EntityKey::new(NetworkEntityId::new(7).unwrap(), 0);
+    let entity = EntityKey::try_from_raw(7, 0).unwrap();
 
     // 100 km open-world coordinates stay jitter-free in f64.
     interp.push_sample(entity, InterpTransformSample {
@@ -308,7 +301,7 @@ fn main() {
 }
 ```
 
-## M5–M6 Host Ergonomics: Typed Rooms, Rollback Patches, Turnkey Sync, Replay & Hardened UDP
+## Typed rooms, rollback patches and replay
 
 Beyond the core `ServerRoom` / `ClientRoom` loop, Reelback provides first-class host primitives
 and idiomatic Rust abstractions across Mode A, Mode B, and Mode C:
@@ -355,8 +348,10 @@ and idiomatic Rust abstractions across Mode A, Mode B, and Mode C:
     `queue_delay_us` telemetry, and RFC 8899 silent path-MTU blackhole step-down (`1200 -> 1024 ->
     576`) with live `ReliableSkip` in-flight re-fragmentation (`PayloadLimitsChanged`);
     `reelback-steam` provides `SteamworksGnsBackend<S>`; `reelback-webtransport-native` provides
-    `CertBootstrapServer` for 14-day self-signed WebTransport dev certs.
-- **M7 Scale & Diagnostics (`SpatialGridInterest`, DOTS Send Rates, Parallel Packing & `NetDbg`)**:
+    `CertBootstrapServer` for self-signed WebTransport dev certificates (10–13 days under the 14-day limit).
+
+### Scaling and diagnostics
+
   - **Spatial AOI & Distance Send Rates (`reelback-core`)**: Use `#![no_std]` zero-allocation
     `SpatialGridInterest` (`SpatialGridConfig`, `SpatialPos`) for dyadic-cell radius + hysteresis
     queries, pair with `ServerRoom::broadcast_tick_with_interest` + `DistanceSendRatePolicy` (or
@@ -369,7 +364,9 @@ and idiomatic Rust abstractions across Mode A, Mode B, and Mode C:
     export, multi-source timeline merge), stream live ticks over `TraceSseServer` (`/stream`,
     `/trace.json`, `/trace.rbtrace`, `/health`), and inspect 6 time-aligned tracks in the
     interactive browser NetDbg viewer (`/reelback/showcase/netdbg/`).
-- **M8–M9 Public-WAN Hardening (`EgressBudgetConfig`, `InputAck` Piggybacking, `FallbackTransportDriver` & Browser WS Fallback)**:
+
+### WAN budgets and fallback
+
   - **Wire-accurate egress budgeting & `InputAck` piggybacking (`reelback-core`)**: Configure
     `ServerRoomConfig::wan_tuned(EgressBudgetConfig::cloud_wan(max_bps).with_packet_overhead(64))`
     to enable `InputAckPolicy::PiggybackOnState` (`WIRE_TAG_STATE_BATCH_WITH_INPUT_ACK = 0x55`),
@@ -393,10 +390,11 @@ and idiomatic Rust abstractions across Mode A, Mode B, and Mode C:
     post-connect `DisconnectReason::AuthRejected(u16)` (`0x5343` schema mismatch, `409` duplicate
     `PeerId`) unambiguously so `FallbackTransportDriver` stops fail-closed without retry loops.
 
+### Record and verify a replay
+
 ```rust
-use reelback::{Replicate, ReplicateEnum};
+use reelback::prelude::*;
 use reelback::core::{ReplayPlayer, ReplayRecorder};
-use reelback::wire::{ReplicateShadow, SchemaTable};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ReplicateEnum)]
 #[reelback(crate_path = "::reelback::wire")]

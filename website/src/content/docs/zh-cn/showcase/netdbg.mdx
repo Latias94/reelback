@@ -1,0 +1,24 @@
+---
+title: NetDbg 时间线
+description: 在同一条 tick 轴上对照组件位数、传输采样和回滚事件。
+tableOfContents: false
+---
+import NetDbgViewer from '../../../../components/NetDbgViewer.astro';
+
+<NetDbgViewer />
+
+## 读懂一次采集
+
+拖动时间窗口，点击柱形或按左右方向键，在六条轨道上对照同一个 tick。各曲线按可见区间独立缩放，两条带宽曲线共用刻度。空白表示传输层没有提供该次采样。
+
+预设使用模拟数据。在模式 B 的第 1248 个 tick，256 KiB 数据进入大块发送队列。观察队列排空时快速状态更新能否继续。切换到模式 A，可以看到连续预测失误后的回放步数。
+
+## 录制与实时查看
+
+用 `TraceRecorder::begin_tick` 开始记录，把记录器作为遥测接收器传给房间或回滚会话。需要字段位数时先调用 `record_field_bits`，最后调用 `finish_tick`。将 `encode_rbtrace()` 或 `to_json()` 的结果保存到本地并拖入查看器。当前标签页可解码不超过 32 MiB 的文件，二进制读取器会验证末尾的 BLAKE3 摘要。
+
+启用 `std` 后，把 `TraceSseServer` 绑定到可信的本机回环接口。先通过 `publish_document_header` 发布一次 `header_to_json()`，再通过 `publish_frame_json` 逐帧发送已提交的 `frame_to_json` 结果。展开 **实时流**，粘贴以 `/stream` 结尾的 HTTP 地址。服务允许跨域读取且没有身份验证，请避免在共享网络上暴露私有会话数据。
+
+## 生成测试文件
+
+在仓库根目录运行 `cargo run -p reelback-trace --example capture -- OUTPUT_DIR`，将 `OUTPUT_DIR` 替换为仓库外已有的空目录。将生成的 `capture.rbtrace` 和 `capture.json` 分别拖入查看器，两者应显示同样的 240 个 tick。

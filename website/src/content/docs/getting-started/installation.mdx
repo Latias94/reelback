@@ -27,6 +27,7 @@ reelback = { version = "0.1", features = ["std", "simnet", "derive"] }
 Transports live in separate crates so async runtimes (`tokio`), `wtransport`, `str0m`, or `web-sys`
 never pollute your simulation or Wasm build graph:
 
+- `reelback-udp` — Authenticated three-lane UDP with a Sans-IO protocol core.
 - `reelback-webtransport-native` — Native QUIC / WebTransport (`wtransport` + `rustls`, fixed bulk stream pool, 10–13 day self-signed certs).
 - `reelback-webtransport-web` — Browser Wasm32 WebTransport + zero-COOP/COEP Dedicated Worker.
 - `reelback-ws` — `ws://`/`wss://` `ReliableFallback` with automatic `input_redundancy = 1` clamping.
@@ -34,12 +35,14 @@ never pollute your simulation or Wasm build graph:
 - `reelback-steam` — `#![no_std]` Valve GameNetworkingSockets / Steam SDR 3-lane driver.
 - `reelback-relay` — `#![no_std]` Mode C zero-physics co-op `RoomRelayServer`.
 
+The relay example in [Sync modes](/reelback/sync/modes-and-presets/) also needs `reelback-relay = "0.1"` under `[dependencies]`.
+
 ## Validating a Preset
 
 Every opinionated preset validates cross-field invariants up front:
 
 ```rust
-use reelback::{RelayPreset, RoomPreset};
+use reelback::prelude::*;
 
 fn main() {
     let action = RoomPreset::authoritative_action(0xBEEF);

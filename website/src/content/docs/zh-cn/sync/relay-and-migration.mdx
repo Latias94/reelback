@@ -1,0 +1,61 @@
+---
+title: 协作中继与房主迁移
+description: 在模式 C 中交接实体写权限、拒绝过期命令，并为中途加入的玩家恢复状态。
+---
+
+两名玩家一起搬箱子时，由一端模拟箱子的运动并提交位姿，另一端提供拉力。模式 C 的 `RoomRelayServer` 负责仲裁写入并缓存通过校验的样本，物理模拟留在客户端。每个客户端接入 `RelayClient`。两者都由 [`reelback-relay`](/reelback/api/reelback_relay/) 提供。
+
+## 交接单个实体的写权限
+
+只有房主能注册实体。客端可以为接触岛中的实体申请临时租约。`RelayPreset::cooperative_relay` 默认限制每个客端最多持有 **12 个实体**，沿接触关系最多扩展**两跳**，租期为 **4 秒**。同一时刻只有一端能写入，其他客端需要等租约释放或过期。每次所有权变更都会推进 `authority_epoch`。
+
+`ReleaseAuthority` 和 `EntityDespawn` 共用 **64 位比较并交换（CAS）校验**。释放请求携带 `u64` 预期代次，授权记录与销毁请求则携带 `u32`，比较前统一扩展到 `u64`。如果截断释放请求的高位，就可能把不同代次误判为相同。下面直接用权限表验证两条拒绝路径。
+
+```rust
+use reelback::prelude::*;
+use reelback::core::RelayError;
+
+fn main() {
+    let (host, guest) = (PeerId(1), PeerId(2));
+    let mut table = RelayPreset::cooperative_relay().build_authority_table(host).unwrap();
+    let _ = table.join_peer(guest);
+    let key = EntityKey::try_from_raw(1, 0).unwrap();
+    let now = Timestamp::ZERO;
+    let first = table.register_entity(key, host, BeforeFrame(1), Some([0.0; 3]), now).unwrap();
+    let grant = table.request_guest_island_lease(key, guest, 1, BeforeFrame(2), now).unwrap();
+    assert_eq!(grant.owner, guest);
+    assert!(grant.authority_epoch > first.authority_epoch);
+
+    let epoch = u64::from(grant.authority_epoch);
+    assert!(matches!(
+        table.release_to_session_owner(key, guest, epoch + (1 << 32), BeforeFrame(3)),
+        Err(RelayError::StaleAuthorityEpoch { .. })
+    ));
+    let returned = table.release_to_session_owner(key, guest, epoch, BeforeFrame(3)).unwrap();
+    assert_eq!(returned.owner, host);
+    assert!(matches!(
+        table.unregister_entity(key, host, grant.authority_epoch),
+        Err(RelayError::StaleAuthorityEpoch { .. })
+    ));
+
+    let report = table.on_peer_disconnected_at(host, BeforeFrame(4), now);
+    let (new_host, topology) = report.owner_migration.unwrap();
+    assert_eq!(new_host, guest);
+    assert!(table.barrier().is_active());
+    table.ack_topology_epoch(guest, topology).unwrap();
+    assert!(!table.barrier().is_active());
+    assert_eq!(table.lease(key).unwrap().binding.owner, guest);
+}
+```
+
+使用 `RelayClient` 时，调用 `release_authority` 或 `despawn_entity` 即可带上已知代次。收到 `EntityDespawned` 确认后再删除本地副本。重新生成实体时应使用新的实例代次。
+
+## 限制协作拉力与移动距离
+
+中继把协作拉力的模长限制在 40 以内，最长保留 12 个 tick。每个实体最多保留 8 份拉力，衰减后转交当前持有者处理。运动学检查按 35 m/s 计算可移动距离，最多额外积攒 0.5 米余量。同一时间戳内的多次移动会消耗这份余量。角色通过传送门时，应先由房主授权新的 `teleport_epoch`，再提交跳变后的位置。
+
+## 房主迁移与中途加入
+
+1. 房主离线后，剩余玩家中 `PeerId` 最小者接任。`TopologyBarrier` 暂停状态变更，等待玩家确认新的 `topology_epoch`。预设会在 5 秒后移除仍未确认的玩家。
+2. 继续轮询。中继通过 `ReliableOrdered` 分批下发租约和已有的状态快照。各客户端轮流获得发送机会，快照与控制消息重试每次轮询合计最多 64 条、16 KiB。单实体状态载荷最多 1,024 字节。
+3. 收到 `InitialStateReady` 后，用 `latest_state(entity)` 读取样本。有租约的实体可能还没有样本。迁移也可能尚未结束，写入前应先检查 `has_state_authority(entity)`。若还需恢复宿主物理世界的检查点，应单独传输。

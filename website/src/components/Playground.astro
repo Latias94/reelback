@@ -1,47 +1,49 @@
 ---
+import { demoText } from './demo-text';
+const t = demoText(Astro.locals.starlightRoute.lang);
 const { mini = false } = Astro.props;
 ---
 <netcode-lab class:list={['lab', { mini }]}>
   <div class="lab-head">
     <span class="signal">WASM</span>
-    <select data-scene aria-label="Netcode scenario">
-      <option value="0">Mode B: Weak-WiFi Interpolation &amp; Heal</option>
-      <option value="1">Mode A: Bit-Exact Rollback Arena</option>
-      <option value="2">Tight-MTU Priority Anti-Starvation</option>
+    <select data-scene aria-label={t('Netcode scenario', '联机场景')}>
+      <option value="0">{t('Mode B: Weak-WiFi Interpolation & Heal', '模式 B · 弱网插值与基线恢复')}</option>
+      <option value="1">{t('Mode A: Bit-Exact Rollback Arena', '模式 A · 确定性回滚')}</option>
+      <option value="2">{t('Tight-MTU Priority Anti-Starvation', '小 MTU 下的优先级调度')}</option>
     </select>
     <span class="rate">60 Hz Sans-IO</span>
   </div>
   <div class="viewport">
-    <canvas aria-label="Live Reelback WASM multiplayer synchronization lab"></canvas>
-    <span class="hint">Drag inside arena to steer hero · Dashed = Authoritative Server · Solid = Client View</span>
-    <span class="loading" role="status">Loading reelback_demo.wasm…</span>
+    <canvas aria-label={t('Live Reelback WASM multiplayer synchronization lab', 'Reelback Wasm 多人同步实时演示')}></canvas>
+    <span class="hint">{t('Drag inside arena to steer hero · Dashed = Authoritative Server · Solid = Client View', '拖动控制角色 · 虚线代表服务端，实线代表客户端')}</span>
+    <span class="loading" role="status">{t('Loading reelback_demo.wasm…', '正在加载 reelback_demo.wasm…')}</span>
   </div>
   <div class="telemetry">
     <span>Tick <b data-tick>0</b></span>
     <span>RTT <b data-rtt>—</b></span>
-    <span>Wire <b data-bits>—</b></span>
-    <span><span data-metric-label>Heals</span> <b data-metric>0</b></span>
+    <span>{t('Wire', '载荷')} <b data-bits>—</b></span>
+    <span><span data-metric-label>{t('Heals', '恢复次数')}</span> <b data-metric>0</b></span>
     <span>BLAKE3 <b data-digest>—</b></span>
   </div>
   <div class="controls">
-    <button data-play>Pause</button>
-    <button data-step>Step</button>
-    <button data-reset>Reset</button>
-    <button data-action>Teleport Cut</button>
-    <button data-evict>Evict Baseline</button>
+    <button data-play>{t('Pause', '暂停')}</button>
+    <button data-step>{t('Step', '单步')}</button>
+    <button data-reset>{t('Reset', '重置')}</button>
+    <button data-action>{t('Teleport Cut', '瞬移')}</button>
+    <button data-evict>{t('Evict Baseline', '淘汰基线')}</button>
   </div>
   <div class="controls net">
     <label>
-      Profile
-      <select data-preset aria-label="Network impairment profile">
-        <option value="lan">Clean LAN (10 ms, 0%)</option>
-        <option value="wifi">Home Wi-Fi (60 ms, 1%)</option>
-        <option value="chaos" selected>Bad Wi-Fi (120 ms, 5% burst)</option>
-        <option value="cell">Extreme Cell (240 ms, 12% burst)</option>
+      {t('Profile', '网络环境')}
+      <select data-preset aria-label={t('Network impairment profile', '模拟网络环境')}>
+        <option value="lan">{t('Clean LAN (10 ms, 0%)', '局域网（10 ms，0%）')}</option>
+        <option value="wifi">{t('Home Wi-Fi (60 ms, 1%)', '家庭 Wi-Fi（60 ms，1%）')}</option>
+        <option value="chaos" selected>{t('Bad Wi-Fi (120 ms, 5% burst)', '弱 Wi-Fi（120 ms，5% 突发丢包）')}</option>
+        <option value="cell">{t('Extreme Cell (240 ms, 12% burst)', '弱蜂窝网络（240 ms，12% 突发丢包）')}</option>
       </select>
     </label>
     <label>RTT <input data-rtt-slider type="range" min="10" max="300" step="10" value="120" /><b data-rtt-val>120 ms</b></label>
-    <label>Loss <input data-loss-slider type="range" min="0" max="25" step="1" value="5" /><b data-loss-val>5%</b></label>
+    <label>{t('Loss', '丢包率')} <input data-loss-slider type="range" min="0" max="25" step="1" value="5" /><b data-loss-val>5%</b></label>
     <label>MTU <input data-mtu-slider type="range" min="180" max="1200" step="10" value="340" /><b data-mtu-val>340 B</b></label>
   </div>
 </netcode-lab>

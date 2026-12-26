@@ -31,7 +31,9 @@
 .sl-markdown-content :is(h1,h2,h3), h1 { letter-spacing: -.036em; }
 .sl-markdown-content :where(table) { display: block; overflow-x: auto; max-width: 100%; }
 .sl-markdown-content td code { word-break: normal; overflow-wrap: normal; white-space: nowrap; }
-.included-markdown > h1:first-child { display: none; }
+/* The imported Markdown also has a title and language switcher for GitHub. */
+.included-markdown > h1:first-child,
+.included-markdown > h1:first-child + blockquote { display: none; }
 html:has(.splash) .content-panel:has(#_top):not(:has(.splash)) { display: none; }
 html:has(.splash) .sl-container { max-width: 76rem; }
 html:has(.splash) .content-panel { border: 0; }
@@ -86,4 +88,16 @@ html:has(.splash) .content-panel { border: 0; }
 @media(max-width: 32rem) {
   .lab-head, .controls, .telemetry { gap: .5rem; padding: .6rem; }
   .lab .rate { display: none; }
+}
+
+/* Allow room for Chinese glyphs and long crate names in the navigation. */
+:lang(zh-CN) :is(h1, h2, h3, .features strong) { letter-spacing: normal; }
+:lang(zh-CN) .splash h1 { line-height: 1.18; }
+.sidebar-content a[href*="/reelback/api/"] { text-wrap: balance; overflow-wrap: anywhere; }
+
+/* Splash pages have no mobile sidebar to host Starlight's language selector. */
+@media (max-width: 49.99rem) {
+  html:has(.splash) .right-group { display: flex; }
+  html:has(.splash) .right-group > :not(starlight-lang-select) { display: none; }
+  html:has(.splash) .title-wrapper { margin-inline-end: auto; }
 }

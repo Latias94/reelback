@@ -1,0 +1,44 @@
+---
+title: 常见问题排查
+description: 排查模式不兼容、远端缺少状态、基线反复丢失及跨架构回滚分歧。
+---
+
+## 为什么连接后被拒绝？
+
+在服务端查找 `ServerRoomEvent::SchemaMismatchRejected`。UDP、原生 WebTransport、WebSocket 和浏览器 Worker 在连接建立后仍会传递 `AuthRejected(0x5343)`，此时自动回退停止。握手拒绝可能携带其他错误码。对于 Steam 和 WebRTC，还要按会话核对平台回调与服务端日志。
+
+检查两端的字段名、`FieldKind` 取值范围、`ViewMask`、`residual_bits` 和版本。`SchemaTable::fingerprint()` 与注册顺序无关。资源加载完毕后调用一次 `signal_in_game()`，从 `Loading` 进入 `Entering`，等到 `InGameConfirmed` 再发送输入和应用消息。
+
+## 为什么远端收不到状态？
+
+1. 检查 `ClientRoomEvent::Connected` 后是否调用了 `client.signal_in_game()`。加载阶段不会收到实体生成消息或快照。
+2. 检查 `ServerRoom::broadcast_tick` 是否同时填充了 `visible` 和 `candidates`，并确保候选视图与该玩家获准的 `ViewMask` 有交集。
+3. 查看 `NetDbgBitProfiler::budget_drops()` 和 `PackedBatchSummary::oversized_count`。按实际格式扣除批次头和记录前缀，单个组件仍超过路径 MTU 时用 `ViewMask` 裁剪字段。
+
+## 为什么频繁出现 `BaselineMissingSent`？
+
+突发丢包可能导致超过 32 个连续修订未获确认，客户端的 32 槽 `ClientBaselineRing` 会淘汰旧的 `base_rev`。`ClientRoom` 优先发送 `BaselineMissing`，收到服务端下一次 `Full` 记录后自动恢复。
+
+确认 `WIRE_TAG_FAST_ACK` 只走 `Lane::UnreliableFast`。服务端会拒绝发往 `Lane::ReliableOrdered` 的确认。
+
+## 如何定位模式 A 的跨架构分歧？
+
+1. 设置 `RollbackConfig::digest_interval = 1` 逐帧检查，或设为 8 每八帧采样。把 `RemoteDigestSample` 传入 `RollbackSession::verify_remote_digest`。
+2. 二分查找前，`DesyncReport::first_divergent_tick` 为 `None`。交换双方已结算的 `(tick, cumulative_prefix)`，按相同的基准调用 `locate_first_divergence` 找到最早分歧的采样帧。若间隔大于 1，再逐帧重放这段区间。
+3. 若使用 `reelback-baryx` 等三级适配器，提供 `DeterminismDiagnostics` 的 `sample.stage_digests`，通过 `DesyncReport::first_divergent_stage` 找到第一个出现差异的物理阶段。
+
+```rust
+use reelback::core::{CompletedTick, SettledPrefixLog};
+
+fn main() {
+    let mut log = SettledPrefixLog::new(16);
+    let expected_basis = 7;
+    let tick = CompletedTick(8);
+    let local = log.record_settled(tick, [1; 32], expected_basis).unwrap();
+    let mut other = local.cumulative_prefix;
+    other[0] ^= 1;
+    let remote_prefixes = [(tick, other)];
+    assert_eq!(log.locate_first_divergence(expected_basis, &remote_prefixes), Some(tick));
+    assert_eq!(log.locate_first_divergence(expected_basis + 1, &remote_prefixes), None);
+}
+```

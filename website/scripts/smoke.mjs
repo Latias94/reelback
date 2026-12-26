@@ -1,7 +1,30 @@
 import assert from 'node:assert/strict';
-import { readFile } from 'node:fs/promises';
+import { readFile, readdir } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import { homedir } from 'node:os';
+
+// Require source translations even when Starlight could generate fallback pages.
+const docs = new URL('../src/content/docs/', import.meta.url);
+const pages = (await readdir(docs, { recursive: true }))
+  .filter((name) => name.endsWith('.mdx'))
+  .map((name) => name.replaceAll('\\', '/'));
+const english = pages.filter((name) => !name.startsWith('zh-cn/'));
+const chinese = pages.filter((name) => name.startsWith('zh-cn/'));
+assert.deepEqual(chinese.sort(), english.map((name) => `zh-cn/${name}`).sort());
+assert(english.includes('index.mdx'));
+for (const name of pages) {
+  const route = name.replace(/(^|\/)index\.mdx$/, '$1').replace(/\.mdx$/, '/');
+  const path = `../dist/${route}index.html`;
+  const html = await readFile(new URL(path, import.meta.url), 'utf8');
+  const lang = name.startsWith('zh-cn/') ? 'zh-CN' : 'en';
+  assert.equal(html.match(/<html\b[^>]*\blang="([^"]+)"/)?.[1], lang, path);
+  const slug = route.replace(/^zh-cn\//, '');
+  for (const prefix of ['', 'zh-cn/']) {
+    const href = `/reelback/${prefix}${slug}`;
+    assert(html.includes(`<option value="${href}"`), `${path} missing language option ${href}`);
+  }
+}
+console.log(`Verified ${english.length} English and ${chinese.length} Simplified Chinese pages.`);
 
 const bytes = await readFile(new URL('../public/wasm/reelback_demo.wasm', import.meta.url));
 for (const path of [homedir(), fileURLToPath(new URL('../../', import.meta.url))]) {

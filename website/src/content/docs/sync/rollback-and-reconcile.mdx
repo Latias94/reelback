@@ -14,6 +14,8 @@ snapshot. If a host step fails mid-replay, Reelback restores the rescue snapshot
 typed `RollbackAbort` — or fails closed into `SessionStatus::Poisoned` if rescue itself fails,
 guaranteeing you never silently simulate from corrupted half-replayed state.
 
+For a runnable example of replay recording and keyframe lookup, see [Host integration](/reelback/recipes/host-best-practices/#record-and-verify-a-replay).
+
 ## Configurable `digest_interval`
 
 Hashing every single frame with BLAKE3 is optional:

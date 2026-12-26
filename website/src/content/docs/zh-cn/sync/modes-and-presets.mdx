@@ -1,0 +1,44 @@
+---
+title: 同步模式与预设
+description: 在确定性回滚、服务端权威状态同步和共享权限中继之间选择合适的房间预设。
+---
+
+三种模式共用 `#![no_std]` 内核、编解码器和传输层。先决定谁负责模拟、谁有权提交状态，再选择房间预设。
+
+| 对比项 | 模式 A · 确定性回滚 | 模式 B · 权威状态 | 模式 C · 协作中继 |
+| --- | --- | --- | --- |
+| 典型人数 | 2–8 人 | 2–128 人 | 2–16 人合作 |
+| 服务端物理 | 可选，支持点对点 | 由服务端权威模拟 | 中继不运行物理 |
+| 兴趣域与战争迷雾 | 全局可见 | `DualRadiusInterest` 与 `ViewMask` | 宿主按需过滤 |
+| 中途加入 | `PortableCheckpoint`，如 `BARYXWLD v1` | 生成实体并发送完整状态 | 租约与缓存样本，按需补充宿主检查点 |
+| 浮点误差 | 要求位级一致，可用 `verim` 与 `baryx` | 短期预测，服务端纠偏 | 检查运动是否越界 |
+
+## 模式 C 的无物理中继
+
+`RoomRelayServer` 同步拓扑、实体授权和瞬移代次，处理租约到期和房主迁移。默认向全房间转发。宿主可以在路由层组合 `DualRadiusInterest`，并负责捕获、传输和恢复中继快照未覆盖的物理或玩法状态。租约交接示例见[协作中继与房主迁移](/reelback/zh-cn/sync/relay-and-migration/)。
+
+```rust
+use reelback::prelude::*;
+use reelback_relay::RoomRelayServer;
+
+fn main() {
+    let preset = RelayPreset::cooperative_relay();
+    preset.validate().unwrap();
+
+    let relay = RoomRelayServer::new(preset.relay, PeerId(1)).unwrap();
+    assert_eq!(relay.stats().forwarded_states, 0);
+
+    let mut table = preset.build_authority_table(PeerId(1)).unwrap();
+    let crate_ent = EntityKey::try_from_raw(10, 0).unwrap();
+    let binding = table
+        .register_entity(
+            crate_ent,
+            PeerId(1),
+            BeforeFrame(1),
+            Some([0.0, 1.0, 0.0]),
+            Timestamp::from_millis(16),
+        )
+        .unwrap();
+    assert_eq!(binding.owner, PeerId(1));
+}
+```

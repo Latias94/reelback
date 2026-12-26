@@ -1,0 +1,94 @@
+---
+title: 创建第一个房间
+description: 在同一间 ServerRoom 中向本地房主和模拟局域网客户端同步角色生命值。
+---
+
+启用 [`derive` 和 `simnet`](/reelback/zh-cn/getting-started/installation/)，将示例粘贴到 `src/main.rs` 并运行 `cargo run`。在 25 个 tick 内，两名玩家都应进入房间，看到角色的**生命值为 95**。
+
+## 接入两个客户端
+
+本地驱动用闭包实现 `AuthHook`，只接受示例令牌。远端客户端通过模拟局域网连接。两个驱动由同一个 `ServerRoom` 内的 `TransportMux` 管理。
+
+示例假定资源已加载完毕。每个客户端连上后，在 `Loading` 阶段调用一次 `signal_in_game()`。随后客户端进入 `Entering`，等待服务端核对模式指纹。收到 `InGameConfirmed` 后再发送输入。
+
+```rust
+use reelback::prelude::*;
+use reelback::simnet::{LinkProfile, SimNetwork};
+
+#[derive(Default, Replicate)]
+#[reelback(name = "Player", version = 1, crate_path = "::reelback::wire")]
+struct Player {
+    #[reelback(bounded_u32(min = 0, max = 100), view = "public")]
+    hp: u32,
+}
+
+fn main() {
+    let mut schemas = SchemaTable::new();
+    let player = schemas.register_replicated::<Player>().unwrap();
+    let hero = EntityKey::try_from_raw(1, 0).unwrap();
+
+    let mem = InMemoryServerDriver::new(InMemoryConfig::default(), |token: &[u8]| {
+        if token == b"local" { Ok(PeerId(100)) } else { Err(401) }
+    });
+    let connector = mem.connector();
+    let sim = SimNetwork::new(42);
+    let (srv, cli) = (sim.create_endpoint(), sim.create_endpoint());
+    sim.try_connect_pair(&srv, &cli, LinkProfile::lan(), LinkProfile::lan()).unwrap();
+
+    let mut server = ServerRoom::new(schemas.clone(), ServerRoomConfig::default());
+    server.mount_driver(mem);
+    server.mount_driver(srv);
+    let mut host = ClientRoom::new(
+        connector.connect_local_client(b"local".to_vec()),
+        schemas.clone(), ClientRoomConfig::default(),
+    );
+    let mut remote = ClientRoom::new(cli, schemas, ClientRoomConfig::default());
+    let (mut local_view, mut remote_view) = (Player::default(), Player::default());
+    let (mut se, mut he, mut re) = (Vec::new(), Vec::new(), Vec::new());
+    let mut profiler = NetDbgBitProfiler::new();
+
+    for tick in 1..=25 {
+        let now = Timestamp::from_millis(tick * 16);
+        se.clear();
+        he.clear();
+        re.clear();
+        let _ = server.poll(now, PollBudget::default(), &mut se);
+        let _ = host.poll(now, PollBudget::default(), &mut he);
+        let _ = remote.poll(now, PollBudget::default(), &mut re);
+        if host.session_id().is_some() && host.stage() == PeerStage::Loading {
+            host.signal_in_game().unwrap();
+        }
+        if remote.session_id().is_some() && remote.stage() == PeerStage::Loading {
+            remote.signal_in_game().unwrap();
+        }
+        for (events, view) in [(&he, &mut local_view), (&re, &mut remote_view)] {
+            for ev in events {
+                if let Some(result) = ev.apply_component(player, view) {
+                    result.unwrap();
+                }
+            }
+        }
+
+        server.upsert_replicated(hero, player, CompletedTick(tick), &Player { hp: 95 }, false)
+            .unwrap();
+        server.broadcast_tick(
+            CompletedTick(tick), now,
+            |_, _, visible, candidates| {
+                visible.push((hero, ViewMask::PUBLIC));
+                candidates.push(PriorityCandidate::typed(hero, player, ViewMask::PUBLIC, 1500));
+            },
+            &mut profiler,
+        ).unwrap();
+    }
+    assert_eq!(host.stage(), PeerStage::InGame);
+    assert_eq!(remote.stage(), PeerStage::InGame);
+    assert_eq!(server.in_game_peer_count(), 2);
+    assert_eq!((local_view.hp, remote_view.hp), (95, 95));
+}
+```
+
+## 读取组件更新
+
+`visible` 决定要生成哪些实体。客户端确认生成后，服务端按 `candidates` 中的优先级发送组件。`ev.apply_component` 会跳过无关组件，合并成功后返回这次更新的 tick。场景中有多个角色时，先按实体选出要更新的对象。
+
+要添加私有字段和 RPC，继续阅读[宿主引擎接入最佳实践](/reelback/zh-cn/recipes/host-best-practices/)。

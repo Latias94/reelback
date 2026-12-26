@@ -1,0 +1,54 @@
+---
+title: 事务式回滚与三区纠偏
+description: 明确回滚历史的归属，配置摘要采样间隔，避免微小误差唤醒休眠刚体。
+---
+
+## 谁管理回滚历史
+
+`RollbackSession` 管理快照环、帧号、代次标签和四阶段确认进度 `received → materialized → reconciled → committed`。宿主引擎持有实时世界并实现 `RollbackBackend`。
+
+回放前，`execute_reconcile` 会在环形缓冲区外保存 `pre_plan_rescue` 救援快照。若宿主在回放中途执行失败，Reelback 会恢复快照并返回 `RollbackAbort`。若恢复也失败，会话进入 `SessionStatus::Poisoned`，防止从只回放了一半的世界继续模拟。
+
+录制回放与查找关键帧的可运行示例见[宿主引擎接入指南](/reelback/zh-cn/recipes/host-best-practices/#录制并验证回放)。
+
+## 配置摘要采样间隔
+
+- `digest_interval = 1` 时，每个已结算帧都计算 BLAKE3 摘要，便于模式 A 逐帧定位分歧。
+- `digest_interval = 8` 时，每八帧采样一次。找到首个发生分歧的区间后，将间隔改为 1 并重放该区间。
+- `digest_interval = 0` 时关闭周期性摘要。
+
+## 模式 B 的三区纠偏
+
+先判断误差落在哪个区间，再决定是否写入物理世界。处于死区内的量化噪声无需唤醒休眠刚体。自有实体出现中等偏差时可做非破坏性纠偏，偏差严重时执行回滚。远端活动实体则走表现层插值。
+
+```rust
+use reelback::core::{ReconcileThresholds, ReconcileZone, classify_reconcile_zone};
+
+fn main() {
+    let t = ReconcileThresholds::default();
+
+    // 1. Inside deadband -> zero physics writes, zero island wakes!
+    assert_eq!(
+        classify_reconcile_zone(true, true, 0.002, 0.004, 0.01, &t),
+        ReconcileZone::SkipNoOp
+    );
+
+    // 2. Medium error on owned entity with Tier-3 backend -> soft non-destructive reconcile.
+    assert_eq!(
+        classify_reconcile_zone(true, false, 0.08, 0.05, 0.2, &t),
+        ReconcileZone::SoftReconcile
+    );
+
+    // 3. Severe collision divergence -> full transactional rollback.
+    assert_eq!(
+        classify_reconcile_zone(true, false, 0.80, 0.1, 1.0, &t),
+        ReconcileZone::HardRollback
+    );
+
+    // 4. Remote awake entity -> interpolate smoothly in presentation space.
+    assert_eq!(
+        classify_reconcile_zone(false, false, 0.12, 0.05, 0.5, &t),
+        ReconcileZone::PredictiveInterpolate
+    );
+}
+```

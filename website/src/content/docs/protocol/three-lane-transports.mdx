@@ -43,10 +43,12 @@ exactly **three semantic lanes** (ADR-0003):
   stateless BLAKE3 anti-amplification cookies (`< 0.58x`), RFC 8439 ChaCha20-Poly1305 AEAD, a
   64-bit replay window, raw datagrams on `Lane::UnreliableFast`, and KCP-style selective ARQ
   (`1.5x` RTO backoff, fast retransmit after 2 skips) + `LazyFragmentPool` on Lanes 1/2.
-- **14-day self-signed dev cert bootstrap (`CertBootstrapServer`)**: Native WebTransport servers
+- **Self-signed development certificates (`CertBootstrapServer`)**: Native WebTransport servers
   can expose a lightweight CORS-enabled HTTP `/cert-hash` endpoint (`reelback-webtransport-native`)
   so local/LAN browser clients fetch the SHA-256 fingerprint for W3C `serverCertificateHashes`
-  without manual certificate wiring.
+  under the 14-day validity ceiling. Use a trusted network for HTTP discovery.
+
+See [Transport fallback & WAN tuning](/reelback/protocol/fallback-and-wan-tuning/) for retry rules and room budgets.
 
 ## Listen-Server Zero-Network Transport
 

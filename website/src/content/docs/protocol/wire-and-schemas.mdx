@@ -3,14 +3,12 @@ title: Wire Codec & Runtime Schemas
 description: Allocation-free bit-packing, flat [u32] Iris shadow tables, ViewMask trimming, and FieldBitStats profiling.
 ---
 
-[简体中文](/reelback/zh-cn/protocol/wire-and-schemas/)
-
 `reelback-wire` replaces per-connection `serde` serialization with a closed-algebra runtime
 `SchemaTable` over flat `[u32]` pre-quantized words:
 
 - **10 deterministic `FieldKind` variants**: `Bool`, `BoundedU32`, `BoundedI32`, `UnitI16`,
   `Quat32`, `Quat62`, `DyadicI64`, `SimF32`, `EntityRef`, and `InternedId`.
-- **Strict wire gates**: Rejects `NaN`, `±Inf`, subnormals (`< 1e-20`), reserved codes,
+- **Strict wire gates**: Rejects `NaN`, `±Inf`, subnormals, nonzero magnitudes below `1e-20`, reserved codes,
   quaternion unit-sphere overflow, and non-zero trailing bit padding fail-closed.
 - **View-filtered `SendTypeOptimization`**: Tag owner/prediction-only fields with `ViewMask::OWNER`
   or `ViewMask::PREDICTED` so remote spectators never pay bandwidth for hidden state.
@@ -74,5 +72,6 @@ fn main() {
 ```
 
 `schemas.register_replicated::<T>()` returns a `TypedComponent<T>`. Keep this handle as `actor`
-for `upsert_replicated`, `decode_latest_replicated` and `apply_replicated_at_rev`. Pass `actor.id()`
-to `PriorityCandidate::component` and compare that ID with the raw component ID on update events.
+for `upsert_replicated`, `decode_latest_replicated` and `apply_replicated_at_rev`. Use `PriorityCandidate::typed`
+to schedule the component and `ev.apply_component(actor, &mut state)` to merge a partial view.
+See [Your first room](/reelback/getting-started/quickstart-room/).

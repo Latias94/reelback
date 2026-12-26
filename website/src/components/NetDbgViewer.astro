@@ -1,45 +1,49 @@
-<section class="dbg" aria-label="Network trace viewer">
+---
+import { demoText } from './demo-text';
+const t = demoText(Astro.locals.starlightRoute.lang);
+---
+<section class="dbg" aria-label={t('Network trace viewer', '网络追踪查看器')}>
   <div class="toolbar row">
-    <select id="preset" aria-label="Trace source">
-      <option value="b">Mode B · 60 Hz action</option>
-      <option value="a">Mode A · Rollback burst</option>
-      <option value="other" disabled>Imported trace</option>
+    <select id="preset" aria-label={t('Trace source', '数据源')}>
+      <option value="b">{t('Mode B · 60 Hz action', '模式 B · 60 Hz 动作游戏')}</option>
+      <option value="a">{t('Mode A · Rollback burst', '模式 A · 集中回滚')}</option>
+      <option value="other" disabled>{t('Imported trace', '已导入的追踪数据')}</option>
     </select>
-    <button id="upload">Open file</button>
+    <button id="upload">{t('Open file', '打开文件')}</button>
     <input hidden type="file" id="file" accept=".json,.rbtrace" />
-    <button id="live" aria-expanded="false" aria-controls="connection">Live stream</button>
+    <button id="live" aria-expanded="false" aria-controls="connection">{t('Live stream', '实时流')}</button>
   </div>
   <div class="row" id="connection" hidden>
-    <input type="url" id="url" aria-label="Stream URL" placeholder="http://127.0.0.1:PORT/stream" />
-    <button id="connect">Connect</button><button id="pause" disabled>Pause</button>
-    <button id="disconnect" disabled>Disconnect</button><button id="clear">Clear</button>
+    <input type="url" id="url" aria-label={t('Stream URL', '实时流地址')} placeholder="http://localhost:PORT/stream" />
+    <button id="connect">{t('Connect', '连接')}</button><button id="pause" disabled>{t('Pause', '暂停')}</button>
+    <button id="disconnect" disabled>{t('Disconnect', '断开')}</button><button id="clear">{t('Clear', '清空')}</button>
   </div>
-  <div class="row status"><span id="source"></span><span role="status" id="status">Drop .rbtrace or .json here</span></div>
+  <div class="row status"><span id="source"></span><span role="status" id="status">{t('Drop .rbtrace or .json here', '将 .rbtrace 或 .json 文件拖到这里')}</span></div>
   <div class="plot">
     <div class="row"><strong id="range"></strong>
-      <label>Window <select id="width" aria-label="Visible ticks">
+      <label>{t('Window', '窗口')} <select id="width" aria-label={t('Visible ticks', '可见 tick 数')}>
         <option>24</option><option>60</option><option selected>120</option><option>240</option>
       </select></label>
-      <button id="follow">Latest</button>
+      <button id="follow">{t('Latest', '跟随最新帧')}</button>
     </div>
     <div class="row legend" id="legend"></div>
-    <canvas tabindex="0" aria-label="Wire bits by component, RTT, queue, bandwidth, replay and clock speed. Click or use arrow keys to select a tick."></canvas>
-    <input type="range" id="scrub" min="0" value="0" aria-label="Scrub timeline window" />
-    <div class="row key"><span><b>▲</b> Rollback</span><span><i>●</i> Budget drop</span><span>Click to lock · ← → step</span></div>
+    <canvas tabindex="0" aria-label={t('Wire bits by component, RTT, queue, bandwidth, replay and clock speed. Click or use arrow keys to select a tick.', '组件位数、往返延迟、队列、带宽、回放和时钟速率。点击或用方向键选择 tick。')}></canvas>
+    <input type="range" id="scrub" min="0" value="0" aria-label={t('Scrub timeline window', '移动时间窗口')} />
+    <div class="row key"><span><b>▲</b> {t('Rollback', '回滚')}</span><span><i>●</i> {t('Budget drop', '超出预算')}</span><span>{t('Click to lock · ← → step', '点击锁定 · ← → 逐帧查看')}</span></div>
   </div>
   <div class="inspector">
-    <div class="row"><strong id="selected">No tick selected</strong><span id="summary"></span></div>
+    <div class="row"><strong id="selected">{t('No tick selected', '未选择 tick')}</strong><span id="summary"></span></div>
     <div id="details"></div>
     <div class="overflow">
       <table>
-        <thead><tr><th>Component</th><th>Records</th><th>Full</th><th>Delta</th><th>Bits</th><th>Bytes</th><th>Max bits</th><th>Saved*</th></tr></thead>
+        <thead><tr><th>{t('Component', '组件')}</th><th>{t('Records', '记录数')}</th><th>{t('Full', '全量')}</th><th>{t('Delta', '增量')}</th><th>{t('Bits', '位数')}</th><th>{t('Bytes', '字节数')}</th><th>{t('Max bits', '最大位数')}</th><th>{t('Saved*', '节省比例*')}</th></tr></thead>
         <tbody></tbody>
       </table>
     </div>
-    <small>* Estimated savings against repeating this tick’s largest record for each component. Bytes round up.</small>
+    <small>{t('* Estimated savings against repeating this tick’s largest record for each component. Bytes round up.', '* 以各组件在本 tick 的最大记录长度估算节省比例。字节数向上取整。')}</small>
     <div class="breakdown">
-      <div><strong>Field payloads</strong><div id="fields"></div><small>Bars show each field’s share of its component.</small></div>
-      <div><strong>Events</strong><div id="events"></div></div>
+      <div><strong>{t('Field payloads', '字段载荷')}</strong><div id="fields"></div><small>{t('Bars show each field’s share of its component.', '条形长度表示字段占组件载荷的比例。')}</small></div>
+      <div><strong>{t('Events', '事件')}</strong><div id="events"></div></div>
     </div>
   </div>
 </section>

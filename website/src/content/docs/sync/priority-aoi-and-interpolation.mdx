@@ -25,12 +25,12 @@ using a strictly monotonic per-peer `spawn_gen: u64`:
   lifecycle generation atomically before materializing or acknowledging state.
 
 ```rust
-use reelback::core::{EntityKey, NetworkEntityId, ScopedEntities, ScopedEntityPhase};
+use reelback::core::{EntityKey, ScopedEntities, ScopedEntityPhase};
 use reelback::wire::ViewMask;
 
 fn main() {
     let mut scope = ScopedEntities::new();
-    let e = EntityKey::new(NetworkEntityId::new(42).unwrap(), 0);
+    let e = EntityKey::try_from_raw(42, 0).unwrap();
 
     let g1 = scope.on_enter_or_update(e, ViewMask::PUBLIC);
     assert!(matches!(scope.phase(e), Some(ScopedEntityPhase::PendingSpawn { spawn_gen, .. }) if spawn_gen == g1));
@@ -47,3 +47,7 @@ fn main() {
     assert!(!scope.confirm_despawn_acked(e, g1));
 }
 ```
+
+## Render between snapshots
+
+Push remote transforms into `SnapshotInterpolationBuffer` with the tick from each update. Sample at render time in `f64` world space. Increment `teleport_epoch` for a portal or respawn so the renderer snaps across the discontinuity. Try **Teleport Cut** in the [Wasm lab](/reelback/showcase/playground/).

@@ -1,3 +1,4 @@
+import { demoText } from './demo-text';
 import type { Frame, Wide } from './rbtrace';
 
 export function palette() {
@@ -7,6 +8,7 @@ export function palette() {
 }
 
 export function draw(canvas: HTMLCanvasElement, frames: Frame[], selected: number, color: (id: string) => string) {
+  const t = demoText(document.documentElement.lang);
   const w = canvas.clientWidth, h = canvas.clientHeight;
   if (w <= 0 || h <= 0) return () => 0;
   const ctx = canvas.getContext('2d')!;
@@ -27,7 +29,7 @@ export function draw(canvas: HTMLCanvasElement, frames: Frame[], selected: numbe
     ctx.fillText(text, px, py);
   }
   if (!frames.length) {
-    label('Waiting for frames…', left, h / 2);
+    label(t('Waiting for frames…', '等待帧数据…'), left, h / 2);
     return () => 0;
   }
   const current = frames[selected];
@@ -44,7 +46,7 @@ export function draw(canvas: HTMLCanvasElement, frames: Frame[], selected: numbe
     const text = String(frames[index].tick);
     label(text, Math.max(left, Math.min(w - 7 * text.length, x(index) - 12)), h - 5);
   }
-  label('WIRE · bits', 0, 50);
+  label(t('WIRE · bits', '载荷 · 位'), 0, 50);
   label(String(current.total_bits), 0, 70, ink);
   label('↑ ' + peak, 0, 128);
   frames.forEach((frame, i) => {
@@ -98,10 +100,10 @@ export function draw(canvas: HTMLCanvasElement, frames: Frame[], selected: numbe
     });
   }
   strip(0, 'RTT · ms', [[f => f.rtt_us, teal]], 1000);
-  strip(1, 'QUEUE · ms', [[f => f.queue_delay_us, violet]], 1000);
-  strip(2, 'EST/ACK kbps', [[f => f.estimated_bandwidth_bps, blue], [f => f.acked_bandwidth_bps, teal]], 1000);
-  strip(3, 'REPLAY steps', [[f => f.rollback_steps, gold]]);
-  strip(4, 'CLOCK ‰', [[f => f.clock_speed_permille, violet]]);
+  strip(1, t('QUEUE · ms', '排队 · ms'), [[f => f.queue_delay_us, violet]], 1000);
+  strip(2, t('EST/ACK kbps', '估算/确认 kbps'), [[f => f.estimated_bandwidth_bps, blue], [f => f.acked_bandwidth_bps, teal]], 1000);
+  strip(3, t('REPLAY steps', '回放步数'), [[f => f.rollback_steps, gold]]);
+  strip(4, t('CLOCK ‰', '时钟 ‰'), [[f => f.clock_speed_permille, violet]]);
   ctx.fillStyle = ink;
   ctx.fillRect(Math.floor(x(selected)), 26, 1, h - 46);
   return (px: number) => Math.min(frames.length - 1, Math.max(0, Math.floor((px - left) / step)));

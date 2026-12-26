@@ -1,0 +1,66 @@
+---
+title: 传输回退与公网调优
+description: 区分 WebTransport 握手失败与认证拒绝，配置浏览器回退、房间出口预算和输入确认。
+---
+
+玩家所在的网络屏蔽了 QUIC 时，还可以通过 WebSocket 入房。如果服务端拒绝了客户端的模式指纹，则需要先更新到兼容版本。配置 `FallbackTransportDriver` 时要区分这两种情况。
+
+## 何时切换传输
+
+按优先级排列 `CandidateSpec`。每次拨号时，工厂闭包收到从零开始的下标，返回一个新建并装箱的驱动。`CandidateSpec::new` 的超时单位是**毫秒**。用单调递增的宿主时钟轮询，退避期间也要继续。
+
+| 结果 | 下一步 |
+| --- | --- |
+| 握手超时或传输故障 | 立即尝试本轮的下一个候选。 |
+| 所有候选都未能建立连接 | `ReconnectPolicy::default()` 允许再试五轮，轮次之间采用带抖动的退避。`no_reconnect()` 仍会把候选列表试完一轮。 |
+| 握手时或连接后收到 `AuthRejected(code)` | 立即停止，不再回退或自动重连。保留错误码，处理认证或模式兼容问题后再发起新的连接。 |
+
+例如，`409` 可能表示 `PeerId` 重复。遇到 `0x5343` 时，先核对服务端的[模式拒绝事件](/reelback/zh-cn/recipes/troubleshooting/)。下面的示例在本地模拟两次拨号结果，不需要套接字。即使时钟向前推进一分钟，也不会出现第三次拨号。
+
+```rust
+use reelback::prelude::*;
+
+fn main() {
+    let budget = EgressBudgetConfig::cloud_wan(8_000_000).with_packet_overhead(64);
+    let config = ServerRoomConfig::wan_tuned(budget);
+    assert_eq!(config.egress_budget, Some(budget));
+    assert_eq!(config.input_ack_policy, InputAckPolicy::PiggybackOnState {
+        max_standalone_interval_us: 50_000,
+    });
+
+    let mut attempts = Vec::new();
+    let candidates = vec![
+        CandidateSpec::new("WebTransport", 1500),
+        CandidateSpec::new("WebSocket", 3000),
+    ];
+    let mut driver = FallbackTransportDriver::new(
+        candidates, ReconnectPolicy::default(), |index| {
+            attempts.push(index);
+            match index {
+                0 => Err(DisconnectReason::TimedOut),
+                _ => Err(DisconnectReason::AuthRejected(0x5343)),
+            }
+        },
+    ).unwrap();
+    let mut events = Vec::new();
+    for now in [Timestamp::ZERO, Timestamp::from_millis(60_000)] {
+        let _ = driver.poll(now, &mut events, PollBudget::default());
+    }
+    assert_eq!(driver.phase(), FallbackPhase::Stopped {
+        reason: FallbackStopReason::AuthRejected(0x5343),
+    });
+    assert_eq!(attempts, [0, 1]);
+}
+```
+
+## 在浏览器中连接
+
+1. 在可信开发局域网内，让 `CertBootstrapServer` 与原生 WT 服务共用同一个 `SelfSignedIdentity`。从 `/cert-hash` 获取 SHA-256 指纹，传给 `serverCertificateHashes`。JSON 的 `valid_days` 表示浏览器规定的 **14 天**上限。生成的自签名证书有效期为 10–13 天，为时钟误差留出余量。生产环境应通过经过认证的渠道获取信任信息。
+2. 先用 `WebTransportWebDriver`，再用配置了 `WebSocketWebConfig::wan_fallback()` 的 `WebSocketWebDriver`。两者共用 `WORKER_SCRIPT_SOURCE` 脚本，每次拨号都创建独立的单会话 Dedicated Worker，无需 COOP/COEP 响应头。
+3. 保持证书校验开启。[原生实连测试](https://github.com/Latias94/reelback/blob/main/crates/reelback-stress/tests/fallback_oracles.rs)中，WT 指纹不匹配会触发传输故障，在一秒内转接到 WS，无需等满三秒。若指纹正确且服务端明确返回 `403`，则 WS **拨号次数为零**。
+
+## 计算模式 B 的带宽预算
+
+`cloud_wan(8_000_000)` 让游戏中的玩家共享 8 Mbit/s 出口带宽。8 人、60 Hz 时，扣除包头前每人每 tick 约有 2,083 字节。`with_packet_overhead(64)` 为成功发送的每个包额外计入 64 字节的估算开销，MTU 保持不变。可通过 `server.egress_status()` 查看估算速率和受限 tick 数。
+
+`wan_tuned` 启用 `InputAckPolicy::PiggybackOnState`。版本匹配的客户端可以从通道 0 的 `0x55` 包里同时读取 20 字节的输入确认和状态。空闲或 MTU 不足时，独立确认按 50 毫秒间隔限频。`ReliableFallback` 始终独立发送不可替换的确认，队列中的旧快照被替换时也不会丢失确认。所有确认都走[快速通道](/reelback/zh-cn/protocol/three-lane-transports/)。

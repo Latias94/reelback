@@ -1,14 +1,19 @@
+import { demoText } from './demo-text';
 import type { Frame, Sample, Trace } from './rbtrace';
 
 // Reproducible synthetic captures. A bulk enqueue drives a queue that drains over 48 ticks.
-export function preset(rollback: boolean): Trace {
+export function preset(rollback: boolean, lang = 'en'): Trace {
   const components = (rollback ? [
     ['Input', 'move', 'aim', 'buttons'], ['Checksum', 'basis', 'digest'],
   ] : [
     ['Transform', 'position', 'rotation', 'velocity'], ['Animator', 'state', 'phase'],
     ['Vitals', 'health', 'stamina'], ['Bulk', 'fragment'],
   ]).map(([name, ...field_names], i) => ({ id: String(i), name, field_names }));
-  const header = { components, tick_hz: 60, session_label: rollback ? 'Misprediction burst' : 'Action · 3% loss · 256 KiB bulk spike' };
+  const t = demoText(lang);
+  const session_label = rollback
+    ? t('Misprediction burst', '连续预测失误')
+    : t('Action · 3% loss · 256 KiB bulk spike', '动作游戏 · 3% 丢包 · 256 KiB 突发传输');
+  const header = { components, tick_hz: 60, session_label };
   let seed = 73;
   function noise(n: number) {
     seed = (Math.imul(1664525, seed) + 1013904223) >>> 0;

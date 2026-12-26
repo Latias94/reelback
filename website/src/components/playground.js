@@ -1,3 +1,6 @@
+import { demoText } from './demo-text';
+
+const t = demoText(document.documentElement.lang);
 const hex = (word) => (word >>> 0).toString(16).padStart(8, '0');
 
 const PRESETS = {
@@ -9,22 +12,22 @@ const PRESETS = {
 
 const SCENE_META = [
   {
-    metricLabel: 'Heals',
-    actionText: 'Teleport Cut',
+    metricLabel: t('Heals', '恢复次数'),
+    actionText: t('Teleport Cut', '瞬移'),
     showEvict: true,
-    hint: 'Drag inside arena to steer hero · Dashed = Authoritative Server · Solid = Interpolated Client',
+    hint: t('Drag inside arena to steer hero · Dashed = Authoritative Server · Solid = Interpolated Client', '拖动控制角色 · 虚线代表服务端，实线代表客户端插值结果'),
   },
   {
-    metricLabel: 'Replays',
-    actionText: 'Inject Dash Burst',
+    metricLabel: t('Replays', '回放步数'),
+    actionText: t('Inject Dash Burst', '注入冲刺输入'),
     showEvict: false,
-    hint: 'Peer 0 (solid teal) vs Peer 1 (dashed amber) replaying late SimNet inputs to bit-exact BLAKE3 parity',
+    hint: t('Peer 0 (solid teal) vs Peer 1 (dashed amber) replaying late SimNet inputs to bit-exact BLAKE3 parity', '玩家 0（青色实线）和玩家 1（橙色虚线）回放迟到输入，核对 BLAKE3 摘要'),
   },
   {
-    metricLabel: 'Min Sends',
-    actionText: 'Teleport Cut',
+    metricLabel: t('Min Sends', '最少发送次数'),
+    actionText: t('Teleport Cut', '瞬移'),
     showEvict: false,
-    hint: '24 entities under tight MTU · Growing halos = accumulated starvation priority · Teal rays = packed this tick',
+    hint: t('24 entities under tight MTU · Growing halos = accumulated starvation priority · Teal rays = packed this tick', '24 个实体 · 光环越大，优先级越高 · 青色射线表示本 tick 已打包'),
   },
 ];
 
@@ -66,9 +69,9 @@ function paint(canvas, api, sceneId) {
     ctx.font = '600 11px SFMono-Regular, Consolas, monospace';
     ctx.fillStyle = '#89b4c4';
     ctx.textAlign = 'right';
-    ctx.fillText(sceneId === 0 ? 'SERVER' : 'PEER 0', toX(-7.0), toY(5.45) + 4);
+    ctx.fillText(sceneId === 0 ? t('SERVER', '服务端') : t('PEER 0', '玩家 0'), toX(-7.0), toY(5.45) + 4);
     ctx.textAlign = 'left';
-    ctx.fillText(sceneId === 0 ? 'CLIENT' : 'PEER 1', toX(7.0), toY(5.45) + 4);
+    ctx.fillText(sceneId === 0 ? t('CLIENT', '客户端') : t('PEER 1', '玩家 1'), toX(7.0), toY(5.45) + 4);
   }
 
   api.render_frame();
@@ -143,7 +146,7 @@ class NetcodeLab extends HTMLElement {
       api = (await WebAssembly.instantiate(await res.arrayBuffer(), {})).instance.exports;
     } catch (err) {
       status.hidden = false;
-      status.textContent = 'Failed to load reelback_demo.wasm';
+      status.textContent = t('Failed to load reelback_demo.wasm', '无法加载 reelback_demo.wasm');
       console.error(err);
       return;
     }
@@ -261,12 +264,12 @@ class NetcodeLab extends HTMLElement {
 
     playBtn?.addEventListener('click', () => {
       running = !running;
-      playBtn.textContent = running ? 'Pause' : 'Play';
+      playBtn.textContent = running ? t('Pause', '暂停') : t('Play', '播放');
       lastTs = 0;
     });
     stepBtn?.addEventListener('click', () => {
       running = false;
-      if (playBtn) playBtn.textContent = 'Play';
+      if (playBtn) playBtn.textContent = t('Play', '播放');
       api.step_scene();
       paint(canvas, api, sceneId);
       syncTelemetry();
@@ -290,7 +293,7 @@ class NetcodeLab extends HTMLElement {
     io.observe(this);
 
     loadScene(0);
-    if (playBtn) playBtn.textContent = running ? 'Pause' : 'Play';
+    if (playBtn) playBtn.textContent = running ? t('Pause', '暂停') : t('Play', '播放');
 
     const tickLoop = (ts) => {
       if (!this.isConnected) {

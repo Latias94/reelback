@@ -1,3 +1,4 @@
+import { demoText } from './demo-text';
 import { decodeTrace, maxBytes, parseJson, validateFrame, validateHeader } from './rbtrace';
 import type { Trace, Frame, Header, HashApi } from './rbtrace';
 import { preset } from './netdbg-presets';
@@ -39,6 +40,7 @@ function element(tag: string, text: string, tint?: string) {
 }
 
 export function initNetDbg(root: HTMLElement) {
+  const t = demoText(document.documentElement.lang);
   const listeners = new AbortController();
   function on<K extends keyof HTMLElementEventMap>(target: HTMLElement, event: K, handler: (e: HTMLElementEventMap[K]) => void) {
     target.addEventListener(event, handler, { signal: listeners.signal });
@@ -56,7 +58,7 @@ export function initNetDbg(root: HTMLElement) {
     indicator.classList.toggle('error', error);
   };
   if (source.value === 'other') source.value = 'b';
-  let trace = preset(source.value === 'a');
+  let trace = preset(source.value === 'a', document.documentElement.lang);
   let bytes = totalBytes(trace);
   function replaceTrace(next: Trace) {
     trace = next;
@@ -84,8 +86,8 @@ export function initNetDbg(root: HTMLElement) {
     scrub.max = String(lastStart());
     scrub.value = String(start);
     scrub.disabled = !lastStart();
-    find('#source').textContent = header.session_label + ' · ' + header.tick_hz + ' Hz · ' + bytes + ' B total';
-    find('#range').textContent = visible.length ? 'Ticks ' + visible[0].tick + '–' + visible[visible.length - 1].tick : 'Empty trace';
+    find('#source').textContent = header.session_label + ' · ' + header.tick_hz + ' Hz · ' + bytes + t('\xa0B\xa0total', ' B');
+    find('#range').textContent = visible.length ? 'Ticks ' + visible[0].tick + '–' + visible[visible.length - 1].tick : t('Empty trace', '追踪数据为空');
     const colors = palette();
     const dictionary = new Map(header.components.map((entry, i) => [entry.id, { ...entry, color: colors[i % colors.length] }]));
     const color = (id: string) => dictionary.get(id)?.color ?? colors[0];
@@ -98,13 +100,13 @@ export function initNetDbg(root: HTMLElement) {
     const f = frames[selected];
     const table = find('tbody'), fields = find('#fields'), events = find('#events');
     table.replaceChildren(); fields.replaceChildren(); events.replaceChildren();
-    find('#selected').textContent = f ? 'Tick ' + f.tick : 'No tick selected';
+    find('#selected').textContent = f ? 'Tick ' + f.tick : t('No tick selected', '未选择 tick');
     find('#summary').textContent = f ? f.total_bits + ' bits · ' + byteCount(f) + ' B' : '';
     find('#details').textContent = '';
     if (!f) return;
     const loss = f.packet_loss_ppm == null ? '—' : f.packet_loss_ppm / 10000 + '%';
-    find('#details').textContent = [f.timestamp_us + ' µs', 'Loss ' + loss, 'Jitter ' + (f.jitter_us ?? '—') + ' µs',
-      'Delay ' + f.input_delay_ticks + ' ticks', f.reconcile_wakes + ' wakes', f.budget_drops + ' drops'].join(' · ');
+    find('#details').textContent = [f.timestamp_us + ' µs', t('Loss ', '丢包率 ') + loss, t('Jitter ', '抖动 ') + (f.jitter_us ?? '—') + ' µs',
+      t('Delay ', '延迟 ') + f.input_delay_ticks + ' ticks', f.reconcile_wakes + t(' wakes', ' 次唤醒'), f.budget_drops + t(' drops', ' 次丢弃')].join(' · ');
     const labels = find('thead').querySelectorAll('th');
     let fieldCount = 0;
     for (const c of f.components) {
@@ -131,16 +133,16 @@ export function initNetDbg(root: HTMLElement) {
         fields.append(field);
       }
     }
-    if (fieldCount > fieldLimit) fields.append(element('div', '+' + (fieldCount - fieldLimit) + ' more'));
-    if (!fields.childElementCount) fields.textContent = 'No field counters recorded.';
-    const kinds = new Map([['Rollback1', 'Replay'], ['Rollback2', 'Abort'], ['Reconcile3', 'Correction'],
-      ['Rollback4', 'Desync'], ['Bandwidth5', 'Budget drop']]);
+    if (fieldCount > fieldLimit) fields.append(element('div', '+' + (fieldCount - fieldLimit) + t(' more', ' 项未显示')));
+    if (!fields.childElementCount) fields.textContent = t('No field counters recorded.', '未记录字段统计。');
+    const kinds = new Map([['Rollback1', t('Replay', '回放')], ['Rollback2', t('Abort', '中止')], ['Reconcile3', t('Correction', '纠偏')],
+      ['Rollback4', t('Desync', '不同步')], ['Bandwidth5', t('Budget drop', '超出预算')]]);
     for (const e of f.events.slice(0, eventLimit)) {
-      const kind = kinds.get(e.category + e.kind) ?? 'Marker ' + e.kind;
+      const kind = kinds.get(e.category + e.kind) ?? t('Marker ', '标记 ') + e.kind;
       events.append(element('div', e.category + ' · ' + kind + ' (' + e.a + ', ' + e.b + ')'));
     }
-    if (f.events.length > eventLimit) events.append(element('div', '+' + (f.events.length - eventLimit) + ' more'));
-    if (!events.childElementCount) events.textContent = 'No events at this tick.';
+    if (f.events.length > eventLimit) events.append(element('div', '+' + (f.events.length - eventLimit) + t(' more', ' 项未显示')));
+    if (!events.childElementCount) events.textContent = t('No events at this tick.', '此 tick 没有事件。');
   }
 
   function choose(index: number) {
@@ -172,26 +174,26 @@ export function initNetDbg(root: HTMLElement) {
     streamListeners?.abort(); streamListeners = undefined;
     pendingHeader = undefined;
     stream?.close(); stream = null; paused = false;
-    button('pause').textContent = 'Pause';
+    button('pause').textContent = t('Pause', '暂停');
     button('pause').disabled = button('disconnect').disabled = true;
     button('connect').disabled = false;
-    status('Disconnected');
+    status(t('Disconnected', '已断开'));
   }
   on(source, 'change', () => {
-    disconnect(); replaceTrace(preset(source.value === 'a'));
-    start = Math.max(0, 48 - Math.floor(size() / 2)); choose(48); status('Drop .rbtrace or .json here');
+    disconnect(); replaceTrace(preset(source.value === 'a', document.documentElement.lang));
+    start = Math.max(0, 48 - Math.floor(size() / 2)); choose(48); status(t('Drop .rbtrace or .json here', '将 .rbtrace 或 .json 文件拖到这里'));
   });
   async function load(file?: File) {
     if (!file) return;
     const token = ++generation;
-    status('Reading capture…');
+    status(t('Reading capture…', '正在读取追踪文件…'));
     try {
       const result = await readCapture(file);
       if (generation !== token) return;
       disconnect(); replaceTrace(result); source.value = 'other';
       start = 0; choose(0); status(file.name);
     } catch (e) {
-      if (generation === token) status('Cannot read capture · ' + String(e), true);
+      if (generation === token) status(t('Cannot read capture · ', '无法读取追踪文件 · ') + String(e), true);
     }
   }
   on(button('upload'), 'click', () => input('file').click());
@@ -208,7 +210,7 @@ export function initNetDbg(root: HTMLElement) {
     replaceTrace({ header: pendingHeader, frames: [] });
     pendingHeader = undefined;
     following = true; source.value = 'other';
-    status('Live'); request();
+    status(t('Live', '实时接收中')); request();
   }
   on(button('connect'), 'click', () => {
     disconnect();
@@ -219,30 +221,30 @@ export function initNetDbg(root: HTMLElement) {
       stream = live;
       button('connect').disabled = true;
       button('pause').disabled = button('disconnect').disabled = false;
-      status('Connecting…');
+      status(t('Connecting…', '正在连接…'));
       streamListeners = new AbortController();
       const { signal } = streamListeners;
       live.addEventListener('error', () => {
         if (live !== stream) return;
         if (live.readyState === EventSource.CLOSED) disconnect();
-        status(live.readyState === EventSource.CLOSED ? 'Connection closed' : 'Reconnecting…', true);
+        status(live.readyState === EventSource.CLOSED ? t('Connection closed', '连接已关闭') : t('Reconnecting…', '正在重连…'), true);
       }, { signal });
       function receive(type: string, handle: (data: string) => void) {
         live.addEventListener(type, e => {
           if (live !== stream) return;
           try { handle((e as MessageEvent).data); }
-          catch { disconnect(); status('Invalid stream ' + type, true); }
+          catch { disconnect(); status(t('Invalid stream ', '无效的流数据 ') + type, true); }
         }, { signal });
       }
       receive('header', data => {
         pendingHeader = validateHeader(JSON.parse(data));
-        if (paused) status('Paused · incoming frames skipped');
+        if (paused) status(t('Paused · incoming frames skipped', '已暂停 · 跳过新帧'));
         else applyPendingHeader();
       });
       receive('frame', data => {
         if (paused) return;
         const frame: Frame = validateFrame(JSON.parse(data));
-        status('Live');
+        status(t('Live', '实时接收中'));
         trace.frames.push(frame);
         bytes += byteCount(frame);
         if (trace.frames.length > 3600) {
@@ -251,18 +253,18 @@ export function initNetDbg(root: HTMLElement) {
         }
         request();
       });
-    } catch { status('Enter a valid HTTP stream URL', true); }
+    } catch { status(t('Enter a valid HTTP stream URL', '请输入有效的 HTTP 流地址'), true); }
   });
   on(button('pause'), 'click', () => {
-    paused = !paused; button('pause').textContent = paused ? 'Resume' : 'Pause';
+    paused = !paused; button('pause').textContent = paused ? t('Resume', '继续') : t('Pause', '暂停');
     applyPendingHeader();
-    status(paused ? 'Paused · incoming frames skipped' : 'Live');
+    status(paused ? t('Paused · incoming frames skipped', '已暂停 · 跳过新帧') : t('Live', '实时接收中'));
   });
   on(button('disconnect'), 'click', disconnect);
   on(button('clear'), 'click', () => {
     generation++; replaceTrace({ header: trace.header, frames: [] });
     following = true; source.value = 'other';
-    status(paused ? 'Paused · incoming frames skipped' : stream ? 'Live' : 'Cleared');
+    status(paused ? t('Paused · incoming frames skipped', '已暂停 · 跳过新帧') : stream ? t('Live', '实时接收中') : t('Cleared', '已清空'));
     request();
   });
   window.addEventListener('pagehide', disconnect, { signal: listeners.signal });

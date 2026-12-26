@@ -71,7 +71,9 @@ jobs:
           npm run test:wasm
           npm run test:docs
           test -s dist/index.html
+          test -s dist/zh-cn/index.html
           test -s dist/showcase/playground/index.html
+          test -s dist/zh-cn/showcase/playground/index.html
           test -s dist/wasm/reelback_demo.wasm
       - name: Mount the workspace API reference (rustdoc)
         env:
