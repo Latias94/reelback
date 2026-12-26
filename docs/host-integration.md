@@ -352,8 +352,25 @@ and idiomatic Rust abstractions across Mode A, Mode B, and Mode C:
     `latest_state`), and `local_peer_id` / `has_state_authority` / `AuthorityStatus` write guards.
   - Transports: `reelback-udp` provides a pure-Rust `#![no_std]` 3-way fresh-salt transcript-bound
     AEAD + BLAKE3 anti-amplification cookie + unified `OrderedStreamReceiver` + asymmetric-MTU
-    3-lane UDP transport (zero `tokio`); `reelback-steam` provides `SteamworksGnsBackend<S>`;
-    `reelback-webtransport-native` provides `CertBootstrapServer` for 14-day self-signed WebTransport dev certs.
+    3-lane UDP transport (zero `tokio`) with Valve GNS 1-MTU token-bucket pacing, `str0m`-style
+    delay/loss/ALR congestion control (`CongestionConfig`), `yojimbo`-style `acked_bandwidth_bps` /
+    `queue_delay_us` telemetry, and RFC 8899 silent path-MTU blackhole step-down (`1200 -> 1024 ->
+    576`) with live `ReliableSkip` in-flight re-fragmentation (`PayloadLimitsChanged`);
+    `reelback-steam` provides `SteamworksGnsBackend<S>`; `reelback-webtransport-native` provides
+    `CertBootstrapServer` for 14-day self-signed WebTransport dev certs.
+- **M7 Scale & Diagnostics (`SpatialGridInterest`, DOTS Send Rates, Parallel Packing & `NetDbg`)**:
+  - **Spatial AOI & Distance Send Rates (`reelback-core`)**: Use `#![no_std]` zero-allocation
+    `SpatialGridInterest` (`SpatialGridConfig`, `SpatialPos`) for dyadic-cell radius + hysteresis
+    queries, pair with `ServerRoom::broadcast_tick_with_interest` + `DistanceSendRatePolicy` (or
+    `set_min_send_interval` / `set_entity_min_send_interval` with strict 4-level room-over-peer
+    precedence) to throttle far entities to 1/2x–1/8x tick rate, and enable `feature = "parallel"`
+    (`ServerRoomConfig::parallel_peer_threshold` / `parallel_max_threads`) for zero-dependency
+    `std::thread::scope` multi-core peer packing with bit-exact `serial == parallel` output.
+  - **Binary Tracing & Live NetDbg (`reelback-trace`)**: Record deterministic tick frames into
+    BLAKE3-authenticated `#![no_std]` `RBTRC01` captures (`TraceRecorder` / `TraceReader`, JSON
+    export, multi-source timeline merge), stream live ticks over `TraceSseServer` (`/stream`,
+    `/trace.json`, `/trace.rbtrace`, `/health`), and inspect 6 time-aligned tracks in the
+    interactive browser NetDbg viewer (`/reelback/showcase/netdbg/`).
 
 ```rust
 use reelback::{Replicate, ReplicateEnum};

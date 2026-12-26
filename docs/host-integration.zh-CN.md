@@ -214,7 +214,10 @@ Reelback 不锁死任何 ECS 或物理引擎，宿主按自身能力实现对应
   - `TransportMux`：通过 `mux.mount(driver) -> DriverKey<D>` 提供强类型 `driver_ref` / `driver_mut` 访问与 `register_outbound_session_for(key, local_session)` 预登记。
   - Mode A：`ArenaRoom<D, B, P, E = ()>` 一键整合 `RollbackSession` + 传输 + 时间线隔离 `InputAck` + 带 `basis_token` 的摘要比对，并支持原子 `ArenaRoom::resume_from_checkpoint`；`ReplayRecorder::into_bytes` / `ReplayPlayer::record_ref`（`RBRPLY01`）提供零拷贝 `#![no_std]` BLAKE3 整包防篡改录像与关键帧跳转。
   - Mode C：`RelayClient<D>` 与 `RoomRelayServer` 配套提供 `despawn_entity` / `EntityDespawned` 墓碑回收、背压公平轮转分页快照同步（`InitialStateReady` / `latest_state`）与 `local_peer_id` / `has_state_authority` / `AuthorityStatus` 迁移写保护。
-  - 传输层：`reelback-udp` 提供纯 Rust `#![no_std]` 三次握手新盐转录绑定 AEAD + BLAKE3 抗放大 Cookie + 统一 `OrderedStreamReceiver` + 异构 MTU 发送钳制 3-Lane UDP 传输（零 `tokio`）；`reelback-steam` 提供 `SteamworksGnsBackend<S>`；`reelback-webtransport-native` 提供 14 天开发态证书引导服务 `CertBootstrapServer`。
+  - 传输层：`reelback-udp` 提供纯 Rust `#![no_std]` 三次握手新盐转录绑定 AEAD + BLAKE3 抗放大 Cookie + 统一 `OrderedStreamReceiver` + 异构 MTU 发送钳制 3-Lane UDP 传输（零 `tokio`），内置 Valve GNS 1-MTU 令牌桶平滑器、`str0m` 风格延迟/丢包/ALR 拥塞控制（`CongestionConfig`）、`yojimbo` 风格 `acked_bandwidth_bps` / `queue_delay_us` 遥测，以及 RFC 8899 静默路径 MTU 黑洞自动降级（`1200 → 1024 → 576`）与 `ReliableSkip` 在途无死锁重分片（`PayloadLimitsChanged`）；`reelback-steam` 提供 `SteamworksGnsBackend<S>`；`reelback-webtransport-native` 提供 14 天开发态证书引导服务 `CertBootstrapServer`。
+- **M7 规模扩展与可视化诊断（空间 AOI、距离频控、多核并行打包与 `NetDbg`）**：
+  - **空间 AOI 与距离分档频控（`reelback-core`）**：使用 `#![no_std]` 零分配 `SpatialGridInterest`（`SpatialGridConfig`、`SpatialPos`）执行定点格子半径查询与进出迟滞，配合 `ServerRoom::broadcast_tick_with_interest` 与 `DistanceSendRatePolicy`（或遵循严格四级“房间优先于单端、组件优先于实体”规则的 `set_min_send_interval` / `set_entity_min_send_interval`）按距离对远端实体做 1/2x–1/8x 降频；开启零第三方依赖的 `feature = "parallel"`（`ServerRoomConfig::parallel_peer_threshold` / `parallel_max_threads`）即可利用 `std::thread::scope` 多核并行打包且保证串行与并行输出比特完全一致。
+  - **二进制抓包与实时 NetDbg 面板（`reelback-trace`）**：通过 `#![no_std]` `TraceRecorder` / `TraceReader` 录制带 BLAKE3 校验尾的 `RBTRC01` 抓包（支持 JSON 导出与多端时间线对齐合并），用零依赖 `TraceSseServer`（`/stream`、`/trace.json`、`/trace.rbtrace`、`/health`）实时推流，并在交互式浏览器 NetDbg 面板（`/reelback/showcase/netdbg/`）中对齐排查 6 条网络与回滚时序轨道。
 
 ## 7. 带宽核算与零堆分配纪律
 
