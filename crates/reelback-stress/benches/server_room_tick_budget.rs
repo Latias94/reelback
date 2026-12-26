@@ -1,5 +1,7 @@
 //! Full end-to-end `ServerRoom::broadcast_tick` Tick-Budget Benchmark at 64 CCU and 128 CCU.
 //!
+//! Enable both spatial lines with: cargo bench -p reelback-stress --features reelback-core/parallel --bench server_room_tick_budget
+//!
 //! Measures wall-clock P50 / P95 / P99 tick latency (including shadow upsert, AOI visibility
 //! reconciliation, compact `SessionEntitySlot` `0x54` MTU packing, Mode B redundant input
 //! ingestion, and transport dispatch) against the 16.67 ms (60 Hz) server tick budget.
@@ -10,8 +12,10 @@ use std::time::Instant;
 
 use reelback::RoomPreset;
 use reelback_core::{
-    ClientRoom, CompletedTick, EntityKey, InMemoryConfig, InMemoryServerDriver, NetDbgBitProfiler,
-    NetworkEntityId, PollBudget, PriorityCandidate, SequentialAuthHook, ServerRoom, Timestamp,
+    ClientRoom, CompletedTick, DistanceSendRatePolicy, DualRadiusInterest, EntityKey,
+    InMemoryConfig, InMemoryServerDriver, NetDbgBitProfiler, NetworkEntityId, PollBudget,
+    PriorityCandidate, SequentialAuthHook, ServerPackingConfig, ServerRoom, SpatialGridConfig,
+    SpatialGridInterest, SpatialPos, Timestamp,
 };
 use reelback_wire::{
     ComponentSchema, DyadicAxisConfig, FieldDesc, FieldKind, SchemaTable, ViewMask, q_abs_from_f64,
@@ -69,7 +73,20 @@ fn percentile_us(sorted: &[f64], p: f64) -> f64 {
     sorted[idx.min(sorted.len() - 1)]
 }
 
-fn bench_ccu(ccu: usize, total_entities: usize, visible_per_peer: usize, active_entities: usize) {
+#[derive(Clone, Copy)]
+enum Mode {
+    Fixed,
+    SpatialSerial,
+    SpatialParallel,
+}
+
+fn bench_ccu(
+    mode: Mode,
+    ccu: usize,
+    total_entities: usize,
+    visible_per_peer: usize,
+    active_entities: usize,
+) {
     let schema = ComponentSchema::new("RoomActor", 1, &ACTOR_FIELDS).unwrap();
     let comp_id = schema.id();
     let mut schemas = SchemaTable::new();
@@ -78,6 +95,39 @@ fn bench_ccu(ccu: usize, total_entities: usize, visible_per_peer: usize, active_
     let preset = RoomPreset::authoritative_action(0xC0DE);
     let mut srv_cfg = preset.server_room_config();
     srv_cfg.max_lifecycle_cmds_per_tick = 128;
+    srv_cfg.parallel_peer_threshold = usize::MAX;
+    let label = match mode {
+        Mode::Fixed => "fixed serial",
+        Mode::SpatialSerial => "grid + rates serial",
+        Mode::SpatialParallel => {
+            srv_cfg.parallel_peer_threshold = 2;
+            srv_cfg.parallel_max_threads = 4;
+            "grid + rates 4 threads"
+        }
+    };
+    const UNIT: i64 = 1 << POS_AXIS.frac_bits;
+    let mut grid = (!matches!(mode, Mode::Fixed)).then(|| {
+        SpatialGridInterest::new(SpatialGridConfig {
+            cell_size: 16 * UNIT,
+            max_entities: total_entities,
+            max_query_cells: 64,
+        })
+        .unwrap()
+    });
+    let position = |i: usize, step: u64| {
+        SpatialPos::xz(
+            (i % 40) as i64 * 4 * UNIT + step as i64 * UNIT / 8,
+            (i / 40) as i64 * 4 * UNIT,
+        )
+    };
+    let sq = |m: i64| (m * UNIT).pow(2) as u64;
+    let interest = DualRadiusInterest::new(sq(18), sq(23));
+    let rates = DistanceSendRatePolicy {
+        near_dist_sq: sq(6),
+        mid_dist_sq: sq(12),
+        mid_interval_ticks: 2,
+        far_interval_ticks: 4,
+    };
 
     let mem_cfg = InMemoryConfig {
         max_sessions: ccu.max(128),
@@ -101,6 +151,9 @@ fn bench_ccu(ccu: usize, total_entities: usize, visible_per_peer: usize, active_
         .map(|i| EntityKey::new(NetworkEntityId::new(i).unwrap(), 0))
         .collect();
     for (i, &ent) in entities.iter().enumerate() {
+        if let Some(grid) = &mut grid {
+            grid.upsert_entity(ent, position(i, 0)).unwrap();
+        }
         let words = pack_actor(
             (i % 40) as f64 * 4.0,
             1.0,
@@ -122,6 +175,81 @@ fn bench_ccu(ccu: usize, total_entities: usize, visible_per_peer: usize, active_
         max_bytes: 4 * 1024 * 1024,
     };
 
+    let mut hits = Vec::with_capacity(total_entities);
+    let mut visible_count = 0usize;
+    let mut broadcast = |server: &mut ServerRoom,
+                         grid: &Option<SpatialGridInterest>,
+                         tick: CompletedTick,
+                         now: Timestamp,
+                         prof: &mut NetDbgBitProfiler| {
+        server
+            .broadcast_tick_with_interest(
+                tick,
+                now,
+                |_, peer, scoped, priority, vis, cands| {
+                    if let Some(grid) = grid {
+                        let center = position(peer.0 as usize * 3 % active_entities, 0);
+                        grid.query_hysteresis_into(center, &interest, scoped, &mut hits)
+                            .unwrap();
+                        for &(entity, d) in &hits {
+                            let view = ViewMask::PUBLIC;
+                            vis.push((entity, view));
+                            priority.set_min_send_interval(
+                                entity,
+                                comp_id,
+                                rates.interval_for_dist_sq(d),
+                            );
+                            cands.push(PriorityCandidate {
+                                entity,
+                                component: comp_id,
+                                view,
+                                base_relevance: 2000,
+                                spawn_gen: 1,
+                            });
+                        }
+                    } else {
+                        let active_vis = (visible_per_peer / 2).min(active_entities);
+                        let sleep_vis = visible_per_peer.saturating_sub(active_vis);
+                        let a_start = ((peer.0 as usize) * 3) % active_entities.max(1);
+                        for k in 0..active_vis {
+                            let ent = entities[(a_start + k) % active_entities];
+                            let view = if k == 0 {
+                                ViewMask::PUBLIC.union(ViewMask::OWNER)
+                            } else {
+                                ViewMask::PUBLIC
+                            };
+                            vis.push((ent, view));
+                            cands.push(PriorityCandidate {
+                                entity: ent,
+                                component: comp_id,
+                                view,
+                                base_relevance: 2000,
+                                spawn_gen: 1,
+                            });
+                        }
+                        let sleep_pool = total_entities.saturating_sub(active_entities).max(1);
+                        let s_start = ((peer.0 as usize) * 7) % sleep_pool;
+                        for k in 0..sleep_vis {
+                            let ent = entities[active_entities + ((s_start + k) % sleep_pool)];
+                            vis.push((ent, ViewMask::PUBLIC));
+                            cands.push(PriorityCandidate {
+                                entity: ent,
+                                component: comp_id,
+                                view: ViewMask::PUBLIC,
+                                base_relevance: 1500,
+                                spawn_gen: 1,
+                            });
+                        }
+                    }
+                    if tick.get() > 10 {
+                        visible_count += vis.len();
+                    }
+                },
+                prof,
+            )
+            .unwrap()
+    };
+
     // Bring all CCU peers into `InGame` and warm up their initial Spawn + Full baselines.
     let mut now_us = 16_667u64;
     for warm_tick in 1..=10u64 {
@@ -136,47 +264,7 @@ fn bench_ccu(ccu: usize, total_entities: usize, visible_per_peer: usize, active_
                 let _ = c.signal_in_game();
             }
         }
-        let _ = server
-            .broadcast_tick(
-                CompletedTick(warm_tick),
-                now,
-                |_sid, peer, vis, cands| {
-                    let active_vis = (visible_per_peer / 2).min(active_entities);
-                    let sleep_vis = visible_per_peer.saturating_sub(active_vis);
-                    let a_start = ((peer.0 as usize) * 3) % active_entities.max(1);
-                    for k in 0..active_vis {
-                        let ent = entities[(a_start + k) % active_entities];
-                        let view = if k == 0 {
-                            ViewMask::PUBLIC.union(ViewMask::OWNER)
-                        } else {
-                            ViewMask::PUBLIC
-                        };
-                        vis.push((ent, view));
-                        cands.push(PriorityCandidate {
-                            entity: ent,
-                            component: comp_id,
-                            view,
-                            base_relevance: 2000,
-                            spawn_gen: 1,
-                        });
-                    }
-                    let sleep_pool = total_entities.saturating_sub(active_entities).max(1);
-                    let s_start = ((peer.0 as usize) * 7) % sleep_pool;
-                    for k in 0..sleep_vis {
-                        let ent = entities[active_entities + ((s_start + k) % sleep_pool)];
-                        vis.push((ent, ViewMask::PUBLIC));
-                        cands.push(PriorityCandidate {
-                            entity: ent,
-                            component: comp_id,
-                            view: ViewMask::PUBLIC,
-                            base_relevance: 1500,
-                            spawn_gen: 1,
-                        });
-                    }
-                },
-                &mut prof,
-            )
-            .unwrap();
+        broadcast(&mut server, &grid, CompletedTick(warm_tick), now, &mut prof);
         for c in &mut clients {
             c_evs.clear();
             let _ = c.poll(now, poll_budget, &mut c_evs);
@@ -209,6 +297,9 @@ fn bench_ccu(ccu: usize, total_entities: usize, visible_per_peer: usize, active_
         let _ = server.poll(now, poll_budget, &mut s_evs);
 
         for (i, &ent) in entities.iter().take(active_entities).enumerate() {
+            if let Some(grid) = &mut grid {
+                grid.upsert_entity(ent, position(i, step)).unwrap();
+            }
             let words = pack_actor(
                 (i % 40) as f64 * 4.0 + (step as f64) * 0.125,
                 1.0,
@@ -222,47 +313,7 @@ fn bench_ccu(ccu: usize, total_entities: usize, visible_per_peer: usize, active_
                 .unwrap();
         }
 
-        let dgrams_sent = server
-            .broadcast_tick(
-                tick,
-                now,
-                |_sid, peer, vis, cands| {
-                    let active_vis = (visible_per_peer / 2).min(active_entities);
-                    let sleep_vis = visible_per_peer.saturating_sub(active_vis);
-                    let a_start = ((peer.0 as usize) * 3) % active_entities.max(1);
-                    for k in 0..active_vis {
-                        let ent = entities[(a_start + k) % active_entities];
-                        let view = if k == 0 {
-                            ViewMask::PUBLIC.union(ViewMask::OWNER)
-                        } else {
-                            ViewMask::PUBLIC
-                        };
-                        vis.push((ent, view));
-                        cands.push(PriorityCandidate {
-                            entity: ent,
-                            component: comp_id,
-                            view,
-                            base_relevance: 2000,
-                            spawn_gen: 1,
-                        });
-                    }
-                    let sleep_pool = total_entities.saturating_sub(active_entities).max(1);
-                    let s_start = ((peer.0 as usize) * 7) % sleep_pool;
-                    for k in 0..sleep_vis {
-                        let ent = entities[active_entities + ((s_start + k) % sleep_pool)];
-                        vis.push((ent, ViewMask::PUBLIC));
-                        cands.push(PriorityCandidate {
-                            entity: ent,
-                            component: comp_id,
-                            view: ViewMask::PUBLIC,
-                            base_relevance: 1500,
-                            spawn_gen: 1,
-                        });
-                    }
-                },
-                &mut prof,
-            )
-            .unwrap();
+        let dgrams_sent = broadcast(&mut server, &grid, tick, now, &mut prof);
         let elapsed_us = t0.elapsed().as_secs_f64() * 1e6;
         tick_us_samples.push(elapsed_us);
         total_dgrams_sent += dgrams_sent;
@@ -284,10 +335,10 @@ fn bench_ccu(ccu: usize, total_entities: usize, visible_per_peer: usize, active_
     let pct_of_60hz = (p99 / 16_667.0) * 100.0;
 
     println!(
-        "{:>3} CCU ({} ent, {} vis/p, {} act) | P50 {:>7.1} us | P95 {:>7.1} us | P99 {:>7.1} us ({:>5.2}% of 16.67ms) | {:>6.1} B/p/tk ({:.2} dgram/p)",
+        "{label:<23} {:>3} CCU ({} ent, {:.1} vis/p, {} act) | P50 {:>7.1} us | P95 {:>7.1} us | P99 {:>7.1} us ({:>5.2}% of 16.67ms) | {:>6.1} B/p/tk ({:.2} dgram/p)",
         ccu,
         total_entities,
-        visible_per_peer,
+        visible_count as f64 / (sample_ticks as usize * ccu) as f64,
         active_entities,
         p50,
         p95,
@@ -302,7 +353,11 @@ fn main() {
     println!(
         "\n=== End-to-End ServerRoom Tick Budget (Compact 0x54 + Mode B Input Buffer + AOI) ==="
     );
-    bench_ccu(64, 500, 48, 50);
-    bench_ccu(128, 500, 48, 50);
-    bench_ccu(128, 500, 64, 100);
+    bench_ccu(Mode::Fixed, 64, 500, 48, 50);
+    bench_ccu(Mode::Fixed, 128, 500, 48, 50);
+    bench_ccu(Mode::Fixed, 128, 500, 64, 100);
+    bench_ccu(Mode::SpatialSerial, 128, 500, 64, 100);
+    if ServerPackingConfig::PARALLEL_SUPPORTED {
+        bench_ccu(Mode::SpatialParallel, 128, 500, 64, 100);
+    }
 }

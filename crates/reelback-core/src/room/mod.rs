@@ -92,7 +92,34 @@ pub enum PeerStage {
     InGame,
 }
 
+/// Scoped packing controls shared by the room and its per-peer configuration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ServerPackingConfig {
+    /// Minimum in-game peer count for scoped parallel packing. Use usize::MAX for serial.
+    pub parallel_peer_threshold: usize,
+    /// Worker limit including the caller. Zero selects available hardware parallelism.
+    pub parallel_max_threads: usize,
+}
+impl ServerPackingConfig {
+    /// Whether the current build supports scoped worker threads.
+    pub const PARALLEL_SUPPORTED: bool =
+        cfg!(all(feature = "parallel", not(target_family = "wasm")));
+    /// Default packing settings for const room presets.
+    pub const DEFAULT: Self = Self {
+        parallel_peer_threshold: 16,
+        parallel_max_threads: 0,
+    };
+}
+impl Default for ServerPackingConfig {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
 /// Configuration governing [`ServerRoom`].
+/// Packing controls are accessible as `config.parallel_peer_threshold` and
+/// `config.parallel_max_threads`. They live in the per-peer configuration so existing
+/// exhaustive room preset literals keep compiling.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ServerRoomConfig {
     /// Maximum state datagram size budget (clamped per peer to `PayloadLimits::max_unreliable_payload`).
@@ -106,6 +133,18 @@ pub struct ServerRoomConfig {
     pub batch_ring_record_capacity: usize,
     /// Per-peer Mode B input jitter buffer & arrival-lead estimation policy.
     pub input_buffer: PeerInputBufferConfig,
+}
+
+impl core::ops::Deref for ServerRoomConfig {
+    type Target = ServerPackingConfig;
+    fn deref(&self) -> &Self::Target {
+        &self.input_buffer.packing
+    }
+}
+impl core::ops::DerefMut for ServerRoomConfig {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.input_buffer.packing
+    }
 }
 
 impl Default for ServerRoomConfig {

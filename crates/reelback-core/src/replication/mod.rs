@@ -6,6 +6,7 @@ mod interest;
 mod lag_comp;
 mod peer;
 mod shadow;
+mod spatial;
 
 use core::fmt;
 
@@ -25,6 +26,7 @@ pub use lag_comp::{
 };
 pub use peer::{MAX_RECORDS_PER_STATE_BATCH, PeerBaseline, PeerReplicationState, SentRecordMeta};
 pub use shadow::{ShadowSlot, ShadowTable};
+pub use spatial::{SpatialGridConfig, SpatialGridError, SpatialGridInterest, SpatialPos};
 
 /// Tier-1 engine-agnostic replication bridge reading/writing flat quantized `[u32]` component
 /// records between a host world and Reelback's [`ShadowTable`] (ADR-0001).
