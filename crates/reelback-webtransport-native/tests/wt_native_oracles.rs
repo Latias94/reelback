@@ -706,8 +706,16 @@ fn native_quic_symmetric_max_reliable_negotiation_and_disconnect_no_resurrection
     }
 }
 
-#[test]
-fn asym_p1_native_wt_preserves_local_close_code_to_remote_peer() {
+fn check_active_closes(cases: &[(bool, DisconnectReason, DisconnectReason)], iterations: usize) {
+    fn connected(driver: &mut impl TransportDriver) -> SessionId {
+        match poll_until(driver, Duration::from_secs(5), |ev| {
+            matches!(ev, TransportEvent::Connected { .. })
+        }) {
+            Some(TransportEvent::Connected { session, .. }) => session,
+            other => panic!("expected an active session, got {other:?}"),
+        }
+    }
+
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .worker_threads(2)
@@ -731,77 +739,63 @@ fn asym_p1_native_wt_preserves_local_close_code_to_remote_peer() {
     let url = format!("https://127.0.0.1:{}", server.local_addr().port());
     let hash = server.cert_sha256();
 
-    // 1. Client disconnects with LocalClose(42) -> Server observes RemoteClose(42).
-    let mut c1 = WebTransportClientDriver::connect(
-        url.clone(),
-        ClientTlsConfig::ServerCertificateHashes(vec![hash]),
-        b"close-code".to_vec(),
-        cfg,
-        rt.handle(),
-    )
-    .unwrap();
-    let c1_sid = match poll_until(&mut c1, Duration::from_secs(5), |ev| {
-        matches!(ev, TransportEvent::Connected { .. })
-    })
-    .unwrap()
-    {
-        TransportEvent::Connected { session, .. } => session,
-        _ => unreachable!(),
-    };
-    let _ = poll_until(&mut server, Duration::from_secs(5), |ev| {
-        matches!(ev, TransportEvent::Connected { .. })
-    })
-    .unwrap();
-    c1.disconnect(c1_sid, DisconnectReason::LocalClose(42));
-    let srv_disc = poll_until(&mut server, Duration::from_secs(5), |ev| {
-        matches!(ev, TransportEvent::Disconnected { .. })
-    })
-    .unwrap();
-    assert!(
-        matches!(
-            srv_disc,
-            TransportEvent::Disconnected {
-                reason: DisconnectReason::RemoteClose(42),
-                ..
-            }
-        ),
-        "expected RemoteClose(42), got {srv_disc:?}"
-    );
+    for iteration in 0..iterations {
+        for &(from_server, sent, expected) in cases {
+            let mut client = WebTransportClientDriver::connect(
+                url.clone(),
+                ClientTlsConfig::ServerCertificateHashes(vec![hash]),
+                b"close-code".to_vec(),
+                cfg,
+                rt.handle(),
+            )
+            .unwrap();
+            let cid = connected(&mut client);
+            let sid = connected(&mut server);
+            let session = if from_server { cid } else { sid };
+            let disconnected = |ev: &TransportEvent| matches!(ev, TransportEvent::Disconnected { session: id, .. } if *id == session);
+            let timeout = Duration::from_secs(5);
+            let observed = if from_server {
+                server.disconnect(sid, sent);
+                poll_until(&mut client, timeout, disconnected)
+            } else {
+                client.disconnect(cid, sent);
+                poll_until(&mut server, timeout, disconnected)
+            };
+            assert_eq!(
+                observed,
+                Some(TransportEvent::Disconnected {
+                    session,
+                    reason: expected
+                }),
+                "iteration {iteration}, from_server={from_server}, sent={sent:?}"
+            );
+        }
+    }
+}
 
-    // 2. Server disconnects with LocalClose(77) -> Client observes RemoteClose(77).
-    let mut c2 = WebTransportClientDriver::connect(
-        url,
-        ClientTlsConfig::ServerCertificateHashes(vec![hash]),
-        b"close-code".to_vec(),
-        cfg,
-        rt.handle(),
-    )
-    .unwrap();
-    let _ = poll_until(&mut c2, Duration::from_secs(5), |ev| {
-        matches!(ev, TransportEvent::Connected { .. })
-    })
-    .unwrap();
-    let s2_sid = match poll_until(&mut server, Duration::from_secs(5), |ev| {
-        matches!(ev, TransportEvent::Connected { .. })
-    })
-    .unwrap()
-    {
-        TransportEvent::Connected { session, .. } => session,
-        _ => unreachable!(),
-    };
-    server.disconnect(s2_sid, DisconnectReason::LocalClose(77));
-    let cli_disc = poll_until(&mut c2, Duration::from_secs(5), |ev| {
-        matches!(ev, TransportEvent::Disconnected { .. })
-    })
-    .unwrap();
-    assert!(
-        matches!(
-            cli_disc,
-            TransportEvent::Disconnected {
-                reason: DisconnectReason::RemoteClose(77),
-                ..
-            }
-        ),
-        "expected RemoteClose(77), got {cli_disc:?}"
+#[test]
+fn asym_p1_native_wt_preserves_local_close_code_to_remote_peer() {
+    use DisconnectReason::{LocalClose, RemoteClose};
+    check_active_closes(
+        &[
+            (false, LocalClose(42), RemoteClose(42)),
+            (true, LocalClose(77), RemoteClose(77)),
+        ],
+        1,
+    );
+}
+
+#[test]
+fn post_connect_auth_rejection_survives_lane_shutdown_and_is_server_only() {
+    use DisconnectReason::{AuthRejected, LocalClose, RemoteClose};
+    check_active_closes(
+        &[
+            (true, AuthRejected(0x5343), AuthRejected(0x5343)),
+            (true, AuthRejected(409), AuthRejected(409)),
+            (true, LocalClose(409), RemoteClose(409)),
+            (false, AuthRejected(0x5343), RemoteClose(0x5343)),
+            (false, AuthRejected(409), RemoteClose(409)),
+        ],
+        8,
     );
 }

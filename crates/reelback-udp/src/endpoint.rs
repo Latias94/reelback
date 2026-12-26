@@ -208,7 +208,6 @@ struct UdpSessionState {
     pending_pong: Option<u64>,
     pending_handshake_confirm: bool,
     pending_auth_accept: Option<(PeerId, PayloadLimits)>,
-    disconnect_requested: Option<u16>,
     closed: bool,
     /// Reusable decryption buffer eliminating per-packet heap allocation on `receive_data_packet`.
     rx_scratch: Vec<u8>,
@@ -292,7 +291,6 @@ impl UdpSessionState {
             pending_pong: None,
             pending_handshake_confirm: false,
             pending_auth_accept: None,
-            disconnect_requested: None,
             closed: false,
             rx_scratch: Vec::with_capacity(config.max_plaintext_bytes()),
         }
@@ -601,7 +599,6 @@ impl UdpSessionState {
         outcome: &mut DataPacketOutcome,
     ) {
         let mut inbound = Vec::new();
-        let mut remote_disconnect: Option<u16> = None;
         for &frame in frames {
             match frame {
                 InnerFrame::FastDatagram(payload) => {
@@ -685,7 +682,7 @@ impl UdpSessionState {
                     );
                 }
                 InnerFrame::Disconnect(code) => {
-                    remote_disconnect = Some(code);
+                    outcome.remote_disconnect = Some(DisconnectReason::RemoteClose(code));
                 }
                 InnerFrame::HandshakeConfirm => {
                     if self.rx_dir == Direction::ClientToServer {
@@ -702,8 +699,11 @@ impl UdpSessionState {
                     }
                 }
                 InnerFrame::AuthReject(code) => {
+                    // Only a server can reject an identity. A client can only close its session.
                     if self.rx_dir == Direction::ServerToClient {
                         outcome.auth_reject = Some(code);
+                    } else {
+                        outcome.remote_disconnect = Some(DisconnectReason::RemoteClose(code));
                     }
                 }
                 InnerFrame::ReliableSkip { lane, chunk_seq } => match lane {
@@ -718,11 +718,35 @@ impl UdpSessionState {
             out_events.push_back(TransportEvent::Message(msg));
         }
 
-        if let Some(code) = remote_disconnect {
+        if let Some(code) = outcome.auth_reject {
+            outcome.remote_disconnect = Some(DisconnectReason::AuthRejected(code));
+        }
+        if outcome.remote_disconnect.is_some() {
             self.closed = true;
             self.bulk.clear_session(self.session_id);
             self.ordered.clear_session(self.session_id);
-            outcome.remote_disconnect = Some(DisconnectReason::RemoteClose(code));
+        }
+    }
+
+    fn send_close(
+        &mut self,
+        now: Timestamp,
+        reason: DisconnectReason,
+        out_datagrams: &mut VecDeque<UdpDatagram>,
+    ) {
+        let frame = match reason {
+            DisconnectReason::AuthRejected(code) => InnerFrame::AuthReject(code),
+            DisconnectReason::LocalClose(code)
+            | DisconnectReason::RemoteClose(code)
+            | DisconnectReason::TransportFault(code) => InnerFrame::Disconnect(code),
+            DisconnectReason::TimedOut => InnerFrame::Disconnect(0),
+        };
+        // Close is unacknowledged. Give each copy its own packet sequence before retiring the session.
+        for _ in 0..3 {
+            let mut pkt = Vec::with_capacity(DATA_OVERHEAD_BYTES + INNER_DISCONNECT_BYTES);
+            pkt.resize(DATA_HEADER_BYTES, 0);
+            let _ = encode_inner_frame(&frame, &mut pkt);
+            self.finalize_and_emit_packet(now, pkt, out_datagrams);
         }
     }
 
@@ -737,17 +761,6 @@ impl UdpSessionState {
         let max_frames = usize::from(config.decode_budget.max_messages_per_packet.max(1));
         let mut packets_emitted = 0usize;
 
-        // If local disconnect was requested, emit one authenticated Disconnect packet and stop.
-        if let Some(code) = self.disconnect_requested.take() {
-            let mut pkt = Vec::with_capacity(DATA_OVERHEAD_BYTES + INNER_DISCONNECT_BYTES);
-            pkt.resize(DATA_HEADER_BYTES, 0);
-            let _ = encode_inner_frame(&InnerFrame::Disconnect(code), &mut pkt);
-            self.finalize_and_emit_packet(now, pkt, out_datagrams);
-            self.closed = true;
-            self.bulk.clear_session(self.session_id);
-            self.ordered.clear_session(self.session_id);
-            return;
-        }
         if self.closed {
             return;
         }
@@ -1047,7 +1060,6 @@ impl UdpSessionState {
             || self.pending_pong.is_some()
             || self.pending_handshake_confirm
             || self.pending_auth_accept.is_some()
-            || self.disconnect_requested.is_some()
         {
             consider(now);
         }
@@ -1893,21 +1905,8 @@ impl<A: AuthHook> TransportDriver for UdpServerCore<A> {
     }
 
     fn disconnect(&mut self, session: SessionId, reason: DisconnectReason) {
-        let code = match reason {
-            DisconnectReason::LocalClose(c)
-            | DisconnectReason::RemoteClose(c)
-            | DisconnectReason::AuthRejected(c)
-            | DisconnectReason::TransportFault(c) => c,
-            DisconnectReason::TimedOut => 0,
-        };
         if let Some(sess) = self.sessions.get_mut(&session) {
-            sess.disconnect_requested = Some(code);
-            sess.flush(
-                self.last_now,
-                &self.config,
-                &mut self.outbound,
-                &mut self.events,
-            );
+            sess.send_close(self.last_now, reason, &mut self.outbound);
         }
         self.remove_session(session, reason);
     }
@@ -2505,22 +2504,9 @@ impl TransportDriver for UdpClientCore {
         if session != self.session_id || matches!(self.phase, ClientPhase::Closed) {
             return;
         }
-        let code = match reason {
-            DisconnectReason::LocalClose(c)
-            | DisconnectReason::RemoteClose(c)
-            | DisconnectReason::AuthRejected(c)
-            | DisconnectReason::TransportFault(c) => c,
-            DisconnectReason::TimedOut => 0,
-        };
         match &mut self.phase {
             ClientPhase::Connected(sess) | ClientPhase::Confirming { sess, .. } => {
-                sess.disconnect_requested = Some(code);
-                sess.flush(
-                    self.last_now,
-                    &self.config,
-                    &mut self.outbound,
-                    &mut self.events,
-                );
+                sess.send_close(self.last_now, reason, &mut self.outbound);
             }
             _ => {}
         }
