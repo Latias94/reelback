@@ -38,6 +38,7 @@ pub struct BrowserDriver<const WS: bool> {
     core: Rc<RefCell<BrowserCore<WS>>>,
     worker: Worker,
     blob_url: Option<String>,
+    disconnect_posted: bool,
     _on_message: Closure<dyn FnMut(MessageEvent)>,
     _on_error: Closure<dyn FnMut(JsValue)>,
     _on_message_error: Closure<dyn FnMut(MessageEvent)>,
@@ -160,6 +161,7 @@ impl<const WS: bool> BrowserDriver<WS> {
             core,
             worker,
             blob_url,
+            disconnect_posted: false,
             _on_message: on_message,
             _on_error: on_error,
             _on_message_error: on_message_error,
@@ -187,7 +189,14 @@ impl<const WS: bool> BrowserDriver<WS> {
 
     fn pump_commands(&mut self) -> Result<(), WebTransportWebError> {
         let mut state = self.core.borrow_mut();
-        if let Err(err) = state.post_commands(|cmd| post_worker_command(&self.worker, cmd)) {
+        let max_outbound_commands = state.max_outbound_commands;
+        if let Err(err) = state.post_commands(|cmd| {
+            post_worker_command(&self.worker, cmd, max_outbound_commands)?;
+            if matches!(cmd, WorkerCommand::Disconnect { .. }) {
+                self.disconnect_posted = true;
+            }
+            Ok(())
+        }) {
             state.ipc_failed();
             self.worker.terminate();
             return Err(err);
@@ -198,11 +207,14 @@ impl<const WS: bool> BrowserDriver<WS> {
 
 impl<const WS: bool> Drop for BrowserDriver<WS> {
     fn drop(&mut self) {
-        let _ = post_worker_command(&self.worker, &WorkerCommand::Disconnect { code: 0 });
         self.worker.set_onmessage(None);
         self.worker.set_onerror(None);
         self.worker.set_onmessageerror(None);
-        self.worker.terminate();
+        // An explicit disconnect owns its close code and the Worker finishes its own shutdown.
+        if !self.disconnect_posted {
+            let _ = post_disconnect(&self.worker, 0);
+            self.worker.terminate();
+        }
         if let Some(url) = self.blob_url.take() {
             let _ = Url::revoke_object_url(&url);
         }
@@ -323,7 +335,20 @@ fn post_worker_send(
         .map_err(|e| WebTransportWebError::BrowserError(js_err(e)))
 }
 
-fn post_worker_command(worker: &Worker, cmd: &WorkerCommand) -> Result<(), WebTransportWebError> {
+fn post_disconnect(worker: &Worker, code: u16) -> Result<(), WebTransportWebError> {
+    let obj = Object::new();
+    set_prop(&obj, "type", &JsValue::from_str("disconnect"))?;
+    set_prop(&obj, "code", &JsValue::from_f64(f64::from(code)))?;
+    worker
+        .post_message(&obj)
+        .map_err(|e| WebTransportWebError::BrowserError(js_err(e)))
+}
+
+fn post_worker_command(
+    worker: &Worker,
+    cmd: &WorkerCommand,
+    max_outbound_commands: usize,
+) -> Result<(), WebTransportWebError> {
     let obj = Object::new();
     let transfer = Array::new();
     match cmd {
@@ -398,6 +423,11 @@ fn post_worker_command(worker: &Worker, cmd: &WorkerCommand) -> Result<(), WebTr
                 set_prop(&obj, "transport", &JsValue::from_str("websocket"))?;
                 set_prop(
                     &obj,
+                    "maxOutboundCommands",
+                    &JsValue::from_f64(max_outbound_commands as f64),
+                )?;
+                set_prop(
+                    &obj,
                     "maxUnreliable",
                     &JsValue::from_f64(*max_unreliable_payload as f64),
                 )?;
@@ -428,10 +458,7 @@ fn post_worker_command(worker: &Worker, cmd: &WorkerCommand) -> Result<(), WebTr
             set_prop(&obj, "type", &JsValue::from_str("visibility"))?;
             set_prop(&obj, "hidden", &JsValue::from_bool(*hidden))?;
         }
-        WorkerCommand::Disconnect { code } => {
-            set_prop(&obj, "type", &JsValue::from_str("disconnect"))?;
-            set_prop(&obj, "code", &JsValue::from_f64(f64::from(*code)))?;
-        }
+        WorkerCommand::Disconnect { code } => return post_disconnect(worker, *code),
     }
 
     if transfer.length() > 0 {

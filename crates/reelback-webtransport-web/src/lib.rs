@@ -1,6 +1,14 @@
 //! Isolated `#![no_std]` Wasm32 browser WebTransport and WebSocket [`reelback_core::TransportDriver`] with
 //! zero-COOP/COEP Dedicated Web Worker support (ADR-0003).
 //!
+//! On Wasm32, `WebTransportWebDriver` and `WebSocketWebDriver` share the embedded
+//! [`WORKER_SCRIPT_SOURCE`] script. Each connection attempt spawns an isolated,
+//! single-session Dedicated Web Worker, including each fallback attempt.
+//!
+//! [`state::BrowserCore`] is the Sans-IO state machine behind both drivers. Use
+//! [`WebTransportWebCore`] or [`WebSocketWebCore`] to exchange [`WorkerCommand`]s and
+//! [`WorkerEvent`]s without browser APIs.
+//!
 //! # Key Guarantees
 //! - `#![no_std]` (`alloc`-only) and `#![forbid(unsafe_code)]`.
 //! - Embedded Dedicated Web Worker script ([`WORKER_SCRIPT_SOURCE`]) using `Transferable`

@@ -55,8 +55,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             for event in events.drain(..) {
                 match event {
                     TransportEvent::Message(msg) => {
-                        if is_ws
-                            && msg.lane == Lane::ReliableOrdered
+                        if msg.lane == Lane::ReliableOrdered
                             && msg.payload == b"trigger-auth-reject"
                         {
                             driver.disconnect(msg.session, DisconnectReason::AuthRejected(0x5343));

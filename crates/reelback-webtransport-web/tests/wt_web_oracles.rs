@@ -792,6 +792,40 @@ fn websocket_core_preserves_native_fallback_semantics_and_credits() {
     }
 }
 
+#[test]
+fn websocket_send_window_reopens_only_after_worker_ack() {
+    let config = WebSocketWebConfig {
+        max_outbound_commands: 1,
+        ..WebSocketWebConfig::default()
+    };
+    let mut core = WebSocketWebCore::connect("wss://example.test".into(), vec![], config).unwrap();
+    let sid = core.session_id();
+    core.pop_worker_command();
+    core.push_worker_event(ws_connected(), Timestamp::ZERO);
+    core.try_send(sid, OutboundMessage::reliable_ordered(vec![1]))
+        .unwrap();
+    assert!(matches!(
+        core.pop_worker_command(),
+        Some(WorkerCommand::Send { .. })
+    ));
+    let rejected = core
+        .try_send(sid, OutboundMessage::reliable_bulk(vec![2, 3]))
+        .unwrap_err();
+    assert_eq!(rejected.error, SendError::WouldBlock);
+    assert_eq!(rejected.message.payload, [2, 3]);
+    assert_eq!(core.telemetry(sid).unwrap().tx_bytes, 0);
+    core.push_worker_event(
+        WorkerEvent::TxAck {
+            lane: Lane::ReliableOrdered,
+            bytes: 1,
+            delivered: true,
+        },
+        Timestamp::ZERO,
+    );
+    assert_eq!(core.telemetry(sid).unwrap().tx_bytes, 1);
+    core.try_send(sid, rejected.message).unwrap();
+}
+
 fn ws_connected() -> WorkerEvent {
     WorkerEvent::Connected {
         bulk_streams: 1,

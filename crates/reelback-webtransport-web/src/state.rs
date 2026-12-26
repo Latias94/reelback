@@ -458,7 +458,7 @@ pub type WebSocketWebCore = BrowserCore<true>;
 pub struct BrowserCore<const WS: bool> {
     session_id: SessionId,
     max_pending_events: usize,
-    max_outbound_commands: usize,
+    pub(crate) max_outbound_commands: usize,
     lifecycle: SessionLifecycle,
     negotiated_bulk_streams: u8,
     capabilities: TransportCapabilities,
