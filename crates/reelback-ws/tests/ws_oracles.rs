@@ -547,3 +547,117 @@ fn ws_symmetric_limit_negotiation_and_mux_client_auth_rejection() {
         }
     );
 }
+
+#[test]
+fn ws_graceful_close_propagates_rfc6455_close_code_without_transport_fault() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .worker_threads(2)
+        .build()
+        .unwrap();
+
+    let cfg = WebSocketConfig::default();
+    let bind = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+    let mut server = WebSocketServerDriver::bind(
+        bind,
+        cfg,
+        TokenAuth {
+            expected: b"close-ws".to_vec(),
+            next_peer: 1,
+        },
+        rt.handle(),
+    )
+    .unwrap();
+    let url = format!("ws://127.0.0.1:{}", server.local_addr().port());
+
+    // 1. Client `LocalClose(42)` -> Server observes `RemoteClose(42)` (never `TransportFault(15)`).
+    let mut c1 =
+        WebSocketClientDriver::connect(url.clone(), b"close-ws".to_vec(), cfg, rt.handle())
+            .unwrap();
+    let c1_sid = match poll_until(&mut c1, Duration::from_secs(5), |ev| {
+        matches!(ev, TransportEvent::Connected { .. })
+    })
+    .unwrap()
+    {
+        TransportEvent::Connected { session, .. } => session,
+        _ => unreachable!(),
+    };
+    let _ = poll_until(&mut server, Duration::from_secs(5), |ev| {
+        matches!(ev, TransportEvent::Connected { .. })
+    })
+    .unwrap();
+    c1.disconnect(c1_sid, DisconnectReason::LocalClose(42));
+    let srv_disc = poll_until(&mut server, Duration::from_secs(5), |ev| {
+        matches!(ev, TransportEvent::Disconnected { .. })
+    })
+    .unwrap();
+    assert!(
+        matches!(
+            srv_disc,
+            TransportEvent::Disconnected {
+                reason: DisconnectReason::RemoteClose(42),
+                ..
+            }
+        ),
+        "expected RemoteClose(42), got {srv_disc:?}"
+    );
+
+    // 2. Server `LocalClose(77)` -> Client observes `RemoteClose(77)`.
+    let mut c2 =
+        WebSocketClientDriver::connect(url.clone(), b"close-ws".to_vec(), cfg, rt.handle())
+            .unwrap();
+    let _ = poll_until(&mut c2, Duration::from_secs(5), |ev| {
+        matches!(ev, TransportEvent::Connected { .. })
+    })
+    .unwrap();
+    let s2_sid = match poll_until(&mut server, Duration::from_secs(5), |ev| {
+        matches!(ev, TransportEvent::Connected { .. })
+    })
+    .unwrap()
+    {
+        TransportEvent::Connected { session, .. } => session,
+        _ => unreachable!(),
+    };
+    server.disconnect(s2_sid, DisconnectReason::LocalClose(77));
+    let cli_disc = poll_until(&mut c2, Duration::from_secs(5), |ev| {
+        matches!(ev, TransportEvent::Disconnected { .. })
+    })
+    .unwrap();
+    assert!(
+        matches!(
+            cli_disc,
+            TransportEvent::Disconnected {
+                reason: DisconnectReason::RemoteClose(77),
+                ..
+            }
+        ),
+        "expected RemoteClose(77), got {cli_disc:?}"
+    );
+
+    // 3. Server `Drop` -> Client observes `RemoteClose(0)` cleanly.
+    let mut c3 =
+        WebSocketClientDriver::connect(url, b"close-ws".to_vec(), cfg, rt.handle()).unwrap();
+    let _ = poll_until(&mut c3, Duration::from_secs(5), |ev| {
+        matches!(ev, TransportEvent::Connected { .. })
+    })
+    .unwrap();
+    let _ = poll_until(&mut server, Duration::from_secs(5), |ev| {
+        matches!(ev, TransportEvent::Connected { .. })
+    })
+    .unwrap();
+    drop(server);
+    let drop_disc = poll_until(&mut c3, Duration::from_secs(5), |ev| {
+        matches!(ev, TransportEvent::Disconnected { .. })
+    })
+    .unwrap();
+    assert!(
+        matches!(
+            drop_disc,
+            TransportEvent::Disconnected {
+                reason: DisconnectReason::RemoteClose(0),
+                ..
+            }
+        ),
+        "expected RemoteClose(0) on server drop, got {drop_disc:?}"
+    );
+}

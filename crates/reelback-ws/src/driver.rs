@@ -30,10 +30,11 @@ use reelback_core::{
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpListener;
 use tokio::runtime::Handle;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio_tungstenite::tungstenite::Message;
-use tokio_tungstenite::tungstenite::protocol::WebSocketConfig as TungsteniteConfig;
+use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
+use tokio_tungstenite::tungstenite::protocol::{CloseFrame, WebSocketConfig as TungsteniteConfig};
 use tokio_tungstenite::{WebSocketStream, accept_async_with_config, connect_async_tls_with_config};
 
 use crate::protocol::{
@@ -1186,6 +1187,33 @@ async fn run_client_ws_session(
     .await;
 }
 
+fn ws_close_frame(reason: DisconnectReason) -> CloseFrame {
+    let code = match reason {
+        DisconnectReason::LocalClose(c)
+        | DisconnectReason::RemoteClose(c)
+        | DisconnectReason::AuthRejected(c)
+        | DisconnectReason::TransportFault(c)
+            if (1..=999).contains(&c) =>
+        {
+            CloseCode::Library(4000 + c)
+        }
+        _ => CloseCode::Normal,
+    };
+    CloseFrame {
+        code,
+        reason: Default::default(),
+    }
+}
+
+fn decode_ws_close_code(frame: Option<CloseFrame>) -> DisconnectReason {
+    match frame.map(|f| f.code) {
+        Some(CloseCode::Library(code)) if (4001..=4999).contains(&code) => {
+            DisconnectReason::RemoteClose(code - 4000)
+        }
+        _ => DisconnectReason::RemoteClose(0),
+    }
+}
+
 // Rotate past the actual winner. A continuously ready lane waits for at most two
 // other data frames. The outer select always gives control frames first refusal.
 async fn next_data(lanes: &mut [mpsc::Receiver<QueuedMessage>; 3]) -> Option<QueuedMessage> {
@@ -1260,6 +1288,8 @@ async fn run_active_ws_session<S>(
     let idle_limit = Duration::from_millis(config.idle_timeout_ms.max(1_000));
     let (mut ws_tx, mut ws_rx) = ws.split();
     let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<Message>(16);
+    let (graceful_close_tx, mut graceful_close_rx) = oneshot::channel::<CloseFrame>();
+    let (close_flushed_tx, close_flushed_rx) = oneshot::channel::<()>();
     let pending_ping: Arc<Mutex<Option<(u64, Instant)>>> = Arc::new(Mutex::new(None));
 
     let mut sub_tasks: JoinSet<DisconnectReason> = JoinSet::new();
@@ -1276,6 +1306,15 @@ async fn run_active_ws_session<S>(
             loop {
                 let (wire_msg, payload_len) = tokio::select! {
                     biased;
+                    Ok(frame) = &mut graceful_close_rx => {
+                        let _ = tokio::time::timeout(
+                            Duration::from_millis(100),
+                            ws_tx.send(Message::Close(Some(frame))),
+                        )
+                        .await;
+                        let _ = close_flushed_tx.send(());
+                        return DisconnectReason::LocalClose(0);
+                    }
                     Some(ctrl) = ctrl_rx.recv() => (ctrl, 0),
                     _ = ping_ticker.tick() => {
                         let seq = ping_seq;
@@ -1360,7 +1399,10 @@ async fn run_active_ws_session<S>(
                                 }
                             }
                         }
-                        Some(Ok(Message::Close(_))) | None => {
+                        Some(Ok(Message::Close(frame))) => {
+                            return decode_ws_close_code(frame);
+                        }
+                        None => {
                             return DisconnectReason::RemoteClose(0);
                         }
                         Some(Ok(Message::Text(_))) => {
@@ -1375,21 +1417,27 @@ async fn run_active_ws_session<S>(
         );
     }
 
-    // Coordinator: aborts BOTH reader and writer immediately on local close, driver Drop, or fault.
-    let disconnect_reason = if *shutdown_rx.borrow() {
-        DisconnectReason::LocalClose(0)
+    // Coordinator: sends bounded RFC 6455 Close frame on local close/shutdown, then aborts tasks.
+    let (disconnect_reason, send_close_frame) = if *shutdown_rx.borrow() {
+        (DisconnectReason::LocalClose(0), true)
     } else {
         tokio::select! {
-            res = close_rx.recv() => res.unwrap_or(DisconnectReason::LocalClose(0)),
-            _ = shutdown_rx.changed() => DisconnectReason::LocalClose(0),
-            done = sub_tasks.join_next() => {
-                match done {
-                    Some(Ok(reason)) => reason,
-                    _ => DisconnectReason::TransportFault(16),
-                }
-            }
+            res = close_rx.recv() => (res.unwrap_or(DisconnectReason::LocalClose(0)), true),
+            _ = shutdown_rx.changed() => (DisconnectReason::LocalClose(0), true),
+            done = sub_tasks.join_next() => match done {
+                Some(Ok(reason)) => (reason, false),
+                _ => (DisconnectReason::TransportFault(16), false),
+            },
         }
     };
+
+    if send_close_frame
+        && graceful_close_tx
+            .send(ws_close_frame(disconnect_reason))
+            .is_ok()
+    {
+        let _ = tokio::time::timeout(Duration::from_millis(120), close_flushed_rx).await;
+    }
 
     sub_tasks.shutdown().await;
     let _ = event_tx
