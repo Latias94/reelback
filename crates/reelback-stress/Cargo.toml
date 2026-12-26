@@ -39,6 +39,10 @@ name = "server_room_tick_budget"
 harness = false
 
 [[bin]]
+name = "browser_e2e_harness"
+path = "src/bin/browser_e2e_harness.rs"
+
+[[bin]]
 name = "reelback_loadgen"
 path = "src/bin/reelback_loadgen.rs"
 

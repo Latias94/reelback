@@ -1,5 +1,5 @@
 //! Pure `#![no_std]` Sans-IO state machine and background-tab visibility resilience controller
-//! backing the Wasm32 Dedicated Web Worker WebTransport driver (ADR-0003).
+//! backing the Wasm32 WebTransport and WebSocket drivers (ADR-0003).
 
 use alloc::collections::VecDeque;
 use alloc::string::String;
@@ -124,6 +124,96 @@ impl WebTransportWebConfig {
     }
 }
 
+/// Browser WebSocket limits. The browser manages TCP buffers and ping/pong.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WebSocketWebConfig {
+    /// Maximum bulk or ordered payload size in bytes.
+    pub max_reliable_message: usize,
+    /// Maximum fast payload size in bytes.
+    pub max_unreliable_payload: usize,
+    /// Preferred chunk size advertised to the host.
+    pub preferred_bulk_chunk: usize,
+    /// Shed replaceable snapshots at this WebSocket bufferedAmount threshold.
+    pub ws_backpressure_bytes: usize,
+    /// Maximum sends in flight to the Worker across all lanes.
+    pub max_outbound_commands: usize,
+    /// Inbound event capacity, also used to derive RX credits.
+    pub max_pending_events: usize,
+    /// Overall open and application handshake deadline.
+    pub handshake_timeout_ms: u32,
+    /// Minimum background duration before a foreground resync.
+    pub hidden_resync_threshold_us: u64,
+}
+
+impl Default for WebSocketWebConfig {
+    fn default() -> Self {
+        Self {
+            max_reliable_message: 256 * 1024,
+            max_unreliable_payload: 1200,
+            preferred_bulk_chunk: 16 * 1024,
+            ws_backpressure_bytes: 64 * 1024,
+            max_outbound_commands: 256,
+            max_pending_events: 4096,
+            handshake_timeout_ms: 5000,
+            hidden_resync_threshold_us: 1_500_000,
+        }
+    }
+}
+
+impl WebSocketWebConfig {
+    /// Match the native WAN snapshot threshold and tighter command capacity.
+    #[must_use]
+    pub fn wan_fallback() -> Self {
+        Self {
+            ws_backpressure_bytes: 16 * 1024,
+            max_outbound_commands: 64,
+            ..Self::default()
+        }
+    }
+
+    /// Validate wire lengths, timers and Worker queue capacities.
+    pub fn validate(&self) -> Result<(), WebTransportWebError> {
+        if self.max_reliable_message == 0
+            || self.max_unreliable_payload == 0
+            || self.max_reliable_message.max(self.max_unreliable_payload) > u32::MAX as usize - 3
+        {
+            return Err(WebTransportWebError::InvalidConfig(
+                "invalid WS payload limits",
+            ));
+        }
+        if self.max_outbound_commands == 0 || self.max_pending_events < 2 {
+            return Err(WebTransportWebError::InvalidConfig(
+                "invalid WS queue capacities",
+            ));
+        }
+        if self.handshake_timeout_ms == 0 || self.handshake_timeout_ms > i32::MAX as u32 {
+            return Err(WebTransportWebError::InvalidConfig(
+                "invalid WS handshake timeout",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Initial reliable RX credit window.
+    #[must_use]
+    pub fn initial_rx_credits(&self) -> usize {
+        (self.max_pending_events / 2).clamp(1, 256)
+    }
+
+    /// One ordered TCP stream carries all three lanes, including fast traffic.
+    #[must_use]
+    pub const fn capabilities(&self, encrypted: bool) -> TransportCapabilities {
+        TransportCapabilities {
+            unreliable: UnreliableCapability::ReliableFallback,
+            bulk: BulkCapability::ReliableOrdered,
+            reliability_owner: [ReliabilityOwner::Native; 3],
+            max_reliable_message: self.max_reliable_message,
+            encrypted,
+            native_telemetry: false,
+        }
+    }
+}
+
 /// Browser `document.visibilityState` tracked for background-tab resilience (ADR-0003).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PageVisibility {
@@ -243,6 +333,25 @@ pub enum WorkerCommand {
         /// Optional dev/LAN leaf certificate SHA-256 hashes.
         server_certificate_hashes: Vec<[u8; 32]>,
     },
+    /// Start a binary WebSocket fallback session.
+    ConnectWebSocket {
+        /// Target ws:// or wss:// URL.
+        url: String,
+        /// Reliable lane payload ceiling.
+        max_reliable_message: usize,
+        /// Fast lane payload ceiling.
+        max_unreliable_payload: usize,
+        /// Preferred bulk chunk size.
+        preferred_bulk_chunk: usize,
+        /// Backlog threshold for replaceable snapshots.
+        ws_backpressure_bytes: usize,
+        /// Overall handshake deadline.
+        handshake_timeout_ms: u32,
+        /// Reliable RX credit window.
+        initial_rx_credits: usize,
+        /// Opaque authentication payload.
+        auth_payload: Vec<u8>,
+    },
     /// Send a semantic-lane payload (`payload` transferred as `ArrayBuffer` on Wasm32).
     Send {
         /// Target semantic lane.
@@ -272,9 +381,9 @@ pub enum WorkerCommand {
 /// Event posted from `reelback_wt_worker.js` back to the Wasm32 main thread.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WorkerEvent {
-    /// WebTransport handshake and fixed `2..=4` bulk stream pool initialization succeeded.
+    /// Session handshake and stream initialization succeeded.
     Connected {
-        /// Negotiated bulk stream count (`2..=4`).
+        /// Negotiated bulk stream count (1 for WS, `2..=4`).
         bulk_streams: u8,
         /// Negotiated maximum reliable message byte length.
         max_reliable_message: usize,
@@ -306,7 +415,7 @@ pub enum WorkerEvent {
         lane: Lane,
         /// Payload size in bytes.
         bytes: usize,
-        /// `true` only if the payload was actually accepted by the underlying QUIC writer.
+        /// `true` only if the payload was actually accepted by the underlying browser transport.
         delivered: bool,
     },
     /// Worker proactively dropped replaceable snapshot(s) or oversized datagram(s).
@@ -339,11 +448,17 @@ enum SessionLifecycle {
     Closed,
 }
 
+/// Browser WebTransport state machine with a fixed bulk stream pool.
+pub type WebTransportWebCore = BrowserCore<false>;
+/// Browser WebSocket state machine with a single ordered stream.
+pub type WebSocketWebCore = BrowserCore<true>;
+
 /// Pure `#![no_std]` Sans-IO [`TransportDriver`] state machine bridging `reelback-core` and the
 /// Dedicated Web Worker message channel.
-pub struct WebTransportWebCore {
+pub struct BrowserCore<const WS: bool> {
     session_id: SessionId,
-    config: WebTransportWebConfig,
+    max_pending_events: usize,
+    max_outbound_commands: usize,
     lifecycle: SessionLifecycle,
     negotiated_bulk_streams: u8,
     capabilities: TransportCapabilities,
@@ -388,8 +503,7 @@ impl WebTransportWebCore {
             revision: 0,
         };
         let initial_rx_credits = config.initial_rx_credits();
-        let mut outbound_commands = VecDeque::new();
-        outbound_commands.push_back(WorkerCommand::Connect {
+        let command = WorkerCommand::Connect {
             url,
             bulk_streams: clamped_pool,
             max_reliable_message: config.max_reliable_message,
@@ -397,18 +511,95 @@ impl WebTransportWebCore {
             keepalive_interval_ms: config.keepalive_interval_ms,
             initial_rx_credits,
             auth_payload,
-            server_certificate_hashes: config.server_certificate_hashes.clone(),
-        });
-
-        Ok(Self {
-            session_id: SessionId::new(1, 1),
-            visibility: VisibilityResilienceController::new(config.hidden_resync_threshold_us),
-            config,
-            lifecycle: SessionLifecycle::Connecting,
-            negotiated_bulk_streams: clamped_pool,
+            server_certificate_hashes: config.server_certificate_hashes,
+        };
+        Ok(Self::new(
+            command,
             capabilities,
             limits,
-            outbound_commands,
+            clamped_pool,
+            config.max_pending_events,
+            config.max_outbound_commands,
+            config.hidden_resync_threshold_us,
+        ))
+    }
+}
+
+impl WebSocketWebCore {
+    /// Enqueue a WebSocket session. The browser validates the full URL when opening it.
+    pub fn connect(
+        url: String,
+        auth_payload: Vec<u8>,
+        config: WebSocketWebConfig,
+    ) -> Result<Self, WebTransportWebError> {
+        config.validate()?;
+        let target = url
+            .strip_prefix("wss://")
+            .or_else(|| url.strip_prefix("ws://"));
+        if target.is_none_or(|s| {
+            s.is_empty()
+                || s.starts_with(['/', '?', ':'])
+                || s.contains('#')
+                || s.contains(char::is_whitespace)
+        }) {
+            return Err(WebTransportWebError::InvalidConfig(
+                "expected ws:// or wss:// URL with a host",
+            ));
+        }
+        if auth_payload.len() > MAX_AUTH_PAYLOAD_BYTES {
+            return Err(WebTransportWebError::InvalidConfig(
+                "auth_payload exceeds MAX_AUTH_PAYLOAD_BYTES",
+            ));
+        }
+        let capabilities = config.capabilities(url.starts_with("wss://"));
+        let limits = PayloadLimits {
+            max_unreliable_payload: config.max_unreliable_payload,
+            max_reliable_message: config.max_reliable_message,
+            preferred_bulk_chunk: config.preferred_bulk_chunk,
+            revision: 0,
+        };
+        let command = WorkerCommand::ConnectWebSocket {
+            url,
+            auth_payload,
+            max_reliable_message: config.max_reliable_message,
+            max_unreliable_payload: config.max_unreliable_payload,
+            preferred_bulk_chunk: config.preferred_bulk_chunk,
+            ws_backpressure_bytes: config.ws_backpressure_bytes,
+            handshake_timeout_ms: config.handshake_timeout_ms,
+            initial_rx_credits: config.initial_rx_credits(),
+        };
+        Ok(Self::new(
+            command,
+            capabilities,
+            limits,
+            1,
+            config.max_pending_events,
+            config.max_outbound_commands,
+            config.hidden_resync_threshold_us,
+        ))
+    }
+}
+
+impl<const WS: bool> BrowserCore<WS> {
+    fn new(
+        command: WorkerCommand,
+        capabilities: TransportCapabilities,
+        limits: PayloadLimits,
+        negotiated_bulk_streams: u8,
+        max_pending_events: usize,
+        max_outbound_commands: usize,
+        hidden_resync_threshold_us: u64,
+    ) -> Self {
+        Self {
+            session_id: SessionId::new(1, 1),
+            visibility: VisibilityResilienceController::new(hidden_resync_threshold_us),
+            max_pending_events,
+            max_outbound_commands,
+            lifecycle: SessionLifecycle::Connecting,
+            negotiated_bulk_streams,
+            capabilities,
+            limits,
+            outbound_commands: VecDeque::from([command]),
             pending_events: VecDeque::new(),
             deferred_mtu: false,
             rtt_us: None,
@@ -418,7 +609,7 @@ impl WebTransportWebCore {
             in_flight_sends: 0,
             lanes: [LaneTelemetry::default(); 3],
             last_now: Timestamp::ZERO,
-        })
+        }
     }
 
     /// Assigned client [`SessionId`].
@@ -428,7 +619,7 @@ impl WebTransportWebCore {
         self.session_id
     }
 
-    /// Negotiated fixed bulk stream pool size (`2..=4`).
+    /// Negotiated stream count (1 for WS, `2..=4`).
     #[inline]
     #[must_use]
     pub const fn negotiated_bulk_streams(&self) -> u8 {
@@ -527,7 +718,7 @@ impl WebTransportWebCore {
             self.application_drops = self.application_drops.saturating_add(1);
             return Ok(PreparedSend::ShedWhileHidden);
         }
-        if self.in_flight_sends >= self.config.max_outbound_commands {
+        if self.in_flight_sends >= self.max_outbound_commands {
             return Err(SendError::WouldBlock);
         }
         Ok(PreparedSend::Dispatch)
@@ -567,12 +758,22 @@ impl WebTransportWebCore {
                 if !matches!(self.lifecycle, SessionLifecycle::Connecting) {
                     return true;
                 }
+                if WS && (max_reliable_message == 0 || max_unreliable_payload == 0) {
+                    self.fail_closed(DisconnectReason::TransportFault(6));
+                    return true;
+                }
                 self.lifecycle = SessionLifecycle::Connected;
-                self.negotiated_bulk_streams = clamp_bulk_streams(bulk_streams);
-                let effective_max_rel = max_reliable_message.min(self.config.max_reliable_message);
-                self.capabilities = self
-                    .config
-                    .capabilities(effective_max_rel, max_unreliable_payload > 0);
+                let effective_max_rel = max_reliable_message.min(self.limits.max_reliable_message);
+                self.capabilities.max_reliable_message = effective_max_rel;
+                let max_unreliable_payload = if WS {
+                    max_unreliable_payload.min(self.limits.max_unreliable_payload)
+                } else {
+                    self.negotiated_bulk_streams = clamp_bulk_streams(bulk_streams);
+                    if max_unreliable_payload == 0 {
+                        self.capabilities.unreliable = UnreliableCapability::Unsupported;
+                    }
+                    max_unreliable_payload
+                };
                 self.limits = PayloadLimits {
                     max_unreliable_payload,
                     max_reliable_message: effective_max_rel,
@@ -593,7 +794,7 @@ impl WebTransportWebCore {
                 // Enforce strict `pending_events` bound: shed `UnreliableFast` when saturated; if
                 // a reliable frame arrives with zero `UnreliableFast` headroom, fail closed cleanly
                 // rather than letting Wasm heap grow unboundedly.
-                if self.pending_events.len() >= self.config.max_pending_events {
+                if self.pending_events.len() >= self.max_pending_events {
                     if lane == Lane::UnreliableFast {
                         self.application_drops = self.application_drops.saturating_add(1);
                         return true;
@@ -634,7 +835,7 @@ impl WebTransportWebCore {
             WorkerEvent::PayloadLimitsChanged {
                 max_unreliable_payload,
             } => {
-                if max_unreliable_payload != self.limits.max_unreliable_payload {
+                if !WS && max_unreliable_payload != self.limits.max_unreliable_payload {
                     self.limits.max_unreliable_payload = max_unreliable_payload;
                     self.limits.revision = self.limits.revision.saturating_add(1);
                     self.capabilities.unreliable = if max_unreliable_payload > 0 {
@@ -648,7 +849,7 @@ impl WebTransportWebCore {
                         *limits = self.limits;
                         return true;
                     }
-                    if self.pending_events.len() >= self.config.max_pending_events {
+                    if self.pending_events.len() >= self.max_pending_events {
                         self.deferred_mtu = true;
                         return true;
                     }
@@ -716,7 +917,7 @@ impl WebTransportWebCore {
     }
 }
 
-impl TransportDriver for WebTransportWebCore {
+impl<const WS: bool> TransportDriver for BrowserCore<WS> {
     fn poll(
         &mut self,
         now: Timestamp,
@@ -755,7 +956,7 @@ impl TransportDriver for WebTransportWebCore {
 
         if self.deferred_mtu
             && self.lifecycle == SessionLifecycle::Connected
-            && self.pending_events.len() < self.config.max_pending_events
+            && self.pending_events.len() < self.max_pending_events
         {
             self.deferred_mtu = false;
             let event = TransportEvent::PayloadLimitsChanged {
@@ -818,7 +1019,7 @@ impl TransportDriver for WebTransportWebCore {
         if !matches!(self.lifecycle, SessionLifecycle::Connected) || session != self.session_id {
             return None;
         }
-        // Zero Double-ARQ: browser QUIC WebTransport handles reliability natively.
+        // Zero Double-ARQ: the browser handles reliability natively.
         Some(TransportTelemetry {
             sampled_at: self.last_now,
             smoothed_rtt_us: self.rtt_us,

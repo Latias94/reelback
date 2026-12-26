@@ -11,6 +11,11 @@ const request = '0000000a0100010200010000abcd';
 const data = '0000000310abcd';
 const reject = n => (n + 3).toString(16).padStart(8, '0') + '030193' + '61'.repeat(n);
 const golden = [request, ok, data, '20abcd', ...[0, 1, 256].map(reject)];
+const wsRequest = '01000100010000000004b0abcd';
+const wsOk = '0200010002000000000400';
+const wsReject = '035343' + '61'.repeat(256);
+const wsFrames = ['100001abcd', '100100abcd', '100200abcd'];
+golden.push(wsRequest, wsOk, wsReject, ...wsFrames);
 // Rust supplies independently encoded Web and native vectors in the integration test.
 if (process.argv.length > 2) assert.deepEqual(process.argv.slice(2), golden);
 
@@ -158,4 +163,133 @@ test('remote close preserves WebTransport closeCode', async () => {
   assert.deepEqual(f.of('disconnected'), [
     { type: 'disconnected', kind: 'remote_close', code: 0x5343 },
   ]);
+});
+
+function socketFixture(url = 'ws://example.test', transport) {
+  const posted = [], writes = [], closes = [];
+  const ws = {
+    bufferedAmount: 0,
+    send(frame) { writes.push(hex(frame)); },
+    close(code) { closes.push(code); },
+  };
+  let expire;
+  const { dispatch } = createWorkerRuntime({
+    createWebSocket(target) { assert.equal(target, url); return ws; },
+    postMessage(msg, transfer = []) {
+      if (msg.type === 'message') assert.equal(transfer[0], msg.payload);
+      posted.push(structuredClone(msg, { transfer }));
+    },
+    setTimeout(fn) { expire = fn; return 1; },
+    clearTimeout() { expire = undefined; },
+  });
+  dispatch({ type: 'connect', url, transport, initialRxCredits: 1, preferredBulkChunk: 16,
+    maxReliable: 65536, maxUnreliable: 1200, wsBackpressureBytes: 1024, authPayload: bytes('abcd').buffer });
+  assert.equal(ws.binaryType, 'arraybuffer');
+  ws.onopen();
+  assert.deepEqual(writes, [wsRequest]);
+  return { ws, posted, writes, closes, dispatch, expire: () => expire?.(),
+    feed: frame => ws.onmessage({ data: bytes(frame).buffer }),
+    send: (lane, snapshot) => dispatch({ type: 'send', lane, isReplaceableSnapshot: snapshot, payload: bytes('abcd').buffer }),
+    of: type => posted.filter(m => m.type === type) };
+}
+
+test('WS native binary frames, clamped negotiation and shared reliable FIFO', async () => {
+  const f = socketFixture('wss://example.test');
+  f.feed(wsOk);
+  f.expire();
+  assert.deepEqual(f.posted, [{ type: 'connected', bulkStreams: 1, maxReliable: 65536,
+    maxUnreliable: 1024, preferredBulkChunk: 16 }]);
+  for (const lane of [0, 1, 2]) {
+    await f.send(lane, lane === 0);
+    f.feed(wsFrames[lane]);
+  }
+  assert.deepEqual(f.writes, [wsRequest, ...wsFrames]);
+  assert.deepEqual(f.of('tx_ack').map(m => m.delivered), [true, true, true]);
+  assert.deepEqual(f.of('message').map(m => m.lane), [0, 1]);
+  f.dispatch({ type: 'rx_credit', count: 1 });
+  assert.deepEqual(f.of('message').map(m => [m.lane, hex(m.payload)]), [[0, 'abcd'], [1, 'abcd'], [2, 'abcd']]);
+  for (let i = 0; i < 4; ++i) f.feed(wsFrames[1]);
+  assert.equal(f.closes.length, 0);
+  f.feed(wsFrames[2]);
+  assert.equal(f.posted.at(-1).kind, 'transport_fault');
+  f.dispatch({ type: 'rx_credit', count: 5 });
+  assert.equal(f.of('message').length, 3);
+});
+
+test('WS sheds only replaceable fast snapshots and flushes the latest hidden payload', async () => {
+  const f = socketFixture();
+  f.feed(wsOk);
+  f.ws.bufferedAmount = 1024;
+  await f.send(0, true);
+  await f.send(0, false);
+  await f.send(1, true);
+  f.ws.bufferedAmount = 0;
+  f.dispatch({ type: 'visibility', hidden: true });
+  await f.send(0, true);
+  for (const n of ['01','02','03']) f.feed('100000' + n);
+  assert.equal(f.of('hidden_coalesced').length, 1);
+  assert.equal(f.of('message').length, 0);
+  f.dispatch({ type: 'visibility', hidden: false });
+  assert.deepEqual(f.of('message').map(m => hex(m.payload)), ['03']);
+  assert.deepEqual(f.writes, [wsRequest, '100000abcd', '100101abcd']);
+  assert.equal(f.of('app_drop').length, 2);
+  assert.deepEqual(f.of('tx_ack').map(m => m.delivered), [false, true, true, false]);
+});
+
+test('WS rejection, deadline and invalid wire messages terminate exactly once', () => {
+  for (const frame of [wsReject, '035343']) {
+    const f = socketFixture();
+    f.feed(frame);
+    f.ws.onclose({ code: 1000 });
+    assert.deepEqual(f.posted, [{ type: 'disconnected', kind: 'auth_rejected', code: 21315 }]);
+  }
+  const stalled = socketFixture();
+  stalled.expire();
+  stalled.feed(wsOk);
+  assert.deepEqual(stalled.posted, [{ type: 'disconnected', kind: 'timed_out', code: 0 }]);
+  for (const frame of ['', '0300', '030001ff', wsReject + '61', wsOk + '00', wsOk.slice(0, -2),
+    '0200020000000100000001', '0200010000000000000001', '0200010000000100000000', wsFrames[1]]) {
+    const f = socketFixture();
+    f.feed(frame);
+    assert.equal(f.posted.at(-1).kind, 'transport_fault');
+  }
+  for (const frame of [null, '10', '100300', '100108', wsOk, '100000' + '00'.repeat(1025), '100200' + '00'.repeat(65537)]) {
+    const f = socketFixture();
+    f.feed(wsOk);
+    if (frame === null) f.ws.onmessage({ data: 'text' });
+    else f.feed(frame);
+    assert.equal(f.posted.at(-1).kind, 'transport_fault');
+  }
+});
+
+test('WT and WS post-connect AUTH reason preserves the full u16 and rejects malformed numbers', async () => {
+  for (const [reason, auth] of [['AUTH:0', 0], ['AUTH:21315', 21315], ['AUTH:65535', 65535],
+    ['AUTH:65536'], ['AUTH:-1'], ['AUTH:'], ['AUTH:12x'], ['AUTH:1.2'], ['AUTH: 1'], [undefined]]) {
+    const wt = fixture(), ws = socketFixture();
+    await wt.connected;
+    ws.feed(wsOk);
+    wt.resolveClosed({ closeCode: 900, reason });
+    ws.ws.onclose({ code: 4900, reason });
+    await settle();
+    for (const f of [wt, ws]) {
+      assert.deepEqual(f.of('disconnected'), [{ type: 'disconnected',
+        kind: auth === undefined ? 'remote_close' : 'auth_rejected', code: auth ?? 900 }]);
+    }
+  }
+});
+
+test('WS RFC 6455 and application close mapping', () => {
+  for (const [code, kind, expected, reason] of [[1000,'remote_close',0,'AUTH:1'], [4000,'remote_close',0],
+    [4000,'auth_rejected',409,'AUTH:409'], [4001,'remote_close',1], [4999,'remote_close',999],
+    [1002,'transport_fault',15], [1006,'transport_fault',1], [5000,'transport_fault',1,'AUTH:409']]) {
+    const f = socketFixture();
+    f.ws.onclose({ code, reason });
+    assert.deepEqual(f.posted, [{ type: 'disconnected', kind, code: expected }]);
+  }
+  for (const [code, expected] of [[0,1000], [1,4001], [999,4999], [1000,1000]]) {
+    const f = socketFixture('https://example.test', 'websocket');
+    f.feed(wsOk);
+    f.dispatch({ type: 'disconnect', code });
+    assert.deepEqual(f.closes, [expected]);
+  }
 });

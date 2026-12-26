@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Real Headless Chromium <-> Native Rust WebTransport 3-Lane E2E Verification.
+// Real Headless Chromium <-> Native Rust WebTransport and WebSocket 3-Lane E2E Verification.
 //
 // Uses zero external npm dependencies (Node.js 22+ built-in WebSocket + fetch + Chrome DevTools Protocol).
 // Verifies:
@@ -10,7 +10,7 @@
 //    - Lane 0 (`UnreliableFast`): QUIC datagrams
 //    - Lane 1 (`ReliableBulk`): 32 KiB payload over fixed long-lived bulk stream pool
 //    - Lane 2 (`ReliableOrdered`): ordered control messages
-// 4. Clean disconnect propagation to native server.
+// 4. Dead QUIC endpoint -> WS fallback, post-connect auth rejection and normal close.
 
 import { spawn } from "node:child_process";
 import fs from "node:fs";
@@ -53,17 +53,126 @@ function findChromiumBinary() {
   return null;
 }
 
-async function startStaticPageServer(workerJsPath, wtUrl, certUrl) {
+// Serialized into the test page. Each attempt owns a fresh, single-session Worker.
+async function runBrowserTest({ wt_url, cert_url, dead_wt_url, ws_url }) {
+  const certResp = await fetch(cert_url);
+  if (!certResp.ok) throw new Error("cert-hash HTTP " + certResp.status);
+  const cert = await certResp.json();
+  if (cert.sha256_bytes.length !== 32) throw new Error("invalid certificate digest");
+  const result = { crossOriginIsolated: self.crossOriginIsolated, certValidDays: cert.valid_days };
+  const encode = text => new TextEncoder().encode(text);
+  let worker;
+  function waitFor(type, lane) {
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error("timeout waiting for " + type)), 10000);
+      function onMessage({ data }) {
+        const interrupted = data.type === "disconnected" && (type === "connected" || type === "message");
+        if (!interrupted && (data.type !== type || (lane != null && data.lane !== lane))) return;
+        clearTimeout(timer);
+        worker.removeEventListener("message", onMessage);
+        if (data.type === "disconnected" && type === "message") reject(new Error(JSON.stringify(data)));
+        else resolve(data);
+      }
+      worker.addEventListener("message", onMessage);
+    });
+  }
+  async function dial(urls) {
+    for (const url of urls) {
+      worker?.terminate();
+      worker = new Worker("/worker.js");
+      const wt = url.startsWith("https://");
+      let options;
+      worker.onmessage = ({ data }) => {
+        if (data.type === "__wt_opts") options = data;
+      };
+      const handshake = waitFor("connected");
+      const authPayload = encode("chromium-e2e-token").buffer;
+      const hashes = wt ? [new Uint8Array(cert.sha256_bytes).buffer] : [];
+      worker.postMessage({
+        type: "connect", url, authPayload, bulkStreams: 2, maxReliable: 256 * 1024,
+        maxUnreliable: 1200, preferredBulkChunk: 16 * 1024, wsBackpressureBytes: 16 * 1024,
+        keepaliveIntervalMs: 1000, handshakeTimeoutMs: url === dead_wt_url ? 1800 : 8000,
+        initialRxCredits: 64, serverCertificateHashes: hashes,
+      }, [authPayload, ...hashes]);
+      const event = await handshake;
+      const pinned = options?.url === url && options.allowPooling === false && options.hasHashes;
+      if (event.type === "connected") {
+        if (wt) result.allowPoolingForcedFalse = pinned;
+        return { ...event, url };
+      }
+      if (!pinned || !["transport_fault", "timed_out"].includes(event.kind)) {
+        throw new Error("unexpected handshake failure " + JSON.stringify(event));
+      }
+      if (url === dead_wt_url) result.deadWtFailure = event.kind;
+    }
+    throw new Error("no transport connected");
+  }
+  function send(lane, bytes) {
+    const payload = bytes.slice().buffer;
+    worker.postMessage({ type: "send", lane, payload, isReplaceableSnapshot: false }, [payload]);
+  }
+  async function echoes() {
+    const payloads = [encode("lane0-fast-ping"), Uint8Array.from({ length: 32 * 1024 }, (_, i) => i * 37),
+      encode("lane2-ordered-control-rpc")];
+    const [fastEchoOk, bulkEchoOk, orderedEchoOk] = await Promise.all(payloads.map(async (bytes, lane) => {
+      const echo = waitFor("message", lane);
+      send(lane, bytes);
+      const received = new Uint8Array((await echo).payload);
+      worker.postMessage(lane === 0 ? "fast_ack" : { type: "rx_credit", count: 1 });
+      return received.length === bytes.length && received.every((v, i) => v === bytes[i]);
+    }));
+    return { fastEchoOk, bulkEchoOk, orderedEchoOk };
+  }
+  async function close(code) {
+    const closing = waitFor("disconnected");
+    worker.postMessage({ type: "disconnect", code });
+    const event = await closing;
+    return event.kind === "local_close" && event.code === code;
+  }
+  try {
+    const wt = await dial([wt_url]);
+    result.connectedBulkStreams = wt.bulkStreams;
+    result.maxUnreliable = wt.maxUnreliable;
+    Object.assign(result, await echoes());
+    result.cleanCloseOk = await close(0);
+
+    const ws = await dial([dead_wt_url, ws_url]);
+    result.fallbackOk = ws.url === ws_url && ws.bulkStreams === 1 && ws.maxUnreliable === 1200;
+    result.ws = await echoes();
+    const rejected = waitFor("disconnected");
+    send(2, encode("trigger-auth-reject"));
+    result.authClose = await rejected;
+
+    await dial([ws_url]);
+    // Keep the Worker alive until the socket has finished closing on the wire.
+    const wireClose = waitFor("__ws_closed");
+    const [localClose] = await Promise.all([close(7), wireClose]);
+    result.ws.cleanCloseOk = localClose;
+    return result;
+  } finally {
+    worker?.terminate();
+  }
+}
+
+async function startStaticPageServer(workerJsPath, info) {
   const workerJs = fs.readFileSync(workerJsPath, "utf8");
   const spyPrefix = `
 const __OrigWT = self.WebTransport;
 self.WebTransport = function(url, opts) {
+  const transport = new __OrigWT(url, opts);
   self.postMessage({
     type: "__wt_opts",
+    url,
     allowPooling: opts && opts.allowPooling,
     hasHashes: Boolean(opts && opts.serverCertificateHashes && opts.serverCertificateHashes.length === 1),
   });
-  return new __OrigWT(url, opts);
+  return transport;
+};
+const __OrigWS = self.WebSocket;
+self.WebSocket = function(url) {
+  const ws = new __OrigWS(url);
+  ws.addEventListener("close", () => self.postMessage({ type: "__ws_closed" }));
+  return ws;
 };
 `;
   const servedWorkerJs = spyPrefix + "\n" + workerJs;
@@ -72,102 +181,7 @@ self.WebTransport = function(url, opts) {
 <html><head><meta charset="utf-8"><title>Reelback WebTransport E2E</title></head>
 <body>
 <script>
-window.__runE2E = async () => {
-  const result = {
-    crossOriginIsolated: Boolean(self.crossOriginIsolated),
-    certValidDays: 0,
-    allowPoolingForcedFalse: false,
-    connectedBulkStreams: 0,
-    maxUnreliable: 0,
-    fastEchoOk: false,
-    bulkEchoOk: false,
-    orderedEchoOk: false,
-    cleanCloseOk: false,
-  };
-
-  // 1. Fetch cert hash from CertBootstrapServer (exercises CORS from different localhost port).
-  const certResp = await fetch(${JSON.stringify(certUrl)});
-  if (!certResp.ok) throw new Error("cert-hash HTTP " + certResp.status);
-  const certJson = await certResp.json();
-  result.certValidDays = certJson.valid_days;
-  const certHashBytes = new Uint8Array(certJson.sha256_bytes);
-  if (certHashBytes.byteLength !== 32) throw new Error("expected 32-byte sha256_bytes");
-
-  // 2. Spawn Dedicated Web Worker from same-origin /worker.js (zero COOP/COEP headers!).
-  const worker = new Worker("/worker.js");
-
-  const waitMsg = (predicate, label, timeoutMs = 10000) => new Promise((resolve, reject) => {
-    const timer = setTimeout(() => reject(new Error("timeout waiting for " + label)), timeoutMs);
-    const onMsg = (ev) => {
-      const data = ev.data;
-      if (data && data.type === "__wt_opts") {
-        result.allowPoolingForcedFalse = (data.allowPooling === false && data.hasHashes === true);
-        return;
-      }
-      if (predicate(data)) {
-        clearTimeout(timer);
-        worker.removeEventListener("message", onMsg);
-        resolve(data);
-      }
-    };
-    worker.addEventListener("message", onMsg);
-  });
-
-  const connectedPromise = waitMsg((d) => d && (d.type === "connected" || d.type === "disconnected"), "connected");
-  const auth = new TextEncoder().encode("chromium-e2e-token");
-  worker.postMessage({
-    type: "connect",
-    url: ${JSON.stringify(wtUrl)},
-    authPayload: auth.buffer,
-    bulkStreams: 2,
-    maxReliable: 256 * 1024,
-    preferredBulkChunk: 16 * 1024,
-    keepaliveIntervalMs: 1000,
-    handshakeTimeoutMs: 8000,
-    initialRxCredits: 64,
-    serverCertificateHashes: [certHashBytes.buffer],
-  }, [auth.buffer, certHashBytes.buffer]);
-
-  const conn = await connectedPromise;
-  if (conn.type !== "connected") {
-    throw new Error("worker failed to connect: " + JSON.stringify(conn));
-  }
-  result.connectedBulkStreams = conn.bulkStreams;
-  result.maxUnreliable = conn.maxUnreliable;
-
-  // 3. Send & verify echo on ALL 3 lanes (0=Fast, 1=Bulk 32 KiB, 2=Ordered).
-  const fastPayload = new TextEncoder().encode("lane0-fast-datagram-ping");
-  const bulkPayload = new Uint8Array(32 * 1024);
-  for (let i = 0; i < bulkPayload.length; i++) bulkPayload[i] = (i * 37) & 0xff;
-  const ordPayload = new TextEncoder().encode("lane2-ordered-control-rpc");
-
-  const fastPromise = waitMsg((d) => d && d.type === "message" && d.lane === 0, "lane0 echo");
-  const bulkPromise = waitMsg((d) => d && d.type === "message" && d.lane === 1, "lane1 bulk echo");
-  const ordPromise = waitMsg((d) => d && d.type === "message" && d.lane === 2, "lane2 ordered echo");
-
-  const fCopy = fastPayload.slice();
-  const bCopy = bulkPayload.slice();
-  const oCopy = ordPayload.slice();
-  worker.postMessage({ type: "send", lane: 0, payload: fCopy.buffer, isReplaceableSnapshot: false }, [fCopy.buffer]);
-  worker.postMessage({ type: "send", lane: 1, payload: bCopy.buffer, isReplaceableSnapshot: false }, [bCopy.buffer]);
-  worker.postMessage({ type: "send", lane: 2, payload: oCopy.buffer, isReplaceableSnapshot: false }, [oCopy.buffer]);
-
-  const [fRes, bRes, oRes] = await Promise.all([fastPromise, bulkPromise, ordPromise]);
-  const fGot = new Uint8Array(fRes.payload);
-  const bGot = new Uint8Array(bRes.payload);
-  const oGot = new Uint8Array(oRes.payload);
-
-  result.fastEchoOk = (fGot.length === fastPayload.length && fGot.every((v, i) => v === fastPayload[i]));
-  result.bulkEchoOk = (bGot.length === bulkPayload.length && bGot.every((v, i) => v === bulkPayload[i]));
-  result.orderedEchoOk = (oGot.length === ordPayload.length && oGot.every((v, i) => v === ordPayload[i]));
-
-  const discPromise = waitMsg((d) => d && d.type === "disconnected", "clean disconnect");
-  worker.postMessage({ type: "disconnect", code: 0 });
-  const disc = await discPromise;
-  result.cleanCloseOk = (disc.kind === "local_close");
-  worker.terminate();
-  return result;
-};
+window.__runE2E = () => (${runBrowserTest})(${JSON.stringify(info)});
 </script>
 </body></html>`;
 
@@ -193,7 +207,7 @@ class CdpClient {
     this.pending = new Map();
     this.ready = new Promise((resolve, reject) => {
       this.ws.addEventListener("open", resolve);
-      this.ws.addEventListener("error", reject);
+      this.ws.addEventListener("error", event => reject(new Error("CDP connection failed: " + event.message, { cause: event.error })));
     });
     this.ws.addEventListener("message", (ev) => {
       const msg = JSON.parse(String(ev.data));
@@ -223,125 +237,134 @@ async function main() {
     console.error("ERROR: Chromium binary not found (set CHROME_PATH or install Playwright Chromium).");
     process.exit(1);
   }
-  console.log("[1/4] Building and starting native wt_e2e_harness...");
-  const cargoArgs = ["run", "-p", "reelback-webtransport-native", "--example", "wt_e2e_harness"];
+  console.log("[1/4] Building and starting native browser_e2e_harness...");
+  const cargoArgs = ["run", "-p", "reelback-stress", "--bin", "browser_e2e_harness"];
   const harness = spawn("cargo", cargoArgs, {
     cwd: ROOT,
     env: process.env,
     stdio: ["ignore", "pipe", "pipe"],
   });
 
+  const harnessExit = new Promise(resolve => harness.once("exit", resolve));
   let harnessStderr = "";
   harness.stderr.on("data", (chunk) => { harnessStderr += chunk.toString("utf8"); });
 
-  const info = await new Promise((resolve, reject) => {
-    let buf = "";
-    const timer = setTimeout(() => reject(new Error("wt_e2e_harness startup timeout\n" + harnessStderr)), 60000);
-    harness.stdout.on("data", (chunk) => {
-      buf += chunk.toString("utf8");
-      const nl = buf.indexOf("\n");
-      if (nl !== -1) {
-        clearTimeout(timer);
-        try { resolve(JSON.parse(buf.slice(0, nl).trim())); }
-        catch (e) { reject(e); }
-      }
-    });
-    harness.on("exit", (code) => {
-      clearTimeout(timer);
-      reject(new Error(`wt_e2e_harness exited early (${code}): ${harnessStderr}`));
-    });
-  });
-  console.log("  Native harness ready:", info);
-
-  const workerJsPath = path.join(ROOT, "crates", "reelback-webtransport-web", "js", "reelback_wt_worker.js");
-  const { server: pageServer, url: pageUrl } = await startStaticPageServer(workerJsPath, info.wt_url, info.cert_url);
-
-  const userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), "reelback-wt-chrome-"));
-  console.log("[2/4] Launching Headless Chromium via CDP...");
-  const chrome = spawn(chromeBin, [
-    "--headless=new",
-    "--remote-debugging-port=0",
-    "--no-first-run",
-    "--no-default-browser-check",
-    "--disable-gpu",
-    `--user-data-dir=${userDataDir}`,
-    "about:blank",
-  ], { stdio: ["ignore", "ignore", "pipe"] });
-
-  const cdpWsUrl = await new Promise((resolve, reject) => {
-    let errBuf = "";
-    const timer = setTimeout(() => reject(new Error("Chromium CDP timeout:\n" + errBuf)), 20000);
-    chrome.stderr.on("data", (chunk) => {
-      errBuf += chunk.toString("utf8");
-      const m = errBuf.match(/DevTools listening on (ws:\/\/[^\s]+)/);
-      if (m) {
-        clearTimeout(timer);
-        resolve(m[1]);
-      }
-    });
-    chrome.on("exit", (code) => {
-      clearTimeout(timer);
-      reject(new Error(`Chromium exited early (${code}):\n${errBuf}`));
-    });
-  });
-
-  let cdpBrowser = null;
-  let cdpPage = null;
   try {
-    cdpBrowser = new CdpClient(cdpWsUrl);
-    const { targetId } = await cdpBrowser.send("Target.createTarget", { url: pageUrl });
-    const port = new URL(cdpWsUrl).port;
-    const listResp = await fetch(`http://127.0.0.1:${port}/json/list`);
-    const targets = await listResp.json();
-    const pageTarget = targets.find((t) => t.id === targetId);
-    if (!pageTarget || !pageTarget.webSocketDebuggerUrl) {
-      throw new Error("Could not find page CDP WebSocket URL");
-    }
-    cdpPage = new CdpClient(pageTarget.webSocketDebuggerUrl);
-    await cdpPage.send("Page.enable");
-    await cdpPage.send("Runtime.enable");
-
-    // Wait briefly for page script definition, then invoke window.__runE2E().
-    await new Promise((r) => setTimeout(r, 400));
-    console.log("[3/4] Running WebTransport 3-lane E2E inside real Chromium Dedicated Worker...");
-    const evalRes = await cdpPage.send("Runtime.evaluate", {
-      expression: "window.__runE2E()",
-      awaitPromise: true,
-      returnByValue: true,
+    const info = await new Promise((resolve, reject) => {
+      let buf = "";
+      const timer = setTimeout(() => reject(new Error("browser_e2e_harness startup timeout\n" + harnessStderr)), 600000);
+      harness.stdout.on("data", (chunk) => {
+        buf += chunk.toString("utf8");
+        const nl = buf.indexOf("\n");
+        if (nl !== -1) {
+          clearTimeout(timer);
+          try { resolve(JSON.parse(buf.slice(0, nl).trim())); }
+          catch (e) { reject(e); }
+        }
+      });
+      harness.on("exit", (code) => {
+        clearTimeout(timer);
+        reject(new Error(`browser_e2e_harness exited early (${code}): ${harnessStderr}`));
+      });
     });
-    if (evalRes.exceptionDetails) {
-      throw new Error("Browser E2E exception: " + JSON.stringify(evalRes.exceptionDetails, null, 2));
-    }
-    const res = evalRes.result.value;
-    console.log("[4/4] Browser E2E result:", JSON.stringify(res));
+    console.log("  Native harness ready:", info);
 
-    const checks = [
-      ["crossOriginIsolated === false (zero COOP/COEP)", res.crossOriginIsolated === false],
-      ["certValidDays === 14", res.certValidDays === 14],
-      ["allowPooling === false + serverCertificateHashes", res.allowPoolingForcedFalse === true],
-      ["connectedBulkStreams === 2", res.connectedBulkStreams === 2],
-      ["maxUnreliable > 0", res.maxUnreliable > 0],
-      ["Lane 0 UnreliableFast datagram echo", res.fastEchoOk === true],
-      ["Lane 1 ReliableBulk 32 KiB stream echo", res.bulkEchoOk === true],
-      ["Lane 2 ReliableOrdered stream echo", res.orderedEchoOk === true],
-      ["clean close", res.cleanCloseOk === true],
-    ];
-    let failed = false;
-    for (const [label, ok] of checks) {
-      console.log(`  [${ok ? "PASS" : "FAIL"}] ${label}`);
-      if (!ok) failed = true;
+    const workerJsPath = path.join(ROOT, "crates", "reelback-webtransport-web", "js", "reelback_wt_worker.js");
+    const { server: pageServer, url: pageUrl } = await startStaticPageServer(workerJsPath, info);
+
+    const userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), "reelback-wt-chrome-"));
+    console.log("[2/4] Launching Headless Chromium via CDP...");
+    const chrome = spawn(chromeBin, [
+      "--headless=new",
+      "--remote-debugging-port=0",
+      "--no-first-run",
+      "--no-default-browser-check",
+      "--disable-gpu",
+      `--user-data-dir=${userDataDir}`,
+      "about:blank",
+    ], { stdio: ["ignore", "ignore", "pipe"] });
+
+    let cdpBrowser = null;
+    let cdpPage = null;
+    try {
+      const cdpWsUrl = await new Promise((resolve, reject) => {
+        let errBuf = "";
+        const timer = setTimeout(() => reject(new Error("Chromium CDP timeout:\n" + errBuf)), 20000);
+        chrome.stderr.on("data", (chunk) => {
+          errBuf += chunk.toString("utf8");
+          const m = errBuf.match(/DevTools listening on (ws:\/\/[^\s]+)/);
+          if (m) {
+            clearTimeout(timer);
+            resolve(m[1]);
+          }
+        });
+        chrome.on("exit", (code) => {
+          clearTimeout(timer);
+          reject(new Error(`Chromium exited early (${code}):\n${errBuf}`));
+        });
+      });
+
+      cdpBrowser = new CdpClient(cdpWsUrl);
+      const { targetId } = await cdpBrowser.send("Target.createTarget", { url: pageUrl });
+      const port = new URL(cdpWsUrl).port;
+      const listResp = await fetch(`http://127.0.0.1:${port}/json/list`);
+      const targets = await listResp.json();
+      const pageTarget = targets.find((t) => t.id === targetId);
+      if (!pageTarget || !pageTarget.webSocketDebuggerUrl) {
+        throw new Error("Could not find page CDP WebSocket URL");
+      }
+      cdpPage = new CdpClient(pageTarget.webSocketDebuggerUrl);
+      await cdpPage.send("Page.enable");
+      await cdpPage.send("Runtime.enable");
+
+      // Wait briefly for page script definition, then invoke window.__runE2E().
+      await new Promise((r) => setTimeout(r, 400));
+      console.log("[3/4] Running WebTransport and WT -> WS fallback E2E inside real Chromium Dedicated Worker...");
+      const evalRes = await cdpPage.send("Runtime.evaluate", {
+        expression: "window.__runE2E()",
+        awaitPromise: true,
+        returnByValue: true,
+      });
+      if (evalRes.exceptionDetails) {
+        throw new Error("Browser E2E exception: " + JSON.stringify(evalRes.exceptionDetails, null, 2));
+      }
+      const res = evalRes.result.value;
+      console.log("[4/4] Browser E2E result:", JSON.stringify(res));
+
+      const exit = await Promise.race([harnessExit, new Promise(resolve => setTimeout(resolve, 5000, "timeout").unref())]);
+      const checks = [
+        ["crossOriginIsolated === false (zero COOP/COEP)", res.crossOriginIsolated === false],
+        ["certValidDays === 14", res.certValidDays === 14],
+        ["allowPooling === false + serverCertificateHashes", res.allowPoolingForcedFalse === true],
+        ["connectedBulkStreams === 2", res.connectedBulkStreams === 2],
+        ["maxUnreliable > 0", res.maxUnreliable > 0],
+        ["Lane 0 UnreliableFast datagram echo", res.fastEchoOk === true],
+        ["Lane 1 ReliableBulk 32 KiB stream echo", res.bulkEchoOk === true],
+        ["Lane 2 ReliableOrdered stream echo", res.orderedEchoOk === true],
+        ["clean close", res.cleanCloseOk === true],
+        ["Dead WT -> WS automatic fallback", Boolean(res.deadWtFailure) && res.fallbackOk],
+        ["WS Lane 0 fast echo", res.ws.fastEchoOk],
+        ["WS Lane 1 bulk 32 KiB echo", res.ws.bulkEchoOk],
+        ["WS Lane 2 ordered echo", res.ws.orderedEchoOk],
+        ["WS post-connect AuthRejected(0x5343)", res.authClose.kind === "auth_rejected" && res.authClose.code === 21315],
+        ["WS clean close confirmed by native peer", res.ws.cleanCloseOk && exit === 0],
+      ];
+      let failed = false;
+      for (const [label, ok] of checks) {
+        console.log(`  [${ok ? "PASS" : "FAIL"}] ${label}`);
+        if (!ok) failed = true;
+      }
+      if (failed) throw new Error("browser checks failed, harness exit " + exit + " " + harnessStderr);
+      console.log("browser_wt_e2e.mjs: OK (real Headless Chromium <-> Native WT and WS fallback passed)");
+    } finally {
+      if (cdpPage) cdpPage.close();
+      if (cdpBrowser) cdpBrowser.close();
+      chrome.kill();
+      pageServer.close();
+      try { fs.rmSync(userDataDir, { recursive: true, force: true, maxRetries: 5 }); } catch (_) {}
     }
-    if (failed) process.exit(1);
-    console.log("browser_wt_e2e.mjs: OK (real Headless Chromium <-> Native QUIC WebTransport 3-lane E2E passed)");
   } finally {
-    if (cdpPage) cdpPage.close();
-    if (cdpBrowser) cdpBrowser.close();
-    chrome.kill();
-    harness.kill();
-    pageServer.close();
-    setTimeout(() => {
-      try { fs.rmSync(userDataDir, { recursive: true, force: true }); } catch (_) {}
-    }, 300);
+    if (harness.exitCode === null) harness.kill();
   }
 }
 

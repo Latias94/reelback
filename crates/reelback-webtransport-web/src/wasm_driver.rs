@@ -1,4 +1,4 @@
-//! Wasm32 browser [`WebTransportWebDriver`] binding [`WebTransportWebCore`] to the embedded
+//! Wasm32 WebTransport and WebSocket drivers binding their Sans-IO cores to the embedded
 //! zero-COOP/COEP Dedicated Web Worker using `Transferable` `ArrayBuffer` `postMessage` (ADR-0003).
 
 use alloc::boxed::Box;
@@ -20,17 +20,22 @@ use web_sys::{Blob, BlobPropertyBag, MessageEvent, Url, Worker, WorkerOptions, W
 
 use crate::WORKER_SCRIPT_SOURCE;
 use crate::state::{
-    PageVisibility, PreparedSend, WebTransportWebConfig, WebTransportWebCore, WebTransportWebError,
-    WorkerCommand, WorkerEvent,
+    BrowserCore, PageVisibility, PreparedSend, WebSocketWebConfig, WebSocketWebCore,
+    WebTransportWebConfig, WebTransportWebCore, WebTransportWebError, WorkerCommand, WorkerEvent,
 };
 
-/// Browser Wasm32 WebTransport [`TransportDriver`] backed by a Dedicated Web Worker.
+/// WebTransport client with a dedicated QUIC session.
+pub type WebTransportWebDriver = BrowserDriver<false>;
+/// WebSocket client with a single ordered connection.
+pub type WebSocketWebDriver = BrowserDriver<true>;
+
+/// Browser Wasm32 [`TransportDriver`] backed by a Dedicated Web Worker.
 ///
 /// Intentionally `!Send` (permitted by `reelback_core::TransportDriver`) so browser DOM/Worker
 /// handles live directly on the Wasm32 main thread with zero `SharedArrayBuffer` or COOP/COEP
 /// headers.
-pub struct WebTransportWebDriver {
-    core: Rc<RefCell<WebTransportWebCore>>,
+pub struct BrowserDriver<const WS: bool> {
+    core: Rc<RefCell<BrowserCore<WS>>>,
     worker: Worker,
     blob_url: Option<String>,
     _on_message: Closure<dyn FnMut(MessageEvent)>,
@@ -38,13 +43,44 @@ pub struct WebTransportWebDriver {
     _on_message_error: Closure<dyn FnMut(MessageEvent)>,
 }
 
-impl WebTransportWebDriver {
-    /// Connects by spawning the embedded [`WORKER_SCRIPT_SOURCE`] as a `Blob` Dedicated Web Worker.
-    pub fn connect(
-        url: String,
-        auth_payload: Vec<u8>,
-        config: WebTransportWebConfig,
-    ) -> Result<Self, WebTransportWebError> {
+macro_rules! browser_constructors {
+    ($driver:ty, $core:ty, $config:ty) => {
+        impl $driver {
+            /// Spawn the embedded Worker from a Blob URL.
+            pub fn connect(
+                url: String,
+                auth_payload: Vec<u8>,
+                config: $config,
+            ) -> Result<Self, WebTransportWebError> {
+                Self::spawn_embedded(<$core>::connect(url, auth_payload, config)?)
+            }
+
+            /// Use a caller-hosted same-origin script for CSP policies that disallow Blob URLs.
+            pub fn connect_with_worker_url(
+                worker_script_url: &str,
+                url: String,
+                auth_payload: Vec<u8>,
+                config: $config,
+            ) -> Result<Self, WebTransportWebError> {
+                Self::spawn_with_script_url(
+                    worker_script_url,
+                    None,
+                    <$core>::connect(url, auth_payload, config)?,
+                )
+            }
+        }
+    };
+}
+
+browser_constructors!(
+    WebTransportWebDriver,
+    WebTransportWebCore,
+    WebTransportWebConfig
+);
+browser_constructors!(WebSocketWebDriver, WebSocketWebCore, WebSocketWebConfig);
+
+impl<const WS: bool> BrowserDriver<WS> {
+    fn spawn_embedded(core: BrowserCore<WS>) -> Result<Self, WebTransportWebError> {
         let parts = Array::of1(&JsValue::from_str(WORKER_SCRIPT_SOURCE));
         let bag = BlobPropertyBag::new();
         bag.set_type("text/javascript");
@@ -52,13 +88,7 @@ impl WebTransportWebDriver {
             .map_err(|e| WebTransportWebError::BrowserError(js_err(e)))?;
         let blob_url = Url::create_object_url_with_blob(&blob)
             .map_err(|e| WebTransportWebError::BrowserError(js_err(e)))?;
-        match Self::spawn_with_script_url(
-            &blob_url,
-            Some(blob_url.clone()),
-            url,
-            auth_payload,
-            config,
-        ) {
+        match Self::spawn_with_script_url(&blob_url, Some(blob_url.clone()), core) {
             Ok(driver) => Ok(driver),
             Err(err) => {
                 let _ = Url::revoke_object_url(&blob_url);
@@ -67,25 +97,11 @@ impl WebTransportWebDriver {
         }
     }
 
-    /// Connects using a caller-hosted same-origin worker script URL (for strict CSP environments
-    /// that disallow `blob:` workers).
-    pub fn connect_with_worker_url(
-        worker_script_url: &str,
-        url: String,
-        auth_payload: Vec<u8>,
-        config: WebTransportWebConfig,
-    ) -> Result<Self, WebTransportWebError> {
-        Self::spawn_with_script_url(worker_script_url, None, url, auth_payload, config)
-    }
-
     fn spawn_with_script_url(
         script_url: &str,
         blob_url: Option<String>,
-        url: String,
-        auth_payload: Vec<u8>,
-        config: WebTransportWebConfig,
+        core_inner: BrowserCore<WS>,
     ) -> Result<Self, WebTransportWebError> {
-        let core_inner = WebTransportWebCore::connect(url, auth_payload, config)?;
         let opts = WorkerOptions::new();
         opts.set_type(WorkerType::Classic);
         let worker = Worker::new_with_options(script_url, &opts)
@@ -180,7 +196,7 @@ impl WebTransportWebDriver {
     }
 }
 
-impl Drop for WebTransportWebDriver {
+impl<const WS: bool> Drop for BrowserDriver<WS> {
     fn drop(&mut self) {
         let _ = post_worker_command(&self.worker, &WorkerCommand::Disconnect { code: 0 });
         self.worker.set_onmessage(None);
@@ -193,7 +209,7 @@ impl Drop for WebTransportWebDriver {
     }
 }
 
-impl TransportDriver for WebTransportWebDriver {
+impl<const WS: bool> TransportDriver for BrowserDriver<WS> {
     fn poll(
         &mut self,
         now: Timestamp,
@@ -313,21 +329,22 @@ fn post_worker_command(worker: &Worker, cmd: &WorkerCommand) -> Result<(), WebTr
     match cmd {
         WorkerCommand::Connect {
             url,
-            bulk_streams,
             max_reliable_message,
             preferred_bulk_chunk,
-            keepalive_interval_ms,
             initial_rx_credits,
             auth_payload,
-            server_certificate_hashes,
+            ..
+        }
+        | WorkerCommand::ConnectWebSocket {
+            url,
+            max_reliable_message,
+            preferred_bulk_chunk,
+            initial_rx_credits,
+            auth_payload,
+            ..
         } => {
             set_prop(&obj, "type", &JsValue::from_str("connect"))?;
             set_prop(&obj, "url", &JsValue::from_str(url))?;
-            set_prop(
-                &obj,
-                "bulkStreams",
-                &JsValue::from_f64(f64::from(*bulk_streams)),
-            )?;
             set_prop(
                 &obj,
                 "maxReliable",
@@ -340,28 +357,61 @@ fn post_worker_command(worker: &Worker, cmd: &WorkerCommand) -> Result<(), WebTr
             )?;
             set_prop(
                 &obj,
-                "keepaliveIntervalMs",
-                &JsValue::from_f64(f64::from(*keepalive_interval_ms)),
-            )?;
-            set_prop(
-                &obj,
                 "initialRxCredits",
                 &JsValue::from_f64(*initial_rx_credits as f64),
             )?;
-
-            let auth_u8 = Uint8Array::from(auth_payload.as_slice());
-            let auth_buf = auth_u8.buffer();
+            let auth_buf = Uint8Array::from(auth_payload.as_slice()).buffer();
             set_prop(&obj, "authPayload", &auth_buf)?;
             transfer.push(&auth_buf);
-
-            let hashes_arr = Array::new();
-            for h in server_certificate_hashes {
-                let h_u8 = Uint8Array::from(h.as_slice());
-                let h_buf = h_u8.buffer();
-                hashes_arr.push(&h_buf);
-                transfer.push(&h_buf);
+            if let WorkerCommand::Connect {
+                bulk_streams,
+                keepalive_interval_ms,
+                server_certificate_hashes,
+                ..
+            } = cmd
+            {
+                set_prop(
+                    &obj,
+                    "bulkStreams",
+                    &JsValue::from_f64(f64::from(*bulk_streams)),
+                )?;
+                set_prop(
+                    &obj,
+                    "keepaliveIntervalMs",
+                    &JsValue::from_f64(f64::from(*keepalive_interval_ms)),
+                )?;
+                let hashes_arr = Array::new();
+                for h in server_certificate_hashes {
+                    let h_u8 = Uint8Array::from(h.as_slice());
+                    let h_buf = h_u8.buffer();
+                    hashes_arr.push(&h_buf);
+                    transfer.push(&h_buf);
+                }
+                set_prop(&obj, "serverCertificateHashes", &hashes_arr)?;
+            } else if let WorkerCommand::ConnectWebSocket {
+                max_unreliable_payload,
+                ws_backpressure_bytes,
+                handshake_timeout_ms,
+                ..
+            } = cmd
+            {
+                set_prop(&obj, "transport", &JsValue::from_str("websocket"))?;
+                set_prop(
+                    &obj,
+                    "maxUnreliable",
+                    &JsValue::from_f64(*max_unreliable_payload as f64),
+                )?;
+                set_prop(
+                    &obj,
+                    "wsBackpressureBytes",
+                    &JsValue::from_f64(*ws_backpressure_bytes as f64),
+                )?;
+                set_prop(
+                    &obj,
+                    "handshakeTimeoutMs",
+                    &JsValue::from_f64(f64::from(*handshake_timeout_ms)),
+                )?;
             }
-            set_prop(&obj, "serverCertificateHashes", &hashes_arr)?;
         }
         WorkerCommand::Send {
             lane,
