@@ -19,6 +19,10 @@ exactly **three semantic lanes** (ADR-0003):
 - **ACK lane purity**: `InputAck`, `StateAck`, and `BaselineMissing` travel strictly on
   `Lane::UnreliableFast` so a dropped Lane 2 control message can never head-of-line block delta
   baseline advancement.
+- **Input ACK piggybacking** combines an ACK and a state batch in a Lane 0 `0x55` envelope.
+  Before v0.1.0, deploy matching `ServerRoom` and `ClientRoom` versions to use this format.
+  `ReliableFallback` peers automatically receive rate-limited, non-replaceable standalone ACKs
+  under `InputAckPolicy::PiggybackOnState`, so snapshot replacement cannot discard an ACK.
 - **Automatic `ReliableFallback` (`wss://`) safety**: `TransportCapabilities::effective_input_redundancy`
   automatically clamps input redundancy to `1` on TCP fallback transports while shedding only
   `is_replaceable_snapshot` payloads under send-queue backpressure. On public WANs, use
@@ -27,8 +31,10 @@ exactly **three semantic lanes** (ADR-0003):
   buffer seconds of stale snapshots).
 - **Automatic Transport Fallback & 3-Transport `AuthRejected` Symmetry**: `FallbackTransportDriver`
   (backed by `#![no_std]` `FallbackConnector`) dials ordered transport candidates (`UDP ->
-  WebTransport -> WebSocket` on native, or `WebTransportWebDriver -> WebSocketWebDriver` inside the
-  same zero-COOP/COEP browser Dedicated Worker). All three network transports (`reelback-udp`,
+  WebTransport -> WebSocket` on native, `WebTransportWebDriver -> WebSocketWebDriver` in browsers).
+  Both browser drivers share the embedded Worker script (`WORKER_SCRIPT_SOURCE`) and need no
+  COOP/COEP headers. Each dial spawns an isolated, single-session Dedicated Worker. Never reuse a
+  Worker instance across reconnect or fallback attempts. All three network transports (`reelback-udp`,
   `reelback-webtransport-native`, `reelback-ws`) and the browser Worker preserve post-connect
   `DisconnectReason::AuthRejected(u16)` (`0x5343` schema mismatch, `409` duplicate `PeerId`) so
   automatic failover stops fail-closed on authentication rejection instead of retrying.

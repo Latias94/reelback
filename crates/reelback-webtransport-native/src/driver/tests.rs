@@ -426,6 +426,51 @@ async fn zero_mtu_disables_fast_until_a_newer_revision_recovers() {
 }
 
 #[tokio::test]
+async fn disconnect_then_drop_preserves_rejection_for_the_ordered_writer()
+-> Result<(), &'static str> {
+    for already_queued in [true, false] {
+        let (mut core, tx) = harness();
+        let mut shutdown = core.shutdown_tx.subscribe();
+        let id = SessionId::new(1, 1);
+        let (event, [ordered, _, _]) = ready(&tx, id);
+        assert!(tx.send(event).await.is_ok());
+        core.drain_channel_bounded(Timestamp::ZERO);
+        let handle = core.sessions.get_mut(&id).ok_or("missing session")?;
+        let stats = handle.stats.clone();
+        let (close_tx, mut close_rx) = mpsc::channel(4);
+        handle.close_tx = close_tx;
+        let close = supervisor::local_close(&mut close_rx, &mut shutdown);
+        tokio::pin!(close);
+        if !already_queued {
+            assert!(tokio::select! {
+                biased;
+                _ = &mut close => false,
+                _ = std::future::ready(()) => true,
+            });
+        }
+        let rejection = DisconnectReason::AuthRejected(409);
+        assert!(core.disconnect(id, rejection));
+        drop(core);
+        let (reject_tx, reject_rx) = tokio::sync::oneshot::channel();
+        let writer = supervisor::write_data_frames(
+            tokio::io::sink(),
+            ordered,
+            stats,
+            32,
+            Duration::from_secs(1),
+            Some(reject_rx),
+        );
+        // Poll the writer first, after its data queue closes but before the supervisor forwards the code.
+        let (reason, ()) = tokio::join!(biased; writer, async {
+            assert_eq!(close.await, rejection);
+            assert!(reject_tx.send(409).is_ok());
+        });
+        assert_eq!(reason, rejection);
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn reliable_writer_fails_closed_on_encoding_error_or_stalled_partial_frame()
 -> Result<(), RejectedMessage> {
     for (limit, expected) in [
@@ -447,12 +492,13 @@ async fn reliable_writer_fails_closed_on_encoding_error_or_stalled_partial_frame
         core.try_send(id, OutboundMessage::reliable_ordered(vec![1; 16]))?;
         core.try_send(id, OutboundMessage::reliable_ordered(vec![2; 16]))?;
         let (writer, _stalled_peer) = tokio::io::duplex(1);
-        let reason = supervisor::write_reliable(
+        let reason = supervisor::write_data_frames(
             writer,
             ordered,
             stats.clone(),
             limit,
             Duration::from_millis(10),
+            None,
         )
         .await;
         assert_eq!(reason, expected);

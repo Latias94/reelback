@@ -1,10 +1,14 @@
 //! Active QUIC session lifecycle and lane tasks.
 use super::*;
 use crate::protocol::{
-    DATAGRAM_TAG_PING, DATAGRAM_TAG_PONG, DecodedDatagram, FRAME_TAG_DATA, decode_datagram,
-    encode_datagram_data, encode_keepalive_datagram, encode_stream_frame,
+    DATAGRAM_TAG_PING, DATAGRAM_TAG_PONG, DecodedDatagram, FRAME_TAG_DATA,
+    FRAME_TAG_HANDSHAKE_REJECT, HandshakeResponse, decode_datagram, decode_handshake_response,
+    encode_datagram_data, encode_handshake_reject, encode_keepalive_datagram, encode_stream_frame,
 };
+use tokio::sync::oneshot;
 use wtransport::error::{ConnectionError, StreamReadError, StreamReadExactError};
+
+const REJECT_FLUSH_TIMEOUT: Duration = Duration::from_millis(150);
 
 /// Ensures the underlying QUIC `Connection` is always closed even when the session task is aborted
 /// or cancelled by `Drop`.
@@ -86,6 +90,10 @@ pub(super) async fn run_active_session(
         bulk_slot_rxs.push(rx);
     }
 
+    // Dropping a QUIC send stream emits FIN. Keep bulk writers alive until the
+    // supervisor closes the connection so a bulk FIN cannot race a Lane 2 rejection
+    // when the server driver drops its handle immediately after disconnect().
+    let _bulk_guard = reject_extra_peer_streams.then(|| bulk_slot_txs.clone());
     let handle = SessionHandle {
         peer_id,
         lane0_tx,
@@ -194,12 +202,29 @@ pub(super) async fn run_active_session(
     }
 
     // One reader and one writer per negotiated stream. Every exit is terminal.
-    let ordered = std::iter::once((ordered_stream, lane2_rx, Lane::ReliableOrdered));
+    // Only the server's ordered stream may carry a terminal rejection. Keep the
+    // control path independent of the bounded application queue, even on driver drop.
+    let (auth_reject, ordered_control) = if reject_extra_peer_streams {
+        let (auth_reject_tx, auth_reject_rx) = oneshot::channel::<u16>();
+        let (auth_reject_flushed_tx, auth_reject_flushed_rx) = oneshot::channel();
+        (
+            Some((auth_reject_tx, auth_reject_flushed_rx)),
+            Some((auth_reject_rx, auth_reject_flushed_tx)),
+        )
+    } else {
+        (None, None)
+    };
+    let ordered = std::iter::once((
+        ordered_stream,
+        lane2_rx,
+        Lane::ReliableOrdered,
+        ordered_control,
+    ));
     let bulk = bulk_streams
         .into_iter()
         .zip(bulk_slot_rxs)
-        .map(|(pair, rx)| (pair, rx, Lane::ReliableBulk));
-    for ((send, recv), rx, lane) in ordered.chain(bulk) {
+        .map(|(pair, rx)| (pair, rx, Lane::ReliableBulk, None));
+    for ((send, recv), rx, lane, control) in ordered.chain(bulk) {
         sub_tasks.spawn_on(
             write_reliable(
                 send,
@@ -207,6 +232,7 @@ pub(super) async fn run_active_session(
                 stats.clone(),
                 max_reliable_message,
                 config.reliable_write_timeout,
+                control,
             ),
             &rt,
         );
@@ -217,6 +243,7 @@ pub(super) async fn run_active_session(
                 session_id,
                 lane,
                 max_reliable_message,
+                accept_auth_reject,
             ),
             &rt,
         );
@@ -271,26 +298,30 @@ pub(super) async fn run_active_session(
     // Wait for local disconnect, driver shutdown (`watch`), channel drop (`None`), or remote close.
     let connection_close =
         || async { map_connection_error(conn.closed().await, accept_auth_reject) };
-    let disconnect_reason = if *shutdown_rx.borrow() {
-        DisconnectReason::LocalClose(0)
-    } else {
-        tokio::select! {
-            res = close_rx.recv() => {
-                res.unwrap_or(DisconnectReason::LocalClose(0))
+    let disconnect_reason = tokio::select! {
+        biased;
+        reason = local_close(&mut close_rx, &mut shutdown_rx) => reason,
+        done = sub_tasks.join_next() => {
+            // A driver drop can wake a lane between polling local_close and join_next.
+            if let Ok(explicit) = close_rx.try_recv() {
+                explicit
+            } else if let Some(Ok(reason)) = done {
+                resolve_lane_exit(reason, connection_close()).await
+            } else {
+                DisconnectReason::TransportFault(16)
             }
-            _ = shutdown_rx.changed() => {
-                DisconnectReason::LocalClose(0)
-            }
-            reason = connection_close() => reason,
-            done = sub_tasks.join_next() => match done {
-                Some(Ok(reason)) => resolve_lane_exit(reason, connection_close()).await,
-                _ => DisconnectReason::TransportFault(16),
-            },
-        }
+        },
+        reason = connection_close() => reason,
     };
 
     match disconnect_reason {
         DisconnectReason::AuthRejected(code) => {
+            // QUIC CONNECTION_CLOSE alone does not expose the reason to browser clients.
+            if let Some((auth_reject_tx, auth_reject_flushed_rx)) = auth_reject {
+                let _ = auth_reject_tx.send(code);
+                let _ = tokio::time::timeout(REJECT_FLUSH_TIMEOUT, auth_reject_flushed_rx).await;
+                let _ = tokio::time::timeout(Duration::from_millis(100), conn.closed()).await;
+            }
             conn_guard.close_now(u32::from(code), format!("AUTH:{code}").as_bytes());
         }
         DisconnectReason::LocalClose(code)
@@ -309,6 +340,35 @@ pub(super) async fn run_active_session(
         .await;
 }
 
+pub(super) async fn local_close(
+    close_rx: &mut mpsc::Receiver<DisconnectReason>,
+    shutdown_rx: &mut watch::Receiver<bool>,
+) -> DisconnectReason {
+    if let Ok(explicit) = close_rx.try_recv() {
+        return explicit;
+    }
+    if *shutdown_rx.borrow() {
+        return close_rx
+            .try_recv()
+            .unwrap_or(DisconnectReason::LocalClose(0));
+    }
+    tokio::select! {
+        biased;
+        reason = close_rx.recv() => reason.unwrap_or(DisconnectReason::LocalClose(0)),
+        _ = shutdown_rx.changed() => close_rx.try_recv().unwrap_or(DisconnectReason::LocalClose(0)),
+    }
+}
+
+fn specificity(reason: DisconnectReason) -> u8 {
+    match reason {
+        DisconnectReason::AuthRejected(_) => 4,
+        DisconnectReason::RemoteClose(0) => 1,
+        DisconnectReason::RemoteClose(_) => 3,
+        DisconnectReason::TransportFault(_) | DisconnectReason::TimedOut => 2,
+        DisconnectReason::LocalClose(_) => 0,
+    }
+}
+
 // FIN and write errors can race APPLICATION_CLOSE. Poll the connection once more after
 // joining the lane, without waiting for a live half-closed connection to terminate.
 async fn resolve_lane_exit(
@@ -317,7 +377,7 @@ async fn resolve_lane_exit(
 ) -> DisconnectReason {
     tokio::select! {
         biased;
-        reason = closed => reason,
+        reason = closed => if specificity(reason) >= specificity(lane_reason) { reason } else { lane_reason },
         _ = std::future::ready(()) => lane_reason,
     }
 }
@@ -335,14 +395,52 @@ async fn publish_mtu(
     Ok(())
 }
 
-pub(super) async fn write_reliable(
+async fn write_reliable(
+    mut stream: SendStream,
+    rx: mpsc::Receiver<QueuedMessage>,
+    stats: Arc<SharedSessionStats>,
+    max_payload: usize,
+    timeout: Duration,
+    control: Option<(oneshot::Receiver<u16>, oneshot::Sender<()>)>,
+) -> DisconnectReason {
+    let (reject, flushed) = control.unzip();
+    let reason = write_data_frames(&mut stream, rx, stats, max_payload, timeout, reject).await;
+    if let (DisconnectReason::AuthRejected(code), Some(flushed)) = (reason, flushed) {
+        let _ = tokio::time::timeout(REJECT_FLUSH_TIMEOUT, async {
+            if let Ok(frame) = encode_handshake_reject(code, "auth rejected")
+                && stream.write_all(&frame).await.is_ok()
+            {
+                let _ = stream.finish().await;
+            }
+        })
+        .await;
+        let _ = flushed.send(());
+    }
+    reason
+}
+
+pub(super) async fn write_data_frames(
     mut stream: impl tokio::io::AsyncWrite + Unpin,
     mut rx: mpsc::Receiver<QueuedMessage>,
     stats: Arc<SharedSessionStats>,
     max_payload: usize,
     timeout: Duration,
+    mut reject: Option<oneshot::Receiver<u16>>,
 ) -> DisconnectReason {
-    while let Some(queued) = rx.recv().await {
+    loop {
+        // Switch only at frame boundaries. Dropping the driver closes the data queue
+        // before the supervisor necessarily has a chance to forward the rejection.
+        let queued = if let Some(reject) = &mut reject {
+            tokio::select! {
+                biased;
+                code = reject => return code.map_or(DisconnectReason::LocalClose(0), DisconnectReason::AuthRejected),
+                Some(queued) = rx.recv() => queued,
+            }
+        } else if let Some(queued) = rx.recv().await {
+            queued
+        } else {
+            return DisconnectReason::LocalClose(0);
+        };
         let Some(msg) = queued.dequeue() else {
             continue;
         };
@@ -369,13 +467,14 @@ pub(super) async fn write_reliable(
             .tx_bytes
             .fetch_add(msg.payload.len() as u64, Ordering::Relaxed);
     }
-    DisconnectReason::LocalClose(0)
 }
 
 fn map_application_close(code: u64, reason: &[u8], accept_auth_reject: bool) -> DisconnectReason {
     if accept_auth_reject
         && let Ok(reason) = std::str::from_utf8(reason)
         && let Some(raw) = reason.strip_prefix("AUTH:")
+        && !raw.is_empty()
+        && raw.bytes().all(|b| b.is_ascii_digit())
         && let Ok(auth_code) = raw.parse::<u16>()
     {
         return DisconnectReason::AuthRejected(auth_code);
@@ -405,6 +504,7 @@ async fn read_reliable(
     session: SessionId,
     lane: Lane,
     max_payload: usize,
+    accept_auth_reject: bool,
 ) -> DisconnectReason {
     loop {
         let mut len_buf = [0u8; 4];
@@ -421,18 +521,18 @@ async fn read_reliable(
             Err(_) => return DisconnectReason::TransportFault(11),
         }
         let total_body = u32::from_be_bytes(len_buf) as usize;
-        if total_body == 0 || total_body > max_payload.saturating_add(1) {
-            return DisconnectReason::TransportFault(11);
-        }
-        let mut tag_buf = [0u8; 1];
-        if stream.read_exact(&mut tag_buf).await.is_err() || tag_buf != [FRAME_TAG_DATA] {
-            return DisconnectReason::TransportFault(11);
-        }
-        let payload_len = total_body - 1;
-        let mut payload = vec![0u8; payload_len];
-        if payload_len > 0 && stream.read_exact(&mut payload).await.is_err() {
-            return DisconnectReason::TransportFault(11);
-        }
+        let payload = match read_frame_body(
+            &mut stream,
+            total_body,
+            lane,
+            max_payload,
+            accept_auth_reject,
+        )
+        .await
+        {
+            Ok(payload) => payload,
+            Err(reason) => return reason,
+        };
         let msg = InboundMessage {
             session,
             lane,
@@ -445,11 +545,105 @@ async fn read_reliable(
     }
 }
 
+async fn read_frame_body(
+    mut stream: impl tokio::io::AsyncRead + Unpin,
+    total_body: usize,
+    lane: Lane,
+    max_payload: usize,
+    accept_auth_reject: bool,
+) -> Result<Vec<u8>, DisconnectReason> {
+    use tokio::io::AsyncReadExt;
+    let fault = DisconnectReason::TransportFault(11);
+    let payload_len = total_body.checked_sub(1).ok_or(fault)?;
+    let can_reject = lane == Lane::ReliableOrdered
+        && accept_auth_reject
+        && (2..=2 + crate::protocol::MAX_REASON_BYTES).contains(&payload_len);
+    if payload_len > max_payload && !can_reject {
+        return Err(fault);
+    }
+    let tag = stream.read_u8().await.map_err(|_| fault)?;
+    match tag {
+        FRAME_TAG_DATA if payload_len <= max_payload => {}
+        FRAME_TAG_HANDSHAKE_REJECT if can_reject => {}
+        _ => return Err(fault),
+    }
+    let mut payload = vec![0u8; payload_len];
+    stream.read_exact(&mut payload).await.map_err(|_| fault)?;
+    if tag == FRAME_TAG_HANDSHAKE_REJECT {
+        return Err(match decode_handshake_response(tag, &payload) {
+            Ok(HandshakeResponse::Rejected { reason_code, .. }) => {
+                DisconnectReason::AuthRejected(reason_code)
+            }
+            _ => fault,
+        });
+    }
+    Ok(payload)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{map_application_close, resolve_lane_exit};
-    use reelback_core::DisconnectReason::{AuthRejected, RemoteClose, TransportFault};
+    use super::*;
+    use reelback_core::DisconnectReason::{
+        AuthRejected, LocalClose, RemoteClose, TimedOut, TransportFault,
+    };
     use std::future::{pending, ready};
+
+    #[tokio::test]
+    async fn rejection_is_a_bounded_server_to_client_ordered_control_frame()
+    -> Result<(), crate::ProtocolError> {
+        let frame = encode_handshake_reject(409, "auth rejected")?;
+        let body = frame.get(4..).ok_or(crate::ProtocolError::MalformedFrame)?;
+        for (lane, client, expected) in [
+            (Lane::ReliableOrdered, true, AuthRejected(409)),
+            (Lane::ReliableOrdered, false, TransportFault(11)),
+            (Lane::ReliableBulk, true, TransportFault(11)),
+        ] {
+            assert_eq!(
+                read_frame_body(body, body.len(), lane, 512, client).await,
+                Err(expected)
+            );
+        }
+        for len in [1, 2, 258, 259] {
+            let mut body = vec![FRAME_TAG_HANDSHAKE_REJECT];
+            body.resize(len + 1, 0);
+            let expected = if matches!(len, 2 | 258) {
+                AuthRejected(0)
+            } else {
+                TransportFault(11)
+            };
+            assert_eq!(
+                read_frame_body(
+                    body.as_slice(),
+                    body.len(),
+                    Lane::ReliableOrdered,
+                    512,
+                    true
+                )
+                .await,
+                Err(expected)
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn lane_exit_keeps_the_more_specific_reason() {
+        for (lane, closed) in [
+            (AuthRejected(409), LocalClose(0)),
+            (RemoteClose(7), LocalClose(0)),
+            (AuthRejected(409), RemoteClose(7)),
+            (RemoteClose(7), TimedOut),
+            (TransportFault(11), RemoteClose(0)),
+            (RemoteClose(0), LocalClose(7)),
+        ] {
+            assert_eq!(resolve_lane_exit(lane, ready(closed)).await, lane);
+            assert_eq!(resolve_lane_exit(closed, ready(lane)).await, lane);
+        }
+        assert_eq!(
+            resolve_lane_exit(TimedOut, ready(TransportFault(11))).await,
+            TransportFault(11)
+        );
+    }
 
     #[tokio::test]
     async fn lane_exit_prefers_a_ready_close_but_never_waits_for_one() {
@@ -484,6 +678,7 @@ mod tests {
         for reason in [
             b"session ended".as_slice(),
             b"AUTH:",
+            b"AUTH:+409",
             b"AUTH:65536",
             b"AUTH:409 ",
             b"AUTH:\xff",

@@ -74,6 +74,99 @@ fn one_lane_zero_packet_replaces_two_and_keeps_the_same_ack_and_state() {
 }
 
 #[test]
+fn continuous_inputs_leave_the_full_mtu_available_for_atomic_groups() {
+    let mut room = single(ServerRoomConfig::wan_tuned(EgressBudgetConfig::default()));
+    for id in 1..=2 {
+        room.server.set_entity_replication_group(entity(id, 0), 1);
+    }
+    room.step(1, 2);
+    let sid = room.clients[0].session_id().unwrap();
+    // Measure the first full batch without an ACK on an identical link.
+    let mut reference = single(ServerRoomConfig::default());
+    reference.step(1, 2);
+    let mtu = reference.step(2, 2);
+    assert!(mtu > ACK_BYTES + STATE_BATCH_HEADER_BYTES);
+    assert!(room.capture_mut().inner.set_payload_limits(
+        sid,
+        PayloadLimits {
+            max_unreliable_payload: mtu,
+            ..Default::default()
+        }
+    ));
+    for tick in 2..=8 {
+        room.clients[0]
+            .send_input(CompletedTick(tick), b"input")
+            .unwrap();
+        room.step(tick, 2);
+        if tick == 2 {
+            assert_eq!(
+                tags(&room),
+                [WIRE_TAG_STATE_BATCH_COMPACT, WIRE_TAG_SERVER_INPUT_ACK]
+            );
+            assert_eq!(room.capture().packets[0].1.payload.len(), mtu);
+        }
+        for id in 1..=2 {
+            assert_eq!(room.updates[&entity(id, 0)], tick as usize - 1);
+        }
+        assert_eq!(room.drops.0, 0);
+    }
+    assert_eq!(room.clients[0].pending_input_count(), 0);
+}
+
+#[test]
+fn reliable_fallback_sheds_only_snapshots_and_acks_the_last_input() {
+    for initially_fallback in [true, false] {
+        let mut room = Room::with_transport(
+            1,
+            ServerRoomConfig::wan_tuned(EgressBudgetConfig::default()),
+            make_schema_table(),
+            initially_fallback,
+        );
+        room.step(1, 1);
+        if !initially_fallback {
+            let sid = room.clients[0].session_id().unwrap();
+            room.capture_mut().reliable_fallback = true;
+            assert!(room.capture_mut().inner.set_payload_limits(
+                sid,
+                PayloadLimits {
+                    max_unreliable_payload: 512,
+                    ..Default::default()
+                }
+            ));
+        }
+        for tick in 2..=6 {
+            if tick <= 3 {
+                room.clients[0]
+                    .send_input(CompletedTick(tick), b"input")
+                    .unwrap();
+            }
+            room.step(tick, 1);
+            let ack_due = tick == 2 || tick == 5;
+            let packets = &room.capture().packets;
+            assert_eq!(packets.len(), 1 + usize::from(ack_due));
+            let snapshot = &packets[0].1;
+            assert_eq!(snapshot.lane, Lane::UnreliableFast);
+            assert!(snapshot.is_replaceable_snapshot);
+            assert!(matches!(
+                snapshot.payload[0],
+                WIRE_TAG_STATE_BATCH | WIRE_TAG_STATE_BATCH_COMPACT
+            ));
+            if ack_due {
+                let ack = &packets[1].1;
+                assert_eq!(ack.lane, Lane::UnreliableFast);
+                assert!(!ack.is_replaceable_snapshot);
+                assert_eq!(ack.payload[0], WIRE_TAG_SERVER_INPUT_ACK);
+            }
+            assert_eq!(
+                room.clients[0].pending_input_count(),
+                usize::from(matches!(tick, 3 | 4))
+            );
+        }
+        assert!(room.updates.is_empty());
+    }
+}
+
+#[test]
 fn token_paced_state_still_allows_rate_limited_ack_feedback() {
     let mut room = single(ServerRoomConfig {
         max_datagram_bytes: 120,

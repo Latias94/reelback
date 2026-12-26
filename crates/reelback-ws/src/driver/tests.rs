@@ -1,6 +1,22 @@
 use super::*;
 use tokio::time::Instant as Deadline;
 
+#[test]
+fn auth_close_requires_unsigned_ascii_digits() {
+    for reason in ["AUTH:", "AUTH:+409", "AUTH:409 ", "AUTH:65536"] {
+        let frame = CloseFrame {
+            code: CloseCode::Library(4409),
+            reason: reason.into(),
+        };
+        assert_eq!(
+            decode_ws_close_code(Some(frame)),
+            DisconnectReason::RemoteClose(409)
+        );
+    }
+    let auth = DisconnectReason::AuthRejected(409);
+    assert_eq!(decode_ws_close_code(Some(ws_close_frame(auth))), auth);
+}
+
 fn config() -> WebSocketConfig {
     WebSocketConfig {
         max_reliable_message: 32,

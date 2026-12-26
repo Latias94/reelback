@@ -375,16 +375,19 @@ and idiomatic Rust abstractions across Mode A, Mode B, and Mode C:
   - **Wire-accurate egress budgeting & `InputAck` piggybacking (`reelback-core`)**: Configure
     `ServerRoomConfig::wan_tuned(EgressBudgetConfig::cloud_wan(max_bps).with_packet_overhead(64))`
     to enable `InputAckPolicy::PiggybackOnState` (`WIRE_TAG_STATE_BATCH_WITH_INPUT_ACK = 0x55`),
-    packing the 20-byte Mode B `InputAck` directly ahead of outbound `StateBatch` datagrams
-    (cutting server Lane 0 PPS in half while falling back to bounded standalone acks when idle) and
-    accounting for IP/UDP/QUIC framing overhead across `StateBatch`, `ScopeLifecycle`, and
-    standalone `InputAck` packets inside `RoomEgressController`.
+    which combines the 20-byte Mode B `InputAck` and a `StateBatch` in one Lane 0 datagram.
+    Before v0.1.0, deploy the same version of `ServerRoom` and `ClientRoom` for `0x55` support.
+    Idle or MTU-constrained peers can receive rate-limited standalone ACKs. `ReliableFallback`
+    peers always receive standalone, non-replaceable ACKs so snapshot shedding cannot lose them.
+    The budget includes IP/UDP/QUIC framing for state, scope lifecycle, and standalone ACK packets.
   - **Congestion-safe `WebSocket` fallback (`reelback-ws` & `reelback-webtransport-web`)**: Use
     `WebSocketConfig::wan_fallback()` on native servers (enabling Latest-Wins `LatestSnapshotSlot`
     coalescing plus `tcp_send_buffer_bytes: Some(16 * 1024)` to prevent OS kernel `SO_SNDBUF`
     buffers from swallowing stale 60 Hz snapshots under WAN congestion). In browsers behind
     UDP/QUIC-blocking proxies, pair `WebTransportWebDriver` with `WebSocketWebDriver`
-    (`WebSocketWebConfig::wan_fallback()`) over the same zero-COOP/COEP Dedicated Web Worker.
+    (`WebSocketWebConfig::wan_fallback()`). Both drivers share the embedded Worker script
+    (`WORKER_SCRIPT_SOURCE`) and require no COOP/COEP headers. Each dial creates an isolated,
+    single-session Dedicated Worker. Never reuse a Worker instance for a reconnect or fallback dial.
   - **Automatic failover & 3-transport `AuthRejected` symmetry**: Wrap ordered candidate drivers
     (`UDP -> WebTransport -> WebSocket` on native, `WebTransport -> WebSocket` on Wasm32) in
     `FallbackTransportDriver` (driven by `#![no_std]` `FallbackConnector`). All three transports

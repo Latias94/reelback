@@ -556,7 +556,24 @@ fn drop_of_client_or_unpolled_server_terminates_quic_sessions_without_leaks() {
         "dropping client must close QUIC connection promptly instead of leaking keepalive task"
     );
 
-    // Case 2: Connect second client, do NOT poll server, drop server -> client MUST observe
+    // Keep an active session for an explicit rejection immediately before server drop.
+    let mut rejected = WebTransportClientDriver::connect(
+        url.clone(),
+        ClientTlsConfig::ServerCertificateHashes(vec![hash]),
+        b"drop-ok".to_vec(),
+        cfg,
+        rt.handle(),
+    )
+    .unwrap();
+    let connected = |ev: &TransportEvent| matches!(ev, TransportEvent::Connected { .. });
+    assert!(poll_until(&mut rejected, Duration::from_secs(5), connected).is_some());
+    let Some(TransportEvent::Connected { session, .. }) =
+        poll_until(&mut server, Duration::from_secs(5), connected)
+    else {
+        panic!("missing active server session");
+    };
+
+    // Case 2: Connect another client, do NOT poll server, drop server -> client MUST observe
     // `Disconnected` promptly (proves `watch` shutdown cleans up unpolled server sessions).
     let mut client2 = WebTransportClientDriver::connect(
         url,
@@ -572,7 +589,18 @@ fn drop_of_client_or_unpolled_server_terminates_quic_sessions_without_leaks() {
         })
         .is_some()
     );
+    server.disconnect(session, DisconnectReason::AuthRejected(409));
     drop(server);
+    assert!(matches!(
+        poll_until(&mut rejected, Duration::from_secs(3), |ev| matches!(
+            ev,
+            TransportEvent::Disconnected { .. }
+        )),
+        Some(TransportEvent::Disconnected {
+            reason: DisconnectReason::AuthRejected(409),
+            ..
+        })
+    ));
     assert!(
         poll_until(&mut client2, Duration::from_secs(3), |ev| {
             matches!(ev, TransportEvent::Disconnected { .. })

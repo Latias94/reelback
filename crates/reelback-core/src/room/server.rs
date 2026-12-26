@@ -22,7 +22,8 @@ use crate::replication::{PeerReplicationState, ReplicationError, ShadowTable};
 use crate::timeline::{CompletedTick, Timestamp};
 use crate::transport::{
     DisconnectReason, FastAckMessage, Lane, OutboundMessage, PayloadLimits, PollBudget,
-    PollOutcome, SendError, TransportDriver, TransportEvent, TransportMux, TransportTelemetry,
+    PollOutcome, SendError, TransportCapabilities, TransportDriver, TransportEvent, TransportMux,
+    TransportTelemetry, UnreliableCapability,
 };
 
 use super::input_buffer::{InputIngestOutcome, PeerInputBuffer};
@@ -175,6 +176,7 @@ fn safe_mtu_tokens(mtu: usize) -> i64 {
 struct ServerPeerState {
     peer: PeerId,
     state: ServerLifecycle,
+    capabilities: TransportCapabilities,
     limits: PayloadLimits,
     replication: PeerReplicationState,
     scoped: ScopedEntities,
@@ -900,8 +902,8 @@ impl ServerRoom {
                 TransportEvent::Connected {
                     session,
                     peer_id,
+                    capabilities,
                     limits,
-                    ..
                 } => {
                     if self.peers.contains_key(&session) {
                         continue;
@@ -934,6 +936,7 @@ impl ServerRoom {
                             ServerPeerState {
                                 peer,
                                 state: ServerLifecycle::Loading,
+                                capabilities,
                                 limits,
                                 replication: repl,
                                 scoped: ScopedEntities::new(),
@@ -963,6 +966,9 @@ impl ServerRoom {
                 TransportEvent::PayloadLimitsChanged { session, limits } => {
                     if let Some(p) = self.peers.get_mut(&session) {
                         p.limits = limits;
+                        if let Some(capabilities) = self.mux.capabilities(session) {
+                            p.capabilities = capabilities;
+                        }
                     }
                 }
                 TransportEvent::Disconnected { session, reason } => {
@@ -1727,6 +1733,8 @@ impl PackContext<'_> {
             self.config.input_ack_policy,
             InputAckPolicy::PiggybackOnState { .. }
         ) && peer_state.input_ack_dirty
+            // A fallback writer may shed an accepted snapshot before it reaches the wire.
+            && peer_state.capabilities.unreliable != UnreliableCapability::ReliableFallback
             && peer_mtu > SERVER_INPUT_ACK_BYTES + crate::STATE_BATCH_HEADER_BYTES
         {
             let (prefix, batch) = datagram
@@ -1734,32 +1742,39 @@ impl PackContext<'_> {
                 .ok_or(EncodeError::BufferFull)?;
             (Some(prefix), batch)
         } else {
-            (None, datagram)
+            (None, &mut *datagram)
         };
-        let mut summary = work.packer.prepare_grouped(
-            self.shadow,
-            self.schemas,
-            &peer_state.replication,
-            &peer_state.priority,
-            Some(&peer_state.scoped),
-            Some(RoomIntervals {
-                interval_multiplier: work.effective_interval_multiplier,
-                ..self.intervals
-            }),
-            &work.filtered_candidates_scratch,
-            tick,
-            batch.len(),
-            batch,
-            |entity, component| {
-                self.component_groups
-                    .get(&(entity, component))
-                    .or_else(|| self.entity_groups.get(&entity))
-                    .copied()
-                    .unwrap_or(0)
-            },
-        )?;
-
-        if summary.record_count > 0
+        let prepare = |packer: &mut MtuStateDatagramPacker, batch: &mut [u8]| {
+            packer.prepare_grouped(
+                self.shadow,
+                self.schemas,
+                &peer_state.replication,
+                &peer_state.priority,
+                Some(&peer_state.scoped),
+                Some(RoomIntervals {
+                    interval_multiplier: work.effective_interval_multiplier,
+                    ..self.intervals
+                }),
+                &work.filtered_candidates_scratch,
+                tick,
+                batch.len(),
+                batch,
+                |entity, component| {
+                    self.component_groups
+                        .get(&(entity, component))
+                        .or_else(|| self.entity_groups.get(&entity))
+                        .copied()
+                        .unwrap_or(0)
+                },
+            )
+        };
+        let mut summary = prepare(&mut work.packer, batch)?;
+        if prefix.is_some() && summary.oversized_count > 0 {
+            // Retry even a partially filled batch so continuous inputs cannot starve a group.
+            // Only dispatch may commit the batch or clear the pending standalone ACK.
+            work.packer.discard_prepared();
+            summary = prepare(&mut work.packer, datagram)?;
+        } else if summary.record_count > 0
             && let Some(prefix) = prefix
         {
             encode_server_input_ack(
@@ -1848,7 +1863,7 @@ impl ServerPeerState {
     }
 
     fn spend_tokens(&mut self, config: &ServerRoomConfig, bytes: usize) {
-        let mtu_tokens = safe_mtu_tokens(config.peer_mtu(self.limits));
+        let mtu_tokens = safe_mtu_tokens(config.packet_bytes(config.peer_mtu(self.limits)));
         let spent = i64::try_from(bytes).unwrap_or(i64::MAX);
         self.egress_tokens = self.egress_tokens.saturating_sub(spent).max(-mtu_tokens);
     }

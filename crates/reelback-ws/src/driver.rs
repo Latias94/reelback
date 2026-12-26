@@ -1265,6 +1265,8 @@ fn decode_ws_close_code(frame: Option<CloseFrame>) -> DisconnectReason {
             reason,
         }) if (4000..=4999).contains(&code) => {
             if let Some(raw) = reason.as_str().strip_prefix(AUTH_CLOSE_PREFIX)
+                && !raw.is_empty()
+                && raw.bytes().all(|b| b.is_ascii_digit())
                 && let Ok(auth_code) = raw.parse::<u16>()
             {
                 return DisconnectReason::AuthRejected(auth_code);

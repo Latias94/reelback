@@ -100,6 +100,10 @@ pub enum InputAckPolicy {
     /// Send a standalone ACK from [`ServerRoom::poll`], even without broadcasts.
     Immediate,
     /// Attach pending ACKs to state batches. Requires regular calls to [`ServerRoom::broadcast_tick`].
+    /// The `0x55` envelope requires a matching [`ClientRoom`]. Before v0.1.0, deploy the same
+    /// version on both ends. [`ReliableFallback`](crate::UnreliableCapability::ReliableFallback)
+    /// peers automatically use standalone ACKs so replacing a snapshot cannot discard an ACK.
+    /// A batch that needs the full MTU also leaves its ACK for standalone delivery.
     PiggybackOnState {
         /// Minimum time since the last accepted ACK for a standalone fallback, in microseconds.
         /// The first fallback is eligible immediately.

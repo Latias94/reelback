@@ -26,7 +26,7 @@ pub const STREAM_ROLE_BULK_BASE: u8 = 0x02;
 pub const FRAME_TAG_HANDSHAKE_REQ: u8 = 0x01;
 /// Stream frame tag: server -> client handshake accepted (`[u16_be ver | u8 bulk_streams | u32_be max_reliable]`).
 pub const FRAME_TAG_HANDSHAKE_OK: u8 = 0x02;
-/// Stream frame tag: server -> client handshake rejected (`[u16_be reason_code | utf8...]`).
+/// Server-to-client rejection on the ordered stream during or after the handshake (`[u16_be reason_code | utf8...]`).
 pub const FRAME_TAG_HANDSHAKE_REJECT: u8 = 0x03;
 /// Stream frame tag: application payload frame (`[payload...]`).
 pub const FRAME_TAG_DATA: u8 = 0x10;
@@ -233,7 +233,7 @@ pub fn encode_handshake_ok(
     encode_stream_frame(FRAME_TAG_HANDSHAKE_OK, &body, 64)
 }
 
-const MAX_REASON_BYTES: usize = 256;
+pub(crate) const MAX_REASON_BYTES: usize = 256;
 
 /// Encodes a server handshake reject frame.
 pub fn encode_handshake_reject(reason_code: u16, reason: &str) -> Result<Vec<u8>, ProtocolError> {

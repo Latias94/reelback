@@ -5,6 +5,9 @@
 //! - [`room`]: High-level [`ServerRoom`] / [`ClientRoom`] runtime with `Loading -> InGame` BLAKE3
 //!   schema fence, ACK-confirmed Spawn/Despawn scopes, typed `ReplicateShadow` upserts/decodes,
 //!   application RPC & `Lane::ReliableBulk` pass-through, and RTT/clock dilation helpers.
+//!   [`EgressBudgetConfig`] controls WAN pacing and [`InputAckPolicy`] controls ACK delivery.
+//! - [`fallback`]: [`FallbackConnector`] and [`FallbackTransportDriver`] select transports in
+//!   priority order, schedule reconnects, and stop on authentication rejection.
 //! - [`priority`]: Anti-starvation [`PriorityAccumulator`], two-phase [`MtuStateDatagramPacker`],
 //!   whole-batch atomic [`decode_state_batch_datagram`], and [`ScopedEntities`].
 //! - [`interp`]: Presentation-space `f64` [`SnapshotInterpolationBuffer`] with `SmoothingAction`,

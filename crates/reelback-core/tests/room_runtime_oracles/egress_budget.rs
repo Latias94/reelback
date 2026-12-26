@@ -18,6 +18,7 @@ struct Capture {
     first: Option<SessionId>,
     degraded: Option<TransportTelemetry>,
     reject_state: bool,
+    reliable_fallback: bool,
 }
 impl TransportDriver for Capture {
     fn poll(
@@ -26,7 +27,16 @@ impl TransportDriver for Capture {
         events: &mut Vec<TransportEvent>,
         budget: PollBudget,
     ) -> PollOutcome {
-        self.inner.poll(now, events, budget)
+        let start = events.len();
+        let outcome = self.inner.poll(now, events, budget);
+        if self.reliable_fallback {
+            for event in &mut events[start..] {
+                if let TransportEvent::Connected { capabilities, .. } = event {
+                    capabilities.unreliable = reelback_core::UnreliableCapability::ReliableFallback;
+                }
+            }
+        }
+        outcome
     }
     fn try_send(
         &mut self,
@@ -40,12 +50,19 @@ impl TransportDriver for Capture {
                 error: SendError::WouldBlock,
             });
         }
-        self.inner.try_send(session, message.clone())?;
+        // Model an accepted snapshot later shed by the fallback writer.
+        if !(self.reliable_fallback && message.is_replaceable_snapshot) {
+            self.inner.try_send(session, message.clone())?;
+        }
         self.packets.push((session, message));
         Ok(())
     }
     fn capabilities(&self, s: SessionId) -> Option<TransportCapabilities> {
-        self.inner.capabilities(s)
+        let mut caps = self.inner.capabilities(s)?;
+        if self.reliable_fallback {
+            caps.unreliable = reelback_core::UnreliableCapability::ReliableFallback;
+        }
+        Some(caps)
     }
     fn payload_limits(&self, s: SessionId) -> Option<PayloadLimits> {
         self.inner.payload_limits(s)
@@ -97,6 +114,14 @@ impl Room {
         config: ServerRoomConfig,
         (schemas, component): (SchemaTable, ComponentId),
     ) -> Self {
+        Self::with_transport(peers, config, (schemas, component), false)
+    }
+    fn with_transport(
+        peers: usize,
+        config: ServerRoomConfig,
+        (schemas, component): (SchemaTable, ComponentId),
+        reliable_fallback: bool,
+    ) -> Self {
         let inner =
             InMemoryServerDriver::new(InMemoryConfig::default(), SequentialAuthHook::default());
         let mut clients: Vec<_> = (0..peers)
@@ -115,6 +140,7 @@ impl Room {
             first: None,
             degraded: None,
             reject_state: false,
+            reliable_fallback,
         });
         let _ = server.poll(Timestamp::ZERO, POLL, &mut Vec::new());
         for client in &mut clients {
@@ -226,6 +252,45 @@ fn fair_share_bounds_24_peers_and_preserves_near_updates() {
     assert!(distant > 0 && far * 2 >= distant * 3);
     assert!(far > 0 && near * 2 >= far * 3, "near {near} far {far}");
     assert_eq!(room.drops.0, 0);
+}
+
+#[test]
+fn low_rate_tokens_charge_the_whole_packet_in_steady_state() {
+    const OVERHEAD: usize = 80;
+    const SECONDS: usize = 20;
+    // Exercise the room share and per-peer cap independently at ten bytes per tick.
+    for (room_cap, peer_cap) in [(9_600, 0), (0, 4_800)] {
+        let mut room = Room::with_schema(
+            2,
+            ServerRoomConfig {
+                max_datagram_bytes: 64,
+                egress_budget: Some(EgressBudgetConfig {
+                    max_peer_egress_bps: peer_cap,
+                    ..EgressBudgetConfig::cloud_wan(room_cap).with_packet_overhead(OVERHEAD)
+                }),
+                ..Default::default()
+            },
+            make_schema_table(),
+        );
+        let mut wire = BTreeMap::<SessionId, usize>::new();
+        for tick in 1..=60 + 60 * SECONDS {
+            room.step(tick as u64, 1);
+            if tick > 60 {
+                for (session, msg) in &room.capture().packets {
+                    *wire.entry(*session).or_default() += msg.payload.len() + OVERHEAD;
+                }
+            }
+        }
+        assert_eq!(wire.len(), 2);
+        // A whole packet can straddle the sample boundary.
+        let budget = 4_800 * SECONDS / 8;
+        for bytes in wire.values() {
+            assert!(
+                bytes.abs_diff(budget) <= 64 + OVERHEAD,
+                "{bytes} vs {budget}"
+            );
+        }
+    }
 }
 
 #[test]

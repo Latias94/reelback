@@ -1,5 +1,34 @@
 //! Ordered client transport selection and reconnect driven entirely by host time.
 //! Process commands in order and tag every callback with its original attempt ID.
+//!
+//! [`FallbackTransportDriver`] runs [`FallbackConnector`] on each poll. Here the first dial
+//! times out and the second returns [`DisconnectReason::AuthRejected`]. Even with reconnects
+//! enabled, the connector stops until the host explicitly starts a new run.
+//!
+//! ```
+//! use reelback_core::{
+//!     CandidateSpec, DisconnectReason, FallbackPhase, FallbackStopReason,
+//!     FallbackTransportDriver, PollBudget, ReconnectPolicy, Timestamp, TransportDriver,
+//! };
+//!
+//! let candidates = vec![CandidateSpec::new("WebTransport", 1500), CandidateSpec::new("WebSocket", 3000)];
+//! let mut attempts = Vec::new();
+//! let mut driver = FallbackTransportDriver::new(candidates, ReconnectPolicy::default(), |index| {
+//!     attempts.push(index);
+//!     // Simulate the two dial results without opening sockets.
+//!     match index {
+//!         0 => Err(DisconnectReason::TimedOut),
+//!         _ => Err(DisconnectReason::AuthRejected(409)),
+//!     }
+//! })?;
+//! let mut events = Vec::new();
+//! let _ = driver.poll(Timestamp::ZERO, &mut events, PollBudget::default());
+//! assert_eq!(driver.phase(), FallbackPhase::Stopped {
+//!     reason: FallbackStopReason::AuthRejected(409),
+//! });
+//! assert_eq!(attempts, [0, 1]);
+//! # Ok::<(), reelback_core::FallbackConfigError>(())
+//! ```
 
 use alloc::{boxed::Box, collections::VecDeque, vec::Vec};
 use core::fmt;

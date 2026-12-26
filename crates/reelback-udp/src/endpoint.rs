@@ -735,8 +735,11 @@ impl UdpSessionState {
         out_datagrams: &mut VecDeque<UdpDatagram>,
     ) {
         let frame = match reason {
-            DisconnectReason::AuthRejected(code) => InnerFrame::AuthReject(code),
-            DisconnectReason::LocalClose(code)
+            DisconnectReason::AuthRejected(code) if self.tx_dir == Direction::ServerToClient => {
+                InnerFrame::AuthReject(code)
+            }
+            DisconnectReason::AuthRejected(code)
+            | DisconnectReason::LocalClose(code)
             | DisconnectReason::RemoteClose(code)
             | DisconnectReason::TransportFault(code) => InnerFrame::Disconnect(code),
             DisconnectReason::TimedOut => InnerFrame::Disconnect(0),
@@ -2515,5 +2518,62 @@ impl TransportDriver for UdpClientCore {
             session: self.session_id,
             reason,
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn client_auth_rejection_sends_only_disconnect_frames() -> Result<(), WireError> {
+        let now = Timestamp::ZERO;
+        let cfg = UdpConfig::default();
+        let psk = UdpPsk::new([42; 32]);
+        let server_addr = UdpPeerAddr::Virtual(1);
+        let client_addr = UdpPeerAddr::Virtual(2);
+        let mut server = UdpServerCore::new(
+            psk.clone(),
+            [1; 32],
+            reelback_core::SequentialAuthHook::default(),
+            cfg.clone(),
+            now,
+        );
+        let mut client =
+            UdpClientCore::new(server_addr, psk, [2; 24], Vec::new(), cfg.clone(), now);
+        for _ in 0..3 {
+            for packet in client.drain_outbound() {
+                server.receive_datagram(client_addr, &packet.payload, now);
+            }
+            let _ = server.poll(now, &mut Vec::new(), PollBudget::default());
+            for packet in server.drain_outbound() {
+                client.receive_datagram(server_addr, &packet.payload, now);
+            }
+            let _ = client.poll(now, &mut Vec::new(), PollBudget::default());
+        }
+        let session = client.session_id;
+        let reason = DisconnectReason::AuthRejected(409);
+        client.disconnect(session, reason);
+        assert_eq!(
+            client.events.pop_front(),
+            Some(TransportEvent::Disconnected { session, reason })
+        );
+        let packets = client.drain_outbound();
+        assert_eq!(packets.len(), 3);
+        let peer = server
+            .sessions
+            .values_mut()
+            .next()
+            .ok_or(WireError::OutOfBounds)?;
+        for packet in packets {
+            assert!(
+                peer.decrypt_into_scratch(client_addr, &packet.payload, &cfg)
+                    .is_some()
+            );
+            let mut frames = Vec::new();
+            crate::wire::decode_inner_frames(&peer.rx_scratch, &mut frames)?;
+            assert!(matches!(frames.as_slice(), [InnerFrame::Disconnect(409)]));
+        }
+        Ok(())
     }
 }

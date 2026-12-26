@@ -10,6 +10,9 @@
 //! | **Mode A — Deterministic Rollback** | [`RoomPreset::try_arena_rollback`] | 2–8p fighting, sports, RTS, bit-exact `baryx` arenas |
 //! | **Mode C — Shared Relay Authority** | [`RelayPreset::cooperative_relay`] | Zero-physics co-op cloud relay (`reelback-relay`) |
 //!
+//! For Mode B over a WAN, pass an [`EgressBudgetConfig`] to [`ServerRoomConfig::wan_tuned`]
+//! to pace state updates and piggyback input acknowledgements on eligible snapshots.
+//!
 //! # Feature Flags
 //! - `std` *(default)*: Enables `std` support across re-exported crates (disable for `#![no_std]` / Wasm32).
 //! - `simnet` *(default)*: Re-exports deterministic virtual-time [`simnet`] weak-network conditioner.
