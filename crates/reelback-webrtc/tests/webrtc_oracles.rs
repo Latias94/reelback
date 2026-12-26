@@ -544,3 +544,149 @@ fn udp_pump_sets_nonblocking_before_reading_an_empty_socket() {
         std::io::ErrorKind::WouldBlock
     );
 }
+
+#[test]
+fn webrtc_dtls_flight_loss_recovers_and_mid_session_nat_rebind_survives_without_spoof_hijack() {
+    // str0m #1176 and #1031. Only the current NAT mapping can receive replies.
+    let local = SocketAddr::from(([127, 0, 0, 1], 35001));
+    let original = SocketAddr::from(([127, 0, 0, 1], 35002));
+    let rebound = SocketAddr::from(([127, 0, 0, 1], 35003));
+    let spoof = SocketAddr::from(([127, 0, 0, 1], 35004));
+    let mut server =
+        WebRtcServerDriver::new(Default::default(), local, PrefixTokenAuth { next_peer: 1 })
+            .unwrap();
+    let mut client =
+        WebRtcClientDriver::new(Default::default(), original, b"WEBRTC-OK:rebind".to_vec())
+            .unwrap();
+    let (cid, offer) = client.create_offer(Timestamp::ZERO).unwrap();
+    let (sid, answer) = server.accept_offer(&offer, Timestamp::ZERO).unwrap();
+    client.accept_answer(cid, &answer, Timestamp::ZERO).unwrap();
+    let mut dropped = false;
+    let mut mapping = original;
+    let mut sent = false;
+    let (mut se, mut ce) = (vec![], vec![]);
+    for tick in 0..1600 {
+        let now = Timestamp::from_millis(tick * 10);
+        let _ = server.poll(now, &mut se, PollBudget::default());
+        let _ = client.poll(now, &mut ce, PollBudget::default());
+        if mapping == original
+            && server.capabilities(sid).is_some()
+            && client.capabilities(cid).is_some()
+        {
+            assert!(dropped);
+            mapping = rebound;
+            assert!(!server.handle_datagram(spoof, local, &[0; 32], now).unwrap());
+        }
+        while let Some(p) = client.poll_transmit() {
+            if !dropped && p.payload.first() == Some(&22) {
+                dropped = true;
+                continue;
+            }
+            server
+                .handle_datagram(mapping, local, &p.payload, now)
+                .unwrap();
+        }
+        while let Some(p) = server.poll_transmit() {
+            assert_ne!(p.destination, spoof);
+            if p.destination != mapping {
+                continue;
+            }
+            client
+                .handle_datagram(local, original, &p.payload, now)
+                .unwrap();
+            if mapping == rebound && !sent {
+                server
+                    .try_send(sid, OutboundMessage::reliable_ordered(vec![42]))
+                    .unwrap();
+                client
+                    .try_send(cid, OutboundMessage::reliable_ordered(vec![7]))
+                    .unwrap();
+                sent = true;
+            }
+        }
+        assert!(
+            !se.iter()
+                .chain(&ce)
+                .any(|ev| matches!(ev, TransportEvent::Disconnected { .. })),
+            "{se:?} {ce:?}"
+        );
+        if ce
+            .iter()
+            .any(|e| matches!(e,TransportEvent::Message(m) if m.payload==[42]))
+            && se
+                .iter()
+                .any(|e| matches!(e,TransportEvent::Message(m) if m.payload==[7]))
+        {
+            return;
+        }
+    }
+    panic!("ICE route did not recover: dropped={dropped} sent={sent} {se:?} {ce:?}");
+}
+
+#[test]
+fn webrtc_empty_messages_survive_all_three_data_channels() {
+    // str0m #1143. Empty data and a one-byte zero must stay distinguishable.
+    let mut server = WebRtcServerDriver::new(
+        Default::default(),
+        SocketAddr::from(([127, 0, 0, 1], 35011)),
+        PrefixTokenAuth { next_peer: 1 },
+    )
+    .unwrap();
+    let mut client = WebRtcClientDriver::new(
+        Default::default(),
+        SocketAddr::from(([127, 0, 0, 1], 35012)),
+        b"WEBRTC-OK:empty".to_vec(),
+    )
+    .unwrap();
+    let (cid, offer) = client.create_offer(Timestamp::ZERO).unwrap();
+    let (_, answer) = server.accept_offer(&offer, Timestamp::ZERO).unwrap();
+    client.accept_answer(cid, &answer, Timestamp::ZERO).unwrap();
+    let (mut se, mut ce) = (vec![], vec![]);
+    let mut sent = false;
+    for i in 0..300 {
+        pump_pair(
+            &mut server,
+            &mut client,
+            Timestamp::from_millis(i * 10),
+            &mut se,
+            &mut ce,
+        );
+        if !sent && client.capabilities(cid).is_some() {
+            for payload in [vec![], vec![0]] {
+                for msg in [
+                    OutboundMessage::fast_input(payload.clone(), None),
+                    OutboundMessage::reliable_bulk(payload.clone()),
+                    OutboundMessage::reliable_ordered(payload),
+                ] {
+                    client.try_send(cid, msg).unwrap();
+                }
+            }
+            sent = true;
+        }
+        if se
+            .iter()
+            .filter(|e| matches!(e, TransportEvent::Message(_)))
+            .count()
+            == 6
+        {
+            break;
+        }
+    }
+    for lane in [
+        Lane::UnreliableFast,
+        Lane::ReliableBulk,
+        Lane::ReliableOrdered,
+    ] {
+        assert!(
+            se.iter().any(
+                |ev| matches!(ev,TransportEvent::Message(m) if m.lane==lane && m.payload==[0])
+            )
+        );
+        assert!(
+            se.iter().any(
+                |ev| matches!(ev,TransportEvent::Message(m) if m.lane==lane && m.payload.is_empty())
+            ),
+            "{lane:?} {se:?}"
+        );
+    }
+}

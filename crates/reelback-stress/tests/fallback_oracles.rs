@@ -603,3 +603,95 @@ fn current_thread_fallback_disconnect_flushes_ws_close_code_to_server() {
         assert_eq!(observed, Some(DisconnectReason::RemoteClose(42)));
     });
 }
+
+#[test]
+fn wt_wrong_cert_hash_fails_fast_over_to_ws_while_wt_auth_reject_stops_without_ws_dial() {
+    struct Forbidden;
+    impl AuthHook for Forbidden {
+        fn authenticate(&mut self, _: &[u8]) -> Result<PeerId, u16> {
+            Err(403)
+        }
+    }
+    let rt = runtime();
+    let identity = SelfSignedIdentity::build_dev_lan(["localhost", "127.0.0.1"], 12).unwrap();
+    let cfg = WebTransportConfig::default();
+    let server = WebTransportServerDriver::bind(
+        (Ipv4Addr::LOCALHOST, 0).into(),
+        &identity,
+        cfg,
+        Forbidden,
+        rt.handle(),
+    )
+    .unwrap();
+    let wt_url = format!("https://{}", server.local_addr());
+    let mut game = Game::new();
+    let ws_url = listen(&rt, &mut game.server, SequentialAuthHook::default());
+    for wrong_hash in [true, false] {
+        let mut hash = server.cert_sha256();
+        if wrong_hash {
+            hash[0] ^= 1;
+        }
+        let calls = Cell::new(0);
+        let started = Instant::now();
+        let mut driver = FallbackTransportDriver::new(
+            vec![CandidateSpec::new("webtransport", 3000), WS],
+            ReconnectPolicy::no_reconnect(),
+            |i| {
+                calls.set(calls.get() + 1);
+                if i == 0 {
+                    Ok(Box::new(
+                        WebTransportClientDriver::connect(
+                            wt_url.clone(),
+                            ClientTlsConfig::ServerCertificateHashes(vec![hash]),
+                            vec![],
+                            cfg,
+                            rt.handle(),
+                        )
+                        .unwrap(),
+                    ))
+                } else {
+                    assert!(wrong_hash, "auth rejection must be terminal");
+                    Ok(ws_client(&rt, &ws_url))
+                }
+            },
+        )
+        .unwrap();
+        let mut events = vec![];
+        while events.is_empty() && started.elapsed() < Duration::from_secs(4) {
+            let now = Timestamp::from_micros(started.elapsed().as_micros() as u64);
+            let _ = driver.poll(now, &mut events, PollBudget::default());
+            std::thread::yield_now();
+        }
+        if wrong_hash {
+            assert_eq!(driver.active_candidate(), Some((1, "websocket")));
+            assert!(matches!(
+                events.as_slice(),
+                [reelback_core::TransportEvent::Connected { .. }]
+            ));
+            assert!(started.elapsed() < Duration::from_secs(1));
+            assert_eq!(calls.get(), 2);
+            let mut history = vec![];
+            driver.drain_fallback_events(&mut history);
+            assert!(history.iter().any(|ev| matches!(
+                ev,
+                FallbackEvent::FailedOver {
+                    reason: DisconnectReason::TransportFault(_),
+                    ..
+                }
+            )));
+        } else {
+            let _ = driver.poll(
+                Timestamp::from_millis(60_000),
+                &mut events,
+                PollBudget::default(),
+            );
+            assert_eq!(
+                driver.phase(),
+                FallbackPhase::Stopped {
+                    reason: FallbackStopReason::AuthRejected(403)
+                }
+            );
+            assert_eq!(calls.get(), 1);
+        }
+    }
+}

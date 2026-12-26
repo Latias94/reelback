@@ -505,7 +505,7 @@ impl WebRtcEngine {
                     }
                 }
             }
-            Event::ChannelData(data) => {
+            Event::ChannelData(mut data) => {
                 let Some((lane, is_connected, is_rejecting, is_client_waiting_resp, limits)) =
                     self.sessions.get(&session_id).and_then(|s| {
                         s.lane_for_channel(data.id).map(|l| {
@@ -533,7 +533,10 @@ impl WebRtcEngine {
                 if is_rejecting {
                     return;
                 }
-                if !data.binary {
+                if !data.binary && lane != Lane::ReliableOrdered && data.data == [0] {
+                    // Text and binary use distinct SCTP PPIDs, so binary [0] stays intact.
+                    data.data.clear();
+                } else if !data.binary {
                     self.teardown_session(session_id, DisconnectReason::TransportFault(2));
                     return;
                 }
@@ -992,6 +995,16 @@ impl WebRtcEngine {
             .map(|(&id, _)| id)
             .collect();
         for sid in sids {
+            // Deadlines need not follow FIFO order. Expire the entire queue before
+            // attempting a blocked head so a stale tail cannot schedule a past wakeup.
+            if let Some(sess) = self.sessions.get_mut(&sid) {
+                let before = sess.timed_fast.len();
+                sess.timed_fast
+                    .retain(|m| m.deadline.is_none_or(|dl| self.time.last_ts <= dl));
+                sess.application_drops = sess
+                    .application_drops
+                    .saturating_add((before - sess.timed_fast.len()) as u64);
+            }
             loop {
                 let next = self
                     .sessions
@@ -1000,12 +1013,6 @@ impl WebRtcEngine {
                 let Some(message) = next else {
                     break;
                 };
-                if message.deadline.is_some_and(|dl| self.time.last_ts > dl) {
-                    if let Some(sess) = self.sessions.get_mut(&sid) {
-                        sess.application_drops = sess.application_drops.saturating_add(1);
-                    }
-                    continue;
-                }
                 if let Err(rejected) = self.write_channel(sid, message) {
                     if let Some(sess) = self.sessions.get_mut(&sid) {
                         if rejected.error == SendError::WouldBlock {
@@ -1101,7 +1108,12 @@ impl WebRtcEngine {
                         error: SendError::Closed,
                     });
                 };
-                ch.write(true, &message.payload)
+                // str0m 0.26 accepts a zero-byte write but emits no SCTP DATA chunk.
+                if message.payload.is_empty() {
+                    ch.write(false, &[0])
+                } else {
+                    ch.write(true, &message.payload)
+                }
             }
             Lane::ReliableOrdered => {
                 let Ok(framed) = encode_ordered_data(&message.payload, max_payload) else {
@@ -1297,9 +1309,12 @@ mod tests {
         let dl1 = Timestamp::from_micros(5_000);
         let dl2 = Timestamp::from_micros(4_000);
         // Fill s1's per-session cap (`max_outbound_datagrams / 2 == 4`).
-        for _ in 0..4 {
+        for deadline in [dl1, dl2, dl1, dl1] {
             engine
-                .try_send(s1, OutboundMessage::fast_snapshot(vec![1; 8], Some(dl1)))
+                .try_send(
+                    s1,
+                    OutboundMessage::fast_snapshot(vec![1; 8], Some(deadline)),
+                )
                 .unwrap();
         }
         assert_eq!(
@@ -1326,6 +1341,10 @@ mod tests {
             "earliest timed_fast deadline must be surfaced via next_wakeup"
         );
 
+        let mid = Timestamp::from_micros(4_500);
+        let out = engine.poll(mid, &mut events, PollBudget::default());
+        assert_eq!(engine.telemetry_for(s1).unwrap().application_drops, 1);
+        assert!(out.next_wakeup.is_some_and(|wake| wake > mid));
         // Advance past both deadlines -> expired datagrams drop cleanly!
         let later = Timestamp::from_micros(6_000);
         let _ = engine.poll(later, &mut events, PollBudget::default());

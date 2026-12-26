@@ -798,3 +798,161 @@ fn mux_retires_connecting_route_before_connected_is_delivered() {
         route
     );
 }
+
+mod callbacks {
+    use super::*;
+    use reelback_steam::protocol::{
+        decode_data_frame, encode_handshake_ok, encode_handshake_reject,
+    };
+    use reelback_steam::{
+        GnsConnHandle, GnsLaneSpec, SteamEResult, SteamNetRealTimeStatus, SteamworksGnsBackend,
+        SteamworksSocketsApi,
+    };
+    use std::collections::VecDeque;
+
+    #[derive(Default)]
+    struct Api {
+        pending: VecDeque<(u16, Vec<u8>)>,
+        blocked: bool,
+        sent: Vec<Vec<u8>>,
+        flushed: usize,
+        close: Option<(i32, bool, usize)>,
+    }
+    impl SteamworksSocketsApi for Api {
+        fn send_message_to_connection(
+            &mut self,
+            _: u32,
+            data: &[u8],
+            _: u32,
+            _: u16,
+        ) -> SteamEResult {
+            if self.blocked {
+                return SteamEResult::LimitExceeded;
+            }
+            self.sent.push(data.to_vec());
+            SteamEResult::Ok
+        }
+        fn receive_messages_on_connection(&mut self, _: u32, n: usize) -> Vec<(u16, Vec<u8>)> {
+            self.pending.drain(..n.min(self.pending.len())).collect()
+        }
+        fn configure_connection_lanes(&mut self, _: u32, _: &[GnsLaneSpec]) -> SteamEResult {
+            SteamEResult::Ok
+        }
+        fn get_connection_real_time_status(&self, _: u32) -> Option<SteamNetRealTimeStatus> {
+            None
+        }
+        fn flush_messages_on_connection(&mut self, _: u32) {
+            self.flushed = self.sent.len();
+        }
+        fn close_connection(&mut self, _: u32, code: i32, linger: bool) {
+            self.close = Some((code, linger, self.flushed));
+        }
+    }
+    type Client = GnsTransportDriver<SteamworksGnsBackend<Api>>;
+    fn dial() -> Client {
+        GnsTransportDriver::new_client(
+            SteamworksGnsBackend::new(Api::default()),
+            GnsConfig::default(),
+            vec![],
+        )
+        .unwrap()
+    }
+    fn poll(driver: &mut Client) -> Vec<TransportEvent> {
+        let mut events = vec![];
+        let _ = driver.poll(Timestamp::ZERO, &mut events, PollBudget::default());
+        events
+    }
+
+    // Regression scenario from GNS #269.
+    #[test]
+    fn steamworks_bridge_same_tick_connected_message_and_closed_preserves_reject_and_terminal_event()
+     {
+        for (connected, reject) in [(true, true), (true, false), (false, false)] {
+            let mut driver = dial();
+            let backend = driver.backend_mut();
+            let h = GnsConnHandle(1);
+            if connected {
+                backend.connected(h, false);
+            }
+            if reject {
+                backend
+                    .api_mut()
+                    .pending
+                    .push_back((0, encode_handshake_reject(403, "denied")));
+            }
+            let remote = DisconnectReason::RemoteClose(7);
+            backend.closed(h, remote);
+            let expected = if reject {
+                DisconnectReason::AuthRejected(403)
+            } else {
+                remote
+            };
+            assert!(
+                matches!(poll(&mut driver).as_slice(),[TransportEvent::Disconnected{reason,..}] if *reason==expected)
+            );
+            assert!(poll(&mut driver).is_empty());
+            assert_eq!(driver.session_count(), 0);
+            assert!(driver.backend_mut().api_mut().sent.is_empty());
+            assert!(driver.backend_mut().api_mut().close.is_none());
+        }
+    }
+    fn admitted() -> (Client, reelback_core::SessionId) {
+        let mut driver = dial();
+        driver.backend_mut().connected(GnsConnHandle(2), false);
+        driver.backend_mut().api_mut().blocked = true;
+        assert!(poll(&mut driver).is_empty());
+        driver.backend_mut().api_mut().blocked = false;
+        assert!(poll(&mut driver).is_empty());
+        assert_eq!(driver.backend_mut().api_mut().sent.len(), 1);
+        driver
+            .backend_mut()
+            .api_mut()
+            .pending
+            .push_back((0, encode_handshake_ok(65536, 1200)));
+        let events = poll(&mut driver);
+        let [TransportEvent::Connected { session, .. }] = events.as_slice() else {
+            panic!("{events:?}")
+        };
+        (driver, *session)
+    }
+
+    // Regression scenario from renet #198.
+    #[test]
+    fn gns_transient_limit_exceeded_during_handshake_and_data_never_disconnects() {
+        let (mut driver, sid) = admitted();
+        for msg in [
+            OutboundMessage::fast_input(vec![], None),
+            OutboundMessage::reliable_ordered(vec![]),
+            OutboundMessage::reliable_bulk(vec![]),
+        ] {
+            driver.backend_mut().api_mut().blocked = true;
+            let rejected = driver.try_send(sid, msg).unwrap_err();
+            assert_eq!(rejected.error, SendError::WouldBlock);
+            driver.backend_mut().api_mut().blocked = false;
+            driver.try_send(sid, rejected.message).unwrap();
+            assert!(poll(&mut driver).is_empty());
+        }
+        assert_eq!(driver.session_count(), 1);
+        let sent = &driver.backend_mut().api_mut().sent;
+        assert_eq!(sent.len(), 4);
+        for raw in &sent[1..] {
+            assert!(decode_data_frame(raw, 1200, 65536).unwrap().1.is_empty());
+        }
+    }
+
+    // Regression scenario from GNS #464.
+    #[test]
+    fn gns_disconnect_linger_flushes_final_reliable_ordered_before_close_code() {
+        let (mut driver, sid) = admitted();
+        driver
+            .try_send(sid, OutboundMessage::reliable_ordered(vec![42]))
+            .unwrap();
+        driver.disconnect(sid, DisconnectReason::LocalClose(57));
+        let api = driver.backend_mut().api_mut();
+        assert_eq!(api.close, Some((57, true, 2)));
+        assert_eq!(
+            decode_data_frame(&api.sent[1], 1200, 65536).unwrap(),
+            (Lane::ReliableOrdered, &[42][..])
+        );
+    }
+}

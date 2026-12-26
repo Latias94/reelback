@@ -9,6 +9,16 @@
 //! | `Lane::UnreliableFast` | `"rb-fast"` (`ordered=false, maxRetransmits=0`) | `UnreliableCapability::PartialReliability`, zero software ARQ |
 //! | `Lane::ReliableBulk` | `"rb-bulk"` (`ordered=false, reliable`) | `BulkCapability::ReliableUnordered`, native SCTP ARQ |
 //! | `Lane::ReliableOrdered` | `"rb-ordered"` (`ordered=true, reliable`) | Ordered control + symmetric `AuthHook` handshake |
+//!
+//! Fast and Bulk carry nonempty payloads as binary messages. A single text NUL
+//! represents the empty payload on these two channels. Other text is invalid.
+//! Ordered data already carries a binary frame tag even for empty messages.
+//!
+//! # Authentication failures
+//! The server runs the hook synchronously while polling. A handshake rejection
+//! surfaces as AuthRejected(code) locally and on the client when the ordered reject
+//! frame arrives. A timeout or channel failure without that frame has no authenticated
+//! rejection code. After admission a plain SCTP shutdown cannot convey AuthRejected.
 
 #![forbid(unsafe_code)]
 #![cfg_attr(

@@ -178,12 +178,34 @@ impl<S: SteamworksSocketsApi> SteamworksGnsBackend<S> {
         }
     }
 
-    /// Reports a native close after the host released the SDK handle.
+    /// Report the native terminal callback while the SDK handle is still readable,
+    /// before releasing it. Do not forward callbacks for locally released handles.
+    /// A dial may fail before the first connected callback.
     pub fn closed(&mut self, handle: GnsConnHandle, reason: DisconnectReason) {
-        if self.forget_handle(handle) {
-            self.events
-                .push_back(GnsInboundFrame::Closed { handle, reason });
+        if self.close_pending(handle) {
+            return;
         }
+        if self.handles.contains(&handle) {
+            // The native receive queue is finite after the terminal callback. Preserve
+            // its order relative to any Connected still waiting in the callback FIFO.
+            loop {
+                let batch = self.api.receive_messages_on_connection(handle.0, 32);
+                if batch.is_empty() {
+                    break;
+                }
+                self.events
+                    .extend(batch.into_iter().map(|(gns_lane, payload)| {
+                        GnsInboundFrame::Message {
+                            handle,
+                            gns_lane,
+                            payload,
+                        }
+                    }));
+            }
+            self.forget_handle(handle);
+        }
+        self.events
+            .push_back(GnsInboundFrame::Closed { handle, reason });
     }
 
     fn forget_handle(&mut self, handle: GnsConnHandle) -> bool {
@@ -191,8 +213,6 @@ impl<S: SteamworksSocketsApi> SteamworksGnsBackend<S> {
             return false;
         };
         self.handles.remove(index);
-        self.events
-            .retain(|e| !matches!(e, GnsInboundFrame::Connected { handle: h, .. } if *h == handle));
         true
     }
 }
@@ -206,10 +226,19 @@ impl<S: SteamworksSocketsApi> Drop for SteamworksGnsBackend<S> {
 }
 
 impl<S: SteamworksSocketsApi> GnsSocketBackend for SteamworksGnsBackend<S> {
+    fn close_pending(&self, handle: GnsConnHandle) -> bool {
+        self.events
+            .iter()
+            .any(|ev| matches!(ev, GnsInboundFrame::Closed {handle:h,..} if *h==handle))
+    }
+
     fn configure_lanes(&mut self, h: GnsConnHandle, lanes: &[GnsLaneSpec]) {
+        if !self.handles.contains(&h) {
+            return;
+        }
         if self.api.configure_connection_lanes(h.0, lanes) != SteamEResult::Ok {
-            self.api.close_connection(h.0, 0, false);
             self.closed(h, DisconnectReason::TransportFault(0));
+            self.api.close_connection(h.0, 0, false);
         }
     }
 
@@ -270,6 +299,12 @@ impl<S: SteamworksSocketsApi> GnsSocketBackend for SteamworksGnsBackend<S> {
     }
 
     fn close_connection(&mut self, h: GnsConnHandle, code: u16, linger: bool) {
+        // An explicit teardown consumes any queued terminal for this generation.
+        self.events.retain(|ev| match ev {
+            GnsInboundFrame::Connected { handle, .. }
+            | GnsInboundFrame::Message { handle, .. }
+            | GnsInboundFrame::Closed { handle, .. } => *handle != h,
+        });
         if self.forget_handle(h) {
             self.api.close_connection(h.0, i32::from(code), linger);
         }

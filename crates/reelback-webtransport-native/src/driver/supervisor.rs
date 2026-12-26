@@ -90,10 +90,9 @@ pub(super) async fn run_active_session(
         bulk_slot_rxs.push(rx);
     }
 
-    // Dropping a QUIC send stream emits FIN. Keep bulk writers alive until the
-    // supervisor closes the connection so a bulk FIN cannot race a Lane 2 rejection
-    // when the server driver drops its handle immediately after disconnect().
-    let _bulk_guard = reject_extra_peer_streams.then(|| bulk_slot_txs.clone());
+    // Dropping a QUIC sender emits FIN. Keep both roles' reliable writers alive
+    // until the supervisor sends the application close or ordered rejection.
+    let _stream_guards = (lane2_tx.clone(), bulk_slot_txs.clone());
     let handle = SessionHandle {
         peer_id,
         lane0_tx,

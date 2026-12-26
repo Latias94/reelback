@@ -394,3 +394,31 @@ fn strict_budget_skips_blocked_sessions_only() {
     let _ = b.poll(t, &mut events, zero);
     assert!(matches!(events.as_slice(),[TransportEvent::Disconnected{session,..}] if *session==bc));
 }
+
+#[test]
+fn fallback_toggle_refreshes_capabilities_at_unchanged_mtu() {
+    let net = SimNetwork::new(42);
+    let mut a = net.create_endpoint();
+    let b = net.create_endpoint();
+    let mut profile = LinkProfile::lan();
+    let (sid, _) = net.connect_pair(&a, &b, profile, profile);
+    let mut events = vec![];
+    let _ = a.poll(Timestamp::ZERO, &mut events, PollBudget::default());
+    let mut limits = a.payload_limits(sid).unwrap();
+    for fallback in [true, false] {
+        events.clear();
+        profile.reliable_fallback_mode = fallback;
+        assert!(net.set_link_profile(&a, sid, profile));
+        assert!(net.set_link_profile(&a, sid, profile));
+        let _ = a.poll(Timestamp::ZERO, &mut events, PollBudget::default());
+        limits.revision += 1;
+        assert_eq!(
+            events,
+            [TransportEvent::PayloadLimitsChanged {
+                session: sid,
+                limits
+            }]
+        );
+        assert_eq!(a.capabilities(sid), Some(profile.capabilities()));
+    }
+}

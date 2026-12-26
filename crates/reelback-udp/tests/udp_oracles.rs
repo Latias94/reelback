@@ -2669,3 +2669,580 @@ fn asym_p1_blackhole_mtu_shrink_never_emits_oversized_or_retired_packet_and_hono
     }
     assert_eq!(connected_count, 24);
 }
+
+mod transport_regressions {
+    use super::*;
+    use reelback_core::SendError;
+    use reelback_udp::wire::decode_client_connect;
+    const SERVER: UdpPeerAddr = UdpPeerAddr::Virtual(101);
+    const CLIENT: UdpPeerAddr = UdpPeerAddr::Virtual(102);
+    type Server = UdpServerCore<SequentialAuthHook>;
+    fn config() -> UdpConfig {
+        let mut cfg = UdpConfig {
+            keepalive_interval_us: 50_000,
+            max_packets_per_flush: 128,
+            congestion: CongestionConfig {
+                enabled: false,
+                blackhole_loss_threshold: 3,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        cfg.reliable.max_in_flight_chunks = 64;
+        cfg.reliable.max_rto_us = 120_000;
+        cfg.reliable.delayed_ack_us = 0;
+        cfg.decode_budget.max_messages_per_packet = 1;
+        cfg
+    }
+
+    fn dial(cfg: UdpConfig, nonce: u8) -> UdpClientCore {
+        UdpClientCore::new(
+            SERVER,
+            UdpPsk::new([33; 32]),
+            [nonce; 24],
+            vec![],
+            cfg,
+            Timestamp::ZERO,
+        )
+    }
+
+    fn admit(server: &mut Server, client: &mut UdpClientCore, addr: UdpPeerAddr) -> SessionId {
+        let mut events = vec![];
+        for _ in 0..3 {
+            pump_virtual(
+                server,
+                client,
+                (SERVER, addr),
+                Timestamp::ZERO,
+                |_, _, _| false,
+                &mut events,
+                &mut vec![],
+            );
+        }
+        assert!(client.capabilities(client.session_id()).is_some());
+        connected_session(&events).unwrap()
+    }
+
+    fn pair(sc: UdpConfig, cc: UdpConfig) -> (Server, UdpClientCore, SessionId) {
+        let mut server = Server::new(
+            UdpPsk::new([33; 32]),
+            [44; 32],
+            SequentialAuthHook::default(),
+            sc,
+            Timestamp::ZERO,
+        );
+        let mut client = dial(cc, 1);
+        let sid = admit(&mut server, &mut client, CLIENT);
+        (server, client, sid)
+    }
+
+    fn fast_packet(client: &mut UdpClientCore, byte: u8) -> UdpDatagram {
+        client
+            .try_send(
+                client.session_id(),
+                OutboundMessage::fast_input(vec![byte], None),
+            )
+            .unwrap();
+        client.flush(Timestamp::ZERO);
+        client.pop_outbound().unwrap()
+    }
+
+    fn messages(events: &[TransportEvent]) -> Vec<(Lane, usize)> {
+        events
+            .iter()
+            .filter_map(|ev| match ev {
+                TransportEvent::Message(m) => Some((m.lane, m.payload.len())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn symmetric_v1_negotiates_datagrams_reliable_and_frame_count_in_both_directions() {
+        let mut small = config();
+        small.max_datagram_bytes = 700;
+        small.max_reliable_message = 1800;
+        let large = UdpConfig::default();
+        for (sc, cc) in [(large.clone(), small.clone()), (small, large)] {
+            let (mut s, mut c, sid) = pair(sc, cc);
+            let cid = c.session_id();
+            for (d, id) in [(&mut s as &mut dyn TransportDriver, sid), (&mut c, cid)] {
+                let limits = d.payload_limits(id).unwrap();
+                assert_eq!(
+                    (limits.max_unreliable_payload, limits.max_reliable_message),
+                    (664, 1800)
+                );
+                assert_eq!(d.capabilities(id).unwrap().max_reliable_message, 1800);
+                for size in [0, 664] {
+                    d.try_send(id, OutboundMessage::fast_input(vec![1; size], None))
+                        .unwrap();
+                }
+                for size in [0, 1800] {
+                    d.try_send(id, OutboundMessage::reliable_ordered(vec![2; size]))
+                        .unwrap();
+                    d.try_send(id, OutboundMessage::reliable_bulk(vec![3; size]))
+                        .unwrap();
+                }
+                for m in [
+                    OutboundMessage::fast_input(vec![0; 665], None),
+                    OutboundMessage::reliable_bulk(vec![0; 1801]),
+                    OutboundMessage::reliable_ordered(vec![0; 1801]),
+                ] {
+                    assert!(matches!(
+                        d.try_send(id, m).unwrap_err().error,
+                        SendError::TooLarge { .. }
+                    ));
+                }
+                d.flush(Timestamp::ZERO);
+            }
+            let (mut se, mut ce) = (vec![], vec![]);
+            for i in 0..60 {
+                pump_virtual(
+                    &mut s,
+                    &mut c,
+                    (SERVER, CLIENT),
+                    Timestamp::from_millis(i * 5),
+                    |_, _, d| {
+                        assert!(d.payload.len() <= 700);
+                        false
+                    },
+                    &mut se,
+                    &mut ce,
+                );
+            }
+            for events in [&se, &ce] {
+                let received = messages(events);
+                assert_eq!(received.len(), 6);
+                for (lane, limit) in [
+                    (Lane::ReliableOrdered, 1800),
+                    (Lane::ReliableBulk, 1800),
+                    (Lane::UnreliableFast, 664),
+                ] {
+                    assert!(received.contains(&(lane, 0)) && received.contains(&(lane, limit)));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn v1_client_params_strict_bounds_and_oversized_auth_fail_closed() {
+        let mut c = dial(config(), 2);
+        let mut server = Server::new(
+            UdpPsk::new([33; 32]),
+            [44; 32],
+            SequentialAuthHook::default(),
+            config(),
+            Timestamp::ZERO,
+        );
+        server.receive_datagram(CLIENT, &c.pop_outbound().unwrap().payload, Timestamp::ZERO);
+        c.receive_datagram(
+            SERVER,
+            &server.pop_outbound().unwrap().payload,
+            Timestamp::ZERO,
+        );
+        let connect = c.pop_outbound().unwrap().payload;
+        assert_eq!(&connect[75..83], &[176, 4, 0, 0, 4, 0, 1, 0]);
+        for (offset, value) in [(75, 0u16), (75, 116), (75, u16::MAX), (81, 0)] {
+            let mut bad = connect.clone();
+            bad[offset..offset + 2].copy_from_slice(&value.to_le_bytes());
+            assert!(decode_client_connect(&bad).is_err());
+        }
+        let mut c = UdpClientCore::new(
+            SERVER,
+            UdpPsk::new([33; 32]),
+            [2; 24],
+            vec![1; 1025],
+            config(),
+            Timestamp::ZERO,
+        );
+        let mut events = vec![];
+        let _ = c.poll(Timestamp::ZERO, &mut events, PollBudget::default());
+        assert!(c.pop_outbound().is_none());
+        assert!(matches!(
+            events.as_slice(),
+            [TransportEvent::Disconnected {
+                reason: DisconnectReason::AuthRejected(413),
+                ..
+            }]
+        ));
+    }
+
+    #[test]
+    fn inverted_rto_and_permanent_queue_limits_do_not_spin() {
+        for disabled in [false, true] {
+            let mut cfg = config();
+            cfg.reliable.min_rto_us = 90_000;
+            cfg.reliable.max_rto_us = 30_000;
+            cfg.reliable.max_queued_bytes = 25;
+            cfg.max_fast_queued_bytes = 12;
+            if disabled {
+                cfg.reliable.max_queued_messages = 0;
+                cfg.max_fast_queued_messages = 0;
+            }
+            let (_, mut c, _) = pair(config(), cfg);
+            let cid = c.session_id();
+            let lim = c.payload_limits(cid).unwrap();
+            assert_eq!(
+                (lim.max_unreliable_payload, lim.max_reliable_message),
+                if disabled { (0, 0) } else { (12, 25) }
+            );
+            for m in [
+                OutboundMessage::fast_input(vec![0; 12 + 1], None),
+                OutboundMessage::reliable_bulk(vec![0; 26]),
+                OutboundMessage::reliable_ordered(vec![0; 26]),
+            ] {
+                assert!(matches!(
+                    c.try_send(cid, m).unwrap_err().error,
+                    SendError::TooLarge { .. }
+                ));
+            }
+            if disabled {
+                for m in [
+                    OutboundMessage::reliable_ordered(vec![]),
+                    OutboundMessage::fast_input(vec![], None),
+                ] {
+                    assert!(matches!(
+                        c.try_send(cid, m).unwrap_err().error,
+                        SendError::TooLarge { .. }
+                    ));
+                }
+            } else {
+                c.try_send(cid, OutboundMessage::reliable_bulk(vec![0; 25]))
+                    .unwrap();
+                assert_eq!(
+                    c.try_send(cid, OutboundMessage::reliable_bulk(vec![1]))
+                        .unwrap_err()
+                        .error,
+                    SendError::WouldBlock
+                );
+                for ms in [0, 100, 200] {
+                    let _ = c.poll(
+                        Timestamp::from_millis(ms),
+                        &mut vec![],
+                        PollBudget::default(),
+                    );
+                }
+                assert!(c.telemetry(cid).unwrap().lanes[1].software_retransmits > 0);
+            }
+        }
+    }
+
+    #[test]
+    fn ordered_window_one_full_flight_cascades_after_blackhole() {
+        let mut cfg = config();
+        cfg.reliable.max_ordered_window = 1;
+        let (mut s, mut c, _) = pair(cfg.clone(), cfg);
+        let id = c.session_id();
+        for i in 1..=64 {
+            c.try_send(
+                id,
+                OutboundMessage::reliable_ordered(vec![i; if i == 1 { 1050 } else { 1 }]),
+            )
+            .unwrap();
+        }
+        c.flush(Timestamp::ZERO);
+        let mut se = vec![];
+        for i in 0..500 {
+            let now = Timestamp::from_millis(i * 10);
+            let mut count = 0;
+            pump_virtual(
+                &mut s,
+                &mut c,
+                (SERVER, CLIENT),
+                now,
+                |from_client, _, d| {
+                    if from_client {
+                        count += 1;
+                    }
+                    from_client && d.payload.len() > 800
+                },
+                &mut se,
+                &mut vec![],
+            );
+            if i == 0 {
+                assert_eq!(count, 64);
+            }
+            if c.telemetry(id).unwrap().lanes[2].queued_messages == 0 {
+                break;
+            }
+        }
+        assert!(c.payload_limits(id).unwrap().revision > 1);
+        assert_eq!(c.telemetry(id).unwrap().lanes[2].queued_bytes, 0);
+        let actual = se
+            .iter()
+            .filter_map(|e| {
+                if let TransportEvent::Message(m) = e {
+                    Some(m.payload[0])
+                } else {
+                    None
+                }
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(actual, (1..=64).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn smaller_ordered_acks_cannot_mask_bulk_blackhole() {
+        let (mut s, mut c, _) = pair(config(), config());
+        let id = c.session_id();
+        let mut se = vec![];
+        c.try_send(id, OutboundMessage::reliable_bulk(vec![3; 4320]))
+            .unwrap();
+        for i in 0..150 {
+            c.try_send(id, OutboundMessage::reliable_ordered(vec![2; 600]))
+                .unwrap();
+            pump_virtual(
+                &mut s,
+                &mut c,
+                (SERVER, CLIENT),
+                Timestamp::from_millis(i * 15),
+                |from_client, _, d| from_client && d.payload.len() > 800,
+                &mut se,
+                &mut vec![],
+            );
+            if c.telemetry(id).unwrap().lanes[1].queued_messages == 0 {
+                break;
+            }
+        }
+        assert!(c.payload_limits(id).unwrap().revision >= 3);
+        assert!(messages(&se).contains(&(Lane::ReliableBulk, 4320)));
+        assert!(
+            messages(&se)
+                .iter()
+                .filter(|&&(l, _)| l == Lane::ReliableOrdered)
+                .count()
+                > 3
+        );
+    }
+
+    // Regression scenario from quinn #1371 and GNS #398.
+    #[test]
+    fn nat_rebinding_migration_blocks_spoof_and_resists_stale_old_path_snapback() {
+        let mut cfg = config();
+        cfg.allow_address_migration = true;
+        let (mut s, mut c, sid) = pair(cfg, config());
+        let stale = fast_packet(&mut c, 1);
+        let new = fast_packet(&mut c, 2);
+        let migrated = UdpPeerAddr::Virtual(103);
+        let mut invalid = new.clone();
+        *invalid.payload.last_mut().unwrap() ^= 1;
+        for (addr, wire, expected) in [
+            (migrated, invalid, CLIENT),
+            (migrated, new, migrated),
+            (CLIENT, stale, migrated),
+        ] {
+            s.receive_datagram(addr, &wire.payload, Timestamp::ZERO);
+            s.try_send(sid, OutboundMessage::fast_input(vec![9], None))
+                .unwrap();
+            s.flush(Timestamp::ZERO);
+            assert_eq!(s.pop_outbound().unwrap().peer, expected);
+        }
+        let mut ev = vec![];
+        let _ = s.poll(Timestamp::ZERO, &mut ev, PollBudget::default());
+        assert_eq!(messages(&ev).len(), 2);
+    }
+
+    // Regression scenario from GNS #476 and renet #59.
+    #[test]
+    fn rapid_same_addr_reconnect_after_silent_crash_isolates_old_conn_id_and_restarts_cleanly() {
+        let (mut s, mut c, old) = pair(config(), config());
+        let stale = fast_packet(&mut c, 1);
+        drop(c);
+        let mut c = dial(config(), 2);
+        let new = admit(&mut s, &mut c, CLIENT);
+        assert_ne!(old, new);
+        let fresh = fast_packet(&mut c, 2);
+        assert_ne!(&stale.payload[1..9], &fresh.payload[1..9]);
+        for d in [fresh, stale] {
+            s.receive_datagram(CLIENT, &d.payload, Timestamp::ZERO);
+        }
+        let mut ev = vec![];
+        let _ = s.poll(Timestamp::ZERO, &mut ev, PollBudget::default());
+        let got = ev
+            .iter()
+            .filter_map(|e| {
+                if let TransportEvent::Message(m) = e {
+                    Some((m.session, m.payload[0]))
+                } else {
+                    None
+                }
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(got, [(new, 2), (old, 1)]);
+    }
+
+    // Regression scenario from quinn #2350 and KCP #411.
+    #[test]
+    fn silent_peer_death_triggers_idle_timeout_and_reclaims_inflight_and_reassembly_state() {
+        let mut cfg = config();
+        cfg.idle_timeout_us = 200_000;
+        cfg.max_sessions = 1;
+        let (mut s, mut c, sid) = pair(cfg, config());
+        c.try_send(
+            c.session_id(),
+            OutboundMessage::reliable_bulk(vec![1; 3000]),
+        )
+        .unwrap();
+        c.flush(Timestamp::ZERO);
+        s.receive_datagram(CLIENT, &c.pop_outbound().unwrap().payload, Timestamp::ZERO);
+        drop(c);
+        s.try_send(sid, OutboundMessage::reliable_ordered(vec![2; 2000]))
+            .unwrap();
+        s.flush(Timestamp::ZERO);
+        assert_eq!(s.telemetry(sid).unwrap().lanes[2].queued_bytes, 2000);
+        let mut ev = vec![];
+        let _ = s.poll(Timestamp::from_millis(201), &mut ev, PollBudget::default());
+        assert!(matches!(
+            ev.as_slice(),
+            [TransportEvent::Disconnected {
+                reason: DisconnectReason::TimedOut,
+                ..
+            }]
+        ));
+        assert_eq!(s.active_session_count(), 0);
+        assert!(s.telemetry(sid).is_none());
+        s.drain_outbound();
+        assert_ne!(admit(&mut s, &mut dial(config(), 3), CLIENT), sid);
+    }
+
+    // Regression scenario from yojimbo fragment accounting and GNS CVE-2020-6016.
+    #[test]
+    fn adversarial_malformed_and_orphan_bulk_fragments_stay_memory_bounded_without_panicking() {
+        let mut cfg = config();
+        cfg.max_reliable_message = 2200;
+        cfg.decode_budget.max_per_peer_reassembly_bytes = 16384;
+        let (mut s, mut a, aid) = pair(cfg, config());
+        let mut b = dial(config(), 3);
+        let addr = UdpPeerAddr::Virtual(107);
+        let bid = admit(&mut s, &mut b, addr);
+        for _ in 0..32 {
+            a.try_send(
+                a.session_id(),
+                OutboundMessage::reliable_bulk(vec![9; 2160]),
+            )
+            .unwrap();
+        }
+        a.flush(Timestamp::ZERO);
+        let packets = a.drain_outbound();
+        assert_eq!(packets.len(), 64);
+        for packet in packets.iter().step_by(2) {
+            for len in [0, 1, 17, 33, packet.payload.len() - 1, packet.payload.len()] {
+                s.receive_datagram(CLIENT, &packet.payload[..len], Timestamp::ZERO);
+            }
+        }
+        b.try_send(
+            b.session_id(),
+            OutboundMessage::reliable_bulk(vec![4; 2160]),
+        )
+        .unwrap();
+        b.flush(Timestamp::ZERO);
+        let mut events = vec![];
+        pump_virtual(
+            &mut s,
+            &mut b,
+            (SERVER, addr),
+            Timestamp::ZERO,
+            |_, _, _| false,
+            &mut events,
+            &mut vec![],
+        );
+        assert_eq!(messages(&events), [(Lane::ReliableBulk, 2160)]);
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e,TransportEvent::Message(m) if m.session==bid))
+        );
+        assert!(s.telemetry(aid).is_some());
+    }
+
+    // Regression scenario from KCP #438 and quinn #1889.
+    #[test]
+    fn asymmetric_ack_loss_and_deep_reordering_avoid_retransmit_storm_and_false_mtu_shrink() {
+        for reorder in [false, true] {
+            let cfg = UdpConfig {
+                keepalive_interval_us: 10_000_000,
+                ..config()
+            };
+            let (mut s, mut c, _) = pair(cfg.clone(), cfg);
+            let cid = c.session_id();
+            let mut ev = vec![];
+            let mut ack_count = 0;
+            let mut lost = 0;
+            for step in 0..80 {
+                let now = Timestamp::from_millis(step * 10);
+                for i in 0..4 {
+                    c.try_send(
+                        cid,
+                        OutboundMessage::reliable_ordered(vec![(step * 4 + i) as u8; 700]),
+                    )
+                    .unwrap();
+                }
+                c.flush(now);
+                let mut batch = c.drain_outbound();
+                if reorder {
+                    assert_eq!(batch.len(), 4);
+                    batch.reverse();
+                }
+                for p in batch {
+                    s.receive_datagram(CLIENT, &p.payload, now);
+                }
+                let _ = s.poll(now, &mut ev, PollBudget::default());
+                for p in s.drain_outbound() {
+                    ack_count += 1;
+                    if !reorder && (ack_count * 7) % 20 < 7 {
+                        lost += 1;
+                        continue;
+                    }
+                    c.receive_datagram(SERVER, &p.payload, now);
+                }
+                let _ = c.poll(now, &mut vec![], PollBudget::default());
+            }
+            for i in 80..120 {
+                pump_virtual(
+                    &mut s,
+                    &mut c,
+                    (SERVER, CLIENT),
+                    Timestamp::from_millis(i * 10),
+                    |_, _, _| false,
+                    &mut ev,
+                    &mut vec![],
+                );
+            }
+            if !reorder {
+                assert_eq!(ack_count, 80);
+                assert_eq!(lost, ack_count * 7 / 20);
+            }
+            assert_eq!(messages(&ev).len(), 320);
+            let lane = c.telemetry(cid).unwrap().lanes[2];
+            assert_eq!(lane.queued_bytes, 0);
+            assert!(lane.software_retransmits < 32);
+            assert_eq!(c.payload_limits(cid).unwrap().revision, 1);
+        }
+    }
+
+    #[test]
+    fn immediate_disconnect_after_queued_ordered_rpc_tears_down_without_partial_frame_fault() {
+        let (mut s, mut c, _) = pair(config(), config());
+        let id = c.session_id();
+        c.try_send(id, OutboundMessage::reliable_ordered(vec![5; 4000]))
+            .unwrap();
+        c.disconnect(id, DisconnectReason::LocalClose(47));
+        let mut ev = vec![];
+        pump_virtual(
+            &mut s,
+            &mut c,
+            (SERVER, CLIENT),
+            Timestamp::ZERO,
+            |_, _, _| false,
+            &mut ev,
+            &mut vec![],
+        );
+        assert!(matches!(
+            ev.as_slice(),
+            [TransportEvent::Disconnected {
+                reason: DisconnectReason::RemoteClose(47),
+                ..
+            }]
+        ));
+    }
+}

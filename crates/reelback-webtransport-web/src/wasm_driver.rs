@@ -212,7 +212,7 @@ impl<const WS: bool> Drop for BrowserDriver<WS> {
         self.worker.set_onmessageerror(None);
         // An explicit disconnect owns its close code and the Worker finishes its own shutdown.
         if !self.disconnect_posted {
-            let _ = post_disconnect(&self.worker, 0);
+            // terminate() discards queued commands, so an implicit drop is abortive.
             self.worker.terminate();
         }
         if let Some(url) = self.blob_url.take() {
@@ -250,7 +250,7 @@ impl<const WS: bool> TransportDriver for BrowserDriver<WS> {
         }
         let prep = self.core.borrow_mut().prepare_send(session, &message);
         match prep {
-            Ok(PreparedSend::ShedWhileHidden) => Ok(()),
+            Ok(PreparedSend::Shed) => Ok(()),
             Ok(PreparedSend::Dispatch) => {
                 // Transfer directly without silent drop: if Worker IPC fails, return ownership!
                 if post_worker_send(
@@ -416,6 +416,7 @@ fn post_worker_command(
             } else if let WorkerCommand::ConnectWebSocket {
                 max_unreliable_payload,
                 ws_backpressure_bytes,
+                ws_write_stall_timeout_ms,
                 handshake_timeout_ms,
                 ..
             } = cmd
@@ -435,6 +436,11 @@ fn post_worker_command(
                     &obj,
                     "wsBackpressureBytes",
                     &JsValue::from_f64(*ws_backpressure_bytes as f64),
+                )?;
+                set_prop(
+                    &obj,
+                    "wsWriteStallTimeoutMs",
+                    &JsValue::from_f64(f64::from(*ws_write_stall_timeout_ms)),
                 )?;
                 set_prop(
                     &obj,

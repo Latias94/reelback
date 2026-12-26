@@ -617,8 +617,9 @@ impl SimNetwork {
                 return false;
             }
             let limits = profile.payload_limits(link.limits.revision);
+            let capabilities_changed = profile.capabilities() != link.profile.capabilities();
             link.profile = profile;
-            if limits != link.limits {
+            if capabilities_changed || limits != link.limits {
                 link.limits = limits;
                 link.limits.revision = link.limits.revision.saturating_add(1);
                 Some(link.limits)

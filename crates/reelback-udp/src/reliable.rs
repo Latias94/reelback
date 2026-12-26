@@ -178,6 +178,7 @@ struct OversizedMsgPlan {
 }
 
 struct RefragmentPlan {
+    cascade_from: Option<u32>,
     oversized: BTreeMap<u32, OversizedMsgPlan>,
 }
 
@@ -257,13 +258,6 @@ impl OrderedStreamReceiver {
             ooo_reserved_bytes: 0,
             slots: BTreeMap::new(),
         }
-    }
-
-    fn update_max_reliable_message(&mut self, max_reliable_message: usize) {
-        self.max_part_count = max_reliable_message
-            .div_ceil(64)
-            .saturating_add(usize::from(MAX_SLOT_REFRAGMENTS))
-            .clamp(1, usize::from(u16::MAX)) as u16;
     }
 
     fn clear(&mut self) {
@@ -621,6 +615,9 @@ impl ReliableLaneState {
         mut decode_budget: DecodeBudget,
     ) -> Self {
         let mut cfg = config;
+        if cfg.min_rto_us > cfg.max_rto_us {
+            core::mem::swap(&mut cfg.min_rto_us, &mut cfg.max_rto_us);
+        }
         cfg.max_in_flight_chunks = cfg.max_in_flight_chunks.clamp(1, MAX_ARQ_WINDOW_CHUNKS);
         cfg.max_chunk_payload = cfg.max_chunk_payload.max(64);
         cfg.fast_resend_threshold = cfg.fast_resend_threshold.max(1);
@@ -682,18 +679,6 @@ impl ReliableLaneState {
         }
     }
 
-    pub(crate) fn update_max_reliable_message(&mut self, max_reliable_message: usize) {
-        self.max_reliable_message = max_reliable_message;
-        if let LaneReceiver::OrderedStream(stream) = &mut self.receiver {
-            stream.update_max_reliable_message(max_reliable_message);
-        }
-    }
-
-    pub(crate) fn update_max_chunk_payload(&mut self, max_chunk_payload: usize) {
-        self.config.max_chunk_payload =
-            self.config.max_chunk_payload.min(max_chunk_payload).max(64);
-    }
-
     fn plan_refragment(&self, clamped: usize) -> Option<RefragmentPlan> {
         let mut oversized_raw: BTreeMap<u32, (Arc<[u8]>, u16, bool)> = BTreeMap::new();
         for entry in self.in_flight.values() {
@@ -725,6 +710,7 @@ impl ReliableLaneState {
         }
         if oversized_raw.is_empty() {
             return Some(RefragmentPlan {
+                cascade_from: None,
                 oversized: BTreeMap::new(),
             });
         }
@@ -773,11 +759,33 @@ impl ReliableLaneState {
             .iter()
             .filter(|c| !oversized.contains_key(&c.msg_id))
             .count();
-        let total_pending_after = total_new_parts.checked_add(kept_pending)?;
+        // Later ordered messages may be outside the peer's receive window. Their old
+        // sequences must not pin UNA ahead of the replacement head.
+        let cascade_from = if self.lane == Lane::ReliableOrdered {
+            oversized.keys().next().copied()
+        } else {
+            None
+        };
+        let cascade_count = self
+            .in_flight
+            .values()
+            .filter(|entry| {
+                let InFlightPayload::Chunk(c) = &entry.payload else {
+                    return false;
+                };
+                cascade_from.is_some_and(|id| c.msg_id >= id) && !oversized.contains_key(&c.msg_id)
+            })
+            .count();
+        let total_pending_after = total_new_parts
+            .checked_add(kept_pending)?
+            .checked_add(cascade_count)?;
         let total_pending_u32 = u32::try_from(total_pending_after).ok()?;
         let base_seq = self.highest_sent_seq.checked_add(1)?;
         base_seq.checked_add(total_pending_u32)?;
-        Some(RefragmentPlan { oversized })
+        Some(RefragmentPlan {
+            oversized,
+            cascade_from,
+        })
     }
 
     /// Pre-validates whether shrinking `max_chunk_payload` to `new_max_chunk` can re-fragment all
@@ -814,15 +822,18 @@ impl ReliableLaneState {
             return;
         }
 
-        // 1. Retire oversized messages' in-flight chunks in-place into `ReliableSkip` tombstones.
+        let mut combined: Vec<ChunkData> = Vec::with_capacity(self.pending_chunks.len());
         for entry in self.in_flight.values_mut() {
-            let retire_len = match &entry.payload {
-                InFlightPayload::Chunk(c) if plan.oversized.contains_key(&c.msg_id) => Some(c.len),
-                _ => None,
-            };
-            if let Some(len) = retire_len {
-                self.unacked_bytes = self.unacked_bytes.saturating_sub(len);
-                self.queued_bytes = self.queued_bytes.saturating_sub(len);
+            if let InFlightPayload::Chunk(c) = &entry.payload {
+                if plan.oversized.contains_key(&c.msg_id) {
+                    self.queued_bytes = self.queued_bytes.saturating_sub(c.len);
+                } else if plan.cascade_from.is_some_and(|id| c.msg_id >= id) {
+                    // Still charged to queued_bytes and unacked_msg_parts.
+                    combined.push(c.clone());
+                } else {
+                    continue;
+                }
+                self.unacked_bytes = self.unacked_bytes.saturating_sub(c.len);
                 entry.payload = InFlightPayload::Skip;
                 entry.needs_immediate_tx = true;
                 entry.fastack_skips = 0;
@@ -830,7 +841,6 @@ impl ReliableLaneState {
         }
 
         // 2. Drain `pending_chunks`, dropping oversized messages' unsent chunks and retaining others.
-        let mut combined: Vec<ChunkData> = Vec::with_capacity(self.pending_chunks.len());
         while let Some(chunk) = self.pending_chunks.pop_front() {
             if plan.oversized.contains_key(&chunk.msg_id) {
                 self.queued_bytes = self.queued_bytes.saturating_sub(chunk.len);
@@ -892,7 +902,7 @@ impl ReliableLaneState {
 
     pub(crate) fn enqueue(&mut self, message: OutboundMessage) -> Result<(), RejectedMessage> {
         let len = message.payload.len();
-        if len > self.max_reliable_message {
+        if self.config.max_queued_messages == 0 || len > self.max_reliable_message {
             return Err(RejectedMessage {
                 message,
                 error: SendError::TooLarge {
@@ -1501,5 +1511,125 @@ impl ReliableLaneState {
                 .initial_rto_us
                 .clamp(self.config.min_rto_us, self.config.max_rto_us),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::vec;
+
+    #[test]
+    fn cascade_preflight_reserves_even_unmodified_chunks_at_sequence_exhaustion() {
+        let mut lane = ReliableLaneState::new(
+            Lane::ReliableOrdered,
+            true,
+            Default::default(),
+            2048,
+            Default::default(),
+        );
+        for len in [1000, 1] {
+            lane.enqueue(OutboundMessage::reliable_ordered(vec![1; len]))
+                .unwrap();
+            let sent = lane.write_tx_chunk_fitting(
+                Timestamp::ZERO,
+                TxChunkBudget {
+                    max_bytes: 1200,
+                    cwnd_remaining_bytes: 1200,
+                    allow_min_progress: true,
+                    allow_rto: true,
+                },
+                &RttEstimator::default(),
+                &mut vec![],
+            );
+            assert!(sent.emitted_seq.is_some());
+        }
+        // Two replacement parts and the single displaced successor need three fresh IDs.
+        lane.highest_sent_seq = u32::MAX - 3;
+        assert!(!lane.can_refragment_for_max_chunk_payload(500));
+        lane.refragment_for_max_chunk_payload(500);
+        assert!(lane.pending_chunks.is_empty());
+        lane.highest_sent_seq -= 1;
+        assert!(lane.can_refragment_for_max_chunk_payload(500));
+        lane.refragment_for_max_chunk_payload(500);
+        assert_eq!(lane.next_chunk_seq, u32::MAX);
+        assert_eq!(lane.queued_bytes, 1001);
+        assert_eq!(lane.unacked_bytes, 0);
+        assert_eq!(
+            lane.pending_chunks
+                .iter()
+                .map(|c| (c.msg_id, c.part_idx))
+                .collect::<Vec<_>>(),
+            [(1, 0), (1, 1), (2, 0)]
+        );
+    }
+
+    #[test]
+    fn bulk_reassembly_charges_metadata_rejects_invalid_parts_and_releases_orphans() {
+        let budget = DecodeBudget {
+            max_per_peer_reassembly_bytes: 16384,
+            max_global_reassembly_bytes: 16384,
+            ..Default::default()
+        };
+        let mut lane =
+            ReliableLaneState::new(Lane::ReliableBulk, false, Default::default(), 2048, budget);
+        let session = SessionId::new(1, 1);
+        let mut out = vec![];
+        let chunk = IncomingChunk {
+            chunk_seq: 1,
+            msg_id: 1,
+            part_idx: 0,
+            part_count: 2,
+            declared_total_bytes: 2048,
+            data: &[4; 1024],
+        };
+        for bad in [
+            IncomingChunk {
+                part_count: 0,
+                ..chunk
+            },
+            IncomingChunk {
+                part_idx: 2,
+                ..chunk
+            },
+            IncomingChunk {
+                declared_total_bytes: u32::MAX,
+                ..chunk
+            },
+            IncomingChunk {
+                declared_total_bytes: 512,
+                ..chunk
+            },
+            IncomingChunk {
+                part_count: u16::MAX,
+                ..chunk
+            },
+        ] {
+            lane.on_chunk(session, bad, Timestamp::ZERO, &mut out);
+        }
+        assert_eq!(lane.rx_una, 0);
+        for msg_id in 1..=256 {
+            lane.on_chunk(
+                session,
+                IncomingChunk {
+                    chunk_seq: lane.rx_una + 1,
+                    msg_id,
+                    ..chunk
+                },
+                Timestamp::ZERO,
+                &mut out,
+            );
+            let LaneReceiver::UnorderedBulk(pool) = &lane.receiver else {
+                panic!()
+            };
+            assert!(pool.global_accounted_bytes() <= 16384);
+        }
+        assert!(out.is_empty());
+        assert!((1..16).contains(&lane.rx_una));
+        lane.clear_session(session);
+        let LaneReceiver::UnorderedBulk(pool) = &lane.receiver else {
+            panic!()
+        };
+        assert_eq!(pool.global_accounted_bytes(), 0);
     }
 }

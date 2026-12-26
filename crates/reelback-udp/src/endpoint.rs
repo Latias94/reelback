@@ -26,9 +26,9 @@ use crate::wire::{
     INNER_FAST_HEADER_BYTES, INNER_HANDSHAKE_CONFIRM_BYTES, INNER_PING_PONG_BYTES,
     INNER_RELIABLE_ACK_BYTES, InnerFrame, MAX_AUTH_PAYLOAD_BYTES, NONCE_ENTROPY_BYTES,
     SERVER_ACCEPT_HEADER_BYTES, TAG_CLIENT_CONNECT, TAG_CLIENT_HELLO, TAG_COOKIE_CHALLENGE,
-    TAG_DATA, TAG_SERVER_ACCEPT, UdpPeerAddr, WireError, decode_client_connect,
+    TAG_DATA, TAG_SERVER_ACCEPT, UdpPeerAddr, UdpTransportParams, WireError, decode_client_connect,
     decode_client_hello, decode_cookie_challenge, decode_inner_frames_bounded, encode_client_hello,
-    encode_cookie_challenge, encode_inner_frame, read_array, read_u32_le, read_u64_le,
+    encode_cookie_challenge, encode_inner_frame, read_array, read_u64_le,
 };
 
 const CODE_SERVER_FULL: u16 = 503;
@@ -112,32 +112,55 @@ impl UdpConfig {
     #[inline]
     #[must_use]
     pub fn max_plaintext_bytes(&self) -> usize {
-        self.max_datagram_bytes
-            .saturating_sub(DATA_OVERHEAD_BYTES)
-            .max(crate::wire::INNER_RELIABLE_CHUNK_HEADER_BYTES + 64)
+        self.max_wire_data_bytes() - DATA_OVERHEAD_BYTES
     }
 
     /// Maximum accepted wire size of an inbound `TAG_DATA` packet (enforced before AEAD work).
     #[inline]
     #[must_use]
     pub fn max_wire_data_bytes(&self) -> usize {
-        DATA_OVERHEAD_BYTES.saturating_add(self.max_plaintext_bytes())
+        self.max_datagram_bytes.clamp(
+            UdpTransportParams::MIN_DATAGRAM,
+            UdpTransportParams::MAX_DATAGRAM,
+        )
+    }
+
+    fn params(&self) -> UdpTransportParams {
+        UdpTransportParams {
+            max_datagram_bytes: self.max_wire_data_bytes() as u16,
+            max_reliable_message: if self.reliable.max_queued_messages == 0 {
+                0
+            } else {
+                u32::try_from(
+                    self.max_reliable_message
+                        .min(self.reliable.max_queued_bytes),
+                )
+                .unwrap_or(u32::MAX)
+            },
+            max_messages_per_packet: self.decode_budget.max_messages_per_packet.max(1),
+        }
     }
 
     /// Advertised `PayloadLimits` derived from this configuration.
     #[must_use]
     pub fn payload_limits(&self) -> PayloadLimits {
-        let max_unreliable = self
-            .max_plaintext_bytes()
-            .saturating_sub(INNER_FAST_HEADER_BYTES);
+        self.limits_for(self.params())
+    }
+
+    fn limits_for(&self, params: UdpTransportParams) -> PayloadLimits {
+        let plaintext = usize::from(params.max_datagram_bytes) - DATA_OVERHEAD_BYTES;
         PayloadLimits {
-            max_unreliable_payload: max_unreliable,
-            max_reliable_message: self.max_reliable_message,
-            preferred_bulk_chunk: self.reliable.max_chunk_payload.min(
-                self.max_plaintext_bytes()
-                    .saturating_sub(crate::wire::INNER_RELIABLE_CHUNK_HEADER_BYTES)
-                    .max(64),
-            ),
+            max_unreliable_payload: if self.max_fast_queued_messages == 0 {
+                0
+            } else {
+                (plaintext - INNER_FAST_HEADER_BYTES).min(self.max_fast_queued_bytes)
+            },
+            max_reliable_message: params.max_reliable_message as usize,
+            preferred_bulk_chunk: self
+                .reliable
+                .max_chunk_payload
+                .max(64)
+                .min(plaintext - crate::wire::INNER_RELIABLE_CHUNK_HEADER_BYTES),
             revision: 1,
         }
     }
@@ -153,7 +176,7 @@ impl UdpConfig {
                 ReliabilityOwner::Software,
                 ReliabilityOwner::Software,
             ],
-            max_reliable_message: self.max_reliable_message,
+            max_reliable_message: self.params().max_reliable_message as usize,
             encrypted: true,
             native_telemetry: true,
         }
@@ -174,7 +197,7 @@ pub struct UdpDatagram {
 struct DataPacketOutcome {
     remote_disconnect: Option<DisconnectReason>,
     saw_handshake_confirm: bool,
-    auth_accept: Option<(PeerId, u32, u32)>,
+    auth_accept: Option<PeerId>,
     auth_reject: Option<u16>,
 }
 
@@ -191,7 +214,8 @@ struct UdpSessionState {
     replay: ReplayWindow,
     limits: PayloadLimits,
     caps: TransportCapabilities,
-    /// Effective maximum plaintext payload per encrypted TX datagram (clamped to server limits).
+    /// Immutable negotiated ceilings. Local path discovery may further reduce TX size.
+    params: UdpTransportParams,
     max_tx_plaintext: usize,
     fast_tx: VecDeque<OutboundMessage>,
     fast_tx_bytes: usize,
@@ -207,7 +231,7 @@ struct UdpSessionState {
     last_ping_sent_at: Timestamp,
     pending_pong: Option<u64>,
     pending_handshake_confirm: bool,
-    pending_auth_accept: Option<(PeerId, PayloadLimits)>,
+    pending_auth_accept: Option<PeerId>,
     closed: bool,
     /// Reusable decryption buffer eliminating per-packet heap allocation on `receive_data_packet`.
     rx_scratch: Vec<u8>,
@@ -224,25 +248,13 @@ impl UdpSessionState {
         tx_dir: Direction,
         rx_dir: Direction,
         config: &UdpConfig,
-        mut limits: PayloadLimits,
+        params: UdpTransportParams,
         now: Timestamp,
     ) -> Self {
-        let max_tx_plaintext = config
-            .max_plaintext_bytes()
-            .min(
-                limits
-                    .max_unreliable_payload
-                    .saturating_add(INNER_FAST_HEADER_BYTES),
-            )
-            .max(crate::wire::INNER_RELIABLE_CHUNK_HEADER_BYTES + 64);
+        let max_tx_plaintext = usize::from(params.max_datagram_bytes) - DATA_OVERHEAD_BYTES;
+        let limits = config.limits_for(params);
         let mut reliable_cfg = config.reliable;
-        let max_chunk_fit = max_tx_plaintext
-            .saturating_sub(crate::wire::INNER_RELIABLE_CHUNK_HEADER_BYTES)
-            .max(64);
-        reliable_cfg.max_chunk_payload = reliable_cfg.max_chunk_payload.min(max_chunk_fit);
-        limits.preferred_bulk_chunk = limits
-            .preferred_bulk_chunk
-            .min(reliable_cfg.max_chunk_payload);
+        reliable_cfg.max_chunk_payload = limits.preferred_bulk_chunk;
         let mut caps = config.capabilities();
         caps.max_reliable_message = limits.max_reliable_message;
         let bulk = ReliableLaneState::new(
@@ -271,6 +283,7 @@ impl UdpSessionState {
             replay: ReplayWindow::new(),
             limits,
             caps,
+            params,
             max_tx_plaintext,
             fast_tx: VecDeque::new(),
             fast_tx_bytes: 0,
@@ -292,35 +305,8 @@ impl UdpSessionState {
             pending_handshake_confirm: false,
             pending_auth_accept: None,
             closed: false,
-            rx_scratch: Vec::with_capacity(config.max_plaintext_bytes()),
+            rx_scratch: Vec::with_capacity(max_tx_plaintext),
         }
-    }
-
-    fn apply_narrowed_limits(&mut self, server_unrel: u32, server_rel: u32) {
-        self.limits.max_unreliable_payload = self
-            .limits
-            .max_unreliable_payload
-            .min(server_unrel as usize);
-        self.limits.max_reliable_message =
-            self.limits.max_reliable_message.min(server_rel as usize);
-        self.max_tx_plaintext = self
-            .max_tx_plaintext
-            .min((server_unrel as usize).saturating_add(INNER_FAST_HEADER_BYTES))
-            .max(crate::wire::INNER_RELIABLE_CHUNK_HEADER_BYTES + 64);
-        let max_chunk_fit = self
-            .max_tx_plaintext
-            .saturating_sub(crate::wire::INNER_RELIABLE_CHUNK_HEADER_BYTES)
-            .max(64);
-        self.bulk.update_max_chunk_payload(max_chunk_fit);
-        self.ordered.update_max_chunk_payload(max_chunk_fit);
-        self.limits.preferred_bulk_chunk = self.limits.preferred_bulk_chunk.min(max_chunk_fit);
-        self.cc
-            .set_max_datagram_bytes(DATA_OVERHEAD_BYTES.saturating_add(self.max_tx_plaintext));
-        self.caps.max_reliable_message = self.limits.max_reliable_message;
-        self.bulk
-            .update_max_reliable_message(self.limits.max_reliable_message);
-        self.ordered
-            .update_max_reliable_message(self.limits.max_reliable_message);
     }
 
     fn apply_blackhole_mtu_shrink(
@@ -415,7 +401,8 @@ impl UdpSessionState {
         match message.lane {
             Lane::UnreliableFast => {
                 let len = message.payload.len();
-                if len > self.limits.max_unreliable_payload {
+                if config.max_fast_queued_messages == 0 || len > self.limits.max_unreliable_payload
+                {
                     return Err(RejectedMessage {
                         message,
                         error: SendError::TooLarge {
@@ -454,7 +441,9 @@ impl UdpSessionState {
         if !config.allow_address_migration && from != self.remote_addr {
             return None;
         }
-        if data.len() < DATA_OVERHEAD_BYTES || data.len() > config.max_wire_data_bytes() {
+        if data.len() < DATA_OVERHEAD_BYTES
+            || data.len() > usize::from(self.params.max_datagram_bytes)
+        {
             return None;
         }
         let seq = read_u64_le(data, 9).ok()?;
@@ -494,10 +483,11 @@ impl UdpSessionState {
             return outcome;
         };
 
+        let prev_highest = self.replay.highest_seq();
         let Ok(skipped) = self.replay.accept(seq) else {
             return outcome;
         };
-        if config.allow_address_migration {
+        if config.allow_address_migration && seq > prev_highest {
             self.remote_addr = from;
         }
         for _ in 0..skipped.min(64) {
@@ -512,7 +502,7 @@ impl UdpSessionState {
         let mut frames = Vec::new();
         if decode_inner_frames_bounded(
             &plaintext,
-            usize::from(config.decode_budget.max_messages_per_packet.max(1)),
+            usize::from(self.params.max_messages_per_packet),
             &mut frames,
         )
         .is_ok()
@@ -545,19 +535,15 @@ impl UdpSessionState {
         let mut frames = Vec::new();
         if decode_inner_frames_bounded(
             &plaintext,
-            usize::from(config.decode_budget.max_messages_per_packet.max(1)),
+            usize::from(self.params.max_messages_per_packet),
             &mut frames,
         )
         .is_ok()
         {
             for &frame in &frames {
                 match frame {
-                    InnerFrame::AuthAccept {
-                        peer_id,
-                        max_unreliable,
-                        max_reliable,
-                    } => {
-                        outcome.auth_accept = Some((PeerId(peer_id), max_unreliable, max_reliable));
+                    InnerFrame::AuthAccept { peer_id, params } if params == self.params => {
+                        outcome.auth_accept = Some(PeerId(peer_id));
                     }
                     InnerFrame::AuthReject(code) => {
                         outcome.auth_reject = Some(code);
@@ -579,10 +565,7 @@ impl UdpSessionState {
                 self.lost_run.observe(true);
                 self.rx_bytes = self.rx_bytes.saturating_add(data.len() as u64);
                 self.last_rx_at = now;
-                if let Some((pid, server_unrel, server_rel)) = outcome.auth_accept {
-                    self.peer_id = Some(pid);
-                    self.apply_narrowed_limits(server_unrel, server_rel);
-                }
+                self.peer_id = outcome.auth_accept;
                 // Process any piggybacked frames in this same `AuthAccept` packet after applying limits.
                 self.process_decoded_frames(&frames, now, out_post_connect_events, &mut outcome);
             }
@@ -689,13 +672,9 @@ impl UdpSessionState {
                         outcome.saw_handshake_confirm = true;
                     }
                 }
-                InnerFrame::AuthAccept {
-                    peer_id,
-                    max_unreliable,
-                    max_reliable,
-                } => {
-                    if self.rx_dir == Direction::ServerToClient {
-                        outcome.auth_accept = Some((PeerId(peer_id), max_unreliable, max_reliable));
+                InnerFrame::AuthAccept { peer_id, params } => {
+                    if params == self.params && self.rx_dir == Direction::ServerToClient {
+                        outcome.auth_accept = Some(PeerId(peer_id));
                     }
                 }
                 InnerFrame::AuthReject(code) => {
@@ -761,7 +740,7 @@ impl UdpSessionState {
         out_events: &mut VecDeque<TransportEvent>,
     ) {
         let max_packets = config.max_packets_per_flush.max(1);
-        let max_frames = usize::from(config.decode_budget.max_messages_per_packet.max(1));
+        let max_frames = usize::from(self.params.max_messages_per_packet);
         let mut packets_emitted = 0usize;
 
         if self.closed {
@@ -789,16 +768,14 @@ impl UdpSessionState {
                 self.pending_handshake_confirm = false;
                 frame_count += 1;
             }
-            if let Some((pid, lim)) = self.pending_auth_accept
+            if let Some(pid) = self.pending_auth_accept
                 && frame_count < max_frames
                 && pt_len(&pkt) + INNER_AUTH_ACCEPT_BYTES <= max_pt
             {
                 let _ = encode_inner_frame(
                     &InnerFrame::AuthAccept {
                         peer_id: pid.0,
-                        max_unreliable: u32::try_from(lim.max_unreliable_payload)
-                            .unwrap_or(u32::MAX),
-                        max_reliable: u32::try_from(lim.max_reliable_message).unwrap_or(u32::MAX),
+                        params: self.params,
                     },
                     &mut pkt,
                 );
@@ -1171,6 +1148,7 @@ fn encrypt_small_data_packet(
 
 /// Half-open server handshake awaiting the client's 3-way `HandshakeConfirm` under fresh data keys.
 struct PendingAccept {
+    params: UdpTransportParams,
     hs_conn_id: u64,
     remote_addr: UdpPeerAddr,
     client_nonce: [u8; NONCE_ENTROPY_BYTES],
@@ -1231,7 +1209,7 @@ pub struct UdpServerCore<A: AuthHook> {
     pending_accepts: BTreeMap<u64, PendingEntry>,
     hs_to_pending: BTreeMap<u64, u64>,
     events: VecDeque<TransportEvent>,
-    outbound: VecDeque<UdpDatagram>,
+    pub(crate) outbound: VecDeque<UdpDatagram>,
     rx_scratch: Vec<u8>,
     last_now: Timestamp,
 }
@@ -1462,9 +1440,9 @@ impl<A: AuthHook> UdpServerCore<A> {
             return;
         };
 
-        let limits = self.config.payload_limits();
+        let params = self.config.params().negotiate(view.params);
         let Some(accept_packet) =
-            build_server_accept_packet(&hs_keys, &server_session_salt, &view.tag, limits)
+            build_server_accept_packet(&hs_keys, &server_session_salt, &view.tag, params)
         else {
             return;
         };
@@ -1479,6 +1457,7 @@ impl<A: AuthHook> UdpServerCore<A> {
         self.pending_accepts.insert(
             data_cid,
             PendingEntry::AwaitingConfirm(Box::new(PendingAccept {
+                params,
                 hs_conn_id: hs_cid,
                 remote_addr: from,
                 client_nonce: view.client_nonce,
@@ -1502,7 +1481,7 @@ impl<A: AuthHook> UdpServerCore<A> {
                 if outcome.saw_handshake_confirm
                     && let Some(pid) = sess.peer_id
                 {
-                    sess.pending_auth_accept = Some((pid, sess.limits));
+                    sess.pending_auth_accept = Some(pid);
                     sess.flush(now, &self.config, &mut self.outbound, &mut self.events);
                 }
                 outcome
@@ -1578,6 +1557,7 @@ impl<A: AuthHook> UdpServerCore<A> {
 
         self.rx_scratch.clear();
         self.rx_scratch.extend_from_slice(ciphertext);
+        let max_frames;
         {
             let Some(PendingEntry::AwaitingConfirm(pending)) =
                 self.pending_accepts.get(&data_conn_id)
@@ -1585,7 +1565,10 @@ impl<A: AuthHook> UdpServerCore<A> {
                 self.rx_scratch.clear();
                 return;
             };
-            if !self.config.allow_address_migration && from != pending.remote_addr {
+            max_frames = usize::from(pending.params.max_messages_per_packet);
+            if data.len() > usize::from(pending.params.max_datagram_bytes)
+                || (!self.config.allow_address_migration && from != pending.remote_addr)
+            {
                 self.rx_scratch.clear();
                 return;
             }
@@ -1607,12 +1590,8 @@ impl<A: AuthHook> UdpServerCore<A> {
 
         let plaintext = core::mem::take(&mut self.rx_scratch);
         let mut frames = Vec::new();
-        let valid_confirm = decode_inner_frames_bounded(
-            &plaintext,
-            usize::from(self.config.decode_budget.max_messages_per_packet.max(1)),
-            &mut frames,
-        )
-        .is_ok()
+        let valid_confirm = decode_inner_frames_bounded(&plaintext, max_frames, &mut frames)
+            .is_ok()
             && frames
                 .iter()
                 .any(|f| matches!(f, InnerFrame::HandshakeConfirm));
@@ -1655,8 +1634,6 @@ impl<A: AuthHook> UdpServerCore<A> {
             return;
         };
 
-        let limits = self.config.payload_limits();
-        let caps = self.config.capabilities();
         let peer_addr = if self.config.allow_address_migration {
             from
         } else {
@@ -1671,14 +1648,14 @@ impl<A: AuthHook> UdpServerCore<A> {
             Direction::ServerToClient,
             Direction::ClientToServer,
             &self.config,
-            limits,
+            pending.params,
             now,
         );
         let _ = state.replay.accept(seq);
         state.lost_run.observe(true);
         state.rx_bytes = state.rx_bytes.saturating_add(data.len() as u64);
         state.last_rx_at = now;
-        state.pending_auth_accept = Some((peer_id, limits));
+        state.pending_auth_accept = Some(peer_id);
 
         self.events.push_back(TransportEvent::Connecting {
             session: session_id,
@@ -1687,8 +1664,8 @@ impl<A: AuthHook> UdpServerCore<A> {
         self.events.push_back(TransportEvent::Connected {
             session: session_id,
             peer_id: Some(peer_id),
-            capabilities: caps,
-            limits,
+            capabilities: state.caps,
+            limits: state.limits,
         });
 
         let mut outcome = DataPacketOutcome::default();
@@ -1795,7 +1772,7 @@ fn build_server_accept_packet(
     hs_keys: &HandshakeKeys,
     server_session_salt: &[u8; NONCE_ENTROPY_BYTES],
     client_connect_tag: &[u8; AEAD_TAG_BYTES],
-    limits: PayloadLimits,
+    params: UdpTransportParams,
 ) -> Option<Vec<u8>> {
     let mut aad = [0u8; SERVER_ACCEPT_HEADER_BYTES];
     if let Some(t) = aad.first_mut() {
@@ -1807,15 +1784,7 @@ fn build_server_accept_packet(
     if let Some(salt) = aad.get_mut(9..SERVER_ACCEPT_HEADER_BYTES) {
         salt.copy_from_slice(server_session_salt);
     }
-    let mut pt = [0u8; 8];
-    let unrel = u32::try_from(limits.max_unreliable_payload).unwrap_or(u32::MAX);
-    let rel = u32::try_from(limits.max_reliable_message).unwrap_or(u32::MAX);
-    if let Some(dst) = pt.get_mut(0..4) {
-        dst.copy_from_slice(&unrel.to_le_bytes());
-    }
-    if let Some(dst) = pt.get_mut(4..8) {
-        dst.copy_from_slice(&rel.to_le_bytes());
-    }
+    let mut pt = params.encode();
     let tag = hs_keys
         .encrypt_server_accept(server_session_salt, client_connect_tag, &aad, &mut pt)
         .ok()?;
@@ -1948,7 +1917,7 @@ pub struct UdpClientCore {
     config: UdpConfig,
     phase: ClientPhase,
     events: VecDeque<TransportEvent>,
-    outbound: VecDeque<UdpDatagram>,
+    pub(crate) outbound: VecDeque<UdpDatagram>,
     last_now: Timestamp,
 }
 
@@ -1976,37 +1945,45 @@ impl UdpClientCore {
         ))
     }
 
-    /// Starts an authenticated UDP client handshake to `server_addr`.
+    /// Starts an authenticated UDP client handshake. Oversized auth queues a local
+    /// AuthRejected(413) without sending a packet. Use Self::try_new for a synchronous error.
     #[must_use]
     pub fn new(
         server_addr: UdpPeerAddr,
         psk: UdpPsk,
         client_nonce: [u8; NONCE_ENTROPY_BYTES],
-        mut auth_payload: Vec<u8>,
+        auth_payload: Vec<u8>,
         config: UdpConfig,
         now: Timestamp,
     ) -> Self {
-        if auth_payload.len() > MAX_AUTH_PAYLOAD_BYTES {
-            auth_payload.truncate(MAX_AUTH_PAYLOAD_BYTES);
-        }
-        let hello = encode_client_hello(&client_nonce);
         let mut outbound = VecDeque::new();
-        outbound.push_back(UdpDatagram {
-            peer: server_addr,
-            payload: hello,
-        });
+        let mut events = VecDeque::new();
+        let session_id = SessionId::new(1, 1);
+        let phase = if auth_payload.len() > MAX_AUTH_PAYLOAD_BYTES {
+            events.push_back(TransportEvent::Disconnected {
+                session: session_id,
+                reason: DisconnectReason::AuthRejected(413),
+            });
+            ClientPhase::Closed
+        } else {
+            outbound.push_back(UdpDatagram {
+                peer: server_addr,
+                payload: encode_client_hello(&client_nonce),
+            });
+            ClientPhase::HelloSent {
+                started_at: now,
+                last_sent_at: now,
+            }
+        };
         Self {
-            session_id: SessionId::new(1, 1),
+            session_id,
             server_addr,
             psk,
             client_nonce,
             auth_payload,
             config,
-            phase: ClientPhase::HelloSent {
-                started_at: now,
-                last_sent_at: now,
-            },
-            events: VecDeque::new(),
+            phase,
+            events,
             outbound,
             last_now: now,
         }
@@ -2107,6 +2084,8 @@ impl UdpClientCore {
             dst.copy_from_slice(&auth_len.to_le_bytes());
         }
 
+        aad.get_mut(75..)?
+            .copy_from_slice(&self.config.params().encode());
         let mut pkt = Vec::with_capacity(
             CLIENT_CONNECT_HEADER_BYTES + self.auth_payload.len() + AEAD_TAG_BYTES,
         );
@@ -2159,20 +2138,12 @@ impl UdpClientCore {
         {
             return;
         }
-        let Ok(server_max_unreliable) = read_u32_le(&pt, 0) else {
+        let Ok(params) = UdpTransportParams::decode(&pt) else {
             return;
         };
-        let Ok(server_max_reliable) = read_u32_le(&pt, 4) else {
+        if params != self.config.params().negotiate(params) {
             return;
-        };
-
-        let mut limits = self.config.payload_limits();
-        limits.max_unreliable_payload = limits
-            .max_unreliable_payload
-            .min(server_max_unreliable as usize);
-        limits.max_reliable_message = limits
-            .max_reliable_message
-            .min(server_max_reliable as usize);
+        }
 
         let data_keys = SessionKeys::derive(
             &self.psk,
@@ -2190,7 +2161,7 @@ impl UdpClientCore {
             Direction::ClientToServer,
             Direction::ServerToClient,
             &self.config,
-            limits,
+            params,
             now,
         ));
         sess.pending_handshake_confirm = true;
