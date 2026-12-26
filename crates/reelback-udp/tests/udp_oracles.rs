@@ -561,6 +561,147 @@ fn three_lane_isolation_kcp_fast_retransmit_and_lazy_bulk_recovery() {
     assert!(server.telemetry(server_sid).is_some());
 }
 
+fn connected_session(events: &[TransportEvent]) -> Option<SessionId> {
+    events.iter().find_map(|event| match event {
+        TransportEvent::Connected { session, .. } => Some(*session),
+        _ => None,
+    })
+}
+
+#[test]
+fn post_connect_close_burst_preserves_auth_rejection_only_from_server() {
+    use DisconnectReason::{AuthRejected, LocalClose, RemoteClose};
+    let now = Timestamp::ZERO;
+    let addrs = (UdpPeerAddr::Virtual(1), UdpPeerAddr::Virtual(2));
+    for code in [0x5343, 409] {
+        for (from_server, sent, expected) in [
+            (true, AuthRejected(code), AuthRejected(code)),
+            (true, LocalClose(code), RemoteClose(code)),
+            (false, AuthRejected(code), RemoteClose(code)),
+        ] {
+            let psk = UdpPsk::new([42; 32]);
+            let mut server = UdpServerCore::new(
+                psk.clone(),
+                [1; 32],
+                SequentialAuthHook::default(),
+                UdpConfig::default(),
+                now,
+            );
+            let mut client =
+                UdpClientCore::new(addrs.0, psk, [2; 24], Vec::new(), UdpConfig::default(), now);
+            let (mut se, mut ce) = (Vec::new(), Vec::new());
+            for _ in 0..3 {
+                pump_virtual(
+                    &mut server,
+                    &mut client,
+                    addrs,
+                    now,
+                    |_, _, _| false,
+                    &mut se,
+                    &mut ce,
+                );
+            }
+            let sid = connected_session(&se).unwrap();
+            let cid = connected_session(&ce).unwrap();
+            se.clear();
+            ce.clear();
+            if from_server {
+                server.disconnect(sid, sent);
+            } else {
+                client.disconnect(cid, sent);
+            }
+            // Lose the first two copies. The final packet alone must carry the typed reason.
+            let mut copies = 0;
+            pump_virtual(
+                &mut server,
+                &mut client,
+                addrs,
+                now,
+                |c2s, index, _| {
+                    assert_ne!(c2s, from_server);
+                    copies += 1;
+                    index < 3
+                },
+                &mut se,
+                &mut ce,
+            );
+            assert_eq!(copies, 3);
+            assert_eq!(
+                se,
+                [TransportEvent::Disconnected {
+                    session: sid,
+                    reason: if from_server { sent } else { expected },
+                }]
+            );
+            assert_eq!(
+                ce,
+                [TransportEvent::Disconnected {
+                    session: cid,
+                    reason: if from_server { expected } else { sent },
+                }]
+            );
+            assert_eq!(server.active_session_count(), 0);
+            assert!(client.capabilities(cid).is_none());
+        }
+    }
+}
+
+#[test]
+fn socket_post_connect_auth_rejection_is_server_only() {
+    for code in [0x5343, 409] {
+        for from_server in [true, false] {
+            let psk = UdpPsk::new([42; 32]);
+            let mut server = UdpServerDriver::bind(
+                "127.0.0.1:0",
+                psk.clone(),
+                SequentialAuthHook::default(),
+                UdpConfig::default(),
+                Timestamp::ZERO,
+            )
+            .unwrap();
+            let mut client = UdpClientDriver::connect(
+                server.local_addr().unwrap(),
+                psk,
+                Vec::new(),
+                UdpConfig::default(),
+                Timestamp::ZERO,
+            )
+            .unwrap();
+            let start = Instant::now();
+            let (mut se, mut ce) = (Vec::new(), Vec::new());
+            let now = || {
+                assert!(
+                    start.elapsed() < Duration::from_secs(4),
+                    "UDP loopback deadline"
+                );
+                Timestamp::from_micros(start.elapsed().as_micros() as u64)
+            };
+            let (sid, cid) = loop {
+                let _ = server.poll(now(), &mut se, PollBudget::default());
+                let _ = client.poll(now(), &mut ce, PollBudget::default());
+                if let (Some(sid), Some(cid)) = (connected_session(&se), connected_session(&ce)) {
+                    break (sid, cid);
+                }
+                std::thread::yield_now();
+            };
+            let sent = DisconnectReason::AuthRejected(code);
+            let (peer, session, reason): (&mut dyn TransportDriver, _, _) = if from_server {
+                server.disconnect(sid, sent);
+                (&mut client, cid, sent)
+            } else {
+                client.disconnect(cid, sent);
+                (&mut server, sid, DisconnectReason::RemoteClose(code))
+            };
+            let mut events = Vec::new();
+            while events.is_empty() {
+                let _ = peer.poll(now(), &mut events, PollBudget::default());
+                std::thread::yield_now();
+            }
+            assert_eq!(events, [TransportEvent::Disconnected { session, reason }]);
+        }
+    }
+}
+
 #[test]
 fn real_os_udp_socket_loopback_and_transport_mux_interop() {
     let psk = UdpPsk::new([0x42u8; 32]);

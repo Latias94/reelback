@@ -12,7 +12,11 @@ use reelback_core::{
     PollBudget, PriorityCandidate, ReconnectPolicy, SequentialAuthHook, ServerRoom,
     ServerRoomConfig, ServerRoomEvent, SessionId, Timestamp, TransportDriver, UnreliableCapability,
 };
-use reelback_webtransport_native::{ClientTlsConfig, WebTransportClientDriver, WebTransportConfig};
+use reelback_udp::{UdpClientDriver, UdpConfig, UdpPsk, UdpServerDriver};
+use reelback_webtransport_native::{
+    ClientTlsConfig, SelfSignedIdentity, WebTransportClientDriver, WebTransportConfig,
+    WebTransportServerDriver,
+};
 use reelback_wire::{ComponentId, ComponentSchema, FieldDesc, FieldKind, SchemaTable, ViewMask};
 use reelback_ws::{WebSocketClientDriver, WebSocketConfig, WebSocketServerDriver};
 use tokio::runtime::{Builder, Runtime};
@@ -347,128 +351,186 @@ fn live_websocket_reconnects_and_replication_resumes() {
     assert!(client.driver().capabilities(first).is_none());
 }
 
-#[test]
-fn post_connect_schema_mismatch_and_duplicate_peer_never_reconnect_over_ws() {
-    let rt = runtime();
-    let mut game = Game::new();
-    let url = listen(&rt, &mut game.server, SequentialAuthHook::default());
+struct FixedPeer;
+impl AuthHook for FixedPeer {
+    fn authenticate(&mut self, _: &[u8]) -> Result<PeerId, u16> {
+        Ok(PeerId(77))
+    }
+}
 
-    // 1. Schema mismatch (`AuthRejected(0x5343)`) over real WS with `retry_on_remote_close: true`:
-    //    MUST terminate fail-closed after exactly 1 dial (P1 #2).
-    let wrong_schemas = SchemaTable::new();
-    let calls = Cell::new(0);
+fn check_post_connect_rejections<D: TransportDriver + 'static>(
+    game: &mut Game,
+    candidate: CandidateSpec,
+    dial: impl Fn(Timestamp) -> D,
+) {
+    assert_stops_after_one_dial(game, candidate, &dial, SchemaTable::new(), 0x5343);
+
+    // Reserve the same identity only after the schema-mismatched session has retired.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let (mut se, mut ce) = (Vec::new(), Vec::new());
+    while game.server.peer_count() != 0 {
+        assert!(
+            Instant::now() < deadline,
+            "schema mismatch session still live"
+        );
+        let _ = game.server.poll(game.now(), PollBudget::default(), &mut se);
+        std::thread::yield_now();
+    }
+    let mut holder = ClientRoom::new(
+        dial(game.now()),
+        game.schemas.clone(),
+        ClientRoomConfig::default(),
+    );
+    while holder.session_id().is_none() || game.server.session_for_peer(PeerId(77)).is_none() {
+        assert!(
+            Instant::now() < deadline,
+            "holder failed to connect: {se:?} {ce:?}"
+        );
+        let now = game.now();
+        let _ = game.server.poll(now, PollBudget::default(), &mut se);
+        let _ = holder.poll(now, PollBudget::default(), &mut ce);
+        std::thread::yield_now();
+    }
+    let original = game.server.session_for_peer(PeerId(77));
+    assert_stops_after_one_dial(game, candidate, &dial, game.schemas.clone(), 409);
+    assert_eq!(game.server.session_for_peer(PeerId(77)), original);
+}
+
+fn assert_stops_after_one_dial<D: TransportDriver + 'static>(
+    game: &mut Game,
+    candidate: CandidateSpec,
+    dial: impl Fn(Timestamp) -> D,
+    schemas: SchemaTable,
+    code: u16,
+) {
     let policy = ReconnectPolicy {
         retry_on_remote_close: true,
         initial_backoff_us: 20_000,
         jitter_permille: 0,
         ..ReconnectPolicy::default()
     };
-    let driver = FallbackTransportDriver::new(vec![WS], policy, |_| {
-        calls.set(calls.get() + 1);
-        Ok(ws_client(&rt, &url))
-    })
-    .unwrap();
-    let mut client = ClientRoom::new(driver, wrong_schemas, ClientRoomConfig::default());
+    let deadline = Instant::now() + Duration::from_secs(5);
     let (mut se, mut ce) = (Vec::new(), Vec::new());
-    let mut disc_reason = None;
-    let deadline = Instant::now() + Duration::from_secs(4);
-    while disc_reason.is_none() && Instant::now() < deadline {
+    let calls = Cell::new(0);
+    let start = game.now();
+    let driver = FallbackTransportDriver::new(
+        vec![candidate, CandidateSpec::new("backup", 3000)],
+        policy,
+        |index| {
+            calls.set(calls.get() + 1);
+            assert_eq!(index, 0, "unexpected fallback for {code}");
+            Ok(Box::new(dial(start)))
+        },
+    )
+    .unwrap();
+    let mut client = ClientRoom::new(driver, schemas, ClientRoomConfig::default());
+    let mut disconnected = None;
+    while disconnected.is_none() && Instant::now() < deadline {
         let now = game.now();
         let _ = game.server.poll(now, PollBudget::default(), &mut se);
         let _ = client.poll(now, PollBudget::default(), &mut ce);
-        for ev in ce.drain(..) {
-            match ev {
-                ClientRoomEvent::Connected { .. } => client.signal_in_game().unwrap(),
-                ClientRoomEvent::Disconnected { reason } => disc_reason = Some(reason),
+        for event in ce.drain(..) {
+            match event {
+                ClientRoomEvent::Connected { .. } if code == 0x5343 => {
+                    client.signal_in_game().unwrap()
+                }
+                ClientRoomEvent::Disconnected { reason } => disconnected = Some(reason),
                 _ => {}
             }
         }
-        std::thread::sleep(Duration::from_millis(2));
+        std::thread::yield_now();
     }
     assert_eq!(
-        disc_reason,
-        Some(DisconnectReason::AuthRejected(
-            reelback_core::SCHEMA_MISMATCH_DISCONNECT_CODE
-        ))
+        disconnected,
+        Some(DisconnectReason::AuthRejected(code)),
+        "{se:?}"
     );
+    let reason = FallbackStopReason::AuthRejected(code);
+    assert_eq!(client.driver().phase(), FallbackPhase::Stopped { reason });
     let out = client.poll(
         Timestamp::from_millis(60_000),
         PollBudget::default(),
         &mut ce,
     );
+    let mut history = Vec::new();
+    client.driver_mut().drain_fallback_events(&mut history);
     assert_eq!(out.next_wakeup, None);
-    assert_eq!(calls.get(), 1);
-    assert_eq!(
-        client.driver().phase(),
-        FallbackPhase::Stopped {
-            reason: FallbackStopReason::AuthRejected(
-                reelback_core::SCHEMA_MISMATCH_DISCONNECT_CODE
-            )
-        }
+    assert_eq!(calls.get(), 1, "{history:?}");
+    assert!(
+        matches!(
+            history.as_slice(),
+            [
+                FallbackEvent::Attempting { candidate_index: 0, cycle: 0, .. },
+                FallbackEvent::Connected { candidate_index: 0, .. },
+                FallbackEvent::Stopped { reason: stopped },
+            ] if *stopped == reason
+        ),
+        "{history:?}"
     );
+}
 
-    // 2. Duplicate authenticated `PeerId` (`AuthRejected(409)`) over real WS with
-    //    `retry_on_remote_close: true`: MUST stop after 1 dial!
-    struct FixedPeer;
-    impl AuthHook for FixedPeer {
-        fn authenticate(&mut self, _: &[u8]) -> Result<PeerId, u16> {
-            Ok(PeerId(77))
-        }
-    }
-    let dup_url = listen(&rt, &mut game.server, FixedPeer);
-    let mut holder = ClientRoom::new(
+#[test]
+fn post_connect_schema_mismatch_and_duplicate_peer_never_reconnect_over_ws() {
+    let rt = runtime();
+    let mut game = Game::new();
+    let url = listen(&rt, &mut game.server, FixedPeer);
+    check_post_connect_rejections(&mut game, WS, |_| {
         WebSocketClientDriver::connect(
-            dup_url.clone(),
+            url.clone(),
             Vec::new(),
             WebSocketConfig::default(),
             rt.handle(),
         )
-        .unwrap(),
-        game.schemas.clone(),
-        ClientRoomConfig::default(),
-    );
-    let deadline = Instant::now() + Duration::from_secs(3);
-    while holder.session_id().is_none() && Instant::now() < deadline {
-        let now = game.now();
-        let _ = game.server.poll(now, PollBudget::default(), &mut se);
-        let _ = holder.poll(now, PollBudget::default(), &mut ce);
-        std::thread::sleep(Duration::from_millis(2));
-    }
-    assert!(holder.session_id().is_some());
+        .unwrap()
+    });
+}
 
-    let dup_calls = Cell::new(0);
-    let dup_drv = FallbackTransportDriver::new(vec![WS], policy, |_| {
-        dup_calls.set(dup_calls.get() + 1);
-        Ok(ws_client(&rt, &dup_url))
-    })
+#[test]
+fn post_connect_schema_mismatch_and_duplicate_peer_never_reconnect_over_udp() {
+    let mut game = Game::new();
+    let psk = UdpPsk::new([42; 32]);
+    let server = UdpServerDriver::bind(
+        (Ipv4Addr::LOCALHOST, 0),
+        psk.clone(),
+        FixedPeer,
+        UdpConfig::default(),
+        game.now(),
+    )
     .unwrap();
-    let mut dup_client =
-        ClientRoom::new(dup_drv, game.schemas.clone(), ClientRoomConfig::default());
-    let mut dup_reason = None;
-    let deadline = Instant::now() + Duration::from_secs(4);
-    while dup_reason.is_none() && Instant::now() < deadline {
-        let now = game.now();
-        let _ = game.server.poll(now, PollBudget::default(), &mut se);
-        let _ = dup_client.poll(now, PollBudget::default(), &mut ce);
-        for ev in ce.drain(..) {
-            if let ClientRoomEvent::Disconnected { reason } = ev {
-                dup_reason = Some(reason);
-            }
-        }
-        std::thread::sleep(Duration::from_millis(2));
-    }
-    assert_eq!(
-        dup_reason,
-        Some(DisconnectReason::AuthRejected(
-            reelback_core::DUPLICATE_PEER_DISCONNECT_CODE
-        ))
-    );
-    let _ = dup_client.poll(
-        Timestamp::from_millis(60_000),
-        PollBudget::default(),
-        &mut ce,
-    );
-    assert_eq!(dup_calls.get(), 1);
+    let addr = server.local_addr().unwrap();
+    game.server.add_driver(Box::new(server));
+    check_post_connect_rejections(&mut game, CandidateSpec::new("udp", 3000), |now| {
+        UdpClientDriver::connect(addr, psk.clone(), Vec::new(), UdpConfig::default(), now).unwrap()
+    });
+}
+
+#[test]
+fn post_connect_schema_mismatch_and_duplicate_peer_never_reconnect_over_webtransport() {
+    let rt = runtime();
+    let mut game = Game::new();
+    let identity = SelfSignedIdentity::build_dev_lan(["localhost", "127.0.0.1"], 12).unwrap();
+    let cfg = WebTransportConfig::default();
+    let server = WebTransportServerDriver::bind(
+        (Ipv4Addr::LOCALHOST, 0).into(),
+        &identity,
+        cfg,
+        FixedPeer,
+        rt.handle(),
+    )
+    .unwrap();
+    let url = format!("https://{}", server.local_addr());
+    let hash = server.cert_sha256();
+    game.server.add_driver(Box::new(server));
+    check_post_connect_rejections(&mut game, CandidateSpec::new("webtransport", 3000), |_| {
+        WebTransportClientDriver::connect(
+            url.clone(),
+            ClientTlsConfig::ServerCertificateHashes(vec![hash]),
+            Vec::new(),
+            cfg,
+            rt.handle(),
+        )
+        .unwrap()
+    });
 }
 
 #[test]

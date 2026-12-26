@@ -115,6 +115,8 @@ pub(super) async fn run_active_session(
     // `JoinSet` automatically aborts EVERY spawned child task on Drop (zero leaks on cancel!).
     let mut sub_tasks: JoinSet<DisconnectReason> = JoinSet::new();
 
+    let accept_auth_reject = !reject_extra_peer_streams;
+
     // 1. Lane 0 Datagram sender task.
     {
         let c = Arc::clone(&conn);
@@ -151,7 +153,11 @@ pub(super) async fn run_active_session(
         let st = Arc::clone(&stats);
         sub_tasks.spawn_on(
             async move {
-                while let Ok(dgram) = c.receive_datagram().await {
+                loop {
+                    let dgram = match c.receive_datagram().await {
+                        Ok(dgram) => dgram,
+                        Err(err) => return map_connection_error(err, accept_auth_reject),
+                    };
                     st.store_rtt(c.rtt());
                     if publish_mtu(&st, &c, &ev_tx, session_id).await.is_err() {
                         return DisconnectReason::LocalClose(0);
@@ -182,7 +188,6 @@ pub(super) async fn run_active_session(
                         Ok(DecodedDatagram::Pong(_)) | Err(_) => {}
                     }
                 }
-                DisconnectReason::RemoteClose(0)
             },
             &rt,
         );
@@ -207,7 +212,6 @@ pub(super) async fn run_active_session(
         );
         sub_tasks.spawn_on(
             read_reliable(
-                Arc::clone(&conn),
                 recv,
                 event_tx.clone(),
                 session_id,
@@ -250,8 +254,14 @@ pub(super) async fn run_active_session(
         sub_tasks.spawn_on(
             async move {
                 tokio::select! {
-                    res = c.accept_bi() => if res.is_ok() { DisconnectReason::TransportFault(14) } else { DisconnectReason::RemoteClose(0) },
-                    res = c.accept_uni() => if res.is_ok() { DisconnectReason::TransportFault(15) } else { DisconnectReason::RemoteClose(0) },
+                    res = c.accept_bi() => match res {
+                        Ok(_) => DisconnectReason::TransportFault(14),
+                        Err(err) => map_connection_error(err, false),
+                    },
+                    res = c.accept_uni() => match res {
+                        Ok(_) => DisconnectReason::TransportFault(15),
+                        Err(err) => map_connection_error(err, false),
+                    },
                 }
             },
             &rt,
@@ -259,6 +269,8 @@ pub(super) async fn run_active_session(
     }
 
     // Wait for local disconnect, driver shutdown (`watch`), channel drop (`None`), or remote close.
+    let connection_close =
+        || async { map_connection_error(conn.closed().await, accept_auth_reject) };
     let disconnect_reason = if *shutdown_rx.borrow() {
         DisconnectReason::LocalClose(0)
     } else {
@@ -269,22 +281,25 @@ pub(super) async fn run_active_session(
             _ = shutdown_rx.changed() => {
                 DisconnectReason::LocalClose(0)
             }
-            err = conn.closed() => map_connection_error(err),
+            reason = connection_close() => reason,
             done = sub_tasks.join_next() => match done {
-                Some(Ok(reason)) => reason,
+                Some(Ok(reason)) => resolve_lane_exit(reason, connection_close()).await,
                 _ => DisconnectReason::TransportFault(16),
             },
         }
     };
 
-    let code = match disconnect_reason {
+    match disconnect_reason {
+        DisconnectReason::AuthRejected(code) => {
+            conn_guard.close_now(u32::from(code), format!("AUTH:{code}").as_bytes());
+        }
         DisconnectReason::LocalClose(code)
         | DisconnectReason::RemoteClose(code)
-        | DisconnectReason::AuthRejected(code)
-        | DisconnectReason::TransportFault(code) => u32::from(code),
-        DisconnectReason::TimedOut => 17,
-    };
-    conn_guard.close_now(code, b"session ended");
+        | DisconnectReason::TransportFault(code) => {
+            conn_guard.close_now(u32::from(code), b"session ended");
+        }
+        DisconnectReason::TimedOut => conn_guard.close_now(17, b"session ended"),
+    }
     sub_tasks.shutdown().await;
     let _ = event_tx
         .send(InternalEvent::Disconnected {
@@ -292,6 +307,19 @@ pub(super) async fn run_active_session(
             reason: disconnect_reason,
         })
         .await;
+}
+
+// FIN and write errors can race APPLICATION_CLOSE. Poll the connection once more after
+// joining the lane, without waiting for a live half-closed connection to terminate.
+async fn resolve_lane_exit(
+    lane_reason: DisconnectReason,
+    closed: impl Future<Output = DisconnectReason>,
+) -> DisconnectReason {
+    tokio::select! {
+        biased;
+        reason = closed => reason,
+        _ = std::future::ready(()) => lane_reason,
+    }
 }
 
 async fn publish_mtu(
@@ -344,12 +372,24 @@ pub(super) async fn write_reliable(
     DisconnectReason::LocalClose(0)
 }
 
-fn map_connection_error(err: ConnectionError) -> DisconnectReason {
+fn map_application_close(code: u64, reason: &[u8], accept_auth_reject: bool) -> DisconnectReason {
+    if accept_auth_reject
+        && let Ok(reason) = std::str::from_utf8(reason)
+        && let Some(raw) = reason.strip_prefix("AUTH:")
+        && let Ok(auth_code) = raw.parse::<u16>()
+    {
+        return DisconnectReason::AuthRejected(auth_code);
+    }
+    DisconnectReason::RemoteClose(u16::try_from(code).unwrap_or(u16::MAX))
+}
+
+fn map_connection_error(err: ConnectionError, accept_auth_reject: bool) -> DisconnectReason {
     match err {
-        ConnectionError::ApplicationClosed(close) => {
-            let code = u16::try_from(close.code().into_inner()).unwrap_or(u16::MAX);
-            DisconnectReason::RemoteClose(code)
-        }
+        ConnectionError::ApplicationClosed(close) => map_application_close(
+            close.code().into_inner(),
+            close.reason(),
+            accept_auth_reject,
+        ),
         ConnectionError::ConnectionClosed(_) => DisconnectReason::RemoteClose(0),
         ConnectionError::LocallyClosed => DisconnectReason::LocalClose(0),
         ConnectionError::TimedOut => DisconnectReason::TimedOut,
@@ -360,7 +400,6 @@ fn map_connection_error(err: ConnectionError) -> DisconnectReason {
 }
 
 async fn read_reliable(
-    conn: Arc<Connection>,
     mut stream: RecvStream,
     tx: EventSender,
     session: SessionId,
@@ -371,11 +410,13 @@ async fn read_reliable(
         let mut len_buf = [0u8; 4];
         match stream.read_exact(&mut len_buf).await {
             Ok(()) => {}
-            Err(StreamReadExactError::FinishedEarly(0)) => {
+            // NotConnected also covers a closed stream on a live connection. The supervisor
+            // checks for an actual connection close on every reader and writer exit.
+            Err(
+                StreamReadExactError::FinishedEarly(0)
+                | StreamReadExactError::Read(StreamReadError::NotConnected),
+            ) => {
                 return DisconnectReason::RemoteClose(0);
-            }
-            Err(StreamReadExactError::Read(StreamReadError::NotConnected)) => {
-                return map_connection_error(conn.closed().await);
             }
             Err(_) => return DisconnectReason::TransportFault(11),
         }
@@ -384,26 +425,13 @@ async fn read_reliable(
             return DisconnectReason::TransportFault(11);
         }
         let mut tag_buf = [0u8; 1];
-        match stream.read_exact(&mut tag_buf).await {
-            Ok(()) => {}
-            Err(StreamReadExactError::Read(StreamReadError::NotConnected)) => {
-                return map_connection_error(conn.closed().await);
-            }
-            Err(_) => return DisconnectReason::TransportFault(11),
-        }
-        if tag_buf[0] != FRAME_TAG_DATA {
+        if stream.read_exact(&mut tag_buf).await.is_err() || tag_buf != [FRAME_TAG_DATA] {
             return DisconnectReason::TransportFault(11);
         }
         let payload_len = total_body - 1;
         let mut payload = vec![0u8; payload_len];
-        if payload_len > 0 {
-            match stream.read_exact(&mut payload).await {
-                Ok(()) => {}
-                Err(StreamReadExactError::Read(StreamReadError::NotConnected)) => {
-                    return map_connection_error(conn.closed().await);
-                }
-                Err(_) => return DisconnectReason::TransportFault(11),
-            }
+        if payload_len > 0 && stream.read_exact(&mut payload).await.is_err() {
+            return DisconnectReason::TransportFault(11);
         }
         let msg = InboundMessage {
             session,
@@ -413,6 +441,54 @@ async fn read_reliable(
         };
         if tx.send(InternalEvent::Inbound(msg)).await.is_err() {
             return DisconnectReason::LocalClose(0);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{map_application_close, resolve_lane_exit};
+    use reelback_core::DisconnectReason::{AuthRejected, RemoteClose, TransportFault};
+    use std::future::{pending, ready};
+
+    #[tokio::test]
+    async fn lane_exit_prefers_a_ready_close_but_never_waits_for_one() {
+        for lane in [RemoteClose(0), TransportFault(11), TransportFault(12)] {
+            let rejected = map_application_close(409, b"AUTH:409", true);
+            assert_eq!(
+                resolve_lane_exit(lane, ready(rejected)).await,
+                AuthRejected(409)
+            );
+            let immediate = tokio::select! {
+                biased;
+                reason = resolve_lane_exit(lane, pending()) => Some(reason),
+                _ = ready(()) => None,
+            };
+            assert_eq!(immediate, Some(lane));
+        }
+    }
+
+    #[test]
+    fn application_close_requires_a_valid_server_auth_reason() {
+        for code in [0, 409, 0x5343, u16::MAX] {
+            let reason = format!("AUTH:{code}");
+            assert_eq!(
+                map_application_close(42, reason.as_bytes(), true),
+                AuthRejected(code)
+            );
+            assert_eq!(
+                map_application_close(42, reason.as_bytes(), false),
+                RemoteClose(42)
+            );
+        }
+        for reason in [
+            b"session ended".as_slice(),
+            b"AUTH:",
+            b"AUTH:65536",
+            b"AUTH:409 ",
+            b"AUTH:\xff",
+        ] {
+            assert_eq!(map_application_close(409, reason, true), RemoteClose(409));
         }
     }
 }
