@@ -115,6 +115,7 @@ extern crate alloc;
 extern crate std;
 
 pub mod diagnostics;
+pub mod fallback;
 pub mod identity;
 pub mod interp;
 pub mod memory_transport;
@@ -129,6 +130,10 @@ pub mod transport;
 pub use diagnostics::{
     DesyncReport, NetDbgBitProfiler, NetDbgComponentStats, NetDbgSnapshot, NoopTelemetrySink,
     StageDigestEntry, TelemetryEvent, TelemetrySink,
+};
+pub use fallback::{
+    CandidateSpec, FallbackCommand, FallbackConfigError, FallbackConnector, FallbackEvent,
+    FallbackPhase, FallbackStopReason, FallbackTransportDriver, ReconnectPolicy,
 };
 pub use identity::{
     AuthorityBinding, EffectId, EntityKey, EntityMap, EntityMapError, EntityResolver,

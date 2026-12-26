@@ -6,6 +6,7 @@
 //! - `--server <ip> [--allow-migration]`
 //! - `--fairness <ip> <udp_port> <ws_port> [--udp-flows 4] [--tcp-competitor]`
 //! - `--gemodel <ip> <udp_port>`
+//! - `--high-bdp <ip> <udp_port>`
 //! - `--nat-migration <ip> <udp_port>`
 
 #![forbid(unsafe_code)]
@@ -91,9 +92,7 @@ fn run_server(ip: IpAddr, allow_migration: bool, rt: &tokio::runtime::Runtime) {
     };
     let mut evs = Vec::new();
     let mut ws_evs = Vec::new();
-    let bulk_template: Vec<u8> = (0..(256 * 1024))
-        .map(|i| ((i * 13 + 7) & 0xFF) as u8)
-        .collect();
+    let bulk_template: Vec<u8> = (0..(256 * 1024)).map(bulk_byte).collect();
 
     while start.elapsed() < Duration::from_secs(60) {
         let t = now();
@@ -160,6 +159,10 @@ fn run_server(ip: IpAddr, allow_migration: bool, rt: &tokio::runtime::Runtime) {
 
         std::thread::sleep(Duration::from_millis(1));
     }
+}
+
+fn bulk_byte(i: usize) -> u8 {
+    ((i * 13 + 7) & 0xFF) as u8
 }
 
 fn bulk_req_payload(len: usize) -> Vec<u8> {
@@ -847,6 +850,154 @@ fn run_nat_migration(server_ip: IpAddr, udp_port: u16) {
     );
 }
 
+/// Shape each direction externally with a 2 Mbps TBF and netem delay 75ms 10ms loss 2.5%.
+fn run_high_bdp(server_ip: IpAddr, udp_port: u16) {
+    const BULK: usize = 256 * 1024;
+    const RPCS: usize = 64;
+    const PROBES: usize = 300;
+    let start = Instant::now();
+    let now = || Timestamp::from_micros(start.elapsed().as_micros() as u64);
+    let mut client = UdpClientDriver::connect(
+        SocketAddr::new(server_ip, udp_port),
+        UdpPsk::new(SHARED_PSK),
+        b"high-bdp".to_vec(),
+        udp_config(false),
+        now(),
+    )
+    .expect("connect high-BDP client");
+    let sid = client.session_id();
+    let mut events = Vec::new();
+    let mut requested = None;
+    let mut bulk_time = None;
+    let mut ordered = 0;
+    let mut sent = 0;
+    let mut sent_at = [None; PROBES];
+    let mut rtts = Vec::with_capacity(PROBES);
+    let mut drain_until = None;
+
+    while start.elapsed() < Duration::from_secs(25) {
+        let t = now();
+        let _ = client.poll(t, &mut events, PollBudget::default());
+        for event in events.drain(..) {
+            match event {
+                TransportEvent::Connected { .. } => {
+                    requested = Some(Instant::now());
+                    client
+                        .try_send(
+                            sid,
+                            OutboundMessage::reliable_ordered(bulk_req_payload(BULK)),
+                        )
+                        .expect("request bulk");
+                    for idx in 0..RPCS {
+                        let rpc = format!("hbdp-rpc-{idx}");
+                        client
+                            .try_send(sid, OutboundMessage::reliable_ordered(rpc.into_bytes()))
+                            .expect("queue ordered RPC");
+                    }
+                }
+                TransportEvent::Message(msg) => match msg.lane {
+                    Lane::ReliableBulk => {
+                        let elapsed = requested.expect("unsolicited bulk").elapsed();
+                        assert_eq!(msg.payload.len(), BULK, "wrong bulk length");
+                        assert!(
+                            msg.payload
+                                .iter()
+                                .enumerate()
+                                .all(|(i, &byte)| byte == bulk_byte(i)),
+                            "corrupt bulk"
+                        );
+                        assert!(bulk_time.replace(elapsed).is_none(), "duplicate bulk");
+                    }
+                    Lane::ReliableOrdered => {
+                        assert_eq!(
+                            msg.payload,
+                            format!("hbdp-rpc-{ordered}").as_bytes(),
+                            "strict FIFO violated"
+                        );
+                        ordered += 1;
+                    }
+                    Lane::UnreliableFast => {
+                        let seq = u32::from_le_bytes(
+                            msg.payload.as_slice().try_into().expect("invalid probe"),
+                        );
+                        if let Some(stamp) = sent_at.get_mut(seq as usize).and_then(Option::take) {
+                            rtts.push(now().saturating_sub(stamp) as f64 / 1000.0);
+                        }
+                    }
+                },
+                TransportEvent::Disconnected { reason, .. } => {
+                    panic!("high-BDP disconnect {reason:?}")
+                }
+                _ => {}
+            }
+        }
+        // Absolute deadlines avoid cumulative drift from scheduler and timer granularity.
+        if let Some(epoch) = requested
+            && sent < PROBES
+            && epoch.elapsed() >= Duration::from_nanos(sent as u64 * 1_000_000_000 / 60)
+        {
+            let stamp = now();
+            let probe = (sent as u32).to_le_bytes().to_vec();
+            client
+                .try_send(sid, OutboundMessage::fast_input(probe, None))
+                .expect("queue fast probe");
+            sent_at[sent] = Some(stamp);
+            sent += 1;
+            if sent == PROBES {
+                // Include late replies in the tail, even when all reliable work finished early.
+                drain_until = Some(Instant::now() + Duration::from_secs(2));
+            }
+        }
+        client.flush(now());
+        if bulk_time.is_some()
+            && ordered == RPCS
+            && (rtts.len() == PROBES || drain_until.is_some_and(|end| Instant::now() >= end))
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    rtts.sort_by(f64::total_cmp);
+    let p99 = percentile(&rtts, 0.99);
+    let tel = client.telemetry(sid).expect("high-BDP telemetry");
+    let metric = |value: Option<u64>| {
+        value.map_or_else(|| "-".into(), |v| format!("{:.2}", v as f64 / 1000.0))
+    };
+    println!("\n=== High-BDP UDP | 150 ms RTT | ~5% round-trip loss | 2 Mbps target ===");
+    if let Some(elapsed) = bulk_time {
+        let secs = elapsed.as_secs_f64();
+        println!(
+            "Bulk 256 KiB   | intact | {secs:.3} s | {:.2} kbps",
+            BULK as f64 * 8.0 / (1000.0 * secs)
+        );
+    } else {
+        println!("Bulk 256 KiB   | incomplete");
+    }
+    println!("Ordered FIFO   | {ordered}/{RPCS}");
+    println!(
+        "Fast Rx        | {}/{PROBES} | sent {sent} | P50 {:.2} | P95 {:.2} | P99 {p99:.2} | Max {:.2} ms",
+        rtts.len(),
+        percentile(&rtts, 0.50),
+        percentile(&rtts, 0.95),
+        percentile(&rtts, 1.0)
+    );
+    println!(
+        "Client path    | est_bw_kbps {} | acked_bw_kbps {} | queue_delay_ms {}",
+        metric(tel.estimated_bandwidth_bps),
+        metric(tel.acked_bandwidth_bps),
+        metric(tel.queue_delay_us)
+    );
+    println!(
+        "Client retries | software_retransmits L1={} L2={}",
+        tel.lanes[1].software_retransmits, tel.lanes[2].software_retransmits
+    );
+    assert!(bulk_time.is_some(), "bulk deadline exceeded");
+    assert_eq!(ordered, RPCS, "missing ordered RPCs");
+    assert_eq!(sent, PROBES, "probe schedule incomplete");
+    assert!(rtts.len() >= 220, "fewer than 220 distinct replies");
+    assert!(p99 < 500.0, "Fast P99 exceeded budget at {p99:.2} ms");
+}
+
 fn main() {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -882,6 +1033,11 @@ fn main() {
             }
             run_fairness(ip, udp_port, ws_port, udp_flows, tcp_comp, &rt);
         }
+        Some("--high-bdp") => {
+            let ip = args.get(2).expect("<ip>").parse().expect("server IP");
+            let port = args.get(3).expect("<udp_port>").parse().expect("UDP port");
+            run_high_bdp(ip, port);
+        }
         Some("--gemodel") => {
             let ip: IpAddr = args.get(2).expect("<ip>").parse().unwrap();
             let udp_port: u16 = args.get(3).expect("<udp_port>").parse().unwrap();
@@ -893,7 +1049,9 @@ fn main() {
             run_nat_migration(ip, udp_port);
         }
         _ => {
-            eprintln!("Usage: udp_net_stress --server|--fairness|--gemodel|--nat-migration ...");
+            eprintln!(
+                "Usage: udp_net_stress --server|--fairness|--gemodel|--high-bdp|--nat-migration ..."
+            );
             std::process::exit(2);
         }
     }
