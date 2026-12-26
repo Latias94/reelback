@@ -48,13 +48,13 @@ traffic:
 - **3-way bit-exact parity (`tools/check_wasm_budget.py`)**: Windows `x86_64` == macOS `ARM64` ==
   Node.js V8 `wasm32-unknown-unknown` BLAKE3 digest over 180 ticks of 3D physics + 6-frame forced
   rollbacks + tick-90 `BARYXWLD v1` hot-join.
-- **Wasm32 budgets**: 64-entity compact (`0x54`) decode averages **`0.014 ms/tick`** (`<= 2.00 ms`
-  budget); full 3-scene client+server+simnet browser demo compresses to **`143.6 KiB` gzip**
-  (`147,014 B`, `<= 160 KiB` budget after `wasm-opt -Oz`).
+- **Wasm32 budgets**: 64-entity compact (`0x54`) decode averages **`0.016 ms/tick`** (`<= 2.00 ms`
+  budget); full 3-scene client+server+simnet browser demo compresses to **`144.0 KiB` gzip**
+  (`147,445 B`, `<= 160 KiB` budget after `wasm-opt -Oz`).
 - **Real Headless Chromium WebTransport & `WT -> WS` Fallback E2E (`tools/browser_wt_e2e.mjs`)**:
-  **15/15 checks PASS** inside a zero-COOP/COEP Dedicated Worker — covering native `wtransport` +
-  `CertBootstrapServer` 3-lane echo, automatic dead-WT -> live `WebSocketServerDriver` failover,
-  32 KiB WS bulk echo, and post-connect `AuthRejected(0x5343)` fail-closed propagation.
+  **16/16 checks PASS** inside zero-COOP/COEP Dedicated Workers — covering native `wtransport` +
+  `CertBootstrapServer` 3-lane echo, WT & WS post-connect `AuthRejected(0x5343)` fail-closed
+  propagation, dead-WT -> live `WebSocketServerDriver` fallback, and 32 KiB WS bulk echo.
 - **High-BDP Constrained-Link Anti-HoL (`udp_net_stress`, Linux `tc netem` + `2 Mbps tc tbf`)**:
   Under 150 ms RTT + 2 Mbps bottleneck bandwidth with a 256 KiB bulk burst alongside 60 Hz fast-lane
   traffic, `reelback-udp` delivers 95.2% fast-lane packets during the bulk transfer (`max_lost_run = 1`,

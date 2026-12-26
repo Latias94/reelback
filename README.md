@@ -61,8 +61,8 @@ RPC / `Lane::ReliableBulk` pass-through, and multi-transport multiplexing across
 | **Bandwidth Density** (`bandwidth_density`) | 64p × 500 entities (50 active / 450 sleeping, 60 Hz, 1150 B MTU) | **`0x54` compact: 764 B/tick (366.7 kbps/client, 15.3 B/active, 1 MTU dgram, 54.0 µs)** — **21.1× smaller** than `bincode` (16,103 B/tick), **3.5× smaller & 2× faster** than `0x53` |
 | **ServerRoom Tick Budget** (`server_room_tick_budget`) | Single-threaded poll + inputs + AOI + compact `0x54` fanout (16.67 ms budget) | **64 CCU**: P50 `1.00 ms` / P99 `1.39 ms` (`8.4%`); **128 CCU**: P50 `1.86 ms` / P99 `2.71 ms` (`16.3%`); **128 CCU Heavy** (4,096 deltas/tick): P99 `3.79 ms` (`22.8%`) |
 | **3-Lane Anti-HoL** (`hol_bench`, Linux `tc netem`) | 80 ms RTT, ~6% round-trip loss + 2×256 KiB bulk bursts on `veth` | **WebSocket (TCP)**: P99 `677.3 ms`; **QUIC WebTransport**: P99 `156.1 ms` (**4.3× lower**); **`reelback-udp` AEAD**: P99 `90.6 ms` (**7.5× lower** than TCP) |
-| **Wasm32 Parity & Budgets** (`check_wasm_budget.py`) | 180 ticks 3D physics + 6-frame rollbacks + tick-90 `BARYXWLD v1` hot-join | **x86_64 == ARM64 == wasm32** bit-exact BLAKE3; 64-entity compact decode **`0.014 ms/tick`**; 3-scene browser demo gzip **`143.6 KiB`** (`<= 160 KiB`) |
-| **Real Browser WT & WT -> WS E2E** (`browser_wt_e2e.mjs`) | Headless Chromium Dedicated Worker <-> Native QUIC + `WebSocketServerDriver` | **15/15 PASS** (zero COOP/COEP, 14-day cert hash, `allowPooling: false`, 3-lane echo, dead-WT -> WS automatic fallback, post-connect `AuthRejected(0x5343)`) |
+| **Wasm32 Parity & Budgets** (`check_wasm_budget.py`) | 180 ticks 3D physics + 6-frame rollbacks + tick-90 `BARYXWLD v1` hot-join | **x86_64 == ARM64 == wasm32** bit-exact BLAKE3; 64-entity compact decode **`0.016 ms/tick`**; 3-scene browser demo gzip **`144.0 KiB`** (`<= 160 KiB`) |
+| **Real Browser WT & WT -> WS E2E** (`browser_wt_e2e.mjs`) | Headless Chromium Dedicated Worker <-> Native QUIC + `WebSocketServerDriver` | **16/16 PASS** (zero COOP/COEP, 14-day cert hash, `allowPooling: false`, 3-lane echo, WT & WS post-connect `AuthRejected(0x5343)`, dead-WT -> WS fallback) |
 
 ## Documentation
 

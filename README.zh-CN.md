@@ -26,8 +26,8 @@ Reelback 旨在填补 Rust 联机生态中“底层传输管道（`wtransport`�
 | **带宽压缩密度**（`bandwidth_density`） | 64 人 × 500 实体（50 活跃 / 450 休眠，60 Hz，1150 B MTU） | **`0x54` 紧凑格式：764 B/tick（366.7 kbps/人，15.3 B/活跃实体，单 MTU 数据报装完，54.0 µs）** —— 较 `bincode`（16,103 B/tick）**省 21.1×**，较 `0x53` **省 3.5× 且快 2×** |
 | **服务端单核帧预算**（`server_room_tick_budget`） | 单线程全链路 poll + 输入缓冲 + AOI + 紧凑 `0x54` 扇出（16.67 ms 预算） | **64 CCU**：P50 `1.00 ms` / P99 `1.39 ms`（占 `8.4%`）；**128 CCU**：P50 `1.86 ms` / P99 `2.71 ms`（占 `16.3%`）；**128 CCU 重载**（4,096 deltas/tick）：P99 `3.79 ms`（占 `22.8%`） |
 | **三车道抗队头阻塞**（`hol_bench`，Linux `tc netem`） | `veth` 实测 80 ms RTT、约 6% 往返丢包 + 2×256 KiB 大块突发 | **WebSocket（TCP）**：P99 `677.3 ms`；**QUIC WebTransport**：P99 `156.1 ms`（**低 4.3×**）；**`reelback-udp` AEAD**：P99 `90.6 ms`（**较 TCP 低 7.5×**） |
-| **Wasm32 一致性与体积预算**（`check_wasm_budget.py`） | 180 帧 3D 物理 + 6 帧强制回滚 + 第 90 帧 `BARYXWLD v1` 热加入 | **x86_64 == ARM64 == wasm32** BLAKE3 比特一致；64 实体解码 **`0.014 ms/tick`**；三场景浏览器 Demo gzip **`143.6 KiB`**（`<= 160 KiB`） |
-| **真实浏览器 WT 与 WT -> WS 端到端**（`browser_wt_e2e.mjs`） | Headless Chromium Dedicated Worker <-> Native QUIC + `WebSocketServerDriver` | **15/15 通过**（零 COOP/COEP、14 天证书哈希、`allowPooling: false`、三车道回显、死端口 `WT -> WS` 自动回退、建连后 `AuthRejected(0x5343)`） |
+| **Wasm32 一致性与体积预算**（`check_wasm_budget.py`） | 180 帧 3D 物理 + 6 帧强制回滚 + 第 90 帧 `BARYXWLD v1` 热加入 | **x86_64 == ARM64 == wasm32** BLAKE3 比特一致；64 实体解码 **`0.016 ms/tick`**；三场景浏览器 Demo gzip **`144.0 KiB`**（`<= 160 KiB`） |
+| **真实浏览器 WT 与 WT -> WS 端到端**（`browser_wt_e2e.mjs`） | Headless Chromium Dedicated Worker <-> Native QUIC + `WebSocketServerDriver` | **16/16 通过**（零 COOP/COEP、14 天证书哈希、`allowPooling: false`、三车道回显、WT 与 WS 双端建连后 `AuthRejected(0x5343)`、死端口 `WT -> WS` 回退） |
 
 ## 快速上手
 
