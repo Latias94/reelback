@@ -47,33 +47,52 @@ function wide(n: unknown) {
 }
 function id(n: unknown) { return typeof n === 'string' && wide(n); }
 
-export function validateHeader(h: Header): Header {
-  requireValue(typeof h.session_label === 'string' && uint(h.tick_hz, 65535) && Array.isArray(h.components));
-  for (const c of h.components) {
-    requireValue(id(c.id) && typeof c.name === 'string' && Array.isArray(c.field_names) && c.field_names.every(s => typeof s === 'string'));
-  }
-  return h;
+function requireObject(value: unknown, label: string): asserts value is Record<string, unknown> {
+  requireValue(value !== null && typeof value === 'object' && !Array.isArray(value),
+    'Invalid ' + label + ' (expected an object)');
 }
-export function validateFrame(f: Frame): Frame {
+
+export function validateHeader(h: unknown): Header {
+  requireObject(h, 'trace header');
+  requireValue(typeof h.session_label === 'string' && uint(h.tick_hz, 65535) && Array.isArray(h.components),
+    'Invalid trace header');
+  for (const c of h.components) {
+    requireObject(c, 'header component');
+    requireValue(id(c.id) && typeof c.name === 'string' && Array.isArray(c.field_names) &&
+      c.field_names.every(s => typeof s === 'string'), 'Invalid header component');
+  }
+  return h as unknown as Header;
+}
+export function validateFrame(f: unknown): Frame {
+  requireObject(f, 'trace frame');
   requireValue(wide(f.tick) && wide(f.timestamp_us) && wide(f.total_bits) &&
     uint(f.rollback_steps) && uint(f.reconcile_wakes) && uint(f.budget_drops) &&
     uint(f.clock_speed_permille, 65535) && uint(f.input_delay_ticks, 255) &&
     [f.rtt_us, f.jitter_us, f.queue_delay_us, f.estimated_bandwidth_bps, f.acked_bandwidth_bps].every(x => x === null || wide(x)) &&
-    (f.packet_loss_ppm === null || uint(f.packet_loss_ppm)) && Array.isArray(f.components) && Array.isArray(f.events));
+    (f.packet_loss_ppm === null || uint(f.packet_loss_ppm)) && Array.isArray(f.components) && Array.isArray(f.events),
+    'Invalid trace frame');
   for (const c of f.components) {
+    requireObject(c, 'frame component');
     requireValue(id(c.component) && uint(c.record_count) && uint(c.full_count) && uint(c.delta_count) &&
-      uint(c.total_bits) && uint(c.max_record_bits) && Array.isArray(c.field_bits));
-    for (const p of c.field_bits) requireValue(Array.isArray(p) && p.length === 2 && uint(p[0], 65535) && uint(p[1]));
+      uint(c.total_bits) && uint(c.max_record_bits) && Array.isArray(c.field_bits), 'Invalid frame component');
+    for (const p of c.field_bits) {
+      requireValue(Array.isArray(p) && p.length === 2 && uint(p[0], 65535) && uint(p[1]), 'Invalid field counter');
+    }
   }
-  for (const e of f.events) requireValue(categories.includes(e.category) && uint(e.kind, 255) && wide(e.a) && wide(e.b));
-  return f;
+  for (const e of f.events) {
+    requireObject(e, 'frame event');
+    requireValue(typeof e.category === 'string' && categories.includes(e.category) && uint(e.kind, 255) &&
+      wide(e.a) && wide(e.b), 'Invalid frame event');
+  }
+  return f as unknown as Frame;
 }
 export function parseJson(text: string): Trace {
-  const doc: Trace = JSON.parse(text);
-  validateHeader(doc.header);
-  requireValue(Array.isArray(doc.frames));
+  const doc: unknown = JSON.parse(text);
+  requireObject(doc, 'trace document');
+  const header = validateHeader(doc.header);
+  requireValue(Array.isArray(doc.frames), 'Invalid trace frames (expected an array)');
   doc.frames.forEach(validateFrame);
-  return doc;
+  return { header, frames: doc.frames };
 }
 
 export interface HashApi {
@@ -85,7 +104,7 @@ export interface HashApi {
 export function decodeTrace(bytes: Uint8Array, api: HashApi): Trace {
   requireValue(bytes.length <= maxBytes && bytes.length >= 56, 'Invalid RBTRC01 length');
   const body = bytes.subarray(0, -32);
-  const ptr = api.trace_begin();
+  const ptr = api.trace_begin() >>> 0;
   const window = new Uint8Array(api.memory.buffer, ptr, 16384);
   for (let i = 0; i < body.length; i += window.length) {
     const chunk = body.subarray(i, i + window.length);
