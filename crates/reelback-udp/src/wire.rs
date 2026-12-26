@@ -55,6 +55,8 @@ pub const INNER_HANDSHAKE_CONFIRM_BYTES: usize = 1;
 pub const INNER_AUTH_ACCEPT_BYTES: usize = 13;
 /// Exact byte length of an inner `AuthReject` frame (`1 + 2 = 3 B`).
 pub const INNER_AUTH_REJECT_BYTES: usize = 3;
+/// Exact byte length of an inner `ReliableSkip` frame (`1 + 1 + 4 = 6 B`).
+pub const INNER_RELIABLE_SKIP_BYTES: usize = 6;
 
 /// Inner frame kind tags inside an encrypted `Data` packet payload.
 pub const INNER_FAST_DATAGRAM: u8 = 0x01;
@@ -74,6 +76,9 @@ pub const INNER_HANDSHAKE_CONFIRM: u8 = 0x07;
 pub const INNER_AUTH_ACCEPT: u8 = 0x08;
 /// Inner frame kind: server post-confirmation authentication rejection with application reason code.
 pub const INNER_AUTH_REJECT: u8 = 0x09;
+/// Inner frame kind: idempotent tombstone retiring an obsolete in-flight reliable `chunk_seq`
+/// after blackhole MTU re-fragmentation without recycling sequence numbers.
+pub const INNER_RELIABLE_SKIP: u8 = 0x0A;
 
 /// Wire decoding or encoding error.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -226,6 +231,13 @@ pub enum InnerFrame<'a> {
     },
     /// Server authentication rejection carrying application reason code.
     AuthReject(u16),
+    /// Idempotent tombstone retiring an obsolete in-flight `chunk_seq` after blackhole MTU shrink.
+    ReliableSkip {
+        /// Reliable lane (`ReliableBulk` or `ReliableOrdered`).
+        lane: Lane,
+        /// Retired monotonic chunk sequence number (`>= 1`).
+        chunk_seq: u32,
+    },
 }
 
 /// Encodes a padded `ClientHello` packet (`128` bytes).
@@ -445,6 +457,16 @@ pub fn encode_inner_frame(frame: &InnerFrame<'_>, out: &mut Vec<u8>) -> Result<(
             out.push(INNER_AUTH_REJECT);
             out.extend_from_slice(&code.to_le_bytes());
         }
+        InnerFrame::ReliableSkip { lane, chunk_seq } => {
+            let lane_byte = match lane {
+                Lane::ReliableBulk => 1u8,
+                Lane::ReliableOrdered => 2u8,
+                Lane::UnreliableFast => return Err(WireError::OutOfBounds),
+            };
+            out.push(INNER_RELIABLE_SKIP);
+            out.push(lane_byte);
+            out.extend_from_slice(&chunk_seq.to_le_bytes());
+        }
     }
     Ok(())
 }
@@ -552,6 +574,13 @@ pub fn decode_inner_frames_bounded<'a>(
                 let code = read_u16_le(plaintext, pos)?;
                 pos += 2;
                 out.push(InnerFrame::AuthReject(code));
+            }
+            INNER_RELIABLE_SKIP => {
+                let lane = parse_reliable_lane(*plaintext.get(pos).ok_or(WireError::Truncated)?)?;
+                pos += 1;
+                let chunk_seq = read_u32_le(plaintext, pos)?;
+                pos += 4;
+                out.push(InnerFrame::ReliableSkip { lane, chunk_seq });
             }
             _ => return Err(WireError::InvalidTag),
         }

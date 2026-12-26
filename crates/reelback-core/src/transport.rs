@@ -1351,6 +1351,8 @@ const FRAGMENT_PART_OVERHEAD_BYTES: usize = 64;
 const MAX_PENDING_TRANSFERS_PER_PEER: usize = 64;
 /// Hard cap on recently-completed transfer IDs retained per peer for UDP duplicate suppression.
 const MAX_COMPLETED_IDS_PER_PEER: usize = 256;
+/// Maximum blackhole path-MTU re-fragmentation upgrades permitted per in-flight bulk transfer.
+const MAX_FRAGMENT_REFRAGMENTS: u8 = 3;
 
 /// Lazy-chunked fragment reassembly pool defending against 1st-fragment and metadata OOM amplification (ADR-0003).
 ///
@@ -1377,6 +1379,7 @@ struct FragmentEntry {
     declared_total_bytes: usize,
     received_bytes: usize,
     accounted_bytes: usize,
+    refragment_count: u8,
     created_at: Timestamp,
     parts: BTreeMap<u16, Vec<u8>>,
 }
@@ -1480,6 +1483,75 @@ impl LazyFragmentPool {
 
         let is_new_entry = !self.entries.contains_key(&key);
         if let Some(existing) = self.entries.get(&key) {
+            if existing.declared_total_bytes == declared_total_bytes
+                && part_count > existing.part_count
+                && existing.refragment_count < MAX_FRAGMENT_REFRAGMENTS
+            {
+                // Bounded blackhole MTU re-fragmentation upgrade: replace the incomplete
+                // transfer in place when total length matches and `part_count` strictly grows.
+                let remaining_after = usize::from(part_count).saturating_sub(1);
+                let min_final_bytes = chunk
+                    .len()
+                    .checked_add(remaining_after)
+                    .ok_or(DecodeError::BudgetExceeded)?;
+                if min_final_bytes > declared_total_bytes {
+                    return Err(DecodeError::BudgetExceeded);
+                }
+                let new_charge = chunk
+                    .len()
+                    .checked_add(FRAGMENT_PART_OVERHEAD_BYTES)
+                    .and_then(|c| c.checked_add(FRAGMENT_ENTRY_OVERHEAD_BYTES))
+                    .ok_or(DecodeError::BudgetExceeded)?;
+                let base_peer_acct = self
+                    .peer_accounted_bytes(session)
+                    .saturating_sub(existing.accounted_bytes);
+                let base_global_acct = self
+                    .global_accounted_bytes
+                    .saturating_sub(existing.accounted_bytes);
+                let next_peer_acct = base_peer_acct
+                    .checked_add(new_charge)
+                    .ok_or(DecodeError::BudgetExceeded)?;
+                let next_global_acct = base_global_acct
+                    .checked_add(new_charge)
+                    .ok_or(DecodeError::BudgetExceeded)?;
+                if next_peer_acct > self.budget.max_per_peer_reassembly_bytes
+                    || next_global_acct > self.budget.max_global_reassembly_bytes
+                {
+                    return Err(DecodeError::BudgetExceeded);
+                }
+                let base_peer_payload = self
+                    .peer_bytes(session)
+                    .saturating_sub(existing.received_bytes);
+                let base_global_payload = self
+                    .global_payload_bytes
+                    .saturating_sub(existing.received_bytes);
+                let next_peer_payload = base_peer_payload
+                    .checked_add(chunk.len())
+                    .ok_or(DecodeError::BudgetExceeded)?;
+                let next_global_payload = base_global_payload
+                    .checked_add(chunk.len())
+                    .ok_or(DecodeError::BudgetExceeded)?;
+
+                let mut chunk_buf = Vec::new();
+                if chunk_buf.try_reserve_exact(chunk.len()).is_err() {
+                    return Err(DecodeError::BudgetExceeded);
+                }
+                chunk_buf.extend_from_slice(chunk);
+
+                if let Some(entry) = self.entries.get_mut(&key) {
+                    entry.part_count = part_count;
+                    entry.received_bytes = chunk.len();
+                    entry.accounted_bytes = new_charge;
+                    entry.refragment_count = entry.refragment_count.saturating_add(1);
+                    entry.parts.clear();
+                    entry.parts.insert(part_idx, chunk_buf);
+                }
+                self.global_payload_bytes = next_global_payload;
+                self.global_accounted_bytes = next_global_acct;
+                self.peer_payload_bytes.insert(session, next_peer_payload);
+                self.peer_accounted_bytes.insert(session, next_peer_acct);
+                return Ok(None);
+            }
             if existing.part_count != part_count
                 || existing.declared_total_bytes != declared_total_bytes
             {
@@ -1557,6 +1629,7 @@ impl LazyFragmentPool {
             declared_total_bytes,
             received_bytes: 0,
             accounted_bytes: 0,
+            refragment_count: 0,
             created_at: now,
             parts: BTreeMap::new(),
         });

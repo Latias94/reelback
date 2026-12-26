@@ -1772,3 +1772,457 @@ fn m7_str0m_delay_bloat_triggers_gentle_backoff_and_telemetry() {
         "acked_bandwidth_bps must track receiver-confirmed goodput"
     );
 }
+
+#[test]
+fn m7_audit_p0_full_cwnd_next_wakeup_is_strictly_future_zero_spin() {
+    let psk = UdpPsk::new([0xA1u8; 32]);
+    let server_addr = UdpPeerAddr::Virtual(1);
+    let client_addr = UdpPeerAddr::Virtual(2);
+
+    let mut cfg = UdpConfig::default();
+    cfg.congestion.enabled = true;
+    cfg.congestion.initial_rate_bytes_per_sec = 16 * 1024;
+    cfg.congestion.min_rate_bytes_per_sec = 16 * 1024;
+    cfg.congestion.max_rate_bytes_per_sec = 16 * 1024;
+    cfg.reliable.initial_rto_us = 200_000;
+    cfg.reliable.min_rto_us = 200_000;
+    cfg.keepalive_interval_us = 2_000_000;
+
+    let mut server = UdpServerCore::new(
+        psk.clone(),
+        [0x19u8; 32],
+        SequentialAuthHook::default(),
+        cfg.clone(),
+        Timestamp::ZERO,
+    );
+    let mut client = UdpClientCore::new(
+        server_addr,
+        psk,
+        [0x29u8; 24],
+        b"cwnd-spin".to_vec(),
+        cfg,
+        Timestamp::ZERO,
+    );
+    let (mut sev, mut cev) = (Vec::new(), Vec::new());
+    for step in 0u64..8 {
+        pump_virtual(
+            &mut server,
+            &mut client,
+            (server_addr, client_addr),
+            Timestamp::from_millis(step * 10),
+            |_, _, _| false,
+            &mut sev,
+            &mut cev,
+        );
+    }
+    let csid = client.session_id();
+    // Enqueue 32 KiB Bulk so pending_chunks stays non-empty once cwnd (4*MTU = 4800 B) fills!
+    let blob = vec![0x5Au8; 32 * 1024];
+    client
+        .try_send(csid, OutboundMessage::reliable_bulk(blob))
+        .unwrap();
+
+    // Advance in 20ms steps while dropping all S2C ACKs until cwnd is saturated.
+    let mut saw_cwnd_full_future_wakeup = false;
+    for step in 1u64..=40 {
+        let now = Timestamp::from_millis(100 + step * 20);
+        // Drain C2S packets without delivering ACKs back so `unacked_bytes` stays >= cwnd.
+        let _ = client.poll(now, &mut cev, PollBudget::default());
+        let sent = client.drain_outbound().len();
+        let tel = client.telemetry(csid).unwrap();
+        let unacked = tel.lanes[1].unacked_bytes.unwrap_or(0);
+        let queued = tel.lanes[1].queued_bytes;
+        if sent == 0 && unacked >= 4000 && queued > unacked {
+            // Re-poll at the EXACT same `now` (simulating an event loop waking up):
+            // `next_wakeup` MUST be strictly > `now` (never busy-spinning at `now`!).
+            let out = client.poll(now, &mut cev, PollBudget::default());
+            assert!(
+                out.next_wakeup.is_some_and(|w| w > now),
+                "full cwnd with pending chunks MUST NOT busy-spin at now={now:?}, got {:?}",
+                out.next_wakeup
+            );
+            saw_cwnd_full_future_wakeup = true;
+            break;
+        }
+    }
+    assert!(
+        saw_cwnd_full_future_wakeup,
+        "expected cwnd to saturate and yield a strictly future wakeup"
+    );
+}
+
+#[test]
+fn m7_audit_p0_blackhole_same_part_count_1000b_and_delayed_tail_ack_never_deadlocks() {
+    let psk = UdpPsk::new([0xB2u8; 32]);
+    let server_addr = UdpPeerAddr::Virtual(1);
+    let client_addr = UdpPeerAddr::Virtual(2);
+
+    // `max_datagram_bytes = 1024` => `max_chunk_payload = 971`.
+    // A 1000 B message splits into 2 parts `[971, 29]`.
+    // After blackhole shrinks wire MTU to `576` (`max_chunk_payload = 523`), naive
+    // `1000.div_ceil(523)` is STILL `2` — exercising both `new_part_count > old_part_count`
+    // AND non-recycled `ReliableSkip` with an in-flight delayed ACK for the 29 B tail!
+    let mut cfg = UdpConfig {
+        max_datagram_bytes: 1024,
+        keepalive_interval_us: 80_000,
+        ..UdpConfig::default()
+    };
+    cfg.reliable.initial_rto_us = 50_000;
+    cfg.reliable.min_rto_us = 40_000;
+    cfg.reliable.max_rto_us = 100_000;
+    cfg.congestion.blackhole_loss_threshold = 3;
+
+    let mut server = UdpServerCore::new(
+        psk.clone(),
+        [0x31u8; 32],
+        SequentialAuthHook::default(),
+        cfg.clone(),
+        Timestamp::ZERO,
+    );
+    let mut client = UdpClientCore::new(
+        server_addr,
+        psk,
+        [0x41u8; 24],
+        b"same-part-count".to_vec(),
+        cfg,
+        Timestamp::ZERO,
+    );
+    let (mut sev, mut cev) = (Vec::new(), Vec::new());
+    for step in 0u64..8 {
+        pump_virtual(
+            &mut server,
+            &mut client,
+            (server_addr, client_addr),
+            Timestamp::from_millis(step * 10),
+            |_, _, _| false,
+            &mut sev,
+            &mut cev,
+        );
+    }
+    let csid = client.session_id();
+    let ordered_1000: Vec<u8> = (0..1000).map(|i| ((i * 13 + 7) & 0xFF) as u8).collect();
+    let bulk_1000: Vec<u8> = (0..1000).map(|i| ((i * 17 + 5) & 0xFF) as u8).collect();
+    client
+        .try_send(
+            csid,
+            OutboundMessage::reliable_ordered(ordered_1000.clone()),
+        )
+        .unwrap();
+    client
+        .try_send(csid, OutboundMessage::reliable_bulk(bulk_1000.clone()))
+        .unwrap();
+
+    sev.clear();
+    cev.clear();
+    let mut delayed_s2c_acks: Vec<UdpDatagram> = Vec::new();
+    let mut shrunk_yet = false;
+
+    for step in 1u64..=140 {
+        let now = Timestamp::from_millis(100 + step * 30);
+        let _ = client.poll(now, &mut cev, PollBudget::default());
+        for d in client.drain_outbound() {
+            // Blackhole drops every C2S datagram > 800 B (the 971 B part 0s), letting 29 B tails pass!
+            if d.payload.len() <= 800 {
+                server.receive_datagram(client_addr, &d.payload, now);
+            }
+        }
+        let _ = server.poll(now, &mut sev, PollBudget::default());
+
+        let was_shrunk = shrunk_yet;
+        if cev
+            .iter()
+            .any(|e| matches!(e, TransportEvent::PayloadLimitsChanged { .. }))
+        {
+            shrunk_yet = true;
+        }
+
+        // Hold back the VERY FIRST S2C ACK for the 29 B tail until RIGHT AFTER blackhole shrink,
+        // so that stale tail ACK hits the client AFTER re-fragmentation (would corrupt recycled seqs!).
+        for d in server.drain_outbound() {
+            if !was_shrunk && delayed_s2c_acks.is_empty() && step <= 3 {
+                delayed_s2c_acks.push(d);
+            } else {
+                client.receive_datagram(server_addr, &d.payload, now);
+            }
+        }
+        if shrunk_yet && !delayed_s2c_acks.is_empty() {
+            for old_ack in delayed_s2c_acks.drain(..) {
+                client.receive_datagram(server_addr, &old_ack.payload, now);
+            }
+        }
+        let _ = client.poll(now, &mut cev, PollBudget::default());
+    }
+
+    assert!(shrunk_yet, "expected blackhole MTU shrink to 576B");
+    assert!(
+        sev.iter().any(
+            |e| matches!(e, TransportEvent::Message(m) if m.lane == Lane::ReliableOrdered && m.payload == ordered_1000)
+        ),
+        "1000 B ReliableOrdered must survive equal-naive-part-count blackhole + delayed tail ACK"
+    );
+    assert!(
+        sev.iter().any(
+            |e| matches!(e, TransportEvent::Message(m) if m.lane == Lane::ReliableBulk && m.payload == bulk_1000)
+        ),
+        "1000 B ReliableBulk must survive equal-naive-part-count blackhole + delayed tail ACK"
+    );
+    let tel = client.telemetry(csid).unwrap();
+    assert_eq!(tel.lanes[1].queued_bytes, 0);
+    assert_eq!(tel.lanes[2].queued_bytes, 0);
+}
+
+#[test]
+fn m7_audit_p0_head_with_180_queued_rpcs_and_oversized_fast_tx_survive_blackhole() {
+    let psk = UdpPsk::new([0xC3u8; 32]);
+    let server_addr = UdpPeerAddr::Virtual(1);
+    let client_addr = UdpPeerAddr::Virtual(2);
+
+    let mut cfg = UdpConfig {
+        keepalive_interval_us: 80_000,
+        ..UdpConfig::default()
+    };
+    cfg.reliable.initial_rto_us = 50_000;
+    cfg.reliable.min_rto_us = 40_000;
+    cfg.reliable.max_rto_us = 100_000;
+    cfg.reliable.max_ordered_window = 64;
+    cfg.reliable.max_queued_messages = 256;
+    cfg.congestion.blackhole_loss_threshold = 3;
+
+    let mut server = UdpServerCore::new(
+        psk.clone(),
+        [0x51u8; 32],
+        SequentialAuthHook::default(),
+        cfg.clone(),
+        Timestamp::ZERO,
+    );
+    let mut client = UdpClientCore::new(
+        server_addr,
+        psk,
+        [0x61u8; 24],
+        b"fifo-hol".to_vec(),
+        cfg,
+        Timestamp::ZERO,
+    );
+    let (mut sev, mut cev) = (Vec::new(), Vec::new());
+    for step in 0u64..8 {
+        pump_virtual(
+            &mut server,
+            &mut client,
+            (server_addr, client_addr),
+            Timestamp::from_millis(step * 10),
+            |_, _, _| false,
+            &mut sev,
+            &mut cev,
+        );
+    }
+    let csid = client.session_id();
+    let head_blob: Vec<u8> = (0..2500).map(|i| ((i * 7 + 2) & 0xFF) as u8).collect();
+    client
+        .try_send(csid, OutboundMessage::reliable_ordered(head_blob.clone()))
+        .unwrap();
+    // Queue 150 small RPCs behind the oversized head (> max_ordered_window=64!).
+    for idx in 1u32..=150 {
+        client
+            .try_send(
+                csid,
+                OutboundMessage::reliable_ordered(format!("rpc-{idx}").into_bytes()),
+            )
+            .unwrap();
+    }
+    // Also queue 3 oversized 900 B UnreliableFast datagrams that will exceed narrowed 576 B MTU!
+    for _ in 0..3 {
+        client
+            .try_send(
+                csid,
+                OutboundMessage::fast_snapshot(vec![0xEEu8; 900], None),
+            )
+            .unwrap();
+    }
+
+    sev.clear();
+    cev.clear();
+    let mut sent_small_fast_after_shrink = false;
+    for step in 1u64..=200 {
+        let now = Timestamp::from_millis(100 + step * 30);
+        if !sent_small_fast_after_shrink
+            && cev.iter().any(|e| {
+                matches!(
+                    e,
+                    TransportEvent::PayloadLimitsChanged { limits, .. }
+                        if limits.max_unreliable_payload <= BLACKHOLE_FLOOR_DATAGRAM_BYTES
+                )
+            })
+        {
+            // Once shrunk to 576 B, queue another oversized fast (must be rejected TooLarge) and
+            // a valid 64 B fast datagram (must pass cleanly with zero Lane 0 wedge!).
+            assert!(
+                client
+                    .try_send(
+                        csid,
+                        OutboundMessage::fast_snapshot(vec![0xFFu8; 700], None)
+                    )
+                    .is_err()
+            );
+            client
+                .try_send(
+                    csid,
+                    OutboundMessage::fast_input(b"post-shrink".to_vec(), None),
+                )
+                .unwrap();
+            sent_small_fast_after_shrink = true;
+        }
+        pump_virtual(
+            &mut server,
+            &mut client,
+            (server_addr, client_addr),
+            now,
+            |c2s, _, d| c2s && d.payload.len() > 800,
+            &mut sev,
+            &mut cev,
+        );
+    }
+
+    let ordered_msgs: Vec<&[u8]> = sev
+        .iter()
+        .filter_map(|e| match e {
+            TransportEvent::Message(m) if m.lane == Lane::ReliableOrdered => {
+                Some(m.payload.as_slice())
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        ordered_msgs.len(),
+        151,
+        "head 2500B + all 150 queued RPCs must deliver without HoL window deadlock"
+    );
+    assert_eq!(ordered_msgs[0], head_blob.as_slice());
+    for (idx, msg) in ordered_msgs.iter().enumerate().skip(1) {
+        assert_eq!(*msg, format!("rpc-{idx}").as_bytes());
+    }
+    assert!(
+        sev.iter().any(|e| matches!(
+            e,
+            TransportEvent::Message(m) if m.lane == Lane::UnreliableFast && m.payload == b"post-shrink"
+        )),
+        "Lane 0 must stay unwedged after oversized fast_tx pruning"
+    );
+    // And once everything is delivered, `next_wakeup` must point strictly into the future (no spin).
+    let t_idle = Timestamp::from_millis(10_000);
+    let out = client.poll(t_idle, &mut cev, PollBudget::default());
+    assert!(
+        out.next_wakeup.is_some_and(|w| w > t_idle),
+        "idle post-blackhole client must not spin"
+    );
+}
+
+#[test]
+fn m7_audit_p1_bulk_blackhole_70_partial_transfers_zero_zombie_leak_and_large_rx_liveness() {
+    let psk = UdpPsk::new([0xD4u8; 32]);
+    let server_addr = UdpPeerAddr::Virtual(1);
+    let client_addr = UdpPeerAddr::Virtual(2);
+
+    let mut cfg = UdpConfig {
+        // Disable small keepalive pings so ONLY coalesced 700 B server fast snapshots prove liveness!
+        keepalive_interval_us: 0,
+        ..UdpConfig::default()
+    };
+    cfg.reliable.initial_rto_us = 50_000;
+    cfg.reliable.min_rto_us = 40_000;
+    cfg.reliable.max_rto_us = 100_000;
+    cfg.congestion.blackhole_loss_threshold = 3;
+    cfg.congestion.initial_rate_bytes_per_sec = 512 * 1024;
+
+    let mut server = UdpServerCore::new(
+        psk.clone(),
+        [0x71u8; 32],
+        SequentialAuthHook::default(),
+        cfg.clone(),
+        Timestamp::ZERO,
+    );
+    let mut client = UdpClientCore::new(
+        server_addr,
+        psk,
+        [0x81u8; 24],
+        b"bulk-no-zombie".to_vec(),
+        cfg,
+        Timestamp::ZERO,
+    );
+    let (mut sev, mut cev) = (Vec::new(), Vec::new());
+    for step in 0u64..8 {
+        pump_virtual(
+            &mut server,
+            &mut client,
+            (server_addr, client_addr),
+            Timestamp::from_millis(step * 10),
+            |_, _, _| false,
+            &mut sev,
+            &mut cev,
+        );
+    }
+    let server_sid = sev
+        .iter()
+        .find_map(|e| match e {
+            TransportEvent::Connected { session, .. } => Some(*session),
+            _ => None,
+        })
+        .unwrap();
+    let csid = client.session_id();
+
+    // Trigger 1 blackhole shrink with ONLY 700 B (> 576 B) inbound server snapshots proving liveness,
+    // and transfer 70 multi-part bulk messages (exceeding LazyFragmentPool's 64-entry peer limit!)
+    // to confirm zero zombie slots are leaked!
+    sev.clear();
+    cev.clear();
+    let expected: Vec<Vec<u8>> = (0usize..70).map(|i| vec![(i & 0xFF) as u8; 1300]).collect();
+    for blob in &expected {
+        client
+            .try_send(csid, OutboundMessage::reliable_bulk(blob.clone()))
+            .unwrap();
+    }
+
+    for step in 1u64..=300 {
+        let now = Timestamp::from_millis(100 + step * 30);
+        // Server emits 700 B fast snapshots (> 576 B floor) — must still prove reverse-path liveness!
+        if step % 3 == 0 {
+            let _ = server.try_send(
+                server_sid,
+                OutboundMessage::fast_snapshot(vec![0x42u8; 700], None),
+            );
+        }
+        pump_virtual(
+            &mut server,
+            &mut client,
+            (server_addr, client_addr),
+            now,
+            |c2s, _, d| c2s && d.payload.len() > 800,
+            &mut sev,
+            &mut cev,
+        );
+        let bulk_done = sev
+            .iter()
+            .filter(|e| matches!(e, TransportEvent::Message(m) if m.lane == Lane::ReliableBulk))
+            .count();
+        if bulk_done == 70 {
+            break;
+        }
+    }
+
+    let got_bulk: Vec<Vec<u8>> = sev
+        .iter()
+        .filter_map(|e| match e {
+            TransportEvent::Message(m) if m.lane == Lane::ReliableBulk => Some(m.payload.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        got_bulk.len(),
+        70,
+        "all 70 multi-part bulk messages must complete without LazyFragmentPool zombie exhaustion"
+    );
+    assert!(
+        cev.iter()
+            .any(|e| matches!(e, TransportEvent::PayloadLimitsChanged { .. })),
+        "700 B inbound snapshots must prove path liveness and trigger blackhole MTU fallback"
+    );
+}

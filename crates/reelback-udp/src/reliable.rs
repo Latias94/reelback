@@ -16,7 +16,10 @@ use reelback_core::{
 };
 use reelback_wire::DecodeBudget;
 
-use crate::wire::{INNER_RELIABLE_CHUNK_HEADER_BYTES, InnerFrame, encode_inner_frame};
+use crate::wire::{
+    DATA_OVERHEAD_BYTES, INNER_RELIABLE_CHUNK_HEADER_BYTES, INNER_RELIABLE_SKIP_BYTES, InnerFrame,
+    encode_inner_frame,
+};
 
 /// Maximum in-flight window size matching the 64-bit selective ACK bitmask.
 pub const MAX_ARQ_WINDOW_CHUNKS: usize = 64;
@@ -104,7 +107,7 @@ impl ChunkData {
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct AckProgress {
     pub(crate) acked_bytes: usize,
-    pub(crate) max_acked_chunk_payload: usize,
+    pub(crate) max_acked_wire_bytes: usize,
     pub(crate) rtt_sample_us: Option<u64>,
 }
 
@@ -112,20 +115,38 @@ pub(crate) struct AckProgress {
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct RetransmitInfo {
     pub(crate) is_rto: bool,
-    pub(crate) chunk_payload_len: usize,
+    pub(crate) last_tx_wire_bytes: usize,
     pub(crate) first_sent_at: Timestamp,
 }
 
 /// Outcome of attempting to encode one reliable chunk into an outbound packet.
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct TxChunkOutcome {
-    pub(crate) wrote: bool,
+    pub(crate) emitted_seq: Option<u32>,
     pub(crate) retransmitted: Option<RetransmitInfo>,
 }
 
 #[derive(Debug, Clone)]
+enum InFlightPayload {
+    Chunk(ChunkData),
+    /// Retired obsolete sequence number from blackhole MTU re-fragmentation, emitted as a 6-byte
+    /// idempotent `ReliableSkip` frame until ACKed so receiver `rx_una` advances with zero gap.
+    Skip,
+}
+
+impl InFlightPayload {
+    #[inline]
+    fn wire_len(&self) -> usize {
+        match self {
+            Self::Chunk(c) => INNER_RELIABLE_CHUNK_HEADER_BYTES + c.len,
+            Self::Skip => INNER_RELIABLE_SKIP_BYTES,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
 struct InFlightChunk {
-    chunk: ChunkData,
+    payload: InFlightPayload,
     first_sent_at: Timestamp,
     last_sent_at: Timestamp,
     rto_us: u64,
@@ -134,6 +155,21 @@ struct InFlightChunk {
     /// Minimum `highest_acked` required before another fast-retransmit can fire (prevents
     /// intra-RTT fast-retransmit storms from ACKs already in flight before recovery).
     fast_resend_after_seq: u32,
+    /// Set when an in-flight chunk is retired into `InFlightPayload::Skip` so its 6-byte
+    /// tombstone emits immediately on the next flush without waiting for RTO.
+    needs_immediate_tx: bool,
+    /// Actual encrypted wire size of the UDP datagram that last carried this entry (so blackhole
+    /// detection catches coalesced multi-chunk packets that exceed the path MTU).
+    last_tx_wire_bytes: usize,
+}
+
+struct OversizedMsgPlan {
+    buf: Arc<[u8]>,
+    new_part_count: u16,
+}
+
+struct RefragmentPlan {
+    oversized: BTreeMap<u32, OversizedMsgPlan>,
 }
 
 /// Borrowed incoming chunk descriptor passed from wire frame decoding into [`ReliableLaneState::on_chunk`].
@@ -202,6 +238,7 @@ impl OrderedStreamReceiver {
     fn new(max_window: u32, max_buffered_bytes: usize, max_reliable_message: usize) -> Self {
         let max_part_count = max_reliable_message
             .div_ceil(64)
+            .saturating_add(usize::from(MAX_SLOT_REFRAGMENTS))
             .clamp(1, usize::from(u16::MAX)) as u16;
         Self {
             next_msg_id: 1,
@@ -216,6 +253,7 @@ impl OrderedStreamReceiver {
     fn update_max_reliable_message(&mut self, max_reliable_message: usize) {
         self.max_part_count = max_reliable_message
             .div_ceil(64)
+            .saturating_add(usize::from(MAX_SLOT_REFRAGMENTS))
             .clamp(1, usize::from(u16::MAX)) as u16;
     }
 
@@ -268,8 +306,8 @@ impl OrderedStreamReceiver {
         // Bounded blackhole MTU re-fragmentation upgrade: if a sender shrunk path MTU mid-flight
         // (e.g. tiny tail arrived while full-size chunks were blackholed), allow replacing an
         // incomplete slot strictly when `declared_len` matches, `part_count` strictly increases,
-        // `refragment_count < MAX_SLOT_REFRAGMENTS`, and the new metadata budget fits.
-        let mut upgraded_refragment: Option<u8> = None;
+        // `refragment_count < MAX_SLOT_REFRAGMENTS`, the new metadata budget fits, and the new
+        // chunk buffer allocates cleanly BEFORE removing the existing slot (OOM-safe).
         if let Some(OrderedSlot::Inflight {
             part_count: cur_pc,
             declared_total_bytes: cur_len,
@@ -292,6 +330,12 @@ impl OrderedStreamReceiver {
                     return OrderedChunkOutcome::RejectNoAck;
                 }
             }
+            let mut payload = Vec::new();
+            if payload.try_reserve_exact(data.len()).is_err() {
+                return OrderedChunkOutcome::RejectNoAck;
+            }
+            payload.extend_from_slice(data);
+
             let next_refrag = refragment_count.saturating_add(1);
             if let Some(OrderedSlot::Inflight {
                 reserved_budget: old_budget,
@@ -300,7 +344,24 @@ impl OrderedStreamReceiver {
             {
                 self.ooo_reserved_bytes = self.ooo_reserved_bytes.saturating_sub(old_budget);
             }
-            upgraded_refragment = Some(next_refrag);
+            let mut parts = BTreeMap::new();
+            parts.insert(part_idx, payload);
+            if is_ooo {
+                self.ooo_reserved_bytes = self.ooo_reserved_bytes.saturating_add(new_budget);
+            }
+            self.slots.insert(
+                msg_id,
+                OrderedSlot::Inflight {
+                    part_count,
+                    declared_total_bytes: declared_len,
+                    reserved_budget: if is_ooo { new_budget } else { 0 },
+                    received_parts: 1,
+                    received_bytes: data.len(),
+                    refragment_count: next_refrag,
+                    parts,
+                },
+            );
+            return OrderedChunkOutcome::Ack;
         }
 
         if let Some(existing) = self.slots.get(&msg_id) {
@@ -446,7 +507,7 @@ impl OrderedStreamReceiver {
                     reserved_budget: if is_ooo { slot_budget } else { 0 },
                     received_parts: 1,
                     received_bytes: data.len(),
-                    refragment_count: upgraded_refragment.unwrap_or(0),
+                    refragment_count: 0,
                     parts,
                 },
             );
@@ -562,7 +623,10 @@ impl ReliableLaneState {
         decode_budget.max_reliable_message_bytes = decode_budget
             .max_reliable_message_bytes
             .max(max_reliable_message);
-        let max_parts = max_reliable_message.div_ceil(64).min(usize::from(u16::MAX));
+        let max_parts = max_reliable_message
+            .div_ceil(64)
+            .saturating_add(usize::from(MAX_SLOT_REFRAGMENTS))
+            .min(usize::from(u16::MAX));
         let min_peer_budget = max_reliable_message
             .saturating_add(128)
             .saturating_add(max_parts.saturating_mul(64))
@@ -621,184 +685,200 @@ impl ReliableLaneState {
             self.config.max_chunk_payload.min(max_chunk_payload).max(64);
     }
 
+    fn plan_refragment(&self, clamped: usize) -> Option<RefragmentPlan> {
+        let mut oversized_raw: BTreeMap<u32, (Arc<[u8]>, u16, bool)> = BTreeMap::new();
+        for entry in self.in_flight.values() {
+            if let InFlightPayload::Chunk(c) = &entry.payload
+                && c.len > clamped
+            {
+                let rec = oversized_raw
+                    .entry(c.msg_id)
+                    .or_insert_with(|| (Arc::clone(&c.message_buf), c.part_count, true));
+                rec.2 = true;
+            }
+        }
+        for chunk in &self.pending_chunks {
+            if chunk.len > clamped {
+                oversized_raw.entry(chunk.msg_id).or_insert_with(|| {
+                    let partially_acked = self
+                        .unacked_msg_parts
+                        .get(&chunk.msg_id)
+                        .copied()
+                        .unwrap_or(chunk.part_count)
+                        < chunk.part_count;
+                    (
+                        Arc::clone(&chunk.message_buf),
+                        chunk.part_count,
+                        partially_acked,
+                    )
+                });
+            }
+        }
+        if oversized_raw.is_empty() {
+            return Some(RefragmentPlan {
+                oversized: BTreeMap::new(),
+            });
+        }
+
+        // Any message that also has smaller in-flight chunks (e.g. a small tail) might already
+        // have an incomplete slot on the receiver with `old_part_count`.
+        for entry in self.in_flight.values() {
+            if let InFlightPayload::Chunk(c) = &entry.payload
+                && let Some(rec) = oversized_raw.get_mut(&c.msg_id)
+            {
+                rec.2 = true;
+            }
+        }
+
+        let max_allowed_parts = self
+            .max_reliable_message
+            .div_ceil(64)
+            .saturating_add(usize::from(MAX_SLOT_REFRAGMENTS))
+            .clamp(1, usize::from(u16::MAX));
+        let mut oversized = BTreeMap::new();
+        let mut total_new_parts = 0usize;
+        for (msg_id, (buf, old_part_count, might_exist_on_receiver)) in oversized_raw {
+            let len = buf.len();
+            let min_parts = if len == 0 { 1 } else { len.div_ceil(clamped) };
+            let desired_parts = if might_exist_on_receiver {
+                min_parts.max(usize::from(old_part_count).saturating_add(1))
+            } else {
+                min_parts
+            };
+            if (len > 0 && desired_parts > len) || desired_parts > max_allowed_parts {
+                return None;
+            }
+            let new_part_count = u16::try_from(desired_parts).ok()?;
+            total_new_parts = total_new_parts.checked_add(desired_parts)?;
+            oversized.insert(
+                msg_id,
+                OversizedMsgPlan {
+                    buf,
+                    new_part_count,
+                },
+            );
+        }
+
+        let kept_pending = self
+            .pending_chunks
+            .iter()
+            .filter(|c| !oversized.contains_key(&c.msg_id))
+            .count();
+        let total_pending_after = total_new_parts.checked_add(kept_pending)?;
+        let total_pending_u32 = u32::try_from(total_pending_after).ok()?;
+        let base_seq = self.highest_sent_seq.checked_add(1)?;
+        base_seq.checked_add(total_pending_u32)?;
+        Some(RefragmentPlan { oversized })
+    }
+
+    /// Pre-validates whether shrinking `max_chunk_payload` to `new_max_chunk` can re-fragment all
+    /// oversized messages cleanly without overflowing `part_count` or `chunk_seq` budgets.
+    #[must_use]
+    pub(crate) fn can_refragment_for_max_chunk_payload(&self, new_max_chunk: usize) -> bool {
+        let clamped = self.config.max_chunk_payload.min(new_max_chunk).max(64);
+        if clamped >= self.config.max_chunk_payload {
+            return true;
+        }
+        self.plan_refragment(clamped).is_some()
+    }
+
     /// Shrinks `max_chunk_payload` and atomically re-fragments any oversized in-flight or pending
-    /// messages while recycling removed `chunk_seq` slots so receiver `rx_una` never wedges.
+    /// messages:
+    /// - Already-transmitted `in_flight` chunks are retired in-place into 6-byte `ReliableSkip`
+    ///   tombstones (NEVER recycling already-sent `chunk_seq`s, eliminating delayed-ACK collisions).
+    /// - Both `ReliableOrdered` and `ReliableBulk` preserve `msg_id` with strictly increasing
+    ///   `part_count` (`> old_part_count` whenever the receiver could already hold a partial slot),
+    ///   using balanced Euclidean chunking so every part fits `<= clamped`.
+    /// - All rebuilt + remaining never-sent `pending_chunks` are sorted in strict `(msg_id, part_idx)`
+    ///   FIFO order and assigned contiguous fresh `chunk_seq`s starting at `highest_sent_seq + 1`
+    ///   (eliminating head-of-line deadlock behind queued small messages).
     pub(crate) fn refragment_for_max_chunk_payload(&mut self, new_max_chunk: usize) {
         let clamped = self.config.max_chunk_payload.min(new_max_chunk).max(64);
         if clamped >= self.config.max_chunk_payload {
             return;
         }
-        self.config.max_chunk_payload = clamped;
-
-        let has_oversized = self.in_flight.values().any(|e| e.chunk.len > clamped)
-            || self.pending_chunks.iter().any(|c| c.len > clamped);
-        if !has_oversized {
-            return;
-        }
-
-        // 1. Identify all messages that contain at least one chunk larger than `clamped`.
-        let mut oversized_msgs: BTreeMap<u32, Arc<[u8]>> = BTreeMap::new();
-        for entry in self.in_flight.values() {
-            if entry.chunk.len > clamped {
-                oversized_msgs
-                    .entry(entry.chunk.msg_id)
-                    .or_insert_with(|| Arc::clone(&entry.chunk.message_buf));
-            }
-        }
-        for chunk in &self.pending_chunks {
-            if chunk.len > clamped {
-                oversized_msgs
-                    .entry(chunk.msg_id)
-                    .or_insert_with(|| Arc::clone(&chunk.message_buf));
-            }
-        }
-        if oversized_msgs.is_empty() {
-            return;
-        }
-
-        // 2. Pre-validate part counts, chunk_seq budget, and Bulk fresh msg_id budget atomically.
-        let is_bulk = matches!(self.receiver, LaneReceiver::UnorderedBulk(_));
-        let mut total_new_parts: usize = 0;
-        for buf in oversized_msgs.values() {
-            let parts = if buf.is_empty() {
-                1
-            } else {
-                buf.len().div_ceil(clamped)
-            };
-            if u16::try_from(parts).is_err() {
-                return;
-            }
-            total_new_parts = total_new_parts.saturating_add(parts);
-        }
-        let mut recycled_count = 0usize;
-        for entry in self.in_flight.values() {
-            if oversized_msgs.contains_key(&entry.chunk.msg_id) {
-                recycled_count += 1;
-            }
-        }
-        for chunk in &self.pending_chunks {
-            if oversized_msgs.contains_key(&chunk.msg_id) {
-                recycled_count += 1;
-            }
-        }
-        let extra_seqs = total_new_parts.saturating_sub(recycled_count);
-        let Ok(extra_seqs_u32) = u32::try_from(extra_seqs) else {
+        let Some(plan) = self.plan_refragment(clamped) else {
             return;
         };
-        if self.next_chunk_seq.checked_add(extra_seqs_u32).is_none() {
+        self.config.max_chunk_payload = clamped;
+        if plan.oversized.is_empty() {
             return;
         }
-        if is_bulk {
-            let Ok(msg_delta) = u32::try_from(oversized_msgs.len()) else {
-                return;
+
+        // 1. Retire oversized messages' in-flight chunks in-place into `ReliableSkip` tombstones.
+        for entry in self.in_flight.values_mut() {
+            let retire_len = match &entry.payload {
+                InFlightPayload::Chunk(c) if plan.oversized.contains_key(&c.msg_id) => Some(c.len),
+                _ => None,
             };
-            if self.next_msg_id.checked_add(msg_delta).is_none() {
-                return;
+            if let Some(len) = retire_len {
+                self.unacked_bytes = self.unacked_bytes.saturating_sub(len);
+                self.queued_bytes = self.queued_bytes.saturating_sub(len);
+                entry.payload = InFlightPayload::Skip;
+                entry.needs_immediate_tx = true;
+                entry.fastack_skips = 0;
             }
         }
 
-        // 3. Remove all unacked chunks of oversized messages and harvest their `chunk_seq`s sorted.
-        let mut recycled_seqs: Vec<u32> = Vec::with_capacity(recycled_count);
-        let mut removed_inflight_seqs: Vec<u32> = Vec::new();
-        for (&seq, entry) in &self.in_flight {
-            if oversized_msgs.contains_key(&entry.chunk.msg_id) {
-                removed_inflight_seqs.push(seq);
-            }
-        }
-        for seq in removed_inflight_seqs {
-            if let Some(entry) = self.in_flight.remove(&seq) {
-                self.unacked_bytes = self.unacked_bytes.saturating_sub(entry.chunk.len);
-                self.queued_bytes = self.queued_bytes.saturating_sub(entry.chunk.len);
-                recycled_seqs.push(seq);
-            }
-        }
-        let mut kept_pending = VecDeque::with_capacity(self.pending_chunks.len());
+        // 2. Drain `pending_chunks`, dropping oversized messages' unsent chunks and retaining others.
+        let mut combined: Vec<ChunkData> = Vec::with_capacity(self.pending_chunks.len());
         while let Some(chunk) = self.pending_chunks.pop_front() {
-            if oversized_msgs.contains_key(&chunk.msg_id) {
+            if plan.oversized.contains_key(&chunk.msg_id) {
                 self.queued_bytes = self.queued_bytes.saturating_sub(chunk.len);
-                recycled_seqs.push(chunk.chunk_seq);
             } else {
-                kept_pending.push_back(chunk);
+                combined.push(chunk);
             }
         }
-        for &old_msg_id in oversized_msgs.keys() {
-            self.unacked_msg_parts.remove(&old_msg_id);
-        }
 
-        recycled_seqs.sort_unstable();
-        let mut recycled_queue: VecDeque<u32> = recycled_seqs.into();
-
-        // 4. Re-slice each oversized message at `clamped`, reusing recycled seqs first (zero gaps).
-        let mut rebuilt: Vec<ChunkData> = Vec::with_capacity(total_new_parts);
-        for (old_msg_id, buf) in oversized_msgs {
-            let target_msg_id = if is_bulk {
-                let id = self.next_msg_id;
-                self.next_msg_id = self.next_msg_id.saturating_add(1);
-                id
-            } else {
-                old_msg_id
-            };
-            let len = buf.len();
-            let part_count = if len == 0 {
-                1u16
-            } else {
-                len.div_ceil(clamped) as u16
-            };
+        // 3. Re-slice each oversized message cleanly into `new_part_count` balanced parts `<= clamped`.
+        for (msg_id, msg_plan) in plan.oversized {
+            let len = msg_plan.buf.len();
+            let parts = usize::from(msg_plan.new_part_count);
             let declared_total_bytes = u32::try_from(len).unwrap_or(u32::MAX);
             if len == 0 {
-                let seq = recycled_queue.pop_front().unwrap_or_else(|| {
-                    let s = self.next_chunk_seq;
-                    self.next_chunk_seq = self.next_chunk_seq.saturating_add(1);
-                    s
-                });
-                rebuilt.push(ChunkData {
-                    chunk_seq: seq,
-                    msg_id: target_msg_id,
+                combined.push(ChunkData {
+                    chunk_seq: 0,
+                    msg_id,
                     part_idx: 0,
                     part_count: 1,
                     declared_total_bytes: 0,
-                    message_buf: Arc::clone(&buf),
+                    message_buf: msg_plan.buf,
                     offset: 0,
                     len: 0,
                 });
             } else {
+                let base = len / parts;
+                let rem = len % parts;
                 let mut offset = 0usize;
-                let mut part_idx = 0u16;
-                while offset < len {
-                    let take = clamped.min(len - offset);
-                    let seq = recycled_queue.pop_front().unwrap_or_else(|| {
-                        let s = self.next_chunk_seq;
-                        self.next_chunk_seq = self.next_chunk_seq.saturating_add(1);
-                        s
-                    });
-                    rebuilt.push(ChunkData {
-                        chunk_seq: seq,
-                        msg_id: target_msg_id,
-                        part_idx,
-                        part_count,
+                for idx in 0..parts {
+                    let take = base + usize::from(idx < rem);
+                    combined.push(ChunkData {
+                        chunk_seq: 0,
+                        msg_id,
+                        part_idx: idx as u16,
+                        part_count: msg_plan.new_part_count,
                         declared_total_bytes,
-                        message_buf: Arc::clone(&buf),
+                        message_buf: Arc::clone(&msg_plan.buf),
                         offset,
                         len: take,
                     });
                     offset += take;
-                    part_idx = part_idx.saturating_add(1);
                 }
             }
-            self.unacked_msg_parts.insert(target_msg_id, part_count);
+            self.unacked_msg_parts
+                .insert(msg_id, msg_plan.new_part_count);
             self.queued_bytes = self.queued_bytes.saturating_add(len);
         }
 
-        // Merge with any non-oversized pending chunks in strictly ascending `chunk_seq` order.
-        rebuilt.extend(kept_pending);
-        rebuilt.sort_unstable_by_key(|c| c.chunk_seq);
-        self.pending_chunks = rebuilt.into();
-        self.highest_sent_seq = self
-            .in_flight
-            .keys()
-            .next_back()
-            .copied()
-            .unwrap_or(self.peer_una);
+        // 4. Preserve strict `(msg_id, part_idx)` FIFO ordering and assign fresh contiguous seqs.
+        combined.sort_unstable_by_key(|c| (c.msg_id, c.part_idx));
+        let mut seq = self.highest_sent_seq.saturating_add(1);
+        for chunk in &mut combined {
+            chunk.chunk_seq = seq;
+            seq = seq.saturating_add(1);
+        }
+        self.next_chunk_seq = seq;
+        self.pending_chunks = combined.into();
     }
 
     pub(crate) fn enqueue(&mut self, message: OutboundMessage) -> Result<(), RejectedMessage> {
@@ -942,20 +1022,25 @@ impl ReliableLaneState {
         let mut progress = AckProgress::default();
         for &seq in acked_seqs.get(..acked_len).unwrap_or(&[]) {
             if let Some(entry) = self.in_flight.remove(&seq) {
-                let bytes = entry.chunk.len;
-                progress.acked_bytes = progress.acked_bytes.saturating_add(bytes);
-                progress.max_acked_chunk_payload = progress.max_acked_chunk_payload.max(bytes);
-                self.queued_bytes = self.queued_bytes.saturating_sub(bytes);
-                self.unacked_bytes = self.unacked_bytes.saturating_sub(bytes);
-                if seq == echo_seq && entry.retransmit_count == 0 {
-                    let sample = now.saturating_sub(entry.first_sent_at);
-                    rtt.observe(sample);
-                    progress.rtt_sample_us = Some(sample);
-                }
-                if let Some(rem) = self.unacked_msg_parts.get_mut(&entry.chunk.msg_id) {
-                    *rem = rem.saturating_sub(1);
-                    if *rem == 0 {
-                        self.unacked_msg_parts.remove(&entry.chunk.msg_id);
+                let wire_bytes = entry
+                    .last_tx_wire_bytes
+                    .max(DATA_OVERHEAD_BYTES.saturating_add(entry.payload.wire_len()));
+                progress.max_acked_wire_bytes = progress.max_acked_wire_bytes.max(wire_bytes);
+                if let InFlightPayload::Chunk(chunk) = entry.payload {
+                    let bytes = chunk.len;
+                    progress.acked_bytes = progress.acked_bytes.saturating_add(bytes);
+                    self.queued_bytes = self.queued_bytes.saturating_sub(bytes);
+                    self.unacked_bytes = self.unacked_bytes.saturating_sub(bytes);
+                    if seq == echo_seq && entry.retransmit_count == 0 {
+                        let sample = now.saturating_sub(entry.first_sent_at);
+                        rtt.observe(sample);
+                        progress.rtt_sample_us = Some(sample);
+                    }
+                    if let Some(rem) = self.unacked_msg_parts.get_mut(&chunk.msg_id) {
+                        *rem = rem.saturating_sub(1);
+                        if *rem == 0 {
+                            self.unacked_msg_parts.remove(&chunk.msg_id);
+                        }
                     }
                 }
             }
@@ -1057,6 +1142,29 @@ impl ReliableLaneState {
         }
     }
 
+    /// Accepts an idempotent `ReliableSkip` tombstone retiring an obsolete `chunk_seq`.
+    pub(crate) fn on_skip(&mut self, chunk_seq: u32, now: Timestamp) {
+        if chunk_seq == 0 {
+            return;
+        }
+        if chunk_seq <= self.rx_una {
+            self.mark_ack_dirty(now, true);
+            self.last_rx_seq = chunk_seq;
+            return;
+        }
+        let delta = chunk_seq - self.rx_una - 1;
+        if delta >= 64 {
+            self.mark_ack_dirty(now, true);
+            return;
+        }
+        if (self.rx_sack & (1u64 << delta)) != 0 {
+            self.mark_ack_dirty(now, true);
+            self.last_rx_seq = chunk_seq;
+            return;
+        }
+        self.accept_rx_seq(chunk_seq, delta, now);
+    }
+
     fn accept_rx_seq(&mut self, chunk_seq: u32, delta: u32, now: Timestamp) {
         self.rx_sack |= 1u64 << delta;
         let out_of_order = delta > 0;
@@ -1120,60 +1228,98 @@ impl ReliableLaneState {
     ) -> TxChunkOutcome {
         let base_rto = self.adaptive_rto_us(rtt);
 
-        // 1. Prioritize fast-retransmit or RTO-expired in-flight chunks.
-        let mut selected_seq: Option<(u32, bool)> = None;
+        // 1. Prioritize newly retired `ReliableSkip` tombstones, fast-retransmits, or RTO-expired chunks.
+        #[derive(Clone, Copy)]
+        enum TxPick {
+            InitialSkip,
+            FastRetransmit,
+            RtoRetransmit,
+        }
+        let mut selected: Option<(u32, TxPick)> = None;
         for (&seq, entry) in &self.in_flight {
-            let wire_len = INNER_RELIABLE_CHUNK_HEADER_BYTES + entry.chunk.len;
-            if wire_len > max_bytes {
+            if entry.payload.wire_len() > max_bytes {
                 continue;
             }
+            if entry.needs_immediate_tx {
+                selected = Some((seq, TxPick::InitialSkip));
+                break;
+            }
             if entry.fastack_skips >= self.config.fast_resend_threshold {
-                selected_seq = Some((seq, true));
+                selected = Some((seq, TxPick::FastRetransmit));
                 break;
             }
             if now.saturating_sub(entry.last_sent_at) >= entry.rto_us {
-                selected_seq = Some((seq, false));
+                selected = Some((seq, TxPick::RtoRetransmit));
                 break;
             }
         }
 
-        if let Some((seq, is_fast)) = selected_seq
+        if let Some((seq, pick)) = selected
             && let Some(entry) = self.in_flight.get_mut(&seq)
         {
-            let frame = InnerFrame::ReliableChunk {
-                lane: self.lane,
-                chunk_seq: entry.chunk.chunk_seq,
-                msg_id: entry.chunk.msg_id,
-                part_idx: entry.chunk.part_idx,
-                part_count: entry.chunk.part_count,
-                declared_total_bytes: entry.chunk.declared_total_bytes,
-                data: entry.chunk.payload(),
+            let encode_ok = match &entry.payload {
+                InFlightPayload::Chunk(chunk) => {
+                    let frame = InnerFrame::ReliableChunk {
+                        lane: self.lane,
+                        chunk_seq: chunk.chunk_seq,
+                        msg_id: chunk.msg_id,
+                        part_idx: chunk.part_idx,
+                        part_count: chunk.part_count,
+                        declared_total_bytes: chunk.declared_total_bytes,
+                        data: chunk.payload(),
+                    };
+                    encode_inner_frame(&frame, out).is_ok()
+                }
+                InFlightPayload::Skip => {
+                    let frame = InnerFrame::ReliableSkip {
+                        lane: self.lane,
+                        chunk_seq: seq,
+                    };
+                    encode_inner_frame(&frame, out).is_ok()
+                }
             };
-            if encode_inner_frame(&frame, out).is_err() {
+            if !encode_ok {
                 return TxChunkOutcome::default();
             }
-            let info = RetransmitInfo {
-                is_rto: !is_fast,
-                chunk_payload_len: entry.chunk.len,
-                first_sent_at: entry.first_sent_at,
-            };
+
+            let prior_wire_bytes = entry
+                .last_tx_wire_bytes
+                .max(DATA_OVERHEAD_BYTES.saturating_add(entry.payload.wire_len()));
             entry.last_sent_at = now;
-            entry.retransmit_count = entry.retransmit_count.saturating_add(1);
+            entry.needs_immediate_tx = false;
             entry.fastack_skips = 0;
             // Recovery ceiling: ignore ACKs for chunks already transmitted prior to this
-            // retransmit (both fast and RTO), while allowing subsequent fast recovery once newer
-            // post-retransmit chunks are sent and ACKed.
+            // emission, while allowing subsequent fast recovery once newer chunks are ACKed.
             entry.fast_resend_after_seq = self.highest_sent_seq.saturating_add(1);
-            if !is_fast {
-                // KCP 1.5x RTO backoff (gentler than TCP's 2x backoff).
-                entry.rto_us = (entry.rto_us.saturating_mul(3) / 2)
-                    .clamp(self.config.min_rto_us, self.config.max_rto_us);
+
+            match pick {
+                TxPick::InitialSkip => {
+                    entry.rto_us = base_rto;
+                    return TxChunkOutcome {
+                        emitted_seq: Some(seq),
+                        retransmitted: None,
+                    };
+                }
+                TxPick::FastRetransmit | TxPick::RtoRetransmit => {
+                    let is_rto = matches!(pick, TxPick::RtoRetransmit);
+                    let info = RetransmitInfo {
+                        is_rto,
+                        last_tx_wire_bytes: prior_wire_bytes,
+                        first_sent_at: entry.first_sent_at,
+                    };
+                    entry.retransmit_count = entry.retransmit_count.saturating_add(1);
+                    if is_rto {
+                        // KCP 1.5x RTO backoff (gentler than TCP's 2x backoff).
+                        entry.rto_us = (entry.rto_us.saturating_mul(3) / 2)
+                            .clamp(self.config.min_rto_us, self.config.max_rto_us);
+                    }
+                    self.software_retransmits = self.software_retransmits.saturating_add(1);
+                    return TxChunkOutcome {
+                        emitted_seq: Some(seq),
+                        retransmitted: Some(info),
+                    };
+                }
             }
-            self.software_retransmits = self.software_retransmits.saturating_add(1);
-            return TxChunkOutcome {
-                wrote: true,
-                retransmitted: Some(info),
-            };
         }
 
         // 2. Promote fresh pending chunk within sliding window (`<= peer_una + 64`, `max_in_flight_chunks`, & `cwnd`).
@@ -1211,23 +1357,35 @@ impl ReliableLaneState {
             return TxChunkOutcome::default();
         }
         let payload_len = chunk.len;
-        self.highest_sent_seq = self.highest_sent_seq.max(chunk.chunk_seq);
+        let seq = chunk.chunk_seq;
+        self.highest_sent_seq = self.highest_sent_seq.max(seq);
         self.unacked_bytes = self.unacked_bytes.saturating_add(payload_len);
         self.in_flight.insert(
-            chunk.chunk_seq,
+            seq,
             InFlightChunk {
-                chunk,
+                payload: InFlightPayload::Chunk(chunk),
                 first_sent_at: now,
                 last_sent_at: now,
                 rto_us: base_rto,
                 retransmit_count: 0,
                 fastack_skips: 0,
                 fast_resend_after_seq: 0,
+                needs_immediate_tx: false,
+                last_tx_wire_bytes: DATA_OVERHEAD_BYTES.saturating_add(wire_len),
             },
         );
         TxChunkOutcome {
-            wrote: true,
+            emitted_seq: Some(seq),
             retransmitted: None,
+        }
+    }
+
+    /// Stamps the actual encrypted wire size of the UDP datagram that carried `seqs`.
+    pub(crate) fn record_tx_packet_wire_bytes(&mut self, seqs: &[u32], wire_bytes: usize) {
+        for &seq in seqs {
+            if let Some(entry) = self.in_flight.get_mut(&seq) {
+                entry.last_tx_wire_bytes = wire_bytes;
+            }
         }
     }
 
@@ -1257,7 +1415,13 @@ impl ReliableLaneState {
         }
     }
 
-    pub(crate) fn next_tx_wakeup(&self, now: Timestamp) -> Option<Timestamp> {
+    pub(crate) fn next_tx_wakeup(
+        &self,
+        now: Timestamp,
+        cwnd_remaining_bytes: usize,
+        allow_min_progress: bool,
+        max_tx_plaintext: usize,
+    ) -> Option<Timestamp> {
         let mut earliest: Option<Timestamp> = None;
         let mut consider = |ts: Timestamp| {
             earliest = Some(match earliest {
@@ -1266,17 +1430,21 @@ impl ReliableLaneState {
             });
         };
         for entry in self.in_flight.values() {
-            if entry.fastack_skips >= self.config.fast_resend_threshold {
+            if entry.payload.wire_len() > max_tx_plaintext {
+                continue;
+            }
+            if entry.needs_immediate_tx || entry.fastack_skips >= self.config.fast_resend_threshold
+            {
                 consider(now);
             } else {
                 consider(entry.last_sent_at.saturating_add_micros(entry.rto_us));
             }
         }
-        if !self.pending_chunks.is_empty()
+        if let Some(front) = self.pending_chunks.front()
             && self.in_flight.len() < self.config.max_in_flight_chunks
-            && self.pending_chunks.front().is_some_and(|c| {
-                c.chunk_seq <= self.peer_una.saturating_add(MAX_ARQ_WINDOW_CHUNKS as u32)
-            })
+            && front.chunk_seq <= self.peer_una.saturating_add(MAX_ARQ_WINDOW_CHUNKS as u32)
+            && (front.len <= cwnd_remaining_bytes || allow_min_progress)
+            && INNER_RELIABLE_CHUNK_HEADER_BYTES + front.len <= max_tx_plaintext
         {
             consider(now);
         }
