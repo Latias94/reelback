@@ -520,6 +520,8 @@ struct AccumulatorEntry {
 
 #[derive(Clone, Copy)]
 pub(crate) struct RoomIntervals<'a> {
+    pub interval_multiplier: u16,
+    pub priority_bypass_threshold: u32,
     pub entities: &'a BTreeMap<EntityKey, u16>,
     pub components: &'a BTreeMap<(EntityKey, ComponentId), u16>,
 }
@@ -604,6 +606,15 @@ impl PriorityAccumulator {
                 .or_else(|| room.and_then(|r| r.entities.get(&cand.entity).copied()))
                 .or_else(|| self.entity_intervals.get(&cand.entity).copied())
                 .unwrap_or(1);
+            let interval = match room {
+                Some(r)
+                    if r.interval_multiplier > 1
+                        && cand.base_relevance < r.priority_bypass_threshold =>
+                {
+                    interval.saturating_mul(r.interval_multiplier)
+                }
+                _ => interval,
+            };
             interval > 1
                 && tick
                     .get()

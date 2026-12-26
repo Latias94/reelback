@@ -800,7 +800,9 @@ fn check_rollback_session_warm_advance_and_reconcile_alloc_budget() {
     );
 }
 
-fn check_room_warm_empty_poll_and_tick_alloc_budget() {
+fn check_room_warm_empty_poll_and_tick_alloc_budget(
+    egress_budget: Option<reelback::EgressBudgetConfig>,
+) {
     let schema = ComponentSchema::new("HotTransform", 1, &HOT_SCHEMA_FIELDS).unwrap();
     let comp_id = schema.id();
     let mut schemas = SchemaTable::new();
@@ -808,7 +810,13 @@ fn check_room_warm_empty_poll_and_tick_alloc_budget() {
 
     let mem = InMemoryServerDriver::new(InMemoryConfig::default(), SequentialAuthHook::default());
     let connector = mem.connector();
-    let mut server = ServerRoom::new(schemas.clone(), ServerRoomConfig::default());
+    let mut server = ServerRoom::new(
+        schemas.clone(),
+        ServerRoomConfig {
+            egress_budget,
+            ..Default::default()
+        },
+    );
     server.add_driver(Box::new(mem));
     let mut client = ClientRoom::new(
         connector.connect_local_client(Vec::new()),
@@ -869,6 +877,10 @@ fn check_room_warm_empty_poll_and_tick_alloc_budget() {
         &mut s_evs,
     );
 
+    if egress_budget.is_some() {
+        assert_eq!(server.egress_status().active_peer_budget_bytes, 4166);
+        assert!(server.egress_status().estimated_room_egress_bps > 0);
+    }
     // Warm clean Room poll + unchanged broadcast_tick MUST perform strictly 0 heap allocations!
     let (_, allocs, bytes) = measure_allocs(|| {
         for tick in 5..=20u64 {
@@ -940,7 +952,10 @@ fn all_hot_paths_are_zero_allocation() {
     check_m4_priority_packer_decode_and_interp_zero_alloc();
     check_baryx3d_warm_cow_and_sleeping_reconcile_zero_alloc();
     check_rollback_session_warm_advance_and_reconcile_alloc_budget();
-    check_room_warm_empty_poll_and_tick_alloc_budget();
+    check_room_warm_empty_poll_and_tick_alloc_budget(None);
+    check_room_warm_empty_poll_and_tick_alloc_budget(Some(
+        reelback::EgressBudgetConfig::cloud_wan(2_000_000),
+    ));
 }
 
 fn check_borrowed_history_and_replay() {

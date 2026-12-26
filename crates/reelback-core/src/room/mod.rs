@@ -92,9 +92,88 @@ pub enum PeerStage {
     InGame,
 }
 
+/// Payload pacing for state and scope broadcasts. Reliable scope changes always go through.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EgressBudgetConfig {
+    /// Aggregate bits per second shared equally by in-game peers. Zero disables this cap.
+    pub max_room_egress_bps: u64,
+    /// Additional bits per second per peer. Zero leaves fair share and telemetry in control.
+    pub max_peer_egress_bps: u64,
+    /// Token refill frequency and fallback clock for stationary timestamps (at least one Hz).
+    pub nominal_tick_hz: u16,
+    /// Utilization in thousandths at which to lengthen send intervals.
+    pub scale_up_permille: u16,
+    /// Utilization in thousandths at which to shorten send intervals.
+    pub scale_down_permille: u16,
+    /// Consecutive high samples required to double the interval.
+    pub scale_up_hold_ticks: u16,
+    /// Consecutive low samples required to halve the interval.
+    pub recovery_hold_ticks: u16,
+    /// Upper bound on interval scaling, clamped to at least one.
+    pub max_interval_multiplier: u16,
+    /// Candidates at or above this relevance retain their configured interval.
+    pub priority_bypass_threshold: u32,
+    /// Minimum burst capacity and reference size for telemetry-based scaling, in bytes.
+    pub min_peer_datagram_bytes: usize,
+    /// Use each transport's bandwidth and loss samples to adapt that peer independently.
+    pub respect_peer_telemetry: bool,
+}
+
+impl EgressBudgetConfig {
+    /// A 60 Hz WAN policy with fast congestion response and gradual recovery.
+    #[must_use]
+    pub const fn cloud_wan(max_room_egress_bps: u64) -> Self {
+        Self {
+            max_room_egress_bps,
+            max_peer_egress_bps: 0,
+            nominal_tick_hz: 60,
+            scale_up_permille: 850,
+            scale_down_permille: 600,
+            scale_up_hold_ticks: 4,
+            recovery_hold_ticks: 15,
+            max_interval_multiplier: 4,
+            priority_bypass_threshold: 2000,
+            min_peer_datagram_bytes: 256,
+            respect_peer_telemetry: true,
+        }
+    }
+}
+
+impl Default for EgressBudgetConfig {
+    fn default() -> Self {
+        Self::cloud_wan(0)
+    }
+}
+
+/// Snapshot of accepted broadcast traffic and the room's adaptive send policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EgressBudgetStatus {
+    /// Interval factor for the next broadcast, one when disabled or uncongested.
+    pub room_interval_multiplier: u16,
+    /// Payload bits per second over the last 16 broadcasts (or fewer during startup).
+    pub estimated_room_egress_bps: u64,
+    /// Smallest active per-peer refill in bytes per tick, zero if uncapped or idle.
+    pub active_peer_budget_bytes: usize,
+    /// Broadcast ticks with room scaling or at least one token-paced peer.
+    pub throttled_ticks: u64,
+}
+
+impl Default for EgressBudgetStatus {
+    fn default() -> Self {
+        Self {
+            room_interval_multiplier: 1,
+            estimated_room_egress_bps: 0,
+            active_peer_budget_bytes: 0,
+            throttled_ticks: 0,
+        }
+    }
+}
+
 /// Configuration governing [`ServerRoom`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ServerRoomConfig {
+    /// Optional broadcast pacing and adaptive send intervals. Disabled by default.
+    pub egress_budget: Option<EgressBudgetConfig>,
     /// Maximum state datagram size budget (clamped per peer to `PayloadLimits::max_unreliable_payload`).
     pub max_datagram_bytes: usize,
     /// Maximum `Spawn` / `Despawn` commands emitted per peer per tick (clamped to 256).
@@ -123,6 +202,7 @@ impl Default for ServerRoomConfig {
     fn default() -> Self {
         Self {
             max_datagram_bytes: DEFAULT_MAX_DATAGRAM_BYTES,
+            egress_budget: None,
             max_lifecycle_cmds_per_tick: 64,
             require_spawn_ack_before_state: true,
             batch_ring_record_capacity: 64,

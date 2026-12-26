@@ -32,12 +32,12 @@ use super::wire::{
     read_u64_le,
 };
 use super::{
-    DUPLICATE_PEER_DISCONNECT_CODE, MAX_SCOPE_RECORDS_PER_MSG, PeerStage,
-    SCHEMA_MISMATCH_DISCONNECT_CODE, SCOPE_BATCH_HEADER_BYTES, SCOPE_DESPAWN_OR_ACK_RECORD_BYTES,
-    SCOPE_SPAWN_RECORD_BYTES, ServerRoomConfig, ServerRoomEvent, WIRE_TAG_APP_MESSAGE,
-    WIRE_TAG_CLIENT_IN_GAME, WIRE_TAG_CLIENT_INPUT, WIRE_TAG_CLIENT_INPUT_BUNDLE,
-    WIRE_TAG_CLOCK_PING, WIRE_TAG_CLOCK_PONG, WIRE_TAG_FAST_ACK, WIRE_TAG_SCOPE_ACK,
-    WIRE_TAG_SERVER_IN_GAME_ACK,
+    DUPLICATE_PEER_DISCONNECT_CODE, EgressBudgetConfig, EgressBudgetStatus,
+    MAX_SCOPE_RECORDS_PER_MSG, PeerStage, SCHEMA_MISMATCH_DISCONNECT_CODE,
+    SCOPE_BATCH_HEADER_BYTES, SCOPE_DESPAWN_OR_ACK_RECORD_BYTES, SCOPE_SPAWN_RECORD_BYTES,
+    ServerRoomConfig, ServerRoomEvent, WIRE_TAG_APP_MESSAGE, WIRE_TAG_CLIENT_IN_GAME,
+    WIRE_TAG_CLIENT_INPUT, WIRE_TAG_CLIENT_INPUT_BUNDLE, WIRE_TAG_CLOCK_PING, WIRE_TAG_CLOCK_PONG,
+    WIRE_TAG_FAST_ACK, WIRE_TAG_SCOPE_ACK, WIRE_TAG_SERVER_IN_GAME_ACK,
 };
 
 /// Bounded server tombstone retention preventing stale host AOI lists from undoing global despawns.
@@ -45,6 +45,89 @@ const MAX_GLOBAL_DESPAWN_TOMBSTONES: usize = 4096;
 /// Disconnect fault code raised if `WIRE_TAG_SERVER_IN_GAME_ACK` hits a fatal non-`WouldBlock`
 /// transport error so server and client can never split-brain across `Entering` / `InGame`.
 const IN_GAME_ACK_FAULT_CODE: u16 = 0x4947;
+
+const EGRESS_WINDOW: usize = 16;
+
+#[derive(Default)]
+struct RoomEgressController {
+    bytes: [u32; EGRESS_WINDOW],
+    timestamps: [Timestamp; EGRESS_WINDOW],
+    head: usize,
+    len: usize,
+    above_high_ticks: u16,
+    below_low_ticks: u16,
+    status: EgressBudgetStatus,
+}
+
+impl RoomEgressController {
+    fn record(
+        &mut self,
+        cfg: EgressBudgetConfig,
+        now: Timestamp,
+        bytes: usize,
+        peers: u64,
+        paced: bool,
+    ) {
+        if let Some((slot, timestamp)) = self
+            .bytes
+            .get_mut(self.head)
+            .zip(self.timestamps.get_mut(self.head))
+        {
+            *slot = bytes.min(u32::MAX as usize) as u32;
+            *timestamp = now;
+        }
+        self.head = (self.head + 1) % EGRESS_WINDOW;
+        self.len = (self.len + 1).min(EGRESS_WINDOW);
+        let oldest = (self.head + EGRESS_WINDOW - self.len) % EGRESS_WINDOW;
+        let elapsed = self
+            .timestamps
+            .get(oldest)
+            .map_or(0, |ts| now.as_micros().saturating_sub(ts.as_micros()));
+        let tick_us = 1_000_000 / u128::from(cfg.nominal_tick_hz.max(1));
+        let window_us = if self.len >= 2 && elapsed > 0 {
+            u128::from(elapsed) + tick_us
+        } else {
+            self.len as u128 * tick_us
+        };
+        let sum: u128 = self.bytes.iter().copied().map(u128::from).sum();
+        self.status.estimated_room_egress_bps = (sum * 8_000_000 / window_us.max(1)) as u64;
+        let cap = if cfg.max_room_egress_bps > 0 {
+            cfg.max_room_egress_bps
+        } else {
+            cfg.max_peer_egress_bps.saturating_mul(peers.max(1))
+        };
+        self.adapt(cfg, cap);
+        if paced || self.status.room_interval_multiplier > 1 {
+            self.status.throttled_ticks = self.status.throttled_ticks.saturating_add(1);
+        }
+    }
+
+    fn adapt(&mut self, cfg: EgressBudgetConfig, cap: u64) {
+        let rate = u128::from(self.status.estimated_room_egress_bps) * 1000;
+        let multiplier = &mut self.status.room_interval_multiplier;
+        if cap > 0 && rate >= u128::from(cap) * u128::from(cfg.scale_up_permille.min(1000)) {
+            self.below_low_ticks = 0;
+            self.above_high_ticks = self.above_high_ticks.saturating_add(1);
+            if self.above_high_ticks >= cfg.scale_up_hold_ticks.max(1) {
+                *multiplier = multiplier
+                    .saturating_mul(2)
+                    .min(cfg.max_interval_multiplier.max(1));
+                self.above_high_ticks = 0;
+            }
+        } else if cap > 0 && rate <= u128::from(cap) * u128::from(cfg.scale_down_permille.min(1000))
+        {
+            self.above_high_ticks = 0;
+            self.below_low_ticks = self.below_low_ticks.saturating_add(1);
+            if self.below_low_ticks >= cfg.recovery_hold_ticks.max(1) {
+                *multiplier = (*multiplier / 2).max(1);
+                self.below_low_ticks = 0;
+            }
+        } else {
+            self.above_high_ticks = 0;
+            self.below_low_ticks = 0;
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct SentLifecycleMark {
@@ -69,6 +152,13 @@ impl ServerLifecycle {
         })
     }
 }
+
+impl ServerRoomConfig {
+    fn peer_mtu(&self, limits: PayloadLimits) -> usize {
+        self.max_datagram_bytes.min(limits.max_unreliable_payload)
+    }
+}
+
 struct ServerPeerState {
     peer: PeerId,
     state: ServerLifecycle,
@@ -85,10 +175,15 @@ struct ServerPeerState {
     input_buffer: PeerInputBuffer,
     /// Set when a new input packet arrived and a Lane 0 `WIRE_TAG_SERVER_INPUT_ACK` should be sent.
     input_ack_dirty: bool,
+    egress_tokens: i64,
+    last_interval_multiplier: u16,
     work: PeerWork,
 }
 
 struct PeerWork {
+    effective_interval_multiplier: u16,
+    state_egress_allowed: bool,
+    dispatched_bytes: usize,
     visible_scratch: Vec<(EntityKey, ViewMask)>,
     candidates_scratch: Vec<PriorityCandidate>,
     filtered_candidates_scratch: Vec<PriorityCandidate>,
@@ -108,6 +203,9 @@ impl PeerWork {
         let mut packer = MtuStateDatagramPacker::new();
         packer.reserve_candidates(n);
         Self {
+            effective_interval_multiplier: 1,
+            state_egress_allowed: true,
+            dispatched_bytes: 0,
             visible_scratch: Vec::with_capacity(n),
             candidates_scratch: Vec::with_capacity(n),
             filtered_candidates_scratch: Vec::with_capacity(n),
@@ -122,7 +220,7 @@ impl PeerWork {
                 next: Vec::with_capacity(n),
             },
             packer,
-            datagram_buf: vec![0; config.max_datagram_bytes.min(limits.max_unreliable_payload)],
+            datagram_buf: vec![0; config.peer_mtu(limits)],
             events: Vec::with_capacity(2),
             prepared: None,
         }
@@ -233,6 +331,7 @@ impl ScopeDependencies {
 /// `Loading -> InGame` readiness + schema fingerprint fence (M4.4).
 pub struct ServerRoom {
     config: ServerRoomConfig,
+    egress: RoomEgressController,
     mux: TransportMux,
     schemas: SchemaTable,
     shadow: ShadowTable,
@@ -269,6 +368,7 @@ impl ServerRoom {
             .unwrap_or(16);
         Self {
             config,
+            egress: RoomEgressController::default(),
             mux: TransportMux::new(),
             dependencies: ScopeDependencies::new(&schemas),
             entity_groups: BTreeMap::new(),
@@ -420,6 +520,20 @@ impl ServerRoom {
             .get(&sid)
             .filter(|p| p.state != ServerLifecycle::Disconnecting)
             .map(|_| sid)
+    }
+
+    /// Returns the most recent broadcast budget and utilization.
+    #[must_use]
+    pub fn egress_status(&self) -> EgressBudgetStatus {
+        self.egress.status
+    }
+
+    /// Returns the interval factor applied on the last broadcast, or one for unknown peers.
+    #[must_use]
+    pub fn peer_interval_multiplier(&self, session: SessionId) -> u16 {
+        self.peers
+            .get(&session)
+            .map_or(1, |peer| peer.last_interval_multiplier)
     }
 
     /// Live transport telemetry (RTT, jitter, loss, lane queues) for `session`, if connected.
@@ -809,6 +923,8 @@ impl ServerRoom {
                                 lifecycle_cursor: None,
                                 input_buffer: PeerInputBuffer::new(self.config.input_buffer),
                                 input_ack_dirty: false,
+                                egress_tokens: self.config.peer_mtu(limits) as i64,
+                                last_interval_multiplier: 1,
                                 work: PeerWork::new(&self.config, limits),
                             },
                         );
@@ -941,6 +1057,9 @@ impl ServerRoom {
                 }
             }
         }
+        if let Some(cfg) = self.config.egress_budget {
+            self.plan_egress(cfg);
+        }
         // Phase 2: exclusively owned peer state, immutable world and configuration.
         let context = PackContext {
             tick,
@@ -954,10 +1073,49 @@ impl ServerRoom {
             intervals: RoomIntervals {
                 entities: &self.entity_intervals,
                 components: &self.component_intervals,
+                interval_multiplier: 1,
+                priority_bypass_threshold: self
+                    .config
+                    .egress_budget
+                    .map_or(0, |cfg| cfg.priority_bypass_threshold),
             },
         };
         context.prepare_all(&mut self.peers);
         self.dispatch_prepared(now, telemetry)
+    }
+
+    // Sample telemetry in session order only after all host views have passed validation.
+    fn plan_egress(&mut self, cfg: EgressBudgetConfig) {
+        let count = self.in_game_peer_count().max(1) as u64;
+        let mut cap = if cfg.max_room_egress_bps == 0 {
+            u64::MAX
+        } else {
+            cfg.max_room_egress_bps / count
+        };
+        if cfg.max_peer_egress_bps > 0 {
+            cap = cap.min(cfg.max_peer_egress_bps);
+        }
+        let mut allowance = None;
+        for (&session, peer) in &mut self.peers {
+            if peer.state != ServerLifecycle::InGame {
+                continue;
+            }
+            let sample = if cfg.respect_peer_telemetry {
+                self.mux.telemetry(session)
+            } else {
+                None
+            };
+            if let Some(refill) = peer.plan_egress(
+                cfg,
+                self.config.peer_mtu(peer.limits),
+                cap,
+                self.egress.status.room_interval_multiplier,
+                sample,
+            ) {
+                allowance = Some(refill.min(allowance.unwrap_or(refill)));
+            }
+        }
+        self.egress.status.active_peer_budget_bytes = allowance.unwrap_or(0);
     }
 
     fn discard_prepared(&mut self) {
@@ -973,10 +1131,14 @@ impl ServerRoom {
         telemetry: &mut impl TelemetrySink,
     ) -> Result<usize, ReplicationError> {
         // Validate the entire tick before allowing the first irreversible send.
+        let mut count = 0;
+        let mut paced = false;
         for peer in self.peers.values() {
             if peer.state != ServerLifecycle::InGame {
                 continue;
             }
+            count += 1;
+            paced |= !peer.work.state_egress_allowed;
             let error = match peer.work.prepared {
                 Some(Ok(_)) => continue,
                 Some(Err(error)) => error,
@@ -988,21 +1150,36 @@ impl ServerRoom {
 
         // Phase 3: the BTreeMap preserves session order for both the mux and telemetry.
         let mut batches_sent = 0;
+        let mut total_bytes = 0usize;
+        let mut result = Ok(());
         for (&session, peer) in &mut self.peers {
             if peer.state != ServerLifecycle::InGame {
                 continue;
             }
-            match peer.dispatch(session, &mut self.mux, telemetry) {
+            let dispatched = peer.dispatch(session, &mut self.mux, telemetry);
+            // A commit can fail after the transport has already accepted the payload.
+            if self.config.egress_budget.is_some() {
+                total_bytes = total_bytes.saturating_add(peer.work.dispatched_bytes);
+                let mtu = self.config.peer_mtu(peer.limits);
+                peer.egress_tokens = peer
+                    .egress_tokens
+                    .saturating_sub(peer.work.dispatched_bytes as i64)
+                    .max(-(mtu as i64));
+            }
+            match dispatched {
                 Ok(sent) => batches_sent += usize::from(sent),
                 Err(error) => {
                     self.discard_prepared();
-                    self.mux.flush(now);
-                    return Err(error);
+                    result = Err(error);
+                    break;
                 }
             }
         }
+        if let Some(cfg) = self.config.egress_budget {
+            self.egress.record(cfg, now, total_bytes, count, paced);
+        }
         self.mux.flush(now);
-        Ok(batches_sent)
+        result.map(|()| batches_sent)
     }
 
     fn handle_inbound_message(
@@ -1297,6 +1474,10 @@ impl PackContext<'_> {
         peer_state.input_buffer.prune_before(tick);
 
         self.reconcile_scope(peer_state);
+        if !peer_state.work.state_egress_allowed {
+            // Preserve debt, send clocks and batch IDs while reliable lifecycle traffic proceeds.
+            return Ok(PackedBatchSummary::default());
+        }
         self.pack_state(peer_state)
     }
 
@@ -1436,10 +1617,7 @@ impl PackContext<'_> {
         }
 
         // Two-phase pack -> try_send -> commit (preserves starvation debt on WouldBlock).
-        let peer_mtu = peer_state
-            .limits
-            .max_unreliable_payload
-            .min(self.config.max_datagram_bytes);
+        let peer_mtu = self.config.peer_mtu(peer_state.limits);
         if work.datagram_buf.len() < peer_mtu {
             work.datagram_buf.resize(peer_mtu, 0);
         }
@@ -1449,7 +1627,10 @@ impl PackContext<'_> {
             &peer_state.replication,
             &peer_state.priority,
             Some(&peer_state.scoped),
-            Some(self.intervals),
+            Some(RoomIntervals {
+                interval_multiplier: work.effective_interval_multiplier,
+                ..self.intervals
+            }),
             &work.filtered_candidates_scratch,
             tick,
             peer_mtu,
@@ -1475,6 +1656,58 @@ impl PackContext<'_> {
 }
 
 impl ServerPeerState {
+    /// Tokens gate whole datagrams. The packer's hard MTU stays independent of the refill.
+    fn plan_egress(
+        &mut self,
+        cfg: EgressBudgetConfig,
+        mtu: usize,
+        cap: u64,
+        room_multiplier: u16,
+        sample: Option<TransportTelemetry>,
+    ) -> Option<usize> {
+        let bits_per_tick_byte = 8 * u128::from(cfg.nominal_tick_hz.max(1));
+        let mut bps = cap;
+        let mut multiplier = room_multiplier;
+        if let Some(tel) = sample {
+            if let Some(rate) = tel
+                .acked_bandwidth_bps
+                .or(tel.estimated_bandwidth_bps)
+                .filter(|&n| n > 0)
+            {
+                bps = bps.min(rate);
+                let allowance = u128::from(rate) / bits_per_tick_byte;
+                let floor = cfg.min_peer_datagram_bytes as u128;
+                if allowance < floor {
+                    multiplier = multiplier.max(4);
+                } else if allowance < floor * 2
+                    || (cap != u64::MAX && rate < cap)
+                    || u128::from(rate) * 1000 < mtu as u128 * bits_per_tick_byte * 850
+                {
+                    multiplier = multiplier.saturating_mul(2);
+                }
+            }
+            if tel.packet_loss_ppm.is_some_and(|loss| loss >= 100_000) {
+                multiplier = multiplier.max(2);
+            }
+        }
+        self.last_interval_multiplier = multiplier.min(cfg.max_interval_multiplier.max(1));
+        self.work.effective_interval_multiplier = self.last_interval_multiplier;
+        if bps == u64::MAX {
+            // Unlimited ticks must not accumulate debt against a future bandwidth sample.
+            self.egress_tokens = mtu as i64;
+            self.work.state_egress_allowed = true;
+            return None;
+        }
+        let refill = (u128::from(bps) / bits_per_tick_byte).max(1) as i64;
+        let burst = mtu
+            .saturating_mul(2)
+            .max(cfg.min_peer_datagram_bytes)
+            .min(i64::MAX as usize);
+        self.egress_tokens = self.egress_tokens.saturating_add(refill).min(burst as i64);
+        self.work.state_egress_allowed = self.egress_tokens > 0;
+        Some(usize::try_from(refill).unwrap_or(usize::MAX))
+    }
+
     fn dispatch(
         &mut self,
         session: SessionId,
@@ -1482,6 +1715,7 @@ impl ServerPeerState {
         telemetry: &mut impl TelemetrySink,
     ) -> Result<bool, ReplicationError> {
         let work = &mut self.work;
+        work.dispatched_bytes = 0;
         let summary = work
             .prepared
             .take()
@@ -1489,9 +1723,11 @@ impl ServerPeerState {
         if !work.to_send_cmds_scratch.is_empty()
             && let Ok(payload) = encode_scope_lifecycle_batch(&work.to_send_cmds_scratch)
         {
+            let bytes = payload.len();
             let msg = OutboundMessage::reliable_ordered(payload);
             match mux.try_send(session, msg) {
                 Ok(()) => {
+                    work.dispatched_bytes = bytes;
                     for &(cmd, _) in &work.to_send_cmds_scratch {
                         let (entity, spawn_gen, is_despawn) = match cmd {
                             ScopeLifecycleCmd::Spawn {
@@ -1529,6 +1765,8 @@ impl ServerPeerState {
             let msg = OutboundMessage::fast_snapshot(slice.to_vec(), None);
             match mux.try_send(session, msg) {
                 Ok(()) => {
+                    work.dispatched_bytes =
+                        work.dispatched_bytes.saturating_add(summary.bytes_written);
                     let _ = work
                         .packer
                         .commit_prepared(&mut self.replication, &mut self.priority)?;

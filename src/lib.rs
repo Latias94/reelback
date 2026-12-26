@@ -125,10 +125,11 @@ pub use reelback_core as core;
 pub use reelback_core::{
     AppMessage, AppMessageError, AuthoritativeDigest, AuthoritativeEffects, AuthoritativePatch,
     ClientEventRef, ComponentUpdate, CorrectionOutcome, CorrectionPlan, DistanceSendRatePolicy,
-    DriverKey, EffectfulBackend, EntityKey, EntityMap, EntityMapError, EntityResolver,
-    InterpolationClock, PredictedSpawns, RemoteInputError, RenderTime, ReplayRecordRef,
-    SessionError, SimulationPass, SpatialGridConfig, SpatialGridError, SpatialGridInterest,
-    SpatialPos, SpawnError, SpawnKey, StepContext, TransportError, decode_typed_app_message,
+    DriverKey, EffectfulBackend, EgressBudgetConfig, EgressBudgetStatus, EntityKey, EntityMap,
+    EntityMapError, EntityResolver, InterpolationClock, PredictedSpawns, RemoteInputError,
+    RenderTime, ReplayRecordRef, SessionError, SimulationPass, SpatialGridConfig, SpatialGridError,
+    SpatialGridInterest, SpatialPos, SpawnError, SpawnKey, StepContext, TransportError,
+    decode_typed_app_message,
 };
 pub use reelback_wire as wire;
 pub use reelback_wire::ReplicatedEnum;
@@ -249,6 +250,7 @@ impl RoomPreset {
     #[must_use]
     pub const fn server_room_config(&self) -> ServerRoomConfig {
         ServerRoomConfig {
+            egress_budget: None,
             max_datagram_bytes: 1200,
             max_lifecycle_cmds_per_tick: 64,
             require_spawn_ack_before_state: true,
