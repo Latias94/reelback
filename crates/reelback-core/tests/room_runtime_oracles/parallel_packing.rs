@@ -234,6 +234,97 @@ impl World {
 }
 
 #[test]
+fn preparation_error_prevents_all_dispatch_and_allows_clean_retry() {
+    let mut world = World::new(2, 4);
+    let key = entity(256, 0);
+    let component = world.component;
+    let now = Timestamp::from_millis(16);
+    let server = &mut world.server;
+    server
+        .upsert_component(key, component, CompletedTick(1), &[0, 0, 1], false)
+        .unwrap();
+    server
+        .broadcast_tick(
+            CompletedTick(1),
+            now,
+            |_, _, visible, _| visible.push((key, ViewMask::PUBLIC)),
+            &mut world.events,
+        )
+        .unwrap();
+    for client in &mut world.clients {
+        let _ = client.poll(now, BUDGET, &mut Vec::new());
+    }
+    let _ = server.poll(now, BUDGET, &mut Vec::new());
+    server
+        .mux_mut()
+        .driver_mut(world.driver)
+        .unwrap()
+        .packets
+        .clear();
+
+    // Only the middle peer requests a component missing from the room's schema table.
+    let (foreign, unknown) = make_schema_table();
+    server
+        .shadow_mut()
+        .upsert(
+            &foreign,
+            key,
+            unknown,
+            CompletedTick(2),
+            &pack_words([0.; 3], 1, 0),
+            false,
+        )
+        .unwrap();
+    let (middle, _) = server.in_game_peers().nth(32).unwrap();
+    let broadcast = |server: &mut ServerRoom, events: &mut Events, fail: bool| {
+        server.broadcast_tick(
+            CompletedTick(2),
+            Timestamp::from_millis(32),
+            |session, _, visible, candidates| {
+                // Neither the new lifecycle command nor the state batch may leak on failure.
+                visible.extend([(key, ViewMask::PUBLIC), (entity(255, 0), ViewMask::PUBLIC)]);
+                candidates.push(PriorityCandidate {
+                    entity: key,
+                    component: if fail && session == middle {
+                        unknown
+                    } else {
+                        component
+                    },
+                    view: ViewMask::PUBLIC,
+                    base_relevance: 1,
+                    spawn_gen: 0,
+                });
+            },
+            events,
+        )
+    };
+    assert_eq!(
+        broadcast(server, &mut world.events, true),
+        Err(ReplicationError::UnknownSchema(unknown))
+    );
+    assert!(
+        server
+            .mux()
+            .driver_ref(world.driver)
+            .unwrap()
+            .packets
+            .is_empty()
+    );
+    assert!(world.events.log.is_empty());
+    for (session, _) in server.in_game_peers() {
+        assert_eq!(
+            server
+                .peer_replication(session)
+                .unwrap()
+                .peek_next_batch_id(),
+            1
+        );
+    }
+    assert_eq!(broadcast(server, &mut world.events, false), Ok(64));
+    assert_eq!(world.capture().packets.len(), 128);
+}
+
+#[test]
 fn sixty_four_peers_match_serial_packets_ring_scope_and_telemetry_under_backpressure() {
     let mut serial = World::new(usize::MAX, 4);
     let mut parallel = World::new(2, 4);
