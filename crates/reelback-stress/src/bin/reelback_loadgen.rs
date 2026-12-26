@@ -1,6 +1,6 @@
 //! Real Multi-Transport Mixed Load & Soak Benchmark Generator (`reelback_loadgen`).
 //!
-//! Hosts ONE unified `TransportMux` server running real `WebTransport` (QUIC), `WebSocket` (TCP),
+//! Hosts ONE unified `TransportMux` server running real UDP, `WebTransport` (QUIC), `WebSocket` (TCP),
 //! and `WebRTC` (`str0m` UDP) sockets simultaneously under configurable concurrent client load,
 //! connection churn, and invalid-auth storms. Reports P50/P95/P99 server tick latency, end-to-end
 //! message throughput, wire-to-app efficiency, Zero Double-ARQ compliance, and zero-leak teardown.
@@ -14,15 +14,23 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use reelback_core::{
-    AuthHook, DisconnectReason, Lane, OutboundMessage, PeerId, PollBudget, PollOutcome, SessionId,
-    Timestamp, TransportDriver, TransportEvent, TransportMux,
+    AppMessage, AuthHook, ClientRoom, ClientRoomConfig, ClientRoomEvent, CompletedTick,
+    DisconnectReason, DistanceSendRatePolicy, DualRadiusInterest, EntityKey, Lane, NetworkEntityId,
+    NoopTelemetrySink, OutboundMessage, PeerId, PeerStage, PollBudget, PollOutcome,
+    PriorityCandidate, ReliabilityOwner, ServerRoom, ServerRoomConfig, SessionId,
+    SpatialGridConfig, SpatialGridInterest, SpatialPos, Timestamp, TransportDriver, TransportEvent,
+    TransportMux, decode_typed_app_message,
 };
 use reelback_stress::webrtc_udp::{UdpWebRtcClientAdapter, UdpWebRtcServerAdapter};
 use reelback_stress::{LatencyRecorder, format_ns};
+use reelback_udp::{UdpClientDriver, UdpConfig, UdpPsk, UdpServerDriver};
 use reelback_webrtc::WebRtcConfig;
 use reelback_webtransport_native::{
     ClientTlsConfig, SelfSignedIdentity, WebTransportClientDriver, WebTransportConfig,
     WebTransportServerDriver,
+};
+use reelback_wire::{
+    ComponentSchema, DecodeError, EncodeError, FieldDesc, FieldKind, SchemaTable, ViewMask,
 };
 use reelback_ws::{WebSocketClientDriver, WebSocketConfig, WebSocketServerDriver};
 
@@ -42,27 +50,17 @@ impl AuthHook for TokenAuth {
     }
 }
 
-enum ClientDriver {
-    Quic(WebTransportClientDriver),
-    Ws(WebSocketClientDriver),
-    WebRtc(Box<UdpWebRtcClientAdapter>),
-}
+type ClientDriver = Box<dyn TransportDriver>;
+type Probes = Vec<(ClientDriver, bool)>;
 
-impl ClientDriver {
-    fn as_driver_mut(&mut self) -> &mut dyn TransportDriver {
-        match self {
-            Self::Quic(d) => d,
-            Self::Ws(d) => d,
-            Self::WebRtc(d) => d.as_mut(),
-        }
-    }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum TransportKind {
+    Udp,
     Quic,
     Ws,
     WebRtc,
+    #[cfg(test)]
+    Memory,
 }
 
 struct ClientState {
@@ -71,7 +69,7 @@ struct ClientState {
     sid: Option<SessionId>,
     connected: bool,
     alive: bool,
-    fast_rx: u64,
+    app_rx: u64,
     retiring: bool,
     planned: u64,
     accepted: u64,
@@ -92,7 +90,63 @@ fn wait_for_poll(now: Timestamp, outcome: PollOutcome, deadline: Instant) {
     );
 }
 
+fn poll_probes(probes: &mut Probes, now: Timestamp) -> PollOutcome {
+    let mut outcome = PollOutcome::default();
+    let mut events = Vec::new();
+    for (driver, rejected) in probes {
+        if *rejected {
+            continue;
+        }
+        outcome.merge(driver.poll(now, &mut events, PollBudget::default()));
+        for ev in events.drain(..) {
+            match ev {
+                TransportEvent::Disconnected {
+                    reason: DisconnectReason::AuthRejected(403),
+                    ..
+                } => *rejected = true,
+                TransportEvent::Connected { .. } | TransportEvent::Disconnected { .. } => {
+                    panic!("invalid token: {ev:?}")
+                }
+                _ => {}
+            }
+        }
+        driver.flush(now);
+    }
+    outcome
+}
+
+fn write_report(path: Option<PathBuf>, json: &str) {
+    if let Some(path) = path {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(&path, json).expect("write loadgen json");
+        println!("Wrote loadgen JSON report -> {}", path.display());
+    }
+}
+
+struct EchoStats {
+    fast: LatencyRecorder,
+    ordered: LatencyRecorder,
+    wire_rx: u64,
+    app_rx: u64,
+}
+
+impl ClientState {
+    fn capture_bytes(&self, by_kind: &mut BTreeMap<TransportKind, EchoStats>) {
+        let stats = by_kind.get_mut(&self.kind).unwrap();
+        stats.app_rx += self.app_rx;
+        stats.wire_rx += self.driver.telemetry(self.sid.unwrap()).unwrap().rx_bytes;
+    }
+}
+
 fn main() {
+    let mut with_server_room = false;
+    let mut entities = 256usize;
+    let mut parallel_threads = 4usize;
+    let mut udp_n = 8usize;
     let mut quic_n = 8usize;
     let mut ws_n = 8usize;
     let mut webrtc_n = 8usize;
@@ -106,6 +160,10 @@ fn main() {
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
+            "--with-server-room" => with_server_room = true,
+            "--entities" => entities = args.next().unwrap().parse().unwrap(),
+            "--parallel-threads" => parallel_threads = args.next().unwrap().parse().unwrap(),
+            "--udp" => udp_n = args.next().unwrap().parse().unwrap(),
             "--unthrottled" => unthrottled = true,
             "--quic" => quic_n = args.next().and_then(|s| s.parse().ok()).unwrap_or(quic_n),
             "--ws" => ws_n = args.next().and_then(|s| s.parse().ok()).unwrap_or(ws_n),
@@ -127,13 +185,13 @@ fn main() {
     if unthrottled {
         pace_ms = 0;
     }
-    let total_clients = quic_n + ws_n + webrtc_n;
+    let total_clients = udp_n + quic_n + ws_n + webrtc_n;
     assert!(
         total_clients > 0 && ticks > 0 && u32::try_from(ticks).is_ok(),
         "expected nonzero clients and ticks in sequence range"
     );
     println!(
-        "=== Reelback Real Multi-Transport LoadGen: {total_clients} clients ({quic_n} QUIC + {ws_n} WS + {webrtc_n} WebRTC), {bad_auth_n} auth-reject probes, {churn_n} churn, {ticks} ticks ==="
+        "=== Reelback Real Multi-Transport LoadGen: {total_clients} clients ({udp_n} UDP + {quic_n} QUIC + {ws_n} WS + {webrtc_n} WebRTC), {bad_auth_n} auth-reject probes, {churn_n} churn, {ticks} ticks ==="
     );
 
     let rt = tokio::runtime::Builder::new_multi_thread()
@@ -170,122 +228,119 @@ fn main() {
     let (rtc_srv, rtc_sig) =
         UdpWebRtcServerAdapter::bind_loopback(rtc_cfg, TokenAuth { next_peer: 20_000 }).unwrap();
 
+    let t0 = Instant::now();
+    let now_ts = || Timestamp::from_micros(t0.elapsed().as_micros().max(1) as u64);
+    let psk = UdpPsk::new([0x42; 32]); // Loopback fixture only.
+    let udp_cfg = UdpConfig {
+        max_sessions: (udp_n + bad_auth_n).max(128),
+        ..UdpConfig::default()
+    };
+    let udp_srv = UdpServerDriver::bind(
+        (Ipv4Addr::LOCALHOST, 0),
+        psk.clone(),
+        TokenAuth { next_peer: 30_000 },
+        udp_cfg.clone(),
+        now_ts(),
+    )
+    .unwrap();
+    let udp_addr = udp_srv.local_addr().unwrap();
     let mut mux = TransportMux::new();
+    let udp_key = mux.mount(udp_srv);
     mux.add_driver(Box::new(wt_srv));
     mux.add_driver(Box::new(ws_srv));
     mux.add_driver(Box::new(rtc_srv));
-
-    let t0 = Instant::now();
-    let now_ts = || Timestamp::from_micros(t0.elapsed().as_micros().max(1) as u64);
-
-    let mut clients = Vec::with_capacity(total_clients);
-    for i in 0..quic_n {
-        let d = WebTransportClientDriver::connect(
-            wt_url.clone(),
-            ClientTlsConfig::ServerCertificateHashes(vec![wt_hash]),
-            format!("LOADGEN:quic:{i}").into_bytes(),
-            wt_cfg,
-            rt.handle(),
-        )
-        .unwrap();
-        clients.push(ClientState {
-            kind: TransportKind::Quic,
-            driver: ClientDriver::Quic(d),
-            sid: None,
-            connected: false,
-            alive: true,
-            fast_rx: 0,
-            retiring: false,
-            planned: 0,
-            accepted: 0,
-            unique_acked: 0,
-            duplicate_acked: 0,
-            pending_echo_ts: BTreeMap::new(),
-        });
-    }
-    for i in 0..ws_n {
-        let d = WebSocketClientDriver::connect(
-            ws_url.clone(),
-            format!("LOADGEN:ws:{i}").into_bytes(),
-            ws_cfg,
-            rt.handle(),
-        )
-        .unwrap();
-        clients.push(ClientState {
-            kind: TransportKind::Ws,
-            driver: ClientDriver::Ws(d),
-            sid: None,
-            connected: false,
-            alive: true,
-            fast_rx: 0,
-            retiring: false,
-            planned: 0,
-            accepted: 0,
-            unique_acked: 0,
-            duplicate_acked: 0,
-            pending_echo_ts: BTreeMap::new(),
-        });
-    }
-    for i in 0..webrtc_n {
-        let (d, _) = UdpWebRtcClientAdapter::connect_loopback(
-            rtc_cfg,
-            format!("LOADGEN:rtc:{i}").into_bytes(),
-            &rtc_sig,
-            now_ts(),
-        )
-        .unwrap();
-        clients.push(ClientState {
-            kind: TransportKind::WebRtc,
-            driver: ClientDriver::WebRtc(Box::new(d)),
-            sid: None,
-            connected: false,
-            alive: true,
-            fast_rx: 0,
-            retiring: false,
-            planned: 0,
-            accepted: 0,
-            unique_acked: 0,
-            duplicate_acked: 0,
-            pending_echo_ts: BTreeMap::new(),
-        });
-    }
-
-    let mut bad_clients: Vec<(ClientDriver, bool)> = Vec::with_capacity(bad_auth_n);
-    for i in 0..bad_auth_n {
-        let drv = match i % 3 {
-            0 => ClientDriver::Quic(
+    let connect = |kind, token: Vec<u8>| -> ClientDriver {
+        match kind {
+            #[cfg(test)]
+            TransportKind::Memory => unreachable!(),
+            TransportKind::Udp => Box::new(
+                UdpClientDriver::connect(udp_addr, psk.clone(), token, udp_cfg.clone(), now_ts())
+                    .unwrap(),
+            ),
+            TransportKind::Quic => Box::new(
                 WebTransportClientDriver::connect(
                     wt_url.clone(),
                     ClientTlsConfig::ServerCertificateHashes(vec![wt_hash]),
-                    b"FORGED".to_vec(),
+                    token,
                     wt_cfg,
                     rt.handle(),
                 )
                 .unwrap(),
             ),
-            1 => ClientDriver::Ws(
-                WebSocketClientDriver::connect(
-                    ws_url.clone(),
-                    b"FORGED".to_vec(),
-                    ws_cfg,
-                    rt.handle(),
-                )
-                .unwrap(),
+            TransportKind::Ws => Box::new(
+                WebSocketClientDriver::connect(ws_url.clone(), token, ws_cfg, rt.handle()).unwrap(),
             ),
-            _ => {
-                let (d, _) = UdpWebRtcClientAdapter::connect_loopback(
-                    rtc_cfg,
-                    b"FORGED".to_vec(),
-                    &rtc_sig,
-                    now_ts(),
-                )
-                .unwrap();
-                ClientDriver::WebRtc(Box::new(d))
+            TransportKind::WebRtc => Box::new(
+                UdpWebRtcClientAdapter::connect_loopback(rtc_cfg, token, &rtc_sig, now_ts())
+                    .unwrap()
+                    .0,
+            ),
+        }
+    };
+    let counts = [
+        (TransportKind::Udp, udp_n),
+        (TransportKind::Quic, quic_n),
+        (TransportKind::Ws, ws_n),
+        (TransportKind::WebRtc, webrtc_n),
+    ];
+    // Interleave transports so the first churn victims cover each enabled driver.
+    let mut drivers = Vec::with_capacity(total_clients);
+    for i in 0..counts.iter().map(|&(_, n)| n).max().unwrap() {
+        for (kind, n) in counts {
+            if i < n {
+                drivers.push((
+                    kind,
+                    connect(kind, format!("LOADGEN:{kind:?}:{i}").into_bytes()),
+                ));
             }
-        };
-        bad_clients.push((drv, false));
+        }
     }
-
+    let mut bad_clients: Probes = counts
+        .iter()
+        .filter(|(_, n)| *n > 0)
+        .cycle()
+        .take(bad_auth_n)
+        .map(|&(kind, _)| (connect(kind, b"FORGED".to_vec()), false))
+        .collect();
+    if with_server_room {
+        let config = RoomLoad {
+            entities,
+            parallel_threads,
+            ticks,
+            pace_ms,
+            churn: churn_n,
+        };
+        let (server, report) = run_room(config, mux, drivers, bad_clients, now_ts);
+        assert_eq!(
+            server
+                .mux()
+                .driver_ref(udp_key)
+                .unwrap()
+                .active_session_count(),
+            0
+        );
+        assert_eq!(rtc_sig.error_counts(), (0, 0));
+        println!("{report}");
+        write_report(json_out, &report);
+        return;
+    }
+    let mut clients: Vec<_> = drivers
+        .into_iter()
+        .map(|(kind, driver)| ClientState {
+            kind,
+            driver,
+            sid: None,
+            connected: false,
+            alive: true,
+            app_rx: 0,
+            retiring: false,
+            planned: 0,
+            accepted: 0,
+            unique_acked: 0,
+            duplicate_acked: 0,
+            pending_echo_ts: BTreeMap::new(),
+        })
+        .collect();
     let mut srv_sessions: BTreeMap<SessionId, u64> = BTreeMap::new();
     let mut srv_evs = Vec::new();
     let mut cli_evs = Vec::new();
@@ -311,45 +366,19 @@ fn main() {
         mux.flush(now);
         for c in &mut clients {
             cli_evs.clear();
-            outcome.merge(
-                c.driver
-                    .as_driver_mut()
-                    .poll(now, &mut cli_evs, PollBudget::default()),
-            );
+            outcome.merge(c.driver.poll(now, &mut cli_evs, PollBudget::default()));
             for ev in cli_evs.drain(..) {
-                if matches!(ev, TransportEvent::Disconnected { .. }) {
-                    c.connected = false;
-                    c.sid = None;
+                if let TransportEvent::Disconnected { reason, .. } = ev {
+                    panic!("valid {:?} client failed handshake: {reason:?}", c.kind);
                 }
                 if let TransportEvent::Connected { session, .. } = ev {
                     c.sid = Some(session);
                     c.connected = true;
                 }
             }
-            c.driver.as_driver_mut().flush(now);
+            c.driver.flush(now);
         }
-        for (bad, rej) in &mut bad_clients {
-            if *rej {
-                continue;
-            }
-            cli_evs.clear();
-            outcome.merge(
-                bad.as_driver_mut()
-                    .poll(now, &mut cli_evs, PollBudget::default()),
-            );
-            if cli_evs.iter().any(|e| {
-                matches!(
-                    e,
-                    TransportEvent::Disconnected {
-                        reason: DisconnectReason::AuthRejected(403),
-                        ..
-                    }
-                )
-            }) {
-                *rej = true;
-            }
-            bad.as_driver_mut().flush(now);
-        }
+        outcome.merge(poll_probes(&mut bad_clients, now));
         if clients.iter().all(|c| c.connected)
             && srv_sessions.len() == total_clients
             && bad_clients.iter().all(|(_, r)| *r)
@@ -378,12 +407,23 @@ fn main() {
     drop(bad_clients);
 
     // 2. Active tick loop: clients send 48-byte Lane 0 input every tick + 32-byte Lane 2 ordered every 6 ticks;
-    //    server polls TransportMux, broadcasts 96-byte snapshots back on Lane 0, echoes Lane 2 ordered,
+    //    server polls TransportMux, returns 96-byte timestamped snapshots back on Lane 0, echoes Lane 2 ordered,
     //    and records server tick CPU latency.
     let mut tick_lat = LatencyRecorder::with_capacity(ticks);
-    let mut quic_rtt = LatencyRecorder::with_capacity(ticks * quic_n.max(1));
-    let mut ws_rtt = LatencyRecorder::with_capacity(ticks * ws_n.max(1));
-    let mut webrtc_rtt = LatencyRecorder::with_capacity(ticks * webrtc_n.max(1));
+    let mut by_kind: BTreeMap<_, _> = counts
+        .into_iter()
+        .map(|(kind, n)| {
+            (
+                kind,
+                EchoStats {
+                    fast: LatencyRecorder::with_capacity(ticks * n),
+                    ordered: LatencyRecorder::with_capacity(ticks * n / 6),
+                    wire_rx: 0,
+                    app_rx: 0,
+                },
+            )
+        })
+        .collect();
     let mut app_tx_bytes = 0u64;
     let mut app_rx_bytes = 0u64;
     let mut srv_msg_rx = 0u64;
@@ -411,8 +451,8 @@ fn main() {
                 let mut input = vec![0x11; 48];
                 input[0] = idx as u8;
                 input[1] = tick as u8;
+                input[2..10].copy_from_slice(&now_ts().as_micros().to_le_bytes());
                 if c.driver
-                    .as_driver_mut()
                     .try_send(sid, OutboundMessage::fast_input(input, None))
                     .is_ok()
                 {
@@ -424,7 +464,6 @@ fn main() {
                     let mut ping = vec![0x22; 32];
                     ping[..4].copy_from_slice(&seq.to_le_bytes());
                     if c.driver
-                        .as_driver_mut()
                         .try_send(sid, OutboundMessage::reliable_ordered(ping))
                         .is_ok()
                     {
@@ -433,7 +472,7 @@ fn main() {
                         app_tx_bytes += 32;
                     }
                 }
-                c.driver.as_driver_mut().flush(now);
+                c.driver.flush(now);
             }
             tick += 1;
             next_tick = run_start + Duration::from_millis(tick as u64 * pace_ms);
@@ -449,29 +488,25 @@ fn main() {
                 TransportEvent::Message(msg) => {
                     srv_msg_rx += 1;
                     app_rx_bytes += msg.payload.len() as u64;
-                    if msg.lane == Lane::ReliableOrdered {
-                        match mux
-                            .try_send(msg.session, OutboundMessage::reliable_ordered(msg.payload))
-                        {
-                            Ok(()) => srv_msg_tx += 1,
-                            Err(_) => echo_rejected += 1,
+                    let reply = match msg.lane {
+                        Lane::ReliableOrdered => OutboundMessage::reliable_ordered(msg.payload),
+                        Lane::UnreliableFast => {
+                            let mut snapshot = msg.payload;
+                            snapshot.resize(96, 0x55);
+                            OutboundMessage::fast_snapshot(snapshot, None)
                         }
+                        Lane::ReliableBulk => continue,
+                    };
+                    match mux.try_send(msg.session, reply) {
+                        Ok(()) => srv_msg_tx += 1,
+                        Err(_) if msg.lane == Lane::ReliableOrdered => echo_rejected += 1,
+                        Err(_) => {}
                     }
                 }
                 TransportEvent::Disconnected { session, .. } => {
                     srv_sessions.remove(&session);
                 }
                 _ => {}
-            }
-        }
-        if active {
-            for &sid in srv_sessions.keys() {
-                if mux
-                    .try_send(sid, OutboundMessage::fast_snapshot(vec![0x55; 96], None))
-                    .is_ok()
-                {
-                    srv_msg_tx += 1;
-                }
             }
         }
         mux.flush(now);
@@ -483,13 +518,11 @@ fn main() {
                 continue;
             }
             cli_evs.clear();
-            outcome.merge(
-                c.driver
-                    .as_driver_mut()
-                    .poll(now, &mut cli_evs, PollBudget::default()),
-            );
+            outcome.merge(c.driver.poll(now, &mut cli_evs, PollBudget::default()));
             for ev in cli_evs.drain(..) {
                 if let TransportEvent::Message(m) = ev {
+                    c.app_rx += m.payload.len() as u64;
+                    let stats = by_kind.get_mut(&c.kind).unwrap();
                     match m.lane {
                         Lane::ReliableOrdered => {
                             assert_eq!(m.payload.len(), 32, "unexpected ordered echo size");
@@ -497,29 +530,30 @@ fn main() {
                             if let Some(sent_at) = c.pending_echo_ts.remove(&seq) {
                                 c.unique_acked += 1;
                                 let rtt = sent_at.elapsed();
-                                match c.kind {
-                                    TransportKind::Quic => quic_rtt.record(rtt),
-                                    TransportKind::Ws => ws_rtt.record(rtt),
-                                    TransportKind::WebRtc => webrtc_rtt.record(rtt),
-                                }
+                                stats.ordered.record(rtt);
                             } else {
                                 c.duplicate_acked += 1;
                             }
                         }
-                        Lane::UnreliableFast => c.fast_rx += 1,
+                        Lane::UnreliableFast => {
+                            let sent = u64::from_le_bytes(m.payload[2..10].try_into().unwrap());
+                            stats
+                                .fast
+                                .record(Duration::from_micros(now_ts().as_micros() - sent));
+                        }
                         Lane::ReliableBulk => {}
                     }
                 }
             }
             // Stop producing work at churn time, but keep polling until every accepted seq settles.
             if c.retiring && c.pending_echo_ts.is_empty() {
+                c.capture_bytes(&mut by_kind);
                 c.driver
-                    .as_driver_mut()
                     .disconnect(c.sid.unwrap(), DisconnectReason::LocalClose(0));
                 c.alive = false;
                 churned += 1;
             }
-            c.driver.as_driver_mut().flush(now);
+            c.driver.flush(now);
         }
         if let Some(deadline) = drain_deadline
             && wall >= next_tick
@@ -536,14 +570,21 @@ fn main() {
 
     // Collect telemetry across all surviving sessions BEFORE teardown!
     let mut total_sw_retransmits = 0u64;
+    let mut udp_arq_retransmits = 0u64;
     let mut srv_tel_tx_bytes = 0u64;
     let mut srv_tel_rx_bytes = 0u64;
     for &sid in srv_sessions.keys() {
         if let Some(tel) = mux.telemetry(sid) {
             srv_tel_tx_bytes += tel.tx_bytes;
             srv_tel_rx_bytes += tel.rx_bytes;
-            for lane in &tel.lanes {
-                total_sw_retransmits += lane.software_retransmits;
+            let caps = mux.capabilities(sid).unwrap();
+            assert!(caps.obeys_zero_double_arq());
+            for (lane, owner) in tel.lanes.iter().zip(caps.reliability_owner) {
+                if owner == ReliabilityOwner::Software {
+                    udp_arq_retransmits += lane.software_retransmits;
+                } else {
+                    total_sw_retransmits += lane.software_retransmits;
+                }
             }
         }
     }
@@ -565,10 +606,9 @@ fn main() {
         if c.alive
             && let Some(sid) = c.sid
         {
-            c.driver
-                .as_driver_mut()
-                .disconnect(sid, DisconnectReason::LocalClose(0));
-            c.driver.as_driver_mut().flush(now);
+            c.capture_bytes(&mut by_kind);
+            c.driver.disconnect(sid, DisconnectReason::LocalClose(0));
+            c.driver.flush(now);
         }
     }
     let close_deadline = Instant::now() + Duration::from_secs(10);
@@ -583,15 +623,12 @@ fn main() {
         }
         for c in &mut clients {
             cli_evs.clear();
-            outcome.merge(
-                c.driver
-                    .as_driver_mut()
-                    .poll(now, &mut cli_evs, PollBudget::default()),
-            );
+            outcome.merge(c.driver.poll(now, &mut cli_evs, PollBudget::default()));
         }
         mux.flush(now);
         wait_for_poll(now, outcome, close_deadline);
     }
+    assert_eq!(mux.driver_ref(udp_key).unwrap().active_session_count(), 0);
     let leaked_sessions = srv_sessions.len();
     assert_eq!(
         leaked_sessions, 0,
@@ -607,17 +644,6 @@ fn main() {
     let run_secs = run_elapsed.as_secs_f64();
     let msgs_per_sec = total_msgs as f64 / if run_secs > 1e-6 { run_secs } else { 1e-6 };
 
-    let q_rtt = quic_rtt.stats();
-    let w_rtt = ws_rtt.stats();
-    let r_rtt = webrtc_rtt.stats();
-    let fast_rx_by = |k: TransportKind| -> u64 {
-        clients
-            .iter()
-            .filter(|c| c.alive && c.kind == k)
-            .map(|c| c.fast_rx)
-            .sum()
-    };
-
     println!(
         "Handshake ({total_clients} valid + {bad_auth_n} rejected): {:.1} ms",
         hs_elapsed.as_secs_f64() * 1e3
@@ -629,18 +655,25 @@ fn main() {
         format_ns(stats.p99_ns),
         format_ns(stats.max_ns)
     );
-    println!(
-        "Per-Transport Ordered RTT: QUIC(p50={}, p99={}, fast_rx={}) | WS(p50={}, p99={}, fast_rx={}) | WebRTC(p50={}, p99={}, fast_rx={})",
-        format_ns(q_rtt.p50_ns),
-        format_ns(q_rtt.p99_ns),
-        fast_rx_by(TransportKind::Quic),
-        format_ns(w_rtt.p50_ns),
-        format_ns(w_rtt.p99_ns),
-        fast_rx_by(TransportKind::Ws),
-        format_ns(r_rtt.p50_ns),
-        format_ns(r_rtt.p99_ns),
-        fast_rx_by(TransportKind::WebRtc),
-    );
+    let mut reports = Vec::new();
+    for (kind, connected) in counts {
+        let transport = &by_kind[&kind];
+        let fast = transport.fast.stats();
+        let ordered = transport.ordered.stats();
+        let efficiency = transport.app_rx as f64 / transport.wire_rx.max(1) as f64;
+        let report = format!(
+            r#"{{"transport":"{kind:?}","connected":{connected},"fast_rx":{},"fast_p50_ns":{},"fast_p99_ns":{},"ordered_p50_ns":{},"ordered_p99_ns":{},"wire_rx_bytes":{},"wire_efficiency":{efficiency:.5}}}"#,
+            fast.samples,
+            fast.p50_ns,
+            fast.p99_ns,
+            ordered.p50_ns,
+            ordered.p99_ns,
+            transport.wire_rx
+        );
+        println!("{report}");
+        reports.push(report);
+    }
+    let transports = reports.join(",");
     println!(
         "Throughput: {total_msgs} msgs in {:.2}s ({:.0} msg/s)",
         run_elapsed.as_secs_f64(),
@@ -650,27 +683,19 @@ fn main() {
         "Telemetry bytes (surviving): srv_tx={srv_tel_tx_bytes} B, srv_rx={srv_tel_rx_bytes} B (client app_tx={app_tx_bytes} B, srv app_rx={app_rx_bytes} B)"
     );
     println!(
-        "Invariants: software_retransmits={total_sw_retransmits} (Zero Double-ARQ PASS), leaked_sessions={leaked_sessions} (PASS), churned={churned}"
+        "Invariants: udp_arq_retransmits={udp_arq_retransmits} software_retransmits={total_sw_retransmits} (Zero Double-ARQ PASS), leaked_sessions={leaked_sessions} (PASS), churned={churned}"
     );
 
-    if let Some(path) = json_out {
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            let _ = fs::create_dir_all(parent);
-        }
-        let json = format!(
-            "{{\n  \"total_clients\": {total_clients},\n  \"quic\": {quic_n},\n  \"ws\": {ws_n},\n  \"webrtc\": {webrtc_n},\n  \"bad_auth_rejected\": {rejected_bad},\n  \"churned\": {churned},\n  \"ticks\": {ticks},\n  \"handshake_ms\": {:.3},\n  \"tick_p50_ns\": {:.3},\n  \"tick_p95_ns\": {:.3},\n  \"tick_p99_ns\": {:.3},\n  \"tick_max_ns\": {:.3},\n  \"msgs_per_sec\": {:.1},\n  \"pace_ms\": {pace_ms},\n  \"elapsed_s\": {run_secs},\n  \"planned\": {planned},\n  \"accepted\": {accepted},\n  \"rejected\": {rejected},\n  \"unique_acked\": {unique_acked},\n  \"duplicate_acked\": {duplicate_acked},\n  \"timed_out\": {timed_out},\n  \"echo_rejected\": {echo_rejected},\n  \"udp_errors\": {udp_errors},\n  \"signaling_errors\": {signaling_errors},\n  \"software_retransmits\": {total_sw_retransmits},\n  \"leaked_sessions\": {leaked_sessions}\n}}\n",
-            hs_elapsed.as_secs_f64() * 1e3,
-            stats.p50_ns,
-            stats.p95_ns,
-            stats.p99_ns,
-            stats.max_ns,
-            msgs_per_sec,
-        );
-        fs::write(&path, json).expect("write loadgen json");
-        println!("Wrote loadgen JSON report -> {}", path.display());
-    }
+    let json = format!(
+        "{{\n  \"total_clients\": {total_clients},\n  \"udp\": {udp_n},\n  \"transports\": [{transports}],\n  \"quic\": {quic_n},\n  \"ws\": {ws_n},\n  \"webrtc\": {webrtc_n},\n  \"bad_auth_rejected\": {rejected_bad},\n  \"churned\": {churned},\n  \"ticks\": {ticks},\n  \"handshake_ms\": {:.3},\n  \"tick_p50_ns\": {:.3},\n  \"tick_p95_ns\": {:.3},\n  \"tick_p99_ns\": {:.3},\n  \"tick_max_ns\": {:.3},\n  \"msgs_per_sec\": {:.1},\n  \"pace_ms\": {pace_ms},\n  \"elapsed_s\": {run_secs},\n  \"planned\": {planned},\n  \"accepted\": {accepted},\n  \"rejected\": {rejected},\n  \"unique_acked\": {unique_acked},\n  \"duplicate_acked\": {duplicate_acked},\n  \"timed_out\": {timed_out},\n  \"echo_rejected\": {echo_rejected},\n  \"udp_errors\": {udp_errors},\n  \"signaling_errors\": {signaling_errors},\n  \"udp_arq_retransmits\": {udp_arq_retransmits},\n  \"software_retransmits\": {total_sw_retransmits},\n  \"leaked_sessions\": {leaked_sessions}\n}}\n",
+        hs_elapsed.as_secs_f64() * 1e3,
+        stats.p50_ns,
+        stats.p95_ns,
+        stats.p99_ns,
+        stats.max_ns,
+        msgs_per_sec,
+    );
+    write_report(json_out, &json);
     assert!(stats.samples > 0 && unique_acked > 0, "no samples");
     assert_eq!(timed_out, 0, "unacknowledged sequences");
     assert_eq!(planned, unique_acked, "ordered delivery incomplete");
@@ -678,4 +703,410 @@ fn main() {
         (duplicate_acked, echo_rejected, udp_errors, signaling_errors),
         (0, 0, 0, 0)
     );
+}
+
+struct RoomLoad {
+    entities: usize,
+    ticks: usize,
+    pace_ms: u64,
+    parallel_threads: usize,
+    churn: usize,
+}
+
+struct Pulse(u64);
+
+impl AppMessage for Pulse {
+    const ID: u16 = 1;
+    const LANE: Lane = Lane::ReliableOrdered;
+    fn encode(&self, out: &mut Vec<u8>) -> Result<(), EncodeError> {
+        out.extend_from_slice(&self.0.to_le_bytes());
+        Ok(())
+    }
+    fn decode(bytes: &[u8]) -> Result<Self, DecodeError> {
+        Ok(Self(u64::from_le_bytes(
+            bytes.try_into().map_err(|_| DecodeError::SchemaMismatch)?,
+        )))
+    }
+}
+
+struct RoomPeer {
+    kind: TransportKind,
+    room: ClientRoom<TransportMux>,
+    closed: bool,
+    spawns: usize,
+    despawns: usize,
+    updates: usize,
+    pulses: usize,
+}
+
+impl RoomPeer {
+    fn poll(&mut self, now: Timestamp, events: &mut Vec<ClientRoomEvent>) -> PollOutcome {
+        let outcome = self.room.poll(now, PollBudget::default(), events);
+        for event in events.drain(..) {
+            match event {
+                ClientRoomEvent::Connected { .. } => self.room.signal_in_game().unwrap(),
+                ClientRoomEvent::Disconnected { reason } => assert!(
+                    self.closed,
+                    "unexpected {:?} disconnect: {reason:?}",
+                    self.kind
+                ),
+                ClientRoomEvent::EntitySpawned { .. } => self.spawns += 1,
+                ClientRoomEvent::EntityDespawned { .. } => self.despawns += 1,
+                ClientRoomEvent::ComponentUpdated { .. } => self.updates += 1,
+                ClientRoomEvent::AppMessageReceived { lane, payload } => {
+                    let Pulse(seq) = decode_typed_app_message(lane, &payload).unwrap();
+                    assert_eq!(seq, self.pulses as u64);
+                    self.pulses += 1;
+                }
+                _ => {}
+            }
+        }
+        self.room.driver_mut().flush(now);
+        outcome
+    }
+
+    fn close(&mut self, now: Timestamp) {
+        let session = self.room.session_id().unwrap();
+        self.room
+            .driver_mut()
+            .disconnect(session, DisconnectReason::LocalClose(0));
+        self.room.driver_mut().flush(now);
+        self.closed = true;
+    }
+}
+
+fn rss_kib() -> Option<u64> {
+    // VmRSS is already in KiB, including on Linux hosts with non-4 KiB pages.
+    if !cfg!(target_os = "linux") {
+        return None;
+    }
+    let status = fs::read_to_string("/proc/self/status").ok()?;
+    status
+        .lines()
+        .find_map(|line| line.strip_prefix("VmRSS:"))?
+        .split_whitespace()
+        .next()?
+        .parse()
+        .ok()
+}
+
+fn run_room(
+    load: RoomLoad,
+    mux: TransportMux,
+    drivers: Vec<(TransportKind, ClientDriver)>,
+    mut probes: Probes,
+    now_ts: impl Fn() -> Timestamp,
+) -> (ServerRoom, String) {
+    let RoomLoad {
+        entities,
+        ticks,
+        pace_ms,
+        parallel_threads,
+        churn,
+    } = load;
+    assert!(entities > 0 && entities <= u16::MAX as usize);
+    static FIELDS: [FieldDesc; 2] = [
+        FieldDesc::new(
+            "x",
+            FieldKind::BoundedU32 {
+                min: 0,
+                max: 131_071,
+            },
+        )
+        .with_view(ViewMask::PUBLIC),
+        FieldDesc::new("z", FieldKind::BoundedU32 { min: 0, max: 63 }).with_view(ViewMask::PUBLIC),
+    ];
+    let schema = ComponentSchema::new("Position", 1, &FIELDS).unwrap();
+    let component = schema.id();
+    let mut schemas = SchemaTable::new();
+    schemas.register(schema).unwrap();
+    let mut server = ServerRoom::new(
+        schemas.clone(),
+        ServerRoomConfig {
+            parallel_peer_threshold: 2,
+            parallel_max_threads: parallel_threads,
+            ..ServerRoomConfig::default()
+        },
+    );
+    *server.mux_mut() = mux;
+    let mut peers: Vec<_> = drivers
+        .into_iter()
+        .map(|(kind, driver)| {
+            let mut client = TransportMux::new();
+            client.add_driver(driver);
+            RoomPeer {
+                kind,
+                room: ClientRoom::new(client, schemas.clone(), ClientRoomConfig::default()),
+                closed: false,
+                spawns: 0,
+                despawns: 0,
+                updates: 0,
+                pulses: 0,
+            }
+        })
+        .collect();
+    let count = peers.len();
+    let budget = PollBudget {
+        max_events: 4096,
+        max_bytes: 4 * 1024 * 1024,
+    };
+    let mut server_events = Vec::new();
+    let mut client_events = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let now = now_ts();
+        server_events.clear();
+        let mut outcome = server.poll(now, budget, &mut server_events);
+        for peer in &mut peers {
+            outcome.merge(peer.poll(now, &mut client_events));
+        }
+        outcome.merge(poll_probes(&mut probes, now));
+        if server.in_game_peer_count() == count
+            && peers.iter().all(|p| p.room.stage() == PeerStage::InGame)
+            && probes.iter().all(|(_, rejected)| *rejected)
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "InGame handshake timeout: {}/{count}",
+            server.in_game_peer_count()
+        );
+        wait_for_poll(now, outcome, deadline);
+    }
+    assert_eq!(server.peer_count(), count);
+    let rejected = probes.len();
+    drop(probes);
+
+    let keys: Vec<_> = (1..=entities as u64)
+        .map(|id| EntityKey::new(NetworkEntityId::new(id).unwrap(), 0))
+        .collect();
+    let mut grid = SpatialGridInterest::new(SpatialGridConfig {
+        cell_size: 16,
+        max_entities: entities,
+        max_query_cells: 128,
+    })
+    .unwrap();
+    let interest = DualRadiusInterest::new(18 * 18, 22 * 22);
+    let rates = DistanceSendRatePolicy {
+        near_dist_sq: 36,
+        mid_dist_sq: 144,
+        mid_interval_ticks: 2,
+        far_interval_ticks: 4,
+    };
+    let mut hits = Vec::new();
+    let mut latency = LatencyRecorder::with_capacity(ticks);
+    let mut pulses = 0;
+    let mut churned = 0;
+    let mut tick = 0;
+    let start_rss = rss_kib();
+    let mut next_tick = Instant::now();
+    let mut deadline = next_tick + Duration::from_secs(10);
+    // Warm up through the first spawn ACK and state update on *every* transport.
+    // Repeat state packing while waiting so a lost fast datagram cannot stall startup.
+    let mut warming = true;
+    loop {
+        let now = now_ts();
+        let due = Instant::now() >= next_tick && tick < ticks;
+        let current = CompletedTick(if warming { 0 } else { tick as u64 + 1 });
+        if due && !warming {
+            if tick == ticks / 2 {
+                for peer in peers.iter_mut().take(churn) {
+                    peer.close(now);
+                    churned += 1;
+                }
+            }
+            for peer in peers.iter_mut().filter(|p| !p.closed) {
+                peer.room
+                    .send_input(current, &current.get().to_le_bytes())
+                    .unwrap();
+                peer.room.driver_mut().flush(now);
+            }
+        }
+        let start = Instant::now();
+        server_events.clear();
+        let mut outcome = server.poll(now, budget, &mut server_events);
+        if due {
+            if pulses == 0 || (!warming && tick.is_multiple_of(30)) {
+                server
+                    .broadcast_typed_app_message(&Pulse(pulses), None, |_, result| result.unwrap())
+                    .unwrap();
+                pulses += 1;
+            }
+            // A moving row passes fixed observers. Groups also leave and re-enter on Z.
+            for (i, &entity) in keys.iter().enumerate() {
+                let x = (2 * i + current.get() as usize) % (2 * entities);
+                let z = if i.is_multiple_of(4) && (tick / 8) % 2 == 1 {
+                    32
+                } else {
+                    0
+                };
+                grid.upsert_entity(entity, SpatialPos::xz(x as i64, z))
+                    .unwrap();
+                server
+                    .upsert_component(entity, component, current, &[x as u32, z as u32], false)
+                    .unwrap();
+            }
+            server
+                .broadcast_tick_with_interest(
+                    current,
+                    now,
+                    |_, peer, scope, priority, visible, candidates| {
+                        let center = SpatialPos::xz((2 * (peer.0 as usize % entities)) as i64, 0);
+                        grid.query_hysteresis_into(center, &interest, scope, &mut hits)
+                            .unwrap();
+                        for &(entity, distance) in &hits {
+                            visible.push((entity, ViewMask::PUBLIC));
+                            priority.set_min_send_interval(
+                                entity,
+                                component,
+                                rates.interval_for_dist_sq(distance),
+                            );
+                            candidates.push(PriorityCandidate {
+                                entity,
+                                component,
+                                view: ViewMask::PUBLIC,
+                                base_relevance: 2000,
+                                spawn_gen: 1,
+                            });
+                        }
+                    },
+                    &mut NoopTelemetrySink,
+                )
+                .unwrap();
+            if warming {
+                next_tick = start + Duration::from_millis(4);
+            } else {
+                latency.record(start.elapsed());
+                tick += 1;
+                next_tick += Duration::from_millis(pace_ms);
+                deadline = next_tick + Duration::from_secs(10);
+            }
+        }
+        for peer in &mut peers {
+            outcome.merge(peer.poll(now, &mut client_events));
+        }
+        if warming
+            && peers
+                .iter()
+                .all(|p| p.spawns > 0 && p.updates > 0 && p.pulses > 0)
+        {
+            warming = false;
+            next_tick = Instant::now();
+        }
+        if tick == ticks
+            && server.peer_count() == count - churned
+            && peers
+                .iter()
+                .all(|p| p.closed || p.pulses == pulses as usize)
+            && Instant::now() >= next_tick
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "room stalled at tick {tick}, warming={warming}"
+        );
+        wait_for_poll(
+            now,
+            outcome,
+            if tick == ticks { deadline } else { next_tick },
+        );
+    }
+
+    let mut connected = BTreeMap::new();
+    for peer in &peers {
+        *connected.entry(peer.kind).or_insert(0usize) += 1;
+    }
+    let connected = connected
+        .into_iter()
+        .map(|(kind, n)| format!(r#""{kind:?}": {n}"#))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let in_game_peers = server.in_game_peer_count();
+    assert_eq!(in_game_peers, count - churned);
+    let end_rss = rss_kib();
+    let stats = latency.stats();
+    assert_eq!(stats.samples, ticks);
+    let total = |metric: fn(&RoomPeer) -> usize| peers.iter().map(metric).sum::<usize>();
+    let spawns = total(|p| p.spawns);
+    let despawns = total(|p| p.despawns);
+    let updates = total(|p| p.updates);
+    let messages = total(|p| p.pulses);
+    let now = now_ts();
+    for peer in peers.iter_mut().filter(|p| !p.closed) {
+        peer.close(now);
+    }
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while server.peer_count() > 0 && Instant::now() < deadline {
+        let now = now_ts();
+        server_events.clear();
+        let mut outcome = server.poll(now, budget, &mut server_events);
+        for peer in &mut peers {
+            outcome.merge(peer.poll(now, &mut client_events));
+        }
+        wait_for_poll(now, outcome, deadline);
+    }
+    let leaked = server.peer_count();
+    assert_eq!(leaked, 0, "leaked room sessions");
+    let rss = |v: Option<u64>| v.map_or_else(|| "null".to_string(), |n| n.to_string());
+    let report = format!(
+        r#"{{
+  "connected": {{{connected}}},
+  "total_clients": {count}, "entities": {entities}, "ticks": {ticks}, "parallel_threads": {parallel_threads},
+  "server_tick_p50_ms": {:.6}, "server_tick_p95_ms": {:.6}, "server_tick_p99_ms": {:.6},
+  "in_game_peers": {in_game_peers}, "total_component_updates_received": {updates},
+  "total_spawns": {spawns}, "total_despawns": {despawns}, "app_messages_received": {messages},
+  "rss_start_kib": {}, "rss_end_kib": {},
+  "bad_auth_rejected": {rejected}, "churned": {churned}, "leaked_sessions": {leaked}
+}}"#,
+        stats.p50_ns / 1e6,
+        stats.p95_ns / 1e6,
+        stats.p99_ns / 1e6,
+        rss(start_rss),
+        rss(end_rss)
+    );
+    (server, report)
+}
+
+#[test]
+fn room_workload_exercises_aoi_and_churn() {
+    use reelback_core::{InMemoryConfig, InMemoryServerDriver};
+    let driver = InMemoryServerDriver::new(InMemoryConfig::default(), TokenAuth { next_peer: 1 });
+    let connector = driver.connector();
+    let mut mux = TransportMux::new();
+    mux.mount(driver);
+    let probes = (0..8)
+        .map(|_| {
+            (
+                Box::new(connector.connect_local_client(b"BAD".to_vec())) as ClientDriver,
+                false,
+            )
+        })
+        .collect();
+    let drivers = (0..64)
+        .map(|_| {
+            (
+                TransportKind::Memory,
+                Box::new(connector.connect_local_client(b"LOADGEN:local".to_vec())) as ClientDriver,
+            )
+        })
+        .collect();
+    let start = Instant::now();
+    let (_, report) = run_room(
+        RoomLoad {
+            entities: 128,
+            ticks: 120,
+            pace_ms: 0,
+            parallel_threads: 4,
+            churn: 4,
+        },
+        mux,
+        drivers,
+        probes,
+        || Timestamp::from_micros(start.elapsed().as_micros() as u64),
+    );
+    assert!(!report.contains(r#""total_despawns": 0"#));
+    assert!(report.contains(r#""in_game_peers": 60"#));
+    assert!(report.contains(r#""bad_auth_rejected": 8"#));
 }

@@ -8,7 +8,8 @@ publish = false
 description = "Isolated non-published stress-testing, micro/Iris benchmark harness, and real multi-transport mixed load generator for Reelback."
 
 [dependencies]
-reelback-core = { workspace = true, features = ["std", "verim"] }
+reelback-core = { workspace = true, features = ["std", "verim", "parallel"] }
+reelback-wire = { workspace = true, features = ["std", "verim"] }
 reelback-udp = { workspace = true, features = ["std"] }
 reelback-webrtc = { workspace = true }
 reelback-webtransport-native = { workspace = true }
@@ -17,7 +18,7 @@ tokio = { workspace = true, features = ["rt-multi-thread", "net", "sync", "time"
 
 [dev-dependencies]
 reelback = { version = "0.1.0", path = "../..", features = ["std", "simnet", "baryx-3d", "baryx-character", "baryx-vehicle", "baryx-f64"] }
-reelback-wire = { workspace = true, features = ["std", "verim"] }
+reelback-trace = { path = "../reelback-trace" }
 reelback-simnet = { workspace = true, features = ["std"] }
 reelback-baryx = { workspace = true, features = ["std", "3d", "character", "vehicle", "f64-world"] }
 reelback-steam = { workspace = true }
