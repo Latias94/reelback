@@ -24,12 +24,6 @@ pub enum RelayClientError {
     Send(SendError),
 }
 
-impl RelayClientError {
-    /// Original name for the write barrier error.
-    #[allow(non_upper_case_globals)]
-    pub const Migrating: Self = Self::TopologyBarrierActive;
-}
-
 impl core::fmt::Display for RelayClientError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
@@ -289,14 +283,17 @@ impl<D: TransportDriver> RelayClient<D> {
         self.send(Wire::RegisterEntity { entity, position_m })
     }
 
+    fn managed_epoch(&self, entity: EntityKey) -> Result<u32, RelayClientError> {
+        let peer = self.ensure_writable()?;
+        self.lease(entity)
+            .filter(|b| b.owner == peer || Some(peer) == self.session_owner)
+            .map(|binding| binding.authority_epoch)
+            .ok_or(RelayClientError::MissingAuthority)
+    }
+
     /// Requests permanent removal. Keep the mirror until the relay confirms it.
     pub fn despawn_entity(&mut self, entity: EntityKey) -> Result<(), RelayClientError> {
-        let peer = self.ensure_writable()?;
-        let authority_epoch = self
-            .lease(entity)
-            .filter(|b| b.owner == peer || Some(peer) == self.session_owner)
-            .ok_or(RelayClientError::MissingAuthority)?
-            .authority_epoch;
+        let authority_epoch = self.managed_epoch(entity)?;
         self.send(Wire::EntityDespawn {
             entity,
             authority_epoch,
@@ -315,8 +312,11 @@ impl<D: TransportDriver> RelayClient<D> {
 
     /// Returns the entity to the session owner.
     pub fn release_authority(&mut self, entity: EntityKey) -> Result<(), RelayClientError> {
-        self.ensure_writable()?;
-        self.send(Wire::ReleaseAuthority { entity })
+        let authority_epoch = u64::from(self.managed_epoch(entity)?);
+        self.send(Wire::ReleaseAuthority {
+            entity,
+            authority_epoch,
+        })
     }
 
     /// Requests a new teleport counter.
@@ -428,7 +428,7 @@ impl<D: TransportDriver> RelayClient<D> {
                     });
                 }
                 TransportEvent::Disconnected { session, reason }
-                    if Some(session) == self.session_id =>
+                    if self.session_id.is_none() || Some(session) == self.session_id =>
                 {
                     self.session_id = None;
                     self.session_owner = None;
