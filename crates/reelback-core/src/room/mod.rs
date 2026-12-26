@@ -120,9 +120,9 @@ pub struct EgressBudgetConfig {
     pub max_peer_egress_bps: u64,
     /// Token refill frequency and fallback clock for stationary timestamps (at least one Hz).
     pub nominal_tick_hz: u16,
-    /// Utilization in thousandths at which to lengthen send intervals.
+    /// Utilization in thousandths at which to lengthen send intervals, clamped to 1..=1000.
     pub scale_up_permille: u16,
-    /// Utilization in thousandths at which to shorten send intervals.
+    /// Utilization in thousandths at which to shorten send intervals, capped below the high threshold.
     pub scale_down_permille: u16,
     /// Consecutive high samples required to double the interval.
     pub scale_up_hold_ticks: u16,
@@ -141,6 +141,11 @@ pub struct EgressBudgetConfig {
 }
 
 impl EgressBudgetConfig {
+    /// Return ordered high and low thresholds even for manually constructed policies.
+    fn thresholds(self) -> (u16, u16) {
+        let high = self.scale_up_permille.clamp(1, 1000);
+        (high, self.scale_down_permille.min(high - 1))
+    }
     /// A 60 Hz WAN policy with fast congestion response and gradual recovery.
     #[must_use]
     pub const fn cloud_wan(max_room_egress_bps: u64) -> Self {
@@ -378,8 +383,7 @@ pub enum ClientRoomEvent {
         /// Lifecycle generation torn down.
         spawn_gen: u64,
     },
-    /// Component baseline materialized from an authoritative state batch (read exact revision words
-    /// via [`ClientRoom::component_words_at_rev`] or latest via [`ClientRoom::latest_component_words`]).
+    /// Component snapshot at delivery. The revision lookup can already reflect a later view.
     ComponentUpdated {
         /// Target entity.
         entity: EntityKey,
@@ -393,6 +397,8 @@ pub enum ClientRoomEvent {
         tick: CompletedTick,
         /// Wire encoding mode applied (`Full` / `FieldMask` / `Residual`).
         encoding: StateEncoding,
+        /// Exact words at delivery, even if a later update replaces this same revision.
+        words: Vec<u32>,
     },
     /// Client actually transmitted a `BaselineMissing` recovery hint on Lane 0 (`try_send == Ok`).
     BaselineMissingSent {
@@ -456,4 +462,24 @@ pub fn decode_typed_app_message<M: AppMessage>(
         return Err(DecodeError::SchemaMismatch);
     }
     M::decode(body)
+}
+
+#[test]
+fn egress_hysteresis_keeps_distinct_thresholds() {
+    for (up, down, expected) in [
+        (0, 0, (1, 0)),
+        (500, 500, (500, 499)),
+        (700, 800, (700, 699)),
+        (850, 600, (850, 600)),
+    ] {
+        assert_eq!(
+            EgressBudgetConfig {
+                scale_up_permille: up,
+                scale_down_permille: down,
+                ..Default::default()
+            }
+            .thresholds(),
+            expected
+        );
+    }
 }

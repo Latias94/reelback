@@ -740,6 +740,38 @@ impl PriorityAccumulator {
     }
 }
 
+/// Authorize each incarnation first, then intersect every duplicate before scheduling.
+pub(crate) fn normalize_candidates(
+    out: &mut Vec<PriorityCandidate>,
+    candidates: &[PriorityCandidate],
+    scoped: Option<&ScopedEntities>,
+    allow_pending: bool,
+) -> Result<(), ReplicationError> {
+    out.clear();
+    for mut cand in candidates.iter().copied() {
+        if !cand.view.is_valid() {
+            return Err(ReplicationError::Encode(EncodeError::InvalidSchema));
+        }
+        if let Some(scope) = scoped {
+            let (generation, view) = match scope.phase(cand.entity) {
+                Some(ScopedEntityPhase::Active { spawn_gen, view }) => (spawn_gen, view),
+                Some(ScopedEntityPhase::PendingSpawn { spawn_gen, view }) if allow_pending => {
+                    (spawn_gen, view)
+                }
+                _ => continue,
+            };
+            if cand.spawn_gen != 0 && cand.spawn_gen != generation {
+                continue;
+            }
+            cand.spawn_gen = generation;
+            cand.view = ViewMask(cand.view.0 & view.0);
+        }
+        out.push(cand);
+    }
+    dedup_candidates_in_place(out);
+    Ok(())
+}
+
 fn dedup_candidates_in_place(cands: &mut Vec<PriorityCandidate>) {
     // Strip invalid upper reserved ViewMask bits (`0xF0`) fail-closed before intersection.
     for c in cands.iter_mut() {
@@ -1070,16 +1102,7 @@ impl MtuStateDatagramPacker {
         self.deferred_ready = false;
         self.metas_scratch.clear();
         self.telemetry_scratch.clear();
-        self.candidates_scratch.clear();
-
-        // Intersect duplicate views before filtering clean records.
-        for &cand in candidates {
-            if !cand.view.is_valid() {
-                return Err(ReplicationError::Encode(EncodeError::InvalidSchema));
-            }
-            self.candidates_scratch.push(cand);
-        }
-        dedup_candidates_in_place(&mut self.candidates_scratch);
+        normalize_candidates(&mut self.candidates_scratch, candidates, scoped, true)?;
         self.candidates_scratch.retain(|cand| {
             cand.view != ViewMask::NONE
                 && peer.needs_send(shadow, cand.entity, cand.component, cand.view)

@@ -187,6 +187,7 @@ pub struct RollbackSession<S, I, E = ()> {
     frontier: VerificationFrontier,
     basis: ChecksumBasis,
     settled_log: SettledPrefixLog,
+    effectful_active: bool,
     effects: ConfirmedEffectQueue<E>,
     total_replay_steps: u64,
     /// Reusable hot-path scratch buffers eliminating steady-state heap allocations in
@@ -230,6 +231,7 @@ impl<S, I: Clone + PartialEq, E> RollbackSession<S, I, E> {
             frontier: VerificationFrontier::default(),
             basis: ChecksumBasis::new(config.match_seed, BeforeFrame::ZERO),
             settled_log: SettledPrefixLog::new(config.settled_log_capacity),
+            effectful_active: false,
             effects: ConfirmedEffectQueue::new(),
             total_replay_steps: 0,
             frame_inputs_scratch: Vec::with_capacity(config.player_count),
@@ -712,6 +714,7 @@ impl<S, I: Clone + PartialEq, E> RollbackSession<S, I, E> {
         P: InputPredictor<I>,
         T: TelemetrySink,
     {
+        self.require_plain_api()?;
         self.reconcile_inner(backend, predictor, telemetry, None, plain_step)
     }
     /// Replays pending predictions with transactional host effects.
@@ -726,6 +729,7 @@ impl<S, I: Clone + PartialEq, E> RollbackSession<S, I, E> {
         P: InputPredictor<I>,
         T: TelemetrySink,
     {
+        self.effectful_active = true;
         self.reconcile_inner(backend, predictor, telemetry, None, B::step_with_context)
     }
     /// Applies a materialized Mode B patch after tick, then replays the speculative suffix.
@@ -744,6 +748,7 @@ impl<S, I: Clone + PartialEq, E> RollbackSession<S, I, E> {
         P: InputPredictor<I>,
         T: TelemetrySink,
     {
+        self.require_plain_api()?;
         self.reconcile_inner(
             backend,
             predictor,
@@ -768,6 +773,7 @@ impl<S, I: Clone + PartialEq, E> RollbackSession<S, I, E> {
         P: InputPredictor<I>,
         T: TelemetrySink,
     {
+        self.effectful_active = true;
         self.reconcile_inner(
             backend,
             predictor,
@@ -776,6 +782,16 @@ impl<S, I: Clone + PartialEq, E> RollbackSession<S, I, E> {
             B::step_with_context,
         )
     }
+    fn require_plain_api<Err>(&self) -> Result<(), RollbackAbort<Err>> {
+        if self.effectful_active || self.effects.recorded {
+            Err(RollbackAbort::clean(
+                RollbackAbortReason::EffectfulApiMismatch,
+            ))
+        } else {
+            Ok(())
+        }
+    }
+
     fn reconcile_inner<B, P, T>(
         &mut self,
         backend: &mut B,
@@ -1218,6 +1234,7 @@ impl<S, I: Clone + PartialEq, E> RollbackSession<S, I, E> {
         P: InputPredictor<I>,
         T: TelemetrySink,
     {
+        self.require_plain_api()?;
         self.advance_inner(backend, predictor, telemetry, plain_step)
     }
     /// Advances using context-aware steps for both replay and live simulation.
@@ -1232,6 +1249,7 @@ impl<S, I: Clone + PartialEq, E> RollbackSession<S, I, E> {
         P: InputPredictor<I>,
         T: TelemetrySink,
     {
+        self.effectful_active = true;
         self.advance_inner(backend, predictor, telemetry, B::step_with_context)
     }
     fn advance_inner<B, P, T>(
@@ -1718,7 +1736,7 @@ impl<S, I: Clone + PartialEq, E> RollbackSession<S, I, E> {
     ///   `BridgeInputs`, or same-epoch `StaleCheckpointRewind` restore the host world atomically
     ///   and verify `backend.tick() == pre_tick` without poisoning, while any failed rescue fails
     ///   closed into `Poisoned` + `WorldMutated`.
-    /// - Preserves delivered side-effect watermarks and confirmed remote inputs at or beyond
+    /// - Preserves delivered side-effect watermarks and confirmed inputs for all players at or beyond
     ///   the new window origin across forward same-epoch catch-ups.
     pub fn apply_portable_checkpoint<B, T, Err>(
         &mut self,
@@ -1738,23 +1756,26 @@ impl<S, I: Clone + PartialEq, E> RollbackSession<S, I, E> {
             )));
         }
 
-        // Pre-validate BridgeInputs internal consistency before mutating backend.
+        // Bound and canonicalize before touching the host. Validate the exact origin
+        // once the checkpoint reveals its frame, then install this same ledger.
+        let mut validated_bridge = BTreeMap::new();
         if let CheckpointDelayPolicy::BridgeInputs(bridge) = delay_policy {
-            if self.input_delay > 0 && bridge.is_empty() {
-                return Err(RollbackAbort::clean(
-                    RollbackAbortReason::InvalidBridgeInputs,
-                ));
-            }
-            let mut seen: BTreeMap<BeforeFrame, &I> = BTreeMap::new();
-            for &(f, ref inp) in bridge {
-                if let Some(&prev) = seen.get(&f)
-                    && prev != inp
+            let window = self.config.input_capacity.saturating_mul(2).max(16);
+            for (f, input) in bridge {
+                if validated_bridge
+                    .insert(*f, input.clone())
+                    .is_some_and(|old| old != *input)
+                    || validated_bridge.len() > window
                 {
                     return Err(RollbackAbort::clean(
                         RollbackAbortReason::InvalidBridgeInputs,
                     ));
                 }
-                seen.insert(f, inp);
+            }
+            if self.input_delay > 0 && validated_bridge.is_empty() {
+                return Err(RollbackAbort::clean(
+                    RollbackAbortReason::InvalidBridgeInputs,
+                ));
             }
         }
 
@@ -1882,57 +1903,6 @@ impl<S, I: Clone + PartialEq, E> RollbackSession<S, I, E> {
             ));
         }
 
-        // Validate BridgeInputs against exact `checkpoint_frame` horizon BEFORE wiping `self.ring`.
-        let mut validated_bridge: BTreeMap<BeforeFrame, I> = BTreeMap::new();
-        if let CheckpointDelayPolicy::BridgeInputs(bridge) = delay_policy {
-            let Some(delay_end) = checkpoint_frame.checked_add(u64::from(self.input_delay)) else {
-                backend.recycle_slot(&mut staged_ckpt);
-                return Err(self.abort_with_rescue_to_tick(
-                    backend,
-                    telemetry,
-                    pre_tick,
-                    RollbackAbortReason::FrameOverflow,
-                    Vec::new(),
-                ));
-            };
-            let max_future_window = (self.config.input_capacity.max(1) as u64)
-                .saturating_mul(2)
-                .max(16);
-            let max_allowed = checkpoint_frame.get().saturating_add(max_future_window);
-            let mut valid = true;
-            for &(f, ref inp) in bridge {
-                if f < checkpoint_frame || f.get() >= max_allowed {
-                    valid = false;
-                    break;
-                }
-                validated_bridge.insert(f, inp.clone());
-            }
-            if valid {
-                for raw in checkpoint_frame.get()..delay_end.get() {
-                    if !validated_bridge.contains_key(&BeforeFrame(raw)) {
-                        valid = false;
-                        break;
-                    }
-                }
-            }
-            if !valid {
-                backend.recycle_slot(&mut staged_ckpt);
-                return Err(self.abort_with_rescue_to_tick(
-                    backend,
-                    telemetry,
-                    pre_tick,
-                    RollbackAbortReason::InvalidBridgeInputs,
-                    Vec::new(),
-                ));
-            }
-        }
-
-        // Atomic infallible commit: clear old ring, install checkpoint snapshot, apply delay policy.
-        self.ring.clear(backend);
-        backend.recycle_slot(&mut self.rescue_slot);
-        self.ring
-            .install_committed(backend, checkpoint_frame, staged_ckpt);
-
         let (next_basis, next_prefix, same_epoch) = match shared_anchor {
             Some(anchor) => (
                 anchor.basis,
@@ -1945,6 +1915,82 @@ impl<S, I: Clone + PartialEq, E> RollbackSession<S, I, E> {
                 false,
             ),
         };
+        // A same-basis broadcast cannot be changed, even by a successful restore.
+        let local = self
+            .queues
+            .get(self.config.local_player)
+            .filter(|_| same_epoch);
+        // On first attachment only, an observer of an existing shared timeline
+        // receives every player's inputs externally and has no local delay line.
+        let joining_observer = self.status == SessionStatus::Synchronizing
+            && self.config.mode == SessionMode::DeterministicRollback
+            && shared_anchor.is_some_and(|anchor| checkpoint_frame > anchor.basis.origin_frame)
+            && self.local_sent_history.is_empty()
+            && matches!(delay_policy, CheckpointDelayPolicy::NoLocalSeed);
+        let delay = if joining_observer {
+            0
+        } else {
+            self.input_delay
+        };
+        if checkpoint_frame.checked_add(u64::from(delay)).is_none() {
+            backend.recycle_slot(&mut staged_ckpt);
+            return Err(self.abort_with_rescue_to_tick(
+                backend,
+                telemetry,
+                pre_tick,
+                RollbackAbortReason::FrameOverflow,
+                Vec::new(),
+            ));
+        }
+        let valid = match delay_policy {
+            CheckpointDelayPolicy::BridgeInputs(_) => {
+                validated_bridge.len() >= usize::from(self.input_delay)
+                    && validated_bridge
+                        .iter()
+                        .enumerate()
+                        .all(|(offset, (&frame, input))| {
+                            checkpoint_frame.checked_add(offset as u64) == Some(frame)
+                                && frame.get() != u64::MAX
+                                && local
+                                    .and_then(|q| q.get_confirmed(frame))
+                                    .is_none_or(|prior| prior == input)
+                                && (!same_epoch
+                                    || self
+                                        .local_sent_history
+                                        .get(&frame)
+                                        .is_none_or(|prior| prior == input))
+                        })
+            }
+            CheckpointDelayPolicy::NoLocalSeed
+                if self.config.mode == SessionMode::DeterministicRollback =>
+            {
+                (0..u64::from(delay)).all(|offset| {
+                    checkpoint_frame
+                        .checked_add(offset)
+                        .and_then(|f| local?.get_confirmed(f))
+                        .is_some()
+                })
+            }
+            _ => true,
+        };
+        if !valid {
+            backend.recycle_slot(&mut staged_ckpt);
+            return Err(self.abort_with_rescue_to_tick(
+                backend,
+                telemetry,
+                pre_tick,
+                RollbackAbortReason::InvalidBridgeInputs,
+                Vec::new(),
+            ));
+        }
+
+        // Atomic infallible commit: clear old ring, install checkpoint snapshot, apply delay policy.
+        self.ring.clear(backend);
+        backend.recycle_slot(&mut self.rescue_slot);
+        self.ring
+            .install_committed(backend, checkpoint_frame, staged_ckpt);
+
+        self.input_delay = delay;
         self.reset_timeline(checkpoint_frame, next_basis, next_prefix, same_epoch);
         match delay_policy {
             CheckpointDelayPolicy::SeedWithDefault => {
@@ -1990,14 +2036,15 @@ impl<S, I: Clone + PartialEq, E> RollbackSession<S, I, E> {
         let confirmed = self.confirmed_effect_horizon();
         self.current_frame = start;
         self.floor_frame = start;
-        for (player, q) in self.queues.iter_mut().enumerate() {
-            if same_epoch && player != self.config.local_player {
+        for q in &mut self.queues {
+            if same_epoch {
                 q.resume_confirmed(start);
             } else {
                 q.reset(start);
             }
         }
-        self.local_sent_history.clear();
+        self.local_sent_history
+            .retain(|&f, _| same_epoch && f >= start);
         self.speculative_digests.clear();
         self.first_incorrect_frame = None;
         self.scope_materialized.clear();
@@ -2016,12 +2063,12 @@ impl<S, I: Clone + PartialEq, E> RollbackSession<S, I, E> {
 
     fn seed_local_delay_window(&mut self, start: BeforeFrame) {
         for offset in 0..u64::from(self.input_delay) {
-            if let Some(f) = start.checked_add(offset) {
-                if let Some(q) = self.queues.get_mut(self.config.local_player) {
-                    let _ = q.insert_confirmed(f, self.default_input.clone());
-                }
-                self.local_sent_history
-                    .insert(f, self.default_input.clone());
+            if let Some(f) = start.checked_add(offset)
+                && let Some(q) = self.queues.get_mut(self.config.local_player)
+            {
+                let value = q.get_confirmed(f).unwrap_or(&self.default_input).clone();
+                let _ = q.insert_confirmed(f, value.clone());
+                self.local_sent_history.insert(f, value);
             }
         }
     }

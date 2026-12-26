@@ -310,7 +310,8 @@ impl RoomPreset {
         if self.desired_input_redundancy == 0 {
             return Err(SessionConfigError::InvalidPresetConstraint);
         }
-        if self.delay.min_delay > self.delay.max_delay
+        if self.delay.min_delay > self.delay.current_delay()
+            || self.delay.min_delay > self.delay.max_delay
             || self.delay.max_delay != self.rollback.max_input_delay
             || self.delay.current_delay() != self.rollback.initial_input_delay
             || self.delay.up_hysteresis_windows == 0
@@ -399,4 +400,14 @@ impl RelayPreset {
         self.validate()?;
         RelayAuthorityTable::new(self.relay, session_owner)
     }
+}
+
+#[test]
+fn minimum_delay_cannot_exceed_active_delay() {
+    let mut preset = RoomPreset::try_arena_rollback(2, 0, 1).unwrap();
+    preset.delay.min_delay = 3;
+    assert_eq!(
+        preset.validate(),
+        Err(SessionConfigError::InvalidPresetConstraint)
+    );
 }

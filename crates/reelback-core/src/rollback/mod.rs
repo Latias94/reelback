@@ -82,6 +82,8 @@ pub enum AbortDisposition {
 /// Reason a transactional rollback, advance, or checkpoint operation aborted.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RollbackAbortReason<E> {
+    /// A session with recorded effects requires context-aware stepping and replay.
+    EffectfulApiMismatch,
     /// Session is in a non-runnable state (`Poisoned`, `Halted`, `Closed`, `Resynchronizing`, etc.).
     InvalidStatus(SessionStatus),
     /// Host backend reported an error while querying tick, capturing, restoring, stepping, or digesting.
@@ -305,8 +307,9 @@ pub enum CheckpointDelayPolicy<'a, I> {
     /// Install authoritative bridge inputs covering the local delay horizon (appropriate for
     /// mid-match hot-join where live peers already emitted inputs for `[ckpt .. ckpt + delay)`).
     BridgeInputs(&'a [(BeforeFrame, I)]),
-    /// Do not pre-seed local delay frames (appropriate for spectators or replay observers
-    /// receiving every player's authoritative inputs externally).
+    /// On an initialized deterministic session every local delay frame must already
+    /// be confirmed on this basis. A synchronizing observer joining with a shared
+    /// anchor starts with zero delay and receives all player inputs externally.
     NoLocalSeed,
 }
 

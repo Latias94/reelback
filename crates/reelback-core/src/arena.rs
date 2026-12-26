@@ -20,8 +20,8 @@ pub const WIRE_TAG_ARENA_INPUT_ACK: u8 = 0x62;
 pub const WIRE_TAG_ARENA_DIGEST: u8 = 0x63;
 const BUNDLE_HEADER: usize = 2 + 4 + 1; // tag, sender, epoch, count
 const MAX_EARLY_PACKETS: usize = 32;
-// Tag, sender, input window origin, and the largest (163-bit) InputAck.
-const ACK_MTU: usize = 2 + 8 + 21;
+// The digest is larger than even the largest (163-bit) InputAck.
+const ARENA_MIN_MTU: usize = 2 + 8 + 8 + 32; // digest tag, sender, tick, basis, prefix
 
 /// Implement on the backend input type. Decoders must consume the entire payload.
 pub trait InputCodec<I> {
@@ -117,6 +117,7 @@ enum PeerState {
     Bound(Peer),
 }
 struct Peer {
+    recovery_inputs: Vec<Vec<u8>>,
     player: usize,
     ack: PeerInputAckState,
     last_digest: Option<CompletedTick>,
@@ -199,7 +200,7 @@ where
     }
 
     /// Installs a checkpoint atomically. Transport bindings survive, old ACKs and samples do not.
-    /// Same-basis recovery retains confirmed remote inputs at and beyond the checkpoint.
+    /// Same-basis recovery retains confirmed inputs for all players at and beyond the checkpoint.
     pub fn resume_from_checkpoint<T: crate::TelemetrySink, Err>(
         &mut self,
         backend: &mut B,
@@ -220,20 +221,38 @@ where
                 crate::RollbackAbortReason::InvalidStatus(status),
             ));
         }
+        if status == SessionStatus::Synchronizing
+            && self.session.input_delay() > 0
+            && matches!(delay, crate::CheckpointDelayPolicy::NoLocalSeed)
+        {
+            return Err(RollbackAbort::clean(
+                crate::RollbackAbortReason::InvalidBridgeInputs,
+            ));
+        }
         let frame = self
             .session
             .apply_portable_checkpoint(backend, bytes, anchor, delay, telemetry)?;
-        for p in self.peers.values_mut() {
+        let mut recovery = Vec::new();
+        for (&id, p) in &mut self.peers {
             match p {
                 PeerState::Bound(p) => {
+                    recovery.extend(p.recovery_inputs.drain(..).map(|packet| (id, packet)));
                     p.samples.clear();
                     p.ack = PeerInputAckState::default();
                     p.last_digest = None;
                 }
-                PeerState::AwaitingBinding(packets) => packets.clear(),
+                PeerState::AwaitingBinding(packets) => {
+                    packets.retain(|packet| packet.first() == Some(&WIRE_TAG_ARENA_INPUT_BUNDLE))
+                }
             }
         }
-        self.deferred.clear();
+        let mut events = core::mem::take(&mut self.deferred);
+        events.clear();
+        for (id, packet) in recovery {
+            // Revalidate sender, timeline and frame window against the installed snapshot.
+            self.receive(id, &packet, &mut events);
+        }
+        self.deferred = events;
         self.decoded.clear();
         self.abort = None;
         Ok(frame)
@@ -270,6 +289,7 @@ where
         let prior = self.peers.insert(
             session_id,
             PeerState::Bound(Peer {
+                recovery_inputs: Vec::new(),
                 player: player_idx,
                 ack: PeerInputAckState::default(),
                 last_digest: None,
@@ -352,6 +372,26 @@ where
     }
 
     fn receive(&mut self, id: SessionId, packet: &[u8], out: &mut Vec<ArenaRoomEvent<B::Error>>) {
+        if matches!(
+            self.session.status(),
+            SessionStatus::Resynchronizing | SessionStatus::Synchronizing
+        ) && packet.first() == Some(&WIRE_TAG_ARENA_INPUT_BUNDLE)
+            && self
+                .driver
+                .capabilities(id)
+                .is_some_and(|caps| caps.unreliable == UnreliableCapability::ReliableFallback)
+            && let Some(PeerState::Bound(peer)) = self.peers.get_mut(&id)
+        {
+            // Ordered transports hand off a frame only once. Keep it across failed restores.
+            if peer.recovery_inputs.len() < MAX_EARLY_PACKETS {
+                peer.recovery_inputs.push(packet.to_vec());
+            } else {
+                self.peers.remove(&id);
+                self.driver
+                    .disconnect(id, DisconnectReason::TransportFault(413));
+            }
+            return;
+        }
         if !matches!(
             self.session.status(),
             SessionStatus::Running | SessionStatus::WaitingForInputs
@@ -582,9 +622,9 @@ where
                 .payload_limits(id)
                 .ok_or(ArenaRoomError::Send(SendError::NotConnected))?
                 .max_unreliable_payload;
-            if mtu < ACK_MTU {
+            if mtu < ARENA_MIN_MTU {
                 return Err(ArenaRoomError::Send(SendError::TooLarge {
-                    actual: ACK_MTU,
+                    actual: ARENA_MIN_MTU,
                     maximum: mtu,
                 }));
             }

@@ -1144,7 +1144,15 @@ fn audit_p1_same_rev_narrow_full_lost_ack_post_evict_batch_watermark_and_zero_ge
     );
     assert_eq!(peer_sim.on_state_ack(sum_a.batch_id, 1), 1);
 
-    // Server updates ONLY PUBLIC `px` (rev=2, ammo STILL 77) and encodes Residual under PUBLIC|OWNER.
+    let snapshots: Vec<_> = c_evs
+        .iter()
+        .filter_map(|ev| match ev {
+            ClientRoomEvent::ComponentUpdated { rev, words, .. } => Some((*rev, words[7])),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(snapshots, [(1, 77), (1, 0)]);
+    // Server updates ONLY PUBLIC `px` (rev=2, ammo STILL 77) and encodes Full under PUBLIC|OWNER.
     shadow
         .upsert(
             &schemas,
@@ -1156,7 +1164,7 @@ fn audit_p1_same_rev_narrow_full_lost_ack_post_evict_batch_watermark_and_zero_ge
         )
         .unwrap();
     let mut buf_res = [0u8; 512];
-    let mut saw_residual = false;
+    let mut saw_full = false;
     let sum_res = packer
         .pack_for_peer(
             &shadow,
@@ -1173,10 +1181,10 @@ fn audit_p1_same_rev_narrow_full_lost_ack_post_evict_batch_watermark_and_zero_ge
             CompletedTick(3),
             512,
             &mut buf_res,
-            |_, enc, _| saw_residual = enc == StateEncoding::Residual,
+            |_, enc, _| saw_full = enc == StateEncoding::Full,
         )
         .unwrap();
-    assert!(saw_residual);
+    assert!(saw_full);
     // A second receiver has the same revision but only the narrow Full. It cannot
     // inherit ammo from a field it never received, even when the words are zero.
     let (mut second, mut narrow) = super::host_ergonomics_m5::rooms(schemas.clone(), 1200);
@@ -1205,11 +1213,12 @@ fn audit_p1_same_rev_narrow_full_lost_ack_post_evict_batch_watermark_and_zero_ge
         PollBudget::default(),
         &mut recovery,
     );
-    assert!(recovery.contains(&ClientRoomEvent::BaselineMissingSent {
-        entity: e,
-        component: comp_id
-    }));
-    assert!(narrow.component_words_at_rev(e, comp_id, 2).is_none());
+    assert!(
+        !recovery
+            .iter()
+            .any(|e| matches!(e, ClientRoomEvent::BaselineMissingSent { .. }))
+    );
+    assert_eq!(narrow.component_words_at_rev(e, comp_id, 2).unwrap()[7], 77);
     assert_eq!(narrow.component_words_at_rev(e, comp_id, 1).unwrap()[7], 0);
     server
         .mux_mut()
@@ -1226,7 +1235,7 @@ fn audit_p1_same_rev_narrow_full_lost_ack_post_evict_batch_watermark_and_zero_ge
     let words = client.latest_component_words(e, comp_id).unwrap();
     assert_eq!(
         words[7], 77,
-        "narrow same-rev Full with lost ACK must NEVER zero OWNER field on subsequent Residual"
+        "narrow same-rev Full with lost ACK must NEVER zero OWNER field on subsequent Full"
     );
 
     // --- P1-2 Exact Trigger ---
@@ -2670,15 +2679,21 @@ fn mode_b_redundant_input_bundle_recovers_dropped_frames_dedups_and_drives_clock
         client.last_clock_error_milli().is_some_and(|err| err > 0),
         "arriving at lead 0 vs target 2 must report positive clock_error_milli to speed up client"
     );
-    // Feed 3 streak updates into `update_clock_dilation` -> speed must accelerate above 1000!
-    let mut speed = 1000;
-    for _ in 0..4 {
-        speed = client.update_clock_dilation(4, 16_667);
+    // A single ACK cannot count as a streak during a 300-tick stall.
+    let last = client.last_clock_error_milli();
+    for _ in 0..300 {
+        assert_eq!(client.update_clock_dilation(4, 16_667), 1000);
     }
-    assert!(
-        speed > 1000,
-        "positive server lead error must speed up client clock (got {speed})"
-    );
+    assert_eq!(client.last_clock_error_milli(), last);
+    for tick in 5..=9 {
+        server.set_simulation_tick(CompletedTick(tick));
+        client.send_input(CompletedTick(tick), b"live").unwrap();
+        let now = Timestamp::from_millis(tick * 16);
+        let _ = server.poll(now, PollBudget::default(), &mut s_evs);
+        let _ = client.poll(now, PollBudget::default(), &mut c_evs);
+        client.update_clock_dilation(tick, 16_667);
+    }
+    assert!(client.clock_dilation().speed_permille() > 1000);
 
     // 3. ReliableFallback (`ws://`/`wss://`) MUST clamp input redundancy strictly to 1 (no bundles)!
     let sid = SessionId::new(1, 1);
@@ -2715,6 +2730,19 @@ fn mode_b_redundant_input_bundle_recovers_dropped_frames_dedups_and_drives_clock
     let _ = ws_client.poll(t0, PollBudget::default(), &mut c_evs);
     ws_client.driver_mut().staged_outbound.clear();
     ws_client.driver_mut().flushed_outbound.clear();
+    for err in [
+        SendError::WouldBlock,
+        SendError::NotConnected,
+        SendError::TooLarge {
+            actual: 12,
+            maximum: 11,
+        },
+    ] {
+        ws_client.driver_mut().fail_fast_with = Some(err);
+        assert_eq!(ws_client.send_input(CompletedTick(7), b"x"), Err(err));
+        assert_eq!(ws_client.pending_input_count(), 0);
+    }
+    ws_client.driver_mut().fail_fast_with = None;
     ws_client.send_input(CompletedTick(1), b"a").unwrap();
     ws_client.send_input(CompletedTick(2), b"b").unwrap();
     assert!(
@@ -2835,4 +2863,153 @@ fn audit_p0_input_buffer_late_clock_feedback_u64_max_and_event_driven_no_wedge()
         received_events, 50,
         "event-driven ServerRoom must accept all 50 inputs without wedging at 32"
     );
+}
+
+#[test]
+fn lifecycle_burst_coalesces_blocked_acks_and_fences_old_lane_zero() {
+    let (schemas, component) = make_schema_table();
+    let sid = SessionId::new(1, 1);
+    let mut driver = ScriptedRoomDriver::default();
+    driver.inbound.push_back(TransportEvent::Connected {
+        session: sid,
+        peer_id: None,
+        capabilities: driver.caps,
+        limits: driver.limits,
+    });
+    let mut client = ClientRoom::new(driver, schemas.clone(), ClientRoomConfig::default());
+    let now = Timestamp::ZERO;
+    let poll = |client: &mut ClientRoom<ScriptedRoomDriver>| {
+        let mut events = vec![];
+        let _ = client.poll(now, PollBudget::default(), &mut events);
+        events
+    };
+    let inbound = |lane, payload| {
+        TransportEvent::Message(InboundMessage {
+            session: sid,
+            lane,
+            received_at: now,
+            payload,
+        })
+    };
+    poll(&mut client);
+    client.signal_in_game().unwrap();
+    client.driver_mut().inbound.push_back(inbound(
+        Lane::ReliableOrdered,
+        vec![WIRE_TAG_SERVER_IN_GAME_ACK],
+    ));
+    poll(&mut client);
+    client.driver_mut().flushed_outbound.clear();
+    client.driver_mut().fail_reliable_with = Some(SendError::WouldBlock);
+    let mut batch = vec![WIRE_TAG_SCOPE_LIFECYCLE, 3, 0];
+    for (kind, generation) in [(0, 1u64), (1, 1), (0, 2)] {
+        batch.push(kind);
+        batch.extend(7u64.to_le_bytes());
+        batch.extend(0u32.to_le_bytes());
+        batch.extend(generation.to_le_bytes());
+        if kind == 0 {
+            batch.extend([ViewMask::PUBLIC.0, 0, 0, 0]);
+        }
+    }
+    client
+        .driver_mut()
+        .inbound
+        .push_back(inbound(Lane::ReliableOrdered, batch));
+    let key = entity(7, 0);
+    let mut shadow = ShadowTable::new();
+    shadow
+        .upsert(
+            &schemas,
+            key,
+            component,
+            CompletedTick(1),
+            &pack_words([0.; 3], 7, 5),
+            false,
+        )
+        .unwrap();
+    let mut bytes = [0; 512];
+    let summary = MtuStateDatagramPacker::new()
+        .pack_for_peer(
+            &shadow,
+            &schemas,
+            &mut PeerReplicationState::new(PeerId(1)),
+            &mut PriorityAccumulator::new(),
+            &[PriorityCandidate {
+                entity: key,
+                component,
+                spawn_gen: 1,
+                view: ViewMask::PUBLIC,
+                base_relevance: 10,
+            }],
+            CompletedTick(1),
+            512,
+            &mut bytes,
+            |_, _, _| {},
+        )
+        .unwrap();
+    client.driver_mut().inbound.push_back(inbound(
+        Lane::UnreliableFast,
+        bytes[..summary.bytes_written].to_vec(),
+    ));
+    let events = poll(&mut client);
+    assert!(matches!(
+        events.as_slice(),
+        [
+            ClientRoomEvent::EntitySpawned { spawn_gen: 1, .. },
+            ClientRoomEvent::EntityDespawned { spawn_gen: 1, .. },
+            ClientRoomEvent::EntitySpawned { spawn_gen: 2, .. }
+        ]
+    ));
+    assert!(client.is_entity_spawned(key));
+    assert!(client.latest_component_words(key, component).is_none());
+    client.driver_mut().fail_reliable_with = None;
+    poll(&mut client);
+    let acks: Vec<_> = client
+        .driver()
+        .flushed_outbound
+        .iter()
+        .filter(|(_, m)| m.lane == Lane::ReliableOrdered)
+        .collect();
+    assert_eq!(acks.len(), 1);
+    let payload = &acks[0].1.payload;
+    assert_eq!(&payload[1..4], &[1, 0, 1]);
+    assert_eq!(&payload[16..], &2u64.to_le_bytes());
+}
+
+#[test]
+fn in_memory_deadline_is_inclusive_in_both_directions() {
+    let mut server =
+        InMemoryServerDriver::new(InMemoryConfig::default(), SequentialAuthHook::default());
+    let mut client = server.connect_local_client(vec![]);
+    let id = client.session_id();
+    let deadline = Timestamp::from_micros(10);
+    let now = Timestamp::from_micros(11);
+    for driver in [&mut server as &mut dyn TransportDriver, &mut client] {
+        let _ = driver.poll(deadline, &mut vec![], PollBudget::default());
+    }
+    for driver in [&mut server as &mut dyn TransportDriver, &mut client] {
+        let message = OutboundMessage::fast_input(vec![1], Some(deadline));
+        assert!(!message.is_expired(deadline));
+        assert!(message.is_expired(now));
+        driver.try_send(id, message.clone()).unwrap();
+        driver.flush(now);
+        driver.try_send(id, message).unwrap();
+        driver
+            .try_send(id, OutboundMessage::fast_snapshot(vec![2], None))
+            .unwrap();
+        assert_eq!(driver.telemetry(id).unwrap().application_drops, 1);
+    }
+    for driver in [&mut server as &mut dyn TransportDriver, &mut client] {
+        let mut events = vec![];
+        let _ = driver.poll(now, &mut events, PollBudget::default());
+        assert_eq!(
+            events
+                .iter()
+                .filter_map(|event| match event {
+                    TransportEvent::Message(m) => Some(m.payload[0]),
+                    _ => None,
+                })
+                .collect::<Vec<_>>(),
+            [1, 2]
+        );
+    }
 }

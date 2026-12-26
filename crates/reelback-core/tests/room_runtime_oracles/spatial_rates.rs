@@ -366,6 +366,7 @@ fn dots_mixed_rate_group_waits_as_one_and_flushes_for_sleep() {
     let c = s.candidate;
     let other = PriorityCandidate {
         entity: entity(2, 0),
+        spawn_gen: 0,
         ..c
     };
     let mut scoped = ScopedEntities::new();

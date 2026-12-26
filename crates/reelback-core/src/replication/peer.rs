@@ -103,11 +103,11 @@ impl PeerBaselineEntry {
             self.acked_observer_view = None;
         }
         // First-principles unacked-demotion guard: if the server transmits a narrower view at the
-        // currently ACKed revision, a compliant receiver calling `decode_component_from_wire`
+        // currently ACKed revision or later, a compliant receiver calling `decode_component_from_wire`
         // zeroes hidden fields immediately upon receipt — even if its `StateAck` is later dropped!
         // Conservatively narrowing `acked_view_mask` on send guarantees any future re-promotion
         // forces `Absolute` encoding instead of emitting a residual against zeroed hidden words.
-        if rec.rev == self.baseline.acked_rev
+        if rec.rev >= self.baseline.acked_rev
             && (self.baseline.acked_view_mask.0 & !rec.sent_view.0) != 0
         {
             self.baseline.acked_view_mask =
@@ -602,11 +602,16 @@ impl PeerReplicationState {
                 slot_entry.shadow_slot = rec.shadow_slot;
             }
             let entry = &mut slot_entry.baseline;
+            let safe_view = if rec.send_seq < slot_entry.view_change_seq {
+                ViewMask(entry.acked_view_mask.0 & rec.sent_view.0)
+            } else {
+                rec.sent_view
+            };
             if rec.rev > entry.acked_rev {
                 entry.acked_rev = rec.rev;
                 entry.acked_tick = rec.tick;
                 entry.acked_history = rec.history;
-                entry.acked_view_mask = rec.sent_view;
+                entry.acked_view_mask = safe_view;
                 entry.projection_gen = rec.projection_gen;
                 changed = true;
             } else if rec.rev == entry.acked_rev {
@@ -617,7 +622,7 @@ impl PeerReplicationState {
                         entry.acked_tick = rec.tick;
                         entry.acked_history = rec.history;
                         // A newer same-rev Full overwrote hidden fields on the client -> REPLACE view mask!
-                        entry.acked_view_mask = rec.sent_view;
+                        entry.acked_view_mask = safe_view;
                         entry.projection_gen = rec.projection_gen;
                         changed = true;
                     }
@@ -626,8 +631,8 @@ impl PeerReplicationState {
                     // `decode_component_from_wire`, so a newer same-rev ACK MUST replace
                     // `acked_view_mask` symmetrically instead of leaving stale wider bits behind,
                     // while stale out-of-order ACKs (`send_seq <= acked_send_seq`) never re-widen.
-                    if entry.acked_view_mask != rec.sent_view {
-                        entry.acked_view_mask = rec.sent_view;
+                    if entry.acked_view_mask != safe_view {
+                        entry.acked_view_mask = safe_view;
                         entry.projection_gen = rec.projection_gen;
                         changed = true;
                     }

@@ -434,6 +434,11 @@ fn enum_ordinals_and_custom_discriminants_obey_both_gates() {
     for bad in [[3, 2], [1, 1], [1, 4]] {
         assert_eq!(Pair::decode_shadow(&bad), Err(DecodeError::ValueOutOfRange));
     }
+    state.code = Sparse(1);
+    assert_eq!(
+        state.encode_shadow(&mut words),
+        Err(EncodeError::ValueOutOfRange)
+    );
     state.code = Sparse(4);
     assert_eq!(
         state.encode_shadow(&mut words),
@@ -757,6 +762,13 @@ fn optional_scalar_gates_and_positive_cell_origin() {
     let mut words = [u32::MAX; 14];
     Inputs::default().encode_shadow(&mut words).unwrap();
     assert_eq!(words, [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 10 << 12, 0]);
+    let schema = Inputs::component_schema().unwrap();
+    words[7] = 42;
+    let mut refs = [0];
+    assert_eq!(schema.collect_entity_refs(&words, &mut refs), Ok(0));
+    words[6] = 1;
+    assert_eq!(schema.collect_entity_refs(&words, &mut refs), Ok(1));
+    assert_eq!(refs, [42]);
     words[5] = f32::NAN.to_bits();
     assert_eq!(
         Inputs::decode_shadow(&words),

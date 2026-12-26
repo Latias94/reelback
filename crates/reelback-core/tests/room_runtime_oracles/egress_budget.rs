@@ -408,10 +408,13 @@ fn mixed_priority_group_waits_together_then_flushes_on_sleep() {
 
 #[test]
 fn full_records_can_borrow_an_mtu_and_scope_changes_pass_through_deficits() {
-    static FIELDS: [FieldDesc; 38] = [FieldDesc::new("ref", FieldKind::EntityRef); 38];
+    let fields = (0..38)
+        .map(|i| FieldDesc::new(format!("ref_{i}").leak(), FieldKind::EntityRef))
+        .collect::<Vec<_>>()
+        .leak();
     let mut schemas = SchemaTable::new();
     let component = schemas
-        .register(ComponentSchema::new("Links", 1, &FIELDS).unwrap())
+        .register(ComponentSchema::new("Links", 1, fields).unwrap())
         .unwrap();
     let mut room = Room::with_schema(
         1,
@@ -616,4 +619,286 @@ fn token_deficit_still_flushes_sleep_and_view_upgrade_with_atomic_group() {
     assert!(sent > 0, "sleep transition must bypass token deficit");
     assert!(room.updates.get(&a).copied().unwrap_or(0) > before_a);
     assert!(room.updates.get(&b).copied().unwrap_or(0) > before_b);
+}
+
+#[test]
+fn deficit_intersects_before_filtering_and_repairs_dropped_rest_pose() {
+    let mut room = Room::new(1, EgressBudgetConfig::cloud_wan(960));
+    room.step(1, 10);
+    room.step(2, 10);
+    let key = entity(1, 0);
+    let component = room.component;
+    let now = Timestamp::from_millis(50);
+    let _ = room.server.poll(now, POLL, &mut vec![]);
+    let sid = room.server.in_game_peers().next().unwrap().0;
+    let base = room
+        .server
+        .peer_replication(sid)
+        .unwrap()
+        .baseline(key, component)
+        .unwrap();
+    assert_eq!(base.acked_view_mask, ViewMask::PUBLIC);
+    for (tick, other) in [
+        (3, ViewMask::PUBLIC.union(ViewMask::OWNER)),
+        (4, ViewMask::OWNER),
+    ] {
+        room.server
+            .broadcast_tick(
+                CompletedTick(tick),
+                now,
+                |_, _, scope, candidates| {
+                    for id in 1..=10 {
+                        scope.push((entity(id, 0), ViewMask::ALL));
+                    }
+                    for view in [other, ViewMask::PUBLIC] {
+                        candidates.push(PriorityCandidate {
+                            entity: key,
+                            component,
+                            view,
+                            spawn_gen: 0,
+                            base_relevance: 2000,
+                        });
+                    }
+                },
+                &mut room.drops,
+            )
+            .unwrap();
+        let mut events = vec![];
+        let _ = room.clients[0].poll(now, POLL, &mut events);
+        assert!(
+            !events
+                .iter()
+                .any(|ev| matches!(ev, ClientRoomEvent::ComponentUpdated { .. }))
+        );
+        assert_eq!(
+            room.clients[0]
+                .latest_component_words(key, component)
+                .unwrap()[7],
+            0
+        );
+    }
+    for tick in [5, 6, 7] {
+        if tick != 6 {
+            room.server
+                .upsert_component(
+                    key,
+                    component,
+                    CompletedTick(tick),
+                    &pack_words([0.; 3], tick as u32, 99),
+                    true,
+                )
+                .unwrap();
+        }
+        room.capture_mut().reliable_fallback = tick == 5;
+        room.send(tick, Timestamp::from_millis(tick * 17), 10);
+        let hp = room.clients[0]
+            .latest_component_words(key, component)
+            .unwrap()[6];
+        assert_eq!(
+            hp,
+            match tick {
+                5 => 2,
+                6 => 5,
+                _ => 7,
+            }
+        );
+    }
+}
+
+#[test]
+fn a_late_join_burst_does_not_starve_the_existing_near_entity() {
+    let mut room = Room::new(1, EgressBudgetConfig::cloud_wan(500_000));
+    for tick in 1..=5 {
+        room.step(tick, 16);
+    }
+    let mut newcomers: Vec<_> = (0..8)
+        .map(|_| {
+            ClientRoom::new(
+                room.capture().inner.connect_local_client(vec![]),
+                make_schema_table().0,
+                ClientRoomConfig::default(),
+            )
+        })
+        .collect();
+    let now = Timestamp::from_millis(90);
+    let _ = room.server.poll(now, POLL, &mut vec![]);
+    for c in &mut newcomers {
+        let _ = c.poll(now, POLL, &mut vec![]);
+        c.signal_in_game().unwrap();
+    }
+    let _ = room.server.poll(now, POLL, &mut vec![]);
+    assert_eq!(room.server.in_game_peer_count(), 9);
+    room.clients.extend(newcomers);
+    let mut fresh = 0;
+    for tick in 6..=45 {
+        room.step(tick, 16);
+        if room.clients[0]
+            .latest_component_words(entity(1, 0), room.component)
+            .unwrap()[6]
+            == tick as u32
+        {
+            fresh += 1;
+        }
+    }
+    assert!(fresh >= 10);
+    assert!(
+        room.clients
+            .iter()
+            .all(|c| c.is_entity_spawned(entity(16, 0)))
+    );
+}
+
+#[test]
+fn blackout_evicts_client_history_and_recovers_after_a_300_tick_stall() {
+    let mut r = Room::with_schema(1, ServerRoomConfig::default(), make_schema_table());
+    let key = entity(1, 0);
+    r.step(1, 1);
+    r.step(2, 1);
+    let sid = r.server.in_game_peers().next().unwrap().0;
+    let _ = r.server.poll(Timestamp::from_millis(34), POLL, &mut vec![]);
+    let first = r
+        .server
+        .peer_replication(sid)
+        .unwrap()
+        .baseline(key, r.component)
+        .unwrap()
+        .acked_rev;
+    for tick in 3..=37 {
+        r.step(tick, 1);
+        let mut discarded = vec![];
+        let _ = r
+            .server
+            .mux_mut()
+            .poll(Timestamp::from_millis(tick * 17), &mut discarded, POLL);
+        assert!(discarded.iter().any(|e|matches!(e,TransportEvent::Message(m) if m.payload.first()==Some(&WIRE_TAG_FAST_ACK))));
+    }
+    assert_eq!(
+        r.server
+            .peer_replication(sid)
+            .unwrap()
+            .baseline(key, r.component)
+            .unwrap()
+            .acked_rev,
+        first
+    );
+    assert!(
+        r.clients[0]
+            .component_words_at_rev(key, r.component, first)
+            .is_none()
+    );
+    assert_eq!(
+        r.clients[0]
+            .latest_component_words(key, r.component)
+            .unwrap()[6],
+        37
+    );
+    let mut stalled = r.clients.pop().unwrap();
+    for tick in 38..=337 {
+        r.step(tick, 1);
+    }
+    let _ = stalled.poll(Timestamp::from_millis(5640), POLL, &mut vec![]);
+    r.clients.push(stalled);
+    for tick in 338..=345 {
+        r.step(tick, 1);
+    }
+    assert_eq!(
+        r.clients[0]
+            .latest_component_words(key, r.component)
+            .unwrap()[6],
+        345
+    );
+}
+
+#[test]
+fn lifecycle_budget_closes_optional_parent_refs_and_recycles_incarnations() {
+    static FIELDS: [FieldDesc; 2] = [
+        FieldDesc::new("parent_present", FieldKind::Bool),
+        FieldDesc::new("parent_value", FieldKind::EntityRef),
+    ];
+    let mut schemas = SchemaTable::new();
+    let component = schemas
+        .register(ComponentSchema::new("Links", 1, &FIELDS).unwrap())
+        .unwrap();
+    let mut r = Room::with_schema(
+        1,
+        ServerRoomConfig {
+            max_lifecycle_cmds_per_tick: 1,
+            ..Default::default()
+        },
+        (schemas, component),
+    );
+    let root = entity(1, 0);
+    let parent = entity(2, 0);
+    let old = entity(42, 0);
+    let new = entity(42, 1);
+    r.server.set_entity_parent(root, Some(parent));
+    for key in [root, parent, old] {
+        r.server
+            .upsert_component(key, component, CompletedTick(1), &[0, 42, 0], true)
+            .unwrap();
+    }
+    let dormant = entity(7, 0);
+    r.server
+        .upsert_component(dormant, component, CompletedTick(1), &[0; 3], true)
+        .unwrap();
+    r.server.despawn_entity(dormant);
+    let send = |r: &mut Room, tick| {
+        r.send(tick, Timestamp::from_millis(tick * 16), 1);
+        assert!(!r.clients[0].is_entity_spawned(dormant));
+        for (_, m) in &r.capture().packets {
+            if m.payload.first() == Some(&WIRE_TAG_SCOPE_LIFECYCLE) {
+                assert_eq!(m.payload[1..3], [1, 0]);
+            }
+        }
+    };
+    for t in 1..=4 {
+        send(&mut r, t);
+    }
+    assert!(r.clients[0].is_entity_spawned(parent));
+    assert!(!r.clients[0].is_entity_spawned(old));
+    r.server
+        .upsert_component(parent, component, CompletedTick(5), &[1, 42, 0], true)
+        .unwrap();
+    for t in 5..=7 {
+        send(&mut r, t);
+    }
+    assert!(r.clients[0].is_entity_spawned(old));
+    r.server.despawn_entity(old);
+    r.server
+        .upsert_component(new, component, CompletedTick(8), &[0; 3], true)
+        .unwrap();
+    for t in 8..=12 {
+        send(&mut r, t);
+    }
+    assert!(!r.clients[0].is_entity_spawned(old));
+    assert!(r.clients[0].is_entity_spawned(new));
+    r.server.despawn_entity(parent);
+    for t in 13..=17 {
+        send(&mut r, t);
+    }
+    assert_eq!(r.clients[0].spawned_entity_count(), 1);
+    assert!(r.clients[0].is_entity_spawned(root));
+}
+
+#[test]
+fn owner_only_component_has_no_public_words_to_inherit() {
+    static FIELDS: [FieldDesc; 1] =
+        [FieldDesc::new("secret", FieldKind::Bool).with_view(ViewMask::OWNER)];
+    let mut schemas = SchemaTable::new();
+    let component = schemas
+        .register(ComponentSchema::new("Private", 1, &FIELDS).unwrap())
+        .unwrap();
+    let mut r = Room::with_schema(1, ServerRoomConfig::default(), (schemas, component));
+    let key = entity(1, 0);
+    r.server
+        .upsert_component(key, component, CompletedTick(1), &[1], false)
+        .unwrap();
+    for t in 1..=4 {
+        r.send(t, Timestamp::from_millis(t * 16), 1);
+    }
+    assert!(
+        r.clients[0]
+            .latest_component_words(key, component)
+            .is_none_or(|w| w == [0])
+    );
 }
