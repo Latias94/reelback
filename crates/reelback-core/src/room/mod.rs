@@ -45,6 +45,8 @@ pub const WIRE_TAG_CLIENT_INPUT_BUNDLE: u8 = 0x4A; // 'J'
 /// Wire tag on `Lane::UnreliableFast` carrying server Mode B `InputAck` (`contiguous_through`,
 /// 64-bit selective bitmap, and arrival-lead `clock_error_milli` for Loop 2 dilation).
 pub const WIRE_TAG_SERVER_INPUT_ACK: u8 = 0x4E; // 'N'
+/// Lane 0 Mode B input ACK followed by a complete full-key or compact state batch.
+pub const WIRE_TAG_STATE_BATCH_WITH_INPUT_ACK: u8 = 0x55;
 /// Wire tag on `Lane::UnreliableFast` carrying client clock ping timestamp (`u64` microseconds).
 pub const WIRE_TAG_CLOCK_PING: u8 = 0x50; // 'P'
 /// Wire tag on `Lane::UnreliableFast` carrying server clock pong `(client_sent_us, server_tick)`.
@@ -92,7 +94,20 @@ pub enum PeerStage {
     InGame,
 }
 
-/// Payload pacing for state and scope broadcasts. Reliable scope changes always go through.
+/// When the server sends Mode B input acknowledgements on Lane 0.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InputAckPolicy {
+    /// Send a standalone ACK from [`ServerRoom::poll`], even without broadcasts.
+    Immediate,
+    /// Attach pending ACKs to state batches. Requires regular calls to [`ServerRoom::broadcast_tick`].
+    PiggybackOnState {
+        /// Minimum time since the last accepted ACK for a standalone fallback, in microseconds.
+        /// The first fallback is eligible immediately.
+        max_standalone_interval_us: u64,
+    },
+}
+
+/// Pace state broadcasts and account for reliable scope changes and input ACKs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EgressBudgetConfig {
     /// Aggregate bits per second shared equally by in-game peers. Zero disables this cap.
@@ -115,6 +130,8 @@ pub struct EgressBudgetConfig {
     pub priority_bypass_threshold: u32,
     /// Minimum burst capacity and reference size for telemetry-based scaling, in bytes.
     pub min_peer_datagram_bytes: usize,
+    /// Additional wire bytes charged per accepted packet, independent of the payload MTU.
+    pub per_packet_overhead_bytes: usize,
     /// Use each transport's bandwidth and loss samples to adapt that peer independently.
     pub respect_peer_telemetry: bool,
 }
@@ -134,8 +151,16 @@ impl EgressBudgetConfig {
             max_interval_multiplier: 4,
             priority_bypass_threshold: 2000,
             min_peer_datagram_bytes: 256,
+            per_packet_overhead_bytes: 0,
             respect_peer_telemetry: true,
         }
+    }
+
+    /// Include estimated transport and network headers in token and room budgets.
+    #[must_use]
+    pub const fn with_packet_overhead(mut self, bytes: usize) -> Self {
+        self.per_packet_overhead_bytes = bytes;
+        self
     }
 }
 
@@ -150,7 +175,7 @@ impl Default for EgressBudgetConfig {
 pub struct EgressBudgetStatus {
     /// Interval factor for the next broadcast, one when disabled or uncongested.
     pub room_interval_multiplier: u16,
-    /// Payload bits per second over the last 16 broadcasts (or fewer during startup).
+    /// Bits per second including configured overhead over up to 16 broadcasts.
     pub estimated_room_egress_bps: u64,
     /// Smallest active per-peer refill in bytes per tick, zero if uncapped or idle.
     pub active_peer_budget_bytes: usize,
@@ -174,6 +199,8 @@ impl Default for EgressBudgetStatus {
 pub struct ServerRoomConfig {
     /// Optional broadcast pacing and adaptive send intervals. Disabled by default.
     pub egress_budget: Option<EgressBudgetConfig>,
+    /// Delivery policy for Mode B input acknowledgements.
+    pub input_ack_policy: InputAckPolicy,
     /// Maximum state datagram size budget (clamped per peer to `PayloadLimits::max_unreliable_payload`).
     pub max_datagram_bytes: usize,
     /// Maximum `Spawn` / `Despawn` commands emitted per peer per tick (clamped to 256).
@@ -193,6 +220,18 @@ pub struct ServerRoomConfig {
 }
 
 impl ServerRoomConfig {
+    /// Enable egress pacing and piggyback input ACKs with a 50 ms standalone fallback.
+    #[must_use]
+    pub fn wan_tuned(egress_budget: EgressBudgetConfig) -> Self {
+        Self {
+            egress_budget: Some(egress_budget),
+            input_ack_policy: InputAckPolicy::PiggybackOnState {
+                max_standalone_interval_us: 50_000,
+            },
+            ..Self::default()
+        }
+    }
+
     /// Whether this build supports scoped multi-thread peer packing (`feature = "parallel"` on non-wasm).
     pub const PARALLEL_SUPPORTED: bool =
         cfg!(all(feature = "parallel", not(target_family = "wasm")));
@@ -203,6 +242,7 @@ impl Default for ServerRoomConfig {
         Self {
             max_datagram_bytes: DEFAULT_MAX_DATAGRAM_BYTES,
             egress_budget: None,
+            input_ack_policy: InputAckPolicy::Immediate,
             max_lifecycle_cmds_per_tick: 64,
             require_spawn_ack_before_state: true,
             batch_ring_record_capacity: 64,

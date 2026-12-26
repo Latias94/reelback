@@ -14,7 +14,6 @@ use super::{
     SCOPE_BATCH_HEADER_BYTES, SCOPE_DESPAWN_OR_ACK_RECORD_BYTES, SCOPE_SPAWN_RECORD_BYTES,
     SERVER_INPUT_ACK_BYTES, WIRE_TAG_APP_MESSAGE, WIRE_TAG_CLIENT_INPUT,
     WIRE_TAG_CLIENT_INPUT_BUNDLE, WIRE_TAG_FAST_ACK, WIRE_TAG_SCOPE_ACK, WIRE_TAG_SCOPE_LIFECYCLE,
-    WIRE_TAG_SERVER_INPUT_ACK,
 };
 
 pub(super) fn build_app_outbound_message(lane: Lane, payload: &[u8]) -> OutboundMessage {
@@ -295,48 +294,38 @@ pub(super) fn decode_client_input_bundle_into(
     Ok(())
 }
 
-/// Encodes a fixed 20-byte `WIRE_TAG_SERVER_INPUT_ACK` datagram for `Lane::UnreliableFast`.
+/// Write the same ACK body into a standalone packet or the prefix of a state datagram.
 pub(super) fn encode_server_input_ack(
-    contiguous_through: Option<CompletedTick>,
-    selective_bitmap: u64,
-    clock_error_milli: i16,
-) -> OutboundMessage {
-    let mut payload = Vec::with_capacity(SERVER_INPUT_ACK_BYTES);
-    payload.push(WIRE_TAG_SERVER_INPUT_ACK);
-    match contiguous_through {
-        Some(t) => {
-            payload.push(1);
-            payload.extend_from_slice(&t.get().to_le_bytes());
-        }
-        None => {
-            payload.push(0);
-            payload.extend_from_slice(&0u64.to_le_bytes());
-        }
-    }
-    payload.extend_from_slice(&selective_bitmap.to_le_bytes());
-    payload.extend_from_slice(&clock_error_milli.to_le_bytes());
-    OutboundMessage::fast_input(payload, None)
+    out: &mut [u8; SERVER_INPUT_ACK_BYTES],
+    tag: u8,
+    (contiguous, bitmap, clock_error): (Option<CompletedTick>, u64, i16),
+) {
+    let [wire_tag, has_contig, body @ ..] = out;
+    *wire_tag = tag;
+    *has_contig = u8::from(contiguous.is_some());
+    let (tick, rest) = body.split_at_mut(8);
+    let (bits, error) = rest.split_at_mut(8);
+    tick.copy_from_slice(&contiguous.map_or(0, CompletedTick::get).to_le_bytes());
+    bits.copy_from_slice(&bitmap.to_le_bytes());
+    error.copy_from_slice(&clock_error.to_le_bytes());
 }
 
-/// Decodes a fixed 20-byte `WIRE_TAG_SERVER_INPUT_ACK` datagram.
-pub(super) fn decode_server_input_ack(
+/// The caller has already matched the Lane 0 tag.
+pub(super) fn decode_server_input_ack_body(
     bytes: &[u8],
 ) -> Result<(Option<CompletedTick>, u64, i16), DecodeError> {
-    if bytes.len() != SERVER_INPUT_ACK_BYTES {
+    if bytes.len() != SERVER_INPUT_ACK_BYTES - 1 {
         return Err(DecodeError::UnexpectedEof);
     }
-    if bytes.first().copied() != Some(WIRE_TAG_SERVER_INPUT_ACK) {
-        return Err(DecodeError::SchemaMismatch);
-    }
-    let has_contig = *bytes.get(1).ok_or(DecodeError::UnexpectedEof)?;
-    let raw_contig = read_u64_le(bytes, 2)?;
+    let has_contig = *bytes.first().ok_or(DecodeError::UnexpectedEof)?;
+    let raw_contig = read_u64_le(bytes, 1)?;
     let contig = match has_contig {
         0 if raw_contig == 0 => None,
         1 => Some(CompletedTick(raw_contig)),
         _ => return Err(DecodeError::ValueOutOfRange),
     };
-    let selective_bitmap = read_u64_le(bytes, 10)?;
-    let clock_error_milli = read_u16_le(bytes, 18)? as i16;
+    let selective_bitmap = read_u64_le(bytes, 9)?;
+    let clock_error_milli = read_u16_le(bytes, 17)? as i16;
     Ok((contig, selective_bitmap, clock_error_milli))
 }
 

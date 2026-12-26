@@ -32,12 +32,13 @@ use super::wire::{
     read_u64_le,
 };
 use super::{
-    DUPLICATE_PEER_DISCONNECT_CODE, EgressBudgetConfig, EgressBudgetStatus,
+    DUPLICATE_PEER_DISCONNECT_CODE, EgressBudgetConfig, EgressBudgetStatus, InputAckPolicy,
     MAX_SCOPE_RECORDS_PER_MSG, PeerStage, SCHEMA_MISMATCH_DISCONNECT_CODE,
     SCOPE_BATCH_HEADER_BYTES, SCOPE_DESPAWN_OR_ACK_RECORD_BYTES, SCOPE_SPAWN_RECORD_BYTES,
-    ServerRoomConfig, ServerRoomEvent, WIRE_TAG_APP_MESSAGE, WIRE_TAG_CLIENT_IN_GAME,
-    WIRE_TAG_CLIENT_INPUT, WIRE_TAG_CLIENT_INPUT_BUNDLE, WIRE_TAG_CLOCK_PING, WIRE_TAG_CLOCK_PONG,
-    WIRE_TAG_FAST_ACK, WIRE_TAG_SCOPE_ACK, WIRE_TAG_SERVER_IN_GAME_ACK,
+    SERVER_INPUT_ACK_BYTES, ServerRoomConfig, ServerRoomEvent, WIRE_TAG_APP_MESSAGE,
+    WIRE_TAG_CLIENT_IN_GAME, WIRE_TAG_CLIENT_INPUT, WIRE_TAG_CLIENT_INPUT_BUNDLE,
+    WIRE_TAG_CLOCK_PING, WIRE_TAG_CLOCK_PONG, WIRE_TAG_FAST_ACK, WIRE_TAG_SCOPE_ACK,
+    WIRE_TAG_SERVER_IN_GAME_ACK, WIRE_TAG_SERVER_INPUT_ACK, WIRE_TAG_STATE_BATCH_WITH_INPUT_ACK,
 };
 
 /// Bounded server tombstone retention preventing stale host AOI lists from undoing global despawns.
@@ -155,6 +156,13 @@ impl ServerLifecycle {
 }
 
 impl ServerRoomConfig {
+    fn packet_bytes(&self, payload_len: usize) -> usize {
+        payload_len.saturating_add(
+            self.egress_budget
+                .map_or(0, |cfg| cfg.per_packet_overhead_bytes),
+        )
+    }
+
     fn peer_mtu(&self, limits: PayloadLimits) -> usize {
         self.max_datagram_bytes.min(limits.max_unreliable_payload)
     }
@@ -178,8 +186,9 @@ struct ServerPeerState {
     lifecycle_cursor: Option<EntityKey>,
     /// Server-side Mode B input jitter buffer, deduplicator, and arrival-lead clock estimator.
     input_buffer: PeerInputBuffer,
-    /// Set when a new input packet arrived and a Lane 0 `WIRE_TAG_SERVER_INPUT_ACK` should be sent.
+    /// Cleared only when the transport accepts an ACK, standalone or piggybacked.
     input_ack_dirty: bool,
+    last_input_ack_at: Option<Timestamp>,
     egress_tokens: i64,
     egress_rem_bits: u64,
     last_interval_multiplier: u16,
@@ -190,6 +199,7 @@ struct PeerWork {
     effective_interval_multiplier: u16,
     state_egress_allowed: bool,
     dispatched_bytes: usize,
+    piggybacked_input_ack: bool,
     visible_scratch: Vec<(EntityKey, ViewMask)>,
     candidates_scratch: Vec<PriorityCandidate>,
     filtered_candidates_scratch: Vec<PriorityCandidate>,
@@ -212,6 +222,7 @@ impl PeerWork {
             effective_interval_multiplier: 1,
             state_egress_allowed: true,
             dispatched_bytes: 0,
+            piggybacked_input_ack: false,
             visible_scratch: Vec::with_capacity(n),
             candidates_scratch: Vec::with_capacity(n),
             filtered_candidates_scratch: Vec::with_capacity(n),
@@ -338,6 +349,7 @@ impl ScopeDependencies {
 pub struct ServerRoom {
     config: ServerRoomConfig,
     egress: RoomEgressController,
+    pending_poll_egress_bytes: usize,
     mux: TransportMux,
     schemas: SchemaTable,
     shadow: ShadowTable,
@@ -375,6 +387,7 @@ impl ServerRoom {
         Self {
             config,
             egress: RoomEgressController::default(),
+            pending_poll_egress_bytes: 0,
             mux: TransportMux::new(),
             dependencies: ScopeDependencies::new(&schemas),
             entity_groups: BTreeMap::new(),
@@ -929,6 +942,7 @@ impl ServerRoom {
                                 lifecycle_cursor: None,
                                 input_buffer: PeerInputBuffer::new(self.config.input_buffer),
                                 input_ack_dirty: false,
+                                last_input_ack_at: None,
                                 egress_tokens: safe_mtu_tokens(self.config.peer_mtu(limits)),
                                 egress_rem_bits: 0,
                                 last_interval_multiplier: 1,
@@ -967,12 +981,20 @@ impl ServerRoom {
             }
         }
         self.transport_events_scratch = events;
-        for (&session, peer_state) in &mut self.peers {
-            if peer_state.state == ServerLifecycle::InGame && peer_state.input_ack_dirty {
-                let (contig, bitmap, err_milli) = peer_state.input_buffer.build_ack_summary();
-                let ack = encode_server_input_ack(contig, bitmap, err_milli);
-                let _ = self.mux.try_send(session, ack);
-                peer_state.input_ack_dirty = false;
+        if self.config.input_ack_policy == InputAckPolicy::Immediate {
+            for (&session, peer) in &mut self.peers {
+                if peer.state == ServerLifecycle::InGame && peer.input_ack_dirty {
+                    match peer.send_input_ack(session, &mut self.mux, now) {
+                        Ok(()) if self.config.egress_budget.is_some() => {
+                            let bytes = self.config.packet_bytes(SERVER_INPUT_ACK_BYTES);
+                            peer.spend_tokens(&self.config, bytes);
+                            self.pending_poll_egress_bytes =
+                                self.pending_poll_egress_bytes.saturating_add(bytes);
+                        }
+                        Err(SendError::WouldBlock) => outcome.has_pending_work = true,
+                        _ => {}
+                    }
+                }
             }
         }
         if self
@@ -1172,19 +1194,17 @@ impl ServerRoom {
 
         // Phase 3: the BTreeMap preserves session order for both the mux and telemetry.
         let mut batches_sent = 0;
-        let mut total_bytes = 0usize;
+        let mut total_bytes = core::mem::take(&mut self.pending_poll_egress_bytes);
         let mut result = Ok(());
         for (&session, peer) in &mut self.peers {
             if peer.state != ServerLifecycle::InGame {
                 continue;
             }
-            let dispatched = peer.dispatch(session, &mut self.mux, telemetry);
+            let dispatched = peer.dispatch(session, &mut self.mux, telemetry, &self.config, now);
             // A commit can fail after the transport has already accepted the payload.
             if self.config.egress_budget.is_some() {
                 total_bytes = total_bytes.saturating_add(peer.work.dispatched_bytes);
-                let mtu_tokens = safe_mtu_tokens(self.config.peer_mtu(peer.limits));
-                let spent = i64::try_from(peer.work.dispatched_bytes).unwrap_or(i64::MAX / 4);
-                peer.egress_tokens = peer.egress_tokens.saturating_sub(spent).max(-mtu_tokens);
+                peer.spend_tokens(&self.config, peer.work.dispatched_bytes);
             }
             match dispatched {
                 Ok(sent) => batches_sent += usize::from(sent),
@@ -1597,6 +1617,7 @@ impl PackContext<'_> {
     ) -> Result<PackedBatchSummary, ReplicationError> {
         let work = &mut peer_state.work;
         let tick = self.tick;
+        work.piggybacked_input_ack = false;
         // Filter candidates by scope readiness, bind exact `spawn_gen`, and clamp
         //    `cand.view` against the peer's authorized AOI `ViewMask` — keeping zero-view
         //    entries so packer deduplication preserves strict view intersection (`TD-03`).
@@ -1698,7 +1719,24 @@ impl PackContext<'_> {
         if work.datagram_buf.len() < peer_mtu {
             work.datagram_buf.resize(peer_mtu, 0);
         }
-        let summary = work.packer.prepare_grouped(
+        let datagram = work
+            .datagram_buf
+            .get_mut(..peer_mtu)
+            .ok_or(EncodeError::BufferFull)?;
+        let (prefix, batch) = if matches!(
+            self.config.input_ack_policy,
+            InputAckPolicy::PiggybackOnState { .. }
+        ) && peer_state.input_ack_dirty
+            && peer_mtu > SERVER_INPUT_ACK_BYTES + crate::STATE_BATCH_HEADER_BYTES
+        {
+            let (prefix, batch) = datagram
+                .split_first_chunk_mut::<SERVER_INPUT_ACK_BYTES>()
+                .ok_or(EncodeError::BufferFull)?;
+            (Some(prefix), batch)
+        } else {
+            (None, datagram)
+        };
+        let mut summary = work.packer.prepare_grouped(
             self.shadow,
             self.schemas,
             &peer_state.replication,
@@ -1710,8 +1748,8 @@ impl PackContext<'_> {
             }),
             &work.filtered_candidates_scratch,
             tick,
-            peer_mtu,
-            &mut work.datagram_buf,
+            batch.len(),
+            batch,
             |entity, component| {
                 self.component_groups
                     .get(&(entity, component))
@@ -1721,6 +1759,17 @@ impl PackContext<'_> {
             },
         )?;
 
+        if summary.record_count > 0
+            && let Some(prefix) = prefix
+        {
+            encode_server_input_ack(
+                prefix,
+                WIRE_TAG_STATE_BATCH_WITH_INPUT_ACK,
+                peer_state.input_buffer.build_ack_summary(),
+            );
+            summary.bytes_written += SERVER_INPUT_ACK_BYTES;
+            work.piggybacked_input_ack = true;
+        }
         if summary.oversized_count > 0 {
             work.events.push(TelemetryEvent::BudgetDrop {
                 lane: Lane::UnreliableFast as u8,
@@ -1798,11 +1847,38 @@ impl ServerPeerState {
         Some(steady_bytes)
     }
 
+    fn spend_tokens(&mut self, config: &ServerRoomConfig, bytes: usize) {
+        let mtu_tokens = safe_mtu_tokens(config.peer_mtu(self.limits));
+        let spent = i64::try_from(bytes).unwrap_or(i64::MAX);
+        self.egress_tokens = self.egress_tokens.saturating_sub(spent).max(-mtu_tokens);
+    }
+
+    fn send_input_ack(
+        &mut self,
+        session: SessionId,
+        mux: &mut TransportMux,
+        now: Timestamp,
+    ) -> Result<(), SendError> {
+        let mut ack = [0; SERVER_INPUT_ACK_BYTES];
+        encode_server_input_ack(
+            &mut ack,
+            WIRE_TAG_SERVER_INPUT_ACK,
+            self.input_buffer.build_ack_summary(),
+        );
+        mux.try_send(session, OutboundMessage::fast_input(ack.to_vec(), None))
+            .map_err(|rej| rej.error)?;
+        self.input_ack_dirty = false;
+        self.last_input_ack_at = Some(now);
+        Ok(())
+    }
+
     fn dispatch(
         &mut self,
         session: SessionId,
         mux: &mut TransportMux,
         telemetry: &mut impl TelemetrySink,
+        config: &ServerRoomConfig,
+        now: Timestamp,
     ) -> Result<bool, ReplicationError> {
         let work = &mut self.work;
         work.dispatched_bytes = 0;
@@ -1817,7 +1893,7 @@ impl ServerPeerState {
             let msg = OutboundMessage::reliable_ordered(payload);
             match mux.try_send(session, msg) {
                 Ok(()) => {
-                    work.dispatched_bytes = bytes;
+                    work.dispatched_bytes = config.packet_bytes(bytes);
                     for &(cmd, _) in &work.to_send_cmds_scratch {
                         let (entity, spawn_gen, is_despawn) = match cmd {
                             ScopeLifecycleCmd::Spawn {
@@ -1849,14 +1925,20 @@ impl ServerPeerState {
         for event in work.events.drain(..) {
             telemetry.on_event(event);
         }
+        let mut state_sent = false;
         if summary.record_count > 0
             && let Some(slice) = work.datagram_buf.get(..summary.bytes_written)
         {
             let msg = OutboundMessage::fast_snapshot(slice.to_vec(), None);
             match mux.try_send(session, msg) {
                 Ok(()) => {
-                    work.dispatched_bytes =
-                        work.dispatched_bytes.saturating_add(summary.bytes_written);
+                    work.dispatched_bytes = work
+                        .dispatched_bytes
+                        .saturating_add(config.packet_bytes(summary.bytes_written));
+                    if work.piggybacked_input_ack {
+                        self.input_ack_dirty = false;
+                        self.last_input_ack_at = Some(now);
+                    }
                     let _ = work
                         .packer
                         .commit_prepared(&mut self.replication, &mut self.priority)?;
@@ -1867,7 +1949,7 @@ impl ServerPeerState {
                             bits: t.bits_written,
                         });
                     }
-                    return Ok(true);
+                    state_sent = true;
                 }
                 Err(rej) => {
                     work.packer.discard_prepared();
@@ -1880,7 +1962,21 @@ impl ServerPeerState {
         } else if summary.deferred_count > 0 {
             work.packer.commit_deferred_only(&mut self.priority);
         }
-        Ok(false)
+        if self.input_ack_dirty
+            && let InputAckPolicy::PiggybackOnState {
+                max_standalone_interval_us,
+            } = config.input_ack_policy
+            && self
+                .last_input_ack_at
+                .is_none_or(|prev| now.saturating_sub(prev) >= max_standalone_interval_us)
+            && self.send_input_ack(session, mux, now).is_ok()
+        {
+            self.work.dispatched_bytes = self
+                .work
+                .dispatched_bytes
+                .saturating_add(config.packet_bytes(SERVER_INPUT_ACK_BYTES));
+        }
+        Ok(state_sent)
     }
 }
 

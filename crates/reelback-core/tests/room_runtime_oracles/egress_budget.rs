@@ -4,6 +4,8 @@ use reelback_core::{
     RejectedMessage, TelemetryEvent, TelemetrySink, TransportCapabilities, TransportTelemetry,
 };
 
+mod input_ack;
+
 const POLL: PollBudget = PollBudget {
     max_events: 4096,
     max_bytes: 4 * 1024 * 1024,
@@ -153,8 +155,8 @@ impl Room {
         self.send(tick, Timestamp::from_micros(tick * 1_000_000 / 60), count)
     }
     fn send(&mut self, tick: u64, now: Timestamp, count: u64) -> usize {
-        let _ = self.server.poll(now, POLL, &mut Vec::new());
         self.capture_mut().packets.clear();
+        let _ = self.server.poll(now, POLL, &mut Vec::new());
         let component = self.component;
         self.server
             .broadcast_tick(

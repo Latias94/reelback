@@ -187,13 +187,13 @@ pub use rollback::{
 pub use room::{
     AppMessage, AppMessageError, ClientEventRef, ClientRoom, ClientRoomConfig, ClientRoomEvent,
     ComponentUpdate, CorrectionOutcome, CorrectionPlan, DUPLICATE_PEER_DISCONNECT_CODE,
-    EgressBudgetConfig, EgressBudgetStatus, InputIngestOutcome, PeerInputBuffer,
+    EgressBudgetConfig, EgressBudgetStatus, InputAckPolicy, InputIngestOutcome, PeerInputBuffer,
     PeerInputBufferConfig, PeerStage, PredictedCorrectionResult, PredictedEntityController,
     PredictedPose, SCHEMA_MISMATCH_DISCONNECT_CODE, ServerRoom, ServerRoomConfig, ServerRoomEvent,
     SyncTier, WIRE_TAG_APP_MESSAGE, WIRE_TAG_CLIENT_IN_GAME, WIRE_TAG_CLIENT_INPUT,
     WIRE_TAG_CLIENT_INPUT_BUNDLE, WIRE_TAG_CLOCK_PING, WIRE_TAG_CLOCK_PONG, WIRE_TAG_FAST_ACK,
     WIRE_TAG_SCOPE_ACK, WIRE_TAG_SCOPE_LIFECYCLE, WIRE_TAG_SERVER_IN_GAME_ACK,
-    WIRE_TAG_SERVER_INPUT_ACK, decode_typed_app_message,
+    WIRE_TAG_SERVER_INPUT_ACK, WIRE_TAG_STATE_BATCH_WITH_INPUT_ACK, decode_typed_app_message,
 };
 pub use timeline::{
     BeforeFrame, ClockDilationController, CompletedTick, InputDelayController, RttEstimator,

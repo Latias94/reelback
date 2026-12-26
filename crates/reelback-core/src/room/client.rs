@@ -26,15 +26,16 @@ use crate::transport::{
 
 use super::baseline::{BaselineInsertOutcome, ClientBaselineRing};
 use super::wire::{
-    build_app_outbound_message, decode_scope_lifecycle_batch_into, decode_server_input_ack,
+    build_app_outbound_message, decode_scope_lifecycle_batch_into, decode_server_input_ack_body,
     encode_scope_ack_batch, encode_tagged_fast_ack, read_u64_le,
 };
 use super::{
     ClientRoomConfig, ClientRoomEvent, DEFAULT_MAX_DATAGRAM_BYTES, MAX_CLIENT_INPUT_PAYLOAD_BYTES,
     MAX_INPUT_BUNDLE_ENTRIES, MAX_SCOPE_RECORDS_PER_MSG, PeerStage, SCOPE_BATCH_HEADER_BYTES,
-    SCOPE_DESPAWN_OR_ACK_RECORD_BYTES, WIRE_TAG_APP_MESSAGE, WIRE_TAG_CLIENT_IN_GAME,
-    WIRE_TAG_CLIENT_INPUT, WIRE_TAG_CLIENT_INPUT_BUNDLE, WIRE_TAG_CLOCK_PING, WIRE_TAG_CLOCK_PONG,
-    WIRE_TAG_SCOPE_LIFECYCLE, WIRE_TAG_SERVER_IN_GAME_ACK, WIRE_TAG_SERVER_INPUT_ACK,
+    SCOPE_DESPAWN_OR_ACK_RECORD_BYTES, SERVER_INPUT_ACK_BYTES, WIRE_TAG_APP_MESSAGE,
+    WIRE_TAG_CLIENT_IN_GAME, WIRE_TAG_CLIENT_INPUT, WIRE_TAG_CLIENT_INPUT_BUNDLE,
+    WIRE_TAG_CLOCK_PING, WIRE_TAG_CLOCK_PONG, WIRE_TAG_SCOPE_LIFECYCLE,
+    WIRE_TAG_SERVER_IN_GAME_ACK, WIRE_TAG_SERVER_INPUT_ACK, WIRE_TAG_STATE_BATCH_WITH_INPUT_ACK,
 };
 
 enum ClientLifecycle {
@@ -915,7 +916,7 @@ impl<D: TransportDriver> ClientRoom<D> {
         payload: &[u8],
         out_events: &mut dyn ClientEvents,
     ) {
-        let Some(&tag) = payload.first() else {
+        let Some((&tag, body)) = payload.split_first() else {
             return;
         };
         match (lane, tag) {
@@ -1027,117 +1028,27 @@ impl<D: TransportDriver> ClientRoom<D> {
                 }
             }
             (Lane::UnreliableFast, WIRE_TAG_STATE_BATCH | WIRE_TAG_STATE_BATCH_COMPACT) => {
-                let mut budget = BudgetTracker::new(self.config.decode_budget);
-                self.missing_baselines_scratch.clear();
-                let slot_bindings = &self.slot_bindings;
-                let mut sink = ClientBatchSink {
-                    schemas: &self.schemas,
-                    spawned: &self.spawned,
-                    baselines: &mut self.baselines,
-                    pending_baseline_missing: &mut self.pending_baseline_missing,
-                    missing: &mut self.missing_baselines_scratch,
-                    out_events,
-                };
-                let decoded = if tag == WIRE_TAG_STATE_BATCH_COMPACT {
-                    decode_compact_state_batch_datagram(
-                        &self.schemas,
-                        payload,
-                        &mut budget,
-                        &mut self.decode_scratch,
-                        |slot| {
-                            slot_bindings
-                                .get(usize::from(slot.slot()))
-                                .copied()
-                                .flatten()
-                                .and_then(|(g, entity, spawn_gen)| {
-                                    (g == slot.generation()).then_some((entity, spawn_gen))
-                                })
-                        },
-                        &mut sink,
-                    )
-                } else {
-                    decode_state_batch_datagram(
-                        &self.schemas,
-                        payload,
-                        &mut budget,
-                        &mut self.decode_scratch,
-                        &mut sink,
-                    )
-                };
-                if let Ok((header, applied_mask)) = decoded {
-                    if self.last_server_tick.is_none_or(|t| header.tick > t) {
-                        self.last_server_tick = Some(header.tick);
-                        self.render_clock.observe(header.tick, now);
-                    }
-                    let initial_delay = self.initial_resync_retry_us();
-                    for idx in 0..self.missing_baselines_scratch.len() {
-                        if let Some(&key) = self.missing_baselines_scratch.get(idx)
-                            && !self.pending_baseline_missing.contains_key(&key)
-                            && self.pending_baseline_missing.len() < MAX_PENDING_BASELINE_MISSING
-                        {
-                            self.pending_baseline_missing.insert(
-                                key,
-                                BaselineRecoveryState {
-                                    next_send_at: None,
-                                    retry_delay_us: initial_delay,
-                                    paused_for_mtu: false,
-                                },
-                            );
-                        }
-                    }
-                    let _ = self.flush_pending_baseline_missing(now, out_events);
-
-                    if applied_mask != 0
-                        && let Some(session) = self.session_id()
-                        && let Ok(ack_msg) = encode_tagged_fast_ack(FastAckMessage::StateAck {
-                            batch_id: header.batch_id,
-                            applied_mask,
-                        })
-                    {
-                        let _ = self.driver.try_send(session, ack_msg);
-                    }
-                }
+                let _ = self.handle_state_batch_datagram(now, tag, payload, out_events);
             }
             (Lane::UnreliableFast, WIRE_TAG_SERVER_INPUT_ACK) => {
-                if let Ok((contig, bitmap, clock_err)) = decode_server_input_ack(payload) {
-                    // Reject out-of-order Lane 0 InputAck regression so `last_input_ack` and
-                    // `last_clock_error_milli` never move backward on reordered datagrams.
-                    let accept_clock = match self.last_input_ack {
-                        Some((prev_contig, prev_bitmap)) => {
-                            if contig < prev_contig {
-                                false
-                            } else if contig == prev_contig {
-                                let merged = prev_bitmap | bitmap;
-                                let advanced = merged != prev_bitmap;
-                                self.last_input_ack = Some((contig, merged));
-                                advanced
-                            } else {
-                                self.last_input_ack = Some((contig, bitmap));
-                                true
-                            }
-                        }
-                        None => {
-                            self.last_input_ack = Some((contig, bitmap));
-                            true
-                        }
-                    };
-                    if accept_clock {
-                        self.last_clock_error_milli = Some(clock_err);
-                    }
-                    let (eff_contig, eff_bitmap) = self.last_input_ack.unwrap_or((contig, bitmap));
-                    let base = eff_contig.map_or(0, |c| c.get().saturating_add(1));
-                    self.pending_inputs.retain(|(t, _)| {
-                        if eff_contig.is_some_and(|c| *t <= c) {
-                            return false;
-                        }
-                        if let Some(delta) = t.get().checked_sub(base)
-                            && delta < 64
-                            && ((eff_bitmap >> delta) & 1) != 0
-                        {
-                            return false;
-                        }
-                        true
-                    });
+                if let Ok((contig, bitmap, clock_err)) = decode_server_input_ack_body(body) {
+                    self.apply_server_input_ack(contig, bitmap, clock_err);
+                }
+            }
+            (Lane::UnreliableFast, WIRE_TAG_STATE_BATCH_WITH_INPUT_ACK) => {
+                if payload.len() > self.config.decode_budget.max_datagram_bytes {
+                    return;
+                }
+                // Validate both frames before advancing the input or clock frontier.
+                if let Some((ack, batch)) = body.split_at_checked(SERVER_INPUT_ACK_BYTES - 1)
+                    && let Some(&inner_tag @ (WIRE_TAG_STATE_BATCH | WIRE_TAG_STATE_BATCH_COMPACT)) =
+                        batch.first()
+                    && let Ok((contig, bitmap, clock_err)) = decode_server_input_ack_body(ack)
+                    && self
+                        .handle_state_batch_datagram(now, inner_tag, batch, out_events)
+                        .is_ok()
+                {
+                    self.apply_server_input_ack(contig, bitmap, clock_err);
                 }
             }
             (Lane::UnreliableFast, WIRE_TAG_CLOCK_PONG) => {
@@ -1183,6 +1094,131 @@ impl<D: TransportDriver> ClientRoom<D> {
             }
             _ => {}
         }
+    }
+
+    fn handle_state_batch_datagram(
+        &mut self,
+        now: Timestamp,
+        tag: u8,
+        payload: &[u8],
+        out_events: &mut dyn ClientEvents,
+    ) -> Result<(), DecodeError> {
+        let mut budget = BudgetTracker::new(self.config.decode_budget);
+        self.missing_baselines_scratch.clear();
+        let slot_bindings = &self.slot_bindings;
+        let mut sink = ClientBatchSink {
+            schemas: &self.schemas,
+            spawned: &self.spawned,
+            baselines: &mut self.baselines,
+            pending_baseline_missing: &mut self.pending_baseline_missing,
+            missing: &mut self.missing_baselines_scratch,
+            out_events,
+        };
+        let decoded = if tag == WIRE_TAG_STATE_BATCH_COMPACT {
+            decode_compact_state_batch_datagram(
+                &self.schemas,
+                payload,
+                &mut budget,
+                &mut self.decode_scratch,
+                |slot| {
+                    slot_bindings
+                        .get(usize::from(slot.slot()))
+                        .copied()
+                        .flatten()
+                        .and_then(|(g, entity, spawn_gen)| {
+                            (g == slot.generation()).then_some((entity, spawn_gen))
+                        })
+                },
+                &mut sink,
+            )
+        } else {
+            decode_state_batch_datagram(
+                &self.schemas,
+                payload,
+                &mut budget,
+                &mut self.decode_scratch,
+                &mut sink,
+            )
+        };
+        let (header, applied_mask) = decoded?;
+        if self.last_server_tick.is_none_or(|t| header.tick > t) {
+            self.last_server_tick = Some(header.tick);
+            self.render_clock.observe(header.tick, now);
+        }
+        let initial_delay = self.initial_resync_retry_us();
+        for idx in 0..self.missing_baselines_scratch.len() {
+            if let Some(&key) = self.missing_baselines_scratch.get(idx)
+                && !self.pending_baseline_missing.contains_key(&key)
+                && self.pending_baseline_missing.len() < MAX_PENDING_BASELINE_MISSING
+            {
+                self.pending_baseline_missing.insert(
+                    key,
+                    BaselineRecoveryState {
+                        next_send_at: None,
+                        retry_delay_us: initial_delay,
+                        paused_for_mtu: false,
+                    },
+                );
+            }
+        }
+        let _ = self.flush_pending_baseline_missing(now, out_events);
+
+        if applied_mask != 0
+            && let Some(session) = self.session_id()
+            && let Ok(ack_msg) = encode_tagged_fast_ack(FastAckMessage::StateAck {
+                batch_id: header.batch_id,
+                applied_mask,
+            })
+        {
+            let _ = self.driver.try_send(session, ack_msg);
+        }
+        Ok(())
+    }
+
+    fn apply_server_input_ack(
+        &mut self,
+        contig: Option<CompletedTick>,
+        bitmap: u64,
+        clock_err: i16,
+    ) {
+        // Reject out-of-order Lane 0 InputAck regression so `last_input_ack` and
+        // `last_clock_error_milli` never move backward on reordered datagrams.
+        let accept_clock = match self.last_input_ack {
+            Some((prev_contig, prev_bitmap)) => {
+                if contig < prev_contig {
+                    false
+                } else if contig == prev_contig {
+                    let merged = prev_bitmap | bitmap;
+                    let advanced = merged != prev_bitmap;
+                    self.last_input_ack = Some((contig, merged));
+                    advanced
+                } else {
+                    self.last_input_ack = Some((contig, bitmap));
+                    true
+                }
+            }
+            None => {
+                self.last_input_ack = Some((contig, bitmap));
+                true
+            }
+        };
+        if accept_clock {
+            self.last_clock_error_milli = Some(clock_err);
+        }
+        let (eff_contig, eff_bitmap) = self.last_input_ack.unwrap_or((contig, bitmap));
+        let base = eff_contig.map_or(0, |c| c.get().saturating_add(1));
+        self.pending_inputs.retain(|(t, _)| {
+            if eff_contig.is_some_and(|c| *t <= c) {
+                return false;
+            }
+            if let Some(delta) = t.get().checked_sub(base)
+                && delta < 64
+                && ((eff_bitmap >> delta) & 1) != 0
+            {
+                return false;
+            }
+            true
+        });
     }
 
     fn fail_closed(&mut self, fault_code: u16) {

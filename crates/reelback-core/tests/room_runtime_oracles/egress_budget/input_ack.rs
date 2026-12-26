@@ -1,0 +1,306 @@
+use super::*;
+use reelback_core::{
+    InputAckPolicy, STATE_BATCH_HEADER_BYTES, WIRE_TAG_SERVER_INPUT_ACK,
+    WIRE_TAG_STATE_BATCH_COMPACT, WIRE_TAG_STATE_BATCH_WITH_INPUT_ACK,
+};
+
+const ACK_BYTES: usize = 20;
+
+fn single(config: ServerRoomConfig) -> Room {
+    let mut room = Room::with_schema(1, config, make_schema_table());
+    let _ = room.clients[0].poll(Timestamp::ZERO, POLL, &mut Vec::new());
+    room.capture_mut().packets.clear();
+    room
+}
+
+fn tags(room: &Room) -> Vec<u8> {
+    room.capture()
+        .packets
+        .iter()
+        .filter(|(_, m)| m.lane == Lane::UnreliableFast)
+        .map(|(_, m)| m.payload[0])
+        .collect()
+}
+
+#[test]
+fn one_lane_zero_packet_replaces_two_and_keeps_the_same_ack_and_state() {
+    let budget = EgressBudgetConfig::cloud_wan(0).with_packet_overhead(48);
+    let mut immediate = single(ServerRoomConfig {
+        egress_budget: Some(budget),
+        ..Default::default()
+    });
+    let mut combined = single(ServerRoomConfig::wan_tuned(budget));
+    let mut costs = [0u64; 2];
+    for tick in 1..=6 {
+        for (room, cost) in [&mut immediate, &mut combined].into_iter().zip(&mut costs) {
+            // Seed contiguous receipt before the first broadcast prunes unsubmitted ticks.
+            room.clients[0]
+                .send_input(CompletedTick(tick), b"input")
+                .unwrap();
+            room.step(tick, 1);
+            for (_, msg) in &room.capture().packets {
+                *cost += msg.payload.len() as u64 + 48;
+            }
+            let window = tick * 1_000_000 / 60;
+            assert_eq!(
+                room.server.egress_status().estimated_room_egress_bps,
+                *cost * 8_000_000 / window
+            );
+        }
+        if tick == 1 {
+            continue;
+        }
+        assert_eq!(
+            tags(&immediate),
+            [WIRE_TAG_SERVER_INPUT_ACK, WIRE_TAG_STATE_BATCH_COMPACT]
+        );
+        assert_eq!(tags(&combined), [WIRE_TAG_STATE_BATCH_WITH_INPUT_ACK]);
+        let packets = &immediate.capture().packets;
+        let datagram = &combined.capture().packets[0].1.payload;
+        assert_eq!(datagram[0], 0x55);
+        assert_eq!(&datagram[1..ACK_BYTES], &packets[0].1.payload[1..]);
+        assert_eq!(&datagram[ACK_BYTES..], packets[1].1.payload.as_slice());
+        let client = &combined.clients[0];
+        assert_eq!(client.pending_input_count(), 0);
+        assert_eq!(client.last_clock_error_milli(), Some(1000));
+        assert_eq!(
+            client
+                .latest_component_words(entity(1, 0), combined.component)
+                .unwrap()[6],
+            tick as u32
+        );
+        assert_eq!(costs[0] - costs[1], (tick - 1) * 48);
+    }
+}
+
+#[test]
+fn token_paced_state_still_allows_rate_limited_ack_feedback() {
+    let mut room = single(ServerRoomConfig {
+        max_datagram_bytes: 120,
+        ..ServerRoomConfig::wan_tuned(EgressBudgetConfig::cloud_wan(1).with_packet_overhead(40))
+    });
+    room.step(1, 1);
+    for tick in 2..=5 {
+        room.clients[0]
+            .send_input(CompletedTick(tick), b"x")
+            .unwrap();
+        room.step(tick, 1);
+        match tick {
+            2 => assert_eq!(tags(&room), [WIRE_TAG_STATE_BATCH_WITH_INPUT_ACK]),
+            3 | 4 => assert!(tags(&room).is_empty()),
+            _ => assert_eq!(tags(&room), [WIRE_TAG_SERVER_INPUT_ACK]),
+        }
+    }
+    assert_eq!(room.clients[0].pending_input_count(), 0);
+    assert_eq!(room.server.egress_status().throttled_ticks, 3);
+    assert_eq!(room.updates[&entity(1, 0)], 1);
+}
+
+#[test]
+fn dynamic_mtu_includes_the_prefix_and_tiny_packets_fall_back() {
+    for mtu in [ACK_BYTES + STATE_BATCH_HEADER_BYTES, 80] {
+        let mut room = single(ServerRoomConfig::wan_tuned(EgressBudgetConfig::default()));
+        room.step(1, 10);
+        let sid = room.clients[0].session_id().unwrap();
+        assert!(room.capture_mut().inner.set_payload_limits(
+            sid,
+            PayloadLimits {
+                max_unreliable_payload: mtu,
+                ..Default::default()
+            }
+        ));
+        room.clients[0].send_input(CompletedTick(2), b"x").unwrap();
+        room.step(2, 10);
+        assert!(
+            room.capture()
+                .packets
+                .iter()
+                .all(|(_, msg)| msg.payload.len() <= mtu)
+        );
+        if mtu == 80 {
+            assert_eq!(tags(&room), [WIRE_TAG_STATE_BATCH_WITH_INPUT_ACK]);
+            assert!((1..10).contains(&room.updates.len()));
+        } else {
+            assert!(tags(&room).contains(&WIRE_TAG_SERVER_INPUT_ACK));
+        }
+        assert_eq!(room.clients[0].pending_input_count(), 0);
+    }
+}
+
+#[test]
+fn malformed_envelopes_cannot_apply_either_half_of_a_full_key_batch() {
+    let mut room = single(ServerRoomConfig::default());
+    room.step(1, 1);
+    let (session, _) = room.server.in_game_peers().next().unwrap();
+    let key = entity(1, 0);
+    let mut frame = vec![0x55, 1];
+    frame.extend_from_slice(&2u64.to_le_bytes());
+    frame.extend_from_slice(&0u64.to_le_bytes());
+    frame.extend_from_slice(&(-1234i16).to_le_bytes());
+    frame.resize(512, 0);
+    let summary = MtuStateDatagramPacker::new()
+        .prepare_for_peer(
+            room.server.shadow(),
+            room.server.schemas(),
+            room.server.peer_replication(session).unwrap(),
+            &mut PriorityAccumulator::new(),
+            &[PriorityCandidate {
+                entity: key,
+                component: room.component,
+                view: ViewMask::PUBLIC,
+                base_relevance: 1,
+                spawn_gen: 1,
+            }],
+            CompletedTick(2),
+            512 - ACK_BYTES,
+            &mut frame[ACK_BYTES..],
+        )
+        .unwrap();
+    assert_eq!(summary.record_count, 1);
+    frame.truncate(ACK_BYTES + summary.bytes_written);
+    assert_eq!(frame[ACK_BYTES], WIRE_TAG_STATE_BATCH);
+    room.clients[0].send_input(CompletedTick(2), b"x").unwrap();
+    let deliver = |room: &mut Room, payload| {
+        room.server
+            .mux_mut()
+            .try_send(session, OutboundMessage::fast_snapshot(payload, None))
+            .unwrap();
+        let _ = room.clients[0].poll(Timestamp::from_millis(40), POLL, &mut Vec::new());
+    };
+    let mut invalid = vec![
+        frame[..19].to_vec(),
+        frame[..20].to_vec(),
+        frame[..frame.len() - 1].to_vec(),
+    ];
+    for (offset, value) in [(1, 2), (20, 0x55), (21, 0)] {
+        let mut bad = frame.clone();
+        bad[offset] = value;
+        invalid.push(bad);
+    }
+    for payload in invalid {
+        deliver(&mut room, payload);
+        let client = &room.clients[0];
+        assert_eq!(client.last_input_ack(), None);
+        assert_eq!(client.last_clock_error_milli(), None);
+        assert_eq!(client.pending_input_count(), 1);
+        assert_eq!(client.latest_component_words(key, room.component), None);
+    }
+    deliver(&mut room, frame);
+    let client = &room.clients[0];
+    assert_eq!(client.last_input_ack(), Some((Some(CompletedTick(2)), 0)));
+    assert_eq!(client.last_clock_error_milli(), Some(-1234));
+    assert_eq!(client.pending_input_count(), 0);
+    assert!(client.latest_component_words(key, room.component).is_some());
+}
+
+#[test]
+fn idle_ack_retries_after_would_block_and_observes_the_last_accepted_send() {
+    let mut room = single(ServerRoomConfig::wan_tuned(EgressBudgetConfig::default()));
+    room.clients[0].send_input(CompletedTick(1), b"x").unwrap();
+    room.capture_mut().reject_state = true;
+    assert_eq!(room.send(1, Timestamp(1000), 0), 0);
+    assert_eq!(room.server.egress_status().estimated_room_egress_bps, 0);
+    room.capture_mut().reject_state = false;
+    assert_eq!(room.send(2, Timestamp(2000), 0), ACK_BYTES);
+    assert_eq!(tags(&room), [WIRE_TAG_SERVER_INPUT_ACK]);
+    room.clients[0].send_input(CompletedTick(2), b"y").unwrap();
+    assert_eq!(room.send(3, Timestamp(51_999), 0), 0);
+    assert_eq!(room.clients[0].pending_input_count(), 1);
+    assert_eq!(room.send(4, Timestamp(52_000), 0), ACK_BYTES);
+    assert_eq!(room.clients[0].pending_input_count(), 0);
+    assert_eq!(room.send(5, Timestamp(102_000), 0), 0);
+}
+
+#[test]
+fn blocked_piggyback_retries_without_another_input_and_resets_fallback_timer() {
+    let mut room = single(ServerRoomConfig::wan_tuned(EgressBudgetConfig::default()));
+    room.step(1, 1);
+    room.clients[0].send_input(CompletedTick(2), b"x").unwrap();
+    room.capture_mut().reject_state = true;
+    assert_eq!(room.step(2, 1), 0);
+    assert_eq!(room.clients[0].pending_input_count(), 1);
+    room.capture_mut().reject_state = false;
+    room.step(3, 1);
+    assert_eq!(tags(&room), [WIRE_TAG_STATE_BATCH_WITH_INPUT_ACK]);
+    room.clients[0].send_input(CompletedTick(4), b"y").unwrap();
+    room.send(4, Timestamp(99_999), 0);
+    assert!(tags(&room).is_empty());
+    room.send(5, Timestamp(100_000), 0);
+    assert_eq!(tags(&room), [WIRE_TAG_SERVER_INPUT_ACK]);
+}
+
+#[test]
+fn standalone_costs_include_overhead_once_per_accepted_packet_and_drain_tokens() {
+    for immediate in [true, false] {
+        for overhead in [0, 60] {
+            let budget = EgressBudgetConfig::cloud_wan(480).with_packet_overhead(overhead);
+            let mut config = ServerRoomConfig::wan_tuned(budget);
+            config.max_datagram_bytes = 64;
+            if immediate {
+                config.input_ack_policy = InputAckPolicy::Immediate;
+            }
+            let mut room = single(config);
+            room.clients[0].send_input(CompletedTick(1), b"x").unwrap();
+            if immediate {
+                room.capture_mut().reject_state = true;
+                let _ = room.server.poll(Timestamp::ZERO, POLL, &mut Vec::new());
+                assert!(tags(&room).is_empty());
+                room.capture_mut().reject_state = false;
+                let _ = room.server.poll(Timestamp::ZERO, POLL, &mut Vec::new());
+                assert_eq!(tags(&room), [WIRE_TAG_SERVER_INPUT_ACK]);
+                room.clients[0].send_input(CompletedTick(2), b"y").unwrap();
+            }
+            room.send(1, Timestamp::ZERO, 0);
+            assert_eq!(tags(&room), [WIRE_TAG_SERVER_INPUT_ACK]);
+            let bytes = (ACK_BYTES + overhead) as u64 * if immediate { 2 } else { 1 };
+            assert_eq!(
+                room.server.egress_status().estimated_room_egress_bps,
+                bytes * 8_000_000 / 16_666
+            );
+            assert_eq!(room.send(2, Timestamp::ZERO, 0), 0);
+            let status = room.server.egress_status();
+            assert_eq!(status.estimated_room_egress_bps, bytes * 8_000_000 / 33_332);
+            assert_eq!(status.throttled_ticks > 0, overhead > 0);
+        }
+    }
+}
+
+#[cfg(feature = "parallel")]
+#[test]
+fn piggybacks_are_bit_identical_across_twenty_peers() {
+    let build = |parallel_peer_threshold| {
+        Room::with_schema(
+            20,
+            ServerRoomConfig {
+                parallel_peer_threshold,
+                parallel_max_threads: 4,
+                ..ServerRoomConfig::wan_tuned(
+                    EgressBudgetConfig::cloud_wan(800_000).with_packet_overhead(48),
+                )
+            },
+            make_schema_table(),
+        )
+    };
+    let (mut serial, mut parallel) = (build(usize::MAX), build(16));
+    for tick in 1..=20 {
+        for room in [&mut serial, &mut parallel] {
+            if tick > 1 {
+                for (i, client) in room.clients.iter_mut().enumerate() {
+                    client
+                        .send_input(CompletedTick(tick + i as u64 % 3), b"x")
+                        .unwrap();
+                }
+            }
+            room.step(tick, 6);
+        }
+        if tick == 2 {
+            assert_eq!(tags(&serial), [WIRE_TAG_STATE_BATCH_WITH_INPUT_ACK; 20]);
+        }
+        assert_eq!(serial.capture().packets, parallel.capture().packets);
+        assert_eq!(
+            serial.server.egress_status(),
+            parallel.server.egress_status()
+        );
+    }
+    assert_eq!(serial.updates, parallel.updates);
+}
