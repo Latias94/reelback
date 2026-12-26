@@ -24,6 +24,8 @@ function stream() {
   const io = {
     writes: [], cancelled: false, aborted: false,
     feed: hex => controller.enqueue(bytes(hex)),
+    end: () => controller.close(),
+    reset: () => controller.error(new Error('stream reset')),
     readable: new ReadableStream({
       start(c) { controller = c; },
       cancel() { io.cancelled = true; },
@@ -165,36 +167,90 @@ test('remote close preserves WebTransport closeCode', async () => {
   ]);
 });
 
-function socketFixture(url = 'ws://example.test', transport) {
+test('WT post-connect rejection is a typed ordered control frame independent of data credits', async () => {
+  for (const reason of ['', 'c3a9', '61'.repeat(256)]) {
+    const f = fixture();
+    await f.connected;
+    f.streams[0].feed(data);
+    const length = (3 + reason.length / 2).toString(16).padStart(8, '0');
+    f.streams[0].feed(length + '035343' + reason);
+    await settle();
+    assert.deepEqual(f.of('message').map(m => hex(m.payload)), ['abcd']);
+    assert.deepEqual(f.of('disconnected'), [{ type: 'disconnected', kind: 'auth_rejected', code: 0x5343 }]);
+  }
+});
+
+test('WT rejects malformed and wrong-lane post-connect rejection frames', async () => {
+  for (const [index, frame] of [[0, '000000020353'], [0, '00000004035343ff'],
+    [0, reject(257)], [1, '00000003035343']]) {
+    const f = fixture();
+    await f.connected;
+    f.streams[index].feed(frame);
+    await settle();
+    assert.deepEqual(f.of('disconnected').map(m => m.kind), ['transport_fault']);
+  }
+});
+
+test('WT stream EOF and reset let the transport close reason win for up to 25 ms', async () => {
+  for (const [action, info, kind, code, fallback, faultCode] of [
+    ['end', { reason: 'AUTH:409' }, 'auth_rejected', 409, 'remote_close', 0],
+    ['reset', { closeCode: 7 }, 'remote_close', 7, 'transport_fault', 12],
+  ]) {
+    for (const timeout of [false, true]) {
+      const f = fixture();
+      await f.connected;
+      f.streams[1][action]();
+      await settle();
+      f.advance(24);
+      assert.equal(f.of('disconnected').length, 0);
+      if (timeout) f.advance(1);
+      f.resolveClosed(info);
+      await settle();
+      f.advance(100);
+      assert.deepEqual(f.of('disconnected'), [{ type: 'disconnected',
+        kind: timeout ? fallback : kind, code: timeout ? faultCode : code }]);
+    }
+  }
+});
+
+function socketFixture({ url = 'ws://example.test', transport, openAt = 0, maxOutboundCommands } = {}) {
   const posted = [], writes = [], closes = [];
   const ws = {
     bufferedAmount: 0,
     send(frame) { writes.push(hex(frame)); },
     close(code) { closes.push(code); },
   };
-  let expire;
+  let expire, tick, delayMs, now = 0, selfCloses = 0;
   const { dispatch } = createWorkerRuntime({
+    closeSelf() { selfCloses++; },
+    nowMs: () => now,
     createWebSocket(target) { assert.equal(target, url); return ws; },
     postMessage(msg, transfer = []) {
       if (msg.type === 'message') assert.equal(transfer[0], msg.payload);
       posted.push(structuredClone(msg, { transfer }));
     },
-    setTimeout(fn) { expire = fn; return 1; },
+    setTimeout(fn, delay) { expire = fn; delayMs = delay; return 1; },
     clearTimeout() { expire = undefined; },
+    setInterval(fn, delay) { assert.equal(delay, 10); tick = fn; return 2; },
+    clearInterval() { tick = undefined; },
   });
-  dispatch({ type: 'connect', url, transport, initialRxCredits: 1, preferredBulkChunk: 16,
+  dispatch({ type: 'connect', url, transport, maxOutboundCommands,
+    handshakeTimeoutMs: 100, initialRxCredits: 1, preferredBulkChunk: 16,
     maxReliable: 65536, maxUnreliable: 1200, wsBackpressureBytes: 1024, authPayload: bytes('abcd').buffer });
   assert.equal(ws.binaryType, 'arraybuffer');
+  now = openAt;
   ws.onopen();
-  assert.deepEqual(writes, [wsRequest]);
+  assert.deepEqual(writes, openAt >= 100 ? [] : [wsRequest]);
   return { ws, posted, writes, closes, dispatch, expire: () => expire?.(),
+    setNow(ms) { now = ms; }, get tick() { return tick; }, get delayMs() { return delayMs; },
+    get selfCloses() { return selfCloses; },
     feed: frame => ws.onmessage({ data: bytes(frame).buffer }),
     send: (lane, snapshot) => dispatch({ type: 'send', lane, isReplaceableSnapshot: snapshot, payload: bytes('abcd').buffer }),
     of: type => posted.filter(m => m.type === type) };
 }
 
 test('WS native binary frames, clamped negotiation and shared reliable FIFO', async () => {
-  const f = socketFixture('wss://example.test');
+  const f = socketFixture({ url: 'wss://example.test' });
   f.feed(wsOk);
   f.expire();
   assert.deepEqual(f.posted, [{ type: 'connected', bulkStreams: 1, maxReliable: 65536,
@@ -226,7 +282,7 @@ test('WS sheds only replaceable fast snapshots and flushes the latest hidden pay
   f.ws.bufferedAmount = 0;
   f.dispatch({ type: 'visibility', hidden: true });
   await f.send(0, true);
-  for (const n of ['01','02','03']) f.feed('100000' + n);
+  for (const n of ['01','02','03']) f.feed('100001' + n);
   assert.equal(f.of('hidden_coalesced').length, 1);
   assert.equal(f.of('message').length, 0);
   f.dispatch({ type: 'visibility', hidden: false });
@@ -234,6 +290,160 @@ test('WS sheds only replaceable fast snapshots and flushes the latest hidden pay
   assert.deepEqual(f.writes, [wsRequest, '100000abcd', '100101abcd']);
   assert.equal(f.of('app_drop').length, 2);
   assert.deepEqual(f.of('tx_ack').map(m => m.delivered), [false, true, true, false]);
+});
+
+test('WS graceful close drains ordered messages with one credit before disconnecting', async () => {
+  for (const [close, kind, code] of [[{ code: 1000 }, 'remote_close', 0],
+    [{ code: 4900, reason: 'AUTH:409' }, 'auth_rejected', 409]]) {
+    const f = socketFixture();
+    f.feed(wsOk);
+    f.feed('10020001');
+    f.feed('10020002');
+    f.ws.onclose(close);
+    assert.deepEqual(f.posted.map(m => m.type), ['connected', 'message']);
+    await f.send(2, false);
+    assert.deepEqual(f.of('tx_ack').map(m => m.delivered), [false]);
+    f.dispatch({ type: 'rx_credit', count: 1 });
+    f.expire();
+    assert.deepEqual(f.of('message').map(m => [m.lane, hex(m.payload)]), [[2, '01'], [2, '02']]);
+    assert.deepEqual(f.of('disconnected'), [{ type: 'disconnected', kind, code }]);
+    assert.equal(f.posted.at(-1).type, 'disconnected');
+  }
+});
+
+test('WS drain is bounded and faults or local disconnect terminate immediately', () => {
+  for (const mode of ['timeout', 'fault', 'local']) {
+    const f = socketFixture();
+    f.feed(wsOk);
+    f.feed(wsFrames[2]);
+    f.feed(wsFrames[1]);
+    f.ws.onclose({ code: mode === 'fault' ? 1006 : 1000 });
+    if (mode === 'timeout') {
+      assert.equal(f.delayMs, 5000);
+      f.expire();
+    }
+    if (mode === 'local') f.dispatch({ type: 'disconnect', code: 7 });
+    f.dispatch({ type: 'rx_credit', count: 1 });
+    assert.equal(f.of('message').length, 1);
+    assert.deepEqual(f.of('disconnected').map(m => m.kind),
+      [{ timeout: 'remote_close', fault: 'transport_fault', local: 'local_close' }[mode]]);
+  }
+});
+
+test('WS saturated sends hold credits until handed to the socket in FIFO order', async () => {
+  const f = socketFixture();
+  f.feed(wsOk);
+  const limit = 256 * 1024;
+  f.ws.bufferedAmount = limit;
+  await f.send(2, false);
+  await f.send(1, false);
+  assert.deepEqual(f.of('tx_ack'), []);
+  f.tick();
+  assert.deepEqual(f.writes, [wsRequest]);
+  f.ws.bufferedAmount = 0;
+  await f.send(0, false);
+  await f.send(0, true);
+  assert.deepEqual(f.of('app_drop'), [{ type: 'app_drop', count: 1 }]);
+  assert.deepEqual(f.of('tx_ack').map(m => m.delivered), [false]);
+  const send = f.ws.send;
+  f.ws.send = frame => { send(frame); f.ws.bufferedAmount += frame.length; };
+  f.ws.bufferedAmount = limit - 1;
+  f.tick();
+  assert.deepEqual(f.writes, [wsRequest, wsFrames[2]]);
+  assert.equal(f.of('tx_ack').length, 2);
+  f.ws.bufferedAmount = 0;
+  f.tick();
+  assert.deepEqual(f.writes, [wsRequest, wsFrames[2], wsFrames[1], '100000abcd']);
+  assert.deepEqual(f.of('tx_ack').map(m => [m.lane, m.delivered]), [[0,false],[2,true],[1,true],[0,true]]);
+  assert.equal(f.tick, undefined);
+  f.ws.bufferedAmount = limit;
+  await f.send(1, false);
+  f.ws.onclose({ code: 1000 });
+  assert.equal(f.tick, undefined);
+  assert.equal(f.of('tx_ack').at(-1).delivered, false);
+});
+
+test('WS never confirms unsent frames on queue overflow, send failure or socket shutdown', async () => {
+  for (const mode of ['overflow', 'error', 'closing']) {
+    const f = socketFixture({ maxOutboundCommands: 2 });
+    f.feed(wsOk);
+    f.ws.bufferedAmount = 256 * 1024;
+    await f.send(2, false);
+    await f.send(1, false);
+    assert.equal(f.of('tx_ack').length, 0);
+    if (mode === 'overflow') {
+      await f.send(2, false);
+    } else {
+      if (mode === 'closing') f.ws.readyState = 2;
+      else f.ws.send = () => { throw new Error('send failed'); };
+      f.ws.bufferedAmount = 0;
+      f.tick();
+    }
+    assert.equal(f.tick, undefined);
+    assert.deepEqual(f.writes, [wsRequest]);
+    assert.equal(f.of('tx_ack').length, mode === 'overflow' ? 3 : 2);
+    assert.ok(f.of('tx_ack').every(m => m.delivered === false));
+    if (mode === 'closing') f.ws.onclose({ code: 1000 });
+    assert.deepEqual(f.of('disconnected').map(m => m.code),
+      [{ overflow: 22, error: 10, closing: 0 }[mode]]);
+  }
+});
+
+test('WS hidden fast controls drain FIFO ahead of the latest replaceable snapshot', () => {
+  for (const ackWhileHidden of [true, false]) {
+    const f = socketFixture();
+    f.feed(wsOk);
+    f.feed('10000100');
+    f.dispatch({ type: 'visibility', hidden: true });
+    f.feed('10000001');
+    f.feed('10000102');
+    f.feed('10000003');
+    f.feed('10000104');
+    if (ackWhileHidden) f.dispatch('fast_ack');
+    assert.equal(f.of('message').length, 1);
+    f.dispatch({ type: 'visibility', hidden: false });
+    if (!ackWhileHidden) f.dispatch('fast_ack');
+    f.dispatch('fast_ack');
+    f.dispatch('fast_ack');
+    assert.deepEqual(f.of('message').map(m => hex(m.payload)), ['00', '01', '03', '04']);
+  }
+});
+
+test('WS fast control overflow keeps the bounded FIFO and batches drop telemetry', () => {
+  const f = socketFixture();
+  f.feed(wsOk);
+  for (let i = 0; i < 9; i++) f.feed('1000000' + i);
+  assert.equal(f.posted.length, 2);
+  for (let i = 0; i < 5; i++) f.dispatch('fast_ack');
+  assert.deepEqual(f.of('message').map(m => hex(m.payload)), ['00', '01', '02', '03', '04']);
+  assert.deepEqual(f.of('app_drop'), [{ type: 'app_drop', count: 4 }]);
+});
+
+test('WS absolute handshake deadline wins even when timer callback is delayed', () => {
+  const lateOpen = socketFixture({ openAt: 100 });
+  assert.deepEqual(lateOpen.posted, [{ type: 'disconnected', kind: 'timed_out', code: 0 }]);
+  const f = socketFixture();
+  f.setNow(101);
+  f.feed(wsOk);
+  assert.deepEqual(f.posted, [{ type: 'disconnected', kind: 'timed_out', code: 0 }]);
+});
+
+test('WS local close preserves code and self-terminates once on close or timeout', () => {
+  for (const timeout of [true, false]) {
+    const f = socketFixture();
+    f.feed(wsOk);
+    f.dispatch({ type: 'disconnect', code: 7 });
+    assert.deepEqual(f.closes, [4007]);
+    assert.equal(f.selfCloses, 0);
+    assert.equal(f.delayMs, 250);
+    if (timeout) f.expire();
+    else f.ws.onclose({ code: 4007 });
+    assert.equal(f.selfCloses, 1);
+    f.ws.onclose({ code: 4007 });
+    f.expire();
+    assert.equal(f.selfCloses, 1);
+    assert.deepEqual(f.of('disconnected'), [{ type: 'disconnected', kind: 'local_close', code: 7 }]);
+  }
 });
 
 test('WS rejection, deadline and invalid wire messages terminate exactly once', () => {
@@ -287,7 +497,7 @@ test('WS RFC 6455 and application close mapping', () => {
     assert.deepEqual(f.posted, [{ type: 'disconnected', kind, code: expected }]);
   }
   for (const [code, expected] of [[0,1000], [1,4001], [999,4999], [1000,1000]]) {
-    const f = socketFixture('https://example.test', 'websocket');
+    const f = socketFixture({ url: 'https://example.test', transport: 'websocket' });
     f.feed(wsOk);
     f.dispatch({ type: 'disconnect', code });
     assert.deepEqual(f.closes, [expected]);

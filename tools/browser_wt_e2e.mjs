@@ -1,5 +1,7 @@
 #!/usr/bin/env node
-// Real Headless Chromium <-> Native Rust WebTransport and WebSocket 3-Lane E2E Verification.
+// Worker protocol-level E2E across WebTransport and WebSocket in real Headless Chromium.
+// The page drives the Worker directly and selects fallback candidates in JavaScript.
+// The Wasm drivers and Rust fallback policy are outside the scope of this test.
 //
 // Uses zero external npm dependencies (Node.js 22+ built-in WebSocket + fetch + Chrome DevTools Protocol).
 // Verifies:
@@ -10,7 +12,7 @@
 //    - Lane 0 (`UnreliableFast`): QUIC datagrams
 //    - Lane 1 (`ReliableBulk`): 32 KiB payload over fixed long-lived bulk stream pool
 //    - Lane 2 (`ReliableOrdered`): ordered control messages
-// 4. Dead QUIC endpoint -> WS fallback, post-connect auth rejection and normal close.
+// 4. Dead QUIC endpoint -> WS fallback, post-connect auth rejection and normal close on both transports.
 
 import { spawn } from "node:child_process";
 import fs from "node:fs";
@@ -97,7 +99,7 @@ async function runBrowserTest({ wt_url, cert_url, dead_wt_url, ws_url }) {
       const event = await handshake;
       const pinned = options?.url === url && options.allowPooling === false && options.hasHashes;
       if (event.type === "connected") {
-        if (wt) result.allowPoolingForcedFalse = pinned;
+        if (wt) result.allowPoolingForcedFalse = (result.allowPoolingForcedFalse ?? true) && pinned;
         return { ...event, url };
       }
       if (!pinned || !["transport_fault", "timed_out"].includes(event.kind)) {
@@ -123,6 +125,11 @@ async function runBrowserTest({ wt_url, cert_url, dead_wt_url, ws_url }) {
     }));
     return { fastEchoOk, bulkEchoOk, orderedEchoOk };
   }
+  function triggerAuthReject() {
+    const rejected = waitFor("disconnected");
+    send(2, encode("trigger-auth-reject"));
+    return rejected;
+  }
   async function close(code) {
     const closing = waitFor("disconnected");
     worker.postMessage({ type: "disconnect", code });
@@ -136,12 +143,13 @@ async function runBrowserTest({ wt_url, cert_url, dead_wt_url, ws_url }) {
     Object.assign(result, await echoes());
     result.cleanCloseOk = await close(0);
 
+    await dial([wt_url]);
+    result.wtAuthClose = await triggerAuthReject();
+
     const ws = await dial([dead_wt_url, ws_url]);
     result.fallbackOk = ws.url === ws_url && ws.bulkStreams === 1 && ws.maxUnreliable === 1200;
     result.ws = await echoes();
-    const rejected = waitFor("disconnected");
-    send(2, encode("trigger-auth-reject"));
-    result.authClose = await rejected;
+    result.wsAuthClose = await triggerAuthReject();
 
     await dial([ws_url]);
     // Keep the Worker alive until the socket has finished closing on the wire.
@@ -327,7 +335,7 @@ async function main() {
         if (probe.result && probe.result.value === true) break;
         await new Promise((r) => setTimeout(r, 50));
       }
-      console.log("[3/4] Running WebTransport and WT -> WS fallback E2E inside real Chromium Dedicated Worker...");
+      console.log("[3/4] Running Chromium Worker protocol-level E2E across WT and WS...");
       const evalRes = await cdpPage.send("Runtime.evaluate", {
         expression: "window.__runE2E()",
         awaitPromise: true,
@@ -349,21 +357,22 @@ async function main() {
         ["Lane 0 UnreliableFast datagram echo", res.fastEchoOk === true],
         ["Lane 1 ReliableBulk 32 KiB stream echo", res.bulkEchoOk === true],
         ["Lane 2 ReliableOrdered stream echo", res.orderedEchoOk === true],
-        ["clean close", res.cleanCloseOk === true],
-        ["Dead WT -> WS automatic fallback", Boolean(res.deadWtFailure) && res.fallbackOk],
+        ["WT clean close", res.cleanCloseOk === true],
+        ["WT post-connect AuthRejected(0x5343)", res.wtAuthClose.kind === "auth_rejected" && res.wtAuthClose.code === 21315],
+        ["Dead WT -> WS fallback driven by the page", Boolean(res.deadWtFailure) && res.fallbackOk],
         ["WS Lane 0 fast echo", res.ws.fastEchoOk],
         ["WS Lane 1 bulk 32 KiB echo", res.ws.bulkEchoOk],
         ["WS Lane 2 ordered echo", res.ws.orderedEchoOk],
-        ["WS post-connect AuthRejected(0x5343)", res.authClose.kind === "auth_rejected" && res.authClose.code === 21315],
+        ["WS post-connect AuthRejected(0x5343)", res.wsAuthClose.kind === "auth_rejected" && res.wsAuthClose.code === 21315],
         ["WS clean close confirmed by native peer", res.ws.cleanCloseOk && exit === 0],
       ];
-      let failed = false;
+      let passed = 0;
       for (const [label, ok] of checks) {
         console.log(`  [${ok ? "PASS" : "FAIL"}] ${label}`);
-        if (!ok) failed = true;
+        if (ok) passed++;
       }
-      if (failed) throw new Error("browser checks failed, harness exit " + exit + " " + harnessStderr);
-      console.log("browser_wt_e2e.mjs: OK (real Headless Chromium <-> Native WT and WS fallback passed)");
+      console.log(`Chromium Worker protocol-level E2E across WT and WS passed ${passed}/${checks.length} checks`);
+      if (passed !== checks.length) throw new Error("browser checks failed, harness exit " + exit + " " + harnessStderr);
     } finally {
       if (cdpPage) cdpPage.close();
       if (cdpBrowser) cdpBrowser.close();
