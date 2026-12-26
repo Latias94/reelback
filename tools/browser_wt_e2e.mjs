@@ -317,8 +317,16 @@ async function main() {
       await cdpPage.send("Page.enable");
       await cdpPage.send("Runtime.enable");
 
-      // Wait briefly for page script definition, then invoke window.__runE2E().
-      await new Promise((r) => setTimeout(r, 400));
+      // Wait until the page script defines window.__runE2E() instead of a fixed sleep.
+      const readyDeadline = Date.now() + 10000;
+      while (Date.now() < readyDeadline) {
+        const probe = await cdpPage.send("Runtime.evaluate", {
+          expression: "typeof window.__runE2E === 'function'",
+          returnByValue: true,
+        });
+        if (probe.result && probe.result.value === true) break;
+        await new Promise((r) => setTimeout(r, 50));
+      }
       console.log("[3/4] Running WebTransport and WT -> WS fallback E2E inside real Chromium Dedicated Worker...");
       const evalRes = await cdpPage.send("Runtime.evaluate", {
         expression: "window.__runE2E()",

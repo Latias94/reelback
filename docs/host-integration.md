@@ -371,6 +371,26 @@ and idiomatic Rust abstractions across Mode A, Mode B, and Mode C:
     export, multi-source timeline merge), stream live ticks over `TraceSseServer` (`/stream`,
     `/trace.json`, `/trace.rbtrace`, `/health`), and inspect 6 time-aligned tracks in the
     interactive browser NetDbg viewer (`/reelback/showcase/netdbg/`).
+- **M8–M9 Public-WAN Hardening (`EgressBudgetConfig`, `InputAck` Piggybacking, `FallbackTransportDriver` & Browser WS Fallback)**:
+  - **Wire-accurate egress budgeting & `InputAck` piggybacking (`reelback-core`)**: Configure
+    `ServerRoomConfig::wan_tuned(EgressBudgetConfig::cloud_wan(max_bps).with_packet_overhead(64))`
+    to enable `InputAckPolicy::PiggybackOnState` (`WIRE_TAG_STATE_BATCH_WITH_INPUT_ACK = 0x55`),
+    packing the 20-byte Mode B `InputAck` directly ahead of outbound `StateBatch` datagrams
+    (cutting server Lane 0 PPS in half while falling back to bounded standalone acks when idle) and
+    accounting for IP/UDP/QUIC framing overhead across `StateBatch`, `ScopeLifecycle`, and
+    standalone `InputAck` packets inside `RoomEgressController`.
+  - **Congestion-safe `WebSocket` fallback (`reelback-ws` & `reelback-webtransport-web`)**: Use
+    `WebSocketConfig::wan_fallback()` on native servers (enabling Latest-Wins `LatestSnapshotSlot`
+    coalescing plus `tcp_send_buffer_bytes: Some(16 * 1024)` to prevent OS kernel `SO_SNDBUF`
+    buffers from swallowing stale 60 Hz snapshots under WAN congestion). In browsers behind
+    UDP/QUIC-blocking proxies, pair `WebTransportWebDriver` with `WebSocketWebDriver`
+    (`WebSocketWebConfig::wan_fallback()`) over the same zero-COOP/COEP Dedicated Web Worker.
+  - **Automatic failover & 3-transport `AuthRejected` symmetry**: Wrap ordered candidate drivers
+    (`UDP -> WebTransport -> WebSocket` on native, `WebTransport -> WebSocket` on Wasm32) in
+    `FallbackTransportDriver` (driven by `#![no_std]` `FallbackConnector`). All three transports
+    (`reelback-udp`, `reelback-webtransport-native`, `reelback-ws`) and the browser Worker preserve
+    post-connect `DisconnectReason::AuthRejected(u16)` (`0x5343` schema mismatch, `409` duplicate
+    `PeerId`) unambiguously so `FallbackTransportDriver` stops fail-closed without retry loops.
 
 ```rust
 use reelback::{Replicate, ReplicateEnum};

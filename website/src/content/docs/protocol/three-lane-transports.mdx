@@ -21,7 +21,17 @@ exactly **three semantic lanes** (ADR-0003):
   baseline advancement.
 - **Automatic `ReliableFallback` (`wss://`) safety**: `TransportCapabilities::effective_input_redundancy`
   automatically clamps input redundancy to `1` on TCP fallback transports while shedding only
-  `is_replaceable_snapshot` payloads under send-queue backpressure.
+  `is_replaceable_snapshot` payloads under send-queue backpressure. On public WANs, use
+  `WebSocketConfig::wan_fallback()` (Latest-Wins `LatestSnapshotSlot` coalescing plus a tight
+  `tcp_send_buffer_bytes: Some(16 * 1024)` kernel `SO_SNDBUF` cap so congested TCP links never
+  buffer seconds of stale snapshots).
+- **Automatic Transport Fallback & 3-Transport `AuthRejected` Symmetry**: `FallbackTransportDriver`
+  (backed by `#![no_std]` `FallbackConnector`) dials ordered transport candidates (`UDP ->
+  WebTransport -> WebSocket` on native, or `WebTransportWebDriver -> WebSocketWebDriver` inside the
+  same zero-COOP/COEP browser Dedicated Worker). All three network transports (`reelback-udp`,
+  `reelback-webtransport-native`, `reelback-ws`) and the browser Worker preserve post-connect
+  `DisconnectReason::AuthRejected(u16)` (`0x5343` schema mismatch, `409` duplicate `PeerId`) so
+  automatic failover stops fail-closed on authentication rejection instead of retrying.
 - **Pure-Rust AEAD UDP (`reelback-udp`)**: For native deployments that want zero `tokio` and zero
   TLS handshake bloat, `reelback-udp` implements a `#![no_std]` Sans-IO 3-lane protocol with
   stateless BLAKE3 anti-amplification cookies (`< 0.58x`), RFC 8439 ChaCha20-Poly1305 AEAD, a

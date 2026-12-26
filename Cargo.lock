@@ -1564,6 +1564,7 @@ dependencies = [
  "reelback-core",
  "reelback-webtransport-native",
  "reelback-wire",
+ "reelback-ws",
  "wasm-bindgen",
  "web-sys",
 ]

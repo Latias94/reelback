@@ -43,16 +43,22 @@ traffic:
 | WebTransport (QUIC 3-Lane) | 97.45 ms | 156.11 ms | 159.32 ms | 2 / 2 |
 | **`reelback-udp` (Pure-Rust AEAD 3-Lane)** | **81.99 ms** | **90.56 ms** | **90.93 ms** | **2 / 2** |
 
-### 4. Wasm32 Parity, Decode & Browser WebTransport E2E
+### 4. Wasm32 Parity, Decode & Browser WT / WT -> WS E2E
 
 - **3-way bit-exact parity (`tools/check_wasm_budget.py`)**: Windows `x86_64` == macOS `ARM64` ==
   Node.js V8 `wasm32-unknown-unknown` BLAKE3 digest over 180 ticks of 3D physics + 6-frame forced
   rollbacks + tick-90 `BARYXWLD v1` hot-join.
-- **Wasm32 budgets**: 64-entity compact (`0x54`) decode averages **`0.017 ms/tick`** (`<= 2.00 ms`
-  budget); full 3-scene client+server+simnet browser demo compresses to **`147.7 KiB` gzip**
-  (`<= 160 KiB` budget after `wasm-opt -Oz`).
-- **Real Headless Chromium WebTransport E2E (`tools/browser_wt_e2e.mjs`)**: **9/9 checks PASS**
-  against native `wtransport` + `CertBootstrapServer` inside a zero-COOP/COEP Dedicated Worker.
+- **Wasm32 budgets**: 64-entity compact (`0x54`) decode averages **`0.014 ms/tick`** (`<= 2.00 ms`
+  budget); full 3-scene client+server+simnet browser demo compresses to **`143.6 KiB` gzip**
+  (`147,014 B`, `<= 160 KiB` budget after `wasm-opt -Oz`).
+- **Real Headless Chromium WebTransport & `WT -> WS` Fallback E2E (`tools/browser_wt_e2e.mjs`)**:
+  **15/15 checks PASS** inside a zero-COOP/COEP Dedicated Worker — covering native `wtransport` +
+  `CertBootstrapServer` 3-lane echo, automatic dead-WT -> live `WebSocketServerDriver` failover,
+  32 KiB WS bulk echo, and post-connect `AuthRejected(0x5343)` fail-closed propagation.
+- **High-BDP Constrained-Link Anti-HoL (`udp_net_stress`, Linux `tc netem` + `2 Mbps tc tbf`)**:
+  Under 150 ms RTT + 2 Mbps bottleneck bandwidth with a 256 KiB bulk burst alongside 60 Hz fast-lane
+  traffic, `reelback-udp` delivers 95.2% fast-lane packets during the bulk transfer (`max_lost_run = 1`,
+  `queue_delay = 15.6 ms`, `64/64` ordered FIFO intact).
 
 ## Network Loadgen & Rollback Harnesses
 

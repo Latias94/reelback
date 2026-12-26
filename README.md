@@ -39,12 +39,17 @@ RPC / `Lane::ReliableBulk` pass-through, and multi-transport multiplexing across
   `schemas.register_replicated::<T>()`, upsert via `server.upsert_replicated(...)`, decode partial
   views safely via `client.apply_replicated_at_rev(...)`, and send host RPCs or
   `Lane::ReliableBulk` checkpoints through `send_app_message(...)`.
-- **Cross-Play Multi-Transport (`TransportMux`)**: Mix Listen-Server zero-network
-  `InMemoryServerDriver` (Host Player 0), pure-Rust AEAD `reelback-udp` (BLAKE3 anti-amplification
-  cookie + ChaCha20-Poly1305 + selective ARQ, zero `tokio`), native QUIC WebTransport (with 14-day
-  `CertBootstrapServer`), browser Wasm32 Dedicated Worker WebTransport (zero COOP/COEP), `wss://`
-  `ReliableFallback`, WebRTC DataChannels (`str0m`), and Steam SDR/GNS (`SteamworksGnsBackend`)
-  inside one room without double-ARQ.
+- **Cross-Play Multi-Transport (`TransportMux`) & Automatic Failover**: Mix Listen-Server
+  zero-network `InMemoryServerDriver` (Host Player 0), pure-Rust AEAD `reelback-udp` (BLAKE3
+  anti-amplification cookie + ChaCha20-Poly1305 + selective ARQ, zero `tokio`), native QUIC
+  WebTransport (with 14-day `CertBootstrapServer`), browser Wasm32 Dedicated Worker WebTransport +
+  `WebSocketWebDriver` fallback (zero COOP/COEP), `wss://` `ReliableFallback`
+  (`WebSocketConfig::wan_fallback()` Latest-Wins coalescing + bounded `SO_SNDBUF`), WebRTC
+  DataChannels (`str0m`), and Steam SDR/GNS (`SteamworksGnsBackend`) inside one room without
+  double-ARQ. Wrap ordered candidates (`UDP -> WT -> WS` or Browser `WT -> WS`) in
+  `FallbackTransportDriver` with 3-transport post-connect `AuthRejected(u16)` fail-closed symmetry,
+  and tune public-WAN rooms via `ServerRoomConfig::wan_tuned(EgressBudgetConfig::cloud_wan(bps).with_packet_overhead(64))`
+  (`0x55` `InputAck` piggybacking onto `StateBatch` datagrams).
 - **Zero-Allocation Hot Paths & 3-Arch Bit-Exact Parity**: Verified in `tests/alloc_budget.rs`
   (`CountingAlloc == 0`) and proven bit-exact across **x86_64 == ARM64 == wasm32-unknown-unknown**
   (`tools/check_wasm_budget.py`).
@@ -56,8 +61,8 @@ RPC / `Lane::ReliableBulk` pass-through, and multi-transport multiplexing across
 | **Bandwidth Density** (`bandwidth_density`) | 64p × 500 entities (50 active / 450 sleeping, 60 Hz, 1150 B MTU) | **`0x54` compact: 764 B/tick (366.7 kbps/client, 15.3 B/active, 1 MTU dgram, 54.0 µs)** — **21.1× smaller** than `bincode` (16,103 B/tick), **3.5× smaller & 2× faster** than `0x53` |
 | **ServerRoom Tick Budget** (`server_room_tick_budget`) | Single-threaded poll + inputs + AOI + compact `0x54` fanout (16.67 ms budget) | **64 CCU**: P50 `1.00 ms` / P99 `1.39 ms` (`8.4%`); **128 CCU**: P50 `1.86 ms` / P99 `2.71 ms` (`16.3%`); **128 CCU Heavy** (4,096 deltas/tick): P99 `3.79 ms` (`22.8%`) |
 | **3-Lane Anti-HoL** (`hol_bench`, Linux `tc netem`) | 80 ms RTT, ~6% round-trip loss + 2×256 KiB bulk bursts on `veth` | **WebSocket (TCP)**: P99 `677.3 ms`; **QUIC WebTransport**: P99 `156.1 ms` (**4.3× lower**); **`reelback-udp` AEAD**: P99 `90.6 ms` (**7.5× lower** than TCP) |
-| **Wasm32 Parity & Budgets** (`check_wasm_budget.py`) | 180 ticks 3D physics + 6-frame rollbacks + tick-90 `BARYXWLD v1` hot-join | **x86_64 == ARM64 == wasm32** bit-exact BLAKE3; 64-entity compact decode **`0.017 ms/tick`**; 3-scene browser demo gzip **`147.7 KiB`** (`<= 160 KiB`) |
-| **Real Browser WebTransport E2E** (`browser_wt_e2e.mjs`) | Headless Chromium Dedicated Worker <-> Native QUIC + `CertBootstrapServer` | **9/9 PASS** (zero COOP/COEP, 14-day cert hash, `allowPooling: false`, 2 bulk streams, Lane 0/1/2 echo) |
+| **Wasm32 Parity & Budgets** (`check_wasm_budget.py`) | 180 ticks 3D physics + 6-frame rollbacks + tick-90 `BARYXWLD v1` hot-join | **x86_64 == ARM64 == wasm32** bit-exact BLAKE3; 64-entity compact decode **`0.014 ms/tick`**; 3-scene browser demo gzip **`143.6 KiB`** (`<= 160 KiB`) |
+| **Real Browser WT & WT -> WS E2E** (`browser_wt_e2e.mjs`) | Headless Chromium Dedicated Worker <-> Native QUIC + `WebSocketServerDriver` | **15/15 PASS** (zero COOP/COEP, 14-day cert hash, `allowPooling: false`, 3-lane echo, dead-WT -> WS automatic fallback, post-connect `AuthRejected(0x5343)`) |
 
 ## Documentation
 

@@ -218,6 +218,10 @@ Reelback 不锁死任何 ECS 或物理引擎，宿主按自身能力实现对应
 - **M7 规模扩展与可视化诊断（空间 AOI、距离频控、多核并行打包与 `NetDbg`）**：
   - **空间 AOI 与距离分档频控（`reelback-core`）**：使用 `#![no_std]` 零分配 `SpatialGridInterest`（`SpatialGridConfig`、`SpatialPos`）执行定点格子半径查询与进出迟滞，配合 `ServerRoom::broadcast_tick_with_interest` 与 `DistanceSendRatePolicy`（或遵循严格四级“房间优先于单端、组件优先于实体”规则的 `set_min_send_interval` / `set_entity_min_send_interval`）按距离对远端实体做 1/2x–1/8x 降频；开启零第三方依赖的 `feature = "parallel"`（`ServerRoomConfig::parallel_peer_threshold` / `parallel_max_threads`）即可利用 `std::thread::scope` 多核并行打包且保证串行与并行输出比特完全一致。
   - **二进制抓包与实时 NetDbg 面板（`reelback-trace`）**：通过 `#![no_std]` `TraceRecorder` / `TraceReader` 录制带 BLAKE3 校验尾的 `RBTRC01` 抓包（支持 JSON 导出与多端时间线对齐合并），用零依赖 `TraceSseServer`（`/stream`、`/trace.json`、`/trace.rbtrace`、`/health`）实时推流，并在交互式浏览器 NetDbg 面板（`/reelback/showcase/netdbg/`）中对齐排查 6 条网络与回滚时序轨道。
+- **M8–M9 公网弱网加固（出口带宽预算、`InputAck` 捎带、自动降级与浏览器 WS 回退）**：
+  - **计入线缆开销的出口预算与 `InputAck` 捎带（`reelback-core`）**：公网房间推荐使用 `ServerRoomConfig::wan_tuned(EgressBudgetConfig::cloud_wan(max_bps).with_packet_overhead(64))`，开启 `InputAckPolicy::PiggybackOnState`（`WIRE_TAG_STATE_BATCH_WITH_INPUT_ACK = 0x55`）将 20 字节 Mode B `InputAck` 直接捎带进 `StateBatch` 数据报（服务端 Lane 0 发包频率直降 50%，空转或限流时按间隔兜底发独立 ACK），并将 IP/UDP/QUIC 报文头开销统一计入 `RoomEgressController` 与单端令牌桶。
+  - **抗队头阻塞的 `WebSocket` 回退（`reelback-ws` 与 `reelback-webtransport-web`）**：服务端使用 `WebSocketConfig::wan_fallback()`（开启快照 Latest-Wins 覆盖槽与 `tcp_send_buffer_bytes: Some(16 * 1024)`，防止内核 `SO_SNDBUF` 缓冲积压数百帧陈旧快照）；浏览器端在企业代理拦截 UDP/QUIC 时，可复用同一零 COOP/COEP Dedicated Worker 将 `WebTransportWebDriver` 与 `WebSocketWebDriver`（`WebSocketWebConfig::wan_fallback()`）组合使用。
+  - **自动回退与三传输 `AuthRejected` 对称闭环**：使用 `FallbackTransportDriver`（底层为 `#![no_std]` `FallbackConnector`）串联有序候选传输（Native `UDP -> WebTransport -> WebSocket`，浏览器 `WebTransport -> WebSocket`）。`reelback-udp`、`reelback-webtransport-native`、`reelback-ws` 以及浏览器 Worker 均对称保留建连后 `DisconnectReason::AuthRejected(u16)`（如 `0x5343` 模式指纹不匹配、`409` 重复 `PeerId`），确保自动回退遇鉴权拒绝立刻闭环停止而不死循环重连。
 
 ## 7. 带宽核算与零堆分配纪律
 
