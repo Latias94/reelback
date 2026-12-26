@@ -254,6 +254,8 @@ impl RoomPreset {
             require_spawn_ack_before_state: true,
             batch_ring_record_capacity: 64,
             input_buffer: PeerInputBufferConfig::default_config(),
+            parallel_peer_threshold: 16,
+            parallel_max_threads: 0,
         }
     }
 

@@ -9,8 +9,6 @@ use crate::timeline::CompletedTick;
 /// Configuration governing [`PeerInputBuffer`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PeerInputBufferConfig {
-    /// Server-side peer packing controls. Ignored by standalone input buffers.
-    pub packing: super::ServerPackingConfig,
     /// Target arrival lead (in simulation ticks ahead of `server_sim_tick`) absorbing network
     /// jitter without forcing late drops (default `2`).
     pub target_buffer_ticks: u16,
@@ -27,7 +25,6 @@ impl PeerInputBufferConfig {
     #[must_use]
     pub const fn default_config() -> Self {
         Self {
-            packing: super::ServerPackingConfig::DEFAULT,
             target_buffer_ticks: 2,
             max_buffered_ticks: 32,
             max_future_ticks: 32,

@@ -14,7 +14,7 @@ use reelback::RoomPreset;
 use reelback_core::{
     ClientRoom, CompletedTick, DistanceSendRatePolicy, DualRadiusInterest, EntityKey,
     InMemoryConfig, InMemoryServerDriver, NetDbgBitProfiler, NetworkEntityId, PollBudget,
-    PriorityCandidate, SequentialAuthHook, ServerPackingConfig, ServerRoom, SpatialGridConfig,
+    PriorityCandidate, SequentialAuthHook, ServerRoom, ServerRoomConfig, SpatialGridConfig,
     SpatialGridInterest, SpatialPos, Timestamp,
 };
 use reelback_wire::{
@@ -357,7 +357,7 @@ fn main() {
     bench_ccu(Mode::Fixed, 128, 500, 48, 50);
     bench_ccu(Mode::Fixed, 128, 500, 64, 100);
     bench_ccu(Mode::SpatialSerial, 128, 500, 64, 100);
-    if ServerPackingConfig::PARALLEL_SUPPORTED {
+    if ServerRoomConfig::PARALLEL_SUPPORTED {
         bench_ccu(Mode::SpatialParallel, 128, 500, 64, 100);
     }
 }

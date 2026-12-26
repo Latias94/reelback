@@ -28,7 +28,7 @@ pub const BLACKHOLE_STEP_DATAGRAM_BYTES: usize = 1024;
 /// Minimum guaranteed safe IPv4 UDP datagram floor (RFC 791).
 pub const BLACKHOLE_FLOOR_DATAGRAM_BYTES: usize = 576;
 
-/// Configuration governing [`UdpCongestionControl`] (GNS pacing + delay/loss/ALR CC + blackhole MTU).
+/// Configuration governing `UdpCongestionControl` (GNS pacing + delay/loss/ALR CC + blackhole MTU).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CongestionConfig {
     /// Master switch for pacing and dynamic congestion windowing (default `true`).
