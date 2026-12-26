@@ -1,0 +1,112 @@
+<section class="dbg" aria-label="Network trace viewer">
+  <div class="toolbar row">
+    <select id="preset" aria-label="Trace source">
+      <option value="b">Mode B · 60 Hz action</option>
+      <option value="a">Mode A · Rollback burst</option>
+      <option value="other" disabled>Imported trace</option>
+    </select>
+    <button id="upload">Open file</button>
+    <input hidden type="file" id="file" accept=".json,.rbtrace" />
+    <button id="live" aria-expanded="false" aria-controls="connection">Live stream</button>
+  </div>
+  <div class="row" id="connection" hidden>
+    <input type="url" id="url" aria-label="Stream URL" placeholder="http://127.0.0.1:PORT/stream" />
+    <button id="connect">Connect</button><button id="pause" disabled>Pause</button>
+    <button id="disconnect" disabled>Disconnect</button><button id="clear">Clear</button>
+  </div>
+  <div class="row status"><span id="source"></span><span role="status" id="status">Drop .rbtrace or .json here</span></div>
+  <div class="plot">
+    <div class="row"><strong id="range"></strong>
+      <label>Window <select id="width" aria-label="Visible ticks">
+        <option>24</option><option>60</option><option selected>120</option><option>240</option>
+      </select></label>
+      <button id="follow">Latest</button>
+    </div>
+    <div class="row legend" id="legend"></div>
+    <canvas tabindex="0" aria-label="Wire bits by component, RTT, queue, bandwidth, replay and clock speed. Click or use arrow keys to select a tick."></canvas>
+    <input type="range" id="scrub" min="0" value="0" aria-label="Scrub timeline window" />
+    <div class="row key"><span><b>▲</b> Rollback</span><span><i>●</i> Budget drop</span><span>Click to lock · ← → step</span></div>
+  </div>
+  <div class="inspector">
+    <div class="row"><strong id="selected">No tick selected</strong><span id="summary"></span></div>
+    <div id="details"></div>
+    <div class="overflow">
+      <table>
+        <thead><tr><th>Component</th><th>Records</th><th>Full</th><th>Delta</th><th>Bits</th><th>Bytes</th><th>Max bits</th><th>Saved*</th></tr></thead>
+        <tbody></tbody>
+      </table>
+    </div>
+    <small>* Estimated savings against repeating this tick’s largest record for each component. Bytes round up.</small>
+    <div class="breakdown">
+      <div><strong>Field payloads</strong><div id="fields"></div><small>Bars show each field’s share of its component.</small></div>
+      <div><strong>Events</strong><div id="events"></div></div>
+    </div>
+  </div>
+</section>
+<script>
+  import { mount } from './netdbg';
+  mount(document.querySelector<HTMLElement>('.dbg')!);
+</script>
+<style>
+  .dbg {
+    --line: var(--sl-color-hairline);
+    --ink: var(--sl-color-white);
+    --sea: var(--sl-color-accent-high);
+    --panel: var(--sl-color-bg-nav);
+    font: 500 .84rem/1.45 var(--sl-font);
+    border-radius: .85rem; overflow: hidden; border: 1px solid var(--line);
+    background: var(--panel); color: var(--sl-color-text); font-variant-numeric: tabular-nums;
+  }
+  .dbg :global(*) { margin: 0; box-sizing: border-box; }
+  .dbg.drag { outline: 3px dashed var(--sea); }
+  .dbg [hidden] { display: none; }
+  .row { display:flex; align-items:center; flex-wrap:wrap; gap:.55rem; }
+  .toolbar, #connection, .status { padding: .85rem 1rem 0; }
+  .status { justify-content: space-between; padding-bottom: .9rem; font-size:.78rem; overflow-wrap:anywhere; }
+  #source, #selected { color:var(--sea); }
+  #status.error { color:var(--rose); }
+  .dbg :is(button, select, input[type=url]) { font:inherit; padding:.45rem .65rem; background:var(--sl-color-bg); color:var(--ink); border:1px solid var(--line); border-radius:.42rem; max-width:100%; }
+  .dbg :is(button,select) { cursor:pointer; }
+  .dbg :is(button,select):hover { border-color:var(--sea); }
+  .dbg button:disabled { opacity:.5;cursor:default; }
+  #preset, #url { flex:1 1 13rem; min-width:0; }
+  #live[aria-expanded=true], #connect { background:var(--sea); color:var(--sl-color-bg); }
+  .plot { background:var(--sl-color-bg); border-block:1px solid var(--line); padding:.85rem 1rem; }
+  .plot :is(button,select) { padding:.24rem .5rem; font-size:.78rem; }
+  .dbg strong { color:var(--ink); letter-spacing:-.02em; font-size:1rem; margin-right:auto; }
+  .legend, .key { font-size:.76rem; gap:.5rem 1rem; }
+  .legend { padding-block:.65rem .4rem; overflow-wrap:anywhere; }
+  .dbg :global(.chip)::before { content:''; display:inline-block; margin-right:.4rem; background:var(--color); width:.6rem; height:.6rem; border-radius:2px; }
+  .key b { color:var(--amber); } .key i { color:var(--rose); font-style:normal; }
+  .key span:last-child { margin-left:auto; }
+  canvas { width:100%; height:420px; display:block; cursor:crosshair; touch-action:pan-y; }
+  canvas:focus-visible { outline:2px solid var(--sea); outline-offset:3px; }
+  #scrub { width:100%; accent-color:var(--sl-color-accent); margin:.45rem 0; }
+  .inspector { padding:1rem; }
+  #summary, #details, #events { font: .78rem/1.65 var(--sl-font-mono); overflow-wrap:anywhere; }
+  #details { margin:.45rem 0 .85rem; }
+  .overflow { overflow-x:auto; }
+  .dbg table { display:table; width:100%; border-collapse:collapse; white-space:nowrap; }
+  .dbg :global(:is(td, th)) { font-size:.78rem; padding:.45rem .38rem; border-bottom:1px solid var(--line); text-align:right; }
+  .dbg :global(:is(td, th):first-child) { text-align:left; }
+  .dbg th { background:var(--sl-color-bg); }
+  .dbg small { display:block; padding-top:.6rem; font-size:.75rem; }
+  .breakdown { display:grid; grid-template-columns:minmax(0,1.25fr) minmax(0,1fr); gap:1.4rem; margin-top:1rem; }
+  .breakdown strong { display:block; margin-bottom:.65rem; font-size:.88rem; }
+  #fields :global(div) { display:grid; grid-template-columns:minmax(0,1.6fr) 1fr auto; align-items:center; gap:.5rem; font-size:.76rem; padding:.13rem 0; overflow-wrap:anywhere; }
+  #fields :global(i) { height:.42rem; border-radius:.12rem; background:var(--color); }
+  #events :global(div) { border-left:2px solid var(--sea); padding-left:.6rem; margin-bottom:.6rem; }
+  @media (max-width:38rem) {
+    #preset { flex-basis:100%; }
+    .toolbar button { flex:1; }
+    .dbg :is(table,tbody) { display:block; }
+    .dbg thead { display:none; }
+    .dbg tbody :global(tr) { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); border-top:1px solid var(--line); padding-block:.25rem; }
+    .dbg tbody :global(td) { text-align:left; border:0; white-space:normal; overflow-wrap:anywhere; padding:.22rem 0; }
+    .dbg tbody :global(td:first-child) { grid-column:1/-1; font-weight:600; color:var(--ink); }
+    .dbg tbody :global(td[data-label])::before { content:attr(data-label); display:block; font-size:.69rem; color:var(--sl-color-gray-2); }
+    .breakdown { grid-template-columns:minmax(0,1fr); }
+    .toolbar, #connection, .status, .plot, .inspector { padding-inline:.68rem; }
+    .key span:last-child { margin-left:0; }
+  }
+</style>
