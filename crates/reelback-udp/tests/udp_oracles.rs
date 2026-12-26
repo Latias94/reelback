@@ -16,8 +16,8 @@ use reelback_udp::wire::{
     encode_client_hello,
 };
 use reelback_udp::{
-    UdpClientCore, UdpClientDriver, UdpConfig, UdpDatagram, UdpPeerAddr, UdpPsk, UdpServerCore,
-    UdpServerDriver,
+    BLACKHOLE_FLOOR_DATAGRAM_BYTES, CongestionConfig, UdpClientCore, UdpClientDriver, UdpConfig,
+    UdpDatagram, UdpPeerAddr, UdpPsk, UdpServerCore, UdpServerDriver,
 };
 
 struct RejectingAuth(u16);
@@ -1413,5 +1413,362 @@ fn audit_p1_kcp_second_fast_retransmit_works_on_multichunk_transfer() {
             |e| matches!(e, TransportEvent::Message(m) if m.lane == Lane::ReliableBulk && m.payload == big_blob)
         ),
         "100 KiB bulk transfer must finish cleanly via 2nd fast-retransmit well before 5s RTO"
+    );
+}
+
+#[test]
+fn m7_gns_pacer_throttles_bulk_burst_while_lane0_bypasses_zero_stall() {
+    let psk = UdpPsk::new([0xC1u8; 32]);
+    let server_addr = UdpPeerAddr::Virtual(1);
+    let client_addr = UdpPeerAddr::Virtual(2);
+
+    let cfg = UdpConfig {
+        congestion: CongestionConfig {
+            enabled: true,
+            initial_rate_bytes_per_sec: 64 * 1024, // 64 KiB/s (~18ms per 1150B chunk)
+            min_rate_bytes_per_sec: 16 * 1024,
+            max_rate_bytes_per_sec: 64 * 1024,
+            burst_overage_packets: 1,
+            ..CongestionConfig::default()
+        },
+        ..UdpConfig::default()
+    };
+
+    let mut server = UdpServerCore::new(
+        psk.clone(),
+        [0x12u8; 32],
+        SequentialAuthHook::default(),
+        cfg.clone(),
+        Timestamp::ZERO,
+    );
+    let mut client = UdpClientCore::new(
+        server_addr,
+        psk,
+        [0x34u8; 24],
+        b"pacer-test".to_vec(),
+        cfg,
+        Timestamp::ZERO,
+    );
+    let (mut sev, mut cev) = (Vec::new(), Vec::new());
+    for step in 0u64..8 {
+        pump_virtual(
+            &mut server,
+            &mut client,
+            (server_addr, client_addr),
+            Timestamp::from_millis(step * 10),
+            |_, _, _| false,
+            &mut sev,
+            &mut cev,
+        );
+    }
+    assert!(
+        cev.iter()
+            .any(|e| matches!(e, TransportEvent::Connected { .. }))
+    );
+
+    let csid = client.session_id();
+    let bulk_blob: Vec<u8> = (0..(24 * 1024)).map(|i| ((i * 5) & 0xFF) as u8).collect();
+    client
+        .try_send(csid, OutboundMessage::reliable_bulk(bulk_blob.clone()))
+        .unwrap();
+
+    // First paced flush at t=100ms MUST NOT blast all 23 chunks at once (GNS 1-MTU burst cap).
+    let t0 = Timestamp::from_millis(100);
+    let out = client.poll(t0, &mut cev, PollBudget::default());
+    let mut first_burst = Vec::new();
+    while let Some(d) = client.pop_outbound() {
+        first_burst.push(d);
+    }
+    assert!(
+        first_burst.len() <= 3,
+        "GNS token bucket must bound initial burst to <=3 packets, emitted {}",
+        first_burst.len()
+    );
+    // Spin-free pacing wakeup must point strictly into the future (> t0).
+    assert!(
+        out.next_wakeup.is_some_and(|w| w > t0),
+        "paced session must return future next_wakeup, got {:?}",
+        out.next_wakeup
+    );
+
+    // Deliver the first burst and verify Lane 0 UnreliableFast bypasses pacing immediately on
+    // every 16ms tick while the 24 KiB Bulk transfer completes smoothly over ~600ms.
+    for d in first_burst {
+        server.receive_datagram(client_addr, &d.payload, t0);
+    }
+    sev.clear();
+    let mut fast_sent = 0usize;
+    for step in 1u64..=60 {
+        let now = Timestamp::from_millis(100 + step * 16);
+        if step <= 10 {
+            let tag_bytes = (step as u32).to_le_bytes().to_vec();
+            client
+                .try_send(csid, OutboundMessage::fast_input(tag_bytes, None))
+                .unwrap();
+            client.flush(now);
+            fast_sent += 1;
+        }
+        pump_virtual(
+            &mut server,
+            &mut client,
+            (server_addr, client_addr),
+            now,
+            |_, _, _| false,
+            &mut sev,
+            &mut cev,
+        );
+        if step <= 10 {
+            // Every Lane 0 fast packet must arrive on the EXACT same tick (zero pacing stall!).
+            let fast_rx = sev
+                .iter()
+                .filter(
+                    |e| matches!(e, TransportEvent::Message(m) if m.lane == Lane::UnreliableFast),
+                )
+                .count();
+            assert_eq!(
+                fast_rx, fast_sent,
+                "Lane 0 UnreliableFast stalled behind paced Bulk on step {step}"
+            );
+        }
+    }
+
+    assert!(
+        sev.iter().any(
+            |e| matches!(e, TransportEvent::Message(m) if m.lane == Lane::ReliableBulk && m.payload == bulk_blob)
+        ),
+        "24 KiB paced bulk transfer must complete cleanly"
+    );
+    let tel = client
+        .telemetry(csid)
+        .expect("connected client must expose telemetry");
+    assert_eq!(tel.estimated_bandwidth_bps, Some(64 * 1024 * 8));
+    assert!(
+        tel.acked_bandwidth_bps.unwrap_or(0) > 0,
+        "yojimbo-style acked_bandwidth_bps must report positive goodput"
+    );
+}
+
+#[test]
+fn m7_blackhole_mtu_shrinks_and_refragments_inflight_ordered_and_bulk() {
+    let psk = UdpPsk::new([0xD2u8; 32]);
+    let server_addr = UdpPeerAddr::Virtual(1);
+    let client_addr = UdpPeerAddr::Virtual(2);
+
+    let mut cfg = UdpConfig {
+        keepalive_interval_us: 100_000, // 100ms small pings prove path liveness across blackhole
+        ..UdpConfig::default()
+    };
+    cfg.reliable.initial_rto_us = 60_000;
+    cfg.reliable.min_rto_us = 40_000;
+    cfg.reliable.max_rto_us = 120_000;
+    cfg.congestion.blackhole_loss_threshold = 3;
+
+    let mut server = UdpServerCore::new(
+        psk.clone(),
+        [0x55u8; 32],
+        SequentialAuthHook::default(),
+        cfg.clone(),
+        Timestamp::ZERO,
+    );
+    let mut client = UdpClientCore::new(
+        server_addr,
+        psk,
+        [0x66u8; 24],
+        b"blackhole-mtu".to_vec(),
+        cfg,
+        Timestamp::ZERO,
+    );
+    let (mut sev, mut cev) = (Vec::new(), Vec::new());
+    for step in 0u64..8 {
+        pump_virtual(
+            &mut server,
+            &mut client,
+            (server_addr, client_addr),
+            Timestamp::from_millis(step * 10),
+            |_, _, _| false,
+            &mut sev,
+            &mut cev,
+        );
+    }
+    let csid = client.session_id();
+
+    // 2500 B ordered message splits at 1080 B into parts [1080, 1080, 340]:
+    // The tiny 340 B tail WILL sneak past the 800 B blackhole and get ACKed first, exercising
+    // the hardest possible Valve-GNS deal-breaker edge case (in-flight re-fragmentation +
+    // OrderedStreamReceiver bounded part_count upgrade + recycled chunk_seq with zero rx_una gap)!
+    let ordered_blob: Vec<u8> = (0..2500).map(|i| ((i * 11 + 3) & 0xFF) as u8).collect();
+    let bulk_blob: Vec<u8> = (0..6400).map(|i| ((i * 7 + 1) & 0xFF) as u8).collect();
+    client
+        .try_send(
+            csid,
+            OutboundMessage::reliable_ordered(ordered_blob.clone()),
+        )
+        .unwrap();
+    client
+        .try_send(csid, OutboundMessage::reliable_bulk(bulk_blob.clone()))
+        .unwrap();
+
+    sev.clear();
+    cev.clear();
+    let mut blackholed_drops = 0usize;
+    for step in 1u64..=120 {
+        let now = Timestamp::from_millis(100 + step * 30);
+        pump_virtual(
+            &mut server,
+            &mut client,
+            (server_addr, client_addr),
+            now,
+            |c2s, _, d| {
+                // Path MTU blackhole: silently drop every c2s datagram > 800 B!
+                if c2s && d.payload.len() > 800 {
+                    blackholed_drops += 1;
+                    return true;
+                }
+                false
+            },
+            &mut sev,
+            &mut cev,
+        );
+    }
+
+    assert!(
+        blackholed_drops >= 3,
+        "expected oversized datagrams to hit blackhole first (drops={blackholed_drops})"
+    );
+    assert!(
+        cev.iter().any(|e| matches!(
+            e,
+            TransportEvent::PayloadLimitsChanged { limits, .. }
+                if limits.max_unreliable_payload <= BLACKHOLE_FLOOR_DATAGRAM_BYTES
+                    && limits.revision >= 1
+        )),
+        "blackhole MTU shrink must notify upper layers via PayloadLimitsChanged"
+    );
+    assert!(
+        sev.iter().any(
+            |e| matches!(e, TransportEvent::Message(m) if m.lane == Lane::ReliableOrdered && m.payload == ordered_blob)
+        ),
+        "in-flight ReliableOrdered message (with sneaky small tail!) must survive blackhole re-fragmentation intact"
+    );
+    assert!(
+        sev.iter().any(
+            |e| matches!(e, TransportEvent::Message(m) if m.lane == Lane::ReliableBulk && m.payload == bulk_blob)
+        ),
+        "in-flight ReliableBulk message must survive blackhole re-fragmentation intact"
+    );
+}
+
+#[test]
+fn m7_str0m_delay_bloat_triggers_gentle_backoff_and_telemetry() {
+    let psk = UdpPsk::new([0xE3u8; 32]);
+    let server_addr = UdpPeerAddr::Virtual(1);
+    let client_addr = UdpPeerAddr::Virtual(2);
+
+    let cfg = UdpConfig {
+        keepalive_interval_us: 80_000,
+        congestion: CongestionConfig {
+            enabled: true,
+            initial_rate_bytes_per_sec: 400_000,
+            min_rate_bytes_per_sec: 32_000,
+            max_rate_bytes_per_sec: 2_000_000,
+            target_queue_delay_us: 25_000,
+            min_backoff_interval_us: 100_000,
+            ..CongestionConfig::default()
+        },
+        ..UdpConfig::default()
+    };
+
+    let mut server = UdpServerCore::new(
+        psk.clone(),
+        [0x77u8; 32],
+        SequentialAuthHook::default(),
+        cfg.clone(),
+        Timestamp::ZERO,
+    );
+    let mut client = UdpClientCore::new(
+        server_addr,
+        psk,
+        [0x88u8; 24],
+        b"delay-cc".to_vec(),
+        cfg,
+        Timestamp::ZERO,
+    );
+    let (mut sev, mut cev) = (Vec::new(), Vec::new());
+
+    // Simulated delayed wire queue: `(deliver_at, c2s, payload)`.
+    let mut wire: Vec<(Timestamp, bool, Vec<u8>)> = Vec::new();
+    let deliver_due = |now: Timestamp,
+                       wire: &mut Vec<(Timestamp, bool, Vec<u8>)>,
+                       server: &mut UdpServerCore<SequentialAuthHook>,
+                       client: &mut UdpClientCore| {
+        let mut i = 0;
+        while i < wire.len() {
+            if wire[i].0 <= now {
+                let (_, c2s, payload) = wire.remove(i);
+                if c2s {
+                    server.receive_datagram(client_addr, &payload, now);
+                } else {
+                    client.receive_datagram(server_addr, &payload, now);
+                }
+            } else {
+                i += 1;
+            }
+        }
+    };
+
+    // Phase 1: Establish connection & baseline 20ms RTT (10ms one-way).
+    for step in 0u64..60 {
+        let now = Timestamp::from_millis(step * 10);
+        deliver_due(now, &mut wire, &mut server, &mut client);
+        let _ = client.poll(now, &mut cev, PollBudget::default());
+        while let Some(d) = client.pop_outbound() {
+            wire.push((now.saturating_add_micros(10_000), true, d.payload));
+        }
+        let _ = server.poll(now, &mut sev, PollBudget::default());
+        while let Some(d) = server.pop_outbound() {
+            wire.push((now.saturating_add_micros(10_000), false, d.payload));
+        }
+    }
+    let csid = client.session_id();
+    let initial_bps = client
+        .telemetry(csid)
+        .and_then(|t| t.estimated_bandwidth_bps)
+        .unwrap();
+    assert_eq!(initial_bps, 400_000 * 8);
+
+    // Phase 2: Inject +60ms router queue bloat (one-way 40ms -> RTT 80ms => queue_delay 60ms > 25ms)
+    // while sending a 32 KiB Bulk burst.
+    let blob: Vec<u8> = (0..(32 * 1024)).map(|i| (i & 0xFF) as u8).collect();
+    client
+        .try_send(csid, OutboundMessage::reliable_bulk(blob))
+        .unwrap();
+
+    for step in 60u64..160 {
+        let now = Timestamp::from_millis(step * 10);
+        deliver_due(now, &mut wire, &mut server, &mut client);
+        let _ = client.poll(now, &mut cev, PollBudget::default());
+        while let Some(d) = client.pop_outbound() {
+            wire.push((now.saturating_add_micros(40_000), true, d.payload));
+        }
+        let _ = server.poll(now, &mut sev, PollBudget::default());
+        while let Some(d) = server.pop_outbound() {
+            wire.push((now.saturating_add_micros(40_000), false, d.payload));
+        }
+    }
+
+    let tel = client.telemetry(csid).unwrap();
+    assert!(
+        tel.queue_delay_us.unwrap_or(0) >= 25_000,
+        "expected queue_delay_us >= 25ms under router bloat, got {:?}",
+        tel.queue_delay_us
+    );
+    assert!(
+        tel.estimated_bandwidth_bps.unwrap() < initial_bps,
+        "delay-based CC must back off smoothly under bufferbloat ({:?} vs {initial_bps})",
+        tel.estimated_bandwidth_bps
+    );
+    assert!(
+        tel.acked_bandwidth_bps.unwrap_or(0) > 0,
+        "acked_bandwidth_bps must track receiver-confirmed goodput"
     );
 }

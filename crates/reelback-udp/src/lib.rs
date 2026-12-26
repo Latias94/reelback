@@ -41,6 +41,7 @@ extern crate alloc;
 #[cfg(feature = "std")]
 extern crate std;
 
+pub mod cc;
 pub mod crypto;
 pub mod endpoint;
 pub mod reliable;
@@ -48,6 +49,7 @@ pub mod reliable;
 pub mod socket;
 pub mod wire;
 
+pub use cc::{BLACKHOLE_FLOOR_DATAGRAM_BYTES, BLACKHOLE_STEP_DATAGRAM_BYTES, CongestionConfig};
 pub use crypto::{
     CookieSecret, CryptoError, Direction, HandshakeKeys, ReplayWindow, SessionKeys, UdpPsk,
 };

@@ -14,6 +14,7 @@ use reelback_core::{
 };
 use reelback_wire::DecodeBudget;
 
+use crate::cc::{CongestionConfig, UdpCongestionControl};
 use crate::crypto::{
     CookieSecret, Direction, HandshakeKeys, ReplayWindow, SaltGenerator, SessionKeys, UdpPsk,
     ratchet_client_nonce,
@@ -70,6 +71,8 @@ pub struct UdpConfig {
     pub allow_address_migration: bool,
     /// Reliable ARQ parameters shared by `Lane::ReliableBulk` and `Lane::ReliableOrdered`.
     pub reliable: ReliableLaneConfig,
+    /// Congestion control, GNS token-bucket pacing, and blackhole path-MTU fallback settings.
+    pub congestion: CongestionConfig,
     /// Frame count and bulk reassembly memory budget.
     pub decode_budget: DecodeBudget,
     /// Maximum UDP datagrams drained from the OS socket per `poll()` call in `std` drivers.
@@ -92,6 +95,7 @@ impl Default for UdpConfig {
             cookie_rotation_us: 30_000_000,
             allow_address_migration: false,
             reliable: ReliableLaneConfig::default(),
+            congestion: CongestionConfig::default(),
             decode_budget: DecodeBudget::default(),
             max_rx_datagrams_per_poll: 256,
         }
@@ -189,6 +193,7 @@ struct UdpSessionState {
     bulk: ReliableLaneState,
     ordered: ReliableLaneState,
     rtt: RttEstimator,
+    cc: UdpCongestionControl,
     lost_run: LostRunTracker,
     tx_bytes: u64,
     rx_bytes: u64,
@@ -268,6 +273,11 @@ impl UdpSessionState {
             bulk,
             ordered,
             rtt: RttEstimator::default(),
+            cc: UdpCongestionControl::new(
+                config.congestion,
+                DATA_OVERHEAD_BYTES.saturating_add(max_tx_plaintext),
+                now,
+            ),
             lost_run: LostRunTracker::new(),
             tx_bytes: 0,
             rx_bytes: 0,
@@ -301,11 +311,51 @@ impl UdpSessionState {
         self.bulk.update_max_chunk_payload(max_chunk_fit);
         self.ordered.update_max_chunk_payload(max_chunk_fit);
         self.limits.preferred_bulk_chunk = self.limits.preferred_bulk_chunk.min(max_chunk_fit);
+        self.cc
+            .set_max_datagram_bytes(DATA_OVERHEAD_BYTES.saturating_add(self.max_tx_plaintext));
         self.caps.max_reliable_message = self.limits.max_reliable_message;
         self.bulk
             .update_max_reliable_message(self.limits.max_reliable_message);
         self.ordered
             .update_max_reliable_message(self.limits.max_reliable_message);
+    }
+
+    fn apply_blackhole_mtu_shrink(
+        &mut self,
+        new_wire_datagram_bytes: usize,
+        out_events: &mut VecDeque<TransportEvent>,
+    ) {
+        let new_pt = new_wire_datagram_bytes
+            .saturating_sub(DATA_OVERHEAD_BYTES)
+            .max(crate::wire::INNER_RELIABLE_CHUNK_HEADER_BYTES + 64);
+        if new_pt >= self.max_tx_plaintext {
+            return;
+        }
+        self.max_tx_plaintext = new_pt;
+        let new_unrel = new_pt.saturating_sub(INNER_FAST_HEADER_BYTES);
+        let new_chunk = new_pt
+            .saturating_sub(crate::wire::INNER_RELIABLE_CHUNK_HEADER_BYTES)
+            .max(64);
+        self.bulk.refragment_for_max_chunk_payload(new_chunk);
+        self.ordered.refragment_for_max_chunk_payload(new_chunk);
+        self.limits.max_unreliable_payload = self.limits.max_unreliable_payload.min(new_unrel);
+        self.limits.preferred_bulk_chunk = self.limits.preferred_bulk_chunk.min(new_chunk);
+        self.limits.revision = self.limits.revision.saturating_add(1);
+        out_events.push_back(TransportEvent::PayloadLimitsChanged {
+            session: self.session_id,
+            limits: self.limits,
+        });
+    }
+
+    #[inline]
+    fn has_reliable_backlog(&self) -> bool {
+        self.ordered.has_backlog() || self.bulk.has_backlog()
+    }
+
+    #[inline]
+    fn has_reliable_tx_work(&self, now: Timestamp) -> bool {
+        self.ordered.next_tx_wakeup(now).is_some_and(|t| t <= now)
+            || self.bulk.next_tx_wakeup(now).is_some_and(|t| t <= now)
     }
 
     fn try_send(
@@ -413,6 +463,7 @@ impl UdpSessionState {
         self.lost_run.observe(true);
         self.rx_bytes = self.rx_bytes.saturating_add(data.len() as u64);
         self.last_rx_at = now;
+        self.cc.on_packet_received(now, data.len());
 
         let plaintext = core::mem::take(&mut self.rx_scratch);
         let mut frames = Vec::new();
@@ -550,23 +601,46 @@ impl UdpSessionState {
                     una,
                     sack_bits,
                     echo_seq,
-                } => match lane {
-                    Lane::ReliableBulk => {
-                        self.bulk
-                            .on_ack(una, sack_bits, echo_seq, now, &mut self.rtt);
+                } => {
+                    let prog = match lane {
+                        Lane::ReliableBulk => {
+                            self.bulk
+                                .on_ack(una, sack_bits, echo_seq, now, &mut self.rtt)
+                        }
+                        Lane::ReliableOrdered => {
+                            self.ordered
+                                .on_ack(una, sack_bits, echo_seq, now, &mut self.rtt)
+                        }
+                        Lane::UnreliableFast => crate::reliable::AckProgress::default(),
+                    };
+                    if prog.acked_bytes > 0 {
+                        self.cc.on_reliable_acked(
+                            now,
+                            prog.acked_bytes,
+                            prog.max_acked_chunk_payload,
+                        );
                     }
-                    Lane::ReliableOrdered => {
-                        self.ordered
-                            .on_ack(una, sack_bits, echo_seq, now, &mut self.rtt);
+                    if let Some(sample) = prog.rtt_sample_us {
+                        self.cc.on_rtt_sample(
+                            now,
+                            sample,
+                            self.rtt.srtt_us().unwrap_or(sample),
+                            self.has_reliable_backlog(),
+                        );
                     }
-                    Lane::UnreliableFast => {}
-                },
+                }
                 InnerFrame::Ping(ts) => {
                     self.pending_pong = Some(ts);
                 }
                 InnerFrame::Pong(echo_ts) => {
                     let sample = now.as_micros().saturating_sub(echo_ts);
                     self.rtt.observe(sample);
+                    self.cc.on_rtt_sample(
+                        now,
+                        sample,
+                        self.rtt.srtt_us().unwrap_or(sample),
+                        self.has_reliable_backlog(),
+                    );
                 }
                 InnerFrame::Disconnect(code) => {
                     remote_disconnect = Some(code);
@@ -610,8 +684,8 @@ impl UdpSessionState {
         now: Timestamp,
         config: &UdpConfig,
         out_datagrams: &mut VecDeque<UdpDatagram>,
+        out_events: &mut VecDeque<TransportEvent>,
     ) {
-        let max_pt = self.max_tx_plaintext;
         let max_packets = config.max_packets_per_flush.max(1);
         let max_frames = usize::from(config.decode_budget.max_messages_per_packet.max(1));
         let mut packets_emitted = 0usize;
@@ -621,7 +695,7 @@ impl UdpSessionState {
             let mut pkt = Vec::with_capacity(DATA_OVERHEAD_BYTES + INNER_DISCONNECT_BYTES);
             pkt.resize(DATA_HEADER_BYTES, 0);
             let _ = encode_inner_frame(&InnerFrame::Disconnect(code), &mut pkt);
-            self.finalize_and_emit_packet(pkt, out_datagrams);
+            self.finalize_and_emit_packet(now, pkt, out_datagrams);
             self.closed = true;
             self.bulk.clear_session(self.session_id);
             self.ordered.clear_session(self.session_id);
@@ -631,7 +705,11 @@ impl UdpSessionState {
             return;
         }
 
+        self.cc
+            .accumulate_tokens(now, self.has_reliable_tx_work(now));
+
         while packets_emitted < max_packets {
+            let max_pt = self.max_tx_plaintext;
             // Single-buffer TX construction: reserve header prefix at `0..DATA_HEADER_BYTES`,
             // encode frames directly after offset 17, encrypt in-place, and append 16B tag.
             let mut pkt = Vec::with_capacity(DATA_OVERHEAD_BYTES + max_pt);
@@ -639,7 +717,7 @@ impl UdpSessionState {
             let mut frame_count = 0usize;
             let pt_len = |buf: &Vec<u8>| buf.len().saturating_sub(DATA_HEADER_BYTES);
 
-            // 1. Handshake confirmation / approval & keepalive control frames.
+            // 1. Handshake confirmation / approval & keepalive control frames (always unpaced).
             if self.pending_handshake_confirm
                 && frame_count < max_frames
                 && pt_len(&pkt) + INNER_HANDSHAKE_CONFIRM_BYTES <= max_pt
@@ -697,7 +775,7 @@ impl UdpSessionState {
                 frame_count += 1;
             }
 
-            // 2. Lane 0 fast datagrams (drop expired deadlines cleanly).
+            // 2. Lane 0 fast datagrams (never blocked by reliable pacer; drop expired deadlines).
             while frame_count < max_frames {
                 let Some(front) = self.fast_tx.front() else {
                     break;
@@ -721,28 +799,80 @@ impl UdpSessionState {
                 }
             }
 
-            // 3. Lane 2 ordered reliable chunks (zero-clone direct encode).
-            while frame_count < max_frames {
-                let rem = max_pt.saturating_sub(pt_len(&pkt));
-                if !self
-                    .ordered
-                    .write_tx_chunk_fitting(now, rem, &self.rtt, &mut pkt)
-                {
-                    break;
+            // 3 & 4. Reliable lanes (paced via GNS token bucket & dynamic congestion window).
+            let mut blackhole_shrunk = false;
+            if self.cc.can_send_paced() {
+                let cwnd = self.cc.cwnd_bytes(self.rtt.srtt_us());
+                // 3. Lane 2 ordered reliable chunks (zero-clone direct encode).
+                while frame_count < max_frames {
+                    let rem = max_pt.saturating_sub(pt_len(&pkt));
+                    let total_unacked = self
+                        .ordered
+                        .unacked_bytes()
+                        .saturating_add(self.bulk.unacked_bytes());
+                    let cwnd_rem = cwnd.saturating_sub(total_unacked);
+                    let res = self.ordered.write_tx_chunk_fitting(
+                        now,
+                        rem,
+                        cwnd_rem,
+                        total_unacked == 0,
+                        &self.rtt,
+                        &mut pkt,
+                    );
+                    if !res.wrote {
+                        break;
+                    }
+                    frame_count += 1;
+                    if let Some(info) = res.retransmitted
+                        && let Some(new_mtu) = self.cc.on_reliable_retransmit(
+                            now,
+                            self.rtt.srtt_us(),
+                            info.is_rto,
+                            info.chunk_payload_len,
+                            info.first_sent_at,
+                        )
+                    {
+                        self.apply_blackhole_mtu_shrink(new_mtu, out_events);
+                        blackhole_shrunk = true;
+                        break;
+                    }
                 }
-                frame_count += 1;
-            }
 
-            // 4. Lane 1 unordered bulk chunks (zero-clone direct encode).
-            while frame_count < max_frames {
-                let rem = max_pt.saturating_sub(pt_len(&pkt));
-                if !self
-                    .bulk
-                    .write_tx_chunk_fitting(now, rem, &self.rtt, &mut pkt)
-                {
-                    break;
+                // 4. Lane 1 unordered bulk chunks (zero-clone direct encode).
+                if !blackhole_shrunk {
+                    while frame_count < max_frames {
+                        let rem = max_pt.saturating_sub(pt_len(&pkt));
+                        let total_unacked = self
+                            .ordered
+                            .unacked_bytes()
+                            .saturating_add(self.bulk.unacked_bytes());
+                        let cwnd_rem = cwnd.saturating_sub(total_unacked);
+                        let res = self.bulk.write_tx_chunk_fitting(
+                            now,
+                            rem,
+                            cwnd_rem,
+                            total_unacked == 0,
+                            &self.rtt,
+                            &mut pkt,
+                        );
+                        if !res.wrote {
+                            break;
+                        }
+                        frame_count += 1;
+                        if let Some(info) = res.retransmitted
+                            && let Some(new_mtu) = self.cc.on_reliable_retransmit(
+                                now,
+                                self.rtt.srtt_us(),
+                                info.is_rto,
+                                info.chunk_payload_len,
+                                info.first_sent_at,
+                            )
+                        {
+                            self.apply_blackhole_mtu_shrink(new_mtu, out_events);
+                            break;
+                        }
+                    }
                 }
-                frame_count += 1;
             }
 
             if frame_count == 0 {
@@ -764,7 +894,7 @@ impl UdpSessionState {
                 let _ = encode_inner_frame(&ack, &mut pkt);
             }
 
-            if !self.finalize_and_emit_packet(pkt, out_datagrams) {
+            if !self.finalize_and_emit_packet(now, pkt, out_datagrams) {
                 self.closed = true;
                 break;
             }
@@ -774,6 +904,7 @@ impl UdpSessionState {
 
     fn finalize_and_emit_packet(
         &mut self,
+        now: Timestamp,
         mut packet: Vec<u8>,
         out_datagrams: &mut VecDeque<UdpDatagram>,
     ) -> bool {
@@ -797,7 +928,9 @@ impl UdpSessionState {
             return false;
         };
         packet.extend_from_slice(&tag);
-        self.tx_bytes = self.tx_bytes.saturating_add(packet.len() as u64);
+        let wire_len = packet.len();
+        self.tx_bytes = self.tx_bytes.saturating_add(wire_len as u64);
+        self.cc.on_packet_sent(now, wire_len);
         out_datagrams.push_back(UdpDatagram {
             peer: self.remote_addr,
             payload: packet,
@@ -824,11 +957,31 @@ impl UdpSessionState {
         {
             consider(now);
         }
-        if let Some(ts) = self.ordered.next_wakeup(now) {
+        if let Some(ts) = self.ordered.next_ack_wakeup(now) {
             consider(ts);
         }
-        if let Some(ts) = self.bulk.next_wakeup(now) {
+        if let Some(ts) = self.bulk.next_ack_wakeup(now) {
             consider(ts);
+        }
+        let pace_wake = self.cc.next_pacing_wakeup(now);
+        for tx_ts in [
+            self.ordered.next_tx_wakeup(now),
+            self.bulk.next_tx_wakeup(now),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            // Spin-free pacing: if reliable TX is ready now but token bucket is negative, schedule
+            // the exact microsecond wakeup when tokens refill.
+            if tx_ts <= now {
+                if let Some(pw) = pace_wake {
+                    consider(pw);
+                } else {
+                    consider(now);
+                }
+            } else {
+                consider(tx_ts);
+            }
         }
         if config.keepalive_interval_us > 0 {
             consider(
@@ -855,6 +1008,9 @@ impl UdpSessionState {
             tx_bytes: self.tx_bytes,
             rx_bytes: self.rx_bytes,
             application_drops: self.application_drops,
+            estimated_bandwidth_bps: self.cc.estimated_bandwidth_bps(),
+            acked_bandwidth_bps: self.cc.acked_bandwidth_bps(now),
+            queue_delay_us: self.cc.queue_delay_us(),
             lanes: [
                 LaneTelemetry {
                     queued_messages: self.fast_tx.len(),
@@ -865,7 +1021,6 @@ impl UdpSessionState {
                 self.bulk.telemetry(),
                 self.ordered.telemetry(),
             ],
-            ..TransportTelemetry::default()
         }
     }
 }
@@ -1233,7 +1388,7 @@ impl<A: AuthHook> UdpServerCore<A> {
                     && let Some(pid) = sess.peer_id
                 {
                     sess.pending_auth_accept = Some((pid, sess.limits));
-                    sess.flush(now, &self.config, &mut self.outbound);
+                    sess.flush(now, &self.config, &mut self.outbound, &mut self.events);
                 }
                 outcome
             } else {
@@ -1423,7 +1578,7 @@ impl<A: AuthHook> UdpServerCore<A> {
 
         let mut outcome = DataPacketOutcome::default();
         state.process_decoded_frames(&frames, now, &mut self.events, &mut outcome);
-        state.flush(now, &self.config, &mut self.outbound);
+        state.flush(now, &self.config, &mut self.outbound, &mut self.events);
         self.rx_scratch = plaintext;
 
         if let Some(reason) = outcome.remote_disconnect {
@@ -1633,7 +1788,7 @@ impl<A: AuthHook> TransportDriver for UdpServerCore<A> {
     fn flush(&mut self, now: Timestamp) {
         self.last_now = now;
         for sess in self.sessions.values_mut() {
-            sess.flush(now, &self.config, &mut self.outbound);
+            sess.flush(now, &self.config, &mut self.outbound, &mut self.events);
         }
     }
 
@@ -1647,7 +1802,12 @@ impl<A: AuthHook> TransportDriver for UdpServerCore<A> {
         };
         if let Some(sess) = self.sessions.get_mut(&session) {
             sess.disconnect_requested = Some(code);
-            sess.flush(self.last_now, &self.config, &mut self.outbound);
+            sess.flush(
+                self.last_now,
+                &self.config,
+                &mut self.outbound,
+                &mut self.events,
+            );
         }
         self.remove_session(session, reason);
     }
@@ -1932,7 +2092,7 @@ impl UdpClientCore {
             now,
         ));
         sess.pending_handshake_confirm = true;
-        sess.flush(now, &self.config, &mut self.outbound);
+        sess.flush(now, &self.config, &mut self.outbound, &mut self.events);
 
         self.phase = ClientPhase::Confirming {
             started_at,
@@ -2103,7 +2263,7 @@ impl UdpClientCore {
                 } else if now.saturating_sub(*last_sent_at) >= self.config.handshake_retry_us {
                     *last_sent_at = now;
                     sess.pending_handshake_confirm = true;
-                    sess.flush(now, &self.config, &mut self.outbound);
+                    sess.flush(now, &self.config, &mut self.outbound, &mut self.events);
                 }
             }
             ClientPhase::Connected(sess) => {
@@ -2237,7 +2397,7 @@ impl TransportDriver for UdpClientCore {
     fn flush(&mut self, now: Timestamp) {
         self.last_now = now;
         if let ClientPhase::Connected(sess) = &mut self.phase {
-            sess.flush(now, &self.config, &mut self.outbound);
+            sess.flush(now, &self.config, &mut self.outbound, &mut self.events);
         }
     }
 
@@ -2255,7 +2415,12 @@ impl TransportDriver for UdpClientCore {
         match &mut self.phase {
             ClientPhase::Connected(sess) | ClientPhase::Confirming { sess, .. } => {
                 sess.disconnect_requested = Some(code);
-                sess.flush(self.last_now, &self.config, &mut self.outbound);
+                sess.flush(
+                    self.last_now,
+                    &self.config,
+                    &mut self.outbound,
+                    &mut self.events,
+                );
             }
             _ => {}
         }
