@@ -23,6 +23,18 @@ fn ready(
     tx: &EventSender,
     session: SessionId,
 ) -> (InternalEvent, [mpsc::Receiver<QueuedMessage>; 3]) {
+    let (handle, lanes) = test_handle(tx);
+    (
+        InternalEvent::SessionReady {
+            session,
+            limits: handle.limits,
+            handle,
+        },
+        lanes,
+    )
+}
+
+fn test_handle(tx: &EventSender) -> (WsSessionHandle, [mpsc::Receiver<QueuedMessage>; 3]) {
     let config = config();
     let limits = PayloadLimits {
         max_reliable_message: 32,
@@ -36,6 +48,7 @@ fn ready(
     let handle = WsSessionHandle {
         peer_id: Some(PeerId(71)),
         lane0_tx,
+        snapshot_slot: Arc::default(),
         lane2_tx,
         lane1_tx,
         backpressure_bytes: 128,
@@ -46,14 +59,47 @@ fn ready(
         connected: true,
         terminal_pending: false,
     };
-    (
-        InternalEvent::SessionReady {
-            session,
-            handle,
-            limits,
-        },
-        [ordered, fast, bulk],
-    )
+    (handle, [ordered, fast, bulk])
+}
+
+struct OutboundHarness {
+    core: WsDriverCore,
+    id: SessionId,
+    lanes: [mpsc::Receiver<QueuedMessage>; 3],
+    snapshots: Arc<LatestSnapshotSlot>,
+    stats: Arc<SharedWsStats>,
+}
+
+impl OutboundHarness {
+    fn new(backpressure_bytes: usize) -> Self {
+        let (mut core, tx) = harness();
+        let (mut handle, lanes) = test_handle(&tx);
+        let id = SessionId::new(1, 1);
+        handle.backpressure_bytes = backpressure_bytes;
+        let snapshots = handle.snapshot_slot.clone();
+        let stats = handle.stats.clone();
+        core.sessions.insert(id, handle);
+        Self {
+            core,
+            id,
+            lanes,
+            snapshots,
+            stats,
+        }
+    }
+}
+
+fn check_queue(stats: &SharedWsStats, expected: [(usize, usize); 3], drops: u64) {
+    let telemetry = stats.snapshot_telemetry(Timestamp::ZERO);
+    assert_eq!(
+        telemetry.lanes.map(|l| (l.queued_messages, l.queued_bytes)),
+        expected
+    );
+    assert_eq!(
+        stats.total_queued_bytes.load(Ordering::Relaxed),
+        expected.iter().map(|(_, bytes)| bytes).sum::<usize>()
+    );
+    assert_eq!(telemetry.application_drops, drops);
 }
 
 fn inbound(session: SessionId, size: usize) -> InternalEvent {
@@ -388,23 +434,28 @@ async fn panic_faults_only_the_owning_auth_worker() -> std::io::Result<()> {
 
 #[tokio::test]
 async fn continuously_busy_lanes_each_win_once_in_three_frames() -> Result<(), RejectedMessage> {
-    let (mut core, tx) = harness();
-    let id = SessionId::new(1, 1);
-    let (event, mut lanes) = ready(&tx, id);
-    assert!(tx.send(event).await.is_ok());
-    core.drain_channel_bounded(Timestamp::ZERO);
+    let OutboundHarness {
+        mut core,
+        id,
+        mut lanes,
+        snapshots,
+        ..
+    } = OutboundHarness::new(128);
     for _ in 0..2 {
         core.try_send(id, OutboundMessage::reliable_ordered(vec![1]))?;
         core.try_send(id, OutboundMessage::fast_input(vec![2], None))?;
         core.try_send(id, OutboundMessage::reliable_bulk(vec![3]))?;
     }
+    let mut cursor = 0;
     for _ in 0..64 {
         for expected in [
             Lane::ReliableOrdered,
             Lane::UnreliableFast,
             Lane::ReliableBulk,
         ] {
-            let next = next_data(&mut lanes).await.and_then(QueuedMessage::dequeue);
+            let next = next_data(&mut lanes, &snapshots, &mut cursor)
+                .await
+                .and_then(QueuedMessage::dequeue);
             assert_eq!(next.as_ref().map(|m| m.lane), Some(expected));
             if let Some(msg) = next {
                 core.try_send(id, msg)?;
@@ -556,5 +607,208 @@ async fn replaceable_snapshot_sheds_when_outbound_byte_budget_is_full()
             message,
         }) if message.payload == vec![4; 16]
     ));
+    Ok(())
+}
+
+#[test]
+fn wan_fallback_only_tightens_queue_limits() {
+    let cfg = WebSocketConfig::wan_fallback();
+    assert!(cfg.validate().is_ok());
+    assert_eq!(
+        cfg,
+        WebSocketConfig {
+            ws_backpressure_bytes: 16 * 1024,
+            per_lane_queue_capacity: 64,
+            ..WebSocketConfig::default()
+        }
+    );
+}
+
+#[tokio::test]
+async fn sixty_snapshots_leave_only_the_latest_credit_and_payload() -> Result<(), RejectedMessage> {
+    let mut h = OutboundHarness::new(1);
+    for seq in 0..60 {
+        h.core
+            .try_send(h.id, OutboundMessage::fast_snapshot(vec![seq], None))?;
+        check_queue(&h.stats, [(1, 1), (0, 0), (0, 0)], u64::from(seq));
+    }
+    let next = next_data(&mut h.lanes, &h.snapshots, &mut 0)
+        .await
+        .and_then(QueuedMessage::dequeue);
+    assert!(next.is_some_and(|m| m.is_replaceable_snapshot && m.payload == [59]));
+    check_queue(&h.stats, [(0, 0); 3], 59);
+    Ok(())
+}
+
+#[test]
+fn replacement_reuses_the_last_sixteen_bytes_of_credit() -> Result<(), RejectedMessage> {
+    let mut h = OutboundHarness::new(32);
+    h.core
+        .try_send(h.id, OutboundMessage::reliable_ordered(vec![0; 16]))?;
+    for seq in 1..=2 {
+        h.core
+            .try_send(h.id, OutboundMessage::fast_snapshot(vec![seq; 16], None))?;
+        check_queue(&h.stats, [(1, 16), (0, 0), (1, 16)], u64::from(seq - 1));
+    }
+    let latest = h.snapshots.try_take().and_then(QueuedMessage::dequeue);
+    assert!(latest.is_some_and(|m| m.payload == [2; 16]));
+    check_queue(&h.stats, [(0, 0), (0, 0), (1, 16)], 1);
+    drop(h.lanes);
+    check_queue(&h.stats, [(0, 0); 3], 1);
+    Ok(())
+}
+
+#[test]
+fn pressure_or_insufficient_credit_sheds_both_snapshots() -> Result<(), RejectedMessage> {
+    for (threshold, size) in [(16, 1), (128, 17)] {
+        let mut h = OutboundHarness::new(threshold);
+        h.core
+            .try_send(h.id, OutboundMessage::fast_snapshot(vec![1; 8], None))?;
+        h.core
+            .try_send(h.id, OutboundMessage::reliable_bulk(vec![2; 16]))?;
+        h.core
+            .try_send(h.id, OutboundMessage::fast_snapshot(vec![3; size], None))?;
+        assert!(h.snapshots.try_take().is_none());
+        check_queue(&h.stats, [(0, 0), (1, 16), (0, 0)], 2);
+    }
+    Ok(())
+}
+
+#[test]
+fn teardown_returns_snapshot_credit_without_writer_progress() -> Result<(), RejectedMessage> {
+    for disconnect in [true, false] {
+        let mut h = OutboundHarness::new(128);
+        h.core
+            .try_send(h.id, OutboundMessage::fast_snapshot(vec![1; 8], None))?;
+        if disconnect {
+            assert!(h.core.disconnect(h.id, DisconnectReason::LocalClose(0)));
+            check_queue(&h.stats, [(0, 0); 3], 0);
+        }
+        drop(h.core);
+        assert!(h.snapshots.is_closed());
+        assert!(
+            matches!(h.snapshots.replace_latest(&h.stats, 128, OutboundMessage::fast_snapshot(vec![2], None)),
+            Err(RejectedMessage { error: SendError::NotConnected, message }) if message.payload == [2])
+        );
+        check_queue(&h.stats, [(0, 0); 3], 0);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn continuously_busy_sources_each_win_once_in_four_frames() -> Result<(), RejectedMessage> {
+    let mut h = OutboundHarness::new(128);
+    for msg in [
+        OutboundMessage::reliable_ordered(vec![0]),
+        OutboundMessage::fast_input(vec![1], None),
+        OutboundMessage::fast_snapshot(vec![2], None),
+        OutboundMessage::reliable_bulk(vec![3]),
+    ] {
+        h.core.try_send(h.id, msg)?;
+    }
+    let mut cursor = 0;
+    for expected in (0..4).cycle().take(256) {
+        let next = next_data(&mut h.lanes, &h.snapshots, &mut cursor)
+            .await
+            .and_then(QueuedMessage::dequeue);
+        assert!(next.as_ref().is_some_and(|m| m.payload == [expected]));
+        if let Some(msg) = next {
+            h.core.try_send(h.id, msg)?;
+        }
+    }
+    check_queue(&h.stats, [(2, 2), (1, 1), (1, 1)], 0);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn snapshot_waiter_wakes_for_data_and_close_after_fifos_close()
+-> Result<(), Box<dyn std::error::Error>> {
+    let h = OutboundHarness::new(128);
+    let mut lanes = h.lanes;
+    for lane in &mut lanes {
+        lane.close();
+    }
+    let snapshots = h.snapshots.clone();
+    let (ack, mut observed) = mpsc::channel(1);
+    let reader = tokio::spawn(async move {
+        let mut cursor = 0;
+        while let Some(q) = next_data(&mut lanes, &snapshots, &mut cursor).await {
+            let _ = ack.send(q.dequeue().map(|m| m.payload)).await;
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(3), async {
+        for seq in 0..=255 {
+            assert!(
+                h.snapshots
+                    .replace_latest(
+                        &h.stats,
+                        128,
+                        OutboundMessage::fast_snapshot(vec![seq], None)
+                    )
+                    .is_ok()
+            );
+            assert_eq!(observed.recv().await, Some(Some(vec![seq])));
+        }
+        h.snapshots.close();
+        reader.await
+    })
+    .await??;
+    check_queue(&h.stats, [(0, 0); 3], 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn full_input_fifo_does_not_block_snapshot_replacement_or_lose_inputs()
+-> Result<(), RejectedMessage> {
+    let mut h = OutboundHarness::new(128);
+    for seq in 0..8 {
+        h.core
+            .try_send(h.id, OutboundMessage::fast_input(vec![seq], None))?;
+    }
+    for seq in 8..=9 {
+        h.core
+            .try_send(h.id, OutboundMessage::fast_snapshot(vec![seq], None))?;
+    }
+    assert!(
+        matches!(h.core.try_send(h.id, OutboundMessage::fast_input(vec![10], None)),
+        Err(RejectedMessage { error: SendError::WouldBlock, message }) if message.payload == [10])
+    );
+    check_queue(&h.stats, [(9, 9), (0, 0), (0, 0)], 1);
+    // Closing only the slot must leave every queued input readable in order.
+    h.snapshots.close();
+    let mut cursor = 2;
+    for seq in 0..8 {
+        let msg = next_data(&mut h.lanes, &h.snapshots, &mut cursor)
+            .await
+            .and_then(QueuedMessage::dequeue);
+        assert!(msg.is_some_and(|m| !m.is_replaceable_snapshot && m.payload == [seq]));
+    }
+    check_queue(&h.stats, [(0, 0); 3], 1);
+    Ok(())
+}
+
+#[test]
+fn expired_and_oversized_snapshots_preserve_the_pending_credit() -> Result<(), RejectedMessage> {
+    let mut h = OutboundHarness::new(128);
+    h.core.try_send(
+        h.id,
+        OutboundMessage::fast_snapshot(vec![1; 16], Some(Timestamp(10))),
+    )?;
+    h.core.try_send(
+        h.id,
+        OutboundMessage::fast_snapshot(vec![2], Some(Timestamp::ZERO)),
+    )?;
+    assert!(
+        matches!(h.core.try_send(h.id, OutboundMessage::fast_snapshot(vec![3; 33], None)),
+        Err(RejectedMessage { error: SendError::TooLarge {actual: 33, maximum: 32}, message }) if message.payload == [3; 33])
+    );
+    check_queue(&h.stats, [(1, 16), (0, 0), (0, 0)], 1);
+    h.core.drain_channel_bounded(Timestamp(10));
+    assert!(
+        h.snapshots
+            .try_take()
+            .is_some_and(|q| q.dequeue().is_none())
+    );
+    check_queue(&h.stats, [(0, 0); 3], 2);
     Ok(())
 }

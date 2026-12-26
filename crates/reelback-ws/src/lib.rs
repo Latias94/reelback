@@ -5,11 +5,11 @@
 //! - Pure Rust TLS (`rustls` + `webpki-roots`) with zero `openssl-sys` dependencies.
 //! - Reports [`reelback_core::UnreliableCapability::ReliableFallback`] so `reelback-core`
 //!   automatically clamps rollback input redundancy to `1` (anti-TCP-meltdown).
-//! - Selectively drops outbound [`reelback_core::OutboundMessage`]s marked
-//!   `is_replaceable_snapshot` when queued outbound bytes exceed
-//!   [`WebSocketConfig::ws_backpressure_bytes`], incrementing
-//!   [`reelback_core::TransportTelemetry::application_drops`] while **never** dropping player
-//!   inputs or `Lane::ReliableOrdered` control messages.
+//! - Keeps only the latest pending replaceable fast snapshot per session. When other queued
+//!   bytes reach [`WebSocketConfig::ws_backpressure_bytes`] or the replacement cannot fit,
+//!   both snapshots are shed. Each discarded snapshot contributes to
+//!   [`reelback_core::TransportTelemetry::application_drops`]. Inputs and reliable lanes
+//!   retain independent FIFO queues. See [`WebSocketConfig::wan_fallback`] for WAN limits.
 //! - Zero Double-ARQ (`software_retransmits == 0` across all lanes) and `TCP_NODELAY` enabled.
 //! - Seamless [`reelback_core::TransportMux`] interop alongside `reelback-webtransport-native`.
 

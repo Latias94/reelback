@@ -10,7 +10,7 @@ mod queue;
 #[cfg(test)]
 mod tests;
 use auth::AuthExecutor;
-use queue::{EventReceiver, EventSender, InboundCredit, QueuedMessage};
+use queue::{EventReceiver, EventSender, InboundCredit, LatestSnapshotSlot, QueuedMessage};
 
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
@@ -72,11 +72,10 @@ pub struct WebSocketConfig {
     pub max_unreliable_payload: usize,
     /// Preferred bulk chunk size advertised in [`PayloadLimits`] (default `16 KiB`).
     pub preferred_bulk_chunk: usize,
-    /// Outbound queued byte ceiling above which replaceable `Lane::UnreliableFast` snapshots
-    /// (`is_replaceable_snapshot`) are proactively dropped to prevent TCP bufferbloat while
-    /// preserving inputs and Lane 2 control messages (ADR-0003, default `64 KiB`).
+    /// At this many queued bytes excluding the pending snapshot (default 64 KiB),
+    /// shed both pending and incoming replaceable snapshots. Other messages retain FIFO order.
     pub ws_backpressure_bytes: usize,
-    /// Per-lane bounded queue capacity per session (backpressure triggers `WouldBlock`).
+    /// Per-lane FIFO capacity per session. Fast snapshots have a separate single slot.
     pub per_lane_queue_capacity: usize,
     /// Shared inbound event queue capacity.
     pub inbound_event_capacity: usize,
@@ -121,6 +120,16 @@ impl Default for WebSocketConfig {
 }
 
 impl WebSocketConfig {
+    /// Tighter FIFO and snapshot backlog limits for public WAN fallback connections.
+    #[must_use]
+    pub fn wan_fallback() -> Self {
+        Self {
+            ws_backpressure_bytes: 16 * 1024,
+            per_lane_queue_capacity: 64,
+            ..Self::default()
+        }
+    }
+
     /// Validates configuration invariants before starting a server or client driver.
     pub fn validate(&self) -> Result<(), WebSocketError> {
         if self.max_reliable_message == 0 || self.max_unreliable_payload == 0 {
@@ -311,6 +320,7 @@ impl SharedWsStats {
 struct WsSessionHandle {
     peer_id: Option<PeerId>,
     lane0_tx: mpsc::Sender<QueuedMessage>,
+    snapshot_slot: Arc<LatestSnapshotSlot>,
     lane1_tx: mpsc::Sender<QueuedMessage>,
     lane2_tx: mpsc::Sender<QueuedMessage>,
     close_tx: mpsc::Sender<DisconnectReason>,
@@ -320,6 +330,12 @@ struct WsSessionHandle {
     stats: Arc<SharedWsStats>,
     connected: bool,
     terminal_pending: bool,
+}
+
+impl Drop for WsSessionHandle {
+    fn drop(&mut self) {
+        self.snapshot_slot.close();
+    }
 }
 
 enum InternalEvent {
@@ -486,19 +502,12 @@ impl WsDriverCore {
             });
         }
 
-        // ADR-0003 ReliableFallback Backpressure Rule:
-        // Shed ONLY `Lane::UnreliableFast` replaceable snapshots when queued bytes exceed
-        // `ws_backpressure_bytes`; player inputs and Lanes 1/2 are NEVER shed here.
-        let is_sheddable = message.lane == Lane::UnreliableFast && message.is_replaceable_snapshot;
-        if is_sheddable {
-            let queued = handle.stats.total_queued_bytes.load(Ordering::Relaxed);
-            if queued >= handle.backpressure_bytes {
-                handle
-                    .stats
-                    .application_drops
-                    .fetch_add(1, Ordering::Relaxed);
-                return Ok(());
-            }
+        if message.lane == Lane::UnreliableFast && message.is_replaceable_snapshot {
+            return handle.snapshot_slot.replace_latest(
+                &handle.stats,
+                handle.backpressure_bytes,
+                message,
+            );
         }
 
         let tx = match message.lane {
@@ -510,34 +519,14 @@ impl WsDriverCore {
         // Reserve capacity BEFORE recording enqueue and publishing so writer tasks can NEVER
         // run `record_dequeue` ahead of `record_enqueue` on a multi-threaded runtime.
         match tx.try_reserve() {
-            Ok(permit) => match QueuedMessage::reserve(&handle.stats, message) {
-                Ok(queued) => {
-                    permit.send(queued);
-                    Ok(())
-                }
-                Err(rej) if is_sheddable && rej.error == SendError::WouldBlock => {
-                    handle
-                        .stats
-                        .application_drops
-                        .fetch_add(1, Ordering::Relaxed);
-                    Ok(())
-                }
-                Err(rej) => Err(rej),
-            },
-            Err(mpsc::error::TrySendError::Full(())) => {
-                if is_sheddable {
-                    handle
-                        .stats
-                        .application_drops
-                        .fetch_add(1, Ordering::Relaxed);
-                    Ok(())
-                } else {
-                    Err(RejectedMessage {
-                        message,
-                        error: SendError::WouldBlock,
-                    })
-                }
+            Ok(permit) => {
+                permit.send(QueuedMessage::reserve(&handle.stats, message)?);
+                Ok(())
             }
+            Err(mpsc::error::TrySendError::Full(())) => Err(RejectedMessage {
+                message,
+                error: SendError::WouldBlock,
+            }),
             Err(mpsc::error::TrySendError::Closed(())) => Err(RejectedMessage {
                 message,
                 error: SendError::NotConnected,
@@ -567,6 +556,7 @@ impl WsDriverCore {
     fn disconnect(&mut self, session: SessionId, reason: DisconnectReason) -> bool {
         if let Some(sess) = self.sessions.get_mut(&session) {
             sess.connected = false;
+            sess.snapshot_slot.close();
             let _ = sess.close_tx.try_send(reason);
             true
         } else {
@@ -579,6 +569,7 @@ impl Drop for WsDriverCore {
     fn drop(&mut self) {
         let _ = self.shutdown_tx.send(true);
         for sess in self.sessions.values() {
+            sess.snapshot_slot.close();
             let _ = sess.close_tx.try_send(DisconnectReason::LocalClose(0));
         }
         for task in &self.tasks {
@@ -644,7 +635,9 @@ impl WebSocketServerDriver {
                     drop(stream);
                     continue;
                 };
-                let _ = stream.set_nodelay(true);
+                if stream.set_nodelay(true).is_err() || !matches!(stream.nodelay(), Ok(true)) {
+                    continue;
+                }
                 let session_id = ids.alloc();
                 let tx = event_tx.for_session();
                 let auth_hook = auth_shared.clone();
@@ -1066,8 +1059,8 @@ async fn run_client_ws_session(
     )
     .await
     {
-        Ok(Ok((s, _resp))) => s,
-        Ok(Err(_)) => {
+        Ok(Ok((s, _resp))) if matches!(s.get_ref().get_ref().nodelay(), Ok(true)) => s,
+        Ok(_) => {
             let _ = event_tx
                 .send(InternalEvent::Disconnected {
                     session: session_id,
@@ -1207,6 +1200,8 @@ fn ws_close_frame(reason: DisconnectReason) -> CloseFrame {
 
 fn decode_ws_close_code(frame: Option<CloseFrame>) -> DisconnectReason {
     match frame.map(|f| f.code) {
+        // Tungstenite normalizes forbidden wire codes to a protocol error.
+        Some(CloseCode::Protocol) => DisconnectReason::TransportFault(15),
         Some(CloseCode::Library(code)) if (4001..=4999).contains(&code) => {
             DisconnectReason::RemoteClose(code - 4000)
         }
@@ -1214,18 +1209,41 @@ fn decode_ws_close_code(frame: Option<CloseFrame>) -> DisconnectReason {
     }
 }
 
-// Rotate past the actual winner. A continuously ready lane waits for at most two
-// other data frames. The outer select always gives control frames first refusal.
-async fn next_data(lanes: &mut [mpsc::Receiver<QueuedMessage>; 3]) -> Option<QueuedMessage> {
-    let [first, second, third] = lanes;
-    let (advance, msg) = tokio::select! {
-        biased;
-        msg = first.recv() => (1, msg),
-        msg = second.recv() => (2, msg),
-        msg = third.recv() => (3, msg),
-    };
-    lanes.rotate_left(advance);
-    msg
+// Poll in rotating order and advance only on delivery. A closed source must
+// neither starve another source nor end the session while data can still arrive.
+async fn next_data(
+    lanes: &mut [mpsc::Receiver<QueuedMessage>; 3],
+    snapshots: &LatestSnapshotSlot,
+    cursor: &mut usize,
+) -> Option<QueuedMessage> {
+    use std::task::Poll;
+
+    let [ordered, input, bulk] = lanes;
+    // Give the slot the same cooperative task budget as Tokio's channel receivers.
+    let mut latest = std::pin::pin!(tokio::task::coop::cooperative(snapshots.recv_latest()));
+    std::future::poll_fn(|cx| {
+        let mut result = Poll::Ready(None);
+        for offset in 0..4 {
+            let source = (*cursor + offset) % 4;
+            let polled = match source {
+                0 => ordered.poll_recv(cx),
+                1 => input.poll_recv(cx),
+                2 if snapshots.is_closed() => continue,
+                2 => latest.as_mut().poll(cx),
+                _ => bulk.poll_recv(cx),
+            };
+            match polled {
+                Poll::Ready(Some(message)) => {
+                    *cursor = (source + 1) % 4;
+                    return Poll::Ready(Some(message));
+                }
+                Poll::Ready(None) => (),
+                Poll::Pending => result = Poll::Pending,
+            }
+        }
+        result
+    })
+    .await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1254,6 +1272,7 @@ async fn run_active_ws_session<S>(
     };
 
     let stats = Arc::new(SharedWsStats::new(config, event_tx.clock.clone()));
+    let snapshot_slot = Arc::new(LatestSnapshotSlot::default());
     let (lane0_tx, lane0_rx) = mpsc::channel::<QueuedMessage>(config.per_lane_queue_capacity);
     let (lane1_tx, lane1_rx) = mpsc::channel::<QueuedMessage>(config.per_lane_queue_capacity);
     let (lane2_tx, lane2_rx) = mpsc::channel::<QueuedMessage>(config.per_lane_queue_capacity);
@@ -1262,6 +1281,7 @@ async fn run_active_ws_session<S>(
     let handle = WsSessionHandle {
         peer_id,
         lane0_tx,
+        snapshot_slot: snapshot_slot.clone(),
         lane1_tx,
         lane2_tx,
         close_tx,
@@ -1296,10 +1316,12 @@ async fn run_active_ws_session<S>(
 
     // Control traffic has priority over the round-robin data scheduler.
     {
+        let snapshots = snapshot_slot.clone();
         let st = Arc::clone(&stats);
         let ping_state = Arc::clone(&pending_ping);
         sub_tasks.spawn_on(async move {
             let mut lanes = [lane2_rx, lane0_rx, lane1_rx];
+            let mut cursor = 0;
             let mut ping_ticker = tokio::time::interval(ping_interval);
             ping_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             let mut ping_seq = 1u64;
@@ -1322,8 +1344,8 @@ async fn run_active_ws_session<S>(
                         *ping_state.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some((seq, Instant::now()));
                         (Message::Ping(seq.to_le_bytes().to_vec().into()), 0)
                     }
-                    queued = next_data(&mut lanes) => {
-                        let Some(queued) = queued else { return DisconnectReason::LocalClose(0) };
+                    // After all senders drop, keep the sink alive for the coordinator's Close.
+                    Some(queued) = next_data(&mut lanes, &snapshots, &mut cursor) => {
                         let Some(msg) = queued.dequeue() else { continue };
                         let max = if msg.lane == Lane::UnreliableFast { max_unreliable_payload } else { max_reliable_message };
                         let Ok(bytes) = encode_data_frame(msg.lane, msg.is_replaceable_snapshot, &msg.payload, max) else {
@@ -1431,6 +1453,7 @@ async fn run_active_ws_session<S>(
         }
     };
 
+    snapshot_slot.close();
     if send_close_frame
         && graceful_close_tx
             .send(ws_close_frame(disconnect_reason))

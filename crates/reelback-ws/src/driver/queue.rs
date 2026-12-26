@@ -1,5 +1,7 @@
 //! Admission permits follow events through both the async channel and the poll backlog.
 use super::*;
+use std::sync::atomic::AtomicBool;
+use tokio::sync::Notify;
 
 pub(super) struct InboundCredit {
     _slot: OwnedSemaphorePermit,
@@ -84,6 +86,108 @@ pub(super) struct QueuedMessage {
     credit: OutboundCredit,
 }
 
+/// Single producer, single writer. Only pending snapshots can be superseded.
+#[derive(Default)]
+pub(super) struct LatestSnapshotSlot {
+    slot: Mutex<Option<QueuedMessage>>,
+    closed: AtomicBool,
+    notify: Notify,
+}
+
+impl LatestSnapshotSlot {
+    pub(super) fn replace_latest(
+        &self,
+        stats: &Arc<SharedWsStats>,
+        backpressure_bytes: usize,
+        message: OutboundMessage,
+    ) -> Result<(), RejectedMessage> {
+        if self.is_closed() {
+            return Err(RejectedMessage {
+                message,
+                error: SendError::NotConnected,
+            });
+        }
+        if stats.drop_expired(&message) {
+            return Ok(());
+        }
+
+        let mut guard = self
+            .slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.is_closed() {
+            return Err(RejectedMessage {
+                message,
+                error: SendError::NotConnected,
+            });
+        }
+        let old = guard.take();
+        let superseded = u64::from(old.is_some());
+        let other_queued = stats
+            .total_queued_bytes
+            .load(Ordering::Relaxed)
+            .saturating_sub(old.as_ref().map_or(0, |q| q.credit.bytes));
+        if other_queued >= backpressure_bytes
+            || message.payload.len() > stats.max_outbound_bytes.saturating_sub(other_queued)
+        {
+            drop(guard);
+            drop(old);
+            stats
+                .application_drops
+                .fetch_add(1 + superseded, Ordering::Relaxed);
+            return Ok(());
+        }
+
+        // Return the credit before charging its replacement, even at the byte limit.
+        // Defer freeing the old payload until after unlocking.
+        let old_message = old.map(|q| {
+            drop(q.credit);
+            q.message
+        });
+        *guard = Some(QueuedMessage::after_budget_check(stats, message));
+        drop(guard);
+        if old_message.is_some() {
+            stats.application_drops.fetch_add(1, Ordering::Relaxed);
+        }
+        drop(old_message);
+        self.notify.notify_one();
+        Ok(())
+    }
+
+    pub(super) fn try_take(&self) -> Option<QueuedMessage> {
+        self.slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+    }
+
+    pub(super) fn close(&self) {
+        self.closed.store(true, Ordering::Release);
+        drop(self.try_take());
+        self.notify.notify_waiters();
+    }
+
+    pub(super) fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
+    }
+
+    pub(super) async fn recv_latest(&self) -> Option<QueuedMessage> {
+        loop {
+            // Register before checking either condition, including concurrent close.
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if let Some(message) = self.try_take() {
+                return Some(message);
+            }
+            if self.is_closed() {
+                return None;
+            }
+            notified.await;
+        }
+    }
+}
+
 struct OutboundCredit {
     stats: Arc<SharedWsStats>,
     lane: Lane,
@@ -102,7 +206,6 @@ impl QueuedMessage {
         message: OutboundMessage,
     ) -> Result<Self, RejectedMessage> {
         let bytes = message.payload.len();
-        let lane = message.lane;
         // Only the driver (&mut self) produces messages. Consumers can only release credits.
         if bytes
             > stats
@@ -114,15 +217,21 @@ impl QueuedMessage {
                 error: SendError::WouldBlock,
             });
         }
+        Ok(Self::after_budget_check(stats, message))
+    }
+
+    fn after_budget_check(stats: &Arc<SharedWsStats>, message: OutboundMessage) -> Self {
+        let bytes = message.payload.len();
+        let lane = message.lane;
         stats.record_enqueue(lane, bytes);
-        Ok(Self {
+        Self {
             message,
             credit: OutboundCredit {
                 stats: stats.clone(),
                 lane,
                 bytes,
             },
-        })
+        }
     }
 
     pub(super) fn dequeue(self) -> Option<OutboundMessage> {

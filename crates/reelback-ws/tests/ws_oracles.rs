@@ -3,6 +3,7 @@
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::time::{Duration, Instant};
 
+use futures_util::{SinkExt, StreamExt};
 use reelback_core::{
     AuthHook, BeforeFrame, BulkCapability, DisconnectReason, FastAckMessage, Lane, OutboundMessage,
     PeerId, PollBudget, SendError, SessionId, Timestamp, TransportDriver, TransportEvent,
@@ -12,7 +13,17 @@ use reelback_webtransport_native::{
     ClientTlsConfig, SelfSignedIdentity, WebTransportClientDriver, WebTransportConfig,
     WebTransportServerDriver,
 };
+use reelback_ws::protocol::{encode_data_frame, encode_handshake_ok, encode_handshake_request};
 use reelback_ws::{WebSocketClientDriver, WebSocketConfig, WebSocketServerDriver};
+use tokio::io::AsyncWriteExt;
+use tokio::net::TcpStream;
+use tokio::runtime::Handle;
+use tokio_tungstenite::WebSocketStream;
+use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::protocol::frame::{
+    Frame, FrameHeader,
+    coding::{Control, Data, OpCode},
+};
 
 struct TokenAuth {
     expected: Vec<u8>,
@@ -660,4 +671,306 @@ fn ws_graceful_close_propagates_rfc6455_close_code_without_transport_fault() {
         ),
         "expected RemoteClose(0) on server drop, got {drop_disc:?}"
     );
+}
+
+fn loopback_server(config: WebSocketConfig) -> WebSocketServerDriver {
+    WebSocketServerDriver::bind(
+        SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+        config,
+        TokenAuth {
+            expected: b"oracle".to_vec(),
+            next_peer: 1,
+        },
+        &Handle::current(),
+    )
+    .unwrap()
+}
+
+async fn next_event(driver: &mut impl TransportDriver) -> TransportEvent {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let mut events = Vec::new();
+        loop {
+            let _ = driver.poll(
+                Timestamp::ZERO,
+                &mut events,
+                PollBudget {
+                    max_events: 1,
+                    max_bytes: usize::MAX,
+                },
+            );
+            if let Some(event) = events.pop() {
+                return event;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("timed out waiting for a driver event")
+}
+
+async fn connected(driver: &mut impl TransportDriver) -> SessionId {
+    match next_event(driver).await {
+        TransportEvent::Connected { session, .. } => session,
+        other => panic!("expected connection, got {other:?}"),
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn ws_loopback_coalesces_only_snapshots_during_a_stalled_writer_burst() {
+    // One runtime thread and no await during the burst keep both socket tasks paused.
+    // The default 64 KiB threshold leaves room for the latest snapshot above the bulk.
+    let config = WebSocketConfig::default();
+    let mut server = loopback_server(config);
+    let mut client = WebSocketClientDriver::connect(
+        format!("ws://{}/", server.local_addr()),
+        b"oracle".to_vec(),
+        config,
+        &Handle::current(),
+    )
+    .unwrap();
+    let client_id = connected(&mut client).await;
+    let id = connected(&mut server).await;
+    let bulk = vec![0x5a; 32 * 1024];
+    server
+        .try_send(id, OutboundMessage::reliable_bulk(bulk.clone()))
+        .unwrap();
+    for seq in 0..60 {
+        server
+            .try_send(id, OutboundMessage::fast_snapshot(vec![seq; 400], None))
+            .unwrap();
+    }
+    for seq in 0..10 {
+        server
+            .try_send(id, OutboundMessage::fast_input(vec![seq], None))
+            .unwrap();
+    }
+    for seq in 0..4 {
+        server
+            .try_send(id, OutboundMessage::reliable_ordered(vec![seq]))
+            .unwrap();
+    }
+    let telemetry = server.telemetry(id).unwrap();
+    assert_eq!(telemetry.application_drops, 59);
+    assert_eq!(telemetry.lanes.map(|l| l.queued_messages), [11, 1, 4]);
+    let mut inputs = Vec::new();
+    let mut ordered = Vec::new();
+    let mut snapshots = Vec::new();
+    let mut bulks = Vec::new();
+    for _ in 0..16 {
+        let TransportEvent::Message(msg) = next_event(&mut client).await else {
+            panic!("disconnected during coalesced burst");
+        };
+        assert_eq!(msg.session, client_id);
+        match msg.lane {
+            Lane::UnreliableFast if msg.payload.len() == 1 => inputs.push(msg.payload),
+            Lane::UnreliableFast => snapshots.push(msg.payload),
+            Lane::ReliableOrdered => ordered.push(msg.payload),
+            Lane::ReliableBulk => bulks.push(msg.payload),
+        }
+    }
+    assert_eq!(inputs, (0..10).map(|i| vec![i]).collect::<Vec<_>>());
+    assert_eq!(ordered, (0..4).map(|i| vec![i]).collect::<Vec<_>>());
+    assert_eq!(snapshots, [vec![59; 400]]);
+    assert_eq!(bulks, [bulk]);
+    assert!(
+        server
+            .telemetry(id)
+            .unwrap()
+            .lanes
+            .iter()
+            .all(|l| l.queued_messages == 0 && l.queued_bytes == 0)
+    );
+}
+
+mod rfc6455 {
+    use super::*;
+
+    type Socket = WebSocketStream<TcpStream>;
+    const LIMIT: usize = 1024;
+
+    fn server() -> WebSocketServerDriver {
+        loopback_server(WebSocketConfig {
+            max_sessions: 1,
+            max_reliable_message: LIMIT,
+            max_unreliable_payload: LIMIT,
+            ..WebSocketConfig::wan_fallback()
+        })
+    }
+
+    async fn fragmented(ws: &mut Socket, bytes: &[u8]) {
+        for (data, opcode, fin) in [
+            (&bytes[..1], Data::Binary, false),
+            (&bytes[1..3], Data::Continue, false),
+            (&bytes[3..], Data::Continue, true),
+        ] {
+            ws.send(Message::Frame(Frame::message(
+                data.to_vec(),
+                OpCode::Data(opcode),
+                fin,
+            )))
+            .await
+            .unwrap();
+        }
+    }
+
+    async fn open(server: &mut WebSocketServerDriver) -> (Socket, SessionId) {
+        let addr = server.local_addr();
+        let stream = TcpStream::connect(addr).await.unwrap();
+        let (mut ws, _) = tokio_tungstenite::client_async(format!("ws://{addr}/"), stream)
+            .await
+            .unwrap();
+        let request = encode_handshake_request(1024, 1024, b"oracle").unwrap();
+        fragmented(&mut ws, &request).await;
+        let reply = tokio::time::timeout(Duration::from_secs(3), ws.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            reply,
+            Message::Binary(encode_handshake_ok(1024, 1024).into())
+        );
+        (ws, connected(server).await)
+    }
+
+    async fn assert_data(server: &mut WebSocketServerDriver, id: SessionId, payload: &[u8]) {
+        let event = next_event(server).await;
+        assert!(
+            matches!(&event, TransportEvent::Message(m)
+            if m.session == id && m.lane == Lane::ReliableOrdered && m.payload == payload),
+            "{event:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn reassembles_three_fragment_handshake_and_binary_message() {
+        let mut server = server();
+        let (mut ws, id) = open(&mut server).await;
+        let payload = (0..=255).collect::<Vec<u8>>();
+        let data = encode_data_frame(Lane::ReliableOrdered, false, &payload, LIMIT).unwrap();
+        fragmented(&mut ws, &data).await;
+        assert_data(&mut server, id, &payload).await;
+    }
+
+    #[tokio::test]
+    async fn ping_is_answered_before_the_final_continuation() {
+        let mut server = server();
+        let (mut ws, id) = open(&mut server).await;
+        let payload = b"fragmented application data";
+        let data = encode_data_frame(Lane::ReliableOrdered, false, payload, LIMIT).unwrap();
+        let (start, end) = data.split_at(8);
+        ws.send(Message::Frame(Frame::message(
+            start.to_vec(),
+            OpCode::Data(Data::Binary),
+            false,
+        )))
+        .await
+        .unwrap();
+        let ping = b"mid-fragment".to_vec();
+        ws.send(Message::Ping(ping.clone().into())).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                match ws.next().await.unwrap().unwrap() {
+                    Message::Ping(_) => ws.flush().await.unwrap(),
+                    Message::Pong(reply) => {
+                        assert_eq!(reply.as_ref(), ping);
+                        break;
+                    }
+                    other => panic!("unexpected frame {other:?}"),
+                }
+            }
+        })
+        .await
+        .unwrap();
+        ws.send(Message::Frame(Frame::message(
+            end.to_vec(),
+            OpCode::Data(Data::Continue),
+            true,
+        )))
+        .await
+        .unwrap();
+        assert_data(&mut server, id, payload).await;
+    }
+
+    async fn disconnected(
+        server: &mut WebSocketServerDriver,
+        id: SessionId,
+        expected: DisconnectReason,
+    ) {
+        let event = next_event(server).await;
+        assert!(
+            matches!(&event, TransportEvent::Disconnected {session, reason}
+            if *session == id && *reason == expected),
+            "expected {expected:?}, got {event:?}"
+        );
+    }
+
+    fn raw_close(code: u16, reason: &[u8]) -> Message {
+        let mut payload = code.to_be_bytes().to_vec();
+        payload.extend_from_slice(reason);
+        Message::Frame(Frame::from_payload(
+            FrameHeader {
+                opcode: OpCode::Control(Control::Close),
+                ..FrameHeader::default()
+            },
+            payload.into(),
+        ))
+    }
+
+    #[tokio::test]
+    async fn unmasked_client_binary_and_active_text_fail_closed() {
+        let mut server = server();
+        let (mut ws, id) = open(&mut server).await;
+        // Bypass client masking for an otherwise valid Reelback data message.
+        let data = encode_data_frame(Lane::ReliableOrdered, false, b"hi", LIMIT).unwrap();
+        let mut raw = vec![0x82, data.len() as u8];
+        raw.extend(data);
+        ws.get_mut().write_all(&raw).await.unwrap();
+        disconnected(&mut server, id, DisconnectReason::TransportFault(15)).await;
+
+        let (mut ws, id) = open(&mut server).await;
+        ws.send(Message::Text("hi".into())).await.unwrap();
+        disconnected(&mut server, id, DisconnectReason::TransportFault(14)).await;
+    }
+
+    #[tokio::test]
+    async fn invalid_closes_release_the_only_permit_and_valid_codes_propagate() {
+        let mut server = server();
+        // Every new handshake requires the previous session's sole permit.
+        for (code, reason, expected) in [
+            (1000, &[0xff][..], DisconnectReason::TransportFault(15)),
+            (1005, &[], DisconnectReason::TransportFault(15)),
+            (1006, &[], DisconnectReason::TransportFault(15)),
+            (2999, &[], DisconnectReason::TransportFault(15)),
+            (1000, b"done", DisconnectReason::RemoteClose(0)),
+            (4042, &[], DisconnectReason::RemoteClose(42)),
+        ] {
+            let (mut ws, id) = open(&mut server).await;
+            ws.send(raw_close(code, reason)).await.unwrap();
+            disconnected(&mut server, id, expected).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn oversized_payload_and_frame_header_release_the_only_permit() {
+        let mut server = server();
+        let (mut ws, id) = open(&mut server).await;
+        let data = encode_data_frame(Lane::ReliableOrdered, false, &vec![1; LIMIT + 1], LIMIT + 1)
+            .unwrap();
+        ws.send(Message::Binary(data.into())).await.unwrap();
+        disconnected(&mut server, id, DisconnectReason::TransportFault(12)).await;
+
+        // A masked frame declaring 1 GiB must be rejected from the header alone.
+        let (mut ws, id) = open(&mut server).await;
+        let mut header = vec![0x82, 0xff];
+        header.extend_from_slice(&(1u64 << 30).to_be_bytes());
+        header.extend_from_slice(&[1, 2, 3, 4]);
+        ws.get_mut().write_all(&header).await.unwrap();
+        disconnected(&mut server, id, DisconnectReason::TransportFault(15)).await;
+
+        let (mut ws, id) = open(&mut server).await;
+        let data = encode_data_frame(Lane::ReliableOrdered, false, b"ok", LIMIT).unwrap();
+        ws.send(Message::Binary(data.into())).await.unwrap();
+        assert_data(&mut server, id, b"ok").await;
+    }
 }
