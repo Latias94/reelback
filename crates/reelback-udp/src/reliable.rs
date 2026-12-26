@@ -119,6 +119,15 @@ pub(crate) struct RetransmitInfo {
     pub(crate) first_sent_at: Timestamp,
 }
 
+/// Per-packet emission budget passed to [`ReliableLaneState::write_tx_chunk_fitting`].
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct TxChunkBudget {
+    pub(crate) max_bytes: usize,
+    pub(crate) cwnd_remaining_bytes: usize,
+    pub(crate) allow_min_progress: bool,
+    pub(crate) allow_rto: bool,
+}
+
 /// Outcome of attempting to encode one reliable chunk into an outbound packet.
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct TxChunkOutcome {
@@ -1107,7 +1116,11 @@ impl ReliableLaneState {
                         self.mark_ack_dirty(now, true);
                         return;
                     }
-                    Some(data.to_vec())
+                    if pool.try_record_single_part(session, msg_id, now) {
+                        Some(data.to_vec())
+                    } else {
+                        None
+                    }
                 } else {
                     let header = reelback_core::FragmentHeader {
                         transfer_id: msg_id,
@@ -1211,8 +1224,8 @@ impl ReliableLaneState {
         })
     }
 
-    /// Encodes the next due retransmission or fresh chunk fitting within `max_bytes` directly into
-    /// `out` without cloning the chunk payload.
+    /// Encodes the next due retransmission or fresh chunk fitting within `budget.max_bytes`
+    /// directly into `out` without cloning the chunk payload.
     ///
     /// Retransmissions bypass `cwnd_remaining_bytes` so loss recovery never stalls; fresh chunks
     /// require `chunk.len <= cwnd_remaining_bytes` (or `allow_min_progress` when nothing is in
@@ -1220,12 +1233,16 @@ impl ReliableLaneState {
     pub(crate) fn write_tx_chunk_fitting(
         &mut self,
         now: Timestamp,
-        max_bytes: usize,
-        cwnd_remaining_bytes: usize,
-        allow_min_progress: bool,
+        budget: TxChunkBudget,
         rtt: &RttEstimator,
         out: &mut Vec<u8>,
     ) -> TxChunkOutcome {
+        let TxChunkBudget {
+            max_bytes,
+            cwnd_remaining_bytes,
+            allow_min_progress,
+            allow_rto,
+        } = budget;
         let base_rto = self.adaptive_rto_us(rtt);
 
         // 1. Prioritize newly retired `ReliableSkip` tombstones, fast-retransmits, or RTO-expired chunks.
@@ -1236,6 +1253,7 @@ impl ReliableLaneState {
             RtoRetransmit,
         }
         let mut selected: Option<(u32, TxPick)> = None;
+        let mut saw_deferred_rto = false;
         for (&seq, entry) in &self.in_flight {
             if entry.payload.wire_len() > max_bytes {
                 continue;
@@ -1249,9 +1267,15 @@ impl ReliableLaneState {
                 break;
             }
             if now.saturating_sub(entry.last_sent_at) >= entry.rto_us {
-                selected = Some((seq, TxPick::RtoRetransmit));
-                break;
+                if allow_rto {
+                    selected = Some((seq, TxPick::RtoRetransmit));
+                    break;
+                }
+                saw_deferred_rto = true;
             }
+        }
+        if selected.is_none() && saw_deferred_rto {
+            return TxChunkOutcome::default();
         }
 
         if let Some((seq, pick)) = selected

@@ -2705,3 +2705,360 @@ fn authoritative_effect_edits_publish_only_on_success() {
         assert_eq!(session.effects().pending_len(), 1);
     }
 }
+
+#[test]
+fn asym_peer_replication_same_rev_residual_demotion_dropped_ack_and_view_mask_none() {
+    use reelback_core::ReplicationError;
+    use reelback_wire::EncodeError;
+
+    static FIELDS: [FieldDesc; 2] = [
+        FieldDesc::new("pub_val", FieldKind::BoundedU32 { min: 0, max: 1000 })
+            .with_view(ViewMask::PUBLIC),
+        FieldDesc::new("owner_secret", FieldKind::BoundedU32 { min: 0, max: 1000 })
+            .with_view(ViewMask::OWNER),
+    ];
+    let schema = ComponentSchema::new("AsymViewComp", 1, &FIELDS).unwrap();
+    let comp_id = schema.id();
+    let mut schemas = SchemaTable::new();
+    schemas.register(schema).unwrap();
+    let mut shadow = ShadowTable::new();
+    let mut peer = PeerReplicationState::new(PeerId(1));
+    let ent = EntityKey::new(NetworkEntityId::new(7).unwrap(), 0);
+    let full_view = ViewMask::PUBLIC.union(ViewMask::OWNER);
+
+    shadow
+        .upsert(&schemas, ent, comp_id, CompletedTick(1), &[42, 777], false)
+        .unwrap();
+
+    // ASYM-P2-8: `ViewMask::NONE` must be handled symmetrically across needs_send / encode_*.
+    assert!(!peer.needs_send(&shadow, ent, comp_id, ViewMask::NONE));
+    let mut none_buf = [0u8; 64];
+    let mut none_w = BitWriter::new(&mut none_buf);
+    assert_eq!(
+        peer.encode_if_needed_for_peer(
+            &shadow,
+            &schemas,
+            ent,
+            comp_id,
+            ViewMask::NONE,
+            &mut none_w
+        )
+        .unwrap(),
+        None
+    );
+    assert_eq!(
+        peer.encode_component_for_peer(
+            &shadow,
+            &schemas,
+            ent,
+            comp_id,
+            ViewMask::NONE,
+            &mut none_w
+        ),
+        Err(ReplicationError::Encode(EncodeError::InvalidSchema))
+    );
+
+    // 1. Send + ACK initial `PUBLIC | OWNER` at rev=1.
+    let mut buf = [0u8; 64];
+    let mut w = BitWriter::new(&mut buf);
+    let (_, m1) = peer
+        .encode_component_for_peer(&shadow, &schemas, ent, comp_id, full_view, &mut w)
+        .unwrap();
+    let b1 = peer.record_sent_batch(vec![m1]).unwrap();
+    assert_eq!(peer.on_state_ack(b1, 1), 1);
+
+    // 2. Same-rev `Residual` demotion to `PUBLIC`, WITH ITS ACK DROPPED!
+    let mut w2 = BitWriter::new(&mut buf);
+    let (enc2, m2) = peer
+        .encode_component_for_peer(&shadow, &schemas, ent, comp_id, ViewMask::PUBLIC, &mut w2)
+        .unwrap();
+    assert_eq!(enc2, StateEncoding::Residual);
+    let b2 = peer.record_sent_batch(vec![m2]).unwrap();
+    // Simulate client receiving b2 (zeroing hidden OWNER word!) while StateAck(b2) is DROPPED!
+    let mut client_words = [42u32, 777];
+    let mut decoded_b2 = [0u32; 2];
+    let len2 = w2.finish().unwrap();
+    let mut r2 = BitReader::new(&buf[..len2]);
+    let mut bgt = BudgetTracker::new(DecodeBudget::default());
+    PeerReplicationState::decode_component_from_wire(
+        &schemas,
+        comp_id,
+        ViewMask::PUBLIC,
+        Some(&client_words),
+        &mut r2,
+        &mut bgt,
+        &mut decoded_b2,
+    )
+    .unwrap();
+    client_words = decoded_b2;
+    assert_eq!(client_words, [42, 0], "demoted hidden OWNER word is zeroed");
+
+    // 3. Re-promote back to `PUBLIC | OWNER` at the SAME rev=1 (without ACK for b2 ever arriving!):
+    // Server MUST recognize `acked_view_mask` narrowed on send, so `needs_send == true` AND the
+    // re-promoted record carries the exact `OWNER` word (`777`) as Absolute!
+    assert!(
+        peer.needs_send(&shadow, ent, comp_id, full_view),
+        "re-promotion after unacked demotion must force re-send"
+    );
+    let mut w3 = BitWriter::new(&mut buf);
+    let (_, m3) = peer
+        .encode_component_for_peer(&shadow, &schemas, ent, comp_id, full_view, &mut w3)
+        .unwrap();
+    let len3 = w3.finish().unwrap();
+    let mut decoded_b3 = [0u32; 2];
+    let mut r3 = BitReader::new(&buf[..len3]);
+    let mut bgt3 = BudgetTracker::new(DecodeBudget::default());
+    PeerReplicationState::decode_component_from_wire(
+        &schemas,
+        comp_id,
+        full_view,
+        Some(&client_words),
+        &mut r3,
+        &mut bgt3,
+        &mut decoded_b3,
+    )
+    .unwrap();
+    assert_eq!(
+        decoded_b3,
+        [42, 777],
+        "re-promoted OWNER word must recover cleanly instead of staying stuck at 0"
+    );
+    let b3 = peer.record_sent_batch(vec![m3]).unwrap();
+    // Stale delayed ACK for b2 arriving AFTER b3 is ACKed must NOT overwrite b3's wider view!
+    assert_eq!(peer.on_state_ack(b3, 1), 1);
+    assert_eq!(peer.on_state_ack(b2, 1), 0);
+    assert!(!peer.needs_send(&shadow, ent, comp_id, full_view));
+}
+
+#[test]
+fn asym_p2_fragment_pool_short_final_fragment_preserves_partial_and_0x53_guards() {
+    use reelback_core::{
+        DecodedRecordAction, MAX_SINGLE_RECORD_BYTES, StateBatchDecodeScratch, StateBatchSink,
+        decode_state_batch_datagram,
+    };
+
+    // Part A (ASYM-P2-9 + ASYM-P1-1): Short final fragment leaves partial intact; single-part dedups.
+    let mut pool = LazyFragmentPool::new(DecodeBudget::default(), 1_000_000);
+    let sid = SessionId::new(1, 1);
+    let h0 = FragmentHeader {
+        transfer_id: 9,
+        part_idx: 0,
+        part_count: 2,
+        declared_total_bytes: 12,
+    };
+    assert_eq!(
+        pool.insert_fragment(sid, h0, b"hello_", Timestamp::ZERO)
+            .unwrap(),
+        None
+    );
+    let bad_h1 = FragmentHeader { part_idx: 1, ..h0 };
+    assert_eq!(
+        pool.insert_fragment(sid, bad_h1, b"bad", Timestamp::ZERO),
+        Err(DecodeError::ValueOutOfRange)
+    );
+    // Partial part 0 must STILL be preserved so genuine part 1 completes cleanly!
+    let reassembled = pool
+        .insert_fragment(sid, bad_h1, b"world!", Timestamp::ZERO)
+        .unwrap()
+        .expect("genuine final fragment must complete after rejected short fragment");
+    assert_eq!(reassembled, b"hello_world!");
+
+    // `try_record_single_part` records completion so multi-part refragments of same transfer_id dedup!
+    assert!(pool.try_record_single_part(sid, 77, Timestamp::from_micros(10)));
+    assert!(!pool.try_record_single_part(sid, 77, Timestamp::from_micros(20)));
+    let refrag_h = FragmentHeader {
+        transfer_id: 77,
+        part_idx: 0,
+        part_count: 2,
+        declared_total_bytes: 10,
+    };
+    assert_eq!(
+        pool.insert_fragment(sid, refrag_h, b"12345", Timestamp::from_micros(30))
+            .unwrap(),
+        None
+    );
+
+    // Part B (ASYM-P2-7): 0x53 decoder rejects `base_rev > record_rev` and `payload_len > MAX_SINGLE_RECORD_BYTES`.
+    static F: [FieldDesc; 1] = [FieldDesc::new(
+        "x",
+        FieldKind::BoundedU32 { min: 0, max: 10 },
+    )];
+    let schema = ComponentSchema::new("Guard0x53", 1, &F).unwrap();
+    let comp_id = schema.id();
+    let mut schemas = SchemaTable::new();
+    schemas.register(schema).unwrap();
+
+    struct NoopSink;
+    impl StateBatchSink for NoopSink {
+        fn load_baseline(
+            &mut self,
+            _: EntityKey,
+            _: reelback_wire::ComponentId,
+            _: u64,
+            _: &mut Vec<u32>,
+        ) -> bool {
+            false
+        }
+        fn on_record(
+            &mut self,
+            _: u32,
+            _: EntityKey,
+            _: u64,
+            _: reelback_wire::ComponentId,
+            _: u64,
+            _: ViewMask,
+            _: CompletedTick,
+            _: DecodedRecordAction,
+            _: &[u32],
+        ) -> reelback_core::RecordApplyOutcome {
+            reelback_core::RecordApplyOutcome::Applied
+        }
+    }
+
+    let build_0x53 = |base_rev: u64, record_rev: u64, payload_len: u16| -> Vec<u8> {
+        let mut d = Vec::new();
+        d.push(0x53); // WIRE_TAG_STATE_BATCH
+        d.push(1u8); // record_count
+        d.extend_from_slice(&1u32.to_le_bytes()); // batch_id
+        d.extend_from_slice(&1u64.to_le_bytes()); // tick
+        d.extend_from_slice(&1u64.to_le_bytes()); // net_id
+        d.extend_from_slice(&0u32.to_le_bytes()); // spawn_incarnation
+        d.extend_from_slice(&1u64.to_le_bytes()); // spawn_gen
+        d.extend_from_slice(&comp_id.0.to_le_bytes());
+        d.extend_from_slice(&base_rev.to_le_bytes());
+        d.extend_from_slice(&record_rev.to_le_bytes());
+        d.push(ViewMask::PUBLIC.0);
+        d.extend_from_slice(&payload_len.to_le_bytes());
+        d.resize(d.len() + usize::from(payload_len), 0);
+        d
+    };
+
+    let mut scratch = StateBatchDecodeScratch::with_capacity(64);
+    let large_budget = DecodeBudget {
+        max_datagram_bytes: 4096,
+        ..DecodeBudget::default()
+    };
+    let mut bgt = BudgetTracker::new(large_budget);
+    let mut sink = NoopSink;
+    assert_eq!(
+        decode_state_batch_datagram(
+            &schemas,
+            &build_0x53(5, 3, 2),
+            &mut bgt,
+            &mut scratch,
+            &mut sink,
+        ),
+        Err(DecodeError::ValueOutOfRange)
+    );
+    let mut bgt2 = BudgetTracker::new(large_budget);
+    assert_eq!(
+        decode_state_batch_datagram(
+            &schemas,
+            &build_0x53(0, 1, (MAX_SINGLE_RECORD_BYTES + 1) as u16),
+            &mut bgt2,
+            &mut scratch,
+            &mut sink,
+        ),
+        Err(DecodeError::BudgetExceeded)
+    );
+}
+
+#[test]
+fn asym_p2_memory_transport_zero_unreliable_and_reconcile_discards_staged_effects() {
+    use reelback_core::{
+        AuthHook, AuthoritativeEffects, AuthoritativePatch, InMemoryConfig, InMemoryServerDriver,
+        PayloadLimits, SendError, SimulationPass,
+    };
+
+    struct OpenAuth;
+    impl AuthHook for OpenAuth {
+        fn authenticate(&mut self, _: &[u8]) -> Result<PeerId, u16> {
+            Ok(PeerId(1))
+        }
+    }
+
+    // Part A (ASYM-P2-11): `max_unreliable_payload == 0` -> Unsupported + UnsupportedLane.
+    let cfg = InMemoryConfig {
+        limits: PayloadLimits {
+            max_unreliable_payload: 0,
+            ..PayloadLimits::default()
+        },
+        ..InMemoryConfig::default()
+    };
+    let mut srv = InMemoryServerDriver::new(cfg, OpenAuth);
+    let mut cli = srv.connector().connect_local_client(vec![]);
+    let sid = cli.session_id();
+    let mut evs = Vec::new();
+    let _ = srv.poll(Timestamp::ZERO, &mut evs, PollBudget::default());
+    let _ = cli.poll(Timestamp::ZERO, &mut evs, PollBudget::default());
+    assert_eq!(
+        srv.capabilities(sid).unwrap().unreliable,
+        UnreliableCapability::Unsupported
+    );
+    assert_eq!(
+        cli.capabilities(sid).unwrap().unreliable,
+        UnreliableCapability::Unsupported
+    );
+    assert_eq!(
+        srv.try_send(sid, OutboundMessage::fast_input(vec![1], None))
+            .unwrap_err()
+            .error,
+        SendError::UnsupportedLane
+    );
+    assert_eq!(
+        cli.try_send(sid, OutboundMessage::fast_input(vec![1], None))
+            .unwrap_err()
+            .error,
+        SendError::UnsupportedLane
+    );
+
+    // Part B (ASYM-P2-10): Pre-reconcile authoritative cut rejection discards staged effects.
+    struct NoopPatch;
+    impl AuthoritativePatch<ToyBackend, SimulationPass> for NoopPatch {
+        fn apply_after_step(
+            &mut self,
+            _: CompletedTick,
+            _: &mut ToyBackend,
+        ) -> Result<(), &'static str> {
+            Ok(())
+        }
+        fn reconcile_effects(&mut self, _: &mut AuthoritativeEffects<'_, SimulationPass>) {}
+    }
+    let mut host = ToyBackend::new();
+    let mut session = authoritative_session::<SimulationPass>(&mut host, 1);
+    session.submit_local_input(1).unwrap();
+    session
+        .execute_advance_effectful(&mut host, &RepeatLastInputPredictor, &mut NoopTelemetrySink)
+        .unwrap();
+    let stale_staged = EffectId {
+        frame: BeforeFrame(0),
+        source: EntityKey::new(NetworkEntityId::new(9).unwrap(), 0),
+        ordinal: 0,
+    };
+    session
+        .effects_mut()
+        .stage_replay(stale_staged, SimulationPass::Replay);
+    // Out-of-bounds future tick triggers `InvalidAuthoritativeCut` BEFORE rollback starts.
+    let err = session
+        .execute_authoritative_reconcile_effectful(
+            &mut host,
+            ScopeId::DEFAULT,
+            CompletedTick(99),
+            NoopPatch,
+            &RepeatLastInputPredictor,
+            &mut NoopTelemetrySink,
+        )
+        .unwrap_err();
+    assert!(matches!(
+        err.reason,
+        RollbackAbortReason::InvalidAuthoritativeCut
+    ));
+    // Re-running a clean reconcile must NOT inherit the discarded staged effect.
+    session.record_authoritative_cut(CompletedTick(0));
+    assert!(session.confirm_authoritative_reconciled(CompletedTick(0)));
+    let delivered = session.effects_mut().drain_confirmed(CompletedTick(0));
+    assert!(
+        delivered.iter().all(|(id, _)| *id != stale_staged),
+        "staged effects must be discarded on pre-reconcile cut validation failure"
+    );
+}

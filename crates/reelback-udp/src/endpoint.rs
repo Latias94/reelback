@@ -19,7 +19,7 @@ use crate::crypto::{
     CookieSecret, Direction, HandshakeKeys, ReplayWindow, SaltGenerator, SessionKeys, UdpPsk,
     ratchet_client_nonce,
 };
-use crate::reliable::{IncomingChunk, ReliableLaneConfig, ReliableLaneState};
+use crate::reliable::{IncomingChunk, ReliableLaneConfig, ReliableLaneState, TxChunkBudget};
 use crate::wire::{
     AEAD_TAG_BYTES, CLIENT_CONNECT_HEADER_BYTES, CookieChallenge, DATA_HEADER_BYTES,
     DATA_OVERHEAD_BYTES, INNER_AUTH_ACCEPT_BYTES, INNER_AUTH_REJECT_BYTES, INNER_DISCONNECT_BYTES,
@@ -49,6 +49,10 @@ pub struct UdpConfig {
     pub max_reliable_message: usize,
     /// Maximum concurrent authenticated sessions on a server endpoint.
     pub max_sessions: usize,
+    /// Maximum simultaneous pending handshakes across all ephemeral ports of a single host IP
+    /// (default `16`). Prevents one host possessing a shared room PSK from exhausting the server
+    /// pending table, while allowing LAN / CGNAT / loopback deployments to raise the burst cap.
+    pub max_pending_per_ip: usize,
     /// Maximum queued outbound `Lane::UnreliableFast` messages per session.
     pub max_fast_queued_messages: usize,
     /// Maximum queued outbound `Lane::UnreliableFast` bytes per session.
@@ -85,6 +89,7 @@ impl Default for UdpConfig {
             max_datagram_bytes: 1200,
             max_reliable_message: 256 * 1024,
             max_sessions: 128,
+            max_pending_per_ip: MAX_PENDING_PER_IP,
             max_fast_queued_messages: 128,
             max_fast_queued_bytes: 256 * 1024,
             max_packets_per_flush: 32,
@@ -868,9 +873,12 @@ impl UdpSessionState {
                     let saved_len = pkt.len();
                     let res = self.ordered.write_tx_chunk_fitting(
                         now,
-                        rem,
-                        cwnd_rem,
-                        total_unacked == 0,
+                        TxChunkBudget {
+                            max_bytes: rem,
+                            cwnd_remaining_bytes: cwnd_rem,
+                            allow_min_progress: total_unacked == 0,
+                            allow_rto: frame_count == 0 || !self.cc.next_rto_would_shrink_mtu(),
+                        },
                         &self.rtt,
                         &mut pkt,
                     );
@@ -913,9 +921,12 @@ impl UdpSessionState {
                         let saved_len = pkt.len();
                         let res = self.bulk.write_tx_chunk_fitting(
                             now,
-                            rem,
-                            cwnd_rem,
-                            total_unacked == 0,
+                            TxChunkBudget {
+                                max_bytes: rem,
+                                cwnd_remaining_bytes: cwnd_rem,
+                                allow_min_progress: total_unacked == 0,
+                                allow_rto: frame_count == 0 || !self.cc.next_rto_would_shrink_mtu(),
+                            },
                             &self.rtt,
                             &mut pkt,
                         );
@@ -1367,7 +1378,10 @@ impl<A: AuthHook> UdpServerCore<A> {
         // Per-address and per-host pending caps: evict only this same address's or host IP's
         // oldest entry so one peer (even across ephemeral ports) cannot starve innocent peers.
         let max_pending = self.config.max_sessions.max(64);
-        let max_per_ip = MAX_PENDING_PER_IP.min((max_pending / 4).max(MAX_PENDING_PER_ADDR));
+        let max_per_ip = self
+            .config
+            .max_pending_per_ip
+            .clamp(MAX_PENDING_PER_ADDR, max_pending);
         let mut same_addr_count = 0usize;
         let mut oldest_for_addr: Option<(u64, Option<u64>, Timestamp)> = None;
         let mut same_host_count = 0usize;

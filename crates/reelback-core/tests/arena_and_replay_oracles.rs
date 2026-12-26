@@ -931,3 +931,67 @@ fn reliable_handoff_restarts_once_for_a_new_window_with_a_gap() {
     sender.advance_local_frame(&mut world, 4, now).unwrap();
     assert_eq!(sent_frames(&mut driver), [4]);
 }
+
+#[test]
+fn asym_p1_checkpoint_resume_first_input_ack_preserves_reliable_cursor_zero_double_arq() {
+    let (mut driver, client, id) = link();
+    let mut world = World::default();
+    let mut sender = room(Reliable(client), 1, &mut world);
+    let now = Timestamp::ZERO;
+    sender.bind_peer_player(id, 0).unwrap();
+    let _ = driver.poll(now, &mut vec![], PollBudget::default());
+    let _ = sender.poll(now, PollBudget::default(), &mut vec![]);
+
+    // Resume from a non-zero checkpoint (`origin = 10`) on `ReliableFallback` (TCP/WS).
+    resume_at(&mut sender, &mut world, 10, true);
+    for frame in 10..=12 {
+        sender.advance_local_frame(&mut world, frame, now).unwrap();
+    }
+    let _ = driver.poll(now, &mut vec![], PollBudget::default());
+    assert_eq!(
+        sender.peer_ack(id).unwrap().last_sent_reliable,
+        Some(BeforeFrame(12))
+    );
+
+    // First `InputAck` arrives with matching `origin = 10` (contiguous_through = 10):
+    // MUST NOT treat `10 > 0` as a window reset and wipe `last_sent_reliable`!
+    let epoch = sender.timeline_epoch();
+    let mut bytes = vec![WIRE_TAG_ARENA_INPUT_ACK, 0];
+    bytes.extend(10u64.to_le_bytes());
+    bytes.extend(
+        FastAckMessage::InputAck {
+            membership_epoch: epoch,
+            contiguous_through: Some(BeforeFrame(10)),
+            selective_bitmap: 0,
+        }
+        .into_fast_message()
+        .unwrap()
+        .payload,
+    );
+    driver
+        .try_send(id, OutboundMessage::fast_input(bytes, None))
+        .unwrap();
+    let _ = sender.poll(now, PollBudget::default(), &mut vec![]);
+
+    assert_eq!(
+        sender.peer_ack(id).unwrap().last_sent_reliable,
+        Some(BeforeFrame(12)),
+        "first ACK at matching non-zero checkpoint origin must preserve reliable cursor"
+    );
+
+    // Advancing frame 13 MUST send ONLY frame [13] (zero double-ARQ re-send of 11, 12!).
+    sender.advance_local_frame(&mut world, 13, now).unwrap();
+    let mut events = vec![];
+    let _ = driver.poll(now, &mut events, PollBudget::default());
+    let sent_frames: Vec<u64> = events
+        .iter()
+        .filter_map(|event| match event {
+            TransportEvent::Message(msg) if msg.payload[0] == WIRE_TAG_ARENA_INPUT_BUNDLE => {
+                assert_eq!(msg.payload[6], 1);
+                Some(u64::from_le_bytes(msg.payload[7..15].try_into().unwrap()))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(sent_frames, [13]);
+}

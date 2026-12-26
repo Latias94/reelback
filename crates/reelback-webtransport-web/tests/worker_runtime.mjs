@@ -32,12 +32,12 @@ function stream() {
 }
 
 function fixture({ response = ok, stall = -1, holdReady = false } = {}) {
-  let now = 0, timer, tick, ready, opened = 0, closes = 0;
+  let now = 0, timer, tick, ready, resolveClosed, opened = 0, closes = 0;
   const posted = [], streams = [stream(), stream(), stream()];
   const datagrams = Object.assign(stream(), { maxDatagramSize: 1200 });
   const transport = {
     ready: new Promise(resolve => { ready = resolve; }),
-    closed: new Promise(() => {}), datagrams,
+    closed: new Promise(resolve => { resolveClosed = resolve; }), datagrams,
     createBidirectionalStream() {
       const i = opened++;
       return i === stall ? new Promise(() => {}) : streams[i];
@@ -64,7 +64,7 @@ function fixture({ response = ok, stall = -1, holdReady = false } = {}) {
   const connected = dispatch({ type: 'connect', url: 'https://example.test',
     handshakeTimeoutMs: 100, bulkStreams: 2, maxReliable: 65536,
     preferredBulkChunk: 16, initialRxCredits: 1, authPayload: bytes('abcd').buffer });
-  return { dispatch, streams, ready, connected, datagrams, posted,
+  return { dispatch, streams, ready, resolveClosed, connected, datagrams, posted,
     get closes() { return closes; }, get opened() { return opened; },
     of: type => posted.filter(m => m.type === type), tick: () => tick(),
     advance(ms) { now += ms; if (timer && now >= timer.at) timer.fn(); },
@@ -148,4 +148,14 @@ test('a paused main thread bounds Fast and MTU messages independently', async ()
   assert.deepEqual(f.of('message').map(m => hex(m.payload)), ['00', '63']);
   assert.deepEqual(f.of('payload_limits_changed').map(m => m.maxUnreliable), [99, 0]);
   f.dispatch({ type: 'disconnect', code: 0 });
+});
+
+test('remote close preserves WebTransport closeCode', async () => {
+  const f = fixture();
+  await f.connected;
+  f.resolveClosed({ closeCode: 0x5343, reason: 'kick' });
+  await settle();
+  assert.deepEqual(f.of('disconnected'), [
+    { type: 'disconnected', kind: 'remote_close', code: 0x5343 },
+  ]);
 });

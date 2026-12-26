@@ -174,36 +174,37 @@ impl ClientBaselineRing {
             {
                 let view_expanded = (view.0 & !m.view.0) != 0;
                 let newer_batch = batch_id_is_newer(batch_id, m.batch_id);
-                let observer_changed = newer_batch && m.observer != view;
-                if is_full && !view_expanded && !newer_batch {
-                    if batch_id == m.batch_id {
+                if !newer_batch {
+                    if batch_id != m.batch_id {
+                        return BaselineInsertOutcome::Rejected;
+                    }
+                    if !view_expanded {
                         return BaselineInsertOutcome::AlreadyMaterialized;
                     }
-                    return BaselineInsertOutcome::Rejected;
                 }
-                if view_expanded || newer_batch {
-                    let start = idx * wl;
-                    if let Some(dst) = self.words.get_mut(start..start + wl) {
-                        copy_view_fields(schema, view, src_words, dst);
-                    }
-                    m.view = m.view.union(view);
-                    if newer_batch {
-                        m.batch_id = batch_id;
-                        m.observer = view;
-                    }
-                    if rev == self.high_water_rev {
-                        self.high_water_view = self.high_water_view.union(view);
-                        if batch_id_is_newer(batch_id, self.high_water_batch_id) {
-                            self.high_water_batch_id = batch_id;
-                        }
-                        self.evicted_at_high_water = false;
-                    }
-                    self.latest_slot = Some(idx);
-                    return BaselineInsertOutcome::Applied {
-                        emit_updated: observer_changed || (view_expanded && batch_id == m.batch_id),
-                    };
+                let observer_changed = newer_batch && m.observer != view;
+                let start = idx * wl;
+                if let Some(dst) = self.words.get_mut(start..start + wl) {
+                    copy_view_fields(schema, view, src_words, dst);
                 }
-                return BaselineInsertOutcome::AlreadyMaterialized;
+                m.view = m.view.union(view);
+                if newer_batch {
+                    m.batch_id = batch_id;
+                    m.observer = view;
+                } else {
+                    m.observer = m.observer.union(view);
+                }
+                if rev == self.high_water_rev {
+                    self.high_water_view = self.high_water_view.union(view);
+                    if batch_id_is_newer(batch_id, self.high_water_batch_id) {
+                        self.high_water_batch_id = batch_id;
+                    }
+                    self.evicted_at_high_water = false;
+                }
+                self.latest_slot = Some(idx);
+                return BaselineInsertOutcome::Applied {
+                    emit_updated: observer_changed || (view_expanded && batch_id == m.batch_id),
+                };
             }
         }
 

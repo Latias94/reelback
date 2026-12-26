@@ -705,3 +705,103 @@ fn native_quic_symmetric_max_reliable_negotiation_and_disconnect_no_resurrection
         );
     }
 }
+
+#[test]
+fn asym_p1_native_wt_preserves_local_close_code_to_remote_peer() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .worker_threads(2)
+        .build()
+        .unwrap();
+
+    let identity = SelfSignedIdentity::build_dev_lan(["localhost", "127.0.0.1"], 12).unwrap();
+    let cfg = WebTransportConfig::default();
+    let bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+    let mut server = WebTransportServerDriver::bind(
+        bind_addr,
+        &identity,
+        cfg,
+        TokenAuthHook {
+            expected: b"close-code".to_vec(),
+            next_peer: 1,
+        },
+        rt.handle(),
+    )
+    .unwrap();
+    let url = format!("https://127.0.0.1:{}", server.local_addr().port());
+    let hash = server.cert_sha256();
+
+    // 1. Client disconnects with LocalClose(42) -> Server observes RemoteClose(42).
+    let mut c1 = WebTransportClientDriver::connect(
+        url.clone(),
+        ClientTlsConfig::ServerCertificateHashes(vec![hash]),
+        b"close-code".to_vec(),
+        cfg,
+        rt.handle(),
+    )
+    .unwrap();
+    let c1_sid = match poll_until(&mut c1, Duration::from_secs(5), |ev| {
+        matches!(ev, TransportEvent::Connected { .. })
+    })
+    .unwrap()
+    {
+        TransportEvent::Connected { session, .. } => session,
+        _ => unreachable!(),
+    };
+    let _ = poll_until(&mut server, Duration::from_secs(5), |ev| {
+        matches!(ev, TransportEvent::Connected { .. })
+    })
+    .unwrap();
+    c1.disconnect(c1_sid, DisconnectReason::LocalClose(42));
+    let srv_disc = poll_until(&mut server, Duration::from_secs(5), |ev| {
+        matches!(ev, TransportEvent::Disconnected { .. })
+    })
+    .unwrap();
+    assert!(
+        matches!(
+            srv_disc,
+            TransportEvent::Disconnected {
+                reason: DisconnectReason::RemoteClose(42),
+                ..
+            }
+        ),
+        "expected RemoteClose(42), got {srv_disc:?}"
+    );
+
+    // 2. Server disconnects with LocalClose(77) -> Client observes RemoteClose(77).
+    let mut c2 = WebTransportClientDriver::connect(
+        url,
+        ClientTlsConfig::ServerCertificateHashes(vec![hash]),
+        b"close-code".to_vec(),
+        cfg,
+        rt.handle(),
+    )
+    .unwrap();
+    let _ = poll_until(&mut c2, Duration::from_secs(5), |ev| {
+        matches!(ev, TransportEvent::Connected { .. })
+    })
+    .unwrap();
+    let s2_sid = match poll_until(&mut server, Duration::from_secs(5), |ev| {
+        matches!(ev, TransportEvent::Connected { .. })
+    })
+    .unwrap()
+    {
+        TransportEvent::Connected { session, .. } => session,
+        _ => unreachable!(),
+    };
+    server.disconnect(s2_sid, DisconnectReason::LocalClose(77));
+    let cli_disc = poll_until(&mut c2, Duration::from_secs(5), |ev| {
+        matches!(ev, TransportEvent::Disconnected { .. })
+    })
+    .unwrap();
+    assert!(
+        matches!(
+            cli_disc,
+            TransportEvent::Disconnected {
+                reason: DisconnectReason::RemoteClose(77),
+                ..
+            }
+        ),
+        "expected RemoteClose(77), got {cli_disc:?}"
+    );
+}

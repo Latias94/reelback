@@ -820,6 +820,7 @@ impl<S, I: Clone + PartialEq, E> RollbackSession<S, I, E> {
                 .applied_authoritative_patches
                 .contains(&(*scope, *tick))
             {
+                self.effects.discard_staged();
                 return Err(RollbackAbort::clean(
                     RollbackAbortReason::DuplicateAuthoritativePatch {
                         scope: *scope,
@@ -827,15 +828,17 @@ impl<S, I: Clone + PartialEq, E> RollbackSession<S, I, E> {
                     },
                 ));
             }
-            let anchor = tick
-                .next_before()
-                .ok_or_else(|| RollbackAbort::clean(RollbackAbortReason::FrameOverflow))?;
+            let Some(anchor) = tick.next_before() else {
+                self.effects.discard_staged();
+                return Err(RollbackAbort::clean(RollbackAbortReason::FrameOverflow));
+            };
             if self.config.mode != SessionMode::AuthoritativeState
                 || tick.get() < self.floor_frame.get()
                 || anchor > self.current_frame
                 || self.frontier.committed.is_some_and(|t| *tick <= t)
                 || required.is_some_and(|bad| bad < anchor)
             {
+                self.effects.discard_staged();
                 return Err(RollbackAbort::clean(
                     RollbackAbortReason::InvalidAuthoritativeCut,
                 ));
@@ -1708,12 +1711,13 @@ impl<S, I: Clone + PartialEq, E> RollbackSession<S, I, E> {
 
     /// Transactionally installs a Tier-3 [`PortableCheckpoint`] (hot-join or hard recovery).
     ///
-    /// - Rejects [`SessionStatus::Closed`] pre-mutation.
-    /// - Captures off-ring `pre_plan_rescue` across all non-`Poisoned` statuses (`Synchronizing`,
-    ///   `Resynchronizing`, `Running`, `WaitingForInputs`, `Halted`) so malformed packets,
-    ///   incomplete `BridgeInputs`, or same-epoch `StaleCheckpointRewind` restore the host world
-    ///   atomically and verify `backend.tick() == pre_tick` without poisoning, while any failed
-    ///   rescue fails closed into `Poisoned` + `WorldMutated`.
+    /// - Rejects [`SessionStatus::Closed`] and [`SessionStatus::Halted`] pre-mutation (failing
+    ///   closed once halted; open a fresh session or clear poison only via a new checkpoint path).
+    /// - Captures off-ring `pre_plan_rescue` across live non-`Poisoned` statuses (`Synchronizing`,
+    ///   `Resynchronizing`, `Running`, `WaitingForInputs`) so malformed packets, incomplete
+    ///   `BridgeInputs`, or same-epoch `StaleCheckpointRewind` restore the host world atomically
+    ///   and verify `backend.tick() == pre_tick` without poisoning, while any failed rescue fails
+    ///   closed into `Poisoned` + `WorldMutated`.
     /// - Preserves delivered side-effect watermarks and confirmed remote inputs at or beyond
     ///   the new window origin across forward same-epoch catch-ups.
     pub fn apply_portable_checkpoint<B, T, Err>(

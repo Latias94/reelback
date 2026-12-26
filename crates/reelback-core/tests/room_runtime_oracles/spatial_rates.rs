@@ -60,14 +60,23 @@ fn planar_query_outside_vertical_reach_skips_the_cell_budget() {
     let mut g = grid(1, 1, 1);
     g.upsert_entity(key, SpatialPos::default()).unwrap();
     let mut result = vec![(key, 0)];
+    let scope = ScopedEntities::new();
+    let policy = DualRadiusInterest::new(4, 4);
     for y in [3, -3, i64::MIN] {
         g.query_radius_into(SpatialPos::xyz(0, y, 0), 2, &mut result)
+            .unwrap();
+        assert!(result.is_empty());
+        g.query_hysteresis_into(SpatialPos::xyz(0, y, 0), &policy, &scope, &mut result)
             .unwrap();
         assert!(result.is_empty());
     }
     // A sphere touching the plane still needs to check cells.
     assert_eq!(
         g.query_radius_into(SpatialPos::xyz(0, 2, 0), 2, &mut result),
+        Err(SpatialGridError::QueryBudgetExceeded)
+    );
+    assert_eq!(
+        g.query_hysteresis_into(SpatialPos::xyz(0, 2, 0), &policy, &scope, &mut result),
         Err(SpatialGridError::QueryBudgetExceeded)
     );
     let center = SpatialPos::xyz(0, 3, 0);

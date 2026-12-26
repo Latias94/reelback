@@ -66,6 +66,9 @@ impl SnapshotSyncState {
                 pending(*entity)
                     || (self.cursor.teleport_pending && Some(*entity) == self.cursor.state_pending)
             }
+            RelayWireMessage::EntityDespawned { entity, .. } => {
+                !self.cursor.topology_sent || Some(*entity) > self.cursor.last_grant
+            }
             RelayWireMessage::TopologyReady { .. } => true,
             _ => false,
         }

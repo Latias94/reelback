@@ -2000,6 +2000,77 @@ mod scripted {
         };
         assert_eq!(run(false), run(true));
     }
+
+    #[test]
+    fn asym_p1_bootstrap_cursor_hides_pre_topology_and_ahead_entity_despawned() {
+        let (mut relay, mut d) = room();
+        d.register(1);
+        d.register(2);
+        d.register(3);
+        page(&mut relay, &mut d, 1, 64);
+
+        // Bind late-joiner peer 5: before TopologySync is even emitted, despawn entity 3!
+        relay.bind_session_peer(sid(5), PeerId(5)).unwrap();
+        let mut client5 = observer(5);
+        d.enqueue(
+            1,
+            RelayWireMessage::EntityDespawn {
+                entity: key(3),
+                authority_epoch: 1,
+            },
+        );
+        // Send ONLY 1 frame to peer 5 -> MUST be `TopologySync`, NEVER premature `EntityDespawned(3)`!
+        page(&mut relay, &mut d, 2, 1);
+        let first_frames: Vec<_> = d
+            .sent
+            .iter()
+            .filter(|(s, _)| *s == sid(5))
+            .map(|(_, b)| decode_relay_message(b).unwrap())
+            .collect();
+        assert!(
+            matches!(
+                first_frames.as_slice(),
+                [RelayWireMessage::TopologySync { .. }]
+            ),
+            "pre-topology EntityDespawned must be covered by snapshot cursor: {first_frames:?}"
+        );
+        let _ = deliver_reliable(&mut d, 5, &mut client5);
+
+        // Advance cursor by 1 entity (sends AuthorityGrant(1), so `last_grant == Some(1)`),
+        // then despawn entity 2 (AHEAD of cursor!): MUST NOT leak `EntityDespawned(2)`!
+        page(&mut relay, &mut d, 3, 1);
+        let _ = deliver_reliable(&mut d, 5, &mut client5);
+        d.enqueue(
+            1,
+            RelayWireMessage::EntityDespawn {
+                entity: key(2),
+                authority_epoch: 1,
+            },
+        );
+        page(&mut relay, &mut d, 4, 64);
+        let tail_frames: Vec<_> = d
+            .sent
+            .iter()
+            .filter(|(s, _)| *s == sid(5))
+            .map(|(_, b)| decode_relay_message(b).unwrap())
+            .collect();
+        assert!(
+            !tail_frames
+                .iter()
+                .any(|m| matches!(m, RelayWireMessage::EntityDespawned { .. })),
+            "ahead-of-cursor EntityDespawned must not leak during bootstrap: {tail_frames:?}"
+        );
+        assert!(
+            matches!(
+                tail_frames.last(),
+                Some(RelayWireMessage::InitialStateReady {
+                    entity_count: 1,
+                    ..
+                })
+            ),
+            "bootstrap must finish cleanly with entity_count=1: {tail_frames:?}"
+        );
+    }
 }
 
 #[test]

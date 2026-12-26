@@ -1446,6 +1446,33 @@ impl LazyFragmentPool {
             .unwrap_or(0)
     }
 
+    /// Records completion of a single-part (`part_count == 1`) transfer so subsequent duplicates
+    /// or blackhole-refragmented (`part_count > 1`) retransmissions of the same `(session,
+    /// transfer_id)` within the pool TTL are suppressed.
+    ///
+    /// Returns `true` if this transfer has not been completed within TTL (recording it now and
+    /// releasing any stray partial entry), or `false` if it is a duplicate of an already-completed
+    /// transfer.
+    pub fn try_record_single_part(
+        &mut self,
+        session: SessionId,
+        transfer_id: u32,
+        now: Timestamp,
+    ) -> bool {
+        let key = (session, transfer_id);
+        if let Some(&done_at) = self.completed_ids.get(&key) {
+            if now.saturating_sub(done_at) < self.ttl_us {
+                return false;
+            }
+            self.completed_ids.remove(&key);
+        }
+        if let Some(existing) = self.entries.remove(&key) {
+            self.release_entry(session, existing.received_bytes, existing.accounted_bytes);
+        }
+        self.record_completed(session, transfer_id, now);
+        true
+    }
+
     /// Inserts one fragment chunk lazily, returning `Ok(Some(reassembled))` once all parts arrive.
     pub fn insert_fragment(
         &mut self,
@@ -1482,7 +1509,7 @@ impl LazyFragmentPool {
         }
 
         let is_new_entry = !self.entries.contains_key(&key);
-        if let Some(existing) = self.entries.get(&key) {
+        let completing_now = if let Some(existing) = self.entries.get(&key) {
             if existing.declared_total_bytes == declared_total_bytes
                 && part_count > existing.part_count
                 && existing.refragment_count < MAX_FRAGMENT_REFRAGMENTS
@@ -1560,16 +1587,24 @@ impl LazyFragmentPool {
             if existing.parts.contains_key(&part_idx) {
                 return Ok(None); // Idempotent duplicate fragment.
             }
-            let remaining_after = usize::from(existing.part_count)
-                .saturating_sub(existing.parts.len().saturating_add(1));
-            let min_final_bytes = existing
+            let new_parts = existing.parts.len().saturating_add(1);
+            let new_received = existing
                 .received_bytes
                 .checked_add(chunk.len())
-                .and_then(|s| s.checked_add(remaining_after))
+                .ok_or(DecodeError::BudgetExceeded)?;
+            let remaining_after = usize::from(existing.part_count).saturating_sub(new_parts);
+            let min_final_bytes = new_received
+                .checked_add(remaining_after)
                 .ok_or(DecodeError::BudgetExceeded)?;
             if min_final_bytes > existing.declared_total_bytes {
                 return Err(DecodeError::BudgetExceeded);
             }
+            let completes = new_parts == usize::from(existing.part_count);
+            if completes && new_received != existing.declared_total_bytes {
+                // Validate final total byte match BEFORE removing/corrupting existing partial parts.
+                return Err(DecodeError::ValueOutOfRange);
+            }
+            completes
         } else {
             let cur_transfers = self
                 .peer_transfer_counts
@@ -1587,7 +1622,12 @@ impl LazyFragmentPool {
             if min_final_bytes > declared_total_bytes {
                 return Err(DecodeError::BudgetExceeded);
             }
-        }
+            let completes = part_count == 1;
+            if completes && chunk.len() != declared_total_bytes {
+                return Err(DecodeError::ValueOutOfRange);
+            }
+            completes
+        };
 
         // Enforce per-peer and global caps on payload + metadata overhead BEFORE allocating.
         let charge = chunk
@@ -1615,6 +1655,32 @@ impl LazyFragmentPool {
             return Err(DecodeError::BudgetExceeded);
         }
 
+        if completing_now {
+            // OOM-safe final assembly: reserve the output buffer BEFORE removing partial state.
+            let mut out = Vec::new();
+            if out.try_reserve_exact(declared_total_bytes).is_err() {
+                return Err(DecodeError::BudgetExceeded);
+            }
+            if let Some(completed) = self.entries.remove(&key) {
+                self.release_entry(session, completed.received_bytes, completed.accounted_bytes);
+                let mut final_written = false;
+                for (idx, part) in completed.parts {
+                    if !final_written && part_idx < idx {
+                        out.extend_from_slice(chunk);
+                        final_written = true;
+                    }
+                    out.extend_from_slice(&part);
+                }
+                if !final_written {
+                    out.extend_from_slice(chunk);
+                }
+            } else {
+                out.extend_from_slice(chunk);
+            }
+            self.record_completed(session, transfer_id, now);
+            return Ok(Some(out));
+        }
+
         let next_peer_payload = self
             .peer_bytes(session)
             .checked_add(chunk.len())
@@ -1623,6 +1689,12 @@ impl LazyFragmentPool {
             .global_payload_bytes
             .checked_add(chunk.len())
             .ok_or(DecodeError::BudgetExceeded)?;
+
+        let mut chunk_buf = Vec::new();
+        if chunk_buf.try_reserve_exact(chunk.len()).is_err() {
+            return Err(DecodeError::BudgetExceeded);
+        }
+        chunk_buf.extend_from_slice(chunk);
 
         let entry = self.entries.entry(key).or_insert_with(|| FragmentEntry {
             part_count,
@@ -1633,7 +1705,7 @@ impl LazyFragmentPool {
             created_at: now,
             parts: BTreeMap::new(),
         });
-        entry.parts.insert(part_idx, chunk.to_vec());
+        entry.parts.insert(part_idx, chunk_buf);
         entry.received_bytes += chunk.len();
         entry.accounted_bytes += charge;
         self.global_payload_bytes = next_global_payload;
@@ -1643,22 +1715,6 @@ impl LazyFragmentPool {
         if is_new_entry {
             let cnt = self.peer_transfer_counts.entry(session).or_insert(0);
             *cnt += 1;
-        }
-
-        if entry.parts.len() == usize::from(entry.part_count) {
-            let Some(completed) = self.entries.remove(&key) else {
-                return Ok(None);
-            };
-            self.release_entry(session, completed.received_bytes, completed.accounted_bytes);
-            if completed.received_bytes != completed.declared_total_bytes {
-                return Err(DecodeError::ValueOutOfRange);
-            }
-            self.record_completed(session, transfer_id, now);
-            let mut out = Vec::with_capacity(completed.received_bytes);
-            for (_, part) in completed.parts {
-                out.extend_from_slice(&part);
-            }
-            return Ok(Some(out));
         }
 
         Ok(None)

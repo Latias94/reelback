@@ -421,7 +421,8 @@ where
                     && origin.get() <= last.get().saturating_add(1)
                     && contiguous_through.is_none_or(|frame| frame >= origin && frame <= last)
                 {
-                    peer.ack.apply_window_ack(origin, ack);
+                    peer.ack
+                        .apply_window_ack(self.session.input_window_origin(), origin, ack);
                 }
             }
             WIRE_TAG_ARENA_DIGEST => {

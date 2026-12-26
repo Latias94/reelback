@@ -426,11 +426,10 @@ fn core_driver_handles_handshake_zero_double_arq_and_background_tab_hard_resync(
 #[test]
 fn node_worker_matches_native_and_web_vectors() {
     use reelback_webtransport_native::protocol as native;
+    let manifest_dir = std::env::var("CARGO_MANIFEST_DIR")
+        .unwrap_or_else(|_| env!("CARGO_MANIFEST_DIR").to_string());
     let mut cmd = std::process::Command::new("node");
-    cmd.arg(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/tests/worker_runtime.mjs"
-    ));
+    cmd.arg(std::path::Path::new(&manifest_dir).join("tests/worker_runtime.mjs"));
     let mut vector = |web: Vec<u8>, other: Vec<u8>| {
         assert_eq!(web, other);
         use std::fmt::Write;

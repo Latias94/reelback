@@ -166,6 +166,18 @@ impl UdpCongestionControl {
         i64::try_from(cap_usize).unwrap_or(i64::MAX / 2)
     }
 
+    /// Returns `true` if the next qualifying large-packet RTO strike would cross
+    /// `blackhole_loss_threshold` and trigger a path-MTU shrink.
+    #[inline]
+    #[must_use]
+    pub(crate) fn next_rto_would_shrink_mtu(&self) -> bool {
+        let threshold = self.config.blackhole_loss_threshold;
+        let floor = self.config.blackhole_floor_datagram_bytes.max(128);
+        threshold > 0
+            && self.max_datagram_bytes > floor
+            && self.consecutive_large_rtos.saturating_add(1) >= threshold
+    }
+
     /// Updates tracked wire MTU when limits narrow (handshake or blackhole fallback).
     pub(crate) fn set_max_datagram_bytes(&mut self, max_datagram_bytes: usize) {
         self.max_datagram_bytes = max_datagram_bytes.max(128);

@@ -260,16 +260,13 @@ pub(super) async fn run_active_session(
 
     // Wait for local disconnect, driver shutdown (`watch`), channel drop (`None`), or remote close.
     let disconnect_reason = if *shutdown_rx.borrow() {
-        conn_guard.close_now(0, b"driver shutdown");
         DisconnectReason::LocalClose(0)
     } else {
         tokio::select! {
             res = close_rx.recv() => {
-                conn_guard.close_now(0, b"local disconnect");
                 res.unwrap_or(DisconnectReason::LocalClose(0))
             }
             _ = shutdown_rx.changed() => {
-                conn_guard.close_now(0, b"driver shutdown");
                 DisconnectReason::LocalClose(0)
             }
             err = conn.closed() => map_connection_error(err),
@@ -281,9 +278,11 @@ pub(super) async fn run_active_session(
     };
 
     let code = match disconnect_reason {
-        DisconnectReason::TransportFault(code) => u32::from(code),
+        DisconnectReason::LocalClose(code)
+        | DisconnectReason::RemoteClose(code)
+        | DisconnectReason::AuthRejected(code)
+        | DisconnectReason::TransportFault(code) => u32::from(code),
         DisconnectReason::TimedOut => 17,
-        _ => 0,
     };
     conn_guard.close_now(code, b"session ended");
     sub_tasks.shutdown().await;

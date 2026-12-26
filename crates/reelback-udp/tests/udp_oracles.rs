@@ -2226,3 +2226,305 @@ fn m7_audit_p1_bulk_blackhole_70_partial_transfers_zero_zombie_leak_and_large_rx
         "700 B inbound snapshots must prove path liveness and trigger blackhole MTU fallback"
     );
 }
+
+#[test]
+fn asym_p1_bulk_single_part_ack_drop_plus_blackhole_refragment_delivers_once() {
+    let psk = UdpPsk::new([0xE1u8; 32]);
+    let server_addr = UdpPeerAddr::Virtual(1);
+    let client_addr = UdpPeerAddr::Virtual(2);
+
+    let mut cfg = UdpConfig::default();
+    cfg.reliable.initial_rto_us = 40_000;
+    cfg.reliable.min_rto_us = 30_000;
+    cfg.reliable.max_rto_us = 80_000;
+    cfg.congestion.blackhole_loss_threshold = 3;
+    cfg.congestion.initial_rate_bytes_per_sec = 512 * 1024;
+
+    let mut server = UdpServerCore::new(
+        psk.clone(),
+        [0x82u8; 32],
+        SequentialAuthHook::default(),
+        cfg.clone(),
+        Timestamp::ZERO,
+    );
+    let mut client = UdpClientCore::new(
+        server_addr,
+        psk,
+        [0x92u8; 24],
+        b"bulk-dedup".to_vec(),
+        cfg,
+        Timestamp::ZERO,
+    );
+    let (mut sev, mut cev) = (Vec::new(), Vec::new());
+    for step in 0u64..8 {
+        pump_virtual(
+            &mut server,
+            &mut client,
+            (server_addr, client_addr),
+            Timestamp::from_millis(step * 10),
+            |_, _, _| false,
+            &mut sev,
+            &mut cev,
+        );
+    }
+    let server_sid = sev
+        .iter()
+        .find_map(|e| match e {
+            TransportEvent::Connected { session, .. } => Some(*session),
+            _ => None,
+        })
+        .unwrap();
+    let csid = client.session_id();
+    sev.clear();
+    cev.clear();
+
+    // 900 B fits inside initial 1200 B MTU as `part_count == 1`.
+    let blob: Vec<u8> = (0..900).map(|i| ((i * 13 + 5) & 0xFF) as u8).collect();
+    client
+        .try_send(csid, OutboundMessage::reliable_bulk(blob.clone()))
+        .unwrap();
+
+    // Step 1: Flush and allow the initial `part_count == 1` packet to reach server, then advance
+    // past `delayed_ack_us` while dropping s2c ACKs so the client genuinely loses the ACK!
+    client.flush(Timestamp::from_millis(100));
+    pump_virtual(
+        &mut server,
+        &mut client,
+        (server_addr, client_addr),
+        Timestamp::from_millis(100),
+        |c2s, _, _| !c2s,
+        &mut sev,
+        &mut cev,
+    );
+    // Flush & drop the server's delayed ReliableAck (~10ms later) without letting c2s resend yet.
+    pump_virtual(
+        &mut server,
+        &mut client,
+        (server_addr, client_addr),
+        Timestamp::from_millis(120),
+        |_, _, _| true,
+        &mut sev,
+        &mut cev,
+    );
+    assert_eq!(
+        sev.iter()
+            .filter(|e| matches!(e, TransportEvent::Message(m) if m.lane == Lane::ReliableBulk))
+            .count(),
+        1,
+        "initial single-part bulk message must deliver once"
+    );
+
+    // Step 2: Now impose an 800 B blackhole on c2s so the client's 900 B retransmits RTO,
+    // shrink MTU to 576 B, refragment the SAME `msg_id` to `part_count == 2`, and retransmit!
+    for step in 1u64..=120 {
+        let now = Timestamp::from_millis(100 + step * 35);
+        if step % 2 == 0 {
+            let _ = server.try_send(
+                server_sid,
+                OutboundMessage::fast_input(b"alive".to_vec(), None),
+            );
+        }
+        pump_virtual(
+            &mut server,
+            &mut client,
+            (server_addr, client_addr),
+            now,
+            |c2s, _, d| c2s && d.payload.len() > 800,
+            &mut sev,
+            &mut cev,
+        );
+    }
+
+    assert!(
+        cev.iter().any(|e| matches!(
+            e,
+            TransportEvent::PayloadLimitsChanged { limits, .. }
+                if limits.max_unreliable_payload <= BLACKHOLE_FLOOR_DATAGRAM_BYTES
+        )),
+        "client must shrink MTU to floor and refragment single-part bulk transfer"
+    );
+    let delivered: Vec<&[u8]> = sev
+        .iter()
+        .filter_map(|e| match e {
+            TransportEvent::Message(m) if m.lane == Lane::ReliableBulk => {
+                Some(m.payload.as_slice())
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        delivered,
+        vec![blob.as_slice()],
+        "single-part bulk message must NEVER be delivered twice after ACK drop + blackhole refragmentation"
+    );
+}
+
+#[test]
+fn asym_p1_blackhole_mtu_shrink_never_emits_oversized_or_retired_packet_and_honors_per_ip_cap() {
+    let psk = UdpPsk::new([0xE2u8; 32]);
+    let server_addr = UdpPeerAddr::Virtual(1);
+    let client_addr = UdpPeerAddr::Virtual(2);
+
+    // Part A: Coalesce an ordered chunk + fast datagram alongside a bulk chunk about to hit
+    // the blackhole MTU threshold; verify zero packets exceed the shrunk MTU once shrunk!
+    let mut cfg = UdpConfig::default();
+    cfg.reliable.initial_rto_us = 40_000;
+    cfg.reliable.min_rto_us = 30_000;
+    cfg.reliable.max_rto_us = 80_000;
+    cfg.congestion.blackhole_loss_threshold = 3;
+    cfg.congestion.initial_rate_bytes_per_sec = 512 * 1024;
+
+    let mut server = UdpServerCore::new(
+        psk.clone(),
+        [0x83u8; 32],
+        SequentialAuthHook::default(),
+        cfg.clone(),
+        Timestamp::ZERO,
+    );
+    let mut client = UdpClientCore::new(
+        server_addr,
+        psk.clone(),
+        [0x93u8; 24],
+        b"shrink-clean".to_vec(),
+        cfg.clone(),
+        Timestamp::ZERO,
+    );
+    let (mut sev, mut cev) = (Vec::new(), Vec::new());
+    for step in 0u64..8 {
+        pump_virtual(
+            &mut server,
+            &mut client,
+            (server_addr, client_addr),
+            Timestamp::from_millis(step * 10),
+            |_, _, _| false,
+            &mut sev,
+            &mut cev,
+        );
+    }
+    let server_sid = sev
+        .iter()
+        .find_map(|e| match e {
+            TransportEvent::Connected { session, .. } => Some(*session),
+            _ => None,
+        })
+        .unwrap();
+    let csid = client.session_id();
+    sev.clear();
+    cev.clear();
+
+    // 1900 B splits at 1024 B into 3x634 B (~684 B on wire > 600 B blackhole), forcing BOTH
+    // `1200 -> 1024 -> 576` shrinks while <= 576 B packets pass the 600 B link cleanly!
+    let ord_blob = vec![0x33u8; 1900];
+    let bulk_blob = vec![0x77u8; 1900];
+    client
+        .try_send(csid, OutboundMessage::reliable_ordered(ord_blob.clone()))
+        .unwrap();
+    client
+        .try_send(csid, OutboundMessage::reliable_bulk(bulk_blob.clone()))
+        .unwrap();
+
+    let mut current_mtu_cap = 1200usize;
+    for step in 1u64..=160 {
+        let now = Timestamp::from_millis(100 + step * 35);
+        // Continuously inject a small fast datagram so `frame_count > 0` races against RTO shrinks!
+        let _ = client.try_send(csid, OutboundMessage::fast_input(b"ping".to_vec(), None));
+        let _ = server.try_send(
+            server_sid,
+            OutboundMessage::fast_input(b"pong".to_vec(), None),
+        );
+        client.flush(now);
+        let mut step_cev = Vec::new();
+        let _ = client.poll(now, &mut step_cev, PollBudget::default());
+        for ev in &step_cev {
+            if let TransportEvent::PayloadLimitsChanged { limits, .. } = ev {
+                // `max_unreliable_payload + DATA_OVERHEAD + INNER_FAST_HEADER` <= new wire MTU.
+                if limits.max_unreliable_payload <= BLACKHOLE_FLOOR_DATAGRAM_BYTES {
+                    current_mtu_cap = BLACKHOLE_FLOOR_DATAGRAM_BYTES;
+                } else if limits.max_unreliable_payload <= 1024 {
+                    current_mtu_cap = 1024;
+                }
+            }
+        }
+        cev.extend(step_cev);
+        while let Some(d) = client.pop_outbound() {
+            // Once shrunk, NO packet emitted in the same flush or later may exceed the shrunk wire cap!
+            assert!(
+                d.payload.len() <= current_mtu_cap,
+                "emitted {} B packet exceeding shrunk MTU cap {} B at step {step}",
+                d.payload.len(),
+                current_mtu_cap
+            );
+            if d.payload.len() <= 600 {
+                server.receive_datagram(client_addr, &d.payload, now);
+            }
+        }
+        server.flush(now);
+        let _ = server.poll(now, &mut sev, PollBudget::default());
+        while let Some(d) = server.pop_outbound() {
+            client.receive_datagram(server_addr, &d.payload, now);
+        }
+    }
+    assert_eq!(current_mtu_cap, BLACKHOLE_FLOOR_DATAGRAM_BYTES);
+    assert!(sev.iter().any(|e| matches!(
+        e,
+        TransportEvent::Message(m) if m.lane == Lane::ReliableOrdered && m.payload == ord_blob
+    )));
+    assert!(sev.iter().any(|e| matches!(
+        e,
+        TransportEvent::Message(m) if m.lane == Lane::ReliableBulk && m.payload == bulk_blob
+    )));
+
+    // Part B: Configurable `UdpConfig::max_pending_per_ip` admits >16 simultaneous loopback handshakes.
+    let burst_cfg = UdpConfig {
+        max_sessions: 64,
+        max_pending_per_ip: 24,
+        ..UdpConfig::default()
+    };
+    let mut burst_srv = UdpServerCore::new(
+        psk.clone(),
+        [0x84u8; 32],
+        SequentialAuthHook::default(),
+        burst_cfg.clone(),
+        Timestamp::ZERO,
+    );
+    let mut clients: Vec<(UdpPeerAddr, UdpClientCore)> = (0u16..24)
+        .map(|i| {
+            let addr = UdpPeerAddr::V4([127, 0, 0, 1], 40_000 + i);
+            let mut nonce = [0u8; 24];
+            nonce[0] = (i as u8).wrapping_add(1);
+            let cli = UdpClientCore::new(
+                UdpPeerAddr::V4([127, 0, 0, 1], 9000),
+                psk.clone(),
+                nonce,
+                format!("burst-{i}").into_bytes(),
+                burst_cfg.clone(),
+                Timestamp::ZERO,
+            );
+            (addr, cli)
+        })
+        .collect();
+    let mut connected_count = 0usize;
+    let mut s_ev = Vec::new();
+    for step in 0u64..12 {
+        let now = Timestamp::from_millis(step * 10);
+        for (addr, cli) in &mut clients {
+            cli.flush(now);
+            while let Some(d) = cli.pop_outbound() {
+                burst_srv.receive_datagram(*addr, &d.payload, now);
+            }
+        }
+        burst_srv.flush(now);
+        s_ev.clear();
+        let _ = burst_srv.poll(now, &mut s_ev, PollBudget::default());
+        connected_count += s_ev
+            .iter()
+            .filter(|e| matches!(e, TransportEvent::Connected { .. }))
+            .count();
+        while let Some(d) = burst_srv.pop_outbound() {
+            if let Some((_, cli)) = clients.iter_mut().find(|(a, _)| *a == d.peer) {
+                cli.receive_datagram(UdpPeerAddr::V4([127, 0, 0, 1], 9000), &d.payload, now);
+            }
+        }
+    }
+    assert_eq!(connected_count, 24);
+}

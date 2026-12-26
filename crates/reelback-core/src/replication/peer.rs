@@ -102,6 +102,17 @@ impl PeerBaselineEntry {
             self.view_change_seq = rec.send_seq;
             self.acked_observer_view = None;
         }
+        // First-principles unacked-demotion guard: if the server transmits a narrower view at the
+        // currently ACKed revision, a compliant receiver calling `decode_component_from_wire`
+        // zeroes hidden fields immediately upon receipt — even if its `StateAck` is later dropped!
+        // Conservatively narrowing `acked_view_mask` on send guarantees any future re-promotion
+        // forces `Absolute` encoding instead of emitting a residual against zeroed hidden words.
+        if rec.rev == self.baseline.acked_rev
+            && (self.baseline.acked_view_mask.0 & !rec.sent_view.0) != 0
+        {
+            self.baseline.acked_view_mask =
+                ViewMask(self.baseline.acked_view_mask.0 & rec.sent_view.0);
+        }
     }
 }
 
@@ -298,6 +309,9 @@ impl PeerReplicationState {
         if !current_view.is_valid() {
             return Err(ReplicationError::Encode(EncodeError::InvalidSchema));
         }
+        if current_view == ViewMask::NONE {
+            return Ok(None);
+        }
         let key = (entity, component);
         let has_sleep_debt =
             !self.sleeping_debt.is_empty() && self.sleeping_debt.contains_key(&key);
@@ -344,6 +358,9 @@ impl PeerReplicationState {
         current_view: ViewMask,
         writer: &mut BitWriter<'_>,
     ) -> Result<(StateEncoding, SentRecordMeta), ReplicationError> {
+        if !current_view.is_valid() || current_view == ViewMask::NONE {
+            return Err(ReplicationError::Encode(EncodeError::InvalidSchema));
+        }
         let key = (entity, component);
         let base_entry = self.baselines.get(&key);
         let hint = base_entry.and_then(|e| e.shadow_slot);
@@ -583,10 +600,13 @@ impl PeerReplicationState {
                         entry.projection_gen = rec.projection_gen;
                         changed = true;
                     }
-                } else {
-                    let view_expanded = (rec.sent_view.0 & !entry.acked_view_mask.0) != 0;
-                    if view_expanded {
-                        entry.acked_view_mask = entry.acked_view_mask.union(rec.sent_view);
+                } else if rec.send_seq > entry.acked_send_seq {
+                    // Both `Full` and `Residual`/`FieldMask` decodes zero hidden fields in
+                    // `decode_component_from_wire`, so a newer same-rev ACK MUST replace
+                    // `acked_view_mask` symmetrically instead of leaving stale wider bits behind,
+                    // while stale out-of-order ACKs (`send_seq <= acked_send_seq`) never re-widen.
+                    if entry.acked_view_mask != rec.sent_view {
+                        entry.acked_view_mask = rec.sent_view;
                         entry.projection_gen = rec.projection_gen;
                         changed = true;
                     }

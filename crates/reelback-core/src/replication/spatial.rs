@@ -249,18 +249,17 @@ impl SpatialGridInterest {
         out: &mut Vec<(EntityKey, u64)>,
     ) -> Result<(), SpatialGridError> {
         out.clear();
-        self.query(
-            center,
-            policy.exit_radius_sq.max(policy.enter_radius_sq),
-            out,
-            |key, d| {
-                if scoped.visible_view(key).is_some() {
-                    d <= policy.exit_radius_sq
-                } else {
-                    d <= policy.enter_radius_sq
-                }
-            },
-        )
+        let max_sq = policy.exit_radius_sq.max(policy.enter_radius_sq);
+        if self.non_planar == 0 && center.y.unsigned_abs() > max_sq.isqrt() {
+            return Ok(());
+        }
+        self.query(center, max_sq, out, |key, d| {
+            if scoped.visible_view(key).is_some() {
+                d <= policy.exit_radius_sq
+            } else {
+                d <= policy.enter_radius_sq
+            }
+        })
     }
 
     fn query(

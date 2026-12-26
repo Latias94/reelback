@@ -1499,7 +1499,7 @@ pub fn decode_state_batch_datagram(
         let comp_id = ComponentId(read_u64_le(datagram, cursor + 20)?);
         let base_rev = read_u64_le(datagram, cursor + 28)?;
         let record_rev = read_u64_le(datagram, cursor + 36)?;
-        if record_rev == 0 {
+        if record_rev == 0 || base_rev > record_rev {
             return Err(DecodeError::ValueOutOfRange);
         }
         let raw_view = *datagram
@@ -1510,6 +1510,9 @@ pub fn decode_state_batch_datagram(
         }
         let view = ViewMask(raw_view);
         let payload_len = usize::from(read_u16_le(datagram, cursor + 45)?);
+        if payload_len > MAX_SINGLE_RECORD_BYTES {
+            return Err(DecodeError::BudgetExceeded);
+        }
         let payload_end = prefix_end
             .checked_add(payload_len)
             .ok_or(DecodeError::UnexpectedEof)?;

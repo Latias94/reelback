@@ -378,3 +378,281 @@ fn server_client_room_stateful_baseline_parity_fuzz() {
         }
     }
 }
+
+#[test]
+fn asym_p1_client_baseline_rejects_stale_batch_id_for_residual_and_wider_view() {
+    // Reproduces the exact stale-batch-after-demotion-with-dropped-ACK scenario:
+    // 1. Server sends Batch 1 (rev=1, PUBLIC|OWNER) -- delayed in flight!
+    // 2. Server demotes peer to PUBLIC at rev=1, sends Batch 2 (rev=1, PUBLIC) -- arrives FIRST!
+    // 3. Client's StateAck(Batch 2) is DROPPED!
+    // 4. Delayed Batch 1 arrives at Client AFTER Batch 2 -> MUST be Rejected (NO StateAck(1),
+    //    NO silent m.view widening!).
+    // 5. Server re-promotes peer to PUBLIC|OWNER at rev=1 -> Client MUST receive ComponentUpdated
+    //    with the exact OWNER secret restored (never permanently wedged at PUBLIC)!
+    let (schemas, comp_id) = make_schema_table();
+    let e = entity(1, 0);
+    let full_view = ViewMask::PUBLIC.union(ViewMask::OWNER);
+
+    struct ManualBridge {
+        s2c_lane0: Vec<Vec<u8>>,
+        c2s_lane0: Vec<Vec<u8>>,
+        s2c_lane2: Vec<Vec<u8>>,
+        c2s_lane2: Vec<Vec<u8>>,
+    }
+    struct ManualEp {
+        is_server: bool,
+        connected: bool,
+        sid: SessionId,
+        bridge: Rc<RefCell<ManualBridge>>,
+    }
+    impl TransportDriver for ManualEp {
+        fn poll(
+            &mut self,
+            now: Timestamp,
+            events: &mut Vec<TransportEvent>,
+            _: PollBudget,
+        ) -> reelback_core::PollOutcome {
+            if !self.connected {
+                self.connected = true;
+                events.push(TransportEvent::Connected {
+                    session: self.sid,
+                    peer_id: None,
+                    capabilities: reelback_core::TransportCapabilities {
+                        unreliable: reelback_core::UnreliableCapability::Datagram,
+                        bulk: reelback_core::BulkCapability::IndependentStreams,
+                        reliability_owner: [
+                            reelback_core::ReliabilityOwner::None,
+                            reelback_core::ReliabilityOwner::Native,
+                            reelback_core::ReliabilityOwner::Native,
+                        ],
+                        max_reliable_message: PayloadLimits::default().max_reliable_message,
+                        encrypted: true,
+                        native_telemetry: true,
+                    },
+                    limits: PayloadLimits::default(),
+                });
+            }
+            let mut b = self.bridge.borrow_mut();
+            let b = &mut *b;
+            let (l2, l0) = if self.is_server {
+                (&mut b.c2s_lane2, &mut b.c2s_lane0)
+            } else {
+                (&mut b.s2c_lane2, &mut b.s2c_lane0)
+            };
+            for payload in l2.drain(..) {
+                events.push(TransportEvent::Message(reelback_core::InboundMessage {
+                    session: self.sid,
+                    lane: Lane::ReliableOrdered,
+                    received_at: now,
+                    payload,
+                }));
+            }
+            for payload in l0.drain(..) {
+                events.push(TransportEvent::Message(reelback_core::InboundMessage {
+                    session: self.sid,
+                    lane: Lane::UnreliableFast,
+                    received_at: now,
+                    payload,
+                }));
+            }
+            reelback_core::PollOutcome::default()
+        }
+        fn try_send(
+            &mut self,
+            _: SessionId,
+            msg: OutboundMessage,
+        ) -> Result<(), reelback_core::RejectedMessage> {
+            let mut b = self.bridge.borrow_mut();
+            match (self.is_server, msg.lane) {
+                (true, Lane::ReliableOrdered) => b.s2c_lane2.push(msg.payload),
+                (false, Lane::ReliableOrdered) => b.c2s_lane2.push(msg.payload),
+                (true, Lane::UnreliableFast) => b.s2c_lane0.push(msg.payload),
+                (false, Lane::UnreliableFast) => b.c2s_lane0.push(msg.payload),
+                _ => {}
+            }
+            Ok(())
+        }
+        fn capabilities(&self, _: SessionId) -> Option<reelback_core::TransportCapabilities> {
+            Some(reelback_core::TransportCapabilities {
+                unreliable: reelback_core::UnreliableCapability::Datagram,
+                bulk: reelback_core::BulkCapability::IndependentStreams,
+                reliability_owner: [
+                    reelback_core::ReliabilityOwner::None,
+                    reelback_core::ReliabilityOwner::Native,
+                    reelback_core::ReliabilityOwner::Native,
+                ],
+                max_reliable_message: PayloadLimits::default().max_reliable_message,
+                encrypted: true,
+                native_telemetry: true,
+            })
+        }
+        fn payload_limits(&self, _: SessionId) -> Option<PayloadLimits> {
+            Some(PayloadLimits::default())
+        }
+        fn telemetry(&self, _: SessionId) -> Option<reelback_core::TransportTelemetry> {
+            Some(reelback_core::TransportTelemetry::default())
+        }
+        fn flush(&mut self, _: Timestamp) {}
+        fn disconnect(&mut self, _: SessionId, _: DisconnectReason) {}
+    }
+
+    let bridge = Rc::new(RefCell::new(ManualBridge {
+        s2c_lane0: Vec::new(),
+        c2s_lane0: Vec::new(),
+        s2c_lane2: Vec::new(),
+        c2s_lane2: Vec::new(),
+    }));
+    let mut server = ServerRoom::new(schemas.clone(), ServerRoomConfig::default());
+    server.add_driver(Box::new(ManualEp {
+        is_server: true,
+        connected: false,
+        sid: SessionId::new(1, 1),
+        bridge: Rc::clone(&bridge),
+    }));
+    let mut client = ClientRoom::new(
+        ManualEp {
+            is_server: false,
+            connected: false,
+            sid: SessionId::new(1, 1),
+            bridge: Rc::clone(&bridge),
+        },
+        schemas.clone(),
+        ClientRoomConfig::default(),
+    );
+
+    let words = pack_words_full([1.0, 2.0, 3.0], 500, 123, 45);
+    server
+        .upsert_component(e, comp_id, CompletedTick(1), &words, false)
+        .unwrap();
+    let (mut sev, mut cev) = (Vec::new(), Vec::new());
+    let mut noop = NoopTelemetrySink;
+
+    // Connect + InGame + Spawn handshake (tick 1).
+    let t1 = Timestamp::from_millis(16);
+    let _ = server.poll(t1, PollBudget::default(), &mut sev);
+    let _ = client.poll(t1, PollBudget::default(), &mut cev);
+    client.signal_in_game().unwrap();
+    let _ = server.poll(t1, PollBudget::default(), &mut sev);
+    // Tick 1: spawns entity at PUBLIC|OWNER, wait for SpawnAck!
+    server
+        .broadcast_tick(
+            CompletedTick(1),
+            t1,
+            |_, _, vis, cands| {
+                vis.push((e, full_view));
+                cands.push(PriorityCandidate {
+                    entity: e,
+                    component: comp_id,
+                    view: full_view,
+                    base_relevance: 100,
+                    spawn_gen: 0,
+                });
+            },
+            &mut noop,
+        )
+        .unwrap();
+    let _ = client.poll(t1, PollBudget::default(), &mut cev);
+    let _ = server.poll(t1, PollBudget::default(), &mut sev);
+    assert!(client.is_entity_spawned(e));
+
+    // Tick 2: Server sends Batch A (rev=1, PUBLIC|OWNER) -> intercept & delay it!
+    let t2 = Timestamp::from_millis(32);
+    server
+        .broadcast_tick(
+            CompletedTick(2),
+            t2,
+            |_, _, vis, cands| {
+                vis.push((e, full_view));
+                cands.push(PriorityCandidate {
+                    entity: e,
+                    component: comp_id,
+                    view: full_view,
+                    base_relevance: 100,
+                    spawn_gen: 0,
+                });
+            },
+            &mut noop,
+        )
+        .unwrap();
+    let delayed_batch_a = std::mem::take(&mut bridge.borrow_mut().s2c_lane0);
+    assert_eq!(delayed_batch_a.len(), 1);
+
+    // Tick 3: Server demotes to PUBLIC (rev=1) -> sends Batch B -> deliver Batch B to client, DROP its ACK!
+    let t3 = Timestamp::from_millis(48);
+    server
+        .broadcast_tick(
+            CompletedTick(3),
+            t3,
+            |_, _, vis, cands| {
+                vis.push((e, ViewMask::PUBLIC));
+                cands.push(PriorityCandidate {
+                    entity: e,
+                    component: comp_id,
+                    view: ViewMask::PUBLIC,
+                    base_relevance: 100,
+                    spawn_gen: 0,
+                });
+            },
+            &mut noop,
+        )
+        .unwrap();
+    cev.clear();
+    let _ = client.poll(t3, PollBudget::default(), &mut cev);
+    assert!(cev.iter().any(|ev| matches!(
+        ev,
+        ClientRoomEvent::ComponentUpdated { view, .. } if *view == ViewMask::PUBLIC
+    )));
+    // DROP StateAck(Batch B)!
+    bridge.borrow_mut().c2s_lane0.clear();
+
+    // Tick 4: Now deliver stale delayed Batch A (older batch_id, wider PUBLIC|OWNER view)!
+    bridge.borrow_mut().s2c_lane0.extend(delayed_batch_a);
+    cev.clear();
+    let t4 = Timestamp::from_millis(64);
+    let _ = client.poll(t4, PollBudget::default(), &mut cev);
+    // Client MUST reject stale Batch A -> ZERO StateAck(A) emitted!
+    assert!(
+        bridge.borrow().c2s_lane0.is_empty(),
+        "stale older batch_id at same rev must be Rejected without emitting StateAck"
+    );
+
+    // Tick 5: Server re-promotes to PUBLIC|OWNER at the SAME rev=1 -> Client MUST receive OWNER words!
+    let t5 = Timestamp::from_millis(80);
+    let _ = server.poll(t5, PollBudget::default(), &mut sev);
+    let sent = server
+        .broadcast_tick(
+            CompletedTick(5),
+            t5,
+            |_, _, vis, cands| {
+                vis.push((e, full_view));
+                cands.push(PriorityCandidate {
+                    entity: e,
+                    component: comp_id,
+                    view: full_view,
+                    base_relevance: 100,
+                    spawn_gen: 0,
+                });
+            },
+            &mut noop,
+        )
+        .unwrap();
+    assert_eq!(sent, 1, "re-promotion must emit fresh batch");
+    cev.clear();
+    let _ = client.poll(t5, PollBudget::default(), &mut cev);
+    assert!(
+        cev.iter().any(|ev| matches!(
+            ev,
+            ClientRoomEvent::ComponentUpdated { view, .. } if *view == full_view
+        )),
+        "client must observe ComponentUpdated(PUBLIC|OWNER) on re-promotion"
+    );
+    let schema = schemas.get(comp_id).unwrap();
+    let cli_w = client.latest_component_words(e, comp_id).unwrap();
+    let owner_idx = schema
+        .fields()
+        .iter()
+        .position(|f| f.view_mask == ViewMask::OWNER)
+        .unwrap();
+    let off = schema.field_word_offset(owner_idx).unwrap();
+    assert_eq!(cli_w[off], words[off], "OWNER field must match server");
+}

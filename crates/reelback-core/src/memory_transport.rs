@@ -214,7 +214,11 @@ struct InMemoryHub {
 impl InMemoryHub {
     fn capabilities_for(&self, limits: PayloadLimits) -> TransportCapabilities {
         TransportCapabilities {
-            unreliable: UnreliableCapability::Datagram,
+            unreliable: if limits.max_unreliable_payload == 0 {
+                UnreliableCapability::Unsupported
+            } else {
+                UnreliableCapability::Datagram
+            },
             bulk: BulkCapability::IndependentStreams,
             reliability_owner: [
                 ReliabilityOwner::None,
@@ -246,6 +250,12 @@ impl InMemoryHub {
         limits: PayloadLimits,
         message: OutboundMessage,
     ) -> Result<OutboundMessage, RejectedMessage> {
+        if message.lane == Lane::UnreliableFast && limits.max_unreliable_payload == 0 {
+            return Err(RejectedMessage {
+                error: SendError::UnsupportedLane,
+                message,
+            });
+        }
         let max_len = match message.lane {
             Lane::UnreliableFast => limits.max_unreliable_payload,
             Lane::ReliableBulk | Lane::ReliableOrdered => limits.max_reliable_message,

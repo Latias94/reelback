@@ -376,12 +376,18 @@ impl PeerInputAckState {
     }
 
     /// Arena validates the epoch before merging ACKs. Never combine bitmaps across
-    /// checkpoint origins, or rewind TCP's cursor on ordinary delayed ACKs.
-    pub(crate) fn apply_window_ack(&mut self, origin: BeforeFrame, ack: FastAckMessage) {
+    /// checkpoint origins, or rewind TCP's cursor on ordinary delayed ACKs (including
+    /// the first ACK after resuming from a non-zero checkpoint `local_origin`).
+    pub(crate) fn apply_window_ack(
+        &mut self,
+        local_origin: BeforeFrame,
+        origin: BeforeFrame,
+        ack: FastAckMessage,
+    ) {
         if Some(origin) < self.window_origin {
             return;
         }
-        if origin > self.window_origin.unwrap_or_default() {
+        if origin > self.window_origin.unwrap_or(local_origin) {
             // A forward resume can expose a gap below the old reliable handoff.
             // Start again at the new window, skipping everything explicitly ACKed.
             *self = Self::default();

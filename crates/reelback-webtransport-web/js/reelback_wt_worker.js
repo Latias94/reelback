@@ -443,7 +443,13 @@ function createWorkerRuntime({
       localTransport = createWebTransport(cmd.url, opts);
       transport = localTransport;
       localTransport.closed.then(
-        () => cleanupAndNotify("remote_close", 0),
+        (info) => {
+          const code =
+            info && typeof info.closeCode === "number" && Number.isFinite(info.closeCode)
+              ? Math.max(0, Math.min(0xffff, info.closeCode >>> 0))
+              : 0;
+          cleanupAndNotify("remote_close", code);
+        },
         () => cleanupAndNotify("transport_fault", 1)
       );
       await localTransport.ready;
