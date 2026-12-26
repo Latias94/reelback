@@ -123,26 +123,41 @@ impl TraceSseServer {
         self.shared.lock().binary = Some(bytes);
         Ok(())
     }
-}
-impl Drop for TraceSseServer {
-    fn drop(&mut self) {
+    /// Interrupt pending requests and stop accepting connections. Repeated calls are harmless.
+    /// Threads that outlive the shared one-second shutdown deadline are detached.
+    pub fn stop(&mut self) {
+        let Some(worker) = self.worker.take() else {
+            return;
+        };
+        let deadline = Instant::now() + Duration::from_secs(1);
         let guard = self.shared.lock();
         self.shared.stop.store(true, Ordering::Release);
         drop(guard);
         self.shared.changed.notify_all();
-        if let Some(worker) = self.worker.take() {
-            worker.thread().unpark();
-            if let Ok(clients) = worker.join() {
-                // Interrupt every blocked read/write before waiting for any client.
-                for (socket, _) in &clients {
-                    let _ = socket.shutdown(Shutdown::Both);
-                }
-                for (_, task) in clients {
-                    let _ = task.join();
-                }
+        worker.thread().unpark();
+        if let Some(clients) = join_until(worker, deadline) {
+            // Interrupt every blocked read/write before waiting for any client.
+            for (socket, _) in &clients {
+                let _ = socket.shutdown(Shutdown::Both);
+            }
+            for (_, task) in clients {
+                let _ = join_until(task, deadline);
             }
         }
     }
+}
+impl Drop for TraceSseServer {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+fn join_until<T>(task: JoinHandle<T>, deadline: Instant) -> Option<T> {
+    while !task.is_finished() {
+        let left = deadline.checked_duration_since(Instant::now())?;
+        thread::sleep(left.min(Duration::from_millis(1)));
+    }
+    task.join().ok()
 }
 
 fn accept(listener: TcpListener, shared: Arc<Shared>, limit: usize) -> Vec<Client> {
@@ -231,11 +246,20 @@ fn write_all_bounded(
     chunks: &[&[u8]],
     timeout: Duration,
 ) -> io::Result<()> {
-    let deadline = Instant::now() + timeout;
+    write_until(out, shared, chunks, Instant::now() + timeout)
+}
+
+fn write_until(
+    out: &mut impl Socket,
+    shared: &Shared,
+    chunks: &[&[u8]],
+    deadline: Instant,
+) -> io::Result<()> {
     for mut bytes in chunks.iter().copied() {
         while !bytes.is_empty() {
             out.write_timeout(remaining(deadline, shared)?)?;
-            match out.write(bytes) {
+            // Bound work between cancellation checks even for a single huge frame.
+            match out.write(bytes.get(..64 * 1024).unwrap_or(bytes)) {
                 Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
                 Ok(n) => bytes = bytes.get(n..).ok_or(io::ErrorKind::InvalidData)?,
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
@@ -316,11 +340,26 @@ fn reply(
     body: &[u8],
     timeout: Duration,
 ) -> io::Result<()> {
+    reply_parts(out, shared, status, mime, &[body], timeout)
+}
+fn reply_parts(
+    out: &mut impl Socket,
+    shared: &Shared,
+    status: &str,
+    mime: &str,
+    body: &[&[u8]],
+    timeout: Duration,
+) -> io::Result<()> {
+    let length = body
+        .iter()
+        .try_fold(0usize, |len, part| len.checked_add(part.len()))
+        .ok_or(io::ErrorKind::InvalidData)?;
     let headers = format!(
-        "HTTP/1.1 {status}\r\n{CORS}Connection: close\r\nContent-Type: {mime}\r\nContent-Length: {}\r\n\r\n",
-        body.len()
+        "HTTP/1.1 {status}\r\n{CORS}Connection: close\r\nContent-Type: {mime}\r\nContent-Length: {length}\r\n\r\n"
     );
-    write_all_bounded(out, shared, &[headers.as_bytes(), body], timeout)
+    let deadline = Instant::now() + timeout;
+    write_until(out, shared, &[headers.as_bytes()], deadline)?;
+    write_until(out, shared, body, deadline)
 }
 fn json(out: &mut impl Socket, shared: &Shared, status: &str, body: &str) -> io::Result<()> {
     reply(
@@ -364,16 +403,28 @@ fn route(out: &mut impl Socket, shared: &Shared, request: &[u8]) -> io::Result<(
                 let log = shared.lock();
                 (log.header.clone(), log.frames.clone())
             };
-            let data = frames
-                .iter()
-                .map(AsRef::as_ref)
-                .collect::<Vec<&str>>()
-                .join(",");
-            json(
+            // Borrow immutable entries after unlocking. Never concatenate the capture.
+            let mut body: Vec<&[u8]> = Vec::with_capacity(4 + 2 * frames.len());
+            body.push(br#"{"header":"#);
+            body.push(header.as_bytes());
+            body.push(br#","frames":["#);
+            for (i, frame) in frames.iter().enumerate() {
+                if shared.stopped() {
+                    return Err(io::ErrorKind::ConnectionAborted.into());
+                }
+                if i != 0 {
+                    body.push(b",");
+                }
+                body.push(frame.as_bytes());
+            }
+            body.push(b"]}");
+            reply_parts(
                 out,
                 shared,
                 "200 OK",
-                &format!(r#"{{"header":{header},"frames":[{data}]}}"#),
+                "application/json",
+                &body,
+                WRITE_TIMEOUT,
             )
         }
         (Some(b"GET"), Some(b"/stream")) => stream(out, shared),
@@ -565,6 +616,39 @@ mod tests {
         assert!(snapshot.ends_with("255,256]}"));
         shared.publish("{\r\n}".into(), true);
         assert!(run(&shared, request).ends_with(r#"{"header":{  },"frames":[]}"#));
+    }
+
+    #[test]
+    fn explicit_stop_interrupts_a_large_snapshot_and_is_idempotent() {
+        let mut server =
+            TraceSseServer::bind((std::net::Ipv4Addr::LOCALHOST, 0).into(), 1).unwrap();
+        server.publish_frame_json(format!(r#""{}""#, "x".repeat(4 * 1024 * 1024)));
+        let shared = server.shared.clone();
+        let (tx, rx) = mpsc::sync_channel(0);
+        // Rendezvous inside the first large frame, independent of TCP buffer sizes.
+        let writer =
+            thread::spawn(move || route(&mut Pipe(tx), &shared, b"GET /snapshot HTTP/1.1"));
+        loop {
+            let part = rx.recv_timeout(WRITE_TIMEOUT).unwrap();
+            if part.len() >= 64 * 1024 {
+                assert_eq!(part.len(), 64 * 1024);
+                break;
+            }
+        }
+        let start = Instant::now();
+        server.stop();
+        server.stop();
+        assert!(server.worker.is_none());
+        // A write already in progress may finish before the next cancellation check.
+        if let Ok(part) = rx.recv_timeout(WRITE_TIMEOUT) {
+            assert_eq!(part.len(), 64 * 1024);
+        }
+        drop(rx);
+        assert_eq!(
+            writer.join().unwrap().unwrap_err().kind(),
+            io::ErrorKind::ConnectionAborted
+        );
+        assert!(start.elapsed() < Duration::from_secs(1));
     }
 
     struct Pipe(mpsc::SyncSender<Vec<u8>>);

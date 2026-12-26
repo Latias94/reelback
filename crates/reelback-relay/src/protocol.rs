@@ -94,6 +94,8 @@ pub enum RelayWireMessage {
     ReleaseAuthority {
         /// Target entity.
         entity: EntityKey,
+        /// Expected grant generation.
+        authority_epoch: u64,
     },
     /// `session_owner` request to bump `teleport_epoch` for `entity`.
     AuthorizeTeleport {
@@ -333,9 +335,13 @@ pub fn encode_relay_message(msg: &RelayWireMessage) -> Result<Vec<u8>, RelayCode
             push_entity(&mut out, *entity);
             out.push(*hop_depth);
         }
-        RelayWireMessage::ReleaseAuthority { entity } => {
+        RelayWireMessage::ReleaseAuthority {
+            entity,
+            authority_epoch,
+        } => {
             out.push(TAG_RELEASE_AUTHORITY);
             push_entity(&mut out, *entity);
+            out.extend_from_slice(&authority_epoch.to_le_bytes());
         }
         RelayWireMessage::AuthorizeTeleport { entity } => {
             out.push(TAG_AUTHORIZE_TELEPORT);
@@ -460,7 +466,11 @@ pub fn decode_relay_message(raw: &[u8]) -> Result<RelayWireMessage, RelayCodecEr
         }
         TAG_RELEASE_AUTHORITY => {
             let entity = read_entity(raw, &mut off)?;
-            RelayWireMessage::ReleaseAuthority { entity }
+            let authority_epoch = read_u64(raw, &mut off)?;
+            RelayWireMessage::ReleaseAuthority {
+                entity,
+                authority_epoch,
+            }
         }
         TAG_AUTHORIZE_TELEPORT => {
             let entity = read_entity(raw, &mut off)?;

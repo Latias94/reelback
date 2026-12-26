@@ -508,6 +508,7 @@ impl ModeBScene {
             hero.y = -hero.y.signum() * 3.4;
             hero.tp_epoch = (hero.tp_epoch + 1) % 1024;
             self.last_teleport_flash = 30;
+            self.recompute_digest();
         }
     }
 
@@ -1687,6 +1688,25 @@ pub extern "C" fn circle_count() -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn teleport_refreshes_all_digest_words_before_the_next_step() {
+        assert_eq!(init_scene(0), 1);
+        let digest = || (0..8).map(|i| get_digest_word(i)).collect::<Vec<_>>();
+        let before = digest();
+        assert_eq!(trigger_teleport(), 1);
+        let after = digest();
+        assert_ne!(before, after);
+        DEMO.with(|demo| {
+            let mut demo = demo.borrow_mut();
+            let ActiveScene::ModeB(scene) = &mut demo.scene else {
+                panic!()
+            };
+            assert_eq!(scene.tick, 0);
+            scene.recompute_digest();
+        });
+        assert_eq!(after, digest());
+    }
 
     #[test]
     fn priority_baselines_match_only_the_current_actor_component_and_revision() {

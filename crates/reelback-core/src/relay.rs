@@ -103,7 +103,7 @@ pub enum RelayError {
         /// Expected authoritative epoch.
         expected: u32,
         /// Received epoch.
-        received: u32,
+        received: u64,
     },
     /// Sender is not authorized to perform the requested write or control action.
     UnauthorizedPeer,
@@ -126,7 +126,7 @@ pub enum RelayError {
     /// Displacement exceeded leaky-bucket `max_speed_mps * dt + budget_m` without a fresh,
     /// monotonically increasing `session_owner`-authorized `teleport_epoch`.
     KinematicEnvelopeViolation,
-    /// Position or pull vector contained `NaN`, `±Inf`, or invalid TTL.
+    /// Position or pull vector outside the simulation float domain, or invalid TTL.
     InvalidVector,
     /// Topology acknowledgment epoch did not match active barrier epoch.
     StaleTopologyEpoch,
@@ -610,12 +610,7 @@ impl RelayAuthorityTable {
         {
             return Err(RelayError::UnauthorizedPeer);
         }
-        if binding.authority_epoch != authority_epoch {
-            return Err(RelayError::StaleAuthorityEpoch {
-                expected: binding.authority_epoch,
-                received: authority_epoch,
-            });
-        }
+        check_authority_epoch(binding, u64::from(authority_epoch))?;
         self.leases.remove(&entity);
         self.pulls.remove(&entity);
         if self.despawn_order.len() >= self.config.max_entities.saturating_mul(2)
@@ -724,6 +719,7 @@ impl RelayAuthorityTable {
         &mut self,
         entity: EntityKey,
         caller: PeerId,
+        expected_authority_epoch: u64,
         tick: BeforeFrame,
     ) -> Result<AuthorityBinding, RelayError> {
         self.ensure_barrier_open()?;
@@ -738,6 +734,7 @@ impl RelayAuthorityTable {
         if caller != lease.binding.owner && caller != session_owner {
             return Err(RelayError::UnauthorizedPeer);
         }
+        check_authority_epoch(lease.binding, expected_authority_epoch)?;
         if lease.binding.owner != session_owner || lease.is_guest {
             let next_epoch = lease
                 .binding
@@ -838,12 +835,7 @@ impl RelayAuthorityTable {
         {
             return Err(RelayError::UnauthorizedPeer);
         }
-        if authority_epoch != lease.binding.authority_epoch {
-            return Err(RelayError::StaleAuthorityEpoch {
-                expected: lease.binding.authority_epoch,
-                received: authority_epoch,
-            });
-        }
+        check_authority_epoch(lease.binding, u64::from(authority_epoch))?;
         // Reject future un-authorized epochs AND rollback replay of already-consumed epochs.
         if sample.teleport_epoch > lease.teleport_epoch
             || sample.teleport_epoch < lease.consumed_teleport_epoch
@@ -1206,8 +1198,21 @@ impl RelayAuthorityTable {
     }
 }
 
+// Compare in the widest wire domain so a release cannot alias a grant by truncation.
+fn check_authority_epoch(binding: AuthorityBinding, received: u64) -> Result<(), RelayError> {
+    if u64::from(binding.authority_epoch) != received {
+        return Err(RelayError::StaleAuthorityEpoch {
+            expected: binding.authority_epoch,
+            received,
+        });
+    }
+    Ok(())
+}
+
 fn validate_vec3(v: [f32; 3]) -> Result<(), RelayError> {
-    if v[0].is_finite() && v[1].is_finite() && v[2].is_finite() {
+    if v.into_iter()
+        .all(|x| reelback_wire::encode_sim_f32(x).is_ok())
+    {
         Ok(())
     } else {
         Err(RelayError::InvalidVector)

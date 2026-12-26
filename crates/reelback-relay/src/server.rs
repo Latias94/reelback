@@ -47,6 +47,8 @@ struct SnapshotCursor {
     last_grant: Option<EntityKey>,
     teleport_pending: bool,
     state_pending: Option<EntityKey>,
+    // The first committed refresh closes admission for routine updates.
+    last_refresh: Option<EntityKey>,
 }
 
 #[derive(Default)]
@@ -54,24 +56,54 @@ struct SnapshotSyncState {
     cursor: SnapshotCursor,
     // A subset of registered keys (bounded by max_entities). Despawn removes the key.
     dirty_behind_cursor: BTreeSet<EntityKey>,
+    // Coalesce datagrams lost during the forward scan into one state-only pass.
+    refresh: BTreeSet<EntityKey>,
 }
 
 impl SnapshotSyncState {
-    fn covers(&self, message: &RelayWireMessage) -> bool {
-        let pending =
-            |key| Some(key) > self.cursor.last_grant || self.dirty_behind_cursor.contains(&key);
-        match message {
-            RelayWireMessage::AuthorityGrant { binding } => pending(binding.entity),
-            RelayWireMessage::TeleportAuthorized { entity, .. } => {
-                pending(*entity)
-                    || (self.cursor.teleport_pending && Some(*entity) == self.cursor.state_pending)
-            }
-            RelayWireMessage::EntityDespawned { entity, .. } => {
-                !self.cursor.topology_sent || Some(*entity) > self.cursor.last_grant
-            }
-            RelayWireMessage::TopologyReady { .. } => true,
-            _ => false,
+    fn invalidate(&mut self, entity: EntityKey) {
+        if self.cursor.state_pending == Some(entity) {
+            self.cursor.state_pending = None;
+            self.cursor.teleport_pending = false;
         }
+        self.refresh.remove(&entity);
+    }
+
+    // Return true when the cursor will deliver this change on the reliable lane.
+    fn on_control(&mut self, message: &RelayWireMessage) -> bool {
+        let entity = match message {
+            RelayWireMessage::AuthorityGrant { binding } => binding.entity,
+            RelayWireMessage::TeleportAuthorized { entity, .. } => *entity,
+            RelayWireMessage::EntityDespawned { entity, .. } => {
+                self.invalidate(*entity);
+                self.dirty_behind_cursor.remove(entity);
+                return Some(*entity) > self.cursor.last_grant;
+            }
+            RelayWireMessage::TopologyReady { .. } => return true,
+            _ => return false,
+        };
+        if Some(entity) <= self.cursor.last_grant {
+            self.invalidate(entity);
+            self.dirty_behind_cursor.insert(entity);
+        }
+        true
+    }
+
+    fn on_state(&mut self, entity: EntityKey, first: bool) -> bool {
+        // Pending samples read the live cache. Start datagrams only once the
+        // recipient has a grant and the corresponding teleport authorization.
+        if Some(entity) > self.cursor.last_grant
+            || self.cursor.state_pending == Some(entity)
+            || self.dirty_behind_cursor.contains(&entity)
+        {
+            return true;
+        }
+        // Once the refresh pass starts only a previously absent sample can
+        // add work (once per key). Normal updates never replay a grant.
+        if first || self.cursor.last_refresh.is_none() {
+            self.refresh.insert(entity);
+        }
+        false
     }
 }
 
@@ -423,6 +455,11 @@ impl RoomRelayServer {
             };
             return Ok((encode_relay_message(&grant)?, Some(cursor)));
         }
+        if let Some(&key) = sync.refresh.first() {
+            let state = self.latest_state(key).ok_or(RelayCodecError::Malformed)?;
+            cursor.last_refresh = Some(key);
+            return Ok((encode_snapshot(state)?, Some(cursor)));
+        }
         let ready = RelayWireMessage::InitialStateReady {
             topology_epoch,
             entity_count: self.registered.len() as u32,
@@ -493,10 +530,12 @@ impl RoomRelayServer {
         *budget = charged;
         if let Some(next) = next {
             if let Some(sync) = self.snapshots.get_mut(&peer) {
-                sync.cursor = next;
                 if let Some(key) = next.state_pending {
                     sync.dirty_behind_cursor.remove(&key);
+                } else if let Some(key) = next.last_refresh {
+                    sync.refresh.remove(&key);
                 }
+                sync.cursor = next;
             }
             if header {
                 SendStep::Sent
@@ -507,15 +546,6 @@ impl RoomRelayServer {
             self.barrier_announced |= self.authority.barrier().is_active();
             self.snapshots.remove(&peer);
             SendStep::Sent
-        }
-    }
-
-    fn mark_snapshot_dirty(&mut self, entity: EntityKey) {
-        for sync in self.snapshots.values_mut() {
-            // A pending sample already reads the live cache at send time.
-            if Some(entity) <= sync.cursor.last_grant && sync.cursor.state_pending != Some(entity) {
-                sync.dirty_behind_cursor.insert(entity);
-            }
         }
     }
 
@@ -730,7 +760,6 @@ impl RoomRelayServer {
                 {
                     Ok(binding) => {
                         self.registered.insert(entity);
-                        self.mark_snapshot_dirty(entity);
                         let _ = self.broadcast(
                             driver,
                             None,
@@ -750,9 +779,6 @@ impl RoomRelayServer {
                 {
                     Ok(_) => {
                         self.registered.remove(&entity);
-                        for sync in self.snapshots.values_mut() {
-                            sync.dirty_behind_cursor.remove(&entity);
-                        }
                         if let Some(old) = self.states.remove(&entity) {
                             self.cached_bytes -= old.payload.len();
                         }
@@ -769,10 +795,13 @@ impl RoomRelayServer {
                 }
             }
             RelayWireMessage::RequestGuestLease { entity, hop_depth } => {
+                let previous = self.authority.lease(entity).map(|lease| lease.binding);
                 match self
                     .authority
                     .request_guest_island_lease(entity, peer, hop_depth, sim_tick, now)
                 {
+                    // TTL-only renewals do not change the mirrored grant.
+                    Ok(binding) if Some(binding) == previous => {}
                     Ok(binding) => {
                         let _ = self.broadcast(
                             driver,
@@ -783,11 +812,17 @@ impl RoomRelayServer {
                     Err(err) => self.record_reject(peer, err),
                 }
             }
-            RelayWireMessage::ReleaseAuthority { entity } => {
-                match self
-                    .authority
-                    .release_to_session_owner(entity, peer, sim_tick)
-                {
+            RelayWireMessage::ReleaseAuthority {
+                entity,
+                authority_epoch,
+            } => {
+                match self.authority.release_to_session_owner(
+                    entity,
+                    peer,
+                    authority_epoch,
+                    sim_tick,
+                ) {
+                    Ok(binding) if u64::from(binding.authority_epoch) == authority_epoch => {}
                     Ok(binding) => {
                         let _ = self.broadcast(
                             driver,
@@ -854,7 +889,7 @@ impl RoomRelayServer {
                         peer,
                         RelayError::StaleAuthorityEpoch {
                             expected: binding.authority_epoch,
-                            received: authority_epoch,
+                            received: u64::from(authority_epoch),
                         },
                     );
                     return;
@@ -932,13 +967,12 @@ impl RoomRelayServer {
         // The strict decoder validated the entire original frame. Keep the decoded
         // payload in the cache and transfer the original allocation to fanout.
         self.cached_bytes = total;
-        self.states.insert(entity, sample);
-        self.mark_snapshot_dirty(entity);
+        let first = self.states.insert(entity, sample).is_none();
         let sent = self.fanout(
             driver,
             Some(binding.owner),
             OutboundMessage::fast_snapshot(frame, None),
-            |_| true,
+            |sync| sync.on_state(entity, first),
         );
         if sent > 0 {
             self.stats.forwarded_states = self.stats.forwarded_states.saturating_add(1);
@@ -1014,7 +1048,7 @@ impl RoomRelayServer {
             driver,
             exclude,
             OutboundMessage::reliable_ordered(payload),
-            |cursor| cursor.covers(msg),
+            |sync| sync.on_control(msg),
         )
     }
 
@@ -1023,14 +1057,14 @@ impl RoomRelayServer {
         driver: &mut D,
         exclude: Option<PeerId>,
         out: OutboundMessage,
-        covered: impl Fn(&SnapshotSyncState) -> bool,
+        covered: impl Fn(&mut SnapshotSyncState) -> bool,
     ) -> usize {
         let mut peers = core::mem::take(&mut self.recipients);
         peers.clear();
         peers.extend(self.peer_to_session.keys().copied().filter(|peer| {
             Some(*peer) != exclude
                 && !self.failures.contains_key(peer)
-                && !self.snapshots.get(peer).is_some_and(&covered)
+                && !self.snapshots.get_mut(peer).is_some_and(&covered)
         }));
         let mut sent = 0;
         if let Some((&last, rest)) = peers.split_last() {
