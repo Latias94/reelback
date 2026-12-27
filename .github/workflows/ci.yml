@@ -70,8 +70,10 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
           cache-on-failure: true
 
-      - name: Enforce workspace boundaries & dependency purity
-        run: python3 tools/check_boundaries.py
+      - name: Enforce workspace boundaries, dependency purity, and release script checks
+        run: |
+          python3 -B -m unittest tools/publish.py
+          python3 -B tools/check_boundaries.py
 
       - name: Check formatting
         run: cargo fmt --all -- --check
@@ -90,6 +92,7 @@ jobs:
         run: |
           cargo test --locked -p reelback --no-default-features --no-run
           cargo check --locked -p reelback --no-default-features --features baryx-character
+          cargo check --locked -p reelback --no-default-features --features baryx-2d,baryx-character
           cargo clippy --locked -p reelback-baryx --no-default-features -- -D warnings
           cargo package --locked --workspace --exclude reelback-stress --list
           cargo publish --locked --dry-run -p reelback-wire

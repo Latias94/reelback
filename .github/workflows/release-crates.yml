@@ -1,0 +1,197 @@
+name: Release Crates
+run-name: Release ${{ inputs.tag }} at ${{ github.sha }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag (vX.Y.Z, with optional SemVer prerelease)
+        type: string
+        required: true
+      dry_run:
+        description: Validate CI and package all 14 crates without tagging or publishing
+        type: boolean
+        default: false
+
+permissions: {}
+
+concurrency:
+  group: release-crates
+  cancel-in-progress: false
+
+env:
+  CARGO_INCREMENTAL: "0"
+  CARGO_TERM_COLOR: always
+  RELEASE_TAG: ${{ inputs.tag }}
+
+jobs:
+  validate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      version: ${{ steps.bind.outputs.version }}
+    steps:
+      - &checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Bind the release tag to the workspace version and exact commit
+        id: bind
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import os, re, tomllib
+          from pathlib import Path
+
+          tag = os.environ["RELEASE_TAG"]
+          number = r"(?:0|[1-9][0-9]*)"
+          part = rf"(?:{number}|[0-9]*[A-Za-z-][0-9A-Za-z-]*)"
+          match = re.fullmatch(rf"v(?P<version>{number}\.{number}\.{number}(?:-{part}(?:\.{part})*)?)", tag)
+          if not match:
+              raise SystemExit("Expected vX.Y.Z with an optional SemVer prerelease")
+          version = match.group("version")
+
+          if os.environ["GITHUB_REF"] not in ("refs/heads/main", f"refs/tags/{tag}"):
+              raise SystemExit("Dispatch from main or the matching release tag")
+
+          workspace = tomllib.loads(Path("Cargo.toml").read_text(encoding="utf-8"))["workspace"]
+          ws_version = workspace["package"]["version"]
+          if ws_version != version:
+              raise SystemExit(f"Release tag {tag} does not match workspace version {ws_version}")
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              fh.write(f"version={version}\n")
+          PY
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          if [[ "$GITHUB_REF" != refs/heads/main ]] || git show-ref --verify --quiet "refs/tags/$RELEASE_TAG"; then
+            test "$(git rev-parse "refs/tags/$RELEASE_TAG^{commit}")" = "$GITHUB_SHA"
+          fi
+          python3 tools/publish.py --tag "$RELEASE_TAG" --check-changelog "${RELEASE_TAG#v}"
+
+      - name: Require successful exact-SHA CI on main
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?branch=main&event=push&head_sha=$GITHUB_SHA&per_page=10" |
+            jq -e --arg sha "$GITHUB_SHA" 'any(.workflow_runs[];
+              .name == "CI" and .head_sha == $sha and .status == "completed" and .conclusion == "success")'
+
+      - &toolchain
+        name: Install pinned toolchain
+        run: rustup toolchain install --profile minimal --no-self-update
+
+      - uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
+        with:
+          tool: cargo-deny
+
+      - name: Check boundaries, dependencies, and 14-crate release plan
+        shell: bash
+        run: |
+          python3 -B -m unittest tools/publish.py
+          python3 -B tools/check_boundaries.py
+          cargo deny --workspace check
+          python3 -B tools/publish.py --tag "$RELEASE_TAG" --plan-only |
+            tee "$RUNNER_TEMP/plan.json"
+          jq -e '(.crates | length) == 14 and .crates[0] == "reelback-wire" and (.crates | index("reelback") != null)' "$RUNNER_TEMP/plan.json"
+
+      - name: Check all features and assemble all 14 crate archives
+        shell: bash
+        run: |
+          cargo check --locked --workspace --all-features
+          python3 tools/publish.py --tag "$RELEASE_TAG" --package-only --publish-timeout 300
+
+  publish-crates:
+    needs: validate
+    if: ${{ !inputs.dry_run }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 65
+    environment: crates.io
+    permissions:
+      contents: write
+      id-token: write
+    steps:
+      - name: Initialize journal before tag reservation and authentication
+        env:
+          RELEASE_VERSION: ${{ needs.validate.outputs.version }}
+        run: |
+          jq -n --arg sha "$GITHUB_SHA" --arg version "$RELEASE_VERSION" \
+            '{sha: $sha, version: $version, status: "not-started", crates: {}}' > "$RUNNER_TEMP/publication-journal.json"
+
+      - *checkout
+      - *toolchain
+
+      - name: Reserve tag without moving any existing ref
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if ! git show-ref --verify --quiet "refs/tags/$RELEASE_TAG"; then
+            gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" \
+              -f ref="refs/tags/$RELEASE_TAG" -f sha="$GITHUB_SHA" >/dev/null
+            git tag "$RELEASE_TAG" "$GITHUB_SHA"
+          fi
+
+      - &verify-tag
+        name: Verify remote tag and peeled commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          ref="refs/tags/$RELEASE_TAG"
+          remote="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$RELEASE_TAG" --jq .object.sha)"
+          test "$remote" = "$(git rev-parse "$ref")"
+          test "$(git rev-parse "$ref^{commit}")" = "$GITHUB_SHA"
+
+      - name: Acquire short-lived crates.io OIDC token
+        id: crates-io
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+
+      - name: Publish missing crate versions in DAG dependency order
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.crates-io.outputs.token }}
+        run: >-
+          python3 tools/publish.py --tag "$RELEASE_TAG" --yes --no-verify --publish-timeout 300
+          --journal "$RUNNER_TEMP/publication-journal.json"
+
+      - name: Retain publication journal
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: publication-journal-${{ github.sha }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/publication-journal.json
+          if-no-files-found: error
+          retention-days: 30
+
+  github-release:
+    needs: [validate, publish-crates]
+    if: ${{ !inputs.dry_run }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - *checkout
+      - *toolchain
+
+      - name: Verify all 14 published versions on the sparse index
+        run: python3 tools/publish.py --tag "$RELEASE_TAG" --verify-published --index-timeout 300
+
+      - name: Extract changelog section
+        env:
+          RELEASE_VERSION: ${{ needs.validate.outputs.version }}
+        run: python3 tools/publish.py --tag "$RELEASE_TAG" --extract-notes "$RELEASE_VERSION" --output "$RUNNER_TEMP/release-notes.md"
+
+      - *verify-tag
+      - uses: softprops/action-gh-release@b8fc24e13ab96efed5a0dd7ec0e96411a26065e3 # v3.1.0
+        with:
+          tag_name: ${{ inputs.tag }}
+          target_commitish: ${{ github.sha }}
+          name: ${{ inputs.tag }}
+          body_path: ${{ runner.temp }}/release-notes.md
+          prerelease: ${{ contains(needs.validate.outputs.version, '-') }}
+          make_latest: ${{ !contains(needs.validate.outputs.version, '-') && 'true' || 'false' }}
