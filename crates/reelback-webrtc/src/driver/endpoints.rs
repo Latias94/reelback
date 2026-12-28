@@ -108,8 +108,9 @@ impl TransportDriver for WebRtcServerDriver {
         &mut self,
         session: SessionId,
         message: OutboundMessage,
+        now: Timestamp,
     ) -> Result<(), RejectedMessage> {
-        self.engine.try_send(session, message)
+        self.engine.try_send(session, message, now)
     }
 
     fn capabilities(&self, session: SessionId) -> Option<TransportCapabilities> {
@@ -120,8 +121,8 @@ impl TransportDriver for WebRtcServerDriver {
         self.engine.payload_limits_for(session)
     }
 
-    fn telemetry(&self, session: SessionId) -> Option<TransportTelemetry> {
-        self.engine.telemetry_for(session)
+    fn telemetry(&self, session: SessionId, now: Timestamp) -> Option<TransportTelemetry> {
+        self.engine.telemetry_for(session, now)
     }
 
     fn flush(&mut self, now: Timestamp) {
@@ -218,8 +219,9 @@ impl TransportDriver for WebRtcClientDriver {
         &mut self,
         session: SessionId,
         message: OutboundMessage,
+        now: Timestamp,
     ) -> Result<(), RejectedMessage> {
-        self.engine.try_send(session, message)
+        self.engine.try_send(session, message, now)
     }
 
     fn capabilities(&self, session: SessionId) -> Option<TransportCapabilities> {
@@ -230,8 +232,8 @@ impl TransportDriver for WebRtcClientDriver {
         self.engine.payload_limits_for(session)
     }
 
-    fn telemetry(&self, session: SessionId) -> Option<TransportTelemetry> {
-        self.engine.telemetry_for(session)
+    fn telemetry(&self, session: SessionId, now: Timestamp) -> Option<TransportTelemetry> {
+        self.engine.telemetry_for(session, now)
     }
 
     fn flush(&mut self, now: Timestamp) {

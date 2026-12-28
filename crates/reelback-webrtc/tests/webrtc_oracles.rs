@@ -132,23 +132,24 @@ fn webrtc_ice_lite_dtls_sctp_three_lanes_and_limits() {
             .iter()
             .any(|e| matches!(e, TransportEvent::Connected { peer_id: None, .. }))
     );
-    let before = client.telemetry(client_sid).unwrap().application_drops;
+    let before = client.telemetry(client_sid, now).unwrap().application_drops;
     for deadline in [Timestamp::ZERO, now.saturating_add_micros(10)] {
         client
             .try_send(
                 client_sid,
                 OutboundMessage::fast_input(vec![9], Some(deadline)),
+                now,
             )
             .unwrap();
     }
     assert_eq!(
-        client.telemetry(client_sid).unwrap().application_drops,
+        client.telemetry(client_sid, now).unwrap().application_drops,
         before + 1
     );
     now = now.saturating_add_micros(20);
     client.flush(now);
     assert_eq!(
-        client.telemetry(client_sid).unwrap().application_drops,
+        client.telemetry(client_sid, now).unwrap().application_drops,
         before + 2
     );
 
@@ -175,7 +176,7 @@ fn webrtc_ice_lite_dtls_sctp_three_lanes_and_limits() {
     // Ownership-preserving TooLarge rejection on Lane::UnreliableFast.
     let oversized = OutboundMessage::fast_input(vec![0xAA; 1101], None);
     let rej = client
-        .try_send(client_sid, oversized.clone())
+        .try_send(client_sid, oversized.clone(), now)
         .expect_err("oversized fast payload rejected");
     assert_eq!(
         rej.error,
@@ -194,6 +195,7 @@ fn webrtc_ice_lite_dtls_sctp_three_lanes_and_limits() {
                 b"fast-input-42".to_vec(),
                 Some(now.saturating_add_micros(100_000)),
             ),
+            now,
         )
         .expect("send fast");
     let bulk_blob: Vec<u8> = (0..12_000usize).map(|i| (i % 251) as u8).collect();
@@ -201,18 +203,21 @@ fn webrtc_ice_lite_dtls_sctp_three_lanes_and_limits() {
         .try_send(
             client_sid,
             OutboundMessage::reliable_bulk(bulk_blob.clone()),
+            now,
         )
         .expect("send bulk");
     client
         .try_send(
             client_sid,
             OutboundMessage::reliable_ordered(b"ordered-ctrl".to_vec()),
+            now,
         )
         .expect("send ordered");
     server
         .try_send(
             server_sid,
             OutboundMessage::reliable_ordered(b"server-welcome".to_vec()),
+            now,
         )
         .expect("server send ordered");
 
@@ -257,7 +262,7 @@ fn webrtc_ice_lite_dtls_sctp_three_lanes_and_limits() {
             if m.lane == Lane::ReliableOrdered && m.payload == b"server-welcome"
     )));
 
-    let tele = client.telemetry(client_sid).expect("telemetry");
+    let tele = client.telemetry(client_sid, now).expect("telemetry");
     assert!(tele.tx_bytes >= 12_000);
     assert!(tele.rx_bytes >= b"server-welcome".len() as u64);
     assert_eq!(tele.lanes[0].software_retransmits, 0);
@@ -368,8 +373,10 @@ fn webrtc_handshake_timeout_and_mux_integration() {
 
     // Mount client into TransportMux and pre-register outbound session without delivering UDP packets.
     let mut mux = TransportMux::new();
-    let drv_idx = mux.add_driver(Box::new(client));
-    let mux_sid: SessionId = mux.register_outbound_session(drv_idx, client_sid);
+    let drv_idx = mux.mount(client);
+    let mux_sid: SessionId = mux
+        .register_outbound_session_for(drv_idx, client_sid)
+        .unwrap();
 
     let mut events = Vec::new();
     let _ = mux.poll(
@@ -466,7 +473,7 @@ fn webrtc_sdp_max_message_size_deducts_ordered_overhead_and_config_gates_handsha
     assert_eq!(server.payload_limits(server_sid), Some(limits));
 
     // Verify P2-14: WebRTC telemetry reports buffered bytes only in `queued_bytes` (`unacked_bytes: None`).
-    let tele = client.telemetry(client_sid).expect("telemetry");
+    let tele = client.telemetry(client_sid, now).expect("telemetry");
     for lane in &tele.lanes {
         assert_eq!(lane.unacked_bytes, None);
     }
@@ -477,6 +484,7 @@ fn webrtc_sdp_max_message_size_deducts_ordered_overhead_and_config_gates_handsha
         .try_send(
             client_sid,
             OutboundMessage::reliable_ordered(max_ord_payload.clone()),
+            now,
         )
         .expect("exact negotiated max ReliableOrdered must succeed");
 
@@ -596,10 +604,10 @@ fn webrtc_dtls_flight_loss_recovers_and_mid_session_nat_rebind_survives_without_
                 .unwrap();
             if mapping == rebound && !sent {
                 server
-                    .try_send(sid, OutboundMessage::reliable_ordered(vec![42]))
+                    .try_send(sid, OutboundMessage::reliable_ordered(vec![42]), now)
                     .unwrap();
                 client
-                    .try_send(cid, OutboundMessage::reliable_ordered(vec![7]))
+                    .try_send(cid, OutboundMessage::reliable_ordered(vec![7]), now)
                     .unwrap();
                 sent = true;
             }
@@ -658,7 +666,7 @@ fn webrtc_empty_messages_survive_all_three_data_channels() {
                     OutboundMessage::reliable_bulk(payload.clone()),
                     OutboundMessage::reliable_ordered(payload),
                 ] {
-                    client.try_send(cid, msg).unwrap();
+                    client.try_send(cid, msg, Timestamp::ZERO).unwrap();
                 }
             }
             sent = true;

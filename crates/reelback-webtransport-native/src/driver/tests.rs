@@ -217,13 +217,21 @@ async fn outbound_credits_survive_rejection_and_return_on_dequeue_and_close()
     let (event, [mut ordered, _fast, bulk]) = ready(&tx, id);
     assert!(tx.send(event).await.is_ok());
     core.drain_channel_bounded(Timestamp::ZERO);
-    core.try_send(id, OutboundMessage::reliable_ordered(vec![1; 30]))?;
-    let rejected = core.try_send(id, OutboundMessage::reliable_bulk(vec![2; 3]));
+    core.try_send(
+        id,
+        OutboundMessage::reliable_ordered(vec![1; 30]),
+        Timestamp::ZERO,
+    )?;
+    let rejected = core.try_send(
+        id,
+        OutboundMessage::reliable_bulk(vec![2; 3]),
+        Timestamp::ZERO,
+    );
     assert!(
         matches!(rejected, Err(RejectedMessage { error: SendError::WouldBlock, message }) if message.payload == vec![2;3])
     );
     let queued = || {
-        core.telemetry(id)
+        core.telemetry(id, Timestamp::ZERO)
             .map(|t| t.lanes.iter().map(|l| l.queued_bytes).sum::<usize>())
     };
     assert_eq!(queued(), Some(30));
@@ -235,10 +243,14 @@ async fn outbound_credits_survive_rejection_and_return_on_dequeue_and_close()
             .is_some()
     );
     assert_eq!(queued(), Some(0));
-    core.try_send(id, OutboundMessage::reliable_bulk(vec![3; 32]))?;
+    core.try_send(
+        id,
+        OutboundMessage::reliable_bulk(vec![3; 32]),
+        Timestamp::ZERO,
+    )?;
     core.disconnect(id, DisconnectReason::LocalClose(0));
     drop(bulk);
-    assert!(core.telemetry(id).is_some_and(|t| {
+    assert!(core.telemetry(id, Timestamp::ZERO).is_some_and(|t| {
         t.lanes
             .iter()
             .all(|l| l.queued_bytes == 0 && l.queued_messages == 0)
@@ -253,15 +265,31 @@ async fn fast_deadlines_expire_at_enqueue_and_dequeue() -> Result<(), RejectedMe
     let (event, [_, mut fast, _]) = ready(&tx, id);
     assert!(tx.send(event).await.is_ok());
     core.drain_channel_bounded(Timestamp(5));
-    core.try_send(id, OutboundMessage::fast_input(vec![], Some(Timestamp(5))))?;
+    core.try_send(
+        id,
+        OutboundMessage::fast_input(vec![], Some(Timestamp(5))),
+        Timestamp(5),
+    )?;
     assert!(fast.try_recv().is_ok_and(|msg| msg.dequeue().is_some()));
-    core.try_send(id, OutboundMessage::fast_input(vec![0], Some(Timestamp(4))))?;
+    core.try_send(
+        id,
+        OutboundMessage::fast_input(vec![0], Some(Timestamp(4))),
+        Timestamp(5),
+    )?;
     assert!(fast.is_empty());
-    core.try_send(id, OutboundMessage::fast_input(vec![1], Some(Timestamp(6))))?;
+    core.try_send(
+        id,
+        OutboundMessage::fast_input(vec![1], Some(Timestamp(6))),
+        Timestamp(5),
+    )?;
     core.drain_channel_bounded(Timestamp(7));
     core.drain_channel_bounded(Timestamp(1));
     assert!(fast.recv().await.is_some_and(|msg| msg.dequeue().is_none()));
-    assert_eq!(core.telemetry(id).map(|t| t.application_drops), Some(2));
+    assert_eq!(
+        core.telemetry(id, Timestamp(5))
+            .map(|t| t.application_drops),
+        Some(2)
+    );
     assert!(core.capabilities(id).is_some());
     assert!(tx.send(terminal(id)).await.is_ok());
     core.drain_channel_bounded(Timestamp(8));
@@ -435,7 +463,11 @@ async fn zero_mtu_disables_fast_until_a_newer_revision_recovers() {
         assert_eq!(core.capabilities(id).map(|c| c.unreliable), Some(expected));
         if expected == UnreliableCapability::Unsupported {
             assert!(matches!(
-                core.try_send(id, OutboundMessage::fast_input(vec![0], None)),
+                core.try_send(
+                    id,
+                    OutboundMessage::fast_input(vec![0], None),
+                    Timestamp::ZERO
+                ),
                 Err(RejectedMessage {
                     error: SendError::UnsupportedLane,
                     ..
@@ -509,8 +541,16 @@ async fn reliable_writer_fails_closed_on_encoding_error_or_stalled_partial_frame
             });
         };
         let stats = handle.stats.clone();
-        core.try_send(id, OutboundMessage::reliable_ordered(vec![1; 16]))?;
-        core.try_send(id, OutboundMessage::reliable_ordered(vec![2; 16]))?;
+        core.try_send(
+            id,
+            OutboundMessage::reliable_ordered(vec![1; 16]),
+            Timestamp::ZERO,
+        )?;
+        core.try_send(
+            id,
+            OutboundMessage::reliable_ordered(vec![2; 16]),
+            Timestamp::ZERO,
+        )?;
         let (writer, _stalled_peer) = tokio::io::duplex(1);
         let reason = supervisor::write_data_frames(
             writer,

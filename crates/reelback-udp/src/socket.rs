@@ -179,8 +179,9 @@ impl<A: AuthHook> TransportDriver for UdpServerDriver<A> {
         &mut self,
         session: SessionId,
         message: OutboundMessage,
+        now: Timestamp,
     ) -> Result<(), RejectedMessage> {
-        self.core.try_send(session, message)
+        self.core.try_send(session, message, now)
     }
 
     fn capabilities(&self, session: SessionId) -> Option<TransportCapabilities> {
@@ -191,8 +192,8 @@ impl<A: AuthHook> TransportDriver for UdpServerDriver<A> {
         self.core.payload_limits(session)
     }
 
-    fn telemetry(&self, session: SessionId) -> Option<TransportTelemetry> {
-        self.core.telemetry(session)
+    fn telemetry(&self, session: SessionId, now: Timestamp) -> Option<TransportTelemetry> {
+        self.core.telemetry(session, now)
     }
 
     fn flush(&mut self, now: Timestamp) {
@@ -322,8 +323,9 @@ impl TransportDriver for UdpClientDriver {
         &mut self,
         session: SessionId,
         message: OutboundMessage,
+        now: Timestamp,
     ) -> Result<(), RejectedMessage> {
-        self.core.try_send(session, message)
+        self.core.try_send(session, message, now)
     }
 
     fn capabilities(&self, session: SessionId) -> Option<TransportCapabilities> {
@@ -334,8 +336,8 @@ impl TransportDriver for UdpClientDriver {
         self.core.payload_limits(session)
     }
 
-    fn telemetry(&self, session: SessionId) -> Option<TransportTelemetry> {
-        self.core.telemetry(session)
+    fn telemetry(&self, session: SessionId, now: Timestamp) -> Option<TransportTelemetry> {
+        self.core.telemetry(session, now)
     }
 
     fn flush(&mut self, now: Timestamp) {

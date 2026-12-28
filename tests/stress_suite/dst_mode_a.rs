@@ -250,9 +250,15 @@ pub fn run_mode_a_seed(
     let mut drv0 = net.create_endpoint();
     let mut drv1 = net.create_endpoint();
     let mut drv2 = net.create_endpoint();
-    let (s01, s10) = net.connect_pair(&drv0, &drv1, profile, profile);
-    let (s02, s20) = net.connect_pair(&drv0, &drv2, profile, profile);
-    let (s12, s21) = net.connect_pair(&drv1, &drv2, profile, profile);
+    let (s01, s10) = net
+        .try_connect_pair(&drv0, &drv1, profile, profile)
+        .unwrap();
+    let (s02, s20) = net
+        .try_connect_pair(&drv0, &drv2, profile, profile)
+        .unwrap();
+    let (s12, s21) = net
+        .try_connect_pair(&drv1, &drv2, profile, profile)
+        .unwrap();
 
     let preset0 = RoomPreset::try_arena_rollback(2, 0, match_seed).unwrap();
     let preset1 = RoomPreset::try_arena_rollback(2, 1, match_seed).unwrap();
@@ -457,7 +463,7 @@ pub fn run_mode_a_seed(
             let (ckpt_f, anchor) = sess0
                 .export_confirmed_portable_checkpoint(&mut host0, &mut ckpt_bytes, &mut sink)
                 .unwrap();
-            drv0.try_send(s02, encode_ckpt(anchor, &ckpt_bytes))
+            drv0.try_send(s02, encode_ckpt(anchor, &ckpt_bytes), now)
                 .unwrap();
             peer2_ckpt_frame = Some(ckpt_f);
             p0_bridge = p0_bridge.split_off(&ckpt_f);
@@ -473,10 +479,10 @@ pub fn run_mode_a_seed(
                     .unwrap();
             }
             if let Some(a0) = sess2.build_input_ack_for(0, 1) {
-                let _ = drv2.try_send(s20, encode_ack(2, a0));
+                let _ = drv2.try_send(s20, encode_ack(2, a0), now);
             }
             if let Some(a1) = sess2.build_input_ack_for(1, 1) {
-                let _ = drv2.try_send(s21, encode_ack(2, a1));
+                let _ = drv2.try_send(s21, encode_ack(2, a1), now);
             }
         }
 
@@ -505,10 +511,11 @@ pub fn run_mode_a_seed(
                 let _ = drv.try_send(
                     sid,
                     OutboundMessage::fast_input(encode_bundle(lp, &bundle), None),
+                    now,
                 );
             }
             if let Some(ack) = sess.build_input_ack_for(rp, 1) {
-                let _ = drv.try_send(sid, encode_ack(lp, ack));
+                let _ = drv.try_send(sid, encode_ack(lp, ack), now);
             }
         }
 
@@ -535,6 +542,7 @@ pub fn run_mode_a_seed(
                     let _ = drv.try_send(
                         sid,
                         OutboundMessage::fast_input(encode_bundle(lp, &bundle), None),
+                        now,
                     );
                 }
             }
@@ -547,7 +555,7 @@ pub fn run_mode_a_seed(
 
     // Zero Double-ARQ invariant check across every simulated link!
     for (drv, sid) in [(&drv0, s01), (&drv1, s10)] {
-        let tel = drv.telemetry(sid).unwrap();
+        let tel = drv.telemetry(sid, Timestamp::ZERO).unwrap();
         for lane in &tel.lanes {
             assert_eq!(lane.software_retransmits, 0, "zero double-ARQ violated");
         }

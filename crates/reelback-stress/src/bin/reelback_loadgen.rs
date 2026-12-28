@@ -135,10 +135,14 @@ struct EchoStats {
 }
 
 impl ClientState {
-    fn capture_bytes(&self, by_kind: &mut BTreeMap<TransportKind, EchoStats>) {
+    fn capture_bytes(&self, now: Timestamp, by_kind: &mut BTreeMap<TransportKind, EchoStats>) {
         let stats = by_kind.get_mut(&self.kind).unwrap();
         stats.app_rx += self.app_rx;
-        stats.wire_rx += self.driver.telemetry(self.sid.unwrap()).unwrap().rx_bytes;
+        stats.wire_rx += self
+            .driver
+            .telemetry(self.sid.unwrap(), now)
+            .unwrap()
+            .rx_bytes;
     }
 }
 
@@ -247,9 +251,9 @@ fn main() {
     let udp_addr = udp_srv.local_addr().unwrap();
     let mut mux = TransportMux::new();
     let udp_key = mux.mount(udp_srv);
-    mux.add_driver(Box::new(wt_srv));
-    mux.add_driver(Box::new(ws_srv));
-    mux.add_driver(Box::new(rtc_srv));
+    mux.mount(wt_srv);
+    mux.mount(ws_srv);
+    mux.mount(rtc_srv);
     let connect = |kind, token: Vec<u8>| -> ClientDriver {
         match kind {
             #[cfg(test)]
@@ -313,11 +317,7 @@ fn main() {
         };
         let (server, report) = run_room(config, mux, drivers, bad_clients, now_ts);
         assert_eq!(
-            server
-                .mux()
-                .driver_ref(udp_key)
-                .unwrap()
-                .active_session_count(),
+            server.mux().driver(udp_key).unwrap().active_session_count(),
             0
         );
         assert_eq!(rtc_sig.error_counts(), (0, 0));
@@ -454,7 +454,7 @@ fn main() {
                 input[1] = tick as u8;
                 input[2..10].copy_from_slice(&now_ts().as_micros().to_le_bytes());
                 if c.driver
-                    .try_send(sid, OutboundMessage::fast_input(input, None))
+                    .try_send(sid, OutboundMessage::fast_input(input, None), now)
                     .is_ok()
                 {
                     app_tx_bytes += 48;
@@ -465,7 +465,7 @@ fn main() {
                     let mut ping = vec![0x22; 32];
                     ping[..4].copy_from_slice(&seq.to_le_bytes());
                     if c.driver
-                        .try_send(sid, OutboundMessage::reliable_ordered(ping))
+                        .try_send(sid, OutboundMessage::reliable_ordered(ping), now)
                         .is_ok()
                     {
                         c.accepted += 1;
@@ -498,7 +498,7 @@ fn main() {
                         }
                         Lane::ReliableBulk => continue,
                     };
-                    match mux.try_send(msg.session, reply) {
+                    match mux.try_send(msg.session, reply, now) {
                         Ok(()) => srv_msg_tx += 1,
                         Err(_) if msg.lane == Lane::ReliableOrdered => echo_rejected += 1,
                         Err(_) => {}
@@ -548,7 +548,7 @@ fn main() {
             }
             // Stop producing work at churn time, but keep polling until every accepted seq settles.
             if c.retiring && c.pending_echo_ts.is_empty() {
-                c.capture_bytes(&mut by_kind);
+                c.capture_bytes(now_ts(), &mut by_kind);
                 c.driver
                     .disconnect(c.sid.unwrap(), DisconnectReason::LocalClose(0));
                 c.alive = false;
@@ -575,7 +575,7 @@ fn main() {
     let mut srv_tel_tx_bytes = 0u64;
     let mut srv_tel_rx_bytes = 0u64;
     for &sid in srv_sessions.keys() {
-        if let Some(tel) = mux.telemetry(sid) {
+        if let Some(tel) = mux.telemetry(sid, now_ts()) {
             srv_tel_tx_bytes += tel.tx_bytes;
             srv_tel_rx_bytes += tel.rx_bytes;
             let caps = mux.capabilities(sid).unwrap();
@@ -607,7 +607,7 @@ fn main() {
         if c.alive
             && let Some(sid) = c.sid
         {
-            c.capture_bytes(&mut by_kind);
+            c.capture_bytes(now_ts(), &mut by_kind);
             c.driver.disconnect(sid, DisconnectReason::LocalClose(0));
             c.driver.flush(now);
         }
@@ -629,7 +629,7 @@ fn main() {
         mux.flush(now);
         wait_for_poll(now, outcome, close_deadline);
     }
-    assert_eq!(mux.driver_ref(udp_key).unwrap().active_session_count(), 0);
+    assert_eq!(mux.driver(udp_key).unwrap().active_session_count(), 0);
     let leaked_sessions = srv_sessions.len();
     assert_eq!(
         leaked_sessions, 0,
@@ -834,7 +834,7 @@ fn run_room(
         .into_iter()
         .map(|(kind, driver)| {
             let mut client = TransportMux::new();
-            client.add_driver(driver);
+            client.mount(driver);
             RoomPeer {
                 kind,
                 room: ClientRoom::new(client, schemas.clone(), ClientRoomConfig::default()),
@@ -1073,7 +1073,12 @@ fn run_room(
 #[test]
 fn room_workload_exercises_aoi_and_churn() {
     use reelback_core::{InMemoryConfig, InMemoryServerDriver};
-    let driver = InMemoryServerDriver::new(InMemoryConfig::default(), TokenAuth { next_peer: 1 });
+    // All 64 players and 8 probes reserve a slot before the first admission poll.
+    let config = InMemoryConfig {
+        max_sessions: 64 + 8,
+        ..Default::default()
+    };
+    let driver = InMemoryServerDriver::new(config, TokenAuth { next_peer: 1 });
     let connector = driver.connector();
     let mut mux = TransportMux::new();
     mux.mount(driver);

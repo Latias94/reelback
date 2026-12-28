@@ -66,7 +66,6 @@ pub(super) async fn run_active_session(
         .min(config.max_outbound_bytes_per_session);
     let mut caps = config.capabilities();
     caps.unreliable = unreliable_capability(limits);
-    caps.max_reliable_message = max_reliable_message;
 
     let stats = Arc::new(SharedSessionStats::new(
         limits,

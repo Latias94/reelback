@@ -62,10 +62,18 @@ fn bundle_header(sender: u8, epoch: u32, count: u8) -> Vec<u8> {
 }
 
 fn link() -> (InMemoryServerDriver, InMemoryClientDriver, SessionId) {
-    let server =
+    let mut server =
         InMemoryServerDriver::new(InMemoryConfig::default(), SequentialAuthHook::default());
     let client = server.connect_local_client(vec![]);
     let id = client.session_id();
+    let _ = server.poll(
+        Timestamp::ZERO,
+        &mut vec![],
+        PollBudget {
+            max_events: 0,
+            max_bytes: 0,
+        },
+    );
     (server, client, id)
 }
 
@@ -123,7 +131,7 @@ fn late_inputs_reconcile_ack_and_compare_prefixes() {
     foreign_basis.extend([0; 32]);
     right
         .driver_mut()
-        .try_send(id, OutboundMessage::fast_input(foreign_basis, None))
+        .try_send(id, OutboundMessage::fast_input(foreign_basis, None), now)
         .unwrap();
     let _ = left.poll(now, PollBudget::default(), &mut events);
     assert!(
@@ -138,7 +146,7 @@ fn late_inputs_reconcile_ack_and_compare_prefixes() {
     digest.extend([0; 32]);
     right
         .driver_mut()
-        .try_send(id, OutboundMessage::fast_input(digest, None))
+        .try_send(id, OutboundMessage::fast_input(digest, None), now)
         .unwrap();
     let _ = left.poll(now, PollBudget::default(), &mut events);
     assert!(events.iter().any(|e| matches!(
@@ -177,7 +185,7 @@ fn malformed_or_spoofed_bundles_are_atomic_and_abort_is_rescued() {
         OutboundMessage::reliable_ordered(bytes.clone()),
         OutboundMessage::fast_input([bytes.as_slice(), &[1]].concat(), None),
     ] {
-        client.try_send(id, packet).unwrap();
+        client.try_send(id, packet, now).unwrap();
     }
     let _ = arena.poll(now, PollBudget::default(), &mut events);
     assert!(
@@ -311,7 +319,7 @@ fn mtu_preserves_oldest_gap_and_live_frame_and_reacts_to_ack() {
     bytes.extend(0u64.to_le_bytes());
     bytes.extend(ack.into_fast_message().unwrap().payload);
     client
-        .try_send(id, OutboundMessage::fast_input(bytes, None))
+        .try_send(id, OutboundMessage::fast_input(bytes, None), now)
         .unwrap();
     let _ = arena.poll(now, PollBudget::default(), &mut vec![]);
     arena.advance_local_frame(&mut world, 5, now).unwrap();
@@ -361,7 +369,7 @@ fn early_binding_replays_in_order_and_resync_commits_only_after_success() {
             data.extend(4u16.to_le_bytes());
             data.extend(7u32.to_le_bytes());
             client
-                .try_send(id, OutboundMessage::fast_input(data, None))
+                .try_send(id, OutboundMessage::fast_input(data, None), now)
                 .unwrap();
         }
         let mut digest = vec![WIRE_TAG_ARENA_DIGEST, 1];
@@ -369,7 +377,7 @@ fn early_binding_replays_in_order_and_resync_commits_only_after_success() {
         digest.extend(basis.token.to_le_bytes());
         digest.extend([4u8; 32]);
         client
-            .try_send(id, OutboundMessage::fast_input(digest, None))
+            .try_send(id, OutboundMessage::fast_input(digest, None), now)
             .unwrap();
         let mut events = vec![];
         let _ = arena.poll(now, PollBudget::default(), &mut events);
@@ -389,7 +397,7 @@ fn early_binding_replays_in_order_and_resync_commits_only_after_success() {
         bytes.extend(0u64.to_le_bytes());
         bytes.extend(ack.into_fast_message().unwrap().payload);
         client
-            .try_send(id, OutboundMessage::fast_input(bytes, None))
+            .try_send(id, OutboundMessage::fast_input(bytes, None), now)
             .unwrap();
         events.clear();
         let _ = arena.poll(now, PollBudget::default(), &mut events);
@@ -466,7 +474,7 @@ fn arena_requires_full_ack_mtu_and_reports_failed_ack() {
     bytes.extend(4u16.to_le_bytes());
     bytes.extend(5u32.to_le_bytes());
     client
-        .try_send(id, OutboundMessage::fast_input(bytes, None))
+        .try_send(id, OutboundMessage::fast_input(bytes, None), now)
         .unwrap();
     let mut events = Vec::new();
     let _ = arena.poll(now, PollBudget::default(), &mut events);
@@ -624,8 +632,13 @@ impl<D: TransportDriver> TransportDriver for Reliable<D> {
     ) -> PollOutcome {
         self.0.poll(now, events, budget)
     }
-    fn try_send(&mut self, id: SessionId, msg: OutboundMessage) -> Result<(), RejectedMessage> {
-        self.0.try_send(id, msg)
+    fn try_send(
+        &mut self,
+        id: SessionId,
+        msg: OutboundMessage,
+        now: Timestamp,
+    ) -> Result<(), RejectedMessage> {
+        self.0.try_send(id, msg, now)
     }
     fn capabilities(&self, id: SessionId) -> Option<TransportCapabilities> {
         let mut caps = self.0.capabilities(id)?;
@@ -635,8 +648,8 @@ impl<D: TransportDriver> TransportDriver for Reliable<D> {
     fn payload_limits(&self, id: SessionId) -> Option<PayloadLimits> {
         self.0.payload_limits(id)
     }
-    fn telemetry(&self, id: SessionId) -> Option<TransportTelemetry> {
-        self.0.telemetry(id)
+    fn telemetry(&self, id: SessionId, now: Timestamp) -> Option<TransportTelemetry> {
+        self.0.telemetry(id, now)
     }
     fn flush(&mut self, now: Timestamp) {
         self.0.flush(now);
@@ -797,7 +810,7 @@ fn selective_ack_uses_receivers_checkpoint_origin_even_on_asymmetric_resume() {
         data.extend(live);
         sender
             .driver_mut()
-            .try_send(id, OutboundMessage::fast_input(data, None))
+            .try_send(id, OutboundMessage::fast_input(data, None), now)
             .unwrap();
         let _ = receiver.poll(now, PollBudget::default(), &mut vec![]);
         let _ = sender.poll(now, PollBudget::default(), &mut vec![]);
@@ -903,7 +916,7 @@ fn reliable_handoff_restarts_once_for_a_new_window_with_a_gap() {
             .payload,
         );
         driver
-            .try_send(id, OutboundMessage::fast_input(bytes, None))
+            .try_send(id, OutboundMessage::fast_input(bytes, None), now)
             .unwrap();
     };
     // A normal ACK can lag queued TCP data. The cursor must stay at frame two.
@@ -977,7 +990,7 @@ fn asym_p1_checkpoint_resume_first_input_ack_preserves_reliable_cursor_zero_doub
         .payload,
     );
     driver
-        .try_send(id, OutboundMessage::fast_input(bytes, None))
+        .try_send(id, OutboundMessage::fast_input(bytes, None), now)
         .unwrap();
     let _ = sender.poll(now, PollBudget::default(), &mut vec![]);
 
@@ -1017,7 +1030,11 @@ fn deliver_input(
     bytes.extend(4u16.to_le_bytes());
     bytes.extend(value.to_le_bytes());
     driver
-        .try_send(id, OutboundMessage::fast_input(bytes, None))
+        .try_send(
+            id,
+            OutboundMessage::fast_input(bytes, None),
+            Timestamp::ZERO,
+        )
         .unwrap();
 }
 
@@ -1112,7 +1129,7 @@ fn lockstep_three_player_equivocation_survives_digest_loss_and_pinpoints_tick() 
             packet.extend(f.to_le_bytes());
             packet.extend(entry.basis_token.to_le_bytes());
             packet.extend(entry.cumulative_prefix);
-            p1.try_send(id1, OutboundMessage::fast_input(packet, None))
+            p1.try_send(id1, OutboundMessage::fast_input(packet, None), now)
                 .unwrap();
         }
     }
@@ -1375,6 +1392,7 @@ fn reliable_rebind_after_trim_requires_checkpoint() {
     client.disconnect(id, DisconnectReason::LocalClose(0));
     let _ = arena.poll(now, PollBudget::default(), &mut vec![]);
     let fresh = arena.driver_mut().0.connect_local_client(vec![]);
+    let _ = arena.poll(now, PollBudget::default(), &mut vec![]);
     assert_eq!(
         arena.bind_peer_player(fresh.session_id(), 1),
         Err(ArenaRoomError::NeedsResync)
@@ -1587,7 +1605,7 @@ fn arena_app_lanes_work_before_and_after_binding() {
         left.send_typed_app_message(id, &Ping::<1>).unwrap();
         left.send_typed_app_message(id, &Ping::<2>).unwrap();
         left.driver_mut()
-            .try_send(id, OutboundMessage::reliable_ordered(vec![0]))
+            .try_send(id, OutboundMessage::reliable_ordered(vec![0]), now)
             .unwrap();
         let mut reports = vec![];
         for exclude in [Some(id), None] {

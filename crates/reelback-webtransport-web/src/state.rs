@@ -94,11 +94,7 @@ impl WebTransportWebConfig {
 
     /// Advertised capabilities matching `reelback-webtransport-native` (Zero Double-ARQ).
     #[must_use]
-    pub const fn capabilities(
-        &self,
-        max_reliable_message: usize,
-        datagrams_supported: bool,
-    ) -> TransportCapabilities {
+    pub const fn capabilities(&self, datagrams_supported: bool) -> TransportCapabilities {
         TransportCapabilities {
             unreliable: if datagrams_supported {
                 UnreliableCapability::Datagram
@@ -111,7 +107,6 @@ impl WebTransportWebConfig {
                 ReliabilityOwner::Native,
                 ReliabilityOwner::Native,
             ],
-            max_reliable_message,
             encrypted: true,
             native_telemetry: true,
         }
@@ -210,7 +205,6 @@ impl WebSocketWebConfig {
             unreliable: UnreliableCapability::ReliableFallback,
             bulk: BulkCapability::ReliableOrdered,
             reliability_owner: [ReliabilityOwner::Native; 3],
-            max_reliable_message: self.max_reliable_message,
             encrypted,
             native_telemetry: false,
         }
@@ -481,7 +475,6 @@ pub struct BrowserCore<const WS: bool> {
     application_drops: u64,
     in_flight_sends: usize,
     lanes: [LaneTelemetry; 3],
-    last_now: Timestamp,
 }
 
 impl WebTransportWebCore {
@@ -503,7 +496,7 @@ impl WebTransportWebCore {
             ));
         }
         let clamped_pool = clamp_bulk_streams(config.bulk_stream_pool_size);
-        let capabilities = config.capabilities(config.max_reliable_message, true);
+        let capabilities = config.capabilities(true);
         let limits = PayloadLimits {
             max_unreliable_payload: 1199,
             max_reliable_message: config.max_reliable_message,
@@ -618,7 +611,6 @@ impl<const WS: bool> BrowserCore<WS> {
             application_drops: 0,
             in_flight_sends: 0,
             lanes: [LaneTelemetry::default(); 3],
-            last_now: Timestamp::ZERO,
         }
     }
 
@@ -638,9 +630,6 @@ impl<const WS: bool> BrowserCore<WS> {
 
     /// Updates browser tab visibility and enqueues [`WorkerCommand::SetVisibility`] when changed.
     pub fn set_visibility(&mut self, visibility: PageVisibility, now: Timestamp) {
-        if now > self.last_now {
-            self.last_now = now;
-        }
         if self.visibility.set_visibility(visibility, now)
             && !matches!(self.lifecycle, SessionLifecycle::Closed)
         {
@@ -702,6 +691,7 @@ impl<const WS: bool> BrowserCore<WS> {
         &mut self,
         session: SessionId,
         message: &OutboundMessage,
+        now: Timestamp,
     ) -> Result<PreparedSend, SendError> {
         if !matches!(self.lifecycle, SessionLifecycle::Connected) || session != self.session_id {
             return Err(SendError::NotConnected);
@@ -722,7 +712,7 @@ impl<const WS: bool> BrowserCore<WS> {
             });
         }
         if message.lane == Lane::UnreliableFast
-            && (message.is_expired(self.last_now)
+            && (message.is_expired(now)
                 || (self.visibility.is_hidden() && message.is_replaceable_snapshot))
         {
             self.application_drops = self.application_drops.saturating_add(1);
@@ -750,9 +740,6 @@ impl<const WS: bool> BrowserCore<WS> {
     /// session was already closed (in which case callers must NOT post acks back to a terminated
     /// worker).
     pub fn push_worker_event(&mut self, event: WorkerEvent, now: Timestamp) -> bool {
-        if now > self.last_now {
-            self.last_now = now;
-        }
         // Once closed/cancelled, ignore ALL stale in-flight worker events so a terminated session
         // can NEVER resurrect or emit duplicate `Disconnected` events.
         if matches!(self.lifecycle, SessionLifecycle::Closed) {
@@ -774,7 +761,7 @@ impl<const WS: bool> BrowserCore<WS> {
                 }
                 self.lifecycle = SessionLifecycle::Connected;
                 let effective_max_rel = max_reliable_message.min(self.limits.max_reliable_message);
-                self.capabilities.max_reliable_message = effective_max_rel;
+
                 let max_unreliable_payload = if WS {
                     max_unreliable_payload.min(self.limits.max_unreliable_payload)
                 } else {
@@ -911,13 +898,13 @@ impl<const WS: bool> BrowserCore<WS> {
         }
     }
 
-    pub(crate) fn remaining_us(&self, message: &OutboundMessage) -> Option<u64> {
+    pub(crate) fn remaining_us(&self, message: &OutboundMessage, now: Timestamp) -> Option<u64> {
         if message.lane != Lane::UnreliableFast {
             return None;
         }
         message
             .deadline
-            .map(|deadline| deadline.saturating_sub(self.last_now))
+            .map(|deadline| deadline.saturating_sub(now))
     }
 
     fn stage_disconnect(&mut self, reason: DisconnectReason) {
@@ -965,9 +952,6 @@ impl<const WS: bool> TransportDriver for BrowserCore<WS> {
         events: &mut Vec<TransportEvent>,
         budget: PollBudget,
     ) -> PollOutcome {
-        if now > self.last_now {
-            self.last_now = now;
-        }
         let mut tracker = PollBudgetTracker::new(budget);
         let mut drained_reliable = 0usize;
 
@@ -1028,13 +1012,14 @@ impl<const WS: bool> TransportDriver for BrowserCore<WS> {
         &mut self,
         session: SessionId,
         message: OutboundMessage,
+        now: Timestamp,
     ) -> Result<(), RejectedMessage> {
-        match self.prepare_send(session, &message) {
+        match self.prepare_send(session, &message, now) {
             Ok(PreparedSend::Shed) => Ok(()),
             Ok(PreparedSend::Dispatch) => {
                 self.record_dispatched(message.lane, message.payload.len());
                 self.outbound_commands.push_back(WorkerCommand::Send {
-                    remaining_us: self.remaining_us(&message),
+                    remaining_us: self.remaining_us(&message, now),
                     lane: message.lane,
                     is_replaceable_snapshot: message.is_replaceable_snapshot,
                     payload: message.payload,
@@ -1055,13 +1040,13 @@ impl<const WS: bool> TransportDriver for BrowserCore<WS> {
             .then_some(self.limits)
     }
 
-    fn telemetry(&self, session: SessionId) -> Option<TransportTelemetry> {
+    fn telemetry(&self, session: SessionId, now: Timestamp) -> Option<TransportTelemetry> {
         if !matches!(self.lifecycle, SessionLifecycle::Connected) || session != self.session_id {
             return None;
         }
         // Zero Double-ARQ: the browser handles reliability natively.
         Some(TransportTelemetry {
-            sampled_at: self.last_now,
+            sampled_at: now,
             smoothed_rtt_us: self.rtt_us,
             jitter_us: None,
             packet_loss_ppm: None,
@@ -1074,11 +1059,7 @@ impl<const WS: bool> TransportDriver for BrowserCore<WS> {
         })
     }
 
-    fn flush(&mut self, now: Timestamp) {
-        if now > self.last_now {
-            self.last_now = now;
-        }
-    }
+    fn flush(&mut self, _: Timestamp) {}
 
     fn disconnect(&mut self, session: SessionId, reason: DisconnectReason) {
         if session != self.session_id || matches!(self.lifecycle, SessionLifecycle::Closed) {

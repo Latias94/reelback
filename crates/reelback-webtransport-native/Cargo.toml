@@ -15,6 +15,7 @@ all-features = true
 rustdoc-args = ["--cfg", "docsrs"]
 
 [dependencies]
+reelback-driver-tokio.workspace = true
 reelback-wire = { workspace = true, features = ["std"] }
 reelback-core = { workspace = true, features = ["std"] }
 tokio = { workspace = true, features = ["rt", "net", "sync", "time", "macros"] }

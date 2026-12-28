@@ -258,6 +258,7 @@ pub struct RelayServerStats {
 /// leaky-bucket `KinematicEnvelopeSentinel`, simulation-tick-coupled aggregated collaborator pulls,
 /// and timeout-guarded atomic `TopologyBarrier` failover.
 pub struct RoomRelayServer {
+    frame_time: Timestamp,
     authority: RelayAuthorityTable,
     session_to_peer: BTreeMap<SessionId, PeerId>,
     peer_to_session: BTreeMap<PeerId, SessionId>,
@@ -304,6 +305,7 @@ impl RoomRelayServer {
         }
         let authority = RelayAuthorityTable::new_empty(config, initial_owner)?;
         Ok(Self {
+            frame_time: Timestamp::ZERO,
             authority,
             limits,
             states: BTreeMap::new(),
@@ -629,8 +631,11 @@ impl RoomRelayServer {
         };
         // The cursor itself is the retry record. A frozen frame could replay a stale
         // sample after a handoff or despawn.
-        if let Err(rejected) = driver.try_send(session, OutboundMessage::reliable_ordered(payload))
-        {
+        if let Err(rejected) = driver.try_send(
+            session,
+            OutboundMessage::reliable_ordered(payload),
+            self.frame_time,
+        ) {
             if rejected.error == SendError::WouldBlock {
                 self.blocked_this_tick.insert(peer);
             } else {
@@ -688,6 +693,7 @@ impl RoomRelayServer {
         budget: PollBudget,
     ) -> PollOutcome {
         // 0. Retry any reliable control frames deferred by transient `WouldBlock`.
+        self.frame_time = now;
         self.last_sim_tick = self.last_sim_tick.max(sim_tick);
         self.blocked_this_tick.clear();
         let elapsed_sim_ticks = self
@@ -803,8 +809,7 @@ impl RoomRelayServer {
                     }
                     self.handle_message(driver, peer, wire_msg, msg.payload, now, sim_tick);
                 }
-                TransportEvent::Connecting { .. } | TransportEvent::PayloadLimitsChanged { .. } => {
-                }
+                TransportEvent::PayloadLimitsChanged { .. } => {}
             }
             self.drain_failures(driver, now, sim_tick);
         }
@@ -1142,7 +1147,7 @@ impl RoomRelayServer {
                         queue.push_front((tag, message));
                         return SendStep::Skipped;
                     };
-                    if let Err(rejected) = driver.try_send(session, message) {
+                    if let Err(rejected) = driver.try_send(session, message, self.frame_time) {
                         if rejected.error == SendError::WouldBlock {
                             self.blocked_this_tick.insert(peer);
                             queue.push_front((tag, rejected.message));
@@ -1219,10 +1224,10 @@ impl RoomRelayServer {
             return false;
         };
         if out.lane != Lane::ReliableOrdered {
-            return driver.try_send(session, out).is_ok();
+            return driver.try_send(session, out, self.frame_time).is_ok();
         }
         if !self.pending_control.contains_key(&peer) && !self.blocked_this_tick.contains(&peer) {
-            match driver.try_send(session, out) {
+            match driver.try_send(session, out, self.frame_time) {
                 Ok(()) => return true,
                 Err(rej) if rej.error == SendError::WouldBlock => {
                     self.blocked_this_tick.insert(peer);

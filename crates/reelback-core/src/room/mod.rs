@@ -609,3 +609,26 @@ fn egress_hysteresis_keeps_distinct_thresholds() {
         );
     }
 }
+
+/// A client input either conflicts with retained history or fails transport submission.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InputSubmitError {
+    /// A different or evicted unacknowledged input already owns this tick.
+    ConflictingInput(crate::CompletedTick),
+    /// Transport validation or queueing failed.
+    Send(crate::SendError),
+}
+impl From<crate::SendError> for InputSubmitError {
+    fn from(error: crate::SendError) -> Self {
+        Self::Send(error)
+    }
+}
+impl core::fmt::Display for InputSubmitError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::ConflictingInput(tick) => write!(f, "conflicting input for tick {}", tick.get()),
+            Self::Send(e) => e.fmt(f),
+        }
+    }
+}
+impl core::error::Error for InputSubmitError {}

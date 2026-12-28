@@ -136,7 +136,7 @@ fn bench_ccu(
     let mem = InMemoryServerDriver::new(mem_cfg, SequentialAuthHook::default());
     let connector = mem.connector();
     let mut server = ServerRoom::new(schemas.clone(), srv_cfg);
-    server.add_driver(Box::new(mem));
+    server.mount_driver(mem);
 
     let mut clients = Vec::with_capacity(ccu);
     for _ in 0..ccu {

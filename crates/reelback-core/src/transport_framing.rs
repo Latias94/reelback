@@ -1,26 +1,72 @@
 //! Shared transport wire formats. All buffers are owned by the caller or allocated via alloc.
 
-/// Failure of an asynchronous handshake step, independent of the transport runtime.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum HandshakeStepError {
-    /// Transport shutdown interrupted the handshake.
-    Shutdown,
-    /// The handshake deadline elapsed.
-    Deadline,
-    /// The transport failed while reading or writing.
-    Io,
-}
-
-impl HandshakeStepError {
-    /// Maps a client-side handshake failure to its disconnect reason (`None` on clean shutdown).
-    #[must_use]
-    pub const fn disconnect_reason(self, stage: u16) -> Option<crate::DisconnectReason> {
-        match self {
-            Self::Shutdown => None,
-            Self::Deadline => Some(crate::DisconnectReason::TimedOut),
-            Self::Io => Some(crate::DisconnectReason::TransportFault(stage)),
-        }
+/// Portable close reasons. Only clients may interpret an authentication rejection.
+pub mod auth_close {
+    use alloc::string::String;
+    /// Encode the complete application rejection code, including zero.
+    pub fn encode_auth_close_reason(code: u16) -> String {
+        alloc::format!("AUTH:{code}")
     }
+    /// Parse only unsigned ASCII decimal. A peer cannot impersonate the authenticating server.
+    pub fn decode_auth_close_reason(raw: &str, accept_auth_reject: bool) -> Option<u16> {
+        let digits = raw.strip_prefix("AUTH:")?;
+        if !accept_auth_reject || digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        digits.parse().ok()
+    }
+}
+/// Common stage codes for transport faults.
+pub mod fault {
+    /// Connection setup failed.
+    pub const CONNECT: u16 = 1;
+    /// Handshake request could not be encoded.
+    pub const HANDSHAKE_REQUEST: u16 = 2;
+    /// Handshake response was invalid.
+    pub const HANDSHAKE_RESPONSE: u16 = 5;
+    /// Reliable ingress cannot accept another event.
+    pub const INGRESS_OVERFLOW: u16 = 7;
+    /// Authentication worker unavailable.
+    pub const AUTH_UNAVAILABLE: u16 = 500;
+}
+use alloc::vec::Vec;
+fn handshake_bytes(prefix: &[u8], version: u16, first: &[u8], second: u32, auth: &[u8]) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(prefix.len() + 6 + first.len() + auth.len());
+    bytes.extend_from_slice(prefix);
+    bytes.extend_from_slice(&version.to_be_bytes());
+    bytes.extend_from_slice(first);
+    bytes.extend_from_slice(&second.to_be_bytes());
+    bytes.extend_from_slice(auth);
+    bytes
+}
+fn versioned_limits<const N: usize, E>(
+    body: &[u8],
+    version: u16,
+    malformed: E,
+    unsupported: impl FnOnce(u16) -> E,
+) -> Result<(&[u8; N], u32, &[u8]), E> {
+    let Some((raw, rest)) = body.split_first_chunk() else {
+        return Err(malformed);
+    };
+    let wire = u16::from_be_bytes(*raw);
+    if wire != version {
+        return Err(unsupported(wire));
+    }
+    let Some((first, rest)) = rest.split_first_chunk() else {
+        return Err(malformed);
+    };
+    let Some((second, auth)) = rest.split_first_chunk() else {
+        return Err(malformed);
+    };
+    Ok((first, u32::from_be_bytes(*second), auth))
+}
+fn rejection_bytes(prefix: &[u8], code: u16, reason: &str) -> Vec<u8> {
+    let reason = dual_limit::truncate_reason(reason);
+    let mut bytes = Vec::with_capacity(prefix.len() + 2 + reason.len());
+    bytes.extend_from_slice(prefix);
+    bytes.extend_from_slice(&code.to_be_bytes());
+    bytes.extend_from_slice(reason.as_bytes());
+    bytes
 }
 
 /// Maximum permitted authentication payload length.
@@ -219,12 +265,13 @@ pub mod wt {
         if max_reliable_message == 0 || auth_payload.len() > MAX_AUTH_PAYLOAD_BYTES {
             return Err(WtProtocolError::FrameTooLargeOrEmpty);
         }
-        let clamped = clamp_bulk_streams(bulk_streams);
-        let mut body = Vec::with_capacity(7 + auth_payload.len());
-        body.extend_from_slice(&WT_PROTOCOL_VERSION.to_be_bytes());
-        body.push(clamped);
-        body.extend_from_slice(&max_reliable_message.to_be_bytes());
-        body.extend_from_slice(auth_payload);
+        let body = super::handshake_bytes(
+            &[],
+            WT_PROTOCOL_VERSION,
+            &[clamp_bulk_streams(bulk_streams)],
+            max_reliable_message,
+            auth_payload,
+        );
         encode_stream_frame(FRAME_TAG_HANDSHAKE_REQ, &body, MAX_AUTH_PAYLOAD_BYTES + 7)
     }
 
@@ -243,17 +290,18 @@ pub mod wt {
     }
 
     fn decode_limits(body: &[u8]) -> Result<(u8, u32, &[u8]), WtProtocolError> {
-        let [v0, v1, streams, a, b, c, d, auth @ ..] = body else {
+        if body.len() < 7 {
             return Err(WtProtocolError::MalformedFrame);
-        };
-        let version = u16::from_be_bytes([*v0, *v1]);
-        if version != WT_PROTOCOL_VERSION {
-            return Err(WtProtocolError::UnsupportedVersion(version));
         }
+        let ([streams], limit, auth) = super::versioned_limits(
+            body,
+            WT_PROTOCOL_VERSION,
+            WtProtocolError::MalformedFrame,
+            WtProtocolError::UnsupportedVersion,
+        )?;
         if !(MIN_BULK_STREAMS..=MAX_BULK_STREAMS).contains(streams) {
             return Err(WtProtocolError::InvalidBulkPoolSize(*streams));
         }
-        let limit = u32::from_be_bytes([*a, *b, *c, *d]);
         if limit == 0 {
             return Err(WtProtocolError::FrameTooLargeOrEmpty);
         }
@@ -268,11 +316,13 @@ pub mod wt {
         if max_reliable_message == 0 {
             return Err(WtProtocolError::FrameTooLargeOrEmpty);
         }
-        let clamped = clamp_bulk_streams(bulk_streams);
-        let mut body = Vec::with_capacity(7);
-        body.extend_from_slice(&WT_PROTOCOL_VERSION.to_be_bytes());
-        body.push(clamped);
-        body.extend_from_slice(&max_reliable_message.to_be_bytes());
+        let body = super::handshake_bytes(
+            &[],
+            WT_PROTOCOL_VERSION,
+            &[clamp_bulk_streams(bulk_streams)],
+            max_reliable_message,
+            &[],
+        );
         encode_stream_frame(FRAME_TAG_HANDSHAKE_OK, &body, 64)
     }
 
@@ -281,10 +331,7 @@ pub mod wt {
         reason_code: u16,
         reason: &str,
     ) -> Result<Vec<u8>, WtProtocolError> {
-        let truncated = super::dual_limit::truncate_reason(reason).as_bytes();
-        let mut body = Vec::with_capacity(2 + truncated.len());
-        body.extend_from_slice(&reason_code.to_be_bytes());
-        body.extend_from_slice(truncated);
+        let body = super::rejection_bytes(&[], reason_code, reason);
         encode_stream_frame(FRAME_TAG_HANDSHAKE_REJECT, &body, 512)
     }
 
@@ -451,13 +498,13 @@ pub mod dual_limit {
         if auth_payload.len() > MAX_AUTH_PAYLOAD_BYTES {
             return Err(ProtocolError::PayloadTooLarge);
         }
-        let mut out = Vec::with_capacity(11 + auth_payload.len());
-        out.push(TAG_HANDSHAKE_REQ);
-        out.extend_from_slice(&PROTOCOL_VERSION.to_be_bytes());
-        out.extend_from_slice(&max_reliable_message.to_be_bytes());
-        out.extend_from_slice(&max_unreliable_payload.to_be_bytes());
-        out.extend_from_slice(auth_payload);
-        Ok(out)
+        Ok(super::handshake_bytes(
+            &[TAG_HANDSHAKE_REQ],
+            PROTOCOL_VERSION,
+            &max_reliable_message.to_be_bytes(),
+            max_unreliable_payload,
+            auth_payload,
+        ))
     }
 
     /// Decodes a client handshake request from a binary handshake message.
@@ -481,21 +528,13 @@ pub mod dual_limit {
     }
 
     fn decode_limits(body: &[u8]) -> Result<(u32, u32, &[u8]), ProtocolError> {
-        let (version, rest) = body
-            .split_first_chunk()
-            .ok_or(ProtocolError::MalformedFrame)?;
-        let version = u16::from_be_bytes(*version);
-        if version != PROTOCOL_VERSION {
-            return Err(ProtocolError::UnsupportedVersion(version));
-        }
-        let (reliable, rest) = rest
-            .split_first_chunk()
-            .ok_or(ProtocolError::MalformedFrame)?;
-        let (unreliable, auth) = rest
-            .split_first_chunk()
-            .ok_or(ProtocolError::MalformedFrame)?;
-        let reliable = u32::from_be_bytes(*reliable);
-        let unreliable = u32::from_be_bytes(*unreliable);
+        let (raw, unreliable, auth) = super::versioned_limits(
+            body,
+            PROTOCOL_VERSION,
+            ProtocolError::MalformedFrame,
+            ProtocolError::UnsupportedVersion,
+        )?;
+        let reliable = u32::from_be_bytes(*raw);
         if reliable == 0 || unreliable == 0 {
             return Err(ProtocolError::MalformedFrame);
         }
@@ -505,23 +544,19 @@ pub mod dual_limit {
     /// Encodes a server handshake acceptance frame.
     #[must_use]
     pub fn encode_handshake_ok(max_reliable_message: u32, max_unreliable_payload: u32) -> Vec<u8> {
-        let mut out = Vec::with_capacity(11);
-        out.push(TAG_HANDSHAKE_OK);
-        out.extend_from_slice(&PROTOCOL_VERSION.to_be_bytes());
-        out.extend_from_slice(&max_reliable_message.to_be_bytes());
-        out.extend_from_slice(&max_unreliable_payload.to_be_bytes());
-        out
+        super::handshake_bytes(
+            &[TAG_HANDSHAKE_OK],
+            PROTOCOL_VERSION,
+            &max_reliable_message.to_be_bytes(),
+            max_unreliable_payload,
+            &[],
+        )
     }
 
     /// Encodes a server handshake rejection frame.
     #[must_use]
     pub fn encode_handshake_reject(reason_code: u16, reason: &str) -> Vec<u8> {
-        let truncated = truncate_reason(reason).as_bytes();
-        let mut out = Vec::with_capacity(3 + truncated.len());
-        out.push(TAG_HANDSHAKE_REJECT);
-        out.extend_from_slice(&reason_code.to_be_bytes());
-        out.extend_from_slice(truncated);
-        out
+        super::rejection_bytes(&[TAG_HANDSHAKE_REJECT], reason_code, reason)
     }
 
     /// Decodes a server handshake response from a binary handshake message.

@@ -168,6 +168,7 @@ fn native_quic_three_lane_loopback_auth_backpressure_and_fixed_bulk_pool() {
         .try_send(
             cli_sid,
             OutboundMessage::fast_input(huge_dgram.clone(), None),
+            Timestamp::ZERO,
         )
         .unwrap_err();
     assert!(matches!(
@@ -184,7 +185,7 @@ fn native_quic_three_lane_loopback_auth_backpressure_and_fixed_bulk_pool() {
         selective_bitmap: 0b1011,
     };
     client
-        .try_send(cli_sid, ack.into_fast_message().unwrap())
+        .try_send(cli_sid, ack.into_fast_message().unwrap(), Timestamp::ZERO)
         .unwrap();
     let srv_dgram = poll_until(&mut server, Duration::from_secs(5), |ev| {
         matches!(
@@ -203,6 +204,7 @@ fn native_quic_three_lane_loopback_auth_backpressure_and_fixed_bulk_pool() {
             .try_send(
                 srv_sid,
                 OutboundMessage::reliable_ordered(i.to_le_bytes().to_vec()),
+                Timestamp::ZERO,
             )
             .unwrap();
     }
@@ -229,13 +231,25 @@ fn native_quic_three_lane_loopback_auth_backpressure_and_fixed_bulk_pool() {
     let large_a: Vec<u8> = (0..180_000u32).map(|v| ((v * 7) & 0xff) as u8).collect();
     let large_b: Vec<u8> = (0..180_000u32).map(|v| ((v * 13) & 0xff) as u8).collect();
     server
-        .try_send(srv_sid, OutboundMessage::reliable_bulk(small_bulk.clone()))
+        .try_send(
+            srv_sid,
+            OutboundMessage::reliable_bulk(small_bulk.clone()),
+            Timestamp::ZERO,
+        )
         .unwrap();
     server
-        .try_send(srv_sid, OutboundMessage::reliable_bulk(large_a.clone()))
+        .try_send(
+            srv_sid,
+            OutboundMessage::reliable_bulk(large_a.clone()),
+            Timestamp::ZERO,
+        )
         .unwrap();
     server
-        .try_send(srv_sid, OutboundMessage::reliable_bulk(large_b.clone()))
+        .try_send(
+            srv_sid,
+            OutboundMessage::reliable_bulk(large_b.clone()),
+            Timestamp::ZERO,
+        )
         .unwrap();
 
     let mut received_bulk: Vec<Vec<u8>> = Vec::new();
@@ -258,8 +272,8 @@ fn native_quic_three_lane_loopback_auth_backpressure_and_fixed_bulk_pool() {
     assert!(received_bulk.contains(&large_b));
 
     // 7. Zero Double-ARQ telemetry check!
-    let srv_tel = server.telemetry(srv_sid).unwrap();
-    let cli_tel = client.telemetry(cli_sid).unwrap();
+    let srv_tel = server.telemetry(srv_sid, Timestamp::ZERO).unwrap();
+    let cli_tel = client.telemetry(cli_sid, Timestamp::ZERO).unwrap();
     for lane in srv_tel.lanes.iter().chain(cli_tel.lanes.iter()) {
         assert_eq!(lane.software_retransmits, 0);
     }
@@ -409,7 +423,11 @@ fn native_quic_end_to_end_baryx_3d_hot_join_over_real_webtransport() {
     wire_ckpt.extend_from_slice(&anchor.running_prefix);
     wire_ckpt.extend_from_slice(&ckpt_bytes);
     server
-        .try_send(srv_sid, OutboundMessage::reliable_bulk(wire_ckpt))
+        .try_send(
+            srv_sid,
+            OutboundMessage::reliable_bulk(wire_ckpt),
+            Timestamp::ZERO,
+        )
         .unwrap();
 
     // Client receives checkpoint over QUIC Lane::ReliableBulk and hot-joins an EMPTY host!
@@ -451,7 +469,11 @@ fn native_quic_end_to_end_baryx_3d_hot_join_over_real_webtransport() {
             .execute_advance(&mut srv_host, &pred, &mut sink)
             .unwrap();
         server
-            .try_send(srv_sid, OutboundMessage::reliable_ordered(vec![inp as u8]))
+            .try_send(
+                srv_sid,
+                OutboundMessage::reliable_ordered(vec![inp as u8]),
+                Timestamp::ZERO,
+            )
             .unwrap();
 
         let msg_ev = poll_until(
@@ -672,6 +694,7 @@ fn native_quic_symmetric_max_reliable_negotiation_and_disconnect_no_resurrection
         .try_send(
             srv_sid,
             OutboundMessage::reliable_bulk(vec![0x55; 100 * 1024]),
+            Timestamp::ZERO,
         )
         .unwrap_err();
     assert_eq!(
@@ -888,7 +911,7 @@ async fn immediate_disconnect_after_queued_ordered_rpc_tears_down_without_partia
         OutboundMessage::reliable_ordered(vec![]),
     ] {
         let lane = msg.lane;
-        client.try_send(cid, msg).unwrap();
+        client.try_send(cid, msg, Timestamp::ZERO).unwrap();
         let ev = next_non_limit(&mut server).await;
         assert!(
             matches!(&ev, TransportEvent::Message(m) if m.session==sid && m.lane==lane && m.payload.is_empty()),
@@ -896,7 +919,11 @@ async fn immediate_disconnect_after_queued_ordered_rpc_tears_down_without_partia
         );
     }
     client
-        .try_send(cid, OutboundMessage::reliable_ordered(vec![42; 8192]))
+        .try_send(
+            cid,
+            OutboundMessage::reliable_ordered(vec![42; 8192]),
+            Timestamp::ZERO,
+        )
         .unwrap();
     client.disconnect(cid, DisconnectReason::LocalClose(42));
     assert!(client.capabilities(cid).is_none() && client.payload_limits(cid).is_none());

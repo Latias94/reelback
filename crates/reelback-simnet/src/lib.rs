@@ -12,18 +12,19 @@
 //! let net = SimNetwork::new(42);
 //! let mut srv = net.create_endpoint();
 //! let mut cli = net.create_endpoint();
-//! let (s_sid, _) = net.connect_pair(&srv, &cli, LinkProfile::lan(), LinkProfile::lan());
+//! let (s_sid, _) = net.try_connect_pair(&srv, &cli, LinkProfile::lan(), LinkProfile::lan())?;
 //!
 //! let mut evs = Vec::new();
 //! srv.poll(Timestamp::ZERO, &mut evs, PollBudget::default());
 //! cli.poll(Timestamp::ZERO, &mut evs, PollBudget::default());
 //!
-//! assert!(srv.try_send(s_sid, OutboundMessage::reliable_ordered(b"ping".to_vec())).is_ok());
+//! assert!(srv.try_send(s_sid, OutboundMessage::reliable_ordered(b"ping".to_vec()), Timestamp::ZERO).is_ok());
 //! srv.flush(Timestamp::from_millis(1));
 //!
 //! evs.clear();
 //! cli.poll(Timestamp::from_millis(20), &mut evs, PollBudget::default());
 //! assert!(evs.iter().any(|e| matches!(e, TransportEvent::Message(m) if m.payload == b"ping")));
+//! # Ok::<(), reelback_simnet::ConnectError>(())
 //! ```
 
 #![no_std]
@@ -55,9 +56,9 @@ use core::cell::RefCell;
 use reelback_core::{PollBudgetDecision, PollBudgetTracker, SessionIdAllocator};
 
 use reelback_core::{
-    BulkCapability, DisconnectReason, InboundMessage, Lane, LaneTelemetry, LostRunTracker,
-    OutboundMessage, PayloadLimits, PollBudget, PollOutcome, RejectedMessage, ReliabilityOwner,
-    SendError, SessionId, Timestamp, TransportCapabilities, TransportDriver, TransportEvent,
+    BulkCapability, DisconnectReason, InboundMessage, Lane, LaneTelemetry, OutboundMessage,
+    PayloadLimits, PollBudget, PollOutcome, RejectedMessage, ReliabilityOwner, SendError,
+    SessionId, Timestamp, TransportCapabilities, TransportDriver, TransportEvent,
     TransportTelemetry, UnreliableCapability,
 };
 
@@ -236,7 +237,6 @@ impl LinkProfile {
                     ReliabilityOwner::Native,
                     ReliabilityOwner::Native,
                 ],
-                max_reliable_message: self.effective_limit(self.max_reliable_message),
                 encrypted: true,
                 native_telemetry: true,
             }
@@ -253,7 +253,6 @@ impl LinkProfile {
                     ReliabilityOwner::Native,
                     ReliabilityOwner::Native,
                 ],
-                max_reliable_message: self.effective_limit(self.max_reliable_message),
                 encrypted: true,
                 native_telemetry: true,
             }
@@ -492,16 +491,6 @@ pub enum ConnectError {
     SessionsExhausted,
 }
 
-fn event_session(event: &TransportEvent) -> SessionId {
-    match event {
-        TransportEvent::Message(m) => m.session,
-        TransportEvent::Connecting { session, .. }
-        | TransportEvent::Connected { session, .. }
-        | TransportEvent::Disconnected { session, .. }
-        | TransportEvent::PayloadLimitsChanged { session, .. } => *session,
-    }
-}
-
 #[derive(Debug)]
 struct SimWorld {
     rng: SplitMix64,
@@ -581,7 +570,7 @@ impl SimWorld {
         };
         let removed: Vec<_> = ep
             .inbox
-            .extract_if(.., |ev| event_session(&ev.event) == session)
+            .extract_if(.., |ev| ev.event.session_id() == session)
             .collect();
         for ev in removed {
             self.release(&ev);
@@ -615,7 +604,7 @@ impl SimWorld {
             }
             let mut unseen = false;
             peer.inbox.retain(|ev| {
-                if event_session(&ev.event) != session {
+                if ev.event.session_id() != session {
                     return true;
                 }
                 unseen |= matches!(ev.event, TransportEvent::Connected { .. });
@@ -684,18 +673,6 @@ impl SimNetwork {
 
     /// Connects endpoints `a` and `b` immediately with directional impairment profiles,
     /// returning `(session_on_a, session_on_b)` and queuing `TransportEvent::Connected` on both.
-    /// Invalid pairs return two reserved zero handles without changing either world.
-    pub fn connect_pair(
-        &self,
-        a: &SimDriver,
-        b: &SimDriver,
-        ab: LinkProfile,
-        ba: LinkProfile,
-    ) -> (SessionId, SessionId) {
-        self.try_connect_pair(a, b, ab, ba)
-            .unwrap_or((SessionId::new(0, 0), SessionId::new(0, 0)))
-    }
-
     /// Checks ownership and reserves both session slots atomically, including loopback pairs.
     pub fn try_connect_pair(
         &self,
@@ -887,8 +864,10 @@ impl SimDriver {
 
 impl Drop for SimDriver {
     fn drop(&mut self) {
-        if Rc::strong_count(&self.owners) == 1 {
-            self.world.borrow_mut().retire(self.endpoint_id);
+        if Rc::strong_count(&self.owners) == 1
+            && let Ok(mut world) = self.world.try_borrow_mut()
+        {
+            world.retire(self.endpoint_id);
         }
     }
 }
@@ -923,7 +902,7 @@ impl TransportDriver for SimDriver {
         let mut tracker = PollBudgetTracker::new(budget);
         let mut blocked = BTreeSet::new();
         for ev in due.drain(..) {
-            let session = event_session(&ev.event);
+            let session = ev.event.session_id();
             let stale = match w
                 .endpoint(self.endpoint_id)
                 .and_then(|ep| ep.links.get(&session))
@@ -937,7 +916,6 @@ impl TransportDriver for SimDriver {
                     || tracker.try_consume(ev.payload_bytes) != PollBudgetDecision::Accept)
             {
                 blocked.insert(session);
-                next_wakeup = Some(now);
                 w.push_event(self.endpoint_id, ev);
                 continue;
             }
@@ -980,9 +958,10 @@ impl TransportDriver for SimDriver {
         &mut self,
         session: SessionId,
         message: OutboundMessage,
+        now: Timestamp,
     ) -> Result<(), RejectedMessage> {
         let mut w = self.world.borrow_mut();
-        let now = w.now;
+        w.now = w.now.max(now);
         let Some(ep) = w.endpoint_mut(self.endpoint_id) else {
             return Err(RejectedMessage {
                 message,
@@ -1002,30 +981,10 @@ impl TransportDriver for SimDriver {
             });
         }
 
-        // Enforce dynamic lane payload limits.
-        let max_len = match message.lane {
-            Lane::UnreliableFast => {
-                if link.limits.max_unreliable_payload == 0 {
-                    return Err(RejectedMessage {
-                        message,
-                        error: SendError::UnsupportedLane,
-                    });
-                }
-                link.limits.max_unreliable_payload
-            }
-            _ => link.limits.max_reliable_message,
-        };
-        let actual = message.payload.len();
-        if actual > max_len {
-            return Err(RejectedMessage {
-                message,
-                error: SendError::TooLarge {
-                    actual,
-                    maximum: max_len,
-                },
-            });
+        if let Err(error) = link.limits.check_outbound(&message) {
+            return Err(RejectedMessage { error, message });
         }
-
+        let actual = message.payload.len();
         if message.lane == Lane::UnreliableFast && message.is_expired(now) {
             link.application_drops = link.application_drops.saturating_add(1);
             return Ok(());
@@ -1085,10 +1044,13 @@ impl TransportDriver for SimDriver {
         }
     }
 
-    fn telemetry(&self, session: SessionId) -> Option<TransportTelemetry> {
+    fn telemetry(&self, session: SessionId, now: Timestamp) -> Option<TransportTelemetry> {
         let w = self.world.borrow();
         let ep = w.endpoint(self.endpoint_id)?;
         let link = ep.links.get(&session)?;
+        if !link.phase.connected() {
+            return None;
+        }
         let mut lanes = [LaneTelemetry::default(); 3];
         for (idx, lane_t) in lanes.iter_mut().enumerate() {
             let inflight_m = link.in_flight_messages.get(idx).copied().unwrap_or(0);
@@ -1101,7 +1063,7 @@ impl TransportDriver for SimDriver {
             lane_t.software_retransmits = 0;
         }
         Some(TransportTelemetry {
-            sampled_at: w.now,
+            sampled_at: now,
             smoothed_rtt_us: Some(link.profile.one_way_latency_us.saturating_mul(2)),
             jitter_us: Some(link.profile.jitter_us),
             packet_loss_ppm: link.loss.ppm(),
@@ -1317,3 +1279,63 @@ impl SimDriver {
 #[cfg(test)]
 #[path = "endpoint_tests.rs"]
 mod tests;
+
+/// Compact sliding-window tracker for `Longest Consecutive Lost Packet Run`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LostRunTracker {
+    window: u64,
+    current_run: u16,
+    max_run: u16,
+}
+
+impl Default for LostRunTracker {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl LostRunTracker {
+    /// Creates an empty tracker covering a 64-packet sliding window.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            window: 0,
+            current_run: 0,
+            max_run: 0,
+        }
+    }
+
+    /// Records whether the latest observed packet was delivered (`true`) or lost (`false`).
+    pub fn observe(&mut self, delivered: bool) {
+        self.window = (self.window << 1) | u64::from(!delivered);
+        if delivered {
+            self.current_run = 0;
+        } else {
+            self.current_run = self.current_run.saturating_add(1);
+        }
+        self.max_run = Self::compute_max_run(self.window);
+    }
+
+    /// Longest consecutive lost-packet streak within the recent 64-packet window.
+    #[inline]
+    #[must_use]
+    pub const fn max_consecutive_lost_run(&self) -> u16 {
+        self.max_run
+    }
+
+    /// Current active consecutive loss streak.
+    #[inline]
+    #[must_use]
+    pub const fn current_lost_run(&self) -> u16 {
+        self.current_run
+    }
+
+    const fn compute_max_run(mut losses: u64) -> u16 {
+        let mut run = 0;
+        while losses != 0 {
+            losses &= losses << 1;
+            run += 1;
+        }
+        run
+    }
+}

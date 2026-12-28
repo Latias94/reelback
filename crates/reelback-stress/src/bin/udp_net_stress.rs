@@ -105,6 +105,7 @@ fn run_server(ip: IpAddr, allow_migration: bool, rt: &tokio::runtime::Runtime) {
                         let _ = udp_srv.try_send(
                             msg.session,
                             OutboundMessage::fast_snapshot(msg.payload.clone(), None),
+                            now(),
                         );
                     }
                     Lane::ReliableOrdered => {
@@ -115,11 +116,13 @@ fn run_server(ip: IpAddr, allow_migration: bool, rt: &tokio::runtime::Runtime) {
                             let _ = udp_srv.try_send(
                                 msg.session,
                                 OutboundMessage::reliable_bulk(slice.to_vec()),
+                                now(),
                             );
                         } else {
                             let _ = udp_srv.try_send(
                                 msg.session,
                                 OutboundMessage::reliable_ordered(msg.payload.clone()),
+                                now(),
                             );
                         }
                     }
@@ -133,8 +136,11 @@ fn run_server(ip: IpAddr, allow_migration: bool, rt: &tokio::runtime::Runtime) {
                         ack.extend_from_slice(b"BDON");
                         ack.extend_from_slice(&(msg.payload.len() as u32).to_le_bytes());
                         ack.extend_from_slice(&sum.to_le_bytes());
-                        let _ =
-                            udp_srv.try_send(msg.session, OutboundMessage::reliable_ordered(ack));
+                        let _ = udp_srv.try_send(
+                            msg.session,
+                            OutboundMessage::reliable_ordered(ack),
+                            now(),
+                        );
                     }
                 }
             }
@@ -151,8 +157,11 @@ fn run_server(ip: IpAddr, allow_migration: bool, rt: &tokio::runtime::Runtime) {
             {
                 let req_len = u32::from_le_bytes(msg.payload[4..8].try_into().unwrap()) as usize;
                 let slice = &bulk_template[..req_len.min(bulk_template.len())];
-                let _ =
-                    ws_srv.try_send(msg.session, OutboundMessage::reliable_bulk(slice.to_vec()));
+                let _ = ws_srv.try_send(
+                    msg.session,
+                    OutboundMessage::reliable_bulk(slice.to_vec()),
+                    now(),
+                );
             }
         }
         ws_srv.flush(t);
@@ -299,6 +308,7 @@ fn run_fairness(
             .try_send(
                 f.sid,
                 OutboundMessage::reliable_ordered(bulk_req_payload(FAIRNESS_BULK_BYTES)),
+                now(),
             )
             .unwrap();
     }
@@ -307,6 +317,7 @@ fn run_fairness(
             let _ = drv.try_send(
                 *sid,
                 OutboundMessage::reliable_ordered(bulk_req_payload(FAIRNESS_BULK_BYTES)),
+                now(),
             );
             *sent_reqs += 1;
         }
@@ -331,7 +342,7 @@ fn run_fairness(
                 payload.extend_from_slice(&(f.fast_sent as u64).to_le_bytes());
                 payload.extend_from_slice(&t.as_micros().to_le_bytes());
                 if f.driver
-                    .try_send(f.sid, OutboundMessage::fast_input(payload, None))
+                    .try_send(f.sid, OutboundMessage::fast_input(payload, None), now())
                     .is_ok()
                 {
                     f.fast_sent += 1;
@@ -357,6 +368,7 @@ fn run_fairness(
                                     OutboundMessage::reliable_ordered(bulk_req_payload(
                                         FAIRNESS_BULK_BYTES,
                                     )),
+                                    now(),
                                 );
                             } else if f.bulk_finished_at.is_none() {
                                 f.bulk_finished_at = Some(Instant::now());
@@ -383,6 +395,7 @@ fn run_fairness(
                             OutboundMessage::reliable_ordered(bulk_req_payload(
                                 FAIRNESS_BULK_BYTES,
                             )),
+                            now(),
                         );
                         *sent_reqs += 1;
                     }
@@ -407,7 +420,7 @@ fn run_fairness(
     let mut metrics = Vec::new();
     for (idx, f) in flows.iter_mut().enumerate() {
         f.fast_rtts_ms.sort_by(|a, b| a.total_cmp(b));
-        let tel = f.driver.telemetry(f.sid);
+        let tel = f.driver.telemetry(f.sid, now());
         let dur_raw = f
             .bulk_finished_at
             .unwrap_or_else(Instant::now)
@@ -536,12 +549,14 @@ fn run_gemodel(server_ip: IpAddr, udp_port: u16) {
     cli.try_send(
         sid,
         OutboundMessage::reliable_ordered(bulk_req_payload(GEMODEL_BULK_BYTES)),
+        now(),
     )
     .unwrap();
     for idx in 0u32..64 {
         cli.try_send(
             sid,
             OutboundMessage::reliable_ordered(format!("ge-rpc-{idx}").into_bytes()),
+            now(),
         )
         .unwrap();
     }
@@ -562,7 +577,7 @@ fn run_gemodel(server_ip: IpAddr, udp_port: u16) {
             payload.extend_from_slice(&(fast_sent as u64).to_le_bytes());
             payload.extend_from_slice(&t.as_micros().to_le_bytes());
             if cli
-                .try_send(sid, OutboundMessage::fast_input(payload, None))
+                .try_send(sid, OutboundMessage::fast_input(payload, None), now())
                 .is_ok()
             {
                 fast_sent += 1;
@@ -601,7 +616,7 @@ fn run_gemodel(server_ip: IpAddr, udp_port: u16) {
     }
 
     fast_rtts_ms.sort_by(|a, b| a.total_cmp(b));
-    let tel = cli.telemetry(sid).expect("telemetry");
+    let tel = cli.telemetry(sid, now()).expect("telemetry");
     println!("\n=== Gilbert-Elliott Burst Loss + Reorder Stress ===");
     println!(
         "Bulk 128KiB: {} | Ordered FIFO: {}/64 | Fast Rx: {}/{} | P50={:.2}ms P95={:.2}ms P99={:.2}ms | Retransmits L1={} L2={}",
@@ -724,13 +739,14 @@ fn run_nat_migration(server_ip: IpAddr, udp_port: u16) {
         .iter()
         .fold(0u32, |acc, &b| acc.wrapping_add(u32::from(b)));
     client
-        .try_send(sid, OutboundMessage::reliable_bulk(bulk_blob))
+        .try_send(sid, OutboundMessage::reliable_bulk(bulk_blob), now())
         .unwrap();
     for idx in 0u32..30 {
         client
             .try_send(
                 sid,
                 OutboundMessage::reliable_ordered(format!("pre-{idx}").into_bytes()),
+                now(),
             )
             .unwrap();
     }
@@ -763,6 +779,7 @@ fn run_nat_migration(server_ip: IpAddr, udp_port: u16) {
                     .try_send(
                         sid,
                         OutboundMessage::reliable_ordered(format!("post-{idx}").into_bytes()),
+                        now(),
                     )
                     .unwrap();
             }
@@ -771,6 +788,7 @@ fn run_nat_migration(server_ip: IpAddr, udp_port: u16) {
                     .try_send(
                         sid,
                         OutboundMessage::fast_input(format!("fast-{idx}").into_bytes(), None),
+                        now(),
                     )
                     .unwrap();
             }
@@ -889,12 +907,17 @@ fn run_high_bdp(server_ip: IpAddr, udp_port: u16) {
                         .try_send(
                             sid,
                             OutboundMessage::reliable_ordered(bulk_req_payload(BULK)),
+                            now(),
                         )
                         .expect("request bulk");
                     for idx in 0..RPCS {
                         let rpc = format!("hbdp-rpc-{idx}");
                         client
-                            .try_send(sid, OutboundMessage::reliable_ordered(rpc.into_bytes()))
+                            .try_send(
+                                sid,
+                                OutboundMessage::reliable_ordered(rpc.into_bytes()),
+                                now(),
+                            )
                             .expect("queue ordered RPC");
                     }
                 }
@@ -951,7 +974,7 @@ fn run_high_bdp(server_ip: IpAddr, udp_port: u16) {
             let stamp = now();
             let probe = (sent as u32).to_le_bytes().to_vec();
             client
-                .try_send(sid, OutboundMessage::fast_input(probe, None))
+                .try_send(sid, OutboundMessage::fast_input(probe, None), now())
                 .expect("queue fast probe");
             sent_at[sent] = Some(stamp);
             sent += 1;
@@ -984,7 +1007,7 @@ fn run_high_bdp(server_ip: IpAddr, udp_port: u16) {
             max_consecutive_lost = max_consecutive_lost.max(cur_lost);
         }
     }
-    let tel = client.telemetry(sid).expect("high-BDP telemetry");
+    let tel = client.telemetry(sid, now()).expect("high-BDP telemetry");
     let metric = |value: Option<u64>| {
         value.map_or_else(|| "-".into(), |v| format!("{:.2}", v as f64 / 1000.0))
     };

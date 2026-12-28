@@ -21,7 +21,7 @@ pub(super) fn rooms(schemas: SchemaTable, mtu: usize) -> (ServerRoom, Client) {
             ..Default::default()
         },
     );
-    server.add_driver(Box::new(driver));
+    server.mount_driver(driver);
     let _ = server.poll(Timestamp::ZERO, PollBudget::default(), &mut Vec::new());
     let _ = client.poll(Timestamp::ZERO, PollBudget::default(), &mut Vec::new());
     client.signal_in_game().unwrap();

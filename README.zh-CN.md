@@ -63,7 +63,7 @@ let actor = schemas.register_replicated::<Actor>().unwrap();
 let mem = InMemoryServerDriver::new(InMemoryConfig::default(), SequentialAuthHook::default());
 let connector = mem.connector();
 let mut server = ServerRoom::new(schemas.clone(), preset.server_room_config());
-server.add_driver(Box::new(mem));
+server.mount_driver(mem);
 
 let mut host = ClientRoom::new(
     connector.connect_local_client(Vec::new()),

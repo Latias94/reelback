@@ -213,7 +213,6 @@ impl WebSocketConfig {
                 ReliabilityOwner::Native,
                 ReliabilityOwner::Native,
             ],
-            max_reliable_message: self.max_reliable_message,
             encrypted,
             native_telemetry: true,
         }
@@ -381,7 +380,6 @@ struct WsDriverCore {
     /// Client session task: aborted on pre-connect cancellation, but allowed to finish its
     /// bounded RFC 6455 closing handshake once established (`P1 #5`).
     client_task: Option<JoinHandle<()>>,
-    last_now: Timestamp,
 }
 
 impl WsDriverCore {
@@ -399,14 +397,11 @@ impl WsDriverCore {
             shutdown_tx,
             tasks: Vec::new(),
             client_task: None,
-            last_now: Timestamp::ZERO,
         }
     }
 
     fn drain_channel_bounded(&mut self, now: Timestamp) {
-        self.last_now = self.last_now.max(now);
-        self.clock
-            .store(self.last_now.as_micros(), Ordering::Release);
+        self.clock.fetch_max(now.as_micros(), Ordering::Release);
         // Each staged event still owns its admission credits. Bound the work of one
         // drain even if producers keep refilling the channel with stale events.
         for _ in 0..self.inbound_rx.len() {
@@ -435,7 +430,7 @@ impl WsDriverCore {
                     let Some(sess) = self.sessions.get(&msg.session).filter(|s| s.connected) else {
                         continue;
                     };
-                    msg.received_at = self.last_now;
+                    msg.received_at = now;
                     sess.stats
                         .rx_bytes
                         .fetch_add(msg.payload.len() as u64, Ordering::Relaxed);
@@ -493,6 +488,7 @@ impl WsDriverCore {
         &mut self,
         session: SessionId,
         message: OutboundMessage,
+        now: Timestamp,
     ) -> Result<(), RejectedMessage> {
         let Some(handle) = self.sessions.get(&session) else {
             return Err(RejectedMessage {
@@ -526,7 +522,15 @@ impl WsDriverCore {
                 },
             });
         }
-        if handle.stats.drop_expired(&message) {
+        handle
+            .stats
+            .clock
+            .fetch_max(now.as_micros(), Ordering::Release);
+        if message.lane == Lane::UnreliableFast && message.is_expired(now) {
+            handle
+                .stats
+                .application_drops
+                .fetch_add(1, Ordering::Relaxed);
             return Ok(());
         }
 
@@ -580,8 +584,7 @@ impl WsDriverCore {
             .map(|s| s.limits)
     }
 
-    fn telemetry(&self, session: SessionId) -> Option<TransportTelemetry> {
-        let now = self.last_now;
+    fn telemetry(&self, session: SessionId, now: Timestamp) -> Option<TransportTelemetry> {
         self.sessions
             .get(&session)
             .map(|s| s.stats.snapshot_telemetry(now))
@@ -750,8 +753,9 @@ impl TransportDriver for WebSocketServerDriver {
         &mut self,
         session: SessionId,
         message: OutboundMessage,
+        now: Timestamp,
     ) -> Result<(), RejectedMessage> {
-        self.core.try_send(session, message)
+        self.core.try_send(session, message, now)
     }
 
     fn capabilities(&self, session: SessionId) -> Option<TransportCapabilities> {
@@ -762,8 +766,8 @@ impl TransportDriver for WebSocketServerDriver {
         self.core.payload_limits(session)
     }
 
-    fn telemetry(&self, session: SessionId) -> Option<TransportTelemetry> {
-        self.core.telemetry(session)
+    fn telemetry(&self, session: SessionId, now: Timestamp) -> Option<TransportTelemetry> {
+        self.core.telemetry(session, now)
     }
 
     fn flush(&mut self, now: Timestamp) {
@@ -903,8 +907,9 @@ impl TransportDriver for WebSocketClientDriver {
         &mut self,
         session: SessionId,
         message: OutboundMessage,
+        now: Timestamp,
     ) -> Result<(), RejectedMessage> {
-        self.core.try_send(session, message)
+        self.core.try_send(session, message, now)
     }
 
     fn capabilities(&self, session: SessionId) -> Option<TransportCapabilities> {
@@ -915,8 +920,8 @@ impl TransportDriver for WebSocketClientDriver {
         self.core.payload_limits(session)
     }
 
-    fn telemetry(&self, session: SessionId) -> Option<TransportTelemetry> {
-        self.core.telemetry(session)
+    fn telemetry(&self, session: SessionId, now: Timestamp) -> Option<TransportTelemetry> {
+        self.core.telemetry(session, now)
     }
 
     fn flush(&mut self, now: Timestamp) {
@@ -988,7 +993,7 @@ fn default_tls_connector() -> Result<tokio_tungstenite::Connector, WebSocketErro
     Ok(tokio_tungstenite::Connector::Rustls(Arc::new(config)))
 }
 
-pub(super) use reelback_core::transport_framing::HandshakeStepError;
+pub(super) use reelback_driver_tokio::handshake::HandshakeStepError;
 
 async fn report_handshake_error(
     error: HandshakeStepError,
@@ -1464,8 +1469,8 @@ async fn run_active_ws_session<S>(
 ) where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let mut caps = config.capabilities(encrypted);
-    caps.max_reliable_message = max_reliable_message;
+    let caps = config.capabilities(encrypted);
+
     let limits = PayloadLimits {
         max_unreliable_payload,
         max_reliable_message,

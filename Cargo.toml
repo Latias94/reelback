@@ -34,6 +34,7 @@ members = [
     "crates/reelback-simnet",
     "crates/reelback-baryx",
     "crates/reelback-webtransport-native",
+    "crates/reelback-driver-tokio",
     "crates/reelback-ws",
     "crates/reelback-webtransport-web",
     "crates/reelback-relay",
@@ -75,6 +76,7 @@ reelback-steam = { version = "0.1.0", path = "crates/reelback-steam", default-fe
 reelback-udp = { version = "0.1.0", path = "crates/reelback-udp", default-features = false }
 reelback-webrtc = { version = "0.1.0", path = "crates/reelback-webrtc" }
 reelback-webtransport-native = { version = "0.1.0", path = "crates/reelback-webtransport-native" }
+reelback-driver-tokio = { version = "0.1.0", path = "crates/reelback-driver-tokio" }
 reelback-ws = { version = "0.1.0", path = "crates/reelback-ws" }
 reelback-derive = { version = "0.1.0", path = "crates/reelback-derive" }
 blake3 = { version = "1.8.9", default-features = false, features = ["pure"] }

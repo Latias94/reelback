@@ -34,7 +34,7 @@ fn room_wire_costs_and_clock_survive_offline_capture() {
         InMemoryServerDriver::new(InMemoryConfig::default(), SequentialAuthHook::default());
     let connector = driver.connector();
     let mut server = ServerRoom::new(schemas.clone(), ServerRoomConfig::default());
-    server.add_driver(Box::new(driver));
+    server.mount_driver(driver);
     let mut client = ClientRoom::new(
         connector.connect_local_client(Vec::new()),
         schemas.clone(),

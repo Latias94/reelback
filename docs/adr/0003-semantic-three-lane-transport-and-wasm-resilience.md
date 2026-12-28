@@ -18,7 +18,7 @@
      datagrams allowing out-of-order input gap filling—never `UnreliableSequenced`),
      `Lane::ReliableBulk (1)` (unordered-permitted reliable transfers), and `Lane::ReliableOrdered (2)`
      (strictly ordered lightweight structural/control updates).
-   - `try_send(session, msg) -> Result<(), RejectedMessage>` returns message ownership on backpressure
+   - `try_send(session, msg, now) -> Result<(), RejectedMessage>` returns message ownership on backpressure
      (`WouldBlock`, `TooLarge`, `NotConnected`), preventing silent reliable drops.
    - Drivers expose dynamic `PayloadLimits` (`max_unreliable_payload`, `max_reliable_message`,
      `preferred_bulk_chunk`, `revision`), `TransportCapabilities` (including `UnreliableCapability`

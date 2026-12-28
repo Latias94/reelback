@@ -1,0 +1,17 @@
+[package]
+name = "reelback-driver-tokio"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+documentation = "https://docs.rs/reelback-driver-tokio"
+description = "Bounded Tokio transport driver primitives for Reelback."
+
+[dependencies]
+reelback-core = { workspace = true }
+tokio = { workspace = true, features = ["rt", "time", "sync", "macros"] }
+
+[lints]
+workspace = true

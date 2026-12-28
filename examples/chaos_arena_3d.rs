@@ -323,24 +323,30 @@ fn main() {
     let mut drv1 = net.create_endpoint();
     let mut drv2 = net.create_endpoint();
 
-    let (s0_to_1, s1_to_0) = net.connect_pair(
-        &drv0,
-        &drv1,
-        LinkProfile::bad_wifi_chaos(),
-        LinkProfile::bad_wifi_chaos(),
-    );
-    let (s0_to_2, s2_to_0) = net.connect_pair(
-        &drv0,
-        &drv2,
-        LinkProfile::bad_wifi_chaos(),
-        LinkProfile::bad_wifi_chaos(),
-    );
-    let (s1_to_2, s2_to_1) = net.connect_pair(
-        &drv1,
-        &drv2,
-        LinkProfile::bad_wifi_chaos(),
-        LinkProfile::bad_wifi_chaos(),
-    );
+    let (s0_to_1, s1_to_0) = net
+        .try_connect_pair(
+            &drv0,
+            &drv1,
+            LinkProfile::bad_wifi_chaos(),
+            LinkProfile::bad_wifi_chaos(),
+        )
+        .unwrap();
+    let (s0_to_2, s2_to_0) = net
+        .try_connect_pair(
+            &drv0,
+            &drv2,
+            LinkProfile::bad_wifi_chaos(),
+            LinkProfile::bad_wifi_chaos(),
+        )
+        .unwrap();
+    let (s1_to_2, s2_to_1) = net
+        .try_connect_pair(
+            &drv1,
+            &drv2,
+            LinkProfile::bad_wifi_chaos(),
+            LinkProfile::bad_wifi_chaos(),
+        )
+        .unwrap();
 
     let preset0 = RoomPreset::try_arena_rollback(2, 0, 0xCAFE_2026).unwrap();
     let preset1 = RoomPreset::try_arena_rollback(2, 1, 0xCAFE_2026).unwrap();
@@ -551,8 +557,12 @@ fn main() {
             let (ckpt_f, anchor) = sess0
                 .export_confirmed_portable_checkpoint(&mut host0, &mut ckpt_bytes, &mut sink)
                 .unwrap();
-            drv0.try_send(s0_to_2, encode_checkpoint_envelope(anchor, &ckpt_bytes))
-                .unwrap();
+            drv0.try_send(
+                s0_to_2,
+                encode_checkpoint_envelope(anchor, &ckpt_bytes),
+                now,
+            )
+            .unwrap();
             peer2_ckpt_frame = Some(ckpt_f);
             p0_bridge_hist = p0_bridge_hist.split_off(&ckpt_f);
             p1_bridge_hist = p1_bridge_hist.split_off(&ckpt_f);
@@ -568,10 +578,10 @@ fn main() {
                     .unwrap();
             }
             if let Some(ack0) = sess2.build_input_ack_for(0, 1) {
-                let _ = drv2.try_send(s2_to_0, encode_fast_ack_envelope(2, ack0));
+                let _ = drv2.try_send(s2_to_0, encode_fast_ack_envelope(2, ack0), now);
             }
             if let Some(ack1) = sess2.build_input_ack_for(1, 1) {
-                let _ = drv2.try_send(s2_to_1, encode_fast_ack_envelope(2, ack1));
+                let _ = drv2.try_send(s2_to_1, encode_fast_ack_envelope(2, ack1), now);
             }
         }
 
@@ -598,12 +608,13 @@ fn main() {
             );
             if !bundle.is_empty() {
                 let bytes = encode_input_bundle(local_player as u8, &bundle);
-                let _ = drv.try_send(session_id, OutboundMessage::fast_input(bytes, None));
+                let _ = drv.try_send(session_id, OutboundMessage::fast_input(bytes, None), now);
             }
             if let Some(ack) = sess.build_input_ack_for(remote_player, 1) {
                 let _ = drv.try_send(
                     session_id,
                     encode_fast_ack_envelope(local_player as u8, ack),
+                    now,
                 );
             }
         };
@@ -635,6 +646,7 @@ fn main() {
                     let _ = drv.try_send(
                         sid,
                         OutboundMessage::fast_input(encode_input_bundle(lp, &bundle), None),
+                        now,
                     );
                 }
             }
@@ -741,10 +753,11 @@ fn main() {
                 let _ = drv.try_send(
                     sid,
                     OutboundMessage::fast_input(encode_input_bundle(lp as u8, &bundle), None),
+                    now,
                 );
             }
             if let Some(ack) = sess.build_input_ack_for(rp, 1) {
-                let _ = drv.try_send(sid, encode_fast_ack_envelope(lp as u8, ack));
+                let _ = drv.try_send(sid, encode_fast_ack_envelope(lp as u8, ack), now);
             }
         }
         if let Some(ckpt_f) = peer2_ckpt_frame {
@@ -770,15 +783,16 @@ fn main() {
                     let _ = drv.try_send(
                         sid,
                         OutboundMessage::fast_input(encode_input_bundle(lp, &bundle), None),
+                        now,
                     );
                 }
             }
         }
         if let Some(ack0) = sess2.build_input_ack_for(0, 1) {
-            let _ = drv2.try_send(s2_to_0, encode_fast_ack_envelope(2, ack0));
+            let _ = drv2.try_send(s2_to_0, encode_fast_ack_envelope(2, ack0), now);
         }
         if let Some(ack1) = sess2.build_input_ack_for(1, 1) {
-            let _ = drv2.try_send(s2_to_1, encode_fast_ack_envelope(2, ack1));
+            let _ = drv2.try_send(s2_to_1, encode_fast_ack_envelope(2, ack1), now);
         }
         drv0.flush(now);
         drv1.flush(now);
@@ -843,8 +857,12 @@ fn main() {
         );
     }
 
-    let tel0 = drv0.telemetry(s0_to_1).unwrap();
-    let tel1 = drv1.telemetry(s1_to_0).unwrap();
+    let tel0 = drv0
+        .telemetry(s0_to_1, Timestamp::from_millis(sim_ms))
+        .unwrap();
+    let tel1 = drv1
+        .telemetry(s1_to_0, Timestamp::from_millis(sim_ms))
+        .unwrap();
     for lane_t in tel0.lanes.iter().chain(tel1.lanes.iter()) {
         assert_eq!(lane_t.software_retransmits, 0, "Zero Double-ARQ violated!");
     }

@@ -77,7 +77,7 @@ fn gns_stateful_chaos_fuzz_and_zero_double_arq() {
             },
         )
         .unwrap();
-        mux.add_driver(Box::new(srv));
+        mux.mount(srv);
 
         let mut clients = Vec::new();
         let mut bad_clients = Vec::new();
@@ -169,12 +169,13 @@ fn gns_stateful_chaos_fuzz_and_zero_double_arq() {
                             contiguous_through: Some(BeforeFrame(step)),
                             selective_bitmap: 0b1011,
                         };
-                        let _ = cli.try_send(sid, ack.into_fast_message().unwrap());
+                        let _ = cli.try_send(sid, ack.into_fast_message().unwrap(), now);
                     }
                     if step % 5 == 0 {
                         let _ = cli.try_send(
                             sid,
                             OutboundMessage::reliable_ordered(vec![idx as u8, step as u8]),
+                            now,
                         );
                     }
                     if step == 25 && idx == 5 {
@@ -207,7 +208,7 @@ fn gns_stateful_chaos_fuzz_and_zero_double_arq() {
         assert!(bad_clients.iter().all(|(_, rej)| *rej));
         assert!(delivered_fast > 0 && delivered_ordered > 0);
         for &sid in &srv_sessions {
-            let tel = mux.telemetry(sid).unwrap();
+            let tel = mux.telemetry(sid, Timestamp::ZERO).unwrap();
             for lane in &tel.lanes {
                 assert_eq!(lane.software_retransmits, 0);
             }
@@ -307,10 +308,12 @@ fn webrtc_str0m_stateful_chaos_fuzz_with_impairment() {
                         let _ = cli.try_send(
                             *csid,
                             OutboundMessage::fast_input(vec![idx as u8, (step & 0xFF) as u8], None),
+                            now,
                         );
                         let _ = cli.try_send(
                             *csid,
                             OutboundMessage::reliable_ordered(vec![0xAA, idx as u8, step as u8]),
+                            now,
                         );
                     }
                     tx_c.clear();
@@ -404,9 +407,9 @@ fn run_mixed_transport_mux_harness(per_transport: usize, bad_auth_count: usize, 
     .unwrap();
     let addr = udp_srv.local_addr().unwrap();
     let udp_key = mux.mount(udp_srv);
-    mux.add_driver(Box::new(wt_srv));
-    mux.add_driver(Box::new(ws_srv));
-    mux.add_driver(Box::new(rtc_srv));
+    mux.mount(wt_srv);
+    mux.mount(ws_srv);
+    mux.mount(rtc_srv);
 
     let t_start = Instant::now();
     let now_ts = || Timestamp::from_micros(t_start.elapsed().as_micros().max(1) as u64);
@@ -541,7 +544,7 @@ fn run_mixed_transport_mux_harness(per_transport: usize, bad_auth_count: usize, 
     );
     assert!(clients.iter().all(|c| c.sid.is_some()));
     assert_eq!(
-        mux.driver_ref(udp_key).unwrap().active_session_count(),
+        mux.driver(udp_key).unwrap().active_session_count(),
         per_transport
     );
     drop(bad_clients);
@@ -568,14 +571,14 @@ fn run_mixed_transport_mux_harness(per_transport: usize, bad_auth_count: usize, 
                     vec![0xF0, (idx & 0xFF) as u8, (t & 0xFF) as u8],
                     None,
                 );
-                let _ = c.driver.try_send(sid, fast);
+                let _ = c.driver.try_send(sid, fast, now);
                 if t % 4 == 0 {
                     let ord = OutboundMessage::reliable_ordered(vec![
                         0xC0,
                         (idx & 0xFF) as u8,
                         (t & 0xFF) as u8,
                     ]);
-                    if c.driver.try_send(sid, ord).is_ok() {
+                    if c.driver.try_send(sid, ord, now).is_ok() {
                         c.ordered_sent += 1;
                     }
                 }
@@ -593,8 +596,11 @@ fn run_mixed_transport_mux_harness(per_transport: usize, bad_auth_count: usize, 
                         *cnt += 1;
                     }
                     if msg.lane == Lane::ReliableOrdered {
-                        let _ = mux
-                            .try_send(msg.session, OutboundMessage::reliable_ordered(msg.payload));
+                        let _ = mux.try_send(
+                            msg.session,
+                            OutboundMessage::reliable_ordered(msg.payload),
+                            now,
+                        );
                     }
                 }
                 TransportEvent::Disconnected { session, .. } => {
@@ -631,8 +637,11 @@ fn run_mixed_transport_mux_harness(per_transport: usize, bad_auth_count: usize, 
         for ev in srv_evs.drain(..) {
             match ev {
                 TransportEvent::Message(msg) if msg.lane == Lane::ReliableOrdered => {
-                    let _ =
-                        mux.try_send(msg.session, OutboundMessage::reliable_ordered(msg.payload));
+                    let _ = mux.try_send(
+                        msg.session,
+                        OutboundMessage::reliable_ordered(msg.payload),
+                        now,
+                    );
                 }
                 TransportEvent::Disconnected { session, .. } => {
                     srv_sessions.remove(&session);
@@ -679,7 +688,7 @@ fn run_mixed_transport_mux_harness(per_transport: usize, bad_auth_count: usize, 
         }
     }
     for &sid in srv_sessions.keys() {
-        let tel = mux.telemetry(sid).unwrap();
+        let tel = mux.telemetry(sid, Timestamp::ZERO).unwrap();
         let caps = mux.capabilities(sid).unwrap();
         for (lane, owner) in tel.lanes.iter().zip(caps.reliability_owner) {
             if owner != ReliabilityOwner::Software {
@@ -714,7 +723,7 @@ fn run_mixed_transport_mux_harness(per_transport: usize, bad_auth_count: usize, 
         }
         std::thread::yield_now();
     }
-    assert_eq!(mux.driver_ref(udp_key).unwrap().active_session_count(), 0);
+    assert_eq!(mux.driver(udp_key).unwrap().active_session_count(), 0);
     assert!(
         srv_sessions.is_empty(),
         "server leaked {} sessions after client teardown",
@@ -1175,7 +1184,7 @@ fn soak_long_uptime_timestamps_and_high_sequence_boundaries() {
     assert_eq!(server.peer_count(), 0);
     assert!(client.session_id().is_none());
     assert!(pongs >= 5, "clock stalled: {pongs} responses");
-    let hub = server.mux().driver_ref(key).unwrap();
+    let hub = server.mux().driver(key).unwrap();
     assert_eq!(
         (hub.pending_handshake_count(), hub.active_session_count()),
         (0, 0)

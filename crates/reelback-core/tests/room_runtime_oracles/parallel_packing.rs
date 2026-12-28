@@ -30,6 +30,7 @@ impl TransportDriver for Capture {
         &mut self,
         session: SessionId,
         message: OutboundMessage,
+        now: Timestamp,
     ) -> Result<(), RejectedMessage> {
         let block = session.index.is_multiple_of(5) && self.tick % 4 == 1;
         self.packets.push((session, message.clone(), block));
@@ -39,7 +40,7 @@ impl TransportDriver for Capture {
                 error: SendError::WouldBlock,
             });
         }
-        self.inner.try_send(session, message)
+        self.inner.try_send(session, message, now)
     }
     fn capabilities(&self, s: SessionId) -> Option<TransportCapabilities> {
         self.inner.capabilities(s)
@@ -47,8 +48,8 @@ impl TransportDriver for Capture {
     fn payload_limits(&self, s: SessionId) -> Option<PayloadLimits> {
         self.inner.payload_limits(s)
     }
-    fn telemetry(&self, s: SessionId) -> Option<TransportTelemetry> {
-        self.inner.telemetry(s)
+    fn telemetry(&self, s: SessionId, now: Timestamp) -> Option<TransportTelemetry> {
+        self.inner.telemetry(s, now)
     }
     fn flush(&mut self, now: Timestamp) {
         self.inner.flush(now);
@@ -155,7 +156,7 @@ impl World {
         }
     }
     fn capture(&self) -> &Capture {
-        self.server.mux().driver_ref(self.driver).unwrap()
+        self.server.mux().driver(self.driver).unwrap()
     }
     fn step(&mut self, tick: u64) -> usize {
         let now = Timestamp::from_millis(tick * 16);
@@ -305,7 +306,7 @@ fn preparation_error_prevents_all_dispatch_and_allows_clean_retry() {
     assert!(
         server
             .mux()
-            .driver_ref(world.driver)
+            .driver(world.driver)
             .unwrap()
             .packets
             .is_empty()

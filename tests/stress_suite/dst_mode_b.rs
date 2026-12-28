@@ -91,7 +91,9 @@ pub fn run_mode_b_seed(seed: u64, ticks: u64, profile: LinkProfile) {
     let net = SimNetwork::new(seed ^ 0xB000_0002);
     let mut srv_drv = net.create_endpoint();
     let mut cli_drv = net.create_endpoint();
-    let (s_to_c, c_to_s) = net.connect_pair(&srv_drv, &cli_drv, profile, profile);
+    let (s_to_c, c_to_s) = net
+        .try_connect_pair(&srv_drv, &cli_drv, profile, profile)
+        .unwrap();
 
     let mut evs = Vec::new();
     let _ = srv_drv.poll(Timestamp::ZERO, &mut evs, PollBudget::default());
@@ -238,7 +240,7 @@ pub fn run_mode_b_seed(seed: u64, ticks: u64, profile: LinkProfile) {
 
                 let batch_id = peer.record_sent_batch(metas).unwrap();
                 pkt[batch_pos..batch_pos + 4].copy_from_slice(&batch_id.to_le_bytes());
-                let _ = srv_drv.try_send(s_to_c, OutboundMessage::fast_snapshot(pkt, None));
+                let _ = srv_drv.try_send(s_to_c, OutboundMessage::fast_snapshot(pkt, None), now);
             }
         }
 
@@ -295,8 +297,11 @@ pub fn run_mode_b_seed(seed: u64, ticks: u64, profile: LinkProfile) {
                                 let mut out = Vec::with_capacity(1 + bm.payload.len());
                                 out.push(0xB2);
                                 out.extend_from_slice(&bm.payload);
-                                let _ = cli_drv
-                                    .try_send(c_to_s, OutboundMessage::fast_input(out, None));
+                                let _ = cli_drv.try_send(
+                                    c_to_s,
+                                    OutboundMessage::fast_input(out, None),
+                                    now,
+                                );
                                 continue;
                             }
                         }
@@ -348,7 +353,8 @@ pub fn run_mode_b_seed(seed: u64, ticks: u64, profile: LinkProfile) {
                         let mut out = Vec::with_capacity(1 + bm.payload.len());
                         out.push(0xB2);
                         out.extend_from_slice(&bm.payload);
-                        let _ = cli_drv.try_send(c_to_s, OutboundMessage::fast_input(out, None));
+                        let _ =
+                            cli_drv.try_send(c_to_s, OutboundMessage::fast_input(out, None), now);
                     }
                 }
 
@@ -363,7 +369,7 @@ pub fn run_mode_b_seed(seed: u64, ticks: u64, profile: LinkProfile) {
                     let mut out = Vec::with_capacity(1 + ack.payload.len());
                     out.push(0xB2);
                     out.extend_from_slice(&ack.payload);
-                    let _ = cli_drv.try_send(c_to_s, OutboundMessage::fast_input(out, None));
+                    let _ = cli_drv.try_send(c_to_s, OutboundMessage::fast_input(out, None), now);
                 }
 
                 if let Some(m_tick) = cli_cuts.record_part(
@@ -407,7 +413,7 @@ pub fn run_mode_b_seed(seed: u64, ticks: u64, profile: LinkProfile) {
     }
 
     // Verify Zero Double-ARQ!
-    let tel = srv_drv.telemetry(s_to_c).unwrap();
+    let tel = srv_drv.telemetry(s_to_c, Timestamp::ZERO).unwrap();
     for lane in &tel.lanes {
         assert_eq!(lane.software_retransmits, 0, "zero double-ARQ violated");
     }

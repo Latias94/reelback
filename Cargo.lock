@@ -1467,6 +1467,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "reelback-driver-tokio"
+version = "0.1.0"
+dependencies = [
+ "reelback-core",
+ "tokio",
+]
+
+[[package]]
 name = "reelback-relay"
 version = "0.1.0"
 dependencies = [
@@ -1549,6 +1557,7 @@ dependencies = [
  "baryx-3d",
  "reelback-baryx",
  "reelback-core",
+ "reelback-driver-tokio",
  "reelback-wire",
  "tokio",
  "wtransport",
@@ -1581,6 +1590,7 @@ version = "0.1.0"
 dependencies = [
  "futures-util",
  "reelback-core",
+ "reelback-driver-tokio",
  "reelback-webtransport-native",
  "reelback-wire",
  "rustls",

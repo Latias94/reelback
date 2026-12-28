@@ -200,7 +200,6 @@ impl UdpConfig {
                 ReliabilityOwner::Software,
                 ReliabilityOwner::Software,
             ],
-            max_reliable_message: self.params().max_reliable_message as usize,
             encrypted: true,
             native_telemetry: true,
         }
@@ -306,8 +305,8 @@ impl UdpSessionState {
         let limits = config.limits_for(params);
         let mut reliable_cfg = config.reliable;
         reliable_cfg.max_chunk_payload = limits.preferred_bulk_chunk;
-        let mut caps = config.capabilities();
-        caps.max_reliable_message = limits.max_reliable_message;
+        let caps = config.capabilities();
+
         let bulk = ReliableLaneState::new(
             Lane::ReliableBulk,
             false,
@@ -1252,7 +1251,6 @@ pub struct UdpServerCore<A: AuthHook> {
     events: VecDeque<TransportEvent>,
     pub(crate) outbound: OutboundDatagrams,
     rx_scratch: Vec<u8>,
-    last_now: Timestamp,
 }
 
 impl<A: AuthHook> UdpServerCore<A> {
@@ -1281,7 +1279,6 @@ impl<A: AuthHook> UdpServerCore<A> {
             events: VecDeque::new(),
             outbound: OutboundDatagrams::default(),
             rx_scratch: Vec::with_capacity(rx_cap),
-            last_now: now,
         }
     }
 
@@ -1311,7 +1308,6 @@ impl<A: AuthHook> UdpServerCore<A> {
 
     /// Feeds one received UDP datagram into the Sans-IO server state machine.
     pub fn receive_datagram(&mut self, from: UdpPeerAddr, data: &[u8], now: Timestamp) {
-        self.last_now = now;
         self.cookie_secret
             .maybe_rotate(now.as_micros(), self.config.cookie_rotation_us);
         self.prune_pending_accepts(now);
@@ -1697,10 +1693,6 @@ impl<A: AuthHook> UdpServerCore<A> {
         state.last_rx_at = now;
         state.pending_auth_accept = Some(peer_id);
 
-        self.events.push_back(TransportEvent::Connecting {
-            session: session_id,
-            auth_payload: pending.auth_payload,
-        });
         self.events.push_back(TransportEvent::Connected {
             session: session_id,
             peer_id: Some(peer_id),
@@ -1842,7 +1834,6 @@ impl<A: AuthHook> TransportDriver for UdpServerCore<A> {
         events: &mut Vec<TransportEvent>,
         budget: PollBudget,
     ) -> PollOutcome {
-        self.last_now = now;
         self.cookie_secret
             .maybe_rotate(now.as_micros(), self.config.cookie_rotation_us);
         self.prune_pending_accepts(now);
@@ -1887,6 +1878,7 @@ impl<A: AuthHook> TransportDriver for UdpServerCore<A> {
         &mut self,
         session: SessionId,
         message: OutboundMessage,
+        now: Timestamp,
     ) -> Result<(), RejectedMessage> {
         let Some(sess) = self.sessions.get_mut(&session) else {
             return Err(RejectedMessage {
@@ -1894,7 +1886,7 @@ impl<A: AuthHook> TransportDriver for UdpServerCore<A> {
                 error: SendError::NotConnected,
             });
         };
-        sess.try_send(message, &self.config, self.last_now)
+        sess.try_send(message, &self.config, now)
     }
 
     fn capabilities(&self, session: SessionId) -> Option<TransportCapabilities> {
@@ -1905,14 +1897,11 @@ impl<A: AuthHook> TransportDriver for UdpServerCore<A> {
         self.sessions.get(&session).map(|s| s.limits)
     }
 
-    fn telemetry(&self, session: SessionId) -> Option<TransportTelemetry> {
-        self.sessions
-            .get(&session)
-            .map(|s| s.telemetry(self.last_now))
+    fn telemetry(&self, session: SessionId, now: Timestamp) -> Option<TransportTelemetry> {
+        self.sessions.get(&session).map(|s| s.telemetry(now))
     }
 
     fn flush(&mut self, now: Timestamp) {
-        self.last_now = now;
         for sess in self.sessions.values_mut() {
             sess.flush(now, &self.config, &mut self.outbound, &mut self.events);
         }
@@ -1961,7 +1950,6 @@ pub struct UdpClientCore {
     phase: ClientPhase,
     events: VecDeque<TransportEvent>,
     pub(crate) outbound: OutboundDatagrams,
-    last_now: Timestamp,
 }
 
 impl UdpClientCore {
@@ -2028,11 +2016,10 @@ impl UdpClientCore {
             phase,
             events,
             outbound,
-            last_now: now,
         }
     }
 
-    /// Stable local [`SessionId`] of this client session (for `TransportMux::register_outbound_session`).
+    /// Stable local [`SessionId`] of this client session (for `TransportMux::register_outbound_session_for`).
     #[inline]
     #[must_use]
     pub const fn session_id(&self) -> SessionId {
@@ -2041,7 +2028,6 @@ impl UdpClientCore {
 
     /// Feeds one received UDP datagram into the client state machine.
     pub fn receive_datagram(&mut self, from: UdpPeerAddr, data: &[u8], now: Timestamp) {
-        self.last_now = now;
         let pre_auth = !matches!(self.phase, ClientPhase::Connected(_));
         if (pre_auth || !self.config.allow_address_migration) && from != self.server_addr {
             return;
@@ -2428,7 +2414,6 @@ impl TransportDriver for UdpClientCore {
         events: &mut Vec<TransportEvent>,
         budget: PollBudget,
     ) -> PollOutcome {
-        self.last_now = now;
         self.drive_timers(now);
         if !self.outbound.blocked {
             self.flush(now);
@@ -2483,6 +2468,7 @@ impl TransportDriver for UdpClientCore {
         &mut self,
         session: SessionId,
         message: OutboundMessage,
+        now: Timestamp,
     ) -> Result<(), RejectedMessage> {
         if session != self.session_id {
             return Err(RejectedMessage {
@@ -2491,7 +2477,7 @@ impl TransportDriver for UdpClientCore {
             });
         }
         match &mut self.phase {
-            ClientPhase::Connected(sess) => sess.try_send(message, &self.config, self.last_now),
+            ClientPhase::Connected(sess) => sess.try_send(message, &self.config, now),
             ClientPhase::Closed => Err(RejectedMessage {
                 message,
                 error: SendError::Closed,
@@ -2525,18 +2511,17 @@ impl TransportDriver for UdpClientCore {
         }
     }
 
-    fn telemetry(&self, session: SessionId) -> Option<TransportTelemetry> {
+    fn telemetry(&self, session: SessionId, now: Timestamp) -> Option<TransportTelemetry> {
         if session != self.session_id {
             return None;
         }
         match &self.phase {
-            ClientPhase::Connected(sess) => Some(sess.telemetry(self.last_now)),
+            ClientPhase::Connected(sess) => Some(sess.telemetry(now)),
             _ => None,
         }
     }
 
     fn flush(&mut self, now: Timestamp) {
-        self.last_now = now;
         if let ClientPhase::Connected(sess) = &mut self.phase {
             sess.flush(now, &self.config, &mut self.outbound, &mut self.events);
         }
@@ -2626,7 +2611,7 @@ mod tests {
         assert_eq!(tightened.max_reliable_message, initial.max_reliable_message);
         assert!(sess.bulk.has_backlog());
         assert_eq!(
-            sess.caps.max_reliable_message,
+            sess.limits.max_reliable_message,
             tightened.max_reliable_message
         );
         assert!(
@@ -2650,16 +2635,17 @@ mod tests {
             .try_send(
                 id,
                 OutboundMessage::fast_input(alloc::vec![1], Some(Timestamp::ZERO)),
+                now,
             )
             .map_err(|_| WireError::OutOfBounds)?;
         client
-            .try_send(id, OutboundMessage::fast_input(alloc::vec![2], None))
+            .try_send(id, OutboundMessage::fast_input(alloc::vec![2], None), now)
             .map_err(|_| WireError::OutOfBounds)?;
         for _ in 0..128 {
             let _ = client.poll(now, &mut Vec::new(), PollBudget::default());
             assert!(client.pop_outbound().is_none());
             assert!(matches!(
-                client.try_send(id, OutboundMessage::fast_input(alloc::vec![3], None)),
+                client.try_send(id, OutboundMessage::fast_input(alloc::vec![3], None), now),
                 Err(RejectedMessage {
                     error: SendError::WouldBlock,
                     ..

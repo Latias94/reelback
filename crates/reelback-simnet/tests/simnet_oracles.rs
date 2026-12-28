@@ -12,12 +12,14 @@ fn bad_wifi_chaos_is_bit_deterministic_and_zero_software_retransmit() {
         let net = SimNetwork::new(seed);
         let mut a = net.create_endpoint();
         let mut b = net.create_endpoint();
-        let (sa, _sb) = net.connect_pair(
-            &a,
-            &b,
-            LinkProfile::bad_wifi_chaos(),
-            LinkProfile::bad_wifi_chaos(),
-        );
+        let (sa, _sb) = net
+            .try_connect_pair(
+                &a,
+                &b,
+                LinkProfile::bad_wifi_chaos(),
+                LinkProfile::bad_wifi_chaos(),
+            )
+            .unwrap();
 
         let mut evs = Vec::new();
         let _ = a.poll(Timestamp::ZERO, &mut evs, PollBudget::default());
@@ -31,6 +33,7 @@ fn bad_wifi_chaos_is_bit_deterministic_and_zero_software_retransmit() {
             a.try_send(
                 sa,
                 OutboundMessage::fast_input(tick.to_le_bytes().to_vec(), None),
+                now,
             )
             .unwrap();
             a.flush(now);
@@ -51,7 +54,7 @@ fn bad_wifi_chaos_is_bit_deterministic_and_zero_software_retransmit() {
                 received.push((m.received_at.as_micros(), m.payload.clone()));
             }
         }
-        let tel = a.telemetry(sa).unwrap();
+        let tel = a.telemetry(sa, Timestamp::ZERO).unwrap();
         // Zero Double-ARQ Gate: smart transports must NEVER report software retransmits.
         for lane_t in &tel.lanes {
             assert_eq!(lane_t.software_retransmits, 0);
@@ -72,7 +75,9 @@ fn dynamic_mtu_shrink_rejects_oversized_and_emits_limits_changed() {
     let net = SimNetwork::new(7);
     let mut a = net.create_endpoint();
     let b = net.create_endpoint();
-    let (sa, _sb) = net.connect_pair(&a, &b, LinkProfile::lan(), LinkProfile::lan());
+    let (sa, _sb) = net
+        .try_connect_pair(&a, &b, LinkProfile::lan(), LinkProfile::lan())
+        .unwrap();
 
     let mut evs = Vec::new();
     let _ = a.poll(Timestamp::ZERO, &mut evs, PollBudget::default());
@@ -90,7 +95,11 @@ fn dynamic_mtu_shrink_rejects_oversized_and_emits_limits_changed() {
     )));
 
     let err = a
-        .try_send(sa, OutboundMessage::fast_input(vec![0u8; 64], None))
+        .try_send(
+            sa,
+            OutboundMessage::fast_input(vec![0u8; 64], None),
+            Timestamp::ZERO,
+        )
         .unwrap_err();
     assert_eq!(
         err.error,
@@ -107,12 +116,14 @@ fn websocket_reliable_fallback_drops_only_replaceable_snapshots_under_backpressu
     let net = SimNetwork::new(99);
     let mut a = net.create_endpoint();
     let mut b = net.create_endpoint();
-    let (sa, _sb) = net.connect_pair(
-        &a,
-        &b,
-        LinkProfile::websocket_fallback(),
-        LinkProfile::websocket_fallback(),
-    );
+    let (sa, _sb) = net
+        .try_connect_pair(
+            &a,
+            &b,
+            LinkProfile::websocket_fallback(),
+            LinkProfile::websocket_fallback(),
+        )
+        .unwrap();
     assert_eq!(
         a.capabilities(sa).unwrap().unreliable,
         UnreliableCapability::ReliableFallback
@@ -121,23 +132,46 @@ fn websocket_reliable_fallback_drops_only_replaceable_snapshots_under_backpressu
 
     let deadline = Timestamp::from_micros(10);
     a.flush(deadline);
-    a.try_send(sa, OutboundMessage::fast_input(vec![7], Some(deadline)))
-        .unwrap();
+    a.try_send(
+        sa,
+        OutboundMessage::fast_input(vec![7], Some(deadline)),
+        deadline,
+    )
+    .unwrap();
     a.flush(Timestamp::from_micros(11));
-    a.try_send(sa, OutboundMessage::fast_input(vec![8], Some(deadline)))
-        .unwrap();
-    assert_eq!(a.telemetry(sa).unwrap().application_drops, 2);
+    a.try_send(
+        sa,
+        OutboundMessage::fast_input(vec![8], Some(deadline)),
+        Timestamp(11),
+    )
+    .unwrap();
+    assert_eq!(
+        a.telemetry(sa, Timestamp::ZERO).unwrap().application_drops,
+        2
+    );
     // Fill queue past ws_backpressure_bytes (2048 B) with a reliable control payload.
-    a.try_send(sa, OutboundMessage::reliable_ordered(vec![1u8; 2500]))
-        .unwrap();
+    a.try_send(
+        sa,
+        OutboundMessage::reliable_ordered(vec![1u8; 2500]),
+        Timestamp::ZERO,
+    )
+    .unwrap();
     // Replaceable snapshot MUST be dropped proactively without blocking inputs.
-    a.try_send(sa, OutboundMessage::fast_snapshot(vec![2u8; 512], None))
-        .unwrap();
+    a.try_send(
+        sa,
+        OutboundMessage::fast_snapshot(vec![2u8; 512], None),
+        Timestamp::ZERO,
+    )
+    .unwrap();
     // Critical player input MUST NOT be dropped!
-    a.try_send(sa, OutboundMessage::fast_input(b"INPUT_42".to_vec(), None))
-        .unwrap();
+    a.try_send(
+        sa,
+        OutboundMessage::fast_input(b"INPUT_42".to_vec(), None),
+        Timestamp::ZERO,
+    )
+    .unwrap();
 
-    let tel = a.telemetry(sa).unwrap();
+    let tel = a.telemetry(sa, Timestamp::ZERO).unwrap();
     assert_eq!(tel.application_drops, 3);
 
     a.flush(Timestamp::from_millis(10));
@@ -168,12 +202,12 @@ fn transport_mux_unifies_sim_drivers_and_preserves_lane_isolation() {
     let mut profile = LinkProfile::lan();
     profile.one_way_latency_us = 20_000;
     profile.random_loss_ppm = 0;
-    let (_sa, _sb) = net.connect_pair(&a, &b, profile, profile);
+    let (_sa, _sb) = net.try_connect_pair(&a, &b, profile, profile).unwrap();
 
     let mut mux_a = TransportMux::new();
     let mut mux_b = TransportMux::new();
-    mux_a.add_driver(Box::new(a));
-    mux_b.add_driver(Box::new(b));
+    mux_a.mount(a);
+    mux_b.mount(b);
 
     let mut ev_a = Vec::new();
     let mut ev_b = Vec::new();
@@ -191,12 +225,14 @@ fn transport_mux_unifies_sim_drivers_and_preserves_lane_isolation() {
         .try_send(
             mux_sess_a,
             OutboundMessage::fast_input(b"FAST".to_vec(), None),
+            Timestamp::ZERO,
         )
         .unwrap();
     mux_a
         .try_send(
             mux_sess_a,
             OutboundMessage::reliable_ordered(b"CTRL".to_vec()),
+            Timestamp::ZERO,
         )
         .unwrap();
     mux_a.flush(Timestamp::from_millis(1));
@@ -230,7 +266,7 @@ fn poll_budget_preserves_reliable_ordered_fifo_and_disconnect_causality() {
     let mut p = LinkProfile::lan();
     p.one_way_latency_us = 20_000;
     p.jitter_us = 0;
-    let (sa, sb) = net.connect_pair(&a, &b, p, p);
+    let (sa, sb) = net.try_connect_pair(&a, &b, p, p).unwrap();
 
     let mut evs = Vec::new();
     let _ = a.poll(Timestamp::ZERO, &mut evs, PollBudget::default());
@@ -239,12 +275,24 @@ fn poll_budget_preserves_reliable_ordered_fifo_and_disconnect_causality() {
     evs.clear();
 
     // Send 3 ReliableOrdered messages of sizes 4, 8, 2 bytes.
-    a.try_send(sa, OutboundMessage::reliable_ordered(vec![1; 4]))
-        .unwrap();
-    a.try_send(sa, OutboundMessage::reliable_ordered(vec![2; 8]))
-        .unwrap();
-    a.try_send(sa, OutboundMessage::reliable_ordered(vec![3; 2]))
-        .unwrap();
+    a.try_send(
+        sa,
+        OutboundMessage::reliable_ordered(vec![1; 4]),
+        Timestamp::ZERO,
+    )
+    .unwrap();
+    a.try_send(
+        sa,
+        OutboundMessage::reliable_ordered(vec![2; 8]),
+        Timestamp::ZERO,
+    )
+    .unwrap();
+    a.try_send(
+        sa,
+        OutboundMessage::reliable_ordered(vec![3; 2]),
+        Timestamp::ZERO,
+    )
+    .unwrap();
     a.flush(Timestamp::from_millis(1));
 
     // Poll with max_bytes=6: MUST deliver ONLY message #1 (4B) and NOT skip ahead to #3 (2B)!
@@ -283,14 +331,20 @@ fn poll_budget_preserves_reliable_ordered_fifo_and_disconnect_causality() {
     // Also verify ReliableFallback NEVER drops Lane 2 even if marked `is_replaceable_snapshot`!
     let mut c = net.create_endpoint();
     let d = net.create_endpoint();
-    let (sc, _sd) = net.connect_pair(
-        &c,
-        &d,
-        LinkProfile::websocket_fallback(),
-        LinkProfile::websocket_fallback(),
-    );
-    c.try_send(sc, OutboundMessage::reliable_ordered(vec![9; 2500]))
+    let (sc, _sd) = net
+        .try_connect_pair(
+            &c,
+            &d,
+            LinkProfile::websocket_fallback(),
+            LinkProfile::websocket_fallback(),
+        )
         .unwrap();
+    c.try_send(
+        sc,
+        OutboundMessage::reliable_ordered(vec![9; 2500]),
+        Timestamp::ZERO,
+    )
+    .unwrap();
     c.try_send(
         sc,
         OutboundMessage {
@@ -299,9 +353,13 @@ fn poll_budget_preserves_reliable_ordered_fifo_and_disconnect_causality() {
             deadline: None,
             is_replaceable_snapshot: true,
         },
+        Timestamp::ZERO,
     )
     .unwrap();
-    assert_eq!(c.telemetry(sc).unwrap().application_drops, 0);
+    assert_eq!(
+        c.telemetry(sc, Timestamp::ZERO).unwrap().application_drops,
+        0
+    );
 
     // set_link_profile shrinking MTU emits PayloadLimitsChanged consistently.
     let mut shrunk = LinkProfile::websocket_fallback();
@@ -324,38 +382,52 @@ fn fallback_limits_message_cap_and_foreign_network_rejection() {
     let foreign = SimNetwork::new(2).create_endpoint();
     let mut p = LinkProfile::websocket_fallback();
     assert!(net.try_connect_pair(&foreign, &b, p, p).is_err());
-    assert_eq!(net.connect_pair(&a, &foreign, p, p).0.index, 0);
-    let (sid, _) = net.connect_pair(&a, &b, p, p);
+    assert!(net.try_connect_pair(&a, &foreign, p, p).is_err());
+    let (sid, _) = net.try_connect_pair(&a, &b, p, p).unwrap();
     assert_eq!(sid.index, 1);
     assert!(!net.set_link_profile(&foreign, sid, LinkProfile::lan()));
     assert!(net.set_max_unreliable_payload(&foreign, sid, 1).is_none());
     a.try_send(
         sid,
         OutboundMessage::reliable_ordered(vec![1; p.max_reliable_message]),
+        Timestamp::ZERO,
     )
     .unwrap();
     assert!(matches!(
-        a.try_send(sid, OutboundMessage::fast_input(vec![0; 1201], None))
-            .unwrap_err()
-            .error,
+        a.try_send(
+            sid,
+            OutboundMessage::fast_input(vec![0; 1201], None),
+            Timestamp::ZERO
+        )
+        .unwrap_err()
+        .error,
         SendError::TooLarge { maximum: 1200, .. }
     ));
     p.max_send_queue_bytes = 32;
-    let (other, _) = net.connect_pair(&a, &b, p, p);
+    let (other, _) = net.try_connect_pair(&a, &b, p, p).unwrap();
     assert_eq!(a.payload_limits(other).unwrap().max_reliable_message, 32);
-    assert_eq!(a.capabilities(other).unwrap().max_reliable_message, 32);
+    assert_eq!(a.payload_limits(other).unwrap().max_reliable_message, 32);
     for _ in 0..reelback_simnet::MAX_QUEUED_MESSAGES {
-        a.try_send(other, OutboundMessage::reliable_bulk(vec![]))
-            .unwrap();
+        a.try_send(
+            other,
+            OutboundMessage::reliable_bulk(vec![]),
+            Timestamp::ZERO,
+        )
+        .unwrap();
     }
     assert_eq!(
-        a.try_send(other, OutboundMessage::reliable_bulk(vec![]))
-            .unwrap_err()
-            .error,
+        a.try_send(
+            other,
+            OutboundMessage::reliable_bulk(vec![]),
+            Timestamp::ZERO
+        )
+        .unwrap_err()
+        .error,
         SendError::WouldBlock
     );
     assert_eq!(
-        a.telemetry(other).unwrap().lanes[Lane::ReliableBulk.index()].queued_messages,
+        a.telemetry(other, Timestamp::ZERO).unwrap().lanes[Lane::ReliableBulk.index()]
+            .queued_messages,
         reelback_simnet::MAX_QUEUED_MESSAGES
     );
 }
@@ -370,8 +442,8 @@ fn strict_budget_skips_blocked_sessions_only() {
         jitter_us: 0,
         ..LinkProfile::lan()
     };
-    let (sa, _) = net.connect_pair(&a, &b, p, p);
-    let (sc, bc) = net.connect_pair(&c, &b, p, p);
+    let (sa, _) = net.try_connect_pair(&a, &b, p, p).unwrap();
+    let (sc, bc) = net.try_connect_pair(&c, &b, p, p).unwrap();
     let mut events = vec![];
     let zero = PollBudget {
         max_bytes: 0,
@@ -381,8 +453,12 @@ fn strict_budget_skips_blocked_sessions_only() {
     assert_eq!(events.len(), 2);
     events.clear();
     for (d, sid, len) in [(&mut a, sa, 9), (&mut c, sc, 2)] {
-        d.try_send(sid, OutboundMessage::reliable_ordered(vec![0; len]))
-            .unwrap();
+        d.try_send(
+            sid,
+            OutboundMessage::reliable_ordered(vec![0; len]),
+            Timestamp::ZERO,
+        )
+        .unwrap();
         d.flush(Timestamp::ZERO);
     }
     let t = Timestamp::from_millis(10);
@@ -396,9 +472,11 @@ fn strict_budget_skips_blocked_sessions_only() {
     );
     assert!(out.has_pending_work);
     assert_eq!(out.blocked_event_min_bytes, Some(9));
+    assert_eq!(out.next_wakeup, None);
     assert!(matches!(events.as_slice(),[TransportEvent::Message(m)] if m.session==bc));
     events.clear();
     b.disconnect(bc, reelback_core::DisconnectReason::LocalClose(0));
+    assert!(b.telemetry(bc, t).is_none());
     let _ = b.poll(t, &mut events, zero);
     assert!(matches!(events.as_slice(),[TransportEvent::Disconnected{session,..}] if *session==bc));
 }
@@ -409,7 +487,7 @@ fn fallback_toggle_refreshes_capabilities_at_unchanged_mtu() {
     let mut a = net.create_endpoint();
     let b = net.create_endpoint();
     let mut profile = LinkProfile::lan();
-    let (sid, _) = net.connect_pair(&a, &b, profile, profile);
+    let (sid, _) = net.try_connect_pair(&a, &b, profile, profile).unwrap();
     let mut events = vec![];
     let _ = a.poll(Timestamp::ZERO, &mut events, PollBudget::default());
     let mut limits = a.payload_limits(sid).unwrap();
@@ -449,12 +527,16 @@ fn ordered_tail_and_remote_termination_are_causal() {
             bandwidth_bytes_per_sec: Some(1_000),
             ..LinkProfile::lan()
         };
-        let (sa, sb) = net.connect_pair(&a, &b, p, p);
+        let (sa, sb) = net.try_connect_pair(&a, &b, p, p).unwrap();
         drain(&mut a, 0);
         drain(&mut b, 0);
         for byte in [1, 2] {
-            a.try_send(sa, OutboundMessage::reliable_ordered(vec![byte]))
-                .unwrap();
+            a.try_send(
+                sa,
+                OutboundMessage::reliable_ordered(vec![byte]),
+                Timestamp::ZERO,
+            )
+            .unwrap();
         }
         a.flush(Timestamp::ZERO);
         if abort {
@@ -462,6 +544,9 @@ fn ordered_tail_and_remote_termination_are_causal() {
         } else {
             a.disconnect(sa, DisconnectReason::LocalClose(4));
         }
+        assert!(a.capabilities(sa).is_none());
+        assert!(a.payload_limits(sa).is_none());
+        assert!(a.telemetry(sa, Timestamp(1)).is_none());
         if !abort {
             assert!(drain(&mut b, 1009).is_empty());
             // The sender can be destroyed while the remote close is in transit.
@@ -502,11 +587,15 @@ fn fractional_pacing_accumulates_and_zero_pauses() {
         jitter_us: 0,
         ..LinkProfile::lan()
     };
-    let (sa, _) = net.connect_pair(&a, &b, p, p);
+    let (sa, _) = net.try_connect_pair(&a, &b, p, p).unwrap();
     drain(&mut b, 0);
     for _ in 0..10 {
-        a.try_send(sa, OutboundMessage::reliable_ordered(vec![1]))
-            .unwrap();
+        a.try_send(
+            sa,
+            OutboundMessage::reliable_ordered(vec![1]),
+            Timestamp::ZERO,
+        )
+        .unwrap();
     }
     net.set_link_profile(
         &a,
@@ -517,9 +606,13 @@ fn fractional_pacing_accumulates_and_zero_pauses() {
         },
     );
     assert_eq!(
-        a.try_send(sa, OutboundMessage::reliable_ordered(vec![1]))
-            .unwrap_err()
-            .error,
+        a.try_send(
+            sa,
+            OutboundMessage::reliable_ordered(vec![1]),
+            Timestamp::ZERO
+        )
+        .unwrap_err()
+        .error,
         SendError::WouldBlock
     );
     a.flush(Timestamp(0));
@@ -548,21 +641,31 @@ fn burst_window_and_duplicate_budgets_follow_actual_attempts() {
         max_send_queue_bytes: 1,
         ..LinkProfile::lan()
     };
-    let (sa, _) = net.connect_pair(&a, &b, p, p);
+    let (sa, _) = net.try_connect_pair(&a, &b, p, p).unwrap();
     drain(&mut b, 0);
-    assert_eq!(a.telemetry(sa).unwrap().packet_loss_ppm, None);
+    assert_eq!(
+        a.telemetry(sa, Timestamp::ZERO).unwrap().packet_loss_ppm,
+        None
+    );
     let send = |a: &mut reelback_simnet::SimDriver| {
-        a.try_send(sa, OutboundMessage::fast_input(vec![1], None))
-            .unwrap();
+        a.try_send(
+            sa,
+            OutboundMessage::fast_input(vec![1], None),
+            Timestamp::ZERO,
+        )
+        .unwrap();
         a.flush(Timestamp::ZERO);
     };
     send(&mut a);
-    assert_eq!(a.telemetry(sa).unwrap().packet_loss_ppm, Some(1_000_000));
+    assert_eq!(
+        a.telemetry(sa, Timestamp::ZERO).unwrap().packet_loss_ppm,
+        Some(1_000_000)
+    );
     p.burst_enter_ppm = 0;
     p.duplicate_ppm = 1_000_000;
     net.set_link_profile(&a, sa, p);
     send(&mut a);
-    let tel = a.telemetry(sa).unwrap();
+    let tel = a.telemetry(sa, Timestamp::ZERO).unwrap();
     assert_eq!(tel.packet_loss_ppm, Some(500_000));
     let lane = &tel.lanes[Lane::UnreliableFast.index()];
     assert_eq!(
@@ -577,7 +680,10 @@ fn burst_window_and_duplicate_budgets_follow_actual_attempts() {
         send(&mut a);
         assert_eq!(drain(&mut b, 12000 + 6000 * i).len(), 2);
     }
-    assert_eq!(a.telemetry(sa).unwrap().packet_loss_ppm, Some(0));
+    assert_eq!(
+        a.telemetry(sa, Timestamp::ZERO).unwrap().packet_loss_ppm,
+        Some(0)
+    );
 }
 #[test]
 fn last_owner_recycles_endpoint_without_stale_delivery() {
@@ -588,7 +694,7 @@ fn last_owner_recycles_endpoint_without_stale_delivery() {
         let client = net.create_endpoint();
         assert_eq!(client.endpoint_id(), 1);
         assert_eq!(client.endpoint_generation(), generation);
-        let (sid, cid) = net.connect_pair(&server, &client, p, p);
+        let (sid, cid) = net.try_connect_pair(&server, &client, p, p).unwrap();
         assert_eq!(cid.generation, generation);
         let clone = client.clone();
         drop(client);
@@ -597,7 +703,11 @@ fn last_owner_recycles_endpoint_without_stale_delivery() {
             [TransportEvent::Connected { .. }]
         ));
         server
-            .try_send(sid, OutboundMessage::reliable_ordered(vec![1]))
+            .try_send(
+                sid,
+                OutboundMessage::reliable_ordered(vec![1]),
+                Timestamp::ZERO,
+            )
             .unwrap();
         server.flush(Timestamp::ZERO);
         drop(clone);
@@ -606,12 +716,12 @@ fn last_owner_recycles_endpoint_without_stale_delivery() {
             &drain(&mut server, 0)[..],
             [TransportEvent::Disconnected { .. }]
         ));
-        assert!(server.telemetry(sid).is_none());
+        assert!(server.telemetry(sid, Timestamp::ZERO).is_none());
     }
     let mut unseen = Vec::new();
     for _ in 0..128 {
         let client = net.create_endpoint();
-        let (sid, _) = net.connect_pair(&server, &client, p, p);
+        let (sid, _) = net.try_connect_pair(&server, &client, p, p).unwrap();
         unseen.push(sid);
     }
     let events = drain(&mut server, 0);
@@ -620,7 +730,7 @@ fn last_owner_recycles_endpoint_without_stale_delivery() {
         assert!(matches!(event, TransportEvent::Disconnected {
             session, reason: reelback_core::DisconnectReason::TransportFault(0),
         } if *session == sid));
-        assert!(server.telemetry(sid).is_none());
+        assert!(server.telemetry(sid, Timestamp::ZERO).is_none());
     }
     assert!(drain(&mut server, 100000).is_empty());
 }
@@ -631,12 +741,16 @@ fn pre_poll_drop_terminates_the_registered_mux_route_without_early_messages() {
     let local = net.create_endpoint();
     let mut peer = net.create_endpoint();
     let p = LinkProfile::lan();
-    let (sid, remote) = net.connect_pair(&local, &peer, p, p);
+    let (sid, remote) = net.try_connect_pair(&local, &peer, p, p).unwrap();
     let mut mux = TransportMux::new();
     let key = mux.mount(local);
     let route = mux.register_outbound_session_for(key, sid).unwrap();
-    peer.try_send(remote, OutboundMessage::reliable_ordered(vec![1]))
-        .unwrap();
+    peer.try_send(
+        remote,
+        OutboundMessage::reliable_ordered(vec![1]),
+        Timestamp::ZERO,
+    )
+    .unwrap();
     peer.flush(Timestamp::ZERO);
     drop(peer);
 
@@ -672,10 +786,14 @@ fn mtu_and_bandwidth_updates_preserve_the_burst_loss_sequence() {
             jitter_us: 0,
             ..LinkProfile::lan()
         };
-        let (sa, _) = net.connect_pair(&a, &b, p, p);
+        let (sa, _) = net.try_connect_pair(&a, &b, p, p).unwrap();
         let send = |a: &mut reelback_simnet::SimDriver, i| {
-            a.try_send(sa, OutboundMessage::fast_input(vec![i], None))
-                .unwrap();
+            a.try_send(
+                sa,
+                OutboundMessage::fast_input(vec![i], None),
+                Timestamp::ZERO,
+            )
+            .unwrap();
             a.flush(Timestamp::ZERO);
         };
         send(&mut a, 0);
@@ -718,18 +836,23 @@ fn duplicate_empty_messages_are_independently_bounded() {
         jitter_us: 0,
         ..LinkProfile::lan()
     };
-    let (sa, _) = net.connect_pair(&a, &b, p, p);
+    let (sa, _) = net.try_connect_pair(&a, &b, p, p).unwrap();
     drain(&mut b, 0);
     let cap = reelback_simnet::MAX_QUEUED_MESSAGES;
     let send = |a: &mut reelback_simnet::SimDriver| {
-        a.try_send(sa, OutboundMessage::fast_input(Vec::new(), None))
+        a.try_send(
+            sa,
+            OutboundMessage::fast_input(Vec::new(), None),
+            Timestamp::ZERO,
+        )
     };
     for _ in 0..cap {
         send(&mut a).unwrap();
     }
     a.flush(Timestamp::ZERO);
     assert_eq!(
-        a.telemetry(sa).unwrap().lanes[Lane::UnreliableFast.index()].queued_messages,
+        a.telemetry(sa, Timestamp::ZERO).unwrap().lanes[Lane::UnreliableFast.index()]
+            .queued_messages,
         cap
     );
     assert_eq!(send(&mut a).unwrap_err().error, SendError::WouldBlock);
@@ -745,4 +868,22 @@ fn duplicate_empty_messages_are_independently_bounded() {
     events.clear();
     let _ = b.poll(Timestamp(12000), &mut events, budget);
     assert_eq!(events.len(), cap + 1);
+}
+
+#[test]
+fn sliding_loss_runs() {
+    use reelback_simnet::LostRunTracker;
+    let mut lost = LostRunTracker::new();
+    for ok in [true, false, false, false] {
+        lost.observe(ok);
+    }
+    assert_eq!(lost.max_consecutive_lost_run(), 3);
+    for _ in 0..65 {
+        lost.observe(false);
+    }
+    assert_eq!(lost.max_consecutive_lost_run(), 64);
+    for _ in 0..64 {
+        lost.observe(true);
+    }
+    assert_eq!(lost.max_consecutive_lost_run(), 0);
 }

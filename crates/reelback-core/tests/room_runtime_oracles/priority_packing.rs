@@ -730,7 +730,7 @@ fn audit_p2_packer_binding_tiebreak_view_dedup_lifecycle_fairness_and_poll_budge
             ..ServerRoomConfig::default()
         },
     );
-    server.add_driver(Box::new(mem));
+    server.mount_driver(mem);
     let mut client = ClientRoom::new(
         connector.connect_local_client(Vec::new()),
         schemas.clone(),
@@ -788,6 +788,7 @@ fn audit_p2_packer_binding_tiebreak_view_dedup_lifecycle_fairness_and_poll_budge
         InMemoryServerDriver::new(InMemoryConfig::default(), SequentialAuthHook::default());
     let mut drv_c = drv_s.connect_local_client(Vec::new());
     let mut evs = Vec::new();
+    let _ = drv_s.poll(Timestamp::ZERO, &mut Vec::new(), PollBudget::default());
     // 0-byte Connected still passes even with max_bytes=0!
     let _ = drv_c.poll(
         Timestamp::ZERO,
@@ -802,10 +803,11 @@ fn audit_p2_packer_binding_tiebreak_view_dedup_lifecycle_fairness_and_poll_budge
         .try_send(
             drv_c.session_id(),
             OutboundMessage::fast_input(vec![1, 2, 3, 4], None),
+            Timestamp::ZERO,
         )
         .unwrap();
     evs.clear();
-    // Drain Connecting + Connected (0 bytes) first, then verify 4-byte Message is blocked at max_bytes=2!
+    // Verify 4-byte Message is blocked at max_bytes=2!
     let outcome = drv_s.poll(
         Timestamp::ZERO,
         &mut evs,

@@ -194,7 +194,6 @@ impl fmt::Display for GnsError {
 
 struct PendingGnsAccept {
     peer_id: PeerId,
-    auth_payload: Vec<u8>,
     neg_rel: usize,
     neg_unrel: usize,
     ok_frame: Vec<u8>,
@@ -245,7 +244,6 @@ impl GnsSession {
     }
 
     fn negotiate(&mut self, reliable: usize, fast: usize, wire_mtu: Option<usize>) {
-        self.capabilities.max_reliable_message = reliable;
         self.limits.max_reliable_message = reliable;
         self.limits.preferred_bulk_chunk = self.limits.preferred_bulk_chunk.min(reliable);
         self.negotiated_unreliable_ceiling = fast;
@@ -265,7 +263,6 @@ pub struct GnsTransportDriver<B: GnsSocketBackend> {
     pending_events: VecDeque<TransportEvent>,
     raw_scratch: Vec<GnsInboundFrame>,
     replay: VecDeque<(SessionId, u16, Vec<u8>)>,
-    last_now: Timestamp,
 }
 
 impl<B: GnsSocketBackend> GnsTransportDriver<B> {
@@ -287,7 +284,6 @@ impl<B: GnsSocketBackend> GnsTransportDriver<B> {
             pending_events: VecDeque::new(),
             raw_scratch: Vec::new(),
             replay: VecDeque::new(),
-            last_now: Timestamp::ZERO,
         })
     }
 
@@ -315,7 +311,6 @@ impl<B: GnsSocketBackend> GnsTransportDriver<B> {
             pending_events: VecDeque::new(),
             raw_scratch: Vec::new(),
             replay: VecDeque::new(),
-            last_now: Timestamp::ZERO,
         })
     }
 
@@ -357,7 +352,7 @@ impl<B: GnsSocketBackend> GnsTransportDriver<B> {
             .alloc_unused(|i| self.sessions.keys().any(|s| s.index == i))
     }
 
-    fn capabilities_for(max_reliable_message: usize) -> TransportCapabilities {
+    fn capabilities_for() -> TransportCapabilities {
         TransportCapabilities {
             unreliable: UnreliableCapability::Datagram,
             bulk: BulkCapability::ReliableOrdered,
@@ -366,7 +361,6 @@ impl<B: GnsSocketBackend> GnsTransportDriver<B> {
                 ReliabilityOwner::Native,
                 ReliabilityOwner::Native,
             ],
-            max_reliable_message,
             encrypted: true,
             native_telemetry: true,
         }
@@ -523,10 +517,6 @@ impl<B: GnsSocketBackend> GnsTransportDriver<B> {
                     sess.negotiate(accepted.neg_rel, accepted.neg_unrel, effective_unrel_opt);
                     let caps = sess.capabilities;
                     let limits = sess.limits;
-                    self.queue_event(TransportEvent::Connecting {
-                        session: sid,
-                        auth_payload: accepted.auth_payload,
-                    });
                     self.queue_event(TransportEvent::Connected {
                         session: sid,
                         peer_id: Some(accepted.peer_id),
@@ -704,7 +694,7 @@ impl<B: GnsSocketBackend> GnsTransportDriver<B> {
                                 early_bytes: 0,
                                 pending_server_accept: None,
                             },
-                            capabilities: Self::capabilities_for(self.config.max_reliable_message),
+                            capabilities: Self::capabilities_for(),
                             negotiated_unreliable_ceiling: self.config.max_unreliable_payload,
                             limits,
                             tx_bytes: 0,
@@ -873,7 +863,6 @@ impl<B: GnsSocketBackend> GnsTransportDriver<B> {
                     {
                         *pending_server_accept = Some(PendingGnsAccept {
                             peer_id,
-                            auth_payload: req.auth_payload,
                             neg_rel,
                             neg_unrel,
                             ok_frame,
@@ -1025,7 +1014,6 @@ impl<B: GnsSocketBackend> TransportDriver for GnsTransportDriver<B> {
         events: &mut Vec<TransportEvent>,
         budget: PollBudget,
     ) -> PollOutcome {
-        self.last_now = self.last_now.max(now);
         let backend_had_more = self.pump_backend(now);
 
         let sids: Vec<SessionId> = self.sessions.keys().copied().collect();
@@ -1068,10 +1056,8 @@ impl<B: GnsSocketBackend> TransportDriver for GnsTransportDriver<B> {
             TransportEvent::session_id,
             TransportEvent::budget_bytes,
             |ev| {
-                if matches!(
-                    ev,
-                    TransportEvent::Connecting { .. } | TransportEvent::Connected { .. }
-                ) && let Some(session) = self.sessions.get_mut(&ev.session_id())
+                if matches!(ev, TransportEvent::Connected { .. })
+                    && let Some(session) = self.sessions.get_mut(&ev.session_id())
                 {
                     session.lifecycle_delivered = true;
                     session.connected_delivered |= matches!(ev, TransportEvent::Connected { .. });
@@ -1123,6 +1109,7 @@ impl<B: GnsSocketBackend> TransportDriver for GnsTransportDriver<B> {
         &mut self,
         session: SessionId,
         message: OutboundMessage,
+        now: Timestamp,
     ) -> Result<(), RejectedMessage> {
         let Some(sess) = self.sessions.get_mut(&session) else {
             return Err(RejectedMessage {
@@ -1156,7 +1143,7 @@ impl<B: GnsSocketBackend> TransportDriver for GnsTransportDriver<B> {
                 },
             });
         }
-        if message.lane == Lane::UnreliableFast && message.is_expired(self.last_now) {
+        if message.lane == Lane::UnreliableFast && message.is_expired(now) {
             sess.application_drops = sess.application_drops.saturating_add(1);
             return Ok(());
         }
@@ -1214,7 +1201,7 @@ impl<B: GnsSocketBackend> TransportDriver for GnsTransportDriver<B> {
             .map(|s| s.limits)
     }
 
-    fn telemetry(&self, session: SessionId) -> Option<TransportTelemetry> {
+    fn telemetry(&self, session: SessionId, now: Timestamp) -> Option<TransportTelemetry> {
         let sess = self
             .sessions
             .get(&session)
@@ -1240,7 +1227,7 @@ impl<B: GnsSocketBackend> TransportDriver for GnsTransportDriver<B> {
             }
         }
         Some(TransportTelemetry {
-            sampled_at: self.last_now,
+            sampled_at: now,
             smoothed_rtt_us: quick
                 .and_then(|q| q.ping_ms)
                 .map(|ms| u64::from(ms) * 1_000),
@@ -1255,8 +1242,7 @@ impl<B: GnsSocketBackend> TransportDriver for GnsTransportDriver<B> {
         })
     }
 
-    fn flush(&mut self, now: Timestamp) {
-        self.last_now = self.last_now.max(now);
+    fn flush(&mut self, _: Timestamp) {
         for sess in self.sessions.values() {
             if matches!(sess.lifecycle, PeerLifecycle::Connected) {
                 self.backend.flush_connection(sess.handle);

@@ -149,6 +149,7 @@ struct Peer<I> {
 /// with a fresh shared seed. A fresh reset that repeats the basis closes existing
 /// connections with [`DisconnectReason::LocalClose`] code 409.
 pub struct ArenaRoom<D, B: RollbackBackend, P, E = (), T = NoopTelemetrySink> {
+    frame_time: Timestamp,
     driver: D,
     session: RollbackSession<B::Snapshot, B::Input, E>,
     synced_timeline_gen: u64,
@@ -213,6 +214,7 @@ where
         let synced_timeline_gen = session.timeline_generation();
         let synced_basis = session.basis();
         Self {
+            frame_time: Timestamp::ZERO,
             driver,
             session,
             synced_timeline_gen,
@@ -281,6 +283,7 @@ where
             .try_send(
                 session_id,
                 crate::room::build_app_outbound_message(lane, payload),
+                self.frame_time,
             )
             .map_err(|r| r.error)
     }
@@ -310,7 +313,11 @@ where
                 report(
                     id,
                     self.driver
-                        .try_send(id, crate::room::build_app_outbound_message(lane, payload))
+                        .try_send(
+                            id,
+                            crate::room::build_app_outbound_message(lane, payload),
+                            self.frame_time,
+                        )
                         .map_err(|r| r.error),
                 );
             }
@@ -514,6 +521,7 @@ where
         budget: PollBudget,
         out: &mut Vec<ArenaRoomEvent<B::Error>>,
     ) -> PollOutcome {
+        self.frame_time = now;
         self.sync_session_timeline();
         self.retry_future();
         out.append(&mut self.deferred);
@@ -576,6 +584,7 @@ where
     }
 
     fn send_ack(
+        now: Timestamp,
         session: &RollbackSession<B::Snapshot, B::Input, E>,
         driver: &mut D,
         id: SessionId,
@@ -592,7 +601,9 @@ where
             ];
             bytes.extend_from_slice(&session.input_window_origin().get().to_le_bytes());
             bytes.extend_from_slice(&msg.payload);
-            if let Err(rejected) = driver.try_send(id, OutboundMessage::fast_input(bytes, None)) {
+            if let Err(rejected) =
+                driver.try_send(id, OutboundMessage::fast_input(bytes, None), now)
+            {
                 out.push(ArenaRoomEvent::AckRejected(id, rejected.error));
             }
         }
@@ -637,6 +648,7 @@ where
             }
             if inserted {
                 Self::send_ack(
+                    self.frame_time,
                     &self.session,
                     &mut self.driver,
                     id,
@@ -739,10 +751,26 @@ where
                         .disconnect(id, DisconnectReason::TransportFault(fault));
                     return;
                 }
-                Self::send_ack(&self.session, &mut self.driver, id, player, epoch, out);
+                Self::send_ack(
+                    self.frame_time,
+                    &self.session,
+                    &mut self.driver,
+                    id,
+                    player,
+                    epoch,
+                    out,
+                );
             }
             WIRE_TAG_ARENA_ACK_PING if rest == epoch.to_le_bytes() => {
-                Self::send_ack(&self.session, &mut self.driver, id, peer.player, epoch, out);
+                Self::send_ack(
+                    self.frame_time,
+                    &self.session,
+                    &mut self.driver,
+                    id,
+                    peer.player,
+                    epoch,
+                    out,
+                );
             }
             WIRE_TAG_ARENA_INPUT_ACK => {
                 let Some((origin, rest)) = rest.split_first_chunk() else {
@@ -857,6 +885,7 @@ where
             self.abort.get_or_insert(abort);
             return Err(ArenaRoomError::RollbackAborted);
         }
+        self.frame_time = now;
         let result = self.advance(backend, local_input, RollbackSession::execute_advance);
         self.driver.flush(now);
         result
@@ -873,6 +902,7 @@ where
     where
         B: crate::EffectfulBackend<E>,
     {
+        self.frame_time = now;
         let result = self.advance(
             backend,
             local_input,
@@ -1040,7 +1070,11 @@ where
                 }
                 let (packet, last) = encode_bundle(sender, epoch, &frames, mtu)?;
                 self.driver
-                    .try_send(id, OutboundMessage::fast_input(packet, None))
+                    .try_send(
+                        id,
+                        OutboundMessage::fast_input(packet, None),
+                        self.frame_time,
+                    )
                     .map_err(|r| ArenaRoomError::Send(r.error))?;
                 if is_reliable_fallback {
                     peer.ack.mark_reliable_sent(last);
@@ -1054,7 +1088,7 @@ where
                 ping.extend_from_slice(&epoch.to_le_bytes());
                 if self
                     .driver
-                    .try_send(id, OutboundMessage::fast_input(ping, None))
+                    .try_send(id, OutboundMessage::fast_input(ping, None), self.frame_time)
                     .is_ok()
                 {
                     peer.mtu_probe = Some((frame, attempts + 1));
@@ -1086,7 +1120,11 @@ where
                 bytes.extend_from_slice(&entry.cumulative_prefix);
                 if self
                     .driver
-                    .try_send(id, OutboundMessage::fast_input(bytes, None))
+                    .try_send(
+                        id,
+                        OutboundMessage::fast_input(bytes, None),
+                        self.frame_time,
+                    )
                     .is_ok()
                 {
                     peer.last_digest = Some(entry.tick);

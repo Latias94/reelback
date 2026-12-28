@@ -1920,6 +1920,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "reelback-driver-tokio"
+version = "0.1.0"
+dependencies = [
+ "reelback-core",
+ "tokio",
+]
+
+[[package]]
 name = "reelback-simnet"
 version = "0.1.0"
 dependencies = [
@@ -1966,6 +1974,7 @@ name = "reelback-webtransport-native"
 version = "0.1.0"
 dependencies = [
  "reelback-core",
+ "reelback-driver-tokio",
  "reelback-wire",
  "tokio",
  "wtransport",
@@ -1985,6 +1994,7 @@ version = "0.1.0"
 dependencies = [
  "futures-util",
  "reelback-core",
+ "reelback-driver-tokio",
  "reelback-wire",
  "rustls",
  "rustls-native-certs",

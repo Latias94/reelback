@@ -95,13 +95,12 @@ fn main() {
                             OutboundMessage::reliable_ordered(msg.payload)
                         }
                     };
-                    let _ = wt_server.try_send(msg.session, reply);
+                    let _ = wt_server.try_send(msg.session, reply, now);
                 }
                 TransportEvent::Disconnected { .. } => {
                     saw_disconnect = true;
                 }
-                TransportEvent::Connecting { .. } | TransportEvent::PayloadLimitsChanged { .. } => {
-                }
+                TransportEvent::PayloadLimitsChanged { .. } => {}
             }
         }
         wt_server.flush(now);

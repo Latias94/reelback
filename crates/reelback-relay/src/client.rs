@@ -138,6 +138,7 @@ pub enum RelayClientEvent {
 
 /// Mode C client over one connection to a room relay.
 pub struct RelayClient<D> {
+    frame_time: Timestamp,
     driver: D,
     session_id: Option<SessionId>,
     topology_epoch: u32,
@@ -160,6 +161,7 @@ impl<D: TransportDriver> RelayClient<D> {
     /// Starts listening for the driver's Connected event.
     pub fn new(driver: D) -> Self {
         Self {
+            frame_time: Timestamp::ZERO,
             driver,
             session_id: None,
             topology_epoch: 0,
@@ -269,7 +271,7 @@ impl<D: TransportDriver> RelayClient<D> {
             OutboundMessage::fast_input(bytes, None)
         };
         self.driver
-            .try_send(session, out)
+            .try_send(session, out, self.frame_time)
             .map_err(|r| RelayClientError::Send(r.error))
     }
 
@@ -364,7 +366,11 @@ impl<D: TransportDriver> RelayClient<D> {
             .session_id
             .ok_or(RelayClientError::Send(SendError::NotConnected))?;
         self.driver
-            .try_send(session, OutboundMessage::fast_input(bytes, None))
+            .try_send(
+                session,
+                OutboundMessage::fast_input(bytes, None),
+                self.frame_time,
+            )
             .map_err(|r| RelayClientError::Send(r.error))?;
         self.sent.insert(entity, (epoch, seq));
         Ok(())
@@ -418,6 +424,7 @@ impl<D: TransportDriver> RelayClient<D> {
         out: &mut Vec<RelayClientEvent>,
     ) -> PollOutcome {
         let mut events = core::mem::take(&mut self.event_scratch);
+        self.frame_time = now;
         let mut outcome = self.driver.poll(now, &mut events, budget);
         for event in events.drain(..) {
             match event {

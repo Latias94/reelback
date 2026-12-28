@@ -38,7 +38,7 @@ skip = [
 deny = [
     # `js-sys` is listed because `cargo-deny` with `all-features = true` sees `js-sys`'s optional
     # feature edge to `tokio`; `tools/check_boundaries.py` enforces per-crate `cargo tree` isolation.
-    { name = "tokio", wrappers = ["reelback-webtransport-native", "reelback-ws", "reelback-stress", "wtransport", "quinn", "tokio-tungstenite", "tokio-rustls", "js-sys"], reason = "Keep reelback core crates Sans-IO and runtime-free (ADR-0001)" },
+    { name = "tokio", wrappers = ["reelback-driver-tokio", "reelback-webtransport-native", "reelback-ws", "reelback-stress", "wtransport", "quinn", "tokio-tungstenite", "tokio-rustls", "js-sys"], reason = "Keep reelback core crates Sans-IO and runtime-free (ADR-0001)" },
     { name = "str0m", wrappers = ["reelback-webrtc"], reason = "Keep WebRTC ICE/DTLS/SCTP engine isolated in reelback-webrtc (ADR-0001)" },
     { name = "web-sys", wrappers = ["reelback-webtransport-web"], reason = "Keep browser Web APIs isolated in dedicated -web transport crates (ADR-0001)" },
     { name = "bevy_ecs", reason = "Keep reelback ECS-agnostic (ADR-0001)" },

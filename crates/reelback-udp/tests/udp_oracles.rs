@@ -386,6 +386,7 @@ fn anti_replay_window_and_unauthenticated_high_seq_dos_defense() {
         .try_send(
             client_sid,
             OutboundMessage::fast_input(b"pkt-1".to_vec(), None),
+            Timestamp::ZERO,
         )
         .unwrap();
     client.flush(Timestamp::from_millis(50));
@@ -477,12 +478,14 @@ fn three_lane_isolation_kcp_fast_retransmit_and_lazy_bulk_recovery() {
         .try_send(
             client_sid,
             OutboundMessage::fast_snapshot(b"stale".to_vec(), Some(Timestamp::from_millis(50))),
+            Timestamp::ZERO,
         )
         .unwrap();
     client
         .try_send(
             client_sid,
             OutboundMessage::fast_input(b"fresh-input".to_vec(), Some(Timestamp::from_millis(500))),
+            Timestamp::ZERO,
         )
         .unwrap();
     let bulk_payload: Vec<u8> = (0..(24 * 1024)).map(|i| ((i * 31) & 0xFF) as u8).collect();
@@ -490,6 +493,7 @@ fn three_lane_isolation_kcp_fast_retransmit_and_lazy_bulk_recovery() {
         .try_send(
             client_sid,
             OutboundMessage::reliable_bulk(bulk_payload.clone()),
+            Timestamp::ZERO,
         )
         .unwrap();
     for idx in 0u32..6 {
@@ -497,6 +501,7 @@ fn three_lane_isolation_kcp_fast_retransmit_and_lazy_bulk_recovery() {
             .try_send(
                 client_sid,
                 OutboundMessage::reliable_ordered(format!("ordered-{idx}").into_bytes()),
+                Timestamp::ZERO,
             )
             .unwrap();
     }
@@ -537,7 +542,7 @@ fn three_lane_isolation_kcp_fast_retransmit_and_lazy_bulk_recovery() {
     }
 
     // Expired fast snapshot dropped; Lane 0 NEVER retransmitted.
-    let c_tel = client.telemetry(client_sid).unwrap();
+    let c_tel = client.telemetry(client_sid, Timestamp::ZERO).unwrap();
     assert_eq!(c_tel.application_drops, 1);
     assert_eq!(c_tel.lanes[0].software_retransmits, 0);
     assert!(c_tel.lanes[1].software_retransmits + c_tel.lanes[2].software_retransmits > 0);
@@ -558,7 +563,7 @@ fn three_lane_isolation_kcp_fast_retransmit_and_lazy_bulk_recovery() {
         ]
     );
     assert!(!received_fast.iter().any(|p| p == b"stale"));
-    assert!(server.telemetry(server_sid).is_some());
+    assert!(server.telemetry(server_sid, Timestamp::ZERO).is_some());
 }
 
 fn connected_session(events: &[TransportEvent]) -> Option<SessionId> {
@@ -720,7 +725,7 @@ fn real_os_udp_socket_loopback_and_transport_mux_interop() {
     let server_addr: SocketAddr = server.local_addr().expect("local_addr");
 
     let mut mux = TransportMux::new();
-    let _driver_idx = mux.add_driver(Box::new(server));
+    let _driver_idx = mux.mount(server);
 
     let mut client =
         UdpClientDriver::connect(server_addr, psk, b"loopback-client".to_vec(), cfg, now())
@@ -768,17 +773,20 @@ fn real_os_udp_socket_loopback_and_transport_mux_interop() {
         .try_send(
             client_sid,
             OutboundMessage::fast_input(b"hello-fast".to_vec(), None),
+            now(),
         )
         .unwrap();
     client
         .try_send(
             client_sid,
             OutboundMessage::reliable_ordered(b"hello-ordered".to_vec()),
+            now(),
         )
         .unwrap();
     mux.try_send(
         server_sid,
         OutboundMessage::reliable_bulk(vec![0xABu8; 4096]),
+        now(),
     )
     .unwrap();
 
@@ -953,18 +961,21 @@ fn audit_p0_post_disconnect_replay_blocked_and_ordered_hol_never_deadlocks() {
         .try_send(
             client_sid,
             OutboundMessage::reliable_ordered(vec![0x11; 128]),
+            Timestamp::ZERO,
         )
         .unwrap();
     client
         .try_send(
             client_sid,
             OutboundMessage::reliable_ordered(vec![0x22; 128]),
+            Timestamp::ZERO,
         )
         .unwrap();
     client
         .try_send(
             client_sid,
             OutboundMessage::reliable_ordered(vec![0x33; 128]),
+            Timestamp::ZERO,
         )
         .unwrap();
 
@@ -1141,13 +1152,25 @@ fn ordered_multipart_never_silently_evicts_past_bulk_ttl_and_enforces_unified_bu
     let m2 = vec![0xB2u8; 600];
     let m3 = vec![0xC3u8; 600];
     client
-        .try_send(client_sid, OutboundMessage::reliable_ordered(m1.clone()))
+        .try_send(
+            client_sid,
+            OutboundMessage::reliable_ordered(m1.clone()),
+            Timestamp::ZERO,
+        )
         .unwrap();
     client
-        .try_send(client_sid, OutboundMessage::reliable_ordered(m2.clone()))
+        .try_send(
+            client_sid,
+            OutboundMessage::reliable_ordered(m2.clone()),
+            Timestamp::ZERO,
+        )
         .unwrap();
     client
-        .try_send(client_sid, OutboundMessage::reliable_ordered(m3.clone()))
+        .try_send(
+            client_sid,
+            OutboundMessage::reliable_ordered(m3.clone()),
+            Timestamp::ZERO,
+        )
         .unwrap();
 
     // Drop the very first data packet (carrying msg 1 chunks) so msg 2 partial/complete sits
@@ -1343,10 +1366,18 @@ fn audit_p1_asymmetric_mtu_clamps_tx_coalescing_and_chunk_size() {
     // Queue two 300B fast datagrams in the same tick (must NOT coalesce past 512B wire limit!)
     // plus a 2048B ordered and 2048B bulk transfer.
     client
-        .try_send(csid, OutboundMessage::fast_input(vec![0xA1; 300], None))
+        .try_send(
+            csid,
+            OutboundMessage::fast_input(vec![0xA1; 300], None),
+            Timestamp::ZERO,
+        )
         .unwrap();
     client
-        .try_send(csid, OutboundMessage::fast_input(vec![0xB2; 300], None))
+        .try_send(
+            csid,
+            OutboundMessage::fast_input(vec![0xB2; 300], None),
+            Timestamp::ZERO,
+        )
         .unwrap();
     let ordered_blob: Vec<u8> = (0..2048).map(|i| (i & 0xFF) as u8).collect();
     let bulk_blob: Vec<u8> = (0..2048).map(|i| ((i * 3) & 0xFF) as u8).collect();
@@ -1354,10 +1385,15 @@ fn audit_p1_asymmetric_mtu_clamps_tx_coalescing_and_chunk_size() {
         .try_send(
             csid,
             OutboundMessage::reliable_ordered(ordered_blob.clone()),
+            Timestamp::ZERO,
         )
         .unwrap();
     client
-        .try_send(csid, OutboundMessage::reliable_bulk(bulk_blob.clone()))
+        .try_send(
+            csid,
+            OutboundMessage::reliable_bulk(bulk_blob.clone()),
+            Timestamp::ZERO,
+        )
         .unwrap();
 
     sev.clear();
@@ -1501,7 +1537,11 @@ fn audit_p1_kcp_second_fast_retransmit_works_on_multichunk_transfer() {
     // 100 KiB > 64-chunk ARQ window (`next_chunk_seq` advances past 95 immediately on enqueue).
     let big_blob: Vec<u8> = (0..(100 * 1024)).map(|i| ((i * 7) & 0xFF) as u8).collect();
     client
-        .try_send(csid, OutboundMessage::reliable_bulk(big_blob.clone()))
+        .try_send(
+            csid,
+            OutboundMessage::reliable_bulk(big_blob.clone()),
+            Timestamp::ZERO,
+        )
         .unwrap();
 
     // Drop the 1st c2s data packet (contains chunk 1) AND drop the 1st fast-retransmit packet
@@ -1513,11 +1553,11 @@ fn audit_p1_kcp_second_fast_retransmit_works_on_multichunk_transfer() {
     for step in 6u64..80 {
         let now = Timestamp::from_millis(step * 5);
         let prior_retx = client
-            .telemetry(csid)
+            .telemetry(csid, now)
             .map_or(0, |t| t.lanes[1].software_retransmits);
         let _ = client.poll(now, &mut cev, PollBudget::default());
         let after_retx = client
-            .telemetry(csid)
+            .telemetry(csid, now)
             .map_or(0, |t| t.lanes[1].software_retransmits);
         let is_first_fast_batch = prior_retx == 0 && after_retx >= 1 && !dropped_first_fast;
         let mut first_in_batch = true;
@@ -1543,7 +1583,7 @@ fn audit_p1_kcp_second_fast_retransmit_works_on_multichunk_transfer() {
     }
     assert!(dropped_initial && dropped_first_fast);
     let final_retx = client
-        .telemetry(csid)
+        .telemetry(csid, Timestamp::ZERO)
         .map_or(0, |t| t.lanes[1].software_retransmits);
     assert!(
         final_retx >= 2,
@@ -1610,7 +1650,11 @@ fn m7_gns_pacer_throttles_bulk_burst_while_lane0_bypasses_zero_stall() {
     let csid = client.session_id();
     let bulk_blob: Vec<u8> = (0..(24 * 1024)).map(|i| ((i * 5) & 0xFF) as u8).collect();
     client
-        .try_send(csid, OutboundMessage::reliable_bulk(bulk_blob.clone()))
+        .try_send(
+            csid,
+            OutboundMessage::reliable_bulk(bulk_blob.clone()),
+            Timestamp::ZERO,
+        )
         .unwrap();
 
     // First paced flush at t=100ms MUST NOT blast all 23 chunks at once (GNS 1-MTU burst cap).
@@ -1644,7 +1688,7 @@ fn m7_gns_pacer_throttles_bulk_burst_while_lane0_bypasses_zero_stall() {
         if step <= 10 {
             let tag_bytes = (step as u32).to_le_bytes().to_vec();
             client
-                .try_send(csid, OutboundMessage::fast_input(tag_bytes, None))
+                .try_send(csid, OutboundMessage::fast_input(tag_bytes, None), now)
                 .unwrap();
             client.flush(now);
             fast_sent += 1;
@@ -1680,7 +1724,7 @@ fn m7_gns_pacer_throttles_bulk_burst_while_lane0_bypasses_zero_stall() {
         "24 KiB paced bulk transfer must complete cleanly"
     );
     let tel = client
-        .telemetry(csid)
+        .telemetry(csid, Timestamp::ZERO)
         .expect("connected client must expose telemetry");
     assert_eq!(tel.estimated_bandwidth_bps, Some(64 * 1024 * 8));
     assert!(
@@ -1743,10 +1787,15 @@ fn m7_blackhole_mtu_shrinks_and_refragments_inflight_ordered_and_bulk() {
         .try_send(
             csid,
             OutboundMessage::reliable_ordered(ordered_blob.clone()),
+            Timestamp::ZERO,
         )
         .unwrap();
     client
-        .try_send(csid, OutboundMessage::reliable_bulk(bulk_blob.clone()))
+        .try_send(
+            csid,
+            OutboundMessage::reliable_bulk(bulk_blob.clone()),
+            Timestamp::ZERO,
+        )
         .unwrap();
 
     sev.clear();
@@ -1872,7 +1921,7 @@ fn m7_str0m_delay_bloat_triggers_gentle_backoff_and_telemetry() {
     }
     let csid = client.session_id();
     let initial_bps = client
-        .telemetry(csid)
+        .telemetry(csid, Timestamp::from_millis(590))
         .and_then(|t| t.estimated_bandwidth_bps)
         .unwrap();
     assert_eq!(initial_bps, 400_000 * 8);
@@ -1881,7 +1930,11 @@ fn m7_str0m_delay_bloat_triggers_gentle_backoff_and_telemetry() {
     // while sending a 32 KiB Bulk burst.
     let blob: Vec<u8> = (0..(32 * 1024)).map(|i| (i & 0xFF) as u8).collect();
     client
-        .try_send(csid, OutboundMessage::reliable_bulk(blob))
+        .try_send(
+            csid,
+            OutboundMessage::reliable_bulk(blob),
+            Timestamp::from_millis(590),
+        )
         .unwrap();
 
     for step in 60u64..160 {
@@ -1897,7 +1950,9 @@ fn m7_str0m_delay_bloat_triggers_gentle_backoff_and_telemetry() {
         }
     }
 
-    let tel = client.telemetry(csid).unwrap();
+    let tel = client
+        .telemetry(csid, Timestamp::from_millis(1590))
+        .unwrap();
     assert!(
         tel.queue_delay_us.unwrap_or(0) >= 25_000,
         "expected queue_delay_us >= 25ms under router bloat, got {:?}",
@@ -1960,7 +2015,7 @@ fn m7_audit_p0_full_cwnd_next_wakeup_is_strictly_future_zero_spin() {
     // Enqueue 32 KiB Bulk so pending_chunks stays non-empty once cwnd (4*MTU = 4800 B) fills!
     let blob = vec![0x5Au8; 32 * 1024];
     client
-        .try_send(csid, OutboundMessage::reliable_bulk(blob))
+        .try_send(csid, OutboundMessage::reliable_bulk(blob), Timestamp::ZERO)
         .unwrap();
 
     // Advance in 20ms steps while dropping all S2C ACKs until cwnd is saturated.
@@ -1970,7 +2025,7 @@ fn m7_audit_p0_full_cwnd_next_wakeup_is_strictly_future_zero_spin() {
         // Drain C2S packets without delivering ACKs back so `unacked_bytes` stays >= cwnd.
         let _ = client.poll(now, &mut cev, PollBudget::default());
         let sent = client.drain_outbound().len();
-        let tel = client.telemetry(csid).unwrap();
+        let tel = client.telemetry(csid, now).unwrap();
         let unacked = tel.lanes[1].unacked_bytes.unwrap_or(0);
         let queued = tel.lanes[1].queued_bytes;
         if sent == 0 && unacked >= 4000 && queued > unacked {
@@ -2047,10 +2102,15 @@ fn m7_audit_p0_blackhole_same_part_count_1000b_and_delayed_tail_ack_never_deadlo
         .try_send(
             csid,
             OutboundMessage::reliable_ordered(ordered_1000.clone()),
+            Timestamp::ZERO,
         )
         .unwrap();
     client
-        .try_send(csid, OutboundMessage::reliable_bulk(bulk_1000.clone()))
+        .try_send(
+            csid,
+            OutboundMessage::reliable_bulk(bulk_1000.clone()),
+            Timestamp::ZERO,
+        )
         .unwrap();
 
     sev.clear();
@@ -2107,7 +2167,7 @@ fn m7_audit_p0_blackhole_same_part_count_1000b_and_delayed_tail_ack_never_deadlo
         ),
         "1000 B ReliableBulk must survive equal-naive-part-count blackhole + delayed tail ACK"
     );
-    let tel = client.telemetry(csid).unwrap();
+    let tel = client.telemetry(csid, Timestamp::ZERO).unwrap();
     assert_eq!(tel.lanes[1].queued_bytes, 0);
     assert_eq!(tel.lanes[2].queued_bytes, 0);
 }
@@ -2159,7 +2219,11 @@ fn m7_audit_p0_head_with_180_queued_rpcs_and_oversized_fast_tx_survive_blackhole
     let csid = client.session_id();
     let head_blob: Vec<u8> = (0..2500).map(|i| ((i * 7 + 2) & 0xFF) as u8).collect();
     client
-        .try_send(csid, OutboundMessage::reliable_ordered(head_blob.clone()))
+        .try_send(
+            csid,
+            OutboundMessage::reliable_ordered(head_blob.clone()),
+            Timestamp::ZERO,
+        )
         .unwrap();
     // Queue 150 small RPCs behind the oversized head (> max_ordered_window=64!).
     for idx in 1u32..=150 {
@@ -2167,6 +2231,7 @@ fn m7_audit_p0_head_with_180_queued_rpcs_and_oversized_fast_tx_survive_blackhole
             .try_send(
                 csid,
                 OutboundMessage::reliable_ordered(format!("rpc-{idx}").into_bytes()),
+                Timestamp::ZERO,
             )
             .unwrap();
     }
@@ -2176,6 +2241,7 @@ fn m7_audit_p0_head_with_180_queued_rpcs_and_oversized_fast_tx_survive_blackhole
             .try_send(
                 csid,
                 OutboundMessage::fast_snapshot(vec![0xEEu8; 900], None),
+                Timestamp::ZERO,
             )
             .unwrap();
     }
@@ -2200,7 +2266,8 @@ fn m7_audit_p0_head_with_180_queued_rpcs_and_oversized_fast_tx_survive_blackhole
                 client
                     .try_send(
                         csid,
-                        OutboundMessage::fast_snapshot(vec![0xFFu8; 700], None)
+                        OutboundMessage::fast_snapshot(vec![0xFFu8; 700], None),
+                        now
                     )
                     .is_err()
             );
@@ -2208,6 +2275,7 @@ fn m7_audit_p0_head_with_180_queued_rpcs_and_oversized_fast_tx_survive_blackhole
                 .try_send(
                     csid,
                     OutboundMessage::fast_input(b"post-shrink".to_vec(), None),
+                    now,
                 )
                 .unwrap();
             sent_small_fast_after_shrink = true;
@@ -2318,7 +2386,11 @@ fn m7_audit_p1_bulk_blackhole_70_partial_transfers_zero_zombie_leak_and_large_rx
     let expected: Vec<Vec<u8>> = (0usize..70).map(|i| vec![(i & 0xFF) as u8; 1300]).collect();
     for blob in &expected {
         client
-            .try_send(csid, OutboundMessage::reliable_bulk(blob.clone()))
+            .try_send(
+                csid,
+                OutboundMessage::reliable_bulk(blob.clone()),
+                Timestamp::ZERO,
+            )
             .unwrap();
     }
 
@@ -2329,6 +2401,7 @@ fn m7_audit_p1_bulk_blackhole_70_partial_transfers_zero_zombie_leak_and_large_rx
             let _ = server.try_send(
                 server_sid,
                 OutboundMessage::fast_snapshot(vec![0x42u8; 700], None),
+                now,
             );
         }
         pump_virtual(
@@ -2422,7 +2495,11 @@ fn asym_p1_bulk_single_part_ack_drop_plus_blackhole_refragment_delivers_once() {
     // 900 B fits inside initial 1200 B MTU as `part_count == 1`.
     let blob: Vec<u8> = (0..900).map(|i| ((i * 13 + 5) & 0xFF) as u8).collect();
     client
-        .try_send(csid, OutboundMessage::reliable_bulk(blob.clone()))
+        .try_send(
+            csid,
+            OutboundMessage::reliable_bulk(blob.clone()),
+            Timestamp::ZERO,
+        )
         .unwrap();
 
     // Step 1: Flush and allow the initial `part_count == 1` packet to reach server, then advance
@@ -2463,6 +2540,7 @@ fn asym_p1_bulk_single_part_ack_drop_plus_blackhole_refragment_delivers_once() {
             let _ = server.try_send(
                 server_sid,
                 OutboundMessage::fast_input(b"alive".to_vec(), None),
+                now,
             );
         }
         pump_virtual(
@@ -2558,20 +2636,33 @@ fn asym_p1_blackhole_mtu_shrink_never_emits_oversized_or_retired_packet_and_hono
     let ord_blob = vec![0x33u8; 1900];
     let bulk_blob = vec![0x77u8; 1900];
     client
-        .try_send(csid, OutboundMessage::reliable_ordered(ord_blob.clone()))
+        .try_send(
+            csid,
+            OutboundMessage::reliable_ordered(ord_blob.clone()),
+            Timestamp::ZERO,
+        )
         .unwrap();
     client
-        .try_send(csid, OutboundMessage::reliable_bulk(bulk_blob.clone()))
+        .try_send(
+            csid,
+            OutboundMessage::reliable_bulk(bulk_blob.clone()),
+            Timestamp::ZERO,
+        )
         .unwrap();
 
     let mut current_mtu_cap = 1200usize;
     for step in 1u64..=160 {
         let now = Timestamp::from_millis(100 + step * 35);
         // Continuously inject a small fast datagram so `frame_count > 0` races against RTO shrinks!
-        let _ = client.try_send(csid, OutboundMessage::fast_input(b"ping".to_vec(), None));
+        let _ = client.try_send(
+            csid,
+            OutboundMessage::fast_input(b"ping".to_vec(), None),
+            now,
+        );
         let _ = server.try_send(
             server_sid,
             OutboundMessage::fast_input(b"pong".to_vec(), None),
+            now,
         );
         client.flush(now);
         let mut step_cev = Vec::new();
@@ -2741,6 +2832,7 @@ mod transport_regressions {
             .try_send(
                 client.session_id(),
                 OutboundMessage::fast_input(vec![byte], None),
+                Timestamp::ZERO,
             )
             .unwrap();
         client.flush(Timestamp::ZERO);
@@ -2772,16 +2864,28 @@ mod transport_regressions {
                     (limits.max_unreliable_payload, limits.max_reliable_message),
                     (664, 1800)
                 );
-                assert_eq!(d.capabilities(id).unwrap().max_reliable_message, 1800);
+                assert_eq!(d.payload_limits(id).unwrap().max_reliable_message, 1800);
                 for size in [0, 664] {
-                    d.try_send(id, OutboundMessage::fast_input(vec![1; size], None))
-                        .unwrap();
+                    d.try_send(
+                        id,
+                        OutboundMessage::fast_input(vec![1; size], None),
+                        Timestamp::ZERO,
+                    )
+                    .unwrap();
                 }
                 for size in [0, 1800] {
-                    d.try_send(id, OutboundMessage::reliable_ordered(vec![2; size]))
-                        .unwrap();
-                    d.try_send(id, OutboundMessage::reliable_bulk(vec![3; size]))
-                        .unwrap();
+                    d.try_send(
+                        id,
+                        OutboundMessage::reliable_ordered(vec![2; size]),
+                        Timestamp::ZERO,
+                    )
+                    .unwrap();
+                    d.try_send(
+                        id,
+                        OutboundMessage::reliable_bulk(vec![3; size]),
+                        Timestamp::ZERO,
+                    )
+                    .unwrap();
                 }
                 for m in [
                     OutboundMessage::fast_input(vec![0; 665], None),
@@ -2789,7 +2893,7 @@ mod transport_regressions {
                     OutboundMessage::reliable_ordered(vec![0; 1801]),
                 ] {
                     assert!(matches!(
-                        d.try_send(id, m).unwrap_err().error,
+                        d.try_send(id, m, Timestamp::ZERO).unwrap_err().error,
                         SendError::TooLarge { .. }
                     ));
                 }
@@ -2877,7 +2981,11 @@ mod transport_regressions {
         let id = client.session_id();
         for _ in 0..8 {
             client
-                .try_send(id, OutboundMessage::reliable_bulk(vec![2; 900]))
+                .try_send(
+                    id,
+                    OutboundMessage::reliable_bulk(vec![2; 900]),
+                    Timestamp::ZERO,
+                )
                 .unwrap();
         }
         for (send_fast, expected) in [
@@ -2888,7 +2996,11 @@ mod transport_regressions {
         ] {
             if send_fast {
                 client
-                    .try_send(id, OutboundMessage::fast_input(vec![3], None))
+                    .try_send(
+                        id,
+                        OutboundMessage::fast_input(vec![3], None),
+                        Timestamp::ZERO,
+                    )
                     .unwrap();
             }
             client.flush(Timestamp::ZERO);
@@ -2917,15 +3029,27 @@ mod transport_regressions {
         let id = client.session_id();
         for _ in 0..4 {
             client
-                .try_send(id, OutboundMessage::reliable_ordered(vec![1; 900]))
+                .try_send(
+                    id,
+                    OutboundMessage::reliable_ordered(vec![1; 900]),
+                    Timestamp::ZERO,
+                )
                 .unwrap();
             client
-                .try_send(id, OutboundMessage::reliable_bulk(vec![2; 900]))
+                .try_send(
+                    id,
+                    OutboundMessage::reliable_bulk(vec![2; 900]),
+                    Timestamp::ZERO,
+                )
                 .unwrap();
         }
         let mut events = vec![];
         for step in 1..=150 {
-            let _ = client.try_send(id, OutboundMessage::fast_input(vec![3; 1100], None));
+            let _ = client.try_send(
+                id,
+                OutboundMessage::fast_input(vec![3; 1100], None),
+                Timestamp::ZERO,
+            );
             pump_virtual(
                 &mut server,
                 &mut client,
@@ -2952,12 +3076,21 @@ mod transport_regressions {
         for (i, expected) in [(0, 0), (4, 3), (1, 2), (2, 1), (3, 0), (3, 0)] {
             server.receive_datagram(CLIENT, &packets[i].payload, Timestamp::ZERO);
             assert_eq!(
-                server.telemetry(sid).unwrap().max_consecutive_lost_run,
+                server
+                    .telemetry(sid, Timestamp::ZERO)
+                    .unwrap()
+                    .max_consecutive_lost_run,
                 expected
             );
         }
-        assert_eq!(client.telemetry(client.session_id()).unwrap().tx_bytes, 5);
-        assert_eq!(server.telemetry(sid).unwrap().rx_bytes, 5);
+        assert_eq!(
+            client
+                .telemetry(client.session_id(), Timestamp::ZERO)
+                .unwrap()
+                .tx_bytes,
+            5
+        );
+        assert_eq!(server.telemetry(sid, Timestamp::ZERO).unwrap().rx_bytes, 5);
     }
 
     #[test]
@@ -3099,12 +3232,16 @@ mod transport_regressions {
                 OutboundMessage::reliable_ordered(vec![0; 26]),
             ] {
                 assert!(matches!(
-                    c.try_send(cid, m).unwrap_err().error,
+                    c.try_send(cid, m, Timestamp::ZERO).unwrap_err().error,
                     SendError::TooLarge { .. }
                 ));
             }
             let fast_error = c
-                .try_send(cid, OutboundMessage::fast_input(vec![0; 13], None))
+                .try_send(
+                    cid,
+                    OutboundMessage::fast_input(vec![0; 13], None),
+                    Timestamp::ZERO,
+                )
                 .unwrap_err()
                 .error;
             if disabled {
@@ -3114,25 +3251,41 @@ mod transport_regressions {
                 );
                 assert_eq!(fast_error, SendError::UnsupportedLane);
                 assert_eq!(
-                    c.try_send(cid, OutboundMessage::fast_input(vec![], None))
-                        .unwrap_err()
-                        .error,
+                    c.try_send(
+                        cid,
+                        OutboundMessage::fast_input(vec![], None),
+                        Timestamp::ZERO
+                    )
+                    .unwrap_err()
+                    .error,
                     SendError::UnsupportedLane
                 );
                 assert!(matches!(
-                    c.try_send(cid, OutboundMessage::reliable_ordered(vec![]))
-                        .unwrap_err()
-                        .error,
+                    c.try_send(
+                        cid,
+                        OutboundMessage::reliable_ordered(vec![]),
+                        Timestamp::ZERO
+                    )
+                    .unwrap_err()
+                    .error,
                     SendError::TooLarge { .. }
                 ));
             } else {
                 assert!(matches!(fast_error, SendError::TooLarge { .. }));
-                c.try_send(cid, OutboundMessage::reliable_bulk(vec![0; 25]))
-                    .unwrap();
+                c.try_send(
+                    cid,
+                    OutboundMessage::reliable_bulk(vec![0; 25]),
+                    Timestamp::ZERO,
+                )
+                .unwrap();
                 assert_eq!(
-                    c.try_send(cid, OutboundMessage::reliable_bulk(vec![1]))
-                        .unwrap_err()
-                        .error,
+                    c.try_send(
+                        cid,
+                        OutboundMessage::reliable_bulk(vec![1]),
+                        Timestamp::ZERO
+                    )
+                    .unwrap_err()
+                    .error,
                     SendError::WouldBlock
                 );
                 for ms in [0, 100, 200] {
@@ -3142,7 +3295,9 @@ mod transport_regressions {
                         PollBudget::default(),
                     );
                 }
-                assert!(c.telemetry(cid).unwrap().lanes[1].software_retransmits > 0);
+                assert!(
+                    c.telemetry(cid, Timestamp::ZERO).unwrap().lanes[1].software_retransmits > 0
+                );
             }
         }
     }
@@ -3157,6 +3312,7 @@ mod transport_regressions {
             c.try_send(
                 id,
                 OutboundMessage::reliable_ordered(vec![i; if i == 1 { 1050 } else { 1 }]),
+                Timestamp::ZERO,
             )
             .unwrap();
         }
@@ -3182,12 +3338,15 @@ mod transport_regressions {
             if i == 0 {
                 assert_eq!(count, 64);
             }
-            if c.telemetry(id).unwrap().lanes[2].queued_messages == 0 {
+            if c.telemetry(id, now).unwrap().lanes[2].queued_messages == 0 {
                 break;
             }
         }
         assert!(c.payload_limits(id).unwrap().revision > 1);
-        assert_eq!(c.telemetry(id).unwrap().lanes[2].queued_bytes, 0);
+        assert_eq!(
+            c.telemetry(id, Timestamp::ZERO).unwrap().lanes[2].queued_bytes,
+            0
+        );
         let actual = se
             .iter()
             .filter_map(|e| {
@@ -3206,11 +3365,19 @@ mod transport_regressions {
         let (mut s, mut c, _) = pair(config(), config());
         let id = c.session_id();
         let mut se = vec![];
-        c.try_send(id, OutboundMessage::reliable_bulk(vec![3; 4320]))
-            .unwrap();
+        c.try_send(
+            id,
+            OutboundMessage::reliable_bulk(vec![3; 4320]),
+            Timestamp::ZERO,
+        )
+        .unwrap();
         for i in 0..150 {
-            c.try_send(id, OutboundMessage::reliable_ordered(vec![2; 600]))
-                .unwrap();
+            c.try_send(
+                id,
+                OutboundMessage::reliable_ordered(vec![2; 600]),
+                Timestamp::ZERO,
+            )
+            .unwrap();
             pump_virtual(
                 &mut s,
                 &mut c,
@@ -3220,7 +3387,7 @@ mod transport_regressions {
                 &mut se,
                 &mut vec![],
             );
-            if c.telemetry(id).unwrap().lanes[1].queued_messages == 0 {
+            if c.telemetry(id, Timestamp::ZERO).unwrap().lanes[1].queued_messages == 0 {
                 break;
             }
         }
@@ -3252,8 +3419,12 @@ mod transport_regressions {
             (CLIENT, stale, migrated),
         ] {
             s.receive_datagram(addr, &wire.payload, Timestamp::ZERO);
-            s.try_send(sid, OutboundMessage::fast_input(vec![9], None))
-                .unwrap();
+            s.try_send(
+                sid,
+                OutboundMessage::fast_input(vec![9], None),
+                Timestamp::ZERO,
+            )
+            .unwrap();
             s.flush(Timestamp::ZERO);
             assert_eq!(s.pop_outbound().unwrap().peer, expected);
         }
@@ -3301,15 +3472,23 @@ mod transport_regressions {
         c.try_send(
             c.session_id(),
             OutboundMessage::reliable_bulk(vec![1; 3000]),
+            Timestamp::ZERO,
         )
         .unwrap();
         c.flush(Timestamp::ZERO);
         s.receive_datagram(CLIENT, &c.pop_outbound().unwrap().payload, Timestamp::ZERO);
         drop(c);
-        s.try_send(sid, OutboundMessage::reliable_ordered(vec![2; 2000]))
-            .unwrap();
+        s.try_send(
+            sid,
+            OutboundMessage::reliable_ordered(vec![2; 2000]),
+            Timestamp::ZERO,
+        )
+        .unwrap();
         s.flush(Timestamp::ZERO);
-        assert_eq!(s.telemetry(sid).unwrap().lanes[2].queued_bytes, 2000);
+        assert_eq!(
+            s.telemetry(sid, Timestamp::ZERO).unwrap().lanes[2].queued_bytes,
+            2000
+        );
         let mut ev = vec![];
         let _ = s.poll(Timestamp::from_millis(201), &mut ev, PollBudget::default());
         assert!(matches!(
@@ -3320,7 +3499,7 @@ mod transport_regressions {
             }]
         ));
         assert_eq!(s.active_session_count(), 0);
-        assert!(s.telemetry(sid).is_none());
+        assert!(s.telemetry(sid, Timestamp::ZERO).is_none());
         s.drain_outbound();
         assert_ne!(admit(&mut s, &mut dial(config(), 3), CLIENT), sid);
     }
@@ -3339,6 +3518,7 @@ mod transport_regressions {
             a.try_send(
                 a.session_id(),
                 OutboundMessage::reliable_bulk(vec![9; 2160]),
+                Timestamp::ZERO,
             )
             .unwrap();
         }
@@ -3353,6 +3533,7 @@ mod transport_regressions {
         b.try_send(
             b.session_id(),
             OutboundMessage::reliable_bulk(vec![4; 2160]),
+            Timestamp::ZERO,
         )
         .unwrap();
         b.flush(Timestamp::ZERO);
@@ -3372,7 +3553,7 @@ mod transport_regressions {
                 .iter()
                 .any(|e| matches!(e,TransportEvent::Message(m) if m.session==bid))
         );
-        assert!(s.telemetry(aid).is_some());
+        assert!(s.telemetry(aid, Timestamp::ZERO).is_some());
     }
 
     // Regression scenario from KCP #438 and quinn #1889.
@@ -3394,6 +3575,7 @@ mod transport_regressions {
                     c.try_send(
                         cid,
                         OutboundMessage::reliable_ordered(vec![(step * 4 + i) as u8; 700]),
+                        now,
                     )
                     .unwrap();
                 }
@@ -3433,7 +3615,7 @@ mod transport_regressions {
                 assert_eq!(lost, ack_count * 7 / 20);
             }
             assert_eq!(messages(&ev).len(), 320);
-            let lane = c.telemetry(cid).unwrap().lanes[2];
+            let lane = c.telemetry(cid, Timestamp::ZERO).unwrap().lanes[2];
             assert_eq!(lane.queued_bytes, 0);
             assert!(lane.software_retransmits < 32);
             assert_eq!(c.payload_limits(cid).unwrap().revision, 1);
@@ -3444,8 +3626,12 @@ mod transport_regressions {
     fn immediate_disconnect_after_queued_ordered_rpc_tears_down_without_partial_frame_fault() {
         let (mut s, mut c, _) = pair(config(), config());
         let id = c.session_id();
-        c.try_send(id, OutboundMessage::reliable_ordered(vec![5; 4000]))
-            .unwrap();
+        c.try_send(
+            id,
+            OutboundMessage::reliable_ordered(vec![5; 4000]),
+            Timestamp::ZERO,
+        )
+        .unwrap();
         c.disconnect(id, DisconnectReason::LocalClose(47));
         let mut ev = vec![];
         pump_virtual(

@@ -48,7 +48,7 @@ fn host_ergonomics_typed_replicate_app_messages_peer_control_and_clock_dilation(
     let mem = InMemoryServerDriver::new(InMemoryConfig::default(), SequentialAuthHook::default());
     let connector = mem.connector();
     let mut server = ServerRoom::new(schemas.clone(), ServerRoomConfig::default());
-    server.add_driver(Box::new(mem));
+    server.mount_driver(mem);
     let mut client = ClientRoom::new(
         connector.connect_local_client(Vec::new()),
         schemas,
@@ -86,7 +86,7 @@ fn host_ergonomics_typed_replicate_app_messages_peer_control_and_clock_dilation(
     assert_eq!(peers.len(), 1);
     let (active_sid, active_peer) = peers[0];
     assert_eq!(server.session_for_peer(active_peer), Some(active_sid));
-    assert!(server.peer_telemetry(active_sid).is_some());
+    assert!(server.peer_telemetry(active_sid, t0).is_some());
     assert!(server.peer_limits(active_sid).is_some());
 
     // Bidirectional AppMessageReceived across Lane::ReliableOrdered and Lane::ReliableBulk!
@@ -317,7 +317,7 @@ fn td02_auth_peer_id_preserved_and_duplicate_rejected() {
     let mem = InMemoryServerDriver::new(InMemoryConfig::default(), TokenPeerAuth);
     let connector = mem.connector();
     let mut server = ServerRoom::new(schemas.clone(), ServerRoomConfig::default());
-    server.add_driver(Box::new(mem));
+    server.mount_driver(mem);
 
     let mut c1 = ClientRoom::new(
         connector.connect_local_client(vec![42]),
@@ -458,10 +458,18 @@ fn td07_in_memory_server_skips_oversized_front_without_starving_sibling() {
         _ => panic!("small client must connect"),
     };
     big_cli
-        .try_send(big_sid, OutboundMessage::reliable_ordered(vec![0xAA; 200]))
+        .try_send(
+            big_sid,
+            OutboundMessage::reliable_ordered(vec![0xAA; 200]),
+            Timestamp::ZERO,
+        )
         .unwrap();
     small_cli
-        .try_send(small_sid, OutboundMessage::reliable_ordered(vec![0xBB; 16]))
+        .try_send(
+            small_sid,
+            OutboundMessage::reliable_ordered(vec![0xBB; 16]),
+            Timestamp::ZERO,
+        )
         .unwrap();
     evs.clear();
     let out = mem_fair.poll(
@@ -491,7 +499,7 @@ fn td06_and_td09_tombstone_retention_and_baseline_resync_wakeup() {
     let mem = InMemoryServerDriver::new(InMemoryConfig::default(), SequentialAuthHook::default());
     let connector = mem.connector();
     let mut server = ServerRoom::new(schemas.clone(), ServerRoomConfig::default());
-    server.add_driver(Box::new(mem));
+    server.mount_driver(mem);
     let mut c1 = ClientRoom::new(
         connector.connect_local_client(Vec::new()),
         schemas,
@@ -562,7 +570,7 @@ fn td09_client_scope_ack_overflow_fails_closed() {
     );
     let conn_tight = mem_tight.connector();
     let mut srv_tight = ServerRoom::new(schemas.clone(), ServerRoomConfig::default());
-    srv_tight.add_driver(Box::new(mem_tight));
+    srv_tight.mount_driver(mem_tight);
     let mut cli_tight = ClientRoom::new(
         conn_tight.connect_local_client(Vec::new()),
         schemas,
@@ -595,7 +603,11 @@ fn td09_client_scope_ack_overflow_fails_closed() {
             }
             srv_tight
                 .mux_mut()
-                .try_send(srv_sid, OutboundMessage::reliable_ordered(payload))
+                .try_send(
+                    srv_sid,
+                    OutboundMessage::reliable_ordered(payload),
+                    Timestamp::ZERO,
+                )
                 .unwrap();
         }
         ce.clear();
@@ -657,7 +669,9 @@ fn pruned_holes_remain_late_and_reordered_submissions_reserve_a_bundle_slot() {
     }
     assert_eq!(
         client.send_input(CompletedTick(5), &[42]),
-        Err(reelback_core::SendError::ConflictingInput(CompletedTick(5)))
+        Err(reelback_core::InputSubmitError::ConflictingInput(
+            CompletedTick(5)
+        ))
     );
     client.send_input(CompletedTick(5), &[5]).unwrap();
     let mut events = Vec::new();
@@ -810,7 +824,9 @@ fn unacked_inputs_remain_immutable_after_eviction() {
     for t in 0..2 {
         assert_eq!(
             client.send_input(CompletedTick(t), &[99]),
-            Err(reelback_core::SendError::ConflictingInput(CompletedTick(t)))
+            Err(reelback_core::InputSubmitError::ConflictingInput(
+                CompletedTick(t)
+            ))
         );
     }
     client.send_input(CompletedTick(2), &[2]).unwrap();

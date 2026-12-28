@@ -137,7 +137,11 @@ fn run_client_side(
             payload.extend_from_slice(&(fast_sent as u64).to_le_bytes());
             payload.extend_from_slice(&t.as_micros().to_le_bytes());
             if client
-                .try_send(client_sid, OutboundMessage::fast_input(payload, None))
+                .try_send(
+                    client_sid,
+                    OutboundMessage::fast_input(payload, None),
+                    now(),
+                )
                 .is_ok()
             {
                 fast_sent += 1;
@@ -210,11 +214,16 @@ fn pump_server(
                 if msg.lane == Lane::UnreliableFast && msg.payload.len() == 16 =>
             {
                 *rx_counter += 1;
-                let _ = srv.try_send(msg.session, OutboundMessage::fast_input(msg.payload, None));
+                let _ = srv.try_send(
+                    msg.session,
+                    OutboundMessage::fast_input(msg.payload, None),
+                    t,
+                );
                 if BULK_BURST_TICKS.contains(rx_counter) {
                     let _ = srv.try_send(
                         msg.session,
                         OutboundMessage::reliable_bulk(bulk_blob.to_vec()),
+                        t,
                     );
                 }
             }

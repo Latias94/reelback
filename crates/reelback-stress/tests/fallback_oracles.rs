@@ -7,10 +7,10 @@ use std::time::{Duration, Instant};
 
 use reelback_core::{
     AuthHook, CandidateSpec, ClientRoom, ClientRoomConfig, ClientRoomEvent, CompletedTick,
-    DisconnectReason, EntityKey, FallbackEvent, FallbackPhase, FallbackStopReason,
-    FallbackTransportDriver, Lane, NetworkEntityId, NoopTelemetrySink, PeerId, PeerStage,
-    PollBudget, PriorityCandidate, ReconnectPolicy, SequentialAuthHook, ServerRoom,
-    ServerRoomConfig, ServerRoomEvent, SessionId, Timestamp, TransportDriver, UnreliableCapability,
+    DisconnectReason, EntityKey, FallbackStopReason, FallbackTransportDriver, Lane,
+    NetworkEntityId, NoopTelemetrySink, PeerId, PeerStage, PollBudget, PriorityCandidate,
+    ReconnectPolicy, SequentialAuthHook, ServerRoom, ServerRoomConfig, ServerRoomEvent, SessionId,
+    Timestamp, TransportDriver, UnreliableCapability,
 };
 use reelback_udp::{UdpClientDriver, UdpConfig, UdpPsk, UdpServerDriver};
 use reelback_webtransport_native::{
@@ -40,7 +40,7 @@ fn listen(rt: &Runtime, server: &mut ServerRoom, auth: impl AuthHook + Send + 's
     )
     .unwrap();
     let url = format!("ws://{}", ws.local_addr());
-    server.add_driver(Box::new(ws));
+    server.mount_driver(ws);
     url
 }
 
@@ -213,33 +213,10 @@ fn unreachable_webtransport_falls_back_to_live_websocket_gameplay() {
     let mut client = ClientRoom::new(driver, game.schemas.clone(), ClientRoomConfig::default());
     game.play(&mut client, 90);
     assert_eq!(client.driver().active_candidate(), Some((1, "websocket")));
-    let mut history = Vec::new();
-    client.driver_mut().drain_fallback_events(&mut history);
-    assert!(
-        matches!(
-            history.as_slice(),
-            [
-                FallbackEvent::Attempting {
-                    candidate_index: 0,
-                    ..
-                },
-                FallbackEvent::FailedOver {
-                    from_index: 0,
-                    to_index: 1,
-                    reason: DisconnectReason::TimedOut | DisconnectReason::TransportFault(_)
-                },
-                FallbackEvent::Attempting {
-                    candidate_index: 1,
-                    ..
-                },
-                FallbackEvent::Connected {
-                    candidate_index: 1,
-                    ..
-                }
-            ]
-        ),
-        "{history:?}"
-    );
+    assert!(matches!(
+        client.driver().last_failure(),
+        Some(DisconnectReason::TimedOut | DisconnectReason::TransportFault(_))
+    ));
 }
 
 struct Reject;
@@ -280,9 +257,7 @@ fn rejected_websocket_never_dials_open_server() {
         PollBudget::default(),
         &mut events,
     );
-    let mut history = Vec::new();
-    client.driver_mut().drain_fallback_events(&mut history);
-    assert_eq!(calls.get(), 1, "unexpected dial history {history:?}");
+    assert_eq!(calls.get(), 1);
     assert_eq!(
         events,
         vec![ClientRoomEvent::Disconnected {
@@ -290,10 +265,8 @@ fn rejected_websocket_never_dials_open_server() {
         }]
     );
     assert_eq!(
-        client.driver().phase(),
-        FallbackPhase::Stopped {
-            reason: FallbackStopReason::AuthRejected(401)
-        }
+        client.driver().stop_reason(),
+        Some(FallbackStopReason::AuthRejected(401))
     );
     assert_eq!(outcome.next_wakeup, None);
 }
@@ -446,27 +419,15 @@ fn assert_stops_after_one_dial<D: TransportDriver + 'static>(
         "{se:?}"
     );
     let reason = FallbackStopReason::AuthRejected(code);
-    assert_eq!(client.driver().phase(), FallbackPhase::Stopped { reason });
+    assert_eq!(client.driver().stop_reason(), Some(reason));
     let out = client.poll(
         Timestamp::from_millis(60_000),
         PollBudget::default(),
         &mut ce,
     );
-    let mut history = Vec::new();
-    client.driver_mut().drain_fallback_events(&mut history);
     assert_eq!(out.next_wakeup, None);
-    assert_eq!(calls.get(), 1, "{history:?}");
-    assert!(
-        matches!(
-            history.as_slice(),
-            [
-                FallbackEvent::Attempting { candidate_index: 0, cycle: 0, .. },
-                FallbackEvent::Connected { candidate_index: 0, .. },
-                FallbackEvent::Stopped { reason: stopped },
-            ] if *stopped == reason
-        ),
-        "{history:?}"
-    );
+    assert_eq!(calls.get(), 1);
+    assert_eq!(client.driver().stop_reason(), Some(reason));
 }
 
 #[test]
@@ -498,7 +459,7 @@ fn post_connect_schema_mismatch_and_duplicate_peer_never_reconnect_over_udp() {
     )
     .unwrap();
     let addr = server.local_addr().unwrap();
-    game.server.add_driver(Box::new(server));
+    game.server.mount_driver(server);
     check_post_connect_rejections(&mut game, CandidateSpec::new("udp", 3000), |now| {
         UdpClientDriver::connect(addr, psk.clone(), Vec::new(), UdpConfig::default(), now).unwrap()
     });
@@ -520,7 +481,7 @@ fn post_connect_schema_mismatch_and_duplicate_peer_never_reconnect_over_webtrans
     .unwrap();
     let url = format!("https://{}", server.local_addr());
     let hash = server.cert_sha256();
-    game.server.add_driver(Box::new(server));
+    game.server.mount_driver(server);
     check_post_connect_rejections(&mut game, CandidateSpec::new("webtransport", 3000), |_| {
         WebTransportClientDriver::connect(
             url.clone(),
@@ -670,15 +631,10 @@ fn wt_wrong_cert_hash_fails_fast_over_to_ws_while_wt_auth_reject_stops_without_w
             ));
             assert!(started.elapsed() < Duration::from_secs(1));
             assert_eq!(calls.get(), 2);
-            let mut history = vec![];
-            driver.drain_fallback_events(&mut history);
-            assert!(history.iter().any(|ev| matches!(
-                ev,
-                FallbackEvent::FailedOver {
-                    reason: DisconnectReason::TransportFault(_),
-                    ..
-                }
-            )));
+            assert!(matches!(
+                driver.last_failure(),
+                Some(DisconnectReason::TransportFault(_))
+            ));
         } else {
             let _ = driver.poll(
                 Timestamp::from_millis(60_000),
@@ -686,10 +642,8 @@ fn wt_wrong_cert_hash_fails_fast_over_to_ws_while_wt_auth_reject_stops_without_w
                 PollBudget::default(),
             );
             assert_eq!(
-                driver.phase(),
-                FallbackPhase::Stopped {
-                    reason: FallbackStopReason::AuthRejected(403)
-                }
+                driver.stop_reason(),
+                Some(FallbackStopReason::AuthRejected(403))
             );
             assert_eq!(calls.get(), 1);
         }

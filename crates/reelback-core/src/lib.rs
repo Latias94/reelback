@@ -6,8 +6,8 @@
 //!   schema fence, ACK-confirmed Spawn/Despawn scopes, typed `ReplicateShadow` upserts/decodes,
 //!   application RPC & `Lane::ReliableBulk` pass-through, and RTT/clock dilation helpers.
 //!   [`EgressBudgetConfig`] controls WAN pacing and [`InputAckPolicy`] controls ACK delivery.
-//! - [`fallback`]: [`FallbackConnector`] and [`FallbackTransportDriver`] select transports in
-//!   priority order, schedule reconnects, and stop on authentication rejection.
+//! - [`fallback`]: [`FallbackTransportDriver`] selects transports in
+//!   priority order, schedules reconnects, and stops on authentication rejection.
 //! - [`priority`]: Anti-starvation [`PriorityAccumulator`], two-phase [`MtuStateDatagramPacker`],
 //!   whole-batch atomic [`decode_state_batch_datagram`], and [`ScopedEntities`].
 //! - [`interp`]: Presentation-space `f64` [`SnapshotInterpolationBuffer`] with `SmoothingAction`,
@@ -46,7 +46,7 @@
 //! let mem = InMemoryServerDriver::new(InMemoryConfig::default(), SequentialAuthHook::default());
 //! let connector = mem.connector();
 //! let mut server = ServerRoom::new(schemas.clone(), ServerRoomConfig::default());
-//! server.add_driver(Box::new(mem));
+//! server.mount_driver(mem);
 //! let mut host = ClientRoom::new(
 //!     connector.connect_local_client(Vec::new()),
 //!     schemas,
@@ -144,8 +144,8 @@ pub use diagnostics::{
     StageDigestEntry, TelemetryEvent, TelemetrySink,
 };
 pub use fallback::{
-    CandidateSpec, FallbackCommand, FallbackConfigError, FallbackConnector, FallbackEvent,
-    FallbackPhase, FallbackStopReason, FallbackTransportDriver, ReconnectPolicy,
+    CandidateSpec, FallbackConfigError, FallbackStopReason, FallbackTransportDriver,
+    ReconnectPolicy,
 };
 pub use identity::{
     AuthorityBinding, EffectId, EntityKey, EntityMap, EntityMapError, EntityResolver,
@@ -201,8 +201,8 @@ pub use room::{
     AppMessage, AppMessageError, ClientEventRef, ClientRoom, ClientRoomConfig, ClientRoomEvent,
     ComponentUpdate, ConfirmationCut, ConfirmationCutEntry, ConfirmationCutPlan, CorrectionOutcome,
     CorrectionPlan, DUPLICATE_PEER_DISCONNECT_CODE, EgressBudgetConfig, EgressBudgetStatus,
-    InputAckPolicy, InputIngestOutcome, PeerInputBuffer, PeerInputBufferConfig, PeerStage,
-    PredictedCorrectionResult, PredictedEntityController, PredictedPose,
+    InputAckPolicy, InputIngestOutcome, InputSubmitError, PeerInputBuffer, PeerInputBufferConfig,
+    PeerStage, PredictedCorrectionResult, PredictedEntityController, PredictedPose,
     SCHEMA_MISMATCH_DISCONNECT_CODE, ServerRoom, ServerRoomConfig, ServerRoomEvent, SyncTier,
     WIRE_TAG_APP_MESSAGE, WIRE_TAG_CLIENT_IN_GAME, WIRE_TAG_CLIENT_INPUT,
     WIRE_TAG_CLIENT_INPUT_BUNDLE, WIRE_TAG_CLOCK_PING, WIRE_TAG_CLOCK_PONG,
@@ -215,12 +215,13 @@ pub use timeline::{
     Timestamp, VerificationFrontier,
 };
 pub use transport::{
-    AuthHook, BulkCapability, DisconnectReason, DriverKey, FastAckMessage, FragmentHeader,
-    InboundMessage, Lane, LaneTelemetry, LazyFragmentPool, LostRunTracker, OutboundMessage,
-    PayloadLimits, PollBudget, PollBudgetDecision, PollBudgetTracker, PollOutcome,
-    ReassemblyBudget, RejectedMessage, ReliabilityOwner, SendError, SequentialAuthHook,
-    SessionIdAllocator, TransportCapabilities, TransportDriver, TransportError, TransportEvent,
-    TransportMux, TransportTelemetry, UnreliableCapability, drain_session_fenced_events,
+    AuthHook, BoundedEventQueue, BulkCapability, DisconnectReason, DriverKey, EarlyFrameBuffer,
+    FastAckMessage, FragmentHeader, InboundMessage, IngressError, Lane, LaneTelemetry,
+    LazyFragmentPool, MAX_EARLY_FRAMES, OutboundMessage, OutboundSendDisposition, PayloadLimits,
+    PollBudget, PollBudgetDecision, PollBudgetTracker, PollOutcome, ReassemblyBudget,
+    RejectedMessage, ReliabilityOwner, RttSmoother, SendError, SequentialAuthHook,
+    SessionIdAllocator, TransportCapabilities, TransportDriver, TransportEvent, TransportMux,
+    TransportTelemetry, UnreliableCapability, drain_session_fenced_events, validate_outbound_send,
 };
 
 pub mod arena;

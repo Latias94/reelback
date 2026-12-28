@@ -251,6 +251,7 @@ impl<const WS: bool> TransportDriver for BrowserDriver<WS> {
         &mut self,
         session: SessionId,
         message: OutboundMessage,
+        now: Timestamp,
     ) -> Result<(), RejectedMessage> {
         if self.pump_commands().is_err() {
             return Err(RejectedMessage {
@@ -258,12 +259,12 @@ impl<const WS: bool> TransportDriver for BrowserDriver<WS> {
                 error: SendError::Closed,
             });
         }
-        let prep = self.core.borrow_mut().prepare_send(session, &message);
+        let prep = self.core.borrow_mut().prepare_send(session, &message, now);
         match prep {
             Ok(PreparedSend::Shed) => Ok(()),
             Ok(PreparedSend::Dispatch) => {
                 // Transfer directly without silent drop: if Worker IPC fails, return ownership!
-                let remaining_us = self.core.borrow().remaining_us(&message);
+                let remaining_us = self.core.borrow().remaining_us(&message, now);
                 if post_worker_send(
                     &self.worker,
                     message.lane,
@@ -297,8 +298,8 @@ impl<const WS: bool> TransportDriver for BrowserDriver<WS> {
         self.core.borrow().payload_limits(session)
     }
 
-    fn telemetry(&self, session: SessionId) -> Option<TransportTelemetry> {
-        self.core.borrow().telemetry(session)
+    fn telemetry(&self, session: SessionId, now: Timestamp) -> Option<TransportTelemetry> {
+        self.core.borrow().telemetry(session, now)
     }
 
     fn flush(&mut self, now: Timestamp) {

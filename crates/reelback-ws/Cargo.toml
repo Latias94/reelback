@@ -20,6 +20,7 @@ native-roots = ["dep:rustls", "dep:rustls-native-certs", "tokio-tungstenite/rust
 webpki-roots = ["dep:rustls", "dep:webpki-roots", "tokio-tungstenite/rustls-tls-webpki-roots"]
 
 [dependencies]
+reelback-driver-tokio.workspace = true
 reelback-wire = { workspace = true, features = ["std"] }
 reelback-core = { workspace = true, features = ["std"] }
 tokio = { workspace = true, features = ["rt", "net", "sync", "time", "macros"] }

@@ -8,7 +8,7 @@ use reelback_core::{
     DesyncPolicy, DigestVerifyOutcome, DualRadiusInterest, EffectId, EntityKey, FastAckMessage,
     FragmentHeader, InputBundleLimits, InputDelayController, InputQueue, InsertInputOutcome,
     InterestDecision, InterestEvaluator, LagCompQuery, LagCompRay, Lane, LazyFragmentPool,
-    LostRunTracker, NetworkEntityId, NoopTelemetrySink, OutboundMessage, PeerId, PeerInputAckState,
+    NetworkEntityId, NoopTelemetrySink, OutboundMessage, PeerId, PeerInputAckState,
     PeerReplicationState, PollBudget, PortableCheckpoint, PresentationSmoother, QuarantineTable,
     ReconcileOutcome, ReconcileThresholds, ReconcileZone, ReliabilityOwner, RemoteDigestSample,
     RepeatLastInputPredictor, RollbackAbortReason, RollbackBackend, RollbackConfig,
@@ -695,7 +695,6 @@ fn mode_a_input_ack_mtu_shrink_reliable_cursor_and_delay_filler() {
             ReliabilityOwner::Native,
             ReliabilityOwner::Native,
         ],
-        max_reliable_message: 65536,
         encrypted: true,
         native_telemetry: true,
     };
@@ -1237,7 +1236,6 @@ impl TransportDriver for BusyStubDriver {
                         ReliabilityOwner::Native,
                         ReliabilityOwner::Native,
                     ],
-                    max_reliable_message: 1024,
                     encrypted: true,
                     native_telemetry: false,
                 },
@@ -1256,6 +1254,7 @@ impl TransportDriver for BusyStubDriver {
         &mut self,
         _session: SessionId,
         _message: OutboundMessage,
+        _now: Timestamp,
     ) -> Result<(), reelback_core::RejectedMessage> {
         Ok(())
     }
@@ -1268,7 +1267,11 @@ impl TransportDriver for BusyStubDriver {
         None
     }
 
-    fn telemetry(&self, _session: SessionId) -> Option<reelback_core::TransportTelemetry> {
+    fn telemetry(
+        &self,
+        _session: SessionId,
+        _now: Timestamp,
+    ) -> Option<reelback_core::TransportTelemetry> {
         None
     }
 
@@ -1281,14 +1284,14 @@ impl TransportDriver for BusyStubDriver {
 fn transport_mux_round_robin_clock_quarantine_reentry_and_smoother_nan_guard() {
     // 1. TransportMux round-robin fairness under max_events=1 serves both drivers!
     let mut mux = TransportMux::new();
-    mux.add_driver(Box::new(BusyStubDriver {
+    mux.mount(BusyStubDriver {
         session: SessionId::new(1, 1),
         tag: 1,
-    }));
-    mux.add_driver(Box::new(BusyStubDriver {
+    });
+    mux.mount(BusyStubDriver {
         session: SessionId::new(2, 1),
         tag: 2,
-    }));
+    });
     let mut ev1 = Vec::new();
     let mut ev2 = Vec::new();
     let _ = mux.poll(
@@ -1401,11 +1404,6 @@ fn transport_mux_round_robin_clock_quarantine_reentry_and_smoother_nan_guard() {
         aoi.evaluate(PeerId(1), e1, 90, false),
         InterestDecision::Enter
     );
-    let mut lost = LostRunTracker::new();
-    for ok in [true, false, false, false] {
-        lost.observe(ok);
-    }
-    assert_eq!(lost.max_consecutive_lost_run(), 3);
     let mut delay_ctrl = InputDelayController::new(0, 4, 1);
     assert_eq!(delay_ctrl.evaluate(60, 3, false), None);
     assert_eq!(delay_ctrl.evaluate(60, 3, false), None);
@@ -3115,15 +3113,23 @@ fn asym_p2_memory_transport_zero_unreliable_and_reconcile_discards_staged_effect
         UnreliableCapability::Unsupported
     );
     assert_eq!(
-        srv.try_send(sid, OutboundMessage::fast_input(vec![1], None))
-            .unwrap_err()
-            .error,
+        srv.try_send(
+            sid,
+            OutboundMessage::fast_input(vec![1], None),
+            Timestamp::ZERO
+        )
+        .unwrap_err()
+        .error,
         SendError::UnsupportedLane
     );
     assert_eq!(
-        cli.try_send(sid, OutboundMessage::fast_input(vec![1], None))
-            .unwrap_err()
-            .error,
+        cli.try_send(
+            sid,
+            OutboundMessage::fast_input(vec![1], None),
+            Timestamp::ZERO
+        )
+        .unwrap_err()
+        .error,
         SendError::UnsupportedLane
     );
 

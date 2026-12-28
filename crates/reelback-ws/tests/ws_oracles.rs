@@ -145,7 +145,11 @@ fn ws_reliable_fallback_auth_redundancy_clamp_and_selective_snapshot_drop() {
     // 3. Ownership-preserving TooLarge rejection.
     let too_big = vec![0xEEu8; 4096];
     let rej = client
-        .try_send(cli_sid, OutboundMessage::fast_input(too_big.clone(), None))
+        .try_send(
+            cli_sid,
+            OutboundMessage::fast_input(too_big.clone(), None),
+            Timestamp::ZERO,
+        )
         .unwrap_err();
     assert!(matches!(
         rej.error,
@@ -163,25 +167,41 @@ fn ws_reliable_fallback_auth_redundancy_clamp_and_selective_snapshot_drop() {
     // - 4 Lane 2 ordered control messages (MUST NEVER be dropped!)
     let bulk_blob = vec![0x5Au8; 32 * 1024];
     server
-        .try_send(srv_sid, OutboundMessage::reliable_bulk(bulk_blob.clone()))
+        .try_send(
+            srv_sid,
+            OutboundMessage::reliable_bulk(bulk_blob.clone()),
+            Timestamp::ZERO,
+        )
         .unwrap();
     for i in 0..16u8 {
         server
-            .try_send(srv_sid, OutboundMessage::fast_snapshot(vec![i; 400], None))
+            .try_send(
+                srv_sid,
+                OutboundMessage::fast_snapshot(vec![i; 400], None),
+                Timestamp::ZERO,
+            )
             .unwrap();
     }
     for i in 0..8u8 {
         server
-            .try_send(srv_sid, OutboundMessage::fast_input(vec![0xF0, i], None))
+            .try_send(
+                srv_sid,
+                OutboundMessage::fast_input(vec![0xF0, i], None),
+                Timestamp::ZERO,
+            )
             .unwrap();
     }
     for i in 0..4u8 {
         server
-            .try_send(srv_sid, OutboundMessage::reliable_ordered(vec![0xC0, i]))
+            .try_send(
+                srv_sid,
+                OutboundMessage::reliable_ordered(vec![0xC0, i]),
+                Timestamp::ZERO,
+            )
             .unwrap();
     }
 
-    let srv_tel = server.telemetry(srv_sid).unwrap();
+    let srv_tel = server.telemetry(srv_sid, Timestamp::ZERO).unwrap();
     assert!(
         srv_tel.application_drops > 0,
         "expected replaceable snapshots to shed under ws_backpressure_bytes"
@@ -270,8 +290,8 @@ fn transport_mux_unifies_native_webtransport_quic_and_websocket_fallback_servers
 
     // Mount BOTH heterogeneous drivers in one unified `TransportMux`!
     let mut mux = TransportMux::new();
-    mux.add_driver(Box::new(wt_srv));
-    mux.add_driver(Box::new(ws_srv));
+    mux.mount(wt_srv);
+    mux.mount(ws_srv);
 
     let mut wt_client = WebTransportClientDriver::connect(
         wt_url,
@@ -347,21 +367,31 @@ fn transport_mux_unifies_native_webtransport_quic_and_websocket_fallback_servers
         selective_bitmap: 0b101,
     };
     wt_client
-        .try_send(wt_cli_sid, ack_wt.into_fast_message().unwrap())
+        .try_send(
+            wt_cli_sid,
+            ack_wt.into_fast_message().unwrap(),
+            Timestamp::ZERO,
+        )
         .unwrap();
     ws_client
-        .try_send(ws_cli_sid, ack_ws.into_fast_message().unwrap())
+        .try_send(
+            ws_cli_sid,
+            ack_ws.into_fast_message().unwrap(),
+            Timestamp::ZERO,
+        )
         .unwrap();
     wt_client
         .try_send(
             wt_cli_sid,
             OutboundMessage::reliable_ordered(b"CTRL:WT".to_vec()),
+            Timestamp::ZERO,
         )
         .unwrap();
     ws_client
         .try_send(
             ws_cli_sid,
             OutboundMessage::reliable_ordered(b"CTRL:WS".to_vec()),
+            Timestamp::ZERO,
         )
         .unwrap();
 
@@ -381,7 +411,7 @@ fn transport_mux_unifies_native_webtransport_quic_and_websocket_fallback_servers
                     Lane::ReliableOrdered => OutboundMessage::reliable_ordered(m.payload),
                     Lane::ReliableBulk => OutboundMessage::reliable_bulk(m.payload),
                 };
-                mux.try_send(m.session, echo).unwrap();
+                mux.try_send(m.session, echo, Timestamp::ZERO).unwrap();
             }
         }
         std::thread::yield_now();
@@ -491,8 +521,10 @@ fn ws_symmetric_limit_negotiation_and_mux_client_auth_rejection() {
             .unwrap();
     let bad_local_sid = bad_cli.session_id();
     let mut cli_mux = TransportMux::new();
-    let d_idx = cli_mux.add_driver(Box::new(bad_cli));
-    let mux_sid = cli_mux.register_outbound_session(d_idx, bad_local_sid);
+    let d_idx = cli_mux.mount(bad_cli);
+    let mux_sid = cli_mux
+        .register_outbound_session_for(d_idx, bad_local_sid)
+        .unwrap();
     let mut rejected = false;
     let deadline = Instant::now() + Duration::from_secs(5);
     let mut evs = Vec::new();
@@ -548,6 +580,7 @@ fn ws_symmetric_limit_negotiation_and_mux_client_auth_rejection() {
         .try_send(
             srv_sid,
             OutboundMessage::reliable_bulk(vec![0x77; 64 * 1024]),
+            Timestamp::ZERO,
         )
         .unwrap_err();
     assert_eq!(
@@ -732,24 +765,40 @@ async fn ws_loopback_coalesces_only_snapshots_during_a_stalled_writer_burst() {
     let id = connected(&mut server).await;
     let bulk = vec![0x5a; 32 * 1024];
     server
-        .try_send(id, OutboundMessage::reliable_bulk(bulk.clone()))
+        .try_send(
+            id,
+            OutboundMessage::reliable_bulk(bulk.clone()),
+            Timestamp::ZERO,
+        )
         .unwrap();
     for seq in 0..60 {
         server
-            .try_send(id, OutboundMessage::fast_snapshot(vec![seq; 400], None))
+            .try_send(
+                id,
+                OutboundMessage::fast_snapshot(vec![seq; 400], None),
+                Timestamp::ZERO,
+            )
             .unwrap();
     }
     for seq in 0..10 {
         server
-            .try_send(id, OutboundMessage::fast_input(vec![seq], None))
+            .try_send(
+                id,
+                OutboundMessage::fast_input(vec![seq], None),
+                Timestamp::ZERO,
+            )
             .unwrap();
     }
     for seq in 0..4 {
         server
-            .try_send(id, OutboundMessage::reliable_ordered(vec![seq]))
+            .try_send(
+                id,
+                OutboundMessage::reliable_ordered(vec![seq]),
+                Timestamp::ZERO,
+            )
             .unwrap();
     }
-    let telemetry = server.telemetry(id).unwrap();
+    let telemetry = server.telemetry(id, Timestamp::ZERO).unwrap();
     assert_eq!(telemetry.application_drops, 59);
     assert_eq!(telemetry.lanes.map(|l| l.queued_messages), [11, 1, 4]);
     let mut inputs = Vec::new();
@@ -774,7 +823,7 @@ async fn ws_loopback_coalesces_only_snapshots_during_a_stalled_writer_burst() {
     assert_eq!(bulks, [bulk]);
     assert!(
         server
-            .telemetry(id)
+            .telemetry(id, Timestamp::ZERO)
             .unwrap()
             .lanes
             .iter()
@@ -1110,13 +1159,17 @@ async fn immediate_disconnect_after_queued_ordered_rpc_tears_down_without_partia
         OutboundMessage::reliable_ordered(vec![]),
     ] {
         let lane = msg.lane;
-        client.try_send(cid, msg).unwrap();
+        client.try_send(cid, msg, Timestamp::ZERO).unwrap();
         assert!(
             matches!(next_event(&mut server).await,TransportEvent::Message(m) if m.session==sid && m.lane==lane && m.payload.is_empty())
         );
     }
     client
-        .try_send(cid, OutboundMessage::reliable_ordered(vec![42; 8192]))
+        .try_send(
+            cid,
+            OutboundMessage::reliable_ordered(vec![42; 8192]),
+            Timestamp::ZERO,
+        )
         .unwrap();
     client.disconnect(cid, DisconnectReason::LocalClose(42));
     assert!(client.capabilities(cid).is_none() && client.payload_limits(cid).is_none());

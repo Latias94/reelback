@@ -275,13 +275,21 @@ async fn outbound_credits_survive_rejection_and_return_on_dequeue_and_close()
     let (event, [mut ordered, _fast, bulk]) = ready(&tx, id);
     assert!(tx.send(event).await.is_ok());
     core.drain_channel_bounded(Timestamp::ZERO);
-    core.try_send(id, OutboundMessage::reliable_ordered(vec![1; 30]))?;
-    let rejected = core.try_send(id, OutboundMessage::reliable_bulk(vec![2; 3]));
+    core.try_send(
+        id,
+        OutboundMessage::reliable_ordered(vec![1; 30]),
+        Timestamp::ZERO,
+    )?;
+    let rejected = core.try_send(
+        id,
+        OutboundMessage::reliable_bulk(vec![2; 3]),
+        Timestamp::ZERO,
+    );
     assert!(
         matches!(rejected, Err(RejectedMessage { error: SendError::WouldBlock, message }) if message.payload == vec![2;3])
     );
     let queued = || {
-        core.telemetry(id)
+        core.telemetry(id, Timestamp::ZERO)
             .map(|t| t.lanes.iter().map(|l| l.queued_bytes).sum::<usize>())
     };
     assert_eq!(queued(), Some(30));
@@ -293,10 +301,14 @@ async fn outbound_credits_survive_rejection_and_return_on_dequeue_and_close()
             .is_some()
     );
     assert_eq!(queued(), Some(0));
-    core.try_send(id, OutboundMessage::reliable_bulk(vec![3; 32]))?;
+    core.try_send(
+        id,
+        OutboundMessage::reliable_bulk(vec![3; 32]),
+        Timestamp::ZERO,
+    )?;
     core.disconnect(id, DisconnectReason::LocalClose(0));
     drop(bulk);
-    assert!(core.telemetry(id).is_some_and(|t| {
+    assert!(core.telemetry(id, Timestamp::ZERO).is_some_and(|t| {
         t.lanes
             .iter()
             .all(|l| l.queued_bytes == 0 && l.queued_messages == 0)
@@ -311,15 +323,31 @@ async fn fast_deadlines_expire_at_enqueue_and_dequeue() -> Result<(), RejectedMe
     let (event, [_, mut fast, _]) = ready(&tx, id);
     assert!(tx.send(event).await.is_ok());
     core.drain_channel_bounded(Timestamp(5));
-    core.try_send(id, OutboundMessage::fast_input(vec![], Some(Timestamp(5))))?;
+    core.try_send(
+        id,
+        OutboundMessage::fast_input(vec![], Some(Timestamp(5))),
+        Timestamp(5),
+    )?;
     assert!(fast.try_recv().is_ok_and(|msg| msg.dequeue().is_some()));
-    core.try_send(id, OutboundMessage::fast_input(vec![0], Some(Timestamp(4))))?;
+    core.try_send(
+        id,
+        OutboundMessage::fast_input(vec![0], Some(Timestamp(4))),
+        Timestamp(5),
+    )?;
     assert!(fast.is_empty());
-    core.try_send(id, OutboundMessage::fast_input(vec![1], Some(Timestamp(6))))?;
+    core.try_send(
+        id,
+        OutboundMessage::fast_input(vec![1], Some(Timestamp(6))),
+        Timestamp(5),
+    )?;
     core.drain_channel_bounded(Timestamp(7));
     core.drain_channel_bounded(Timestamp(1));
     assert!(fast.recv().await.is_some_and(|msg| msg.dequeue().is_none()));
-    assert_eq!(core.telemetry(id).map(|t| t.application_drops), Some(2));
+    assert_eq!(
+        core.telemetry(id, Timestamp(5))
+            .map(|t| t.application_drops),
+        Some(2)
+    );
     assert!(core.capabilities(id).is_some());
     assert!(tx.send(terminal(id)).await.is_ok());
     core.drain_channel_bounded(Timestamp(8));
@@ -475,9 +503,17 @@ async fn continuously_busy_lanes_each_win_once_in_three_frames() -> Result<(), R
         ..
     } = OutboundHarness::new(128);
     for _ in 0..2 {
-        core.try_send(id, OutboundMessage::reliable_ordered(vec![1]))?;
-        core.try_send(id, OutboundMessage::fast_input(vec![2], None))?;
-        core.try_send(id, OutboundMessage::reliable_bulk(vec![3]))?;
+        core.try_send(
+            id,
+            OutboundMessage::reliable_ordered(vec![1]),
+            Timestamp::ZERO,
+        )?;
+        core.try_send(
+            id,
+            OutboundMessage::fast_input(vec![2], None),
+            Timestamp::ZERO,
+        )?;
+        core.try_send(id, OutboundMessage::reliable_bulk(vec![3]), Timestamp::ZERO)?;
     }
     let mut cursor = 0;
     for _ in 0..64 {
@@ -491,7 +527,7 @@ async fn continuously_busy_lanes_each_win_once_in_three_frames() -> Result<(), R
                 .and_then(QueuedMessage::dequeue);
             assert_eq!(next.as_ref().map(|m| m.lane), Some(expected));
             if let Some(msg) = next {
-                core.try_send(id, msg)?;
+                core.try_send(id, msg, Timestamp::ZERO)?;
             }
         }
     }
@@ -608,8 +644,12 @@ async fn in_memory_handshake_and_stalled_reliable_write_close_session()
     ));
     // The whole wire frame cannot fit into the unread duplex buffer.
     assert!(
-        core.try_send(id, OutboundMessage::reliable_ordered(vec![1; 32]))
-            .is_ok()
+        core.try_send(
+            id,
+            OutboundMessage::reliable_ordered(vec![1; 32]),
+            Timestamp::ZERO
+        )
+        .is_ok()
     );
     tokio::time::timeout(Duration::from_secs(2), session).await??;
     events.clear();
@@ -676,17 +716,29 @@ async fn replaceable_snapshot_sheds_when_outbound_byte_budget_is_full()
     core.drain_channel_bounded(Timestamp::ZERO);
     // Saturate `max_outbound_bytes_per_session` (32B) via one reliable frame while keeping
     // `backpressure_bytes` (128B) and `lane0_tx` queue slots (8) open.
-    core.try_send(id, OutboundMessage::reliable_ordered(vec![1; 32]))?;
+    core.try_send(
+        id,
+        OutboundMessage::reliable_ordered(vec![1; 32]),
+        Timestamp::ZERO,
+    )?;
 
     // Replaceable snapshot must shed cleanly (`Ok(())` + `application_drops == 1`) instead of `WouldBlock`.
     assert!(
-        core.try_send(id, OutboundMessage::fast_snapshot(vec![3; 16], None))
-            .is_ok()
+        core.try_send(
+            id,
+            OutboundMessage::fast_snapshot(vec![3; 16], None),
+            Timestamp::ZERO
+        )
+        .is_ok()
     );
-    assert_eq!(core.telemetry(id).map(|t| t.application_drops), Some(1));
+    assert_eq!(
+        core.telemetry(id, Timestamp::ZERO)
+            .map(|t| t.application_drops),
+        Some(1)
+    );
     // Non-replaceable input MUST still return ownership-preserving `WouldBlock`.
     assert!(matches!(
-        core.try_send(id, OutboundMessage::fast_input(vec![4; 16], None)),
+        core.try_send(id, OutboundMessage::fast_input(vec![4; 16], None), Timestamp::ZERO),
         Err(RejectedMessage {
             error: SendError::WouldBlock,
             message,
@@ -722,8 +774,11 @@ fn wan_fallback_only_tightens_queue_limits() {
 async fn sixty_snapshots_leave_only_the_latest_credit_and_payload() -> Result<(), RejectedMessage> {
     let mut h = OutboundHarness::new(1);
     for seq in 0..60 {
-        h.core
-            .try_send(h.id, OutboundMessage::fast_snapshot(vec![seq], None))?;
+        h.core.try_send(
+            h.id,
+            OutboundMessage::fast_snapshot(vec![seq], None),
+            Timestamp::ZERO,
+        )?;
         check_queue(&h.stats, [(1, 1), (0, 0), (0, 0)], u64::from(seq));
     }
     let next = next_data(&mut h.lanes, &h.snapshots, &mut 0)
@@ -737,11 +792,17 @@ async fn sixty_snapshots_leave_only_the_latest_credit_and_payload() -> Result<()
 #[test]
 fn replacement_reuses_the_last_sixteen_bytes_of_credit() -> Result<(), RejectedMessage> {
     let mut h = OutboundHarness::new(32);
-    h.core
-        .try_send(h.id, OutboundMessage::reliable_ordered(vec![0; 16]))?;
+    h.core.try_send(
+        h.id,
+        OutboundMessage::reliable_ordered(vec![0; 16]),
+        Timestamp::ZERO,
+    )?;
     for seq in 1..=2 {
-        h.core
-            .try_send(h.id, OutboundMessage::fast_snapshot(vec![seq; 16], None))?;
+        h.core.try_send(
+            h.id,
+            OutboundMessage::fast_snapshot(vec![seq; 16], None),
+            Timestamp::ZERO,
+        )?;
         check_queue(&h.stats, [(1, 16), (0, 0), (1, 16)], u64::from(seq - 1));
     }
     let latest = h.snapshots.try_take().and_then(QueuedMessage::dequeue);
@@ -756,12 +817,21 @@ fn replacement_reuses_the_last_sixteen_bytes_of_credit() -> Result<(), RejectedM
 fn pressure_or_insufficient_credit_sheds_both_snapshots() -> Result<(), RejectedMessage> {
     for (threshold, size) in [(16, 1), (128, 17)] {
         let mut h = OutboundHarness::new(threshold);
-        h.core
-            .try_send(h.id, OutboundMessage::fast_snapshot(vec![1; 8], None))?;
-        h.core
-            .try_send(h.id, OutboundMessage::reliable_bulk(vec![2; 16]))?;
-        h.core
-            .try_send(h.id, OutboundMessage::fast_snapshot(vec![3; size], None))?;
+        h.core.try_send(
+            h.id,
+            OutboundMessage::fast_snapshot(vec![1; 8], None),
+            Timestamp::ZERO,
+        )?;
+        h.core.try_send(
+            h.id,
+            OutboundMessage::reliable_bulk(vec![2; 16]),
+            Timestamp::ZERO,
+        )?;
+        h.core.try_send(
+            h.id,
+            OutboundMessage::fast_snapshot(vec![3; size], None),
+            Timestamp::ZERO,
+        )?;
         assert!(h.snapshots.try_take().is_none());
         check_queue(&h.stats, [(0, 0), (1, 16), (0, 0)], 2);
     }
@@ -772,8 +842,11 @@ fn pressure_or_insufficient_credit_sheds_both_snapshots() -> Result<(), Rejected
 fn teardown_returns_snapshot_credit_without_writer_progress() -> Result<(), RejectedMessage> {
     for disconnect in [true, false] {
         let mut h = OutboundHarness::new(128);
-        h.core
-            .try_send(h.id, OutboundMessage::fast_snapshot(vec![1; 8], None))?;
+        h.core.try_send(
+            h.id,
+            OutboundMessage::fast_snapshot(vec![1; 8], None),
+            Timestamp::ZERO,
+        )?;
         if disconnect {
             assert!(h.core.disconnect(h.id, DisconnectReason::LocalClose(0)));
             check_queue(&h.stats, [(0, 0); 3], 0);
@@ -798,7 +871,7 @@ async fn continuously_busy_sources_each_win_once_in_four_frames() -> Result<(), 
         OutboundMessage::fast_snapshot(vec![2], None),
         OutboundMessage::reliable_bulk(vec![3]),
     ] {
-        h.core.try_send(h.id, msg)?;
+        h.core.try_send(h.id, msg, Timestamp::ZERO)?;
     }
     let mut cursor = 0;
     for expected in (0..4).cycle().take(256) {
@@ -807,7 +880,7 @@ async fn continuously_busy_sources_each_win_once_in_four_frames() -> Result<(), 
             .and_then(QueuedMessage::dequeue);
         assert!(next.as_ref().is_some_and(|m| m.payload == [expected]));
         if let Some(msg) = next {
-            h.core.try_send(h.id, msg)?;
+            h.core.try_send(h.id, msg, Timestamp::ZERO)?;
         }
     }
     check_queue(&h.stats, [(2, 2), (1, 1), (1, 1)], 0);
@@ -856,15 +929,21 @@ async fn full_input_fifo_does_not_block_snapshot_replacement_or_lose_inputs()
 -> Result<(), RejectedMessage> {
     let mut h = OutboundHarness::new(128);
     for seq in 0..8 {
-        h.core
-            .try_send(h.id, OutboundMessage::fast_input(vec![seq], None))?;
+        h.core.try_send(
+            h.id,
+            OutboundMessage::fast_input(vec![seq], None),
+            Timestamp::ZERO,
+        )?;
     }
     for seq in 8..=9 {
-        h.core
-            .try_send(h.id, OutboundMessage::fast_snapshot(vec![seq], None))?;
+        h.core.try_send(
+            h.id,
+            OutboundMessage::fast_snapshot(vec![seq], None),
+            Timestamp::ZERO,
+        )?;
     }
     assert!(
-        matches!(h.core.try_send(h.id, OutboundMessage::fast_input(vec![10], None)),
+        matches!(h.core.try_send(h.id, OutboundMessage::fast_input(vec![10], None), Timestamp::ZERO),
         Err(RejectedMessage { error: SendError::WouldBlock, message }) if message.payload == [10])
     );
     check_queue(&h.stats, [(9, 9), (0, 0), (0, 0)], 1);
@@ -888,13 +967,15 @@ fn expired_and_oversized_snapshots_preserve_the_pending_credit() -> Result<(), R
     h.core.try_send(
         h.id,
         OutboundMessage::fast_snapshot(vec![1; 16], Some(Timestamp(10))),
+        Timestamp(1),
     )?;
     h.core.try_send(
         h.id,
         OutboundMessage::fast_snapshot(vec![2], Some(Timestamp::ZERO)),
+        Timestamp(1),
     )?;
     assert!(
-        matches!(h.core.try_send(h.id, OutboundMessage::fast_snapshot(vec![3; 33], None)),
+        matches!(h.core.try_send(h.id, OutboundMessage::fast_snapshot(vec![3; 33], None), Timestamp::ZERO),
         Err(RejectedMessage { error: SendError::TooLarge {actual: 33, maximum: 32}, message }) if message.payload == [3; 33])
     );
     check_queue(&h.stats, [(1, 16), (0, 0), (0, 0)], 1);

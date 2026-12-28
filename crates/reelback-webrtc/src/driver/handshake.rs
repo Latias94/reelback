@@ -56,14 +56,6 @@ impl WebRtcEngine {
             return false;
         }
 
-        if !self.push_event(TransportEvent::Connecting {
-            session: session_id,
-            auth_payload: req.auth_payload.clone(),
-        }) {
-            self.teardown_session(session_id, DisconnectReason::TransportFault(7));
-            return false;
-        }
-
         let auth_result = match self.auth_hook.as_mut() {
             Some(hook) => hook.authenticate(&req.auth_payload),
             None => Err(1),
@@ -154,7 +146,7 @@ impl WebRtcEngine {
         };
         sess.peer_id = Some(accepted.peer_id);
         sess.limits = accepted.limits;
-        sess.capabilities.max_reliable_message = accepted.limits.max_reliable_message;
+
         let caps = sess.capabilities;
         let limits = sess.limits;
         if !self.push_event(TransportEvent::Connected {
@@ -318,7 +310,7 @@ impl WebRtcEngine {
                         preferred_bulk_chunk: self.config.preferred_bulk_chunk.min(negotiated_rel),
                         revision: 0,
                     };
-                    sess.capabilities.max_reliable_message = negotiated_rel;
+
                     (sess.capabilities, sess.limits)
                 };
                 if !self.push_event(TransportEvent::Connected {

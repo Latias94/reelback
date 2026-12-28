@@ -2,7 +2,6 @@
 //! `ScopedEntities`, `PriorityAccumulator`, `MtuStateDatagramPacker`, authenticated `PeerId`
 //! preservation, versioned despawn tombstones, and the `Loading -> InGame` schema fence.
 
-use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::vec;
 use alloc::vec::Vec;
@@ -405,6 +404,7 @@ pub struct ServerRoom {
     config: ServerRoomConfig,
     egress: RoomEgressController,
     pending_poll_egress_bytes: usize,
+    frame_time: Timestamp,
     mux: TransportMux,
     schemas: SchemaTable,
     shadow: ShadowTable,
@@ -448,6 +448,7 @@ impl ServerRoom {
             config,
             egress: RoomEgressController::default(),
             pending_poll_egress_bytes: 0,
+            frame_time: Timestamp::ZERO,
             mux: TransportMux::new(),
             dependencies: ScopeDependencies::new(&schemas),
             entity_groups: BTreeMap::new(),
@@ -487,7 +488,11 @@ impl ServerRoom {
                 report(
                     id,
                     self.mux
-                        .try_send(id, build_app_outbound_message(lane, payload))
+                        .try_send(
+                            id,
+                            build_app_outbound_message(lane, payload),
+                            self.frame_time,
+                        )
                         .map_err(|r| r.error),
                 );
             }
@@ -514,12 +519,6 @@ impl ServerRoom {
         self.send_app_message(session, M::LANE, &bytes)
             .map_err(super::AppMessageError::Send)
     }
-    /// Mounts a [`TransportDriver`] (e.g., `InMemoryServerDriver`, WebTransport, WebRTC, Steam)
-    /// into this room's internal [`TransportMux`].
-    pub fn add_driver(&mut self, driver: Box<dyn TransportDriver>) -> usize {
-        self.mux.add_driver(driver)
-    }
-
     /// Read-only access to the underlying [`TransportMux`].
     #[inline]
     #[must_use]
@@ -617,8 +616,8 @@ impl ServerRoom {
 
     /// Live transport telemetry (RTT, jitter, loss, lane queues) for `session`, if connected.
     #[must_use]
-    pub fn peer_telemetry(&self, session: SessionId) -> Option<TransportTelemetry> {
-        self.mux.telemetry(session)
+    pub fn peer_telemetry(&self, session: SessionId, now: Timestamp) -> Option<TransportTelemetry> {
+        self.mux.telemetry(session, now)
     }
 
     /// Current dynamic [`PayloadLimits`] (path MTU & reliable message cap) for `session`.
@@ -726,7 +725,9 @@ impl ServerRoom {
             return Err(SendError::NotConnected);
         }
         let msg = build_app_outbound_message(lane, payload);
-        self.mux.try_send(session, msg).map_err(|r| r.error)
+        self.mux
+            .try_send(session, msg, self.frame_time)
+            .map_err(|r| r.error)
     }
 
     /// Returns the last successfully queued structural epoch for a known peer.
@@ -779,7 +780,11 @@ impl ServerRoom {
         bytes.extend_from_slice(&scope.0.to_le_bytes());
         bytes.extend_from_slice(&next.to_le_bytes());
         self.mux
-            .try_send(session, OutboundMessage::reliable_ordered(bytes))
+            .try_send(
+                session,
+                OutboundMessage::reliable_ordered(bytes),
+                self.frame_time,
+            )
             .map_err(|r| r.error)?;
         Ok(peer.scope_epochs.bump(scope))
     }
@@ -873,6 +878,7 @@ impl ServerRoom {
             if let Err(rejected) = self.mux.try_send(
                 session,
                 OutboundMessage::fast_input(core::mem::take(packet), None),
+                self.frame_time,
             ) {
                 *packet = rejected.message.payload;
                 return Err(rejected.error);
@@ -1055,6 +1061,7 @@ impl ServerRoom {
     }
 
     fn try_send_in_game_ack(
+        now: Timestamp,
         mux: &mut TransportMux,
         session: SessionId,
         peer_state: &mut ServerPeerState,
@@ -1064,7 +1071,7 @@ impl ServerRoom {
             return;
         }
         let msg = OutboundMessage::reliable_ordered(vec![WIRE_TAG_SERVER_IN_GAME_ACK]);
-        match mux.try_send(session, msg) {
+        match mux.try_send(session, msg, now) {
             Ok(()) => {
                 peer_state.state = ServerLifecycle::InGame;
                 out_events.push(ServerRoomEvent::PeerInGame {
@@ -1087,7 +1094,7 @@ impl ServerRoom {
 
     fn flush_pending_in_game_acks(&mut self, out_events: &mut Vec<ServerRoomEvent>) {
         for (&session, peer) in &mut self.peers {
-            Self::try_send_in_game_ack(&mut self.mux, session, peer, out_events);
+            Self::try_send_in_game_ack(self.frame_time, &mut self.mux, session, peer, out_events);
         }
     }
 
@@ -1102,6 +1109,7 @@ impl ServerRoom {
         budget: PollBudget,
         out_events: &mut Vec<ServerRoomEvent>,
     ) -> PollOutcome {
+        self.frame_time = now;
         self.flush_pending_in_game_acks(out_events);
         let mut events = core::mem::take(&mut self.transport_events_scratch);
         events.clear();
@@ -1109,7 +1117,6 @@ impl ServerRoom {
 
         for ev in events.drain(..) {
             match ev {
-                TransportEvent::Connecting { .. } => {}
                 TransportEvent::Connected {
                     session,
                     peer_id,
@@ -1274,6 +1281,7 @@ impl ServerRoom {
             &mut Vec<PriorityCandidate>,
         ),
     {
+        self.frame_time = now;
         self.last_broadcast_tick = tick;
         // Phase 1: callbacks never cross a thread boundary, even when the host captures Rc.
         for (&session, peer) in &mut self.peers {
@@ -1350,7 +1358,7 @@ impl ServerRoom {
                 cap = cap.min(cfg.max_peer_egress_bps);
             }
             let sample = if cfg.respect_peer_telemetry {
-                self.mux.telemetry(session)
+                self.mux.telemetry(session, self.frame_time)
             } else {
                 None
             };
@@ -1474,7 +1482,13 @@ impl ServerRoom {
                     && peer.state == ServerLifecycle::Loading
                 {
                     peer.state = ServerLifecycle::Entering;
-                    Self::try_send_in_game_ack(&mut self.mux, session, peer, out_events);
+                    Self::try_send_in_game_ack(
+                        self.frame_time,
+                        &mut self.mux,
+                        session,
+                        peer,
+                        out_events,
+                    );
                 }
             }
             (Lane::ReliableOrdered, WIRE_TAG_SCOPE_ACK) => {
@@ -1584,9 +1598,11 @@ impl ServerRoom {
                     pong.push(WIRE_TAG_CLOCK_PONG);
                     pong.extend_from_slice(&client_sent_us.to_le_bytes());
                     pong.extend_from_slice(&self.last_broadcast_tick.get().to_le_bytes());
-                    let _ = self
-                        .mux
-                        .try_send(session, OutboundMessage::fast_input(pong, None));
+                    let _ = self.mux.try_send(
+                        session,
+                        OutboundMessage::fast_input(pong, None),
+                        self.frame_time,
+                    );
                 }
             }
             (lane, WIRE_TAG_APP_MESSAGE) => {
@@ -2096,8 +2112,12 @@ impl ServerPeerState {
             WIRE_TAG_SERVER_INPUT_ACK,
             self.input_buffer.build_ack_summary(),
         );
-        mux.try_send(session, OutboundMessage::fast_input(ack.to_vec(), None))
-            .map_err(|rej| rej.error)?;
+        mux.try_send(
+            session,
+            OutboundMessage::fast_input(ack.to_vec(), None),
+            now,
+        )
+        .map_err(|rej| rej.error)?;
         self.input_ack_dirty = false;
         self.last_input_ack_at = Some(now);
         Ok(())
@@ -2122,7 +2142,7 @@ impl ServerPeerState {
         {
             let bytes = payload.len();
             let msg = OutboundMessage::reliable_ordered(payload);
-            match mux.try_send(session, msg) {
+            match mux.try_send(session, msg, now) {
                 Ok(()) => {
                     work.dispatched_bytes = config.packet_bytes(bytes);
                     for &(cmd, _) in &work.to_send_cmds_scratch {
@@ -2161,7 +2181,7 @@ impl ServerPeerState {
             && let Some(slice) = work.datagram_buf.get(..summary.bytes_written)
         {
             let msg = OutboundMessage::fast_snapshot(slice.to_vec(), None);
-            match mux.try_send(session, msg) {
+            match mux.try_send(session, msg, now) {
                 Ok(()) => {
                     work.dispatched_bytes = work
                         .dispatched_bytes
@@ -2227,7 +2247,7 @@ fn dispatch_errors_release_all_bindings_and_flush_accepted_sends() -> Result<(),
     let _clients: Vec<_> = (0..3)
         .map(|_| driver.connect_local_client(Vec::new()))
         .collect();
-    server.add_driver(Box::new(driver));
+    server.mount_driver(driver);
     let _ = server.poll(Timestamp::ZERO, PollBudget::default(), &mut Vec::new());
     assert_eq!(server.peers.len(), 3);
     let entity = EntityKey::new(
@@ -2287,7 +2307,7 @@ fn dispatch_errors_release_all_bindings_and_flush_accepted_sends() -> Result<(),
             );
             let stats = server
                 .mux
-                .telemetry(session)
+                .telemetry(session, now)
                 .ok_or(ReplicationError::PreparedBatchMismatch)?;
             assert_eq!(stats.tx_bytes > 0, !fail_before_dispatch && i < 2);
             if !fail_before_dispatch {

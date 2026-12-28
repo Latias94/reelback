@@ -812,7 +812,7 @@ fn check_room_warm_empty_poll_and_tick_alloc_budget(
             ..Default::default()
         },
     );
-    server.add_driver(Box::new(mem));
+    server.mount_driver(mem);
     let mut client = ClientRoom::new(
         connector.connect_local_client(Vec::new()),
         schemas,
@@ -973,8 +973,9 @@ fn check_borrowed_history_and_replay() {
         assert_eq!(player.record_ref(1).unwrap().tick(), 1);
     });
     assert_eq!(count, 0);
-    let driver = InMemoryServerDriver::new(Default::default(), SequentialAuthHook::default());
+    let mut driver = InMemoryServerDriver::new(Default::default(), SequentialAuthHook::default());
     let client = driver.connect_local_client(vec![]);
+    let _ = driver.poll(Timestamp::ZERO, &mut Vec::new(), PollBudget::default());
     let caps = driver.capabilities(client.session_id()).unwrap();
     // A non-Clone input makes accidental per-peer cloning a compile-time error.
     struct Input(u32);

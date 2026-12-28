@@ -181,7 +181,6 @@ impl WebTransportConfig {
                 ReliabilityOwner::Native,
                 ReliabilityOwner::Native,
             ],
-            max_reliable_message: self.max_reliable_message,
             encrypted: true,
             native_telemetry: true,
         }
@@ -373,7 +372,6 @@ struct DriverCore {
     shutdown_tx: watch::Sender<bool>,
     tasks: Vec<JoinHandle<()>>,
     client_task: Option<JoinHandle<()>>,
-    last_now: Timestamp,
 }
 
 impl DriverCore {
@@ -391,14 +389,11 @@ impl DriverCore {
             shutdown_tx,
             tasks: Vec::new(),
             client_task: None,
-            last_now: Timestamp::ZERO,
         }
     }
 
     fn drain_channel_bounded(&mut self, now: Timestamp) {
-        self.last_now = self.last_now.max(now);
-        self.clock
-            .store(self.last_now.as_micros(), Ordering::Release);
+        self.clock.fetch_max(now.as_micros(), Ordering::Release);
         // Each staged event still owns its admission credits. Bound the work of one
         // drain even if producers keep refilling the channel with stale events.
         for _ in 0..self.inbound_rx.len() {
@@ -427,7 +422,7 @@ impl DriverCore {
                     let Some(sess) = self.sessions.get(&msg.session).filter(|s| s.connected) else {
                         continue;
                     };
-                    msg.received_at = self.last_now;
+                    msg.received_at = now;
                     sess.stats
                         .rx_bytes
                         .fetch_add(msg.payload.len() as u64, Ordering::Relaxed);
@@ -511,6 +506,7 @@ impl DriverCore {
         &mut self,
         session: SessionId,
         message: OutboundMessage,
+        now: Timestamp,
     ) -> Result<(), RejectedMessage> {
         let Some(handle) = self.sessions.get(&session) else {
             return Err(RejectedMessage {
@@ -546,7 +542,15 @@ impl DriverCore {
                 },
             });
         }
-        if handle.stats.drop_expired(&message) {
+        handle
+            .stats
+            .clock
+            .fetch_max(now.as_micros(), Ordering::Release);
+        if message.lane == Lane::UnreliableFast && message.is_expired(now) {
+            handle
+                .stats
+                .application_drops
+                .fetch_add(1, Ordering::Relaxed);
             return Ok(());
         }
 
@@ -610,8 +614,7 @@ impl DriverCore {
             .map(|s| s.limits)
     }
 
-    fn telemetry(&self, session: SessionId) -> Option<TransportTelemetry> {
-        let now = self.last_now;
+    fn telemetry(&self, session: SessionId, now: Timestamp) -> Option<TransportTelemetry> {
         self.sessions
             .get(&session)
             .map(|s| s.stats.snapshot_telemetry(now))
@@ -782,8 +785,9 @@ impl TransportDriver for WebTransportServerDriver {
         &mut self,
         session: SessionId,
         message: OutboundMessage,
+        now: Timestamp,
     ) -> Result<(), RejectedMessage> {
-        self.core.try_send(session, message)
+        self.core.try_send(session, message, now)
     }
 
     fn capabilities(&self, session: SessionId) -> Option<TransportCapabilities> {
@@ -794,8 +798,8 @@ impl TransportDriver for WebTransportServerDriver {
         self.core.payload_limits(session)
     }
 
-    fn telemetry(&self, session: SessionId) -> Option<TransportTelemetry> {
-        self.core.telemetry(session)
+    fn telemetry(&self, session: SessionId, now: Timestamp) -> Option<TransportTelemetry> {
+        self.core.telemetry(session, now)
     }
 
     fn flush(&mut self, now: Timestamp) {
@@ -904,8 +908,9 @@ impl TransportDriver for WebTransportClientDriver {
         &mut self,
         session: SessionId,
         message: OutboundMessage,
+        now: Timestamp,
     ) -> Result<(), RejectedMessage> {
-        self.core.try_send(session, message)
+        self.core.try_send(session, message, now)
     }
 
     fn capabilities(&self, session: SessionId) -> Option<TransportCapabilities> {
@@ -916,8 +921,8 @@ impl TransportDriver for WebTransportClientDriver {
         self.core.payload_limits(session)
     }
 
-    fn telemetry(&self, session: SessionId) -> Option<TransportTelemetry> {
-        self.core.telemetry(session)
+    fn telemetry(&self, session: SessionId, now: Timestamp) -> Option<TransportTelemetry> {
+        self.core.telemetry(session, now)
     }
 
     fn flush(&mut self, now: Timestamp) {

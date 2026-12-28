@@ -23,7 +23,7 @@ fn send_relay(drv: &mut SimDriver, sid: SessionId, msg: &RelayWireMessage) {
         Lane::ReliableBulk => OutboundMessage::reliable_bulk(bytes),
         Lane::ReliableOrdered => OutboundMessage::reliable_ordered(bytes),
     };
-    let _ = drv.try_send(sid, out);
+    let _ = drv.try_send(sid, out, Timestamp::ZERO);
 }
 
 /// Runs a full Mode C room chaos simulation over any `LinkProfile` and verifies every authority,
@@ -40,7 +40,9 @@ pub fn run_mode_c_seed(seed: u64, ticks: u64, profile: LinkProfile, trigger_fail
     for idx in 0..peer_count {
         let p_id = PeerId((idx + 1) as u32);
         let p_drv = net.create_endpoint();
-        let (srv_sid, cli_sid) = net.connect_pair(&srv_drv, &p_drv, profile, profile);
+        let (srv_sid, cli_sid) = net
+            .try_connect_pair(&srv_drv, &p_drv, profile, profile)
+            .unwrap();
         peers.push((p_id, p_drv, srv_sid, cli_sid, true));
     }
 
@@ -370,7 +372,7 @@ pub fn run_mode_c_seed(seed: u64, ticks: u64, profile: LinkProfile, trigger_fail
         relay.stats().forwarded_states
     );
     for &(_, _, srv_sid, _, alive) in &peers {
-        if alive && let Some(tel) = srv_drv.telemetry(srv_sid) {
+        if alive && let Some(tel) = srv_drv.telemetry(srv_sid, now) {
             for lane in &tel.lanes {
                 assert_eq!(lane.software_retransmits, 0, "zero double-ARQ violated");
             }

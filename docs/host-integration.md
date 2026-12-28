@@ -344,7 +344,7 @@ and idiomatic Rust abstractions across Mode A, Mode B, and Mode C:
   separate live vs replay side effects.
 - **Typed `TransportMux`, turnkey rooms, bulk chunking, zero-copy replay & hardened UDP**:
   - `TransportMux`: Mount concrete drivers via `mux.mount(driver) -> DriverKey<D>` for typed
-    `driver_ref` / `driver_mut` access and `register_outbound_session_for(key, local_session)`.
+    `driver` / `driver_mut` access and `register_outbound_session_for(key, local_session)`.
   - Mode A: `ArenaRoom<D, B, P, E = (), T = NoopTelemetrySink>` bundles `RollbackSession` +
     `TransportDriver` + timeline-isolated `InputAck` + basis-tagged `WIRE_TAG_ARENA_DIGEST`
     comparison, three-lane `send_app_message` / `ArenaRoomEvent::AppMessageReceived`, built-in
@@ -402,7 +402,7 @@ and idiomatic Rust abstractions across Mode A, Mode B, and Mode C:
     single-session Dedicated Worker. Never reuse a Worker instance for a reconnect or fallback dial.
   - **Automatic failover & 3-transport `AuthRejected` symmetry**: Wrap ordered candidate drivers
     (`UDP -> WebTransport -> WebSocket` on native, `WebTransport -> WebSocket` on Wasm32) in
-    `FallbackTransportDriver` (driven by `#![no_std]` `FallbackConnector`). All three transports
+    `FallbackTransportDriver`. All three transports
     (`reelback-udp`, `reelback-webtransport-native`, `reelback-ws`) and the browser Worker preserve
     post-connect `DisconnectReason::AuthRejected(u16)` (`0x5343` schema mismatch, `409` duplicate
     `PeerId`) unambiguously so `FallbackTransportDriver` stops fail-closed without retry loops.

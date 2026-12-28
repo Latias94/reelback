@@ -91,6 +91,7 @@ struct BaselineRecoveryState {
 /// revision-keyed local baseline history, wakeup-scheduled `BaselineMissing` recovery, automatic
 /// Lane 0 `StateAck` replies, RTT/clock controllers, and [`SnapshotInterpolationBuffer`] (M4.4).
 pub struct ClientRoom<D: TransportDriver> {
+    frame_time: Timestamp,
     driver: D,
     schemas: SchemaTable,
     config: ClientRoomConfig,
@@ -151,6 +152,7 @@ impl<D: TransportDriver> ClientRoom<D> {
             .max()
             .unwrap_or(16);
         Self {
+            frame_time: Timestamp::ZERO,
             driver,
             schemas,
             config,
@@ -554,7 +556,9 @@ impl<D: TransportDriver> ClientRoom<D> {
             return Err(SendError::NotConnected);
         }
         let msg = build_app_outbound_message(lane, payload);
-        self.driver.try_send(session, msg).map_err(|r| r.error)
+        self.driver
+            .try_send(session, msg, self.frame_time)
+            .map_err(|r| r.error)
     }
 
     /// Evicts cached local baseline words for `(entity, component)` while preserving its revision
@@ -620,7 +624,11 @@ impl<D: TransportDriver> ClientRoom<D> {
         payload.push(WIRE_TAG_CLIENT_IN_GAME);
         payload.extend_from_slice(&fp.0);
         self.driver
-            .try_send(session, OutboundMessage::reliable_ordered(payload))
+            .try_send(
+                session,
+                OutboundMessage::reliable_ordered(payload),
+                self.frame_time,
+            )
             .map_err(|r| r.error)?;
         if let ClientLifecycle::Active { stage, .. } = &mut self.lifecycle {
             *stage = PeerStage::Entering;
@@ -638,22 +646,27 @@ impl<D: TransportDriver> ClientRoom<D> {
     ///
     /// Fails closed with [`SendError::NotConnected`] until server confirms [`PeerStage::InGame`]
     /// (`TD-09`). An unacknowledged tick can only be resent with identical bytes.
-    pub fn send_input(&mut self, tick: CompletedTick, input_bytes: &[u8]) -> Result<(), SendError> {
+    pub fn send_input(
+        &mut self,
+        tick: CompletedTick,
+        input_bytes: &[u8],
+    ) -> Result<(), super::InputSubmitError> {
         let session = self.session_id().ok_or(SendError::NotConnected)?;
         if self.disconnecting() || self.stage() != PeerStage::InGame {
-            return Err(SendError::NotConnected);
+            return Err(SendError::NotConnected.into());
         }
         let existing = self.pending_inputs.iter().find(|(t, _)| *t == tick);
         if existing.is_some_and(|(_, bytes)| bytes != input_bytes)
             || (existing.is_none() && self.evicted_unacked_through.is_some_and(|t| tick <= t))
         {
-            return Err(SendError::ConflictingInput(tick));
+            return Err(super::InputSubmitError::ConflictingInput(tick));
         }
         if input_bytes.len() > MAX_CLIENT_INPUT_PAYLOAD_BYTES {
             return Err(SendError::TooLarge {
                 actual: input_bytes.len(),
                 maximum: MAX_CLIENT_INPUT_PAYLOAD_BYTES,
-            });
+            }
+            .into());
         }
         let redundancy = self.capabilities().map_or(1usize, |caps| {
             usize::from(
@@ -710,7 +723,11 @@ impl<D: TransportDriver> ClientRoom<D> {
             append(tick, input_bytes);
         }
         self.driver
-            .try_send(session, OutboundMessage::fast_input(payload, None))
+            .try_send(
+                session,
+                OutboundMessage::fast_input(payload, None),
+                self.frame_time,
+            )
             .map_err(|r| r.error)?;
         if existing.is_none() {
             let pos = self.pending_inputs.partition_point(|(t, _)| *t < tick);
@@ -736,7 +753,7 @@ impl<D: TransportDriver> ClientRoom<D> {
         payload.push(WIRE_TAG_CLOCK_PING);
         payload.extend_from_slice(&now.as_micros().to_le_bytes());
         self.driver
-            .try_send(session, OutboundMessage::fast_input(payload, None))
+            .try_send(session, OutboundMessage::fast_input(payload, None), now)
             .map_err(|r| r.error)
     }
 
@@ -767,6 +784,7 @@ impl<D: TransportDriver> ClientRoom<D> {
         budget: PollBudget,
         out_events: &mut dyn ClientEvents,
     ) -> PollOutcome {
+        self.frame_time = now;
         self.confirmation_cuts.expire(now);
         if !self.disconnecting() {
             let _ = self.flush_pending_scope_acks();
@@ -779,7 +797,6 @@ impl<D: TransportDriver> ClientRoom<D> {
 
         for ev in events.drain(..) {
             match ev {
-                TransportEvent::Connecting { .. } => {}
                 TransportEvent::Connected {
                     session,
                     capabilities,
@@ -1271,7 +1288,7 @@ impl<D: TransportDriver> ClientRoom<D> {
                 applied_mask,
             })
         {
-            let _ = self.driver.try_send(session, ack_msg);
+            let _ = self.driver.try_send(session, ack_msg, now);
         }
         Ok(())
     }
@@ -1430,10 +1447,11 @@ impl<D: TransportDriver> ClientRoom<D> {
             let Ok(payload) = encode_scope_ack_batch(&chunk) else {
                 break;
             };
-            match self
-                .driver
-                .try_send(session, OutboundMessage::reliable_ordered(payload))
-            {
+            match self.driver.try_send(
+                session,
+                OutboundMessage::reliable_ordered(payload),
+                self.frame_time,
+            ) {
                 Ok(()) => {
                     for &(_, entity, _) in &chunk {
                         self.pending_scope_acks.remove(&entity);
@@ -1476,7 +1494,7 @@ impl<D: TransportDriver> ClientRoom<D> {
             else {
                 continue;
             };
-            match self.driver.try_send(session, bm_msg) {
+            match self.driver.try_send(session, bm_msg, now) {
                 Ok(()) => {
                     sent_updates.push(((entity, component), state.retry_delay_us));
                     out_events.push(ClientRoomEvent::BaselineMissingSent { entity, component });

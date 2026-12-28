@@ -7,7 +7,7 @@ use crate::protocol::{
     encode_handshake_reject, encode_handshake_request, parse_stream_role, read_stream_frame,
 };
 
-pub(super) use reelback_core::transport_framing::HandshakeStepError;
+pub(super) use reelback_driver_tokio::handshake::HandshakeStepError;
 
 pub(super) async fn report_handshake_error(
     error: HandshakeStepError,

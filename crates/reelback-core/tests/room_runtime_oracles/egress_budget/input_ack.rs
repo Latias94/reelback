@@ -256,7 +256,11 @@ fn malformed_envelopes_cannot_apply_either_half_of_a_full_key_batch() {
     let deliver = |room: &mut Room, payload| {
         room.server
             .mux_mut()
-            .try_send(session, OutboundMessage::fast_snapshot(payload, None))
+            .try_send(
+                session,
+                OutboundMessage::fast_snapshot(payload, None),
+                Timestamp::ZERO,
+            )
             .unwrap();
         let _ = room.clients[0].poll(Timestamp::from_millis(40), POLL, &mut Vec::new());
     };

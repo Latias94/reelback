@@ -42,6 +42,7 @@ impl TransportDriver for Capture {
         &mut self,
         session: SessionId,
         message: OutboundMessage,
+        now: Timestamp,
     ) -> Result<(), RejectedMessage> {
         self.first.get_or_insert(session);
         if self.reject_state && message.lane == Lane::UnreliableFast {
@@ -52,7 +53,7 @@ impl TransportDriver for Capture {
         }
         // Model an accepted snapshot later shed by the fallback writer.
         if !(self.reliable_fallback && message.is_replaceable_snapshot) {
-            self.inner.try_send(session, message.clone())?;
+            self.inner.try_send(session, message.clone(), now)?;
         }
         self.packets.push((session, message));
         Ok(())
@@ -67,11 +68,11 @@ impl TransportDriver for Capture {
     fn payload_limits(&self, s: SessionId) -> Option<PayloadLimits> {
         self.inner.payload_limits(s)
     }
-    fn telemetry(&self, s: SessionId) -> Option<TransportTelemetry> {
+    fn telemetry(&self, s: SessionId, now: Timestamp) -> Option<TransportTelemetry> {
         if self.first == Some(s) && self.degraded.is_some() {
             return self.degraded;
         }
-        self.inner.telemetry(s)
+        self.inner.telemetry(s, now)
     }
     fn flush(&mut self, now: Timestamp) {
         self.inner.flush(now);
@@ -160,7 +161,7 @@ impl Room {
         }
     }
     fn capture(&self) -> &Capture {
-        self.server.mux().driver_ref(self.driver).unwrap()
+        self.server.mux().driver(self.driver).unwrap()
     }
     fn capture_mut(&mut self) -> &mut Capture {
         self.server.mux_mut().driver_mut(self.driver).unwrap()

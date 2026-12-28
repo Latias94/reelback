@@ -63,7 +63,7 @@ fn gns_steam_ticket_auth_three_lane_isolation_telemetry_and_mux_interop() {
 
     // Mount server inside `TransportMux` to verify seamless mux compatibility!
     let mut mux = TransportMux::new();
-    mux.add_driver(Box::new(srv));
+    mux.mount(srv);
 
     let status = GnsQuickStatus {
         ping_ms: Some(32),
@@ -126,7 +126,7 @@ fn gns_steam_ticket_auth_three_lane_isolation_telemetry_and_mux_interop() {
     // 3. Ownership-preserving TooLarge rejection on Lane 0.
     let big = vec![0xAA; 1024];
     let rej = good_cli
-        .try_send(cli_sid, OutboundMessage::fast_input(big.clone(), None))
+        .try_send(cli_sid, OutboundMessage::fast_input(big.clone(), None), now)
         .unwrap_err();
     assert_eq!(
         rej.error,
@@ -144,15 +144,20 @@ fn gns_steam_ticket_auth_three_lane_isolation_telemetry_and_mux_interop() {
         selective_bitmap: 0b101,
     };
     good_cli
-        .try_send(cli_sid, ack.into_fast_message().unwrap())
+        .try_send(cli_sid, ack.into_fast_message().unwrap(), now)
         .unwrap();
     good_cli
-        .try_send(cli_sid, OutboundMessage::reliable_bulk(vec![0x5B; 12_000]))
+        .try_send(
+            cli_sid,
+            OutboundMessage::reliable_bulk(vec![0x5B; 12_000]),
+            now,
+        )
         .unwrap();
     good_cli
         .try_send(
             cli_sid,
             OutboundMessage::reliable_ordered(b"SPAWN:1".to_vec()),
+            now,
         )
         .unwrap();
 
@@ -182,7 +187,7 @@ fn gns_steam_ticket_auth_three_lane_isolation_telemetry_and_mux_interop() {
     }
     assert!(got_fast && got_bulk && got_ord);
 
-    let tel = good_cli.telemetry(cli_sid).unwrap();
+    let tel = good_cli.telemetry(cli_sid, now).unwrap();
     assert_eq!(tel.smoothed_rtt_us, Some(32_000));
     assert_eq!(tel.packet_loss_ppm, Some(500));
     // Verify connection-wide `pending_reliable_bytes` is not double-counted across Bulk + Ordered.
@@ -211,7 +216,11 @@ fn gns_steam_ticket_auth_three_lane_isolation_telemetry_and_mux_interop() {
 
     // 6. PollBudget::max_bytes smaller than a single large ReliableBulk message MUST NOT livelock!
     good_cli
-        .try_send(cli_sid, OutboundMessage::reliable_bulk(vec![0x7C; 16_384]))
+        .try_send(
+            cli_sid,
+            OutboundMessage::reliable_bulk(vec![0x7C; 16_384]),
+            now,
+        )
         .unwrap();
     srv_evs.clear();
     let blocked = mux.poll(
@@ -334,6 +343,7 @@ fn gns_cross_lane_early_bulk_before_handshake_ok_and_asymmetric_mtu_inbound_ok()
     srv.try_send(
         srv_sid,
         OutboundMessage::reliable_bulk(b"FIRST-BULK".to_vec()),
+        now,
     )
     .unwrap();
 
@@ -371,8 +381,12 @@ fn gns_cross_lane_early_bulk_before_handshake_ok_and_asymmetric_mtu_inbound_ok()
     );
     cli_evs.clear();
     let _ = cli.poll(now, &mut cli_evs, PollBudget::default());
-    srv.try_send(srv_sid, OutboundMessage::fast_input(vec![0x33; 900], None))
-        .unwrap();
+    srv.try_send(
+        srv_sid,
+        OutboundMessage::fast_input(vec![0x33; 900], None),
+        now,
+    )
+    .unwrap();
     cli_evs.clear();
     let _ = cli.poll(now, &mut cli_evs, PollBudget::default());
     assert!(
@@ -438,23 +452,14 @@ fn bounded_handshake_budget_siblings_mtu_deadlines_and_drop() {
         let mut cli = GnsTransportDriver::new_client(cb.clone(), cfg, vec![7]).unwrap();
         let (handle, _) = net.connect(&backend, &cb, GnsQuickStatus::default());
         let _ = cli.poll(now, &mut events, zero);
-        let blocked = srv.poll(now, &mut events, zero);
-        assert!(events.is_empty());
-        assert_eq!(blocked.blocked_event_min_bytes, Some(1));
-        let _ = srv.poll(
-            now,
-            &mut events,
-            PollBudget {
-                max_bytes: 1,
-                ..zero
-            },
-        );
+        let admitted = srv.poll(now, &mut events, zero);
+        assert_eq!(admitted.blocked_event_min_bytes, None);
         assert!(
-            matches!(events.as_slice(),[TransportEvent::Connecting{..},TransportEvent::Connected{peer_id:Some(PeerId(n)),..}] if *n==id)
+            matches!(events.as_slice(),[TransportEvent::Connected{peer_id:Some(PeerId(n)),..}] if *n==id)
         );
         let TransportEvent::Connected {
             session: server, ..
-        } = events[1]
+        } = events[0]
         else {
             panic!()
         };
@@ -477,10 +482,11 @@ fn bounded_handshake_budget_siblings_mtu_deadlines_and_drop() {
         cli.try_send(
             *sid,
             OutboundMessage::fast_input(vec![0], Some(Timestamp::ZERO)),
+            now,
         )
         .unwrap();
-        assert_eq!(cli.telemetry(*sid).unwrap().application_drops, 1);
-        cli.try_send(*sid, OutboundMessage::reliable_ordered(vec![1; len]))
+        assert_eq!(cli.telemetry(*sid, now).unwrap().application_drops, 1);
+        cli.try_send(*sid, OutboundMessage::reliable_ordered(vec![1; len]), now)
             .unwrap();
     }
     let out = srv.poll(
@@ -525,7 +531,7 @@ fn bounded_handshake_budget_siblings_mtu_deadlines_and_drop() {
         UnreliableCapability::Unsupported
     );
     assert_eq!(
-        srv.try_send(*sid, OutboundMessage::fast_input(vec![], None))
+        srv.try_send(*sid, OutboundMessage::fast_input(vec![], None), now)
             .unwrap_err()
             .error,
         SendError::UnsupportedLane
@@ -583,7 +589,7 @@ fn early_replay_is_batched_without_losing_frames() {
     let mut events = vec![];
     let _ = cli.poll(now, &mut events, PollBudget::default());
     let _ = srv.poll(now, &mut events, PollBudget::default());
-    let TransportEvent::Connected { session, .. } = events[1] else {
+    let TransportEvent::Connected { session, .. } = events[0] else {
         panic!()
     };
     events.clear();
@@ -593,7 +599,7 @@ fn early_replay_is_batched_without_losing_frames() {
         panic!()
     };
     for i in 0..10 {
-        srv.try_send(session, OutboundMessage::reliable_bulk(vec![i]))
+        srv.try_send(session, OutboundMessage::reliable_bulk(vec![i]), now)
             .unwrap();
     }
     srv.backend_mut()
@@ -768,7 +774,7 @@ fn server_suppresses_teardown_when_both_lifecycle_events_are_still_queued() {
 }
 
 #[test]
-fn mux_retires_connecting_route_before_connected_is_delivered() {
+fn mux_retires_route_after_connected_is_delivered() {
     let net = MockGnsNetwork::new();
     let server = net.create_backend();
     let client = net.create_backend();
@@ -784,7 +790,7 @@ fn mux_retires_connecting_route_before_connected_is_delivered() {
     let mut remote =
         GnsTransportDriver::new_client(client.clone(), GnsConfig::default(), vec![42]).unwrap();
     let mut mux = TransportMux::new();
-    let index = mux.add_driver(Box::new(driver));
+    let index = mux.mount(driver);
     net.connect(&server, &client, GnsQuickStatus::default());
     let now = Timestamp::from_micros(1);
     let _ = remote.poll(now, &mut Vec::new(), PollBudget::default());
@@ -793,9 +799,9 @@ fn mux_retires_connecting_route_before_connected_is_delivered() {
         ..PollBudget::default()
     };
     let mut events = Vec::new();
-    assert!(mux.poll(now, &mut events, budget).has_pending_work);
-    let [TransportEvent::Connecting { session, .. }] = events.as_slice() else {
-        panic!("expected Connecting, got {events:?}")
+    let _ = mux.poll(now, &mut events, budget);
+    let [TransportEvent::Connected { session, .. }] = events.as_slice() else {
+        panic!("expected Connected, got {events:?}")
     };
     let route = *session;
     assert!(mux.capabilities(route).is_some());
@@ -809,14 +815,15 @@ fn mux_retires_connecting_route_before_connected_is_delivered() {
     );
     assert!(mux.capabilities(route).is_none());
     assert_eq!(
-        mux.try_send(route, OutboundMessage::reliable_ordered(vec![1]))
+        mux.try_send(route, OutboundMessage::reliable_ordered(vec![1]), now)
             .unwrap_err()
             .error,
         SendError::NotConnected
     );
     // A leaked reverse mapping would return the original route for the first GNS handle.
     assert_ne!(
-        mux.register_outbound_session(index, reelback_core::SessionId::new(1, 1)),
+        mux.register_outbound_session_for(index, reelback_core::SessionId::new(1, 1))
+            .unwrap(),
         route
     );
 }
@@ -950,10 +957,12 @@ mod callbacks {
             OutboundMessage::reliable_bulk(vec![]),
         ] {
             driver.backend_mut().api_mut().blocked = true;
-            let rejected = driver.try_send(sid, msg).unwrap_err();
+            let rejected = driver.try_send(sid, msg, Timestamp::ZERO).unwrap_err();
             assert_eq!(rejected.error, SendError::WouldBlock);
             driver.backend_mut().api_mut().blocked = false;
-            driver.try_send(sid, rejected.message).unwrap();
+            driver
+                .try_send(sid, rejected.message, Timestamp::ZERO)
+                .unwrap();
             assert!(poll(&mut driver).is_empty());
         }
         assert_eq!(driver.session_count(), 1);
@@ -969,7 +978,11 @@ mod callbacks {
     fn gns_disconnect_linger_flushes_final_reliable_ordered_before_close_code() {
         let (mut driver, sid) = admitted();
         driver
-            .try_send(sid, OutboundMessage::reliable_ordered(vec![42]))
+            .try_send(
+                sid,
+                OutboundMessage::reliable_ordered(vec![42]),
+                Timestamp::ZERO,
+            )
             .unwrap();
         driver.disconnect(sid, DisconnectReason::LocalClose(57));
         let api = driver.backend_mut().api_mut();

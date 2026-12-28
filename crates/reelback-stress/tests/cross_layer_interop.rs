@@ -348,7 +348,7 @@ fn udp_reordered_concurrent_bulk_transfers_respect_logical_reassembly_budget() {
     let send = |server: &mut UdpServerCore<SequentialAuthHook>, start: u8, count: u8, now| {
         for byte in start..start + count {
             server
-                .try_send(s_sid, OutboundMessage::reliable_bulk(vec![byte; SIZE]))
+                .try_send(s_sid, OutboundMessage::reliable_bulk(vec![byte; SIZE]), now)
                 .unwrap();
         }
         server.flush(now);
@@ -385,7 +385,7 @@ fn udp_reordered_concurrent_bulk_transfers_respect_logical_reassembly_budget() {
     assert!(take(&mut client, now).is_empty());
     ack(&mut client, &mut server, now);
     assert_eq!(
-        server.telemetry(s_sid).unwrap().lanes[1].unacked_bytes,
+        server.telemetry(s_sid, now).unwrap().lanes[1].unacked_bytes,
         Some(4 * 1080 + SIZE)
     );
     for [head, _] in admitted {
@@ -397,7 +397,7 @@ fn udp_reordered_concurrent_bulk_transfers_respect_logical_reassembly_budget() {
     );
     ack(&mut client, &mut server, now);
     assert_eq!(
-        server.telemetry(s_sid).unwrap().lanes[1].unacked_bytes,
+        server.telemetry(s_sid, now).unwrap().lanes[1].unacked_bytes,
         Some(SIZE)
     );
     // Reclaimed capacity accepts both parts on the first retransmission.
@@ -409,7 +409,7 @@ fn udp_reordered_concurrent_bulk_transfers_respect_logical_reassembly_budget() {
     assert_eq!(take(&mut client, now), [vec![5; SIZE]]);
     ack(&mut client, &mut server, now);
     assert_eq!(
-        server.telemetry(s_sid).unwrap().lanes[1].unacked_bytes,
+        server.telemetry(s_sid, now).unwrap().lanes[1].unacked_bytes,
         Some(0)
     );
 
@@ -422,7 +422,7 @@ fn udp_reordered_concurrent_bulk_transfers_respect_logical_reassembly_budget() {
     }
     ack(&mut client, &mut server, now);
     assert_eq!(
-        server.telemetry(s_sid).unwrap().lanes[1].unacked_bytes,
+        server.telemetry(s_sid, now).unwrap().lanes[1].unacked_bytes,
         Some(4 * 1080)
     );
     let mut received = vec![];
@@ -434,7 +434,7 @@ fn udp_reordered_concurrent_bulk_transfers_respect_logical_reassembly_budget() {
     for _ in 0..40 {
         now = now.saturating_add_micros(110_000);
         client
-            .try_send(c_sid, OutboundMessage::fast_input(vec![1], None))
+            .try_send(c_sid, OutboundMessage::fast_input(vec![1], None), now)
             .unwrap();
         ack(&mut client, &mut server, now);
         let _ = server.poll(now, &mut s_ev, PollBudget::default());
@@ -461,5 +461,8 @@ fn udp_reordered_concurrent_bulk_transfers_respect_logical_reassembly_budget() {
     assert_eq!(tails_at_1024, 4);
     received.sort();
     assert_eq!(received, (6..=9).map(|n| vec![n; SIZE]).collect::<Vec<_>>());
-    assert_eq!(server.telemetry(s_sid).unwrap().lanes[1].queued_messages, 0);
+    assert_eq!(
+        server.telemetry(s_sid, now).unwrap().lanes[1].queued_messages,
+        0
+    );
 }

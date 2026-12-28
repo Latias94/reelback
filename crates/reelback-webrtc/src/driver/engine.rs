@@ -97,7 +97,7 @@ impl WebRtcEngine {
         })
     }
 
-    fn capabilities(&self, max_reliable_message: usize) -> TransportCapabilities {
+    fn capabilities(&self) -> TransportCapabilities {
         TransportCapabilities {
             unreliable: UnreliableCapability::PartialReliability,
             bulk: BulkCapability::ReliableUnordered,
@@ -106,7 +106,6 @@ impl WebRtcEngine {
                 ReliabilityOwner::Native,
                 ReliabilityOwner::Native,
             ],
-            max_reliable_message,
             encrypted: true,
             native_telemetry: self.config.stats_interval_ms > 0,
         }
@@ -271,7 +270,7 @@ impl WebRtcEngine {
                     pending_accept: None,
                 },
                 channels: [None, None, None],
-                capabilities: self.capabilities(self.config.max_reliable_message),
+                capabilities: self.capabilities(),
                 remote_sdp_max_message_size: DEFAULT_SDP_MAX_MESSAGE_SIZE,
                 limits,
                 remote_addr: None,
@@ -371,7 +370,7 @@ impl WebRtcEngine {
                     pending_accept: None,
                 },
                 channels: [None, None, None],
-                capabilities: self.capabilities(self.config.max_reliable_message),
+                capabilities: self.capabilities(),
                 remote_sdp_max_message_size: remote_sdp_max_msg,
                 limits,
                 remote_addr: None,
@@ -1027,6 +1026,7 @@ impl WebRtcEngine {
         &mut self,
         session: SessionId,
         message: OutboundMessage,
+        now: Timestamp,
     ) -> Result<(), RejectedMessage> {
         let Some(sess) = self.sessions.get_mut(&session) else {
             return Err(RejectedMessage {
@@ -1076,7 +1076,7 @@ impl WebRtcEngine {
             } else {
                 (self.config.max_outbound_datagrams / 2).clamp(1, 256)
             };
-            if message.is_expired(self.time.last_ts) {
+            if message.is_expired(now) {
                 sess.application_drops = sess.application_drops.saturating_add(1);
                 return Ok(());
             }
@@ -1256,9 +1256,13 @@ impl WebRtcEngine {
         matches!(sess.lifecycle, PeerLifecycle::Connected).then_some(sess.limits)
     }
 
-    pub(super) fn telemetry_for(&self, session: SessionId) -> Option<TransportTelemetry> {
+    pub(super) fn telemetry_for(
+        &self,
+        session: SessionId,
+        now: Timestamp,
+    ) -> Option<TransportTelemetry> {
         let sess = self.sessions.get(&session)?;
-        let mut telemetry = sess.telemetry(self.time.last_ts);
+        let mut telemetry = sess.telemetry(now);
         if let Some(fast) = telemetry.lanes.get_mut(Lane::UnreliableFast.index()) {
             for m in &sess.timed_fast {
                 fast.queued_messages += 1;
@@ -1565,7 +1569,13 @@ mod tests {
                 .is_err()
         );
         assert_eq!(sent, [b]);
-        assert_eq!(engine.telemetry_for(a).unwrap().application_drops, 2);
+        assert_eq!(
+            engine
+                .telemetry_for(a, Timestamp::ZERO)
+                .unwrap()
+                .application_drops,
+            2
+        );
         engine.outbound_datagrams.push_back(QueuedDatagram {
             packet: WebRtcDatagram {
                 session: a,
@@ -1597,14 +1607,16 @@ mod tests {
             max_bytes: 0,
         };
         let mut events = Vec::new();
-        engine.push_event(TransportEvent::Connecting {
+        engine.push_event(TransportEvent::Message(InboundMessage {
             session: a,
-            auth_payload: vec![1; 10],
-        });
+            lane: Lane::ReliableOrdered,
+            payload: vec![1; 10],
+            received_at: now,
+        }));
         engine.push_event(TransportEvent::Connected {
             session: a,
             peer_id: None,
-            capabilities: engine.capabilities(256),
+            capabilities: engine.capabilities(),
             limits: PayloadLimits {
                 max_unreliable_payload: 128,
                 max_reliable_message: 256,
@@ -1620,7 +1632,7 @@ mod tests {
                 payload: vec![0; len],
             }));
         }
-        // `Connecting` carries 10 auth bytes so under `max_bytes: 0` it fences session `a`
+        // `Message` carries 10 data bytes so under `max_bytes: 0` it fences session `a`
         // consistently with `TransportMux`, reporting smallest blocker `2` from session `b`.
         let out = engine.poll(now, &mut events, zero);
         assert!(events.is_empty());
@@ -1697,19 +1709,28 @@ mod tests {
                 .try_send(
                     s1,
                     OutboundMessage::fast_snapshot(vec![1; 8], Some(deadline)),
+                    now,
                 )
                 .unwrap();
         }
         assert_eq!(
             engine
-                .try_send(s1, OutboundMessage::fast_snapshot(vec![1; 8], Some(dl1)))
+                .try_send(
+                    s1,
+                    OutboundMessage::fast_snapshot(vec![1; 8], Some(dl1)),
+                    now
+                )
                 .unwrap_err()
                 .error,
             SendError::WouldBlock
         );
         // Sibling s2 MUST NOT be starved by s1's full `timed_fast` queue!
         engine
-            .try_send(s2, OutboundMessage::fast_snapshot(vec![2; 8], Some(dl2)))
+            .try_send(
+                s2,
+                OutboundMessage::fast_snapshot(vec![2; 8], Some(dl2)),
+                now,
+            )
             .unwrap();
 
         let mut events = Vec::new();
@@ -1726,12 +1747,18 @@ mod tests {
 
         let mid = Timestamp::from_micros(4_500);
         let out = engine.poll(mid, &mut events, PollBudget::default());
-        assert_eq!(engine.telemetry_for(s1).unwrap().application_drops, 1);
+        assert_eq!(engine.telemetry_for(s1, mid).unwrap().application_drops, 1);
         assert!(out.next_wakeup.is_some_and(|wake| wake > mid));
         // Advance past both deadlines -> expired datagrams drop cleanly!
         let later = Timestamp::from_micros(6_000);
         let _ = engine.poll(later, &mut events, PollBudget::default());
-        assert_eq!(engine.telemetry_for(s1).unwrap().application_drops, 4);
-        assert_eq!(engine.telemetry_for(s2).unwrap().application_drops, 1);
+        assert_eq!(
+            engine.telemetry_for(s1, later).unwrap().application_drops,
+            4
+        );
+        assert_eq!(
+            engine.telemetry_for(s2, later).unwrap().application_drops,
+            1
+        );
     }
 }

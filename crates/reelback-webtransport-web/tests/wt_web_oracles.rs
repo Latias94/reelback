@@ -207,7 +207,11 @@ fn core_driver_handles_handshake_zero_double_arq_and_background_tab_hard_resync(
     // Ownership-preserving TooLarge rejection on Lane 0.
     let big = vec![0x99; 2048];
     let rej = core
-        .try_send(sid, OutboundMessage::fast_input(big.clone(), None))
+        .try_send(
+            sid,
+            OutboundMessage::fast_input(big.clone(), None),
+            Timestamp::ZERO,
+        )
         .unwrap_err();
     assert_eq!(
         rej.error,
@@ -230,23 +234,39 @@ fn core_driver_handles_handshake_zero_double_arq_and_background_tab_hard_resync(
     ));
 
     // Replaceable snapshot is shed cleanly (`application_drops == 1`), no WorkerCommand queued!
-    core.try_send(sid, OutboundMessage::fast_snapshot(vec![1, 2, 3], None))
-        .unwrap();
+    core.try_send(
+        sid,
+        OutboundMessage::fast_snapshot(vec![1, 2, 3], None),
+        Timestamp::ZERO,
+    )
+    .unwrap();
     assert!(core.pop_worker_command().is_none());
 
     // Non-replaceable input is STILL forwarded to the Worker and tracked in-flight until `TxAck`!
-    core.try_send(sid, OutboundMessage::fast_input(vec![4, 5], None))
-        .unwrap();
-    core.try_send(sid, OutboundMessage::reliable_ordered(vec![6, 7, 8]))
-        .unwrap();
+    core.try_send(
+        sid,
+        OutboundMessage::fast_input(vec![4, 5], None),
+        Timestamp::ZERO,
+    )
+    .unwrap();
+    core.try_send(
+        sid,
+        OutboundMessage::reliable_ordered(vec![6, 7, 8]),
+        Timestamp::ZERO,
+    )
+    .unwrap();
     // Third in-flight send hits `max_outbound_commands == 2` -> ownership-preserving `WouldBlock`!
     let wb = core
-        .try_send(sid, OutboundMessage::fast_input(vec![9], None))
+        .try_send(
+            sid,
+            OutboundMessage::fast_input(vec![9], None),
+            Timestamp::ZERO,
+        )
         .unwrap_err();
     assert_eq!(wb.error, SendError::WouldBlock);
     assert_eq!(wb.message.payload, vec![9]);
 
-    let tel_inflight = core.telemetry(sid).unwrap();
+    let tel_inflight = core.telemetry(sid, Timestamp::ZERO).unwrap();
     assert_eq!(
         tel_inflight.lanes[Lane::UnreliableFast.index()].queued_messages,
         1
@@ -281,7 +301,7 @@ fn core_driver_handles_handshake_zero_double_arq_and_background_tab_hard_resync(
         },
         Timestamp::ZERO,
     );
-    assert_eq!(core.telemetry(sid).unwrap().tx_bytes, 2);
+    assert_eq!(core.telemetry(sid, Timestamp::ZERO).unwrap().tx_bytes, 2);
     assert!(matches!(
         core.pop_worker_command(),
         Some(WorkerCommand::Send {
@@ -312,9 +332,13 @@ fn core_driver_handles_handshake_zero_double_arq_and_background_tab_hard_resync(
         UnreliableCapability::Unsupported
     );
     assert_eq!(
-        core.try_send(sid, OutboundMessage::fast_input(vec![1], None))
-            .unwrap_err()
-            .error,
+        core.try_send(
+            sid,
+            OutboundMessage::fast_input(vec![1], None),
+            Timestamp::ZERO
+        )
+        .unwrap_err()
+        .error,
         SendError::UnsupportedLane
     );
     core.push_worker_event(
@@ -401,7 +425,7 @@ fn core_driver_handles_handshake_zero_double_arq_and_background_tab_hard_resync(
     ));
 
     // Telemetry verifies RTT, application_drops == 1, drained queues == 0, and Zero Double-ARQ.
-    let tel = core.telemetry(sid).unwrap();
+    let tel = core.telemetry(sid, Timestamp::ZERO).unwrap();
     assert_eq!(tel.smoothed_rtt_us, Some(24_500));
     assert_eq!(tel.application_drops, 1);
     for lane in &tel.lanes {
@@ -733,7 +757,7 @@ fn websocket_core_preserves_native_fallback_semantics_and_credits() {
         assert_eq!(caps.reliability_owner, [ReliabilityOwner::Native; 3]);
         assert!(caps.obeys_zero_double_arq() && !caps.native_telemetry);
         assert_eq!(caps.encrypted, encrypted);
-        assert_eq!(caps.max_reliable_message, 65536);
+        assert_eq!(limits.max_reliable_message, 65536);
         assert_eq!(limits.max_unreliable_payload, 1200);
         core.push_worker_event(
             WorkerEvent::PayloadLimitsChanged {
@@ -743,7 +767,7 @@ fn websocket_core_preserves_native_fallback_semantics_and_credits() {
         );
         assert_eq!(core.payload_limits(sid), Some(limits));
         let rejected = core
-            .try_send(sid, OutboundMessage::fast_input(vec![7; 1201], None))
+            .try_send(sid, OutboundMessage::fast_input(vec![7; 1201], None), now)
             .unwrap_err();
         assert_eq!(rejected.message.payload, vec![7; 1201]);
         assert_eq!(
@@ -759,7 +783,7 @@ fn websocket_core_preserves_native_fallback_semantics_and_credits() {
             OutboundMessage::reliable_ordered(vec![3]),
         ] {
             let lane = msg.lane;
-            core.try_send(sid, msg).unwrap();
+            core.try_send(sid, msg, now).unwrap();
             assert!(
                 matches!(core.pop_worker_command(),Some(WorkerCommand::Send {lane: sent,..}) if sent == lane)
             );
@@ -786,7 +810,7 @@ fn websocket_core_preserves_native_fallback_semantics_and_credits() {
             core.pop_worker_command(),
             Some(WorkerCommand::GrantRxCredit { count: 3 })
         );
-        assert_eq!(core.telemetry(sid).unwrap().tx_bytes, 3);
+        assert_eq!(core.telemetry(sid, now).unwrap().tx_bytes, 3);
         core.disconnect(sid, DisconnectReason::LocalClose(7));
         assert_eq!(
             core.pop_worker_command(),
@@ -806,18 +830,26 @@ fn websocket_send_window_reopens_only_after_worker_ack() {
     let sid = core.session_id();
     core.pop_worker_command();
     core.push_worker_event(ws_connected(), Timestamp::ZERO);
-    core.try_send(sid, OutboundMessage::reliable_ordered(vec![1]))
-        .unwrap();
+    core.try_send(
+        sid,
+        OutboundMessage::reliable_ordered(vec![1]),
+        Timestamp::ZERO,
+    )
+    .unwrap();
     assert!(matches!(
         core.pop_worker_command(),
         Some(WorkerCommand::Send { .. })
     ));
     let rejected = core
-        .try_send(sid, OutboundMessage::reliable_bulk(vec![2, 3]))
+        .try_send(
+            sid,
+            OutboundMessage::reliable_bulk(vec![2, 3]),
+            Timestamp::ZERO,
+        )
         .unwrap_err();
     assert_eq!(rejected.error, SendError::WouldBlock);
     assert_eq!(rejected.message.payload, [2, 3]);
-    assert_eq!(core.telemetry(sid).unwrap().tx_bytes, 0);
+    assert_eq!(core.telemetry(sid, Timestamp::ZERO).unwrap().tx_bytes, 0);
     core.push_worker_event(
         WorkerEvent::TxAck {
             lane: Lane::ReliableOrdered,
@@ -826,8 +858,9 @@ fn websocket_send_window_reopens_only_after_worker_ack() {
         },
         Timestamp::ZERO,
     );
-    assert_eq!(core.telemetry(sid).unwrap().tx_bytes, 1);
-    core.try_send(sid, rejected.message).unwrap();
+    assert_eq!(core.telemetry(sid, Timestamp::ZERO).unwrap().tx_bytes, 1);
+    core.try_send(sid, rejected.message, Timestamp::ZERO)
+        .unwrap();
 }
 
 fn ws_connected() -> WorkerEvent {
@@ -842,8 +875,7 @@ fn ws_connected() -> WorkerEvent {
 #[test]
 fn browser_candidate_failover_stops_on_auth_rejection_before_or_after_connect() {
     use reelback_core::{
-        CandidateSpec, FallbackEvent, FallbackPhase, FallbackStopReason, FallbackTransportDriver,
-        ReconnectPolicy,
+        CandidateSpec, FallbackStopReason, FallbackTransportDriver, ReconnectPolicy,
     };
     let now = Timestamp::ZERO;
     let auth = DisconnectReason::AuthRejected(0x5343);
@@ -852,10 +884,12 @@ fn browser_candidate_failover_stops_on_auth_rejection_before_or_after_connect() 
         DisconnectReason::TimedOut,
         DisconnectReason::TransportFault(1),
     ] {
+        let mut attempts = Vec::new();
         let mut fallback = FallbackTransportDriver::new(
             vec![CandidateSpec::new("wt", 100), CandidateSpec::new("ws", 100)],
             ReconnectPolicy::default(),
             |index| -> Result<Box<dyn TransportDriver>, DisconnectReason> {
+                attempts.push(index);
                 if index == 0 {
                     let mut wt = WebTransportWebCore::connect(
                         "https://example.test".into(),
@@ -889,18 +923,10 @@ fn browser_candidate_failover_stops_on_auth_rejection_before_or_after_connect() 
             let _ = fallback.poll(now, &mut events, PollBudget::default());
         }
         assert_eq!(
-            fallback.phase(),
-            FallbackPhase::Stopped {
-                reason: FallbackStopReason::AuthRejected(0x5343)
-            }
+            fallback.stop_reason(),
+            Some(FallbackStopReason::AuthRejected(0x5343))
         );
-        let mut history = vec![];
-        fallback.drain_fallback_events(&mut history);
-        let failed_over = history.iter().any(|e| matches!(
-            e,
-            FallbackEvent::FailedOver { from_index: 0, to_index: 1, reason } if *reason == first_failure
-        ));
-        assert_eq!(failed_over, first_failure != auth);
+        assert_eq!(attempts.len(), 1 + usize::from(first_failure != auth));
         assert_eq!(events.len(), 1);
         assert!(
             matches!(events.last(),Some(TransportEvent::Disconnected {reason,..}) if *reason == auth)
@@ -929,16 +955,19 @@ fn browser_staged_connect_cancel_deadlines_and_thaw_samples() {
         for sample in [16_000, 32_000, 5_000_000] {
             core.push_worker_event(WorkerEvent::RttSample { rtt_us: sample }, now);
         }
-        assert_eq!(core.telemetry(sid).unwrap().smoothed_rtt_us, Some(18_000));
+        assert_eq!(
+            core.telemetry(sid, now).unwrap().smoothed_rtt_us,
+            Some(18_000)
+        );
         for dl in [Timestamp::ZERO, now] {
-            core.try_send(sid, OutboundMessage::fast_input(vec![], Some(dl)))
+            core.try_send(sid, OutboundMessage::fast_input(vec![], Some(dl)), now)
                 .unwrap();
             assert_eq!(
                 matches!(core.pop_worker_command(), Some(WorkerCommand::Send { .. })),
                 dl == now
             );
         }
-        assert_eq!(core.telemetry(sid).unwrap().application_drops, 1);
+        assert_eq!(core.telemetry(sid, now).unwrap().application_drops, 1);
         if local {
             core.disconnect(sid, DisconnectReason::LocalClose(9));
         } else {
@@ -1070,7 +1099,8 @@ fn fast_budget_and_interleaved_mtu_revisions_survive_backpressure() {
     );
     core.try_send(
         sid,
-        OutboundMessage::fast_input(vec![1], Some(Timestamp::from_millis(107))),
+        OutboundMessage::fast_input(vec![1], Some(Timestamp::from_millis(108))),
+        now.saturating_add_micros(1000),
     )
     .unwrap();
     assert!(matches!(
@@ -1084,6 +1114,7 @@ fn fast_budget_and_interleaved_mtu_revisions_survive_backpressure() {
         core.try_send(
             sid,
             OutboundMessage::fast_input(vec![2], Some(now.saturating_add_micros(us))),
+            now,
         )
         .unwrap();
         assert!(

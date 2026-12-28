@@ -623,8 +623,9 @@ pub mod webrtc_udp {
             &mut self,
             session: SessionId,
             msg: OutboundMessage,
+            now: Timestamp,
         ) -> Result<(), RejectedMessage> {
-            self.inner.try_send(session, msg)
+            self.inner.try_send(session, msg, now)
         }
 
         fn payload_limits(&self, session: SessionId) -> Option<PayloadLimits> {
@@ -635,8 +636,8 @@ pub mod webrtc_udp {
             self.inner.capabilities(session)
         }
 
-        fn telemetry(&self, session: SessionId) -> Option<TransportTelemetry> {
-            self.inner.telemetry(session)
+        fn telemetry(&self, session: SessionId, now: Timestamp) -> Option<TransportTelemetry> {
+            self.inner.telemetry(session, now)
         }
 
         fn flush(&mut self, now: Timestamp) {
@@ -719,8 +720,9 @@ pub mod webrtc_udp {
             &mut self,
             session: SessionId,
             msg: OutboundMessage,
+            now: Timestamp,
         ) -> Result<(), RejectedMessage> {
-            self.inner.try_send(session, msg)
+            self.inner.try_send(session, msg, now)
         }
 
         fn payload_limits(&self, session: SessionId) -> Option<PayloadLimits> {
@@ -731,8 +733,8 @@ pub mod webrtc_udp {
             self.inner.capabilities(session)
         }
 
-        fn telemetry(&self, session: SessionId) -> Option<TransportTelemetry> {
-            self.inner.telemetry(session)
+        fn telemetry(&self, session: SessionId, now: Timestamp) -> Option<TransportTelemetry> {
+            self.inner.telemetry(session, now)
         }
 
         fn flush(&mut self, now: Timestamp) {

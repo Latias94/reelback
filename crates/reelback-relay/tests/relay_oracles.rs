@@ -20,7 +20,7 @@ fn send_msg<D: TransportDriver>(
         Lane::ReliableBulk => OutboundMessage::reliable_bulk(bytes),
         Lane::ReliableOrdered => OutboundMessage::reliable_ordered(bytes),
     };
-    driver.try_send(session, out).unwrap();
+    driver.try_send(session, out, Timestamp::ZERO).unwrap();
 }
 
 #[test]
@@ -31,12 +31,15 @@ fn mode_c_relay_single_owner_kinematic_sentinel_clamped_pulls_and_atomic_failove
     let mut p2_drv = world.create_endpoint();
     let mut p3_drv = world.create_endpoint();
 
-    let (s_p1, c_p1) =
-        world.connect_pair(&srv_drv, &p1_drv, LinkProfile::lan(), LinkProfile::lan());
-    let (s_p2, c_p2) =
-        world.connect_pair(&srv_drv, &p2_drv, LinkProfile::lan(), LinkProfile::lan());
-    let (s_p3, c_p3) =
-        world.connect_pair(&srv_drv, &p3_drv, LinkProfile::lan(), LinkProfile::lan());
+    let (s_p1, c_p1) = world
+        .try_connect_pair(&srv_drv, &p1_drv, LinkProfile::lan(), LinkProfile::lan())
+        .unwrap();
+    let (s_p2, c_p2) = world
+        .try_connect_pair(&srv_drv, &p2_drv, LinkProfile::lan(), LinkProfile::lan())
+        .unwrap();
+    let (s_p3, c_p3) = world
+        .try_connect_pair(&srv_drv, &p3_drv, LinkProfile::lan(), LinkProfile::lan())
+        .unwrap();
 
     let cfg = RelayConfig {
         max_guest_entities_per_peer: 1,
@@ -579,12 +582,15 @@ fn mode_c_topology_barrier_timeout_evicts_stalled_peer_without_deadlock() {
     let mut p2_drv = world.create_endpoint();
     let p3_drv = world.create_endpoint();
 
-    let (s_p1, c_p1) =
-        world.connect_pair(&srv_drv, &p1_drv, LinkProfile::lan(), LinkProfile::lan());
-    let (s_p2, c_p2) =
-        world.connect_pair(&srv_drv, &p2_drv, LinkProfile::lan(), LinkProfile::lan());
-    let (s_p3, _c_p3) =
-        world.connect_pair(&srv_drv, &p3_drv, LinkProfile::lan(), LinkProfile::lan());
+    let (s_p1, c_p1) = world
+        .try_connect_pair(&srv_drv, &p1_drv, LinkProfile::lan(), LinkProfile::lan())
+        .unwrap();
+    let (s_p2, c_p2) = world
+        .try_connect_pair(&srv_drv, &p2_drv, LinkProfile::lan(), LinkProfile::lan())
+        .unwrap();
+    let (s_p3, _c_p3) = world
+        .try_connect_pair(&srv_drv, &p3_drv, LinkProfile::lan(), LinkProfile::lan())
+        .unwrap();
 
     let cfg = RelayConfig {
         topology_barrier_timeout_us: 300_000,
@@ -632,16 +638,18 @@ fn mode_c_codex_p1_transport_mux_rebind_reject_same_tick_pull_and_zero_time_budg
     let mut p1_drv = world.create_endpoint();
     let mut p2_drv = world.create_endpoint();
 
-    let (s_p1, c_p1) =
-        world.connect_pair(&srv_drv, &p1_drv, LinkProfile::lan(), LinkProfile::lan());
-    let (s_p2, c_p2) =
-        world.connect_pair(&srv_drv, &p2_drv, LinkProfile::lan(), LinkProfile::lan());
+    let (s_p1, c_p1) = world
+        .try_connect_pair(&srv_drv, &p1_drv, LinkProfile::lan(), LinkProfile::lan())
+        .unwrap();
+    let (s_p2, c_p2) = world
+        .try_connect_pair(&srv_drv, &p2_drv, LinkProfile::lan(), LinkProfile::lan())
+        .unwrap();
 
     // Mount SimDriver directly inside `TransportMux` and drive `RoomRelayServer::tick` with `&mut mux`!
     let mut mux = TransportMux::new();
-    let drv_idx = mux.add_driver(Box::new(srv_drv));
-    let m_p1 = mux.register_outbound_session(drv_idx, s_p1);
-    let m_p2 = mux.register_outbound_session(drv_idx, s_p2);
+    let drv_idx = mux.mount(srv_drv);
+    let m_p1 = mux.register_outbound_session_for(drv_idx, s_p1).unwrap();
+    let m_p2 = mux.register_outbound_session_for(drv_idx, s_p2).unwrap();
 
     let cfg = RelayConfig {
         max_pull_ttl_ticks: 3,
@@ -822,6 +830,7 @@ mod scripted {
             &mut self,
             session: SessionId,
             message: OutboundMessage,
+            _now: Timestamp,
         ) -> Result<(), RejectedMessage> {
             assert_eq!(
                 message.lane,
@@ -862,7 +871,7 @@ mod scripted {
         fn payload_limits(&self, _: SessionId) -> Option<PayloadLimits> {
             None
         }
-        fn telemetry(&self, _: SessionId) -> Option<TransportTelemetry> {
+        fn telemetry(&self, _: SessionId, _now: Timestamp) -> Option<TransportTelemetry> {
             None
         }
         fn flush(&mut self, _: Timestamp) {
@@ -2811,7 +2820,6 @@ mod scripted {
                 ReliabilityOwner::Native,
                 ReliabilityOwner::Native,
             ],
-            max_reliable_message: 64 * 1024,
             encrypted: true,
             native_telemetry: false,
         };
@@ -3011,8 +3019,12 @@ fn relay_client_roundtrip_and_automatic_failover_ack() {
     let mut server = network.create_endpoint();
     let one = network.create_endpoint();
     let two = network.create_endpoint();
-    let (s1, c1) = network.connect_pair(&server, &one, LinkProfile::lan(), LinkProfile::lan());
-    let (s2, _) = network.connect_pair(&server, &two, LinkProfile::lan(), LinkProfile::lan());
+    let (s1, c1) = network
+        .try_connect_pair(&server, &one, LinkProfile::lan(), LinkProfile::lan())
+        .unwrap();
+    let (s2, _) = network
+        .try_connect_pair(&server, &two, LinkProfile::lan(), LinkProfile::lan())
+        .unwrap();
     let mut relay = RoomRelayServer::new(RelayConfig::default(), PeerId(1)).unwrap();
     relay.bind_session_peer(s1, PeerId(1)).unwrap();
     relay.bind_session_peer(s2, PeerId(2)).unwrap();

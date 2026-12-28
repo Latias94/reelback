@@ -242,7 +242,9 @@ fn e2e_preset_validation_and_handshake_accept_reject_gate() {
     let net = SimNetwork::new(0xA11C_E001);
     let mut srv = net.create_endpoint();
     let mut cli = net.create_endpoint();
-    let (s_to_c, _c_to_s) = net.connect_pair(&srv, &cli, LinkProfile::lan(), LinkProfile::lan());
+    let (s_to_c, _c_to_s) = net
+        .try_connect_pair(&srv, &cli, LinkProfile::lan(), LinkProfile::lan())
+        .unwrap();
 
     let mut evs = Vec::new();
     let _ = srv.poll(Timestamp::ZERO, &mut evs, PollBudget::default());
@@ -265,6 +267,7 @@ fn e2e_preset_validation_and_handshake_accept_reject_gate() {
             schemas_cli_bad.fingerprint().0,
             srv_parity,
         )),
+        Timestamp::ZERO,
     )
     .unwrap();
     srv.flush(Timestamp::from_millis(1));
@@ -291,6 +294,7 @@ fn e2e_preset_validation_and_handshake_accept_reject_gate() {
     srv.try_send(
         s_to_c,
         OutboundMessage::reliable_ordered(encode_handshake(schemas_srv.fingerprint().0, bad_cap)),
+        Timestamp::ZERO,
     )
     .unwrap();
     srv.flush(Timestamp::from_millis(25));
@@ -316,6 +320,7 @@ fn e2e_preset_validation_and_handshake_accept_reject_gate() {
             schemas_srv.fingerprint().0,
             srv_parity,
         )),
+        Timestamp::ZERO,
     )
     .unwrap();
     srv.flush(Timestamp::from_millis(55));
@@ -368,8 +373,9 @@ fn e2e_multipart_confirmation_cut_residual_dropped_ack_and_baseline_missing_reco
     let net = SimNetwork::new(0xB0DE_B001);
     let mut srv_drv = net.create_endpoint();
     let mut cli_drv = net.create_endpoint();
-    let (s_to_c, c_to_s) =
-        net.connect_pair(&srv_drv, &cli_drv, LinkProfile::lan(), LinkProfile::lan());
+    let (s_to_c, c_to_s) = net
+        .try_connect_pair(&srv_drv, &cli_drv, LinkProfile::lan(), LinkProfile::lan())
+        .unwrap();
     let mut evs = Vec::new();
     let _ = srv_drv.poll(Timestamp::ZERO, &mut evs, PollBudget::default());
     evs.clear();
@@ -482,7 +488,11 @@ fn e2e_multipart_confirmation_cut_residual_dropped_ack_and_baseline_missing_reco
                     pkt.push(TAG_LANE0_FAST_ACK);
                     pkt.extend_from_slice(&bm.payload);
                     cli_drv
-                        .try_send(c_to_s, OutboundMessage::fast_input(pkt, None))
+                        .try_send(
+                            c_to_s,
+                            OutboundMessage::fast_input(pkt, None),
+                            Timestamp::ZERO,
+                        )
                         .unwrap();
                     return Err("baseline_missing");
                 }
@@ -517,7 +527,11 @@ fn e2e_multipart_confirmation_cut_residual_dropped_ack_and_baseline_missing_reco
             ack_pkt.push(TAG_LANE0_FAST_ACK);
             ack_pkt.extend_from_slice(&ack.payload);
             cli_drv
-                .try_send(c_to_s, OutboundMessage::fast_input(ack_pkt, None))
+                .try_send(
+                    c_to_s,
+                    OutboundMessage::fast_input(ack_pkt, None),
+                    Timestamp::ZERO,
+                )
                 .unwrap();
         }
 
@@ -635,7 +649,11 @@ fn e2e_multipart_confirmation_cut_residual_dropped_ack_and_baseline_missing_reco
     // Send Lane 0 deltas BEFORE Lane 2 binds!
     for pkt in [pkt_act0, pkt_cb0, pkt_ca0] {
         srv_drv
-            .try_send(s_to_c, OutboundMessage::fast_input(pkt, None))
+            .try_send(
+                s_to_c,
+                OutboundMessage::fast_input(pkt, None),
+                Timestamp::ZERO,
+            )
             .unwrap();
     }
     srv_drv.flush(Timestamp::from_millis(10));
@@ -681,7 +699,11 @@ fn e2e_multipart_confirmation_cut_residual_dropped_ack_and_baseline_missing_reco
         p.extend_from_slice(&key.network_id.get().to_le_bytes());
         p.extend_from_slice(&key.spawn_incarnation.to_le_bytes());
         srv_drv
-            .try_send(s_to_c, OutboundMessage::reliable_ordered(p))
+            .try_send(
+                s_to_c,
+                OutboundMessage::reliable_ordered(p),
+                Timestamp::ZERO,
+            )
             .unwrap();
     }
     srv_drv.flush(Timestamp::from_millis(40));
@@ -967,12 +989,14 @@ fn e2e_m4_listen_server_host_and_impaired_remote_client_converge_under_single_mu
     let sim = SimNetwork::new(0x4D34_C0DE);
     let sim_srv_drv = sim.create_endpoint();
     let sim_cli_drv = sim.create_endpoint();
-    let _ = sim.connect_pair(
-        &sim_srv_drv,
-        &sim_cli_drv,
-        LinkProfile::bad_wifi_chaos(),
-        LinkProfile::bad_wifi_chaos(),
-    );
+    let _ = sim
+        .try_connect_pair(
+            &sim_srv_drv,
+            &sim_cli_drv,
+            LinkProfile::bad_wifi_chaos(),
+            LinkProfile::bad_wifi_chaos(),
+        )
+        .unwrap();
 
     let mut server = ServerRoom::new(
         schemas.clone(),
@@ -981,8 +1005,8 @@ fn e2e_m4_listen_server_host_and_impaired_remote_client_converge_under_single_mu
             ..ServerRoomConfig::default()
         },
     );
-    server.add_driver(Box::new(mem_srv));
-    server.add_driver(Box::new(sim_srv_drv));
+    server.mount_driver(mem_srv);
+    server.mount_driver(sim_srv_drv);
 
     let mut host_client = ClientRoom::new(
         mem_connector.connect_local_client(Vec::new()),
@@ -1226,7 +1250,7 @@ fn e2e_m5_mid_match_hot_join_baryx_bulk_and_reconnect_isolation() {
     let connector = mem.connector();
 
     let mut server = ServerRoom::new(schemas.clone(), preset.server_room_config());
-    server.add_driver(Box::new(mem));
+    server.mount_driver(mem);
 
     // Build authoritative 3D physics world + Peer 1 mirror world from tick 0.
     let (mut srv_phys, actor, crate_a, crate_b) = build_mode_b_host();
@@ -1670,7 +1694,7 @@ fn host_identity_bindings_expiry_and_clock_preset_round_trip() {
     assert_eq!(clock.advance_render_time(Timestamp(19), dt), Some(time));
     let mut preset = RoomPreset::authoritative_action(1);
     preset.clock.max_slew_per_step = 7;
-    let mem = InMemoryServerDriver::new(Default::default(), SequentialAuthHook::default());
+    let mut mem = InMemoryServerDriver::new(Default::default(), SequentialAuthHook::default());
     let mut client = ClientRoom::new(
         mem.connect_local_client(vec![]),
         SchemaTable::new(),
@@ -1678,6 +1702,7 @@ fn host_identity_bindings_expiry_and_clock_preset_round_trip() {
     );
     assert_eq!(*client.clock_dilation(), preset.clock);
     client.clock_dilation_mut().max_slew_per_step = 99;
+    let _ = mem.poll(Timestamp::ZERO, &mut Vec::new(), PollBudget::default());
     let _ = client.poll(Timestamp::ZERO, PollBudget::default(), &mut vec![]);
     assert_eq!(*client.clock_dilation(), preset.clock);
     assert!(client.interpolation().sample(id, time, 0.016).is_none());
@@ -1707,7 +1732,7 @@ fn typed_mux_and_application_broadcast_enforce_lane_and_exclusion() {
     let key = server.mount_driver(driver());
     let mut other = reelback::core::TransportMux::new();
     let foreign = other.mount(driver());
-    assert!(server.mux().driver_ref(foreign).is_none());
+    assert!(server.mux().driver(foreign).is_none());
     assert!(other.driver_mut(key).is_none());
     let connector = server.mux_mut().driver_mut(key).unwrap().connector();
     let mut clients = [0, 1].map(|_| {

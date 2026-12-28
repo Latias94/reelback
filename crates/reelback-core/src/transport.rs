@@ -1,10 +1,12 @@
 //! Semantic three-lane Sans-IO transport abstraction, ACK-lane purity, `TransportMux`,
 //! and lazy bounded fragment reassembly (ADR-0003).
 
+mod primitives;
 use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::vec::Vec;
 use core::fmt;
+pub use primitives::*;
 
 use reelback_wire::{BitReader, BitWriter, ComponentId, DecodeError, EncodeError};
 
@@ -83,8 +85,6 @@ pub struct TransportCapabilities {
     pub bulk: BulkCapability,
     /// Per-lane reliability owner `[Fast, Bulk, Ordered]`.
     pub reliability_owner: [ReliabilityOwner; 3],
-    /// Maximum logical reliable message size accepted by the driver.
-    pub max_reliable_message: usize,
     /// Whether transport payload is authenticated & encrypted on the wire.
     pub encrypted: bool,
     /// Whether the driver supplies native RTT/loss telemetry.
@@ -113,7 +113,13 @@ impl TransportCapabilities {
     #[inline]
     #[must_use]
     pub const fn obeys_zero_double_arq(&self) -> bool {
-        !matches!(self.reliability_owner[0], ReliabilityOwner::Software)
+        let [fast, bulk, ordered] = self.reliability_owner;
+        !matches!(fast, ReliabilityOwner::Software)
+            && (!matches!(self.unreliable, UnreliableCapability::ReliableFallback)
+                || matches!(
+                    (bulk, ordered),
+                    (ReliabilityOwner::Native, ReliabilityOwner::Native)
+                ))
     }
 }
 
@@ -181,81 +187,6 @@ pub struct TransportTelemetry {
     pub queue_delay_us: Option<u64>,
     /// Per-lane counters `[Fast, Bulk, Ordered]`.
     pub lanes: [LaneTelemetry; 3],
-}
-
-/// Compact sliding-window tracker for `Longest Consecutive Lost Packet Run`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct LostRunTracker {
-    window: u64,
-    filled: u8,
-    current_run: u16,
-    max_run: u16,
-}
-
-impl Default for LostRunTracker {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl LostRunTracker {
-    /// Creates an empty tracker covering a 64-packet sliding window.
-    #[must_use]
-    pub const fn new() -> Self {
-        Self {
-            window: 0,
-            filled: 0,
-            current_run: 0,
-            max_run: 0,
-        }
-    }
-
-    /// Records whether the latest observed packet was delivered (`true`) or lost (`false`).
-    pub fn observe(&mut self, delivered: bool) {
-        self.window = (self.window << 1) | u64::from(!delivered);
-        if self.filled < 64 {
-            self.filled += 1;
-        }
-        if delivered {
-            self.current_run = 0;
-        } else {
-            self.current_run = self.current_run.saturating_add(1);
-        }
-        self.max_run = Self::compute_max_run(self.window, self.filled);
-    }
-
-    /// Longest consecutive lost-packet streak within the recent 64-packet window.
-    #[inline]
-    #[must_use]
-    pub const fn max_consecutive_lost_run(&self) -> u16 {
-        self.max_run
-    }
-
-    /// Current active consecutive loss streak.
-    #[inline]
-    #[must_use]
-    pub const fn current_lost_run(&self) -> u16 {
-        self.current_run
-    }
-
-    const fn compute_max_run(mut bits: u64, filled: u8) -> u16 {
-        let mut best = 0u16;
-        let mut cur = 0u16;
-        let mut i = 0u8;
-        while i < filled {
-            if (bits & 1) != 0 {
-                cur += 1;
-                if cur > best {
-                    best = cur;
-                }
-            } else {
-                cur = 0;
-            }
-            bits >>= 1;
-            i += 1;
-        }
-        best
-    }
 }
 
 /// Outbound semantic message submitted to a [`TransportDriver`].
@@ -469,8 +400,6 @@ pub struct InboundMessage {
 /// Explicit reason a [`TransportDriver::try_send`] refused to take ownership of a message.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SendError {
-    /// A different input was already sent for this unacknowledged tick.
-    ConflictingInput(crate::CompletedTick),
     /// Bounded driver queue or underlying SCTP/GNS/QUIC buffer is full.
     WouldBlock,
     /// Target session is not currently connected.
@@ -491,7 +420,6 @@ pub enum SendError {
 impl fmt::Display for SendError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::ConflictingInput(tick) => write!(f, "conflicting input for tick {}", tick.get()),
             Self::WouldBlock => f.write_str("transport send queue full (would block)"),
             Self::NotConnected => f.write_str("session not connected"),
             Self::UnsupportedLane => f.write_str("unsupported semantic lane"),
@@ -759,8 +687,7 @@ impl TransportEvent {
     #[must_use]
     pub const fn session_id(&self) -> SessionId {
         match self {
-            Self::Connecting { session, .. }
-            | Self::Connected { session, .. }
+            Self::Connected { session, .. }
             | Self::PayloadLimitsChanged { session, .. }
             | Self::Disconnected { session, .. } => *session,
             Self::Message(msg) => msg.session,
@@ -768,16 +695,68 @@ impl TransportEvent {
     }
 
     /// Canonical [`PollBudget::max_bytes`] cost for this event (`payload.len()` for messages,
-    /// `auth_payload.len()` for `Connecting`, and `0` for fixed-size control events).
+    /// and `0` for fixed-size control events).
     #[inline]
     #[must_use]
     pub fn budget_bytes(&self) -> usize {
         match self {
-            Self::Connecting { auth_payload, .. } => auth_payload.len(),
             Self::Message(msg) => msg.payload.len(),
             Self::Connected { .. }
             | Self::PayloadLimitsChanged { .. }
             | Self::Disconnected { .. } => 0,
+        }
+    }
+}
+
+/// Reusable storage for processing a bounded event backlog without re-allocating deferred events.
+pub struct DrainScratch<Q> {
+    blocked: BTreeSet<SessionId>,
+    deferred: Vec<Q>,
+}
+impl<Q> Default for DrainScratch<Q> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+impl<Q> DrainScratch<Q> {
+    /// Create empty scratch storage without allocating.
+    pub const fn new() -> Self {
+        Self {
+            blocked: BTreeSet::new(),
+            deferred: Vec::new(),
+        }
+    }
+
+    /// Drain with per-session FIFO fences, retaining temporary storage for the next call.
+    pub fn drain(
+        &mut self,
+        queue: &mut VecDeque<Q>,
+        budget: PollBudget,
+        mut session_of: impl FnMut(&Q) -> SessionId,
+        mut bytes_of: impl FnMut(&Q) -> usize,
+        mut on_emit: impl FnMut(Q),
+    ) -> PollOutcome {
+        self.blocked.clear();
+        let mut tracker = PollBudgetTracker::new(budget);
+        while !tracker.events_exhausted() {
+            let Some(item) = queue.pop_front() else { break };
+            let id = session_of(&item);
+            if self.blocked.contains(&id)
+                || tracker.try_consume(bytes_of(&item)) != PollBudgetDecision::Accept
+            {
+                self.blocked.insert(id);
+                self.deferred.push(item);
+            } else {
+                on_emit(item);
+            }
+        }
+        for item in self.deferred.drain(..).rev() {
+            queue.push_front(item);
+        }
+        PollOutcome {
+            next_wakeup: None,
+            has_pending_work: !queue.is_empty(),
+            blocked_event_min_bytes: tracker.blocked_event_min_bytes(),
         }
     }
 }
@@ -790,53 +769,16 @@ impl TransportEvent {
 pub fn drain_session_fenced_events<Q>(
     queue: &mut VecDeque<Q>,
     budget: PollBudget,
-    mut session_of: impl FnMut(&Q) -> SessionId,
-    mut bytes_of: impl FnMut(&Q) -> usize,
-    mut on_emit: impl FnMut(Q),
+    session_of: impl FnMut(&Q) -> SessionId,
+    bytes_of: impl FnMut(&Q) -> usize,
+    on_emit: impl FnMut(Q),
 ) -> PollOutcome {
-    let mut tracker = PollBudgetTracker::new(budget);
-    let mut blocked_sessions: BTreeSet<SessionId> = BTreeSet::new();
-    let mut deferred = Vec::new();
-    while !tracker.events_exhausted() {
-        let Some(item) = queue.pop_front() else { break };
-        let sid = session_of(&item);
-        if blocked_sessions.contains(&sid) {
-            deferred.push(item);
-            continue;
-        }
-        match tracker.try_consume(bytes_of(&item)) {
-            PollBudgetDecision::Accept => on_emit(item),
-            PollBudgetDecision::EventsExhausted => {
-                deferred.push(item);
-                break;
-            }
-            PollBudgetDecision::BytesExhausted | PollBudgetDecision::OversizedForBudget { .. } => {
-                blocked_sessions.insert(sid);
-                deferred.push(item);
-            }
-        }
-    }
-
-    for item in deferred.into_iter().rev() {
-        queue.push_front(item);
-    }
-    PollOutcome {
-        next_wakeup: None,
-        has_pending_work: !queue.is_empty(),
-        blocked_event_min_bytes: tracker.blocked_event_min_bytes(),
-    }
+    DrainScratch::default().drain(queue, budget, session_of, bytes_of, on_emit)
 }
 
 /// Event emitted by a [`TransportDriver`] during `poll()`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TransportEvent {
-    /// Incoming connection presenting opaque authentication payload for [`AuthHook`].
-    Connecting {
-        /// Candidate session handle.
-        session: SessionId,
-        /// Opaque authentication payload (Steam ticket, EOS token, JWT, etc.).
-        auth_payload: Vec<u8>,
-    },
     /// Session finished handshake and is ready for traffic.
     Connected {
         /// Active session handle.
@@ -884,6 +826,7 @@ pub trait TransportDriver {
         &mut self,
         session: SessionId,
         message: OutboundMessage,
+        now: Timestamp,
     ) -> Result<(), RejectedMessage>;
 
     /// Returns capabilities for `session`, if connected.
@@ -893,7 +836,7 @@ pub trait TransportDriver {
     fn payload_limits(&self, session: SessionId) -> Option<PayloadLimits>;
 
     /// Returns latest telemetry snapshot for `session`, if available.
-    fn telemetry(&self, session: SessionId) -> Option<TransportTelemetry>;
+    fn telemetry(&self, session: SessionId, now: Timestamp) -> Option<TransportTelemetry>;
 
     /// Flushes queued outbound messages at `now`.
     fn flush(&mut self, now: Timestamp);
@@ -944,22 +887,42 @@ struct MuxRoute {
     mux_generation: u32,
 }
 
-#[cfg(target_has_atomic = "ptr")]
-type MuxIdentity = usize;
-#[cfg(not(target_has_atomic = "ptr"))]
-type MuxIdentity = alloc::rc::Rc<()>;
-
-#[cfg(target_has_atomic = "ptr")]
-fn new_mux_identity() -> MuxIdentity {
-    use core::sync::atomic::{AtomicUsize, Ordering};
-    static NEXT: AtomicUsize = AtomicUsize::new(1);
-    NEXT.fetch_add(1, Ordering::Relaxed)
+// Encapsulate target-specific identity. Non-atomic targets keep the token alive in every key.
+#[derive(Debug, Clone)]
+#[cfg_attr(target_has_atomic = "ptr", derive(Copy))]
+struct MuxIdentity {
+    #[cfg(target_has_atomic = "ptr")]
+    id: usize,
+    #[cfg(not(target_has_atomic = "ptr"))]
+    token: alloc::rc::Rc<()>,
 }
-
-#[cfg(not(target_has_atomic = "ptr"))]
-fn new_mux_identity() -> MuxIdentity {
-    // Keys keep the token alive, so even a dropped mux cannot alias a later one.
-    alloc::rc::Rc::new(())
+impl MuxIdentity {
+    fn new() -> Self {
+        #[cfg(target_has_atomic = "ptr")]
+        {
+            use core::sync::atomic::{AtomicUsize, Ordering};
+            static NEXT: AtomicUsize = AtomicUsize::new(1);
+            Self {
+                id: NEXT.fetch_add(1, Ordering::Relaxed),
+            }
+        }
+        #[cfg(not(target_has_atomic = "ptr"))]
+        {
+            Self {
+                token: alloc::rc::Rc::new(()),
+            }
+        }
+    }
+    fn matches(&self, other: &Self) -> bool {
+        #[cfg(target_has_atomic = "ptr")]
+        {
+            self.id == other.id
+        }
+        #[cfg(not(target_has_atomic = "ptr"))]
+        {
+            alloc::rc::Rc::ptr_eq(&self.token, &other.token)
+        }
+    }
 }
 
 /// Driver handle scoped to the originating multiplexer.
@@ -988,33 +951,12 @@ impl<D> Clone for DriverKey<D> {
 }
 trait TypedDriver: TransportDriver + core::any::Any {}
 impl<D: TransportDriver + 'static> TypedDriver for D {}
-enum Mounted {
-    Legacy(Box<dyn TransportDriver>),
-    Typed(Box<dyn TypedDriver>),
-}
-impl core::ops::Deref for Mounted {
-    type Target = dyn TransportDriver;
-    fn deref(&self) -> &Self::Target {
-        match self {
-            Self::Legacy(d) => d.as_ref(),
-            Self::Typed(d) => d.as_ref(),
-        }
-    }
-}
-impl core::ops::DerefMut for Mounted {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        match self {
-            Self::Legacy(d) => d.as_mut(),
-            Self::Typed(d) => d.as_mut(),
-        }
-    }
-}
 /// Multiplexes heterogeneous [`TransportDriver`] instances (e.g., Memory + WebTransport + Steam)
 /// into one unified generational [`SessionId`] namespace (ADR-0003).
 #[derive(Default)]
 pub struct TransportMux {
     identity: Option<MuxIdentity>,
-    drivers: Vec<Mounted>,
+    drivers: Vec<Box<dyn TypedDriver>>,
     routes: BTreeMap<u32, MuxRoute>,
     reverse: BTreeMap<(usize, SessionId), SessionId>,
     id_alloc: SessionIdAllocator,
@@ -1039,41 +981,31 @@ impl TransportMux {
 
     /// Mounts a driver and retains its concrete type for later host access.
     pub fn mount<D: TransportDriver + 'static>(&mut self, driver: D) -> DriverKey<D> {
-        let identity = self.identity.get_or_insert_with(new_mux_identity);
+        let identity = self.identity.get_or_insert_with(MuxIdentity::new);
         let index = self.drivers.len();
-        self.drivers.push(Mounted::Typed(Box::new(driver)));
+        self.drivers.push(Box::new(driver));
         DriverKey {
             #[cfg(target_has_atomic = "ptr")]
             mux: *identity,
             #[cfg(not(target_has_atomic = "ptr"))]
-            mux: alloc::rc::Rc::clone(identity),
+            mux: identity.clone(),
             index,
             marker: core::marker::PhantomData,
         }
     }
     fn owns_key<D>(&self, key: &DriverKey<D>) -> bool {
-        let Some(identity) = &self.identity else {
-            return false;
-        };
-        #[cfg(target_has_atomic = "ptr")]
-        {
-            *identity == key.mux
-        }
-        #[cfg(not(target_has_atomic = "ptr"))]
-        {
-            alloc::rc::Rc::ptr_eq(identity, &key.mux)
-        }
+        self.identity
+            .as_ref()
+            .is_some_and(|id| id.matches(&key.mux))
     }
 
     /// Resolves a handle issued by this mux.
     #[must_use]
-    pub fn driver_ref<D: 'static>(&self, key: DriverKey<D>) -> Option<&D> {
+    pub fn driver<D: 'static>(&self, key: DriverKey<D>) -> Option<&D> {
         if !self.owns_key(&key) {
             return None;
         }
-        let Mounted::Typed(driver) = self.drivers.get(key.index)? else {
-            return None;
-        };
+        let driver = self.drivers.get(key.index)?;
         (driver.as_ref() as &dyn core::any::Any).downcast_ref()
     }
     /// Mutably borrows a mounted driver without invalidating its routes.
@@ -1081,18 +1013,9 @@ impl TransportMux {
         if !self.owns_key(&key) {
             return None;
         }
-        let Mounted::Typed(driver) = self.drivers.get_mut(key.index)? else {
-            return None;
-        };
+        let driver = self.drivers.get_mut(key.index)?;
         (driver.as_mut() as &mut dyn core::any::Any).downcast_mut()
     }
-    /// Registers a transport driver and returns its driver index.
-    pub fn add_driver(&mut self, driver: Box<dyn TransportDriver>) -> usize {
-        let idx = self.drivers.len();
-        self.drivers.push(Mounted::Legacy(driver));
-        idx
-    }
-
     /// Binds an outbound route before connection so an early disconnect reaches the host.
     /// Returns None for a foreign key or a driver of the wrong type.
     pub fn register_outbound_session_for<D: TransportDriver + 'static>(
@@ -1101,19 +1024,8 @@ impl TransportMux {
         local_session: SessionId,
     ) -> Option<SessionId> {
         let index = key.index;
-        self.driver_ref(key)?;
+        self.driver(key)?;
         Some(self.get_or_bind_route(index, local_session))
-    }
-
-    /// Pre-registers an outbound client session handle on `driver_idx` so pre-connect failures
-    /// (e.g., `Disconnected { reason: AuthRejected(..) | TimedOut }`) propagate through
-    /// [`TransportMux::poll`] with a stable mux [`SessionId`].
-    pub fn register_outbound_session(
-        &mut self,
-        driver_idx: usize,
-        local_session: SessionId,
-    ) -> SessionId {
-        self.get_or_bind_route(driver_idx, local_session)
     }
 
     /// Polls all mounted drivers in round-robin order so busy drivers never starve sibling drivers,
@@ -1156,18 +1068,6 @@ impl TransportMux {
 
             for ev in scratch.drain(..) {
                 match ev {
-                    TransportEvent::Connecting {
-                        session,
-                        auth_payload,
-                    } => {
-                        let len = auth_payload.len();
-                        let mux_id = self.get_or_bind_route(driver_idx, session);
-                        tracker.record_emitted(len);
-                        events.push(TransportEvent::Connecting {
-                            session: mux_id,
-                            auth_payload,
-                        });
-                    }
                     TransportEvent::Connected {
                         session,
                         peer_id,
@@ -1222,6 +1122,7 @@ impl TransportMux {
         &mut self,
         session: SessionId,
         message: OutboundMessage,
+        now: Timestamp,
     ) -> Result<(), RejectedMessage> {
         let Some(&route) = self.routes.get(&session.index) else {
             return Err(RejectedMessage {
@@ -1241,7 +1142,7 @@ impl TransportMux {
                 error: SendError::Closed,
             });
         };
-        driver.try_send(route.local_session, message)
+        driver.try_send(route.local_session, message, now)
     }
 
     /// Looks up dynamic payload limits for a muxed session.
@@ -1270,14 +1171,14 @@ impl TransportMux {
 
     /// Looks up telemetry for a muxed session.
     #[must_use]
-    pub fn telemetry(&self, session: SessionId) -> Option<TransportTelemetry> {
+    pub fn telemetry(&self, session: SessionId, now: Timestamp) -> Option<TransportTelemetry> {
         let route = self.routes.get(&session.index)?;
         if route.mux_generation != session.generation {
             return None;
         }
         self.drivers
             .get(route.driver_idx)?
-            .telemetry(route.local_session)
+            .telemetry(route.local_session, now)
     }
 
     /// Flushes all mounted drivers.
@@ -1335,8 +1236,9 @@ impl TransportDriver for TransportMux {
         &mut self,
         session: SessionId,
         message: OutboundMessage,
+        now: Timestamp,
     ) -> Result<(), RejectedMessage> {
-        TransportMux::try_send(self, session, message)
+        TransportMux::try_send(self, session, message, now)
     }
 
     fn capabilities(&self, session: SessionId) -> Option<TransportCapabilities> {
@@ -1347,8 +1249,8 @@ impl TransportDriver for TransportMux {
         TransportMux::payload_limits(self, session)
     }
 
-    fn telemetry(&self, session: SessionId) -> Option<TransportTelemetry> {
-        TransportMux::telemetry(self, session)
+    fn telemetry(&self, session: SessionId, now: Timestamp) -> Option<TransportTelemetry> {
+        TransportMux::telemetry(self, session, now)
     }
 
     fn flush(&mut self, now: Timestamp) {
@@ -1357,6 +1259,45 @@ impl TransportDriver for TransportMux {
 
     fn disconnect(&mut self, session: SessionId, reason: DisconnectReason) {
         TransportMux::disconnect(self, session, reason);
+    }
+}
+impl TransportDriver for Box<dyn TransportDriver> {
+    fn poll(
+        &mut self,
+        now: Timestamp,
+        events: &mut Vec<TransportEvent>,
+        budget: PollBudget,
+    ) -> PollOutcome {
+        TransportDriver::poll(&mut **self, now, events, budget)
+    }
+
+    fn try_send(
+        &mut self,
+        session: SessionId,
+        message: OutboundMessage,
+        now: Timestamp,
+    ) -> Result<(), RejectedMessage> {
+        TransportDriver::try_send(&mut **self, session, message, now)
+    }
+
+    fn capabilities(&self, session: SessionId) -> Option<TransportCapabilities> {
+        TransportDriver::capabilities(&**self, session)
+    }
+
+    fn payload_limits(&self, session: SessionId) -> Option<PayloadLimits> {
+        TransportDriver::payload_limits(&**self, session)
+    }
+
+    fn telemetry(&self, session: SessionId, now: Timestamp) -> Option<TransportTelemetry> {
+        TransportDriver::telemetry(&**self, session, now)
+    }
+
+    fn flush(&mut self, now: Timestamp) {
+        TransportDriver::flush(&mut **self, now);
+    }
+
+    fn disconnect(&mut self, session: SessionId, reason: DisconnectReason) {
+        TransportDriver::disconnect(&mut **self, session, reason);
     }
 }
 
@@ -1858,9 +1799,6 @@ impl LazyFragmentPool {
 }
 
 impl core::error::Error for SendError {}
-/// Transport operation error.
-pub type TransportError = SendError;
-
 pub use crate::memory_transport::{InMemoryClientDriver, InMemoryConnector, InMemoryServerDriver};
 
 /// Independent memory limits for incomplete reliable messages.

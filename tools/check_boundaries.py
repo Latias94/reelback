@@ -30,8 +30,9 @@ ALLOWED_INTERNAL_DEPS: dict[str, set[str]] = {
         "reelback-derive",
     },
     # Isolated M2/M3 transport drivers & Mode C relay server (ADR-0001, ADR-0003, ADR-0004).
-    "reelback-webtransport-native": {"reelback-wire", "reelback-core"},
-    "reelback-ws": {"reelback-wire", "reelback-core"},
+    "reelback-webtransport-native": {"reelback-wire", "reelback-core", "reelback-driver-tokio"},
+    "reelback-driver-tokio": {"reelback-core"},
+    "reelback-ws": {"reelback-wire", "reelback-core", "reelback-driver-tokio"},
     "reelback-webtransport-web": {"reelback-wire", "reelback-core"},
     "reelback-relay": {"reelback-wire", "reelback-core"},
     "reelback-steam": {"reelback-wire", "reelback-core"},
@@ -72,6 +73,7 @@ CORE_AND_FACADE_CRATES: set[str] = {
 
 NATIVE_TRANSPORT_CRATES: set[str] = {
     "reelback-webtransport-native",
+    "reelback-driver-tokio",
     "reelback-ws",
 }
 
@@ -141,6 +143,7 @@ CORE_NO_PHYSICS_CRATES: set[str] = {
     "reelback-udp",
     "reelback-webrtc",
     "reelback-webtransport-native",
+    "reelback-driver-tokio",
     "reelback-ws",
     "reelback-webtransport-web",
 }

@@ -61,7 +61,6 @@ fn server_client_room_stateful_baseline_parity_fuzz() {
                             reelback_core::ReliabilityOwner::Native,
                             reelback_core::ReliabilityOwner::Native,
                         ],
-                        max_reliable_message: PayloadLimits::default().max_reliable_message,
                         encrypted: true,
                         native_telemetry: true,
                     },
@@ -112,6 +111,7 @@ fn server_client_room_stateful_baseline_parity_fuzz() {
             &mut self,
             _session: SessionId,
             message: OutboundMessage,
+            _now: Timestamp,
         ) -> Result<(), reelback_core::RejectedMessage> {
             let mut b = self.bridge.borrow_mut();
             if message.lane == Lane::ReliableOrdered {
@@ -157,7 +157,6 @@ fn server_client_room_stateful_baseline_parity_fuzz() {
                     reelback_core::ReliabilityOwner::Native,
                     reelback_core::ReliabilityOwner::Native,
                 ],
-                max_reliable_message: PayloadLimits::default().max_reliable_message,
                 encrypted: true,
                 native_telemetry: true,
             })
@@ -165,7 +164,11 @@ fn server_client_room_stateful_baseline_parity_fuzz() {
         fn payload_limits(&self, _session: SessionId) -> Option<PayloadLimits> {
             Some(PayloadLimits::default())
         }
-        fn telemetry(&self, _session: SessionId) -> Option<reelback_core::TransportTelemetry> {
+        fn telemetry(
+            &self,
+            _session: SessionId,
+            _now: Timestamp,
+        ) -> Option<reelback_core::TransportTelemetry> {
             Some(reelback_core::TransportTelemetry::default())
         }
         fn flush(&mut self, _now: Timestamp) {}
@@ -195,12 +198,12 @@ fn server_client_room_stateful_baseline_parity_fuzz() {
                 ..ServerRoomConfig::default()
             },
         );
-        server.add_driver(Box::new(ChaosEndpoint {
+        server.mount_driver(ChaosEndpoint {
             is_server: true,
             connected_sent: false,
             sid: SessionId::new(1, 1),
             bridge: Rc::clone(&bridge),
-        }));
+        });
         let mut client = ClientRoom::new(
             ChaosEndpoint {
                 is_server: false,
@@ -425,7 +428,6 @@ fn asym_p1_client_baseline_rejects_stale_batch_id_for_residual_and_wider_view() 
                             reelback_core::ReliabilityOwner::Native,
                             reelback_core::ReliabilityOwner::Native,
                         ],
-                        max_reliable_message: PayloadLimits::default().max_reliable_message,
                         encrypted: true,
                         native_telemetry: true,
                     },
@@ -461,6 +463,7 @@ fn asym_p1_client_baseline_rejects_stale_batch_id_for_residual_and_wider_view() 
             &mut self,
             _: SessionId,
             msg: OutboundMessage,
+            _now: Timestamp,
         ) -> Result<(), reelback_core::RejectedMessage> {
             let mut b = self.bridge.borrow_mut();
             match (self.is_server, msg.lane) {
@@ -481,7 +484,6 @@ fn asym_p1_client_baseline_rejects_stale_batch_id_for_residual_and_wider_view() 
                     reelback_core::ReliabilityOwner::Native,
                     reelback_core::ReliabilityOwner::Native,
                 ],
-                max_reliable_message: PayloadLimits::default().max_reliable_message,
                 encrypted: true,
                 native_telemetry: true,
             })
@@ -489,7 +491,11 @@ fn asym_p1_client_baseline_rejects_stale_batch_id_for_residual_and_wider_view() 
         fn payload_limits(&self, _: SessionId) -> Option<PayloadLimits> {
             Some(PayloadLimits::default())
         }
-        fn telemetry(&self, _: SessionId) -> Option<reelback_core::TransportTelemetry> {
+        fn telemetry(
+            &self,
+            _: SessionId,
+            _now: Timestamp,
+        ) -> Option<reelback_core::TransportTelemetry> {
             Some(reelback_core::TransportTelemetry::default())
         }
         fn flush(&mut self, _: Timestamp) {}
@@ -503,12 +509,12 @@ fn asym_p1_client_baseline_rejects_stale_batch_id_for_residual_and_wider_view() 
         c2s_lane2: Vec::new(),
     }));
     let mut server = ServerRoom::new(schemas.clone(), ServerRoomConfig::default());
-    server.add_driver(Box::new(ManualEp {
+    server.mount_driver(ManualEp {
         is_server: true,
         connected: false,
         sid: SessionId::new(1, 1),
         bridge: Rc::clone(&bridge),
-    }));
+    });
     let mut client = ClientRoom::new(
         ManualEp {
             is_server: false,

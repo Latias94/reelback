@@ -67,7 +67,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             Lane::ReliableOrdered => OutboundMessage::reliable_ordered(msg.payload),
                         };
                         driver
-                            .try_send(msg.session, reply)
+                            .try_send(msg.session, reply, now)
                             .map_err(|e| format!("echo failed: {:?}", e.error))?;
                     }
                     // A final independent WS client closes with 4007 after the auth rejection.

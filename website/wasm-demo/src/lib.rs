@@ -10,7 +10,7 @@ use reelback_core::{
     NoopTelemetrySink, OutboundMessage, PeerId, PeerInputAckState, PeerReplicationState,
     PollBudget, PriorityAccumulator, PriorityCandidate, RecordApplyOutcome,
     RepeatLastInputPredictor, RollbackBackend, RollbackConfig, RollbackSession, ServerRoom,
-    ServerRoomConfig, SessionConfigError, SessionId, SessionMode, ShadowTable, SmoothingAction,
+    ServerRoomConfig, SessionId, SessionMode, ShadowTable, SmoothingAction,
     StateBatchDecodeScratch, StateBatchSink, TelemetryEvent, TelemetrySink, Timestamp,
     TransportDriver, TransportEvent, compute_base_relevance, decode_state_batch_datagram,
     pack_adaptive_input_bundle,
@@ -202,7 +202,7 @@ impl ModeBScene {
         let srv_drv = sim.create_endpoint();
         let cli_drv = sim.create_endpoint();
         let profile = make_link_profile(rtt_ms, loss_pct, mtu);
-        let _ = sim.connect_pair(&srv_drv, &cli_drv, profile, profile);
+        let _ = sim.try_connect_pair(&srv_drv, &cli_drv, profile, profile);
 
         let mut server = ServerRoom::new(
             schemas.clone(),
@@ -211,7 +211,7 @@ impl ModeBScene {
                 ..ServerRoomConfig::default()
             },
         );
-        server.add_driver(Box::new(srv_drv));
+        server.mount_driver(srv_drv);
 
         let mut client = ClientRoom::new(
             cli_drv,
@@ -709,7 +709,7 @@ struct ModeAScene {
 }
 
 impl ModeAScene {
-    fn new(rtt_ms: u32, loss_pct: u32) -> Result<Self, SessionConfigError> {
+    fn new(rtt_ms: u32, loss_pct: u32) -> Result<Self, ()> {
         let cfg0 = RollbackConfig {
             mode: SessionMode::DeterministicRollback,
             player_count: 2,
@@ -732,7 +732,9 @@ impl ModeAScene {
         let mut drv0 = sim.create_endpoint();
         let mut drv1 = sim.create_endpoint();
         let profile = make_link_profile(rtt_ms.clamp(2, 300), loss_pct.min(25), 1150);
-        let (sid0, sid1) = sim.connect_pair(&drv0, &drv1, profile, profile);
+        let (sid0, sid1) = sim
+            .try_connect_pair(&drv0, &drv1, profile, profile)
+            .map_err(|_| ())?;
 
         let mut evs0 = Vec::new();
         let mut evs1 = Vec::new();
@@ -745,8 +747,8 @@ impl ModeAScene {
         let mut host1 = PuckHost {
             world: PuckWorld::new(),
         };
-        let mut sess0 = RollbackSession::new(cfg0, 0)?;
-        let mut sess1 = RollbackSession::new(cfg1, 0)?;
+        let mut sess0 = RollbackSession::new(cfg0, 0).map_err(|_| ())?;
+        let mut sess1 = RollbackSession::new(cfg1, 0).map_err(|_| ())?;
         let _ = sess0.initialize_from_host(&mut host0);
         let _ = sess1.initialize_from_host(&mut host1);
         let confirmed_digest = host0.world.state_digest();
@@ -796,6 +798,7 @@ impl ModeAScene {
     }
 
     fn send_inputs(
+        now: Timestamp,
         driver: &mut SimDriver,
         sid: SessionId,
         sess: &mut RollbackSession<PuckWorld, u8>,
@@ -854,7 +857,7 @@ impl ModeAScene {
             packet.push(value);
         }
         driver
-            .try_send(sid, OutboundMessage::fast_input(packet, None))
+            .try_send(sid, OutboundMessage::fast_input(packet, None), now)
             .map_err(|_| ResetReason::Transport)
     }
 
@@ -917,6 +920,7 @@ impl ModeAScene {
         self.burst_p1 = false;
 
         Self::send_inputs(
+            now,
             &mut self.drv0,
             self.sid0,
             &mut self.sess0,
@@ -925,6 +929,7 @@ impl ModeAScene {
             inp0,
         )?;
         Self::send_inputs(
+            now,
             &mut self.drv1,
             self.sid1,
             &mut self.sess1,
@@ -1763,7 +1768,16 @@ mod tests {
                 )
                 .unwrap();
         }
-        ModeAScene::send_inputs(&mut s.drv0, s.sid0, &mut s.sess0, 1, &s.ack0, 4).unwrap();
+        ModeAScene::send_inputs(
+            Timestamp::ZERO,
+            &mut s.drv0,
+            s.sid0,
+            &mut s.sess0,
+            1,
+            &s.ack0,
+            4,
+        )
+        .unwrap();
         s.drv0.flush(Timestamp::from_micros(20 * TICK_US));
         s.evs1.clear();
         let _ = s.drv1.poll(
