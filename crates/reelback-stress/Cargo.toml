@@ -17,6 +17,7 @@ reelback-ws = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread", "net", "sync", "time", "macros"] }
 
 [dev-dependencies]
+reelback-webtransport-web = { path = "../reelback-webtransport-web" }
 reelback-relay.workspace = true
 reelback = { version = "0.1.0", path = "../..", features = ["std", "simnet", "baryx-3d", "baryx-character", "baryx-vehicle", "baryx-f64"] }
 reelback-trace = { version = "0.1.0", path = "../reelback-trace" }
