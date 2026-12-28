@@ -383,6 +383,72 @@ enum Mode {
 }
 
 #[test]
+fn schema_resolves_self_in_associated_types_and_bounds() {
+    trait HasMode {
+        type Mode;
+    }
+    #[derive(Debug, PartialEq, Replicate)]
+    struct Player {
+        #[reelback(enum_u32)]
+        mode: <Self as HasMode>::Mode,
+        #[reelback(bounded_u32(min = 0, max = Self::MAX_HP))]
+        hp: u32,
+    }
+    impl HasMode for Player {
+        type Mode = Mode;
+    }
+    impl Player {
+        const MAX_HP: u32 = 100;
+    }
+    let mut player = Player {
+        mode: Mode::Moving,
+        hp: Player::MAX_HP,
+    };
+    let mut words = vec![0; Player::component_schema().unwrap().word_count()];
+    player.encode_shadow(&mut words).unwrap();
+    assert_eq!(Player::decode_shadow(&words).unwrap(), player);
+    player.hp += 1;
+    assert_eq!(
+        player.encode_shadow(&mut words),
+        Err(EncodeError::ValueOutOfRange)
+    );
+}
+
+#[allow(non_upper_case_globals)]
+mod pattern_hygiene {
+    use super::*;
+
+    const __val: u32 = 0;
+    const __i: usize = 0;
+    const __reelback_value: u32 = 0;
+
+    #[derive(Debug, PartialEq, Replicate)]
+    struct Scores {
+        #[reelback(bounded_u32(min = 0, max = 100))]
+        bonus: Option<u32>,
+        #[reelback(bounded_u32(min = 0, max = 100))]
+        rounds: [u32; 2],
+    }
+
+    #[test]
+    fn module_constants_do_not_capture_pattern_bindings() {
+        let scores = Scores {
+            bonus: Some(7),
+            rounds: [11, 42],
+        };
+        let mut words = vec![0; Scores::component_schema().unwrap().word_count()];
+        scores.encode_shadow(&mut words).unwrap();
+        let mut target = Scores {
+            bonus: None,
+            rounds: [__val, __reelback_value],
+        };
+        assert_eq!(words[__i], 1);
+        target.apply_shadow_for_view(&words, ViewMask::ALL).unwrap();
+        assert_eq!(target, scores);
+    }
+}
+
+#[test]
 fn enum_ordinals_and_custom_discriminants_obey_both_gates() {
     #[derive(Debug, Copy, Clone, PartialEq, ReplicateEnum)]
     enum Single {

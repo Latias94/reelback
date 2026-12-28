@@ -779,6 +779,7 @@ mod scripted {
         fail_through: u32,
         blocked: Option<SessionId>,
         limits: Option<PayloadLimits>,
+        session_limits: Option<(SessionId, PayloadLimits)>,
         blocked_attempts: usize,
         blocked_datagrams: usize,
         snapshots: std::collections::BTreeMap<SessionId, Vec<u8>>,
@@ -840,7 +841,7 @@ mod scripted {
                     .unwrap()
                     .required_lane()
             );
-            if let Some(limits) = self.limits {
+            if let Some(limits) = self.payload_limits(session) {
                 let maximum = if message.lane == Lane::ReliableOrdered {
                     limits.max_reliable_message
                 } else {
@@ -884,8 +885,11 @@ mod scripted {
         fn capabilities(&self, _: SessionId) -> Option<TransportCapabilities> {
             None
         }
-        fn payload_limits(&self, _: SessionId) -> Option<PayloadLimits> {
-            self.limits
+        fn payload_limits(&self, session: SessionId) -> Option<PayloadLimits> {
+            self.session_limits
+                .filter(|(id, _)| *id == session)
+                .map(|(_, limits)| limits)
+                .or(self.limits)
         }
         fn telemetry(&self, _: SessionId, _now: Timestamp) -> Option<TransportTelemetry> {
             None
@@ -2143,6 +2147,58 @@ mod scripted {
     }
 
     #[test]
+    fn repeated_despawn_after_key_reuse_preserves_the_scanned_epoch() {
+        let mut relay = RoomRelayServer::new(
+            RelayConfig {
+                max_entities: 2,
+                ..Default::default()
+            },
+            PeerId(1),
+        )
+        .unwrap();
+        let mut d = Driver::default();
+        for n in 1..=2 {
+            relay.bind_session_peer(sid(n), PeerId(n)).unwrap();
+        }
+        d.register(1);
+        d.enqueue(2, grab(1));
+        page(&mut relay, &mut d, 1, 64);
+
+        relay.bind_session_peer(sid(3), PeerId(3)).unwrap();
+        let mut client = observer(3);
+        page(&mut relay, &mut d, 2, 2);
+        deliver_reliable(&mut d, 3, &mut client);
+        assert_eq!(client.lease(key(1)).unwrap().authority_epoch, 2);
+
+        // Block replay until the global tombstone expires.
+        d.blocked = Some(sid(3));
+        let despawn = |n, authority_epoch| RelayWireMessage::EntityDespawn {
+            entity: key(n),
+            authority_epoch,
+        };
+        d.enqueue(1, despawn(1, 2));
+        for n in 2..=5 {
+            d.register(n);
+            d.enqueue(1, despawn(n, 1));
+        }
+        page(&mut relay, &mut d, 3, 64);
+        assert!(!relay.authority().is_despawned(key(1)));
+        assert_eq!(d.blocked_attempts, 1);
+        d.register(1);
+        d.enqueue(1, despawn(1, 1));
+        d.blocked = None;
+        page(&mut relay, &mut d, 4, 64);
+        assert!(relay.drain_rejects().is_empty());
+        let events = deliver_reliable(&mut d, 3, &mut client);
+        assert!(matches!(events.as_slice(), [
+            Event::EntityDespawned { entity, authority_epoch },
+            Event::InitialStateReady { entity_count: 0, .. }
+        ] if *entity == key(1) && *authority_epoch >= 2));
+        assert!(matches!(client.state(), RelayClientState::Ready { .. }));
+        assert!(client.lease(key(1)).is_none());
+    }
+
+    #[test]
     fn reused_key_is_announced_after_its_pending_despawn() {
         let mut relay = RoomRelayServer::new(
             RelayConfig {
@@ -2956,6 +3012,37 @@ mod scripted {
         assert!(outcome.has_pending_work);
         assert_eq!(d.sent, [(sid(2), bytes)]);
         assert_eq!(d.blocked_attempts, 1);
+    }
+
+    #[test]
+    fn reduced_reliable_limit_leaves_the_only_slot_for_a_healthy_joiner() {
+        let (mut relay, mut d) = room();
+        d.limits = Some(PayloadLimits::default());
+        d.blocked = Some(sid(2));
+        d.register(1);
+        page(&mut relay, &mut d, 1, 64);
+        assert_eq!(d.blocked_attempts, 1);
+
+        // The queued grant still fits, but a full snapshot no longer would.
+        d.blocked = None;
+        d.session_limits = Some((
+            sid(2),
+            PayloadLimits {
+                max_reliable_message: 64,
+                ..Default::default()
+            },
+        ));
+        relay.bind_session_peer(sid(5), PeerId(5)).unwrap();
+        let mut client = observer(5);
+        page(&mut relay, &mut d, 2, 1);
+        assert_eq!(d.closed, [sid(2)]);
+        assert_eq!(relay.peer_for_session(sid(2)), None);
+        assert!(matches!(d.sent.as_slice(), [(s, _)] if *s == sid(5)));
+        deliver_reliable(&mut d, 5, &mut client);
+        page(&mut relay, &mut d, 3, 2);
+        deliver_reliable(&mut d, 5, &mut client);
+        assert!(matches!(client.state(), RelayClientState::Ready { .. }));
+        assert_mirror(&relay, &client);
     }
 
     #[test]

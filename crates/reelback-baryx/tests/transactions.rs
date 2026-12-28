@@ -571,6 +571,39 @@ mod dim3 {
     }
 
     #[test]
+    fn checkpoint_kinematic_boxes_do_not_spend_pairs_on_a_solid_plane() {
+        let mut source = host();
+        let world = source.world_mut();
+        let ground = world
+            .create_body(BodyDesc3d::static_at(Vec3::ZERO))
+            .unwrap();
+        let plane = baryx_3d::HalfSpace3d::try_new(Vec3::Y, 0.).unwrap();
+        world
+            .attach_shape(ground, ShapeDesc3d::new(Shape3d::HalfSpace(plane)))
+            .unwrap();
+        for x in [-1., 1.] {
+            let id = world
+                .create_body(BodyDesc3d::kinematic_at(Vec3::X * x))
+                .unwrap();
+            let shape = Shape3d::Box(Box3d::try_new(Vec3::splat(0.5)).unwrap());
+            world.attach_shape(id, ShapeDesc3d::new(shape)).unwrap();
+        }
+        let mut bytes = Vec::new();
+        let tick = source.encode_checkpoint(&mut bytes).unwrap();
+        let mut h = host();
+        h.reserve_capacity_parity(BaryxCapacityParity {
+            bodies: 4,
+            shapes: 4,
+            pairs: 1,
+            pages: 2,
+        })
+        .unwrap();
+        assert_eq!(h.decode_checkpoint(&bytes), Ok(tick));
+        h.world_mut().step(1. / 60.).unwrap();
+        assert_eq!(h.world().stats().contact_pair_count, 0);
+    }
+
+    #[test]
     fn checkpoint_counts_each_awake_pair_once() {
         let mut source = host();
         for x in [0., 0.9, 4.] {
@@ -660,6 +693,41 @@ mod dim3 {
             VehicleController3d::register(h.world_mut(), 1, id, VehicleDesc3d::new(axle.into()))
                 .unwrap();
         (h, vehicle)
+    }
+    #[cfg(feature = "vehicle")]
+    #[test]
+    fn vehicle_skips_disabled_quarantined_and_static_chassis_without_mutation() {
+        let (mut h, mut vehicle) = registered_vehicle();
+        let id = vehicle.chassis();
+        let mut pose = h.world().body_transform(id).unwrap();
+        pose.p.x += 0.2;
+        let wheels = [baryx_vehicle::WheelCorrection3d {
+            spin_angle: 1.,
+            angular_velocity: 3.,
+            compression: 0.1,
+        }; 2];
+        let mut assert_skipped = |h: &mut BaryxHost3d<Step, State>| {
+            let before = h.state_digest().unwrap();
+            assert_eq!(
+                h.reconcile_vehicle(&mut vehicle, pose, Vec3::X, Vec3::ZERO, &wheels),
+                Ok(NonDestructiveOutcome::SkippedDisabledOrStatic)
+            );
+            assert_eq!(h.state_digest().unwrap(), before);
+        };
+        h.world_mut().set_body_enabled(id, false).unwrap();
+        assert_skipped(&mut h);
+        h.world_mut().set_body_enabled(id, true).unwrap();
+        h.quarantine_entity(key(), CompletedTick(0)).unwrap();
+        assert_skipped(&mut h);
+        // Even a direct world edit cannot bypass the host's quarantine.
+        h.world_mut().set_body_enabled(id, true).unwrap();
+        assert_skipped(&mut h);
+        h.world_mut().set_body_enabled(id, false).unwrap();
+        h.reenter_entity(key()).unwrap();
+        h.world_mut()
+            .set_body_type(id, baryx_3d::BodyType::Static)
+            .unwrap();
+        assert_skipped(&mut h);
     }
     #[cfg(feature = "vehicle")]
     #[test]

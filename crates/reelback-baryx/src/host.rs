@@ -142,7 +142,7 @@ impl<Dim: BaryxDim, X> BaryxSnapshot<Dim, X> {
     pub fn origin(&self) -> &OriginRegistry {
         &self.meta.origin
     }
-    /// Snapshotted per-stage determinism digests (preserved across `export_confirmed_portable_checkpoint`).
+    /// Snapshotted per-stage determinism digests (preserved across `export_portable_checkpoint`).
     pub fn cached_stages(&self) -> &[StageDigestEntry] {
         &self.meta.cached_stages
     }
@@ -399,6 +399,15 @@ impl<Dim: BaryxDim, D: BaryxSimDriver<Dim, E>, E: BaryxRollbackExtra<Dim::ShiftD
     /// Resolves the `BodyId` for `entity`.
     pub fn body_id(&self, entity: EntityKey) -> Option<BodyId> {
         self.entities().get(&entity).copied()
+    }
+
+    #[cfg(feature = "vehicle")]
+    pub(crate) fn is_body_quarantined(&self, id: BodyId) -> bool {
+        self.meta
+            .bindings
+            .reverse
+            .get(&id)
+            .is_some_and(|&entity| self.quarantine().is_quarantined(entity))
     }
 
     /// Immediately disables live collision (`set_body_enabled(false)`) and places `entity` into

@@ -238,12 +238,11 @@ host engine supports:
   `RollbackBackend::state_digest()` (exposing raw physics via `world_state_digest()`), validate
   strict `+1` `step_index` progression per tick, and provide transactional
   `unbind_replicated_body` / `rebind_replicated_body` and `reclaim_quarantined`.
-- **Periodic hashing (`digest_interval`)**: For 60 Hz rollback arenas where per-frame BLAKE3 hashing
-  is unnecessary overhead, set `RollbackConfig::digest_interval = NonZeroU32::new(8)` (hashes every 8th settled frame,
-  reduces hashing frequency while locating the first divergent *sampled* tick via
-  `SettledPrefixLog::locate_first_divergence`; use `digest_interval = NonZeroU32::new(1)` or replay the 8-tick
-  window for exact single-frame bisection), or set `0` to disable periodic hashing during pure
-  throughput runs.
+- **Periodic hashing** uses `RollbackConfig::digest_interval` of type `Option<NonZeroU32>`.
+  Set it to `None` to disable periodic hashing or `NonZeroU32::new(8)` to hash every eighth
+  settled frame. `SettledPrefixLog::locate_first_divergence` identifies the first divergent
+  *sampled* tick. For single-frame precision, replay the eight-tick window or set the interval
+  to `NonZeroU32::new(1)`.
 
 ## Large Worlds, Interpolation & Teleport Hygiene
 
@@ -336,22 +335,22 @@ and idiomatic Rust abstractions across Mode A, Mode B, and Mode C:
   `ClientRoomEvent::ConfirmationCutReady`
   and `ClientRoom::rewind_confirmation_cuts` for bounded multi-part (`1..=64`) Mode B tick cuts
   using `ConfirmationCutEntry::apply` to preserve hidden fields. Use
-  `PredictedEntityController::classify` + `commit_correction` for presentation smoothing,
-  `ClientRoom::sample_interpolated_batch` for bulk remote sampling,
-  `DeterministicSession::execute_authoritative_reconcile` / `execute_authoritative_reconcile_effectful`
-  with explicit `AuthoritativePatch::reconcile_effects` (or `patch_clearing_effects` /
-  `patch_keeping_effects`), and `SimulationPass` / `StepContext<'a, E>` / `EffectfulBackend<E>` to
-  separate live vs replay side effects.
+  `PredictedEntityController::classify` + `commit_correction` for presentation smoothing
+  and `ClientRoom::sample_interpolated_batch` for bulk remote sampling.
+  Pass an `EffectReconcile::{Keep, ClearTick, Custom}` variant to
+  `AuthoritativeSession::execute_authoritative_reconcile` to preserve, clear, or edit effects
+  at the corrected tick. Define the effect type with `RollbackBackend::Effect` and check
+  `StepContext::pass` for `SimulationPass::Live` or `SimulationPass::Replay` during each step.
 - **Typed `TransportMux`, turnkey rooms, bulk chunking, zero-copy replay & hardened UDP**:
   - `TransportMux`: Mount concrete drivers via `mux.mount(driver) -> DriverKey<D>` for typed
     `driver` / `driver_mut` access and `register_outbound_session_for(key, local_session)`.
-  - Mode A: `ArenaRoom<D, B, P, E = (), T = NoopTelemetrySink>` bundles `DeterministicSession` +
+  - Mode A: `ArenaRoom<D, B, P = RepeatLastInputPredictor, T = NoopTelemetrySink>` bundles `DeterministicSession` +
     `TransportDriver` + timeline-isolated `InputAck` + basis-tagged `WIRE_TAG_ARENA_DIGEST`
     comparison, three-lane `send_app_message` / `ArenaRoomEvent::AppMessageReceived`, built-in
-    pluggable `TelemetrySink` (`ArenaRoom::with_telemetry`), `export_confirmed_portable_checkpoint`,
-    and atomic `ArenaRoom::resume_from_checkpoint`; pair multi-megabyte `RBBX` checkpoints (`4 MiB`
+    pluggable `TelemetrySink` (`ArenaRoom::with_telemetry`), `export_portable_checkpoint`,
+    and atomic `ArenaRoom::resume_from_checkpoint`. Pair multi-megabyte `RBBX` checkpoints (`4 MiB`
     envelope) with `#![no_std]` `BulkChunkSender` / `BulkReassembler`
-    (`BulkChunkConfig::from_payload_limits`)
+    (`BulkSenderConfig::from_payload_limits` / `BulkReassemblerConfig::from_payload_limits`)
     to stream cleanly over `256 KiB` transport limits. `ReplayRecorder::into_bytes` /
     `ReplayPlayer::record_ref` (`RBRPLY01`) provide zero-copy `#![no_std]` BLAKE3-authenticated
     replays with keyframe seeking.

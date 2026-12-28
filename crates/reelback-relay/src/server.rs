@@ -591,6 +591,7 @@ impl RoomRelayServer {
                 peer.set_reliable_limit(limits.max_reliable_message, &self.authority);
             }
         }
+        self.drain_failures(driver, now, sim_tick);
         let elapsed_sim_ticks = self
             .last_pull_tick
             .map_or(1, |prev| sim_tick.get().saturating_sub(prev.get()));
@@ -992,11 +993,10 @@ impl RoomRelayServer {
     ) {
         let mut peers = core::mem::take(&mut self.recipients);
         peers.clear();
-        peers.extend(
-            self.peers
-                .iter()
-                .filter_map(|(&id, p)| (!p.control_outbox.is_empty()).then_some(id)),
-        );
+        peers.extend(self.peers.iter().filter_map(|(&id, p)| {
+            (!matches!(p.phase, PeerSyncPhase::Failed) && !p.control_outbox.is_empty())
+                .then_some(id)
+        }));
         self.control_after =
             drain_round_robin(&mut peers, self.control_after, budget, |id, budget| {
                 let Some(peer) = self.peers.get_mut(&id) else {
@@ -1088,12 +1088,17 @@ impl RoomRelayServer {
                         && Some(key) <= *scan_cursor
                         && (!*refresh_closed || out.lane == Lane::ReliableOrdered)
                     {
-                        match pending {
-                            PendingSnapshot::Refresh => {
-                                dirty.entry(key).or_insert(pending);
-                            }
-                            PendingSnapshot::Despawn { .. } => {
-                                dirty.insert(key, pending);
+                        let queued = dirty.entry(key).or_insert(pending);
+                        if let PendingSnapshot::Despawn { authority_epoch } = pending {
+                            // A reused key can restart at epoch 1 while the joiner
+                            // still holds the previous incarnation's higher grant.
+                            match queued {
+                                PendingSnapshot::Refresh => *queued = pending,
+                                PendingSnapshot::Despawn {
+                                    authority_epoch: prev,
+                                } => {
+                                    *prev = (*prev).max(authority_epoch);
+                                }
                             }
                         }
                         // Bound structural churn independently of the global tombstone window.
