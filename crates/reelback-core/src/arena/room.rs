@@ -306,15 +306,16 @@ where
     ) -> Result<InsertInputOutcome, RemoteInputError> {
         self.session.receive_remote_input(player, frame, input)
     }
-    /// Start a fresh match on the current host and discard all prior peer state.
+    /// Start a match, preserving lobby bindings. A rematch that reuses the epoch closes peers.
     pub fn reinitialize_with_seed(
         &mut self,
         b: &mut B,
         seed: u64,
     ) -> Result<BeforeFrame, crate::SessionError<B::Error>> {
         let epoch = self.timeline_epoch();
+        let was_initialized = self.session.timeline_initialized();
         let frame = self.session.initialize(b, seed)?;
-        if epoch == self.timeline_epoch() {
+        if was_initialized && epoch == self.timeline_epoch() {
             while let Some((id, _)) = self.peers.pop_first() {
                 self.driver
                     .disconnect(id, DisconnectReason::LocalClose(409));
@@ -726,15 +727,22 @@ where
                 );
             }
             Inbound::Ack(origin, ack) => {
+                // A forward checkpoint can move the window beyond the retained send history.
+                let checkpoint = self.session.input_window_origin();
+                let last = self.encoded.last();
+                let max_origin = last.map_or(checkpoint, |frame| {
+                    checkpoint.max(BeforeFrame(frame.get().saturating_add(1)))
+                });
                 if let FastAckMessage::InputAck {
                     membership_epoch,
                     contiguous_through,
                     ..
                 } = ack
                     && membership_epoch == epoch
-                    && let Some(last) = self.encoded.last()
-                    && origin.get() <= last.get().saturating_add(1)
-                    && contiguous_through.is_none_or(|frame| frame >= origin && frame <= last)
+                    && origin <= max_origin
+                    && contiguous_through.is_none_or(|frame| {
+                        frame >= origin && last.is_some_and(|last| frame <= last)
+                    })
                 {
                     peer.acknowledge(origin, ack);
                 }

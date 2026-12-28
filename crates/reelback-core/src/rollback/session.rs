@@ -855,9 +855,16 @@ impl<S, I: Clone + PartialEq, E> CoreState<S, I, E> {
                 .map(BeforeFrame::after_step),
         }
     }
+    fn safe_horizon(&self, cuts: Option<&ScopeCutState>) -> Option<CompletedTick> {
+        let horizon = self.horizon(cuts);
+        match self.pending_rollback_frame() {
+            Some(pending) => horizon.min(pending.checked_sub(1).map(BeforeFrame::after_step)),
+            None => horizon,
+        }
+    }
     fn full(&self, cuts: Option<&ScopeCutState>) -> bool {
         let base = self
-            .horizon(cuts)
+            .safe_horizon(cuts)
             .max(self.frontier.committed())
             .and_then(CompletedTick::next_before)
             .unwrap_or(self.floor_frame);
@@ -892,11 +899,12 @@ impl<S, I: Clone + PartialEq, E> CoreState<S, I, E> {
             self.frontier.mark_materialized(t);
         }
         let pending = self.pending_rollback_frame();
-        let safe_end = pending.unwrap_or(self.current_frame);
-        let safe = self
-            .horizon(cuts.as_deref())
-            .zip(safe_end.checked_sub(1))
-            .map(|(h, last)| h.min(last.after_step()));
+        // Mode A may have confirmed inputs ahead of the last simulated tick.
+        let safe = self.safe_horizon(cuts.as_deref()).min(
+            self.current_frame
+                .checked_sub(1)
+                .map(BeforeFrame::after_step),
+        );
         // Mode B can publish an authoritative prefix while its suffix awaits replay.
         if pending.is_none() || cuts.is_some() {
             if let Some(target) = safe {
@@ -1372,6 +1380,9 @@ impl<S, I: Clone + PartialEq, E> DeterministicSession<S, I, E> {
     pub fn all_players_confirmed_through(&self) -> Option<BeforeFrame> {
         self.core.state.all_players_confirmed_through()
     }
+    pub(crate) const fn timeline_initialized(&self) -> bool {
+        self.core.state.timeline_initialized
+    }
     pub(crate) fn matches_timeline(&self, anchor: Option<CheckpointAnchor>) -> bool {
         self.core.state.matches_timeline(anchor)
     }
@@ -1519,7 +1530,7 @@ impl<S, I: Clone + PartialEq, E> AuthoritativeSession<S, I, E> {
     }
     /// Minimum reconciled tick on the current branch across required scopes.
     pub fn effective_mode_b_reconciled(&self) -> Option<CompletedTick> {
-        self.cuts.minimum(&self.cuts.reconciled)
+        self.core.state.safe_horizon(Some(&self.cuts))
     }
     /// Record materialization of a complete authoritative scope cut.
     pub fn record_authoritative_cut(&mut self, scope: ScopeId, tick: CompletedTick) -> bool {

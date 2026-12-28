@@ -169,8 +169,8 @@ pub use reelback_wire as wire;
 pub use replication::{
     DualRadiusInterest, HistoryHandle, InterestDecision, LagCompBackend, LagCompHit, LagCompQuery,
     LagCompRay, MAX_RECORDS_PER_STATE_BATCH, PeerBaseline, PeerReplicationState, QuarantineEntry,
-    QuarantineTable, ReplicationError, SentRecordMeta, ShadowSlot, ShadowTable, SpatialGridConfig,
-    SpatialGridError, SpatialGridInterest, SpatialPos, batch_codec,
+    QuarantineTable, ReplicationError, SentRecordMeta, ShadowSlot, ShadowTable, SleepingDebt,
+    SpatialGridConfig, SpatialGridError, SpatialGridInterest, SpatialPos, batch_codec,
     batch_codec::{
         DecodedBatchHeader, DecodedRecord, DecodedRecordAction, MtuStateDatagramPacker,
         PackRequest, PackedBatchSummary, PreparedRecordTelemetry, RecordApplyOutcome,

@@ -501,29 +501,38 @@ pub struct RenderTime {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct InterpolationClock {
     last: Option<crate::Timestamp>,
+    // Carry sub-Q64 division residue across steps at the same rate so split ticks add up.
+    division_remainder: Option<(core::num::NonZeroU64, u64)>,
     phase: TickPhase,
     target: TickPhase,
     observed: Option<(CompletedTick, crate::Timestamp)>,
     pending_observation: bool,
-    cursor: Option<RenderTime>,
 }
+// Store both clocks in ticks. Only newly elapsed time depends on the tick duration.
 #[derive(Debug, Clone, Copy, Default)]
 struct TickPhase {
     whole: u64,
-    remainder: u64,
-    duration: u64,
+    frac_q64: u64,
 }
 impl TickPhase {
-    fn at_duration(self, dt: u128) -> u128 {
-        u128::from(self.whole) * dt
-            + u128::from(self.remainder) * dt / u128::from(self.duration.max(1))
+    const MAX: Self = Self {
+        whole: u64::MAX,
+        frac_q64: u64::MAX,
+    };
+
+    fn as_q64(self) -> u128 {
+        (u128::from(self.whole) << 64) | u128::from(self.frac_q64)
     }
-    fn from_micros(us: u128, dt: u128) -> Option<Self> {
-        Some(Self {
-            whole: u64::try_from(us / dt).ok()?,
-            remainder: (us % dt) as u64,
-            duration: dt as u64,
-        })
+    fn from_q64(ticks: u128) -> Self {
+        Self {
+            whole: (ticks >> 64) as u64,
+            frac_q64: ticks as u64,
+        }
+    }
+    fn saturating_advance(self, delta: u128) -> Self {
+        self.as_q64()
+            .checked_add(delta)
+            .map_or(Self::MAX, Self::from_q64)
     }
 }
 impl InterpolationClock {
@@ -546,7 +555,7 @@ impl InterpolationClock {
     }
     /// Replaces the anchor on a new timeline. The sample buffer applies its own delay.
     pub fn reset(&mut self, tick: CompletedTick, now: crate::Timestamp) {
-        self.cursor = None;
+        self.division_remainder = None;
         self.phase = TickPhase {
             whole: tick.get(),
             ..Default::default()
@@ -566,42 +575,45 @@ impl InterpolationClock {
         let last = self.last?;
         let now = now.max(last).max(arrival);
         let dt = u128::from(tick_duration_us.get());
-        let delta = u128::from(now.saturating_sub(last));
-        // Both cursors preserve completed ticks across a rate change. Only a fresh
-        // observation replaces the extrapolated server phase.
+        let carry = self
+            .division_remainder
+            .filter(|&(rate, _)| rate == tick_duration_us)
+            .map_or(0, |(_, remainder)| u128::from(remainder));
+        let scaled = (u128::from(now.saturating_sub(last)) << 64) + carry;
+        let delta = scaled / dt;
         let target = if self.pending_observation {
-            u128::from(head.get()) * dt + u128::from(now.saturating_sub(arrival))
+            TickPhase {
+                whole: head.get(),
+                frac_q64: 0,
+            }
+            .saturating_advance((u128::from(now.saturating_sub(arrival)) << 64) / dt)
         } else {
-            self.target.at_duration(dt) + delta
+            self.target.saturating_advance(delta)
         };
-        let nominal = self.phase.at_duration(dt) + delta;
-        // Spread phase error over eight updates, with at most 5% rate change.
-        let slew = (target.abs_diff(nominal) / 8).min(delta / 20);
-        let elapsed = if target > nominal {
-            nominal.saturating_add(slew)
-        } else {
-            nominal.saturating_sub(slew)
-        };
-        let phase = TickPhase::from_micros(elapsed, dt)?;
-        self.target = TickPhase::from_micros(target, dt)?;
-        self.pending_observation = false;
-        self.phase = phase;
-        let whole = CompletedTick(phase.whole);
-        self.last = Some(now);
-        let time = RenderTime {
-            whole,
-            fraction: {
-                let f = (elapsed % dt) as f32 / dt as f32;
-                if f < 1.0 { f } else { 1.0 - f32::EPSILON / 2.0 }
-            },
-        };
-        if let Some(old) = self.cursor
-            && (old.whole > whole || old.whole == whole && old.fraction > time.fraction)
-        {
-            return Some(old);
+        if delta != 0 {
+            let nominal = self.phase.as_q64().checked_add(delta)?;
+            // Apply one eighth of the error, capped at 5% of the positive step.
+            // This keeps the phase monotonic even when the target falls behind.
+            let slew = (target.as_q64().abs_diff(nominal) / 8).min(delta / 20);
+            self.phase = TickPhase::from_q64(if target.as_q64() > nominal {
+                nominal + slew
+            } else {
+                nominal - slew
+            });
+            self.division_remainder = Some((tick_duration_us, (scaled % dt) as u64));
         }
-        self.cursor = Some(time);
-        Some(time)
+        self.target = target;
+        self.pending_observation = false;
+        self.last = Some(now);
+        let fraction = self.phase.frac_q64 as f32 / (1_u128 << 64) as f32;
+        Some(RenderTime {
+            whole: CompletedTick(self.phase.whole),
+            fraction: if fraction < 1.0 {
+                fraction
+            } else {
+                1.0 - f32::EPSILON / 2.0
+            },
+        })
     }
 }
 impl SnapshotInterpolationBuffer {
