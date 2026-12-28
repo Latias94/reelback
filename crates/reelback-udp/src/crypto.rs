@@ -651,6 +651,20 @@ impl ReplayWindow {
         self.highest
     }
 
+    /// Longest unfilled gap in the authenticated receive window, excluding pre-session bits.
+    pub(crate) fn longest_gap(&self) -> u16 {
+        let mut gaps = !self.bitmap
+            & u64::MAX
+                .checked_shr(64u32.saturating_sub(self.highest.min(64) as u32))
+                .unwrap_or(0);
+        let mut longest = 0;
+        while gaps != 0 {
+            gaps &= gaps << 1;
+            longest += 1;
+        }
+        longest
+    }
+
     /// Read-only check verifying `seq` is fresh without mutating state.
     #[must_use]
     pub const fn check(&self, seq: u64) -> bool {

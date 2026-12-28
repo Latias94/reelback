@@ -129,18 +129,35 @@ impl WebRtcEngine {
         result?;
 
         self.flush(now);
+        self.pump_sends(|dgram| socket.send_to(&dgram.payload, dgram.destination))
+    }
+
+    pub(super) fn pump_sends(
+        &mut self,
+        mut send: impl FnMut(&WebRtcDatagram) -> io::Result<usize>,
+    ) -> Result<(), WebRtcError> {
+        let mut result = Ok(());
         for _ in 0..MAX_UDP_PUMP_PACKETS {
             let Some(dgram) = self.outbound_datagrams.front() else {
                 break;
             };
-            match socket.send_to(&dgram.payload, dgram.destination) {
+            match send(dgram) {
                 Ok(_) => {
                     let _ = self.outbound_datagrams.pop_front();
                 }
                 Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
-                Err(err) => return Err(WebRtcError::Io(err.to_string())),
+                Err(err) => {
+                    let id = dgram.session;
+                    self.outbound_datagrams.pop_front();
+                    if let Some(session) = self.sessions.get_mut(&id) {
+                        session.application_drops = session.application_drops.saturating_add(1);
+                    }
+                    if result.is_ok() {
+                        result = Err(WebRtcError::Io(format!("session {id:?}: {err}")));
+                    }
+                }
             }
         }
-        Ok(())
+        result
     }
 }

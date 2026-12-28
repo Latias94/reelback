@@ -1044,3 +1044,74 @@ fn ws_one_credit_tracks_host_consumption_and_close_fences_app_data() {
         );
     }
 }
+
+#[test]
+fn fast_budget_and_interleaved_mtu_revisions_survive_backpressure() {
+    let mut core = WebTransportWebCore::connect(
+        "https://example.test".into(),
+        vec![],
+        WebTransportWebConfig {
+            max_pending_events: 4,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let sid = core.session_id();
+    let now = Timestamp::from_millis(100);
+    core.pop_worker_command();
+    core.push_worker_event(
+        WorkerEvent::Connected {
+            bulk_streams: 2,
+            max_reliable_message: 512,
+            max_unreliable_payload: 1200,
+            preferred_bulk_chunk: 128,
+        },
+        now,
+    );
+    core.try_send(
+        sid,
+        OutboundMessage::fast_input(vec![1], Some(Timestamp::from_millis(107))),
+    )
+    .unwrap();
+    assert!(matches!(
+        core.pop_worker_command(),
+        Some(WorkerCommand::Send {
+            remaining_ms: Some(7),
+            ..
+        })
+    ));
+    for mtu in [900, 800] {
+        core.push_worker_event(
+            WorkerEvent::PayloadLimitsChanged {
+                max_unreliable_payload: mtu,
+            },
+            now,
+        );
+        core.push_worker_event(
+            WorkerEvent::Message {
+                lane: Lane::ReliableBulk,
+                payload: vec![1],
+            },
+            now,
+        );
+    }
+    let mut events = vec![];
+    for _ in 0..6 {
+        let _ = core.poll(
+            now,
+            &mut events,
+            PollBudget {
+                max_events: 1,
+                max_bytes: 8,
+            },
+        );
+    }
+    let revisions: Vec<_> = events
+        .iter()
+        .filter_map(|e| match e {
+            TransportEvent::PayloadLimitsChanged { limits, .. } => Some(limits.revision),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(revisions, [3]);
+}

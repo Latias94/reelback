@@ -228,6 +228,31 @@ struct GnsSession {
     mtu_dirty: bool,
 }
 
+impl GnsSession {
+    // Never narrow the negotiated RX ceiling when only the local TX path shrinks.
+    fn apply_wire_mtu(&mut self, wire_mtu: usize) -> bool {
+        let usable = wire_mtu
+            .saturating_sub(GNS_DATA_FRAME_OVERHEAD)
+            .min(self.negotiated_unreliable_ceiling);
+        let changed = self.limits.max_unreliable_payload != usable;
+        self.limits.max_unreliable_payload = usable;
+        self.capabilities.unreliable = if usable == 0 {
+            UnreliableCapability::Unsupported
+        } else {
+            UnreliableCapability::Datagram
+        };
+        changed
+    }
+
+    fn negotiate(&mut self, reliable: usize, fast: usize, wire_mtu: Option<usize>) {
+        self.capabilities.max_reliable_message = reliable;
+        self.limits.max_reliable_message = reliable;
+        self.limits.preferred_bulk_chunk = self.limits.preferred_bulk_chunk.min(reliable);
+        self.negotiated_unreliable_ceiling = fast;
+        self.apply_wire_mtu(wire_mtu.unwrap_or(usize::MAX));
+    }
+}
+
 /// Valve GameNetworkingSockets / Steamworks [`TransportDriver`] implementing ADR-0003.
 pub struct GnsTransportDriver<B: GnsSocketBackend> {
     backend: B,
@@ -494,20 +519,8 @@ impl<B: GnsSocketBackend> GnsTransportDriver<B> {
                         ..
                     } = core::mem::replace(&mut sess.lifecycle, PeerLifecycle::Connected)
                 {
-                    let effective_unrel = effective_unrel_opt.map_or(accepted.neg_unrel, |mtu| {
-                        mtu.saturating_sub(GNS_DATA_FRAME_OVERHEAD)
-                            .min(accepted.neg_unrel)
-                    });
                     sess.peer_id = Some(accepted.peer_id);
-                    sess.capabilities = Self::capabilities_for(accepted.neg_rel);
-                    sess.negotiated_unreliable_ceiling = accepted.neg_unrel;
-                    sess.limits.max_reliable_message = accepted.neg_rel;
-                    sess.limits.max_unreliable_payload = effective_unrel;
-                    if effective_unrel == 0 {
-                        sess.capabilities.unreliable = UnreliableCapability::Unsupported;
-                    }
-                    sess.limits.preferred_bulk_chunk =
-                        self.config.preferred_bulk_chunk.min(accepted.neg_rel);
+                    sess.negotiate(accepted.neg_rel, accepted.neg_unrel, effective_unrel_opt);
                     let caps = sess.capabilities;
                     let limits = sess.limits;
                     self.queue_event(TransportEvent::Connecting {
@@ -583,43 +596,30 @@ impl<B: GnsSocketBackend> GnsTransportDriver<B> {
     }
 
     fn refresh_dynamic_mtu(&mut self, sid: SessionId) {
-        let Some((handle, negotiated_ceiling, current_limits)) = self
+        let Some(sess) = self
             .sessions
-            .get(&sid)
+            .get_mut(&sid)
             .filter(|s| matches!(s.lifecycle, PeerLifecycle::Connected))
-            .map(|s| (s.handle, s.negotiated_unreliable_ceiling, s.limits))
         else {
             return;
         };
-        // An earlier notification may still need a slot even without a new sample.
-        let usable = self
+        let wire_mtu = self
             .backend
-            .quick_status(handle)
-            .and_then(|s| s.max_unreliable_payload)
-            .map_or(current_limits.max_unreliable_payload, |mtu| {
-                mtu.saturating_sub(GNS_DATA_FRAME_OVERHEAD)
-                    .min(negotiated_ceiling)
+            .quick_status(sess.handle)
+            .and_then(|s| s.max_unreliable_payload);
+        if wire_mtu.is_some_and(|mtu| sess.apply_wire_mtu(mtu)) {
+            sess.limits.revision = sess.limits.revision.wrapping_add(1);
+            sess.mtu_dirty = true;
+        }
+        // Retry a displaced notification even if the backend has no new MTU sample.
+        if sess.mtu_dirty {
+            let limits = sess.limits;
+            let queued = self.queue_event(TransportEvent::PayloadLimitsChanged {
+                session: sid,
+                limits,
             });
-        if let Some(sess) = self.sessions.get_mut(&sid) {
-            if usable != current_limits.max_unreliable_payload {
-                sess.limits.max_unreliable_payload = usable;
-                sess.capabilities.unreliable = if usable == 0 {
-                    UnreliableCapability::Unsupported
-                } else {
-                    UnreliableCapability::Datagram
-                };
-                sess.limits.revision = sess.limits.revision.wrapping_add(1);
-                sess.mtu_dirty = true;
-            }
-            if sess.mtu_dirty {
-                let limits = sess.limits;
-                let queued = self.queue_event(TransportEvent::PayloadLimitsChanged {
-                    session: sid,
-                    limits,
-                });
-                if let Some(sess) = self.sessions.get_mut(&sid) {
-                    sess.mtu_dirty = !queued;
-                }
+            if let Some(sess) = self.sessions.get_mut(&sid) {
+                sess.mtu_dirty = !queued;
             }
         }
     }
@@ -960,15 +960,10 @@ impl<B: GnsSocketBackend> GnsTransportDriver<B> {
                         );
                         return;
                     }
-                    let effective_unrel = self
+                    let wire_mtu = self
                         .backend
                         .quick_status(handle)
-                        .and_then(|st| st.max_unreliable_payload)
-                        .map_or(neg_unrel, |wire_mtu| {
-                            wire_mtu
-                                .saturating_sub(GNS_DATA_FRAME_OVERHEAD)
-                                .min(neg_unrel)
-                        });
+                        .and_then(|st| st.max_unreliable_payload);
                     let mut early_replay = VecDeque::new();
                     if let Some(sess) = self.sessions.get_mut(&sid) {
                         if let PeerLifecycle::Handshaking { early_frames, .. } =
@@ -976,15 +971,7 @@ impl<B: GnsSocketBackend> GnsTransportDriver<B> {
                         {
                             early_replay = early_frames;
                         }
-                        sess.capabilities = Self::capabilities_for(neg_rel);
-                        sess.negotiated_unreliable_ceiling = neg_unrel;
-                        sess.limits.max_reliable_message = neg_rel;
-                        sess.limits.max_unreliable_payload = effective_unrel;
-                        if effective_unrel == 0 {
-                            sess.capabilities.unreliable = UnreliableCapability::Unsupported;
-                        }
-                        sess.limits.preferred_bulk_chunk =
-                            self.config.preferred_bulk_chunk.min(neg_rel);
+                        sess.negotiate(neg_rel, neg_unrel, wire_mtu);
                         let caps = sess.capabilities;
                         let limits = sess.limits;
                         self.queue_event(TransportEvent::Connected {

@@ -30,6 +30,7 @@ const TAG_DESPAWNED: u8 = 0x0a;
 const TAG_INITIAL_READY: u8 = 0x0b;
 const TAG_TOPOLOGY_READY: u8 = 0x0c;
 const TAG_STATE_SNAPSHOT: u8 = 0x0d;
+const TAG_POST_TELEPORT_STATE: u8 = 0x0e;
 // Leave 0x10 (pre-sequence datagrams) unassigned. Variable-length payloads can
 // otherwise make an old packet appear to be a valid new frame.
 const TAG_STATE_UPDATE: u8 = 0x12;
@@ -134,6 +135,8 @@ pub enum RelayWireMessage {
     },
     /// Reliable bootstrap copy of a verified state sample.
     StateSnapshot(RelayStateSample),
+    /// Ordered catch-up after a teleport overtook a bootstrap page.
+    PostTeleportState(RelayStateSample),
     /// End of the ordered lease and state stream.
     InitialStateReady {
         /// Header generation.
@@ -195,6 +198,7 @@ impl RelayWireMessage {
             | Self::TopologySync { .. }
             | Self::EntityDespawn { .. }
             | Self::EntityDespawned { .. }
+            | Self::PostTeleportState(_)
             | Self::StateSnapshot(_)
             | Self::InitialStateReady { .. }
             | Self::TopologyReady { .. }
@@ -272,6 +276,10 @@ pub fn encode_state_update(
 }
 
 pub(crate) fn encode_snapshot(sample: &RelayStateSample) -> Result<Vec<u8>, RelayCodecError> {
+    encode_reliable_state(sample, TAG_STATE_SNAPSHOT)
+}
+
+fn encode_reliable_state(sample: &RelayStateSample, tag: u8) -> Result<Vec<u8>, RelayCodecError> {
     let binding = sample.binding;
     encode_sample(
         binding.entity,
@@ -280,7 +288,7 @@ pub(crate) fn encode_snapshot(sample: &RelayStateSample) -> Result<Vec<u8>, Rela
         sample.teleport_epoch,
         sample.position_m,
         &sample.payload,
-        Some(binding),
+        Some((binding, tag)),
     )
 }
 
@@ -291,14 +299,14 @@ fn encode_sample(
     teleport_epoch: u32,
     position_m: [f32; 3],
     payload: &[u8],
-    source: Option<AuthorityBinding>,
+    source: Option<(AuthorityBinding, u8)>,
 ) -> Result<Vec<u8>, RelayCodecError> {
     if payload.len() > MAX_RELAY_STATE_PAYLOAD {
         return Err(RelayCodecError::PayloadInvalid);
     }
     let mut out = Vec::with_capacity(if source.is_some() { 51 } else { 39 } + payload.len());
-    if let Some(binding) = source {
-        out.push(TAG_STATE_SNAPSHOT);
+    if let Some((binding, tag)) = source {
+        out.push(tag);
         out.extend_from_slice(&binding.owner.0.to_le_bytes());
         out.extend_from_slice(&binding.effective_tick.get().to_le_bytes());
     } else {
@@ -398,6 +406,9 @@ pub fn encode_relay_message(msg: &RelayWireMessage) -> Result<Vec<u8>, RelayCode
         RelayWireMessage::TopologyAck { topology_epoch } => {
             out.push(TAG_TOPOLOGY_ACK);
             out.extend_from_slice(&topology_epoch.to_le_bytes());
+        }
+        RelayWireMessage::PostTeleportState(sample) => {
+            return encode_reliable_state(sample, TAG_POST_TELEPORT_STATE);
         }
         RelayWireMessage::StateSnapshot(sample) => return encode_snapshot(sample),
         RelayWireMessage::StateUpdate {
@@ -530,8 +541,8 @@ pub fn decode_relay_message(raw: &[u8]) -> Result<RelayWireMessage, RelayCodecEr
             let topology_epoch = read_u32(raw, &mut off)?;
             RelayWireMessage::TopologyAck { topology_epoch }
         }
-        TAG_STATE_UPDATE | TAG_STATE_SNAPSHOT => {
-            let source = if tag == TAG_STATE_SNAPSHOT {
+        TAG_STATE_UPDATE | TAG_STATE_SNAPSHOT | TAG_POST_TELEPORT_STATE => {
+            let source = if tag != TAG_STATE_UPDATE {
                 Some((
                     PeerId(read_u32(raw, &mut off)?),
                     BeforeFrame(read_u64(raw, &mut off)?),
@@ -554,7 +565,7 @@ pub fn decode_relay_message(raw: &[u8]) -> Result<RelayWireMessage, RelayCodecEr
                 .to_vec();
             off += len;
             if let Some((owner, effective_tick)) = source {
-                RelayWireMessage::StateSnapshot(RelayStateSample {
+                let sample = RelayStateSample {
                     binding: AuthorityBinding {
                         entity,
                         owner,
@@ -565,7 +576,12 @@ pub fn decode_relay_message(raw: &[u8]) -> Result<RelayWireMessage, RelayCodecEr
                     teleport_epoch,
                     position_m,
                     payload,
-                })
+                };
+                if tag == TAG_POST_TELEPORT_STATE {
+                    RelayWireMessage::PostTeleportState(sample)
+                } else {
+                    RelayWireMessage::StateSnapshot(sample)
+                }
             } else {
                 RelayWireMessage::StateUpdate {
                     entity,

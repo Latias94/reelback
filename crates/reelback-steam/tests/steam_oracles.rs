@@ -524,6 +524,28 @@ fn bounded_handshake_budget_siblings_mtu_deadlines_and_drop() {
         srv.capabilities(*sid).unwrap().unreliable,
         UnreliableCapability::Unsupported
     );
+    assert_eq!(
+        srv.try_send(*sid, OutboundMessage::fast_input(vec![], None))
+            .unwrap_err()
+            .error,
+        SendError::UnsupportedLane
+    );
+    events.clear();
+    backend.set_status(
+        *handle,
+        GnsQuickStatus {
+            max_unreliable_payload: Some(502),
+            ..Default::default()
+        },
+    );
+    let _ = srv.poll(now, &mut events, zero);
+    assert!(
+        matches!(events.as_slice(), [TransportEvent::PayloadLimitsChanged { limits, .. }] if limits.max_unreliable_payload == 500)
+    );
+    assert_eq!(
+        srv.capabilities(*sid).unwrap().unreliable,
+        UnreliableCapability::Datagram
+    );
     events.clear();
     srv.disconnect(*sid, DisconnectReason::LocalClose(7));
     let _ = srv.poll(now, &mut events, zero);

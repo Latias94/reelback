@@ -771,6 +771,7 @@ mod scripted {
         blocked: Option<SessionId>,
         blocked_attempts: usize,
         blocked_datagrams: usize,
+        snapshots: std::collections::BTreeMap<SessionId, Vec<u8>>,
         closed: Vec<SessionId>,
     }
     fn sid(n: u32) -> SessionId {
@@ -848,7 +849,11 @@ mod scripted {
                     error: SendError::WouldBlock,
                 });
             }
-            self.queued.push((session, message.payload));
+            if message.is_replaceable_snapshot {
+                self.snapshots.insert(session, message.payload);
+            } else {
+                self.queued.push((session, message.payload));
+            }
             Ok(())
         }
         fn capabilities(&self, _: SessionId) -> Option<TransportCapabilities> {
@@ -862,6 +867,7 @@ mod scripted {
         }
         fn flush(&mut self, _: Timestamp) {
             self.sent.append(&mut self.queued);
+            self.sent.extend(std::mem::take(&mut self.snapshots));
         }
         fn disconnect(&mut self, session: SessionId, _: DisconnectReason) {
             self.closed.push(session);
@@ -1482,6 +1488,73 @@ mod scripted {
                 "{entity:?}"
             );
         }
+    }
+
+    #[test]
+    fn single_snapshot_slot_preserves_independent_entities() {
+        let (mut relay, mut d) = room();
+        for n in 1..=2 {
+            d.register(n);
+        }
+        let _ = d.poll_relay(&mut relay, 1);
+        for n in 1..=2 {
+            d.enqueue(1, state(n, 1, 1, b"live"));
+        }
+        let _ = d.poll_relay(&mut relay, 2);
+        let entities: Vec<_> = d
+            .sent
+            .iter()
+            .filter_map(
+                |(session, frame)| match decode_relay_message(frame).unwrap() {
+                    RelayWireMessage::StateUpdate { entity, .. } if *session == sid(2) => {
+                        Some(entity)
+                    }
+                    _ => None,
+                },
+            )
+            .collect();
+        assert_eq!(entities, [key(1), key(2)]);
+    }
+
+    #[test]
+    fn stationary_after_second_teleport_converges_without_live_datagrams() {
+        let (mut relay, mut d) = room();
+        d.register(1);
+        d.enqueue(1, state(1, 1, 1, b"seed"));
+        d.enqueue(1, RelayWireMessage::AuthorizeTeleport { entity: key(1) });
+        page(&mut relay, &mut d, 1, 64);
+        relay.bind_session_peer(sid(5), PeerId(5)).unwrap();
+        let mut client = observer(5);
+        let mut jumped = false;
+        for tick in 2..=12 {
+            page(&mut relay, &mut d, tick, 1);
+            let events = deliver_reliable(&mut d, 5, &mut client);
+            if !jumped && client.teleport_epoch(key(1)) == 1 {
+                assert!(
+                    !events
+                        .iter()
+                        .any(|e| matches!(e, Event::InitialStateReady { .. }))
+                );
+                d.enqueue(1, RelayWireMessage::AuthorizeTeleport { entity: key(1) });
+                d.enqueue(
+                    1,
+                    RelayWireMessage::StateUpdate {
+                        entity: key(1),
+                        authority_epoch: 1,
+                        state_seq: 2,
+                        teleport_epoch: 2,
+                        position_m: [500.0, 1.0, 2.0],
+                        payload: b"stationary".to_vec(),
+                    },
+                );
+                jumped = true;
+            }
+        }
+        assert!(relay.drain_rejects().is_empty());
+        assert_eq!(client.teleport_epoch(key(1)), 2);
+        let sample = client.latest_state(key(1)).unwrap();
+        assert_eq!(sample.position_m, [500.0, 1.0, 2.0]);
+        assert_eq!(sample.payload, b"stationary");
     }
 
     #[test]

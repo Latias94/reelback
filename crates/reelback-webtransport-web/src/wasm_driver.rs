@@ -253,10 +253,12 @@ impl<const WS: bool> TransportDriver for BrowserDriver<WS> {
             Ok(PreparedSend::Shed) => Ok(()),
             Ok(PreparedSend::Dispatch) => {
                 // Transfer directly without silent drop: if Worker IPC fails, return ownership!
+                let remaining_ms = self.core.borrow().remaining_ms(&message);
                 if post_worker_send(
                     &self.worker,
                     message.lane,
                     message.is_replaceable_snapshot,
+                    remaining_ms,
                     &message.payload,
                 )
                 .is_err()
@@ -315,6 +317,7 @@ fn post_worker_send(
     worker: &Worker,
     lane: Lane,
     is_replaceable_snapshot: bool,
+    remaining_ms: Option<u32>,
     payload: &[u8],
 ) -> Result<(), WebTransportWebError> {
     let obj = Object::new();
@@ -326,6 +329,11 @@ fn post_worker_send(
         "isReplaceableSnapshot",
         &JsValue::from_bool(is_replaceable_snapshot),
     )?;
+    if let Some(ms) = remaining_ms {
+        set_prop(&obj, "remainingMs", &JsValue::from_f64(f64::from(ms)))?;
+        // Window and Worker have different performance time origins.
+        set_prop(&obj, "postedAtMs", &JsValue::from_f64(js_sys::Date::now()))?;
+    }
     let u8_view = Uint8Array::from(payload);
     let buf = u8_view.buffer();
     set_prop(&obj, "payload", &buf)?;
@@ -452,9 +460,16 @@ fn post_worker_command(
         WorkerCommand::Send {
             lane,
             is_replaceable_snapshot,
+            remaining_ms,
             payload,
         } => {
-            return post_worker_send(worker, *lane, *is_replaceable_snapshot, payload);
+            return post_worker_send(
+                worker,
+                *lane,
+                *is_replaceable_snapshot,
+                *remaining_ms,
+                payload,
+            );
         }
         WorkerCommand::GrantRxCredit { count } => {
             set_prop(&obj, "type", &JsValue::from_str("rx_credit"))?;

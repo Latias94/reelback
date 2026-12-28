@@ -28,6 +28,8 @@ pub const MAX_ARQ_WINDOW_CHUNKS: usize = 64;
 /// many-part tiny-chunk heap amplification past `max_ordered_pending_bytes`.
 const ORDERED_SLOT_OVERHEAD_BYTES: usize = 64;
 const ORDERED_PART_OVERHEAD_BYTES: usize = 32;
+// The smallest chunk supported by the wire decoder and the PMTU downshift path.
+pub(crate) const MIN_PMTU_PAYLOAD: usize = 64;
 /// Maximum blackhole MTU re-fragmentation upgrades permitted per in-flight ordered slot.
 const MAX_SLOT_REFRAGMENTS: u8 = 3;
 
@@ -578,6 +580,14 @@ enum LaneReceiver {
     OrderedStream(OrderedStreamReceiver),
 }
 
+#[derive(Debug)]
+struct TxMessage {
+    remaining_parts: u16,
+    reserved_parts: u32,
+    // Chunks are first sent in offset order, including after PMTU re-slicing.
+    sent_prefix: usize,
+}
+
 /// Independent reliable channel engine serving either `Lane::ReliableBulk` (unordered) or
 /// `Lane::ReliableOrdered` (strict FIFO by `msg_id`).
 #[derive(Debug)]
@@ -592,7 +602,8 @@ pub(crate) struct ReliableLaneState {
     peer_una: u32,
     pending_chunks: VecDeque<ChunkData>,
     in_flight: BTreeMap<u32, InFlightChunk>,
-    unacked_msg_parts: BTreeMap<u32, u16>,
+    tx_messages: BTreeMap<u32, TxMessage>,
+    reserved_parts: u32,
     queued_bytes: usize,
     unacked_bytes: usize,
     software_retransmits: u64,
@@ -607,8 +618,8 @@ pub(crate) struct ReliableLaneState {
 }
 
 /// A v1 fragment count fits in sixteen bits, including after path MTU reduction.
-pub(crate) fn chunk_message_limit(payload: usize) -> usize {
-    usize::from(u16::MAX).saturating_mul(payload)
+pub(crate) fn max_refragmentable_message_bytes(payload: usize) -> usize {
+    usize::from(u16::MAX - u16::from(MAX_SLOT_REFRAGMENTS)).saturating_mul(payload)
 }
 
 impl ReliableLaneState {
@@ -670,7 +681,8 @@ impl ReliableLaneState {
             peer_una: 0,
             pending_chunks: VecDeque::new(),
             in_flight: BTreeMap::new(),
-            unacked_msg_parts: BTreeMap::new(),
+            tx_messages: BTreeMap::new(),
+            reserved_parts: 0,
             queued_bytes: 0,
             unacked_bytes: 0,
             software_retransmits: 0,
@@ -700,9 +712,9 @@ impl ReliableLaneState {
             if chunk.len > clamped {
                 oversized_raw.entry(chunk.msg_id).or_insert_with(|| {
                     let partially_acked = self
-                        .unacked_msg_parts
+                        .tx_messages
                         .get(&chunk.msg_id)
-                        .copied()
+                        .map(|message| message.remaining_parts)
                         .unwrap_or(chunk.part_count)
                         < chunk.part_count;
                     (
@@ -833,7 +845,7 @@ impl ReliableLaneState {
                 if plan.oversized.contains_key(&c.msg_id) {
                     self.queued_bytes = self.queued_bytes.saturating_sub(c.len);
                 } else if plan.cascade_from.is_some_and(|id| c.msg_id >= id) {
-                    // Still charged to queued_bytes and unacked_msg_parts.
+                    // Still charged to queued_bytes and tx_messages.
                     combined.push(c.clone());
                 } else {
                     continue;
@@ -889,8 +901,9 @@ impl ReliableLaneState {
                     offset += take;
                 }
             }
-            self.unacked_msg_parts
-                .insert(msg_id, msg_plan.new_part_count);
+            if let Some(message) = self.tx_messages.get_mut(&msg_id) {
+                message.remaining_parts = msg_plan.new_part_count;
+            }
             self.queued_bytes = self.queued_bytes.saturating_add(len);
         }
 
@@ -911,7 +924,7 @@ impl ReliableLaneState {
         let maximum = self
             .max_reliable_message
             .min(self.config.max_queued_bytes)
-            .min(chunk_message_limit(self.config.max_chunk_payload));
+            .min(max_refragmentable_message_bytes(MIN_PMTU_PAYLOAD));
         if self.config.max_queued_messages == 0 || len > maximum {
             return Err(RejectedMessage {
                 message,
@@ -921,7 +934,7 @@ impl ReliableLaneState {
                 },
             });
         }
-        if self.unacked_msg_parts.len() >= self.config.max_queued_messages
+        if self.tx_messages.len() >= self.config.max_queued_messages
             || self.queued_bytes.saturating_add(len) > self.config.max_queued_bytes
         {
             return Err(RejectedMessage {
@@ -937,7 +950,7 @@ impl ReliableLaneState {
                 message,
                 error: SendError::TooLarge {
                     actual: len,
-                    maximum: chunk_message_limit(chunk_cap),
+                    maximum: max_refragmentable_message_bytes(MIN_PMTU_PAYLOAD),
                 },
             });
         };
@@ -957,6 +970,19 @@ impl ReliableLaneState {
                 error: SendError::Closed,
             });
         };
+        // Leave sequence space for every live message across all remaining PMTU steps.
+        let reserved_parts = declared_total_bytes
+            .div_ceil(MIN_PMTU_PAYLOAD as u32)
+            .max(1)
+            .saturating_add(u32::from(MAX_SLOT_REFRAGMENTS));
+        let total_reserved = self.reserved_parts.saturating_add(reserved_parts);
+        if total_reserved.saturating_mul(u32::from(MAX_SLOT_REFRAGMENTS)) > u32::MAX - next_seq_end
+        {
+            return Err(RejectedMessage {
+                message,
+                error: SendError::Closed,
+            });
+        }
         let Some(next_msg_after) = self.next_msg_id.checked_add(1) else {
             return Err(RejectedMessage {
                 message,
@@ -1002,7 +1028,15 @@ impl ReliableLaneState {
             }
         }
 
-        self.unacked_msg_parts.insert(msg_id, part_count);
+        self.reserved_parts = total_reserved;
+        self.tx_messages.insert(
+            msg_id,
+            TxMessage {
+                remaining_parts: part_count,
+                reserved_parts,
+                sent_prefix: 0,
+            },
+        );
         self.queued_bytes = self.queued_bytes.saturating_add(len);
         Ok(())
     }
@@ -1065,10 +1099,12 @@ impl ReliableLaneState {
                         rtt.observe(sample);
                         progress.rtt_sample_us = Some(sample);
                     }
-                    if let Some(rem) = self.unacked_msg_parts.get_mut(&chunk.msg_id) {
-                        *rem = rem.saturating_sub(1);
-                        if *rem == 0 {
-                            self.unacked_msg_parts.remove(&chunk.msg_id);
+                    if let Some(message) = self.tx_messages.get_mut(&chunk.msg_id) {
+                        message.remaining_parts = message.remaining_parts.saturating_sub(1);
+                        if message.remaining_parts == 0 {
+                            self.reserved_parts =
+                                self.reserved_parts.saturating_sub(message.reserved_parts);
+                            self.tx_messages.remove(&chunk.msg_id);
                         }
                     }
                 }
@@ -1251,10 +1287,9 @@ impl ReliableLaneState {
     /// require `chunk.len <= cwnd_remaining_bytes` (or `allow_min_progress` when nothing is in
     /// flight so a single chunk always makes forward progress).
     pub(crate) fn write_tx_chunk_fitting(
-        &mut self,
+        &self,
         now: Timestamp,
         budget: TxChunkBudget,
-        rtt: &RttEstimator,
         out: &mut Vec<u8>,
     ) -> TxChunkOutcome {
         let TxChunkBudget {
@@ -1263,7 +1298,6 @@ impl ReliableLaneState {
             allow_min_progress,
             allow_rto,
         } = budget;
-        let base_rto = self.adaptive_rto_us(rtt);
 
         // 1. Prioritize newly retired `ReliableSkip` tombstones, fast-retransmits, or RTO-expired chunks.
         #[derive(Clone, Copy)]
@@ -1299,7 +1333,7 @@ impl ReliableLaneState {
         }
 
         if let Some((seq, pick)) = selected
-            && let Some(entry) = self.in_flight.get_mut(&seq)
+            && let Some(entry) = self.in_flight.get(&seq)
         {
             let encode_ok = match &entry.payload {
                 InFlightPayload::Chunk(chunk) => {
@@ -1329,41 +1363,14 @@ impl ReliableLaneState {
             let prior_wire_bytes = entry
                 .last_tx_wire_bytes
                 .max(DATA_OVERHEAD_BYTES.saturating_add(entry.payload.wire_len()));
-            entry.last_sent_at = now;
-            entry.needs_immediate_tx = false;
-            entry.fastack_skips = 0;
-            // Recovery ceiling: ignore ACKs for chunks already transmitted prior to this
-            // emission, while allowing subsequent fast recovery once newer chunks are ACKed.
-            entry.fast_resend_after_seq = self.highest_sent_seq.saturating_add(1);
-
-            match pick {
-                TxPick::InitialSkip => {
-                    entry.rto_us = base_rto;
-                    return TxChunkOutcome {
-                        emitted_seq: Some(seq),
-                        retransmitted: None,
-                    };
-                }
-                TxPick::FastRetransmit | TxPick::RtoRetransmit => {
-                    let is_rto = matches!(pick, TxPick::RtoRetransmit);
-                    let info = RetransmitInfo {
-                        is_rto,
-                        last_tx_wire_bytes: prior_wire_bytes,
-                        first_sent_at: entry.first_sent_at,
-                    };
-                    entry.retransmit_count = entry.retransmit_count.saturating_add(1);
-                    if is_rto {
-                        // KCP 1.5x RTO backoff (gentler than TCP's 2x backoff).
-                        entry.rto_us = (entry.rto_us.saturating_mul(3) / 2)
-                            .clamp(self.config.min_rto_us, self.config.max_rto_us);
-                    }
-                    self.software_retransmits = self.software_retransmits.saturating_add(1);
-                    return TxChunkOutcome {
-                        emitted_seq: Some(seq),
-                        retransmitted: Some(info),
-                    };
-                }
-            }
+            return TxChunkOutcome {
+                emitted_seq: Some(seq),
+                retransmitted: (!matches!(pick, TxPick::InitialSkip)).then_some(RetransmitInfo {
+                    is_rto: matches!(pick, TxPick::RtoRetransmit),
+                    last_tx_wire_bytes: prior_wire_bytes,
+                    first_sent_at: entry.first_sent_at,
+                }),
+            };
         }
 
         // 2. Promote fresh pending chunk within sliding window (`<= peer_una + 64`, `max_in_flight_chunks`, & `cwnd`).
@@ -1384,9 +1391,7 @@ impl ReliableLaneState {
         if wire_len > max_bytes {
             return TxChunkOutcome::default();
         }
-        let Some(chunk) = self.pending_chunks.pop_front() else {
-            return TxChunkOutcome::default();
-        };
+        let chunk = front;
         let frame = InnerFrame::ReliableChunk {
             lane: self.lane,
             chunk_seq: chunk.chunk_seq,
@@ -1397,9 +1402,55 @@ impl ReliableLaneState {
             data: chunk.payload(),
         };
         if encode_inner_frame(&frame, out).is_err() {
-            self.pending_chunks.push_front(chunk);
             return TxChunkOutcome::default();
         }
+        TxChunkOutcome {
+            emitted_seq: Some(chunk.chunk_seq),
+            retransmitted: None,
+        }
+    }
+
+    /// Commit only after the PMTU decision. Return newly transmitted application bytes.
+    pub(crate) fn commit_tx(
+        &mut self,
+        tx: TxChunkOutcome,
+        now: Timestamp,
+        rtt: &RttEstimator,
+    ) -> usize {
+        let Some(seq) = tx.emitted_seq else {
+            return 0;
+        };
+        let base_rto = self.adaptive_rto_us(rtt);
+        if let Some(entry) = self.in_flight.get_mut(&seq) {
+            entry.last_sent_at = now;
+            entry.needs_immediate_tx = false;
+            entry.fastack_skips = 0;
+            entry.fast_resend_after_seq = self.highest_sent_seq.saturating_add(1);
+            if let Some(info) = tx.retransmitted {
+                entry.retransmit_count = entry.retransmit_count.saturating_add(1);
+                if info.is_rto {
+                    entry.rto_us = (entry.rto_us.saturating_mul(3) / 2)
+                        .clamp(self.config.min_rto_us, self.config.max_rto_us);
+                }
+                self.software_retransmits = self.software_retransmits.saturating_add(1);
+            } else {
+                entry.rto_us = base_rto;
+            }
+            return 0;
+        }
+        let Some(chunk) = self.pending_chunks.pop_front() else {
+            return 0;
+        };
+        let wire_len = INNER_RELIABLE_CHUNK_HEADER_BYTES + chunk.len;
+        let newly_sent = self
+            .tx_messages
+            .get_mut(&chunk.msg_id)
+            .map_or(0, |message| {
+                let end = chunk.offset.saturating_add(chunk.len);
+                let delta = end.saturating_sub(message.sent_prefix);
+                message.sent_prefix = message.sent_prefix.max(end);
+                delta
+            });
         let payload_len = chunk.len;
         let seq = chunk.chunk_seq;
         self.highest_sent_seq = self.highest_sent_seq.max(seq);
@@ -1418,10 +1469,7 @@ impl ReliableLaneState {
                 last_tx_wire_bytes: DATA_OVERHEAD_BYTES.saturating_add(wire_len),
             },
         );
-        TxChunkOutcome {
-            emitted_seq: Some(seq),
-            retransmitted: None,
-        }
+        newly_sent
     }
 
     /// Stamps the actual encrypted wire size of the UDP datagram that carried `seqs`.
@@ -1504,7 +1552,7 @@ impl ReliableLaneState {
 
     pub(crate) fn telemetry(&self) -> LaneTelemetry {
         LaneTelemetry {
-            queued_messages: self.unacked_msg_parts.len(),
+            queued_messages: self.tx_messages.len(),
             queued_bytes: self.queued_bytes,
             unacked_bytes: Some(self.unacked_bytes),
             software_retransmits: self.software_retransmits,
@@ -1543,10 +1591,10 @@ mod tests {
             5 * 1024 * 1024,
             Default::default(),
         );
-        let maximum = 65535 * 64;
+        let maximum = (65535 - usize::from(MAX_SLOT_REFRAGMENTS)) * 64;
         lane.enqueue(OutboundMessage::reliable_ordered(vec![0; maximum]))
             .unwrap();
-        assert_eq!(lane.pending_chunks.len(), 65535);
+        assert_eq!(lane.pending_chunks.len(), maximum / 64);
         let rejected = lane
             .enqueue(OutboundMessage::reliable_ordered(vec![0; 65536 * 64]))
             .unwrap_err();
@@ -1557,6 +1605,80 @@ mod tests {
                 maximum
             }
         );
+    }
+    #[test]
+    fn admission_reserves_sequence_space_for_path_changes() {
+        let mut lane = ReliableLaneState::new(
+            Lane::ReliableBulk,
+            false,
+            Default::default(),
+            4096,
+            Default::default(),
+        );
+        lane.next_chunk_seq = u32::MAX - 10;
+        let message = OutboundMessage::reliable_bulk(vec![1; 1024]);
+        assert_eq!(lane.enqueue(message).unwrap_err().error, SendError::Closed);
+        assert!(lane.pending_chunks.is_empty());
+    }
+
+    #[test]
+    fn refragmented_prefix_counts_payload_once() {
+        let mut lane = ReliableLaneState::new(
+            Lane::ReliableBulk,
+            false,
+            Default::default(),
+            4096,
+            Default::default(),
+        );
+        lane.enqueue(OutboundMessage::reliable_bulk(vec![1; 1500]))
+            .unwrap();
+        let budget = TxChunkBudget {
+            max_bytes: 1200,
+            cwnd_remaining_bytes: 4096,
+            allow_min_progress: true,
+            allow_rto: true,
+        };
+        let rtt = RttEstimator::default();
+        let first = lane.write_tx_chunk_fitting(Timestamp::ZERO, budget, &mut vec![]);
+        let mut bytes = lane.commit_tx(first, Timestamp::ZERO, &rtt);
+        assert!(bytes > 500);
+        lane.refragment_for_max_chunk_payload(500);
+        for _ in 0..4 {
+            let tx = lane.write_tx_chunk_fitting(Timestamp::ZERO, budget, &mut vec![]);
+            bytes += lane.commit_tx(tx, Timestamp::ZERO, &rtt);
+        }
+        assert_eq!(bytes, 1500);
+    }
+
+    #[test]
+    fn discarded_rto_selection_does_not_charge_a_surviving_chunk() {
+        let mut lane = ReliableLaneState::new(
+            Lane::ReliableOrdered,
+            true,
+            Default::default(),
+            4096,
+            Default::default(),
+        );
+        lane.enqueue(OutboundMessage::reliable_ordered(vec![1; 40]))
+            .unwrap();
+        let budget = TxChunkBudget {
+            max_bytes: 1200,
+            cwnd_remaining_bytes: 1200,
+            allow_min_progress: true,
+            allow_rto: true,
+        };
+        let rtt = RttEstimator::default();
+        let first = lane.write_tx_chunk_fitting(Timestamp::ZERO, budget, &mut vec![]);
+        lane.commit_tx(first, Timestamp::ZERO, &rtt);
+        let now = Timestamp::from_millis(10000);
+        let discarded = lane.write_tx_chunk_fitting(now, budget, &mut vec![]);
+        assert!(discarded.retransmitted.is_some());
+        lane.refragment_for_max_chunk_payload(500);
+        assert_eq!(lane.telemetry().software_retransmits, 0);
+        let retry = lane.write_tx_chunk_fitting(now, budget, &mut vec![]);
+        assert_eq!(retry.emitted_seq, first.emitted_seq);
+        lane.commit_tx(retry, now, &rtt);
+        assert_eq!(lane.telemetry().software_retransmits, 1);
     }
     #[test]
     fn cascade_preflight_reserves_even_unmodified_chunks_at_sequence_exhaustion() {
@@ -1578,10 +1700,10 @@ mod tests {
                     allow_min_progress: true,
                     allow_rto: true,
                 },
-                &RttEstimator::default(),
                 &mut vec![],
             );
             assert!(sent.emitted_seq.is_some());
+            lane.commit_tx(sent, Timestamp::ZERO, &RttEstimator::default());
         }
         // Two replacement parts and the single displaced successor need three fresh IDs.
         lane.highest_sent_seq = u32::MAX - 3;

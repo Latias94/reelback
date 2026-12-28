@@ -51,6 +51,12 @@ struct SnapshotCursor {
 }
 
 #[derive(Default)]
+struct DeferredReadyUpdate {
+    frozen_page_sample: Option<RelayStateSample>,
+    latest_post_teleport_sample: Option<RelayStateSample>,
+}
+
+#[derive(Default)]
 struct SnapshotSyncState {
     cursor: SnapshotCursor,
     // A subset of registered keys (bounded by max_entities). Despawn removes the key.
@@ -63,7 +69,7 @@ struct SnapshotSyncState {
     authorized: BTreeSet<EntityKey>,
     // Preserve the last authorized sample only if a later teleport would overtake
     // a pending page. Never replay a bootstrap-only StateSnapshot after Ready.
-    after_ready: BTreeMap<EntityKey, Option<RelayStateSample>>,
+    after_ready: BTreeMap<EntityKey, DeferredReadyUpdate>,
 }
 
 impl SnapshotSyncState {
@@ -93,13 +99,17 @@ impl SnapshotSyncState {
                     if self.authorized.contains(entity) {
                         let pending = self.cursor.state_pending == Some(*entity)
                             || self.refresh.contains(entity);
-                        self.after_ready.entry(*entity).or_insert_with(|| {
-                            if pending {
-                                states.get(entity).cloned()
-                            } else {
-                                None
+                        let deferred = self.after_ready.entry(*entity).or_insert_with(|| {
+                            DeferredReadyUpdate {
+                                frozen_page_sample: if pending {
+                                    states.get(entity).cloned()
+                                } else {
+                                    None
+                                },
+                                latest_post_teleport_sample: None,
                             }
                         });
+                        deferred.latest_post_teleport_sample = None;
                     } else {
                         self.teleports.insert(*entity);
                     }
@@ -121,13 +131,21 @@ impl SnapshotSyncState {
         true
     }
 
-    fn on_state(&mut self, entity: EntityKey, first: bool) -> bool {
+    fn on_state(
+        &mut self,
+        entity: EntityKey,
+        first: bool,
+        states: &BTreeMap<EntityKey, RelayStateSample>,
+    ) -> bool {
+        if let Some(deferred) = self.after_ready.get_mut(&entity) {
+            deferred.latest_post_teleport_sample = states.get(&entity).cloned();
+            return true;
+        }
         // Pending samples read the live cache. Start datagrams only once the
         // recipient has a grant and the corresponding teleport authorization.
         if Some(entity) > self.cursor.last_grant
             || self.cursor.state_pending == Some(entity)
             || self.dirty_behind_cursor.contains(&entity)
-            || self.after_ready.contains_key(&entity)
         {
             return true;
         }
@@ -143,7 +161,7 @@ impl SnapshotSyncState {
         states: &'a BTreeMap<EntityKey, RelayStateSample>,
     ) -> Option<&'a RelayStateSample> {
         match self.after_ready.get(&key) {
-            Some(frozen) => frozen.as_ref(),
+            Some(deferred) => deferred.frozen_page_sample.as_ref(),
             None => states.get(&key),
         }
     }
@@ -603,7 +621,7 @@ impl RoomRelayServer {
             if let Some(sync) = self.snapshots.remove(&peer) {
                 // Hand off coalesced updates to the ordered FIFO, behind Ready. Do not
                 // consume another slot of this tick's bootstrap budget.
-                for key in sync.after_ready.into_keys() {
+                'updates: for (key, deferred) in sync.after_ready {
                     let Some(lease) = self.authority.lease(key) else {
                         continue;
                     };
@@ -612,18 +630,24 @@ impl RoomRelayServer {
                         teleport_epoch: lease.teleport_epoch,
                     };
                     let queue = self.pending_control.entry(peer).or_default();
-                    let Ok(bytes) = encode_relay_message(&control) else {
-                        self.failures.insert(peer, session);
-                        break;
-                    };
-                    if queue.len() >= MAX_PENDING_CONTROL_PER_PEER {
-                        self.failures.insert(peer, session);
-                        break;
+                    for message in core::iter::once(control).chain(
+                        deferred
+                            .latest_post_teleport_sample
+                            .map(RelayWireMessage::PostTeleportState),
+                    ) {
+                        let Ok(bytes) = encode_relay_message(&message) else {
+                            self.failures.insert(peer, session);
+                            break 'updates;
+                        };
+                        if queue.len() >= MAX_PENDING_CONTROL_PER_PEER {
+                            self.failures.insert(peer, session);
+                            break 'updates;
+                        }
+                        queue.push_back((
+                            self.authority.topology_epoch(),
+                            OutboundMessage::reliable_ordered(bytes),
+                        ));
                     }
-                    queue.push_back((
-                        self.authority.topology_epoch(),
-                        OutboundMessage::reliable_ordered(bytes),
-                    ));
                 }
             }
             SendStep::Sent
@@ -1001,6 +1025,7 @@ impl RoomRelayServer {
             RelayWireMessage::AuthorityGrant { .. }
             | RelayWireMessage::TeleportAuthorized { .. }
             | RelayWireMessage::EntityDespawned { .. }
+            | RelayWireMessage::PostTeleportState(_)
             | RelayWireMessage::StateSnapshot(_)
             | RelayWireMessage::InitialStateReady { .. }
             | RelayWireMessage::TopologyReady { .. }
@@ -1052,8 +1077,8 @@ impl RoomRelayServer {
         let sent = self.fanout(
             driver,
             Some(binding.owner),
-            OutboundMessage::fast_snapshot(frame, None),
-            |sync, _| sync.on_state(entity, first),
+            OutboundMessage::fast_input(frame, None),
+            |sync, states| sync.on_state(entity, first, states),
         );
         if sent > 0 {
             self.stats.forwarded_states = self.stats.forwarded_states.saturating_add(1);

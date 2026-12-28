@@ -190,7 +190,8 @@ function createWorkerRuntime({
   let finishHandshake;
   let started = false;
   let fastInFlight = 0;
-  let latestFast = null;
+  const pendingFast = [];
+  let fastPressureDrops = 0;
   let mtuInFlight = false;
   let reportedMtu = null;
   let transport = null;
@@ -244,6 +245,7 @@ function createWorkerRuntime({
     const n = count >>> 0;
     if (closed || n === 0) return;
     rxInFlight = Math.max(0, rxInFlight - n);
+    if (socket) reportFastDrops();
     if (socket || wsClosingReason) return drainSocketMessages();
     while (rxInFlight < rxCreditLimit && rxCreditWaiters.length) {
       // Transfer ownership synchronously, before a resumed reader can run.
@@ -298,18 +300,27 @@ function createWorkerRuntime({
     postTransfer({ type: "message", lane: LANE_FAST, payload: payload.buffer }, [payload.buffer]);
   }
 
+  // Aggregate overflow until a credit returns so a stalled port stays bounded.
+  function reportFastDrops() {
+    if (fastPressureDrops) postMessage({ type: "app_drop", count: fastPressureDrops });
+    fastPressureDrops = 0;
+  }
+
   function drainFast() {
     if (hidden) return;
     if (socket || wsClosingReason) return drainSocketMessages();
-    if (fastInFlight < rxCreditLimit && latestFast) {
-      forwardFast(latestFast);
-      latestFast = null;
+    while (fastInFlight < rxCreditLimit && pendingFast.length) {
+      forwardFast(pendingFast.shift());
     }
   }
 
   function receiveFast(payload) {
     if (!hidden) {
-      latestFast = payload;
+      if (pendingFast.length >= rxCreditLimit * 4) {
+        fastPressureDrops++;
+        return;
+      }
+      pendingFast.push(payload);
       return drainFast();
     }
     if (hiddenLatestDatagram !== null && !hiddenCoalescedNotified) {
@@ -367,7 +378,8 @@ function createWorkerRuntime({
     for (const writer of writers) stopStream(writer, "abort");
     readers.clear();
     writers.clear();
-    latestFast = null;
+    pendingFast.length = 0;
+    reportFastDrops();
     if (keepaliveTimer !== null) {
       clearInterval(keepaliveTimer);
       keepaliveTimer = null;
@@ -502,9 +514,8 @@ function createWorkerRuntime({
       const msg = wsPending.shift();
       postTransfer(msg, [msg.payload]);
     }
-    if (wsReady && !hidden && latestFast && rxInFlight < rxCreditLimit) {
-      const payload = latestFast.buffer;
-      latestFast = null;
+    while (wsReady && !hidden && pendingFast.length && rxInFlight < rxCreditLimit) {
+      const payload = pendingFast.shift().buffer;
       rxInFlight++;
       postTransfer({ type: "message", lane: LANE_FAST, payload }, [payload]);
     }
@@ -746,7 +757,15 @@ function createWorkerRuntime({
     wsTxQueue.length = 0;
   }
 
-  function sendSocketFrame({ lane, bytes, frame }) {
+  function expired(lane, bytes, deadline) {
+    if (deadline === undefined || nowMs() <= deadline) return false;
+    postMessage({ type: "app_drop", count: 1 });
+    postMessage({ type: "tx_ack", lane, bytes, delivered: false });
+    return true;
+  }
+
+  function sendSocketFrame({ lane, bytes, frame, deadline }) {
+    if (expired(lane, bytes, deadline)) return;
     // WebSocket.send silently discards data in CLOSING and CLOSED states.
     if (socket.readyState >= 2) {
       postMessage({ type: "tx_ack", lane, bytes, delivered: false });
@@ -783,6 +802,13 @@ function createWorkerRuntime({
       return;
     }
 
+    // Include time spent in IPC, then use the Worker's monotonic clock for local queues.
+    let deadline;
+    if (lane === LANE_FAST && cmd.remainingMs != null) {
+      const transit = cmd.postedAtMs == null ? 0 : Math.max(0, Date.now() - cmd.postedAtMs);
+      deadline = nowMs() + cmd.remainingMs - transit;
+      if (expired(lane, bytes, deadline)) return;
+    }
     if (socket && !validSocketPayload(cmd.lane, bytes)) {
       return cleanupAndNotify("transport_fault", 15);
     }
@@ -802,7 +828,7 @@ function createWorkerRuntime({
       const frame = new Uint8Array(3 + bytes);
       frame.set([FRAME_TAG_DATA, lane, cmd.isReplaceableSnapshot ? 1 : 0]);
       frame.set(payload, 3);
-      const item = { lane, bytes, frame };
+      const item = { lane, bytes, frame, deadline };
       if (!wsTxQueue.length && socket.bufferedAmount < wsMaxReliableBufferedBytes) {
         return sendSocketFrame(item);
       }
@@ -823,6 +849,12 @@ function createWorkerRuntime({
         return;
       }
       try {
+        // Wait outside the stream queue so a blocked writer cannot transmit stale inputs.
+        while (!closed && datagramWriter.desiredSize === 0) {
+          await datagramWriter.ready;
+          if (closed || expired(lane, bytes, deadline)) return;
+        }
+        if (expired(lane, bytes, deadline)) return;
         await datagramWriter.write(encodeDatagramData(payload));
         if (closed) return;
         postMessage({ type: "tx_ack", lane, bytes, delivered: true });
@@ -874,6 +906,7 @@ function createWorkerRuntime({
       return publishMtu();
     }
     if (cmd === "fast_ack") {
+      reportFastDrops();
       fastInFlight = Math.max(0, fastInFlight - 1);
       return drainFast();
     }
@@ -887,14 +920,12 @@ function createWorkerRuntime({
     } else if (cmd.type === "visibility") {
       if (hidden !== !!cmd.hidden) pendingPings.clear();
       hidden = !!cmd.hidden;
-      if (hidden && latestFast) {
-        hiddenLatestDatagram = latestFast;
-        latestFast = null;
-      }
-      if (!hidden) {
+      if (hidden) {
+        while (pendingFast.length) receiveFast(pendingFast.shift());
+      } else {
         hiddenCoalescedNotified = false;
         if (hiddenLatestDatagram !== null) {
-          latestFast = hiddenLatestDatagram;
+          pendingFast.push(hiddenLatestDatagram);
           hiddenLatestDatagram = null;
         }
         drainFast();

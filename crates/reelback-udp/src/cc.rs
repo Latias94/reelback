@@ -258,9 +258,13 @@ impl UdpCongestionControl {
         Some(now.saturating_add_micros(wait_us))
     }
 
-    /// Accounts transmitted wire bytes across ALL lanes (including Lane 0 so Bulk yields to Fast),
-    /// clamping negative token debt so sustained unpaced Lane 0 traffic never starves Lanes 1 & 2.
-    pub(crate) fn on_packet_sent(&mut self, now: Timestamp, wire_bytes: usize) {
+    /// Only paced packets spend reliable credit. ALR still measures the entire link.
+    pub(crate) fn on_paced_packet_sent(&mut self, now: Timestamp, wire_bytes: usize) {
+        self.account_paced_bytes(wire_bytes);
+        self.record_wire_bytes(now, wire_bytes);
+    }
+
+    fn account_paced_bytes(&mut self, wire_bytes: usize) {
         let bytes_i64 = i64::try_from(wire_bytes).unwrap_or(i64::MAX / 4);
         if self.config.enabled {
             let cap =
@@ -271,6 +275,9 @@ impl UdpCongestionControl {
                 .saturating_sub(bytes_i64)
                 .max(min_floor);
         }
+    }
+
+    pub(crate) fn record_wire_bytes(&mut self, now: Timestamp, wire_bytes: usize) {
         self.alr_window_sent_bytes = self.alr_window_sent_bytes.saturating_add(wire_bytes as u64);
         self.refresh_alr_window(now);
     }
@@ -575,9 +582,9 @@ mod tests {
         cc.accumulate_tokens(Timestamp::from_millis(5_000), false);
         assert!(cc.can_send_paced());
         // Send two 1000B packets: 1st brings bucket 1000 -> 0 (still ready), 2nd -> -1000 (paced!).
-        cc.on_packet_sent(Timestamp::from_millis(5_000), 1000);
+        cc.on_paced_packet_sent(Timestamp::from_millis(5_000), 1000);
         assert!(cc.can_send_paced());
-        cc.on_packet_sent(Timestamp::from_millis(5_000), 1000);
+        cc.on_paced_packet_sent(Timestamp::from_millis(5_000), 1000);
         assert!(!cc.can_send_paced());
         let wake = cc
             .next_pacing_wakeup(Timestamp::from_millis(5_000))
@@ -606,7 +613,7 @@ mod tests {
         for step in 1u64..=60 {
             let now = Timestamp::from_millis(step * 16);
             cc.accumulate_tokens(now, false);
-            cc.on_packet_sent(now, 64);
+            cc.on_paced_packet_sent(now, 64);
             cc.on_rtt_sample(now, 40_000, 40_000, false);
         }
         assert!(!cc.is_saturated());
@@ -707,7 +714,7 @@ mod tests {
         };
         let mut cc = UdpCongestionControl::new(cfg, 576, Timestamp::ZERO);
         // Drain bucket to -576 B.
-        cc.on_packet_sent(Timestamp::ZERO, 1152);
+        cc.on_paced_packet_sent(Timestamp::ZERO, 1152);
         assert!(!cc.can_send_paced());
         // Poll every 50 us for 40 ms (800 ticks -> ~655 bytes refilled > 576 B deficit).
         for step in 1u64..=800 {
@@ -718,10 +725,14 @@ mod tests {
             "sub-byte 50us polls must accumulate fractional tokens without rounding starvation"
         );
 
-        // 2. Sustained unpaced Lane 0 bursts must bound negative token debt to <= 2 * burst_cap.
+        // 2. Fast traffic cannot spend reliable credit. Paced bursts have bounded debt.
         let t_burst = Timestamp::from_millis(100);
         for _ in 0..500 {
-            cc.on_packet_sent(t_burst, 500);
+            cc.record_wire_bytes(t_burst, 500);
+        }
+        assert!(cc.can_send_paced());
+        for _ in 0..500 {
+            cc.on_paced_packet_sent(t_burst, 500);
         }
         let wake = cc.next_pacing_wakeup(t_burst).unwrap();
         // Max debt = 2 * 576 = 1152 B at 16384 B/s => ~70.3 ms (< 100 ms, never minutes!).
