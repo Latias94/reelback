@@ -440,7 +440,13 @@ mod http {
     }
     fn get(server: &TraceSseServer, path: &str) -> String {
         let mut s = String::new();
-        request(server, path).read_to_string(&mut s).unwrap();
+        match request(server, path).read_to_string(&mut s) {
+            Ok(_) => {}
+            // Non-blocking 503 reject closes after writing; on BSD/macOS a late client
+            // request packet can elicit RST after the full response is already buffered.
+            Err(err) if err.kind() == std::io::ErrorKind::ConnectionReset && !s.is_empty() => {}
+            Err(err) => panic!("unexpected HTTP read error: {err}"),
+        }
         assert!(s.contains("Access-Control-Allow-Origin: *"));
         s
     }

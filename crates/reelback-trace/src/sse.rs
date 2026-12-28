@@ -486,7 +486,6 @@ fn accept(
         if workers.sockets.len() >= limit {
             drop(workers);
             reject(&mut socket);
-            let _ = socket.shutdown(Shutdown::Write);
             continue;
         }
         workers.sockets.push(control.clone());
@@ -500,7 +499,10 @@ fn accept(
                 .set_nonblocking(false)
                 .and_then(|()| process(&mut socket, &slot.state));
             drop(slot);
-            let _ = socket.shutdown(Shutdown::Both);
+            let _ = socket.shutdown(Shutdown::Write);
+            if socket.set_nonblocking(true).is_ok() {
+                let _ = socket.read(&mut [0; 4096]);
+            }
         }) {
             shared.workers().tasks.push(task);
         }
@@ -581,7 +583,7 @@ fn write_until(
 
 fn reject(socket: &mut TcpStream) {
     if socket.set_nonblocking(true).is_ok() {
-        // Drain only what is already queued. Both operations are single best-effort calls.
+        // Drain only what is already queued. Operations stay best-effort and non-blocking.
         let _ = socket.read(&mut [0; 4096]);
         let body = r#"{"error":"Service Unavailable"}"#;
         let response = format!(
@@ -589,6 +591,8 @@ fn reject(socket: &mut TcpStream) {
             body.len()
         );
         let _ = socket.write(response.as_bytes());
+        let _ = socket.shutdown(Shutdown::Write);
+        let _ = socket.read(&mut [0; 4096]);
     }
 }
 
