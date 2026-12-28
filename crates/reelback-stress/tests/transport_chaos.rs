@@ -16,16 +16,16 @@ use std::time::{Duration, Instant};
 
 use reelback_core::{
     AuthHook, BeforeFrame, ClientRoom, ClientRoomConfig, ClientRoomEvent, CompletedTick,
-    DisconnectReason, EntityKey, FastAckMessage, FragmentHeader, InMemoryConfig,
-    InMemoryServerDriver, Lane, LazyFragmentPool, NetworkEntityId, NoopTelemetrySink,
-    OutboundMessage, PeerId, PeerStage, PollBudget, PriorityCandidate, ReliabilityOwner,
-    ScopedEntities, SequentialAuthHook, ServerRoom, ServerRoomConfig, SessionEntitySlot, SessionId,
-    Timestamp, TransportDriver, TransportEvent, TransportMux, UnreliableCapability,
+    DisconnectReason, EntityKey, FastAckMessage, InMemoryConfig, InMemoryServerDriver, Lane,
+    NetworkEntityId, NoopTelemetrySink, OutboundMessage, PeerId, PeerStage, PollBudget,
+    PriorityCandidate, ReliabilityOwner, ScopedEntities, SequentialAuthHook, ServerRoom,
+    ServerRoomConfig, SessionEntitySlot, SessionId, Timestamp, TransportDriver, TransportEvent,
+    TransportMux, UnreliableCapability,
 };
 use reelback_simnet::SplitMix64;
 use reelback_steam::{GnsConfig, GnsQuickStatus, GnsTransportDriver, MockGnsNetwork};
 use reelback_stress::webrtc_udp::{UdpWebRtcClientAdapter, UdpWebRtcServerAdapter};
-use reelback_trace::TraceSseServer;
+use reelback_trace::{TraceRecorder, TraceSseServer, frame_to_json};
 use reelback_udp::{
     UdpClientCore, UdpClientDriver, UdpConfig, UdpPeerAddr, UdpPsk, UdpServerCore, UdpServerDriver,
 };
@@ -852,7 +852,6 @@ fn churn_memory_rooms() {
     );
     let connector = mem.connector();
     server.mount_driver(mem);
-    let mut fragments = LazyFragmentPool::new(reelback::ReassemblyBudget::default(), 1_000_000);
     let mut se = Vec::new();
     let mut ce = Vec::new();
     let mut step = 0;
@@ -907,17 +906,6 @@ fn churn_memory_rooms() {
                 }
             }
         }
-        let partial = FragmentHeader {
-            transfer_id: 1,
-            part_idx: 0,
-            part_count: 2,
-            declared_total_bytes: 8,
-        };
-        assert_eq!(
-            fragments.insert_fragment(sid, partial, b"part", now),
-            Ok(None)
-        );
-        assert_eq!(fragments.global_bytes(), 4);
         let local = client.session_id().unwrap();
         client
             .driver_mut()
@@ -931,11 +919,6 @@ fn churn_memory_rooms() {
         assert!(server.peer_scope(sid).is_none());
         assert!(server.peer_replication(sid).is_none());
         assert!(server.mux().capabilities(sid).is_none());
-        fragments.clear_session(sid);
-        assert_eq!(
-            (fragments.global_bytes(), fragments.global_accounted_bytes()),
-            (0, 0)
-        );
         // Compare retained arena storage and reusable event buffers throughout the extra 1,000 cycles.
         let retained = (
             server.shadow().arena_word_len(),
@@ -976,6 +959,7 @@ fn udp_client(id: u64, now: Timestamp) -> UdpClientCore {
         UdpConfig::default(),
         now,
     )
+    .unwrap()
 }
 
 fn transfer(server: &mut UdpHub, client: &mut UdpClientCore, now: Timestamp, lose: bool) -> usize {
@@ -1052,8 +1036,10 @@ fn soak_sse_loopback_slot_retirement() {
     use std::net::{Shutdown, TcpStream};
     // Reuse twenty slots in waves. EOF synchronizes with each worker releasing its slot.
     let server = TraceSseServer::bind((Ipv4Addr::LOCALHOST, 0).into(), 20).unwrap();
-    server.publish_document_header("{}".into());
-    for wave in 0..5 {
+    let mut recorder = TraceRecorder::new("soak", 60, &SchemaTable::new(), 16);
+    let expected_header = format!("event: header\ndata: {}\n\n", recorder.header_to_json());
+    server.publish_header(&recorder).unwrap();
+    for wave in 0..5u64 {
         let mut readers = Vec::new();
         for _ in 0..20 {
             let mut stream = TcpStream::connect(server.local_addr()).unwrap();
@@ -1065,16 +1051,22 @@ fn soak_sse_loopback_slot_retirement() {
         }
         for reader in &mut readers {
             let mut response = String::new();
-            while !response.ends_with("event: header\ndata: {}\n\n") {
+            while !response.ends_with(&expected_header) {
                 assert_ne!(reader.read_line(&mut response).unwrap(), 0);
             }
             assert!(response.contains("text/event-stream"));
         }
-        server.publish_frame_json(wave.to_string());
+        recorder.begin_tick(CompletedTick(wave), wave * 16_000);
+        let frame = recorder.finish_tick().unwrap().clone();
+        let expected_frame = format!(
+            "event: frame\ndata: {}\n\n",
+            frame_to_json(&frame, recorder.dict())
+        );
+        server.publish_frame(frame).unwrap();
         for reader in &mut readers {
-            let mut frame = String::new();
-            while !frame.ends_with(&format!("event: frame\ndata: {wave}\n\n")) {
-                assert_ne!(reader.read_line(&mut frame).unwrap(), 0);
+            let mut line_buf = String::new();
+            while !line_buf.ends_with(&expected_frame) {
+                assert_ne!(reader.read_line(&mut line_buf).unwrap(), 0);
             }
             reader.get_ref().shutdown(Shutdown::Write).unwrap();
         }

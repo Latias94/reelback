@@ -216,12 +216,12 @@ pub use timeline::{
 };
 pub use transport::{
     AuthHook, BoundedEventQueue, BulkCapability, DisconnectReason, DriverKey, EarlyFrameBuffer,
-    FastAckMessage, FragmentHeader, InboundMessage, IngressError, Lane, LaneTelemetry,
-    LazyFragmentPool, MAX_EARLY_FRAMES, OutboundMessage, OutboundSendDisposition, PayloadLimits,
-    PollBudget, PollBudgetDecision, PollBudgetTracker, PollOutcome, ReassemblyBudget,
-    RejectedMessage, ReliabilityOwner, RttSmoother, SendError, SequentialAuthHook,
-    SessionIdAllocator, TransportCapabilities, TransportDriver, TransportEvent, TransportMux,
-    TransportTelemetry, UnreliableCapability, drain_session_fenced_events, validate_outbound_send,
+    FastAckMessage, InboundMessage, IngressError, Lane, LaneTelemetry, MAX_EARLY_FRAMES,
+    OutboundMessage, OutboundSendDisposition, PayloadLimits, PollBudget, PollBudgetDecision,
+    PollBudgetTracker, PollOutcome, ReassemblyBudget, RejectedMessage, ReliabilityOwner,
+    RttSmoother, SendError, SequentialAuthHook, SessionIdAllocator, TransportCapabilities,
+    TransportDriver, TransportEvent, TransportMux, TransportTelemetry, UnreliableCapability,
+    drain_session_fenced_events, validate_outbound_send,
 };
 
 pub mod arena;

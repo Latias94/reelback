@@ -6,11 +6,11 @@ use reelback_core::{
     AbortDisposition, AdvanceOutcome, BeforeFrame, CheckpointAnchor, CheckpointDelayPolicy,
     ClockDilationController, CompletedTick, ConfirmationCutPart, ConfirmationCutTracker,
     DesyncPolicy, DigestVerifyOutcome, DualRadiusInterest, EffectId, EntityKey, FastAckMessage,
-    FragmentHeader, InputBundleLimits, InputDelayController, InputQueue, InsertInputOutcome,
-    InterestDecision, InterestEvaluator, LagCompQuery, LagCompRay, Lane, LazyFragmentPool,
-    NetworkEntityId, NoopTelemetrySink, OutboundMessage, PeerId, PeerInputAckState,
-    PeerReplicationState, PollBudget, PortableCheckpoint, PresentationSmoother, QuarantineTable,
-    ReconcileOutcome, ReconcileThresholds, ReconcileZone, ReliabilityOwner, RemoteDigestSample,
+    InputBundleLimits, InputDelayController, InputQueue, InsertInputOutcome, InterestDecision,
+    InterestEvaluator, LagCompQuery, LagCompRay, Lane, NetworkEntityId, NoopTelemetrySink,
+    OutboundMessage, PeerId, PeerInputAckState, PeerReplicationState, PollBudget,
+    PortableCheckpoint, PresentationSmoother, QuarantineTable, ReconcileOutcome,
+    ReconcileThresholds, ReconcileZone, ReliabilityOwner, RemoteDigestSample,
     RepeatLastInputPredictor, RollbackAbortReason, RollbackBackend, RollbackConfig,
     RollbackSession, ScopeEpochTracker, ScopeId, SessionConfigError, SessionId, SessionMode,
     SessionStatus, ShadowTable, SubmitInputError, TelemetryEvent, TelemetrySink, Timestamp,
@@ -1122,89 +1122,6 @@ fn mode_b_scoped_confirmation_cut_isolates_lane2_hol_prunes_old_and_dedups() {
         Some(CompletedTick(10))
     );
     assert_eq!(cuts.pending_len(), 0);
-}
-
-#[test]
-fn lazy_fragment_pool_blocks_1byte_metadata_oom_and_suppresses_completed_duplicates() {
-    let budget = reelback_core::ReassemblyBudget {
-        max_reliable_message_bytes: 256 * 1024,
-        max_per_peer_reassembly_bytes: 4096,
-        max_global_reassembly_bytes: 8192,
-    };
-    let mut pool = LazyFragmentPool::new(budget, 5_000_000);
-    let attacker = SessionId::new(1, 1);
-
-    // 1. Metadata OOM amplification defense: 1-byte chunks with distinct transfer_ids MUST cap quickly!
-    let mut accepted = 0usize;
-    for transfer_id in 0..1000u32 {
-        match pool.insert_fragment(
-            attacker,
-            FragmentHeader {
-                transfer_id,
-                part_idx: 0,
-                part_count: 2,
-                declared_total_bytes: 2,
-            },
-            &[0xAA],
-            Timestamp::from_millis(100),
-        ) {
-            Ok(None) => accepted += 1,
-            Err(DecodeError::BudgetExceeded) => {}
-            other => panic!("unexpected: {other:?}"),
-        }
-    }
-    assert_eq!(accepted, 4096 / (2 + 2 * 64 + 128));
-    assert!(pool.global_accounted_bytes() <= 4096);
-    assert_eq!(pool.evict_expired(Timestamp::from_millis(6000)), accepted);
-    assert_eq!(pool.global_accounted_bytes(), 0);
-
-    // 2. Impossible `part_count > declared_total_bytes` rejected immediately.
-    assert_eq!(
-        pool.insert_fragment(
-            attacker,
-            FragmentHeader {
-                transfer_id: 9999,
-                part_idx: 0,
-                part_count: 10,
-                declared_total_bytes: 5,
-            },
-            &[1],
-            Timestamp::from_millis(7000),
-        ),
-        Err(DecodeError::BudgetExceeded)
-    );
-
-    // 3. Completed transfer duplicates are suppressed (never re-delivered or zombie-stored!).
-    let h0 = FragmentHeader {
-        transfer_id: 77,
-        part_idx: 0,
-        part_count: 2,
-        declared_total_bytes: 4,
-    };
-    let h1 = FragmentHeader {
-        transfer_id: 77,
-        part_idx: 1,
-        part_count: 2,
-        declared_total_bytes: 4,
-    };
-    assert_eq!(
-        pool.insert_fragment(attacker, h0, b"AB", Timestamp::from_millis(7000)),
-        Ok(None)
-    );
-    assert_eq!(
-        pool.insert_fragment(attacker, h1, b"CD", Timestamp::from_millis(7000)),
-        Ok(Some(b"ABCD".to_vec()))
-    );
-    // Duplicate replay of both fragments within TTL yields Ok(None) and 0 retained bytes!
-    assert_eq!(
-        pool.insert_fragment(attacker, h0, b"AB", Timestamp::from_millis(7100)),
-        Ok(None)
-    );
-    assert_eq!(
-        pool.insert_fragment(attacker, h1, b"CD", Timestamp::from_millis(7100)),
-        Ok(None)
-    );
-    assert_eq!(pool.global_bytes(), 0);
 }
 
 struct BusyStubDriver {
@@ -2950,48 +2867,7 @@ fn asym_p2_fragment_pool_short_final_fragment_preserves_partial_and_0x53_guards(
         decode_state_batch_datagram,
     };
 
-    // Part A (ASYM-P2-9 + ASYM-P1-1): Short final fragment leaves partial intact; single-part dedups.
-    let mut pool = LazyFragmentPool::new(reelback_core::ReassemblyBudget::default(), 1_000_000);
-    let sid = SessionId::new(1, 1);
-    let h0 = FragmentHeader {
-        transfer_id: 9,
-        part_idx: 0,
-        part_count: 2,
-        declared_total_bytes: 12,
-    };
-    assert_eq!(
-        pool.insert_fragment(sid, h0, b"hello_", Timestamp::ZERO)
-            .unwrap(),
-        None
-    );
-    let bad_h1 = FragmentHeader { part_idx: 1, ..h0 };
-    assert_eq!(
-        pool.insert_fragment(sid, bad_h1, b"bad", Timestamp::ZERO),
-        Err(DecodeError::ValueOutOfRange)
-    );
-    // Partial part 0 must STILL be preserved so genuine part 1 completes cleanly!
-    let reassembled = pool
-        .insert_fragment(sid, bad_h1, b"world!", Timestamp::ZERO)
-        .unwrap()
-        .expect("genuine final fragment must complete after rejected short fragment");
-    assert_eq!(reassembled, b"hello_world!");
-
-    // `try_record_single_part` records completion so multi-part refragments of same transfer_id dedup!
-    assert!(pool.try_record_single_part(sid, 77, Timestamp::from_micros(10)));
-    assert!(!pool.try_record_single_part(sid, 77, Timestamp::from_micros(20)));
-    let refrag_h = FragmentHeader {
-        transfer_id: 77,
-        part_idx: 0,
-        part_count: 2,
-        declared_total_bytes: 10,
-    };
-    assert_eq!(
-        pool.insert_fragment(sid, refrag_h, b"12345", Timestamp::from_micros(30))
-            .unwrap(),
-        None
-    );
-
-    // Part B (ASYM-P2-7): 0x53 decoder rejects `base_rev > record_rev` and `payload_len > MAX_SINGLE_RECORD_BYTES`.
+    // ASYM-P2-7: 0x53 decoder rejects `base_rev > record_rev` and `payload_len > MAX_SINGLE_RECORD_BYTES`.
     static F: [FieldDesc; 1] = [FieldDesc::new(
         "x",
         FieldKind::BoundedU32 { min: 0, max: 10 },
@@ -3764,48 +3640,6 @@ fn replay_verifies_each_boundary_before_the_next_step() {
 }
 
 #[test]
-fn fragment_admission_reserves_completion_without_allocating_absent_parts() {
-    let mut pool = LazyFragmentPool::new(
-        reelback_core::ReassemblyBudget {
-            max_per_peer_reassembly_bytes: 1256,
-            max_global_reassembly_bytes: 1256,
-            ..Default::default()
-        },
-        1000,
-    );
-    let id = SessionId::new(0, 1);
-    let now = Timestamp::ZERO;
-    let h = FragmentHeader {
-        transfer_id: 1,
-        part_idx: 1,
-        part_count: 2,
-        declared_total_bytes: 1000,
-    };
-    assert_eq!(pool.insert_fragment(id, h, &[9], now), Ok(None));
-    assert_eq!(
-        (pool.global_bytes(), pool.global_accounted_bytes()),
-        (1, 1256)
-    );
-    assert_eq!(
-        pool.insert_fragment(
-            id,
-            FragmentHeader {
-                transfer_id: 2,
-                ..h
-            },
-            &[8],
-            now
-        ),
-        Err(DecodeError::BudgetExceeded)
-    );
-    assert_eq!(
-        pool.insert_fragment(id, FragmentHeader { part_idx: 0, ..h }, &[9; 999], now),
-        Ok(Some(vec![9; 1000]))
-    );
-    assert_eq!(pool.global_accounted_bytes(), 0);
-}
-
-#[test]
 fn first_sample_slews_at_streak_one() {
     let mut clock = ClockDilationController::new();
     clock.required_streak = 1;
@@ -3927,76 +3761,4 @@ fn mode_b_requires_prediction_and_ignores_pre_checkpoint_cuts() {
         CompletedTick(100),
         reelback_core::AuthoritativeDigest::Unchanged
     ));
-}
-
-#[test]
-fn full_fragment_pool_reserves_all_downshifts_before_admission() {
-    const CHARGE: usize = 2048 + 128 + 35 * 64;
-    // The old cap fits two fully reserved transfers. At four slots test both
-    // completion at the 576-byte MTU and the last permitted layout change.
-    for (cap, admitted, final_chunk) in [(9216, 2, 523), (4 * CHARGE, 4, 523), (4 * CHARGE, 4, 64)]
-    {
-        let mut pool = LazyFragmentPool::with_refragment_floor(
-            reelback_core::ReassemblyBudget {
-                max_per_peer_reassembly_bytes: cap,
-                max_global_reassembly_bytes: cap,
-                ..Default::default()
-            },
-            1000,
-            64,
-        );
-        let id = SessionId::new(0, 1);
-        // Layouts for 1200, 1024 and 576-byte datagrams followed by the payload floor.
-        for chunk_bytes in [1080, 971, 523, 64] {
-            let chunks: Vec<_> = [7u8; 2048].chunks(chunk_bytes).collect();
-            let count = chunks.len() as u16;
-            for transfer_id in 1..=admitted {
-                let header = FragmentHeader {
-                    transfer_id,
-                    part_count: count,
-                    part_idx: count - 1,
-                    declared_total_bytes: 2048,
-                };
-                assert_eq!(
-                    pool.insert_fragment(id, header, chunks.last().unwrap(), Timestamp::ZERO),
-                    Ok(None)
-                );
-            }
-            assert_eq!(pool.global_accounted_bytes(), admitted as usize * CHARGE);
-            let extra = FragmentHeader {
-                transfer_id: admitted + 1,
-                part_count: count,
-                part_idx: count - 1,
-                declared_total_bytes: 2048,
-            };
-            assert_eq!(
-                pool.insert_fragment(id, extra, chunks.last().unwrap(), Timestamp::ZERO),
-                Err(DecodeError::BudgetExceeded)
-            );
-            if chunk_bytes == final_chunk {
-                for transfer_id in 1..=admitted {
-                    for part_idx in 0..count - 1 {
-                        let header = FragmentHeader {
-                            transfer_id,
-                            part_count: count,
-                            part_idx,
-                            declared_total_bytes: 2048,
-                        };
-                        assert_eq!(
-                            pool.insert_fragment(
-                                id,
-                                header,
-                                chunks[part_idx as usize],
-                                Timestamp::ZERO
-                            )
-                            .unwrap(),
-                            (part_idx == count - 2).then(|| vec![7; 2048])
-                        );
-                    }
-                }
-                break;
-            }
-        }
-        assert_eq!(pool.global_accounted_bytes(), 0);
-    }
 }

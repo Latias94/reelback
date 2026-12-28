@@ -42,7 +42,7 @@ exactly **three semantic lanes** (ADR-0003):
   TLS handshake bloat, `reelback-udp` implements a `#![no_std]` Sans-IO 3-lane protocol with
   stateless BLAKE3 anti-amplification cookies (`< 0.58x`), RFC 8439 ChaCha20-Poly1305 AEAD, a
   64-bit replay window, raw datagrams on `Lane::UnreliableFast`, and KCP-style selective ARQ
-  (`1.5x` RTO backoff, fast retransmit after 2 skips) + `LazyFragmentPool` on Lanes 1/2.
+  (`1.5x` RTO backoff, fast retransmit after 2 skips) + unified lazy `FragmentSlot` / `ReassemblyLedger` on Lanes 1/2.
 - **Self-signed development certificates (`CertBootstrapServer`)**: Native WebTransport servers
   can expose a lightweight CORS-enabled HTTP `/cert-hash` endpoint (`reelback-webtransport-native`)
   so local/LAN browser clients fetch the SHA-256 fingerprint for W3C `serverCertificateHashes`

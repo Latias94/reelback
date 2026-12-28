@@ -17,7 +17,7 @@ description: 为输入、快照、检查点和控制消息选择通道，在不�
 - `InputAck`、`StateAck` 和 `BaselineMissing` 只走通道 0，避免基线推进依赖有序控制消息。版本匹配的客户端和服务端可通过 `0x55` 在状态批次中捎带输入确认。
 - 退回 WebSocket 后，`ReliableFallback` 将输入冗余度降为 1。`WebSocketConfig::wan_fallback()` 合并可替换的快照，并把 TCP 发送缓冲区目标设为 16 KiB。输入确认独立发送，不能随旧快照一起丢弃。
 - 原生端可依次尝试 UDP、WT、WS。浏览器的 WT 和 WS 驱动每次连接都新建独立 Worker，无需 COOP/COEP。遇到 `AuthRejected` 就停止回退。开发时可在可信网络中通过 `CertBootstrapServer` 的 `/cert-hash` 取得自签名证书指纹。
-- `reelback-udp` 使用 BLAKE3 防放大 Cookie、ChaCha20-Poly1305 和 64 位防重放窗口。通道 0 直接发送数据报，通道 1 和 2 执行选择性重传并通过 `LazyFragmentPool` 按需重组分片。
+- `reelback-udp` 使用 BLAKE3 防放大 Cookie、ChaCha20-Poly1305 和 64 位防重放窗口。通道 0 直接发送数据报，通道 1 和 2 执行选择性重传并通过统一的 `FragmentSlot` / `ReassemblyLedger` 按需重组分片。
 
 连接超时、拒绝码与房间出口预算的配置见[传输回退与公网调优](/reelback/zh-cn/protocol/fallback-and-wan-tuning/)。
 
