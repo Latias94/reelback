@@ -196,11 +196,117 @@ impl Fragments {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Position {
+    Past,
+    Head,
+    Ahead,
+    OutOfWindow,
+}
+
 #[derive(Debug)]
-pub(crate) struct BulkReceiver {
+struct FragmentWindow {
     next: u64,
+    window: u64,
     head_reserve: usize,
     fragments: Fragments,
+}
+impl FragmentWindow {
+    fn new(window: u64, max_message: usize) -> Self {
+        Self {
+            next: 1,
+            window: window.max(1),
+            head_reserve: bill(max_message, part_limit(max_message)),
+            fragments: Fragments::default(),
+        }
+    }
+
+    fn position(&self, id: u32) -> Position {
+        match u64::from(id).checked_sub(self.next) {
+            None => Position::Past,
+            Some(distance) if distance >= self.window => Position::OutOfWindow,
+            Some(0) => Position::Head,
+            Some(_) => Position::Ahead,
+        }
+    }
+
+    fn head_slot(&self) -> Option<&FragmentSlot> {
+        self.fragments.0.get(&u32::try_from(self.next).ok()?)
+    }
+
+    fn available_for(
+        &self,
+        is_head: bool,
+        credits: &Credits<'_>,
+        max_slots: Option<usize>,
+    ) -> usize {
+        let head_slot = if is_head { None } else { self.head_slot() };
+        if let Some(limit) = max_slots {
+            let reserved = usize::from(!is_head && head_slot.is_none());
+            if self.fragments.0.len() >= limit.saturating_sub(reserved) {
+                return 0;
+            }
+        }
+        if is_head {
+            return usize::MAX; // Credits::reserve still enforces both hard limits.
+        }
+        // Completing the head refunds only its own charge. Keep the difference
+        // free so the next missing message can always claim a full layout.
+        let paid = head_slot.map_or(0, FragmentSlot::charge);
+        let guard = self.head_reserve.saturating_sub(paid);
+        credits
+            .peer
+            .remaining()
+            .min(credits.global.remaining())
+            .saturating_sub(guard)
+    }
+
+    fn receive(
+        &mut self,
+        c: IncomingChunk<'_>,
+        credits: &mut Credits<'_>,
+        max_slots: Option<usize>,
+        ahead: Option<&mut ReassemblyLedger>,
+    ) -> Option<(Position, Option<Vec<u8>>)> {
+        let position = self.position(c.msg_id);
+        match position {
+            Position::Past => return Some((position, None)),
+            Position::OutOfWindow => return None,
+            Position::Head | Position::Ahead => {}
+        }
+        let mut available = self.available_for(position == Position::Head, credits, max_slots);
+        let ahead = ahead.filter(|_| position == Position::Ahead);
+        if let Some(ledger) = &ahead {
+            available = available.min(ledger.remaining());
+            // A single part bypasses fragment storage but still needs a ready slot.
+            if c.part_count == 1 && bill(c.data.len(), 1) > available {
+                return None;
+            }
+        }
+        let before = credits.peer.used_bytes;
+        let payload = self.fragments.receive(c, credits, available)?;
+        if let Some(ahead) = ahead {
+            ahead.used_bytes += credits.peer.used_bytes.saturating_sub(before);
+            ahead.release(before.saturating_sub(credits.peer.used_bytes));
+        }
+        Some((position, payload))
+    }
+
+    // The current head just completed. Skip contiguous completed successors.
+    fn advance_head_while(&mut self, mut on_step: impl FnMut(u32) -> bool) {
+        self.next += 1;
+        while let Ok(n) = u32::try_from(self.next) {
+            if !on_step(n) {
+                break;
+            }
+            self.next += 1;
+        }
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct BulkReceiver {
+    window: FragmentWindow,
     completed: BTreeSet<u32>,
 }
 impl BulkReceiver {
@@ -209,43 +315,16 @@ impl BulkReceiver {
         c: IncomingChunk<'_>,
         credits: &mut Credits<'_>,
     ) -> Option<Option<Vec<u8>>> {
-        let id = u64::from(c.msg_id);
-        if id < self.next || self.completed.contains(&c.msg_id) {
+        if self.completed.contains(&c.msg_id) {
             return Some(None);
         }
-        if id - self.next >= MAX_BULK_WINDOW {
-            return None;
-        }
-        // Only the first incomplete message may spend the head reserve.
-        // A contiguous chunk sequence can still belong to a successor.
-        let head = u32::try_from(self.next).ok();
-        let is_head = id == self.next;
-        let head_slot = head.and_then(|h| self.fragments.0.get(&h));
-        let paid = head_slot.map_or(0, FragmentSlot::charge);
-        let guard = self.head_reserve.saturating_sub(paid);
-        let reserve_slot = usize::from(!is_head && head_slot.is_none());
-        let available = if self.fragments.0.len() >= MAX_BULK_SLOTS - reserve_slot {
-            0
-        } else if is_head {
-            usize::MAX
-        } else {
-            credits
-                .peer
-                .remaining()
-                .min(credits.global.remaining())
-                .saturating_sub(guard)
-        };
-        let payload = self.fragments.receive(c, credits, available)?;
+        let (position, payload) = self
+            .window
+            .receive(c, credits, Some(MAX_BULK_SLOTS), None)?;
         if payload.is_some() {
-            if id == self.next {
-                self.next += 1;
-                while let Ok(n) = u32::try_from(self.next) {
-                    if self.completed.remove(&n) {
-                        self.next += 1;
-                    } else {
-                        break;
-                    }
-                }
+            if position == Position::Head {
+                self.window
+                    .advance_head_while(|n| self.completed.remove(&n));
             } else {
                 self.completed.insert(c.msg_id);
             }
@@ -256,11 +335,8 @@ impl BulkReceiver {
 
 #[derive(Debug)]
 pub(crate) struct OrderedStreamReceiver {
-    next: u64,
-    window: u64,
+    window: FragmentWindow,
     ahead: ReassemblyLedger,
-    head_reserve: usize,
-    fragments: Fragments,
     ready: BTreeMap<u32, InboundMessage>,
 }
 impl OrderedStreamReceiver {
@@ -272,45 +348,13 @@ impl OrderedStreamReceiver {
         credits: &mut Credits<'_>,
         out: &mut Vec<InboundMessage>,
     ) -> Option<()> {
-        let id = u64::from(c.msg_id);
-        if id < self.next || self.ready.contains_key(&c.msg_id) {
+        if self.ready.contains_key(&c.msg_id) {
             return Some(());
         }
-        if id - self.next >= self.window {
-            return None;
-        }
-        // Only the local out-of-order limit exempts the head. Both hard limits always apply.
-        let ahead = id != self.next;
-        // Never ACK a successor that would consume the space needed to finish
-        // the missing head. A head already in flight has paid its own charge.
-        let available = if ahead {
-            let paid = u32::try_from(self.next)
-                .ok()
-                .and_then(|head| self.fragments.0.get(&head))
-                .map_or(0, FragmentSlot::charge);
-            let guard = self.head_reserve.saturating_sub(paid);
-            let available = self.ahead.remaining().min(
-                credits
-                    .peer
-                    .remaining()
-                    .min(credits.global.remaining())
-                    .saturating_sub(guard),
-            );
-            if c.part_count == 1 && bill(c.data.len(), 1) > available {
-                return None;
-            }
-            available
-        } else {
-            usize::MAX
-        };
-        let before = credits.peer.used_bytes;
-        let payload = self.fragments.receive(c, credits, available)?;
-        if ahead {
-            self.ahead.used_bytes += credits.peer.used_bytes.saturating_sub(before);
-            self.ahead
-                .release(before.saturating_sub(credits.peer.used_bytes));
-        }
-        let Some(payload) = payload else {
+        let (position, Some(payload)) =
+            self.window
+                .receive(c, credits, None, Some(&mut self.ahead))?
+        else {
             return Some(());
         };
         let msg = InboundMessage {
@@ -319,29 +363,29 @@ impl OrderedStreamReceiver {
             received_at: now,
             payload,
         };
-        if ahead {
+        if position == Position::Ahead {
             let compact = bill(msg.payload.len(), 1);
             if !self.ahead.fits(compact) || !credits.reserve(compact) {
                 return None;
             }
             self.ahead.used_bytes += compact;
             self.ready.insert(c.msg_id, msg);
-        } else {
+            return Some(());
+        }
+        out.push(msg);
+        self.window.advance_head_while(|n| {
+            let Some(msg) = self.ready.remove(&n) else {
+                return false;
+            };
+            let charge = bill(msg.payload.len(), 1);
+            self.ahead.release(charge);
+            credits.release(charge);
             out.push(msg);
-            self.next += 1;
-            while let Ok(next) = u32::try_from(self.next) {
-                if let Some(slot) = self.fragments.0.get(&next) {
-                    self.ahead.release(slot.charge());
-                }
-                let Some(msg) = self.ready.remove(&next) else {
-                    break;
-                };
-                let charge = bill(msg.payload.len(), 1);
-                self.ahead.release(charge);
-                credits.release(charge);
-                out.push(msg);
-                self.next += 1;
-            }
+            true
+        });
+        // A partial successor promoted to head still holds its peer and global credit.
+        if let Some(slot) = self.window.head_slot() {
+            self.ahead.release(slot.charge());
         }
         Some(())
     }
@@ -356,18 +400,13 @@ impl LaneReceiver {
     pub(crate) fn new(lane: Lane, window: u32, limit: usize, max_message: usize) -> Self {
         if lane == Lane::ReliableOrdered {
             Self::Ordered(OrderedStreamReceiver {
-                next: 1,
-                window: u64::from(window.max(1)),
+                window: FragmentWindow::new(u64::from(window), max_message),
                 ahead: ReassemblyLedger::new(limit),
-                head_reserve: bill(max_message, part_limit(max_message)),
-                fragments: Fragments::default(),
                 ready: BTreeMap::new(),
             })
         } else {
             Self::Bulk(BulkReceiver {
-                next: 1,
-                head_reserve: bill(max_message, part_limit(max_message)),
-                fragments: Fragments::default(),
+                window: FragmentWindow::new(MAX_BULK_WINDOW, max_message),
                 completed: BTreeSet::new(),
             })
         }
@@ -457,7 +496,7 @@ mod tests {
             }
             assert_eq!(bulk.completed.len(), usize::from(k < 49));
         }
-        assert_eq!(bulk.next, 522);
+        assert_eq!(bulk.window.next, 522);
         // Hold one hole while every other ID in the window completes. The
         // oldest live completion must survive even at maximum occupancy.
         for id in 523..=1033 {
@@ -478,7 +517,7 @@ mod tests {
                 .ok_or("unexpected rejection")?
                 .is_some()
         );
-        assert_eq!(bulk.next, 1034);
+        assert_eq!(bulk.window.next, 1034);
         assert!(bulk.completed.is_empty());
         Ok(())
     }
@@ -493,6 +532,122 @@ mod tests {
             assert!(max == MIN_PMTU_PAYLOAD || bill(max, part_limit(max)) <= cap);
             assert!(bill(max + 1, part_limit(max + 1)) > cap);
         }
+    }
+
+    #[test]
+    fn both_lanes_preserve_the_next_head_with_one_max_layout() {
+        let cap = bill(512, part_limit(512));
+        let small = bill(128, part_limit(128));
+        // Without the unpaid part of the reserve, another small slot would fit.
+        assert!(cap - small >= small);
+        let tail = IncomingChunk {
+            chunk_seq: 2,
+            msg_id: 1,
+            part_idx: 1,
+            part_count: 2,
+            declared_total_bytes: 128,
+            data: &[1; 64],
+        };
+        let first = IncomingChunk {
+            chunk_seq: 1,
+            part_idx: 0,
+            ..tail
+        };
+        let successor = IncomingChunk {
+            chunk_seq: 5,
+            msg_id: 3,
+            ..first
+        };
+        let next = IncomingChunk {
+            chunk_seq: 3,
+            msg_id: 2,
+            declared_total_bytes: 512,
+            data: &[2; 256],
+            ..first
+        };
+        let next_tail = IncomingChunk {
+            chunk_seq: 4,
+            part_idx: 1,
+            ..next
+        };
+        for lane in [Lane::ReliableBulk, Lane::ReliableOrdered] {
+            let mut receiver = LaneReceiver::new(lane, 4, cap, 512);
+            let mut credits = Credits {
+                peer: &mut ReassemblyLedger::new(cap),
+                global: &mut ReassemblyLedger::new(cap),
+            };
+            let mut out = Vec::new();
+            let session = SessionId::new(1, 1);
+            for (chunk, accepted, used) in [
+                (successor, false, 0),
+                (tail, true, small),
+                (successor, false, small),
+                (first, true, 0),
+                (next, true, cap),
+                (next_tail, true, 0),
+            ] {
+                let result =
+                    receiver.receive(session, chunk, Timestamp::ZERO, &mut credits, &mut out);
+                assert_eq!(
+                    result.is_some(),
+                    accepted,
+                    "{lane:?} seq {}",
+                    chunk.chunk_seq
+                );
+                assert_eq!((credits.peer.used(), credits.global.used()), (used, used));
+            }
+            assert_eq!(out.len(), 2);
+            assert_eq!(out.first().map(|m| m.payload.len()), Some(128));
+            assert_eq!(out.last().map(|m| m.payload.len()), Some(512));
+        }
+    }
+
+    #[test]
+    fn ordered_drains_ready_then_promotes_a_partial_successor() -> Result<(), &'static str> {
+        let small = bill(128, part_limit(128));
+        let surplus = bill(1, 1) + small;
+        let cap = bill(512, part_limit(512)) + surplus;
+        let mut credits = Credits {
+            peer: &mut ReassemblyLedger::new(cap),
+            global: &mut ReassemblyLedger::new(cap),
+        };
+        let LaneReceiver::Ordered(mut stream) =
+            LaneReceiver::new(Lane::ReliableOrdered, 4, surplus, 512)
+        else {
+            return Err("expected ordered receiver");
+        };
+        let mut out = Vec::new();
+        let session = SessionId::new(1, 1);
+        let part = |chunk_seq, msg_id, part_idx| IncomingChunk {
+            chunk_seq,
+            msg_id,
+            part_idx,
+            part_count: 2,
+            declared_total_bytes: 128,
+            data: &[1; 64],
+        };
+        let single = IncomingChunk {
+            part_count: 1,
+            declared_total_bytes: 1,
+            data: &[2],
+            ..part(3, 2, 0)
+        };
+        // The full surplus fits only if the head's charge counts toward the reserve.
+        for (chunk, delivered, ahead, used) in [
+            (part(1, 1, 0), 0, 0, small),
+            (single, 0, bill(1, 1), small + bill(1, 1)),
+            (part(4, 3, 0), 0, surplus, small + surplus),
+            (part(2, 1, 1), 2, 0, small),
+            (part(5, 3, 1), 3, 0, 0),
+        ] {
+            stream
+                .receive(session, chunk, Timestamp::ZERO, &mut credits, &mut out)
+                .ok_or("unexpected rejection")?;
+            assert_eq!(out.len(), delivered);
+            assert_eq!(stream.ahead.used(), ahead);
+            assert_eq!((credits.peer.used(), credits.global.used()), (used, used));
+        }
+        Ok(())
     }
 
     #[test]
