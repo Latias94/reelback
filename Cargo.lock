@@ -1445,7 +1445,6 @@ dependencies = [
  "baryx-vehicle",
  "blake3",
  "reelback-core",
- "reelback-wire",
  "verim",
 ]
 
@@ -1481,7 +1480,6 @@ name = "reelback-simnet"
 version = "0.1.0"
 dependencies = [
  "reelback-core",
- "reelback-wire",
 ]
 
 [[package]]

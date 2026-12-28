@@ -669,5 +669,5 @@ fn stream(out: &mut impl Socket, shared: &Shared) -> io::Result<()> {
 }
 
 #[cfg(test)]
-#[path = "../sse_tests.rs"]
+#[path = "sse_tests.rs"]
 mod tests;

@@ -1305,5 +1305,5 @@ impl SimDriver {
 }
 
 #[cfg(test)]
-#[path = "../endpoint_tests.rs"]
+#[path = "endpoint_tests.rs"]
 mod tests;
