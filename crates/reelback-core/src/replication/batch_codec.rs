@@ -81,6 +81,7 @@ impl BatchStage {
         req: &PackRequest<'_>,
         unit: &[RankedCandidate],
         out_buf: &mut [u8],
+        limit: usize,
     ) -> Result<Option<usize>, ReplicationError> {
         let peer = req.peer;
         let shadow = req.shadow;
@@ -119,7 +120,7 @@ impl BatchStage {
                                 &meta,
                                 len,
                                 &mut prefix,
-                            ) && bytes + prefix_len + len <= out_buf.len()
+                            ) && bytes + prefix_len + len <= limit
                             {
                                 break Some((encoding, meta, bits, len, prefix_len));
                             }
@@ -147,6 +148,10 @@ impl BatchStage {
                     too_large = true;
                     break;
                 };
+                if out_buf.is_empty() {
+                    // Size-only pass for an empty datagram.
+                    continue;
+                }
                 if stage {
                     self.group_bytes.extend_from_slice(header);
                     self.group_bytes.extend_from_slice(payload);
@@ -173,6 +178,9 @@ impl BatchStage {
             }
             break (bytes, too_large);
         };
+        if out_buf.is_empty() {
+            return Ok((!too_large).then_some(bytes));
+        }
         if too_large || self.metas_scratch.len() - before != unit.len() {
             self.metas_scratch.truncate(before);
             self.telemetry_scratch.truncate(before);
@@ -193,17 +201,27 @@ pub struct MtuStateDatagramPacker {
     stage: BatchStage,
     candidates_scratch: Vec<PriorityCandidate>,
     ranked: Vec<RankedCandidate>,
+    retry_without_prefix: bool,
     prepared_binding: Option<(PeerId, u32, CompletedTick)>,
 }
 impl MtuStateDatagramPacker {
     /// Allocate reusable staging space for a full batch.
     pub fn new() -> Self {
         let mut p = Self::default();
+        p.reserve_mtu(MAX_SINGLE_RECORD_BYTES);
         p.stage.metas_scratch.reserve(MAX_RECORDS_PER_STATE_BATCH);
         p.stage
             .telemetry_scratch
             .reserve(MAX_RECORDS_PER_STATE_BATCH);
         p
+    }
+    /// Reserve atomic staging for a custom maximum datagram size before warm ticks.
+    pub fn reserve_mtu(&mut self, mtu: usize) {
+        let bytes = &mut self.stage.group_bytes;
+        bytes.reserve(mtu.saturating_sub(bytes.len()));
+    }
+    pub(crate) fn retry_without_prefix(&self) -> bool {
+        self.retry_without_prefix
     }
     /// Pre-reserves candidate scratch buffer so warm ticks perform zero heap allocations.
     pub fn reserve_candidates(&mut self, capacity: usize) {
@@ -229,7 +247,32 @@ impl MtuStateDatagramPacker {
         req: PackRequest<'_>,
         out_buf: &mut [u8],
     ) -> Result<PackedBatchSummary, ReplicationError> {
+        let physical_mtu = req.mtu.min(out_buf.len());
+        self.prepare_bounded(req, out_buf, physical_mtu, 0)
+    }
+
+    pub(crate) fn prepare_bounded(
+        &mut self,
+        req: PackRequest<'_>,
+        out_buf: &mut [u8],
+        physical_mtu: usize,
+        reserved: usize,
+    ) -> Result<PackedBatchSummary, ReplicationError> {
         self.discard();
+        let result = self.stage_batch(req, out_buf, physical_mtu, reserved);
+        if result.is_err() {
+            self.discard();
+        }
+        result
+    }
+
+    fn stage_batch(
+        &mut self,
+        req: PackRequest<'_>,
+        out_buf: &mut [u8],
+        physical_mtu: usize,
+        reserved: usize,
+    ) -> Result<PackedBatchSummary, ReplicationError> {
         normalize_candidates(&mut self.candidates_scratch, req.candidates, req.scoped);
         rank_units(&req, &self.candidates_scratch, &mut self.ranked);
         let mtu = req.mtu.min(out_buf.len());
@@ -248,23 +291,39 @@ impl MtuStateDatagramPacker {
             } else {
                 mtu.min(req.pack_budget_bytes)
             };
-            let Some(dst) = out_buf.get_mut(cursor..end) else {
-                if mtu < STATE_BATCH_HEADER_BYTES {
-                    oversized += unit.len();
-                }
+            let dst = out_buf.get_mut(cursor..end).unwrap_or_default();
+            let remaining = dst.len();
+            if let Some(n) = self.stage.encode_unit(&req, unit, dst, remaining)? {
+                cursor += n;
                 continue;
-            };
-            let encoded = match self.stage.encode_unit(&req, unit, dst) {
-                Ok(encoded) => encoded,
-                Err(error) => {
-                    self.discard();
-                    return Err(error);
-                }
-            };
-            match encoded {
-                Some(n) => cursor += n,
-                None if cursor == STATE_BATCH_HEADER_BYTES && end == mtu => oversized += unit.len(),
-                None => {}
+            }
+            // Test the empty physical packet independently of remaining space, ACK
+            // reservation and rate limits. The sizing pass publishes no metadata.
+            let empty = physical_mtu.saturating_sub(STATE_BATCH_HEADER_BYTES);
+            if remaining == empty {
+                oversized += unit.len();
+                continue;
+            }
+            let reclaimed = end.saturating_add(reserved).saturating_sub(cursor);
+            let retry = reserved > 0
+                && reclaimed > remaining
+                && (unit.len() > 1 || cursor == STATE_BATCH_HEADER_BYTES);
+            if retry
+                && self
+                    .stage
+                    .encode_unit(&req, unit, &mut [], reclaimed)?
+                    .is_some()
+            {
+                self.retry_without_prefix = true;
+                continue;
+            }
+            if (retry && reclaimed == empty)
+                || self
+                    .stage
+                    .encode_unit(&req, unit, &mut [], empty)?
+                    .is_none()
+            {
+                oversized += unit.len();
             }
         }
         let peer = req.peer;
@@ -321,9 +380,8 @@ impl MtuStateDatagramPacker {
         } else {
             peer.record_sent_batch_slice(&self.stage.metas_scratch)?
         };
-        for item in &self.ranked {
-            peer.commit_sleep_debt(&item.record);
-        }
+        self.ranked
+            .retain(|item| peer.commit_sleep_debt(&item.record));
         priority.commit_deferred_and_sent(&self.ranked, tick, &self.stage.metas_scratch);
         self.prepared_binding = None;
 
@@ -332,6 +390,7 @@ impl MtuStateDatagramPacker {
     }
     /// Cancel a staged send without spending a batch ID or resetting debt.
     pub fn discard(&mut self) {
+        self.retry_without_prefix = false;
         self.prepared_binding = None;
         self.stage.metas_scratch.clear();
         self.stage.telemetry_scratch.clear();

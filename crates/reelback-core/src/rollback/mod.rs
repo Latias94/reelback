@@ -268,10 +268,10 @@ pub enum InsertInputOutcome {
     OutOfWindow,
 }
 
-/// Error indicating a confirmed frame is no longer retained in an [`InputQueue`].
+/// An input cannot be retrieved or safely predicted in an [`InputQueue`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MissingConfirmedInput {
-    /// Confirmed frame missing from retained history.
+    /// Frame outside retained history or the recordable prediction window.
     pub frame: BeforeFrame,
 }
 

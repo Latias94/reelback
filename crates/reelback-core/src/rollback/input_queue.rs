@@ -106,16 +106,21 @@ impl<I: Clone + PartialEq> InputQueue<I> {
         self.confirmed.get(frame.get())
     }
 
+    fn in_window(&self, frame: BeforeFrame) -> bool {
+        frame >= self.floor_frame
+            && frame.get()
+                < self
+                    .floor_frame
+                    .get()
+                    .saturating_add(self.max_future_window)
+    }
+
     /// Inserts an authoritative confirmed input for `frame` without ever evicting un-committed frames.
     pub fn insert_confirmed(&mut self, frame: BeforeFrame, input: I) -> InsertInputOutcome {
         if frame < self.floor_frame {
             return InsertInputOutcome::IdenticalDuplicate;
         }
-        let max_allowed = self
-            .floor_frame
-            .get()
-            .saturating_add(self.max_future_window);
-        if frame.get() >= max_allowed {
+        if !self.in_window(frame) {
             return InsertInputOutcome::OutOfWindow;
         }
         if let Some(existing) = self.confirmed.get(frame.get()) {
@@ -139,7 +144,7 @@ impl<I: Clone + PartialEq> InputQueue<I> {
     /// Resolves the input to simulate for `frame` WITHOUT mutating `predicted_used` (staging-safe).
     ///
     /// Returns `Ok((input, used_prediction))` where `used_prediction == Some(input)` if predicted,
-    /// or `Err(())` if `frame` was marked confirmed-contiguous yet lacks actual retained input data.
+    /// or an error if the input is missing and a prediction cannot be recorded.
     pub fn peek_for_sim<P: InputPredictor<I>>(
         &self,
         player: usize,
@@ -152,16 +157,11 @@ impl<I: Clone + PartialEq> InputQueue<I> {
         }
         // Fail-closed: if `frame` is supposedly confirmed but missing from retention, refuse to
         // substitute a prediction as authoritative!
-        if frame < self.floor_frame || self.confirmed_contiguous.is_some_and(|c| frame <= c) {
+        if !self.in_window(frame) || self.confirmed_contiguous.is_some_and(|c| frame <= c) {
             return Err(MissingConfirmedInput { frame });
         }
         // Strictly causal predecessor: ONLY consider confirmed inputs at `< frame`.
-        let pred_source = (self.floor_frame.get()
-            ..frame.get().min(
-                self.floor_frame
-                    .get()
-                    .saturating_add(self.max_future_window),
-            ))
+        let pred_source = (self.floor_frame.get()..frame.get())
             .rev()
             .find_map(|k| self.confirmed.get(k))
             .or_else(|| {
@@ -177,10 +177,7 @@ impl<I: Clone + PartialEq> InputQueue<I> {
     pub fn apply_prediction_record(&mut self, frame: BeforeFrame, predicted: Option<I>) {
         match predicted {
             Some(val) => {
-                if self.confirmed.get(frame.get()).is_none()
-                    && frame >= self.floor_frame
-                    && frame.get() - self.floor_frame.get() < self.max_future_window
-                {
+                if self.confirmed.get(frame.get()).is_none() && self.in_window(frame) {
                     self.predicted_used.insert(frame.get(), val);
                 }
             }

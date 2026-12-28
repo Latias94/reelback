@@ -1193,7 +1193,8 @@ fn mode_b_scoped_confirmation_cut_isolates_lane2_hol_prunes_old_and_dedups() {
 
     epochs.advance_to(scope_a, 2);
     assert_eq!(
-        cuts.try_materialize_scope(scope_a, &epochs),
+        cuts.try_materialize_scope(scope_a, &epochs)
+            .map(|cut| cut.tick),
         Some(CompletedTick(10))
     );
     assert_eq!(cuts.pending_len(), 0);
@@ -2189,12 +2190,17 @@ fn authoritative_transaction_restores_correct_boundary_and_rescues_failures() {
     let mut ring = SnapshotRing::new(1);
     ring.capture_from_backend(&mut host, BeforeFrame(0))
         .unwrap();
+    let generation = ring.generation(BeforeFrame(0)).unwrap();
+    assert_ne!(generation, 0);
+    let snapshot = ring.get(BeforeFrame(0)).unwrap().clone();
     host.fault = FaultKind::FailCapture;
     assert!(
         ring.capture_from_backend(&mut host, BeforeFrame(1))
             .is_err()
     );
-    assert_eq!(ring.get(BeforeFrame(0)).unwrap().frame, BeforeFrame(0));
+    assert_eq!(ring.generation(BeforeFrame(0)), Some(generation));
+    assert_eq!(ring.get(BeforeFrame(0)), Some(&snapshot));
+    assert_eq!(ring.generation(BeforeFrame(1)), None);
     let mut session = AuthoritativeSession::<ToySnap, i32, reelback_core::SimulationPass>::new(
         RollbackConfig {
             player_count: 1,
@@ -3868,4 +3874,188 @@ fn extrapolation_clamps_along_velocity_and_clock_slews_without_a_phase_jump() {
     assert!((time.fraction - 0.05).abs() < 1e-6);
     clock.observe(CompletedTick(210), Timestamp(1000));
     assert_eq!(clock.advance_render_time(Timestamp(1000), dt), Some(time));
+}
+
+#[test]
+fn queue_refuses_unrecordable_predictions_until_pruned() {
+    let mut queue = InputQueue::new(8, BeforeFrame(0));
+    for f in 0..16 {
+        queue.insert_confirmed(BeforeFrame(f), 3);
+    }
+    let f = BeforeFrame(16);
+    assert!(
+        queue
+            .peek_for_sim(1, f, &RepeatLastInputPredictor, &0)
+            .is_err()
+    );
+    assert_eq!(
+        queue
+            .resolve_for_sim(1, f, &RepeatLastInputPredictor, &0)
+            .unwrap_err()
+            .frame,
+        f
+    );
+    queue.prune_to(BeforeFrame(1));
+    assert_eq!(
+        queue.resolve_for_sim(1, f, &RepeatLastInputPredictor, &0),
+        Ok(3)
+    );
+    assert_eq!(
+        queue.insert_confirmed(f, 4),
+        InsertInputOutcome::Inserted { mispredicted: true }
+    );
+}
+
+#[test]
+fn authoritative_prefix_wakes_before_suffix_replay_but_cannot_commit() {
+    let mut host = ToyBackend::new();
+    let mut s = AuthoritativeSession::new(
+        RollbackConfig {
+            max_prediction: 2,
+            ..default_cfg()
+        },
+        0,
+    )
+    .unwrap();
+    s.initialize(&mut host, 42).unwrap();
+    for _ in 0..2 {
+        s.submit_local_input(1).unwrap();
+        s.execute_advance(&mut host, &RepeatLastInputPredictor, &mut NoopTelemetrySink)
+            .unwrap();
+    }
+    assert_eq!(
+        s.execute_advance(&mut host, &RepeatLastInputPredictor, &mut NoopTelemetrySink)
+            .unwrap(),
+        AdvanceOutcome::WaitingForInputs
+    );
+    s.receive_remote_input(1, BeforeFrame(1), 9).unwrap();
+    assert_eq!(s.pending_rollback_frame(), Some(BeforeFrame(1)));
+    let scope = ScopeId::DEFAULT;
+    let tick = CompletedTick(0);
+    assert!(s.record_authoritative_cut(scope, tick));
+    assert!(s.confirm_authoritative_reconciled(
+        scope,
+        tick,
+        reelback_core::AuthoritativeDigest::Unchanged
+    ));
+    assert_eq!(s.frontier().reconciled(), Some(tick));
+    assert_eq!(s.status(), SessionStatus::Running);
+    assert_eq!(s.frontier().committed(), None);
+    s.execute_reconcile(&mut host, &RepeatLastInputPredictor, &mut NoopTelemetrySink)
+        .unwrap();
+    assert_eq!(s.frontier().committed(), Some(tick));
+}
+
+#[test]
+fn first_checkpoint_is_a_fresh_timeline_even_for_seed_zero() {
+    for seed in [0, 42] {
+        let mut host = ToyBackend::new();
+        let mut source = DeterministicSession::new(default_cfg(), 0).unwrap();
+        source.initialize(&mut host, seed).unwrap();
+        let anchor = CheckpointAnchor {
+            basis: source.basis(),
+            running_prefix: [3; 32],
+        };
+        host.frame = BeforeFrame(10);
+        let mut bytes = Vec::new();
+        host.encode_checkpoint(&mut bytes).unwrap();
+        let mut s = DeterministicSession::new(default_cfg(), 0).unwrap();
+        s.apply_portable_checkpoint(
+            &mut host,
+            &bytes,
+            Some(anchor),
+            CheckpointDelayPolicy::NoLocalSeed,
+            &mut NoopTelemetrySink,
+        )
+        .unwrap();
+        assert_eq!(s.current_frame(), BeforeFrame(10));
+        assert_eq!(s.frontier().committed(), None);
+        assert_eq!(s.frontier().reconciled(), None);
+        assert_eq!(s.settled_log().running_prefix(), [3; 32]);
+    }
+}
+
+#[test]
+fn replay_replacement_and_recapture_renew_snapshot_generations() {
+    let mut host = ToyBackend::new();
+    let mut ring = reelback_core::SnapshotRing::new(2);
+    let frame = BeforeFrame(0);
+    ring.capture_from_backend(&mut host, frame).unwrap();
+    let first = ring.generation(frame).unwrap();
+    ring.install_committed(&mut host, frame, Some(ToySnap { frame, state: 123 }));
+    let replay = ring.generation(frame).unwrap();
+    assert!(replay > first);
+    assert_eq!(ring.get(frame).unwrap().state, 123);
+    ring.capture_from_backend(&mut host, frame).unwrap();
+    let next = ring.generation(frame).unwrap();
+    assert!(next > replay);
+    ring.clear(&mut host);
+    assert_eq!(ring.generation(frame), None);
+    ring.capture_from_backend(&mut host, frame).unwrap();
+    assert!(ring.generation(frame).unwrap() > next);
+}
+
+#[test]
+fn late_structural_epoch_returns_complete_cut_once() {
+    let mut cuts = ConfirmationCutTracker::new();
+    let mut epochs = ScopeEpochTracker::new();
+    let scope = ScopeId::DEFAULT;
+    let tick = CompletedTick(17);
+    let entry = |n| reelback_core::ConfirmationCutEntry {
+        entity: EntityKey::new(NetworkEntityId::new(n).unwrap(), 0),
+        component: reelback_wire::ComponentId(9),
+        view: ViewMask::PUBLIC,
+        words: vec![n as u32],
+    };
+    for part_index in [1, 0] {
+        let part = ConfirmationCutPart {
+            tick,
+            scope,
+            required_structural_epoch: 2,
+            part_index,
+            expected_parts: 2,
+        };
+        assert_eq!(
+            cuts.receive(
+                part,
+                1,
+                Timestamp::ZERO,
+                &epochs,
+                || Ok(40),
+                || Ok(vec![entry(u64::from(part_index) + 1)])
+            )
+            .unwrap(),
+            None
+        );
+    }
+    epochs.advance_to(scope, 2);
+    assert_eq!(
+        cuts.try_materialize_scope(scope, &epochs),
+        Some(reelback_core::ConfirmationCut {
+            scope,
+            tick,
+            required_structural_epoch: 2,
+            entries: vec![entry(1), entry(2)]
+        })
+    );
+    assert_eq!(cuts.try_materialize_scope(scope, &epochs), None);
+}
+
+#[test]
+fn changing_tick_duration_only_affects_new_elapsed_time() {
+    use std::num::NonZeroU64;
+    for (old, new) in [(16667, 16666), (16666, 16667)] {
+        let mut clock = reelback_core::InterpolationClock::new();
+        clock.observe(CompletedTick(0), Timestamp::ZERO);
+        let now = 216_000 * old;
+        let initial = clock
+            .advance_render_time(Timestamp(now), NonZeroU64::new(old).unwrap())
+            .unwrap();
+        assert_eq!(initial.whole, CompletedTick(216_000));
+        let dt = NonZeroU64::new(new).unwrap();
+        assert_eq!(clock.advance_render_time(Timestamp(now), dt), Some(initial));
+        let next = clock.advance_render_time(Timestamp(now + new), dt).unwrap();
+        assert_eq!(next.whole, CompletedTick(216_001));
+        assert_eq!(next.fraction, 0.0);
+    }
 }

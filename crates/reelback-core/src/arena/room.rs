@@ -115,6 +115,7 @@ pub struct ArenaRoom<D, B: RollbackBackend, P = RepeatLastInputPredictor, T = No
     peers: BTreeMap<SessionId, PeerState<B::Input>>,
     deferred: Vec<ArenaRoomEvent>,
     encoded: EncodedInputRing,
+    needs_backfill: bool,
     live: Vec<u8>,
     frames: Vec<BeforeFrame>,
     destinations: Vec<(SessionId, TransportCapabilities, usize, Option<BeforeFrame>)>,
@@ -128,7 +129,8 @@ where
     B::Input: InputCodec,
 {
     /// Wraps an initialized session and a predictor with [`NoopTelemetrySink`].
-    /// Redundancy includes the live frame.
+    /// Redundancy includes the live frame. For an advanced session the first bind or
+    /// advance reports an input gap if the original window can no longer be rebuilt.
     pub fn new(
         driver: D,
         session: DeterministicSession<B::Snapshot, B::Input, B::Effect>,
@@ -164,7 +166,11 @@ where
             diagnostics: None,
             steps: VecDeque::new(),
             driver,
-            encoded: EncodedInputRing::new(session.input_window_origin()),
+            // An advanced session may commit and prune its retained inputs before
+            // the first peer binds. Backfill on the first fallible operation.
+            needs_backfill: session.config().player_count > 1
+                && session.current_frame() > session.input_window_origin(),
+            encoded: EncodedInputRing::new(session.local_input_floor()),
             session,
             predictor,
             desired_redundancy,
@@ -319,6 +325,7 @@ where
     }
     fn transition(&mut self, same: bool, frame: BeforeFrame) {
         self.steps.clear();
+        self.needs_backfill = false;
         if !same || self.encoded.last().is_none() {
             self.encoded = EncodedInputRing::new(frame);
         }
@@ -354,7 +361,7 @@ where
     where
         B: crate::PortableCheckpoint<Error = Err> + RollbackBackend<Error = Err>,
     {
-        let same = anchor.is_some_and(|a| a.basis == self.session.basis());
+        let same = self.session.matches_timeline(anchor);
         let frame = self.session.apply_portable_checkpoint(
             backend,
             bytes,
@@ -369,6 +376,34 @@ where
     pub fn increase_input_delay(&mut self, delay: u8) {
         self.session
             .increase_input_delay(delay, &self.session.default_input().clone());
+    }
+
+    fn ensure_binding_history(&mut self) -> Result<(), ArenaRoomError<B::Error>> {
+        let origin = self.session.input_window_origin();
+        let current = self.session.current_frame();
+        let cap = (self.session.config().input_capacity * 2).max(64);
+        if current.get().saturating_sub(origin.get()) > cap as u64
+            || (self.needs_backfill && self.encoded.floor > origin)
+        {
+            return Err(ArenaRoomError::NeedsResync(ResyncReason::InputGap));
+        }
+        // ACKs from existing peers cannot prove a new peer has these inputs.
+        for raw in origin.get()..current.get() {
+            let frame = BeforeFrame(raw);
+            if self.encoded.get(frame).is_none() {
+                let input = self
+                    .session
+                    .local_input(frame)
+                    .ok_or(ArenaRoomError::NeedsResync(ResyncReason::InputGap))?;
+                let mut data = self.encoded.buffer();
+                encode_input(input, &mut data)?;
+                self.encoded.floor = self.encoded.floor.min(frame);
+                self.encoded.insert(frame, data);
+            }
+        }
+        self.encoded.floor = self.encoded.floor.min(origin);
+        self.needs_backfill = false;
+        Ok(())
     }
 
     /// Associates a connection with one remote slot until disconnect.
@@ -394,14 +429,7 @@ where
         {
             return Err(ArenaRoomError::InvalidBinding);
         }
-        if self
-            .driver
-            .capabilities(session_id)
-            .is_some_and(|c| c.unreliable == UnreliableCapability::ReliableFallback)
-            && self.encoded.floor > self.session.input_window_origin()
-        {
-            return Err(ArenaRoomError::NeedsResync(ResyncReason::InputGap));
-        }
+        self.ensure_binding_history()?;
         let prior = self.peers.insert(
             session_id,
             PeerState::Bound(ArenaPeer {
@@ -825,24 +853,45 @@ where
         ) {
             return Err(ArenaRoomError::InvalidSession);
         }
+        if self.needs_backfill {
+            self.ensure_binding_history()?;
+        }
         self.retry_future();
         let target = self
             .session
             .current_frame()
             .checked_add(u64::from(self.session.input_delay()))
             .ok_or(ArenaRoomError::Submit(SubmitInputError::FrameOverflow))?;
-        let cap = (self.session.config().input_capacity * 2).max(64) as u64;
-        let floor = self
-            .peers
-            .values()
-            .filter_map(|state| match state {
-                PeerState::Bound(p) => Some(p.first_missing()),
-                _ => None,
-            })
-            .min()
-            .unwrap_or_else(|| BeforeFrame(target.get().saturating_sub(cap - 1)));
+        let cap = (self.session.config().input_capacity * 2).max(64);
+        let checkpoint = self.session.input_window_origin();
+        let mut bound = 0;
+        let mut floor = target;
+        for (&id, state) in &mut self.peers {
+            if let PeerState::Bound(peer) = state {
+                bound += 1;
+                if peer.send_origin < checkpoint
+                    && self.driver.capabilities(id).is_some_and(|caps| {
+                        caps.unreliable == UnreliableCapability::ReliableFallback
+                    })
+                {
+                    peer.resume_reliable(&self.encoded, checkpoint);
+                }
+                floor = floor.min(peer.first_missing());
+            }
+        }
+        if bound + 1 < self.session.config().player_count {
+            let retained = BeforeFrame(target.get().saturating_sub(cap as u64 - 1));
+            floor = floor.min(checkpoint.max(retained));
+        }
         self.encoded.prune(floor);
-        if target.get().saturating_sub(self.encoded.floor.get()) >= cap {
+        // A forward checkpoint can separate two small runs by arbitrarily many ticks.
+        // Bound stored inputs, not the distance across that discontinuity.
+        let missing = (self.session.current_frame().get()..=target.get())
+            .filter(|&raw| {
+                BeforeFrame(raw) >= floor && self.encoded.get(BeforeFrame(raw)).is_none()
+            })
+            .count();
+        if self.encoded.len() + missing > cap {
             return Err(ArenaRoomError::NeedsResync(ResyncReason::InputGap));
         }
         for raw in self.session.current_frame().get()..target.get() {
@@ -950,6 +999,9 @@ where
             // / `increase_input_delay` frames) so TCP peers never lag permanently by `input_delay`.
             let is_reliable_fallback = caps.unreliable == UnreliableCapability::ReliableFallback;
             loop {
+                if is_reliable_fallback {
+                    peer.resume_reliable(&self.encoded, checkpoint);
+                }
                 pack_adaptive_input_bundle_into(
                     self.encoded.iter(),
                     peer.send_origin,

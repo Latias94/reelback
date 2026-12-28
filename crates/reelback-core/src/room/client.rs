@@ -1082,7 +1082,7 @@ impl<D: TransportDriver> ClientRoom<D> {
                     if let Some(cut) = self
                         .scope
                         .confirmation_cuts
-                        .take_ready(scope, &self.scope.scope_epochs)
+                        .try_materialize_scope(scope, &self.scope.scope_epochs)
                     {
                         out_events(ClientEventRef::ConfirmationCutReady(cut));
                     }
