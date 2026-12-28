@@ -1,4 +1,4 @@
-use super::handshake::run_until_deadline_or_shutdown;
+use super::handshake::{HandshakeStepError, handshake_io, run_until_deadline_or_shutdown};
 use super::*;
 use tokio::time::Instant as Deadline;
 
@@ -363,8 +363,8 @@ async fn slow_auth_and_queued_wait_share_deadline_without_stalling_runtime() -> 
         ),
         other
     );
-    assert_eq!(first, Err(false));
-    assert_eq!(waiting, Err(false));
+    assert_eq!(first, Err(HandshakeStepError::Deadline));
+    assert_eq!(waiting, Err(HandshakeStepError::Deadline));
     drop(release);
     let later = Deadline::now() + Duration::from_secs(1);
     assert_eq!(
@@ -527,7 +527,12 @@ async fn reliable_writer_fails_closed_on_encoding_error_or_stalled_partial_frame
 
 #[tokio::test]
 async fn limits_changed_coalesces_in_place_without_exhausting_control_permits() {
-    let (mut core, tx) = harness();
+    let (tx, rx) = EventSender::channel(WebTransportConfig {
+        inbound_event_capacity: 4,
+        max_sessions: 4,
+        ..config()
+    });
+    let mut core = DriverCore::new(rx, tx.clock.clone(), watch::channel(false).0);
     let id = SessionId::new(1, 1);
     assert!(tx.send(ready(&tx, id).0).await.is_ok());
     core.drain_channel_bounded(Timestamp::ZERO);
@@ -550,9 +555,11 @@ async fn limits_changed_coalesces_in_place_without_exhausting_control_permits() 
             .is_ok()
         );
         core.drain_channel_bounded(Timestamp::ZERO);
+        assert_eq!(tx.available_control(), 2);
     }
     let mut events = Vec::new();
     let _ = core.poll(Timestamp::ZERO, &mut events, budget(64));
+    assert_eq!(tx.available_control(), 4);
     let limit_events: Vec<_> = events
         .iter()
         .filter_map(|e| match e {
@@ -595,4 +602,53 @@ async fn established_client_drop_leaves_supervisor_alive_to_take_explicit_code()
     drop(client);
     assert_eq!(observed.await, Ok(reason));
     Ok(())
+}
+
+#[tokio::test]
+async fn stalled_terminal_delivery_releases_active_capacity() {
+    let (tx, _rx) = EventSender::channel(WebTransportConfig {
+        inbound_event_capacity: 1,
+        max_sessions: 1,
+        ..config()
+    });
+    let session = SessionId::new(1, 1);
+    assert!(tx.send(ready(&tx, session).0).await.is_ok());
+    let active = Arc::new(Semaphore::new(1));
+    let permit = active.clone().try_acquire_owned().ok();
+    assert_eq!(active.available_permits(), 0);
+    let pending = tx.finish_session(permit, session, DisconnectReason::RemoteClose(1));
+    tokio::pin!(pending);
+    let blocked = tokio::select! {
+        biased;
+        _ = &mut pending => false,
+        _ = tokio::task::yield_now() => true,
+    };
+    assert!(blocked);
+    assert_eq!(active.available_permits(), 1);
+}
+
+#[tokio::test]
+async fn handshake_step_distinguishes_io_deadline_and_shutdown() {
+    let (shutdown, mut rx) = watch::channel(false);
+    let (tx, mut events) = EventSender::channel(config());
+    let id = SessionId::new(1, 1);
+    let future = Deadline::now() + Duration::from_secs(10);
+    for (deadline, reason) in [
+        (future, DisconnectReason::TransportFault(9)),
+        (Deadline::now(), DisconnectReason::TimedOut),
+    ] {
+        let result = handshake_io(deadline, &mut rx, std::future::ready(Err::<(), _>(()))).await;
+        assert!(result.is_err());
+        if let Err(error) = result {
+            error.report(&tx, id, 9).await;
+        }
+        assert!(
+            matches!(events.try_recv(), Ok((InternalEvent::Disconnected {session, reason: actual}, _)) if session == id && actual == reason)
+        );
+    }
+    assert!(shutdown.send(true).is_ok());
+    assert_eq!(
+        handshake_io(future, &mut rx, std::future::ready(Ok::<(), ()>(()))).await,
+        Err(HandshakeStepError::Shutdown)
+    );
 }

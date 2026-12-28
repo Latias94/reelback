@@ -7,28 +7,58 @@ use crate::protocol::{
     encode_handshake_reject, encode_handshake_request, parse_stream_role, read_stream_frame,
 };
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum HandshakeStepError {
+    Shutdown,
+    Deadline,
+    Io,
+}
+
+impl HandshakeStepError {
+    pub(super) async fn report(self, tx: &EventSender, session: SessionId, stage: u16) {
+        let reason = match self {
+            Self::Shutdown => return,
+            Self::Deadline => DisconnectReason::TimedOut,
+            Self::Io => DisconnectReason::TransportFault(stage),
+        };
+        let _ = tx
+            .send(InternalEvent::Disconnected { session, reason })
+            .await;
+    }
+}
+
+pub(super) async fn handshake_io<T, E>(
+    deadline: tokio::time::Instant,
+    shutdown: &mut watch::Receiver<bool>,
+    operation: impl std::future::IntoFuture<Output = Result<T, E>>,
+) -> Result<T, HandshakeStepError> {
+    run_until_deadline_or_shutdown(deadline, shutdown, operation)
+        .await?
+        .map_err(|_| HandshakeStepError::Io)
+}
+
 /// Runs `fut` bounded by a shared `deadline` and immediate cancellation on `shutdown_rx`.
 pub(super) async fn run_until_deadline_or_shutdown<F>(
     deadline: tokio::time::Instant,
     shutdown_rx: &mut watch::Receiver<bool>,
     fut: F,
-) -> Result<F::Output, bool>
+) -> Result<F::Output, HandshakeStepError>
 where
     F: std::future::IntoFuture,
 {
     if *shutdown_rx.borrow() {
-        return Err(true);
+        return Err(HandshakeStepError::Shutdown);
     }
     if tokio::time::Instant::now() >= deadline {
-        return Err(false);
+        return Err(HandshakeStepError::Deadline);
     }
     tokio::select! {
         biased;
-        _ = shutdown_rx.changed() => Err(true),
+        _ = shutdown_rx.changed() => Err(HandshakeStepError::Shutdown),
         res = tokio::time::timeout_at(deadline, fut.into_future()) => {
             match res {
                 Ok(val) if tokio::time::Instant::now() < deadline => Ok(val),
-                _ => Err(false),
+                _ => Err(HandshakeStepError::Deadline),
             }
         }
     }
@@ -47,42 +77,36 @@ pub(super) async fn run_server_session(
     rt: Handle,
 ) {
     let deadline = tokio::time::Instant::now() + Duration::from_millis(config.handshake_timeout_ms);
-    let Ok(Ok(session_req)) =
-        run_until_deadline_or_shutdown(deadline, &mut shutdown_rx, incoming).await
-    else {
+    let Ok(session_req) = handshake_io(deadline, &mut shutdown_rx, incoming).await else {
         return;
     };
-    let Ok(Ok(conn)) =
-        run_until_deadline_or_shutdown(deadline, &mut shutdown_rx, session_req.accept()).await
-    else {
+    let Ok(conn) = handshake_io(deadline, &mut shutdown_rx, session_req.accept()).await else {
         return;
     };
     let conn = Arc::new(conn);
     let mut conn_guard = CloseConnOnDrop::new(Arc::clone(&conn));
 
     // Accept Lane 2 Ordered control stream first.
-    let Ok(Ok((mut ord_send, mut ord_recv))) =
-        run_until_deadline_or_shutdown(deadline, &mut shutdown_rx, conn.accept_bi()).await
+    let Ok((mut ord_send, mut ord_recv)) =
+        handshake_io(deadline, &mut shutdown_rx, conn.accept_bi()).await
     else {
-        conn_guard.close_now(1, b"handshake timeout");
+        conn_guard.close_now(1, b"ordered stream unavailable");
         return;
     };
     let mut role_buf = [0u8; 1];
-    if !matches!(
-        run_until_deadline_or_shutdown(
-            deadline,
-            &mut shutdown_rx,
-            ord_recv.read_exact(&mut role_buf)
-        )
-        .await,
-        Ok(Ok(()))
-    ) || role_buf[0] != STREAM_ROLE_ORDERED
+    if handshake_io(
+        deadline,
+        &mut shutdown_rx,
+        ord_recv.read_exact(&mut role_buf),
+    )
+    .await
+    .is_err()
+        || role_buf != [STREAM_ROLE_ORDERED]
     {
         conn_guard.close_now(2, b"expected ordered stream");
         return;
     }
-
-    let Ok(Ok((tag, body))) = run_until_deadline_or_shutdown(
+    let Ok((tag, body)) = handshake_io(
         deadline,
         &mut shutdown_rx,
         read_stream_frame(&mut ord_recv, 7 + MAX_AUTH_PAYLOAD_BYTES),
@@ -165,11 +189,10 @@ pub(super) async fn run_server_session(
         conn_guard.close_now(5, b"encode handshake ok failed");
         return;
     };
-    if !matches!(
-        run_until_deadline_or_shutdown(deadline, &mut shutdown_rx, ord_send.write_all(&ok_frame))
-            .await,
-        Ok(Ok(()))
-    ) {
+    if handshake_io(deadline, &mut shutdown_rx, ord_send.write_all(&ok_frame))
+        .await
+        .is_err()
+    {
         return;
     }
 
@@ -177,22 +200,21 @@ pub(super) async fn run_server_session(
     let mut bulk_slots: Vec<Option<(SendStream, RecvStream)>> =
         (0..usize::from(negotiated_pool)).map(|_| None).collect();
     for _ in 0..negotiated_pool {
-        let Ok(Ok((s, mut r))) =
-            run_until_deadline_or_shutdown(deadline, &mut shutdown_rx, conn.accept_bi()).await
+        let Ok((s, mut r)) = handshake_io(deadline, &mut shutdown_rx, conn.accept_bi()).await
         else {
-            conn_guard.close_now(6, b"bulk pool setup timeout");
+            conn_guard.close_now(6, b"bulk stream unavailable");
             return;
         };
         let mut b_role = [0u8; 1];
-        if !matches!(
-            run_until_deadline_or_shutdown(deadline, &mut shutdown_rx, r.read_exact(&mut b_role))
-                .await,
-            Ok(Ok(()))
-        ) {
+        if handshake_io(deadline, &mut shutdown_rx, r.read_exact(&mut b_role))
+            .await
+            .is_err()
+        {
             conn_guard.close_now(6, b"bulk role read failed");
             return;
         }
-        let Ok(Some(slot)) = parse_stream_role(b_role[0], negotiated_pool) else {
+        let [role] = b_role;
+        let Ok(Some(slot)) = parse_stream_role(role, negotiated_pool) else {
             conn_guard.close_now(7, b"invalid bulk role");
             return;
         };
@@ -237,6 +259,29 @@ pub(super) async fn run_server_session(
     .await;
 }
 
+struct ClientHandshake<'a> {
+    deadline: tokio::time::Instant,
+    shutdown: &'a mut watch::Receiver<bool>,
+    events: &'a EventSender,
+    session: SessionId,
+}
+
+impl ClientHandshake<'_> {
+    async fn io<T, E>(
+        &mut self,
+        stage: u16,
+        operation: impl std::future::IntoFuture<Output = Result<T, E>>,
+    ) -> Option<T> {
+        match handshake_io(self.deadline, self.shutdown, operation).await {
+            Ok(value) => Some(value),
+            Err(error) => {
+                error.report(self.events, self.session, stage).await;
+                None
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn run_client_session(
     endpoint: Endpoint<wtransport::endpoint::endpoint_side::Client>,
@@ -249,73 +294,32 @@ pub(super) async fn run_client_session(
     rt: Handle,
 ) {
     let deadline = tokio::time::Instant::now() + Duration::from_millis(config.handshake_timeout_ms);
-    let conn =
-        match run_until_deadline_or_shutdown(deadline, &mut shutdown_rx, endpoint.connect(&url))
-            .await
-        {
-            Ok(Ok(c)) => Arc::new(c),
-            Ok(Err(_)) => {
-                let _ = event_tx
-                    .send(InternalEvent::Disconnected {
-                        session: session_id,
-                        reason: DisconnectReason::TransportFault(1),
-                    })
-                    .await;
-                return;
-            }
-            Err(true) => return,
-            Err(false) => {
-                let _ = event_tx
-                    .send(InternalEvent::Disconnected {
-                        session: session_id,
-                        reason: DisconnectReason::TimedOut,
-                    })
-                    .await;
-                return;
-            }
-        };
+    let conn = match handshake_io(deadline, &mut shutdown_rx, endpoint.connect(&url)).await {
+        Ok(c) => Arc::new(c),
+        Err(error) => {
+            error.report(&event_tx, session_id, 1).await;
+            return;
+        }
+    };
     let mut conn_guard = CloseConnOnDrop::new(Arc::clone(&conn));
-
-    let Ok(Ok(opening)) =
-        run_until_deadline_or_shutdown(deadline, &mut shutdown_rx, conn.open_bi()).await
-    else {
-        let _ = event_tx
-            .send(InternalEvent::Disconnected {
-                session: session_id,
-                reason: DisconnectReason::TimedOut,
-            })
-            .await;
+    let mut steps = ClientHandshake {
+        deadline,
+        shutdown: &mut shutdown_rx,
+        events: &event_tx,
+        session: session_id,
+    };
+    let Some(opening) = steps.io(2, conn.open_bi()).await else {
         return;
     };
-    let Ok(Ok((mut ord_send, mut ord_recv))) =
-        run_until_deadline_or_shutdown(deadline, &mut shutdown_rx, opening).await
-    else {
-        let _ = event_tx
-            .send(InternalEvent::Disconnected {
-                session: session_id,
-                reason: DisconnectReason::TransportFault(2),
-            })
-            .await;
+    let Some((mut ord_send, mut ord_recv)) = steps.io(2, opening).await else {
         return;
     };
-
-    if !matches!(
-        run_until_deadline_or_shutdown(
-            deadline,
-            &mut shutdown_rx,
-            ord_send.write_all(&[STREAM_ROLE_ORDERED])
-        )
-        .await,
-        Ok(Ok(()))
-    ) {
-        let _ = event_tx
-            .send(InternalEvent::Disconnected {
-                session: session_id,
-                reason: DisconnectReason::TransportFault(3),
-            })
-            .await;
+    let Some(()) = steps
+        .io(3, ord_send.write_all(&[STREAM_ROLE_ORDERED]))
+        .await
+    else {
         return;
-    }
+    };
     let req_pool = clamp_bulk_streams(config.bulk_stream_pool_size);
     let client_max_rel = u32::try_from(config.max_reliable_message).unwrap_or(u32::MAX);
     let Ok(req_frame) = encode_handshake_request(req_pool, client_max_rel, &auth_payload) else {
@@ -327,47 +331,12 @@ pub(super) async fn run_client_session(
             .await;
         return;
     };
-    if !matches!(
-        run_until_deadline_or_shutdown(deadline, &mut shutdown_rx, ord_send.write_all(&req_frame))
-            .await,
-        Ok(Ok(()))
-    ) {
-        let _ = event_tx
-            .send(InternalEvent::Disconnected {
-                session: session_id,
-                reason: DisconnectReason::TransportFault(5),
-            })
-            .await;
+    let Some(()) = steps.io(5, ord_send.write_all(&req_frame)).await else {
         return;
-    }
-
-    let (resp_tag, resp_body) = match run_until_deadline_or_shutdown(
-        deadline,
-        &mut shutdown_rx,
-        read_stream_frame(&mut ord_recv, 4096),
-    )
-    .await
-    {
-        Ok(Ok(frame)) => frame,
-        Ok(Err(_)) => {
-            let _ = event_tx
-                .send(InternalEvent::Disconnected {
-                    session: session_id,
-                    reason: DisconnectReason::TransportFault(10),
-                })
-                .await;
-            return;
-        }
-        Err(true) => return,
-        Err(false) => {
-            let _ = event_tx
-                .send(InternalEvent::Disconnected {
-                    session: session_id,
-                    reason: DisconnectReason::TimedOut,
-                })
-                .await;
-            return;
-        }
+    };
+    let Some((resp_tag, resp_body)) = steps.io(10, read_stream_frame(&mut ord_recv, 4096)).await
+    else {
+        return;
     };
 
     let (negotiated_pool, negotiated_max_rel) =
@@ -405,48 +374,15 @@ pub(super) async fn run_client_session(
     // Open the fixed `2..=4` bulk stream pool ONCE for the lifetime of the connection!
     let mut bulk_streams = Vec::with_capacity(usize::from(negotiated_pool));
     for slot in 0..negotiated_pool {
-        let Ok(Ok(opening_b)) =
-            run_until_deadline_or_shutdown(deadline, &mut shutdown_rx, conn.open_bi()).await
-        else {
-            conn_guard.close_now(6, b"bulk open failed");
-            let _ = event_tx
-                .send(InternalEvent::Disconnected {
-                    session: session_id,
-                    reason: DisconnectReason::TransportFault(7),
-                })
-                .await;
+        let Some(opening_b) = steps.io(7, conn.open_bi()).await else {
             return;
         };
-        let Ok(Ok((mut s, r))) =
-            run_until_deadline_or_shutdown(deadline, &mut shutdown_rx, opening_b).await
-        else {
-            conn_guard.close_now(6, b"bulk open failed");
-            let _ = event_tx
-                .send(InternalEvent::Disconnected {
-                    session: session_id,
-                    reason: DisconnectReason::TransportFault(8),
-                })
-                .await;
+        let Some((mut s, r)) = steps.io(8, opening_b).await else {
             return;
         };
-        if !matches!(
-            run_until_deadline_or_shutdown(
-                deadline,
-                &mut shutdown_rx,
-                s.write_all(&[bulk_role_for_slot(slot)])
-            )
-            .await,
-            Ok(Ok(()))
-        ) {
-            conn_guard.close_now(6, b"bulk role write failed");
-            let _ = event_tx
-                .send(InternalEvent::Disconnected {
-                    session: session_id,
-                    reason: DisconnectReason::TransportFault(9),
-                })
-                .await;
+        let Some(()) = steps.io(9, s.write_all(&[bulk_role_for_slot(slot)])).await else {
             return;
-        }
+        };
         bulk_streams.push((s, r));
     }
 

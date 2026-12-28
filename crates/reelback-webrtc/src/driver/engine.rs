@@ -89,7 +89,7 @@ impl WebRtcEngine {
         })
     }
 
-    fn capabilities(max_reliable_message: usize) -> TransportCapabilities {
+    fn capabilities(&self, max_reliable_message: usize) -> TransportCapabilities {
         TransportCapabilities {
             unreliable: UnreliableCapability::PartialReliability,
             bulk: BulkCapability::ReliableUnordered,
@@ -100,14 +100,18 @@ impl WebRtcEngine {
             ],
             max_reliable_message,
             encrypted: true,
-            native_telemetry: true,
+            native_telemetry: self.config.stats_interval_ms > 0,
         }
     }
 
     /// Constructs an `Rtc` instance, registers `local_addr` as a host ICE candidate, and
     /// immediately drains `poll_output()` to `Output::Timeout` so subsequent `sdp_api()` mutations
     /// strictly satisfy `str0m`'s single-mutation-before-drain contract (P1-13).
-    fn build_rtc(&mut self, now: Timestamp) -> Result<(Rtc, Option<Instant>), WebRtcError> {
+    fn build_rtc(
+        &mut self,
+        session_id: SessionId,
+        now: Timestamp,
+    ) -> Result<(Rtc, Option<Instant>), WebRtcError> {
         let start = self.time.instant_for(now);
         // Ensure SCTP receive ceiling always accommodates valid handshake frames (up to 16 KiB auth
         // payload + 11-byte header) as well as configured application payloads + 1-byte ordered tag.
@@ -151,6 +155,7 @@ impl WebRtcEngine {
                 Ok(Output::Transmit(tx)) => {
                     if self.outbound_datagrams.len() < self.config.max_outbound_datagrams {
                         self.outbound_datagrams.push_back(WebRtcDatagram {
+                            session: session_id,
                             source: tx.source,
                             destination: tx.destination,
                             payload: Vec::from(tx.contents),
@@ -194,7 +199,10 @@ impl WebRtcEngine {
         {
             return Err(WebRtcError::SessionLimitReached);
         }
-        let (mut rtc, init_timeout) = self.build_rtc(now)?;
+        let session_id = self
+            .alloc_session_id()
+            .ok_or(WebRtcError::SessionLimitReached)?;
+        let (mut rtc, init_timeout) = self.build_rtc(session_id, now)?;
         let mut change = rtc.sdp_api();
         let _fast = change.add_channel_with_config(ChannelConfig {
             label: LABEL_FAST.to_owned(),
@@ -221,9 +229,6 @@ impl WebRtcEngine {
             .apply()
             .ok_or_else(|| WebRtcError::InvalidSdp("SDP offer produced no changes".to_owned()))?;
         let sdp = offer.to_sdp_string();
-        let session_id = self
-            .alloc_session_id()
-            .ok_or(WebRtcError::SessionLimitReached)?;
         let limits = PayloadLimits {
             max_unreliable_payload: self.config.max_unreliable_payload,
             max_reliable_message: self.config.max_reliable_message,
@@ -239,6 +244,7 @@ impl WebRtcEngine {
                 rtc,
                 pending_offer: Some(pending),
                 peer_id: None,
+                connected_delivered: false,
                 lifecycle: PeerLifecycle::Handshaking {
                     created_at: now,
                     client_handshake_sent: false,
@@ -248,7 +254,7 @@ impl WebRtcEngine {
                     pending_accept: None,
                 },
                 channels: [None, None, None],
-                capabilities: Self::capabilities(self.config.max_reliable_message),
+                capabilities: self.capabilities(self.config.max_reliable_message),
                 remote_sdp_max_message_size: DEFAULT_SDP_MAX_MESSAGE_SIZE,
                 limits,
                 remote_addr: None,
@@ -316,15 +322,15 @@ impl WebRtcEngine {
         let remote_sdp_max_msg = parse_sdp_max_message_size(offer_sdp);
         let offer = SdpOffer::from_sdp_string(offer_sdp)
             .map_err(|e| WebRtcError::InvalidSdp(e.to_string()))?;
-        let (mut rtc, init_timeout) = self.build_rtc(now)?;
+        let session_id = self
+            .alloc_session_id()
+            .ok_or(WebRtcError::SessionLimitReached)?;
+        let (mut rtc, init_timeout) = self.build_rtc(session_id, now)?;
         let answer = rtc
             .sdp_api()
             .accept_offer(offer)
             .map_err(|e| WebRtcError::InvalidSdp(e.to_string()))?;
         let sdp = answer.to_sdp_string();
-        let session_id = self
-            .alloc_session_id()
-            .ok_or(WebRtcError::SessionLimitReached)?;
         let limits = PayloadLimits {
             max_unreliable_payload: self.config.max_unreliable_payload,
             max_reliable_message: self.config.max_reliable_message,
@@ -340,6 +346,7 @@ impl WebRtcEngine {
                 rtc,
                 pending_offer: None,
                 peer_id: None,
+                connected_delivered: false,
                 lifecycle: PeerLifecycle::Handshaking {
                     created_at: now,
                     client_handshake_sent: false,
@@ -349,7 +356,7 @@ impl WebRtcEngine {
                     pending_accept: None,
                 },
                 channels: [None, None, None],
-                capabilities: Self::capabilities(self.config.max_reliable_message),
+                capabilities: self.capabilities(self.config.max_reliable_message),
                 remote_sdp_max_message_size: remote_sdp_max_msg,
                 limits,
                 remote_addr: None,
@@ -443,6 +450,7 @@ impl WebRtcEngine {
                 Output::Transmit(tx) => {
                     if self.outbound_datagrams.len() < self.config.max_outbound_datagrams {
                         self.outbound_datagrams.push_back(WebRtcDatagram {
+                            session: session_id,
                             source: tx.source,
                             destination: tx.destination,
                             payload: Vec::from(tx.contents),
@@ -735,18 +743,14 @@ impl WebRtcEngine {
             {
                 self.remote_index.remove(&addr);
             }
-            // Cancel any queued undelivered activity events for this dead session (P2-12).
-            self.pending_events.retain(|ev| match ev {
-                TransportEvent::Connected { session, .. }
-                | TransportEvent::PayloadLimitsChanged { session, .. }
-                | TransportEvent::Connecting { session, .. }
-                    if *session == session_id =>
-                {
-                    false
-                }
-                TransportEvent::Message(m) if m.session == session_id => false,
-                _ => true,
-            });
+            // Retire stale data before optionally producing a fresh DTLS close notification.
+            self.outbound_datagrams
+                .retain(|packet| packet.session != session_id);
+            // Once Connected is published, the event FIFO owns all accepted messages.
+            if !sess.connected_delivered {
+                self.pending_events
+                    .retain(|ev| ev.session_id() != session_id);
+            }
             if matches!(reason, DisconnectReason::LocalClose(_)) && sess.rtc.is_alive() {
                 let _ = sess.rtc.close();
                 for _ in 0..MAX_GRACEFUL_CLOSE_STEPS {
@@ -757,6 +761,7 @@ impl WebRtcEngine {
                         Ok(Output::Transmit(tx)) => {
                             if self.outbound_datagrams.len() < self.config.max_outbound_datagrams {
                                 self.outbound_datagrams.push_back(WebRtcDatagram {
+                                    session: session_id,
                                     source: tx.source,
                                     destination: tx.destination,
                                     payload: Vec::from(tx.contents),
@@ -883,7 +888,14 @@ impl WebRtcEngine {
             budget,
             TransportEvent::session_id,
             TransportEvent::budget_bytes,
-            |ev| events.push(ev),
+            |ev| {
+                if let TransportEvent::Connected { session, .. } = &ev
+                    && let Some(sess) = self.sessions.get_mut(session)
+                {
+                    sess.connected_delivered = true;
+                }
+                events.push(ev);
+            },
         );
 
         let mut next_wakeup: Option<Timestamp> = None;
@@ -1203,6 +1215,152 @@ impl WebRtcEngine {
 mod tests {
     use super::*;
     #[test]
+    fn published_messages_precede_disconnect_even_across_tight_polls() {
+        for tight in [false, true] {
+            let mut engine = WebRtcEngine::new(
+                Role::Client,
+                WebRtcConfig {
+                    stats_interval_ms: 0,
+                    ..Default::default()
+                },
+                "127.0.0.1:3456".parse().unwrap(),
+                None,
+                vec![],
+            )
+            .unwrap();
+            let now = Timestamp::ZERO;
+            let (session, _) = engine.create_offer(now).unwrap();
+            let sess = engine.sessions.get_mut(&session).unwrap();
+            sess.lifecycle = PeerLifecycle::Connected;
+            assert!(!sess.capabilities.native_telemetry);
+            let connected = TransportEvent::Connected {
+                session,
+                capabilities: sess.capabilities,
+                limits: sess.limits,
+                peer_id: None,
+            };
+            assert!(engine.push_event(connected));
+            let mut published = vec![];
+            let _ = engine.poll(now, &mut published, PollBudget::default());
+            assert!(matches!(
+                published.as_slice(),
+                [TransportEvent::Connected { .. }]
+            ));
+            for n in 1..=2 {
+                assert!(engine.push_event(TransportEvent::Message(InboundMessage {
+                    session,
+                    lane: Lane::ReliableOrdered,
+                    received_at: now,
+                    payload: vec![n]
+                })));
+            }
+            let mut events = vec![];
+            if tight {
+                let _ = engine.poll(
+                    now,
+                    &mut events,
+                    PollBudget {
+                        max_events: 1,
+                        max_bytes: 1,
+                    },
+                );
+                assert_eq!(events.len(), 1);
+            }
+            engine.teardown_session(session, DisconnectReason::RemoteClose(9));
+            if tight {
+                let _ = engine.poll(
+                    now,
+                    &mut events,
+                    PollBudget {
+                        max_events: 5,
+                        max_bytes: 0,
+                    },
+                );
+                assert_eq!(events.len(), 1);
+            }
+            let _ = engine.poll(now, &mut events, PollBudget::default());
+            assert!(
+                matches!(events.as_slice(), [TransportEvent::Message(a), TransportEvent::Message(b), TransportEvent::Disconnected { .. }] if a.payload == [1] && b.payload == [2])
+            );
+        }
+    }
+
+    #[test]
+    fn teardown_cancels_unpublished_connected_and_early_messages() {
+        let local = "127.0.0.1:3456".parse().unwrap();
+        let mut engine =
+            WebRtcEngine::new(Role::Client, WebRtcConfig::default(), local, None, vec![]).unwrap();
+        let (session, _) = engine.create_offer(Timestamp::ZERO).unwrap();
+        let sess = engine.sessions.get_mut(&session).unwrap();
+        sess.lifecycle = PeerLifecycle::Connected;
+        let connected = TransportEvent::Connected {
+            session,
+            capabilities: sess.capabilities,
+            limits: sess.limits,
+            peer_id: None,
+        };
+        assert!(engine.push_event(connected));
+        assert!(engine.push_event(TransportEvent::Message(InboundMessage {
+            session,
+            lane: Lane::ReliableOrdered,
+            received_at: Timestamp::ZERO,
+            payload: vec![1]
+        })));
+        engine.teardown_session(session, DisconnectReason::RemoteClose(9));
+        let mut events = vec![];
+        let _ = engine.poll(Timestamp::ZERO, &mut events, PollBudget::default());
+        assert!(matches!(
+            events.as_slice(),
+            [TransportEvent::Disconnected { .. }]
+        ));
+    }
+
+    #[test]
+    fn failed_datagram_cannot_wedge_other_sessions() {
+        let local = "127.0.0.1:3456".parse().unwrap();
+        let mut engine =
+            WebRtcEngine::new(Role::Server, WebRtcConfig::default(), local, None, vec![]).unwrap();
+        let (a, _) = engine.create_offer(Timestamp::ZERO).unwrap();
+        let (b, _) = engine.create_offer(Timestamp::ZERO).unwrap();
+        for session in [a, b, a] {
+            engine.outbound_datagrams.push_back(WebRtcDatagram {
+                session,
+                source: local,
+                destination: local,
+                payload: vec![7],
+            });
+        }
+        assert!(
+            engine
+                .pump_sends(|_| Err(std::io::ErrorKind::WouldBlock.into()))
+                .is_ok()
+        );
+        assert_eq!(engine.outbound_datagrams.len(), 3);
+        let mut sent = vec![];
+        assert!(
+            engine
+                .pump_sends(|packet| {
+                    if packet.session == a {
+                        return Err(std::io::ErrorKind::InvalidInput.into());
+                    }
+                    sent.push(packet.session);
+                    Ok(packet.payload.len())
+                })
+                .is_err()
+        );
+        assert_eq!(sent, [b]);
+        assert_eq!(engine.telemetry_for(a).unwrap().application_drops, 2);
+        engine.outbound_datagrams.push_back(WebRtcDatagram {
+            session: a,
+            source: local,
+            destination: local,
+            payload: vec![8],
+        });
+        engine.teardown_session(a, DisconnectReason::RemoteClose(1));
+        assert!(engine.outbound_datagrams.is_empty());
+    }
+
+    #[test]
     fn strict_poll_budget_skips_only_blocked_sessions() {
         let mut engine = WebRtcEngine::new(
             Role::Server,
@@ -1227,7 +1385,7 @@ mod tests {
         engine.push_event(TransportEvent::Connected {
             session: a,
             peer_id: None,
-            capabilities: WebRtcEngine::capabilities(256),
+            capabilities: engine.capabilities(256),
             limits: PayloadLimits {
                 max_unreliable_payload: 128,
                 max_reliable_message: 256,
@@ -1303,6 +1461,7 @@ mod tests {
         // Saturate outbound datagrams so `write_channel` hits `WouldBlock`.
         while engine.outbound_datagrams.len() < cfg.max_outbound_datagrams {
             engine.outbound_datagrams.push_back(WebRtcDatagram {
+                session: s1,
                 source: "127.0.0.1:3457".parse().unwrap(),
                 destination: "127.0.0.1:3458".parse().unwrap(),
                 payload: vec![0u8; 4],

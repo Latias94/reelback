@@ -51,7 +51,7 @@ pub(super) async fn run_active_session(
     max_reliable_message: usize,
     ordered_stream: (SendStream, RecvStream),
     bulk_streams: Vec<(SendStream, RecvStream)>,
-    _session_permit: Option<OwnedSemaphorePermit>,
+    session_permit: Option<OwnedSemaphorePermit>,
     mut shutdown_rx: watch::Receiver<bool>,
     event_tx: EventSender,
     rt: Handle,
@@ -331,11 +331,8 @@ pub(super) async fn run_active_session(
         DisconnectReason::TimedOut => conn_guard.close_now(17, b"session ended"),
     }
     sub_tasks.shutdown().await;
-    let _ = event_tx
-        .send(InternalEvent::Disconnected {
-            session: session_id,
-            reason: disconnect_reason,
-        })
+    event_tx
+        .finish_session(session_permit, session_id, disconnect_reason)
         .await;
 }
 

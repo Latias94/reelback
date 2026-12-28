@@ -121,6 +121,8 @@ impl std::error::Error for WebRtcError {}
 /// Outbound UDP datagram emitted by `str0m` for transmission on the host's UDP socket.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WebRtcDatagram {
+    /// Owning session, including its generation.
+    pub session: SessionId,
     /// Local UDP source socket address.
     pub source: SocketAddr,
     /// Remote UDP destination socket address.
@@ -244,6 +246,7 @@ pub(super) struct WebRtcSession {
     pub(super) pending_offer: Option<SdpPendingOffer>,
     pub(super) peer_id: Option<PeerId>,
     pub(super) lifecycle: PeerLifecycle,
+    pub(super) connected_delivered: bool,
     pub(super) channels: [Option<ChannelId>; 3],
     pub(super) capabilities: TransportCapabilities,
     pub(super) remote_sdp_max_message_size: usize,

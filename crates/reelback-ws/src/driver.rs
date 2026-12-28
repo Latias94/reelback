@@ -988,27 +988,57 @@ fn default_tls_connector() -> Result<tokio_tungstenite::Connector, WebSocketErro
     Ok(tokio_tungstenite::Connector::Rustls(Arc::new(config)))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum HandshakeStepError {
+    Shutdown,
+    Deadline,
+    Io,
+}
+
+impl HandshakeStepError {
+    async fn report(self, tx: &EventSender, session: SessionId, stage: u16) {
+        let reason = match self {
+            Self::Shutdown => return,
+            Self::Deadline => DisconnectReason::TimedOut,
+            Self::Io => DisconnectReason::TransportFault(stage),
+        };
+        let _ = tx
+            .send(InternalEvent::Disconnected { session, reason })
+            .await;
+    }
+}
+
+async fn handshake_io<T, E>(
+    deadline: tokio::time::Instant,
+    shutdown: &mut watch::Receiver<bool>,
+    operation: impl std::future::IntoFuture<Output = Result<T, E>>,
+) -> Result<T, HandshakeStepError> {
+    run_until_deadline_or_shutdown(deadline, shutdown, operation)
+        .await?
+        .map_err(|_| HandshakeStepError::Io)
+}
+
 async fn run_until_deadline_or_shutdown<F>(
     deadline: tokio::time::Instant,
     shutdown_rx: &mut watch::Receiver<bool>,
     fut: F,
-) -> Result<F::Output, bool>
+) -> Result<F::Output, HandshakeStepError>
 where
     F: std::future::IntoFuture,
 {
     if *shutdown_rx.borrow() {
-        return Err(true);
+        return Err(HandshakeStepError::Shutdown);
     }
     if tokio::time::Instant::now() >= deadline {
-        return Err(false);
+        return Err(HandshakeStepError::Deadline);
     }
     tokio::select! {
         biased;
-        _ = shutdown_rx.changed() => Err(true),
+        _ = shutdown_rx.changed() => Err(HandshakeStepError::Shutdown),
         res = tokio::time::timeout_at(deadline, fut.into_future()) => {
             match res {
                 Ok(val) if tokio::time::Instant::now() < deadline => Ok(val),
-                _ => Err(false),
+                _ => Err(HandshakeStepError::Deadline),
             }
         }
     }
@@ -1028,7 +1058,7 @@ async fn read_handshake_binary<S>(
     deadline: tokio::time::Instant,
     shutdown_rx: &mut watch::Receiver<bool>,
     max_bytes: usize,
-) -> Result<Option<Vec<u8>>, bool>
+) -> Result<Vec<u8>, HandshakeStepError>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
@@ -1037,21 +1067,16 @@ where
         match next {
             Some(Ok(Message::Binary(raw))) => {
                 if raw.len() > max_bytes {
-                    return Ok(None);
+                    return Err(HandshakeStepError::Io);
                 }
-                return Ok(Some(raw.to_vec()));
+                return Ok(raw.to_vec());
             }
             Some(Ok(Message::Ping(data))) => {
-                let _ = run_until_deadline_or_shutdown(
-                    deadline,
-                    shutdown_rx,
-                    ws.send(Message::Pong(data)),
-                )
-                .await?;
+                handshake_io(deadline, shutdown_rx, ws.send(Message::Pong(data))).await?;
             }
             Some(Ok(Message::Pong(_) | Message::Frame(_))) => {}
             Some(Ok(Message::Close(_) | Message::Text(_))) | Some(Err(_)) | None => {
-                return Ok(None);
+                return Err(HandshakeStepError::Io);
             }
         }
     }
@@ -1071,7 +1096,7 @@ async fn run_server_ws_session(
 ) {
     let deadline = tokio::time::Instant::now() + Duration::from_millis(config.handshake_timeout_ms);
     let ws_cfg = config.tungstenite_config();
-    let Ok(Ok(mut ws)) = run_until_deadline_or_shutdown(
+    let Ok(mut ws) = handshake_io(
         deadline,
         &mut shutdown_rx,
         accept_async_with_config(tcp, Some(ws_cfg)),
@@ -1081,7 +1106,7 @@ async fn run_server_ws_session(
         return;
     };
 
-    let Ok(Some(raw)) = read_handshake_binary(
+    let Ok(raw) = read_handshake_binary(
         &mut ws,
         deadline,
         &mut shutdown_rx,
@@ -1146,15 +1171,14 @@ async fn run_server_ws_session(
     let max_rel_u32 = u32::try_from(negotiated_max_rel_usize).unwrap_or(u32::MAX);
     let max_unrel_u32 = u32::try_from(negotiated_max_unrel_usize).unwrap_or(u32::MAX);
     let ok_msg = encode_handshake_ok(max_rel_u32, max_unrel_u32);
-    if !matches!(
-        run_until_deadline_or_shutdown(
-            deadline,
-            &mut shutdown_rx,
-            ws.send(Message::Binary(ok_msg.into()))
-        )
-        .await,
-        Ok(Ok(()))
-    ) {
+    if handshake_io(
+        deadline,
+        &mut shutdown_rx,
+        ws.send(Message::Binary(ok_msg.into())),
+    )
+    .await
+    .is_err()
+    {
         return;
     }
 
@@ -1199,12 +1223,11 @@ async fn run_client_ws_session(
     let connect_fut = connect_async_tls_with_config(&url, Some(ws_cfg), true, connector);
     #[cfg(not(any(feature = "native-roots", feature = "webpki-roots")))]
     let connect_fut = connect_async_with_config(&url, Some(ws_cfg), true);
-    let mut ws = match run_until_deadline_or_shutdown(deadline, &mut shutdown_rx, connect_fut).await
-    {
+    let mut ws = match handshake_io(deadline, &mut shutdown_rx, connect_fut).await {
         #[cfg(any(feature = "native-roots", feature = "webpki-roots"))]
-        Ok(Ok((s, _resp))) if matches!(s.get_ref().get_ref().nodelay(), Ok(true)) => s,
+        Ok((s, _resp)) if matches!(s.get_ref().get_ref().nodelay(), Ok(true)) => s,
         #[cfg(not(any(feature = "native-roots", feature = "webpki-roots")))]
-        Ok(Ok((s, _resp)))
+        Ok((s, _resp))
             if matches!(
                 s.get_ref(),
                 tokio_tungstenite::MaybeTlsStream::Plain(tcp) if matches!(tcp.nodelay(), Ok(true))
@@ -1221,14 +1244,8 @@ async fn run_client_ws_session(
                 .await;
             return;
         }
-        Err(true) => return,
-        Err(false) => {
-            let _ = event_tx
-                .send(InternalEvent::Disconnected {
-                    session: session_id,
-                    reason: DisconnectReason::TimedOut,
-                })
-                .await;
+        Err(error) => {
+            error.report(&event_tx, session_id, 1).await;
             return;
         }
     };
@@ -1244,43 +1261,20 @@ async fn run_client_ws_session(
             .await;
         return;
     };
-    if !matches!(
-        run_until_deadline_or_shutdown(
-            deadline,
-            &mut shutdown_rx,
-            ws.send(Message::Binary(req_bytes.into()))
-        )
-        .await,
-        Ok(Ok(()))
-    ) {
-        let _ = event_tx
-            .send(InternalEvent::Disconnected {
-                session: session_id,
-                reason: DisconnectReason::TransportFault(3),
-            })
-            .await;
+    if let Err(error) = handshake_io(
+        deadline,
+        &mut shutdown_rx,
+        ws.send(Message::Binary(req_bytes.into())),
+    )
+    .await
+    {
+        error.report(&event_tx, session_id, 3).await;
         return;
     }
-
     let resp_raw = match read_handshake_binary(&mut ws, deadline, &mut shutdown_rx, 4096).await {
-        Ok(Some(b)) => b,
-        Ok(None) => {
-            let _ = event_tx
-                .send(InternalEvent::Disconnected {
-                    session: session_id,
-                    reason: DisconnectReason::TransportFault(4),
-                })
-                .await;
-            return;
-        }
-        Err(true) => return,
-        Err(false) => {
-            let _ = event_tx
-                .send(InternalEvent::Disconnected {
-                    session: session_id,
-                    reason: DisconnectReason::TimedOut,
-                })
-                .await;
+        Ok(bytes) => bytes,
+        Err(error) => {
+            error.report(&event_tx, session_id, 4).await;
             return;
         }
     };
@@ -1446,7 +1440,7 @@ async fn run_active_ws_session<S>(
     encrypted: bool,
     max_reliable_message: usize,
     max_unreliable_payload: usize,
-    _session_permit: Option<OwnedSemaphorePermit>,
+    session_permit: Option<OwnedSemaphorePermit>,
     mut shutdown_rx: watch::Receiver<bool>,
     event_tx: EventSender,
     rt: Handle,
@@ -1639,35 +1633,21 @@ async fn run_active_ws_session<S>(
 
     // Coordinator: sends bounded RFC 6455 Close frame on local close/shutdown, or flushes
     // tungstenite's auto-queued Close reply on peer-initiated close, then cleans up tasks.
-    let (disconnect_reason, close_cmd) = if let Ok(explicit) = close_rx.try_recv() {
-        (
-            explicit,
-            Some(WriterCloseCmd::SendAndClose(ws_close_frame(explicit))),
-        )
-    } else if *shutdown_rx.borrow() {
-        (
-            DisconnectReason::LocalClose(0),
-            Some(WriterCloseCmd::SendAndClose(ws_close_frame(
-                DisconnectReason::LocalClose(0),
-            ))),
-        )
-    } else {
-        tokio::select! {
-            biased;
-            res = close_rx.recv() => {
-                let reason = res.unwrap_or(DisconnectReason::LocalClose(0));
-                (reason, Some(WriterCloseCmd::SendAndClose(ws_close_frame(reason))))
+    let (disconnect_reason, close_cmd) = tokio::select! {
+        biased;
+        reason = local_close(&mut close_rx, &mut shutdown_rx) => explicit_close(reason),
+        done = sub_tasks.join_next() => {
+            // Drop can wake a lane between polling local_close and joining the task.
+            if let Ok(reason) = close_rx.try_recv() {
+                explicit_close(reason)
+            } else {
+                match done {
+                    Some(Ok((reason, true))) => (reason, Some(WriterCloseCmd::FlushPeerClose)),
+                    Some(Ok((reason, false))) => (reason, None),
+                    _ => (DisconnectReason::TransportFault(16), None),
+                }
             }
-            _ = shutdown_rx.changed() => {
-                let reason = close_rx.try_recv().unwrap_or(DisconnectReason::LocalClose(0));
-                (reason, Some(WriterCloseCmd::SendAndClose(ws_close_frame(reason))))
-            }
-            done = sub_tasks.join_next() => match done {
-                Some(Ok((reason, true))) => (reason, Some(WriterCloseCmd::FlushPeerClose)),
-                Some(Ok((reason, false))) => (reason, None),
-                _ => (DisconnectReason::TransportFault(16), None),
-            },
-        }
+        },
     };
 
     snapshot_slot.close();
@@ -1687,10 +1667,33 @@ async fn run_active_ws_session<S>(
     }
 
     sub_tasks.shutdown().await;
-    let _ = event_tx
-        .send(InternalEvent::Disconnected {
-            session: session_id,
-            reason: disconnect_reason,
-        })
+    event_tx
+        .finish_session(session_permit, session_id, disconnect_reason)
         .await;
+}
+
+fn explicit_close(reason: DisconnectReason) -> (DisconnectReason, Option<WriterCloseCmd>) {
+    (
+        reason,
+        Some(WriterCloseCmd::SendAndClose(ws_close_frame(reason))),
+    )
+}
+
+async fn local_close(
+    close_rx: &mut mpsc::Receiver<DisconnectReason>,
+    shutdown_rx: &mut watch::Receiver<bool>,
+) -> DisconnectReason {
+    if let Ok(reason) = close_rx.try_recv() {
+        return reason;
+    }
+    if *shutdown_rx.borrow() {
+        return close_rx
+            .try_recv()
+            .unwrap_or(DisconnectReason::LocalClose(0));
+    }
+    tokio::select! {
+        biased;
+        reason = close_rx.recv() => reason.unwrap_or(DisconnectReason::LocalClose(0)),
+        _ = shutdown_rx.changed() => close_rx.try_recv().unwrap_or(DisconnectReason::LocalClose(0)),
+    }
 }

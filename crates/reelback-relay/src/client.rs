@@ -581,6 +581,15 @@ impl<D: TransportDriver> RelayClient<D> {
                     payload,
                 });
             }
+            Wire::PostTeleportState(sample) if !self.bootstrapping => {
+                let key = sample.binding.entity;
+                if self.lease(key)? != sample.binding
+                    || self.teleport_epoch(key) != sample.teleport_epoch
+                {
+                    return None;
+                }
+                return self.accept_state(sample);
+            }
             Wire::StateSnapshot(sample) if self.bootstrapping => {
                 let grant = self.lease(sample.binding.entity)?;
                 if sample.binding.authority_epoch > grant.authority_epoch

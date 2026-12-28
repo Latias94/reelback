@@ -154,7 +154,9 @@ test('a paused main thread bounds Fast and MTU messages independently', async ()
   assert.equal(f.of('payload_limits_changed').length, 1);
   f.dispatch('fast_ack');
   f.dispatch('mtu_ack');
-  assert.deepEqual(f.of('message').map(m => hex(m.payload)), ['00', '63']);
+  for (let i = 0; i < 3; ++i) f.dispatch('fast_ack');
+  assert.deepEqual(f.of('message').map(m => hex(m.payload)), ['00','01','02','03','04']);
+  assert.deepEqual(f.of('app_drop'), [{type:'app_drop',count:95}]);
   assert.deepEqual(f.of('payload_limits_changed').map(m => m.maxUnreliable), [99, 0]);
   f.dispatch({ type: 'disconnect', code: 0 });
 });
@@ -607,4 +609,37 @@ test('late stream creation after cancellation closes both halves without notific
   assert.ok(f.streams[1].cancelled && f.streams[1].aborted);
   assert.deepEqual(f.posted, [{type: 'disconnected', kind: 'local_close', code: 7}]);
   assert.equal(f.selfCloses, 1);
+});
+
+
+test('Fast budget expires behind real WT writer pressure and queued socket writes', async () => {
+  const f = fixture(); await f.connected;
+  let release;
+  f.datagrams.write = () => new Promise(resolve => { release = resolve; });
+  const send = () => f.dispatch({type:'send', lane:0, remainingMs:5, payload:bytes('aa').buffer});
+  const first = send(); await settle();
+  const second = send(); f.advance(6); release();
+  await Promise.all([first, second]);
+  assert.deepEqual(f.datagrams.writes, ['20aa']);
+  assert.deepEqual(f.of('tx_ack').map(m => m.delivered).sort(), [false, true]);
+  assert.deepEqual(f.of('app_drop'), [{type:'app_drop', count:1}]);
+  const ws = socketFixture(); ws.feed(wsOk); ws.ws.bufferedAmount = 1 << 20;
+  await ws.dispatch({type:'send', lane:0, remainingMs:5, payload:bytes('aa').buffer});
+  ws.setNow(6); ws.ws.bufferedAmount = 0; ws.tick();
+  assert.deepEqual(ws.writes, [wsRequest]);
+  assert.deepEqual(ws.of('tx_ack'), [{type:'tx_ack',lane:0,bytes:1,delivered:false}]);
+  assert.deepEqual(ws.of('app_drop'), [{type:'app_drop',count:1}]);
+});
+
+test('Fast coalesces only while hidden and respects time spent in IPC', async () => {
+  const f = fixture(); await f.connected;
+  f.dispatch({type:'visibility', hidden:true});
+  f.datagrams.feed('2001'); f.datagrams.feed('2002'); await settle();
+  f.dispatch({type:'visibility', hidden:false});
+  assert.deepEqual(f.of('message').map(m => hex(m.payload)), ['02']);
+  assert.equal(f.of('hidden_coalesced').length, 1);
+  await f.dispatch({type:'send', lane:0, remainingMs:10, postedAtMs:Date.now()-500, payload:bytes('01').buffer});
+  assert.deepEqual(f.datagrams.writes, []);
+  assert.deepEqual(f.of('tx_ack'), [{type:'tx_ack',lane:0,bytes:1,delivered:false}]);
+  assert.equal(f.of('app_drop').length, 1);
 });

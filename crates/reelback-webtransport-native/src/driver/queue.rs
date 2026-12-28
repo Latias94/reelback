@@ -19,6 +19,24 @@ pub(super) struct EventSender {
 }
 
 impl EventSender {
+    // SessionReady already consumed a bounded control credit. Release the active
+    // connection before waiting for the host to drain terminal events.
+    pub(super) async fn finish_session(
+        &self,
+        active: Option<OwnedSemaphorePermit>,
+        session: SessionId,
+        reason: DisconnectReason,
+    ) {
+        drop(active);
+        let _ = self
+            .send(InternalEvent::Disconnected { session, reason })
+            .await;
+    }
+    #[cfg(test)]
+    pub(super) fn available_control(&self) -> usize {
+        self.control.available_permits()
+    }
+
     pub(super) fn channel(config: WebTransportConfig) -> (Self, EventReceiver) {
         let capacity = config.inbound_event_capacity;
         let (tx, rx) = mpsc::channel(capacity);
