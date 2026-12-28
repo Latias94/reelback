@@ -1,34 +1,25 @@
 //! Binary WebSocket three-lane message framing protocol (ADR-0003).
 //!
-//! Every RFC 6455 binary WebSocket message carries exactly one framed Reelback packet:
-//! - `0x01`: Client -> Server handshake
-//!   (`[0x01 | u16_be version | u32_be max_reliable | u32_be max_unreliable | auth_payload...]`)
-//! - `0x02`: Server -> Client handshake accepted
-//!   (`[0x02 | u16_be version | u32_be negotiated_max_reliable | u32_be negotiated_max_unreliable]`)
-//! - `0x03`: Server -> Client handshake rejected (`[0x03 | u16_be reason_code | utf8_reason...]`)
-//! - `0x10`: Application data (`[0x10 | u8 lane | u8 flags | payload...]`)
+//! Handshake frames reuse [`reelback_core::transport_framing::dual_limit`]; this module adds the
+//! WebSocket semantic-lane data frame (`0x10`).
 
 use std::fmt;
 
 use reelback_core::Lane;
+use reelback_core::transport_framing::dual_limit;
 
-/// Current Reelback WebSocket framing protocol version.
-pub const WS_PROTOCOL_VERSION: u16 = 1;
+pub use dual_limit::{
+    HandshakeRequest, HandshakeResponse, MAX_AUTH_PAYLOAD_BYTES,
+    PROTOCOL_VERSION as WS_PROTOCOL_VERSION, TAG_HANDSHAKE_OK as WS_TAG_HANDSHAKE_OK,
+    TAG_HANDSHAKE_REJECT as WS_TAG_HANDSHAKE_REJECT, TAG_HANDSHAKE_REQ as WS_TAG_HANDSHAKE_REQ,
+    encode_handshake_ok, encode_handshake_reject,
+};
 
-/// Frame tag: client -> server handshake.
-pub const WS_TAG_HANDSHAKE_REQ: u8 = 0x01;
-/// Frame tag: server -> client handshake accepted.
-pub const WS_TAG_HANDSHAKE_OK: u8 = 0x02;
-/// Frame tag: server -> client handshake rejected.
-pub const WS_TAG_HANDSHAKE_REJECT: u8 = 0x03;
 /// Frame tag: application semantic-lane payload.
 pub const WS_TAG_DATA: u8 = 0x10;
 
 /// Data frame flag bit 0: payload is a replaceable state snapshot.
 pub const WS_DATA_FLAG_REPLACEABLE_SNAPSHOT: u8 = 0x01;
-
-/// Maximum permitted auth handshake payload length (`16 KiB`).
-pub const MAX_AUTH_PAYLOAD_BYTES: usize = 16 * 1024;
 
 /// WebSocket binary framing error.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -43,6 +34,16 @@ pub enum ProtocolError {
     InvalidLane(u8),
 }
 
+impl From<dual_limit::ProtocolError> for ProtocolError {
+    fn from(err: dual_limit::ProtocolError) -> Self {
+        match err {
+            dual_limit::ProtocolError::MalformedFrame => Self::MalformedFrame,
+            dual_limit::ProtocolError::PayloadTooLarge => Self::PayloadTooLarge,
+            dual_limit::ProtocolError::UnsupportedVersion(v) => Self::UnsupportedVersion(v),
+        }
+    }
+}
+
 impl fmt::Display for ProtocolError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -55,40 +56,6 @@ impl fmt::Display for ProtocolError {
 }
 
 impl std::error::Error for ProtocolError {}
-
-/// Decoded client handshake request.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct HandshakeRequest {
-    /// Protocol version (`1`).
-    pub version: u16,
-    /// Client's maximum accepted reliable message byte length (`Lane::ReliableBulk`/`Ordered`).
-    pub max_reliable_message: u32,
-    /// Client's maximum accepted fast-lane message byte length (`Lane::UnreliableFast`).
-    pub max_unreliable_payload: u32,
-    /// Opaque auth token passed to `AuthHook::authenticate`.
-    pub auth_payload: Vec<u8>,
-}
-
-/// Decoded server handshake response.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum HandshakeResponse {
-    /// Server accepted the connection and negotiated symmetric lane ceilings.
-    Accepted {
-        /// Negotiated protocol version.
-        version: u16,
-        /// Negotiated maximum reliable message byte length.
-        max_reliable_message: u32,
-        /// Negotiated maximum fast-lane payload byte length.
-        max_unreliable_payload: u32,
-    },
-    /// Server rejected authentication.
-    Rejected {
-        /// Game-specific rejection status code from `AuthHook`.
-        reason_code: u16,
-        /// Optional UTF-8 diagnostic.
-        reason: String,
-    },
-}
 
 /// Decoded semantic data frame.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -107,147 +74,18 @@ pub fn encode_handshake_request(
     max_unreliable_payload: u32,
     auth_payload: &[u8],
 ) -> Result<Vec<u8>, ProtocolError> {
-    if max_reliable_message == 0 || max_unreliable_payload == 0 {
-        return Err(ProtocolError::MalformedFrame);
-    }
-    if auth_payload.len() > MAX_AUTH_PAYLOAD_BYTES {
-        return Err(ProtocolError::PayloadTooLarge);
-    }
-    let mut out = Vec::with_capacity(11 + auth_payload.len());
-    out.push(WS_TAG_HANDSHAKE_REQ);
-    out.extend_from_slice(&WS_PROTOCOL_VERSION.to_be_bytes());
-    out.extend_from_slice(&max_reliable_message.to_be_bytes());
-    out.extend_from_slice(&max_unreliable_payload.to_be_bytes());
-    out.extend_from_slice(auth_payload);
-    Ok(out)
+    dual_limit::encode_handshake_request(max_reliable_message, max_unreliable_payload, auth_payload)
+        .map_err(Into::into)
 }
 
 /// Decodes a client handshake request from a binary WebSocket message.
 pub fn decode_handshake_request(raw: &[u8]) -> Result<HandshakeRequest, ProtocolError> {
-    let Some((&tag, rest)) = raw.split_first() else {
-        return Err(ProtocolError::MalformedFrame);
-    };
-    if tag != WS_TAG_HANDSHAKE_REQ {
-        return Err(ProtocolError::MalformedFrame);
-    }
-    let ver_arr: [u8; 2] = rest
-        .get(0..2)
-        .and_then(|s| s.try_into().ok())
-        .ok_or(ProtocolError::MalformedFrame)?;
-    let ver = u16::from_be_bytes(ver_arr);
-    if ver != WS_PROTOCOL_VERSION {
-        return Err(ProtocolError::UnsupportedVersion(ver));
-    }
-    let max_rel_arr: [u8; 4] = rest
-        .get(2..6)
-        .and_then(|s| s.try_into().ok())
-        .ok_or(ProtocolError::MalformedFrame)?;
-    let max_reliable_message = u32::from_be_bytes(max_rel_arr);
-    let max_unrel_arr: [u8; 4] = rest
-        .get(6..10)
-        .and_then(|s| s.try_into().ok())
-        .ok_or(ProtocolError::MalformedFrame)?;
-    let max_unreliable_payload = u32::from_be_bytes(max_unrel_arr);
-    if max_reliable_message == 0 || max_unreliable_payload == 0 {
-        return Err(ProtocolError::MalformedFrame);
-    }
-    let auth = rest.get(10..).ok_or(ProtocolError::MalformedFrame)?;
-    if auth.len() > MAX_AUTH_PAYLOAD_BYTES {
-        return Err(ProtocolError::PayloadTooLarge);
-    }
-    Ok(HandshakeRequest {
-        version: ver,
-        max_reliable_message,
-        max_unreliable_payload,
-        auth_payload: auth.to_vec(),
-    })
-}
-
-/// Encodes a server handshake acceptance binary WebSocket frame.
-#[must_use]
-pub fn encode_handshake_ok(max_reliable_message: u32, max_unreliable_payload: u32) -> Vec<u8> {
-    let mut out = Vec::with_capacity(11);
-    out.push(WS_TAG_HANDSHAKE_OK);
-    out.extend_from_slice(&WS_PROTOCOL_VERSION.to_be_bytes());
-    out.extend_from_slice(&max_reliable_message.to_be_bytes());
-    out.extend_from_slice(&max_unreliable_payload.to_be_bytes());
-    out
-}
-
-const MAX_REASON_BYTES: usize = 256;
-
-/// Encodes a server handshake rejection binary WebSocket frame.
-#[must_use]
-pub fn encode_handshake_reject(reason_code: u16, reason: &str) -> Vec<u8> {
-    let mut end = reason.len().min(MAX_REASON_BYTES);
-    while end > 0 && !reason.is_char_boundary(end) {
-        end -= 1;
-    }
-    let truncated = reason.as_bytes().get(..end).unwrap_or(b"");
-    let mut out = Vec::with_capacity(3 + truncated.len());
-    out.push(WS_TAG_HANDSHAKE_REJECT);
-    out.extend_from_slice(&reason_code.to_be_bytes());
-    out.extend_from_slice(truncated);
-    out
+    dual_limit::decode_handshake_request(raw).map_err(Into::into)
 }
 
 /// Decodes a server handshake response from a binary WebSocket message.
 pub fn decode_handshake_response(raw: &[u8]) -> Result<HandshakeResponse, ProtocolError> {
-    let Some((&tag, rest)) = raw.split_first() else {
-        return Err(ProtocolError::MalformedFrame);
-    };
-    match tag {
-        WS_TAG_HANDSHAKE_OK => {
-            if rest.len() != 10 {
-                return Err(ProtocolError::MalformedFrame);
-            }
-            let ver_arr: [u8; 2] = rest
-                .get(0..2)
-                .and_then(|s| s.try_into().ok())
-                .ok_or(ProtocolError::MalformedFrame)?;
-            let ver = u16::from_be_bytes(ver_arr);
-            if ver != WS_PROTOCOL_VERSION {
-                return Err(ProtocolError::UnsupportedVersion(ver));
-            }
-            let max_rel_arr: [u8; 4] = rest
-                .get(2..6)
-                .and_then(|s| s.try_into().ok())
-                .ok_or(ProtocolError::MalformedFrame)?;
-            let max_rel = u32::from_be_bytes(max_rel_arr);
-            let max_unrel_arr: [u8; 4] = rest
-                .get(6..10)
-                .and_then(|s| s.try_into().ok())
-                .ok_or(ProtocolError::MalformedFrame)?;
-            let max_unrel = u32::from_be_bytes(max_unrel_arr);
-            if max_rel == 0 || max_unrel == 0 {
-                return Err(ProtocolError::MalformedFrame);
-            }
-            Ok(HandshakeResponse::Accepted {
-                version: ver,
-                max_reliable_message: max_rel,
-                max_unreliable_payload: max_unrel,
-            })
-        }
-        WS_TAG_HANDSHAKE_REJECT => {
-            let code_arr: [u8; 2] = rest
-                .get(0..2)
-                .and_then(|s| s.try_into().ok())
-                .ok_or(ProtocolError::MalformedFrame)?;
-            let reason_code = u16::from_be_bytes(code_arr);
-            let reason_slice = rest.get(2..).ok_or(ProtocolError::MalformedFrame)?;
-            if reason_slice.len() > MAX_REASON_BYTES {
-                return Err(ProtocolError::MalformedFrame);
-            }
-            let reason = std::str::from_utf8(reason_slice)
-                .map_err(|_| ProtocolError::MalformedFrame)?
-                .to_owned();
-            Ok(HandshakeResponse::Rejected {
-                reason_code,
-                reason,
-            })
-        }
-        _ => Err(ProtocolError::MalformedFrame),
-    }
+    dual_limit::decode_handshake_response(raw).map_err(Into::into)
 }
 
 /// Encodes a semantic lane application payload into a binary WebSocket frame.
@@ -292,7 +130,6 @@ pub fn decode_data_frame(
         2 => Lane::ReliableOrdered,
         other => return Err(ProtocolError::InvalidLane(other)),
     };
-    // Reject unknown reserved flag bits.
     if (flags & !WS_DATA_FLAG_REPLACEABLE_SNAPSHOT) != 0 {
         return Err(ProtocolError::MalformedFrame);
     }
@@ -351,7 +188,6 @@ mod tests {
             })
         );
 
-        // Fast lane may exceed `max_reliable_message` when `max_unreliable_payload > max_reliable_message`.
         let frame = encode_data_frame(Lane::UnreliableFast, true, &[0xAB; 800], 1200).ok();
         let dec = frame
             .as_deref()

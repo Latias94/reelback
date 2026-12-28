@@ -136,13 +136,14 @@ pub use reelback_core::{
     AuthoritativeEffects, AuthoritativePatch, BULK_CHUNK_HEADER_BYTES, BulkChunkConfig,
     BulkChunkSender, BulkError, BulkReassembler, ClientEventRef, ClosureAuthoritativePatch,
     CompletedBulkTransfer, ComponentUpdate, ConfirmationCut, ConfirmationCutEntry,
-    CorrectionOutcome, CorrectionPlan, DistanceSendRatePolicy, DriverKey, EffectfulBackend,
-    EgressBudgetConfig, EgressBudgetStatus, EntityKey, EntityMap, EntityMapError, EntityResolver,
-    InputAckPolicy, InterpolationClock, PredictedSpawns, ReconcileSample, RemoteInputError,
-    RenderTime, ReplayRecordRef, SessionError, SimulationPass, SpatialGridConfig, SpatialGridError,
-    SpatialGridInterest, SpatialPos, SpawnError, SpawnKey, StepContext, TransportError,
-    WIRE_TAG_CONFIRMATION_CUT, WIRE_TAG_SCOPE_EPOCH, WIRE_TAG_STATE_BATCH_WITH_INPUT_ACK,
-    decode_typed_app_message, encode_bulk_chunks, patch_clearing_effects, patch_keeping_effects,
+    ConfirmationCutPlan, CorrectionOutcome, CorrectionPlan, DistanceSendRatePolicy, DriverKey,
+    EffectfulBackend, EgressBudgetConfig, EgressBudgetStatus, EntityKey, EntityMap, EntityMapError,
+    EntityResolver, InputAckPolicy, InterpolationClock, PredictedSpawns, ReconcileSample,
+    RemoteInputError, RenderTime, ReplayRecordRef, SessionError, SimulationPass, SpatialGridConfig,
+    SpatialGridError, SpatialGridInterest, SpatialPos, SpawnError, SpawnKey, StepContext,
+    TransportError, WIRE_TAG_CONFIRMATION_CUT, WIRE_TAG_SCOPE_EPOCH,
+    WIRE_TAG_STATE_BATCH_WITH_INPUT_ACK, decode_typed_app_message, encode_bulk_chunks,
+    patch_clearing_effects, patch_keeping_effects,
 };
 pub use reelback_wire as wire;
 pub use reelback_wire::ReplicatedEnum;

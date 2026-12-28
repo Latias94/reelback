@@ -90,7 +90,6 @@ name = "reelback-simnet"
 version = "0.1.0"
 dependencies = [
  "reelback-core",
- "reelback-wire",
 ]
 
 [[package]]

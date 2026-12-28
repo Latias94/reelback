@@ -96,12 +96,12 @@ struct ModeBDriver;
 
 impl BaryxSimDriver3d for ModeBDriver {
     type Input = i8;
-    type ExtraSnapshot = ();
 
     fn step_world(
-        &mut self,
+        &self,
         world: &mut World3d,
         entities: &BTreeMap<EntityKey, BodyId>,
+        _extra: &mut (),
         _frame: BeforeFrame,
         dt: f32,
         inputs: &[Self::Input],
@@ -114,12 +114,6 @@ impl BaryxSimDriver3d for ModeBDriver {
             let _ = world.apply_force(id, Vec3::new(push, 0.0, 0.0));
         }
         world.step(dt)
-    }
-
-    fn capture_extra(&self, _slot: &mut Option<Self::ExtraSnapshot>) {}
-
-    fn restore_extra(&mut self, _snapshot: &Self::ExtraSnapshot) -> Result<(), PhysicsError> {
-        Ok(())
     }
 }
 
@@ -542,7 +536,7 @@ fn e2e_multipart_confirmation_cut_residual_dropped_ack_and_baseline_missing_reco
             },
             cli_epochs,
         ) {
-            assert!(cli_sess.record_authoritative_cut_for_scope(scope, m_tick));
+            assert!(cli_sess.record_authoritative_cut(scope, m_tick));
             if let Some(batch) = cli_staged.remove(&(scope, m_tick)) {
                 for (ent, w, sleep_flag) in batch {
                     let qs = unpack_dyadic_i64_words(&w);
@@ -573,7 +567,11 @@ fn e2e_multipart_confirmation_cut_residual_dropped_ack_and_baseline_missing_reco
                 }
             }
             let d = cli_host.state_digest().unwrap();
-            assert!(cli_sess.confirm_authoritative_reconciled_for_scope(scope, m_tick, Some(d)));
+            assert!(cli_sess.confirm_authoritative_reconciled(
+                scope,
+                m_tick,
+                reelback_core::AuthoritativeDigest::Corrected(d),
+            ));
         }
         Ok(true)
     };

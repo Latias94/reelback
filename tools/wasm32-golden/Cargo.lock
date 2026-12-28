@@ -171,7 +171,6 @@ dependencies = [
  "baryx-vehicle",
  "blake3",
  "reelback-core",
- "reelback-wire",
  "verim",
 ]
 

@@ -27,6 +27,8 @@ pub struct PredictedPose {
     pub linear_velocity_mps: [f32; 3],
     /// Angular velocity in radians per second for host simulation.
     pub angular_velocity_rps: [f32; 3],
+    /// Whether the physics body is sleeping at this pose.
+    pub sleeping: bool,
 }
 
 /// Reconciliation decision and the remaining render-space translation.
@@ -88,49 +90,26 @@ impl PredictedEntityController {
         }
     }
 
-    /// Compares locally predicted and authoritative poses for the same simulation tick.
-    /// Call once per correction. A deadband match preserves any previous visual offset.
+    /// Classifies and commits one authoritative pose for `auth_tick` in a single step.
+    ///
+    /// Returns [`CorrectionOutcome::Duplicate`] or [`CorrectionOutcome::Stale`] without mutating
+    /// presentation state if `auth_tick` is not strictly newer than [`Self::last_authoritative_tick`].
     #[must_use]
-    pub fn evaluate_authoritative(
+    pub fn evaluate(
         &mut self,
         auth_tick: CompletedTick,
         predicted: &PredictedPose,
         authoritative: &PredictedPose,
-    ) -> PredictedCorrectionResult {
-        self.evaluate_authoritative_with_sleep(auth_tick, predicted, authoritative, false, false)
+    ) -> CorrectionOutcome {
+        let plan = self.classify(predicted, authoritative);
+        self.commit_correction(auth_tick, plan)
     }
-    /// Compares poses and sleep transitions for a completed tick.
-    #[must_use]
-    pub fn evaluate_authoritative_with_sleep(
-        &mut self,
-        auth_tick: CompletedTick,
-        predicted: &PredictedPose,
-        authoritative: &PredictedPose,
-        local_sleeping: bool,
-        authoritative_sleeping: bool,
-    ) -> PredictedCorrectionResult {
-        let plan = self.classify(
-            predicted,
-            authoritative,
-            local_sleeping,
-            authoritative_sleeping,
-        );
-        match self.commit_correction(auth_tick, plan) {
-            CorrectionOutcome::Applied(r) => r,
-            _ => PredictedCorrectionResult {
-                zone: ReconcileZone::SkipNoOp,
-                should_hard_rollback: false,
-                visual_offset_m: self.visual_offset_m(),
-            },
-        }
-    }
-    /// Evaluates a correction without changing the presentation state.
+
+    /// Evaluates a correction without changing presentation state.
     pub fn classify(
         &self,
         predicted: &PredictedPose,
         authoritative: &PredictedPose,
-        local_sleeping: bool,
-        authoritative_sleeping: bool,
     ) -> CorrectionPlan {
         let delta = difference(predicted.position_m, authoritative.position_m);
         let velocity = difference(
@@ -143,8 +122,8 @@ impl PredictedEntityController {
         );
         let sample = ReconcileSample {
             is_locally_owned: true,
-            local_sleeping,
-            authoritative_sleeping,
+            local_sleeping: predicted.sleeping,
+            authoritative_sleeping: authoritative.sleeping,
             pos_err_m: length(delta) as f32,
             rot_err_rad: rotation_distance(predicted.rotation_xyzw, authoritative.rotation_xyzw),
             lin_vel_err_mps: length(velocity) as f32,

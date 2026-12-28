@@ -392,12 +392,18 @@ fn room_honors_component_override_and_entity_default_under_tight_mtu() {
 
 #[test]
 fn prediction_deadband_decay_rollback_and_teleport_are_render_only() {
+    use reelback_core::CorrectionOutcome;
+    let applied = |out: CorrectionOutcome| match out {
+        CorrectionOutcome::Applied(r) => r,
+        other => panic!("expected Applied, got {other:?}"),
+    };
     let mut controller = PredictedEntityController::new(ReconcileThresholds::default(), 0.1, 2.0);
     let auth = PredictedPose {
         position_m: [1.0e8, 0.0, 0.0],
         rotation_xyzw: [0.0, 0.0, 0.0, 1.0],
         linear_velocity_mps: [0.0; 3],
         angular_velocity_rps: [0.0; 3],
+        sleeping: false,
     };
     let mut predicted = PredictedPose {
         rotation_xyzw: [0.0, 0.0, 0.0, -1.0],
@@ -405,54 +411,46 @@ fn prediction_deadband_decay_rollback_and_teleport_are_render_only() {
     };
     predicted.position_m[0] += 0.001;
     let mut sleeping = PredictedEntityController::new(ReconcileThresholds::default(), 0.1, 2.0);
-    let wake =
-        sleeping.evaluate_authoritative_with_sleep(CompletedTick(1), &auth, &auth, true, false);
+    let sleeping_pose = PredictedPose {
+        sleeping: true,
+        ..auth
+    };
+    let wake = applied(sleeping.evaluate(CompletedTick(1), &sleeping_pose, &auth));
     assert_eq!(wake.zone, ReconcileZone::SoftReconcile);
-    let skip = controller.evaluate_authoritative(CompletedTick(1), &predicted, &auth);
+    let skip = applied(controller.evaluate(CompletedTick(1), &predicted, &auth));
     assert_eq!(skip.zone, ReconcileZone::SkipNoOp);
     assert_eq!(skip.visual_offset_m, [0.0; 3]);
     predicted.position_m[0] = auth.position_m[0] - 0.0625;
-    let soft = controller.evaluate_authoritative(CompletedTick(2), &predicted, &auth);
+    let soft = applied(controller.evaluate(CompletedTick(2), &predicted, &auth));
     assert_eq!(soft.zone, ReconcileZone::SoftReconcile);
     assert!(!soft.should_hard_rollback);
     assert_eq!(soft.visual_offset_m, [-0.0625, 0.0, 0.0]);
     let offset = controller.step_visual_offset(0.016, [1.0, 0.0, 0.0]);
     assert!(offset[0] > -0.0625 && offset[0] < 0.0);
     assert_eq!(
-        controller
-            .evaluate_authoritative(CompletedTick(3), &auth, &auth)
-            .visual_offset_m,
+        applied(controller.evaluate(CompletedTick(3), &auth, &auth)).visual_offset_m,
         offset
     );
     predicted.position_m[0] = auth.position_m[0] + 0.5;
-    let hard = controller.evaluate_authoritative(CompletedTick(4), &predicted, &auth);
+    let hard = applied(controller.evaluate(CompletedTick(4), &predicted, &auth));
     assert_eq!(hard.zone, ReconcileZone::HardRollback);
     assert!(hard.should_hard_rollback);
     assert_eq!(hard.visual_offset_m[0], offset[0] + 0.5);
     predicted.position_m[0] += 4.0;
     assert_eq!(
-        controller
-            .evaluate_authoritative(CompletedTick(5), &predicted, &auth)
-            .visual_offset_m,
+        applied(controller.evaluate(CompletedTick(5), &predicted, &auth)).visual_offset_m,
         [0.0; 3]
     );
     predicted = auth;
     predicted.linear_velocity_mps[1] = 0.1;
     assert_eq!(
-        controller
-            .evaluate_authoritative(CompletedTick(6), &predicted, &auth)
-            .zone,
+        applied(controller.evaluate(CompletedTick(6), &predicted, &auth)).zone,
         ReconcileZone::SoftReconcile
     );
     predicted = auth;
     predicted.rotation_xyzw = [0.0, 0.0, 0.2, 0.9797959];
-    assert!(
-        controller
-            .evaluate_authoritative(CompletedTick(7), &predicted, &auth)
-            .should_hard_rollback
-    );
-    use reelback_core::CorrectionOutcome;
-    let plan = controller.classify(&predicted, &auth, false, false);
+    assert!(applied(controller.evaluate(CompletedTick(7), &predicted, &auth)).should_hard_rollback);
+    let plan = controller.classify(&predicted, &auth);
     assert_eq!(controller.last_authoritative_tick(), Some(CompletedTick(7)));
     let previous = controller.visual_offset_m();
     assert_eq!(
@@ -460,7 +458,15 @@ fn prediction_deadband_decay_rollback_and_teleport_are_render_only() {
         CorrectionOutcome::Duplicate
     );
     assert_eq!(
+        controller.evaluate(CompletedTick(7), &predicted, &auth),
+        CorrectionOutcome::Duplicate
+    );
+    assert_eq!(
         controller.commit_correction(CompletedTick(3), plan),
+        CorrectionOutcome::Stale
+    );
+    assert_eq!(
+        controller.evaluate(CompletedTick(3), &predicted, &auth),
         CorrectionOutcome::Stale
     );
     assert_eq!(previous, controller.visual_offset_m());

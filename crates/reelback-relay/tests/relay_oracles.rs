@@ -676,7 +676,7 @@ fn mode_c_codex_p1_transport_mux_rebind_reject_same_tick_pull_and_zero_time_budg
     // P1-6: Exhaust 0.5m budget at dt==0, then hand entity to Peer 2 at the exact same timestamp ->
     // ownership transfer MUST NOT refill kinematic_budget_m!
     let mut table = reelback_core::RelayAuthorityTable::new(cfg, PeerId(1)).unwrap();
-    table.join_peer(PeerId(2));
+    table.join_peer(PeerId(2), BeforeFrame::ZERO);
     table
         .register_entity(ent, PeerId(1), BeforeFrame(1), Some([0.0, 0.0, 0.0]), now)
         .unwrap();
@@ -1794,7 +1794,7 @@ mod scripted {
         }
         // Call directly so tick's expiry sweep cannot hide a quota error in self-renewal.
         let mut table = reelback_core::RelayAuthorityTable::new(config, PeerId(1)).unwrap();
-        table.join_peer(PeerId(2));
+        table.join_peer(PeerId(2), BeforeFrame::ZERO);
         let now = Timestamp::from_micros(10);
         table
             .register_entity(entity, PeerId(1), BeforeFrame(1), None, now)
@@ -2076,7 +2076,7 @@ mod scripted {
         };
         let valid = encode_relay_message(&pull([1.0, 0.0, 0.0])).unwrap();
         let mut table = reelback_core::RelayAuthorityTable::new(config, PeerId(1)).unwrap();
-        table.join_peer(PeerId(2));
+        table.join_peer(PeerId(2), BeforeFrame::ZERO);
         table
             .register_entity(entity, PeerId(1), BeforeFrame(1), None, Timestamp::ZERO)
             .unwrap();
@@ -3002,8 +3002,8 @@ fn maximum_pull_ttl_and_bounded_incarnation_tombstones() {
         ..Default::default()
     };
     let mut table = reelback_core::RelayAuthorityTable::new(config, PeerId(1)).unwrap();
-    table.join_peer(PeerId(2));
-    table.join_peer(PeerId(3));
+    table.join_peer(PeerId(2), BeforeFrame::ZERO);
+    table.join_peer(PeerId(3), BeforeFrame::ZERO);
     let key = |inc| EntityKey::new(NetworkEntityId::new(8).unwrap(), inc);
     let now = Timestamp::from_micros(1);
     let tick = BeforeFrame(0);

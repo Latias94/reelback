@@ -332,7 +332,8 @@ and idiomatic Rust abstractions across Mode A, Mode B, and Mode C:
   optimistic client spawns with `PredictedSpawns<K>`.
 - **Per-entity `SyncTier`, Mode B `ConfirmationCut`, patches & effectful simulation**: Assign
   `SyncTier::Predicted`, `Interpolated`, or `DeterministicSpawnOnly` per entity; use
-  `ServerRoom::bump_scope_epoch` + `send_confirmation_cut` with `ClientRoomEvent::ConfirmationCutReady`
+  `ServerRoom::bump_scope_epoch` + `prepare_confirmation_cut` / `drive_confirmation_cut` with
+  `ClientRoomEvent::ConfirmationCutReady`
   and `ClientRoom::rewind_confirmation_cuts` for bounded multi-part (`1..=64`) Mode B tick cuts
   passing `ViewMask` into `ReplicationBridge::apply_component_words`; use
   `PredictedEntityController::classify` + `commit_correction` for presentation smoothing,
@@ -344,12 +345,13 @@ and idiomatic Rust abstractions across Mode A, Mode B, and Mode C:
 - **Typed `TransportMux`, turnkey rooms, bulk chunking, zero-copy replay & hardened UDP**:
   - `TransportMux`: Mount concrete drivers via `mux.mount(driver) -> DriverKey<D>` for typed
     `driver_ref` / `driver_mut` access and `register_outbound_session_for(key, local_session)`.
-  - Mode A: `ArenaRoom<D, B, P, E = ()>` bundles `RollbackSession` + `TransportDriver` +
-    timeline-isolated `InputAck` + basis-tagged `WIRE_TAG_ARENA_DIGEST` comparison, three-lane
-    `send_app_message` / `ArenaRoomEvent::AppMessageReceived`, pluggable `TelemetrySink`
-    (`advance_local_frame_with_telemetry`), `export_confirmed_portable_checkpoint`, and atomic
-    `ArenaRoom::resume_from_checkpoint`; pair multi-megabyte `RBBX` checkpoints (`4 MiB` envelope)
-    with `#![no_std]` `BulkChunkSender` / `BulkReassembler` (`BulkChunkConfig::from_payload_limits`)
+  - Mode A: `ArenaRoom<D, B, P, E = (), T = NoopTelemetrySink>` bundles `RollbackSession` +
+    `TransportDriver` + timeline-isolated `InputAck` + basis-tagged `WIRE_TAG_ARENA_DIGEST`
+    comparison, three-lane `send_app_message` / `ArenaRoomEvent::AppMessageReceived`, built-in
+    pluggable `TelemetrySink` (`ArenaRoom::with_telemetry`), `export_confirmed_portable_checkpoint`,
+    and atomic `ArenaRoom::resume_from_checkpoint`; pair multi-megabyte `RBBX` checkpoints (`4 MiB`
+    envelope) with `#![no_std]` `BulkChunkSender` / `BulkReassembler`
+    (`BulkChunkConfig::from_payload_limits`)
     to stream cleanly over `256 KiB` transport limits. `ReplayRecorder::into_bytes` /
     `ReplayPlayer::record_ref` (`RBRPLY01`) provide zero-copy `#![no_std]` BLAKE3-authenticated
     replays with keyframe seeking.

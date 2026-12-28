@@ -70,22 +70,17 @@ struct BenchPhysicsDriver;
 
 impl BaryxSimDriver3d for BenchPhysicsDriver {
     type Input = ();
-    type ExtraSnapshot = ();
 
     fn step_world(
-        &mut self,
+        &self,
         world: &mut World3d,
         _entities: &BTreeMap<EntityKey, BodyId>,
+        _extra: &mut (),
         _frame: BeforeFrame,
         dt: f32,
         _inputs: &[Self::Input],
     ) -> Result<(), PhysicsError> {
         world.step(dt)
-    }
-
-    fn capture_extra(&self, _slot: &mut Option<Self::ExtraSnapshot>) {}
-    fn restore_extra(&mut self, _snapshot: &Self::ExtraSnapshot) -> Result<(), PhysicsError> {
-        Ok(())
     }
 }
 
@@ -383,7 +378,7 @@ fn main() {
                     is_occluder: i % 16 == 0,
                 });
             }
-            ring.push_frame(CompletedTick(t), vols);
+            ring.try_push_frame(CompletedTick(t), vols).unwrap();
         }
         let query = LagCompQuery {
             shooter: PeerId(1),

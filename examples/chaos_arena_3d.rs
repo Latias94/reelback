@@ -20,7 +20,9 @@ use baryx_3d::{
 use baryx_character::{CharacterSettings3d, CharacterVirtual3d, UpdateSettings};
 use baryx_vehicle::{VehicleController3d, VehicleDesc3d, VehicleInput, WheelDesc3d};
 use reelback::RoomPreset;
-use reelback::baryx::{BaryxCapacityParity, BaryxError, BaryxHost3d, BaryxSimDriver3d};
+use reelback::baryx::{
+    BaryxCapacityParity, BaryxError, BaryxHost3d, BaryxRollbackExtra3d, BaryxSimDriver3d,
+};
 use reelback::core::{
     BeforeFrame, CheckpointAnchor, CheckpointDelayPolicy, ChecksumBasis, CompletedTick,
     DeterminismDiagnostics, EntityKey, FastAckMessage, InputBundleLimits, Lane, NetworkEntityId,
@@ -43,14 +45,16 @@ struct ChaosInput {
     move_z: i8,
 }
 
-struct ChaosArenaDriver {
+struct ChaosArenaExtra {
     character: CharacterVirtual3d,
     vehicle: VehicleController3d,
     commands: CommandBuffer3d,
 }
 
+struct ChaosArenaDriver;
+
 impl ChaosArenaDriver {
-    fn build_world() -> BaryxHost3d<Self> {
+    fn build_world() -> BaryxHost3d<Self, ChaosArenaExtra> {
         let mut world = World3d::new();
         let floor = world
             .create_body(BodyDesc3d::static_at(Vec3::ZERO))
@@ -88,9 +92,10 @@ impl ChaosArenaDriver {
             CharacterVirtual3d::new(CharacterSettings3d::default(), Vec3::new(6.0, 1.2, 0.0))
                 .unwrap();
 
-        let mut host = BaryxHost3d::new(
+        let mut host = BaryxHost3d::with_extra(
             world,
-            Self {
+            Self,
+            ChaosArenaExtra {
                 character,
                 vehicle,
                 commands: CommandBuffer3d::default(),
@@ -129,14 +134,14 @@ impl ChaosArenaDriver {
     }
 }
 
-impl BaryxSimDriver3d for ChaosArenaDriver {
+impl BaryxSimDriver3d<ChaosArenaExtra> for ChaosArenaDriver {
     type Input = ChaosInput;
-    type ExtraSnapshot = Vec<u8>;
 
     fn step_world(
-        &mut self,
+        &self,
         world: &mut World3d,
         _entities: &BTreeMap<EntityKey, BodyId>,
+        extra: &mut ChaosArenaExtra,
         frame: BeforeFrame,
         dt: f32,
         inputs: &[Self::Input],
@@ -145,40 +150,56 @@ impl BaryxSimDriver3d for ChaosArenaDriver {
         let p1 = inputs.get(1).copied().unwrap_or_default();
 
         world.sync_queries()?;
-        self.character.set_relative_velocity(Vec3::new(
+        extra.character.set_relative_velocity(Vec3::new(
             f32::from(p1.move_x) * 0.08,
             0.0,
             f32::from(p1.move_z) * 0.08,
         ))?;
-        self.commands.clear(frame.get());
-        self.character.extended_update(
+        extra.commands.clear(frame.get());
+        extra.character.extended_update(
             dt,
             Vec3::new(0.0, -9.81, 0.0),
             UpdateSettings::default(),
             &world.query_view()?,
-            &mut self.commands,
+            &mut extra.commands,
         )?;
-        world.apply_batch_ordered(core::slice::from_mut(&mut self.commands))?;
+        world.apply_batch_ordered(core::slice::from_mut(&mut extra.commands))?;
 
         let vin = VehicleInput {
             throttle: f32::from(p0.throttle) * 0.01,
             steer: f32::from(p0.steer) * 0.01,
             ..VehicleInput::default()
         };
-        self.vehicle.prepare_step(world, dt, vin)?;
+        extra.vehicle.prepare_step(world, dt, vin)?;
         world.step(dt)
     }
 
-    fn capture_extra(&self, slot: &mut Option<Self::ExtraSnapshot>) {
+    fn register_custom_constraints(
+        &self,
+        extra: &ChaosArenaExtra,
+        registry: &mut baryx_3d::CustomConstraintRegistry3d,
+    ) -> Result<(), PhysicsError> {
+        extra.vehicle.register_codec(registry)
+    }
+}
+
+impl BaryxRollbackExtra3d for ChaosArenaExtra {
+    type Snapshot = Vec<u8>;
+
+    fn on_shift_origin(&mut self, delta: Vec3) -> Result<(), PhysicsError> {
+        self.character.shift_origin(delta)
+    }
+
+    fn capture(&self, slot: &mut Option<Self::Snapshot>) {
         let buf = slot.get_or_insert_with(Vec::new);
         self.character.capture_state(buf);
     }
 
-    fn restore_extra(&mut self, snapshot: &Self::ExtraSnapshot) -> Result<(), PhysicsError> {
+    fn restore(&mut self, snapshot: &Self::Snapshot) -> Result<(), PhysicsError> {
         self.character.restore_state(snapshot)
     }
 
-    fn extra_digest(&self) -> Option<[u8; 32]> {
+    fn digest(&self) -> Option<[u8; 32]> {
         let mut raw = Vec::new();
         self.character.capture_state(&mut raw);
         let mut h = blake3::Hasher::new();
@@ -187,12 +208,12 @@ impl BaryxSimDriver3d for ChaosArenaDriver {
         Some(*h.finalize().as_bytes())
     }
 
-    fn encode_extra(&self, out: &mut Vec<u8>) -> Result<(), BaryxError> {
+    fn encode(&self, out: &mut Vec<u8>) -> Result<(), BaryxError> {
         self.character.capture_state(out);
         Ok(())
     }
 
-    fn decode_extra(&mut self, bytes: &[u8]) -> Result<(), BaryxError> {
+    fn decode(&mut self, bytes: &[u8]) -> Result<(), BaryxError> {
         self.character.restore_state(bytes)?;
         Ok(())
     }

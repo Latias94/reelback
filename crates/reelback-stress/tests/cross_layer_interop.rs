@@ -19,12 +19,12 @@ use reelback_udp::{UdpClientCore, UdpConfig, UdpPeerAddr, UdpPsk, UdpServerCore}
 struct StaticDriver;
 impl BaryxSimDriver3d for StaticDriver {
     type Input = u32;
-    type ExtraSnapshot = ();
 
     fn step_world(
-        &mut self,
+        &self,
         world: &mut World3d,
         _entities: &BTreeMap<EntityKey, BodyId>,
+        _extra: &mut (),
         _frame: BeforeFrame,
         dt: f32,
         _inputs: &[Self::Input],
@@ -74,7 +74,7 @@ fn presets_core_and_baryx_share_identical_default_reconcile_thresholds() {
 
 #[test]
 fn oversized_baryx_checkpoint_streams_over_default_udp_limits_via_bulk_chunker_and_arena_room() {
-    // Build a realistic > 256 KiB RBBX3D01 checkpoint (exceeding UdpConfig default 256 KiB cap)
+    // Build a realistic > 256 KiB RBBX3D02 checkpoint (exceeding UdpConfig default 256 KiB cap)
     // and stream it end-to-end across ArenaRoom::send_app_message(Lane::ReliableBulk) + UdpServerCore/UdpClientCore!
     let mut src_host = BaryxHost3d::new(World3d::new(), StaticDriver, 1.0 / 60.0);
     for i in 1..=1600u64 {
@@ -189,7 +189,7 @@ fn oversized_baryx_checkpoint_streams_over_default_udp_limits_via_bulk_chunker_a
     // Chunked transfer works BEFORE bind_peer_player (AwaitingBinding hot-join workflow!).
     let limits = server_room.driver_mut().payload_limits(s_sid).unwrap();
     let chunk_cfg = BulkChunkConfig::from_payload_limits(limits);
-    let mut sender = BulkChunkSender::new(1, &ckpt_bytes, chunk_cfg.max_chunk_wire_bytes).unwrap();
+    let mut sender = BulkChunkSender::new(1, &ckpt_bytes, chunk_cfg).unwrap();
     assert!(sender.total_chunks() >= 2);
     let mut reassembler = BulkReassembler::new(chunk_cfg).unwrap();
     let mut frame_buf = Vec::new();
@@ -244,4 +244,115 @@ fn oversized_baryx_checkpoint_streams_over_default_udp_limits_via_bulk_chunker_a
         src_host.state_digest().unwrap()
     );
     let _ = NoopTelemetrySink;
+}
+
+#[test]
+fn udp_reordered_concurrent_bulk_transfers_respect_logical_reassembly_budget() {
+    use reelback::wire::DecodeBudget;
+    use reelback_core::{OutboundMessage, TransportEvent};
+
+    // Each bulk payload is 4 KiB (split into >= 4 UDP fragments). Set a tight reassembly ceiling
+    // that fits two concurrent 4 KiB transfers with reordered fragments cleanly (UDP-2).
+    let udp_cfg = UdpConfig {
+        max_reliable_message: 16 * 1024,
+        decode_budget: DecodeBudget {
+            max_per_peer_reassembly_bytes: 12 * 1024,
+            max_global_reassembly_bytes: 12 * 1024,
+            ..DecodeBudget::default()
+        },
+        ..UdpConfig::default()
+    };
+    let psk = UdpPsk::new([0x33; 32]);
+    let t0 = Timestamp::from_millis(10);
+    let srv_addr = UdpPeerAddr::V4([127, 0, 0, 1], 41000);
+    let cli_addr = UdpPeerAddr::V4([127, 0, 0, 1], 41001);
+    let mut server = UdpServerCore::new(
+        psk.clone(),
+        [0x44; 32],
+        SequentialAuthHook::default(),
+        udp_cfg.clone(),
+        t0,
+    );
+    let mut client = UdpClientCore::new(srv_addr, psk, [0x55; 24], b"bulk".to_vec(), udp_cfg, t0);
+
+    let (mut s_ev, mut c_ev) = (Vec::new(), Vec::new());
+    let mut now = t0;
+    let mut s_sid = None;
+    let mut c_sid = None;
+    for _ in 0..40 {
+        let _ = server.poll(now, &mut s_ev, PollBudget::default());
+        let _ = client.poll(now, &mut c_ev, PollBudget::default());
+        for d in client.drain_outbound() {
+            server.receive_datagram(cli_addr, &d.payload, now);
+        }
+        let _ = server.poll(now, &mut s_ev, PollBudget::default());
+        for d in server.drain_outbound() {
+            client.receive_datagram(srv_addr, &d.payload, now);
+        }
+        let _ = client.poll(now, &mut c_ev, PollBudget::default());
+        for ev in s_ev.drain(..) {
+            if let TransportEvent::Connected { session, .. } = ev {
+                s_sid = Some(session);
+            }
+        }
+        for ev in c_ev.drain(..) {
+            if let TransportEvent::Connected { session, .. } = ev {
+                c_sid = Some(session);
+            }
+        }
+        if s_sid.is_some() && c_sid.is_some() {
+            break;
+        }
+        now = now.saturating_add_micros(16_000);
+    }
+    let s_sid = s_sid.expect("UDP server connected");
+    let _c_sid = c_sid.expect("UDP client connected");
+
+    let msg_a: Vec<u8> = (0..4096usize).map(|i| ((i * 7 + 1) & 0xFF) as u8).collect();
+    let msg_b: Vec<u8> = (0..4096usize)
+        .map(|i| ((i * 13 + 9) & 0xFF) as u8)
+        .collect();
+    server
+        .try_send(s_sid, OutboundMessage::reliable_bulk(msg_a.clone()))
+        .unwrap();
+    server
+        .try_send(s_sid, OutboundMessage::reliable_bulk(msg_b.clone()))
+        .unwrap();
+
+    let mut received = Vec::new();
+    for step in 0..400u64 {
+        let _ = server.poll(now, &mut s_ev, PollBudget::default());
+        let mut s_dgrams = server.drain_outbound();
+        // Reverse outbound fragment order on even steps to force tail-first / out-of-order reassembly.
+        if step % 2 == 0 {
+            s_dgrams.reverse();
+        }
+        for d in s_dgrams {
+            client.receive_datagram(srv_addr, &d.payload, now);
+        }
+        let _ = client.poll(now, &mut c_ev, PollBudget::default());
+        for ev in c_ev.drain(..) {
+            if let TransportEvent::Message(msg) = ev
+                && msg.lane == Lane::ReliableBulk
+            {
+                received.push(msg.payload);
+            }
+        }
+        for d in client.drain_outbound() {
+            server.receive_datagram(cli_addr, &d.payload, now);
+        }
+        s_ev.clear();
+        if received.len() == 2 {
+            break;
+        }
+        now = now.saturating_add_micros(10_000);
+    }
+
+    assert_eq!(
+        received.len(),
+        2,
+        "both reordered concurrent Bulk messages must complete within tight logical budget"
+    );
+    assert!(received.contains(&msg_a));
+    assert!(received.contains(&msg_b));
 }

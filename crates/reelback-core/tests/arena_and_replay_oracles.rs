@@ -413,18 +413,15 @@ fn early_binding_replays_in_order_and_resync_commits_only_after_success() {
         );
         let mut checkpoint = vec![];
         world.encode_checkpoint(&mut checkpoint).unwrap();
-        let resume =
-            |arena: &mut ArenaRoom<InMemoryServerDriver, World, RepeatLastInputPredictor>,
-             bytes: &[u8],
-             world: &mut World| {
-                arena.resume_from_checkpoint(
-                    world,
-                    bytes,
-                    None,
-                    CheckpointDelayPolicy::SeedWithDefault,
-                    &mut NoopTelemetrySink,
-                )
-            };
+        let resume = |arena: &mut ArenaRoom<
+            InMemoryServerDriver,
+            World,
+            RepeatLastInputPredictor,
+        >,
+                      bytes: &[u8],
+                      world: &mut World| {
+            arena.resume_from_checkpoint(world, bytes, None, CheckpointDelayPolicy::SeedWithDefault)
+        };
         if policy == DesyncPolicy::Halt {
             assert!(resume(&mut arena, &checkpoint, &mut world).is_err());
             assert_eq!(arena.session().status(), SessionStatus::Halted);
@@ -595,7 +592,6 @@ fn effectful_arena_preserves_bound_ack_on_bad_checkpoint_and_resets_on_success()
             &[],
             Some(anchor),
             CheckpointDelayPolicy::SeedWithDefault,
-            &mut NoopTelemetrySink
         )
         .is_err()
     );
@@ -608,7 +604,6 @@ fn effectful_arena_preserves_bound_ack_on_bad_checkpoint_and_resets_on_success()
         &bytes,
         Some(anchor),
         CheckpointDelayPolicy::SeedWithDefault,
-        &mut NoopTelemetrySink,
     )
     .unwrap();
     assert_eq!(*left.peer_ack(id).unwrap(), PeerInputAckState::default());
@@ -707,7 +702,6 @@ fn resume_at<D: TransportDriver>(
             &bytes,
             anchor,
             CheckpointDelayPolicy::SeedWithDefault,
-            &mut NoopTelemetrySink,
         )
         .unwrap();
 }
@@ -730,14 +724,8 @@ fn queued_bundles_and_acks_cannot_cross_an_arena_epoch() {
     let _ = right.poll(now, PollBudget::default(), &mut vec![]);
     right.advance_local_frame(&mut b, 99, now).unwrap();
     assert!(
-        left.resume_from_checkpoint(
-            &mut a,
-            &[],
-            None,
-            CheckpointDelayPolicy::NoLocalSeed,
-            &mut NoopTelemetrySink
-        )
-        .is_err()
+        left.resume_from_checkpoint(&mut a, &[], None, CheckpointDelayPolicy::NoLocalSeed)
+            .is_err()
     );
     assert_eq!(left.timeline_epoch(), old);
     resume_at(&mut left, &mut a, 0, false);
@@ -1067,13 +1055,7 @@ fn reliable_lockstep_keeps_one_shot_inputs_across_resync_and_failed_restore() {
     let _ = receiver.poll(now, PollBudget::default(), &mut vec![]);
     assert!(
         receiver
-            .resume_from_checkpoint(
-                &mut a,
-                &[],
-                None,
-                CheckpointDelayPolicy::SeedWithDefault,
-                &mut NoopTelemetrySink
-            )
+            .resume_from_checkpoint(&mut a, &[], None, CheckpointDelayPolicy::SeedWithDefault)
             .is_err()
     );
     resume_at(&mut receiver, &mut a, 0, true);
@@ -1646,10 +1628,18 @@ fn arena_app_lanes_work_before_and_after_binding() {
 fn confirmed_export_preserves_speculation_and_reports_replay() {
     let (server, _client, _) = link();
     let mut world = World::default();
-    let mut arena = room(server, 0, &mut world);
-    let mut telemetry = NetDbgBitProfiler::new();
+    let mut session = RollbackSession::<World, u32>::new(arena_config(0), 0).unwrap();
+    session.initialize_from_host(&mut world).unwrap();
+    let mut arena = ArenaRoom::with_telemetry(
+        server,
+        session,
+        RepeatLastInputPredictor,
+        0,
+        2,
+        NetDbgBitProfiler::new(),
+    );
     arena
-        .advance_local_frame_with_telemetry(&mut world, 2, Timestamp::ZERO, &mut telemetry)
+        .advance_local_frame(&mut world, 2, Timestamp::ZERO)
         .unwrap();
     assert!(
         arena
@@ -1657,13 +1647,19 @@ fn confirmed_export_preserves_speculation_and_reports_replay() {
             .receive_remote_input(1, BeforeFrame(0), 7)
     );
     arena
-        .advance_local_frame_with_telemetry(&mut world, 3, Timestamp::ZERO, &mut telemetry)
+        .advance_local_frame(&mut world, 3, Timestamp::ZERO)
         .unwrap();
-    assert_eq!((telemetry.rollbacks(), telemetry.replay_steps()), (1, 1));
+    assert_eq!(
+        (
+            arena.telemetry().rollbacks(),
+            arena.telemetry().replay_steps()
+        ),
+        (1, 1)
+    );
     let live = (world.frame, world.sum);
     let mut bytes = vec![];
     let (frame, anchor) = arena
-        .export_confirmed_portable_checkpoint(&mut world, &mut bytes, &mut telemetry)
+        .export_confirmed_portable_checkpoint(&mut world, &mut bytes)
         .unwrap();
     assert_eq!(frame, BeforeFrame(1));
     assert_eq!(anchor.basis, arena.session().basis());
@@ -1681,14 +1677,14 @@ fn effectful_arena_reports_replays_to_the_host_sink() {
     let mut session =
         RollbackSession::<World, u32, SimulationPass>::new(arena_config(0), 0).unwrap();
     session.initialize_from_host(&mut world).unwrap();
-    let mut arena = ArenaRoom::<_, World, _, SimulationPass>::new(
+    let mut arena = ArenaRoom::<_, World, _, SimulationPass, _>::with_telemetry(
         server,
         session,
         RepeatLastInputPredictor,
         0,
         2,
+        NetDbgBitProfiler::new(),
     );
-    let mut telemetry = NetDbgBitProfiler::new();
     arena
         .advance_local_frame_effectful(&mut world, 2, Timestamp::ZERO)
         .unwrap();
@@ -1698,14 +1694,15 @@ fn effectful_arena_reports_replays_to_the_host_sink() {
             .receive_remote_input(1, BeforeFrame(0), 7)
     );
     arena
-        .advance_local_frame_effectful_with_telemetry(
-            &mut world,
-            3,
-            Timestamp::ZERO,
-            &mut telemetry,
-        )
+        .advance_local_frame_effectful(&mut world, 3, Timestamp::ZERO)
         .unwrap();
-    assert_eq!((telemetry.rollbacks(), telemetry.replay_steps()), (1, 1));
+    assert_eq!(
+        (
+            arena.telemetry().rollbacks(),
+            arena.telemetry().replay_steps()
+        ),
+        (1, 1)
+    );
     assert_eq!(arena.drain_confirmed_effects()[0].1, SimulationPass::Replay);
 }
 

@@ -7,24 +7,20 @@ use crate::protocol::{
     encode_handshake_reject, encode_handshake_request, parse_stream_role, read_stream_frame,
 };
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum HandshakeStepError {
-    Shutdown,
-    Deadline,
-    Io,
-}
+pub(super) use reelback_core::transport_framing::HandshakeStepError;
 
-impl HandshakeStepError {
-    pub(super) async fn report(self, tx: &EventSender, session: SessionId, stage: u16) {
-        let reason = match self {
-            Self::Shutdown => return,
-            Self::Deadline => DisconnectReason::TimedOut,
-            Self::Io => DisconnectReason::TransportFault(stage),
-        };
-        let _ = tx
-            .send(InternalEvent::Disconnected { session, reason })
-            .await;
-    }
+pub(super) async fn report_handshake_error(
+    error: HandshakeStepError,
+    tx: &EventSender,
+    session: SessionId,
+    stage: u16,
+) {
+    let Some(reason) = error.disconnect_reason(stage) else {
+        return;
+    };
+    let _ = tx
+        .send(InternalEvent::Disconnected { session, reason })
+        .await;
 }
 
 pub(super) async fn handshake_io<T, E>(
@@ -275,7 +271,7 @@ impl ClientHandshake<'_> {
         match handshake_io(self.deadline, self.shutdown, operation).await {
             Ok(value) => Some(value),
             Err(error) => {
-                error.report(self.events, self.session, stage).await;
+                report_handshake_error(error, self.events, self.session, stage).await;
                 None
             }
         }
@@ -297,7 +293,7 @@ pub(super) async fn run_client_session(
     let conn = match handshake_io(deadline, &mut shutdown_rx, endpoint.connect(&url)).await {
         Ok(c) => Arc::new(c),
         Err(error) => {
-            error.report(&event_tx, session_id, 1).await;
+            report_handshake_error(error, &event_tx, session_id, 1).await;
             return;
         }
     };

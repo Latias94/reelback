@@ -519,8 +519,9 @@ fn codex_p0_mode_b_requires_authoritative_cut_and_mode_c_is_rejected() {
     let pred = RepeatLastInputPredictor;
     let mut sink = NoopTelemetrySink;
 
-    session.record_authoritative_cut(CompletedTick(0));
-    assert!(!session.confirm_authoritative_reconciled_with_digest(
+    assert!(session.record_authoritative_cut(ScopeId::DEFAULT, CompletedTick(0)));
+    assert!(!session.confirm_authoritative_reconciled(
+        ScopeId::DEFAULT,
         CompletedTick(0),
         reelback_core::AuthoritativeDigest::Corrected([4; 32])
     ));
@@ -538,9 +539,13 @@ fn codex_p0_mode_b_requires_authoritative_cut_and_mode_c_is_rejected() {
     assert_eq!(session.frontier().committed, None);
 
     // Only once authoritative cut materializes AND reconciles does `committed` advance!
-    session.record_authoritative_cut(CompletedTick(0));
+    assert!(session.record_authoritative_cut(ScopeId::DEFAULT, CompletedTick(0)));
     assert_eq!(session.frontier().committed, None);
-    assert!(session.confirm_authoritative_reconciled(CompletedTick(0)));
+    assert!(session.confirm_authoritative_reconciled(
+        ScopeId::DEFAULT,
+        CompletedTick(0),
+        reelback_core::AuthoritativeDigest::Unchanged,
+    ));
     assert_eq!(session.frontier().committed, Some(CompletedTick(0)));
     session.close(&mut backend);
 }
@@ -1653,16 +1658,20 @@ fn final_audit_mode_b_multi_scope_irreversible_commit_and_baseline_missing_same_
             .unwrap();
     }
 
-    assert!(session.record_authoritative_cut_for_scope(s_a, CompletedTick(2)));
-    assert!(session.confirm_authoritative_reconciled_for_scope(s_a, CompletedTick(2), None));
+    assert!(session.record_authoritative_cut(s_a, CompletedTick(2)));
+    assert!(session.confirm_authoritative_reconciled(
+        s_a,
+        CompletedTick(2),
+        reelback_core::AuthoritativeDigest::Unchanged,
+    ));
     assert_eq!(session.frontier().committed, None); // Scope B hasn't reconciled yet!
 
     let custom_digest = [0x5Au8; 32];
-    assert!(session.record_authoritative_cut_for_scope(s_b, CompletedTick(1)));
-    assert!(session.confirm_authoritative_reconciled_for_scope(
+    assert!(session.record_authoritative_cut(s_b, CompletedTick(1)));
+    assert!(session.confirm_authoritative_reconciled(
         s_b,
         CompletedTick(1),
-        Some(custom_digest),
+        reelback_core::AuthoritativeDigest::Corrected(custom_digest),
     ));
     assert_eq!(session.frontier().committed, Some(CompletedTick(1)));
     assert_eq!(
@@ -1820,23 +1829,39 @@ fn final_audit_mode_b_multi_scope_irreversible_commit_and_baseline_missing_same_
     mb_sess
         .execute_advance(&mut mb_host, &pred, &mut sink)
         .unwrap();
-    assert!(mb_sess.record_authoritative_cut_for_scope(s_a, CompletedTick(0)));
-    assert!(mb_sess.confirm_authoritative_reconciled_for_scope(s_a, CompletedTick(0), None));
-    assert!(mb_sess.receive_remote_input(1, BeforeFrame(0), 77));
-    assert!(!mb_sess.confirm_authoritative_reconciled_for_scope(
+    assert!(mb_sess.record_authoritative_cut(s_a, CompletedTick(0)));
+    assert!(mb_sess.confirm_authoritative_reconciled(
         s_a,
         CompletedTick(0),
-        Some([55; 32])
+        reelback_core::AuthoritativeDigest::Unchanged,
+    ));
+    assert!(mb_sess.receive_remote_input(1, BeforeFrame(0), 77));
+    assert!(!mb_sess.confirm_authoritative_reconciled(
+        s_a,
+        CompletedTick(0),
+        reelback_core::AuthoritativeDigest::Corrected([55; 32])
     ));
     mb_sess
         .execute_reconcile(&mut mb_host, &pred, &mut sink)
         .unwrap();
-    assert!(mb_sess.record_authoritative_cut_for_scope(s_b, CompletedTick(0)));
-    assert!(mb_sess.confirm_authoritative_reconciled_for_scope(s_b, CompletedTick(0), None));
+    assert!(mb_sess.record_authoritative_cut(s_b, CompletedTick(0)));
+    assert!(mb_sess.confirm_authoritative_reconciled(
+        s_b,
+        CompletedTick(0),
+        reelback_core::AuthoritativeDigest::Unchanged,
+    ));
     assert_eq!(mb_sess.frontier().committed, None);
-    assert!(!mb_sess.confirm_authoritative_reconciled_for_scope(s_a, CompletedTick(0), None));
-    assert!(mb_sess.record_authoritative_cut_for_scope(s_a, CompletedTick(0)));
-    assert!(mb_sess.confirm_authoritative_reconciled_for_scope(s_a, CompletedTick(0), None));
+    assert!(!mb_sess.confirm_authoritative_reconciled(
+        s_a,
+        CompletedTick(0),
+        reelback_core::AuthoritativeDigest::Unchanged,
+    ));
+    assert!(mb_sess.record_authoritative_cut(s_a, CompletedTick(0)));
+    assert!(mb_sess.confirm_authoritative_reconciled(
+        s_a,
+        CompletedTick(0),
+        reelback_core::AuthoritativeDigest::Unchanged,
+    ));
     assert_eq!(mb_sess.frontier().committed, Some(CompletedTick(0)));
 
     for f in 1..25u64 {
@@ -1848,10 +1873,18 @@ fn final_audit_mode_b_multi_scope_irreversible_commit_and_baseline_missing_same_
             .execute_advance(&mut mb_host, &pred, &mut sink)
             .unwrap();
         let t = CompletedTick(f);
-        assert!(mb_sess.record_authoritative_cut_for_scope(s_a, t));
-        assert!(mb_sess.record_authoritative_cut_for_scope(s_b, t));
-        assert!(mb_sess.confirm_authoritative_reconciled_for_scope(s_a, t, None));
-        assert!(mb_sess.confirm_authoritative_reconciled_for_scope(s_b, t, None));
+        assert!(mb_sess.record_authoritative_cut(s_a, t));
+        assert!(mb_sess.record_authoritative_cut(s_b, t));
+        assert!(mb_sess.confirm_authoritative_reconciled(
+            s_a,
+            t,
+            reelback_core::AuthoritativeDigest::Unchanged,
+        ));
+        assert!(mb_sess.confirm_authoritative_reconciled(
+            s_b,
+            t,
+            reelback_core::AuthoritativeDigest::Unchanged,
+        ));
     }
     assert_eq!(mb_sess.frontier().committed, Some(CompletedTick(24)));
     mb_sess.close(&mut mb_host);
@@ -2150,7 +2183,7 @@ fn td01_same_basis_checkpoint_rewind_is_rejected_and_relay_pull_ages_prior_ticks
         PeerId(1),
     )
     .unwrap();
-    table.join_peer(PeerId(2));
+    table.join_peer(PeerId(2), BeforeFrame::ZERO);
     let ent = EntityKey::new(NetworkEntityId::new(77).unwrap(), 0);
     table
         .register_entity(
@@ -2262,8 +2295,9 @@ fn authoritative_transaction_restores_correct_boundary_and_rescues_failures() {
     ));
     assert_eq!(host.state, 103);
     assert_eq!(session.settled_log().latest().unwrap().state_digest, digest);
-    session.record_authoritative_cut(CompletedTick(1));
-    assert!(session.confirm_authoritative_reconciled_with_digest(
+    assert!(session.record_authoritative_cut(ScopeId::DEFAULT, CompletedTick(1)));
+    assert!(session.confirm_authoritative_reconciled(
+        ScopeId::DEFAULT,
         CompletedTick(1),
         AuthoritativeDigest::Corrected([17; 32])
     ));
@@ -2271,8 +2305,9 @@ fn authoritative_transaction_restores_correct_boundary_and_rescues_failures() {
         session.settled_log().latest().unwrap().state_digest,
         [17; 32]
     );
-    session.record_authoritative_cut(CompletedTick(2));
-    assert!(session.confirm_authoritative_reconciled_with_digest(
+    assert!(session.record_authoritative_cut(ScopeId::DEFAULT, CompletedTick(2)));
+    assert!(session.confirm_authoritative_reconciled(
+        ScopeId::DEFAULT,
         CompletedTick(2),
         AuthoritativeDigest::Unchanged
     ));
@@ -2559,7 +2594,11 @@ fn multi_scope_patches_are_unique_and_transactional_per_branch() {
     apply(&mut session, &mut host, b, 2).unwrap();
     assert_eq!(session.frontier().materialized, Some(CompletedTick(1)));
     assert_eq!(session.frontier().committed, Some(CompletedTick(1)));
-    assert!(!session.confirm_authoritative_reconciled_for_scope(a, CompletedTick(2), None));
+    assert!(!session.confirm_authoritative_reconciled(
+        a,
+        CompletedTick(2),
+        reelback_core::AuthoritativeDigest::Unchanged,
+    ));
     let with_b = host.state;
     apply(&mut session, &mut host, a, 2).unwrap();
     assert_eq!(host.state, with_b + 15);
@@ -2756,8 +2795,12 @@ fn authoritative_effect_edits_publish_only_on_success() {
         assert_eq!(result.is_err(), aborted);
         if aborted {
             assert_eq!(session.frontier().committed, None);
-            session.record_authoritative_cut(CompletedTick(0));
-            assert!(session.confirm_authoritative_reconciled(CompletedTick(0)));
+            assert!(session.record_authoritative_cut(ScopeId::DEFAULT, CompletedTick(0)));
+            assert!(session.confirm_authoritative_reconciled(
+                ScopeId::DEFAULT,
+                CompletedTick(0),
+                reelback_core::AuthoritativeDigest::Unchanged,
+            ));
         }
         let committed = session.frontier().committed.unwrap();
         let mut delivered = session.effects_mut().drain_confirmed(committed);
@@ -3127,8 +3170,12 @@ fn asym_p2_memory_transport_zero_unreliable_and_reconcile_discards_staged_effect
         RollbackAbortReason::InvalidAuthoritativeCut
     ));
     // Re-running a clean reconcile must NOT inherit the discarded staged effect.
-    session.record_authoritative_cut(CompletedTick(0));
-    assert!(session.confirm_authoritative_reconciled(CompletedTick(0)));
+    assert!(session.record_authoritative_cut(ScopeId::DEFAULT, CompletedTick(0)));
+    assert!(session.confirm_authoritative_reconciled(
+        ScopeId::DEFAULT,
+        CompletedTick(0),
+        reelback_core::AuthoritativeDigest::Unchanged,
+    ));
     let delivered = session.effects_mut().drain_confirmed(CompletedTick(0));
     assert!(
         delivered.iter().all(|(id, _)| *id != stale_staged),
@@ -3368,8 +3415,12 @@ fn rollback_before_dynamic_spawn_cancels_effects_until_both_scopes_confirm() {
         (b, 2, Some(CompletedTick(2))),
         (b, 4, Some(CompletedTick(4))),
     ] {
-        assert!(s.record_authoritative_cut_for_scope(scope, CompletedTick(tick)));
-        assert!(s.confirm_authoritative_reconciled_for_scope(scope, CompletedTick(tick), None));
+        assert!(s.record_authoritative_cut(scope, CompletedTick(tick)));
+        assert!(s.confirm_authoritative_reconciled(
+            scope,
+            CompletedTick(tick),
+            reelback_core::AuthoritativeDigest::Unchanged,
+        ));
         assert_eq!(s.frontier().committed, committed);
     }
     let events = s.effects_mut().drain_confirmed(CompletedTick(4));
@@ -3527,23 +3578,25 @@ fn reconcile_pose_velocity_and_sleep_boundaries() {
         rotation_xyzw: [0., 0., 0., 1.],
         linear_velocity_mps: [0.; 3],
         angular_velocity_rps: [0.; 3],
+        sleeping: false,
+    };
+    let sleeping_pose = PredictedPose {
+        sleeping: true,
+        ..pose
     };
     assert_eq!(
-        c.classify(&pose, &pose, true, true).zone,
+        c.classify(&sleeping_pose, &sleeping_pose).zone,
         ReconcileZone::SkipNoOp
     );
     assert_eq!(
-        c.classify(&pose, &pose, true, false).zone,
+        c.classify(&sleeping_pose, &pose).zone,
         ReconcileZone::SoftReconcile
     );
     let spin = PredictedPose {
         angular_velocity_rps: [0.015, 0.015, 0.],
         ..pose
     };
-    assert_eq!(
-        c.classify(&spin, &pose, false, false).zone,
-        ReconcileZone::SoftReconcile
-    );
+    assert_eq!(c.classify(&spin, &pose).zone, ReconcileZone::SoftReconcile);
     // Negative error magnitudes are invalid and MUST fail closed out of SkipNoOp / SoftReconcile.
     for (sample, expected) in [
         (
@@ -3764,7 +3817,7 @@ fn orphan_reassignment_uses_join_frame() {
         .register_entity(entity, PeerId(1), BeforeFrame(0), None, Timestamp::ZERO)
         .unwrap();
     table.on_peer_disconnected(PeerId(1), BeforeFrame(5));
-    let changed = table.join_peer_at(PeerId(9), BeforeFrame(80));
+    let changed = table.join_peer(PeerId(9), BeforeFrame(80));
     assert_eq!(changed[0].effective_tick, BeforeFrame(80));
 }
 

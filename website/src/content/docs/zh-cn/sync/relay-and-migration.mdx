@@ -18,7 +18,7 @@ use reelback::core::RelayError;
 fn main() {
     let (host, guest) = (PeerId(1), PeerId(2));
     let mut table = RelayPreset::cooperative_relay().build_authority_table(host).unwrap();
-    let _ = table.join_peer(guest);
+    let _ = table.join_peer(guest, BeforeFrame(0));
     let key = EntityKey::try_from_raw(1, 0).unwrap();
     let now = Timestamp::ZERO;
     let first = table.register_entity(key, host, BeforeFrame(1), Some([0.0; 3]), now).unwrap();

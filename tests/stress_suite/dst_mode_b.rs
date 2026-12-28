@@ -452,22 +452,17 @@ struct NoopPhysicsDriver;
 
 impl BaryxSimDriver3d for NoopPhysicsDriver {
     type Input = ();
-    type ExtraSnapshot = ();
 
     fn step_world(
-        &mut self,
+        &self,
         world: &mut World3d,
         _entities: &BTreeMap<EntityKey, BodyId>,
+        _extra: &mut (),
         _frame: BeforeFrame,
         dt: f32,
         _inputs: &[Self::Input],
     ) -> Result<(), PhysicsError> {
         world.step(dt)
-    }
-
-    fn capture_extra(&self, _slot: &mut Option<Self::ExtraSnapshot>) {}
-    fn restore_extra(&mut self, _snapshot: &Self::ExtraSnapshot) -> Result<(), PhysicsError> {
-        Ok(())
     }
 }
 
@@ -519,7 +514,7 @@ fn dst_mode_b_vopr_replication_aoi_view_promotion_and_100km_lag_comp() {
                     is_occluder: true,
                 });
             }
-            ring.push_frame(CompletedTick(t), vols);
+            ring.try_push_frame(CompletedTick(t), vols).unwrap();
         }
 
         let mid_x = origin_x + 2.25; // exact midpoint between tick 12 (x+1.0 -> wait: t=12 => +1.0, t=13 => +1.5; t=14 => +2.0, t=15 => +2.5)

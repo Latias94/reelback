@@ -473,11 +473,7 @@ impl<S, I: Clone + PartialEq, E> RollbackSession<S, I, E> {
     ///
     /// Advances `frontier.materialized` strictly to the minimum materialized tick across all
     /// required Mode B scopes. Ignored if the session is not in Mode B or not runnable.
-    pub fn record_authoritative_cut_for_scope(
-        &mut self,
-        scope: ScopeId,
-        tick: CompletedTick,
-    ) -> bool {
+    pub fn record_authoritative_cut(&mut self, scope: ScopeId, tick: CompletedTick) -> bool {
         if self.config.mode != SessionMode::AuthoritativeState
             || !matches!(
                 self.status,
@@ -501,22 +497,17 @@ impl<S, I: Clone + PartialEq, E> RollbackSession<S, I, E> {
         true
     }
 
-    /// Mode B: Convenience single-scope wrapper delegating to [`ScopeId::DEFAULT`].
-    pub fn record_authoritative_cut(&mut self, tick: CompletedTick) {
-        let _ = self.record_authoritative_cut_for_scope(ScopeId::DEFAULT, tick);
-    }
-
     /// Mode B: Confirms that authoritative state for `(scope, tick)` (`<= scope materialized`)
-    /// has been reconciled against the local world, optionally supplying the post-reconciliation
-    /// `reconciled_digest` to record into [`SettledPrefixLog`] when `tick` commits.
+    /// has been reconciled against the local world, recording any corrected digest into
+    /// [`SettledPrefixLog`] when `tick` commits.
     ///
     /// Advances `frontier.reconciled` and `committed` strictly to the minimum reconciled tick
     /// across all required Mode B scopes.
-    pub fn confirm_authoritative_reconciled_for_scope(
+    pub fn confirm_authoritative_reconciled(
         &mut self,
         scope: ScopeId,
         tick: CompletedTick,
-        reconciled_digest: Option<[u8; 32]>,
+        digest: AuthoritativeDigest,
     ) -> bool {
         // A received projection alone is not evidence of a simulated, valid local step.
         if self.current_frame == BeforeFrame::ZERO
@@ -549,11 +540,11 @@ impl<S, I: Clone + PartialEq, E> RollbackSession<S, I, E> {
         {
             self.scope_reconciled.insert(scope, tick);
         }
-        if let Some(digest) = reconciled_digest
+        if let AuthoritativeDigest::Corrected(d) = digest
             && self.should_digest_tick(tick)
             && self.frontier.committed.is_none_or(|c| tick > c)
         {
-            self.speculative_digests.insert(tick, digest);
+            self.speculative_digests.insert(tick, d);
         }
         if let Some(min_rec) = self.effective_mode_b_reconciled() {
             self.frontier.mark_reconciled(min_rec);
@@ -561,27 +552,6 @@ impl<S, I: Clone + PartialEq, E> RollbackSession<S, I, E> {
             self.refresh_waiting_status();
         }
         true
-    }
-
-    /// Mode B: Convenience single-scope wrapper delegating to [`ScopeId::DEFAULT`].
-    pub fn confirm_authoritative_reconciled(&mut self, tick: CompletedTick) -> bool {
-        self.confirm_authoritative_reconciled_for_scope(ScopeId::DEFAULT, tick, None)
-    }
-
-    /// Confirms an unchanged or corrected single-scope world.
-    pub fn confirm_authoritative_reconciled_with_digest(
-        &mut self,
-        tick: CompletedTick,
-        digest: AuthoritativeDigest,
-    ) -> bool {
-        self.confirm_authoritative_reconciled_for_scope(
-            ScopeId::DEFAULT,
-            tick,
-            match digest {
-                AuthoritativeDigest::Unchanged => None,
-                AuthoritativeDigest::Corrected(d) => Some(d),
-            },
-        )
     }
     fn min_scope_tick(
         required: &BTreeSet<ScopeId>,
@@ -1170,7 +1140,7 @@ impl<S, I: Clone + PartialEq, E> RollbackSession<S, I, E> {
                     queue: &mut self.effects,
                 });
                 self.applied_authoritative_patches.insert((scope, tick));
-                self.record_authoritative_cut_for_scope(scope, tick);
+                self.record_authoritative_cut(scope, tick);
                 self.scope_reconciled.insert(scope, tick);
             }
             self.frontier.reconciled = self.effective_mode_b_reconciled();

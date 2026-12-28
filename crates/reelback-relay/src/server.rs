@@ -257,6 +257,7 @@ pub struct RoomRelayServer {
     snapshots: BTreeMap<PeerId, SnapshotSyncState>,
     recipients: Vec<PeerId>,
     failures: BTreeMap<PeerId, SessionId>,
+    last_sim_tick: BeforeFrame,
     last_pull_tick: Option<BeforeFrame>,
     next_peer_id: u32,
     stats: RelayServerStats,
@@ -300,6 +301,7 @@ impl RoomRelayServer {
             registered: BTreeSet::new(),
             snapshots: BTreeMap::new(),
             failures: BTreeMap::new(),
+            last_sim_tick: BeforeFrame::ZERO,
             recipients: Vec::new(),
             last_pull_tick: None,
             next_peer_id: initial_owner.0.wrapping_add(1).max(1),
@@ -360,8 +362,8 @@ impl RoomRelayServer {
         }
         self.session_to_peer.insert(session, peer);
         self.peer_to_session.insert(peer, session);
-        // Reassignments on the first join are already included in the cursor.
-        self.authority.join_peer(peer);
+        // Reassignments on the first join are stamped with the room's current simulation tick.
+        self.authority.join_peer(peer, self.last_sim_tick);
         self.snapshots.insert(peer, SnapshotSyncState::default());
         Ok(())
     }
@@ -666,6 +668,7 @@ impl RoomRelayServer {
         budget: PollBudget,
     ) -> PollOutcome {
         // 0. Retry any reliable control frames deferred by transient `WouldBlock`.
+        self.last_sim_tick = self.last_sim_tick.max(sim_tick);
         self.blocked_this_tick.clear();
         let elapsed_sim_ticks = self
             .last_pull_tick

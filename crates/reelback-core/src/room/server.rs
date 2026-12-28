@@ -54,6 +54,11 @@ pub struct ConfirmationCutPlan {
     next_part_index: usize,
 }
 impl ConfirmationCutPlan {
+    /// Bound target session.
+    #[must_use]
+    pub const fn session(&self) -> SessionId {
+        self.session
+    }
     /// Projection scope.
     #[must_use]
     pub const fn scope(&self) -> crate::ScopeId {
@@ -839,17 +844,17 @@ impl ServerRoom {
         })
     }
 
-    /// Sends remaining parts in order. On rejection, retry with the same plan.
+    /// Sends remaining parts in order to `plan.session()`. On backpressure (`SendError::WouldBlock`),
+    /// retain `plan` and call this method again to resume from `plan.next_part_index()`.
     pub fn drive_confirmation_cut(
         &mut self,
-        session: SessionId,
         plan: &mut ConfirmationCutPlan,
-    ) -> Result<bool, SendError> {
-        if plan.session != session
-            || !self
-                .peers
-                .get(&session)
-                .is_some_and(|p| p.state == ServerLifecycle::InGame)
+    ) -> Result<(), SendError> {
+        let session = plan.session;
+        if !self
+            .peers
+            .get(&session)
+            .is_some_and(|p| p.state == ServerLifecycle::InGame)
         {
             return Err(SendError::NotConnected);
         }
@@ -863,20 +868,7 @@ impl ServerRoom {
             }
             plan.next_part_index += 1;
         }
-        Ok(true)
-    }
-
-    /// One-shot send. For resumable backpressure use prepare_confirmation_cut and drive_confirmation_cut.
-    pub fn send_confirmation_cut(
-        &mut self,
-        session: SessionId,
-        scope: crate::ScopeId,
-        tick: CompletedTick,
-        entries: &[(EntityKey, ComponentId, ViewMask)],
-    ) -> Result<u8, ReplicationError> {
-        let mut plan = self.prepare_confirmation_cut(session, scope, tick, entries)?;
-        self.drive_confirmation_cut(session, &mut plan)?;
-        Ok(plan.part_count() as u8)
+        Ok(())
     }
 
     /// Includes the parent in the child's visible scope. Passing None removes the link.

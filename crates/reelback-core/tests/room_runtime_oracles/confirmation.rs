@@ -30,6 +30,18 @@ fn message(lane: Lane, payload: Vec<u8>) -> TransportEvent {
 fn server(mtu: usize) -> (ServerRoom, DriverKey<ScriptedRoomDriver>, ComponentId) {
     server_with_spawn_fence(mtu, true)
 }
+fn send_cut(
+    s: &mut ServerRoom,
+    session: SessionId,
+    scope: ScopeId,
+    tick: CompletedTick,
+    entries: &[(EntityKey, ComponentId, ViewMask)],
+) -> Result<u8, ReplicationError> {
+    let mut plan = s.prepare_confirmation_cut(session, scope, tick, entries)?;
+    s.drive_confirmation_cut(&mut plan)?;
+    Ok(plan.part_count() as u8)
+}
+
 fn server_with_spawn_fence(
     mtu: usize,
     require_spawn_ack_before_state: bool,
@@ -49,7 +61,7 @@ fn server_with_spawn_fence(
     let _ = s.poll(Timestamp::ZERO, PollBudget::default(), &mut vec![]);
     assert_eq!(s.bump_scope_epoch(SID, SCOPE), Err(SendError::NotConnected));
     assert_eq!(
-        s.send_confirmation_cut(SID, SCOPE, CompletedTick(1), &[]),
+        send_cut(&mut s, SID, SCOPE, CompletedTick(1), &[]),
         Err(ReplicationError::Send(SendError::NotConnected))
     );
     s.mux_mut()
@@ -148,7 +160,7 @@ fn ordered_epoch_releases_newest_complete_cut_in_part_order_and_rewind_drops_suf
     ];
     for tick in 1..=2 {
         assert_eq!(
-            s.send_confirmation_cut(SID, SCOPE, CompletedTick(tick), &entries),
+            send_cut(&mut s, SID, SCOPE, CompletedTick(tick), &entries),
             Ok(3)
         );
     }
@@ -244,24 +256,21 @@ fn cut_preflight_has_no_partial_writes_and_empty_cut_round_trips() {
             ReplicationError::MissingShadowEntry,
         ),
     ] {
-        assert_eq!(
-            s.send_confirmation_cut(SID, SCOPE, tick, &[small, bad]),
-            Err(err)
-        );
+        assert_eq!(send_cut(&mut s, SID, SCOPE, tick, &[small, bad]), Err(err));
     }
     assert_eq!(
-        s.send_confirmation_cut(SID, SCOPE, tick, &[small; 66]),
+        send_cut(&mut s, SID, SCOPE, tick, &[small; 66]),
         Err(ReplicationError::BatchTooLarge { actual: 66 })
     );
     let d = s.mux_mut().driver_mut(key).unwrap();
     assert!(d.staged_outbound.is_empty());
     d.fail_fast_with = Some(SendError::WouldBlock);
     assert_eq!(
-        s.send_confirmation_cut(SID, SCOPE, tick, &[]),
+        send_cut(&mut s, SID, SCOPE, tick, &[]),
         Err(ReplicationError::Send(SendError::WouldBlock))
     );
     s.mux_mut().driver_mut(key).unwrap().fail_fast_with = None;
-    assert_eq!(s.send_confirmation_cut(SID, SCOPE, tick, &[]), Ok(1));
+    assert_eq!(send_cut(&mut s, SID, SCOPE, tick, &[]), Ok(1));
     let (_, frame) = s
         .mux_mut()
         .driver_mut(key)
@@ -286,7 +295,7 @@ fn bad_header_padding_trailing_and_decode_budgets_never_credit_a_part() {
     let (mut s, key, id) = server(100);
     let entry = (entity(2, 3), id, ViewMask::OWNER);
     assert_eq!(
-        s.send_confirmation_cut(SID, SCOPE, CompletedTick(5), &[entry; 2]),
+        send_cut(&mut s, SID, SCOPE, CompletedTick(5), &[entry; 2]),
         Ok(1)
     );
     let (_, frame) = s
@@ -345,7 +354,7 @@ fn evicted_parts_release_payload_budget_and_disconnect_resets_tracking() {
     let (mut s, key, id) = server(1200);
     let part = (entity(1, 3), id, ViewMask::OWNER);
     assert_eq!(
-        s.send_confirmation_cut(SID, SCOPE, CompletedTick(1), &[part; 48]),
+        send_cut(&mut s, SID, SCOPE, CompletedTick(1), &[part; 48]),
         Ok(2)
     );
     let mut frame = s
@@ -400,7 +409,7 @@ fn sixty_four_parts_wait_for_every_bit_including_the_highest() {
     let (mut s, key, id) = server(50);
     let entries = [(entity(1, 3), id, ViewMask::OWNER); 64];
     assert_eq!(
-        s.send_confirmation_cut(SID, SCOPE, CompletedTick(7), &entries),
+        send_cut(&mut s, SID, SCOPE, CompletedTick(7), &entries),
         Ok(64)
     );
     let mut c = client(DecodeBudget::default());
@@ -446,7 +455,7 @@ fn cut_gen_prevents_mixing_parts_across_mtu_changed_retry() {
         });
     let _ = s.poll(Timestamp::ZERO, PollBudget::default(), &mut vec![]);
     assert_eq!(
-        s.send_confirmation_cut(SID, SCOPE, CompletedTick(3), &entries),
+        send_cut(&mut s, SID, SCOPE, CompletedTick(3), &entries),
         Ok(2)
     );
     let gen1: Vec<_> = s
@@ -473,7 +482,7 @@ fn cut_gen_prevents_mixing_parts_across_mtu_changed_retry() {
         });
     let _ = s.poll(Timestamp::ZERO, PollBudget::default(), &mut vec![]);
     assert_eq!(
-        s.send_confirmation_cut(SID, SCOPE, CompletedTick(3), &entries),
+        send_cut(&mut s, SID, SCOPE, CompletedTick(3), &entries),
         Ok(2)
     );
     let gen2: Vec<_> = s
@@ -511,7 +520,7 @@ fn entering_client_buffers_early_cuts_and_loading_drops_them() {
     let (mut s, key, id) = server(1200);
     let entries = [(entity(1, 3), id, ViewMask::OWNER)];
     assert_eq!(
-        s.send_confirmation_cut(SID, SCOPE, CompletedTick(1), &entries),
+        send_cut(&mut s, SID, SCOPE, CompletedTick(1), &entries),
         Ok(1)
     );
     let (_, cut_msg) = s
@@ -582,7 +591,13 @@ fn server_fences_scope_epoch_and_cuts_against_unsent_or_unacked_lifecycle() {
     // and MUST block send_confirmation_cut referencing e1.
     assert_eq!(s.bump_scope_epoch(SID, SCOPE), Err(SendError::WouldBlock));
     assert_eq!(
-        s.send_confirmation_cut(SID, SCOPE, CompletedTick(1), &[(e1, id, ViewMask::OWNER)]),
+        send_cut(
+            &mut s,
+            SID,
+            SCOPE,
+            CompletedTick(1),
+            &[(e1, id, ViewMask::OWNER)]
+        ),
         Err(ReplicationError::Send(SendError::WouldBlock))
     );
 
@@ -602,7 +617,13 @@ fn server_fences_scope_epoch_and_cuts_against_unsent_or_unacked_lifecycle() {
     assert_eq!(s.bump_scope_epoch(SID, SCOPE), Ok(1));
     // Under default `require_spawn_ack_before_state = true`, cut still waits for ScopeAck!
     assert_eq!(
-        s.send_confirmation_cut(SID, SCOPE, CompletedTick(2), &[(e1, id, ViewMask::OWNER)]),
+        send_cut(
+            &mut s,
+            SID,
+            SCOPE,
+            CompletedTick(2),
+            &[(e1, id, ViewMask::OWNER)]
+        ),
         Err(ReplicationError::Send(SendError::WouldBlock))
     );
 
@@ -645,7 +666,13 @@ fn server_fences_scope_epoch_and_cuts_against_unsent_or_unacked_lifecycle() {
         &mut vec![],
     );
     assert_eq!(
-        s.send_confirmation_cut(SID, SCOPE, CompletedTick(2), &[(e1, id, ViewMask::OWNER)]),
+        send_cut(
+            &mut s,
+            SID,
+            SCOPE,
+            CompletedTick(2),
+            &[(e1, id, ViewMask::OWNER)]
+        ),
         Ok(1)
     );
 }
@@ -664,7 +691,13 @@ fn confirmation_cut_rejects_future_shadow_state_for_older_tick() {
     .unwrap();
     // Shadow is now at tick 5 -> requesting a cut stamped as tick 4 MUST fail closed!
     assert_eq!(
-        s.send_confirmation_cut(SID, SCOPE, CompletedTick(4), &[(e1, id, ViewMask::OWNER)]),
+        send_cut(
+            &mut s,
+            SID,
+            SCOPE,
+            CompletedTick(4),
+            &[(e1, id, ViewMask::OWNER)]
+        ),
         Err(ReplicationError::MissingShadowEntry)
     );
     assert!(
@@ -676,11 +709,23 @@ fn confirmation_cut_rejects_future_shadow_state_for_older_tick() {
     );
     // Tick 5 (and tick 6 where e1 did not change) succeed.
     assert_eq!(
-        s.send_confirmation_cut(SID, SCOPE, CompletedTick(5), &[(e1, id, ViewMask::OWNER)]),
+        send_cut(
+            &mut s,
+            SID,
+            SCOPE,
+            CompletedTick(5),
+            &[(e1, id, ViewMask::OWNER)]
+        ),
         Ok(1)
     );
     assert_eq!(
-        s.send_confirmation_cut(SID, SCOPE, CompletedTick(6), &[(e1, id, ViewMask::OWNER)]),
+        send_cut(
+            &mut s,
+            SID,
+            SCOPE,
+            CompletedTick(6),
+            &[(e1, id, ViewMask::OWNER)]
+        ),
         Ok(1)
     );
 }
@@ -696,16 +741,17 @@ fn resumable_cut_preserves_generation_through_backpressure_and_early_arrival() {
             &[(entity(1, 3), id, ViewMask::OWNER); 64],
         )
         .unwrap();
+    assert_eq!(plan.session(), SID);
     assert_eq!(plan.part_count(), 64);
     server.mux_mut().driver_mut(key).unwrap().fast_limit = Some(1);
     assert_eq!(
-        server.drive_confirmation_cut(SID, &mut plan),
+        server.drive_confirmation_cut(&mut plan),
         Err(SendError::WouldBlock)
     );
     assert_eq!(plan.next_part_index(), 1);
     server.mux_mut().driver_mut(key).unwrap().fast_limit = None;
-    assert_eq!(server.drive_confirmation_cut(SID, &mut plan), Ok(true));
-    assert_eq!(server.drive_confirmation_cut(SID, &mut plan), Ok(true));
+    assert_eq!(server.drive_confirmation_cut(&mut plan), Ok(()));
+    assert_eq!(server.drive_confirmation_cut(&mut plan), Ok(()));
     let packets = &server.mux_mut().driver_mut(key).unwrap().staged_outbound;
     assert_eq!(packets.len(), 64);
     let mut c = ClientRoom::new(driver(), make_schema_table().0, ClientRoomConfig::default());

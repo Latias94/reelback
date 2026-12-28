@@ -452,17 +452,16 @@ impl RelayAuthorityTable {
 
     /// Registers an authenticated peer joining the room.
     ///
+    /// Registers a peer in the live topology and stamps any empty-room orphan reassignments at
+    /// `now_tick`.
+    ///
     /// - If the room was empty (no live `session_owner`), `peer` is promoted to `session_owner`
     ///   and any orphaned entities are reassigned to `peer` with bumped `authority_epoch` (while
     ///   preserving entity kinematic history/budget).
     /// - If a [`TopologyBarrier`] is currently active and `peer` is newly joining, `peer` is added
     ///   to `pending_acks` so the barrier cannot lift before the newly joined peer confirms the
     ///   active topology epoch.
-    pub fn join_peer(&mut self, peer: PeerId) -> Vec<AuthorityBinding> {
-        self.join_peer_at(peer, BeforeFrame::ZERO)
-    }
-    /// Joins the live topology and stamps orphan reassignments at the supplied frame.
-    pub fn join_peer_at(&mut self, peer: PeerId, now_tick: BeforeFrame) -> Vec<AuthorityBinding> {
+    pub fn join_peer(&mut self, peer: PeerId, now_tick: BeforeFrame) -> Vec<AuthorityBinding> {
         let was_empty = self.live_peers.is_empty();
         let inserted = self.live_peers.insert(peer);
         if was_empty {

@@ -37,12 +37,12 @@ pub struct DstPhysicsDriver;
 
 impl BaryxSimDriver3d for DstPhysicsDriver {
     type Input = DstInput;
-    type ExtraSnapshot = ();
 
     fn step_world(
-        &mut self,
+        &self,
         world: &mut World3d,
         entities: &BTreeMap<EntityKey, BodyId>,
+        _extra: &mut (),
         _frame: BeforeFrame,
         dt: f32,
         inputs: &[Self::Input],
@@ -59,12 +59,6 @@ impl BaryxSimDriver3d for DstPhysicsDriver {
             }
         }
         world.step(dt)
-    }
-
-    fn capture_extra(&self, _slot: &mut Option<Self::ExtraSnapshot>) {}
-
-    fn restore_extra(&mut self, _snapshot: &Self::ExtraSnapshot) -> Result<(), PhysicsError> {
-        Ok(())
     }
 }
 

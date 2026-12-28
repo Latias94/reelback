@@ -23,16 +23,18 @@ use reelback::core::{
     RollbackSession,
 };
 use reelback::wire::{BitReader, BitWriter, DyadicAxisConfig, dyadic_residual, q_abs_from_f64};
-use reelback_baryx::{BaryxCapacityParity, BaryxError, BaryxHost3d, BaryxSimDriver3d};
+use reelback_baryx::{
+    BaryxCapacityParity, BaryxError, BaryxHost3d, BaryxRollbackExtra3d, BaryxSimDriver3d,
+};
 
 const GOLDEN_TICKS: u64 = 180;
 const GOLDEN_MATCH_SEED: u64 = 0x5245_454C_474F_4C44;
 
 // Pinned cross-architecture 256-bit BLAKE3 digest for `baryx 0.5.0` + `verim 0.4.1`
-// with composite `adapter_metadata_digest` folded into `RollbackBackend::state_digest`
+// with composite `adapter_metadata_digest` (`RBBX3D02`) folded into `RollbackBackend::state_digest`
 // (verified on Windows x86_64 MSVC, macOS ARM64, and wasm32-unknown-unknown).
 const PINNED_GOLDEN_DIGEST_HEX: Option<&str> =
-    Some("435606cd9321c2c1269d1ef6764bf9018cd7a76606df0cd9b1ef1aa8213c1697");
+    Some("6b2879f732e3202e12b6ebe9292edadb22a9ba00ce2248b057f3445ec1f93edb");
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 struct GoldenInput {
@@ -42,14 +44,16 @@ struct GoldenInput {
     move_z: i8,
 }
 
-struct GoldenDriver {
+struct GoldenExtra {
     character: CharacterVirtual3d,
     vehicle: VehicleController3d,
     commands: CommandBuffer3d,
 }
 
+struct GoldenDriver;
+
 impl GoldenDriver {
-    fn build() -> BaryxHost3d<Self> {
+    fn build() -> BaryxHost3d<Self, GoldenExtra> {
         let mut world = World3d::new();
         let floor = world
             .create_body(BodyDesc3d::static_at(Vec3::ZERO))
@@ -87,9 +91,10 @@ impl GoldenDriver {
             CharacterVirtual3d::new(CharacterSettings3d::default(), Vec3::new(5.0, 1.2, 0.0))
                 .unwrap();
 
-        let mut host = BaryxHost3d::new(
+        let mut host = BaryxHost3d::with_extra(
             world,
-            Self {
+            Self,
+            GoldenExtra {
                 character,
                 vehicle,
                 commands: CommandBuffer3d::default(),
@@ -127,14 +132,14 @@ impl GoldenDriver {
     }
 }
 
-impl BaryxSimDriver3d for GoldenDriver {
+impl BaryxSimDriver3d<GoldenExtra> for GoldenDriver {
     type Input = GoldenInput;
-    type ExtraSnapshot = Vec<u8>;
 
     fn step_world(
-        &mut self,
+        &self,
         world: &mut World3d,
         _entities: &BTreeMap<EntityKey, BodyId>,
+        extra: &mut GoldenExtra,
         frame: BeforeFrame,
         dt: f32,
         inputs: &[Self::Input],
@@ -143,40 +148,56 @@ impl BaryxSimDriver3d for GoldenDriver {
         let p1 = inputs.get(1).copied().unwrap_or_default();
 
         world.sync_queries()?;
-        self.character.set_relative_velocity(Vec3::new(
+        extra.character.set_relative_velocity(Vec3::new(
             f32::from(p1.move_x) * 0.08,
             0.0,
             f32::from(p1.move_z) * 0.08,
         ))?;
-        self.commands.clear(frame.get());
-        self.character.extended_update(
+        extra.commands.clear(frame.get());
+        extra.character.extended_update(
             dt,
             Vec3::new(0.0, -9.81, 0.0),
             UpdateSettings::default(),
             &world.query_view()?,
-            &mut self.commands,
+            &mut extra.commands,
         )?;
-        world.apply_batch_ordered(core::slice::from_mut(&mut self.commands))?;
+        world.apply_batch_ordered(core::slice::from_mut(&mut extra.commands))?;
 
         let vin = VehicleInput {
             throttle: f32::from(p0.throttle) * 0.01,
             steer: f32::from(p0.steer) * 0.01,
             ..VehicleInput::default()
         };
-        self.vehicle.prepare_step(world, dt, vin)?;
+        extra.vehicle.prepare_step(world, dt, vin)?;
         world.step(dt)
     }
 
-    fn capture_extra(&self, slot: &mut Option<Self::ExtraSnapshot>) {
+    fn register_custom_constraints(
+        &self,
+        extra: &GoldenExtra,
+        registry: &mut baryx_3d::CustomConstraintRegistry3d,
+    ) -> Result<(), PhysicsError> {
+        extra.vehicle.register_codec(registry)
+    }
+}
+
+impl BaryxRollbackExtra3d for GoldenExtra {
+    type Snapshot = Vec<u8>;
+
+    fn on_shift_origin(&mut self, delta: Vec3) -> Result<(), PhysicsError> {
+        self.character.shift_origin(delta)
+    }
+
+    fn capture(&self, slot: &mut Option<Self::Snapshot>) {
         let buf = slot.get_or_insert_with(Vec::new);
         self.character.capture_state(buf);
     }
 
-    fn restore_extra(&mut self, snapshot: &Self::ExtraSnapshot) -> Result<(), PhysicsError> {
+    fn restore(&mut self, snapshot: &Self::Snapshot) -> Result<(), PhysicsError> {
         self.character.restore_state(snapshot)
     }
 
-    fn extra_digest(&self) -> Option<[u8; 32]> {
+    fn digest(&self) -> Option<[u8; 32]> {
         let mut raw = Vec::new();
         self.character.capture_state(&mut raw);
         let mut h = blake3::Hasher::new();
@@ -185,21 +206,14 @@ impl BaryxSimDriver3d for GoldenDriver {
         Some(*h.finalize().as_bytes())
     }
 
-    fn encode_extra(&self, out: &mut Vec<u8>) -> Result<(), BaryxError> {
+    fn encode(&self, out: &mut Vec<u8>) -> Result<(), BaryxError> {
         self.character.capture_state(out);
         Ok(())
     }
 
-    fn decode_extra(&mut self, bytes: &[u8]) -> Result<(), BaryxError> {
+    fn decode(&mut self, bytes: &[u8]) -> Result<(), BaryxError> {
         self.character.restore_state(bytes)?;
         Ok(())
-    }
-
-    fn register_custom_constraints(
-        &self,
-        registry: &mut baryx_3d::CustomConstraintRegistry3d,
-    ) -> Result<(), PhysicsError> {
-        self.vehicle.register_codec(registry)
     }
 }
 

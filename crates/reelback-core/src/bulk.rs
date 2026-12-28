@@ -96,32 +96,28 @@ pub struct BulkChunkSender<'a> {
     index: u16,
 }
 impl<'a> BulkChunkSender<'a> {
-    /// Checks the receiver transfer limit and wire part count before sending anything.
-    pub fn with_config(
+    /// Plans a transfer without copying its payload, validating transfer, buffer, and frame
+    /// ceilings against `config`. Empty payloads use one frame.
+    pub fn new(
         transfer_id: u32,
         payload: &'a [u8],
         config: BulkChunkConfig,
     ) -> Result<Self, BulkError> {
+        if transfer_id == 0 {
+            return Err(BulkError::ZeroTransferId);
+        }
+        if config.max_chunk_wire_bytes <= BULK_CHUNK_HEADER_BYTES {
+            return Err(BulkError::FrameTooSmall);
+        }
+        if config.max_reassembled_bytes == 0 || config.max_total_buffered_bytes == 0 {
+            return Err(BulkError::InvalidConfig);
+        }
         check_size(payload.len(), config.max_reassembled_bytes)?;
         if payload.len() > config.max_total_buffered_bytes {
             return Err(BulkError::BufferBudgetExceeded);
         }
-        Self::new(transfer_id, payload, config.max_chunk_wire_bytes)
-    }
-    /// Plans a transfer without copying its payload. Empty payloads use one frame.
-    pub fn new(
-        transfer_id: u32,
-        payload: &'a [u8],
-        max_chunk_wire_bytes: usize,
-    ) -> Result<Self, BulkError> {
-        if transfer_id == 0 {
-            return Err(BulkError::ZeroTransferId);
-        }
-        if max_chunk_wire_bytes <= BULK_CHUNK_HEADER_BYTES {
-            return Err(BulkError::FrameTooSmall);
-        }
         check_size(payload.len(), u32::MAX as usize)?;
-        let chunk_size = max_chunk_wire_bytes - BULK_CHUNK_HEADER_BYTES;
+        let chunk_size = config.max_chunk_wire_bytes - BULK_CHUNK_HEADER_BYTES;
         let total_chunks = u16::try_from(payload.len().div_ceil(chunk_size).max(1))
             .map_err(|_| BulkError::TooManyChunks)?;
         Ok(Self {
@@ -187,9 +183,9 @@ impl<'a> BulkChunkSender<'a> {
 pub fn encode_bulk_chunks(
     transfer_id: u32,
     payload: &[u8],
-    max_chunk_wire_bytes: usize,
+    config: BulkChunkConfig,
 ) -> Result<Vec<Vec<u8>>, BulkError> {
-    let mut sender = BulkChunkSender::new(transfer_id, payload, max_chunk_wire_bytes)?;
+    let mut sender = BulkChunkSender::new(transfer_id, payload, config)?;
     let mut frames = Vec::with_capacity(usize::from(sender.total_chunks()));
     let mut frame = Vec::new();
     while sender.peek_next_frame(&mut frame) {

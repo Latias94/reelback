@@ -1056,7 +1056,7 @@ async fn handshake_step_distinguishes_io_deadline_and_shutdown() {
         let result = handshake_io(deadline, &mut rx, std::future::ready(Err::<(), _>(()))).await;
         assert!(result.is_err());
         if let Err(error) = result {
-            error.report(&tx, id, 9).await;
+            report_handshake_error(error, &tx, id, 9).await;
         }
         assert!(
             matches!(events.try_recv(), Ok((InternalEvent::Disconnected {session, reason: actual}, _)) if session == id && actual == reason)

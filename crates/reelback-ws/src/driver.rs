@@ -988,24 +988,20 @@ fn default_tls_connector() -> Result<tokio_tungstenite::Connector, WebSocketErro
     Ok(tokio_tungstenite::Connector::Rustls(Arc::new(config)))
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum HandshakeStepError {
-    Shutdown,
-    Deadline,
-    Io,
-}
+pub(super) use reelback_core::transport_framing::HandshakeStepError;
 
-impl HandshakeStepError {
-    async fn report(self, tx: &EventSender, session: SessionId, stage: u16) {
-        let reason = match self {
-            Self::Shutdown => return,
-            Self::Deadline => DisconnectReason::TimedOut,
-            Self::Io => DisconnectReason::TransportFault(stage),
-        };
-        let _ = tx
-            .send(InternalEvent::Disconnected { session, reason })
-            .await;
-    }
+async fn report_handshake_error(
+    error: HandshakeStepError,
+    tx: &EventSender,
+    session: SessionId,
+    stage: u16,
+) {
+    let Some(reason) = error.disconnect_reason(stage) else {
+        return;
+    };
+    let _ = tx
+        .send(InternalEvent::Disconnected { session, reason })
+        .await;
 }
 
 async fn handshake_io<T, E>(
@@ -1245,7 +1241,7 @@ async fn run_client_ws_session(
             return;
         }
         Err(error) => {
-            error.report(&event_tx, session_id, 1).await;
+            report_handshake_error(error, &event_tx, session_id, 1).await;
             return;
         }
     };
@@ -1268,13 +1264,13 @@ async fn run_client_ws_session(
     )
     .await
     {
-        error.report(&event_tx, session_id, 3).await;
+        report_handshake_error(error, &event_tx, session_id, 3).await;
         return;
     }
     let resp_raw = match read_handshake_binary(&mut ws, deadline, &mut shutdown_rx, 4096).await {
         Ok(bytes) => bytes,
         Err(error) => {
-            error.report(&event_tx, session_id, 4).await;
+            report_handshake_error(error, &event_tx, session_id, 4).await;
             return;
         }
     };

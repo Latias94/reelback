@@ -11,6 +11,18 @@ pub enum HandshakeStepError {
     Io,
 }
 
+impl HandshakeStepError {
+    /// Maps a client-side handshake failure to its disconnect reason (`None` on clean shutdown).
+    #[must_use]
+    pub const fn disconnect_reason(self, stage: u16) -> Option<crate::DisconnectReason> {
+        match self {
+            Self::Shutdown => None,
+            Self::Deadline => Some(crate::DisconnectReason::TimedOut),
+            Self::Io => Some(crate::DisconnectReason::TransportFault(stage)),
+        }
+    }
+}
+
 /// Maximum permitted authentication payload length.
 pub const MAX_AUTH_PAYLOAD_BYTES: usize = 16 * 1024;
 

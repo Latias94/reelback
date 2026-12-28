@@ -142,7 +142,7 @@ struct Peer<I> {
 
 /// A deterministic room. The host retains the live world. Initialize the session
 /// from that world before polling and use a common checksum basis on all peers.
-pub struct ArenaRoom<D, B: RollbackBackend, P, E = ()> {
+pub struct ArenaRoom<D, B: RollbackBackend, P, E = (), T = NoopTelemetrySink> {
     driver: D,
     session: RollbackSession<B::Snapshot, B::Input, E>,
     synced_timeline_gen: u64,
@@ -150,6 +150,7 @@ pub struct ArenaRoom<D, B: RollbackBackend, P, E = ()> {
     predictor: P,
     default_input: B::Input,
     desired_redundancy: u8,
+    telemetry: T,
     peers: BTreeMap<SessionId, PeerState<B::Input>>,
     abort: Option<RollbackAbort<B::Error>>,
     deferred: Vec<ArenaRoomEvent<B::Error>>,
@@ -158,17 +159,50 @@ pub struct ArenaRoom<D, B: RollbackBackend, P, E = ()> {
     events: Vec<TransportEvent>,
 }
 
-impl<D: TransportDriver, B: RollbackBackend, P: InputPredictor<B::Input>, E> ArenaRoom<D, B, P, E>
+impl<D: TransportDriver, B: RollbackBackend, P: InputPredictor<B::Input>, E>
+    ArenaRoom<D, B, P, E, NoopTelemetrySink>
 where
     B::Input: InputCodec<B::Input>,
 {
-    /// Wraps an initialized session and a predictor. Redundancy includes the live frame.
+    /// Wraps an initialized session and a predictor with [`NoopTelemetrySink`].
+    /// Redundancy includes the live frame.
     pub fn new(
         driver: D,
         session: RollbackSession<B::Snapshot, B::Input, E>,
         predictor: P,
         default_input: B::Input,
         desired_redundancy: u8,
+    ) -> Self {
+        Self::with_telemetry(
+            driver,
+            session,
+            predictor,
+            default_input,
+            desired_redundancy,
+            NoopTelemetrySink,
+        )
+    }
+}
+
+impl<
+    D: TransportDriver,
+    B: RollbackBackend,
+    P: InputPredictor<B::Input>,
+    E,
+    T: crate::TelemetrySink,
+> ArenaRoom<D, B, P, E, T>
+where
+    B::Input: InputCodec<B::Input>,
+{
+    /// Wraps an initialized session, predictor, and custom [`crate::TelemetrySink`] so every
+    /// rollback, advance, and checkpoint operation automatically emits telemetry.
+    pub fn with_telemetry(
+        driver: D,
+        session: RollbackSession<B::Snapshot, B::Input, E>,
+        predictor: P,
+        default_input: B::Input,
+        desired_redundancy: u8,
+        telemetry: T,
     ) -> Self {
         let synced_timeline_gen = session.timeline_generation();
         let synced_basis = session.basis();
@@ -180,6 +214,7 @@ where
             predictor,
             default_input,
             desired_redundancy,
+            telemetry,
             peers: BTreeMap::new(),
             abort: None,
             deferred: Vec::new(),
@@ -187,6 +222,17 @@ where
             decoded: Vec::new(),
             events: Vec::new(),
         }
+    }
+
+    /// Read-only access to the room's telemetry sink.
+    #[must_use]
+    pub const fn telemetry(&self) -> &T {
+        &self.telemetry
+    }
+
+    /// Mutable access to the room's telemetry sink (for example to drain a `TraceRecorder`).
+    pub fn telemetry_mut(&mut self) -> &mut T {
+        &mut self.telemetry
     }
 
     /// Read-only access to frontiers, snapshot metadata and diagnostics.
@@ -202,17 +248,16 @@ where
     }
 
     /// Exports the confirmed boundary while preserving the live speculative world.
-    pub fn export_confirmed_portable_checkpoint<T: crate::TelemetrySink, Err>(
+    pub fn export_confirmed_portable_checkpoint<Err>(
         &mut self,
         backend: &mut B,
         out: &mut Vec<u8>,
-        telemetry: &mut T,
     ) -> Result<(BeforeFrame, crate::CheckpointAnchor), RollbackAbort<Err>>
     where
         B: crate::PortableCheckpoint<Error = Err> + RollbackBackend<Error = Err>,
     {
         self.session
-            .export_confirmed_portable_checkpoint(backend, out, telemetry)
+            .export_confirmed_portable_checkpoint(backend, out, &mut self.telemetry)
     }
 
     /// Sends application data to a connected session even before player binding.
@@ -344,21 +389,24 @@ where
 
     /// Installs a checkpoint atomically. Transport bindings survive, old ACKs and samples do not.
     /// Same-basis recovery retains confirmed inputs for all players at and beyond the checkpoint.
-    pub fn resume_from_checkpoint<T: crate::TelemetrySink, Err>(
+    pub fn resume_from_checkpoint<Err>(
         &mut self,
         backend: &mut B,
         bytes: &[u8],
         anchor: Option<crate::CheckpointAnchor>,
         delay: crate::CheckpointDelayPolicy<'_, B::Input>,
-        telemetry: &mut T,
     ) -> Result<BeforeFrame, RollbackAbort<Err>>
     where
         B: crate::PortableCheckpoint<Error = Err> + RollbackBackend<Error = Err>,
     {
         self.sync_session_timeline();
-        let frame = self
-            .session
-            .apply_portable_checkpoint(backend, bytes, anchor, delay, telemetry)?;
+        let frame = self.session.apply_portable_checkpoint(
+            backend,
+            bytes,
+            anchor,
+            delay,
+            &mut self.telemetry,
+        )?;
         self.sync_session_timeline();
         Ok(frame)
     }
@@ -760,41 +808,27 @@ where
         }
     }
 
-    /// Submits and broadcasts input, reconciles, then advances one simulation step.
-    /// On a waiting frame the original sample stays frozen until that frame advances.
+    /// Submits and broadcasts input, reconciles, then advances one simulation step, forwarding
+    /// rollback telemetry to the room's sink. On a waiting frame the original sample stays frozen
+    /// until that frame advances.
     pub fn advance_local_frame(
         &mut self,
         backend: &mut B,
         local_input: B::Input,
         now: Timestamp,
     ) -> Result<AdvanceOutcome, ArenaRoomError> {
-        self.advance_local_frame_with_telemetry(backend, local_input, now, &mut NoopTelemetrySink)
-    }
-
-    /// Advances one frame and forwards rollback telemetry to the host.
-    pub fn advance_local_frame_with_telemetry<T: crate::TelemetrySink>(
-        &mut self,
-        backend: &mut B,
-        local_input: B::Input,
-        now: Timestamp,
-        telemetry: &mut T,
-    ) -> Result<AdvanceOutcome, ArenaRoomError> {
         self.sync_session_timeline();
         if let Err(abort) = self.session.require_plain_api() {
             self.abort.get_or_insert(abort);
             return Err(ArenaRoomError::RollbackAborted);
         }
-        let result = self.advance(
-            backend,
-            local_input,
-            telemetry,
-            RollbackSession::execute_advance,
-        );
+        let result = self.advance(backend, local_input, RollbackSession::execute_advance);
         self.driver.flush(now);
         result
     }
 
-    /// Advances a frame using the backend's transactional effect writer.
+    /// Advances a frame using the backend's transactional effect writer, forwarding rollback
+    /// telemetry to the room's sink.
     pub fn advance_local_frame_effectful(
         &mut self,
         backend: &mut B,
@@ -804,39 +838,18 @@ where
     where
         B: crate::EffectfulBackend<E>,
     {
-        self.advance_local_frame_effectful_with_telemetry(
-            backend,
-            local_input,
-            now,
-            &mut NoopTelemetrySink,
-        )
-    }
-
-    /// Advances with transactional effects and forwards rollback telemetry to the host.
-    pub fn advance_local_frame_effectful_with_telemetry<T: crate::TelemetrySink>(
-        &mut self,
-        backend: &mut B,
-        local_input: B::Input,
-        now: Timestamp,
-        telemetry: &mut T,
-    ) -> Result<AdvanceOutcome, ArenaRoomError>
-    where
-        B: crate::EffectfulBackend<E>,
-    {
         let result = self.advance(
             backend,
             local_input,
-            telemetry,
             RollbackSession::execute_advance_effectful,
         );
         self.driver.flush(now);
         result
     }
-    fn advance<T: crate::TelemetrySink>(
+    fn advance(
         &mut self,
         backend: &mut B,
         local_input: B::Input,
-        telemetry: &mut T,
         execute: impl FnOnce(
             &mut RollbackSession<B::Snapshot, B::Input, E>,
             &mut B,
@@ -1000,11 +1013,16 @@ where
             }
         }
         // execute_advance invokes execute_reconcile first and preserves its replay count.
-        let outcome =
-            execute(&mut self.session, backend, &self.predictor, telemetry).map_err(|abort| {
-                self.abort = Some(abort);
-                ArenaRoomError::RollbackAborted
-            })?;
+        let outcome = execute(
+            &mut self.session,
+            backend,
+            &self.predictor,
+            &mut self.telemetry,
+        )
+        .map_err(|abort| {
+            self.abort = Some(abort);
+            ArenaRoomError::RollbackAborted
+        })?;
         if let Some(entry) = self.session.settled_log().latest() {
             for (&id, state) in &mut self.peers {
                 let PeerState::Bound(peer) = state else {
