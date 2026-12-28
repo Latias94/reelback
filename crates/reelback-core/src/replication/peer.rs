@@ -1,6 +1,6 @@
 //! Per-peer baseline tracking, ACK ring, sleeping debt, and view-promotion-safe encoding.
 
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, VecDeque};
 use alloc::vec::Vec;
 
 use reelback_wire::{
@@ -80,6 +80,7 @@ pub struct SentRecordMeta {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct PeerBaselineEntry {
     baseline: PeerBaseline,
+    sleep_rev: Option<u64>,
     shadow_slot: Option<ShadowSlot>,
     // Materialized words can outlive the observer view that exposed them.
     last_sent_view: Option<ViewMask>,
@@ -122,18 +123,74 @@ const SENT_BATCH_RING_CAPACITY: usize = 64;
 /// Maximum component records tracked per `SentBatchRing` slot (matches 64-bit `applied_mask`).
 pub const MAX_RECORDS_PER_STATE_BATCH: usize = 64;
 
+/// Borrowed view of the outstanding sleep revisions in the peer baseline table.
+#[derive(Debug, Clone, Copy)]
+pub struct SleepingDebt<'a>(&'a BTreeMap<(EntityKey, ComponentId), PeerBaselineEntry>);
+impl<'a> SleepingDebt<'a> {
+    /// Revision required for this component, if awaiting acknowledgement.
+    pub fn get(&self, key: &(EntityKey, ComponentId)) -> Option<&'a u64> {
+        self.0.get(key)?.sleep_rev.as_ref()
+    }
+    /// Outstanding sleep revisions in entity and component order.
+    pub fn iter(&self) -> impl Iterator<Item = (&'a (EntityKey, ComponentId), &'a u64)> {
+        self.0
+            .iter()
+            .filter_map(|(key, entry)| Some((key, entry.sleep_rev.as_ref()?)))
+    }
+    /// Number of outstanding revisions.
+    pub fn len(&self) -> usize {
+        self.iter().count()
+    }
+    /// Whether all final states have been acknowledged.
+    pub fn is_empty(&self) -> bool {
+        self.iter().next().is_none()
+    }
+    /// Whether this component has an outstanding revision.
+    pub fn contains_key(&self, key: &(EntityKey, ComponentId)) -> bool {
+        self.get(key).is_some()
+    }
+}
+
+// A cleared key may have had no baseline at prepare time. Retain bounded
+// invalidations even for absent keys and fail closed if a stamp ages out.
+#[derive(Debug, PartialEq, Eq, Default)]
+struct Invalidations {
+    epoch: u64,
+    recent: VecDeque<(EntityKey, Option<ComponentId>)>,
+}
+impl Invalidations {
+    fn invalidate(&mut self, entity: EntityKey, component: Option<ComponentId>) {
+        self.epoch = self.epoch.saturating_add(1);
+        if self.recent.len() == MAX_RECORDS_PER_STATE_BATCH {
+            self.recent.pop_front();
+        }
+        self.recent.push_back((entity, component));
+    }
+    fn valid(&self, stamp: u64, entity: EntityKey, component: ComponentId) -> bool {
+        let Some(age) = self.epoch.checked_sub(stamp) else {
+            return false;
+        };
+        age == 0
+            || age <= self.recent.len() as u64
+                && !self
+                    .recent
+                    .iter()
+                    .rev()
+                    .take(age as usize)
+                    .any(|&(e, c)| e == entity && c.is_none_or(|id| id == component))
+    }
+}
+
 /// Per-peer replication tracker managing baselines, view promotion/demotion, O(64) in-place
 /// stale-ACK invalidation, sleeping final-state debt, and 64-slot `SentBatchRing` resolution (ADR-0004).
 #[derive(Debug, PartialEq, Eq)]
 pub struct PeerReplicationState {
     peer: PeerId,
     baselines: BTreeMap<(EntityKey, ComponentId), PeerBaselineEntry>,
-    /// Map of `(EntityKey, ComponentId) -> required sleep_enter_rev` awaiting confirmation.
-    sleeping_debt: BTreeMap<(EntityKey, ComponentId), u64>,
     batch_ring: Vec<SentBatchSlot>,
     next_batch_id: u32,
 
-    invalidation_epoch: u64,
+    invalidations: Invalidations,
     next_send_seq: u64,
 }
 
@@ -144,13 +201,15 @@ impl PeerReplicationState {
         Self {
             peer,
             baselines: BTreeMap::new(),
-            sleeping_debt: BTreeMap::new(),
             batch_ring: (0..SENT_BATCH_RING_CAPACITY)
                 .map(|_| SentBatchSlot::default())
                 .collect(),
             next_batch_id: 1,
 
-            invalidation_epoch: 1,
+            invalidations: Invalidations {
+                epoch: 1,
+                ..Default::default()
+            },
             next_send_seq: 1,
         }
     }
@@ -190,14 +249,18 @@ impl PeerReplicationState {
             .map(|e| e.baseline)
     }
 
-    /// Pending sleeping final-state debt map (`(entity, component) -> required_sleep_rev`).
-    #[inline]
-    #[must_use]
-    pub const fn sleeping_debt(&self) -> &BTreeMap<(EntityKey, ComponentId), u64> {
-        &self.sleeping_debt
+    /// Pre-allocate baseline and sleep state for a visible component.
+    pub fn warm_entity(&mut self, entity: EntityKey, component: ComponentId) {
+        self.baselines.entry((entity, component)).or_default();
     }
 
-    /// Refreshes sleeping final-state debt against `&ShadowTable` for `(entity, component)`.
+    /// Pending sleeping final-state revisions without allocating a separate map.
+    #[must_use]
+    pub fn sleeping_debt(&self) -> SleepingDebt<'_> {
+        SleepingDebt(&self.baselines)
+    }
+
+    /// Refreshes sleeping final-state debt against the current shadow.
     pub fn refresh_sleeping_debt(
         &mut self,
         shadow: &ShadowTable,
@@ -205,27 +268,31 @@ impl PeerReplicationState {
         component: ComponentId,
     ) {
         let key = (entity, component);
-        let baseline = self.baselines.get(&key);
-        let hint = baseline.and_then(|e| e.shadow_slot);
-        let Some((_, entry)) = shadow.resolve_entry(entity, component, hint) else {
-            self.sleeping_debt.remove(&key);
-            return;
-        };
-        let acked_rev = baseline.map_or(0, |e| e.baseline.acked_rev);
-        if entry.is_sleeping && entry.sleep_enter_rev > acked_rev {
-            self.sleeping_debt.insert(key, entry.sleep_enter_rev);
-        } else if !entry.is_sleeping || acked_rev >= entry.sleep_enter_rev {
-            self.sleeping_debt.remove(&key);
+        let hint = self.baselines.get(&key).and_then(|e| e.shadow_slot);
+        let rev = shadow
+            .resolve_entry(entity, component, hint)
+            .and_then(|(_, e)| e.is_sleeping.then_some(e.sleep_enter_rev));
+        self.set_sleep_rev(key, rev);
+    }
+
+    fn set_sleep_rev(&mut self, key: (EntityKey, ComponentId), rev: Option<u64>) {
+        if let Some(rev) = rev {
+            let entry = self.baselines.entry(key).or_default();
+            entry.sleep_rev = (rev > entry.baseline.acked_rev).then_some(rev);
+        } else if let Some(entry) = self.baselines.get_mut(&key) {
+            entry.sleep_rev = None;
         }
     }
 
-    pub(super) fn commit_sleep_debt(&mut self, record: &ResolvedRecord) {
-        let key = (record.entity, record.component);
-        if let Some(rev) = record.sleep_rev {
-            self.sleeping_debt.insert(key, rev);
-        } else if !self.sleeping_debt.is_empty() {
-            self.sleeping_debt.remove(&key);
+    pub(super) fn commit_sleep_debt(&mut self, record: &ResolvedRecord) -> bool {
+        if !self
+            .invalidations
+            .valid(record.encode_epoch, record.entity, record.component)
+        {
+            return false;
         }
+        self.set_sleep_rev((record.entity, record.component), record.sleep_rev);
+        true
     }
 
     pub(super) fn resolve_record(
@@ -250,7 +317,7 @@ impl PeerReplicationState {
         }) {
             RecordUrgency::CriticalFence
         } else if base.is_some_and(|b| state.has_changes_for_view(view, b.acked_rev))
-            || self.sleeping_debt.contains_key(&key)
+            || entry.is_some_and(|e| e.sleep_rev.is_some())
         {
             RecordUrgency::Normal
         } else {
@@ -263,6 +330,7 @@ impl PeerReplicationState {
             slot,
             base,
             urgency,
+            encode_epoch: self.invalidations.epoch,
             sleep_rev: state
                 .is_sleeping
                 .then_some(state.sleep_enter_rev)
@@ -309,6 +377,7 @@ impl PeerReplicationState {
                 slot,
                 base: entry.map(|e| e.baseline),
                 urgency: RecordUrgency::Normal,
+                encode_epoch: self.invalidations.epoch,
                 sleep_rev: None,
             },
             CompletedTick(u64::MAX),
@@ -376,7 +445,7 @@ impl PeerReplicationState {
 
             is_sleeping: shadow_entry.is_sleeping,
             is_full: matches!(encoding, StateEncoding::Full),
-            encode_epoch: self.invalidation_epoch,
+            encode_epoch: record.encode_epoch,
             send_seq: 0,
             invalidated: false,
             shadow_slot: Some(slot),
@@ -416,8 +485,7 @@ impl PeerReplicationState {
     /// slice into the 64-slot ring, reusing each ring slot's backing `Vec` capacity (zero heap
     /// allocations once warmed or pre-reserved via [`Self::reserve_batch_ring_capacity`]).
     ///
-    /// Any record encoded prior to an intervening `clear_entity` or `on_baseline_missing`
-    /// (`rec.encode_epoch != self.invalidation_epoch`) is automatically marked `invalidated = true`.
+    /// Affected records invalidated since encoding remain in their original mask positions.
     pub fn record_sent_batch_slice(
         &mut self,
         records: &[SentRecordMeta],
@@ -448,7 +516,6 @@ impl PeerReplicationState {
         if count > MAX_RECORDS_PER_STATE_BATCH {
             return Err(ReplicationError::BatchTooLarge { actual: count });
         }
-        let live_epoch = self.invalidation_epoch;
         let batch_id = self.next_batch_id;
         self.next_batch_id = self.next_batch_id.wrapping_add(1).max(1);
         let idx = (batch_id as usize) % SENT_BATCH_RING_CAPACITY;
@@ -459,7 +526,10 @@ impl PeerReplicationState {
             slot.batch_id = Some(batch_id);
             fill(&mut slot.records);
             for (i, rec) in slot.records.iter_mut().enumerate() {
-                if rec.encode_epoch != live_epoch {
+                if !self
+                    .invalidations
+                    .valid(rec.encode_epoch, rec.entity, rec.component)
+                {
                     rec.invalidated = true;
                 }
                 rec.send_seq = start_seq.saturating_add(i as u64);
@@ -556,11 +626,11 @@ impl PeerReplicationState {
                 entry.acked_send_seq = entry.acked_send_seq.max(rec.send_seq);
                 advanced += 1;
             }
-            if !self.sleeping_debt.is_empty()
-                && let Some(&required_sleep_rev) = self.sleeping_debt.get(&key)
-                && entry.acked_rev >= required_sleep_rev
+            if slot_entry
+                .sleep_rev
+                .is_some_and(|rev| entry.acked_rev >= rev)
             {
-                self.sleeping_debt.remove(&key);
+                slot_entry.sleep_rev = None;
             }
         }
         advanced
@@ -569,7 +639,7 @@ impl PeerReplicationState {
     /// Handles a client's `BaselineMissing` hint by invalidating all in-flight batch records for
     /// `(entity, component)` in-place, bumping `invalidation_epoch`, and clearing `acked_history`.
     pub fn on_baseline_missing(&mut self, entity: EntityKey, component: ComponentId) {
-        self.invalidation_epoch = self.invalidation_epoch.saturating_add(1);
+        self.invalidations.invalidate(entity, Some(component));
         for slot in &mut self.batch_ring {
             for rec in &mut slot.records {
                 if rec.entity == entity && rec.component == component {
@@ -588,7 +658,7 @@ impl PeerReplicationState {
     /// in-flight batch records in the bounded 64-slot ring in-place (`O(log N + K_entity)` range
     /// deletion rather than scanning all unrelated entities).
     pub fn clear_entity(&mut self, entity: EntityKey) {
-        self.invalidation_epoch = self.invalidation_epoch.saturating_add(1);
+        self.invalidations.invalidate(entity, None);
         for slot in &mut self.batch_ring {
             for rec in &mut slot.records {
                 if rec.entity == entity {
@@ -600,9 +670,6 @@ impl PeerReplicationState {
 
         while let Some((&key, _)) = self.baselines.range(range.clone()).next() {
             self.baselines.remove(&key);
-        }
-        while let Some((&key, _)) = self.sleeping_debt.range(range.clone()).next() {
-            self.sleeping_debt.remove(&key);
         }
     }
 }
@@ -619,5 +686,6 @@ pub(super) struct ResolvedRecord {
     pub slot: ShadowSlot,
     pub base: Option<PeerBaseline>,
     pub urgency: RecordUrgency,
+    pub encode_epoch: u64,
     pub sleep_rev: Option<u64>,
 }

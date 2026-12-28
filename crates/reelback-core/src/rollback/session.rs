@@ -214,6 +214,7 @@ struct CoreState<S, I, E> {
     speculative_digests: FrameRing<[u8; 32]>,
     first_incorrect_frame: Option<BeforeFrame>,
     frontier: VerificationFrontier,
+    timeline_initialized: bool,
     basis: ChecksumBasis,
     settled_log: SettledPrefixLog,
     effects: ConfirmedEffectQueue<E>,
@@ -299,6 +300,7 @@ impl<S, I: Clone + PartialEq, E> RollbackCore<S, I, E> {
                 speculative_digests: FrameRing::new(steps),
                 first_incorrect_frame: None,
                 frontier: VerificationFrontier::default(),
+                timeline_initialized: false,
                 basis: ChecksumBasis::default(),
                 settled_log: SettledPrefixLog::new(config.settled_log_capacity),
                 effects: ConfirmedEffectQueue::new(),
@@ -713,7 +715,7 @@ impl<S, I: Clone + PartialEq, E> RollbackCore<S, I, E> {
                 ));
             }
         }
-        let same = anchor.is_some_and(|a| a.basis == state.basis);
+        let same = state.matches_timeline(anchor);
         let (frame, basis, prefix) =
             self.with_rescue(b, t, RescueTxn::Replace, |state, scratch, b| {
                 let frame = b
@@ -889,14 +891,25 @@ impl<S, I: Clone + PartialEq, E> CoreState<S, I, E> {
         if let Some(t) = materialized {
             self.frontier.mark_materialized(t);
         }
-        if self.pending_rollback_frame().is_some() {
+        let pending = self.pending_rollback_frame();
+        let safe_end = pending.unwrap_or(self.current_frame);
+        let safe = self
+            .horizon(cuts.as_deref())
+            .zip(safe_end.checked_sub(1))
+            .map(|(h, last)| h.min(last.after_step()));
+        // Mode B can publish an authoritative prefix while its suffix awaits replay.
+        if pending.is_none() || cuts.is_some() {
+            if let Some(target) = safe {
+                self.frontier.mark_reconciled(target);
+            }
+            if self.status == SessionStatus::WaitingForInputs && !self.full(cuts.as_deref()) {
+                self.status = SessionStatus::Running;
+            }
+        }
+        if pending.is_some() {
             return;
         }
-        if let Some(h) = self.horizon(cuts.as_deref())
-            && let Some(last) = self.current_frame.checked_sub(1)
-        {
-            let target = h.min(last.after_step());
-            self.frontier.mark_reconciled(target);
+        if let Some(target) = safe {
             let start = self
                 .frontier
                 .committed()
@@ -923,9 +936,6 @@ impl<S, I: Clone + PartialEq, E> CoreState<S, I, E> {
             for q in &mut self.queues {
                 q.prune_to(keep);
             }
-        }
-        if self.status == SessionStatus::WaitingForInputs && !self.full(cuts.as_deref()) {
-            self.status = SessionStatus::Running;
         }
         if let Some(c) = cuts
             && let Some(comm) = self.frontier.committed()
@@ -1116,6 +1126,9 @@ impl<S, I: Clone + PartialEq, E> CoreState<S, I, E> {
             .committed()
             .or_else(|| self.floor_frame.checked_sub(1).map(BeforeFrame::after_step))
     }
+    fn matches_timeline(&self, anchor: Option<CheckpointAnchor>) -> bool {
+        self.timeline_initialized && anchor.is_some_and(|a| a.basis == self.basis)
+    }
     fn reset_timeline(
         &mut self,
         start: BeforeFrame,
@@ -1144,6 +1157,7 @@ impl<S, I: Clone + PartialEq, E> CoreState<S, I, E> {
             self.frontier.mark_reconciled(tick);
             self.frontier.mark_committed(tick);
         }
+        self.timeline_initialized = true;
         self.basis = basis;
         self.settled_log.reset_with_prefix(running_prefix);
         if same_epoch {
@@ -1357,6 +1371,16 @@ impl<S, I: Clone + PartialEq, E> DeterministicSession<S, I, E> {
     /// Highest input frame confirmed continuously by every player.
     pub fn all_players_confirmed_through(&self) -> Option<BeforeFrame> {
         self.core.state.all_players_confirmed_through()
+    }
+    pub(crate) fn matches_timeline(&self, anchor: Option<CheckpointAnchor>) -> bool {
+        self.core.state.matches_timeline(anchor)
+    }
+    pub(crate) fn local_input_floor(&self) -> BeforeFrame {
+        self.core
+            .state
+            .queues
+            .get(self.config().local_player)
+            .map_or(self.current_frame(), InputQueue::floor_frame)
     }
     /// Read a retained local confirmation from the simulation queue.
     pub fn local_input(&self, f: BeforeFrame) -> Option<&I> {

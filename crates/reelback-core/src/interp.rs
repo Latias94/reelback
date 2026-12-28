@@ -500,11 +500,31 @@ pub struct RenderTime {
 /// Anchors render time to an authoritative server tick and a monotonic host timestamp.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct InterpolationClock {
-    anchor: Option<CompletedTick>,
     last: Option<crate::Timestamp>,
-    elapsed_us: u64,
+    phase: TickPhase,
+    target: TickPhase,
     observed: Option<(CompletedTick, crate::Timestamp)>,
+    pending_observation: bool,
     cursor: Option<RenderTime>,
+}
+#[derive(Debug, Clone, Copy, Default)]
+struct TickPhase {
+    whole: u64,
+    remainder: u64,
+    duration: u64,
+}
+impl TickPhase {
+    fn at_duration(self, dt: u128) -> u128 {
+        u128::from(self.whole) * dt
+            + u128::from(self.remainder) * dt / u128::from(self.duration.max(1))
+    }
+    fn from_micros(us: u128, dt: u128) -> Option<Self> {
+        Some(Self {
+            whole: u64::try_from(us / dt).ok()?,
+            remainder: (us % dt) as u64,
+            duration: dt as u64,
+        })
+    }
 }
 impl InterpolationClock {
     /// Creates a clock awaiting its first observation.
@@ -514,21 +534,26 @@ impl InterpolationClock {
     }
     /// Advances the observed head without rewinding the presentation cursor.
     pub fn observe(&mut self, tick: CompletedTick, now: crate::Timestamp) {
-        if self.anchor.is_none() {
+        if self.observed.is_none() {
             self.reset(tick, now);
         } else if self
             .observed
             .is_none_or(|(old, stamp)| tick > old && now >= stamp)
         {
             self.observed = Some((tick, now));
+            self.pending_observation = true;
         }
     }
     /// Replaces the anchor on a new timeline. The sample buffer applies its own delay.
     pub fn reset(&mut self, tick: CompletedTick, now: crate::Timestamp) {
         self.cursor = None;
-        self.elapsed_us = 0;
+        self.phase = TickPhase {
+            whole: tick.get(),
+            ..Default::default()
+        };
+        self.target = self.phase;
         self.observed = Some((tick, now));
-        self.anchor = Some(tick);
+        self.pending_observation = false;
         self.last = Some(now);
     }
     /// Converts elapsed microseconds with integer arithmetic, ignoring backward time jumps.
@@ -537,15 +562,19 @@ impl InterpolationClock {
         now: crate::Timestamp,
         tick_duration_us: core::num::NonZeroU64,
     ) -> Option<RenderTime> {
-        let tick = self.anchor?;
-        let now = now.max(self.last?).max(self.observed?.1);
-        let dt = tick_duration_us.get();
-        let delta = now.saturating_sub(self.last?);
         let (head, arrival) = self.observed?;
-        let target = (head.get() - tick.get())
-            .saturating_mul(dt)
-            .saturating_add(now.saturating_sub(arrival));
-        let nominal = self.elapsed_us.saturating_add(delta);
+        let last = self.last?;
+        let now = now.max(last).max(arrival);
+        let dt = u128::from(tick_duration_us.get());
+        let delta = u128::from(now.saturating_sub(last));
+        // Both cursors preserve completed ticks across a rate change. Only a fresh
+        // observation replaces the extrapolated server phase.
+        let target = if self.pending_observation {
+            u128::from(head.get()) * dt + u128::from(now.saturating_sub(arrival))
+        } else {
+            self.target.at_duration(dt) + delta
+        };
+        let nominal = self.phase.at_duration(dt) + delta;
         // Spread phase error over eight updates, with at most 5% rate change.
         let slew = (target.abs_diff(nominal) / 8).min(delta / 20);
         let elapsed = if target > nominal {
@@ -553,8 +582,11 @@ impl InterpolationClock {
         } else {
             nominal.saturating_sub(slew)
         };
-        self.elapsed_us = elapsed;
-        let whole = CompletedTick(tick.get().checked_add(elapsed / dt)?);
+        let phase = TickPhase::from_micros(elapsed, dt)?;
+        self.target = TickPhase::from_micros(target, dt)?;
+        self.pending_observation = false;
+        self.phase = phase;
+        let whole = CompletedTick(phase.whole);
         self.last = Some(now);
         let time = RenderTime {
             whole,

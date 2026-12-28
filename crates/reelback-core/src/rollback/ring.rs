@@ -9,6 +9,7 @@ use super::RollbackBackend;
 #[derive(Debug)]
 struct RingSlot<S> {
     frame: Option<BeforeFrame>,
+    generation: u64,
     snapshot: Option<S>,
 }
 
@@ -16,6 +17,7 @@ impl<S> RingSlot<S> {
     const fn empty() -> Self {
         Self {
             frame: None,
+            generation: 0,
             snapshot: None,
         }
     }
@@ -26,6 +28,7 @@ impl<S> RingSlot<S> {
 pub struct SnapshotRing<S> {
     slots: Vec<RingSlot<S>>,
     last_pruned_before: BeforeFrame,
+    generation: u64,
 }
 
 impl<S> SnapshotRing<S> {
@@ -40,6 +43,7 @@ impl<S> SnapshotRing<S> {
         Self {
             slots,
             last_pruned_before: BeforeFrame(0),
+            generation: 0,
         }
     }
 
@@ -86,6 +90,13 @@ impl<S> SnapshotRing<S> {
         }
     }
 
+    /// Installation tag of the retained snapshot. Replaying the same frame replaces its tag.
+    #[must_use]
+    pub fn generation(&self, frame: BeforeFrame) -> Option<u64> {
+        let slot = self.slots.get(self.slot_index(frame))?;
+        (slot.frame == Some(frame) && slot.snapshot.is_some()).then_some(slot.generation)
+    }
+
     /// Returns whether `frame` is currently retained in the ring.
     #[must_use]
     pub fn contains(&self, frame: BeforeFrame) -> bool {
@@ -104,6 +115,8 @@ impl<S> SnapshotRing<S> {
         };
         let mut displaced = core::mem::replace(&mut slot.snapshot, snap);
         backend.recycle_slot(&mut displaced);
+        self.generation = self.generation.saturating_add(1);
+        slot.generation = self.generation;
         slot.frame = Some(frame);
     }
 

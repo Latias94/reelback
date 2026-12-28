@@ -222,7 +222,10 @@ impl ServerPeerState {
             input_buffer: PeerInputBuffer::new(config.input_buffer),
             input_ack_dirty: false,
             last_input_ack_at: None,
-            egress_tokens: safe_mtu_tokens(config.peer_mtu(limits)),
+            egress_tokens: safe_mtu_tokens(config.packet_bytes(config.peer_mtu(limits))),
+            unlimited: config
+                .egress_budget
+                .is_none_or(|cfg| cfg.max_peer_egress_bps == 0 && cfg.max_room_egress_bps == 0),
             egress_rem_bits: 0,
 
             work: PeerWork::new(config, limits),
@@ -250,6 +253,7 @@ struct InGamePeerState {
     input_ack_dirty: bool,
     last_input_ack_at: Option<Timestamp>,
     egress_tokens: i64,
+    unlimited: bool,
     egress_rem_bits: u64,
 
     work: PeerWork,
@@ -277,6 +281,7 @@ impl PeerWork {
             .min(crate::MAX_RECORDS_PER_STATE_BATCH);
         let mut packer = MtuStateDatagramPacker::new();
         packer.reserve_candidates(n);
+        packer.reserve_mtu(config.peer_mtu(limits));
         Self {
             pack_budget_bytes: usize::MAX,
             fence_budget_bytes: usize::MAX,
@@ -818,6 +823,7 @@ impl ServerRoom {
             return false;
         };
         p.priority.warm_entity(entity, component);
+        p.replication.warm_entity(entity, component);
         true
     }
 
@@ -1014,7 +1020,7 @@ impl ServerRoom {
                 .get_mut(&session)
                 .and_then(ServerPeerState::game_mut)
                 .ok_or(SendError::NotConnected)?;
-            if self.config.egress_budget.is_some() && peer.egress_tokens < safe_mtu_tokens(bytes) {
+            if !peer.is_unlimited() && peer.egress_tokens < safe_mtu_tokens(bytes) {
                 return Err(SendError::WouldBlock);
             }
             if let Err(rejected) = self.mux.try_send(
@@ -1915,7 +1921,7 @@ impl PackContext<'_> {
         let prepare = |packer: &mut MtuStateDatagramPacker, batch: &mut [u8]| {
             let reserved = peer_mtu.saturating_sub(batch.len());
             let policy = |entity, component| self.dependencies.policy(entity, component);
-            packer.prepare(
+            packer.prepare_bounded(
                 PackRequest {
                     shadow: self.shadow,
                     schemas: self.schemas,
@@ -1935,10 +1941,12 @@ impl PackContext<'_> {
                         .saturating_sub(reserved),
                 },
                 batch,
+                peer_mtu,
+                reserved,
             )
         };
         let mut summary = prepare(&mut work.packer, batch)?;
-        if prefix.is_some() && summary.oversized_count > 0 {
+        if prefix.is_some() && work.packer.retry_without_prefix() {
             // Retry even a partially filled batch so continuous inputs cannot starve a group.
             // Only dispatch may commit the batch or clear the pending standalone ACK.
             work.packer.discard();
@@ -1978,6 +1986,10 @@ fn spawn_sent(
 }
 
 impl InGamePeerState {
+    fn is_unlimited(&self) -> bool {
+        self.unlimited
+    }
+
     /// Reserve reliable traffic before clamping the remaining payload budget to the MTU.
     fn plan_egress(
         &mut self,
@@ -1986,13 +1998,14 @@ impl InGamePeerState {
         cap: u64,
         sample: Option<TransportTelemetry>,
     ) -> Option<usize> {
-        let mtu_tokens = safe_mtu_tokens(mtu);
+        let mtu_tokens = safe_mtu_tokens(mtu.saturating_add(cfg.per_packet_overhead_bytes));
         let bits_per_tick_byte = 8 * u128::from(cfg.nominal_tick_hz.max(1));
         let mut bps = cap;
         if let Some(rate) = sample.and_then(|s| s.estimated_bandwidth_bps.filter(|&n| n > 0)) {
             bps = bps.min(rate);
         }
-        if bps == u64::MAX {
+        self.unlimited = bps == u64::MAX;
+        if self.is_unlimited() {
             // Unlimited ticks must not accumulate debt against a future bandwidth sample.
             self.egress_tokens = mtu_tokens;
             self.egress_rem_bits = 0;
@@ -2006,9 +2019,7 @@ impl InGamePeerState {
             .min(i64::MAX / 4);
         self.egress_rem_bits = (total_bits % bits_per_tick_byte) as u64;
         let floor_tokens = safe_mtu_tokens(cfg.min_peer_datagram_bytes);
-        let burst = safe_mtu_tokens(mtu.saturating_add(cfg.per_packet_overhead_bytes))
-            .saturating_mul(2)
-            .max(floor_tokens);
+        let burst = mtu_tokens.saturating_mul(2).max(floor_tokens);
         let next_tokens = self.egress_tokens.saturating_add(refill);
         if next_tokens >= burst {
             self.egress_tokens = burst;
@@ -2022,9 +2033,7 @@ impl InGamePeerState {
                 .saturating_sub(cfg.per_packet_overhead_bytes)
         };
         self.work.pack_budget_bytes = available(self.egress_tokens);
-        self.work.fence_budget_bytes = available(self.egress_tokens.saturating_add(
-            safe_mtu_tokens(mtu.saturating_add(cfg.per_packet_overhead_bytes)),
-        ));
+        self.work.fence_budget_bytes = available(self.egress_tokens.saturating_add(mtu_tokens));
         let steady_bytes =
             usize::try_from(u128::from(bps) / bits_per_tick_byte).unwrap_or(usize::MAX);
         Some(steady_bytes)
@@ -2040,6 +2049,9 @@ impl InGamePeerState {
     // A reliable message can span multiple MTUs. Keep its entire cost until refilled.
     // The one-MTU credit is applied exclusively when packing critical records.
     fn spend_tokens(&mut self, bytes: usize) {
+        if self.is_unlimited() {
+            return;
+        }
         let spent = i64::try_from(bytes).unwrap_or(i64::MAX);
         self.egress_tokens = self.egress_tokens.saturating_sub(spent);
     }

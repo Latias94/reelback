@@ -448,18 +448,11 @@ impl ConfirmationCutTracker {
         }
         self.incomplete.remove(&cut.arrival);
         self.waiting.insert(cut.arrival);
-        Ok(self.take_ready(part.scope, epochs))
+        Ok(self.try_materialize_scope(part.scope, epochs))
     }
 
     /// Re-evaluates complete cuts after a structural epoch update.
     pub fn try_materialize_scope(
-        &mut self,
-        scope: ScopeId,
-        epochs: &ScopeEpochTracker,
-    ) -> Option<CompletedTick> {
-        self.take_ready(scope, epochs).map(|c| c.tick)
-    }
-    pub(crate) fn take_ready(
         &mut self,
         scope: ScopeId,
         epochs: &ScopeEpochTracker,

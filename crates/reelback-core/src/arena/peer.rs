@@ -40,6 +40,9 @@ impl EncodedInputRing {
             }
         }
     }
+    pub fn len(&self) -> usize {
+        self.slots.len()
+    }
     pub fn last(&self) -> Option<BeforeFrame> {
         self.slots.back().map(|v| v.0)
     }
@@ -92,6 +95,21 @@ impl<I> ArenaPeer<I> {
                     .and_then(|f| f.checked_add(1))
                     .unwrap_or_default(),
             )
+    }
+    // Drain retained pre-checkpoint inputs first. Only a checkpoint can justify
+    // crossing a gap in a reliable stream, never ordinary history eviction.
+    pub fn resume_reliable(&mut self, history: &EncodedInputRing, checkpoint: BeforeFrame) {
+        if let Some(next) = self.ack.next_reliable_frame(self.send_origin)
+            && next < checkpoint
+            && history.get(next).is_none()
+        {
+            self.send_origin = history
+                .iter()
+                .map(|(&f, _)| f)
+                .find(|&f| f > next)
+                .unwrap_or(checkpoint)
+                .min(checkpoint);
+        }
     }
     pub fn reset(&mut self, same: bool, start: BeforeFrame, has_history: bool) {
         self.send_origin = if same && has_history {

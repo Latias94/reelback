@@ -22,7 +22,9 @@ use crate::timeline::CompletedTick;
 
 pub use interest::{DualRadiusInterest, InterestDecision, QuarantineEntry, QuarantineTable};
 pub use lag_comp::{LagCompBackend, LagCompHit, LagCompQuery, LagCompRay};
-pub use peer::{MAX_RECORDS_PER_STATE_BATCH, PeerBaseline, PeerReplicationState, SentRecordMeta};
+pub use peer::{
+    MAX_RECORDS_PER_STATE_BATCH, PeerBaseline, PeerReplicationState, SentRecordMeta, SleepingDebt,
+};
 pub use shadow::{ShadowSlot, ShadowTable};
 pub use spatial::{SpatialGridConfig, SpatialGridError, SpatialGridInterest, SpatialPos};
 
