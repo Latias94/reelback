@@ -23,6 +23,17 @@ pub(super) async fn report_handshake_error(
         .await;
 }
 
+pub(super) async fn send_handshake_ok<E>(
+    tx: &EventSender,
+    deadline: tokio::time::Instant,
+    shutdown: &mut watch::Receiver<bool>,
+    write: impl std::future::Future<Output = Result<(), E>>,
+) -> Result<queue::ControlPermit, HandshakeStepError> {
+    let ready = handshake_io(deadline, shutdown, tx.reserve_control()).await?;
+    handshake_io(deadline, shutdown, write).await?;
+    Ok(ready)
+}
+
 pub(super) async fn handshake_io<T, E>(
     deadline: tokio::time::Instant,
     shutdown: &mut watch::Receiver<bool>,
@@ -185,12 +196,16 @@ pub(super) async fn run_server_session(
         conn_guard.close_now(5, b"encode handshake ok failed");
         return;
     };
-    if handshake_io(deadline, &mut shutdown_rx, ord_send.write_all(&ok_frame))
-        .await
-        .is_err()
-    {
+    let Ok(ready) = send_handshake_ok(
+        &event_tx,
+        deadline,
+        &mut shutdown_rx,
+        ord_send.write_all(&ok_frame),
+    )
+    .await
+    else {
         return;
-    }
+    };
 
     // Accept the fixed pool of `negotiated_pool` (2..=4) long-lived bulk streams ONCE.
     let mut bulk_slots: Vec<Option<(SendStream, RecvStream)>> =
@@ -238,6 +253,7 @@ pub(super) async fn run_server_session(
     drop(handshake_permit);
 
     run_active_session(
+        ready,
         conn,
         conn_guard,
         session_id,
@@ -382,7 +398,11 @@ pub(super) async fn run_client_session(
         bulk_streams.push((s, r));
     }
 
+    let Some(ready) = steps.io(10, event_tx.reserve_control()).await else {
+        return;
+    };
     run_active_session(
+        ready,
         conn,
         conn_guard,
         session_id,

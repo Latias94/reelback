@@ -279,6 +279,12 @@ pub(crate) fn encode_snapshot(sample: &RelayStateSample) -> Result<Vec<u8>, Rela
     encode_reliable_state(sample, TAG_STATE_SNAPSHOT)
 }
 
+pub(crate) fn encode_post_teleport_state(
+    sample: &RelayStateSample,
+) -> Result<Vec<u8>, RelayCodecError> {
+    encode_reliable_state(sample, TAG_POST_TELEPORT_STATE)
+}
+
 fn encode_reliable_state(sample: &RelayStateSample, tag: u8) -> Result<Vec<u8>, RelayCodecError> {
     let binding = sample.binding;
     encode_sample(
@@ -408,7 +414,7 @@ pub fn encode_relay_message(msg: &RelayWireMessage) -> Result<Vec<u8>, RelayCode
             out.extend_from_slice(&topology_epoch.to_le_bytes());
         }
         RelayWireMessage::PostTeleportState(sample) => {
-            return encode_reliable_state(sample, TAG_POST_TELEPORT_STATE);
+            return encode_post_teleport_state(sample);
         }
         RelayWireMessage::StateSnapshot(sample) => return encode_snapshot(sample),
         RelayWireMessage::StateUpdate {

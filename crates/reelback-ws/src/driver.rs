@@ -1004,6 +1004,17 @@ async fn report_handshake_error(
         .await;
 }
 
+async fn send_handshake_ok<E>(
+    tx: &EventSender,
+    deadline: tokio::time::Instant,
+    shutdown: &mut watch::Receiver<bool>,
+    write: impl std::future::Future<Output = Result<(), E>>,
+) -> Result<queue::ControlPermit, HandshakeStepError> {
+    let ready = handshake_io(deadline, shutdown, tx.reserve_control()).await?;
+    handshake_io(deadline, shutdown, write).await?;
+    Ok(ready)
+}
+
 async fn handshake_io<T, E>(
     deadline: tokio::time::Instant,
     shutdown: &mut watch::Receiver<bool>,
@@ -1167,20 +1178,21 @@ async fn run_server_ws_session(
     let max_rel_u32 = u32::try_from(negotiated_max_rel_usize).unwrap_or(u32::MAX);
     let max_unrel_u32 = u32::try_from(negotiated_max_unrel_usize).unwrap_or(u32::MAX);
     let ok_msg = encode_handshake_ok(max_rel_u32, max_unrel_u32);
-    if handshake_io(
+    let Ok(ready) = send_handshake_ok(
+        &event_tx,
         deadline,
         &mut shutdown_rx,
         ws.send(Message::Binary(ok_msg.into())),
     )
     .await
-    .is_err()
-    {
+    else {
         return;
-    }
+    };
 
     drop(handshake_permit);
 
     run_active_ws_session(
+        ready,
         ws,
         session_id,
         Some(peer_id),
@@ -1306,7 +1318,15 @@ async fn run_client_ws_session(
         }
     };
 
+    let ready = match handshake_io(deadline, &mut shutdown_rx, event_tx.reserve_control()).await {
+        Ok(ready) => ready,
+        Err(error) => {
+            report_handshake_error(error, &event_tx, session_id, 6).await;
+            return;
+        }
+    };
     run_active_ws_session(
+        ready,
         ws,
         session_id,
         None,
@@ -1429,6 +1449,7 @@ async fn next_data(
 
 #[allow(clippy::too_many_arguments)]
 async fn run_active_ws_session<S>(
+    ready: queue::ControlPermit,
     ws: WebSocketStream<S>,
     session_id: SessionId,
     peer_id: Option<PeerId>,
@@ -1473,17 +1494,11 @@ async fn run_active_ws_session<S>(
         connected: true,
         terminal_pending: false,
     };
-    if event_tx
-        .send(InternalEvent::SessionReady {
-            session: session_id,
-            handle,
-            limits,
-        })
-        .await
-        .is_err()
-    {
-        return;
-    }
+    ready.send(InternalEvent::SessionReady {
+        session: session_id,
+        handle,
+        limits,
+    });
 
     let ping_interval = Duration::from_millis(config.keepalive_interval_ms.max(250));
     let idle_limit = Duration::from_millis(config.idle_timeout_ms.max(1_000));

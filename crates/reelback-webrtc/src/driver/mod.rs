@@ -61,7 +61,8 @@ pub struct WebRtcConfig {
     pub handshake_timeout_us: u64,
     /// Maximum queued outbound UDP datagrams (top 25% reserved for STUN/DTLS/control packets).
     pub max_outbound_datagrams: usize,
-    /// Hard cap on queued inbound [`reelback_core::TransportEvent`]s (must be `>= 4`).
+    /// Shared inbound event capacity (at least four). Disconnects are accounted separately.
+    /// When retained messages block the queue, active sessions have one extra slot each.
     pub max_pending_events: usize,
     /// Statistics emission interval in milliseconds (`0` disables periodic `PeerStats`).
     pub stats_interval_ms: u64,

@@ -361,8 +361,8 @@ pub enum WorkerCommand {
     Send {
         /// Target semantic lane.
         lane: Lane,
-        /// Remaining Fast deadline budget at dispatch, in milliseconds.
-        remaining_ms: Option<u32>,
+        /// Remaining Fast deadline budget at dispatch, in microseconds.
+        remaining_us: Option<u64>,
         /// Whether this packet may be dropped while background-tabbed.
         is_replaceable_snapshot: bool,
         /// Raw payload bytes.
@@ -911,13 +911,13 @@ impl<const WS: bool> BrowserCore<WS> {
         }
     }
 
-    pub(crate) fn remaining_ms(&self, message: &OutboundMessage) -> Option<u32> {
+    pub(crate) fn remaining_us(&self, message: &OutboundMessage) -> Option<u64> {
         if message.lane != Lane::UnreliableFast {
             return None;
         }
-        message.deadline.map(|deadline| {
-            u32::try_from(deadline.saturating_sub(self.last_now) / 1000).unwrap_or(u32::MAX)
-        })
+        message
+            .deadline
+            .map(|deadline| deadline.saturating_sub(self.last_now))
     }
 
     fn stage_disconnect(&mut self, reason: DisconnectReason) {
@@ -1034,7 +1034,7 @@ impl<const WS: bool> TransportDriver for BrowserCore<WS> {
             Ok(PreparedSend::Dispatch) => {
                 self.record_dispatched(message.lane, message.payload.len());
                 self.outbound_commands.push_back(WorkerCommand::Send {
-                    remaining_ms: self.remaining_ms(&message),
+                    remaining_us: self.remaining_us(&message),
                     lane: message.lane,
                     is_replaceable_snapshot: message.is_replaceable_snapshot,
                     payload: message.payload,

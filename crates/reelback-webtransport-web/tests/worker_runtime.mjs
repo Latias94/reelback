@@ -531,7 +531,7 @@ test('WT ready failure is immediately distinct from handshake timeout', async ()
 test('thaw and visibility changes invalidate delayed pongs and retain at most 32 probes', async () => {
   const f = fixture();
   await f.connected;
-  for (let i = 0; i < 33; ++i) f.tick();
+  for (let i = 0; i < 33; ++i) { f.tick(); await settle(); }
   const pong = n => f.datagrams.feed('22' + n.toString(16).padStart(2, '0') + '00'.repeat(7));
   f.advance(10);
   pong(1); pong(2); await settle();
@@ -542,7 +542,7 @@ test('thaw and visibility changes invalidate delayed pongs and retain at most 32
   f.tick();
   f.dispatch({type:'visibility', hidden:true});
   f.dispatch({type:'visibility', hidden:false});
-  pong(34);
+  pong(34); await settle();
   f.tick(); f.advance(20); pong(35);
   await settle();
   assert.deepEqual(f.of('rtt').map(m => m.rttUs), [10000,20000]);
@@ -642,4 +642,63 @@ test('Fast coalesces only while hidden and respects time spent in IPC', async ()
   assert.deepEqual(f.datagrams.writes, []);
   assert.deepEqual(f.of('tx_ack'), [{type:'tx_ack',lane:0,bytes:1,delivered:false}]);
   assert.equal(f.of('app_drop').length, 1);
+});
+
+test('PING and PONG skip a saturated writer and Fast waits through negative pressure', async () => {
+  const f = fixture();
+  let release;
+  const writer = f.datagrams.writable.getWriter();
+  f.datagrams.writable.getWriter = () => writer;
+  await f.connected;
+  f.datagrams.write = () => new Promise(resolve => { release = resolve; });
+  f.tick();
+  await settle();
+  assert.equal(writer.desiredSize, 0);
+  f.tick();
+  f.datagrams.feed('210100000000000000');
+  await settle();
+  assert.equal(writer.desiredSize, 0);
+  // Model a PONG already queued by the time Fast checks the writer.
+  const pong = writer.write(bytes('220100000000000000'));
+  assert.equal(writer.desiredSize, -1);
+  const fast = f.dispatch({ type:'send', lane:0, remainingMs:0.5, payload:bytes('aa').buffer });
+  f.advance(0.501);
+  f.datagrams.write = undefined;
+  release();
+  await Promise.all([pong, fast]);
+  assert.deepEqual(f.datagrams.writes.map(x => x.slice(0, 2)), ['21', '22']);
+  assert.deepEqual(f.of('tx_ack'), [{type:'tx_ack', lane:0, bytes:1, delivered:false}]);
+});
+
+for (const shrink of [false, true]) {
+  test('Fast rechecks MTU and preserves fractional deadlines after ready, shrink=' + shrink, async () => {
+    const f = fixture(); await f.connected;
+    let release;
+    f.datagrams.write = () => new Promise(resolve => { release = resolve; });
+    const first = f.dispatch({type:'send', lane:0, payload:bytes('01').buffer});
+    await settle();
+    const next = f.dispatch({type:'send', lane:0, remainingMs:0.75, payload:bytes('abcd').buffer});
+    f.advance(0.5);
+    if (shrink) f.datagrams.maxDatagramSize = 2;
+    f.datagrams.write = undefined;
+    release();
+    await Promise.all([first, next]);
+    assert.deepEqual(f.datagrams.writes, shrink ? ['2001'] : ['2001', '20abcd']);
+    assert.deepEqual(f.of('tx_ack').find(m => m.bytes === 2).delivered, !shrink);
+    assert.equal(f.of('app_drop').length, Number(shrink));
+    if (shrink) assert.equal(f.of('payload_limits_changed').at(-1).maxUnreliable, 1);
+  });
+}
+
+test('a terminal datagram writer releases Fast credit without waiting for ready', async () => {
+  const f = fixture();
+  const writer = f.datagrams.writable.getWriter();
+  f.datagrams.writable.getWriter = () => writer;
+  await f.connected;
+  await writer.abort();
+  assert.equal(writer.desiredSize, null);
+  await f.dispatch({type:'send', lane:0, payload:bytes('01').buffer});
+  assert.deepEqual(f.datagrams.writes, []);
+  assert.deepEqual(f.of('app_drop'), [{type:'app_drop', count:1}]);
+  assert.deepEqual(f.of('tx_ack'), [{type:'tx_ack', lane:0, bytes:1, delivered:false}]);
 });

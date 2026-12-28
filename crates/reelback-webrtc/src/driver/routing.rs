@@ -84,12 +84,20 @@ impl WebRtcEngine {
 
     pub(in crate::driver) fn poll_transmit(&mut self) -> Option<WebRtcDatagram> {
         self.drain_timed_fast();
-        self.outbound_datagrams.pop_front()
+        while let Some(d) = self.outbound_datagrams.pop_front() {
+            if d.terminal_deadline
+                .is_none_or(|end| end > self.time.last_ts)
+            {
+                return Some(d.packet);
+            }
+        }
+        None
     }
 
     pub(in crate::driver) fn drain_transmits(&mut self, out: &mut Vec<WebRtcDatagram>) {
         self.drain_timed_fast();
-        out.extend(self.outbound_datagrams.drain(..));
+        self.expire_terminal_datagrams();
+        out.extend(self.outbound_datagrams.drain(..).map(|d| d.packet));
     }
 
     pub(in crate::driver) fn pump_udp_socket(
@@ -141,6 +149,7 @@ impl WebRtcEngine {
             let Some(dgram) = self.outbound_datagrams.front() else {
                 break;
             };
+            let dgram = &dgram.packet;
             match send(dgram) {
                 Ok(_) => {
                     let _ = self.outbound_datagrams.pop_front();
