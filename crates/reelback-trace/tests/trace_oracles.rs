@@ -12,7 +12,7 @@ fn recorder(cap: usize) -> TraceRecorder {
 fn read(r: &TraceRecorder) -> TraceDocument {
     let bytes = r.encode_rbtrace().unwrap();
     assert_eq!(bytes, r.encode_rbtrace().unwrap());
-    assert_eq!(&bytes[..12], b"RBTRC01\0\x01\0<\0");
+    assert_eq!(&bytes[..12], b"RBTRC02\0\x02\0<\0");
     let doc = TraceReader::from_bytes(&bytes, bytes.len()).unwrap();
     assert!(doc.frames.iter().eq(r.frames()));
     doc
@@ -103,12 +103,11 @@ fn room_wire_costs_and_clock_survive_offline_capture() {
         acked_bandwidth_bps: Some(320000),
         ..Default::default()
     });
-    r.record_netdbg_snapshot(&NetDbgSnapshot {
+    r.set_frame_metrics(TraceFrameMetrics {
         clock_speed_permille: 994,
         input_delay_ticks: 2,
-        total_replay_steps: 900,
+        reconcile_wakes: 1,
         smoothed_rtt_us: Some(1),
-        ..Default::default()
     });
     for e in [
         TelemetryEvent::RollbackExecuted {
@@ -116,13 +115,12 @@ fn room_wire_costs_and_clock_survive_offline_capture() {
             steps: 2,
         },
         TelemetryEvent::RollbackAborted { rescued: true },
-        TelemetryEvent::ReconciliationApplied { woke_body: true },
         TelemetryEvent::DesyncDetected {
             peer: PeerId(7),
             tick: CompletedTick(2),
         },
         TelemetryEvent::BudgetDrop {
-            lane: 1,
+            lane: Lane::ReliableBulk,
             bytes: 250,
         },
     ] {
@@ -171,13 +169,60 @@ fn room_wire_costs_and_clock_survive_offline_capture() {
         ),
         (994, 2, 2, 1, 1)
     );
+    use BuiltinTraceEvent::*;
     assert_eq!(
-        f.events
-            .iter()
-            .map(|e| (e.kind, e.a, e.b))
-            .collect::<Vec<_>>(),
-        [(1, 1, 2), (2, 1, 0), (3, 1, 0), (4, 7, 2), (5, 1, 250)]
+        f.events,
+        [
+            RollbackExecuted {
+                restore_frame: BeforeFrame(1),
+                steps: 2
+            },
+            RollbackAborted { rescued: true },
+            DesyncDetected {
+                peer: PeerId(7),
+                tick: CompletedTick(2)
+            },
+            BudgetDrop {
+                lane: Lane::ReliableBulk,
+                bytes: 250
+            },
+        ]
+        .map(TraceEventPayload::Builtin)
     );
+}
+
+#[test]
+fn custom_markers_never_alias_builtin_events() {
+    let mut r = recorder(1);
+    r.begin_tick(CompletedTick(0), 0);
+    r.on_event(TelemetryEvent::RollbackExecuted {
+        restore_frame: BeforeFrame(7),
+        steps: 1,
+    });
+    for kind in [0, 1, 2, 3, 4, 5, u16::MAX] {
+        r.record_custom_event(TraceCategory::Rollback, kind, 7, 1);
+    }
+    for lane in [
+        Lane::UnreliableFast,
+        Lane::ReliableBulk,
+        Lane::ReliableOrdered,
+    ] {
+        r.on_event(TelemetryEvent::BudgetDrop {
+            lane,
+            bytes: usize::MAX,
+        });
+    }
+    r.finish_tick();
+    let doc = read(&r);
+    let frame = &doc.frames[0];
+    assert_eq!(frame.rollback_steps, 1);
+    assert_eq!(frame.budget_drops, 3);
+    assert!(matches!(frame.events[0], TraceEventPayload::Builtin(_)));
+    assert!(matches!(
+        frame.events[2],
+        TraceEventPayload::Custom { kind: 1, .. }
+    ));
+    assert_eq!(r.to_json().matches(r#""type":"Custom""#).count(), 7);
 }
 
 #[test]
@@ -187,7 +232,10 @@ fn ring_evicts_and_clears_per_tick_state() {
         for i in 0..1000 {
             r.begin_tick(CompletedTick(i), i);
             if i % 2 == 0 {
-                r.on_event(TelemetryEvent::BudgetDrop { lane: 0, bytes: 1 });
+                r.on_event(TelemetryEvent::BudgetDrop {
+                    lane: Lane::UnreliableFast,
+                    bytes: 1,
+                });
             }
             assert_eq!(r.finish_tick().is_some(), cap != 0);
             assert!(r.finish_tick().is_none());
@@ -234,7 +282,8 @@ fn aligned_queries_keep_ties_and_source_labels() {
         assert_eq!(
             server
                 .events_by_category(cat)
-                .filter(|(t, e)| e.category == cat && t.0 == e.a)
+                .filter(|(t, e)| e.category() == cat
+                    && matches!(e, TraceEventPayload::Custom {a,..} if t.0 == *a))
                 .count(),
             3
         );
@@ -292,10 +341,18 @@ fn valid_digest_does_not_authorize_malformed_lengths_or_tags() {
         (16, TraceError::InvalidString),
         (66, TraceError::InvalidTag),
         (78, TraceError::InvalidTag),
+        (79, TraceError::InvalidTag),
     ] {
         let mut bad = body.clone();
         bad[pos] = 255;
         assert_eq!(check(bad), err);
+    }
+    // A valid checksum must not admit noncanonical booleans or unknown lanes.
+    for (tag, value) in [(2, 2), (4, 3)] {
+        let mut bad = body.clone();
+        bad[78] = tag;
+        bad[79] = value;
+        assert_eq!(check(bad), TraceError::InvalidTag);
     }
     for pos in [12, 22, 26, 70, 74] {
         for n in 0..64 {
@@ -372,7 +429,11 @@ mod http {
         TraceSseServer::bind((Ipv4Addr::LOCALHOST, 0).into(), limit).unwrap()
     }
     fn request(server: &TraceSseServer, path: &str) -> BufReader<TcpStream> {
-        let mut s = TcpStream::connect(server.local_addr()).unwrap();
+        let mut addr = server.local_addr();
+        if addr.ip().is_unspecified() {
+            addr.set_ip(Ipv4Addr::LOCALHOST.into());
+        }
+        let mut s = TcpStream::connect(addr).unwrap();
         s.set_read_timeout(Some(Duration::from_secs(4))).unwrap();
         write!(s, "{path} HTTP/1.1\r\n\r\n").unwrap();
         BufReader::new(s)
@@ -398,18 +459,28 @@ mod http {
     }
 
     #[test]
+    fn idle_accept_wakes_on_stop_even_when_bound_to_a_wildcard() {
+        let mut server = TraceSseServer::bind((Ipv4Addr::UNSPECIFIED, 0).into(), 1).unwrap();
+        assert!(get(&server, "GET /health").contains("200 OK"));
+        server.request_stop();
+        assert!(server.shutdown_and_join(Duration::from_secs(2)).clean_exit);
+    }
+
+    #[test]
     fn loopback_http_replay_live_limit_and_shutdown() {
         let mut server = bind(1);
         let addr = server.local_addr();
-        server.publish_document_header(r#"{"tick_hz":60}"#.into());
-        server.publish_frame_json("1".into());
+        let mut r = recorder(2);
+        server.publish_header(&r).unwrap();
+        r.begin_tick(CompletedTick(1), 0);
+        server
+            .publish_frame(r.finish_tick().unwrap().clone())
+            .unwrap();
         let health = get(&server, "GET /health");
         assert!(health.contains("200 OK") && health.ends_with(r#"{"ok":true}"#));
         let options = get(&server, "OPTIONS /stream");
         assert!(options.contains("204 No Content") && !options.contains("Content-Length"));
-        assert!(
-            get(&server, "GET /snapshot").ends_with(r#"{"header":{"tick_hz":60},"frames":[1]}"#)
-        );
+        assert!(get(&server, "GET /snapshot").ends_with(&r.to_json()));
         let suffix = " HTTP/1.1\r\n\r\n";
         assert!(get(&server, &"a".repeat(4097 - suffix.len())).contains("431"));
         let mut live = request(&server, "GET /stream");
@@ -420,11 +491,20 @@ mod http {
         );
         assert_eq!(
             block(&mut live),
-            "event: header\ndata: {\"tick_hz\":60}\n\n"
+            format!("event: header\ndata: {}\n\n", r.header_to_json())
         );
-        assert_eq!(block(&mut live), "event: frame\ndata: 1\n\n");
-        server.publish_frame_json("2".into());
-        assert_eq!(block(&mut live), "event: frame\ndata: 2\n\n");
+        let event = |r: &TraceRecorder| {
+            format!(
+                "event: frame\ndata: {}\n\n",
+                frame_to_json(r.frames().back().unwrap(), r.dict())
+            )
+        };
+        assert_eq!(block(&mut live), event(&r));
+        r.begin_tick(CompletedTick(2), 0);
+        server
+            .publish_frame(r.finish_tick().unwrap().clone())
+            .unwrap();
+        assert_eq!(block(&mut live), event(&r));
         let busy = get(&server, "GET /health");
         let (headers, body) = busy.split_once("\r\n\r\n").unwrap();
         assert!(headers.starts_with("HTTP/1.1 503 Service Unavailable\r\n"));
@@ -483,9 +563,12 @@ mod http {
         let mut r = recorder(1);
         r.begin_tick(CompletedTick(42), 9);
         let frame = r.finish_tick().unwrap().clone();
-        server.publish_document_header(r.header_to_json());
-        server.publish_frame_json(frame_to_json(&frame, r.dict()));
-        server.publish_binary_snapshot(&r).unwrap();
+        server.publish_header(&r).unwrap();
+        server.publish_frame(frame).unwrap();
+        r.begin_tick(CompletedTick(43), 10);
+        server
+            .publish_frame(r.finish_tick().unwrap().clone())
+            .unwrap();
         assert!(get(&server, "GET /health?check").ends_with(r#"{"ok":true}"#));
         for path in ["GET /snapshot?x=1", "GET /trace.json?x=1&y=2"] {
             assert!(get(&server, path).ends_with(&r.to_json()));
@@ -496,8 +579,13 @@ mod http {
             .unwrap();
         assert!(response.starts_with(b"HTTP/1.1 200 OK\r\n"));
         assert!(response.ends_with(&r.encode_rbtrace().unwrap()));
-        server.publish_document_header(r.header_to_json());
-        assert!(get(&server, "GET /trace.rbtrace").contains("404 Not Found"));
+        let empty = recorder(1);
+        server.publish_header(&empty).unwrap();
+        response.clear();
+        request(&server, "GET /trace.rbtrace")
+            .read_to_end(&mut response)
+            .unwrap();
+        assert!(response.ends_with(&empty.encode_rbtrace().unwrap()));
     }
 }
 
@@ -586,7 +674,7 @@ fn field_only_samples_and_latest_optional_rtt_are_preserved() {
         smoothed_rtt_us: Some(33),
         ..Default::default()
     });
-    r.record_netdbg_snapshot(&NetDbgSnapshot {
+    r.set_frame_metrics(TraceFrameMetrics {
         smoothed_rtt_us: Some(44),
         ..Default::default()
     });
@@ -613,9 +701,11 @@ fn recorder_caps_open_ticks_history_and_binary_exports() {
         &SchemaTable::new(),
         TraceRecorderConfig {
             max_frames: 3,
-            max_frame_bytes: size,
-            max_history_bytes: 2 * size,
-            max_binary_snapshot_bytes: 8,
+            budgets: TraceBudgets {
+                max_frame_bytes: size,
+                max_history_bytes: 2 * size,
+                max_binary_snapshot_bytes: 8,
+            },
         },
     );
     for i in 0..3 {
@@ -641,8 +731,11 @@ fn repeated_fields_are_charged_once_and_new_fields_respect_the_open_tick_limit()
         60,
         &SchemaTable::new(),
         TraceRecorderConfig {
-            max_frame_bytes: bytes,
-            max_history_bytes: bytes,
+            budgets: TraceBudgets {
+                max_frame_bytes: bytes,
+                max_history_bytes: bytes,
+                ..Default::default()
+            },
             ..Default::default()
         },
     );

@@ -1,5 +1,28 @@
 use super::*;
-use std::sync::mpsc;
+use alloc::string::String;
+use reelback_core::CompletedTick;
+use reelback_wire::SchemaTable;
+
+fn server(budgets: TraceBudgets) -> TraceSseServer {
+    let shared = Arc::new(Shared::new(budgets));
+    shared.workers().accepting = false;
+    TraceSseServer {
+        shared,
+        worker: None,
+        wake: mpsc::sync_channel(1).0,
+        addr: (std::net::Ipv4Addr::LOCALHOST, 0).into(),
+    }
+}
+fn frame(tick: u64) -> TraceTickFrame {
+    TraceTickFrame {
+        tick: CompletedTick(tick),
+        clock_speed_permille: 1000,
+        ..Default::default()
+    }
+}
+fn capture(label: &str, cap: usize) -> TraceRecorder {
+    TraceRecorder::new(label, 60, &SchemaTable::new(), cap)
+}
 
 struct Duplex<'a> {
     request: &'a [u8],
@@ -41,6 +64,9 @@ impl Write for Duplex<'_> {
     }
 }
 fn run(shared: &Shared, request: &str) -> String {
+    String::from_utf8(response(shared, request)).unwrap()
+}
+fn response(shared: &Shared, request: &str) -> Vec<u8> {
     let mut socket = Duplex {
         request: request.as_bytes(),
         response: Vec::new(),
@@ -48,17 +74,15 @@ fn run(shared: &Shared, request: &str) -> String {
         interrupt_write: true,
     };
     process(&mut socket, shared).unwrap();
-    String::from_utf8(socket.response).unwrap()
+    socket.response
 }
 
 #[test]
 fn interrupted_and_partial_io_preserves_query_routes() {
     let shared = Shared::new(Default::default());
-    shared.lock().binary = Some(Arc::from(b"test bytes".as_slice()));
     for (path, suffix) in [
         ("/health", r#"{"ok":true}"#),
         ("/trace.json", r#""frames":[]}"#),
-        ("/trace.rbtrace", "test bytes"),
         ("/stream", "\n\n"),
     ] {
         let response = run(&shared, &format!("GET {path}?cache=1 HTTP/1.1\r\n\r\n"));
@@ -111,57 +135,95 @@ fn fragmented_requests_and_exact_header_limit() {
 }
 #[test]
 fn snapshot_is_bounded_and_header_change_resets_history() {
-    let shared = Shared::new(Default::default());
-    let request = "GET /snapshot HTTP/1.1\r\n\r\n";
-    for i in 0..=HISTORY {
-        shared.publish(format!("{i}"), false);
+    let server = server(Default::default());
+    let mut r = capture("demo", 3);
+    assert_eq!(
+        server.publish_frame(frame(0)),
+        Err(TracePublishError::MissingHeader)
+    );
+    server.publish_header(&r).unwrap();
+    for i in 0..6 {
+        r.begin_tick(CompletedTick(i), i);
+        r.record_custom_event(crate::TraceCategory::Rollback, 1, i, u64::MAX);
+        server
+            .publish_frame(r.finish_tick().unwrap().clone())
+            .unwrap();
+        assert!(run(&server.shared, "GET /snapshot HTTP/1.1\r\n\r\n").ends_with(&r.to_json()));
+        assert!(
+            response(
+                &server.shared,
+                "GET /trace.rbtrace?download HTTP/1.1\r\n\r\n"
+            )
+            .ends_with(&r.encode_rbtrace().unwrap())
+        );
     }
-    let snapshot = run(&shared, request);
-    assert!(snapshot.contains(r#""frames":[1,2,3,"#));
-    assert!(snapshot.ends_with("255,256]}"));
-    shared.publish("{\r\n}".into(), true);
-    assert!(run(&shared, request).ends_with(r#"{"header":{  },"frames":[]}"#));
+    let replay = run(&server.shared, "GET /stream HTTP/1.1\r\n\r\n");
+    let expected: String = r
+        .frames()
+        .iter()
+        .map(|f| format!("event: frame\ndata: {}\n\n", frame_to_json(f, r.dict())))
+        .collect();
+    assert_eq!(replay.matches("event: frame").count(), 3);
+    assert!(replay.ends_with(&expected));
+    let empty = capture("next", 2);
+    server.publish_header(&empty).unwrap();
+    assert!(run(&server.shared, "GET /snapshot HTTP/1.1\r\n\r\n").ends_with(&empty.to_json()));
+    assert!(
+        response(&server.shared, "GET /trace.rbtrace HTTP/1.1\r\n\r\n")
+            .ends_with(&empty.encode_rbtrace().unwrap())
+    );
 }
 
 #[test]
 fn rejected_header_preserves_committed_document_until_the_next_valid_header() {
-    let server = TraceSseServer {
-        shared: Arc::new(Shared::new(SseBudgets {
-            max_frame_bytes: 3,
-            ..Default::default()
-        })),
-        worker: None,
-        addr: (std::net::Ipv4Addr::LOCALHOST, 0).into(),
-    };
-    let check_routes = |expected: &str| {
-        for path in ["/snapshot", "/trace.json"] {
-            let response = run(&server.shared, &format!("GET {path} HTTP/1.1\r\n\r\n"));
-            assert!(response.ends_with(expected), "{response}");
-        }
-    };
-    assert!(server.publish_document_header(r#""A""#.into()));
-    server.publish_frame_json("1".into());
-    let recorder = crate::TraceRecorder::new("A", 60, &reelback_wire::SchemaTable::new(), 1);
-    server.publish_binary_snapshot(&recorder).unwrap();
-    let binary = server.shared.lock().binary.clone().unwrap();
-    assert!(!server.publish_document_header(r#""BB""#.into()));
-    server.publish_frame_json("2".into());
-    server.publish_frame_json("3".into());
-    assert_eq!(server.dropped_items(), 3);
-    check_routes(r#"{"header":"A","frames":[1]}"#);
-    assert_eq!(server.shared.lock().binary.as_ref(), Some(&binary));
-
-    assert!(server.publish_document_header(r#""C""#.into()));
-    server.publish_frame_json("4".into());
-    check_routes(r#"{"header":"C","frames":[4]}"#);
-    assert!(server.shared.lock().binary.is_none());
-    assert_eq!(server.dropped_items(), 3);
+    let server = server(TraceBudgets {
+        max_frame_bytes: 512,
+        ..Default::default()
+    });
+    let mut r = capture("A", 1);
+    server.publish_header(&r).unwrap();
+    r.begin_tick(CompletedTick(1), 0);
+    server
+        .publish_frame(r.finish_tick().unwrap().clone())
+        .unwrap();
+    assert_eq!(
+        server.publish_header(&capture(&"B".repeat(512), 1)),
+        Err(TracePublishError::TooLarge)
+    );
+    assert_eq!(
+        server.publish_frame(frame(2)),
+        Err(TracePublishError::MissingHeader)
+    );
+    assert_eq!(server.dropped_items(), 2);
+    for path in ["/snapshot", "/trace.json"] {
+        assert!(
+            run(&server.shared, &format!("GET {path} HTTP/1.1\r\n\r\n")).ends_with(&r.to_json())
+        );
+    }
+    assert!(
+        response(&server.shared, "GET /trace.rbtrace HTTP/1.1\r\n\r\n")
+            .ends_with(&r.encode_rbtrace().unwrap())
+    );
+    server.publish_header(&capture("C", 1)).unwrap();
+    server.publish_frame(frame(4)).unwrap();
+    assert_eq!(server.dropped_items(), 2);
 }
 
 #[test]
 fn explicit_stop_interrupts_a_large_snapshot_and_is_idempotent() {
-    let mut server = TraceSseServer::bind((std::net::Ipv4Addr::LOCALHOST, 0).into(), 1).unwrap();
-    server.publish_frame_json(format!(r#""{}""#, "x".repeat(4 * 1024 * 1024)));
+    let mut server = server(Default::default());
+    server.publish_header(&capture("large", 1)).unwrap();
+    let mut f = frame(1);
+    f.events.resize(
+        8192,
+        crate::TraceEventPayload::Custom {
+            category: crate::TraceCategory::Scope,
+            kind: 1,
+            a: 0,
+            b: 0,
+        },
+    );
+    server.publish_frame(f).unwrap();
     let shared = server.shared.clone();
     let (tx, rx) = mpsc::sync_channel(0);
     // Rendezvous inside the first large frame, independent of TCP buffer sizes.
@@ -214,13 +276,14 @@ impl Write for Pipe {
 }
 #[test]
 fn stalled_writer_cannot_block_replay_or_live_delivery() {
-    let shared = Shared::new(Default::default());
-    shared.publish("42".into(), true);
-    shared.publish("1".into(), false);
+    let server = server(Default::default());
+    let r = capture("42", 2);
+    server.publish_header(&r).unwrap();
+    server.publish_frame(frame(1)).unwrap();
     thread::scope(|scope| {
         let (slow, blocked) = mpsc::sync_channel(0);
         let (fast, rx) = mpsc::sync_channel(8);
-        let state = &shared;
+        let state = &server.shared;
         scope.spawn(move || stream(&mut Pipe(slow), state).unwrap_err());
         scope.spawn(move || stream(&mut Pipe(fast), state).unwrap_err());
         // Synchronize with the first writer, then stop draining it.
@@ -232,16 +295,26 @@ fn stalled_writer_cannot_block_replay_or_live_delivery() {
             }
             String::from_utf8(bytes).unwrap()
         };
-        let replay = read("event: frame\ndata: 1\n\n");
+        let marker = |tick| {
+            format!(
+                "event: frame\ndata: {}\n\n",
+                frame_to_json(&frame(tick), r.dict())
+            )
+        };
+        let replay = read(&marker(1));
         assert!(replay.contains("text/event-stream; charset=utf-8"));
-        assert!(replay.contains("event: header\ndata: 42\n\n"));
-        shared.publish("2".into(), false);
-        assert_eq!(read("\n\n"), "event: frame\ndata: 2\n\n");
-        shared.publish("43".into(), true);
-        assert_eq!(read("\n\n"), "event: header\ndata: 43\n\n");
+        assert!(replay.contains(&format!("event: header\ndata: {}\n\n", r.header_to_json())));
+        server.publish_frame(frame(2)).unwrap();
+        assert_eq!(read("\n\n"), marker(2));
+        let next = capture("43", 1);
+        server.publish_header(&next).unwrap();
+        assert_eq!(
+            read("\n\n"),
+            format!("event: header\ndata: {}\n\n", next.header_to_json())
+        );
         drop(blocked);
         drop(rx);
-        shared.publish("3".into(), false);
+        server.publish_frame(frame(3)).unwrap();
     });
 }
 
@@ -279,30 +352,39 @@ fn exact_http_request_line_and_methods() {
 }
 #[test]
 fn replay_evicts_by_bytes_and_rejects_large_publications() {
-    let shared = Shared::new(SseBudgets {
-        max_history_bytes: 4,
-        max_frame_bytes: 3,
+    let size = size_of::<TraceTickFrame>();
+    let server = server(TraceBudgets {
+        max_history_bytes: 2 * size,
+        max_frame_bytes: size,
         max_binary_snapshot_bytes: 1,
     });
-    for value in ["11", "222", "3333"] {
-        shared.publish(value.into(), false);
+    server.publish_header(&capture("label", 7)).unwrap();
+    for i in 0..3 {
+        server.publish_frame(frame(i)).unwrap();
     }
-    assert_eq!(shared.lock().bytes, 3);
-    assert_eq!(shared.lock().frames.len(), 1);
-    assert_eq!(shared.drops.load(Ordering::Relaxed), 2);
-    let mut server = TraceSseServer::bind_with_budgets(
-        (std::net::Ipv4Addr::LOCALHOST, 0).into(),
-        1,
-        shared.budgets,
-    )
-    .unwrap();
-    let recorder = crate::TraceRecorder::new("label", 60, &reelback_wire::SchemaTable::new(), 1);
+    let mut oversized = frame(4);
+    oversized.events.push(crate::TraceEventPayload::Custom {
+        category: crate::TraceCategory::Clock,
+        kind: 0,
+        a: 0,
+        b: 0,
+    });
     assert_eq!(
-        server.publish_binary_snapshot(&recorder),
-        Err(crate::TraceError::TooLarge)
+        server.publish_frame(oversized),
+        Err(TracePublishError::TooLarge)
     );
-    assert_eq!(server.dropped_items(), 1);
-    assert!(server.shutdown_and_join(Duration::from_secs(1)).clean_exit);
+    assert_eq!(server.shared.lock().history.bytes, 2 * size);
+    assert_eq!(server.shared.lock().history.frames.len(), 2);
+    assert_eq!(server.dropped_items(), 2);
+    assert!(
+        run(&server.shared, "GET /trace.rbtrace HTTP/1.1\r\n\r\n")
+            .contains("413 Content Too Large")
+    );
+    server.request_stop();
+    assert_eq!(
+        server.publish_frame(frame(5)),
+        Err(TracePublishError::Stopped)
+    );
 }
 #[test]
 fn shutdown_timeout_is_retryable_and_records_panics() {
@@ -320,6 +402,7 @@ fn shutdown_timeout_is_retryable_and_records_panics() {
     let mut server = TraceSseServer {
         shared: shared.clone(),
         worker: Some(worker),
+        wake: mpsc::sync_channel(1).0,
         addr: (std::net::Ipv4Addr::LOCALHOST, 0).into(),
     };
     let guard = shared.workers();
@@ -335,7 +418,7 @@ fn shutdown_timeout_is_retryable_and_records_panics() {
 
 #[test]
 fn poison_is_cleared_and_reported() {
-    let mut server = TraceSseServer::bind((std::net::Ipv4Addr::LOCALHOST, 0).into(), 1).unwrap();
+    let mut server = server(Default::default());
     let shared = server.shared.clone();
     let result = thread::spawn(move || {
         let _guard = shared.lock();
@@ -343,7 +426,7 @@ fn poison_is_cleared_and_reported() {
     })
     .join();
     assert!(result.is_err());
-    server.publish_frame_json("1".into());
+    server.publish_header(&capture("label", 1)).unwrap();
     assert!(!server.shared.log.is_poisoned());
     let report = server.shutdown_and_join(Duration::from_secs(2));
     assert!(report.poisoned);

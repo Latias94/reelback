@@ -1,11 +1,12 @@
-//! Zero-cost telemetry sink, desync forensics DTOs, and NetDbg snapshot types.
+//! Zero-cost telemetry sink, desync forensics DTOs, and NetDbg bit profiling.
 
 use alloc::collections::BTreeMap;
 
 use reelback_wire::{ComponentId, FieldBitStats, StateEncoding};
 
 use crate::identity::PeerId;
-use crate::timeline::{BeforeFrame, CompletedTick, VerificationFrontier};
+use crate::timeline::{BeforeFrame, CompletedTick};
+use crate::transport::Lane;
 
 /// One deterministic pipeline stage digest (maps directly to Baryx 6-stage `DeterminismLog`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -35,29 +36,6 @@ pub struct DesyncReport {
     pub first_divergent_stage: Option<u8>,
 }
 
-/// Read-only NetDbg summary DTO suitable for external editor/overlay telemetry without coupling.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct NetDbgSnapshot {
-    /// Current local simulation frame.
-    pub current_frame: BeforeFrame,
-    /// Four-stage verification frontier.
-    pub frontier: VerificationFrontier,
-    /// Active clock dilation multiplier in per-mille (`1000` = `1.0x`).
-    pub clock_speed_permille: u16,
-    /// Active discrete input delay in ticks.
-    pub input_delay_ticks: u8,
-    /// Smoothed RTT in microseconds, if known.
-    pub smoothed_rtt_us: Option<u64>,
-    /// Longest consecutive lost packet run observed in the active telemetry window.
-    pub max_consecutive_lost_run: u16,
-    /// Cumulative rollback replay steps executed.
-    pub total_replay_steps: u64,
-    /// Cumulative extra wakes caused by Mode B reconciliation (Measured metric).
-    pub reconciliation_wakes: u64,
-    /// Cumulative software retransmissions (must remain `0` on smart transports).
-    pub software_retransmits: u64,
-}
-
 /// Observability event emitted by `reelback-core` to an optional [`TelemetrySink`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TelemetryEvent {
@@ -73,11 +51,6 @@ pub enum TelemetryEvent {
         /// Whether the host world was cleanly restored to pre-plan state.
         rescued: bool,
     },
-    /// Mode B reconciliation evaluated an entity.
-    ReconciliationApplied {
-        /// Whether the physics body was woken or teleported.
-        woke_body: bool,
-    },
     /// Confirmed state digest diverged from peer `peer`.
     DesyncDetected {
         /// Peer reporting the conflicting digest.
@@ -87,8 +60,8 @@ pub enum TelemetryEvent {
     },
     /// Packet or fragment was dropped due to budget/backpressure.
     BudgetDrop {
-        /// Lane ordinal (`0..=2`).
-        lane: u8,
+        /// Affected transport lane.
+        lane: Lane,
         /// Dropped payload size in bytes.
         bytes: usize,
     },
@@ -257,11 +230,11 @@ impl TelemetrySink for NetDbgBitProfiler {
             } => {
                 let entry = self.components.entry(component).or_default();
                 entry.record_count = entry.record_count.saturating_add(1);
-                if encoding == StateEncoding::Full {
-                    entry.full_count = entry.full_count.saturating_add(1);
-                } else {
-                    entry.delta_count = entry.delta_count.saturating_add(1);
-                }
+                let count = match encoding {
+                    StateEncoding::Full => &mut entry.full_count,
+                    StateEncoding::Delta => &mut entry.delta_count,
+                };
+                *count = count.saturating_add(1);
                 entry.total_bits = entry.total_bits.saturating_add(u64::from(bits));
                 if bits > entry.max_record_bits {
                     entry.max_record_bits = bits;
@@ -274,9 +247,7 @@ impl TelemetrySink for NetDbgBitProfiler {
                 self.rollbacks = self.rollbacks.saturating_add(1);
                 self.replay_steps = self.replay_steps.saturating_add(u64::from(steps));
             }
-            TelemetryEvent::RollbackAborted { .. }
-            | TelemetryEvent::ReconciliationApplied { .. }
-            | TelemetryEvent::DesyncDetected { .. } => {}
+            TelemetryEvent::RollbackAborted { .. } | TelemetryEvent::DesyncDetected { .. } => {}
         }
     }
 }

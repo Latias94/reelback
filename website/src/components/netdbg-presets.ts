@@ -39,7 +39,7 @@ export function preset(rollback: boolean, lang = 'en'): Trace {
     if (rollback) {
       add(0, 4, 1, 80, 128 + noise(90));
       if (i % 6 === 0) add(1, 1, 1, 320, 320);
-      if (steps) events.push({ category: 'Rollback', kind: 1, a: tick - steps, b: steps });
+      if (steps) events.push({ type: 'RollbackExecuted', category: 'Rollback', a: String(tick - steps), b: String(steps) });
     } else {
       const full = i % 24 === 0 ? 24 : noise(5);
       add(0, 24, full, full ? 192 : 84, full * 192 + (24 - full) * (42 + noise(30)));
@@ -50,16 +50,18 @@ export function preset(rollback: boolean, lang = 'en'): Trace {
         const count = age % 3 === 0 ? 6 : 5;
         add(3, count, count, 8194, count * 8194);
       }
-      if (age === 0) events.push({ category: 'Transport', kind: 10, a: 262144, b: 1 });
-      if (drops) events.push({ category: 'Bandwidth', kind: 5, a: 0, b: 920 });
+      if (age === 0) events.push({ type: 'Custom', category: 'Transport', kind: 10, a: '262144', b: '1' });
+      if (drops) events.push({ type: 'BudgetDrop', category: 'Bandwidth', a: '0', b: '920' });
     }
     const queue = Math.round(35000 * congestion) + noise(3400);
     const estimate = rollback ? 64000 : Math.round(4500000 - congestion * 920000);
     return {
-      tick, timestamp_us: Math.round(i * 1e6 / 60), total_bits: samples.reduce((s, c) => s + c.total_bits, 0),
-      rollback_steps: steps, reconcile_wakes: drops, budget_drops: drops, rtt_us: 38000 + queue + noise(4500),
-      jitter_us: 2000 + noise(2600), packet_loss_ppm: rollback ? 5000 : 30000, queue_delay_us: queue,
-      estimated_bandwidth_bps: estimate, acked_bandwidth_bps: rollback ? 16000 + noise(4000) : (burst ? 2770000 : 142000) + noise(62000),
+      tick: String(tick), timestamp_us: String(Math.round(i * 1e6 / 60)),
+      total_bits: String(samples.reduce((s, c) => s + c.total_bits, 0)),
+      rollback_steps: steps, reconcile_wakes: drops, budget_drops: drops, rtt_us: String(38000 + queue + noise(4500)),
+      jitter_us: String(2000 + noise(2600)), packet_loss_ppm: rollback ? 5000 : 30000, queue_delay_us: String(queue),
+      estimated_bandwidth_bps: String(estimate),
+      acked_bandwidth_bps: String(rollback ? 16000 + noise(4000) : (burst ? 2770000 : 142000) + noise(62000)),
       clock_speed_permille: 1000 + noise(5) - 2 - Math.round(18 * congestion), input_delay_ticks: steps ? 4 : 2,
       components: samples, events,
     };

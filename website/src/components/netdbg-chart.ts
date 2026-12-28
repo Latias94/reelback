@@ -58,17 +58,17 @@ export function draw(canvas: HTMLCanvasElement, frames: Frame[], selected: numbe
       ctx.fillStyle = color(c.component);
       ctx.fillRect(x(i) - width / 2, Math.max(30, base), width, Math.min(height, Math.max(0, base + height - 30)));
     }
-    if (frame.rollback_steps || frame.events.some(e => e.category === 'Rollback')) {
+    if (frame.rollback_steps || frame.events.some(e => e.type !== 'Custom' && e.category === 'Rollback')) {
       ctx.fillStyle = theme('--amber');
       ctx.beginPath(); ctx.moveTo(x(i), 7); ctx.lineTo(x(i) - 4, 15); ctx.lineTo(x(i) + 4, 15); ctx.fill();
     }
-    if (frame.budget_drops || frame.events.some(e => e.category === 'Bandwidth' && e.kind === 5)) {
+    if (frame.budget_drops || frame.events.some(e => e.type === 'BudgetDrop')) {
       ctx.fillStyle = theme('--rose');
       ctx.beginPath(); ctx.arc(x(i), 21, 3, 0, 2 * Math.PI); ctx.fill();
     }
   });
 
-  type Series = [(f: Frame) => Wide | null, string];
+  type Series = [(f: Frame) => Wide | number | null, string];
   function strip(row: number, title: string, series: Series[], divisor = 1) {
     const y = baseline + row * lane;
     const lines = series.map(([get]) => frames.map(f => get(f) == null ? null : Number(get(f)) / divisor));

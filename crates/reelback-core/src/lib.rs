@@ -140,8 +140,8 @@ pub mod transport;
 pub mod transport_framing;
 
 pub use diagnostics::{
-    DesyncReport, NetDbgBitProfiler, NetDbgComponentStats, NetDbgSnapshot, NoopTelemetrySink,
-    StageDigestEntry, TelemetryEvent, TelemetrySink,
+    DesyncReport, NetDbgBitProfiler, NetDbgComponentStats, NoopTelemetrySink, StageDigestEntry,
+    TelemetryEvent, TelemetrySink,
 };
 pub use fallback::{
     CandidateSpec, FallbackConfigError, FallbackStopReason, FallbackTransportDriver,
