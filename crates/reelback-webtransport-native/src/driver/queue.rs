@@ -18,6 +18,18 @@ pub(super) struct EventSender {
     pub(super) clock: Arc<AtomicU64>,
 }
 
+// Reserve both the poll backlog credit and the physical channel slot before HandshakeOk.
+pub(super) struct ControlPermit {
+    channel: mpsc::OwnedPermit<(InternalEvent, InboundCredit)>,
+    credit: InboundCredit,
+}
+
+impl ControlPermit {
+    pub(super) fn send(self, event: InternalEvent) {
+        self.channel.send((event, self.credit));
+    }
+}
+
 impl EventSender {
     // SessionReady already consumed a bounded control credit. Release the active
     // connection before waiting for the host to drain terminal events.
@@ -62,6 +74,21 @@ impl EventSender {
         }
     }
 
+    pub(super) async fn reserve_control(&self) -> Result<ControlPermit, ()> {
+        let slot = tokio::select! {
+            permit = self.control.clone().acquire_owned() => permit.map_err(|_| ())?,
+            _ = self.tx.closed() => return Err(()),
+        };
+        let channel = self.tx.clone().reserve_owned().await.map_err(|_| ())?;
+        Ok(ControlPermit {
+            channel,
+            credit: InboundCredit {
+                _slot: slot,
+                _bytes: None,
+            },
+        })
+    }
+
     pub(super) async fn send(&self, event: InternalEvent) -> Result<(), ()> {
         let (slot, bytes) = if let InternalEvent::Inbound(msg) = &event {
             let size = u32::try_from(msg.payload.len()).map_err(|_| ())?;
@@ -78,11 +105,8 @@ impl EventSender {
             };
             (slot, Some(bytes))
         } else {
-            let slot = tokio::select! {
-                permit = self.control.clone().acquire_owned() => permit.map_err(|_| ())?,
-                _ = self.tx.closed() => return Err(()),
-            };
-            (slot, None)
+            self.reserve_control().await?.send(event);
+            return Ok(());
         };
         self.tx
             .send((

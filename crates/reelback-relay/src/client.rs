@@ -583,9 +583,7 @@ impl<D: TransportDriver> RelayClient<D> {
             }
             Wire::PostTeleportState(sample) if !self.bootstrapping => {
                 let key = sample.binding.entity;
-                if self.lease(key)? != sample.binding
-                    || self.teleport_epoch(key) != sample.teleport_epoch
-                {
+                if self.lease(key)? != sample.binding {
                     return None;
                 }
                 return self.accept_state(sample);

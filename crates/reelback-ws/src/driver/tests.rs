@@ -967,6 +967,62 @@ async fn silent_duplex_socket_releases_the_only_permit_after_idle_timeout()
 }
 
 #[tokio::test]
+async fn unpolled_ready_blocks_the_next_handshake_ok_until_admission()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (tx, mut events) = EventSender::channel(WebSocketConfig {
+        inbound_event_capacity: 1,
+        max_sessions: 1,
+        ..config()
+    });
+    let active = Arc::new(Semaphore::new(1));
+    let a = SessionId::new(1, 1);
+    let b = SessionId::new(2, 1);
+    tx.reserve_control()
+        .await
+        .map_err(|_| "driver closed")?
+        .send(ready(&tx, a).0);
+    let closing = tx.finish_session(
+        active.clone().try_acquire_owned().ok(),
+        a,
+        DisconnectReason::RemoteClose(1),
+    );
+    tokio::pin!(closing);
+    assert!(
+        tokio::select! { biased; _ = &mut closing => false, _ = std::future::ready(()) => true }
+    );
+    let _b_slot = active.try_acquire_owned()?;
+    let (shutdown, mut rx) = watch::channel(false);
+    let wrote = std::cell::Cell::new(false);
+    let deadline = Deadline::now() + Duration::from_secs(5);
+    {
+        let handshake = send_handshake_ok(&tx, deadline, &mut rx, async {
+            wrote.set(true);
+            Ok::<_, ()>(())
+        });
+        tokio::pin!(handshake);
+        assert!(
+            tokio::select! { biased; _ = &mut handshake => false, _ = std::future::ready(()) => true }
+        );
+        assert!(!wrote.get());
+        shutdown.send(true)?;
+        assert!(matches!(handshake.await, Err(HandshakeStepError::Shutdown)));
+        assert!(!wrote.get());
+    }
+    drop(events.recv().await.ok_or("missing event")?);
+    closing.await;
+    drop(events.recv().await.ok_or("missing event")?);
+    let (_shutdown, mut rx) = watch::channel(false);
+    let permit = send_handshake_ok(&tx, deadline, &mut rx, async { Ok::<_, ()>(()) })
+        .await
+        .map_err(|_| "handshake failed")?;
+    permit.send(ready(&tx, b).0);
+    assert!(
+        matches!(events.try_recv(), Ok((InternalEvent::SessionReady { session, .. }, _)) if session == b)
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn stalled_terminal_delivery_releases_active_capacity() {
     let (tx, _rx) = EventSender::channel(WebSocketConfig {
         inbound_event_capacity: 1,
@@ -1004,6 +1060,7 @@ async fn explicit_disconnect_survives_immediate_driver_drop()
         let socket = WebSocketStream::from_raw_socket(a, Role::Client, None).await;
         let mut peer = WebSocketStream::from_raw_socket(b, Role::Server, None).await;
         core.client_task = Some(tokio::spawn(run_active_ws_session(
+            tx.reserve_control().await.map_err(|_| "driver closed")?,
             socket,
             id,
             None,

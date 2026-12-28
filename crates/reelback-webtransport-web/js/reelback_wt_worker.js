@@ -471,7 +471,7 @@ function createWorkerRuntime({
         } else if (tag === DATAGRAM_TAG_PING && value.byteLength === 9) {
           const view = new DataView(value.buffer, value.byteOffset, 9);
           const seq = view.getBigUint64(1, true);
-          if (datagramWriter) {
+          if (datagramWriter && datagramWriter.desiredSize > 0) {
             datagramWriter
               .write(encodeKeepaliveDatagram(DATAGRAM_TAG_PONG, seq))
               .catch(() => {});
@@ -734,7 +734,7 @@ function createWorkerRuntime({
       keepaliveTimer = setInterval(() => {
         if (closed || !datagramWriter || transport !== localTransport) return;
         syncMaxDatagramSize();
-        if (lastMaxUnreliable === 0) return;
+        if (lastMaxUnreliable === 0 || !(datagramWriter.desiredSize > 0)) return;
         const seq = pingSeq;
         pingSeq += 1n;
         if (pendingPings.size >= 32) pendingPings.delete(pendingPings.keys().next().value);
@@ -805,7 +805,7 @@ function createWorkerRuntime({
     // Include time spent in IPC, then use the Worker's monotonic clock for local queues.
     let deadline;
     if (lane === LANE_FAST && cmd.remainingMs != null) {
-      const transit = cmd.postedAtMs == null ? 0 : Math.max(0, Date.now() - cmd.postedAtMs);
+      const transit = cmd.postedAtMs == null ? 0 : Math.max(0, performance.timeOrigin + performance.now() - cmd.postedAtMs);
       deadline = nowMs() + cmd.remainingMs - transit;
       if (expired(lane, bytes, deadline)) return;
     }
@@ -842,19 +842,20 @@ function createWorkerRuntime({
     }
 
     if (lane === LANE_FAST) {
-      syncMaxDatagramSize();
-      if (!datagramWriter || lastMaxUnreliable === 0 || bytes > lastMaxUnreliable) {
-        postMessage({ type: "app_drop", count: 1 });
-        postMessage({ type: "tx_ack", lane, bytes, delivered: false });
-        return;
-      }
       try {
-        // Wait outside the stream queue so a blocked writer cannot transmit stale inputs.
-        while (!closed && datagramWriter.desiredSize === 0) {
-          await datagramWriter.ready;
+        // Each wake can race a keepalive, another Fast writer, or an MTU change.
+        for (;;) {
           if (closed || expired(lane, bytes, deadline)) return;
+          syncMaxDatagramSize();
+          const capacity = datagramWriter?.desiredSize;
+          if (capacity == null || lastMaxUnreliable === 0 || bytes > lastMaxUnreliable) {
+            postMessage({ type: "app_drop", count: 1 });
+            postMessage({ type: "tx_ack", lane, bytes, delivered: false });
+            return;
+          }
+          if (capacity > 0) break;
+          await datagramWriter.ready;
         }
-        if (expired(lane, bytes, deadline)) return;
         await datagramWriter.write(encodeDatagramData(payload));
         if (closed) return;
         postMessage({ type: "tx_ack", lane, bytes, delivered: true });

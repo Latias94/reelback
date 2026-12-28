@@ -16,6 +16,7 @@ use reelback_core::{
 use wasm_bindgen::JsCast;
 use wasm_bindgen::JsValue;
 use wasm_bindgen::closure::Closure;
+use wasm_bindgen::prelude::wasm_bindgen;
 use web_sys::{Blob, BlobPropertyBag, MessageEvent, Url, Worker, WorkerOptions, WorkerType};
 
 use crate::WORKER_SCRIPT_SOURCE;
@@ -23,6 +24,15 @@ use crate::state::{
     BrowserCore, PageVisibility, PreparedSend, WebSocketWebConfig, WebSocketWebCore,
     WebTransportWebConfig, WebTransportWebCore, WebTransportWebError, WorkerCommand, WorkerEvent,
 };
+
+// Compare timestamps across Window and Worker without rounding IPC time to whole milliseconds.
+#[wasm_bindgen]
+extern "C" {
+    #[wasm_bindgen(js_namespace = performance, js_name = now)]
+    fn performance_now() -> f64;
+    #[wasm_bindgen(thread_local_v2, js_namespace = performance, js_name = timeOrigin)]
+    static TIME_ORIGIN: f64;
+}
 
 /// WebTransport client with a dedicated QUIC session.
 pub type WebTransportWebDriver = BrowserDriver<false>;
@@ -253,12 +263,12 @@ impl<const WS: bool> TransportDriver for BrowserDriver<WS> {
             Ok(PreparedSend::Shed) => Ok(()),
             Ok(PreparedSend::Dispatch) => {
                 // Transfer directly without silent drop: if Worker IPC fails, return ownership!
-                let remaining_ms = self.core.borrow().remaining_ms(&message);
+                let remaining_us = self.core.borrow().remaining_us(&message);
                 if post_worker_send(
                     &self.worker,
                     message.lane,
                     message.is_replaceable_snapshot,
-                    remaining_ms,
+                    remaining_us,
                     &message.payload,
                 )
                 .is_err()
@@ -317,7 +327,7 @@ fn post_worker_send(
     worker: &Worker,
     lane: Lane,
     is_replaceable_snapshot: bool,
-    remaining_ms: Option<u32>,
+    remaining_us: Option<u64>,
     payload: &[u8],
 ) -> Result<(), WebTransportWebError> {
     let obj = Object::new();
@@ -329,10 +339,14 @@ fn post_worker_send(
         "isReplaceableSnapshot",
         &JsValue::from_bool(is_replaceable_snapshot),
     )?;
-    if let Some(ms) = remaining_ms {
-        set_prop(&obj, "remainingMs", &JsValue::from_f64(f64::from(ms)))?;
+    if let Some(us) = remaining_us {
+        set_prop(&obj, "remainingMs", &JsValue::from_f64(us as f64 / 1000.0))?;
         // Window and Worker have different performance time origins.
-        set_prop(&obj, "postedAtMs", &JsValue::from_f64(js_sys::Date::now()))?;
+        set_prop(
+            &obj,
+            "postedAtMs",
+            &JsValue::from_f64(TIME_ORIGIN.with(|origin| *origin) + performance_now()),
+        )?;
     }
     let u8_view = Uint8Array::from(payload);
     let buf = u8_view.buffer();
@@ -460,14 +474,14 @@ fn post_worker_command(
         WorkerCommand::Send {
             lane,
             is_replaceable_snapshot,
-            remaining_ms,
+            remaining_us,
             payload,
         } => {
             return post_worker_send(
                 worker,
                 *lane,
                 *is_replaceable_snapshot,
-                *remaining_ms,
+                *remaining_us,
                 payload,
             );
         }

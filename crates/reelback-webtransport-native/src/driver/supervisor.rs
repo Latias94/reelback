@@ -43,6 +43,7 @@ impl Drop for CloseConnOnDrop {
 
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn run_active_session(
+    ready: queue::ControlPermit,
     conn: Arc<Connection>,
     mut conn_guard: CloseConnOnDrop,
     session_id: SessionId,
@@ -106,18 +107,11 @@ pub(super) async fn run_active_session(
         connected: true,
         terminal_pending: false,
     };
-    if event_tx
-        .send(InternalEvent::SessionReady {
-            session: session_id,
-            handle,
-            limits,
-        })
-        .await
-        .is_err()
-    {
-        conn_guard.close_now(0, b"driver dropped");
-        return;
-    }
+    ready.send(InternalEvent::SessionReady {
+        session: session_id,
+        handle,
+        limits,
+    });
 
     // `JoinSet` automatically aborts EVERY spawned child task on Drop (zero leaks on cancel!).
     let mut sub_tasks: JoinSet<DisconnectReason> = JoinSet::new();

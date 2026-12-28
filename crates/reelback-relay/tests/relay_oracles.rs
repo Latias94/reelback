@@ -1517,6 +1517,139 @@ mod scripted {
     }
 
     #[test]
+    fn empty_room_rejoin_stamps_the_connected_frame_on_the_wire() {
+        let mut relay = RoomRelayServer::new(RelayConfig::default(), PeerId(1)).unwrap();
+        let mut d = Driver::default();
+        d.events.push(connected(1, Some(PeerId(1))));
+        d.register(1);
+        let _ = d.poll_relay(&mut relay, 1);
+        d.events.push(disconnect(1));
+        let _ = d.poll_relay(&mut relay, 2);
+        assert_eq!(relay.authority().live_peer_count(), 0);
+        d.events.push(connected(2, Some(PeerId(2))));
+        let _ = d.poll_relay(&mut relay, 80);
+        let mut client = observer(2);
+        deliver_reliable(&mut d, 2, &mut client);
+        let grant = client.lease(key(1)).unwrap();
+        assert_eq!(grant.owner, PeerId(2));
+        assert_eq!(grant.effective_tick, BeforeFrame(80));
+    }
+
+    #[test]
+    fn deferred_teleports_page_past_the_control_queue_limit() {
+        let (mut relay, mut d) = room();
+        for n in 1..=150 {
+            d.register(n);
+            d.enqueue(1, RelayWireMessage::AuthorizeTeleport { entity: key(n) });
+        }
+        let _ = d.poll_relay(&mut relay, 1);
+        relay.bind_session_peer(sid(5), PeerId(5)).unwrap();
+        let mut client = observer(5);
+        // Header, then one grant and one authorization per entity.
+        for tick in 2..=302 {
+            page(&mut relay, &mut d, tick, 1);
+            deliver_reliable(&mut d, 5, &mut client);
+        }
+        for n in 1..=150 {
+            assert_eq!(client.teleport_epoch(key(n)), 1);
+            d.enqueue(1, RelayWireMessage::AuthorizeTeleport { entity: key(n) });
+            d.enqueue(1, teleported_state(n, 1, 1, 2));
+        }
+        page(&mut relay, &mut d, 303, 1);
+        assert!(matches!(
+            deliver_reliable(&mut d, 5, &mut client).as_slice(),
+            [Event::InitialStateReady {
+                entity_count: 150,
+                ..
+            }]
+        ));
+        for tick in 304..=603 {
+            page(&mut relay, &mut d, tick, 1);
+            assert_eq!(deliver_reliable(&mut d, 5, &mut client).len(), 1);
+        }
+        assert!(d.closed.is_empty());
+        assert!(relay.drain_rejects().is_empty());
+        assert_eq!(relay.authority().leases().count(), 150);
+        assert_mirror(&relay, &client);
+        assert!(!d.poll_relay(&mut relay, 604).has_pending_work);
+    }
+
+    #[test]
+    fn ready_drain_coalesces_pending_pairs_and_resumes_live_fanout_per_entity() {
+        let (mut relay, mut d) = room();
+        for n in 1..=2 {
+            d.register(n);
+            d.enqueue(1, RelayWireMessage::AuthorizeTeleport { entity: key(n) });
+        }
+        let _ = d.poll_relay(&mut relay, 1);
+        relay.bind_session_peer(sid(5), PeerId(5)).unwrap();
+        let mut client = observer(5);
+        for tick in 2..=6 {
+            page(&mut relay, &mut d, tick, 1);
+            deliver_reliable(&mut d, 5, &mut client);
+        }
+        for n in 1..=2 {
+            d.enqueue(1, RelayWireMessage::AuthorizeTeleport { entity: key(n) });
+            d.enqueue(1, teleported_state(n, 1, 1, 2));
+        }
+        // Ready, the first pair, then only the second authorization.
+        for tick in 7..=10 {
+            page(&mut relay, &mut d, tick, 1);
+            deliver_reliable(&mut d, 5, &mut client);
+        }
+        assert!(client.latest_state(key(1)).is_some());
+        assert!(client.latest_state(key(2)).is_none());
+        for n in 1..=2 {
+            d.enqueue(1, RelayWireMessage::AuthorizeTeleport { entity: key(n) });
+            d.enqueue(1, teleported_state(n, 1, 2, 3));
+        }
+        page(&mut relay, &mut d, 11, 1);
+        deliver(&mut d, 5, &mut client, true);
+        assert_eq!(client.latest_state(key(1)).unwrap().state_seq, 2);
+        assert_eq!(client.teleport_epoch(key(2)), 3);
+        assert!(client.latest_state(key(2)).is_none());
+        page(&mut relay, &mut d, 12, 1);
+        deliver_reliable(&mut d, 5, &mut client);
+        assert_eq!(client.latest_state(key(2)).unwrap().state_seq, 2);
+        assert_mirror(&relay, &client);
+    }
+
+    #[test]
+    fn resting_samples_below_the_authorization_ceiling_survive_ready_and_retry() {
+        for (sample_epoch, ceiling) in [(2, 3), (1, 2)] {
+            let (mut relay, mut d) = room();
+            d.register(1);
+            let auth = RelayWireMessage::AuthorizeTeleport { entity: key(1) };
+            d.enqueue(1, auth.clone());
+            page(&mut relay, &mut d, 1, 64);
+            relay.bind_session_peer(sid(5), PeerId(5)).unwrap();
+            let mut client = observer(5);
+            for tick in 2..=4 {
+                page(&mut relay, &mut d, tick, 1);
+                deliver_reliable(&mut d, 5, &mut client);
+            }
+            assert_eq!(client.teleport_epoch(key(1)), 1);
+            d.enqueue(1, auth.clone());
+            d.enqueue(1, teleported_state(1, 1, 2, sample_epoch));
+            if ceiling == 3 {
+                d.enqueue(1, auth);
+            }
+            for tick in 5..=8 {
+                d.blocked = (tick == 7).then_some(sid(5));
+                page(&mut relay, &mut d, tick, 1);
+                deliver_reliable(&mut d, 5, &mut client);
+            }
+            assert!(relay.drain_rejects().is_empty());
+            assert_eq!(client.teleport_epoch(key(1)), ceiling);
+            assert_eq!(
+                client.latest_state(key(1)).unwrap().teleport_epoch,
+                sample_epoch
+            );
+            assert_mirror(&relay, &client);
+        }
+    }
+
+    #[test]
     fn stationary_after_second_teleport_converges_without_live_datagrams() {
         let (mut relay, mut d) = room();
         d.register(1);

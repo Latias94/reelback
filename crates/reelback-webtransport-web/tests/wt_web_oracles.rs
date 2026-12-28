@@ -1076,10 +1076,20 @@ fn fast_budget_and_interleaved_mtu_revisions_survive_backpressure() {
     assert!(matches!(
         core.pop_worker_command(),
         Some(WorkerCommand::Send {
-            remaining_ms: Some(7),
+            remaining_us: Some(7000),
             ..
         })
     ));
+    for us in [1, 499, 999] {
+        core.try_send(
+            sid,
+            OutboundMessage::fast_input(vec![2], Some(now.saturating_add_micros(us))),
+        )
+        .unwrap();
+        assert!(
+            matches!(core.pop_worker_command(), Some(WorkerCommand::Send { remaining_us: Some(budget), .. }) if budget == us)
+        );
+    }
     for mtu in [900, 800] {
         core.push_worker_event(
             WorkerEvent::PayloadLimitsChanged {
