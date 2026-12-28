@@ -1,7 +1,7 @@
 use super::*;
 use reelback_core::{
-    BeforeFrame, ConfirmationCut, DriverKey, ReplicationBridge, ScopeId, WIRE_TAG_CONFIRMATION_CUT,
-    WIRE_TAG_SCOPE_EPOCH,
+    BeforeFrame, ConfirmationCut, DriverKey, ScopeId, wire_tags::WIRE_TAG_CONFIRMATION_CUT,
+    wire_tags::WIRE_TAG_SCOPE_EPOCH,
 };
 
 const SID: SessionId = SessionId::new(1, 1);
@@ -59,6 +59,8 @@ fn server_with_spawn_fence(
     );
     let key = s.mount_driver(driver());
     let _ = s.poll(Timestamp::ZERO, PollBudget::default(), &mut vec![]);
+    assert!(s.peer_replication(SID).is_none());
+    assert!(s.peer_scope(SID).is_none());
     assert_eq!(s.bump_scope_epoch(SID, SCOPE), Err(SendError::NotConnected));
     assert_eq!(
         send_cut(&mut s, SID, SCOPE, CompletedTick(1), &[]),
@@ -121,16 +123,7 @@ fn deliver(c: &mut ClientRoom<ScriptedRoomDriver>, m: &OutboundMessage) -> Vec<C
 }
 #[derive(Default)]
 struct Bridge(Vec<(EntityKey, ComponentId, CompletedTick, ViewMask, Vec<u32>)>);
-impl ReplicationBridge for Bridge {
-    type Error = ();
-    fn export_component_words(
-        &self,
-        _: EntityKey,
-        _: ComponentId,
-        _: &mut [u32],
-    ) -> Result<bool, ()> {
-        Err(())
-    }
+impl Bridge {
     fn apply_component_words(
         &mut self,
         e: EntityKey,
@@ -202,7 +195,9 @@ fn ordered_epoch_releases_newest_complete_cut_in_part_order_and_rewind_drops_suf
     assert_eq!(cut.entries.len(), 3);
     let mut bridge = Bridge::default();
     for e in &cut.entries {
-        e.apply_to_bridge(cut.tick, &mut bridge).unwrap();
+        bridge
+            .apply_component_words(e.entity, e.component, cut.tick, e.view, &e.words)
+            .unwrap();
     }
     for (i, &(e, component, view)) in entries.iter().enumerate() {
         let mut words = pack_words_full([0.; 3], 0, 0, 0);
@@ -813,7 +808,7 @@ fn relaxed_spawn_fence_still_waits_for_accepted_spawn() {
 fn closing_an_input_gap_refreshes_the_ack_on_consume_and_prune() {
     for consume in [false, true] {
         let (mut server, key, _) = server(1200);
-        let mut input = vec![WIRE_TAG_CLIENT_INPUT];
+        let mut input = vec![WIRE_TAG_CLIENT_INPUT_BUNDLE, 1];
         input.extend(3u64.to_le_bytes());
         input.extend(1u16.to_le_bytes());
         input.push(1);
@@ -835,11 +830,21 @@ fn closing_an_input_gap_refreshes_the_ack_on_consume_and_prune() {
         } else {
             server
                 .broadcast_tick(
-                    CompletedTick(3),
+                    CompletedTick(4),
                     Timestamp::from_millis(1),
                     |_, _, _, _| {},
                     &mut NoopTelemetrySink,
                 )
+                .unwrap();
+            assert_eq!(
+                server
+                    .peer_input_buffer(SID)
+                    .unwrap()
+                    .peek_for_tick(CompletedTick(3)),
+                Some([1].as_slice())
+            );
+            server
+                .prune_peer_inputs_before(SID, CompletedTick(3))
                 .unwrap();
         }
         let _ = server.poll(
@@ -854,7 +859,7 @@ fn closing_an_input_gap_refreshes_the_ack_on_consume_and_prune() {
                 .unwrap()
                 .flushed_outbound
                 .iter()
-                .any(|(_, m)| m.payload[0] == reelback_core::WIRE_TAG_SERVER_INPUT_ACK)
+                .any(|(_, m)| m.payload[0] == reelback_core::wire_tags::WIRE_TAG_SERVER_INPUT_ACK)
         );
     }
 }
@@ -888,5 +893,35 @@ fn cut_plan_cannot_move_between_rooms_with_the_same_session_id() {
             .staged_outbound
             .len(),
         1
+    );
+}
+
+#[test]
+fn pending_lifecycle_blocks_only_its_structural_domain() {
+    let (mut server, driver, _) = server(1200);
+    let entity = entity(1, 3);
+    server.entity_meta().set_entity_scope(entity, SCOPE);
+    server
+        .mux_mut()
+        .driver_mut(driver)
+        .unwrap()
+        .fail_reliable_with = Some(SendError::WouldBlock);
+    server
+        .broadcast_tick(
+            CompletedTick(2),
+            Timestamp::ZERO,
+            |_, _, visible, _| visible.push((entity, ViewMask::PUBLIC)),
+            &mut NoopTelemetrySink,
+        )
+        .unwrap();
+    server
+        .mux_mut()
+        .driver_mut(driver)
+        .unwrap()
+        .fail_reliable_with = None;
+    assert_eq!(server.bump_scope_epoch(SID, ScopeId(SCOPE.0 + 1)), Ok(1));
+    assert_eq!(
+        server.bump_scope_epoch(SID, SCOPE),
+        Err(SendError::WouldBlock)
     );
 }

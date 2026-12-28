@@ -11,6 +11,8 @@ description: 为输入、快照、检查点和控制消息选择通道，在不�
 | `Lane::ReliableBulk`（1） | 可靠，允许多路并发，QUIC 使用 2–4 条常驻流 | `PortableCheckpoint`、入房快照、录像分块 |
 | `Lane::ReliableOrdered`（2） | 可靠且严格有序 | `AuthHook` 握手、`ClientInGame` 与模式指纹、实体生成与销毁 |
 
+模式 B 的客户端输入始终通过通道 0 的 `0x4A` 输入包发送。单条输入使用 `count = 1`，包括 `ReliableFallback` 将冗余度降为 1 的情况。
+
 ## 避免重复重传和队头阻塞
 
 - QUIC、Steam GNS、WebRTC SCTP 和 TCP 已提供可靠交付，驱动不再叠加软件重传，`software_retransmits == 0`。
@@ -35,7 +37,7 @@ fn main() {
     let mem = InMemoryServerDriver::new(InMemoryConfig::default(), SequentialAuthHook::default());
     let connector = mem.connector();
     let mut mux = TransportMux::new();
-    mux.add_driver(Box::new(mem));
+    mux.mount(mem);
 
     let mut local_client = connector.connect_local_client(Vec::new());
     let mut srv_evs = Vec::new();
@@ -51,7 +53,7 @@ fn main() {
         })
         .unwrap();
 
-    mux.try_send(mux_sid, OutboundMessage::fast_input(b"hello".to_vec(), None)).unwrap();
+    mux.try_send(mux_sid, OutboundMessage::fast_input(b"hello".to_vec(), None), Timestamp::ZERO).unwrap();
     cli_evs.clear();
     let _ = local_client.poll(Timestamp::from_millis(1), &mut cli_evs, PollBudget::default());
     assert!(matches!(cli_evs.first(), Some(TransportEvent::Message(m)) if m.payload == b"hello"));

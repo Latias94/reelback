@@ -245,17 +245,36 @@ fn host_ergonomics_typed_replicate_app_messages_peer_control_and_clock_dilation(
         Timestamp::from_millis(280),
         PollBudget::default(),
         |event| {
-            if let reelback_core::ClientEventRef::ComponentUpdated(update) = event {
-                seen.push(update.tick.0);
+            if let reelback_core::ClientEventRef::ComponentUpdated {
+                tick, view, words, ..
+            } = event
+            {
+                seen.push(tick.0);
                 let mut actor = ToyActor { hp: 0, ammo: 99 };
-                update.apply(actor_comp, &mut actor).unwrap();
-                assert_eq!(actor.hp, update.tick.0 as u32);
-                if update.view == ViewMask::PUBLIC {
+                event
+                    .apply_component(actor_comp, &mut actor)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(actor.hp, tick.0 as u32);
+                if view == ViewMask::PUBLIC {
                     assert_eq!(actor.ammo, 99);
-                    assert!(update.decode(actor_comp).is_err());
-                    assert_eq!(update.words[1], 0);
+                    assert!(
+                        event
+                            .decode_component(actor_comp, server.schemas())
+                            .unwrap()
+                            .is_err()
+                    );
+                    assert_eq!(words[1], 0);
                 } else {
-                    assert_eq!(update.decode(actor_comp).unwrap().ammo, 88);
+                    assert_eq!(
+                        event
+                            .decode_component(actor_comp, server.schemas())
+                            .unwrap()
+                            .unwrap()
+                            .3
+                            .ammo,
+                        88
+                    );
                 }
             }
         },
@@ -381,51 +400,61 @@ fn td03_duplicate_clean_public_and_dirty_owner_intersects_to_none() {
         .unwrap();
     let mut dgram = [0u8; 512];
     let s1 = packer
-        .prepare_for_peer(
-            &shadow,
-            &dual_schemas,
-            &repl,
-            &mut prio,
-            &[PriorityCandidate {
-                entity: e,
-                component: dual_id,
-                view: ViewMask::PUBLIC,
-                base_relevance: 1000,
-                spawn_gen: 0,
-            }],
-            CompletedTick(1),
-            512,
-            &mut dgram,
-        )
-        .unwrap();
-    assert_eq!(s1.record_count, 1);
-    let b1 = packer.commit_prepared(&mut repl, &mut prio).unwrap();
-    assert_eq!(repl.on_state_ack(b1, 1), 1);
-
-    let s2 = packer
-        .prepare_for_peer(
-            &shadow,
-            &dual_schemas,
-            &repl,
-            &mut prio,
-            &[
-                PriorityCandidate {
+        .prepare(
+            reelback_core::PackRequest {
+                shadow: &shadow,
+                schemas: &dual_schemas,
+                peer: &repl,
+                priority: &prio,
+                candidates: &[PriorityCandidate {
                     entity: e,
                     component: dual_id,
                     view: ViewMask::PUBLIC,
                     base_relevance: 1000,
                     spawn_gen: 0,
-                },
-                PriorityCandidate {
-                    entity: e,
-                    component: dual_id,
-                    view: ViewMask::OWNER,
-                    base_relevance: 1000,
-                    spawn_gen: 0,
-                },
-            ],
-            CompletedTick(2),
-            512,
+                }],
+                scoped: None,
+                tick: CompletedTick(1),
+                mtu: 512,
+                pack_budget_bytes: 512,
+                policy: &|_, _| (0, 1),
+            },
+            &mut dgram,
+        )
+        .unwrap();
+    assert_eq!(s1.record_count, 1);
+    let b1 = packer.commit(&mut repl, &mut prio).unwrap();
+    assert_eq!(repl.on_state_ack(b1, 1), 1);
+
+    let s2 = packer
+        .prepare(
+            reelback_core::PackRequest {
+                shadow: &shadow,
+                schemas: &dual_schemas,
+                peer: &repl,
+                priority: &prio,
+                candidates: &[
+                    PriorityCandidate {
+                        entity: e,
+                        component: dual_id,
+                        view: ViewMask::PUBLIC,
+                        base_relevance: 1000,
+                        spawn_gen: 0,
+                    },
+                    PriorityCandidate {
+                        entity: e,
+                        component: dual_id,
+                        view: ViewMask::OWNER,
+                        base_relevance: 1000,
+                        spawn_gen: 0,
+                    },
+                ],
+                scoped: None,
+                tick: CompletedTick(2),
+                mtu: 512,
+                pack_budget_bytes: 512,
+                policy: &|_, _| (0, 1),
+            },
             &mut dgram,
         )
         .unwrap();
@@ -636,7 +665,9 @@ fn td09_client_scope_ack_overflow_fails_closed() {
 
 #[test]
 fn pruned_holes_remain_late_and_reordered_submissions_reserve_a_bundle_slot() {
-    use reelback_core::{InputIngestOutcome, PeerInputBuffer, WIRE_TAG_CLIENT_INPUT_BUNDLE};
+    use reelback_core::{
+        InputIngestOutcome, PeerInputBuffer, wire_tags::WIRE_TAG_CLIENT_INPUT_BUNDLE,
+    };
     let mut inputs = PeerInputBuffer::new(Default::default());
     for tick in [1, 3, 6] {
         assert_eq!(
@@ -730,9 +761,15 @@ fn stationary_reupgrade_after_only_the_first_wide_ack_reaches_server() {
     broadcast(&mut server, 3, ViewMask::PUBLIC);
     let mut views = Vec::new();
     let _ = client.poll_with(now, PollBudget::default(), |event| {
-        if let reelback_core::ClientEventRef::ComponentUpdated(update) = event {
-            assert_eq!(update.encoding, StateEncoding::Full);
-            views.push((update.rev, update.view));
+        if let reelback_core::ClientEventRef::ComponentUpdated {
+            encoding,
+            rev,
+            view,
+            ..
+        } = event
+        {
+            assert_eq!(encoding, StateEncoding::Full);
+            views.push((rev, view));
         }
     });
     assert_eq!(views, [(1, ViewMask::ALL), (1, ViewMask::PUBLIC)]);
@@ -760,10 +797,16 @@ fn stationary_reupgrade_after_only_the_first_wide_ack_reaches_server() {
     broadcast(&mut server, 4, ViewMask::ALL);
     let mut upgrades = Vec::new();
     let _ = client.poll_with(now, PollBudget::default(), |event| {
-        if let reelback_core::ClientEventRef::ComponentUpdated(update) = event {
-            assert_eq!(update.rev, 1);
-            assert_eq!(update.view, ViewMask::ALL);
-            upgrades.push(update.decode(actor).unwrap());
+        if let reelback_core::ClientEventRef::ComponentUpdated { rev, view, .. } = event {
+            assert_eq!(rev, 1);
+            assert_eq!(view, ViewMask::ALL);
+            upgrades.push(
+                event
+                    .decode_component(actor, server.schemas())
+                    .unwrap()
+                    .unwrap()
+                    .3,
+            );
         }
     });
     assert_eq!(upgrades, [original]);

@@ -7,7 +7,7 @@ mod baseline;
 mod client;
 mod cut;
 mod input_buffer;
-mod prediction;
+pub use cut::{ConfirmationCutPart, ConfirmationCutTracker, ScopeEpochTracker};
 mod server;
 mod wire;
 pub(crate) use wire::build_app_outbound_message;
@@ -21,45 +21,11 @@ use crate::interp::InterpConfig;
 use crate::timeline::CompletedTick;
 use crate::transport::{DisconnectReason, Lane, PayloadLimits};
 
-pub use client::{ClientEventRef, ClientRoom, ComponentUpdate};
+pub use client::ClientRoom;
 pub use input_buffer::{InputIngestOutcome, PeerInputBuffer, PeerInputBufferConfig};
-pub use prediction::{
-    CorrectionOutcome, CorrectionPlan, PredictedCorrectionResult, PredictedEntityController,
-    PredictedPose, SyncTier,
-};
-pub use server::{ConfirmationCutPlan, ServerRoom};
+pub use server::{ConfirmationCutPlan, EntityMetaTable, ServerRoom};
 
-/// One MTU-bounded Mode B confirmation part on [`Lane::UnreliableFast`].
-pub const WIRE_TAG_CONFIRMATION_CUT: u8 = 0x43;
-/// Structural epoch fence on [`Lane::ReliableOrdered`].
-pub const WIRE_TAG_SCOPE_EPOCH: u8 = 0x45;
-/// Wire tag on `Lane::ReliableOrdered` carrying client readiness + 32-byte schema fingerprint.
-pub const WIRE_TAG_CLIENT_IN_GAME: u8 = 0x47; // 'G'
-/// Wire tag on `Lane::ReliableOrdered` confirming server accepted schema & promoted peer to `InGame`.
-pub const WIRE_TAG_SERVER_IN_GAME_ACK: u8 = 0x48; // 'H'
-/// Wire tag on `Lane::ReliableOrdered` carrying batched `Spawn` / `Despawn` commands.
-pub const WIRE_TAG_SCOPE_LIFECYCLE: u8 = 0x4C; // 'L'
-/// Wire tag on `Lane::ReliableOrdered` acknowledging applied `Spawn` / `Despawn` generations.
-pub const WIRE_TAG_SCOPE_ACK: u8 = 0x4B; // 'K'
-/// Wire tag on `Lane::UnreliableFast` wrapping [`crate::FastAckMessage`] (`InputAck`/`StateAck`/`BaselineMissing`).
-pub const WIRE_TAG_FAST_ACK: u8 = 0x41; // 'A'
-/// Wire tag on `Lane::UnreliableFast` carrying single tick-stamped opaque client input bytes.
-pub const WIRE_TAG_CLIENT_INPUT: u8 = 0x49; // 'I'
-/// Wire tag on `Lane::UnreliableFast` carrying a sliding redundant bundle of recent unacknowledged
-/// client inputs (auto-clamped to single input on `ReliableFallback` transports).
-pub const WIRE_TAG_CLIENT_INPUT_BUNDLE: u8 = 0x4A; // 'J'
-/// Wire tag on `Lane::UnreliableFast` carrying server Mode B `InputAck` (`contiguous_through`,
-/// 64-bit selective bitmap, and arrival-lead `clock_error_milli` for Loop 2 dilation).
-pub const WIRE_TAG_SERVER_INPUT_ACK: u8 = 0x4E; // 'N'
-/// Lane 0 Mode B input ACK followed by a complete full-key or compact state batch.
-pub const WIRE_TAG_STATE_BATCH_WITH_INPUT_ACK: u8 = 0x55;
-/// Wire tag on `Lane::UnreliableFast` carrying client clock ping timestamp (`u64` microseconds).
-pub const WIRE_TAG_CLOCK_PING: u8 = 0x50; // 'P'
-/// Wire tag on `Lane::UnreliableFast` carrying server clock pong `(client_sent_us, server_tick)`.
-pub const WIRE_TAG_CLOCK_PONG: u8 = 0x51; // 'Q'
-/// Wire tag on any [`Lane`] carrying opaque host-application RPCs or `Lane::ReliableBulk`
-/// checkpoints (`BARYXWLD v1`, join blobs) cleanly isolated from internal room protocol frames.
-pub const WIRE_TAG_APP_MESSAGE: u8 = 0x58; // 'X'
+use crate::wire_tags::*;
 
 /// Disconnect reason code passed to [`DisconnectReason::AuthRejected`] when a client presents a
 /// mismatched [`reelback_wire::SchemaFingerprint`] during the `Loading -> InGame` handshake.
@@ -126,45 +92,22 @@ pub struct EgressBudgetConfig {
     pub max_peer_egress_bps: u64,
     /// Token refill frequency and fallback clock for stationary timestamps (at least one Hz).
     pub nominal_tick_hz: u16,
-    /// Utilization in thousandths at which to lengthen send intervals, clamped to 1..=1000.
-    pub scale_up_permille: u16,
-    /// Utilization in thousandths at which to shorten send intervals, capped below the high threshold.
-    pub scale_down_permille: u16,
-    /// Consecutive high samples required to double the interval.
-    pub scale_up_hold_ticks: u16,
-    /// Consecutive low samples required to halve the interval.
-    pub recovery_hold_ticks: u16,
-    /// Upper bound on interval scaling, clamped to at least one.
-    pub max_interval_multiplier: u16,
-    /// Candidates at or above this relevance retain their configured interval.
-    pub priority_bypass_threshold: u32,
-    /// Minimum burst capacity and reference size for telemetry-based scaling, in bytes.
+    /// Minimum burst capacity in bytes.
     pub min_peer_datagram_bytes: usize,
     /// Additional wire bytes charged per accepted packet, independent of the payload MTU.
     pub per_packet_overhead_bytes: usize,
-    /// Use each transport's bandwidth and loss samples to adapt that peer independently.
+    /// Use each transport's estimated bandwidth to adapt that peer independently.
     pub respect_peer_telemetry: bool,
 }
 
 impl EgressBudgetConfig {
-    /// Return ordered high and low thresholds even for manually constructed policies.
-    fn thresholds(self) -> (u16, u16) {
-        let high = self.scale_up_permille.clamp(1, 1000);
-        (high, self.scale_down_permille.min(high - 1))
-    }
-    /// A 60 Hz WAN policy with fast congestion response and gradual recovery.
+    /// A 60 Hz WAN policy with per-peer bandwidth estimates.
     #[must_use]
     pub const fn cloud_wan(max_room_egress_bps: u64) -> Self {
         Self {
             max_room_egress_bps,
             max_peer_egress_bps: 0,
             nominal_tick_hz: 60,
-            scale_up_permille: 850,
-            scale_down_permille: 600,
-            scale_up_hold_ticks: 4,
-            recovery_hold_ticks: 15,
-            max_interval_multiplier: 4,
-            priority_bypass_threshold: 2000,
             min_peer_datagram_bytes: 256,
             per_packet_overhead_bytes: 0,
             respect_peer_telemetry: true,
@@ -186,33 +129,33 @@ impl Default for EgressBudgetConfig {
 }
 
 /// Snapshot of accepted broadcast traffic and the room's adaptive send policy.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct EgressBudgetStatus {
-    /// Interval factor for the next broadcast, one when disabled or uncongested.
-    pub room_interval_multiplier: u16,
     /// Bits per second including configured overhead over up to 16 broadcasts.
     pub estimated_room_egress_bps: u64,
     /// Smallest active per-peer refill in bytes per tick, zero if uncapped or idle.
     pub active_peer_budget_bytes: usize,
-    /// Broadcast ticks with room scaling or at least one token-paced peer.
+    /// Broadcast ticks with at least one token-paced peer.
     pub throttled_ticks: u64,
 }
 
-impl Default for EgressBudgetStatus {
-    fn default() -> Self {
-        Self {
-            room_interval_multiplier: 1,
-            estimated_room_egress_bps: 0,
-            active_peer_budget_bytes: 0,
-            throttled_ticks: 0,
-        }
-    }
+/// Inputs to the host's authoritative prediction session. Interpolation-only clients omit this.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PredictionConfig {
+    /// Seed for initializing the host's prediction history.
+    pub match_seed: u64,
+    /// History capacities and prediction horizon.
+    pub rollback: crate::RollbackConfig,
+    /// Error thresholds applied to predicted entities.
+    pub reconcile: crate::ReconcileThresholds,
 }
 
 /// Configuration governing [`ServerRoom`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ServerRoomConfig {
-    /// Optional broadcast pacing and adaptive send intervals. Disabled by default.
+    /// Distance policy for hosts using the room's interest callback.
+    pub interest: crate::DualRadiusInterest,
+    /// Optional per-peer byte budget for broadcast traffic. Disabled by default.
     pub egress_budget: Option<EgressBudgetConfig>,
     /// Delivery policy for Mode B input acknowledgements.
     pub input_ack_policy: InputAckPolicy,
@@ -255,6 +198,7 @@ impl ServerRoomConfig {
 impl Default for ServerRoomConfig {
     fn default() -> Self {
         Self {
+            interest: crate::DualRadiusInterest::new(10_000, 15_625),
             max_datagram_bytes: DEFAULT_MAX_DATAGRAM_BYTES,
             egress_budget: None,
             input_ack_policy: InputAckPolicy::Immediate,
@@ -331,6 +275,8 @@ pub enum ServerRoomEvent {
 /// Configuration governing [`ClientRoom`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ClientRoomConfig {
+    /// Local host prediction policy, when enabled.
+    pub prediction: Option<PredictionConfig>,
     /// Initial clock policy restored on reconnect.
     pub clock: crate::ClockDilationConfig,
     /// Decode budget bounding untrusted state datagrams.
@@ -346,11 +292,41 @@ pub struct ClientRoomConfig {
 impl Default for ClientRoomConfig {
     fn default() -> Self {
         Self {
+            prediction: None,
             decode_budget: DecodeBudget::default(),
             clock: crate::ClockDilationConfig::new(),
             interp: InterpConfig::default(),
             desired_input_redundancy: 4,
         }
+    }
+}
+
+/// Typed access shared by borrowed updates, buffered events and confirmation cuts.
+struct ViewFilteredWords<'a> {
+    id: ComponentId,
+    view: ViewMask,
+    words: &'a [u32],
+}
+impl ViewFilteredWords<'_> {
+    fn apply<T: reelback_wire::ReplicateShadow>(
+        &self,
+        component: reelback_wire::TypedComponent<T>,
+        target: &mut T,
+    ) -> Result<(), reelback_wire::DecodeError> {
+        if self.id != component.id() {
+            return Err(reelback_wire::DecodeError::SchemaMismatch);
+        }
+        target.apply_shadow_for_view(self.words, self.view)
+    }
+    fn decode<T: reelback_wire::ReplicateShadow>(
+        &self,
+        component: reelback_wire::TypedComponent<T>,
+        schema: &reelback_wire::ComponentSchema,
+    ) -> Result<T, reelback_wire::DecodeError> {
+        if self.id != component.id() || !schema.is_full_view(self.view) {
+            return Err(reelback_wire::DecodeError::SchemaMismatch);
+        }
+        T::decode_shadow(self.words)
     }
 }
 
@@ -373,10 +349,12 @@ impl ConfirmationCutEntry {
         component: reelback_wire::TypedComponent<T>,
         target: &mut T,
     ) -> Result<(), reelback_wire::DecodeError> {
-        if self.component != component.id() {
-            return Err(reelback_wire::DecodeError::SchemaMismatch);
+        ViewFilteredWords {
+            id: self.component,
+            view: self.view,
+            words: &self.words,
         }
-        target.apply_shadow_for_view(&self.words, self.view)
+        .apply(component, target)
     }
     /// Decodes a complete value only when all registered fields were visible.
     pub fn decode<T: reelback_wire::ReplicateShadow>(
@@ -387,20 +365,12 @@ impl ConfirmationCutEntry {
         let schema = schemas
             .get(self.component)
             .ok_or(reelback_wire::DecodeError::SchemaMismatch)?;
-        if self.component != component.id()
-            || schema.fields_for_view(self.view).count_ones() as usize != schema.fields().len()
-        {
-            return Err(reelback_wire::DecodeError::SchemaMismatch);
+        ViewFilteredWords {
+            id: self.component,
+            view: self.view,
+            words: &self.words,
         }
-        T::decode_shadow(&self.words)
-    }
-    /// Applies this projection to the host at its authoritative tick.
-    pub fn apply_to_bridge<B: crate::ReplicationBridge>(
-        &self,
-        tick: CompletedTick,
-        bridge: &mut B,
-    ) -> Result<(), B::Error> {
-        bridge.apply_component_words(self.entity, self.component, tick, self.view, &self.words)
+        .decode(component, schema)
     }
 }
 
@@ -419,7 +389,7 @@ pub struct ConfirmationCut {
 
 /// Events surfaced by [`ClientRoom::poll`].
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ClientRoomEvent {
+pub enum ClientEvent<W, B> {
     /// The complete cut passed validation and its scope reached the required epoch.
     ConfirmationCutReady(ConfirmationCut),
     /// Underlying transport connected; caller may now load level assets and call `signal_in_game`.
@@ -469,7 +439,7 @@ pub enum ClientRoomEvent {
         /// Wire encoding mode applied (`Full` / `Delta`).
         encoding: StateEncoding,
         /// Exact words at delivery, even if a later update replaces this same revision.
-        words: Vec<u32>,
+        words: W,
     },
     /// Client actually transmitted a `BaselineMissing` recovery hint on Lane 0 (`try_send == Ok`).
     BaselineMissingSent {
@@ -491,11 +461,71 @@ pub enum ClientRoomEvent {
         /// Semantic delivery lane on which the message arrived.
         lane: Lane,
         /// Opaque host payload bytes (with internal wire tag stripped).
-        payload: Vec<u8>,
+        payload: B,
     },
 }
 
-impl ClientRoomEvent {
+/// Buffered event retaining the exact delivered snapshot.
+pub type ClientRoomEvent = ClientEvent<Vec<u32>, Vec<u8>>;
+/// Borrowed event delivered synchronously during a poll.
+pub type ClientEventRef<'a> = ClientEvent<&'a [u32], &'a [u8]>;
+
+impl ClientEventRef<'_> {
+    fn into_owned(self) -> ClientRoomEvent {
+        use ClientRoomEvent as Owned;
+        match self {
+            Self::ConfirmationCutReady(cut) => Owned::ConfirmationCutReady(cut),
+            Self::Connected { session, limits } => Owned::Connected { session, limits },
+            Self::Disconnected { reason } => Owned::Disconnected { reason },
+            Self::InGameConfirmed => Owned::InGameConfirmed,
+            Self::EntitySpawned {
+                entity,
+                spawn_gen,
+                view,
+            } => Owned::EntitySpawned {
+                entity,
+                spawn_gen,
+                view,
+            },
+            Self::EntityDespawned { entity, spawn_gen } => {
+                Owned::EntityDespawned { entity, spawn_gen }
+            }
+            Self::BaselineMissingSent { entity, component } => {
+                Owned::BaselineMissingSent { entity, component }
+            }
+            Self::ClockPongReceived {
+                rtt_us,
+                server_tick,
+            } => Owned::ClockPongReceived {
+                rtt_us,
+                server_tick,
+            },
+            Self::ComponentUpdated {
+                entity,
+                component,
+                rev,
+                view,
+                tick,
+                encoding,
+                words,
+            } => Owned::ComponentUpdated {
+                entity,
+                component,
+                rev,
+                view,
+                tick,
+                encoding,
+                words: words.to_vec(),
+            },
+            Self::AppMessageReceived { lane, payload } => Owned::AppMessageReceived {
+                lane,
+                payload: payload.to_vec(),
+            },
+        }
+    }
+}
+
+impl<W: AsRef<[u32]>, B> ClientEvent<W, B> {
     /// Applies a matching buffered [`Self::ComponentUpdated`] snapshot onto `target` using only
     /// fields visible under the delivered [`ViewMask`], preserving hidden fields untouched.
     ///
@@ -512,9 +542,15 @@ impl ClientRoomEvent {
                 view,
                 tick,
                 ..
-            } if *comp_id == component.id() => {
-                Some(target.apply_shadow_for_view(words, *view).map(|()| *tick))
-            }
+            } if *comp_id == component.id() => Some(
+                ViewFilteredWords {
+                    id: *comp_id,
+                    view: *view,
+                    words: words.as_ref(),
+                }
+                .apply(component, target)
+                .map(|()| *tick),
+            ),
             _ => None,
         }
     }
@@ -540,10 +576,15 @@ impl ClientRoomEvent {
                 let Some(schema) = schemas.get(*comp_id) else {
                     return Some(Err(reelback_wire::DecodeError::SchemaMismatch));
                 };
-                if schema.fields_for_view(*view).count_ones() as usize != schema.fields().len() {
-                    return Some(Err(reelback_wire::DecodeError::SchemaMismatch));
-                }
-                Some(T::decode_shadow(words).map(|value| (*entity, *tick, *view, value)))
+                Some(
+                    ViewFilteredWords {
+                        id: *comp_id,
+                        view: *view,
+                        words: words.as_ref(),
+                    }
+                    .decode(component, schema)
+                    .map(|value| (*entity, *tick, *view, value)),
+                )
             }
             _ => None,
         }
@@ -569,6 +610,13 @@ pub enum AppMessageError {
     /// Driver rejection.
     Send(crate::SendError),
 }
+impl core::fmt::Display for AppMessageError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "AppMessageError ({self:?})")
+    }
+}
+impl core::error::Error for AppMessageError {}
+
 pub(crate) fn encode_app<M: AppMessage>(m: &M) -> Result<Vec<u8>, AppMessageError> {
     let mut body = Vec::new();
     m.encode(&mut body).map_err(AppMessageError::Encode)?;
@@ -588,26 +636,6 @@ pub fn decode_typed_app_message<M: AppMessage>(
         return Err(DecodeError::SchemaMismatch);
     }
     M::decode(body)
-}
-
-#[test]
-fn egress_hysteresis_keeps_distinct_thresholds() {
-    for (up, down, expected) in [
-        (0, 0, (1, 0)),
-        (500, 500, (500, 499)),
-        (700, 800, (700, 699)),
-        (850, 600, (850, 600)),
-    ] {
-        assert_eq!(
-            EgressBudgetConfig {
-                scale_up_permille: up,
-                scale_down_permille: down,
-                ..Default::default()
-            }
-            .thresholds(),
-            expected
-        );
-    }
 }
 
 /// A client input either conflicts with retained history or fails transport submission.
@@ -632,3 +660,6 @@ impl core::fmt::Display for InputSubmitError {
     }
 }
 impl core::error::Error for InputSubmitError {}
+
+mod bounded;
+use bounded::{BoundedTombstoneMap, PeerIdRegistry};

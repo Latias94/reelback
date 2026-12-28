@@ -19,7 +19,7 @@ use baryx_3d::{
 };
 use baryx_character::{CharacterSettings3d, CharacterVirtual3d, UpdateSettings};
 use baryx_vehicle::{VehicleController3d, VehicleDesc3d, VehicleInput, WheelDesc3d};
-use reelback::RoomPreset;
+use reelback::ArenaRollbackPreset;
 use reelback::baryx::{
     BaryxCapacityParity, BaryxError, BaryxHost3d, BaryxRollbackExtra3d, BaryxSimDriver3d,
 };
@@ -348,8 +348,8 @@ fn main() {
         )
         .unwrap();
 
-    let preset0 = RoomPreset::try_arena_rollback(2, 0, 0xCAFE_2026).unwrap();
-    let preset1 = RoomPreset::try_arena_rollback(2, 1, 0xCAFE_2026).unwrap();
+    let preset0 = ArenaRollbackPreset::try_arena_rollback(2, 0, 0xCAFE_2026).unwrap();
+    let preset1 = ArenaRollbackPreset::try_arena_rollback(2, 1, 0xCAFE_2026).unwrap();
     let mut host0 = ChaosArenaDriver::build_world();
     let mut host1 = ChaosArenaDriver::build_world();
     let mut host2 = ChaosArenaDriver::build_world();

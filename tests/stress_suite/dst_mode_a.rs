@@ -11,7 +11,7 @@ use baryx_3d::{
     BodyDesc3d, BodyId, Box3d, HalfSpace3d, PhysicsError, Shape3d, ShapeDesc3d, Sphere3d, Vec3,
     World3d,
 };
-use reelback::RoomPreset;
+use reelback::ArenaRollbackPreset;
 use reelback::core::{
     AbortDisposition, BeforeFrame, CheckpointAnchor, CheckpointDelayPolicy, ChecksumBasis,
     CompletedTick, DeterministicSession, EntityKey, FastAckMessage, InputBundleLimits, Lane,
@@ -206,7 +206,7 @@ pub fn run_mode_a_seed(
     let match_seed = seed ^ 0xCAFE_0001;
 
     // 1. Ground-truth zero-latency reference simulation (no network, no rollback).
-    let preset_ref = RoomPreset::try_arena_rollback(2, 0, match_seed).unwrap();
+    let preset_ref = ArenaRollbackPreset::try_arena_rollback(2, 0, match_seed).unwrap();
     let mut ref_host = build_dst_host();
     let mut ref_sess: DeterministicSession<_, _, ()> =
         DeterministicSession::new(preset_ref.rollback, DstInput::default()).unwrap();
@@ -258,8 +258,8 @@ pub fn run_mode_a_seed(
         .try_connect_pair(&drv1, &drv2, profile, profile)
         .unwrap();
 
-    let preset0 = RoomPreset::try_arena_rollback(2, 0, match_seed).unwrap();
-    let preset1 = RoomPreset::try_arena_rollback(2, 1, match_seed).unwrap();
+    let preset0 = ArenaRollbackPreset::try_arena_rollback(2, 0, match_seed).unwrap();
+    let preset1 = ArenaRollbackPreset::try_arena_rollback(2, 1, match_seed).unwrap();
     let mut host0 = build_dst_host();
     let mut host1 = build_dst_host();
     let mut host2 = build_dst_host();
@@ -694,7 +694,7 @@ fn dst_mode_a_vopr_chaos_parity() {
 fn dst_mode_a_transactional_fault_rescue_and_fail_closed_poisoning() {
     for seed in crate::dst_seeds(0xA002_FA01_7000_0001, 12) {
         let mut rng = SplitMix64::new(seed);
-        let preset = RoomPreset::try_arena_rollback(2, 0, seed).unwrap();
+        let preset = ArenaRollbackPreset::try_arena_rollback(2, 0, seed).unwrap();
         let mut host = FaultInjectingHost {
             inner: build_dst_host(),
             fail_on_step_countdown: None,

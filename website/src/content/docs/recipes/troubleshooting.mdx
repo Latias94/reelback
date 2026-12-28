@@ -38,13 +38,13 @@ messages when `ClientRoomEvent::InGameConfirmed` changes the stage to `PeerStage
 
 ## Pinpointing Mode A Desyncs Across Architectures
 
-1. Enable `RollbackConfig::digest_interval = 1` for exact single-frame coverage (or `8` for
+1. Enable `RollbackConfig::digest_interval = NonZeroU32::new(1)` for exact single-frame coverage (or `8` for
    sampled coverage every 8th tick) and pass `RemoteDigestSample` into
-   `RollbackSession::verify_remote_digest`.
+   `DeterministicSession::verify_remote_digest`.
 2. Note that `verify_remote_digest` sets `DesyncReport::first_divergent_tick = None` until prefix
    bisection runs: exchange the peer's settled `(tick, cumulative_prefix)` slice and call
    `session.settled_log().locate_first_divergence(expected_basis, &remote_prefixes)` to locate the earliest
-   divergent sampled tick (with `digest_interval > 1`, replay that interval at `digest_interval = 1`
+   divergent sampled tick (with `digest_interval > 1`, replay that interval at `digest_interval = NonZeroU32::new(1)`
    to isolate the exact frame).
 3. With Tier-3 `DeterminismDiagnostics` (`reelback-baryx`), supply `sample.stage_digests` to
    `verify_remote_digest` to populate `DesyncReport::first_divergent_stage` and isolate which

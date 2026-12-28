@@ -1,10 +1,10 @@
 //! Cross-layer interoperability contract tests spanning `reelback-core`, `reelback-baryx`,
-//! `reelback-udp`, and root `RoomPreset` defaults (`REELBACK-03`, `REELBACK-05`, `BARYX-04`).
+//! `reelback-udp`, and root `AuthoritativePreset` defaults (`REELBACK-03`, `REELBACK-05`, `BARYX-04`).
 
 use std::collections::BTreeMap;
 
 use baryx_3d::{BodyDesc3d, BodyId, Box3d, PhysicsError, Shape3d, ShapeDesc3d, Vec3, World3d};
-use reelback::RoomPreset;
+use reelback::AuthoritativePreset;
 use reelback_baryx::{
     BaryxHost3d, BaryxSimDriver3d, BeforeFrame, EntityKey, NetworkEntityId, PortableCheckpoint,
     ReconcileThresholds, RollbackBackend,
@@ -65,7 +65,7 @@ fn pump_udp_pair(
 #[test]
 fn presets_core_and_baryx_share_identical_default_reconcile_thresholds() {
     let host = BaryxHost3d::new(World3d::new(), StaticDriver, 1.0 / 60.0);
-    let preset = RoomPreset::authoritative_action(0x1234);
+    let preset = AuthoritativePreset::authoritative_action(0x1234);
     assert_eq!(preset.reconcile, ReconcileThresholds::default());
     assert_eq!(host.reconcile_thresholds(), ReconcileThresholds::default());
     assert_eq!(preset.reconcile.hard_rollback_pos_m, 0.1);
@@ -282,7 +282,7 @@ fn oversized_baryx_checkpoint_streams_over_default_udp_limits_via_bulk_chunker_a
 
 #[test]
 fn udp_reordered_concurrent_bulk_transfers_respect_logical_reassembly_budget() {
-    use reelback::ReassemblyBudget;
+    use reelback::core::ReassemblyBudget;
     use reelback_core::{OutboundMessage, TransportEvent};
 
     // Four 2048-byte

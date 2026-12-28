@@ -177,6 +177,7 @@ dependencies = [
  "reelback-baryx",
  "reelback-core",
  "reelback-derive",
+ "reelback-relay",
  "reelback-simnet",
  "reelback-wire",
 ]
@@ -217,7 +218,6 @@ name = "reelback-doc-snippets"
 version = "0.0.0"
 dependencies = [
  "reelback",
- "reelback-relay",
 ]
 
 [[package]]

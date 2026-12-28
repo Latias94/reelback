@@ -1,6 +1,6 @@
 ---
 title: Interactive WASM Netcode Lab
-description: Run real Reelback ServerRoom, ClientRoom, SimNetwork, RollbackSession, and PriorityAccumulator directly in your browser.
+description: Run real Reelback ServerRoom, ClientRoom, SimNetwork, DeterministicSession, and PriorityAccumulator directly in your browser.
 ---
 import Playground from '../../../components/Playground.astro';
 
@@ -17,14 +17,14 @@ This playground compiles `reelback-wire`, `reelback-core`, `reelback-simnet`, an
    - Drag inside the arena to steer the hero orb; dashed rings show authoritative server ground
      truth while solid orbs render `SnapshotInterpolationBuffer` output.
    - Click **Teleport Cut** to bump `teleport_epoch` and observe instant cut with zero rubberbanding.
-   - Click **Evict Baseline** to call `client.evict_local_baseline()` and watch automatic Lane 0
+   - Click **Resync Baseline** to call `client.request_baseline_resync()` and watch automatic Lane 0
      `BaselineMissing -> Full` self-healing.
 2. **Mode A: Bit-Exact Rollback Arena** — Runs two independent deterministic colliding-puck worlds
-   driven by real `RollbackSession`s exchanging input bundles over impaired `SimNetwork`.
+   driven by real `DeterministicSession`s exchanging input bundles over impaired `SimNetwork`.
    - Click **Inject Dash Burst** to force a remote prediction miss, trigger a live rollback rewind,
      and confirm `BLAKE3 OK` cumulative settled-prefix parity across both peers.
 3. **Tight-MTU Priority Anti-Starvation** — Streams 24 orbiting entities through
    `PriorityAccumulator` + `MtuStateDatagramPacker` + `NetDbgBitProfiler`.
    - Lower the **MTU** slider to `220 B` and watch unsent entities' priority halos grow until they
      win transmission — proving zero starvation and ~32 bits/record residual component payload
-     (plus the 47 B per-record routing prefix and 14 B batch header).
+     (plus the variable prefix with a 20 B inline key and 14 B batch header).

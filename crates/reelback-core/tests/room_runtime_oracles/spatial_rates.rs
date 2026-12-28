@@ -280,14 +280,19 @@ impl Sender {
             .unwrap();
         let summary = self
             .packer
-            .prepare_for_peer(
-                &self.shadow,
-                &self.schemas,
-                &self.peer,
-                &mut self.priority,
-                &[c],
-                CompletedTick(tick),
-                256,
+            .prepare(
+                reelback_core::PackRequest {
+                    shadow: &self.shadow,
+                    schemas: &self.schemas,
+                    peer: &self.peer,
+                    priority: &self.priority,
+                    candidates: &[c],
+                    scoped: None,
+                    tick: CompletedTick(tick),
+                    mtu: 256,
+                    pack_budget_bytes: 256,
+                    policy: &|_, _| (0, 1),
+                },
                 &mut buf,
             )
             .unwrap();
@@ -297,11 +302,11 @@ impl Sender {
         }
         let encoding = self.packer.prepared_telemetry()[0].encoding;
         if block {
-            self.packer.discard_prepared();
+            self.packer.discard();
         } else {
             let batch = self
                 .packer
-                .commit_prepared(&mut self.peer, &mut self.priority)
+                .commit(&mut self.peer, &mut self.priority)
                 .unwrap();
             assert_eq!(self.peer.on_state_ack(batch, 1), 1);
         }
@@ -322,7 +327,7 @@ fn slower_rate_counts_from_the_last_full_rate_send() {
     s.priority = PriorityAccumulator::new();
     let c = s.candidate;
     assert!(s.send(1, false, false).is_some());
-    s.priority.set_entity_min_send_interval(c.entity, 4);
+    s.priority.set_min_send_interval(c.entity, c.component, 4);
     assert!(s.send(4, false, false).is_none());
     assert!(s.send(5, false, false).is_some());
     s.priority.set_min_send_interval(c.entity, c.component, 1);
@@ -336,14 +341,13 @@ fn slower_rate_counts_from_the_last_full_rate_send() {
 fn dots_discard_preserves_send_clock_and_component_override() {
     let mut s = Sender::new();
     let c = s.candidate;
-    s.priority.set_entity_min_send_interval(c.entity, 8);
     assert_eq!(s.send(1, false, false), Some(StateEncoding::Full));
     assert!(s.send(5, false, true).is_some());
     assert_eq!(s.peer.peek_next_batch_id(), 2);
     assert!(s.send(6, false, false).is_some());
-    s.priority.clear_min_send_interval(c.entity, c.component);
+    s.priority.set_min_send_interval(c.entity, c.component, 8);
     assert!(s.send(10, false, false).is_none());
-    s.priority.clear_entity_min_send_interval(c.entity);
+    s.priority.clear_min_send_interval(c.entity, c.component);
     assert!(s.send(11, false, false).is_some());
 }
 #[test]
@@ -388,26 +392,26 @@ fn dots_mixed_rate_group_waits_as_one_and_flushes_for_sleep() {
         }
         let summary = s
             .packer
-            .prepare_compact_grouped_for_peer(
-                &s.shadow,
-                &s.schemas,
-                &s.peer,
-                &mut s.priority,
-                &scoped,
-                &[c, other],
-                tick,
-                512,
+            .prepare(
+                reelback_core::PackRequest {
+                    shadow: &s.shadow,
+                    schemas: &s.schemas,
+                    peer: &s.peer,
+                    priority: &s.priority,
+                    candidates: &[c, other],
+                    scoped: Some(&scoped),
+                    tick,
+                    mtu: 512,
+                    pack_budget_bytes: 512,
+                    policy: &|_, _| (1, 1),
+                },
                 &mut out,
-                |_, _| 1,
             )
             .unwrap();
         assert_eq!(summary.record_count, expected);
         assert_eq!(summary.deferred_count, 0);
         if expected > 0 {
-            let id = s
-                .packer
-                .commit_prepared(&mut s.peer, &mut s.priority)
-                .unwrap();
+            let id = s.packer.commit(&mut s.peer, &mut s.priority).unwrap();
             assert_eq!(s.peer.on_state_ack(id, 3), 2);
         }
     }
@@ -419,19 +423,18 @@ fn dots_room_defaults_override_clear_and_reentry() {
     let (mut server, mut client) = super::host_ergonomics_m5::rooms(schemas, 512);
     let c = rate_candidate(component);
     let e = c.entity;
-    server.set_entity_min_send_interval(e, 8);
-    server.set_min_send_interval(e, component, 2);
+    server.entity_meta().set_entity_min_send_interval(e, 2);
     let mut sent = Vec::new();
     for tick in 1..=14 {
         let now = Timestamp::from_millis(16 * tick);
         if tick == 5 {
-            server.clear_min_send_interval(e, component);
+            server.entity_meta().set_entity_min_send_interval(e, 8);
         }
         if tick == 7 {
-            server.clear_entity_min_send_interval(e);
+            server.entity_meta().clear_entity_min_send_interval(e);
         }
         if tick == 9 {
-            server.set_entity_min_send_interval(e, 8);
+            server.entity_meta().set_entity_min_send_interval(e, 8);
         }
         if rate_tick(&mut server, tick, c, tick != 10, |_, _| {}) > 0 {
             sent.push(tick);
@@ -485,26 +488,25 @@ fn rate_tick(
 }
 
 #[test]
-fn clearing_room_rates_reveals_each_peer_rate_in_precedence_order() {
+fn per_peer_lod_overrides_entity_default_until_cleared() {
     let (schemas, component) = make_schema_table();
     let (mut server, mut client) = super::host_ergonomics_m5::rooms(schemas, 512);
     let c = rate_candidate(component);
-    server.set_min_send_interval(c.entity, component, 2);
-    server.set_entity_min_send_interval(c.entity, 4);
+    server
+        .entity_meta()
+        .set_entity_min_send_interval(c.entity, 4);
     let mut sent = Vec::new();
     for tick in 1..=17 {
-        match tick {
-            5 => server.clear_min_send_interval(c.entity, component),
-            12 => server.clear_entity_min_send_interval(c.entity),
-            _ => {}
+        if tick == 12 {
+            server
+                .entity_meta()
+                .clear_entity_min_send_interval(c.entity);
         }
         let count = rate_tick(&mut server, tick, c, true, |_, priority| match tick {
             1 => {
                 priority.set_min_send_interval(c.entity, component, 3);
-                priority.set_entity_min_send_interval(c.entity, 5);
             }
             8 => priority.clear_min_send_interval(c.entity, component),
-            17 => priority.clear_entity_min_send_interval(c.entity),
             _ => {}
         });
         if count > 0 {
@@ -514,8 +516,7 @@ fn clearing_room_rates_reveals_each_peer_rate_in_precedence_order() {
         let _ = client.poll(now, PollBudget::default(), &mut Vec::new());
         let _ = server.poll(now, PollBudget::default(), &mut Vec::new());
     }
-    // Spawn ACK, then room component, peer component, room entity, peer entity, full rate.
-    assert_eq!(sent, [2, 4, 7, 11, 16, 17]);
+    assert_eq!(sent, [2, 5, 9, 12, 13, 14, 15, 16, 17]);
 }
 
 #[test]
@@ -537,11 +538,10 @@ fn reentry_before_despawn_ack_keeps_phase_one_rates_and_resets_debt() {
                         Some(ScopedEntityPhase::PendingDespawn { .. })
                     ));
                     priority.set_min_send_interval(c.entity, component, 3);
-                    priority.set_entity_min_send_interval(c.entity, 5);
                     priority.accumulate_and_rank(&[c]);
                 }
                 5 => assert_eq!(priority.inspect(c.entity, component), Some((0, 0))),
-                9 => priority.clear_min_send_interval(c.entity, component),
+                9 => priority.set_min_send_interval(c.entity, component, 5),
                 _ => {}
             },
         );
@@ -598,7 +598,6 @@ fn global_despawn_clears_peer_intervals_even_without_scope() {
     let (mut server, mut client) = super::host_ergonomics_m5::rooms(schemas, 512);
     let c = rate_candidate(component);
     rate_tick(&mut server, 1, c, false, |_, priority| {
-        priority.set_entity_min_send_interval(c.entity, 10);
         priority.set_min_send_interval(c.entity, component, 8);
     });
     server.despawn_entity(c.entity);

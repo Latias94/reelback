@@ -629,8 +629,11 @@ fn main() {
                     metas.clear();
                     for &ent in vis_keys.iter() {
                         let mut w = BitWriter::new(&mut wire_buf);
-                        let Some((_, meta)) = st
-                            .encode_if_needed_for_peer(
+                        if !st.needs_send(&shadow, ent, comp_id, ViewMask::PUBLIC) {
+                            continue;
+                        }
+                        let (_, meta) = st
+                            .encode_component_for_peer(
                                 &shadow,
                                 &schemas,
                                 ent,
@@ -638,10 +641,7 @@ fn main() {
                                 ViewMask::PUBLIC,
                                 &mut w,
                             )
-                            .unwrap()
-                        else {
-                            continue;
-                        };
+                            .unwrap();
                         total_bytes += w.finish().unwrap();
                         metas.push(meta);
                         if metas.len() == 64 {

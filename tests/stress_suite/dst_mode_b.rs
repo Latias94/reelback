@@ -8,8 +8,8 @@ use baryx_3d::{
 };
 use reelback::core::{
     BeforeFrame, CompletedTick, ConfirmationCutPart, ConfirmationCutTracker, EntityKey,
-    FastAckMessage, InterestDecision, InterestEvaluator, LagCompBackend, LagCompQuery, LagCompRay,
-    Lane, NetworkEntityId, NonDestructiveOutcome, NonDestructiveReconcile, OutboundMessage, PeerId,
+    FastAckMessage, InterestDecision, LagCompBackend, LagCompQuery, LagCompRay, Lane,
+    NetworkEntityId, NonDestructiveOutcome, NonDestructiveReconcile, OutboundMessage, PeerId,
     PeerReplicationState, PollBudget, QuarantineTable, ReconcileKinematics, RollbackBackend,
     ScopeEpochTracker, ScopeId, ShadowTable, Timestamp, TransportDriver, TransportEvent,
 };
@@ -372,16 +372,24 @@ pub fn run_mode_b_seed(seed: u64, ticks: u64, profile: LinkProfile) {
                     let _ = cli_drv.try_send(c_to_s, OutboundMessage::fast_input(out, None), now);
                 }
 
-                if let Some(m_tick) = cli_cuts.record_part(
-                    ConfirmationCutPart {
-                        tick: pkt_tick,
-                        scope,
-                        required_structural_epoch: 1,
-                        part_index: part_idx,
-                        expected_parts,
-                    },
-                    &cli_epochs,
-                ) {
+                if let Some(m_tick) = cli_cuts
+                    .receive(
+                        ConfirmationCutPart {
+                            tick: pkt_tick,
+                            scope,
+                            required_structural_epoch: 1,
+                            part_index: part_idx,
+                            expected_parts,
+                        },
+                        1,
+                        Timestamp::ZERO,
+                        &cli_epochs,
+                        || Ok(0),
+                        || Ok(Vec::new()),
+                    )
+                    .unwrap()
+                    .map(|cut| cut.tick)
+                {
                     let _ = quarantine.reclaim_committed(m_tick);
                 }
             }

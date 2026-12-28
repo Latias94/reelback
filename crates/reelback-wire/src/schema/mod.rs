@@ -398,6 +398,11 @@ pub struct ComponentSchema {
 }
 
 impl ComponentSchema {
+    /// Whether decoding an entire component is safe for this observer.
+    pub fn is_full_view(&self, view: ViewMask) -> bool {
+        self.fields_for_view(view).count_ones() as usize == self.fields().len()
+    }
+
     /// Builds and validates a schema descriptor, computing its deterministic BLAKE3 fingerprint.
     pub fn new(
         name: &'static str,

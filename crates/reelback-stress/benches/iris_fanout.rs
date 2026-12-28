@@ -11,7 +11,7 @@ use baryx_3d::{
 };
 use baryx_character::{CharacterSettings3d, CharacterVirtual3d, UpdateSettings};
 use baryx_vehicle::{VehicleController3d, VehicleDesc3d, VehicleInput, WheelDesc3d};
-use reelback::RoomPreset;
+use reelback::ArenaRollbackPreset;
 use reelback_baryx::{
     BaryxCapacityParity, BaryxError, BaryxHost3d, BaryxRollbackExtra3d, BaryxSimDriver3d,
 };
@@ -184,8 +184,11 @@ fn run_iris_case(
             batch_metas.clear();
             for &ent in vis.iter() {
                 let mut w = BitWriter::new(&mut scratch_buf);
-                let Some((_, meta)) = st
-                    .encode_if_needed_for_peer(
+                if !st.needs_send(&shadow, ent, comp_id, ViewMask::PUBLIC) {
+                    continue;
+                }
+                let (_, meta) = st
+                    .encode_component_for_peer(
                         &shadow,
                         &schemas,
                         ent,
@@ -193,10 +196,7 @@ fn run_iris_case(
                         ViewMask::PUBLIC,
                         &mut w,
                     )
-                    .unwrap()
-                else {
-                    continue;
-                };
+                    .unwrap();
                 total_bytes += w.finish().unwrap();
                 total_recs += 1;
                 batch_metas.push(meta);
@@ -276,8 +276,11 @@ fn run_iris_case(
                 batch_metas.clear();
                 for &ent in vis.iter() {
                     let mut w = BitWriter::new(&mut scratch_buf);
-                    let Some((_, meta)) = st
-                        .encode_if_needed_for_peer(
+                    if !st.needs_send(&shadow, ent, comp_id, ViewMask::PUBLIC) {
+                        continue;
+                    }
+                    let (_, meta) = st
+                        .encode_component_for_peer(
                             &shadow,
                             &schemas,
                             ent,
@@ -285,10 +288,7 @@ fn run_iris_case(
                             ViewMask::PUBLIC,
                             &mut w,
                         )
-                        .unwrap()
-                    else {
-                        continue;
-                    };
+                        .unwrap();
                     total_wire_bytes += w.finish().unwrap();
                     batch_metas.push(meta);
                     if batch_metas.len() == 64 {
@@ -531,7 +531,7 @@ fn main() {
 
     // 2. Mode A 7-Frame Prediction and Replay (64 dynamic bodies + CharacterVirtual3d + VehicleController3d).
     {
-        let mut preset = RoomPreset::try_arena_rollback(2, 0, 0xCAFE_BEEF).unwrap();
+        let mut preset = ArenaRollbackPreset::try_arena_rollback(2, 0, 0xCAFE_BEEF).unwrap();
         preset.rollback.initial_input_delay = 0;
         let mut host = ArenaDriver::build(64);
         let mut sess: DeterministicSession<_, _, ()> =

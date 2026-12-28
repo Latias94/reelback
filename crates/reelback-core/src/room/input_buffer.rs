@@ -66,11 +66,8 @@ pub struct PeerInputBuffer {
     last_consumed_tick: Option<CompletedTick>,
     /// Genuine contiguous received frontier (never jumped past missing gaps on consumption).
     received_contiguous: Option<CompletedTick>,
-    pruned_through: Option<CompletedTick>,
-    pruned_seen_mask: u64,
-    /// 64-bit mask of actually-received ticks at or behind `last_consumed_tick`
-    /// (bit `k` corresponds to `last_consumed_tick - k` for `0 <= k < 64`).
-    consumed_seen_mask: u64,
+    discarded_through: Option<CompletedTick>,
+    seen_mask: u64,
     highest_received_tick: Option<CompletedTick>,
     smoothed_clock_error_milli: i16,
     has_clock_sample: bool,
@@ -88,9 +85,9 @@ impl PeerInputBuffer {
             entries: BTreeMap::new(),
             last_consumed_tick: None,
             received_contiguous: None,
-            pruned_through: None,
-            pruned_seen_mask: 0,
-            consumed_seen_mask: 0,
+            discarded_through: None,
+            seen_mask: 0,
+
             highest_received_tick: None,
             smoothed_clock_error_milli: 0,
             has_clock_sample: false,
@@ -119,7 +116,7 @@ impl PeerInputBuffer {
     #[inline]
     #[must_use]
     pub const fn contiguous_through(&self) -> Option<CompletedTick> {
-        match (self.received_contiguous, self.discarded_through()) {
+        match (self.received_contiguous, self.discarded_through) {
             (Some(r), Some(c)) => {
                 if r.get() >= c.get() {
                     Some(r)
@@ -182,14 +179,6 @@ impl PeerInputBuffer {
         self.total_late_dropped
     }
 
-    /// Maximum irreversible frontier across simulation and explicit pruning.
-    const fn discarded_through(&self) -> Option<CompletedTick> {
-        match (self.last_consumed_tick, self.pruned_through) {
-            (Some(a), Some(b)) if a.get() > b.get() => Some(a),
-            (_, Some(b)) => Some(b),
-            (a, None) => a,
-        }
-    }
     fn was_received(&self, tick: CompletedTick) -> bool {
         if self.entries.contains_key(&tick) {
             return true;
@@ -197,17 +186,10 @@ impl PeerInputBuffer {
         if self.received_contiguous.is_some_and(|r| tick <= r) {
             return true;
         }
-        if let Some(p) = self.pruned_through
+        if let Some(p) = self.discarded_through
             && let Some(d) = p.get().checked_sub(tick.get())
             && d < 64
-            && self.pruned_seen_mask >> d & 1 != 0
-        {
-            return true;
-        }
-        if let Some(consumed) = self.last_consumed_tick
-            && let Some(delta) = consumed.get().checked_sub(tick.get())
-            && delta < 64
-            && ((self.consumed_seen_mask >> delta) & 1) != 0
+            && self.seen_mask >> d & 1 != 0
         {
             return true;
         }
@@ -236,7 +218,7 @@ impl PeerInputBuffer {
         }
         // 2. Drop previously-unseen late inputs behind the consumed simulation frontier while
         //    recording negative arrival lead so Loop 2 clock dilation accelerates the lagging client.
-        if self.discarded_through().is_some_and(|c| tick <= c) {
+        if self.discarded_through.is_some_and(|c| tick <= c) {
             self.total_late_dropped = self.total_late_dropped.saturating_add(1);
             if observe_clock {
                 self.observe_arrival_lead(tick, server_sim_tick);
@@ -294,23 +276,26 @@ impl PeerInputBuffer {
         let Some(end) = min_tick.get().checked_sub(1) else {
             return;
         };
-        if self.pruned_through.is_some_and(|p| p.get() >= end) {
+        self.discard_through(end);
+    }
+    fn discard_through(&mut self, end: u64) {
+        if self.discarded_through.is_some_and(|p| p.get() >= end) {
             return;
         }
-        if let Some(p) = self.pruned_through {
-            self.pruned_seen_mask = self
-                .pruned_seen_mask
+        if let Some(p) = self.discarded_through {
+            self.seen_mask = self
+                .seen_mask
                 .checked_shl((end - p.get()).min(64) as u32)
                 .unwrap_or(0);
         }
-        self.pruned_through = Some(CompletedTick(end));
+        self.discarded_through = Some(CompletedTick(end));
         while let Some((&oldest, _)) = self.entries.first_key_value()
-            && oldest < min_tick
+            && oldest.get() <= end
         {
             self.entries.pop_first();
             let delta = end - oldest.get();
             if delta < 64 {
-                self.pruned_seen_mask |= 1 << delta;
+                self.seen_mask |= 1 << delta;
             }
         }
         self.advance_received_contiguous_from_existing();
@@ -319,44 +304,16 @@ impl PeerInputBuffer {
     /// Consumes the buffered payload for `sim_tick` (if present), advances the consumed frontier,
     /// and prunes any obsolete entries strictly older than `sim_tick`.
     pub fn take_for_tick(&mut self, sim_tick: CompletedTick) -> Option<Vec<u8>> {
-        let prev_consumed = self.last_consumed_tick;
-        if prev_consumed.is_none_or(|c| sim_tick > c) {
-            if let Some(prev) = prev_consumed {
-                let shift = sim_tick.get().saturating_sub(prev.get());
-                self.consumed_seen_mask = if shift >= 64 {
-                    0
-                } else {
-                    self.consumed_seen_mask << shift
-                };
-            }
-            self.last_consumed_tick = Some(sim_tick);
-        }
-        let consumed = self.last_consumed_tick.unwrap_or(sim_tick);
-
-        // Move any buffered ticks `<= sim_tick` out of `entries` while preserving their genuine
-        // received status in `consumed_seen_mask` (never falsely marking unreceived gaps as seen).
-        while let Some((&oldest, _)) = self.entries.first_key_value() {
-            if oldest < sim_tick {
-                let _ = self.entries.pop_first();
-                if let Some(delta) = consumed.get().checked_sub(oldest.get())
-                    && delta < 64
-                {
-                    self.consumed_seen_mask |= 1u64 << delta;
-                }
-            } else {
-                break;
-            }
-        }
+        self.last_consumed_tick = Some(
+            self.last_consumed_tick
+                .map_or(sim_tick, |last| last.max(sim_tick)),
+        );
         let taken = self.entries.remove(&sim_tick);
-        if taken.is_some()
-            && let Some(delta) = consumed.get().checked_sub(sim_tick.get())
-            && delta < 64
-        {
-            self.consumed_seen_mask |= 1u64 << delta;
+        self.discard_through(sim_tick.get());
+        if taken.is_some() {
+            self.seen_mask |= 1;
+            self.advance_received_contiguous_from_existing();
         }
-        // Advance `received_contiguous` across any contiguous received ticks in `consumed_seen_mask`
-        // + `entries` without ever jumping over an unreceived gap.
-        self.advance_received_contiguous_from_existing();
         taken
     }
 
@@ -391,7 +348,7 @@ impl PeerInputBuffer {
         newly_inserted: CompletedTick,
         server_sim_tick: CompletedTick,
     ) {
-        if self.received_contiguous.is_none() && self.discarded_through().is_none() {
+        if self.received_contiguous.is_none() && self.discarded_through.is_none() {
             // Seed only at startup. A discarded gap cannot be proof of receipt.
             let expected_first = server_sim_tick.get().saturating_add(1);
             if newly_inserted.get() <= expected_first {

@@ -118,6 +118,9 @@ pub struct ShadowTable {
 }
 
 impl ShadowTable {
+    pub(crate) fn keys(&self) -> impl Iterator<Item = (EntityKey, ComponentId)> + '_ {
+        self.index.keys().copied()
+    }
     /// Creates an empty shadow table.
     #[must_use]
     pub const fn new() -> Self {
@@ -459,12 +462,8 @@ impl ShadowTable {
     /// Removes all components belonging to `entity`, returning their flat word spans and entry slots
     /// to their respective free-lists in `O(log N + K)`.
     pub fn remove_entity(&mut self, entity: EntityKey) {
-        let keys: Vec<(EntityKey, ComponentId)> = self
-            .index
-            .range((entity, ComponentId(0))..=(entity, ComponentId(u64::MAX)))
-            .map(|(&k, _)| k)
-            .collect();
-        for k in keys {
+        let range = (entity, ComponentId(0))..=(entity, ComponentId(u64::MAX));
+        while let Some((&k, _)) = self.index.range(range.clone()).next() {
             if let Some(slot) = self.index.remove(&k)
                 && let Some(cell) = self.entries.get_mut(slot.index as usize)
                 && let Some(entry) = cell.take()

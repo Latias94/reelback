@@ -14,6 +14,8 @@ MTU datagram packing, transactional rollback history, remote snapshot interpolat
 RPC / `Lane::ReliableBulk` pass-through, and multi-transport multiplexing across **Native** and
 **Browser Wasm32**.
 
+Use `ArenaRollbackPreset` for Mode A, `AuthoritativePreset` for Mode B and the `relay` feature for Mode C (`RelayPreset`). Each peer refills at the lowest applicable room share, peer limit and congestion estimate. ACKs and reliable sends use the same budget. Critical records and their atomic groups can borrow one MTU. Bit 23 selects inline keys per record in `0x54` batches. Even single inputs use `0x4A` bundles.
+
 ## Highlights
 
 - **Engine- & Physics-Agnostic Microkernel**: Core crates (`reelback-wire`, `reelback-core`,
@@ -21,14 +23,14 @@ RPC / `Lane::ReliableBulk` pass-through, and multi-transport multiplexing across
   `reelback-webtransport-web`, root `reelback`) are `#![no_std]` + `#![forbid(unsafe_code)]` with
   zero `tokio`, `bevy_ecs`, `wgpu`, or `openssl-sys` leakage.
 - **Three Synchronization Modes in One Kernel**:
-  - **Mode A (`DeterministicRollback`)**: Turnkey `ArenaRoom` + `RollbackSession` with `InputAck`
+  - **Mode A (`DeterministicRollback`)**: Turnkey `ArenaRoom` + `DeterministicSession` with `InputAck`
     gap repair, `SettledPrefixLog` BLAKE3 verification (basis-tagged digests), configurable
     `digest_interval`, `PortableCheckpoint` hot-join, and `#![no_std]` `ReplayRecorder`/`ReplayPlayer` (`RBRPLY01`).
   - **Mode B (`AuthoritativeState`, recommended default)**: Iris-style shared `&ShadowTable`,
     compact `SessionEntitySlot` (`0x54`) wire batches, sliding redundant `PeerInputBuffer` +
     `ServerInputAck` driving `ClockDilationController`, per-peer view-filtered `Residual` delta
     compression, AOI `parent` + `ViewMask`-filtered `EntityRef` dependency closure, atomic
-    `ReplicationGroup` packing, `PriorityAccumulator` anti-starvation, `SyncTier`
+    `ReplicationGroup` packing, `PriorityAccumulator` anti-starvation, host prediction and interpolation
     (`PredictedEntityController` + `sample_interpolated_batch`), 3-zone reconciliation, and `f64`
     `SnapshotInterpolationBuffer`.
   - **Mode C (`SharedRelayAuthority`)**: Zero-physics co-op `RoomRelayServer` + `RelayClient` with
@@ -58,7 +60,7 @@ RPC / `Lane::ReliableBulk` pass-through, and multi-transport multiplexing across
 
 | Benchmark / Gate | Scenario | Measured Result |
 | --- | --- | --- |
-| **Bandwidth Density** (`bandwidth_density`) | 64p × 500 entities (50 active / 450 sleeping, 60 Hz, 1150 B MTU) | **`0x54` compact: 764 B/tick (366.7 kbps/client, 15.3 B/active, 1 MTU dgram, 54.0 µs)** — **21.1× smaller** than `bincode` (16,103 B/tick), **3.5× smaller & 2× faster** than `0x53` |
+| **Bandwidth Density** (`bandwidth_density`) | 64p × 500 entities (50 active / 450 sleeping, 60 Hz, 1150 B MTU) | **`0x54` compact: 764 B/tick (366.7 kbps/client, 15.3 B/active, 1 MTU dgram, 54.0 µs)** — **21.1× smaller** than `bincode` (16,103 B/tick) |
 | **ServerRoom Tick Budget** (`server_room_tick_budget`) | Single-threaded poll + inputs + AOI + compact `0x54` fanout (16.67 ms budget) | **64 CCU**: P50 `1.00 ms` / P99 `1.39 ms` (`8.4%`); **128 CCU**: P50 `1.86 ms` / P99 `2.71 ms` (`16.3%`); **128 CCU Heavy** (4,096 deltas/tick): P99 `3.79 ms` (`22.8%`) |
 | **3-Lane Anti-HoL** (`hol_bench`, Linux `tc netem`) | 80 ms RTT, ~6% round-trip loss + 2×256 KiB bulk bursts on `veth` | **WebSocket (TCP)**: P99 `677.3 ms`; **QUIC WebTransport**: P99 `156.1 ms` (**4.3× lower**); **`reelback-udp` AEAD**: P99 `90.6 ms` (**7.5× lower** than TCP) |
 | **Wasm32 Parity & Budgets** (`check_wasm_budget.py`) | 180 ticks 3D physics + 6-frame rollbacks + tick-90 `BARYXWLD v1` hot-join | **x86_64 == ARM64 == wasm32** bit-exact BLAKE3; 64-entity compact decode **`0.016 ms/tick`**; 3-scene browser demo gzip **`144.0 KiB`** (`<= 160 KiB`) |

@@ -7,8 +7,8 @@ use reelback_core::{
     CheckpointDelayPolicy, ClockDilationController, CompletedTick, ConfirmationCutPart,
     ConfirmationCutTracker, DesyncPolicy, DeterministicSession, DigestVerifyOutcome,
     DualRadiusInterest, EffectId, EffectReconcile, EntityKey, FastAckMessage, InputBundleLimits,
-    InputDelayController, InputQueue, InsertInputOutcome, InterestDecision, InterestEvaluator,
-    LagCompQuery, LagCompRay, Lane, NetworkEntityId, NoopTelemetrySink, OutboundMessage, PeerId,
+    InputDelayController, InputQueue, InsertInputOutcome, InterestDecision, LagCompQuery,
+    LagCompRay, Lane, NetworkEntityId, NoopTelemetrySink, OutboundMessage, PeerId,
     PeerInputAckState, PeerReplicationState, PollBudget, PortableCheckpoint, PresentationSmoother,
     QuarantineTable, ReconcileOutcome, ReconcileThresholds, ReconcileZone, ReliabilityOwner,
     RemoteDigestSample, RepeatLastInputPredictor, RollbackAbortReason, RollbackBackend,
@@ -1091,7 +1091,7 @@ fn mode_b_scoped_confirmation_cut_isolates_lane2_hol_prunes_old_and_dedups() {
 
     // Incomplete tick 9 on scope B gets pruned cleanly once tick 10 materializes!
     assert_eq!(
-        cuts.record_part(
+        cuts.receive(
             ConfirmationCutPart {
                 tick: CompletedTick(9),
                 scope: scope_b,
@@ -1099,12 +1099,18 @@ fn mode_b_scoped_confirmation_cut_isolates_lane2_hol_prunes_old_and_dedups() {
                 part_index: 0,
                 expected_parts: 2,
             },
+            1,
+            Timestamp::ZERO,
             &epochs,
-        ),
+            || Ok(0),
+            || Ok(Vec::new())
+        )
+        .unwrap()
+        .map(|cut| cut.tick),
         None
     );
     assert_eq!(
-        cuts.record_part(
+        cuts.receive(
             ConfirmationCutPart {
                 tick: CompletedTick(10),
                 scope: scope_a,
@@ -1112,12 +1118,18 @@ fn mode_b_scoped_confirmation_cut_isolates_lane2_hol_prunes_old_and_dedups() {
                 part_index: 0,
                 expected_parts: 1,
             },
+            1,
+            Timestamp::ZERO,
             &epochs,
-        ),
+            || Ok(0),
+            || Ok(Vec::new())
+        )
+        .unwrap()
+        .map(|cut| cut.tick),
         None
     );
     assert_eq!(
-        cuts.record_part(
+        cuts.receive(
             ConfirmationCutPart {
                 tick: CompletedTick(10),
                 scope: scope_b,
@@ -1125,12 +1137,18 @@ fn mode_b_scoped_confirmation_cut_isolates_lane2_hol_prunes_old_and_dedups() {
                 part_index: 1,
                 expected_parts: 2,
             },
+            1,
+            Timestamp::ZERO,
             &epochs,
-        ),
+            || Ok(0),
+            || Ok(Vec::new())
+        )
+        .unwrap()
+        .map(|cut| cut.tick),
         None
     );
     assert_eq!(
-        cuts.record_part(
+        cuts.receive(
             ConfirmationCutPart {
                 tick: CompletedTick(10),
                 scope: scope_b,
@@ -1138,8 +1156,14 @@ fn mode_b_scoped_confirmation_cut_isolates_lane2_hol_prunes_old_and_dedups() {
                 part_index: 0,
                 expected_parts: 2,
             },
+            1,
+            Timestamp::ZERO,
             &epochs,
-        ),
+            || Ok(0),
+            || Ok(Vec::new())
+        )
+        .unwrap()
+        .map(|cut| cut.tick),
         Some(CompletedTick(10))
     );
     assert_eq!(cuts.materialized_tick(scope_b), Some(CompletedTick(10)));
@@ -1147,7 +1171,7 @@ fn mode_b_scoped_confirmation_cut_isolates_lane2_hol_prunes_old_and_dedups() {
     assert_eq!(cuts.pending_len(), 1);
     // Late stale part for tick 9 is ignored and does NOT re-enter pending.
     assert_eq!(
-        cuts.record_part(
+        cuts.receive(
             ConfirmationCutPart {
                 tick: CompletedTick(9),
                 scope: scope_b,
@@ -1155,8 +1179,14 @@ fn mode_b_scoped_confirmation_cut_isolates_lane2_hol_prunes_old_and_dedups() {
                 part_index: 1,
                 expected_parts: 2,
             },
+            1,
+            Timestamp::ZERO,
             &epochs,
-        ),
+            || Ok(0),
+            || Ok(Vec::new())
+        )
+        .unwrap()
+        .map(|cut| cut.tick),
         None
     );
     assert_eq!(cuts.pending_len(), 1);
@@ -2042,9 +2072,7 @@ fn digest_interval_periodic_and_zero_preserve_determinism_and_hot_join_prefix() 
 }
 
 #[test]
-fn td01_same_basis_checkpoint_rewind_is_rejected_and_relay_pull_ages_prior_ticks() {
-    use reelback_core::{RelayAuthorityTable, RelayConfig};
-
+fn td01_same_basis_checkpoint_rewind_is_rejected() {
     let cfg = default_cfg();
     let pred = RepeatLastInputPredictor;
     let mut sink = NoopTelemetrySink;
@@ -2152,44 +2180,6 @@ fn td01_same_basis_checkpoint_rewind_is_rejected_and_relay_pull_ages_prior_ticks
     assert_eq!(host_a.frame, BeforeFrame(20));
     sess_fwd.close(&mut host_fwd);
     sess_a.close(&mut host_a);
-
-    // TD-17: multi-tick `tick_and_collect_owner_pulls_for_ticks` ages `step_ticks - 1` prior ticks
-    // BEFORE evaluating the target tick, and `decay_pulls_without_emit` expires stale pulls cleanly!
-    let mut table = RelayAuthorityTable::new(
-        RelayConfig {
-            max_pull_ttl_ticks: 2,
-            ..RelayConfig::default()
-        },
-        PeerId(1),
-    )
-    .unwrap();
-    table.join_peer(PeerId(2), BeforeFrame::ZERO);
-    let ent = EntityKey::new(NetworkEntityId::new(77).unwrap(), 0);
-    table
-        .register_entity(
-            ent,
-            PeerId(1),
-            BeforeFrame(0),
-            None,
-            Timestamp::from_millis(10),
-        )
-        .unwrap();
-    table
-        .submit_collaborator_pull(PeerId(2), ent, [10.0, 0.0, 0.0], 2)
-        .unwrap();
-    // Advancing 3 ticks in one step ages 2 prior ticks first -> ttl=2 expires BEFORE tick 3!
-    let batches = table.tick_and_collect_owner_pulls_for_ticks(3);
-    assert!(batches.is_empty());
-    assert_eq!(table.active_pull_entity_count(), 0);
-
-    // `decay_pulls_without_emit` ages pulls even when no tick output is emitted.
-    table
-        .submit_collaborator_pull(PeerId(2), ent, [5.0, 0.0, 0.0], 2)
-        .unwrap();
-    table.decay_pulls_without_emit(2);
-    assert_eq!(table.active_pull_entity_count(), 0);
-    let batches2 = table.tick_and_collect_owner_pulls_for_ticks(1);
-    assert!(batches2.is_empty());
 }
 
 #[test]
@@ -2658,22 +2648,52 @@ fn cut_rewind_discards_incomplete_suffix_and_permits_reapplication() {
         part_index: 0,
         expected_parts: 1,
     };
-    assert_eq!(cuts.record_part(part, &epochs), Some(part.tick));
     assert_eq!(
-        cuts.record_part(
+        cuts.receive(
+            part,
+            1,
+            Timestamp::ZERO,
+            &epochs,
+            || Ok(0),
+            || Ok(Vec::new())
+        )
+        .unwrap()
+        .map(|cut| cut.tick),
+        Some(part.tick)
+    );
+    assert_eq!(
+        cuts.receive(
             ConfirmationCutPart {
                 tick: CompletedTick(3),
                 expected_parts: 2,
                 ..part
             },
-            &epochs
-        ),
+            1,
+            Timestamp::ZERO,
+            &epochs,
+            || Ok(0),
+            || Ok(Vec::new())
+        )
+        .unwrap()
+        .map(|cut| cut.tick),
         None
     );
     cuts.rewind_to(BeforeFrame(2));
     assert_eq!(cuts.pending_len(), 0);
     assert_eq!(cuts.materialized_tick(part.scope), Some(CompletedTick(1)));
-    assert_eq!(cuts.record_part(part, &epochs), Some(part.tick));
+    assert_eq!(
+        cuts.receive(
+            part,
+            1,
+            Timestamp::ZERO,
+            &epochs,
+            || Ok(0),
+            || Ok(Vec::new())
+        )
+        .unwrap()
+        .map(|cut| cut.tick),
+        Some(part.tick)
+    );
     cuts.rewind_to(BeforeFrame::ZERO);
     assert_eq!(cuts.materialized_tick(part.scope), None);
 }
@@ -2809,18 +2829,7 @@ fn asym_peer_replication_same_rev_full_demotion_dropped_ack_and_view_mask_none()
     assert!(!peer.needs_send(&shadow, ent, comp_id, ViewMask::NONE));
     let mut none_buf = [0u8; 64];
     let mut none_w = BitWriter::new(&mut none_buf);
-    assert_eq!(
-        peer.encode_if_needed_for_peer(
-            &shadow,
-            &schemas,
-            ent,
-            comp_id,
-            ViewMask::NONE,
-            &mut none_w
-        )
-        .unwrap(),
-        None
-    );
+    assert!(!peer.needs_send(&shadow, ent, comp_id, ViewMask::NONE));
     assert_eq!(
         peer.encode_component_for_peer(
             &shadow,
@@ -2906,18 +2915,18 @@ fn asym_peer_replication_same_rev_full_demotion_dropped_ack_and_view_mask_none()
 }
 
 #[test]
-fn asym_p2_fragment_pool_short_final_fragment_preserves_partial_and_0x53_guards() {
+fn asym_p2_fragment_pool_short_final_fragment_preserves_partial_and_0x54_guards() {
     use reelback_core::{
-        DecodedRecordAction, MAX_SINGLE_RECORD_BYTES, StateBatchDecodeScratch, StateBatchSink,
-        decode_state_batch_datagram,
+        StateBatchDecodeScratch, StateBatchSink, decode_compact_state_batch_datagram,
+        wire_tags::MAX_SINGLE_RECORD_BYTES,
     };
 
-    // ASYM-P2-7: 0x53 decoder rejects `base_rev > record_rev` and `payload_len > MAX_SINGLE_RECORD_BYTES`.
+    // ASYM-P2-7: 0x54 decoder rejects `base_rev > record_rev` and `payload_len > MAX_SINGLE_RECORD_BYTES`.
     static F: [FieldDesc; 1] = [FieldDesc::new(
         "x",
         FieldKind::BoundedU32 { min: 0, max: 10 },
     )];
-    let schema = ComponentSchema::new("Guard0x53", 1, &F).unwrap();
+    let schema = ComponentSchema::new("Guard0x54", 1, &F).unwrap();
     let comp_id = schema.id();
     let mut schemas = SchemaTable::new();
     schemas.register(schema).unwrap();
@@ -2935,34 +2944,32 @@ fn asym_p2_fragment_pool_short_final_fragment_preserves_partial_and_0x53_guards(
         }
         fn on_record(
             &mut self,
-            _: u32,
-            _: EntityKey,
-            _: u64,
-            _: reelback_wire::ComponentId,
-            _: u64,
-            _: ViewMask,
-            _: CompletedTick,
-            _: DecodedRecordAction,
-            _: &[u32],
+            _: reelback_core::DecodedRecord<'_>,
         ) -> reelback_core::RecordApplyOutcome {
             reelback_core::RecordApplyOutcome::Applied
         }
     }
 
-    let build_0x53 = |base_rev: u64, record_rev: u64, payload_len: u16| -> Vec<u8> {
+    let build_0x54 = |base_rev: u64, record_rev: u64, payload_len: u16| -> Vec<u8> {
         let mut d = Vec::new();
-        d.push(0x53); // WIRE_TAG_STATE_BATCH
+        d.push(0x54); // WIRE_TAG_STATE_BATCH_COMPACT
         d.push(1u8); // record_count
         d.extend_from_slice(&1u32.to_le_bytes()); // batch_id
         d.extend_from_slice(&1u64.to_le_bytes()); // tick
+        d.extend_from_slice(&[0, 0, if base_rev == 0 { 0x84 } else { 0xc4 }]);
         d.extend_from_slice(&1u64.to_le_bytes()); // net_id
         d.extend_from_slice(&0u32.to_le_bytes()); // spawn_incarnation
         d.extend_from_slice(&1u64.to_le_bytes()); // spawn_gen
-        d.extend_from_slice(&comp_id.0.to_le_bytes());
-        d.extend_from_slice(&base_rev.to_le_bytes());
-        d.extend_from_slice(&record_rev.to_le_bytes());
-        d.push(ViewMask::PUBLIC.bits());
-        d.extend_from_slice(&payload_len.to_le_bytes());
+        d.push(schemas.compact_index(comp_id).unwrap() as u8);
+        d.push(record_rev as u8);
+        if base_rev != 0 {
+            d.push(base_rev as u8);
+        }
+        if payload_len >= 128 {
+            d.extend_from_slice(&[(payload_len as u8) | 128, (payload_len >> 7) as u8]);
+        } else {
+            d.push(payload_len as u8);
+        }
         d.resize(d.len() + usize::from(payload_len), 0);
         d
     };
@@ -2975,23 +2982,25 @@ fn asym_p2_fragment_pool_short_final_fragment_preserves_partial_and_0x53_guards(
     let mut bgt = BudgetTracker::new(large_budget);
     let mut sink = NoopSink;
     assert_eq!(
-        decode_state_batch_datagram(
+        decode_compact_state_batch_datagram(
             &schemas,
-            &build_0x53(5, 3, 2),
+            &build_0x54(5, 3, 2),
             &mut bgt,
             &mut scratch,
-            &mut sink,
+            |_| None,
+            &mut sink
         ),
         Err(DecodeError::ValueOutOfRange)
     );
     let mut bgt2 = BudgetTracker::new(large_budget);
     assert_eq!(
-        decode_state_batch_datagram(
+        decode_compact_state_batch_datagram(
             &schemas,
-            &build_0x53(0, 1, (MAX_SINGLE_RECORD_BYTES + 1) as u16),
+            &build_0x54(0, 1, (MAX_SINGLE_RECORD_BYTES + 1) as u16),
             &mut bgt2,
             &mut scratch,
-            &mut sink,
+            |_| None,
+            &mut sink
         ),
         Err(DecodeError::BudgetExceeded)
     );
@@ -3683,26 +3692,6 @@ fn first_sample_slews_at_streak_one() {
     .unwrap();
     assert!(clock.update(1000) > 1000);
     assert_eq!(clock.update(-1000), 1000);
-}
-
-#[test]
-fn orphan_reassignment_uses_join_frame() {
-    use reelback_core::{RelayAuthorityTable, RelayConfig};
-    let mut table = RelayAuthorityTable::new(RelayConfig::default(), PeerId(1)).unwrap();
-    let entity = EntityKey::new(NetworkEntityId::new(1).unwrap(), 0);
-    table
-        .register_entity(entity, PeerId(1), BeforeFrame(0), None, Timestamp::ZERO)
-        .unwrap();
-    table.on_peer_disconnected(PeerId(1), BeforeFrame(5));
-    let changed = table.join_peer(PeerId(9), BeforeFrame(80));
-    assert_eq!(changed[0].effective_tick, BeforeFrame(80));
-    table.on_peer_disconnected(PeerId(9), BeforeFrame(81));
-    let prior_epoch = table.lease(entity).unwrap().binding.authority_epoch;
-    let renewed = table.join_peer(PeerId(9), BeforeFrame(100));
-    assert_eq!(renewed.len(), 1);
-    assert_eq!(renewed[0].owner, PeerId(9));
-    assert_eq!(renewed[0].effective_tick, BeforeFrame(100));
-    assert_eq!(renewed[0].authority_epoch, prior_epoch + 1);
 }
 
 #[test]

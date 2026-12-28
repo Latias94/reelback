@@ -1,7 +1,7 @@
 use super::*;
 use reelback_core::{
-    InputAckPolicy, STATE_BATCH_HEADER_BYTES, WIRE_TAG_SERVER_INPUT_ACK,
-    WIRE_TAG_STATE_BATCH_COMPACT, WIRE_TAG_STATE_BATCH_WITH_INPUT_ACK,
+    InputAckPolicy, wire_tags::STATE_BATCH_HEADER_BYTES, wire_tags::WIRE_TAG_SERVER_INPUT_ACK,
+    wire_tags::WIRE_TAG_STATE_BATCH_COMPACT, wire_tags::WIRE_TAG_STATE_BATCH_WITH_INPUT_ACK,
 };
 
 const ACK_BYTES: usize = 20;
@@ -77,7 +77,9 @@ fn one_lane_zero_packet_replaces_two_and_keeps_the_same_ack_and_state() {
 fn continuous_inputs_leave_the_full_mtu_available_for_atomic_groups() {
     let mut room = single(ServerRoomConfig::wan_tuned(EgressBudgetConfig::default()));
     for id in 1..=2 {
-        room.server.set_entity_replication_group(entity(id, 0), 1);
+        room.server
+            .entity_meta()
+            .set_entity_replication_group(entity(id, 0), 1);
     }
     room.step(1, 2);
     let sid = room.clients[0].session_id().unwrap();
@@ -147,10 +149,7 @@ fn reliable_fallback_sheds_only_snapshots_and_acks_the_last_input() {
             let snapshot = &packets[0].1;
             assert_eq!(snapshot.lane, Lane::UnreliableFast);
             assert!(snapshot.is_replaceable_snapshot);
-            assert!(matches!(
-                snapshot.payload[0],
-                WIRE_TAG_STATE_BATCH | WIRE_TAG_STATE_BATCH_COMPACT
-            ));
+            assert!(matches!(snapshot.payload[0], WIRE_TAG_STATE_BATCH_COMPACT));
             if ack_due {
                 let ack = &packets[1].1;
                 assert_eq!(ack.lane, Lane::UnreliableFast);
@@ -185,7 +184,8 @@ fn token_paced_state_still_allows_rate_limited_ack_feedback() {
         }
     }
     assert_eq!(room.clients[0].pending_input_count(), 0);
-    assert_eq!(room.server.egress_status().throttled_ticks, 3);
+    // Tick one is waiting for spawn acknowledgement and has no eligible state records.
+    assert_eq!(room.server.egress_status().throttled_ticks, 4);
     assert_eq!(room.updates[&entity(1, 0)], 1);
 }
 
@@ -232,26 +232,31 @@ fn malformed_envelopes_cannot_apply_either_half_of_a_full_key_batch() {
     frame.extend_from_slice(&(-1234i16).to_le_bytes());
     frame.resize(512, 0);
     let summary = MtuStateDatagramPacker::new()
-        .prepare_for_peer(
-            room.server.shadow(),
-            room.server.schemas(),
-            room.server.peer_replication(session).unwrap(),
-            &mut PriorityAccumulator::new(),
-            &[PriorityCandidate {
-                entity: key,
-                component: room.component,
-                view: ViewMask::PUBLIC,
-                base_relevance: 1,
-                spawn_gen: 1,
-            }],
-            CompletedTick(2),
-            512 - ACK_BYTES,
+        .prepare(
+            reelback_core::PackRequest {
+                shadow: room.server.shadow(),
+                schemas: room.server.schemas(),
+                peer: room.server.peer_replication(session).unwrap(),
+                priority: &PriorityAccumulator::new(),
+                candidates: &[PriorityCandidate {
+                    entity: key,
+                    component: room.component,
+                    view: ViewMask::PUBLIC,
+                    base_relevance: 1,
+                    spawn_gen: 1,
+                }],
+                scoped: None,
+                tick: CompletedTick(2),
+                mtu: 512 - ACK_BYTES,
+                pack_budget_bytes: 512 - ACK_BYTES,
+                policy: &|_, _| (0, 1),
+            },
             &mut frame[ACK_BYTES..],
         )
         .unwrap();
     assert_eq!(summary.record_count, 1);
     frame.truncate(ACK_BYTES + summary.bytes_written);
-    assert_eq!(frame[ACK_BYTES], WIRE_TAG_STATE_BATCH);
+    assert_eq!(frame[ACK_BYTES], WIRE_TAG_STATE_BATCH_COMPACT);
     room.clients[0].send_input(CompletedTick(2), b"x").unwrap();
     let deliver = |room: &mut Room, payload| {
         room.server
@@ -357,7 +362,7 @@ fn standalone_costs_include_overhead_once_per_accepted_packet_and_drain_tokens()
             assert_eq!(room.send(2, Timestamp::ZERO, 0), 0);
             let status = room.server.egress_status();
             assert_eq!(status.estimated_room_egress_bps, bytes * 8_000_000 / 33_332);
-            assert_eq!(status.throttled_ticks > 0, overhead > 0);
+            assert_eq!(status.throttled_ticks, 0); // No state candidates on either tick.
         }
     }
 }

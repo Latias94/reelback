@@ -23,6 +23,7 @@ ALLOWED_INTERNAL_DEPS: dict[str, set[str]] = {
     "reelback-baryx": {"reelback-wire", "reelback-core"},
     "reelback-derive": set(),
     "reelback": {
+        "reelback-relay",
         "reelback-wire",
         "reelback-core",
         "reelback-simnet",

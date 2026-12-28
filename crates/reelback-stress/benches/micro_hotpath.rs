@@ -12,10 +12,11 @@ use reelback_baryx::{
     BaryxCapacityParity, BaryxHost3d, BaryxSimDriver3d, LagCompRing3d, LagCompVolume3d,
 };
 use reelback_core::{
-    BeforeFrame, CompletedTick, DualRadiusInterest, EntityKey, FastAckMessage, InterestEvaluator,
-    KinematicSample, LagCompBackend, LagCompQuery, LagCompRay, NetworkEntityId, PeerId,
-    PortableCheckpoint, RelayAuthorityTable, RelayConfig, RollbackBackend, ShadowTable, Timestamp,
+    BeforeFrame, CompletedTick, DualRadiusInterest, EntityKey, FastAckMessage, LagCompBackend,
+    LagCompQuery, LagCompRay, NetworkEntityId, PeerId, PortableCheckpoint, RollbackBackend,
+    ShadowTable, Timestamp,
 };
+use reelback_relay::{KinematicSample, RelayAuthorityTable, RelayConfig};
 use reelback_stress::{BenchRunner, BenchSpec};
 use reelback_wire::{
     BitReader, BitWriter, BudgetTracker, ComponentSchema, DecodeBudget, DyadicAxisConfig,

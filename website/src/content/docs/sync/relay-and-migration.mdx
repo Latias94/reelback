@@ -9,11 +9,11 @@ Imagine two players carrying one crate. One client simulates the crate and publi
 
 Only the session owner can register an entity. A guest can request a temporary lease for a nearby contact island. `RelayPreset::cooperative_relay` allows **12 entities per guest**, up to **two hops**, with a **four-second** lease. Another guest must wait for release or expiry. Ownership changes advance `authority_epoch`.
 
-`ReleaseAuthority` and `EntityDespawn` use the same **64-bit compare-and-swap (CAS) check**. The release carries a `u64` expected epoch. The grant and despawn carry `u32` values that are widened before comparison. Truncating a release would let an unrelated epoch pass. The example exercises both rejection paths directly on the authority table.
+Release and despawn both require the current `u32` authority epoch. The example verifies that stale requests fail after each handoff.
 
 ```rust
 use reelback::prelude::*;
-use reelback::core::RelayError;
+use reelback::relay::RelayError;
 
 fn main() {
     let (host, guest) = (PeerId(1), PeerId(2));
@@ -26,9 +26,9 @@ fn main() {
     assert_eq!(grant.owner, guest);
     assert!(grant.authority_epoch > first.authority_epoch);
 
-    let epoch = u64::from(grant.authority_epoch);
+    let epoch = grant.authority_epoch;
     assert!(matches!(
-        table.release_to_session_owner(key, guest, epoch + (1 << 32), BeforeFrame(3)),
+        table.release_to_session_owner(key, guest, first.authority_epoch, BeforeFrame(3)),
         Err(RelayError::StaleAuthorityEpoch { .. })
     ));
     let returned = table.release_to_session_owner(key, guest, epoch, BeforeFrame(3)).unwrap();

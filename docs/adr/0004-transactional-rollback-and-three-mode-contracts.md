@@ -40,14 +40,14 @@
      hot-join and hard recovery use `PortableCheckpoint` (such as `BARYXWLD v1`) + bridge inputs.
    - **Mode B (`AuthoritativeState`)**: `Project(MaterializedAuthority[T]) == ServerProjection[T]`
      and local replay repeatability. Uses per-scope structural dependency epochs (never a single
-     world-global revision), explicit `ConfirmationCut` separating baseline `StateAck` from
-     prediction-scope completeness, `PeerBaseline.acked_view_mask` forcing `Absolute` on newly
-     exposed fields, two-tier sparse shared history (`&ShadowTable` read-only across peers), a
+     world-global revision). `bump_scope_epoch` waits only for unsent lifecycle commands in that scope. An explicit `ConfirmationCut` separates baseline `StateAck` from
+     prediction-scope completeness. `PeerBaseline.acked_view_mask` forces `Absolute` on newly
+     exposed fields. Other guarantees include two-tier sparse shared history (`&ShadowTable` read-only across peers), a
      per-peer sleeping final-state debt queue, and 3-zone reconciliation (`Deadband/Skip` zero physics
      writes -> `NonDestructiveReconcile` / `Resimulation` -> `PredictiveInterpolation` for awake
      non-owned props) with presentation-only `DirectionalDecayMultiplier` and Mode B `InputDecay`.
    - **Mode C (`SharedRelayAuthority`, M3+)**: `AcceptedState(entity, tick)` belongs to one valid
-     `AuthorityBinding` (`owner_epoch`). Scoped to single-owner lock + TTL-decayed clamped
+     `AuthorityBinding` (`authority_epoch`). Scoped to single-owner lock + TTL-decayed clamped
      collaborator pull vectors, one-way release to `SessionOwner`, bounded guest island contagion,
      atomic reconnect topology barrier, and `DeltaT` + `teleport_epoch` kinematic envelope checks.
 4. **Decoupled Three-Loop Clock Control**:
@@ -57,7 +57,7 @@
 ## Consequences & Trade-offs
 - **Gains**: Zero split-brain on host errors, zero resting-stack thrashing on `baryx`, zero
   world-wide HOL freezes on distant spawns, provable Mode A liveness under finite burst loss, and
-  future parallel server packet encoding over `&ShadowTable`.
+  parallel server packet encoding over `&ShadowTable`.
 - **Costs**: Reserving one extra off-ring rescue slot and staging replay metadata adds modest
   memory overhead in exchange for strict transactional soundness.
 

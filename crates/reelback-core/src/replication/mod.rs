@@ -2,6 +2,12 @@
 //! per-scope `ConfirmationCut`, zero-phantom-wall `QuarantineTable`, 3-zone Mode B
 //! reconciliation, presentation smoothing, and swept lag-compensation traits (ADR-0004, ADR-0005).
 
+pub mod batch_codec;
+pub mod scheduler;
+pub mod scope;
+pub use batch_codec::*;
+pub use scheduler::*;
+pub use scope::*;
 mod interest;
 mod lag_comp;
 mod peer;
@@ -12,47 +18,13 @@ use core::fmt;
 
 use reelback_wire::{ComponentId, DecodeError, EncodeError};
 
-use crate::identity::EntityKey;
 use crate::timeline::CompletedTick;
 
-pub use interest::{
-    ConfirmationCutPart, ConfirmationCutTracker, DualRadiusInterest, InterestDecision,
-    InterestEvaluator, QuarantineEntry, QuarantineTable, ScopeEpochTracker,
-};
-pub use lag_comp::{
-    DefaultAllowVetoPolicy, LagCompBackend, LagCompHit, LagCompQuery, LagCompRay,
-    LagCompVetoDecision, LagCompVetoPolicy, PresentationSmoother, ReconcileSample,
-    ReconcileThresholds, ReconcileZone, classify_reconcile_zone, decay_analog_input_mode_b,
-};
+pub use interest::{DualRadiusInterest, InterestDecision, QuarantineEntry, QuarantineTable};
+pub use lag_comp::{LagCompBackend, LagCompHit, LagCompQuery, LagCompRay};
 pub use peer::{MAX_RECORDS_PER_STATE_BATCH, PeerBaseline, PeerReplicationState, SentRecordMeta};
 pub use shadow::{ShadowSlot, ShadowTable};
 pub use spatial::{SpatialGridConfig, SpatialGridError, SpatialGridInterest, SpatialPos};
-
-/// Tier-1 engine-agnostic replication bridge reading/writing flat quantized `[u32]` component
-/// records between a host world and Reelback's [`ShadowTable`] (ADR-0001).
-pub trait ReplicationBridge {
-    /// Host error type.
-    type Error;
-
-    /// Quantizes live state of `(entity, component)` into `out_words`, returning `is_sleeping`.
-    fn export_component_words(
-        &self,
-        entity: EntityKey,
-        component: ComponentId,
-        out_words: &mut [u32],
-    ) -> Result<bool, Self::Error>;
-
-    /// Applies decoded authoritative quantized `words` for `(entity, component)` at `tick`.
-    /// Preserve fields hidden by `view` even when their word slots contain zeros.
-    fn apply_component_words(
-        &mut self,
-        entity: EntityKey,
-        component: ComponentId,
-        tick: CompletedTick,
-        view: reelback_wire::ViewMask,
-        words: &[u32],
-    ) -> Result<(), Self::Error>;
-}
 
 /// Errors returned by [`ShadowTable`] and [`PeerReplicationState`] operations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -82,7 +54,7 @@ pub enum ReplicationError {
         /// Attempted record or part count.
         actual: usize,
     },
-    /// Two-phase `commit_prepared` did not match the peer or `batch_id` captured in `prepare_for_peer`.
+    /// Two-phase `commit` did not match the peer or `batch_id` captured in `prepare`.
     PreparedBatchMismatch,
     /// Wire encoding or validation failure.
     Encode(EncodeError),
@@ -157,3 +129,5 @@ impl HistoryHandle {
         self.generation
     }
 }
+
+impl core::error::Error for ReplicationError {}

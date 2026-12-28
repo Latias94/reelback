@@ -15,14 +15,13 @@ use baryx_3d::{
 };
 use baryx_character::{CharacterSettings3d, CharacterVirtual3d, UpdateSettings};
 use baryx_vehicle::{VehicleController3d, VehicleDesc3d, VehicleInput, WheelDesc3d};
-use reelback::RoomPreset;
+use reelback::ArenaRollbackPreset;
 use reelback::core::{
-    BeforeFrame, CheckpointDelayPolicy, CompletedTick, DecodedRecordAction, DeterministicSession,
-    EntityKey, MtuStateDatagramPacker, NetworkEntityId, NoopTelemetrySink, PeerId,
-    PeerReplicationState, PortableCheckpoint, PriorityAccumulator, PriorityCandidate,
-    RecordApplyOutcome, RepeatLastInputPredictor, RollbackBackend, ScopedEntities,
-    SessionEntitySlot, ShadowTable, StateBatchDecodeScratch, StateBatchSink,
-    decode_compact_state_batch_datagram,
+    BeforeFrame, CheckpointDelayPolicy, CompletedTick, DeterministicSession, EntityKey,
+    MtuStateDatagramPacker, NetworkEntityId, NoopTelemetrySink, PeerId, PeerReplicationState,
+    PortableCheckpoint, PriorityAccumulator, PriorityCandidate, RecordApplyOutcome,
+    RepeatLastInputPredictor, RollbackBackend, ScopedEntities, SessionEntitySlot, ShadowTable,
+    StateBatchDecodeScratch, StateBatchSink, decode_compact_state_batch_datagram,
 };
 use reelback::wire::{
     BitReader, BitWriter, BudgetTracker, ComponentId, ComponentSchema, DecodeBudget,
@@ -275,7 +274,7 @@ pub extern "C" fn run_golden_vector() -> *const u8 {
     let pred = RepeatLastInputPredictor;
     let mut sink = NoopTelemetrySink;
 
-    let preset = RoomPreset::try_arena_rollback(2, 0, GOLDEN_MATCH_SEED).unwrap();
+    let preset = ArenaRollbackPreset::try_arena_rollback(2, 0, GOLDEN_MATCH_SEED).unwrap();
     let mut ref_host = GoldenDriver::build();
     let mut ref_sess: DeterministicSession<_, _, ()> =
         DeterministicSession::new(preset.rollback, GoldenInput::default()).unwrap();
@@ -515,22 +514,26 @@ pub extern "C" fn bench_compact_decode(iterations: u32) -> u32 {
     let mut dgram = [0u8; 1200];
     loop {
         let prep1 = packer
-            .prepare_compact_for_peer(
-                &shadow,
-                &schemas,
-                &peer,
-                &mut priority,
-                &scoped,
-                &cands,
-                CompletedTick(1),
-                1200,
+            .prepare(
+                reelback::core::PackRequest {
+                    shadow: &shadow,
+                    schemas: &schemas,
+                    peer: &peer,
+                    priority: &priority,
+                    candidates: &cands,
+                    scoped: Some(&scoped),
+                    tick: CompletedTick(1),
+                    mtu: 1200,
+                    pack_budget_bytes: 1200,
+                    policy: &|_, _| (0, 1),
+                },
                 &mut dgram,
             )
             .unwrap();
         if prep1.record_count == 0 {
             break;
         }
-        let b1 = packer.commit_prepared(&mut peer, &mut priority).unwrap();
+        let b1 = packer.commit(&mut peer, &mut priority).unwrap();
         let _ = peer.on_state_ack(b1, u64::MAX);
     }
 
@@ -548,19 +551,23 @@ pub extern "C" fn bench_compact_decode(iterations: u32) -> u32 {
             .unwrap();
     }
     let prep2 = packer
-        .prepare_compact_for_peer(
-            &shadow,
-            &schemas,
-            &peer,
-            &mut priority,
-            &scoped,
-            &cands,
-            CompletedTick(2),
-            1200,
+        .prepare(
+            reelback::core::PackRequest {
+                shadow: &shadow,
+                schemas: &schemas,
+                peer: &peer,
+                priority: &priority,
+                candidates: &cands,
+                scoped: Some(&scoped),
+                tick: CompletedTick(2),
+                mtu: 1200,
+                pack_budget_bytes: 1200,
+                policy: &|_, _| (0, 1),
+            },
             &mut dgram,
         )
         .unwrap();
-    let _ = packer.commit_prepared(&mut peer, &mut priority).unwrap();
+    let _ = packer.commit(&mut peer, &mut priority).unwrap();
     let wire_slice = &dgram[..prep2.bytes_written];
 
     struct BenchSink<'a> {
@@ -583,18 +590,7 @@ pub extern "C" fn bench_compact_decode(iterations: u32) -> u32 {
                 false
             }
         }
-        fn on_record(
-            &mut self,
-            _batch_id: u32,
-            _entity: EntityKey,
-            _spawn_gen: u64,
-            _component: ComponentId,
-            _record_rev: u64,
-            _view: ViewMask,
-            _tick: CompletedTick,
-            _action: DecodedRecordAction,
-            _decoded_words: &[u32],
-        ) -> RecordApplyOutcome {
+        fn on_record(&mut self, _: reelback::core::DecodedRecord<'_>) -> RecordApplyOutcome {
             self.count = self.count.wrapping_add(1);
             RecordApplyOutcome::Applied
         }

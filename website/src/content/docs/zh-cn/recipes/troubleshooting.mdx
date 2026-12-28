@@ -23,7 +23,7 @@ description: 排查模式不兼容、远端缺少状态、基线反复丢失及�
 
 ## 如何定位模式 A 的跨架构分歧？
 
-1. 设置 `RollbackConfig::digest_interval = 1` 逐帧检查，或设为 8 每八帧采样。把 `RemoteDigestSample` 传入 `RollbackSession::verify_remote_digest`。
+1. 设置 `RollbackConfig::digest_interval = NonZeroU32::new(1)` 逐帧检查，或设为 8 每八帧采样。把 `RemoteDigestSample` 传入 `DeterministicSession::verify_remote_digest`。
 2. 二分查找前，`DesyncReport::first_divergent_tick` 为 `None`。交换双方已结算的 `(tick, cumulative_prefix)`，按相同的基准调用 `locate_first_divergence` 找到最早分歧的采样帧。若间隔大于 1，再逐帧重放这段区间。
 3. 若使用 `reelback-baryx` 等三级适配器，提供 `DeterminismDiagnostics` 的 `sample.stage_digests`，通过 `DesyncReport::first_divergent_stage` 找到第一个出现差异的物理阶段。
 

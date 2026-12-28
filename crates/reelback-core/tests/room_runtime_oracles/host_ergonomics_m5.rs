@@ -1,7 +1,7 @@
 use super::*;
 use reelback_core::{
     InMemoryClientDriver, PredictedEntityController, PredictedPose, ReconcileThresholds,
-    ReconcileZone, STATE_BATCH_HEADER_BYTES, WIRE_TAG_STATE_BATCH_COMPACT,
+    ReconcileZone, wire_tags::STATE_BATCH_HEADER_BYTES, wire_tags::WIRE_TAG_STATE_BATCH_COMPACT,
 };
 
 type Client = ClientRoom<InMemoryClientDriver>;
@@ -82,9 +82,11 @@ fn mixed_parent_and_reference_closure_preserves_views_and_live_incarnations() {
             .unwrap();
     }
     server.despawn_entity(entity(id, 0));
-    server.set_entity_parent(child, Some(holder));
-    server.set_entity_parent(target, Some(ancestor));
-    assert_eq!(server.entity_parent(child), Some(holder));
+    server.entity_meta().set_entity_parent(child, Some(holder));
+    server
+        .entity_meta()
+        .set_entity_parent(target, Some(ancestor));
+    assert_eq!(server.entity_meta().entity_parent(child), Some(holder));
     let visible = [(child, ViewMask::PUBLIC), (owner, ViewMask::OWNER)];
     let events = broadcast(&mut server, &mut client, 1, &visible, &[]);
     let views: BTreeMap<_, _> = events
@@ -99,28 +101,30 @@ fn mixed_parent_and_reference_closure_preserves_views_and_live_incarnations() {
     for key in [holder, target, ancestor] {
         assert_eq!(views[&key], ViewMask::PUBLIC);
     }
-    server.set_auto_entity_ref_closure(false);
+    server.entity_meta().set_auto_entity_ref_closure(false);
     broadcast(&mut server, &mut client, 2, &visible, &[]);
     assert!(client.is_entity_spawned(holder));
     assert!(!client.is_entity_spawned(target));
     assert!(!client.is_entity_spawned(ancestor));
-    server.set_auto_entity_ref_closure(true);
+    server.entity_meta().set_auto_entity_ref_closure(true);
     server.despawn_entity(target);
-    assert_eq!(server.entity_parent(target), None);
-    server.set_entity_parent(holder, Some(target));
+    assert_eq!(server.entity_meta().entity_parent(target), None);
+    server.entity_meta().set_entity_parent(holder, Some(target));
     broadcast(&mut server, &mut client, 3, &visible, &[]);
     assert!(!client.is_entity_spawned(target));
-    server.set_entity_parent(holder, None);
-    assert_eq!(server.entity_parent(holder), None);
+    server.entity_meta().set_entity_parent(holder, None);
+    assert_eq!(server.entity_meta().entity_parent(holder), None);
     server.despawn_entity(holder);
-    assert_eq!(server.entity_parent(child), None);
+    assert_eq!(server.entity_meta().entity_parent(child), None);
 }
 
 #[test]
 fn closure_stops_after_eight_edges_and_uses_all_explicit_roots() {
     let (mut server, mut client) = rooms(SchemaTable::new(), 1200);
     for i in 1..=10 {
-        server.set_entity_parent(entity(i, 0), Some(entity(i + 1, 0)));
+        server
+            .entity_meta()
+            .set_entity_parent(entity(i, 0), Some(entity(i + 1, 0)));
     }
     broadcast(
         &mut server,
@@ -198,32 +202,39 @@ fn atomic_group_uses_best_priority_and_rolls_back_metadata_in_both_formats() {
         let mut packer = MtuStateDatagramPacker::new();
         let mut buf = [0; 1200];
         let one = packer
-            .prepare_compact_for_peer(
-                &shadow,
-                &schemas,
-                &peer,
-                &mut priority,
-                &scoped,
-                &candidates[..1],
-                tick,
-                1200,
+            .prepare(
+                reelback_core::PackRequest {
+                    shadow: &shadow,
+                    schemas: &schemas,
+                    peer: &peer,
+                    priority: &priority,
+                    candidates: &candidates[..1],
+                    scoped: Some(&scoped),
+                    tick,
+                    mtu: 1200,
+                    pack_budget_bytes: 1200,
+                    policy: &|_, _| (0, 1),
+                },
                 &mut buf,
             )
             .unwrap()
             .bytes_written;
         let two = 2 * one - STATE_BATCH_HEADER_BYTES;
         let tight = packer
-            .prepare_compact_grouped_for_peer(
-                &shadow,
-                &schemas,
-                &peer,
-                &mut priority,
-                &scoped,
-                &candidates,
-                tick,
-                one,
+            .prepare(
+                reelback_core::PackRequest {
+                    shadow: &shadow,
+                    schemas: &schemas,
+                    peer: &peer,
+                    priority: &priority,
+                    candidates: &candidates,
+                    scoped: Some(&scoped),
+                    tick,
+                    mtu: one,
+                    pack_budget_bytes: one,
+                    policy: &|e, c| (group(e, c), 1),
+                },
                 &mut buf,
-                group,
             )
             .unwrap();
         assert_eq!(
@@ -235,31 +246,27 @@ fn atomic_group_uses_best_priority_and_rolls_back_metadata_in_both_formats() {
             ),
             (1, 2, 2, one)
         );
-        assert_eq!(
-            buf[0],
-            if compact {
-                WIRE_TAG_STATE_BATCH_COMPACT
-            } else {
-                WIRE_TAG_STATE_BATCH
-            }
-        );
+        assert_eq!(buf[0], WIRE_TAG_STATE_BATCH_COMPACT);
         assert_eq!(packer.prepared_telemetry().len(), 1);
         assert_eq!(packer.prepared_telemetry()[0].component, c);
-        packer.commit_prepared(&mut peer, &mut priority).unwrap();
+        packer.commit(&mut peer, &mut priority).unwrap();
         assert_eq!(priority.inspect(key, a), Some((1, 1)));
         assert_eq!(priority.inspect(key, b), Some((100, 1)));
         let both = packer
-            .prepare_compact_grouped_for_peer(
-                &shadow,
-                &schemas,
-                &peer,
-                &mut priority,
-                &scoped,
-                &candidates,
-                tick,
-                two,
+            .prepare(
+                reelback_core::PackRequest {
+                    shadow: &shadow,
+                    schemas: &schemas,
+                    peer: &peer,
+                    priority: &priority,
+                    candidates: &candidates,
+                    scoped: Some(&scoped),
+                    tick,
+                    mtu: two,
+                    pack_budget_bytes: two,
+                    policy: &|e, c| (group(e, c), 1),
+                },
                 &mut buf,
-                group,
             )
             .unwrap();
         assert_eq!(
@@ -284,17 +291,20 @@ fn atomic_group_uses_best_priority_and_rolls_back_metadata_in_both_formats() {
         high[1].base_relevance = 1000;
         buf.fill(0xcd);
         let partial = packer
-            .prepare_compact_grouped_for_peer(
-                &shadow,
-                &schemas,
-                &peer,
-                &mut priority,
-                &scoped,
-                &high,
-                tick,
-                two,
+            .prepare(
+                reelback_core::PackRequest {
+                    shadow: &shadow,
+                    schemas: &schemas,
+                    peer: &peer,
+                    priority: &priority,
+                    candidates: &high,
+                    scoped: Some(&scoped),
+                    tick,
+                    mtu: two,
+                    pack_budget_bytes: two,
+                    policy: &|e, c| (group(e, c), 1),
+                },
                 &mut buf,
-                group,
             )
             .unwrap();
         assert_eq!(
@@ -331,17 +341,22 @@ fn group_record_cap_and_remaining_slots_never_split_entities() {
     let mut packer = MtuStateDatagramPacker::new();
     for (first, last, sent, oversized) in [(1, 65, 1, 65), (64, 65, 64, 0), (1, 64, 64, 0)] {
         let summary = packer
-            .prepare_compact_grouped_for_peer(
-                &shadow,
-                &schemas,
-                &peer,
-                &mut PriorityAccumulator::new(),
-                &scoped,
-                &candidates,
-                tick,
-                4096,
+            .prepare(
+                reelback_core::PackRequest {
+                    shadow: &shadow,
+                    schemas: &schemas,
+                    peer: &peer,
+                    priority: &PriorityAccumulator::new(),
+                    candidates: &candidates,
+                    scoped: Some(&scoped),
+                    tick,
+                    mtu: 4096,
+                    pack_budget_bytes: 4096,
+                    policy: &|key, _| {
+                        (u32::from((first..=last).contains(&key.network_id.get())), 1)
+                    },
+                },
                 &mut [0; 4096],
-                |key, _| u32::from((first..=last).contains(&key.network_id.get())),
             )
             .unwrap();
         assert_eq!(
@@ -361,10 +376,10 @@ fn room_honors_component_override_and_entity_default_under_tight_mtu() {
     let (schemas, [a, b, c]) = components();
     let (mut server, mut client) = rooms(schemas, STATE_BATCH_HEADER_BYTES + 14);
     let key = entity(1, 0);
-    server.set_entity_replication_group(key, 7);
-    server.set_replication_group(key, c, 9);
-    server.set_replication_group(key, b, 9);
-    server.set_replication_group(key, b, 0);
+    server.entity_meta().set_entity_replication_group(key, 7);
+    server.entity_meta().set_replication_group(key, c, 9);
+    server.entity_meta().set_replication_group(key, b, 9);
+    server.entity_meta().set_replication_group(key, b, 0);
     for component in [a, b, c] {
         server
             .upsert_component(key, component, CompletedTick(1), &[42, 1], false)
@@ -385,7 +400,7 @@ fn room_honors_component_override_and_entity_default_under_tight_mtu() {
         client.latest_component_words(key, c),
         Some([42, 1].as_slice())
     );
-    server.set_entity_replication_group(key, 0);
+    server.entity_meta().set_entity_replication_group(key, 0);
     broadcast(&mut server, &mut client, 3, &visible, &candidates);
     assert!(client.latest_component_words(key, a).is_some());
 }
@@ -623,18 +638,23 @@ fn compact_exhaustion_retires_all_generations_and_uses_full_key() {
     let mut cand = candidate(e, component, 10);
     cand.spawn_gen = generation;
     let summary = MtuStateDatagramPacker::new()
-        .prepare_compact_for_peer(
-            &shadow,
-            &schemas,
-            &PeerReplicationState::new(PeerId(1)),
-            &mut PriorityAccumulator::new(),
-            &scoped,
-            &[cand],
-            CompletedTick(1),
-            512,
+        .prepare(
+            reelback_core::PackRequest {
+                shadow: &shadow,
+                schemas: &schemas,
+                peer: &PeerReplicationState::new(PeerId(1)),
+                priority: &PriorityAccumulator::new(),
+                candidates: &[cand],
+                scoped: Some(&scoped),
+                tick: CompletedTick(1),
+                mtu: 512,
+                pack_budget_bytes: 512,
+                policy: &|_, _| (0, 1),
+            },
             &mut buf,
         )
         .unwrap();
     assert!(summary.bytes_written > 0);
-    assert_eq!(buf[0], 0x53);
+    assert_eq!(buf[0], WIRE_TAG_STATE_BATCH_COMPACT);
+    assert_ne!(buf[STATE_BATCH_HEADER_BYTES + 2] & 0x80, 0);
 }

@@ -5,15 +5,15 @@ use alloc::vec::Vec;
 use reelback_wire::{ByteReader, DecodeError, EncodeError, ViewMask};
 
 use crate::identity::{EntityKey, NetworkEntityId, SessionEntitySlot};
-use crate::priority::ScopeLifecycleCmd;
+use crate::replication::ScopeLifecycleCmd;
 use crate::timeline::CompletedTick;
 use crate::transport::{FastAckMessage, Lane, OutboundMessage};
 
 use super::{
     MAX_CLIENT_INPUT_PAYLOAD_BYTES, MAX_INPUT_BUNDLE_ENTRIES, MAX_SCOPE_RECORDS_PER_MSG,
     SCOPE_BATCH_HEADER_BYTES, SCOPE_DESPAWN_OR_ACK_RECORD_BYTES, SCOPE_SPAWN_RECORD_BYTES,
-    SERVER_INPUT_ACK_BYTES, WIRE_TAG_APP_MESSAGE, WIRE_TAG_CLIENT_INPUT,
-    WIRE_TAG_CLIENT_INPUT_BUNDLE, WIRE_TAG_FAST_ACK, WIRE_TAG_SCOPE_ACK, WIRE_TAG_SCOPE_LIFECYCLE,
+    SERVER_INPUT_ACK_BYTES, WIRE_TAG_APP_MESSAGE, WIRE_TAG_CLIENT_INPUT_BUNDLE, WIRE_TAG_FAST_ACK,
+    WIRE_TAG_SCOPE_ACK, WIRE_TAG_SCOPE_LIFECYCLE,
 };
 
 pub(crate) fn build_app_outbound_message(lane: Lane, payload: &[u8]) -> OutboundMessage {
@@ -225,27 +225,6 @@ pub(super) fn decode_scope_ack_batch_into(
     }
     Ok(())
 }
-
-pub(super) fn decode_client_input(bytes: &[u8]) -> Result<(CompletedTick, &[u8]), DecodeError> {
-    if bytes.len() < 11 {
-        return Err(DecodeError::UnexpectedEof);
-    }
-    if bytes.first().copied() != Some(WIRE_TAG_CLIENT_INPUT) {
-        return Err(DecodeError::SchemaMismatch);
-    }
-    let mut reader = ByteReader::at(bytes, 1)?;
-    let tick = CompletedTick(reader.read_u64_le()?);
-    let len = usize::from(reader.read_u16_le()?);
-    if len > MAX_CLIENT_INPUT_PAYLOAD_BYTES {
-        return Err(DecodeError::BudgetExceeded);
-    }
-    if len != reader.remaining() {
-        return Err(DecodeError::TrailingData);
-    }
-    let slice = reader.read_bytes(len)?;
-    Ok((tick, slice))
-}
-
 /// Decodes a `WIRE_TAG_CLIENT_INPUT_BUNDLE` datagram into `(tick, payload_start, payload_end)`
 /// spans inside `bytes` without allocating per-entry buffers.
 pub(super) fn decode_client_input_bundle_into(

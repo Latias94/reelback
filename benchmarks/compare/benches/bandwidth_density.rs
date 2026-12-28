@@ -4,7 +4,7 @@
 //! kbps/client at 60 Hz across:
 //! 1. `bincode 2.0` (full 500-entity scene snapshot)
 //! 2. `bitcode 0.6` (bit-packed full 500-entity scene snapshot)
-//! 3. `reelback 0x53` (dirty-only skipping 90% sleeping + 47 B full-key prefix + Residual + ViewMask)
+//! 3. `reelback 0x54 inline` (dirty-only skipping 90% sleeping + 20 B inline entity key + Residual + ViewMask)
 //! 4. `reelback 0x54` (dirty-only skipping 90% sleeping + 6–8 B compact SessionEntitySlot + Residual + ViewMask)
 
 use std::hint::black_box;
@@ -164,28 +164,37 @@ fn measure_reelback(compact: bool) -> (usize, usize, usize, f64) {
     loop {
         let summary = if compact {
             packer
-                .prepare_compact_for_peer(
-                    &shadow,
-                    &schemas,
-                    &peer,
-                    &mut priority,
-                    &scoped,
-                    &cands,
-                    CompletedTick(1),
-                    MAX_MTU_PAYLOAD,
+                .prepare(
+                    reelback_core::PackRequest {
+                        shadow: &shadow,
+                        schemas: &schemas,
+                        peer: &peer,
+                        priority: &priority,
+                        candidates: &cands,
+                        scoped: Some(&scoped),
+                        tick: CompletedTick(1),
+                        mtu: MAX_MTU_PAYLOAD,
+                        pack_budget_bytes: MAX_MTU_PAYLOAD,
+                        policy: &|_, _| (0, 1),
+                    },
                     &mut buf,
                 )
                 .unwrap()
         } else {
             packer
-                .prepare_for_peer(
-                    &shadow,
-                    &schemas,
-                    &peer,
-                    &mut priority,
-                    &cands,
-                    CompletedTick(1),
-                    MAX_MTU_PAYLOAD,
+                .prepare(
+                    reelback_core::PackRequest {
+                        shadow: &shadow,
+                        schemas: &schemas,
+                        peer: &peer,
+                        priority: &priority,
+                        candidates: &cands,
+                        scoped: None,
+                        tick: CompletedTick(1),
+                        mtu: MAX_MTU_PAYLOAD,
+                        pack_budget_bytes: MAX_MTU_PAYLOAD,
+                        policy: &|_, _| (0, 1),
+                    },
                     &mut buf,
                 )
                 .unwrap()
@@ -193,7 +202,7 @@ fn measure_reelback(compact: bool) -> (usize, usize, usize, f64) {
         if summary.record_count == 0 {
             break;
         }
-        let bid = packer.commit_prepared(&mut peer, &mut priority).unwrap();
+        let bid = packer.commit(&mut peer, &mut priority).unwrap();
         let _ = peer.on_state_ack(bid, u64::MAX);
     }
 
@@ -224,28 +233,37 @@ fn measure_reelback(compact: bool) -> (usize, usize, usize, f64) {
     loop {
         let summary = if compact {
             packer
-                .prepare_compact_for_peer(
-                    &shadow,
-                    &schemas,
-                    &peer,
-                    &mut priority,
-                    &scoped,
-                    &cands,
-                    CompletedTick(2),
-                    MAX_MTU_PAYLOAD,
+                .prepare(
+                    reelback_core::PackRequest {
+                        shadow: &shadow,
+                        schemas: &schemas,
+                        peer: &peer,
+                        priority: &priority,
+                        candidates: &cands,
+                        scoped: Some(&scoped),
+                        tick: CompletedTick(2),
+                        mtu: MAX_MTU_PAYLOAD,
+                        pack_budget_bytes: MAX_MTU_PAYLOAD,
+                        policy: &|_, _| (0, 1),
+                    },
                     &mut buf,
                 )
                 .unwrap()
         } else {
             packer
-                .prepare_for_peer(
-                    &shadow,
-                    &schemas,
-                    &peer,
-                    &mut priority,
-                    &cands,
-                    CompletedTick(2),
-                    MAX_MTU_PAYLOAD,
+                .prepare(
+                    reelback_core::PackRequest {
+                        shadow: &shadow,
+                        schemas: &schemas,
+                        peer: &peer,
+                        priority: &priority,
+                        candidates: &cands,
+                        scoped: None,
+                        tick: CompletedTick(2),
+                        mtu: MAX_MTU_PAYLOAD,
+                        pack_budget_bytes: MAX_MTU_PAYLOAD,
+                        policy: &|_, _| (0, 1),
+                    },
                     &mut buf,
                 )
                 .unwrap()
@@ -259,7 +277,7 @@ fn measure_reelback(compact: bool) -> (usize, usize, usize, f64) {
         total_bytes += summary.bytes_written;
         total_sent += summary.record_count;
         datagrams += 1;
-        let bid = packer.commit_prepared(&mut peer, &mut priority).unwrap();
+        let bid = packer.commit(&mut peer, &mut priority).unwrap();
         let _ = peer.on_state_ack(bid, u64::MAX);
     }
     let elapsed_us = t0.elapsed().as_secs_f64() * 1e6;
@@ -348,7 +366,7 @@ fn main() {
     );
     println!(
         "{:<34} | {:>10} | {:>11.1} | {:>10.1} | {:>11} | {:>10}  ({:.1} us)",
-        "reelback 0x53 (full-key + Delta)",
+        "reelback 0x54 inline (full-key + Delta)",
         rb_v1_bytes,
         to_kbps(rb_v1_bytes),
         avg_per_entity(rb_v1_bytes, ACTIVE_ENTITIES),
@@ -368,7 +386,7 @@ fn main() {
     );
     println!("{}", "-".repeat(102));
     println!(
-        "Compact 0x54 savings: {:.2}x smaller than bincode(full), {:.2}x smaller than bitcode(active-50), {:.2}x smaller than reelback 0x53 (all 50 active fit in {} MTU datagram!).",
+        "Compact 0x54 savings: {:.2}x smaller than bincode(full), {:.2}x smaller than bitcode(active-50), {:.2}x smaller than reelback 0x54 inline (all 50 active fit in {} MTU datagram!).",
         bincode_full.len() as f64 / rb_m5_bytes as f64,
         bitcode_active_only.len() as f64 / rb_m5_bytes as f64,
         rb_v1_bytes as f64 / rb_m5_bytes as f64,

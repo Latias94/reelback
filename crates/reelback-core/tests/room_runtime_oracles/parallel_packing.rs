@@ -136,14 +136,18 @@ impl World {
             )
             .unwrap();
             if i < 255 {
-                server.set_entity_parent(key, Some(entity(255, 0)));
+                server
+                    .entity_meta()
+                    .set_entity_parent(key, Some(entity(255, 0)));
             }
-            server.set_entity_replication_group(key, i.div_ceil(2) as u32);
+            server
+                .entity_meta()
+                .set_entity_replication_group(key, i.div_ceil(2) as u32);
             if i % 3 == 0 {
-                server.set_entity_min_send_interval(key, 4);
+                server.entity_meta().set_entity_min_send_interval(key, 4);
             }
             if i % 7 == 0 {
-                server.set_min_send_interval(key, component, 2);
+                server.entity_meta().set_entity_min_send_interval(key, 2);
             }
         }
         Self {

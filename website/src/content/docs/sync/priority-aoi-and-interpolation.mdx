@@ -3,6 +3,8 @@ title: Priority AOI, MTU Packing & Interpolation
 description: Anti-starvation bandwidth scheduling, ACK-confirmed Spawn/Despawn scopes, and f64 open-world interpolation.
 ---
 
+In Mode B each peer refills at the lowest applicable room share, peer cap and estimated transport bandwidth. ACKs and reliable sends consume the same budget. Critical records and their atomic groups may borrow one MTU.
+
 ## Priority Accumulator & MTU Datagram Packing
 
 Under congested rooms or shrinking path MTUs, naive entity iteration starves distant actors.
@@ -10,8 +12,10 @@ Under congested rooms or shrinking path MTUs, naive entity iteration starves dis
 (`Priority += BaseRelevance`), deduplicates repeated candidates, and feeds
 `MtuStateDatagramPacker` strictly within each peer's dynamic `PayloadLimits::max_unreliable_payload`.
 
-Two-phase `prepare_for_peer` -> `try_send` -> `commit_prepared` / `discard_prepared` ensures
+Two-phase `prepare` -> `try_send` -> `commit` / `discard` ensures
 transport backpressure (`WouldBlock`) never resets starvation debt or burns `SentBatchRing` slots.
+
+Bit 23 of each `0x54` record selects its entity identifier. Records with a slot use the 18-bit generational slot. Only records without a slot carry the extra 20 bytes for the entity key and spawn generation. Use `server.entity_meta()` to set scopes, parents, atomic groups and minimum send intervals.
 
 ## ACK-Confirmed `ScopedEntities`
 
@@ -21,8 +25,8 @@ using a strictly monotonic per-peer `spawn_gen: u64`:
 - Exiting while `PendingSpawn` transitions conservatively to `PendingDespawn`.
 - Re-entering allocates a strictly higher `spawn_gen`, rejecting delayed stale ACKs and delayed
   Lane 0 state packets from prior generations.
-- Every state batch record carries `(spawn_gen, base_rev, record_rev)` so `ClientRoom` validates
-  lifecycle generation atomically before materializing or acknowledging state.
+- `ClientRoom` resolves `spawn_gen` from the slot binding or inline key before applying a record.
+  Each record carries `record_rev`. Delta records also encode the distance back to `base_rev`.
 
 ```rust
 use reelback::core::{EntityKey, ScopedEntities, ScopedEntityPhase};

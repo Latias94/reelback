@@ -1,5 +1,6 @@
 //! Mode A and replay format interoperability oracles.
 use reelback_core::wire::{DecodeError, EncodeError};
+use reelback_core::wire_tags::*;
 use reelback_core::*;
 
 #[derive(Default, Clone)]

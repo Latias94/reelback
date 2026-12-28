@@ -6,15 +6,16 @@
 //!
 //! | Mode | Preset | Best For |
 //! | --- | --- | --- |
-//! | **Mode B — Authoritative State** *(default)* | [`RoomPreset::authoritative_action`] | Action, shooter, physics sandbox, 2–128p cross-play |
-//! | **Mode A — Deterministic Rollback** | [`RoomPreset::try_arena_rollback`] | 2–8p fighting, sports, RTS, bit-exact `baryx` arenas |
-//! | **Mode C — Shared Relay Authority** | [`RelayPreset::cooperative_relay`] | Zero-physics co-op cloud relay (`reelback-relay`) |
+//! | **Mode B — Authoritative State** *(default)* | [`AuthoritativePreset::authoritative_action`] | Action, shooter, physics sandbox, 2–128p cross-play |
+//! | **Mode A — Deterministic Rollback** | [`ArenaRollbackPreset::try_arena_rollback`] | 2–8p fighting, sports, RTS, bit-exact `baryx` arenas |
+//! | **Mode C — Shared Relay Authority** | `RelayPreset::cooperative_relay` | Zero-physics co-op cloud relay (`reelback-relay`) |
 //!
-//! For Mode B over a WAN, pass an [`EgressBudgetConfig`] to [`ServerRoomConfig::wan_tuned`]
+//! For Mode B over a WAN, pass an [`core::EgressBudgetConfig`] to [`ServerRoomConfig::wan_tuned`]
 //! to pace state updates and piggyback input acknowledgements on eligible snapshots.
 //!
 //! # Feature Flags
 //! - `std` *(default)*: Enables `std` support across re-exported crates (disable for `#![no_std]` / Wasm32).
+//! - `relay`: Re-exports Mode C authority and relay support.
 //! - `simnet`: Re-exports deterministic virtual-time [`simnet`] weak-network conditioner (recommended in `[dev-dependencies]`).
 //! - `derive`: Re-exports [`Replicate`] and [`ReplicateEnum`] procedural macros (`#[derive(Replicate)]`, `#[derive(ReplicateEnum)]`).
 //! - `verim`: Enables `verim` fixed-point math quantization helpers in [`wire`].
@@ -36,7 +37,7 @@
 //!     ammo: u32,
 //! }
 //!
-//! let preset = RoomPreset::authoritative_action(0xBEEF);
+//! let preset = AuthoritativePreset::authoritative_action(0xBEEF);
 //! preset.validate().unwrap();
 //!
 //! let mut schemas = SchemaTable::new();
@@ -127,25 +128,11 @@ extern crate alloc;
 extern crate std;
 
 pub use reelback_core as core;
-pub use reelback_core::fallback::{
-    CandidateSpec, FallbackConfigError, FallbackStopReason, FallbackTransportDriver,
-    ReconnectPolicy,
-};
-pub use reelback_core::{
-    AppMessage, AppMessageError, AuthoritativeDigest, AuthoritativeEffects, AuthoritativeSession,
-    BULK_CHUNK_HEADER_BYTES, BulkChunkSender, BulkError, BulkReassembler, BulkReassemblerConfig,
-    BulkSenderConfig, ClientEventRef, CompletedBulkTransfer, ComponentUpdate, ConfirmationCut,
-    ConfirmationCutEntry, ConfirmationCutPlan, CorrectionOutcome, CorrectionPlan,
-    DeterministicSession, DigestKind, DistanceSendRatePolicy, DriverKey, EffectReconcile,
-    EgressBudgetConfig, EgressBudgetStatus, EntityKey, EntityMap, EntityMapError, EntityResolver,
-    InputAckPolicy, InputSubmitError, InterpolationClock, PredictedSpawns, ReassemblyBudget,
-    ReconcileSample, RemoteInputError, RenderTime, ReplayRecordRef, ResyncReason, SessionError,
-    SimulationPass, SpatialGridConfig, SpatialGridError, SpatialGridInterest, SpatialPos,
-    SpawnError, SpawnKey, StepContext, WIRE_TAG_CONFIRMATION_CUT, WIRE_TAG_SCOPE_EPOCH,
-    WIRE_TAG_STATE_BATCH_WITH_INPUT_ACK, decode_typed_app_message,
-};
+#[cfg(feature = "relay")]
+pub use reelback_relay as relay;
+#[cfg(feature = "relay")]
+pub use reelback_relay::RelayPreset;
 pub use reelback_wire as wire;
-pub use reelback_wire::ReplicatedEnum;
 
 #[cfg(feature = "simnet")]
 #[cfg_attr(docsrs, doc(cfg(feature = "simnet")))]
@@ -162,13 +149,15 @@ pub use reelback_derive::{Replicate, ReplicateEnum};
 /// Curated host-integration prelude exporting the highest-frequency room, identity, schema,
 /// and transport types behind one `use reelback::prelude::*;`.
 pub mod prelude {
-    pub use crate::{RelayPreset, RoomPreset};
+    #[cfg(feature = "relay")]
+    pub use crate::RelayPreset;
+    pub use crate::{ArenaRollbackPreset, AuthoritativePreset};
     pub use reelback_core::fallback::{
         CandidateSpec, FallbackStopReason, FallbackTransportDriver, ReconnectPolicy,
     };
     pub use reelback_core::{
-        AppMessage, ArenaRoom, ArenaRoomEvent, AuthHook, BeforeFrame, ClientEventRef, ClientRoom,
-        ClientRoomConfig, ClientRoomEvent, CompletedTick, ComponentUpdate, DisconnectReason,
+        AppMessage, ArenaRoom, ArenaRoomEvent, AuthHook, BeforeFrame, ClientEvent, ClientEventRef,
+        ClientRoom, ClientRoomConfig, ClientRoomEvent, CompletedTick, DisconnectReason,
         EgressBudgetConfig, EntityKey, InMemoryClientDriver, InMemoryConfig, InMemoryServerDriver,
         InputAckPolicy, Lane, NetDbgBitProfiler, NetworkEntityId, NoopTelemetrySink, PeerId,
         PeerStage, PollBudget, PriorityCandidate, SequentialAuthHook, ServerRoom, ServerRoomConfig,
@@ -185,43 +174,41 @@ pub mod prelude {
 
 use reelback_core::{
     ClientRoomConfig, ClockDilationConfig, DesyncPolicy, DualRadiusInterest, InputDelayConfig,
-    InterpConfig, PeerId, PeerInputBufferConfig, ReconcileThresholds, RelayAuthorityTable,
-    RelayConfig, RelayError, RollbackConfig, ServerRoomConfig, SessionConfigError, SmoothingAction,
+    ReconcileThresholds, RollbackConfig, ServerRoomConfig, SessionConfigError,
 };
 
-/// Opinionated preset bundle encapsulating recommended Reelback defaults (ADR-0006).
+/// Authoritative preset bundle encapsulating recommended Reelback defaults (ADR-0006).
 ///
 /// Shields gameplay and engine integration code from hand-assembling low-level clock loops,
 /// ring capacities, hysteresis radii, and reconciliation thresholds.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct RoomPreset {
+pub struct AuthoritativePreset {
     /// Seed passed to session initialization for this match.
     pub match_seed: u64,
-    authoritative: bool,
+    /// Room policy shared by all authenticated peers.
+    pub egress_budget: Option<core::EgressBudgetConfig>,
     /// Rollback/session configuration (call [`Self::validate`] after customizing fields).
     pub rollback: RollbackConfig,
     /// Loop 2 bounded anti-oscillation clock dilation controller.
     pub clock: ClockDilationConfig,
-    /// Loop 3 slow hysteresis-gated discrete input delay controller.
-    pub delay: InputDelayConfig,
     /// Mode B three-zone reconciliation thresholds.
     pub reconcile: ReconcileThresholds,
     /// Dual-radius AOI hysteresis policy (`exit >= 1.25 * enter`).
     pub interest: DualRadiusInterest,
-    /// Default Mode A datagram input redundancy (auto-clamped to `1` on `ReliableFallback`).
+    /// Default Mode B datagram input redundancy (auto-clamped to `1` on `ReliableFallback`).
     pub desired_input_redundancy: u8,
 }
 
-impl RoomPreset {
+impl AuthoritativePreset {
     /// **Recommended Production Default (ADR-0006)**: Mode B (`AuthoritativeState`) preset for
     /// single-client local prediction paired with Tier-3 non-destructive server reconciliation.
     ///
     /// Always satisfies [`Self::validate`].
     #[must_use]
-    pub const fn authoritative_action(match_seed: u64) -> Self {
+    pub fn authoritative_action(match_seed: u64) -> Self {
         Self {
             match_seed,
-            authoritative: true,
+            egress_budget: None,
             rollback: RollbackConfig {
                 player_count: 1,
                 local_player: 0,
@@ -236,23 +223,68 @@ impl RoomPreset {
                 desync_policy: DesyncPolicy::DetectAndReport,
             },
             clock: ClockDilationConfig::new(),
-            delay: InputDelayConfig::new(0, 2, 0),
-            reconcile: ReconcileThresholds {
-                deadband_pos_m: 0.005,
-                deadband_rot_rad: 0.01,
-                deadband_vel_mps: 0.02,
-                deadband_ang_vel_rad_s: 0.02,
-                hard_rollback_pos_m: 0.1,
-                hard_rollback_rot_rad: 0.1,
-                supports_non_destructive: true,
-            },
+
+            reconcile: ReconcileThresholds::default(),
             interest: DualRadiusInterest::new(100 * 100, 125 * 125),
             desired_input_redundancy: 4,
         }
     }
 
-    /// Validated Mode A (`DeterministicRollback`) preset for bounded deterministic rooms
-    /// (fighting, sports, RTS, and `baryx` physics sandboxes).
+    /// Server transport and scheduling policy. The host evaluates interest using the preset.
+    pub fn server_room_config(&self) -> ServerRoomConfig {
+        ServerRoomConfig {
+            interest: self.interest,
+            ..self
+                .egress_budget
+                .map(ServerRoomConfig::wan_tuned)
+                .unwrap_or_default()
+        }
+    }
+    /// Pass prediction history, clock and input policy to the client.
+    pub fn client_room_config(&self) -> ClientRoomConfig {
+        ClientRoomConfig {
+            prediction: Some(core::PredictionConfig {
+                match_seed: self.match_seed,
+                rollback: self.rollback,
+                reconcile: self.reconcile,
+            }),
+            clock: self.clock,
+            desired_input_redundancy: self.desired_input_redundancy,
+            ..ClientRoomConfig::default()
+        }
+    }
+    /// Validate the single-player prediction session and its host policies.
+    pub fn validate(&self) -> Result<(), SessionConfigError> {
+        if !(1..=16).contains(&self.desired_input_redundancy)
+            || self.rollback.player_count != 1
+            || self.rollback.max_prediction == 0
+            || self.egress_budget.is_some_and(|b| b.nominal_tick_hz == 0)
+        {
+            return Err(SessionConfigError::InvalidPresetConstraint);
+        }
+        self.rollback.validate()?;
+        self.interest.validate()?;
+        self.reconcile.validate()?;
+        self.clock.validate()
+    }
+}
+
+/// Deterministic Mode A rollback configuration.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ArenaRollbackPreset {
+    /// Arena match seed.
+    pub match_seed: u64,
+    /// Arena rollback.
+    pub rollback: RollbackConfig,
+    /// Arena clock.
+    pub clock: ClockDilationConfig,
+    /// Arena delay.
+    pub delay: InputDelayConfig,
+    /// Arena desired input redundancy.
+    pub desired_input_redundancy: u8,
+}
+impl ArenaRollbackPreset {
+    /// Construct a validated arena for the given local player.
     pub fn try_arena_rollback(
         player_count: usize,
         local_player: usize,
@@ -260,7 +292,7 @@ impl RoomPreset {
     ) -> Result<Self, SessionConfigError> {
         let preset = Self {
             match_seed,
-            authoritative: false,
+
             rollback: RollbackConfig {
                 player_count,
                 local_player,
@@ -276,77 +308,17 @@ impl RoomPreset {
             },
             clock: ClockDilationConfig::new(),
             delay: InputDelayConfig::new(1, 6, 2),
-            reconcile: ReconcileThresholds {
-                deadband_pos_m: 0.0,
-                deadband_rot_rad: 0.0,
-                deadband_vel_mps: 0.0,
-                deadband_ang_vel_rad_s: 0.0,
-                hard_rollback_pos_m: 0.0,
-                hard_rollback_rot_rad: 0.0,
-                supports_non_destructive: false,
-            },
-            interest: DualRadiusInterest::new(u64::MAX / 4, u64::MAX / 2),
             desired_input_redundancy: 6,
         };
         preset.validate()?;
         Ok(preset)
     }
 
-    /// Derives a [`ServerRoomConfig`] aligned with this preset.
-    #[must_use]
-    pub const fn server_room_config(&self) -> ServerRoomConfig {
-        ServerRoomConfig {
-            egress_budget: None,
-            input_ack_policy: InputAckPolicy::Immediate,
-            max_datagram_bytes: 1200,
-            max_lifecycle_cmds_per_tick: 64,
-            require_spawn_ack_before_state: true,
-            batch_ring_record_capacity: 64,
-            input_buffer: PeerInputBufferConfig::default_config(),
-            parallel_peer_threshold: 16,
-            parallel_max_threads: 0,
-        }
-    }
-
-    /// Derives a [`ClientRoomConfig`] aligned with this preset's interpolation & reconciliation
-    /// thresholds (`SmoothingAction::Clamp` for pure deterministic Mode A, bounded extrapolation
-    /// for Mode B).
-    #[must_use]
-    pub fn client_room_config(&self) -> ClientRoomConfig {
-        let interp = match self.authoritative {
-            false => InterpConfig {
-                interpolation_delay_ticks: 0,
-                smoothing_action: SmoothingAction::Clamp,
-                max_smoothing_distance_m: 4.0,
-                ring_capacity: 16,
-            },
-            true => InterpConfig {
-                interpolation_delay_ticks: 2,
-                smoothing_action: SmoothingAction::InterpolateAndExtrapolate {
-                    max_extrapolation_ticks: 2,
-                },
-                max_smoothing_distance_m: 4.0,
-                ring_capacity: 16,
-            },
-        };
-        ClientRoomConfig {
-            clock: self.clock,
-            decode_budget: reelback_wire::DecodeBudget::default(),
-            interp,
-            desired_input_redundancy: self.desired_input_redundancy,
-        }
-    }
-
-    /// Validates all cross-field invariants on this preset before constructing a session:
-    /// - `RollbackConfig` capacities, player bounds, mode, and delay limits
-    /// - `InputDelayConfig` alignment with `RollbackConfig` delay bounds
-    /// - `ClockDilationConfig` sane speed/slew/deadband bounds
-    /// - `DualRadiusInterest` hysteresis ratio (`exit >= 1.25 * enter`)
-    /// - `ReconcileThresholds` finite non-negative ordered thresholds
+    /// Validate arena capacities, clock and delay alignment.
     pub fn validate(&self) -> Result<(), SessionConfigError> {
         self.rollback.validate()?;
 
-        if self.desired_input_redundancy == 0 {
+        if !(1..=16).contains(&self.desired_input_redundancy) {
             return Err(SessionConfigError::InvalidPresetConstraint);
         }
         self.clock.validate()?;
@@ -356,88 +328,6 @@ impl RoomPreset {
         {
             return Err(SessionConfigError::InvalidPresetConstraint);
         }
-        let min_exit = DualRadiusInterest::new(self.interest.enter_radius_sq, 0).exit_radius_sq;
-        if self.interest.exit_radius_sq < min_exit {
-            return Err(SessionConfigError::InvalidPresetConstraint);
-        }
-        let r = &self.reconcile;
-        if !r.deadband_pos_m.is_finite()
-            || r.deadband_pos_m < 0.0
-            || !r.deadband_rot_rad.is_finite()
-            || r.deadband_rot_rad < 0.0
-            || !r.deadband_vel_mps.is_finite()
-            || r.deadband_vel_mps < 0.0
-            || !r.deadband_ang_vel_rad_s.is_finite()
-            || r.deadband_ang_vel_rad_s < 0.0
-            || !r.hard_rollback_pos_m.is_finite()
-            || r.hard_rollback_pos_m < r.deadband_pos_m
-            || !r.hard_rollback_rot_rad.is_finite()
-            || r.hard_rollback_rot_rad < r.deadband_rot_rad
-        {
-            return Err(SessionConfigError::InvalidPresetConstraint);
-        }
         Ok(())
     }
-}
-
-/// Opinionated Mode C (`SharedRelayAuthority`) preset for zero-physics co-op relay rooms (ADR-0004,
-/// ADR-0006).
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct RelayPreset {
-    /// Mode C single-owner & bounded-island authority configuration.
-    pub relay: RelayConfig,
-    /// Dual-radius AOI hysteresis policy for relay interest filtering.
-    pub interest: DualRadiusInterest,
-}
-
-impl RelayPreset {
-    /// Default validated Mode C co-op relay preset (single-owner lock, bounded guest islands,
-    /// clamped TTL-decayed collaborator pulls, kinematic envelope sentinel).
-    #[must_use]
-    pub const fn cooperative_relay() -> Self {
-        Self {
-            relay: RelayConfig {
-                max_entities: 2048,
-                max_guest_entities_per_peer: 12,
-                max_island_hops: 2,
-                max_pull_magnitude: 40.0,
-                max_pull_ttl_ticks: 12,
-                max_pulls_per_entity: 8,
-                max_speed_mps: 35.0,
-                kinematic_margin_m: 0.5,
-                guest_lease_duration_us: 4_000_000,
-                topology_barrier_timeout_us: 5_000_000,
-            },
-            interest: DualRadiusInterest::new(120 * 120, 150 * 150),
-        }
-    }
-
-    /// Validates both [`RelayConfig`] and [`DualRadiusInterest`] hysteresis invariants.
-    pub fn validate(&self) -> Result<(), RelayError> {
-        self.relay.validate()?;
-        let min_exit = DualRadiusInterest::new(self.interest.enter_radius_sq, 0).exit_radius_sq;
-        if self.interest.exit_radius_sq < min_exit {
-            return Err(RelayError::InvalidConfig);
-        }
-        Ok(())
-    }
-
-    /// Builds a validated [`RelayAuthorityTable`] rooted at `session_owner`.
-    pub fn build_authority_table(
-        &self,
-        session_owner: PeerId,
-    ) -> Result<RelayAuthorityTable, RelayError> {
-        self.validate()?;
-        RelayAuthorityTable::new(self.relay, session_owner)
-    }
-}
-
-#[test]
-fn minimum_delay_cannot_exceed_active_delay() {
-    let mut preset = RoomPreset::try_arena_rollback(2, 0, 1).unwrap();
-    preset.delay.min_delay = 3;
-    assert_eq!(
-        preset.validate(),
-        Err(SessionConfigError::InvalidPresetConstraint)
-    );
 }

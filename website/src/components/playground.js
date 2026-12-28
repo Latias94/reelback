@@ -14,19 +14,19 @@ const SCENE_META = [
   {
     metricLabel: t('Heals', '恢复次数'),
     actionText: t('Teleport Cut', '瞬移'),
-    showEvict: true,
+    showResync: true,
     hint: t('Drag inside arena to steer hero · Dashed = Authoritative Server · Solid = Interpolated Client', '拖动控制角色 · 虚线代表服务端，实线代表客户端插值结果'),
   },
   {
     metricLabel: t('Replays', '回放步数'),
     actionText: t('Inject Dash Burst', '注入冲刺输入'),
-    showEvict: false,
+    showResync: false,
     hint: t('Peer 0 (solid teal) vs Peer 1 (dashed amber) replaying late SimNet inputs to bit-exact BLAKE3 parity', '玩家 0（青色实线）和玩家 1（橙色虚线）回放迟到输入，核对 BLAKE3 摘要'),
   },
   {
     metricLabel: t('Min Sends', '最少发送次数'),
     actionText: t('Teleport Cut', '瞬移'),
-    showEvict: false,
+    showResync: false,
     hint: t('24 entities under tight MTU · Growing halos = accumulated starvation priority · Teal rays = packed this tick', '24 个实体 · 光环越大，优先级越高 · 青色射线表示本 tick 已打包'),
   },
 ];
@@ -135,7 +135,7 @@ class NetcodeLab extends HTMLElement {
     const stepBtn = q('[data-step]');
     const resetBtn = q('[data-reset]');
     const actionBtn = q('[data-action]');
-    const evictBtn = q('[data-evict]');
+    const resyncBtn = q('[data-resync]');
     const hintEl = q('.hint');
     const mini = this.classList.contains('mini');
 
@@ -165,7 +165,7 @@ class NetcodeLab extends HTMLElement {
       q('[data-metric-label]').textContent = meta.metricLabel;
       actionBtn.textContent = meta.actionText;
       actionBtn.hidden = sceneId === 2;
-      evictBtn.hidden = !meta.showEvict || mini;
+      resyncBtn.hidden = !meta.showResync || mini;
       if (hintEl) hintEl.textContent = meta.hint;
       // Disable inactive network controls per scenario so UI sliders always reflect live state.
       if (presetSel) presetSel.disabled = sceneId === 2;
@@ -282,8 +282,8 @@ class NetcodeLab extends HTMLElement {
     actionBtn?.addEventListener('click', () => {
       api.trigger_teleport();
     });
-    evictBtn?.addEventListener('click', () => {
-      api.trigger_baseline_evict();
+    resyncBtn?.addEventListener('click', () => {
+      api.trigger_baseline_resync();
     });
 
     const io = new IntersectionObserver((entries) => {

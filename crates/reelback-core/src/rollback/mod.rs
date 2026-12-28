@@ -245,6 +245,12 @@ pub enum SubmitInputError {
     /// Target frame was already confirmed locally with a DIFFERENT input value.
     ConflictingDuplicate,
 }
+impl core::fmt::Display for SubmitInputError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "SubmitInputError ({self:?})")
+    }
+}
+impl core::error::Error for SubmitInputError {}
 
 /// Outcome of inserting a confirmed input into an [`InputQueue`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -496,6 +502,13 @@ pub enum RemoteInputError {
     /// A conflicting value was already confirmed.
     ConflictingDuplicate,
 }
+impl core::fmt::Display for RemoteInputError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "RemoteInputError ({self:?})")
+    }
+}
+impl core::error::Error for RemoteInputError {}
+
 /// Digest policy for explicit Mode B confirmation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AuthoritativeDigest {

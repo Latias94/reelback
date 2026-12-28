@@ -1508,6 +1508,7 @@ dependencies = [
  "reelback",
  "reelback-baryx",
  "reelback-core",
+ "reelback-relay",
  "reelback-simnet",
  "reelback-steam",
  "reelback-trace",

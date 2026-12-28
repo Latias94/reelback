@@ -12,7 +12,7 @@ use reelback_core::{
     RepeatLastInputPredictor, RollbackBackend, RollbackConfig, ServerRoom, ServerRoomConfig,
     SessionId, ShadowTable, SmoothingAction, StateBatchDecodeScratch, StateBatchSink,
     TelemetryEvent, TelemetrySink, Timestamp, TransportDriver, TransportEvent,
-    compute_base_relevance, decode_state_batch_datagram, pack_adaptive_input_bundle_into,
+    compute_base_relevance, decode_compact_state_batch_datagram, pack_adaptive_input_bundle_into,
 };
 use reelback_simnet::{LinkProfile, SimDriver, SimNetwork};
 use reelback_wire::{
@@ -369,9 +369,7 @@ impl ModeBScene {
                             base_relevance: compute_base_relevance(
                                 dist_sq,
                                 100 * 100,
-                                120,
-                                500,
-                                idx == 0,
+                                if idx == 0 { 2000 } else { 1000 },
                             ),
                             spawn_gen: 0,
                         });
@@ -506,11 +504,10 @@ impl ModeBScene {
         }
     }
 
-    fn trigger_baseline_evict(&mut self) {
+    fn trigger_baseline_resync(&mut self) {
         for (a, actor) in self.actors.iter().zip(&mut self.client_actors) {
-            if self.client.evict_local_baseline(a.entity, self.comp_id) {
+            if self.client.request_baseline_resync(a.entity, self.comp_id) {
                 actor.awaiting_heal = true;
-                let _ = self.client.request_baseline_resync(a.entity, self.comp_id);
             }
         }
         self.last_heal_flash = 30;
@@ -1068,18 +1065,15 @@ impl StateBatchSink for PriorityLabSink {
         }
     }
 
-    fn on_record(
-        &mut self,
-        _batch_id: u32,
-        entity: EntityKey,
-        _spawn_gen: u64,
-        component: ComponentId,
-        record_rev: u64,
-        _view: ViewMask,
-        _tick: CompletedTick,
-        action: DecodedRecordAction,
-        decoded_words: &[u32],
-    ) -> RecordApplyOutcome {
+    fn on_record(&mut self, record: reelback_core::DecodedRecord<'_>) -> RecordApplyOutcome {
+        let reelback_core::DecodedRecord {
+            entity,
+            component,
+            record_rev,
+            action,
+            decoded_words,
+            ..
+        } = record;
         if let DecodedRecordAction::Applied(_) = action
             && component == self.comp_id
             && let Some(index) = actor_index(entity)
@@ -1184,31 +1178,50 @@ impl MtuPriorityScene {
                 entity: a.entity,
                 component: self.comp_id,
                 view: ViewMask::PUBLIC,
-                base_relevance: compute_base_relevance(dist_sq, 50 * 50, 80, 500, idx == 0),
+                base_relevance: compute_base_relevance(
+                    dist_sq,
+                    50 * 50,
+                    if idx == 0 { 2000 } else { 1000 },
+                ),
                 spawn_gen: 1,
             });
         }
 
         self.sent_flags = [false; PRIORITY_ACTORS];
-        if let Ok(summary) = self.packer.pack_for_peer(
-            &self.shadow,
-            &self.schemas,
-            &mut self.peer,
-            &mut self.priority,
-            &self.candidates,
-            CompletedTick(self.tick),
-            self.mtu_bytes,
-            &mut self.datagram_buf,
-            |comp, _, bits| self.profiler.record(comp, bits),
-        ) && summary.record_count > 0
+        if let Ok(summary) = self
+            .packer
+            .prepare(
+                reelback_core::PackRequest {
+                    shadow: &self.shadow,
+                    schemas: &self.schemas,
+                    peer: &self.peer,
+                    priority: &self.priority,
+                    candidates: &self.candidates,
+                    scoped: None,
+                    tick: CompletedTick(self.tick),
+                    mtu: self.mtu_bytes,
+                    pack_budget_bytes: self.mtu_bytes,
+                    policy: &|_, _| (0, 1),
+                },
+                &mut self.datagram_buf,
+            )
+            .and_then(|summary| {
+                self.packer.commit(&mut self.peer, &mut self.priority)?;
+                for t in self.packer.prepared_telemetry() {
+                    self.profiler.record(t.component, t.bits_written);
+                }
+                Ok(summary)
+            })
+            && summary.record_count > 0
         {
             self.sink.sent_this_tick.clear();
             let mut budget = BudgetTracker::new(DecodeBudget::default());
-            if let Ok((hdr, mask)) = decode_state_batch_datagram(
+            if let Ok((hdr, mask)) = decode_compact_state_batch_datagram(
                 &self.schemas,
                 &self.datagram_buf[..summary.bytes_written],
                 &mut budget,
                 &mut self.decode_scratch,
+                |_| None,
                 &mut self.sink,
             ) {
                 let _ = self.peer.on_state_ack(hdr.batch_id, mask);
@@ -1525,12 +1538,12 @@ pub extern "C" fn trigger_teleport() -> u32 {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn trigger_baseline_evict() -> u32 {
+pub extern "C" fn trigger_baseline_resync() -> u32 {
     DEMO.with(|d| {
         let mut state = d.borrow_mut();
         match &mut state.scene {
             ActiveScene::ModeB(s) => {
-                s.trigger_baseline_evict();
+                s.trigger_baseline_resync();
                 1
             }
             _ => 0,

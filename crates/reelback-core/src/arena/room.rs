@@ -468,7 +468,7 @@ where
                 }
                 TransportEvent::Message(mut m)
                     if self.peers.contains_key(&m.session)
-                        && m.payload.first() == Some(&crate::WIRE_TAG_APP_MESSAGE) =>
+                        && m.payload.first() == Some(&crate::wire_tags::WIRE_TAG_APP_MESSAGE) =>
                 {
                     m.payload.remove(0);
                     out.push(ArenaRoomEvent::AppMessageReceived {

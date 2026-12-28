@@ -7,7 +7,7 @@ description: 为原生 Rust 引擎、独立服务器、no_std 或 Wasm32 目标�
 
 ```toml
 [dependencies]
-reelback = { version = "0.1", features = ["std", "simnet", "derive"] }
+reelback = { version = "0.1", features = ["std", "simnet", "derive", "relay"] }
 ```
 
 ## `reelback` 功能开关
@@ -15,6 +15,7 @@ reelback = { version = "0.1", features = ["std", "simnet", "derive"] }
 | 功能 | 用途 | 何时启用 |
 | --- | --- | --- |
 | `std`（默认） | 为已启用的核心库和适配器提供标准库支持 | 构建 `no_std + alloc` 或精简 Wasm32 目标时可设置 `default-features = false`。 |
+| `relay` | `reelback::relay` | `RelayPreset::cooperative_relay()` |
 | `simnet` | 导出 `reelback::simnet` | 推荐放在 `[dev-dependencies]`，用虚拟时间复现延迟和丢包，无需打开套接字。 |
 | `derive` | 导出 `#[derive(Replicate)]` | 自动生成 `ComponentSchema` 和 `ReplicateShadow` 编解码实现。 |
 | `verim` | 确定性数值量化 | 需要跨指令集保持位级一致时使用。 |
@@ -30,7 +31,7 @@ reelback = { version = "0.1", features = ["std", "simnet", "derive"] }
 - `reelback-ws` 支持 `ws://` 和 `wss://`，回退时自动将输入冗余度限制为 1。
 - `reelback-webrtc` 通过 `str0m` 提供 ICE-Lite、DTLS 和 SCTP 数据通道，无需 `tokio`。
 - `reelback-steam` 通过 Valve GameNetworkingSockets 和 Steam SDR 接入三通道传输。
-- `reelback-relay` 提供模式 C 中继。运行[同步模式](/reelback/zh-cn/sync/modes-and-presets/)中的中继示例时，在 `[dependencies]` 下加入 `reelback-relay = "0.1"`。
+开启 `relay` 后，从 `reelback::relay` 导入模式 C 类型。
 
 ## 校验预设
 
@@ -40,10 +41,10 @@ reelback = { version = "0.1", features = ["std", "simnet", "derive"] }
 use reelback::prelude::*;
 
 fn main() {
-    let action = RoomPreset::authoritative_action(0xBEEF);
+    let action = AuthoritativePreset::authoritative_action(0xBEEF);
     action.validate().unwrap();
 
-    let arena = RoomPreset::try_arena_rollback(2, 0, 0xCAFE).unwrap();
+    let arena = ArenaRollbackPreset::try_arena_rollback(2, 0, 0xCAFE).unwrap();
     assert_eq!(arena.rollback.player_count, 2);
 
     let relay = RelayPreset::cooperative_relay();

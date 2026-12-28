@@ -72,15 +72,16 @@ struct Slot {
     pos: SpatialPos,
     cell: SpatialPos,
     next: Option<usize>,
+    key_next: Option<usize>,
 }
 
 /// Spatial hash with fixed bucket heads and intrusive chains. Vacant slots reuse the
-/// same link for the free list. The sorted key index makes moves O(log N + bucket length).
-/// Inserts and removals can shift O(N) index entries without moving any other slot.
+/// same link for the free list. A second chain indexes entity keys without shifting slots.
 #[derive(Debug)]
 pub struct SpatialGridInterest {
     config: SpatialGridConfig,
-    index: Vec<(EntityKey, usize)>,
+    index: Vec<Option<usize>>,
+    len: usize,
     slots: Vec<Slot>,
     heads: Vec<Option<usize>>,
     free: Option<usize>,
@@ -97,19 +98,24 @@ impl SpatialGridInterest {
         let mut slots = Vec::new();
         let mut heads = Vec::new();
         let n = config.max_entities;
+        let buckets = n
+            .checked_next_power_of_two()
+            .ok_or(SpatialGridError::CapacityExceeded)?;
         index
-            .try_reserve_exact(n)
+            .try_reserve_exact(buckets)
             .map_err(|_| SpatialGridError::CapacityExceeded)?;
         slots
             .try_reserve_exact(n)
             .map_err(|_| SpatialGridError::CapacityExceeded)?;
         heads
-            .try_reserve_exact(n.max(1))
+            .try_reserve_exact(buckets)
             .map_err(|_| SpatialGridError::CapacityExceeded)?;
-        heads.resize(n.max(1), None);
+        heads.resize(buckets, None);
+        index.resize(buckets, None);
         Ok(Self {
             config,
             index,
+            len: 0,
             slots,
             heads,
             free: None,
@@ -119,21 +125,38 @@ impl SpatialGridInterest {
     /// Number of live positions.
     #[must_use]
     pub fn len(&self) -> usize {
-        self.index.len()
+        self.len
     }
     /// Whether the grid is empty.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.index.is_empty()
+        self.len == 0
     }
 
     fn bucket(&self, cell: SpatialPos) -> usize {
         let hash = (cell.x as u64).wrapping_mul(73856093)
             ^ (cell.y as u64).wrapping_mul(19349663)
             ^ (cell.z as u64).wrapping_mul(83492791);
-        (hash as usize) % self.heads.len()
+        (hash as usize) & (self.heads.len() - 1)
     }
 
+    fn key_bucket(&self, entity: EntityKey) -> usize {
+        (entity.network_id.get().wrapping_mul(0x9e3779b97f4a7c15)
+            ^ u64::from(entity.spawn_incarnation)) as usize
+            & (self.index.len() - 1)
+    }
+    fn find(&self, entity: EntityKey) -> Option<(Option<usize>, usize)> {
+        let mut prev = None;
+        let mut id = (*self.index.get(self.key_bucket(entity))?)?;
+        loop {
+            let slot = self.slots.get(id)?;
+            if slot.entity == entity {
+                return Some((prev, id));
+            }
+            prev = Some(id);
+            id = slot.key_next?;
+        }
+    }
     fn unlink(&mut self, id: usize, old: Slot) {
         let bucket = self.bucket(old.cell);
         let Some(head) = self.heads.get_mut(bucket) else {
@@ -162,9 +185,9 @@ impl SpatialGridInterest {
         let cell = pos.cell(self.config.cell_size);
         let bucket = self.bucket(cell);
         let err = SpatialGridError::CapacityExceeded;
-        let id = match self.index.binary_search_by_key(&entity, |p| p.0) {
-            Ok(i) => {
-                let id = self.index.get(i).ok_or(err)?.1;
+        let key = self.key_bucket(entity);
+        let (id, key_next) = match self.find(entity) {
+            Some((_, id)) => {
                 let old = *self.slots.get(id).ok_or(err)?;
                 self.non_planar -= usize::from(old.pos.y != 0);
                 if old.cell == cell {
@@ -173,9 +196,9 @@ impl SpatialGridInterest {
                     return Ok(());
                 }
                 self.unlink(id, old);
-                id
+                (id, old.key_next)
             }
-            Err(i) => {
+            None => {
                 if self.len() >= self.config.max_entities {
                     return Err(err);
                 }
@@ -185,8 +208,9 @@ impl SpatialGridInterest {
                 } else {
                     self.slots.len()
                 };
-                self.index.insert(i, (entity, id));
-                id
+                self.len += 1;
+                let chain = self.index.get_mut(key).ok_or(err)?;
+                (id, chain.replace(id))
             }
         };
         let head = self.heads.get_mut(bucket).ok_or(err)?;
@@ -195,6 +219,7 @@ impl SpatialGridInterest {
             pos,
             cell,
             next: *head,
+            key_next,
         };
         if let Some(existing) = self.slots.get_mut(id) {
             *existing = slot;
@@ -208,13 +233,21 @@ impl SpatialGridInterest {
 
     /// Frees a slot, returning false for unknown keys.
     pub fn remove_entity(&mut self, entity: EntityKey) -> bool {
-        let Ok(i) = self.index.binary_search_by_key(&entity, |p| p.0) else {
+        let Some((prev, id)) = self.find(entity) else {
             return false;
         };
-        let (_, id) = self.index.remove(i);
         let Some(&old) = self.slots.get(id) else {
             return false;
         };
+        let key = self.key_bucket(entity);
+        if let Some(prev) = prev {
+            if let Some(slot) = self.slots.get_mut(prev) {
+                slot.key_next = old.key_next;
+            }
+        } else if let Some(head) = self.index.get_mut(key) {
+            *head = old.key_next;
+        }
+        self.len -= 1;
         self.unlink(id, old);
         self.non_planar -= usize::from(old.pos.y != 0);
         if let Some(slot) = self.slots.get_mut(id) {

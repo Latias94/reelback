@@ -5,13 +5,12 @@ use alloc::vec::Vec;
 
 use reelback_wire::{
     BitReader, BitWriter, BudgetTracker, ComponentId, EncodeError, SchemaTable, StateEncoding,
-    ValidatedWords, ViewMask,
+    ViewMask,
 };
 
 use crate::identity::{EntityKey, PeerId};
 use crate::timeline::CompletedTick;
 
-use super::shadow::ShadowEntry;
 use super::{HistoryHandle, ReplicationError, ShadowSlot, ShadowTable};
 
 /// Per-peer confirmed baseline state for one `(EntityKey, ComponentId)` pair (ADR-0002, ADR-0004).
@@ -28,8 +27,7 @@ pub struct PeerBaseline {
     /// Replaced (NOT unioned) when `acked_rev` advances OR when a newer same-revision `Full`
     /// record arrives so view demotion -> re-promotion never computes residuals against stale words.
     pub acked_view_mask: ViewMask,
-    /// Projection generation bumped on AOI exit or `BaselineMissing` to reject stale delayed ACKs.
-    pub projection_gen: u64,
+
     /// Monotonic send sequence of the latest acknowledged record for this baseline.
     pub acked_send_seq: u64,
 }
@@ -41,7 +39,7 @@ impl Default for PeerBaseline {
             acked_tick: CompletedTick(0),
             acked_history: None,
             acked_view_mask: ViewMask::NONE,
-            projection_gen: 1,
+
             acked_send_seq: 0,
         }
     }
@@ -64,8 +62,7 @@ pub struct SentRecordMeta {
     pub history: Option<HistoryHandle>,
     /// View mask encoded in this record.
     pub sent_view: ViewMask,
-    /// Projection generation active when this record was encoded.
-    pub projection_gen: u64,
+
     /// True if this record carried a sleeping final-state update.
     pub is_sleeping: bool,
     /// True if this record was encoded as `StateEncoding::Full` (replaces client view mask).
@@ -135,7 +132,7 @@ pub struct PeerReplicationState {
     sleeping_debt: BTreeMap<(EntityKey, ComponentId), u64>,
     batch_ring: Vec<SentBatchSlot>,
     next_batch_id: u32,
-    next_projection_gen: u64,
+
     invalidation_epoch: u64,
     next_send_seq: u64,
 }
@@ -152,7 +149,7 @@ impl PeerReplicationState {
                 .map(|_| SentBatchSlot::default())
                 .collect(),
             next_batch_id: 1,
-            next_projection_gen: 1,
+
             invalidation_epoch: 1,
             next_send_seq: 1,
         }
@@ -200,12 +197,6 @@ impl PeerReplicationState {
         &self.sleeping_debt
     }
 
-    fn alloc_projection_gen(&mut self) -> u64 {
-        let g = self.next_projection_gen.max(1);
-        self.next_projection_gen = g.saturating_add(1);
-        g
-    }
-
     /// Refreshes sleeping final-state debt against `&ShadowTable` for `(entity, component)`.
     pub fn refresh_sleeping_debt(
         &mut self,
@@ -214,12 +205,13 @@ impl PeerReplicationState {
         component: ComponentId,
     ) {
         let key = (entity, component);
-        let hint = self.baselines.get(&key).and_then(|e| e.shadow_slot);
+        let baseline = self.baselines.get(&key);
+        let hint = baseline.and_then(|e| e.shadow_slot);
         let Some((_, entry)) = shadow.resolve_entry(entity, component, hint) else {
             self.sleeping_debt.remove(&key);
             return;
         };
-        let acked_rev = self.baselines.get(&key).map_or(0, |e| e.baseline.acked_rev);
+        let acked_rev = baseline.map_or(0, |e| e.baseline.acked_rev);
         if entry.is_sleeping && entry.sleep_enter_rev > acked_rev {
             self.sleeping_debt.insert(key, entry.sleep_enter_rev);
         } else if !entry.is_sleeping || acked_rev >= entry.sleep_enter_rev {
@@ -227,143 +219,67 @@ impl PeerReplicationState {
         }
     }
 
-    /// A rate cap must never delay baseline repair, a view transition or a sleep fence.
-    pub(crate) fn requires_immediate_send(
+    pub(super) fn commit_sleep_debt(&mut self, record: &ResolvedRecord) {
+        let key = (record.entity, record.component);
+        if let Some(rev) = record.sleep_rev {
+            self.sleeping_debt.insert(key, rev);
+        } else if !self.sleeping_debt.is_empty() {
+            self.sleeping_debt.remove(&key);
+        }
+    }
+
+    pub(super) fn resolve_record(
         &self,
         shadow: &ShadowTable,
         entity: EntityKey,
         component: ComponentId,
         view: ViewMask,
-    ) -> bool {
-        if self.requires_deficit_bypass(shadow, entity, component, view) {
-            return true;
+    ) -> Option<ResolvedRecord> {
+        if view == ViewMask::NONE {
+            return None;
         }
-        let Some(entry) = self.baselines.get(&(entity, component)) else {
-            return true;
+        let key = (entity, component);
+        let entry = self.baselines.get(&key);
+        let (slot, state) =
+            shadow.resolve_entry(entity, component, entry.and_then(|e| e.shadow_slot))?;
+        let base = entry.map(|e| e.baseline);
+        let urgency = if entry.is_none_or(|e| {
+            e.baseline.acked_history.is_none()
+                || !e.covers_view(view)
+                || (state.is_sleeping && state.sleep_enter_rev > e.baseline.acked_rev)
+        }) {
+            RecordUrgency::CriticalFence
+        } else if base.is_some_and(|b| state.has_changes_for_view(view, b.acked_rev))
+            || self.sleeping_debt.contains_key(&key)
+        {
+            RecordUrgency::Normal
+        } else {
+            return None;
         };
-        let Some(handle) = entry.baseline.acked_history else {
-            return true;
-        };
-        shadow
-            .resolve_entry(entity, component, entry.shadow_slot)
-            .is_none_or(|(_, state)| state.lookup_history(handle).is_none())
+        Some(ResolvedRecord {
+            entity,
+            component,
+            view,
+            slot,
+            base,
+            urgency,
+            sleep_rev: state
+                .is_sleeping
+                .then_some(state.sleep_enter_rev)
+                .filter(|&rev| rev > base.map_or(0, |b| b.acked_rev)),
+        })
     }
-
-    /// Urgent state transitions that bypass token-bucket egress deficits (initial baseline,
-    /// explicit `BaselineMissing` repair, view promotion, and sleep final-state fences).
-    ///
-    /// Unlike [`Self::requires_immediate_send`], routine 16-tick `ShadowTable` history aging does
-    /// NOT bypass hard bandwidth caps so ultra-low-budget rooms stay strictly bounded and simply
-    /// transmit a `Full` update once tokens refill.
-    pub(crate) fn requires_deficit_bypass(
-        &self,
-        shadow: &ShadowTable,
-        entity: EntityKey,
-        component: ComponentId,
-        view: ViewMask,
-    ) -> bool {
-        let Some(entry) = self.baselines.get(&(entity, component)) else {
-            return true;
-        };
-        let base = entry.baseline;
-        if base.acked_history.is_none() || !entry.covers_view(view) {
-            return true;
-        }
-        shadow
-            .resolve_entry(entity, component, entry.shadow_slot)
-            .is_some_and(|(_, state)| state.is_sleeping && state.sleep_enter_rev > base.acked_rev)
-    }
-
-    /// Returns whether `(entity, component)` needs transmission under `current_view` (due to
-    /// dirty fields, view promotion, missing/invalidated baseline, or unacknowledged sleeping final state).
-    #[inline]
-    #[must_use]
+    /// Whether this observer requires a new projection.
     pub fn needs_send(
         &self,
         shadow: &ShadowTable,
         entity: EntityKey,
         component: ComponentId,
-        current_view: ViewMask,
+        view: ViewMask,
     ) -> bool {
-        if current_view == ViewMask::NONE {
-            return false;
-        }
-        let key = (entity, component);
-        if !self.sleeping_debt.is_empty() && self.sleeping_debt.contains_key(&key) {
-            return true;
-        }
-        let Some(base_entry) = self.baselines.get(&key) else {
-            return shadow.slot_of(entity, component).is_some();
-        };
-        let base = &base_entry.baseline;
-        if base.acked_history.is_none() {
-            return shadow
-                .resolve_entry(entity, component, base_entry.shadow_slot)
-                .is_some();
-        }
-        if !base_entry.covers_view(current_view) {
-            return true;
-        }
-        let Some((_, shadow_entry)) =
-            shadow.resolve_entry(entity, component, base_entry.shadow_slot)
-        else {
-            return false;
-        };
-        shadow_entry.has_changes_for_view(current_view, base.acked_rev)
+        self.resolve_record(shadow, entity, component, view)
+            .is_some()
     }
-
-    /// Checks whether `(entity, component)` needs transmission and, if so, encodes it directly
-    /// into `writer` in a single `baselines` lookup and `O(1)` cached [`ShadowSlot`] dereference.
-    ///
-    /// Returns `Ok(None)` without touching `writer` when the peer's baseline is already up to date.
-    #[inline]
-    pub fn encode_if_needed_for_peer(
-        &self,
-        shadow: &ShadowTable,
-        schemas: &SchemaTable,
-        entity: EntityKey,
-        component: ComponentId,
-        current_view: ViewMask,
-        writer: &mut BitWriter<'_>,
-    ) -> Result<Option<(StateEncoding, SentRecordMeta)>, ReplicationError> {
-        if current_view == ViewMask::NONE {
-            return Ok(None);
-        }
-        let key = (entity, component);
-        let has_sleep_debt =
-            !self.sleeping_debt.is_empty() && self.sleeping_debt.contains_key(&key);
-        let base_entry = self.baselines.get(&key);
-        let hint = base_entry.and_then(|e| e.shadow_slot);
-        let Ok((slot, shadow_entry, words)) =
-            shadow.resolve_for_tick(entity, component, CompletedTick(u64::MAX), hint)
-        else {
-            return Ok(None);
-        };
-
-        if !has_sleep_debt
-            && let Some(be) = base_entry
-            && be.baseline.acked_history.is_some()
-            && be.covers_view(current_view)
-            && !shadow_entry.has_changes_for_view(current_view, be.baseline.acked_rev)
-        {
-            return Ok(None);
-        }
-
-        self.encode_resolved_for_peer(
-            words,
-            schemas,
-            entity,
-            component,
-            slot,
-            shadow_entry,
-            base_entry.map(|e| &e.baseline),
-            false,
-            current_view,
-            writer,
-        )
-        .map(Some)
-    }
-
     /// Encodes one component record for this peer using strictly immutable `&ShadowTable`.
     ///
     /// Automatically selects `Delta` delta when the peer's generational baseline is still
@@ -378,70 +294,54 @@ impl PeerReplicationState {
         current_view: ViewMask,
         writer: &mut BitWriter<'_>,
     ) -> Result<(StateEncoding, SentRecordMeta), ReplicationError> {
+        let entry = self.baselines.get(&(entity, component));
+        let slot = shadow
+            .resolve_entry(entity, component, entry.and_then(|e| e.shadow_slot))
+            .ok_or(ReplicationError::MissingShadowEntry)?
+            .0;
         self.encode_at(
             shadow,
             schemas,
-            entity,
-            component,
-            current_view,
+            ResolvedRecord {
+                entity,
+                component,
+                view: current_view,
+                slot,
+                base: entry.map(|e| e.baseline),
+                urgency: RecordUrgency::Normal,
+                sleep_rev: None,
+            },
             CompletedTick(u64::MAX),
             false,
             writer,
         )
     }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn encode_at(
+    pub(super) fn encode_at(
         &self,
         shadow: &ShadowTable,
         schemas: &SchemaTable,
-        entity: EntityKey,
-        component: ComponentId,
-        current_view: ViewMask,
+        record: ResolvedRecord,
         tick: CompletedTick,
         force_full: bool,
         writer: &mut BitWriter<'_>,
     ) -> Result<(StateEncoding, SentRecordMeta), ReplicationError> {
-        if current_view == ViewMask::NONE {
-            return Err(ReplicationError::Encode(EncodeError::InvalidSchema));
-        }
-        let key = (entity, component);
-        let base_entry = self.baselines.get(&key);
-        let hint = base_entry.and_then(|e| e.shadow_slot);
-        let (slot, shadow_entry, words) = shadow.resolve_for_tick(entity, component, tick, hint)?;
-        self.encode_resolved_for_peer(
-            words,
-            schemas,
+        let ResolvedRecord {
             entity,
             component,
+            view: current_view,
             slot,
-            shadow_entry,
-            base_entry.map(|e| &e.baseline),
-            force_full,
-            current_view,
-            writer,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    #[inline]
-    fn encode_resolved_for_peer(
-        &self,
-        current_words: ValidatedWords<'_>,
-        schemas: &SchemaTable,
-        entity: EntityKey,
-        component: ComponentId,
-        slot: ShadowSlot,
-        shadow_entry: &ShadowEntry,
-        base: Option<&PeerBaseline>,
-        force_full: bool,
-        current_view: ViewMask,
-        writer: &mut BitWriter<'_>,
-    ) -> Result<(StateEncoding, SentRecordMeta), ReplicationError> {
+            base,
+            ..
+        } = record;
+        if current_view == ViewMask::NONE {
+            return Err(EncodeError::InvalidSchema.into());
+        }
+        let (slot, shadow_entry, current_words) =
+            shadow.resolve_for_tick(entity, component, tick, Some(slot))?;
         let schema = schemas
             .get(component)
             .ok_or(ReplicationError::UnknownSchema(component))?;
-        let proj_gen = base.map_or(self.next_projection_gen, |b| b.projection_gen);
+
         let maybe_base = base
             .filter(|b| !force_full && b.acked_view_mask != ViewMask::NONE && b.acked_rev != 0)
             .and_then(|b| {
@@ -473,7 +373,7 @@ impl PeerReplicationState {
             tick: shadow_entry.latest_tick,
             history: shadow_entry.latest_handle,
             sent_view: current_view,
-            projection_gen: proj_gen,
+
             is_sleeping: shadow_entry.is_sleeping,
             is_full: matches!(encoding, StateEncoding::Full),
             encode_epoch: self.invalidation_epoch,
@@ -567,10 +467,6 @@ impl PeerReplicationState {
                     self.baselines
                         .entry((rec.entity, rec.component))
                         .or_insert_with(|| PeerBaselineEntry {
-                            baseline: PeerBaseline {
-                                projection_gen: rec.projection_gen,
-                                ..PeerBaseline::default()
-                            },
                             shadow_slot: rec.shadow_slot,
                             ..PeerBaselineEntry::default()
                         })
@@ -629,7 +525,7 @@ impl PeerReplicationState {
                 entry.acked_tick = rec.tick;
                 entry.acked_history = rec.history;
                 entry.acked_view_mask = safe_view;
-                entry.projection_gen = rec.projection_gen;
+
                 changed = true;
             } else if rec.rev == entry.acked_rev {
                 if rec.is_full {
@@ -640,7 +536,7 @@ impl PeerReplicationState {
                         entry.acked_history = rec.history;
                         // A newer same-rev Full overwrote hidden fields on the client -> REPLACE view mask!
                         entry.acked_view_mask = safe_view;
-                        entry.projection_gen = rec.projection_gen;
+
                         changed = true;
                     }
                 } else if rec.send_seq > entry.acked_send_seq {
@@ -650,7 +546,7 @@ impl PeerReplicationState {
                     // while stale out-of-order ACKs (`send_seq <= acked_send_seq`) never re-widen.
                     if entry.acked_view_mask != safe_view {
                         entry.acked_view_mask = safe_view;
-                        entry.projection_gen = rec.projection_gen;
+
                         changed = true;
                     }
                 }
@@ -681,12 +577,10 @@ impl PeerReplicationState {
                 }
             }
         }
-        let next_gen = self.alloc_projection_gen();
         if let Some(entry) = self.baselines.get_mut(&(entity, component)) {
             entry.acked_observer_view = None;
             entry.baseline.acked_history = None;
             entry.baseline.acked_view_mask = ViewMask::NONE;
-            entry.baseline.projection_gen = next_gen;
         }
     }
 
@@ -702,20 +596,28 @@ impl PeerReplicationState {
                 }
             }
         }
-        let _ = self.alloc_projection_gen();
         let range = (entity, ComponentId(0))..=(entity, ComponentId(u64::MAX));
-        let base_keys: Vec<(EntityKey, ComponentId)> = self
-            .baselines
-            .range(range.clone())
-            .map(|(&k, _)| k)
-            .collect();
-        for k in base_keys {
-            self.baselines.remove(&k);
+
+        while let Some((&key, _)) = self.baselines.range(range.clone()).next() {
+            self.baselines.remove(&key);
         }
-        let debt_keys: Vec<(EntityKey, ComponentId)> =
-            self.sleeping_debt.range(range).map(|(&k, _)| k).collect();
-        for k in debt_keys {
-            self.sleeping_debt.remove(&k);
+        while let Some((&key, _)) = self.sleeping_debt.range(range.clone()).next() {
+            self.sleeping_debt.remove(&key);
         }
     }
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum RecordUrgency {
+    CriticalFence,
+    Normal,
+}
+#[derive(Debug, Clone, Copy)]
+pub(super) struct ResolvedRecord {
+    pub entity: EntityKey,
+    pub component: ComponentId,
+    pub view: ViewMask,
+    pub slot: ShadowSlot,
+    pub base: Option<PeerBaseline>,
+    pub urgency: RecordUrgency,
+    pub sleep_rev: Option<u64>,
 }

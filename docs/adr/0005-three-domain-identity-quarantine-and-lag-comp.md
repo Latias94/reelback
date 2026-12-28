@@ -14,11 +14,14 @@
   vehicles, and narrowing 100 km ray origins to `f32` causes millimeter-scale miss errors.
 
 ## Decision Outcome
-1. **Three Scoped Identity Domains & Branch-Stable `SpawnKey`**:
+1. **Three Scoped Identity Domains**:
    - Global `EntityKey { network_id: NonZeroU64, spawn_incarnation: u32 }`.
    - Temporal `AuthorityBinding { entity: EntityKey, owner: PeerId, authority_epoch: u32, effective_tick: BeforeFrame }`.
-   - Per-peer `PeerProjection { session: SessionId, entity: EntityKey, visibility_epoch: u32, projection_epoch: u32, slot: SessionEntitySlot }` (Lane 2 assigns compact 14-bit `SessionEntitySlot` + 4-bit generation, cutting per-record Lane 0 header overhead from ~180b to ~20–28b).
-   - Predictive spawning uses branch-stable `SpawnKey { owner_session, input_command_id, emitter_id, emission_ordinal, archetype_schema_id }` with deterministic tick-based expiry (never wall-clock timeouts).
+   - Each peer's `ScopedEntities` tracks the structural `ScopeId`, view and spawn generation.
+     Lane 2 assigns a `SessionEntitySlot` with a 14-bit index and 4-bit generation. On Lane 0,
+     bit 23 of each `0x54` record selects an inline entity key and spawn generation if no slot
+     is available. Other records in the same datagram keep their slots.
+   - Predictive spawning uses a host-owned branch-stable key with deterministic tick-based expiry (never wall-clock timeouts).
 2. **AOI Dual-Radius Hysteresis, Island Atomic Scope & Zero-Phantom-Wall Quarantine**:
    - Server AOI applies dual-radius hysteresis (`exit >= 1.25 * enter`) and keeps coupled contact
      islands, parent hierarchies, and `CharacterVirtual` support platforms atomic in scope.
@@ -37,7 +40,7 @@
      and queried via lazy per-interval swept `[T, T+1]` `Bvh4Tree3d` with `f64` ray-origin rebasing
      (or `baryx::cast_ray_f64_all_targets` for integer-tick world queries).
    - Articulated/skeletal hitbox sampling uses wall-clock stride `<= 33 ms` plus mandatory keyframes
-     on posture/melee state transitions. Optional `LagCompVetoPolicy` supports Favor-the-Defender
+     on posture/melee state transitions. Host-side hit validation supports Favor-the-Defender
      overrides.
 
 ## Consequences & Trade-offs

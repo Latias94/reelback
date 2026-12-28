@@ -5,7 +5,7 @@ description: Off-ring pre-plan rescue, digest_interval tuning, and zero-wake Mod
 
 ## Single History Ownership & Transactional Rescue
 
-`RollbackSession` owns the snapshot ring, frame/generation tags, and the four-stage
+`DeterministicSession` owns the snapshot ring, frame/generation tags, and the four-stage
 `VerificationFrontier` (`received -> materialized -> reconciled -> committed`). Your host engine
 owns the live world and implements `RollbackBackend`.
 
@@ -20,10 +20,10 @@ For a runnable example of replay recording and keyframe lookup, see [Host integr
 
 Hashing every single frame with BLAKE3 is optional:
 
-- `digest_interval = 1`: hash every settled frame (exact single-frame Mode A forensics).
-- `digest_interval = 8` hashes every eighth settled frame. Replay the first divergent interval with
-  `digest_interval = 1` to identify the frame.
-- `digest_interval = 0` disables periodic hashing.
+- `digest_interval = NonZeroU32::new(1)`: hash every settled frame (exact single-frame Mode A forensics).
+- `digest_interval = NonZeroU32::new(8)` hashes every eighth settled frame. Replay the first divergent interval with
+  `digest_interval = NonZeroU32::new(1)` to identify the frame.
+- `digest_interval = None` disables periodic hashing.
 
 ## Mode B Three-Zone Reconciliation
 

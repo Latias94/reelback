@@ -2,9 +2,8 @@
 
 use libfuzzer_sys::fuzz_target;
 use reelback_core::{
-    CompletedTick, DecodedRecordAction, EntityKey, NetworkEntityId, RecordApplyOutcome,
-    SessionEntitySlot, StateBatchDecodeScratch, StateBatchSink,
-    decode_compact_state_batch_datagram, decode_state_batch_datagram,
+    EntityKey, NetworkEntityId, RecordApplyOutcome, SessionEntitySlot, StateBatchDecodeScratch,
+    StateBatchSink, decode_compact_state_batch_datagram,
 };
 use reelback_wire::{
     BudgetTracker, ComponentId, ComponentSchema, DecodeBudget, DyadicAxisConfig, FieldDesc,
@@ -49,18 +48,7 @@ impl StateBatchSink for FuzzSink {
         true
     }
 
-    fn on_record(
-        &mut self,
-        _batch_id: u32,
-        _entity: EntityKey,
-        _spawn_gen: u64,
-        _component: ComponentId,
-        _record_rev: u64,
-        _view: ViewMask,
-        _tick: CompletedTick,
-        _action: DecodedRecordAction,
-        _decoded_words: &[u32],
-    ) -> RecordApplyOutcome {
+    fn on_record(&mut self, _: reelback_core::DecodedRecord<'_>) -> RecordApplyOutcome {
         self.invocations += 1;
         RecordApplyOutcome::Applied
     }
@@ -94,20 +82,6 @@ fuzz_target!(|data: &[u8]| {
         assert_eq!(
             sink.invocations, 0,
             "compact batch decode must be atomic on error"
-        );
-    }
-
-    let mut sink2 = FuzzSink {
-        word_count,
-        invocations: 0,
-    };
-    let mut budget2 = BudgetTracker::new(DecodeBudget::default());
-    let res_full =
-        decode_state_batch_datagram(&schemas, data, &mut budget2, &mut scratch, &mut sink2);
-    if res_full.is_err() {
-        assert_eq!(
-            sink2.invocations, 0,
-            "full batch decode must be atomic on error"
         );
     }
 });

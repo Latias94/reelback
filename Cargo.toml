@@ -109,6 +109,7 @@ all-features = true
 rustdoc-args = ["--cfg", "docsrs"]
 
 [features]
+relay = ["dep:reelback-relay"]
 default = ["std"]
 std = [
     "reelback-wire/std",
@@ -127,6 +128,7 @@ baryx-character = ["reelback-baryx?/character"]
 baryx-vehicle = ["baryx-3d", "reelback-baryx/vehicle"]
 
 [dependencies]
+reelback-relay = { workspace = true, optional = true }
 reelback-wire = { workspace = true }
 reelback-core = { workspace = true }
 reelback-simnet = { workspace = true, optional = true }

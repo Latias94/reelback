@@ -1,5 +1,5 @@
 //! Apples-to-apples Mode A Rollback Comparative Benchmark:
-//! `reelback` (`RollbackSession` + `BaryxHost3d` CoW zero-alloc slot reuse) vs
+//! `reelback` (`DeterministicSession` + `BaryxHost3d` CoW zero-alloc slot reuse) vs
 //! `ggrs 0.13` (`SyncTestSession` driving the exact same 64-body `baryx-3d` physics world):
 //!   1. `ggrs_0_13_binary_snapshot` — canonical serialized `Vec<u8>` snapshot pattern (when physics
 //!      worlds don't implement cheap `Clone`)
@@ -18,11 +18,11 @@ use baryx_3d::{
     Sphere3d, Vec3, World3d, World3dSnapshot,
 };
 use ggrs::{Config, GgrsRequest, SessionBuilder};
-use reelback::RoomPreset;
+use reelback::ArenaRollbackPreset;
 use reelback_baryx::{BaryxCapacityParity, BaryxHost3d, BaryxSimDriver3d};
 use reelback_core::{
-    BeforeFrame, EntityKey, NetworkEntityId, NoopTelemetrySink, RepeatLastInputPredictor,
-    RollbackBackend, RollbackSession,
+    BeforeFrame, DeterministicSession, EntityKey, NetworkEntityId, NoopTelemetrySink,
+    RepeatLastInputPredictor, RollbackBackend,
 };
 use reelback_stress::{BenchRunner, BenchSpec};
 use serde::{Deserialize, Serialize};
@@ -234,8 +234,16 @@ fn build_reelback_64_host() -> BaryxHost3d<ReelbackCompareDriver> {
     })
     .unwrap();
     for t in 0..10u64 {
-        host.step(BeforeFrame(t), &[RollbackInput::default(); 2])
-            .unwrap();
+        host.step(
+            BeforeFrame(t),
+            &[RollbackInput::default(); 2],
+            &mut reelback_core::StepContext::new(
+                BeforeFrame(t),
+                reelback_core::SimulationPass::Live,
+                &mut Default::default(),
+            ),
+        )
+        .unwrap();
     }
     host
 }
@@ -472,17 +480,20 @@ fn main() {
     // Bench B: Full 7-Frame Rollback + 1 New Frame (= 8 physics steps total, 1:1 identical work
     // to GGRS `SyncTestSession` with `check_distance = 7`!) on the exact same 64-body world.
     {
-        let mut preset = RoomPreset::try_arena_rollback(2, 0, 0xCAFE_1234).unwrap();
+        let mut preset = ArenaRollbackPreset::try_arena_rollback(2, 0, 0xCAFE_1234).unwrap();
         preset.rollback.initial_input_delay = 0;
         let mut host = build_reelback_64_host();
-        let mut sess: RollbackSession<_, _, ()> =
-            RollbackSession::new(preset.rollback, RollbackInput::default()).unwrap();
-        sess.initialize_from_host(&mut host).unwrap();
+        let mut sess: DeterministicSession<_, _, ()> =
+            DeterministicSession::new(preset.rollback, RollbackInput::default()).unwrap();
+        sess.initialize(&mut host, preset.match_seed).unwrap();
         let pred = RepeatLastInputPredictor;
         let mut sink = NoopTelemetrySink;
-        let init_frames: Vec<BeforeFrame> = sess.local_sent_history().keys().copied().collect();
+        let init_frames: Vec<BeforeFrame> = (0..u64::from(sess.input_delay()))
+            .map(BeforeFrame)
+            .collect();
         for f in init_frames {
-            sess.receive_remote_input(1, f, RollbackInput::default());
+            sess.receive_remote_input(1, f, RollbackInput::default())
+                .unwrap();
         }
         // Build a steady 7-frame speculative prediction lead ahead of confirmed remote input.
         for _ in 0..7u64 {
@@ -513,7 +524,8 @@ fn main() {
                         fx: -25 * toggle,
                         fz: 20 * toggle,
                     },
-                );
+                )
+                .unwrap();
                 let _ = sess
                     .submit_local_input(RollbackInput {
                         fx: 30 * toggle,
@@ -540,18 +552,21 @@ fn main() {
             "64b | 1 restore + 7 resim + 1 advance (digest_interval=0, max-FPS)",
         ),
     ] {
-        let mut preset = RoomPreset::try_arena_rollback(2, 0, 0xCAFE_1234).unwrap();
+        let mut preset = ArenaRollbackPreset::try_arena_rollback(2, 0, 0xCAFE_1234).unwrap();
         preset.rollback.initial_input_delay = 0;
-        preset.rollback.digest_interval = interval;
+        preset.rollback.digest_interval = std::num::NonZeroU32::new(interval);
         let mut host = build_reelback_64_host();
-        let mut sess: RollbackSession<_, _, ()> =
-            RollbackSession::new(preset.rollback, RollbackInput::default()).unwrap();
-        sess.initialize_from_host(&mut host).unwrap();
+        let mut sess: DeterministicSession<_, _, ()> =
+            DeterministicSession::new(preset.rollback, RollbackInput::default()).unwrap();
+        sess.initialize(&mut host, preset.match_seed).unwrap();
         let pred = RepeatLastInputPredictor;
         let mut sink = NoopTelemetrySink;
-        let init_frames: Vec<BeforeFrame> = sess.local_sent_history().keys().copied().collect();
+        let init_frames: Vec<BeforeFrame> = (0..u64::from(sess.input_delay()))
+            .map(BeforeFrame)
+            .collect();
         for f in init_frames {
-            sess.receive_remote_input(1, f, RollbackInput::default());
+            sess.receive_remote_input(1, f, RollbackInput::default())
+                .unwrap();
         }
         for _ in 0..7u64 {
             let _ = sess
@@ -579,7 +594,8 @@ fn main() {
                         fx: -25 * toggle,
                         fz: 20 * toggle,
                     },
-                );
+                )
+                .unwrap();
                 let _ = sess
                     .submit_local_input(RollbackInput {
                         fx: 30 * toggle,

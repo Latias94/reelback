@@ -21,7 +21,7 @@ use reelback::core::{
     PeerReplicationState, PollBudget, PriorityAccumulator, PriorityCandidate, ReconcileKinematics,
     RecordApplyOutcome, RepeatLastInputPredictor, RollbackBackend, RollbackConfig, ScopedEntities,
     SequentialAuthHook, ServerRoom, ServerRoomConfig, ShadowTable, SnapshotInterpolationBuffer,
-    StateBatchDecodeScratch, StateBatchSink, Timestamp, decode_state_batch_datagram,
+    StateBatchDecodeScratch, StateBatchSink, Timestamp, decode_compact_state_batch_datagram,
 };
 use reelback::wire::{
     BitReader, BitWriter, BudgetTracker, ComponentSchema, DecodeBudget, DyadicAxisConfig,
@@ -392,7 +392,7 @@ fn check_baryx3d_warm_cow_and_sleeping_reconcile_zero_alloc() {
 
 fn check_spatial_grid_zero_alloc() {
     use reelback::core::DualRadiusInterest;
-    use reelback::{SpatialGridConfig, SpatialGridInterest, SpatialPos};
+    use reelback::core::{SpatialGridConfig, SpatialGridInterest, SpatialPos};
     let mut grid = SpatialGridInterest::new(SpatialGridConfig {
         cell_size: 10,
         max_entities: 64,
@@ -466,7 +466,7 @@ fn check_iris_fanout_warm_zero_alloc() {
     let bid = peer.record_sent_batch_slice(&batch_metas).unwrap();
     assert_eq!(peer.on_state_ack(bid, u64::MAX), 64);
 
-    // Steady-state Iris fanout loop (upsert + encode_if_needed_for_peer + record_sent_batch_slice + on_state_ack)
+    // Steady-state Iris fanout loop (upsert + needs_send + encode_component_for_peer + record_sent_batch_slice + on_state_ack)
     // MUST perform strictly 0 heap allocations!
     let (_, allocs, bytes) = measure_allocs(|| {
         for tick in 1..=32u64 {
@@ -495,17 +495,17 @@ fn check_iris_fanout_warm_zero_alloc() {
             batch_metas.clear();
             for &e in &entities {
                 let mut w = BitWriter::new(&mut scratch_buf);
-                if let Some((_, meta)) = peer
-                    .encode_if_needed_for_peer(
-                        &shadow,
-                        &table,
-                        e,
-                        comp_id,
-                        ViewMask::PUBLIC,
-                        &mut w,
-                    )
-                    .unwrap()
-                {
+                if peer.needs_send(&shadow, e, comp_id, ViewMask::PUBLIC) {
+                    let (_, meta) = peer
+                        .encode_component_for_peer(
+                            &shadow,
+                            &table,
+                            e,
+                            comp_id,
+                            ViewMask::PUBLIC,
+                            &mut w,
+                        )
+                        .unwrap();
                     let _ = w.finish().unwrap();
                     batch_metas.push(meta);
                 }
@@ -549,18 +549,15 @@ impl StateBatchSink for WarmZeroAllocDecodeSink {
         }
     }
 
-    fn on_record(
-        &mut self,
-        _batch_id: u32,
-        entity: EntityKey,
-        _spawn_gen: u64,
-        component: reelback::wire::ComponentId,
-        record_rev: u64,
-        _view: ViewMask,
-        _tick: CompletedTick,
-        action: DecodedRecordAction,
-        decoded_words: &[u32],
-    ) -> RecordApplyOutcome {
+    fn on_record(&mut self, record: reelback::core::DecodedRecord<'_>) -> RecordApplyOutcome {
+        let reelback::core::DecodedRecord {
+            entity,
+            component,
+            record_rev,
+            action,
+            decoded_words,
+            ..
+        } = record;
         if let DecodedRecordAction::Applied(_) = action
             && let Some((rev, slot)) = self.baselines.get_mut(&(entity, component))
         {
@@ -635,23 +632,31 @@ fn check_m4_priority_packer_decode_and_interp_zero_alloc() {
         );
     }
     let warm_summary = packer
-        .pack_for_peer(
-            &shadow,
-            &table,
-            &mut peer,
-            &mut priority,
-            &candidates,
-            CompletedTick(0),
-            2560,
+        .prepare(
+            reelback::core::PackRequest {
+                shadow: &shadow,
+                schemas: &table,
+                peer: &peer,
+                priority: &priority,
+                candidates: &candidates,
+                scoped: None,
+                tick: CompletedTick(0),
+                mtu: 2560,
+                pack_budget_bytes: 2560,
+                policy: &|_, _| (0, 1),
+            },
             &mut datagram,
-            |_, _, _| {},
         )
+        .and_then(|summary| {
+            packer.commit(&mut peer, &mut priority)?;
+            Ok(summary)
+        })
         .unwrap();
     assert_eq!(warm_summary.record_count, 32);
     assert_eq!(peer.on_state_ack(warm_summary.batch_id, u64::MAX), 32);
 
     // Steady-state M4 loop: sync_visible + upsert + PriorityAccumulator + MtuStateDatagramPacker
-    // + decode_state_batch_datagram + on_state_ack + SnapshotInterpolationBuffer MUST perform 0 allocs!
+    // + decode_compact_state_batch_datagram + on_state_ack + SnapshotInterpolationBuffer MUST perform 0 allocs!
     let (_, allocs, bytes) = measure_allocs(|| {
         for tick in 1..=24u64 {
             scoped.sync_visible(&visible);
@@ -674,26 +679,35 @@ fn check_m4_priority_packer_decode_and_interp_zero_alloc() {
                     .unwrap();
             }
             let summary = packer
-                .pack_for_peer(
-                    &shadow,
-                    &table,
-                    &mut peer,
-                    &mut priority,
-                    &candidates,
-                    CompletedTick(tick),
-                    280, // tight MTU: forces continuous deferred_count > 0 every tick!
+                .prepare(
+                    reelback::core::PackRequest {
+                        shadow: &shadow,
+                        schemas: &table,
+                        peer: &peer,
+                        priority: &priority,
+                        candidates: &candidates,
+                        scoped: None,
+                        tick: CompletedTick(tick),
+                        mtu: 180,
+                        pack_budget_bytes: 180,
+                        policy: &|_, _| (0, 1),
+                    }, // tight MTU: forces continuous deferred_count > 0 every tick!
                     &mut datagram,
-                    |_, _, _| {},
                 )
+                .and_then(|summary| {
+                    packer.commit(&mut peer, &mut priority)?;
+                    Ok(summary)
+                })
                 .unwrap();
             assert!(summary.record_count > 0 && summary.deferred_count > 0);
             let mut budget = BudgetTracker::new(DecodeBudget::default());
             sink.applied_count = 0;
-            let (hdr, mask) = decode_state_batch_datagram(
+            let (hdr, mask) = decode_compact_state_batch_datagram(
                 &table,
                 &datagram[..summary.bytes_written],
                 &mut budget,
                 &mut decode_scratch,
+                |_| None,
                 &mut sink,
             )
             .unwrap();
@@ -820,7 +834,7 @@ fn check_rollback_session_warm_advance_and_reconcile_alloc_budget() {
 }
 
 fn check_room_warm_empty_poll_and_tick_alloc_budget(
-    egress_budget: Option<reelback::EgressBudgetConfig>,
+    egress_budget: Option<reelback::core::EgressBudgetConfig>,
 ) {
     let schema = ComponentSchema::new("HotTransform", 1, &HOT_SCHEMA_FIELDS).unwrap();
     let comp_id = schema.id();
@@ -865,7 +879,7 @@ fn check_room_warm_empty_poll_and_tick_alloc_budget(
     server
         .upsert_component(e1, comp_id, CompletedTick(1), &w, false)
         .unwrap();
-    server.set_min_send_interval(e1, comp_id, 64);
+    server.entity_meta().set_entity_min_send_interval(e1, 64);
     // Warm spawn + ACK + clean baseline.
     for tick in 1..=4u64 {
         let now = Timestamp::from_millis(16 + tick * 16);
@@ -974,7 +988,7 @@ fn all_hot_paths_are_zero_allocation() {
     check_confirmed_effect_drain();
     check_room_warm_empty_poll_and_tick_alloc_budget(None);
     check_room_warm_empty_poll_and_tick_alloc_budget(Some(
-        reelback::EgressBudgetConfig::cloud_wan(2_000_000),
+        reelback::core::EgressBudgetConfig::cloud_wan(2_000_000),
     ));
 }
 

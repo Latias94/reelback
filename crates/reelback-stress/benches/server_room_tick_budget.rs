@@ -10,7 +10,7 @@
 
 use std::time::Instant;
 
-use reelback::RoomPreset;
+use reelback::AuthoritativePreset;
 use reelback_core::{
     ClientRoom, CompletedTick, DistanceSendRatePolicy, DualRadiusInterest, EntityKey,
     InMemoryConfig, InMemoryServerDriver, NetDbgBitProfiler, NetworkEntityId, PollBudget,
@@ -92,7 +92,7 @@ fn bench_ccu(
     let mut schemas = SchemaTable::new();
     schemas.register(schema).unwrap();
 
-    let preset = RoomPreset::authoritative_action(0xC0DE);
+    let preset = AuthoritativePreset::authoritative_action(0xC0DE);
     let mut srv_cfg = preset.server_room_config();
     srv_cfg.max_lifecycle_cmds_per_tick = 128;
     srv_cfg.parallel_peer_threshold = usize::MAX;

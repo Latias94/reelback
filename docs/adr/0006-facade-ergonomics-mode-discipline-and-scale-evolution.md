@@ -23,10 +23,10 @@
 
 ## Decision Outcome
 1. **Preset-First Facade Encapsulation**:
-   - The root `reelback` crate MUST expose concise, opinionated preset entrypoints (e.g.
-     `RoomPreset::arena_rollback()`, `RoomPreset::authoritative_action()`) that wire defaults for
-     clock loops, input delay, redundancy clamping, reconciliation thresholds, and quarantine
-     reclaim, hiding low-level kernel plumbing behind a small high-level surface.
+   - `ArenaRollbackPreset` validates rollback history, clock dilation and input delay together.
+     `AuthoritativePreset` supplies the server AOI and egress policy, plus client prediction,
+     reconciliation, clock and input redundancy. The host controls quarantine reclamation.
+     The `relay` feature exposes `reelback_relay::RelayPreset` for Mode C.
    - Power users and engine integrators retain direct access to `reelback::core` and
      `reelback::wire` primitives without forcing gameplay code to hand-assemble them.
 2. **End-to-End Orchestration & Seam Verification**:

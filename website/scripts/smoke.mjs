@@ -63,12 +63,12 @@ assert.equal(api.set_network_params(120, 5, 340), 1);
 for (let t = 0; t < 160; t++) {
   assert.equal(api.step_scene(), 1);
   if (t === 60) assert.equal(api.trigger_teleport(), 1);
-  if (t === 85) assert.equal(api.trigger_baseline_evict(), 1);
+  if (t === 85) assert.equal(api.trigger_baseline_resync(), 1);
 }
 assertRenderFinite();
 assert.equal(api.get_tick(), 160);
 assert(api.get_bits_per_record_x100() > 0, 'Mode B profiler must record wire bits');
-assert(api.get_rollbacks() >= 1, 'Baseline eviction must complete end-to-end Full recovery');
+assert(api.get_rollbacks() >= 1, 'Baseline resync must complete end-to-end Full recovery');
 console.log({
   scene: 'mode-b',
   tick: api.get_tick(),

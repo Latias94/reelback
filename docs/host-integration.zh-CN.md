@@ -4,14 +4,16 @@
 
 本指南总结了将 Reelback（`reelback`、`reelback-core`、`reelback-wire` 及按需选用的传输/物理适配器）接入自研 Rust 游戏引擎、ECS 调度器、Listen-Server（玩家自建房主机）或 Native + 浏览器 Wasm32 跨端联机栈的工程规范。
 
+模式 A 使用 `ArenaRollbackPreset`，模式 B 使用 `AuthoritativePreset`，开启 `relay` 后可使用模式 C 的 `RelayPreset`。每个连接按房间公平份额、单端上限和拥塞估算中的最低可用速率补充令牌。确认和可靠消息消耗同一预算。关键记录及其原子组最多借用一个 MTU。状态批次 `0x54` 的第 23 位为每条记录选择内联实体键，单条输入也使用 `0x4A`。
+
 ## 1. 选择同步模式与预设
 
-在编写任何自定义适配器之前，先按房间玩法选择一种主同步模式并使用自带跨字段校验的预设（`RoomPreset` / `RelayPreset`）：
+在编写任何自定义适配器之前，先按房间玩法选择一种主同步模式并使用自带跨字段校验的预设（`AuthoritativePreset` / `ArenaRollbackPreset` / `RelayPreset`）：
 
 | 模式 | 预设入口 | 典型场景 | 谁决定最终状态 |
 | --- | --- | --- | --- |
-| **Mode B — 权威状态同步** *(默认推荐)* | `RoomPreset::authoritative_action` | 动作 RPG、射击、物理沙盒、多人合作、2–128 人跨端 | Dedicated 或 Listen-Server 侧 `ServerRoom` + `ShadowTable`；本地主角预测回滚，远端实体平滑插值。 |
-| **Mode A — 确定性回滚** | `RoomPreset::try_arena_rollback` | 2–8 人格斗、球类/体育、RTS、跨端比特一致 `baryx` 竞技场 | 共享确定性 `RollbackSession` + `InputAck` 补洞 + BLAKE3 累积前缀校验。 |
+| **Mode B — 权威状态同步** *(默认推荐)* | `AuthoritativePreset::authoritative_action` | 动作 RPG、射击、物理沙盒、多人合作、2–128 人跨端 | Dedicated 或 Listen-Server 侧 `ServerRoom` + `ShadowTable`；本地主角预测回滚，远端实体平滑插值。 |
+| **Mode A — 确定性回滚** | `ArenaRollbackPreset::try_arena_rollback` | 2–8 人格斗、球类/体育、RTS、跨端比特一致 `baryx` 竞技场 | 共享确定性 `DeterministicSession` + `InputAck` 补洞 + BLAKE3 累积前缀校验。 |
 | **Mode C — 零物理中继共享权威** | `RelayPreset::cooperative_relay` | 低云成本多人物理派对/合作游戏 | 轻量无物理 `RoomRelayServer` 仲裁单主控租约、协作者拉力与原子 `TopologyBarrier` 房主迁移。 |
 
 - **默认首选 Mode B，除非业务明确要求全图比特级确定性**：Mode B 容忍预测窗口之外的微小跨指令集浮点差异，原生支持 AOI 兴趣域裁剪与中途热加入，并可在同一房间内混排“本地预测回滚”与“远端快照插值”。
@@ -48,19 +50,19 @@
      - 收到 ComponentUpdated { entity, component, words, view, tick, .. }：
        - 局部视野解包（推荐）：if let Some(result) = ev.apply_component(actor, &mut comp) { result? }
        - 底层精确版本读取：    words
-       - 本地预测实体 -> 交给三区纠偏器 / RollbackSession
+       - 本地预测实体 -> 交给三区纠偏器 / AuthoritativeSession
        - 远端实体     -> 推入 InterpTransformSample 至 client.interpolation_mut()
   2. 调用 client.update_clock_dilation(local_tick, tick_dt_us) 获取 ±2% 平滑追帧倍率（permille）
   3. 采集本地输入 -> client.send_input(tick, &encoded_input)?
   4. 定期探测往返延迟 -> client.send_clock_ping(now)?
   5. 渲染阶段（可变帧率，仅表现空间）：
-     - 用 client.recommended_render_tick() 查询 client.interpolation().sample_at(...)
+     - 用 client.advance_render_time(...) 得到的 RenderTime 查询 client.interpolation().sample(...)
      - 对预测实体执行 PresentationSmoother::step_visual(render_dt, vel) 衰减视觉纠偏残差
 ```
 
 - **严守 `Loading -> Entering -> InGame` 就绪栅栏**：切勿绕过 `signal_in_game()`。在客户端完成资源加载并通过 BLAKE3 Schema 指纹校验前，`ServerRoom` 不会推送任何 Spawn、快照或应用消息；指纹不匹配会立即冻结 peer 并以 `DisconnectReason::AuthRejected(SCHEMA_MISMATCH_DISCONNECT_CODE)` 断开。
 - **突发多包优先用 `ClientRoom::poll_with` 零拷贝就地消费（或读取事件自带的字数组）**：
-  推荐使用 `client.poll_with(now, budget, |ev| ...)` 在轮询回调内直接借用 `ClientEventRef::ComponentUpdated(ComponentUpdate<'_>)` 切片，零堆分配且完全避免同批次超过 32 次修订覆写或销毁重置造成的竞态；若使用缓冲式 `client.poll(...)`，请直接将 `ClientRoomEvent::ComponentUpdated` 中的 `words` 与同一事件的 `tick` 配对写入插值缓冲区。
+  推荐使用 `client.poll_with(now, budget, |ev| ...)` 在轮询回调内直接借用 `ClientEventRef::ComponentUpdated { words, .. }` 切片，零堆分配且完全避免同批次超过 32 次修订覆写或销毁重置造成的竞态；若使用缓冲式 `client.poll(...)`，请直接将 `ClientRoomEvent::ComponentUpdated` 中的 `words` 与同一事件的 `tick` 配对写入插值缓冲区。
 
 ## 3. `#[derive(Replicate)]`、Listen-Server 同构 `TransportMux` 与应用 RPC
 
@@ -94,7 +96,7 @@ struct ActorState {
 }
 
 fn main() {
-    let preset = RoomPreset::authoritative_action(0xBEEF);
+    let preset = AuthoritativePreset::authoritative_action(0xBEEF);
     preset.validate().unwrap();
 
     let mut schemas = SchemaTable::new();
@@ -196,13 +198,13 @@ Reelback 不锁死任何 ECS 或物理引擎，宿主按自身能力实现对应
 
 | 层级 | 需要实现的 Trait | 解锁能力 | 典型宿主 |
 | --- | --- | --- | --- |
-| **Tier 1** | `ReplicationBridge` | Mode B `PredictiveInterpolate`、`ShadowTable` 比特压缩、Mode C 共享中继 | 任意 ECS、SlotMap、场景树、纯运动学服务端 |
-| **Tier 2** | + `RollbackBackend` | 完整事务性 `RollbackSession`（环外 `pre_plan_rescue`、`AbortDisposition`、`Poisoned` 故障闭环） | Jolt（`StateRecorder`）、Box2D v3、Rapier、自研确定性步进器 |
+| **Tier 1** | `ReplicateShadow` | Mode B `PredictiveInterpolate`、`ShadowTable` 比特压缩、Mode C 共享中继 | 任意 ECS、SlotMap、场景树、纯运动学服务端 |
+| **Tier 2** | + `RollbackBackend` | 完整事务性 `DeterministicSession`（环外 `pre_plan_rescue`、`AbortDisposition`、`Poisoned` 故障闭环） | Jolt（`StateRecorder`）、Box2D v3、Rapier、自研确定性步进器 |
 | **Tier 3** | + `NonDestructiveReconcile`、`PortableCheckpoint`、`DeterminismDiagnostics` | 零唤醒休眠堆叠纠偏、中途热加入检查点（`BARYXWLD v1`）、6 阶段分歧二分诊断 | 官方 `reelback-baryx`（`BaryxHost2d` / `BaryxHost3d`）或自研确定性物理 |
 
-- **事务性救援不变量**：`RollbackSession::execute_reconcile` 与 `execute_advance` 在改动宿主世界前都会捕获一份环外救援快照 `pre_plan_rescue`。务必在 `RollbackBackend::capture` / `restore` 中复用预分配快照槽位（`recycle_slot`），确保热态 CoW 物理捕获与恢复 0 堆分配。
+- **事务性救援不变量**：`DeterministicSession::execute_reconcile` 与 `execute_advance` 在改动宿主世界前都会捕获一份环外救援快照 `pre_plan_rescue`。务必在 `RollbackBackend::capture` / `restore` 中复用预分配快照槽位（`recycle_slot`），确保热态 CoW 物理捕获与恢复 0 堆分配。
 - **休眠堆叠零唤醒（Mode B）**：在修改刚体前先通过 `classify_reconcile_zone(&ReconcileSample { .. }, &host.reconcile_thresholds())` 分类误差。`ReconcileThresholds::default()` 与 `baryx::ReconcilePolicy::default()` 统一为 `0.1 m / 0.1 rad`（零死区），并纳入角速度死区（`0.02 rad/s`）与权威休眠态比对（`authoritative_sleeping != local_sleeping` 时绝不落入 `SkipNoOp`）。`BaryxHost2d` / `BaryxHost3d` 默认将 `adapter_metadata_digest()` 折入 `RollbackBackend::state_digest()`（纯物理摘要走 `world_state_digest()`），每步强校验 `step_index` 严格 `+1`，并提供事务性 `unbind_replicated_body` / `rebind_replicated_body` 与原子 `reclaim_quarantined`。
-- **稀疏摘要配置（`digest_interval`）**：对 60 Hz 竞技场而言，设置 `digest_interval = 8` 可降低哈希频率，并可通过交换远端前缀调用 `SettledPrefixLog::locate_first_divergence` 定位首个分歧**采样点**；需要精确到单帧时改为 `digest_interval = 1` 或对该 8 帧区间重放即可。
+- **稀疏摘要配置（`digest_interval`）**：对 60 Hz 竞技场而言，设置 `digest_interval = NonZeroU32::new(8)` 可降低哈希频率，并可通过交换远端前缀调用 `SettledPrefixLog::locate_first_divergence` 定位首个分歧**采样点**；需要精确到单帧时改为 `digest_interval = NonZeroU32::new(1)` 或对该 8 帧区间重放即可。
 
 ## 5. 大世界精度、远端插值与防瞬移拉扯
 
@@ -243,7 +245,7 @@ fn main() {
     });
 
     // Render tick 13.0 with delay 2 -> exact midpoint at tick 11.0.
-    let mid = interp.sample_at(entity, 13, 0.0, 1.0 / 60.0).unwrap();
+    let mid = interp.sample(entity, reelback::core::RenderTime { whole: CompletedTick(13), fraction: 0.0 }, 1.0 / 60.0).unwrap();
     assert!(!mid.snapped);
     assert!((mid.position_f64[0] - 100_001.0).abs() < 1e-9);
 
@@ -254,7 +256,7 @@ fn main() {
         teleport_epoch: 1,
         ..Default::default()
     });
-    let cut = interp.sample_at(entity, 15, 0.0, 1.0 / 60.0).unwrap();
+    let cut = interp.sample(entity, reelback::core::RenderTime { whole: CompletedTick(15), fraction: 0.0 }, 1.0 / 60.0).unwrap();
     assert!(cut.snapped);
     assert!((cut.position_f64[0] - 100_003.0).abs() < 1e-9);
 }
@@ -265,18 +267,18 @@ fn main() {
 在基础 `ServerRoom` / `ClientRoom` 循环之上，Reelback 补齐了 Mode A/B/C 宿主高频使用的开箱原语与地道 Rust 零拷贝抽象：
 
 - **更丰富的 `#[derive(Replicate)]` 类型与枚举变体顺序指纹**：通过 `#[derive(ReplicateEnum)]`（`#[reelback(enum_u32)]`，实现 `ReplicatedEnum` 并把变体名与顺序纳入 BLAKE3 语义标签，避免重排变体静默错位）派生紧凑枚举，并支持任意字段编码上的定长数组 `[T; N]`（`1..=64`）与 `Option<T>`，全程保持零 panic `#![no_std]`。
-- **紧凑 `0x54` 编码、类型安全广播 RPC 与借用轮询**：`ServerRoom` 为每个 peer 的可见实体分配紧凑 `SessionEntitySlot`（`0x54` 前缀仅 6–8 B），提供 `ServerRoom::broadcast_app_message` / `AppMessage` 广播原语，并配合 `ClientRoom::poll_with`（`ClientEventRef<'_>` / `ComponentUpdate<'_>`）实现突发零分配就地消费；`ClientRoom::send_input` 自动按滑动冗余窗口发送 `WIRE_TAG_CLIENT_INPUT_BUNDLE`（`0x4A`，`ReliableFallback` 自动钳制为 `1`）给服务端 `PeerInputBuffer`，通过 `RoomPreset` 自动驱动 `ClockDilationController` 与 `InterpolationClock`（`RenderTime`）。
-- **AOI 依赖闭包、原子 `ReplicationGroup` 与宿主实体映射**：支持父子挂接（`server.set_entity_parent`）与 `FieldKind::EntityRef` 8 跳防环依赖扩展（按每个 peer 的 `ViewMask` 过滤，绝不将 `OWNER` 引用泄漏给 `PUBLIC` 旁观者）、通过 `ReplicationGroup` 保证载具与乘员原子同帧到达，并提供 `EntityMap<K>` / `EntityResolver<K>` 双向世代句柄映射与 `PredictedSpawns<K>` 客户端乐观生成对账。
-- **按实体分级 `SyncTier`、Mode B `ConfirmationCut`、权威补丁与副作用隔离**：支持 `SyncTier::Predicted` / `Interpolated` / `DeterministicSpawnOnly` 实体分级，内置 `ServerRoom::bump_scope_epoch` + `prepare_confirmation_cut` / `drive_confirmation_cut` 与 `ClientRoomEvent::ConfirmationCutReady` / `ClientRoom::rewind_confirmation_cuts` 实现有界分片（`1..=64`）的整帧确认切面（并向 `ReplicationBridge::apply_component_words` 透传 `ViewMask`）；配合 `PredictedEntityController::classify` / `commit_correction`、`ClientRoom::sample_interpolated_batch`、`RollbackSession::execute_authoritative_reconcile` / `execute_authoritative_reconcile_effectful`（`AuthoritativePatch::reconcile_effects` 强制显式决策，提供 `patch_clearing_effects` / `patch_keeping_effects`）以及 `SimulationPass` / `StepContext<'a, E>` / `EffectfulBackend<E>` 彻底区分实时模拟与回滚重演副作用。
+- **紧凑 `0x54` 编码、类型安全广播 RPC 与借用轮询**：`ServerRoom` 为每个 peer 的可见实体分配紧凑 `SessionEntitySlot`（`0x54` 槽位前缀通常为 6–8 B，无槽位时该条记录另加 20 B），提供 `ServerRoom::broadcast_app_message` / `AppMessage` 广播原语，并配合 `ClientRoom::poll_with`（`ClientEventRef<'_>`）实现突发零分配就地消费；`ClientRoom::send_input` 自动按滑动冗余窗口发送 `WIRE_TAG_CLIENT_INPUT_BUNDLE`（`0x4A`，`ReliableFallback` 自动钳制为 `1`）给服务端 `PeerInputBuffer`，通过 `AuthoritativePreset` 自动驱动 `ClockDilationController` 与 `InterpolationClock`（`RenderTime`）。
+- **AOI 依赖闭包、原子 `ReplicationGroup` 与宿主实体映射**：支持父子挂接（`server.entity_meta().set_entity_parent`）与 `FieldKind::EntityRef` 8 跳防环依赖扩展（按每个 peer 的 `ViewMask` 过滤，绝不将 `OWNER` 引用泄漏给 `PUBLIC` 旁观者）、通过 `ReplicationGroup` 保证载具与乘员原子同帧到达。宿主维护本地句柄映射和预测生成记录。
+- **模式 B 确认切片** 先用 `server.entity_meta().set_entity_scope(entity, scope)` 指定结构域，再使用 `ServerRoom::bump_scope_epoch` + `prepare_confirmation_cut` / `drive_confirmation_cut` 与 `ClientRoomEvent::ConfirmationCutReady` / `ClientRoom::rewind_confirmation_cuts` 实现有界分片（`1..=64`）的整帧确认切面（用 `ConfirmationCutEntry::apply` 保留不可见字段）；配合 `PredictedEntityController::classify` / `commit_correction`、`ClientRoom::sample_interpolated_batch`、`DeterministicSession::execute_authoritative_reconcile` / `execute_authoritative_reconcile_effectful`（`AuthoritativePatch::reconcile_effects` 强制显式决策，提供 `patch_clearing_effects` / `patch_keeping_effects`）以及 `SimulationPass` / `StepContext<'a, E>` / `EffectfulBackend<E>` 彻底区分实时模拟与回滚重演副作用。
 - **类型安全 `TransportMux`、开箱房间、跨传输大块分片、零拷贝录像与加固 UDP**：
   - `TransportMux`：通过 `mux.mount(driver) -> DriverKey<D>` 提供强类型 `driver` / `driver_mut` 访问与 `register_outbound_session_for(key, local_session)` 预登记。
-  - Mode A：`ArenaRoom<D, B, P, E = (), T = NoopTelemetrySink>` 一键整合 `RollbackSession` + 传输 + 时间线隔离 `InputAck` + 带 `basis_token` 的摘要比对，原生支持三车道 `send_app_message` / `ArenaRoomEvent::AppMessageReceived`、内建可插拔 `TelemetrySink`（`ArenaRoom::with_telemetry`）、`export_confirmed_portable_checkpoint` 与原子 `ArenaRoom::resume_from_checkpoint`；大世界 `4 MiB` `RBBX` 检查点可通过 `#![no_std]` `BulkChunkSender` / `BulkReassembler`（`BulkChunkConfig::from_payload_limits`）平滑跨过 `256 KiB` 传输单消息上限。`ReplayRecorder::into_bytes` / `ReplayPlayer::record_ref`（`RBRPLY01`）提供零拷贝 `#![no_std]` BLAKE3 整包防篡改录像与关键帧跳转。
+  - Mode A：`ArenaRoom<D, B, P, E = (), T = NoopTelemetrySink>` 一键整合 `DeterministicSession` + 传输 + 时间线隔离 `InputAck` + 带 `basis_token` 的摘要比对，原生支持三车道 `send_app_message` / `ArenaRoomEvent::AppMessageReceived`、内建可插拔 `TelemetrySink`（`ArenaRoom::with_telemetry`）、`export_confirmed_portable_checkpoint` 与原子 `ArenaRoom::resume_from_checkpoint`；大世界 `4 MiB` `RBBX` 检查点可通过 `#![no_std]` `BulkChunkSender` / `BulkReassembler`（`BulkChunkConfig::from_payload_limits`）平滑跨过 `256 KiB` 传输单消息上限。`ReplayRecorder::into_bytes` / `ReplayPlayer::record_ref`（`RBRPLY01`）提供零拷贝 `#![no_std]` BLAKE3 整包防篡改录像与关键帧跳转。
   - Mode C：`RelayClient<D>` 与 `RoomRelayServer` 配套提供 `despawn_entity` / `EntityDespawned` 墓碑回收、背压公平轮转分页快照同步（`InitialStateReady` / `latest_state`）与 `local_peer_id` / `has_state_authority` / `AuthorityStatus` 迁移写保护。
   - 传输层：`reelback-udp` 提供纯 Rust `#![no_std]` 三次握手新盐转录绑定 AEAD + BLAKE3 抗放大 Cookie + 统一 `OrderedStreamReceiver` + 异构 MTU 发送钳制 3-Lane UDP 传输（零 `tokio`），内置 Valve GNS 1-MTU 令牌桶平滑器、`str0m` 风格延迟/丢包/ALR 拥塞控制（`CongestionConfig`）、`yojimbo` 风格 `acked_bandwidth_bps` / `queue_delay_us` 遥测，以及 RFC 8899 静默路径 MTU 黑洞自动降级（`1200 → 1024 → 576`）与 `ReliableSkip` 在途无死锁重分片（`PayloadLimitsChanged`）；`reelback-steam` 提供 `SteamworksGnsBackend<S>`；`reelback-webtransport-native` 通过 `CertBootstrapServer` 提供开发证书指纹（有效期 10–13 天，低于浏览器的 14 天上限）。
 
 ### 规模扩展与诊断
 
-  - **空间 AOI 与距离分档频控（`reelback-core`）**：使用 `#![no_std]` 零分配 `SpatialGridInterest`（`SpatialGridConfig`、`SpatialPos`）执行定点格子半径查询与进出迟滞，配合 `ServerRoom::broadcast_tick_with_interest` 与 `DistanceSendRatePolicy`（或遵循严格四级“房间优先于单端、组件优先于实体”规则的 `set_min_send_interval` / `set_entity_min_send_interval`）按距离对远端实体做 1/2x–1/8x 降频；开启零第三方依赖的 `feature = "parallel"`（`ServerRoomConfig::parallel_peer_threshold` / `parallel_max_threads`）即可利用 `std::thread::scope` 多核并行打包且保证串行与并行输出比特完全一致。
+  - **空间 AOI 与距离分档频控（`reelback-core`）**：使用 `#![no_std]` 零分配 `SpatialGridInterest`（`SpatialGridConfig`、`SpatialPos`）执行定点格子半径查询与进出迟滞，配合 `ServerRoom::broadcast_tick_with_interest` 与 `DistanceSendRatePolicy`（按实体设置发送间隔，单端 LOD 可覆盖默认值）按距离对远端实体做 1/2x–1/8x 降频；开启零第三方依赖的 `feature = "parallel"`（`ServerRoomConfig::parallel_peer_threshold` / `parallel_max_threads`）即可利用 `std::thread::scope` 多核并行打包且保证串行与并行输出比特完全一致。
   - **二进制抓包与实时 NetDbg 面板（`reelback-trace`）**：通过 `#![no_std]` `TraceRecorder` / `TraceReader` 录制带 BLAKE3 校验尾的 `RBTRC01` 抓包（支持 JSON 导出与多端时间线对齐合并），用零依赖 `TraceSseServer`（`/stream`、`/trace.json`、`/trace.rbtrace`、`/health`）实时推流，并在交互式浏览器 NetDbg 面板（`/reelback/zh-cn/showcase/netdbg/`）中对齐排查 6 条网络与回滚时序轨道。
 
 ### 公网带宽预算与传输回退
@@ -319,7 +321,7 @@ fn main() {
     assert_eq!(Loadout::decode_shadow(&words).unwrap(), sample);
 
     // Record and validate a portable #![no_std] BLAKE3-authenticated replay (RBRPLY01).
-    let mut rec = ReplayRecorder::new(42, 60, schemas.fingerprint().0, 4096);
+    let mut rec = ReplayRecorder::new(42, 60, schemas.fingerprint().0, 4096).unwrap();
     rec.record_keyframe(0, b"kf0").unwrap();
     rec.record_input(1, 0, [1, 0, 0, 0]).unwrap();
     let bytes = rec.finalize().unwrap();
@@ -342,7 +344,7 @@ fn main() {
 | **把 ACK 放到 `Lane::ReliableOrdered`** | 突发丢包触发队头阻塞，增量基线长时间停滞 | `InputAck`、`StateAck`、`BaselineMissing` 必须严格走 `Lane::UnreliableFast`，`ServerRoom` 会直接拒收错车道 ACK。 |
 | **客户端只存单槽位基线** | 100+ ms 高延迟下多帧共享同一 `base_rev` 的残差被重复叠加 | `ClientRoom` 维护 32 槽按 `rev` 索引的基线环，同 `rev` 视野单调合入，每条记录显式携带 `(base_rev, record_rev)`。 |
 | **忽略晚到 Lane 0 包的 `spawn_gen`** | 已销毁实体被延迟 `Full` 复活或污染重入代次 | 每条记录绑定非零 `spawn_gen`；`ClientRoom` 拒绝 `spawn_gen == 0`、未生成或代次不匹配记录且不置位 `StateAck`。 |
-| **在 `try_send` 成功前就清零优先级** | 传输层 `WouldBlock` 导致饥饿债务丢失且空耗 `SentBatchRing` | 使用两阶段 `prepare_for_peer` -> `try_send` -> `commit_prepared` / `discard_prepared`（`ServerRoom::broadcast_tick` 已内置）。 |
+| **在 `try_send` 成功前就清零优先级** | 传输层 `WouldBlock` 导致饥饿债务丢失且空耗 `SentBatchRing` | 使用两阶段 `prepare` -> `try_send` -> `commit` / `discard`（`ServerRoom::broadcast_tick` 已内置）。 |
 | **在 `wss://` 上固定 `input_redundancy > 1`** | TCP 重传叠加输入冗余包引发拥塞雪崩 | 始终使用 `TransportCapabilities::effective_input_redundancy(desired)`，`ReliableFallback` 自动钳制为 `1`。 |
 | **AOI 移出刚体未禁用实时碰撞** | 离场运动刚体在提交前形成隐形“幽灵墙” | 移出时立即入队 `QuarantineTable::quarantine_on_exit` 并关闭物理体碰撞，待 `exit_tick < committed` 再销毁。 |
 | **直接调 `mux.disconnect` 而非 `server.disconnect_peer`** | 同一次 `poll()` 批次内已取出的后续包仍可能晋级或交付输入 | 踢人统一调用 `ServerRoom::disconnect_peer(session, reason)`，立刻闭环冻结该 peer。 |

@@ -60,8 +60,8 @@ def main() -> int:
     golden_env = os.environ.copy()
     demo_env = os.environ.copy()
     if base_target:
-        golden_target = pathlib.Path(base_target).parent / "reelback-wasm32-golden"
-        demo_target = pathlib.Path(base_target).parent / "reelback-wasm-demo"
+        golden_target = pathlib.Path(base_target)
+        demo_target = pathlib.Path(base_target)
     else:
         golden_target = ROOT / "tools" / "wasm32-golden" / "target"
         demo_target = ROOT / "website" / "wasm-demo" / "target"

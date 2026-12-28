@@ -3,11 +3,15 @@ title: 兴趣域、优先级与插值
 description: 在有限 MTU 下公平调度更新，确认实体生命周期，并平滑渲染远端实体。
 ---
 
+在模式 B 中，每个连接按房间公平份额、单端上限和传输层估算带宽中的最低值补充令牌。确认和可靠消息消耗同一预算。关键记录及其原子组最多可预借一个 MTU。
+
 ## 在 MTU 内安排发送顺序
 
 房间拥塞或路径 MTU 变小时，按固定顺序遍历可能让远处的实体一直等不到更新。`PriorityAccumulator` 会合并重复候选，每个未发送的 tick 都把整数 `base_relevance` 加到优先级上。`MtuStateDatagramPacker` 再按各连接的 `PayloadLimits::max_unreliable_payload` 装包。
 
-先用 `prepare_for_peer` 准备数据，调用 `try_send` 后再选择 `commit_prepared` 或 `discard_prepared`。遇到 `WouldBlock` 时保留已积累的优先级，也不会占用 `SentBatchRing` 槽位。
+先用 `prepare` 准备数据，调用 `try_send` 后再选择 `commit` 或 `discard`。遇到 `WouldBlock` 时保留已积累的优先级，也不会占用 `SentBatchRing` 槽位。
+
+状态批次 `0x54` 的每条记录通过头部第 23 位选择实体标识。有槽位时使用 18 位代际槽位。缺少槽位时，只有该条记录携带 20 字节的实体键和生成代次。宿主可通过 `server.entity_meta()` 设置结构域、父子关系、原子组和最小发送间隔。
 
 ## 用确认消息管理可见实体
 
@@ -15,7 +19,7 @@ description: 在有限 MTU 下公平调度更新，确认实体生命周期，�
 
 - 等待生成确认时离开兴趣域，实体仍会进入 `PendingDespawn`。
 - 再次进入时分配更大的 `spawn_gen`，上一代迟到的确认和通道 0 状态包都会被拒绝。
-- 每条状态记录关联 `spawn_gen`、`base_rev` 和 `record_rev`。`ClientRoom` 先验证生命周期代次，再应用和确认状态。
+- `ClientRoom` 从槽位绑定或内联实体键取得 `spawn_gen`，先验证代次再应用状态。每条记录都携带 `record_rev`，增量记录还编码它与 `base_rev` 的差值。
 
 ```rust
 use reelback::core::{EntityKey, ScopedEntities, ScopedEntityPhase};

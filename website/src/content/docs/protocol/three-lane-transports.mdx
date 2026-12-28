@@ -12,6 +12,8 @@ exactly **three semantic lanes** (ADR-0003):
 | `Lane::ReliableBulk` *(1)* | Reliable unordered/multiplexed bulk transfers (`2..=4` persistent QUIC streams) | `PortableCheckpoint`, full join snapshots, replay chunks |
 | `Lane::ReliableOrdered` *(2)* | Strictly ordered reliable control channel | `AuthHook` handshake, `ClientInGame` + schema fingerprint, `ScopeLifecycle` Spawn/Despawn |
 
+Mode B sends client inputs on Lane 0 in `0x4A` bundles. A single input uses `count = 1`, including when `ReliableFallback` clamps redundancy to one.
+
 ## Zero Double-ARQ & ACK Purity
 
 - **Smart transports never run software retransmission**: QUIC, Steam GNS, WebRTC SCTP, and TCP/WS
@@ -66,7 +68,7 @@ fn main() {
     let mem = InMemoryServerDriver::new(InMemoryConfig::default(), SequentialAuthHook::default());
     let connector = mem.connector();
     let mut mux = TransportMux::new();
-    mux.add_driver(Box::new(mem));
+    mux.mount(mem);
 
     let mut local_client = connector.connect_local_client(Vec::new());
     let mut srv_evs = Vec::new();
@@ -82,7 +84,7 @@ fn main() {
         })
         .unwrap();
 
-    mux.try_send(mux_sid, OutboundMessage::fast_input(b"hello".to_vec(), None)).unwrap();
+    mux.try_send(mux_sid, OutboundMessage::fast_input(b"hello".to_vec(), None), Timestamp::ZERO).unwrap();
     cli_evs.clear();
     let _ = local_client.poll(Timestamp::from_millis(1), &mut cli_evs, PollBudget::default());
     assert!(matches!(cli_evs.first(), Some(TransportEvent::Message(m)) if m.payload == b"hello"));

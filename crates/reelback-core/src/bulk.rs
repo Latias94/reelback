@@ -5,8 +5,7 @@ use alloc::{collections::BTreeMap, vec::Vec};
 use core::fmt;
 use reelback_wire::ByteReader;
 
-/// Version, reserved flags, transfer ID, payload length, byte offset and body length.
-pub const BULK_CHUNK_HEADER_BYTES: usize = 18;
+use crate::wire_tags::*;
 const VERSION: u8 = 2;
 
 /// Failure to frame or reassemble a bulk transfer.

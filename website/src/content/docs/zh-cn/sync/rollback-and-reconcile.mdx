@@ -5,7 +5,7 @@ description: 明确回滚历史的归属，配置摘要采样间隔，避免微�
 
 ## 谁管理回滚历史
 
-`RollbackSession` 管理快照环、帧号、代次标签和四阶段确认进度 `received → materialized → reconciled → committed`。宿主引擎持有实时世界并实现 `RollbackBackend`。
+`DeterministicSession` 管理快照环、帧号、代次标签和四阶段确认进度 `received → materialized → reconciled → committed`。宿主引擎持有实时世界并实现 `RollbackBackend`。
 
 回放前，`execute_reconcile` 会在环形缓冲区外保存 `pre_plan_rescue` 救援快照。若宿主在回放中途执行失败，Reelback 会恢复快照并返回 `RollbackAbort`。若恢复也失败，会话进入 `SessionStatus::Poisoned`，防止从只回放了一半的世界继续模拟。
 
@@ -13,9 +13,9 @@ description: 明确回滚历史的归属，配置摘要采样间隔，避免微�
 
 ## 配置摘要采样间隔
 
-- `digest_interval = 1` 时，每个已结算帧都计算 BLAKE3 摘要，便于模式 A 逐帧定位分歧。
-- `digest_interval = 8` 时，每八帧采样一次。找到首个发生分歧的区间后，将间隔改为 1 并重放该区间。
-- `digest_interval = 0` 时关闭周期性摘要。
+- `digest_interval = NonZeroU32::new(1)` 时，每个已结算帧都计算 BLAKE3 摘要，便于模式 A 逐帧定位分歧。
+- `digest_interval = NonZeroU32::new(8)` 时，每八帧采样一次。找到首个发生分歧的区间后，将间隔改为 1 并重放该区间。
+- `digest_interval = None` 时关闭周期性摘要。
 
 ## 模式 B 的三区纠偏
 

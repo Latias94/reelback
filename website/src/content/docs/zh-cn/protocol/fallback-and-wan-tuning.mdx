@@ -46,9 +46,8 @@ fn main() {
     for now in [Timestamp::ZERO, Timestamp::from_millis(60_000)] {
         let _ = driver.poll(now, &mut events, PollBudget::default());
     }
-    assert_eq!(driver.phase(), FallbackPhase::Stopped {
-        reason: FallbackStopReason::AuthRejected(0x5343),
-    });
+    assert_eq!(driver.stop_reason(), Some(FallbackStopReason::AuthRejected(0x5343)));
+    drop(driver);
     assert_eq!(attempts, [0, 1]);
 }
 ```
@@ -64,3 +63,5 @@ fn main() {
 `cloud_wan(8_000_000)` 让游戏中的玩家共享 8 Mbit/s 出口带宽。8 人、60 Hz 时，扣除包头前每人每 tick 约有 2,083 字节。`with_packet_overhead(64)` 为成功发送的每个包额外计入 64 字节的估算开销，MTU 保持不变。可通过 `server.egress_status()` 查看估算速率和受限 tick 数。
 
 `wan_tuned` 启用 `InputAckPolicy::PiggybackOnState`。版本匹配的客户端可以从通道 0 的 `0x55` 包里同时读取 20 字节的输入确认和状态。空闲或 MTU 不足时，独立确认按 50 毫秒间隔限频。`ReliableFallback` 始终独立发送不可替换的确认，队列中的旧快照被替换时也不会丢失确认。所有确认都走[快速通道](/reelback/zh-cn/protocol/three-lane-transports/)。
+
+每个连接按房间公平份额、单端上限和传输层估算带宽中的最低值补充令牌。可靠消息、确认切片和 ACK 都按实际接受的字节扣费。关键记录与其原子组最多可预借一个 MTU，其他记录继续累积优先级。

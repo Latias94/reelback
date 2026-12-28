@@ -12,6 +12,6 @@ import Playground from '../../../../components/Playground.astro';
 
 1. **模式 B · 弱网插值与基线恢复**。`ServerRoom` 和 `ClientRoom` 通过 `SimNetwork` 通信。调整往返延迟、突发丢包率和 MTU，在场内拖动角色。虚线圈代表服务端权威位置，实心圆代表客户端的插值结果。
    - 点击 **瞬移** 递增 `teleport_epoch`，观察角色直接切换位置。
-   - 点击 **淘汰基线** 淘汰本地基线，观察通道 0 发出 `BaselineMissing` 并通过 `Full` 恢复。
-2. **模式 A · 确定性回滚**。两个独立的 `RollbackSession` 通过模拟弱网交换输入。点击 **注入冲刺输入** 制造预测偏差，观察回放次数和 `BLAKE3 OK`，确认两端已结算帧的累积摘要一致。
+   - 点击 **重同步基线** 请求刷新本地基线，观察通道 0 发出 `BaselineMissing` 并通过 `Full` 恢复。
+2. **模式 A · 确定性回滚**。两个独立的 `DeterministicSession` 通过模拟弱网交换输入。点击 **注入冲刺输入** 制造预测偏差，观察回放次数和 `BLAKE3 OK`，确认两端已结算帧的累积摘要一致。
 3. **小 MTU 下的优先级调度**。把 **MTU** 降到 `220 B`，观察 24 个实体中暂未发出的实体光环逐渐变大，直到获得发送机会。`NetDbgBitProfiler` 统计的残差载荷约为每条 32 位，另有每条 47 字节的路由前缀与每批 14 字节的头部。

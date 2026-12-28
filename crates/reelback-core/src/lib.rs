@@ -8,8 +8,8 @@
 //!   [`EgressBudgetConfig`] controls WAN pacing and [`InputAckPolicy`] controls ACK delivery.
 //! - [`fallback`]: [`FallbackTransportDriver`] selects transports in
 //!   priority order, schedules reconnects, and stops on authentication rejection.
-//! - [`priority`]: Anti-starvation [`PriorityAccumulator`], two-phase [`MtuStateDatagramPacker`],
-//!   whole-batch atomic [`decode_state_batch_datagram`], and [`ScopedEntities`].
+//! - [`replication::scheduler`]: Anti-starvation [`PriorityAccumulator`], two-phase [`MtuStateDatagramPacker`],
+//!   whole-batch atomic [`decode_compact_state_batch_datagram`], and [`ScopedEntities`].
 //! - [`interp`]: Presentation-space `f64` [`SnapshotInterpolationBuffer`] with `SmoothingAction`,
 //!   shortest-path NLERP, `teleport_epoch`, and `MaxSmoothingDistance` anti-rubberband cuts.
 //! - [`replication`]: Iris-style shared [`ShadowTable`], [`PeerReplicationState`], 3-zone
@@ -20,7 +20,6 @@
 //!   `NonDestructiveReconcile`, `PortableCheckpoint`, `DeterminismDiagnostics`).
 //! - [`transport`] & [`memory_transport`]: Semantic 3-lane [`TransportDriver`], [`TransportMux`],
 //!   and `#![no_std]` Listen-Server [`InMemoryServerDriver`] / [`InMemoryClientDriver`].
-//! - [`relay`]: Mode C zero-physics single-owner lease and `TopologyBarrier` authority table.
 //! - [`timeline`] & [`diagnostics`]: RFC 6298 [`RttEstimator`], [`ClockDilationController`],
 //!   [`InputDelayController`], and zero-cost [`TelemetrySink`] / [`NetDbgBitProfiler`].
 //!
@@ -116,13 +115,19 @@
 
 extern crate alloc;
 
-#[cfg(feature = "std")]
+#[cfg(test)]
+extern crate self as reelback_core;
+#[cfg(any(feature = "std", test))]
 extern crate std;
+// The lifecycle oracles inject baseline eviction through a test-only room hook.
+#[cfg(test)]
+#[path = "../tests/room_runtime_oracles/mod.rs"]
+mod room_runtime_oracles;
 
 pub mod bulk;
 pub use bulk::{
-    BULK_CHUNK_HEADER_BYTES, BulkChunkSender, BulkError, BulkReassembler, BulkReassemblerConfig,
-    BulkSenderConfig, CompletedBulkTransfer,
+    BulkChunkSender, BulkError, BulkReassembler, BulkReassemblerConfig, BulkSenderConfig,
+    CompletedBulkTransfer,
 };
 pub mod diagnostics;
 pub mod fallback;
@@ -131,8 +136,9 @@ pub mod interp;
 mod math;
 
 pub mod memory_transport;
-pub mod priority;
-pub mod relay;
+
+pub mod reconcile;
+pub use reconcile::*;
 pub mod replication;
 pub mod rollback;
 pub mod room;
@@ -149,9 +155,8 @@ pub use fallback::{
     ReconnectPolicy,
 };
 pub use identity::{
-    AuthorityBinding, EffectId, EntityKey, EntityMap, EntityMapError, EntityResolver,
-    NetworkEntityId, PeerId, PeerProjection, PredictedSpawns, ScopeId, SessionEntitySlot,
-    SessionId, SpawnError, SpawnKey,
+    AuthorityBinding, EffectId, EntityKey, NetworkEntityId, PeerId, ScopeId, SessionEntitySlot,
+    SessionId,
 };
 pub use interp::{
     EntityInterpTrack, InterpConfig, InterpOutput, InterpTransformSample, InterpolationClock,
@@ -160,44 +165,34 @@ pub use interp::{
 pub use memory_transport::{
     InMemoryClientDriver, InMemoryConfig, InMemoryConnector, InMemoryServerDriver,
 };
-pub use priority::{
-    COMPACT_STATE_RECORD_MAX_PREFIX_BYTES, COMPACT_STATE_RECORD_MIN_PREFIX_BYTES,
-    DecodedBatchHeader, DecodedRecordAction, DistanceSendRatePolicy, MAX_SINGLE_RECORD_BYTES,
-    MtuStateDatagramPacker, PackedBatchSummary, PreparedRecordTelemetry, PriorityAccumulator,
-    PriorityCandidate, RecordApplyOutcome, STATE_BATCH_HEADER_BYTES, STATE_RECORD_PREFIX_BYTES,
-    ScheduledRecord, ScopeLifecycleCmd, ScopedEntities, ScopedEntityPhase, StateBatchDecodeScratch,
-    StateBatchSink, WIRE_TAG_STATE_BATCH, WIRE_TAG_STATE_BATCH_COMPACT, compute_base_relevance,
-    decode_compact_state_batch_datagram, decode_state_batch_datagram,
-};
 pub use reelback_wire as wire;
-pub use relay::{
-    AuthorityLease, BarrierTimeoutReport, CollaboratorPull, KinematicSample, OwnerPullBatch,
-    PeerDisconnectReport, RelayAuthorityTable, RelayConfig, RelayError, TopologyBarrier,
-    UnregisterOutcome,
-};
 pub use replication::{
-    ConfirmationCutPart, ConfirmationCutTracker, DefaultAllowVetoPolicy, DualRadiusInterest,
-    HistoryHandle, InterestDecision, InterestEvaluator, LagCompBackend, LagCompHit, LagCompQuery,
-    LagCompRay, LagCompVetoDecision, LagCompVetoPolicy, MAX_RECORDS_PER_STATE_BATCH, PeerBaseline,
-    PeerReplicationState, PresentationSmoother, QuarantineEntry, QuarantineTable, ReconcileSample,
-    ReconcileThresholds, ReconcileZone, ReplicationBridge, ReplicationError, ScopeEpochTracker,
-    SentRecordMeta, ShadowSlot, ShadowTable, SpatialGridConfig, SpatialGridError,
-    SpatialGridInterest, SpatialPos, classify_reconcile_zone, decay_analog_input_mode_b,
+    DualRadiusInterest, HistoryHandle, InterestDecision, LagCompBackend, LagCompHit, LagCompQuery,
+    LagCompRay, MAX_RECORDS_PER_STATE_BATCH, PeerBaseline, PeerReplicationState, QuarantineEntry,
+    QuarantineTable, ReplicationError, SentRecordMeta, ShadowSlot, ShadowTable, SpatialGridConfig,
+    SpatialGridError, SpatialGridInterest, SpatialPos, batch_codec,
+    batch_codec::{
+        DecodedBatchHeader, DecodedRecord, DecodedRecordAction, MtuStateDatagramPacker,
+        PackRequest, PackedBatchSummary, PreparedRecordTelemetry, RecordApplyOutcome,
+        StateBatchDecodeScratch, StateBatchSink, decode_compact_state_batch_datagram,
+    },
+    scheduler,
+    scheduler::*,
+    scope,
+    scope::*,
 };
+/// Protocol discriminants and byte limits for low-level encoders and drivers.
+pub mod wire_tags;
 pub use rollback::*;
 pub use room::{
-    AppMessage, AppMessageError, ClientEventRef, ClientRoom, ClientRoomConfig, ClientRoomEvent,
-    ComponentUpdate, ConfirmationCut, ConfirmationCutEntry, ConfirmationCutPlan, CorrectionOutcome,
-    CorrectionPlan, DUPLICATE_PEER_DISCONNECT_CODE, EgressBudgetConfig, EgressBudgetStatus,
+    AppMessage, AppMessageError, ClientEvent, ClientEventRef, ClientRoom, ClientRoomConfig,
+    ClientRoomEvent, ConfirmationCut, ConfirmationCutEntry, ConfirmationCutPlan,
+    DUPLICATE_PEER_DISCONNECT_CODE, EgressBudgetConfig, EgressBudgetStatus, EntityMetaTable,
     InputAckPolicy, InputIngestOutcome, InputSubmitError, PeerInputBuffer, PeerInputBufferConfig,
-    PeerStage, PredictedCorrectionResult, PredictedEntityController, PredictedPose,
-    SCHEMA_MISMATCH_DISCONNECT_CODE, ServerRoom, ServerRoomConfig, ServerRoomEvent, SyncTier,
-    WIRE_TAG_APP_MESSAGE, WIRE_TAG_CLIENT_IN_GAME, WIRE_TAG_CLIENT_INPUT,
-    WIRE_TAG_CLIENT_INPUT_BUNDLE, WIRE_TAG_CLOCK_PING, WIRE_TAG_CLOCK_PONG,
-    WIRE_TAG_CONFIRMATION_CUT, WIRE_TAG_FAST_ACK, WIRE_TAG_SCOPE_ACK, WIRE_TAG_SCOPE_EPOCH,
-    WIRE_TAG_SCOPE_LIFECYCLE, WIRE_TAG_SERVER_IN_GAME_ACK, WIRE_TAG_SERVER_INPUT_ACK,
-    WIRE_TAG_STATE_BATCH_WITH_INPUT_ACK, decode_typed_app_message,
+    PeerStage, PredictionConfig, SCHEMA_MISMATCH_DISCONNECT_CODE, ServerRoom, ServerRoomConfig,
+    ServerRoomEvent, decode_typed_app_message,
 };
+pub use room::{ConfirmationCutPart, ConfirmationCutTracker, ScopeEpochTracker};
 pub use timeline::{
     BeforeFrame, ClockDilationConfig, ClockDilationController, CompletedTick, InputDelayConfig,
     InputDelayController, RttEstimator, Timestamp, VerificationFrontier,
@@ -217,29 +212,9 @@ pub mod replay;
 
 pub use arena::{
     ArenaRoom, ArenaRoomError, ArenaRoomEvent, InputBundleLimits, InputCodec, PeerInputAckState,
-    WIRE_TAG_ARENA_ACK_PING, WIRE_TAG_ARENA_DIGEST, WIRE_TAG_ARENA_INPUT_ACK,
-    WIRE_TAG_ARENA_INPUT_BUNDLE, pack_adaptive_input_bundle_into,
+    pack_adaptive_input_bundle_into,
 };
 pub use replay::{
     REELBACK_REPLAY_MAGIC, ReplayHeader, ReplayPlayer, ReplayRecordKind, ReplayRecordRef,
     ReplayRecorder,
 };
-
-macro_rules! debug_error {
-    ($($ty:ty),*) => {$(
-        impl core::fmt::Display for $ty {
-            fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-                write!(f, "{} ({self:?})", stringify!($ty))
-            }
-        }
-        impl core::error::Error for $ty {}
-    )*};
-}
-debug_error!(
-    EntityMapError,
-    SpawnError,
-    SubmitInputError,
-    RemoteInputError,
-    AppMessageError
-);
-impl core::error::Error for ReplicationError {}

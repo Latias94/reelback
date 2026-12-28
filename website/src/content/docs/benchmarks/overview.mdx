@@ -26,11 +26,10 @@ Run these commands from the repository root. Timings depend on hardware. The dem
 | `bincode 2.0` (full 500) | 16,103 B | 7,729.4 kbps | 15 | — |
 | `bitcode 0.6` (full 500) | 10,278 B | 4,933.4 kbps | 9 | — |
 | `bitcode 0.6` (active 50 only) | 912 B | 437.8 kbps | 1 | — |
-| `reelback 0x53` (full-key + Delta) | 2,692 B | 1,292.2 kbps | 3 (21 ent/MTU) | 106.3 µs |
 | **`reelback 0x54` (compact + Delta + ViewMask)** | **764 B** | **366.7 kbps** | **1 (all 50 fit)** | **54.0 µs** |
 
 `0x54` compact slot batches deliver **21.1× smaller** payloads than full `bincode`, **1.19× smaller**
-than active-only `bitcode`, and **3.52× smaller & 2× faster** than `0x53`.
+than active-only `bitcode`.
 
 ### 2. Single-Threaded `ServerRoom` Tick Budget (`crates/reelback-stress/benches/server_room_tick_budget.rs`)
 

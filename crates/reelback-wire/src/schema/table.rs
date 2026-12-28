@@ -8,6 +8,12 @@ pub struct SchemaTable {
 }
 
 impl SchemaTable {
+    /// Whether a registered component can be decoded in full under these permissions.
+    #[must_use]
+    pub fn is_full_view(&self, id: ComponentId, view: ViewMask) -> bool {
+        self.get(id).is_some_and(|schema| schema.is_full_view(view))
+    }
+
     /// Creates an empty schema table.
     #[must_use]
     pub const fn new() -> Self {

@@ -7,16 +7,7 @@ use alloc::vec::Vec;
 use reelback_wire::ByteReader;
 use reelback_wire::{DecodeError, EncodeError};
 
-/// Fast-lane input bundle. The tag and sender are followed by the little-endian
-/// timeline epoch (u32), frame count (u8), and length-prefixed frame records.
-pub const WIRE_TAG_ARENA_INPUT_BUNDLE: u8 = 0x61;
-/// Fast-lane receipt bitmap. The tag and sender are followed by the little-endian
-/// input window origin (u64) and an InputAck stamped with the timeline epoch.
-pub const WIRE_TAG_ARENA_INPUT_ACK: u8 = 0x62;
-/// Fast-lane cumulative settled prefix.
-pub const WIRE_TAG_ARENA_DIGEST: u8 = 0x63;
-/// Requests a fresh input ACK for this sender and timeline epoch.
-pub const WIRE_TAG_ARENA_ACK_PING: u8 = 0x64;
+pub(super) use crate::wire_tags::*;
 pub(super) const BUNDLE_HEADER: usize = 2 + 4 + 1; // tag, sender, epoch, count
 // The digest is larger than even the largest (163-bit) InputAck.
 pub(super) const ARENA_MIN_MTU: usize = 2 + 8 + 8 + 32; // digest tag, sender, tick, basis, prefix

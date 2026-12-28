@@ -83,6 +83,7 @@ impl ClientBaselineRing {
 
     /// Evicts cached word slots while preserving `(high_water_rev, high_water_batch_id,
     /// high_water_view)` against stale rollback and pre-resync narrow `Full` races.
+    #[cfg(test)]
     pub(super) fn evict_words(&mut self) -> bool {
         let had_any = self.latest_slot.is_some() || self.meta.iter().any(|m| m.rev != 0);
         let empty = ClientBaselineSlotMeta {

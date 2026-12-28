@@ -1,7 +1,7 @@
 //! ADR-0006 End-to-End Protocol Seam Integration Suite.
 //!
 //! Verifies all cross-crate protocol seams over real wire-encoded `SimNet` packets:
-//! 1. `RoomPreset::validate()` cross-field enforcement + wire handshake `SchemaFingerprint` and
+//! 1. `AuthoritativePreset::validate()` cross-field enforcement + wire handshake `SchemaFingerprint` and
 //!    `BaryxCapacityParity` accept/reject gate on `Lane::ReliableOrdered`.
 //! 2. Early `Lane::UnreliableFast` state delta vs delayed `Lane::ReliableOrdered` `SessionEntitySlot`
 //!    binding race (zero panic, zero wrong-entity write, deterministic materialization once bound).
@@ -16,7 +16,7 @@ use baryx_3d::{
     BodyDesc3d, BodyId, Box3d, HalfSpace3d, PhysicsError, Shape3d, ShapeDesc3d, Sphere3d, Vec3,
     World3d,
 };
-use reelback::RoomPreset;
+use reelback::AuthoritativePreset;
 use reelback::core::{
     AuthoritativeSession, BeforeFrame, ClientRoom, ClientRoomConfig, ClientRoomEvent,
     CompletedTick, ConfirmationCutPart, ConfirmationCutTracker, EntityKey, FastAckMessage,
@@ -219,22 +219,22 @@ fn verify_handshake_packet(
 
 #[test]
 fn e2e_preset_validation_and_handshake_accept_reject_gate() {
-    // 1. Cross-field RoomPreset::validate() checks catch broken AOI, delay, clock, and thresholds!
-    let mut bad_aoi = RoomPreset::authoritative_action(1);
+    // 1. Cross-field AuthoritativePreset::validate() checks catch broken AOI, delay, clock, and thresholds!
+    let mut bad_aoi = AuthoritativePreset::authoritative_action(1);
     bad_aoi.interest.exit_radius_sq = bad_aoi.interest.enter_radius_sq;
     assert_eq!(
         bad_aoi.validate(),
         Err(SessionConfigError::InvalidPresetConstraint)
     );
 
-    let mut bad_delay = RoomPreset::authoritative_action(1);
+    let mut bad_delay = reelback::ArenaRollbackPreset::try_arena_rollback(2, 0, 1).unwrap();
     bad_delay.delay.max_delay = 99;
     assert_eq!(
         bad_delay.validate(),
         Err(SessionConfigError::InvalidPresetConstraint)
     );
 
-    let mut bad_reconcile = RoomPreset::authoritative_action(1);
+    let mut bad_reconcile = AuthoritativePreset::authoritative_action(1);
     bad_reconcile.reconcile.hard_rollback_pos_m = 0.001;
     assert_eq!(
         bad_reconcile.validate(),
@@ -269,7 +269,8 @@ fn e2e_preset_validation_and_handshake_accept_reject_gate() {
 
     // 2. Send REAL mismatched handshake over SimNet -> client session MUST stay Synchronizing!
     let cli_sess: AuthoritativeSession<(), u8> =
-        AuthoritativeSession::new(RoomPreset::authoritative_action(7).rollback, 0).unwrap();
+        AuthoritativeSession::new(AuthoritativePreset::authoritative_action(7).rollback, 0)
+            .unwrap();
     srv.try_send(
         s_to_c,
         OutboundMessage::reliable_ordered(encode_handshake(
@@ -364,12 +365,13 @@ fn e2e_multipart_confirmation_cut_residual_dropped_ack_and_baseline_missing_reco
     let mut srv_shadow = ShadowTable::new();
     let mut srv_peer = PeerReplicationState::new(PeerId(1));
 
-    let preset = RoomPreset::authoritative_action(0x000B_2026);
+    let preset = AuthoritativePreset::authoritative_action(0x000B_2026);
     assert!(preset.validate().is_ok());
+    let policy = preset.client_room_config().prediction.unwrap();
     let mut cli_sess: AuthoritativeSession<_, i8> =
-        AuthoritativeSession::new(preset.rollback, 0).unwrap();
+        AuthoritativeSession::new(policy.rollback, 0).unwrap();
     let start_frame = cli_sess
-        .initialize(&mut cli_host, preset.match_seed)
+        .initialize(&mut cli_host, policy.match_seed)
         .unwrap();
     cli_sess.set_required_scopes(&[scope_actor, scope_props]);
     let mut cli_epochs = ScopeEpochTracker::new();
@@ -552,16 +554,24 @@ fn e2e_multipart_confirmation_cut_residual_dropped_ack_and_baseline_missing_reco
             .or_default()
             .push((entity, words, auth_sleeping));
 
-        if let Some(m_tick) = cli_cuts.record_part(
-            ConfirmationCutPart {
-                tick,
-                scope,
-                required_structural_epoch: req_epoch,
-                part_index,
-                expected_parts,
-            },
-            cli_epochs,
-        ) {
+        if let Some(m_tick) = cli_cuts
+            .receive(
+                ConfirmationCutPart {
+                    tick,
+                    scope,
+                    required_structural_epoch: req_epoch,
+                    part_index,
+                    expected_parts,
+                },
+                1,
+                Timestamp::ZERO,
+                cli_epochs,
+                || Ok(0),
+                || Ok(Vec::new()),
+            )
+            .unwrap()
+            .map(|cut| cut.tick)
+        {
             assert!(cli_sess.record_authoritative_cut(scope, m_tick));
             if let Some(batch) = cli_staged.remove(&(scope, m_tick)) {
                 for (ent, w, sleep_flag) in batch {
@@ -1137,9 +1147,7 @@ fn e2e_m4_listen_server_host_and_impaired_remote_client_converge_under_single_mu
                             base_relevance: compute_base_relevance(
                                 dist_sq,
                                 100 * 100,
-                                64,
-                                500,
-                                idx == 0,
+                                if idx == 0 { 2000 } else { 1000 },
                             ),
                             spawn_gen: 0,
                         });
@@ -1311,7 +1319,7 @@ fn e2e_m5_mid_match_hot_join_baryx_bulk_and_reconnect_isolation() {
     }
 
     let (schemas, comp_id) = build_schemas();
-    let preset = RoomPreset::authoritative_action(0x5A5A);
+    let preset = AuthoritativePreset::authoritative_action(0x5A5A);
     let mem = InMemoryServerDriver::new(InMemoryConfig::default(), FixedPeerAuthHook);
     let connector = mem.connector();
 
@@ -1799,43 +1807,9 @@ fn e2e_m5_mid_match_hot_join_baryx_bulk_and_reconnect_isolation() {
 }
 
 #[test]
-fn host_identity_bindings_expiry_and_clock_preset_round_trip() {
-    use reelback::core::SessionId;
-    use reelback::{
-        EntityMap, EntityMapError, EntityResolver, InterpolationClock, PredictedSpawns, SpawnKey,
-    };
-    let id = EntityKey::new(NetworkEntityId::new(42).unwrap(), 2);
-    let other = EntityKey::new(id.network_id, 3);
-    let mut map = EntityMap::new();
-    map.bind(id, 100u32).unwrap();
-    assert_eq!(map.bind(id, 200), Err(EntityMapError::DuplicateEntity));
-    assert_eq!(map.bind(other, 100), Err(EntityMapError::DuplicateLocal));
-    assert_eq!(map.resolve(id), Some(&100));
-    assert_eq!(map.network_key(&100), Some(id));
-    assert_eq!(map.unbind_local(&100), Some(id));
-    map.bind(other, 100).unwrap();
-    assert_eq!(map.unbind(other), Some(100));
-    assert!(map.is_empty());
-    let key = |n| SpawnKey {
-        owner_session: SessionId::new(1, 1),
-        input_command_id: n,
-        emitter_id: 2,
-        emission_ordinal: 0,
-        archetype_schema_id: reelback::wire::ComponentId(1),
-    };
-    let mut spawns = PredictedSpawns::new();
-    for n in [3, 4, 1, 2] {
-        spawns.insert(key(n), n, BeforeFrame(4)).unwrap();
-    }
-    assert!(spawns.insert(key(2), 22, BeforeFrame(1)).is_err());
-    assert_eq!(spawns.confirm(key(1)), Some(1));
-    assert_eq!(spawns.reject(key(4)), Some(4));
-    let mut expired = vec![];
-    spawns.expire_into(BeforeFrame(3), &mut expired);
-    assert!(expired.is_empty());
-    spawns.expire_into(BeforeFrame(4), &mut expired);
-    assert_eq!(expired, [(key(2), 2), (key(3), 3)]);
-    assert!(spawns.is_empty());
+fn clock_preset_round_trip() {
+    let id = EntityKey::try_from_raw(42, 2).unwrap();
+    use reelback::core::InterpolationClock;
     let mut clock = InterpolationClock::new();
     let dt = std::num::NonZeroU64::new(10).unwrap();
     assert!(clock.advance_render_time(Timestamp::ZERO, dt).is_none());
@@ -1844,7 +1818,7 @@ fn host_identity_bindings_expiry_and_clock_preset_round_trip() {
     assert_eq!(time.whole, CompletedTick((1 << 56) + 1));
     assert_eq!(time.fraction, 0.5);
     assert_eq!(clock.advance_render_time(Timestamp(19), dt), Some(time));
-    let mut preset = RoomPreset::authoritative_action(1);
+    let mut preset = AuthoritativePreset::authoritative_action(1);
     preset.clock.max_slew_per_step = 7;
     let mut mem = InMemoryServerDriver::new(Default::default(), SequentialAuthHook::default());
     let mut client = ClientRoom::new(
@@ -1861,8 +1835,8 @@ fn host_identity_bindings_expiry_and_clock_preset_round_trip() {
 }
 #[test]
 fn typed_mux_and_application_broadcast_enforce_lane_and_exclusion() {
+    use reelback::core::{AppMessage, decode_typed_app_message};
     use reelback::wire::{DecodeError, EncodeError};
-    use reelback::{AppMessage, decode_typed_app_message};
     #[derive(Debug, PartialEq)]
     struct Notice(u8);
     impl AppMessage for Notice {
@@ -1916,7 +1890,7 @@ fn typed_mux_and_application_broadcast_enforce_lane_and_exclusion() {
     let mut received = vec![];
     for client in &mut clients {
         let _ = client.poll_with(now, budget, |ev| {
-            if let reelback::ClientEventRef::AppMessageReceived { lane, payload } = ev {
+            if let reelback::core::ClientEventRef::AppMessageReceived { lane, payload } = ev {
                 received.push(decode_typed_app_message::<Notice>(lane, payload).unwrap().0);
                 assert!(decode_typed_app_message::<Notice>(Lane::ReliableBulk, payload).is_err());
             }

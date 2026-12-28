@@ -16,7 +16,7 @@ use baryx_3d::{
 };
 use baryx_character::{CharacterSettings3d, CharacterVirtual3d, UpdateSettings};
 use baryx_vehicle::{VehicleController3d, VehicleDesc3d, VehicleInput, WheelDesc3d};
-use reelback::RoomPreset;
+use reelback::ArenaRollbackPreset;
 use reelback::core::{
     BeforeFrame, CheckpointDelayPolicy, CompletedTick, DeterministicSession, EntityKey,
     NetworkEntityId, NoopTelemetrySink, PortableCheckpoint, RepeatLastInputPredictor,
@@ -282,7 +282,7 @@ fn cross_arch_golden_determinism_parity_vector() {
     let mut sink = NoopTelemetrySink;
 
     // 1. Direct zero-rollback reference timeline + wire-quantized dyadic transcript digest.
-    let preset = RoomPreset::try_arena_rollback(2, 0, GOLDEN_MATCH_SEED).unwrap();
+    let preset = ArenaRollbackPreset::try_arena_rollback(2, 0, GOLDEN_MATCH_SEED).unwrap();
     let mut ref_host = GoldenDriver::build();
     let mut ref_sess: DeterministicSession<_, _, ()> =
         DeterministicSession::new(preset.rollback, GoldenInput::default()).unwrap();

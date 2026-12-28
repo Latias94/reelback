@@ -5,6 +5,7 @@
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::rc::Rc;
+use std::{format, println, vec, vec::Vec};
 
 use reelback_core::{
     AuthHook, ClientRoom, ClientRoomConfig, ClientRoomEvent, CompletedTick,
@@ -17,9 +18,9 @@ use reelback_core::{
     ScopedEntities, ScopedEntityPhase, SendError, SequentialAuthHook, ServerRoom, ServerRoomConfig,
     ServerRoomEvent, SessionId, ShadowTable, SmoothingAction, SnapshotInterpolationBuffer,
     StateBatchDecodeScratch, StateBatchSink, Timestamp, TransportDriver, TransportEvent,
-    TransportMux, WIRE_TAG_CLIENT_IN_GAME, WIRE_TAG_CLIENT_INPUT, WIRE_TAG_FAST_ACK,
-    WIRE_TAG_SCOPE_LIFECYCLE, WIRE_TAG_STATE_BATCH, compute_base_relevance,
-    decode_state_batch_datagram,
+    TransportMux, compute_base_relevance, decode_compact_state_batch_datagram,
+    wire_tags::WIRE_TAG_CLIENT_IN_GAME, wire_tags::WIRE_TAG_FAST_ACK,
+    wire_tags::WIRE_TAG_SCOPE_LIFECYCLE,
 };
 use reelback_wire::{
     BitWriter, BudgetTracker, ComponentId, ComponentSchema, DecodeBudget, DecodeError,
@@ -116,18 +117,15 @@ impl StateBatchSink for TestDecodeSink {
         }
     }
 
-    fn on_record(
-        &mut self,
-        _batch_id: u32,
-        entity: EntityKey,
-        _spawn_gen: u64,
-        component: ComponentId,
-        record_rev: u64,
-        _view: ViewMask,
-        _tick: CompletedTick,
-        action: DecodedRecordAction,
-        decoded_words: &[u32],
-    ) -> RecordApplyOutcome {
+    fn on_record(&mut self, record: reelback_core::DecodedRecord<'_>) -> RecordApplyOutcome {
+        let reelback_core::DecodedRecord {
+            entity,
+            component,
+            record_rev,
+            action,
+            decoded_words,
+            ..
+        } = record;
         if self.reject_entities.contains(&entity) {
             return RecordApplyOutcome::Rejected;
         }

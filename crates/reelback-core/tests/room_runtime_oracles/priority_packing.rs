@@ -11,7 +11,7 @@ fn priority_accumulator_prevents_starvation_dedups_and_handles_oversized_and_wou
     let mut decode_scratch = StateBatchDecodeScratch::with_capacity(9);
     let mut sink = TestDecodeSink::default();
 
-    // 24 dirty entities packed under a tight 320-byte MTU cap (~4 records per tick at 47B prefix + payload).
+    // 24 dirty entities packed under a tight 320-byte MTU cap (inline entity keys and payloads).
     let entities: Vec<EntityKey> = (1..=24u64).map(|id| entity(id, 0)).collect();
     let mut send_counts = [0u32; 24];
     let mut datagram_buf = [0u8; 320];
@@ -24,7 +24,8 @@ fn priority_accumulator_prevents_starvation_dedups_and_handles_oversized_and_wou
                 .upsert(&schemas, ent, comp_id, CompletedTick(tick), &w, false)
                 .unwrap();
             let dist_sq = ((idx as u64) * 20).pow(2);
-            let rel = compute_base_relevance(dist_sq, 100 * 100, 100, 500, idx == 0);
+            let rel =
+                compute_base_relevance(dist_sq, 100 * 100, if idx == 0 { 2000 } else { 1000 });
             candidates.push(PriorityCandidate {
                 entity: ent,
                 component: comp_id,
@@ -43,17 +44,25 @@ fn priority_accumulator_prevents_starvation_dedups_and_handles_oversized_and_wou
         });
 
         let summary = packer
-            .pack_for_peer(
-                &shadow,
-                &schemas,
-                &mut peer,
-                &mut priority,
-                &candidates,
-                CompletedTick(tick),
-                320,
+            .prepare(
+                reelback_core::PackRequest {
+                    shadow: &shadow,
+                    schemas: &schemas,
+                    peer: &peer,
+                    priority: &priority,
+                    candidates: &candidates,
+                    scoped: None,
+                    tick: CompletedTick(tick),
+                    mtu: 320,
+                    pack_budget_bytes: 320,
+                    policy: &|_, _| (0, 1),
+                },
                 &mut datagram_buf,
-                |_, _, _| {},
             )
+            .and_then(|summary| {
+                packer.commit(&mut peer, &mut priority)?;
+                Ok(summary)
+            })
             .unwrap();
         assert!(summary.record_count > 0);
         assert_eq!(summary.oversized_count, 0);
@@ -62,11 +71,12 @@ fn priority_accumulator_prevents_starvation_dedups_and_handles_oversized_and_wou
 
         let mut budget = BudgetTracker::new(DecodeBudget::default());
         sink.applied.clear();
-        let (hdr, applied_mask) = decode_state_batch_datagram(
+        let (hdr, applied_mask) = decode_compact_state_batch_datagram(
             &schemas,
             &datagram_buf[..summary.bytes_written],
             &mut budget,
             &mut decode_scratch,
+            |_| None,
             &mut sink,
         )
         .unwrap();
@@ -105,22 +115,27 @@ fn priority_accumulator_prevents_starvation_dedups_and_handles_oversized_and_wou
             false,
         )
         .unwrap();
-    let mut tiny_buf = [0u8; 64];
+    let mut tiny_buf = [0u8; 32];
     let over = packer
-        .prepare_for_peer(
-            &shadow,
-            &schemas,
-            &peer,
-            &mut priority,
-            &[PriorityCandidate {
-                entity: e_big,
-                component: comp_id,
-                view: ViewMask::PUBLIC,
-                base_relevance: 1000,
-                spawn_gen: 1,
-            }],
-            CompletedTick(31),
-            64,
+        .prepare(
+            reelback_core::PackRequest {
+                shadow: &shadow,
+                schemas: &schemas,
+                peer: &peer,
+                priority: &priority,
+                candidates: &[PriorityCandidate {
+                    entity: e_big,
+                    component: comp_id,
+                    view: ViewMask::PUBLIC,
+                    base_relevance: 1000,
+                    spawn_gen: 1,
+                }],
+                scoped: None,
+                tick: CompletedTick(31),
+                mtu: 64,
+                pack_budget_bytes: 64,
+                policy: &|_, _| (0, 1),
+            },
             &mut tiny_buf,
         )
         .unwrap();
@@ -130,26 +145,31 @@ fn priority_accumulator_prevents_starvation_dedups_and_handles_oversized_and_wou
     // Two-phase prepare + discard (WouldBlock simulation) MUST NOT burn batch_id or wipe priority!
     let next_before = peer.peek_next_batch_id();
     let prep = packer
-        .prepare_for_peer(
-            &shadow,
-            &schemas,
-            &peer,
-            &mut priority,
-            &[PriorityCandidate {
-                entity: e_big,
-                component: comp_id,
-                view: ViewMask::PUBLIC,
-                base_relevance: 1000,
-                spawn_gen: 1,
-            }],
-            CompletedTick(31),
-            320,
+        .prepare(
+            reelback_core::PackRequest {
+                shadow: &shadow,
+                schemas: &schemas,
+                peer: &peer,
+                priority: &priority,
+                candidates: &[PriorityCandidate {
+                    entity: e_big,
+                    component: comp_id,
+                    view: ViewMask::PUBLIC,
+                    base_relevance: 1000,
+                    spawn_gen: 1,
+                }],
+                scoped: None,
+                tick: CompletedTick(31),
+                mtu: 320,
+                pack_budget_bytes: 320,
+                policy: &|_, _| (0, 1),
+            },
             &mut datagram_buf,
         )
         .unwrap();
     assert_eq!(prep.record_count, 1);
     assert_eq!(prep.batch_id, next_before);
-    packer.discard_prepared();
+    packer.discard();
     assert_eq!(peer.peek_next_batch_id(), next_before);
 
     // Whole-batch atomicity: if DecodeBudget fails mid-batch, ZERO sink.on_record calls occur!
@@ -176,32 +196,40 @@ fn priority_accumulator_prevents_starvation_dedups_and_handles_oversized_and_wou
         )
         .unwrap();
     let two_sum = packer
-        .pack_for_peer(
-            &shadow,
-            &schemas,
-            &mut peer,
-            &mut priority,
-            &[
-                PriorityCandidate {
-                    entity: e_a,
-                    component: comp_id,
-                    view: ViewMask::PUBLIC,
-                    base_relevance: 1000,
-                    spawn_gen: 1,
-                },
-                PriorityCandidate {
-                    entity: e_b,
-                    component: comp_id,
-                    view: ViewMask::PUBLIC,
-                    base_relevance: 1000,
-                    spawn_gen: 1,
-                },
-            ],
-            CompletedTick(32),
-            320,
+        .prepare(
+            reelback_core::PackRequest {
+                shadow: &shadow,
+                schemas: &schemas,
+                peer: &peer,
+                priority: &priority,
+                candidates: &[
+                    PriorityCandidate {
+                        entity: e_a,
+                        component: comp_id,
+                        view: ViewMask::PUBLIC,
+                        base_relevance: 1000,
+                        spawn_gen: 1,
+                    },
+                    PriorityCandidate {
+                        entity: e_b,
+                        component: comp_id,
+                        view: ViewMask::PUBLIC,
+                        base_relevance: 1000,
+                        spawn_gen: 1,
+                    },
+                ],
+                scoped: None,
+                tick: CompletedTick(32),
+                mtu: 320,
+                pack_budget_bytes: 320,
+                policy: &|_, _| (0, 1),
+            },
             &mut datagram_buf,
-            |_, _, _| {},
         )
+        .and_then(|summary| {
+            packer.commit(&mut peer, &mut priority)?;
+            Ok(summary)
+        })
         .unwrap();
     assert_eq!(two_sum.record_count, 2);
 
@@ -210,11 +238,12 @@ fn priority_accumulator_prevents_starvation_dedups_and_handles_oversized_and_wou
         max_entities_per_packet: 1, // fails on record #2
         ..DecodeBudget::default()
     });
-    let err = decode_state_batch_datagram(
+    let err = decode_compact_state_batch_datagram(
         &schemas,
         &datagram_buf[..two_sum.bytes_written],
         &mut tight_budget,
         &mut decode_scratch,
+        |_| None,
         &mut sink,
     )
     .unwrap_err();
@@ -227,11 +256,12 @@ fn priority_accumulator_prevents_starvation_dedups_and_handles_oversized_and_wou
     // RecordApplyOutcome::Rejected clears corresponding applied_mask bit!
     sink.reject_entities.push(e_a);
     let mut ok_budget = BudgetTracker::new(DecodeBudget::default());
-    let (_hdr, mask) = decode_state_batch_datagram(
+    let (_hdr, mask) = decode_compact_state_batch_datagram(
         &schemas,
         &datagram_buf[..two_sum.bytes_written],
         &mut ok_budget,
         &mut decode_scratch,
+        |_| None,
         &mut sink,
     )
     .unwrap();
@@ -585,93 +615,106 @@ fn audit_p2_packer_binding_tiebreak_view_dedup_lifecycle_fairness_and_poll_budge
         )
         .unwrap();
 
-    // P2-1: commit_prepared rejects mismatched peer or intervening batch_id without corrupting priority.
+    // P2-1: commit rejects mismatched peer or intervening batch_id without corrupting priority.
     let mut peer_a = PeerReplicationState::new(PeerId(1));
     let mut peer_b = PeerReplicationState::new(PeerId(2));
     let mut prio = PriorityAccumulator::new();
     let mut packer = MtuStateDatagramPacker::new();
     let mut buf = [0u8; 256];
     let prep = packer
-        .prepare_for_peer(
-            &shadow,
-            &schemas,
-            &peer_a,
-            &mut prio,
-            &[PriorityCandidate {
-                entity: e1,
-                component: comp_id,
-                view: ViewMask::PUBLIC,
-                base_relevance: 1000,
-                spawn_gen: 1,
-            }],
-            CompletedTick(1),
-            256,
+        .prepare(
+            reelback_core::PackRequest {
+                shadow: &shadow,
+                schemas: &schemas,
+                peer: &peer_a,
+                priority: &prio,
+                candidates: &[PriorityCandidate {
+                    entity: e1,
+                    component: comp_id,
+                    view: ViewMask::PUBLIC,
+                    base_relevance: 1000,
+                    spawn_gen: 1,
+                }],
+                scoped: None,
+                tick: CompletedTick(1),
+                mtu: 256,
+                pack_budget_bytes: 256,
+                policy: &|_, _| (0, 1),
+            },
             &mut buf,
         )
         .unwrap();
     assert_eq!(prep.record_count, 1);
     assert_eq!(
-        packer.commit_prepared(&mut peer_b, &mut prio),
+        packer.commit(&mut peer_b, &mut prio),
         Err(ReplicationError::PreparedBatchMismatch)
     );
     // P2-2: mid-prepare error leaves 0 committable records.
-    let err = packer.prepare_for_peer(
-        &shadow,
-        &SchemaTable::new(), // missing comp_id!
-        &peer_a,
-        &mut prio,
-        &[PriorityCandidate {
+    let err = packer.prepare(
+        reelback_core::PackRequest{shadow:&shadow,schemas:&SchemaTable::new(),peer:// missing comp_id!
+        &peer_a,priority:&prio,candidates:&[PriorityCandidate {
             entity: e1,
             component: comp_id,
             view: ViewMask::PUBLIC,
             base_relevance: 1000,
             spawn_gen: 1,
-        }],
-        CompletedTick(1),
-        256,
+        }],scoped:None,tick:CompletedTick(1),mtu:256,pack_budget_bytes:256,policy:&|_,_|(0,1)},
         &mut buf,
     );
     assert!(err.is_err());
-    assert_eq!(packer.commit_prepared(&mut peer_a, &mut prio).unwrap(), 0);
+    assert_eq!(packer.commit(&mut peer_a, &mut prio).unwrap(), 0);
 
     // P2-3: mtu < 14 with clean entities reports 0 oversized; oversized dirty entity builds debt.
     let mut clean_peer = PeerReplicationState::new(PeerId(5));
     let s_clean = packer
-        .pack_for_peer(
-            &shadow,
-            &schemas,
-            &mut clean_peer,
-            &mut prio,
-            &[PriorityCandidate {
-                entity: e1,
-                component: comp_id,
-                view: ViewMask::PUBLIC,
-                base_relevance: 1000,
-                spawn_gen: 1,
-            }],
-            CompletedTick(1),
-            256,
+        .prepare(
+            reelback_core::PackRequest {
+                shadow: &shadow,
+                schemas: &schemas,
+                peer: &clean_peer,
+                priority: &prio,
+                candidates: &[PriorityCandidate {
+                    entity: e1,
+                    component: comp_id,
+                    view: ViewMask::PUBLIC,
+                    base_relevance: 1000,
+                    spawn_gen: 1,
+                }],
+                scoped: None,
+                tick: CompletedTick(1),
+                mtu: 256,
+                pack_budget_bytes: 256,
+                policy: &|_, _| (0, 1),
+            },
             &mut buf,
-            |_, _, _| {},
         )
+        .and_then(|summary| {
+            packer.commit(&mut clean_peer, &mut prio)?;
+            Ok(summary)
+        })
         .unwrap();
     assert_eq!(clean_peer.on_state_ack(s_clean.batch_id, 1), 1);
     let mut tiny = [0u8; 8];
     let clean_tiny = packer
-        .prepare_for_peer(
-            &shadow,
-            &schemas,
-            &clean_peer,
-            &mut prio,
-            &[PriorityCandidate {
-                entity: e1,
-                component: comp_id,
-                view: ViewMask::PUBLIC,
-                base_relevance: 1000,
-                spawn_gen: 1,
-            }],
-            CompletedTick(2),
-            8,
+        .prepare(
+            reelback_core::PackRequest {
+                shadow: &shadow,
+                schemas: &schemas,
+                peer: &clean_peer,
+                priority: &prio,
+                candidates: &[PriorityCandidate {
+                    entity: e1,
+                    component: comp_id,
+                    view: ViewMask::PUBLIC,
+                    base_relevance: 1000,
+                    spawn_gen: 1,
+                }],
+                scoped: None,
+                tick: CompletedTick(2),
+                mtu: 8,
+                pack_budget_bytes: 8,
+                policy: &|_, _| (0, 1),
+            },
             &mut tiny,
         )
         .unwrap();
@@ -679,23 +722,31 @@ fn audit_p2_packer_binding_tiebreak_view_dedup_lifecycle_fairness_and_poll_budge
 
     let mut prio_over = PriorityAccumulator::new();
     let over_sum = packer
-        .pack_for_peer(
-            &shadow,
-            &schemas,
-            &mut peer_a,
-            &mut prio_over,
-            &[PriorityCandidate {
-                entity: e2,
-                component: comp_id,
-                view: ViewMask::PUBLIC,
-                base_relevance: 500,
-                spawn_gen: 1,
-            }],
-            CompletedTick(2),
-            8,
+        .prepare(
+            reelback_core::PackRequest {
+                shadow: &shadow,
+                schemas: &schemas,
+                peer: &peer_a,
+                priority: &prio_over,
+                candidates: &[PriorityCandidate {
+                    entity: e2,
+                    component: comp_id,
+                    view: ViewMask::PUBLIC,
+                    base_relevance: 500,
+                    spawn_gen: 1,
+                }],
+                scoped: None,
+                tick: CompletedTick(2),
+                mtu: 8,
+                pack_budget_bytes: 8,
+                policy: &|_, _| (0, 1),
+            },
             &mut tiny,
-            |_, _, _| {},
         )
+        .and_then(|summary| {
+            packer.commit(&mut peer_a, &mut prio_over)?;
+            Ok(summary)
+        })
         .unwrap();
     assert_eq!(over_sum.oversized_count, 1);
     assert_eq!(prio_over.inspect(e2, comp_id), Some((500, 1)));
@@ -905,21 +956,25 @@ fn compact_authorization_precedes_intersection_and_slot_selection() {
         let mut peer = PeerReplicationState::new(PeerId(1));
         let mut priority = PriorityAccumulator::new();
         let result = packer
-            .prepare_compact_for_peer(
-                &shadow,
-                &schemas,
-                &peer,
-                &mut priority,
-                scope,
-                candidates,
-                CompletedTick(1),
-                512,
+            .prepare(
+                reelback_core::PackRequest {
+                    shadow: &shadow,
+                    schemas: &schemas,
+                    peer: &peer,
+                    priority: &priority,
+                    candidates,
+                    scoped: Some(scope),
+                    tick: CompletedTick(1),
+                    mtu: 512,
+                    pack_budget_bytes: 512,
+                    policy: &|_, _| (0, 1),
+                },
                 &mut [0; 512],
             )
             .unwrap();
         assert_eq!(result.record_count, expected);
         if expected > 0 {
-            let id = packer.commit_prepared(&mut peer, &mut priority).unwrap();
+            let id = packer.commit(&mut peer, &mut priority).unwrap();
             peer.on_state_ack(id, 1);
             assert_eq!(
                 peer.baseline(key, component).unwrap().acked_view_mask,
@@ -1138,7 +1193,7 @@ fn older_batches_reject_future_words_and_full_fits_when_residual_does_not() {
         base_relevance: 100,
         spawn_gen: 1,
     }];
-    let mut buf = [0u8; 62]; // 14 header + 47 prefix + 8 bits Full. Residual needs an escape.
+    let mut buf = [0u8; 41]; // 14 header + 26 prefix + 8 bits Full. Residual needs an escape.
     shadow
         .upsert(&schemas, entity, component, CompletedTick(2), &[0], false)
         .unwrap();
@@ -1152,14 +1207,19 @@ fn older_batches_reject_future_words_and_full_fits_when_residual_does_not() {
         );
     }
     assert!(matches!(
-        packer.prepare_for_peer(
-            &shadow,
-            &schemas,
-            &peer,
-            &mut priority,
-            &candidates,
-            CompletedTick(1),
-            62,
+        packer.prepare(
+            reelback_core::PackRequest {
+                shadow: &shadow,
+                schemas: &schemas,
+                peer: &peer,
+                priority: &priority,
+                candidates: &candidates,
+                scoped: None,
+                tick: CompletedTick(1),
+                mtu: 41,
+                pack_budget_bytes: 41,
+                policy: &|_, _| (0, 1)
+            },
             &mut buf
         ),
         Err(ReplicationError::MissingShadowEntry)
@@ -1176,20 +1236,28 @@ fn older_batches_reject_future_words_and_full_fits_when_residual_does_not() {
             )
             .unwrap();
         let summary = packer
-            .pack_for_peer(
-                &shadow,
-                &schemas,
-                &mut peer,
-                &mut priority,
-                &candidates,
-                CompletedTick(tick),
-                62,
+            .prepare(
+                reelback_core::PackRequest {
+                    shadow: &shadow,
+                    schemas: &schemas,
+                    peer: &peer,
+                    priority: &priority,
+                    candidates: &candidates,
+                    scoped: None,
+                    tick: CompletedTick(tick),
+                    mtu: 41,
+                    pack_budget_bytes: 41,
+                    policy: &|_, _| (0, 1),
+                },
                 &mut buf,
-                |_, _, _| {},
             )
+            .and_then(|summary| {
+                packer.commit(&mut peer, &mut priority)?;
+                Ok(summary)
+            })
             .unwrap();
-        assert_eq!(summary.bytes_written, 62);
-        assert_eq!(buf[61] & 1, reelback_wire::StateEncoding::Full as u8);
+        assert_eq!(summary.bytes_written, 41);
+        assert_eq!(buf[40] & 1, reelback_wire::StateEncoding::Full as u8);
         assert_eq!(peer.on_state_ack(summary.batch_id, 1), 1);
     }
 }
@@ -1230,17 +1298,20 @@ fn compact_atomic_residuals_retry_as_two_full_records_in_28_bytes() {
                 .unwrap();
         }
         let result = packer
-            .prepare_compact_grouped_for_peer(
-                &shadow,
-                &schemas,
-                &peer,
-                &mut priority,
-                &scoped,
-                &candidates,
-                tick,
-                28,
+            .prepare(
+                reelback_core::PackRequest {
+                    shadow: &shadow,
+                    schemas: &schemas,
+                    peer: &peer,
+                    priority: &priority,
+                    candidates: &candidates,
+                    scoped: Some(&scoped),
+                    tick,
+                    mtu: 28,
+                    pack_budget_bytes: 28,
+                    policy: &|_, _| (1, 1),
+                },
                 &mut buf,
-                |_, _| 1,
             )
             .unwrap();
         assert_eq!(
@@ -1257,7 +1328,181 @@ fn compact_atomic_residuals_retry_as_two_full_records_in_28_bytes() {
                 .iter()
                 .all(|r| r.encoding == StateEncoding::Full)
         );
-        packer.commit_prepared(&mut peer, &mut priority).unwrap();
+        packer.commit(&mut peer, &mut priority).unwrap();
         assert_eq!(peer.on_state_ack(result.batch_id, 0b11), 2);
     }
+}
+
+#[test]
+fn mixed_inline_keys_keep_slot_siblings_compact_and_decode_atomically() {
+    let (schemas, component) = make_schema_table();
+    let mut scope = ScopedEntities::new();
+    let mut shadow = ShadowTable::new();
+    for n in 1..=16385 {
+        scope.on_enter_or_update(entity(n, 0), ViewMask::PUBLIC);
+    }
+    let a = entity(1, 0);
+    let b = entity(16385, 0);
+    let slot = scope.slot_for(a).unwrap();
+    assert!(scope.slot_for(b).is_none());
+    let candidates = [a, b].map(|key| {
+        shadow
+            .upsert(
+                &schemas,
+                key,
+                component,
+                CompletedTick(1),
+                &pack_words([0.; 3], 7, 0),
+                false,
+            )
+            .unwrap();
+        PriorityCandidate::new(key, component, ViewMask::PUBLIC, 1)
+    });
+    let mut buf = [0; 256];
+    let mut packer = MtuStateDatagramPacker::new();
+    let batch = packer
+        .prepare(
+            reelback_core::PackRequest {
+                shadow: &shadow,
+                schemas: &schemas,
+                peer: &PeerReplicationState::new(PeerId(1)),
+                priority: &PriorityAccumulator::new(),
+                candidates: &candidates,
+                scoped: Some(&scope),
+                tick: CompletedTick(1),
+                mtu: 256,
+                pack_budget_bytes: 256,
+                policy: &|_, _| (0, 1),
+            },
+            &mut buf,
+        )
+        .unwrap();
+    assert_eq!(batch.record_count, 2);
+    assert_eq!(buf[16] & 0x80, 0);
+    let mut scratch = StateBatchDecodeScratch::with_capacity(9);
+    let mut sink = TestDecodeSink::default();
+    for n in [batch.bytes_written - 1, batch.bytes_written] {
+        let result = decode_compact_state_batch_datagram(
+            &schemas,
+            &buf[..n],
+            &mut BudgetTracker::new(DecodeBudget::default()),
+            &mut scratch,
+            |s| (s == slot).then_some((a, 1)),
+            &mut sink,
+        );
+        if n == batch.bytes_written {
+            assert_eq!(result.unwrap().1, 3);
+            assert_eq!(sink.applied[1].0, b);
+        } else {
+            assert!(result.is_err());
+            assert!(sink.applied.is_empty());
+        }
+    }
+}
+
+#[test]
+fn fence_credit_is_local_even_with_more_than_64_atomic_groups() {
+    let (schemas, component) = make_schema_table();
+    let mut shadow = ShadowTable::new();
+    let mut peer = PeerReplicationState::new(PeerId(1));
+    let mut priority = PriorityAccumulator::new();
+    let mut packer = MtuStateDatagramPacker::new();
+    let mut bytes = [0; 256];
+    let ordinary = entity(1, 0);
+    let mut candidates = vec![PriorityCandidate::new(
+        ordinary,
+        component,
+        ViewMask::PUBLIC,
+        500,
+    )];
+    shadow
+        .upsert(
+            &schemas,
+            ordinary,
+            component,
+            CompletedTick(1),
+            &pack_words([0.0; 3], 100, 10),
+            false,
+        )
+        .unwrap();
+    let first = packer
+        .prepare(
+            reelback_core::PackRequest {
+                shadow: &shadow,
+                schemas: &schemas,
+                peer: &peer,
+                priority: &priority,
+                candidates: &candidates,
+                scoped: None,
+                tick: CompletedTick(1),
+                mtu: 256,
+                pack_budget_bytes: 0,
+                policy: &|_, _| (0, 1),
+            },
+            &mut bytes,
+        )
+        .unwrap();
+    assert_eq!(first.record_count, 1);
+    packer.commit(&mut peer, &mut priority).unwrap();
+    assert_eq!(peer.on_state_ack(first.batch_id, 1), 1);
+    for id in 1..=131 {
+        let key = entity(id, 0);
+        shadow
+            .upsert(
+                &schemas,
+                key,
+                component,
+                CompletedTick(2),
+                &pack_words([1.0; 3], 99, 10),
+                false,
+            )
+            .unwrap();
+        if id > 1 {
+            candidates.push(PriorityCandidate::new(key, component, ViewMask::PUBLIC, 1));
+        }
+    }
+    // Every pair needs more than 64 bytes. The unrelated, high-priority delta fits on its own.
+    let policy = |key: EntityKey, _| ((key.network_id.get() / 2) as u32, 1);
+    let second = packer
+        .prepare(
+            reelback_core::PackRequest {
+                shadow: &shadow,
+                schemas: &schemas,
+                peer: &peer,
+                priority: &priority,
+                candidates: &candidates,
+                scoped: None,
+                tick: CompletedTick(2),
+                mtu: 64,
+                pack_budget_bytes: 0,
+                policy: &policy,
+            },
+            &mut bytes,
+        )
+        .unwrap();
+    assert_eq!(second.record_count, 0);
+    assert_eq!(second.deferred_count, 131);
+    packer.commit(&mut peer, &mut priority).unwrap();
+    assert_eq!(priority.inspect(ordinary, component), Some((500, 1)));
+    // A normal sibling of a fence may borrow together with it. Rejection preserves the debt.
+    let group = packer
+        .prepare(
+            reelback_core::PackRequest {
+                shadow: &shadow,
+                schemas: &schemas,
+                peer: &peer,
+                priority: &priority,
+                candidates: &candidates[..2],
+                scoped: None,
+                tick: CompletedTick(3),
+                mtu: 256,
+                pack_budget_bytes: 0,
+                policy: &|_, _| (1, 1),
+            },
+            &mut bytes,
+        )
+        .unwrap();
+    assert_eq!(group.record_count, 2);
+    packer.discard();
+    assert_eq!(priority.inspect(ordinary, component), Some((500, 1)));
 }

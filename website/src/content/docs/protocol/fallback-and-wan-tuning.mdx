@@ -46,9 +46,8 @@ fn main() {
     for now in [Timestamp::ZERO, Timestamp::from_millis(60_000)] {
         let _ = driver.poll(now, &mut events, PollBudget::default());
     }
-    assert_eq!(driver.phase(), FallbackPhase::Stopped {
-        reason: FallbackStopReason::AuthRejected(0x5343),
-    });
+    assert_eq!(driver.stop_reason(), Some(FallbackStopReason::AuthRejected(0x5343)));
+    drop(driver);
     assert_eq!(attempts, [0, 1]);
 }
 ```
@@ -64,3 +63,5 @@ fn main() {
 `cloud_wan(8_000_000)` shares 8 Mbit/s among active peers. With eight peers at 60 Hz that starts at about 2,083 bytes per peer per tick, before packet overhead. `with_packet_overhead(64)` charges an estimated 64 bytes per accepted packet without raising the MTU. Inspect `server.egress_status()` for estimated bit rate and throttled ticks.
 
 `wan_tuned` enables `InputAckPolicy::PiggybackOnState`. Matching clients can read a 20-byte input ACK alongside state in a Lane 0 `0x55` envelope. Idle peers or small MTUs use rate-limited standalone ACKs with a 50 ms interval. `ReliableFallback` always sends non-replaceable standalone ACKs, so replacing a queued snapshot cannot erase an ACK. Keep all ACKs on the [fast lane](/reelback/protocol/three-lane-transports/).
+
+Each peer refills at the lowest of its fair room share, peer cap and estimated transport bandwidth. Accepted reliable packets, confirmation cuts and ACKs consume the same tokens. Only a critical record and its atomic group can borrow up to one MTU. Deferred records accumulate priority.

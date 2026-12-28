@@ -1,7 +1,8 @@
 use reelback_core::{
-    BULK_CHUNK_HEADER_BYTES, BulkChunkSender, BulkError, BulkReassembler, BulkReassemblerConfig,
-    BulkSenderConfig, CompletedBulkTransfer, PayloadLimits, Timestamp,
+    BulkChunkSender, BulkError, BulkReassembler, BulkReassemblerConfig, BulkSenderConfig,
+    CompletedBulkTransfer, PayloadLimits, Timestamp, wire_tags::BULK_CHUNK_HEADER_BYTES,
 };
+use std::{vec, vec::Vec};
 
 #[test]
 fn checkpoint_retries_and_reassembles_final_chunk_first() {
