@@ -30,10 +30,10 @@ impl reelback_wire::ReplicateShadow for ToyActor {
         })
     }
     fn apply_shadow_for_view(&mut self, words: &[u32], view: ViewMask) -> Result<(), DecodeError> {
-        if (view.0 & ViewMask::PUBLIC.0) != 0 {
+        if (view.bits() & ViewMask::PUBLIC.bits()) != 0 {
             self.hp = words[0];
         }
-        if (view.0 & ViewMask::OWNER.0) != 0 {
+        if (view.bits() & ViewMask::OWNER.bits()) != 0 {
             self.ammo = words[1];
         }
         Ok(())
@@ -590,7 +590,7 @@ fn td09_client_scope_ack_overflow_fails_closed() {
                 payload.extend_from_slice(&eid.to_le_bytes());
                 payload.extend_from_slice(&0u32.to_le_bytes());
                 payload.extend_from_slice(&1u64.to_le_bytes());
-                payload.push(ViewMask::PUBLIC.0);
+                payload.push(ViewMask::PUBLIC.bits());
                 payload.extend_from_slice(&[0, 0, 0]);
             }
             srv_tight

@@ -151,7 +151,7 @@ impl ClientBaselineRing {
         is_full: bool,
         src_words: &[u32],
     ) -> BaselineInsertOutcome {
-        if src_words.len() != self.word_len || rev == 0 || batch_id == 0 || !view.is_valid() {
+        if src_words.len() != self.word_len || rev == 0 || batch_id == 0 {
             return BaselineInsertOutcome::Rejected;
         }
         if rev < self.high_water_rev {
@@ -161,7 +161,7 @@ impl ClientBaselineRing {
             if !is_full || !batch_id_is_newer(batch_id, self.high_water_batch_id) {
                 return BaselineInsertOutcome::Rejected;
             }
-            if (self.high_water_view.0 & !view.0) != 0 {
+            if !view.contains(self.high_water_view) {
                 self.high_water_batch_id = batch_id;
                 return BaselineInsertOutcome::NeedsBaselineResync;
             }
@@ -172,7 +172,7 @@ impl ClientBaselineRing {
             if let Some(m) = self.meta.get_mut(idx)
                 && m.rev == rev
             {
-                let view_expanded = (view.0 & !m.view.0) != 0;
+                let view_expanded = !m.view.contains(view);
                 let newer_batch = batch_id_is_newer(batch_id, m.batch_id);
                 if !newer_batch {
                     if batch_id != m.batch_id {

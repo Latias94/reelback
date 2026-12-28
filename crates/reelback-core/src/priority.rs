@@ -6,8 +6,8 @@ use alloc::vec::Vec;
 use core::ops::Bound;
 
 use reelback_wire::{
-    BitReader, BitWriter, BudgetTracker, ComponentId, DecodeError, EncodeError, SchemaTable,
-    StateEncoding, ViewMask, decode_component, validate_component_delta_without_baseline,
+    BitReader, BitWriter, BudgetTracker, ByteReader, ComponentId, DecodeError, EncodeError,
+    SchemaTable, StateEncoding, ViewMask,
 };
 
 use crate::identity::{EntityKey, NetworkEntityId, PeerId, SessionEntitySlot};
@@ -204,10 +204,8 @@ impl ScopedEntities {
     }
 
     /// Marks `entity` as visible under `view`, transitioning to `PendingSpawn` on new entry or
-    /// updating `view` in-place when already visible. Reserved upper `ViewMask` bits (`0xF0`) are
-    /// masked out defensively so only valid 4-bit views can enter scope.
+    /// updating the view in place when already visible.
     pub fn on_enter_or_update(&mut self, entity: EntityKey, view: ViewMask) -> u64 {
-        let view = ViewMask(view.0 & ViewMask::ALL.0);
         match self.entries.get_mut(&entity) {
             Some(ScopedEntityPhase::PendingSpawn {
                 spawn_gen,
@@ -788,12 +786,9 @@ pub(crate) fn normalize_candidates(
     scoped: Option<&ScopedEntities>,
     allow_pending: bool,
     enforce_candidate_spawn_gen: bool,
-) -> Result<(), ReplicationError> {
+) {
     out.clear();
     for mut cand in candidates.iter().copied() {
-        if !cand.view.is_valid() {
-            return Err(ReplicationError::Encode(EncodeError::InvalidSchema));
-        }
         if let Some(scope) = scoped {
             let (generation, view) = match scope.phase(cand.entity) {
                 Some(ScopedEntityPhase::Active { spawn_gen, view }) => (spawn_gen, view),
@@ -806,21 +801,14 @@ pub(crate) fn normalize_candidates(
                 continue;
             }
             cand.spawn_gen = generation;
-            cand.view = ViewMask(cand.view.0 & view.0);
+            cand.view = cand.view.intersection(view);
         }
         out.push(cand);
     }
     dedup_candidates_in_place(out);
-    Ok(())
 }
 
 fn dedup_candidates_in_place(cands: &mut Vec<PriorityCandidate>) {
-    // Strip invalid upper reserved ViewMask bits (`0xF0`) fail-closed before intersection.
-    for c in cands.iter_mut() {
-        if !c.view.is_valid() {
-            c.view = ViewMask::NONE;
-        }
-    }
     if cands.len() <= 1 {
         cands.retain(|c| c.view != ViewMask::NONE);
         return;
@@ -848,7 +836,7 @@ fn dedup_candidates_in_place(cands: &mut Vec<PriorityCandidate>) {
                 }
                 // Strict order-independent view intersection; disjoint views collapse to NONE
                 // and are removed below so hidden fields are never leaked.
-                cur.view = ViewMask(cur.view.0 & next.view.0);
+                cur.view = cur.view.intersection(next.view);
             }
         } else {
             write += 1;
@@ -1154,7 +1142,7 @@ impl MtuStateDatagramPacker {
         self.deferred_ready = false;
         self.metas_scratch.clear();
         self.telemetry_scratch.clear();
-        normalize_candidates(&mut self.candidates_scratch, candidates, scoped, true, true)?;
+        normalize_candidates(&mut self.candidates_scratch, candidates, scoped, true, true);
         let normalized = core::mem::take(&mut self.candidates_scratch);
         let result = self.prepare_normalized_grouped(
             shadow,
@@ -1260,7 +1248,7 @@ impl MtuStateDatagramPacker {
             let (bytes, too_large) = loop {
                 let mut bytes = 0;
                 let mut too_large = false;
-                let mut has_residual = false;
+                let mut has_delta = false;
                 for item in unit {
                     let cand = item.candidate;
                     let mut force_full = full_group;
@@ -1294,7 +1282,7 @@ impl MtuStateDatagramPacker {
                                 {
                                     break Some((encoding, meta, bits, len, prefix_len));
                                 }
-                                if encoding != StateEncoding::Residual {
+                                if encoding != StateEncoding::Delta {
                                     break None;
                                 }
                             }
@@ -1313,7 +1301,7 @@ impl MtuStateDatagramPacker {
                         too_large = true;
                         break;
                     };
-                    has_residual |= encoding == StateEncoding::Residual;
+                    has_delta |= encoding == StateEncoding::Delta;
                     bytes += prefix_len + payload_len;
                     // Keep measuring after running out of room to distinguish deferral
                     // from a group that would exceed even an empty datagram.
@@ -1343,7 +1331,7 @@ impl MtuStateDatagramPacker {
                         bits_written,
                     });
                 }
-                if stage && !full_group && has_residual && too_large {
+                if stage && !full_group && has_delta && too_large {
                     self.metas_scratch.truncate(before);
                     self.telemetry_scratch.truncate(before);
                     self.group_bytes.clear();
@@ -1500,7 +1488,7 @@ pub struct DecodedBatchHeader {
 pub enum DecodedRecordAction {
     /// Component decoded cleanly into staged words.
     Applied(StateEncoding),
-    /// Record used delta encoding (`FieldMask`/`Residual`) while client lacked `base_rev`.
+    /// Record used delta encoding (`Delta`) while client lacked `base_rev`.
     MissingBaseline,
 }
 
@@ -1618,24 +1606,23 @@ pub fn decode_state_batch_datagram(
             if prefix_end > datagram.len() {
                 return Err(DecodeError::UnexpectedEof);
             }
-            let raw_net_id = read_u64_le(datagram, cursor)?;
+            let mut prefix = ByteReader::at(datagram, cursor)?;
+            let raw_net_id = prefix.read_u64_le()?;
             let net_id = NetworkEntityId::new(raw_net_id).ok_or(DecodeError::ValueOutOfRange)?;
-            let spawn_incarnation = read_u32_le(datagram, cursor + 8)?;
-            let spawn_gen = read_u64_le(datagram, cursor + 12)?;
-            let comp_id = ComponentId(read_u64_le(datagram, cursor + 20)?);
-            let base_rev = read_u64_le(datagram, cursor + 28)?;
-            let record_rev = read_u64_le(datagram, cursor + 36)?;
+            let spawn_incarnation = prefix.read_u32_le()?;
+            let spawn_gen = prefix.read_u64_le()?;
+            let comp_id = ComponentId(prefix.read_u64_le()?);
+            let base_rev = prefix.read_u64_le()?;
+            let record_rev = prefix.read_u64_le()?;
             if record_rev == 0 || base_rev > record_rev {
                 return Err(DecodeError::ValueOutOfRange);
             }
-            let raw_view = *datagram
-                .get(cursor + 44)
-                .ok_or(DecodeError::UnexpectedEof)?;
-            if raw_view == 0 || (raw_view & !ViewMask::ALL.0) != 0 {
+            let raw_view = prefix.read_u8()?;
+            if raw_view == 0 {
                 return Err(DecodeError::ValueOutOfRange);
             }
-            let view = ViewMask(raw_view);
-            let payload_len = usize::from(read_u16_le(datagram, cursor + 45)?);
+            let view = ViewMask::from_bits(raw_view).ok_or(DecodeError::ValueOutOfRange)?;
+            let payload_len = usize::from(prefix.read_u16_le()?);
             cursor = prefix_end;
             Ok(RecordPrefix {
                 cursor,
@@ -1690,7 +1677,7 @@ pub fn decode_compact_state_batch_datagram(
             if raw_view == 0 {
                 return Err(DecodeError::ValueOutOfRange);
             }
-            let view = ViewMask(raw_view);
+            let view = ViewMask::from_bits(raw_view).ok_or(DecodeError::ValueOutOfRange)?;
             let has_base_rev = ((hdr24 >> 22) & 1) != 0;
 
             let schema_idx_raw = read_canonical_varint_u64(datagram, &mut cursor)?;
@@ -1753,7 +1740,6 @@ fn decode_batch(
     mut parse: impl FnMut(&[u8], usize) -> Result<RecordPrefix, DecodeError>,
 ) -> Result<(DecodedBatchHeader, u64), DecodeError> {
     budget.check_datagram_len(datagram.len())?;
-    budget.charge_message()?;
     if datagram.len() < STATE_BATCH_HEADER_BYTES {
         return Err(DecodeError::UnexpectedEof);
     }
@@ -1768,11 +1754,12 @@ fn decode_batch(
     if usize::from(record_count) > MAX_RECORDS_PER_STATE_BATCH {
         return Err(DecodeError::BudgetExceeded);
     }
-    let batch_id = read_u32_le(datagram, 2)?;
+    let mut bytes = ByteReader::at(datagram, 2)?;
+    let batch_id = bytes.read_u32_le()?;
     if batch_id == 0 {
         return Err(DecodeError::ValueOutOfRange);
     }
-    let tick = CompletedTick(read_u64_le(datagram, 6)?);
+    let tick = CompletedTick(bytes.read_u64_le()?);
     let header = DecodedBatchHeader {
         batch_id,
         tick,
@@ -1783,6 +1770,11 @@ fn decode_batch(
     scratch.staged_words.clear();
     let mut cursor = STATE_BATCH_HEADER_BYTES;
 
+    // Most packets fit both limits even in the worst case. Scan earlier
+    // records only when a cap could bind (at most 64 records per batch).
+    let caps = budget.budget();
+    let count_by_entity = u16::from(record_count) > caps.max_components_per_entity
+        || u16::from(record_count) > caps.max_entities_per_packet;
     // Phase 1: Decode and validate EVERY record into staging buffers (zero sink mutations on error).
     for rec_idx in 0..usize::from(record_count) {
         let RecordPrefix {
@@ -1807,80 +1799,51 @@ fn decode_batch(
             .ok_or(DecodeError::UnexpectedEof)?;
         cursor = payload_end;
 
+        // A compact record for a stale slot still consumes the packet budget.
+        if count_by_entity {
+            let previous = target.map_or(0, |(entity, _)| {
+                scratch
+                    .staged_records
+                    .iter()
+                    .filter(|record| record.entity == entity)
+                    .count()
+            });
+            budget.select_entity(previous)?;
+        }
         let word_len = schema.word_count();
         scratch.decoded_words.clear();
         scratch.decoded_words.resize(word_len, 0);
 
-        let mut peek_reader = BitReader::new(payload);
-        let mode_bits = peek_reader.read_bits(2)?;
-        let mode = StateEncoding::from_bits(mode_bits)?;
-        if matches!(mode, StateEncoding::Full) != (base_rev == 0) {
-            return Err(DecodeError::ValueOutOfRange);
-        }
-
-        let Some((entity, spawn_gen)) = target else {
-            // Unmapped or stale slot: structurally validate the record payload so corrupt bytes
-            // still fail the batch atomically, then omit from staged sink delivery & applied_mask.
-            let mut reader = BitReader::new(payload);
-            if matches!(mode, StateEncoding::Full) {
-                let _ = decode_component(
-                    schema,
-                    None,
-                    view,
-                    &mut reader,
-                    budget,
-                    &mut scratch.decoded_words,
-                )?;
-            } else {
-                let _ =
-                    validate_component_delta_without_baseline(schema, view, &mut reader, budget)?;
-            }
-            reader.finish()?;
-            continue;
-        };
-
         scratch.baseline_words.clear();
-        let has_base = if matches!(mode, StateEncoding::Full) {
-            false
-        } else {
-            sink.load_baseline(entity, comp_id, base_rev, &mut scratch.baseline_words)
-        };
-
-        if !matches!(mode, StateEncoding::Full) && !has_base {
-            let mut reader = BitReader::new(payload);
-            let _ = validate_component_delta_without_baseline(schema, view, &mut reader, budget)?;
-            reader.finish()?;
-            scratch.staged_records.push(StagedRecord {
-                rec_idx,
-                entity,
-                spawn_gen,
-                component: comp_id,
-                record_rev,
-                view,
-                action: DecodedRecordAction::MissingBaseline,
-                word_start: 0,
-                word_len: 0,
-            });
-            continue;
-        }
-
-        let base_slice = if has_base {
-            Some(scratch.baseline_words.as_slice())
+        let baseline = if let Some((entity, _)) = target
+            && base_rev != 0
+            && sink.load_baseline(entity, comp_id, base_rev, &mut scratch.baseline_words)
+        {
+            Some((
+                scratch.baseline_words.as_slice(),
+                sink.materialized_fields(entity, comp_id, base_rev),
+            ))
         } else {
             None
         };
         let mut reader = BitReader::new(payload);
-        let enc = reelback_wire::decode_component_materialized(
-            schema,
-            base_slice,
-            sink.materialized_fields(entity, comp_id, base_rev),
+        let decoded = schema.decode_into(
+            baseline,
             view,
             &mut reader,
             budget,
             &mut scratch.decoded_words,
         )?;
         reader.finish()?;
-
+        if (decoded.encoding == StateEncoding::Full) != (base_rev == 0) {
+            return Err(DecodeError::ValueOutOfRange);
+        }
+        let Some((entity, spawn_gen)) = target else {
+            continue;
+        };
+        let enc = ((base_rev == 0 || baseline.is_some())
+            && decoded.materialized_mask == schema.fields_for_view(view))
+        .then_some(decoded.encoding);
         let word_start = scratch.staged_words.len();
         let word_len = if enc.is_some() {
             scratch
@@ -1971,7 +1934,7 @@ fn encode_record_prefix(
     dst[20..28].copy_from_slice(&cand.component.0.to_le_bytes());
     dst[28..36].copy_from_slice(&meta.base_rev.to_le_bytes());
     dst[36..44].copy_from_slice(&meta.rev.to_le_bytes());
-    dst[44] = cand.view.0;
+    dst[44] = cand.view.bits();
     dst[45..47].copy_from_slice(&u16::try_from(payload_len).ok()?.to_le_bytes());
     Some(STATE_RECORD_PREFIX_BYTES)
 }
@@ -1985,7 +1948,7 @@ fn encode_compact_record_prefix(
     payload_len: usize,
     dst: &mut [u8; STATE_RECORD_PREFIX_BYTES],
 ) -> Option<usize> {
-    if !view.is_valid() || view == ViewMask::NONE || record_rev == 0 {
+    if view == ViewMask::NONE || record_rev == 0 {
         return None;
     }
     let has_base_rev = base_rev != 0;
@@ -1994,8 +1957,7 @@ fn encode_compact_record_prefix(
     } else {
         0
     };
-    let hdr24 =
-        slot.to_u32_18() | ((u32::from(view.0) & 0x0f) << 18) | (u32::from(has_base_rev) << 22);
+    let hdr24 = slot.to_u32_18() | (u32::from(view.bits()) << 18) | (u32::from(has_base_rev) << 22);
     let hdr_bytes = hdr24.to_le_bytes();
     dst[0] = hdr_bytes[0];
     dst[1] = hdr_bytes[1];
@@ -2054,5 +2016,3 @@ fn read_canonical_varint_u64(src: &[u8], cursor: &mut usize) -> Result<u64, Deco
         shift += 7;
     }
 }
-
-use crate::le::{read_u16_le, read_u32_le, read_u64_le};

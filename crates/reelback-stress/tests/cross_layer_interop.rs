@@ -270,7 +270,7 @@ fn oversized_baryx_checkpoint_streams_over_default_udp_limits_via_bulk_chunker_a
 
 #[test]
 fn udp_reordered_concurrent_bulk_transfers_respect_logical_reassembly_budget() {
-    use reelback::wire::DecodeBudget;
+    use reelback::ReassemblyBudget;
     use reelback_core::{OutboundMessage, TransportEvent};
 
     // The receiver enforces a two-maximum-message minimum. Four 2048-byte
@@ -282,11 +282,11 @@ fn udp_reordered_concurrent_bulk_transfers_respect_logical_reassembly_budget() {
     let mut udp_cfg = UdpConfig {
         max_reliable_message: SIZE,
         keepalive_interval_us: 0,
-        decode_budget: DecodeBudget {
-            max_messages_per_packet: 1,
+        max_messages_per_packet: 1,
+        reassembly_budget: ReassemblyBudget {
             max_per_peer_reassembly_bytes: CAP,
             max_global_reassembly_bytes: CAP,
-            ..DecodeBudget::default()
+            ..ReassemblyBudget::default()
         },
         ..UdpConfig::default()
     };

@@ -834,7 +834,7 @@ fn lifecycle_budget_closes_optional_parent_refs_and_recycles_incarnations() {
     r.server.set_entity_parent(root, Some(parent));
     for key in [root, parent, old] {
         r.server
-            .upsert_component(key, component, CompletedTick(1), &[0, 42, 0], true)
+            .upsert_component(key, component, CompletedTick(1), &[0; 3], true)
             .unwrap();
     }
     let dormant = entity(7, 0);

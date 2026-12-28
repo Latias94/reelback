@@ -40,14 +40,14 @@ fn percentile(sorted: &[f64], p: f64) -> f64 {
 
 fn udp_config(allow_migration: bool) -> UdpConfig {
     let base = UdpConfig::default();
-    let mut decode_budget = base.decode_budget;
-    decode_budget.max_reliable_message_bytes = 512 * 1024;
-    decode_budget.max_per_peer_reassembly_bytes = 1024 * 1024;
-    decode_budget.max_global_reassembly_bytes = 8 * 1024 * 1024;
+    let mut reassembly_budget = base.reassembly_budget;
+    reassembly_budget.max_reliable_message_bytes = 512 * 1024;
+    reassembly_budget.max_per_peer_reassembly_bytes = 1024 * 1024;
+    reassembly_budget.max_global_reassembly_bytes = 8 * 1024 * 1024;
     UdpConfig {
         max_reliable_message: 512 * 1024,
         allow_address_migration: allow_migration,
-        decode_budget,
+        reassembly_budget,
         ..base
     }
 }

@@ -17,7 +17,7 @@
 1. **Runtime `SchemaTable` Over Flat `[u32]` Quantized Records**:
    - Every replicated component registers a closed-algebra `ComponentSchema` declaring fixed field
      kinds (`Bool`, `BoundedU32`, `BoundedI32`, `DyadicI64`, `Quat32`, `Quat62`, `SimF32`,
-     `EntityRef`, `InternedId`), bit widths, quantization bounds, `ViewMask` (`All`, `Owner`,
+     `EntityRef`, `InternedId`, `UnitI16`, `EnumU32`), bit widths, quantization bounds, `ViewMask` (`All`, `Owner`,
      `Predicted`, `Interpolated`), and static `max_full_bits`.
    - Quantized state lives in aligned flat `[u32]` slices with unused high bits explicitly masked to
      zero on write/decode, guaranteeing deterministic `Eq`, zero-padding `memcmp`, and zero-callback
@@ -27,12 +27,16 @@
      closures; strings use `InternedId` (`u32`) or `Lane::ReliableBulk`.
    - Schema and protocol fingerprints use domain-separated `blake3` (`pure`, `#![no_std]`): 256-bit
      handshake digest and 64-bit truncated component IDs.
-2. **Checked Bitstream & Offset-Aware `BitMeasure`**:
+2. **Checked Bitstreams and Per-Field Accounting**:
    - `BitWriter` (64-bit LSB-first scratch) and `BitReader` (64-bit sliding window with stack tail
      fallback on arbitrary `&[u8]`, requiring zero hidden trailing capacity) return typed
      `EncodeError`/`DecodeError` in release builds.
    - `BitReader::finish()` enforces `remaining_bits < 8` with strictly zero trailing padding bits.
-   - `BitMeasure` accepts the starting bit offset so measured and written bit lengths match exactly.
+   - A one-bit tag selects `Full` or `Delta`. Delta records use a compact visible-field mask
+     and choose a residual only when it saves bits. Unchanged projections emit no record.
+   - A clear optional presence bit implies zero shadow words and no payload bits. A transition
+     to present sends an absolute payload, including when the new value is zero.
+   - `FieldBitStats` records actual writer costs and commits only after a successful record.
 3. **Canonical Global Dyadic LWC & Strict Wire Gate**:
    - World positions encode as canonical absolute dyadic `i64` lattices via
      `verim::quant::quantize_dyadic_i64` (decoupled from peer-local `shift_origin`): `Full` encodes

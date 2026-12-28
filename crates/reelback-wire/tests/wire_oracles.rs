@@ -12,11 +12,10 @@ use reelback_wire::SchemaTable;
 use reelback_wire::bits::{zigzag_decode_i64, zigzag_encode_i64};
 use reelback_wire::schema::{i64_to_words, words_to_i64};
 use reelback_wire::{
-    BitMeasure, BitReader, BitWriter, BudgetTracker, CellCoord, ComponentSchema, DecodeBudget,
-    DecodeError, DyadicAxisConfig, EncodeError, FieldDesc, FieldKind, StateEncoding, ViewMask,
-    bits_required_u32, decode_component, decode_sim_f32, dyadic_residual, encode_component_delta,
-    encode_component_full, encode_sim_f32, join_cell, mask_unused_high_bits,
-    measure_component_delta, measure_component_full, q_abs_from_f64, q_abs_to_f64, split_cell,
+    BitReader, BitWriter, BudgetTracker, CellCoord, ComponentSchema, DecodeBudget, DecodeError,
+    DyadicAxisConfig, EncodeError, FieldDesc, FieldKind, StateEncoding, ViewMask,
+    bits_required_u32, decode_sim_f32, dyadic_residual, encode_sim_f32, join_cell,
+    mask_unused_high_bits, q_abs_from_f64, q_abs_to_f64, split_cell,
     validate_quat_smallest_three_u32, validate_quat_smallest_three_u64, validate_unit_i16,
 };
 
@@ -51,7 +50,7 @@ const VEHICLE_FIELDS: &[FieldDesc] = &[
 ];
 
 #[test]
-fn bitstream_roundtrip_and_offset_aware_measure_exactness() {
+fn bitstream_roundtrip_and_offset_aware_lengths() {
     for prefix_bits in 0..8u8 {
         let mut buf = [0u8; 64];
         let mut w = BitWriter::new(&mut buf);
@@ -59,31 +58,21 @@ fn bitstream_roundtrip_and_offset_aware_measure_exactness() {
             w.write_bits(0b1010_1010, prefix_bits).unwrap();
         }
         let start_offset = w.bits_written();
-        let mut m = BitMeasure::from_bit_offset(start_offset);
 
         w.write_bool(true).unwrap();
-        m.measure_bool().unwrap();
 
         w.write_bounded_u32(777, 100, 1000).unwrap();
-        m.measure_bounded_u32(100, 1000).unwrap();
 
         w.write_bounded_i32(-42, -500, 500).unwrap();
-        m.measure_bounded_i32(-500, 500).unwrap();
 
         w.write_bytes(b"rbk!").unwrap();
-        m.measure_bytes(4).unwrap();
 
         w.write_var_u32(16_384, u32::MAX).unwrap();
-        m.measure_var_u32(16_384, u32::MAX).unwrap();
 
         w.write_zigzag_i64(-123_456, u64::MAX).unwrap();
-        m.measure_zigzag_i64(-123_456, u64::MAX).unwrap();
-
-        let written_after_prefix = w.bits_written() - start_offset;
         assert_eq!(
-            written_after_prefix,
-            m.bits_measured(),
-            "BitMeasure must match BitWriter exactly at prefix_bits={prefix_bits}"
+            w.bits_written(),
+            (start_offset + 21).next_multiple_of(8) + 32 + 24 + 24
         );
         let byte_len = w.finish().unwrap();
 
@@ -235,7 +224,10 @@ fn dyadic_cell_position_has_unique_bijection_and_zero_boundary_flip_residuals() 
         }
     );
     assert_eq!(join_cell(c_neg, POS_AXIS).unwrap(), q_neg);
-    assert_eq!(q_abs_to_f64(q_neg, POS_AXIS.frac_bits), -0.000_976_562_5);
+    assert_eq!(
+        q_abs_to_f64(q_neg, POS_AXIS.frac_bits).unwrap(),
+        -0.000_976_562_5
+    );
 
     // 60 frames oscillating across x = 256.0 m boundary (cell 0 <-> cell 1).
     let q_left = q_abs_from_f64(255.999_023_437_5, POS_AXIS.frac_bits).unwrap();
@@ -289,26 +281,30 @@ fn runtime_schema_send_view_promotion_never_silently_corrupts_hidden_fields() {
     // Step 1: Peer B starts as INTERPOLATED spectator — receives Full(INTERPOLATED) only.
     let mut wire = [0u8; 128];
     let mut w = BitWriter::new(&mut wire);
-    let full_measured =
-        measure_component_full(&schema, &base_words, ViewMask::INTERPOLATED, 0).unwrap();
-    encode_component_full(&schema, &base_words, ViewMask::INTERPOLATED, &mut w).unwrap();
-    assert_eq!(w.bits_written(), full_measured);
+    schema
+        .encode_full(
+            schema.validate_words(&base_words).unwrap(),
+            ViewMask::INTERPOLATED,
+            &mut w,
+            None,
+        )
+        .unwrap();
     let len = w.finish().unwrap();
 
     let mut peer_b_state = [0u32; 11];
     let mut r = BitReader::new(&wire[..len]);
     let mut budget = BudgetTracker::new(DecodeBudget::default());
-    let mode = decode_component(
-        &schema,
-        None,
-        ViewMask::INTERPOLATED,
-        &mut r,
-        &mut budget,
-        &mut peer_b_state,
-    )
-    .unwrap();
+    let mode = schema
+        .decode_into(
+            None,
+            ViewMask::INTERPOLATED,
+            &mut r,
+            &mut budget,
+            &mut peer_b_state,
+        )
+        .unwrap();
     r.finish().unwrap();
-    assert_eq!(mode, StateEncoding::Full);
+    assert_eq!(mode.encoding, StateEncoding::Full);
     // Spectator never received vx or fuel (both stay 0 locally).
     assert_eq!(peer_b_state[5], 0);
     assert_eq!(peer_b_state[6], 0);
@@ -325,43 +321,32 @@ fn runtime_schema_send_view_promotion_never_silently_corrupts_hidden_fields() {
         .union(ViewMask::INTERPOLATED);
     let mut delta_wire = [0u8; 128];
     let mut dw = BitWriter::new(&mut delta_wire);
-    let delta_measured = measure_component_delta(
-        &schema,
-        &base_words,
-        &cur_words,
-        promoted,
-        ViewMask::INTERPOLATED,
-        true,
-        0,
-    )
-    .unwrap();
-    let changed = encode_component_delta(
-        &schema,
-        &base_words,
-        &cur_words,
-        promoted,
-        ViewMask::INTERPOLATED,
-        true,
-        &mut dw,
-    )
-    .unwrap();
-    assert!(changed);
-    assert_eq!(dw.bits_written(), delta_measured);
+    let changed = schema
+        .encode_delta(
+            schema.validate_words(&base_words).unwrap(),
+            schema.validate_words(&cur_words).unwrap(),
+            promoted,
+            ViewMask::INTERPOLATED,
+            &mut dw,
+            None,
+        )
+        .unwrap();
+    assert_ne!(changed, 0);
     let dlen = dw.finish().unwrap();
 
     // Decode on Peer B using its stale spectator baseline!
     let mut decoded_b = [0u32; 11];
     let mut dr = BitReader::new(&delta_wire[..dlen]);
     let mut dbudget = BudgetTracker::new(DecodeBudget::default());
-    decode_component(
-        &schema,
-        Some(&peer_b_state),
-        promoted,
-        &mut dr,
-        &mut dbudget,
-        &mut decoded_b,
-    )
-    .unwrap();
+    schema
+        .decode_into(
+            Some((&peer_b_state, u64::MAX)),
+            promoted,
+            &mut dr,
+            &mut dbudget,
+            &mut decoded_b,
+        )
+        .unwrap();
     dr.finish().unwrap();
 
     // Newly exposed vx and fuel MUST match server exactly, AND cross-cell px matches!
@@ -399,13 +384,21 @@ fn bit_writer_atomic_errors_max_full_bits_and_view_filtered_nonzero_dyadic() {
     );
     assert_eq!(w.bits_written(), 3);
 
-    // 2. max_full_bits includes the 2-bit StateEncoding header.
+    // 2. max_full_bits includes the 1-bit StateEncoding header.
     const SINGLE_BYTE_FIELDS: &[FieldDesc] =
         &[FieldDesc::new("id", FieldKind::InternedId { bits: 8 })];
     let s = ComponentSchema::new("Tiny", 1, SINGLE_BYTE_FIELDS).unwrap();
-    assert_eq!(s.max_full_bits(), 10);
-    let measured = measure_component_full(&s, &[0xAB], ViewMask::ALL, 0).unwrap();
-    assert_eq!(measured, 10);
+    assert_eq!(s.max_full_bits(), 9);
+    let mut exact = [0; 2];
+    let mut writer = BitWriter::new(&mut exact);
+    s.encode_full(
+        s.validate_words(&[0xAB]).unwrap(),
+        ViewMask::ALL,
+        &mut writer,
+        None,
+    )
+    .unwrap();
+    assert_eq!(writer.bits_written(), 9);
 
     // 3. View-filtered decode -> re-encode with hidden non-zero-origin DyadicI64 succeeds.
     const NONZERO_AXIS: DyadicAxisConfig = DyadicAxisConfig {
@@ -433,35 +426,43 @@ fn bit_writer_atomic_errors_max_full_bits_and_view_filtered_nonzero_dyadic() {
 
     let mut wire = [0u8; 32];
     let mut ew = BitWriter::new(&mut wire);
-    encode_component_full(&hs, &server_words, ViewMask::PUBLIC, &mut ew).unwrap();
+    hs.encode_full(
+        hs.validate_words(&server_words).unwrap(),
+        ViewMask::PUBLIC,
+        &mut ew,
+        None,
+    )
+    .unwrap();
     let len = ew.finish().unwrap();
 
     // Relay decodes PUBLIC view: hidden `secret_pos` stays `[0, 0]` (cell 0 < cell_min 10).
     let mut relay_words = [0u32; 3];
     let mut r = BitReader::new(&wire[..len]);
     let mut bt = BudgetTracker::new(DecodeBudget::default());
-    decode_component(
-        &hs,
-        None,
-        ViewMask::PUBLIC,
-        &mut r,
-        &mut bt,
-        &mut relay_words,
-    )
-    .unwrap();
+    hs.decode_into(None, ViewMask::PUBLIC, &mut r, &mut bt, &mut relay_words)
+        .unwrap();
     assert_eq!(relay_words, [77, 0, 0]);
 
-    // Relay MUST be able to measure & re-encode under ViewMask::PUBLIC cleanly!
-    let relay_bits = measure_component_full(&hs, &relay_words, ViewMask::PUBLIC, 0).unwrap();
-    assert!(relay_bits > 2);
+    assert!(hs.validate_words(&relay_words).is_err());
+    let projection = hs
+        .validate_words_for_view(&relay_words, ViewMask::PUBLIC)
+        .unwrap();
     let mut wire2 = [0u8; 32];
     let mut ew2 = BitWriter::new(&mut wire2);
-    encode_component_full(&hs, &relay_words, ViewMask::PUBLIC, &mut ew2).unwrap();
+    assert_eq!(
+        hs.encode_full(projection, ViewMask::ALL, &mut ew2, None),
+        Err(EncodeError::InvalidSchema)
+    );
+    hs.encode_full(projection, ViewMask::PUBLIC, &mut ew2, None)
+        .unwrap();
     let len2 = ew2.finish().unwrap();
     assert_eq!(&wire[..len], &wire2[..len2]);
 
-    // 4. q_abs_to_f64 clamps frac_bits consistently with or without `verim`.
-    assert_eq!(q_abs_to_f64(1i64 << 25, 25), 2.0);
+    assert_eq!(
+        q_abs_to_f64(1i64 << 25, 25),
+        Err(EncodeError::InvalidSchema)
+    );
+    assert_eq!(q_abs_from_f64(0.0, 25), Err(EncodeError::InvalidSchema));
 }
 
 #[cfg(feature = "alloc")]
@@ -509,22 +510,22 @@ fn untrusted_fuzz_sweep_never_panics_and_respects_budget() {
         }
         let mut reader = BitReader::new(&bytes[..len]);
         let mut budget = BudgetTracker::new(DecodeBudget {
-            max_work_units: 16,
+            max_total_work_units: 16,
             ..DecodeBudget::default()
         });
         let mut out = [0u32; 11];
-        if decode_component(
-            &schema,
-            Some(&baseline),
-            ViewMask::ALL,
-            &mut reader,
-            &mut budget,
-            &mut out,
-        )
-        .is_ok()
+        if schema
+            .decode_into(
+                Some((&baseline, u64::MAX)),
+                ViewMask::ALL,
+                &mut reader,
+                &mut budget,
+                &mut out,
+            )
+            .is_ok()
         {
             // Any accepted decoded state must pass full wire validation!
-            reelback_wire::validate_component_words(&schema, &out).unwrap();
+            schema.validate_words(&out).unwrap();
         }
     }
 }
@@ -555,63 +556,13 @@ fn verim_codec_integration_matches_wire_gates() {
 
 #[test]
 fn reserved_view_mask_bits_are_rejected_everywhere() {
-    let bad_view = ViewMask(0x10);
-    assert!(!bad_view.is_valid());
-    assert_eq!(ViewMask::from_bits(0x10), None);
-    assert_eq!(ViewMask::from_bits(0x0F), Some(ViewMask::ALL));
-
-    static BAD_FIELDS: [FieldDesc; 1] =
-        [FieldDesc::new("x", FieldKind::Bool).with_view(ViewMask(0x10))];
-    assert_eq!(
-        ComponentSchema::new("BadView", 1, &BAD_FIELDS),
-        Err(EncodeError::InvalidSchema)
-    );
-
-    static OK_FIELDS: [FieldDesc; 1] =
-        [FieldDesc::new("flag", FieldKind::Bool).with_view(ViewMask::PUBLIC)];
-    let schema = ComponentSchema::new("GoodView", 1, &OK_FIELDS).unwrap();
-    let mut buf = [0u8; 16];
-    let mut w = BitWriter::new(&mut buf);
-    assert_eq!(
-        encode_component_full(&schema, &[1], bad_view, &mut w),
-        Err(EncodeError::InvalidSchema)
-    );
-    assert_eq!(
-        encode_component_delta(
-            &schema,
-            &[0],
-            &[1],
-            bad_view,
-            ViewMask::PUBLIC,
-            false,
-            &mut w
-        ),
-        Err(EncodeError::InvalidSchema)
-    );
-    assert_eq!(
-        encode_component_delta(
-            &schema,
-            &[0],
-            &[1],
-            ViewMask::PUBLIC,
-            bad_view,
-            false,
-            &mut w
-        ),
-        Err(EncodeError::InvalidSchema)
-    );
-    let mut w_ok = BitWriter::new(&mut buf);
-    encode_component_full(&schema, &[1], ViewMask::PUBLIC, &mut w_ok).unwrap();
-    let len = w_ok.finish().unwrap();
-    let mut r = BitReader::new(&buf[..len]);
-    let mut budget = BudgetTracker::new(DecodeBudget::default());
-    let mut out = [0u32; 1];
-    assert_eq!(
-        decode_component(&schema, None, bad_view, &mut r, &mut budget, &mut out),
-        Err(DecodeError::ValueOutOfRange)
-    );
+    for raw in 0..=255 {
+        assert_eq!(
+            ViewMask::from_bits(raw).map(ViewMask::bits),
+            (raw < 16).then_some(raw)
+        );
+    }
 }
-
 #[test]
 fn shared_fields_intersect_after_projection_and_missing_inputs_only_block_inheritance() {
     use reelback_wire::*;
@@ -631,25 +582,29 @@ fn shared_fields_intersect_after_projection_and_missing_inputs_only_block_inheri
         let mut profiled = [0; 32];
         let mut a = BitWriter::new(&mut bytes);
         let mut b = BitWriter::new(&mut profiled);
-        let bits = measure_component_delta(&schema, &base, &current, public, owner, true, 0);
-        let normal = encode_component_delta(&schema, &base, &current, public, owner, true, &mut a);
-        let prof = encode_component_delta_profiled(
-            &schema,
-            &base,
-            &current,
-            public,
-            owner,
-            true,
-            &mut b,
-            &mut FieldBitStats::new(),
-        );
         if base[0] > 1023 {
-            assert!(bits.is_err() && normal.is_err() && prof.is_err());
+            assert!(schema.validate_words(&base).is_err());
             continue;
         }
+        let normal = schema.encode_delta(
+            schema.validate_words(&base).unwrap(),
+            schema.validate_words(&current).unwrap(),
+            public,
+            owner,
+            &mut a,
+            None,
+        );
+        let prof = schema.encode_delta(
+            schema.validate_words(&base).unwrap(),
+            schema.validate_words(&current).unwrap(),
+            public,
+            owner,
+            &mut b,
+            Some(&mut FieldBitStats::new()),
+        );
         normal.unwrap();
         prof.unwrap();
-        assert_eq!(bits.unwrap(), a.bits_written());
+        assert_eq!(a.bits_written(), 7);
         assert_eq!(a.bits_written(), b.bits_written());
         let len = a.finish().unwrap();
         assert_eq!(b.finish().unwrap(), len);
@@ -657,52 +612,58 @@ fn shared_fields_intersect_after_projection_and_missing_inputs_only_block_inheri
         for mask in [0, 1] {
             let mut reader = BitReader::new(&bytes[..len]);
             let mut out = [42; 2];
-            let mode = decode_component_materialized(
-                &schema,
-                Some(&base),
-                mask,
-                public,
-                &mut reader,
-                &mut BudgetTracker::new(DecodeBudget::default()),
-                &mut out,
-            )
-            .unwrap();
+            let mode = schema
+                .decode_into(
+                    Some((&base, mask)),
+                    public,
+                    &mut reader,
+                    &mut BudgetTracker::new(DecodeBudget::default()),
+                    &mut out,
+                )
+                .unwrap();
             reader.finish().unwrap();
-            assert_eq!(mode.is_some(), mask == 1);
+            assert_eq!(mode.materialized_mask == 1, mask == 1);
             if mask == 1 {
                 assert_eq!(out, current);
             }
         }
     }
     for (acked, current, available, success) in [
-        (public, [5, 0], 0, false),
         (ViewMask::NONE, [5, 0], 0, true),
         (public, [900, 0], 0, true),
     ] {
         let base = [5, 77];
         let mut bytes = [0; 32];
         let mut writer = BitWriter::new(&mut bytes);
-        encode_component_delta(&schema, &base, &current, public, acked, true, &mut writer).unwrap();
+        schema
+            .encode_delta(
+                schema.validate_words(&base).unwrap(),
+                schema.validate_words(&current).unwrap(),
+                public,
+                acked,
+                &mut writer,
+                None,
+            )
+            .unwrap();
         let len = writer.finish().unwrap();
         let mut reader = BitReader::new(&bytes[..len]);
         let mut out = [0; 2];
-        let mode = decode_component_materialized(
-            &schema,
-            Some(&base),
-            available,
-            public,
-            &mut reader,
-            &mut BudgetTracker::new(DecodeBudget::default()),
-            &mut out,
-        )
-        .unwrap();
-        assert_eq!(mode.is_some(), success);
+        let mode = schema
+            .decode_into(
+                Some((&base, available)),
+                public,
+                &mut reader,
+                &mut BudgetTracker::new(DecodeBudget::default()),
+                &mut out,
+            )
+            .unwrap();
+        assert_eq!(mode.materialized_mask == 1, success);
         reader.finish().unwrap();
     }
 }
 
 #[test]
-fn schema_names_optional_references_and_signed_extreme() {
+fn schema_names_optional_references() {
     use reelback_wire::{ComponentSchema, EncodeError, FieldDesc, FieldKind};
     const DUP: &[FieldDesc] = &[FieldDesc::new("a", FieldKind::Bool); 2];
     assert!(matches!(
@@ -722,17 +683,11 @@ fn schema_names_optional_references_and_signed_extreme() {
     assert_eq!(schema.collect_entity_refs(&[0, 42, 0], &mut refs), Ok(0));
     assert_eq!(schema.collect_entity_refs(&[1, 42, 0], &mut refs), Ok(1));
     assert_eq!(refs, [42]);
-    assert_eq!(
-        reelback_wire::schema::residual_wire_cost_bound(1u64 << 63),
-        u64::MAX
-    );
 }
 
 #[test]
 fn mask_width_boundaries_match_profiled_bytes() {
-    use reelback_wire::{
-        FieldBitStats, encode_component_delta_profiled, encode_component_full_profiled,
-    };
+    use reelback_wire::FieldBitStats;
     const INVALID: &[FieldDesc] = &[FieldDesc::new("x", FieldKind::Bool).with_view(ViewMask::NONE)];
     assert!(matches!(
         ComponentSchema::new("Invalid", 1, INVALID),
@@ -747,34 +702,55 @@ fn mask_width_boundaries_match_profiled_bytes() {
         let base = vec![0; n];
         let current = vec![1; n];
         let v = ViewMask::ALL;
-        for mode in [None, Some(false), Some(true)] {
+        for delta in [false, true] {
             let mut a = [0; 32];
             let mut b = [0; 32];
             let mut stats = FieldBitStats::new();
             let mut plain = BitWriter::new(&mut a);
             let mut profiled = BitWriter::new(&mut b);
-            if let Some(residual) = mode {
+            if delta {
                 assert!(
-                    encode_component_delta(&schema, &base, &current, v, v, residual, &mut plain)
+                    schema
+                        .encode_delta(
+                            schema.validate_words(&base).unwrap(),
+                            schema.validate_words(&current).unwrap(),
+                            v,
+                            v,
+                            &mut plain,
+                            None
+                        )
                         .unwrap()
+                        != 0
                 );
                 assert_eq!(
-                    encode_component_delta_profiled(
-                        &schema,
-                        &base,
-                        &current,
-                        v,
-                        v,
-                        residual,
-                        &mut profiled,
-                        &mut stats
-                    )
-                    .unwrap(),
+                    schema
+                        .encode_delta(
+                            schema.validate_words(&base).unwrap(),
+                            schema.validate_words(&current).unwrap(),
+                            v,
+                            v,
+                            &mut profiled,
+                            Some(&mut stats)
+                        )
+                        .unwrap(),
                     u64::MAX >> (64 - n)
                 );
             } else {
-                encode_component_full(&schema, &current, v, &mut plain).unwrap();
-                encode_component_full_profiled(&schema, &current, v, &mut profiled, &mut stats)
+                schema
+                    .encode_full(
+                        schema.validate_words(&current).unwrap(),
+                        v,
+                        &mut plain,
+                        None,
+                    )
+                    .unwrap();
+                schema
+                    .encode_full(
+                        schema.validate_words(&current).unwrap(),
+                        v,
+                        &mut profiled,
+                        Some(&mut stats),
+                    )
                     .unwrap();
             }
             assert_eq!(stats.total_bits(), plain.bits_written() as u64);
@@ -800,4 +776,133 @@ fn strict_quantizers_reject_clipping() {
         );
     }
     assert_eq!(dequantize_bounded_f32(0, -0., 1., 8).unwrap().to_bits(), 0);
+}
+
+#[cfg(feature = "alloc")]
+#[test]
+fn validated_storage_cannot_cross_schemas_or_emit_empty_deltas() {
+    use reelback_wire::{FieldBitStats, ValidatedWordArena, ValidatedWordSlab};
+    static FIELDS: [FieldDesc; 1] = [FieldDesc::new("value", FieldKind::Bool)];
+    let first = ComponentSchema::new("A", 1, &FIELDS).unwrap();
+    let second = ComponentSchema::new("B", 1, &FIELDS).unwrap();
+    let words = first.validate_words(&[1]).unwrap();
+    let other = second.validate_words(&[1]).unwrap();
+    let mut arena = ValidatedWordArena::new();
+    let slot = arena.push(words);
+    let mut history = ValidatedWordSlab::new(words, 2).unwrap();
+    assert_eq!(history.set(1, other), Err(EncodeError::InvalidSchema));
+    let mut stats = FieldBitStats::new();
+    let mut data = [0xff; 4];
+    let mut writer = BitWriter::new(&mut data);
+    writer.write_bits(5, 3).unwrap();
+    let view = ViewMask::ALL;
+    assert_eq!(
+        first.encode_delta(
+            history.get(1).unwrap(),
+            arena.get(slot).unwrap(),
+            view,
+            view,
+            &mut writer,
+            Some(&mut stats)
+        ),
+        Ok(0)
+    );
+    arena.set(slot, other).unwrap();
+    assert_eq!(
+        first.encode_full(arena.get(slot).unwrap(), view, &mut writer, None),
+        Err(EncodeError::InvalidSchema)
+    );
+    assert_eq!(
+        first.encode_delta(other, words, view, view, &mut writer, None),
+        Err(EncodeError::InvalidSchema)
+    );
+    assert_eq!(writer.bits_written(), 3);
+    assert_eq!(stats, FieldBitStats::new());
+}
+
+#[test]
+fn byte_reader_checks_offsets_lengths_and_trailing_data() {
+    use reelback_wire::ByteReader;
+    let bytes = [1, 2, 3, 4, 5, 6, 7, 8];
+    let mut cursor = ByteReader::new(&bytes);
+    assert_eq!(cursor.read_u8(), Ok(1));
+    assert_eq!(cursor.read_u16_le(), Ok(0x0302));
+    assert_eq!(cursor.read_u32_le(), Ok(0x07060504));
+    assert_eq!(
+        cursor.read_bytes(usize::MAX),
+        Err(DecodeError::UnexpectedEof)
+    );
+    assert_eq!(cursor.remaining(), 1);
+    assert_eq!(cursor.finish(), Err(DecodeError::TrailingData));
+    assert_eq!(cursor.read_bytes(1), Ok(&[8][..]));
+    assert_eq!(cursor.finish(), Ok(()));
+    assert_eq!(
+        ByteReader::new(&bytes).read_u64_le(),
+        Ok(u64::from_le_bytes(bytes))
+    );
+    assert!(ByteReader::at(&bytes, 9).is_err());
+}
+
+#[cfg(feature = "verim")]
+#[test]
+fn zero_quaternion_is_finite_but_invalid() {
+    use reelback_wire::quant::verim_codec::*;
+    let q = verim::Quat::from_xyzw(0., -0., 0., 0.);
+    assert_eq!(pack_quat32(q), Err(EncodeError::InvalidQuantizedState));
+    assert_eq!(pack_quat62(q), Err(EncodeError::InvalidQuantizedState));
+}
+
+#[test]
+fn optional_delta_skips_absent_values_and_checks_missing_baselines() {
+    const FIELDS: &[FieldDesc] = &[
+        FieldDesc::new("present", FieldKind::Bool),
+        FieldDesc::new("value", FieldKind::EnumU32 { max: 2 }).with_optional_presence_index(0),
+    ];
+    let schema = ComponentSchema::new("Opt", 1, FIELDS).unwrap();
+    let view = ViewMask::ALL;
+    let some = schema.validate_words(&[1, 2]).unwrap();
+    let none = schema.validate_words(&[0, 0]).unwrap();
+    assert!(schema.validate_words(&[0, 2]).is_err());
+    let mut bytes = [0xff];
+    let mut writer = BitWriter::new(&mut bytes);
+    assert_eq!(
+        schema.encode_delta(some, none, view, view, &mut writer, None),
+        Ok(1)
+    );
+    assert_eq!(writer.bits_written(), 4); // tag, two mask bits, false
+    writer.finish().unwrap();
+    let mut out = [42; 2];
+    let mut budget = BudgetTracker::new(DecodeBudget::default());
+    let result = schema
+        .decode_into(
+            None,
+            view,
+            &mut BitReader::new(&bytes),
+            &mut budget,
+            &mut out,
+        )
+        .unwrap();
+    assert_eq!(result.materialized_mask, 3);
+    assert_eq!(out, [0, 0]);
+    // Dirty payload with an inherited, unavailable flag. Absolute codes
+    // still pass through the enum range gate, but cannot be applied.
+    let mut reader = BitReader::new(&[0b101101]);
+    let result = schema
+        .decode_into(None, view, &mut reader, &mut budget, &mut out)
+        .unwrap();
+    reader.finish().unwrap();
+    assert_eq!(result.materialized_mask, 0);
+    assert_eq!(out, [0, 0]);
+    for byte in [0b111101, 0b00111] {
+        assert_eq!(
+            schema.decode_into(
+                None,
+                view,
+                &mut BitReader::new(&[byte]),
+                &mut budget,
+                &mut out
+            ),
+            Err(DecodeError::ValueOutOfRange)
+        );
+    }
 }

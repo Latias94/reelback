@@ -110,11 +110,9 @@ impl ParsedField<'_> {
         let residual = self.residual_bits;
         let ty = self.value_type;
         let tag = match &self.kind {
-            ParsedFieldKind::EnumU32 {
-                tag: Some(hash), ..
-            } => quote!(.with_semantic_tag(#hash)),
+            ParsedFieldKind::EnumU32 { tag: Some(tag), .. } => quote!(.with_semantic_tag(#tag)),
             ParsedFieldKind::EnumU32 { .. } => {
-                quote!(.with_semantic_tag(<#ty as #wire::ReplicatedEnum>::VARIANT_SIGNATURE))
+                quote!(.with_semantic_tag(<#ty as #wire::ReplicatedEnum>::TAG))
             }
             _ => TokenStream::new(),
         };
@@ -156,7 +154,7 @@ impl ParsedField<'_> {
                         let __read = |__reelback_offset: ::core::primitive::usize|
                             -> ::core::result::Result<#ty, #wire::DecodeError> {
                             let __value = #decode;
-                        ::core::result::Result::Ok(__value)
+                            ::core::result::Result::Ok(__value)
                         };
                         [#(__read(#offsets)?),*]
                     }},
@@ -172,72 +170,33 @@ impl ParsedField<'_> {
                 descriptors.push(quote!(#payload.with_optional_presence_index(#presence)));
                 let value_offset = start + 1;
                 *cursor += 1 + width;
-                let absent = self.absent_words(wire, width);
+                let end = *cursor;
                 (
                     quote! {{
-                        *__reelback_words.get_mut(#start).ok_or(#wire::EncodeError::WordCountMismatch)? =
-                            self.#ident.is_some() as ::core::primitive::u32;
+                        #wire::shadow_codec::encode_bool(__reelback_words, #start, self.#ident.is_some())?;
                         let __reelback_offset = #value_offset;
                         if let ::core::option::Option::Some(__reelback_value) = self.#ident {
                             #encode
                         } else {
-                            #absent
+                            __reelback_words.get_mut(#value_offset..#end)
+                                .ok_or(#wire::EncodeError::WordCountMismatch)?.fill(0);
                         }
                     }},
                     quote! {{
-                        let __present = *__reelback_words.get(#start)
-                            .ok_or(#wire::DecodeError::WordCountMismatch)?;
-                        if __present > 1 {
-                            return ::core::result::Result::Err(#wire::DecodeError::ValueOutOfRange);
+                        if #wire::shadow_codec::decode_bool(__reelback_words, #start)? {
+                            let __reelback_offset = #value_offset;
+                            ::core::option::Option::Some(#decode)
+                        } else {
+                            let __payload = __reelback_words.get(#value_offset..#end)
+                                .ok_or(#wire::DecodeError::WordCountMismatch)?;
+                            if __payload.iter().any(|&word| word != 0) {
+                                return ::core::result::Result::Err(#wire::DecodeError::ValueOutOfRange);
+                            }
+                            ::core::option::Option::None
                         }
-                        let __reelback_offset = #value_offset;
-                        // Always validate the payload, even when the presence bit is clear.
-                        let __inner = #decode;
-                        (__present == 1).then_some(__inner)
                     }},
                 )
             }
-        }
-    }
-
-    fn absent_words(&self, wire: &syn::Path, width: usize) -> TokenStream {
-        let enum_zero_check = match &self.kind {
-            ParsedFieldKind::EnumU32 { max: Some(_), .. } => {
-                let ty = self.value_type;
-                quote! {
-                    <#ty as ::core::convert::TryFrom<::core::primitive::u32>>::try_from(0u32)
-                        .map_err(|_| #wire::EncodeError::InvalidQuantizedState)?;
-                }
-            }
-            _ => quote! {},
-        };
-        let bits = match &self.kind {
-            ParsedFieldKind::DyadicI64 {
-                cell_min,
-                cell_bits,
-                ..
-            } => quote! {{
-                let __min: ::core::primitive::i32 = #cell_min;
-                let __shift: ::core::primitive::u8 = #cell_bits;
-                ((__min as ::core::primitive::i64) << __shift) as ::core::primitive::u64
-            }},
-            // The omitted component index occupies the low two bits. Identity omits w.
-            ParsedFieldKind::Quat32 | ParsedFieldKind::Quat62 => quote!(3u64),
-            // Zero is the minimum for biased integer words, including nonzero minima.
-            _ => quote!(0u64),
-        };
-        let writes = (0..width).map(|i| {
-            let shift = 32 * i;
-            quote! {
-                *__reelback_words.get_mut(__reelback_offset + #i)
-                    .ok_or(#wire::EncodeError::WordCountMismatch)? =
-                    (__bits >> #shift) as ::core::primitive::u32;
-            }
-        });
-        quote! {
-            #enum_zero_check
-            let __bits = #bits;
-            #(#writes)*
         }
     }
 }

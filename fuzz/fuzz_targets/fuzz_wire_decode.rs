@@ -4,8 +4,7 @@ use libfuzzer_sys::fuzz_target;
 use reelback_core::FastAckMessage;
 use reelback_wire::{
     BitReader, BudgetTracker, ComponentSchema, DecodeBudget, DyadicAxisConfig, FieldDesc,
-    FieldKind, ViewMask, decode_component, validate_quat_smallest_three_u32,
-    validate_quat_smallest_three_u64,
+    FieldKind, ViewMask, validate_quat_smallest_three_u32, validate_quat_smallest_three_u64,
 };
 
 const POS_AXIS: DyadicAxisConfig = DyadicAxisConfig {
@@ -36,21 +35,13 @@ fuzz_target!(|data: &[u8]| {
     // 1. Decode component without baseline (Full).
     let mut reader = BitReader::new(data);
     let mut budget = BudgetTracker::new(DecodeBudget::default());
-    let _ = decode_component(
-        &schema,
-        None,
-        ViewMask::ALL,
-        &mut reader,
-        &mut budget,
-        &mut out,
-    );
+    let _ = schema.decode_into(None, ViewMask::ALL, &mut reader, &mut budget, &mut out);
 
     // 2. Decode component with baseline (Residual / Sparse / Full).
     let mut reader2 = BitReader::new(data);
     let mut budget2 = BudgetTracker::new(DecodeBudget::default());
-    let _ = decode_component(
-        &schema,
-        Some(&baseline),
+    let _ = schema.decode_into(
+        Some((&baseline, u64::MAX)),
         ViewMask::ALL,
         &mut reader2,
         &mut budget2,

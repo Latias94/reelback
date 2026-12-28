@@ -128,7 +128,7 @@ pub mod diagnostics;
 pub mod fallback;
 pub mod identity;
 pub mod interp;
-mod le;
+
 pub mod memory_transport;
 pub mod priority;
 pub mod relay;
@@ -217,10 +217,10 @@ pub use timeline::{
 pub use transport::{
     AuthHook, BulkCapability, DisconnectReason, DriverKey, FastAckMessage, FragmentHeader,
     InboundMessage, Lane, LaneTelemetry, LazyFragmentPool, LostRunTracker, OutboundMessage,
-    PayloadLimits, PollBudget, PollBudgetDecision, PollBudgetTracker, PollOutcome, RejectedMessage,
-    ReliabilityOwner, SendError, SequentialAuthHook, SessionIdAllocator, TransportCapabilities,
-    TransportDriver, TransportError, TransportEvent, TransportMux, TransportTelemetry,
-    UnreliableCapability, drain_session_fenced_events,
+    PayloadLimits, PollBudget, PollBudgetDecision, PollBudgetTracker, PollOutcome,
+    ReassemblyBudget, RejectedMessage, ReliabilityOwner, SendError, SequentialAuthHook,
+    SessionIdAllocator, TransportCapabilities, TransportDriver, TransportError, TransportEvent,
+    TransportMux, TransportTelemetry, UnreliableCapability, drain_session_fenced_events,
 };
 
 pub mod arena;

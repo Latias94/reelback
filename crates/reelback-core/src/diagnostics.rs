@@ -96,8 +96,8 @@ pub enum TelemetryEvent {
     ComponentEncoded {
         /// Component protocol identifier.
         component: ComponentId,
-        /// Wire encoding mode (`0` = Full, `1` = FieldMask, `2` = Residual).
-        encoding: u8,
+        /// Wire encoding mode (`0` = Full, `1` = Delta).
+        encoding: StateEncoding,
         /// Exact wire bits written for this component payload.
         bits: u32,
     },
@@ -125,7 +125,7 @@ pub struct NetDbgComponentStats {
     pub record_count: u64,
     /// Records encoded in `StateEncoding::Full` mode.
     pub full_count: u64,
-    /// Records encoded in `StateEncoding::FieldMask` or `StateEncoding::Residual` mode.
+    /// Records encoded in `StateEncoding::Delta` mode.
     pub delta_count: u64,
     /// Cumulative wire payload bits across all records.
     pub total_bits: u64,
@@ -155,7 +155,7 @@ impl NetDbgComponentStats {
 ///
 /// Implements [`TelemetrySink`] to passively aggregate per-component wire costs emitted by
 /// [`crate::ServerRoom`] / [`crate::MtuStateDatagramPacker`], and also stores optional deep
-/// per-field [`FieldBitStats`] snapshots from `reelback_wire::encode_component_*_profiled`.
+/// per-field [`FieldBitStats`] snapshots from `reelback_wire::ComponentSchema`.
 #[derive(Debug, Clone, Default)]
 pub struct NetDbgBitProfiler {
     components: BTreeMap<ComponentId, NetDbgComponentStats>,
@@ -257,7 +257,7 @@ impl TelemetrySink for NetDbgBitProfiler {
             } => {
                 let entry = self.components.entry(component).or_default();
                 entry.record_count = entry.record_count.saturating_add(1);
-                if encoding == StateEncoding::Full as u8 {
+                if encoding == StateEncoding::Full {
                     entry.full_count = entry.full_count.saturating_add(1);
                 } else {
                     entry.delta_count = entry.delta_count.saturating_add(1);

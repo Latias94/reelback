@@ -517,7 +517,7 @@ pub fn encode_inner_frame(frame: &InnerFrame<'_>, out: &mut Vec<u8>) -> Result<(
 }
 
 /// Decodes all coalesced [`InnerFrame`]s from a decrypted `Data` payload, enforcing `max_frames`
-/// (from `DecodeBudget::max_messages_per_packet`) and rejecting trailing junk.
+/// (from `UdpConfig::max_messages_per_packet`) and rejecting trailing junk.
 pub fn decode_inner_frames_bounded<'a>(
     plaintext: &'a [u8],
     max_frames: usize,

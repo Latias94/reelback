@@ -6,7 +6,7 @@ use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::vec::Vec;
 use core::fmt;
 
-use reelback_wire::{BitReader, BitWriter, ComponentId, DecodeBudget, DecodeError, EncodeError};
+use reelback_wire::{BitReader, BitWriter, ComponentId, DecodeError, EncodeError};
 
 use crate::identity::{EntityKey, PeerId, SessionId};
 use crate::timeline::{BeforeFrame, Timestamp};
@@ -1379,7 +1379,7 @@ pub const MAX_FRAGMENT_REFRAGMENTS: u8 = 3;
 #[derive(Debug, Default)]
 pub struct LazyFragmentPool {
     min_chunk_bytes: usize,
-    budget: DecodeBudget,
+    budget: ReassemblyBudget,
     ttl_us: u64,
     global_payload_bytes: usize,
     global_accounted_bytes: usize,
@@ -1418,7 +1418,7 @@ pub struct FragmentHeader {
 impl LazyFragmentPool {
     /// Creates a lazy reassembly pool governed by `budget` and fragment entry `ttl_us`.
     #[must_use]
-    pub const fn new(budget: DecodeBudget, ttl_us: u64) -> Self {
+    pub const fn new(budget: ReassemblyBudget, ttl_us: u64) -> Self {
         Self::with_refragment_floor(budget, ttl_us, 0)
     }
 
@@ -1426,7 +1426,7 @@ impl LazyFragmentPool {
     /// Zero charges only the current layout.
     #[must_use]
     pub const fn with_refragment_floor(
-        budget: DecodeBudget,
+        budget: ReassemblyBudget,
         ttl_us: u64,
         min_chunk_bytes: usize,
     ) -> Self {
@@ -1862,3 +1862,23 @@ impl core::error::Error for SendError {}
 pub type TransportError = SendError;
 
 pub use crate::memory_transport::{InMemoryClientDriver, InMemoryConnector, InMemoryServerDriver};
+
+/// Independent memory limits for incomplete reliable messages.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReassemblyBudget {
+    /// Maximum single logical reliable message size in bytes.
+    pub max_reliable_message_bytes: usize,
+    /// Maximum unfinished fragment reassembly bytes held per peer.
+    pub max_per_peer_reassembly_bytes: usize,
+    /// Maximum unfinished fragment reassembly bytes held globally across all peers.
+    pub max_global_reassembly_bytes: usize,
+}
+impl Default for ReassemblyBudget {
+    fn default() -> Self {
+        Self {
+            max_reliable_message_bytes: 256 * 1024,
+            max_per_peer_reassembly_bytes: 1024 * 1024,
+            max_global_reassembly_bytes: 16 * 1024 * 1024,
+        }
+    }
+}

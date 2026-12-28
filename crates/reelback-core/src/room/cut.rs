@@ -1,15 +1,12 @@
 //! View-filtered full component records. Lengths count bytes including zero bit padding.
-use super::{
-    ConfirmationCutEntry, WIRE_TAG_CONFIRMATION_CUT,
-    wire::{read_u16_le, read_u32_le, read_u64_le},
-};
+use super::{ConfirmationCutEntry, WIRE_TAG_CONFIRMATION_CUT};
 use crate::{
     CompletedTick, ConfirmationCutPart, EntityKey, ReplicationError, ScopeId, ShadowTable,
 };
 use alloc::{vec, vec::Vec};
 use reelback_wire::{
-    BitReader, BitWriter, BudgetTracker, ComponentId, DecodeError, EncodeError, SchemaTable,
-    StateEncoding, ViewMask, decode_component, encode_component_full,
+    BitReader, BitWriter, BudgetTracker, ByteReader, ComponentId, DecodeError, EncodeError,
+    SchemaTable, StateEncoding, ViewMask,
 };
 
 const HEADER: usize = 25;
@@ -53,16 +50,13 @@ pub(super) fn encode_parts(
     let mut encoded = Vec::new();
     let mut part_count = 1;
     for &(entity, component, view) in entries {
-        if !view.is_valid() {
-            return Err(EncodeError::InvalidSchema.into());
-        }
         let schema = schemas
             .get(component)
             .ok_or(ReplicationError::UnknownSchema(component))?;
         let (_, _, words) = shadow.resolve_for_tick(entity, component, tick, None)?;
         encoded.resize((schema.max_full_bits() as usize).div_ceil(8), 0);
         let mut writer = BitWriter::new(&mut encoded);
-        encode_component_full(schema, words, view, &mut writer)?;
+        schema.encode_full(words, view, &mut writer, None)?;
         let len = writer.finish()?;
         let size = u16::try_from(len).map_err(|_| EncodeError::BufferFull)?;
         if HEADER + RECORD + len > mtu {
@@ -80,7 +74,7 @@ pub(super) fn encode_parts(
         packet.extend_from_slice(&entity.network_id.get().to_le_bytes());
         packet.extend_from_slice(&entity.spawn_incarnation.to_le_bytes());
         packet.extend_from_slice(&component.0.to_le_bytes());
-        packet.push(view.0);
+        packet.push(view.bits());
         packet.extend_from_slice(&size.to_le_bytes());
         packet.extend_from_slice(encoded.get(..len).ok_or(EncodeError::BufferFull)?);
         count += 1;
@@ -106,25 +100,31 @@ pub(super) fn decode_header(
     budget: &mut BudgetTracker,
 ) -> Result<(ConfirmationCutPart, u32), DecodeError> {
     budget.check_datagram_len(bytes.len())?;
-    budget.charge_message()?;
-    let cut_gen = read_u32_le(bytes, 17)?;
+    let mut header = ByteReader::at(bytes, 1)?;
+    let scope = ScopeId(header.read_u32_le()?);
+    let tick = CompletedTick(header.read_u64_le()?);
+    let required_structural_epoch = header.read_u32_le()?;
+    let cut_gen = header.read_u32_le()?;
     if cut_gen == 0 {
         return Err(DecodeError::ValueOutOfRange);
     }
-    let part_index = *bytes.get(21).ok_or(DecodeError::UnexpectedEof)?;
-    let expected_parts = *bytes.get(22).ok_or(DecodeError::UnexpectedEof)?;
+    let part_index = header.read_u8()?;
+    let expected_parts = header.read_u8()?;
     if expected_parts == 0 || expected_parts > 64 || part_index >= expected_parts {
         return Err(DecodeError::ValueOutOfRange);
     }
-    let count = read_u16_le(bytes, 23)?;
-    if count > budget.budget().max_records_per_packet {
+    let count = header.read_u16_le()?;
+    let caps = budget.budget();
+    if u32::from(count)
+        > u32::from(caps.max_entities_per_packet) * u32::from(caps.max_components_per_entity)
+    {
         return Err(DecodeError::BudgetExceeded);
     }
     Ok((
         ConfirmationCutPart {
-            scope: ScopeId(read_u32_le(bytes, 1)?),
-            tick: CompletedTick(read_u64_le(bytes, 5)?),
-            required_structural_epoch: read_u32_le(bytes, 13)?,
+            scope,
+            tick,
+            required_structural_epoch,
             part_index,
             expected_parts,
         },
@@ -155,32 +155,22 @@ fn visit_entries(
         &[u8],
     ) -> Result<(), DecodeError>,
 ) -> Result<(), DecodeError> {
-    let count = usize::from(read_u16_le(bytes, 23)?);
-    let mut rest = bytes.get(HEADER..).ok_or(DecodeError::UnexpectedEof)?;
-    if count > rest.len() / RECORD {
+    let mut reader = ByteReader::at(bytes, 23)?;
+    let count = usize::from(reader.read_u16_le()?);
+    if count > reader.remaining() / RECORD {
         return Err(DecodeError::UnexpectedEof);
     }
     for _ in 0..count {
-        let (prefix, tail) = rest
-            .split_at_checked(RECORD)
-            .ok_or(DecodeError::UnexpectedEof)?;
-        let entity = EntityKey::try_from_raw(read_u64_le(prefix, 0)?, read_u32_le(prefix, 8)?)
+        let entity = EntityKey::try_from_raw(reader.read_u64_le()?, reader.read_u32_le()?)
             .ok_or(DecodeError::ValueOutOfRange)?;
-        let component = ComponentId(read_u64_le(prefix, 12)?);
-        let view = ViewMask::from_bits(*prefix.get(20).ok_or(DecodeError::UnexpectedEof)?)
-            .ok_or(DecodeError::ValueOutOfRange)?;
-        let len = usize::from(read_u16_le(prefix, 21)?);
-        let (data, next) = tail
-            .split_at_checked(len)
-            .ok_or(DecodeError::UnexpectedEof)?;
+        let component = ComponentId(reader.read_u64_le()?);
+        let view = ViewMask::from_bits(reader.read_u8()?).ok_or(DecodeError::ValueOutOfRange)?;
+        let len = usize::from(reader.read_u16_le()?);
+        let data = reader.read_bytes(len)?;
         let schema = schemas.get(component).ok_or(DecodeError::SchemaMismatch)?;
         visit(entity, component, view, schema, data)?;
-        rest = next;
     }
-    if !rest.is_empty() {
-        return Err(DecodeError::TrailingData);
-    }
-    Ok(())
+    reader.finish()
 }
 
 pub(super) fn decode_entries(
@@ -188,12 +178,18 @@ pub(super) fn decode_entries(
     schemas: &SchemaTable,
     budget: &mut BudgetTracker,
 ) -> Result<Vec<ConfirmationCutEntry>, DecodeError> {
-    let mut entries = Vec::with_capacity(usize::from(read_u16_le(bytes, 23)?));
+    let mut entries = Vec::new();
+    let mut counts = alloc::collections::BTreeMap::new();
     visit_entries(bytes, schemas, |entity, component, view, schema, data| {
+        let count = counts.entry(entity).or_insert(0);
+        budget.select_entity(*count)?;
+        *count += 1;
         let mut words = vec![0; schema.word_count()];
         let mut reader = BitReader::new(data);
         // The wire codec charges one record and all visible fields to this shared budget.
-        if decode_component(schema, None, view, &mut reader, budget, &mut words)?
+        if schema
+            .decode_into(None, view, &mut reader, budget, &mut words)?
+            .encoding
             != StateEncoding::Full
         {
             return Err(DecodeError::SchemaMismatch);

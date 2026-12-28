@@ -3,8 +3,7 @@
 use reelback_derive::{Replicate, ReplicateEnum};
 use reelback_wire::{
     BitReader, BitWriter, BudgetTracker, DecodeBudget, DecodeError, EncodeError, FieldKind,
-    ReplicateShadow, SchemaTable, ViewMask, decode_component, encode_component_delta,
-    encode_component_full,
+    ReplicateShadow, SchemaTable, ViewMask,
 };
 
 #[derive(Debug, Clone, PartialEq, Replicate)]
@@ -91,37 +90,38 @@ fn derive_replicate_roundtrips_schema_table_full_delta_and_view_filtering() {
     // Encode Full -> Decode -> Residual Delta (ALL views) -> exact algebraic closure!
     let mut buf = [0u8; 256];
     let mut writer = BitWriter::new(&mut buf);
-    encode_component_full(&schema, &w0, ViewMask::ALL, &mut writer).unwrap();
+    schema
+        .encode_full(
+            schema.validate_words(&w0).unwrap(),
+            ViewMask::ALL,
+            &mut writer,
+            None,
+        )
+        .unwrap();
     let full_len = writer.finish().unwrap();
 
     let mut rx_words = vec![0u32; schema.word_count()];
     let mut reader = BitReader::new(&buf[..full_len]);
     let mut budget = BudgetTracker::new(DecodeBudget::default());
-    decode_component(
-        &schema,
-        None,
-        ViewMask::ALL,
-        &mut reader,
-        &mut budget,
-        &mut rx_words,
-    )
-    .unwrap();
+    schema
+        .decode_into(None, ViewMask::ALL, &mut reader, &mut budget, &mut rx_words)
+        .unwrap();
     reader.finish().unwrap();
     assert_eq!(PlayerKinematics::decode_shadow(&rx_words).unwrap(), p0);
 
     let mut delta_buf = [0u8; 256];
     let mut dw = BitWriter::new(&mut delta_buf);
-    let changed = encode_component_delta(
-        &schema,
-        &w0,
-        &w1,
-        ViewMask::ALL,
-        ViewMask::ALL,
-        true,
-        &mut dw,
-    )
-    .unwrap();
-    assert!(changed);
+    let changed = schema
+        .encode_delta(
+            schema.validate_words(&w0).unwrap(),
+            schema.validate_words(&w1).unwrap(),
+            ViewMask::ALL,
+            ViewMask::ALL,
+            &mut dw,
+            None,
+        )
+        .unwrap();
+    assert_ne!(changed, 0);
     let delta_len = dw.finish().unwrap();
     assert!(
         delta_len < full_len,
@@ -130,15 +130,15 @@ fn derive_replicate_roundtrips_schema_table_full_delta_and_view_filtering() {
 
     let base_rx = rx_words.clone();
     let mut dr = BitReader::new(&delta_buf[..delta_len]);
-    decode_component(
-        &schema,
-        Some(&base_rx),
-        ViewMask::ALL,
-        &mut dr,
-        &mut budget,
-        &mut rx_words,
-    )
-    .unwrap();
+    schema
+        .decode_into(
+            Some((&base_rx, u64::MAX)),
+            ViewMask::ALL,
+            &mut dr,
+            &mut budget,
+            &mut rx_words,
+        )
+        .unwrap();
     dr.finish().unwrap();
     assert_eq!(PlayerKinematics::decode_shadow(&rx_words).unwrap(), p1);
 
@@ -213,7 +213,7 @@ fn derive_replicate_covers_unit_i16_quat32_quat62_crate_path_and_words_hygiene()
     corrupted[3] |= 1u32 << 30;
     assert_eq!(
         OrientationAndHygiene::decode_shadow(&corrupted),
-        Err(DecodeError::ValueOutOfRange)
+        Err(DecodeError::InvalidPadding)
     );
 }
 
@@ -223,7 +223,6 @@ mod hygiene_and_partial_view {
     use reelback_derive::Replicate;
     use reelback_wire::{
         BitReader, BitWriter, BudgetTracker, DecodeBudget, DecodeError, ReplicateShadow, ViewMask,
-        decode_component, encode_component_full,
     };
 
     const FIELDS: u32 = 100;
@@ -262,21 +261,22 @@ mod hygiene_and_partial_view {
 
         let mut buf = [0u8; 64];
         let mut w = BitWriter::new(&mut buf);
-        encode_component_full(&schema, &src_words, ViewMask::PUBLIC, &mut w).unwrap();
+        schema
+            .encode_full(
+                schema.validate_words(&src_words).unwrap(),
+                ViewMask::PUBLIC,
+                &mut w,
+                None,
+            )
+            .unwrap();
         let len = w.finish().unwrap();
 
         let mut rx_words = vec![0u32; schema.word_count()];
         let mut r = BitReader::new(&buf[..len]);
         let mut budget = BudgetTracker::new(DecodeBudget::default());
-        decode_component(
-            &schema,
-            None,
-            ViewMask::PUBLIC,
-            &mut r,
-            &mut budget,
-            &mut rx_words,
-        )
-        .unwrap();
+        schema
+            .decode_into(None, ViewMask::PUBLIC, &mut r, &mut budget, &mut rx_words)
+            .unwrap();
         r.finish().unwrap();
 
         // Full `decode_shadow` rightly rejects zeroed hidden dyadic field outside [10, 20].
@@ -351,10 +351,7 @@ mod hygiene_and_partial_view {
             "failed partial-view apply must leave target completely untouched"
         );
         // Invalid reserved view bits fail closed too.
-        assert_eq!(
-            target.apply_shadow_for_view(&[10, 12, 5], ViewMask(0x10)),
-            Err(DecodeError::ValueOutOfRange)
-        );
+        assert!(ViewMask::from_bits(0x10).is_none());
 
         // 2. Default `ReplicateShadow::apply_shadow_for_view` rejects partial views fail-closed
         //    so manual impls cannot silently overwrite hidden fields!
@@ -383,19 +380,17 @@ fn enum_ordinals_and_custom_discriminants_obey_both_gates() {
     enum Single {
         Only,
     }
-    assert_eq!(Single::REELBACK_ENUM_MAX, 0);
-    assert_eq!(Single::from_wire_u32(0), Some(Single::Only));
-    assert_eq!(Single::from_wire_u32(1), None);
-    assert_eq!(Mode::REELBACK_ENUM_MAX, 2);
-    assert_eq!(
-        Mode::REELBACK_ENUM_SEMANTIC_TAG,
-        "Idle=0;Moving=1;Waiting=2;"
-    );
+    use reelback_wire::ReplicatedEnum;
+    assert_eq!(Single::MAX_ORDINAL, 0);
+    assert_eq!(Single::from_wire(0), Ok(Single::Only));
+    assert!(Single::from_wire(1).is_err());
+    assert_eq!(Mode::MAX_ORDINAL, 2);
+    assert_eq!(Mode::TAG, "Idle=0;Moving=1;Waiting=2;");
     for (raw, value) in [(0, Mode::Idle), (1, Mode::Moving), (2, Mode::Waiting)] {
-        assert_eq!(u32::from(value), raw);
-        assert_eq!(Mode::try_from(raw), Ok(value));
+        assert_eq!(value.to_wire(), raw);
+        assert_eq!(Mode::from_wire(raw), Ok(value));
     }
-    assert!(Mode::try_from(3).is_err());
+    assert!(Mode::from_wire(3).is_err());
 
     #[derive(Debug, Copy, Clone, PartialEq)]
     struct Sparse(u32);
@@ -418,7 +413,7 @@ fn enum_ordinals_and_custom_discriminants_obey_both_gates() {
     struct Pair {
         #[reelback(enum_u32, residual_bits = 3, view = "owner")]
         mode: Mode,
-        #[net(enum_u32(max = LIMIT + 1, tag = "sparse.v1"))]
+        #[reelback(enum_u32(max = LIMIT + 1, tag = "sparse.v1"))]
         code: Sparse,
     }
     #[derive(Replicate)]
@@ -426,7 +421,7 @@ fn enum_ordinals_and_custom_discriminants_obey_both_gates() {
     struct Remapped {
         #[reelback(enum_u32, residual_bits = 3, view = "owner")]
         mode: Mode,
-        #[net(enum_u32(max = 2, tag = "sparse.v2"))]
+        #[reelback(enum_u32(max = 2, tag = "sparse.v2"))]
         code: Sparse,
     }
     let schema = Pair::component_schema().unwrap();
@@ -435,7 +430,7 @@ fn enum_ordinals_and_custom_discriminants_obey_both_gates() {
         Remapped::component_schema().unwrap().fingerprint()
     );
     let field = schema.fields()[0];
-    assert_eq!(field.kind, FieldKind::BoundedU32 { min: 0, max: 2 });
+    assert_eq!(field.kind, FieldKind::EnumU32 { max: 2 });
     assert_eq!(field.residual_bits, 3);
     assert_eq!(field.view_mask, ViewMask::OWNER);
     let mut state = Pair {
@@ -476,32 +471,40 @@ fn check_wire_sequence<T: ReplicateShadow + PartialEq + core::fmt::Debug>(states
         let mut writer = BitWriter::new(&mut bytes);
         if let Some(base) = baseline.as_deref() {
             assert!(
-                encode_component_delta(
-                    schema,
-                    base,
-                    &words,
-                    ViewMask::ALL,
-                    ViewMask::ALL,
-                    true,
-                    &mut writer
-                )
-                .unwrap()
+                schema
+                    .encode_delta(
+                        schema.validate_words(base).unwrap(),
+                        schema.validate_words(&words).unwrap(),
+                        ViewMask::ALL,
+                        ViewMask::ALL,
+                        &mut writer,
+                        None
+                    )
+                    .unwrap()
+                    != 0
             );
         } else {
-            encode_component_full(schema, &words, ViewMask::ALL, &mut writer).unwrap();
+            schema
+                .encode_full(
+                    schema.validate_words(&words).unwrap(),
+                    ViewMask::ALL,
+                    &mut writer,
+                    None,
+                )
+                .unwrap();
         }
         let len = writer.finish().unwrap();
         let mut reader = BitReader::new(&bytes[..len]);
         let mut received = vec![0; words.len()];
-        decode_component(
-            schema,
-            baseline.as_deref(),
-            ViewMask::ALL,
-            &mut reader,
-            &mut BudgetTracker::new(DecodeBudget::default()),
-            &mut received,
-        )
-        .unwrap();
+        schema
+            .decode_into(
+                baseline.as_deref().map(|words| (words, u64::MAX)),
+                ViewMask::ALL,
+                &mut reader,
+                &mut BudgetTracker::new(DecodeBudget::default()),
+                &mut received,
+            )
+            .unwrap();
         reader.finish().unwrap();
         assert_eq!(received, words);
         assert_eq!(&T::decode_shadow(&received).unwrap(), state);
@@ -545,7 +548,7 @@ fn arrays_expand_in_order_and_apply_atomically_across_word_widths() {
     for (i, field) in schema.fields()[1..4].iter().enumerate() {
         assert_eq!(field.name, format!("hp_{i}"));
         assert_eq!(field.kind, FieldKind::BoundedU32 { min: 10, max: 100 });
-        assert_eq!(field.view_mask, ViewMask::PUBLIC);
+        assert_eq!(field.view_mask, ViewMask::ALL);
         assert_eq!(field.residual_bits, 4);
     }
     let initial = Arrays {
@@ -633,25 +636,7 @@ fn optional_payloads_use_valid_canonical_words_and_roundtrip_both_transitions() 
     let absent = Options::default();
     let mut words = [u32::MAX; 14];
     absent.encode_shadow(&mut words).unwrap();
-    assert_eq!(
-        words,
-        [
-            0,
-            0,
-            0,
-            0,
-            0,
-            3,
-            0,
-            3,
-            0,
-            0,
-            0,
-            0,
-            (-20i32 << 12) as u32,
-            u32::MAX
-        ]
-    );
+    assert_eq!(words, [0; 14]);
     assert_eq!(Options::decode_shadow(&words).unwrap(), absent);
     let present = Options {
         health: Some(12),
@@ -696,11 +681,11 @@ fn absent_payloads_still_validate_and_hidden_options_are_untouched() {
         (0, 2, DecodeError::ValueOutOfRange),
         (1, 11, DecodeError::ValueOutOfRange),
         (3, 21, DecodeError::ValueOutOfRange),
-        (5, 512 << 2, DecodeError::ReservedCode),
+        (5, 512 << 2, DecodeError::ValueOutOfRange),
         (8, 1 << 30, DecodeError::ValueOutOfRange),
         (10, 3, DecodeError::ValueOutOfRange),
         (11, 2, DecodeError::ValueOutOfRange),
-        (13, 0, DecodeError::ValueOutOfRange),
+        (13, 1, DecodeError::ValueOutOfRange),
     ] {
         let mut bad_words = words;
         bad_words[index] = bad;
@@ -719,9 +704,11 @@ fn absent_payloads_still_validate_and_hidden_options_are_untouched() {
             assert_eq!(target.secret, initial.secret);
         }
     }
-    // An in-domain value with a clear presence bit is valid, and still decodes as None.
     words[1] = 4;
-    assert_eq!(Options::decode_shadow(&words).unwrap(), absent);
+    assert_eq!(
+        Options::decode_shadow(&words),
+        Err(DecodeError::ValueOutOfRange)
+    );
     let bad = Options {
         health: Some(9),
         ..Options::default()
@@ -777,7 +764,7 @@ fn optional_scalar_gates_and_positive_cell_origin() {
     }
     let mut words = [u32::MAX; 14];
     Inputs::default().encode_shadow(&mut words).unwrap();
-    assert_eq!(words, [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 10 << 12, 0]);
+    assert_eq!(words, [0; 14]);
     let schema = Inputs::component_schema().unwrap();
     assert_eq!(schema.fields()[7].optional_presence_field, Some(6));
     words[7] = 42;
@@ -786,6 +773,7 @@ fn optional_scalar_gates_and_positive_cell_origin() {
     words[6] = 1;
     assert_eq!(schema.collect_entity_refs(&words, &mut refs), Ok(1));
     assert_eq!(refs, [42]);
+    words[4] = 1;
     words[5] = f32::NAN.to_bits();
     assert_eq!(
         Inputs::decode_shadow(&words),
@@ -831,7 +819,7 @@ fn enum_order_is_part_of_component_and_handshake_identity() {
     assert_eq!(Mode::VARIANT_NAMES, ["Idle", "Moving", "Waiting"]);
     assert_eq!(Mode::Moving.to_wire(), 1);
     assert_eq!(Mode::from_wire(3), Err(DecodeError::ValueOutOfRange));
-    assert_ne!(Mode::VARIANT_SIGNATURE, Reverse::VARIANT_SIGNATURE);
+    assert_ne!(Mode::TAG, Reverse::TAG);
     let mut a = SchemaTable::new();
     let mut b = SchemaTable::new();
     a.register_replicated::<A>().unwrap();
@@ -858,7 +846,7 @@ fn enum_codegen_avoids_caller_bindings_and_primitive_aliases() {
     }
     #[derive(Replicate)]
     struct Input {
-        #[net(enum_u32)]
+        #[reelback(enum_u32)]
         __reelback_f0: Direction,
     }
     let words = [1];
@@ -867,4 +855,105 @@ fn enum_codegen_avoids_caller_bindings_and_primitive_aliases() {
         Direction::Right
     ));
     assert_eq!(raw - value, 57 as str as u32);
+}
+
+#[test]
+fn absent_entity_and_quat_only_write_presence_bits() {
+    #[derive(Debug, PartialEq, Replicate)]
+    struct Links {
+        #[reelback(entity_ref)]
+        parent: Option<u64>,
+        #[reelback(quat62)]
+        rotation: Option<u64>,
+    }
+    let none = Links {
+        parent: None,
+        rotation: None,
+    };
+    let schema = Links::component_schema().unwrap();
+    let mut words = [u32::MAX; 6];
+    none.encode_shadow(&mut words).unwrap();
+    assert_eq!(words, [0; 6]);
+    let mut stats = reelback_wire::FieldBitStats::new();
+    let mut bytes = [0xff];
+    let mut writer = BitWriter::new(&mut bytes);
+    schema
+        .encode_full(
+            schema.validate_words(&words).unwrap(),
+            ViewMask::ALL,
+            &mut writer,
+            Some(&mut stats),
+        )
+        .unwrap();
+    assert_eq!(writer.bits_written(), 3);
+    assert_eq!(stats.header_bits, 1);
+    assert_eq!(&stats.field_bits[..4], &[1, 0, 1, 0]);
+    assert_eq!(&stats.field_writes[..4], &[1, 0, 1, 0]);
+    assert_eq!(writer.finish(), Ok(1));
+    assert_eq!(bytes, [0]);
+    check_wire_sequence(&[
+        none,
+        Links {
+            parent: Some(0),
+            rotation: Some(0),
+        },
+        Links {
+            parent: None,
+            rotation: None,
+        },
+    ]);
+}
+
+#[test]
+fn optional_manual_enum_never_decodes_zero_and_composite_views_apply_atomically() {
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    struct Seven;
+    impl From<Seven> for u32 {
+        fn from(_: Seven) -> Self {
+            7
+        }
+    }
+    impl TryFrom<u32> for Seven {
+        type Error = ();
+        fn try_from(code: u32) -> Result<Self, ()> {
+            (code == 7).then_some(Self).ok_or(())
+        }
+    }
+    #[derive(Debug, PartialEq, Replicate)]
+    struct Status {
+        #[reelback(enum_u32(max = 7, tag = "seven.v1"), view = "predicted | owner")]
+        code: Option<Seven>,
+        #[reelback(bool)]
+        active: bool,
+    }
+    let schema = Status::component_schema().unwrap();
+    assert_eq!(
+        schema.fields()[0].view_mask,
+        ViewMask::PREDICTED.union(ViewMask::OWNER)
+    );
+    assert_eq!(schema.fields()[2].view_mask, ViewMask::ALL);
+    let mut status = Status {
+        code: Some(Seven),
+        active: false,
+    };
+    status
+        .apply_shadow_for_view(&[0, 0, 1], ViewMask::INTERPOLATED)
+        .unwrap();
+    assert_eq!(status.code, Some(Seven));
+    assert!(status.active);
+    status
+        .apply_shadow_for_view(&[0, 0, 0], ViewMask::PREDICTED)
+        .unwrap();
+    assert_eq!(status.code, None);
+    check_wire_sequence(&[
+        status,
+        Status {
+            code: Some(Seven),
+            active: false,
+        },
+        Status {
+            code: None,
+            active: false,
+        },
+    ]);
 }

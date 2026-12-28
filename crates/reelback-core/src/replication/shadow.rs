@@ -1,12 +1,12 @@
 //! Shared pre-quantized `ShadowTable` arena and bounded per-slot history ring.
 
 use alloc::collections::BTreeMap;
-use alloc::vec;
+
 use alloc::vec::Vec;
 
 use reelback_wire::{
-    ComponentId, SchemaTable, ViewMask, diff_component_words, mask_unused_high_bits,
-    validate_component_words,
+    ComponentId, SchemaTable, ValidatedWordArena, ValidatedWordSlab, ValidatedWords, ViewMask,
+    diff_component_words, mask_unused_high_bits,
 };
 
 use crate::identity::EntityKey;
@@ -40,7 +40,7 @@ const STRIDE_INTERVAL_TICKS: u64 = 4;
 #[derive(Debug, Clone)]
 pub(crate) struct ShadowEntry {
     pub(super) slot_generation: u64,
-    pub(super) word_offset: usize,
+    pub(super) word_slot: usize,
     pub(super) word_len: usize,
     pub(super) latest_rev: u64,
     pub(super) latest_tick: CompletedTick,
@@ -52,7 +52,7 @@ pub(crate) struct ShadowEntry {
     dense_cursor: usize,
     strided_cursor: usize,
     history_meta: [HistorySlotMeta; TOTAL_HISTORY_SLOTS],
-    history_words: Vec<u32>,
+    history_words: ValidatedWordSlab,
 }
 
 impl ShadowEntry {
@@ -62,7 +62,7 @@ impl ShadowEntry {
         if self.latest_rev <= acked_rev {
             return false;
         }
-        let bits = view.0;
+        let bits = view.bits();
         ((bits & 0b0001) != 0 && self.view_changed_rev[0] > acked_rev)
             || ((bits & 0b0010) != 0 && self.view_changed_rev[1] > acked_rev)
             || ((bits & 0b0100) != 0 && self.view_changed_rev[2] > acked_rev)
@@ -70,11 +70,10 @@ impl ShadowEntry {
     }
 
     #[inline]
-    pub(super) fn lookup_history(&self, handle: HistoryHandle) -> Option<&[u32]> {
+    pub(super) fn lookup_history(&self, handle: HistoryHandle) -> Option<ValidatedWords<'_>> {
         if handle.generation == 0 {
             return None;
         }
-        let wl = self.word_len;
         if handle.is_dense {
             let idx = usize::from(handle.slot);
             if idx < DENSE_HISTORY_SLOTS
@@ -83,8 +82,7 @@ impl ShadowEntry {
                     .get(idx)
                     .is_some_and(|m| m.generation == handle.generation)
             {
-                let start = idx * wl;
-                return self.history_words.get(start..start + wl);
+                return self.history_words.get(idx);
             }
         }
         for s in DENSE_HISTORY_SLOTS..TOTAL_HISTORY_SLOTS {
@@ -93,8 +91,7 @@ impl ShadowEntry {
                 .get(s)
                 .is_some_and(|m| m.generation == handle.generation)
             {
-                let start = s * wl;
-                return self.history_words.get(start..start + wl);
+                return self.history_words.get(s);
             }
         }
         None
@@ -109,8 +106,8 @@ impl ShadowEntry {
 /// are recycled via free-lists so long-running entity churn never leaks arena memory.
 #[derive(Debug, Default)]
 pub struct ShadowTable {
-    pub(super) words: Vec<u32>,
-    free_word_offsets: BTreeMap<usize, Vec<usize>>,
+    words: ValidatedWordArena,
+    free_word_slots: BTreeMap<usize, Vec<usize>>,
     entries: Vec<Option<ShadowEntry>>,
     free_slots: Vec<u32>,
     index: BTreeMap<(EntityKey, ComponentId), ShadowSlot>,
@@ -125,8 +122,8 @@ impl ShadowTable {
     #[must_use]
     pub const fn new() -> Self {
         Self {
-            words: Vec::new(),
-            free_word_offsets: BTreeMap::new(),
+            words: ValidatedWordArena::new(),
+            free_word_slots: BTreeMap::new(),
             entries: Vec::new(),
             free_slots: Vec::new(),
             index: BTreeMap::new(),
@@ -148,7 +145,7 @@ impl ShadowTable {
     #[inline]
     #[must_use]
     pub fn arena_word_len(&self) -> usize {
-        self.words.len()
+        self.words.word_len()
     }
 
     /// Returns the generational [`ShadowSlot`] handle for `(entity, component)`, if resident.
@@ -190,14 +187,14 @@ impl ShadowTable {
         component: ComponentId,
         tick: CompletedTick,
         hint: Option<ShadowSlot>,
-    ) -> Result<(ShadowSlot, &ShadowEntry, &[u32]), ReplicationError> {
+    ) -> Result<(ShadowSlot, &ShadowEntry, ValidatedWords<'_>), ReplicationError> {
         let (slot, entry) = self
             .resolve_entry(entity, component, hint)
             .filter(|(_, e)| e.latest_tick <= tick)
             .ok_or(ReplicationError::MissingShadowEntry)?;
         let words = self
             .words
-            .get(entry.word_offset..entry.word_offset + entry.word_len)
+            .get(entry.word_slot)
             .ok_or(ReplicationError::MissingShadowEntry)?;
         Ok((slot, entry, words))
     }
@@ -229,7 +226,7 @@ impl ShadowTable {
         self.scratch_words.clear();
         self.scratch_words.extend_from_slice(raw_words);
         mask_unused_high_bits(schema, &mut self.scratch_words)?;
-        validate_component_words(schema, &self.scratch_words)?;
+        let validated = schema.validate_words(&self.scratch_words)?;
 
         let key = (entity, component);
         if let Some(&slot) = self.index.get(&key)
@@ -241,9 +238,11 @@ impl ShadowTable {
                     provided: tick,
                 });
             }
-            let start = entry.word_offset;
-            let end = start + entry.word_len;
-            let changed_mask = match self.words.get(start..end) {
+            let changed_mask = match self
+                .words
+                .get(entry.word_slot)
+                .map(ValidatedWords::as_slice)
+            {
                 Some(prev) if prev == self.scratch_words.as_slice() => 0,
                 Some(prev) => {
                     diff_component_words(
@@ -267,16 +266,22 @@ impl ShadowTable {
 
             self.global_rev = self.global_rev.saturating_add(1).max(1);
             let rev = self.global_rev;
-            if let Some(dst) = self.words.get_mut(start..end) {
-                dst.copy_from_slice(&self.scratch_words);
-            }
+            self.words.set(entry.word_slot, validated)?;
 
             // O(4) per-view dirty revision update using precompiled schema view masks.
             let sleep_changed = sleep_entered || sleep_exited;
-            for view_bit in 0..4u8 {
-                let vmask = schema.fields_for_view(ViewMask(1u8 << view_bit));
+            for (view_bit, view) in [
+                ViewMask::PUBLIC,
+                ViewMask::INTERPOLATED,
+                ViewMask::PREDICTED,
+                ViewMask::OWNER,
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let vmask = schema.fields_for_view(view);
                 if ((changed_mask & vmask) != 0 || (sleep_changed && vmask != 0))
-                    && let Some(rev_slot) = entry.view_changed_rev.get_mut(usize::from(view_bit))
+                    && let Some(rev_slot) = entry.view_changed_rev.get_mut(view_bit)
                 {
                     *rev_slot = rev;
                 }
@@ -290,28 +295,26 @@ impl ShadowTable {
             }
             let gen_val = self.next_history_gen.max(1);
             self.next_history_gen = gen_val.saturating_add(1);
-            entry.latest_handle = Some(Self::archive_history(
-                entry,
-                gen_val,
-                tick,
-                rev,
-                &self.scratch_words,
-            ));
+            entry.latest_handle =
+                Some(Self::archive_history(entry, gen_val, tick, rev, validated)?);
             Ok(rev)
         } else {
+            let history_words = ValidatedWordSlab::new(validated, TOTAL_HISTORY_SLOTS)?;
+            let word_slot =
+                if let Some(index) = self.free_word_slots.get_mut(&word_len).and_then(Vec::pop) {
+                    self.words.set(index, validated)?;
+                    index
+                } else {
+                    self.words.push(validated)
+                };
             self.global_rev = self.global_rev.saturating_add(1).max(1);
             let rev = self.global_rev;
-            let word_offset = Self::alloc_word_span_into(
-                &mut self.words,
-                &mut self.free_word_offsets,
-                &self.scratch_words,
-            );
             let slot_gen = self.next_slot_gen.max(1);
             self.next_slot_gen = slot_gen.saturating_add(1);
 
             let mut entry = ShadowEntry {
                 slot_generation: slot_gen,
-                word_offset,
+                word_slot,
                 word_len,
                 latest_rev: rev,
                 latest_tick: tick,
@@ -322,16 +325,13 @@ impl ShadowTable {
                 dense_cursor: 0,
                 strided_cursor: 0,
                 history_meta: [HistorySlotMeta::default(); TOTAL_HISTORY_SLOTS],
-                history_words: vec![0u32; TOTAL_HISTORY_SLOTS * word_len],
+                history_words,
             };
-            let gen_val = self.alloc_history_gen();
+            let gen_val = self.next_history_gen.max(1);
+            self.next_history_gen = gen_val.saturating_add(1);
             entry.latest_handle = Some(Self::archive_history(
-                &mut entry,
-                gen_val,
-                tick,
-                rev,
-                &self.scratch_words,
-            ));
+                &mut entry, gen_val, tick, rev, validated,
+            )?);
 
             let slot_idx = if let Some(reused) = self.free_slots.pop() {
                 if let Some(cell) = self.entries.get_mut(reused as usize) {
@@ -354,38 +354,13 @@ impl ShadowTable {
         }
     }
 
-    fn alloc_history_gen(&mut self) -> u64 {
-        let g = self.next_history_gen.max(1);
-        self.next_history_gen = g.saturating_add(1);
-        g
-    }
-
-    fn alloc_word_span_into(
-        arena: &mut Vec<u32>,
-        free_word_offsets: &mut BTreeMap<usize, Vec<usize>>,
-        words: &[u32],
-    ) -> usize {
-        let len = words.len();
-        if let Some(free_list) = free_word_offsets.get_mut(&len)
-            && let Some(offset) = free_list.pop()
-            && let Some(dst) = arena.get_mut(offset..offset + len)
-        {
-            dst.copy_from_slice(words);
-            return offset;
-        }
-        let offset = arena.len();
-        arena.extend_from_slice(words);
-        offset
-    }
-
     fn archive_history(
         entry: &mut ShadowEntry,
         gen_val: u64,
         tick: CompletedTick,
         rev: u64,
-        words: &[u32],
-    ) -> HistoryHandle {
-        let wl = entry.word_len;
+        words: ValidatedWords<'_>,
+    ) -> Result<HistoryHandle, ReplicationError> {
         let dense_idx = entry.dense_cursor % DENSE_HISTORY_SLOTS;
         entry.dense_cursor = (dense_idx + 1) % DENSE_HISTORY_SLOTS;
         if let Some(meta) = entry.history_meta.get_mut(dense_idx) {
@@ -393,11 +368,7 @@ impl ShadowTable {
             meta.tick = tick;
             meta.rev = rev;
         }
-        let d_start = dense_idx * wl;
-        if let Some(dst) = entry.history_words.get_mut(d_start..d_start + wl) {
-            dst.copy_from_slice(words);
-        }
-
+        entry.history_words.set(dense_idx, words)?;
         if tick.get().is_multiple_of(STRIDE_INTERVAL_TICKS) {
             let stride_rel = entry.strided_cursor % STRIDED_HISTORY_SLOTS;
             entry.strided_cursor = (stride_rel + 1) % STRIDED_HISTORY_SLOTS;
@@ -407,17 +378,13 @@ impl ShadowTable {
                 meta.tick = tick;
                 meta.rev = rev;
             }
-            let s_start = stride_idx * wl;
-            if let Some(dst) = entry.history_words.get_mut(s_start..s_start + wl) {
-                dst.copy_from_slice(words);
-            }
+            entry.history_words.set(stride_idx, words)?;
         }
-
-        HistoryHandle {
+        Ok(HistoryHandle {
             is_dense: true,
             slot: dense_idx as u8,
             generation: gen_val,
-        }
+        })
     }
 
     /// Reads the latest pre-quantized words for `(entity, component)` immutably.
@@ -425,7 +392,8 @@ impl ShadowTable {
     pub fn latest_words(&self, entity: EntityKey, component: ComponentId) -> Option<&[u32]> {
         let (_, entry) = self.resolve_entry(entity, component, None)?;
         self.words
-            .get(entry.word_offset..entry.word_offset + entry.word_len)
+            .get(entry.word_slot)
+            .map(ValidatedWords::as_slice)
     }
 
     /// Reads the latest pre-quantized words and last-updated tick for `(entity, component)`.
@@ -438,7 +406,8 @@ impl ShadowTable {
         let (_, entry) = self.resolve_entry(entity, component, None)?;
         let words = self
             .words
-            .get(entry.word_offset..entry.word_offset + entry.word_len)?;
+            .get(entry.word_slot)
+            .map(ValidatedWords::as_slice)?;
         Some((words, entry.latest_tick))
     }
 
@@ -452,7 +421,7 @@ impl ShadowTable {
         handle: HistoryHandle,
     ) -> Option<&[u32]> {
         let (_, entry) = self.resolve_entry(entity, component, None)?;
-        entry.lookup_history(handle)
+        entry.lookup_history(handle).map(ValidatedWords::as_slice)
     }
 
     /// Returns whether any field visible under `view` changed strictly after `acked_rev`.
@@ -500,10 +469,10 @@ impl ShadowTable {
                 && let Some(cell) = self.entries.get_mut(slot.index as usize)
                 && let Some(entry) = cell.take()
             {
-                self.free_word_offsets
+                self.free_word_slots
                     .entry(entry.word_len)
                     .or_default()
-                    .push(entry.word_offset);
+                    .push(entry.word_slot);
                 self.free_slots.push(slot.index);
             }
         }

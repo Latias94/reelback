@@ -958,7 +958,7 @@ fn mode_b_view_demotion_repromotion_stale_ack_sleeping_debt_race_and_arena_reuse
     let (enc3, meta3) = peer
         .encode_component_for_peer(&shadow, &schemas, entity, comp_id, both_views, &mut w3)
         .unwrap();
-    assert_eq!(enc3, StateEncoding::Residual);
+    assert_eq!(enc3, StateEncoding::Delta);
     let len3 = w3.finish().unwrap();
     let b3 = peer.record_sent_batch(vec![meta3]).unwrap();
     let prev3 = client_words;
@@ -1127,11 +1127,10 @@ fn mode_b_scoped_confirmation_cut_isolates_lane2_hol_prunes_old_and_dedups() {
 
 #[test]
 fn lazy_fragment_pool_blocks_1byte_metadata_oom_and_suppresses_completed_duplicates() {
-    let budget = DecodeBudget {
+    let budget = reelback_core::ReassemblyBudget {
         max_reliable_message_bytes: 256 * 1024,
         max_per_peer_reassembly_bytes: 4096,
         max_global_reassembly_bytes: 8192,
-        ..DecodeBudget::default()
     };
     let mut pool = LazyFragmentPool::new(budget, 5_000_000);
     let attacker = SessionId::new(1, 1);
@@ -1748,7 +1747,7 @@ fn final_audit_mode_b_multi_scope_irreversible_commit_and_baseline_missing_same_
             &mut w3,
         )
         .unwrap();
-    assert_eq!(enc3, StateEncoding::Residual);
+    assert_eq!(enc3, StateEncoding::Delta);
 
     // 4. Encode BEFORE clear_entity/on_baseline_missing, register AFTER -> auto-invalidated!
     peer.clear_entity(entity);
@@ -2823,7 +2822,7 @@ fn authoritative_effect_edits_publish_only_on_success() {
 }
 
 #[test]
-fn asym_peer_replication_same_rev_residual_demotion_dropped_ack_and_view_mask_none() {
+fn asym_peer_replication_same_rev_full_demotion_dropped_ack_and_view_mask_none() {
     use reelback_core::ReplicationError;
     use reelback_wire::EncodeError;
 
@@ -2883,12 +2882,12 @@ fn asym_peer_replication_same_rev_residual_demotion_dropped_ack_and_view_mask_no
     let b1 = peer.record_sent_batch(vec![m1]).unwrap();
     assert_eq!(peer.on_state_ack(b1, 1), 1);
 
-    // 2. Same-rev `Residual` demotion to `PUBLIC`, WITH ITS ACK DROPPED!
+    // 2. Same-rev `Full` demotion to `PUBLIC`, WITH ITS ACK DROPPED!
     let mut w2 = BitWriter::new(&mut buf);
     let (enc2, m2) = peer
         .encode_component_for_peer(&shadow, &schemas, ent, comp_id, ViewMask::PUBLIC, &mut w2)
         .unwrap();
-    assert_eq!(enc2, StateEncoding::Residual);
+    assert_eq!(enc2, StateEncoding::Full);
     let b2 = peer.record_sent_batch(vec![m2]).unwrap();
     // Simulate client receiving b2 (zeroing hidden OWNER word!) while StateAck(b2) is DROPPED!
     let mut client_words = [42u32, 777];
@@ -2954,7 +2953,7 @@ fn asym_p2_fragment_pool_short_final_fragment_preserves_partial_and_0x53_guards(
     };
 
     // Part A (ASYM-P2-9 + ASYM-P1-1): Short final fragment leaves partial intact; single-part dedups.
-    let mut pool = LazyFragmentPool::new(DecodeBudget::default(), 1_000_000);
+    let mut pool = LazyFragmentPool::new(reelback_core::ReassemblyBudget::default(), 1_000_000);
     let sid = SessionId::new(1, 1);
     let h0 = FragmentHeader {
         transfer_id: 9,
@@ -3043,7 +3042,7 @@ fn asym_p2_fragment_pool_short_final_fragment_preserves_partial_and_0x53_guards(
         d.extend_from_slice(&comp_id.0.to_le_bytes());
         d.extend_from_slice(&base_rev.to_le_bytes());
         d.extend_from_slice(&record_rev.to_le_bytes());
-        d.push(ViewMask::PUBLIC.0);
+        d.push(ViewMask::PUBLIC.bits());
         d.extend_from_slice(&payload_len.to_le_bytes());
         d.resize(d.len() + usize::from(payload_len), 0);
         d
@@ -3051,7 +3050,7 @@ fn asym_p2_fragment_pool_short_final_fragment_preserves_partial_and_0x53_guards(
 
     let mut scratch = StateBatchDecodeScratch::with_capacity(64);
     let large_budget = DecodeBudget {
-        max_datagram_bytes: 4096,
+        max_packet_bytes: 4096,
         ..DecodeBudget::default()
     };
     let mut bgt = BudgetTracker::new(large_budget);
@@ -3761,7 +3760,7 @@ fn replay_verifies_each_boundary_before_the_next_step() {
 #[test]
 fn fragment_admission_reserves_completion_without_allocating_absent_parts() {
     let mut pool = LazyFragmentPool::new(
-        DecodeBudget {
+        reelback_core::ReassemblyBudget {
             max_per_peer_reassembly_bytes: 1256,
             max_global_reassembly_bytes: 1256,
             ..Default::default()
@@ -3932,7 +3931,7 @@ fn full_fragment_pool_reserves_all_downshifts_before_admission() {
     for (cap, admitted, final_chunk) in [(9216, 2, 523), (4 * CHARGE, 4, 523), (4 * CHARGE, 4, 64)]
     {
         let mut pool = LazyFragmentPool::with_refragment_floor(
-            DecodeBudget {
+            reelback_core::ReassemblyBudget {
                 max_per_peer_reassembly_bytes: cap,
                 max_global_reassembly_bytes: cap,
                 ..Default::default()

@@ -5,8 +5,7 @@ use alloc::vec::Vec;
 
 use reelback_wire::{
     BitReader, BitWriter, BudgetTracker, ComponentId, EncodeError, SchemaTable, StateEncoding,
-    ViewMask, decode_component, encode_component_delta_prevalidated,
-    encode_component_full_prevalidated,
+    ValidatedWords, ViewMask,
 };
 
 use crate::identity::{EntityKey, PeerId};
@@ -93,7 +92,7 @@ struct PeerBaselineEntry {
 
 impl PeerBaselineEntry {
     fn covers_view(&self, view: ViewMask) -> bool {
-        self.acked_observer_view == Some(view) && (view.0 & !self.baseline.acked_view_mask.0) == 0
+        self.acked_observer_view == Some(view) && self.baseline.acked_view_mask.contains(view)
     }
 
     fn record_view(&mut self, rec: &SentRecordMeta) {
@@ -108,10 +107,10 @@ impl PeerBaselineEntry {
         // Conservatively narrowing `acked_view_mask` on send guarantees any future re-promotion
         // forces `Absolute` encoding instead of emitting a residual against zeroed hidden words.
         if rec.rev >= self.baseline.acked_rev
-            && (self.baseline.acked_view_mask.0 & !rec.sent_view.0) != 0
+            && !rec.sent_view.contains(self.baseline.acked_view_mask)
         {
             self.baseline.acked_view_mask =
-                ViewMask(self.baseline.acked_view_mask.0 & rec.sent_view.0);
+                self.baseline.acked_view_mask.intersection(rec.sent_view);
         }
     }
 }
@@ -286,7 +285,7 @@ impl PeerReplicationState {
         component: ComponentId,
         current_view: ViewMask,
     ) -> bool {
-        if !current_view.is_valid() || current_view == ViewMask::NONE {
+        if current_view == ViewMask::NONE {
             return false;
         }
         let key = (entity, component);
@@ -327,9 +326,6 @@ impl PeerReplicationState {
         current_view: ViewMask,
         writer: &mut BitWriter<'_>,
     ) -> Result<Option<(StateEncoding, SentRecordMeta)>, ReplicationError> {
-        if !current_view.is_valid() {
-            return Err(ReplicationError::Encode(EncodeError::InvalidSchema));
-        }
         if current_view == ViewMask::NONE {
             return Ok(None);
         }
@@ -370,7 +366,7 @@ impl PeerReplicationState {
 
     /// Encodes one component record for this peer using strictly immutable `&ShadowTable`.
     ///
-    /// Automatically selects `Residual` delta when the peer's generational baseline is still
+    /// Automatically selects `Delta` delta when the peer's generational baseline is still
     /// resident in `shadow` (forcing `Absolute` on newly promoted view bits via `acked_view_mask`),
     /// or falls back safely to `Full` whenever the baseline is missing or evicted.
     pub fn encode_component_for_peer(
@@ -406,7 +402,7 @@ impl PeerReplicationState {
         force_full: bool,
         writer: &mut BitWriter<'_>,
     ) -> Result<(StateEncoding, SentRecordMeta), ReplicationError> {
-        if !current_view.is_valid() || current_view == ViewMask::NONE {
+        if current_view == ViewMask::NONE {
             return Err(ReplicationError::Encode(EncodeError::InvalidSchema));
         }
         let key = (entity, component);
@@ -431,7 +427,7 @@ impl PeerReplicationState {
     #[inline]
     fn encode_resolved_for_peer(
         &self,
-        current_words: &[u32],
+        current_words: ValidatedWords<'_>,
         schemas: &SchemaTable,
         entity: EntityKey,
         component: ComponentId,
@@ -452,19 +448,20 @@ impl PeerReplicationState {
                 let words = shadow_entry.lookup_history(b.acked_history?)?;
                 Some((words, b.acked_view_mask, b.acked_rev))
             });
-        let (encoding, base_rev) = if let Some((base_words, acked_view, acked_rev)) = maybe_base {
-            encode_component_delta_prevalidated(
-                schema,
+        let (encoding, base_rev) = if let Some((base_words, acked_view, acked_rev)) = maybe_base
+            && schema.encode_delta(
                 base_words,
                 current_words,
                 current_view,
                 acked_view,
-                true,
                 writer,
-            )?;
-            (StateEncoding::Residual, acked_rev)
+                None,
+            )? != 0
+        {
+            (StateEncoding::Delta, acked_rev)
         } else {
-            encode_component_full_prevalidated(schema, current_words, current_view, writer)?;
+            // Explicit sends (including sleep transitions) still need a complete record.
+            schema.encode_full(current_words, current_view, writer, None)?;
             (StateEncoding::Full, 0)
         };
 
@@ -500,15 +497,19 @@ impl PeerReplicationState {
         let schema = schemas
             .get(component)
             .ok_or(ReplicationError::UnknownSchema(component))?;
-        let encoding = decode_component(
-            schema,
-            baseline_words,
+        let decoded = schema.decode_into(
+            baseline_words.map(|words| (words, u64::MAX)),
             current_view,
             reader,
             budget,
             target_words,
         )?;
-        Ok(encoding)
+        if decoded.materialized_mask != schema.fields_for_view(current_view)
+            || (decoded.encoding == StateEncoding::Delta && baseline_words.is_none())
+        {
+            return Err(reelback_wire::DecodeError::SchemaMismatch.into());
+        }
+        Ok(decoded.encoding)
     }
 
     /// Records an outbound batch (at most [`MAX_RECORDS_PER_STATE_BATCH`] records) from a caller
@@ -619,7 +620,7 @@ impl PeerReplicationState {
             }
             let entry = &mut slot_entry.baseline;
             let safe_view = if rec.send_seq < slot_entry.view_change_seq {
-                ViewMask(entry.acked_view_mask.0 & rec.sent_view.0)
+                entry.acked_view_mask.intersection(rec.sent_view)
             } else {
                 rec.sent_view
             };
@@ -643,7 +644,7 @@ impl PeerReplicationState {
                         changed = true;
                     }
                 } else if rec.send_seq > entry.acked_send_seq {
-                    // Both `Full` and `Residual`/`FieldMask` decodes zero hidden fields in
+                    // Both `Full` and `Delta` decodes zero hidden fields in
                     // `decode_component_from_wire`, so a newer same-rev ACK MUST replace
                     // `acked_view_mask` symmetrically instead of leaving stale wider bits behind,
                     // while stale out-of-order ACKs (`send_seq <= acked_send_seq`) never re-widen.

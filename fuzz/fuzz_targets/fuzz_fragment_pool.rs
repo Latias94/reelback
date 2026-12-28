@@ -1,15 +1,14 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
+use reelback_core::ReassemblyBudget;
 use reelback_core::{FragmentHeader, LazyFragmentPool, SessionId, Timestamp};
-use reelback_wire::DecodeBudget;
 
 fuzz_target!(|data: &[u8]| {
-    let budget = DecodeBudget {
+    let budget = ReassemblyBudget {
         max_reliable_message_bytes: 64 * 1024,
         max_per_peer_reassembly_bytes: 16 * 1024,
         max_global_reassembly_bytes: 32 * 1024,
-        ..DecodeBudget::default()
     };
     let mut pool = LazyFragmentPool::new(budget, 5_000_000);
     let mut pos = 0usize;
