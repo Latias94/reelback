@@ -540,9 +540,9 @@ fn e2e_multipart_confirmation_cut_residual_dropped_ack_and_baseline_missing_reco
             if let Some(batch) = cli_staged.remove(&(scope, m_tick)) {
                 for (ent, w, sleep_flag) in batch {
                     let qs = unpack_dyadic_i64_words(&w);
-                    let px = q_abs_to_f64(qs[0], POS_AXIS.frac_bits);
-                    let py = q_abs_to_f64(qs[1], POS_AXIS.frac_bits);
-                    let pz = q_abs_to_f64(qs[2], POS_AXIS.frac_bits);
+                    let px = q_abs_to_f64(qs[0], POS_AXIS.frac_bits).unwrap();
+                    let py = q_abs_to_f64(qs[1], POS_AXIS.frac_bits).unwrap();
+                    let pz = q_abs_to_f64(qs[2], POS_AXIS.frac_bits).unwrap();
                     let id = cli_host.body_id(ent).unwrap();
                     let cur_tf = cli_host.world().body_transform(id).unwrap();
                     let (cur_lv, cur_av) = cli_host.world().body_velocity(id).unwrap();
@@ -793,7 +793,7 @@ fn e2e_multipart_confirmation_cut_residual_dropped_ack_and_baseline_missing_reco
         1,
         false,
     );
-    assert_eq!(enc1, StateEncoding::Residual);
+    assert_eq!(enc1, StateEncoding::Delta);
     // Client applies t1 Residual, but its StateAck is DROPPED (`drop_ack = true`)!
     assert_eq!(
         process_state_packet(
@@ -838,7 +838,7 @@ fn e2e_multipart_confirmation_cut_residual_dropped_ack_and_baseline_missing_reco
         1,
         false,
     );
-    assert_eq!(enc2, StateEncoding::Residual);
+    assert_eq!(enc2, StateEncoding::Delta);
     // Client looks up exact `base_rev` from `cli_history` -> decodes EXACT `act2_words`!
     assert_eq!(
         process_state_packet(
@@ -1082,7 +1082,7 @@ fn e2e_m4_listen_server_host_and_impaired_remote_client_converge_under_single_mu
         let _ = host_client.poll(now, PollBudget::default(), &mut h_evs);
         for ev in &h_evs {
             if let ClientRoomEvent::ComponentUpdated {
-                encoding: StateEncoding::Residual,
+                encoding: StateEncoding::Delta,
                 ..
             } = ev
             {
@@ -1102,12 +1102,12 @@ fn e2e_m4_listen_server_host_and_impaired_remote_client_converge_under_single_mu
                 ..
             } = *ev
             {
-                if encoding == StateEncoding::Residual {
+                if encoding == StateEncoding::Delta {
                     remote_delta_count += 1;
                 }
                 if let Some(words) = remote_client.component_words_at_rev(entity, component, rev) {
                     let qx = (u64::from(words[0]) | (u64::from(words[1]) << 32)) as i64;
-                    let px = q_abs_to_f64(qx, POS_AXIS.frac_bits);
+                    let px = q_abs_to_f64(qx, POS_AXIS.frac_bits).unwrap();
                     let vx = if rec_tick.get() < 120 { 7.5 } else { 0.0 };
                     remote_client.interpolation_mut().push_sample(
                         entity,
@@ -1406,7 +1406,7 @@ fn e2e_m5_mid_match_hot_join_baryx_bulk_and_reconnect_isolation() {
         let _ = p2_client_old.poll(now, PollBudget::default(), &mut c2_evs);
         for ev in &c2_evs {
             if let ClientRoomEvent::ComponentUpdated {
-                encoding: StateEncoding::Residual,
+                encoding: StateEncoding::Delta,
                 ..
             } = ev
             {

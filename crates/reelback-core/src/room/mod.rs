@@ -373,7 +373,7 @@ impl ConfirmationCutEntry {
         component: reelback_wire::TypedComponent<T>,
         target: &mut T,
     ) -> Result<(), reelback_wire::DecodeError> {
-        if self.component != component.id() || !self.view.is_valid() {
+        if self.component != component.id() {
             return Err(reelback_wire::DecodeError::SchemaMismatch);
         }
         target.apply_shadow_for_view(&self.words, self.view)
@@ -388,7 +388,6 @@ impl ConfirmationCutEntry {
             .get(self.component)
             .ok_or(reelback_wire::DecodeError::SchemaMismatch)?;
         if self.component != component.id()
-            || !self.view.is_valid()
             || schema.fields_for_view(self.view).count_ones() as usize != schema.fields().len()
         {
             return Err(reelback_wire::DecodeError::SchemaMismatch);
@@ -467,7 +466,7 @@ pub enum ClientRoomEvent {
         view: ViewMask,
         /// Authoritative simulation tick of the batch.
         tick: CompletedTick,
-        /// Wire encoding mode applied (`Full` / `FieldMask` / `Residual`).
+        /// Wire encoding mode applied (`Full` / `Delta`).
         encoding: StateEncoding,
         /// Exact words at delivery, even if a later update replaces this same revision.
         words: Vec<u32>,

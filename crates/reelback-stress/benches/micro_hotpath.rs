@@ -19,8 +19,7 @@ use reelback_core::{
 use reelback_stress::{BenchRunner, BenchSpec};
 use reelback_wire::{
     BitReader, BitWriter, BudgetTracker, ComponentSchema, DecodeBudget, DyadicAxisConfig,
-    FieldDesc, FieldKind, SchemaTable, ViewMask, decode_component, encode_component_delta,
-    encode_component_full, q_abs_from_f64,
+    FieldDesc, FieldKind, SchemaTable, ViewMask, q_abs_from_f64,
 };
 
 const POS_AXIS: DyadicAxisConfig = DyadicAxisConfig {
@@ -174,21 +173,28 @@ fn main() {
         let mut out = [0u32; 9];
 
         let mut wf = BitWriter::new(&mut buf);
-        encode_component_full(&schema, &base, ViewMask::PUBLIC, &mut wf).unwrap();
+        schema
+            .encode_full(
+                schema.validate_words(&base).unwrap(),
+                ViewMask::PUBLIC,
+                &mut wf,
+                None,
+            )
+            .unwrap();
         let full_bits = wf.bits_written();
         let _ = wf.finish().unwrap();
 
         let mut wr = BitWriter::new(&mut buf);
-        encode_component_delta(
-            &schema,
-            &base,
-            &next,
-            ViewMask::PUBLIC,
-            ViewMask::PUBLIC,
-            true,
-            &mut wr,
-        )
-        .unwrap();
+        schema
+            .encode_delta(
+                schema.validate_words(&base).unwrap(),
+                schema.validate_words(&next).unwrap(),
+                ViewMask::PUBLIC,
+                ViewMask::PUBLIC,
+                &mut wr,
+                None,
+            )
+            .unwrap();
         let res_bits = wr.bits_written();
         let _ = wr.finish().unwrap();
         let ratio = full_bits as f64 / res_bits.max(1) as f64;
@@ -204,19 +210,20 @@ fn main() {
             format!("{full_bits} bits/entity (full)"),
             || {
                 let mut w = BitWriter::new(&mut buf);
-                encode_component_full(&schema, &base, ViewMask::PUBLIC, &mut w).unwrap();
+                schema
+                    .encode_full(
+                        schema.validate_words(&base).unwrap(),
+                        ViewMask::PUBLIC,
+                        &mut w,
+                        None,
+                    )
+                    .unwrap();
                 let len = w.finish().unwrap();
                 let mut r = BitReader::new(&buf[..len]);
                 let mut budget = BudgetTracker::new(DecodeBudget::default());
-                decode_component(
-                    &schema,
-                    None,
-                    ViewMask::PUBLIC,
-                    &mut r,
-                    &mut budget,
-                    &mut out,
-                )
-                .unwrap();
+                schema
+                    .decode_into(None, ViewMask::PUBLIC, &mut r, &mut budget, &mut out)
+                    .unwrap();
                 r.finish().unwrap();
                 out[0]
             },
@@ -233,28 +240,28 @@ fn main() {
             format!("{res_bits} bits/entity ({ratio:.2}x compression vs full)"),
             || {
                 let mut w = BitWriter::new(&mut buf);
-                encode_component_delta(
-                    &schema,
-                    &base,
-                    &next,
-                    ViewMask::PUBLIC,
-                    ViewMask::PUBLIC,
-                    true,
-                    &mut w,
-                )
-                .unwrap();
+                schema
+                    .encode_delta(
+                        schema.validate_words(&base).unwrap(),
+                        schema.validate_words(&next).unwrap(),
+                        ViewMask::PUBLIC,
+                        ViewMask::PUBLIC,
+                        &mut w,
+                        None,
+                    )
+                    .unwrap();
                 let len = w.finish().unwrap();
                 let mut r = BitReader::new(&buf[..len]);
                 let mut budget = BudgetTracker::new(DecodeBudget::default());
-                decode_component(
-                    &schema,
-                    Some(&base),
-                    ViewMask::PUBLIC,
-                    &mut r,
-                    &mut budget,
-                    &mut out,
-                )
-                .unwrap();
+                schema
+                    .decode_into(
+                        Some((&base, u64::MAX)),
+                        ViewMask::PUBLIC,
+                        &mut r,
+                        &mut budget,
+                        &mut out,
+                    )
+                    .unwrap();
                 r.finish().unwrap();
                 out[0]
             },

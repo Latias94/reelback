@@ -332,7 +332,7 @@ fn main() {
 ## 7. 带宽核算与零堆分配实践
 
 - **按视野裁剪字段（`ViewMask`）**：把仅本地预测所需的速度/技能冷却字段标为 `ViewMask::PREDICTED` 或 `ViewMask::OWNER`，远端围观客户端只收 `ViewMask::PUBLIC` 位置与公开状态，组件载荷带宽立省 30%–50%。
-- **字段级比特剖析（`FieldBitStats` & `NetDbgBitProfiler`）**：把 `NetDbgBitProfiler` 直接传给 `ServerRoom::broadcast_tick` 即可被动统计每个组件的实际比特开销；调试面板中调用 `encode_component_delta_profiled` 可精确查看每个字段的 bit 占比，对生产快速编码路径零分支开销。
+- **字段级比特剖析（`FieldBitStats` 与 `NetDbgBitProfiler`）**。将 `NetDbgBitProfiler` 传给 `ServerRoom::broadcast_tick` 可以统计各组件的实际比特开销。调用 `ComponentSchema::encode_delta` 时，传入 `Some(&mut stats)` 可查看各字段的位数，传入 `None` 则跳过统计。
 - **启动预留 + 生成预热实现热帧 0 分配**：直驱 `MtuStateDatagramPacker` 时，启动期调用 `peer.reserve_batch_ring_capacity(64)`、`priority.reserve_scratch(n)`、`packer.reserve_candidates(n)`、`scoped.reserve_scratch(n)`、`StateBatchDecodeScratch::with_capacity(max_words)`，并在实体生成时调用 `priority.warm_entity(entity, comp_id)`（或 `server.warm_peer_priority(session, entity, comp_id)`），即可保证即使在紧 MTU 持续延迟下也维持严格 0 堆分配。
 
 ## 8. 常见踩坑与协议契约速查表

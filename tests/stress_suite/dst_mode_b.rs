@@ -66,7 +66,7 @@ fn pack_words(pos_m: [f64; 3], hp: u32, secret: u32) -> [u32; 8] {
 fn unpack_pos(words: &[u32; 8]) -> [f64; 3] {
     let rd = |lo: u32, hi: u32| -> f64 {
         let q = (u64::from(lo) | (u64::from(hi) << 32)) as i64;
-        q_abs_to_f64(q, POS_AXIS.frac_bits)
+        q_abs_to_f64(q, POS_AXIS.frac_bits).unwrap()
     };
     [
         rd(words[0], words[1]),
@@ -228,7 +228,7 @@ pub fn run_mode_b_seed(seed: u64, ticks: u64, profile: LinkProfile) {
                         .unwrap();
                     let comp_len = w.finish().unwrap();
                     pkt.extend_from_slice(&entity.network_id.get().to_le_bytes());
-                    pkt.push(view.0);
+                    pkt.push(view.bits());
                     pkt.extend_from_slice(&meta.base_rev.to_le_bytes());
                     pkt.extend_from_slice(&meta.rev.to_le_bytes());
                     pkt.extend_from_slice(&(comp_len as u16).to_le_bytes());
@@ -267,7 +267,7 @@ pub fn run_mode_b_seed(seed: u64, ticks: u64, profile: LinkProfile) {
                     ))
                     .unwrap();
                     let entity = EntityKey::new(net_id, 0);
-                    let view = ViewMask(p[cur + 8]);
+                    let view = ViewMask::from_bits(p[cur + 8]).unwrap();
                     let base_rev = u64::from_le_bytes(p[cur + 9..cur + 17].try_into().unwrap());
                     let target_rev = u64::from_le_bytes(p[cur + 17..cur + 25].try_into().unwrap());
                     let clen =

@@ -14,7 +14,7 @@ DAG depth gates (such as Nara's `depth <= 7`) can adopt `reelback` cleanly.
 
 | Depth | Crate | Ownership and dependencies |
 | ---: | --- | --- |
-| 0 | `reelback-wire` | `#![no_std]` checked `BitWriter`/`BitReader`/`BitMeasure`, runtime `SchemaTable` (with compact indices), flat `[u32]` quantized records (`ReplicateShadow`), `blake3` (`pure`) fingerprints, global dyadic `CellPosition`, integer sphere quat gate, `ViewMask`-filtered `EntityRef` extraction, `DecodeBudget`, optional `verim` quantization. |
+| 0 | `reelback-wire` | `#![no_std]` checked `BitWriter`/`BitReader`/`ByteReader`, runtime `SchemaTable` (with compact indices), flat `[u32]` quantized records (`ReplicateShadow`), `blake3` (`pure`) fingerprints, global dyadic `CellPosition`, integer sphere quat gate, `ViewMask`-filtered `EntityRef` extraction, `DecodeBudget`, optional `verim` quantization. |
 | 0 | `reelback-derive` | Opt-in procedural `#[derive(Replicate)]` and `#[derive(ReplicateEnum)]` macros (`syn 3`) generating static `ComponentSchema` and zero-panic `ReplicateShadow` codecs for all `FieldKind` variants including enums, fixed arrays `[T; N]` (`1..=64`), and `Option<T>` (`#![no_std]`-compatible output). |
 | 1 | `reelback-core` | `#![no_std] + alloc` microkernel: three-domain identity, `BeforeFrame`/`CompletedTick` timelines & 3-loop clock, semantic 3-lane transport & `TransportMux`, single-owner transactional rollback & Mode A `ArenaRoom`, `#![no_std]` `ReplayRecorder`/`ReplayPlayer` (`RBRPLY01`), Iris-style read-only `&ShadowTable`, compact `SessionEntitySlot` (`0x54`) batches, Mode B sliding redundant `PeerInputBuffer` + `ServerInputAck`, AOI parent/`EntityRef` dependency closure & atomic `ReplicationGroup`, `SyncTier` (`PredictedEntityController` + `sample_interpolated_batch`), Mode C `RelayAuthorityTable` & `TopologyBarrier`, lag-comp traits, `TelemetrySink`. Depends only on `reelback-wire`. |
 | 2 | `reelback-simnet` | Deterministic virtual-time network conditioner (`SplitMix64` RNG, latency, jitter, burst/Gilbert-Elliott loss, reorder, duplication, dynamic MTU shrinkage, bandwidth caps, TCP `ReliableFallback` simulation). |
@@ -69,7 +69,7 @@ Future cross-language FFI extension crates (kept separate so language/FFI deps n
 
 - **Mechanical Boundaries**: `tools/check_boundaries.py` enforces crate DAG, `#![no_std]`,
   `#![forbid(unsafe_code)]`, banned runtime/ECS dependencies, and zero-panic hygiene.
-- **Protocol & Math Oracles**: Bit-measure exactness (`BitMeasure(offset) == written_bits`),
+- **Protocol & Math Oracles**: Per-field bit accounting (`FieldBitStats::total_bits()`),
   delta algebraic closure (`Apply(Base, Delta) == Target`), dyadic `CellPosition` zero-flip
   boundary jitter, wire gate fuzzing (NaN/Inf/subnormals/sphere overflow/lazy fragment OOM), and
   ACK-lane purity.

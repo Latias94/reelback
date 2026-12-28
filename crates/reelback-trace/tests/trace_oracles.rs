@@ -2,8 +2,8 @@
 use reelback_core::*;
 use reelback_trace::*;
 use reelback_wire::{
-    BitWriter, ComponentSchema, FieldBitStats, FieldDesc, FieldKind, SchemaTable, ViewMask,
-    encode_component_full_profiled,
+    BitWriter, ComponentSchema, FieldBitStats, FieldDesc, FieldKind, SchemaTable, StateEncoding,
+    ViewMask,
 };
 
 fn recorder(cap: usize) -> TraceRecorder {
@@ -77,18 +77,20 @@ fn room_wire_costs_and_clock_survive_offline_capture() {
     assert_eq!(client.latest_component_words(entity, id).unwrap(), words);
     let mut buf = [0; 32];
     let mut stats = FieldBitStats::new();
-    encode_component_full_profiled(
-        schemas.get(id).unwrap(),
-        &words,
-        ViewMask::PUBLIC,
-        &mut BitWriter::new(&mut buf),
-        &mut stats,
-    )
-    .unwrap();
+    schemas
+        .get(id)
+        .unwrap()
+        .encode_full(
+            schemas.get(id).unwrap().validate_words(&words).unwrap(),
+            ViewMask::PUBLIC,
+            &mut BitWriter::new(&mut buf),
+            Some(&mut stats),
+        )
+        .unwrap();
     let mut reference = NetDbgBitProfiler::new();
     reference.on_event(TelemetryEvent::ComponentEncoded {
         component: id,
-        encoding: 0,
+        encoding: StateEncoding::Full,
         bits: stats.total_bits() as u32,
     });
     r.record_field_bits(id, &stats);
@@ -146,8 +148,8 @@ fn room_wire_costs_and_clock_survive_offline_capture() {
             record_count: 1,
             full_count: 1,
             delta_count: 0,
-            total_bits: 11,
-            max_record_bits: 11,
+            total_bits: 10,
+            max_record_bits: 10,
             field_bits: vec![(0, 8), (1, 1)]
         }
     );
@@ -534,7 +536,11 @@ fn mixed_full_mask_and_residual_records_merge_fields_and_reset_between_ticks() {
     r.begin_tick(CompletedTick(1), 1);
     let mut stats = FieldBitStats::new();
     stats.field_bits[0] = 1;
-    for (encoding, bits) in [(0, 3), (1, 4), (2, 5)] {
+    for (encoding, bits) in [
+        (StateEncoding::Full, 3),
+        (StateEncoding::Delta, 4),
+        (StateEncoding::Delta, 5),
+    ] {
         r.on_event(TelemetryEvent::ComponentEncoded {
             component: id,
             encoding,
@@ -546,7 +552,7 @@ fn mixed_full_mask_and_residual_records_merge_fields_and_reset_between_ticks() {
     r.begin_tick(CompletedTick(2), 2);
     r.on_event(TelemetryEvent::ComponentEncoded {
         component: id,
-        encoding: 0,
+        encoding: StateEncoding::Full,
         bits: 3,
     });
     r.finish_tick();

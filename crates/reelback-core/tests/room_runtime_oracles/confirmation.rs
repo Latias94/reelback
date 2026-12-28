@@ -244,10 +244,6 @@ fn cut_preflight_has_no_partial_writes_and_empty_cut_round_trips() {
             ReplicationError::Encode(EncodeError::BufferFull),
         ),
         (
-            (small.0, id, ViewMask(128)),
-            ReplicationError::Encode(EncodeError::InvalidSchema),
-        ),
-        (
             (small.0, ComponentId(123), small.2),
             ReplicationError::UnknownSchema(ComponentId(123)),
         ),
@@ -307,19 +303,19 @@ fn bad_header_padding_trailing_and_decode_budgets_never_credit_a_part() {
         .unwrap();
     for budget in [
         DecodeBudget {
-            max_datagram_bytes: frame.payload.len() - 1,
+            max_packet_bytes: frame.payload.len() - 1,
             ..Default::default()
         },
         DecodeBudget {
-            max_records_per_packet: 1,
+            max_components_per_entity: 1,
             ..Default::default()
         },
         DecodeBudget {
-            max_work_units: 1,
+            max_total_work_units: 1,
             ..Default::default()
         },
         DecodeBudget {
-            max_messages_per_packet: 0,
+            max_entities_per_packet: 0,
             ..Default::default()
         },
     ] {

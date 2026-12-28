@@ -459,8 +459,8 @@ fn main() {
   30%–50%.
 - **Per-field wire profiling (`FieldBitStats` & `NetDbgBitProfiler`)**: Pass `NetDbgBitProfiler`
   as the `TelemetrySink` to `ServerRoom::broadcast_tick` for passive per-component bit budgets, or
-  call `encode_component_delta_profiled` in debug tools to inspect exact bit cost per field index
-  without adding a single branch to the unprofiled production encoder.
+  pass `Some(&mut stats)` to `ComponentSchema::encode_delta` to inspect the exact cost of each
+  field. Pass `None` to skip per-field accounting.
 - **Pre-reserve scratch buffers & warm entity slots for 0-alloc ticks**: When driving
   `MtuStateDatagramPacker` directly in tight server loops, call `peer.reserve_batch_ring_capacity(64)`,
   `priority.reserve_scratch(n)`, `packer.reserve_candidates(n)`, `scoped.reserve_scratch(n)`, and

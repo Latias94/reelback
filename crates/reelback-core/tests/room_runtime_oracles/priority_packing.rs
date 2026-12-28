@@ -207,7 +207,7 @@ fn priority_accumulator_prevents_starvation_dedups_and_handles_oversized_and_wou
 
     sink.applied.clear();
     let mut tight_budget = BudgetTracker::new(DecodeBudget {
-        max_records_per_packet: 1, // fails on record #2
+        max_entities_per_packet: 1, // fails on record #2
         ..DecodeBudget::default()
     });
     let err = decode_state_batch_datagram(
@@ -412,18 +412,32 @@ fn profiled_wire_encoders_and_u128_stats_match_fast_encoders_and_remain_atomic_o
 
     // Full bit-for-bit parity.
     let mut wf = BitWriter::new(&mut fast_buf);
-    encode_component_full(&schema, &w0, ViewMask::ALL, &mut wf).unwrap();
+    schema
+        .encode_full(
+            schema.validate_words(&w0).unwrap(),
+            ViewMask::ALL,
+            &mut wf,
+            None,
+        )
+        .unwrap();
     let fast_bits = wf.bits_written() as u64;
     let fast_len = wf.finish().unwrap();
 
     let mut wp = BitWriter::new(&mut prof_buf);
-    encode_component_full_profiled(&schema, &w0, ViewMask::ALL, &mut wp, &mut stats).unwrap();
+    schema
+        .encode_full(
+            schema.validate_words(&w0).unwrap(),
+            ViewMask::ALL,
+            &mut wp,
+            Some(&mut stats),
+        )
+        .unwrap();
     let prof_len = wp.finish().unwrap();
 
     assert_eq!(fast_len, prof_len);
     assert_eq!(&fast_buf[..fast_len], &prof_buf[..prof_len]);
     assert_eq!(stats.record_count, 1);
-    assert_eq!(stats.header_bits, 2);
+    assert_eq!(stats.header_bits, 1);
     assert_eq!(stats.total_bits(), fast_bits);
     assert_eq!(stats.field_writes[..6], [1, 1, 1, 1, 1, 1]);
 
@@ -431,43 +445,48 @@ fn profiled_wire_encoders_and_u128_stats_match_fast_encoders_and_remain_atomic_o
     let snap_before = stats;
     let mut tiny = [0u8; 2];
     let mut wt = BitWriter::new(&mut tiny);
-    let err = encode_component_full_profiled(&schema, &w0, ViewMask::ALL, &mut wt, &mut stats)
+    let err = schema
+        .encode_full(
+            schema.validate_words(&w0).unwrap(),
+            ViewMask::ALL,
+            &mut wt,
+            Some(&mut stats),
+        )
         .unwrap_err();
     assert_eq!(err, EncodeError::BufferFull);
     assert_eq!(stats, snap_before);
 
-    // Residual AND FieldMask delta parity.
-    for use_residual in [true, false] {
+    // Delta parity.
+    {
         let mut delta_stats = FieldBitStats::new();
         let mut wdf = BitWriter::new(&mut fast_buf);
-        let fast_changed = encode_component_delta(
-            &schema,
-            &w0,
-            &w1,
-            ViewMask::ALL,
-            ViewMask::ALL,
-            use_residual,
-            &mut wdf,
-        )
-        .unwrap();
+        let fast_changed = schema
+            .encode_delta(
+                schema.validate_words(&w0).unwrap(),
+                schema.validate_words(&w1).unwrap(),
+                ViewMask::ALL,
+                ViewMask::ALL,
+                &mut wdf,
+                None,
+            )
+            .unwrap();
         let delta_fast_bits = wdf.bits_written() as u64;
         let df_len = wdf.finish().unwrap();
 
         let mut wdp = BitWriter::new(&mut prof_buf);
-        let dirty_mask = encode_component_delta_profiled(
-            &schema,
-            &w0,
-            &w1,
-            ViewMask::ALL,
-            ViewMask::ALL,
-            use_residual,
-            &mut wdp,
-            &mut delta_stats,
-        )
-        .unwrap();
+        let dirty_mask = schema
+            .encode_delta(
+                schema.validate_words(&w0).unwrap(),
+                schema.validate_words(&w1).unwrap(),
+                ViewMask::ALL,
+                ViewMask::ALL,
+                &mut wdp,
+                Some(&mut delta_stats),
+            )
+            .unwrap();
         let dp_len = wdp.finish().unwrap();
 
-        assert!(fast_changed);
+        assert_eq!(fast_changed, dirty_mask);
         assert_eq!(dirty_mask, (1 << 0) | (1 << 3) | (1 << 4));
         assert_eq!(df_len, dp_len);
         assert_eq!(&fast_buf[..df_len], &prof_buf[..dp_len]);
@@ -940,7 +959,7 @@ fn mixed_64_field_view_epoch_and_sent_ring_wrap() {
         peer.on_state_ack(late, 1);
         let base = peer.baseline(key, component).unwrap();
         assert_eq!(base.acked_rev, rev);
-        assert_eq!(base.acked_view_mask.0 & ViewMask::OWNER.0, 0);
+        assert_eq!(base.acked_view_mask.bits() & ViewMask::OWNER.bits(), 0);
         assert!(peer.needs_send(&shadow, key, component, wide));
         let restored = send(&mut peer, &shadow, wide);
         peer.on_state_ack(restored, 1);
@@ -1080,7 +1099,7 @@ fn older_batches_reject_future_words_and_full_fits_when_residual_does_not() {
             )
             .unwrap();
         assert_eq!(summary.bytes_written, 62);
-        assert_eq!(buf[61] & 3, reelback_wire::StateEncoding::Full as u8);
+        assert_eq!(buf[61] & 1, reelback_wire::StateEncoding::Full as u8);
         assert_eq!(peer.on_state_ack(summary.batch_id, 1), 1);
     }
 }

@@ -34,9 +34,7 @@ use reelback_webtransport_native::{
     ClientTlsConfig, SelfSignedIdentity, WebTransportClientDriver, WebTransportConfig,
     WebTransportServerDriver,
 };
-use reelback_wire::{
-    ComponentId, ComponentSchema, DecodeBudget, FieldDesc, FieldKind, SchemaTable, ViewMask,
-};
+use reelback_wire::{ComponentId, ComponentSchema, FieldDesc, FieldKind, SchemaTable, ViewMask};
 use reelback_ws::{WebSocketClientDriver, WebSocketConfig, WebSocketServerDriver};
 
 struct PrefixTokenAuth {
@@ -845,7 +843,7 @@ fn churn_memory_rooms() {
     );
     let connector = mem.connector();
     server.mount_driver(mem);
-    let mut fragments = LazyFragmentPool::new(DecodeBudget::default(), 1_000_000);
+    let mut fragments = LazyFragmentPool::new(reelback::ReassemblyBudget::default(), 1_000_000);
     let mut se = Vec::new();
     let mut ce = Vec::new();
     let mut step = 0;

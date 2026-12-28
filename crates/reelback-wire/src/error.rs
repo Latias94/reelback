@@ -102,34 +102,22 @@ impl core::error::Error for DecodeError {}
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DecodeBudget {
     /// Maximum accepted single datagram size in bytes.
-    pub max_datagram_bytes: usize,
-    /// Maximum logical messages decoded from one packet.
-    pub max_messages_per_packet: u16,
-    /// Maximum entity/component state records decoded from one packet.
-    pub max_records_per_packet: u16,
-    /// Maximum schema nesting depth.
-    pub max_nesting_depth: u8,
-    /// Maximum single logical reliable message size in bytes.
-    pub max_reliable_message_bytes: usize,
-    /// Maximum unfinished fragment reassembly bytes held per peer.
-    pub max_per_peer_reassembly_bytes: usize,
-    /// Maximum unfinished fragment reassembly bytes held globally across all peers.
-    pub max_global_reassembly_bytes: usize,
+    pub max_packet_bytes: usize,
+    /// Maximum distinct entities decoded from one packet.
+    pub max_entities_per_packet: u16,
+    /// Maximum components decoded for one entity.
+    pub max_components_per_entity: u16,
     /// Maximum abstract work units (field decodes / delta ops) per packet.
-    pub max_work_units: u32,
+    pub max_total_work_units: u32,
 }
 
 impl Default for DecodeBudget {
     fn default() -> Self {
         Self {
-            max_datagram_bytes: 1200,
-            max_messages_per_packet: 64,
-            max_records_per_packet: 128,
-            max_nesting_depth: 8,
-            max_reliable_message_bytes: 256 * 1024,
-            max_per_peer_reassembly_bytes: 1024 * 1024,
-            max_global_reassembly_bytes: 16 * 1024 * 1024,
-            max_work_units: 4096,
+            max_packet_bytes: 1200,
+            max_entities_per_packet: 64,
+            max_components_per_entity: 128,
+            max_total_work_units: 4096,
         }
     }
 }
@@ -138,8 +126,8 @@ impl Default for DecodeBudget {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BudgetTracker {
     budget: DecodeBudget,
-    messages: u16,
-    records: u16,
+    entities: u16,
+    components: u16,
     work_units: u32,
 }
 
@@ -149,53 +137,60 @@ impl BudgetTracker {
     pub const fn new(budget: DecodeBudget) -> Self {
         Self {
             budget,
-            messages: 0,
-            records: 0,
+            entities: 0,
+            components: 0,
             work_units: 0,
         }
     }
 
-    /// Verifies that an incoming datagram fits within `max_datagram_bytes`.
+    /// Verifies that an incoming datagram fits within `max_packet_bytes`.
     pub const fn check_datagram_len(&self, bytes: usize) -> Result<(), DecodeError> {
-        if bytes > self.budget.max_datagram_bytes {
+        if bytes > self.budget.max_packet_bytes {
             return Err(DecodeError::BudgetExceeded);
         }
         Ok(())
     }
 
-    /// Charges one decoded message against `max_messages_per_packet`.
-    pub fn charge_message(&mut self) -> Result<(), DecodeError> {
-        let next = self
-            .messages
-            .checked_add(1)
-            .ok_or(DecodeError::BudgetExceeded)?;
-        if next > self.budget.max_messages_per_packet {
-            return Err(DecodeError::BudgetExceeded);
+    /// Select an entity before decoding its next component. Batch readers supply
+    /// the count already seen for that entity, including noncontiguous records.
+    pub fn select_entity(&mut self, previous_components: usize) -> Result<(), DecodeError> {
+        if previous_components == 0 {
+            let next = self
+                .entities
+                .checked_add(1)
+                .ok_or(DecodeError::BudgetExceeded)?;
+            if next > self.budget.max_entities_per_packet {
+                return Err(DecodeError::BudgetExceeded);
+            }
+            self.entities = next;
         }
-        self.messages = next;
+        self.components =
+            u16::try_from(previous_components).map_err(|_| DecodeError::BudgetExceeded)?;
         Ok(())
     }
-
-    /// Charges one decoded component/entity record against `max_records_per_packet`.
+    /// Charge a component. Standalone records share one implicit entity.
     pub fn charge_record(&mut self) -> Result<(), DecodeError> {
+        if self.entities == 0 {
+            self.select_entity(0)?;
+        }
         let next = self
-            .records
+            .components
             .checked_add(1)
             .ok_or(DecodeError::BudgetExceeded)?;
-        if next > self.budget.max_records_per_packet {
+        if next > self.budget.max_components_per_entity {
             return Err(DecodeError::BudgetExceeded);
         }
-        self.records = next;
+        self.components = next;
         Ok(())
     }
 
-    /// Charges `units` of abstract decode/delta work against `max_work_units`.
+    /// Charges `units` of abstract decode/delta work against `max_total_work_units`.
     pub fn charge_work(&mut self, units: u32) -> Result<(), DecodeError> {
         let next = self
             .work_units
             .checked_add(units)
             .ok_or(DecodeError::BudgetExceeded)?;
-        if next > self.budget.max_work_units {
+        if next > self.budget.max_total_work_units {
             return Err(DecodeError::BudgetExceeded);
         }
         self.work_units = next;

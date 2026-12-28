@@ -31,7 +31,6 @@ use super::input_buffer::{InputIngestOutcome, PeerInputBuffer};
 use super::wire::{
     build_app_outbound_message, decode_client_input, decode_client_input_bundle_into,
     decode_scope_ack_batch_into, encode_scope_lifecycle_batch, encode_server_input_ack,
-    read_u64_le,
 };
 use super::{
     DUPLICATE_PEER_DISCONNECT_CODE, EgressBudgetConfig, EgressBudgetStatus, InputAckPolicy,
@@ -1294,17 +1293,6 @@ impl ServerRoom {
                 &mut work.visible_scratch,
                 &mut work.candidates_scratch,
             );
-            // Enforce strict 4-bit ViewMask contract on host AOI & candidates (`TD-05`).
-            for &(_, view) in &work.visible_scratch {
-                if !view.is_valid() {
-                    return Err(ReplicationError::Encode(EncodeError::InvalidSchema));
-                }
-            }
-            for cand in &work.candidates_scratch {
-                if !cand.view.is_valid() {
-                    return Err(ReplicationError::Encode(EncodeError::InvalidSchema));
-                }
-            }
         }
         if let Some(cfg) = self.config.egress_budget {
             self.plan_egress(cfg);
@@ -1589,7 +1577,9 @@ impl ServerRoom {
                 if payload.len() != 9 || !self.peers.contains_key(&session) {
                     return;
                 }
-                if let Ok(client_sent_us) = read_u64_le(payload, 1) {
+                if let Ok(client_sent_us) =
+                    reelback_wire::ByteReader::at(payload, 1).and_then(|mut r| r.read_u64_le())
+                {
                     let mut pong = Vec::with_capacity(17);
                     pong.push(WIRE_TAG_CLOCK_PONG);
                     pong.extend_from_slice(&client_sent_us.to_le_bytes());
@@ -1718,7 +1708,7 @@ impl PackContext<'_> {
             if next.0 != prev.0 {
                 return false;
             }
-            prev.1.0 &= next.1.0;
+            prev.1 = prev.1.intersection(next.1);
             true
         });
         self.dependencies.expand(
@@ -1845,7 +1835,7 @@ impl PackContext<'_> {
             Some(&peer_state.scoped),
             !self.config.require_spawn_ack_before_state,
             false,
-        )?;
+        );
         if !self.config.require_spawn_ack_before_state {
             work.filtered_candidates_scratch.retain(|cand| {
                 match peer_state.scoped.phase(cand.entity) {
@@ -2186,7 +2176,7 @@ impl ServerPeerState {
                     for t in work.packer.prepared_telemetry() {
                         telemetry.on_event(TelemetryEvent::ComponentEncoded {
                             component: t.component,
-                            encoding: t.encoding as u8,
+                            encoding: t.encoding,
                             bits: t.bits_written,
                         });
                     }

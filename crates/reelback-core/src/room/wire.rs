@@ -2,7 +2,7 @@
 
 use alloc::vec::Vec;
 
-use reelback_wire::{DecodeError, EncodeError, ViewMask};
+use reelback_wire::{ByteReader, DecodeError, EncodeError, ViewMask};
 
 use crate::identity::{EntityKey, NetworkEntityId, SessionEntitySlot};
 use crate::priority::ScopeLifecycleCmd;
@@ -54,14 +54,11 @@ pub(super) fn encode_scope_lifecycle_batch(
                 spawn_gen,
                 view,
             } => {
-                if !view.is_valid() {
-                    return Err(EncodeError::InvalidSchema);
-                }
                 out.push(0u8);
                 out.extend_from_slice(&entity.network_id.get().to_le_bytes());
                 out.extend_from_slice(&entity.spawn_incarnation.to_le_bytes());
                 out.extend_from_slice(&spawn_gen.to_le_bytes());
-                out.push(view.0);
+                out.push(view.bits());
                 let slot_bits: u32 = match slot {
                     Some(s) => (1u32 << 18) | s.to_u32_18(),
                     None => 0u32,
@@ -93,34 +90,31 @@ pub(super) fn decode_scope_lifecycle_batch_into(
     if bytes.first().copied() != Some(WIRE_TAG_SCOPE_LIFECYCLE) {
         return Err(DecodeError::SchemaMismatch);
     }
-    let count = usize::from(read_u16_le(bytes, 1)?);
+    let mut reader = ByteReader::at(bytes, 1)?;
+    let count = usize::from(reader.read_u16_le()?);
     if count > MAX_SCOPE_RECORDS_PER_MSG {
         return Err(DecodeError::BudgetExceeded);
     }
     if out.capacity() < count {
         out.reserve(count - out.len());
     }
-    let mut cursor = SCOPE_BATCH_HEADER_BYTES;
     for _ in 0..count {
-        let kind = *bytes.get(cursor).ok_or(DecodeError::UnexpectedEof)?;
-        cursor += 1;
-        let raw_id = read_u64_le(bytes, cursor)?;
+        let kind = reader.read_u8()?;
+        let raw_id = reader.read_u64_le()?;
         let net_id = NetworkEntityId::new(raw_id).ok_or(DecodeError::ValueOutOfRange)?;
-        let spawn_incarnation = read_u32_le(bytes, cursor + 8)?;
-        let spawn_gen = read_u64_le(bytes, cursor + 12)?;
+        let spawn_incarnation = reader.read_u32_le()?;
+        let spawn_gen = reader.read_u64_le()?;
         if spawn_gen == 0 {
             return Err(DecodeError::ValueOutOfRange);
         }
-        cursor += 20;
         let entity = EntityKey::new(net_id, spawn_incarnation);
         match kind {
             0 => {
-                let raw_view = *bytes.get(cursor).ok_or(DecodeError::UnexpectedEof)?;
+                let raw_view = reader.read_u8()?;
                 let view = ViewMask::from_bits(raw_view).ok_or(DecodeError::ValueOutOfRange)?;
-                let sb0 = *bytes.get(cursor + 1).ok_or(DecodeError::UnexpectedEof)?;
-                let sb1 = *bytes.get(cursor + 2).ok_or(DecodeError::UnexpectedEof)?;
-                let sb2 = *bytes.get(cursor + 3).ok_or(DecodeError::UnexpectedEof)?;
-                cursor += 4;
+                let sb0 = reader.read_u8()?;
+                let sb1 = reader.read_u8()?;
+                let sb2 = reader.read_u8()?;
                 let slot_bits = u32::from(sb0) | (u32::from(sb1) << 8) | (u32::from(sb2) << 16);
                 let slot = if slot_bits == 0 {
                     None
@@ -149,7 +143,7 @@ pub(super) fn decode_scope_lifecycle_batch_into(
             _ => return Err(DecodeError::ValueOutOfRange),
         }
     }
-    if cursor != bytes.len() {
+    if reader.finish().is_err() {
         out.clear();
         return Err(DecodeError::TrailingData);
     }
@@ -187,7 +181,8 @@ pub(super) fn decode_scope_ack_batch_into(
     if bytes.first().copied() != Some(WIRE_TAG_SCOPE_ACK) {
         return Err(DecodeError::SchemaMismatch);
     }
-    let count = usize::from(read_u16_le(bytes, 1)?);
+    let mut reader = ByteReader::at(bytes, 1)?;
+    let count = usize::from(reader.read_u16_le()?);
     if count > MAX_SCOPE_RECORDS_PER_MSG {
         return Err(DecodeError::BudgetExceeded);
     }
@@ -204,9 +199,8 @@ pub(super) fn decode_scope_ack_batch_into(
     if out.capacity() < count {
         out.reserve(count - out.len());
     }
-    let mut cursor = SCOPE_BATCH_HEADER_BYTES;
     for _ in 0..count {
-        let flag = *bytes.get(cursor).ok_or(DecodeError::UnexpectedEof)?;
+        let flag = reader.read_u8()?;
         let is_spawn = match flag {
             0 => false,
             1 => true,
@@ -215,15 +209,14 @@ pub(super) fn decode_scope_ack_batch_into(
                 return Err(DecodeError::ValueOutOfRange);
             }
         };
-        let raw_id = read_u64_le(bytes, cursor + 1)?;
+        let raw_id = reader.read_u64_le()?;
         let net_id = NetworkEntityId::new(raw_id).ok_or(DecodeError::ValueOutOfRange)?;
-        let spawn_incarnation = read_u32_le(bytes, cursor + 9)?;
-        let spawn_gen = read_u64_le(bytes, cursor + 13)?;
+        let spawn_incarnation = reader.read_u32_le()?;
+        let spawn_gen = reader.read_u64_le()?;
         if spawn_gen == 0 {
             out.clear();
             return Err(DecodeError::ValueOutOfRange);
         }
-        cursor += SCOPE_DESPAWN_OR_ACK_RECORD_BYTES;
         out.push((
             is_spawn,
             EntityKey::new(net_id, spawn_incarnation),
@@ -240,16 +233,16 @@ pub(super) fn decode_client_input(bytes: &[u8]) -> Result<(CompletedTick, &[u8])
     if bytes.first().copied() != Some(WIRE_TAG_CLIENT_INPUT) {
         return Err(DecodeError::SchemaMismatch);
     }
-    let tick = CompletedTick(read_u64_le(bytes, 1)?);
-    let len = usize::from(read_u16_le(bytes, 9)?);
+    let mut reader = ByteReader::at(bytes, 1)?;
+    let tick = CompletedTick(reader.read_u64_le()?);
+    let len = usize::from(reader.read_u16_le()?);
     if len > MAX_CLIENT_INPUT_PAYLOAD_BYTES {
         return Err(DecodeError::BudgetExceeded);
     }
-    let end = 11usize.checked_add(len).ok_or(DecodeError::UnexpectedEof)?;
-    if bytes.len() != end {
+    if len != reader.remaining() {
         return Err(DecodeError::TrailingData);
     }
-    let slice = bytes.get(11..end).ok_or(DecodeError::UnexpectedEof)?;
+    let slice = reader.read_bytes(len)?;
     Ok((tick, slice))
 }
 
@@ -270,24 +263,22 @@ pub(super) fn decode_client_input_bundle_into(
     if count == 0 || count > MAX_INPUT_BUNDLE_ENTRIES {
         return Err(DecodeError::BudgetExceeded);
     }
-    let mut cursor = 2usize;
+    let mut reader = ByteReader::at(bytes, 2)?;
     for _ in 0..count {
-        let tick = CompletedTick(read_u64_le(bytes, cursor)?);
-        let len = usize::from(read_u16_le(bytes, cursor + 8)?);
+        let tick = CompletedTick(reader.read_u64_le()?);
+        let len = usize::from(reader.read_u16_le()?);
         if len > MAX_CLIENT_INPUT_PAYLOAD_BYTES {
             out.clear();
             return Err(DecodeError::BudgetExceeded);
         }
-        let start = cursor + 10;
-        let end = start.checked_add(len).ok_or(DecodeError::UnexpectedEof)?;
-        if end > bytes.len() {
+        let start = bytes.len() - reader.remaining();
+        if reader.read_bytes(len).is_err() {
             out.clear();
             return Err(DecodeError::UnexpectedEof);
         }
-        out.push((tick, start, end));
-        cursor = end;
+        out.push((tick, start, bytes.len() - reader.remaining()));
     }
-    if cursor != bytes.len() {
+    if reader.finish().is_err() {
         out.clear();
         return Err(DecodeError::TrailingData);
     }
@@ -317,16 +308,15 @@ pub(super) fn decode_server_input_ack_body(
     if bytes.len() != SERVER_INPUT_ACK_BYTES - 1 {
         return Err(DecodeError::UnexpectedEof);
     }
-    let has_contig = *bytes.first().ok_or(DecodeError::UnexpectedEof)?;
-    let raw_contig = read_u64_le(bytes, 1)?;
+    let mut reader = ByteReader::new(bytes);
+    let has_contig = reader.read_u8()?;
+    let raw_contig = reader.read_u64_le()?;
     let contig = match has_contig {
         0 if raw_contig == 0 => None,
         1 => Some(CompletedTick(raw_contig)),
         _ => return Err(DecodeError::ValueOutOfRange),
     };
-    let selective_bitmap = read_u64_le(bytes, 9)?;
-    let clock_error_milli = read_u16_le(bytes, 17)? as i16;
+    let selective_bitmap = reader.read_u64_le()?;
+    let clock_error_milli = reader.read_u16_le()? as i16;
     Ok((contig, selective_bitmap, clock_error_milli))
 }
-
-pub(super) use crate::le::{read_u16_le, read_u32_le, read_u64_le};

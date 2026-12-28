@@ -10,11 +10,11 @@ use alloc::collections::{BTreeMap, VecDeque};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
+use reelback_core::ReassemblyBudget;
 use reelback_core::{
     InboundMessage, Lane, LaneTelemetry, LazyFragmentPool, OutboundMessage, RejectedMessage,
     RttEstimator, SendError, SessionId, Timestamp,
 };
-use reelback_wire::DecodeBudget;
 
 use crate::wire::{
     DATA_OVERHEAD_BYTES, INNER_RELIABLE_CHUNK_HEADER_BYTES, INNER_RELIABLE_SKIP_BYTES, InnerFrame,
@@ -628,7 +628,7 @@ impl ReliableLaneState {
         ordered: bool,
         config: ReliableLaneConfig,
         max_reliable_message: usize,
-        mut decode_budget: DecodeBudget,
+        mut reassembly_budget: ReassemblyBudget,
     ) -> Self {
         let mut cfg = config;
         if cfg.min_rto_us > cfg.max_rto_us {
@@ -642,7 +642,7 @@ impl ReliableLaneState {
         // Keep `LazyFragmentPool` aligned with configured `max_reliable_message` (including
         // per-transfer 128 B + per-part 64 B metadata accounting) so raising
         // `UdpConfig::max_reliable_message` or using small chunks never creates a receiver wedge.
-        decode_budget.max_reliable_message_bytes = decode_budget
+        reassembly_budget.max_reliable_message_bytes = reassembly_budget
             .max_reliable_message_bytes
             .max(max_reliable_message);
         let max_parts = max_reliable_message
@@ -653,12 +653,12 @@ impl ReliableLaneState {
             .saturating_add(128)
             .saturating_add(max_parts.saturating_mul(64))
             .saturating_mul(2);
-        decode_budget.max_per_peer_reassembly_bytes = decode_budget
+        reassembly_budget.max_per_peer_reassembly_bytes = reassembly_budget
             .max_per_peer_reassembly_bytes
             .max(min_peer_budget);
-        decode_budget.max_global_reassembly_bytes = decode_budget
+        reassembly_budget.max_global_reassembly_bytes = reassembly_budget
             .max_global_reassembly_bytes
-            .max(decode_budget.max_per_peer_reassembly_bytes);
+            .max(reassembly_budget.max_per_peer_reassembly_bytes);
 
         let receiver = if ordered {
             LaneReceiver::OrderedStream(OrderedStreamReceiver::new(
@@ -670,7 +670,7 @@ impl ReliableLaneState {
             // Live ARQ sessions must never silently TTL-evict ACKed bulk fragments; dead peers
             // are reclaimed via `clear_session` on disconnect or `idle_timeout_us`.
             LaneReceiver::UnorderedBulk(LazyFragmentPool::with_refragment_floor(
-                decode_budget,
+                reassembly_budget,
                 u64::MAX,
                 MIN_PMTU_PAYLOAD,
             ))
@@ -1732,7 +1732,7 @@ mod tests {
     #[test]
     fn full_bulk_budget_survives_tail_first_pmtu_drops() {
         let cap = 4 * (2048 + 128 + 35 * 64);
-        let budget = DecodeBudget {
+        let budget = ReassemblyBudget {
             max_per_peer_reassembly_bytes: cap,
             max_global_reassembly_bytes: cap,
             ..Default::default()
@@ -1781,7 +1781,7 @@ mod tests {
 
     #[test]
     fn bulk_reassembly_charges_metadata_rejects_invalid_parts_and_releases_orphans() {
-        let budget = DecodeBudget {
+        let budget = ReassemblyBudget {
             max_per_peer_reassembly_bytes: 16384,
             max_global_reassembly_bytes: 16384,
             ..Default::default()

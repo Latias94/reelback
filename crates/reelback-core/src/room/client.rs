@@ -28,7 +28,7 @@ use crate::{BeforeFrame, ConfirmationCutTracker, ScopeEpochTracker, ScopeId};
 use super::baseline::{BaselineInsertOutcome, ClientBaselineRing};
 use super::wire::{
     build_app_outbound_message, decode_scope_lifecycle_batch_into, decode_server_input_ack_body,
-    encode_scope_ack_batch, encode_tagged_fast_ack, read_u64_le,
+    encode_scope_ack_batch, encode_tagged_fast_ack,
 };
 use super::{
     ClientRoomConfig, ClientRoomEvent, DEFAULT_MAX_DATAGRAM_BYTES, MAX_CLIENT_INPUT_PAYLOAD_BYTES,
@@ -435,7 +435,7 @@ impl<D: TransportDriver> ClientRoom<D> {
             .ok_or(DecodeError::SchemaMismatch)?;
         let fields = schema.fields_for_view(available);
         let covered = match requested {
-            Some(view) => view.is_valid() && schema.fields_for_view(view) & !fields == 0,
+            Some(view) => schema.fields_for_view(view) & !fields == 0,
             None => fields.count_ones() as usize == schema.fields().len(),
         };
         if !covered {
@@ -991,10 +991,8 @@ impl<D: TransportDriver> ClientRoom<D> {
                 if self.stage() != PeerStage::InGame {
                     return;
                 }
-                if let (Ok(scope), Ok(epoch)) = (
-                    super::wire::read_u32_le(body, 0),
-                    super::wire::read_u32_le(body, 4),
-                ) {
+                let mut reader = reelback_wire::ByteReader::new(body);
+                if let (Ok(scope), Ok(epoch)) = (reader.read_u32_le(), reader.read_u32_le()) {
                     let scope = ScopeId(scope);
                     self.scope_epochs.advance_to(scope, epoch);
                     if let Some(cut) = self.confirmation_cuts.take_ready(scope, &self.scope_epochs)
@@ -1140,7 +1138,7 @@ impl<D: TransportDriver> ClientRoom<D> {
                 }
             }
             (Lane::UnreliableFast, WIRE_TAG_STATE_BATCH_WITH_INPUT_ACK) => {
-                if payload.len() > self.config.decode_budget.max_datagram_bytes {
+                if payload.len() > self.config.decode_budget.max_packet_bytes {
                     return;
                 }
                 // Validate both frames before advancing the input or clock frontier.
@@ -1159,9 +1157,8 @@ impl<D: TransportDriver> ClientRoom<D> {
                 if payload.len() != 17 {
                     return;
                 }
-                if let (Ok(sent_us), Ok(raw_tick)) =
-                    (read_u64_le(payload, 1), read_u64_le(payload, 9))
-                {
+                let mut reader = reelback_wire::ByteReader::new(body);
+                if let (Ok(sent_us), Ok(raw_tick)) = (reader.read_u64_le(), reader.read_u64_le()) {
                     let rtt_us = now.saturating_sub(Timestamp::from_micros(sent_us));
                     self.rtt.observe(rtt_us);
                     let server_tick = CompletedTick(raw_tick);

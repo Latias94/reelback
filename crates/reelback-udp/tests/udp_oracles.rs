@@ -2691,7 +2691,7 @@ mod transport_regressions {
         cfg.reliable.max_in_flight_chunks = 64;
         cfg.reliable.max_rto_us = 120_000;
         cfg.reliable.delayed_ack_us = 0;
-        cfg.decode_budget.max_messages_per_packet = 1;
+        cfg.max_messages_per_packet = 1;
         cfg
     }
 
@@ -2872,7 +2872,7 @@ mod transport_regressions {
         let mut cfg = config();
         cfg.max_packets_per_flush = 1;
         cfg.keepalive_interval_us = 0;
-        cfg.decode_budget.max_messages_per_packet = 1;
+        cfg.max_messages_per_packet = 1;
         let (mut server, mut client, _) = pair(cfg.clone(), cfg);
         let id = client.session_id();
         for _ in 0..8 {
@@ -3330,7 +3330,7 @@ mod transport_regressions {
     fn adversarial_malformed_and_orphan_bulk_fragments_stay_memory_bounded_without_panicking() {
         let mut cfg = config();
         cfg.max_reliable_message = 2200;
-        cfg.decode_budget.max_per_peer_reassembly_bytes = 16384;
+        cfg.reassembly_budget.max_per_peer_reassembly_bytes = 16384;
         let (mut s, mut a, aid) = pair(cfg, config());
         let mut b = dial(config(), 3);
         let addr = UdpPeerAddr::Virtual(107);

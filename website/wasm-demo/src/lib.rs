@@ -73,8 +73,8 @@ fn unpack_actor(words: &[u32]) -> (f64, f64, u32) {
     let qx = (u64::from(words[0]) | (u64::from(words[1]) << 32)) as i64;
     let qy = (u64::from(words[2]) | (u64::from(words[3]) << 32)) as i64;
     (
-        q_abs_to_f64(qx, POS_AXIS.frac_bits),
-        q_abs_to_f64(qy, POS_AXIS.frac_bits),
+        q_abs_to_f64(qx, POS_AXIS.frac_bits).unwrap_or_default(),
+        q_abs_to_f64(qy, POS_AXIS.frac_bits).unwrap_or_default(),
         words[4],
     )
 }
@@ -1739,7 +1739,7 @@ mod tests {
         for (id, bits) in [(1, 77), (2, 150), (1, 40), (1, 59)] {
             let event = TelemetryEvent::ComponentEncoded {
                 component: ComponentId(id),
-                encoding: StateEncoding::Full as u8,
+                encoding: StateEncoding::Full,
                 bits,
             };
             meter.on_event(event);

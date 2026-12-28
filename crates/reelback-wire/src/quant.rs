@@ -161,43 +161,33 @@ pub fn q_abs_from_f64(value: f64, frac_bits: u8) -> Result<i64, EncodeError> {
     if !value.is_finite() {
         return Err(EncodeError::NonFiniteFloat);
     }
+    let scale = f64::from(1u32 << frac_bits);
+    let scaled = value * scale;
+    if !scaled.is_finite() || scaled.abs() > MAX_EXACT_F64_INT as f64 {
+        return Err(EncodeError::ValueOutOfRange);
+    }
+
     #[cfg(feature = "verim")]
     {
-        let scale = f64::from(1u32 << frac_bits);
-        let scaled = value * scale;
-        if !scaled.is_finite() || scaled.abs() > MAX_EXACT_F64_INT as f64 {
-            return Err(EncodeError::ValueOutOfRange);
-        }
         Ok(verim::quant::quantize_dyadic_i64(
             value,
             u32::from(frac_bits),
         ))
     }
+
     #[cfg(not(feature = "verim"))]
     {
-        let scale = f64::from(1u32 << frac_bits);
-        let scaled = value * scale;
-        if !scaled.is_finite() || scaled.abs() > MAX_EXACT_F64_INT as f64 {
-            return Err(EncodeError::ValueOutOfRange);
-        }
         Ok(round_ties_even_f64(scaled))
     }
 }
 
 /// Reconstructs a global `f64` coordinate from its canonical dyadic `i64` lattice value.
 #[inline]
-#[must_use]
-pub fn q_abs_to_f64(q_abs: i64, frac_bits: u8) -> f64 {
-    let clamped = frac_bits.min(MAX_DYADIC_FRAC_BITS);
-    #[cfg(feature = "verim")]
-    {
-        verim::quant::dequantize_dyadic_i64(q_abs, u32::from(clamped))
+pub fn q_abs_to_f64(q_abs: i64, frac_bits: u8) -> Result<f64, EncodeError> {
+    if frac_bits > MAX_DYADIC_FRAC_BITS {
+        return Err(EncodeError::InvalidSchema);
     }
-    #[cfg(not(feature = "verim"))]
-    {
-        let inv = 1.0 / f64::from(1u32 << clamped);
-        (q_abs as f64) * inv
-    }
+    Ok((q_abs as f64) / f64::from(1u32 << frac_bits))
 }
 
 #[cfg(not(feature = "verim"))]
@@ -286,15 +276,19 @@ pub mod verim_codec {
     use crate::error::{DecodeError, EncodeError};
     use verim::{Quat, quant};
 
-    /// Packs a finite, nonzero quaternion into a validated 32-bit smallest-three wire word.
-    pub fn pack_quat32(q: Quat) -> Result<u32, EncodeError> {
-        let len_sq = f64::from(q.x) * f64::from(q.x)
-            + f64::from(q.y) * f64::from(q.y)
-            + f64::from(q.z) * f64::from(q.z)
-            + f64::from(q.w) * f64::from(q.w);
-        if !(len_sq > 0.0 && len_sq.is_finite()) {
+    fn check_quat(q: Quat) -> Result<(), EncodeError> {
+        if !q.is_finite() {
             return Err(EncodeError::NonFiniteFloat);
         }
+        if q.x == 0. && q.y == 0. && q.z == 0. && q.w == 0. {
+            return Err(EncodeError::InvalidQuantizedState);
+        }
+        Ok(())
+    }
+
+    /// Packs a finite, nonzero quaternion into a validated 32-bit smallest-three wire word.
+    pub fn pack_quat32(q: Quat) -> Result<u32, EncodeError> {
+        check_quat(q)?;
         let packed = quant::pack_quat_smallest_three_u32(q);
         validate_quat_smallest_three_u32(packed).map_err(|_| EncodeError::InvalidQuantizedState)
     }
@@ -307,13 +301,7 @@ pub mod verim_codec {
 
     /// Packs a finite, nonzero quaternion into a validated 62-bit smallest-three wire word.
     pub fn pack_quat62(q: Quat) -> Result<u64, EncodeError> {
-        let len_sq = f64::from(q.x) * f64::from(q.x)
-            + f64::from(q.y) * f64::from(q.y)
-            + f64::from(q.z) * f64::from(q.z)
-            + f64::from(q.w) * f64::from(q.w);
-        if !(len_sq > 0.0 && len_sq.is_finite()) {
-            return Err(EncodeError::NonFiniteFloat);
-        }
+        check_quat(q)?;
         let packed = quant::pack_quat_smallest_three_u64(q);
         validate_quat_smallest_three_u64(packed).map_err(|_| EncodeError::InvalidQuantizedState)
     }
@@ -331,11 +319,11 @@ pub mod verim_codec {
         max: f32,
         bits: u8,
     ) -> Result<u32, EncodeError> {
-        let code = quantize_bounded_f32(value, min, max, bits)?;
+        validate_bounds(value, min, max, bits)?;
         if !(min..=max).contains(&value) {
             return Err(EncodeError::ValueOutOfRange);
         }
-        Ok(code)
+        Ok(quant::quantize_u32(value, min, max, u32::from(bits)))
     }
 
     /// Saturates out-of-range finite inputs to the nearest endpoint.
@@ -346,13 +334,18 @@ pub mod verim_codec {
         max: f32,
         bits: u8,
     ) -> Result<u32, EncodeError> {
+        validate_bounds(value, min, max, bits)?;
+        Ok(quant::quantize_u32(value, min, max, u32::from(bits)))
+    }
+
+    fn validate_bounds(value: f32, min: f32, max: f32, bits: u8) -> Result<(), EncodeError> {
         if bits == 0 || bits > 24 || !min.is_finite() || !max.is_finite() || min >= max {
             return Err(EncodeError::InvalidSchema);
         }
         if !value.is_finite() {
             return Err(EncodeError::NonFiniteFloat);
         }
-        Ok(quant::quantize_u32(value, min, max, u32::from(bits)))
+        Ok(())
     }
 
     /// Validates and dequantizes a uniform `1..=24`-bit grid code back into `[min, max]`.
@@ -375,11 +368,13 @@ pub mod verim_codec {
 
     /// Rejects finite values outside the inclusive range (-1.0..=1.0).
     pub fn try_quantize_unit_f32(value: f32) -> Result<i16, EncodeError> {
-        let code = quantize_unit_f32(value)?;
+        if !value.is_finite() {
+            return Err(EncodeError::NonFiniteFloat);
+        }
         if !(-1.0..=1.0).contains(&value) {
             return Err(EncodeError::ValueOutOfRange);
         }
-        Ok(code)
+        Ok(quant::quantize_unit_i16(value))
     }
 
     /// Saturates out-of-range finite inputs to the nearest endpoint.

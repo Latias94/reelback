@@ -66,13 +66,13 @@ fn hex_decode_32(hex: &str) -> [u8; 32] {
 
 fn udp_config() -> UdpConfig {
     let base = UdpConfig::default();
-    let mut decode_budget = base.decode_budget;
-    decode_budget.max_reliable_message_bytes = 512 * 1024;
-    decode_budget.max_per_peer_reassembly_bytes = 1024 * 1024;
-    decode_budget.max_global_reassembly_bytes = 2 * 1024 * 1024;
+    let mut reassembly_budget = base.reassembly_budget;
+    reassembly_budget.max_reliable_message_bytes = 512 * 1024;
+    reassembly_budget.max_per_peer_reassembly_bytes = 1024 * 1024;
+    reassembly_budget.max_global_reassembly_bytes = 2 * 1024 * 1024;
     UdpConfig {
         max_reliable_message: 512 * 1024,
-        decode_budget,
+        reassembly_budget,
         ..base
     }
 }

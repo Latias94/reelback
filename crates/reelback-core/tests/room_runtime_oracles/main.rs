@@ -24,8 +24,7 @@ use reelback_core::{
 use reelback_wire::{
     BitWriter, BudgetTracker, ComponentId, ComponentSchema, DecodeBudget, DecodeError,
     DyadicAxisConfig, EncodeError, FieldBitStats, FieldDesc, FieldKind, SchemaTable, StateEncoding,
-    ViewMask, encode_component_delta, encode_component_delta_profiled, encode_component_full,
-    encode_component_full_profiled, q_abs_from_f64,
+    ViewMask, q_abs_from_f64,
 };
 
 pub(crate) const POS_AXIS: DyadicAxisConfig = DyadicAxisConfig {

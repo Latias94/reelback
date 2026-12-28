@@ -25,9 +25,8 @@ use reelback::core::{
     decode_state_batch_datagram,
 };
 use reelback::wire::{
-    BitMeasure, BitReader, BitWriter, BudgetTracker, ComponentSchema, DecodeBudget,
-    DyadicAxisConfig, FieldDesc, FieldKind, SchemaTable, ViewMask, decode_component,
-    encode_component_delta, encode_component_full, q_abs_from_f64,
+    BitReader, BitWriter, BudgetTracker, ComponentSchema, DecodeBudget, DyadicAxisConfig,
+    FieldDesc, FieldKind, SchemaTable, ViewMask, q_abs_from_f64,
 };
 use reelback_baryx::{BaryxCapacityParity, BaryxHost3d, BaryxSimDriver3d};
 
@@ -156,12 +155,7 @@ fn check_wire_bitcodec_schema_and_fast_ack_zero_alloc() {
 
     let (_, allocs, bytes) = measure_allocs(|| {
         for i in 0..256u32 {
-            // 1. Raw BitWriter / BitReader / BitMeasure
-            let mut m = BitMeasure::new();
-            m.measure_bits(12).unwrap();
-            m.measure_var_u32(i * 17, 10_000).unwrap();
-            assert!(m.bits_measured() > 0);
-
+            // 1. Raw BitWriter / BitReader
             let mut w = BitWriter::new(&mut wire_buf);
             w.write_bits(i, 12).unwrap();
             w.write_var_u32(i * 17, 10_000).unwrap();
@@ -176,46 +170,53 @@ fn check_wire_bitcodec_schema_and_fast_ack_zero_alloc() {
 
             // 2. Schema full + residual delta encode/decode
             let mut w_full = BitWriter::new(&mut wire_buf);
-            encode_component_full(&schema, &base_words, ViewMask::PUBLIC, &mut w_full).unwrap();
+            schema
+                .encode_full(
+                    schema.validate_words(&base_words).unwrap(),
+                    ViewMask::PUBLIC,
+                    &mut w_full,
+                    None,
+                )
+                .unwrap();
             let full_len = w_full.finish().unwrap();
 
             let mut r_full = BitReader::new(&wire_buf[..full_len]);
             let mut budget = BudgetTracker::new(DecodeBudget::default());
-            decode_component(
-                &schema,
-                None,
-                ViewMask::PUBLIC,
-                &mut r_full,
-                &mut budget,
-                &mut decoded_words,
-            )
-            .unwrap();
+            schema
+                .decode_into(
+                    None,
+                    ViewMask::PUBLIC,
+                    &mut r_full,
+                    &mut budget,
+                    &mut decoded_words,
+                )
+                .unwrap();
             r_full.finish().unwrap();
 
             let mut w_delta = BitWriter::new(&mut wire_buf);
-            encode_component_delta(
-                &schema,
-                &base_words,
-                &next_words,
-                ViewMask::PUBLIC.union(ViewMask::OWNER),
-                ViewMask::PUBLIC,
-                true,
-                &mut w_delta,
-            )
-            .unwrap();
+            schema
+                .encode_delta(
+                    schema.validate_words(&base_words).unwrap(),
+                    schema.validate_words(&next_words).unwrap(),
+                    ViewMask::PUBLIC.union(ViewMask::OWNER),
+                    ViewMask::PUBLIC,
+                    &mut w_delta,
+                    None,
+                )
+                .unwrap();
             let delta_len = w_delta.finish().unwrap();
 
             let mut r_delta = BitReader::new(&wire_buf[..delta_len]);
             let mut budget = BudgetTracker::new(DecodeBudget::default());
-            decode_component(
-                &schema,
-                Some(&base_words),
-                ViewMask::PUBLIC.union(ViewMask::OWNER),
-                &mut r_delta,
-                &mut budget,
-                &mut decoded_words,
-            )
-            .unwrap();
+            schema
+                .decode_into(
+                    Some((&base_words, u64::MAX)),
+                    ViewMask::PUBLIC.union(ViewMask::OWNER),
+                    &mut r_delta,
+                    &mut budget,
+                    &mut decoded_words,
+                )
+                .unwrap();
             r_delta.finish().unwrap();
 
             // 3. FastAckMessage encode/decode into caller buffer

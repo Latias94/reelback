@@ -1388,7 +1388,7 @@ fn audit_p1_missing_baseline_malformed_delta_atomicity_and_header_gates() {
         .unwrap();
     assert_eq!(peer.on_state_ack(s_e2_init.batch_id, 1), 1);
 
-    // Update ONLY `px` (not `hp`) so the Residual payload is 2 + 4 + 1 + 12 = 19 bits (5 zero
+    // Update ONLY `px` (not `hp`) so the Residual payload is 1 + 4 + 1 + 12 = 18 bits (6 zero
     // trailing padding bits in the 3rd byte), allowing us to test BOTH InvalidPadding AND EOF!
     shadow
         .upsert(
@@ -1462,9 +1462,9 @@ fn audit_p1_missing_baseline_malformed_delta_atomicity_and_header_gates() {
     assert!(sink.applied.is_empty() && sink.missing.is_empty());
 
     // P2-6 Header & Budget gates:
-    // 1. max_messages_per_packet = 0 must reject with BudgetExceeded.
+    // 1. max_entities_per_packet = 0 must reject with BudgetExceeded.
     let mut zero_msg_budget = BudgetTracker::new(DecodeBudget {
-        max_messages_per_packet: 0,
+        max_entities_per_packet: 0,
         ..DecodeBudget::default()
     });
     assert_eq!(
@@ -2306,7 +2306,7 @@ fn client_room_hardens_early_bulk_app_msg_unsolicited_ack_mtu_pause_and_scope_ac
             batch.extend_from_slice(&i.to_le_bytes()); // network_id
             batch.extend_from_slice(&0u32.to_le_bytes()); // incarnation
             batch.extend_from_slice(&1u64.to_le_bytes()); // spawn_gen
-            batch.push(ViewMask::PUBLIC.0);
+            batch.push(ViewMask::PUBLIC.bits());
             batch.extend_from_slice(&[0, 0, 0]); // no compact slot
         }
         batch.clone()
@@ -2589,8 +2589,8 @@ fn compact_session_entity_slot_achieves_high_density_and_rejects_stale_gen_and_b
     let mut bad_varint = vec![WIRE_TAG_STATE_BATCH_COMPACT, 1];
     bad_varint.extend_from_slice(&1u32.to_le_bytes()); // batch_id = 1
     bad_varint.extend_from_slice(&1u64.to_le_bytes()); // tick = 1
-    let hdr24 =
-        SessionEntitySlot::new(0, 0).unwrap().to_u32_18() | (u32::from(ViewMask::PUBLIC.0) << 18);
+    let hdr24 = SessionEntitySlot::new(0, 0).unwrap().to_u32_18()
+        | (u32::from(ViewMask::PUBLIC.bits()) << 18);
     bad_varint.extend_from_slice(&hdr24.to_le_bytes()[..3]);
     bad_varint.extend_from_slice(&[0x80, 0x00]); // non-canonical overlong 0!
     let mut budget3 = BudgetTracker::new(DecodeBudget::default());
@@ -2937,7 +2937,7 @@ fn lifecycle_burst_coalesces_blocked_acks_and_fences_old_lane_zero() {
         batch.extend(0u32.to_le_bytes());
         batch.extend(generation.to_le_bytes());
         if kind == 0 {
-            batch.extend([ViewMask::PUBLIC.0, 0, 0, 0]);
+            batch.extend([ViewMask::PUBLIC.bits(), 0, 0, 0]);
         }
     }
     client

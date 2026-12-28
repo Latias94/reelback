@@ -2,30 +2,37 @@
 //! Pass an existing output directory. Both files must be new.
 use reelback_core::{CompletedTick, TelemetryEvent, TelemetrySink, TransportTelemetry};
 use reelback_trace::{TraceCategory, TraceRecorder};
-use reelback_wire::{ComponentSchema, FieldBitStats, FieldDesc, FieldKind, SchemaTable};
+use reelback_wire::{
+    ComponentSchema, FieldBitStats, FieldDesc, FieldKind, SchemaTable, StateEncoding,
+};
 use std::{env, fs::File, io::Write, path::PathBuf};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let dir = PathBuf::from(env::args_os().nth(1).ok_or("Pass the output directory")?);
-    static FIELDS: [FieldDesc; 1] = [FieldDesc::new(
-        "score",
-        FieldKind::BoundedU32 { min: 0, max: 65535 },
-    )];
+    static FIELDS: [FieldDesc; 1] =
+        [
+            FieldDesc::new("score", FieldKind::BoundedU32 { min: 0, max: 65535 })
+                .with_residual_bits(3),
+        ];
     let mut schemas = SchemaTable::new();
     let component = schemas.register(ComponentSchema::new("Player", 1, &FIELDS)?)?;
     let mut recorder = TraceRecorder::new("Arena \"Ω\"\nRound 1", 60, &schemas, 240);
     for tick in 0..240 {
         recorder.begin_tick(CompletedTick(tick), tick * 1_000_000 / 60);
         let full = tick % 8 == 0;
-        let bits = if full { 18 } else { 6 };
+        let bits = if full { 17 } else { 6 };
         recorder.on_event(TelemetryEvent::ComponentEncoded {
             component,
-            encoding: if full { 0 } else { 1 },
+            encoding: if full {
+                StateEncoding::Full
+            } else {
+                StateEncoding::Delta
+            },
             bits,
         });
         let mut stats = FieldBitStats::new();
         if let Some(field) = stats.field_bits.first_mut() {
-            *field = u64::from(bits - 2);
+            *field = if full { 16 } else { 4 };
         }
         recorder.record_field_bits(component, &stats);
         recorder.record_transport_telemetry(&TransportTelemetry {

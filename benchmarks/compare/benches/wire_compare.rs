@@ -18,8 +18,7 @@ use reelback_core::{
 use reelback_stress::{BenchRunner, BenchSpec};
 use reelback_wire::{
     BitReader, BitWriter, BudgetTracker, ComponentSchema, DecodeBudget, DyadicAxisConfig,
-    FieldDesc, FieldKind, SchemaTable, ViewMask, decode_component, encode_component_delta,
-    encode_component_delta_prevalidated, encode_component_full, q_abs_from_f64,
+    FieldDesc, FieldKind, SchemaTable, ViewMask, q_abs_from_f64,
 };
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use serde::{Deserialize, Serialize};
@@ -179,28 +178,28 @@ fn main() {
     let (_, rb_res_allocs, _) = count_allocs(|| {
         for _ in 0..1000 {
             let mut w = BitWriter::new(&mut wire_buf);
-            encode_component_delta(
-                &schema,
-                &base_words,
-                &next_words,
-                ViewMask::PUBLIC,
-                ViewMask::PUBLIC,
-                true,
-                &mut w,
-            )
-            .unwrap();
+            schema
+                .encode_delta(
+                    schema.validate_words(&base_words).unwrap(),
+                    schema.validate_words(&next_words).unwrap(),
+                    ViewMask::PUBLIC,
+                    ViewMask::PUBLIC,
+                    &mut w,
+                    None,
+                )
+                .unwrap();
             let len = w.finish().unwrap();
             let mut r = BitReader::new(&wire_buf[..len]);
             let mut budget = BudgetTracker::new(DecodeBudget::default());
-            decode_component(
-                &schema,
-                Some(&base_words),
-                ViewMask::PUBLIC,
-                &mut r,
-                &mut budget,
-                &mut decoded_words,
-            )
-            .unwrap();
+            schema
+                .decode_into(
+                    Some((&base_words, u64::MAX)),
+                    ViewMask::PUBLIC,
+                    &mut r,
+                    &mut budget,
+                    &mut decoded_words,
+                )
+                .unwrap();
             r.finish().unwrap();
             black_box(decoded_words[0]);
         }
@@ -210,19 +209,26 @@ fn main() {
     let (_, rb_full_allocs, _) = count_allocs(|| {
         for _ in 0..1000 {
             let mut w = BitWriter::new(&mut wire_buf);
-            encode_component_full(&schema, &next_words, ViewMask::PUBLIC, &mut w).unwrap();
+            schema
+                .encode_full(
+                    schema.validate_words(&next_words).unwrap(),
+                    ViewMask::PUBLIC,
+                    &mut w,
+                    None,
+                )
+                .unwrap();
             let len = w.finish().unwrap();
             let mut r = BitReader::new(&wire_buf[..len]);
             let mut budget = BudgetTracker::new(DecodeBudget::default());
-            decode_component(
-                &schema,
-                None,
-                ViewMask::PUBLIC,
-                &mut r,
-                &mut budget,
-                &mut decoded_words,
-            )
-            .unwrap();
+            schema
+                .decode_into(
+                    None,
+                    ViewMask::PUBLIC,
+                    &mut r,
+                    &mut budget,
+                    &mut decoded_words,
+                )
+                .unwrap();
             r.finish().unwrap();
             black_box(decoded_words[0]);
         }
@@ -295,37 +301,39 @@ fn main() {
         format!("allocs/1k={rb_res_allocs}"),
         || {
             let mut w = BitWriter::new(&mut wire_buf);
-            encode_component_delta(
-                &schema,
-                &base_words,
-                &next_words,
-                ViewMask::PUBLIC,
-                ViewMask::PUBLIC,
-                true,
-                &mut w,
-            )
-            .unwrap();
+            schema
+                .encode_delta(
+                    schema.validate_words(&base_words).unwrap(),
+                    schema.validate_words(&next_words).unwrap(),
+                    ViewMask::PUBLIC,
+                    ViewMask::PUBLIC,
+                    &mut w,
+                    None,
+                )
+                .unwrap();
             let len = w.finish().unwrap();
             let mut r = BitReader::new(&wire_buf[..len]);
             let mut budget = BudgetTracker::new(DecodeBudget::default());
-            decode_component(
-                &schema,
-                Some(&base_words),
-                ViewMask::PUBLIC,
-                &mut r,
-                &mut budget,
-                &mut decoded_words,
-            )
-            .unwrap();
+            schema
+                .decode_into(
+                    Some((&base_words, u64::MAX)),
+                    ViewMask::PUBLIC,
+                    &mut r,
+                    &mut budget,
+                    &mut decoded_words,
+                )
+                .unwrap();
             r.finish().unwrap();
             black_box(decoded_words[0]);
             len
         },
     );
 
+    let validated_base = schema.validate_words(&base_words).unwrap();
+    let validated_next = schema.validate_words(&next_words).unwrap();
     runner.bench_payload(
         BenchSpec {
-            name: "reelback_wire_residual_100km_prevalidated",
+            name: "reelback_wire_residual_100km_validated",
             warmup_batches: 5,
             samples: 40,
             batch_iters: 2000,
@@ -334,28 +342,28 @@ fn main() {
         "prevalidated baseline",
         || {
             let mut w = BitWriter::new(&mut wire_buf);
-            encode_component_delta_prevalidated(
-                &schema,
-                &base_words,
-                &next_words,
-                ViewMask::PUBLIC,
-                ViewMask::PUBLIC,
-                true,
-                &mut w,
-            )
-            .unwrap();
+            schema
+                .encode_delta(
+                    validated_base,
+                    validated_next,
+                    ViewMask::PUBLIC,
+                    ViewMask::PUBLIC,
+                    &mut w,
+                    None,
+                )
+                .unwrap();
             let len = w.finish().unwrap();
             let mut r = BitReader::new(&wire_buf[..len]);
             let mut budget = BudgetTracker::new(DecodeBudget::default());
-            decode_component(
-                &schema,
-                Some(&base_words),
-                ViewMask::PUBLIC,
-                &mut r,
-                &mut budget,
-                &mut decoded_words,
-            )
-            .unwrap();
+            schema
+                .decode_into(
+                    Some((&base_words, u64::MAX)),
+                    ViewMask::PUBLIC,
+                    &mut r,
+                    &mut budget,
+                    &mut decoded_words,
+                )
+                .unwrap();
             r.finish().unwrap();
             black_box(decoded_words[0]);
             len
@@ -373,19 +381,26 @@ fn main() {
         format!("allocs/1k={rb_full_allocs}"),
         || {
             let mut w = BitWriter::new(&mut wire_buf);
-            encode_component_full(&schema, &next_words, ViewMask::PUBLIC, &mut w).unwrap();
+            schema
+                .encode_full(
+                    schema.validate_words(&next_words).unwrap(),
+                    ViewMask::PUBLIC,
+                    &mut w,
+                    None,
+                )
+                .unwrap();
             let len = w.finish().unwrap();
             let mut r = BitReader::new(&wire_buf[..len]);
             let mut budget = BudgetTracker::new(DecodeBudget::default());
-            decode_component(
-                &schema,
-                None,
-                ViewMask::PUBLIC,
-                &mut r,
-                &mut budget,
-                &mut decoded_words,
-            )
-            .unwrap();
+            schema
+                .decode_into(
+                    None,
+                    ViewMask::PUBLIC,
+                    &mut r,
+                    &mut budget,
+                    &mut decoded_words,
+                )
+                .unwrap();
             r.finish().unwrap();
             black_box(decoded_words[0]);
             len

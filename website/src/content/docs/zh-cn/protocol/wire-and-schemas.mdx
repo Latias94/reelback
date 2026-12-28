@@ -5,18 +5,18 @@ description: 用 SchemaTable 定义网络字段，按视图裁剪数据，并逐
 
 `reelback-wire` 用 `SchemaTable` 描述预量化的 `[u32]` 影子数据，同一份数据可按不同接收者的视图编码。
 
-- `FieldKind` 支持十种确定性字段类型，分别为 `Bool`、`BoundedU32`、`BoundedI32`、`UnitI16`、`Quat32`、`Quat62`、`DyadicI64`、`SimF32`、`EntityRef` 和 `InternedId`。
+- `FieldKind` 支持十一种确定性字段类型，分别为 `Bool`、`BoundedU32`、`BoundedI32`、`UnitI16`、`Quat32`、`Quat62`、`DyadicI64`、`SimF32`、`EntityRef`、`EnumU32` 和 `InternedId`。
 - 解码时拒绝 `NaN`、无穷大、次正规数、绝对值小于 `1e-20` 的非零浮点数、保留码、超出单位球的四元数和非零尾部填充位。
 - 用 `ViewMask::OWNER` 和 `ViewMask::PREDICTED` 标记仅对持有者或预测端可见的字段，旁观者无需接收这些数据。
-- 调试时用 `FieldBitStats` 分别统计头部和字段位数。常规编码路径无需为统计增加分支。
+- 调试时用 `FieldBitStats` 分别统计头部和字段位数。传入 `None` 即可跳过统计。
+- 记录用 1 位区分 `Full` 和 `Delta`。完整记录中的空选项只占 1 位。增量没有变化时，编码器返回零掩码，不写入数据。
 
 下例中，旁观者看不到弹药量，因此该字段占 0 位。生命值从 100 降至 98，编码这个字段只需 1 位选择标记和 4 位残差。
 
 ```rust
 use reelback::wire::{
     BitReader, BitWriter, BudgetTracker, ComponentSchema, DecodeBudget, FieldBitStats, FieldDesc,
-    FieldKind, ViewMask, decode_component, encode_component_delta_profiled,
-    encode_component_full_profiled,
+    FieldKind, ViewMask,
 };
 
 static FIELDS: [FieldDesc; 3] = [
@@ -36,22 +36,21 @@ fn main() {
 
     // 1. Encode Full for PUBLIC view (ammo excluded automatically).
     let mut w = BitWriter::new(&mut buf);
-    encode_component_full_profiled(&schema, &w0, ViewMask::PUBLIC, &mut w, &mut stats).unwrap();
+    let base = schema.validate_words(&w0).unwrap();
+    schema.encode_full(base, ViewMask::PUBLIC, &mut w, Some(&mut stats)).unwrap();
     let full_len = w.finish().unwrap();
     assert_eq!(stats.field_bits[2], 0); // OWNER field cost = 0 bits for spectators!
 
     // 2. Encode Residual delta (only hp changed by -2 -> 1-bit selector + 4-bit residual = 5 bits!).
     let mut d_stats = FieldBitStats::new();
     let mut wd = BitWriter::new(&mut buf);
-    let dirty = encode_component_delta_profiled(
-        &schema,
-        &w0,
-        &w1,
+    let dirty = schema.encode_delta(
+        base,
+        schema.validate_words(&w1).unwrap(),
         ViewMask::PUBLIC,
         ViewMask::PUBLIC,
-        true,
         &mut wd,
-        &mut d_stats,
+        Some(&mut d_stats),
     )
     .unwrap();
     let delta_len = wd.finish().unwrap();
@@ -61,7 +60,11 @@ fn main() {
     let mut out = [0u32; 3];
     let mut r = BitReader::new(&buf[..delta_len]);
     let mut budget = BudgetTracker::new(DecodeBudget::default());
-    decode_component(&schema, Some(&w0), ViewMask::PUBLIC, &mut r, &mut budget, &mut out).unwrap();
+    let mask = schema.fields_for_view(ViewMask::PUBLIC);
+    let decoded = schema.decode_into(
+        Some((&w0, mask)), ViewMask::PUBLIC, &mut r, &mut budget, &mut out,
+    ).unwrap();
+    assert_eq!(decoded.materialized_mask, mask);
     r.finish().unwrap();
     assert_eq!(out[0], 98);
     assert!(full_len >= delta_len);

@@ -5,6 +5,7 @@ use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::vec::Vec;
 
+use reelback_core::ReassemblyBudget;
 use reelback_core::{
     AuthHook, BulkCapability, DisconnectReason, Lane, LaneTelemetry, OutboundMessage,
     PayloadLimits, PeerId, PollBudget, PollOutcome, RejectedMessage, ReliabilityOwner,
@@ -12,7 +13,6 @@ use reelback_core::{
     TransportDriver, TransportEvent, TransportTelemetry, UnreliableCapability,
     drain_session_fenced_events,
 };
-use reelback_wire::DecodeBudget;
 
 use crate::cc::{CongestionConfig, UdpCongestionControl};
 use crate::crypto::{
@@ -88,8 +88,10 @@ pub struct UdpConfig {
     pub reliable: ReliableLaneConfig,
     /// Congestion control, GNS token-bucket pacing, and blackhole path-MTU fallback settings.
     pub congestion: CongestionConfig,
-    /// Frame count and bulk reassembly memory budget.
-    pub decode_budget: DecodeBudget,
+    /// Maximum frames per datagram negotiated with the peer.
+    pub max_messages_per_packet: u16,
+    /// Bulk reassembly memory limits.
+    pub reassembly_budget: ReassemblyBudget,
     /// Maximum UDP datagrams drained from the OS socket per `poll()` call in `std` drivers.
     pub max_rx_datagrams_per_poll: usize,
 }
@@ -112,7 +114,8 @@ impl Default for UdpConfig {
             allow_address_migration: false,
             reliable: ReliableLaneConfig::default(),
             congestion: CongestionConfig::default(),
-            decode_budget: DecodeBudget::default(),
+            max_messages_per_packet: 64,
+            reassembly_budget: ReassemblyBudget::default(),
             max_rx_datagrams_per_poll: 256,
         }
     }
@@ -157,7 +160,7 @@ impl UdpConfig {
                 )
                 .unwrap_or(u32::MAX)
             },
-            max_messages_per_packet: self.decode_budget.max_messages_per_packet.max(1),
+            max_messages_per_packet: self.max_messages_per_packet.max(1),
         }
     }
 
@@ -310,14 +313,14 @@ impl UdpSessionState {
             false,
             reliable_cfg,
             limits.max_reliable_message,
-            config.decode_budget,
+            config.reassembly_budget,
         );
         let ordered = ReliableLaneState::new(
             Lane::ReliableOrdered,
             true,
             reliable_cfg,
             limits.max_reliable_message,
-            config.decode_budget,
+            config.reassembly_budget,
         );
         Self {
             session_id,
