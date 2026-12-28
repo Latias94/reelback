@@ -40,7 +40,8 @@ pub struct UdpServerCore<A: AuthHook> {
     registry: SessionRegistry,
     pending: PendingHandshakeTable,
     global: ReassemblyLedger,
-    events: VecDeque<TransportEvent>,
+    events: BoundedEventQueue,
+    queued_controls: usize,
     outbound: OutboundDatagrams,
     rx_scratch: Vec<u8>,
 }
@@ -64,8 +65,9 @@ impl<A: AuthHook> UdpServerCore<A> {
             registry: SessionRegistry::default(),
             pending: PendingHandshakeTable::new(&config, &cookie_seed),
             global: ReassemblyLedger::new(config.reassembly_budget.max_global_reassembly_bytes),
+            queued_controls: 0,
+            events: config.event_queue(config.max_sessions),
             config,
-            events: VecDeque::new(),
             outbound: OutboundDatagrams::default(),
             rx_scratch: Vec::with_capacity(rx_cap),
         }
@@ -241,27 +243,19 @@ impl<A: AuthHook> UdpServerCore<A> {
 
         if let Some(&session_id) = self.registry.conn_id_to_session.get(&conn_id) {
             let outcome = if let Some(sess) = self.registry.sessions.get_mut(&session_id) {
-                let outcome = sess.receive_data_packet(
-                    from,
-                    data,
-                    now,
-                    &self.config,
-                    &mut self.events,
-                    &mut self.global,
-                );
+                let outcome =
+                    sess.receive_data_packet(from, data, now, &self.config, &mut self.global);
                 if outcome.saw_handshake_confirm
                     && let Some(pid) = sess.peer_id
                 {
                     sess.pending_auth_accept = Some(pid);
-                    sess.flush(now, &self.config, &mut self.outbound, &mut self.events);
+                    sess.flush(now, &self.config, &mut self.outbound);
                 }
                 outcome
             } else {
                 DataPacketOutcome::default()
             };
-            if let Some(reason) = outcome.remote_disconnect {
-                self.remove_session(session_id, reason);
-            }
+            self.finish_packet(session_id, outcome);
             return;
         }
 
@@ -279,7 +273,14 @@ impl<A: AuthHook> UdpServerCore<A> {
         else {
             return;
         };
-        let auth = if self.registry.sessions.len() >= self.config.max_sessions {
+        // Reserve both controls before admission, including a future terminal
+        // for each live peer even under repeated churn without host polls.
+        let active = self.registry.sessions.len();
+        let free = self
+            .config
+            .control_slots()
+            .saturating_sub(self.queued_controls);
+        let auth = if active >= self.config.max_sessions || free.saturating_sub(active) < 2 {
             Err(CODE_SERVER_FULL)
         } else {
             self.auth_hook.authenticate(&pending.auth_payload)
@@ -321,7 +322,8 @@ impl<A: AuthHook> UdpServerCore<A> {
         state.last_rx_at = now;
         state.pending_auth_accept = Some(peer_id);
 
-        self.events.push_back(TransportEvent::Connected {
+        self.queued_controls += 1;
+        let _ = self.events.push(TransportEvent::Connected {
             session: session_id,
             peer_id: Some(peer_id),
             capabilities: state.caps,
@@ -329,27 +331,29 @@ impl<A: AuthHook> UdpServerCore<A> {
         });
 
         let mut outcome = DataPacketOutcome::default();
-        state.process_decoded_frames(
-            &frames,
-            now,
-            &mut self.events,
-            &mut outcome,
-            &mut self.global,
-        );
-        state.flush(now, &self.config, &mut self.outbound, &mut self.events);
-        if let Some(reason) = outcome.remote_disconnect {
-            self.events.push_back(TransportEvent::Disconnected {
-                session: session_id,
-                reason,
-            });
-            return;
-        }
-
+        state.process_decoded_frames(&frames, now, &mut outcome, &mut self.global);
+        state.flush(now, &self.config, &mut self.outbound);
         self.registry.insert(state);
+        self.finish_packet(session_id, outcome);
     }
+
+    fn finish_packet(&mut self, session: SessionId, mut outcome: DataPacketOutcome) {
+        let sessions = &mut self.registry.sessions;
+        if let Err(sid) = outcome.admit_messages(&mut self.events, |id| {
+            if let Some(sess) = sessions.get_mut(&id) {
+                sess.record_drop();
+            }
+        }) {
+            self.disconnect(sid, DisconnectReason::TransportFault(13));
+        } else if let Some(reason) = outcome.remote_disconnect {
+            self.remove_session(session, reason);
+        }
+    }
+
     fn remove_session(&mut self, session_id: SessionId, reason: DisconnectReason) {
         if self.registry.remove(session_id, &mut self.global) {
-            self.events.push_back(TransportEvent::Disconnected {
+            self.queued_controls += 1;
+            let _ = self.events.push(TransportEvent::Disconnected {
                 session: session_id,
                 reason,
             });
@@ -414,14 +418,26 @@ impl<A: AuthHook> TransportDriver for UdpServerCore<A> {
             self.flush(now);
         }
 
-        let mut outcome = drain_session_fenced_events(
-            &mut self.events,
-            budget,
-            TransportEvent::session_id,
-            TransportEvent::budget_bytes,
-            |ev| events.push(ev),
-        );
+        for sess in self.registry.sessions.values_mut() {
+            sess.queue_mtu(&mut self.events);
+        }
+        let start = events.len();
+        let mut outcome = self.events.drain_with_budget(budget, events);
+        for event in events.iter_mut().skip(start) {
+            match event {
+                TransportEvent::Connected { .. } | TransportEvent::Disconnected { .. } => {
+                    self.queued_controls -= 1
+                }
+                TransportEvent::PayloadLimitsChanged { session, limits } => {
+                    if let Some(sess) = self.registry.sessions.get_mut(session) {
+                        sess.deliver_mtu(limits);
+                    }
+                }
+                TransportEvent::Message(_) => {}
+            }
+        }
         for sess in self.registry.sessions.values() {
+            outcome.has_pending_work |= sess.mtu_dirty;
             if let Some(ts) = sess.next_wakeup(now, &self.config) {
                 outcome.merge(PollOutcome {
                     next_wakeup: Some(ts),
@@ -472,7 +488,7 @@ impl<A: AuthHook> TransportDriver for UdpServerCore<A> {
 
     fn flush(&mut self, now: Timestamp) {
         for sess in self.registry.sessions.values_mut() {
-            sess.flush(now, &self.config, &mut self.outbound, &mut self.events);
+            sess.flush(now, &self.config, &mut self.outbound);
         }
     }
 
@@ -548,14 +564,14 @@ pub(super) mod tests {
             .values_mut()
             .next()
             .ok_or(WireError::OutOfBounds)?;
-        let mut events = VecDeque::new();
+        let mut events = Vec::new();
         sess.bulk
             .tx
             .enqueue(OutboundMessage::reliable_bulk(
                 alloc::vec![42; initial.max_reliable_message],
             ))
             .map_err(|_| WireError::OutOfBounds)?;
-        assert!(sess.apply_blackhole_mtu_shrink(UdpTransportParams::MIN_DATAGRAM, &mut events));
+        assert!(sess.apply_blackhole_mtu_shrink(UdpTransportParams::MIN_DATAGRAM));
         let tightened = sess.limits;
         assert_eq!(tightened.preferred_bulk_chunk, MIN_PMTU_PAYLOAD);
         assert_eq!(tightened.max_reliable_message, initial.max_reliable_message);
@@ -564,8 +580,9 @@ pub(super) mod tests {
             sess.limits.max_reliable_message,
             tightened.max_reliable_message
         );
+        let _ = server.poll(Timestamp::ZERO, &mut events, PollBudget::default());
         assert!(
-            matches!(events.pop_front(),Some(TransportEvent::PayloadLimitsChanged{limits,..}) if limits==tightened)
+            matches!(events.pop(),Some(TransportEvent::PayloadLimitsChanged{limits,..}) if limits==tightened)
         );
         Ok(())
     }
@@ -605,16 +622,10 @@ pub(super) mod tests {
         Ok(())
     }
 
-    #[test]
-    fn server_shares_one_reassembly_cap_across_sessions_and_lanes() -> Result<(), WireError> {
-        let mut cfg = UdpConfig {
-            max_messages_per_packet: 1,
-            max_reliable_message: 2048,
-            ..Default::default()
-        };
-        let charge = 2048 + 128 + (2048 / 64 + 3) * 64;
-        cfg.reassembly_budget.max_global_reassembly_bytes = charge;
-        let (mut server, mut first) = connected_pair(cfg.clone())?;
+    fn connect_second(
+        server: &mut UdpServerCore<reelback_core::SequentialAuthHook>,
+        cfg: UdpConfig,
+    ) -> Result<UdpClientCore, WireError> {
         let now = Timestamp::ZERO;
         let mut second = UdpClientCore::new(
             UdpPeerAddr::Virtual(1),
@@ -633,6 +644,214 @@ pub(super) mod tests {
             }
         }
         assert_eq!(server.active_session_count(), 2);
+        Ok(second)
+    }
+
+    #[test]
+    fn fast_flood_is_bounded_and_charges_evictions_under_zero_host_budget() -> Result<(), WireError>
+    {
+        let cfg = UdpConfig {
+            max_pending_events: 4,
+            max_sessions: 1,
+            ..Default::default()
+        };
+        let (mut server, mut client) = connected_pair(cfg)?;
+        let now = Timestamp::ZERO;
+        let sid = *server
+            .registry
+            .sessions
+            .keys()
+            .next()
+            .ok_or(WireError::OutOfBounds)?;
+        let mut events = Vec::new();
+        for i in 0..64 {
+            assert!(
+                client
+                    .try_send(
+                        client.session_id(),
+                        OutboundMessage::fast_input(alloc::vec![i], None),
+                        now
+                    )
+                    .is_ok()
+            );
+            client.flush(now);
+            for d in client.drain_outbound() {
+                server.receive_datagram(UdpPeerAddr::Virtual(2), &d.payload, now);
+            }
+            let out = server.poll(
+                now,
+                &mut events,
+                PollBudget {
+                    max_events: 0,
+                    max_bytes: 0,
+                },
+            );
+            assert!(out.has_pending_work && events.is_empty());
+            assert!(server.events.len() <= server.config.max_pending_events);
+        }
+        #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+        assert!(crate::socket::UdpSansIoEndpoint::is_ingress_saturated(
+            &server
+        ));
+        assert_eq!(
+            server.telemetry(sid, now).map(|t| t.application_drops),
+            Some(60)
+        );
+        let _ = server.poll(now, &mut events, PollBudget::default());
+        assert_eq!(events.len(), 4);
+        assert!(matches!(events.first(), Some(TransportEvent::Message(m)) if m.payload == [60]));
+        Ok(())
+    }
+
+    #[test]
+    fn reliable_overflow_releases_reassembly_and_closes_only_the_sender() -> Result<(), WireError> {
+        let mut cfg = UdpConfig {
+            max_pending_events: 4,
+            max_sessions: 2,
+            ..Default::default()
+        };
+        cfg.congestion.enabled = false;
+        let (mut server, mut first) = connected_pair(cfg.clone())?;
+        let sid = *server
+            .registry
+            .sessions
+            .keys()
+            .next()
+            .ok_or(WireError::OutOfBounds)?;
+        let mut second = connect_second(&mut server, cfg)?;
+        let now = Timestamp::ZERO;
+        let mut events = Vec::new();
+        let _ = server.poll(now, &mut events, PollBudget::default());
+        let other = events.pop().ok_or(WireError::OutOfBounds)?.session_id();
+        assert_ne!(sid, other);
+        assert!(
+            first
+                .try_send(
+                    first.session_id(),
+                    OutboundMessage::reliable_bulk(alloc::vec![1;2048]),
+                    now
+                )
+                .is_ok()
+        );
+        first.flush(now);
+        let part = first.pop_outbound().ok_or(WireError::OutOfBounds)?;
+        server.receive_datagram(UdpPeerAddr::Virtual(2), &part.payload, now);
+        first.drain_outbound();
+        assert!(server.global.used() > 0);
+        for (client, addr, count) in [(&mut first, 2, 3), (&mut second, 3, 1)] {
+            for _ in 0..count {
+                assert!(
+                    client
+                        .try_send(
+                            client.session_id(),
+                            OutboundMessage::reliable_ordered(alloc::vec![addr]),
+                            now
+                        )
+                        .is_ok()
+                );
+            }
+            client.flush(now);
+            for d in client.drain_outbound() {
+                server.receive_datagram(UdpPeerAddr::Virtual(addr.into()), &d.payload, now);
+            }
+        }
+        assert_eq!(server.global.used(), 0);
+        assert_eq!(server.active_session_count(), 1);
+        assert!(server.capabilities(other).is_some());
+        let _ = server.poll(now, &mut events, PollBudget::default());
+        assert!(
+            matches!(events.as_slice(), [TransportEvent::Message(a), TransportEvent::Message(b),
+            TransportEvent::Disconnected{session, reason: DisconnectReason::TransportFault(13)}, TransportEvent::Message(c)]
+            if a.session == sid && b.session == sid && *session == sid && c.session == other)
+        );
+        for d in server.drain_outbound() {
+            if d.peer == UdpPeerAddr::Virtual(2) {
+                first.receive_datagram(UdpPeerAddr::Virtual(1), &d.payload, now);
+            }
+        }
+        events.clear();
+        let _ = first.poll(now, &mut events, PollBudget::default());
+        assert!(matches!(
+            events.as_slice(),
+            [TransportEvent::Disconnected {
+                reason: DisconnectReason::RemoteClose(13),
+                ..
+            }]
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn reliable_ingress_defers_only_the_latest_udp_limits() -> Result<(), WireError> {
+        let (mut server, mut client) = connected_pair(UdpConfig {
+            max_pending_events: 1,
+            ..Default::default()
+        })?;
+        let now = Timestamp::ZERO;
+        assert!(
+            client
+                .try_send(
+                    client.session_id(),
+                    OutboundMessage::reliable_bulk(alloc::vec![1]),
+                    now
+                )
+                .is_ok()
+        );
+        client.flush(now);
+        for d in client.drain_outbound() {
+            server.receive_datagram(UdpPeerAddr::Virtual(2), &d.payload, now);
+        }
+        let sess = server
+            .registry
+            .sessions
+            .values_mut()
+            .next()
+            .ok_or(WireError::OutOfBounds)?;
+        assert!(sess.apply_blackhole_mtu_shrink(1024));
+        let mut events = Vec::new();
+        let result = server.poll(now, &mut events, PollBudget::default());
+        assert!(result.has_pending_work);
+        assert!(matches!(events.as_slice(), [TransportEvent::Message(_)]));
+        events.clear();
+        // The first marker now fills the only slot while the path shrinks again.
+        let _ = server.poll(
+            now,
+            &mut events,
+            PollBudget {
+                max_events: 0,
+                max_bytes: 0,
+            },
+        );
+        assert_eq!(server.events.len(), 1);
+        let sess = server
+            .registry
+            .sessions
+            .values_mut()
+            .next()
+            .ok_or(WireError::OutOfBounds)?;
+        assert!(sess.apply_blackhole_mtu_shrink(576));
+        let latest = sess.limits;
+        let result = server.poll(now, &mut events, PollBudget::default());
+        assert!(!result.has_pending_work);
+        assert!(
+            matches!(events.as_slice(), [TransportEvent::PayloadLimitsChanged {limits, ..}] if *limits == latest)
+        );
+        assert_eq!(server.active_session_count(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn server_shares_one_reassembly_cap_across_sessions_and_lanes() -> Result<(), WireError> {
+        let mut cfg = UdpConfig {
+            max_messages_per_packet: 1,
+            max_reliable_message: 2048,
+            ..Default::default()
+        };
+        let charge = 2048 + 128 + (2048 / 64 + 3) * 64;
+        cfg.reassembly_budget.max_global_reassembly_bytes = charge;
+        let (mut server, mut first) = connected_pair(cfg.clone())?;
+        let now = Timestamp::ZERO;
+        let mut second = connect_second(&mut server, cfg)?;
         let start = |client: &mut UdpClientCore, msg| -> Result<_, WireError> {
             client
                 .try_send(client.session_id(), msg, now)
@@ -667,9 +886,10 @@ pub(super) mod tests {
             server.receive_datagram(UdpPeerAddr::Virtual(3), &d.payload, later);
         }
         assert_eq!(server.global.used(), 0);
+        let mut events = Vec::new();
+        let _ = server.poll(later, &mut events, PollBudget::default());
         assert!(
-            server
-                .events
+            events
                 .iter()
                 .any(|ev| matches!(ev,TransportEvent::Message(m) if m.payload==[2;2048]))
         );

@@ -35,7 +35,7 @@ pub struct UdpClientCore {
     auth_payload: Vec<u8>,
     config: UdpConfig,
     phase: ClientPhase,
-    events: VecDeque<TransportEvent>,
+    events: BoundedEventQueue,
     global: ReassemblyLedger,
     outbound: OutboundDatagrams,
 }
@@ -71,9 +71,9 @@ impl UdpClientCore {
             psk,
             client_nonce,
             auth_payload,
+            events: config.event_queue(1),
             config,
             phase,
-            events: VecDeque::new(),
             outbound,
         })
     }
@@ -253,7 +253,7 @@ impl UdpClientCore {
             now,
         ));
         sess.pending_handshake_confirm = true;
-        sess.flush(now, &self.config, &mut self.outbound, &mut self.events);
+        sess.flush(now, &self.config, &mut self.outbound);
 
         self.phase = ClientPhase::Confirming {
             retries: 0,
@@ -284,43 +284,27 @@ impl UdpClientCore {
                     };
                     return;
                 }
-                let mut post_connect = VecDeque::new();
-                let outcome = sess.receive_confirming_packet(
-                    from,
-                    data,
-                    now,
-                    &self.config,
-                    &mut post_connect,
-                    &mut self.global,
-                );
+                let outcome =
+                    sess.receive_confirming_packet(from, data, now, &self.config, &mut self.global);
                 if let Some(code) = outcome.auth_reject {
                     sess.release_reassembly(&mut self.global);
                     self.phase = ClientPhase::Closed;
-                    self.events.push_back(TransportEvent::Disconnected {
+                    let _ = self.events.push(TransportEvent::Disconnected {
                         session: self.session_id,
                         reason: DisconnectReason::AuthRejected(code),
                     });
                 } else if outcome.auth_accept.is_some() {
-                    self.events.push_back(TransportEvent::Connected {
+                    let _ = self.events.push(TransportEvent::Connected {
                         session: self.session_id,
                         peer_id: None,
                         capabilities: sess.caps,
                         limits: sess.limits,
                     });
-                    self.events.extend(post_connect);
-                    if let Some(reason) = outcome.remote_disconnect {
-                        self.phase = ClientPhase::Closed;
-                        self.events.push_back(TransportEvent::Disconnected {
-                            session: self.session_id,
-                            reason,
-                        });
-                    } else {
-                        self.phase = ClientPhase::Connected(sess);
-                    }
+                    self.finish_packet(sess, outcome);
                 } else if let Some(reason) = outcome.remote_disconnect {
                     sess.release_reassembly(&mut self.global);
                     self.phase = ClientPhase::Closed;
-                    self.events.push_back(TransportEvent::Disconnected {
+                    let _ = self.events.push(TransportEvent::Disconnected {
                         session: self.session_id,
                         reason,
                     });
@@ -335,28 +319,34 @@ impl UdpClientCore {
             }
             ClientPhase::Connected(mut sess) => {
                 if sess.keys.conn_id() == conn_id {
-                    let outcome = sess.receive_data_packet(
-                        from,
-                        data,
-                        now,
-                        &self.config,
-                        &mut self.events,
-                        &mut self.global,
-                    );
-                    if let Some(reason) = outcome.remote_disconnect {
-                        self.phase = ClientPhase::Closed;
-                        self.events.push_back(TransportEvent::Disconnected {
-                            session: self.session_id,
-                            reason,
-                        });
-                        return;
-                    }
+                    let outcome =
+                        sess.receive_data_packet(from, data, now, &self.config, &mut self.global);
+                    self.finish_packet(sess, outcome);
+                } else {
+                    self.phase = ClientPhase::Connected(sess);
                 }
-                self.phase = ClientPhase::Connected(sess);
             }
             other => {
                 self.phase = other;
             }
+        }
+    }
+
+    fn finish_packet(&mut self, mut sess: Box<UdpSessionState>, mut outcome: DataPacketOutcome) {
+        if outcome
+            .admit_messages(&mut self.events, |_| sess.record_drop())
+            .is_err()
+        {
+            self.phase = ClientPhase::Connected(sess);
+            self.disconnect(self.session_id, DisconnectReason::TransportFault(13));
+        } else if let Some(reason) = outcome.remote_disconnect {
+            self.phase = ClientPhase::Closed;
+            let _ = self.events.push(TransportEvent::Disconnected {
+                session: self.session_id,
+                reason,
+            });
+        } else {
+            self.phase = ClientPhase::Connected(sess);
         }
     }
 
@@ -382,7 +372,7 @@ impl UdpClientCore {
                     && now.saturating_sub(*started_at) >= self.config.handshake_timeout_us
                 {
                     self.phase = ClientPhase::Closed;
-                    self.events.push_back(TransportEvent::Disconnected {
+                    let _ = self.events.push(TransportEvent::Disconnected {
                         session: self.session_id,
                         reason: DisconnectReason::TimedOut,
                     });
@@ -405,7 +395,7 @@ impl UdpClientCore {
                     && now.saturating_sub(*started_at) >= self.config.handshake_timeout_us
                 {
                     self.phase = ClientPhase::Closed;
-                    self.events.push_back(TransportEvent::Disconnected {
+                    let _ = self.events.push(TransportEvent::Disconnected {
                         session: self.session_id,
                         reason: DisconnectReason::TimedOut,
                     });
@@ -434,7 +424,7 @@ impl UdpClientCore {
                 {
                     sess.release_reassembly(&mut self.global);
                     self.phase = ClientPhase::Closed;
-                    self.events.push_back(TransportEvent::Disconnected {
+                    let _ = self.events.push(TransportEvent::Disconnected {
                         session: self.session_id,
                         reason: DisconnectReason::TimedOut,
                     });
@@ -449,7 +439,7 @@ impl UdpClientCore {
                     *retries += 1;
                     *last_sent_at = now;
                     sess.pending_handshake_confirm = true;
-                    sess.flush(now, &self.config, &mut self.outbound, &mut self.events);
+                    sess.flush(now, &self.config, &mut self.outbound);
                 }
             }
             ClientPhase::Connected(sess) => {
@@ -458,7 +448,7 @@ impl UdpClientCore {
                 {
                     sess.release_reassembly(&mut self.global);
                     self.phase = ClientPhase::Closed;
-                    self.events.push_back(TransportEvent::Disconnected {
+                    let _ = self.events.push(TransportEvent::Disconnected {
                         session: self.session_id,
                         reason: DisconnectReason::TimedOut,
                     });
@@ -481,13 +471,21 @@ impl TransportDriver for UdpClientCore {
             self.flush(now);
         }
 
-        let mut outcome = drain_session_fenced_events(
-            &mut self.events,
-            budget,
-            TransportEvent::session_id,
-            TransportEvent::budget_bytes,
-            |ev| events.push(ev),
-        );
+        let start = events.len();
+        if let ClientPhase::Connected(sess) = &mut self.phase {
+            sess.queue_mtu(&mut self.events);
+        }
+        let mut outcome = self.events.drain_with_budget(budget, events);
+        if let ClientPhase::Connected(sess) = &mut self.phase
+            && sess.mtu_dirty
+        {
+            for event in events.iter_mut().skip(start) {
+                if let TransportEvent::PayloadLimitsChanged { limits, .. } = event {
+                    sess.deliver_mtu(limits);
+                }
+            }
+            outcome.has_pending_work |= sess.mtu_dirty;
+        }
         let wakeup = match &self.phase {
             ClientPhase::HelloSent {
                 started_at,
@@ -585,7 +583,7 @@ impl TransportDriver for UdpClientCore {
 
     fn flush(&mut self, now: Timestamp) {
         if let ClientPhase::Connected(sess) = &mut self.phase {
-            sess.flush(now, &self.config, &mut self.outbound, &mut self.events);
+            sess.flush(now, &self.config, &mut self.outbound);
         }
     }
 
@@ -601,7 +599,7 @@ impl TransportDriver for UdpClientCore {
             _ => {}
         }
         self.phase = ClientPhase::Closed;
-        self.events.push_back(TransportEvent::Disconnected {
+        let _ = self.events.push(TransportEvent::Disconnected {
             session: self.session_id,
             reason,
         });
@@ -617,6 +615,47 @@ impl crate::socket::UdpSansIoEndpoint for UdpClientCore {
 mod tests {
     use super::super::server::tests::connected_pair;
     use super::*;
+    #[test]
+    fn client_drops_fast_behind_reliable_then_closes_on_reliable_overflow() -> Result<(), WireError>
+    {
+        let mut cfg = UdpConfig {
+            max_pending_events: 1,
+            ..Default::default()
+        };
+        cfg.congestion.enabled = false;
+        let (mut server, mut client) = connected_pair(cfg)?;
+        let now = Timestamp::ZERO;
+        let id = client.session_id();
+        for (i, message) in [
+            OutboundMessage::reliable_ordered(alloc::vec![1]),
+            OutboundMessage::fast_input(alloc::vec![2], None),
+            OutboundMessage::reliable_bulk(alloc::vec![3]),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert!(server.try_send(SessionId::new(1, 1), message, now).is_ok());
+            server.flush(now);
+            for d in server.drain_outbound() {
+                client.receive_datagram(UdpPeerAddr::Virtual(1), &d.payload, now);
+            }
+            if i == 1 {
+                assert_eq!(client.events.len(), 1);
+                assert_eq!(
+                    client.telemetry(id, now).map(|t| t.application_drops),
+                    Some(1)
+                );
+            }
+        }
+        let mut events = Vec::new();
+        let _ = client.poll(now, &mut events, PollBudget::default());
+        assert!(
+            matches!(events.as_slice(), [TransportEvent::Message(m), TransportEvent::Disconnected {session, reason: DisconnectReason::TransportFault(13)}] if m.payload == [1] && *session == id)
+        );
+        assert_eq!(client.drain_outbound().len(), 3);
+        Ok(())
+    }
+
     #[test]
     fn blocked_socket_does_not_consume_fast_queue_and_expiry_precedes_capacity()
     -> Result<(), WireError> {

@@ -232,7 +232,7 @@ impl ReliableLaneState {
         };
         if self
             .receiver
-            .receive(session, chunk, delta != 0, now, credits, out_messages)
+            .receive(session, chunk, now, credits, out_messages)
             .is_some()
         {
             self.rx.accept_rx_seq(chunk.chunk_seq, delta, now);
@@ -470,13 +470,9 @@ impl ArqTxWindow {
             .iter()
             .filter(|c| !oversized.contains_key(&c.msg_id))
             .count();
-        // Later ordered messages may be outside the peer's receive window. Their old
-        // sequences must not pin UNA ahead of the replacement head.
-        let cascade_from = if self.lane == Lane::ReliableOrdered {
-            oversized.keys().next().copied()
-        } else {
-            None
-        };
+        // Both lanes reserve reassembly credit for the missing head. Retire
+        // successor sequences too so they cannot pin UNA before its replacement.
+        let cascade_from = oversized.keys().next().copied();
         let cascade_count = self
             .in_flight
             .values()
@@ -1165,6 +1161,118 @@ mod tests {
         assert_eq!(lane.rx.rx_una, 3);
         assert_eq!((peer.used(), global.used()), (0, 0));
         assert!(matches!(out.as_slice(), [message] if message.payload.len() == 2048));
+    }
+
+    #[test]
+    fn two_step_bulk_shrink_keeps_successor_behind_replacement_head()
+    -> Result<(), crate::wire::WireError> {
+        use crate::wire::{WireError, decode_inner_frames_bounded};
+        let limits = reelback_core::ReassemblyBudget {
+            max_per_peer_reassembly_bytes: 89_789,
+            max_global_reassembly_bytes: 89_789,
+            ..Default::default()
+        };
+        let mut peer = crate::fragment::ReassemblyLedger::new(limits.max_per_peer_reassembly_bytes);
+        let mut global = crate::fragment::ReassemblyLedger::new(limits.max_global_reassembly_bytes);
+        let payload = |mtu: usize| mtu - DATA_OVERHEAD_BYTES - INNER_RELIABLE_CHUNK_HEADER_BYTES;
+        let mut lane = ReliableLaneState::new(
+            Lane::ReliableBulk,
+            Default::default(),
+            crate::fragment::message_ceiling(limits),
+            payload(1200),
+        );
+        for (byte, len) in [(1, 44_733), (2, 1_046)] {
+            assert!(
+                lane.tx
+                    .enqueue(OutboundMessage::reliable_bulk(vec![byte; len]))
+                    .is_ok()
+            );
+        }
+        let now = Timestamp::ZERO;
+        let mut rtt = RttEstimator::default();
+        let budget = |mtu: usize| TxChunkBudget {
+            max_bytes: mtu - DATA_OVERHEAD_BYTES,
+            cwnd_remaining_bytes: usize::MAX,
+            allow_min_progress: true,
+        };
+        lane.tx.refragment_for_max_chunk_payload(payload(1024));
+        // Lose a full window: 47 head parts and the first 523-byte successor part.
+        for _ in 0..48 {
+            assert!(lane.tx.emit(now, budget(1024), &mut vec![], &rtt).is_some());
+        }
+        assert_eq!(lane.tx.pending_chunks.len(), 1);
+        lane.tx.refragment_for_max_chunk_payload(payload(576));
+        let mut delivered = vec![];
+        for _ in 0..160 {
+            // Race the original successor against its skip. Even at UNA + 1
+            // this fragment must leave the entire replacement head credit free.
+            if lane.rx.rx_una == 47 {
+                lane.on_chunk(
+                    SessionId::new(1, 1),
+                    IncomingChunk {
+                        chunk_seq: 48,
+                        msg_id: 2,
+                        part_idx: 0,
+                        part_count: 2,
+                        declared_total_bytes: 1_046,
+                        data: &[2; 523],
+                    },
+                    now,
+                    &mut delivered,
+                    &mut Credits {
+                        peer: &mut peer,
+                        global: &mut global,
+                    },
+                );
+                assert_eq!((lane.rx.rx_una, peer.used(), global.used()), (47, 0, 0));
+            }
+            let mut wire = vec![];
+            let Some((seq, _)) = lane.tx.emit(now, budget(576), &mut wire, &rtt) else {
+                break;
+            };
+            let mut frames = vec![];
+            decode_inner_frames_bounded(&wire, 1, &mut frames)?;
+            match frames.first().copied() {
+                Some(InnerFrame::ReliableSkip { chunk_seq, .. }) => lane.rx.on_skip(chunk_seq, now),
+                Some(InnerFrame::ReliableChunk {
+                    chunk_seq,
+                    msg_id,
+                    part_idx,
+                    part_count,
+                    declared_total_bytes,
+                    data,
+                    ..
+                }) => {
+                    lane.on_chunk(
+                        SessionId::new(1, 1),
+                        IncomingChunk {
+                            chunk_seq,
+                            msg_id,
+                            part_idx,
+                            part_count,
+                            declared_total_bytes,
+                            data,
+                        },
+                        now,
+                        &mut delivered,
+                        &mut Credits {
+                            peer: &mut peer,
+                            global: &mut global,
+                        },
+                    );
+                }
+                _ => return Err(WireError::OutOfBounds),
+            }
+            assert_eq!(lane.rx.rx_una, seq);
+            lane.tx
+                .on_ack(lane.rx.rx_una, lane.rx.rx_sack, seq, now, &mut rtt);
+        }
+        assert!(!lane.tx.has_backlog());
+        assert_eq!((peer.used(), global.used()), (0, 0));
+        assert!(
+            matches!(delivered.as_slice(), [a,b] if a.payload == vec![1;44_733] && b.payload == vec![2;1_046])
+        );
+        Ok(())
     }
 
     #[test]

@@ -7,11 +7,11 @@ use alloc::vec::Vec;
 
 use reelback_core::ReassemblyBudget;
 use reelback_core::{
-    AuthHook, BulkCapability, DisconnectReason, Lane, LaneTelemetry, OutboundMessage,
-    PayloadLimits, PeerId, PollBudget, PollOutcome, RejectedMessage, ReliabilityOwner,
-    RttEstimator, SendError, SessionId, SessionIdAllocator, Timestamp, TransportCapabilities,
-    TransportDriver, TransportEvent, TransportTelemetry, UnreliableCapability,
-    drain_session_fenced_events,
+    AuthHook, BoundedEventQueue, BulkCapability, DisconnectReason, InboundMessage, IngressError,
+    Lane, LaneTelemetry, OutboundMessage, PayloadLimits, PeerId, PollBudget, PollOutcome,
+    RejectedMessage, ReliabilityOwner, RttEstimator, SendError, SessionId, SessionIdAllocator,
+    Timestamp, TransportCapabilities, TransportDriver, TransportEvent, TransportTelemetry,
+    UnreliableCapability,
 };
 
 use crate::cc::{CongestionConfig, UdpCongestionControl};
@@ -55,6 +55,9 @@ pub struct UdpConfig {
     pub max_reliable_message: usize,
     /// Maximum concurrent authenticated sessions on a server endpoint.
     pub max_sessions: usize,
+    /// Shared ingress data slots (default 4096, minimum 1). Lifecycle slots are separate.
+    /// Multi-peer servers limit each peer to half the pool, rounded up.
+    pub max_pending_events: usize,
     /// Maximum simultaneous pending handshakes across all ephemeral ports of a single host IP
     /// (default `16`). Prevents one host possessing a shared room PSK from exhausting the server
     /// pending table, while allowing LAN / CGNAT / loopback deployments to raise the burst cap.
@@ -98,6 +101,7 @@ impl Default for UdpConfig {
             max_datagram_bytes: 1200,
             max_reliable_message: 256 * 1024,
             max_sessions: 128,
+            max_pending_events: 4096,
             max_pending_per_ip: MAX_PENDING_PER_IP,
             max_fast_queued_messages: 128,
             max_fast_queued_bytes: 256 * 1024,
@@ -117,6 +121,19 @@ impl Default for UdpConfig {
 }
 
 impl UdpConfig {
+    fn control_slots(&self) -> usize {
+        self.max_sessions.saturating_mul(2).saturating_add(16)
+    }
+
+    fn event_queue(&self, peers: usize) -> BoundedEventQueue {
+        let slots = self.max_pending_events.max(1);
+        BoundedEventQueue::new(
+            slots,
+            slots.div_ceil(peers.clamp(1, 2)),
+            self.control_slots(),
+        )
+    }
+
     /// Maximum plaintext bytes fitting inside one encrypted `Data` datagram.
     #[inline]
     #[must_use]
@@ -257,6 +274,9 @@ macro_rules! socket_endpoint_methods {
         }
         fn flush_outbound_with(&mut self, send: impl FnMut(&UdpDatagram) -> bool) {
             self.outbound.flush_with(send);
+        }
+        fn is_ingress_saturated(&self) -> bool {
+            self.events.len() >= self.config.max_pending_events.max(1)
         }
         fn has_pending_outbound(&self) -> bool {
             !self.outbound.packets.is_empty()

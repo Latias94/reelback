@@ -239,6 +239,7 @@ struct GnsSession {
     peer_id: Option<PeerId>,
     lifecycle: PeerLifecycle,
     connected_delivered: bool,
+    mtu_dirty: bool,
     capabilities: TransportCapabilities,
     /// Symmetric handshake-negotiated inbound/outbound fast-lane ceiling (never shrinks inbound
     /// decoding gate below what the peer was authorized to send).
@@ -633,6 +634,12 @@ impl<B: GnsSocketBackend> GnsTransportDriver<B> {
             .and_then(|s| s.max_unreliable_payload);
         if wire_mtu.is_some_and(|mtu| sess.apply_wire_mtu(mtu)) {
             sess.limits.revision = sess.limits.revision.saturating_add(1);
+            sess.mtu_dirty = true;
+        }
+        // A local TX path change must never overflow reliable ingress. Retry
+        // even if quick_status no longer reports a sample on the next poll.
+        if sess.mtu_dirty && self.pending_events.can_accept_data(sid) {
+            sess.mtu_dirty = false;
             let limits = sess.limits;
             self.queue_event(TransportEvent::PayloadLimitsChanged {
                 session: sid,
@@ -740,6 +747,7 @@ impl<B: GnsSocketBackend> GnsTransportDriver<B> {
                             handle,
                             peer_id: None,
                             connected_delivered: false,
+                            mtu_dirty: false,
                             lifecycle: PeerLifecycle::Handshaking {
                                 created_at: now,
                                 client_handshake_sent: false,
@@ -1082,8 +1090,15 @@ impl<B: GnsSocketBackend> TransportDriver for GnsTransportDriver<B> {
 
         let start = events.len();
         let drain_out = self.pending_events.drain_with_budget(budget, events);
-        for event in events.iter().skip(start) {
+        for event in events.iter_mut().skip(start) {
             match event {
+                TransportEvent::PayloadLimitsChanged { session, limits } => {
+                    // A previously queued marker may be occupying the last credit.
+                    if let Some(sess) = self.sessions.get_mut(session) {
+                        *limits = sess.limits;
+                        sess.mtu_dirty = false;
+                    }
+                }
                 TransportEvent::Connected { session, .. } => {
                     if let Some(sess) = self.sessions.get_mut(session) {
                         sess.connected_delivered = true;
@@ -1096,7 +1111,9 @@ impl<B: GnsSocketBackend> TransportDriver for GnsTransportDriver<B> {
         let blocked_event_min_bytes = drain_out.blocked_event_min_bytes;
 
         let mut next_wakeup: Option<Timestamp> = None;
+        let mut pending_mtu = false;
         for sess in self.sessions.values() {
+            pending_mtu |= sess.mtu_dirty;
             if let PeerLifecycle::Handshaking {
                 created_at,
                 client_handshake_sent,
@@ -1126,7 +1143,7 @@ impl<B: GnsSocketBackend> TransportDriver for GnsTransportDriver<B> {
 
         PollOutcome {
             next_wakeup,
-            has_pending_work: !self.pending_events.is_empty() || backend_had_more,
+            has_pending_work: !self.pending_events.is_empty() || backend_had_more || pending_mtu,
             blocked_event_min_bytes,
         }
     }

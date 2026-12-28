@@ -26,6 +26,7 @@ pub(crate) trait UdpSansIoEndpoint: TransportDriver {
     fn set_outbound_limit(&mut self, limit: usize);
     fn flush_outbound_with(&mut self, send: impl FnMut(&UdpDatagram) -> bool);
     fn has_pending_outbound(&self) -> bool;
+    fn is_ingress_saturated(&self) -> bool;
 }
 pub(crate) fn outbound_limit(max_wire_bytes: usize) -> usize {
     MAX_OUTBOUND_DATAGRAMS.min(MAX_OUTBOUND_BYTES / max_wire_bytes.max(2048))
@@ -182,6 +183,9 @@ impl<C: UdpSansIoEndpoint> UdpSocketBridge<C> {
 
     fn pump_socket_rx(&mut self, now: Timestamp) -> bool {
         for _ in 0..self.max_rx_per_poll {
+            if self.core.is_ingress_saturated() {
+                return true;
+            }
             match self.socket.recv_from(&mut self.rx_buf) {
                 Ok((n, src)) => {
                     if let Some(slice) = self.rx_buf.get(..n) {

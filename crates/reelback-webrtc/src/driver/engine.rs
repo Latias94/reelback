@@ -1441,12 +1441,13 @@ mod tests {
                 terminal_deadline: None,
             });
         }
-        assert!(
-            engine
-                .pump_sends(|_| Err(std::io::ErrorKind::WouldBlock.into()))
-                .is_ok()
-        );
-        assert_eq!(engine.outbound_datagrams.len(), 3);
+        for kind in [
+            std::io::ErrorKind::WouldBlock,
+            std::io::ErrorKind::Interrupted,
+        ] {
+            assert!(engine.pump_sends(|_| Err(kind.into())).is_ok());
+            assert_eq!(engine.outbound_datagrams.len(), 3);
+        }
         let mut sent = vec![];
         assert!(
             engine

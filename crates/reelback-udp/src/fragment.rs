@@ -1,13 +1,15 @@
 //! Lazy reliable reassembly. Reservations include every part of the smallest PMTU layout.
 use crate::reliable::IncomingChunk;
-use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
 use reelback_core::{InboundMessage, Lane, SessionId, Timestamp};
 
 pub(crate) const MIN_PMTU_PAYLOAD: usize = 64;
 pub(crate) const MAX_FRAGMENT_REFRAGMENTS: u8 = 3;
 const MAX_BULK_SLOTS: usize = 64;
-const RECENT_BULK_IDS: usize = 256;
+// Four ARQ layouts span at most 256 messages. Bound distance from the
+// first hole so a live completion can never be evicted by a later one.
+const MAX_BULK_WINDOW: u64 = 512;
 const SLOT_BYTES: usize = 128;
 const PART_BYTES: usize = 64;
 
@@ -200,27 +202,24 @@ pub(crate) struct BulkReceiver {
     head_reserve: usize,
     fragments: Fragments,
     completed: BTreeSet<u32>,
-    order: VecDeque<u32>,
 }
 impl BulkReceiver {
     fn receive(
         &mut self,
         c: IncomingChunk<'_>,
-        gap: bool,
         credits: &mut Credits<'_>,
     ) -> Option<Option<Vec<u8>>> {
         let id = u64::from(c.msg_id);
         if id < self.next || self.completed.contains(&c.msg_id) {
             return Some(None);
         }
-        // A later message may need chunks beyond the current SACK window. Keep
-        // one slot and a full layout free for the earliest incomplete head
-        // (matching `OrderedStreamReceiver`'s inductive `head_reserve - paid`
-        // guard), while allowing either the head message itself or an in-order
-        // `rx_una + 1` chunk to claim that reserve. Fragments of already-paid
-        // slots and single-part messages bypass this new-slot limit.
+        if id - self.next >= MAX_BULK_WINDOW {
+            return None;
+        }
+        // Only the first incomplete message may spend the head reserve.
+        // A contiguous chunk sequence can still belong to a successor.
         let head = u32::try_from(self.next).ok();
-        let is_head = !gap || id == self.next;
+        let is_head = id == self.next;
         let head_slot = head.and_then(|h| self.fragments.0.get(&h));
         let paid = head_slot.map_or(0, FragmentSlot::charge);
         let guard = self.head_reserve.saturating_sub(paid);
@@ -247,20 +246,7 @@ impl BulkReceiver {
                         break;
                     }
                 }
-                while self
-                    .order
-                    .front()
-                    .is_some_and(|&m| u64::from(m) < self.next)
-                {
-                    self.order.pop_front();
-                }
             } else {
-                if self.order.len() >= RECENT_BULK_IDS
-                    && let Some(old) = self.order.pop_front()
-                {
-                    self.completed.remove(&old);
-                }
-                self.order.push_back(c.msg_id);
                 self.completed.insert(c.msg_id);
             }
         }
@@ -383,7 +369,6 @@ impl LaneReceiver {
                 head_reserve: bill(max_message, part_limit(max_message)),
                 fragments: Fragments::default(),
                 completed: BTreeSet::new(),
-                order: VecDeque::new(),
             })
         }
     }
@@ -391,7 +376,6 @@ impl LaneReceiver {
         &mut self,
         session: SessionId,
         c: IncomingChunk<'_>,
-        gap: bool,
         now: Timestamp,
         credits: &mut Credits<'_>,
         out: &mut Vec<InboundMessage>,
@@ -409,7 +393,7 @@ impl LaneReceiver {
         match self {
             Self::Ordered(stream) => stream.receive(session, c, now, credits, out),
             Self::Bulk(pool) => {
-                if let Some(payload) = pool.receive(c, gap, credits)? {
+                if let Some(payload) = pool.receive(c, credits)? {
                     out.push(InboundMessage {
                         session,
                         lane: Lane::ReliableBulk,
@@ -426,6 +410,78 @@ impl LaneReceiver {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bulk_completion_window_tracks_only_live_holes() -> Result<(), &'static str> {
+        let LaneReceiver::Bulk(mut bulk) = LaneReceiver::new(Lane::ReliableBulk, 64, 0, 1) else {
+            return Err("expected bulk receiver");
+        };
+        let mut credits = Credits {
+            peer: &mut ReassemblyLedger::new(0),
+            global: &mut ReassemblyLedger::new(0),
+        };
+        let chunk = |msg_id| IncomingChunk {
+            chunk_seq: msg_id,
+            msg_id,
+            part_idx: 0,
+            part_count: 1,
+            declared_total_bytes: 1,
+            data: &[1],
+        };
+        assert!(
+            bulk.receive(chunk(100), &mut credits)
+                .ok_or("unexpected rejection")?
+                .is_some()
+        );
+        for id in [513, 514, u32::MAX] {
+            assert!(bulk.receive(chunk(id), &mut credits).is_none());
+        }
+        assert!(
+            bulk.receive(chunk(1), &mut credits)
+                .ok_or("unexpected rejection")?
+                .is_some()
+        );
+        for k in 1..=260 {
+            for id in [2 * k + 1, 2 * k] {
+                assert_eq!(
+                    bulk.receive(chunk(id), &mut credits)
+                        .ok_or("unexpected rejection")?
+                        .is_some(),
+                    id != 100
+                );
+                assert!(
+                    bulk.receive(chunk(100), &mut credits)
+                        .ok_or("unexpected rejection")?
+                        .is_none()
+                );
+            }
+            assert_eq!(bulk.completed.len(), usize::from(k < 49));
+        }
+        assert_eq!(bulk.next, 522);
+        // Hold one hole while every other ID in the window completes. The
+        // oldest live completion must survive even at maximum occupancy.
+        for id in 523..=1033 {
+            assert!(
+                bulk.receive(chunk(id), &mut credits)
+                    .ok_or("unexpected rejection")?
+                    .is_some()
+            );
+        }
+        assert!(bulk.receive(chunk(1034), &mut credits).is_none());
+        assert!(
+            bulk.receive(chunk(523), &mut credits)
+                .ok_or("unexpected rejection")?
+                .is_none()
+        );
+        assert!(
+            bulk.receive(chunk(522), &mut credits)
+                .ok_or("unexpected rejection")?
+                .is_some()
+        );
+        assert_eq!(bulk.next, 1034);
+        assert!(bulk.completed.is_empty());
+        Ok(())
+    }
 
     #[test]
     fn advertised_ceiling_inverts_layout_reservations() {
@@ -461,14 +517,7 @@ mod tests {
         };
         assert!(
             stream
-                .receive(
-                    session,
-                    chunk,
-                    true,
-                    Timestamp::ZERO,
-                    &mut credits,
-                    &mut out
-                )
+                .receive(session, chunk, Timestamp::ZERO, &mut credits, &mut out)
                 .is_none()
         );
         assert_eq!(credits.global.used(), 0);
@@ -482,14 +531,7 @@ mod tests {
         };
         assert!(
             stream
-                .receive(
-                    session,
-                    chunk,
-                    false,
-                    Timestamp::ZERO,
-                    &mut credits,
-                    &mut out
-                )
+                .receive(session, chunk, Timestamp::ZERO, &mut credits, &mut out)
                 .is_some()
         );
         assert_eq!(credits.global.used(), head);
@@ -497,14 +539,7 @@ mod tests {
         chunk.chunk_seq = 2;
         assert!(
             stream
-                .receive(
-                    session,
-                    chunk,
-                    false,
-                    Timestamp::ZERO,
-                    &mut credits,
-                    &mut out
-                )
+                .receive(session, chunk, Timestamp::ZERO, &mut credits, &mut out)
                 .is_some()
         );
         assert_eq!(credits.global.used(), 0);
@@ -537,15 +572,8 @@ mod tests {
             data: &[1; 901],
         };
         assert!(
-            bulk.receive(
-                session,
-                msg1_tail,
-                true,
-                Timestamp::ZERO,
-                &mut credits,
-                &mut out
-            )
-            .is_some()
+            bulk.receive(session, msg1_tail, Timestamp::ZERO, &mut credits, &mut out)
+                .is_some()
         );
         assert_eq!(credits.peer.used(), small_charge);
 
@@ -561,15 +589,8 @@ mod tests {
             data: &[3; 1147],
         };
         assert!(
-            bulk.receive(
-                session,
-                msg3_head,
-                true,
-                Timestamp::ZERO,
-                &mut credits,
-                &mut out
-            )
-            .is_none()
+            bulk.receive(session, msg3_head, Timestamp::ZERO, &mut credits, &mut out)
+                .is_none()
         );
         assert_eq!(credits.peer.used(), small_charge);
 
@@ -583,15 +604,8 @@ mod tests {
             data: &[1; 1147],
         };
         assert!(
-            bulk.receive(
-                session,
-                msg1_head,
-                false,
-                Timestamp::ZERO,
-                &mut credits,
-                &mut out
-            )
-            .is_some()
+            bulk.receive(session, msg1_head, Timestamp::ZERO, &mut credits, &mut out)
+                .is_some()
         );
         assert_eq!(credits.peer.used(), 0);
         assert_eq!(out.len(), 1);

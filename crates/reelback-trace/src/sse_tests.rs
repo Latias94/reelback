@@ -427,6 +427,35 @@ fn accept_retries_transient_failures_and_stops_publication_on_fatal_error() {
     assert_eq!(report, srv.shutdown_and_join(Duration::ZERO));
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_accept_retries_pending_protocol_errors() {
+    assert!(recoverable_accept(&io::Error::from_raw_os_error(71)));
+}
+
+#[test]
+fn signal_stop_interrupts_maximum_accept_backoff() {
+    let srv = server(Default::default());
+    let shared = srv.shared.clone();
+    let (tx, rx) = mpsc::channel();
+    let worker = thread::spawn(move || {
+        let mut delay = INITIAL_RETRY;
+        accept_with_retry::<()>(&shared, || {
+            if delay == MAX_RETRY {
+                let _ = tx.send(());
+            }
+            delay = (delay * 2).min(MAX_RETRY);
+            Err(io::ErrorKind::Interrupted.into())
+        })
+    });
+    assert!(rx.recv_timeout(WRITE_TIMEOUT).is_ok());
+    thread::sleep(MAX_RETRY / 10);
+    let start = Instant::now();
+    srv.signal_stop();
+    assert!(matches!(worker.join(), Ok(None)));
+    assert!(start.elapsed() < MAX_RETRY / 2);
+}
+
 #[test]
 fn wake_retries_until_accept_confirms_exit() {
     let (tx, rx) = mpsc::sync_channel(1);
