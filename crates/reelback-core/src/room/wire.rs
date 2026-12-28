@@ -329,29 +329,4 @@ pub(super) fn decode_server_input_ack_body(
     Ok((contig, selective_bitmap, clock_error_milli))
 }
 
-#[inline]
-pub(super) fn read_u16_le(buf: &[u8], offset: usize) -> Result<u16, DecodeError> {
-    let s = buf
-        .get(offset..offset + 2)
-        .ok_or(DecodeError::UnexpectedEof)?;
-    let arr: [u8; 2] = s.try_into().map_err(|_| DecodeError::UnexpectedEof)?;
-    Ok(u16::from_le_bytes(arr))
-}
-
-#[inline]
-pub(super) fn read_u32_le(buf: &[u8], offset: usize) -> Result<u32, DecodeError> {
-    let s = buf
-        .get(offset..offset + 4)
-        .ok_or(DecodeError::UnexpectedEof)?;
-    let arr: [u8; 4] = s.try_into().map_err(|_| DecodeError::UnexpectedEof)?;
-    Ok(u32::from_le_bytes(arr))
-}
-
-#[inline]
-pub(super) fn read_u64_le(buf: &[u8], offset: usize) -> Result<u64, DecodeError> {
-    let s = buf
-        .get(offset..offset + 8)
-        .ok_or(DecodeError::UnexpectedEof)?;
-    let arr: [u8; 8] = s.try_into().map_err(|_| DecodeError::UnexpectedEof)?;
-    Ok(u64::from_le_bytes(arr))
-}
+pub(super) use crate::le::{read_u16_le, read_u32_le, read_u64_le};

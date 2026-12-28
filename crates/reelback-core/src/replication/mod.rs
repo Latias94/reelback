@@ -63,6 +63,13 @@ pub enum ReplicationError {
     UnknownSchema(ComponentId),
     /// Referenced `(EntityKey, ComponentId)` does not exist in [`ShadowTable`].
     MissingShadowEntry,
+    /// A shadow update would rewind a component.
+    StaleTick {
+        /// Most recent accepted tick.
+        latest: CompletedTick,
+        /// Rejected update tick.
+        provided: CompletedTick,
+    },
     /// Provided word slice length disagreed with schema `word_count()`.
     WordLengthMismatch {
         /// Expected schema word length.
@@ -106,6 +113,12 @@ impl fmt::Display for ReplicationError {
         match self {
             Self::Send(e) => write!(f, "replication send error: {e}"),
             Self::UnknownSchema(id) => write!(f, "unknown component schema {:#018x}", id.0),
+            Self::StaleTick { latest, provided } => write!(
+                f,
+                "shadow tick {} precedes {}",
+                provided.get(),
+                latest.get()
+            ),
             Self::MissingShadowEntry => f.write_str("missing shadow table entry"),
             Self::WordLengthMismatch { expected, actual } => {
                 write!(

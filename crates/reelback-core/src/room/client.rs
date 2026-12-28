@@ -23,10 +23,7 @@ use crate::transport::{
     DisconnectReason, FastAckMessage, Lane, OutboundMessage, PayloadLimits, PollBudget,
     PollOutcome, SendError, TransportCapabilities, TransportDriver, TransportEvent,
 };
-use crate::{
-    BeforeFrame, ConfirmationCut, ConfirmationCutEntry, ConfirmationCutTracker, ScopeEpochTracker,
-    ScopeId,
-};
+use crate::{BeforeFrame, ConfirmationCutTracker, ScopeEpochTracker, ScopeId};
 
 use super::baseline::{BaselineInsertOutcome, ClientBaselineRing};
 use super::wire::{
@@ -42,30 +39,10 @@ use super::{
     WIRE_TAG_SERVER_IN_GAME_ACK, WIRE_TAG_SERVER_INPUT_ACK, WIRE_TAG_STATE_BATCH_WITH_INPUT_ACK,
 };
 
-const MAX_PENDING_CUT_BYTES: usize = 2 * 1024 * 1024;
 /// Maximum early Lane 0 confirmation cut parts buffered while awaiting `WIRE_TAG_SERVER_IN_GAME_ACK`.
-const MAX_EARLY_CUT_PARTS: usize = 16;
+const MAX_EARLY_CUT_PARTS: usize = 64;
 /// Maximum cumulative bytes of early confirmation cut parts buffered during `PeerStage::Entering`.
-const MAX_EARLY_CUT_BYTES: usize = 64 * 1024;
-
-struct PendingCutBuffer {
-    epoch: u32,
-    cut_gen: u32,
-    expected: u8,
-    parts: BTreeMap<u8, Vec<ConfirmationCutEntry>>,
-    bytes: usize,
-}
-
-#[inline]
-fn cut_gen_cmp(a: u32, b: u32) -> core::cmp::Ordering {
-    if a == b {
-        core::cmp::Ordering::Equal
-    } else if a.wrapping_sub(b) < (1u32 << 31) {
-        core::cmp::Ordering::Greater
-    } else {
-        core::cmp::Ordering::Less
-    }
-}
+const MAX_EARLY_CUT_BYTES: usize = 128 * 1024;
 
 enum ClientLifecycle {
     Offline,
@@ -120,8 +97,6 @@ pub struct ClientRoom<D: TransportDriver> {
     lifecycle: ClientLifecycle,
     scope_epochs: ScopeEpochTracker,
     confirmation_cuts: ConfirmationCutTracker,
-    pending_cut_parts: BTreeMap<(ScopeId, CompletedTick), PendingCutBuffer>,
-    pending_cut_bytes: usize,
     rejected_sessions: BTreeSet<SessionId>,
     /// Bounded FIFO buffering cross-lane (`ReliableBulk`/`UnreliableFast`) `AppMessage`s arriving
     /// during `PeerStage::Entering` ahead of `ReliableOrdered` `WIRE_TAG_SERVER_IN_GAME_ACK`.
@@ -181,8 +156,6 @@ impl<D: TransportDriver> ClientRoom<D> {
             lifecycle: ClientLifecycle::Offline,
             scope_epochs: ScopeEpochTracker::new(),
             confirmation_cuts: ConfirmationCutTracker::new(),
-            pending_cut_parts: BTreeMap::new(),
-            pending_cut_bytes: 0,
             rejected_sessions: BTreeSet::new(),
             early_app_messages: VecDeque::new(),
             early_app_bytes: 0,
@@ -230,8 +203,6 @@ impl<D: TransportDriver> ClientRoom<D> {
         self.lifecycle = ClientLifecycle::Offline;
         self.scope_epochs = ScopeEpochTracker::new();
         self.confirmation_cuts = ConfirmationCutTracker::new();
-        self.pending_cut_parts.clear();
-        self.pending_cut_bytes = 0;
         self.early_app_messages.clear();
         self.early_app_bytes = 0;
         self.early_cuts.clear();
@@ -663,11 +634,15 @@ impl<D: TransportDriver> ClientRoom<D> {
     /// `ReliableFallback` transports (`ws://`/`wss://`, ADR-0003).
     ///
     /// Fails closed with [`SendError::NotConnected`] until server confirms [`PeerStage::InGame`]
-    /// (`TD-09`).
+    /// (`TD-09`). An unacknowledged tick can only be resent with identical bytes.
     pub fn send_input(&mut self, tick: CompletedTick, input_bytes: &[u8]) -> Result<(), SendError> {
         let session = self.session_id().ok_or(SendError::NotConnected)?;
         if self.disconnecting() || self.stage() != PeerStage::InGame {
             return Err(SendError::NotConnected);
+        }
+        let existing = self.pending_inputs.iter().find(|(t, _)| *t == tick);
+        if existing.is_some_and(|(_, bytes)| bytes != input_bytes) {
+            return Err(SendError::ConflictingInput(tick));
         }
         if input_bytes.len() > MAX_CLIENT_INPUT_PAYLOAD_BYTES {
             return Err(SendError::TooLarge {
@@ -732,13 +707,7 @@ impl<D: TransportDriver> ClientRoom<D> {
         self.driver
             .try_send(session, OutboundMessage::fast_input(payload, None))
             .map_err(|r| r.error)?;
-        // Record into bounded sliding redundancy ring (replacing if same tick, trimming oldest).
-        if let Some(pos) = self.pending_inputs.iter().position(|(t, _)| *t == tick) {
-            if let Some(entry) = self.pending_inputs.get_mut(pos) {
-                entry.1.clear();
-                entry.1.extend_from_slice(input_bytes);
-            }
-        } else {
+        if existing.is_none() {
             let pos = self.pending_inputs.partition_point(|(t, _)| *t < tick);
             self.pending_inputs
                 .insert(pos, (tick, input_bytes.to_vec()));
@@ -790,6 +759,7 @@ impl<D: TransportDriver> ClientRoom<D> {
         budget: PollBudget,
         out_events: &mut dyn ClientEvents,
     ) -> PollOutcome {
+        self.confirmation_cuts.expire(now);
         if !self.disconnecting() {
             let _ = self.flush_pending_scope_acks();
             let _ = self.flush_pending_baseline_missing(now, out_events);
@@ -976,108 +946,26 @@ impl<D: TransportDriver> ClientRoom<D> {
     /// Drops the discarded branch's payloads and rewinds its confirmation frontiers.
     pub fn rewind_confirmation_cuts(&mut self, restore_frame: BeforeFrame) {
         self.confirmation_cuts.rewind_to(restore_frame);
-        self.pending_cut_parts
-            .retain(|&(_, tick), _| tick.get() < restore_frame.get());
-        self.pending_cut_bytes = self.pending_cut_parts.values().map(|b| b.bytes).sum();
     }
-
     fn receive_cut(
         &mut self,
+        now: Timestamp,
         payload: &[u8],
         out: &mut dyn ClientEvents,
     ) -> Result<(), DecodeError> {
         let mut budget = BudgetTracker::new(self.config.decode_budget);
-        let (part, cut_gen) = super::cut::decode_header(payload, &mut budget)?;
-        let key = (part.scope, part.tick);
-        if self
-            .confirmation_cuts
-            .materialized_tick(part.scope)
-            .is_some_and(|m| part.tick <= m)
-        {
-            return Ok(());
+        let (part, generation) = super::cut::decode_header(payload, &mut budget)?;
+        if let Some(cut) = self.confirmation_cuts.receive(
+            part,
+            generation,
+            now,
+            &self.scope_epochs,
+            || super::cut::measure_entries(payload, &self.schemas),
+            || super::cut::decode_entries(payload, &self.schemas, &mut budget),
+        )? {
+            out.push(ClientRoomEvent::ConfirmationCutReady(cut));
         }
-        let mut supersede_bytes = None;
-        if let Some(buffer) = self.pending_cut_parts.get(&key) {
-            match cut_gen_cmp(cut_gen, buffer.cut_gen) {
-                core::cmp::Ordering::Less => return Ok(()),
-                core::cmp::Ordering::Equal => {
-                    if buffer.expected != part.expected_parts
-                        || buffer.epoch != part.required_structural_epoch
-                    {
-                        return Err(DecodeError::ValueOutOfRange);
-                    }
-                    if buffer.parts.contains_key(&part.part_index) {
-                        return Ok(());
-                    }
-                }
-                core::cmp::Ordering::Greater => {
-                    supersede_bytes = Some(buffer.bytes);
-                }
-            }
-        }
-        let effective_used = self
-            .pending_cut_bytes
-            .saturating_sub(supersede_bytes.unwrap_or(0));
-        let (entries, bytes) = super::cut::decode_entries(
-            payload,
-            &self.schemas,
-            &mut budget,
-            MAX_PENDING_CUT_BYTES.saturating_sub(effective_used),
-        )?;
-        if supersede_bytes.is_some() {
-            if let Some(old) = self.pending_cut_parts.remove(&key) {
-                self.pending_cut_bytes = self.pending_cut_bytes.saturating_sub(old.bytes);
-            }
-            self.confirmation_cuts.clear_pending(part.scope, part.tick);
-        }
-        let ready = self.confirmation_cuts.record_part(part, &self.scope_epochs);
-        // The tracker can reject an old tick when the per-scope window is full.
-        if ready != Some(part.tick) && !self.confirmation_cuts.is_pending(&key) {
-            return Ok(());
-        }
-        let buffer = self
-            .pending_cut_parts
-            .entry(key)
-            .or_insert_with(|| PendingCutBuffer {
-                epoch: part.required_structural_epoch,
-                cut_gen,
-                expected: part.expected_parts,
-                parts: BTreeMap::new(),
-                bytes: 0,
-            });
-        buffer.parts.insert(part.part_index, entries);
-        buffer.bytes += bytes;
-        self.pending_cut_bytes += bytes;
-        self.finish_cut(part.scope, ready, out);
         Ok(())
-    }
-
-    fn finish_cut(
-        &mut self,
-        scope: ScopeId,
-        ready: Option<CompletedTick>,
-        out: &mut dyn ClientEvents,
-    ) {
-        // Only this scope can change. Mirror both window eviction and materialization.
-        let obsolete: Vec<_> = self
-            .pending_cut_parts
-            .range((scope, CompletedTick(0))..=(scope, CompletedTick(u64::MAX)))
-            .filter_map(|(key, _)| (!self.confirmation_cuts.is_pending(key)).then_some(*key))
-            .collect();
-        for key in obsolete {
-            let Some(buffer) = self.pending_cut_parts.remove(&key) else {
-                continue;
-            };
-            self.pending_cut_bytes -= buffer.bytes;
-            if Some(key.1) == ready {
-                out.push(ClientRoomEvent::ConfirmationCutReady(ConfirmationCut {
-                    scope,
-                    tick: key.1,
-                    required_structural_epoch: buffer.epoch,
-                    entries: buffer.parts.into_values().flatten().collect(),
-                }));
-            }
-        }
     }
 
     fn handle_inbound_message(
@@ -1101,10 +989,10 @@ impl<D: TransportDriver> ClientRoom<D> {
                 ) {
                     let scope = ScopeId(scope);
                     self.scope_epochs.advance_to(scope, epoch);
-                    let ready = self
-                        .confirmation_cuts
-                        .try_materialize_scope(scope, &self.scope_epochs);
-                    self.finish_cut(scope, ready, out_events);
+                    if let Some(cut) = self.confirmation_cuts.take_ready(scope, &self.scope_epochs)
+                    {
+                        out_events.push(ClientRoomEvent::ConfirmationCutReady(cut));
+                    }
                 }
             }
             (Lane::UnreliableFast, super::WIRE_TAG_CONFIRMATION_CUT) => match self.stage() {
@@ -1119,7 +1007,7 @@ impl<D: TransportDriver> ClientRoom<D> {
                     }
                 }
                 PeerStage::InGame => {
-                    let _ = self.receive_cut(payload, out_events);
+                    let _ = self.receive_cut(now, payload, out_events);
                 }
             },
             (Lane::ReliableOrdered, WIRE_TAG_SERVER_IN_GAME_ACK) => {
@@ -1143,7 +1031,7 @@ impl<D: TransportDriver> ClientRoom<D> {
                     let mut early_cuts = core::mem::take(&mut self.early_cuts);
                     self.early_cut_bytes = 0;
                     for cut_payload in early_cuts.drain(..) {
-                        let _ = self.receive_cut(&cut_payload, out_events);
+                        let _ = self.receive_cut(now, &cut_payload, out_events);
                     }
                     self.early_cuts = early_cuts;
                 }

@@ -34,6 +34,8 @@ enum FaultKind {
     FailCapture,
     FailCaptureNth(usize),
     FailRestore,
+    WrongRestore,
+    WrongStep,
     FailStepAt(u64),
     FailDigestAt(u64),
     FailDecode,
@@ -103,6 +105,10 @@ impl RollbackBackend for ToyBackend {
             return Err("injected rescue restore fault");
         }
         self.frame = snapshot.frame;
+        if self.fault == FaultKind::WrongRestore {
+            self.fault = FaultKind::None;
+            self.frame = BeforeFrame(77);
+        }
         self.state = snapshot.state;
         Ok(())
     }
@@ -128,6 +134,10 @@ impl RollbackBackend for ToyBackend {
             .wrapping_add(sum)
             .wrapping_add(frame.get() as i64);
         self.frame = BeforeFrame(frame.get() + 1);
+        if self.fault == FaultKind::WrongStep {
+            self.fault = FaultKind::None;
+            self.frame = BeforeFrame(77);
+        }
         Ok(())
     }
 
@@ -509,6 +519,11 @@ fn codex_p0_mode_b_requires_authoritative_cut_and_mode_c_is_rejected() {
     let pred = RepeatLastInputPredictor;
     let mut sink = NoopTelemetrySink;
 
+    session.record_authoritative_cut(CompletedTick(0));
+    assert!(!session.confirm_authoritative_reconciled_with_digest(
+        CompletedTick(0),
+        reelback_core::AuthoritativeDigest::Corrected([4; 32])
+    ));
     session.submit_local_input(42).unwrap();
     let out = session
         .execute_advance(&mut backend, &pred, &mut sink)
@@ -1135,8 +1150,7 @@ fn lazy_fragment_pool_blocks_1byte_metadata_oom_and_suppresses_completed_duplica
             other => panic!("unexpected: {other:?}"),
         }
     }
-    // 1 + 64 + 128 = 193 bytes accounted per transfer -> at most 21 transfers fit in 4096 B!
-    assert!(accepted <= 21);
+    assert_eq!(accepted, 4096 / (2 + 2 * 64 + 128));
     assert!(pool.global_accounted_bytes() <= 4096);
     assert_eq!(pool.evict_expired(Timestamp::from_millis(6000)), accepted);
     assert_eq!(pool.global_accounted_bytes(), 0);
@@ -1809,6 +1823,11 @@ fn final_audit_mode_b_multi_scope_irreversible_commit_and_baseline_missing_same_
     assert!(mb_sess.record_authoritative_cut_for_scope(s_a, CompletedTick(0)));
     assert!(mb_sess.confirm_authoritative_reconciled_for_scope(s_a, CompletedTick(0), None));
     assert!(mb_sess.receive_remote_input(1, BeforeFrame(0), 77));
+    assert!(!mb_sess.confirm_authoritative_reconciled_for_scope(
+        s_a,
+        CompletedTick(0),
+        Some([55; 32])
+    ));
     mb_sess
         .execute_reconcile(&mut mb_host, &pred, &mut sink)
         .unwrap();
@@ -3647,4 +3666,164 @@ fn unit_effectful_backend_requires_explicit_effect_policy() {
         let drained = session.effects_mut().drain_confirmed(CompletedTick(0));
         assert_eq!(drained.len(), usize::from(keep));
     }
+}
+
+#[test]
+fn replay_verifies_each_boundary_before_the_next_step() {
+    for fault in [FaultKind::WrongRestore, FaultKind::WrongStep] {
+        let mut session = RollbackSession::<ToySnap, i32>::new(default_cfg(), 0).unwrap();
+        let mut backend = ToyBackend::new();
+        session.initialize_from_host(&mut backend).unwrap();
+        for i in 0..3 {
+            session.submit_local_input(i).unwrap();
+            session
+                .execute_advance(
+                    &mut backend,
+                    &RepeatLastInputPredictor,
+                    &mut NoopTelemetrySink,
+                )
+                .unwrap();
+        }
+        let before = (backend.frame, backend.state);
+        assert!(session.receive_remote_input(1, BeforeFrame(0), 7));
+        backend.fault = fault;
+        let abort = session
+            .execute_reconcile(
+                &mut backend,
+                &RepeatLastInputPredictor,
+                &mut NoopTelemetrySink,
+            )
+            .unwrap_err();
+        assert!(matches!(
+            abort.reason,
+            RollbackAbortReason::TickMismatch {
+                actual: BeforeFrame(77),
+                ..
+            }
+        ));
+        assert_eq!((backend.frame, backend.state), before);
+    }
+}
+
+#[test]
+fn fragment_admission_reserves_completion_without_allocating_absent_parts() {
+    let mut pool = LazyFragmentPool::new(
+        DecodeBudget {
+            max_per_peer_reassembly_bytes: 1256,
+            max_global_reassembly_bytes: 1256,
+            ..Default::default()
+        },
+        1000,
+    );
+    let id = SessionId::new(0, 1);
+    let now = Timestamp::ZERO;
+    let h = FragmentHeader {
+        transfer_id: 1,
+        part_idx: 1,
+        part_count: 2,
+        declared_total_bytes: 1000,
+    };
+    assert_eq!(pool.insert_fragment(id, h, &[9], now), Ok(None));
+    assert_eq!(
+        (pool.global_bytes(), pool.global_accounted_bytes()),
+        (1, 1256)
+    );
+    assert_eq!(
+        pool.insert_fragment(
+            id,
+            FragmentHeader {
+                transfer_id: 2,
+                ..h
+            },
+            &[8],
+            now
+        ),
+        Err(DecodeError::BudgetExceeded)
+    );
+    assert_eq!(
+        pool.insert_fragment(id, FragmentHeader { part_idx: 0, ..h }, &[9; 999], now),
+        Ok(Some(vec![9; 1000]))
+    );
+    assert_eq!(pool.global_accounted_bytes(), 0);
+}
+
+#[test]
+fn first_sample_slews_at_streak_one() {
+    let mut clock = ClockDilationController::new();
+    clock.required_streak = 1;
+    assert!(clock.update(1000) > 1000);
+    assert_eq!(clock.update(-1000), 1000);
+}
+
+#[test]
+fn orphan_reassignment_uses_join_frame() {
+    use reelback_core::{RelayAuthorityTable, RelayConfig};
+    let mut table = RelayAuthorityTable::new(RelayConfig::default(), PeerId(1)).unwrap();
+    let entity = EntityKey::new(NetworkEntityId::new(1).unwrap(), 0);
+    table
+        .register_entity(entity, PeerId(1), BeforeFrame(0), None, Timestamp::ZERO)
+        .unwrap();
+    table.on_peer_disconnected(PeerId(1), BeforeFrame(5));
+    let changed = table.join_peer_at(PeerId(9), BeforeFrame(80));
+    assert_eq!(changed[0].effective_tick, BeforeFrame(80));
+}
+
+#[test]
+fn event_limit_stops_before_even_inspecting_the_next_session() {
+    let mut queue = (0..100).collect();
+    let mut seen = 0;
+    let _ = reelback_core::drain_session_fenced_events(
+        &mut queue,
+        PollBudget {
+            max_events: 1,
+            ..Default::default()
+        },
+        |_| {
+            seen += 1;
+            SessionId::new(1, 1)
+        },
+        |_| 1,
+        |v| assert_eq!(v, 0),
+    );
+    assert_eq!(seen, 1);
+    assert_eq!(queue.pop_front(), Some(1));
+}
+
+#[test]
+fn transport_framing_matches_frozen_network_bytes() {
+    use reelback_core::transport_framing::{dual_limit as dual, wt};
+    let raw = wt::encode_handshake_request(3, 0x01020304, b"a").unwrap();
+    assert_eq!(raw, [0, 0, 0, 9, 1, 0, 1, 3, 1, 2, 3, 4, 97]);
+    let (tag, body, n) = wt::decode_stream_frame(&raw, 64).unwrap();
+    assert_eq!((tag, n), (wt::FRAME_TAG_HANDSHAKE_REQ, raw.len()));
+    assert_eq!(
+        wt::decode_handshake_request(body).unwrap().auth_payload,
+        b"a"
+    );
+    assert_eq!(
+        wt::encode_handshake_ok(3, 1).unwrap(),
+        [0, 0, 0, 8, 2, 0, 1, 3, 0, 0, 0, 1]
+    );
+    let ping = wt::encode_keepalive_datagram(wt::DATAGRAM_TAG_PING, 42);
+    assert_eq!(ping, [0x21, 42, 0, 0, 0, 0, 0, 0, 0]);
+    assert_eq!(
+        wt::decode_datagram(&ping),
+        Ok(wt::DecodedWtDatagram::Ping(42))
+    );
+    let raw = dual::encode_handshake_request(256, 100, b"a").unwrap();
+    assert_eq!(raw, [1, 0, 1, 0, 0, 1, 0, 0, 0, 0, 100, 97]);
+    assert_eq!(
+        dual::decode_handshake_request(&raw)
+            .unwrap()
+            .max_unreliable_payload,
+        100
+    );
+    let reason = "x".repeat(255) + "🦀";
+    assert_eq!(dual::truncate_reason(&reason).len(), 255);
+    let reject = dual::encode_handshake_reject(44, &reason);
+    let stream = wt::encode_handshake_reject(44, &reason).unwrap();
+    assert_eq!(stream[4..], reject);
+    assert!(dual::decode_handshake_response(&reject).is_ok());
+    assert!(wt::decode_handshake_response(3, &reject[1..]).is_ok());
+    assert!(wt::decode_stream_frame(&stream[..6], 512).is_err());
 }

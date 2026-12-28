@@ -19,6 +19,8 @@ pub const WIRE_TAG_ARENA_INPUT_BUNDLE: u8 = 0x61;
 pub const WIRE_TAG_ARENA_INPUT_ACK: u8 = 0x62;
 /// Fast-lane cumulative settled prefix.
 pub const WIRE_TAG_ARENA_DIGEST: u8 = 0x63;
+/// Requests a fresh input ACK for this sender and timeline epoch.
+pub const WIRE_TAG_ARENA_ACK_PING: u8 = 0x64;
 const BUNDLE_HEADER: usize = 2 + 4 + 1; // tag, sender, epoch, count
 const MAX_EARLY_PACKETS: usize = 32;
 // The digest is larger than even the largest (163-bit) InputAck.
@@ -151,8 +153,7 @@ pub struct ArenaRoom<D, B: RollbackBackend, P, E = ()> {
     peers: BTreeMap<SessionId, PeerState<B::Input>>,
     abort: Option<RollbackAbort<B::Error>>,
     deferred: Vec<ArenaRoomEvent<B::Error>>,
-    live: Vec<u8>,
-    encoded: Vec<u8>,
+    encoded: BTreeMap<BeforeFrame, Vec<u8>>,
     decoded: Vec<(BeforeFrame, B::Input)>,
     events: Vec<TransportEvent>,
 }
@@ -182,8 +183,7 @@ where
             peers: BTreeMap::new(),
             abort: None,
             deferred: Vec::new(),
-            live: Vec::new(),
-            encoded: Vec::new(),
+            encoded: BTreeMap::new(),
             decoded: Vec::new(),
             events: Vec::new(),
         }
@@ -296,14 +296,21 @@ where
         let previous_basis = self.synced_basis;
         let current_basis = self.session.basis();
         let frame = self.session.input_window_origin();
+        let adjacent = current_gen == self.synced_timeline_gen.wrapping_add(1);
         self.synced_timeline_gen = current_gen;
+        self.encoded.clear();
         self.synced_basis = current_basis;
-        let same_basis = previous_basis == current_basis;
+        let same_basis =
+            adjacent && self.session.last_reset_same_epoch() && previous_basis == current_basis;
         let mut recovery = Vec::new();
         for (&id, p) in &mut self.peers {
             match p {
                 PeerState::Bound(p) => {
-                    recovery.extend(p.recovery_inputs.drain(..).map(|packet| (id, packet)));
+                    if same_basis || previous_basis != current_basis {
+                        recovery.extend(p.recovery_inputs.drain(..).map(|packet| (id, packet)));
+                    } else {
+                        p.recovery_inputs.clear();
+                    }
                     p.samples.clear();
                     p.future.retain(|&f, _| same_basis && f >= frame);
                     let cursor = p.ack.last_sent_reliable;
@@ -349,23 +356,6 @@ where
         B: crate::PortableCheckpoint<Error = Err> + RollbackBackend<Error = Err>,
     {
         self.sync_session_timeline();
-        let status = self.session.status();
-        if matches!(
-            status,
-            SessionStatus::Halted | SessionStatus::Poisoned | SessionStatus::Closed
-        ) {
-            return Err(RollbackAbort::clean(
-                crate::RollbackAbortReason::InvalidStatus(status),
-            ));
-        }
-        if status == SessionStatus::Synchronizing
-            && self.session.input_delay() > 0
-            && matches!(delay, crate::CheckpointDelayPolicy::NoLocalSeed)
-        {
-            return Err(RollbackAbort::clean(
-                crate::RollbackAbortReason::InvalidBridgeInputs,
-            ));
-        }
         let frame = self
             .session
             .apply_portable_checkpoint(backend, bytes, anchor, delay, telemetry)?;
@@ -677,6 +667,9 @@ where
                 }
                 Self::send_ack(&self.session, &mut self.driver, id, player, epoch, out);
             }
+            WIRE_TAG_ARENA_ACK_PING if rest == epoch.to_le_bytes() => {
+                Self::send_ack(&self.session, &mut self.driver, id, peer.player, epoch, out);
+            }
             WIRE_TAG_ARENA_INPUT_ACK => {
                 let Some((origin, rest)) = rest.split_first_chunk() else {
                     return;
@@ -786,6 +779,7 @@ where
         now: Timestamp,
         telemetry: &mut T,
     ) -> Result<AdvanceOutcome, ArenaRoomError> {
+        self.sync_session_timeline();
         if let Err(abort) = self.session.require_plain_api() {
             self.abort.get_or_insert(abort);
             return Err(ArenaRoomError::RollbackAborted);
@@ -877,7 +871,22 @@ where
             .ok_or(ArenaRoomError::Submit(SubmitInputError::FrameOverflow))?;
         let history = self.session.local_sent_history();
         let existing = history.get(&target);
-        encode_input(existing.unwrap_or(&local_input), &mut self.live)?;
+        // Only frozen frames enter the cache. Failed preflight leaves new samples editable.
+        self.encoded.retain(|frame, _| history.contains_key(frame));
+        for (&frame, input) in history {
+            if let alloc::collections::btree_map::Entry::Vacant(slot) = self.encoded.entry(frame) {
+                let mut bytes = Vec::new();
+                encode_input(input, &mut bytes)?;
+                slot.insert(bytes);
+            }
+        }
+        let mut live = Vec::new();
+        let live_len = if let Some(bytes) = self.encoded.get(&target) {
+            bytes.len()
+        } else {
+            encode_input(&local_input, &mut live)?;
+            live.len()
+        };
         let epoch = self.timeline_epoch();
         let origin = self.session.input_window_origin();
         let mut destinations = Vec::new();
@@ -918,37 +927,44 @@ where
             };
             let mut has_unacked = target_needs_send;
             if target_needs_send {
-                check_mtu(BUNDLE_HEADER + 10 + self.live.len(), mtu)?;
+                check_mtu(BUNDLE_HEADER + 10 + live_len, mtu)?;
             }
-            // MTU may have shrunk since these inputs were recorded. Skip ACKed gaps
-            // and frames already handed to a reliable transport.
-            for (&frame, input) in history.range(start..) {
+            let mut probe = false;
+            for (&frame, bytes) in self.encoded.range(start..) {
                 if frame != target && !peer.ack.is_acked(floor, frame) {
                     has_unacked = true;
-                    encode_input(input, &mut self.encoded)?;
-                    check_mtu(BUNDLE_HEADER + 10 + self.encoded.len(), mtu)?;
+                    let required = BUNDLE_HEADER + 10 + bytes.len();
+                    if is_reliable_fallback {
+                        check_mtu(required, mtu)?
+                    } else if required > mtu {
+                        probe = true;
+                        break;
+                    }
                 }
             }
             if !is_reliable_fallback && !has_unacked {
                 continue;
             }
-            destinations.push((id, peer, caps, mtu));
+            destinations.push((id, peer, caps, mtu, probe));
         }
         if existing.is_none() {
             self.session
                 .submit_local_input(local_input)
                 .map_err(ArenaRoomError::Submit)?;
+            self.encoded.insert(target, live);
+            self.encoded
+                .retain(|f, _| self.session.local_sent_history().contains_key(f));
         }
         let mut frames = Vec::new();
         let sender = self.session.config().local_player as u8;
-        for (id, peer, caps, mtu) in destinations {
+        for (id, peer, caps, mtu, probe) in destinations {
             // On `ReliableFallback`, drain all unsent frames (including seeded `initial_input_delay`
             // / `increase_input_delay` frames) so TCP peers never lag permanently by `input_delay`.
             let is_reliable_fallback = caps.unreliable == UnreliableCapability::ReliableFallback;
             loop {
                 // The frame prefix is the lower bound for variable-length codecs. Check actual lengths below.
                 pack_adaptive_input_bundle_into(
-                    self.session.local_sent_history(),
+                    &self.encoded,
                     self.session.input_window_origin(),
                     &peer.ack,
                     &caps,
@@ -960,17 +976,11 @@ where
                     },
                     &mut frames,
                 );
+                frames.retain(|(_, bytes)| BUNDLE_HEADER + 10 + bytes.len() <= mtu);
                 if frames.is_empty() {
                     break;
                 }
-                let (packet, last) = encode_bundle(
-                    sender,
-                    epoch,
-                    &frames,
-                    mtu,
-                    &mut self.live,
-                    &mut self.encoded,
-                )?;
+                let (packet, last) = encode_bundle(sender, epoch, &frames, mtu)?;
                 self.driver
                     .try_send(id, OutboundMessage::fast_input(packet, None))
                     .map_err(|r| ArenaRoomError::Send(r.error))?;
@@ -979,6 +989,14 @@ where
                 } else {
                     break;
                 }
+            }
+            if probe {
+                // Send live data first so a full queue cannot starve short inputs.
+                let mut ping = vec![WIRE_TAG_ARENA_ACK_PING, sender];
+                ping.extend_from_slice(&epoch.to_le_bytes());
+                let _ = self
+                    .driver
+                    .try_send(id, OutboundMessage::fast_input(ping, None));
             }
         }
         // execute_advance invokes execute_reconcile first and preserves its replay count.
@@ -1056,20 +1074,18 @@ fn check_mtu(actual: usize, maximum: usize) -> Result<(), ArenaRoomError> {
     Ok(())
 }
 
-fn encode_bundle<I: InputCodec<I>>(
+fn encode_bundle(
     sender: u8,
     epoch: u32,
-    frames: &[(BeforeFrame, &I)],
+    frames: &[(BeforeFrame, &Vec<u8>)],
     mtu: usize,
-    live: &mut Vec<u8>,
-    encoded: &mut Vec<u8>,
 ) -> Result<(Vec<u8>, BeforeFrame), ArenaRoomError> {
     // Reserve space for the live frame before adding redundant gaps. If only
     // one fits, prefer the oldest missing input so lockstep can make progress.
-    let (&(newest, input), frames) = frames
+    let (&(newest, live), frames) = frames
         .split_last()
         .ok_or(ArenaRoomError::Encode(EncodeError::ValueOutOfRange))?;
-    let live_len = encode_input(input, live)?;
+    let live_len = live.len() as u16;
     check_mtu(BUNDLE_HEADER + 10 + live.len(), mtu)?;
     let mut bytes =
         Vec::with_capacity(mtu.min(BUNDLE_HEADER + (frames.len() + 1) * (10 + live.len())));
@@ -1079,8 +1095,8 @@ fn encode_bundle<I: InputCodec<I>>(
     let mut count = 0u8;
 
     let mut last = newest;
-    for &(frame, input) in frames {
-        let len = encode_input(input, encoded)?;
+    for &(frame, encoded) in frames {
+        let len = encoded.len() as u16;
         let actual = bytes.len() + 10 + encoded.len();
         if count > 0 && actual + 10 + live.len() > mtu {
             break;

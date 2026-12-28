@@ -387,6 +387,10 @@ fn enum_ordinals_and_custom_discriminants_obey_both_gates() {
     assert_eq!(Single::from_wire_u32(0), Some(Single::Only));
     assert_eq!(Single::from_wire_u32(1), None);
     assert_eq!(Mode::REELBACK_ENUM_MAX, 2);
+    assert_eq!(
+        Mode::REELBACK_ENUM_SEMANTIC_TAG,
+        "Idle=0;Moving=1;Waiting=2;"
+    );
     for (raw, value) in [(0, Mode::Idle), (1, Mode::Moving), (2, Mode::Waiting)] {
         assert_eq!(u32::from(value), raw);
         assert_eq!(Mode::try_from(raw), Ok(value));
@@ -414,10 +418,22 @@ fn enum_ordinals_and_custom_discriminants_obey_both_gates() {
     struct Pair {
         #[reelback(enum_u32, residual_bits = 3, view = "owner")]
         mode: Mode,
-        #[reelback(enum_u32(max = LIMIT + 1))]
+        #[net(enum_u32(max = LIMIT + 1, tag = "sparse.v1"))]
+        code: Sparse,
+    }
+    #[derive(Replicate)]
+    #[reelback(name = "Pair")]
+    struct Remapped {
+        #[reelback(enum_u32, residual_bits = 3, view = "owner")]
+        mode: Mode,
+        #[net(enum_u32(max = 2, tag = "sparse.v2"))]
         code: Sparse,
     }
     let schema = Pair::component_schema().unwrap();
+    assert_ne!(
+        schema.fingerprint(),
+        Remapped::component_schema().unwrap().fingerprint()
+    );
     let field = schema.fields()[0];
     assert_eq!(field.kind, FieldKind::BoundedU32 { min: 0, max: 2 });
     assert_eq!(field.residual_bits, 3);
@@ -825,4 +841,30 @@ fn enum_order_is_part_of_component_and_handshake_identity() {
         A::component_schema().unwrap().fingerprint(),
         B::component_schema().unwrap().fingerprint()
     );
+}
+
+#[test]
+fn enum_codegen_avoids_caller_bindings_and_primitive_aliases() {
+    #[allow(non_upper_case_globals)]
+    const raw: u32 = 99;
+    #[allow(non_upper_case_globals)]
+    const value: u32 = 42;
+    #[allow(non_camel_case_types)]
+    type str = u8;
+    #[derive(Clone, Copy, ReplicateEnum)]
+    enum Direction {
+        Left,
+        Right,
+    }
+    #[derive(Replicate)]
+    struct Input {
+        #[net(enum_u32)]
+        __reelback_f0: Direction,
+    }
+    let words = [1];
+    assert!(matches!(
+        Input::decode_shadow(&words).unwrap().__reelback_f0,
+        Direction::Right
+    ));
+    assert_eq!(raw - value, 57 as str as u32);
 }

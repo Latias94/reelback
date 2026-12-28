@@ -109,8 +109,15 @@ impl ParsedField<'_> {
         let name = &self.wire_name;
         let residual = self.residual_bits;
         let ty = self.value_type;
-        let tag = matches!(self.kind, ParsedFieldKind::EnumU32 { max: None })
-            .then(|| quote!(.with_semantic_tag(<#ty as #wire::ReplicatedEnum>::VARIANT_SIGNATURE)));
+        let tag = match &self.kind {
+            ParsedFieldKind::EnumU32 {
+                tag: Some(hash), ..
+            } => quote!(.with_semantic_tag(#hash)),
+            ParsedFieldKind::EnumU32 { .. } => {
+                quote!(.with_semantic_tag(<#ty as #wire::ReplicatedEnum>::VARIANT_SIGNATURE))
+            }
+            _ => TokenStream::new(),
+        };
         let desc = |name: &str| {
             quote! {
                 #wire::FieldDesc::new(#name, #kind).with_view(#view).with_residual_bits(#residual) #tag
@@ -195,7 +202,7 @@ impl ParsedField<'_> {
 
     fn absent_words(&self, wire: &syn::Path, width: usize) -> TokenStream {
         let enum_zero_check = match &self.kind {
-            ParsedFieldKind::EnumU32 { max: Some(_) } => {
+            ParsedFieldKind::EnumU32 { max: Some(_), .. } => {
                 let ty = self.value_type;
                 quote! {
                     <#ty as ::core::convert::TryFrom<::core::primitive::u32>>::try_from(0u32)

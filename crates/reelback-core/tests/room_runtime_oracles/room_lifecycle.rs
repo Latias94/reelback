@@ -1902,6 +1902,7 @@ struct ScriptedRoomDriver {
     limits: PayloadLimits,
     fail_reliable_with: Option<SendError>,
     fail_fast_with: Option<SendError>,
+    fast_limit: Option<usize>,
 }
 
 impl Default for ScriptedRoomDriver {
@@ -1915,6 +1916,7 @@ impl Default for ScriptedRoomDriver {
             limits: PayloadLimits::default(),
             fail_reliable_with: None,
             fail_fast_with: None,
+            fast_limit: None,
         }
     }
 }
@@ -1946,6 +1948,16 @@ impl TransportDriver for ScriptedRoomDriver {
             return Err(RejectedMessage {
                 message,
                 error: err,
+            });
+        }
+        if message.lane == Lane::UnreliableFast
+            && self
+                .fast_limit
+                .is_some_and(|limit| self.staged_outbound.len() >= limit)
+        {
+            return Err(RejectedMessage {
+                message,
+                error: SendError::WouldBlock,
             });
         }
         if message.lane == Lane::UnreliableFast

@@ -727,3 +727,77 @@ fn schema_names_optional_references_and_signed_extreme() {
         u64::MAX
     );
 }
+
+#[test]
+fn mask_width_boundaries_match_profiled_bytes() {
+    use reelback_wire::{
+        FieldBitStats, encode_component_delta_profiled, encode_component_full_profiled,
+    };
+    const INVALID: &[FieldDesc] = &[FieldDesc::new("x", FieldKind::Bool).with_view(ViewMask::NONE)];
+    assert!(matches!(
+        ComponentSchema::new("Invalid", 1, INVALID),
+        Err(EncodeError::InvalidSchema)
+    ));
+    for n in [30, 31, 62, 63, 64] {
+        let fields = (0..n)
+            .map(|i| FieldDesc::new(Box::leak(i.to_string().into_boxed_str()), FieldKind::Bool))
+            .collect::<Vec<_>>()
+            .leak();
+        let schema = ComponentSchema::new("Edges", 1, fields).unwrap();
+        let base = vec![0; n];
+        let current = vec![1; n];
+        let v = ViewMask::ALL;
+        for mode in [None, Some(false), Some(true)] {
+            let mut a = [0; 32];
+            let mut b = [0; 32];
+            let mut stats = FieldBitStats::new();
+            let mut plain = BitWriter::new(&mut a);
+            let mut profiled = BitWriter::new(&mut b);
+            if let Some(residual) = mode {
+                assert!(
+                    encode_component_delta(&schema, &base, &current, v, v, residual, &mut plain)
+                        .unwrap()
+                );
+                assert_eq!(
+                    encode_component_delta_profiled(
+                        &schema,
+                        &base,
+                        &current,
+                        v,
+                        v,
+                        residual,
+                        &mut profiled,
+                        &mut stats
+                    )
+                    .unwrap(),
+                    u64::MAX >> (64 - n)
+                );
+            } else {
+                encode_component_full(&schema, &current, v, &mut plain).unwrap();
+                encode_component_full_profiled(&schema, &current, v, &mut profiled, &mut stats)
+                    .unwrap();
+            }
+            assert_eq!(stats.total_bits(), plain.bits_written() as u64);
+            assert_eq!(plain.finish(), profiled.finish());
+            assert_eq!(a, b);
+        }
+    }
+}
+#[cfg(feature = "verim")]
+#[test]
+fn strict_quantizers_reject_clipping() {
+    use reelback_wire::quant::verim_codec::*;
+    for x in [-2.0, 2.0] {
+        assert_eq!(try_quantize_unit_f32(x), Err(EncodeError::ValueOutOfRange));
+        assert_eq!(
+            try_quantize_bounded_f32(x, -1., 1., 8),
+            Err(EncodeError::ValueOutOfRange)
+        );
+        assert_eq!(quantize_unit_f32(x), quantize_unit_f32(x.signum()));
+        assert_eq!(
+            quantize_bounded_f32(x, -1., 1., 8),
+            quantize_bounded_f32(x.signum(), -1., 1., 8)
+        );
+    }
+    assert_eq!(dequantize_bounded_f32(0, -0., 1., 8).unwrap().to_bits(), 0);
+}

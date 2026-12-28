@@ -97,7 +97,24 @@ impl PredictedEntityController {
         predicted: &PredictedPose,
         authoritative: &PredictedPose,
     ) -> PredictedCorrectionResult {
-        let plan = self.classify(predicted, authoritative, false, false);
+        self.evaluate_authoritative_with_sleep(auth_tick, predicted, authoritative, false, false)
+    }
+    /// Compares poses and sleep transitions for a completed tick.
+    #[must_use]
+    pub fn evaluate_authoritative_with_sleep(
+        &mut self,
+        auth_tick: CompletedTick,
+        predicted: &PredictedPose,
+        authoritative: &PredictedPose,
+        local_sleeping: bool,
+        authoritative_sleeping: bool,
+    ) -> PredictedCorrectionResult {
+        let plan = self.classify(
+            predicted,
+            authoritative,
+            local_sleeping,
+            authoritative_sleeping,
+        );
         match self.commit_correction(auth_tick, plan) {
             CorrectionOutcome::Applied(r) => r,
             _ => PredictedCorrectionResult {

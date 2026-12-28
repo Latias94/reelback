@@ -59,12 +59,7 @@ pub(super) fn encode_parts(
         let schema = schemas
             .get(component)
             .ok_or(ReplicationError::UnknownSchema(component))?;
-        let (words, latest_tick) = shadow
-            .latest_words_and_tick(entity, component)
-            .ok_or(ReplicationError::MissingShadowEntry)?;
-        if latest_tick > tick {
-            return Err(ReplicationError::MissingShadowEntry);
-        }
+        let (_, _, words) = shadow.resolve_for_tick(entity, component, tick, None)?;
         encoded.resize((schema.max_full_bits() as usize).div_ceil(8), 0);
         let mut writer = BitWriter::new(&mut encoded);
         encode_component_full(schema, words, view, &mut writer)?;
@@ -138,24 +133,33 @@ pub(super) fn decode_header(
 }
 
 /// Charge both wire bytes and expanded projections so sparse views cannot evade the cap.
-pub(super) fn decode_entries(
+pub(super) fn measure_entries(bytes: &[u8], schemas: &SchemaTable) -> Result<usize, DecodeError> {
+    let mut charge = bytes.len();
+    visit_entries(bytes, schemas, |_, _, _, schema, _| {
+        charge = charge.saturating_add(
+            size_of::<ConfirmationCutEntry>() + schema.word_count() * size_of::<u32>(),
+        );
+        Ok(())
+    })?;
+    Ok(charge)
+}
+
+fn visit_entries(
     bytes: &[u8],
     schemas: &SchemaTable,
-    budget: &mut BudgetTracker,
-    available: usize,
-) -> Result<(Vec<ConfirmationCutEntry>, usize), DecodeError> {
+    mut visit: impl FnMut(
+        EntityKey,
+        ComponentId,
+        ViewMask,
+        &reelback_wire::ComponentSchema,
+        &[u8],
+    ) -> Result<(), DecodeError>,
+) -> Result<(), DecodeError> {
     let count = usize::from(read_u16_le(bytes, 23)?);
     let mut rest = bytes.get(HEADER..).ok_or(DecodeError::UnexpectedEof)?;
     if count > rest.len() / RECORD {
         return Err(DecodeError::UnexpectedEof);
     }
-    let mut charge = bytes
-        .len()
-        .saturating_add(count * size_of::<ConfirmationCutEntry>());
-    if charge > available {
-        return Err(DecodeError::BudgetExceeded);
-    }
-    let mut entries = Vec::with_capacity(count);
     for _ in 0..count {
         let (prefix, tail) = rest
             .split_at_checked(RECORD)
@@ -170,10 +174,22 @@ pub(super) fn decode_entries(
             .split_at_checked(len)
             .ok_or(DecodeError::UnexpectedEof)?;
         let schema = schemas.get(component).ok_or(DecodeError::SchemaMismatch)?;
-        charge = charge.saturating_add(schema.word_count() * size_of::<u32>());
-        if charge > available {
-            return Err(DecodeError::BudgetExceeded);
-        }
+        visit(entity, component, view, schema, data)?;
+        rest = next;
+    }
+    if !rest.is_empty() {
+        return Err(DecodeError::TrailingData);
+    }
+    Ok(())
+}
+
+pub(super) fn decode_entries(
+    bytes: &[u8],
+    schemas: &SchemaTable,
+    budget: &mut BudgetTracker,
+) -> Result<Vec<ConfirmationCutEntry>, DecodeError> {
+    let mut entries = Vec::with_capacity(usize::from(read_u16_le(bytes, 23)?));
+    visit_entries(bytes, schemas, |entity, component, view, schema, data| {
         let mut words = vec![0; schema.word_count()];
         let mut reader = BitReader::new(data);
         // The wire codec charges one record and all visible fields to this shared budget.
@@ -189,10 +205,7 @@ pub(super) fn decode_entries(
             view,
             words,
         });
-        rest = next;
-    }
-    if !rest.is_empty() {
-        return Err(DecodeError::TrailingData);
-    }
-    Ok((entries, charge))
+        Ok(())
+    })?;
+    Ok(entries)
 }

@@ -24,6 +24,29 @@ type StepFn<B, E> = fn(
     &[<B as RollbackBackend>::Input],
     &mut StepContext<'_, E>,
 ) -> Result<(), <B as RollbackBackend>::Error>;
+fn verify_boundary<B: RollbackBackend>(
+    backend: &B,
+    expected: BeforeFrame,
+) -> Result<(), RollbackAbortReason<B::Error>> {
+    let actual = backend.tick().map_err(RollbackAbortReason::Backend)?;
+    if actual != expected {
+        return Err(RollbackAbortReason::TickMismatch { expected, actual });
+    }
+    Ok(())
+}
+fn verified_step<B: RollbackBackend, E>(
+    step: StepFn<B, E>,
+    backend: &mut B,
+    frame: BeforeFrame,
+    inputs: &[B::Input],
+    context: &mut StepContext<'_, E>,
+) -> Result<(), RollbackAbortReason<B::Error>> {
+    let next = frame
+        .checked_add(1)
+        .ok_or(RollbackAbortReason::FrameOverflow)?;
+    step(backend, frame, inputs, context).map_err(RollbackAbortReason::Backend)?;
+    verify_boundary(backend, next)
+}
 fn plain_step<B: RollbackBackend, E>(
     backend: &mut B,
     f: BeforeFrame,
@@ -189,6 +212,7 @@ pub struct RollbackSession<S, I, E = ()> {
     frontier: VerificationFrontier,
     basis: ChecksumBasis,
     timeline_generation: u64,
+    last_reset_same_epoch: bool,
     settled_log: SettledPrefixLog,
     effectful_active: bool,
     effects: ConfirmedEffectQueue<E>,
@@ -235,6 +259,7 @@ impl<S, I: Clone + PartialEq, E> RollbackSession<S, I, E> {
             frontier: VerificationFrontier::default(),
             basis: ChecksumBasis::new(config.match_seed, BeforeFrame::ZERO),
             timeline_generation: 0,
+            last_reset_same_epoch: false,
             settled_log: SettledPrefixLog::new(config.settled_log_capacity),
             effectful_active: false,
             effects: ConfirmedEffectQueue::new(),
@@ -493,6 +518,15 @@ impl<S, I: Clone + PartialEq, E> RollbackSession<S, I, E> {
         tick: CompletedTick,
         reconciled_digest: Option<[u8; 32]>,
     ) -> bool {
+        // A received projection alone is not evidence of a simulated, valid local step.
+        if self.current_frame == BeforeFrame::ZERO
+            || tick.get() >= self.current_frame.get()
+            || self
+                .pending_rollback_frame()
+                .is_some_and(|f| f.get() <= tick.get())
+        {
+            return false;
+        }
         if self.config.mode != SessionMode::AuthoritativeState
             || !matches!(
                 self.status,
@@ -824,19 +858,9 @@ impl<S, I: Clone + PartialEq, E> RollbackSession<S, I, E> {
             )));
         }
 
-        let live_tick = match backend.tick() {
-            Ok(t) => t,
-            Err(e) => {
-                self.effects.discard_staged();
-                return Err(RollbackAbort::clean(RollbackAbortReason::Backend(e)));
-            }
-        };
-        if live_tick != self.current_frame {
+        if let Err(reason) = verify_boundary(backend, self.current_frame) {
             self.effects.discard_staged();
-            return Err(RollbackAbort::clean(RollbackAbortReason::TickMismatch {
-                expected: self.current_frame,
-                actual: live_tick,
-            }));
+            return Err(RollbackAbort::clean(reason));
         }
 
         let mut required = self.pending_rollback_frame();
@@ -975,15 +999,13 @@ impl<S, I: Clone + PartialEq, E> RollbackSession<S, I, E> {
                 }
             }
         };
-        if let Err(err) = restore_res {
+        if let Err(err) = restore_res
+            .map_err(RollbackAbortReason::Backend)
+            .and_then(|()| verify_boundary(backend, restore_frame))
+        {
             self.reconcile_inputs_scratch = reconcile_inputs;
             self.staged_preds_scratch = staged_preds;
-            return Err(self.abort_with_rescue(
-                backend,
-                telemetry,
-                RollbackAbortReason::Backend(err),
-                Vec::new(),
-            ));
+            return Err(self.abort_with_rescue(backend, telemetry, err, Vec::new()));
         }
 
         // Step 3: Stage replay captures and digests across `[restore_frame .. current_frame)`.
@@ -994,21 +1016,10 @@ impl<S, I: Clone + PartialEq, E> RollbackSession<S, I, E> {
 
         if let Some((_, tick, correction)) = patch.as_mut() {
             let result = (|| {
-                let verify = |backend: &B| {
-                    let actual = backend.tick().map_err(RollbackAbortReason::Backend)?;
-                    if actual != restore_frame {
-                        return Err(RollbackAbortReason::TickMismatch {
-                            expected: restore_frame,
-                            actual,
-                        });
-                    }
-                    Ok(())
-                };
-                verify(backend)?;
                 correction
                     .apply_after_step(*tick, backend)
                     .map_err(RollbackAbortReason::Backend)?;
-                verify(backend)?;
+                verify_boundary(backend, restore_frame)?;
                 if self.should_digest_tick(*tick) {
                     staged_digests.push((
                         *tick,
@@ -1066,7 +1077,8 @@ impl<S, I: Clone + PartialEq, E> RollbackSession<S, I, E> {
             };
 
             self.effectful_active |= EFFECTFUL;
-            if let Err(err) = step(
+            if let Err(err) = verified_step(
+                step,
                 backend,
                 f,
                 row,
@@ -1079,12 +1091,7 @@ impl<S, I: Clone + PartialEq, E> RollbackSession<S, I, E> {
                 self.reconcile_inputs_scratch = reconcile_inputs;
                 self.staged_preds_scratch = staged_preds;
                 self.staged_digests_scratch = staged_digests;
-                return Err(self.abort_with_rescue(
-                    backend,
-                    telemetry,
-                    RollbackAbortReason::Backend(err),
-                    staged_snaps,
-                ));
+                return Err(self.abort_with_rescue(backend, telemetry, err, staged_snaps));
             }
 
             let completed_tick = f.after_step();
@@ -1104,35 +1111,6 @@ impl<S, I: Clone + PartialEq, E> RollbackSession<S, I, E> {
                     }
                 };
                 staged_digests.push((completed_tick, digest));
-            }
-        }
-
-        match backend.tick() {
-            Ok(end_tick) if end_tick == self.current_frame => {}
-            Ok(actual) => {
-                self.reconcile_inputs_scratch = reconcile_inputs;
-                self.staged_preds_scratch = staged_preds;
-                self.staged_digests_scratch = staged_digests;
-                return Err(self.abort_with_rescue(
-                    backend,
-                    telemetry,
-                    RollbackAbortReason::TickMismatch {
-                        expected: self.current_frame,
-                        actual,
-                    },
-                    staged_snaps,
-                ));
-            }
-            Err(err) => {
-                self.reconcile_inputs_scratch = reconcile_inputs;
-                self.staged_preds_scratch = staged_preds;
-                self.staged_digests_scratch = staged_digests;
-                return Err(self.abort_with_rescue(
-                    backend,
-                    telemetry,
-                    RollbackAbortReason::Backend(err),
-                    staged_snaps,
-                ));
             }
         }
 
@@ -1319,15 +1297,7 @@ impl<S, I: Clone + PartialEq, E> RollbackSession<S, I, E> {
             return Err(RollbackAbort::clean(RollbackAbortReason::FrameOverflow));
         };
 
-        let live_tick = backend
-            .tick()
-            .map_err(|e| RollbackAbort::clean(RollbackAbortReason::Backend(e)))?;
-        if live_tick != frame {
-            return Err(RollbackAbort::clean(RollbackAbortReason::TickMismatch {
-                expected: frame,
-                actual: live_tick,
-            }));
-        }
+        verify_boundary(backend, frame).map_err(RollbackAbort::clean)?;
 
         // Pre-resolve inputs WITHOUT mutating `predicted_used` before commit (reusing scratch).
         let mut frame_inputs = core::mem::take(&mut self.frame_inputs_scratch);
@@ -1366,7 +1336,8 @@ impl<S, I: Clone + PartialEq, E> RollbackSession<S, I, E> {
         }
 
         self.effectful_active |= EFFECTFUL;
-        if let Err(err) = step(
+        if let Err(err) = verified_step(
+            step,
             backend,
             frame,
             &frame_inputs,
@@ -1378,39 +1349,7 @@ impl<S, I: Clone + PartialEq, E> RollbackSession<S, I, E> {
         ) {
             self.frame_inputs_scratch = frame_inputs;
             self.staged_preds_scratch = staged_preds;
-            return Err(self.abort_with_rescue(
-                backend,
-                telemetry,
-                RollbackAbortReason::Backend(err),
-                Vec::new(),
-            ));
-        }
-
-        match backend.tick() {
-            Ok(actual) if actual == next_frame => {}
-            Ok(actual) => {
-                self.frame_inputs_scratch = frame_inputs;
-                self.staged_preds_scratch = staged_preds;
-                return Err(self.abort_with_rescue(
-                    backend,
-                    telemetry,
-                    RollbackAbortReason::TickMismatch {
-                        expected: next_frame,
-                        actual,
-                    },
-                    Vec::new(),
-                ));
-            }
-            Err(err) => {
-                self.frame_inputs_scratch = frame_inputs;
-                self.staged_preds_scratch = staged_preds;
-                return Err(self.abort_with_rescue(
-                    backend,
-                    telemetry,
-                    RollbackAbortReason::Backend(err),
-                    Vec::new(),
-                ));
-            }
+            return Err(self.abort_with_rescue(backend, telemetry, err, Vec::new()));
         }
 
         let completed_tick = frame.after_step();
@@ -1444,7 +1383,7 @@ impl<S, I: Clone + PartialEq, E> RollbackSession<S, I, E> {
         self.frame_inputs_scratch = frame_inputs;
         self.staged_preds_scratch = staged_preds;
         if let Some(d) = digest {
-            self.speculative_digests.insert(completed_tick, d);
+            self.speculative_digests.entry(completed_tick).or_insert(d);
         }
         self.current_frame = next_frame;
         self.try_advance_committed();
@@ -2041,6 +1980,10 @@ impl<S, I: Clone + PartialEq, E> RollbackSession<S, I, E> {
             .committed
             .or_else(|| self.floor_frame.checked_sub(1).map(BeforeFrame::after_step))
     }
+    pub(crate) const fn last_reset_same_epoch(&self) -> bool {
+        self.last_reset_same_epoch
+    }
+
     fn reset_timeline(
         &mut self,
         start: BeforeFrame,
@@ -2049,6 +1992,7 @@ impl<S, I: Clone + PartialEq, E> RollbackSession<S, I, E> {
         same_epoch: bool,
     ) {
         self.timeline_generation = self.timeline_generation.wrapping_add(1);
+        self.last_reset_same_epoch = same_epoch;
         let confirmed = self.confirmed_effect_horizon();
         self.current_frame = start;
         self.floor_frame = start;

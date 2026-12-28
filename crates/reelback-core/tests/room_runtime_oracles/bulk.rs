@@ -7,6 +7,7 @@ use reelback_core::{
 fn checkpoint_retries_and_reassembles_final_chunk_first() {
     let config = BulkChunkConfig::from_payload_limits(PayloadLimits {
         max_reliable_message: 256 * 1024,
+        preferred_bulk_chunk: 256 * 1024,
         ..Default::default()
     });
     assert_eq!(config, BulkChunkConfig::default());
@@ -163,4 +164,24 @@ fn rejects_bad_geometry_conflicts_and_excess_reservations_without_poisoning_prog
     rx.ingest(first).unwrap();
     rx.clear();
     assert_eq!((rx.active_transfers(), rx.buffered_bytes()), (0, 0));
+}
+
+#[test]
+fn sender_validates_total_and_preferred_chunk_before_start() {
+    let mut config = BulkChunkConfig::from_payload_limits(PayloadLimits {
+        preferred_bulk_chunk: 512,
+        ..Default::default()
+    });
+    assert_eq!(config.max_chunk_wire_bytes, 512);
+    config.max_reassembled_bytes = 2;
+    assert!(matches!(
+        BulkChunkSender::with_config(1, b"abc", config),
+        Err(BulkError::PayloadTooLarge { actual: 3, max: 2 })
+    ));
+    assert_eq!(
+        BulkChunkSender::with_config(1, b"ab", config)
+            .unwrap()
+            .total_chunks(),
+        1
+    );
 }

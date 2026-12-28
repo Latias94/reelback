@@ -5,7 +5,8 @@ use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::vec;
 use alloc::vec::Vec;
 
-use reelback_wire::ViewMask;
+use crate::{ConfirmationCut, ConfirmationCutEntry, Timestamp};
+use reelback_wire::{DecodeError, ViewMask};
 
 use crate::identity::{EntityKey, PeerId, ScopeId};
 use crate::timeline::{BeforeFrame, CompletedTick};
@@ -62,8 +63,16 @@ pub struct ConfirmationCutPart {
     pub expected_parts: u8,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+type CutKey = (ScopeId, CompletedTick);
+type Arrival = (Timestamp, u64, CutKey);
+const MAX_PENDING_CUT_BYTES: usize = 2 * 1024 * 1024;
+const CUT_TTL_US: u64 = 30_000_000;
+#[derive(Debug, Clone)]
 struct PendingCut {
+    arrival: Arrival,
+    generation: u32,
+    parts: BTreeMap<u8, Vec<ConfirmationCutEntry>>,
+    bytes: usize,
     required_structural_epoch: u32,
     expected_parts: u8,
     received_mask: u64,
@@ -91,7 +100,11 @@ const MAX_PENDING_CUTS_PER_SCOPE: usize = 32;
 /// or unrelated scopes on Lane 2 HOL delays, automatically pruning superseded older ticks (ADR-0004).
 #[derive(Debug, Default, Clone)]
 pub struct ConfirmationCutTracker {
-    pending: BTreeMap<(ScopeId, CompletedTick), PendingCut>,
+    pending: BTreeMap<CutKey, PendingCut>,
+    incomplete: BTreeSet<Arrival>,
+    waiting: BTreeSet<Arrival>,
+    bytes: usize,
+    serial: u64,
     materialized: BTreeMap<ScopeId, CompletedTick>,
 }
 
@@ -101,6 +114,10 @@ impl ConfirmationCutTracker {
     pub const fn new() -> Self {
         Self {
             pending: BTreeMap::new(),
+            incomplete: BTreeSet::new(),
+            waiting: BTreeSet::new(),
+            bytes: 0,
+            serial: 0,
             materialized: BTreeMap::new(),
         }
     }
@@ -112,102 +129,172 @@ impl ConfirmationCutTracker {
         self.pending.len()
     }
 
-    pub(crate) fn is_pending(&self, key: &(ScopeId, CompletedTick)) -> bool {
-        self.pending.contains_key(key)
+    fn remove(&mut self, key: CutKey) -> Option<PendingCut> {
+        let cut = self.pending.remove(&key)?;
+        self.incomplete.remove(&cut.arrival);
+        self.waiting.remove(&cut.arrival);
+        self.bytes -= cut.bytes;
+        Some(cut)
     }
 
-    pub(crate) fn clear_pending(&mut self, scope: ScopeId, tick: CompletedTick) {
-        self.pending.remove(&(scope, tick));
+    pub(crate) fn expire(&mut self, now: Timestamp) {
+        while let Some(&(at, _, key)) = self.incomplete.first()
+            && now.saturating_sub(at) >= CUT_TTL_US
+        {
+            self.remove(key);
+        }
     }
 
-    /// Records one arriving split-batch part (duplicate-safe and stale-tick safe).
-    ///
-    /// Rejects parts at or behind `materialized_tick(scope)` and bounds pending entries per scope.
+    /// Records a descriptor without a payload for a standalone tracker.
     pub fn record_part(
         &mut self,
         part: ConfirmationCutPart,
         scope_epochs: &ScopeEpochTracker,
     ) -> Option<CompletedTick> {
-        if part.expected_parts == 0
-            || part.expected_parts > 64
-            || part.part_index >= part.expected_parts
-        {
-            return None;
-        }
-        if self
-            .materialized
-            .get(&part.scope)
-            .is_some_and(|&mat| part.tick <= mat)
-        {
-            return None;
-        }
-        let key = (part.scope, part.tick);
-        if !self.pending.contains_key(&key) {
-            // Bound pending cuts per scope by evicting the oldest incomplete tick for that scope.
-            let scope_ticks: Vec<CompletedTick> = self
-                .pending
-                .range((part.scope, CompletedTick(0))..=(part.scope, CompletedTick(u64::MAX)))
-                .map(|(&(_, t), _)| t)
-                .collect();
-            if scope_ticks.len() >= MAX_PENDING_CUTS_PER_SCOPE
-                && let Some(&oldest) = scope_ticks.first()
-            {
-                if part.tick <= oldest {
-                    return None;
-                }
-                self.pending.remove(&(part.scope, oldest));
-            }
-        }
-
-        let entry = self.pending.entry(key).or_insert(PendingCut {
-            required_structural_epoch: part.required_structural_epoch,
-            expected_parts: part.expected_parts,
-            received_mask: 0,
-        });
-        if entry.expected_parts != part.expected_parts {
-            return None;
-        }
-        if part.required_structural_epoch > entry.required_structural_epoch {
-            entry.required_structural_epoch = part.required_structural_epoch;
-        }
-        entry.received_mask |= 1u64 << part.part_index;
-
-        self.try_materialize_scope(part.scope, scope_epochs)
+        self.receive(
+            part,
+            0,
+            Timestamp::ZERO,
+            scope_epochs,
+            || Ok(0),
+            || Ok(Vec::new()),
+        )
+        .ok()
+        .flatten()
+        .map(|c| c.tick)
     }
 
-    /// Re-evaluates pending complete cuts for `scope` after a Lane 2 structural update advances its
-    /// epoch, automatically pruning any older incomplete cuts superseded by the newly materialized tick.
+    // A single admission path owns generation, mask, payloads, and all budget debits.
+    pub(crate) fn receive(
+        &mut self,
+        part: ConfirmationCutPart,
+        generation: u32,
+        now: Timestamp,
+        epochs: &ScopeEpochTracker,
+        measure: impl FnOnce() -> Result<usize, DecodeError>,
+        decode: impl FnOnce() -> Result<Vec<ConfirmationCutEntry>, DecodeError>,
+    ) -> Result<Option<ConfirmationCut>, DecodeError> {
+        if !(1..=64).contains(&part.expected_parts) || part.part_index >= part.expected_parts {
+            return Err(DecodeError::ValueOutOfRange);
+        }
+        let key = (part.scope, part.tick);
+        if self
+            .materialized_tick(part.scope)
+            .is_some_and(|t| part.tick <= t)
+        {
+            return Ok(None);
+        }
+        let bit = 1u64 << part.part_index;
+        let mut replaced = 0;
+        let mut retained = 0;
+        if let Some(cut) = self.pending.get(&key) {
+            match generation.wrapping_sub(cut.generation) {
+                0 => {
+                    if cut.expected_parts != part.expected_parts
+                        || (generation != 0
+                            && cut.required_structural_epoch != part.required_structural_epoch)
+                    {
+                        return Err(DecodeError::ValueOutOfRange);
+                    }
+                    if cut.received_mask & bit != 0 {
+                        return Ok(None);
+                    }
+                    retained = cut.bytes;
+                }
+                1..=0x7fff_ffff => replaced = cut.bytes,
+                _ => return Ok(None),
+            }
+        } else {
+            let mut scope = self
+                .pending
+                .range((part.scope, CompletedTick(0))..=(part.scope, CompletedTick(u64::MAX)));
+            if let Some((&oldest, _)) = scope.next()
+                && scope.nth(MAX_PENDING_CUTS_PER_SCOPE - 2).is_some()
+            {
+                if key <= oldest {
+                    return Ok(None);
+                }
+                self.remove(oldest);
+            }
+        }
+        let charge = measure()?.saturating_add(size_of::<(u8, Vec<ConfirmationCutEntry>)>());
+        if charge > MAX_PENDING_CUT_BYTES - retained {
+            return Err(DecodeError::BudgetExceeded);
+        }
+        while self.bytes - replaced > MAX_PENDING_CUT_BYTES - charge {
+            let &(_, _, victim) = self
+                .incomplete
+                .iter()
+                .chain(&self.waiting)
+                .find(|a| a.2 != key)
+                .ok_or(DecodeError::BudgetExceeded)?;
+            self.remove(victim);
+        }
+        let entries = decode()?;
+        if replaced != 0 {
+            self.remove(key);
+        }
+        let cut = self.pending.entry(key).or_insert_with(|| {
+            self.serial = self.serial.wrapping_add(1);
+            let arrival = (now, self.serial, key);
+            self.incomplete.insert(arrival);
+            PendingCut {
+                generation,
+                arrival,
+                parts: BTreeMap::new(),
+                bytes: 0,
+                required_structural_epoch: part.required_structural_epoch,
+                expected_parts: part.expected_parts,
+                received_mask: 0,
+            }
+        });
+        cut.required_structural_epoch = cut
+            .required_structural_epoch
+            .max(part.required_structural_epoch);
+        cut.received_mask |= bit;
+        cut.parts.insert(part.part_index, entries);
+        cut.bytes += charge;
+        self.bytes += charge;
+        if !cut.is_parts_complete() {
+            return Ok(None);
+        }
+        self.incomplete.remove(&cut.arrival);
+        self.waiting.insert(cut.arrival);
+        Ok(self.take_ready(part.scope, epochs))
+    }
+
+    /// Re-evaluates complete cuts after a structural epoch update.
     pub fn try_materialize_scope(
         &mut self,
         scope: ScopeId,
-        scope_epochs: &ScopeEpochTracker,
+        epochs: &ScopeEpochTracker,
     ) -> Option<CompletedTick> {
-        let local_epoch = scope_epochs.epoch(scope);
-        let mut latest_ready: Option<CompletedTick> = None;
-        for (&(_, tick), cut) in self
+        self.take_ready(scope, epochs).map(|c| c.tick)
+    }
+    pub(crate) fn take_ready(
+        &mut self,
+        scope: ScopeId,
+        epochs: &ScopeEpochTracker,
+    ) -> Option<ConfirmationCut> {
+        let first = (scope, CompletedTick(0));
+        let (&key, _) = self
             .pending
-            .range((scope, CompletedTick(0))..=(scope, CompletedTick(u64::MAX)))
-        {
-            if cut.is_parts_complete() && local_epoch >= cut.required_structural_epoch {
-                latest_ready = Some(tick);
-            }
+            .range(first..=(scope, CompletedTick(u64::MAX)))
+            .rev()
+            .find(|(_, c)| {
+                c.is_parts_complete() && epochs.epoch(scope) >= c.required_structural_epoch
+            })?;
+        let cut = self.remove(key)?;
+        while let Some((&old, _)) = self.pending.range(first..key).next() {
+            self.remove(old);
         }
-        let ready = latest_ready?;
-        // Prune the materialized cut AND all older incomplete superseded cuts for `scope`.
-        let to_remove: Vec<CompletedTick> = self
-            .pending
-            .range((scope, CompletedTick(0))..=(scope, ready))
-            .map(|(&(_, t), _)| t)
-            .collect();
-        for t in to_remove {
-            self.pending.remove(&(scope, t));
-        }
-        if self.materialized.get(&scope).is_none_or(|&cur| ready > cur) {
-            self.materialized.insert(scope, ready);
-            Some(ready)
-        } else {
-            None
-        }
+        self.materialized.insert(scope, key.1);
+        Some(ConfirmationCut {
+            scope,
+            tick: key.1,
+            required_structural_epoch: cut.required_structural_epoch,
+            entries: cut.parts.into_values().flatten().collect(),
+        })
     }
 
     /// Rewinds an external split-batch tracker alongside a restored rollback branch.
@@ -215,6 +302,9 @@ impl ConfirmationCutTracker {
     pub fn rewind_to(&mut self, restore_frame: BeforeFrame) {
         self.pending
             .retain(|&(_, tick), _| tick.get() < restore_frame.get());
+        self.incomplete.retain(|a| self.pending.contains_key(&a.2));
+        self.waiting.retain(|a| self.pending.contains_key(&a.2));
+        self.bytes = self.pending.values().map(|c| c.bytes).sum();
         self.materialized.retain(|_, tick| {
             if let Some(previous) = restore_frame.checked_sub(1) {
                 *tick = (*tick).min(previous.after_step());

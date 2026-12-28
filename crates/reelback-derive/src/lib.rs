@@ -21,11 +21,12 @@
 //! - `#[reelback(sim_f32)]` (`f32`)
 //! - `#[reelback(entity_ref)]` (`u64`)
 //! - `#[reelback(interned_id(bits = 16))]` (`u32`)
-//! - `#[reelback(enum_u32)]` (see [`ReplicateEnum`]) or `#[reelback(enum_u32(max = LIMIT))]`
+//! - `#[reelback(enum_u32)]` (see [`ReplicateEnum`]) or `#[reelback(enum_u32(max = LIMIT, tag = "mode.v1"))]`
 //!   for a `Copy + Into<u32> + TryFrom<u32>` type with a custom wire mapping.
 //! - Optional modifiers: `name = "wire_field"`, `view = "public" | "interpolated" | "predicted" | "owner" | "all"`,
 //!   `residual_bits = 8` (`2..=24`, only on `enum_u32`, `bounded_u32`, `bounded_i32`, `unit_i16`, or `dyadic_i64`).
 //!
+//! Manual mappings must bump their tag whenever wire assignments change.
 //! Bare `#[reelback(enum_u32)]` hashes `ReplicatedEnum::VARIANT_SIGNATURE` into `SchemaFingerprint`.
 //!
 //! Any codec can be used on `[T; N]` (literal length 1..=64) or `Option<T>`. Arrays expand
@@ -114,7 +115,7 @@ use shape::Shape;
 /// commands.encode_shadow(&mut words).unwrap();
 /// assert_eq!(words, [1, 2, 0, 0]);
 /// ```
-#[proc_macro_derive(ReplicateEnum, attributes(reelback))]
+#[proc_macro_derive(ReplicateEnum, attributes(reelback, net))]
 pub fn derive_replicate_enum(input: TokenStream) -> TokenStream {
     let ast = parse_macro_input!(input as DeriveInput);
     match replicate_enum::expand(&ast) {
@@ -127,7 +128,7 @@ pub fn derive_replicate_enum(input: TokenStream) -> TokenStream {
 const MAX_SCHEMA_FIELDS: usize = 64;
 
 /// Derives `reelback_wire::ReplicateShadow` for a named struct with `#[reelback(...)]` annotations.
-#[proc_macro_derive(Replicate, attributes(reelback))]
+#[proc_macro_derive(Replicate, attributes(reelback, net))]
 pub fn derive_replicate(input: TokenStream) -> TokenStream {
     let ast = parse_macro_input!(input as DeriveInput);
     match expand_replicate(&ast) {
@@ -139,6 +140,7 @@ pub fn derive_replicate(input: TokenStream) -> TokenStream {
 enum ParsedFieldKind {
     Bool,
     EnumU32 {
+        tag: Option<u64>,
         max: Option<Box<Expr>>,
     },
     BoundedU32 {
@@ -217,7 +219,7 @@ fn expand_replicate(ast: &DeriveInput) -> syn::Result<TokenStream2> {
     let mut seen_crate_path = false;
 
     for attr in &ast.attrs {
-        if !attr.path().is_ident("reelback") {
+        if !attr.path().is_ident("reelback") && !attr.path().is_ident("net") {
             continue;
         }
         attr.parse_nested_meta(|meta| {
@@ -292,7 +294,7 @@ fn expand_replicate(ast: &DeriveInput) -> syn::Result<TokenStream2> {
         let mut seen_residual_bits = false;
 
         for attr in &field.attrs {
-            if !attr.path().is_ident("reelback") {
+            if !attr.path().is_ident("reelback") && !attr.path().is_ident("net") {
                 continue;
             }
             attr.parse_nested_meta(|meta| {
@@ -309,11 +311,20 @@ fn expand_replicate(ast: &DeriveInput) -> syn::Result<TokenStream2> {
                 } else if meta.path.is_ident("entity_ref") {
                     set_kind_once(&mut kind, ParsedFieldKind::EntityRef, &meta)
                 } else if meta.path.is_ident("enum_u32") {
+                    let mut tag = None;
                     let mut max = None;
                     if meta.input.peek(syn::token::Paren) {
                         meta.parse_nested_meta(|nested| {
+                            if nested.path.is_ident("tag") {
+                                let value = nested.value()?.parse::<syn::LitStr>()?.value();
+                                if tag.is_some() || value.trim().is_empty() {
+                                    return Err(nested.error("expected one non-empty enum tag"));
+                                }
+                                tag = Some(replicate_enum::signature(&value));
+                                return Ok(());
+                            }
                             if !nested.path.is_ident("max") {
-                                return Err(nested.error("expected `max` inside enum_u32(...)"));
+                                return Err(nested.error("expected max or tag inside enum_u32(...)"));
                             }
                             if max.is_some() {
                                 return Err(nested.error("duplicate `max` inside enum_u32(...)"));
@@ -322,7 +333,10 @@ fn expand_replicate(ast: &DeriveInput) -> syn::Result<TokenStream2> {
                             Ok(())
                         })?;
                     }
-                    set_kind_once(&mut kind, ParsedFieldKind::EnumU32 { max }, &meta)
+                    if max.is_some() != tag.is_some() {
+                        return Err(meta.error("manual enum_u32 requires both max and tag. Change tag whenever wire codes change"));
+                    }
+                    set_kind_once(&mut kind, ParsedFieldKind::EnumU32 { max, tag }, &meta)
                 } else if meta.path.is_ident("bounded_u32") {
                     let mut min: Option<Expr> = None;
                     let mut max: Option<Expr> = None;
@@ -545,7 +559,10 @@ fn expand_replicate(ast: &DeriveInput) -> syn::Result<TokenStream2> {
                 ));
             }
         }
-        let tmp_ident = Ident::new(&format!("__reelback_f{field_idx}"), ident.span());
+        let tmp_ident = Ident::new(
+            &format!("__reelback_f{field_idx}"),
+            proc_macro2::Span::mixed_site(),
+        );
         let view_expr = match pf.view.as_str() {
             "public" => quote!(#wire_crate::ViewMask::PUBLIC),
             "interpolated" => quote!(#wire_crate::ViewMask::INTERPOLATED),
@@ -685,7 +702,7 @@ impl ParsedField<'_> {
                     }
                 }
             }
-            ParsedFieldKind::EnumU32 { max } => {
+            ParsedFieldKind::EnumU32 { max, .. } => {
                 width = 1;
                 let max = match max {
                     Some(expr) => quote!(#expr),
@@ -1137,6 +1154,7 @@ mod tests {
     #[test]
     fn rejects_unsupported_enum_shapes_and_attributes() {
         for input in [
+            r#"#[net(crate_path="a",crate_path="b")] enum State { A }"#,
             "struct State;",
             "enum State {}",
             "enum State { Value(u8) }",
@@ -1149,6 +1167,8 @@ mod tests {
         for attr in [
             "enum_u32(max = 1, max = 2)",
             "enum_u32(min = 1)",
+            "enum_u32(max = 2)",
+            r#"enum_u32(max = 2, tag = "")"#,
             "enum_u32, bool",
         ] {
             let input = format!("struct State {{ #[reelback({attr})] mode: Mode }}");

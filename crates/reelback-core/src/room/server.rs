@@ -42,6 +42,50 @@ use super::{
     WIRE_TAG_SERVER_IN_GAME_ACK, WIRE_TAG_SERVER_INPUT_ACK, WIRE_TAG_STATE_BATCH_WITH_INPUT_ACK,
 };
 
+/// Frozen projection bound to one session. Retain it across send backpressure.
+#[derive(Debug)]
+pub struct ConfirmationCutPlan {
+    session: SessionId,
+    cut_gen: u32,
+    scope: crate::ScopeId,
+    tick: CompletedTick,
+    epoch: u32,
+    parts: Vec<Vec<u8>>,
+    next_part_index: usize,
+}
+impl ConfirmationCutPlan {
+    /// Projection scope.
+    #[must_use]
+    pub const fn scope(&self) -> crate::ScopeId {
+        self.scope
+    }
+    /// Authoritative tick.
+    #[must_use]
+    pub const fn tick(&self) -> CompletedTick {
+        self.tick
+    }
+    /// Structural fence.
+    #[must_use]
+    pub const fn epoch(&self) -> u32 {
+        self.epoch
+    }
+    /// Frozen wire generation.
+    #[must_use]
+    pub const fn cut_gen(&self) -> u32 {
+        self.cut_gen
+    }
+    /// First unsent part index.
+    #[must_use]
+    pub const fn next_part_index(&self) -> usize {
+        self.next_part_index
+    }
+    /// Total packet count, including already sent packets.
+    #[must_use]
+    pub fn part_count(&self) -> usize {
+        self.parts.len()
+    }
+}
+
 /// Bounded server tombstone retention preventing stale host AOI lists from undoing global despawns.
 const MAX_GLOBAL_DESPAWN_TOMBSTONES: usize = 4096;
 /// Disconnect fault code raised if `WIRE_TAG_SERVER_IN_GAME_ACK` hits a fatal non-`WouldBlock`
@@ -593,7 +637,7 @@ impl ServerRoom {
             .peers
             .get_mut(&session)
             .filter(|p| p.state != ServerLifecycle::Disconnecting)?;
-        peer.input_buffer.take_for_tick(sim_tick)
+        peer.update_input_frontier(|buffer| buffer.take_for_tick(sim_tick))
     }
 
     /// Read-only view of `session`'s Mode B [`PeerInputBuffer`] (jitter stats, contiguous frontier,
@@ -728,19 +772,19 @@ impl ServerRoom {
         Ok(peer.scope_epochs.bump(scope))
     }
 
-    /// Sends a complete projection of the latest shadow values for this scope and tick.
+    /// Prepares a complete projection of the latest shadow values for this scope and tick.
     ///
     /// Fails closed with [`SendError::WouldBlock`] if any referenced entity is currently
     /// `PendingDespawn` (or `PendingSpawn` before its spawn is sent/acknowledged under
-    /// `require_spawn_ack_before_state`). Each transmitted attempt stamps a monotonic non-zero
+    /// `require_spawn_ack_before_state`). Each prepared plan stamps a monotonic non-zero
     /// `cut_gen` so retries across MTU changes never mix parts.
-    pub fn send_confirmation_cut(
+    pub fn prepare_confirmation_cut(
         &mut self,
         session: SessionId,
         scope: crate::ScopeId,
         tick: CompletedTick,
         entries: &[(EntityKey, ComponentId, ViewMask)],
-    ) -> Result<u8, ReplicationError> {
+    ) -> Result<ConfirmationCutPlan, ReplicationError> {
         let (mtu, epoch, cut_gen) = {
             let peer = self
                 .peers
@@ -753,12 +797,9 @@ impl ServerRoom {
                         return Err(SendError::WouldBlock.into());
                     }
                     Some(ScopedEntityPhase::PendingSpawn { spawn_gen, .. }) => {
-                        let spawn_sent = peer.sent_lifecycle.get(&entity).copied()
-                            == Some(SentLifecycleMark {
-                                spawn_gen,
-                                is_despawn: false,
-                            });
-                        if self.config.require_spawn_ack_before_state || !spawn_sent {
+                        if self.config.require_spawn_ack_before_state
+                            || !spawn_sent(&peer.sent_lifecycle, entity, spawn_gen)
+                        {
                             return Err(SendError::WouldBlock.into());
                         }
                     }
@@ -783,20 +824,59 @@ impl ServerRoom {
             },
             entries,
         )?;
-        let count = parts.len() as u8;
-        let mut advanced_gen = false;
-        for packet in parts {
-            self.mux
-                .try_send(session, OutboundMessage::fast_input(packet, None))
-                .map_err(|r| r.error)?;
-            if !advanced_gen {
-                if let Some(peer) = self.peers.get_mut(&session) {
-                    peer.next_cut_gen = cut_gen.wrapping_add(1).max(1);
-                }
-                advanced_gen = true;
-            }
+        self.peers
+            .get_mut(&session)
+            .ok_or(SendError::NotConnected)?
+            .next_cut_gen = cut_gen.wrapping_add(1).max(1);
+        Ok(ConfirmationCutPlan {
+            session,
+            scope,
+            tick,
+            epoch,
+            cut_gen,
+            parts,
+            next_part_index: 0,
+        })
+    }
+
+    /// Sends remaining parts in order. On rejection, retry with the same plan.
+    pub fn drive_confirmation_cut(
+        &mut self,
+        session: SessionId,
+        plan: &mut ConfirmationCutPlan,
+    ) -> Result<bool, SendError> {
+        if plan.session != session
+            || !self
+                .peers
+                .get(&session)
+                .is_some_and(|p| p.state == ServerLifecycle::InGame)
+        {
+            return Err(SendError::NotConnected);
         }
-        Ok(count)
+        while let Some(packet) = plan.parts.get_mut(plan.next_part_index) {
+            if let Err(rejected) = self.mux.try_send(
+                session,
+                OutboundMessage::fast_input(core::mem::take(packet), None),
+            ) {
+                *packet = rejected.message.payload;
+                return Err(rejected.error);
+            }
+            plan.next_part_index += 1;
+        }
+        Ok(true)
+    }
+
+    /// One-shot send. For resumable backpressure use prepare_confirmation_cut and drive_confirmation_cut.
+    pub fn send_confirmation_cut(
+        &mut self,
+        session: SessionId,
+        scope: crate::ScopeId,
+        tick: CompletedTick,
+        entries: &[(EntityKey, ComponentId, ViewMask)],
+    ) -> Result<u8, ReplicationError> {
+        let mut plan = self.prepare_confirmation_cut(session, scope, tick, entries)?;
+        self.drive_confirmation_cut(session, &mut plan)?;
+        Ok(plan.part_count() as u8)
     }
 
     /// Includes the parent in the child's visible scope. Passing None removes the link.
@@ -1647,7 +1727,7 @@ impl PackContext<'_> {
 
         // Keep event-driven hosts (which read `ClientInputReceived` without calling
         // `take_peer_input`) from hitting `max_buffered_ticks` after 32 frames.
-        peer_state.input_buffer.prune_before(tick);
+        peer_state.update_input_frontier(|buffer| buffer.prune_before(tick));
 
         self.reconcile_scope(peer_state);
         self.pack_state(peer_state)
@@ -1762,6 +1842,16 @@ impl PackContext<'_> {
             !self.config.require_spawn_ack_before_state,
             false,
         )?;
+        if !self.config.require_spawn_ack_before_state {
+            work.filtered_candidates_scratch.retain(|cand| {
+                match peer_state.scoped.phase(cand.entity) {
+                    Some(ScopedEntityPhase::PendingSpawn { spawn_gen, .. }) => {
+                        spawn_sent(&peer_state.sent_lifecycle, cand.entity, spawn_gen)
+                    }
+                    _ => true,
+                }
+            });
+        }
         for cand in &work.filtered_candidates_scratch {
             peer_state
                 .replication
@@ -1903,6 +1993,18 @@ impl PackContext<'_> {
     }
 }
 
+fn spawn_sent(
+    sent: &BTreeMap<EntityKey, SentLifecycleMark>,
+    entity: EntityKey,
+    spawn_gen: u64,
+) -> bool {
+    sent.get(&entity)
+        == Some(&SentLifecycleMark {
+            spawn_gen,
+            is_despawn: false,
+        })
+}
+
 impl ServerPeerState {
     /// Tokens gate whole datagrams. The packer's hard MTU stays independent of the refill.
     fn plan_egress(
@@ -1973,6 +2075,19 @@ impl ServerPeerState {
         let mtu_tokens = safe_mtu_tokens(config.packet_bytes(config.peer_mtu(self.limits)));
         let spent = i64::try_from(bytes).unwrap_or(i64::MAX);
         self.egress_tokens = self.egress_tokens.saturating_sub(spent).max(-mtu_tokens);
+    }
+
+    // Closing a gap changes the selective bitmap. Avoid idle ACKs once all received
+    // inputs are covered by the previous contiguous frontier.
+    fn update_input_frontier<T>(&mut self, update: impl FnOnce(&mut PeerInputBuffer) -> T) -> T {
+        let before = self.input_buffer.contiguous_through();
+        let result = update(&mut self.input_buffer);
+        self.input_ack_dirty |= self
+            .input_buffer
+            .highest_received_tick()
+            .is_some_and(|highest| before.is_none_or(|old| old < highest))
+            && before != self.input_buffer.contiguous_through();
+        result
     }
 
     fn send_input_ack(

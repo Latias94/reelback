@@ -297,15 +297,17 @@ impl ClockDilationController {
             return self.current_speed_permille;
         }
 
-        if sign != self.last_sign {
-            self.last_sign = sign;
-            self.same_sign_streak = 1;
-            self.slew_toward(1000);
-            return self.current_speed_permille;
-        }
-
-        self.same_sign_streak = self.same_sign_streak.saturating_add(1);
+        let changed = sign != self.last_sign;
+        self.last_sign = sign;
+        self.same_sign_streak = if changed {
+            1
+        } else {
+            self.same_sign_streak.saturating_add(1)
+        };
         if self.same_sign_streak < self.required_streak {
+            if changed {
+                self.slew_toward(1000);
+            }
             return self.current_speed_permille;
         }
 

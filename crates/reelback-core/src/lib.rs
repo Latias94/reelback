@@ -128,6 +128,7 @@ pub mod diagnostics;
 pub mod fallback;
 pub mod identity;
 pub mod interp;
+mod le;
 pub mod memory_transport;
 pub mod priority;
 pub mod relay;
@@ -136,6 +137,7 @@ pub mod rollback;
 pub mod room;
 pub mod timeline;
 pub mod transport;
+pub mod transport_framing;
 
 pub use diagnostics::{
     DesyncReport, NetDbgBitProfiler, NetDbgComponentStats, NetDbgSnapshot, NoopTelemetrySink,
@@ -197,9 +199,9 @@ pub use rollback::{
 };
 pub use room::{
     AppMessage, AppMessageError, ClientEventRef, ClientRoom, ClientRoomConfig, ClientRoomEvent,
-    ComponentUpdate, ConfirmationCut, ConfirmationCutEntry, CorrectionOutcome, CorrectionPlan,
-    DUPLICATE_PEER_DISCONNECT_CODE, EgressBudgetConfig, EgressBudgetStatus, InputAckPolicy,
-    InputIngestOutcome, PeerInputBuffer, PeerInputBufferConfig, PeerStage,
+    ComponentUpdate, ConfirmationCut, ConfirmationCutEntry, ConfirmationCutPlan, CorrectionOutcome,
+    CorrectionPlan, DUPLICATE_PEER_DISCONNECT_CODE, EgressBudgetConfig, EgressBudgetStatus,
+    InputAckPolicy, InputIngestOutcome, PeerInputBuffer, PeerInputBufferConfig, PeerStage,
     PredictedCorrectionResult, PredictedEntityController, PredictedPose,
     SCHEMA_MISMATCH_DISCONNECT_CODE, ServerRoom, ServerRoomConfig, ServerRoomEvent, SyncTier,
     WIRE_TAG_APP_MESSAGE, WIRE_TAG_CLIENT_IN_GAME, WIRE_TAG_CLIENT_INPUT,
@@ -225,8 +227,8 @@ pub mod arena;
 pub mod replay;
 
 pub use arena::{
-    ArenaRoom, ArenaRoomError, ArenaRoomEvent, InputCodec, WIRE_TAG_ARENA_DIGEST,
-    WIRE_TAG_ARENA_INPUT_ACK, WIRE_TAG_ARENA_INPUT_BUNDLE,
+    ArenaRoom, ArenaRoomError, ArenaRoomEvent, InputCodec, WIRE_TAG_ARENA_ACK_PING,
+    WIRE_TAG_ARENA_DIGEST, WIRE_TAG_ARENA_INPUT_ACK, WIRE_TAG_ARENA_INPUT_BUNDLE,
 };
 pub use replay::{
     REELBACK_REPLAY_MAGIC, ReplayHeader, ReplayPlayer, ReplayRecordKind, ReplayRecordRef,

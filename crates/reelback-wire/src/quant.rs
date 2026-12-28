@@ -324,6 +324,21 @@ pub mod verim_codec {
         Ok(quant::unpack_quat_smallest_three_u64(valid))
     }
 
+    /// Rejects finite values outside the inclusive range (min..=max).
+    pub fn try_quantize_bounded_f32(
+        value: f32,
+        min: f32,
+        max: f32,
+        bits: u8,
+    ) -> Result<u32, EncodeError> {
+        let code = quantize_bounded_f32(value, min, max, bits)?;
+        if !(min..=max).contains(&value) {
+            return Err(EncodeError::ValueOutOfRange);
+        }
+        Ok(code)
+    }
+
+    /// Saturates out-of-range finite inputs to the nearest endpoint.
     /// Quantizes a finite `f32` in `[min, max]` onto a uniform `1..=24`-bit `verim` grid.
     pub fn quantize_bounded_f32(
         value: f32,
@@ -354,9 +369,20 @@ pub mod verim_codec {
         if code > max_code {
             return Err(DecodeError::ValueOutOfRange);
         }
-        Ok(quant::dequantize_u32(code, min, max, u32::from(bits)))
+        let result = quant::dequantize_u32(code, min, max, u32::from(bits));
+        Ok(if result == 0.0 { 0.0 } else { result })
     }
 
+    /// Rejects finite values outside the inclusive range (-1.0..=1.0).
+    pub fn try_quantize_unit_f32(value: f32) -> Result<i16, EncodeError> {
+        let code = quantize_unit_f32(value)?;
+        if !(-1.0..=1.0).contains(&value) {
+            return Err(EncodeError::ValueOutOfRange);
+        }
+        Ok(code)
+    }
+
+    /// Saturates out-of-range finite inputs to the nearest endpoint.
     /// Quantizes a finite `[-1, 1]` scalar onto `-32767..=32767`.
     pub fn quantize_unit_f32(value: f32) -> Result<i16, EncodeError> {
         if !value.is_finite() {

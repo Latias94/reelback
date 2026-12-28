@@ -38,7 +38,7 @@ const STRIDE_INTERVAL_TICKS: u64 = 4;
 /// Packs all `DENSE_HISTORY_SLOTS + STRIDED_HISTORY_SLOTS` historical snapshots into one flat
 /// contiguous `history_words` buffer (1 heap allocation per entry instead of 34).
 #[derive(Debug, Clone)]
-pub(super) struct ShadowEntry {
+pub(crate) struct ShadowEntry {
     pub(super) slot_generation: u64,
     pub(super) word_offset: usize,
     pub(super) word_len: usize,
@@ -183,6 +183,25 @@ impl ShadowTable {
         Some((slot, entry))
     }
 
+    /// A projection can carry older values forward but cannot reconstruct a past value.
+    pub(crate) fn resolve_for_tick(
+        &self,
+        entity: EntityKey,
+        component: ComponentId,
+        tick: CompletedTick,
+        hint: Option<ShadowSlot>,
+    ) -> Result<(ShadowSlot, &ShadowEntry, &[u32]), ReplicationError> {
+        let (slot, entry) = self
+            .resolve_entry(entity, component, hint)
+            .filter(|(_, e)| e.latest_tick <= tick)
+            .ok_or(ReplicationError::MissingShadowEntry)?;
+        let words = self
+            .words
+            .get(entry.word_offset..entry.word_offset + entry.word_len)
+            .ok_or(ReplicationError::MissingShadowEntry)?;
+        Ok((slot, entry, words))
+    }
+
     /// Inserts or updates the pre-quantized words for `(entity, component)` at `tick`.
     ///
     /// Masks unused high bits, validates wire invariants upfront, bumps per-view dirty revisions
@@ -216,6 +235,12 @@ impl ShadowTable {
         if let Some(&slot) = self.index.get(&key)
             && let Some(Some(entry)) = self.entries.get_mut(slot.index as usize)
         {
+            if tick < entry.latest_tick {
+                return Err(ReplicationError::StaleTick {
+                    latest: entry.latest_tick,
+                    provided: tick,
+                });
+            }
             let start = entry.word_offset;
             let end = start + entry.word_len;
             let changed_mask = match self.words.get(start..end) {

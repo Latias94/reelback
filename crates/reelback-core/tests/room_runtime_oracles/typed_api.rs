@@ -655,7 +655,11 @@ fn pruned_holes_remain_late_and_reordered_submissions_reserve_a_bundle_slot() {
     for t in [8, 6, 9, 7, 5, 6] {
         client.send_input(CompletedTick(t), &[t as u8]).unwrap();
     }
-    client.send_input(CompletedTick(5), &[42]).unwrap();
+    assert_eq!(
+        client.send_input(CompletedTick(5), &[42]),
+        Err(reelback_core::SendError::ConflictingInput(CompletedTick(5)))
+    );
+    client.send_input(CompletedTick(5), &[5]).unwrap();
     let mut events = Vec::new();
     let _ = server
         .mux_mut()
@@ -670,7 +674,7 @@ fn pruned_holes_remain_late_and_reordered_submissions_reserve_a_bundle_slot() {
         .iter()
         .map(|f| (u64::from_le_bytes(f[..8].try_into().unwrap()), f[10]))
         .collect::<Vec<_>>();
-    assert_eq!(ticks, [(9, 9), (8, 8), (7, 7), (5, 42)]);
+    assert_eq!(ticks, [(9, 9), (8, 8), (7, 7), (5, 5)]);
 }
 
 #[test]

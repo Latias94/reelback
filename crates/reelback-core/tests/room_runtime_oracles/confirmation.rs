@@ -28,6 +28,12 @@ fn message(lane: Lane, payload: Vec<u8>) -> TransportEvent {
     })
 }
 fn server(mtu: usize) -> (ServerRoom, DriverKey<ScriptedRoomDriver>, ComponentId) {
+    server_with_spawn_fence(mtu, true)
+}
+fn server_with_spawn_fence(
+    mtu: usize,
+    require_spawn_ack_before_state: bool,
+) -> (ServerRoom, DriverKey<ScriptedRoomDriver>, ComponentId) {
     let (schemas, id) = make_schema_table();
     let mut hello = vec![WIRE_TAG_CLIENT_IN_GAME];
     hello.extend(schemas.fingerprint().0);
@@ -35,6 +41,7 @@ fn server(mtu: usize) -> (ServerRoom, DriverKey<ScriptedRoomDriver>, ComponentId
         schemas,
         ServerRoomConfig {
             max_datagram_bytes: mtu,
+            require_spawn_ack_before_state,
             ..Default::default()
         },
     );
@@ -365,6 +372,10 @@ fn evicted_parts_release_payload_budget_and_disconnect_resets_tracking() {
     }
     let pending = c.confirmation_cut_tracker().pending_len();
     assert!(pending > 0 && pending < 600);
+    // The newest scope must still be admitted after exhausting the global budget.
+    frame.payload[21] = 1;
+    assert_eq!(deliver(&mut c, &frame)[0].scope, ScopeId(699));
+    frame.payload[21] = 0;
     c.rewind_confirmation_cuts(BeforeFrame(1999));
     assert!(deliver(&mut c, &frame).is_empty());
     assert_eq!(c.confirmation_cut_tracker().pending_len(), 1);
@@ -672,4 +683,136 @@ fn confirmation_cut_rejects_future_shadow_state_for_older_tick() {
         s.send_confirmation_cut(SID, SCOPE, CompletedTick(6), &[(e1, id, ViewMask::OWNER)]),
         Ok(1)
     );
+}
+
+#[test]
+fn resumable_cut_preserves_generation_through_backpressure_and_early_arrival() {
+    let (mut server, key, id) = server(50);
+    let mut plan = server
+        .prepare_confirmation_cut(
+            SID,
+            SCOPE,
+            CompletedTick(1),
+            &[(entity(1, 3), id, ViewMask::OWNER); 64],
+        )
+        .unwrap();
+    assert_eq!(plan.part_count(), 64);
+    server.mux_mut().driver_mut(key).unwrap().fast_limit = Some(1);
+    assert_eq!(
+        server.drive_confirmation_cut(SID, &mut plan),
+        Err(SendError::WouldBlock)
+    );
+    assert_eq!(plan.next_part_index(), 1);
+    server.mux_mut().driver_mut(key).unwrap().fast_limit = None;
+    assert_eq!(server.drive_confirmation_cut(SID, &mut plan), Ok(true));
+    assert_eq!(server.drive_confirmation_cut(SID, &mut plan), Ok(true));
+    let packets = &server.mux_mut().driver_mut(key).unwrap().staged_outbound;
+    assert_eq!(packets.len(), 64);
+    let mut c = ClientRoom::new(driver(), make_schema_table().0, ClientRoomConfig::default());
+    let _ = c.poll(Timestamp::ZERO, PollBudget::default(), &mut vec![]);
+    c.signal_in_game().unwrap();
+    for (i, (_, m)) in packets.iter().enumerate() {
+        assert_eq!(m.payload[17..21], plan.cut_gen().to_le_bytes());
+        assert_eq!(m.payload[21] as usize, i);
+        assert!(deliver(&mut c, m).is_empty());
+    }
+    let ready = deliver(
+        &mut c,
+        &OutboundMessage::reliable_ordered(vec![WIRE_TAG_SERVER_IN_GAME_ACK]),
+    );
+    assert_eq!(ready[0].entries.len(), 64);
+    let mut c = client(DecodeBudget::default());
+    assert!(deliver(&mut c, &packets[0].1).is_empty());
+    assert_eq!(c.confirmation_cut_tracker().pending_len(), 1);
+    let _ = c.poll(
+        Timestamp::from_millis(31000),
+        PollBudget::default(),
+        &mut vec![],
+    );
+    assert_eq!(c.confirmation_cut_tracker().pending_len(), 0);
+}
+
+#[test]
+fn relaxed_spawn_fence_still_waits_for_accepted_spawn() {
+    let (mut server, key, component) = server_with_spawn_fence(1200, false);
+    let entity = entity(1, 3);
+    for tick in 1..=3 {
+        let driver = server.mux_mut().driver_mut(key).unwrap();
+        driver.flushed_outbound.clear();
+        driver.fail_reliable_with = (tick == 1).then_some(SendError::WouldBlock);
+        server
+            .broadcast_tick(
+                CompletedTick(tick),
+                Timestamp::from_millis(16 * tick),
+                |_, _, visible, candidates| {
+                    visible.push((entity, ViewMask::OWNER));
+                    candidates.push(PriorityCandidate {
+                        entity,
+                        component,
+                        spawn_gen: 1,
+                        view: ViewMask::OWNER,
+                        base_relevance: 100,
+                    });
+                },
+                &mut NoopTelemetrySink,
+            )
+            .unwrap();
+        let sent = &server.mux_mut().driver_mut(key).unwrap().flushed_outbound;
+        let state = sent.iter().any(|(_, m)| m.lane == Lane::UnreliableFast);
+        if tick == 1 {
+            assert!(!state)
+        } else if tick == 3 {
+            assert!(state)
+        }
+    }
+}
+
+#[test]
+fn closing_an_input_gap_refreshes_the_ack_on_consume_and_prune() {
+    for consume in [false, true] {
+        let (mut server, key, _) = server(1200);
+        let mut input = vec![WIRE_TAG_CLIENT_INPUT];
+        input.extend(3u64.to_le_bytes());
+        input.extend(1u16.to_le_bytes());
+        input.push(1);
+        server
+            .mux_mut()
+            .driver_mut(key)
+            .unwrap()
+            .inbound
+            .push_back(message(Lane::UnreliableFast, input));
+        let _ = server.poll(Timestamp::ZERO, PollBudget::default(), &mut vec![]);
+        server
+            .mux_mut()
+            .driver_mut(key)
+            .unwrap()
+            .flushed_outbound
+            .clear();
+        if consume {
+            let _ = server.take_peer_input(SID, CompletedTick(2));
+        } else {
+            server
+                .broadcast_tick(
+                    CompletedTick(3),
+                    Timestamp::from_millis(1),
+                    |_, _, _, _| {},
+                    &mut NoopTelemetrySink,
+                )
+                .unwrap();
+        }
+        let _ = server.poll(
+            Timestamp::from_millis(2),
+            PollBudget::default(),
+            &mut vec![],
+        );
+        assert!(
+            server
+                .mux_mut()
+                .driver_mut(key)
+                .unwrap()
+                .flushed_outbound
+                .iter()
+                .any(|(_, m)| m.payload[0] == reelback_core::WIRE_TAG_SERVER_INPUT_ACK)
+        );
+    }
 }

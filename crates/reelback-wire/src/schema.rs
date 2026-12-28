@@ -400,6 +400,7 @@ impl ComponentSchema {
         for (idx, field) in fields.iter().enumerate() {
             field.kind.validate()?;
             if field.name.is_empty()
+                || field.view_mask == ViewMask::NONE
                 || !field.view_mask.is_valid()
                 || fields
                     .iter()
@@ -1023,25 +1024,7 @@ pub fn encode_component_full_prevalidated(
     observer_view: ViewMask,
     writer: &mut BitWriter<'_>,
 ) -> Result<(), EncodeError> {
-    if !observer_view.is_valid() {
-        return Err(EncodeError::InvalidSchema);
-    }
-    if words.len() != schema.word_count() {
-        return Err(EncodeError::WordCountMismatch);
-    }
-    writer.write_bits(StateEncoding::Full as u32, 2)?;
-    let mut rem = schema.fields_for_view(observer_view);
-    while rem != 0 {
-        let idx = rem.trailing_zeros() as usize;
-        rem &= rem - 1;
-        let field = schema.fields.get(idx).ok_or(EncodeError::InvalidSchema)?;
-        let off = schema
-            .field_word_offset(idx)
-            .ok_or(EncodeError::InvalidSchema)?;
-        let width = schema.field_width(idx);
-        write_field_full(field, width, words, off, writer)?;
-    }
-    Ok(())
+    encode_full_inner(schema, words, observer_view, writer, NoopRecorder)
 }
 
 /// Measures the exact bit cost of [`encode_component_delta`] starting at `start_bit_offset`.
@@ -1115,7 +1098,9 @@ pub fn encode_component_delta(
         use_residual,
         true,
         writer,
+        NoopRecorder,
     )
+    .map(|mask| mask != 0)
 }
 
 /// Encodes a delta between `base` and `current` for `observer_view` when both slices were already
@@ -1138,111 +1123,9 @@ pub fn encode_component_delta_prevalidated(
         use_residual,
         false,
         writer,
+        NoopRecorder,
     )
-}
-
-#[allow(clippy::too_many_arguments)]
-#[inline]
-fn encode_component_delta_inner(
-    schema: &ComponentSchema,
-    base: &[u32],
-    current: &[u32],
-    observer_view: ViewMask,
-    acked_view: ViewMask,
-    use_residual: bool,
-    validate: bool,
-    writer: &mut BitWriter<'_>,
-) -> Result<bool, EncodeError> {
-    if !observer_view.is_valid() || !acked_view.is_valid() {
-        return Err(EncodeError::InvalidSchema);
-    }
-    let wc = schema.word_count();
-    if base.len() != wc || current.len() != wc {
-        return Err(EncodeError::WordCountMismatch);
-    }
-
-    let visible = schema.fields_for_view(observer_view);
-    let shared_visible = shared_fields(schema, observer_view, acked_view);
-    let newly_exposed = visible & !shared_visible;
-
-    let mut dirty = newly_exposed;
-    let mut compact_mask = 0u64;
-    let mut compact_bits = 0u8;
-
-    let mut rem_vis = visible;
-    while rem_vis != 0 {
-        let idx = rem_vis.trailing_zeros() as usize;
-        rem_vis &= rem_vis - 1;
-        let bit = 1u64 << idx;
-        let field = schema.fields.get(idx).ok_or(EncodeError::InvalidSchema)?;
-        let off = schema
-            .field_word_offset(idx)
-            .ok_or(EncodeError::InvalidSchema)?;
-        if validate {
-            validate_field_at(field, current, off)?;
-        }
-        let is_dirty = if (newly_exposed & bit) != 0 {
-            true
-        } else {
-            let differs = if field.kind.word_count() == 1 {
-                base.get(off) != current.get(off)
-            } else {
-                base.get(off) != current.get(off) || base.get(off + 1) != current.get(off + 1)
-            };
-            if differs {
-                if validate && (shared_visible & bit) != 0 {
-                    validate_field_at(field, base, off)?;
-                }
-                dirty |= bit;
-                true
-            } else {
-                // `base == current` and `current` is already validated => `base` is valid too.
-                false
-            }
-        };
-        if is_dirty {
-            compact_mask |= 1u64 << compact_bits;
-        }
-        compact_bits += 1;
-    }
-
-    let mode = if use_residual {
-        StateEncoding::Residual as u32
-    } else {
-        StateEncoding::FieldMask as u32
-    };
-    if compact_bits == 0 {
-        writer.write_bits(mode, 2)?;
-    } else if compact_bits <= 30 {
-        writer.write_bits(mode | ((compact_mask as u32) << 2), compact_bits + 2)?;
-    } else if compact_bits <= 62 {
-        writer.write_bits_u64(u64::from(mode) | (compact_mask << 2), compact_bits + 2)?;
-    } else {
-        writer.write_bits(mode, 2)?;
-        writer.write_bits_u64(compact_mask, compact_bits)?;
-    }
-
-    let mut rem_dirty = dirty;
-    while rem_dirty != 0 {
-        let idx = rem_dirty.trailing_zeros() as usize;
-        rem_dirty &= rem_dirty - 1;
-        let bit = 1u64 << idx;
-        let field = schema.fields.get(idx).ok_or(EncodeError::InvalidSchema)?;
-        let off = schema
-            .field_word_offset(idx)
-            .ok_or(EncodeError::InvalidSchema)?;
-        let width = schema.field_width(idx);
-        let force_absolute = (newly_exposed & bit) != 0;
-        if use_residual && field.kind.supports_residual() && !force_absolute {
-            write_field_residual(field, width, base, current, off, writer)?;
-        } else if use_residual && field.kind.supports_residual() && force_absolute {
-            writer.write_bool(true)?; // 1 = absolute
-            write_field_full(field, width, current, off, writer)?;
-        } else {
-            write_field_full(field, width, current, off, writer)?;
-        }
-    }
-    Ok(dirty != 0)
+    .map(|mask| mask != 0)
 }
 
 /// Decodes a `Full`, `FieldMask`, or `Residual` component record into `out_words`.
@@ -2018,6 +1901,50 @@ pub fn encode_component_full_prevalidated_profiled(
     writer: &mut BitWriter<'_>,
     stats: &mut FieldBitStats,
 ) -> Result<(), EncodeError> {
+    encode_full_inner(
+        schema,
+        words,
+        observer_view,
+        writer,
+        ProfileRecorder(stats, FieldBitStats::new()),
+    )
+}
+
+trait FieldBitRecorder {
+    fn field(&mut self, index: usize, bits: usize);
+    fn commit(self, header_bits: u64);
+}
+struct NoopRecorder;
+impl FieldBitRecorder for NoopRecorder {
+    fn field(&mut self, _: usize, _: usize) {}
+    fn commit(self, _: u64) {}
+}
+
+// Stage costs until the entire record succeeds, including zero-width writes.
+struct ProfileRecorder<'a>(&'a mut FieldBitStats, FieldBitStats);
+impl FieldBitRecorder for ProfileRecorder<'_> {
+    fn field(&mut self, index: usize, bits: usize) {
+        if let Some(cost) = self.1.field_bits.get_mut(index) {
+            *cost = bits as u64;
+        }
+        if let Some(count) = self.1.field_writes.get_mut(index) {
+            *count = 1;
+        }
+    }
+    fn commit(mut self, header_bits: u64) {
+        self.1.header_bits = header_bits;
+        self.1.record_count = 1;
+        self.0.merge(&self.1);
+    }
+}
+
+fn encode_full_inner(
+    schema: &ComponentSchema,
+    words: &[u32],
+    observer_view: ViewMask,
+    writer: &mut BitWriter<'_>,
+    mut recorder: impl FieldBitRecorder,
+) -> Result<(), EncodeError> {
     if !observer_view.is_valid() {
         return Err(EncodeError::InvalidSchema);
     }
@@ -2029,8 +1956,6 @@ pub fn encode_component_full_prevalidated_profiled(
     let header_delta = (writer.bits_written() - header_start) as u64;
 
     let mut rem = schema.fields_for_view(observer_view);
-    let mut local_bits = [0u64; MAX_FIELDS_PER_SCHEMA];
-    let mut local_writes = [0u64; MAX_FIELDS_PER_SCHEMA];
     while rem != 0 {
         let idx = rem.trailing_zeros() as usize;
         rem &= rem - 1;
@@ -2041,27 +1966,9 @@ pub fn encode_component_full_prevalidated_profiled(
         let width = schema.field_width(idx);
         let f_start = writer.bits_written();
         write_field_full(field, width, words, off, writer)?;
-        if let Some(slot) = local_bits.get_mut(idx) {
-            *slot = (writer.bits_written() - f_start) as u64;
-        }
-        if let Some(slot) = local_writes.get_mut(idx) {
-            *slot = 1;
-        }
+        recorder.field(idx, writer.bits_written() - f_start);
     }
-
-    // Commit counters only after the entire record succeeds so failed BufferFull writes stay pure.
-    stats.header_bits = stats.header_bits.saturating_add(header_delta);
-    stats.record_count = stats.record_count.saturating_add(1);
-    for idx in 0..schema.fields.len() {
-        if let (Some(dst_b), Some(&src_b)) = (stats.field_bits.get_mut(idx), local_bits.get(idx)) {
-            *dst_b = dst_b.saturating_add(src_b);
-        }
-        if let (Some(dst_w), Some(&src_w)) =
-            (stats.field_writes.get_mut(idx), local_writes.get(idx))
-        {
-            *dst_w = dst_w.saturating_add(src_w);
-        }
-    }
+    recorder.commit(header_delta);
     Ok(())
 }
 
@@ -2078,7 +1985,7 @@ pub fn encode_component_delta_profiled(
     writer: &mut BitWriter<'_>,
     stats: &mut FieldBitStats,
 ) -> Result<u64, EncodeError> {
-    encode_component_delta_profiled_inner(
+    encode_component_delta_inner(
         schema,
         base,
         current,
@@ -2087,7 +1994,7 @@ pub fn encode_component_delta_profiled(
         use_residual,
         true,
         writer,
-        stats,
+        ProfileRecorder(stats, FieldBitStats::new()),
     )
 }
 
@@ -2103,7 +2010,7 @@ pub fn encode_component_delta_prevalidated_profiled(
     writer: &mut BitWriter<'_>,
     stats: &mut FieldBitStats,
 ) -> Result<u64, EncodeError> {
-    encode_component_delta_profiled_inner(
+    encode_component_delta_inner(
         schema,
         base,
         current,
@@ -2112,12 +2019,12 @@ pub fn encode_component_delta_prevalidated_profiled(
         use_residual,
         false,
         writer,
-        stats,
+        ProfileRecorder(stats, FieldBitStats::new()),
     )
 }
 
 #[allow(clippy::too_many_arguments)]
-fn encode_component_delta_profiled_inner(
+fn encode_component_delta_inner(
     schema: &ComponentSchema,
     base: &[u32],
     current: &[u32],
@@ -2126,7 +2033,7 @@ fn encode_component_delta_profiled_inner(
     use_residual: bool,
     validate: bool,
     writer: &mut BitWriter<'_>,
-    stats: &mut FieldBitStats,
+    mut recorder: impl FieldBitRecorder,
 ) -> Result<u64, EncodeError> {
     if !observer_view.is_valid() || !acked_view.is_valid() {
         return Err(EncodeError::InvalidSchema);
@@ -2198,8 +2105,6 @@ fn encode_component_delta_profiled_inner(
     }
     let header_delta = (writer.bits_written() - header_start) as u64;
 
-    let mut local_bits = [0u64; MAX_FIELDS_PER_SCHEMA];
-    let mut local_writes = [0u64; MAX_FIELDS_PER_SCHEMA];
     let mut rem_dirty = dirty;
     while rem_dirty != 0 {
         let idx = rem_dirty.trailing_zeros() as usize;
@@ -2220,26 +2125,9 @@ fn encode_component_delta_profiled_inner(
         } else {
             write_field_full(field, width, current, off, writer)?;
         }
-        if let Some(slot) = local_bits.get_mut(idx) {
-            *slot = (writer.bits_written() - f_start) as u64;
-        }
-        if let Some(slot) = local_writes.get_mut(idx) {
-            *slot = 1;
-        }
+        recorder.field(idx, writer.bits_written() - f_start);
     }
-
-    stats.header_bits = stats.header_bits.saturating_add(header_delta);
-    stats.record_count = stats.record_count.saturating_add(1);
-    for idx in 0..schema.fields.len() {
-        if let (Some(dst_b), Some(&src_b)) = (stats.field_bits.get_mut(idx), local_bits.get(idx)) {
-            *dst_b = dst_b.saturating_add(src_b);
-        }
-        if let (Some(dst_w), Some(&src_w)) =
-            (stats.field_writes.get_mut(idx), local_writes.get(idx))
-        {
-            *dst_w = dst_w.saturating_add(src_w);
-        }
-    }
+    recorder.commit(header_delta);
     Ok(dirty)
 }
 

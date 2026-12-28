@@ -459,6 +459,10 @@ impl RelayAuthorityTable {
     ///   to `pending_acks` so the barrier cannot lift before the newly joined peer confirms the
     ///   active topology epoch.
     pub fn join_peer(&mut self, peer: PeerId) -> Vec<AuthorityBinding> {
+        self.join_peer_at(peer, BeforeFrame::ZERO)
+    }
+    /// Joins the live topology and stamps orphan reassignments at the supplied frame.
+    pub fn join_peer_at(&mut self, peer: PeerId, now_tick: BeforeFrame) -> Vec<AuthorityBinding> {
         let was_empty = self.live_peers.is_empty();
         let inserted = self.live_peers.insert(peer);
         if was_empty {
@@ -474,6 +478,7 @@ impl RelayAuthorityTable {
             for lease in self.leases.values_mut() {
                 if lease.binding.owner != peer || lease.is_guest {
                     lease.binding.owner = peer;
+                    lease.binding.effective_tick = now_tick;
                     lease.binding.authority_epoch = lease.binding.authority_epoch.saturating_add(1);
                     lease.is_guest = false;
                     lease.island_hop = 0;

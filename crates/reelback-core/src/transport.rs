@@ -469,6 +469,8 @@ pub struct InboundMessage {
 /// Explicit reason a [`TransportDriver::try_send`] refused to take ownership of a message.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SendError {
+    /// A different input was already sent for this unacknowledged tick.
+    ConflictingInput(crate::CompletedTick),
     /// Bounded driver queue or underlying SCTP/GNS/QUIC buffer is full.
     WouldBlock,
     /// Target session is not currently connected.
@@ -489,6 +491,7 @@ pub enum SendError {
 impl fmt::Display for SendError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::ConflictingInput(tick) => write!(f, "conflicting input for tick {}", tick.get()),
             Self::WouldBlock => f.write_str("transport send queue full (would block)"),
             Self::NotConnected => f.write_str("session not connected"),
             Self::UnsupportedLane => f.write_str("unsupported semantic lane"),
@@ -793,35 +796,30 @@ pub fn drain_session_fenced_events<Q>(
 ) -> PollOutcome {
     let mut tracker = PollBudgetTracker::new(budget);
     let mut blocked_sessions: BTreeSet<SessionId> = BTreeSet::new();
-    let count = queue.len();
-    let mut stop_remaining = false;
-
-    for _ in 0..count {
-        let Some(item) = queue.pop_front() else {
-            break;
-        };
-        if stop_remaining {
-            queue.push_back(item);
-            continue;
-        }
+    let mut deferred = Vec::new();
+    while !tracker.events_exhausted() {
+        let Some(item) = queue.pop_front() else { break };
         let sid = session_of(&item);
         if blocked_sessions.contains(&sid) {
-            queue.push_back(item);
+            deferred.push(item);
             continue;
         }
         match tracker.try_consume(bytes_of(&item)) {
             PollBudgetDecision::Accept => on_emit(item),
             PollBudgetDecision::EventsExhausted => {
-                queue.push_back(item);
-                stop_remaining = true;
+                deferred.push(item);
+                break;
             }
             PollBudgetDecision::BytesExhausted | PollBudgetDecision::OversizedForBudget { .. } => {
                 blocked_sessions.insert(sid);
-                queue.push_back(item);
+                deferred.push(item);
             }
         }
     }
 
+    for item in deferred.into_iter().rev() {
+        queue.push_front(item);
+    }
     PollOutcome {
         next_wakeup: None,
         has_pending_work: !queue.is_empty(),
@@ -1441,7 +1439,7 @@ impl LazyFragmentPool {
         self.global_payload_bytes
     }
 
-    /// Total unfinished accounted bytes (payload + metadata overhead) retained across all peers.
+    /// Total reserved completion capacity (declared payload and all metadata) across peers.
     #[inline]
     #[must_use]
     pub const fn global_accounted_bytes(&self) -> usize {
@@ -1455,7 +1453,7 @@ impl LazyFragmentPool {
         self.peer_payload_bytes.get(&session).copied().unwrap_or(0)
     }
 
-    /// Unfinished accounted bytes (payload + metadata overhead) retained for `session`.
+    /// Reserved completion capacity (declared payload and all metadata) for `session`.
     #[inline]
     #[must_use]
     pub fn peer_accounted_bytes(&self, session: SessionId) -> usize {
@@ -1527,6 +1525,12 @@ impl LazyFragmentPool {
             self.completed_ids.remove(&key);
         }
 
+        // Reserve completion capacity once, while storing only arrived chunks.
+        let reservation = usize::from(part_count)
+            .checked_mul(FRAGMENT_PART_OVERHEAD_BYTES)
+            .and_then(|n| n.checked_add(FRAGMENT_ENTRY_OVERHEAD_BYTES))
+            .and_then(|n| n.checked_add(declared_total_bytes))
+            .ok_or(DecodeError::BudgetExceeded)?;
         let is_new_entry = !self.entries.contains_key(&key);
         let completing_now = if let Some(existing) = self.entries.get(&key) {
             if existing.declared_total_bytes == declared_total_bytes
@@ -1543,11 +1547,7 @@ impl LazyFragmentPool {
                 if min_final_bytes > declared_total_bytes {
                     return Err(DecodeError::BudgetExceeded);
                 }
-                let new_charge = chunk
-                    .len()
-                    .checked_add(FRAGMENT_PART_OVERHEAD_BYTES)
-                    .and_then(|c| c.checked_add(FRAGMENT_ENTRY_OVERHEAD_BYTES))
-                    .ok_or(DecodeError::BudgetExceeded)?;
+                let new_charge = reservation;
                 let base_peer_acct = self
                     .peer_accounted_bytes(session)
                     .saturating_sub(existing.accounted_bytes);
@@ -1649,17 +1649,7 @@ impl LazyFragmentPool {
         };
 
         // Enforce per-peer and global caps on payload + metadata overhead BEFORE allocating.
-        let charge = chunk
-            .len()
-            .checked_add(FRAGMENT_PART_OVERHEAD_BYTES)
-            .and_then(|c| {
-                if is_new_entry {
-                    c.checked_add(FRAGMENT_ENTRY_OVERHEAD_BYTES)
-                } else {
-                    Some(c)
-                }
-            })
-            .ok_or(DecodeError::BudgetExceeded)?;
+        let charge = if is_new_entry { reservation } else { 0 };
         let cur_peer_acct = self.peer_accounted_bytes(session);
         let next_peer_acct = cur_peer_acct
             .checked_add(charge)

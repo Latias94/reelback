@@ -70,7 +70,10 @@ impl BulkChunkConfig {
     #[must_use]
     pub fn from_payload_limits(limits: PayloadLimits) -> Self {
         Self {
-            max_chunk_wire_bytes: limits.max_reliable_message.saturating_sub(1),
+            max_chunk_wire_bytes: limits
+                .max_reliable_message
+                .saturating_sub(1)
+                .min(limits.preferred_bulk_chunk),
             ..Self::default()
         }
     }
@@ -93,6 +96,18 @@ pub struct BulkChunkSender<'a> {
     index: u16,
 }
 impl<'a> BulkChunkSender<'a> {
+    /// Checks the receiver transfer limit and wire part count before sending anything.
+    pub fn with_config(
+        transfer_id: u32,
+        payload: &'a [u8],
+        config: BulkChunkConfig,
+    ) -> Result<Self, BulkError> {
+        check_size(payload.len(), config.max_reassembled_bytes)?;
+        if payload.len() > config.max_total_buffered_bytes {
+            return Err(BulkError::BufferBudgetExceeded);
+        }
+        Self::new(transfer_id, payload, config.max_chunk_wire_bytes)
+    }
     /// Plans a transfer without copying its payload. Empty payloads use one frame.
     pub fn new(
         transfer_id: u32,

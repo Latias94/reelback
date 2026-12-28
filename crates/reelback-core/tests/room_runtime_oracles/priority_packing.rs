@@ -1004,3 +1004,83 @@ fn reentry_discards_old_motion_and_late_teleport_cuts_extrapolation() {
     }
     assert_eq!(smooth.visual_offset, [0.; 3]);
 }
+
+#[test]
+fn older_batches_reject_future_words_and_full_fits_when_residual_does_not() {
+    use reelback_wire::{ComponentSchema, FieldDesc, FieldKind};
+    const FIELDS: &[FieldDesc] =
+        &[
+            FieldDesc::new("counter", FieldKind::BoundedU32 { min: 0, max: 63 })
+                .with_residual_bits(3),
+        ];
+    let mut schemas = SchemaTable::new();
+    let component = schemas
+        .register(ComponentSchema::new("Counter", 1, FIELDS).unwrap())
+        .unwrap();
+    let entity = entity(1, 0);
+    let mut shadow = ShadowTable::new();
+    let mut peer = PeerReplicationState::new(PeerId(1));
+    let mut priority = PriorityAccumulator::new();
+    let mut packer = MtuStateDatagramPacker::new();
+    let candidates = [PriorityCandidate {
+        entity,
+        component,
+        view: ViewMask::PUBLIC,
+        base_relevance: 100,
+        spawn_gen: 1,
+    }];
+    let mut buf = [0u8; 62]; // 14 header + 47 prefix + 8 bits Full. Residual needs an escape.
+    shadow
+        .upsert(&schemas, entity, component, CompletedTick(2), &[0], false)
+        .unwrap();
+    for words in [[0], [1]] {
+        assert_eq!(
+            shadow.upsert(&schemas, entity, component, CompletedTick(1), &words, false),
+            Err(ReplicationError::StaleTick {
+                latest: CompletedTick(2),
+                provided: CompletedTick(1)
+            })
+        );
+    }
+    assert!(matches!(
+        packer.prepare_for_peer(
+            &shadow,
+            &schemas,
+            &peer,
+            &mut priority,
+            &candidates,
+            CompletedTick(1),
+            62,
+            &mut buf
+        ),
+        Err(ReplicationError::MissingShadowEntry)
+    ));
+    for (tick, value) in [(2, 0), (3, 63)] {
+        shadow
+            .upsert(
+                &schemas,
+                entity,
+                component,
+                CompletedTick(tick),
+                &[value],
+                false,
+            )
+            .unwrap();
+        let summary = packer
+            .pack_for_peer(
+                &shadow,
+                &schemas,
+                &mut peer,
+                &mut priority,
+                &candidates,
+                CompletedTick(tick),
+                62,
+                &mut buf,
+                |_, _, _| {},
+            )
+            .unwrap();
+        assert_eq!(summary.bytes_written, 62);
+        assert_eq!(buf[61] & 3, reelback_wire::StateEncoding::Full as u8);
+        assert_eq!(peer.on_state_ack(summary.batch_id, 1), 1);
+    }
+}

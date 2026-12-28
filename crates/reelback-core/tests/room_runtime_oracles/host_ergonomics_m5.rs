@@ -404,6 +404,10 @@ fn prediction_deadband_decay_rollback_and_teleport_are_render_only() {
         ..auth
     };
     predicted.position_m[0] += 0.001;
+    let mut sleeping = PredictedEntityController::new(ReconcileThresholds::default(), 0.1, 2.0);
+    let wake =
+        sleeping.evaluate_authoritative_with_sleep(CompletedTick(1), &auth, &auth, true, false);
+    assert_eq!(wake.zone, ReconcileZone::SoftReconcile);
     let skip = controller.evaluate_authoritative(CompletedTick(1), &predicted, &auth);
     assert_eq!(skip.zone, ReconcileZone::SkipNoOp);
     assert_eq!(skip.visual_offset_m, [0.0; 3]);

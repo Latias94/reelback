@@ -338,7 +338,9 @@ impl PeerReplicationState {
             !self.sleeping_debt.is_empty() && self.sleeping_debt.contains_key(&key);
         let base_entry = self.baselines.get(&key);
         let hint = base_entry.and_then(|e| e.shadow_slot);
-        let Some((slot, shadow_entry)) = shadow.resolve_entry(entity, component, hint) else {
+        let Ok((slot, shadow_entry, words)) =
+            shadow.resolve_for_tick(entity, component, CompletedTick(u64::MAX), hint)
+        else {
             return Ok(None);
         };
 
@@ -352,13 +354,14 @@ impl PeerReplicationState {
         }
 
         self.encode_resolved_for_peer(
-            shadow,
+            words,
             schemas,
             entity,
             component,
             slot,
             shadow_entry,
             base_entry.map(|e| &e.baseline),
+            false,
             current_view,
             writer,
         )
@@ -379,24 +382,46 @@ impl PeerReplicationState {
         current_view: ViewMask,
         writer: &mut BitWriter<'_>,
     ) -> Result<(StateEncoding, SentRecordMeta), ReplicationError> {
+        self.encode_at(
+            shadow,
+            schemas,
+            entity,
+            component,
+            current_view,
+            CompletedTick(u64::MAX),
+            false,
+            writer,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn encode_at(
+        &self,
+        shadow: &ShadowTable,
+        schemas: &SchemaTable,
+        entity: EntityKey,
+        component: ComponentId,
+        current_view: ViewMask,
+        tick: CompletedTick,
+        force_full: bool,
+        writer: &mut BitWriter<'_>,
+    ) -> Result<(StateEncoding, SentRecordMeta), ReplicationError> {
         if !current_view.is_valid() || current_view == ViewMask::NONE {
             return Err(ReplicationError::Encode(EncodeError::InvalidSchema));
         }
         let key = (entity, component);
         let base_entry = self.baselines.get(&key);
         let hint = base_entry.and_then(|e| e.shadow_slot);
-        let (slot, shadow_entry) = shadow
-            .resolve_entry(entity, component, hint)
-            .ok_or(ReplicationError::MissingShadowEntry)?;
-
+        let (slot, shadow_entry, words) = shadow.resolve_for_tick(entity, component, tick, hint)?;
         self.encode_resolved_for_peer(
-            shadow,
+            words,
             schemas,
             entity,
             component,
             slot,
             shadow_entry,
             base_entry.map(|e| &e.baseline),
+            force_full,
             current_view,
             writer,
         )
@@ -406,47 +431,38 @@ impl PeerReplicationState {
     #[inline]
     fn encode_resolved_for_peer(
         &self,
-        shadow: &ShadowTable,
+        current_words: &[u32],
         schemas: &SchemaTable,
         entity: EntityKey,
         component: ComponentId,
         slot: ShadowSlot,
         shadow_entry: &ShadowEntry,
         base: Option<&PeerBaseline>,
+        force_full: bool,
         current_view: ViewMask,
         writer: &mut BitWriter<'_>,
     ) -> Result<(StateEncoding, SentRecordMeta), ReplicationError> {
         let schema = schemas
             .get(component)
             .ok_or(ReplicationError::UnknownSchema(component))?;
-        let current_words = shadow
-            .words
-            .get(shadow_entry.word_offset..shadow_entry.word_offset + shadow_entry.word_len)
-            .ok_or(ReplicationError::MissingShadowEntry)?;
-
         let proj_gen = base.map_or(self.next_projection_gen, |b| b.projection_gen);
-        let maybe_base = base.and_then(|b| {
-            let handle = b.acked_history?;
-            let words = shadow_entry.lookup_history(handle)?;
-            Some((words, b.acked_view_mask, b.acked_rev))
-        });
-
+        let maybe_base = base
+            .filter(|b| !force_full && b.acked_view_mask != ViewMask::NONE && b.acked_rev != 0)
+            .and_then(|b| {
+                let words = shadow_entry.lookup_history(b.acked_history?)?;
+                Some((words, b.acked_view_mask, b.acked_rev))
+            });
         let (encoding, base_rev) = if let Some((base_words, acked_view, acked_rev)) = maybe_base {
-            if acked_view == ViewMask::NONE || acked_rev == 0 {
-                encode_component_full_prevalidated(schema, current_words, current_view, writer)?;
-                (StateEncoding::Full, 0)
-            } else {
-                let _ = encode_component_delta_prevalidated(
-                    schema,
-                    base_words,
-                    current_words,
-                    current_view,
-                    acked_view,
-                    true,
-                    writer,
-                )?;
-                (StateEncoding::Residual, acked_rev)
-            }
+            encode_component_delta_prevalidated(
+                schema,
+                base_words,
+                current_words,
+                current_view,
+                acked_view,
+                true,
+                writer,
+            )?;
+            (StateEncoding::Residual, acked_rev)
         } else {
             encode_component_full_prevalidated(schema, current_words, current_view, writer)?;
             (StateEncoding::Full, 0)

@@ -7,6 +7,7 @@ struct World {
     frame: u64,
     sum: u64,
     fail: bool,
+    fail_restore: bool,
 }
 
 impl RollbackBackend for World {
@@ -23,6 +24,9 @@ impl RollbackBackend for World {
     }
 
     fn restore(&mut self, s: &Self) -> Result<(), Self::Error> {
+        if self.fail_restore {
+            return Err("restore");
+        }
         *self = s.clone();
         Ok(())
     }
@@ -569,7 +573,13 @@ fn effectful_arena_preserves_bound_ack_on_bad_checkpoint_and_resets_on_success()
             .contains_key(&BeforeFrame(1))
     );
     let _ = right.poll(now, PollBudget::default(), &mut vec![]);
-    let _ = left.poll(now, PollBudget::default(), &mut vec![]);
+    let mut events = vec![];
+    let _ = left.poll(now, PollBudget::default(), &mut events);
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, ArenaRoomEvent::RollbackAborted(_)))
+    );
     assert_eq!(
         left.peer_ack(id).unwrap().contiguous_through,
         Some(BeforeFrame(0))
@@ -1177,8 +1187,10 @@ fn unbound_flood_disconnects_then_rebinds_a_fresh_generation() {
 
 #[derive(Clone, Debug, PartialEq)]
 struct Run(u8);
+thread_local! {static ENCODE_CALLS:std::cell::Cell<usize>=const { std::cell::Cell::new(0) };}
 impl InputCodec<Run> for Run {
     fn encode_input(input: &Run, out: &mut Vec<u8>) -> Result<(), EncodeError> {
+        ENCODE_CALLS.set(ENCODE_CALLS.get() + 1);
         out.resize(usize::from(input.0), 1);
         Ok(())
     }
@@ -1444,51 +1456,100 @@ fn reliable_conflicts_and_future_overflow_disconnect_without_extra_insertions() 
 }
 
 #[test]
-fn mtu_rejection_keeps_live_and_historical_retry_slots_editable() {
-    let (server, _client, id) = link();
+fn mtu_rejection_leaves_live_editable_and_lost_ack_does_not_block_short_inputs() {
+    let (server, client, id) = link();
     let mut world = Runs::default();
+    let mut remote = Runs::default();
     let mut session = RollbackSession::<Runs, Run>::new(arena_config(0), Run(0)).unwrap();
     session.initialize_from_host(&mut world).unwrap();
+    let mut second = RollbackSession::<Runs, Run>::new(arena_config(1), Run(0)).unwrap();
+    second.initialize_from_host(&mut remote).unwrap();
     let mut arena =
         ArenaRoom::<_, Runs, _>::new(server, session, RepeatLastInputPredictor, Run(0), 4);
+    let mut other =
+        ArenaRoom::<_, Runs, _>::new(client, second, RepeatLastInputPredictor, Run(0), 4);
     let now = Timestamp::ZERO;
     let _ = arena.poll(now, PollBudget::default(), &mut vec![]);
     arena.bind_peer_player(id, 1).unwrap();
-    for (frame, mtu, input, actual, retry) in [(0, 60, 44, 61, 43), (1, 50, 1, 60, 2)] {
-        assert!(arena.driver_mut().set_payload_limits(
-            id,
-            PayloadLimits {
-                max_unreliable_payload: mtu,
-                ..Default::default()
-            }
-        ));
-        let before = arena.session().local_sent_history().clone();
-        assert_eq!(
-            arena.advance_local_frame(&mut world, Run(input), now),
-            Err(ArenaRoomError::Send(SendError::TooLarge {
-                actual,
-                maximum: mtu
-            }))
-        );
-        assert_eq!(arena.session().local_sent_history(), &before);
-        if frame == 1 {
-            assert!(
-                arena
-                    .driver_mut()
-                    .set_payload_limits(id, PayloadLimits::default())
-            );
+    other.bind_peer_player(id, 0).unwrap();
+    assert!(arena.driver_mut().set_payload_limits(
+        id,
+        PayloadLimits {
+            max_unreliable_payload: 60,
+            ..Default::default()
         }
-        arena
-            .advance_local_frame(&mut world, Run(retry), now)
-            .unwrap();
-        assert_eq!(
-            arena
-                .session()
-                .local_sent_history()
-                .get(&BeforeFrame(frame)),
-            Some(&Run(retry))
-        );
-    }
+    ));
+    assert_eq!(
+        arena.advance_local_frame(&mut world, Run(44), now),
+        Err(ArenaRoomError::Send(SendError::TooLarge {
+            actual: 61,
+            maximum: 60
+        }))
+    );
+    assert!(arena.session().local_sent_history().is_empty());
+    ENCODE_CALLS.set(0);
+    arena.advance_local_frame(&mut world, Run(43), now).unwrap();
+    let _ = other.poll(now, PollBudget::default(), &mut vec![]);
+    let mut lost = vec![];
+    let _ = arena
+        .driver_mut()
+        .poll(now, &mut lost, PollBudget::default());
+    assert!(
+        lost.iter().any(
+            |e| matches!(e,TransportEvent::Message(m) if m.payload[0]==WIRE_TAG_ARENA_INPUT_ACK)
+        )
+    );
+    assert!(arena.driver_mut().set_payload_limits(
+        id,
+        PayloadLimits {
+            max_unreliable_payload: 50,
+            ..Default::default()
+        }
+    ));
+    arena.advance_local_frame(&mut world, Run(1), now).unwrap();
+    assert_eq!(
+        ENCODE_CALLS.get(),
+        2,
+        "each frozen sample should be encoded only once"
+    );
+    assert_eq!(
+        arena.session().local_sent_history().get(&BeforeFrame(1)),
+        Some(&Run(1))
+    );
+    let mut events = vec![];
+    let _ = other.poll(now, PollBudget::default(), &mut events);
+    assert!(events.iter().any(|e| matches!(
+        e,
+        ArenaRoomEvent::RemoteInputReceived {
+            frame: BeforeFrame(1),
+            ..
+        }
+    )));
+    let _ = arena.poll(now, PollBudget::default(), &mut vec![]);
+    assert_eq!(
+        arena.peer_ack(id).unwrap().contiguous_through,
+        Some(BeforeFrame(1))
+    );
+}
+
+#[test]
+fn fresh_initialization_with_identical_basis_forgets_reliable_cursor() {
+    let (mut server, client, id) = link();
+    let mut world = World::default();
+    let mut arena = room(Reliable(client), 1, &mut world);
+    arena.bind_peer_player(id, 0).unwrap();
+    let now = Timestamp::ZERO;
+    arena.advance_local_frame(&mut world, 7, now).unwrap();
+    let _ = server.poll(now, &mut vec![], PollBudget::default());
+    world = World::default();
+    arena
+        .session_mut()
+        .initialize_from_host(&mut world)
+        .unwrap();
+    arena.advance_local_frame(&mut world, 9, now).unwrap();
+    let mut events = vec![];
+    let _ = server.poll(now, &mut events, PollBudget::default());
+    assert!(events.iter().any(|e|matches!(e,TransportEvent::Message(m) if m.payload[0]==WIRE_TAG_ARENA_INPUT_BUNDLE && m.payload.ends_with(&9u32.to_le_bytes()))));
 }
 
 #[test]
@@ -1755,4 +1816,25 @@ fn session_mut_checkpoint_resyncs_arena_peer_cursors_automatically() {
     let _ = left.poll(now, PollBudget::default(), &mut vec![]);
     assert_eq!(left.peer_ack(id).unwrap().contiguous_through, None);
     assert_eq!(left.peer_ack(id).unwrap().membership_epoch, 0);
+}
+
+#[test]
+fn poisoned_arena_can_install_a_fresh_checkpoint() {
+    let (server, _client, _) = link();
+    let mut world = World::default();
+    let mut arena = room(server, 0, &mut world);
+    world.fail = true;
+    world.fail_restore = true;
+    assert_eq!(
+        arena.advance_local_frame(&mut world, 1, Timestamp::ZERO),
+        Err(ArenaRoomError::RollbackAborted)
+    );
+    assert_eq!(arena.session().status(), SessionStatus::Poisoned);
+    world.fail = false;
+    world.fail_restore = false;
+    resume_at(&mut arena, &mut world, 10, false);
+    assert_eq!(arena.session().status(), SessionStatus::Running);
+    arena
+        .advance_local_frame(&mut world, 2, Timestamp::ZERO)
+        .unwrap();
 }

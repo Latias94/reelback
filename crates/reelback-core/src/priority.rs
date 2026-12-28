@@ -1257,44 +1257,55 @@ impl MtuStateDatagramPacker {
             let mut too_large = false;
             for item in unit {
                 let cand = item.candidate;
-                let mut writer = BitWriter::new(&mut rec_buf);
-                let (encoding, meta) = match peer.encode_component_for_peer(
-                    shadow,
-                    schemas,
-                    cand.entity,
-                    cand.component,
-                    cand.view,
-                    &mut writer,
-                ) {
-                    Ok(pair) => pair,
-                    Err(ReplicationError::Encode(EncodeError::BufferFull)) => {
-                        too_large = true;
-                        break;
+                let mut force_full = false;
+                let encoded = loop {
+                    let mut writer = BitWriter::new(&mut rec_buf);
+                    let result = peer
+                        .encode_at(
+                            shadow,
+                            schemas,
+                            cand.entity,
+                            cand.component,
+                            cand.view,
+                            tick,
+                            force_full,
+                            &mut writer,
+                        )
+                        .and_then(|(encoding, meta)| {
+                            let bits = writer.bits_written() as u32;
+                            Ok((encoding, meta, bits, writer.finish()?))
+                        });
+                    match result {
+                        Ok((encoding, meta, bits, len)) => {
+                            if let Some(prefix_len) = encode_record_prefix(
+                                compact,
+                                schemas,
+                                cand,
+                                &meta,
+                                len,
+                                &mut prefix,
+                            ) && bytes + prefix_len + len <= max_single_budget
+                            {
+                                break Some((encoding, meta, bits, len, prefix_len));
+                            }
+                            if encoding != StateEncoding::Residual {
+                                break None;
+                            }
+                        }
+                        Err(ReplicationError::Encode(EncodeError::BufferFull)) if !force_full => {}
+                        Err(ReplicationError::Encode(EncodeError::BufferFull)) => break None,
+                        Err(e) => {
+                            self.discard_prepared();
+                            return Err(e);
+                        }
                     }
-                    Err(e) => {
-                        self.discard_prepared();
-                        return Err(e);
-                    }
+                    force_full = true;
                 };
-                let bits_written = writer.bits_written() as u32;
-                let payload_len = match writer.finish() {
-                    Ok(len) => len,
-                    Err(e) => {
-                        self.discard_prepared();
-                        return Err(e.into());
-                    }
-                };
-                let Some(prefix_len) =
-                    encode_record_prefix(compact, schemas, cand, &meta, payload_len, &mut prefix)
-                else {
+                let Some((encoding, meta, bits_written, payload_len, prefix_len)) = encoded else {
                     too_large = true;
                     break;
                 };
                 bytes += prefix_len + payload_len;
-                if bytes > max_single_budget {
-                    too_large = true;
-                    break;
-                }
                 // Keep measuring after running out of room to distinguish deferral
                 // from a group that would exceed even an empty datagram.
                 if !slots_fit || bytes > mtu - cursor {
@@ -1575,197 +1586,50 @@ pub fn decode_state_batch_datagram(
     scratch: &mut StateBatchDecodeScratch,
     sink: &mut impl StateBatchSink,
 ) -> Result<(DecodedBatchHeader, u64), DecodeError> {
-    budget.check_datagram_len(datagram.len())?;
-    budget.charge_message()?;
-    if datagram.len() < STATE_BATCH_HEADER_BYTES {
-        return Err(DecodeError::UnexpectedEof);
-    }
-    let tag = *datagram.first().ok_or(DecodeError::UnexpectedEof)?;
-    if tag != WIRE_TAG_STATE_BATCH {
-        return Err(DecodeError::SchemaMismatch);
-    }
-    let record_count = *datagram.get(1).ok_or(DecodeError::UnexpectedEof)?;
-    if record_count == 0 {
-        return Err(DecodeError::ValueOutOfRange);
-    }
-    if usize::from(record_count) > MAX_RECORDS_PER_STATE_BATCH {
-        return Err(DecodeError::BudgetExceeded);
-    }
-    let batch_id = read_u32_le(datagram, 2)?;
-    if batch_id == 0 {
-        return Err(DecodeError::ValueOutOfRange);
-    }
-    let tick = CompletedTick(read_u64_le(datagram, 6)?);
-    let header = DecodedBatchHeader {
-        batch_id,
-        tick,
-        record_count,
-    };
-
-    scratch.staged_records.clear();
-    scratch.staged_words.clear();
-    let mut cursor = STATE_BATCH_HEADER_BYTES;
-
-    // Phase 1: Decode and validate EVERY record into staging buffers (zero sink mutations on error).
-    for rec_idx in 0..usize::from(record_count) {
-        let prefix_end = cursor
-            .checked_add(STATE_RECORD_PREFIX_BYTES)
-            .ok_or(DecodeError::UnexpectedEof)?;
-        if prefix_end > datagram.len() {
-            return Err(DecodeError::UnexpectedEof);
-        }
-        let raw_net_id = read_u64_le(datagram, cursor)?;
-        let net_id = NetworkEntityId::new(raw_net_id).ok_or(DecodeError::ValueOutOfRange)?;
-        let spawn_incarnation = read_u32_le(datagram, cursor + 8)?;
-        let spawn_gen = read_u64_le(datagram, cursor + 12)?;
-        let comp_id = ComponentId(read_u64_le(datagram, cursor + 20)?);
-        let base_rev = read_u64_le(datagram, cursor + 28)?;
-        let record_rev = read_u64_le(datagram, cursor + 36)?;
-        if record_rev == 0 || base_rev > record_rev {
-            return Err(DecodeError::ValueOutOfRange);
-        }
-        let raw_view = *datagram
-            .get(cursor + 44)
-            .ok_or(DecodeError::UnexpectedEof)?;
-        if raw_view == 0 || (raw_view & !ViewMask::ALL.0) != 0 {
-            return Err(DecodeError::ValueOutOfRange);
-        }
-        let view = ViewMask(raw_view);
-        let payload_len = usize::from(read_u16_le(datagram, cursor + 45)?);
-        if payload_len > MAX_SINGLE_RECORD_BYTES {
-            return Err(DecodeError::BudgetExceeded);
-        }
-        let payload_end = prefix_end
-            .checked_add(payload_len)
-            .ok_or(DecodeError::UnexpectedEof)?;
-        let payload = datagram
-            .get(prefix_end..payload_end)
-            .ok_or(DecodeError::UnexpectedEof)?;
-        cursor = payload_end;
-
-        let entity = EntityKey::new(net_id, spawn_incarnation);
-        let schema = schemas.get(comp_id).ok_or(DecodeError::SchemaMismatch)?;
-        let word_len = schema.word_count();
-        scratch.decoded_words.clear();
-        scratch.decoded_words.resize(word_len, 0);
-
-        let mut peek_reader = BitReader::new(payload);
-        let mode_bits = peek_reader.read_bits(2)?;
-        let mode = StateEncoding::from_bits(mode_bits)?;
-
-        scratch.baseline_words.clear();
-        let has_base = if matches!(mode, StateEncoding::Full) {
-            if base_rev != 0 {
+    decode_batch(
+        schemas,
+        datagram,
+        budget,
+        scratch,
+        sink,
+        WIRE_TAG_STATE_BATCH,
+        |datagram, mut cursor| {
+            let prefix_end = cursor
+                .checked_add(STATE_RECORD_PREFIX_BYTES)
+                .ok_or(DecodeError::UnexpectedEof)?;
+            if prefix_end > datagram.len() {
+                return Err(DecodeError::UnexpectedEof);
+            }
+            let raw_net_id = read_u64_le(datagram, cursor)?;
+            let net_id = NetworkEntityId::new(raw_net_id).ok_or(DecodeError::ValueOutOfRange)?;
+            let spawn_incarnation = read_u32_le(datagram, cursor + 8)?;
+            let spawn_gen = read_u64_le(datagram, cursor + 12)?;
+            let comp_id = ComponentId(read_u64_le(datagram, cursor + 20)?);
+            let base_rev = read_u64_le(datagram, cursor + 28)?;
+            let record_rev = read_u64_le(datagram, cursor + 36)?;
+            if record_rev == 0 || base_rev > record_rev {
                 return Err(DecodeError::ValueOutOfRange);
             }
-            false
-        } else if base_rev == 0 {
-            return Err(DecodeError::ValueOutOfRange);
-        } else {
-            sink.load_baseline(entity, comp_id, base_rev, &mut scratch.baseline_words)
-        };
-
-        if !matches!(mode, StateEncoding::Full) && !has_base {
-            // Structurally validate the missing-baseline delta record end-to-end (masks, field
-            // wire gates, decode work budget, and trailing bit padding) to preserve whole-batch
-            // atomicity against malformed payloads.
-            let mut reader = BitReader::new(payload);
-            let _ = validate_component_delta_without_baseline(schema, view, &mut reader, budget)?;
-            reader.finish()?;
-            scratch.staged_records.push(StagedRecord {
-                rec_idx,
-                entity,
-                spawn_gen,
-                component: comp_id,
+            let raw_view = *datagram
+                .get(cursor + 44)
+                .ok_or(DecodeError::UnexpectedEof)?;
+            if raw_view == 0 || (raw_view & !ViewMask::ALL.0) != 0 {
+                return Err(DecodeError::ValueOutOfRange);
+            }
+            let view = ViewMask(raw_view);
+            let payload_len = usize::from(read_u16_le(datagram, cursor + 45)?);
+            cursor = prefix_end;
+            Ok(RecordPrefix {
+                cursor,
+                target: Some((EntityKey::new(net_id, spawn_incarnation), spawn_gen)),
+                comp_id,
+                base_rev,
                 record_rev,
                 view,
-                action: DecodedRecordAction::MissingBaseline,
-                word_start: 0,
-                word_len: 0,
-            });
-            continue;
-        }
-
-        let base_slice = if has_base {
-            Some(scratch.baseline_words.as_slice())
-        } else {
-            None
-        };
-        let mut reader = BitReader::new(payload);
-        let enc = reelback_wire::decode_component_materialized(
-            schema,
-            base_slice,
-            sink.materialized_fields(entity, comp_id, base_rev),
-            view,
-            &mut reader,
-            budget,
-            &mut scratch.decoded_words,
-        )?;
-        reader.finish()?;
-
-        let word_start = scratch.staged_words.len();
-        let word_len = if enc.is_some() {
-            scratch
-                .staged_words
-                .extend_from_slice(&scratch.decoded_words);
-            word_len
-        } else {
-            0
-        };
-        scratch.staged_records.push(StagedRecord {
-            rec_idx,
-            entity,
-            spawn_gen,
-            component: comp_id,
-            record_rev,
-            view,
-            action: enc.map_or(
-                DecodedRecordAction::MissingBaseline,
-                DecodedRecordAction::Applied,
-            ),
-            word_start,
-            word_len,
-        });
-    }
-
-    if cursor != datagram.len() {
-        return Err(DecodeError::TrailingData);
-    }
-
-    // Phase 2: Commit staged records to sink and build `applied_mask` strictly from sink outcomes.
-    let mut applied_mask = 0u64;
-    for idx in 0..scratch.staged_records.len() {
-        let Some(&rec) = scratch.staged_records.get(idx) else {
-            break;
-        };
-        let words = if rec.word_len == 0 {
-            &[]
-        } else {
-            scratch
-                .staged_words
-                .get(rec.word_start..rec.word_start + rec.word_len)
-                .unwrap_or(&[])
-        };
-        let outcome = sink.on_record(
-            batch_id,
-            rec.entity,
-            rec.spawn_gen,
-            rec.component,
-            rec.record_rev,
-            rec.view,
-            tick,
-            rec.action,
-            words,
-        );
-        if matches!(
-            outcome,
-            RecordApplyOutcome::Applied | RecordApplyOutcome::AlreadyMaterialized
-        ) {
-            applied_mask |= 1u64 << rec.rec_idx;
-        }
-    }
-
-    Ok((header, applied_mask))
+                payload_len,
+            })
+        },
+    )
 }
 
 /// Decodes a compact `SessionEntitySlot` state batch datagram (`WIRE_TAG_STATE_BATCH_COMPACT`)
@@ -1785,13 +1649,98 @@ pub fn decode_compact_state_batch_datagram(
     mut resolve_slot: impl FnMut(SessionEntitySlot) -> Option<(EntityKey, u64)>,
     sink: &mut impl StateBatchSink,
 ) -> Result<(DecodedBatchHeader, u64), DecodeError> {
+    decode_batch(
+        schemas,
+        datagram,
+        budget,
+        scratch,
+        sink,
+        WIRE_TAG_STATE_BATCH_COMPACT,
+        |datagram, mut cursor| {
+            let b0 = *datagram.get(cursor).ok_or(DecodeError::UnexpectedEof)?;
+            let b1 = *datagram.get(cursor + 1).ok_or(DecodeError::UnexpectedEof)?;
+            let b2 = *datagram.get(cursor + 2).ok_or(DecodeError::UnexpectedEof)?;
+            cursor += 3;
+            let hdr24 = u32::from(b0) | (u32::from(b1) << 8) | (u32::from(b2) << 16);
+            // Bit 23 is reserved and MUST be zero.
+            if (hdr24 & (1 << 23)) != 0 {
+                return Err(DecodeError::ValueOutOfRange);
+            }
+            let slot = SessionEntitySlot::from_u32_18(hdr24 & 0x3_ffff)
+                .ok_or(DecodeError::ValueOutOfRange)?;
+            let raw_view = ((hdr24 >> 18) & 0x0f) as u8;
+            if raw_view == 0 {
+                return Err(DecodeError::ValueOutOfRange);
+            }
+            let view = ViewMask(raw_view);
+            let has_base_rev = ((hdr24 >> 22) & 1) != 0;
+
+            let schema_idx_raw = read_canonical_varint_u64(datagram, &mut cursor)?;
+            let schema_idx =
+                u16::try_from(schema_idx_raw).map_err(|_| DecodeError::SchemaMismatch)?;
+            let schema = schemas
+                .get_by_compact_index(schema_idx)
+                .ok_or(DecodeError::SchemaMismatch)?;
+            let comp_id = schema.id();
+
+            let record_rev = read_canonical_varint_u64(datagram, &mut cursor)?;
+            if record_rev == 0 {
+                return Err(DecodeError::ValueOutOfRange);
+            }
+            let base_rev = if has_base_rev {
+                let rev_diff = read_canonical_varint_u64(datagram, &mut cursor)?;
+                let base = record_rev
+                    .checked_sub(rev_diff)
+                    .ok_or(DecodeError::ValueOutOfRange)?;
+                if base == 0 {
+                    return Err(DecodeError::ValueOutOfRange);
+                }
+                base
+            } else {
+                0
+            };
+
+            let payload_len_raw = read_canonical_varint_u64(datagram, &mut cursor)?;
+            let payload_len =
+                usize::try_from(payload_len_raw).map_err(|_| DecodeError::BudgetExceeded)?;
+            Ok(RecordPrefix {
+                cursor,
+                target: resolve_slot(slot),
+                comp_id,
+                base_rev,
+                record_rev,
+                view,
+                payload_len,
+            })
+        },
+    )
+}
+
+struct RecordPrefix {
+    cursor: usize,
+    target: Option<(EntityKey, u64)>,
+    comp_id: ComponentId,
+    base_rev: u64,
+    record_rev: u64,
+    view: ViewMask,
+    payload_len: usize,
+}
+fn decode_batch(
+    schemas: &SchemaTable,
+    datagram: &[u8],
+    budget: &mut BudgetTracker,
+    scratch: &mut StateBatchDecodeScratch,
+    sink: &mut impl StateBatchSink,
+    expected_tag: u8,
+    mut parse: impl FnMut(&[u8], usize) -> Result<RecordPrefix, DecodeError>,
+) -> Result<(DecodedBatchHeader, u64), DecodeError> {
     budget.check_datagram_len(datagram.len())?;
     budget.charge_message()?;
     if datagram.len() < STATE_BATCH_HEADER_BYTES {
         return Err(DecodeError::UnexpectedEof);
     }
     let tag = *datagram.first().ok_or(DecodeError::UnexpectedEof)?;
-    if tag != WIRE_TAG_STATE_BATCH_COMPACT {
+    if tag != expected_tag {
         return Err(DecodeError::SchemaMismatch);
     }
     let record_count = *datagram.get(1).ok_or(DecodeError::UnexpectedEof)?;
@@ -1818,51 +1767,17 @@ pub fn decode_compact_state_batch_datagram(
 
     // Phase 1: Decode and validate EVERY record into staging buffers (zero sink mutations on error).
     for rec_idx in 0..usize::from(record_count) {
-        let b0 = *datagram.get(cursor).ok_or(DecodeError::UnexpectedEof)?;
-        let b1 = *datagram.get(cursor + 1).ok_or(DecodeError::UnexpectedEof)?;
-        let b2 = *datagram.get(cursor + 2).ok_or(DecodeError::UnexpectedEof)?;
-        cursor += 3;
-        let hdr24 = u32::from(b0) | (u32::from(b1) << 8) | (u32::from(b2) << 16);
-        // Bit 23 is reserved and MUST be zero.
-        if (hdr24 & (1 << 23)) != 0 {
-            return Err(DecodeError::ValueOutOfRange);
-        }
-        let slot =
-            SessionEntitySlot::from_u32_18(hdr24 & 0x3_ffff).ok_or(DecodeError::ValueOutOfRange)?;
-        let raw_view = ((hdr24 >> 18) & 0x0f) as u8;
-        if raw_view == 0 {
-            return Err(DecodeError::ValueOutOfRange);
-        }
-        let view = ViewMask(raw_view);
-        let has_base_rev = ((hdr24 >> 22) & 1) != 0;
-
-        let schema_idx_raw = read_canonical_varint_u64(datagram, &mut cursor)?;
-        let schema_idx = u16::try_from(schema_idx_raw).map_err(|_| DecodeError::SchemaMismatch)?;
-        let schema = schemas
-            .get_by_compact_index(schema_idx)
-            .ok_or(DecodeError::SchemaMismatch)?;
-        let comp_id = schema.id();
-
-        let record_rev = read_canonical_varint_u64(datagram, &mut cursor)?;
-        if record_rev == 0 {
-            return Err(DecodeError::ValueOutOfRange);
-        }
-        let base_rev = if has_base_rev {
-            let rev_diff = read_canonical_varint_u64(datagram, &mut cursor)?;
-            let base = record_rev
-                .checked_sub(rev_diff)
-                .ok_or(DecodeError::ValueOutOfRange)?;
-            if base == 0 {
-                return Err(DecodeError::ValueOutOfRange);
-            }
-            base
-        } else {
-            0
-        };
-
-        let payload_len_raw = read_canonical_varint_u64(datagram, &mut cursor)?;
-        let payload_len =
-            usize::try_from(payload_len_raw).map_err(|_| DecodeError::BudgetExceeded)?;
+        let RecordPrefix {
+            cursor: start,
+            target,
+            comp_id,
+            base_rev,
+            record_rev,
+            view,
+            payload_len,
+        } = parse(datagram, cursor)?;
+        cursor = start;
+        let schema = schemas.get(comp_id).ok_or(DecodeError::SchemaMismatch)?;
         if payload_len > MAX_SINGLE_RECORD_BYTES {
             return Err(DecodeError::BudgetExceeded);
         }
@@ -1885,7 +1800,7 @@ pub fn decode_compact_state_batch_datagram(
             return Err(DecodeError::ValueOutOfRange);
         }
 
-        let Some((entity, spawn_gen)) = resolve_slot(slot) else {
+        let Some((entity, spawn_gen)) = target else {
             // Unmapped or stale slot: structurally validate the record payload so corrupt bytes
             // still fail the batch atomically, then omit from staged sink delivery & applied_mask.
             let mut reader = BitReader::new(payload);
@@ -2122,29 +2037,4 @@ fn read_canonical_varint_u64(src: &[u8], cursor: &mut usize) -> Result<u64, Deco
     }
 }
 
-#[inline]
-fn read_u16_le(buf: &[u8], offset: usize) -> Result<u16, DecodeError> {
-    let s = buf
-        .get(offset..offset + 2)
-        .ok_or(DecodeError::UnexpectedEof)?;
-    let arr: [u8; 2] = s.try_into().map_err(|_| DecodeError::UnexpectedEof)?;
-    Ok(u16::from_le_bytes(arr))
-}
-
-#[inline]
-fn read_u32_le(buf: &[u8], offset: usize) -> Result<u32, DecodeError> {
-    let s = buf
-        .get(offset..offset + 4)
-        .ok_or(DecodeError::UnexpectedEof)?;
-    let arr: [u8; 4] = s.try_into().map_err(|_| DecodeError::UnexpectedEof)?;
-    Ok(u32::from_le_bytes(arr))
-}
-
-#[inline]
-fn read_u64_le(buf: &[u8], offset: usize) -> Result<u64, DecodeError> {
-    let s = buf
-        .get(offset..offset + 8)
-        .ok_or(DecodeError::UnexpectedEof)?;
-    let arr: [u8; 8] = s.try_into().map_err(|_| DecodeError::UnexpectedEof)?;
-    Ok(u64::from_le_bytes(arr))
-}
+use crate::le::{read_u16_le, read_u32_le, read_u64_le};

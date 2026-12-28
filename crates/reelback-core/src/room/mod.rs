@@ -27,7 +27,7 @@ pub use prediction::{
     CorrectionOutcome, CorrectionPlan, PredictedCorrectionResult, PredictedEntityController,
     PredictedPose, SyncTier,
 };
-pub use server::ServerRoom;
+pub use server::{ConfirmationCutPlan, ServerRoom};
 
 /// One MTU-bounded Mode B confirmation part on [`Lane::UnreliableFast`].
 pub const WIRE_TAG_CONFIRMATION_CUT: u8 = 0x43;
