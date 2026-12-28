@@ -59,6 +59,7 @@ struct Workers {
 }
 struct Log {
     header: Arc<str>,
+    header_rejected: bool,
     frames: VecDeque<Arc<str>>,
     binary: Option<Arc<[u8]>>,
     next: u64,
@@ -79,6 +80,7 @@ impl Shared {
         Self {
             log: Mutex::new(Log {
                 header: Arc::from(r#"{"session_label":"Live","tick_hz":0,"components":[]}"#),
+                header_rejected: false,
                 frames: VecDeque::new(),
                 binary: None,
                 next: 0,
@@ -118,22 +120,30 @@ impl Shared {
     fn stopped(&self) -> bool {
         self.stop.load(Ordering::Acquire)
     }
-    fn publish(&self, json: String, header: bool) {
+    fn publish(&self, json: String, header: bool) -> bool {
         if json.len() > self.budgets.max_frame_bytes
             || (!header && json.len() > self.budgets.max_history_bytes)
         {
+            if header {
+                self.lock().header_rejected = true;
+            }
             self.dropped();
-            return;
+            return false;
         }
         // Newlines outside strings are JSON whitespace. Keep each SSE data field on one line.
         let data: Arc<str> = json.replace(['\r', '\n'], " ").into();
         let mut log = self.lock();
         if header {
+            log.header_rejected = false;
             log.header = data;
             log.frames.clear();
             log.bytes = 0;
             log.binary = None;
         } else {
+            if log.header_rejected {
+                self.dropped();
+                return false;
+            }
             while log.frames.len() >= HISTORY
                 || log.bytes > self.budgets.max_history_bytes - data.len()
             {
@@ -149,6 +159,7 @@ impl Shared {
         }
         drop(log);
         self.changed.notify_all();
+        true
     }
 }
 
@@ -223,8 +234,10 @@ impl TraceSseServer {
         self.addr
     }
     /// Start a new document, replacing the previous header and replay history.
-    pub fn publish_document_header(&self, header_json: String) {
-        self.shared.publish(header_json, true);
+    /// Returns false if the header exceeds the frame limit. The previous document
+    /// remains readable and new frames are dropped until a header succeeds.
+    pub fn publish_document_header(&self, header_json: String) -> bool {
+        self.shared.publish(header_json, true)
     }
     /// Append one JSON value and wake all writers without waiting for network I/O.
     pub fn publish_frame_json(&self, frame_json: String) {

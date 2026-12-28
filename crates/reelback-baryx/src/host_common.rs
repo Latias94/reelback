@@ -5,9 +5,11 @@ use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 
 use baryx_foundation::binary::BinaryLimits;
+use baryx_foundation::error::PhysicsError;
 use baryx_foundation::id::BodyId;
 use reelback_core::{
-    CompletedTick, EntityKey, QuarantineTable, ReconcileThresholds, StageDigestEntry,
+    CompletedTick, EntityKey, NonDestructiveOutcome, QuarantineTable, ReconcileThresholds,
+    StageDigestEntry,
 };
 use verim::simd::SimdMode;
 
@@ -505,13 +507,48 @@ pub(crate) fn verim_parity_digest() -> [u8; 32] {
     *h.finalize().as_bytes()
 }
 
+/// Only the engine's snapshot rescue may use the implicit PhysicsError conversion.
+/// Wrap the entire operation result explicitly, including its own physics errors.
+pub(crate) enum TxError<E> {
+    Op(E),
+    Rescue(PhysicsError),
+}
+
+impl<E> From<PhysicsError> for TxError<E> {
+    fn from(err: PhysicsError) -> Self {
+        Self::Rescue(err)
+    }
+}
+
+impl From<TxError<BaryxError>> for BaryxError {
+    fn from(err: TxError<BaryxError>) -> Self {
+        match err {
+            TxError::Op(err) => err,
+            TxError::Rescue(_cause) => Self::RollbackRescueFailed,
+        }
+    }
+}
+
+pub(crate) fn finish_reconcile(
+    result: Result<NonDestructiveOutcome, TxError<ReconcileAbort>>,
+) -> Result<NonDestructiveOutcome, BaryxError> {
+    match result {
+        Ok(outcome) => Ok(outcome),
+        Err(TxError::Op(ReconcileAbort::Teleport)) => {
+            Ok(NonDestructiveOutcome::RequiresHardRollback)
+        }
+        Err(TxError::Op(ReconcileAbort::Physics(err))) => Err(err.into()),
+        Err(TxError::Rescue(_)) => Err(BaryxError::RollbackRescueFailed),
+    }
+}
+
 /// A teleport is a transaction abort even when the engine reports success.
 pub(crate) enum ReconcileAbort {
     Teleport,
-    Physics(baryx_foundation::error::PhysicsError),
+    Physics(PhysicsError),
 }
-impl From<baryx_foundation::error::PhysicsError> for ReconcileAbort {
-    fn from(error: baryx_foundation::error::PhysicsError) -> Self {
+impl From<PhysicsError> for ReconcileAbort {
+    fn from(error: PhysicsError) -> Self {
         Self::Physics(error)
     }
 }
