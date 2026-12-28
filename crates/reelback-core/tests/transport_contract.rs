@@ -56,26 +56,91 @@ fn pressure_reserves_control_and_sibling_quota_and_preserves_fifo() {
     assert_eq!(out, [msg(A, Lane::ReliableBulk, 7), terminal(A)]);
     assert!(queue.is_empty());
 }
-#[test]
-fn revisions_saturate_and_never_steal_control_slots() {
-    let mut q = BoundedEventQueue::new(1, 1, 1);
-    for revision in [u32::MAX - 1, 0, 0] {
-        q.push(TransportEvent::PayloadLimitsChanged {
-            session: A,
-            limits: PayloadLimits {
-                revision,
-                ..Default::default()
-            },
-        })
-        .unwrap();
+fn limits(session: SessionId, revision: u32, mtu: usize) -> TransportEvent {
+    TransportEvent::PayloadLimitsChanged {
+        session,
+        limits: PayloadLimits {
+            revision,
+            max_unreliable_payload: mtu,
+            ..Default::default()
+        },
     }
-    assert_eq!(q.len(), 1);
-    q.push(terminal(A)).unwrap();
+}
+#[test]
+fn limits_coalesce_in_place_even_when_all_three_budgets_are_full() {
+    let mut q = BoundedEventQueue::new(1, 1, 2);
+    let connected = TransportEvent::Connected {
+        session: A,
+        peer_id: None,
+        capabilities: TransportCapabilities {
+            unreliable: UnreliableCapability::Datagram,
+            bulk: BulkCapability::ReliableOrdered,
+            reliability_owner: [
+                ReliabilityOwner::None,
+                ReliabilityOwner::Native,
+                ReliabilityOwner::Native,
+            ],
+            native_telemetry: false,
+            encrypted: true,
+        },
+        limits: PayloadLimits::default(),
+    };
+    q.push(connected.clone()).unwrap();
+    q.push(limits(A, 2, 1100)).unwrap();
+    assert!(q.can_accept_data(A));
+    let fast = msg(A, Lane::UnreliableFast, 7);
+    q.push(fast.clone()).unwrap();
+    assert_eq!(q.push(limits(B, 3, 900)), Ok(None));
+    q.push(terminal(B)).unwrap();
+    let extra = limits(SessionId::new(3, 1), 1, 600);
+    assert_eq!(
+        q.push(extra.clone()),
+        Err((IngressError::ControlFull, extra))
+    );
+    for revision in [10, 2, 0] {
+        assert_eq!(q.push(limits(A, revision, 800)), Ok(None));
+    }
+    assert_eq!((q.len(), q.data_len(), q.control_len()), (5, 1, 2));
     let mut out = vec![];
     let _ = q.drain_with_budget(PollBudget::default(), &mut out);
-    assert!(
-        matches!(out.first(),Some(TransportEvent::PayloadLimitsChanged{limits,..}) if limits.revision==u32::MAX)
+    assert_eq!(
+        out,
+        [
+            connected,
+            limits(A, 12, 800),
+            fast,
+            limits(B, 3, 900),
+            terminal(B)
+        ]
     );
+    assert_eq!((q.len(), q.data_len(), q.control_len()), (0, 0, 0));
+}
+#[test]
+fn reliable_replay_credits_ignore_limits_at_local_and_global_capacity() {
+    let mut q = BoundedEventQueue::new(2, 1, 2);
+    let a = msg(A, Lane::ReliableBulk, 7);
+    let b = msg(B, Lane::ReliableOrdered, 2);
+    q.push(a.clone()).unwrap();
+    assert!(!q.can_accept_data(A) && q.can_accept_data(B));
+    q.push(b.clone()).unwrap();
+    assert!(!q.can_accept_data(SessionId::new(3, 1)));
+    for revision in [u32::MAX - 1, 0, 0] {
+        assert_eq!(q.push(limits(A, revision, 700)), Ok(None));
+    }
+    let mut out = vec![];
+    let result = q.drain_with_budget(
+        PollBudget {
+            max_bytes: 2,
+            ..Default::default()
+        },
+        &mut out,
+    );
+    assert_eq!(out, [b]);
+    assert_eq!(result.blocked_event_min_bytes, Some(7));
+    assert!(!q.can_accept_data(A) && q.can_accept_data(B));
+    out.clear();
+    let _ = q.drain_with_budget(PollBudget::default(), &mut out);
+    assert_eq!(out, [a, limits(A, u32::MAX, 700)]);
 }
 #[test]
 fn early_handshake_frames_share_both_budgets() {

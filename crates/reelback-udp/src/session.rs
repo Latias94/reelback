@@ -2,6 +2,18 @@
 use super::*;
 use reelback_core::{OutboundSendDisposition, validate_outbound_send};
 
+/// Socket backpressure measures messages only, while the host drains all event classes.
+pub(super) struct UdpIngress {
+    pub(super) queue: BoundedEventQueue,
+}
+
+#[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+impl UdpIngress {
+    pub(super) fn len(&self) -> usize {
+        self.queue.data_len()
+    }
+}
+
 struct TxPacketBuilder {
     packet: Vec<u8>,
     max_len: usize,
@@ -135,7 +147,6 @@ pub(super) struct UdpSessionState {
     pub(super) caps: TransportCapabilities,
     /// Immutable negotiated ceilings. Local path discovery may further reduce TX size.
     params: UdpTransportParams,
-    pub(super) mtu_dirty: bool,
     max_tx_plaintext: usize,
     fast_tx: VecDeque<OutboundMessage>,
     fast_tx_bytes: usize,
@@ -203,7 +214,6 @@ impl UdpSessionState {
             limits,
             caps,
             params,
-            mtu_dirty: false,
             max_tx_plaintext,
             fast_tx: VecDeque::new(),
             fast_tx_bytes: 0,
@@ -230,7 +240,11 @@ impl UdpSessionState {
         }
     }
 
-    pub(super) fn apply_blackhole_mtu_shrink(&mut self, new_wire_datagram_bytes: usize) -> bool {
+    pub(super) fn apply_blackhole_mtu_shrink(
+        &mut self,
+        new_wire_datagram_bytes: usize,
+        events: &mut BoundedEventQueue,
+    ) -> bool {
         let new_pt = new_wire_datagram_bytes
             .saturating_sub(DATA_OVERHEAD_BYTES)
             .max(crate::wire::INNER_RELIABLE_CHUNK_HEADER_BYTES + 64);
@@ -274,30 +288,15 @@ impl UdpSessionState {
         }
         self.fast_tx = retained;
 
-        self.mtu_dirty = true;
+        let _ = events.push(TransportEvent::PayloadLimitsChanged {
+            session: self.session_id,
+            limits: self.limits,
+        });
         true
     }
 
     pub(super) fn record_drop(&mut self) {
         self.application_drops = self.application_drops.saturating_add(1);
-    }
-
-    pub(super) fn queue_mtu(&mut self, events: &mut BoundedEventQueue) {
-        if self.mtu_dirty && events.can_accept_data(self.session_id) {
-            self.mtu_dirty = events
-                .push(TransportEvent::PayloadLimitsChanged {
-                    session: self.session_id,
-                    limits: self.limits,
-                })
-                .is_err();
-        }
-    }
-
-    // An older marker may itself occupy the final data slot. Deliver the
-    // latest value through that marker without requiring another credit.
-    pub(super) fn deliver_mtu(&mut self, limits: &mut PayloadLimits) {
-        *limits = self.limits;
-        self.mtu_dirty = false;
     }
 
     #[inline]
@@ -687,7 +686,7 @@ impl UdpSessionState {
     pub(super) fn release_reassembly(&mut self, global: &mut ReassemblyLedger) {
         self.peer_budget.close(global);
     }
-    fn drive_pmtu_and_timers(&mut self, now: Timestamp) {
+    fn drive_pmtu_and_timers(&mut self, now: Timestamp, events: &mut BoundedEventQueue) {
         let srtt = self.rtt.srtt_us();
         let mut shrink = None;
         for lane in [&mut self.ordered, &mut self.bulk] {
@@ -700,7 +699,7 @@ impl UdpSessionState {
             });
         }
         if let Some(mtu) = shrink {
-            self.apply_blackhole_mtu_shrink(mtu);
+            self.apply_blackhole_mtu_shrink(mtu, events);
         }
         self.cc
             .accumulate_tokens(now, self.has_reliable_tx_work(now));
@@ -710,11 +709,12 @@ impl UdpSessionState {
         now: Timestamp,
         config: &UdpConfig,
         out_datagrams: &mut OutboundDatagrams,
+        ingress: &mut UdpIngress,
     ) {
         if self.closed {
             return;
         }
-        self.drive_pmtu_and_timers(now);
+        self.drive_pmtu_and_timers(now, &mut ingress.queue);
         for _ in 0..config.max_packets_per_flush.max(1) {
             if out_datagrams.blocked || !out_datagrams.has_space() || self.tx_seq == u64::MAX {
                 break;

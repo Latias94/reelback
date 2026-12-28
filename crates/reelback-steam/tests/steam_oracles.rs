@@ -779,12 +779,12 @@ fn early_replay_waits_for_undelivered_frames_to_drain() {
 }
 
 #[test]
-fn reliable_burst_defers_mtu_change_without_closing() {
+fn reliable_burst_delivers_mtu_change_without_closing() {
     check_mtu_at_quota(false);
 }
 
 #[test]
-fn early_replay_defers_post_connect_mtu_change_without_closing() {
+fn early_replay_delivers_post_connect_mtu_change_without_closing() {
     check_mtu_at_quota(true);
 }
 
@@ -846,15 +846,12 @@ fn check_mtu_at_quota(early: bool) {
         },
     );
     let result = cli.poll(now, &mut events, PollBudget::default());
-    assert!(result.has_pending_work);
-    assert!(
-        matches!(events.as_slice(), [TransportEvent::Message(a), TransportEvent::Message(b)] if a.payload == [0] && b.payload == [1])
-    );
+    assert!(!result.has_pending_work);
     assert_eq!(cli.payload_limits(id).unwrap().max_unreliable_payload, 500);
-    events.clear();
-    let _ = cli.poll(now, &mut events, PollBudget::default());
     assert!(
-        matches!(events.as_slice(), [TransportEvent::PayloadLimitsChanged { session, limits }] if *session == id && limits.max_unreliable_payload == 500)
+        matches!(events.as_slice(), [TransportEvent::Message(a), TransportEvent::Message(b),
+        TransportEvent::PayloadLimitsChanged { session, limits }]
+        if a.payload == [0] && b.payload == [1] && *session == id && limits.max_unreliable_payload == 500)
     );
     assert_eq!(cli.session_count(), 1);
 }

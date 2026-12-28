@@ -50,12 +50,12 @@ pub fn validate_outbound_send(
 pub enum IngressError {
     /// A fast datagram was discarded under pressure.
     FastDropped,
-    /// Close this session because a reliable message or limits update cannot be delivered.
+    /// Close this session because a reliable message cannot be delivered.
     CloseSession(SessionId),
-    /// No reserved lifecycle slot is free. Retry with the returned event.
+    /// No slot is free in the lifecycle or metadata class. Retry with the returned event.
     ControlFull,
 }
-/// Ingress with independent control credits and per-session data quotas.
+/// Ingress with independent lifecycle, per-session metadata and message budgets.
 /// Reliable overflow must terminate the affected session. The rejected event remains owned by the caller.
 pub struct BoundedEventQueue {
     events: VecDeque<TransportEvent>,
@@ -63,9 +63,13 @@ pub struct BoundedEventQueue {
     capacity: usize,
     per_session: usize,
     controls: usize,
+    data_len: usize,
+    control_len: usize,
 }
 impl BoundedEventQueue {
     /// Configure the shared data budget, per-session quota and reserved lifecycle slots.
+    /// The same number of slots is independently reserved for payload limits.
+    /// Reserve at least one slot per concurrent session.
     pub const fn new(capacity: usize, per_session: usize, controls: usize) -> Self {
         Self {
             events: VecDeque::new(),
@@ -73,6 +77,8 @@ impl BoundedEventQueue {
             capacity,
             per_session,
             controls,
+            data_len: 0,
+            control_len: 0,
         }
     }
     /// Number of events waiting for the host.
@@ -83,75 +89,116 @@ impl BoundedEventQueue {
     pub fn is_empty(&self) -> bool {
         self.events.is_empty()
     }
-    fn control(e: &TransportEvent) -> bool {
-        matches!(
-            e,
-            TransportEvent::Connected { .. } | TransportEvent::Disconnected { .. }
-        )
+    /// Number of queued messages, excluding lifecycle and limits notifications.
+    pub fn data_len(&self) -> usize {
+        self.data_len
     }
-    fn fast(e: &TransportEvent) -> bool {
-        matches!(e, TransportEvent::Message(m) if m.lane == Lane::UnreliableFast)
+    /// Number of queued connection and disconnection notifications.
+    pub fn control_len(&self) -> usize {
+        self.control_len
     }
-    fn data_usage(&self, sid: SessionId) -> (usize, usize) {
-        let mut total = 0;
-        let mut local = 0;
-        for event in self.events.iter().filter(|e| !Self::control(e)) {
-            total += 1;
-            local += usize::from(event.session_id() == sid);
-        }
-        (total, local)
+    fn session_full(&self, sid: SessionId) -> bool {
+        self.data_len >= self.per_session
+            && self
+                .events
+                .iter()
+                .filter(|e| matches!(e, TransportEvent::Message(m) if m.session == sid))
+                .count()
+                >= self.per_session
     }
     /// Whether one more data event fits without evicting a queued datagram.
     pub fn can_accept_data(&self, sid: SessionId) -> bool {
-        let (total, local) = self.data_usage(sid);
-        total < self.capacity && local < self.per_session
+        self.data_len < self.capacity && !self.session_full(sid)
     }
-    /// Enqueue or coalesce a limits notification. Returns an evicted fast datagram for drop accounting.
+    /// Enqueue an event, updating existing limits in place. Returns an evicted fast datagram for drop accounting.
     pub fn push(
         &mut self,
-        mut event: TransportEvent,
+        event: TransportEvent,
     ) -> Result<Option<InboundMessage>, (IngressError, TransportEvent)> {
-        let sid = event.session_id();
-        if let TransportEvent::PayloadLimitsChanged { limits, .. } = &mut event
-            && let Some(i) = self.events.iter().position(
-                |e| matches!(e, TransportEvent::PayloadLimitsChanged { session, .. } if *session == sid),
-            )
-            && let Some(TransportEvent::PayloadLimitsChanged { limits: old, .. }) =
-                self.events.remove(i)
-        {
-            limits.revision = limits.revision.max(old.revision.saturating_add(1));
-        }
-        let mut evicted = None;
-        if Self::control(&event) {
-            if self.events.iter().filter(|e| Self::control(e)).count() >= self.controls {
-                return Err((IngressError::ControlFull, event));
-            }
-        } else {
-            let (total, local) = self.data_usage(sid);
-            let full = local >= self.per_session;
-            if full || total >= self.capacity {
-                let fast = Self::fast(&event);
-                let victim = self
-                    .events
-                    .iter()
-                    .position(|e| Self::fast(e) && (!(full || fast) || e.session_id() == sid));
-                if let Some(i) = victim
-                    && let Some(TransportEvent::Message(m)) = self.events.remove(i)
-                {
-                    evicted = Some(m);
-                } else {
-                    return Err((
-                        if fast {
-                            IngressError::FastDropped
-                        } else {
-                            IngressError::CloseSession(sid)
-                        },
-                        event,
-                    ));
+        match event {
+            TransportEvent::Connected { .. } | TransportEvent::Disconnected { .. } => {
+                if self.control_len >= self.controls {
+                    return Err((IngressError::ControlFull, event));
                 }
+                self.control_len += 1;
+                self.events.push_back(event);
+                Ok(None)
             }
+            TransportEvent::PayloadLimitsChanged { session, limits } => {
+                self.push_limits(session, limits, false).map(|()| None)
+            }
+            TransportEvent::Message(m) => self.push_message(m, self.capacity),
+        }
+    }
+    /// Coalesce at the position of the newest update for sources that require arrival order
+    /// relative to intervening messages.
+    pub fn push_latest_limits(
+        &mut self,
+        session: SessionId,
+        limits: PayloadLimits,
+    ) -> Result<(), (IngressError, TransportEvent)> {
+        self.push_limits(session, limits, true)
+    }
+    fn push_limits(
+        &mut self,
+        session: SessionId,
+        mut limits: PayloadLimits,
+        at_back: bool,
+    ) -> Result<(), (IngressError, TransportEvent)> {
+        for (i, ev) in self.events.iter_mut().enumerate() {
+            if let TransportEvent::PayloadLimitsChanged {
+                session: id,
+                limits: old,
+            } = ev
+                && *id == session
+            {
+                limits.revision = limits.revision.max(old.revision.saturating_add(1));
+                *old = limits;
+                if at_back && let Some(updated) = self.events.remove(i) {
+                    self.events.push_back(updated);
+                }
+                return Ok(());
+            }
+        }
+        let event = TransportEvent::PayloadLimitsChanged { session, limits };
+        if self.events.len() - self.data_len - self.control_len >= self.controls {
+            return Err((IngressError::ControlFull, event));
         }
         self.events.push_back(event);
+        Ok(())
+    }
+    /// Admit a message under an additional receive window, bounded by the configured capacity.
+    pub fn push_message(
+        &mut self,
+        message: InboundMessage,
+        window: usize,
+    ) -> Result<Option<InboundMessage>, (IngressError, TransportEvent)> {
+        let sid = message.session;
+        let local_full = self.session_full(sid);
+        let mut evicted = None;
+        if local_full || self.data_len >= self.capacity.min(window) {
+            let fast = message.lane == Lane::UnreliableFast;
+            let same_session = local_full || fast;
+            let victim = self.events.iter().position(|e| {
+                matches!(e, TransportEvent::Message(m) if m.lane == Lane::UnreliableFast
+                    && (!same_session || m.session == sid))
+            });
+            if let Some(i) = victim
+                && let Some(TransportEvent::Message(m)) = self.events.remove(i)
+            {
+                evicted = Some(m);
+            } else {
+                let error = if fast {
+                    IngressError::FastDropped
+                } else {
+                    IngressError::CloseSession(sid)
+                };
+                return Err((error, TransportEvent::Message(message)));
+            }
+        } else {
+            self.data_len += 1;
+        }
+        self.events.push_back(TransportEvent::Message(message));
         Ok(evicted)
     }
     /// Drain without allowing a control event to overtake blocked data from its own session.
@@ -165,7 +212,16 @@ impl BoundedEventQueue {
             budget,
             TransportEvent::session_id,
             TransportEvent::budget_bytes,
-            |ev| out.push(ev),
+            |ev| {
+                match ev {
+                    TransportEvent::Message(_) => self.data_len -= 1,
+                    TransportEvent::Connected { .. } | TransportEvent::Disconnected { .. } => {
+                        self.control_len -= 1
+                    }
+                    TransportEvent::PayloadLimitsChanged { .. } => {}
+                }
+                out.push(ev);
+            },
         )
     }
 }
