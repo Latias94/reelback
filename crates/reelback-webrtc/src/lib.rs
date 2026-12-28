@@ -27,6 +27,7 @@
 //! use reelback_core::{PeerId, Timestamp};
 //! use reelback_webrtc::{WebRtcClientDriver, WebRtcConfig, WebRtcServerDriver};
 //!
+//! # fn main() -> Result<(), reelback_webrtc::WebRtcError> {
 //! let server_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 34_001);
 //! let client_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 34_002);
 //! let now = Timestamp::from_millis(16);
@@ -35,18 +36,18 @@
 //!     WebRtcConfig::default(),
 //!     server_addr,
 //!     |token: &[u8]| if token == b"ok" { Ok(PeerId(1)) } else { Err(401) },
-//! )
-//! .unwrap();
+//! )?;
 //! let mut client = WebRtcClientDriver::new(
 //!     WebRtcConfig::default(),
 //!     client_addr,
 //!     b"ok".to_vec(),
-//! )
-//! .unwrap();
+//! )?;
 //!
-//! let (client_sid, offer) = client.create_offer(now).unwrap();
-//! let (_server_sid, answer) = server.accept_offer(&offer, now).unwrap();
-//! client.accept_answer(client_sid, &answer, now).unwrap();
+//! let (client_sid, offer) = client.create_offer(now)?;
+//! let (_server_sid, answer) = server.accept_offer(&offer, now)?;
+//! client.accept_answer(client_sid, &answer, now)?;
+//! # Ok(())
+//! # }
 //! ```
 
 #![forbid(unsafe_code)]

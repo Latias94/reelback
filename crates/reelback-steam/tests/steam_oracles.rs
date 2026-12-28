@@ -565,6 +565,151 @@ fn bounded_handshake_budget_siblings_mtu_deadlines_and_drop() {
 }
 
 #[test]
+fn byte_fenced_peer_cannot_block_later_backend_reads() {
+    let net = MockGnsNetwork::new();
+    let backend = net.create_backend();
+    let cfg = GnsConfig {
+        max_pending_events: 4,
+        ..Default::default()
+    };
+    let mut server = GnsTransportDriver::new_server(
+        backend.clone(),
+        cfg,
+        SteamTicketAuth {
+            expected: vec![],
+            next_peer: 1,
+        },
+    )
+    .unwrap();
+    let now = Timestamp::ZERO;
+    let mut events = Vec::new();
+    let mut connect = || {
+        let socket = net.create_backend();
+        net.connect(&backend, &socket, GnsQuickStatus::default());
+        let mut client = GnsTransportDriver::new_client(socket, cfg, vec![]).unwrap();
+        let _ = client.poll(now, &mut events, PollBudget::default());
+        let _ = server.poll(now, &mut events, PollBudget::default());
+        let _ = client.poll(now, &mut events, PollBudget::default());
+        let [
+            TransportEvent::Connected {
+                session: server_id, ..
+            },
+            TransportEvent::Connected {
+                session: client_id, ..
+            },
+        ] = events.as_slice()
+        else {
+            panic!("{events:?}")
+        };
+        let pair = (client, *client_id, *server_id);
+        events.clear();
+        pair
+    };
+    let (mut a, a_id, a_server) = connect();
+    let (mut b, b_id, b_server) = connect();
+    for n in 1..=2 {
+        a.try_send(a_id, OutboundMessage::reliable_ordered(vec![n; 9]), now)
+            .unwrap();
+    }
+    let small = PollBudget {
+        max_events: 4,
+        max_bytes: 1,
+    };
+    let _ = server.poll(now, &mut events, small);
+    assert!(events.is_empty());
+    // The old global credit check stopped here before even reading B.
+    for n in 3..=5 {
+        b.try_send(b_id, OutboundMessage::reliable_ordered(vec![n]), now)
+            .unwrap();
+        let out = server.poll(now, &mut events, small);
+        assert_eq!(out.blocked_event_min_bytes, Some(9));
+        assert!(
+            matches!(events.as_slice(), [TransportEvent::Message(m)] if m.session == b_server && m.payload == [n])
+        );
+        events.clear();
+    }
+    let _ = server.poll(now, &mut events, PollBudget::default());
+    assert!(
+        matches!(events.as_slice(), [TransportEvent::Message(x), TransportEvent::Message(y)] if x.session == a_server && y.session == a_server && x.payload == [1;9] && y.payload == [2;9])
+    );
+}
+
+#[test]
+fn fast_eviction_and_reliable_overflow_are_observable() {
+    let net = MockGnsNetwork::new();
+    let backend = net.create_backend();
+    let socket = net.create_backend();
+    net.connect(&backend, &socket, GnsQuickStatus::default());
+    let cfg = GnsConfig {
+        max_pending_events: 4,
+        ..Default::default()
+    };
+    let mut server = GnsTransportDriver::new_server(
+        backend,
+        cfg,
+        SteamTicketAuth {
+            expected: vec![],
+            next_peer: 1,
+        },
+    )
+    .unwrap();
+    let mut client = GnsTransportDriver::new_client(socket, cfg, vec![]).unwrap();
+    let now = Timestamp::ZERO;
+    let mut events = Vec::new();
+    let _ = client.poll(now, &mut events, PollBudget::default());
+    let _ = server.poll(now, &mut events, PollBudget::default());
+    let _ = client.poll(now, &mut events, PollBudget::default());
+    let [
+        TransportEvent::Connected { session: sid, .. },
+        TransportEvent::Connected {
+            session: remote, ..
+        },
+    ] = events.as_slice()
+    else {
+        panic!("{events:?}")
+    };
+    let (sid, remote) = (*sid, *remote);
+    events.clear();
+    let blocked = PollBudget {
+        max_events: 0,
+        max_bytes: 0,
+    };
+    for n in 0..3 {
+        client
+            .try_send(remote, OutboundMessage::fast_input(vec![n], None), now)
+            .unwrap();
+    }
+    client
+        .try_send(remote, OutboundMessage::reliable_ordered(vec![3]), now)
+        .unwrap();
+    let _ = server.poll(now, &mut events, blocked);
+    assert_eq!(server.telemetry(sid, now).unwrap().application_drops, 2);
+    let _ = server.poll(now, &mut events, PollBudget::default());
+    assert!(
+        matches!(events.as_slice(), [TransportEvent::Message(x),TransportEvent::Message(y)] if x.payload == [2] && y.payload == [3])
+    );
+    events.clear();
+    for n in 4..=5 {
+        client
+            .try_send(remote, OutboundMessage::reliable_bulk(vec![n]), now)
+            .unwrap();
+    }
+    client
+        .try_send(remote, OutboundMessage::fast_input(vec![6], None), now)
+        .unwrap();
+    let _ = server.poll(now, &mut events, blocked);
+    assert_eq!(server.telemetry(sid, now).unwrap().application_drops, 3);
+    client
+        .try_send(remote, OutboundMessage::reliable_ordered(vec![7]), now)
+        .unwrap();
+    let _ = server.poll(now, &mut events, PollBudget::default());
+    assert!(
+        matches!(events.as_slice(), [TransportEvent::Message(x),TransportEvent::Message(y),TransportEvent::Disconnected {session, reason: DisconnectReason::TransportFault(13)}] if x.payload == [4] && y.payload == [5] && *session == sid)
+    );
+    assert_eq!(server.session_count(), 0);
+}
+
+#[test]
 fn early_replay_is_batched_without_losing_frames() {
     use reelback_steam::{GnsInboundFrame, GnsSendFlags, GnsSocketBackend};
     let net = MockGnsNetwork::new();
@@ -635,7 +780,7 @@ fn early_replay_is_batched_without_losing_frames() {
 fn steamworks_bridge_preserves_callbacks_flags_status_and_linger() {
     use reelback_steam::{
         GnsConnHandle, GnsInboundFrame, GnsLaneSpec, GnsSendError, GnsSendFlags, GnsSocketBackend,
-        SteamEResult, SteamNetRealTimeStatus, SteamworksGnsBackend, SteamworksSocketsApi,
+        SteamworksGnsBackend,
     };
     #[derive(Default)]
     struct Api {
@@ -643,44 +788,47 @@ fn steamworks_bridge_preserves_callbacks_flags_status_and_linger() {
         closed: bool,
         configured: bool,
     }
-    impl SteamworksSocketsApi for Api {
-        fn send_message_to_connection(
+    impl GnsSocketBackend for Api {
+        fn send_message(
             &mut self,
-            h: u32,
-            payload: &[u8],
-            flags: u32,
+            h: GnsConnHandle,
             lane: u16,
-        ) -> SteamEResult {
-            assert_eq!((h, flags, lane), (7, 8, 1));
+            flags: GnsSendFlags,
+            payload: &[u8],
+        ) -> Result<(), GnsSendError> {
+            assert_eq!((h.0, flags.0, lane), (7, 8, 1));
             assert_eq!(payload, b"hello");
-            SteamEResult::LimitExceeded
+            Err(GnsSendError::BufferFull)
         }
-        fn receive_messages_on_connection(&mut self, h: u32, max: usize) -> Vec<(u16, Vec<u8>)> {
-            assert_eq!((h, max), (7, 1));
-            vec![(1, b"reply".to_vec())]
+        fn receive_message(&mut self, h: GnsConnHandle) -> Option<(u16, Vec<u8>)> {
+            assert_eq!(h.0, 7);
+            Some((1, b"reply".to_vec()))
         }
-        fn configure_connection_lanes(&mut self, h: u32, lanes: &[GnsLaneSpec]) -> SteamEResult {
-            assert_eq!(h, 7);
+        fn configure_lanes(
+            &mut self,
+            h: GnsConnHandle,
+            lanes: &[GnsLaneSpec],
+        ) -> Result<(), GnsSendError> {
+            assert_eq!(h.0, 7);
             assert_eq!(lanes[0].weight, 10);
             self.configured = true;
-            SteamEResult::Ok
+            Ok(())
         }
-        fn get_connection_real_time_status(&self, _: u32) -> Option<SteamNetRealTimeStatus> {
-            Some(SteamNetRealTimeStatus {
-                ping_ms: 25,
-                connection_quality_local: 0.875,
-                pending_reliable: 10,
-                sent_unacked_reliable: 2,
-                pending_unreliable: -1,
+        fn quick_status(&self, _: GnsConnHandle) -> Option<GnsQuickStatus> {
+            Some(GnsQuickStatus {
+                ping_ms: Some(25),
+                packet_loss_ppm: Some(125000),
+                pending_reliable_bytes: 12,
+                pending_unreliable_bytes: 0,
                 max_unreliable_payload: Some(1200),
             })
         }
-        fn flush_messages_on_connection(&mut self, h: u32) {
-            assert_eq!(h, 7);
+        fn flush_connection(&mut self, h: GnsConnHandle) {
+            assert_eq!(h.0, 7);
             self.flushed = true;
         }
-        fn close_connection(&mut self, h: u32, code: i32, linger: bool) {
-            assert_eq!((h, code, linger), (7, 495, true));
+        fn close_connection(&mut self, h: GnsConnHandle, code: u16, linger: bool) {
+            assert_eq!((h.0, code, linger), (7, 495, true));
             assert!(!self.closed);
             self.closed = true;
         }
@@ -696,26 +844,20 @@ fn steamworks_bridge_preserves_callbacks_flags_status_and_linger() {
         events.as_slice(),
         [GnsInboundFrame::Connected { inbound: false, .. }]
     ));
-    backend.configure_lanes(
-        h,
-        &[GnsLaneSpec {
-            lane_idx: 0,
-            priority: 0,
-            weight: 10,
-        }],
-    );
+    backend
+        .configure_lanes(
+            h,
+            &[GnsLaneSpec {
+                lane_idx: 0,
+                priority: 0,
+                weight: 10,
+            }],
+        )
+        .unwrap();
     assert!(backend.api_mut().configured);
     assert_eq!(
         backend.send_message(h, 1, GnsSendFlags::RELIABLE, b"hello"),
         Err(GnsSendError::BufferFull)
-    );
-    assert_eq!(
-        SteamEResult::InvalidParam.into_send_result(),
-        Err(GnsSendError::TooLarge)
-    );
-    assert_eq!(
-        SteamEResult::NoConnection.into_send_result(),
-        Err(GnsSendError::NotConnected)
     );
     backend.poll_events(&mut events, 1);
     assert!(
@@ -834,8 +976,8 @@ mod callbacks {
         decode_data_frame, encode_handshake_ok, encode_handshake_reject,
     };
     use reelback_steam::{
-        GnsConnHandle, GnsLaneSpec, SteamEResult, SteamNetRealTimeStatus, SteamworksGnsBackend,
-        SteamworksSocketsApi,
+        GnsConnHandle, GnsLaneSpec, GnsSendError, GnsSendFlags, GnsSocketBackend,
+        SteamworksGnsBackend,
     };
     use std::collections::VecDeque;
 
@@ -846,36 +988,40 @@ mod callbacks {
         attempts: usize,
         sent: Vec<Vec<u8>>,
         flushed: usize,
-        close: Option<(i32, bool, usize)>,
+        close: Option<(u16, bool, usize)>,
     }
-    impl SteamworksSocketsApi for Api {
-        fn send_message_to_connection(
+    impl GnsSocketBackend for Api {
+        fn send_message(
             &mut self,
-            _: u32,
-            data: &[u8],
-            _: u32,
+            _: GnsConnHandle,
             _: u16,
-        ) -> SteamEResult {
+            _: GnsSendFlags,
+            data: &[u8],
+        ) -> Result<(), GnsSendError> {
             self.attempts += 1;
             if self.blocked {
-                return SteamEResult::LimitExceeded;
+                return Err(GnsSendError::BufferFull);
             }
             self.sent.push(data.to_vec());
-            SteamEResult::Ok
+            Ok(())
         }
-        fn receive_messages_on_connection(&mut self, _: u32, n: usize) -> Vec<(u16, Vec<u8>)> {
-            self.pending.drain(..n.min(self.pending.len())).collect()
+        fn receive_message(&mut self, _: GnsConnHandle) -> Option<(u16, Vec<u8>)> {
+            self.pending.pop_front()
         }
-        fn configure_connection_lanes(&mut self, _: u32, _: &[GnsLaneSpec]) -> SteamEResult {
-            SteamEResult::Ok
+        fn configure_lanes(
+            &mut self,
+            _: GnsConnHandle,
+            _: &[GnsLaneSpec],
+        ) -> Result<(), GnsSendError> {
+            Ok(())
         }
-        fn get_connection_real_time_status(&self, _: u32) -> Option<SteamNetRealTimeStatus> {
+        fn quick_status(&self, _: GnsConnHandle) -> Option<GnsQuickStatus> {
             None
         }
-        fn flush_messages_on_connection(&mut self, _: u32) {
+        fn flush_connection(&mut self, _: GnsConnHandle) {
             self.flushed = self.sent.len();
         }
-        fn close_connection(&mut self, _: u32, code: i32, linger: bool) {
+        fn close_connection(&mut self, _: GnsConnHandle, code: u16, linger: bool) {
             self.close = Some((code, linger, self.flushed));
         }
     }
@@ -892,6 +1038,50 @@ mod callbacks {
         let mut events = vec![];
         let _ = driver.poll(Timestamp::ZERO, &mut events, PollBudget::default());
         events
+    }
+
+    #[test]
+    fn bridge_rotates_handles_and_releases_closing_credit() {
+        use reelback_steam::GnsInboundFrame;
+        let mut backend = SteamworksGnsBackend::new(Api::default());
+        let a = GnsConnHandle(2);
+        let b = GnsConnHandle(5);
+        for h in [a, a, b] {
+            backend.connected(h, false);
+        }
+        let mut events = Vec::new();
+        backend.poll_events(&mut events, 2);
+        assert!(
+            matches!(events.as_slice(), [GnsInboundFrame::Connected {handle: x, ..}, GnsInboundFrame::Connected {handle: y, ..}] if *x == a && *y == b)
+        );
+        for expected in [a, b, a] {
+            events.clear();
+            backend.api_mut().pending.push_back((0, vec![1]));
+            backend.poll_events(&mut events, 1);
+            assert!(
+                matches!(events.as_slice(), [GnsInboundFrame::Message {handle, ..}] if *handle == expected)
+            );
+        }
+        for _ in 0..2 {
+            backend.closed(a, DisconnectReason::RemoteClose(7));
+        }
+        assert!(backend.close_pending(a));
+        assert_eq!(
+            backend.send_message(a, 1, GnsSendFlags::RELIABLE, &[1]),
+            Err(GnsSendError::NotConnected)
+        );
+        events.clear();
+        backend.poll_events(&mut events, 2);
+        assert!(
+            matches!(events.as_slice(), [GnsInboundFrame::Closed {handle, ..}] if *handle == a)
+        );
+        assert!(!backend.close_pending(a));
+        backend.connected(a, true);
+        events.clear();
+        backend.poll_events(&mut events, 1);
+        assert!(
+            matches!(events.as_slice(), [GnsInboundFrame::Connected {handle, inbound: true}] if *handle == a)
+        );
     }
 
     // Regression scenario from GNS #269.

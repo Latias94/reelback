@@ -5,10 +5,11 @@ use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
 use reelback_core::{
-    AuthHook, BulkCapability, DisconnectReason, InboundMessage, Lane, OutboundMessage,
-    PayloadLimits, PollBudget, PollOutcome, RejectedMessage, ReliabilityOwner, SendError,
-    SessionId, SessionIdAllocator, Timestamp, TransportCapabilities, TransportEvent,
-    TransportTelemetry, UnreliableCapability, drain_session_fenced_events,
+    AuthHook, BoundedEventQueue, BulkCapability, DisconnectReason, InboundMessage, IngressError,
+    Lane, OutboundMessage, OutboundSendDisposition, PayloadLimits, PollBudget, PollOutcome,
+    RejectedMessage, ReliabilityOwner, SendError, SessionId, SessionIdAllocator, Timestamp,
+    TransportCapabilities, TransportEvent, TransportTelemetry, UnreliableCapability,
+    validate_outbound_send,
 };
 use str0m::change::{SdpAnswer, SdpOffer};
 use str0m::channel::{ChannelConfig, Reliability};
@@ -21,10 +22,10 @@ use crate::protocol::{
 };
 
 use super::{
-    DEFAULT_SDP_MAX_MESSAGE_SIZE, HANDSHAKE_REQ_HEADER_BYTES, MAX_EARLY_FRAMES,
-    MAX_GRACEFUL_CLOSE_STEPS, MAX_POLL_STEPS_PER_SESSION, ORDERED_FRAME_OVERHEAD, PeerLifecycle,
-    Role, TimeAnchor, WebRtcConfig, WebRtcDatagram, WebRtcError, WebRtcSession,
-    channel_config_matches_lane, parse_sdp_max_message_size, validate_config,
+    DEFAULT_SDP_MAX_MESSAGE_SIZE, HANDSHAKE_REQ_HEADER_BYTES, MAX_GRACEFUL_CLOSE_STEPS,
+    MAX_POLL_STEPS_PER_SESSION, ORDERED_FRAME_OVERHEAD, PeerLifecycle, Role, TimeAnchor,
+    WebRtcConfig, WebRtcDatagram, WebRtcError, WebRtcSession, channel_config_matches_lane,
+    parse_sdp_max_message_size, validate_config,
 };
 
 #[path = "handshake.rs"]
@@ -48,8 +49,10 @@ pub(super) struct WebRtcEngine {
     pub(super) sessions: BTreeMap<SessionId, WebRtcSession>,
     remote_index: BTreeMap<SocketAddr, SessionId>,
     outbound_datagrams: VecDeque<QueuedDatagram>,
-    pending_events: VecDeque<TransportEvent>,
+    pending_events: BoundedEventQueue,
     normal_pending_events: usize,
+    pending_connections: usize,
+    data_capacity: usize,
     udp_recv_buf: Vec<u8>,
     ids: SessionIdAllocator,
 }
@@ -90,7 +93,9 @@ impl WebRtcEngine {
             sessions: BTreeMap::new(),
             remote_index: BTreeMap::new(),
             outbound_datagrams: VecDeque::new(),
-            pending_events: VecDeque::new(),
+            pending_events: Self::event_queue(config, config.max_pending_events),
+            data_capacity: config.max_pending_events,
+            pending_connections: 0,
             normal_pending_events: 0,
             udp_recv_buf: Vec::new(),
             ids: SessionIdAllocator::new(),
@@ -245,45 +250,17 @@ impl WebRtcEngine {
             .apply()
             .ok_or_else(|| WebRtcError::InvalidSdp("SDP offer produced no changes".to_owned()))?;
         let sdp = offer.to_sdp_string();
-        let limits = PayloadLimits {
-            max_unreliable_payload: self.config.max_unreliable_payload,
-            max_reliable_message: self.config.max_reliable_message,
-            preferred_bulk_chunk: self
-                .config
-                .preferred_bulk_chunk
-                .min(self.config.max_reliable_message),
-            revision: 0,
-        };
         self.sessions.insert(
             session_id,
-            WebRtcSession {
+            WebRtcSession::new_handshaking(
                 rtc,
-                pending_offer: Some(pending),
-                peer_id: None,
-                connected_delivered: false,
-                lifecycle: PeerLifecycle::Handshaking {
-                    created_at: now,
-                    client_handshake_sent: false,
-                    early_frames: VecDeque::new(),
-                    early_bytes: 0,
-                    pending_req: None,
-                    pending_accept: None,
-                },
-                channels: [None, None, None],
-                capabilities: self.capabilities(),
-                remote_sdp_max_message_size: DEFAULT_SDP_MAX_MESSAGE_SIZE,
-                limits,
-                remote_addr: None,
-                next_timeout: init_timeout,
-                needs_drain: true,
-                smoothed_rtt_us: None,
-                packet_loss_ppm: None,
-                tx_bytes: 0,
-                rx_bytes: 0,
-                application_drops: 0,
-                lane_buffered_bytes: [0; 3],
-                timed_fast: VecDeque::new(),
-            },
+                init_timeout,
+                now,
+                self.config,
+                self.capabilities(),
+                Some(pending),
+                DEFAULT_SDP_MAX_MESSAGE_SIZE,
+            ),
         );
         self.drain_session(session_id, now);
         Ok((session_id, sdp))
@@ -345,102 +322,130 @@ impl WebRtcEngine {
             .accept_offer(offer)
             .map_err(|e| WebRtcError::InvalidSdp(e.to_string()))?;
         let sdp = answer.to_sdp_string();
-        let limits = PayloadLimits {
-            max_unreliable_payload: self.config.max_unreliable_payload,
-            max_reliable_message: self.config.max_reliable_message,
-            preferred_bulk_chunk: self
-                .config
-                .preferred_bulk_chunk
-                .min(self.config.max_reliable_message),
-            revision: 0,
-        };
         self.sessions.insert(
             session_id,
-            WebRtcSession {
+            WebRtcSession::new_handshaking(
                 rtc,
-                pending_offer: None,
-                peer_id: None,
-                connected_delivered: false,
-                lifecycle: PeerLifecycle::Handshaking {
-                    created_at: now,
-                    client_handshake_sent: false,
-                    early_frames: VecDeque::new(),
-                    early_bytes: 0,
-                    pending_req: None,
-                    pending_accept: None,
-                },
-                channels: [None, None, None],
-                capabilities: self.capabilities(),
-                remote_sdp_max_message_size: remote_sdp_max_msg,
-                limits,
-                remote_addr: None,
-                next_timeout: init_timeout,
-                needs_drain: true,
-                smoothed_rtt_us: None,
-                packet_loss_ppm: None,
-                tx_bytes: 0,
-                rx_bytes: 0,
-                application_drops: 0,
-                lane_buffered_bytes: [0; 3],
-                timed_fast: VecDeque::new(),
-            },
+                init_timeout,
+                now,
+                self.config,
+                self.capabilities(),
+                None,
+                remote_sdp_max_msg,
+            ),
         );
         self.drain_session(session_id, now);
         Ok((session_id, sdp))
     }
 
-    // A closed session's messages may be byte-fenced indefinitely. Allow each active
-    // session one event in that case, with a global bound even across session churn.
-    fn has_reserved_slot(&self, session: SessionId) -> bool {
-        let limit = self
-            .config
-            .max_pending_events
-            .saturating_add(self.config.max_sessions);
-        self.normal_pending_events < limit
-            && self.sessions.contains_key(&session)
-            && !self.pending_events.iter().any(|e| e.session_id() == session)
-            && self.pending_events.iter().any(|e| {
-                matches!(e, TransportEvent::Message(m) if !self.sessions.contains_key(&m.session))
-            })
+    fn record_drop(&mut self, id: SessionId) {
+        if let Some(sess) = self.sessions.get_mut(&id) {
+            sess.application_drops = sess.application_drops.saturating_add(1);
+        }
     }
 
-    /// Pushes `event` into `pending_events` while bounding queue growth against reliable floods.
+    fn event_queue(config: WebRtcConfig, data_capacity: usize) -> BoundedEventQueue {
+        // Each active session can emit one Connected and one terminal. Churn
+        // can leave at most max_pending_events additional terminals behind.
+        let controls = config
+            .max_sessions
+            .saturating_mul(2)
+            .saturating_add(config.max_pending_events);
+        BoundedEventQueue::new(data_capacity, config.max_pending_events, controls)
+    }
+
+    // Core charges Connected to control credits. Here it also consumes a normal
+    // slot. Change the data ceiling only when that split matters at saturation,
+    // or when a retained FIFO requires an extra live-peer slot.
+    fn repack(&mut self, capacity: usize, cancel: Option<SessionId>, evict_fast: bool) -> bool {
+        let mut queued = Vec::with_capacity(self.pending_events.len());
+        let _ = self.pending_events.drain_with_budget(
+            PollBudget {
+                max_events: usize::MAX,
+                max_bytes: usize::MAX,
+            },
+            &mut queued,
+        );
+        self.pending_events = Self::event_queue(self.config, capacity);
+        self.data_capacity = capacity;
+        let mut evicted = false;
+        for event in queued {
+            if cancel == Some(event.session_id()) {
+                self.normal_pending_events -= 1;
+                self.pending_connections -=
+                    usize::from(matches!(event, TransportEvent::Connected { .. }));
+            } else if evict_fast
+                && !evicted
+                && matches!(&event, TransportEvent::Message(m) if m.lane == Lane::UnreliableFast)
+            {
+                self.evict_fast(event.session_id());
+                self.normal_pending_events -= 1;
+                evicted = true;
+            } else {
+                // Replaying a subset into at least its previous occupancy always fits.
+                if self.pending_events.push(event).is_err() {
+                    return false;
+                }
+            }
+        }
+        !evict_fast || evicted
+    }
+
+    fn evict_fast(&mut self, sid: SessionId) {
+        if let Some(sess) = self.sessions.get_mut(&sid) {
+            sess.pending_normal -= 1;
+            sess.application_drops = sess.application_drops.saturating_add(1);
+        }
+    }
+
     fn push_event(&mut self, event: TransportEvent) -> bool {
         if matches!(event, TransportEvent::Disconnected { .. }) {
-            // Bound terminal events to `max_pending_events + max_sessions` (at most one per session).
-            self.pending_events.push_back(event);
-            return true;
+            return self.pending_events.push(event).is_ok();
         }
-        if self.normal_pending_events < self.config.max_pending_events
-            || self.has_reserved_slot(event.session_id())
-        {
-            self.normal_pending_events += 1;
-            self.pending_events.push_back(event);
-            return true;
-        }
-        if let TransportEvent::Message(m) = &event
-            && m.lane == Lane::UnreliableFast
-        {
-            if let Some(sess) = self.sessions.get_mut(&m.session) {
-                sess.application_drops = sess.application_drops.saturating_add(1);
+        let sid = event.session_id();
+        let cap = self.config.max_pending_events;
+        let normal = self.normal_pending_events;
+        let connected = matches!(event, TransportEvent::Connected { .. });
+        let reserved = normal >= cap
+            && normal < cap.saturating_add(self.config.max_sessions)
+            && self
+                .sessions
+                .get(&sid)
+                .is_some_and(|s| s.pending_normal == 0)
+            && self
+                .sessions
+                .values()
+                .map(|s| s.pending_normal)
+                .sum::<usize>()
+                < normal;
+        if connected {
+            if normal >= cap && !reserved && !self.repack(self.data_capacity, None, true) {
+                return false;
             }
-            return true;
-        }
-        if let Some(pos) = self.pending_events.iter().position(|e| {
-            matches!(
-                e,
-                TransportEvent::Message(m) if m.lane == Lane::UnreliableFast
-            )
-        }) {
-            if let Some(TransportEvent::Message(evicted)) = self.pending_events.remove(pos)
-                && let Some(sess) = self.sessions.get_mut(&evicted.session)
+        } else {
+            let data = normal - self.pending_connections;
+            let capacity = cap.max(normal + usize::from(reserved)) - self.pending_connections;
+            if self.data_capacity != capacity
+                && (normal >= cap || data >= self.data_capacity)
+                && !self.repack(capacity, None, false)
             {
-                sess.application_drops = sess.application_drops.saturating_add(1);
+                return false;
             }
-            self.pending_events.push_back(event);
-            return true;
         }
-        false
+        match self.pending_events.push(event) {
+            Ok(Some(evicted)) => self.evict_fast(evicted.session),
+            Ok(None) => self.normal_pending_events += 1,
+            Err((IngressError::FastDropped, _)) => {
+                self.record_drop(sid);
+                return true;
+            }
+            Err(_) => return false,
+        }
+        self.pending_connections += usize::from(connected);
+        if let Some(sess) = self.sessions.get_mut(&sid) {
+            sess.pending_normal += 1;
+        }
+        true
     }
 
     fn drain_session(&mut self, session_id: SessionId, now: Timestamp) {
@@ -600,34 +605,15 @@ impl WebRtcEngine {
                         if !is_connected {
                             // On client awaiting `HandshakeOk`, buffer cross-channel early frames
                             // so ReliableBulk sent right after `HandshakeOk` is never lost (P1-10).
-                            if is_client_waiting_resp {
-                                let max_early_bytes = self
-                                    .config
-                                    .max_reliable_message
-                                    .saturating_mul(2)
-                                    .max(256 * 1024);
-                                let mut fatal_overflow = false;
-                                if let Some(sess) = self.sessions.get_mut(&session_id)
-                                    && let PeerLifecycle::Handshaking {
-                                        early_frames,
-                                        early_bytes,
-                                        ..
-                                    } = &mut sess.lifecycle
-                                {
-                                    if early_frames.len() < MAX_EARLY_FRAMES
-                                        && early_bytes.saturating_add(data.data.len())
-                                            <= max_early_bytes
-                                    {
-                                        *early_bytes = early_bytes.saturating_add(data.data.len());
-                                        early_frames.push_back((lane, data.data));
-                                    } else if lane == Lane::UnreliableFast {
-                                        sess.application_drops =
-                                            sess.application_drops.saturating_add(1);
-                                    } else {
-                                        fatal_overflow = true;
-                                    }
-                                }
-                                if fatal_overflow {
+                            if is_client_waiting_resp
+                                && let Some(sess) = self.sessions.get_mut(&session_id)
+                                && let PeerLifecycle::Handshaking { early_frames, .. } =
+                                    &mut sess.lifecycle
+                                && early_frames.push(lane, data.data).is_err()
+                            {
+                                if lane == Lane::UnreliableFast {
+                                    self.record_drop(session_id);
+                                } else {
                                     self.teardown_session(
                                         session_id,
                                         DisconnectReason::TransportFault(7),
@@ -794,11 +780,8 @@ impl WebRtcEngine {
                 queued.packet.session != session_id || queued.terminal_deadline.is_some()
             });
             // Once Connected is published, the event FIFO owns all accepted messages.
-            if !sess.connected_delivered {
-                let before = self.pending_events.len();
-                self.pending_events
-                    .retain(|ev| ev.session_id() != session_id);
-                self.normal_pending_events -= before - self.pending_events.len();
+            if !sess.connected_delivered && matches!(sess.lifecycle, PeerLifecycle::Connected) {
+                self.repack(self.data_capacity, Some(session_id), false);
             }
             if matches!(reason, DisconnectReason::LocalClose(_)) && sess.rtc.is_alive() {
                 let _ = sess.rtc.close();
@@ -852,7 +835,6 @@ impl WebRtcEngine {
     ) -> PollOutcome {
         let now_instant = self.time.instant_for(now);
         self.expire_terminal_datagrams();
-        self.drain_timed_fast();
         let session_ids: Vec<SessionId> = self.sessions.keys().copied().collect();
 
         for sid in session_ids {
@@ -945,24 +927,20 @@ impl WebRtcEngine {
             }
         }
 
-        self.drain_timed_fast();
-        let drain_out = drain_session_fenced_events(
-            &mut self.pending_events,
-            budget,
-            TransportEvent::session_id,
-            TransportEvent::budget_bytes,
-            |ev| {
-                if !matches!(ev, TransportEvent::Disconnected { .. }) {
-                    self.normal_pending_events -= 1;
-                }
-                if let TransportEvent::Connected { session, .. } = &ev
-                    && let Some(sess) = self.sessions.get_mut(session)
-                {
-                    sess.connected_delivered = true;
-                }
-                events.push(ev);
-            },
-        );
+        let start = events.len();
+        let drain_out = self.pending_events.drain_with_budget(budget, events);
+        for ev in events.iter().skip(start) {
+            if matches!(ev, TransportEvent::Disconnected { .. }) {
+                continue;
+            }
+            self.normal_pending_events -= 1;
+            let connected = matches!(ev, TransportEvent::Connected { .. });
+            self.pending_connections -= usize::from(connected);
+            if let Some(sess) = self.sessions.get_mut(&ev.session_id()) {
+                sess.pending_normal -= 1;
+                sess.connected_delivered |= connected;
+            }
+        }
 
         let mut next_wakeup = self
             .outbound_datagrams
@@ -981,15 +959,6 @@ impl WebRtcEngine {
                     Some(cur) if cur < w => cur,
                     _ => w,
                 });
-            }
-            for msg in &sess.timed_fast {
-                if let Some(dl) = msg.deadline {
-                    let expiry_wake = dl.saturating_add_micros(1);
-                    next_wakeup = Some(match next_wakeup {
-                        Some(cur) if cur < expiry_wake => cur,
-                        _ => expiry_wake,
-                    });
-                }
             }
             match sess.lifecycle {
                 PeerLifecycle::Handshaking { created_at, .. } => {
@@ -1015,8 +984,6 @@ impl WebRtcEngine {
 
         PollOutcome {
             next_wakeup,
-            // Do not spin `has_pending_work` on `timed_fast` blocked on external UDP/SCTP draining;
-            // their earliest deadline is already surfaced via `next_wakeup`.
             has_pending_work: !self.pending_events.is_empty() || any_undrained,
             blocked_event_min_bytes: drain_out.blocked_event_min_bytes,
         }
@@ -1050,85 +1017,12 @@ impl WebRtcEngine {
             }
         }
 
-        let max_payload = match message.lane {
-            Lane::UnreliableFast => sess.limits.max_unreliable_payload,
-            Lane::ReliableBulk | Lane::ReliableOrdered => sess.limits.max_reliable_message,
-        };
-        if message.lane == Lane::UnreliableFast && max_payload == 0 {
-            return Err(RejectedMessage {
-                message,
-                error: SendError::UnsupportedLane,
-            });
-        }
-        let actual = message.payload.len();
-        if actual > max_payload {
-            return Err(RejectedMessage {
-                message,
-                error: SendError::TooLarge {
-                    actual,
-                    maximum: max_payload,
-                },
-            });
-        }
-        if message.lane == Lane::UnreliableFast && message.deadline.is_some() {
-            let per_session_cap = if self.config.max_sessions <= 1 {
-                self.config.max_outbound_datagrams
-            } else {
-                (self.config.max_outbound_datagrams / 2).clamp(1, 256)
-            };
-            if message.is_expired(now) {
-                sess.application_drops = sess.application_drops.saturating_add(1);
-                return Ok(());
+        match validate_outbound_send(sess.limits, message, now)? {
+            OutboundSendDisposition::ExpiredDrop => {
+                self.record_drop(session);
+                Ok(())
             }
-            if sess.timed_fast.len() >= per_session_cap {
-                return Err(RejectedMessage {
-                    message,
-                    error: SendError::WouldBlock,
-                });
-            }
-            sess.timed_fast.push_back(message);
-            return Ok(());
-        }
-        self.write_channel(session, message)
-    }
-
-    fn drain_timed_fast(&mut self) {
-        let sids: Vec<SessionId> = self
-            .sessions
-            .iter()
-            .filter(|(_, s)| !s.timed_fast.is_empty())
-            .map(|(&id, _)| id)
-            .collect();
-        for sid in sids {
-            // Deadlines need not follow FIFO order. Expire the entire queue before
-            // attempting a blocked head so a stale tail cannot schedule a past wakeup.
-            if let Some(sess) = self.sessions.get_mut(&sid) {
-                let before = sess.timed_fast.len();
-                sess.timed_fast.retain(|m| !m.is_expired(self.time.last_ts));
-                sess.application_drops = sess
-                    .application_drops
-                    .saturating_add((before - sess.timed_fast.len()) as u64);
-            }
-            loop {
-                let next = self
-                    .sessions
-                    .get_mut(&sid)
-                    .and_then(|s| s.timed_fast.pop_front());
-                let Some(message) = next else {
-                    break;
-                };
-                if let Err(rejected) = self.write_channel(sid, message) {
-                    if let Some(sess) = self.sessions.get_mut(&sid) {
-                        if rejected.error == SendError::WouldBlock {
-                            sess.timed_fast.push_front(rejected.message);
-                            break;
-                        }
-                        sess.application_drops = sess.application_drops.saturating_add(1);
-                    } else {
-                        break;
-                    }
-                }
-            }
+            OutboundSendDisposition::Send(message) => self.write_channel(session, message),
         }
     }
 
@@ -1146,7 +1040,9 @@ impl WebRtcEngine {
         }
         if self.sessions.get(&session).is_some_and(|s| s.needs_drain) {
             self.drain_session(session, self.time.last_ts);
-            if self.sessions.get(&session).is_some_and(|s| s.needs_drain) {
+            if self.outbound_datagrams.len() >= data_queue_cap
+                || self.sessions.get(&session).is_some_and(|s| s.needs_drain)
+            {
                 return Err(RejectedMessage {
                     message,
                     error: SendError::WouldBlock,
@@ -1262,20 +1158,12 @@ impl WebRtcEngine {
         now: Timestamp,
     ) -> Option<TransportTelemetry> {
         let sess = self.sessions.get(&session)?;
-        let mut telemetry = sess.telemetry(now);
-        if let Some(fast) = telemetry.lanes.get_mut(Lane::UnreliableFast.index()) {
-            for m in &sess.timed_fast {
-                fast.queued_messages += 1;
-                fast.queued_bytes = fast.queued_bytes.saturating_add(m.payload.len());
-            }
-        }
-        Some(telemetry)
+        Some(sess.telemetry(now))
     }
 
     pub(super) fn flush(&mut self, now: Timestamp) {
         let _ = self.time.instant_for(now);
         self.expire_terminal_datagrams();
-        self.drain_timed_fast();
         let ids: Vec<SessionId> = self.sessions.keys().copied().collect();
         for sid in ids {
             self.drain_session(sid, now);
@@ -1432,7 +1320,8 @@ mod tests {
     }
 
     #[test]
-    fn published_messages_precede_disconnect_even_across_tight_polls() {
+    fn published_messages_precede_disconnect_even_across_tight_polls()
+    -> Result<(), Box<dyn std::error::Error>> {
         for tight in [false, true] {
             let mut engine = WebRtcEngine::new(
                 Role::Client,
@@ -1440,14 +1329,13 @@ mod tests {
                     stats_interval_ms: 0,
                     ..Default::default()
                 },
-                "127.0.0.1:3456".parse().unwrap(),
+                "127.0.0.1:3456".parse()?,
                 None,
                 vec![],
-            )
-            .unwrap();
+            )?;
             let now = Timestamp::ZERO;
-            let (session, _) = engine.create_offer(now).unwrap();
-            let sess = engine.sessions.get_mut(&session).unwrap();
+            let (session, _) = engine.create_offer(now)?;
+            let sess = engine.sessions.get_mut(&session).ok_or("missing session")?;
             sess.lifecycle = PeerLifecycle::Connected;
             assert!(!sess.capabilities.native_telemetry);
             let connected = TransportEvent::Connected {
@@ -1500,15 +1388,17 @@ mod tests {
                 matches!(events.as_slice(), [TransportEvent::Message(a), TransportEvent::Message(b), TransportEvent::Disconnected { .. }] if a.payload == [1] && b.payload == [2])
             );
         }
+        Ok(())
     }
 
     #[test]
-    fn teardown_cancels_unpublished_connected_and_early_messages() {
-        let local = "127.0.0.1:3456".parse().unwrap();
+    fn teardown_cancels_unpublished_connected_and_early_messages()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let local = "127.0.0.1:3456".parse()?;
         let mut engine =
-            WebRtcEngine::new(Role::Client, WebRtcConfig::default(), local, None, vec![]).unwrap();
-        let (session, _) = engine.create_offer(Timestamp::ZERO).unwrap();
-        let sess = engine.sessions.get_mut(&session).unwrap();
+            WebRtcEngine::new(Role::Client, WebRtcConfig::default(), local, None, vec![])?;
+        let (session, _) = engine.create_offer(Timestamp::ZERO)?;
+        let sess = engine.sessions.get_mut(&session).ok_or("missing session")?;
         sess.lifecycle = PeerLifecycle::Connected;
         let connected = TransportEvent::Connected {
             session,
@@ -1530,15 +1420,16 @@ mod tests {
             events.as_slice(),
             [TransportEvent::Disconnected { .. }]
         ));
+        Ok(())
     }
 
     #[test]
-    fn failed_datagram_cannot_wedge_other_sessions() {
-        let local = "127.0.0.1:3456".parse().unwrap();
+    fn failed_datagram_cannot_wedge_other_sessions() -> Result<(), Box<dyn std::error::Error>> {
+        let local = "127.0.0.1:3456".parse()?;
         let mut engine =
-            WebRtcEngine::new(Role::Server, WebRtcConfig::default(), local, None, vec![]).unwrap();
-        let (a, _) = engine.create_offer(Timestamp::ZERO).unwrap();
-        let (b, _) = engine.create_offer(Timestamp::ZERO).unwrap();
+            WebRtcEngine::new(Role::Server, WebRtcConfig::default(), local, None, vec![])?;
+        let (a, _) = engine.create_offer(Timestamp::ZERO)?;
+        let (b, _) = engine.create_offer(Timestamp::ZERO)?;
         for session in [a, b, a] {
             engine.outbound_datagrams.push_back(QueuedDatagram {
                 packet: WebRtcDatagram {
@@ -1572,7 +1463,7 @@ mod tests {
         assert_eq!(
             engine
                 .telemetry_for(a, Timestamp::ZERO)
-                .unwrap()
+                .ok_or("missing telemetry")?
                 .application_drops,
             2
         );
@@ -1587,18 +1478,18 @@ mod tests {
         });
         engine.teardown_session(a, DisconnectReason::RemoteClose(1));
         assert!(engine.outbound_datagrams.is_empty());
+        Ok(())
     }
 
     #[test]
-    fn strict_poll_budget_skips_only_blocked_sessions() {
+    fn strict_poll_budget_skips_only_blocked_sessions() -> Result<(), Box<dyn std::error::Error>> {
         let mut engine = WebRtcEngine::new(
             Role::Server,
             WebRtcConfig::default(),
-            "127.0.0.1:3456".parse().unwrap(),
+            "127.0.0.1:3456".parse()?,
             None,
             vec![],
-        )
-        .unwrap();
+        )?;
         let a = SessionId::new(1, 1);
         let b = SessionId::new(2, 1);
         let now = Timestamp::ZERO;
@@ -1664,101 +1555,120 @@ mod tests {
         events.clear();
         let _ = engine.poll(now, &mut events, PollBudget::default());
         assert_eq!(events.len(), 4);
+        Ok(())
     }
 
     #[test]
-    fn timed_fast_is_isolated_per_session_and_exposes_deadline_wakeup() {
+    fn connected_uses_normal_credit_and_pressure_evicts_fast_first()
+    -> Result<(), Box<dyn std::error::Error>> {
         let cfg = WebRtcConfig {
-            max_outbound_datagrams: 8,
-            max_sessions: 4,
-            ..WebRtcConfig::default()
+            max_pending_events: 4,
+            ..Default::default()
         };
+        let mut engine =
+            WebRtcEngine::new(Role::Client, cfg, "127.0.0.1:3457".parse()?, None, vec![])?;
+        let now = Timestamp::ZERO;
+        let (sid, _) = engine.create_offer(now)?;
+        let sess = engine.sessions.get_mut(&sid).ok_or("missing session")?;
+        sess.lifecycle = PeerLifecycle::Connected;
+        let connected = TransportEvent::Connected {
+            session: sid,
+            capabilities: sess.capabilities,
+            limits: sess.limits,
+            peer_id: None,
+        };
+        assert!(engine.push_event(connected.clone()));
+        let message = |lane, n| {
+            TransportEvent::Message(InboundMessage {
+                session: sid,
+                lane,
+                payload: vec![n],
+                received_at: now,
+            })
+        };
+        for n in 1..=4 {
+            assert!(engine.push_event(message(Lane::UnreliableFast, n)));
+        }
+        assert!(engine.push_event(message(Lane::ReliableOrdered, 5)));
+        assert_eq!(
+            engine
+                .telemetry_for(sid, now)
+                .ok_or("missing telemetry")?
+                .application_drops,
+            2
+        );
+        let mut events = Vec::new();
+        let _ = engine.poll(now, &mut events, PollBudget::default());
+        assert_eq!(
+            events,
+            [
+                connected,
+                message(Lane::UnreliableFast, 3),
+                message(Lane::UnreliableFast, 4),
+                message(Lane::ReliableOrdered, 5)
+            ]
+        );
+        for n in 1..=4 {
+            assert!(engine.push_event(message(Lane::ReliableBulk, n)));
+        }
+        assert!(!engine.push_event(message(Lane::ReliableBulk, 5)));
+        Ok(())
+    }
+
+    #[test]
+    fn fast_deadline_does_not_bypass_udp_backpressure() -> Result<(), Box<dyn std::error::Error>> {
         let mut engine = WebRtcEngine::new(
-            Role::Server,
-            cfg,
-            "127.0.0.1:3457".parse().unwrap(),
+            Role::Client,
+            WebRtcConfig {
+                max_outbound_datagrams: 1,
+                ..Default::default()
+            },
+            "127.0.0.1:3457".parse()?,
             None,
             vec![],
-        )
-        .unwrap();
-        let now = Timestamp::from_micros(1_000);
-        let (s1, _) = engine.create_offer(now).unwrap();
-        let (s2, _) = engine.create_offer(now).unwrap();
-        for sid in [s1, s2] {
-            if let Some(sess) = engine.sessions.get_mut(&sid) {
-                sess.lifecycle = PeerLifecycle::Connected;
-            }
+        )?;
+        let now = Timestamp::from_micros(1000);
+        let (sid, _) = engine.create_offer(now)?;
+        engine
+            .sessions
+            .get_mut(&sid)
+            .ok_or("missing session")?
+            .lifecycle = PeerLifecycle::Connected;
+        engine.outbound_datagrams.push_back(QueuedDatagram {
+            packet: WebRtcDatagram {
+                session: sid,
+                source: engine.local_addr,
+                destination: engine.local_addr,
+                payload: vec![1],
+            },
+            terminal_deadline: None,
+        });
+        for deadline in [Some(now), None] {
+            let msg = OutboundMessage::fast_snapshot(vec![1; 8], deadline);
+            assert_eq!(
+                engine.try_send(sid, msg.clone(), now),
+                Err(RejectedMessage {
+                    message: msg,
+                    error: SendError::WouldBlock
+                })
+            );
         }
-        // Saturate outbound datagrams so `write_channel` hits `WouldBlock`.
-        while engine.outbound_datagrams.len() < cfg.max_outbound_datagrams {
-            engine.outbound_datagrams.push_back(QueuedDatagram {
-                packet: WebRtcDatagram {
-                    session: s1,
-                    source: engine.local_addr,
-                    destination: SocketAddr::new(engine.local_addr.ip(), 3458),
-                    payload: vec![0u8; 4],
-                },
-                terminal_deadline: None,
-            });
-        }
-        let dl1 = Timestamp::from_micros(5_000);
-        let dl2 = Timestamp::from_micros(4_000);
-        // Fill s1's per-session cap (`max_outbound_datagrams / 2 == 4`).
-        for deadline in [dl1, dl2, dl1, dl1] {
+        assert!(
             engine
                 .try_send(
-                    s1,
-                    OutboundMessage::fast_snapshot(vec![1; 8], Some(deadline)),
-                    now,
-                )
-                .unwrap();
-        }
-        assert_eq!(
-            engine
-                .try_send(
-                    s1,
-                    OutboundMessage::fast_snapshot(vec![1; 8], Some(dl1)),
+                    sid,
+                    OutboundMessage::fast_snapshot(vec![1], Some(Timestamp::ZERO)),
                     now
                 )
-                .unwrap_err()
-                .error,
-            SendError::WouldBlock
-        );
-        // Sibling s2 MUST NOT be starved by s1's full `timed_fast` queue!
-        engine
-            .try_send(
-                s2,
-                OutboundMessage::fast_snapshot(vec![2; 8], Some(dl2)),
-                now,
-            )
-            .unwrap();
-
-        let mut events = Vec::new();
-        let out = engine.poll(now, &mut events, PollBudget::default());
-        assert!(
-            !out.has_pending_work,
-            "stalled timed_fast must not spin has_pending_work"
-        );
-        assert!(
-            out.next_wakeup
-                .is_some_and(|w| w <= dl2.saturating_add_micros(1)),
-            "earliest timed_fast deadline must be surfaced via next_wakeup"
-        );
-
-        let mid = Timestamp::from_micros(4_500);
-        let out = engine.poll(mid, &mut events, PollBudget::default());
-        assert_eq!(engine.telemetry_for(s1, mid).unwrap().application_drops, 1);
-        assert!(out.next_wakeup.is_some_and(|wake| wake > mid));
-        // Advance past both deadlines -> expired datagrams drop cleanly!
-        let later = Timestamp::from_micros(6_000);
-        let _ = engine.poll(later, &mut events, PollBudget::default());
-        assert_eq!(
-            engine.telemetry_for(s1, later).unwrap().application_drops,
-            4
+                .is_ok()
         );
         assert_eq!(
-            engine.telemetry_for(s2, later).unwrap().application_drops,
+            engine
+                .telemetry_for(sid, now)
+                .ok_or("missing telemetry")?
+                .application_drops,
             1
         );
+        Ok(())
     }
 }
