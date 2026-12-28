@@ -535,6 +535,7 @@ impl<Dim: BaryxDim, D: BaryxSimDriver<Dim, E>, E: BaryxRollbackExtra<Dim::ShiftD
 impl<Dim: BaryxDim, D: BaryxSimDriver<Dim, E>, E: BaryxRollbackExtra<Dim::ShiftDelta>>
     RollbackBackend for BaryxHost<Dim, D, E>
 {
+    type Effect = ();
     type Snapshot = BaryxSnapshot<Dim, E::Snapshot>;
     type Input = D::Input;
     type Error = BaryxError;
@@ -602,7 +603,12 @@ impl<Dim: BaryxDim, D: BaryxSimDriver<Dim, E>, E: BaryxRollbackExtra<Dim::ShiftD
         }
     }
 
-    fn step(&mut self, frame: BeforeFrame, inputs: &[Self::Input]) -> Result<(), Self::Error> {
+    fn step(
+        &mut self,
+        frame: BeforeFrame,
+        inputs: &[Self::Input],
+        _: &mut reelback_core::StepContext<'_, ()>,
+    ) -> Result<(), Self::Error> {
         let _guard = DeterministicFpGuard::enter();
         let before = self.world.step_index();
         verify_step_index(frame.get(), before)?;
@@ -718,10 +724,6 @@ impl<Dim: BaryxDim, D: BaryxSimDriver<Dim, E>, E: BaryxRollbackExtra<Dim::ShiftD
     PortableCheckpoint for BaryxHost<Dim, D, E>
 {
     type Error = BaryxError;
-
-    fn checkpoint_format_tag(&self) -> &'static [u8] {
-        Dim::MAGIC
-    }
 
     fn encode_checkpoint(&self, out: &mut Vec<u8>) -> Result<BeforeFrame, Self::Error> {
         let _guard = DeterministicFpGuard::enter();

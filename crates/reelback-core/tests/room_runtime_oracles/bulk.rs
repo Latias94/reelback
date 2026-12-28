@@ -1,20 +1,23 @@
 use reelback_core::{
-    BULK_CHUNK_HEADER_BYTES, BulkChunkConfig, BulkChunkSender, BulkError, BulkReassembler,
-    CompletedBulkTransfer, PayloadLimits, encode_bulk_chunks,
+    BULK_CHUNK_HEADER_BYTES, BulkChunkSender, BulkError, BulkReassembler, BulkReassemblerConfig,
+    BulkSenderConfig, CompletedBulkTransfer, PayloadLimits, Timestamp,
 };
 
 #[test]
 fn checkpoint_retries_and_reassembles_final_chunk_first() {
-    let config = BulkChunkConfig::from_payload_limits(PayloadLimits {
-        max_reliable_message: 256 * 1024,
-        preferred_bulk_chunk: 256 * 1024,
-        ..Default::default()
-    });
-    assert_eq!(config, BulkChunkConfig::default());
+    let config = BulkSenderConfig::from_payload_limits(
+        PayloadLimits {
+            max_reliable_message: 256 * 1024,
+            preferred_bulk_chunk: 256 * 1024,
+            ..Default::default()
+        },
+        1,
+    );
+    assert_eq!(config, BulkSenderConfig::default());
     let data: Vec<u8> = (0..4 * 1024 * 1024).map(|i| (i % 251) as u8).collect();
     let mut tx = BulkChunkSender::new(42, &data, config).unwrap();
     assert_eq!((tx.transfer_id(), tx.total_chunks()), (42, 17));
-    let mut rx = BulkReassembler::new(config).unwrap();
+    let mut rx = BulkReassembler::new(BulkReassemblerConfig::default()).unwrap();
     let mut frames = Vec::new();
     let mut buf = Vec::new();
     while tx.peek_next_frame(&mut buf) {
@@ -32,9 +35,9 @@ fn checkpoint_retries_and_reassembles_final_chunk_first() {
     let mut result = None;
     for frame in frames.iter().rev() {
         assert!(result.is_none());
-        result = rx.ingest(frame).unwrap();
+        result = rx.ingest(frame, Timestamp::ZERO).unwrap();
         if result.is_none() {
-            assert_eq!(rx.ingest(frame), Ok(None));
+            assert_eq!(rx.ingest(frame, Timestamp::ZERO), Ok(None));
             assert_eq!(rx.buffered_bytes(), data.len());
         }
     }
@@ -50,20 +53,24 @@ fn checkpoint_retries_and_reassembles_final_chunk_first() {
 
 #[test]
 fn empty_and_multi_bitmap_transfers_cover_wire_boundaries() {
-    let mut rx = BulkReassembler::new(BulkChunkConfig::default()).unwrap();
-    let small_cfg = BulkChunkConfig {
-        max_chunk_wire_bytes: 15,
-        ..BulkChunkConfig::default()
+    let mut rx = BulkReassembler::new(BulkReassemblerConfig::default()).unwrap();
+    let small_cfg = BulkSenderConfig {
+        max_chunk_wire_bytes: 19,
+        ..BulkSenderConfig::default()
     };
     for n in [0, 1, 2, 63, 64, 65, 130] {
+        rx.clear();
         let data: Vec<_> = (0..n).collect();
-        let frames = encode_bulk_chunks(7, &data, small_cfg).unwrap();
+        let frames = frames_for(7, &data, small_cfg).unwrap();
         if n == 0 {
-            assert_eq!(frames, vec![vec![1, 0, 7, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0]]);
+            assert_eq!(
+                frames,
+                vec![vec![2, 0, 7, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]]
+            );
         }
         let results: Vec<_> = frames
             .iter()
-            .filter_map(|f| rx.ingest(f).unwrap())
+            .filter_map(|f| rx.ingest(f, Timestamp::ZERO).unwrap())
             .collect();
         assert_eq!(
             results,
@@ -74,22 +81,22 @@ fn empty_and_multi_bitmap_transfers_cover_wire_boundaries() {
         );
     }
     assert_eq!(
-        encode_bulk_chunks(0, &[], small_cfg),
+        frames_for(0, &[], small_cfg),
         Err(BulkError::ZeroTransferId)
     );
     assert_eq!(
-        encode_bulk_chunks(
+        frames_for(
             1,
             &[],
-            BulkChunkConfig {
+            BulkSenderConfig {
                 max_chunk_wire_bytes: BULK_CHUNK_HEADER_BYTES,
-                ..BulkChunkConfig::default()
+                ..BulkSenderConfig::default()
             }
         ),
         Err(BulkError::FrameTooSmall)
     );
     assert_eq!(
-        encode_bulk_chunks(1, &vec![0; 65536], small_cfg),
+        frames_for(1, &vec![0; 65536], small_cfg),
         Err(BulkError::TooManyChunks)
     );
 }
@@ -97,29 +104,34 @@ fn empty_and_multi_bitmap_transfers_cover_wire_boundaries() {
 #[test]
 fn rejects_bad_geometry_conflicts_and_excess_reservations_without_poisoning_progress() {
     use BulkError::*;
-    let config = BulkChunkConfig {
-        max_chunk_wire_bytes: 18,
+    let config = BulkSenderConfig {
+        max_chunk_wire_bytes: 22,
         preferred_chunk_wire_bytes: 0,
+        max_reassembled_bytes: 10,
+    };
+    let receive = BulkReassemblerConfig {
+        max_chunk_wire_bytes: 22,
         max_reassembled_bytes: 10,
         max_concurrent_transfers: 2,
         max_total_buffered_bytes: 14,
+        ..Default::default()
     };
     assert!(matches!(
-        BulkReassembler::new(BulkChunkConfig {
+        BulkReassembler::new(BulkReassemblerConfig {
             max_chunk_wire_bytes: 14,
-            ..config
+            ..receive
         }),
         Err(InvalidConfig)
     ));
-    let mut rx = BulkReassembler::new(config).unwrap();
-    let chunks = encode_bulk_chunks(1, b"0123456789", config).unwrap();
-    let cfg_16 = BulkChunkConfig {
-        max_chunk_wire_bytes: 16,
+    let mut rx = BulkReassembler::new(receive).unwrap();
+    let chunks = frames_for(1, b"0123456789", config).unwrap();
+    let cfg_20 = BulkSenderConfig {
+        max_chunk_wire_bytes: 20,
         ..config
     };
     let first = &chunks[0];
     for (index, value, error) in [
-        (0, 2, UnsupportedVersion(2)),
+        (0, 1, UnsupportedVersion(1)),
         (1, 1, MalformedFrame),
         (2, 0, ZeroTransferId),
         (
@@ -130,64 +142,82 @@ fn rejects_bad_geometry_conflicts_and_excess_reservations_without_poisoning_prog
                 max: 10,
             },
         ),
-        (10, 3, MalformedFrame),
-        (12, 0, MalformedFrame),
-        (12, 2, MalformedFrame),
+        (10, 9, MalformedFrame),
+        (14, 0, MalformedFrame),
+        (14, 2, MalformedFrame),
     ] {
         let mut bad = first.clone();
         bad[index] = value;
-        assert_eq!(rx.ingest(&bad), Err(error));
+        assert_eq!(rx.ingest(&bad, Timestamp::ZERO), Err(error));
     }
-    assert_eq!(rx.ingest(&first[..13]), Err(FrameTooSmall));
-    assert_eq!(rx.ingest(&first[..17]), Err(MalformedFrame));
-    assert_eq!(rx.ingest(&chunks[2][..15]), Err(MalformedFrame));
+    assert_eq!(rx.ingest(&first[..13], Timestamp::ZERO), Err(FrameTooSmall));
     assert_eq!(
-        rx.ingest(&[0; 19]),
+        rx.ingest(&first[..21], Timestamp::ZERO),
+        Err(MalformedFrame)
+    );
+    assert_eq!(
+        rx.ingest(&chunks[2][..19], Timestamp::ZERO),
+        Err(MalformedFrame)
+    );
+    assert_eq!(
+        rx.ingest(&[0; 23], Timestamp::ZERO),
         Err(PayloadTooLarge {
-            actual: 19,
-            max: 18
+            actual: 23,
+            max: 22
         })
     );
     assert_eq!(rx.active_transfers(), 0);
-    assert_eq!(rx.ingest(first), Ok(None));
+    assert_eq!(rx.ingest(first, Timestamp::ZERO), Ok(None));
     let mut conflict = first.clone();
-    conflict[14] ^= 1;
-    assert_eq!(rx.ingest(&conflict), Err(ConflictingChunk));
+    conflict[18] ^= 1;
+    assert_eq!(rx.ingest(&conflict, Timestamp::ZERO), Err(ConflictingChunk));
     assert_eq!(
-        rx.ingest(&encode_bulk_chunks(1, b"abcde", config).unwrap()[0]),
+        rx.ingest(
+            &frames_for(1, b"abcde", config).unwrap()[0],
+            Timestamp::ZERO
+        ),
         Err(ConflictingChunk)
     );
     assert_eq!(
-        rx.ingest(&encode_bulk_chunks(2, b"abcde", config).unwrap()[0]),
+        rx.ingest(
+            &frames_for(2, b"abcde", config).unwrap()[0],
+            Timestamp::ZERO
+        ),
         Err(BufferBudgetExceeded)
     );
     assert_eq!(rx.buffered_bytes(), 10);
     assert_eq!(
-        rx.ingest(&encode_bulk_chunks(2, b"abcd", cfg_16).unwrap()[0]),
+        rx.ingest(&frames_for(2, b"abcd", cfg_20).unwrap()[0], Timestamp::ZERO),
         Ok(None)
     );
     assert_eq!(
-        rx.ingest(&encode_bulk_chunks(3, b"abcd", cfg_16).unwrap()[0]),
+        rx.ingest(&frames_for(3, b"abcd", cfg_20).unwrap()[0], Timestamp::ZERO),
         Err(TooManyConcurrentTransfers)
     );
     assert!(rx.cancel_transfer(2));
     assert!(!rx.cancel_transfer(2));
-    assert_eq!(rx.ingest(&chunks[2]), Ok(None));
+    assert_eq!(rx.ingest(&chunks[2], Timestamp::ZERO), Ok(None));
     assert_eq!(
-        rx.ingest(&chunks[1]).unwrap().unwrap().payload,
+        rx.ingest(&chunks[1], Timestamp::ZERO)
+            .unwrap()
+            .unwrap()
+            .payload,
         b"0123456789"
     );
-    rx.ingest(first).unwrap();
+    rx.ingest(first, Timestamp::ZERO).unwrap();
     rx.clear();
     assert_eq!((rx.active_transfers(), rx.buffered_bytes()), (0, 0));
 }
 
 #[test]
 fn sender_validates_total_and_preferred_chunk_before_start() {
-    let mut config = BulkChunkConfig::from_payload_limits(PayloadLimits {
-        preferred_bulk_chunk: 512,
-        ..Default::default()
-    });
+    let mut config = BulkSenderConfig::from_payload_limits(
+        PayloadLimits {
+            preferred_bulk_chunk: 512,
+            ..Default::default()
+        },
+        1,
+    );
     assert_eq!(config.preferred_chunk_wire_bytes, 511);
     config.max_reassembled_bytes = 2;
     assert!(matches!(
@@ -205,16 +235,19 @@ fn sender_validates_total_and_preferred_chunk_before_start() {
 #[test]
 fn bulk_preference_is_local_and_widens_for_large_transfers() {
     let config = |preferred_bulk_chunk| {
-        BulkChunkConfig::from_payload_limits(PayloadLimits {
-            preferred_bulk_chunk,
-            max_reliable_message: 256 * 1024,
-            ..Default::default()
-        })
+        BulkSenderConfig::from_payload_limits(
+            PayloadLimits {
+                preferred_bulk_chunk,
+                max_reliable_message: 256 * 1024,
+                ..Default::default()
+            },
+            1,
+        )
     };
     for (preference, size) in [(16 * 1024, 40000), (64, 4 * 1024 * 1024)] {
         let data = vec![42; size];
         let mut tx = BulkChunkSender::new(1, &data, config(preference)).unwrap();
-        let mut rx = BulkReassembler::new(config(8192)).unwrap();
+        let mut rx = BulkReassembler::new(BulkReassemblerConfig::default()).unwrap();
         let mut frame = Vec::new();
         assert!(tx.peek_next_frame(&mut frame));
         assert_eq!(
@@ -223,9 +256,60 @@ fn bulk_preference_is_local_and_widens_for_large_transfers() {
         );
         let mut done = None;
         while tx.peek_next_frame(&mut frame) {
-            done = rx.ingest(&frame).unwrap();
+            done = rx.ingest(&frame, Timestamp::ZERO).unwrap();
             tx.advance();
         }
         assert_eq!(done.unwrap().payload, data);
     }
+}
+
+fn frames_for(id: u32, data: &[u8], config: BulkSenderConfig) -> Result<Vec<Vec<u8>>, BulkError> {
+    let mut tx = BulkChunkSender::new(id, data, config)?;
+    let mut frames = Vec::new();
+    let mut buf = Vec::new();
+    while tx.peek_next_frame(&mut buf) {
+        frames.push(buf.clone());
+        tx.advance();
+    }
+    Ok(frames)
+}
+#[test]
+fn changing_mtu_duplicates_and_stalls() {
+    let bytes = b"dynamic transfer";
+    let mut tx = BulkChunkSender::new(
+        42,
+        bytes,
+        BulkSenderConfig {
+            max_chunk_wire_bytes: 24,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut rx = BulkReassembler::new(BulkReassemblerConfig {
+        stall_timeout_us: 10,
+        ..Default::default()
+    })
+    .unwrap();
+    let mut buf = Vec::new();
+    assert!(tx.peek_next_frame(&mut buf));
+    let first = buf.clone();
+    tx.advance();
+    tx.set_max_chunk_wire_bytes(usize::MAX).unwrap();
+    assert!(tx.peek_next_frame(&mut buf));
+    assert_eq!(buf.len(), 24);
+    tx.set_max_chunk_wire_bytes(21).unwrap();
+    assert_eq!(rx.ingest(&first, Timestamp(1)), Ok(None));
+    assert_eq!(rx.ingest(&first, Timestamp(9)), Ok(None));
+    assert_eq!(rx.evict_stalled(Timestamp(11)), 1);
+    assert_eq!(rx.buffered_bytes(), 0);
+    while tx.peek_next_frame(&mut buf) {
+        assert_eq!(rx.ingest(&buf, Timestamp(12)), Ok(None));
+        tx.advance();
+    }
+    assert_eq!(
+        rx.ingest(&first, Timestamp(13)).unwrap().unwrap().payload,
+        bytes
+    );
+    assert_eq!(rx.ingest(&first, Timestamp(14)), Ok(None));
+    assert_eq!(rx.active_transfers(), 0);
 }

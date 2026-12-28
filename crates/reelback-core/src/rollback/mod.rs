@@ -14,28 +14,26 @@ use crate::diagnostics::{DesyncReport, StageDigestEntry};
 use crate::identity::{EntityKey, PeerId, ScopeId};
 use crate::timeline::{BeforeFrame, CompletedTick};
 
-pub use input_queue::{
-    InputBundleLimits, InputPredictor, InputQueue, PeerInputAckState, RepeatLastInputPredictor,
-    pack_adaptive_input_bundle, pack_adaptive_input_bundle_into,
-};
+pub use input_queue::{InputPredictor, InputQueue, RepeatLastInputPredictor};
 pub use prefix_log::{
     AuthoritativeEffects, ChecksumBasis, ConfirmedEffectQueue, SettledPrefixEntry, SettledPrefixLog,
 };
 pub use ring::SnapshotRing;
-pub use session::{AdvanceOutcome, ReconcileOutcome, RollbackConfig, RollbackSession};
+pub use session::{
+    AdvanceOutcome, AuthoritativeSession, DeterministicSession, ReconcileOutcome, RollbackConfig,
+};
 
-/// Replication and synchronization correctness contract (ADR-0004).
+/// Cause of a requested checkpoint recovery.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SessionMode {
-    /// Mode A: bit-exact deterministic simulation with input rollback and `InputAck` liveness.
-    DeterministicRollback,
-    /// Mode B: server-authoritative quantized projection with scoped `ConfirmationCut` and 3-zone reconciliation.
-    AuthoritativeState,
-    /// Mode C uses [`crate::RelayAuthorityTable`] or `reelback-relay` outside [`RollbackSession`].
-    SharedRelayAuthority,
+pub enum ResyncReason {
+    /// A confirmed digest diverged.
+    Desync,
+    /// The required rollback anchor has been evicted.
+    SnapshotUnreachable,
+    /// Required input history is unavailable.
+    InputGap,
 }
-
-/// Lifecycle state of a [`RollbackSession`].
+/// Lifecycle state of a [`DeterministicSession`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SessionStatus {
     /// Waiting for initial host snapshot or handshake readiness.
@@ -45,7 +43,7 @@ pub enum SessionStatus {
     /// Prediction window reached capacity; host stepping paused while reconciliation remains active.
     WaitingForInputs,
     /// Historical anchor unreachable or desync recovery requested; awaiting [`PortableCheckpoint`].
-    Resynchronizing,
+    Resynchronizing(ResyncReason),
     /// Fail-closed state entered when mid-plan failure left host world unrescued.
     Poisoned,
     /// Halted due to confirmed desync policy or fatal operator stop.
@@ -82,8 +80,6 @@ pub enum AbortDisposition {
 /// Reason a transactional rollback, advance, or checkpoint operation aborted.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RollbackAbortReason<E> {
-    /// A session with recorded effects requires context-aware stepping and replay.
-    EffectfulApiMismatch,
     /// Session is in a non-runnable state (`Poisoned`, `Halted`, `Closed`, `Resynchronizing`, etc.).
     InvalidStatus(SessionStatus),
     /// Host backend reported an error while querying tick, capturing, restoring, stepping, or digesting.
@@ -193,11 +189,9 @@ impl<E> RollbackAbort<E> {
     }
 }
 
-/// Configuration validation error when constructing a [`RollbackSession`] or validating a preset.
+/// Configuration validation error when constructing a [`DeterministicSession`] or validating a preset.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SessionConfigError {
-    /// Requested mode is not yet implemented by [`RollbackSession`] (e.g. Mode C in M3+).
-    UnsupportedMode(SessionMode),
     /// `player_count` must be `>= 1`.
     ZeroPlayers,
     /// `local_player` must be `< player_count`.
@@ -219,7 +213,6 @@ pub enum SessionConfigError {
 impl fmt::Display for SessionConfigError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::UnsupportedMode(mode) => write!(f, "unsupported session mode: {mode:?}"),
             Self::ZeroPlayers => f.write_str("player_count must be at least 1"),
             Self::InvalidLocalPlayer => f.write_str("local_player index out of bounds"),
             Self::InvalidPredictionHorizon => {
@@ -276,7 +269,15 @@ pub struct MissingConfirmedInput {
     pub frame: BeforeFrame,
 }
 
-/// Remote peer digest payload submitted to [`RollbackSession::verify_remote_digest`].
+/// Either a single settled state or its cumulative history.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DigestKind {
+    /// Digest of a single completed step.
+    PerTick([u8; 32]),
+    /// Running BLAKE3 prefix through this step.
+    CumulativePrefix([u8; 32]),
+}
+/// Remote peer digest payload submitted to [`DeterministicSession::verify_remote_digest`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RemoteDigestSample<'a> {
     /// Remote peer identifier.
@@ -284,7 +285,7 @@ pub struct RemoteDigestSample<'a> {
     /// Settled completed tick being compared.
     pub tick: CompletedTick,
     /// Remote 256-bit state digest at `tick`.
-    pub digest: [u8; 32],
+    pub digest: DigestKind,
     /// Remote [`ChecksumBasis`] token active at `tick`.
     pub basis_token: u64,
     /// Optional per-stage digests for `tick` enabling first-divergent-stage identification.
@@ -312,13 +313,13 @@ pub enum CheckpointDelayPolicy<'a, I> {
     /// Install authoritative bridge inputs covering the local delay horizon (appropriate for
     /// mid-match hot-join where live peers already emitted inputs for `[ckpt .. ckpt + delay)`).
     BridgeInputs(&'a [(BeforeFrame, I)]),
-    /// On an initialized deterministic session every local delay frame must already
-    /// be confirmed on this basis. A synchronizing observer joining with a shared
-    /// anchor starts with zero delay and receives all player inputs externally.
+    /// Attach without a local delay line and source every input externally.
+    JoinAsObserver,
+    /// Retain the existing delay line on the same basis.
     NoLocalSeed,
 }
 
-/// Explicit outcome returned by [`RollbackSession::verify_remote_digest`].
+/// Explicit outcome returned by [`DeterministicSession::verify_remote_digest`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DigestVerifyOutcome {
     /// Local and remote settled digests and basis tokens matched identically.
@@ -342,11 +343,13 @@ pub enum DigestVerifyOutcome {
 /// CoW physics engines (`baryx`), custom ECS worlds, and Wasm `!Send` hosts integrate with
 /// zero-allocation snapshot reuse and explicit page-pool recycling.
 ///
-/// Hosts whose `Snapshot` relies on pooled resources SHOULD call [`RollbackSession::close`]
+/// Hosts whose `Snapshot` relies on pooled resources SHOULD call [`DeterministicSession::close`]
 /// before dropping the session, and `Snapshot::drop` MUST remain leak-safe if dropped early.
 pub trait RollbackBackend {
     /// Opaque local rollback checkpoint owned by `reelback-core`'s [`SnapshotRing`].
     type Snapshot;
+    /// Effect emitted during live and replay steps. Pure hosts use ().
+    type Effect;
     /// Deterministic per-player input type for one simulation frame.
     type Input: Clone + PartialEq;
     /// Host error type surfaced to transactional rollback handling.
@@ -367,7 +370,12 @@ pub trait RollbackBackend {
     }
 
     /// Steps the host world from `BeforeFrame(F)` to `BeforeFrame(F + 1)` using ordered player `inputs`.
-    fn step(&mut self, frame: BeforeFrame, inputs: &[Self::Input]) -> Result<(), Self::Error>;
+    fn step(
+        &mut self,
+        frame: BeforeFrame,
+        inputs: &[Self::Input],
+        ctx: &mut StepContext<'_, Self::Effect>,
+    ) -> Result<(), Self::Error>;
 
     /// Computes a deterministic 256-bit state digest (`BLAKE3`) at the current host boundary.
     fn state_digest(&self) -> Result<[u8; 32], Self::Error>;
@@ -427,9 +435,6 @@ pub trait PortableCheckpoint {
     /// Host error type.
     type Error;
 
-    /// Magic format tag identifying the portable checkpoint format (e.g. `b"BARYXWLD\x01"`).
-    fn checkpoint_format_tag(&self) -> &'static [u8];
-
     /// Encodes full deterministic world state into `out`, returning its [`BeforeFrame`].
     fn encode_checkpoint(&self, out: &mut Vec<u8>) -> Result<BeforeFrame, Self::Error>;
 
@@ -465,6 +470,8 @@ pub fn first_divergent_stage(
 pub enum SessionError<E = ()> {
     /// Terminal lifecycle state.
     InvalidStatus(SessionStatus),
+    /// The backend reported a successful capture without filling the slot.
+    MissingSnapshot,
     /// Capture or tick failure.
     Backend(E),
 }
@@ -497,55 +504,14 @@ pub enum AuthoritativeDigest {
     /// Digest of the corrected world at this tick.
     Corrected([u8; 32]),
 }
-/// Transactional host correction applied at the boundary immediately after a completed step.
-pub trait AuthoritativePatch<B: RollbackBackend, E = ()> {
-    /// Mutate only the rescued backend and preserve its tick.
-    fn apply_after_step(&mut self, tick: CompletedTick, backend: &mut B) -> Result<(), B::Error>;
-
-    /// Edits only this tick's effects at commit, after all fallible replay work succeeds.
-    /// Implementations must explicitly preserve, cancel or replace predicted effects.
-    fn reconcile_effects(&mut self, effects: &mut AuthoritativeEffects<'_, E>);
-}
-
-/// Commit-time disposition for all predicted effects at a corrected tick.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AuthoritativeEffectPolicy {
-    /// Preserve the original effects.
-    KeepTickEffects,
-    /// Cancel every effect at the tick, including those from other scopes.
-    ClearTickEffects,
-}
-
-/// A host correction paired with an explicit effect policy.
-pub struct ClosureAuthoritativePatch<F> {
-    policy: AuthoritativeEffectPolicy,
-    apply: F,
-}
-impl<F> ClosureAuthoritativePatch<F> {
-    /// Wraps a host correction and its commit policy.
-    pub const fn new(policy: AuthoritativeEffectPolicy, apply: F) -> Self {
-        Self { policy, apply }
-    }
-}
-/// Wraps a correction that preserves the patched tick's effects.
-pub const fn patch_keeping_effects<F>(apply: F) -> ClosureAuthoritativePatch<F> {
-    ClosureAuthoritativePatch::new(AuthoritativeEffectPolicy::KeepTickEffects, apply)
-}
-/// Wraps a correction that cancels the patched tick's effects on commit.
-pub const fn patch_clearing_effects<F>(apply: F) -> ClosureAuthoritativePatch<F> {
-    ClosureAuthoritativePatch::new(AuthoritativeEffectPolicy::ClearTickEffects, apply)
-}
-impl<B: RollbackBackend, E, F: FnMut(CompletedTick, &mut B) -> Result<(), B::Error>>
-    AuthoritativePatch<B, E> for ClosureAuthoritativePatch<F>
-{
-    fn apply_after_step(&mut self, tick: CompletedTick, backend: &mut B) -> Result<(), B::Error> {
-        (self.apply)(tick, backend)
-    }
-    fn reconcile_effects(&mut self, effects: &mut AuthoritativeEffects<'_, E>) {
-        if self.policy == AuthoritativeEffectPolicy::ClearTickEffects {
-            effects.clear_tick();
-        }
-    }
+/// Commit-time handling of the corrected tick's effects.
+pub enum EffectReconcile<'a, E> {
+    /// Preserve predicted effects.
+    Keep,
+    /// Cancel all effects at the patched tick.
+    ClearTick,
+    /// Edit the patched tick after all fallible operations succeed.
+    Custom(&'a mut dyn FnMut(&mut AuthoritativeEffects<'_, E>)),
 }
 /// Simulation phase observed by effectful hosts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -563,7 +529,20 @@ pub struct StepContext<'a, E> {
     pub frame: BeforeFrame,
     effects: &'a mut ConfirmedEffectQueue<E>,
 }
-impl<E> StepContext<'_, E> {
+impl<'a, E> StepContext<'a, E> {
+    /// Construct a context for a standalone host step outside a rollback session.
+    pub fn new(
+        frame: BeforeFrame,
+        pass: SimulationPass,
+        effects: &'a mut ConfirmedEffectQueue<E>,
+    ) -> Self {
+        Self {
+            frame,
+            pass,
+            effects,
+        }
+    }
+
     /// Stages an effect until the plan succeeds.
     pub fn emit(&mut self, source: EntityKey, ordinal: u16, effect: E) {
         self.effects.stage_replay(
@@ -575,14 +554,4 @@ impl<E> StepContext<'_, E> {
             effect,
         );
     }
-}
-/// Opt-in transactional effect emission for live and replay steps.
-pub trait EffectfulBackend<E>: RollbackBackend {
-    /// Advances one step, staging effects through the context.
-    fn step_with_context(
-        &mut self,
-        frame: BeforeFrame,
-        inputs: &[Self::Input],
-        context: &mut StepContext<'_, E>,
-    ) -> Result<(), Self::Error>;
 }

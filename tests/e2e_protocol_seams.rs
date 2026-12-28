@@ -8,7 +8,7 @@
 //! 3. Budget-driven multi-part split-batch `ConfirmationCut` (`expected_parts = 2`, out-of-order
 //!    delivery) + multi-tick Mode B `Residual` replication + simulated dropped `StateAck` +
 //!    `BaselineMissing` recovery + `BitReader::finish()` + `BaryxHost3d::reconcile_entity`
-//!    (zero sleeping stack wakes + soft actor reconcile) driving scoped `RollbackSession` commits!
+//!    (zero sleeping stack wakes + soft actor reconcile) driving scoped `AuthoritativeSession` commits!
 
 use std::collections::BTreeMap;
 
@@ -18,14 +18,14 @@ use baryx_3d::{
 };
 use reelback::RoomPreset;
 use reelback::core::{
-    BeforeFrame, ClientRoom, ClientRoomConfig, ClientRoomEvent, CompletedTick, ConfirmationCutPart,
-    ConfirmationCutTracker, EntityKey, FastAckMessage, InMemoryConfig, InMemoryServerDriver,
-    InterpTransformSample, Lane, NetDbgBitProfiler, NetworkEntityId, NonDestructiveOutcome,
-    NonDestructiveReconcile, NoopTelemetrySink, OutboundMessage, PeerId, PeerReplicationState,
-    PollBudget, PriorityCandidate, ReconcileKinematics, RepeatLastInputPredictor, RollbackBackend,
-    RollbackSession, ScopeEpochTracker, ScopeId, SequentialAuthHook, ServerRoom, ServerRoomConfig,
-    SessionConfigError, SessionEntitySlot, SessionStatus, ShadowTable, Timestamp, TransportDriver,
-    TransportEvent, compute_base_relevance,
+    AuthoritativeSession, BeforeFrame, ClientRoom, ClientRoomConfig, ClientRoomEvent,
+    CompletedTick, ConfirmationCutPart, ConfirmationCutTracker, EntityKey, FastAckMessage,
+    InMemoryConfig, InMemoryServerDriver, InterpTransformSample, Lane, NetDbgBitProfiler,
+    NetworkEntityId, NonDestructiveOutcome, NonDestructiveReconcile, NoopTelemetrySink,
+    OutboundMessage, PeerId, PeerReplicationState, PollBudget, PriorityCandidate,
+    ReconcileKinematics, RepeatLastInputPredictor, RollbackBackend, ScopeEpochTracker, ScopeId,
+    SequentialAuthHook, ServerRoom, ServerRoomConfig, SessionConfigError, SessionEntitySlot,
+    SessionStatus, ShadowTable, Timestamp, TransportDriver, TransportEvent, compute_base_relevance,
 };
 use reelback::wire::{
     BitReader, BitWriter, BudgetTracker, ComponentSchema, DecodeBudget, DyadicAxisConfig,
@@ -161,7 +161,16 @@ fn build_mode_b_host() -> (BaryxHost3d<ModeBDriver>, EntityKey, EntityKey, Entit
     let id_a = host.body_id(crate_a).unwrap();
     let id_b = host.body_id(crate_b).unwrap();
     for t in 0..240u64 {
-        host.step(BeforeFrame(t), &[0]).unwrap();
+        host.step(
+            BeforeFrame(t),
+            &[0],
+            &mut reelback::core::StepContext::new(
+                BeforeFrame(t),
+                reelback::core::SimulationPass::Live,
+                &mut Default::default(),
+            ),
+        )
+        .unwrap();
         if !host.world().is_body_awake(id_a).unwrap() && !host.world().is_body_awake(id_b).unwrap()
         {
             break;
@@ -259,8 +268,8 @@ fn e2e_preset_validation_and_handshake_accept_reject_gate() {
     };
 
     // 2. Send REAL mismatched handshake over SimNet -> client session MUST stay Synchronizing!
-    let cli_sess: RollbackSession<(), u8> =
-        RollbackSession::new(RoomPreset::authoritative_action(7).rollback, 0).unwrap();
+    let cli_sess: AuthoritativeSession<(), u8> =
+        AuthoritativeSession::new(RoomPreset::authoritative_action(7).rollback, 0).unwrap();
     srv.try_send(
         s_to_c,
         OutboundMessage::reliable_ordered(encode_handshake(
@@ -357,9 +366,12 @@ fn e2e_multipart_confirmation_cut_residual_dropped_ack_and_baseline_missing_reco
 
     let preset = RoomPreset::authoritative_action(0x000B_2026);
     assert!(preset.validate().is_ok());
-    let mut cli_sess: RollbackSession<_, i8> = RollbackSession::new(preset.rollback, 0).unwrap();
-    let start_frame = cli_sess.initialize_from_host(&mut cli_host).unwrap();
-    cli_sess.set_required_mode_b_scopes(&[scope_actor, scope_props]);
+    let mut cli_sess: AuthoritativeSession<_, i8> =
+        AuthoritativeSession::new(preset.rollback, 0).unwrap();
+    let start_frame = cli_sess
+        .initialize(&mut cli_host, preset.match_seed)
+        .unwrap();
+    cli_sess.set_required_scopes(&[scope_actor, scope_props]);
     let mut cli_epochs = ScopeEpochTracker::new();
     let mut cli_cuts = ConfirmationCutTracker::new();
     let mut cli_slot_table: BTreeMap<SessionEntitySlot, EntityKey> = BTreeMap::new();
@@ -451,7 +463,7 @@ fn e2e_multipart_confirmation_cut_residual_dropped_ack_and_baseline_missing_reco
                                 cli_history: &mut BTreeMap<(EntityKey, u64), [u32; 6]>,
                                 cli_staged: &mut StagedScopeMap,
                                 cli_host: &mut BaryxHost3d<ModeBDriver>,
-                                cli_sess: &mut RollbackSession<_, i8>,
+                                cli_sess: &mut AuthoritativeSession<_, i8>,
                                 cli_drv: &mut reelback_simnet::SimDriver,
                                 budget: &mut BudgetTracker|
      -> Result<bool, &'static str> {
@@ -592,7 +604,17 @@ fn e2e_multipart_confirmation_cut_residual_dropped_ack_and_baseline_missing_reco
 
     // === TICK 0: Early Lane 0 vs delayed Lane 2 + OUT-OF-ORDER 2-PART split-batch ConfirmationCut! ===
     let t0 = start_frame.after_step();
-    srv_host.step(start_frame, &[10]).unwrap();
+    srv_host
+        .step(
+            start_frame,
+            &[10],
+            &mut reelback::core::StepContext::new(
+                start_frame,
+                reelback::core::SimulationPass::Live,
+                &mut Default::default(),
+            ),
+        )
+        .unwrap();
     cli_sess.submit_local_input(8).unwrap();
     cli_sess
         .execute_advance(&mut cli_host, &pred, &mut sink)
@@ -682,7 +704,7 @@ fn e2e_multipart_confirmation_cut_residual_dropped_ack_and_baseline_missing_reco
             cli_deferred_lane0.push(msg.payload);
         }
     }
-    assert_eq!(cli_sess.frontier().committed, None);
+    assert_eq!(cli_sess.frontier().committed(), None);
 
     // Send Lane 2 binds for ALL 3 slots, then apply packets one by one verifying cut stays blocked
     // when only part 1 of 2 has been processed for `scope_props`!
@@ -748,7 +770,7 @@ fn e2e_multipart_confirmation_cut_residual_dropped_ack_and_baseline_missing_reco
         );
     }
     assert_eq!(cli_cuts.materialized_tick(scope_props), None);
-    assert_eq!(cli_sess.frontier().committed, None);
+    assert_eq!(cli_sess.frontier().committed(), None);
 
     // Apply final packet 2 (crate_a = part 0 of 2): completes out-of-order 2-part cut -> commits t0!
     for pkt in cli_deferred_lane0.drain(..) {
@@ -769,7 +791,7 @@ fn e2e_multipart_confirmation_cut_residual_dropped_ack_and_baseline_missing_reco
             Ok(true)
         );
     }
-    assert_eq!(cli_sess.frontier().committed, Some(t0));
+    assert_eq!(cli_sess.frontier().committed(), Some(t0));
     cli_drv.flush(Timestamp::from_millis(80));
 
     // Server processes 3 StateAcks -> clears sleeping_debt on both crates!
@@ -794,7 +816,17 @@ fn e2e_multipart_confirmation_cut_residual_dropped_ack_and_baseline_missing_reco
     // === TICK 1: Real RESIDUAL delta with DROPPED StateAck! ===
     let f1 = BeforeFrame(start_frame.get() + 1);
     let t1 = f1.after_step();
-    srv_host.step(f1, &[20]).unwrap();
+    srv_host
+        .step(
+            f1,
+            &[20],
+            &mut reelback::core::StepContext::new(
+                f1,
+                reelback::core::SimulationPass::Live,
+                &mut Default::default(),
+            ),
+        )
+        .unwrap();
     cli_sess.submit_local_input(20).unwrap();
     cli_sess
         .execute_advance(&mut cli_host, &pred, &mut sink)
@@ -839,7 +871,17 @@ fn e2e_multipart_confirmation_cut_residual_dropped_ack_and_baseline_missing_reco
     // === TICK 2: Server STILL encodes Residual against acked rev0 (since t1 ACK was dropped)! ===
     let f2 = BeforeFrame(start_frame.get() + 2);
     let t2 = f2.after_step();
-    srv_host.step(f2, &[25]).unwrap();
+    srv_host
+        .step(
+            f2,
+            &[25],
+            &mut reelback::core::StepContext::new(
+                f2,
+                reelback::core::SimulationPass::Live,
+                &mut Default::default(),
+            ),
+        )
+        .unwrap();
     cli_sess.submit_local_input(25).unwrap();
     cli_sess
         .execute_advance(&mut cli_host, &pred, &mut sink)
@@ -885,7 +927,17 @@ fn e2e_multipart_confirmation_cut_residual_dropped_ack_and_baseline_missing_reco
     cli_history.clear();
     let f3 = BeforeFrame(start_frame.get() + 3);
     let t3 = f3.after_step();
-    srv_host.step(f3, &[30]).unwrap();
+    srv_host
+        .step(
+            f3,
+            &[30],
+            &mut reelback::core::StepContext::new(
+                f3,
+                reelback::core::SimulationPass::Live,
+                &mut Default::default(),
+            ),
+        )
+        .unwrap();
     cli_sess.submit_local_input(30).unwrap();
     cli_sess
         .execute_advance(&mut cli_host, &pred, &mut sink)
@@ -1186,7 +1238,14 @@ fn e2e_m4_listen_server_host_and_impaired_remote_client_converge_under_single_mu
         );
         let sampled = remote_client
             .interpolation()
-            .sample_at(ent, 150, 0.5, 1.0 / 60.0)
+            .sample(
+                ent,
+                reelback::core::RenderTime {
+                    whole: reelback::core::CompletedTick(150),
+                    fraction: 0.5,
+                },
+                1.0 / 60.0,
+            )
             .expect("remote interpolation sample must exist");
         assert!((sampled.position_f64[0] - expected_x).abs() < 0.02);
     }
@@ -1223,7 +1282,14 @@ fn e2e_m4_listen_server_host_and_impaired_remote_client_converge_under_single_mu
         assert!(
             remote_client
                 .interpolation()
-                .sample_at(ent, 180, 0.0, 1.0 / 60.0)
+                .sample(
+                    ent,
+                    reelback::core::RenderTime {
+                        whole: reelback::core::CompletedTick(180),
+                        fraction: 0.0
+                    },
+                    1.0 / 60.0
+                )
                 .is_none()
         );
     }
@@ -1306,8 +1372,28 @@ fn e2e_m5_mid_match_hot_join_baryx_bulk_and_reconnect_isolation() {
     let base_tick = srv_phys.tick().unwrap().get();
     for t in 0..90u64 {
         let input = if t < 60 { 12i8 } else { -6i8 };
-        srv_phys.step(BeforeFrame(base_tick + t), &[input]).unwrap();
-        p1_phys.step(BeforeFrame(base_tick + t), &[input]).unwrap();
+        srv_phys
+            .step(
+                BeforeFrame(base_tick + t),
+                &[input],
+                &mut reelback::core::StepContext::new(
+                    BeforeFrame(base_tick + t),
+                    reelback::core::SimulationPass::Live,
+                    &mut Default::default(),
+                ),
+            )
+            .unwrap();
+        p1_phys
+            .step(
+                BeforeFrame(base_tick + t),
+                &[input],
+                &mut reelback::core::StepContext::new(
+                    BeforeFrame(base_tick + t),
+                    reelback::core::SimulationPass::Live,
+                    &mut Default::default(),
+                ),
+            )
+            .unwrap();
         sync_phys_to_shadow(&srv_phys, &mut server, CompletedTick(t));
         now_us += 16_667;
         let now = Timestamp::from_micros(now_us);
@@ -1399,9 +1485,39 @@ fn e2e_m5_mid_match_hot_join_baryx_bulk_and_reconnect_isolation() {
     let mut p2_residual_count = 0usize;
     for t in 90..140u64 {
         let input = if t % 20 < 10 { 9i8 } else { -4i8 };
-        srv_phys.step(BeforeFrame(base_tick + t), &[input]).unwrap();
-        p1_phys.step(BeforeFrame(base_tick + t), &[input]).unwrap();
-        p2_phys.step(BeforeFrame(base_tick + t), &[input]).unwrap();
+        srv_phys
+            .step(
+                BeforeFrame(base_tick + t),
+                &[input],
+                &mut reelback::core::StepContext::new(
+                    BeforeFrame(base_tick + t),
+                    reelback::core::SimulationPass::Live,
+                    &mut Default::default(),
+                ),
+            )
+            .unwrap();
+        p1_phys
+            .step(
+                BeforeFrame(base_tick + t),
+                &[input],
+                &mut reelback::core::StepContext::new(
+                    BeforeFrame(base_tick + t),
+                    reelback::core::SimulationPass::Live,
+                    &mut Default::default(),
+                ),
+            )
+            .unwrap();
+        p2_phys
+            .step(
+                BeforeFrame(base_tick + t),
+                &[input],
+                &mut reelback::core::StepContext::new(
+                    BeforeFrame(base_tick + t),
+                    reelback::core::SimulationPass::Live,
+                    &mut Default::default(),
+                ),
+            )
+            .unwrap();
         sync_phys_to_shadow(&srv_phys, &mut server, CompletedTick(t));
         now_us += 16_667;
         let now = Timestamp::from_micros(now_us);
@@ -1558,11 +1674,39 @@ fn e2e_m5_mid_match_hot_join_baryx_bulk_and_reconnect_isolation() {
 
     for t in 140..180u64 {
         let input = 7i8;
-        srv_phys.step(BeforeFrame(base_tick + t), &[input]).unwrap();
-        p1_phys.step(BeforeFrame(base_tick + t), &[input]).unwrap();
+        srv_phys
+            .step(
+                BeforeFrame(base_tick + t),
+                &[input],
+                &mut reelback::core::StepContext::new(
+                    BeforeFrame(base_tick + t),
+                    reelback::core::SimulationPass::Live,
+                    &mut Default::default(),
+                ),
+            )
+            .unwrap();
+        p1_phys
+            .step(
+                BeforeFrame(base_tick + t),
+                &[input],
+                &mut reelback::core::StepContext::new(
+                    BeforeFrame(base_tick + t),
+                    reelback::core::SimulationPass::Live,
+                    &mut Default::default(),
+                ),
+            )
+            .unwrap();
         if reconn_bulk_ok {
             p2_reconn_phys
-                .step(BeforeFrame(base_tick + t), &[input])
+                .step(
+                    BeforeFrame(base_tick + t),
+                    &[input],
+                    &mut reelback::core::StepContext::new(
+                        BeforeFrame(base_tick + t),
+                        reelback::core::SimulationPass::Live,
+                        &mut Default::default(),
+                    ),
+                )
                 .unwrap();
         }
         sync_phys_to_shadow(&srv_phys, &mut server, CompletedTick(t));
@@ -1615,7 +1759,15 @@ fn e2e_m5_mid_match_hot_join_baryx_bulk_and_reconnect_isolation() {
                 p2_reconn_phys.decode_checkpoint(payload).unwrap();
                 // Checkpoint was encoded immediately before tick 140, so step tick 140 now.
                 p2_reconn_phys
-                    .step(BeforeFrame(base_tick + t), &[input])
+                    .step(
+                        BeforeFrame(base_tick + t),
+                        &[input],
+                        &mut reelback::core::StepContext::new(
+                            BeforeFrame(base_tick + t),
+                            reelback::core::SimulationPass::Live,
+                            &mut Default::default(),
+                        ),
+                    )
                     .unwrap();
                 reconn_bulk_ok = true;
             }
@@ -1700,11 +1852,11 @@ fn host_identity_bindings_expiry_and_clock_preset_round_trip() {
         SchemaTable::new(),
         preset.client_room_config(),
     );
-    assert_eq!(*client.clock_dilation(), preset.clock);
-    client.clock_dilation_mut().max_slew_per_step = 99;
+    assert_eq!(client.clock_dilation().config(), preset.clock);
+    client.clock_dilation_mut().update(999);
     let _ = mem.poll(Timestamp::ZERO, &mut Vec::new(), PollBudget::default());
     let _ = client.poll(Timestamp::ZERO, PollBudget::default(), &mut vec![]);
-    assert_eq!(*client.clock_dilation(), preset.clock);
+    assert_eq!(client.clock_dilation().config(), preset.clock);
     assert!(client.interpolation().sample(id, time, 0.016).is_none());
 }
 #[test]

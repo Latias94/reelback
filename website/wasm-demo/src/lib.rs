@@ -5,15 +5,14 @@ use std::cell::RefCell;
 
 use reelback_core::{
     BeforeFrame, ClientRoom, ClientRoomConfig, ClientRoomEvent, CompletedTick, DecodedRecordAction,
-    DesyncPolicy, EntityKey, FastAckMessage, InputBundleLimits, InterpConfig,
+    DesyncPolicy, DeterministicSession, EntityKey, FastAckMessage, InputBundleLimits, InterpConfig,
     InterpTransformSample, MtuStateDatagramPacker, NetDbgComponentStats, NetworkEntityId,
     NoopTelemetrySink, OutboundMessage, PeerId, PeerInputAckState, PeerReplicationState,
     PollBudget, PriorityAccumulator, PriorityCandidate, RecordApplyOutcome,
-    RepeatLastInputPredictor, RollbackBackend, RollbackConfig, RollbackSession, ServerRoom,
-    ServerRoomConfig, SessionId, SessionMode, ShadowTable, SmoothingAction,
-    StateBatchDecodeScratch, StateBatchSink, TelemetryEvent, TelemetrySink, Timestamp,
-    TransportDriver, TransportEvent, compute_base_relevance, decode_state_batch_datagram,
-    pack_adaptive_input_bundle,
+    RepeatLastInputPredictor, RollbackBackend, RollbackConfig, ServerRoom, ServerRoomConfig,
+    SessionId, ShadowTable, SmoothingAction, StateBatchDecodeScratch, StateBatchSink,
+    TelemetryEvent, TelemetrySink, Timestamp, TransportDriver, TransportEvent,
+    compute_base_relevance, decode_state_batch_datagram, pack_adaptive_input_bundle_into,
 };
 use reelback_simnet::{LinkProfile, SimDriver, SimNetwork};
 use reelback_wire::{
@@ -530,7 +529,7 @@ impl ModeBScene {
 }
 
 // ============================================================================
-// Scene 1: Mode A Bit-Exact Rollback Arena (Two Real RollbackSessions + SimNet)
+// Scene 1: Mode A Bit-Exact Rollback Arena (Two Real DeterministicSessions + SimNet)
 // ============================================================================
 
 #[derive(Clone, PartialEq)]
@@ -643,6 +642,7 @@ struct PuckHost {
 }
 
 impl RollbackBackend for PuckHost {
+    type Effect = ();
     type Snapshot = PuckWorld;
     type Input = u8;
     type Error = ();
@@ -661,7 +661,12 @@ impl RollbackBackend for PuckHost {
         Ok(())
     }
 
-    fn step(&mut self, frame: BeforeFrame, inputs: &[Self::Input]) -> Result<(), Self::Error> {
+    fn step(
+        &mut self,
+        frame: BeforeFrame,
+        inputs: &[Self::Input],
+        _: &mut reelback_core::StepContext<'_, ()>,
+    ) -> Result<(), Self::Error> {
         self.world.step_deterministic(inputs);
         self.world.frame = BeforeFrame(frame.get().saturating_add(1));
         Ok(())
@@ -683,8 +688,9 @@ enum ResetReason {
 struct ModeAScene {
     host0: PuckHost,
     host1: PuckHost,
-    sess0: RollbackSession<PuckWorld, u8>,
-    sess1: RollbackSession<PuckWorld, u8>,
+    histories: [std::collections::BTreeMap<BeforeFrame, u8>; 2],
+    sess0: DeterministicSession<PuckWorld, u8>,
+    sess1: DeterministicSession<PuckWorld, u8>,
     drv0: SimDriver,
     drv1: SimDriver,
     sid0: SessionId,
@@ -711,7 +717,6 @@ struct ModeAScene {
 impl ModeAScene {
     fn new(rtt_ms: u32, loss_pct: u32) -> Result<Self, ()> {
         let cfg0 = RollbackConfig {
-            mode: SessionMode::DeterministicRollback,
             player_count: 2,
             local_player: 0,
             max_prediction: 24,
@@ -720,8 +725,7 @@ impl ModeAScene {
             snapshot_capacity: 32,
             input_capacity: 64,
             settled_log_capacity: 128,
-            digest_interval: 1,
-            match_seed: 0xA11C_E001,
+            digest_interval: ::core::num::NonZeroU32::new(1),
             desync_policy: DesyncPolicy::DetectAndReport,
         };
         let cfg1 = RollbackConfig {
@@ -747,15 +751,20 @@ impl ModeAScene {
         let mut host1 = PuckHost {
             world: PuckWorld::new(),
         };
-        let mut sess0 = RollbackSession::new(cfg0, 0).map_err(|_| ())?;
-        let mut sess1 = RollbackSession::new(cfg1, 0).map_err(|_| ())?;
-        let _ = sess0.initialize_from_host(&mut host0);
-        let _ = sess1.initialize_from_host(&mut host1);
+        let mut sess0 = DeterministicSession::new(cfg0, 0).map_err(|_| ())?;
+        let mut sess1 = DeterministicSession::new(cfg1, 0).map_err(|_| ())?;
+        let _ = sess0.initialize(&mut host0, 0xA11C_E001);
+        let _ = sess1.initialize(&mut host1, 0xA11C_E001);
         let confirmed_digest = host0.world.state_digest();
 
         Ok(Self {
             host0,
             host1,
+            histories: std::array::from_fn(|_| {
+                (0..u64::from(sess0.input_delay()))
+                    .map(|i| (BeforeFrame(i), 0))
+                    .collect()
+            }),
             sess0,
             sess1,
             drv0,
@@ -801,22 +810,24 @@ impl ModeAScene {
         now: Timestamp,
         driver: &mut SimDriver,
         sid: SessionId,
-        sess: &mut RollbackSession<PuckWorld, u8>,
+        sess: &mut DeterministicSession<PuckWorld, u8>,
         remote: usize,
         peer_ack: &PeerInputAckState,
         input: u8,
+        history: &mut std::collections::BTreeMap<BeforeFrame, u8>,
     ) -> Result<(), ResetReason> {
         // A full prediction window can stall a peer for multiple render ticks. Keep the
         // original input for that frame and continue sending ACKs while waiting.
         let target = BeforeFrame(sess.current_frame().get() + u64::from(sess.input_delay()));
-        if !sess.local_sent_history().contains_key(&target) {
+        if !history.contains_key(&target) {
             sess.submit_local_input(input)
                 .map_err(|_| ResetReason::Input)?;
+            history.insert(target, input);
         }
-        let history = sess.local_sent_history();
         let first_gap = peer_ack
             .contiguous_through
             .map_or(0, |f| f.get().saturating_add(1));
+        history.retain(|f, _| f.get() >= first_gap);
         if history
             .first_key_value()
             .is_some_and(|(f, _)| f.get() > first_gap)
@@ -837,8 +848,10 @@ impl ModeAScene {
         if max < 1 + len + 9 {
             return Err(ResetReason::Transport);
         }
-        let items = pack_adaptive_input_bundle(
-            history,
+        let source = history;
+        let mut selected = Vec::new();
+        pack_adaptive_input_bundle_into(
+            source.iter(),
             BeforeFrame::ZERO,
             peer_ack,
             &caps,
@@ -846,9 +859,14 @@ impl ModeAScene {
                 desired_redundancy: 16,
                 max_payload_bytes: max,
                 header_bytes: 1 + len,
-                per_frame_bytes: 9,
             },
+            |_| 9,
+            &mut selected,
         );
+        let items: Vec<_> = selected
+            .into_iter()
+            .filter_map(|f| source.get(&f).map(|v| (f, *v)))
+            .collect();
         let mut packet = Vec::with_capacity(1 + len + 9 * items.len());
         packet.push(len as u8);
         packet.extend_from_slice(&header[..len]);
@@ -864,7 +882,7 @@ impl ModeAScene {
     fn ingest_bundles(
         evs: &[TransportEvent],
         remote: usize,
-        sess: &mut RollbackSession<PuckWorld, u8>,
+        sess: &mut DeterministicSession<PuckWorld, u8>,
         peer_ack: &mut PeerInputAckState,
     ) -> Result<(), ResetReason> {
         for ev in evs {
@@ -889,11 +907,11 @@ impl ModeAScene {
             {
                 return Err(ResetReason::Transport);
             }
-            peer_ack.apply_ack(ack);
+            peer_ack.apply_ack(BeforeFrame::ZERO, ack);
             for item in body.chunks_exact(9) {
                 let frame =
                     u64::from_le_bytes(item[..8].try_into().map_err(|_| ResetReason::Transport)?);
-                sess.receive_remote_input(remote, BeforeFrame(frame), item[8]);
+                let _ = sess.receive_remote_input(remote, BeforeFrame(frame), item[8]);
             }
         }
         Ok(())
@@ -927,6 +945,7 @@ impl ModeAScene {
             1,
             &self.ack0,
             inp0,
+            &mut self.histories[0],
         )?;
         Self::send_inputs(
             now,
@@ -936,6 +955,7 @@ impl ModeAScene {
             0,
             &self.ack1,
             inp1,
+            &mut self.histories[1],
         )?;
         self.drv0.flush(now);
         self.drv1.flush(now);
@@ -977,8 +997,8 @@ impl ModeAScene {
         // Never report `digest_match = true` until a shared committed tick is verified and advancing.
         let mut progressed = false;
         if let (Some(c0), Some(c1)) = (
-            self.sess0.frontier().committed,
-            self.sess1.frontier().committed,
+            self.sess0.frontier().committed(),
+            self.sess1.frontier().committed(),
         ) {
             let shared = c0.min(c1);
             if let (Some(e0), Some(e1)) = (
@@ -1323,11 +1343,14 @@ impl DemoState {
                     circle(a.x, a.y, r, 0x0000_0000, 0x94a3_b8aa, 1);
 
                     // Client interpolated presentation position!
-                    if let Some(out) =
-                        s.client
-                            .interpolation()
-                            .sample_at(a.entity, render_tick, 0.5, DT)
-                    {
+                    if let Some(out) = s.client.interpolation().sample(
+                        a.entity,
+                        reelback_core::RenderTime {
+                            whole: reelback_core::CompletedTick(render_tick),
+                            fraction: 0.5,
+                        },
+                        DT,
+                    ) {
                         let cx = out.position_f64[0] as f32;
                         let cy = out.position_f64[1] as f32;
                         let err_c = if out.snapped {
@@ -1759,7 +1782,8 @@ mod tests {
         let mut s = ModeAScene::new(2, 0).unwrap();
         // Drop the first twenty bundles before the network, with no ACKs flowing back.
         for _ in 0..20 {
-            s.sess0.submit_local_input(3).unwrap();
+            let (frame, value) = s.sess0.submit_local_input(3).unwrap();
+            s.histories[0].insert(frame, value);
             s.sess0
                 .execute_advance(
                     &mut s.host0,
@@ -1776,6 +1800,7 @@ mod tests {
             1,
             &s.ack0,
             4,
+            &mut s.histories[0],
         )
         .unwrap();
         s.drv0.flush(Timestamp::from_micros(20 * TICK_US));

@@ -25,10 +25,10 @@ use reelback::baryx::{
 };
 use reelback::core::{
     BeforeFrame, CheckpointAnchor, CheckpointDelayPolicy, ChecksumBasis, CompletedTick,
-    DeterminismDiagnostics, EntityKey, FastAckMessage, InputBundleLimits, Lane, NetworkEntityId,
-    NoopTelemetrySink, OutboundMessage, PeerInputAckState, PollBudget, RepeatLastInputPredictor,
-    RollbackBackend, RollbackSession, SessionId, Timestamp, TransportDriver, TransportEvent,
-    pack_adaptive_input_bundle,
+    DeterminismDiagnostics, DeterministicSession, EntityKey, FastAckMessage, InputBundleLimits,
+    Lane, NetworkEntityId, NoopTelemetrySink, OutboundMessage, PeerInputAckState, PollBudget,
+    RepeatLastInputPredictor, RollbackBackend, SessionId, Timestamp, TransportDriver,
+    TransportEvent, pack_adaptive_input_bundle_into,
 };
 use reelback::simnet::{LinkProfile, SimDriver, SimNetwork};
 use reelback::wire::{BitReader, BitWriter};
@@ -354,14 +354,14 @@ fn main() {
     let mut host1 = ChaosArenaDriver::build_world();
     let mut host2 = ChaosArenaDriver::build_world();
 
-    let mut sess0: RollbackSession<_, _, ()> =
-        RollbackSession::new(preset0.rollback, ChaosInput::default()).unwrap();
-    let mut sess1: RollbackSession<_, _, ()> =
-        RollbackSession::new(preset1.rollback, ChaosInput::default()).unwrap();
-    let mut sess2: RollbackSession<_, _, ()> =
-        RollbackSession::new(preset0.rollback, ChaosInput::default()).unwrap();
-    sess0.initialize_from_host(&mut host0).unwrap();
-    sess1.initialize_from_host(&mut host1).unwrap();
+    let mut sess0: DeterministicSession<_, _, ()> =
+        DeterministicSession::new(preset0.rollback, ChaosInput::default()).unwrap();
+    let mut sess1: DeterministicSession<_, _, ()> =
+        DeterministicSession::new(preset1.rollback, ChaosInput::default()).unwrap();
+    let mut sess2: DeterministicSession<_, _, ()> =
+        DeterministicSession::new(preset0.rollback, ChaosInput::default()).unwrap();
+    sess0.initialize(&mut host0, preset0.match_seed).unwrap();
+    sess1.initialize(&mut host1, preset0.match_seed).unwrap();
 
     let mut ack_from_1 = PeerInputAckState::default();
     let mut ack_from_0 = PeerInputAckState::default();
@@ -370,10 +370,12 @@ fn main() {
     // Retain complete transcripts for wire bridge delivery to hot-joining Peer 2 once checkpoint frame is chosen.
     let mut p0_bridge_hist: BTreeMap<BeforeFrame, ChaosInput> = BTreeMap::new();
     let mut p1_bridge_hist: BTreeMap<BeforeFrame, ChaosInput> = BTreeMap::new();
-    for (&f, &inp) in sess0.local_sent_history() {
+    for f in (0..u64::from(sess0.input_delay())).map(BeforeFrame) {
+        let inp = *sess0.local_input(f).unwrap();
         p0_bridge_hist.insert(f, inp);
     }
-    for (&f, &inp) in sess1.local_sent_history() {
+    for f in (0..u64::from(sess1.input_delay())).map(BeforeFrame) {
+        let inp = *sess1.local_input(f).unwrap();
         p1_bridge_hist.insert(f, inp);
     }
     let mut peer2_joined = false;
@@ -405,13 +407,13 @@ fn main() {
             "chaos arena failed to converge: p0=({:?},{:?},{:?}), p1=({:?},{:?},{:?}), p2=(joined={peer2_joined},ckpt_frame={peer2_ckpt_frame:?},{:?},{:?},{:?})",
             sess0.current_frame(),
             sess0.status(),
-            sess0.frontier().committed,
+            sess0.frontier().committed(),
             sess1.current_frame(),
             sess1.status(),
-            sess1.frontier().committed,
+            sess1.frontier().committed(),
             sess2.current_frame(),
             sess2.status(),
-            sess2.frontier().committed,
+            sess2.frontier().committed(),
         );
         sim_ms += dt_ms;
         let now = Timestamp::from_millis(sim_ms);
@@ -425,7 +427,7 @@ fn main() {
 
         // Poll inbound packets on Peer 0 and Peer 1 (from each other AND from Peer 2's InputAcks!).
         let poll_peer = |drv: &mut SimDriver,
-                         sess: &mut RollbackSession<_, ChaosInput>,
+                         sess: &mut DeterministicSession<_, ChaosInput>,
                          main_session: SessionId,
                          main_ack: &mut PeerInputAckState,
                          p2_ack: &mut PeerInputAckState| {
@@ -437,7 +439,7 @@ fn main() {
                         Some(WIRE_TAG_INPUT_BUNDLE) => {
                             let (p, items) = decode_input_bundle(&msg.payload);
                             for (f, inp) in items {
-                                sess.receive_remote_input(p, f, inp);
+                                let _ = sess.receive_remote_input(p, f, inp);
                             }
                         }
                         Some(WIRE_TAG_FAST_ACK) => {
@@ -445,9 +447,9 @@ fn main() {
                                 && let Ok(ack) = FastAckMessage::decode(rest)
                             {
                                 if msg.session == main_session {
-                                    main_ack.apply_ack(ack);
+                                    main_ack.apply_ack(BeforeFrame::ZERO, ack);
                                 } else {
-                                    p2_ack.apply_ack(ack);
+                                    p2_ack.apply_ack(BeforeFrame::ZERO, ack);
                                 }
                             }
                         }
@@ -494,7 +496,7 @@ fn main() {
                                 &mut host2,
                                 &msg.payload[49..],
                                 Some(shared_anchor),
-                                CheckpointDelayPolicy::NoLocalSeed,
+                                CheckpointDelayPolicy::JoinAsObserver,
                                 &mut sink,
                             )
                             .unwrap();
@@ -502,7 +504,7 @@ fn main() {
                         peer2_joined = true;
                         for (p, f, inp) in peer2_early_wire_inputs.drain(..) {
                             if f >= installed {
-                                sess2.receive_remote_input(p, f, inp);
+                                let _ = sess2.receive_remote_input(p, f, inp);
                             }
                         }
                     }
@@ -510,7 +512,7 @@ fn main() {
                         let (p, items) = decode_input_bundle(&msg.payload);
                         for (f, inp) in items {
                             if peer2_joined {
-                                sess2.receive_remote_input(p, f, inp);
+                                let _ = sess2.receive_remote_input(p, f, inp);
                             } else {
                                 peer2_early_wire_inputs.push((p, f, inp));
                             }
@@ -550,12 +552,12 @@ fn main() {
         if peer2_ckpt_frame.is_none()
             && sess0
                 .frontier()
-                .committed
+                .committed()
                 .is_some_and(|c| c.get() >= hot_join_tick)
         {
             let mut ckpt_bytes = Vec::new();
             let (ckpt_f, anchor) = sess0
-                .export_confirmed_portable_checkpoint(&mut host0, &mut ckpt_bytes, &mut sink)
+                .export_portable_checkpoint(&mut host0, &mut ckpt_bytes, &mut sink)
                 .unwrap();
             drv0.try_send(
                 s0_to_2,
@@ -564,8 +566,6 @@ fn main() {
             )
             .unwrap();
             peer2_ckpt_frame = Some(ckpt_f);
-            p0_bridge_hist = p0_bridge_hist.split_off(&ckpt_f);
-            p1_bridge_hist = p1_bridge_hist.split_off(&ckpt_f);
         }
 
         // Advance Peer 2 purely from wire-received inputs + rollbacks, sending back InputAcks!
@@ -590,22 +590,33 @@ fn main() {
                                  session_id: SessionId,
                                  local_player: usize,
                                  remote_player: usize,
-                                 sess: &RollbackSession<_, ChaosInput>,
+                                 sess: &DeterministicSession<_, ChaosInput>,
                                  peer_ack: &PeerInputAckState| {
             let caps = drv.capabilities(session_id).unwrap();
             let limits = drv.payload_limits(session_id).unwrap();
-            let bundle = pack_adaptive_input_bundle(
-                sess.local_sent_history(),
+            let source = if local_player == 0 {
+                &p0_bridge_hist
+            } else {
+                &p1_bridge_hist
+            };
+            let mut selected = Vec::new();
+            pack_adaptive_input_bundle_into(
+                source.iter(),
                 BeforeFrame::ZERO,
                 peer_ack,
                 &caps,
                 InputBundleLimits {
                     desired_redundancy: preset0.desired_input_redundancy,
                     max_payload_bytes: limits.max_unreliable_payload,
-                    per_frame_bytes: 12,
                     header_bytes: 4,
                 },
+                |_| 12,
+                &mut selected,
             );
+            let bundle: Vec<_> = selected
+                .into_iter()
+                .filter_map(|f| source.get(&f).map(|v| (f, *v)))
+                .collect();
             if !bundle.is_empty() {
                 let bytes = encode_input_bundle(local_player as u8, &bundle);
                 let _ = drv.try_send(session_id, OutboundMessage::fast_input(bytes, None), now);
@@ -630,18 +641,25 @@ fn main() {
             ] {
                 let caps = drv.capabilities(sid).unwrap();
                 let limits = drv.payload_limits(sid).unwrap();
-                let bundle = pack_adaptive_input_bundle(
-                    hist,
+                let source = hist;
+                let mut selected = Vec::new();
+                pack_adaptive_input_bundle_into(
+                    source.iter(),
                     ckpt_f,
                     p2_ack,
                     &caps,
                     InputBundleLimits {
                         desired_redundancy: 8,
                         max_payload_bytes: limits.max_unreliable_payload,
-                        per_frame_bytes: 12,
                         header_bytes: 4,
                     },
+                    |_| 12,
+                    &mut selected,
                 );
+                let bundle: Vec<_> = selected
+                    .into_iter()
+                    .filter_map(|f| source.get(&f).map(|v| (f, *v)))
+                    .collect();
                 if !bundle.is_empty() {
                     let _ = drv.try_send(
                         sid,
@@ -685,7 +703,7 @@ fn main() {
                         Some(WIRE_TAG_INPUT_BUNDLE) => {
                             let (p, items) = decode_input_bundle(&msg.payload);
                             for (f, inp) in items {
-                                sess.receive_remote_input(p, f, inp);
+                                let _ = sess.receive_remote_input(p, f, inp);
                             }
                         }
                         Some(WIRE_TAG_FAST_ACK) => {
@@ -693,9 +711,9 @@ fn main() {
                                 && let Ok(a) = FastAckMessage::decode(rest)
                             {
                                 if msg.session == main_sid {
-                                    main_ack.apply_ack(a);
+                                    main_ack.apply_ack(BeforeFrame::ZERO, a);
                                 } else {
-                                    p2_ack.apply_ack(a);
+                                    p2_ack.apply_ack(BeforeFrame::ZERO, a);
                                 }
                             }
                         }
@@ -712,7 +730,7 @@ fn main() {
             {
                 let (p, items) = decode_input_bundle(&msg.payload);
                 for (f, inp) in items {
-                    sess2.receive_remote_input(p, f, inp);
+                    let _ = sess2.receive_remote_input(p, f, inp);
                 }
             }
         }
@@ -725,9 +743,9 @@ fn main() {
         let _ = sess2
             .execute_reconcile(&mut host2, &pred, &mut sink)
             .unwrap();
-        if sess0.frontier().committed == Some(CompletedTick(total_ticks - 1))
-            && sess1.frontier().committed == Some(CompletedTick(total_ticks - 1))
-            && sess2.frontier().committed == Some(CompletedTick(total_ticks - 1))
+        if sess0.frontier().committed() == Some(CompletedTick(total_ticks - 1))
+            && sess1.frontier().committed() == Some(CompletedTick(total_ticks - 1))
+            && sess2.frontier().committed() == Some(CompletedTick(total_ticks - 1))
         {
             break;
         }
@@ -737,18 +755,29 @@ fn main() {
         ] {
             let caps = drv.capabilities(sid).unwrap();
             let limits = drv.payload_limits(sid).unwrap();
-            let bundle = pack_adaptive_input_bundle(
-                sess.local_sent_history(),
+            let source = if lp == 0 {
+                &p0_bridge_hist
+            } else {
+                &p1_bridge_hist
+            };
+            let mut selected = Vec::new();
+            pack_adaptive_input_bundle_into(
+                source.iter(),
                 BeforeFrame::ZERO,
                 pack,
                 &caps,
                 InputBundleLimits {
                     desired_redundancy: 6,
                     max_payload_bytes: limits.max_unreliable_payload,
-                    per_frame_bytes: 12,
                     header_bytes: 4,
                 },
+                |_| 12,
+                &mut selected,
             );
+            let bundle: Vec<_> = selected
+                .into_iter()
+                .filter_map(|f| source.get(&f).map(|v| (f, *v)))
+                .collect();
             if !bundle.is_empty() {
                 let _ = drv.try_send(
                     sid,
@@ -767,18 +796,25 @@ fn main() {
             ] {
                 let caps = drv.capabilities(sid).unwrap();
                 let limits = drv.payload_limits(sid).unwrap();
-                let bundle = pack_adaptive_input_bundle(
-                    hist,
+                let source = hist;
+                let mut selected = Vec::new();
+                pack_adaptive_input_bundle_into(
+                    source.iter(),
                     ckpt_f,
                     p2_ack,
                     &caps,
                     InputBundleLimits {
                         desired_redundancy: 8,
                         max_payload_bytes: limits.max_unreliable_payload,
-                        per_frame_bytes: 12,
                         header_bytes: 4,
                     },
+                    |_| 12,
+                    &mut selected,
                 );
+                let bundle: Vec<_> = selected
+                    .into_iter()
+                    .filter_map(|f| source.get(&f).map(|v| (f, *v)))
+                    .collect();
                 if !bundle.is_empty() {
                     let _ = drv.try_send(
                         sid,
@@ -801,19 +837,19 @@ fn main() {
 
     let final_tick = CompletedTick(total_ticks - 1);
     assert_eq!(
-        sess0.frontier().committed,
+        sess0.frontier().committed(),
         Some(final_tick),
         "Peer 0 did not commit final tick"
     );
     assert_eq!(
-        sess1.frontier().committed,
+        sess1.frontier().committed(),
         Some(final_tick),
         "Peer 1 did not commit final tick"
     );
     let ckpt_f = peer2_ckpt_frame.expect("Peer 2 must have joined via portable checkpoint");
     if ckpt_f.get() < total_ticks {
         assert_eq!(
-            sess2.frontier().committed,
+            sess2.frontier().committed(),
             Some(final_tick),
             "Hot-joined Peer 2 did not commit final tick"
         );

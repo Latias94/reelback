@@ -43,7 +43,16 @@ fn consumer_3d_uses_only_reelback_baryx_reexports() {
 
     let mut snap = None;
     host.capture(&mut snap).unwrap();
-    host.step(BeforeFrame(0), &[0]).unwrap();
+    host.step(
+        BeforeFrame(0),
+        &[0],
+        &mut reelback_core::StepContext::new(
+            BeforeFrame(0),
+            reelback_core::SimulationPass::Live,
+            &mut Default::default(),
+        ),
+    )
+    .unwrap();
     let _ = host.state_digest().unwrap();
     let _ = host.parity_digest();
     let _ = host.stage_digests();
@@ -138,7 +147,16 @@ fn consumer_2d_uses_only_reelback_baryx_reexports() {
 
     let mut snap = None;
     host.capture(&mut snap).unwrap();
-    host.step(BeforeFrame(0), &[0]).unwrap();
+    host.step(
+        BeforeFrame(0),
+        &[0],
+        &mut reelback_core::StepContext::new(
+            BeforeFrame(0),
+            reelback_core::SimulationPass::Live,
+            &mut Default::default(),
+        ),
+    )
+    .unwrap();
     let _ = host.state_digest().unwrap();
     let _ = host.parity_digest();
     let _ = host.stage_digests();

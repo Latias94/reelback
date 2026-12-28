@@ -10,9 +10,9 @@ use reelback_baryx::{
     ReconcileThresholds, RollbackBackend,
 };
 use reelback_core::{
-    ArenaRoom, ArenaRoomEvent, BulkChunkConfig, BulkChunkSender, BulkReassembler, DesyncPolicy,
-    Lane, NoopTelemetrySink, PollBudget, RepeatLastInputPredictor, RollbackConfig, RollbackSession,
-    SendError, SequentialAuthHook, SessionMode, Timestamp, TransportDriver,
+    ArenaRoom, ArenaRoomEvent, BulkChunkSender, BulkReassembler, BulkSenderConfig, DesyncPolicy,
+    DeterministicSession, Lane, NoopTelemetrySink, PollBudget, RepeatLastInputPredictor,
+    RollbackConfig, SendError, SequentialAuthHook, Timestamp, TransportDriver,
 };
 use reelback_udp::{UdpClientCore, UdpConfig, UdpPeerAddr, UdpPsk, UdpServerCore};
 
@@ -41,8 +41,8 @@ fn pump_udp_pair(
     >,
     client_room: &mut ArenaRoom<UdpClientCore, BaryxHost3d<StaticDriver>, RepeatLastInputPredictor>,
     now: Timestamp,
-    s_events: &mut Vec<ArenaRoomEvent<reelback_baryx::BaryxError>>,
-    c_events: &mut Vec<ArenaRoomEvent<reelback_baryx::BaryxError>>,
+    s_events: &mut Vec<ArenaRoomEvent>,
+    c_events: &mut Vec<ArenaRoomEvent>,
 ) {
     let server_addr = UdpPeerAddr::V4([127, 0, 0, 1], 40000);
     let client_addr = UdpPeerAddr::V4([127, 0, 0, 1], 40001);
@@ -97,7 +97,17 @@ fn oversized_baryx_checkpoint_streams_over_default_udp_limits_via_bulk_chunker_a
             )
             .unwrap();
     }
-    src_host.step(BeforeFrame(0), &[0]).unwrap();
+    src_host
+        .step(
+            BeforeFrame(0),
+            &[0],
+            &mut reelback_core::StepContext::new(
+                BeforeFrame(0),
+                reelback_core::SimulationPass::Live,
+                &mut Default::default(),
+            ),
+        )
+        .unwrap();
     let mut ckpt_bytes = Vec::new();
     let ckpt_frame = src_host.encode_checkpoint(&mut ckpt_bytes).unwrap();
     assert_eq!(ckpt_frame, BeforeFrame(1));
@@ -125,7 +135,6 @@ fn oversized_baryx_checkpoint_streams_over_default_udp_limits_via_bulk_chunker_a
             .expect("valid UDP auth payload");
 
     let rb_cfg = RollbackConfig {
-        mode: SessionMode::DeterministicRollback,
         player_count: 2,
         local_player: 0,
         max_prediction: 4,
@@ -134,12 +143,11 @@ fn oversized_baryx_checkpoint_streams_over_default_udp_limits_via_bulk_chunker_a
         snapshot_capacity: 6,
         input_capacity: 8,
         settled_log_capacity: 16,
-        digest_interval: 1,
-        match_seed: 99,
+        digest_interval: ::core::num::NonZeroU32::new(1),
         desync_policy: DesyncPolicy::Halt,
     };
-    let s_sess = RollbackSession::new(rb_cfg, 0u32).unwrap();
-    let c_sess = RollbackSession::new(
+    let s_sess = DeterministicSession::new(rb_cfg, 0u32).unwrap();
+    let c_sess = DeterministicSession::new(
         RollbackConfig {
             local_player: 1,
             ..rb_cfg
@@ -148,8 +156,8 @@ fn oversized_baryx_checkpoint_streams_over_default_udp_limits_via_bulk_chunker_a
     )
     .unwrap();
 
-    let mut server_room = ArenaRoom::new(server_driver, s_sess, RepeatLastInputPredictor, 0u32, 2);
-    let mut client_room = ArenaRoom::new(client_driver, c_sess, RepeatLastInputPredictor, 0u32, 2);
+    let mut server_room = ArenaRoom::new(server_driver, s_sess, RepeatLastInputPredictor, 2);
+    let mut client_room = ArenaRoom::new(client_driver, c_sess, RepeatLastInputPredictor, 2);
 
     let (mut s_events, mut c_events) = (Vec::new(), Vec::new());
     let mut now = Timestamp::from_millis(10);
@@ -189,10 +197,13 @@ fn oversized_baryx_checkpoint_streams_over_default_udp_limits_via_bulk_chunker_a
 
     // Chunked transfer works BEFORE bind_peer_player (AwaitingBinding hot-join workflow!).
     let limits = server_room.driver_mut().payload_limits(s_sid).unwrap();
-    let chunk_cfg = BulkChunkConfig::from_payload_limits(limits);
+    let chunk_cfg = BulkSenderConfig::from_payload_limits(limits, 1);
     let mut sender = BulkChunkSender::new(1, &ckpt_bytes, chunk_cfg).unwrap();
     assert!(sender.total_chunks() >= 2);
-    let mut reassembler = BulkReassembler::new(chunk_cfg).unwrap();
+    let mut reassembler = BulkReassembler::new(
+        reelback_core::BulkReassemblerConfig::from_payload_limits(limits, 1),
+    )
+    .unwrap();
     let mut frame_buf = Vec::new();
     let mut received_ckpt = None;
     // The room adds its tag after chunk encoding. Check the first full frame
@@ -243,7 +254,7 @@ fn oversized_baryx_checkpoint_streams_over_default_udp_limits_via_bulk_chunker_a
             } = ev
             {
                 assert_eq!(session_id, c_sid);
-                if let Some(done) = reassembler.ingest(&payload).unwrap() {
+                if let Some(done) = reassembler.ingest(&payload, now).unwrap() {
                     received_ckpt = Some(done.payload);
                 }
             }

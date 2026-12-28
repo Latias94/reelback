@@ -203,7 +203,16 @@ macro_rules! contracts {
             h.set_determinism_log_enabled(true).unwrap();
             h.create_replicated_body(key(), $desc::dynamic_at($vec::ZERO))
                 .unwrap();
-            h.step(BeforeFrame(0), &[]).unwrap();
+            h.step(
+                BeforeFrame(0),
+                &[],
+                &mut reelback_core::StepContext::new(
+                    BeforeFrame(0),
+                    reelback_core::SimulationPass::Live,
+                    &mut Default::default(),
+                ),
+            )
+            .unwrap();
             let expected = h.stage_digests().to_vec();
             assert!(!expected.is_empty());
             let mut slot = None;
@@ -338,7 +347,16 @@ macro_rules! contracts {
                     )
                     .unwrap();
             }
-            h.step(BeforeFrame(0), &[]).unwrap();
+            h.step(
+                BeforeFrame(0),
+                &[],
+                &mut reelback_core::StepContext::new(
+                    BeforeFrame(0),
+                    reelback_core::SimulationPass::Live,
+                    &mut Default::default(),
+                ),
+            )
+            .unwrap();
             let observe = |h: &$host<Step, State>| {
                 let w = h.world();
                 let view = w.query_view().unwrap();

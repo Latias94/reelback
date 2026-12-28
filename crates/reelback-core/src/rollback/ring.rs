@@ -1,4 +1,4 @@
-//! Single-owner generational snapshot ring (`SnapshotRing`) for transactional rollback.
+//! Single-owner frame-tagged snapshot ring (`SnapshotRing`) for transactional rollback.
 
 use alloc::vec::Vec;
 
@@ -9,7 +9,6 @@ use super::RollbackBackend;
 #[derive(Debug)]
 struct RingSlot<S> {
     frame: Option<BeforeFrame>,
-    generation: u64,
     snapshot: Option<S>,
 }
 
@@ -17,17 +16,15 @@ impl<S> RingSlot<S> {
     const fn empty() -> Self {
         Self {
             frame: None,
-            generation: 0,
             snapshot: None,
         }
     }
 }
 
-/// Single-owner rollback snapshot ring indexed by `frame % capacity` with generational validation (ADR-0004).
+/// Single-owner rollback snapshot ring indexed by `frame % capacity` with frame-tagged validation (ADR-0004).
 #[derive(Debug)]
 pub struct SnapshotRing<S> {
     slots: Vec<RingSlot<S>>,
-    next_generation: u64,
     last_pruned_before: BeforeFrame,
 }
 
@@ -42,7 +39,6 @@ impl<S> SnapshotRing<S> {
         }
         Self {
             slots,
-            next_generation: 1,
             last_pruned_before: BeforeFrame(0),
         }
     }
@@ -65,7 +61,7 @@ impl<S> SnapshotRing<S> {
         &mut self,
         backend: &mut B,
         frame: BeforeFrame,
-    ) -> Result<u64, B::Error>
+    ) -> Result<(), B::Error>
     where
         B: RollbackBackend<Snapshot = S>,
     {
@@ -74,16 +70,17 @@ impl<S> SnapshotRing<S> {
             backend.recycle_slot(&mut staged);
             return Err(e);
         }
-        Ok(self.install_committed(backend, frame, staged))
+        self.install_committed(backend, frame, staged);
+        Ok(())
     }
 
     /// Returns a reference to the snapshot stored at `frame`, if still retained.
     #[must_use]
-    pub fn get(&self, frame: BeforeFrame) -> Option<(&S, u64)> {
+    pub fn get(&self, frame: BeforeFrame) -> Option<&S> {
         let idx = self.slot_index(frame);
         let slot = self.slots.get(idx)?;
         if slot.frame == Some(frame) {
-            slot.snapshot.as_ref().map(|s| (s, slot.generation))
+            slot.snapshot.as_ref()
         } else {
             None
         }
@@ -96,27 +93,18 @@ impl<S> SnapshotRing<S> {
     }
 
     /// Installs a pre-captured snapshot atomically on commit, recycling any displaced snapshot.
-    pub fn install_committed<B>(
-        &mut self,
-        backend: &mut B,
-        frame: BeforeFrame,
-        mut snap: Option<S>,
-    ) -> u64
+    pub fn install_committed<B>(&mut self, backend: &mut B, frame: BeforeFrame, mut snap: Option<S>)
     where
         B: RollbackBackend<Snapshot = S>,
     {
         let idx = self.slot_index(frame);
         let Some(slot) = self.slots.get_mut(idx) else {
             backend.recycle_slot(&mut snap);
-            return 0;
+            return;
         };
         let mut displaced = core::mem::replace(&mut slot.snapshot, snap);
         backend.recycle_slot(&mut displaced);
-        let gen_val = self.next_generation;
-        self.next_generation = self.next_generation.wrapping_add(1).max(1);
         slot.frame = Some(frame);
-        slot.generation = gen_val;
-        gen_val
     }
 
     /// Discards and recycles all snapshots strictly older than `min_keep_frame`.
@@ -136,19 +124,6 @@ impl<S> SnapshotRing<S> {
         self.last_pruned_before = min_keep_frame;
     }
 
-    /// Discards and recycles all snapshots with `slot_frame > max_frame`.
-    pub fn truncate_after<B>(&mut self, backend: &mut B, max_frame: BeforeFrame)
-    where
-        B: RollbackBackend<Snapshot = S>,
-    {
-        for slot in &mut self.slots {
-            if slot.frame.is_some_and(|f| f > max_frame) {
-                slot.frame = None;
-                backend.recycle_slot(&mut slot.snapshot);
-            }
-        }
-    }
-
     /// Clears and recycles every slot back into the backend's pool.
     pub fn clear<B>(&mut self, backend: &mut B)
     where
@@ -159,5 +134,51 @@ impl<S> SnapshotRing<S> {
             backend.recycle_slot(&mut slot.snapshot);
         }
         self.last_pruned_before = BeforeFrame(0);
+    }
+}
+
+/// Tags distinguish old entries from a later lap, including on 32-bit targets.
+#[derive(Debug, Clone)]
+pub(super) struct FrameRing<V>(Vec<Option<(u64, V)>>);
+impl<V> FrameRing<V> {
+    pub fn new(n: usize) -> Self {
+        let mut slots = Vec::new();
+        slots.resize_with(n.max(1), || None);
+        Self(slots)
+    }
+    fn index(&self, k: u64) -> usize {
+        (k % self.0.len() as u64) as usize
+    }
+    pub fn get(&self, k: u64) -> Option<&V> {
+        self.0
+            .get(self.index(k))?
+            .as_ref()
+            .filter(|(tag, _)| *tag == k)
+            .map(|(_, v)| v)
+    }
+    pub fn insert(&mut self, k: u64, v: V) {
+        let i = self.index(k);
+        if let Some(slot) = self.0.get_mut(i) {
+            *slot = Some((k, v));
+        }
+    }
+    pub fn remove(&mut self, k: u64) -> Option<V> {
+        let i = self.index(k);
+        let slot = self.0.get_mut(i)?;
+        if slot.as_ref()?.0 == k {
+            slot.take().map(|(_, v)| v)
+        } else {
+            None
+        }
+    }
+    pub fn clear(&mut self) {
+        self.0.fill_with(|| None);
+    }
+    pub fn retain_from(&mut self, k: u64) {
+        for slot in &mut self.0 {
+            if slot.as_ref().is_some_and(|(tag, _)| *tag < k) {
+                *slot = None;
+            }
+        }
     }
 }

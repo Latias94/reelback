@@ -16,9 +16,10 @@ use reelback_baryx::{
     BaryxCapacityParity, BaryxError, BaryxHost3d, BaryxRollbackExtra3d, BaryxSimDriver3d,
 };
 use reelback_core::{
-    BeforeFrame, CompletedTick, EntityKey, NetworkEntityId, NonDestructiveOutcome,
-    NonDestructiveReconcile, NoopTelemetrySink, PeerId, PeerReplicationState, ReconcileKinematics,
-    RepeatLastInputPredictor, RollbackBackend, RollbackSession, ShadowTable,
+    BeforeFrame, CompletedTick, DeterministicSession, EntityKey, NetworkEntityId,
+    NonDestructiveOutcome, NonDestructiveReconcile, NoopTelemetrySink, PeerId,
+    PeerReplicationState, ReconcileKinematics, RepeatLastInputPredictor, RollbackBackend,
+    ShadowTable,
 };
 use reelback_stress::{BenchRunner, BenchSpec};
 use reelback_wire::{
@@ -533,16 +534,18 @@ fn main() {
         let mut preset = RoomPreset::try_arena_rollback(2, 0, 0xCAFE_BEEF).unwrap();
         preset.rollback.initial_input_delay = 0;
         let mut host = ArenaDriver::build(64);
-        let mut sess: RollbackSession<_, _, ()> =
-            RollbackSession::new(preset.rollback, ArenaInput::default()).unwrap();
-        sess.initialize_from_host(&mut host).unwrap();
+        let mut sess: DeterministicSession<_, _, ()> =
+            DeterministicSession::new(preset.rollback, ArenaInput::default()).unwrap();
+        sess.initialize(&mut host, preset.match_seed).unwrap();
         let pred = RepeatLastInputPredictor;
         let mut sink = NoopTelemetrySink;
 
         // Warm up 16 confirmed frames so physics bodies settle into active contact islands.
-        let init_frames: Vec<BeforeFrame> = sess.local_sent_history().keys().copied().collect();
+        let init_frames: Vec<BeforeFrame> = (0..u64::from(sess.input_delay()))
+            .map(BeforeFrame)
+            .collect();
         for f in init_frames {
-            sess.receive_remote_input(1, f, ArenaInput::default());
+            let _ = sess.receive_remote_input(1, f, ArenaInput::default());
         }
         for _ in 0..16u64 {
             let (tf, _) = sess
@@ -553,7 +556,7 @@ fn main() {
                     move_z: 0,
                 })
                 .unwrap();
-            sess.receive_remote_input(
+            let _ = sess.receive_remote_input(
                 1,
                 tf,
                 ArenaInput {
@@ -592,7 +595,7 @@ fn main() {
                 // Late mispredicted remote input arrives for `start_f` -> triggers exactly seven replay steps.
                 toggle = -toggle;
                 for k in 0..7u64 {
-                    sess.receive_remote_input(
+                    let _ = sess.receive_remote_input(
                         1,
                         BeforeFrame(start_f.get() + k),
                         ArenaInput {
@@ -643,7 +646,16 @@ fn main() {
             keys.push(key);
         }
         for t in 0..260u64 {
-            host.step(BeforeFrame(t), &[]).unwrap();
+            host.step(
+                BeforeFrame(t),
+                &[],
+                &mut reelback_core::StepContext::new(
+                    BeforeFrame(t),
+                    reelback_core::SimulationPass::Live,
+                    &mut Default::default(),
+                ),
+            )
+            .unwrap();
         }
         let targets: Vec<(EntityKey, ReconcileKinematics)> = keys
             .iter()

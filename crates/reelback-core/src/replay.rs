@@ -1,7 +1,8 @@
 //! Portable replay v1. Records contain a kind byte (1..=4), tick, optional player
 //! or marker tag, u32 payload length and payload. All integers are little-endian.
 use alloc::{boxed::Box, vec::Vec};
-use core::{cell::OnceCell, ops::Range};
+use core::ops::Range;
+use reelback_wire::ByteReader;
 use reelback_wire::{DecodeError, EncodeError};
 
 /// Replay file signature.
@@ -120,27 +121,30 @@ pub struct ReplayRecorder {
 }
 
 impl ReplayRecorder {
-    /// Starts an empty replay. Invalid rates and budgets fail on write.
+    /// Starts an empty replay. Invalid rates and budgets fail before allocation.
     pub fn new(
         match_seed: u64,
         tick_rate_hz: u16,
         schema_fingerprint: [u8; 32],
         max_bytes: usize,
-    ) -> Self {
-        Self {
+    ) -> Result<Self, EncodeError> {
+        if tick_rate_hz == 0 {
+            return Err(EncodeError::ValueOutOfRange);
+        }
+        if max_bytes < HEADER_BYTES {
+            return Err(EncodeError::BudgetExceeded);
+        }
+        Ok(Self {
             seed: match_seed,
             rate: tick_rate_hz,
             schema: schema_fingerprint,
             max_bytes,
             count: 0,
             body: alloc::vec![0;HEADER_BYTES],
-        }
+        })
     }
 
     fn size(&self, extra: usize) -> Result<usize, EncodeError> {
-        if self.rate == 0 {
-            return Err(EncodeError::ValueOutOfRange);
-        }
         self.body
             .len()
             .checked_add(extra)
@@ -160,7 +164,10 @@ impl ReplayRecorder {
             .count
             .checked_add(1)
             .ok_or(EncodeError::BudgetExceeded)?;
-        let extra = 13 + metadata.len() + payload.len();
+        let extra = payload
+            .len()
+            .checked_add(13 + metadata.len())
+            .ok_or(EncodeError::BudgetExceeded)?;
         self.size(extra)?;
         self.body
             .try_reserve(extra)
@@ -270,35 +277,25 @@ pub struct ReplayPlayer {
     header: ReplayHeader,
     bytes: Box<[u8]>,
     records: Vec<ReplayRecordKind<Range<usize>>>,
-    // Preserve the legacy iterator of references without copying payloads during parsing.
-    owned: OnceCell<Vec<OnceCell<ReplayRecordKind>>>,
+    is_tick_monotonic: bool,
     keyframes: Vec<(u64, usize)>,
 }
 
-fn read<const N: usize>(bytes: &mut &[u8]) -> Result<[u8; N], DecodeError> {
-    let (head, rest) = bytes
-        .split_first_chunk()
-        .ok_or(DecodeError::UnexpectedEof)?;
-    *bytes = rest;
-    Ok(*head)
+fn payload(reader: &mut ByteReader<'_>, size: usize) -> Result<Range<usize>, DecodeError> {
+    let len = reader.read_u32_le()? as usize;
+    let start = size - reader.remaining();
+    reader.read_bytes(len)?;
+    Ok(start..size - reader.remaining())
 }
-
-fn payload(bytes: &mut &[u8], size: usize) -> Result<Range<usize>, DecodeError> {
-    let len = u32::from_le_bytes(read(bytes)?) as usize;
-    let start = size - bytes.len();
-    bytes.split_off(..len).ok_or(DecodeError::UnexpectedEof)?;
-    Ok(start..size - bytes.len())
-}
-
 impl ReplayPlayer {
     /// Validates the file header metadata and body checksum before exposing any records.
     pub fn from_bytes(bytes: &[u8], max_bytes: usize) -> Result<Self, DecodeError> {
         Self::parse(bytes, max_bytes).map(|(header, records, keyframes)| Self {
             header,
             bytes: bytes.into(),
+            is_tick_monotonic: records.is_sorted_by_key(ReplayRecordKind::tick),
             records,
             keyframes,
-            owned: OnceCell::new(),
         })
     }
     /// Takes ownership of a replay without copying any file bytes.
@@ -307,46 +304,53 @@ impl ReplayPlayer {
         Ok(Self {
             header,
             bytes,
+            is_tick_monotonic: records.is_sorted_by_key(ReplayRecordKind::tick),
             records,
             keyframes,
-            owned: OnceCell::new(),
         })
     }
-    fn parse(mut bytes: &[u8], max_bytes: usize) -> Result<ReplayIndex, DecodeError> {
+    fn parse(bytes: &[u8], max_bytes: usize) -> Result<ReplayIndex, DecodeError> {
         if bytes.len() > max_bytes {
             return Err(DecodeError::BudgetExceeded);
         }
         let file = bytes;
         let header_prefix = bytes.get(..56).ok_or(DecodeError::UnexpectedEof)?;
-        if read::<8>(&mut bytes)? != REELBACK_REPLAY_MAGIC {
+        let mut reader = ByteReader::new(file);
+        if reader.read_bytes(8)? != REELBACK_REPLAY_MAGIC {
             return Err(DecodeError::SchemaMismatch);
         }
         let header = ReplayHeader {
-            version: u16::from_le_bytes(read(&mut bytes)?),
-            match_seed: u64::from_le_bytes(read(&mut bytes)?),
-            tick_rate_hz: u16::from_le_bytes(read(&mut bytes)?),
-            schema_fingerprint: read(&mut bytes)?,
-            record_count: u32::from_le_bytes(read(&mut bytes)?),
-            blake3_body_digest: read(&mut bytes)?,
+            version: reader.read_u16_le()?,
+            match_seed: reader.read_u64_le()?,
+            tick_rate_hz: reader.read_u16_le()?,
+            schema_fingerprint: reader
+                .read_bytes(32)?
+                .try_into()
+                .map_err(|_| DecodeError::UnexpectedEof)?,
+            record_count: reader.read_u32_le()?,
+            blake3_body_digest: reader
+                .read_bytes(32)?
+                .try_into()
+                .map_err(|_| DecodeError::UnexpectedEof)?,
         };
         let mut h = blake3::Hasher::new();
         h.update(b"reelback.replay.v1");
         h.update(header_prefix);
-        h.update(bytes);
+        h.update(file.get(HEADER_BYTES..).ok_or(DecodeError::UnexpectedEof)?);
         if header.version != VERSION || header.blake3_body_digest != *h.finalize().as_bytes() {
             return Err(DecodeError::SchemaMismatch);
         }
         if header.tick_rate_hz == 0 {
             return Err(DecodeError::ValueOutOfRange);
         }
-        if header.record_count as usize > bytes.len() / 13 {
+        if header.record_count as usize > reader.remaining() / 13 {
             return Err(DecodeError::UnexpectedEof);
         }
         let mut records = Vec::new();
         let mut keyframes = Vec::new();
         for _ in 0..header.record_count {
-            let [kind] = read(&mut bytes)?;
-            let tick = u64::from_le_bytes(read(&mut bytes)?);
+            let kind = reader.read_u8()?;
+            let tick = reader.read_u64_le()?;
             let record = match kind {
                 1 => {
                     keyframes
@@ -355,22 +359,22 @@ impl ReplayPlayer {
                     keyframes.push((tick, records.len()));
                     ReplayRecordKind::Keyframe {
                         tick,
-                        checkpoint_bytes: payload(&mut bytes, file.len())?,
+                        checkpoint_bytes: payload(&mut reader, file.len())?,
                     }
                 }
                 2 => ReplayRecordKind::InputFrame {
                     tick,
-                    player: u8::from_le_bytes(read(&mut bytes)?),
-                    payload: payload(&mut bytes, file.len())?,
+                    player: reader.read_u8()?,
+                    payload: payload(&mut reader, file.len())?,
                 },
                 3 => ReplayRecordKind::StateDelta {
                     tick,
-                    payload: payload(&mut bytes, file.len())?,
+                    payload: payload(&mut reader, file.len())?,
                 },
                 4 => ReplayRecordKind::EventMarker {
                     tick,
-                    tag: u16::from_le_bytes(read(&mut bytes)?),
-                    payload: payload(&mut bytes, file.len())?,
+                    tag: reader.read_u16_le()?,
+                    payload: payload(&mut reader, file.len())?,
                 },
                 _ => return Err(DecodeError::ReservedCode),
             };
@@ -379,9 +383,7 @@ impl ReplayPlayer {
                 .map_err(|_| DecodeError::BudgetExceeded)?;
             records.push(record);
         }
-        if !bytes.is_empty() {
-            return Err(DecodeError::TrailingData);
-        }
+        reader.finish()?;
         keyframes.sort_unstable();
         Ok((header, records, keyframes))
     }
@@ -429,35 +431,19 @@ impl ReplayPlayer {
         Some(record.clone().map_payload(|_| bytes))
     }
     /// Iterates borrowed records in file order, including both bounds.
-    pub fn records_ref_in_tick_range(
+    pub fn records_in_tick_range(
         &self,
         start: u64,
         end: u64,
     ) -> impl Iterator<Item = ReplayRecordRef<'_>> {
-        (0..self.records.len())
+        let range = if self.is_tick_monotonic {
+            self.records.partition_point(|r| r.tick() < start)
+                ..self.records.partition_point(|r| r.tick() <= end)
+        } else {
+            0..self.records.len()
+        };
+        range
             .filter_map(move |idx| self.record_ref(idx))
             .filter(move |r| (start..=end).contains(&r.tick()))
-    }
-    /// Compatibility iterator. Only visited records materialize owned payloads.
-    /// Iterates an inclusive tick range in original recording order.
-    pub fn records_in_tick_range(
-        &self,
-        start_tick: u64,
-        end_tick: u64,
-    ) -> impl Iterator<Item = &ReplayRecordKind> {
-        let owned = self
-            .owned
-            .get_or_init(|| (0..self.records.len()).map(|_| OnceCell::new()).collect());
-        self.records
-            .iter()
-            .zip(owned)
-            .enumerate()
-            .filter_map(move |(idx, (meta, slot))| {
-                if !(start_tick..=end_tick).contains(&meta.tick()) {
-                    return None;
-                }
-                let record = self.record_ref(idx)?;
-                Some(slot.get_or_init(|| record.map_payload(<[u8]>::to_vec)))
-            })
     }
 }

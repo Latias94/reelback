@@ -18,9 +18,9 @@ use baryx_character::{CharacterSettings3d, CharacterVirtual3d, UpdateSettings};
 use baryx_vehicle::{VehicleController3d, VehicleDesc3d, VehicleInput, WheelDesc3d};
 use reelback::RoomPreset;
 use reelback::core::{
-    BeforeFrame, CheckpointDelayPolicy, CompletedTick, EntityKey, NetworkEntityId,
-    NoopTelemetrySink, PortableCheckpoint, RepeatLastInputPredictor, RollbackBackend,
-    RollbackSession,
+    BeforeFrame, CheckpointDelayPolicy, CompletedTick, DeterministicSession, EntityKey,
+    NetworkEntityId, NoopTelemetrySink, PortableCheckpoint, RepeatLastInputPredictor,
+    RollbackBackend,
 };
 use reelback::wire::{BitReader, BitWriter, DyadicAxisConfig, dyadic_residual, q_abs_from_f64};
 use reelback_baryx::{
@@ -284,12 +284,16 @@ fn cross_arch_golden_determinism_parity_vector() {
     // 1. Direct zero-rollback reference timeline + wire-quantized dyadic transcript digest.
     let preset = RoomPreset::try_arena_rollback(2, 0, GOLDEN_MATCH_SEED).unwrap();
     let mut ref_host = GoldenDriver::build();
-    let mut ref_sess: RollbackSession<_, _, ()> =
-        RollbackSession::new(preset.rollback, GoldenInput::default()).unwrap();
-    ref_sess.initialize_from_host(&mut ref_host).unwrap();
-    let initial_frames: Vec<BeforeFrame> = ref_sess.local_sent_history().keys().copied().collect();
+    let mut ref_sess: DeterministicSession<_, _, ()> =
+        DeterministicSession::new(preset.rollback, GoldenInput::default()).unwrap();
+    ref_sess
+        .initialize(&mut ref_host, preset.match_seed)
+        .unwrap();
+    let initial_frames: Vec<BeforeFrame> = (0..u64::from(ref_sess.input_delay()))
+        .map(BeforeFrame)
+        .collect();
     for f in initial_frames {
-        ref_sess.receive_remote_input(1, f, GoldenInput::default());
+        let _ = ref_sess.receive_remote_input(1, f, GoldenInput::default());
     }
 
     let axis = DyadicAxisConfig {
@@ -304,7 +308,8 @@ fn cross_arch_golden_determinism_parity_vector() {
 
     let mut p0_log = BTreeMap::new();
     let mut p1_log = BTreeMap::new();
-    for (&f, &v) in ref_sess.local_sent_history() {
+    for f in (0..u64::from(ref_sess.input_delay())).map(BeforeFrame) {
+        let v = *ref_sess.local_input(f).unwrap();
         p0_log.insert(f, v);
         p1_log.insert(f, GoldenInput::default());
     }
@@ -315,7 +320,7 @@ fn cross_arch_golden_determinism_parity_vector() {
         let (tf, _) = ref_sess.submit_local_input(i0).unwrap();
         p0_log.insert(tf, i0);
         p1_log.insert(tf, i1);
-        ref_sess.receive_remote_input(1, tf, i1);
+        let _ = ref_sess.receive_remote_input(1, tf, i1);
         ref_sess
             .execute_advance(&mut ref_host, &pred, &mut sink)
             .unwrap();
@@ -334,7 +339,7 @@ fn cross_arch_golden_determinism_parity_vector() {
         .execute_reconcile(&mut ref_host, &pred, &mut sink)
         .unwrap();
     assert_eq!(
-        ref_sess.frontier().committed,
+        ref_sess.frontier().committed(),
         Some(CompletedTick(GOLDEN_TICKS - 1))
     );
     let ref_state_digest = ref_host.state_digest().unwrap();
@@ -343,13 +348,13 @@ fn cross_arch_golden_determinism_parity_vector() {
     // 2. Rollback timeline (delays remote inputs by 6 frames to force frequent multi-frame rollbacks)
     //    AND mid-match `BARYXWLD v1` portable checkpoint hot-join at tick 90!
     let mut rb_host = GoldenDriver::build();
-    let mut rb_sess: RollbackSession<_, _, ()> =
-        RollbackSession::new(preset.rollback, GoldenInput::default()).unwrap();
-    rb_sess.initialize_from_host(&mut rb_host).unwrap();
+    let mut rb_sess: DeterministicSession<_, _, ()> =
+        DeterministicSession::new(preset.rollback, GoldenInput::default()).unwrap();
+    rb_sess.initialize(&mut rb_host, preset.match_seed).unwrap();
 
     let mut hj_host = GoldenDriver::build();
-    let mut hj_sess: RollbackSession<_, _, ()> =
-        RollbackSession::new(preset.rollback, GoldenInput::default()).unwrap();
+    let mut hj_sess: DeterministicSession<_, _, ()> =
+        DeterministicSession::new(preset.rollback, GoldenInput::default()).unwrap();
     let mut hj_joined = false;
     let mut ckpt_digest = [0u8; 32];
 
@@ -360,17 +365,22 @@ fn cross_arch_golden_determinism_parity_vector() {
         if t >= 6 {
             let deliver_f = BeforeFrame(t - 6);
             if let Some(&inp1) = p1_log.get(&deliver_f) {
-                rb_sess.receive_remote_input(1, deliver_f, inp1);
+                let _ = rb_sess.receive_remote_input(1, deliver_f, inp1);
             }
         }
         rb_sess
             .execute_advance(&mut rb_host, &pred, &mut sink)
             .unwrap();
 
-        if !hj_joined && rb_sess.frontier().committed.is_some_and(|c| c.get() >= 90) {
+        if !hj_joined
+            && rb_sess
+                .frontier()
+                .committed()
+                .is_some_and(|c| c.get() >= 90)
+        {
             let mut ckpt_bytes = Vec::new();
             let (ckpt_f, anchor) = rb_sess
-                .export_confirmed_portable_checkpoint(&mut rb_host, &mut ckpt_bytes, &mut sink)
+                .export_portable_checkpoint(&mut rb_host, &mut ckpt_bytes, &mut sink)
                 .unwrap();
             ckpt_digest = *blake3::hash(&ckpt_bytes).as_bytes();
             let installed = hj_sess
@@ -378,7 +388,7 @@ fn cross_arch_golden_determinism_parity_vector() {
                     &mut hj_host,
                     &ckpt_bytes,
                     Some(anchor),
-                    CheckpointDelayPolicy::NoLocalSeed,
+                    CheckpointDelayPolicy::JoinAsObserver,
                     &mut sink,
                 )
                 .unwrap();
@@ -392,7 +402,7 @@ fn cross_arch_golden_determinism_parity_vector() {
     }
     // Deliver remaining delayed remote inputs and settle rb_sess.
     for (&f, &inp1) in &p1_log {
-        rb_sess.receive_remote_input(1, f, inp1);
+        let _ = rb_sess.receive_remote_input(1, f, inp1);
     }
     let _ = rb_sess
         .execute_reconcile(&mut rb_host, &pred, &mut sink)
@@ -404,10 +414,10 @@ fn cross_arch_golden_determinism_parity_vector() {
     while hj_sess.current_frame().get() < GOLDEN_TICKS {
         let f = hj_sess.current_frame();
         if let Some(&i0) = p0_log.get(&f) {
-            hj_sess.receive_remote_input(0, f, i0);
+            let _ = hj_sess.receive_remote_input(0, f, i0);
         }
         if let Some(&i1) = p1_log.get(&f) {
-            hj_sess.receive_remote_input(1, f, i1);
+            let _ = hj_sess.receive_remote_input(1, f, i1);
         }
         hj_sess
             .execute_advance(&mut hj_host, &pred, &mut sink)

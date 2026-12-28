@@ -1,0 +1,226 @@
+use crate::{BeforeFrame, CompletedTick, FastAckMessage, Timestamp};
+use alloc::{
+    collections::{BTreeMap, VecDeque},
+    vec::Vec,
+};
+pub(super) const MAX_EARLY_PACKETS: usize = 32;
+const MTU_TIMEOUT_US: u64 = 250_000;
+#[derive(Default)]
+pub(super) struct EncodedInputRing {
+    slots: VecDeque<(BeforeFrame, Vec<u8>)>,
+    pub floor: BeforeFrame,
+    recycled: Vec<Vec<u8>>,
+}
+impl EncodedInputRing {
+    pub fn new(floor: BeforeFrame) -> Self {
+        Self {
+            floor,
+            ..Self::default()
+        }
+    }
+    pub fn buffer(&mut self) -> Vec<u8> {
+        self.recycled.pop().unwrap_or_default()
+    }
+    pub fn get(&self, f: BeforeFrame) -> Option<&Vec<u8>> {
+        let idx = self.slots.binary_search_by_key(&f, |v| v.0).ok()?;
+        Some(&self.slots.get(idx)?.1)
+    }
+    pub fn insert(&mut self, f: BeforeFrame, v: Vec<u8>) {
+        if f >= self.floor
+            && let Err(i) = self.slots.binary_search_by_key(&f, |v| v.0)
+        {
+            self.slots.insert(i, (f, v));
+        }
+    }
+    pub fn prune(&mut self, f: BeforeFrame) {
+        self.floor = self.floor.max(f);
+        while self.slots.front().is_some_and(|v| v.0 < self.floor) {
+            if let Some((_, bytes)) = self.slots.pop_front() {
+                self.recycled.push(bytes);
+            }
+        }
+    }
+    pub fn last(&self) -> Option<BeforeFrame> {
+        self.slots.back().map(|v| v.0)
+    }
+    pub fn iter(&self) -> impl Iterator<Item = (&BeforeFrame, &Vec<u8>)> {
+        self.slots.iter().map(|(f, v)| (f, v))
+    }
+}
+pub(super) enum Ingress<I> {
+    Packet(Vec<u8>),
+    Future(BeforeFrame, I),
+}
+pub(super) enum PeerState<I> {
+    AwaitingBinding(Vec<Ingress<I>>),
+    Bound(ArenaPeer<I>),
+}
+pub(super) struct ArenaPeer<I> {
+    pub mtu_probe: Option<(BeforeFrame, Timestamp)>,
+    pub ingress: Vec<Ingress<I>>,
+    pub player: usize,
+    // Restoring our local checkpoint cannot acknowledge inputs on this peer's behalf.
+    pub send_origin: BeforeFrame,
+    pub ack: PeerInputAckState,
+    pub last_digest: Option<CompletedTick>,
+    pub samples: BTreeMap<CompletedTick, super::wire::DigestPacket>,
+}
+impl<I> ArenaPeer<I> {
+    pub fn probe_expired(&mut self, frame: BeforeFrame, now: Timestamp) -> bool {
+        if self.mtu_probe.is_none_or(|(f, _)| f != frame) {
+            self.mtu_probe = Some((frame, now.saturating_add_micros(MTU_TIMEOUT_US)));
+        }
+        self.mtu_probe.is_some_and(|(_, deadline)| now >= deadline)
+    }
+    pub fn acknowledge(&mut self, origin: BeforeFrame, ack: FastAckMessage) {
+        if self.ack.window_origin.is_none() && origin > self.send_origin {
+            self.ack.last_sent_reliable = None;
+        }
+        self.ack.apply_ack(origin, ack);
+        if let Some((f, _)) = self.mtu_probe
+            && self.ack.is_acked(self.send_origin, f)
+        {
+            self.mtu_probe = None;
+        }
+    }
+    pub fn first_missing(&self) -> BeforeFrame {
+        self.send_origin
+            .max(self.ack.window_origin.unwrap_or_default())
+            .max(
+                self.ack
+                    .contiguous_through
+                    .and_then(|f| f.checked_add(1))
+                    .unwrap_or_default(),
+            )
+    }
+    pub fn reset(&mut self, same: bool, start: BeforeFrame, has_history: bool) {
+        self.send_origin = if same && has_history {
+            self.first_missing()
+        } else {
+            start
+        };
+        self.mtu_probe = None;
+        self.samples.clear();
+        self.last_digest = None;
+        self.ingress.retain(|i| {
+            matches!(i, Ingress::Packet(_)) || matches!(i,Ingress::Future(f,_) if same && *f>=start)
+        });
+        self.ack = PeerInputAckState {
+            last_sent_reliable: self.ack.last_sent_reliable.filter(|_| same),
+            ..Default::default()
+        };
+    }
+}
+/// Peer's last reported Mode A input receipt state + reliable-send cursor used by the gap-repair scheduler.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct PeerInputAckState {
+    /// Active membership epoch.
+    pub membership_epoch: u32,
+    /// The peer's checkpoint boundary. Bit zero starts here until a contiguous frame exists.
+    pub window_origin: Option<BeforeFrame>,
+    /// Highest contiguous frame acknowledged by the remote peer.
+    pub contiguous_through: Option<BeforeFrame>,
+    /// Selective bitmap for the 64 frames immediately following `contiguous_through`.
+    pub selective_bitmap: u64,
+    /// Highest frame successfully handed to a `ReliableFallback` (`wss://`) transport via `try_send`.
+    ///
+    /// Prevents stop-and-wait retransmission of in-flight frames already owned by TCP.
+    pub last_sent_reliable: Option<BeforeFrame>,
+}
+
+impl PeerInputAckState {
+    /// Updates receipt state monotonically from an incoming [`FastAckMessage::InputAck`].
+    pub fn apply_ack(&mut self, window_origin: BeforeFrame, ack: FastAckMessage) {
+        if let FastAckMessage::InputAck {
+            membership_epoch,
+            contiguous_through,
+            selective_bitmap,
+        } = ack
+        {
+            if membership_epoch < self.membership_epoch {
+                return;
+            }
+            if membership_epoch == self.membership_epoch && Some(window_origin) < self.window_origin
+            {
+                return;
+            }
+            if self.window_origin.is_some_and(|old| window_origin > old) {
+                *self = Self::default();
+            }
+            self.window_origin = Some(window_origin);
+            if membership_epoch > self.membership_epoch {
+                // Only a successful reliable send advances the stream cursor. The first
+                // ACK can lag data already queued on a newly established connection.
+                if self.membership_epoch != 0 {
+                    self.last_sent_reliable = None;
+                }
+                self.membership_epoch = membership_epoch;
+                self.contiguous_through = contiguous_through;
+                self.selective_bitmap = selective_bitmap;
+                return;
+            }
+            match (self.contiguous_through, contiguous_through) {
+                (None, Some(new_c)) => {
+                    self.contiguous_through = Some(new_c);
+                    self.selective_bitmap = selective_bitmap;
+                }
+                (Some(old_c), Some(new_c)) if new_c > old_c => {
+                    self.contiguous_through = Some(new_c);
+                    self.selective_bitmap = selective_bitmap;
+                }
+                (Some(old_c), Some(new_c)) if new_c == old_c => {
+                    self.selective_bitmap |= selective_bitmap;
+                }
+                (None, None) => {
+                    self.selective_bitmap |= selective_bitmap;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    pub(crate) fn next_reliable_frame(&self, floor: BeforeFrame) -> Option<BeforeFrame> {
+        let floor = floor.max(self.window_origin.unwrap_or_default());
+        let mut next = floor;
+        if let Some(prior) = self.last_sent_reliable.max(self.contiguous_through) {
+            next = next.max(prior.checked_add(1)?);
+        }
+        while self.is_acked(floor, next) {
+            next = next.checked_add(1)?;
+        }
+        Some(next)
+    }
+
+    /// Advances the reliable-stream send cursor strictly after `try_send` succeeds on `ReliableFallback`.
+    pub fn mark_reliable_sent(&mut self, frame: BeforeFrame) {
+        if self.last_sent_reliable.is_none_or(|cur| frame > cur) {
+            self.last_sent_reliable = Some(frame);
+        }
+    }
+
+    /// Returns whether `frame` has already been acknowledged by this peer.
+    #[must_use]
+    pub const fn is_acked(&self, floor_frame: BeforeFrame, frame: BeforeFrame) -> bool {
+        let origin = match self.window_origin {
+            Some(origin) => origin,
+            None => floor_frame,
+        };
+        if frame.get() < floor_frame.get() || frame.get() < origin.get() {
+            return true;
+        }
+        let base = match self.contiguous_through {
+            Some(c) => {
+                if frame.get() <= c.get() {
+                    return true;
+                }
+                c.get().saturating_add(1)
+            }
+            None => origin.get(),
+        };
+        let offset = frame.get().saturating_sub(base);
+        if offset >= 64 {
+            return false;
+        }
+        ((self.selective_bitmap >> offset) & 1) != 0
+    }
+}

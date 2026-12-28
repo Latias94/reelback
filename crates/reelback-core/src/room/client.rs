@@ -173,7 +173,7 @@ impl<D: TransportDriver> ClientRoom<D> {
             baselines: BTreeMap::new(),
             interpolation: SnapshotInterpolationBuffer::new(config.interp),
             rtt: RttEstimator::default(),
-            clock: config.clock,
+            clock: ClockDilationController::new(config.clock).unwrap_or_default(),
             render_clock: crate::InterpolationClock::new(),
             pending_inputs: VecDeque::new(),
             evicted_unacked_through: None,
@@ -220,7 +220,7 @@ impl<D: TransportDriver> ClientRoom<D> {
         self.baselines.clear();
         self.interpolation.clear();
         self.rtt = RttEstimator::default();
-        self.clock = self.config.clock;
+        self.clock = ClockDilationController::new(self.config.clock).unwrap_or_default();
         self.render_clock = crate::InterpolationClock::new();
         self.pending_inputs.clear();
         self.evicted_unacked_through = None;
@@ -346,10 +346,14 @@ impl<D: TransportDriver> ClientRoom<D> {
     ) {
         out.clear();
         for &entity in entities {
-            if let Some(sample) =
-                self.interpolation
-                    .sample_at(entity, render_tick, render_frac, dt_secs)
-            {
+            if let Some(sample) = self.interpolation.sample(
+                entity,
+                crate::RenderTime {
+                    whole: CompletedTick(render_tick),
+                    fraction: render_frac,
+                },
+                dt_secs,
+            ) {
                 out.push((entity, sample));
             }
         }
@@ -488,7 +492,7 @@ impl<D: TransportDriver> ClientRoom<D> {
     }
 
     /// Convenience render-cursor base tick (`last_server_tick`) for feeding into
-    /// [`SnapshotInterpolationBuffer::sample_at`].
+    /// [`SnapshotInterpolationBuffer::sample`].
     #[inline]
     #[must_use]
     pub const fn recommended_render_tick(&self) -> Option<u64> {

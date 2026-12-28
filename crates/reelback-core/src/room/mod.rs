@@ -332,7 +332,7 @@ pub enum ServerRoomEvent {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ClientRoomConfig {
     /// Initial clock policy restored on reconnect.
-    pub clock: crate::ClockDilationController,
+    pub clock: crate::ClockDilationConfig,
     /// Decode budget bounding untrusted state datagrams.
     pub decode_budget: DecodeBudget,
     /// Remote entity interpolation policy (`SmoothingAction`, delay, `MaxSmoothingDistance`).
@@ -347,7 +347,7 @@ impl Default for ClientRoomConfig {
     fn default() -> Self {
         Self {
             decode_budget: DecodeBudget::default(),
-            clock: crate::ClockDilationController::new(),
+            clock: crate::ClockDilationConfig::new(),
             interp: InterpConfig::default(),
             desired_input_redundancy: 4,
         }
