@@ -59,7 +59,10 @@ macro_rules! contracts {
                     _ => Err(BaryxError::MalformedCheckpointFrame),
                 }
             }
-            fn on_shift_origin(&mut self, _: $vec) -> Result<(), PhysicsError> {
+            fn on_shift_origin(&mut self, delta: $vec) -> Result<(), PhysicsError> {
+                if delta == $vec::Y {
+                    return Ok(());
+                }
                 self.0 = 99;
                 Err(PhysicsError::BinaryCapabilityMissing)
             }
@@ -93,6 +96,102 @@ macro_rules! contracts {
                 angular_velocity: [0.; 3],
                 authoritative_sleeping: false,
             }
+        }
+        #[derive(Clone)]
+        struct BrokenRestore;
+        impl WorldExtension for BrokenRestore {
+            fn extension_id(&self) -> u32 {
+                7
+            }
+            fn capture_tier1(&self, _: &mut Vec<u8>) {}
+            fn restore_tier1(&mut self, _: &[u8]) -> Result<(), PhysicsError> {
+                Err(PhysicsError::InvalidHandle)
+            }
+            fn encode_deterministic(&self, _: &mut baryx_foundation::hash::CanonicalHasher) {}
+        }
+        #[test]
+        fn failed_world_rescue_still_restores_extra() {
+            let mut h = host();
+            break_restore(h.world_mut());
+            assert_eq!(
+                h.shift_origin($vec::X),
+                Err(BaryxError::RollbackRescueFailed)
+            );
+            assert_eq!(h.extra().0, 0);
+        }
+        #[test]
+        fn failed_world_rescue_overrides_reentry_error() {
+            let mut h = host();
+            let id = h
+                .create_replicated_body(key(), $desc::dynamic_at($vec::ZERO))
+                .unwrap();
+            h.quarantine_entity(key(), CompletedTick(0)).unwrap();
+            h.world_mut().destroy_body(id).unwrap();
+            break_restore(h.world_mut());
+            assert_eq!(
+                h.reenter_entity(key()),
+                Err(BaryxError::RollbackRescueFailed)
+            );
+            assert!(h.quarantine().is_quarantined(key()));
+        }
+        #[test]
+        fn successful_rescue_preserves_the_original_physics_error() {
+            let mut h = host();
+            assert_eq!(
+                h.shift_origin($vec::X),
+                Err(BaryxError::Physics(PhysicsError::BinaryCapabilityMissing))
+            );
+            assert_eq!(h.extra().0, 0);
+        }
+        #[test]
+        fn failed_world_rescue_overrides_teleport_abort() {
+            let mut h = host();
+            h.create_replicated_body(key(), $desc::dynamic_at($vec::ZERO))
+                .unwrap();
+            break_restore(h.world_mut());
+            let policy = ReconcilePolicy {
+                rotation_snap_threshold: f32::from_bits($threshold),
+                ..Default::default()
+            };
+            h.set_reconcile_policy(policy, 0., 0., 0., true).unwrap();
+            assert_eq!(
+                h.reconcile_entity(key(), &target()),
+                Err(BaryxError::RollbackRescueFailed)
+            );
+        }
+        #[test]
+        fn non_steps_preserve_restored_stage_digests() {
+            let mut h = host();
+            h.set_determinism_log_enabled(true).unwrap();
+            h.create_replicated_body(key(), $desc::dynamic_at($vec::ZERO))
+                .unwrap();
+            h.step(BeforeFrame(0), &[]).unwrap();
+            let expected = h.stage_digests().to_vec();
+            assert!(!expected.is_empty());
+            let mut slot = None;
+            h.capture(&mut slot).unwrap();
+            h.restore(slot.as_ref().unwrap()).unwrap();
+            assert_eq!(h.stage_digests(), expected);
+            h.quarantine_entity(key(), CompletedTick(0)).unwrap();
+            assert_eq!(h.stage_digests(), expected);
+            assert!(h.reenter_entity(key()).unwrap());
+            assert_eq!(h.stage_digests(), expected);
+            h.shift_origin($vec::Y).unwrap();
+            assert_eq!(h.stage_digests(), expected);
+            let mut correction = target();
+            correction.position[0] = 0.05;
+            assert!(matches!(
+                h.reconcile_entity(key(), &correction).unwrap(),
+                NonDestructiveOutcome::ReconciledPreservingWarmStart { .. }
+            ));
+            assert_eq!(h.stage_digests(), expected);
+            h.quarantine_entity(key(), CompletedTick(0)).unwrap();
+            assert_eq!(h.reclaim_quarantined(CompletedTick(1)).unwrap(), [key()]);
+            assert_eq!(h.stage_digests(), expected);
+            let mut bytes = Vec::new();
+            host().encode_checkpoint(&mut bytes).unwrap();
+            h.decode_checkpoint(&bytes).unwrap();
+            assert!(h.stage_digests().is_empty());
         }
         #[test]
         fn one_ulp_teleport_is_transactional() {
@@ -233,10 +332,31 @@ macro_rules! contracts {
 }
 #[cfg(feature = "2d")]
 mod dim2 {
+    use baryx_2d::core::extension::WorldExtension;
+    fn break_restore(world: &mut World2d) {
+        world.register_extension(BrokenRestore).unwrap();
+    }
     use baryx_2d::{
         BodyDesc2d, BodyId, Box2d, PhysicsError, ReconcilePolicy, Shape2d, ShapeDesc2d, Vec2,
         World2d,
     };
+    #[test]
+    fn failed_world_rescue_overrides_quarantine_error() {
+        let mut h = host();
+        let id = h
+            .create_replicated_body(key(), BodyDesc2d::dynamic_at(Vec2::X))
+            .unwrap();
+        // Engine quarantine makes set_body_enabled fail for a still-live handle.
+        h.world_mut().apply_force(id, Vec2::X * f32::MAX).unwrap();
+        h.world_mut().step_default(16.).unwrap();
+        assert_eq!(h.world().events().quarantined.first().unwrap().body_id, id);
+        break_restore(h.world_mut());
+        assert_eq!(
+            h.quarantine_entity(key(), CompletedTick(1)),
+            Err(BaryxError::RollbackRescueFailed)
+        );
+        assert!(!h.quarantine().is_quarantined(key()));
+    }
     fn query(w: &World2d, hits: &mut Vec<baryx_2d::ShapeId>) {
         use baryx_2d::{Aabb2, QueryFilter2d};
         w.query_aabb(
@@ -266,6 +386,97 @@ mod dim2 {
 }
 #[cfg(feature = "3d")]
 mod dim3 {
+    use baryx_3d::WorldExtension;
+    fn break_restore(world: &mut World3d) {
+        world.register_extension(Box::new(BrokenRestore)).unwrap();
+    }
+    #[test]
+    fn failed_world_rescue_overrides_quarantine_error() {
+        let mut h = one_page_host();
+        // No free CoW page for the first write inside set_body_enabled.
+        h.reserve_capacity_parity(BaryxCapacityParity {
+            bodies: 4,
+            shapes: 4,
+            pairs: 8,
+            pages: 0,
+        })
+        .unwrap();
+        break_restore(h.world_mut());
+        assert_eq!(
+            h.quarantine_entity(key(), CompletedTick(0)),
+            Err(BaryxError::RollbackRescueFailed)
+        );
+        assert!(!h.quarantine().is_quarantined(key()));
+    }
+    fn one_page_host() -> BaryxHost3d<Step, State> {
+        let mut h = host();
+        h.reserve_capacity_parity(BaryxCapacityParity {
+            bodies: 4,
+            shapes: 4,
+            pairs: 8,
+            pages: 1,
+        })
+        .unwrap();
+        h.create_replicated_body(key(), BodyDesc3d::dynamic_at(Vec3::ZERO))
+            .unwrap();
+        h
+    }
+    #[test]
+    fn checkpoint_replaces_capacity_and_snapshot_restores_the_original_budget() {
+        let mut h = one_page_host();
+        let mut slot = None;
+        h.capture(&mut slot).unwrap();
+        let mut source = host();
+        for i in 1..=5 {
+            let entity = EntityKey::new(NetworkEntityId::new(i).unwrap(), 0);
+            source
+                .create_replicated_body(entity, BodyDesc3d::dynamic_at(Vec3::ZERO))
+                .unwrap();
+        }
+        let mut bytes = Vec::new();
+        source.encode_checkpoint(&mut bytes).unwrap();
+        h.decode_checkpoint(&bytes).unwrap();
+        // The decoded world already exceeds the old four-body limit.
+        h.quarantine_entity(key(), CompletedTick(0)).unwrap();
+        h.restore(slot.as_ref().unwrap()).unwrap();
+        h.quarantine_entity(key(), CompletedTick(0)).unwrap();
+        assert!(h.reenter_entity(key()).unwrap());
+    }
+    #[test]
+    fn failed_checkpoint_keeps_the_single_page_reservation() {
+        let mut h = one_page_host();
+        let mut source = host();
+        source.extra_mut().0 = 255;
+        let mut bytes = Vec::new();
+        source.encode_checkpoint(&mut bytes).unwrap();
+        assert_eq!(
+            h.decode_checkpoint(&bytes),
+            Err(BaryxError::MalformedCheckpointFrame)
+        );
+        h.quarantine_entity(key(), CompletedTick(0)).unwrap();
+        assert!(h.reenter_entity(key()).unwrap());
+    }
+    #[test]
+    fn single_page_survives_repeated_quarantine_and_reentry() {
+        let mut h = one_page_host();
+        for i in 0..20 {
+            h.quarantine_entity(key(), CompletedTick(i)).unwrap();
+            assert!(h.reenter_entity(key()).unwrap());
+        }
+    }
+    #[test]
+    fn single_page_survives_repeated_mutating_reconciliation() {
+        let mut h = one_page_host();
+        let mut correction = target();
+        for i in 0..20 {
+            correction.position[0] = if i % 2 == 0 { 0.1 } else { 0. };
+            correction.authoritative_sleeping = i % 2 == 0;
+            assert!(matches!(
+                h.reconcile_entity(key(), &correction).unwrap(),
+                NonDestructiveOutcome::ReconciledPreservingWarmStart { .. }
+            ));
+        }
+    }
     use baryx_3d::{
         BodyDesc3d, BodyId, Box3d, PhysicsError, ReconcilePolicy, Shape3d, ShapeDesc3d, Vec3,
         World3d,

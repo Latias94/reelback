@@ -124,6 +124,41 @@ fn snapshot_is_bounded_and_header_change_resets_history() {
 }
 
 #[test]
+fn rejected_header_preserves_committed_document_until_the_next_valid_header() {
+    let server = TraceSseServer {
+        shared: Arc::new(Shared::new(SseBudgets {
+            max_frame_bytes: 3,
+            ..Default::default()
+        })),
+        worker: None,
+        addr: (std::net::Ipv4Addr::LOCALHOST, 0).into(),
+    };
+    let check_routes = |expected: &str| {
+        for path in ["/snapshot", "/trace.json"] {
+            let response = run(&server.shared, &format!("GET {path} HTTP/1.1\r\n\r\n"));
+            assert!(response.ends_with(expected), "{response}");
+        }
+    };
+    assert!(server.publish_document_header(r#""A""#.into()));
+    server.publish_frame_json("1".into());
+    let recorder = crate::TraceRecorder::new("A", 60, &reelback_wire::SchemaTable::new(), 1);
+    server.publish_binary_snapshot(&recorder).unwrap();
+    let binary = server.shared.lock().binary.clone().unwrap();
+    assert!(!server.publish_document_header(r#""BB""#.into()));
+    server.publish_frame_json("2".into());
+    server.publish_frame_json("3".into());
+    assert_eq!(server.dropped_items(), 3);
+    check_routes(r#"{"header":"A","frames":[1]}"#);
+    assert_eq!(server.shared.lock().binary.as_ref(), Some(&binary));
+
+    assert!(server.publish_document_header(r#""C""#.into()));
+    server.publish_frame_json("4".into());
+    check_routes(r#"{"header":"C","frames":[4]}"#);
+    assert!(server.shared.lock().binary.is_none());
+    assert_eq!(server.dropped_items(), 3);
+}
+
+#[test]
 fn explicit_stop_interrupts_a_large_snapshot_and_is_idempotent() {
     let mut server = TraceSseServer::bind((std::net::Ipv4Addr::LOCALHOST, 0).into(), 1).unwrap();
     server.publish_frame_json(format!(r#""{}""#, "x".repeat(4 * 1024 * 1024)));

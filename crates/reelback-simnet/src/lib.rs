@@ -623,9 +623,9 @@ impl SimWorld {
             });
             if unseen {
                 peer.links.remove(&session);
-                continue;
+            } else {
+                remote.close();
             }
-            remote.close();
             let seq = self.next_seq();
             self.push_event(
                 link.peer_endpoint,
@@ -830,7 +830,13 @@ impl SimNetwork {
             if profile.bandwidth_bytes_per_sec != link.profile.bandwidth_bytes_per_sec {
                 link.serialization_remainder = 0;
             }
-            link.in_burst_loss = false;
+            if profile.random_loss_ppm != link.profile.random_loss_ppm
+                || profile.burst_enter_ppm != link.profile.burst_enter_ppm
+                || profile.burst_exit_ppm != link.profile.burst_exit_ppm
+                || profile.burst_loss_ppm != link.profile.burst_loss_ppm
+            {
+                link.in_burst_loss = false;
+            }
             link.profile = profile;
             if capabilities_changed || limits != link.limits {
                 link.limits = limits;
@@ -918,10 +924,14 @@ impl TransportDriver for SimDriver {
         let mut blocked = BTreeSet::new();
         for ev in due.drain(..) {
             let session = event_session(&ev.event);
-            let stale = !w
+            let stale = match w
                 .endpoint(self.endpoint_id)
                 .and_then(|ep| ep.links.get(&session))
-                .is_some_and(|link| link.phase.accepts(&ev.event));
+            {
+                Some(link) => !link.phase.accepts(&ev.event),
+                // A retired, unseen link can still own a pre-registered mux route.
+                None => !matches!(ev.event, TransportEvent::Disconnected { .. }),
+            };
             if !stale
                 && (blocked.contains(&session)
                     || tracker.try_consume(ev.payload_bytes) != PollBudgetDecision::Accept)

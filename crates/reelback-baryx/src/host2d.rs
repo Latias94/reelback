@@ -19,8 +19,8 @@ use reelback_core::{
 use verim::fp_guard::DeterministicFpGuard;
 
 use crate::host_common::{
-    HostCore, SnapshotMeta, compose_state_digest, verify_pre_step_index, verify_step_index,
-    verim_parity_digest,
+    HostCore, ReconcileAbort, SnapshotMeta, TxError, compose_state_digest, finish_reconcile,
+    validate_bindings, verify_pre_step_index, verify_step_index, verim_parity_digest,
 };
 use crate::origin::{
     BaryxError, EnvelopeEncodeInputs, MAX_RECYCLED_SNAPSHOT_POOL, OriginRegistry,
@@ -32,7 +32,13 @@ const CHECKPOINT_ENVELOPE_MAGIC_2D: &[u8; 8] = b"RBBX2D02";
 /// Domain tag separating 2D composite `RollbackBackend::state_digest` hashes.
 const STATE_DIGEST_DOMAIN_2D: &[u8] = b"reelback.baryx2d.state_digest.v2";
 
-use crate::host_common::{ReconcileAbort, validate_bindings};
+fn run_world_tx<T, E>(
+    world: &mut World2d,
+    run: impl FnOnce(&mut World2d) -> Result<T, E>,
+) -> Result<T, TxError<E>> {
+    world.try_sync_transaction(|world| run(world).map_err(TxError::Op))
+}
+
 crate::host_common::rollback_extra!(BaryxRollbackExtra2d, Vec2);
 
 /// Stateless tick logic. Keep mutable simulation state in the world or in E.
@@ -388,14 +394,12 @@ impl<D: BaryxSimDriver2d<E>, E: BaryxRollbackExtra2d> BaryxHost2d<D, E> {
         Ok(true)
     }
     fn set_enabled_checked(&mut self, id: BodyId, enabled: bool) -> Result<(), BaryxError> {
-        self.world
-            .try_sync_transaction(|world| -> Result<(), BaryxError> {
-                world.set_body_enabled(id, enabled)?;
-                world.sync_queries();
-                Ok(())
-            })?;
-        self.refresh_stage_digests();
-        Ok(())
+        run_world_tx(&mut self.world, |world| -> Result<(), BaryxError> {
+            world.set_body_enabled(id, enabled)?;
+            world.sync_queries();
+            Ok(())
+        })
+        .map_err(Into::into)
     }
 
     /// Destroy eligible bindings atomically after validating all handles.
@@ -411,17 +415,15 @@ impl<D: BaryxSimDriver2d<E>, E: BaryxRollbackExtra2d> BaryxHost2d<D, E> {
             return Ok(Vec::new());
         }
         if plan.has_live {
-            self.world
-                .try_sync_transaction(|world| -> Result<(), BaryxError> {
-                    for item in &plan.entries {
-                        if let Some(id) = item.body {
-                            world.destroy_body(id)?;
-                        }
+            run_world_tx(&mut self.world, |world| -> Result<(), BaryxError> {
+                for item in &plan.entries {
+                    if let Some(id) = item.body {
+                        world.destroy_body(id)?;
                     }
-                    world.sync_queries();
-                    Ok(())
-                })?;
-            self.refresh_stage_digests();
+                }
+                world.sync_queries();
+                Ok(())
+            })?;
         }
         Ok(self.core.commit_reclaimed(&plan))
     }
@@ -452,17 +454,15 @@ impl<D: BaryxSimDriver2d<E>, E: BaryxRollbackExtra2d> BaryxHost2d<D, E> {
     ) -> Result<(), BaryxError> {
         let mut before = None;
         self.extra.capture(&mut before);
-        let result = self
-            .world
-            .try_sync_transaction(|world| run(world, &mut self.extra));
-        if result.is_ok() {
-            self.refresh_stage_digests();
-        } else if let Some(snapshot) = before {
+        let result = run_world_tx(&mut self.world, |world| run(world, &mut self.extra));
+        if result.is_err()
+            && let Some(snapshot) = before
+        {
             self.extra
                 .restore(&snapshot)
                 .map_err(|_| BaryxError::RollbackRescueFailed)?;
         }
-        result
+        result.map_err(Into::into)
     }
 
     fn refresh_stage_digests(&mut self) {
@@ -670,7 +670,7 @@ impl<D: BaryxSimDriver2d<E>, E: BaryxRollbackExtra2d> NonDestructiveReconcile
             step_policy.preserve_sleep = false;
         }
 
-        let result = self.world.try_sync_transaction(|world| {
+        let result = run_world_tx(&mut self.world, |world| {
             let outcome = world.reconcile_body_state(
                 id,
                 Transform2 { p: pos, q: rot_q },
@@ -700,14 +700,7 @@ impl<D: BaryxSimDriver2d<E>, E: BaryxRollbackExtra2d> NonDestructiveReconcile
                 },
             })
         });
-        match result {
-            Err(ReconcileAbort::Teleport) => Ok(NonDestructiveOutcome::RequiresHardRollback),
-            Err(ReconcileAbort::Physics(err)) => Err(err.into()),
-            Ok(outcome) => {
-                self.refresh_stage_digests();
-                Ok(outcome)
-            }
-        }
+        finish_reconcile(result)
     }
 }
 
@@ -777,6 +770,7 @@ impl<D: BaryxSimDriver2d<E>, E: BaryxRollbackExtra2d> PortableCheckpoint for Bar
             Ok(())
         })?;
         self.core.commit_decoded_envelope(decoded);
+        self.refresh_stage_digests();
         Ok(BeforeFrame(self.world.step_index()))
     }
 }

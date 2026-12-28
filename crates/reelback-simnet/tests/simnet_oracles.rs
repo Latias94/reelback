@@ -608,11 +608,104 @@ fn last_owner_recycles_endpoint_without_stale_delivery() {
         ));
         assert!(server.telemetry(sid).is_none());
     }
+    let mut unseen = Vec::new();
     for _ in 0..128 {
         let client = net.create_endpoint();
-        net.connect_pair(&server, &client, p, p);
+        let (sid, _) = net.connect_pair(&server, &client, p, p);
+        unseen.push(sid);
+    }
+    let events = drain(&mut server, 0);
+    assert_eq!(events.len(), unseen.len());
+    for (event, sid) in events.iter().zip(unseen) {
+        assert!(matches!(event, TransportEvent::Disconnected {
+            session, reason: reelback_core::DisconnectReason::TransportFault(0),
+        } if *session == sid));
+        assert!(server.telemetry(sid).is_none());
     }
     assert!(drain(&mut server, 100000).is_empty());
+}
+
+#[test]
+fn pre_poll_drop_terminates_the_registered_mux_route_without_early_messages() {
+    let net = SimNetwork::new(7);
+    let local = net.create_endpoint();
+    let mut peer = net.create_endpoint();
+    let p = LinkProfile::lan();
+    let (sid, remote) = net.connect_pair(&local, &peer, p, p);
+    let mut mux = TransportMux::new();
+    let key = mux.mount(local);
+    let route = mux.register_outbound_session_for(key, sid).unwrap();
+    peer.try_send(remote, OutboundMessage::reliable_ordered(vec![1]))
+        .unwrap();
+    peer.flush(Timestamp::ZERO);
+    drop(peer);
+
+    let mut events = Vec::new();
+    let _ = mux.poll(Timestamp::ZERO, &mut events, PollBudget::default());
+    assert!(matches!(events.as_slice(), [TransportEvent::Disconnected {
+        session, reason: reelback_core::DisconnectReason::TransportFault(0),
+    }] if *session == route));
+    events.clear();
+    let _ = mux.poll(Timestamp(100_000), &mut events, PollBudget::default());
+    assert!(events.is_empty());
+    assert_ne!(mux.register_outbound_session_for(key, sid).unwrap(), route);
+}
+
+#[test]
+fn mtu_and_bandwidth_updates_preserve_the_burst_loss_sequence() {
+    fn received(
+        change: impl FnOnce(
+            &SimNetwork,
+            &reelback_simnet::SimDriver,
+            reelback_core::SessionId,
+            LinkProfile,
+        ),
+    ) -> Vec<u8> {
+        let net = SimNetwork::new(42);
+        let mut a = net.create_endpoint();
+        let mut b = net.create_endpoint();
+        // Alternate lost and delivered packets so a reset inside a burst flips the sequence.
+        let p = LinkProfile {
+            burst_enter_ppm: 1_000_000,
+            burst_exit_ppm: 1_000_000,
+            burst_loss_ppm: 1_000_000,
+            jitter_us: 0,
+            ..LinkProfile::lan()
+        };
+        let (sa, _) = net.connect_pair(&a, &b, p, p);
+        let send = |a: &mut reelback_simnet::SimDriver, i| {
+            a.try_send(sa, OutboundMessage::fast_input(vec![i], None))
+                .unwrap();
+            a.flush(Timestamp::ZERO);
+        };
+        send(&mut a, 0);
+        change(&net, &a, sa, p);
+        for i in 1..10 {
+            send(&mut a, i);
+        }
+        drain(&mut b, 100_000)
+            .into_iter()
+            .filter_map(|ev| match ev {
+                TransportEvent::Message(m) => Some(m.payload[0]),
+                _ => None,
+            })
+            .collect()
+    }
+    let baseline = received(|_, _, _, _| {});
+    assert_eq!(baseline, [1, 3, 5, 7, 9]);
+    assert_eq!(
+        received(|net, a, sa, _| {
+            net.set_max_unreliable_payload(a, sa, 50).unwrap();
+        }),
+        baseline
+    );
+    assert_eq!(
+        received(|net, a, sa, mut p| {
+            p.bandwidth_bytes_per_sec = Some(10_000);
+            assert!(net.set_link_profile(a, sa, p));
+        }),
+        baseline
+    );
 }
 
 #[test]
