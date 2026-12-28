@@ -1,0 +1,339 @@
+//! Half-open handshakes, authenticated retries and expiry indexes.
+use super::*;
+use alloc::collections::BTreeSet;
+/// Maximum simultaneous half-open or cached-rejected pending handshakes per remote address so
+/// one misbehaving client cannot evict legitimate peers from the global pending table.
+const MAX_PENDING_PER_ADDR: usize = 2;
+/// Half-open server handshake awaiting the client's 3-way `HandshakeConfirm` under fresh data keys.
+pub(super) struct PendingAccept {
+    pub(super) params: UdpTransportParams,
+    pub(super) hs_conn_id: u64,
+    pub(super) remote_addr: UdpPeerAddr,
+    pub(super) client_nonce: [u8; NONCE_ENTROPY_BYTES],
+    pub(super) data_keys: SessionKeys,
+    pub(super) auth_payload: Vec<u8>,
+    pub(super) accept_packet: Vec<u8>,
+    pub(super) created_at: Timestamp,
+}
+
+struct RejectedPending {
+    params: UdpTransportParams,
+    remote_addr: UdpPeerAddr,
+    data_keys: SessionKeys,
+    reject_packet: Vec<u8>,
+    created_at: Timestamp,
+}
+
+enum PendingEntry {
+    AwaitingConfirm(Box<PendingAccept>),
+    /// Brief cached rejection so a lost `AuthReject` UDP packet can be resent verbatim on retried
+    /// authenticated `HandshakeConfirm` without re-invoking `AuthHook` or reusing a nonce.
+    Rejected(Box<RejectedPending>),
+}
+
+impl PendingEntry {
+    fn remote_addr(&self) -> UdpPeerAddr {
+        match self {
+            Self::AwaitingConfirm(p) => p.remote_addr,
+            Self::Rejected(r) => r.remote_addr,
+        }
+    }
+
+    fn created_at(&self) -> Timestamp {
+        match self {
+            Self::AwaitingConfirm(p) => p.created_at,
+            Self::Rejected(r) => r.created_at,
+        }
+    }
+
+    fn hs_conn_id(&self) -> Option<u64> {
+        match self {
+            Self::AwaitingConfirm(p) => Some(p.hs_conn_id),
+            Self::Rejected(_) => None,
+        }
+    }
+}
+
+// Port-independent key, including the IPv6 scope for link-local peers.
+fn host(addr: UdpPeerAddr) -> UdpPeerAddr {
+    match addr {
+        UdpPeerAddr::V4(ip, _) => UdpPeerAddr::V4(ip, 0),
+        UdpPeerAddr::V6(ip, _, scope) => UdpPeerAddr::V6(ip, 0, scope),
+        virtual_addr => virtual_addr,
+    }
+}
+
+type AgeIndex = BTreeSet<(Timestamp, u64)>;
+// A keyed, load-bounded hash index keeps per-host counts O(1) on average in alloc-only builds.
+// Each age index also identifies the oldest entry without scanning unrelated clients.
+struct HostIndex {
+    seed: zeroize::Zeroizing<[u8; 32]>,
+    buckets: Vec<BTreeMap<UdpPeerAddr, AgeIndex>>,
+}
+impl HostIndex {
+    fn bucket(&self, key: UdpPeerAddr) -> usize {
+        let mut h = blake3::Hasher::new_keyed(&self.seed);
+        key.hash_into(&mut h);
+        let [a, b, c, d, ..] = *h.finalize().as_bytes();
+        (u32::from_le_bytes([a, b, c, d]) as usize) % self.buckets.len().max(1)
+    }
+    fn grow(&mut self, entries: usize) {
+        if entries <= self.buckets.len() {
+            return;
+        }
+        let mut old = core::mem::take(&mut self.buckets);
+        self.buckets
+            .resize_with(entries.saturating_mul(2).max(16), BTreeMap::new);
+        for (key, index) in old.drain(..).flatten() {
+            let i = self.bucket(key);
+            if let Some(bucket) = self.buckets.get_mut(i) {
+                bucket.insert(key, index);
+            }
+        }
+    }
+    fn get(&self, addr: UdpPeerAddr) -> Option<&AgeIndex> {
+        let key = host(addr);
+        self.buckets.get(self.bucket(key))?.get(&key)
+    }
+    fn entries(&mut self, addr: UdpPeerAddr) -> Option<&mut BTreeMap<UdpPeerAddr, AgeIndex>> {
+        let i = self.bucket(host(addr));
+        self.buckets.get_mut(i)
+    }
+}
+
+pub(super) struct Confirmed<'a> {
+    pub(super) pending: Box<PendingAccept>,
+    pub(super) seq: u64,
+    pub(super) frames: Vec<InnerFrame<'a>>,
+}
+pub(super) struct PendingHandshakeTable {
+    pending_accepts: BTreeMap<u64, PendingEntry>,
+    hs_to_pending: BTreeMap<u64, u64>,
+    by_addr: BTreeMap<UdpPeerAddr, AgeIndex>,
+    by_host: HostIndex,
+    age: AgeIndex,
+    limit: usize,
+    per_host: usize,
+    timeout: u64,
+}
+impl PendingHandshakeTable {
+    pub(super) fn new(config: &UdpConfig, seed: &[u8; 32]) -> Self {
+        let limit = config.max_sessions.max(64);
+        let seed =
+            zeroize::Zeroizing::new(blake3::derive_key("reelback-udp pending host index", seed));
+        Self {
+            pending_accepts: BTreeMap::new(),
+            hs_to_pending: BTreeMap::new(),
+            by_addr: BTreeMap::new(),
+            by_host: HostIndex {
+                seed,
+                buckets: Vec::new(),
+            },
+            age: AgeIndex::new(),
+            limit,
+            per_host: config.max_pending_per_ip.clamp(1, limit),
+            timeout: config.handshake_timeout_us,
+        }
+    }
+    pub(super) fn count(&self) -> usize {
+        self.hs_to_pending.len()
+    }
+    pub(super) fn contains(&self, id: u64) -> bool {
+        self.pending_accepts.contains_key(&id)
+    }
+    pub(super) fn next_expiry(&self) -> Option<Timestamp> {
+        let (at, _) = self.age.first()?;
+        (self.timeout != 0).then(|| at.saturating_add_micros(self.timeout))
+    }
+    pub(super) fn prune(&mut self, now: Timestamp) {
+        while let Some(&(at, id)) = self.age.first() {
+            if self.timeout == 0 || now.saturating_sub(at) < self.timeout {
+                break;
+            }
+            self.remove(id);
+        }
+    }
+    fn remove(&mut self, id: u64) -> Option<PendingEntry> {
+        let entry = self.pending_accepts.remove(&id)?;
+        if let Some(hs) = entry.hs_conn_id() {
+            self.hs_to_pending.remove(&hs);
+        }
+        let key = (entry.created_at(), id);
+        self.age.remove(&key);
+        let addr = entry.remote_addr();
+        Self::unindex(&mut self.by_addr, addr, key);
+        if let Some(bucket) = self.by_host.entries(addr) {
+            Self::unindex(bucket, host(addr), key);
+        }
+        Some(entry)
+    }
+    fn unindex(
+        map: &mut BTreeMap<UdpPeerAddr, AgeIndex>,
+        addr: UdpPeerAddr,
+        key: (Timestamp, u64),
+    ) {
+        if let Some(ids) = map.get_mut(&addr) {
+            ids.remove(&key);
+            if ids.is_empty() {
+                map.remove(&addr);
+            }
+        }
+    }
+    fn eviction(&self, addr: UdpPeerAddr) -> Option<u64> {
+        self.by_addr
+            .get(&addr)
+            .filter(|ids| ids.len() >= MAX_PENDING_PER_ADDR)
+            .or_else(|| {
+                self.by_host
+                    .get(addr)
+                    .filter(|ids| ids.len() >= self.per_host)
+            })?
+            .first()
+            .map(|&(_, id)| id)
+    }
+    pub(super) fn has_space(&self, addr: UdpPeerAddr) -> bool {
+        self.age.len() < self.limit || self.eviction(addr).is_some()
+    }
+    fn insert(&mut self, id: u64, entry: PendingEntry) {
+        let addr = entry.remote_addr();
+        if let Some(old) = self.eviction(addr) {
+            self.remove(old);
+        }
+        let key = (entry.created_at(), id);
+        self.by_host.grow(self.age.len() + 1);
+        if let Some(bucket) = self.by_host.entries(addr) {
+            bucket.entry(host(addr)).or_default().insert(key);
+        }
+        self.by_addr.entry(addr).or_default().insert(key);
+        self.age.insert(key);
+        if let Some(hs) = entry.hs_conn_id() {
+            self.hs_to_pending.insert(hs, id);
+        }
+        self.pending_accepts.insert(id, entry);
+    }
+    pub(super) fn admit(&mut self, pending: PendingAccept) {
+        self.insert(
+            pending.data_keys.conn_id(),
+            PendingEntry::AwaitingConfirm(Box::new(pending)),
+        );
+    }
+    pub(super) fn resend(
+        &self,
+        hs: u64,
+        from: UdpPeerAddr,
+        nonce: [u8; NONCE_ENTROPY_BYTES],
+        out: &mut OutboundDatagrams,
+    ) -> bool {
+        let Some(id) = self.hs_to_pending.get(&hs) else {
+            return false;
+        };
+        if let Some(PendingEntry::AwaitingConfirm(p)) = self.pending_accepts.get(id)
+            && p.remote_addr == from
+            && p.client_nonce == nonce
+        {
+            out.push_back(UdpDatagram {
+                peer: from,
+                payload: p.accept_packet.clone(),
+            });
+        }
+        true
+    }
+    pub(super) fn confirm<'a>(
+        &mut self,
+        from: UdpPeerAddr,
+        data: &[u8],
+        config: &UdpConfig,
+        scratch: &'a mut Vec<u8>,
+        out: &mut OutboundDatagrams,
+    ) -> Option<Confirmed<'a>> {
+        if !(DATA_OVERHEAD_BYTES..=config.max_wire_data_bytes()).contains(&data.len()) {
+            return None;
+        }
+        let id = read_u64_le(data, 1).ok()?;
+        let seq = read_u64_le(data, 9).ok()?;
+        let entry = self.pending_accepts.get(&id)?;
+        if seq == 0 || (!config.allow_address_migration && from != entry.remote_addr()) {
+            return None;
+        }
+        let (keys, params) = match entry {
+            PendingEntry::AwaitingConfirm(p) => (&p.data_keys, p.params),
+            PendingEntry::Rejected(r) => (&r.data_keys, r.params),
+        };
+        if data.len() > usize::from(params.max_datagram_bytes) {
+            return None;
+        }
+        let end = data.len() - AEAD_TAG_BYTES;
+        let tag = read_array::<AEAD_TAG_BYTES>(data, end).ok()?;
+        scratch.clear();
+        scratch.extend_from_slice(data.get(DATA_HEADER_BYTES..end)?);
+        keys.decrypt_in_place_detached(
+            DataDirection::ClientToServer,
+            seq,
+            data.get(..DATA_HEADER_BYTES)?,
+            scratch,
+            &tag,
+        )
+        .ok()?;
+        let mut frames = Vec::new();
+        decode_inner_frames_bounded(
+            scratch,
+            usize::from(params.max_messages_per_packet),
+            &mut frames,
+        )
+        .ok()?;
+        if !frames
+            .iter()
+            .any(|f| matches!(f, InnerFrame::HandshakeConfirm))
+        {
+            return None;
+        }
+        if let PendingEntry::Rejected(r) = entry {
+            if out.has_space() {
+                out.push_back(UdpDatagram {
+                    peer: from,
+                    payload: r.reject_packet.clone(),
+                });
+            }
+            return None;
+        }
+        let PendingEntry::AwaitingConfirm(pending) = self.remove(id)? else {
+            return None;
+        };
+        Some(Confirmed {
+            pending,
+            seq,
+            frames,
+        })
+    }
+    pub(super) fn reject(
+        &mut self,
+        to: UdpPeerAddr,
+        pending: PendingAccept,
+        code: u16,
+        now: Timestamp,
+        out: &mut OutboundDatagrams,
+    ) {
+        let data_keys = pending.data_keys;
+        let data_conn_id = data_keys.conn_id();
+        let [lo, hi] = code.to_le_bytes();
+        let mut pt = [crate::wire::INNER_AUTH_REJECT, lo, hi];
+        if let Some(packet) =
+            encrypt_small_data_packet(&data_keys, DataDirection::ServerToClient, 1, &mut pt)
+        {
+            out.push_back(UdpDatagram {
+                peer: to,
+                payload: packet.clone(),
+            });
+            self.insert(
+                data_conn_id,
+                PendingEntry::Rejected(Box::new(RejectedPending {
+                    params: pending.params,
+                    remote_addr: to,
+                    data_keys,
+                    reject_packet: packet,
+                    created_at: now,
+                })),
+            );
+        }
+    }
+}

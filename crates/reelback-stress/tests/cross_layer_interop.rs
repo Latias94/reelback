@@ -121,7 +121,8 @@ fn oversized_baryx_checkpoint_streams_over_default_udp_limits_via_bulk_chunker_a
         t0,
     );
     let client_driver =
-        UdpClientCore::new(server_addr, psk, [0x22; 24], b"join".to_vec(), udp_cfg, t0);
+        UdpClientCore::new(server_addr, psk, [0x22; 24], b"join".to_vec(), udp_cfg, t0)
+            .expect("valid UDP auth payload");
 
     let rb_cfg = RollbackConfig {
         mode: SessionMode::DeterministicRollback,
@@ -196,7 +197,7 @@ fn oversized_baryx_checkpoint_streams_over_default_udp_limits_via_bulk_chunker_a
     let mut received_ckpt = None;
     // The room adds its tag after chunk encoding. Check the first full frame
     // through the actual UDP encoder, including its transport overhead.
-    assert_eq!(limits.preferred_bulk_chunk, 1080);
+    assert_eq!(limits.preferred_bulk_chunk, 1147);
     assert!(sender.peek_next_frame(&mut frame_buf));
     assert_eq!(frame_buf.len() + 1, limits.preferred_bulk_chunk);
     server_room
@@ -273,7 +274,7 @@ fn udp_reordered_concurrent_bulk_transfers_respect_logical_reassembly_budget() {
     use reelback::ReassemblyBudget;
     use reelback_core::{OutboundMessage, TransportEvent};
 
-    // The receiver enforces a two-maximum-message minimum. Four 2048-byte
+    // Four 2048-byte
     // reservations fill this cap exactly, including three layout changes.
     const FAST_OVERHEAD: usize =
         reelback_udp::wire::DATA_OVERHEAD_BYTES + reelback_udp::wire::INNER_FAST_HEADER_BYTES;
@@ -291,7 +292,6 @@ fn udp_reordered_concurrent_bulk_transfers_respect_logical_reassembly_budget() {
         ..UdpConfig::default()
     };
     udp_cfg.congestion.enabled = false;
-    udp_cfg.congestion.blackhole_loss_threshold = 2;
     udp_cfg.reliable.delayed_ack_us = 0;
     udp_cfg.reliable.max_rto_us = 100_000;
     udp_cfg.reliable.fast_resend_threshold = 64;
@@ -306,7 +306,8 @@ fn udp_reordered_concurrent_bulk_transfers_respect_logical_reassembly_budget() {
         udp_cfg.clone(),
         t0,
     );
-    let mut client = UdpClientCore::new(srv_addr, psk, [0x55; 24], b"bulk".to_vec(), udp_cfg, t0);
+    let mut client = UdpClientCore::new(srv_addr, psk, [0x55; 24], b"bulk".to_vec(), udp_cfg, t0)
+        .expect("valid UDP auth payload");
 
     let (mut s_ev, mut c_ev) = (Vec::new(), Vec::new());
     let mut now = t0;
@@ -343,7 +344,7 @@ fn udp_reordered_concurrent_bulk_transfers_respect_logical_reassembly_budget() {
     let limits = server.payload_limits(s_sid).unwrap();
     assert_eq!(
         (limits.max_reliable_message, limits.preferred_bulk_chunk),
-        (SIZE, 1080)
+        (SIZE, 1147)
     );
     let send = |server: &mut UdpServerCore<SequentialAuthHook>, start: u8, count: u8, now| {
         for byte in start..start + count {
@@ -386,7 +387,7 @@ fn udp_reordered_concurrent_bulk_transfers_respect_logical_reassembly_budget() {
     ack(&mut client, &mut server, now);
     assert_eq!(
         server.telemetry(s_sid, now).unwrap().lanes[1].unacked_bytes,
-        Some(4 * 1080 + SIZE)
+        Some(4 * 1147 + SIZE)
     );
     for [head, _] in admitted {
         client.receive_datagram(srv_addr, &head.payload, now);
@@ -423,7 +424,7 @@ fn udp_reordered_concurrent_bulk_transfers_respect_logical_reassembly_budget() {
     ack(&mut client, &mut server, now);
     assert_eq!(
         server.telemetry(s_sid, now).unwrap().lanes[1].unacked_bytes,
-        Some(4 * 1080)
+        Some(4 * 1147)
     );
     let mut received = vec![];
     let mut path = vec![limits.max_unreliable_payload + FAST_OVERHEAD];

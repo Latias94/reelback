@@ -628,14 +628,6 @@ pub fn decode_inner_frames_bounded<'a>(
     Ok(())
 }
 
-/// Decodes all coalesced [`InnerFrame`]s with the default per-packet frame cap (`64`).
-pub fn decode_inner_frames<'a>(
-    plaintext: &'a [u8],
-    out: &mut Vec<InnerFrame<'a>>,
-) -> Result<(), WireError> {
-    decode_inner_frames_bounded(plaintext, 64, out)
-}
-
 fn parse_reliable_lane(byte: u8) -> Result<Lane, WireError> {
     match byte {
         1 => Ok(Lane::ReliableBulk),

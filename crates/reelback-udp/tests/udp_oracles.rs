@@ -10,7 +10,7 @@ use reelback_core::{
     SequentialAuthHook, SessionId, Timestamp, TransportDriver, TransportEvent, TransportMux,
     UnreliableCapability,
 };
-use reelback_udp::crypto::{CookieSecret, CryptoError, Direction, ReplayWindow, SessionKeys};
+use reelback_udp::crypto::{CookieSecret, CryptoError, DataDirection, ReplayWindow, SessionKeys};
 use reelback_udp::wire::{
     COOKIE_CHALLENGE_BYTES, DATA_HEADER_BYTES, MIN_CLIENT_HELLO_BYTES, TAG_DATA,
     encode_client_hello,
@@ -129,14 +129,14 @@ fn rfc8439_aead_vector_and_directional_key_separation() {
     assert_ne!(keys.conn_id(), keys_diff_tag.conn_id());
     let mut msg = b"reelback-udp-payload".to_vec();
     let tag = keys
-        .encrypt_in_place_detached(Direction::ClientToServer, 42, b"header-aad", &mut msg)
+        .encrypt_in_place_detached(DataDirection::ClientToServer, 42, b"header-aad", &mut msg)
         .unwrap();
 
     // Wrong direction MUST fail.
     let mut wrong_dir = msg.clone();
     assert_eq!(
         keys.decrypt_in_place_detached(
-            Direction::ServerToClient,
+            DataDirection::ServerToClient,
             42,
             b"header-aad",
             &mut wrong_dir,
@@ -148,7 +148,7 @@ fn rfc8439_aead_vector_and_directional_key_separation() {
     let mut wrong_aad = msg.clone();
     assert_eq!(
         keys.decrypt_in_place_detached(
-            Direction::ClientToServer,
+            DataDirection::ClientToServer,
             42,
             b"header-BAD",
             &mut wrong_aad,
@@ -161,7 +161,7 @@ fn rfc8439_aead_vector_and_directional_key_separation() {
     tampered[0] ^= 0x01;
     assert_eq!(
         keys.decrypt_in_place_detached(
-            Direction::ClientToServer,
+            DataDirection::ClientToServer,
             42,
             b"header-aad",
             &mut tampered,
@@ -170,8 +170,14 @@ fn rfc8439_aead_vector_and_directional_key_separation() {
         Err(CryptoError::AuthFailed)
     );
     // Valid decrypt succeeds.
-    keys.decrypt_in_place_detached(Direction::ClientToServer, 42, b"header-aad", &mut msg, &tag)
-        .unwrap();
+    keys.decrypt_in_place_detached(
+        DataDirection::ClientToServer,
+        42,
+        b"header-aad",
+        &mut msg,
+        &tag,
+    )
+    .unwrap();
     assert_eq!(msg.as_slice(), b"reelback-udp-payload");
 }
 
@@ -218,7 +224,8 @@ fn anti_amplification_cookie_rotation_and_zero_pre_auth_state() {
         b"valid-token".to_vec(),
         cfg.clone(),
         Timestamp::from_millis(10),
-    );
+    )
+    .expect("valid UDP auth payload");
     let _ = client.drain_outbound(); // discard client's initial hello
     client.receive_datagram(
         server_addr,
@@ -302,7 +309,8 @@ fn anti_amplification_cookie_rotation_and_zero_pre_auth_state() {
         b"bad-token".to_vec(),
         cfg,
         Timestamp::from_millis(50),
-    );
+    )
+    .expect("valid UDP auth payload");
     let mut sev = Vec::new();
     let mut cev = Vec::new();
     for step in 0..4 {
@@ -361,7 +369,8 @@ fn anti_replay_window_and_unauthenticated_high_seq_dos_defense() {
         b"ok".to_vec(),
         cfg,
         Timestamp::ZERO,
-    );
+    )
+    .expect("valid UDP auth payload");
     let mut sev = Vec::new();
     let mut cev = Vec::new();
     for i in 0..4 {
@@ -441,7 +450,8 @@ fn three_lane_isolation_kcp_fast_retransmit_and_lazy_bulk_recovery() {
         b"player-1".to_vec(),
         cfg,
         Timestamp::ZERO,
-    );
+    )
+    .expect("valid UDP auth payload");
 
     let mut sev = Vec::new();
     let mut cev = Vec::new();
@@ -593,7 +603,8 @@ fn post_connect_close_burst_preserves_auth_rejection_only_from_server() {
                 now,
             );
             let mut client =
-                UdpClientCore::new(addrs.0, psk, [2; 24], Vec::new(), UdpConfig::default(), now);
+                UdpClientCore::new(addrs.0, psk, [2; 24], Vec::new(), UdpConfig::default(), now)
+                    .expect("valid UDP auth payload");
             let (mut se, mut ce) = (Vec::new(), Vec::new());
             for _ in 0..3 {
                 pump_virtual(
@@ -875,11 +886,10 @@ fn audit_p0_post_disconnect_replay_blocked_and_ordered_hol_never_deadlocks() {
     //    zero post-disconnect resurrection, and zero AuthHook calls on replayed `ClientConnect`.
     let psk = UdpPsk::new([0x61u8; 32]);
     let mut cfg = UdpConfig::default();
-    // 2 OOO messages × (128 B payload + 64 B slot + 32 B part) = 448 B exact cap.
-    cfg.reliable.max_ordered_pending_bytes = 448;
+    // 2 OOO messages × (128 B payload + 128 B slot + 64 B part) = 640 B exact cap.
+    cfg.reliable.max_ordered_pending_bytes = 640;
     cfg.reliable.initial_rto_us = 25_000;
     cfg.reliable.min_rto_us = 15_000;
-    cfg.reliable.fragment_ttl_us = 150_000; // short bulk TTL; ordered stream must NOT silently evict!
     cfg.handshake_timeout_us = 2_000_000;
     let server_addr = UdpPeerAddr::Virtual(100);
     let client_addr = UdpPeerAddr::Virtual(200);
@@ -902,7 +912,8 @@ fn audit_p0_post_disconnect_replay_blocked_and_ordered_hol_never_deadlocks() {
         b"tok".to_vec(),
         cfg.clone(),
         Timestamp::ZERO,
-    );
+    )
+    .expect("valid UDP auth payload");
 
     // Step 3-way handshake manually to capture the exact `ClientConnect` and first `ServerAccept`.
     let hello = client.drain_outbound().pop().unwrap();
@@ -1067,7 +1078,8 @@ fn audit_p0_post_disconnect_replay_blocked_and_ordered_hol_never_deadlocks() {
         b"recover".to_vec(),
         cfg,
         Timestamp::from_millis(3000),
-    );
+    )
+    .expect("valid UDP auth payload");
     let _ = client2.drain_outbound();
     let bogus =
         reelback_udp::wire::encode_cookie_challenge(1, &[0x55u8; 24], &[0xAAu8; 24], &[0xFFu8; 16]);
@@ -1101,14 +1113,17 @@ fn audit_p0_post_disconnect_replay_blocked_and_ordered_hol_never_deadlocks() {
 }
 
 #[test]
-fn ordered_multipart_never_silently_evicts_past_bulk_ttl_and_enforces_unified_budget() {
+fn ordered_multipart_survives_delayed_head_and_enforces_unified_budget() {
     let psk = UdpPsk::new([0x92u8; 32]);
-    let mut cfg = UdpConfig::default();
-    cfg.reliable.max_chunk_payload = 256;
-    // 1 OOO 3-part 600 B msg = 600 + 64 + 3*32 = 760 B; 2 OOO msgs = 1520 B > 900 B cap!
-    cfg.reliable.max_ordered_pending_bytes = 900;
-    cfg.reliable.fragment_ttl_us = 100_000; // 100ms bulk TTL
-    cfg.reliable.initial_rto_us = 500_000; // slow RTO so msg 1 stays missing past 100ms bulk TTL
+    // 256-byte payload. Each partial reserves 600 + 128 + 13 * 64 = 1560 bytes.
+    let mut cfg = UdpConfig {
+        max_datagram_bytes: 256
+            + reelback_udp::DATA_OVERHEAD_BYTES
+            + reelback_udp::wire::INNER_RELIABLE_CHUNK_HEADER_BYTES,
+        ..Default::default()
+    };
+    cfg.reliable.max_ordered_pending_bytes = 1560;
+    cfg.reliable.initial_rto_us = 500_000; // slow RTO so msg 1 stays missing for several polls
     cfg.reliable.min_rto_us = 400_000;
     cfg.idle_timeout_us = 5_000_000;
 
@@ -1128,7 +1143,8 @@ fn ordered_multipart_never_silently_evicts_past_bulk_ttl_and_enforces_unified_bu
         b"multi".to_vec(),
         cfg,
         Timestamp::ZERO,
-    );
+    )
+    .expect("valid UDP auth payload");
     let mut sev = Vec::new();
     let mut cev = Vec::new();
     for i in 0..4 {
@@ -1146,7 +1162,7 @@ fn ordered_multipart_never_silently_evicts_past_bulk_ttl_and_enforces_unified_bu
     let client_sid = client.session_id();
 
     // Send 3 multi-part ordered messages (600 B each = 3 chunks each).
-    // Msg 1 is head-of-line; Msg 2 (600 B) fits inside 700 B OOO cap; Msg 3 (600 B) exceeds 700 B
+    // Msg 1 is head-of-line; Msg 2 (600 B) fits inside 1560 B OOO cap; Msg 3 (600 B) exceeds 1560 B
     // until Msg 1 completes and drains Msg 2!
     let m1 = vec![0xA1u8; 600];
     let m2 = vec![0xB2u8; 600];
@@ -1174,7 +1190,7 @@ fn ordered_multipart_never_silently_evicts_past_bulk_ttl_and_enforces_unified_bu
         .unwrap();
 
     // Drop the very first data packet (carrying msg 1 chunks) so msg 2 partial/complete sits
-    // in OrderedStreamReceiver for > 250ms (2.5x longer than `fragment_ttl_us = 100ms`), then
+    // in OrderedStreamReceiver for > 250ms, then
     // let RTO retransmit msg 1 & msg 3 and verify all 3 deliver intact in exact FIFO order!
     let mut received: Vec<Vec<u8>> = Vec::new();
     let mut dropped_first = false;
@@ -1197,7 +1213,9 @@ fn ordered_multipart_never_silently_evicts_past_bulk_ttl_and_enforces_unified_bu
                     received.push(m.payload.clone());
                 }
                 TransportEvent::Disconnected { reason, .. } => {
-                    panic!("ordered stream must never fault/disconnect past bulk TTL: {reason:?}");
+                    panic!(
+                        "ordered stream must never fault/disconnect while waiting for the head: {reason:?}"
+                    );
                 }
                 _ => {}
             }
@@ -1229,7 +1247,8 @@ fn p0_fallback_ratchets_client_nonce_and_lost_auth_reject_recovers_cached() {
         b"secret-claim".to_vec(),
         cfg.clone(),
         Timestamp::ZERO,
-    );
+    )
+    .expect("valid UDP auth payload");
     let hello1 = client.drain_outbound().pop().unwrap();
     let nonce1 = hello1.payload[1..25].to_vec();
     let fake_ch =
@@ -1275,7 +1294,8 @@ fn p0_fallback_ratchets_client_nonce_and_lost_auth_reject_recovers_cached() {
         b"wrong-token".to_vec(),
         cfg,
         Timestamp::ZERO,
-    );
+    )
+    .expect("valid UDP auth payload");
     let mut sev = Vec::new();
     cev.clear();
     let mut dropped_first_reject = false;
@@ -1340,7 +1360,8 @@ fn audit_p1_asymmetric_mtu_clamps_tx_coalescing_and_chunk_size() {
         b"asym-mtu".to_vec(),
         cli_cfg,
         Timestamp::ZERO,
-    );
+    )
+    .expect("valid UDP auth payload");
     let (mut sev, mut cev) = (Vec::new(), Vec::new());
     for step in 0u64..8 {
         pump_virtual(
@@ -1457,7 +1478,8 @@ fn audit_p1_rejected_pending_requires_aead_and_blocks_reflection() {
         b"bad".to_vec(),
         cfg,
         Timestamp::ZERO,
-    );
+    )
+    .expect("valid UDP auth payload");
     let (mut sev, mut cev) = (Vec::new(), Vec::new());
     let mut observed_data_cid = None;
     for step in 0u64..4 {
@@ -1520,7 +1542,8 @@ fn audit_p1_kcp_second_fast_retransmit_works_on_multichunk_transfer() {
         b"kcp-fast".to_vec(),
         cfg,
         Timestamp::ZERO,
-    );
+    )
+    .expect("valid UDP auth payload");
     let (mut sev, mut cev) = (Vec::new(), Vec::new());
     for step in 0u64..6 {
         pump_virtual(
@@ -1606,10 +1629,9 @@ fn m7_gns_pacer_throttles_bulk_burst_while_lane0_bypasses_zero_stall() {
     let cfg = UdpConfig {
         congestion: CongestionConfig {
             enabled: true,
-            initial_rate_bytes_per_sec: 64 * 1024, // 64 KiB/s (~18ms per 1150B chunk)
-            min_rate_bytes_per_sec: 16 * 1024,
-            max_rate_bytes_per_sec: 64 * 1024,
-            burst_overage_packets: 1,
+            initial_rate_bps: 8 * 64 * 1024, // 64 KiB/s (~18ms per 1150B chunk)
+            min_rate_bps: 8 * 16 * 1024,
+            max_rate_bps: 8 * 64 * 1024,
             ..CongestionConfig::default()
         },
         ..UdpConfig::default()
@@ -1629,7 +1651,8 @@ fn m7_gns_pacer_throttles_bulk_burst_while_lane0_bypasses_zero_stall() {
         b"pacer-test".to_vec(),
         cfg,
         Timestamp::ZERO,
-    );
+    )
+    .expect("valid UDP auth payload");
     let (mut sev, mut cev) = (Vec::new(), Vec::new());
     for step in 0u64..8 {
         pump_virtual(
@@ -1746,7 +1769,6 @@ fn m7_blackhole_mtu_shrinks_and_refragments_inflight_ordered_and_bulk() {
     cfg.reliable.initial_rto_us = 60_000;
     cfg.reliable.min_rto_us = 40_000;
     cfg.reliable.max_rto_us = 120_000;
-    cfg.congestion.blackhole_loss_threshold = 3;
 
     let mut server = UdpServerCore::new(
         psk.clone(),
@@ -1762,7 +1784,8 @@ fn m7_blackhole_mtu_shrinks_and_refragments_inflight_ordered_and_bulk() {
         b"blackhole-mtu".to_vec(),
         cfg,
         Timestamp::ZERO,
-    );
+    )
+    .expect("valid UDP auth payload");
     let (mut sev, mut cev) = (Vec::new(), Vec::new());
     for step in 0u64..8 {
         pump_virtual(
@@ -1777,7 +1800,7 @@ fn m7_blackhole_mtu_shrinks_and_refragments_inflight_ordered_and_bulk() {
     }
     let csid = client.session_id();
 
-    // 2500 B ordered message splits at 1080 B into parts [1080, 1080, 340]:
+    // 2500 B ordered message splits at 1147 B into parts [1147, 1147, 206]:
     // The tiny 340 B tail WILL sneak past the 800 B blackhole and get ACKed first, exercising
     // the hardest possible Valve-GNS deal-breaker edge case (in-flight re-fragmentation +
     // OrderedStreamReceiver bounded part_count upgrade + recycled chunk_seq with zero rx_una gap)!
@@ -1858,11 +1881,9 @@ fn m7_str0m_delay_bloat_triggers_gentle_backoff_and_telemetry() {
         keepalive_interval_us: 80_000,
         congestion: CongestionConfig {
             enabled: true,
-            initial_rate_bytes_per_sec: 400_000,
-            min_rate_bytes_per_sec: 32_000,
-            max_rate_bytes_per_sec: 2_000_000,
-            target_queue_delay_us: 25_000,
-            min_backoff_interval_us: 100_000,
+            initial_rate_bps: 8 * 400_000,
+            min_rate_bps: 8 * 32_000,
+            max_rate_bps: 8 * 2_000_000,
             ..CongestionConfig::default()
         },
         ..UdpConfig::default()
@@ -1882,7 +1903,8 @@ fn m7_str0m_delay_bloat_triggers_gentle_backoff_and_telemetry() {
         b"delay-cc".to_vec(),
         cfg,
         Timestamp::ZERO,
-    );
+    )
+    .expect("valid UDP auth payload");
     let (mut sev, mut cev) = (Vec::new(), Vec::new());
 
     // Simulated delayed wire queue: `(deliver_at, c2s, payload)`.
@@ -1977,9 +1999,9 @@ fn m7_audit_p0_full_cwnd_next_wakeup_is_strictly_future_zero_spin() {
 
     let mut cfg = UdpConfig::default();
     cfg.congestion.enabled = true;
-    cfg.congestion.initial_rate_bytes_per_sec = 16 * 1024;
-    cfg.congestion.min_rate_bytes_per_sec = 16 * 1024;
-    cfg.congestion.max_rate_bytes_per_sec = 16 * 1024;
+    cfg.congestion.initial_rate_bps = 8 * 16 * 1024;
+    cfg.congestion.min_rate_bps = 8 * 16 * 1024;
+    cfg.congestion.max_rate_bps = 8 * 16 * 1024;
     cfg.reliable.initial_rto_us = 200_000;
     cfg.reliable.min_rto_us = 200_000;
     cfg.keepalive_interval_us = 2_000_000;
@@ -1998,7 +2020,8 @@ fn m7_audit_p0_full_cwnd_next_wakeup_is_strictly_future_zero_spin() {
         b"cwnd-spin".to_vec(),
         cfg,
         Timestamp::ZERO,
-    );
+    )
+    .expect("valid UDP auth payload");
     let (mut sev, mut cev) = (Vec::new(), Vec::new());
     for step in 0u64..8 {
         pump_virtual(
@@ -2066,7 +2089,6 @@ fn m7_audit_p0_blackhole_same_part_count_1000b_and_delayed_tail_ack_never_deadlo
     cfg.reliable.initial_rto_us = 50_000;
     cfg.reliable.min_rto_us = 40_000;
     cfg.reliable.max_rto_us = 100_000;
-    cfg.congestion.blackhole_loss_threshold = 3;
 
     let mut server = UdpServerCore::new(
         psk.clone(),
@@ -2082,7 +2104,8 @@ fn m7_audit_p0_blackhole_same_part_count_1000b_and_delayed_tail_ack_never_deadlo
         b"same-part-count".to_vec(),
         cfg,
         Timestamp::ZERO,
-    );
+    )
+    .expect("valid UDP auth payload");
     let (mut sev, mut cev) = (Vec::new(), Vec::new());
     for step in 0u64..8 {
         pump_virtual(
@@ -2187,7 +2210,6 @@ fn m7_audit_p0_head_with_180_queued_rpcs_and_oversized_fast_tx_survive_blackhole
     cfg.reliable.max_rto_us = 100_000;
     cfg.reliable.max_ordered_window = 64;
     cfg.reliable.max_queued_messages = 256;
-    cfg.congestion.blackhole_loss_threshold = 3;
 
     let mut server = UdpServerCore::new(
         psk.clone(),
@@ -2203,7 +2225,8 @@ fn m7_audit_p0_head_with_180_queued_rpcs_and_oversized_fast_tx_survive_blackhole
         b"fifo-hol".to_vec(),
         cfg,
         Timestamp::ZERO,
-    );
+    )
+    .expect("valid UDP auth payload");
     let (mut sev, mut cev) = (Vec::new(), Vec::new());
     for step in 0u64..8 {
         pump_virtual(
@@ -2339,8 +2362,7 @@ fn m7_audit_p1_bulk_blackhole_70_partial_transfers_zero_zombie_leak_and_large_rx
     cfg.reliable.initial_rto_us = 50_000;
     cfg.reliable.min_rto_us = 40_000;
     cfg.reliable.max_rto_us = 100_000;
-    cfg.congestion.blackhole_loss_threshold = 3;
-    cfg.congestion.initial_rate_bytes_per_sec = 512 * 1024;
+    cfg.congestion.initial_rate_bps = 8 * 512 * 1024;
 
     let mut server = UdpServerCore::new(
         psk.clone(),
@@ -2356,7 +2378,8 @@ fn m7_audit_p1_bulk_blackhole_70_partial_transfers_zero_zombie_leak_and_large_rx
         b"bulk-no-zombie".to_vec(),
         cfg,
         Timestamp::ZERO,
-    );
+    )
+    .expect("valid UDP auth payload");
     let (mut sev, mut cev) = (Vec::new(), Vec::new());
     for step in 0u64..8 {
         pump_virtual(
@@ -2379,7 +2402,7 @@ fn m7_audit_p1_bulk_blackhole_70_partial_transfers_zero_zombie_leak_and_large_rx
     let csid = client.session_id();
 
     // Trigger 1 blackhole shrink with ONLY 700 B (> 576 B) inbound server snapshots proving liveness,
-    // and transfer 70 multi-part bulk messages (exceeding LazyFragmentPool's 64-entry peer limit!)
+    // and transfer 70 multi-part bulk messages (exceeding BulkReceiver's 64-entry peer limit!)
     // to confirm zero zombie slots are leaked!
     sev.clear();
     cev.clear();
@@ -2432,7 +2455,7 @@ fn m7_audit_p1_bulk_blackhole_70_partial_transfers_zero_zombie_leak_and_large_rx
     assert_eq!(
         got_bulk.len(),
         70,
-        "all 70 multi-part bulk messages must complete without LazyFragmentPool zombie exhaustion"
+        "all 70 multi-part bulk messages must complete without BulkReceiver zombie exhaustion"
     );
     assert!(
         cev.iter()
@@ -2451,8 +2474,7 @@ fn asym_p1_bulk_single_part_ack_drop_plus_blackhole_refragment_delivers_once() {
     cfg.reliable.initial_rto_us = 40_000;
     cfg.reliable.min_rto_us = 30_000;
     cfg.reliable.max_rto_us = 80_000;
-    cfg.congestion.blackhole_loss_threshold = 3;
-    cfg.congestion.initial_rate_bytes_per_sec = 512 * 1024;
+    cfg.congestion.initial_rate_bps = 8 * 512 * 1024;
 
     let mut server = UdpServerCore::new(
         psk.clone(),
@@ -2468,7 +2490,8 @@ fn asym_p1_bulk_single_part_ack_drop_plus_blackhole_refragment_delivers_once() {
         b"bulk-dedup".to_vec(),
         cfg,
         Timestamp::ZERO,
-    );
+    )
+    .expect("valid UDP auth payload");
     let (mut sev, mut cev) = (Vec::new(), Vec::new());
     for step in 0u64..8 {
         pump_virtual(
@@ -2590,8 +2613,7 @@ fn asym_p1_blackhole_mtu_shrink_never_emits_oversized_or_retired_packet_and_hono
     cfg.reliable.initial_rto_us = 40_000;
     cfg.reliable.min_rto_us = 30_000;
     cfg.reliable.max_rto_us = 80_000;
-    cfg.congestion.blackhole_loss_threshold = 3;
-    cfg.congestion.initial_rate_bytes_per_sec = 512 * 1024;
+    cfg.congestion.initial_rate_bps = 8 * 512 * 1024;
 
     let mut server = UdpServerCore::new(
         psk.clone(),
@@ -2607,7 +2629,8 @@ fn asym_p1_blackhole_mtu_shrink_never_emits_oversized_or_retired_packet_and_hono
         b"shrink-clean".to_vec(),
         cfg.clone(),
         Timestamp::ZERO,
-    );
+    )
+    .expect("valid UDP auth payload");
     let (mut sev, mut cev) = (Vec::new(), Vec::new());
     for step in 0u64..8 {
         pump_virtual(
@@ -2731,7 +2754,8 @@ fn asym_p1_blackhole_mtu_shrink_never_emits_oversized_or_retired_packet_and_hono
                 format!("burst-{i}").into_bytes(),
                 burst_cfg.clone(),
                 Timestamp::ZERO,
-            );
+            )
+            .expect("valid UDP auth payload");
             (addr, cli)
         })
         .collect();
@@ -2774,7 +2798,6 @@ mod transport_regressions {
             max_packets_per_flush: 128,
             congestion: CongestionConfig {
                 enabled: false,
-                blackhole_loss_threshold: 3,
                 ..Default::default()
             },
             ..Default::default()
@@ -2795,6 +2818,7 @@ mod transport_regressions {
             cfg,
             Timestamp::ZERO,
         )
+        .expect("valid UDP auth payload")
     }
 
     fn admit(server: &mut Server, client: &mut UdpClientCore, addr: UdpPeerAddr) -> SessionId {
@@ -2951,7 +2975,7 @@ mod transport_regressions {
             bad[offset..offset + 2].copy_from_slice(&value.to_le_bytes());
             assert!(decode_client_connect(&bad).is_err());
         }
-        let mut c = UdpClientCore::new(
+        let oversized = UdpClientCore::new(
             SERVER,
             UdpPsk::new([33; 32]),
             [2; 24],
@@ -2959,15 +2983,9 @@ mod transport_regressions {
             config(),
             Timestamp::ZERO,
         );
-        let mut events = vec![];
-        let _ = c.poll(Timestamp::ZERO, &mut events, PollBudget::default());
-        assert!(c.pop_outbound().is_none());
         assert!(matches!(
-            events.as_slice(),
-            [TransportEvent::Disconnected {
-                reason: DisconnectReason::AuthRejected(413),
-                ..
-            }]
+            oversized,
+            Err(reelback_udp::WireError::OutOfBounds)
         ));
     }
 
@@ -3018,9 +3036,9 @@ mod transport_regressions {
         let mut cfg = config();
         cfg.congestion = CongestionConfig {
             enabled: true,
-            initial_rate_bytes_per_sec: 8192,
-            min_rate_bytes_per_sec: 8192,
-            max_rate_bytes_per_sec: 8192,
+            initial_rate_bps: 8 * 8192,
+            min_rate_bps: 8 * 8192,
+            max_rate_bps: 8 * 8192,
             ..Default::default()
         };
         cfg.max_packets_per_flush = 1;
@@ -3231,10 +3249,18 @@ mod transport_regressions {
                 OutboundMessage::reliable_bulk(vec![0; 26]),
                 OutboundMessage::reliable_ordered(vec![0; 26]),
             ] {
-                assert!(matches!(
-                    c.try_send(cid, m, Timestamp::ZERO).unwrap_err().error,
-                    SendError::TooLarge { .. }
-                ));
+                let error = c.try_send(cid, m, Timestamp::ZERO).unwrap_err().error;
+                assert_eq!(
+                    error,
+                    if disabled {
+                        SendError::UnsupportedLane
+                    } else {
+                        SendError::TooLarge {
+                            actual: 26,
+                            maximum: 25,
+                        }
+                    }
+                );
             }
             let fast_error = c
                 .try_send(
@@ -3268,7 +3294,7 @@ mod transport_regressions {
                     )
                     .unwrap_err()
                     .error,
-                    SendError::TooLarge { .. }
+                    SendError::UnsupportedLane
                 ));
             } else {
                 assert!(matches!(fast_error, SendError::TooLarge { .. }));

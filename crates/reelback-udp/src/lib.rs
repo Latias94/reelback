@@ -40,15 +40,14 @@
 //!     UdpConfig::default(),
 //!     now,
 //! );
-//! let mut client = UdpClientCore::try_new(
+//! let mut client = UdpClientCore::new(
 //!     server_addr,
 //!     psk,
 //!     [0x22; 24],
 //!     b"ok".to_vec(),
 //!     UdpConfig::default(),
 //!     now,
-//! )
-//! .unwrap();
+//! )?;
 //!
 //! let (mut s_evs, mut c_evs) = (Vec::new(), Vec::new());
 //! for _ in 0..8 {
@@ -64,6 +63,7 @@
 //! }
 //! assert!(s_evs.iter().any(|e| matches!(e, TransportEvent::Connected { peer_id: Some(PeerId(7)), .. })));
 //! assert!(c_evs.iter().any(|e| matches!(e, TransportEvent::Connected { .. })));
+//! # Ok::<(), reelback_udp::WireError>(())
 //! ```
 
 #![no_std]
@@ -91,6 +91,7 @@ extern crate std;
 pub mod cc;
 pub mod crypto;
 pub mod endpoint;
+mod fragment;
 pub mod reliable;
 #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
 pub mod socket;
@@ -98,12 +99,12 @@ pub mod wire;
 
 pub use cc::{BLACKHOLE_FLOOR_DATAGRAM_BYTES, BLACKHOLE_STEP_DATAGRAM_BYTES, CongestionConfig};
 pub use crypto::{
-    CookieSecret, CryptoError, Direction, HandshakeKeys, ReplayWindow, SessionKeys, UdpPsk,
+    CookieSecret, CryptoError, DataDirection, HandshakeKeys, ReplayWindow, SessionKeys, UdpPsk,
 };
 pub use endpoint::{UdpClientCore, UdpConfig, UdpDatagram, UdpServerCore};
 pub use reliable::ReliableLaneConfig;
 #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
-pub use socket::{UdpClientDriver, UdpServerDriver};
+pub use socket::{UdpClientDriver, UdpServerDriver, UdpSocketBridge};
 pub use wire::{
     AEAD_TAG_BYTES, COOKIE_BYTES, COOKIE_CHALLENGE_BYTES, DATA_HEADER_BYTES, DATA_OVERHEAD_BYTES,
     MAX_AUTH_PAYLOAD_BYTES, MIN_CLIENT_HELLO_BYTES, NONCE_ENTROPY_BYTES, UDP_PROTOCOL_VERSION,

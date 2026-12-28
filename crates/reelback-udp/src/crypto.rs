@@ -51,15 +51,17 @@ impl fmt::Display for CryptoError {
 
 impl core::error::Error for CryptoError {}
 
-/// Direction and control-domain tag mixed into the 96-bit ChaCha20-Poly1305 nonce alongside
-/// domain-separated keys so handshake frames and data-plane packets can never share a `(key, nonce)`.
+/// The only two nonce domains available to data-plane keys.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
-pub enum Direction {
+pub enum DataDirection {
     /// Post-handshake client-to-server `Data` traffic (`seq >= 1`).
     ClientToServer = 0x01,
     /// Post-handshake server-to-client `Data` traffic (`seq >= 1`).
     ServerToClient = 0x02,
+}
+#[repr(u8)]
+enum ControlTag {
     /// `ClientConnect` handshake payload (`seq = 0`, under [`HandshakeKeys`]).
     ClientConnectCtrl = 0x81,
     /// `ServerAccept` handshake reply (`seq = 0`, under per-salt + transcript accept key).
@@ -303,6 +305,18 @@ impl CookieSecret {
     }
 }
 
+fn derive_fields(context: &str, fields: &[&[u8]]) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new_derive_key(context);
+    for field in fields {
+        hasher.update(field);
+    }
+    *hasher.finalize().as_bytes()
+}
+fn routing_id(context: &str, fields: &[&[u8]]) -> u64 {
+    let digest = derive_fields(context, fields);
+    let [a, b, c, d, e, f, g, h, ..] = digest;
+    u64::from_le_bytes([a, b, c, d, e, f, g, h]) | 1
+}
 /// Handshake-stage keys derived from `(psk, epoch, client_nonce, cookie_nonce, cookie)`.
 ///
 /// Binding `epoch` and `cookie` into `c2s_connect` ensures distinct `CookieChallenge` values
@@ -340,50 +354,23 @@ impl HandshakeKeys {
         cookie_nonce: &[u8; NONCE_ENTROPY_BYTES],
         cookie: &[u8; COOKIE_BYTES],
     ) -> Self {
-        let mut id_material = [0u8; 8 + NONCE_ENTROPY_BYTES * 2 + COOKIE_BYTES];
-        if let Some(ep) = id_material.get_mut(0..8) {
-            ep.copy_from_slice(&epoch.to_le_bytes());
-        }
-        if let Some(a) = id_material.get_mut(8..32) {
-            a.copy_from_slice(client_nonce);
-        }
-        if let Some(b) = id_material.get_mut(32..56) {
-            b.copy_from_slice(cookie_nonce);
-        }
-        if let Some(c) = id_material.get_mut(56..72) {
-            c.copy_from_slice(cookie);
-        }
-        let id_bytes = blake3::derive_key(KDF_CONTEXT_HS_CONN_ID, &id_material);
-        let mut id_arr = [0u8; 8];
-        if let Some(prefix) = id_bytes.get(..8) {
-            id_arr.copy_from_slice(prefix);
-        }
-        let hs_conn_id = u64::from_le_bytes(id_arr) | 1;
-
-        let mut ikm = [0u8; 32 + 8 + NONCE_ENTROPY_BYTES * 2 + COOKIE_BYTES + 8];
-        if let Some(p) = ikm.get_mut(0..32) {
-            p.copy_from_slice(psk.as_bytes());
-        }
-        if let Some(ep) = ikm.get_mut(32..40) {
-            ep.copy_from_slice(&epoch.to_le_bytes());
-        }
-        if let Some(cn) = ikm.get_mut(40..64) {
-            cn.copy_from_slice(client_nonce);
-        }
-        if let Some(sn) = ikm.get_mut(64..88) {
-            sn.copy_from_slice(cookie_nonce);
-        }
-        if let Some(ck) = ikm.get_mut(88..104) {
-            ck.copy_from_slice(cookie);
-        }
-        if let Some(cid) = ikm.get_mut(104..112) {
-            cid.copy_from_slice(&hs_conn_id.to_le_bytes());
-        }
-
-        let mut raw = blake3::derive_key(KDF_CONTEXT_HS_C2S, &ikm);
+        let epoch = epoch.to_le_bytes();
+        let hs_conn_id = routing_id(
+            KDF_CONTEXT_HS_CONN_ID,
+            &[&epoch, client_nonce, cookie_nonce, cookie],
+        );
+        let id = hs_conn_id.to_le_bytes();
+        let fields: &[&[u8]] = &[
+            psk.as_bytes(),
+            &epoch,
+            client_nonce,
+            cookie_nonce,
+            cookie,
+            &id,
+        ];
+        let mut raw = derive_fields(KDF_CONTEXT_HS_C2S, fields);
         let c2s_connect = ChaCha20Poly1305::new(&Key::from(raw));
-        let accept_base_secret = blake3::derive_key(KDF_CONTEXT_HS_ACCEPT_BASE, &ikm);
-        ikm.zeroize();
+        let accept_base_secret = derive_fields(KDF_CONTEXT_HS_ACCEPT_BASE, fields);
         raw.zeroize();
 
         Self {
@@ -400,13 +387,13 @@ impl HandshakeKeys {
         self.hs_conn_id
     }
 
-    /// Encrypts `ClientConnect` `auth_payload` in-place under `Direction::ClientConnectCtrl`.
+    /// Encrypts `ClientConnect` `auth_payload` in-place under `ControlTag::ClientConnectCtrl`.
     pub fn encrypt_client_connect(
         &self,
         aad: &[u8],
         buf: &mut [u8],
     ) -> Result<[u8; AEAD_TAG_BYTES], CryptoError> {
-        let nonce = Nonce::from(build_nonce(Direction::ClientConnectCtrl, 0));
+        let nonce = Nonce::from(build_nonce(ControlTag::ClientConnectCtrl as u8, 0));
         let tag = self
             .c2s_connect
             .encrypt_inout_detached(&nonce, aad, InOutBuf::from(buf))
@@ -416,14 +403,14 @@ impl HandshakeKeys {
         Ok(out)
     }
 
-    /// Decrypts `ClientConnect` `auth_payload` in-place under `Direction::ClientConnectCtrl`.
+    /// Decrypts `ClientConnect` `auth_payload` in-place under `ControlTag::ClientConnectCtrl`.
     pub fn decrypt_client_connect(
         &self,
         aad: &[u8],
         buf: &mut [u8],
         tag: &[u8; AEAD_TAG_BYTES],
     ) -> Result<(), CryptoError> {
-        let nonce = Nonce::from(build_nonce(Direction::ClientConnectCtrl, 0));
+        let nonce = Nonce::from(build_nonce(ControlTag::ClientConnectCtrl as u8, 0));
         let parsed_tag = Tag::from(*tag);
         self.c2s_connect
             .decrypt_inout_detached(&nonce, aad, InOutBuf::from(buf), &parsed_tag)
@@ -440,7 +427,7 @@ impl HandshakeKeys {
         buf: &mut [u8],
     ) -> Result<[u8; AEAD_TAG_BYTES], CryptoError> {
         let cipher = self.accept_cipher(server_session_salt, client_connect_tag);
-        let nonce = Nonce::from(build_nonce(Direction::ServerAcceptCtrl, 0));
+        let nonce = Nonce::from(build_nonce(ControlTag::ServerAcceptCtrl as u8, 0));
         let tag = cipher
             .encrypt_inout_detached(&nonce, aad, InOutBuf::from(buf))
             .map_err(|_| CryptoError::AuthFailed)?;
@@ -459,7 +446,7 @@ impl HandshakeKeys {
         tag: &[u8; AEAD_TAG_BYTES],
     ) -> Result<(), CryptoError> {
         let cipher = self.accept_cipher(server_session_salt, client_connect_tag);
-        let nonce = Nonce::from(build_nonce(Direction::ServerAcceptCtrl, 0));
+        let nonce = Nonce::from(build_nonce(ControlTag::ServerAcceptCtrl as u8, 0));
         let parsed_tag = Tag::from(*tag);
         cipher
             .decrypt_inout_detached(&nonce, aad, InOutBuf::from(buf), &parsed_tag)
@@ -510,53 +497,29 @@ impl SessionKeys {
         server_session_salt: &[u8; NONCE_ENTROPY_BYTES],
         client_connect_tag: &[u8; AEAD_TAG_BYTES],
     ) -> Self {
-        let mut id_material = [0u8; NONCE_ENTROPY_BYTES * 3 + AEAD_TAG_BYTES];
-        if let Some(a) = id_material.get_mut(0..24) {
-            a.copy_from_slice(client_nonce);
-        }
-        if let Some(b) = id_material.get_mut(24..48) {
-            b.copy_from_slice(cookie_nonce);
-        }
-        if let Some(c) = id_material.get_mut(48..72) {
-            c.copy_from_slice(server_session_salt);
-        }
-        if let Some(d) = id_material.get_mut(72..88) {
-            d.copy_from_slice(client_connect_tag);
-        }
-        let id_bytes = blake3::derive_key(KDF_CONTEXT_DATA_CONN_ID, &id_material);
-        let mut conn_id_arr = [0u8; 8];
-        if let Some(prefix) = id_bytes.get(..8) {
-            conn_id_arr.copy_from_slice(prefix);
-        }
-        // Keep wire `conn_id` strictly non-zero.
-        let conn_id = u64::from_le_bytes(conn_id_arr) | 1;
-
-        let mut ikm = [0u8; 32 + NONCE_ENTROPY_BYTES * 3 + AEAD_TAG_BYTES + 8];
-        if let Some(p) = ikm.get_mut(0..32) {
-            p.copy_from_slice(psk.as_bytes());
-        }
-        if let Some(cn) = ikm.get_mut(32..56) {
-            cn.copy_from_slice(client_nonce);
-        }
-        if let Some(kn) = ikm.get_mut(56..80) {
-            kn.copy_from_slice(cookie_nonce);
-        }
-        if let Some(ss) = ikm.get_mut(80..104) {
-            ss.copy_from_slice(server_session_salt);
-        }
-        if let Some(ct) = ikm.get_mut(104..120) {
-            ct.copy_from_slice(client_connect_tag);
-        }
-        if let Some(cid) = ikm.get_mut(120..128) {
-            cid.copy_from_slice(&conn_id.to_le_bytes());
-        }
-
-        let mut c2s_raw = blake3::derive_key(KDF_CONTEXT_DATA_C2S, &ikm);
-        let mut s2c_raw = blake3::derive_key(KDF_CONTEXT_DATA_S2C, &ikm);
+        let conn_id = routing_id(
+            KDF_CONTEXT_DATA_CONN_ID,
+            &[
+                client_nonce,
+                cookie_nonce,
+                server_session_salt,
+                client_connect_tag,
+            ],
+        );
+        let id = conn_id.to_le_bytes();
+        let fields: &[&[u8]] = &[
+            psk.as_bytes(),
+            client_nonce,
+            cookie_nonce,
+            server_session_salt,
+            client_connect_tag,
+            &id,
+        ];
+        let mut c2s_raw = derive_fields(KDF_CONTEXT_DATA_C2S, fields);
+        let mut s2c_raw = derive_fields(KDF_CONTEXT_DATA_S2C, fields);
         let c2s = ChaCha20Poly1305::new(&Key::from(c2s_raw));
         let s2c = ChaCha20Poly1305::new(&Key::from(s2c_raw));
 
-        ikm.zeroize();
         c2s_raw.zeroize();
         s2c_raw.zeroize();
 
@@ -573,12 +536,12 @@ impl SessionKeys {
     /// Encrypts `plaintext` in-place under `dir` and `seq`, returning the 16-byte Poly1305 tag.
     pub fn encrypt_in_place_detached(
         &self,
-        dir: Direction,
+        dir: DataDirection,
         seq: u64,
         aad: &[u8],
         buf: &mut [u8],
     ) -> Result<[u8; AEAD_TAG_BYTES], CryptoError> {
-        let nonce = Nonce::from(build_nonce(dir, seq));
+        let nonce = Nonce::from(build_nonce(dir as u8, seq));
         let cipher = self.cipher_for(dir);
         let tag = cipher
             .encrypt_inout_detached(&nonce, aad, InOutBuf::from(buf))
@@ -591,13 +554,13 @@ impl SessionKeys {
     /// Decrypts `ciphertext` in-place under `dir` and `seq` after verifying `tag` and `aad`.
     pub fn decrypt_in_place_detached(
         &self,
-        dir: Direction,
+        dir: DataDirection,
         seq: u64,
         aad: &[u8],
         buf: &mut [u8],
         tag: &[u8; AEAD_TAG_BYTES],
     ) -> Result<(), CryptoError> {
-        let nonce = Nonce::from(build_nonce(dir, seq));
+        let nonce = Nonce::from(build_nonce(dir as u8, seq));
         let cipher = self.cipher_for(dir);
         let parsed_tag = Tag::from(*tag);
         cipher
@@ -606,20 +569,20 @@ impl SessionKeys {
     }
 
     #[inline]
-    fn cipher_for(&self, dir: Direction) -> &ChaCha20Poly1305 {
+    fn cipher_for(&self, dir: DataDirection) -> &ChaCha20Poly1305 {
         match dir {
-            Direction::ClientToServer | Direction::ClientConnectCtrl => &self.c2s,
-            Direction::ServerToClient | Direction::ServerAcceptCtrl => &self.s2c,
+            DataDirection::ClientToServer => &self.c2s,
+            DataDirection::ServerToClient => &self.s2c,
         }
     }
 }
 
 #[inline]
-fn build_nonce(dir: Direction, seq: u64) -> [u8; 12] {
+fn build_nonce(dir: u8, seq: u64) -> [u8; 12] {
     let mut nonce = [0u8; 12];
     let seq_le = seq.to_le_bytes();
     if let Some(first) = nonce.first_mut() {
-        *first = dir as u8;
+        *first = dir;
     }
     if let Some(tail) = nonce.get_mut(4..12) {
         tail.copy_from_slice(&seq_le);
@@ -705,5 +668,77 @@ impl ReplayWindow {
             self.bitmap |= 1u64 << delta;
             Ok(0)
         }
+    }
+}
+
+#[test]
+fn streaming_kdf_matches_v1_transcripts() {
+    let psk = UdpPsk::new([1; 32]);
+    let (client, cookie_nonce, cookie, salt, tag) = ([2; 24], [3; 24], [4; 16], [5; 24], [6; 16]);
+    let epoch = 0x12345678_u64;
+    let hs = HandshakeKeys::derive(&psk, epoch, &client, &cookie_nonce, &cookie);
+    let data = SessionKeys::derive(&psk, &client, &cookie_nonce, &salt, &tag);
+    let hs_transcript = [
+        epoch.to_le_bytes().as_slice(),
+        &client,
+        &cookie_nonce,
+        &cookie,
+    ]
+    .concat();
+    let data_transcript = [client.as_slice(), &cookie_nonce, &salt, &tag].concat();
+    for (context, transcript, id) in [
+        (
+            KDF_CONTEXT_HS_CONN_ID,
+            hs_transcript.as_slice(),
+            hs.hs_conn_id(),
+        ),
+        (
+            KDF_CONTEXT_DATA_CONN_ID,
+            data_transcript.as_slice(),
+            data.conn_id(),
+        ),
+    ] {
+        let hash = blake3::derive_key(context, transcript);
+        assert_eq!(
+            hash.first_chunk::<8>()
+                .copied()
+                .map(u64::from_le_bytes)
+                .map(|v| v | 1),
+            Some(id)
+        );
+    }
+    let hs_material = [
+        psk.as_bytes().as_slice(),
+        &hs_transcript,
+        &hs.hs_conn_id().to_le_bytes(),
+    ]
+    .concat();
+    let data_material = [
+        psk.as_bytes().as_slice(),
+        &data_transcript,
+        &data.conn_id().to_le_bytes(),
+    ]
+    .concat();
+    assert_eq!(
+        hs.accept_base_secret,
+        blake3::derive_key(KDF_CONTEXT_HS_ACCEPT_BASE, &hs_material)
+    );
+    for (cipher, context, material, domain) in [
+        (&hs.c2s_connect, KDF_CONTEXT_HS_C2S, &hs_material, 0x81),
+        (&data.c2s, KDF_CONTEXT_DATA_C2S, &data_material, 1),
+        (&data.s2c, KDF_CONTEXT_DATA_S2C, &data_material, 2),
+    ] {
+        let reference = ChaCha20Poly1305::new(&Key::from(blake3::derive_key(context, material)));
+        let seal = |key: &ChaCha20Poly1305| {
+            key.encrypt_inout_detached(
+                &Nonce::from(build_nonce(domain, 0)),
+                b"v1",
+                InOutBuf::from([7u8; 5].as_mut_slice()),
+            )
+            .ok()
+        };
+        let expected = seal(&reference);
+        assert!(expected.is_some());
+        assert_eq!(seal(cipher), expected);
     }
 }

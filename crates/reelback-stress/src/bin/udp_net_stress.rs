@@ -42,7 +42,8 @@ fn udp_config(allow_migration: bool) -> UdpConfig {
     let base = UdpConfig::default();
     let mut reassembly_budget = base.reassembly_budget;
     reassembly_budget.max_reliable_message_bytes = 512 * 1024;
-    reassembly_budget.max_per_peer_reassembly_bytes = 1024 * 1024;
+    // Include metadata for the smallest PMTU layout of a 512 KiB transfer.
+    reassembly_budget.max_per_peer_reassembly_bytes = 2 * 1024 * 1024;
     reassembly_budget.max_global_reassembly_bytes = 8 * 1024 * 1024;
     UdpConfig {
         max_reliable_message: 512 * 1024,
@@ -668,7 +669,8 @@ fn run_nat_migration(server_ip: IpAddr, udp_port: u16) {
         b"nat-migrate".to_vec(),
         udp_config(true),
         now(),
-    );
+    )
+    .expect("valid UDP auth payload");
     let sid = client.session_id();
     let mut rx_buf = [0u8; 2048];
     let mut evs = Vec::new();

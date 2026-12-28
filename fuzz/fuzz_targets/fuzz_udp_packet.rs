@@ -2,10 +2,10 @@
 
 use libfuzzer_sys::fuzz_target;
 use reelback_core::{PollBudget, SequentialAuthHook, Timestamp, TransportDriver};
-use reelback_udp::crypto::{Direction, SessionKeys};
+use reelback_udp::crypto::{DataDirection, SessionKeys};
 use reelback_udp::wire::{
     AEAD_TAG_BYTES, DATA_HEADER_BYTES, NONCE_ENTROPY_BYTES, TAG_DATA, decode_client_connect,
-    decode_client_hello, decode_cookie_challenge, decode_inner_frames,
+    decode_client_hello, decode_cookie_challenge, decode_inner_frames_bounded,
 };
 use reelback_udp::{UdpClientCore, UdpConfig, UdpPeerAddr, UdpPsk, UdpServerCore};
 
@@ -16,7 +16,7 @@ fn encrypt_c2s_data(keys: &SessionKeys, seq: u64, plaintext: &[u8]) -> Option<Ve
     aad[9..17].copy_from_slice(&seq.to_le_bytes());
     let mut buf = plaintext.to_vec();
     let tag = keys
-        .encrypt_in_place_detached(Direction::ClientToServer, seq, &aad, &mut buf)
+        .encrypt_in_place_detached(DataDirection::ClientToServer, seq, &aad, &mut buf)
         .ok()?;
     let mut out = Vec::with_capacity(DATA_HEADER_BYTES + buf.len() + AEAD_TAG_BYTES);
     out.extend_from_slice(&aad);
@@ -30,7 +30,11 @@ fuzz_target!(|data: &[u8]| {
     let _ = decode_cookie_challenge(data);
     let _ = decode_client_connect(data);
     let mut frames = Vec::new();
-    let _ = decode_inner_frames(data, &mut frames);
+    let _ = decode_inner_frames_bounded(
+        data,
+        usize::from(UdpConfig::default().max_messages_per_packet),
+        &mut frames,
+    );
 
     let psk = UdpPsk::new([0x42u8; 32]);
     let cfg = UdpConfig::default();
@@ -63,7 +67,7 @@ fuzz_target!(|data: &[u8]| {
     // 2. Authenticated session fuzzing: establish one clean 3-way handshake, then inject a
     //    sequence of valid AEAD-encrypted TAG_DATA packets containing fuzzed inner frames so
     //    libFuzzer exercises OrderedStreamReceiver (including part_count upgrade), ReliableSkip,
-    //    LazyFragmentPool, ReliableAck, and UdpCongestionControl end-to-end.
+    //    BulkReceiver, ReliableAck, and UdpCongestionControl end-to-end.
     if data.is_empty() {
         return;
     }
@@ -84,7 +88,8 @@ fuzz_target!(|data: &[u8]| {
         b"fuzz".to_vec(),
         cfg.clone(),
         Timestamp::ZERO,
-    );
+    )
+    .expect("valid UDP auth payload");
 
     let Some(hello) = client.drain_outbound().pop() else {
         return;

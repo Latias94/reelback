@@ -1,0 +1,944 @@
+//! Shared data plane for both roles.
+use super::*;
+use reelback_core::{OutboundSendDisposition, validate_outbound_send};
+
+struct TxPacketBuilder {
+    packet: Vec<u8>,
+    max_len: usize,
+    frames_left: u16,
+    payload_bytes: usize,
+    emitted: [([u32; 64], usize); 2],
+}
+impl TxPacketBuilder {
+    fn new(max_plaintext: usize, frames: u16) -> Self {
+        let mut packet = Vec::with_capacity(DATA_OVERHEAD_BYTES + max_plaintext);
+        packet.resize(DATA_HEADER_BYTES, 0);
+        Self {
+            packet,
+            max_len: DATA_HEADER_BYTES + max_plaintext,
+            frames_left: frames,
+            payload_bytes: 0,
+            emitted: [([0; 64], 0); 2],
+        }
+    }
+    fn remaining(&self) -> usize {
+        if self.frames_left == 0 {
+            0
+        } else {
+            self.max_len.saturating_sub(self.packet.len())
+        }
+    }
+    fn empty(&self) -> bool {
+        self.packet.len() == DATA_HEADER_BYTES
+    }
+    fn append(&mut self, frame: InnerFrame<'_>, size: usize) -> bool {
+        if size > self.remaining() || encode_inner_frame(&frame, &mut self.packet).is_err() {
+            return false;
+        }
+        self.frames_left -= 1;
+        true
+    }
+    fn ack(&mut self, lane: &mut ReliableLaneState, now: Timestamp, piggyback: bool) {
+        if self.remaining() >= INNER_RELIABLE_ACK_BYTES
+            && let Some(frame) = lane.rx.take_ack_frame(now, piggyback)
+        {
+            self.append(frame, INNER_RELIABLE_ACK_BYTES);
+        }
+    }
+    fn reliable(
+        &mut self,
+        lane: &mut ReliableLaneState,
+        bulk: bool,
+        now: Timestamp,
+        rtt: &RttEstimator,
+        cwnd: (usize, bool),
+    ) -> bool {
+        let budget = TxChunkBudget {
+            max_bytes: self.remaining(),
+            cwnd_remaining_bytes: cwnd.0,
+            allow_min_progress: cwnd.1,
+        };
+        let Some((seqs, count)) = self.emitted.get_mut(usize::from(bulk)) else {
+            return false;
+        };
+        let Some(slot) = seqs.get_mut(*count) else {
+            return false;
+        };
+        let Some((seq, bytes)) = lane.tx.emit(now, budget, &mut self.packet, rtt) else {
+            return false;
+        };
+        *slot = seq;
+        *count += 1;
+        self.payload_bytes += bytes;
+        self.frames_left -= 1;
+        true
+    }
+    fn seal(mut self, keys: &SessionKeys, dir: DataDirection, seq: u64) -> Option<Vec<u8>> {
+        let aad = build_data_aad(keys.conn_id(), seq);
+        self.packet
+            .get_mut(..DATA_HEADER_BYTES)?
+            .copy_from_slice(&aad);
+        let plaintext = self.packet.get_mut(DATA_HEADER_BYTES..)?;
+        let tag = keys
+            .encrypt_in_place_detached(dir, seq, &aad, plaintext)
+            .ok()?;
+        self.packet.extend_from_slice(&tag);
+        Some(self.packet)
+    }
+}
+/// Handshake/lifecycle signals extracted while decrypting an authenticated `TAG_DATA` packet.
+#[derive(Debug, Default)]
+pub(super) struct DataPacketOutcome {
+    pub(super) remote_disconnect: Option<DisconnectReason>,
+    pub(super) saw_handshake_confirm: bool,
+    pub(super) auth_accept: Option<PeerId>,
+    pub(super) auth_reject: Option<u16>,
+}
+
+/// Shared encrypted 3-lane session state used by both server and client endpoints.
+pub(super) struct UdpSessionState {
+    peer_budget: ReassemblyLedger,
+    pub(super) session_id: SessionId,
+    pub(super) hs_conn_id: u64,
+    remote_addr: UdpPeerAddr,
+    pub(super) peer_id: Option<PeerId>,
+    pub(super) keys: SessionKeys,
+    tx_dir: DataDirection,
+    rx_dir: DataDirection,
+    tx_seq: u64,
+    pub(super) replay: ReplayWindow,
+    pub(super) limits: PayloadLimits,
+    pub(super) caps: TransportCapabilities,
+    /// Immutable negotiated ceilings. Local path discovery may further reduce TX size.
+    params: UdpTransportParams,
+    max_tx_plaintext: usize,
+    fast_tx: VecDeque<OutboundMessage>,
+    fast_tx_bytes: usize,
+    pub(super) bulk: ReliableLaneState,
+    ordered: ReliableLaneState,
+    rtt: RttEstimator,
+    cc: UdpCongestionControl,
+    bulk_first: bool,
+    fast_first: bool,
+    tx_bytes: u64,
+    rx_bytes: u64,
+    application_drops: u64,
+    pub(super) last_rx_at: Timestamp,
+    last_ping_sent_at: Timestamp,
+    pending_pong: Option<u64>,
+    pub(super) pending_handshake_confirm: bool,
+    pub(super) pending_auth_accept: Option<PeerId>,
+    closed: bool,
+    /// Reusable decryption buffer eliminating per-packet heap allocation on `receive_data_packet`.
+    pub(super) rx_scratch: Vec<u8>,
+}
+
+impl UdpSessionState {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn new(
+        session_id: SessionId,
+        hs_conn_id: u64,
+        remote_addr: UdpPeerAddr,
+        peer_id: Option<PeerId>,
+        keys: SessionKeys,
+        tx_dir: DataDirection,
+        rx_dir: DataDirection,
+        config: &UdpConfig,
+        params: UdpTransportParams,
+        now: Timestamp,
+    ) -> Self {
+        let max_tx_plaintext = usize::from(params.max_datagram_bytes) - DATA_OVERHEAD_BYTES;
+        let limits = config.limits_for(params);
+        let caps = config.capabilities();
+        let make_lane = |lane| {
+            ReliableLaneState::new(
+                lane,
+                config.reliable,
+                limits.max_reliable_message,
+                limits.preferred_bulk_chunk,
+            )
+        };
+        let (bulk, ordered) = (
+            make_lane(Lane::ReliableBulk),
+            make_lane(Lane::ReliableOrdered),
+        );
+        Self {
+            peer_budget: ReassemblyLedger::new(
+                config.reassembly_budget.max_per_peer_reassembly_bytes,
+            ),
+            session_id,
+            hs_conn_id,
+            remote_addr,
+            peer_id,
+            keys,
+            tx_dir,
+            rx_dir,
+            tx_seq: 1,
+            replay: ReplayWindow::new(),
+            limits,
+            caps,
+            params,
+            max_tx_plaintext,
+            fast_tx: VecDeque::new(),
+            fast_tx_bytes: 0,
+            bulk,
+            ordered,
+            rtt: RttEstimator::default(),
+            cc: UdpCongestionControl::new(
+                config.congestion,
+                DATA_OVERHEAD_BYTES.saturating_add(max_tx_plaintext),
+                now,
+            ),
+            bulk_first: false,
+            fast_first: true,
+            tx_bytes: 0,
+            rx_bytes: 0,
+            application_drops: 0,
+            last_rx_at: now,
+            last_ping_sent_at: now,
+            pending_pong: None,
+            pending_handshake_confirm: false,
+            pending_auth_accept: None,
+            closed: false,
+            rx_scratch: Vec::with_capacity(max_tx_plaintext),
+        }
+    }
+
+    pub(super) fn apply_blackhole_mtu_shrink(
+        &mut self,
+        new_wire_datagram_bytes: usize,
+        out_events: &mut VecDeque<TransportEvent>,
+    ) -> bool {
+        let new_pt = new_wire_datagram_bytes
+            .saturating_sub(DATA_OVERHEAD_BYTES)
+            .max(crate::wire::INNER_RELIABLE_CHUNK_HEADER_BYTES + 64);
+        if new_pt >= self.max_tx_plaintext {
+            return false;
+        }
+        let new_unrel = new_pt.saturating_sub(INNER_FAST_HEADER_BYTES);
+        let new_chunk = new_pt
+            .saturating_sub(crate::wire::INNER_RELIABLE_CHUNK_HEADER_BYTES)
+            .max(64);
+        // Atomic pre-validation across both lanes before mutating MTU, CC, limits, or queues.
+        if !self.bulk.tx.can_refragment_for_max_chunk_payload(new_chunk)
+            || !self
+                .ordered
+                .tx
+                .can_refragment_for_max_chunk_payload(new_chunk)
+        {
+            return false;
+        }
+        self.max_tx_plaintext = new_pt;
+        self.cc
+            .set_max_datagram_bytes(DATA_OVERHEAD_BYTES.saturating_add(new_pt));
+        self.bulk.tx.refragment_for_max_chunk_payload(new_chunk);
+        self.ordered.tx.refragment_for_max_chunk_payload(new_chunk);
+        self.limits.max_unreliable_payload = self.limits.max_unreliable_payload.min(new_unrel);
+        self.limits.preferred_bulk_chunk = self.limits.preferred_bulk_chunk.min(new_chunk);
+        // The negotiated message ceiling already fits the minimum path payload.
+        self.limits.revision = self.limits.revision.saturating_add(1);
+
+        // Prune any already-queued Lane 0 datagrams that now exceed the narrowed MTU so
+        // `fast_tx` can never wedge or spin `next_wakeup()`.
+        let max_fast = self.limits.max_unreliable_payload;
+        let mut retained = VecDeque::with_capacity(self.fast_tx.len());
+        while let Some(msg) = self.fast_tx.pop_front() {
+            if msg.payload.len() > max_fast {
+                self.fast_tx_bytes = self.fast_tx_bytes.saturating_sub(msg.payload.len());
+                self.application_drops = self.application_drops.saturating_add(1);
+            } else {
+                retained.push_back(msg);
+            }
+        }
+        self.fast_tx = retained;
+
+        out_events.push_back(TransportEvent::PayloadLimitsChanged {
+            session: self.session_id,
+            limits: self.limits,
+        });
+        true
+    }
+
+    #[inline]
+    fn has_reliable_backlog(&self) -> bool {
+        self.ordered.tx.has_backlog() || self.bulk.tx.has_backlog()
+    }
+
+    #[inline]
+    fn cwnd_budget(&self) -> (usize, bool) {
+        let cwnd = self.cc.cwnd_bytes(self.rtt.srtt_us());
+        let total_unacked = self
+            .ordered
+            .tx
+            .unacked_bytes()
+            .saturating_add(self.bulk.tx.unacked_bytes());
+        (cwnd.saturating_sub(total_unacked), total_unacked == 0)
+    }
+
+    #[inline]
+    fn has_reliable_tx_work(&self, now: Timestamp) -> bool {
+        let (cwnd_rem, allow_min) = self.cwnd_budget();
+        self.ordered
+            .tx
+            .next_tx_wakeup(now, cwnd_rem, allow_min, self.max_tx_plaintext)
+            .is_some_and(|t| t <= now)
+            || self
+                .bulk
+                .tx
+                .next_tx_wakeup(now, cwnd_rem, allow_min, self.max_tx_plaintext)
+                .is_some_and(|t| t <= now)
+    }
+
+    pub(super) fn try_send(
+        &mut self,
+        message: OutboundMessage,
+        config: &UdpConfig,
+        now: Timestamp,
+    ) -> Result<(), RejectedMessage> {
+        if self.closed || self.tx_seq == u64::MAX {
+            return Err(RejectedMessage {
+                message,
+                error: SendError::Closed,
+            });
+        }
+
+        let OutboundSendDisposition::Send(message) =
+            validate_outbound_send(self.limits, message, now)?
+        else {
+            self.application_drops = self.application_drops.saturating_add(1);
+            return Ok(());
+        };
+        match message.lane {
+            Lane::UnreliableFast => {
+                let len = message.payload.len();
+                if self.fast_tx.len() >= config.max_fast_queued_messages
+                    || self.fast_tx_bytes.saturating_add(len) > config.max_fast_queued_bytes
+                {
+                    return Err(RejectedMessage {
+                        message,
+                        error: SendError::WouldBlock,
+                    });
+                }
+                self.fast_tx_bytes = self.fast_tx_bytes.saturating_add(len);
+                self.fast_tx.push_back(message);
+                Ok(())
+            }
+            Lane::ReliableBulk => self.bulk.tx.enqueue(message),
+            Lane::ReliableOrdered => self.ordered.tx.enqueue(message),
+        }
+    }
+
+    /// Decrypts a `TAG_DATA` packet into `self.rx_scratch` with pre-AEAD size & replay gating.
+    pub(super) fn decrypt_into_scratch(
+        &mut self,
+        from: UdpPeerAddr,
+        data: &[u8],
+        config: &UdpConfig,
+    ) -> Option<u64> {
+        if self.closed {
+            return None;
+        }
+        if !config.allow_address_migration && from != self.remote_addr {
+            return None;
+        }
+        if data.len() < DATA_OVERHEAD_BYTES
+            || data.len() > usize::from(self.params.max_datagram_bytes)
+        {
+            return None;
+        }
+        let seq = read_u64_le(data, 9).ok()?;
+        if !self.replay.check(seq) {
+            return None;
+        }
+
+        let ct_end = data.len() - AEAD_TAG_BYTES;
+        let aad = data.get(..DATA_HEADER_BYTES)?;
+        let ciphertext = data.get(DATA_HEADER_BYTES..ct_end)?;
+        let tag = read_array::<AEAD_TAG_BYTES>(data, ct_end).ok()?;
+
+        self.rx_scratch.clear();
+        self.rx_scratch.extend_from_slice(ciphertext);
+        if self
+            .keys
+            .decrypt_in_place_detached(self.rx_dir, seq, aad, &mut self.rx_scratch, &tag)
+            .is_err()
+        {
+            self.rx_scratch.clear();
+            return None;
+        }
+        Some(seq)
+    }
+
+    /// Processes an incoming `TAG_DATA` packet on an established session.
+    pub(super) fn receive_data_packet(
+        &mut self,
+        from: UdpPeerAddr,
+        data: &[u8],
+        now: Timestamp,
+        config: &UdpConfig,
+        out_events: &mut VecDeque<TransportEvent>,
+        global: &mut ReassemblyLedger,
+    ) -> DataPacketOutcome {
+        let mut outcome = DataPacketOutcome::default();
+        let Some(seq) = self.decrypt_into_scratch(from, data, config) else {
+            return outcome;
+        };
+
+        let prev_highest = self.replay.highest_seq();
+        let Ok(_) = self.replay.accept(seq) else {
+            return outcome;
+        };
+        if config.allow_address_migration && seq > prev_highest {
+            self.remote_addr = from;
+        }
+        self.last_rx_at = now;
+        self.cc.on_packet_received(now, data.len());
+
+        let plaintext = core::mem::take(&mut self.rx_scratch);
+        let mut frames = Vec::new();
+        if decode_inner_frames_bounded(
+            &plaintext,
+            usize::from(self.params.max_messages_per_packet),
+            &mut frames,
+        )
+        .is_ok()
+        {
+            self.process_decoded_frames(&frames, now, out_events, &mut outcome, global);
+        }
+        self.rx_scratch = plaintext;
+        outcome
+    }
+
+    /// Processes an incoming `TAG_DATA` packet while the client is still in `ClientPhase::Confirming`.
+    ///
+    /// Ignores early reordered application packets without advancing `self.replay` or buffering
+    /// unbounded early events, guaranteeing a delayed `seq = 1 AuthAccept` is never evicted by the
+    /// 64-packet anti-replay window.
+    pub(super) fn receive_confirming_packet(
+        &mut self,
+        from: UdpPeerAddr,
+        data: &[u8],
+        now: Timestamp,
+        config: &UdpConfig,
+        out_post_connect_events: &mut VecDeque<TransportEvent>,
+        global: &mut ReassemblyLedger,
+    ) -> DataPacketOutcome {
+        let mut outcome = DataPacketOutcome::default();
+        let Some(seq) = self.decrypt_into_scratch(from, data, config) else {
+            return outcome;
+        };
+
+        let plaintext = core::mem::take(&mut self.rx_scratch);
+        let mut frames = Vec::new();
+        if decode_inner_frames_bounded(
+            &plaintext,
+            usize::from(self.params.max_messages_per_packet),
+            &mut frames,
+        )
+        .is_ok()
+        {
+            for &frame in &frames {
+                match frame {
+                    InnerFrame::AuthAccept { peer_id, params } if params == self.params => {
+                        outcome.auth_accept = Some(PeerId(peer_id));
+                    }
+                    InnerFrame::AuthReject(code) => {
+                        outcome.auth_reject = Some(code);
+                    }
+                    InnerFrame::Disconnect(code) => {
+                        outcome.remote_disconnect = Some(DisconnectReason::RemoteClose(code));
+                    }
+                    _ => {}
+                }
+            }
+
+            if outcome.auth_accept.is_some()
+                && outcome.auth_reject.is_none()
+                && self.replay.accept(seq).is_ok()
+            {
+                if config.allow_address_migration {
+                    self.remote_addr = from;
+                }
+                self.last_rx_at = now;
+                self.peer_id = outcome.auth_accept;
+                // Process any piggybacked frames in this same `AuthAccept` packet after applying limits.
+                self.process_decoded_frames(
+                    &frames,
+                    now,
+                    out_post_connect_events,
+                    &mut outcome,
+                    global,
+                );
+            }
+        }
+        self.rx_scratch = plaintext;
+        outcome
+    }
+
+    pub(super) fn process_decoded_frames(
+        &mut self,
+        frames: &[InnerFrame<'_>],
+        now: Timestamp,
+        out_events: &mut VecDeque<TransportEvent>,
+        outcome: &mut DataPacketOutcome,
+        global: &mut ReassemblyLedger,
+    ) {
+        let mut inbound = Vec::new();
+        for &frame in frames {
+            match frame {
+                InnerFrame::FastDatagram(payload) => {
+                    inbound.push(reelback_core::InboundMessage {
+                        session: self.session_id,
+                        lane: Lane::UnreliableFast,
+                        received_at: now,
+                        payload: payload.to_vec(),
+                    });
+                }
+                InnerFrame::ReliableChunk {
+                    lane,
+                    chunk_seq,
+                    msg_id,
+                    part_idx,
+                    part_count,
+                    declared_total_bytes,
+                    data,
+                } => {
+                    let chunk = IncomingChunk {
+                        chunk_seq,
+                        msg_id,
+                        part_idx,
+                        part_count,
+                        declared_total_bytes,
+                        data,
+                    };
+                    match lane {
+                        Lane::ReliableBulk => self.bulk.on_chunk(
+                            self.session_id,
+                            chunk,
+                            now,
+                            &mut inbound,
+                            &mut Credits {
+                                peer: &mut self.peer_budget,
+                                global,
+                            },
+                        ),
+                        Lane::ReliableOrdered => self.ordered.on_chunk(
+                            self.session_id,
+                            chunk,
+                            now,
+                            &mut inbound,
+                            &mut Credits {
+                                peer: &mut self.peer_budget,
+                                global,
+                            },
+                        ),
+                        Lane::UnreliableFast => {}
+                    }
+                }
+                InnerFrame::ReliableAck {
+                    lane,
+                    una,
+                    sack_bits,
+                    echo_seq,
+                } => {
+                    let prog = match lane {
+                        Lane::ReliableBulk => {
+                            self.bulk
+                                .tx
+                                .on_ack(una, sack_bits, echo_seq, now, &mut self.rtt)
+                        }
+                        Lane::ReliableOrdered => {
+                            self.ordered
+                                .tx
+                                .on_ack(una, sack_bits, echo_seq, now, &mut self.rtt)
+                        }
+                        Lane::UnreliableFast => crate::reliable::AckProgress::default(),
+                    };
+                    if prog.acked_bytes > 0 {
+                        self.cc
+                            .on_reliable_acked(now, prog.acked_bytes, prog.max_acked_wire_bytes);
+                    }
+                    if let Some(sample) = prog.rtt_sample_us {
+                        self.cc.on_rtt_sample(
+                            now,
+                            sample,
+                            self.rtt.srtt_us().unwrap_or(sample),
+                            self.has_reliable_backlog(),
+                        );
+                    }
+                }
+                InnerFrame::Ping(ts) => {
+                    self.pending_pong = Some(ts);
+                }
+                InnerFrame::Pong(echo_ts) => {
+                    let sample = now.as_micros().saturating_sub(echo_ts);
+                    self.rtt.observe(sample);
+                    self.cc.on_rtt_sample(
+                        now,
+                        sample,
+                        self.rtt.srtt_us().unwrap_or(sample),
+                        self.has_reliable_backlog(),
+                    );
+                }
+                InnerFrame::Disconnect(code) => {
+                    outcome.remote_disconnect = Some(DisconnectReason::RemoteClose(code));
+                }
+                InnerFrame::HandshakeConfirm => {
+                    if self.rx_dir == DataDirection::ClientToServer {
+                        outcome.saw_handshake_confirm = true;
+                    }
+                }
+                InnerFrame::AuthAccept { peer_id, params } => {
+                    if params == self.params && self.rx_dir == DataDirection::ServerToClient {
+                        outcome.auth_accept = Some(PeerId(peer_id));
+                    }
+                }
+                InnerFrame::AuthReject(code) => {
+                    // Only a server can reject an identity. A client can only close its session.
+                    if self.rx_dir == DataDirection::ServerToClient {
+                        outcome.auth_reject = Some(code);
+                    } else {
+                        outcome.remote_disconnect = Some(DisconnectReason::RemoteClose(code));
+                    }
+                }
+                InnerFrame::ReliableSkip { lane, chunk_seq } => match lane {
+                    Lane::ReliableBulk => self.bulk.rx.on_skip(chunk_seq, now),
+                    Lane::ReliableOrdered => self.ordered.rx.on_skip(chunk_seq, now),
+                    Lane::UnreliableFast => {}
+                },
+            }
+        }
+
+        for msg in inbound {
+            self.rx_bytes = self.rx_bytes.saturating_add(msg.payload.len() as u64);
+            out_events.push_back(TransportEvent::Message(msg));
+        }
+
+        if let Some(code) = outcome.auth_reject {
+            outcome.remote_disconnect = Some(DisconnectReason::AuthRejected(code));
+        }
+        if outcome.remote_disconnect.is_some() {
+            self.closed = true;
+            self.release_reassembly(global);
+        }
+    }
+
+    pub(super) fn send_close(
+        &mut self,
+        reason: DisconnectReason,
+        out_datagrams: &mut OutboundDatagrams,
+    ) {
+        let frame = match reason {
+            DisconnectReason::AuthRejected(code)
+                if self.tx_dir == DataDirection::ServerToClient =>
+            {
+                InnerFrame::AuthReject(code)
+            }
+            DisconnectReason::AuthRejected(code)
+            | DisconnectReason::LocalClose(code)
+            | DisconnectReason::RemoteClose(code)
+            | DisconnectReason::TransportFault(code) => InnerFrame::Disconnect(code),
+            DisconnectReason::TimedOut => InnerFrame::Disconnect(0),
+        };
+        // Close is unacknowledged. Give each copy its own packet sequence before retiring the session.
+        for _ in 0..3 {
+            if !out_datagrams.has_space() {
+                break;
+            }
+            let mut builder = TxPacketBuilder::new(INNER_DISCONNECT_BYTES, 1);
+            if !builder.append(frame, INNER_DISCONNECT_BYTES)
+                || !self.emit_packet(builder, out_datagrams)
+            {
+                break;
+            }
+        }
+    }
+    pub(super) fn release_reassembly(&mut self, global: &mut ReassemblyLedger) {
+        self.peer_budget.close(global);
+    }
+    fn drive_pmtu_and_timers(&mut self, now: Timestamp, events: &mut VecDeque<TransportEvent>) {
+        let srtt = self.rtt.srtt_us();
+        let mut shrink = None;
+        for lane in [&mut self.ordered, &mut self.bulk] {
+            lane.tx.drive_timers(now, |timeout, wire, sent| {
+                if shrink.is_none() {
+                    shrink = self
+                        .cc
+                        .on_reliable_retransmit(now, srtt, timeout, wire, sent);
+                }
+            });
+        }
+        if let Some(mtu) = shrink {
+            self.apply_blackhole_mtu_shrink(mtu, events);
+        }
+        self.cc
+            .accumulate_tokens(now, self.has_reliable_tx_work(now));
+    }
+    pub(super) fn flush(
+        &mut self,
+        now: Timestamp,
+        config: &UdpConfig,
+        out_datagrams: &mut OutboundDatagrams,
+        out_events: &mut VecDeque<TransportEvent>,
+    ) {
+        if self.closed {
+            return;
+        }
+        self.drive_pmtu_and_timers(now, out_events);
+        for _ in 0..config.max_packets_per_flush.max(1) {
+            if out_datagrams.blocked || !out_datagrams.has_space() || self.tx_seq == u64::MAX {
+                break;
+            }
+            let mut builder =
+                TxPacketBuilder::new(self.max_tx_plaintext, self.params.max_messages_per_packet);
+            self.pack_packet(&mut builder, now, config);
+            if builder.empty() {
+                break;
+            }
+            let emitted = builder.emitted;
+            let bytes = builder.payload_bytes;
+            let wire_len = builder.packet.len() + AEAD_TAG_BYTES;
+            if !self.emit_packet(builder, out_datagrams) {
+                self.closed = true;
+                break;
+            }
+            self.tx_bytes = self.tx_bytes.saturating_add(bytes as u64);
+            if emitted.iter().any(|(_, n)| *n > 0) {
+                self.cc.on_paced_packet_sent(now, wire_len);
+            } else {
+                self.cc.record_wire_bytes(now, wire_len);
+            }
+            for (lane, (seqs, n)) in [&mut self.ordered, &mut self.bulk].into_iter().zip(emitted) {
+                lane.tx
+                    .record_tx_packet_wire_bytes(seqs.get(..n).unwrap_or_default(), wire_len);
+            }
+        }
+    }
+    fn pack_packet(&mut self, b: &mut TxPacketBuilder, now: Timestamp, config: &UdpConfig) {
+        if self.pending_handshake_confirm
+            && b.append(InnerFrame::HandshakeConfirm, INNER_HANDSHAKE_CONFIRM_BYTES)
+        {
+            self.pending_handshake_confirm = false;
+        }
+        if let Some(pid) = self.pending_auth_accept
+            && b.append(
+                InnerFrame::AuthAccept {
+                    peer_id: pid.0,
+                    params: self.params,
+                },
+                INNER_AUTH_ACCEPT_BYTES,
+            )
+        {
+            self.pending_auth_accept = None;
+        }
+        if let Some(ts) = self.pending_pong
+            && b.append(InnerFrame::Pong(ts), INNER_PING_PONG_BYTES)
+        {
+            self.pending_pong = None;
+        }
+        if config.keepalive_interval_us > 0
+            && now.saturating_sub(self.last_ping_sent_at) >= config.keepalive_interval_us
+            && b.append(InnerFrame::Ping(now.as_micros()), INNER_PING_PONG_BYTES)
+        {
+            self.last_ping_sent_at = now;
+        }
+        // Due ACKs are control traffic. Delayed ACKs may use leftover space below.
+        b.ack(&mut self.ordered, now, false);
+        b.ack(&mut self.bulk, now, false);
+        let paced = self.cc.can_send_paced();
+        let fast_first = self.fast_first || !paced;
+        let bulk_first = self.bulk_first;
+        let mut first_reliable = true;
+        while b.frames_left > 0 {
+            let before = b.frames_left;
+            if fast_first && self.pack_fast(b, now) && paced && self.has_reliable_tx_work(now) {
+                self.fast_first = false;
+            }
+            if paced {
+                for bulk in [bulk_first, !bulk_first] {
+                    let cwnd = self.cwnd_budget();
+                    let lane = if bulk {
+                        &mut self.bulk
+                    } else {
+                        &mut self.ordered
+                    };
+                    if b.reliable(lane, bulk, now, &self.rtt, cwnd) && first_reliable {
+                        self.bulk_first = !bulk;
+                        first_reliable = false;
+                        if !fast_first && self.fast_tx.iter().any(|m| !m.is_expired(now)) {
+                            self.fast_first = true;
+                        }
+                    }
+                }
+            }
+            if !fast_first {
+                self.pack_fast(b, now);
+            }
+            if before == b.frames_left {
+                break;
+            }
+        }
+        if !b.empty() {
+            b.ack(&mut self.ordered, now, true);
+            b.ack(&mut self.bulk, now, true);
+        }
+    }
+    fn pack_fast(&mut self, b: &mut TxPacketBuilder, now: Timestamp) -> bool {
+        while let Some(msg) = self.fast_tx.front() {
+            let len = msg.payload.len();
+            let expired = msg.is_expired(now);
+            if !expired
+                && !b.append(
+                    InnerFrame::FastDatagram(&msg.payload),
+                    INNER_FAST_HEADER_BYTES + len,
+                )
+            {
+                return false;
+            }
+            self.fast_tx_bytes = self.fast_tx_bytes.saturating_sub(len);
+            self.fast_tx.pop_front();
+            if expired {
+                self.application_drops = self.application_drops.saturating_add(1);
+                continue;
+            }
+            b.payload_bytes += len;
+            return true;
+        }
+        false
+    }
+    fn emit_packet(&mut self, b: TxPacketBuilder, out: &mut OutboundDatagrams) -> bool {
+        let Some(next) = self.tx_seq.checked_add(1) else {
+            return false;
+        };
+        let Some(payload) = b.seal(&self.keys, self.tx_dir, self.tx_seq) else {
+            return false;
+        };
+        self.tx_seq = next;
+        out.push_back(UdpDatagram {
+            peer: self.remote_addr,
+            payload,
+        });
+        true
+    }
+    pub(super) fn next_wakeup(&self, now: Timestamp, config: &UdpConfig) -> Option<Timestamp> {
+        if self.closed {
+            return None;
+        }
+        let mut earliest: Option<Timestamp> = None;
+        let mut consider = |ts: Timestamp| {
+            earliest = Some(match earliest {
+                Some(cur) if cur < ts => cur,
+                _ => ts,
+            });
+        };
+        if !self.fast_tx.is_empty()
+            || self.pending_pong.is_some()
+            || self.pending_handshake_confirm
+            || self.pending_auth_accept.is_some()
+        {
+            consider(now);
+        }
+        if let Some(ts) = self.ordered.rx.next_ack_wakeup(now) {
+            consider(ts);
+        }
+        if let Some(ts) = self.bulk.rx.next_ack_wakeup(now) {
+            consider(ts);
+        }
+        let pace_wake = self.cc.next_pacing_wakeup(now);
+        let (cwnd_rem, allow_min) = self.cwnd_budget();
+        for tx_ts in [
+            self.ordered
+                .tx
+                .next_tx_wakeup(now, cwnd_rem, allow_min, self.max_tx_plaintext),
+            self.bulk
+                .tx
+                .next_tx_wakeup(now, cwnd_rem, allow_min, self.max_tx_plaintext),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            // Spin-free pacing: if reliable TX is ready now but token bucket is negative, schedule
+            // the exact microsecond wakeup when tokens refill.
+            if tx_ts <= now {
+                if let Some(pw) = pace_wake {
+                    consider(pw);
+                } else {
+                    consider(now);
+                }
+            } else {
+                consider(tx_ts);
+            }
+        }
+        if config.keepalive_interval_us > 0 {
+            consider(
+                self.last_ping_sent_at
+                    .saturating_add_micros(config.keepalive_interval_us),
+            );
+        }
+        if config.idle_timeout_us > 0 {
+            consider(
+                self.last_rx_at
+                    .saturating_add_micros(config.idle_timeout_us),
+            );
+        }
+        earliest
+    }
+
+    pub(super) fn telemetry(&self, now: Timestamp) -> TransportTelemetry {
+        TransportTelemetry {
+            sampled_at: now,
+            smoothed_rtt_us: self.rtt.srtt_us(),
+            jitter_us: self.rtt.jitter_us(),
+            packet_loss_ppm: None,
+            max_consecutive_lost_run: self.replay.longest_gap(),
+            tx_bytes: self.tx_bytes,
+            rx_bytes: self.rx_bytes,
+            application_drops: self.application_drops,
+            estimated_bandwidth_bps: self.cc.estimated_bandwidth_bps(),
+            acked_bandwidth_bps: self.cc.acked_bandwidth_bps(now),
+            queue_delay_us: self.cc.queue_delay_us(),
+            lanes: [
+                LaneTelemetry {
+                    queued_messages: self.fast_tx.len(),
+                    queued_bytes: self.fast_tx_bytes,
+                    unacked_bytes: None,
+                    software_retransmits: 0,
+                },
+                self.bulk.tx.telemetry(),
+                self.ordered.tx.telemetry(),
+            ],
+        }
+    }
+}
+
+#[inline]
+fn build_data_aad(conn_id: u64, seq: u64) -> [u8; DATA_HEADER_BYTES] {
+    let mut aad = [0u8; DATA_HEADER_BYTES];
+    if let Some(t) = aad.first_mut() {
+        *t = TAG_DATA;
+    }
+    if let Some(cid) = aad.get_mut(1..9) {
+        cid.copy_from_slice(&conn_id.to_le_bytes());
+    }
+    if let Some(sq) = aad.get_mut(9..17) {
+        sq.copy_from_slice(&seq.to_le_bytes());
+    }
+    aad
+}
+
+pub(super) fn encrypt_small_data_packet(
+    keys: &SessionKeys,
+    dir: DataDirection,
+    seq: u64,
+    plaintext: &mut [u8],
+) -> Option<Vec<u8>> {
+    let aad = build_data_aad(keys.conn_id(), seq);
+    let tag = keys
+        .encrypt_in_place_detached(dir, seq, &aad, plaintext)
+        .ok()?;
+    let mut packet = Vec::with_capacity(DATA_HEADER_BYTES + plaintext.len() + AEAD_TAG_BYTES);
+    packet.extend_from_slice(&aad);
+    packet.extend_from_slice(plaintext);
+    packet.extend_from_slice(&tag);
+    Some(packet)
+}
