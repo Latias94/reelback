@@ -6,8 +6,8 @@ use crate::{BaryxDim, BaryxError, BaryxHost, BaryxSnapshot, ReconcileKinematics}
 #[cfg(any(feature = "character", feature = "vehicle"))]
 use crate::{NonDestructiveOutcome, host::map_reconcile_outcome};
 use baryx_3d::{
-    BodyDesc3d, BodyId, BodyPose3d, CustomConstraintRegistry3d, DigestMode, PhysicsError, Quat,
-    Vec3, World3d, World3dSnapshot,
+    BodyDesc3d, BodyId, BodyPose3d, BodyType, CustomConstraintRegistry3d, DigestMode, PhysicsError,
+    Quat, Vec3, World3d, World3dSnapshot,
 };
 use verim::fp_guard::DeterministicFpGuard;
 
@@ -141,8 +141,16 @@ impl Hooks<Dim3d> for Dim3d {
 // for tight overlaps without advancing the solver or mutating the contact cache.
 fn validate_awake_pairs(world: &World3d, mut remaining: usize) -> Result<(), PhysicsError> {
     use alloc::{collections::BTreeSet, vec::Vec};
-    use baryx_3d::{QueryFilter3d, Transform3, WorldPos3};
+    use baryx_3d::{QueryFilter3d, Shape3d, Transform3, WorldPos3};
 
+    // Baryx plane_pairs requires a dynamic body or a sensor on either side.
+    // Collect planes first because a query can hit a shape later in visit order.
+    let mut solid_planes = BTreeSet::new();
+    world.visit_shapes(|id, _, desc| {
+        if !desc.is_sensor && matches!(desc.shape.baked(), Shape3d::HalfSpace(_)) {
+            solid_planes.insert(id);
+        }
+    });
     let mut visited = BTreeSet::new();
     let mut hits = Vec::new();
     let mut result = Ok(());
@@ -167,9 +175,12 @@ fn validate_awake_pairs(world: &World3d, mut remaining: usize) -> Result<(), Phy
         if result.is_ok() {
             // An awake-awake pair is returned twice, an awake-static pair once.
             visited.insert(id);
+            let skip_solid_planes =
+                !desc.is_sensor && world.body_type(body) != Some(BodyType::Dynamic);
             let new_pairs = hits
                 .iter()
                 .filter(|other| !visited.contains(*other))
+                .filter(|other| !skip_solid_planes || !solid_planes.contains(*other))
                 .count();
             if new_pairs > remaining {
                 result = Err(PhysicsError::InvalidParameter);
@@ -192,7 +203,11 @@ impl<D: BaryxSimDriver<Dim3d, E>, E: BaryxRollbackExtra<Vec3>> BaryxHost3d<D, E>
         self.reserved_parity = Some(parity);
         Ok(())
     }
-    /// Correct a registered chassis and wheels using the active host policy.
+    /// Correct a registered chassis and wheels using [`Self::reconcile_policy`].
+    /// Supply `pose` in local-origin `Vec3` coordinates. After an origin shift,
+    /// convert global positions to the current local origin before calling.
+    /// Vehicle corrections bypass entity deadband thresholds. The host's
+    /// teleport escalation policy still applies.
     #[cfg(feature = "vehicle")]
     pub fn reconcile_vehicle(
         &mut self,
@@ -203,9 +218,18 @@ impl<D: BaryxSimDriver<Dim3d, E>, E: BaryxRollbackExtra<Vec3>> BaryxHost3d<D, E>
         wheels: &[baryx_vehicle::WheelCorrection3d],
     ) -> Result<NonDestructiveOutcome, BaryxError> {
         let _guard = DeterministicFpGuard::enter();
+        let chassis = vehicle.chassis();
+        if !self
+            .world
+            .is_body_enabled(chassis)
+            .ok_or(BaryxError::UnknownBody(chassis))?
+            || self.world.body_type(chassis) == Some(BodyType::Static)
+            || self.is_body_quarantined(chassis)
+        {
+            return Ok(NonDestructiveOutcome::SkippedDisabledOrStatic);
+        }
         let policy = self.reconcile_policy();
         let result = run_world_tx::<Dim3d, _, _>(&mut self.world, self.reserved_parity, |world| {
-            let chassis = vehicle.chassis();
             let was_awake = world.is_body_awake(chassis) == Some(true);
             let outcome = vehicle.reconcile_state(world, pose, lin_vel, ang_vel, wheels, policy)?;
             // Registered wheels are a world extension, so abort restores both

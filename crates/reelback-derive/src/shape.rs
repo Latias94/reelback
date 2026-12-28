@@ -1,4 +1,4 @@
-use proc_macro2::TokenStream;
+use proc_macro2::{Ident, Span, TokenStream};
 use quote::quote;
 use syn::{Expr, GenericArgument, Lit, PathArguments, Type};
 
@@ -80,8 +80,9 @@ fn option_arguments(ty: &Type) -> Option<&PathArguments> {
     }
 }
 
-/// Scalar snippets read at `__reelback_offset` and encode `__reelback_value`.
+/// Scalar snippets read at `__reelback_offset` and encode the supplied binding.
 pub(super) struct ScalarCodec {
+    pub binding: Ident,
     pub width: usize,
     pub kind: TokenStream,
     pub encode: TokenStream,
@@ -100,6 +101,7 @@ impl ParsedField<'_> {
         cursor: &mut usize,
     ) -> (TokenStream, TokenStream) {
         let ScalarCodec {
+            binding,
             width,
             kind,
             encode,
@@ -129,7 +131,7 @@ impl ParsedField<'_> {
                 (
                     quote! {{
                         let __reelback_offset = #start;
-                        let __reelback_value = self.#ident;
+                        let #binding = self.#ident;
                         #encode
                     }},
                     quote! {{
@@ -139,14 +141,15 @@ impl ParsedField<'_> {
                 )
             }
             Shape::Array(len) => {
+                let index = Ident::new("__reelback_array_index", Span::mixed_site());
                 descriptors.extend((0..len).map(|i| desc(&self.shape.field_name(name, i))));
                 *cursor += len * width;
                 let offsets = (0..len).map(|i| start + i * width);
                 let ty = self.value_type;
                 (
                     quote! {
-                        for (__i, __reelback_value) in self.#ident.iter().copied().enumerate() {
-                            let __reelback_offset = #start + __i * #width;
+                        for (#index, #binding) in self.#ident.iter().copied().enumerate() {
+                            let __reelback_offset = #start + #index * #width;
                             #encode
                         }
                     },
@@ -175,7 +178,7 @@ impl ParsedField<'_> {
                     quote! {{
                         #wire::shadow_codec::encode_bool(__reelback_words, #start, self.#ident.is_some())?;
                         let __reelback_offset = #value_offset;
-                        if let ::core::option::Option::Some(__reelback_value) = self.#ident {
+                        if let ::core::option::Option::Some(#binding) = self.#ident {
                             #encode
                         } else {
                             __reelback_words.get_mut(#value_offset..#end)

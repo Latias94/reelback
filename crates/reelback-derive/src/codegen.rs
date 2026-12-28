@@ -1,5 +1,5 @@
 use super::*;
-use proc_macro2::TokenStream as TokenStream2;
+use proc_macro2::{Span, TokenStream as TokenStream2};
 use quote::{format_ident, quote};
 use syn::Path;
 pub(super) fn expand_replicate(ast: &DeriveInput) -> syn::Result<TokenStream2> {
@@ -15,6 +15,9 @@ pub(super) fn expand_replicate(ast: &DeriveInput) -> syn::Result<TokenStream2> {
 
     let mut names = std::collections::BTreeSet::new();
     let mut word_cursor: usize = 0;
+    // Mixed-site hygiene covers locals, but bare patterns also resolve module
+    // constants. Use dedicated names for the generated bindings as well.
+    let val = Ident::new("__reelback_applied_field", Span::mixed_site());
 
     for (field_idx, pf) in parsed_fields.iter().enumerate() {
         let ident = &pf.ident;
@@ -27,10 +30,7 @@ pub(super) fn expand_replicate(ast: &DeriveInput) -> syn::Result<TokenStream2> {
                 ));
             }
         }
-        let tmp_ident = Ident::new(
-            &format!("__reelback_f{field_idx}"),
-            proc_macro2::Span::mixed_site(),
-        );
+        let tmp_ident = Ident::new(&format!("__reelback_f{field_idx}"), Span::mixed_site());
         let mut view_expr = quote!(#wire_crate::ViewMask::NONE);
         for part in pf.view.split('|').map(str::trim) {
             let mask = match part {
@@ -70,8 +70,8 @@ pub(super) fn expand_replicate(ast: &DeriveInput) -> syn::Result<TokenStream2> {
             };
         });
         apply_commit_stmts.push(quote! {
-            if let ::core::option::Option::Some(__val) = #tmp_ident {
-                self.#ident = __val;
+            if let ::core::option::Option::Some(#val) = #tmp_ident {
+                self.#ident = #val;
             }
         });
         field_inits.push(quote!(#ident: #tmp_ident));
@@ -85,10 +85,9 @@ pub(super) fn expand_replicate(ast: &DeriveInput) -> syn::Result<TokenStream2> {
             impl #wire_crate::ReplicateShadow for #struct_ident {
                 fn component_schema() -> ::core::result::Result<#wire_crate::ComponentSchema, #wire_crate::EncodeError> {
                     #( #const_asserts )*
-                    static __REELBACK_SCHEMA_FIELDS: &[#wire_crate::FieldDesc] = &[
-                        #( #desc_tokens ),*
-                    ];
-                    #wire_crate::ComponentSchema::new(#schema_name, #schema_version, __REELBACK_SCHEMA_FIELDS)
+                    #wire_crate::ComponentSchema::new(
+                        #schema_name, #schema_version, const { &[ #( #desc_tokens ),* ] }
+                    )
                 }
 
                 fn word_count() -> ::core::result::Result<::core::primitive::usize, #wire_crate::EncodeError> {
@@ -143,7 +142,8 @@ impl ParsedField<'_> {
     ) -> shape::ScalarCodec {
         let value_type = self.value_type;
 
-        let mut value = quote!(__reelback_value);
+        let binding = Ident::new("__reelback_encode_value", Span::mixed_site());
+        let mut value = quote!(#binding);
         let (name, width, kind, args) = match &self.kind {
             ParsedFieldKind::Bool => ("bool", 1, quote!(Bool), quote!()),
             ParsedFieldKind::BoundedU32 { min, max } => (
@@ -191,14 +191,14 @@ impl ParsedField<'_> {
             ParsedFieldKind::EnumU32 { max, .. } => {
                 let limit = if let Some(max) = max {
                     value = quote!({
-                        let __reelback_raw = <#value_type as ::core::convert::Into<::core::primitive::u32>>::into(__reelback_value);
+                        let __reelback_raw = <#value_type as ::core::convert::Into<::core::primitive::u32>>::into(#binding);
                         <#value_type as ::core::convert::TryFrom<::core::primitive::u32>>::try_from(__reelback_raw)
                             .map_err(|_| #wire_crate::EncodeError::ValueOutOfRange)?;
                         __reelback_raw
                     });
                     quote!(#max)
                 } else {
-                    value = quote!(<#value_type as #wire_crate::ReplicatedEnum>::to_wire(__reelback_value));
+                    value = quote!(<#value_type as #wire_crate::ReplicatedEnum>::to_wire(#binding));
                     const_asserts.push(quote! {
                         const { ::core::assert!(
                             <#value_type as #wire_crate::ReplicatedEnum>::VARIANT_NAMES.len() as ::core::primitive::u64
@@ -229,6 +229,7 @@ impl ParsedField<'_> {
             _ => raw,
         };
         shape::ScalarCodec {
+            binding,
             width,
             kind,
             encode,
