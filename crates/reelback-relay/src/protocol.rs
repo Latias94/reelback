@@ -18,6 +18,12 @@ use reelback_wire::{ByteReader, DecodeError, decode_sim_f32, encode_sim_f32};
 /// Maximum application state payload inside one Mode C `StateUpdate` packet (`1024` bytes).
 pub const MAX_RELAY_STATE_PAYLOAD: usize = 1024;
 
+const SNAPSHOT_HEADER: usize = 34;
+const SAMPLE_HEADER: usize = 22;
+const SOURCE_GRANT: usize = 16;
+// A retained sample can become historical at any later authority handover.
+pub(crate) const MAX_SNAPSHOT_OVERHEAD: usize = SNAPSHOT_HEADER + SAMPLE_HEADER + SOURCE_GRANT;
+
 const TAG_REGISTER_ENTITY: u8 = 0x01;
 const TAG_AUTHORITY_GRANT: u8 = 0x02;
 const TAG_REQUEST_GUEST_LEASE: u8 = 0x03;
@@ -292,10 +298,15 @@ pub(crate) fn encode_snapshot(
     latest: Option<&RelayStateSample>,
 ) -> Result<Vec<u8>, RelayError> {
     let mut out = Vec::with_capacity(
-        34 + latest.map_or(0, |s| {
-            let source_bytes = if s.binding == binding { 0 } else { 16 };
-            22 + source_bytes + s.payload.len().min(MAX_RELAY_STATE_PAYLOAD)
-        }),
+        SNAPSHOT_HEADER
+            + latest.map_or(0, |s| {
+                let source_bytes = if s.binding == binding {
+                    0
+                } else {
+                    SOURCE_GRANT
+                };
+                SAMPLE_HEADER + source_bytes + s.payload.len().min(MAX_RELAY_STATE_PAYLOAD)
+            }),
     );
     out.push(TAG_ENTITY_SNAPSHOT);
     push_entity(&mut out, binding.entity);

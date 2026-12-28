@@ -493,29 +493,29 @@ struct EntityRecord {
     latest_state: Option<RelayStateSample>,
 }
 
-struct BoundedTombstoneMap {
-    epochs: BTreeMap<EntityKey, u32>,
+struct BoundedTombstones {
+    keys: BTreeSet<EntityKey>,
     order: VecDeque<EntityKey>,
     capacity: usize,
 }
 
-impl BoundedTombstoneMap {
+impl BoundedTombstones {
     fn new(capacity: usize) -> Self {
         Self {
-            epochs: BTreeMap::new(),
+            keys: BTreeSet::new(),
             order: VecDeque::new(),
             capacity,
         }
     }
 
-    fn retire(&mut self, binding: AuthorityBinding) {
+    fn retire(&mut self, entity: EntityKey) {
         if self.order.len() >= self.capacity
             && let Some(oldest) = self.order.pop_front()
         {
-            self.epochs.remove(&oldest);
+            self.keys.remove(&oldest);
         }
-        self.order.push_back(binding.entity);
-        self.epochs.insert(binding.entity, binding.authority_epoch);
+        self.order.push_back(entity);
+        self.keys.insert(entity);
     }
 }
 
@@ -527,7 +527,7 @@ pub struct RelayAuthorityTable {
     entities: BTreeMap<EntityKey, EntityRecord>,
     cached_bytes: usize,
     pulls: BTreeMap<EntityKey, VecDeque<CollaboratorPull>>,
-    tombstones: BoundedTombstoneMap,
+    tombstones: BoundedTombstones,
 }
 
 impl RelayAuthorityTable {
@@ -549,7 +549,7 @@ impl RelayAuthorityTable {
             entities: BTreeMap::new(),
             cached_bytes: 0,
             pulls: BTreeMap::new(),
-            tombstones: BoundedTombstoneMap::new(config.max_entities.saturating_mul(2)),
+            tombstones: BoundedTombstones::new(config.max_entities.saturating_mul(2)),
         })
     }
 
@@ -731,11 +731,16 @@ impl RelayAuthorityTable {
     /// Whether this incarnation is among the last twice max_entities despawns.
     #[must_use]
     pub fn is_despawned(&self, entity: EntityKey) -> bool {
-        self.retired_epoch(entity).is_some()
+        self.tombstones.keys.contains(&entity)
     }
 
-    pub(crate) fn retired_epoch(&self, entity: EntityKey) -> Option<u32> {
-        self.tombstones.epochs.get(&entity).copied()
+    pub(crate) fn cached_states_fit(&self, payload_limit: usize) -> bool {
+        self.entities.values().all(|record| {
+            record
+                .latest_state
+                .as_ref()
+                .is_none_or(|s| s.payload.len() <= payload_limit)
+        })
     }
 
     pub(crate) fn next_entity(&self, after: Option<EntityKey>) -> Option<EntityKey> {
@@ -773,7 +778,7 @@ impl RelayAuthorityTable {
             self.cached_bytes -= state.payload.len();
         }
         self.pulls.remove(&entity);
-        self.tombstones.retire(binding);
+        self.tombstones.retire(entity);
         Ok(UnregisterOutcome { binding })
     }
 
@@ -1105,12 +1110,19 @@ impl RelayAuthorityTable {
         &mut self,
         elapsed_ticks: u64,
     ) -> Vec<OwnerPullBatch> {
+        self.collect_eligible_pulls(elapsed_ticks, |_| true)
+    }
+
+    pub(crate) fn collect_eligible_pulls(
+        &mut self,
+        elapsed_ticks: u64,
+        eligible: impl Fn(PeerId) -> bool,
+    ) -> Vec<OwnerPullBatch> {
         if self.barrier.is_active() || self.pulls.is_empty() || elapsed_ticks == 0 {
             return Vec::new();
         }
         let Ok(step_u16) = u16::try_from(elapsed_ticks) else {
-            // Even a maximum-TTL pull expired before the target tick.
-            self.pulls.clear();
+            self.decay_eligible_pulls(elapsed_ticks, eligible);
             return Vec::new();
         };
         let entities: Vec<EntityKey> = self.pulls.keys().copied().collect();
@@ -1120,6 +1132,9 @@ impl RelayAuthorityTable {
                 self.pulls.remove(&entity);
                 continue;
             };
+            if !eligible(owner) {
+                continue;
+            }
             if let Ok(Some((pull_xyz, ttl_ticks))) =
                 self.consume_entity_pulls_inner(entity, step_u16)
             {
@@ -1138,14 +1153,26 @@ impl RelayAuthorityTable {
     /// relay servers when skipping forward across idle ticks BEFORE ingesting new pulls submitted
     /// at the new `sim_tick`).
     pub fn decay_pulls_without_emit(&mut self, elapsed_ticks: u64) {
+        self.decay_eligible_pulls(elapsed_ticks, |_| true);
+    }
+
+    pub(crate) fn decay_eligible_pulls(
+        &mut self,
+        elapsed_ticks: u64,
+        eligible: impl Fn(PeerId) -> bool,
+    ) {
         if self.barrier.is_active() || self.pulls.is_empty() || elapsed_ticks == 0 {
             return;
         }
-        let Ok(step_u16) = u16::try_from(elapsed_ticks) else {
-            self.pulls.clear();
-            return;
-        };
-        self.pulls.retain(|_, list| {
+        let step_u16 = u16::try_from(elapsed_ticks).unwrap_or(u16::MAX);
+        self.pulls.retain(|entity, list| {
+            if self
+                .entities
+                .get(entity)
+                .is_some_and(|record| !eligible(record.lease.binding.owner))
+            {
+                return true;
+            }
             for p in list.iter_mut() {
                 p.remaining_ttl = p.remaining_ttl.saturating_sub(step_u16);
             }

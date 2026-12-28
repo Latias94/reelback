@@ -11,8 +11,8 @@ use reelback_core::{
 use verim::fp_guard::DeterministicFpGuard;
 
 use crate::metadata::{
-    Deadbands, Metadata, ReconcileAbort, TxError, compose_state_digest, finish_reconcile,
-    validate_bindings, verify_step_index, verim_parity_digest,
+    Deadbands, Metadata, TxError, compose_state_digest, finish_reconcile, validate_bindings,
+    verify_step_index, verim_parity_digest,
 };
 use crate::origin::{
     BaryxError, DEFAULT_MAX_CHECKPOINT_ENVELOPE_BYTES, EnvelopeEncodeInputs,
@@ -170,7 +170,7 @@ pub struct BaryxHost<
     dt: f32,
     host_id: u64,
     meta: Metadata,
-    deadbands: Deadbands,
+    pub(crate) deadbands: Deadbands,
     binary_limits: BinaryLimits,
     max_envelope_bytes: usize,
     reconcile_policy: ReconcilePolicy,
@@ -697,9 +697,7 @@ impl<Dim: BaryxDim, D: BaryxSimDriver<Dim, E>, E: BaryxRollbackExtra<Dim::ShiftD
         let result = run_world_tx::<Dim, _, _>(&mut self.world, self.reserved_parity, |world| {
             let outcome = world.reconcile(id, correction, step_policy)?;
             // Baryx normalizes again, which can move a rotation across the threshold.
-            if db.escalate && matches!(outcome, ReconcileOutcome::Teleported) {
-                return Err(ReconcileAbort::Teleport);
-            }
+            db.check_outcome(outcome)?;
             let sleep_changed =
                 is_dynamic && world.is_body_awake(id) == Some(target.authoritative_sleeping);
             if sleep_changed {
@@ -760,14 +758,16 @@ impl<Dim: BaryxDim, D: BaryxSimDriver<Dim, E>, E: BaryxRollbackExtra<Dim::ShiftD
         let decoded = decode_adapter_envelope(Dim::MAGIC, bytes, self.max_envelope_bytes)?;
         let registry = self.constraint_registry()?;
         let limits = self.binary_limits;
+        let parity = self.reserved_parity;
         self.with_extra_transaction(|world, extra| {
             world.decode(decoded.world_bytes, &registry, limits)?;
             validate_bindings(&decoded.entities, &decoded.quarantine, |id| {
                 (world.is_body_enabled(id), world.body_user_data(id))
             })
             .map_err(|_| BaryxError::MalformedCheckpointFrame)?;
-            extra.decode(decoded.extra_bytes)?;
             Dim::sync(world)?;
+            Dim::validate_checkpoint_capacity(world, parity)?;
+            extra.decode(decoded.extra_bytes)?;
             Ok(())
         })?;
         self.meta.commit_decoded_envelope(decoded);
