@@ -1,6 +1,6 @@
 //! Active QUIC session lifecycle and lane tasks.
 use super::*;
-use crate::protocol::{
+use crate::{
     DATAGRAM_TAG_PING, DATAGRAM_TAG_PONG, DecodedDatagram, FRAME_TAG_DATA,
     FRAME_TAG_HANDSHAKE_REJECT, HandshakeResponse, decode_datagram, decode_handshake_response,
     encode_datagram_data, encode_handshake_reject, encode_keepalive_datagram, encode_stream_frame,
@@ -43,7 +43,7 @@ impl Drop for CloseConnOnDrop {
 
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn run_active_session(
-    ready: queue::ControlPermit,
+    ready: ControlPermit<SessionHandle>,
     conn: Arc<Connection>,
     mut conn_guard: CloseConnOnDrop,
     session_id: SessionId,
@@ -64,12 +64,15 @@ pub(super) async fn run_active_session(
         .max_unreliable_payload
         .min(config.max_inbound_bytes)
         .min(config.max_outbound_bytes_per_session);
-    let mut caps = config.capabilities();
-    caps.unreliable = unreliable_capability(limits);
-
+    let caps = config.capabilities();
+    let mtu = Arc::new(PathMtu {
+        limits_state: Mutex::new(limits),
+        max_fast_bytes: config
+            .max_inbound_bytes
+            .min(config.max_outbound_bytes_per_session),
+    });
     let stats = Arc::new(SharedSessionStats::new(
-        limits,
-        config,
+        config.max_outbound_bytes_per_session,
         event_tx.clock.clone(),
     ));
     stats.store_rtt(conn.rtt());
@@ -101,12 +104,10 @@ pub(super) async fn run_active_session(
         lane2_tx,
         close_tx,
         capabilities: caps,
-        limits,
+        preferred_bulk_chunk: config.preferred_bulk_chunk,
         stats: Arc::clone(&stats),
-        connected: true,
-        terminal_pending: false,
     };
-    ready.send(InternalEvent::SessionReady {
+    let _ = ready.send(InternalEvent::SessionReady {
         session: session_id,
         handle,
         limits,
@@ -121,6 +122,7 @@ pub(super) async fn run_active_session(
     {
         let c = Arc::clone(&conn);
         let st = Arc::clone(&stats);
+        let mtu = mtu.clone();
         let ev_tx = event_tx.clone();
         sub_tasks.spawn_on(
             async move {
@@ -132,10 +134,10 @@ pub(super) async fn run_active_session(
                     let wire = encode_datagram_data(&msg.payload);
                     let send_res = c.send_datagram(wire);
                     if send_res.is_ok() {
-                        st.tx_bytes.fetch_add(len as u64, Ordering::Relaxed);
+                        st.record_sent(len);
                     } else {
-                        st.application_drops.fetch_add(1, Ordering::Relaxed);
-                        if publish_mtu(&st, &c, &ev_tx, session_id).await.is_err() {
+                        st.record_drop();
+                        if publish_mtu(&mtu, &c, &ev_tx, session_id).await.is_err() {
                             return DisconnectReason::LocalClose(0);
                         }
                     }
@@ -151,6 +153,7 @@ pub(super) async fn run_active_session(
         let c = Arc::clone(&conn);
         let ev_tx = event_tx.clone();
         let st = Arc::clone(&stats);
+        let mtu = mtu.clone();
         sub_tasks.spawn_on(
             async move {
                 loop {
@@ -159,13 +162,13 @@ pub(super) async fn run_active_session(
                         Err(err) => return map_connection_error(err, accept_auth_reject),
                     };
                     st.store_rtt(c.rtt());
-                    if publish_mtu(&st, &c, &ev_tx, session_id).await.is_err() {
+                    if publish_mtu(&mtu, &c, &ev_tx, session_id).await.is_err() {
                         return DisconnectReason::LocalClose(0);
                     }
                     match decode_datagram(dgram.payload().as_ref()) {
                         Ok(DecodedDatagram::Data(bytes)) => {
                             if bytes.len() > config.max_inbound_bytes {
-                                st.application_drops.fetch_add(1, Ordering::Relaxed);
+                                st.record_drop();
                                 continue;
                             }
                             if ev_tx
@@ -245,6 +248,7 @@ pub(super) async fn run_active_session(
     {
         let c = Arc::clone(&conn);
         let st = Arc::clone(&stats);
+        let mtu = mtu.clone();
         let ev_tx = event_tx.clone();
         let interval_ms = config.keepalive_interval_ms.max(250);
         sub_tasks.spawn_on(
@@ -254,7 +258,7 @@ pub(super) async fn run_active_session(
                 loop {
                     ticker.tick().await;
                     st.store_rtt(c.rtt());
-                    if publish_mtu(&st, &c, &ev_tx, session_id).await.is_err() {
+                    if publish_mtu(&mtu, &c, &ev_tx, session_id).await.is_err() {
                         return DisconnectReason::LocalClose(0);
                     }
                     let ping = encode_keepalive_datagram(DATAGRAM_TAG_PING, seq);
@@ -314,7 +318,7 @@ pub(super) async fn run_active_session(
                 let _ = tokio::time::timeout(REJECT_FLUSH_TIMEOUT, auth_reject_flushed_rx).await;
                 let _ = tokio::time::timeout(Duration::from_millis(100), conn.closed()).await;
             }
-            conn_guard.close_now(u32::from(code), format!("AUTH:{code}").as_bytes());
+            conn_guard.close_now(u32::from(code), encode_auth_close_reason(code).as_bytes());
         }
         DisconnectReason::LocalClose(code)
         | DisconnectReason::RemoteClose(code)
@@ -327,25 +331,6 @@ pub(super) async fn run_active_session(
     event_tx
         .finish_session(session_permit, session_id, disconnect_reason)
         .await;
-}
-
-pub(super) async fn local_close(
-    close_rx: &mut mpsc::Receiver<DisconnectReason>,
-    shutdown_rx: &mut watch::Receiver<bool>,
-) -> DisconnectReason {
-    if let Ok(explicit) = close_rx.try_recv() {
-        return explicit;
-    }
-    if *shutdown_rx.borrow() {
-        return close_rx
-            .try_recv()
-            .unwrap_or(DisconnectReason::LocalClose(0));
-    }
-    tokio::select! {
-        biased;
-        reason = close_rx.recv() => reason.unwrap_or(DisconnectReason::LocalClose(0)),
-        _ = shutdown_rx.changed() => close_rx.try_recv().unwrap_or(DisconnectReason::LocalClose(0)),
-    }
 }
 
 fn specificity(reason: DisconnectReason) -> u8 {
@@ -371,13 +356,34 @@ async fn resolve_lane_exit(
     }
 }
 
+struct PathMtu {
+    limits_state: Mutex<PayloadLimits>,
+    max_fast_bytes: usize,
+}
+impl PathMtu {
+    /// Atomically checks QUIC `max_datagram_size()` under a single lock so concurrent observers
+    /// can never regress `PayloadLimits.revision`.
+    fn check_mtu_update(&self, conn: &Connection) -> Option<PayloadLimits> {
+        let mut guard = self
+            .limits_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let new_max = current_max_unreliable_payload(conn).min(self.max_fast_bytes);
+        if new_max == guard.max_unreliable_payload {
+            return None;
+        }
+        guard.max_unreliable_payload = new_max;
+        guard.revision = guard.revision.saturating_add(1);
+        Some(*guard)
+    }
+}
 async fn publish_mtu(
-    stats: &SharedSessionStats,
+    mtu: &PathMtu,
     conn: &Connection,
     tx: &EventSender,
     session: SessionId,
-) -> Result<(), ()> {
-    if let Some(limits) = stats.check_mtu_update(conn) {
+) -> Result<(), reelback_core::SendError> {
+    if let Some(limits) = mtu.check_mtu_update(conn) {
         tx.send(InternalEvent::LimitsChanged { session, limits })
             .await?;
     }
@@ -452,19 +458,13 @@ pub(super) async fn write_data_frames(
                 Err(_) => return DisconnectReason::TimedOut,
             }
         }
-        stats
-            .tx_bytes
-            .fetch_add(msg.payload.len() as u64, Ordering::Relaxed);
+        stats.record_sent(msg.payload.len());
     }
 }
 
 fn map_application_close(code: u64, reason: &[u8], accept_auth_reject: bool) -> DisconnectReason {
-    if accept_auth_reject
-        && let Ok(reason) = std::str::from_utf8(reason)
-        && let Some(raw) = reason.strip_prefix("AUTH:")
-        && !raw.is_empty()
-        && raw.bytes().all(|b| b.is_ascii_digit())
-        && let Ok(auth_code) = raw.parse::<u16>()
+    if let Ok(reason) = std::str::from_utf8(reason)
+        && let Some(auth_code) = decode_auth_close_reason(reason, accept_auth_reject)
     {
         return DisconnectReason::AuthRejected(auth_code);
     }

@@ -141,6 +141,7 @@ fn core_driver_handles_handshake_zero_double_arq_and_background_tab_hard_resync(
         max_outbound_commands: 2,
         max_pending_events: 4,
         keepalive_interval_ms: 1_000,
+        handshake_timeout_ms: 731,
         hidden_resync_threshold_us: 1_500_000,
         server_certificate_hashes: vec![[0xAB; 32]],
     };
@@ -157,6 +158,7 @@ fn core_driver_handles_handshake_zero_double_arq_and_background_tab_hard_resync(
         WorkerCommand::Connect {
             url,
             bulk_streams,
+            handshake_timeout_ms: 731,
             server_certificate_hashes,
             auth_payload,
             ..
@@ -1155,4 +1157,145 @@ fn fast_budget_and_interleaved_mtu_revisions_survive_backpressure() {
         })
         .collect();
     assert_eq!(revisions, [3]);
+}
+
+#[test]
+fn wt_handshake_timeout_is_a_positive_browser_timer() {
+    assert_eq!(
+        WebTransportWebConfig::default().handshake_timeout_ms,
+        10_000
+    );
+    for handshake_timeout_ms in [0, u32::MAX] {
+        assert!(
+            WebTransportWebConfig {
+                handshake_timeout_ms,
+                ..Default::default()
+            }
+            .validate()
+            .is_err()
+        );
+    }
+}
+
+#[test]
+fn wt_full_window_preserves_reliable_fifo_and_latest_mtu() {
+    for poll_connected in [false, true] {
+        let now = Timestamp::ZERO;
+        let mut core = WebTransportWebCore::connect(
+            "https://example.test".into(),
+            vec![],
+            WebTransportWebConfig {
+                max_pending_events: if poll_connected { 2 } else { 3 },
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let sid = core.session_id();
+        core.pop_worker_command();
+        core.push_worker_event(
+            WorkerEvent::Connected {
+                bulk_streams: 2,
+                max_reliable_message: 64,
+                max_unreliable_payload: 1200,
+                preferred_bulk_chunk: 16,
+            },
+            now,
+        );
+        let mut out = vec![];
+        if poll_connected {
+            let _ = core.poll(now, &mut out, PollBudget::default());
+        }
+        let packet = |lane, n| WorkerEvent::Message {
+            lane,
+            payload: vec![n],
+        };
+        let mtu = |size| WorkerEvent::PayloadLimitsChanged {
+            max_unreliable_payload: size,
+        };
+        for event in [
+            packet(Lane::UnreliableFast, 1),
+            mtu(900),
+            packet(Lane::UnreliableFast, 2),
+            packet(Lane::ReliableOrdered, 3),
+            packet(Lane::ReliableBulk, 4),
+            mtu(800),
+        ] {
+            assert!(core.push_worker_event(event, now));
+        }
+        assert_eq!(core.telemetry(sid, now).unwrap().application_drops, 2);
+        let outcome = core.poll(now, &mut out, PollBudget::default());
+        assert!(!outcome.has_pending_work);
+        assert!(
+            matches!(out.as_slice(),[TransportEvent::Connected{..},TransportEvent::Message(a),TransportEvent::Message(b),TransportEvent::PayloadLimitsChanged{limits,..}] if a.payload==[3] && b.payload==[4] && limits.max_unreliable_payload==800 && limits.revision==3)
+        );
+        assert_eq!(
+            core.pop_worker_command(),
+            Some(WorkerCommand::GrantRxCredit { count: 2 })
+        );
+    }
+}
+
+#[test]
+fn wt_sheds_new_fast_then_oldest_fast_and_closes_on_reliable_overflow() {
+    let now = Timestamp::ZERO;
+    let mut core = WebTransportWebCore::connect(
+        "https://example.test".into(),
+        vec![],
+        WebTransportWebConfig {
+            max_pending_events: 2,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    core.push_worker_event(
+        WorkerEvent::Connected {
+            bulk_streams: 2,
+            max_reliable_message: 64,
+            max_unreliable_payload: 1200,
+            preferred_bulk_chunk: 16,
+        },
+        now,
+    );
+    let mut out = vec![];
+    let _ = core.poll(now, &mut out, PollBudget::default());
+    out.clear();
+    for n in 1..=3 {
+        core.push_worker_event(
+            WorkerEvent::Message {
+                lane: Lane::UnreliableFast,
+                payload: vec![n],
+            },
+            now,
+        );
+    }
+    core.push_worker_event(
+        WorkerEvent::Message {
+            lane: Lane::ReliableOrdered,
+            payload: vec![4],
+        },
+        now,
+    );
+    let _ = core.poll(
+        now,
+        &mut out,
+        PollBudget {
+            max_events: 1,
+            max_bytes: 1,
+        },
+    );
+    assert!(matches!(out.as_slice(),[TransportEvent::Message(m)] if m.payload==[2]));
+    for n in 5..=6 {
+        core.push_worker_event(
+            WorkerEvent::Message {
+                lane: Lane::ReliableBulk,
+                payload: vec![n],
+            },
+            now,
+        );
+    }
+    out.clear();
+    let _ = core.poll(now, &mut out, PollBudget::default());
+    assert!(
+        matches!(out.as_slice(),[TransportEvent::Message(a),TransportEvent::Message(b),TransportEvent::Disconnected{reason:DisconnectReason::TransportFault(22),..}] if a.payload==[4] && b.payload==[5])
+    );
 }

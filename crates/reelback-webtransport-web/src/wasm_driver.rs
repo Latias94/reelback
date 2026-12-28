@@ -21,8 +21,8 @@ use web_sys::{Blob, BlobPropertyBag, MessageEvent, Url, Worker, WorkerOptions, W
 
 use crate::WORKER_SCRIPT_SOURCE;
 use crate::state::{
-    BrowserCore, PageVisibility, PreparedSend, WebSocketWebConfig, WebSocketWebCore,
-    WebTransportWebConfig, WebTransportWebCore, WebTransportWebError, WorkerCommand, WorkerEvent,
+    BrowserCore, PageVisibility, WebSocketWebConfig, WebSocketWebCore, WebTransportWebConfig,
+    WebTransportWebCore, WebTransportWebError, WorkerCommand, WorkerEvent,
 };
 
 // Compare timestamps across Window and Worker without rounding IPC time to whole milliseconds.
@@ -259,35 +259,31 @@ impl<const WS: bool> TransportDriver for BrowserDriver<WS> {
                 error: SendError::Closed,
             });
         }
-        let prep = self.core.borrow_mut().prepare_send(session, &message, now);
-        match prep {
-            Ok(PreparedSend::Shed) => Ok(()),
-            Ok(PreparedSend::Dispatch) => {
-                // Transfer directly without silent drop: if Worker IPC fails, return ownership!
-                let remaining_us = self.core.borrow().remaining_us(&message, now);
-                if post_worker_send(
-                    &self.worker,
-                    message.lane,
-                    message.is_replaceable_snapshot,
-                    remaining_us,
-                    &message.payload,
-                )
-                .is_err()
-                {
-                    self.core.borrow_mut().ipc_failed();
-                    self.worker.terminate();
-                    return Err(RejectedMessage {
-                        message,
-                        error: SendError::Closed,
-                    });
-                }
-                self.core
-                    .borrow_mut()
-                    .record_dispatched(message.lane, message.payload.len());
-                Ok(())
+        let prepared = self.core.borrow_mut().prepare_send(session, message, now)?;
+        if let Some(message) = prepared {
+            // Transfer directly without silent drop: if Worker IPC fails, return ownership!
+            let remaining_us = self.core.borrow().remaining_us(&message, now);
+            if post_worker_send(
+                &self.worker,
+                message.lane,
+                message.is_replaceable_snapshot,
+                remaining_us,
+                &message.payload,
+            )
+            .is_err()
+            {
+                self.core.borrow_mut().ipc_failed();
+                self.worker.terminate();
+                return Err(RejectedMessage {
+                    message,
+                    error: SendError::Closed,
+                });
             }
-            Err(error) => Err(RejectedMessage { message, error }),
+            self.core
+                .borrow_mut()
+                .record_dispatched(message.lane, message.payload.len());
         }
+        Ok(())
     }
 
     fn capabilities(&self, session: SessionId) -> Option<TransportCapabilities> {
@@ -380,6 +376,7 @@ fn post_worker_command(
             max_reliable_message,
             preferred_bulk_chunk,
             initial_rx_credits,
+            handshake_timeout_ms,
             auth_payload,
             ..
         }
@@ -388,6 +385,7 @@ fn post_worker_command(
             max_reliable_message,
             preferred_bulk_chunk,
             initial_rx_credits,
+            handshake_timeout_ms,
             auth_payload,
             ..
         } => {
@@ -407,6 +405,11 @@ fn post_worker_command(
                 &obj,
                 "initialRxCredits",
                 &JsValue::from_f64(*initial_rx_credits as f64),
+            )?;
+            set_prop(
+                &obj,
+                "handshakeTimeoutMs",
+                &JsValue::from_f64(f64::from(*handshake_timeout_ms)),
             )?;
             let auth_buf = Uint8Array::from(auth_payload.as_slice()).buffer();
             set_prop(&obj, "authPayload", &auth_buf)?;
@@ -440,7 +443,6 @@ fn post_worker_command(
                 max_unreliable_payload,
                 ws_backpressure_bytes,
                 ws_write_stall_timeout_ms,
-                handshake_timeout_ms,
                 ..
             } = cmd
             {
@@ -464,11 +466,6 @@ fn post_worker_command(
                     &obj,
                     "wsWriteStallTimeoutMs",
                     &JsValue::from_f64(f64::from(*ws_write_stall_timeout_ms)),
-                )?;
-                set_prop(
-                    &obj,
-                    "handshakeTimeoutMs",
-                    &JsValue::from_f64(f64::from(*handshake_timeout_ms)),
                 )?;
             }
         }

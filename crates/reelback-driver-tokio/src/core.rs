@@ -1,8 +1,11 @@
-use crate::{EventReceiver, InboundCredit, QueuedMessage, SharedSessionStats};
+use crate::{
+    AsyncTransportLimits, EventReceiver, EventSender, InboundCredit, QueuedMessage,
+    SharedSessionStats,
+};
 use reelback_core::{
-    DisconnectReason, InboundMessage, Lane, OutboundMessage, OutboundSendDisposition,
-    PayloadLimits, PeerId, PollBudget, PollOutcome, RejectedMessage, SendError, SessionId,
-    Timestamp, TransportCapabilities, TransportDriver, TransportEvent, TransportTelemetry,
+    DisconnectReason, InboundMessage, OutboundMessage, OutboundSendDisposition, PayloadLimits,
+    PeerId, PollBudget, PollOutcome, RejectedMessage, SendError, SessionId, Timestamp,
+    TransportCapabilities, TransportDriver, TransportEvent, TransportTelemetry,
     validate_outbound_send,
 };
 use std::collections::{BTreeMap, VecDeque};
@@ -17,8 +20,8 @@ use tokio::{
 
 /// Protocol-specific routing of validated messages and shutdown requests.
 pub trait AsyncSessionHandle {
-    /// Immutable lane semantics.
-    fn capabilities(&self) -> TransportCapabilities;
+    /// Lane semantics for the latest negotiated limits.
+    fn capabilities(&self, limits: PayloadLimits) -> TransportCapabilities;
     /// The peer authenticated by a server, if applicable.
     fn peer_id(&self) -> Option<PeerId> {
         None
@@ -26,10 +29,20 @@ pub trait AsyncSessionHandle {
     /// Counters shared with the writer tasks.
     fn stats(&self) -> &Arc<SharedSessionStats>;
     /// Select a writer, e.g. by bulk stream availability.
-    fn writer(&self, lane: Lane) -> &mpsc::Sender<QueuedMessage>;
+    fn writer(&self, message: &OutboundMessage) -> Option<&mpsc::Sender<QueuedMessage>>;
     /// Reserve the physical slot before charging byte credits. Override for snapshot replacement.
     fn enqueue(&mut self, message: OutboundMessage) -> Result<(), RejectedMessage> {
-        match self.writer(message.lane).try_reserve() {
+        self.enqueue_fifo(message)
+    }
+    /// Publish a byte-accounted message to the selected FIFO.
+    fn enqueue_fifo(&self, message: OutboundMessage) -> Result<(), RejectedMessage> {
+        let Some(writer) = self.writer(&message) else {
+            return Err(RejectedMessage {
+                message,
+                error: SendError::NotConnected,
+            });
+        };
+        match writer.try_reserve() {
             Ok(slot) => {
                 slot.send(QueuedMessage::reserve(self.stats(), message)?);
                 Ok(())
@@ -95,6 +108,12 @@ pub struct AsyncDriverCore<H: AsyncSessionHandle> {
     client_task: Option<JoinHandle<()>>,
 }
 impl<H: AsyncSessionHandle> AsyncDriverCore<H> {
+    /// Construct a driver and its worker endpoint with one clock and shutdown signal.
+    pub fn channel(limits: AsyncTransportLimits) -> Result<(Self, EventSender<H>), &'static str> {
+        let (tx, rx) = EventSender::channel(limits)?;
+        let core = Self::new(rx, tx.clock.clone(), watch::channel(false).0);
+        Ok((core, tx))
+    }
     /// Use the event sender's clock and the supervisors' shutdown sender.
     pub fn new(rx: EventReceiver<H>, clock: Arc<AtomicU64>, shutdown: watch::Sender<bool>) -> Self {
         Self {
@@ -137,6 +156,10 @@ impl<H: AsyncSessionHandle> AsyncDriverCore<H> {
             matches!(ev, TransportEvent::Disconnected { session: id, .. } if *id == session)
         })
     }
+    /// Subscribe a supervisor to driver teardown.
+    pub fn shutdown_receiver(&self) -> watch::Receiver<bool> {
+        self.shutdown.subscribe()
+    }
     fn drain_channel_bounded(&mut self, now: Timestamp) {
         self.clock.fetch_max(now.as_micros(), Ordering::Release);
         // Snapshot once so even a continuous stream of stale notifications yields to the host.
@@ -157,7 +180,7 @@ impl<H: AsyncSessionHandle> AsyncDriverCore<H> {
                         handle.close(DisconnectReason::LocalClose(0));
                         continue;
                     }
-                    let capabilities = handle.capabilities();
+                    let capabilities = handle.capabilities(limits);
                     let peer_id = handle.peer_id();
                     self.sessions.insert(
                         session,
@@ -269,20 +292,28 @@ impl<H: AsyncSessionHandle> TransportDriver for AsyncDriverCore<H> {
         }
     }
     fn capabilities(&self, id: SessionId) -> Option<TransportCapabilities> {
-        Some(self.handle(id)?.capabilities())
+        let s = self.sessions.get(&id).filter(|s| !s.closing)?;
+        Some(s.handle.capabilities(s.limits))
     }
     fn payload_limits(&self, id: SessionId) -> Option<PayloadLimits> {
         Some(self.sessions.get(&id).filter(|s| !s.closing)?.limits)
     }
     fn telemetry(&self, id: SessionId, now: Timestamp) -> Option<TransportTelemetry> {
-        Some(self.handle(id)?.stats().snapshot_telemetry(now))
+        Some(
+            self.sessions
+                .get(&id)?
+                .handle
+                .stats()
+                .snapshot_telemetry(now),
+        )
     }
     fn flush(&mut self, now: Timestamp) {
-        self.clock.fetch_max(now.as_micros(), Ordering::Release);
+        self.drain_channel_bounded(now);
     }
     fn disconnect(&mut self, id: SessionId, reason: DisconnectReason) {
         if self.opening == Some(id) {
             self.opening = None;
+            self.rx.close();
             self.pending.retain(|(e, _)| e.session_id() != id);
             if let Some(mut s) = self.sessions.remove(&id) {
                 s.handle.close(reason);

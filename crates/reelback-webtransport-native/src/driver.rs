@@ -11,34 +11,37 @@
 //!   authenticated session semaphores.
 //! - Leak-free cancellation on `Drop` via `watch` shutdown signal, `JoinSet`, and RAII conn close.
 
-mod auth;
 mod handshake;
-mod queue;
 mod supervisor;
 #[cfg(test)]
 mod tests;
 
-use auth::AuthExecutor;
 use handshake::{run_client_session, run_server_session};
-use queue::{EventReceiver, EventSender, InboundCredit, QueuedMessage};
-
-use std::collections::{BTreeMap, VecDeque};
+use reelback_core::transport_framing::auth_close::{
+    decode_auth_close_reason, encode_auth_close_reason,
+};
+use reelback_driver_tokio::handshake::{
+    ServerAdmission, ServerHandshake, handshake_io, local_close, report_handshake_error,
+    run_until_deadline_or_shutdown, send_handshake_ok, validate_timeouts,
+};
+use reelback_driver_tokio::{
+    AsyncDriverCore, AsyncSessionHandle, AsyncTransportLimits, ControlPermit, DriverEvent,
+    QueuedMessage, SharedSessionStats, delegate_transport_driver, validate_async_limits,
+};
 use std::fmt;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use reelback_core::{
-    AuthHook, BulkCapability, DisconnectReason, InboundMessage, Lane, LaneTelemetry,
-    OutboundMessage, PayloadLimits, PeerId, PollBudget, PollOutcome, RejectedMessage,
-    ReliabilityOwner, SendError, SessionId, SessionIdAllocator, Timestamp, TransportCapabilities,
-    TransportDriver, TransportEvent, TransportTelemetry, UnreliableCapability,
-    drain_session_fenced_events,
+    AuthHook, BulkCapability, DisconnectReason, InboundMessage, Lane, OutboundMessage,
+    PayloadLimits, PeerId, ReliabilityOwner, SessionId, Timestamp, TransportCapabilities,
+    UnreliableCapability,
 };
 use tokio::runtime::Handle;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch};
-use tokio::task::{JoinHandle, JoinSet};
+use tokio::sync::{OwnedSemaphorePermit, mpsc, watch};
+use tokio::task::JoinSet;
 use wtransport::tls::Sha256Digest;
 use wtransport::{
     ClientConfig, Connection, Endpoint, RecvStream, SendStream, ServerConfig, VarInt,
@@ -46,6 +49,9 @@ use wtransport::{
 
 use crate::identity::SelfSignedIdentity;
 use crate::protocol::MAX_AUTH_PAYLOAD_BYTES;
+
+type EventSender = reelback_driver_tokio::EventSender<SessionHandle>;
+type InternalEvent = DriverEvent<SessionHandle>;
 
 /// Errors returned when starting a native WebTransport server or client driver.
 #[derive(Debug)]
@@ -117,56 +123,27 @@ impl Default for WebTransportConfig {
 }
 
 impl WebTransportConfig {
+    fn async_limits(&self) -> AsyncTransportLimits {
+        AsyncTransportLimits {
+            max_sessions: self.max_sessions,
+            inbound_event_capacity: self.inbound_event_capacity,
+            per_lane_queue_capacity: self.per_lane_queue_capacity,
+            max_inbound_bytes: self.max_inbound_bytes,
+            max_outbound_bytes_per_session: self.max_outbound_bytes_per_session,
+            max_payload: self.max_reliable_message,
+            handshake_timeout: Duration::from_millis(self.handshake_timeout_ms),
+            reliable_write_timeout: self.reliable_write_timeout,
+        }
+    }
+
     /// Validates config parameters before starting an endpoint.
     pub fn validate(&self) -> Result<(), WebTransportError> {
-        if self.max_reliable_message == 0 {
-            return Err(WebTransportError::InvalidConfig(
-                "max_reliable_message must be > 0",
-            ));
-        }
-        if self.per_lane_queue_capacity == 0 || self.inbound_event_capacity == 0 {
-            return Err(WebTransportError::InvalidConfig(
-                "queue capacities must be > 0",
-            ));
-        }
-        if self.max_sessions == 0 {
-            return Err(WebTransportError::InvalidConfig("max_sessions must be > 0"));
-        }
-        let largest = self.max_reliable_message;
-        if largest > (u32::MAX as usize).saturating_sub(1) {
-            return Err(WebTransportError::InvalidConfig("frame length exceeds u32"));
-        }
-        if [
-            self.per_lane_queue_capacity,
-            self.inbound_event_capacity,
-            self.max_sessions,
-            self.max_inbound_bytes,
-            self.max_outbound_bytes_per_session,
-        ]
-        .iter()
-        .any(|&n| n > Semaphore::MAX_PERMITS)
-        {
-            return Err(WebTransportError::InvalidConfig(
-                "capacity exceeds semaphore limit",
-            ));
-        }
-        if self.max_inbound_bytes < largest || self.max_outbound_bytes_per_session < largest {
-            return Err(WebTransportError::InvalidConfig(
-                "byte budget cannot hold a maximum payload",
-            ));
-        }
-        let now = std::time::Instant::now();
-        if [
-            self.reliable_write_timeout,
-            Duration::from_millis(self.handshake_timeout_ms),
+        validate_async_limits(&self.async_limits()).map_err(WebTransportError::InvalidConfig)?;
+        validate_timeouts([
             Duration::from_millis(self.keepalive_interval_ms),
             Duration::from_millis(self.max_idle_timeout_ms),
-        ]
-        .iter()
-        .any(|&timeout| timeout.is_zero() || now.checked_add(timeout).is_none())
-        {
-            return Err(WebTransportError::InvalidConfig("invalid timeout"));
-        }
+        ])
+        .map_err(WebTransportError::InvalidConfig)?;
         Ok(())
     }
 
@@ -196,138 +173,6 @@ pub enum ClientTlsConfig {
     ServerCertificateHashes(Vec<[u8; 32]>),
 }
 
-#[derive(Debug, Default)]
-struct AtomicLaneCounters {
-    queued_messages: AtomicUsize,
-    queued_bytes: AtomicUsize,
-}
-
-impl AtomicLaneCounters {
-    fn record_enqueue(&self, bytes: usize) {
-        self.queued_messages.fetch_add(1, Ordering::Relaxed);
-        self.queued_bytes.fetch_add(bytes, Ordering::Relaxed);
-    }
-
-    fn record_dequeue(&self, bytes: usize) {
-        self.queued_messages.fetch_sub(1, Ordering::Relaxed);
-        self.queued_bytes.fetch_sub(bytes, Ordering::Relaxed);
-    }
-}
-
-#[derive(Debug)]
-struct SharedSessionStats {
-    rtt_us: AtomicU64,
-    tx_bytes: AtomicU64,
-    rx_bytes: AtomicU64,
-    application_drops: AtomicU64,
-    max_fast_bytes: usize,
-    total_queued_bytes: AtomicUsize,
-    limits_state: Mutex<PayloadLimits>,
-    lanes: [AtomicLaneCounters; 3],
-    clock: Arc<AtomicU64>,
-    max_outbound_bytes: usize,
-}
-
-impl SharedSessionStats {
-    const RTT_UNSET: u64 = u64::MAX;
-
-    fn new(
-        initial_limits: PayloadLimits,
-        config: WebTransportConfig,
-        clock: Arc<AtomicU64>,
-    ) -> Self {
-        Self {
-            rtt_us: AtomicU64::new(Self::RTT_UNSET),
-            tx_bytes: AtomicU64::new(0),
-            rx_bytes: AtomicU64::new(0),
-            application_drops: AtomicU64::new(0),
-            max_fast_bytes: config
-                .max_inbound_bytes
-                .min(config.max_outbound_bytes_per_session),
-            total_queued_bytes: AtomicUsize::new(0),
-            limits_state: Mutex::new(initial_limits),
-            clock,
-            max_outbound_bytes: config.max_outbound_bytes_per_session,
-            lanes: [
-                AtomicLaneCounters::default(),
-                AtomicLaneCounters::default(),
-                AtomicLaneCounters::default(),
-            ],
-        }
-    }
-
-    fn store_rtt(&self, rtt: Duration) {
-        let micros = u64::try_from(rtt.as_micros()).unwrap_or(u64::MAX - 1);
-        self.rtt_us.store(micros, Ordering::Relaxed);
-    }
-
-    /// Atomically checks QUIC `max_datagram_size()` under a single lock so concurrent observers
-    /// can never regress `PayloadLimits.revision`.
-    fn check_mtu_update(&self, conn: &Connection) -> Option<PayloadLimits> {
-        let mut guard = self
-            .limits_state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let new_max = current_max_unreliable_payload(conn).min(self.max_fast_bytes);
-        if new_max == guard.max_unreliable_payload {
-            return None;
-        }
-        guard.max_unreliable_payload = new_max;
-        guard.revision = guard.revision.saturating_add(1);
-        Some(*guard)
-    }
-
-    fn record_enqueue(&self, lane: Lane, bytes: usize) {
-        if let Some(c) = self.lanes.get(lane.index()) {
-            c.record_enqueue(bytes);
-        }
-        self.total_queued_bytes.fetch_add(bytes, Ordering::Relaxed);
-    }
-
-    fn record_dequeue(&self, lane: Lane, bytes: usize) {
-        if let Some(c) = self.lanes.get(lane.index()) {
-            c.record_dequeue(bytes);
-        }
-        self.total_queued_bytes.fetch_sub(bytes, Ordering::Relaxed);
-    }
-
-    fn drop_expired(&self, message: &OutboundMessage) -> bool {
-        if message.lane == Lane::UnreliableFast
-            && message.is_expired(Timestamp::from_micros(self.clock.load(Ordering::Acquire)))
-        {
-            self.application_drops.fetch_add(1, Ordering::Relaxed);
-            return true;
-        }
-        false
-    }
-
-    fn snapshot_telemetry(&self, sampled_at: Timestamp) -> TransportTelemetry {
-        let mut lanes = [LaneTelemetry::default(); 3];
-        for i in 0..3 {
-            if let (Some(dst), Some(src)) = (lanes.get_mut(i), self.lanes.get(i)) {
-                dst.queued_messages = src.queued_messages.load(Ordering::Relaxed);
-                dst.queued_bytes = src.queued_bytes.load(Ordering::Relaxed);
-                dst.unacked_bytes = None;
-                // Zero Double-ARQ: native QUIC handles reliability on Lanes 1 & 2.
-                dst.software_retransmits = 0;
-            }
-        }
-        let raw_rtt = self.rtt_us.load(Ordering::Relaxed);
-        TransportTelemetry {
-            sampled_at,
-            smoothed_rtt_us: (raw_rtt != Self::RTT_UNSET).then_some(raw_rtt),
-            jitter_us: None,
-            packet_loss_ppm: None,
-            max_consecutive_lost_run: 0,
-            tx_bytes: self.tx_bytes.load(Ordering::Relaxed),
-            rx_bytes: self.rx_bytes.load(Ordering::Relaxed),
-            application_drops: self.application_drops.load(Ordering::Relaxed),
-            lanes,
-            ..TransportTelemetry::default()
-        }
-    }
-}
-
 struct SessionHandle {
     peer_id: Option<PeerId>,
     lane0_tx: mpsc::Sender<QueuedMessage>,
@@ -338,327 +183,52 @@ struct SessionHandle {
     lane2_tx: mpsc::Sender<QueuedMessage>,
     close_tx: mpsc::Sender<DisconnectReason>,
     capabilities: TransportCapabilities,
-    limits: PayloadLimits,
+    preferred_bulk_chunk: usize,
     stats: Arc<SharedSessionStats>,
-    connected: bool,
-    terminal_pending: bool,
 }
 
-enum InternalEvent {
-    SessionReady {
-        session: SessionId,
-        handle: SessionHandle,
-        limits: PayloadLimits,
-    },
-    Inbound(InboundMessage),
-    LimitsChanged {
-        session: SessionId,
-        limits: PayloadLimits,
-    },
-    Disconnected {
-        session: SessionId,
-        reason: DisconnectReason,
-    },
-}
+impl AsyncSessionHandle for SessionHandle {
+    fn stats(&self) -> &Arc<SharedSessionStats> {
+        &self.stats
+    }
 
-/// Core shared Sans-IO state machine backing both server and client drivers.
-struct DriverCore {
-    sessions: BTreeMap<SessionId, SessionHandle>,
-    // A client can cancel its sole connection until Connected is delivered.
-    opening: Option<SessionId>,
-    inbound_rx: EventReceiver,
-    pending_events: VecDeque<(TransportEvent, Option<InboundCredit>)>,
-    clock: Arc<AtomicU64>,
-    shutdown_tx: watch::Sender<bool>,
-    tasks: Vec<JoinHandle<()>>,
-    client_task: Option<JoinHandle<()>>,
-}
+    fn peer_id(&self) -> Option<PeerId> {
+        self.peer_id
+    }
 
-impl DriverCore {
-    fn new(
-        inbound_rx: EventReceiver,
-        clock: Arc<AtomicU64>,
-        shutdown_tx: watch::Sender<bool>,
-    ) -> Self {
-        Self {
-            sessions: BTreeMap::new(),
-            opening: None,
-            inbound_rx,
-            pending_events: VecDeque::new(),
-            clock,
-            shutdown_tx,
-            tasks: Vec::new(),
-            client_task: None,
+    fn close(&mut self, reason: DisconnectReason) {
+        let _ = self.close_tx.try_send(reason);
+    }
+
+    fn capabilities(&self, limits: PayloadLimits) -> TransportCapabilities {
+        TransportCapabilities {
+            unreliable: unreliable_capability(limits),
+            ..self.capabilities
         }
     }
 
-    fn drain_channel_bounded(&mut self, now: Timestamp) {
-        self.clock.fetch_max(now.as_micros(), Ordering::Release);
-        // Each staged event still owns its admission credits. Bound the work of one
-        // drain even if producers keep refilling the channel with stale events.
-        for _ in 0..self.inbound_rx.len() {
-            let Ok((ev, credit)) = self.inbound_rx.try_recv() else {
-                break;
-            };
-            let event = match ev {
-                InternalEvent::SessionReady {
-                    session,
-                    handle,
-                    limits,
-                } => {
-                    let peer_id = handle.peer_id;
-                    let capabilities = handle.capabilities;
-                    self.sessions.insert(session, handle);
-                    TransportEvent::Connected {
-                        session,
-                        peer_id,
-                        capabilities,
-                        limits,
-                    }
-                }
-                InternalEvent::Inbound(mut msg) => {
-                    // SessionId includes the generation. Late data from a retired slot
-                    // cannot match a new connection with the same index.
-                    let Some(sess) = self.sessions.get(&msg.session).filter(|s| s.connected) else {
-                        continue;
-                    };
-                    msg.received_at = now;
-                    sess.stats
-                        .rx_bytes
-                        .fetch_add(msg.payload.len() as u64, Ordering::Relaxed);
-                    TransportEvent::Message(msg)
-                }
-                InternalEvent::LimitsChanged { session, limits } => {
-                    let Some(sess) = self.sessions.get_mut(&session).filter(|s| s.connected) else {
-                        continue;
-                    };
-                    if limits.revision <= sess.limits.revision {
-                        continue;
-                    }
-                    sess.limits = limits;
-                    sess.capabilities.unreliable = unreliable_capability(limits);
-                    // Coalesce repeated per-session MTU updates in place and release the new
-                    // control permit immediately so oscillating paths cannot starve `control`.
-                    if let Some((
-                        TransportEvent::PayloadLimitsChanged {
-                            limits: pending, ..
-                        },
-                        _,
-                    )) = self.pending_events.iter_mut().find(|(ev, _)| {
-                        matches!(
-                            ev,
-                            TransportEvent::PayloadLimitsChanged { session: s, .. } if *s == session
-                        )
-                    }) {
-                        *pending = limits;
-                        continue;
-                    }
-                    TransportEvent::PayloadLimitsChanged { session, limits }
-                }
-                InternalEvent::Disconnected { session, reason } => {
-                    if let Some(sess) = self.sessions.get_mut(&session) {
-                        if sess.terminal_pending {
-                            continue;
-                        }
-                        sess.connected = false;
-                        sess.terminal_pending = true;
-                    } else if self.opening == Some(session) {
-                        self.opening = None;
-                    } else {
-                        continue;
-                    }
-                    TransportEvent::Disconnected { session, reason }
-                }
-            };
-            self.pending_events.push_back((event, Some(credit)));
-        }
-    }
-
-    fn poll(
-        &mut self,
-        now: Timestamp,
-        events: &mut Vec<TransportEvent>,
-        budget: PollBudget,
-    ) -> PollOutcome {
-        self.drain_channel_bounded(now);
-        let sessions = &mut self.sessions;
-        let opening = &mut self.opening;
-        let mut outcome = drain_session_fenced_events(
-            &mut self.pending_events,
-            budget,
-            |(event, _)| event.session_id(),
-            |(event, _)| event.budget_bytes(),
-            |(event, _credit)| {
-                let session = event.session_id();
-                if matches!(event, TransportEvent::Disconnected { .. }) {
-                    sessions.remove(&session);
-                } else if matches!(event, TransportEvent::Connected { .. }) {
-                    *opening = None;
-                }
-                events.push(event);
-            },
-        );
-        outcome.has_pending_work = !self.pending_events.is_empty() || !self.inbound_rx.is_empty();
-        outcome
-    }
-
-    fn try_send(
-        &mut self,
-        session: SessionId,
-        message: OutboundMessage,
-        now: Timestamp,
-    ) -> Result<(), RejectedMessage> {
-        let Some(handle) = self.sessions.get(&session) else {
-            return Err(RejectedMessage {
-                message,
-                error: SendError::NotConnected,
-            });
-        };
-        if !handle.connected {
-            return Err(RejectedMessage {
-                message,
-                error: SendError::NotConnected,
-            });
-        }
-        let max_len = match message.lane {
-            Lane::UnreliableFast => {
-                if handle.limits.max_unreliable_payload == 0 {
-                    return Err(RejectedMessage {
-                        message,
-                        error: SendError::UnsupportedLane,
-                    });
-                }
-                handle.limits.max_unreliable_payload
-            }
-            Lane::ReliableBulk | Lane::ReliableOrdered => handle.limits.max_reliable_message,
-        };
-        if message.payload.len() > max_len {
-            let actual = message.payload.len();
-            return Err(RejectedMessage {
-                message,
-                error: SendError::TooLarge {
-                    actual,
-                    maximum: max_len,
-                },
-            });
-        }
-        handle
-            .stats
-            .clock
-            .fetch_max(now.as_micros(), Ordering::Release);
-        if message.lane == Lane::UnreliableFast && message.is_expired(now) {
-            handle
-                .stats
-                .application_drops
-                .fetch_add(1, Ordering::Relaxed);
-            return Ok(());
-        }
-
-        let payload_len = message.payload.len();
-        let tx = match message.lane {
-            Lane::UnreliableFast => &handle.lane0_tx,
-            Lane::ReliableOrdered => &handle.lane2_tx,
+    fn writer(&self, message: &OutboundMessage) -> Option<&mpsc::Sender<QueuedMessage>> {
+        match message.lane {
+            Lane::UnreliableFast => Some(&self.lane0_tx),
+            Lane::ReliableOrdered => Some(&self.lane2_tx),
             Lane::ReliableBulk => {
-                let pool_len = handle.bulk_slot_txs.len();
-                let slot_idx = if pool_len <= 1 || payload_len <= handle.limits.preferred_bulk_chunk
-                {
+                let count = self.bulk_slot_txs.len();
+                let slot = if count <= 1 || message.payload.len() <= self.preferred_bulk_chunk {
                     0
                 } else {
-                    let low_slots = pool_len - 1;
-                    let rr = handle.bulk_rr_low.fetch_add(1, Ordering::Relaxed);
-                    1 + (rr % low_slots)
+                    1 + self.bulk_rr_low.fetch_add(1, Ordering::Relaxed) % (count - 1)
                 };
-                let Some(slot_tx) = handle.bulk_slot_txs.get(slot_idx) else {
-                    return Err(RejectedMessage {
-                        message,
-                        error: SendError::NotConnected,
-                    });
-                };
-                slot_tx
+                self.bulk_slot_txs.get(slot)
             }
-        };
-
-        // Reserve capacity BEFORE recording enqueue and publishing so consumer tasks can NEVER
-        // run `record_dequeue` ahead of `record_enqueue`.
-        match tx.try_reserve() {
-            Ok(permit) => {
-                permit.send(QueuedMessage::reserve(&handle.stats, message)?);
-                Ok(())
-            }
-            Err(mpsc::error::TrySendError::Full(())) => Err(RejectedMessage {
-                message,
-                error: SendError::WouldBlock,
-            }),
-            Err(mpsc::error::TrySendError::Closed(())) => Err(RejectedMessage {
-                message,
-                error: SendError::NotConnected,
-            }),
-        }
-    }
-
-    fn peer_id(&self, session: SessionId) -> Option<PeerId> {
-        self.sessions.get(&session).and_then(|s| s.peer_id)
-    }
-
-    fn capabilities(&self, session: SessionId) -> Option<TransportCapabilities> {
-        self.sessions
-            .get(&session)
-            .filter(|s| s.connected)
-            .map(|s| s.capabilities)
-    }
-
-    fn payload_limits(&self, session: SessionId) -> Option<PayloadLimits> {
-        self.sessions
-            .get(&session)
-            .filter(|s| s.connected)
-            .map(|s| s.limits)
-    }
-
-    fn telemetry(&self, session: SessionId, now: Timestamp) -> Option<TransportTelemetry> {
-        self.sessions
-            .get(&session)
-            .map(|s| s.stats.snapshot_telemetry(now))
-    }
-
-    fn disconnect(&mut self, session: SessionId, reason: DisconnectReason) -> bool {
-        if let Some(sess) = self.sessions.get_mut(&session) {
-            sess.connected = false;
-            let _ = sess.close_tx.try_send(reason);
-            true
-        } else {
-            false
         }
     }
 }
 
-impl Drop for DriverCore {
-    fn drop(&mut self) {
-        // Broadcast shutdown first so ALL active, unpolled, and handshaking sessions terminate
-        // cleanly even if they have not been inserted into `self.sessions` yet.
-        let _ = self.shutdown_tx.send(true);
-        for sess in self.sessions.values() {
-            if sess.connected {
-                let _ = sess.close_tx.try_send(DisconnectReason::LocalClose(0));
-            }
-        }
-        for task in &self.tasks {
-            task.abort();
-        }
-        // An established client supervisor drains the explicit close reason first.
-        // Detach it so its Connection guard cannot replace the code with zero.
-        if self.opening.is_some()
-            && let Some(task) = self.client_task.take()
-        {
-            task.abort();
-        }
-    }
-}
-
-/// Native QUIC/WebTransport server implementing [`TransportDriver`].
+/// Native QUIC/WebTransport server implementing [`reelback_core::TransportDriver`].
 pub struct WebTransportServerDriver {
     local_addr: SocketAddr,
     cert_sha256: [u8; 32],
-    core: DriverCore,
+    core: AsyncDriverCore<SessionHandle>,
 }
 
 impl WebTransportServerDriver {
@@ -690,57 +260,31 @@ impl WebTransportServerDriver {
         let _enter = rt.enter();
         let endpoint = Endpoint::server(server_cfg).map_err(WebTransportError::Io)?;
         let local_addr = endpoint.local_addr().map_err(WebTransportError::Io)?;
-        let (event_tx, event_rx) = EventSender::channel(config);
-        let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
-        let mut core = DriverCore::new(event_rx, event_tx.clock.clone(), shutdown_tx);
-
-        let rt_clone = rt.clone();
-        // Separate bounded pools: unauthenticated handshakes cannot starve authenticated sessions,
-        // and `try_acquire_owned()` eliminates TOCTOU bursts and panic slot leaks.
-        let handshake_sem = Arc::new(Semaphore::new(config.max_sessions.max(16)));
-        let session_sem = Arc::new(Semaphore::new(config.max_sessions));
-        let auth_shared = AuthExecutor::start(auth, config.max_sessions.max(16))
-            .map_err(WebTransportError::Io)?;
-
+        let (mut core, event_tx) = AsyncDriverCore::channel(config.async_limits())
+            .map_err(WebTransportError::InvalidConfig)?;
+        let mut shutdown_rx = core.shutdown_receiver();
+        let mut admission =
+            ServerAdmission::start(auth, config.max_sessions).map_err(WebTransportError::Io)?;
         let accept_task = rt.spawn(async move {
-            let mut ids = SessionIdAllocator::new();
             loop {
                 let incoming = tokio::select! {
-                    _ = shutdown_rx.changed() => {
-                        if *shutdown_rx.borrow() {
-                            break;
-                        }
-                        continue;
-                    }
+                    _ = shutdown_rx.changed() => break,
                     inc = endpoint.accept() => inc,
                 };
-                let Ok(hs_permit) = Arc::clone(&handshake_sem).try_acquire_owned() else {
-                    drop(incoming);
+                let Some(handshake) = admission.try_begin() else {
                     continue;
                 };
-                let session_id = ids.alloc();
-                let tx = event_tx.for_session();
-                let auth_hook = auth_shared.clone();
-                let sess_sem = Arc::clone(&session_sem);
-                let sess_shutdown = shutdown_rx.clone();
-                let rt_inner = rt_clone.clone();
-                rt_clone.spawn(async move {
-                    run_server_session(
-                        incoming,
-                        session_id,
-                        config,
-                        auth_hook,
-                        hs_permit,
-                        sess_sem,
-                        sess_shutdown,
-                        tx,
-                        rt_inner,
-                    )
-                    .await;
-                });
+                tokio::spawn(run_server_session(
+                    incoming,
+                    config,
+                    handshake,
+                    shutdown_rx.clone(),
+                    event_tx.for_session(),
+                    Handle::current(),
+                ));
             }
         });
-        core.tasks.push(accept_task);
+        core.track_task(accept_task);
 
         Ok(Self {
             local_addr,
@@ -771,50 +315,12 @@ impl WebTransportServerDriver {
     }
 }
 
-impl TransportDriver for WebTransportServerDriver {
-    fn poll(
-        &mut self,
-        now: Timestamp,
-        events: &mut Vec<TransportEvent>,
-        budget: PollBudget,
-    ) -> PollOutcome {
-        self.core.poll(now, events, budget)
-    }
-
-    fn try_send(
-        &mut self,
-        session: SessionId,
-        message: OutboundMessage,
-        now: Timestamp,
-    ) -> Result<(), RejectedMessage> {
-        self.core.try_send(session, message, now)
-    }
-
-    fn capabilities(&self, session: SessionId) -> Option<TransportCapabilities> {
-        self.core.capabilities(session)
-    }
-
-    fn payload_limits(&self, session: SessionId) -> Option<PayloadLimits> {
-        self.core.payload_limits(session)
-    }
-
-    fn telemetry(&self, session: SessionId, now: Timestamp) -> Option<TransportTelemetry> {
-        self.core.telemetry(session, now)
-    }
-
-    fn flush(&mut self, now: Timestamp) {
-        self.core.drain_channel_bounded(now);
-    }
-
-    fn disconnect(&mut self, session: SessionId, reason: DisconnectReason) {
-        let _ = self.core.disconnect(session, reason);
-    }
-}
-
-/// Native QUIC/WebTransport client implementing [`TransportDriver`].
+delegate_transport_driver!(WebTransportServerDriver, core);
+delegate_transport_driver!(WebTransportClientDriver, core);
+/// Native QUIC/WebTransport client implementing [`reelback_core::TransportDriver`].
 pub struct WebTransportClientDriver {
     session_id: SessionId,
-    core: DriverCore,
+    core: AsyncDriverCore<SessionHandle>,
 }
 
 impl WebTransportClientDriver {
@@ -861,11 +367,10 @@ impl WebTransportClientDriver {
 
         let _enter = rt.enter();
         let endpoint = Endpoint::client(client_cfg).map_err(WebTransportError::Io)?;
-        let (event_tx, event_rx) = EventSender::channel(config);
-        let (shutdown_tx, shutdown_rx) = watch::channel(false);
-        let mut core = DriverCore::new(event_rx, event_tx.clock.clone(), shutdown_tx);
+        let (core, event_tx) = AsyncDriverCore::channel(config.async_limits())
+            .map_err(WebTransportError::InvalidConfig)?;
+        let shutdown_rx = core.shutdown_receiver();
         let session_id = SessionId::new(1, 1);
-        core.opening = Some(session_id);
 
         let rt_inner = rt.clone();
         let conn_task = rt.spawn(async move {
@@ -881,7 +386,7 @@ impl WebTransportClientDriver {
             )
             .await;
         });
-        core.client_task = Some(conn_task);
+        let core = core.opening(session_id, conn_task);
 
         Ok(Self { session_id, core })
     }
@@ -891,62 +396,6 @@ impl WebTransportClientDriver {
     #[must_use]
     pub const fn session_id(&self) -> SessionId {
         self.session_id
-    }
-}
-
-impl TransportDriver for WebTransportClientDriver {
-    fn poll(
-        &mut self,
-        now: Timestamp,
-        events: &mut Vec<TransportEvent>,
-        budget: PollBudget,
-    ) -> PollOutcome {
-        self.core.poll(now, events, budget)
-    }
-
-    fn try_send(
-        &mut self,
-        session: SessionId,
-        message: OutboundMessage,
-        now: Timestamp,
-    ) -> Result<(), RejectedMessage> {
-        self.core.try_send(session, message, now)
-    }
-
-    fn capabilities(&self, session: SessionId) -> Option<TransportCapabilities> {
-        self.core.capabilities(session)
-    }
-
-    fn payload_limits(&self, session: SessionId) -> Option<PayloadLimits> {
-        self.core.payload_limits(session)
-    }
-
-    fn telemetry(&self, session: SessionId, now: Timestamp) -> Option<TransportTelemetry> {
-        self.core.telemetry(session, now)
-    }
-
-    fn flush(&mut self, now: Timestamp) {
-        self.core.drain_channel_bounded(now);
-    }
-
-    fn disconnect(&mut self, session: SessionId, reason: DisconnectReason) {
-        if self.core.opening == Some(session) {
-            // A client owns exactly one producer. Drop its receiver as well as aborting
-            // the task, so even a previously reserved SessionReady cannot resurrect it.
-            self.core.opening = None;
-            let _ = self.core.shutdown_tx.send(true);
-            if let Some(task) = self.core.client_task.take() {
-                task.abort();
-            }
-            self.core.inbound_rx = mpsc::channel(1).1;
-            self.core.sessions.clear();
-            self.core.pending_events.clear();
-            self.core
-                .pending_events
-                .push_back((TransportEvent::Disconnected { session, reason }, None));
-        } else {
-            self.core.disconnect(session, reason);
-        }
     }
 }
 

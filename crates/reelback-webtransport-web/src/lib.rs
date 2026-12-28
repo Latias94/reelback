@@ -30,21 +30,22 @@
 //!     WorkerCommand,
 //! };
 //!
+//! # fn main() -> Result<(),reelback_webtransport_web::WebTransportWebError> {
 //! let mut wt = WebTransportWebCore::connect(
 //!     "https://127.0.0.1:4433/".into(),
 //!     b"token".to_vec(),
 //!     WebTransportWebConfig::default(),
-//! )
-//! .unwrap();
+//! )?;
 //! assert!(matches!(wt.pop_worker_command(), Some(WorkerCommand::Connect { .. })));
 //!
 //! let mut ws = WebSocketWebCore::connect(
 //!     "wss://example.com/ws".into(),
 //!     b"token".to_vec(),
 //!     WebSocketWebConfig::default(),
-//! )
-//! .unwrap();
+//! )?;
 //! assert!(matches!(ws.pop_worker_command(), Some(WorkerCommand::ConnectWebSocket { .. })));
+//! # Ok(())
+//! # }
 //! ```
 
 #![no_std]
@@ -64,7 +65,7 @@
 
 extern crate alloc;
 
-pub mod protocol;
+pub use reelback_core::transport_framing::wt as protocol;
 pub mod state;
 
 #[cfg(target_arch = "wasm32")]
@@ -76,14 +77,10 @@ pub mod wasm_driver;
 /// `Blob` URL or served from a static same-origin URL under strict CSP policies.
 pub const WORKER_SCRIPT_SOURCE: &str = include_str!("../js/reelback_wt_worker.js");
 
+pub use protocol::*;
 pub use protocol::{
-    DATAGRAM_TAG_DATA, DATAGRAM_TAG_PING, DATAGRAM_TAG_PONG, DecodedDatagram, FRAME_TAG_DATA,
-    FRAME_TAG_HANDSHAKE_OK, FRAME_TAG_HANDSHAKE_REJECT, FRAME_TAG_HANDSHAKE_REQ, HandshakeRequest,
-    HandshakeResponse, MAX_AUTH_PAYLOAD_BYTES, MAX_BULK_STREAMS, MIN_BULK_STREAMS, ProtocolError,
-    STREAM_ROLE_BULK_BASE, STREAM_ROLE_ORDERED, WT_PROTOCOL_VERSION, bulk_role_for_slot,
-    clamp_bulk_streams, decode_datagram, decode_handshake_request, decode_handshake_response,
-    decode_stream_frame, encode_datagram_data, encode_handshake_ok, encode_handshake_reject,
-    encode_handshake_request, encode_keepalive_datagram, encode_stream_frame, parse_stream_role,
+    DecodedWtDatagram as DecodedDatagram, WtHandshakeRequest as HandshakeRequest,
+    WtHandshakeResponse as HandshakeResponse, WtProtocolError as ProtocolError,
 };
 pub use state::{
     PageVisibility, VisibilityResilienceController, WebSocketWebConfig, WebSocketWebCore,

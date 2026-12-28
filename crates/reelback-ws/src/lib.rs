@@ -24,18 +24,20 @@
 //! use reelback_core::PeerId;
 //! use reelback_ws::{WebSocketClientDriver, WebSocketConfig, WebSocketServerDriver};
 //!
-//! let rt = tokio::runtime::Runtime::new().unwrap();
+//! # fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! let rt = tokio::runtime::Runtime::new()?;
 //! let cfg = WebSocketConfig::wan_fallback();
 //! let server = WebSocketServerDriver::bind(
 //!     (Ipv4Addr::LOCALHOST, 0).into(),
 //!     cfg.clone(),
 //!     |token: &[u8]| if token == b"ok" { Ok(PeerId(1)) } else { Err(401) },
 //!     rt.handle(),
-//! )
-//! .unwrap();
+//! )?;
 //!
 //! let url = format!("ws://{}", server.local_addr());
-//! let _client = WebSocketClientDriver::connect(url, b"ok".to_vec(), cfg, rt.handle()).unwrap();
+//! let _client = WebSocketClientDriver::connect(url, b"ok".to_vec(), cfg, rt.handle())?;
+//! # Ok(())
+//! # }
 //! ```
 
 #![forbid(unsafe_code)]

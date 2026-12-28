@@ -7,10 +7,11 @@ use alloc::vec::Vec;
 use core::fmt;
 
 use reelback_core::{
-    BulkCapability, DisconnectReason, InboundMessage, Lane, LaneTelemetry, OutboundMessage,
-    PayloadLimits, PollBudget, PollBudgetDecision, PollBudgetTracker, PollOutcome, RejectedMessage,
-    ReliabilityOwner, SendError, SessionId, Timestamp, TransportCapabilities, TransportDriver,
-    TransportEvent, TransportTelemetry, UnreliableCapability,
+    BoundedEventQueue, BulkCapability, DisconnectReason, InboundMessage, Lane, LaneTelemetry,
+    OutboundMessage, OutboundSendDisposition, PayloadLimits, PollBudget, PollOutcome,
+    RejectedMessage, ReliabilityOwner, RttSmoother, SendError, SessionId, Timestamp,
+    TransportCapabilities, TransportDriver, TransportEvent, TransportTelemetry,
+    UnreliableCapability, validate_outbound_send,
 };
 
 use crate::protocol::{MAX_AUTH_PAYLOAD_BYTES, clamp_bulk_streams};
@@ -49,6 +50,8 @@ pub struct WebTransportWebConfig {
     pub max_pending_events: usize,
     /// Worker-side QUIC keepalive datagram interval in milliseconds (runs independent of rAF).
     pub keepalive_interval_ms: u32,
+    /// Cumulative deadline for establishing all streams, in milliseconds.
+    pub handshake_timeout_ms: u32,
     /// Minimum hidden-tab duration in microseconds before foreground return triggers `HardResync`
     /// (default `1_500_000` us = 1.5 s).
     pub hidden_resync_threshold_us: u64,
@@ -65,6 +68,7 @@ impl Default for WebTransportWebConfig {
             max_outbound_commands: 512,
             max_pending_events: 4096,
             keepalive_interval_ms: 2_000,
+            handshake_timeout_ms: 10_000,
             hidden_resync_threshold_us: 1_500_000,
             server_certificate_hashes: Vec::new(),
         }
@@ -74,6 +78,11 @@ impl Default for WebTransportWebConfig {
 impl WebTransportWebConfig {
     /// Validates configuration parameters.
     pub fn validate(&self) -> Result<(), WebTransportWebError> {
+        if self.handshake_timeout_ms == 0 || self.handshake_timeout_ms > i32::MAX as u32 {
+            return Err(WebTransportWebError::InvalidConfig(
+                "invalid WT handshake timeout",
+            ));
+        }
         if self.max_reliable_message == 0 {
             return Err(WebTransportWebError::InvalidConfig(
                 "max_reliable_message must be > 0",
@@ -323,6 +332,8 @@ pub enum WorkerCommand {
         preferred_bulk_chunk: usize,
         /// Worker-side keepalive ping interval in milliseconds.
         keepalive_interval_ms: u32,
+        /// Overall handshake deadline.
+        handshake_timeout_ms: u32,
         /// Initial reliable RX credit window preventing Worker -> main-thread OOM.
         initial_rx_credits: usize,
         /// Opaque authentication payload forwarded to server `AuthHook`.
@@ -433,15 +444,6 @@ pub enum WorkerEvent {
     },
 }
 
-/// Outcome of pre-flight send validation used by `WebTransportWebDriver` on Wasm32.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PreparedSend {
-    /// Message is valid and must be posted to the Dedicated Web Worker.
-    Dispatch,
-    /// Expired fast message or replaceable snapshot shed while hidden.
-    Shed,
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SessionLifecycle {
     Connecting,
@@ -465,11 +467,11 @@ pub struct BrowserCore<const WS: bool> {
     capabilities: TransportCapabilities,
     limits: PayloadLimits,
     outbound_commands: VecDeque<WorkerCommand>,
-    pending_events: VecDeque<TransportEvent>,
+    pending_events: BoundedEventQueue,
     last_delivered_mtu_rev: u32,
     mtu_queued: bool,
     visibility: VisibilityResilienceController,
-    rtt_us: Option<u64>,
+    rtt: RttSmoother,
     tx_bytes: u64,
     rx_bytes: u64,
     application_drops: u64,
@@ -510,6 +512,7 @@ impl WebTransportWebCore {
             max_reliable_message: config.max_reliable_message,
             preferred_bulk_chunk: config.preferred_bulk_chunk,
             keepalive_interval_ms: config.keepalive_interval_ms.min(i32::MAX as u32),
+            handshake_timeout_ms: config.handshake_timeout_ms,
             initial_rx_credits,
             auth_payload,
             server_certificate_hashes: config.server_certificate_hashes,
@@ -602,10 +605,10 @@ impl<const WS: bool> BrowserCore<WS> {
             capabilities,
             limits,
             outbound_commands: VecDeque::from([command]),
-            pending_events: VecDeque::new(),
+            pending_events: BoundedEventQueue::new(max_pending_events, max_pending_events, 2),
             last_delivered_mtu_rev: 0,
             mtu_queued: false,
-            rtt_us: None,
+            rtt: RttSmoother::default(),
             tx_bytes: 0,
             rx_bytes: 0,
             application_drops: 0,
@@ -667,61 +670,45 @@ impl<const WS: bool> BrowserCore<WS> {
     pub(crate) fn ipc_failed(&mut self) {
         self.outbound_commands.clear();
         // Replace an unreported local close if its Disconnect command failed.
-        if self.lifecycle == SessionLifecycle::Closed
-            && !self
-                .pending_events
-                .iter()
-                .any(|ev| matches!(ev, TransportEvent::Disconnected { .. }))
-        {
+        if self.lifecycle == SessionLifecycle::Closed && self.pending_events.is_empty() {
             return;
         }
-        self.lifecycle = SessionLifecycle::Closed;
-        self.in_flight_sends = 0;
-        self.lanes = [LaneTelemetry::default(); 3];
-        self.pending_events.clear();
-        self.pending_events.push_back(TransportEvent::Disconnected {
-            session: self.session_id,
-            reason: DisconnectReason::TransportFault(23),
-        });
+        self.reset_ingress();
+        self.stage_disconnect(DisconnectReason::TransportFault(23));
     }
 
-    /// Pre-validates an outbound message without taking ownership (used by Wasm32 direct-post
-    /// path so IPC failures return `Err(RejectedMessage)` with zero silent reliable drops).
+    /// Validate before taking a worker credit. Preserve ownership on every rejection.
     pub fn prepare_send(
         &mut self,
         session: SessionId,
-        message: &OutboundMessage,
+        message: OutboundMessage,
         now: Timestamp,
-    ) -> Result<PreparedSend, SendError> {
-        if !matches!(self.lifecycle, SessionLifecycle::Connected) || session != self.session_id {
-            return Err(SendError::NotConnected);
-        }
-        let max_len = match message.lane {
-            Lane::UnreliableFast => {
-                if self.limits.max_unreliable_payload == 0 {
-                    return Err(SendError::UnsupportedLane);
-                }
-                self.limits.max_unreliable_payload
-            }
-            Lane::ReliableBulk | Lane::ReliableOrdered => self.limits.max_reliable_message,
-        };
-        if message.payload.len() > max_len {
-            return Err(SendError::TooLarge {
-                actual: message.payload.len(),
-                maximum: max_len,
+    ) -> Result<Option<OutboundMessage>, RejectedMessage> {
+        if self.lifecycle != SessionLifecycle::Connected || session != self.session_id {
+            return Err(RejectedMessage {
+                message,
+                error: SendError::NotConnected,
             });
         }
-        if message.lane == Lane::UnreliableFast
-            && (message.is_expired(now)
-                || (self.visibility.is_hidden() && message.is_replaceable_snapshot))
-        {
-            self.application_drops = self.application_drops.saturating_add(1);
-            return Ok(PreparedSend::Shed);
+        match validate_outbound_send(self.limits, message, now)? {
+            OutboundSendDisposition::Send(message)
+                if !(message.lane == Lane::UnreliableFast
+                    && self.visibility.is_hidden()
+                    && message.is_replaceable_snapshot) =>
+            {
+                if self.in_flight_sends >= self.max_outbound_commands {
+                    return Err(RejectedMessage {
+                        message,
+                        error: SendError::WouldBlock,
+                    });
+                }
+                Ok(Some(message))
+            }
+            _ => {
+                self.application_drops = self.application_drops.saturating_add(1);
+                Ok(None)
+            }
         }
-        if self.in_flight_sends >= self.max_outbound_commands {
-            return Err(SendError::WouldBlock);
-        }
-        Ok(PreparedSend::Dispatch)
     }
 
     /// Records a message handed off to the Worker (credits freed upon `WorkerEvent::TxAck`;
@@ -777,7 +764,7 @@ impl<const WS: bool> BrowserCore<WS> {
                     preferred_bulk_chunk,
                     revision: 1,
                 };
-                self.pending_events.push_back(TransportEvent::Connected {
+                let _ = self.pending_events.push(TransportEvent::Connected {
                     session: self.session_id,
                     peer_id: None,
                     capabilities: self.capabilities,
@@ -788,51 +775,25 @@ impl<const WS: bool> BrowserCore<WS> {
                 if !matches!(self.lifecycle, SessionLifecycle::Connected) {
                     return true;
                 }
-                // WS snapshots can only be shed in the worker, before consuming a credit.
-                if self.pending_events.len() >= self.max_pending_events {
-                    if !WS && lane == Lane::UnreliableFast {
-                        self.application_drops = self.application_drops.saturating_add(1);
-                        return true;
-                    }
-                    if !WS
-                        && let Some(pos) = self.pending_events.iter().position(|ev| {
-                            matches!(
-                                ev,
-                                TransportEvent::Message(m) if m.lane == Lane::UnreliableFast
-                            )
-                        })
-                    {
-                        let _ = self.pending_events.remove(pos);
-                        self.application_drops = self.application_drops.saturating_add(1);
-                    } else if let Some(pos) = self
-                        .pending_events
-                        .iter()
-                        .position(|e| matches!(e, TransportEvent::PayloadLimitsChanged { .. }))
-                    {
-                        // A control update must never consume a granted reliable credit.
-                        self.pending_events.remove(pos);
-                        self.mtu_queued = false;
-                    } else {
-                        self.fail_closed(DisconnectReason::TransportFault(22));
-                        return true;
-                    }
+                let bytes = payload.len();
+                let event = TransportEvent::Message(InboundMessage {
+                    session: self.session_id,
+                    lane,
+                    received_at: now,
+                    payload,
+                });
+                if self.admit_message(event, lane) {
+                    self.rx_bytes = self.rx_bytes.saturating_add(bytes as u64);
                 }
-                self.rx_bytes = self.rx_bytes.saturating_add(payload.len() as u64);
-                self.pending_events
-                    .push_back(TransportEvent::Message(InboundMessage {
-                        session: self.session_id,
-                        lane,
-                        received_at: now,
-                        payload,
-                    }));
             }
             WorkerEvent::RttSample { rtt_us } => {
                 // Ignore suspended timers and bound the influence of short scheduling spikes.
                 if !self.visibility.is_hidden() && rtt_us < 5_000_000 {
-                    self.rtt_us = Some(self.rtt_us.map_or(rtt_us, |old| {
-                        let sample = rtt_us.min((old * 8).max(250_000));
-                        (old * 7 + sample) / 8
-                    }));
+                    let sample = self
+                        .rtt
+                        .smoothed_us()
+                        .map_or(rtt_us, |old| rtt_us.min((old * 8).max(250_000)));
+                    self.rtt.observe(sample);
                 }
             }
             WorkerEvent::PayloadLimitsChanged {
@@ -879,6 +840,87 @@ impl<const WS: bool> BrowserCore<WS> {
         true
     }
 
+    fn reset_ingress(&mut self) {
+        self.pending_events =
+            BoundedEventQueue::new(self.max_pending_events, self.max_pending_events, 2);
+        self.mtu_queued = false;
+    }
+
+    fn admit_message(&mut self, event: TransportEvent, lane: Lane) -> bool {
+        if self.pending_events.len() >= self.max_pending_events {
+            // Every WS message already consumed a reliable credit, even on Lane 0.
+            if WS {
+                self.fail_closed(DisconnectReason::TransportFault(22));
+                return false;
+            }
+            // Keep the original datagram when the browser's receive window is full.
+            if lane == Lane::UnreliableFast {
+                self.application_drops = self.application_drops.saturating_add(1);
+                return false;
+            }
+            // The browser counts Connected against its data window. The shared
+            // queue counts it separately until the first poll delivers it.
+            if self.last_delivered_mtu_rev == 0 && !self.reclaim_browser_slot() {
+                self.fail_closed(DisconnectReason::TransportFault(22));
+                return false;
+            }
+        }
+        match self.pending_events.push(event) {
+            Ok(evicted) => {
+                if evicted.is_some() {
+                    self.application_drops = self.application_drops.saturating_add(1);
+                }
+                return true;
+            }
+            // Only displace a marker if the shared queue found no fast victim.
+            Err((_, event)) if self.mtu_queued && self.reclaim_browser_slot() => {
+                if self.pending_events.push(event).is_ok() {
+                    return true;
+                }
+            }
+            Err(_) => {}
+        }
+        self.fail_closed(DisconnectReason::TransportFault(22));
+        false
+    }
+
+    // The core queue exposes no arbitrary removal. Only the two exceptional
+    // browser control cases above need to inspect the undelivered FIFO.
+    fn reclaim_browser_slot(&mut self) -> bool {
+        let mut staged = Vec::with_capacity(self.pending_events.len());
+        let _ = self.pending_events.drain_with_budget(
+            PollBudget {
+                max_events: usize::MAX,
+                max_bytes: usize::MAX,
+            },
+            &mut staged,
+        );
+        let victim = staged
+            .iter()
+            .position(
+                |ev| matches!(ev, TransportEvent::Message(m) if m.lane == Lane::UnreliableFast),
+            )
+            .or_else(|| {
+                staged
+                    .iter()
+                    .position(|ev| matches!(ev, TransportEvent::PayloadLimitsChanged { .. }))
+            });
+        if let Some(pos) = victim {
+            if matches!(
+                staged.remove(pos),
+                TransportEvent::PayloadLimitsChanged { .. }
+            ) {
+                self.mtu_queued = false;
+            } else {
+                self.application_drops = self.application_drops.saturating_add(1);
+            }
+        }
+        for ev in staged {
+            let _ = self.pending_events.push(ev);
+        }
+        victim.is_some()
+    }
+
     fn queue_latest_mtu(&mut self) {
         let latest_mtu_rev = self.limits.revision;
         if WS
@@ -889,12 +931,13 @@ impl<const WS: bool> BrowserCore<WS> {
         }
         // Queue at most one marker. The poller reads the latest limits at delivery.
         if !self.mtu_queued && self.pending_events.len() < self.max_pending_events {
-            self.mtu_queued = true;
-            self.pending_events
-                .push_back(TransportEvent::PayloadLimitsChanged {
+            self.mtu_queued = self
+                .pending_events
+                .push(TransportEvent::PayloadLimitsChanged {
                     session: self.session_id,
                     limits: self.limits,
-                });
+                })
+                .is_ok();
         }
     }
 
@@ -908,21 +951,16 @@ impl<const WS: bool> BrowserCore<WS> {
     }
 
     fn stage_disconnect(&mut self, reason: DisconnectReason) {
-        if self
-            .pending_events
-            .iter()
-            .any(|ev| matches!(ev, TransportEvent::Connected { .. }))
-            && !self
-                .pending_events
-                .iter()
-                .any(|ev| matches!(ev, TransportEvent::Message(_)))
+        if self.lifecycle == SessionLifecycle::Connected
+            && self.last_delivered_mtu_rev == 0
+            && self.pending_events.len() == 1 + usize::from(self.mtu_queued)
         {
-            self.pending_events.clear();
+            self.reset_ingress();
         }
         self.lifecycle = SessionLifecycle::Closed;
         self.in_flight_sends = 0;
         self.lanes = [LaneTelemetry::default(); 3];
-        self.pending_events.push_back(TransportEvent::Disconnected {
+        let _ = self.pending_events.push(TransportEvent::Disconnected {
             session: self.session_id,
             reason,
         });
@@ -952,48 +990,45 @@ impl<const WS: bool> TransportDriver for BrowserCore<WS> {
         events: &mut Vec<TransportEvent>,
         budget: PollBudget,
     ) -> PollOutcome {
-        let mut tracker = PollBudgetTracker::new(budget);
+        let start = events.len();
+        let mut outcome = self.pending_events.drain_with_budget(budget, events);
         let mut drained_reliable = 0usize;
-
-        while !tracker.events_exhausted() {
-            let Some(front) = self.pending_events.front() else {
-                break;
-            };
-            let msg_bytes = match front {
-                TransportEvent::Message(m) => m.payload.len(),
-                _ => 0,
-            };
-            if tracker.try_consume(msg_bytes) != PollBudgetDecision::Accept {
-                break;
+        for ev in events.iter_mut().skip(start) {
+            if let TransportEvent::Message(m) = ev {
+                if m.received_at == Timestamp::ZERO && now != Timestamp::ZERO {
+                    m.received_at = now;
+                }
+                if WS || matches!(m.lane, Lane::ReliableOrdered | Lane::ReliableBulk) {
+                    drained_reliable = drained_reliable.saturating_add(1);
+                }
             }
-            if let Some(mut ev) = self.pending_events.pop_front() {
-                if let TransportEvent::Message(ref mut m) = ev {
-                    if m.received_at == Timestamp::ZERO && now != Timestamp::ZERO {
-                        m.received_at = now;
-                    }
-                    if WS || matches!(m.lane, Lane::ReliableOrdered | Lane::ReliableBulk) {
-                        drained_reliable = drained_reliable.saturating_add(1);
-                    }
+            match ev {
+                TransportEvent::Connected { limits, .. } => {
+                    self.last_delivered_mtu_rev = limits.revision
                 }
-                match &mut ev {
-                    TransportEvent::Connected { limits, .. } => {
-                        self.last_delivered_mtu_rev = limits.revision
-                    }
-                    TransportEvent::PayloadLimitsChanged { limits, .. } => {
-                        self.mtu_queued = false;
-                        *limits = self.limits;
-                        self.last_delivered_mtu_rev = limits.revision;
-                    }
-                    _ => {}
+                TransportEvent::PayloadLimitsChanged { limits, .. } => {
+                    self.mtu_queued = false;
+                    *limits = self.limits;
+                    self.last_delivered_mtu_rev = limits.revision;
                 }
-                events.push(ev);
-                // A reliable frame may have displaced the sole pending revision.
-                if !self.mtu_queued && self.limits.revision > self.last_delivered_mtu_rev {
-                    self.queue_latest_mtu();
-                }
+                _ => {}
             }
         }
-
+        self.queue_latest_mtu();
+        // A marker displaced by a reliable credit can fit in the same poll.
+        if !outcome.has_pending_work && self.mtu_queued && events.len() - start < budget.max_events
+        {
+            self.mtu_queued = false;
+            self.last_delivered_mtu_rev = self.limits.revision;
+            outcome = self.pending_events.drain_with_budget(
+                PollBudget {
+                    max_events: 1,
+                    max_bytes: 0,
+                },
+                events,
+            );
+        }
+        outcome.has_pending_work = !self.pending_events.is_empty();
         if drained_reliable > 0 && matches!(self.lifecycle, SessionLifecycle::Connected) {
             self.outbound_commands
                 .push_back(WorkerCommand::GrantRxCredit {
@@ -1001,11 +1036,7 @@ impl<const WS: bool> TransportDriver for BrowserCore<WS> {
                 });
         }
 
-        PollOutcome {
-            next_wakeup: None,
-            has_pending_work: !self.pending_events.is_empty(),
-            blocked_event_min_bytes: tracker.blocked_event_min_bytes(),
-        }
+        outcome
     }
 
     fn try_send(
@@ -1014,20 +1045,16 @@ impl<const WS: bool> TransportDriver for BrowserCore<WS> {
         message: OutboundMessage,
         now: Timestamp,
     ) -> Result<(), RejectedMessage> {
-        match self.prepare_send(session, &message, now) {
-            Ok(PreparedSend::Shed) => Ok(()),
-            Ok(PreparedSend::Dispatch) => {
-                self.record_dispatched(message.lane, message.payload.len());
-                self.outbound_commands.push_back(WorkerCommand::Send {
-                    remaining_us: self.remaining_us(&message, now),
-                    lane: message.lane,
-                    is_replaceable_snapshot: message.is_replaceable_snapshot,
-                    payload: message.payload,
-                });
-                Ok(())
-            }
-            Err(error) => Err(RejectedMessage { message, error }),
+        if let Some(message) = self.prepare_send(session, message, now)? {
+            self.record_dispatched(message.lane, message.payload.len());
+            self.outbound_commands.push_back(WorkerCommand::Send {
+                remaining_us: self.remaining_us(&message, now),
+                lane: message.lane,
+                is_replaceable_snapshot: message.is_replaceable_snapshot,
+                payload: message.payload,
+            });
         }
+        Ok(())
     }
 
     fn capabilities(&self, session: SessionId) -> Option<TransportCapabilities> {
@@ -1047,7 +1074,7 @@ impl<const WS: bool> TransportDriver for BrowserCore<WS> {
         // Zero Double-ARQ: the browser handles reliability natively.
         Some(TransportTelemetry {
             sampled_at: now,
-            smoothed_rtt_us: self.rtt_us,
+            smoothed_rtt_us: self.rtt.smoothed_us(),
             jitter_us: None,
             packet_loss_ppm: None,
             max_consecutive_lost_run: 0,
