@@ -1,0 +1,270 @@
+//! Transport regressions exercised through the public driver contract.
+use reelback_core::{
+    BoundedEventQueue, CandidateSpec, DisconnectReason, FallbackStopReason,
+    FallbackTransportDriver, InMemoryConfig, InMemoryServerDriver, OutboundMessage, PayloadLimits,
+    PollBudget, ReconnectPolicy, SendError, SequentialAuthHook, SessionId, Timestamp,
+    TransportDriver, TransportEvent, UnreliableCapability,
+};
+
+const NOW: Timestamp = Timestamp::ZERO;
+const END: Timestamp = Timestamp(1000);
+const NONE: PollBudget = PollBudget {
+    max_events: 0,
+    max_bytes: 0,
+};
+const ROUTE: CandidateSpec = CandidateSpec::new("local", 1);
+const REJECT: DisconnectReason = DisconnectReason::AuthRejected(403);
+
+fn server(config: InMemoryConfig) -> InMemoryServerDriver {
+    InMemoryServerDriver::new(config, SequentialAuthHook::default())
+}
+
+#[test]
+fn replay_credit_requires_both_local_and_global_room() {
+    let mut queue = BoundedEventQueue::new(2, 1, 1);
+    let a = SessionId::new(1, 1);
+    let b = SessionId::new(2, 1);
+    let c = SessionId::new(3, 1);
+    let marker = |session| TransportEvent::PayloadLimitsChanged {
+        session,
+        limits: PayloadLimits::default(),
+    };
+    queue.push(marker(a)).unwrap();
+    assert!(!queue.can_accept_data(a));
+    assert!(queue.can_accept_data(b));
+    queue.push(marker(b)).unwrap();
+    assert!(!queue.can_accept_data(c));
+    let _ = queue.drain_with_budget(
+        PollBudget {
+            max_events: 1,
+            ..Default::default()
+        },
+        &mut vec![],
+    );
+    assert!(queue.can_accept_data(a));
+    assert!(!queue.can_accept_data(b));
+    assert!(queue.can_accept_data(c));
+}
+
+#[test]
+fn reliable_retry_past_deadline_delivers_on_both_lanes() {
+    let mut srv = server(InMemoryConfig {
+        max_pending_messages: 1,
+        ..Default::default()
+    });
+    let mut client = srv.connect_local_client(vec![]);
+    let id = client.session_id();
+    let _ = srv.poll(NOW, &mut vec![], PollBudget::default());
+    for mut msg in [
+        OutboundMessage::reliable_ordered(vec![1]),
+        OutboundMessage::reliable_bulk(vec![2]),
+    ] {
+        msg.deadline = Some(END);
+        client
+            .try_send(id, OutboundMessage::fast_input(vec![0], Some(END)), END)
+            .unwrap();
+        let rejected = client.try_send(id, msg.clone(), END).unwrap_err();
+        assert_eq!(rejected.error, SendError::WouldBlock);
+        let _ = srv.poll(END, &mut vec![], PollBudget::default());
+        let late = Timestamp(1001);
+        client.try_send(id, rejected.message, late).unwrap();
+        let mut out = vec![];
+        let _ = srv.poll(late, &mut out, PollBudget::default());
+        assert!(
+            matches!(out.as_slice(), [TransportEvent::Message(m)] if m.lane == msg.lane && m.payload == msg.payload)
+        );
+    }
+}
+
+#[test]
+fn oversized_head_reports_size_without_anchoring_round_robin() {
+    let mut srv = server(Default::default());
+    let mut clients = [200, 8, 60].map(|n| (srv.connect_local_client(vec![]), n));
+    let _ = srv.poll(NOW, &mut vec![], PollBudget::default());
+    for (client, n) in &mut clients {
+        for _ in 0..6 {
+            client
+                .try_send(
+                    client.session_id(),
+                    OutboundMessage::reliable_ordered(vec![0; *n]),
+                    NOW,
+                )
+                .unwrap();
+        }
+    }
+    for len in [8, 60].into_iter().cycle().take(12) {
+        let mut out = vec![];
+        let result = srv.poll(
+            NOW,
+            &mut out,
+            PollBudget {
+                max_events: 1,
+                max_bytes: 64,
+            },
+        );
+        assert_eq!(result.blocked_event_min_bytes, Some(200));
+        assert!(matches!(out.as_slice(), [TransportEvent::Message(m)] if m.payload.len() == len));
+    }
+}
+
+#[test]
+fn datagram_capability_tracks_limit_changes_before_and_after_admission() {
+    let capability = |n: usize| {
+        if n == 0 {
+            UnreliableCapability::Unsupported
+        } else {
+            UnreliableCapability::Datagram
+        }
+    };
+    for (initial, changed) in [(0, 100), (100, 0)] {
+        for before in [false, true] {
+            let limits = PayloadLimits {
+                max_unreliable_payload: initial,
+                ..Default::default()
+            };
+            let mut srv = server(InMemoryConfig {
+                limits,
+                ..Default::default()
+            });
+            let mut client = srv.connect_local_client(vec![]);
+            let id = client.session_id();
+            let updated = PayloadLimits {
+                max_unreliable_payload: changed,
+                ..limits
+            };
+            if before {
+                assert!(srv.set_payload_limits(id, updated));
+            }
+            for driver in [&mut srv as &mut dyn TransportDriver, &mut client] {
+                let mut out = vec![];
+                let _ = driver.poll(NOW, &mut out, PollBudget::default());
+                let expected = if before { changed } else { initial };
+                assert!(
+                    matches!(out.as_slice(), [TransportEvent::Connected { capabilities, limits, .. }]
+                        if limits.max_unreliable_payload == expected && capabilities.unreliable == capability(expected))
+                );
+            }
+            if !before {
+                assert!(srv.set_payload_limits(id, updated));
+            }
+            for driver in [&srv as &dyn TransportDriver, &client] {
+                assert_eq!(
+                    driver.capabilities(id).unwrap().unreliable,
+                    capability(changed)
+                );
+                assert_eq!(
+                    driver.payload_limits(id).unwrap().max_unreliable_payload,
+                    changed
+                );
+            }
+        }
+    }
+}
+
+fn queued(srv: &mut InMemoryServerDriver, count: usize, bytes: usize) -> Box<dyn TransportDriver> {
+    let client = srv.connect_local_client(vec![]);
+    let id = client.session_id();
+    assert_eq!(id, SessionId::new(1, 1));
+    let _ = srv.poll(NOW, &mut vec![], PollBudget::default());
+    for _ in 0..count {
+        srv.try_send(id, OutboundMessage::reliable_bulk(vec![3; bytes]), NOW)
+            .unwrap();
+    }
+    Box::new(client)
+}
+
+#[test]
+fn deadline_probe_finds_rejection_behind_late_connection_and_data() {
+    for (max_events, count) in [(0, 0), (1, 0), (0, 1), (1, 1), (1, 80)] {
+        let mut srv = server(Default::default());
+        let mut child = Some(queued(&mut srv, count, 48));
+        srv.disconnect(SessionId::new(1, 1), REJECT);
+        let mut driver = FallbackTransportDriver::new(
+            vec![ROUTE, ROUTE],
+            ReconnectPolicy::no_reconnect(),
+            |_| Ok(child.take().unwrap()),
+        )
+        .unwrap();
+        let mut out = vec![];
+        let _ = driver.poll(NOW, &mut out, NONE);
+        let budget = PollBudget {
+            max_events,
+            max_bytes: 0,
+        };
+        let mut result = driver.poll(END, &mut out, budget);
+        if count == 80 {
+            assert!(out.is_empty() && result.has_pending_work);
+            assert_eq!(driver.active_candidate(), Some((0, "local")));
+            result = driver.poll(END, &mut out, budget);
+        }
+        assert_eq!(
+            driver.stop_reason(),
+            Some(FallbackStopReason::AuthRejected(403))
+        );
+        if max_events == 0 {
+            assert!(out.is_empty() && result.has_pending_work);
+        }
+        let _ = driver.poll(END, &mut out, PollBudget::default());
+        assert!(matches!(
+            out.as_slice(),
+            [TransportEvent::Disconnected { reason: REJECT, .. }]
+        ));
+    }
+}
+
+#[test]
+fn expired_payload_leaves_fresh_candidate_its_full_byte_budget() {
+    let (mut a, mut b) = (server(Default::default()), server(Default::default()));
+    let mut attempts = [queued(&mut a, 1, 48), queued(&mut b, 1, 32)].into_iter();
+    let mut driver =
+        FallbackTransportDriver::new(vec![ROUTE, ROUTE], ReconnectPolicy::no_reconnect(), |_| {
+            Ok(attempts.next().unwrap())
+        })
+        .unwrap();
+    let mut out = vec![];
+    let _ = driver.poll(NOW, &mut out, NONE);
+    let result = driver.poll(
+        END,
+        &mut out,
+        PollBudget {
+            max_bytes: 64,
+            max_events: 2,
+        },
+    );
+    assert_eq!(result.blocked_event_min_bytes, None);
+    assert!(
+        matches!(out.as_slice(), [TransportEvent::Connected { .. }, TransportEvent::Message(m)] if m.payload.len() == 32)
+    );
+}
+
+#[test]
+fn preconnect_terminal_never_reuses_a_retired_external_id() {
+    let (mut a, mut b) = (server(Default::default()), server(Default::default()));
+    let first = queued(&mut a, 0, 0);
+    a.disconnect(SessionId::new(1, 1), DisconnectReason::TimedOut);
+    let second = b.connect_local_client(vec![]);
+    assert_eq!(second.session_id(), SessionId::new(1, 1));
+    b.disconnect(second.session_id(), REJECT);
+    let mut attempts = [first, Box::new(second)].into_iter();
+    let mut driver = FallbackTransportDriver::new(vec![ROUTE], ReconnectPolicy::default(), |_| {
+        Ok(attempts.next().unwrap())
+    })
+    .unwrap();
+    let mut out = vec![];
+    let wake = driver
+        .poll(NOW, &mut out, PollBudget::default())
+        .next_wakeup
+        .unwrap();
+    let _ = driver.poll(wake, &mut out, PollBudget::default());
+    assert!(matches!(out.as_slice(), [
+            TransportEvent::Connected { session: live, .. },
+            TransportEvent::Disconnected { session: retired, .. },
+            TransportEvent::Disconnected { session: fresh, reason: REJECT },
+        ] if live == retired && retired != fresh));
+    let mut sync =
+        FallbackTransportDriver::new(vec![ROUTE], ReconnectPolicy::default(), |_| Err(REJECT))
+            .unwrap();
+    out.clear();
+    let _ = sync.poll(NOW, &mut out, PollBudget::default());
+    assert!(out.is_empty());
+}

@@ -586,6 +586,7 @@ impl WebSocketWebCore {
 }
 
 impl<const WS: bool> BrowserCore<WS> {
+    const CONNECTED_REVISION: u32 = 1;
     fn new(
         command: WorkerCommand,
         capabilities: TransportCapabilities,
@@ -762,7 +763,7 @@ impl<const WS: bool> BrowserCore<WS> {
                     max_unreliable_payload,
                     max_reliable_message: effective_max_rel,
                     preferred_bulk_chunk,
-                    revision: 1,
+                    revision: Self::CONNECTED_REVISION,
                 };
                 let _ = self.pending_events.push(TransportEvent::Connected {
                     session: self.session_id,
@@ -925,7 +926,8 @@ impl<const WS: bool> BrowserCore<WS> {
         let latest_mtu_rev = self.limits.revision;
         if WS
             || self.lifecycle != SessionLifecycle::Connected
-            || latest_mtu_rev <= self.last_delivered_mtu_rev
+            // Connected already carries the initial limits, even while queued.
+            || latest_mtu_rev <= self.last_delivered_mtu_rev.max(Self::CONNECTED_REVISION)
         {
             return;
         }

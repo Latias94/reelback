@@ -196,6 +196,7 @@ impl Fragments {
 
 #[derive(Debug, Default)]
 pub(crate) struct BulkReceiver {
+    head_reserve: usize,
     fragments: Fragments,
     completed: BTreeSet<u32>,
     order: VecDeque<u32>,
@@ -204,13 +205,24 @@ impl BulkReceiver {
     fn receive(
         &mut self,
         c: IncomingChunk<'_>,
+        gap: bool,
         credits: &mut Credits<'_>,
     ) -> Option<Option<Vec<u8>>> {
         if self.completed.contains(&c.msg_id) {
             return Some(None);
         }
-        let available = if self.fragments.0.len() >= MAX_BULK_SLOTS {
+        // A later message may need chunks beyond the current SACK window. Keep
+        // one slot and a full layout free for the first missing sequence. Once
+        // that head completes its credit can serve the next gap. Fragments of
+        // paid slots and single-part messages bypass this new-slot limit.
+        let available = if self.fragments.0.len() >= MAX_BULK_SLOTS - usize::from(gap) {
             0
+        } else if gap {
+            credits
+                .peer
+                .remaining()
+                .min(credits.global.remaining())
+                .saturating_sub(self.head_reserve)
         } else {
             usize::MAX
         };
@@ -338,13 +350,17 @@ impl LaneReceiver {
                 ready: BTreeMap::new(),
             })
         } else {
-            Self::Bulk(BulkReceiver::default())
+            Self::Bulk(BulkReceiver {
+                head_reserve: bill(max_message, part_limit(max_message)),
+                ..Default::default()
+            })
         }
     }
     pub(crate) fn receive(
         &mut self,
         session: SessionId,
         c: IncomingChunk<'_>,
+        gap: bool,
         now: Timestamp,
         credits: &mut Credits<'_>,
         out: &mut Vec<InboundMessage>,
@@ -362,7 +378,7 @@ impl LaneReceiver {
         match self {
             Self::Ordered(stream) => stream.receive(session, c, now, credits, out),
             Self::Bulk(pool) => {
-                if let Some(payload) = pool.receive(c, credits)? {
+                if let Some(payload) = pool.receive(c, gap, credits)? {
                     out.push(InboundMessage {
                         session,
                         lane: Lane::ReliableBulk,
@@ -414,7 +430,14 @@ mod tests {
         };
         assert!(
             stream
-                .receive(session, chunk, Timestamp::ZERO, &mut credits, &mut out)
+                .receive(
+                    session,
+                    chunk,
+                    true,
+                    Timestamp::ZERO,
+                    &mut credits,
+                    &mut out
+                )
                 .is_none()
         );
         assert_eq!(credits.global.used(), 0);
@@ -428,7 +451,14 @@ mod tests {
         };
         assert!(
             stream
-                .receive(session, chunk, Timestamp::ZERO, &mut credits, &mut out)
+                .receive(
+                    session,
+                    chunk,
+                    false,
+                    Timestamp::ZERO,
+                    &mut credits,
+                    &mut out
+                )
                 .is_some()
         );
         assert_eq!(credits.global.used(), head);
@@ -436,7 +466,14 @@ mod tests {
         chunk.chunk_seq = 2;
         assert!(
             stream
-                .receive(session, chunk, Timestamp::ZERO, &mut credits, &mut out)
+                .receive(
+                    session,
+                    chunk,
+                    false,
+                    Timestamp::ZERO,
+                    &mut credits,
+                    &mut out
+                )
                 .is_some()
         );
         assert_eq!(credits.global.used(), 0);

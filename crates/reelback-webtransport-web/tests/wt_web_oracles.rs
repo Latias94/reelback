@@ -522,6 +522,48 @@ fn node_worker_matches_native_and_web_vectors() {
 }
 
 #[test]
+fn deferred_connected_does_not_synthesize_an_initial_mtu_change() {
+    let mut d =
+        WebTransportWebCore::connect("https://example.test".into(), vec![], Default::default())
+            .unwrap();
+    let now = Timestamp::ZERO;
+    let mut events = vec![];
+    d.push_worker_event(
+        WorkerEvent::Connected {
+            bulk_streams: 2,
+            max_reliable_message: 512,
+            max_unreliable_payload: 1200,
+            preferred_bulk_chunk: 128,
+        },
+        now,
+    );
+    let zero = PollBudget {
+        max_events: 0,
+        max_bytes: 0,
+    };
+    assert!(d.poll(now, &mut events, zero).has_pending_work);
+    assert!(events.is_empty());
+    assert!(
+        !d.poll(now, &mut events, PollBudget::default())
+            .has_pending_work
+    );
+    assert!(
+        matches!(events.as_slice(), [TransportEvent::Connected { limits, .. }] if limits.revision == 1)
+    );
+    events.clear();
+    d.push_worker_event(
+        WorkerEvent::PayloadLimitsChanged {
+            max_unreliable_payload: 900,
+        },
+        now,
+    );
+    let _ = d.poll(now, &mut events, PollBudget::default());
+    assert!(
+        matches!(events.as_slice(), [TransportEvent::PayloadLimitsChanged { limits, .. }] if limits.revision == 2)
+    );
+}
+
+#[test]
 fn strict_budget_coalesces_mtu_and_returns_credit_only_after_delivery() {
     let cfg = WebTransportWebConfig {
         max_pending_events: 2,

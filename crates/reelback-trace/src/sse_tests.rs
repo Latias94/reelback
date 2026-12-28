@@ -387,6 +387,91 @@ fn replay_evicts_by_bytes_and_rejects_large_publications() {
     );
 }
 #[test]
+fn accept_retries_transient_failures_and_stops_publication_on_fatal_error() {
+    use io::ErrorKind::*;
+    for kind in [
+        WouldBlock,
+        Interrupted,
+        ConnectionAborted,
+        ConnectionReset,
+        TimedOut,
+        OutOfMemory,
+    ] {
+        assert!(recoverable_accept(&kind.into()));
+    }
+    #[cfg(windows)]
+    assert!(recoverable_accept(&io::Error::from_raw_os_error(10024)));
+    #[cfg(unix)]
+    assert!(recoverable_accept(&io::Error::from_raw_os_error(24)));
+    let mut srv = server(Default::default());
+    let mut attempts = 0;
+    let result = accept_with_retry(&srv.shared, || {
+        attempts += 1;
+        match attempts {
+            1 => Err(WouldBlock.into()),
+            2 => Err(ConnectionReset.into()),
+            _ => Ok(42),
+        }
+    });
+    assert_eq!(result, Some(42));
+    assert_eq!(attempts, 3);
+    assert!(!srv.shared.stopped());
+    assert_eq!(
+        accept_with_retry::<()>(&srv.shared, || Err(InvalidInput.into())),
+        None
+    );
+    assert_eq!(srv.publish_frame(frame(1)), Err(TracePublishError::Stopped));
+    let report = srv.shutdown_and_join(Duration::ZERO);
+    assert_eq!(report.remaining, 0);
+    assert!(!report.clean_exit);
+    assert_eq!(report, srv.shutdown_and_join(Duration::ZERO));
+}
+
+#[test]
+fn wake_retries_until_accept_confirms_exit() {
+    let (tx, rx) = mpsc::sync_channel(1);
+    assert!(tx.try_send(Wake::Interrupt).is_ok());
+    let mut attempts = 0;
+    wake_listener(rx, || {
+        attempts += 1;
+        if attempts == 3 {
+            assert!(tx.try_send(Wake::Finished).is_ok());
+        }
+    });
+    assert_eq!(attempts, 3);
+}
+
+#[test]
+fn timed_out_shutdown_can_wake_the_same_listener_again() {
+    let mut srv = server(Default::default());
+    let (wake, rx) = mpsc::sync_channel(1);
+    srv.wake = wake;
+    let state = srv.shared.clone();
+    state.workers().accepting = true;
+    let (seen, first) = mpsc::channel();
+    srv.worker = Some(thread::spawn(move || {
+        let _slot = ActiveSlot {
+            state,
+            socket: None,
+        };
+        assert!(matches!(
+            rx.recv_timeout(WRITE_TIMEOUT),
+            Ok(Wake::Interrupt)
+        ));
+        assert!(seen.send(()).is_ok());
+        assert!(matches!(
+            rx.recv_timeout(WRITE_TIMEOUT),
+            Ok(Wake::Interrupt)
+        ));
+    }));
+    assert_eq!(srv.shutdown_and_join(Duration::ZERO).remaining, 1);
+    assert!(first.recv_timeout(WRITE_TIMEOUT).is_ok());
+    let report = srv.shutdown_and_join(WRITE_TIMEOUT);
+    assert!(report.clean_exit);
+    assert_eq!(report, srv.shutdown_and_join(Duration::ZERO));
+}
+
+#[test]
 fn shutdown_timeout_is_retryable_and_records_panics() {
     let shared = Arc::new(Shared::new(Default::default()));
     let (tx, rx) = mpsc::channel();

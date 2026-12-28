@@ -3329,6 +3329,55 @@ mod transport_regressions {
     }
 
     #[test]
+    fn bulk_recovers_a_lost_head_across_the_sack_window_with_one_layout() {
+        let mut cfg = config();
+        cfg.max_datagram_bytes = 1200;
+        cfg.max_reliable_message = 73_728;
+        cfg.reassembly_budget.max_per_peer_reassembly_bytes = 147_776;
+        cfg.congestion.enable_pmtu_discovery = false;
+        let (mut s, mut c, _) = pair(cfg.clone(), cfg);
+        let id = c.session_id();
+        assert_eq!(c.payload_limits(id).unwrap().max_reliable_message, 73_728);
+        for payload in [vec![1; 2048], vec![2; 73_728]] {
+            c.try_send(id, OutboundMessage::reliable_bulk(payload), Timestamp::ZERO)
+                .unwrap();
+        }
+        c.flush(Timestamp::ZERO);
+        let mut events = vec![];
+        let mut first_flight = 0;
+        for tick in 0..500 {
+            let now = Timestamp::from_millis(tick * 10);
+            pump_virtual(
+                &mut s,
+                &mut c,
+                (SERVER, CLIENT),
+                now,
+                |from_client, seq, _| {
+                    if tick == 0 && from_client {
+                        first_flight += 1;
+                        return seq <= 2;
+                    }
+                    false
+                },
+                &mut events,
+                &mut vec![],
+            );
+            if c.telemetry(id, now).unwrap().lanes[1].queued_messages == 0 {
+                break;
+            }
+        }
+        assert_eq!(first_flight, 64);
+        assert_eq!(
+            messages(&events),
+            [(Lane::ReliableBulk, 2048), (Lane::ReliableBulk, 73_728)]
+        );
+        assert_eq!(
+            c.telemetry(id, Timestamp::ZERO).unwrap().lanes[1].queued_messages,
+            0
+        );
+    }
+
+    #[test]
     fn ordered_window_one_full_flight_cascades_after_blackhole() {
         let mut cfg = config();
         cfg.reliable.max_ordered_window = 1;

@@ -86,8 +86,9 @@ pub struct UdpConfig {
     pub congestion: CongestionConfig,
     /// Maximum frames per datagram negotiated with the peer.
     pub max_messages_per_packet: u16,
-    /// Shared reassembly limits across reliable lanes. The negotiated message size
-    /// also respects the per-message cap and space for one worst-case layout.
+    /// Shared reassembly limits across reliable lanes. Out-of-order bulk reservations
+    /// leave space for one maximum message at the cumulative ACK frontier.
+    /// The negotiated size respects the per-message cap and one worst-case layout.
     pub reassembly_budget: ReassemblyBudget,
 }
 

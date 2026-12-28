@@ -38,7 +38,7 @@ pub fn validate_outbound_send(
             message: msg,
         });
     }
-    Ok(if msg.is_expired(now) {
+    Ok(if msg.lane == Lane::UnreliableFast && msg.is_expired(now) {
         OutboundSendDisposition::ExpiredDrop
     } else {
         OutboundSendDisposition::Send(msg)
@@ -92,6 +92,20 @@ impl BoundedEventQueue {
     fn fast(e: &TransportEvent) -> bool {
         matches!(e, TransportEvent::Message(m) if m.lane == Lane::UnreliableFast)
     }
+    fn data_usage(&self, sid: SessionId) -> (usize, usize) {
+        let mut total = 0;
+        let mut local = 0;
+        for event in self.events.iter().filter(|e| !Self::control(e)) {
+            total += 1;
+            local += usize::from(event.session_id() == sid);
+        }
+        (total, local)
+    }
+    /// Whether one more data event fits without evicting a queued datagram.
+    pub fn can_accept_data(&self, sid: SessionId) -> bool {
+        let (total, local) = self.data_usage(sid);
+        total < self.capacity && local < self.per_session
+    }
     /// Enqueue or coalesce a limits notification. Returns an evicted fast datagram for drop accounting.
     pub fn push(
         &mut self,
@@ -107,20 +121,15 @@ impl BoundedEventQueue {
         {
             limits.revision = limits.revision.max(old.revision.saturating_add(1));
         }
-        let controls = self.events.iter().filter(|e| Self::control(e)).count();
         let mut evicted = None;
         if Self::control(&event) {
-            if controls >= self.controls {
+            if self.events.iter().filter(|e| Self::control(e)).count() >= self.controls {
                 return Err((IngressError::ControlFull, event));
             }
         } else {
-            let full = self
-                .events
-                .iter()
-                .filter(|e| !Self::control(e) && e.session_id() == sid)
-                .count()
-                >= self.per_session;
-            if full || self.len() - controls >= self.capacity {
+            let (total, local) = self.data_usage(sid);
+            let full = local >= self.per_session;
+            if full || total >= self.capacity {
                 let fast = Self::fast(&event);
                 let victim = self
                     .events

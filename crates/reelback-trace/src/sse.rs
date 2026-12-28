@@ -18,6 +18,8 @@ use std::{
 
 const CORS: &str = "Access-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, OPTIONS\r\nAccess-Control-Allow-Headers: *\r\n";
 const WAKE_TIMEOUT: Duration = Duration::from_millis(250);
+const INITIAL_RETRY: Duration = Duration::from_millis(2);
+const MAX_RETRY: Duration = Duration::from_millis(100);
 const REQUEST_READ_TIMEOUT: Duration = Duration::from_secs(2);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 const PROBE_INTERVAL: Duration = Duration::from_millis(100);
@@ -43,7 +45,7 @@ impl core::error::Error for TracePublishError {}
 /// Cumulative worker status after a shutdown attempt.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SseShutdownReport {
-    /// All tasks exited without panic or poisoned state.
+    /// All tasks exited without listener failure, panic or poisoned state.
     pub clean_exit: bool,
     /// Workers still running, including the accept thread.
     pub remaining: usize,
@@ -57,6 +59,7 @@ struct Workers {
     sockets: Vec<Arc<TcpStream>>,
     tasks: Vec<JoinHandle<()>>,
     accepting: bool,
+    listener_failed: bool,
     panics: usize,
 }
 struct Log {
@@ -181,13 +184,36 @@ impl Workers {
     }
 }
 
+enum Wake {
+    Interrupt,
+    Finished,
+}
+
+// Only the accept thread can confirm that a wake reached it. A successful TCP
+// connect alone does not imply the listener has returned from accept().
+fn wake_listener(rx: mpsc::Receiver<Wake>, mut connect: impl FnMut()) {
+    if !matches!(rx.recv(), Ok(Wake::Interrupt)) {
+        return;
+    }
+    let mut delay = INITIAL_RETRY;
+    loop {
+        connect();
+        match rx.recv_timeout(delay) {
+            Ok(Wake::Finished) | Err(mpsc::RecvTimeoutError::Disconnected) => return,
+            Ok(Wake::Interrupt) | Err(mpsc::RecvTimeoutError::Timeout) => {
+                delay = (delay * 2).min(MAX_RETRY);
+            }
+        }
+    }
+}
+
 /// Plain HTTP diagnostics bridge with wildcard CORS. Bind only on a trusted interface.
 /// Each socket has an independent writer and cursor into the same typed history.
 pub struct TraceSseServer {
     addr: SocketAddr,
     shared: Arc<Shared>,
     worker: Option<JoinHandle<()>>,
-    wake: mpsc::SyncSender<()>,
+    wake: mpsc::SyncSender<Wake>,
 }
 impl TraceSseServer {
     /// Accept at most max_clients simultaneous connections, including pending requests.
@@ -220,10 +246,11 @@ impl TraceSseServer {
         // listener that cannot be woken. The probe never occupies a client slot.
         let probe = TcpStream::connect_timeout(&target, WAKE_TIMEOUT)?;
         let probe_addr = probe.local_addr()?;
+        let finished = wake.clone();
         let waker = thread::Builder::new().spawn(move || {
-            if rx.recv().is_ok() {
+            wake_listener(rx, || {
                 let _ = TcpStream::connect_timeout(&target, WAKE_TIMEOUT);
-            }
+            });
         })?;
         let worker = thread::Builder::new().spawn(move || {
             let _accept = ActiveSlot {
@@ -231,9 +258,8 @@ impl TraceSseServer {
                 socket: None,
             };
             accept(&listener, &state, max_clients, Some(probe_addr));
-            if state.stopped() {
-                let _ = waker.join();
-            }
+            let _ = finished.send(Wake::Finished);
+            let _ = waker.join();
         })?;
         Ok(Self {
             addr,
@@ -291,15 +317,22 @@ impl TraceSseServer {
     pub fn dropped_items(&self) -> usize {
         self.shared.drops.load(Ordering::Relaxed)
     }
+    fn signal_stop(&self) {
+        self.shared.stop.store(true, Ordering::Release);
+        if self
+            .worker
+            .as_ref()
+            .is_some_and(|worker| !worker.is_finished())
+        {
+            let _ = self.wake.try_send(Wake::Interrupt);
+        }
+        self.shared.changed.notify_all();
+        self.shared.completed.notify_all();
+    }
     /// Cancel socket I/O without waiting for threads to exit.
     pub fn request_stop(&self) {
-        if self.shared.stop.swap(true, Ordering::AcqRel) {
-            return;
-        }
-        let _ = self.wake.try_send(());
-        self.shared.changed.notify_all();
-        // Never wait for the registry in Drop. The accept guard also interrupts sockets
-        // on exit, covering a concurrent registration or worker completion.
+        self.signal_stop();
+        // The accept guard also interrupts sockets on exit, covering a concurrent registration.
         match self.shared.workers.try_lock() {
             Ok(workers) => workers.interrupt(),
             Err(std::sync::TryLockError::Poisoned(error)) => self
@@ -308,7 +341,6 @@ impl TraceSseServer {
                 .interrupt(),
             Err(std::sync::TryLockError::WouldBlock) => {}
         }
-        self.shared.completed.notify_all();
     }
     /// Wait for worker completion. A timed-out call can be retried.
     pub fn shutdown_and_join(&mut self, timeout: Duration) -> SseShutdownReport {
@@ -335,7 +367,10 @@ impl TraceSseServer {
             workers.tasks.len().max(workers.sockets.len()) + usize::from(workers.accepting);
         let poisoned = self.shared.poisoned.load(Ordering::Acquire);
         SseShutdownReport {
-            clean_exit: remaining == 0 && workers.panics == 0 && !poisoned,
+            clean_exit: remaining == 0
+                && workers.panics == 0
+                && !workers.listener_failed
+                && !poisoned,
             remaining,
             panicked_threads: workers.panics,
             poisoned,
@@ -344,8 +379,75 @@ impl TraceSseServer {
 }
 impl Drop for TraceSseServer {
     fn drop(&mut self) {
-        self.request_stop();
+        self.signal_stop();
     }
+}
+
+fn recoverable_accept(error: &io::Error) -> bool {
+    use io::ErrorKind::*;
+    if matches!(
+        error.kind(),
+        WouldBlock
+            | Interrupted
+            | ConnectionAborted
+            | ConnectionReset
+            | TimedOut
+            | OutOfMemory
+            | ResourceBusy
+            | NetworkDown
+            | NetworkUnreachable
+            | HostUnreachable
+    ) {
+        return true;
+    }
+    // File descriptor and socket buffer exhaustion have no portable ErrorKind.
+    #[cfg(windows)]
+    {
+        // WSAEMFILE, WSAENOBUFS
+        matches!(error.raw_os_error(), Some(10024 | 10055))
+    }
+    #[cfg(unix)]
+    {
+        // ENFILE and EMFILE, plus platform-specific ENOBUFS.
+        match error.raw_os_error() {
+            Some(23 | 24) => true,
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            Some(105) => true,
+            #[cfg(any(
+                target_vendor = "apple",
+                target_os = "freebsd",
+                target_os = "openbsd",
+                target_os = "netbsd",
+                target_os = "dragonfly"
+            ))]
+            Some(55) => true,
+            _ => false,
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        false
+    }
+}
+
+fn accept_with_retry<T>(shared: &Shared, mut incoming: impl FnMut() -> io::Result<T>) -> Option<T> {
+    let mut delay = INITIAL_RETRY;
+    while !shared.stopped() {
+        match incoming() {
+            Ok(pair) => return Some(pair),
+            Err(error) if recoverable_accept(&error) => {
+                thread::sleep(delay);
+                delay = (delay * 2).min(MAX_RETRY);
+            }
+            Err(_) => {
+                shared.workers().listener_failed = true;
+                shared.stop.store(true, Ordering::Release);
+                shared.changed.notify_all();
+                return None;
+            }
+        }
+    }
+    None
 }
 
 fn accept(
@@ -354,13 +456,7 @@ fn accept(
     limit: usize,
     mut probe: Option<SocketAddr>,
 ) {
-    while !shared.stopped() {
-        let (mut socket, peer) = match listener.accept() {
-            Ok(pair) => pair,
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(e) if e.kind() == io::ErrorKind::ConnectionAborted => continue,
-            Err(_) => break,
-        };
+    while let Some((mut socket, peer)) = accept_with_retry(shared, || listener.accept()) {
         if shared.stopped() {
             break;
         }

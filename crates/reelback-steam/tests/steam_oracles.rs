@@ -710,13 +710,82 @@ fn fast_eviction_and_reliable_overflow_are_observable() {
 }
 
 #[test]
+fn overflow_consumes_pending_remote_close_without_a_second_dial_failure() {
+    let net = MockGnsNetwork::new();
+    let server = net.create_backend();
+    let client = net.create_backend();
+    net.connect(&server, &client, GnsQuickStatus::default());
+    let cfg = GnsConfig {
+        max_pending_events: 4,
+        max_sessions: 2,
+        ..Default::default()
+    };
+    let mut srv = GnsTransportDriver::new_server(
+        server,
+        cfg,
+        SteamTicketAuth {
+            expected: vec![],
+            next_peer: 1,
+        },
+    )
+    .unwrap();
+    let mut cli = GnsTransportDriver::new_client(client, cfg, vec![]).unwrap();
+    let now = Timestamp::ZERO;
+    let mut events = vec![];
+    let _ = cli.poll(now, &mut events, PollBudget::default());
+    let _ = srv.poll(now, &mut events, PollBudget::default());
+    let _ = cli.poll(now, &mut events, PollBudget::default());
+    let [
+        TransportEvent::Connected { session: local, .. },
+        TransportEvent::Connected {
+            session: remote, ..
+        },
+    ] = events.as_slice()
+    else {
+        panic!("{events:?}")
+    };
+    let (local, remote) = (*local, *remote);
+    events.clear();
+    for i in 0..3 {
+        srv.try_send(local, OutboundMessage::reliable_ordered(vec![i]), now)
+            .unwrap();
+    }
+    srv.disconnect(local, DisconnectReason::LocalClose(42));
+    for _ in 0..2 {
+        let _ = cli.poll(now, &mut events, PollBudget::default());
+    }
+    assert!(matches!(events.as_slice(), [
+            TransportEvent::Message(a),
+            TransportEvent::Message(b),
+            TransportEvent::Disconnected { session, reason: DisconnectReason::TransportFault(13) },
+        ] if a.payload == [0] && b.payload == [1] && *session == remote));
+    assert_eq!(cli.session_count(), 0);
+}
+
+#[test]
 fn early_replay_is_batched_without_losing_frames() {
+    check_early_replay(10, PollBudget::default());
+}
+
+#[test]
+fn early_replay_waits_for_undelivered_frames_to_drain() {
+    check_early_replay(
+        4,
+        PollBudget {
+            max_events: 1,
+            ..Default::default()
+        },
+    );
+}
+
+fn check_early_replay(count: u8, budget: PollBudget) {
     use reelback_steam::{GnsInboundFrame, GnsSendFlags, GnsSocketBackend};
     let net = MockGnsNetwork::new();
     let server = net.create_backend();
     let mut client = net.create_backend();
     let cfg = GnsConfig {
         max_pending_events: 4,
+        max_sessions: 2,
         ..Default::default()
     };
     let mut srv = GnsTransportDriver::new_server(
@@ -743,7 +812,7 @@ fn early_replay_is_batched_without_losing_frames() {
     let GnsInboundFrame::Message { payload, .. } = &frames[0] else {
         panic!()
     };
-    for i in 0..10 {
+    for i in 0..count {
         srv.try_send(session, OutboundMessage::reliable_bulk(vec![i]), now)
             .unwrap();
     }
@@ -752,8 +821,8 @@ fn early_replay_is_batched_without_losing_frames() {
         .unwrap();
     for _ in 0..12 {
         let before = events.len();
-        let out = cli.poll(now, &mut events, PollBudget::default());
-        assert!(events.len() - before <= cfg.max_pending_events);
+        let out = cli.poll(now, &mut events, budget);
+        assert!(events.len() - before <= cfg.max_pending_events.min(budget.max_events));
         if !out.has_pending_work {
             break;
         }
@@ -770,8 +839,10 @@ fn early_replay_is_batched_without_losing_frames() {
                 _ => None,
             })
             .collect::<Vec<_>>(),
-        (0..10).collect::<Vec<_>>()
+        (0..count).collect::<Vec<_>>()
     );
+    assert_eq!(events.len(), usize::from(count) + 1);
+    assert_eq!(cli.session_count(), 1);
     srv.close_all();
     assert_eq!(server.active_link_count(), 0);
 }
@@ -1038,6 +1109,47 @@ mod callbacks {
         let mut events = vec![];
         let _ = driver.poll(Timestamp::ZERO, &mut events, PollBudget::default());
         events
+    }
+
+    #[test]
+    fn bridge_reuses_handle_before_previous_terminal_is_polled() {
+        use reelback_steam::GnsInboundFrame;
+        let mut backend = SteamworksGnsBackend::new(Api::default());
+        let h = GnsConnHandle(3);
+        let mut events = vec![];
+        backend.connected(h, false);
+        backend.poll_events(&mut events, 1);
+        events.clear();
+        backend.closed(h, DisconnectReason::RemoteClose(7));
+        backend.connected(h, true);
+        assert!(backend.close_pending(h));
+        assert_eq!(
+            backend.send_message(h, 0, GnsSendFlags::RELIABLE, &[4]),
+            Err(GnsSendError::NotConnected)
+        );
+        backend.poll_events(&mut events, 1);
+        backend.poll_events(&mut events, 1);
+        assert!(matches!(events.as_slice(), [
+                GnsInboundFrame::Closed { handle: a, reason: DisconnectReason::RemoteClose(7) },
+                GnsInboundFrame::Connected { handle: b, inbound: true },
+            ] if *a == h && *b == h));
+        assert!(!backend.close_pending(h));
+        backend
+            .send_message(h, 0, GnsSendFlags::RELIABLE, &[5])
+            .unwrap();
+        assert_eq!(backend.api_mut().sent, [vec![5]]);
+        // Local teardown of an earlier incarnation must leave the new handle owned.
+        backend.closed(h, DisconnectReason::RemoteClose(8));
+        backend.connected(h, false);
+        backend.close_connection(h, 9, false);
+        assert!(backend.api_mut().close.is_none());
+        events.clear();
+        backend.poll_events(&mut events, 2);
+        assert!(
+            matches!(events.as_slice(), [GnsInboundFrame::Connected { handle, inbound: false }] if *handle == h)
+        );
+        backend.close_connection(h, 10, false);
+        assert_eq!(backend.api_mut().close, Some((10, false, 0)));
     }
 
     #[test]

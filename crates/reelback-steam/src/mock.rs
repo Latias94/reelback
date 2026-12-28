@@ -241,18 +241,23 @@ impl GnsSocketBackend for MockGnsBackend {
 
     fn close_connection(&mut self, handle: GnsConnHandle, code: u16, _linger: bool) {
         let mut eps = self.net.endpoints.borrow_mut();
-        let remote = eps
-            .get_mut(self.endpoint_id)
-            .and_then(|ep| ep.links.remove(&handle))
-            .map(|link| (link.remote_endpoint, link.remote_handle));
-        if let Some((remote_ep, remote_handle)) = remote
-            && let Some(dst) = eps.get_mut(remote_ep)
+        let Some(local) = eps.get_mut(self.endpoint_id) else {
+            return;
+        };
+        local.inbox.retain(|ev| match ev {
+            GnsInboundFrame::Connected { handle: h, .. }
+            | GnsInboundFrame::Message { handle: h, .. }
+            | GnsInboundFrame::Closed { handle: h, .. } => *h != handle,
+        });
+        if let Some(link) = local.links.remove(&handle)
+            && !link.closed
+            && let Some(dst) = eps.get_mut(link.remote_endpoint)
+            && let Some(remote) = dst.links.get_mut(&link.remote_handle)
+            && !remote.closed
         {
-            if let Some(rlink) = dst.links.get_mut(&remote_handle) {
-                rlink.closed = true;
-            }
+            remote.closed = true;
             dst.inbox.push_back(GnsInboundFrame::Closed {
-                handle: remote_handle,
+                handle: link.remote_handle,
                 reason: DisconnectReason::RemoteClose(code),
             });
         }

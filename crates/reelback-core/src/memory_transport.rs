@@ -72,12 +72,28 @@ impl EndpointHalf {
     }
 }
 struct Session {
-    caps: TransportCapabilities,
     peer: Option<PeerId>,
     limits: PayloadLimits,
     halves: [EndpointHalf; 2],
 }
 impl Session {
+    fn capabilities(&self) -> TransportCapabilities {
+        TransportCapabilities {
+            unreliable: if self.limits.max_unreliable_payload == 0 {
+                UnreliableCapability::Unsupported
+            } else {
+                UnreliableCapability::Datagram
+            },
+            bulk: BulkCapability::IndependentStreams,
+            reliability_owner: [
+                ReliabilityOwner::None,
+                ReliabilityOwner::Native,
+                ReliabilityOwner::Native,
+            ],
+            encrypted: true,
+            native_telemetry: true,
+        }
+    }
     fn half(&self, side: Side) -> &EndpointHalf {
         let [server, client] = &self.halves;
         match side {
@@ -190,17 +206,6 @@ struct Hub {
     pending: VecDeque<(SessionId, Vec<u8>)>,
     order: VecDeque<SessionId>,
 }
-const CAPS: TransportCapabilities = TransportCapabilities {
-    unreliable: UnreliableCapability::Datagram,
-    bulk: BulkCapability::IndependentStreams,
-    reliability_owner: [
-        ReliabilityOwner::None,
-        ReliabilityOwner::Native,
-        ReliabilityOwner::Native,
-    ],
-    encrypted: true,
-    native_telemetry: true,
-};
 impl Hub {
     fn reap(&mut self) {
         self.sessions.retain(|_, s| {
@@ -243,9 +248,14 @@ impl Hub {
             let Some(front) = s.half(side).inbox.front() else {
                 continue;
             };
-            if tracker.try_consume(front.budget_bytes()) != PollBudgetDecision::Accept {
-                first_blocked.get_or_insert(id);
-                continue;
+            match tracker.try_consume(front.budget_bytes()) {
+                PollBudgetDecision::Accept => {}
+                PollBudgetDecision::BytesExhausted => {
+                    first_blocked.get_or_insert(id);
+                    continue;
+                }
+                PollBudgetDecision::OversizedForBudget { .. } => continue,
+                PollBudgetDecision::EventsExhausted => break,
             }
             if let Some(ev) = s.pop(side, now) {
                 delivered_close |= matches!(ev, TransportEvent::Disconnected { .. });
@@ -263,11 +273,20 @@ impl Hub {
                 .get(&id)
                 .is_some_and(|s| !s.half(side).inbox.is_empty())
         } else {
-            !self.pending.is_empty()
-                || self
-                    .sessions
-                    .values()
-                    .any(|s| !s.half(side).inbox.is_empty())
+            // Report oversized heads even when the event budget ran out before their turn.
+            let mut pending = !self.pending.is_empty();
+            for front in self
+                .sessions
+                .values()
+                .filter_map(|s| s.half(side).inbox.front())
+            {
+                pending = true;
+                let bytes = front.budget_bytes();
+                if bytes > budget.max_bytes {
+                    tracker.record_blocked(bytes);
+                }
+            }
+            pending
         };
         // Only consuming a terminal event can make a session reclaimable here.
         if delivered_close {
@@ -301,14 +320,6 @@ impl InMemoryConnector {
             h.sessions.insert(
                 id,
                 Session {
-                    caps: TransportCapabilities {
-                        unreliable: if config.limits.max_unreliable_payload == 0 {
-                            UnreliableCapability::Unsupported
-                        } else {
-                            UnreliableCapability::Datagram
-                        },
-                        ..CAPS
-                    },
                     peer: None,
                     limits: config.limits,
                     halves: Default::default(),
@@ -487,7 +498,7 @@ impl InMemoryServerDriver {
             };
             s.peer = Some(peer);
             let limits = s.limits;
-            let capabilities = s.caps;
+            let capabilities = s.capabilities();
             for side in [Side::Server, Side::Client] {
                 let peer_id = (side == Side::Server).then_some(peer);
                 s.split(side).0.inbox.push_back(TransportEvent::Connected {
@@ -556,7 +567,7 @@ macro_rules! endpoint_driver {
                 self.endpoint.inspect(id, |s| s.limits)
             }
             fn capabilities(&self, id: SessionId) -> Option<TransportCapabilities> {
-                self.endpoint.inspect(id, |s| s.caps)
+                self.endpoint.inspect(id, Session::capabilities)
             }
             fn telemetry(&self, id: SessionId, now: Timestamp) -> Option<TransportTelemetry> {
                 self.endpoint.inspect(id, |s| TransportTelemetry {

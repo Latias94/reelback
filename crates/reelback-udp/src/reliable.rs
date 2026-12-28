@@ -232,7 +232,7 @@ impl ReliableLaneState {
         };
         if self
             .receiver
-            .receive(session, chunk, now, credits, out_messages)
+            .receive(session, chunk, delta != 0, now, credits, out_messages)
             .is_some()
         {
             self.rx.accept_rx_seq(chunk.chunk_seq, delta, now);
@@ -1127,6 +1127,44 @@ mod tests {
                 .collect::<Vec<_>>(),
             [(1, 0), (1, 1), (2, 0)]
         );
+    }
+
+    #[test]
+    fn paid_bulk_slot_accepts_out_of_order_parts_at_full_capacity() {
+        let mut global = crate::fragment::ReassemblyLedger::new(4416);
+        let mut peer = crate::fragment::ReassemblyLedger::new(4416);
+        let mut lane = ReliableLaneState::new(Lane::ReliableBulk, Default::default(), 2048, 800);
+        let mut out = Vec::new();
+        for (seq, data) in [
+            (1, [1; 800].as_slice()),
+            (3, [3; 448].as_slice()),
+            (2, [2; 800].as_slice()),
+        ] {
+            lane.on_chunk(
+                SessionId::new(1, 1),
+                IncomingChunk {
+                    chunk_seq: seq,
+                    msg_id: 1,
+                    part_idx: (seq - 1) as u16,
+                    part_count: 3,
+                    declared_total_bytes: 2048,
+                    data,
+                },
+                Timestamp::ZERO,
+                &mut out,
+                &mut Credits {
+                    peer: &mut peer,
+                    global: &mut global,
+                },
+            );
+            if seq == 3 {
+                assert_eq!(lane.rx.rx_sack, 2);
+                assert_eq!(global.used(), 4416);
+            }
+        }
+        assert_eq!(lane.rx.rx_una, 3);
+        assert_eq!((peer.used(), global.used()), (0, 0));
+        assert!(matches!(out.as_slice(), [message] if message.payload.len() == 2048));
     }
 
     #[test]

@@ -4,7 +4,7 @@ use crate::{
     GnsSocketBackend,
 };
 use alloc::{
-    collections::{BTreeSet, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     vec::Vec,
 };
 use core::ops::Bound::{Excluded, Unbounded};
@@ -30,7 +30,8 @@ use reelback_core::DisconnectReason;
 pub struct SteamworksGnsBackend<S: GnsSocketBackend> {
     api: S,
     handles: BTreeSet<GnsConnHandle>,
-    closing: BTreeSet<GnsConnHandle>,
+    // Native ownership can advance before the driver consumes earlier incarnations.
+    closing: BTreeMap<GnsConnHandle, usize>,
     last_read: Option<GnsConnHandle>,
     events: VecDeque<GnsInboundFrame>,
 }
@@ -41,7 +42,7 @@ impl<S: GnsSocketBackend> SteamworksGnsBackend<S> {
         Self {
             api,
             handles: BTreeSet::new(),
-            closing: BTreeSet::new(),
+            closing: BTreeMap::new(),
             last_read: None,
             events: VecDeque::new(),
         }
@@ -54,7 +55,7 @@ impl<S: GnsSocketBackend> SteamworksGnsBackend<S> {
 
     /// Transfers ownership of a newly established connection to the bridge.
     pub fn connected(&mut self, handle: GnsConnHandle, inbound: bool) {
-        if !self.closing.contains(&handle) && self.handles.insert(handle) {
+        if self.handles.insert(handle) {
             self.events
                 .push_back(GnsInboundFrame::Connected { handle, inbound });
         }
@@ -64,10 +65,12 @@ impl<S: GnsSocketBackend> SteamworksGnsBackend<S> {
     /// before releasing it. Do not forward callbacks for locally released handles.
     /// A dial may fail before the first connected callback.
     pub fn closed(&mut self, handle: GnsConnHandle, mut reason: DisconnectReason) {
-        if !self.closing.insert(handle) {
+        let active = self.handles.remove(&handle);
+        if !active && self.close_pending(handle) {
             return;
         }
-        if self.handles.remove(&handle) {
+        *self.closing.entry(handle).or_default() += 1;
+        if active {
             // Bound termination work even if the SDK keeps producing data. Read one
             // extra item to distinguish a full, drained queue from truncation.
             const MAX_MESSAGES: usize = 256;
@@ -95,6 +98,19 @@ impl<S: GnsSocketBackend> SteamworksGnsBackend<S> {
             .push_back(GnsInboundFrame::Closed { handle, reason });
     }
 
+    fn consume_close(&mut self, handle: GnsConnHandle) {
+        if let Some(count) = self.closing.get_mut(&handle) {
+            *count -= 1;
+            if *count == 0 {
+                self.closing.remove(&handle);
+            }
+        }
+    }
+
+    fn live(&self, handle: GnsConnHandle) -> bool {
+        self.handles.contains(&handle) && !self.close_pending(handle)
+    }
+
     fn next_handle(&mut self) -> Option<GnsConnHandle> {
         self.last_read = self
             .last_read
@@ -115,7 +131,7 @@ impl<S: GnsSocketBackend> Drop for SteamworksGnsBackend<S> {
 
 impl<S: GnsSocketBackend> GnsSocketBackend for SteamworksGnsBackend<S> {
     fn close_pending(&self, handle: GnsConnHandle) -> bool {
-        self.closing.contains(&handle)
+        self.closing.contains_key(&handle)
     }
 
     fn configure_lanes(
@@ -123,9 +139,9 @@ impl<S: GnsSocketBackend> GnsSocketBackend for SteamworksGnsBackend<S> {
         h: GnsConnHandle,
         lanes: &[GnsLaneSpec],
     ) -> Result<(), GnsSendError> {
-        if self.handles.contains(&h) {
+        if self.live(h) {
             self.api.configure_lanes(h, lanes)
-        } else if self.closing.contains(&h) {
+        } else if self.close_pending(h) {
             // Preserve buffered rejections.
             Ok(())
         } else {
@@ -140,7 +156,7 @@ impl<S: GnsSocketBackend> GnsSocketBackend for SteamworksGnsBackend<S> {
         flags: GnsSendFlags,
         payload: &[u8],
     ) -> Result<(), GnsSendError> {
-        if !self.handles.contains(&h) {
+        if !self.live(h) {
             return Err(GnsSendError::NotConnected);
         }
         self.api.send_message(h, lane, flags, payload)
@@ -152,7 +168,7 @@ impl<S: GnsSocketBackend> GnsSocketBackend for SteamworksGnsBackend<S> {
             && let Some(event) = self.events.pop_front()
         {
             if let GnsInboundFrame::Closed { handle, .. } = &event {
-                self.closing.remove(handle);
+                self.consume_close(*handle);
             }
             out.push(event);
             remaining -= 1;
@@ -179,27 +195,37 @@ impl<S: GnsSocketBackend> GnsSocketBackend for SteamworksGnsBackend<S> {
     }
 
     fn quick_status(&self, h: GnsConnHandle) -> Option<GnsQuickStatus> {
-        if !self.handles.contains(&h) {
+        if !self.live(h) {
             return None;
         }
         self.api.quick_status(h)
     }
 
     fn flush_connection(&mut self, h: GnsConnHandle) {
-        if self.handles.contains(&h) {
+        if self.live(h) {
             self.api.flush_connection(h);
         }
     }
 
     fn close_connection(&mut self, h: GnsConnHandle, code: u16, linger: bool) {
         // An explicit teardown consumes any queued terminal for this generation.
-        self.events.retain(|ev| match ev {
-            GnsInboundFrame::Connected { handle, .. }
-            | GnsInboundFrame::Message { handle, .. }
-            | GnsInboundFrame::Closed { handle, .. } => *handle != h,
+        let mut consumed = false;
+        self.events.retain(|ev| {
+            if consumed {
+                return true;
+            }
+            match ev {
+                GnsInboundFrame::Connected { handle, .. }
+                | GnsInboundFrame::Message { handle, .. } => *handle != h,
+                GnsInboundFrame::Closed { handle, .. } => {
+                    consumed = *handle == h;
+                    !consumed
+                }
+            }
         });
-        self.closing.remove(&h);
-        if self.handles.remove(&h) {
+        if consumed {
+            self.consume_close(h);
+        } else if self.handles.remove(&h) {
             self.api.close_connection(h, code, linger);
         }
     }

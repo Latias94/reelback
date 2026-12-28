@@ -641,22 +641,19 @@ impl<B: GnsSocketBackend> GnsTransportDriver<B> {
         }
     }
 
-    // Replay precedes later native reads. Limit each batch to the peer quota
-    // so even the smallest queue can replay a full early FIFO across polls.
+    // Replay precedes native reads and can wait for the host to free actual queue credits.
     fn pump_backend(&mut self, now: Timestamp) -> bool {
         if let Some(event) = self.retry_control.take() {
             self.queue_event(event);
         }
-        let mut replayed = 0;
         for _ in 0..self.config.max_pending_events {
             if let Some((sid, frames)) = &mut self.replay {
                 if frames.is_empty() {
                     self.replay = None;
-                } else if replayed == self.config.peer_quota() {
+                } else if !self.pending_events.can_accept_data(*sid) {
                     return true;
                 } else if let Some((lane, payload)) = frames.pop_front() {
                     let sid = *sid;
-                    replayed += 1;
                     self.deliver_connected_data_frame(sid, lane, &payload, now);
                     continue;
                 }

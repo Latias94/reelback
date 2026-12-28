@@ -319,10 +319,8 @@ impl<F: FnMut(usize) -> Result<Box<dyn TransportDriver>, DisconnectReason>>
             }
         };
         // Only forward a pre-handshake close when the child actually provided a handle.
-        if !established
-            && matches!(self.state, Stopped(_))
-            && let Some(session) = child
-        {
+        if !established && matches!(self.state, Stopped(_)) && child.is_some() {
+            let session = self.session_ids.alloc();
             self.pending_lifecycle = Some(TransportEvent::Disconnected { session, reason });
         }
     }
@@ -401,6 +399,9 @@ impl<F: FnMut(usize) -> Result<Box<dyn TransportDriver>, DisconnectReason>> Tran
         out: &mut Vec<TransportEvent>,
         mut remaining: PollBudget,
     ) -> PollOutcome {
+        let original_max_bytes = remaining.max_bytes;
+        // Bound both events and child calls, including polls that make no visible progress.
+        let mut probe_left = 64usize;
         loop {
             if self.pending_lifecycle.is_some() {
                 if remaining.max_events == 0 {
@@ -448,26 +449,32 @@ impl<F: FnMut(usize) -> Result<Box<dyn TransportDriver>, DisconnectReason>> Tran
                 } => (driver, now >= *deadline),
                 Connected { driver, .. } => (driver, false),
             };
-            // At the deadline allow exactly one zero-byte control check even under a zero event budget.
-            let budget = if expired && remaining.max_events == 0 {
+            // A queued rejection can follow a late handshake and arbitrary payloads.
+            let budget = if expired {
                 PollBudget {
-                    max_events: 1,
-                    max_bytes: 0,
+                    max_events: probe_left,
+                    max_bytes: usize::MAX,
                 }
             } else {
                 remaining
             };
             let mut scratch = core::mem::take(&mut self.scratch);
             let mut outcome = driver.poll(now, &mut scratch, budget);
+            if expired {
+                probe_left = probe_left.saturating_sub(scratch.len().max(1));
+            }
             let mut retired = false;
             for event in scratch.drain(..) {
-                remaining.max_bytes = remaining.max_bytes.saturating_sub(event.budget_bytes());
+                let bytes = event.budget_bytes();
                 let before = out.len();
                 if self.handle(event, now, out) {
                     retired = true;
                     break;
                 }
-                remaining.max_events = remaining.max_events.saturating_sub(out.len() - before);
+                if out.len() > before {
+                    remaining.max_events = remaining.max_events.saturating_sub(1);
+                    remaining.max_bytes = remaining.max_bytes.saturating_sub(bytes);
+                }
             }
             self.scratch = scratch;
             if retired {
@@ -478,6 +485,15 @@ impl<F: FnMut(usize) -> Result<Box<dyn TransportDriver>, DisconnectReason>> Tran
             } = self.state
             {
                 if expired {
+                    if outcome.has_pending_work {
+                        if probe_left > 0 {
+                            continue;
+                        }
+                        return PollOutcome {
+                            has_pending_work: true,
+                            ..Default::default()
+                        };
+                    }
                     self.fail(index, DisconnectReason::TimedOut, now, None);
                     continue;
                 }
@@ -487,6 +503,9 @@ impl<F: FnMut(usize) -> Result<Box<dyn TransportDriver>, DisconnectReason>> Tran
                         .map_or(deadline, |wake| wake.min(deadline)),
                 );
             }
+            outcome.blocked_event_min_bytes = outcome
+                .blocked_event_min_bytes
+                .filter(|&n| n > original_max_bytes);
             return outcome;
         }
     }
