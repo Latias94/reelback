@@ -108,6 +108,16 @@ impl Default for Deadbands {
     }
 }
 impl Deadbands {
+    pub fn check_outcome(
+        &self,
+        outcome: crate::engine::ReconcileOutcome,
+    ) -> Result<(), ReconcileAbort> {
+        if self.escalate && matches!(outcome, crate::engine::ReconcileOutcome::Teleported) {
+            return Err(ReconcileAbort::Teleport);
+        }
+        Ok(())
+    }
+
     pub fn new(thresholds: ReconcileThresholds, escalate: bool) -> Self {
         let pos = f64::from(thresholds.deadband_pos_m);
         let vel = thresholds.deadband_vel_mps;

@@ -46,6 +46,12 @@ pub trait Hooks<D: BaryxDim> {
     fn digest(world: &D::World) -> Result<[u8; 32], PhysicsError>;
     fn sync(world: &mut D::World) -> Result<(), PhysicsError>;
     fn reserve(world: &mut D::World, parity: D::Parity) -> Result<(), PhysicsError>;
+    fn validate_checkpoint_capacity(
+        _world: &D::World,
+        _parity: D::Parity,
+    ) -> Result<(), PhysicsError> {
+        Ok(())
+    }
     fn set_body_enabled_synced(
         world: &mut D::World,
         parity: D::Parity,

@@ -516,6 +516,88 @@ mod dim3 {
         assert!(h.reenter_entity(key()).unwrap());
     }
     #[test]
+    fn checkpoint_contact_pairs_respect_receiver_budget_atomically() {
+        let mut source = host();
+        for (desc, half) in [
+            (BodyDesc3d::static_at(Vec3::ZERO), Vec3::new(4., 0.5, 4.)),
+            (
+                BodyDesc3d::dynamic_at(Vec3::new(-1., 0.9, 0.)),
+                Vec3::splat(0.5),
+            ),
+            (
+                BodyDesc3d::dynamic_at(Vec3::new(1., 0.9, 0.)),
+                Vec3::splat(0.5),
+            ),
+        ] {
+            let id = source.world_mut().create_body(desc).unwrap();
+            source
+                .world_mut()
+                .attach_shape(
+                    id,
+                    ShapeDesc3d::new(Shape3d::Box(Box3d::try_new(half).unwrap())),
+                )
+                .unwrap();
+        }
+        for cached in [0, 2] {
+            if cached != 0 {
+                source.world_mut().step(1. / 60.).unwrap();
+            }
+            let stats = source.world().stats();
+            assert_eq!(
+                (stats.awake_dynamic_body_count, stats.contact_pair_count),
+                (2, cached)
+            );
+            let mut bytes = Vec::new();
+            let tick = source.encode_checkpoint(&mut bytes).unwrap();
+            let mut h = one_page_host();
+            let parity = BaryxCapacityParity {
+                bodies: 4,
+                shapes: 4,
+                pairs: 1,
+                pages: 2,
+            };
+            h.reserve_capacity_parity(parity).unwrap();
+            let before = h.state_digest().unwrap();
+            assert_eq!(
+                h.decode_checkpoint(&bytes),
+                Err(BaryxError::Physics(PhysicsError::InvalidParameter))
+            );
+            assert_eq!(h.state_digest().unwrap(), before);
+            h.reserve_capacity_parity(BaryxCapacityParity { pairs: 2, ..parity })
+                .unwrap();
+            assert_eq!(h.decode_checkpoint(&bytes), Ok(tick));
+            assert_eq!(h.world().stats().contact_pair_count, cached);
+        }
+    }
+
+    #[test]
+    fn checkpoint_counts_each_awake_pair_once() {
+        let mut source = host();
+        for x in [0., 0.9, 4.] {
+            let id = source
+                .world_mut()
+                .create_body(BodyDesc3d::dynamic_at(Vec3::X * x))
+                .unwrap();
+            let shape = Shape3d::Box(Box3d::try_new(Vec3::splat(0.5)).unwrap());
+            source
+                .world_mut()
+                .attach_shape(id, ShapeDesc3d::new(shape))
+                .unwrap();
+        }
+        let mut bytes = Vec::new();
+        let tick = source.encode_checkpoint(&mut bytes).unwrap();
+        let mut h = one_page_host();
+        h.reserve_capacity_parity(BaryxCapacityParity {
+            bodies: 4,
+            shapes: 4,
+            pairs: 1,
+            pages: 2,
+        })
+        .unwrap();
+        assert_eq!(h.decode_checkpoint(&bytes), Ok(tick));
+    }
+
+    #[test]
     fn failed_checkpoint_keeps_the_single_page_reservation() {
         let mut h = one_page_host();
         let mut source = host();
@@ -565,9 +647,8 @@ mod dim3 {
         assert!((q.z - 0.09950372).abs() < 1e-6 && (q.w - 0.9950372).abs() < 1e-6);
     }
     #[cfg(feature = "vehicle")]
-    #[test]
-    fn single_page_survives_vehicle_corrections() {
-        use baryx_vehicle::{VehicleController3d, VehicleDesc3d, WheelCorrection3d, WheelDesc3d};
+    fn registered_vehicle() -> (BaryxHost3d<Step, State>, baryx_vehicle::VehicleController3d) {
+        use baryx_vehicle::{VehicleController3d, VehicleDesc3d, WheelDesc3d};
         let mut h = one_page_host();
         let id = h.body_id(key()).unwrap();
         let shape = Shape3d::Box(Box3d::try_new(Vec3::new(0.8, 0.2, 1.5)).unwrap());
@@ -575,10 +656,56 @@ mod dim3 {
             .attach_shape(id, ShapeDesc3d::new(shape))
             .unwrap();
         let axle = [-0.8, 0.8].map(|x| WheelDesc3d::new(Vec3::X * x));
-        let mut vehicle =
+        let vehicle =
             VehicleController3d::register(h.world_mut(), 1, id, VehicleDesc3d::new(axle.into()))
                 .unwrap();
-        let wheels = [WheelCorrection3d {
+        (h, vehicle)
+    }
+    #[cfg(feature = "vehicle")]
+    #[test]
+    fn vehicle_teleport_escalation_restores_chassis_and_wheels() {
+        let (mut h, mut vehicle) = registered_vehicle();
+        h.set_reconcile_policy(
+            ReconcilePolicy {
+                position_snap_threshold: 0.1,
+                ..Default::default()
+            },
+            0.,
+            0.,
+            0.,
+            true,
+        )
+        .unwrap();
+        let mut pose = h.world().body_transform(vehicle.chassis()).unwrap();
+        pose.p.x += 0.2;
+        let wheels = [baryx_vehicle::WheelCorrection3d {
+            spin_angle: 1.,
+            angular_velocity: 3.,
+            compression: 0.1,
+        }; 2];
+        let before = h
+            .world()
+            .state_digest(baryx_3d::DigestMode::ExactInternal)
+            .unwrap();
+        let samples = [0, 1].map(|i| vehicle.wheel_state(i).unwrap());
+        assert_eq!(
+            h.reconcile_vehicle(&mut vehicle, pose, Vec3::X, Vec3::ZERO, &wheels),
+            Ok(NonDestructiveOutcome::RequiresHardRollback)
+        );
+        assert_eq!(
+            h.world()
+                .state_digest(baryx_3d::DigestMode::ExactInternal)
+                .unwrap(),
+            before
+        );
+        assert_eq!([0, 1].map(|i| vehicle.wheel_state(i).unwrap()), samples);
+    }
+    #[cfg(feature = "vehicle")]
+    #[test]
+    fn single_page_survives_vehicle_corrections() {
+        let (mut h, mut vehicle) = registered_vehicle();
+        let id = vehicle.chassis();
+        let wheels = [baryx_vehicle::WheelCorrection3d {
             spin_angle: 0.,
             angular_velocity: 0.,
             compression: 0.,

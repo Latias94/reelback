@@ -103,9 +103,13 @@ fn derive_replicate_roundtrips_schema_table_full_delta_and_view_filtering() {
     let mut rx_words = vec![0u32; schema.word_count()];
     let mut reader = BitReader::new(&buf[..full_len]);
     let mut budget = BudgetTracker::new(DecodeBudget::default());
-    schema
+    let full = schema
         .decode_into(None, ViewMask::ALL, &mut reader, &mut budget, &mut rx_words)
         .unwrap();
+    assert_eq!(
+        full.materialized_mask,
+        schema.fields_for_view(ViewMask::ALL)
+    );
     reader.finish().unwrap();
     assert_eq!(PlayerKinematics::decode_shadow(&rx_words).unwrap(), p0);
 
@@ -130,15 +134,19 @@ fn derive_replicate_roundtrips_schema_table_full_delta_and_view_filtering() {
 
     let base_rx = rx_words.clone();
     let mut dr = BitReader::new(&delta_buf[..delta_len]);
-    schema
+    let delta = schema
         .decode_into(
-            Some((&base_rx, u64::MAX)),
+            Some((&base_rx, full.materialized_mask)),
             ViewMask::ALL,
             &mut dr,
             &mut budget,
             &mut rx_words,
         )
         .unwrap();
+    assert_eq!(
+        delta.materialized_mask,
+        schema.fields_for_view(ViewMask::ALL)
+    );
     dr.finish().unwrap();
     assert_eq!(PlayerKinematics::decode_shadow(&rx_words).unwrap(), p1);
 
@@ -463,13 +471,13 @@ fn check_wire_sequence<T: ReplicateShadow + PartialEq + core::fmt::Debug>(states
     let id = table.register_replicated::<T>().unwrap().id();
     let schema = table.get(id).unwrap();
     assert_eq!(T::word_count().unwrap(), schema.word_count());
-    let mut baseline: Option<Vec<u32>> = None;
+    let mut baseline: Option<(Vec<u32>, u64)> = None;
     for state in states {
         let mut words = vec![u32::MAX; schema.word_count()];
         state.encode_shadow(&mut words).unwrap();
         let mut bytes = [0; 512];
         let mut writer = BitWriter::new(&mut bytes);
-        if let Some(base) = baseline.as_deref() {
+        if let Some((base, _)) = &baseline {
             assert!(
                 schema
                     .encode_delta(
@@ -496,9 +504,11 @@ fn check_wire_sequence<T: ReplicateShadow + PartialEq + core::fmt::Debug>(states
         let len = writer.finish().unwrap();
         let mut reader = BitReader::new(&bytes[..len]);
         let mut received = vec![0; words.len()];
-        schema
+        let decoded = schema
             .decode_into(
-                baseline.as_deref().map(|words| (words, u64::MAX)),
+                baseline
+                    .as_ref()
+                    .map(|(words, mask)| (words.as_slice(), *mask)),
                 ViewMask::ALL,
                 &mut reader,
                 &mut BudgetTracker::new(DecodeBudget::default()),
@@ -508,7 +518,11 @@ fn check_wire_sequence<T: ReplicateShadow + PartialEq + core::fmt::Debug>(states
         reader.finish().unwrap();
         assert_eq!(received, words);
         assert_eq!(&T::decode_shadow(&received).unwrap(), state);
-        baseline = Some(received);
+        assert_eq!(
+            decoded.materialized_mask,
+            schema.fields_for_view(ViewMask::ALL)
+        );
+        baseline = Some((received, decoded.materialized_mask));
     }
 }
 
@@ -891,12 +905,39 @@ fn absent_entity_and_quat_only_write_presence_bits() {
     assert_eq!(&stats.field_writes[..4], &[1, 0, 1, 0]);
     assert_eq!(writer.finish(), Ok(1));
     assert_eq!(bytes, [0]);
+    let zero = Links {
+        parent: Some(0),
+        rotation: Some(0),
+    };
+    let mut present = [0; 6];
+    zero.encode_shadow(&mut present).unwrap();
+    // Both values become absolute even though their shadow words are still zero.
+    let view = ViewMask::ALL;
+    assert_eq!(
+        reelback_wire::diff_component_words(&schema, &words, &present, view, view),
+        Ok((0b1111, 0b1010))
+    );
+    stats.reset();
+    let mut delta = [0; 17];
+    let mut writer = BitWriter::new(&mut delta);
+    let dirty = schema
+        .encode_delta(
+            schema.validate_words(&words).unwrap(),
+            schema.validate_words(&present).unwrap(),
+            view,
+            view,
+            &mut writer,
+            Some(&mut stats),
+        )
+        .unwrap();
+    assert_eq!(dirty, 0b1111);
+    assert_eq!(stats.header_bits, 5);
+    assert_eq!(&stats.field_bits[..4], &[1, 64, 1, 62]);
+    assert_eq!(writer.bits_written(), 133);
+    assert_eq!(writer.finish(), Ok(17));
     check_wire_sequence(&[
         none,
-        Links {
-            parent: Some(0),
-            rotation: Some(0),
-        },
+        zero,
         Links {
             parent: None,
             rotation: None,
@@ -956,4 +997,47 @@ fn optional_manual_enum_never_decodes_zero_and_composite_views_apply_atomically(
             active: false,
         },
     ]);
+}
+
+#[test]
+fn associated_field_type_resolves_self_in_both_decoders() {
+    trait HasId {
+        type Id;
+    }
+    #[derive(Debug, PartialEq, Replicate)]
+    struct Link {
+        #[reelback(entity_ref)]
+        id: <Self as HasId>::Id,
+    }
+    impl HasId for Link {
+        type Id = u64;
+    }
+    let mut link = Link { id: 0 };
+    let words = [7, 1];
+    link.apply_shadow_for_view(&words, ViewMask::ALL).unwrap();
+    assert_eq!(link.id, (1 << 32) + 7);
+    assert_eq!(Link::decode_shadow(&words).unwrap(), link);
+}
+
+mod caller_with_word_constant {
+    use super::*;
+    #[allow(non_upper_case_globals)]
+    const word: u32 = 0;
+
+    #[derive(Debug, PartialEq, Replicate)]
+    struct Flag {
+        #[reelback(bool)]
+        enabled: Option<bool>,
+    }
+
+    #[test]
+    fn absent_payload_does_not_bind_caller_constant() {
+        let mut flag = Flag {
+            enabled: Some(true),
+        };
+        flag.apply_shadow_for_view(&[word; 2], ViewMask::ALL)
+            .unwrap();
+        assert_eq!(flag.enabled, None);
+        assert_eq!(Flag::decode_shadow(&[word; 2]).unwrap(), flag);
+    }
 }

@@ -46,6 +46,23 @@ impl Hooks<Dim3d> for Dim3d {
         }
         Ok(())
     }
+    fn validate_checkpoint_capacity(
+        world: &World3d,
+        parity: Option<BaryxCapacityParity>,
+    ) -> Result<(), PhysicsError> {
+        let Some(p) = parity else { return Ok(()) };
+        // Decoding restores cached contacts, but not the transient candidate list
+        // checked by reserve_rollback_capacity. Check both budgets independently.
+        let stats = world.stats();
+        if stats.contact_pair_count > p.pairs {
+            return Err(PhysicsError::InvalidParameter);
+        }
+        let n = stats.shape_count as u64;
+        if n.saturating_mul(n.saturating_sub(1)) / 2 <= p.pairs as u64 {
+            return Ok(());
+        }
+        validate_awake_pairs(world, p.pairs)
+    }
     fn set_body_enabled_synced(
         world: &mut World3d,
         parity: Option<BaryxCapacityParity>,
@@ -119,6 +136,51 @@ impl Hooks<Dim3d> for Dim3d {
         })
     }
 }
+
+// A checkpoint may precede its first collision pass. Query the published BVH
+// for tight overlaps without advancing the solver or mutating the contact cache.
+fn validate_awake_pairs(world: &World3d, mut remaining: usize) -> Result<(), PhysicsError> {
+    use alloc::{collections::BTreeSet, vec::Vec};
+    use baryx_3d::{QueryFilter3d, Transform3, WorldPos3};
+
+    let mut visited = BTreeSet::new();
+    let mut hits = Vec::new();
+    let mut result = Ok(());
+    world.visit_shapes(|id, body, desc| {
+        if result.is_err() || world.is_body_awake(body) != Some(true) || desc.shape.is_empty() {
+            return;
+        }
+        let Some(pose) = world.body_transform(body) else {
+            result = Err(PhysicsError::InvalidHandle);
+            return;
+        };
+        let local = desc.shape.compute_aabb(Transform3 {
+            p: pose.q.rotate(desc.local_transform.p),
+            q: pose.q * desc.local_transform.q,
+        });
+        let filter = QueryFilter3d {
+            collision: desc.filter,
+            exclude_body: Some(body),
+            ..QueryFilter3d::ALL
+        };
+        result = world.query_aabb(pose.p.conservative_world_aabb(local), filter, &mut hits);
+        if result.is_ok() {
+            // An awake-awake pair is returned twice, an awake-static pair once.
+            visited.insert(id);
+            let new_pairs = hits
+                .iter()
+                .filter(|other| !visited.contains(*other))
+                .count();
+            if new_pairs > remaining {
+                result = Err(PhysicsError::InvalidParameter);
+            } else {
+                remaining -= new_pairs;
+            }
+        }
+    });
+    result
+}
+
 impl<D: BaryxSimDriver<Dim3d, E>, E: BaryxRollbackExtra<Vec3>> BaryxHost3d<D, E> {
     /// Set a local hard budget retained across portable checkpoint imports.
     pub fn reserve_capacity_parity(
@@ -142,23 +204,22 @@ impl<D: BaryxSimDriver<Dim3d, E>, E: BaryxRollbackExtra<Vec3>> BaryxHost3d<D, E>
     ) -> Result<NonDestructiveOutcome, BaryxError> {
         let _guard = DeterministicFpGuard::enter();
         let policy = self.reconcile_policy();
-        Ok(run_world_tx::<Dim3d, _, BaryxError>(
-            &mut self.world,
-            self.reserved_parity,
-            |world| {
-                let chassis = vehicle.chassis();
-                let was_awake = world.is_body_awake(chassis) == Some(true);
-                let outcome =
-                    vehicle.reconcile_state(world, pose, lin_vel, ang_vel, wheels, policy)?;
-                if !matches!(outcome, baryx_3d::ReconcileOutcome::Skipped) {
-                    world.sync_queries()?;
-                }
-                Ok(map_reconcile_outcome(
-                    outcome,
-                    !was_awake && world.is_body_awake(chassis) == Some(true),
-                ))
-            },
-        )?)
+        let result = run_world_tx::<Dim3d, _, _>(&mut self.world, self.reserved_parity, |world| {
+            let chassis = vehicle.chassis();
+            let was_awake = world.is_body_awake(chassis) == Some(true);
+            let outcome = vehicle.reconcile_state(world, pose, lin_vel, ang_vel, wheels, policy)?;
+            // Registered wheels are a world extension, so abort restores both
+            // the controller's shared frame and its chassis.
+            self.deadbands.check_outcome(outcome)?;
+            if !matches!(outcome, baryx_3d::ReconcileOutcome::Skipped) {
+                world.sync_queries()?;
+            }
+            Ok(map_reconcile_outcome(
+                outcome,
+                !was_awake && world.is_body_awake(chassis) == Some(true),
+            ))
+        });
+        crate::metadata::finish_reconcile(result)
     }
 }
 /// Helper wrapping `baryx_character::CharacterVirtual3d::reconcile_state` into `NonDestructiveOutcome`.

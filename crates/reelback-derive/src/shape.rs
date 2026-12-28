@@ -189,7 +189,7 @@ impl ParsedField<'_> {
                         } else {
                             let __payload = __reelback_words.get(#value_offset..#end)
                                 .ok_or(#wire::DecodeError::WordCountMismatch)?;
-                            if __payload.iter().any(|&word| word != 0) {
+                            if __payload != [0; #width] {
                                 return ::core::result::Result::Err(#wire::DecodeError::ValueOutOfRange);
                             }
                             ::core::option::Option::None

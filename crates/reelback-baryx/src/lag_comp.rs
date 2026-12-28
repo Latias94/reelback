@@ -495,7 +495,10 @@ impl CachedBvh {
         let [cx, cy, cz] = self.rebase_origin_f64;
         let local = [ox - cx, oy - cy, oz - cz];
         let max = query.ray.max_distance;
-        let entry = ray_aabb_intersect_f64(local, dir, max, [0.; 3], [SAFE_F32_REBASE_SPAN_M; 3])?;
+        // Subtracting the rebase origin can round an exact global endpoint outside
+        // the local cube. Clip against the same padded envelope as its leaves.
+        let span = SAFE_F32_REBASE_SPAN_M + f64::from(BVH_PAD);
+        let entry = ray_aabb_intersect_f64(local, dir, max, [0.; 3], [span; 3])?;
         let [x, y, z] = local;
         let [dx, dy, dz] = dir;
         let remaining = max - entry;

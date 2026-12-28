@@ -60,3 +60,37 @@ fn exact_and_swept_trees_prune_with_a_distant_first_entity() {
     assert!(ring.ensure_bvh(CompletedTick(10), false).is_none());
     assert!(ring.ensure_bvh(CompletedTick(10), true).is_none());
 }
+
+#[test]
+fn relocated_clip_preserves_the_exact_global_ray_endpoint() {
+    let key = |n| EntityKey::new(NetworkEntityId::new(n).unwrap(), 0);
+    let mut ring = LagCompRing3d::new(2);
+    let volumes = [(1, 0.5), (2, 16384.)]
+        .into_iter()
+        .map(|(id, x)| LagCompVolume3d {
+            entity: key(id),
+            volume_id: 0,
+            center_f64: [x, 0., 0.],
+            half_extents: [0.5; 3],
+            is_occluder: false,
+        })
+        .collect();
+    ring.try_push_frame(CompletedTick(10), volumes).unwrap();
+    let mut query = LagCompQuery {
+        shooter: PeerId(1),
+        target_tick: CompletedTick(10),
+        alpha_permille: 0,
+        claimed_rewind_ms: 0,
+        verified_rtt_ms: 0,
+        max_rewind_ms: 200,
+        ray: LagCompRay {
+            origin_f64: [-2.2, 0., 0.],
+            dir_f64: [1., 0., 0.],
+            max_distance: 2.2,
+        },
+    };
+    let hit = ring.query_swept_ray(&query).unwrap();
+    assert_eq!((hit.entity, hit.distance), (key(1), 2.2));
+    query.ray.max_distance = 2.2_f64.next_down();
+    assert!(ring.query_swept_ray(&query).is_none());
+}

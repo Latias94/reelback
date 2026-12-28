@@ -5,7 +5,6 @@ use syn::Path;
 pub(super) fn expand_replicate(ast: &DeriveInput) -> syn::Result<TokenStream2> {
     let struct_ident = &ast.ident;
     let (schema_name, schema_version, wire_crate, parsed_fields) = attr::parse(ast)?;
-    let mut decoders = Vec::new();
     let mut desc_tokens = Vec::new();
     let mut const_asserts = Vec::new();
     let mut encode_stmts = Vec::with_capacity(parsed_fields.len());
@@ -60,28 +59,12 @@ pub(super) fn expand_replicate(ast: &DeriveInput) -> syn::Result<TokenStream2> {
             &mut word_cursor,
         );
         encode_stmts.push(encode_field);
-        let decode_fn = format_ident!("__reelback_decode_{}", field_idx);
-        let ty = pf.value_type;
-        let return_ty = match pf.shape {
-            Shape::Scalar => quote!(#ty),
-            Shape::Array(n) => quote!([#ty;#n]),
-            Shape::Optional => quote!(::core::option::Option<#ty>),
-        };
-        decoders.push(quote! {
-            #[inline]
-            fn #decode_fn(__reelback_words: &[::core::primitive::u32])
-                -> ::core::result::Result<#return_ty, #wire_crate::DecodeError>
-            {
-                ::core::result::Result::Ok(#decode_value_expr)
-            }
-        });
-        let decode = quote!(#decode_fn(__reelback_words)?);
         decode_stmts.push(quote! {
-            let #tmp_ident = #decode;
+            let #tmp_ident = #decode_value_expr;
         });
         apply_decode_stmts.push(quote! {
             let #tmp_ident = if (#view_expr).intersects(__reelback_view) {
-                ::core::option::Option::Some(#decode)
+                ::core::option::Option::Some(#decode_value_expr)
             } else {
                 ::core::option::Option::None
             };
@@ -98,7 +81,6 @@ pub(super) fn expand_replicate(ast: &DeriveInput) -> syn::Result<TokenStream2> {
 
     Ok(quote! {
         const _: () = {
-            #(#decoders)*
             #[automatically_derived]
             impl #wire_crate::ReplicateShadow for #struct_ident {
                 fn component_schema() -> ::core::result::Result<#wire_crate::ComponentSchema, #wire_crate::EncodeError> {
@@ -218,10 +200,10 @@ impl ParsedField<'_> {
                 } else {
                     value = quote!(<#value_type as #wire_crate::ReplicatedEnum>::to_wire(__reelback_value));
                     const_asserts.push(quote! {
-                        const _: () = ::core::assert!(
+                        const { ::core::assert!(
                             <#value_type as #wire_crate::ReplicatedEnum>::VARIANT_NAMES.len() as ::core::primitive::u64
                                 == <#value_type as #wire_crate::ReplicatedEnum>::MAX_ORDINAL as ::core::primitive::u64 + 1
-                        );
+                        ) };
                     });
                     quote!(<#value_type as #wire_crate::ReplicatedEnum>::MAX_ORDINAL)
                 };
@@ -230,8 +212,7 @@ impl ParsedField<'_> {
         };
         let kind = quote!(#wire_crate::FieldKind::#kind);
         const_asserts.push(quote!(
-            const _: () =
-                ::core::assert!((#kind).validate().is_ok(),"invalid reelback field parameters");
+            const { ::core::assert!((#kind).validate().is_ok(),"invalid reelback field parameters") };
         ));
         let write = format_ident!("encode_{}", name);
         let read = format_ident!("decode_{}", name);
