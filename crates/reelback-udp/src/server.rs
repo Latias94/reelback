@@ -40,8 +40,7 @@ pub struct UdpServerCore<A: AuthHook> {
     registry: SessionRegistry,
     pending: PendingHandshakeTable,
     global: ReassemblyLedger,
-    events: BoundedEventQueue,
-    queued_controls: usize,
+    events: session::UdpIngress,
     outbound: OutboundDatagrams,
     rx_scratch: Vec<u8>,
 }
@@ -65,8 +64,9 @@ impl<A: AuthHook> UdpServerCore<A> {
             registry: SessionRegistry::default(),
             pending: PendingHandshakeTable::new(&config, &cookie_seed),
             global: ReassemblyLedger::new(config.reassembly_budget.max_global_reassembly_bytes),
-            queued_controls: 0,
-            events: config.event_queue(config.max_sessions),
+            events: session::UdpIngress {
+                queue: config.event_queue(config.max_sessions),
+            },
             config,
             outbound: OutboundDatagrams::default(),
             rx_scratch: Vec::with_capacity(rx_cap),
@@ -249,7 +249,7 @@ impl<A: AuthHook> UdpServerCore<A> {
                     && let Some(pid) = sess.peer_id
                 {
                     sess.pending_auth_accept = Some(pid);
-                    sess.flush(now, &self.config, &mut self.outbound);
+                    sess.flush(now, &self.config, &mut self.outbound, &mut self.events);
                 }
                 outcome
             } else {
@@ -279,7 +279,7 @@ impl<A: AuthHook> UdpServerCore<A> {
         let free = self
             .config
             .control_slots()
-            .saturating_sub(self.queued_controls);
+            .saturating_sub(self.events.queue.control_len());
         let auth = if active >= self.config.max_sessions || free.saturating_sub(active) < 2 {
             Err(CODE_SERVER_FULL)
         } else {
@@ -322,8 +322,7 @@ impl<A: AuthHook> UdpServerCore<A> {
         state.last_rx_at = now;
         state.pending_auth_accept = Some(peer_id);
 
-        self.queued_controls += 1;
-        let _ = self.events.push(TransportEvent::Connected {
+        let _ = self.events.queue.push(TransportEvent::Connected {
             session: session_id,
             peer_id: Some(peer_id),
             capabilities: state.caps,
@@ -332,14 +331,14 @@ impl<A: AuthHook> UdpServerCore<A> {
 
         let mut outcome = DataPacketOutcome::default();
         state.process_decoded_frames(&frames, now, &mut outcome, &mut self.global);
-        state.flush(now, &self.config, &mut self.outbound);
+        state.flush(now, &self.config, &mut self.outbound, &mut self.events);
         self.registry.insert(state);
         self.finish_packet(session_id, outcome);
     }
 
     fn finish_packet(&mut self, session: SessionId, mut outcome: DataPacketOutcome) {
         let sessions = &mut self.registry.sessions;
-        if let Err(sid) = outcome.admit_messages(&mut self.events, |id| {
+        if let Err(sid) = outcome.admit_messages(&mut self.events.queue, |id| {
             if let Some(sess) = sessions.get_mut(&id) {
                 sess.record_drop();
             }
@@ -352,8 +351,7 @@ impl<A: AuthHook> UdpServerCore<A> {
 
     fn remove_session(&mut self, session_id: SessionId, reason: DisconnectReason) {
         if self.registry.remove(session_id, &mut self.global) {
-            self.queued_controls += 1;
-            let _ = self.events.push(TransportEvent::Disconnected {
+            let _ = self.events.queue.push(TransportEvent::Disconnected {
                 session: session_id,
                 reason,
             });
@@ -418,26 +416,8 @@ impl<A: AuthHook> TransportDriver for UdpServerCore<A> {
             self.flush(now);
         }
 
-        for sess in self.registry.sessions.values_mut() {
-            sess.queue_mtu(&mut self.events);
-        }
-        let start = events.len();
-        let mut outcome = self.events.drain_with_budget(budget, events);
-        for event in events.iter_mut().skip(start) {
-            match event {
-                TransportEvent::Connected { .. } | TransportEvent::Disconnected { .. } => {
-                    self.queued_controls -= 1
-                }
-                TransportEvent::PayloadLimitsChanged { session, limits } => {
-                    if let Some(sess) = self.registry.sessions.get_mut(session) {
-                        sess.deliver_mtu(limits);
-                    }
-                }
-                TransportEvent::Message(_) => {}
-            }
-        }
+        let mut outcome = self.events.queue.drain_with_budget(budget, events);
         for sess in self.registry.sessions.values() {
-            outcome.has_pending_work |= sess.mtu_dirty;
             if let Some(ts) = sess.next_wakeup(now, &self.config) {
                 outcome.merge(PollOutcome {
                     next_wakeup: Some(ts),
@@ -488,7 +468,7 @@ impl<A: AuthHook> TransportDriver for UdpServerCore<A> {
 
     fn flush(&mut self, now: Timestamp) {
         for sess in self.registry.sessions.values_mut() {
-            sess.flush(now, &self.config, &mut self.outbound);
+            sess.flush(now, &self.config, &mut self.outbound, &mut self.events);
         }
     }
 
@@ -571,7 +551,10 @@ pub(super) mod tests {
                 alloc::vec![42; initial.max_reliable_message],
             ))
             .map_err(|_| WireError::OutOfBounds)?;
-        assert!(sess.apply_blackhole_mtu_shrink(UdpTransportParams::MIN_DATAGRAM));
+        assert!(sess.apply_blackhole_mtu_shrink(
+            UdpTransportParams::MIN_DATAGRAM,
+            &mut server.events.queue
+        ));
         let tightened = sess.limits;
         assert_eq!(tightened.preferred_bulk_chunk, MIN_PMTU_PAYLOAD);
         assert_eq!(tightened.max_reliable_message, initial.max_reliable_message);
@@ -687,7 +670,7 @@ pub(super) mod tests {
                 },
             );
             assert!(out.has_pending_work && events.is_empty());
-            assert!(server.events.len() <= server.config.max_pending_events);
+            assert!(server.events.queue.len() <= server.config.max_pending_events);
         }
         #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
         assert!(crate::socket::UdpSansIoEndpoint::is_ingress_saturated(
@@ -782,7 +765,7 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn reliable_ingress_defers_only_the_latest_udp_limits() -> Result<(), WireError> {
+    fn full_reliable_ingress_coalesces_udp_limits_without_deferral() -> Result<(), WireError> {
         let (mut server, mut client) = connected_pair(UdpConfig {
             max_pending_events: 1,
             ..Default::default()
@@ -807,30 +790,27 @@ pub(super) mod tests {
             .values_mut()
             .next()
             .ok_or(WireError::OutOfBounds)?;
-        assert!(sess.apply_blackhole_mtu_shrink(1024));
+        assert!(sess.apply_blackhole_mtu_shrink(1024, &mut server.events.queue));
+        assert_eq!(server.events.queue.len(), 2);
+        assert_eq!(server.events.queue.data_len(), 1);
+        assert!(sess.apply_blackhole_mtu_shrink(576, &mut server.events.queue));
+        let latest = sess.limits;
         let mut events = Vec::new();
-        let result = server.poll(now, &mut events, PollBudget::default());
-        assert!(result.has_pending_work);
-        assert!(matches!(events.as_slice(), [TransportEvent::Message(_)]));
-        events.clear();
-        // The first marker now fills the only slot while the path shrinks again.
-        let _ = server.poll(
+        let result = server.poll(
             now,
             &mut events,
             PollBudget {
-                max_events: 0,
-                max_bytes: 0,
+                max_events: 1,
+                ..PollBudget::default()
             },
         );
-        assert_eq!(server.events.len(), 1);
-        let sess = server
-            .registry
-            .sessions
-            .values_mut()
-            .next()
-            .ok_or(WireError::OutOfBounds)?;
-        assert!(sess.apply_blackhole_mtu_shrink(576));
-        let latest = sess.limits;
+        assert!(result.has_pending_work);
+        assert!(matches!(events.as_slice(), [TransportEvent::Message(_)]));
+        #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+        assert!(!crate::socket::UdpSansIoEndpoint::is_ingress_saturated(
+            &server
+        ));
+        events.clear();
         let result = server.poll(now, &mut events, PollBudget::default());
         assert!(!result.has_pending_work);
         assert!(

@@ -45,8 +45,8 @@ pub struct WebTransportWebConfig {
     pub preferred_bulk_chunk: usize,
     /// Maximum concurrent in-flight outbound sends before `try_send` returns `WouldBlock`.
     pub max_outbound_commands: usize,
-    /// Maximum buffered inbound [`TransportEvent`]s before oldest `UnreliableFast` messages shed
-    /// (and caps Worker reliable RX flow-control credits).
+    /// Receive window for messages and an undelivered connection event. Coalesced limits
+    /// consume no credits. This window also caps Worker reliable RX credits.
     pub max_pending_events: usize,
     /// Worker-side QUIC keepalive datagram interval in milliseconds (runs independent of rAF).
     pub keepalive_interval_ms: u32,
@@ -468,8 +468,6 @@ pub struct BrowserCore<const WS: bool> {
     limits: PayloadLimits,
     outbound_commands: VecDeque<WorkerCommand>,
     pending_events: BoundedEventQueue,
-    last_delivered_mtu_rev: u32,
-    mtu_queued: bool,
     visibility: VisibilityResilienceController,
     rtt: RttSmoother,
     tx_bytes: u64,
@@ -586,7 +584,6 @@ impl WebSocketWebCore {
 }
 
 impl<const WS: bool> BrowserCore<WS> {
-    const CONNECTED_REVISION: u32 = 1;
     fn new(
         command: WorkerCommand,
         capabilities: TransportCapabilities,
@@ -607,8 +604,6 @@ impl<const WS: bool> BrowserCore<WS> {
             limits,
             outbound_commands: VecDeque::from([command]),
             pending_events: BoundedEventQueue::new(max_pending_events, max_pending_events, 2),
-            last_delivered_mtu_rev: 0,
-            mtu_queued: false,
             rtt: RttSmoother::default(),
             tx_bytes: 0,
             rx_bytes: 0,
@@ -763,7 +758,7 @@ impl<const WS: bool> BrowserCore<WS> {
                     max_unreliable_payload,
                     max_reliable_message: effective_max_rel,
                     preferred_bulk_chunk,
-                    revision: Self::CONNECTED_REVISION,
+                    revision: 1,
                 };
                 let _ = self.pending_events.push(TransportEvent::Connected {
                     session: self.session_id,
@@ -777,13 +772,13 @@ impl<const WS: bool> BrowserCore<WS> {
                     return true;
                 }
                 let bytes = payload.len();
-                let event = TransportEvent::Message(InboundMessage {
+                let message = InboundMessage {
                     session: self.session_id,
                     lane,
                     received_at: now,
                     payload,
-                });
-                if self.admit_message(event, lane) {
+                };
+                if self.admit_message(message) {
                     self.rx_bytes = self.rx_bytes.saturating_add(bytes as u64);
                 }
             }
@@ -811,7 +806,10 @@ impl<const WS: bool> BrowserCore<WS> {
                     } else {
                         UnreliableCapability::Unsupported
                     };
-                    self.queue_latest_mtu();
+                    // Keep the latest worker update behind messages that preceded it.
+                    let _ = self
+                        .pending_events
+                        .push_latest_limits(self.session_id, self.limits);
                 }
             }
             WorkerEvent::TxAck {
@@ -844,102 +842,35 @@ impl<const WS: bool> BrowserCore<WS> {
     fn reset_ingress(&mut self) {
         self.pending_events =
             BoundedEventQueue::new(self.max_pending_events, self.max_pending_events, 2);
-        self.mtu_queued = false;
     }
 
-    fn admit_message(&mut self, event: TransportEvent, lane: Lane) -> bool {
-        if self.pending_events.len() >= self.max_pending_events {
+    fn admit_message(&mut self, message: InboundMessage) -> bool {
+        // Connected occupies one browser credit until delivered. Limits use none.
+        let window = self
+            .max_pending_events
+            .saturating_sub(self.pending_events.control_len());
+        if self.pending_events.data_len() >= window {
             // Every WS message already consumed a reliable credit, even on Lane 0.
             if WS {
                 self.fail_closed(DisconnectReason::TransportFault(22));
                 return false;
             }
-            // Keep the original datagram when the browser's receive window is full.
-            if lane == Lane::UnreliableFast {
+            if message.lane == Lane::UnreliableFast {
                 self.application_drops = self.application_drops.saturating_add(1);
                 return false;
             }
-            // The browser counts Connected against its data window. The shared
-            // queue counts it separately until the first poll delivers it.
-            if self.last_delivered_mtu_rev == 0 && !self.reclaim_browser_slot() {
-                self.fail_closed(DisconnectReason::TransportFault(22));
-                return false;
-            }
         }
-        match self.pending_events.push(event) {
+        match self.pending_events.push_message(message, window) {
             Ok(evicted) => {
                 if evicted.is_some() {
                     self.application_drops = self.application_drops.saturating_add(1);
                 }
-                return true;
+                true
             }
-            // Only displace a marker if the shared queue found no fast victim.
-            Err((_, event)) if self.mtu_queued && self.reclaim_browser_slot() => {
-                if self.pending_events.push(event).is_ok() {
-                    return true;
-                }
+            Err(_) => {
+                self.fail_closed(DisconnectReason::TransportFault(22));
+                false
             }
-            Err(_) => {}
-        }
-        self.fail_closed(DisconnectReason::TransportFault(22));
-        false
-    }
-
-    // The core queue exposes no arbitrary removal. Only the two exceptional
-    // browser control cases above need to inspect the undelivered FIFO.
-    fn reclaim_browser_slot(&mut self) -> bool {
-        let mut staged = Vec::with_capacity(self.pending_events.len());
-        let _ = self.pending_events.drain_with_budget(
-            PollBudget {
-                max_events: usize::MAX,
-                max_bytes: usize::MAX,
-            },
-            &mut staged,
-        );
-        let victim = staged
-            .iter()
-            .position(
-                |ev| matches!(ev, TransportEvent::Message(m) if m.lane == Lane::UnreliableFast),
-            )
-            .or_else(|| {
-                staged
-                    .iter()
-                    .position(|ev| matches!(ev, TransportEvent::PayloadLimitsChanged { .. }))
-            });
-        if let Some(pos) = victim {
-            if matches!(
-                staged.remove(pos),
-                TransportEvent::PayloadLimitsChanged { .. }
-            ) {
-                self.mtu_queued = false;
-            } else {
-                self.application_drops = self.application_drops.saturating_add(1);
-            }
-        }
-        for ev in staged {
-            let _ = self.pending_events.push(ev);
-        }
-        victim.is_some()
-    }
-
-    fn queue_latest_mtu(&mut self) {
-        let latest_mtu_rev = self.limits.revision;
-        if WS
-            || self.lifecycle != SessionLifecycle::Connected
-            // Connected already carries the initial limits, even while queued.
-            || latest_mtu_rev <= self.last_delivered_mtu_rev.max(Self::CONNECTED_REVISION)
-        {
-            return;
-        }
-        // Queue at most one marker. The poller reads the latest limits at delivery.
-        if !self.mtu_queued && self.pending_events.len() < self.max_pending_events {
-            self.mtu_queued = self
-                .pending_events
-                .push(TransportEvent::PayloadLimitsChanged {
-                    session: self.session_id,
-                    limits: self.limits,
-                })
-                .is_ok();
         }
     }
 
@@ -954,8 +885,8 @@ impl<const WS: bool> BrowserCore<WS> {
 
     fn stage_disconnect(&mut self, reason: DisconnectReason) {
         if self.lifecycle == SessionLifecycle::Connected
-            && self.last_delivered_mtu_rev == 0
-            && self.pending_events.len() == 1 + usize::from(self.mtu_queued)
+            && self.pending_events.control_len() != 0
+            && self.pending_events.data_len() == 0
         {
             self.reset_ingress();
         }
@@ -993,7 +924,7 @@ impl<const WS: bool> TransportDriver for BrowserCore<WS> {
         budget: PollBudget,
     ) -> PollOutcome {
         let start = events.len();
-        let mut outcome = self.pending_events.drain_with_budget(budget, events);
+        let outcome = self.pending_events.drain_with_budget(budget, events);
         let mut drained_reliable = 0usize;
         for ev in events.iter_mut().skip(start) {
             if let TransportEvent::Message(m) = ev {
@@ -1004,33 +935,7 @@ impl<const WS: bool> TransportDriver for BrowserCore<WS> {
                     drained_reliable = drained_reliable.saturating_add(1);
                 }
             }
-            match ev {
-                TransportEvent::Connected { limits, .. } => {
-                    self.last_delivered_mtu_rev = limits.revision
-                }
-                TransportEvent::PayloadLimitsChanged { limits, .. } => {
-                    self.mtu_queued = false;
-                    *limits = self.limits;
-                    self.last_delivered_mtu_rev = limits.revision;
-                }
-                _ => {}
-            }
         }
-        self.queue_latest_mtu();
-        // A marker displaced by a reliable credit can fit in the same poll.
-        if !outcome.has_pending_work && self.mtu_queued && events.len() - start < budget.max_events
-        {
-            self.mtu_queued = false;
-            self.last_delivered_mtu_rev = self.limits.revision;
-            outcome = self.pending_events.drain_with_budget(
-                PollBudget {
-                    max_events: 1,
-                    max_bytes: 0,
-                },
-                events,
-            );
-        }
-        outcome.has_pending_work = !self.pending_events.is_empty();
         if drained_reliable > 0 && matches!(self.lifecycle, SessionLifecycle::Connected) {
             self.outbound_commands
                 .push_back(WorkerCommand::GrantRxCredit {
