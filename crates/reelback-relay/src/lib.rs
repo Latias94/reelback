@@ -7,11 +7,12 @@
 //! # Example
 //!
 //! ```rust
-//! use reelback_core::{PeerId, RelayConfig};
-//! use reelback_relay::RoomRelayServer;
+//! use reelback_core::PeerId;
+//! use reelback_relay::{RelayConfig, RoomRelayServer};
 //!
-//! let relay = RoomRelayServer::new(RelayConfig::default(), PeerId(1)).unwrap();
+//! let relay = RoomRelayServer::new(RelayConfig::default(), PeerId(1))?;
 //! assert_eq!(relay.stats().forwarded_states, 0);
+//! # Ok::<(), reelback_relay::RelayError>(())
 //! ```
 
 #![no_std]
@@ -33,13 +34,21 @@
 
 extern crate alloc;
 
+pub mod authority;
 pub mod client;
 pub mod protocol;
 pub mod server;
 
-pub use client::{AuthorityStatus, RelayClient, RelayClientError, RelayClientEvent};
+pub use authority::{
+    AuthorityLease, BarrierTimeoutReport, CollaboratorPull, KinematicSample, OwnerPullBatch,
+    PeerDisconnectReport, RelayAuthorityTable, RelayConfig, RelayError, RelayPreset,
+    TopologyBarrier, UnregisterOutcome,
+};
+pub use client::{
+    AckStatus, AuthorityStatus, BarrierWait, RelayClient, RelayClientEvent, RelayClientState,
+};
 pub use protocol::{
-    MAX_RELAY_STATE_PAYLOAD, RelayCodecError, RelayStateSample, RelayWireMessage,
-    decode_relay_message, encode_relay_message, encode_state_update,
+    MAX_RELAY_STATE_PAYLOAD, RelayStateSample, RelayWireMessage, decode_relay_message,
+    encode_relay_message, encode_state_update,
 };
 pub use server::{RelayRejectNotice, RelayServerConfig, RelayServerStats, RoomRelayServer};

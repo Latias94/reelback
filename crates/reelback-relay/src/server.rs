@@ -5,14 +5,17 @@ use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::vec::Vec;
 
 use reelback_core::{
-    BeforeFrame, DisconnectReason, EntityKey, KinematicSample, Lane, OutboundMessage, PeerId,
-    PollBudget, PollBudgetDecision, PollBudgetTracker, PollOutcome, RelayAuthorityTable,
-    RelayConfig, RelayError, SendError, SessionId, Timestamp, TransportDriver, TransportEvent,
+    AuthorityBinding, BeforeFrame, DisconnectReason, EntityKey, Lane, OutboundMessage, PeerId,
+    PollBudget, PollBudgetDecision, PollBudgetTracker, PollOutcome, SendError, SessionId,
+    Timestamp, TransportDriver, TransportEvent,
 };
 
 use crate::protocol::{
-    MAX_RELAY_STATE_PAYLOAD, RelayCodecError, RelayStateSample, RelayWireMessage,
-    decode_relay_message, encode_post_teleport_state, encode_relay_message, encode_snapshot,
+    MAX_RELAY_STATE_PAYLOAD, RelayStateSample, RelayWireMessage, decode_relay_message,
+    encode_relay_message, encode_snapshot,
+};
+use crate::{
+    KinematicSample, RelayAuthorityTable, RelayConfig, RelayError, authority::StateUpdate,
 };
 
 /// Maximum queued reliable control messages per peer awaiting `WouldBlock` retry.
@@ -40,146 +43,48 @@ impl Default for RelayServerConfig {
     }
 }
 
-#[derive(Default, Clone, Copy)]
-struct SnapshotCursor {
-    topology_sent: bool,
-    ready_sent: bool,
-    // High-water mark of the forward scan, unchanged by a dirty replay.
-    last_grant: Option<EntityKey>,
-    sent_teleport: Option<EntityKey>,
-    state_pending: Option<EntityKey>,
-    sent_refresh: Option<EntityKey>,
+enum PeerSyncPhase {
+    Syncing {
+        header_sent: bool,
+        scan_cursor: Option<EntityKey>,
+        dirty: BTreeSet<EntityKey>,
+    },
+    Live,
+    Failed,
 }
 
-#[derive(Default)]
-struct DeferredReadyUpdate {
-    frozen_page_sample: Option<RelayStateSample>,
-    latest_post_teleport_sample: Option<RelayStateSample>,
+impl PeerSyncPhase {
+    fn start() -> Self {
+        Self::Syncing {
+            header_sent: false,
+            scan_cursor: None,
+            dirty: BTreeSet::new(),
+        }
+    }
 }
 
-#[derive(Default)]
-struct SnapshotSyncState {
-    cursor: SnapshotCursor,
-    // A subset of registered keys (bounded by max_entities). Despawn removes the key.
-    dirty_behind_cursor: BTreeSet<EntityKey>,
-    // Coalesce datagrams lost during the forward scan into one state-only pass.
-    refresh: BTreeSet<EntityKey>,
-    refreshed_once: BTreeSet<EntityKey>,
-    // One bootstrap authorization per grant. Later epochs coalesce until Ready.
-    teleports: BTreeSet<EntityKey>,
-    authorized: BTreeSet<EntityKey>,
-    // Preserve the last authorized sample only if a later teleport would overtake
-    // a pending page. Never replay a bootstrap-only StateSnapshot after Ready.
-    after_ready: BTreeMap<EntityKey, DeferredReadyUpdate>,
+struct RelayPeer {
+    session: SessionId,
+    phase: PeerSyncPhase,
+    control_outbox: VecDeque<OutboundMessage>,
+    backpressured: bool,
 }
 
-impl SnapshotSyncState {
-    fn invalidate(&mut self, entity: EntityKey) {
-        if self.cursor.state_pending == Some(entity) {
-            self.cursor.state_pending = None;
+impl RelayPeer {
+    fn new(session: SessionId) -> Self {
+        Self {
+            session,
+            phase: PeerSyncPhase::start(),
+            control_outbox: VecDeque::new(),
+            backpressured: false,
         }
-        self.refresh.remove(&entity);
-        self.refreshed_once.remove(&entity);
-        self.teleports.remove(&entity);
-        self.authorized.remove(&entity);
-        self.after_ready.remove(&entity);
     }
 
-    // Return true when the cursor will deliver this change on the reliable lane.
-    fn on_control(
-        &mut self,
-        message: &RelayWireMessage,
-        states: &BTreeMap<EntityKey, RelayStateSample>,
-    ) -> bool {
-        if self.cursor.ready_sent {
-            match message {
-                RelayWireMessage::TeleportAuthorized { entity, .. } => {
-                    if self.cursor.state_pending == Some(*entity) {
-                        self.cursor.state_pending = None;
-                    }
-                    return self.after_ready.contains_key(entity);
-                }
-                RelayWireMessage::AuthorityGrant { binding } => self.invalidate(binding.entity),
-                RelayWireMessage::EntityDespawned { entity, .. } => self.invalidate(*entity),
-                _ => {}
-            }
-            return false;
-        }
-        let entity = match message {
-            RelayWireMessage::AuthorityGrant { binding } => binding.entity,
-            RelayWireMessage::TeleportAuthorized { entity, .. } => {
-                if Some(*entity) <= self.cursor.last_grant
-                    && !self.dirty_behind_cursor.contains(entity)
-                {
-                    if self.authorized.contains(entity) {
-                        let pending = self.cursor.state_pending == Some(*entity)
-                            || self.refresh.contains(entity);
-                        self.after_ready
-                            .entry(*entity)
-                            .or_insert_with(|| DeferredReadyUpdate {
-                                frozen_page_sample: if pending {
-                                    states.get(entity).cloned()
-                                } else {
-                                    None
-                                },
-                                latest_post_teleport_sample: None,
-                            });
-                    } else {
-                        self.teleports.insert(*entity);
-                    }
-                }
-                return true;
-            }
-            RelayWireMessage::EntityDespawned { entity, .. } => {
-                self.invalidate(*entity);
-                self.dirty_behind_cursor.remove(entity);
-                return Some(*entity) > self.cursor.last_grant;
-            }
-            RelayWireMessage::TopologyReady { .. } => return true,
-            _ => return false,
-        };
-        if Some(entity) <= self.cursor.last_grant {
-            self.invalidate(entity);
-            self.dirty_behind_cursor.insert(entity);
-        }
-        true
-    }
-
-    fn on_state(
-        &mut self,
-        entity: EntityKey,
-        first: bool,
-        states: &BTreeMap<EntityKey, RelayStateSample>,
-    ) -> bool {
-        if let Some(deferred) = self.after_ready.get_mut(&entity) {
-            deferred.latest_post_teleport_sample = states.get(&entity).cloned();
-            return true;
-        }
-        if self.cursor.ready_sent {
-            return false;
-        }
-        // Pending samples read the live cache. Start datagrams only once the
-        // recipient has a grant and the corresponding teleport authorization.
-        if Some(entity) > self.cursor.last_grant
-            || self.cursor.state_pending == Some(entity)
-            || self.dirty_behind_cursor.contains(&entity)
-        {
-            return true;
-        }
-        if first || !self.refreshed_once.contains(&entity) {
-            self.refresh.insert(entity);
-        }
-        self.teleports.contains(&entity)
-    }
-
-    fn sample<'a>(
-        &'a self,
-        key: EntityKey,
-        states: &'a BTreeMap<EntityKey, RelayStateSample>,
-    ) -> Option<&'a RelayStateSample> {
-        match self.after_ready.get(&key) {
-            Some(deferred) => deferred.frozen_page_sample.as_ref(),
-            None => states.get(&key),
+    fn send_failed(&mut self, error: SendError) {
+        if error == SendError::WouldBlock {
+            self.backpressured = true;
+        } else {
+            self.phase = PeerSyncPhase::Failed;
         }
     }
 }
@@ -261,20 +166,12 @@ pub struct RoomRelayServer {
     frame_time: Timestamp,
     authority: RelayAuthorityTable,
     session_to_peer: BTreeMap<SessionId, PeerId>,
-    peer_to_session: BTreeMap<PeerId, SessionId>,
-    pending_control: BTreeMap<PeerId, VecDeque<(u32, OutboundMessage)>>,
+    peers: BTreeMap<PeerId, RelayPeer>,
     control_after: Option<PeerId>,
     snapshot_after: Option<PeerId>,
-    blocked_this_tick: BTreeSet<PeerId>,
     limits: RelayServerConfig,
-    states: BTreeMap<EntityKey, RelayStateSample>,
-    cached_bytes: usize,
     barrier_announced: bool,
-    // Range seeks avoid materializing a room-sized lease vector for every new peer.
-    registered: BTreeSet<EntityKey>,
-    snapshots: BTreeMap<PeerId, SnapshotSyncState>,
     recipients: Vec<PeerId>,
-    failures: BTreeMap<PeerId, SessionId>,
     last_sim_tick: BeforeFrame,
     last_pull_tick: Option<BeforeFrame>,
     next_peer_id: u32,
@@ -308,18 +205,11 @@ impl RoomRelayServer {
             frame_time: Timestamp::ZERO,
             authority,
             limits,
-            states: BTreeMap::new(),
-            cached_bytes: 0,
             barrier_announced: false,
             session_to_peer: BTreeMap::new(),
-            peer_to_session: BTreeMap::new(),
-            pending_control: BTreeMap::new(),
+            peers: BTreeMap::new(),
             control_after: None,
             snapshot_after: None,
-            blocked_this_tick: BTreeSet::new(),
-            registered: BTreeSet::new(),
-            snapshots: BTreeMap::new(),
-            failures: BTreeMap::new(),
             last_sim_tick: BeforeFrame::ZERO,
             recipients: Vec::new(),
             last_pull_tick: None,
@@ -332,7 +222,7 @@ impl RoomRelayServer {
 
     /// Latest accepted state, retained across owner changes until despawn.
     pub fn latest_state(&self, entity: EntityKey) -> Option<&RelayStateSample> {
-        self.states.get(&entity)
+        self.authority.latest_state(entity)
     }
 
     /// Read-only view of the underlying Mode C [`RelayAuthorityTable`].
@@ -376,16 +266,13 @@ impl RoomRelayServer {
             }
             return Ok(());
         }
-        if let Some(&existing_session) = self.peer_to_session.get(&peer)
-            && existing_session != session
-        {
+        if self.peers.contains_key(&peer) {
             return Err(RelayError::UnauthorizedPeer);
         }
         self.session_to_peer.insert(session, peer);
-        self.peer_to_session.insert(peer, session);
+        self.peers.insert(peer, RelayPeer::new(session));
         // Reassignments on the first join are stamped with the room's current simulation tick.
         self.authority.join_peer(peer, self.last_sim_tick);
-        self.snapshots.insert(peer, SnapshotSyncState::default());
         Ok(())
     }
 
@@ -401,8 +288,7 @@ impl RoomRelayServer {
         let mut candidate = start;
         loop {
             let pid = PeerId(candidate);
-            let occupied =
-                self.peer_to_session.contains_key(&pid) || self.authority.is_peer_live(pid);
+            let occupied = self.peers.contains_key(&pid);
             let next = candidate.wrapping_add(1).max(1);
             if !occupied {
                 self.next_peer_id = next;
@@ -425,17 +311,13 @@ impl RoomRelayServer {
         now: Timestamp,
         sim_tick: BeforeFrame,
     ) {
-        let session = self.peer_to_session.remove(&peer);
-        if let Some(sess) = session {
-            if self.session_to_peer.get(&sess) == Some(&peer) {
-                self.session_to_peer.remove(&sess);
-            }
-            if let Some(reason) = close_transport_reason {
-                driver.disconnect(sess, reason);
-            }
+        let Some(connection) = self.peers.remove(&peer) else {
+            return;
+        };
+        self.session_to_peer.remove(&connection.session);
+        if let Some(reason) = close_transport_reason {
+            driver.disconnect(connection.session, reason);
         }
-        self.pending_control.remove(&peer);
-        self.snapshots.remove(&peer);
         if !self.authority.is_peer_live(peer) {
             return;
         }
@@ -448,7 +330,7 @@ impl RoomRelayServer {
             .into_iter()
             .chain(self.authority.expire_guest_leases(now, sim_tick))
         {
-            let _ = self.broadcast(driver, None, &RelayWireMessage::AuthorityGrant { binding });
+            self.broadcast_grant(driver, binding);
         }
     }
 
@@ -458,152 +340,96 @@ impl RoomRelayServer {
         now: Timestamp,
         tick: BeforeFrame,
     ) {
-        while let Some((peer, session)) = self.failures.pop_first() {
-            if self.peer_to_session.get(&peer) == Some(&session) {
-                self.disconnect_peer(
-                    driver,
-                    peer,
-                    Some(DisconnectReason::TransportFault(9)),
-                    now,
-                    tick,
-                );
-            }
+        while let Some((&peer, _)) = self
+            .peers
+            .iter()
+            .find(|(_, p)| matches!(p.phase, PeerSyncPhase::Failed))
+        {
+            self.disconnect_peer(
+                driver,
+                peer,
+                Some(DisconnectReason::TransportFault(9)),
+                now,
+                tick,
+            );
         }
     }
 
-    // A stale control FIFO may hold the only copy of a grant or despawn. Replace the
-    // entire mirror on a new topology, including peers interrupted during bootstrap.
     fn restart_topology(&mut self) {
         self.stats.owner_migrations = self.stats.owner_migrations.saturating_add(1);
-        self.pending_control.clear();
         self.barrier_announced = false;
-        for &peer in self.peer_to_session.keys() {
-            self.snapshots.insert(peer, SnapshotSyncState::default());
-        }
-    }
-
-    // Build one ordered frame without committing the cursor. Missing pending components
-    // are skipped if the entity was despawned between pages.
-    fn next_snapshot_frame(
-        &self,
-        peer: PeerId,
-        sync: &SnapshotSyncState,
-    ) -> Result<(Vec<u8>, SnapshotCursor), RelayCodecError> {
-        use core::ops::Bound::{Excluded, Unbounded};
-        let mut cursor = sync.cursor;
-        cursor.sent_refresh = None;
-        cursor.sent_teleport = None;
-        let topology_epoch = self.authority.topology_epoch();
-        if cursor.ready_sent {
-            let (&key, update) = sync
-                .after_ready
-                .first_key_value()
-                .ok_or(RelayCodecError::Malformed)?;
-            if cursor.state_pending.take() == Some(key) {
-                let sample = update
-                    .latest_post_teleport_sample
-                    .as_ref()
-                    .ok_or(RelayCodecError::Malformed)?;
-                return Ok((encode_post_teleport_state(sample)?, cursor));
+        for peer in self.peers.values_mut() {
+            if !matches!(peer.phase, PeerSyncPhase::Failed) {
+                peer.control_outbox.clear();
+                peer.phase = PeerSyncPhase::start();
             }
-            cursor.state_pending = update.latest_post_teleport_sample.as_ref().map(|_| key);
-            let teleport = RelayWireMessage::TeleportAuthorized {
-                entity: key,
-                teleport_epoch: self
-                    .authority
-                    .lease(key)
-                    .ok_or(RelayCodecError::Malformed)?
-                    .teleport_epoch,
-            };
-            return Ok((encode_relay_message(&teleport)?, cursor));
         }
-        if !cursor.topology_sent {
-            cursor.topology_sent = true;
-            let header = RelayWireMessage::TopologySync {
-                topology_epoch,
-                session_owner: self.authority.session_owner(),
-                local_peer_id: peer,
-            };
-            return Ok((encode_relay_message(&header)?, cursor));
-        }
-        if let Some(&key) = sync.teleports.first() {
-            let lease = self
-                .authority
-                .lease(key)
-                .ok_or(RelayCodecError::Malformed)?;
-            cursor.sent_teleport = Some(key);
-            let teleport = RelayWireMessage::TeleportAuthorized {
-                entity: key,
-                teleport_epoch: lease.teleport_epoch,
-            };
-            return Ok((encode_relay_message(&teleport)?, cursor));
-        }
-        if let Some(key) = cursor.state_pending.take()
-            && let Some(state) = sync.sample(key, &self.states)
-        {
-            return Ok((encode_snapshot(state)?, cursor));
-        }
-        let start = cursor.last_grant.map_or(Unbounded, Excluded);
-        if let Some(&key) = self
-            .registered
-            .range((start, Unbounded))
-            .next()
-            .or_else(|| sync.dirty_behind_cursor.first())
-        {
-            let lease = self
-                .authority
-                .lease(key)
-                .ok_or(RelayCodecError::Malformed)?;
-            cursor.last_grant = cursor.last_grant.max(Some(key));
-
-            cursor.state_pending = Some(key);
-            let grant = RelayWireMessage::AuthorityGrant {
-                binding: lease.binding,
-            };
-            return Ok((encode_relay_message(&grant)?, cursor));
-        }
-        if let Some(&key) = sync.refresh.first() {
-            let state = sync
-                .sample(key, &self.states)
-                .ok_or(RelayCodecError::Malformed)?;
-            cursor.sent_refresh = Some(key);
-            return Ok((encode_snapshot(state)?, cursor));
-        }
-        let ready = RelayWireMessage::InitialStateReady {
-            topology_epoch,
-            entity_count: self.registered.len() as u32,
-            migrating: self.authority.barrier().is_active(),
-        };
-        cursor.ready_sent = true;
-        Ok((encode_relay_message(&ready)?, cursor))
     }
 
     fn sync_peer_snapshots<D: TransportDriver>(
         &mut self,
         driver: &mut D,
-        budget: &mut PollBudgetTracker,
+        page: &mut PollBudgetTracker,
+        page_limit: PollBudget,
     ) {
         let mut peers = core::mem::take(&mut self.recipients);
-        // A live grant or despawn can invalidate the final deferred update between ticks.
-        self.snapshots
-            .retain(|_, sync| !sync.cursor.ready_sent || !sync.after_ready.is_empty());
-        // Complete one header round before spending any remaining slots on pages.
-        for headers_only in [true, false] {
-            if budget.events_exhausted() {
-                break;
-            }
+        // Give every joiner a chance to ACK before spending slots on entity pages.
+        for want_header in [true, false] {
             peers.clear();
-            peers.extend(self.snapshots.iter().filter_map(|(&peer, sync)| {
-                (headers_only != sync.cursor.topology_sent
-                    && !self.pending_control.contains_key(&peer)
-                    && !self.failures.contains_key(&peer)
-                    && !self.blocked_this_tick.contains(&peer))
-                .then_some(peer)
-            }));
+            peers.extend(
+                self.peers
+                    .iter()
+                    .filter_map(|(&id, peer)| match peer.phase {
+                        PeerSyncPhase::Syncing { header_sent, .. }
+                            if header_sent != want_header && !peer.backpressured =>
+                        {
+                            Some(id)
+                        }
+                        _ => None,
+                    }),
+            );
             self.snapshot_after =
-                drain_round_robin(&mut peers, self.snapshot_after, budget, |peer, budget| {
-                    self.send_snapshot_frame(driver, peer, budget)
+                drain_round_robin(&mut peers, self.snapshot_after, page, |id, budget| {
+                    self.send_snapshot_frame(driver, id, budget, false, page_limit.max_bytes)
                 });
+        }
+        // A one-event forward page would never catch up with even one change per
+        // tick. Charge replacements and their Ready marker against the remaining
+        // room quota. Keep the individual frame ceiling and oversized diagnostics.
+        if page_limit.max_events > 0 {
+            let mut remaining = PollBudgetTracker::new(PollBudget {
+                max_events: SNAPSHOT_MESSAGES - page.emitted_events(),
+                max_bytes: SNAPSHOT_BYTES - (page_limit.max_bytes - page.remaining().max_bytes),
+            });
+            peers.clear();
+            peers.extend(
+                self.peers
+                    .iter()
+                    .filter_map(|(&id, peer)| match &peer.phase {
+                        PeerSyncPhase::Syncing {
+                            scan_cursor, dirty, ..
+                        } if !peer.backpressured
+                            && !dirty.is_empty()
+                            && self.authority.next_entity(*scan_cursor).is_none() =>
+                        {
+                            Some(id)
+                        }
+                        _ => None,
+                    }),
+            );
+            self.snapshot_after = drain_round_robin(
+                &mut peers,
+                self.snapshot_after,
+                &mut remaining,
+                |id, budget| {
+                    self.send_snapshot_frame(driver, id, budget, true, page_limit.max_bytes)
+                },
+            );
+            if let Some(min) = remaining.blocked_event_min_bytes()
+                && min > page_limit.max_bytes
+            {
+                page.record_blocked(min);
+            }
         }
         self.recipients = peers;
     }
@@ -611,73 +437,93 @@ impl RoomRelayServer {
     fn send_snapshot_frame<D: TransportDriver>(
         &mut self,
         driver: &mut D,
-        peer: PeerId,
+        id: PeerId,
         budget: &mut PollBudgetTracker,
+        replay: bool,
+        frame_limit: usize,
     ) -> SendStep {
-        let Some(&session) = self.peer_to_session.get(&peer) else {
-            self.snapshots.remove(&peer);
+        let Some(peer) = self.peers.get_mut(&id) else {
             return SendStep::Skipped;
         };
-        let Some(sync) = self.snapshots.get(&peer) else {
+        let PeerSyncPhase::Syncing {
+            header_sent,
+            scan_cursor,
+            dirty,
+        } = &mut peer.phase
+        else {
             return SendStep::Skipped;
         };
-        let header = !sync.cursor.topology_sent;
-        let Ok((payload, next)) = self.next_snapshot_frame(peer, sync) else {
-            self.failures.insert(peer, session);
+        let topology_epoch = self.authority.topology_epoch();
+        let page_key = if !*header_sent {
+            None
+        } else if replay {
+            dirty.first().copied()
+        } else {
+            self.authority.next_entity(*scan_cursor)
+        };
+        let frame = if !*header_sent {
+            encode_relay_message(&RelayWireMessage::TopologySync {
+                topology_epoch,
+                session_owner: self.authority.session_owner(),
+                local_peer_id: id,
+            })
+        } else if let Some(entity) = page_key {
+            if let Some(lease) = self.authority.lease(entity) {
+                encode_snapshot(
+                    lease.binding,
+                    lease.teleport_epoch,
+                    self.authority.latest_state(entity),
+                )
+            } else if let Some(authority_epoch) = self.authority.retired_epoch(entity) {
+                encode_relay_message(&RelayWireMessage::EntityDespawned {
+                    entity,
+                    authority_epoch,
+                })
+            } else {
+                // A peer lagging beyond the tombstone window cannot reconstruct this incarnation.
+                Err(RelayError::UnknownEntity)
+            }
+        } else if !dirty.is_empty() {
+            return SendStep::Skipped;
+        } else {
+            encode_relay_message(&RelayWireMessage::InitialStateReady {
+                topology_epoch,
+                entity_count: self.authority.leases().len() as u32,
+                migrating: self.authority.barrier().is_active(),
+            })
+        };
+        let Ok(payload) = frame else {
+            peer.phase = PeerSyncPhase::Failed;
             return SendStep::Skipped;
         };
+        if payload.len() > frame_limit {
+            budget.record_blocked(payload.len());
+            return SendStep::Skipped;
+        }
         let Some(charged) = provisional_budget(budget, payload.len()) else {
             return SendStep::Skipped;
         };
-        // The cursor itself is the retry record. A frozen frame could replay a stale
-        // sample after a handoff or despawn.
+        // Reconstruct from the current lease on retry. Only a successful send moves the cursor.
         if let Err(rejected) = driver.try_send(
-            session,
+            peer.session,
             OutboundMessage::reliable_ordered(payload),
             self.frame_time,
         ) {
-            if rejected.error == SendError::WouldBlock {
-                self.blocked_this_tick.insert(peer);
-            } else {
-                self.failures.insert(peer, session);
-            }
+            peer.send_failed(rejected.error);
             return SendStep::Skipped;
         }
         *budget = charged;
-        let Some(sync) = self.snapshots.get_mut(&peer) else {
-            return SendStep::Sent;
-        };
-        if sync.cursor.ready_sent {
-            // Keep the entry until both its authorization and optional sample are accepted.
-            if next.state_pending.is_none() {
-                sync.after_ready.pop_first();
-            }
-        } else if next.ready_sent {
-            self.barrier_announced |= self.authority.barrier().is_active();
-        } else if let Some(key) = next.sent_teleport {
-            sync.teleports.remove(&key);
-            sync.authorized.insert(key);
-        } else if let Some(key) = next.sent_refresh {
-            sync.refresh.remove(&key);
-            sync.refreshed_once.insert(key);
-        } else if let Some(key) = next.state_pending {
-            sync.dirty_behind_cursor.remove(&key);
-            if self
-                .authority
-                .lease(key)
-                .is_some_and(|lease| lease.teleport_epoch > 0)
-            {
-                sync.teleports.insert(key);
-            }
-        }
-        sync.cursor = next;
-        if next.ready_sent && sync.after_ready.is_empty() {
-            self.snapshots.remove(&peer);
+        if !*header_sent {
+            *header_sent = true;
             SendStep::Sent
-        } else if header {
-            SendStep::Sent
-        } else {
+        } else if let Some(key) = page_key {
+            *scan_cursor = (*scan_cursor).max(Some(key));
+            dirty.remove(&key);
             SendStep::SentWithMore
+        } else {
+            self.barrier_announced |= self.authority.barrier().is_active();
+            peer.phase = PeerSyncPhase::Live;
+            SendStep::Sent
         }
     }
 
@@ -685,6 +531,10 @@ impl RoomRelayServer {
     /// `TopologyBarrier` timeout eviction, expiring timed-out guest leases, polling `driver` up
     /// to `budget`, validating inbound Mode C packets, and forwarding simulation-tick-coupled
     /// aggregated collaborator pulls.
+    ///
+    /// Positive poll limits pace the initial scan and bound each snapshot frame.
+    /// Changed entities can use the remaining room allowance after the scan.
+    /// All bootstrap and control retries share 64 frames and 16 KiB per tick.
     pub fn tick<D: TransportDriver>(
         &mut self,
         driver: &mut D,
@@ -695,7 +545,9 @@ impl RoomRelayServer {
         // 0. Retry any reliable control frames deferred by transient `WouldBlock`.
         self.frame_time = now;
         self.last_sim_tick = self.last_sim_tick.max(sim_tick);
-        self.blocked_this_tick.clear();
+        for peer in self.peers.values_mut() {
+            peer.backpressured = false;
+        }
         let elapsed_sim_ticks = self
             .last_pull_tick
             .map_or(1, |prev| sim_tick.get().saturating_sub(prev.get()));
@@ -703,18 +555,18 @@ impl RoomRelayServer {
             .decay_pulls_without_emit(elapsed_sim_ticks.saturating_sub(1));
         // Respect positive caller budgets while preserving control-only polling (zero
         // inbound bytes). The room caps are shared by all cursors and their retries.
-        let mut snapshot_budget =
-            PollBudgetTracker::new(if budget.max_bytes == 0 && budget.max_events > 0 {
-                PollBudget {
-                    max_events: SNAPSHOT_MESSAGES,
-                    max_bytes: SNAPSHOT_BYTES,
-                }
-            } else {
-                PollBudget {
-                    max_events: budget.max_events.min(SNAPSHOT_MESSAGES),
-                    max_bytes: budget.max_bytes.min(SNAPSHOT_BYTES),
-                }
-            });
+        let page_limit = if budget.max_bytes == 0 && budget.max_events > 0 {
+            PollBudget {
+                max_events: SNAPSHOT_MESSAGES,
+                max_bytes: SNAPSHOT_BYTES,
+            }
+        } else {
+            PollBudget {
+                max_events: budget.max_events.min(SNAPSHOT_MESSAGES),
+                max_bytes: budget.max_bytes.min(SNAPSHOT_BYTES),
+            }
+        };
+        let mut snapshot_budget = PollBudgetTracker::new(page_limit);
         self.flush_pending_controls(driver, &mut snapshot_budget);
         self.drain_failures(driver, now, sim_tick);
 
@@ -726,20 +578,19 @@ impl RoomRelayServer {
                 .barrier_evictions
                 .saturating_add(timeout_report.evicted_peers.len() as u64);
             for evicted in timeout_report.evicted_peers {
-                self.pending_control.remove(&evicted);
-                self.snapshots.remove(&evicted);
-                if let Some(sess) = self.peer_to_session.remove(&evicted) {
-                    if self.session_to_peer.get(&sess) == Some(&evicted) {
-                        self.session_to_peer.remove(&sess);
-                    }
-                    driver.disconnect(sess, DisconnectReason::TimedOut);
-                }
+                self.disconnect_peer(
+                    driver,
+                    evicted,
+                    Some(DisconnectReason::TimedOut),
+                    now,
+                    sim_tick,
+                );
             }
             if timeout_report.owner_migration.is_some() {
                 self.restart_topology();
             }
             for binding in timeout_report.released_entities {
-                let _ = self.broadcast(driver, None, &RelayWireMessage::AuthorityGrant { binding });
+                self.broadcast_grant(driver, binding);
             }
         }
 
@@ -747,7 +598,7 @@ impl RoomRelayServer {
         // 2. Auto-release expired guest leases back to `session_owner` and broadcast new epochs.
         let expired = self.authority.expire_guest_leases(now, sim_tick);
         for binding in expired {
-            let _ = self.broadcast(driver, None, &RelayWireMessage::AuthorityGrant { binding });
+            self.broadcast_grant(driver, binding);
         }
 
         self.drain_failures(driver, now, sim_tick);
@@ -770,7 +621,7 @@ impl RoomRelayServer {
                                     driver.disconnect(session, DisconnectReason::AuthRejected(403));
                                     continue;
                                 }
-                                if self.peer_to_session.contains_key(&auth_peer) {
+                                if self.peers.contains_key(&auth_peer) {
                                     driver.disconnect(session, DisconnectReason::AuthRejected(409));
                                     continue;
                                 }
@@ -798,9 +649,12 @@ impl RoomRelayServer {
                     let Some(&peer) = self.session_to_peer.get(&msg.session) else {
                         continue;
                     };
-                    let Ok(wire_msg) = decode_relay_message(&msg.payload) else {
-                        self.record_reject(peer, RelayError::InvalidVector);
-                        continue;
+                    let wire_msg = match decode_relay_message(&msg.payload) {
+                        Ok(message) => message,
+                        Err(error) => {
+                            self.record_reject(peer, error);
+                            continue;
+                        }
                     };
                     // Enforce semantic lane purity (structural control on Lane 2, states/pulls on Lane 0).
                     if msg.lane != wire_msg.required_lane() {
@@ -814,7 +668,7 @@ impl RoomRelayServer {
             self.drain_failures(driver, now, sim_tick);
         }
         self.event_scratch = events;
-        self.sync_peer_snapshots(driver, &mut snapshot_budget);
+        self.sync_peer_snapshots(driver, &mut snapshot_budget, page_limit);
         if let Some(min) = snapshot_budget.blocked_event_min_bytes() {
             outcome.blocked_event_min_bytes =
                 Some(outcome.blocked_event_min_bytes.map_or(min, |n| n.min(min)));
@@ -846,7 +700,6 @@ impl RoomRelayServer {
             self.barrier_announced = false;
             self.broadcast(
                 driver,
-                None,
                 &RelayWireMessage::TopologyReady {
                     topology_epoch: self.authority.topology_epoch(),
                 },
@@ -856,7 +709,9 @@ impl RoomRelayServer {
         driver.flush(now);
 
         // Report pending control retries, barrier timeout, and earliest guest lease expiry.
-        if !self.snapshots.is_empty() || !self.pending_control.is_empty() {
+        if self.peers.values().any(|p| {
+            !p.control_outbox.is_empty() || matches!(p.phase, PeerSyncPhase::Syncing { .. })
+        }) {
             outcome.has_pending_work = true;
         }
         if let Some(started) = self.authority.barrier().started_at() {
@@ -892,12 +747,7 @@ impl RoomRelayServer {
                     .register_entity(entity, peer, sim_tick, Some(position_m), now)
                 {
                     Ok(binding) => {
-                        self.registered.insert(entity);
-                        let _ = self.broadcast(
-                            driver,
-                            None,
-                            &RelayWireMessage::AuthorityGrant { binding },
-                        );
+                        self.broadcast_grant(driver, binding);
                     }
                     Err(err) => self.record_reject(peer, err),
                 }
@@ -911,13 +761,8 @@ impl RoomRelayServer {
                     .unregister_entity(entity, peer, authority_epoch)
                 {
                     Ok(_) => {
-                        self.registered.remove(&entity);
-                        if let Some(old) = self.states.remove(&entity) {
-                            self.cached_bytes -= old.payload.len();
-                        }
                         self.broadcast(
                             driver,
-                            None,
                             &RelayWireMessage::EntityDespawned {
                                 entity,
                                 authority_epoch,
@@ -936,11 +781,7 @@ impl RoomRelayServer {
                     // TTL-only renewals do not change the mirrored grant.
                     Ok(binding) if Some(binding) == previous => {}
                     Ok(binding) => {
-                        let _ = self.broadcast(
-                            driver,
-                            None,
-                            &RelayWireMessage::AuthorityGrant { binding },
-                        );
+                        self.broadcast_grant(driver, binding);
                     }
                     Err(err) => self.record_reject(peer, err),
                 }
@@ -955,13 +796,9 @@ impl RoomRelayServer {
                     authority_epoch,
                     sim_tick,
                 ) {
-                    Ok(binding) if u64::from(binding.authority_epoch) == authority_epoch => {}
+                    Ok(binding) if binding.authority_epoch == authority_epoch => {}
                     Ok(binding) => {
-                        let _ = self.broadcast(
-                            driver,
-                            None,
-                            &RelayWireMessage::AuthorityGrant { binding },
-                        );
+                        self.broadcast_grant(driver, binding);
                     }
                     Err(err) => self.record_reject(peer, err),
                 }
@@ -969,9 +806,8 @@ impl RoomRelayServer {
             RelayWireMessage::AuthorizeTeleport { entity } => {
                 match self.authority.authorize_teleport(entity, peer) {
                     Ok(teleport_epoch) => {
-                        let _ = self.broadcast(
+                        self.broadcast(
                             driver,
-                            None,
                             &RelayWireMessage::TeleportAuthorized {
                                 entity,
                                 teleport_epoch,
@@ -989,11 +825,7 @@ impl RoomRelayServer {
                             // was active before processing subsequent messages in this same poll!
                             let expired = self.authority.expire_guest_leases(now, sim_tick);
                             for binding in expired {
-                                let _ = self.broadcast(
-                                    driver,
-                                    None,
-                                    &RelayWireMessage::AuthorityGrant { binding },
-                                );
+                                self.broadcast_grant(driver, binding);
                             }
                         }
                     }
@@ -1008,34 +840,35 @@ impl RoomRelayServer {
                 position_m,
                 payload,
             } => {
-                let Some(lease) = self.authority.lease(entity) else {
-                    self.record_reject(peer, RelayError::UnknownEntity);
-                    return;
-                };
-                let binding = lease.binding;
-                if binding.owner != peer {
-                    self.record_reject(peer, RelayError::UnauthorizedPeer);
-                    return;
-                }
-                if binding.authority_epoch != authority_epoch {
-                    self.record_reject(
-                        peer,
-                        RelayError::StaleAuthorityEpoch {
-                            expected: binding.authority_epoch,
-                            received: u64::from(authority_epoch),
-                        },
-                    );
-                    return;
-                }
-                let sample = RelayStateSample {
-                    binding,
+                let update = StateUpdate {
+                    entity,
+                    authority_epoch,
                     state_seq,
-                    teleport_epoch,
-                    position_m,
                     payload,
+                    sample: KinematicSample {
+                        position_m,
+                        observed_at: now,
+                        teleport_epoch,
+                    },
                 };
-                if let Err(error) = self.accept_state(driver, sample, frame, now) {
+                if let Err(error) = self.authority.accept_update(
+                    peer,
+                    update,
+                    self.limits.max_state_payload_bytes,
+                    self.limits.max_cached_state_bytes,
+                ) {
                     self.record_reject(peer, error);
+                    return;
+                }
+                // Transfer the validated original allocation to the last live recipient.
+                if self.fanout(
+                    driver,
+                    Some(peer),
+                    OutboundMessage::fast_input(frame, None),
+                    Some(entity),
+                ) > 0
+                {
+                    self.stats.forwarded_states = self.stats.forwarded_states.saturating_add(1);
                 }
             }
             RelayWireMessage::CollaboratorPull {
@@ -1053,8 +886,7 @@ impl RoomRelayServer {
             RelayWireMessage::AuthorityGrant { .. }
             | RelayWireMessage::TeleportAuthorized { .. }
             | RelayWireMessage::EntityDespawned { .. }
-            | RelayWireMessage::PostTeleportState(_)
-            | RelayWireMessage::StateSnapshot(_)
+            | RelayWireMessage::EntitySnapshot { .. }
             | RelayWireMessage::InitialStateReady { .. }
             | RelayWireMessage::TopologyReady { .. }
             | RelayWireMessage::TopologySync { .. } => {
@@ -1062,56 +894,6 @@ impl RoomRelayServer {
                 self.record_reject(peer, RelayError::UnauthorizedPeer);
             }
         }
-    }
-
-    fn accept_state<D: TransportDriver>(
-        &mut self,
-        driver: &mut D,
-        sample: RelayStateSample,
-        frame: Vec<u8>,
-        now: Timestamp,
-    ) -> Result<(), RelayError> {
-        let binding = sample.binding;
-        let entity = binding.entity;
-        let previous = self.latest_state(entity);
-        if previous.is_some_and(|s| {
-            s.binding.authority_epoch == binding.authority_epoch && s.state_seq >= sample.state_seq
-        }) {
-            return Err(RelayError::StaleStateSequence);
-        }
-        let other_bytes = self.cached_bytes - previous.map_or(0, |s| s.payload.len());
-        let total = other_bytes
-            .checked_add(sample.payload.len())
-            .ok_or(RelayError::StateCapacityExceeded)?;
-        if sample.payload.len() > self.limits.max_state_payload_bytes
-            || total > self.limits.max_cached_state_bytes
-        {
-            return Err(RelayError::StateCapacityExceeded);
-        }
-        self.authority.validate_and_accept_state(
-            binding.owner,
-            entity,
-            binding.authority_epoch,
-            KinematicSample {
-                position_m: sample.position_m,
-                observed_at: now,
-                teleport_epoch: sample.teleport_epoch,
-            },
-        )?;
-        // The strict decoder validated the entire original frame. Keep the decoded
-        // payload in the cache and transfer the original allocation to fanout.
-        self.cached_bytes = total;
-        let first = self.states.insert(entity, sample).is_none();
-        let sent = self.fanout(
-            driver,
-            Some(binding.owner),
-            OutboundMessage::fast_input(frame, None),
-            |sync, states| sync.on_state(entity, first, states),
-        );
-        if sent > 0 {
-            self.stats.forwarded_states = self.stats.forwarded_states.saturating_add(1);
-        }
-        Ok(())
     }
 
     fn record_reject(&mut self, peer: PeerId, error: RelayError) {
@@ -1126,64 +908,67 @@ impl RoomRelayServer {
         driver: &mut D,
         budget: &mut PollBudgetTracker,
     ) {
-        let epoch = self.authority.topology_epoch();
         let mut peers = core::mem::take(&mut self.recipients);
         peers.clear();
-        peers.extend(self.pending_control.keys().copied());
+        peers.extend(
+            self.peers
+                .iter()
+                .filter_map(|(&id, p)| (!p.control_outbox.is_empty()).then_some(id)),
+        );
         self.control_after =
-            drain_round_robin(&mut peers, self.control_after, budget, |peer, budget| {
-                let Some(queue) = self.pending_control.get_mut(&peer) else {
+            drain_round_robin(&mut peers, self.control_after, budget, |id, budget| {
+                let Some(peer) = self.peers.get_mut(&id) else {
                     return SendStep::Skipped;
                 };
-                let Some(&session) = self.peer_to_session.get(&peer) else {
-                    queue.clear();
+                let Some(message) = peer.control_outbox.pop_front() else {
                     return SendStep::Skipped;
                 };
-                while let Some((tag, message)) = queue.pop_front() {
-                    if tag != epoch {
-                        continue;
-                    }
-                    let Some(charged) = provisional_budget(budget, message.payload.len()) else {
-                        queue.push_front((tag, message));
-                        return SendStep::Skipped;
-                    };
-                    if let Err(rejected) = driver.try_send(session, message, self.frame_time) {
-                        if rejected.error == SendError::WouldBlock {
-                            self.blocked_this_tick.insert(peer);
-                            queue.push_front((tag, rejected.message));
-                        } else {
-                            self.failures.insert(peer, session);
-                        }
-                        return SendStep::Skipped;
-                    }
-                    *budget = charged;
-                    return if queue.is_empty() {
-                        SendStep::Sent
-                    } else {
-                        SendStep::SentWithMore
-                    };
+                let Some(charged) = provisional_budget(budget, message.payload.len()) else {
+                    peer.control_outbox.push_front(message);
+                    return SendStep::Skipped;
+                };
+                if let Err(rejected) = driver.try_send(peer.session, message, self.frame_time) {
+                    peer.send_failed(rejected.error);
+                    peer.control_outbox.push_front(rejected.message);
+                    return SendStep::Skipped;
                 }
-                SendStep::Skipped
+                *budget = charged;
+                if peer.control_outbox.is_empty() {
+                    SendStep::Sent
+                } else {
+                    SendStep::SentWithMore
+                }
             });
-        self.pending_control.retain(|_, queue| !queue.is_empty());
         self.recipients = peers;
     }
 
-    fn broadcast<D: TransportDriver>(
-        &mut self,
-        driver: &mut D,
-        exclude: Option<PeerId>,
-        msg: &RelayWireMessage,
-    ) -> usize {
-        let Ok(payload) = encode_relay_message(msg) else {
-            return 0;
+    fn broadcast_grant<D: TransportDriver>(&mut self, driver: &mut D, binding: AuthorityBinding) {
+        if let Some(lease) = self.authority.lease(binding.entity) {
+            self.broadcast(
+                driver,
+                &RelayWireMessage::AuthorityGrant {
+                    binding,
+                    teleport_epoch: lease.teleport_epoch,
+                },
+            );
+        }
+    }
+
+    fn broadcast<D: TransportDriver>(&mut self, driver: &mut D, msg: &RelayWireMessage) {
+        let entity = match msg {
+            RelayWireMessage::AuthorityGrant { binding, .. } => Some(binding.entity),
+            RelayWireMessage::EntityDespawned { entity, .. }
+            | RelayWireMessage::TeleportAuthorized { entity, .. } => Some(*entity),
+            _ => None,
         };
-        self.fanout(
-            driver,
-            exclude,
-            OutboundMessage::reliable_ordered(payload),
-            |sync, states| sync.on_control(msg, states),
-        )
+        if let Ok(payload) = encode_relay_message(msg) {
+            self.fanout(
+                driver,
+                None,
+                OutboundMessage::reliable_ordered(payload),
+                entity,
+            );
+        }
     }
 
     fn fanout<D: TransportDriver>(
@@ -1191,18 +976,30 @@ impl RoomRelayServer {
         driver: &mut D,
         exclude: Option<PeerId>,
         out: OutboundMessage,
-        covered: impl Fn(&mut SnapshotSyncState, &BTreeMap<EntityKey, RelayStateSample>) -> bool,
+        entity: Option<EntityKey>,
     ) -> usize {
         let mut peers = core::mem::take(&mut self.recipients);
         peers.clear();
-        peers.extend(self.peer_to_session.keys().copied().filter(|peer| {
-            Some(*peer) != exclude
-                && !self.failures.contains_key(peer)
-                && !self
-                    .snapshots
-                    .get_mut(peer)
-                    .is_some_and(|sync| covered(sync, &self.states))
-        }));
+        for (&id, peer) in &mut self.peers {
+            match &mut peer.phase {
+                PeerSyncPhase::Live if Some(id) != exclude => peers.push(id),
+                PeerSyncPhase::Syncing {
+                    scan_cursor, dirty, ..
+                } => {
+                    // Even the sender needs a consistent bootstrap if it writes before Ready.
+                    if let Some(key) = entity
+                        && Some(key) <= *scan_cursor
+                    {
+                        dirty.insert(key);
+                        // At most one live room and the bounded retirement window.
+                        if dirty.len() > self.authority.config().max_entities.saturating_mul(3) {
+                            peer.phase = PeerSyncPhase::Failed;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
         let mut sent = 0;
         if let Some((&last, rest)) = peers.split_last() {
             for &peer in rest {
@@ -1217,34 +1014,35 @@ impl RoomRelayServer {
     fn send_to_peer<D: TransportDriver>(
         &mut self,
         driver: &mut D,
-        peer: PeerId,
+        id: PeerId,
         mut out: OutboundMessage,
     ) -> bool {
-        let Some(&session) = self.peer_to_session.get(&peer) else {
+        let Some(peer) = self.peers.get_mut(&id) else {
             return false;
         };
-        if out.lane != Lane::ReliableOrdered {
-            return driver.try_send(session, out, self.frame_time).is_ok();
+        if !matches!(peer.phase, PeerSyncPhase::Live) {
+            return false;
         }
-        if !self.pending_control.contains_key(&peer) && !self.blocked_this_tick.contains(&peer) {
-            match driver.try_send(session, out, self.frame_time) {
+        if out.lane != Lane::ReliableOrdered {
+            return driver.try_send(peer.session, out, self.frame_time).is_ok();
+        }
+        if peer.control_outbox.is_empty() && !peer.backpressured {
+            match driver.try_send(peer.session, out, self.frame_time) {
                 Ok(()) => return true,
-                Err(rej) if rej.error == SendError::WouldBlock => {
-                    self.blocked_this_tick.insert(peer);
-                    out = rej.message;
-                }
-                Err(_) => {
-                    self.failures.insert(peer, session);
-                    return false;
+                Err(rejected) => {
+                    peer.send_failed(rejected.error);
+                    if !peer.backpressured {
+                        return false;
+                    }
+                    out = rejected.message;
                 }
             }
         }
-        let queue = self.pending_control.entry(peer).or_default();
-        if queue.len() >= MAX_PENDING_CONTROL_PER_PEER {
-            self.failures.insert(peer, session);
+        if peer.control_outbox.len() >= MAX_PENDING_CONTROL_PER_PEER {
+            peer.phase = PeerSyncPhase::Failed;
             return false;
         }
-        queue.push_back((self.authority.topology_epoch(), out));
+        peer.control_outbox.push_back(out);
         true
     }
 }

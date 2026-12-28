@@ -9,10 +9,11 @@ use std::collections::BTreeMap;
 
 use reelback::core::{
     BeforeFrame, DisconnectReason, EntityKey, Lane, NetworkEntityId, OutboundMessage, PeerId,
-    PollBudget, RelayConfig, RelayError, SessionId, Timestamp, TransportDriver, TransportEvent,
+    PollBudget, SessionId, Timestamp, TransportDriver, TransportEvent,
 };
 use reelback_relay::{
-    RelayWireMessage, RoomRelayServer, decode_relay_message, encode_relay_message,
+    RelayConfig, RelayError, RelayWireMessage, RoomRelayServer, decode_relay_message,
+    encode_relay_message,
 };
 use reelback_simnet::{LinkProfile, SimDriver, SimNetwork, SplitMix64};
 
@@ -145,7 +146,16 @@ pub fn run_mode_c_seed(seed: u64, ticks: u64, profile: LinkProfile, trigger_fail
                     TransportEvent::Message(msg) => {
                         if let Ok(wire) = decode_relay_message(&msg.payload) {
                             match wire {
-                                RelayWireMessage::AuthorityGrant { binding } => {
+                                RelayWireMessage::AuthorityGrant {
+                                    binding,
+                                    teleport_epoch,
+                                }
+                                | RelayWireMessage::EntitySnapshot {
+                                    binding,
+                                    teleport_epoch,
+                                    ..
+                                } => {
+                                    peer_tp_epoch.insert(binding.entity, teleport_epoch);
                                     peer_auth_epoch.insert(
                                         binding.entity,
                                         (binding.owner, binding.authority_epoch),
