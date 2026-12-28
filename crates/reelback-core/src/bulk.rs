@@ -1,11 +1,13 @@
 //! Versioned reliable-bulk application frames. Use one reassembler per peer.
-use crate::PayloadLimits;
+use crate::{PayloadLimits, Timestamp};
+use alloc::collections::VecDeque;
 use alloc::{collections::BTreeMap, vec::Vec};
 use core::fmt;
+use reelback_wire::ByteReader;
 
-/// Version, reserved flags, transfer ID, payload length, chunk index and chunk count.
-pub const BULK_CHUNK_HEADER_BYTES: usize = 14;
-const VERSION: u8 = 1;
+/// Version, reserved flags, transfer ID, payload length, byte offset and body length.
+pub const BULK_CHUNK_HEADER_BYTES: usize = 18;
+const VERSION: u8 = 2;
 
 /// Failure to frame or reassemble a bulk transfer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -33,7 +35,7 @@ pub enum BulkError {
     TooManyConcurrentTransfers,
     /// Insufficient capacity for another payload.
     BufferBudgetExceeded,
-    /// Chunk count exceeds the wire limit.
+    /// Chunk count exceeds the sender cursor limit.
     TooManyChunks,
 }
 impl fmt::Display for BulkError {
@@ -45,37 +47,72 @@ impl core::error::Error for BulkError {}
 
 /// Per-peer frame and reassembly limits in bytes and transfers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct BulkChunkConfig {
+pub struct BulkSenderConfig {
     /// Maximum frame including the chunk header, excluding the room tag.
     pub max_chunk_wire_bytes: usize,
     /// Local sender preference excluding the room tag. Zero selects the hard ceiling.
     pub preferred_chunk_wire_bytes: usize,
     /// Largest complete payload.
     pub max_reassembled_bytes: usize,
-    /// Maximum number of simultaneous unfinished transfers.
-    pub max_concurrent_transfers: usize,
-    /// Cumulative reserved payload capacity across active transfers.
-    pub max_total_buffered_bytes: usize,
 }
-impl Default for BulkChunkConfig {
+/// Per-peer receiver ceilings. The payload budget counts the full declared size.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BulkReassemblerConfig {
+    /// Maximum bytes in one chunk including its header.
+    pub max_chunk_wire_bytes: usize,
+    /// Maximum declared payload length per transfer.
+    pub max_reassembled_bytes: usize,
+    /// Maximum number of partial transfers per peer.
+    pub max_concurrent_transfers: usize,
+    /// Combined declared payload budget of partial transfers.
+    pub max_total_buffered_bytes: usize,
+    /// Maximum idle time without new bytes in microseconds.
+    pub stall_timeout_us: u64,
+    /// Number of recently completed IDs retained to suppress duplicates.
+    pub completed_capacity: usize,
+}
+impl Default for BulkReassemblerConfig {
+    fn default() -> Self {
+        Self {
+            max_chunk_wire_bytes: 256 * 1024 - 1,
+            max_reassembled_bytes: 4 * 1024 * 1024,
+            max_concurrent_transfers: 4,
+            max_total_buffered_bytes: 8 * 1024 * 1024,
+            stall_timeout_us: 30_000_000,
+            completed_capacity: 64,
+        }
+    }
+}
+impl BulkReassemblerConfig {
+    /// Compute the receiver ceiling after subtracting the outer framing.
+    pub fn from_payload_limits(limits: PayloadLimits, framing_overhead_bytes: usize) -> Self {
+        Self {
+            max_chunk_wire_bytes: limits
+                .max_reliable_message
+                .saturating_sub(framing_overhead_bytes),
+            ..Self::default()
+        }
+    }
+}
+impl Default for BulkSenderConfig {
     fn default() -> Self {
         Self {
             max_chunk_wire_bytes: 256 * 1024 - 1,
             preferred_chunk_wire_bytes: 256 * 1024 - 1,
             max_reassembled_bytes: 4 * 1024 * 1024,
-            max_concurrent_transfers: 4,
-            max_total_buffered_bytes: 8 * 1024 * 1024,
         }
     }
 }
-impl BulkChunkConfig {
-    /// Reserves one reliable message byte for the application tag.
+impl BulkSenderConfig {
+    /// Reserves the enclosing protocol framing.
     #[must_use]
-    pub fn from_payload_limits(limits: PayloadLimits) -> Self {
-        let max_chunk_wire_bytes = limits.max_reliable_message.saturating_sub(1);
+    pub fn from_payload_limits(limits: PayloadLimits, framing_overhead_bytes: usize) -> Self {
+        let max_chunk_wire_bytes = limits
+            .max_reliable_message
+            .saturating_sub(framing_overhead_bytes);
         let preferred_chunk_wire_bytes = limits
             .preferred_bulk_chunk
-            .saturating_sub(1)
+            .saturating_sub(framing_overhead_bytes)
             .max(BULK_CHUNK_HEADER_BYTES + 1)
             .min(max_chunk_wire_bytes);
         Self {
@@ -98,9 +135,11 @@ fn check_size(actual: usize, max: usize) -> Result<(), BulkError> {
 pub struct BulkChunkSender<'a> {
     transfer_id: u32,
     payload: &'a [u8],
+    max_chunk_wire_bytes: usize,
     chunk_size: usize,
     total_chunks: u16,
     index: u16,
+    offset: usize,
 }
 impl<'a> BulkChunkSender<'a> {
     /// Plans a transfer without copying its payload, validating transfer, buffer, and frame
@@ -108,7 +147,7 @@ impl<'a> BulkChunkSender<'a> {
     pub fn new(
         transfer_id: u32,
         payload: &'a [u8],
-        config: BulkChunkConfig,
+        config: BulkSenderConfig,
     ) -> Result<Self, BulkError> {
         if transfer_id == 0 {
             return Err(BulkError::ZeroTransferId);
@@ -116,22 +155,16 @@ impl<'a> BulkChunkSender<'a> {
         if config.max_chunk_wire_bytes <= BULK_CHUNK_HEADER_BYTES {
             return Err(BulkError::FrameTooSmall);
         }
-        if config.max_reassembled_bytes == 0
-            || config.max_total_buffered_bytes == 0
-            || config.max_concurrent_transfers == 0
-        {
+        if config.max_reassembled_bytes == 0 {
             return Err(BulkError::InvalidConfig);
         }
         check_size(payload.len(), config.max_reassembled_bytes)?;
-        if payload.len() > config.max_total_buffered_bytes {
-            return Err(BulkError::BufferBudgetExceeded);
-        }
         check_size(payload.len(), u32::MAX as usize)?;
         let preferred = match config.preferred_chunk_wire_bytes {
             0 => config.max_chunk_wire_bytes,
             bytes => bytes.min(config.max_chunk_wire_bytes),
         };
-        // Widen only as much as needed to represent the count on the wire.
+        // Widen only as much as needed to fit the sender cursor.
         let chunk_size = preferred
             .saturating_sub(BULK_CHUNK_HEADER_BYTES)
             .max(1)
@@ -142,10 +175,30 @@ impl<'a> BulkChunkSender<'a> {
         Ok(Self {
             transfer_id,
             payload,
+            max_chunk_wire_bytes: config.max_chunk_wire_bytes,
             chunk_size,
             total_chunks,
             index: 0,
+            offset: 0,
         })
+    }
+    /// Replan only unsent bytes when the transport MTU changes.
+    pub fn set_max_chunk_wire_bytes(&mut self, limit: usize) -> Result<(), BulkError> {
+        if self.is_finished() {
+            return Ok(());
+        }
+        let n = limit
+            .min(self.max_chunk_wire_bytes)
+            .checked_sub(BULK_CHUNK_HEADER_BYTES)
+            .filter(|n| *n > 0)
+            .ok_or(BulkError::FrameTooSmall)?;
+        let remaining = (self.payload.len() - self.offset).div_ceil(n).max(1);
+        self.total_chunks = u16::try_from(remaining)
+            .ok()
+            .and_then(|n| self.index.checked_add(n))
+            .ok_or(BulkError::TooManyChunks)?;
+        self.chunk_size = n;
+        Ok(())
     }
     /// Replaces the output with the current frame without consuming it. Returns false at end.
     pub fn peek_next_frame(&self, out: &mut Vec<u8>) -> bool {
@@ -153,7 +206,7 @@ impl<'a> BulkChunkSender<'a> {
         if self.is_finished() {
             return false;
         }
-        let offset = usize::from(self.index) * self.chunk_size;
+        let offset = self.offset;
         let end = offset
             .saturating_add(self.chunk_size)
             .min(self.payload.len());
@@ -163,8 +216,8 @@ impl<'a> BulkChunkSender<'a> {
         out.extend_from_slice(&[VERSION, 0]);
         out.extend_from_slice(&self.transfer_id.to_le_bytes());
         out.extend_from_slice(&(self.payload.len() as u32).to_le_bytes());
-        out.extend_from_slice(&self.index.to_le_bytes());
-        out.extend_from_slice(&self.total_chunks.to_le_bytes());
+        out.extend_from_slice(&(offset as u32).to_le_bytes());
+        out.extend_from_slice(&(body.len() as u32).to_le_bytes());
         out.extend_from_slice(body);
         true
     }
@@ -173,6 +226,10 @@ impl<'a> BulkChunkSender<'a> {
         if self.is_finished() {
             return false;
         }
+        self.offset = self
+            .offset
+            .saturating_add(self.chunk_size)
+            .min(self.payload.len());
         self.index += 1;
         true
     }
@@ -198,23 +255,7 @@ impl<'a> BulkChunkSender<'a> {
     }
 }
 
-/// Encodes all frames eagerly for hosts that do not need a retry cursor.
-pub fn encode_bulk_chunks(
-    transfer_id: u32,
-    payload: &[u8],
-    config: BulkChunkConfig,
-) -> Result<Vec<Vec<u8>>, BulkError> {
-    let mut sender = BulkChunkSender::new(transfer_id, payload, config)?;
-    let mut frames = Vec::with_capacity(usize::from(sender.total_chunks()));
-    let mut frame = Vec::new();
-    while sender.peek_next_frame(&mut frame) {
-        frames.push(core::mem::take(&mut frame));
-        sender.advance();
-    }
-    Ok(frames)
-}
-
-/// Complete payload in chunk index order, with framing removed.
+/// Complete payload in byte offset order, with framing removed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CompletedBulkTransfer {
     /// Nonzero wire ID.
@@ -226,65 +267,27 @@ pub struct CompletedBulkTransfer {
 #[derive(Debug)]
 struct Transfer {
     payload: Vec<u8>,
-    chunk_size: usize,
-    count: u16,
     received: Vec<u64>,
-    remaining: u16,
+    remaining: usize,
+    last_progress: Timestamp,
 }
-
-// Infer the sender's stride even when the final chunk arrives first. The local
-// frame limit may be larger than the sender's actual frame size.
-fn chunk_stride(
-    total: usize,
-    count: u16,
-    index: u16,
-    len: usize,
-    limit: usize,
-) -> Result<usize, BulkError> {
-    if index >= count {
-        return Err(BulkError::MalformedFrame);
-    }
-    if count == 1 && len == total {
-        return Ok(len);
-    }
-    if len == 0 || len >= total || count == 1 {
-        return Err(BulkError::MalformedFrame);
-    }
-    let prefix = usize::from(count - 1);
-    let stride = if usize::from(index) == prefix {
-        if !(total - len).is_multiple_of(prefix) {
-            return Err(BulkError::MalformedFrame);
-        }
-        (total - len) / prefix
-    } else {
-        len
-    };
-    if stride < len || stride > limit || total.div_ceil(stride) != usize::from(count) {
-        return Err(BulkError::MalformedFrame);
-    }
-    Ok(stride)
-}
-
-fn take_header_field<const N: usize>(header: &mut &[u8]) -> Result<[u8; N], BulkError> {
-    let (field, rest) = header.split_first_chunk().ok_or(BulkError::FrameTooSmall)?;
-    *header = rest;
-    Ok(*field)
-}
-
 /// Bounded out-of-order reassembly. Transfer IDs are scoped to one peer.
 #[derive(Debug)]
 pub struct BulkReassembler {
-    config: BulkChunkConfig,
+    config: BulkReassemblerConfig,
     active: BTreeMap<u32, Transfer>,
     buffered: usize,
+    completed: VecDeque<u32>,
 }
 impl BulkReassembler {
     /// Validates configuration without reserving any transfer buffers.
-    pub fn new(config: BulkChunkConfig) -> Result<Self, BulkError> {
+    pub fn new(config: BulkReassemblerConfig) -> Result<Self, BulkError> {
         if config.max_chunk_wire_bytes <= BULK_CHUNK_HEADER_BYTES
             || config.max_reassembled_bytes == 0
             || config.max_concurrent_transfers == 0
             || config.max_total_buffered_bytes == 0
+            || config.stall_timeout_us == 0
+            || config.completed_capacity == 0
         {
             return Err(BulkError::InvalidConfig);
         }
@@ -292,45 +295,69 @@ impl BulkReassembler {
             config,
             active: BTreeMap::new(),
             buffered: 0,
+            completed: VecDeque::new(),
         })
     }
-    /// Accepts one frame. Identical duplicates in an active transfer have no effect.
-    pub fn ingest(&mut self, frame: &[u8]) -> Result<Option<CompletedBulkTransfer>, BulkError> {
+    /// Expire by last useful progress. Duplicate traffic cannot renew a transfer.
+    pub fn evict_stalled(&mut self, now: Timestamp) -> usize {
+        let n = self.active.len();
+        self.active.retain(|_, t| {
+            if now.saturating_sub(t.last_progress) >= self.config.stall_timeout_us {
+                self.buffered -= t.payload.len();
+                false
+            } else {
+                true
+            }
+        });
+        n - self.active.len()
+    }
+    /// Accept a chunk and return the payload once all byte ranges are present.
+    pub fn ingest(
+        &mut self,
+        frame: &[u8],
+        now: Timestamp,
+    ) -> Result<Option<CompletedBulkTransfer>, BulkError> {
+        self.evict_stalled(now);
         check_size(frame.len(), self.config.max_chunk_wire_bytes)?;
-        let (mut header, body) = frame
+        let (header, body) = frame
             .split_at_checked(BULK_CHUNK_HEADER_BYTES)
             .ok_or(BulkError::FrameTooSmall)?;
-        let [version, flags] = take_header_field(&mut header)?;
+        let mut reader = ByteReader::new(header);
+        let version = reader.read_u8().map_err(|_| BulkError::FrameTooSmall)?;
         if version != VERSION {
             return Err(BulkError::UnsupportedVersion(version));
         }
-        if flags != 0 {
+        if reader.read_u8() != Ok(0) {
             return Err(BulkError::MalformedFrame);
         }
-        let transfer_id = u32::from_le_bytes(take_header_field(&mut header)?);
+        let mut field = || reader.read_u32_le().map_err(|_| BulkError::FrameTooSmall);
+        let transfer_id = field()?;
         if transfer_id == 0 {
             return Err(BulkError::ZeroTransferId);
         }
-        let total = u32::from_le_bytes(take_header_field(&mut header)?) as usize;
+        let total = field()? as usize;
         check_size(total, self.config.max_reassembled_bytes)?;
-        let index = u16::from_le_bytes(take_header_field(&mut header)?);
-        let count = u16::from_le_bytes(take_header_field(&mut header)?);
-        let chunk_size = chunk_stride(
-            total,
-            count,
-            index,
-            body.len(),
-            self.config.max_chunk_wire_bytes - BULK_CHUNK_HEADER_BYTES,
-        )?;
-        if let Some(t) = self.active.get(&transfer_id) {
-            if t.payload.len() != total || t.count != count || t.chunk_size != chunk_size {
-                return Err(BulkError::ConflictingChunk);
-            }
-        } else {
-            if self.active.len() >= self.config.max_concurrent_transfers {
-                return Err(BulkError::TooManyConcurrentTransfers);
-            }
-            if total > self.config.max_total_buffered_bytes - self.buffered {
+        let start = field()? as usize;
+        let len = field()? as usize;
+        let end = start
+            .checked_add(len)
+            .filter(|&end| end <= total)
+            .ok_or(BulkError::MalformedFrame)?;
+        if len != body.len() || (len == 0 && total != 0) {
+            return Err(BulkError::MalformedFrame);
+        }
+        if self.completed.contains(&transfer_id) {
+            return Ok(None);
+        }
+        if self.active.len() >= self.config.max_concurrent_transfers
+            && !self.active.contains_key(&transfer_id)
+        {
+            return Err(BulkError::TooManyConcurrentTransfers);
+        }
+        if let alloc::collections::btree_map::Entry::Vacant(slot) = self.active.entry(transfer_id) {
+            if self.buffered > self.config.max_total_buffered_bytes.saturating_sub(total)
+                || total > self.config.max_total_buffered_bytes
+            {
                 return Err(BulkError::BufferBudgetExceeded);
             }
             let mut payload = Vec::new();
@@ -338,46 +365,62 @@ impl BulkReassembler {
                 .try_reserve_exact(total)
                 .map_err(|_| BulkError::BufferBudgetExceeded)?;
             payload.resize(total, 0);
-            self.active.insert(
-                transfer_id,
-                Transfer {
-                    payload,
-                    chunk_size,
-                    count,
-                    received: alloc::vec![0; usize::from(count).div_ceil(64)],
-                    remaining: count,
-                },
-            );
+            let mut received = Vec::new();
+            let words = total.div_ceil(64);
+            received
+                .try_reserve_exact(words)
+                .map_err(|_| BulkError::BufferBudgetExceeded)?;
+            received.resize(words, 0);
+            slot.insert(Transfer {
+                payload,
+                received,
+                remaining: total,
+                last_progress: now,
+            });
             self.buffered += total;
         }
         let t = self
             .active
             .get_mut(&transfer_id)
             .ok_or(BulkError::MalformedFrame)?;
-        let index = usize::from(index);
-        let word = t
-            .received
-            .get_mut(index / 64)
-            .ok_or(BulkError::MalformedFrame)?;
-        let mask = 1u64 << (index % 64);
-        // Validated geometry guarantees this range lies within total, even on wasm32.
-        let start = index * chunk_size;
+        if t.payload.len() != total {
+            return Err(BulkError::ConflictingChunk);
+        }
         let slot = t
             .payload
-            .get_mut(start..start + body.len())
+            .get_mut(start..end)
             .ok_or(BulkError::MalformedFrame)?;
-        if *word & mask != 0 {
-            if slot != body {
-                return Err(BulkError::ConflictingChunk);
+        let mut seen = 0;
+        for i in start..end {
+            if t.received
+                .get(i / 64)
+                .is_some_and(|w| w & (1 << (i % 64)) != 0)
+            {
+                seen += 1;
             }
-            return Ok(None);
+        }
+        if seen != 0 {
+            return if seen == len && slot == body {
+                Ok(None)
+            } else {
+                Err(BulkError::ConflictingChunk)
+            };
         }
         slot.copy_from_slice(body);
-        *word |= mask;
-        t.remaining -= 1;
+        for i in start..end {
+            if let Some(word) = t.received.get_mut(i / 64) {
+                *word |= 1 << (i % 64);
+            }
+        }
+        t.remaining -= len;
+        t.last_progress = now.max(t.last_progress);
         if t.remaining != 0 {
             return Ok(None);
         }
+        if self.completed.len() >= self.config.completed_capacity {
+            self.completed.pop_front();
+        }
+        self.completed.push_back(transfer_id);
         let payload = self
             .active
             .remove(&transfer_id)
@@ -400,6 +443,7 @@ impl BulkReassembler {
     /// Discards all transfers, for example on disconnect.
     pub fn clear(&mut self) {
         self.active.clear();
+        self.completed.clear();
         self.buffered = 0;
     }
     /// Count of unfinished transfers.

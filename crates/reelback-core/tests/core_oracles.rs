@@ -3,19 +3,19 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use reelback_core::{
-    AbortDisposition, AdvanceOutcome, BeforeFrame, CheckpointAnchor, CheckpointDelayPolicy,
-    ClockDilationController, CompletedTick, ConfirmationCutPart, ConfirmationCutTracker,
-    DesyncPolicy, DigestVerifyOutcome, DualRadiusInterest, EffectId, EntityKey, FastAckMessage,
-    InputBundleLimits, InputDelayController, InputQueue, InsertInputOutcome, InterestDecision,
-    InterestEvaluator, LagCompQuery, LagCompRay, Lane, NetworkEntityId, NoopTelemetrySink,
-    OutboundMessage, PeerId, PeerInputAckState, PeerReplicationState, PollBudget,
-    PortableCheckpoint, PresentationSmoother, QuarantineTable, ReconcileOutcome,
-    ReconcileThresholds, ReconcileZone, ReliabilityOwner, RemoteDigestSample,
-    RepeatLastInputPredictor, RollbackAbortReason, RollbackBackend, RollbackConfig,
-    RollbackSession, ScopeEpochTracker, ScopeId, SessionConfigError, SessionId, SessionMode,
-    SessionStatus, ShadowTable, SubmitInputError, TelemetryEvent, TelemetrySink, Timestamp,
-    TransportCapabilities, TransportDriver, TransportEvent, TransportMux, UnreliableCapability,
-    classify_reconcile_zone, decay_analog_input_mode_b, pack_adaptive_input_bundle,
+    AbortDisposition, AdvanceOutcome, AuthoritativeSession, BeforeFrame, CheckpointAnchor,
+    CheckpointDelayPolicy, ClockDilationController, CompletedTick, ConfirmationCutPart,
+    ConfirmationCutTracker, DesyncPolicy, DeterministicSession, DigestVerifyOutcome,
+    DualRadiusInterest, EffectId, EffectReconcile, EntityKey, FastAckMessage, InputBundleLimits,
+    InputDelayController, InputQueue, InsertInputOutcome, InterestDecision, InterestEvaluator,
+    LagCompQuery, LagCompRay, Lane, NetworkEntityId, NoopTelemetrySink, OutboundMessage, PeerId,
+    PeerInputAckState, PeerReplicationState, PollBudget, PortableCheckpoint, PresentationSmoother,
+    QuarantineTable, ReconcileOutcome, ReconcileThresholds, ReconcileZone, ReliabilityOwner,
+    RemoteDigestSample, RepeatLastInputPredictor, RollbackAbortReason, RollbackBackend,
+    RollbackConfig, ScopeEpochTracker, ScopeId, SessionConfigError, SessionId, SessionStatus,
+    ShadowTable, SubmitInputError, TelemetryEvent, TelemetrySink, Timestamp, TransportCapabilities,
+    TransportDriver, TransportEvent, TransportMux, UnreliableCapability, classify_reconcile_zone,
+    decay_analog_input_mode_b, pack_adaptive_input_bundle_into,
 };
 use reelback_wire::{
     BitReader, BitWriter, BudgetTracker, ComponentSchema, DecodeBudget, DecodeError, FieldDesc,
@@ -42,6 +42,7 @@ enum FaultKind {
 }
 
 struct ToyBackend {
+    extra_effect: bool,
     frame: BeforeFrame,
     state: i64,
     fault: FaultKind,
@@ -55,6 +56,7 @@ struct ToyBackend {
 impl ToyBackend {
     fn new() -> Self {
         Self {
+            extra_effect: false,
             frame: BeforeFrame::ZERO,
             state: 100,
             fault: FaultKind::None,
@@ -68,6 +70,7 @@ impl ToyBackend {
 }
 
 impl RollbackBackend for ToyBackend {
+    type Effect = reelback_core::SimulationPass;
     type Snapshot = ToySnap;
     type Input = i32;
     type Error = &'static str;
@@ -119,7 +122,25 @@ impl RollbackBackend for ToyBackend {
         }
     }
 
-    fn step(&mut self, frame: BeforeFrame, inputs: &[Self::Input]) -> Result<(), Self::Error> {
+    fn step(
+        &mut self,
+        frame: BeforeFrame,
+        inputs: &[Self::Input],
+        ctx: &mut reelback_core::StepContext<'_, Self::Effect>,
+    ) -> Result<(), Self::Error> {
+        assert_eq!(ctx.frame, frame);
+        ctx.emit(
+            EntityKey::new(NetworkEntityId::new(1).unwrap(), 0),
+            0,
+            ctx.pass,
+        );
+        if self.extra_effect && frame.get() == 0 {
+            ctx.emit(
+                EntityKey::new(NetworkEntityId::new(2).unwrap(), 0),
+                0,
+                ctx.pass,
+            );
+        }
         if self.fault == FaultKind::FailStepAt(frame.get()) {
             self.fault = FaultKind::None;
             self.state = -999_999;
@@ -156,10 +177,6 @@ impl RollbackBackend for ToyBackend {
 impl PortableCheckpoint for ToyBackend {
     type Error = &'static str;
 
-    fn checkpoint_format_tag(&self) -> &'static [u8] {
-        b"TOYCKPT\x01"
-    }
-
     fn encode_checkpoint(&self, out: &mut Vec<u8>) -> Result<BeforeFrame, Self::Error> {
         out.extend_from_slice(&self.frame.get().to_le_bytes());
         out.extend_from_slice(&self.state.to_le_bytes());
@@ -184,7 +201,6 @@ impl PortableCheckpoint for ToyBackend {
 
 fn default_cfg() -> RollbackConfig {
     RollbackConfig {
-        mode: SessionMode::DeterministicRollback,
         player_count: 2,
         local_player: 0,
         max_prediction: 6,
@@ -193,8 +209,7 @@ fn default_cfg() -> RollbackConfig {
         snapshot_capacity: 8,
         input_capacity: 16,
         settled_log_capacity: 64,
-        digest_interval: 1,
-        match_seed: 0xDEAD_BEEF,
+        digest_interval: ::core::num::NonZeroU32::new(1),
         desync_policy: DesyncPolicy::Halt,
     }
 }
@@ -209,38 +224,20 @@ impl TelemetrySink for RecordingSink {
     }
 }
 
-impl reelback_core::EffectfulBackend<u32> for ToyBackend {
-    fn step_with_context(
-        &mut self,
-        frame: BeforeFrame,
-        inputs: &[i32],
-        _: &mut reelback_core::StepContext<'_, u32>,
-    ) -> Result<(), Self::Error> {
-        self.step(frame, inputs)
-    }
-}
 #[test]
 fn transactional_rollback_fault_injection_rescues_cleanly_and_poisons_when_rescue_fails() {
     let mut backend = ToyBackend::new();
-    let mut session: RollbackSession<ToySnap, i32, u32> =
-        RollbackSession::new(default_cfg(), 0).unwrap();
-    session.initialize_from_host(&mut backend).unwrap();
+    let mut session: DeterministicSession<ToySnap, i32, reelback_core::SimulationPass> =
+        DeterministicSession::new(default_cfg(), 0).unwrap();
+    session.initialize(&mut backend, 0xDEAD_BEEF).unwrap();
     let predictor = RepeatLastInputPredictor;
     let mut sink = RecordingSink { events: Vec::new() };
 
-    let e1 = EntityKey::new(NetworkEntityId::new(1).unwrap(), 0);
     for f in 0..5 {
         session.submit_local_input(f + 1).unwrap();
-        session.effects_mut().emit_live(
-            EffectId {
-                frame: BeforeFrame(f as u64),
-                source: e1,
-                ordinal: 0,
-            },
-            f as u32,
-        );
+
         let out = session
-            .execute_advance_effectful(&mut backend, &predictor, &mut sink)
+            .execute_advance(&mut backend, &predictor, &mut sink)
             .unwrap();
         assert!(matches!(out, AdvanceOutcome::Advanced { .. }));
     }
@@ -249,38 +246,30 @@ fn transactional_rollback_fault_injection_rescues_cleanly_and_poisons_when_rescu
     assert_eq!(pre_plan_frame, BeforeFrame(5));
     assert_eq!(session.effects().pending_len(), 5);
 
-    assert!(!session.receive_remote_input(1, BeforeFrame(0), 0));
-    assert!(session.receive_remote_input(1, BeforeFrame(1), 7));
+    assert!(!matches!(
+        session.receive_remote_input(1, BeforeFrame(0), 0),
+        Ok(InsertInputOutcome::Inserted { mispredicted: true })
+    ));
+    assert!(matches!(
+        session.receive_remote_input(1, BeforeFrame(1), 7),
+        Ok(InsertInputOutcome::Inserted { mispredicted: true })
+    ));
     assert_eq!(session.pending_rollback_frame(), Some(BeforeFrame(1)));
 
-    // Pre-mutation capture failure MUST also discard staged replay effects!
-    session.effects_mut().stage_replay(
-        EffectId {
-            frame: BeforeFrame(2),
-            source: e1,
-            ordinal: 77,
-        },
-        777,
-    );
+    // A failed capture leaves the live effects and prediction ledger untouched.
+
     backend.fault = FaultKind::FailCapture;
     let cap_abort = session
-        .execute_reconcile_effectful(&mut backend, &predictor, &mut sink)
+        .execute_reconcile(&mut backend, &predictor, &mut sink)
         .unwrap_err();
     assert_eq!(cap_abort.disposition, AbortDisposition::CleanPreMutation);
     assert_eq!(backend.state, pre_plan_state);
 
-    // Mid-replay step failure at frame 3 rescues host & preserves pre-plan effects AND prediction ledger!
-    session.effects_mut().stage_replay(
-        EffectId {
-            frame: BeforeFrame(2),
-            source: e1,
-            ordinal: 99,
-        },
-        999,
-    );
+    // Mid-replay step failure at frame 3 rescues host & preserves pre-plan effects and the prediction ledger.
+
     backend.fault = FaultKind::FailStepAt(3);
     let abort = session
-        .execute_reconcile_effectful(&mut backend, &predictor, &mut sink)
+        .execute_reconcile(&mut backend, &predictor, &mut sink)
         .unwrap_err();
     assert_eq!(abort.disposition, AbortDisposition::RescuedToPrePlan);
     assert!(matches!(
@@ -292,9 +281,9 @@ fn transactional_rollback_fault_injection_rescues_cleanly_and_poisons_when_rescu
     assert_eq!(session.status(), SessionStatus::Running);
     assert_eq!(session.effects().pending_len(), 5);
 
-    // Next reconcile without fault succeeds cleanly and does NOT leak old staged effects (77 or 99)!
+    // The next replay publishes exactly one effect per step.
     let rec = session
-        .execute_reconcile_effectful(&mut backend, &predictor, &mut sink)
+        .execute_reconcile(&mut backend, &predictor, &mut sink)
         .unwrap();
     assert!(matches!(
         rec,
@@ -305,20 +294,30 @@ fn transactional_rollback_fault_injection_rescues_cleanly_and_poisons_when_rescu
         }
     ));
     // Partial confirmation (only remote frames 0 & 1 arrived) MUST NOT advance frontier past tick 1!
-    assert_eq!(session.frontier().received, Some(CompletedTick(1)));
-    assert_eq!(session.frontier().materialized, Some(CompletedTick(1)));
-    assert_eq!(session.frontier().reconciled, Some(CompletedTick(1)));
-    assert_eq!(session.frontier().committed, Some(CompletedTick(1)));
+    assert_eq!(session.frontier().received(), Some(CompletedTick(1)));
+    assert_eq!(session.frontier().materialized(), Some(CompletedTick(1)));
+    assert_eq!(session.frontier().reconciled(), Some(CompletedTick(1)));
+    assert_eq!(session.frontier().committed(), Some(CompletedTick(1)));
     // Frame 0 effect survives commit_staged(BeforeFrame(1)); frames 1..5 were replaced on the new branch.
-    let drained = session.effects_mut().drain_confirmed(CompletedTick(1));
-    assert_eq!(drained.len(), 1);
+    let drained = session.drain_confirmed_effects().collect::<Vec<_>>();
+    assert_eq!(drained.len(), 2);
     assert_eq!(drained[0].0.frame, BeforeFrame(0));
-    assert_eq!(session.effects().pending_len(), 0);
+    assert_eq!(session.effects().pending_len(), 3);
 
     let mut truth = ToyBackend::new();
     for f in 0..5 {
         let p1 = if f >= 1 { 7 } else { 0 };
-        truth.step(BeforeFrame(f), &[f as i32 + 1, p1]).unwrap();
+        truth
+            .step(
+                BeforeFrame(f),
+                &[f as i32 + 1, p1],
+                &mut reelback_core::StepContext::new(
+                    BeforeFrame(f),
+                    reelback_core::SimulationPass::Live,
+                    &mut Default::default(),
+                ),
+            )
+            .unwrap();
     }
     assert_eq!(backend.state, truth.state);
     assert_eq!(
@@ -327,11 +326,14 @@ fn transactional_rollback_fault_injection_rescues_cleanly_and_poisons_when_rescu
     );
 
     // Test unrescued failure -> fail-closed Poisoned!
-    assert!(session.receive_remote_input(1, BeforeFrame(2), 99));
+    assert!(matches!(
+        session.receive_remote_input(1, BeforeFrame(2), 99),
+        Ok(InsertInputOutcome::Inserted { mispredicted: true })
+    ));
     backend.fault = FaultKind::FailStepAt(3);
     backend.fail_rescue_restore = true;
     let poison_abort = session
-        .execute_reconcile_effectful(&mut backend, &predictor, &mut sink)
+        .execute_reconcile(&mut backend, &predictor, &mut sink)
         .unwrap_err();
     assert!(matches!(
         poison_abort.disposition,
@@ -340,7 +342,7 @@ fn transactional_rollback_fault_injection_rescues_cleanly_and_poisons_when_rescu
     assert_eq!(session.status(), SessionStatus::Poisoned);
 
     let err = session
-        .execute_advance_effectful(&mut backend, &predictor, &mut sink)
+        .execute_advance(&mut backend, &predictor, &mut sink)
         .unwrap_err();
     assert_eq!(
         err.reason,
@@ -348,7 +350,7 @@ fn transactional_rollback_fault_injection_rescues_cleanly_and_poisons_when_rescu
     );
 
     assert!(matches!(
-        session.initialize_from_host(&mut backend),
+        session.initialize(&mut backend, 0xDEAD_BEEF),
         Err(reelback_core::SessionError::InvalidStatus(
             SessionStatus::Poisoned
         ))
@@ -381,7 +383,6 @@ fn transactional_rollback_fault_injection_rescues_cleanly_and_poisons_when_rescu
 fn codex_p0_min_capacity_input_retention_never_evicts_unreplayed_frames() {
     // Exact Codex P0-1 counterexample: max_prediction=2, max_input_delay=0, input_capacity=3.
     let cfg = RollbackConfig {
-        mode: SessionMode::DeterministicRollback,
         player_count: 2,
         local_player: 0,
         max_prediction: 2,
@@ -390,13 +391,13 @@ fn codex_p0_min_capacity_input_retention_never_evicts_unreplayed_frames() {
         snapshot_capacity: 3,
         input_capacity: 3,
         settled_log_capacity: 16,
-        digest_interval: 1,
-        match_seed: 1,
+        digest_interval: ::core::num::NonZeroU32::new(1),
         desync_policy: DesyncPolicy::Halt,
     };
     let mut backend = ToyBackend::new();
-    let mut session: RollbackSession<ToySnap, i32> = RollbackSession::new(cfg, 0).unwrap();
-    session.initialize_from_host(&mut backend).unwrap();
+    let mut session: DeterministicSession<ToySnap, i32, reelback_core::SimulationPass> =
+        DeterministicSession::new(cfg, 0).unwrap();
+    session.initialize(&mut backend, 0xDEAD_BEEF).unwrap();
     let pred = RepeatLastInputPredictor;
     let mut sink = NoopTelemetrySink;
 
@@ -411,8 +412,14 @@ fn codex_p0_min_capacity_input_retention_never_evicts_unreplayed_frames() {
         .unwrap();
 
     // Receive remote frames 0..=3 = [7, 8, 9, 10] in one burst before replay!
-    assert!(session.receive_remote_input(1, BeforeFrame(0), 7));
-    assert!(session.receive_remote_input(1, BeforeFrame(1), 8));
+    assert!(matches!(
+        session.receive_remote_input(1, BeforeFrame(0), 7),
+        Ok(InsertInputOutcome::Inserted { mispredicted: true })
+    ));
+    assert!(matches!(
+        session.receive_remote_input(1, BeforeFrame(1), 8),
+        Ok(InsertInputOutcome::Inserted { mispredicted: true })
+    ));
     let _ = session.receive_remote_input(1, BeforeFrame(2), 9);
     let _ = session.receive_remote_input(1, BeforeFrame(3), 10);
 
@@ -429,8 +436,9 @@ fn codex_p0_portable_checkpoint_is_transactional_seeds_delay_and_syncs_basis() {
     let mut cfg = default_cfg();
     cfg.initial_input_delay = 2;
     let mut host_a = ToyBackend::new();
-    let mut sess_a: RollbackSession<ToySnap, i32> = RollbackSession::new(cfg, 0).unwrap();
-    sess_a.initialize_from_host(&mut host_a).unwrap();
+    let mut sess_a: DeterministicSession<ToySnap, i32, reelback_core::SimulationPass> =
+        DeterministicSession::new(cfg, 0).unwrap();
+    sess_a.initialize(&mut host_a, 0xDEAD_BEEF).unwrap();
     let pred = RepeatLastInputPredictor;
     let mut sink = NoopTelemetrySink;
 
@@ -444,14 +452,15 @@ fn codex_p0_portable_checkpoint_is_transactional_seeds_delay_and_syncs_basis() {
     }
     let mut ckpt = Vec::new();
     let (ckpt_frame, shared_anchor) = sess_a
-        .export_portable_checkpoint(&host_a, &mut ckpt)
+        .export_portable_checkpoint(&mut host_a, &mut ckpt, &mut NoopTelemetrySink)
         .unwrap();
     assert_eq!(ckpt_frame, BeforeFrame(5));
 
     // Host B running at frame 5 with different state attempts checkpoint install, but `state_digest` fails!
     let mut host_b = ToyBackend::new();
-    let mut sess_b: RollbackSession<ToySnap, i32> = RollbackSession::new(cfg, 0).unwrap();
-    sess_b.initialize_from_host(&mut host_b).unwrap();
+    let mut sess_b: DeterministicSession<ToySnap, i32, reelback_core::SimulationPass> =
+        DeterministicSession::new(cfg, 0).unwrap();
+    sess_b.initialize(&mut host_b, 0xDEAD_BEEF).unwrap();
     for f in 0..5u64 {
         let _ = sess_b.submit_local_input(10).unwrap();
         let _ = sess_b.receive_remote_input(1, BeforeFrame(f), 10);
@@ -490,7 +499,7 @@ fn codex_p0_portable_checkpoint_is_transactional_seeds_delay_and_syncs_basis() {
     // Next local submission targets frame 7 (5 + delay 2); frames 5 & 6 were seeded automatically!
     let (f7, _) = sess_b.submit_local_input(3).unwrap();
     assert_eq!(f7, BeforeFrame(7));
-    sess_b.receive_remote_input(1, BeforeFrame(5), 2);
+    let _ = sess_b.receive_remote_input(1, BeforeFrame(5), 2);
     assert_eq!(sess_b.all_players_confirmed_through(), Some(BeforeFrame(5)));
 
     sess_a.close(&mut host_a);
@@ -498,24 +507,14 @@ fn codex_p0_portable_checkpoint_is_transactional_seeds_delay_and_syncs_basis() {
 }
 
 #[test]
-fn codex_p0_mode_b_requires_authoritative_cut_and_mode_c_is_rejected() {
-    // Mode C is explicitly rejected until M3+.
-    let mut mode_c = default_cfg();
-    mode_c.mode = SessionMode::SharedRelayAuthority;
-    assert_eq!(
-        RollbackSession::<ToySnap, i32>::new(mode_c, 0).err(),
-        Some(SessionConfigError::UnsupportedMode(
-            SessionMode::SharedRelayAuthority
-        ))
-    );
-
+fn codex_p0_mode_b_requires_authoritative_cut() {
     // Mode B single-player session MUST NOT advance `committed` from local input alone!
     let mut mode_b = default_cfg();
-    mode_b.mode = SessionMode::AuthoritativeState;
     mode_b.player_count = 1;
     let mut backend = ToyBackend::new();
-    let mut session: RollbackSession<ToySnap, i32> = RollbackSession::new(mode_b, 0).unwrap();
-    session.initialize_from_host(&mut backend).unwrap();
+    let mut session: AuthoritativeSession<ToySnap, i32, reelback_core::SimulationPass> =
+        AuthoritativeSession::new(mode_b, 0).unwrap();
+    session.initialize(&mut backend, 0xDEAD_BEEF).unwrap();
     let pred = RepeatLastInputPredictor;
     let mut sink = NoopTelemetrySink;
 
@@ -536,17 +535,17 @@ fn codex_p0_mode_b_requires_authoritative_cut_and_mode_c_is_rejected() {
             ..
         }
     ));
-    assert_eq!(session.frontier().committed, None);
+    assert_eq!(session.frontier().committed(), None);
 
     // Only once authoritative cut materializes AND reconciles does `committed` advance!
     assert!(session.record_authoritative_cut(ScopeId::DEFAULT, CompletedTick(0)));
-    assert_eq!(session.frontier().committed, None);
+    assert_eq!(session.frontier().committed(), None);
     assert!(session.confirm_authoritative_reconciled(
         ScopeId::DEFAULT,
         CompletedTick(0),
         reelback_core::AuthoritativeDigest::Unchanged,
     ));
-    assert_eq!(session.frontier().committed, Some(CompletedTick(0)));
+    assert_eq!(session.frontier().committed(), Some(CompletedTick(0)));
     session.close(&mut backend);
 }
 
@@ -558,18 +557,19 @@ fn p1_lockstep_zero_prediction_conflicting_duplicate_and_causal_input_queue() {
     lock_cfg.snapshot_capacity = 1;
     lock_cfg.input_capacity = 8;
     let mut backend = ToyBackend::new();
-    let mut session: RollbackSession<ToySnap, i32> = RollbackSession::new(lock_cfg, 0).unwrap();
-    session.initialize_from_host(&mut backend).unwrap();
+    let mut session: DeterministicSession<ToySnap, i32, reelback_core::SimulationPass> =
+        DeterministicSession::new(lock_cfg, 0).unwrap();
+    session.initialize(&mut backend, 0xDEAD_BEEF).unwrap();
     let pred = RepeatLastInputPredictor;
     let mut sink = NoopTelemetrySink;
 
     session.submit_local_input(5).unwrap();
-    // Conflicting duplicate for same frame MUST return error and NOT overwrite local_sent_history!
+    // Conflicting duplicate for same frame MUST return error and NOT overwrite the local confirmation!
     assert_eq!(
         session.submit_local_input(99),
         Err(SubmitInputError::ConflictingDuplicate)
     );
-    assert_eq!(session.local_sent_history().get(&BeforeFrame(0)), Some(&5));
+    assert_eq!(session.local_input(BeforeFrame(0)), Some(&5));
     // Identical duplicate is idempotent.
     assert_eq!(session.submit_local_input(5), Ok((BeforeFrame(0), 5)));
 
@@ -581,7 +581,10 @@ fn p1_lockstep_zero_prediction_conflicting_duplicate_and_causal_input_queue() {
         AdvanceOutcome::WaitingForInputs
     );
     // Once remote input arrives, even with zero misprediction, execute_reconcile unblocks Running!
-    assert!(!session.receive_remote_input(1, BeforeFrame(0), 3));
+    assert!(!matches!(
+        session.receive_remote_input(1, BeforeFrame(0), 3),
+        Ok(InsertInputOutcome::Inserted { mispredicted: true })
+    ));
     session
         .execute_reconcile(&mut backend, &pred, &mut sink)
         .unwrap();
@@ -623,8 +626,9 @@ fn reconcile_operates_while_paused_at_max_prediction_window() {
     let mut cfg = default_cfg();
     cfg.max_prediction = 3;
     cfg.snapshot_capacity = 4;
-    let mut session: RollbackSession<ToySnap, i32> = RollbackSession::new(cfg, 0).unwrap();
-    session.initialize_from_host(&mut backend).unwrap();
+    let mut session: DeterministicSession<ToySnap, i32, reelback_core::SimulationPass> =
+        DeterministicSession::new(cfg, 0).unwrap();
+    session.initialize(&mut backend, 0xDEAD_BEEF).unwrap();
     let predictor = RepeatLastInputPredictor;
     let mut sink = NoopTelemetrySink;
 
@@ -646,7 +650,10 @@ fn reconcile_operates_while_paused_at_max_prediction_window() {
     );
     assert_eq!(session.status(), SessionStatus::WaitingForInputs);
 
-    assert!(session.receive_remote_input(1, BeforeFrame(0), 5));
+    assert!(matches!(
+        session.receive_remote_input(1, BeforeFrame(0), 5),
+        Ok(InsertInputOutcome::Inserted { mispredicted: true })
+    ));
     let out = session
         .execute_reconcile(&mut backend, &predictor, &mut sink)
         .unwrap();
@@ -665,9 +672,9 @@ fn reconcile_operates_while_paused_at_max_prediction_window() {
 #[test]
 fn mode_a_input_ack_mtu_shrink_reliable_cursor_and_delay_filler() {
     let mut backend = ToyBackend::new();
-    let mut session: RollbackSession<ToySnap, i32> =
-        RollbackSession::new(default_cfg(), 0).unwrap();
-    session.initialize_from_host(&mut backend).unwrap();
+    let mut session: DeterministicSession<ToySnap, i32, reelback_core::SimulationPass> =
+        DeterministicSession::new(default_cfg(), 0).unwrap();
+    session.initialize(&mut backend, 0xDEAD_BEEF).unwrap();
 
     let mut local_hist = BTreeMap::new();
     for f in 0..=8u64 {
@@ -685,7 +692,7 @@ fn mode_a_input_ack_mtu_shrink_reliable_cursor_and_delay_filler() {
     assert_eq!(decoded, ack_msg);
 
     let mut peer_ack = PeerInputAckState::default();
-    peer_ack.apply_ack(decoded);
+    peer_ack.apply_ack(BeforeFrame::ZERO, decoded);
 
     let datagram_caps = TransportCapabilities {
         unreliable: UnreliableCapability::Datagram,
@@ -700,7 +707,8 @@ fn mode_a_input_ack_mtu_shrink_reliable_cursor_and_delay_filler() {
     };
 
     // Extreme MTU shrink: only 2 frames fit -> prioritizes oldest gap (2) + newest unacked (4).
-    let bundle = pack_adaptive_input_bundle(
+    let mut bundle = Vec::new();
+    pack_adaptive_input_bundle_into(
         &local_hist,
         BeforeFrame::ZERO,
         &peer_ack,
@@ -708,13 +716,14 @@ fn mode_a_input_ack_mtu_shrink_reliable_cursor_and_delay_filler() {
         InputBundleLimits {
             desired_redundancy: 8,
             max_payload_bytes: 32,
-            per_frame_bytes: 8,
             header_bytes: 16,
         },
+        |_| 8,
+        &mut bundle,
     );
     assert_eq!(bundle.len(), 2);
-    assert_eq!(bundle[0].0, BeforeFrame(2));
-    assert_eq!(bundle[1].0, BeforeFrame(4));
+    assert_eq!(bundle[0], BeforeFrame(2));
+    assert_eq!(bundle[1], BeforeFrame(4));
 
     // ReliableFallback (wss://) advances `last_sent_reliable` cursor without stop-and-wait stall!
     let ws_caps = TransportCapabilities {
@@ -726,27 +735,61 @@ fn mode_a_input_ack_mtu_shrink_reliable_cursor_and_delay_filler() {
     let limits = InputBundleLimits {
         desired_redundancy: 8,
         max_payload_bytes: 1200,
-        per_frame_bytes: 8,
         header_bytes: 16,
     };
     // Even with zero incoming InputAck, ReliableFallback streams frames 0, 1, 2 in order once each!
     for expected_f in 0..3u64 {
-        let b =
-            pack_adaptive_input_bundle(&local_hist, BeforeFrame::ZERO, &ws_ack, &ws_caps, limits);
+        let b = {
+            let mut selected = Vec::new();
+            pack_adaptive_input_bundle_into(
+                &local_hist,
+                BeforeFrame::ZERO,
+                &ws_ack,
+                &ws_caps,
+                limits,
+                |_| 8,
+                &mut selected,
+            );
+            selected
+        };
         assert_eq!(b.len(), 1);
-        assert_eq!(b[0].0, BeforeFrame(expected_f));
-        ws_ack.mark_reliable_sent(b[0].0);
+        assert_eq!(b[0], BeforeFrame(expected_f));
+        ws_ack.mark_reliable_sent(b[0]);
     }
 
     local_hist.remove(&BeforeFrame(3));
     assert!(
-        pack_adaptive_input_bundle(&local_hist, BeforeFrame::ZERO, &ws_ack, &ws_caps, limits)
-            .is_empty()
+        {
+            let mut selected = Vec::new();
+            pack_adaptive_input_bundle_into(
+                &local_hist,
+                BeforeFrame::ZERO,
+                &ws_ack,
+                &ws_caps,
+                limits,
+                |_| 8,
+                &mut selected,
+            );
+            selected
+        }
+        .is_empty()
     );
     local_hist.insert(BeforeFrame(3), 30);
     assert_eq!(
-        pack_adaptive_input_bundle(&local_hist, BeforeFrame::ZERO, &ws_ack, &ws_caps, limits),
-        [(BeforeFrame(3), 30)]
+        {
+            let mut selected = Vec::new();
+            pack_adaptive_input_bundle_into(
+                &local_hist,
+                BeforeFrame::ZERO,
+                &ws_ack,
+                &ws_caps,
+                limits,
+                |_| 8,
+                &mut selected,
+            );
+            selected
+        },
+        [BeforeFrame(3)]
     );
     let fillers = session.increase_input_delay(3, &0);
     assert_eq!(fillers.len(), 3);
@@ -759,18 +802,20 @@ fn mode_a_input_ack_mtu_shrink_reliable_cursor_and_delay_filler() {
 fn settled_prefix_log_pinpoints_first_divergent_tick_and_reports_explicit_outcome() {
     let mut b1 = ToyBackend::new();
     let mut b2 = ToyBackend::new();
-    let mut s1: RollbackSession<ToySnap, i32> = RollbackSession::new(default_cfg(), 0).unwrap();
-    let mut s2: RollbackSession<ToySnap, i32> = RollbackSession::new(default_cfg(), 0).unwrap();
-    s1.initialize_from_host(&mut b1).unwrap();
-    s2.initialize_from_host(&mut b2).unwrap();
+    let mut s1: DeterministicSession<ToySnap, i32, reelback_core::SimulationPass> =
+        DeterministicSession::new(default_cfg(), 0).unwrap();
+    let mut s2: DeterministicSession<ToySnap, i32, reelback_core::SimulationPass> =
+        DeterministicSession::new(default_cfg(), 0).unwrap();
+    s1.initialize(&mut b1, 0xDEAD_BEEF).unwrap();
+    s2.initialize(&mut b2, 0xDEAD_BEEF).unwrap();
     let pred = RepeatLastInputPredictor;
     let mut sink = NoopTelemetrySink;
 
     for f in 0..12u64 {
         s1.submit_local_input(f as i32).unwrap();
-        s1.receive_remote_input(1, BeforeFrame(f), 1);
+        let _ = s1.receive_remote_input(1, BeforeFrame(f), 1);
         s2.submit_local_input(f as i32).unwrap();
-        s2.receive_remote_input(1, BeforeFrame(f), 1);
+        let _ = s2.receive_remote_input(1, BeforeFrame(f), 1);
 
         if f == 7 {
             b2.state ^= 0x1;
@@ -800,7 +845,7 @@ fn settled_prefix_log_pinpoints_first_divergent_tick_and_reports_explicit_outcom
             RemoteDigestSample {
                 peer: PeerId(2),
                 tick: CompletedTick(9),
-                digest: bad.state_digest,
+                digest: reelback_core::DigestKind::PerTick(bad.state_digest),
                 basis_token: bad.basis_token ^ 1,
                 stage_digests: None,
             },
@@ -815,7 +860,7 @@ fn settled_prefix_log_pinpoints_first_divergent_tick_and_reports_explicit_outcom
         RemoteDigestSample {
             peer: PeerId(2),
             tick: CompletedTick(9),
-            digest: bad.state_digest,
+            digest: reelback_core::DigestKind::PerTick(bad.state_digest),
             basis_token: bad.basis_token,
             stage_digests: None,
         },
@@ -1243,11 +1288,13 @@ fn transport_mux_round_robin_clock_quarantine_reentry_and_smoother_nan_guard() {
         let err = if i % 2 == 0 { 600 } else { -600 };
         assert_eq!(clock.update(err), 1000);
     }
-    let mut edge_clock = ClockDilationController::default();
-    edge_clock.min_speed_permille = 1020;
-    edge_clock.max_speed_permille = 980;
-    edge_clock.deadband_milli_ticks = i32::MIN;
-    let _ = edge_clock.update(500);
+    let edge_clock = reelback_core::ClockDilationConfig {
+        min_speed_permille: 1020,
+        max_speed_permille: 980,
+        deadband_milli_ticks: i32::MIN,
+        ..Default::default()
+    };
+    assert!(edge_clock.validate().is_err());
 
     // 3. DualRadiusInterest ceiling & transitive island closure + Quarantine re-entry & staging!
     assert_eq!(DualRadiusInterest::new(1, 1).exit_radius_sq, 2);
@@ -1321,7 +1368,8 @@ fn transport_mux_round_robin_clock_quarantine_reentry_and_smoother_nan_guard() {
         aoi.evaluate(PeerId(1), e1, 90, false),
         InterestDecision::Enter
     );
-    let mut delay_ctrl = InputDelayController::new(0, 4, 1);
+    let mut delay_ctrl =
+        InputDelayController::new(reelback_core::InputDelayConfig::new(0, 4, 1)).unwrap();
     assert_eq!(delay_ctrl.evaluate(60, 3, false), None);
     assert_eq!(delay_ctrl.evaluate(60, 3, false), None);
     assert_eq!(delay_ctrl.evaluate(60, 3, false), Some(2));
@@ -1346,8 +1394,9 @@ fn final_audit_checkpoint_anchor_bridge_validation_closed_guard_and_confirmed_ex
     let mut cfg = default_cfg();
     cfg.initial_input_delay = 2;
     let mut host_a = ToyBackend::new();
-    let mut sess_a: RollbackSession<ToySnap, i32> = RollbackSession::new(cfg, 0).unwrap();
-    sess_a.initialize_from_host(&mut host_a).unwrap();
+    let mut sess_a: DeterministicSession<ToySnap, i32, reelback_core::SimulationPass> =
+        DeterministicSession::new(cfg, 0).unwrap();
+    sess_a.initialize(&mut host_a, 0xDEAD_BEEF).unwrap();
     let pred = RepeatLastInputPredictor;
     let mut sink = RecordingSink { events: Vec::new() };
 
@@ -1361,14 +1410,14 @@ fn final_audit_checkpoint_anchor_bridge_validation_closed_guard_and_confirmed_ex
             .execute_advance(&mut host_a, &pred, &mut sink)
             .unwrap();
     }
-    assert_eq!(sess_a.frontier().committed, Some(CompletedTick(2)));
+    assert_eq!(sess_a.frontier().committed(), Some(CompletedTick(2)));
     assert!(!sess_a.is_live_world_settled());
 
-    // Drifted live host tick is rejected pre-mutation by `export_confirmed_portable_checkpoint`.
+    // Drifted live host tick is rejected pre-mutation by `export_portable_checkpoint`.
     host_a.frame = BeforeFrame(99);
     let mut out = vec![0xAA, 0xBB];
     let drift_err = sess_a
-        .export_confirmed_portable_checkpoint(&mut host_a, &mut out, &mut sink)
+        .export_portable_checkpoint(&mut host_a, &mut out, &mut sink)
         .unwrap_err();
     assert_eq!(drift_err.disposition, AbortDisposition::CleanPreMutation);
     assert!(matches!(
@@ -1383,7 +1432,7 @@ fn final_audit_checkpoint_anchor_bridge_validation_closed_guard_and_confirmed_ex
 
     // Clean confirmed export returns settled frame 3 + CheckpointAnchor without disturbing live frame 5!
     let (settled_f, anchor) = sess_a
-        .export_confirmed_portable_checkpoint(&mut host_a, &mut out, &mut sink)
+        .export_portable_checkpoint(&mut host_a, &mut out, &mut sink)
         .unwrap();
     assert_eq!(settled_f, BeforeFrame(3));
     assert_eq!(host_a.frame, BeforeFrame(5));
@@ -1399,7 +1448,8 @@ fn final_audit_checkpoint_anchor_bridge_validation_closed_guard_and_confirmed_ex
     // Synchronizing peer receiving corrupt wire packet stays Synchronizing (NOT Poisoned!)
     // and verified pre-plan rescue restores exact host state.
     let mut host_b = ToyBackend::new();
-    let mut sess_b: RollbackSession<ToySnap, i32> = RollbackSession::new(cfg, 0).unwrap();
+    let mut sess_b: DeterministicSession<ToySnap, i32, reelback_core::SimulationPass> =
+        DeterministicSession::new(cfg, 0).unwrap();
     let pre_b_state = host_b.state;
     let corrupt_err = sess_b
         .apply_portable_checkpoint(
@@ -1454,8 +1504,8 @@ fn final_audit_checkpoint_anchor_bridge_validation_closed_guard_and_confirmed_ex
     assert_eq!(conflict_err.disposition, AbortDisposition::CleanPreMutation);
 
     // Valid BridgeInputs covering [3, 4] installs cleanly AND preserves cumulative SettledPrefixLog parity!
-    let b3 = *sess_a.local_sent_history().get(&BeforeFrame(3)).unwrap();
-    let b4 = *sess_a.local_sent_history().get(&BeforeFrame(4)).unwrap();
+    let b3 = *sess_a.local_input(BeforeFrame(3)).unwrap();
+    let b4 = *sess_a.local_input(BeforeFrame(4)).unwrap();
     let installed = sess_b
         .apply_portable_checkpoint(
             &mut host_b,
@@ -1525,7 +1575,7 @@ fn final_audit_checkpoint_anchor_bridge_validation_closed_guard_and_confirmed_ex
         RemoteDigestSample {
             peer: PeerId(9),
             tick: CompletedTick(4),
-            digest: [0xFFu8; 32],
+            digest: reelback_core::DigestKind::PerTick([0xFFu8; 32]),
             basis_token: sess_b.basis().token,
             stage_digests: None,
         },
@@ -1554,14 +1604,14 @@ fn final_audit_checkpoint_anchor_bridge_validation_closed_guard_and_confirmed_ex
 fn final_audit_mode_b_multi_scope_irreversible_commit_and_baseline_missing_same_rev_recovery() {
     // 1. Mode B multi-scope commit requires ALL declared scopes before advancing committed!
     let mut cfg = default_cfg();
-    cfg.mode = SessionMode::AuthoritativeState;
     cfg.player_count = 1;
     let mut backend = ToyBackend::new();
-    let mut session: RollbackSession<ToySnap, i32> = RollbackSession::new(cfg, 0).unwrap();
-    session.initialize_from_host(&mut backend).unwrap();
+    let mut session: AuthoritativeSession<ToySnap, i32, reelback_core::SimulationPass> =
+        AuthoritativeSession::new(cfg, 0).unwrap();
+    session.initialize(&mut backend, 0xDEAD_BEEF).unwrap();
     let s_a = ScopeId(1);
     let s_b = ScopeId(2);
-    session.set_required_mode_b_scopes(&[s_a, s_b]);
+    session.set_required_scopes(&[s_a, s_b]);
     let pred = RepeatLastInputPredictor;
     let mut sink = NoopTelemetrySink;
 
@@ -1578,7 +1628,7 @@ fn final_audit_mode_b_multi_scope_irreversible_commit_and_baseline_missing_same_
         CompletedTick(2),
         reelback_core::AuthoritativeDigest::Unchanged,
     ));
-    assert_eq!(session.frontier().committed, None); // Scope B hasn't reconciled yet!
+    assert_eq!(session.frontier().committed(), None); // Scope B hasn't reconciled yet!
 
     let custom_digest = [0x5Au8; 32];
     assert!(session.record_authoritative_cut(s_b, CompletedTick(1)));
@@ -1587,7 +1637,7 @@ fn final_audit_mode_b_multi_scope_irreversible_commit_and_baseline_missing_same_
         CompletedTick(1),
         reelback_core::AuthoritativeDigest::Corrected(custom_digest),
     ));
-    assert_eq!(session.frontier().committed, Some(CompletedTick(1)));
+    assert_eq!(session.frontier().committed(), Some(CompletedTick(1)));
     assert_eq!(
         session
             .settled_log()
@@ -1598,7 +1648,10 @@ fn final_audit_mode_b_multi_scope_irreversible_commit_and_baseline_missing_same_
     );
 
     // 2. Irreversible commit guard: late conflicting input at `<= committed` is ignored!
-    assert!(!session.receive_remote_input(0, BeforeFrame(0), 9999));
+    assert!(!matches!(
+        session.receive_remote_input(0, BeforeFrame(0), 9999),
+        Ok(InsertInputOutcome::Inserted { mispredicted: true })
+    ));
     assert_eq!(session.pending_rollback_frame(), None);
     session.close(&mut backend);
 
@@ -1730,15 +1783,15 @@ fn final_audit_mode_b_multi_scope_irreversible_commit_and_baseline_missing_same_
 
     // 6. Mode B replay invalidates stale scope_reconciled + Mode B prunes across remote input gap!
     let mut mb_cfg = default_cfg();
-    mb_cfg.mode = SessionMode::AuthoritativeState;
     mb_cfg.player_count = 2;
     mb_cfg.max_prediction = 4;
     mb_cfg.max_input_delay = 2;
     mb_cfg.input_capacity = 8;
     let mut mb_host = ToyBackend::new();
-    let mut mb_sess: RollbackSession<ToySnap, i32> = RollbackSession::new(mb_cfg, 0).unwrap();
-    mb_sess.initialize_from_host(&mut mb_host).unwrap();
-    mb_sess.set_required_mode_b_scopes(&[s_a, s_b]);
+    let mut mb_sess: AuthoritativeSession<ToySnap, i32, reelback_core::SimulationPass> =
+        AuthoritativeSession::new(mb_cfg, 0).unwrap();
+    mb_sess.initialize(&mut mb_host, 0xDEAD_BEEF).unwrap();
+    mb_sess.set_required_scopes(&[s_a, s_b]);
     mb_sess.submit_local_input(1).unwrap();
     mb_sess
         .execute_advance(&mut mb_host, &pred, &mut sink)
@@ -1749,7 +1802,10 @@ fn final_audit_mode_b_multi_scope_irreversible_commit_and_baseline_missing_same_
         CompletedTick(0),
         reelback_core::AuthoritativeDigest::Unchanged,
     ));
-    assert!(mb_sess.receive_remote_input(1, BeforeFrame(0), 77));
+    assert!(matches!(
+        mb_sess.receive_remote_input(1, BeforeFrame(0), 77),
+        Ok(InsertInputOutcome::Inserted { mispredicted: true })
+    ));
     assert!(!mb_sess.confirm_authoritative_reconciled(
         s_a,
         CompletedTick(0),
@@ -1764,7 +1820,7 @@ fn final_audit_mode_b_multi_scope_irreversible_commit_and_baseline_missing_same_
         CompletedTick(0),
         reelback_core::AuthoritativeDigest::Unchanged,
     ));
-    assert_eq!(mb_sess.frontier().committed, None);
+    assert_eq!(mb_sess.frontier().committed(), None);
     assert!(!mb_sess.confirm_authoritative_reconciled(
         s_a,
         CompletedTick(0),
@@ -1776,7 +1832,7 @@ fn final_audit_mode_b_multi_scope_irreversible_commit_and_baseline_missing_same_
         CompletedTick(0),
         reelback_core::AuthoritativeDigest::Unchanged,
     ));
-    assert_eq!(mb_sess.frontier().committed, Some(CompletedTick(0)));
+    assert_eq!(mb_sess.frontier().committed(), Some(CompletedTick(0)));
 
     for f in 1..25u64 {
         mb_sess.submit_local_input(f as i32).unwrap();
@@ -1800,7 +1856,7 @@ fn final_audit_mode_b_multi_scope_irreversible_commit_and_baseline_missing_same_
             reelback_core::AuthoritativeDigest::Unchanged,
         ));
     }
-    assert_eq!(mb_sess.frontier().committed, Some(CompletedTick(24)));
+    assert_eq!(mb_sess.frontier().committed(), Some(CompletedTick(24)));
     mb_sess.close(&mut mb_host);
 
     // 7. QuarantineTable two-phase token prevents stale confirm_reclaimed from erasing newer exit!
@@ -1819,13 +1875,19 @@ fn digest_interval_periodic_and_zero_preserve_determinism_and_hot_join_prefix() 
     let pred = RepeatLastInputPredictor;
     let mut sink = NoopTelemetrySink;
 
-    let run_scenario = |interval: u32| -> (i64, usize, RollbackSession<ToySnap, i32>, ToyBackend) {
+    let run_scenario = |interval: u32| -> (
+        i64,
+        usize,
+        DeterministicSession<ToySnap, i32, reelback_core::SimulationPass>,
+        ToyBackend,
+    ) {
         let mut local_sink = NoopTelemetrySink;
         let mut cfg = default_cfg();
-        cfg.digest_interval = interval;
+        cfg.digest_interval = std::num::NonZeroU32::new(interval);
         let mut host = ToyBackend::new();
-        let mut sess: RollbackSession<ToySnap, i32> = RollbackSession::new(cfg, 0).unwrap();
-        sess.initialize_from_host(&mut host).unwrap();
+        let mut sess: DeterministicSession<ToySnap, i32, reelback_core::SimulationPass> =
+            DeterministicSession::new(cfg, 0).unwrap();
+        sess.initialize(&mut host, 0xDEAD_BEEF).unwrap();
 
         // Run 32 ticks with 3-frame delayed remote inputs (causing repeated rollbacks!).
         for f in 0..32u64 {
@@ -1834,7 +1896,7 @@ fn digest_interval_periodic_and_zero_preserve_determinism_and_hot_join_prefix() 
             if f >= 3 {
                 let late_f = f - 3;
                 let remote_in = if late_f % 4 == 0 { 19 } else { -7 };
-                sess.receive_remote_input(1, BeforeFrame(late_f), remote_in);
+                let _ = sess.receive_remote_input(1, BeforeFrame(late_f), remote_in);
             }
             let out = sess
                 .execute_advance(&mut host, &pred, &mut local_sink)
@@ -1847,11 +1909,11 @@ fn digest_interval_periodic_and_zero_preserve_determinism_and_hot_join_prefix() 
         // Deliver final 3 frames so every tick through 31 commits cleanly.
         for late_f in 29..32u64 {
             let remote_in = if late_f % 4 == 0 { 19 } else { -7 };
-            sess.receive_remote_input(1, BeforeFrame(late_f), remote_in);
+            let _ = sess.receive_remote_input(1, BeforeFrame(late_f), remote_in);
         }
         sess.execute_reconcile(&mut host, &pred, &mut local_sink)
             .unwrap();
-        assert_eq!(sess.frontier().committed, Some(CompletedTick(31)));
+        assert_eq!(sess.frontier().committed(), Some(CompletedTick(31)));
         let calls = host.digest_calls.get();
         (host.state, calls, sess, host)
     };
@@ -1891,21 +1953,22 @@ fn digest_interval_periodic_and_zero_preserve_determinism_and_hot_join_prefix() 
     // 3. Hot-join at a NON-multiple frame (frame 20 with digest_interval=8) MUST inherit tick 16's
     // cumulative prefix and produce bit-exact cumulative prefix parity at tick 24 & 32!
     let mut cfg8 = default_cfg();
-    cfg8.digest_interval = 8;
+    cfg8.digest_interval = std::num::NonZeroU32::new(8);
     let mut host_a = ToyBackend::new();
-    let mut sess_a: RollbackSession<ToySnap, i32> = RollbackSession::new(cfg8, 0).unwrap();
-    sess_a.initialize_from_host(&mut host_a).unwrap();
+    let mut sess_a: DeterministicSession<ToySnap, i32, reelback_core::SimulationPass> =
+        DeterministicSession::new(cfg8, 0).unwrap();
+    sess_a.initialize(&mut host_a, 0xDEAD_BEEF).unwrap();
     for f in 0..20u64 {
         sess_a.submit_local_input(f as i32 + 1).unwrap();
-        sess_a.receive_remote_input(1, BeforeFrame(f), 3);
+        let _ = sess_a.receive_remote_input(1, BeforeFrame(f), 3);
         sess_a
             .execute_advance(&mut host_a, &pred, &mut sink)
             .unwrap();
     }
-    assert_eq!(sess_a.frontier().committed, Some(CompletedTick(19)));
+    assert_eq!(sess_a.frontier().committed(), Some(CompletedTick(19)));
     let mut ckpt_bytes = Vec::new();
     let (ckpt_frame, anchor) = sess_a
-        .export_confirmed_portable_checkpoint(&mut host_a, &mut ckpt_bytes, &mut sink)
+        .export_portable_checkpoint(&mut host_a, &mut ckpt_bytes, &mut sink)
         .unwrap();
     assert_eq!(ckpt_frame, BeforeFrame(20));
     assert_eq!(
@@ -1918,7 +1981,8 @@ fn digest_interval_periodic_and_zero_preserve_determinism_and_hot_join_prefix() 
     );
 
     let mut host_b = ToyBackend::new();
-    let mut sess_b: RollbackSession<ToySnap, i32> = RollbackSession::new(cfg8, 0).unwrap();
+    let mut sess_b: DeterministicSession<ToySnap, i32, reelback_core::SimulationPass> =
+        DeterministicSession::new(cfg8, 0).unwrap();
     sess_b
         .apply_portable_checkpoint(
             &mut host_b,
@@ -1933,13 +1997,13 @@ fn digest_interval_periodic_and_zero_preserve_determinism_and_hot_join_prefix() 
         let l = (f as i32) * 2 - 5;
         let r = if f % 3 == 0 { 9 } else { -4 };
         sess_a.submit_local_input(l).unwrap();
-        sess_a.receive_remote_input(1, BeforeFrame(f), r);
+        let _ = sess_a.receive_remote_input(1, BeforeFrame(f), r);
         sess_a
             .execute_advance(&mut host_a, &pred, &mut sink)
             .unwrap();
 
         sess_b.submit_local_input(l).unwrap();
-        sess_b.receive_remote_input(1, BeforeFrame(f), r);
+        let _ = sess_b.receive_remote_input(1, BeforeFrame(f), r);
         sess_b
             .execute_advance(&mut host_b, &pred, &mut sink)
             .unwrap();
@@ -1986,32 +2050,33 @@ fn td01_same_basis_checkpoint_rewind_is_rejected_and_relay_pull_ages_prior_ticks
     let mut sink = NoopTelemetrySink;
 
     let mut host_a = ToyBackend::new();
-    let mut sess_a: RollbackSession<ToySnap, i32> = RollbackSession::new(cfg, 0).unwrap();
-    sess_a.initialize_from_host(&mut host_a).unwrap();
+    let mut sess_a: DeterministicSession<ToySnap, i32, reelback_core::SimulationPass> =
+        DeterministicSession::new(cfg, 0).unwrap();
+    sess_a.initialize(&mut host_a, 0xDEAD_BEEF).unwrap();
 
     // Advance to frame 6 and capture an earlier confirmed checkpoint at frame 6.
     for f in 0..6u64 {
         sess_a.submit_local_input(1).unwrap();
-        sess_a.receive_remote_input(1, BeforeFrame(f), 2);
+        let _ = sess_a.receive_remote_input(1, BeforeFrame(f), 2);
         sess_a
             .execute_advance(&mut host_a, &pred, &mut sink)
             .unwrap();
     }
     let mut old_ckpt = Vec::new();
     let (old_frame, old_anchor) = sess_a
-        .export_confirmed_portable_checkpoint(&mut host_a, &mut old_ckpt, &mut sink)
+        .export_portable_checkpoint(&mut host_a, &mut old_ckpt, &mut sink)
         .unwrap();
     assert_eq!(old_frame, BeforeFrame(6));
 
     // Advance further to frame 12 (committed = 11).
     for f in 6..12u64 {
         sess_a.submit_local_input(1).unwrap();
-        sess_a.receive_remote_input(1, BeforeFrame(f), 2);
+        let _ = sess_a.receive_remote_input(1, BeforeFrame(f), 2);
         sess_a
             .execute_advance(&mut host_a, &pred, &mut sink)
             .unwrap();
     }
-    assert_eq!(sess_a.frontier().committed, Some(CompletedTick(11)));
+    assert_eq!(sess_a.frontier().committed(), Some(CompletedTick(11)));
 
     // 1. Applying an older checkpoint from the SAME basis while committed=11 MUST fail closed!
     let err = sess_a
@@ -2038,18 +2103,19 @@ fn td01_same_basis_checkpoint_rewind_is_rejected_and_relay_pull_ages_prior_ticks
     //    `floor_frame = 20`), then immediate attempt to install frame 6 BEFORE advancing again
     //    MUST ALSO fail closed using monotonic `floor_frame` (TD-01)!
     let mut host_fwd = ToyBackend::new();
-    let mut sess_fwd: RollbackSession<ToySnap, i32> = RollbackSession::new(cfg, 0).unwrap();
-    sess_fwd.initialize_from_host(&mut host_fwd).unwrap();
+    let mut sess_fwd: DeterministicSession<ToySnap, i32, reelback_core::SimulationPass> =
+        DeterministicSession::new(cfg, 0).unwrap();
+    sess_fwd.initialize(&mut host_fwd, 0xDEAD_BEEF).unwrap();
     for f in 0..20u64 {
         sess_fwd.submit_local_input(1).unwrap();
-        sess_fwd.receive_remote_input(1, BeforeFrame(f), 2);
+        let _ = sess_fwd.receive_remote_input(1, BeforeFrame(f), 2);
         sess_fwd
             .execute_advance(&mut host_fwd, &pred, &mut sink)
             .unwrap();
     }
     let mut fwd_ckpt = Vec::new();
     let (fwd_frame, fwd_anchor) = sess_fwd
-        .export_confirmed_portable_checkpoint(&mut host_fwd, &mut fwd_ckpt, &mut sink)
+        .export_portable_checkpoint(&mut host_fwd, &mut fwd_ckpt, &mut sink)
         .unwrap();
     assert_eq!(fwd_frame, BeforeFrame(20));
 
@@ -2063,7 +2129,7 @@ fn td01_same_basis_checkpoint_rewind_is_rejected_and_relay_pull_ages_prior_ticks
         )
         .unwrap();
     assert_eq!(installed, BeforeFrame(20));
-    assert_eq!(sess_a.frontier().committed, None);
+    assert_eq!(sess_a.frontier().committed(), Some(CompletedTick(19)));
 
     let err_consec = sess_a
         .apply_portable_checkpoint(
@@ -2131,25 +2197,23 @@ fn authoritative_transaction_restores_correct_boundary_and_rescues_failures() {
     use reelback_core::{AuthoritativeDigest, SnapshotRing};
     let mut host = ToyBackend::new();
     let mut ring = SnapshotRing::new(1);
-    let generation = ring
-        .capture_from_backend(&mut host, BeforeFrame(0))
+    ring.capture_from_backend(&mut host, BeforeFrame(0))
         .unwrap();
     host.fault = FaultKind::FailCapture;
     assert!(
         ring.capture_from_backend(&mut host, BeforeFrame(1))
             .is_err()
     );
-    assert_eq!(ring.get(BeforeFrame(0)).unwrap().1, generation);
-    let mut session = RollbackSession::<ToySnap, i32>::new(
+    assert_eq!(ring.get(BeforeFrame(0)).unwrap().frame, BeforeFrame(0));
+    let mut session = AuthoritativeSession::<ToySnap, i32, reelback_core::SimulationPass>::new(
         RollbackConfig {
-            mode: SessionMode::AuthoritativeState,
             player_count: 1,
             ..default_cfg()
         },
         0,
     )
     .unwrap();
-    session.initialize_from_host(&mut host).unwrap();
+    session.initialize(&mut host, 0xDEAD_BEEF).unwrap();
     let mut sink = NoopTelemetrySink;
     let predictor = RepeatLastInputPredictor;
     for _ in 0..3 {
@@ -2169,10 +2233,11 @@ fn authoritative_transaction_restores_correct_boundary_and_rescues_failures() {
                 &mut host,
                 ScopeId::DEFAULT,
                 CompletedTick(0),
-                reelback_core::patch_keeping_effects(|_, b: &mut ToyBackend| {
+                |_, b: &mut ToyBackend| {
                     b.state = 10;
                     if fail_patch { Err("patch") } else { Ok(()) }
-                }),
+                },
+                EffectReconcile::Keep,
                 &predictor,
                 &mut sink,
             )
@@ -2189,12 +2254,13 @@ fn authoritative_transaction_restores_correct_boundary_and_rescues_failures() {
             &mut host,
             ScopeId::DEFAULT,
             CompletedTick(0),
-            reelback_core::patch_keeping_effects(|tick: CompletedTick, b: &mut ToyBackend| {
+            |tick: CompletedTick, b: &mut ToyBackend| {
                 assert_eq!(tick.next_before(), Some(b.frame));
                 b.state = 10;
                 digest = b.state_digest()?;
                 Ok(())
-            }),
+            },
+            EffectReconcile::Keep,
             &predictor,
             &mut sink,
         )
@@ -2231,66 +2297,50 @@ fn authoritative_transaction_restores_correct_boundary_and_rescues_failures() {
     );
     session.close(&mut host);
     assert!(matches!(
-        session.initialize_from_host(&mut host),
+        session.initialize(&mut host, 0xDEAD_BEEF),
         Err(reelback_core::SessionError::InvalidStatus(
             SessionStatus::Closed
         ))
     ));
 }
 
-impl reelback_core::EffectfulBackend<reelback_core::SimulationPass> for ToyBackend {
-    fn step_with_context(
-        &mut self,
-        frame: BeforeFrame,
-        inputs: &[i32],
-        ctx: &mut reelback_core::StepContext<'_, reelback_core::SimulationPass>,
-    ) -> Result<(), Self::Error> {
-        assert_eq!(frame, ctx.frame);
-        ctx.emit(
-            EntityKey::new(NetworkEntityId::new(1).unwrap(), 0),
-            0,
-            ctx.pass,
-        );
-        self.step(frame, inputs)
-    }
-}
 #[test]
 fn effectful_replay_commits_even_when_forward_step_aborts_and_survives_same_basis_install() {
     use reelback_core::{RemoteInputError, SimulationPass};
     let mut host = ToyBackend::new();
     let mut session =
-        RollbackSession::<ToySnap, i32, SimulationPass>::new(default_cfg(), 0).unwrap();
-    session.initialize_from_host(&mut host).unwrap();
+        DeterministicSession::<ToySnap, i32, SimulationPass>::new(default_cfg(), 0).unwrap();
+    session.initialize(&mut host, 0xDEAD_BEEF).unwrap();
     let mut sink = NoopTelemetrySink;
     assert_eq!(
-        session.try_receive_remote_input(2, BeforeFrame(0), 2),
+        session.receive_remote_input(2, BeforeFrame(0), 2),
         Err(RemoteInputError::InvalidPlayer)
     );
     assert_eq!(
-        session.try_receive_remote_input(1, BeforeFrame(200), 2),
+        session.receive_remote_input(1, BeforeFrame(200), 2),
         Err(RemoteInputError::OutOfWindow)
     );
     session.submit_local_input(1).unwrap();
     session
-        .execute_advance_effectful(&mut host, &RepeatLastInputPredictor, &mut sink)
+        .execute_advance(&mut host, &RepeatLastInputPredictor, &mut sink)
         .unwrap();
     assert_eq!(session.effects().pending_len(), 1);
     assert_eq!(
-        session.try_receive_remote_input(1, BeforeFrame(0), 2),
+        session.receive_remote_input(1, BeforeFrame(0), 2),
         Ok(InsertInputOutcome::Inserted { mispredicted: true })
     );
     assert_eq!(
-        session.try_receive_remote_input(1, BeforeFrame(0), 2),
+        session.receive_remote_input(1, BeforeFrame(0), 2),
         Ok(InsertInputOutcome::IdenticalDuplicate)
     );
     assert_eq!(
-        session.try_receive_remote_input(1, BeforeFrame(0), 3),
+        session.receive_remote_input(1, BeforeFrame(0), 3),
         Err(RemoteInputError::ConflictingDuplicate)
     );
     session.submit_local_input(3).unwrap();
     host.fault = FaultKind::FailStepAt(1);
     let err = session
-        .execute_advance_effectful(&mut host, &RepeatLastInputPredictor, &mut sink)
+        .execute_advance(&mut host, &RepeatLastInputPredictor, &mut sink)
         .unwrap_err();
     assert!(matches!(
         err.reconciled_before_abort,
@@ -2302,12 +2352,12 @@ fn effectful_replay_commits_even_when_forward_step_aborts_and_survives_same_basi
     assert_eq!(host.state, 303);
     assert_eq!(session.effects().pending_len(), 1);
     assert_eq!(
-        session.try_receive_remote_input(1, BeforeFrame(0), 2),
+        session.receive_remote_input(1, BeforeFrame(0), 2),
         Err(RemoteInputError::Committed)
     );
     let mut bytes = vec![1];
     let (_, anchor) = session
-        .export_confirmed_portable_checkpoint(&mut host, &mut bytes, &mut sink)
+        .export_portable_checkpoint(&mut host, &mut bytes, &mut sink)
         .unwrap();
     session
         .apply_portable_checkpoint(
@@ -2318,30 +2368,30 @@ fn effectful_replay_commits_even_when_forward_step_aborts_and_survives_same_basi
             &mut sink,
         )
         .unwrap();
-    let delivered = session.effects_mut().drain_confirmed(CompletedTick(0));
+    let delivered = session.drain_confirmed_effects().collect::<Vec<_>>();
     assert_eq!(delivered.len(), 1);
     assert_eq!(delivered[0].1, SimulationPass::Replay);
-    assert!(
-        session
-            .effects_mut()
-            .drain_confirmed(CompletedTick(0))
-            .is_empty()
-    );
+    assert!(session.drain_confirmed_effects().next().is_none());
     session.record_desync_detected();
     assert_eq!(session.status(), SessionStatus::Halted);
-    assert!(session.initialize_from_host(&mut host).is_err());
+    assert!(session.initialize(&mut host, 0xDEAD_BEEF).is_err());
 }
 
 #[test]
 fn failed_forward_capture_reports_prior_reconciliation() {
     let mut host = ToyBackend::new();
-    let mut session = RollbackSession::<ToySnap, i32>::new(default_cfg(), 0).unwrap();
-    session.initialize_from_host(&mut host).unwrap();
+    let mut session =
+        DeterministicSession::<ToySnap, i32, reelback_core::SimulationPass>::new(default_cfg(), 0)
+            .unwrap();
+    session.initialize(&mut host, 0xDEAD_BEEF).unwrap();
     session.submit_local_input(1).unwrap();
     session
         .execute_advance(&mut host, &RepeatLastInputPredictor, &mut NoopTelemetrySink)
         .unwrap();
-    assert!(session.receive_remote_input(1, BeforeFrame(0), 9));
+    assert!(matches!(
+        session.receive_remote_input(1, BeforeFrame(0), 9),
+        Ok(InsertInputOutcome::Inserted { mispredicted: true })
+    ));
     session.submit_local_input(2).unwrap();
     host.fault = FaultKind::FailCaptureNth(host.capture_calls + 2);
     let abort = session
@@ -2357,36 +2407,36 @@ fn failed_forward_capture_reports_prior_reconciliation() {
     ));
     assert_eq!(host.state, 310);
     assert_eq!(host.frame, BeforeFrame(1));
-    assert_eq!(session.frontier().committed, Some(CompletedTick(0)));
+    assert_eq!(session.frontier().committed(), Some(CompletedTick(0)));
 }
 
 #[test]
 fn failed_authoritative_rescue_poison_is_sticky() {
     let mut host = ToyBackend::new();
-    let mut session = RollbackSession::<ToySnap, i32, reelback_core::SimulationPass>::new(
+    let mut session = AuthoritativeSession::<ToySnap, i32, reelback_core::SimulationPass>::new(
         RollbackConfig {
-            mode: SessionMode::AuthoritativeState,
             player_count: 1,
             ..default_cfg()
         },
         0,
     )
     .unwrap();
-    session.initialize_from_host(&mut host).unwrap();
+    session.initialize(&mut host, 0xDEAD_BEEF).unwrap();
     session.submit_local_input(1).unwrap();
     session
-        .execute_advance_effectful(&mut host, &RepeatLastInputPredictor, &mut NoopTelemetrySink)
+        .execute_advance(&mut host, &RepeatLastInputPredictor, &mut NoopTelemetrySink)
         .unwrap();
     let abort = session
-        .execute_authoritative_reconcile_effectful(
+        .execute_authoritative_reconcile(
             &mut host,
             ScopeId::DEFAULT,
             CompletedTick(0),
-            reelback_core::patch_keeping_effects(|_, b: &mut ToyBackend| {
+            |_, b: &mut ToyBackend| {
                 b.state = 500;
                 b.fail_rescue_restore = true;
                 Err("patch")
-            }),
+            },
+            EffectReconcile::Keep,
             &RepeatLastInputPredictor,
             &mut NoopTelemetrySink,
         )
@@ -2396,8 +2446,8 @@ fn failed_authoritative_rescue_poison_is_sticky() {
         AbortDisposition::WorldMutated { .. }
     ));
     assert_eq!(session.status(), SessionStatus::Poisoned);
-    assert!(session.initialize_from_host(&mut host).is_err());
-    assert!(session.frontier().committed.is_none());
+    assert!(session.initialize(&mut host, 0xDEAD_BEEF).is_err());
+    assert!(session.frontier().committed().is_none());
 }
 
 #[test]
@@ -2423,20 +2473,19 @@ fn typed_mux_routes_pre_connect_disconnect_only_for_its_own_key() {
     assert!(events.is_empty());
 }
 
-fn authoritative_session<E>(
+fn authoritative_session(
     host: &mut ToyBackend,
     players: usize,
-) -> RollbackSession<ToySnap, i32, E> {
-    let mut session = RollbackSession::new(
+) -> AuthoritativeSession<ToySnap, i32, reelback_core::SimulationPass> {
+    let mut session = AuthoritativeSession::new(
         RollbackConfig {
-            mode: SessionMode::AuthoritativeState,
             player_count: players,
             ..default_cfg()
         },
         0,
     )
     .unwrap();
-    session.initialize_from_host(host).unwrap();
+    session.initialize(host, 0xDEAD_BEEF).unwrap();
     session
 }
 
@@ -2444,23 +2493,27 @@ fn authoritative_session<E>(
 fn multi_scope_patches_are_unique_and_transactional_per_branch() {
     let (a, b) = (ScopeId(1), ScopeId(2));
     let mut host = ToyBackend::new();
-    let mut session = authoritative_session::<()>(&mut host, 1);
-    session.set_required_mode_b_scopes(&[a, b]);
+    let mut session = authoritative_session(&mut host, 1);
+    session.set_required_scopes(&[a, b]);
     for _ in 0..4 {
         session.submit_local_input(0).unwrap();
         session
             .execute_advance(&mut host, &RepeatLastInputPredictor, &mut NoopTelemetrySink)
             .unwrap();
     }
-    let apply = |s: &mut RollbackSession<ToySnap, i32>, h: &mut ToyBackend, scope, tick| {
+    let apply = |s: &mut AuthoritativeSession<ToySnap, i32, reelback_core::SimulationPass>,
+                 h: &mut ToyBackend,
+                 scope,
+                 tick| {
         s.execute_authoritative_reconcile(
             h,
             scope,
             CompletedTick(tick),
-            reelback_core::patch_keeping_effects(|_, w: &mut ToyBackend| {
+            |_, w: &mut ToyBackend| {
                 w.state += 5;
                 Ok(())
-            }),
+            },
+            EffectReconcile::Keep,
             &RepeatLastInputPredictor,
             &mut NoopTelemetrySink,
         )
@@ -2501,13 +2554,15 @@ fn multi_scope_patches_are_unique_and_transactional_per_branch() {
         &[(a, CompletedTick(2))]
     );
     assert_eq!(
-        session.drain_invalidated_authoritative_patches(),
+        session
+            .drain_invalidated_authoritative_patches()
+            .collect::<Vec<_>>(),
         [(a, CompletedTick(2))]
     );
     assert!(session.invalidated_authoritative_patches().is_empty());
     apply(&mut session, &mut host, b, 2).unwrap();
-    assert_eq!(session.frontier().materialized, Some(CompletedTick(1)));
-    assert_eq!(session.frontier().committed, Some(CompletedTick(1)));
+    assert_eq!(session.frontier().materialized(), Some(CompletedTick(1)));
+    assert_eq!(session.frontier().committed(), Some(CompletedTick(1)));
     assert!(!session.confirm_authoritative_reconciled(
         a,
         CompletedTick(2),
@@ -2516,7 +2571,7 @@ fn multi_scope_patches_are_unique_and_transactional_per_branch() {
     let with_b = host.state;
     apply(&mut session, &mut host, a, 2).unwrap();
     assert_eq!(host.state, with_b + 15);
-    assert_eq!(session.frontier().committed, Some(CompletedTick(2)));
+    assert_eq!(session.frontier().committed(), Some(CompletedTick(2)));
     assert!(session.invalidated_authoritative_patches().is_empty());
     assert!(matches!(
         apply(&mut session, &mut host, a, 2).unwrap_err().reason,
@@ -2528,8 +2583,8 @@ fn multi_scope_patches_are_unique_and_transactional_per_branch() {
 fn same_tick_patches_compose_and_input_replay_invalidates_later_patches() {
     let (a, b) = (ScopeId(1), ScopeId(2));
     let mut host = ToyBackend::new();
-    let mut session = authoritative_session::<()>(&mut host, 2);
-    session.set_required_mode_b_scopes(&[a, b]);
+    let mut session = authoritative_session(&mut host, 2);
+    session.set_required_scopes(&[a, b]);
     for _ in 0..3 {
         session.submit_local_input(0).unwrap();
         session
@@ -2543,29 +2598,34 @@ fn same_tick_patches_compose_and_input_replay_invalidates_later_patches() {
                 &mut host,
                 scope,
                 CompletedTick(1),
-                reelback_core::patch_keeping_effects(|_, w: &mut ToyBackend| {
+                |_, w: &mut ToyBackend| {
                     w.state += 10;
                     Ok(())
-                }),
+                },
+                EffectReconcile::Keep,
                 &RepeatLastInputPredictor,
                 &mut NoopTelemetrySink,
             )
             .unwrap();
     }
     assert_eq!(host.state, before + 60);
-    assert_eq!(session.frontier().committed, Some(CompletedTick(1)));
+    assert_eq!(session.frontier().committed(), Some(CompletedTick(1)));
     assert!(session.invalidated_authoritative_patches().is_empty());
     session
         .execute_authoritative_reconcile(
             &mut host,
             a,
             CompletedTick(2),
-            reelback_core::patch_keeping_effects(|_, _: &mut ToyBackend| Ok(())),
+            |_, _: &mut ToyBackend| Ok(()),
+            EffectReconcile::Keep,
             &RepeatLastInputPredictor,
             &mut NoopTelemetrySink,
         )
         .unwrap();
-    assert!(session.receive_remote_input(1, BeforeFrame(2), 9));
+    assert!(matches!(
+        session.receive_remote_input(1, BeforeFrame(2), 9),
+        Ok(InsertInputOutcome::Inserted { mispredicted: true })
+    ));
     session
         .execute_reconcile(&mut host, &RepeatLastInputPredictor, &mut NoopTelemetrySink)
         .unwrap();
@@ -2620,30 +2680,18 @@ fn cut_rewind_discards_incomplete_suffix_and_permits_reapplication() {
 
 #[test]
 fn authoritative_effect_edits_publish_only_on_success() {
-    use reelback_core::{AuthoritativeEffects, AuthoritativePatch, SimulationPass};
-    struct CancelHit {
-        fail: bool,
-        replace: bool,
-    }
-    impl AuthoritativePatch<ToyBackend, SimulationPass> for CancelHit {
-        fn apply_after_step(
-            &mut self,
-            _: CompletedTick,
-            host: &mut ToyBackend,
-        ) -> Result<(), &'static str> {
-            host.state = 0;
-            if self.fail { Err("patch") } else { Ok(()) }
-        }
-        fn reconcile_effects(&mut self, effects: &mut AuthoritativeEffects<'_, SimulationPass>) {
+    use reelback_core::{AuthoritativeEffects, SimulationPass};
+    let edit = |replace: bool| {
+        move |effects: &mut AuthoritativeEffects<'_, SimulationPass>| {
             let source = EntityKey::new(NetworkEntityId::new(1).unwrap(), 0);
             effects.remove(source, 0);
-            if self.replace {
+            if replace {
                 effects.emit(source, 0, SimulationPass::Replay);
             }
         }
-    }
+    };
     let mut host = ToyBackend::new();
-    let mut plain = authoritative_session::<SimulationPass>(&mut host, 1);
+    let mut plain = authoritative_session(&mut host, 1);
     plain.submit_local_input(1).unwrap();
     plain
         .execute_advance(&mut host, &RepeatLastInputPredictor, &mut NoopTelemetrySink)
@@ -2653,10 +2701,11 @@ fn authoritative_effect_edits_publish_only_on_success() {
             &mut host,
             ScopeId::DEFAULT,
             CompletedTick(0),
-            CancelHit {
-                fail: false,
-                replace: true,
+            |_, host| {
+                host.state = 0;
+                Ok(())
             },
+            EffectReconcile::Custom(&mut edit(true)),
             &RepeatLastInputPredictor,
             &mut NoopTelemetrySink,
         )
@@ -2672,15 +2721,12 @@ fn authoritative_effect_edits_publish_only_on_success() {
         (false, false, true),
     ] {
         let mut host = ToyBackend::new();
-        let mut session = authoritative_session::<SimulationPass>(&mut host, 1);
+        host.extra_effect = true;
+        let mut session = authoritative_session(&mut host, 1);
         for _ in 0..2 {
             session.submit_local_input(1).unwrap();
             session
-                .execute_advance_effectful(
-                    &mut host,
-                    &RepeatLastInputPredictor,
-                    &mut NoopTelemetrySink,
-                )
+                .execute_advance(&mut host, &RepeatLastInputPredictor, &mut NoopTelemetrySink)
                 .unwrap();
         }
         let unrelated = EffectId {
@@ -2688,27 +2734,26 @@ fn authoritative_effect_edits_publish_only_on_success() {
             source: EntityKey::new(NetworkEntityId::new(2).unwrap(), 0),
             ordinal: 0,
         };
-        session
-            .effects_mut()
-            .emit_live(unrelated, SimulationPass::Live);
+
         if fail_replay {
             host.fault = FaultKind::FailStepAt(1);
         }
-        let result = session.execute_authoritative_reconcile_effectful(
+        let result = session.execute_authoritative_reconcile(
             &mut host,
             ScopeId::DEFAULT,
             CompletedTick(0),
-            CancelHit {
-                fail: fail_patch,
-                replace,
+            |_, host| {
+                host.state = 0;
+                if fail_patch { Err("patch") } else { Ok(()) }
             },
+            EffectReconcile::Custom(&mut edit(replace)),
             &RepeatLastInputPredictor,
             &mut NoopTelemetrySink,
         );
         let aborted = fail_patch || fail_replay;
         assert_eq!(result.is_err(), aborted);
         if aborted {
-            assert_eq!(session.frontier().committed, None);
+            assert_eq!(session.frontier().committed(), None);
             assert!(session.record_authoritative_cut(ScopeId::DEFAULT, CompletedTick(0)));
             assert!(session.confirm_authoritative_reconciled(
                 ScopeId::DEFAULT,
@@ -2716,8 +2761,8 @@ fn authoritative_effect_edits_publish_only_on_success() {
                 reelback_core::AuthoritativeDigest::Unchanged,
             ));
         }
-        let committed = session.frontier().committed.unwrap();
-        let mut delivered = session.effects_mut().drain_confirmed(committed);
+        assert_eq!(session.frontier().committed(), Some(CompletedTick(0)));
+        let mut delivered = session.drain_confirmed_effects().collect::<Vec<_>>();
         assert_eq!(delivered.pop(), Some((unrelated, SimulationPass::Live)));
         let hit = EffectId {
             source: EntityKey::new(NetworkEntityId::new(1).unwrap(), 0),
@@ -2955,8 +3000,7 @@ fn asym_p2_fragment_pool_short_final_fragment_preserves_partial_and_0x53_guards(
 #[test]
 fn asym_p2_memory_transport_zero_unreliable_and_reconcile_discards_staged_effects() {
     use reelback_core::{
-        AuthHook, AuthoritativeEffects, AuthoritativePatch, InMemoryConfig, InMemoryServerDriver,
-        PayloadLimits, SendError, SimulationPass,
+        AuthHook, InMemoryConfig, InMemoryServerDriver, PayloadLimits, SendError, SimulationPass,
     };
 
     struct OpenAuth;
@@ -3010,38 +3054,28 @@ fn asym_p2_memory_transport_zero_unreliable_and_reconcile_discards_staged_effect
     );
 
     // Part B (ASYM-P2-10): Pre-reconcile authoritative cut rejection discards staged effects.
-    struct NoopPatch;
-    impl AuthoritativePatch<ToyBackend, SimulationPass> for NoopPatch {
-        fn apply_after_step(
-            &mut self,
-            _: CompletedTick,
-            _: &mut ToyBackend,
-        ) -> Result<(), &'static str> {
-            Ok(())
-        }
-        fn reconcile_effects(&mut self, _: &mut AuthoritativeEffects<'_, SimulationPass>) {}
-    }
     let mut host = ToyBackend::new();
-    let mut session = authoritative_session::<SimulationPass>(&mut host, 1);
+    let mut session = authoritative_session(&mut host, 1);
     session.submit_local_input(1).unwrap();
     session
-        .execute_advance_effectful(&mut host, &RepeatLastInputPredictor, &mut NoopTelemetrySink)
+        .execute_advance(&mut host, &RepeatLastInputPredictor, &mut NoopTelemetrySink)
         .unwrap();
     let stale_staged = EffectId {
         frame: BeforeFrame(0),
         source: EntityKey::new(NetworkEntityId::new(9).unwrap(), 0),
         ordinal: 0,
     };
-    session
-        .effects_mut()
-        .stage_replay(stale_staged, SimulationPass::Replay);
+
     // Out-of-bounds future tick triggers `InvalidAuthoritativeCut` BEFORE rollback starts.
     let err = session
-        .execute_authoritative_reconcile_effectful(
+        .execute_authoritative_reconcile(
             &mut host,
             ScopeId::DEFAULT,
             CompletedTick(99),
-            NoopPatch,
+            |_, _| Ok(()),
+            EffectReconcile::Custom(&mut |e| {
+                e.emit(stale_staged.source, 0, SimulationPass::Replay)
+            }),
             &RepeatLastInputPredictor,
             &mut NoopTelemetrySink,
         )
@@ -3057,7 +3091,7 @@ fn asym_p2_memory_transport_zero_unreliable_and_reconcile_discards_staged_effect
         CompletedTick(0),
         reelback_core::AuthoritativeDigest::Unchanged,
     ));
-    let delivered = session.effects_mut().drain_confirmed(CompletedTick(0));
+    let delivered = session.drain_confirmed_effects().collect::<Vec<_>>();
     assert!(
         delivered.iter().all(|(id, _)| *id != stale_staged),
         "staged effects must be discarded on pre-reconcile cut validation failure"
@@ -3067,25 +3101,28 @@ fn asym_p2_memory_transport_zero_unreliable_and_reconcile_discards_staged_effect
 #[test]
 fn same_basis_broadcast_is_immutable_and_delay_coverage_is_transactional() {
     let mut host = ToyBackend::new();
-    let mut session: RollbackSession<ToySnap, i32> = RollbackSession::new(
-        RollbackConfig {
-            initial_input_delay: 2,
-            ..default_cfg()
-        },
-        7,
-    )
-    .unwrap();
-    session.initialize_from_host(&mut host).unwrap();
+    let mut session: DeterministicSession<ToySnap, i32, reelback_core::SimulationPass> =
+        DeterministicSession::new(
+            RollbackConfig {
+                initial_input_delay: 2,
+                ..default_cfg()
+            },
+            7,
+        )
+        .unwrap();
+    session.initialize(&mut host, 0xDEAD_BEEF).unwrap();
     let anchor = Some(CheckpointAnchor {
         basis: session.basis(),
         running_prefix: [0; 32],
     });
     session.submit_local_input(42).unwrap();
-    session.receive_remote_input(1, BeforeFrame(2), 9);
+    let _ = session.receive_remote_input(1, BeforeFrame(2), 9);
     let mut bytes = vec![];
     host.encode_checkpoint(&mut bytes).unwrap();
     host.state = 999;
-    let history = session.local_sent_history().clone();
+    let history = (0..16)
+        .map(|i| session.local_input(BeforeFrame(i)).copied())
+        .collect::<Vec<_>>();
     let mismatch = [
         (BeforeFrame(0), 7),
         (BeforeFrame(1), 7),
@@ -3109,7 +3146,12 @@ fn same_basis_broadcast_is_immutable_and_delay_coverage_is_transactional() {
             RollbackAbortReason::InvalidBridgeInputs
         ));
         assert_eq!(host.state, 999);
-        assert_eq!(session.local_sent_history(), &history);
+        assert_eq!(
+            (0..16)
+                .map(|i| session.local_input(BeforeFrame(i)).copied())
+                .collect::<Vec<_>>(),
+            history
+        );
     }
     let good = [
         (BeforeFrame(0), 7),
@@ -3124,16 +3166,17 @@ fn same_basis_broadcast_is_immutable_and_delay_coverage_is_transactional() {
         session
             .apply_portable_checkpoint(&mut host, &bytes, anchor, policy, &mut NoopTelemetrySink)
             .unwrap();
-        assert_eq!(session.local_sent_history(), &history);
+        assert_eq!(
+            (0..16)
+                .map(|i| session.local_input(BeforeFrame(i)).copied())
+                .collect::<Vec<_>>(),
+            history
+        );
         assert_eq!(
             session.submit_local_input(43),
             Err(SubmitInputError::ConflictingDuplicate)
         );
-        assert!(
-            session
-                .try_receive_remote_input(1, BeforeFrame(2), 10)
-                .is_err()
-        );
+        assert!(session.receive_remote_input(1, BeforeFrame(2), 10).is_err());
     }
 }
 
@@ -3141,7 +3184,7 @@ fn same_basis_broadcast_is_immutable_and_delay_coverage_is_transactional() {
 fn three_player_partial_replays_preserve_predictions_and_effect_delivery() {
     use reelback_core::SimulationPass;
     let mut host = ToyBackend::new();
-    let mut s: RollbackSession<ToySnap, i32, SimulationPass> = RollbackSession::new(
+    let mut s: DeterministicSession<ToySnap, i32, SimulationPass> = DeterministicSession::new(
         RollbackConfig {
             player_count: 3,
             max_prediction: 3,
@@ -3150,69 +3193,70 @@ fn three_player_partial_replays_preserve_predictions_and_effect_delivery() {
         0,
     )
     .unwrap();
-    s.initialize_from_host(&mut host).unwrap();
+    s.initialize(&mut host, 0xDEAD_BEEF).unwrap();
     let mut sink = NoopTelemetrySink;
     let pred = RepeatLastInputPredictor;
     for i in 0..4 {
         s.submit_local_input(i).unwrap();
-        let advance = s
-            .execute_advance_effectful(&mut host, &pred, &mut sink)
-            .unwrap();
+        let advance = s.execute_advance(&mut host, &pred, &mut sink).unwrap();
         assert_eq!(advance == AdvanceOutcome::WaitingForInputs, i == 3);
     }
-    assert!(s.receive_remote_input(1, BeforeFrame(1), 4));
-    let before = host.state;
-    for err in [
-        s.execute_advance(&mut host, &pred, &mut sink).unwrap_err(),
-        s.execute_reconcile(&mut host, &pred, &mut sink)
-            .unwrap_err(),
-    ] {
-        assert!(matches!(
-            err.reason,
-            RollbackAbortReason::EffectfulApiMismatch
-        ));
-        assert_eq!(err.disposition, AbortDisposition::CleanPreMutation);
-    }
-    assert_eq!(host.state, before);
+    assert!(matches!(
+        s.receive_remote_input(1, BeforeFrame(1), 4),
+        Ok(InsertInputOutcome::Inserted { mispredicted: true })
+    ));
     assert_eq!(s.effects().pending_len(), 3);
     assert!(matches!(
-        s.execute_reconcile_effectful(&mut host, &pred, &mut sink)
-            .unwrap(),
+        s.execute_reconcile(&mut host, &pred, &mut sink).unwrap(),
         ReconcileOutcome::Replayed {
             replayed_steps: 2,
             ..
         }
     ));
-    assert!(s.receive_remote_input(2, BeforeFrame(0), 9));
     assert!(matches!(
-        s.execute_reconcile_effectful(&mut host, &pred, &mut sink)
-            .unwrap(),
+        s.receive_remote_input(2, BeforeFrame(0), 9),
+        Ok(InsertInputOutcome::Inserted { mispredicted: true })
+    ));
+    assert!(matches!(
+        s.execute_reconcile(&mut host, &pred, &mut sink).unwrap(),
         ReconcileOutcome::Replayed {
             replayed_steps: 3,
             ..
         }
     ));
-    assert!(s.receive_remote_input(2, BeforeFrame(2), 6));
+    assert!(matches!(
+        s.receive_remote_input(2, BeforeFrame(2), 6),
+        Ok(InsertInputOutcome::Inserted { mispredicted: true })
+    ));
     for (p, frame, val) in [(1, 0, 0), (1, 2, 4), (2, 1, 9)] {
-        s.receive_remote_input(p, BeforeFrame(frame), val);
+        let _ = s.receive_remote_input(p, BeforeFrame(frame), val);
     }
-    s.execute_reconcile_effectful(&mut host, &pred, &mut sink)
-        .unwrap();
+    s.execute_reconcile(&mut host, &pred, &mut sink).unwrap();
     let mut truth = ToyBackend::new();
     for (i, inputs) in [[0, 0, 9], [1, 4, 9], [2, 4, 6]].iter().enumerate() {
-        truth.step(BeforeFrame(i as u64), inputs).unwrap();
+        truth
+            .step(
+                BeforeFrame(i as u64),
+                inputs,
+                &mut reelback_core::StepContext::new(
+                    BeforeFrame(i as u64),
+                    reelback_core::SimulationPass::Live,
+                    &mut Default::default(),
+                ),
+            )
+            .unwrap();
     }
     assert_eq!(host.state, truth.state);
-    let committed = s.frontier().committed.unwrap();
+    let committed = s.frontier().committed().unwrap();
     assert_eq!(committed, CompletedTick(2));
-    let effects = s.effects_mut().drain_confirmed(committed);
+    let effects = s.drain_confirmed_effects().collect::<Vec<_>>();
     assert_eq!(effects.len(), 3);
     assert!(
         effects
             .iter()
             .all(|(_, pass)| *pass == SimulationPass::Replay)
     );
-    assert!(s.effects_mut().drain_confirmed(committed).is_empty());
+    assert!(s.drain_confirmed_effects().next().is_none());
 }
 
 #[test]
@@ -3223,6 +3267,7 @@ fn rollback_before_dynamic_spawn_cancels_effects_until_both_scopes_confirm() {
         actors: BTreeSet<EntityKey>,
     }
     impl RollbackBackend for Scene {
+        type Effect = u64;
         type Input = i32;
         type Snapshot = Self;
         type Error = ();
@@ -3237,56 +3282,47 @@ fn rollback_before_dynamic_spawn_cancels_effects_until_both_scopes_confirm() {
             self.clone_from(s);
             Ok(())
         }
-        fn step(&mut self, frame: BeforeFrame, inputs: &[i32]) -> Result<(), ()> {
+        fn step(
+            &mut self,
+            frame: BeforeFrame,
+            inputs: &[i32],
+            ctx: &mut reelback_core::StepContext<'_, u64>,
+        ) -> Result<(), ()> {
             assert_eq!(self.frame, frame.get());
             if self.frame == 2 && inputs[1] == 0 {
                 self.actors
                     .insert(EntityKey::new(NetworkEntityId::new(5).unwrap(), 0));
             }
             self.frame += 1;
+            for &actor in &self.actors {
+                ctx.emit(actor, 0, frame.get());
+            }
             Ok(())
         }
         fn state_digest(&self) -> Result<[u8; 32], ()> {
             Ok([self.actors.len() as u8; 32])
         }
     }
-    impl reelback_core::EffectfulBackend<u64> for Scene {
-        fn step_with_context(
-            &mut self,
-            frame: BeforeFrame,
-            inputs: &[i32],
-            ctx: &mut reelback_core::StepContext<'_, u64>,
-        ) -> Result<(), ()> {
-            self.step(frame, inputs)?;
-            for &actor in &self.actors {
-                ctx.emit(actor, 0, frame.get());
-            }
-            Ok(())
-        }
-    }
     let mut host = Scene::default();
-    let mut s = RollbackSession::<Scene, i32, u64>::new(
-        RollbackConfig {
-            mode: SessionMode::AuthoritativeState,
-            ..default_cfg()
-        },
-        0,
-    )
-    .unwrap();
-    s.initialize_from_host(&mut host).unwrap();
+    let mut s = AuthoritativeSession::<Scene, i32, u64>::new(RollbackConfig { ..default_cfg() }, 0)
+        .unwrap();
+    s.initialize(&mut host, 0xDEAD_BEEF).unwrap();
     let (a, b) = (ScopeId(8), ScopeId(9));
-    s.set_required_mode_b_scopes(&[a, b]);
+    s.set_required_scopes(&[a, b]);
     let mut sink = NoopTelemetrySink;
     for _ in 0..5 {
         s.submit_local_input(0).unwrap();
-        s.execute_advance_effectful(&mut host, &RepeatLastInputPredictor, &mut sink)
+        s.execute_advance(&mut host, &RepeatLastInputPredictor, &mut sink)
             .unwrap();
     }
     assert_eq!(host.actors.len(), 1);
     assert_eq!(s.effects().pending_len(), 3);
     for (frame, value, expected) in [(3, 2, 3), (1, 3, 0), (2, 0, 3)] {
-        assert!(s.receive_remote_input(1, BeforeFrame(frame), value));
-        s.execute_reconcile_effectful(&mut host, &RepeatLastInputPredictor, &mut sink)
+        assert!(matches!(
+            s.receive_remote_input(1, BeforeFrame(frame), value),
+            Ok(InsertInputOutcome::Inserted { mispredicted: true })
+        ));
+        s.execute_reconcile(&mut host, &RepeatLastInputPredictor, &mut sink)
             .unwrap();
         assert_eq!(s.effects().pending_len(), expected);
         assert_eq!(host.actors.len(), usize::from(expected != 0));
@@ -3302,9 +3338,9 @@ fn rollback_before_dynamic_spawn_cancels_effects_until_both_scopes_confirm() {
             CompletedTick(tick),
             reelback_core::AuthoritativeDigest::Unchanged,
         ));
-        assert_eq!(s.frontier().committed, committed);
+        assert_eq!(s.frontier().committed(), committed);
     }
-    let events = s.effects_mut().drain_confirmed(CompletedTick(4));
+    let events = s.drain_confirmed_effects().collect::<Vec<_>>();
     assert_eq!(
         events.iter().map(|(_, v)| *v).collect::<Vec<_>>(),
         [2, 3, 4]
@@ -3313,40 +3349,36 @@ fn rollback_before_dynamic_spawn_cancels_effects_until_both_scopes_confirm() {
 
 #[test]
 fn closure_policy_decides_patched_tick_effects_only() {
-    use reelback_core::{SimulationPass, patch_clearing_effects, patch_keeping_effects};
     for keep in [true, false] {
         let mut host = ToyBackend::new();
-        let mut session = authoritative_session::<SimulationPass>(&mut host, 1);
+        let mut session = authoritative_session(&mut host, 1);
         for _ in 0..2 {
             session.submit_local_input(1).unwrap();
             session
-                .execute_advance_effectful(
-                    &mut host,
-                    &RepeatLastInputPredictor,
-                    &mut NoopTelemetrySink,
-                )
+                .execute_advance(&mut host, &RepeatLastInputPredictor, &mut NoopTelemetrySink)
                 .unwrap();
         }
         let patch = |_: CompletedTick, host: &mut ToyBackend| {
             host.state = 7;
             Ok(())
         };
-        let patch = if keep {
-            patch_keeping_effects(patch)
+        let policy = if keep {
+            EffectReconcile::Keep
         } else {
-            patch_clearing_effects(patch)
+            EffectReconcile::ClearTick
         };
         session
-            .execute_authoritative_reconcile_effectful(
+            .execute_authoritative_reconcile(
                 &mut host,
                 ScopeId::DEFAULT,
                 CompletedTick(0),
                 patch,
+                policy,
                 &RepeatLastInputPredictor,
                 &mut NoopTelemetrySink,
             )
             .unwrap();
-        let emitted = session.effects_mut().drain_confirmed(CompletedTick(0));
+        let emitted = session.drain_confirmed_effects().collect::<Vec<_>>();
         assert_eq!(emitted.len(), usize::from(keep));
         assert_eq!(session.effects().pending_len(), 1);
     }
@@ -3515,12 +3547,11 @@ fn reconcile_pose_velocity_and_sleep_boundaries() {
 
 #[test]
 fn unit_effectful_backend_requires_explicit_effect_policy() {
-    use reelback_core::{
-        EffectfulBackend, StepContext, patch_clearing_effects, patch_keeping_effects,
-    };
+    use reelback_core::StepContext;
 
     struct UnitEffectBackend(ToyBackend);
     impl RollbackBackend for UnitEffectBackend {
+        type Effect = ();
         type Snapshot = ToySnap;
         type Input = i32;
         type Error = &'static str;
@@ -3533,31 +3564,28 @@ fn unit_effectful_backend_requires_explicit_effect_policy() {
         fn restore(&mut self, snapshot: &Self::Snapshot) -> Result<(), Self::Error> {
             self.0.restore(snapshot)
         }
-        fn step(&mut self, frame: BeforeFrame, inputs: &[Self::Input]) -> Result<(), Self::Error> {
-            self.0.step(frame, inputs)
-        }
-        fn state_digest(&self) -> Result<[u8; 32], Self::Error> {
-            self.0.state_digest()
-        }
-    }
-    impl EffectfulBackend<()> for UnitEffectBackend {
-        fn step_with_context(
+        fn step(
             &mut self,
             frame: BeforeFrame,
             inputs: &[Self::Input],
             context: &mut StepContext<'_, ()>,
         ) -> Result<(), Self::Error> {
-            self.0.step(frame, inputs)?;
+            self.0.step(
+                frame,
+                inputs,
+                &mut StepContext::new(frame, context.pass, &mut Default::default()),
+            )?;
             context.emit(EntityKey::new(NetworkEntityId::new(1).unwrap(), 0), 0, ());
             Ok(())
         }
+        fn state_digest(&self) -> Result<[u8; 32], Self::Error> {
+            self.0.state_digest()
+        }
     }
-
     for keep in [true, false] {
         let mut host = UnitEffectBackend(ToyBackend::new());
-        let mut session = RollbackSession::<ToySnap, i32, ()>::new(
+        let mut session = AuthoritativeSession::<ToySnap, i32, ()>::new(
             RollbackConfig {
-                mode: SessionMode::AuthoritativeState,
                 player_count: 1,
                 local_player: 0,
                 max_prediction: 4,
@@ -3566,38 +3594,38 @@ fn unit_effectful_backend_requires_explicit_effect_policy() {
                 snapshot_capacity: 6,
                 input_capacity: 8,
                 settled_log_capacity: 16,
-                digest_interval: 1,
-                match_seed: 11,
+                digest_interval: ::core::num::NonZeroU32::new(1),
                 desync_policy: DesyncPolicy::DetectAndReport,
             },
             0,
         )
         .unwrap();
-        session.initialize_from_host(&mut host).unwrap();
+        session.initialize(&mut host, 0xDEAD_BEEF).unwrap();
         session.submit_local_input(1).unwrap();
         session
-            .execute_advance_effectful(&mut host, &RepeatLastInputPredictor, &mut NoopTelemetrySink)
+            .execute_advance(&mut host, &RepeatLastInputPredictor, &mut NoopTelemetrySink)
             .unwrap();
         let patch = |_: CompletedTick, b: &mut UnitEffectBackend| {
             b.0.state = 99;
             Ok(())
         };
-        let wrapped = if keep {
-            patch_keeping_effects(patch)
+        let policy = if keep {
+            EffectReconcile::Keep
         } else {
-            patch_clearing_effects(patch)
+            EffectReconcile::ClearTick
         };
         session
-            .execute_authoritative_reconcile_effectful(
+            .execute_authoritative_reconcile(
                 &mut host,
                 ScopeId::DEFAULT,
                 CompletedTick(0),
-                wrapped,
+                patch,
+                policy,
                 &RepeatLastInputPredictor,
                 &mut NoopTelemetrySink,
             )
             .unwrap();
-        let drained = session.effects_mut().drain_confirmed(CompletedTick(0));
+        let drained = session.drain_confirmed_effects().collect::<Vec<_>>();
         assert_eq!(drained.len(), usize::from(keep));
     }
 }
@@ -3605,9 +3633,13 @@ fn unit_effectful_backend_requires_explicit_effect_policy() {
 #[test]
 fn replay_verifies_each_boundary_before_the_next_step() {
     for fault in [FaultKind::WrongRestore, FaultKind::WrongStep] {
-        let mut session = RollbackSession::<ToySnap, i32>::new(default_cfg(), 0).unwrap();
+        let mut session = DeterministicSession::<ToySnap, i32, reelback_core::SimulationPass>::new(
+            default_cfg(),
+            0,
+        )
+        .unwrap();
         let mut backend = ToyBackend::new();
-        session.initialize_from_host(&mut backend).unwrap();
+        session.initialize(&mut backend, 0xDEAD_BEEF).unwrap();
         for i in 0..3 {
             session.submit_local_input(i).unwrap();
             session
@@ -3619,7 +3651,10 @@ fn replay_verifies_each_boundary_before_the_next_step() {
                 .unwrap();
         }
         let before = (backend.frame, backend.state);
-        assert!(session.receive_remote_input(1, BeforeFrame(0), 7));
+        assert!(matches!(
+            session.receive_remote_input(1, BeforeFrame(0), 7),
+            Ok(InsertInputOutcome::Inserted { mispredicted: true })
+        ));
         backend.fault = fault;
         let abort = session
             .execute_reconcile(
@@ -3641,8 +3676,11 @@ fn replay_verifies_each_boundary_before_the_next_step() {
 
 #[test]
 fn first_sample_slews_at_streak_one() {
-    let mut clock = ClockDilationController::new();
-    clock.required_streak = 1;
+    let mut clock = ClockDilationController::new(reelback_core::ClockDilationConfig {
+        required_streak: 1,
+        ..Default::default()
+    })
+    .unwrap();
     assert!(clock.update(1000) > 1000);
     assert_eq!(clock.update(-1000), 1000);
 }
@@ -3730,17 +3768,18 @@ fn transport_framing_matches_frozen_network_bytes() {
 #[test]
 fn mode_b_requires_prediction_and_ignores_pre_checkpoint_cuts() {
     let mut config = default_cfg();
-    config.mode = SessionMode::AuthoritativeState;
     config.max_prediction = 0;
     assert_eq!(
-        config.validate(),
+        AuthoritativeSession::<(), i32>::new(config, 0).map(|_| ()),
         Err(SessionConfigError::InvalidPredictionHorizon)
     );
     config.max_prediction = 1;
     let mut host = ToyBackend::new();
     host.frame = BeforeFrame(100);
-    let mut session = RollbackSession::<ToySnap, i32>::new(config, 0).unwrap();
-    session.initialize_from_host(&mut host).unwrap();
+    let mut session =
+        AuthoritativeSession::<ToySnap, i32, reelback_core::SimulationPass>::new(config, 0)
+            .unwrap();
+    session.initialize(&mut host, 0xDEAD_BEEF).unwrap();
     let scope = ScopeId::DEFAULT;
     assert!(!session.record_authoritative_cut(scope, CompletedTick(99)));
     assert!(session.record_authoritative_cut(scope, CompletedTick(100)));
@@ -3761,4 +3800,83 @@ fn mode_b_requires_prediction_and_ignores_pre_checkpoint_cuts() {
         CompletedTick(100),
         reelback_core::AuthoritativeDigest::Unchanged
     ));
+}
+
+#[test]
+fn scope_changes_preserve_watermarks_and_gate_new_commits() {
+    let mut host = ToyBackend::new();
+    let mut session = authoritative_session(&mut host, 1);
+    let (a, b) = (ScopeId(1), ScopeId(2));
+    session.set_required_scopes(&[a]);
+    for _ in 0..2 {
+        session.submit_local_input(1).unwrap();
+        session
+            .execute_advance(&mut host, &RepeatLastInputPredictor, &mut NoopTelemetrySink)
+            .unwrap();
+    }
+    assert!(session.record_authoritative_cut(a, CompletedTick(1)));
+    assert!(session.confirm_authoritative_reconciled(
+        a,
+        CompletedTick(0),
+        reelback_core::AuthoritativeDigest::Unchanged
+    ));
+    let frontier = session.frontier();
+    session.set_required_scopes(&[a, b]);
+    assert_eq!(session.frontier(), frontier);
+    assert_eq!(
+        session.effective_mode_b_materialized(),
+        frontier.materialized()
+    );
+    assert_eq!(session.branch_materialized(), None);
+    assert!(session.confirm_authoritative_reconciled(
+        a,
+        CompletedTick(1),
+        reelback_core::AuthoritativeDigest::Unchanged
+    ));
+    assert_eq!(session.frontier().committed(), Some(CompletedTick(0)));
+    assert!(session.record_authoritative_cut(b, CompletedTick(1)));
+    assert!(session.confirm_authoritative_reconciled(
+        b,
+        CompletedTick(1),
+        reelback_core::AuthoritativeDigest::Unchanged
+    ));
+    assert_eq!(session.frontier().committed(), Some(CompletedTick(1)));
+}
+#[test]
+fn extrapolation_clamps_along_velocity_and_clock_slews_without_a_phase_jump() {
+    use reelback_core::{
+        EntityInterpTrack, InterpConfig, InterpTransformSample, InterpolationClock, RenderTime,
+    };
+    let mut track = EntityInterpTrack::new(2);
+    let cfg = InterpConfig {
+        max_smoothing_distance_m: 5.,
+        interpolation_delay_ticks: 0,
+        ..Default::default()
+    };
+    track.push(InterpTransformSample {
+        position_f64: [10., 20., 0.],
+        linear_velocity: [30., 40., 0.],
+        ..Default::default()
+    });
+    let sample = track
+        .sample(
+            RenderTime {
+                whole: CompletedTick(1),
+                fraction: 0.,
+            },
+            1.,
+            &cfg,
+        )
+        .unwrap();
+    assert_eq!(sample.position_f64, [13., 24., 0.]);
+    assert!(sample.extrapolating && !sample.snapped);
+    let mut clock = InterpolationClock::new();
+    let dt = std::num::NonZeroU64::new(1000).unwrap();
+    clock.observe(CompletedTick(200), Timestamp(0));
+    clock.observe(CompletedTick(220), Timestamp(1000));
+    let time = clock.advance_render_time(Timestamp(1000), dt).unwrap();
+    assert_eq!(time.whole, CompletedTick(201));
+    assert!((time.fraction - 0.05).abs() < 1e-6);
+    clock.observe(CompletedTick(210), Timestamp(1000));
+    assert_eq!(clock.advance_render_time(Timestamp(1000), dt), Some(time));
 }

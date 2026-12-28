@@ -3,7 +3,7 @@
 //! - Composite `RollbackBackend::state_digest` vs raw `world_state_digest`
 //! - Cross-layer `ReconcileThresholds` == `BaryxHost::reconcile_thresholds` == `ReconcilePolicy`
 //!   with zero `0.10..=0.25 m` dead zone & independent angular-velocity deadband
-//! - Strict `step_index + 1` validation (`BaryxError::StepIndexMismatch`) & rescue inside `RollbackSession`
+//! - Strict `step_index + 1` validation (`BaryxError::StepIndexMismatch`) & rescue inside `DeterministicSession`
 //! - All-or-nothing transactional `reclaim_quarantined`
 
 #[cfg(feature = "2d")]
@@ -12,8 +12,8 @@ mod symmetry_2d {
 
     use baryx_2d::{BodyDesc2d, BodyId, PhysicsError, ReconcilePolicy, Vec2, World2d};
     use reelback_baryx::reelback_core::{
-        AbortDisposition, DesyncPolicy, NoopTelemetrySink, RepeatLastInputPredictor,
-        RollbackAbortReason, RollbackConfig, RollbackSession, SessionMode, classify_reconcile_zone,
+        AbortDisposition, DesyncPolicy, DeterministicSession, NoopTelemetrySink,
+        RepeatLastInputPredictor, RollbackAbortReason, RollbackConfig, classify_reconcile_zone,
     };
     use reelback_baryx::{
         BaryxError, BaryxHost2d, BaryxSimDriver2d, BeforeFrame, CompletedTick, EntityKey,
@@ -302,7 +302,15 @@ mod symmetry_2d {
         // Under-stepping driver returns StepIndexMismatch { expected: 1, actual: 0 }.
         let mut under = new_host(StepBehavior::SkipStep);
         assert_eq!(
-            under.step(BeforeFrame(0), &[0]),
+            under.step(
+                BeforeFrame(0),
+                &[0],
+                &mut reelback_core::StepContext::new(
+                    BeforeFrame(0),
+                    reelback_core::SimulationPass::Live,
+                    &mut Default::default()
+                )
+            ),
             Err(BaryxError::StepIndexMismatch {
                 expected: 1,
                 actual: 0,
@@ -312,7 +320,6 @@ mod symmetry_2d {
         // Over-stepping driver returns StepIndexMismatch { expected: 1, actual: 2 } and rescues!
         let mut over = new_host(StepBehavior::DoubleStep);
         let cfg = RollbackConfig {
-            mode: SessionMode::DeterministicRollback,
             player_count: 1,
             local_player: 0,
             max_prediction: 4,
@@ -321,12 +328,12 @@ mod symmetry_2d {
             snapshot_capacity: 6,
             input_capacity: 8,
             settled_log_capacity: 16,
-            digest_interval: 1,
-            match_seed: 7,
+            digest_interval: ::core::num::NonZeroU32::new(1),
             desync_policy: DesyncPolicy::Halt,
         };
-        let mut session: RollbackSession<_, _, ()> = RollbackSession::new(cfg, 0u8).unwrap();
-        session.initialize_from_host(&mut over).unwrap();
+        let mut session: DeterministicSession<_, _, ()> =
+            DeterministicSession::new(cfg, 0u8).unwrap();
+        session.initialize(&mut over, 7).unwrap();
         session.submit_local_input(1).unwrap();
         let abort = session
             .execute_advance(&mut over, &RepeatLastInputPredictor, &mut NoopTelemetrySink)
@@ -425,7 +432,15 @@ mod symmetry_2d {
 
         // P2-8: pre-step frame mismatch fails closed BEFORE mutating world!
         assert_eq!(
-            host.step(BeforeFrame(5), &[0]),
+            host.step(
+                BeforeFrame(5),
+                &[0],
+                &mut reelback_core::StepContext::new(
+                    BeforeFrame(5),
+                    reelback_core::SimulationPass::Live,
+                    &mut Default::default()
+                )
+            ),
             Err(BaryxError::StepIndexMismatch {
                 expected: 5,
                 actual: 0,
@@ -441,8 +456,8 @@ mod symmetry_3d {
 
     use baryx_3d::{BodyDesc3d, BodyId, PhysicsError, ReconcilePolicy, Vec3, World3d};
     use reelback_baryx::reelback_core::{
-        AbortDisposition, DesyncPolicy, NoopTelemetrySink, RepeatLastInputPredictor,
-        RollbackAbortReason, RollbackConfig, RollbackSession, SessionMode, classify_reconcile_zone,
+        AbortDisposition, DesyncPolicy, DeterministicSession, NoopTelemetrySink,
+        RepeatLastInputPredictor, RollbackAbortReason, RollbackConfig, classify_reconcile_zone,
     };
     use reelback_baryx::{
         BaryxError, BaryxHost3d, BaryxSimDriver3d, BeforeFrame, CompletedTick, EntityKey,
@@ -718,7 +733,15 @@ mod symmetry_3d {
     fn step_enforces_strict_monotonic_step_index_and_rescues_in_rollback_session_3d() {
         let mut under = new_host(StepBehavior::SkipStep);
         assert_eq!(
-            under.step(BeforeFrame(0), &[0]),
+            under.step(
+                BeforeFrame(0),
+                &[0],
+                &mut reelback_core::StepContext::new(
+                    BeforeFrame(0),
+                    reelback_core::SimulationPass::Live,
+                    &mut Default::default()
+                )
+            ),
             Err(BaryxError::StepIndexMismatch {
                 expected: 1,
                 actual: 0,
@@ -727,7 +750,6 @@ mod symmetry_3d {
 
         let mut over = new_host(StepBehavior::DoubleStep);
         let cfg = RollbackConfig {
-            mode: SessionMode::DeterministicRollback,
             player_count: 1,
             local_player: 0,
             max_prediction: 4,
@@ -736,12 +758,12 @@ mod symmetry_3d {
             snapshot_capacity: 6,
             input_capacity: 8,
             settled_log_capacity: 16,
-            digest_interval: 1,
-            match_seed: 7,
+            digest_interval: ::core::num::NonZeroU32::new(1),
             desync_policy: DesyncPolicy::Halt,
         };
-        let mut session: RollbackSession<_, _, ()> = RollbackSession::new(cfg, 0u8).unwrap();
-        session.initialize_from_host(&mut over).unwrap();
+        let mut session: DeterministicSession<_, _, ()> =
+            DeterministicSession::new(cfg, 0u8).unwrap();
+        session.initialize(&mut over, 7).unwrap();
         session.submit_local_input(1).unwrap();
         let abort = session
             .execute_advance(&mut over, &RepeatLastInputPredictor, &mut NoopTelemetrySink)
@@ -834,7 +856,15 @@ mod symmetry_3d {
         );
 
         assert_eq!(
-            host.step(BeforeFrame(5), &[0]),
+            host.step(
+                BeforeFrame(5),
+                &[0],
+                &mut reelback_core::StepContext::new(
+                    BeforeFrame(5),
+                    reelback_core::SimulationPass::Live,
+                    &mut Default::default()
+                )
+            ),
             Err(BaryxError::StepIndexMismatch {
                 expected: 5,
                 actual: 0,

@@ -16,10 +16,10 @@ mod tests_3d {
         LagCompVolume3d,
     };
     use reelback_core::{
-        BeforeFrame, CompletedTick, DesyncPolicy, EntityKey, LagCompBackend, LagCompQuery,
-        LagCompRay, NetworkEntityId, NonDestructiveOutcome, NonDestructiveReconcile,
+        BeforeFrame, CompletedTick, DesyncPolicy, DeterministicSession, EntityKey, LagCompBackend,
+        LagCompQuery, LagCompRay, NetworkEntityId, NonDestructiveOutcome, NonDestructiveReconcile,
         NoopTelemetrySink, PeerId, PortableCheckpoint, ReconcileKinematics,
-        RepeatLastInputPredictor, RollbackBackend, RollbackConfig, RollbackSession, SessionMode,
+        RepeatLastInputPredictor, RollbackBackend, RollbackConfig,
     };
 
     struct NoopDriver3d;
@@ -122,7 +122,16 @@ mod tests_3d {
 
         // Step until all 4 stacked boxes settle and fall asleep.
         for t in 0..300u64 {
-            host.step(BeforeFrame(t), &[0]).unwrap();
+            host.step(
+                BeforeFrame(t),
+                &[0],
+                &mut reelback_core::StepContext::new(
+                    BeforeFrame(t),
+                    reelback_core::SimulationPass::Live,
+                    &mut Default::default(),
+                ),
+            )
+            .unwrap();
             if stack
                 .iter()
                 .all(|&(_, id)| !host.world().is_body_awake(id).unwrap())
@@ -709,7 +718,6 @@ mod tests_3d {
             ReconcilePolicy::default(),
             DesyncPolicy::Halt,
             RollbackConfig {
-                mode: SessionMode::DeterministicRollback,
                 player_count: 1,
                 local_player: 0,
                 max_prediction: 2,
@@ -718,13 +726,12 @@ mod tests_3d {
                 snapshot_capacity: 4,
                 input_capacity: 8,
                 settled_log_capacity: 16,
-                digest_interval: 1,
-                match_seed: 1,
+                digest_interval: ::core::num::NonZeroU32::new(1),
                 desync_policy: DesyncPolicy::Halt,
             },
             RepeatLastInputPredictor,
             NoopTelemetrySink,
-            std::marker::PhantomData::<RollbackSession<(), u8>>,
+            std::marker::PhantomData::<DeterministicSession<(), u8>>,
         );
     }
 
@@ -778,8 +785,16 @@ mod tests_3d {
             host.capture(&mut slot).unwrap();
             digests.push(host.state_digest().unwrap());
             snapshots.push(slot);
-            host.step(BeforeFrame(frame), &[if frame % 2 == 0 { 4 } else { 3 }])
-                .unwrap();
+            host.step(
+                BeforeFrame(frame),
+                &[if frame % 2 == 0 { 4 } else { 3 }],
+                &mut reelback_core::StepContext::new(
+                    BeforeFrame(frame),
+                    reelback_core::SimulationPass::Live,
+                    &mut Default::default(),
+                ),
+            )
+            .unwrap();
         }
 
         // Restore deeply into the past (frame 0 & frame 16) and verify bit-exact parity.
@@ -809,8 +824,8 @@ mod tests_3d_extensions {
     use reelback_baryx::{BaryxCapacityParity, BaryxError, BaryxHost3d, BaryxSimDriver3d};
     use reelback_core::{
         BeforeFrame, CheckpointDelayPolicy, CompletedTick, DesyncPolicy, DeterminismDiagnostics,
-        EntityKey, NetworkEntityId, NonDestructiveOutcome, NoopTelemetrySink,
-        RepeatLastInputPredictor, RollbackBackend, RollbackConfig, RollbackSession, SessionMode,
+        DeterministicSession, EntityKey, NetworkEntityId, NonDestructiveOutcome, NoopTelemetrySink,
+        RepeatLastInputPredictor, RollbackBackend, RollbackConfig,
     };
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -993,7 +1008,6 @@ mod tests_3d_extensions {
         };
 
         let cfg = RollbackConfig {
-            mode: SessionMode::DeterministicRollback,
             player_count: 2,
             local_player: 0,
             max_prediction: 8,
@@ -1002,15 +1016,14 @@ mod tests_3d_extensions {
             snapshot_capacity: 12,
             input_capacity: 24,
             settled_log_capacity: 128,
-            digest_interval: 1,
-            match_seed: 0xB412_7701,
+            digest_interval: ::core::num::NonZeroU32::new(1),
             desync_policy: DesyncPolicy::Halt,
         };
 
         let mut host_a = build_host(true);
-        let mut sess_a: RollbackSession<_, _, ()> =
-            RollbackSession::new(cfg, ArenaInput::default()).unwrap();
-        sess_a.initialize_from_host(&mut host_a).unwrap();
+        let mut sess_a: DeterministicSession<_, _, ()> =
+            DeterministicSession::new(cfg, ArenaInput::default()).unwrap();
+        sess_a.initialize(&mut host_a, 0xB412_7701).unwrap();
 
         let pred = RepeatLastInputPredictor;
         let mut sink = NoopTelemetrySink;
@@ -1036,7 +1049,7 @@ mod tests_3d_extensions {
         for t in 0..60u64 {
             let (p0, p1) = input_for(t);
             sess_a.submit_local_input(p0).unwrap();
-            sess_a.receive_remote_input(1, BeforeFrame(t), p1);
+            let _ = sess_a.receive_remote_input(1, BeforeFrame(t), p1);
             sess_a
                 .execute_advance(&mut host_a, &pred, &mut sink)
                 .unwrap();
@@ -1044,7 +1057,7 @@ mod tests_3d_extensions {
 
         let mut ckpt_bytes = Vec::new();
         let (ckpt_frame, anchor) = sess_a
-            .export_confirmed_portable_checkpoint(&mut host_a, &mut ckpt_bytes, &mut sink)
+            .export_portable_checkpoint(&mut host_a, &mut ckpt_bytes, &mut sink)
             .unwrap();
         assert_eq!(ckpt_frame, BeforeFrame(60));
         assert!(!ckpt_bytes.is_empty());
@@ -1052,8 +1065,8 @@ mod tests_3d_extensions {
         // Hot-join Peer C with ZERO pre-populated props or entity bindings!
         let mut host_c = build_host(false);
         assert!(host_c.entities().is_empty());
-        let mut sess_c: RollbackSession<_, _, ()> =
-            RollbackSession::new(cfg, ArenaInput::default()).unwrap();
+        let mut sess_c: DeterministicSession<_, _, ()> =
+            DeterministicSession::new(cfg, ArenaInput::default()).unwrap();
         let installed = sess_c
             .apply_portable_checkpoint(
                 &mut host_c,
@@ -1073,7 +1086,7 @@ mod tests_3d_extensions {
         for t in 60..120u64 {
             let (p0, p1) = input_for(t);
             sess_a.submit_local_input(p0).unwrap();
-            sess_a.receive_remote_input(1, BeforeFrame(t), p1);
+            let _ = sess_a.receive_remote_input(1, BeforeFrame(t), p1);
             sess_a
                 .execute_advance(&mut host_a, &pred, &mut sink)
                 .unwrap();
@@ -1082,7 +1095,7 @@ mod tests_3d_extensions {
             if t >= 63 {
                 let late_t = t - 3;
                 let (_, late_p1) = input_for(late_t);
-                sess_c.receive_remote_input(1, BeforeFrame(late_t), late_p1);
+                let _ = sess_c.receive_remote_input(1, BeforeFrame(late_t), late_p1);
             }
             sess_c
                 .execute_advance(&mut host_c, &pred, &mut sink)
@@ -1090,7 +1103,7 @@ mod tests_3d_extensions {
         }
         for t in 117..120u64 {
             let (_, late_p1) = input_for(t);
-            sess_c.receive_remote_input(1, BeforeFrame(t), late_p1);
+            let _ = sess_c.receive_remote_input(1, BeforeFrame(t), late_p1);
         }
         sess_c
             .execute_reconcile(&mut host_c, &pred, &mut sink)
@@ -1206,7 +1219,16 @@ mod tests_2d {
         let d0 = host.state_digest().unwrap();
 
         for f in 0..10u64 {
-            host.step(BeforeFrame(f), &[5]).unwrap();
+            host.step(
+                BeforeFrame(f),
+                &[5],
+                &mut reelback_core::StepContext::new(
+                    BeforeFrame(f),
+                    reelback_core::SimulationPass::Live,
+                    &mut Default::default(),
+                ),
+            )
+            .unwrap();
         }
         assert_ne!(host.state_digest().unwrap(), d0);
 
@@ -1290,7 +1312,16 @@ mod tests_2d {
             .unwrap();
         host.world_mut().sync_queries();
 
-        host.step(BeforeFrame(0), &[3]).unwrap();
+        host.step(
+            BeforeFrame(0),
+            &[3],
+            &mut reelback_core::StepContext::new(
+                BeforeFrame(0),
+                reelback_core::SimulationPass::Live,
+                &mut Default::default(),
+            ),
+        )
+        .unwrap();
         assert!(
             !host.stage_digests().is_empty(),
             "2D determinism log should capture stage digests when enabled"

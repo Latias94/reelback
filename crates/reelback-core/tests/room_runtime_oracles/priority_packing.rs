@@ -348,14 +348,32 @@ fn snapshot_interpolation_buffer_covers_100km_precision_large_ticks_quat_telepor
     ));
 
     // Render tick base+13.5 with delay 2 -> target base+11.5 (alpha = 0.75, exact even at 2^55!).
-    let three_quarters = buf.sample_at(e, base_tick + 13, 0.5, 1.0 / 60.0).unwrap();
+    let three_quarters = buf
+        .sample(
+            e,
+            reelback_core::RenderTime {
+                whole: reelback_core::CompletedTick(base_tick + 13),
+                fraction: 0.5,
+            },
+            1.0 / 60.0,
+        )
+        .unwrap();
     assert!(!three_quarters.snapped);
     assert!(!three_quarters.extrapolating);
     assert!((three_quarters.position_f64[0] - (base_x + 1.5)).abs() < 1e-6);
     assert!(three_quarters.rotation_quat[3].abs() > 0.9999);
 
     // Bounded extrapolation past base+12: target base+25 (13 ticks ahead) clamps to <= 8 ticks!
-    let extrap = buf.sample_at(e, base_tick + 27, 0.0, 1.0 / 60.0).unwrap();
+    let extrap = buf
+        .sample(
+            e,
+            reelback_core::RenderTime {
+                whole: reelback_core::CompletedTick(base_tick + 27),
+                fraction: 0.0,
+            },
+            1.0 / 60.0,
+        )
+        .unwrap();
     assert!(extrap.extrapolating);
     assert!(!extrap.snapped);
     assert!((extrap.position_f64[0] - (base_x + 2.0 + 8.0)).abs() < 1e-6);
@@ -371,10 +389,28 @@ fn snapshot_interpolation_buffer_covers_100km_precision_large_ticks_quat_telepor
             teleport_epoch: 1,
         }
     ));
-    let at_12 = buf.sample_at(e, base_tick + 14, 0.0, 1.0 / 60.0).unwrap();
+    let at_12 = buf
+        .sample(
+            e,
+            reelback_core::RenderTime {
+                whole: reelback_core::CompletedTick(base_tick + 14),
+                fraction: 0.0,
+            },
+            1.0 / 60.0,
+        )
+        .unwrap();
     assert!(!at_12.snapped);
     assert!((at_12.position_f64[0] - (base_x + 2.0)).abs() < 1e-9);
-    let tp_cut = buf.sample_at(e, base_tick + 15, 0.0, 1.0 / 60.0).unwrap();
+    let tp_cut = buf
+        .sample(
+            e,
+            reelback_core::RenderTime {
+                whole: reelback_core::CompletedTick(base_tick + 15),
+                fraction: 0.0,
+            },
+            1.0 / 60.0,
+        )
+        .unwrap();
     assert!(tp_cut.snapped);
     assert!((tp_cut.position_f64[0] - (base_x + 2.5)).abs() < 1e-9);
 
@@ -389,13 +425,31 @@ fn snapshot_interpolation_buffer_covers_100km_precision_large_ticks_quat_telepor
             teleport_epoch: 1,
         }
     ));
-    let dist_cut = buf.sample_at(e, base_tick + 17, 0.0, 1.0 / 60.0).unwrap();
+    let dist_cut = buf
+        .sample(
+            e,
+            reelback_core::RenderTime {
+                whole: reelback_core::CompletedTick(base_tick + 17),
+                fraction: 0.0,
+            },
+            1.0 / 60.0,
+        )
+        .unwrap();
     assert!(dist_cut.snapped);
     assert!((dist_cut.position_f64[0] - (base_x + 500.0)).abs() < 1e-9);
 
     cfg.smoothing_action = SmoothingAction::Clamp;
     *buf.config_mut() = cfg;
-    let clamped = buf.sample_at(e, base_tick + 13, 0.5, 1.0 / 60.0).unwrap();
+    let clamped = buf
+        .sample(
+            e,
+            reelback_core::RenderTime {
+                whole: reelback_core::CompletedTick(base_tick + 13),
+                fraction: 0.5,
+            },
+            1.0 / 60.0,
+        )
+        .unwrap();
     assert!(clamped.snapped);
     assert!((clamped.position_f64[0] - base_x).abs() < 1e-9);
 }
@@ -993,13 +1047,29 @@ fn reentry_discards_old_motion_and_late_teleport_cuts_extrapolation() {
     let delay = u64::from(track.config().interpolation_delay_ticks);
     assert!(
         track
-            .sample_at(a, delay + 4, 0., 1. / 60.)
+            .sample(
+                a,
+                reelback_core::RenderTime {
+                    whole: reelback_core::CompletedTick(delay + 4),
+                    fraction: 0.
+                },
+                1. / 60.
+            )
             .unwrap()
             .extrapolating
     );
     track.push_sample(a, sample(6, 101., 1));
     track.push_sample(a, sample(5, 100., 1));
-    let cut = track.sample_at(a, delay + 4, 0., 1. / 60.).unwrap();
+    let cut = track
+        .sample(
+            a,
+            reelback_core::RenderTime {
+                whole: reelback_core::CompletedTick(delay + 4),
+                fraction: 0.,
+            },
+            1. / 60.,
+        )
+        .unwrap();
     assert!(cut.snapped && !cut.extrapolating);
     let mut quarantine = reelback_core::QuarantineTable::new();
     quarantine.quarantine_on_exit(a, CompletedTick(7));
@@ -1010,10 +1080,28 @@ fn reentry_discards_old_motion_and_late_teleport_cuts_extrapolation() {
         [a]
     );
     assert!(!quarantine.is_quarantined(b));
-    assert!(track.sample_at(a, delay + 8, 0., 1. / 60.).is_none());
+    assert!(
+        track
+            .sample(
+                a,
+                reelback_core::RenderTime {
+                    whole: reelback_core::CompletedTick(delay + 8),
+                    fraction: 0.
+                },
+                1. / 60.
+            )
+            .is_none()
+    );
     assert_eq!(
         track
-            .sample_at(b, delay + 8, 0., 1. / 60.)
+            .sample(
+                b,
+                reelback_core::RenderTime {
+                    whole: reelback_core::CompletedTick(delay + 8),
+                    fraction: 0.
+                },
+                1. / 60.
+            )
             .unwrap()
             .position_f64[0],
         -100.

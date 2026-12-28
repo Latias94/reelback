@@ -15,7 +15,7 @@
 //! - [`replication`]: Iris-style shared [`ShadowTable`], [`PeerReplicationState`], 3-zone
 //!   reconciliation (`classify_reconcile_zone`), [`QuarantineTable`], [`PresentationSmoother`],
 //!   and swept `f64` [`LagCompBackend`].
-//! - [`rollback`]: Transactional [`RollbackSession`] with off-ring rescue capture, `InputAck`,
+//! - [`rollback`]: Transactional [`DeterministicSession`] with off-ring rescue capture, `InputAck`,
 //!   `SettledPrefixLog`, and capability-tiered physics traits (`RollbackBackend`,
 //!   `NonDestructiveReconcile`, `PortableCheckpoint`, `DeterminismDiagnostics`).
 //! - [`transport`] & [`memory_transport`]: Semantic 3-lane [`TransportDriver`], [`TransportMux`],
@@ -121,13 +121,14 @@ extern crate std;
 
 pub mod bulk;
 pub use bulk::{
-    BULK_CHUNK_HEADER_BYTES, BulkChunkConfig, BulkChunkSender, BulkError, BulkReassembler,
-    CompletedBulkTransfer, encode_bulk_chunks,
+    BULK_CHUNK_HEADER_BYTES, BulkChunkSender, BulkError, BulkReassembler, BulkReassemblerConfig,
+    BulkSenderConfig, CompletedBulkTransfer,
 };
 pub mod diagnostics;
 pub mod fallback;
 pub mod identity;
 pub mod interp;
+mod math;
 
 pub mod memory_transport;
 pub mod priority;
@@ -183,20 +184,7 @@ pub use replication::{
     SentRecordMeta, ShadowSlot, ShadowTable, SpatialGridConfig, SpatialGridError,
     SpatialGridInterest, SpatialPos, classify_reconcile_zone, decay_analog_input_mode_b,
 };
-pub use rollback::{
-    AbortDisposition, AdvanceOutcome, AuthoritativeDigest, AuthoritativeEffectPolicy,
-    AuthoritativeEffects, AuthoritativePatch, CheckpointAnchor, CheckpointDelayPolicy,
-    ChecksumBasis, ClosureAuthoritativePatch, ConfirmedEffectQueue, DesyncPolicy,
-    DeterminismDiagnostics, DigestVerifyOutcome, EffectfulBackend, InputBundleLimits,
-    InputPredictor, InputQueue, InsertInputOutcome, MissingConfirmedInput, NonDestructiveOutcome,
-    NonDestructiveReconcile, PeerInputAckState, PortableCheckpoint, ReconcileKinematics,
-    ReconcileOutcome, RemoteDigestSample, RemoteInputError, RepeatLastInputPredictor,
-    RescueFailure, RollbackAbort, RollbackAbortReason, RollbackBackend, RollbackConfig,
-    RollbackSession, SessionConfigError, SessionError, SessionMode, SessionStatus,
-    SettledPrefixEntry, SettledPrefixLog, SimulationPass, SnapshotRing, StepContext,
-    SubmitInputError, first_divergent_stage, pack_adaptive_input_bundle,
-    pack_adaptive_input_bundle_into, patch_clearing_effects, patch_keeping_effects,
-};
+pub use rollback::*;
 pub use room::{
     AppMessage, AppMessageError, ClientEventRef, ClientRoom, ClientRoomConfig, ClientRoomEvent,
     ComponentUpdate, ConfirmationCut, ConfirmationCutEntry, ConfirmationCutPlan, CorrectionOutcome,
@@ -211,8 +199,8 @@ pub use room::{
     WIRE_TAG_STATE_BATCH_WITH_INPUT_ACK, decode_typed_app_message,
 };
 pub use timeline::{
-    BeforeFrame, ClockDilationController, CompletedTick, InputDelayController, RttEstimator,
-    Timestamp, VerificationFrontier,
+    BeforeFrame, ClockDilationConfig, ClockDilationController, CompletedTick, InputDelayConfig,
+    InputDelayController, RttEstimator, Timestamp, VerificationFrontier,
 };
 pub use transport::{
     AuthHook, BoundedEventQueue, BulkCapability, DisconnectReason, DriverKey, EarlyFrameBuffer,
@@ -228,8 +216,9 @@ pub mod arena;
 pub mod replay;
 
 pub use arena::{
-    ArenaRoom, ArenaRoomError, ArenaRoomEvent, InputCodec, WIRE_TAG_ARENA_ACK_PING,
-    WIRE_TAG_ARENA_DIGEST, WIRE_TAG_ARENA_INPUT_ACK, WIRE_TAG_ARENA_INPUT_BUNDLE,
+    ArenaRoom, ArenaRoomError, ArenaRoomEvent, InputBundleLimits, InputCodec, PeerInputAckState,
+    WIRE_TAG_ARENA_ACK_PING, WIRE_TAG_ARENA_DIGEST, WIRE_TAG_ARENA_INPUT_ACK,
+    WIRE_TAG_ARENA_INPUT_BUNDLE, pack_adaptive_input_bundle_into,
 };
 pub use replay::{
     REELBACK_REPLAY_MAGIC, ReplayHeader, ReplayPlayer, ReplayRecordKind, ReplayRecordRef,
@@ -249,7 +238,6 @@ macro_rules! debug_error {
 debug_error!(
     EntityMapError,
     SpawnError,
-    ArenaRoomError,
     SubmitInputError,
     RemoteInputError,
     AppMessageError

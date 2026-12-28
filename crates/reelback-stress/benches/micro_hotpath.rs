@@ -122,7 +122,16 @@ fn build_physics_host(body_count: usize) -> BaryxHost3d<BenchPhysicsDriver> {
     })
     .unwrap();
     for t in 0..10u64 {
-        host.step(BeforeFrame(t), &[]).unwrap();
+        host.step(
+            BeforeFrame(t),
+            &[],
+            &mut reelback_core::StepContext::new(
+                BeforeFrame(t),
+                reelback_core::SimulationPass::Live,
+                &mut Default::default(),
+            ),
+        )
+        .unwrap();
     }
     host
 }

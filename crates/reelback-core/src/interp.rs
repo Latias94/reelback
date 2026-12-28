@@ -5,8 +5,9 @@
 //! Strictly isolated in presentation space (never mutates simulation state) and uses double-precision
 //! `f64` world positions so 100 km open-world remote interpolation stays jitter-free.
 
+use crate::math::{inv_sqrt_f32, sqrt_f64};
 use alloc::collections::BTreeMap;
-use alloc::vec::Vec;
+use alloc::collections::VecDeque;
 
 use crate::identity::EntityKey;
 use crate::timeline::CompletedTick;
@@ -82,7 +83,7 @@ impl Default for InterpTransformSample {
     }
 }
 
-/// Evaluated presentation-space transform returned by [`SnapshotInterpolationBuffer::sample_at`].
+/// Evaluated presentation-space transform returned by [`SnapshotInterpolationBuffer::sample`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct InterpOutput {
     /// Interpolated or snapped world position `[x, y, z]` in double precision.
@@ -102,7 +103,7 @@ pub struct InterpOutput {
 /// once constructed.
 #[derive(Debug, Clone)]
 pub struct EntityInterpTrack {
-    samples: Vec<InterpTransformSample>,
+    samples: VecDeque<InterpTransformSample>,
     capacity: usize,
 }
 
@@ -112,7 +113,7 @@ impl EntityInterpTrack {
     pub fn new(capacity: usize) -> Self {
         let cap = capacity.max(2);
         Self {
-            samples: Vec::with_capacity(cap),
+            samples: VecDeque::with_capacity(cap),
             capacity: cap,
         }
     }
@@ -135,7 +136,7 @@ impl EntityInterpTrack {
     #[inline]
     #[must_use]
     pub fn latest_tick(&self) -> Option<CompletedTick> {
-        self.samples.last().map(|s| s.tick)
+        self.samples.back().map(|s| s.tick)
     }
 
     /// Inserts a snapshot sample in canonical ascending `tick` order, evicting the oldest entry
@@ -150,22 +151,22 @@ impl EntityInterpTrack {
         };
 
         // Fast path: strictly newer than current tail (99% of steady-state packets).
-        if let Some(last) = self.samples.last() {
+        if let Some(last) = self.samples.back() {
             if sanitized.tick > last.tick {
                 if self.samples.len() >= self.capacity {
-                    self.samples.remove(0);
+                    self.samples.pop_front();
                 }
-                self.samples.push(sanitized);
+                self.samples.push_back(sanitized);
                 return true;
             }
             if sanitized.tick == last.tick {
-                if let Some(slot) = self.samples.last_mut() {
+                if let Some(slot) = self.samples.back_mut() {
                     *slot = sanitized;
                 }
                 return true;
             }
         } else {
-            self.samples.push(sanitized);
+            self.samples.push_back(sanitized);
             return true;
         }
 
@@ -183,7 +184,7 @@ impl EntityInterpTrack {
             Err(0) if self.samples.len() >= self.capacity => false,
             Err(insert_at) => {
                 if self.samples.len() >= self.capacity {
-                    self.samples.remove(0);
+                    self.samples.pop_front();
                     let shifted = insert_at.saturating_sub(1);
                     self.samples.insert(shifted, sanitized);
                 } else {
@@ -197,15 +198,16 @@ impl EntityInterpTrack {
     /// Evaluates presentation transform at fractional authoritative render tick
     /// `(render_tick_whole + render_tick_frac)` with `dt_secs` tick duration.
     #[must_use]
-    pub fn sample_at(
+    pub fn sample(
         &self,
-        render_tick_whole: u64,
-        render_tick_frac: f32,
+        time: RenderTime,
         dt_secs: f32,
         config: &InterpConfig,
     ) -> Option<InterpOutput> {
-        let first = self.samples.first()?;
-        let last = self.samples.last()?;
+        let render_tick_whole = time.whole.get();
+        let render_tick_frac = time.fraction;
+        let first = self.samples.front()?;
+        let last = self.samples.back()?;
 
         let frac = if render_tick_frac.is_finite() {
             render_tick_frac.clamp(0.0, 0.999_999)
@@ -275,25 +277,16 @@ impl EntityInterpTrack {
                     extrapolating: false,
                 });
             }
-            let dt_total = ahead_ticks * f64::from(dt_secs);
-            let mut pos = [
-                last.position_f64[0] + f64::from(last.linear_velocity[0]) * dt_total,
-                last.position_f64[1] + f64::from(last.linear_velocity[1]) * dt_total,
-                last.position_f64[2] + f64::from(last.linear_velocity[2]) * dt_total,
-            ];
-            // Enforce MaxSmoothingDistance on extrapolated offset too so velocity spikes never fly away.
-            if config.max_smoothing_distance_m.is_finite()
-                && config.max_smoothing_distance_m >= 0.0
-                && dist_sq_f64(last.position_f64, pos)
-                    > config.max_smoothing_distance_m * config.max_smoothing_distance_m
-            {
-                pos = last.position_f64;
-                return Some(InterpOutput {
-                    position_f64: pos,
-                    rotation_quat: last.rotation_quat,
-                    snapped: true,
-                    extrapolating: false,
-                });
+            let mut dt_total = ahead_ticks * f64::from(dt_secs);
+            let velocity = last.linear_velocity.map(f64::from);
+            let speed = sqrt_f64(velocity.iter().map(|v| v * v).sum());
+            let limit = config.max_smoothing_distance_m;
+            if limit.is_finite() && limit >= 0. && speed * dt_total > limit {
+                dt_total = limit / speed;
+            }
+            let mut pos = last.position_f64;
+            for (component, v) in pos.iter_mut().zip(velocity) {
+                *component += dt_total * v;
             }
             return Some(InterpOutput {
                 position_f64: pos,
@@ -378,7 +371,7 @@ impl EntityInterpTrack {
 ///     position_f64: [100_002.0, 0.0, 0.0],
 ///     ..Default::default()
 /// });
-/// let mid = interp.sample_at(e, 13, 0.0, 1.0 / 60.0).unwrap();
+/// let mid = interp.sample(e, reelback_core::RenderTime{whole:CompletedTick(13),fraction:0.0}, 1.0 / 60.0).unwrap();
 /// assert!((mid.position_f64[0] - 100_001.0).abs() < 1e-9);
 /// ```
 #[derive(Debug, Default, Clone)]
@@ -430,20 +423,6 @@ impl SnapshotInterpolationBuffer {
             }
             ok
         }
-    }
-
-    /// Samples the smoothed presentation transform for `entity` at fractional authoritative render
-    /// time `(render_tick_whole + render_tick_frac)`.
-    #[must_use]
-    pub fn sample_at(
-        &self,
-        entity: EntityKey,
-        render_tick_whole: u64,
-        render_tick_frac: f32,
-        dt_secs: f32,
-    ) -> Option<InterpOutput> {
-        let track = self.tracks.get(&entity)?;
-        track.sample_at(render_tick_whole, render_tick_frac, dt_secs, &self.config)
     }
 
     /// Removes all retained samples for `entity` on despawn or AOI exit.
@@ -509,20 +488,6 @@ fn nlerp_shortest_path(a: [f32; 4], b: [f32; 4], alpha: f32) -> [f32; 4] {
     normalize_quat_or_identity(raw)
 }
 
-/// `#![no_std]` deterministic inverse square root using 3 Newton-Raphson iterations in `f64`
-/// (~1 ULP in `f32` across all ISAs without requiring `libm`/`std`).
-#[inline]
-fn inv_sqrt_f32(x: f32) -> f32 {
-    let xf = f64::from(x);
-    let i = 0x5fe6_eb50_c7b5_37a9u64.wrapping_sub(xf.to_bits() >> 1);
-    let mut y = f64::from_bits(i);
-    let half_x = 0.5 * xf;
-    y *= 1.5 - half_x * y * y;
-    y *= 1.5 - half_x * y * y;
-    y *= 1.5 - half_x * y * y;
-    y as f32
-}
-
 /// Fractional simulation time with an exact integer tick.
 #[must_use]
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -535,8 +500,10 @@ pub struct RenderTime {
 /// Anchors render time to an authoritative server tick and a monotonic host timestamp.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct InterpolationClock {
-    anchor: Option<(CompletedTick, crate::Timestamp)>,
+    anchor: Option<CompletedTick>,
     last: Option<crate::Timestamp>,
+    elapsed_us: u64,
+    observed: Option<(CompletedTick, crate::Timestamp)>,
     cursor: Option<RenderTime>,
 }
 impl InterpolationClock {
@@ -547,16 +514,21 @@ impl InterpolationClock {
     }
     /// Advances the observed head without rewinding the presentation cursor.
     pub fn observe(&mut self, tick: CompletedTick, now: crate::Timestamp) {
-        if self.anchor.is_none_or(|(old, _)| tick > old) {
-            let now = self.last.map_or(now, |last| now.max(last));
-            self.anchor = Some((tick, now));
-            self.last = Some(now);
+        if self.anchor.is_none() {
+            self.reset(tick, now);
+        } else if self
+            .observed
+            .is_none_or(|(old, stamp)| tick > old && now >= stamp)
+        {
+            self.observed = Some((tick, now));
         }
     }
     /// Replaces the anchor on a new timeline. The sample buffer applies its own delay.
     pub fn reset(&mut self, tick: CompletedTick, now: crate::Timestamp) {
         self.cursor = None;
-        self.anchor = Some((tick, now));
+        self.elapsed_us = 0;
+        self.observed = Some((tick, now));
+        self.anchor = Some(tick);
         self.last = Some(now);
     }
     /// Converts elapsed microseconds with integer arithmetic, ignoring backward time jumps.
@@ -565,10 +537,23 @@ impl InterpolationClock {
         now: crate::Timestamp,
         tick_duration_us: core::num::NonZeroU64,
     ) -> Option<RenderTime> {
-        let (tick, origin) = self.anchor?;
-        let now = now.max(self.last?);
-        let elapsed = now.saturating_sub(origin);
+        let tick = self.anchor?;
+        let now = now.max(self.last?).max(self.observed?.1);
         let dt = tick_duration_us.get();
+        let delta = now.saturating_sub(self.last?);
+        let (head, arrival) = self.observed?;
+        let target = (head.get() - tick.get())
+            .saturating_mul(dt)
+            .saturating_add(now.saturating_sub(arrival));
+        let nominal = self.elapsed_us.saturating_add(delta);
+        // Spread phase error over eight updates, with at most 5% rate change.
+        let slew = (target.abs_diff(nominal) / 8).min(delta / 20);
+        let elapsed = if target > nominal {
+            nominal.saturating_add(slew)
+        } else {
+            nominal.saturating_sub(slew)
+        };
+        self.elapsed_us = elapsed;
         let whole = CompletedTick(tick.get().checked_add(elapsed / dt)?);
         self.last = Some(now);
         let time = RenderTime {
@@ -596,6 +581,8 @@ impl SnapshotInterpolationBuffer {
         time: RenderTime,
         tick_dt_secs: f32,
     ) -> Option<InterpOutput> {
-        self.sample_at(entity, time.whole.get(), time.fraction, tick_dt_secs)
+        self.tracks
+            .get(&entity)?
+            .sample(time, tick_dt_secs, &self.config)
     }
 }

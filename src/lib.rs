@@ -132,18 +132,17 @@ pub use reelback_core::fallback::{
     ReconnectPolicy,
 };
 pub use reelback_core::{
-    AppMessage, AppMessageError, AuthoritativeDigest, AuthoritativeEffectPolicy,
-    AuthoritativeEffects, AuthoritativePatch, BULK_CHUNK_HEADER_BYTES, BulkChunkConfig,
-    BulkChunkSender, BulkError, BulkReassembler, ClientEventRef, ClosureAuthoritativePatch,
-    CompletedBulkTransfer, ComponentUpdate, ConfirmationCut, ConfirmationCutEntry,
-    ConfirmationCutPlan, CorrectionOutcome, CorrectionPlan, DistanceSendRatePolicy, DriverKey,
-    EffectfulBackend, EgressBudgetConfig, EgressBudgetStatus, EntityKey, EntityMap, EntityMapError,
-    EntityResolver, InputAckPolicy, InputSubmitError, InterpolationClock, PredictedSpawns,
-    ReassemblyBudget, ReconcileSample, RemoteInputError, RenderTime, ReplayRecordRef, SessionError,
+    AppMessage, AppMessageError, AuthoritativeDigest, AuthoritativeEffects, AuthoritativeSession,
+    BULK_CHUNK_HEADER_BYTES, BulkChunkSender, BulkError, BulkReassembler, BulkReassemblerConfig,
+    BulkSenderConfig, ClientEventRef, CompletedBulkTransfer, ComponentUpdate, ConfirmationCut,
+    ConfirmationCutEntry, ConfirmationCutPlan, CorrectionOutcome, CorrectionPlan,
+    DeterministicSession, DigestKind, DistanceSendRatePolicy, DriverKey, EffectReconcile,
+    EgressBudgetConfig, EgressBudgetStatus, EntityKey, EntityMap, EntityMapError, EntityResolver,
+    InputAckPolicy, InputSubmitError, InterpolationClock, PredictedSpawns, ReassemblyBudget,
+    ReconcileSample, RemoteInputError, RenderTime, ReplayRecordRef, ResyncReason, SessionError,
     SimulationPass, SpatialGridConfig, SpatialGridError, SpatialGridInterest, SpatialPos,
     SpawnError, SpawnKey, StepContext, WIRE_TAG_CONFIRMATION_CUT, WIRE_TAG_SCOPE_EPOCH,
-    WIRE_TAG_STATE_BATCH_WITH_INPUT_ACK, decode_typed_app_message, encode_bulk_chunks,
-    patch_clearing_effects, patch_keeping_effects,
+    WIRE_TAG_STATE_BATCH_WITH_INPUT_ACK, decode_typed_app_message,
 };
 pub use reelback_wire as wire;
 pub use reelback_wire::ReplicatedEnum;
@@ -185,10 +184,9 @@ pub mod prelude {
 }
 
 use reelback_core::{
-    ClientRoomConfig, ClockDilationController, DesyncPolicy, DualRadiusInterest,
-    InputDelayController, InterpConfig, PeerId, PeerInputBufferConfig, ReconcileThresholds,
-    RelayAuthorityTable, RelayConfig, RelayError, RollbackConfig, ServerRoomConfig,
-    SessionConfigError, SessionMode, SmoothingAction,
+    ClientRoomConfig, ClockDilationConfig, DesyncPolicy, DualRadiusInterest, InputDelayConfig,
+    InterpConfig, PeerId, PeerInputBufferConfig, ReconcileThresholds, RelayAuthorityTable,
+    RelayConfig, RelayError, RollbackConfig, ServerRoomConfig, SessionConfigError, SmoothingAction,
 };
 
 /// Opinionated preset bundle encapsulating recommended Reelback defaults (ADR-0006).
@@ -197,12 +195,15 @@ use reelback_core::{
 /// ring capacities, hysteresis radii, and reconciliation thresholds.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RoomPreset {
+    /// Seed passed to session initialization for this match.
+    pub match_seed: u64,
+    authoritative: bool,
     /// Rollback/session configuration (call [`Self::validate`] after customizing fields).
     pub rollback: RollbackConfig,
     /// Loop 2 bounded anti-oscillation clock dilation controller.
-    pub clock: ClockDilationController,
+    pub clock: ClockDilationConfig,
     /// Loop 3 slow hysteresis-gated discrete input delay controller.
-    pub delay: InputDelayController,
+    pub delay: InputDelayConfig,
     /// Mode B three-zone reconciliation thresholds.
     pub reconcile: ReconcileThresholds,
     /// Dual-radius AOI hysteresis policy (`exit >= 1.25 * enter`).
@@ -219,8 +220,9 @@ impl RoomPreset {
     #[must_use]
     pub const fn authoritative_action(match_seed: u64) -> Self {
         Self {
+            match_seed,
+            authoritative: true,
             rollback: RollbackConfig {
-                mode: SessionMode::AuthoritativeState,
                 player_count: 1,
                 local_player: 0,
                 max_prediction: 12,
@@ -229,12 +231,12 @@ impl RoomPreset {
                 snapshot_capacity: 16,
                 input_capacity: 32,
                 settled_log_capacity: 128,
-                digest_interval: 1,
-                match_seed,
+                digest_interval: ::core::num::NonZeroU32::new(1),
+
                 desync_policy: DesyncPolicy::DetectAndReport,
             },
-            clock: ClockDilationController::new(),
-            delay: InputDelayController::new(0, 2, 0),
+            clock: ClockDilationConfig::new(),
+            delay: InputDelayConfig::new(0, 2, 0),
             reconcile: ReconcileThresholds {
                 deadband_pos_m: 0.005,
                 deadband_rot_rad: 0.01,
@@ -257,8 +259,9 @@ impl RoomPreset {
         match_seed: u64,
     ) -> Result<Self, SessionConfigError> {
         let preset = Self {
+            match_seed,
+            authoritative: false,
             rollback: RollbackConfig {
-                mode: SessionMode::DeterministicRollback,
                 player_count,
                 local_player,
                 max_prediction: 10,
@@ -267,12 +270,12 @@ impl RoomPreset {
                 snapshot_capacity: 16,
                 input_capacity: 32,
                 settled_log_capacity: 256,
-                digest_interval: 1,
-                match_seed,
+                digest_interval: ::core::num::NonZeroU32::new(1),
+
                 desync_policy: DesyncPolicy::TriggerResync,
             },
-            clock: ClockDilationController::new(),
-            delay: InputDelayController::new(1, 6, 2),
+            clock: ClockDilationConfig::new(),
+            delay: InputDelayConfig::new(1, 6, 2),
             reconcile: ReconcileThresholds {
                 deadband_pos_m: 0.0,
                 deadband_rot_rad: 0.0,
@@ -310,14 +313,14 @@ impl RoomPreset {
     /// for Mode B).
     #[must_use]
     pub fn client_room_config(&self) -> ClientRoomConfig {
-        let interp = match self.rollback.mode {
-            SessionMode::DeterministicRollback => InterpConfig {
+        let interp = match self.authoritative {
+            false => InterpConfig {
                 interpolation_delay_ticks: 0,
                 smoothing_action: SmoothingAction::Clamp,
                 max_smoothing_distance_m: 4.0,
                 ring_capacity: 16,
             },
-            SessionMode::AuthoritativeState | SessionMode::SharedRelayAuthority => InterpConfig {
+            true => InterpConfig {
                 interpolation_delay_ticks: 2,
                 smoothing_action: SmoothingAction::InterpolateAndExtrapolate {
                     max_extrapolation_ticks: 2,
@@ -336,8 +339,8 @@ impl RoomPreset {
 
     /// Validates all cross-field invariants on this preset before constructing a session:
     /// - `RollbackConfig` capacities, player bounds, mode, and delay limits
-    /// - `InputDelayController` alignment with `RollbackConfig` delay bounds
-    /// - `ClockDilationController` sane speed/slew/deadband bounds
+    /// - `InputDelayConfig` alignment with `RollbackConfig` delay bounds
+    /// - `ClockDilationConfig` sane speed/slew/deadband bounds
     /// - `DualRadiusInterest` hysteresis ratio (`exit >= 1.25 * enter`)
     /// - `ReconcileThresholds` finite non-negative ordered thresholds
     pub fn validate(&self) -> Result<(), SessionConfigError> {
@@ -346,21 +349,10 @@ impl RoomPreset {
         if self.desired_input_redundancy == 0 {
             return Err(SessionConfigError::InvalidPresetConstraint);
         }
-        if self.delay.min_delay > self.delay.current_delay()
-            || self.delay.min_delay > self.delay.max_delay
-            || self.delay.max_delay != self.rollback.max_input_delay
-            || self.delay.current_delay() != self.rollback.initial_input_delay
-            || self.delay.up_hysteresis_windows == 0
-            || self.delay.down_hysteresis_windows == 0
-        {
-            return Err(SessionConfigError::InvalidPresetConstraint);
-        }
-        if self.clock.min_speed_permille == 0
-            || self.clock.min_speed_permille > 1000
-            || self.clock.max_speed_permille < 1000
-            || self.clock.max_slew_per_step == 0
-            || self.clock.deadband_milli_ticks < 0
-            || self.clock.required_streak == 0
+        self.clock.validate()?;
+        self.delay.validate()?;
+        if self.delay.max_delay != self.rollback.max_input_delay
+            || self.delay.initial_delay != self.rollback.initial_input_delay
         {
             return Err(SessionConfigError::InvalidPresetConstraint);
         }

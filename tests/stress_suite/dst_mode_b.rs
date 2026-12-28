@@ -582,7 +582,16 @@ fn dst_mode_b_sleeping_stack_zero_wake_oracle() {
         keys.push(key);
     }
     for t in 0..240u64 {
-        host.step(BeforeFrame(t), &[]).unwrap();
+        host.step(
+            BeforeFrame(t),
+            &[],
+            &mut reelback::core::StepContext::new(
+                BeforeFrame(t),
+                reelback::core::SimulationPass::Live,
+                &mut Default::default(),
+            ),
+        )
+        .unwrap();
     }
     for &k in &keys {
         let id = host.body_id(k).unwrap();
@@ -616,6 +625,15 @@ fn dst_mode_b_sleeping_stack_zero_wake_oracle() {
                 "sleeping body {k:?} woke unexpectedly on tick {t}"
             );
         }
-        host.step(BeforeFrame(240 + t), &[]).unwrap();
+        host.step(
+            BeforeFrame(240 + t),
+            &[],
+            &mut reelback::core::StepContext::new(
+                BeforeFrame(240 + t),
+                reelback::core::SimulationPass::Live,
+                &mut Default::default(),
+            ),
+        )
+        .unwrap();
     }
 }

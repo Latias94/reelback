@@ -15,14 +15,13 @@ use baryx_3d::{
 };
 use reelback::core::{
     BeforeFrame, ClientRoom, ClientRoomConfig, CompletedTick, DecodedRecordAction, DesyncPolicy,
-    EntityKey, FastAckMessage, InMemoryConfig, InMemoryServerDriver, InterpConfig,
-    InterpTransformSample, MtuStateDatagramPacker, NetworkEntityId, NonDestructiveOutcome,
-    NonDestructiveReconcile, NoopTelemetrySink, PeerId, PeerReplicationState, PollBudget,
-    PriorityAccumulator, PriorityCandidate, ReconcileKinematics, RecordApplyOutcome,
-    RepeatLastInputPredictor, RollbackBackend, RollbackConfig, RollbackSession, ScopedEntities,
-    SequentialAuthHook, ServerRoom, ServerRoomConfig, SessionMode, ShadowTable,
-    SnapshotInterpolationBuffer, StateBatchDecodeScratch, StateBatchSink, Timestamp,
-    decode_state_batch_datagram,
+    DeterministicSession, EntityKey, FastAckMessage, InMemoryConfig, InMemoryServerDriver,
+    InterpConfig, InterpTransformSample, MtuStateDatagramPacker, NetworkEntityId,
+    NonDestructiveOutcome, NonDestructiveReconcile, NoopTelemetrySink, PeerId,
+    PeerReplicationState, PollBudget, PriorityAccumulator, PriorityCandidate, ReconcileKinematics,
+    RecordApplyOutcome, RepeatLastInputPredictor, RollbackBackend, RollbackConfig, ScopedEntities,
+    SequentialAuthHook, ServerRoom, ServerRoomConfig, ShadowTable, SnapshotInterpolationBuffer,
+    StateBatchDecodeScratch, StateBatchSink, Timestamp, decode_state_batch_datagram,
 };
 use reelback::wire::{
     BitReader, BitWriter, BudgetTracker, ComponentSchema, DecodeBudget, DyadicAxisConfig,
@@ -342,7 +341,16 @@ fn check_baryx3d_warm_cow_and_sleeping_reconcile_zero_alloc() {
 
     // Settle all bodies into sleep first so sleeping reconcile can also be verified.
     for t in 0..240u64 {
-        host.step(BeforeFrame(t), &[0]).unwrap();
+        host.step(
+            BeforeFrame(t),
+            &[0],
+            &mut reelback::core::StepContext::new(
+                BeforeFrame(t),
+                reelback::core::SimulationPass::Live,
+                &mut Default::default(),
+            ),
+        )
+        .unwrap();
     }
     let sleep_key = keys[0];
     let sleep_id = host.body_id(sleep_key).unwrap();
@@ -701,7 +709,16 @@ fn check_m4_priority_packer_decode_and_interp_zero_alloc() {
                         ..Default::default()
                     }
                 ));
-                let _ = interp.sample_at(e, tick + 1, 0.5, 1.0 / 60.0).unwrap();
+                let _ = interp
+                    .sample(
+                        e,
+                        reelback::core::RenderTime {
+                            whole: reelback::core::CompletedTick(tick + 1),
+                            fraction: 0.5,
+                        },
+                        1.0 / 60.0,
+                    )
+                    .unwrap();
             }
         }
     });
@@ -719,6 +736,7 @@ fn check_rollback_session_warm_advance_and_reconcile_alloc_budget() {
         acc: i64,
     }
     impl RollbackBackend for ScalarBackend {
+        type Effect = ();
         type Snapshot = (BeforeFrame, i64);
         type Input = i32;
         type Error = ();
@@ -735,7 +753,12 @@ fn check_rollback_session_warm_advance_and_reconcile_alloc_budget() {
             self.acc = snapshot.1;
             Ok(())
         }
-        fn step(&mut self, frame: BeforeFrame, inputs: &[Self::Input]) -> Result<(), Self::Error> {
+        fn step(
+            &mut self,
+            frame: BeforeFrame,
+            inputs: &[Self::Input],
+            _: &mut reelback::core::StepContext<'_, ()>,
+        ) -> Result<(), Self::Error> {
             self.frame = BeforeFrame(frame.get() + 1);
             for &x in inputs {
                 self.acc = self.acc.wrapping_add(i64::from(x));
@@ -750,7 +773,6 @@ fn check_rollback_session_warm_advance_and_reconcile_alloc_budget() {
     }
 
     let cfg = RollbackConfig {
-        mode: SessionMode::DeterministicRollback,
         player_count: 2,
         local_player: 0,
         max_prediction: 8,
@@ -759,16 +781,16 @@ fn check_rollback_session_warm_advance_and_reconcile_alloc_budget() {
         snapshot_capacity: 12,
         input_capacity: 24,
         settled_log_capacity: 128,
-        digest_interval: 1,
-        match_seed: 0xA110_C001,
+        digest_interval: ::core::num::NonZeroU32::new(1),
         desync_policy: DesyncPolicy::DetectAndReport,
     };
     let mut host = ScalarBackend {
         frame: BeforeFrame(0),
         acc: 0,
     };
-    let mut sess: RollbackSession<(BeforeFrame, i64), i32> = RollbackSession::new(cfg, 0).unwrap();
-    sess.initialize_from_host(&mut host).unwrap();
+    let mut sess: DeterministicSession<(BeforeFrame, i64), i32> =
+        DeterministicSession::new(cfg, 0).unwrap();
+    sess.initialize(&mut host, 0xA110_C001).unwrap();
     let pred = RepeatLastInputPredictor;
     let mut sink = NoopTelemetrySink;
 
@@ -776,7 +798,8 @@ fn check_rollback_session_warm_advance_and_reconcile_alloc_budget() {
     for t in 0..16u64 {
         sess.submit_local_input(1).unwrap();
         if t >= 3 {
-            sess.receive_remote_input(1, BeforeFrame(t - 3), if t % 2 == 0 { 5 } else { -3 });
+            let _ =
+                sess.receive_remote_input(1, BeforeFrame(t - 3), if t % 2 == 0 { 5 } else { -3 });
         }
         sess.execute_advance(&mut host, &pred, &mut sink).unwrap();
     }
@@ -784,14 +807,15 @@ fn check_rollback_session_warm_advance_and_reconcile_alloc_budget() {
     let (_, allocs, bytes) = measure_allocs(|| {
         for t in 16..40u64 {
             sess.submit_local_input((t & 7) as i32).unwrap();
-            sess.receive_remote_input(1, BeforeFrame(t - 3), if t % 2 == 0 { 7 } else { -2 });
+            let _ =
+                sess.receive_remote_input(1, BeforeFrame(t - 3), if t % 2 == 0 { 7 } else { -2 });
             sess.execute_advance(&mut host, &pred, &mut sink).unwrap();
         }
     });
-    // Bounded steady-state budget (BTreeMap node reuse + reused staging Vecs -> <= 4 allocs/tick).
-    assert!(
-        allocs <= 96,
-        "warm RollbackSession advance+reconcile exceeded allocation budget (saw {allocs} allocs, {bytes} bytes over 24 rollback ticks)"
+    assert_eq!(
+        (allocs, bytes),
+        (0, 0),
+        "warm rollback and advance must reuse all buffers"
     );
 }
 
@@ -947,6 +971,7 @@ fn all_hot_paths_are_zero_allocation() {
     check_m4_priority_packer_decode_and_interp_zero_alloc();
     check_baryx3d_warm_cow_and_sleeping_reconcile_zero_alloc();
     check_rollback_session_warm_advance_and_reconcile_alloc_budget();
+    check_confirmed_effect_drain();
     check_room_warm_empty_poll_and_tick_alloc_budget(None);
     check_room_warm_empty_poll_and_tick_alloc_budget(Some(
         reelback::EgressBudgetConfig::cloud_wan(2_000_000),
@@ -958,7 +983,7 @@ fn check_borrowed_history_and_replay() {
         InputBundleLimits, PeerInputAckState, ReplayPlayer, ReplayRecorder, TransportDriver,
         pack_adaptive_input_bundle_into,
     };
-    let mut recorder = ReplayRecorder::new(42, 60, [1; 32], 8192);
+    let mut recorder = ReplayRecorder::new(42, 60, [1; 32], 8192).unwrap();
     recorder.record_keyframe(0, [2; 4096]).unwrap();
     recorder.record_input(1, 0, [3; 128]).unwrap();
     let (bytes, count, _) = measure_allocs(|| recorder.into_bytes().unwrap());
@@ -969,7 +994,7 @@ fn check_borrowed_history_and_replay() {
     let (_, count, _) = measure_allocs(|| {
         let (_, _, key) = player.seek_keyframe_at_or_before(1).unwrap();
         assert!(data.contains(&key.as_ptr()));
-        assert_eq!(player.records_ref_in_tick_range(0, 1).count(), 2);
+        assert_eq!(player.records_in_tick_range(0, 1).count(), 2);
         assert_eq!(player.record_ref(1).unwrap().tick(), 1);
     });
     assert_eq!(count, 0);
@@ -990,13 +1015,34 @@ fn check_borrowed_history_and_replay() {
             InputBundleLimits {
                 desired_redundancy: 4,
                 max_payload_bytes: 1200,
-                per_frame_bytes: 14,
                 header_bytes: 3,
             },
+            |_| 14,
             &mut scratch,
         );
         assert_eq!(scratch.len(), 4);
-        assert_eq!(scratch.last().unwrap().1.0, 15);
+        assert_eq!(history[scratch.last().unwrap()].0, 15);
     });
     assert_eq!(count, 0);
+}
+
+fn check_confirmed_effect_drain() {
+    let mut effects = reelback::core::ConfirmedEffectQueue::new();
+    let source = EntityKey::new(NetworkEntityId::new(1).unwrap(), 0);
+    for ordinal in 0..128 {
+        effects.emit_live(
+            reelback::core::EffectId {
+                frame: BeforeFrame(2),
+                source,
+                ordinal,
+            },
+            ordinal,
+        );
+    }
+    let (_, count, bytes) = measure_allocs(|| {
+        assert_eq!(effects.drain_confirmed(CompletedTick(1)).count(), 0);
+        assert_eq!(effects.drain_confirmed(CompletedTick(2)).take(4).count(), 4);
+        assert_eq!(effects.drain_confirmed(CompletedTick(2)).count(), 124);
+    });
+    assert_eq!((count, bytes), (0, 0));
 }

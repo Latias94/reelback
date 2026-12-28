@@ -1,6 +1,6 @@
 //! Transactional `ConfirmedEffectQueue`, `ChecksumBasis`, and settled BLAKE3 `SettledPrefixLog`.
 
-use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
+use alloc::collections::{BTreeMap, VecDeque};
 use alloc::vec::Vec;
 
 use crate::identity::EffectId;
@@ -29,11 +29,6 @@ impl<E> AuthoritativeEffects<'_, E> {
             .retain(|id, _| id.frame.get() != self.tick.get());
     }
 
-    /// Clears all effects at the patched tick, across all sources.
-    pub fn clear_tick(&mut self) {
-        self.clear();
-    }
-
     /// Cancels one predicted effect.
     pub fn remove(&mut self, source: crate::EntityKey, ordinal: u16) {
         self.queue.pending.remove(&self.id(source, ordinal));
@@ -49,13 +44,11 @@ impl<E> AuthoritativeEffects<'_, E> {
     }
 }
 
-/// Transactional side-effect deduplication queue safe against mid-rollback aborts and bounded
-/// against unbounded `delivered` memory growth (ADR-0004).
+/// Transactional effects keyed by frame, source and ordinal. A confirmed frame
+/// is immutable, so a single inclusive watermark suffices to reject duplicates.
 #[derive(Debug, Clone)]
 pub struct ConfirmedEffectQueue<E> {
-    pub(super) recorded: bool,
     delivered_through: Option<CompletedTick>,
-    delivered_boundary: BTreeSet<EffectId>,
     pending: BTreeMap<EffectId, E>,
     staged: Vec<(EffectId, E)>,
 }
@@ -71,37 +64,26 @@ impl<E> ConfirmedEffectQueue<E> {
     #[must_use]
     pub const fn new() -> Self {
         Self {
-            recorded: false,
             delivered_through: None,
-            delivered_boundary: BTreeSet::new(),
             pending: BTreeMap::new(),
             staged: Vec::new(),
         }
     }
 
     fn is_already_delivered(&self, id: EffectId) -> bool {
-        if let Some(through) = self.delivered_through {
-            if id.frame.get() < through.get() {
-                return true;
-            }
-            if id.frame.get() == through.get() {
-                return self.delivered_boundary.contains(&id);
-            }
-        }
-        false
+        self.delivered_through
+            .is_some_and(|t| id.frame.get() <= t.get())
     }
 
     /// Records a speculative effect during live advance (deduplicated against delivered watermark).
     pub fn emit_live(&mut self, id: EffectId, effect: E) {
         if !self.is_already_delivered(id) {
-            self.recorded = true;
             self.pending.insert(id, effect);
         }
     }
 
     /// Stages an effect emitted during a transactional rollback replay without mutating `pending`.
     pub fn stage_replay(&mut self, id: EffectId, effect: E) {
-        self.recorded = true;
         self.staged.push((id, effect));
     }
 
@@ -111,79 +93,46 @@ impl<E> ConfirmedEffectQueue<E> {
         self.publish_staged();
     }
     pub(super) fn publish_staged(&mut self) {
-        let mut staged = core::mem::take(&mut self.staged);
-        for (id, eff) in staged.drain(..) {
-            if !self.is_already_delivered(id) {
+        for (id, eff) in self.staged.drain(..) {
+            if self
+                .delivered_through
+                .is_none_or(|t| id.frame.get() > t.get())
+            {
                 self.pending.insert(id, eff);
             }
         }
-        self.staged = staged;
     }
-
     /// Discards staged replay effects on abort, preserving pre-plan `pending` and delivered watermark.
     pub fn discard_staged(&mut self) {
         self.staged.clear();
     }
 
-    /// Drains all confirmed effects whose `frame <= committed`, advancing the watermark and keeping
-    /// delivered tracking bounded strictly to the current `committed` tick boundary.
-    pub fn drain_confirmed(&mut self, committed: CompletedTick) -> Vec<(EffectId, E)> {
-        if self.delivered_through.is_none_or(|cur| committed > cur) {
-            self.delivered_through = Some(committed);
-            self.delivered_boundary
-                .retain(|id| id.frame.get() == committed.get());
-        }
-        let mut ready = Vec::new();
-        let next_pending = match committed.next_before() {
-            Some(next_frame) => {
-                let split_key = EffectId {
-                    frame: next_frame,
-                    source: crate::identity::EntityKey::new(
-                        crate::identity::NetworkEntityId(core::num::NonZeroU64::MIN),
-                        0,
-                    ),
-                    ordinal: 0,
-                };
-                self.pending.split_off(&split_key)
+    /// Seal all frames through the committed tick and pop their effects in ID order.
+    /// Stopping early leaves the unconsumed effects available for the next drain.
+    pub fn drain_confirmed(
+        &mut self,
+        committed: CompletedTick,
+    ) -> impl Iterator<Item = (EffectId, E)> {
+        self.delivered_through = self.delivered_through.max(Some(committed));
+        core::iter::from_fn(move || {
+            let (&id, _) = self.pending.first_key_value()?;
+            if id.frame.get() > committed.get() {
+                return None;
             }
-            None => BTreeMap::new(),
-        };
-        let due = core::mem::replace(&mut self.pending, next_pending);
-        for (id, eff) in due {
-            if id.frame.get() <= committed.get() {
-                if id.frame.get() == committed.get() {
-                    if self.delivered_boundary.insert(id) {
-                        ready.push((id, eff));
-                    }
-                } else {
-                    ready.push((id, eff));
-                }
-            } else {
-                self.pending.insert(id, eff);
-            }
-        }
-        ready
+            self.pending.pop_first()
+        })
     }
 
-    /// Number of unconfirmed pending effects.
+    /// Number of pending effects, including unconsumed confirmed effects.
     #[inline]
     #[must_use]
     pub fn pending_len(&self) -> usize {
         self.pending.len()
     }
 
-    /// Number of delivered IDs retained at the current committed watermark boundary (always bounded).
-    #[inline]
-    #[must_use]
-    pub fn delivered_boundary_len(&self) -> usize {
-        self.delivered_boundary.len()
-    }
-
     /// Resets pending, staged, and delivered queues (e.g. on a brand-new checkpoint epoch hard reset).
     pub fn reset_all(&mut self) {
-        self.recorded = false;
         self.delivered_through = None;
-        self.delivered_boundary.clear();
         self.pending.clear();
         self.staged.clear();
     }
@@ -192,20 +141,6 @@ impl<E> ConfirmedEffectQueue<E> {
         self.staged.clear();
         self.pending
             .retain(|id, _| confirmed.is_some_and(|t| id.frame.get() <= t.get()));
-    }
-    /// Discards unconfirmed pending/staged effects while advancing or preserving the delivered
-    /// watermark across a forward same-epoch checkpoint catch-up so already-delivered irreversible
-    /// side effects are never re-emitted.
-    pub fn advance_watermark_reset_pending(&mut self, through: Option<CompletedTick>) {
-        self.pending.clear();
-        self.staged.clear();
-        if let Some(t) = through
-            && self.delivered_through.is_none_or(|cur| t > cur)
-        {
-            self.delivered_through = Some(t);
-            self.delivered_boundary
-                .retain(|id| id.frame.get() == t.get());
-        }
     }
 }
 

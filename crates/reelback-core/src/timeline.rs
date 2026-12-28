@@ -117,16 +117,32 @@ impl Timestamp {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct VerificationFrontier {
     /// Latest tick for which raw authoritative data was received.
-    pub received: Option<CompletedTick>,
+    received: Option<CompletedTick>,
     /// Latest tick whose dependencies and baseline deltas materialized completely.
-    pub materialized: Option<CompletedTick>,
+    materialized: Option<CompletedTick>,
     /// Latest tick reconciled against local simulation state.
-    pub reconciled: Option<CompletedTick>,
+    reconciled: Option<CompletedTick>,
     /// Irreversible committed tick safe for external side effects and quarantine reclaim.
-    pub committed: Option<CompletedTick>,
+    committed: Option<CompletedTick>,
 }
 
 impl VerificationFrontier {
+    /// Highest tick received.
+    pub const fn received(&self) -> Option<CompletedTick> {
+        self.received
+    }
+    /// Highest tick reconciled.
+    pub const fn reconciled(&self) -> Option<CompletedTick> {
+        self.reconciled
+    }
+    /// Highest tick fully materialized.
+    pub const fn materialized(&self) -> Option<CompletedTick> {
+        self.materialized
+    }
+    /// Irreversible tick safe for external effects.
+    pub const fn committed(&self) -> Option<CompletedTick> {
+        self.committed
+    }
     /// Monotonically advances `received`.
     pub fn mark_received(&mut self, tick: CompletedTick) {
         if self.received.is_none_or(|cur| tick > cur) {
@@ -232,7 +248,7 @@ impl RttEstimator {
 ///
 /// Prevents alternating jitter noise from triggering speedup/slowdown oscillation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ClockDilationController {
+pub struct ClockDilationConfig {
     /// Minimum speed in per-mille (default `980` = `0.98x`).
     pub min_speed_permille: u16,
     /// Maximum speed in per-mille (default `1020` = `1.02x`).
@@ -243,18 +259,23 @@ pub struct ClockDilationController {
     pub deadband_milli_ticks: i32,
     /// Consecutive same-sign samples required before accelerating/decelerating.
     pub required_streak: u8,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Live speed, direction and hysteresis for the fast clock loop.
+pub struct ClockDilationController {
+    config: ClockDilationConfig,
     current_speed_permille: u16,
     last_sign: i8,
     same_sign_streak: u8,
 }
 
-impl Default for ClockDilationController {
+impl Default for ClockDilationConfig {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl ClockDilationController {
+impl ClockDilationConfig {
     /// Creates a clock dilation controller with recommended anti-oscillation defaults (`±2%`, streak `3`).
     #[must_use]
     pub const fn new() -> Self {
@@ -264,10 +285,46 @@ impl ClockDilationController {
             max_slew_per_step: 2,
             deadband_milli_ticks: 250,
             required_streak: 3,
+        }
+    }
+    /// Check the speed range, deadband and slew constraints.
+    pub fn validate(&self) -> Result<(), crate::SessionConfigError> {
+        if self.min_speed_permille == 0
+            || self.min_speed_permille > 1000
+            || self.max_speed_permille < 1000
+            || self.max_slew_per_step == 0
+            || self.deadband_milli_ticks < 0
+            || self.required_streak == 0
+        {
+            return Err(crate::SessionConfigError::InvalidPresetConstraint);
+        }
+        Ok(())
+    }
+}
+impl Default for ClockDilationController {
+    fn default() -> Self {
+        Self {
+            config: ClockDilationConfig::default(),
             current_speed_permille: 1000,
             last_sign: 0,
             same_sign_streak: 0,
         }
+    }
+}
+impl ClockDilationController {
+    /// Validated settings driving this clock.
+    pub const fn config(&self) -> ClockDilationConfig {
+        self.config
+    }
+    /// Start at normal speed with a validated configuration.
+    pub fn new(config: ClockDilationConfig) -> Result<Self, crate::SessionConfigError> {
+        config.validate()?;
+        Ok(Self {
+            config,
+            current_speed_permille: 1000,
+            last_sign: 0,
+            same_sign_streak: 0,
+        })
     }
 
     /// Current speed multiplier in per-mille (`1000` = `1.000x`).
@@ -281,7 +338,7 @@ impl ClockDilationController {
     ///
     /// Alternating error signs immediately reset the streak and prevent oscillation.
     pub fn update(&mut self, tick_error_milli: i32) -> u16 {
-        let deadband = self.deadband_milli_ticks.saturating_abs();
+        let deadband = self.config.deadband_milli_ticks.saturating_abs();
         let sign = if tick_error_milli > deadband {
             1
         } else if tick_error_milli < deadband.saturating_neg() {
@@ -304,18 +361,17 @@ impl ClockDilationController {
         } else {
             self.same_sign_streak.saturating_add(1)
         };
-        if self.same_sign_streak < self.required_streak {
+        if self.same_sign_streak < self.config.required_streak {
             if changed {
                 self.slew_toward(1000);
             }
             return self.current_speed_permille;
         }
 
-        let (lo_speed, hi_speed) = if self.min_speed_permille <= self.max_speed_permille {
-            (self.min_speed_permille, self.max_speed_permille)
-        } else {
-            (self.max_speed_permille, self.min_speed_permille)
-        };
+        let (lo_speed, hi_speed) = (
+            self.config.min_speed_permille,
+            self.config.max_speed_permille,
+        );
         // Proportional target clamped to [lo_speed, hi_speed] (1000 milli-ticks => ±10 permille).
         let delta =
             (tick_error_milli / 100).clamp(i32::from(lo_speed) - 1000, i32::from(hi_speed) - 1000);
@@ -326,7 +382,7 @@ impl ClockDilationController {
 
     fn slew_toward(&mut self, target: u16) {
         let cur = self.current_speed_permille;
-        let step = self.max_slew_per_step.max(1);
+        let step = self.config.max_slew_per_step.max(1);
         self.current_speed_permille = if target > cur {
             cur.saturating_add(step).min(target)
         } else {
@@ -337,7 +393,7 @@ impl ClockDilationController {
 
 /// Loop 3 — Slow, hysteresis-gated discrete input-delay controller decoupled from fast RTT jitter.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct InputDelayController {
+pub struct InputDelayConfig {
     /// Minimum permitted discrete input delay in ticks.
     pub min_delay: u8,
     /// Maximum permitted discrete input delay in ticks.
@@ -346,33 +402,74 @@ pub struct InputDelayController {
     pub up_hysteresis_windows: u8,
     /// Sustained calm windows required to recommend decreasing delay.
     pub down_hysteresis_windows: u8,
+    /// Delay at the beginning of a match.
+    pub initial_delay: u8,
+    /// Late input rate in per mille triggering pressure.
+    pub pressure_late_permille: u16,
+    /// Consecutive losses triggering pressure.
+    pub pressure_loss_run: u16,
+    /// Highest late rate permitting a delay reduction.
+    pub calm_late_permille: u16,
+    /// Largest loss run permitting a delay reduction.
+    pub calm_loss_run: u16,
+}
+impl Default for InputDelayConfig {
+    fn default() -> Self {
+        Self::new(0, 4, 1)
+    }
+}
+impl InputDelayConfig {
+    /// Configure delay bounds with the default pressure and hysteresis thresholds.
+    pub const fn new(min_delay: u8, max_delay: u8, initial_delay: u8) -> Self {
+        Self {
+            min_delay,
+            max_delay,
+            initial_delay,
+            up_hysteresis_windows: 3,
+            down_hysteresis_windows: 12,
+            pressure_late_permille: 50,
+            pressure_loss_run: 3,
+            calm_late_permille: 5,
+            calm_loss_run: 1,
+        }
+    }
+    /// Check delay bounds and separation of pressure and calm thresholds.
+    pub fn validate(&self) -> Result<(), crate::SessionConfigError> {
+        if !(self.min_delay..=self.max_delay).contains(&self.initial_delay)
+            || self.up_hysteresis_windows == 0
+            || self.down_hysteresis_windows == 0
+            || self.pressure_late_permille > 1000
+            || self.calm_late_permille >= self.pressure_late_permille
+            || self.calm_loss_run >= self.pressure_loss_run
+        {
+            return Err(crate::SessionConfigError::InvalidPresetConstraint);
+        }
+        Ok(())
+    }
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Live delay and hysteresis counters for the slow control loop.
+pub struct InputDelayController {
+    config: InputDelayConfig,
     current_delay: u8,
     high_pressure_streak: u8,
     calm_streak: u8,
 }
-
 impl InputDelayController {
-    /// Creates a delay controller starting at `initial_delay` clamped to `[min_delay, max_delay]`.
-    #[must_use]
-    pub const fn new(min_delay: u8, max_delay: u8, initial_delay: u8) -> Self {
-        let clamped = if initial_delay < min_delay {
-            min_delay
-        } else if initial_delay > max_delay {
-            max_delay
-        } else {
-            initial_delay
-        };
-        Self {
-            min_delay,
-            max_delay,
-            up_hysteresis_windows: 3,
-            down_hysteresis_windows: 12,
-            current_delay: clamped,
+    /// Initialize the delay and clear pressure history.
+    pub fn new(config: InputDelayConfig) -> Result<Self, crate::SessionConfigError> {
+        config.validate()?;
+        Ok(Self {
+            config,
+            current_delay: config.initial_delay,
             high_pressure_streak: 0,
             calm_streak: 0,
-        }
+        })
     }
-
+    /// Validated settings driving this delay controller.
+    pub const fn config(&self) -> InputDelayConfig {
+        self.config
+    }
     /// Currently active input delay in ticks.
     #[inline]
     #[must_use]
@@ -390,14 +487,16 @@ impl InputDelayController {
         max_consecutive_lost_run: u16,
         allow_decrease: bool,
     ) -> Option<u8> {
-        let under_pressure = late_input_permille >= 50 || max_consecutive_lost_run >= 3;
-        let very_calm = late_input_permille <= 5 && max_consecutive_lost_run <= 1;
+        let under_pressure = late_input_permille >= self.config.pressure_late_permille
+            || max_consecutive_lost_run >= self.config.pressure_loss_run;
+        let very_calm = late_input_permille <= self.config.calm_late_permille
+            && max_consecutive_lost_run <= self.config.calm_loss_run;
 
         if under_pressure {
             self.calm_streak = 0;
             self.high_pressure_streak = self.high_pressure_streak.saturating_add(1);
-            if self.high_pressure_streak >= self.up_hysteresis_windows
-                && self.current_delay < self.max_delay
+            if self.high_pressure_streak >= self.config.up_hysteresis_windows
+                && self.current_delay < self.config.max_delay
             {
                 self.current_delay += 1;
                 self.high_pressure_streak = 0;
@@ -406,8 +505,8 @@ impl InputDelayController {
         } else if very_calm && allow_decrease {
             self.high_pressure_streak = 0;
             self.calm_streak = self.calm_streak.saturating_add(1);
-            if self.calm_streak >= self.down_hysteresis_windows
-                && self.current_delay > self.min_delay
+            if self.calm_streak >= self.config.down_hysteresis_windows
+                && self.current_delay > self.config.min_delay
             {
                 self.current_delay -= 1;
                 self.calm_streak = 0;

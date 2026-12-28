@@ -10,9 +10,9 @@ use baryx_3d::{
 use reelback_baryx::{BaryxHost3d, BaryxSimDriver3d};
 use reelback_core::{
     AuthHook, BeforeFrame, CheckpointAnchor, CheckpointDelayPolicy, ChecksumBasis, CompletedTick,
-    DesyncPolicy, DisconnectReason, EntityKey, FastAckMessage, Lane, NetworkEntityId,
-    NoopTelemetrySink, OutboundMessage, PeerId, PollBudget, RepeatLastInputPredictor,
-    RollbackBackend, RollbackConfig, RollbackSession, SendError, SessionId, SessionMode, Timestamp,
+    DesyncPolicy, DeterministicSession, DisconnectReason, EntityKey, FastAckMessage, Lane,
+    NetworkEntityId, NoopTelemetrySink, OutboundMessage, PeerId, PollBudget,
+    RepeatLastInputPredictor, RollbackBackend, RollbackConfig, SendError, SessionId, Timestamp,
     TransportDriver, TransportEvent,
 };
 use reelback_webtransport_native::{
@@ -384,7 +384,6 @@ fn native_quic_end_to_end_baryx_3d_hot_join_over_real_webtransport() {
     };
 
     let rb_cfg = RollbackConfig {
-        mode: SessionMode::DeterministicRollback,
         player_count: 1,
         local_player: 0,
         max_prediction: 4,
@@ -393,14 +392,13 @@ fn native_quic_end_to_end_baryx_3d_hot_join_over_real_webtransport() {
         snapshot_capacity: 8,
         input_capacity: 16,
         settled_log_capacity: 64,
-        digest_interval: 1,
-        match_seed: 0x0002_CAFE,
+        digest_interval: ::core::num::NonZeroU32::new(1),
         desync_policy: DesyncPolicy::Halt,
     };
 
     let mut srv_host = build_physics_host(true);
-    let mut srv_sess: RollbackSession<_, i8> = RollbackSession::new(rb_cfg, 0).unwrap();
-    srv_sess.initialize_from_host(&mut srv_host).unwrap();
+    let mut srv_sess: DeterministicSession<_, i8> = DeterministicSession::new(rb_cfg, 0).unwrap();
+    srv_sess.initialize(&mut srv_host, 0x0002_CAFE).unwrap();
     let pred = RepeatLastInputPredictor;
     let mut sink = NoopTelemetrySink;
 
@@ -415,7 +413,7 @@ fn native_quic_end_to_end_baryx_3d_hot_join_over_real_webtransport() {
     // Export RBBX3D01 checkpoint + CheckpointAnchor and ship over REAL QUIC Lane::ReliableBulk!
     let mut ckpt_bytes = Vec::new();
     let (ckpt_frame, anchor) = srv_sess
-        .export_confirmed_portable_checkpoint(&mut srv_host, &mut ckpt_bytes, &mut sink)
+        .export_portable_checkpoint(&mut srv_host, &mut ckpt_bytes, &mut sink)
         .unwrap();
     let mut wire_ckpt = Vec::with_capacity(48 + ckpt_bytes.len());
     wire_ckpt.extend_from_slice(&anchor.basis.token.to_le_bytes());
@@ -449,7 +447,7 @@ fn native_quic_end_to_end_baryx_3d_hot_join_over_real_webtransport() {
         running_prefix: payload[16..48].try_into().unwrap(),
     };
     let mut cli_host = build_physics_host(false);
-    let mut cli_sess: RollbackSession<_, i8> = RollbackSession::new(rb_cfg, 0).unwrap();
+    let mut cli_sess: DeterministicSession<_, i8> = DeterministicSession::new(rb_cfg, 0).unwrap();
     let installed = cli_sess
         .apply_portable_checkpoint(
             &mut cli_host,

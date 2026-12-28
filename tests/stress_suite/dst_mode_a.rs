@@ -1,6 +1,6 @@
 //! VOPR-style Mode A Deterministic Simulation Testing (DST) chaos fuzzer.
 //!
-//! Drives multi-peer `RollbackSession` + `BaryxHost3d` over impaired `SimNet` links with
+//! Drives multi-peer `DeterministicSession` + `BaryxHost3d` over impaired `SimNet` links with
 //! randomized Gilbert-Elliott bursts, dynamic MTU shrink, `BARYXWLD v1` hot-join, and
 //! transactional backend fault injection, asserting bit-exact `SettledPrefixLog` and
 //! `state_digest()` parity against a zero-latency ground-truth reference simulation.
@@ -14,10 +14,10 @@ use baryx_3d::{
 use reelback::RoomPreset;
 use reelback::core::{
     AbortDisposition, BeforeFrame, CheckpointAnchor, CheckpointDelayPolicy, ChecksumBasis,
-    CompletedTick, EntityKey, FastAckMessage, InputBundleLimits, Lane, NetworkEntityId,
-    NoopTelemetrySink, OutboundMessage, PeerInputAckState, PollBudget, RepeatLastInputPredictor,
-    RollbackBackend, RollbackSession, SessionId, SessionStatus, Timestamp, TransportDriver,
-    TransportEvent, pack_adaptive_input_bundle,
+    CompletedTick, DeterministicSession, EntityKey, FastAckMessage, InputBundleLimits, Lane,
+    NetworkEntityId, NoopTelemetrySink, OutboundMessage, PeerInputAckState, PollBudget,
+    RepeatLastInputPredictor, RollbackBackend, SessionId, SessionStatus, Timestamp,
+    TransportDriver, TransportEvent, pack_adaptive_input_bundle_into,
 };
 use reelback::wire::{BitReader, BitWriter};
 use reelback_baryx::{BaryxCapacityParity, BaryxError, BaryxHost3d, BaryxSimDriver3d};
@@ -208,20 +208,18 @@ pub fn run_mode_a_seed(
     // 1. Ground-truth zero-latency reference simulation (no network, no rollback).
     let preset_ref = RoomPreset::try_arena_rollback(2, 0, match_seed).unwrap();
     let mut ref_host = build_dst_host();
-    let mut ref_sess: RollbackSession<_, _, ()> =
-        RollbackSession::new(preset_ref.rollback, DstInput::default()).unwrap();
-    ref_sess.initialize_from_host(&mut ref_host).unwrap();
+    let mut ref_sess: DeterministicSession<_, _, ()> =
+        DeterministicSession::new(preset_ref.rollback, DstInput::default()).unwrap();
+    ref_sess.initialize(&mut ref_host, match_seed).unwrap();
     let mut ref_p0_inputs = BTreeMap::new();
     let mut ref_p1_inputs = BTreeMap::new();
-    let init_sent: Vec<(BeforeFrame, DstInput)> = ref_sess
-        .local_sent_history()
-        .iter()
-        .map(|(&f, &i)| (f, i))
+    let init_sent: Vec<(BeforeFrame, DstInput)> = (0..u64::from(ref_sess.input_delay()))
+        .map(|i| (BeforeFrame(i), DstInput::default()))
         .collect();
     for (f, i) in init_sent {
         ref_p0_inputs.insert(f, i);
         ref_p1_inputs.insert(f, DstInput::default());
-        ref_sess.receive_remote_input(1, f, DstInput::default());
+        let _ = ref_sess.receive_remote_input(1, f, DstInput::default());
     }
     let pred = RepeatLastInputPredictor;
     let mut sink = NoopTelemetrySink;
@@ -230,7 +228,7 @@ pub fn run_mode_a_seed(
         let (f, _) = ref_sess.submit_local_input(pair[0]).unwrap();
         ref_p0_inputs.insert(f, pair[0]);
         ref_p1_inputs.insert(f, pair[1]);
-        ref_sess.receive_remote_input(1, f, pair[1]);
+        let _ = ref_sess.receive_remote_input(1, f, pair[1]);
         ref_sess
             .execute_advance(&mut ref_host, &pred, &mut sink)
             .unwrap();
@@ -241,7 +239,7 @@ pub fn run_mode_a_seed(
     let expected_digest = ref_host.state_digest().unwrap();
     let expected_prefix = ref_sess.settled_log().running_prefix();
     assert_eq!(
-        ref_sess.frontier().committed,
+        ref_sess.frontier().committed(),
         Some(CompletedTick(ticks - 1))
     );
 
@@ -266,21 +264,25 @@ pub fn run_mode_a_seed(
     let mut host1 = build_dst_host();
     let mut host2 = build_dst_host();
 
-    let mut sess0: RollbackSession<_, _, ()> =
-        RollbackSession::new(preset0.rollback, DstInput::default()).unwrap();
-    let mut sess1: RollbackSession<_, _, ()> =
-        RollbackSession::new(preset1.rollback, DstInput::default()).unwrap();
-    let mut sess2: RollbackSession<_, _, ()> =
-        RollbackSession::new(preset0.rollback, DstInput::default()).unwrap();
-    sess0.initialize_from_host(&mut host0).unwrap();
-    sess1.initialize_from_host(&mut host1).unwrap();
+    let mut sess0: DeterministicSession<_, _, ()> =
+        DeterministicSession::new(preset0.rollback, DstInput::default()).unwrap();
+    let mut sess1: DeterministicSession<_, _, ()> =
+        DeterministicSession::new(preset1.rollback, DstInput::default()).unwrap();
+    let mut sess2: DeterministicSession<_, _, ()> =
+        DeterministicSession::new(preset0.rollback, DstInput::default()).unwrap();
+    sess0.initialize(&mut host0, match_seed).unwrap();
+    sess1.initialize(&mut host1, match_seed).unwrap();
 
     let mut ack_from_1 = PeerInputAckState::default();
     let mut ack_from_0 = PeerInputAckState::default();
     let mut ack0_from_2 = PeerInputAckState::default();
     let mut ack1_from_2 = PeerInputAckState::default();
-    let mut p0_bridge: BTreeMap<BeforeFrame, DstInput> = sess0.local_sent_history().clone();
-    let mut p1_bridge: BTreeMap<BeforeFrame, DstInput> = sess1.local_sent_history().clone();
+    let mut p0_bridge: BTreeMap<BeforeFrame, DstInput> = (0..u64::from(sess0.input_delay()))
+        .map(|i| (BeforeFrame(i), DstInput::default()))
+        .collect();
+    let mut p1_bridge: BTreeMap<BeforeFrame, DstInput> = (0..u64::from(sess1.input_delay()))
+        .map(|i| (BeforeFrame(i), DstInput::default()))
+        .collect();
 
     let mut peer2_joined = !inject_hot_join;
     let mut peer2_ckpt_frame: Option<BeforeFrame> = None;
@@ -299,7 +301,7 @@ pub fn run_mode_a_seed(
 
     let poll_main = |drv: &mut SimDriver,
                      now: Timestamp,
-                     sess: &mut RollbackSession<_, DstInput>,
+                     sess: &mut DeterministicSession<_, DstInput>,
                      main_sid: SessionId,
                      main_ack: &mut PeerInputAckState,
                      p2_ack: &mut PeerInputAckState| {
@@ -311,7 +313,7 @@ pub fn run_mode_a_seed(
                     Some(TAG_INPUT) => {
                         let (p, items) = decode_bundle(&msg.payload);
                         for (f, inp) in items {
-                            sess.receive_remote_input(p, f, inp);
+                            let _ = sess.receive_remote_input(p, f, inp);
                         }
                     }
                     Some(TAG_ACK) => {
@@ -319,9 +321,9 @@ pub fn run_mode_a_seed(
                             && let Ok(a) = FastAckMessage::decode(rest)
                         {
                             if msg.session == main_sid {
-                                main_ack.apply_ack(a);
+                                main_ack.apply_ack(BeforeFrame::ZERO, a);
                             } else {
-                                p2_ack.apply_ack(a);
+                                p2_ack.apply_ack(BeforeFrame::ZERO, a);
                             }
                         }
                     }
@@ -331,12 +333,12 @@ pub fn run_mode_a_seed(
         }
     };
 
-    while sess0.frontier().committed != Some(CompletedTick(ticks - 1))
-        || sess1.frontier().committed != Some(CompletedTick(ticks - 1))
+    while sess0.frontier().committed() != Some(CompletedTick(ticks - 1))
+        || sess1.frontier().committed() != Some(CompletedTick(ticks - 1))
         || (inject_hot_join
             && (!peer2_joined
                 || (peer2_ckpt_frame.is_some_and(|f| f.get() < ticks)
-                    && sess2.frontier().committed != Some(CompletedTick(ticks - 1)))
+                    && sess2.frontier().committed() != Some(CompletedTick(ticks - 1)))
                 || (peer2_ckpt_frame.is_some_and(|f| f.get() >= ticks)
                     && !sess2.is_live_world_settled())))
     {
@@ -345,11 +347,11 @@ pub fn run_mode_a_seed(
             iters < max_iters,
             "Mode A DST failed to converge (REELBACK_DST_SEED=0x{seed:016x}): p0={:?}/{:?}, p1={:?}/{:?}, p2_joined={peer2_joined}, p2={:?}/{:?}",
             sess0.current_frame(),
-            sess0.frontier().committed,
+            sess0.frontier().committed(),
             sess1.current_frame(),
-            sess1.frontier().committed,
+            sess1.frontier().committed(),
             sess2.current_frame(),
-            sess2.frontier().committed,
+            sess2.frontier().committed(),
         );
         sim_ms += 16;
         let now = Timestamp::from_millis(sim_ms);
@@ -401,7 +403,7 @@ pub fn run_mode_a_seed(
                                     &mut host2,
                                     &msg.payload[49..],
                                     Some(anchor),
-                                    CheckpointDelayPolicy::NoLocalSeed,
+                                    CheckpointDelayPolicy::JoinAsObserver,
                                     &mut sink,
                                 )
                                 .unwrap();
@@ -409,7 +411,7 @@ pub fn run_mode_a_seed(
                             peer2_joined = true;
                             for (p, f, inp) in peer2_early.drain(..) {
                                 if f >= installed {
-                                    sess2.receive_remote_input(p, f, inp);
+                                    let _ = sess2.receive_remote_input(p, f, inp);
                                 }
                             }
                         }
@@ -417,7 +419,7 @@ pub fn run_mode_a_seed(
                             let (p, items) = decode_bundle(&msg.payload);
                             for (f, inp) in items {
                                 if peer2_joined {
-                                    sess2.receive_remote_input(p, f, inp);
+                                    let _ = sess2.receive_remote_input(p, f, inp);
                                 } else {
                                     peer2_early.push((p, f, inp));
                                 }
@@ -456,18 +458,16 @@ pub fn run_mode_a_seed(
             && peer2_ckpt_frame.is_none()
             && sess0
                 .frontier()
-                .committed
+                .committed()
                 .is_some_and(|c| c.get() >= hot_join_tick)
         {
             let mut ckpt_bytes = Vec::new();
             let (ckpt_f, anchor) = sess0
-                .export_confirmed_portable_checkpoint(&mut host0, &mut ckpt_bytes, &mut sink)
+                .export_portable_checkpoint(&mut host0, &mut ckpt_bytes, &mut sink)
                 .unwrap();
             drv0.try_send(s02, encode_ckpt(anchor, &ckpt_bytes), now)
                 .unwrap();
             peer2_ckpt_frame = Some(ckpt_f);
-            p0_bridge = p0_bridge.split_off(&ckpt_f);
-            p1_bridge = p1_bridge.split_off(&ckpt_f);
         }
 
         if inject_hot_join && peer2_joined {
@@ -492,18 +492,25 @@ pub fn run_mode_a_seed(
         ] {
             let caps = drv.capabilities(sid).unwrap();
             let limits = drv.payload_limits(sid).unwrap();
-            let bundle = pack_adaptive_input_bundle(
-                sess.local_sent_history(),
+            let source = if lp == 0 { &p0_bridge } else { &p1_bridge };
+            let mut selected = Vec::new();
+            pack_adaptive_input_bundle_into(
+                source.iter(),
                 BeforeFrame::ZERO,
                 pack,
                 &caps,
                 InputBundleLimits {
                     desired_redundancy: preset0.desired_input_redundancy,
                     max_payload_bytes: limits.max_unreliable_payload,
-                    per_frame_bytes: 10,
                     header_bytes: 4,
                 },
+                |_| 10,
+                &mut selected,
             );
+            let bundle: Vec<_> = selected
+                .into_iter()
+                .filter_map(|f| source.get(&f).map(|v| (f, *v)))
+                .collect();
             if profile.reliable_fallback_mode {
                 assert_eq!(caps.effective_input_redundancy(4), 1);
             }
@@ -526,18 +533,25 @@ pub fn run_mode_a_seed(
             ] {
                 let caps = drv.capabilities(sid).unwrap();
                 let limits = drv.payload_limits(sid).unwrap();
-                let bundle = pack_adaptive_input_bundle(
-                    hist,
+                let source = hist;
+                let mut selected = Vec::new();
+                pack_adaptive_input_bundle_into(
+                    source.iter(),
                     ckpt_f,
                     p2_ack,
                     &caps,
                     InputBundleLimits {
                         desired_redundancy: 8,
                         max_payload_bytes: limits.max_unreliable_payload,
-                        per_frame_bytes: 10,
                         header_bytes: 4,
                     },
+                    |_| 10,
+                    &mut selected,
                 );
+                let bundle: Vec<_> = selected
+                    .into_iter()
+                    .filter_map(|f| source.get(&f).map(|v| (f, *v)))
+                    .collect();
                 if !bundle.is_empty() {
                     let _ = drv.try_send(
                         sid,
@@ -604,6 +618,7 @@ struct FaultInjectingHost {
 }
 
 impl RollbackBackend for FaultInjectingHost {
+    type Effect = ();
     type Snapshot = <BaryxHost3d<DstPhysicsDriver> as RollbackBackend>::Snapshot;
     type Input = DstInput;
     type Error = BaryxError;
@@ -627,7 +642,12 @@ impl RollbackBackend for FaultInjectingHost {
         self.inner.recycle_slot(slot);
     }
 
-    fn step(&mut self, frame: BeforeFrame, inputs: &[Self::Input]) -> Result<(), Self::Error> {
+    fn step(
+        &mut self,
+        frame: BeforeFrame,
+        inputs: &[Self::Input],
+        ctx: &mut reelback::core::StepContext<'_, ()>,
+    ) -> Result<(), Self::Error> {
         if let Some(rem) = self.fail_on_step_countdown.as_mut() {
             if *rem == 0 {
                 self.fail_on_step_countdown = None;
@@ -635,7 +655,7 @@ impl RollbackBackend for FaultInjectingHost {
             }
             *rem -= 1;
         }
-        self.inner.step(frame, inputs)
+        self.inner.step(frame, inputs, ctx)
     }
 
     fn state_digest(&self) -> Result<[u8; 32], Self::Error> {
@@ -680,9 +700,9 @@ fn dst_mode_a_transactional_fault_rescue_and_fail_closed_poisoning() {
             fail_on_step_countdown: None,
             fail_rescue: false,
         };
-        let mut sess: RollbackSession<_, _, ()> =
-            RollbackSession::new(preset.rollback, DstInput::default()).unwrap();
-        sess.initialize_from_host(&mut host).unwrap();
+        let mut sess: DeterministicSession<_, _, ()> =
+            DeterministicSession::new(preset.rollback, DstInput::default()).unwrap();
+        sess.initialize(&mut host, preset.match_seed).unwrap();
         let pred = RepeatLastInputPredictor;
         let mut sink = NoopTelemetrySink;
 
@@ -699,7 +719,7 @@ fn dst_mode_a_transactional_fault_rescue_and_fail_closed_poisoning() {
         let pre_abort_frame = host.tick().unwrap();
 
         // Feed mispredicted remote input for frame 2 -> forces rollback; inject step fault mid-replay!
-        sess.receive_remote_input(1, BeforeFrame(2), DstInput { fx: 55, fz: -35 });
+        let _ = sess.receive_remote_input(1, BeforeFrame(2), DstInput { fx: 55, fz: -35 });
         host.fail_on_step_countdown = Some((rng.range_inclusive(2)) as u32);
         let abort = sess
             .execute_reconcile(&mut host, &pred, &mut sink)
@@ -722,7 +742,7 @@ fn dst_mode_a_transactional_fault_rescue_and_fail_closed_poisoning() {
             .expect("retry after clean rescue must succeed");
 
         // Now inject double-fault (step + rescue restore failure) -> MUST fail closed (Poisoned/Halted)!
-        sess.receive_remote_input(1, BeforeFrame(3), DstInput { fx: -50, fz: 45 });
+        let _ = sess.receive_remote_input(1, BeforeFrame(3), DstInput { fx: -50, fz: 45 });
         host.fail_on_step_countdown = Some(0);
         host.fail_rescue = true;
         let fatal = sess
