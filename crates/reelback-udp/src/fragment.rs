@@ -194,8 +194,9 @@ impl Fragments {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(crate) struct BulkReceiver {
+    next: u64,
     head_reserve: usize,
     fragments: Fragments,
     completed: BTreeSet<u32>,
@@ -208,33 +209,60 @@ impl BulkReceiver {
         gap: bool,
         credits: &mut Credits<'_>,
     ) -> Option<Option<Vec<u8>>> {
-        if self.completed.contains(&c.msg_id) {
+        let id = u64::from(c.msg_id);
+        if id < self.next || self.completed.contains(&c.msg_id) {
             return Some(None);
         }
         // A later message may need chunks beyond the current SACK window. Keep
-        // one slot and a full layout free for the first missing sequence. Once
-        // that head completes its credit can serve the next gap. Fragments of
-        // paid slots and single-part messages bypass this new-slot limit.
-        let available = if self.fragments.0.len() >= MAX_BULK_SLOTS - usize::from(gap) {
+        // one slot and a full layout free for the earliest incomplete head
+        // (matching `OrderedStreamReceiver`'s inductive `head_reserve - paid`
+        // guard), while allowing either the head message itself or an in-order
+        // `rx_una + 1` chunk to claim that reserve. Fragments of already-paid
+        // slots and single-part messages bypass this new-slot limit.
+        let head = u32::try_from(self.next).ok();
+        let is_head = !gap || id == self.next;
+        let head_slot = head.and_then(|h| self.fragments.0.get(&h));
+        let paid = head_slot.map_or(0, FragmentSlot::charge);
+        let guard = self.head_reserve.saturating_sub(paid);
+        let reserve_slot = usize::from(!is_head && head_slot.is_none());
+        let available = if self.fragments.0.len() >= MAX_BULK_SLOTS - reserve_slot {
             0
-        } else if gap {
+        } else if is_head {
+            usize::MAX
+        } else {
             credits
                 .peer
                 .remaining()
                 .min(credits.global.remaining())
-                .saturating_sub(self.head_reserve)
-        } else {
-            usize::MAX
+                .saturating_sub(guard)
         };
         let payload = self.fragments.receive(c, credits, available)?;
         if payload.is_some() {
-            if self.order.len() >= RECENT_BULK_IDS
-                && let Some(id) = self.order.pop_front()
-            {
-                self.completed.remove(&id);
+            if id == self.next {
+                self.next += 1;
+                while let Ok(n) = u32::try_from(self.next) {
+                    if self.completed.remove(&n) {
+                        self.next += 1;
+                    } else {
+                        break;
+                    }
+                }
+                while self
+                    .order
+                    .front()
+                    .is_some_and(|&m| u64::from(m) < self.next)
+                {
+                    self.order.pop_front();
+                }
+            } else {
+                if self.order.len() >= RECENT_BULK_IDS
+                    && let Some(old) = self.order.pop_front()
+                {
+                    self.completed.remove(&old);
+                }
+                self.order.push_back(c.msg_id);
+                self.completed.insert(c.msg_id);
             }
-            self.order.push_back(c.msg_id);
-            self.completed.insert(c.msg_id);
         }
         Some(payload)
     }
@@ -351,8 +379,11 @@ impl LaneReceiver {
             })
         } else {
             Self::Bulk(BulkReceiver {
+                next: 1,
                 head_reserve: bill(max_message, part_limit(max_message)),
-                ..Default::default()
+                fragments: Fragments::default(),
+                completed: BTreeSet::new(),
+                order: VecDeque::new(),
             })
         }
     }
@@ -477,6 +508,92 @@ mod tests {
                 .is_some()
         );
         assert_eq!(credits.global.used(), 0);
+        assert_eq!(out.len(), 1);
+    }
+
+    #[test]
+    fn bulk_head_guard_admits_out_of_order_head_tail_but_keeps_inductive_reserve() {
+        let small_charge = bill(2048, part_limit(2048));
+        let large_charge = bill(73_728, part_limit(73_728));
+        let cap = large_charge + small_charge;
+        let mut peer = ReassemblyLedger::new(cap);
+        let mut global = ReassemblyLedger::new(cap);
+        let mut credits = Credits {
+            peer: &mut peer,
+            global: &mut global,
+        };
+        let mut bulk = LaneReceiver::new(Lane::ReliableBulk, 64, cap, 73_728);
+        let mut out = Vec::new();
+        let session = SessionId::new(1, 1);
+
+        // Message 1's tail (seq 2, part 1/2) arrives while seq 1 is missing: it IS the
+        // head message (`id == next`), so it must be admitted into the reserved head budget.
+        let msg1_tail = IncomingChunk {
+            chunk_seq: 2,
+            msg_id: 1,
+            part_idx: 1,
+            part_count: 2,
+            declared_total_bytes: 2048,
+            data: &[1; 901],
+        };
+        assert!(
+            bulk.receive(
+                session,
+                msg1_tail,
+                true,
+                Timestamp::ZERO,
+                &mut credits,
+                &mut out
+            )
+            .is_some()
+        );
+        assert_eq!(credits.peer.used(), small_charge);
+
+        // Even though msg 1 is in flight, `guard = head_reserve - paid = large_charge - small_charge`.
+        // A huge successor (msg 3) must NOT consume the remaining `large_charge` and starve a
+        // medium missing msg 2 once msg 1 releases only `small_charge`!
+        let msg3_head = IncomingChunk {
+            chunk_seq: 5,
+            msg_id: 3,
+            part_idx: 0,
+            part_count: 65,
+            declared_total_bytes: 73_728,
+            data: &[3; 1147],
+        };
+        assert!(
+            bulk.receive(
+                session,
+                msg3_head,
+                true,
+                Timestamp::ZERO,
+                &mut credits,
+                &mut out
+            )
+            .is_none()
+        );
+        assert_eq!(credits.peer.used(), small_charge);
+
+        // Completing msg 1 releases `small_charge` and advances `next` to 2.
+        let msg1_head = IncomingChunk {
+            chunk_seq: 1,
+            msg_id: 1,
+            part_idx: 0,
+            part_count: 2,
+            declared_total_bytes: 2048,
+            data: &[1; 1147],
+        };
+        assert!(
+            bulk.receive(
+                session,
+                msg1_head,
+                false,
+                Timestamp::ZERO,
+                &mut credits,
+                &mut out
+            )
+            .is_some()
+        );
+        assert_eq!(credits.peer.used(), 0);
         assert_eq!(out.len(), 1);
     }
 }
