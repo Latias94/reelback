@@ -12,7 +12,7 @@
 //!   - `Lane::ReliableOrdered` -> GNS Lane 0 (`k_nSteamNetworkingSend_Reliable`, highest priority, carries symmetric `AuthHook` Steam Auth Session Ticket handshake)
 //! - Maps native `SteamNetConnectionRealTimeStatus_t` ([`GnsQuickStatus`]) directly into
 //!   [`reelback_core::TransportTelemetry`].
-//! - Includes [`MockGnsBackend`] for deterministic in-process loopback and `TransportMux` tests.
+//! - The `mock` feature provides `MockGnsBackend` for deterministic in-process loopback and `TransportMux` tests.
 //!
 //! # Authentication failures
 //! The server invokes the ticket hook synchronously during poll. A rejected ticket
@@ -46,12 +46,15 @@ pub mod steamworks_bridge;
 
 pub use driver::{
     GnsConfig, GnsConnHandle, GnsError, GnsInboundFrame, GnsLaneSpec, GnsQuickStatus, GnsSendError,
-    GnsSendFlags, GnsSocketBackend, GnsTransportDriver, MockGnsBackend, MockGnsNetwork,
+    GnsSendFlags, GnsSocketBackend, GnsTransportDriver,
 };
 pub use protocol::{
     GNS_PROTOCOL_VERSION, HandshakeRequest, HandshakeResponse, MAX_STEAM_TICKET_BYTES,
     ProtocolError,
 };
-pub use steamworks_bridge::{
-    SteamEResult, SteamNetRealTimeStatus, SteamworksGnsBackend, SteamworksSocketsApi,
-};
+pub use steamworks_bridge::SteamworksGnsBackend;
+
+#[cfg(any(test, feature = "mock"))]
+mod mock;
+#[cfg(any(test, feature = "mock"))]
+pub use mock::{MockGnsBackend, MockGnsNetwork};

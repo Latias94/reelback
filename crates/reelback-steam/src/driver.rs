@@ -1,19 +1,14 @@
-//! Sans-IO Valve GameNetworkingSockets [`GnsSocketBackend`] trait, [`GnsTransportDriver`],
-//! and deterministic in-memory [`MockGnsBackend`] (ADR-0003).
+//! Sans-IO Valve GameNetworkingSockets transport (ADR-0003).
 
-use alloc::boxed::Box;
-use alloc::collections::{BTreeMap, VecDeque};
-use alloc::rc::Rc;
-use alloc::vec::Vec;
-use core::cell::RefCell;
+use alloc::{boxed::Box, collections::BTreeMap, vec::Vec};
 use core::fmt;
 
 use reelback_core::{
-    AuthHook, BulkCapability, DisconnectReason, InboundMessage, Lane, LaneTelemetry,
-    OutboundMessage, PayloadLimits, PeerId, PollBudget, PollOutcome, RejectedMessage,
-    ReliabilityOwner, SendError, SessionId, SessionIdAllocator, Timestamp, TransportCapabilities,
-    TransportDriver, TransportEvent, TransportTelemetry, UnreliableCapability,
-    drain_session_fenced_events,
+    AuthHook, BoundedEventQueue, BulkCapability, DisconnectReason, EarlyFrameBuffer,
+    InboundMessage, IngressError, Lane, LaneTelemetry, OutboundMessage, OutboundSendDisposition,
+    PayloadLimits, PeerId, PollBudget, PollOutcome, RejectedMessage, ReliabilityOwner, SendError,
+    SessionId, SessionIdAllocator, Timestamp, TransportCapabilities, TransportDriver,
+    TransportEvent, TransportTelemetry, UnreliableCapability, validate_outbound_send,
 };
 
 use crate::protocol::{
@@ -22,8 +17,6 @@ use crate::protocol::{
     encode_handshake_reject, encode_handshake_request,
 };
 
-/// Maximum early cross-lane frames buffered on a client while awaiting `HandshakeOk` (P1-10).
-const MAX_EARLY_FRAMES: usize = 32;
 /// Retry wakeup cadence (`5 ms`) when handshake send encounters transient `BufferFull`.
 const HANDSHAKE_RETRY_WAKEUP_US: u64 = 5_000;
 /// Leading wire tag identifying application data frames (`protocol::TAG_DATA`).
@@ -123,7 +116,11 @@ pub trait GnsSocketBackend {
     }
 
     /// Configures GNS native lane scheduling (`ConfigureConnectionLanes`) on a new connection.
-    fn configure_lanes(&mut self, handle: GnsConnHandle, lanes: &[GnsLaneSpec]);
+    fn configure_lanes(
+        &mut self,
+        handle: GnsConnHandle,
+        lanes: &[GnsLaneSpec],
+    ) -> Result<(), GnsSendError>;
     /// Sends one raw frame on `gns_lane` with `flags`.
     fn send_message(
         &mut self,
@@ -133,7 +130,14 @@ pub trait GnsSocketBackend {
         payload: &[u8],
     ) -> Result<(), GnsSendError>;
     /// Polls pending GNS connection/message events into `out` up to `max_events`.
-    fn poll_events(&mut self, out: &mut Vec<GnsInboundFrame>, max_events: usize);
+    /// Direct backends implement this. Hosts wrapped in [crate::SteamworksGnsBackend]
+    /// supply per-connection reads via [Self::receive_message] instead.
+    fn poll_events(&mut self, _out: &mut Vec<GnsInboundFrame>, _max_events: usize) {}
+    /// Pull a single owned native message for the Steamworks callback bridge.
+    /// Copy bytes before releasing the SDK message.
+    fn receive_message(&mut self, _handle: GnsConnHandle) -> Option<(u16, Vec<u8>)> {
+        None
+    }
     /// Queries native GNS real-time connection status (`GetConnectionRealTimeStatus`).
     fn quick_status(&self, handle: GnsConnHandle) -> Option<GnsQuickStatus>;
     /// Flushes queued GNS messages (`FlushMessagesOnConnection`).
@@ -158,9 +162,10 @@ pub struct GnsConfig {
     pub max_sessions: usize,
     /// Handshake completion timeout in microseconds (default `10_000_000` = 10 s).
     pub handshake_timeout_us: u64,
-    /// Maximum buffered inbound [`TransportEvent`]s (must be `>= 4` to fit handshake + teardown).
-    /// Each live session reserves one terminal slot. At least two slots are left
-    /// for handshake expansion, so this also limits admission to max_pending_events - 2.
+    /// Shared data-event budget and backend work limit per poll (minimum four).
+    /// Multi-session mode caps each peer at half the slots, rounded up.
+    /// Reliable overflow closes that peer with TransportFault(13).
+    /// Connection and terminal callbacks have independent reserved credits.
     pub max_pending_events: usize,
 }
 
@@ -174,6 +179,26 @@ impl Default for GnsConfig {
             handshake_timeout_us: 10_000_000,
             max_pending_events: 4096,
         }
+    }
+}
+
+impl GnsConfig {
+    fn peer_quota(self) -> usize {
+        if self.max_sessions == 1 {
+            self.max_pending_events
+        } else {
+            self.max_pending_events.div_ceil(2)
+        }
+    }
+
+    fn event_queue(self) -> BoundedEventQueue {
+        // Each live peer owns one Connected and one terminal credit. Bound
+        // additional terminals from churn and failed dials independently.
+        let controls = self
+            .max_sessions
+            .saturating_mul(2)
+            .saturating_add(self.max_pending_events);
+        BoundedEventQueue::new(self.max_pending_events, self.peer_quota(), controls)
     }
 }
 
@@ -203,8 +228,7 @@ enum PeerLifecycle {
     Handshaking {
         created_at: Timestamp,
         client_handshake_sent: bool,
-        early_frames: VecDeque<(u16, Vec<u8>)>,
-        early_bytes: usize,
+        early_frames: EarlyFrameBuffer<u16>,
         pending_server_accept: Option<PendingGnsAccept>,
     },
     Connected,
@@ -214,7 +238,6 @@ struct GnsSession {
     handle: GnsConnHandle,
     peer_id: Option<PeerId>,
     lifecycle: PeerLifecycle,
-    lifecycle_delivered: bool,
     connected_delivered: bool,
     capabilities: TransportCapabilities,
     /// Symmetric handshake-negotiated inbound/outbound fast-lane ceiling (never shrinks inbound
@@ -224,7 +247,6 @@ struct GnsSession {
     tx_bytes: u64,
     rx_bytes: u64,
     application_drops: u64,
-    mtu_dirty: bool,
 }
 
 impl GnsSession {
@@ -260,9 +282,11 @@ pub struct GnsTransportDriver<B: GnsSocketBackend> {
     sessions: BTreeMap<SessionId, GnsSession>,
     handle_to_session: BTreeMap<GnsConnHandle, SessionId>,
     ids: SessionIdAllocator,
-    pending_events: VecDeque<TransportEvent>,
+    pending_events: BoundedEventQueue,
+    queued_terminals: usize,
+    retry_control: Option<TransportEvent>,
     raw_scratch: Vec<GnsInboundFrame>,
-    replay: VecDeque<(SessionId, u16, Vec<u8>)>,
+    replay: Option<(SessionId, EarlyFrameBuffer<u16>)>,
 }
 
 impl<B: GnsSocketBackend> GnsTransportDriver<B> {
@@ -272,19 +296,7 @@ impl<B: GnsSocketBackend> GnsTransportDriver<B> {
         config: GnsConfig,
         auth: impl AuthHook + 'static,
     ) -> Result<Self, GnsError> {
-        Self::validate_cfg(&config)?;
-        Ok(Self {
-            backend,
-            config,
-            auth_hook: Some(Box::new(auth)),
-            client_auth_payload: Vec::new(),
-            sessions: BTreeMap::new(),
-            handle_to_session: BTreeMap::new(),
-            ids: SessionIdAllocator::new(),
-            pending_events: VecDeque::new(),
-            raw_scratch: Vec::new(),
-            replay: VecDeque::new(),
-        })
+        Self::new(backend, config, Some(Box::new(auth)), Vec::new())
     }
 
     /// Creates a client-role GNS driver presenting `auth_payload` (e.g. Steam Auth Session Ticket)
@@ -294,8 +306,17 @@ impl<B: GnsSocketBackend> GnsTransportDriver<B> {
         config: GnsConfig,
         auth_payload: Vec<u8>,
     ) -> Result<Self, GnsError> {
+        Self::new(backend, config, None, auth_payload)
+    }
+
+    fn new(
+        backend: B,
+        config: GnsConfig,
+        auth_hook: Option<Box<dyn AuthHook>>,
+        client_auth_payload: Vec<u8>,
+    ) -> Result<Self, GnsError> {
         Self::validate_cfg(&config)?;
-        if auth_payload.len() > MAX_STEAM_TICKET_BYTES {
+        if client_auth_payload.len() > MAX_STEAM_TICKET_BYTES {
             return Err(GnsError::InvalidConfig(
                 "auth_payload exceeds MAX_STEAM_TICKET_BYTES",
             ));
@@ -303,14 +324,16 @@ impl<B: GnsSocketBackend> GnsTransportDriver<B> {
         Ok(Self {
             backend,
             config,
-            auth_hook: None,
-            client_auth_payload: auth_payload,
+            auth_hook,
+            client_auth_payload,
             sessions: BTreeMap::new(),
             handle_to_session: BTreeMap::new(),
             ids: SessionIdAllocator::new(),
-            pending_events: VecDeque::new(),
+            pending_events: config.event_queue(),
+            queued_terminals: 0,
+            retry_control: None,
             raw_scratch: Vec::new(),
-            replay: VecDeque::new(),
+            replay: None,
         })
     }
 
@@ -373,30 +396,44 @@ impl<B: GnsSocketBackend> GnsTransportDriver<B> {
         }
     }
 
-    fn headroom(&self) -> usize {
-        self.config
-            .max_pending_events
-            .saturating_sub(self.sessions.len())
-            .saturating_sub(self.pending_events.len())
+    fn record_drop(&mut self, sid: SessionId) {
+        if let Some(sess) = self.sessions.get_mut(&sid) {
+            sess.application_drops = sess.application_drops.saturating_add(1);
+        }
     }
 
-    fn queue_event(&mut self, event: TransportEvent) -> bool {
-        if let TransportEvent::PayloadLimitsChanged { session, limits } = &event
-            && let Some(TransportEvent::PayloadLimitsChanged {
-                limits: pending, ..
-            }) = self.pending_events.iter_mut().find(
-                |e| matches!(e, TransportEvent::PayloadLimitsChanged{session:s,..} if s==session),
-            )
-        {
-            *pending = *limits;
-            return true;
+    // The backend has transferred ownership by this point. A reliable overflow
+    // must be observable and must not stall reads from the other connections.
+    fn queue_event(&mut self, event: TransportEvent) {
+        let sid = event.session_id();
+        let terminal = matches!(event, TransportEvent::Disconnected { .. });
+        match self.pending_events.push(event) {
+            Ok(Some(evicted)) => self.record_drop(evicted.session),
+            Ok(None) => self.queued_terminals += usize::from(terminal),
+            Err((IngressError::FastDropped, _)) => self.record_drop(sid),
+            Err((IngressError::CloseSession(id), _)) => {
+                self.teardown_session(id, DisconnectReason::TransportFault(13), true, false, true);
+            }
+            // Every tracked session reserves both controls before admission.
+            Err((IngressError::ControlFull, event)) => self.retry_control = Some(event),
         }
-        // A terminal consumes the slot just released by removing the session.
-        if self.headroom() == 0 {
-            return false;
+    }
+
+    fn cancel_unpublished(&mut self, sid: SessionId) {
+        let mut queued = Vec::with_capacity(self.pending_events.len());
+        let _ = self.pending_events.drain_with_budget(
+            PollBudget {
+                max_bytes: usize::MAX,
+                max_events: usize::MAX,
+            },
+            &mut queued,
+        );
+        self.queued_terminals = 0;
+        for event in queued {
+            if event.session_id() != sid {
+                self.queue_event(event);
+            }
         }
-        self.pending_events.push_back(event);
-        true
     }
 
     fn teardown_session(
@@ -411,10 +448,12 @@ impl<B: GnsSocketBackend> GnsTransportDriver<B> {
             if self.handle_to_session.get(&sess.handle) == Some(&sid) {
                 self.handle_to_session.remove(&sess.handle);
             }
-            self.replay.retain(|(id, _, _)| *id != sid);
+            if self.replay.as_ref().is_some_and(|(id, _)| *id == sid) {
+                self.replay = None;
+            }
             // A published session owns its received FIFO through the terminal event.
-            if !sess.connected_delivered {
-                self.pending_events.retain(|ev| ev.session_id() != sid);
+            if !sess.connected_delivered && matches!(sess.lifecycle, PeerLifecycle::Connected) {
+                self.cancel_unpublished(sid);
             }
             if close_backend {
                 let code = match reason {
@@ -430,7 +469,7 @@ impl<B: GnsSocketBackend> GnsTransportDriver<B> {
                 self.backend.close_connection(sess.handle, code, linger);
             }
             // Outbound callers also need pre-connect failures (ticket rejection, timeout).
-            if sess.lifecycle_delivered || (emit_event && self.auth_hook.is_none()) {
+            if sess.connected_delivered || (emit_event && self.auth_hook.is_none()) {
                 self.queue_event(TransportEvent::Disconnected {
                     session: sid,
                     reason,
@@ -486,21 +525,18 @@ impl<B: GnsSocketBackend> GnsTransportDriver<B> {
     }
 
     fn try_finish_server_accept(&mut self, sid: SessionId) {
-        if self.headroom() < 2 {
-            return;
-        }
         let Some((handle, ok_frame)) = self.sessions.get(&sid).and_then(|s| match &s.lifecycle {
             PeerLifecycle::Handshaking {
                 pending_server_accept: Some(pending),
                 ..
-            } => Some((s.handle, pending.ok_frame.clone())),
+            } => Some((s.handle, pending.ok_frame.as_slice())),
             _ => None,
         }) else {
             return;
         };
         match self
             .backend
-            .send_message(handle, 0, GnsSendFlags::RELIABLE_NO_NAGLE, &ok_frame)
+            .send_message(handle, 0, GnsSendFlags::RELIABLE_NO_NAGLE, ok_frame)
         {
             Ok(()) => {
                 let effective_unrel_opt = self
@@ -540,7 +576,7 @@ impl<B: GnsSocketBackend> GnsTransportDriver<B> {
         gns_lane: u16,
         payload: &[u8],
         now: Timestamp,
-    ) -> bool {
+    ) {
         // Validate inbound frames against the symmetric *negotiated* ceiling (never against a
         // locally shrunk outbound MTU, so asymmetric path MTU changes never falsely drop peers).
         let Some((max_unrel, max_rel)) = self.sessions.get(&sid).map(|s| {
@@ -549,7 +585,7 @@ impl<B: GnsSocketBackend> GnsTransportDriver<B> {
                 s.limits.max_reliable_message,
             )
         }) else {
-            return false;
+            return;
         };
         match decode_data_frame(payload, max_unrel, max_rel) {
             Ok((lane, data)) => {
@@ -565,7 +601,7 @@ impl<B: GnsSocketBackend> GnsTransportDriver<B> {
                         false,
                         true,
                     );
-                    return false;
+                    return;
                 }
                 if let Some(sess) = self.sessions.get_mut(&sid) {
                     sess.rx_bytes = sess.rx_bytes.saturating_add(data.len() as u64);
@@ -576,11 +612,9 @@ impl<B: GnsSocketBackend> GnsTransportDriver<B> {
                     received_at: now,
                     payload: data.to_vec(),
                 }));
-                true
             }
             Err(_) => {
                 self.teardown_session(sid, DisconnectReason::TransportFault(12), true, false, true);
-                false
             }
         }
     }
@@ -598,32 +632,43 @@ impl<B: GnsSocketBackend> GnsTransportDriver<B> {
             .quick_status(sess.handle)
             .and_then(|s| s.max_unreliable_payload);
         if wire_mtu.is_some_and(|mtu| sess.apply_wire_mtu(mtu)) {
-            sess.limits.revision = sess.limits.revision.wrapping_add(1);
-            sess.mtu_dirty = true;
-        }
-        // Retry a displaced notification even if the backend has no new MTU sample.
-        if sess.mtu_dirty {
+            sess.limits.revision = sess.limits.revision.saturating_add(1);
             let limits = sess.limits;
-            let queued = self.queue_event(TransportEvent::PayloadLimitsChanged {
+            self.queue_event(TransportEvent::PayloadLimitsChanged {
                 session: sid,
                 limits,
             });
-            if let Some(sess) = self.sessions.get_mut(&sid) {
-                sess.mtu_dirty = !queued;
-            }
         }
     }
 
-    // Finish a bounded replay before reading later frames. Each backend read can
-    // expand into two handshake events or install a replay batch of its own.
+    // Replay precedes later native reads. Limit each batch to the peer quota
+    // so even the smallest queue can replay a full early FIFO across polls.
     fn pump_backend(&mut self, now: Timestamp) -> bool {
+        if let Some(event) = self.retry_control.take() {
+            self.queue_event(event);
+        }
+        let mut replayed = 0;
         for _ in 0..self.config.max_pending_events {
-            if self.headroom() == 0 {
-                return true;
+            if let Some((sid, frames)) = &mut self.replay {
+                if frames.is_empty() {
+                    self.replay = None;
+                } else if replayed == self.config.peer_quota() {
+                    return true;
+                } else if let Some((lane, payload)) = frames.pop_front() {
+                    let sid = *sid;
+                    replayed += 1;
+                    self.deliver_connected_data_frame(sid, lane, &payload, now);
+                    continue;
+                }
             }
-            if let Some((sid, lane, payload)) = self.replay.pop_front() {
-                self.deliver_connected_data_frame(sid, lane, &payload, now);
-                continue;
+            // Outbound dials can fail before Connected, requiring a terminal
+            // without a live session credit. Servers can keep reading existing
+            // peers even when churn has temporarily stopped admission.
+            if self.retry_control.is_some()
+                || (self.auth_hook.is_none()
+                    && self.queued_terminals >= self.config.max_pending_events)
+            {
+                return true;
             }
             self.backend.poll_events(&mut self.raw_scratch, 1);
             let Some(frame) = self.raw_scratch.pop() else {
@@ -646,27 +691,39 @@ impl<B: GnsSocketBackend> GnsTransportDriver<B> {
                         );
                     }
                     if self.sessions.len() >= self.config.max_sessions
-                        || self.sessions.len() >= self.config.max_pending_events - 2
-                        || self.headroom() == 0
+                        || self.queued_terminals >= self.config.max_pending_events
                     {
                         self.backend.close_connection(handle, 8, false);
                         continue;
                     }
-                    self.backend.configure_lanes(
-                        handle,
-                        &[
-                            GnsLaneSpec {
-                                lane_idx: 0,
-                                priority: 0,
-                                weight: 4,
-                            },
-                            GnsLaneSpec {
-                                lane_idx: 1,
-                                priority: 1,
-                                weight: 1,
-                            },
-                        ],
-                    );
+                    if self
+                        .backend
+                        .configure_lanes(
+                            handle,
+                            &[
+                                GnsLaneSpec {
+                                    lane_idx: 0,
+                                    priority: 0,
+                                    weight: 4,
+                                },
+                                GnsLaneSpec {
+                                    lane_idx: 1,
+                                    priority: 1,
+                                    weight: 1,
+                                },
+                            ],
+                        )
+                        .is_err()
+                    {
+                        self.backend.close_connection(handle, 0, false);
+                        if !inbound && let Some(session) = self.alloc_session_id() {
+                            self.queue_event(TransportEvent::Disconnected {
+                                session,
+                                reason: DisconnectReason::TransportFault(0),
+                            });
+                        }
+                        continue;
+                    }
                     let Some(sid) = self.alloc_session_id() else {
                         self.backend.close_connection(handle, 8, false);
                         continue;
@@ -685,13 +742,13 @@ impl<B: GnsSocketBackend> GnsTransportDriver<B> {
                         GnsSession {
                             handle,
                             peer_id: None,
-                            lifecycle_delivered: false,
                             connected_delivered: false,
                             lifecycle: PeerLifecycle::Handshaking {
                                 created_at: now,
                                 client_handshake_sent: false,
-                                early_frames: VecDeque::new(),
-                                early_bytes: 0,
+                                early_frames: EarlyFrameBuffer::new(
+                                    self.config.max_reliable_message,
+                                ),
                                 pending_server_accept: None,
                             },
                             capabilities: Self::capabilities_for(),
@@ -700,7 +757,6 @@ impl<B: GnsSocketBackend> GnsTransportDriver<B> {
                             tx_bytes: 0,
                             rx_bytes: 0,
                             application_drops: 0,
-                            mtu_dirty: false,
                         },
                     );
                     self.handle_to_session.insert(handle, sid);
@@ -722,7 +778,7 @@ impl<B: GnsSocketBackend> GnsTransportDriver<B> {
                         .get(&sid)
                         .is_some_and(|s| matches!(s.lifecycle, PeerLifecycle::Connected));
                     if is_connected {
-                        let _ = self.deliver_connected_data_frame(sid, gns_lane, &payload, now);
+                        self.deliver_connected_data_frame(sid, gns_lane, &payload, now);
                         continue;
                     }
 
@@ -745,29 +801,11 @@ impl<B: GnsSocketBackend> GnsTransportDriver<B> {
                         && (gns_lane == 1
                             || (gns_lane == 0 && payload.first() == Some(&WIRE_TAG_DATA)));
                     if is_early_client_data {
-                        let max_early_bytes = self
-                            .config
-                            .max_reliable_message
-                            .saturating_mul(2)
-                            .max(256 * 1024);
-                        let mut overflowed = false;
                         if let Some(sess) = self.sessions.get_mut(&sid)
-                            && let PeerLifecycle::Handshaking {
-                                early_frames,
-                                early_bytes,
-                                ..
-                            } = &mut sess.lifecycle
+                            && let PeerLifecycle::Handshaking { early_frames, .. } =
+                                &mut sess.lifecycle
+                            && early_frames.push(gns_lane, payload).is_err()
                         {
-                            if early_frames.len() < MAX_EARLY_FRAMES
-                                && early_bytes.saturating_add(payload.len()) <= max_early_bytes
-                            {
-                                *early_bytes = early_bytes.saturating_add(payload.len());
-                                early_frames.push_back((gns_lane, payload));
-                            } else {
-                                overflowed = true;
-                            }
-                        }
-                        if overflowed {
                             self.teardown_session(
                                 sid,
                                 DisconnectReason::TransportFault(11),
@@ -953,12 +991,12 @@ impl<B: GnsSocketBackend> GnsTransportDriver<B> {
                         .backend
                         .quick_status(handle)
                         .and_then(|st| st.max_unreliable_payload);
-                    let mut early_replay = VecDeque::new();
                     if let Some(sess) = self.sessions.get_mut(&sid) {
                         if let PeerLifecycle::Handshaking { early_frames, .. } =
                             core::mem::replace(&mut sess.lifecycle, PeerLifecycle::Connected)
+                            && !early_frames.is_empty()
                         {
-                            early_replay = early_frames;
+                            self.replay = Some((sid, early_frames));
                         }
                         sess.negotiate(neg_rel, neg_unrel, wire_mtu);
                         let caps = sess.capabilities;
@@ -970,11 +1008,6 @@ impl<B: GnsSocketBackend> GnsTransportDriver<B> {
                             limits,
                         });
                     }
-                    self.replay.extend(
-                        early_replay
-                            .into_iter()
-                            .map(|(lane, payload)| (sid, lane, payload)),
-                    );
                 }
                 Ok(HandshakeResponse::Rejected { reason_code, .. }) => {
                     self.teardown_session(
@@ -1050,21 +1083,19 @@ impl<B: GnsSocketBackend> TransportDriver for GnsTransportDriver<B> {
             }
         }
 
-        let drain_out = drain_session_fenced_events(
-            &mut self.pending_events,
-            budget,
-            TransportEvent::session_id,
-            TransportEvent::budget_bytes,
-            |ev| {
-                if matches!(ev, TransportEvent::Connected { .. })
-                    && let Some(session) = self.sessions.get_mut(&ev.session_id())
-                {
-                    session.lifecycle_delivered = true;
-                    session.connected_delivered |= matches!(ev, TransportEvent::Connected { .. });
+        let start = events.len();
+        let drain_out = self.pending_events.drain_with_budget(budget, events);
+        for event in events.iter().skip(start) {
+            match event {
+                TransportEvent::Connected { session, .. } => {
+                    if let Some(sess) = self.sessions.get_mut(session) {
+                        sess.connected_delivered = true;
+                    }
                 }
-                events.push(ev);
-            },
-        );
+                TransportEvent::Disconnected { .. } => self.queued_terminals -= 1,
+                _ => {}
+            }
+        }
         let blocked_event_min_bytes = drain_out.blocked_event_min_bytes;
 
         let mut next_wakeup: Option<Timestamp> = None;
@@ -1098,9 +1129,7 @@ impl<B: GnsSocketBackend> TransportDriver for GnsTransportDriver<B> {
 
         PollOutcome {
             next_wakeup,
-            has_pending_work: !self.pending_events.is_empty()
-                || backend_had_more
-                || self.sessions.values().any(|s| s.mtu_dirty),
+            has_pending_work: !self.pending_events.is_empty() || backend_had_more,
             blocked_event_min_bytes,
         }
     }
@@ -1127,26 +1156,13 @@ impl<B: GnsSocketBackend> TransportDriver for GnsTransportDriver<B> {
             Lane::UnreliableFast => sess.limits.max_unreliable_payload,
             Lane::ReliableBulk | Lane::ReliableOrdered => sess.limits.max_reliable_message,
         };
-        if message.lane == Lane::UnreliableFast && max_len == 0 {
-            return Err(RejectedMessage {
-                message,
-                error: SendError::UnsupportedLane,
-            });
-        }
-        let actual = message.payload.len();
-        if actual > max_len {
-            return Err(RejectedMessage {
-                message,
-                error: SendError::TooLarge {
-                    actual,
-                    maximum: max_len,
-                },
-            });
-        }
-        if message.lane == Lane::UnreliableFast && message.is_expired(now) {
+        let OutboundSendDisposition::Send(message) =
+            validate_outbound_send(sess.limits, message, now)?
+        else {
             sess.application_drops = sess.application_drops.saturating_add(1);
             return Ok(());
-        }
+        };
+        let actual = message.payload.len();
         let Ok(wire) = encode_data_frame(message.lane, &message.payload, max_len) else {
             return Err(RejectedMessage {
                 message,
@@ -1255,247 +1271,56 @@ impl<B: GnsSocketBackend> TransportDriver for GnsTransportDriver<B> {
     }
 }
 
-// ============================================================================
-// Deterministic In-Memory `MockGnsNetwork` / `MockGnsBackend` for Verification
-// ============================================================================
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::MockGnsNetwork;
 
-struct MockPeerLink {
-    remote_endpoint: usize,
-    remote_handle: GnsConnHandle,
-    configured_lanes: Vec<GnsLaneSpec>,
-    status: GnsQuickStatus,
-    closed: bool,
-}
-
-#[derive(Default)]
-struct MockEndpointState {
-    inbox: VecDeque<GnsInboundFrame>,
-    links: BTreeMap<GnsConnHandle, MockPeerLink>,
-    next_handle: u32,
-}
-
-/// Shared deterministic in-memory GNS fabric connecting multiple [`MockGnsBackend`] endpoints.
-#[derive(Default, Clone)]
-pub struct MockGnsNetwork {
-    endpoints: Rc<RefCell<Vec<MockEndpointState>>>,
-}
-
-impl MockGnsNetwork {
-    /// Creates an empty in-memory mock GNS network.
-    #[must_use]
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Creates a new [`MockGnsBackend`] endpoint attached to this mock GNS fabric.
-    pub fn create_backend(&self) -> MockGnsBackend {
-        let mut eps = self.endpoints.borrow_mut();
-        let id = eps.len();
-        eps.push(MockEndpointState {
-            inbox: VecDeque::new(),
-            links: BTreeMap::new(),
-            next_handle: 1,
-        });
-        MockGnsBackend {
-            net: self.clone(),
-            endpoint_id: id,
-            max_queued_per_link: 256,
-        }
-    }
-
-    /// Connects a client backend to a server backend with simulated native GNS status metrics.
-    pub fn connect(
-        &self,
-        server: &MockGnsBackend,
-        client: &MockGnsBackend,
-        simulated_status: GnsQuickStatus,
-    ) -> (GnsConnHandle, GnsConnHandle) {
-        let mut eps = self.endpoints.borrow_mut();
-        let srv_h = if let Some(s) = eps.get_mut(server.endpoint_id) {
-            let h = GnsConnHandle(s.next_handle);
-            s.next_handle = s.next_handle.wrapping_add(1).max(1);
-            h
-        } else {
-            return (GnsConnHandle(0), GnsConnHandle(0));
+    #[test]
+    fn mtu_revision_saturates_even_after_coalescing() -> Result<(), GnsError> {
+        let net = MockGnsNetwork::new();
+        let backend = net.create_backend();
+        let socket = net.create_backend();
+        let (handle, _) = net.connect(&backend, &socket, GnsQuickStatus::default());
+        let mut server =
+            GnsTransportDriver::new_server(backend.clone(), GnsConfig::default(), |_: &[u8]| {
+                Ok(PeerId(1))
+            })?;
+        let mut client = GnsTransportDriver::new_client(socket, GnsConfig::default(), Vec::new())?;
+        let mut events = Vec::new();
+        let now = Timestamp::ZERO;
+        let _ = client.poll(now, &mut events, PollBudget::default());
+        let _ = server.poll(now, &mut events, PollBudget::default());
+        let Some((&sid, sess)) = server.sessions.iter_mut().next() else {
+            return Err(GnsError::InvalidConfig("missing test session"));
         };
-        let cli_h = if let Some(c) = eps.get_mut(client.endpoint_id) {
-            let h = GnsConnHandle(c.next_handle);
-            c.next_handle = c.next_handle.wrapping_add(1).max(1);
-            h
-        } else {
-            return (GnsConnHandle(0), GnsConnHandle(0));
-        };
-        if let Some(s) = eps.get_mut(server.endpoint_id) {
-            s.links.insert(
-                srv_h,
-                MockPeerLink {
-                    remote_endpoint: client.endpoint_id,
-                    remote_handle: cli_h,
-                    configured_lanes: Vec::new(),
-                    status: simulated_status,
-                    closed: false,
+        sess.limits.revision = u32::MAX - 1;
+        events.clear();
+        for size in [502, 602] {
+            backend.set_status(
+                handle,
+                GnsQuickStatus {
+                    max_unreliable_payload: Some(size),
+                    ..Default::default()
                 },
             );
-            s.inbox.push_back(GnsInboundFrame::Connected {
-                handle: srv_h,
-                inbound: true,
-            });
-        }
-        if let Some(c) = eps.get_mut(client.endpoint_id) {
-            c.links.insert(
-                cli_h,
-                MockPeerLink {
-                    remote_endpoint: server.endpoint_id,
-                    remote_handle: srv_h,
-                    configured_lanes: Vec::new(),
-                    status: simulated_status,
-                    closed: false,
+            let _ = server.poll(
+                now,
+                &mut events,
+                PollBudget {
+                    max_events: 0,
+                    max_bytes: 0,
                 },
             );
-            c.inbox.push_back(GnsInboundFrame::Connected {
-                handle: cli_h,
-                inbound: false,
-            });
+            assert_eq!(
+                server.payload_limits(sid).map(|l| l.revision),
+                Some(u32::MAX)
+            );
         }
-        (srv_h, cli_h)
-    }
-}
-
-/// Deterministic in-memory [`GnsSocketBackend`] for unit/integration tests and CI without Valve SDK.
-#[derive(Clone)]
-pub struct MockGnsBackend {
-    net: MockGnsNetwork,
-    endpoint_id: usize,
-    max_queued_per_link: usize,
-}
-
-impl MockGnsBackend {
-    /// Inspects the [`GnsLaneSpec`] slice configured via `ConfigureConnectionLanes` for `handle`.
-    #[must_use]
-    pub fn configured_lanes(&self, handle: GnsConnHandle) -> Vec<GnsLaneSpec> {
-        self.net
-            .endpoints
-            .borrow()
-            .get(self.endpoint_id)
-            .and_then(|ep| ep.links.get(&handle))
-            .map(|l| l.configured_lanes.clone())
-            .unwrap_or_default()
-    }
-
-    /// Updates simulated native GNS status (e.g. dynamic path MTU changes) on `handle`.
-    pub fn set_status(&self, handle: GnsConnHandle, status: GnsQuickStatus) {
-        if let Some(ep) = self.net.endpoints.borrow_mut().get_mut(self.endpoint_id)
-            && let Some(link) = ep.links.get_mut(&handle)
-        {
-            link.status = status;
-        }
-    }
-
-    /// Number of active `MockPeerLink` entries currently held by this backend (verifies zero leaks).
-    #[must_use]
-    pub fn active_link_count(&self) -> usize {
-        self.net
-            .endpoints
-            .borrow()
-            .get(self.endpoint_id)
-            .map_or(0, |ep| ep.links.len())
-    }
-
-    /// Reorders the front two queued inbound frames (for deterministic cross-lane race tests).
-    pub fn swap_first_two_inbox_frames(&self) {
-        if let Some(ep) = self.net.endpoints.borrow_mut().get_mut(self.endpoint_id)
-            && ep.inbox.len() >= 2
-        {
-            ep.inbox.swap(0, 1);
-        }
-    }
-}
-
-impl GnsSocketBackend for MockGnsBackend {
-    fn configure_lanes(&mut self, handle: GnsConnHandle, lanes: &[GnsLaneSpec]) {
-        if let Some(ep) = self.net.endpoints.borrow_mut().get_mut(self.endpoint_id)
-            && let Some(link) = ep.links.get_mut(&handle)
-        {
-            link.configured_lanes = lanes.to_vec();
-        }
-    }
-
-    fn send_message(
-        &mut self,
-        handle: GnsConnHandle,
-        gns_lane: u16,
-        _flags: GnsSendFlags,
-        payload: &[u8],
-    ) -> Result<(), GnsSendError> {
-        let mut eps = self.net.endpoints.borrow_mut();
-        let (remote_ep, remote_handle) = {
-            let Some(ep) = eps.get(self.endpoint_id) else {
-                return Err(GnsSendError::NotConnected);
-            };
-            let Some(link) = ep.links.get(&handle) else {
-                return Err(GnsSendError::NotConnected);
-            };
-            if link.closed {
-                return Err(GnsSendError::NotConnected);
-            }
-            (link.remote_endpoint, link.remote_handle)
-        };
-        let Some(dst) = eps.get_mut(remote_ep) else {
-            return Err(GnsSendError::NotConnected);
-        };
-        if dst.inbox.len() >= self.max_queued_per_link {
-            return Err(GnsSendError::BufferFull);
-        }
-        dst.inbox.push_back(GnsInboundFrame::Message {
-            handle: remote_handle,
-            gns_lane,
-            payload: payload.to_vec(),
-        });
+        let _ = server.poll(now, &mut events, PollBudget::default());
+        assert!(
+            matches!(events.as_slice(), [TransportEvent::PayloadLimitsChanged { limits, .. }] if limits.revision == u32::MAX && limits.max_unreliable_payload == 600)
+        );
         Ok(())
-    }
-
-    fn poll_events(&mut self, out: &mut Vec<GnsInboundFrame>, max_events: usize) {
-        if let Some(ep) = self.net.endpoints.borrow_mut().get_mut(self.endpoint_id) {
-            for _ in 0..max_events {
-                let Some(ev) = ep.inbox.pop_front() else {
-                    break;
-                };
-                if let GnsInboundFrame::Closed { handle, .. } = &ev {
-                    ep.links.remove(handle);
-                }
-                out.push(ev);
-            }
-        }
-    }
-
-    fn quick_status(&self, handle: GnsConnHandle) -> Option<GnsQuickStatus> {
-        self.net
-            .endpoints
-            .borrow()
-            .get(self.endpoint_id)?
-            .links
-            .get(&handle)
-            .map(|l| l.status)
-    }
-
-    fn flush_connection(&mut self, _handle: GnsConnHandle) {}
-
-    fn close_connection(&mut self, handle: GnsConnHandle, code: u16, _linger: bool) {
-        let mut eps = self.net.endpoints.borrow_mut();
-        let remote = eps
-            .get_mut(self.endpoint_id)
-            .and_then(|ep| ep.links.remove(&handle))
-            .map(|link| (link.remote_endpoint, link.remote_handle));
-        if let Some((remote_ep, remote_handle)) = remote
-            && let Some(dst) = eps.get_mut(remote_ep)
-        {
-            if let Some(rlink) = dst.links.get_mut(&remote_handle) {
-                rlink.closed = true;
-            }
-            dst.inbox.push_back(GnsInboundFrame::Closed {
-                handle: remote_handle,
-                reason: DisconnectReason::RemoteClose(code),
-            });
-        }
     }
 }

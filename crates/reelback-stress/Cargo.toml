@@ -21,7 +21,7 @@ reelback = { version = "0.1.0", path = "../..", features = ["std", "simnet", "ba
 reelback-trace = { version = "0.1.0", path = "../reelback-trace" }
 reelback-simnet = { workspace = true, features = ["std"] }
 reelback-baryx = { workspace = true, features = ["std", "3d", "character", "vehicle", "f64-world"] }
-reelback-steam = { workspace = true }
+reelback-steam = { workspace = true, features = ["mock"] }
 baryx-3d = { workspace = true, features = ["std", "f64-world"] }
 baryx-character = { workspace = true, features = ["std", "3d"] }
 baryx-vehicle = { workspace = true, features = ["std"] }

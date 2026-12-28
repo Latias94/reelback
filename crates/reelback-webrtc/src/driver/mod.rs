@@ -7,12 +7,11 @@ mod engine;
 pub use endpoints::{WebRtcClientDriver, WebRtcServerDriver};
 
 use core::fmt;
-use std::collections::VecDeque;
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
 use reelback_core::{
-    Lane, LaneTelemetry, OutboundMessage, PayloadLimits, PeerId, SessionId, Timestamp,
+    EarlyFrameBuffer, Lane, LaneTelemetry, PayloadLimits, PeerId, SessionId, Timestamp,
     TransportCapabilities, TransportTelemetry,
 };
 use str0m::Rtc;
@@ -41,8 +40,6 @@ pub(super) const DEFAULT_SDP_MAX_MESSAGE_SIZE: usize = 65_536;
 pub(super) const ORDERED_FRAME_OVERHEAD: usize = 1;
 /// Framing header overhead on client handshake request (`[TAG, version:2, max_rel:4, max_unrel:4]`).
 pub(super) const HANDSHAKE_REQ_HEADER_BYTES: usize = 11;
-/// Maximum early cross-channel frames buffered on a client while awaiting `HandshakeOk` (P1-10).
-pub(super) const MAX_EARLY_FRAMES: usize = 32;
 
 /// Configuration for [`WebRtcServerDriver`] and [`WebRtcClientDriver`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -224,13 +221,11 @@ pub(super) struct PendingServerAccept {
     pub(super) limits: PayloadLimits,
 }
 
-#[derive(Debug, Clone)]
 pub(super) enum PeerLifecycle {
     Handshaking {
         created_at: Timestamp,
         client_handshake_sent: bool,
-        early_frames: VecDeque<(Lane, Vec<u8>)>,
-        early_bytes: usize,
+        early_frames: EarlyFrameBuffer<Lane>,
         pending_req: Option<HandshakeRequest>,
         pending_accept: Option<PendingServerAccept>,
     },
@@ -248,6 +243,7 @@ pub(super) struct WebRtcSession {
     pub(super) peer_id: Option<PeerId>,
     pub(super) lifecycle: PeerLifecycle,
     pub(super) connected_delivered: bool,
+    pub(super) pending_normal: usize,
     pub(super) channels: [Option<ChannelId>; 3],
     pub(super) capabilities: TransportCapabilities,
     pub(super) remote_sdp_max_message_size: usize,
@@ -262,57 +258,81 @@ pub(super) struct WebRtcSession {
     pub(super) rx_bytes: u64,
     pub(super) application_drops: u64,
     pub(super) lane_buffered_bytes: [usize; 3],
-    /// Per-session bounded queue for deadline-bearing `Lane::UnreliableFast` messages kept
-    /// separate until SCTP handoff so one stalled session cannot starve siblings.
-    pub(super) timed_fast: VecDeque<OutboundMessage>,
 }
 
 impl WebRtcSession {
-    pub(super) fn channel_id(&self, lane: Lane) -> Option<ChannelId> {
-        match lane {
-            Lane::UnreliableFast => self.channels[0],
-            Lane::ReliableBulk => self.channels[1],
-            Lane::ReliableOrdered => self.channels[2],
+    fn new_handshaking(
+        rtc: Rtc,
+        next_timeout: Option<Instant>,
+        now: Timestamp,
+        config: WebRtcConfig,
+        capabilities: TransportCapabilities,
+        pending_offer: Option<SdpPendingOffer>,
+        remote_sdp_max_message_size: usize,
+    ) -> Self {
+        Self {
+            rtc,
+            next_timeout,
+            pending_offer,
+            capabilities,
+            remote_sdp_max_message_size,
+            peer_id: None,
+            connected_delivered: false,
+            pending_normal: 0,
+            lifecycle: PeerLifecycle::Handshaking {
+                created_at: now,
+                client_handshake_sent: false,
+                early_frames: EarlyFrameBuffer::new(config.max_reliable_message),
+                pending_req: None,
+                pending_accept: None,
+            },
+            channels: [None; 3],
+            limits: PayloadLimits {
+                max_unreliable_payload: config.max_unreliable_payload,
+                max_reliable_message: config.max_reliable_message,
+                preferred_bulk_chunk: config.preferred_bulk_chunk.min(config.max_reliable_message),
+                revision: 0,
+            },
+            remote_addr: None,
+            needs_drain: true,
+            smoothed_rtt_us: None,
+            packet_loss_ppm: None,
+            tx_bytes: 0,
+            rx_bytes: 0,
+            application_drops: 0,
+            lane_buffered_bytes: [0; 3],
         }
     }
 
+    pub(super) fn channel_id(&self, lane: Lane) -> Option<ChannelId> {
+        self.channels.get(lane.index()).copied().flatten()
+    }
+
     pub(super) fn set_channel_id(&mut self, lane: Lane, id: ChannelId) {
-        match lane {
-            Lane::UnreliableFast => self.channels[0] = Some(id),
-            Lane::ReliableBulk => self.channels[1] = Some(id),
-            Lane::ReliableOrdered => self.channels[2] = Some(id),
+        if let Some(slot) = self.channels.get_mut(lane.index()) {
+            *slot = Some(id);
         }
     }
 
     pub(super) fn lane_for_channel(&self, id: ChannelId) -> Option<Lane> {
-        if self.channels[0] == Some(id) {
-            Some(Lane::UnreliableFast)
-        } else if self.channels[1] == Some(id) {
-            Some(Lane::ReliableBulk)
-        } else if self.channels[2] == Some(id) {
-            Some(Lane::ReliableOrdered)
-        } else {
-            None
-        }
+        [
+            Lane::UnreliableFast,
+            Lane::ReliableBulk,
+            Lane::ReliableOrdered,
+        ]
+        .into_iter()
+        .find(|&lane| self.channel_id(lane) == Some(id))
     }
 
     pub(super) fn all_channels_open(&self) -> bool {
-        self.channels[0].is_some() && self.channels[1].is_some() && self.channels[2].is_some()
+        self.channels.iter().all(Option::is_some)
     }
 
     pub(super) fn refresh_buffered_amounts(&mut self) {
-        for (idx, lane) in [
-            (0usize, Lane::UnreliableFast),
-            (1usize, Lane::ReliableBulk),
-            (2usize, Lane::ReliableOrdered),
-        ] {
-            let buffered = self
-                .channel_id(lane)
+        for (channel, bytes) in self.channels.iter().zip(&mut self.lane_buffered_bytes) {
+            *bytes = channel
                 .and_then(|id| self.rtc.channel(id))
                 .map_or(0, |mut ch| ch.buffered_amount());
-            if let Some(slot) = self.lane_buffered_bytes.get_mut(idx) {
-                *slot = buffered;
-            }
         }
     }
 
@@ -328,26 +348,10 @@ impl WebRtcSession {
             tx_bytes: self.tx_bytes,
             rx_bytes: self.rx_bytes,
             application_drops: self.application_drops,
-            lanes: [
-                LaneTelemetry {
-                    queued_messages: 0,
-                    queued_bytes: self.lane_buffered_bytes[0],
-                    unacked_bytes: None,
-                    software_retransmits: 0,
-                },
-                LaneTelemetry {
-                    queued_messages: 0,
-                    queued_bytes: self.lane_buffered_bytes[1],
-                    unacked_bytes: None,
-                    software_retransmits: 0,
-                },
-                LaneTelemetry {
-                    queued_messages: 0,
-                    queued_bytes: self.lane_buffered_bytes[2],
-                    unacked_bytes: None,
-                    software_retransmits: 0,
-                },
-            ],
+            lanes: self.lane_buffered_bytes.map(|queued_bytes| LaneTelemetry {
+                queued_bytes,
+                ..Default::default()
+            }),
             ..TransportTelemetry::default()
         }
     }

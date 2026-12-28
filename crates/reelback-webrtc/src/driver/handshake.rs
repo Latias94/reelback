@@ -294,16 +294,15 @@ impl WebRtcEngine {
                     self.teardown_session(session_id, DisconnectReason::TransportFault(2));
                     return;
                 }
-                let mut early_replay = VecDeque::new();
-                let (caps, limits) = {
+                let (caps, limits, mut early_replay) = {
                     let Some(sess) = self.sessions.get_mut(&session_id) else {
                         return;
                     };
-                    if let PeerLifecycle::Handshaking { early_frames, .. } =
+                    let PeerLifecycle::Handshaking { early_frames, .. } =
                         core::mem::replace(&mut sess.lifecycle, PeerLifecycle::Connected)
-                    {
-                        early_replay = early_frames;
-                    }
+                    else {
+                        return;
+                    };
                     sess.limits = PayloadLimits {
                         max_unreliable_payload: negotiated_unrel,
                         max_reliable_message: negotiated_rel,
@@ -311,7 +310,7 @@ impl WebRtcEngine {
                         revision: 0,
                     };
 
-                    (sess.capabilities, sess.limits)
+                    (sess.capabilities, sess.limits, early_frames)
                 };
                 if !self.push_event(TransportEvent::Connected {
                     session: session_id,
@@ -323,7 +322,7 @@ impl WebRtcEngine {
                     return;
                 }
                 // Replay any early cross-channel frames that raced ahead of `HandshakeOk` (P1-10).
-                for (lane, payload) in early_replay {
+                while let Some((lane, payload)) = early_replay.pop_front() {
                     let ceiling = if lane == Lane::UnreliableFast {
                         limits.max_unreliable_payload
                     } else {

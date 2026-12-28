@@ -146,12 +146,38 @@ fn webrtc_ice_lite_dtls_sctp_three_lanes_and_limits() {
         client.telemetry(client_sid, now).unwrap().application_drops,
         before + 1
     );
+    // A live deadline is checked at handoff, so the following untimed frame
+    // cannot overtake it even if the deadline passes before the next poll.
+    client
+        .try_send(client_sid, OutboundMessage::fast_input(vec![10], None), now)
+        .unwrap();
     now = now.saturating_add_micros(20);
     client.flush(now);
     assert_eq!(
         client.telemetry(client_sid, now).unwrap().application_drops,
-        before + 2
+        before + 1
     );
+
+    for _ in 0..20 {
+        pump_pair(
+            &mut server,
+            &mut client,
+            now,
+            &mut server_events,
+            &mut client_events,
+        );
+        now = now.saturating_add_micros(10_000);
+    }
+    let fast: Vec<_> = server_events
+        .iter()
+        .filter_map(|ev| match ev {
+            TransportEvent::Message(m) if m.lane == Lane::UnreliableFast => {
+                Some(m.payload.as_slice())
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(fast, [[9], [10]]);
 
     let caps = client.capabilities(client_sid).expect("client caps");
     assert_eq!(caps.unreliable, UnreliableCapability::PartialReliability);
@@ -697,4 +723,57 @@ fn webrtc_empty_messages_survive_all_three_data_channels() {
             "{lane:?} {se:?}"
         );
     }
+}
+
+#[test]
+fn fast_deadlines_obey_the_same_sctp_buffer_limit() {
+    let cfg = WebRtcConfig {
+        max_reliable_message: 2048,
+        max_unreliable_payload: 1024,
+        sctp_max_buffered_amount: 4096,
+        ..Default::default()
+    };
+    let mut server = WebRtcServerDriver::new(
+        cfg,
+        SocketAddr::from(([127, 0, 0, 1], 35021)),
+        PrefixTokenAuth { next_peer: 1 },
+    )
+    .unwrap();
+    let mut client = WebRtcClientDriver::new(
+        cfg,
+        SocketAddr::from(([127, 0, 0, 1], 35022)),
+        b"WEBRTC-OK:pressure".to_vec(),
+    )
+    .unwrap();
+    let mut now = Timestamp::ZERO;
+    let (sid, offer) = client.create_offer(now).unwrap();
+    let (_, answer) = server.accept_offer(&offer, now).unwrap();
+    client.accept_answer(sid, &answer, now).unwrap();
+    for _ in 0..200 {
+        pump_pair(&mut server, &mut client, now, &mut vec![], &mut vec![]);
+        if client.capabilities(sid).is_some() {
+            break;
+        }
+        now = now.saturating_add_micros(10_000);
+    }
+    assert!(client.capabilities(sid).is_some());
+    // Withhold peer ACKs but keep the UDP queue empty. Only SCTP can block.
+    let fast = |deadline| OutboundMessage::fast_input(vec![42; 1024], deadline);
+    for n in 0..64 {
+        let msg = fast((n % 2 == 0).then_some(now));
+        let result = client.try_send(sid, msg, now);
+        client.drain_transmits(&mut Vec::new());
+        if let Err(rejected) = result {
+            assert!(n > 0);
+            assert_eq!(rejected.error, SendError::WouldBlock);
+            for deadline in [Some(now), None] {
+                let msg = fast(deadline);
+                let rejected = client.try_send(sid, msg.clone(), now).unwrap_err();
+                assert_eq!(rejected.error, SendError::WouldBlock);
+                assert_eq!(rejected.message, msg);
+            }
+            return;
+        }
+    }
+    panic!("SCTP did not apply backpressure with ACKs withheld");
 }
