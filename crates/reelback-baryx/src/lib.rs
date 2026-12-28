@@ -10,17 +10,24 @@
 //! forwards Baryx support for its separate double-precision types. Neither adapter wraps
 //! those types. Only the 3D host exposes rollback capacity reservation in Baryx 0.5.
 //!
+//! Portable envelopes retain the `RBBX2D02` and `RBBX3D02` layouts and v2 digest domains.
+//! A 3D checkpoint import preserves the receiver's capacity budget. Oversized worlds
+//! fail atomically. Local snapshots instead restore their captured budget.
+//!
 //! # Stateful rollback
 //!
 //! Pass state through the extra parameter of the driver's step method. A capture-only
 //! implementation cannot accidentally inherit empty restore, digest, codec or shift hooks.
 //!
 //! ```compile_fail,E0046
-//! use reelback_baryx::BaryxRollbackExtra3d;
+//! use reelback_baryx::{BaryxError, BaryxRollbackExtra};
 //! struct Incomplete(u32);
-//! impl BaryxRollbackExtra3d for Incomplete {
+//! impl BaryxRollbackExtra<baryx_3d::Vec3> for Incomplete {
 //!     type Snapshot = u32;
-//!     fn capture(&self, slot: &mut Option<u32>) { *slot = Some(self.0); }
+//!     fn capture(&self, slot: &mut Option<u32>) -> Result<(), BaryxError> {
+//!         *slot = Some(self.0);
+//!         Ok(())
+//!     }
 //! }
 //! ```
 //!
@@ -63,16 +70,20 @@ extern crate alloc;
 extern crate std;
 
 #[cfg(any(feature = "2d", feature = "3d"))]
-mod host_common;
+mod engine;
+#[cfg(any(feature = "2d", feature = "3d"))]
+mod host;
+#[cfg(any(feature = "2d", feature = "3d"))]
+mod metadata;
 pub mod origin;
 
 #[cfg(feature = "3d")]
-pub mod host3d;
+mod dim3d;
 #[cfg(feature = "3d")]
 pub mod lag_comp;
 
 #[cfg(feature = "2d")]
-pub mod host2d;
+mod dim2d;
 
 /// Re-export of `reelback-core` so host crates depending on `reelback-baryx` do not need to add
 /// a redundant direct `reelback-core` dependency just to implement `BaryxSimDriver2d/3d` or drive
@@ -91,16 +102,20 @@ pub use origin::{
     BaryxCapacityParity, BaryxError, DEFAULT_MAX_CHECKPOINT_ENVELOPE_BYTES, OriginRegistry,
 };
 
-#[cfg(all(feature = "3d", feature = "vehicle"))]
-pub use host3d::reconcile_vehicle_3d;
+#[cfg(feature = "2d")]
+pub use dim2d::{BaryxHost2d, BaryxSimDriver2d, BaryxSnapshot2d, Dim2d};
+#[cfg(all(feature = "2d", feature = "character"))]
+pub use dim2d::{reconcile_character_2d, reconcile_character_2d_with_rotation};
 #[cfg(feature = "3d")]
-pub use host3d::{BaryxHost3d, BaryxRollbackExtra3d, BaryxSimDriver3d, BaryxSnapshot3d};
+pub use dim3d::{BaryxHost3d, BaryxSimDriver3d, BaryxSnapshot3d, Dim3d};
 #[cfg(all(feature = "3d", feature = "character"))]
-pub use host3d::{reconcile_character_3d, reconcile_character_3d_with_rotation};
+pub use dim3d::{reconcile_character_3d, reconcile_character_3d_with_rotation};
+#[cfg(any(feature = "2d", feature = "3d"))]
+pub use engine::BaryxDim;
+/// Alternate spelling of the unified trait with its default `Vec3` displacement.
+#[cfg(feature = "3d")]
+pub use host::BaryxRollbackExtra as BaryxRollbackExtra3d;
+#[cfg(any(feature = "2d", feature = "3d"))]
+pub use host::{BaryxHost, BaryxRollbackExtra, BaryxSimDriver, BaryxSnapshot};
 #[cfg(feature = "3d")]
 pub use lag_comp::{DuplicateVolume, LagCompRing3d, LagCompVolume3d};
-
-#[cfg(feature = "2d")]
-pub use host2d::{BaryxHost2d, BaryxRollbackExtra2d, BaryxSimDriver2d, BaryxSnapshot2d};
-#[cfg(all(feature = "2d", feature = "character"))]
-pub use host2d::{reconcile_character_2d, reconcile_character_2d_with_rotation};

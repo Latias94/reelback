@@ -1,13 +1,13 @@
 //! Side-effect-free historical swept `[T, T+1]` `Bvh4Tree3d` lag compensation with `f64`
-//! ray-origin rebasing, wide-span `f64` fallback, multi-part `volume_id` pairing, and
+//! ray-origin rebasing, `f64` overflow volumes, multi-part `volume_id` pairing, and
 //! RTT-clamped rewind enforcement (ADR-0005).
 //!
 //! Completely decoupled from live `World3d` state: never mutates live BVH trees or borrows
 //! vehicle/ragdoll extension pointers, rewinds hitboxes and dynamic occluders (doors/platforms/
 //! vehicles) onto the exact same timeline, and preserves millimeter accuracy at 100 km coordinates.
 
-use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
+use alloc::{boxed::Box, collections::VecDeque};
 
 use baryx_foundation::bvh::{Bvh4BuildScratch3d, Bvh4Leaf3d, Bvh4Tree3d, CollisionFilter, Ray3d};
 use baryx_foundation::math::{Aabb3, Vec3};
@@ -16,9 +16,8 @@ use reelback_core::{CompletedTick, EntityKey, LagCompBackend, LagCompHit, LagCom
 
 /// Safe single-precision rebasing radius (`16 km`) around `rebase_origin_f64`.
 ///
-/// Queries or intervals spanning beyond this radius seamlessly bypass `f32` BVH narrowing and
-/// evaluate exact double-precision slab intersections directly so 100 km worlds never lose
-/// sub-millimeter hit accuracy even when distant volumes coexist with origin-anchored volumes.
+/// Only volumes outside this cube need a direct `f64` scan. Rays are clipped
+/// to its entry point in double precision before local BVH traversal.
 const SAFE_F32_REBASE_SPAN_M: f64 = 16_384.0;
 
 /// Repeated identity in a single lag compensation frame.
@@ -52,13 +51,16 @@ impl LagCompVolume3d {
 struct LagCompFrame3d {
     tick: CompletedTick,
     volumes: Vec<LagCompVolume3d>,
+    exact: Option<Box<CachedBvh>>,
+    swept: Option<Box<CachedBvh>>,
 }
 
 #[derive(Debug, Clone)]
-struct CachedIntervalBvh {
-    base_tick: CompletedTick,
+struct CachedBvh {
     rebase_origin_f64: [f64; 3],
-    exceeds_f32_span: bool,
+    overflow: Vec<SweptVolumePair>,
+    #[cfg(test)]
+    visited: core::cell::Cell<usize>,
     tree: Bvh4Tree3d,
     /// Per-leaf swept volume pairs for exact `f64` sub-tick center + half-extent refinement.
     pairs: Vec<SweptVolumePair>,
@@ -77,16 +79,13 @@ struct SweptVolumePair {
 
 /// Bounded ring of historical hitboxes and dynamic occluders implementing [`LagCompBackend`].
 ///
-/// Builds per-interval swept `[T, T+1]` `Bvh4Tree3d` structures lazily on query (avoiding 100–1000x
-/// whole-window temporal union AABB inflation), invalidates stale interval caches whenever a new
-/// consecutive tick arrives, enforces `query.clamped_rewind_ms()`, and rebases leaf bounds in `f64`
-/// (with exact `f64` scan fallback for >16 km world spans).
+/// Each immutable frame lazily caches its own exact-tick tree and, once the next
+/// consecutive frame exists, its swept tree. Both expire with the base frame.
 pub struct LagCompRing3d {
     max_frames: usize,
     tick_num_ms: u32,
     tick_den: u32,
-    frames: Vec<LagCompFrame3d>,
-    interval_cache: BTreeMap<CompletedTick, CachedIntervalBvh>,
+    frames: VecDeque<LagCompFrame3d>,
     build_scratch: Bvh4BuildScratch3d,
 }
 
@@ -99,8 +98,7 @@ impl LagCompRing3d {
             max_frames: max_frames.max(2),
             tick_num_ms: 16,
             tick_den: 1,
-            frames: Vec::new(),
-            interval_cache: BTreeMap::new(),
+            frames: VecDeque::new(),
             build_scratch: Bvh4BuildScratch3d::default(),
         }
     }
@@ -128,8 +126,7 @@ impl LagCompRing3d {
 
     /// Records one completed server tick's dynamic hitboxes and occluders.
     ///
-    /// Filters out non-finite or negative-extent volumes and invalidates any cached interval
-    /// anchored at the preceding tick so newly arriving `T+1` frames are immediately reflected.
+    /// Filters out non-finite or negative-extent volumes.
     /// Rejects duplicate keys before changing history or the interval cache.
     pub fn try_push_frame(
         &mut self,
@@ -142,19 +139,19 @@ impl LagCompRing3d {
                 return Err(DuplicateVolume(left.entity, left.volume_id));
             }
         }
-        if let Some(last) = self.frames.last() {
-            if tick <= last.tick {
-                return Ok(());
-            }
-            let prev_tick = last.tick;
-            self.interval_cache.remove(&prev_tick);
+        if self.frames.back().is_some_and(|last| tick <= last.tick) {
+            return Ok(());
         }
         volumes.retain(LagCompVolume3d::is_valid);
-        self.frames.push(LagCompFrame3d { tick, volumes });
-        while self.frames.len() > self.max_frames {
-            let removed = self.frames.remove(0);
-            self.interval_cache.remove(&removed.tick);
+        if self.frames.len() == self.max_frames {
+            self.frames.pop_front();
         }
+        self.frames.push_back(LagCompFrame3d {
+            tick,
+            volumes,
+            exact: None,
+            swept: None,
+        });
         Ok(())
     }
 
@@ -172,109 +169,114 @@ impl LagCompRing3d {
         self.frames.is_empty()
     }
 
-    fn ensure_interval_bvh(&mut self, target_tick: CompletedTick) -> Option<&CachedIntervalBvh> {
-        if !self.interval_cache.contains_key(&target_tick) {
-            let idx0 = self
-                .frames
-                .binary_search_by_key(&target_tick, |f| f.tick)
-                .ok()?;
-            let f0 = self.frames.get(idx0)?;
-            // Require exact consecutive tick `T + 1` before building/caching a swept `[T, T+1]` BVH!
-            let next_tick = CompletedTick(target_tick.get().checked_add(1)?);
-            let f1 = self.frames.get(idx0 + 1)?;
-            if f1.tick != next_tick {
-                return None;
-            }
-
-            let rebase_origin_f64 = f0.volumes.first().map_or([0.0; 3], |v| v.center_f64);
-
-            // Both frames are sorted and unique. Merge without a second lookup table.
-            let mut next = f1.volumes.iter().copied().peekable();
-            let mut pairs = Vec::with_capacity(f0.volumes.len());
-            let mut leaves = Vec::with_capacity(f0.volumes.len());
-            let mut exceeds_f32_span = false;
-
-            for &v0 in &f0.volumes {
-                let key = (v0.entity, v0.volume_id);
-                while next.peek().is_some_and(|v| (v.entity, v.volume_id) < key) {
-                    next.next();
+    fn ensure_bvh(&mut self, tick: CompletedTick, swept: bool) -> Option<&CachedBvh> {
+        let idx = self.frames.binary_search_by_key(&tick, |f| f.tick).ok()?;
+        let frame = self.frames.get(idx)?;
+        let cached = if swept { &frame.swept } else { &frame.exact };
+        if cached.is_none() {
+            // An exact tick uses only its own identities, extents and occlusion flags.
+            let next = if swept {
+                let next = self.frames.get(idx + 1)?;
+                if next.tick.get() != tick.get().checked_add(1)? {
+                    return None;
                 }
-                let v1 = next
-                    .next_if(|v| (v.entity, v.volume_id) == key)
-                    .unwrap_or(v0);
-                let leaf_idx = pairs.len() as u32;
-                let max_h = [
-                    max_f32(v0.half_extents[0], v1.half_extents[0]),
-                    max_f32(v0.half_extents[1], v1.half_extents[1]),
-                    max_f32(v0.half_extents[2], v1.half_extents[2]),
-                ];
-                pairs.push(SweptVolumePair {
-                    entity: v0.entity,
-                    volume_id: v0.volume_id,
-                    p0: v0.center_f64,
-                    p1: v1.center_f64,
-                    h0: v0.half_extents,
-                    h1: v1.half_extents,
-                    is_occluder: v0.is_occluder || v1.is_occluder,
-                });
-
-                let min_x = min_f64(v0.center_f64[0], v1.center_f64[0])
-                    - f64::from(max_h[0])
-                    - rebase_origin_f64[0];
-                let min_y = min_f64(v0.center_f64[1], v1.center_f64[1])
-                    - f64::from(max_h[1])
-                    - rebase_origin_f64[1];
-                let min_z = min_f64(v0.center_f64[2], v1.center_f64[2])
-                    - f64::from(max_h[2])
-                    - rebase_origin_f64[2];
-                let max_x = max_f64(v0.center_f64[0], v1.center_f64[0]) + f64::from(max_h[0])
-                    - rebase_origin_f64[0];
-                let max_y = max_f64(v0.center_f64[1], v1.center_f64[1]) + f64::from(max_h[1])
-                    - rebase_origin_f64[1];
-                let max_z = max_f64(v0.center_f64[2], v1.center_f64[2]) + f64::from(max_h[2])
-                    - rebase_origin_f64[2];
-
-                if abs_f64(min_x) > SAFE_F32_REBASE_SPAN_M
-                    || abs_f64(min_y) > SAFE_F32_REBASE_SPAN_M
-                    || abs_f64(min_z) > SAFE_F32_REBASE_SPAN_M
-                    || abs_f64(max_x) > SAFE_F32_REBASE_SPAN_M
-                    || abs_f64(max_y) > SAFE_F32_REBASE_SPAN_M
-                    || abs_f64(max_z) > SAFE_F32_REBASE_SPAN_M
-                {
-                    exceeds_f32_span = true;
-                }
-
-                let lo_x = verim::math::narrow_down_f32(min_x) - 1e-3;
-                let lo_y = verim::math::narrow_down_f32(min_y) - 1e-3;
-                let lo_z = verim::math::narrow_down_f32(min_z) - 1e-3;
-                let hi_x = verim::math::narrow_up_f32(max_x) + 1e-3;
-                let hi_y = verim::math::narrow_up_f32(max_y) + 1e-3;
-                let hi_z = verim::math::narrow_up_f32(max_z) + 1e-3;
-                let bounds = Aabb3::new(Vec3::new(lo_x, lo_y, lo_z), Vec3::new(hi_x, hi_y, hi_z));
-                leaves.push(Bvh4Leaf3d {
-                    bounds,
-                    leaf_id: leaf_idx,
-                    tie_key: v0.entity.network_id.get(),
-                    filter: CollisionFilter::ALL,
-                });
+                next.volumes.as_slice()
+            } else {
+                &[]
+            };
+            let tree = Box::new(Self::build_bvh(
+                &frame.volumes,
+                next,
+                &mut self.build_scratch,
+            ));
+            let frame = self.frames.get_mut(idx)?;
+            if swept {
+                frame.swept = Some(tree);
+            } else {
+                frame.exact = Some(tree);
             }
-
-            let mut tree = Bvh4Tree3d::default();
-            if !exceeds_f32_span {
-                tree.rebuild_sah_with_scratch(&leaves, &mut self.build_scratch);
-            }
-            self.interval_cache.insert(
-                target_tick,
-                CachedIntervalBvh {
-                    base_tick: target_tick,
-                    rebase_origin_f64,
-                    exceeds_f32_span,
-                    tree,
-                    pairs,
-                },
-            );
         }
-        self.interval_cache.get(&target_tick)
+        let frame = self.frames.get(idx)?;
+        if swept {
+            frame.swept.as_deref()
+        } else {
+            frame.exact.as_deref()
+        }
+    }
+
+    fn build_bvh(
+        volumes: &[LagCompVolume3d],
+        following: &[LagCompVolume3d],
+        scratch: &mut Bvh4BuildScratch3d,
+    ) -> CachedBvh {
+        // A coordinate-wise median keeps the dense cluster local even when
+        // the first entity in canonical key order is a distant outlier.
+        let mut rebase_origin_f64 = [0.; 3];
+        if !volumes.is_empty() {
+            let mut coords = Vec::with_capacity(volumes.len());
+            let mut median = |axis: fn([f64; 3]) -> f64| {
+                coords.clear();
+                coords.extend(volumes.iter().map(|v| axis(v.center_f64)));
+                *coords
+                    .select_nth_unstable_by(volumes.len() / 2, f64::total_cmp)
+                    .1
+            };
+            rebase_origin_f64 = [
+                median(|[x, _, _]| x),
+                median(|[_, y, _]| y),
+                median(|[_, _, z]| z),
+            ];
+        }
+        // Both frames are sorted and unique. Merge without a second lookup table.
+        let mut next = following.iter().copied().peekable();
+        let mut pairs = Vec::with_capacity(volumes.len());
+        let mut leaves = Vec::with_capacity(volumes.len());
+        let mut overflow = Vec::new();
+
+        for &v0 in volumes {
+            let key = (v0.entity, v0.volume_id);
+            while next.peek().is_some_and(|v| (v.entity, v.volume_id) < key) {
+                next.next();
+            }
+            let v1 = next
+                .next_if(|v| (v.entity, v.volume_id) == key)
+                .unwrap_or(v0);
+            let pair = SweptVolumePair {
+                entity: v0.entity,
+                volume_id: v0.volume_id,
+                p0: v0.center_f64,
+                p1: v1.center_f64,
+                h0: v0.half_extents,
+                h1: v1.half_extents,
+                is_occluder: v0.is_occluder || v1.is_occluder,
+            };
+            let Some(bounds) = pair.bounds(rebase_origin_f64) else {
+                overflow.push(pair);
+                continue;
+            };
+            let Ok(leaf_idx) = u32::try_from(pairs.len()) else {
+                overflow.push(pair);
+                continue;
+            };
+            pairs.push(pair);
+            leaves.push(Bvh4Leaf3d {
+                bounds,
+                leaf_id: leaf_idx,
+                tie_key: v0.entity.network_id.get(),
+                filter: CollisionFilter::ALL,
+            });
+        }
+
+        let mut tree = Bvh4Tree3d::default();
+        tree.rebuild_sah_with_scratch(&leaves, scratch);
+        CachedBvh {
+            #[cfg(test)]
+            visited: core::cell::Cell::new(0),
+            rebase_origin_f64,
+            tree,
+            pairs,
+            overflow,
+        }
     }
 
     fn eval_pair_f64(
@@ -329,7 +331,7 @@ impl LagCompBackend for LagCompRing3d {
         };
 
         // Enforce exact (zero-truncation) server-verified RTT + room rewind cap!
-        let latest_tick = self.frames.last()?.tick;
+        let latest_tick = self.frames.back()?.tick;
         if norm_tick > latest_tick {
             return None;
         }
@@ -344,118 +346,48 @@ impl LagCompBackend for LagCompRing3d {
             return None;
         }
 
-        // Exact integer tick endpoint (`norm_alpha == 0`): evaluate that exact frame directly in
-        // `f64` using its own complete volume set & `is_occluder` flags (zero bleed from `T+1`!).
-        if norm_alpha == 0 {
-            let idx0 = self
-                .frames
-                .binary_search_by_key(&norm_tick, |f| f.tick)
-                .ok()?;
-            let f0 = self.frames.get(idx0)?;
-            let mut best: Option<(f64, SweptVolumePair)> = None;
-            for &v in &f0.volumes {
-                let pair = SweptVolumePair {
-                    entity: v.entity,
-                    volume_id: v.volume_id,
-                    p0: v.center_f64,
-                    p1: v.center_f64,
-                    h0: v.half_extents,
-                    h1: v.half_extents,
-                    is_occluder: v.is_occluder,
-                };
-                if let Some(t_hit) = Self::eval_pair_f64(
-                    query.ray.origin_f64,
-                    norm_dir,
-                    query.ray.max_distance,
-                    0.0,
-                    pair,
-                ) && is_better_hit(t_hit, pair, best)
-                {
-                    best = Some((t_hit, pair));
-                }
-            }
-            return best.map(|(distance, pair)| LagCompHit {
-                entity: pair.entity,
-                distance,
-                is_occluder: pair.is_occluder,
-                rewind_tick: norm_tick,
-                alpha_permille: 0,
-            });
-        }
-
-        // Strictly interior sub-tick `0 < norm_alpha < 1000`: requires consecutive `[T, T+1]`!
         let alpha = f64::from(norm_alpha) * 0.001;
-        let cached = self.ensure_interval_bvh(norm_tick)?;
-
-        let local_origin = [
-            query.ray.origin_f64[0] - cached.rebase_origin_f64[0],
-            query.ray.origin_f64[1] - cached.rebase_origin_f64[1],
-            query.ray.origin_f64[2] - cached.rebase_origin_f64[2],
-        ];
-        let use_exact_f64_fallback = cached.exceeds_f32_span
-            || abs_f64(local_origin[0]) > SAFE_F32_REBASE_SPAN_M
-            || abs_f64(local_origin[1]) > SAFE_F32_REBASE_SPAN_M
-            || abs_f64(local_origin[2]) > SAFE_F32_REBASE_SPAN_M
-            || query.ray.max_distance > SAFE_F32_REBASE_SPAN_M;
-
-        let mut best_f64: Option<(f64, SweptVolumePair)> = None;
-        if use_exact_f64_fallback {
-            for &pair in &cached.pairs {
-                if let Some(t_hit) = Self::eval_pair_f64(
-                    query.ray.origin_f64,
-                    norm_dir,
-                    query.ray.max_distance,
-                    alpha,
-                    pair,
-                ) && is_better_hit(t_hit, pair, best_f64)
-                {
-                    best_f64 = Some((t_hit, pair));
-                }
+        let cached = self.ensure_bvh(norm_tick, norm_alpha != 0)?;
+        let mut best_f64 = None;
+        let mut evaluate = |pair| {
+            let t = Self::eval_pair_f64(
+                query.ray.origin_f64,
+                norm_dir,
+                query.ray.max_distance,
+                alpha,
+                pair,
+            )?;
+            if is_better_hit(t, pair, best_f64) {
+                best_f64 = Some((t, pair));
             }
-        } else {
-            let max_t32_raw = verim::math::narrow_up_f32(query.ray.max_distance);
-            let max_t32 = if max_t32_raw.is_finite() {
-                max_t32_raw
-            } else {
-                f32::MAX
-            };
-            let ray32 = Ray3d {
-                origin: Vec3::new(
-                    local_origin[0] as f32,
-                    local_origin[1] as f32,
-                    local_origin[2] as f32,
-                ),
-                dir: Vec3::new(norm_dir[0] as f32, norm_dir[1] as f32, norm_dir[2] as f32),
-                max_t: max_t32,
-            };
-
-            let _ = cached.tree.cast_ray(
-                ray32,
-                CollisionFilter::ALL,
-                SimdMode::Auto,
-                |leaf, _aabb_t, _max_t| {
-                    let pair = *cached.pairs.get(leaf.leaf_id as usize)?;
-                    let t_hit = Self::eval_pair_f64(
-                        query.ray.origin_f64,
-                        norm_dir,
-                        query.ray.max_distance,
-                        alpha,
-                        pair,
-                    )?;
-                    if is_better_hit(t_hit, pair, best_f64) {
-                        best_f64 = Some((t_hit, pair));
-                    }
-                    let tight = verim::math::narrow_up_f32(t_hit);
-                    Some(if tight.is_finite() { tight } else { f32::MAX })
-                },
-            );
+            Some(t)
+        };
+        for &pair in &cached.overflow {
+            evaluate(pair);
+        }
+        if !cached.pairs.is_empty()
+            && let Some((ray, entry)) = cached.local_ray(query, norm_dir)
+        {
+            let _ =
+                cached
+                    .tree
+                    .cast_ray(ray, CollisionFilter::ALL, SimdMode::Auto, |leaf, _, _| {
+                        #[cfg(test)]
+                        cached.visited.set(cached.visited.get() + 1);
+                        let t = evaluate(*cached.pairs.get(leaf.leaf_id as usize)?)?;
+                        Some(verim::math::narrow_up_f32(if t > entry {
+                            t - entry
+                        } else {
+                            0.
+                        }))
+                    });
         }
 
         best_f64.map(|(distance, pair)| LagCompHit {
             entity: pair.entity,
             distance,
             is_occluder: pair.is_occluder,
-            rewind_tick: cached.base_tick,
+            rewind_tick: norm_tick,
             alpha_permille: norm_alpha,
         })
     }
@@ -500,7 +432,7 @@ fn ray_aabb_intersect_f64(
         }
         let lo = c - h;
         let hi = c + h;
-        if abs_f64(d) <= 1e-20 {
+        if d.abs() <= 1e-20 {
             if o < lo || o > hi {
                 return None;
             }
@@ -529,22 +461,58 @@ fn ray_aabb_intersect_f64(
     }
 }
 
-#[inline]
-const fn abs_f64(x: f64) -> f64 {
-    if x < 0.0 { -x } else { x }
+// Cover f32 origin, direction and slab rounding over at most one cube diagonal.
+// Padding only widens the broad phase. Final distances are always computed in f64.
+const BVH_PAD: f32 = 0.03125;
+impl SweptVolumePair {
+    fn bounds(&self, [ox, oy, oz]: [f64; 3]) -> Option<Aabb3> {
+        let axis = |a: f64, b: f64, h: f32, k: f32, o: f64| {
+            let half = f64::from(if h > k { h } else { k });
+            let (lo, hi) = if a < b { (a, b) } else { (b, a) };
+            let lo = (lo - o) - half;
+            let hi = (hi - o) + half;
+            if lo < -SAFE_F32_REBASE_SPAN_M || hi > SAFE_F32_REBASE_SPAN_M {
+                return None;
+            }
+            Some((
+                verim::math::narrow_down_f32(lo) - BVH_PAD,
+                verim::math::narrow_up_f32(hi) + BVH_PAD,
+            ))
+        };
+        let [ax, ay, az] = self.p0;
+        let [bx, by, bz] = self.p1;
+        let [hx, hy, hz] = self.h0;
+        let [kx, ky, kz] = self.h1;
+        let (x0, x1) = axis(ax, bx, hx, kx, ox)?;
+        let (y0, y1) = axis(ay, by, hy, ky, oy)?;
+        let (z0, z1) = axis(az, bz, hz, kz, oz)?;
+        Some(Aabb3::new(Vec3::new(x0, y0, z0), Vec3::new(x1, y1, z1)))
+    }
+}
+impl CachedBvh {
+    fn local_ray(&self, query: &LagCompQuery, dir: [f64; 3]) -> Option<(Ray3d, f64)> {
+        let [ox, oy, oz] = query.ray.origin_f64;
+        let [cx, cy, cz] = self.rebase_origin_f64;
+        let local = [ox - cx, oy - cy, oz - cz];
+        let max = query.ray.max_distance;
+        let entry = ray_aabb_intersect_f64(local, dir, max, [0.; 3], [SAFE_F32_REBASE_SPAN_M; 3])?;
+        let [x, y, z] = local;
+        let [dx, dy, dz] = dir;
+        let remaining = max - entry;
+        let cap = 4. * SAFE_F32_REBASE_SPAN_M;
+        let ray = Ray3d {
+            origin: Vec3::new(
+                (x + dx * entry) as f32,
+                (y + dy * entry) as f32,
+                (z + dz * entry) as f32,
+            ),
+            dir: Vec3::new(dx as f32, dy as f32, dz as f32),
+            max_t: verim::math::narrow_up_f32(if remaining < cap { remaining } else { cap }),
+        };
+        Some((ray, entry))
+    }
 }
 
-#[inline]
-const fn min_f64(a: f64, b: f64) -> f64 {
-    if a < b { a } else { b }
-}
-
-#[inline]
-const fn max_f64(a: f64, b: f64) -> f64 {
-    if a > b { a } else { b }
-}
-
-#[inline]
-const fn max_f32(a: f32, b: f32) -> f32 {
-    if a > b { a } else { b }
-}
+#[cfg(test)]
+#[path = "../tests/support/lag_comp.rs"]
+mod tests;

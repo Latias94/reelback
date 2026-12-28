@@ -455,9 +455,10 @@ impl BaryxRollbackExtra3d for ArenaExtra {
         self.character.shift_origin(delta)
     }
 
-    fn capture(&self, slot: &mut Option<Self::Snapshot>) {
+    fn capture(&self, slot: &mut Option<Self::Snapshot>) -> Result<(), BaryxError> {
         let buf = slot.get_or_insert_with(Vec::new);
         self.character.capture_state(buf);
+        Ok(())
     }
 
     fn restore(&mut self, snapshot: &Self::Snapshot) -> Result<(), PhysicsError> {

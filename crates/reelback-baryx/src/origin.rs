@@ -63,6 +63,8 @@ pub enum BaryxError {
     },
     /// A section length cannot be represented in the checkpoint format.
     SectionTooLarge,
+    /// A stateful rollback participant supplied no snapshot.
+    InvalidExtraSnapshot,
     /// Internal rollback rescue failed after a mid-operation error; caller MUST fail closed.
     RollbackRescueFailed,
     /// Non-finite or zero-length quaternion or kinematics rejected before mutating physics.
@@ -145,6 +147,7 @@ impl fmt::Display for BaryxError {
             Self::SectionTooLarge => {
                 f.write_str("checkpoint section exceeds format limits. Reduce state")
             }
+            Self::InvalidExtraSnapshot => f.write_str("missing rollback extension snapshot"),
             Self::RollbackRescueFailed => {
                 f.write_str("internal rollback rescue failed; host world consistency unverified")
             }

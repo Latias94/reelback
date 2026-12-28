@@ -75,7 +75,7 @@ mod tests_3d {
             Err(BaryxError::DuplicateBody(body))
         );
         assert_eq!(
-            reelback_baryx::BaryxRollbackExtra3d::decode(&mut (), &[1]),
+            reelback_baryx::BaryxRollbackExtra::<baryx_3d::Vec3>::decode(&mut (), &[1]),
             Err(BaryxError::MalformedCheckpointFrame)
         );
     }
@@ -920,14 +920,15 @@ mod tests_3d_extensions {
             extra.vehicle.register_codec(registry)
         }
     }
-    impl reelback_baryx::BaryxRollbackExtra3d for ArenaState {
+    impl reelback_baryx::BaryxRollbackExtra<Vec3> for ArenaState {
         type Snapshot = Vec<u8>;
         fn on_shift_origin(&mut self, delta: Vec3) -> Result<(), PhysicsError> {
             self.character.shift_origin(delta)
         }
-        fn capture(&self, slot: &mut Option<Self::Snapshot>) {
+        fn capture(&self, slot: &mut Option<Self::Snapshot>) -> Result<(), BaryxError> {
             let buf = slot.get_or_insert_with(Vec::new);
             self.character.capture_state(buf);
+            Ok(())
         }
 
         fn restore(&mut self, snapshot: &Self::Snapshot) -> Result<(), PhysicsError> {
@@ -1150,7 +1151,7 @@ mod tests_2d {
     #[test]
     fn reject_unhandled_extra() {
         assert_eq!(
-            reelback_baryx::BaryxRollbackExtra2d::decode(&mut (), &[1]),
+            reelback_baryx::BaryxRollbackExtra::<baryx_2d::Vec2>::decode(&mut (), &[1]),
             Err(reelback_baryx::BaryxError::MalformedCheckpointFrame)
         );
     }

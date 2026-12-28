@@ -180,3 +180,29 @@ fn consumer_2d_uses_only_reelback_baryx_reexports() {
             | NonDestructiveOutcome::ReconciledPreservingWarmStart { .. }
     ));
 }
+
+#[cfg(any(feature = "2d", feature = "3d"))]
+#[test]
+fn generic_driver_can_be_implemented_without_a_dimension_shorthand() {
+    use baryx_foundation::{error::PhysicsError, id::BodyId};
+    use reelback_baryx::{BaryxDim, BaryxSimDriver, BeforeFrame, EntityKey};
+    struct Driver;
+    impl<D: BaryxDim> BaryxSimDriver<D> for Driver {
+        type Input = ();
+        fn step_world(
+            &self,
+            _: &mut D::World,
+            _: &std::collections::BTreeMap<EntityKey, BodyId>,
+            _: &mut (),
+            _: BeforeFrame,
+            _: f32,
+            _: &[()],
+        ) -> Result<(), PhysicsError> {
+            Err(PhysicsError::BinaryCapabilityMissing)
+        }
+    }
+    #[cfg(feature = "2d")]
+    let _ = reelback_baryx::BaryxHost2d::new(baryx_2d::World2d::new(), Driver, 1. / 60.);
+    #[cfg(feature = "3d")]
+    let _ = reelback_baryx::BaryxHost3d::new(baryx_3d::World3d::new(), Driver, 1. / 60.);
+}
