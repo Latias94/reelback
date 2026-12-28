@@ -23,6 +23,7 @@ pub const WIRE_TAG_ARENA_DIGEST: u8 = 0x63;
 pub const WIRE_TAG_ARENA_ACK_PING: u8 = 0x64;
 const BUNDLE_HEADER: usize = 2 + 4 + 1; // tag, sender, epoch, count
 const MAX_EARLY_PACKETS: usize = 32;
+const MAX_MTU_PROBES: u8 = 4;
 // The digest is larger than even the largest (163-bit) InputAck.
 const ARENA_MIN_MTU: usize = 2 + 8 + 8 + 32; // digest tag, sender, tick, basis, prefix
 
@@ -110,7 +111,7 @@ pub enum ArenaRoomEvent<E> {
 pub enum ArenaRoomError {
     /// Invalid, occupied or local player slot.
     InvalidBinding,
-    /// The peer needs a checkpoint because required inputs have already been trimmed.
+    /// A required input was trimmed or cannot be retransmitted at the current MTU.
     NeedsResync,
     /// Only initialized deterministic rollback sessions can advance.
     InvalidSession,
@@ -132,6 +133,8 @@ enum PeerState<I> {
     Bound(Peer<I>),
 }
 struct Peer<I> {
+    // Oldest unsendable frame and number of unanswered ACK probes.
+    mtu_probe: Option<(BeforeFrame, u8)>,
     future: BTreeMap<BeforeFrame, I>,
     recovery_inputs: Vec<Vec<u8>>,
     player: usize,
@@ -142,6 +145,9 @@ struct Peer<I> {
 
 /// A deterministic room. The host retains the live world. Initialize the session
 /// from that world before polling and use a common checksum basis on all peers.
+/// For rematches on live connections, use [`RollbackSession::reinitialize_with_seed`]
+/// with a fresh shared seed. A fresh reset that repeats the basis closes existing
+/// connections with [`DisconnectReason::LocalClose`] code 409.
 pub struct ArenaRoom<D, B: RollbackBackend, P, E = (), T = NoopTelemetrySink> {
     driver: D,
     session: RollbackSession<B::Snapshot, B::Input, E>,
@@ -267,6 +273,7 @@ where
         lane: Lane,
         payload: &[u8],
     ) -> Result<(), SendError> {
+        self.sync_session_timeline();
         if !self.peers.contains_key(&session_id) {
             return Err(SendError::NotConnected);
         }
@@ -297,6 +304,7 @@ where
         exclude: Option<SessionId>,
         mut report: impl FnMut(SessionId, Result<(), SendError>),
     ) {
+        self.sync_session_timeline();
         for &id in self.peers.keys() {
             if Some(id) != exclude {
                 report(
@@ -329,7 +337,11 @@ where
     /// Nonzero wire epoch derived from the currently installed checksum basis.
     #[must_use]
     pub fn timeline_epoch(&self) -> u32 {
-        let token = self.session.basis().token;
+        Self::wire_epoch(self.session.basis())
+    }
+
+    fn wire_epoch(basis: crate::ChecksumBasis) -> u32 {
+        let token = basis.token;
         ((token as u32) ^ ((token >> 32) as u32)).max(1)
     }
 
@@ -338,6 +350,7 @@ where
         if current_gen == self.synced_timeline_gen {
             return;
         }
+        let previously_initialized = self.synced_timeline_gen != 0;
         let previous_basis = self.synced_basis;
         let current_basis = self.session.basis();
         let frame = self.session.input_window_origin();
@@ -347,6 +360,17 @@ where
         self.synced_basis = current_basis;
         let same_basis =
             adjacent && self.session.last_reset_same_epoch() && previous_basis == current_basis;
+        // No packet on these connections can distinguish two fresh matches
+        // sharing an epoch. Drop bindings and queued inputs together.
+        if previously_initialized
+            && !same_basis
+            && Self::wire_epoch(previous_basis) == Self::wire_epoch(current_basis)
+        {
+            for id in core::mem::take(&mut self.peers).into_keys() {
+                self.driver
+                    .disconnect(id, DisconnectReason::LocalClose(409));
+            }
+        }
         let mut recovery = Vec::new();
         for (&id, p) in &mut self.peers {
             match p {
@@ -356,6 +380,7 @@ where
                     } else {
                         p.recovery_inputs.clear();
                     }
+                    p.mtu_probe = None;
                     p.samples.clear();
                     p.future.retain(|&f, _| same_basis && f >= frame);
                     let cursor = p.ack.last_sent_reliable;
@@ -453,6 +478,7 @@ where
         let prior = self.peers.insert(
             session_id,
             PeerState::Bound(Peer {
+                mtu_probe: None,
                 future: BTreeMap::new(),
                 recovery_inputs: Vec::new(),
                 player: player_idx,
@@ -626,7 +652,7 @@ where
     fn receive(&mut self, id: SessionId, packet: &[u8], out: &mut Vec<ArenaRoomEvent<B::Error>>) {
         if matches!(
             self.session.status(),
-            SessionStatus::Resynchronizing | SessionStatus::Synchronizing
+            SessionStatus::Resynchronizing | SessionStatus::Synchronizing | SessionStatus::Poisoned
         ) && packet.first() == Some(&WIRE_TAG_ARENA_INPUT_BUNDLE)
             && self
                 .driver
@@ -737,6 +763,15 @@ where
                 {
                     peer.ack
                         .apply_window_ack(self.session.input_window_origin(), origin, ack);
+                    if let Some((frame, _)) = peer.mtu_probe
+                        && peer.ack.window_origin == Some(origin)
+                    {
+                        // Surface a confirmed gap on the next fallible advance. A
+                        // later covering ACK before then still cancels the probe.
+                        peer.mtu_probe =
+                            (!peer.ack.is_acked(self.session.input_window_origin(), frame))
+                                .then_some((frame, MAX_MTU_PROBES));
+                    }
                 }
             }
             WIRE_TAG_ARENA_DIGEST => {
@@ -942,7 +977,7 @@ where
             if target_needs_send {
                 check_mtu(BUNDLE_HEADER + 10 + live_len, mtu)?;
             }
-            let mut probe = false;
+            let mut probe = None;
             for (&frame, bytes) in self.encoded.range(start..) {
                 if frame != target && !peer.ack.is_acked(floor, frame) {
                     has_unacked = true;
@@ -950,10 +985,20 @@ where
                     if is_reliable_fallback {
                         check_mtu(required, mtu)?
                     } else if required > mtu {
-                        probe = true;
+                        let attempts = peer
+                            .mtu_probe
+                            .filter(|(f, _)| *f == frame)
+                            .map_or(0, |(_, n)| n);
+                        if attempts >= MAX_MTU_PROBES {
+                            return Err(ArenaRoomError::NeedsResync);
+                        }
+                        probe = Some((frame, attempts));
                         break;
                     }
                 }
+            }
+            if probe.is_none() {
+                peer.mtu_probe = None;
             }
             if !is_reliable_fallback && !has_unacked {
                 continue;
@@ -1003,13 +1048,17 @@ where
                     break;
                 }
             }
-            if probe {
+            if let Some((frame, attempts)) = probe {
                 // Send live data first so a full queue cannot starve short inputs.
                 let mut ping = vec![WIRE_TAG_ARENA_ACK_PING, sender];
                 ping.extend_from_slice(&epoch.to_le_bytes());
-                let _ = self
+                if self
                     .driver
-                    .try_send(id, OutboundMessage::fast_input(ping, None));
+                    .try_send(id, OutboundMessage::fast_input(ping, None))
+                    .is_ok()
+                {
+                    peer.mtu_probe = Some((frame, attempts + 1));
+                }
             }
         }
         // execute_advance invokes execute_reconcile first and preserves its replay count.

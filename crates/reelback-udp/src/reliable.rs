@@ -31,7 +31,7 @@ const ORDERED_PART_OVERHEAD_BYTES: usize = 32;
 // The smallest chunk supported by the wire decoder and the PMTU downshift path.
 pub(crate) const MIN_PMTU_PAYLOAD: usize = 64;
 /// Maximum blackhole MTU re-fragmentation upgrades permitted per in-flight ordered slot.
-const MAX_SLOT_REFRAGMENTS: u8 = 3;
+const MAX_SLOT_REFRAGMENTS: u8 = reelback_core::transport::MAX_FRAGMENT_REFRAGMENTS;
 
 /// Tuning parameters for each reliable semantic lane (`ReliableBulk` and `ReliableOrdered`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -249,7 +249,7 @@ enum OrderedChunkOutcome {
 impl OrderedStreamReceiver {
     fn new(max_window: u32, max_buffered_bytes: usize, max_reliable_message: usize) -> Self {
         let max_part_count = max_reliable_message
-            .div_ceil(64)
+            .div_ceil(MIN_PMTU_PAYLOAD)
             .saturating_add(usize::from(MAX_SLOT_REFRAGMENTS))
             .clamp(1, usize::from(u16::MAX)) as u16;
         Self {
@@ -646,7 +646,7 @@ impl ReliableLaneState {
             .max_reliable_message_bytes
             .max(max_reliable_message);
         let max_parts = max_reliable_message
-            .div_ceil(64)
+            .div_ceil(MIN_PMTU_PAYLOAD)
             .saturating_add(usize::from(MAX_SLOT_REFRAGMENTS))
             .min(usize::from(u16::MAX));
         let min_peer_budget = max_reliable_message
@@ -669,7 +669,11 @@ impl ReliableLaneState {
         } else {
             // Live ARQ sessions must never silently TTL-evict ACKed bulk fragments; dead peers
             // are reclaimed via `clear_session` on disconnect or `idle_timeout_us`.
-            LaneReceiver::UnorderedBulk(LazyFragmentPool::new(decode_budget, u64::MAX))
+            LaneReceiver::UnorderedBulk(LazyFragmentPool::with_refragment_floor(
+                decode_budget,
+                u64::MAX,
+                MIN_PMTU_PAYLOAD,
+            ))
         };
         Self {
             lane,
@@ -744,7 +748,7 @@ impl ReliableLaneState {
 
         let max_allowed_parts = self
             .max_reliable_message
-            .div_ceil(64)
+            .div_ceil(MIN_PMTU_PAYLOAD)
             .saturating_add(usize::from(MAX_SLOT_REFRAGMENTS))
             .clamp(1, usize::from(u16::MAX));
         let mut oversized = BTreeMap::new();
@@ -1723,6 +1727,56 @@ mod tests {
                 .collect::<Vec<_>>(),
             [(1, 0), (1, 1), (2, 0)]
         );
+    }
+
+    #[test]
+    fn full_bulk_budget_survives_tail_first_pmtu_drops() {
+        let cap = 4 * (2048 + 128 + 35 * 64);
+        let budget = DecodeBudget {
+            max_per_peer_reassembly_bytes: cap,
+            max_global_reassembly_bytes: cap,
+            ..Default::default()
+        };
+        let mut lane =
+            ReliableLaneState::new(Lane::ReliableBulk, false, Default::default(), 2048, budget);
+        let mut delivered = vec![];
+        let mut seq = 0;
+        for mtu in [1200, 1024, 576] {
+            let data = [8; 2048];
+            let chunk = (mtu - DATA_OVERHEAD_BYTES - INNER_RELIABLE_CHUNK_HEADER_BYTES).min(1080);
+            let parts = data.chunks(chunk);
+            let count = parts.len() as u16;
+            for (part_idx, data) in parts.enumerate().rev() {
+                for msg_id in 1..=4 {
+                    seq += 1;
+                    lane.on_chunk(
+                        SessionId::new(1, 1),
+                        IncomingChunk {
+                            chunk_seq: seq,
+                            msg_id,
+                            part_idx: part_idx as u16,
+                            part_count: count,
+                            declared_total_bytes: 2048,
+                            data,
+                        },
+                        Timestamp::ZERO,
+                        &mut delivered,
+                    );
+                    assert_eq!(lane.rx_una, seq);
+                }
+                if let LaneReceiver::UnorderedBulk(pool) = &lane.receiver {
+                    assert_eq!(
+                        pool.global_accounted_bytes(),
+                        if part_idx == 0 { 0 } else { cap }
+                    );
+                }
+                if mtu != 576 {
+                    break;
+                }
+            }
+        }
+        assert_eq!(delivered.len(), 4);
+        assert!(delivered.iter().all(|m| m.payload == [8; 2048]));
     }
 
     #[test]

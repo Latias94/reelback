@@ -185,6 +185,7 @@ impl ConfirmationCutTracker {
             return Ok(None);
         }
         let bit = 1u64 << part.part_index;
+        let mut scope_victim = None;
         let mut replaced = 0;
         let mut retained = 0;
         if let Some(cut) = self.pending.get(&key) {
@@ -214,12 +215,18 @@ impl ConfirmationCutTracker {
                 if key <= oldest {
                     return Ok(None);
                 }
-                self.remove(oldest);
+                scope_victim = Some(oldest);
             }
         }
         let charge = measure()?.saturating_add(size_of::<(u8, Vec<ConfirmationCutEntry>)>());
         if charge > MAX_PENDING_CUT_BYTES - retained {
             return Err(DecodeError::BudgetExceeded);
+        }
+        // The incoming part fits alongside its own retained parts. Validate its
+        // entire payload before freeing any unrelated, still usable cut.
+        let entries = decode()?;
+        if let Some(oldest) = scope_victim {
+            self.remove(oldest);
         }
         while self.bytes - replaced > MAX_PENDING_CUT_BYTES - charge {
             let &(_, _, victim) = self
@@ -230,7 +237,6 @@ impl ConfirmationCutTracker {
                 .ok_or(DecodeError::BudgetExceeded)?;
             self.remove(victim);
         }
-        let entries = decode()?;
         if replaced != 0 {
             self.remove(key);
         }
@@ -626,5 +632,82 @@ impl QuarantineTable {
             }
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod cut_admission_tests {
+    use super::*;
+
+    #[test]
+    fn invalid_parts_cannot_evict_scope_or_global_budget_victims() {
+        let epochs = ScopeEpochTracker::new();
+        let mut tracker = ConfirmationCutTracker::new();
+        let part = ConfirmationCutPart {
+            scope: ScopeId(1),
+            tick: CompletedTick(0),
+            part_index: 0,
+            expected_parts: 2,
+            required_structural_epoch: 0,
+        };
+        let charge = MAX_PENDING_CUT_BYTES / MAX_PENDING_CUTS_PER_SCOPE
+            - size_of::<(u8, Vec<ConfirmationCutEntry>)>();
+        for t in 0..32 {
+            assert!(
+                tracker
+                    .receive(
+                        ConfirmationCutPart {
+                            tick: CompletedTick(t),
+                            ..part
+                        },
+                        1,
+                        Timestamp::ZERO,
+                        &epochs,
+                        || Ok(charge),
+                        || Ok(Vec::new())
+                    )
+                    .is_ok()
+            );
+        }
+        let arrivals = tracker.incomplete.clone();
+        for scope in [ScopeId(1), ScopeId(2)] {
+            for size in [
+                Err(DecodeError::ValueOutOfRange),
+                Ok(MAX_PENDING_CUT_BYTES),
+                Ok(charge),
+            ] {
+                let result = tracker.receive(
+                    ConfirmationCutPart {
+                        scope,
+                        tick: CompletedTick(32),
+                        ..part
+                    },
+                    1,
+                    Timestamp::ZERO,
+                    &epochs,
+                    || size,
+                    || Err(DecodeError::UnexpectedEof),
+                );
+                assert!(result.is_err());
+                assert_eq!(tracker.incomplete, arrivals);
+                assert_eq!(tracker.pending_len(), 32);
+                assert_eq!(tracker.bytes, MAX_PENDING_CUT_BYTES);
+            }
+        }
+        assert!(
+            tracker
+                .receive(
+                    ConfirmationCutPart {
+                        part_index: 1,
+                        ..part
+                    },
+                    1,
+                    Timestamp::ZERO,
+                    &epochs,
+                    || Ok(0),
+                    || Ok(Vec::new())
+                )
+                .is_ok_and(|cut| cut.is_some_and(|c| c.tick == CompletedTick(0)))
+        );
     }
 }

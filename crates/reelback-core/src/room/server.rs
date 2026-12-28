@@ -6,6 +6,7 @@ use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::vec;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use reelback_wire::schema::MAX_FIELDS_PER_SCHEMA;
 use reelback_wire::{
@@ -42,9 +43,10 @@ use super::{
     WIRE_TAG_SERVER_IN_GAME_ACK, WIRE_TAG_SERVER_INPUT_ACK, WIRE_TAG_STATE_BATCH_WITH_INPUT_ACK,
 };
 
-/// Frozen projection bound to one session. Retain it across send backpressure.
+/// Frozen projection bound to one room and session. Retain it across send backpressure.
 #[derive(Debug)]
 pub struct ConfirmationCutPlan {
+    room_id: u64,
     session: SessionId,
     cut_gen: u32,
     scope: crate::ScopeId,
@@ -400,6 +402,7 @@ impl ScopeDependencies {
 /// per-peer [`ScopedEntities`], [`PriorityAccumulator`], [`MtuStateDatagramPacker`], and the
 /// `Loading -> InGame` readiness + schema fingerprint fence (M4.4).
 pub struct ServerRoom {
+    room_id: u64,
     config: ServerRoomConfig,
     egress: RoomEgressController,
     pending_poll_egress_bytes: usize,
@@ -437,7 +440,12 @@ impl ServerRoom {
             .map(|s| s.word_count())
             .max()
             .unwrap_or(16);
+        static NEXT_ROOM_ID: AtomicU64 = AtomicU64::new(1);
+        let room_id = NEXT_ROOM_ID.update(Ordering::Relaxed, Ordering::Relaxed, |id| {
+            id.wrapping_add(1).max(1)
+        });
         Self {
+            room_id,
             config,
             egress: RoomEgressController::default(),
             pending_poll_egress_bytes: 0,
@@ -834,6 +842,7 @@ impl ServerRoom {
             .ok_or(SendError::NotConnected)?
             .next_cut_gen = cut_gen.wrapping_add(1).max(1);
         Ok(ConfirmationCutPlan {
+            room_id: self.room_id,
             session,
             scope,
             tick,
@@ -850,6 +859,9 @@ impl ServerRoom {
         &mut self,
         plan: &mut ConfirmationCutPlan,
     ) -> Result<(), SendError> {
+        if plan.room_id != self.room_id {
+            return Err(SendError::NotConnected);
+        }
         let session = plan.session;
         if !self
             .peers

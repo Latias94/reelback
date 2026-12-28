@@ -862,3 +862,35 @@ fn closing_an_input_gap_refreshes_the_ack_on_consume_and_prune() {
         );
     }
 }
+
+#[test]
+fn cut_plan_cannot_move_between_rooms_with_the_same_session_id() {
+    let (mut first, key, _) = server(100);
+    let (mut second, other_key, _) = server(100);
+    let mut plan = first
+        .prepare_confirmation_cut(SID, SCOPE, CompletedTick(9), &[])
+        .unwrap();
+    assert_eq!(
+        second.drive_confirmation_cut(&mut plan),
+        Err(SendError::NotConnected)
+    );
+    assert_eq!(plan.next_part_index(), 0);
+    assert!(
+        second
+            .mux_mut()
+            .driver_mut(other_key)
+            .unwrap()
+            .staged_outbound
+            .is_empty()
+    );
+    first.drive_confirmation_cut(&mut plan).unwrap();
+    assert_eq!(
+        first
+            .mux_mut()
+            .driver_mut(key)
+            .unwrap()
+            .staged_outbound
+            .len(),
+        1
+    );
+}

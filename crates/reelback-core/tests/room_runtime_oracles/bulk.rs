@@ -99,6 +99,7 @@ fn rejects_bad_geometry_conflicts_and_excess_reservations_without_poisoning_prog
     use BulkError::*;
     let config = BulkChunkConfig {
         max_chunk_wire_bytes: 18,
+        preferred_chunk_wire_bytes: 0,
         max_reassembled_bytes: 10,
         max_concurrent_transfers: 2,
         max_total_buffered_bytes: 14,
@@ -187,7 +188,7 @@ fn sender_validates_total_and_preferred_chunk_before_start() {
         preferred_bulk_chunk: 512,
         ..Default::default()
     });
-    assert_eq!(config.max_chunk_wire_bytes, 512);
+    assert_eq!(config.preferred_chunk_wire_bytes, 511);
     config.max_reassembled_bytes = 2;
     assert!(matches!(
         BulkChunkSender::new(1, b"abc", config),
@@ -199,4 +200,32 @@ fn sender_validates_total_and_preferred_chunk_before_start() {
             .total_chunks(),
         1
     );
+}
+
+#[test]
+fn bulk_preference_is_local_and_widens_for_large_transfers() {
+    let config = |preferred_bulk_chunk| {
+        BulkChunkConfig::from_payload_limits(PayloadLimits {
+            preferred_bulk_chunk,
+            max_reliable_message: 256 * 1024,
+            ..Default::default()
+        })
+    };
+    for (preference, size) in [(16 * 1024, 40000), (64, 4 * 1024 * 1024)] {
+        let data = vec![42; size];
+        let mut tx = BulkChunkSender::new(1, &data, config(preference)).unwrap();
+        let mut rx = BulkReassembler::new(config(8192)).unwrap();
+        let mut frame = Vec::new();
+        assert!(tx.peek_next_frame(&mut frame));
+        assert_eq!(
+            frame.len(),
+            (preference - 1).max(BULK_CHUNK_HEADER_BYTES + size.div_ceil(65535))
+        );
+        let mut done = None;
+        while tx.peek_next_frame(&mut frame) {
+            done = rx.ingest(&frame).unwrap();
+            tx.advance();
+        }
+        assert_eq!(done.unwrap().payload, data);
+    }
 }

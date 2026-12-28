@@ -3819,6 +3819,13 @@ fn orphan_reassignment_uses_join_frame() {
     table.on_peer_disconnected(PeerId(1), BeforeFrame(5));
     let changed = table.join_peer(PeerId(9), BeforeFrame(80));
     assert_eq!(changed[0].effective_tick, BeforeFrame(80));
+    table.on_peer_disconnected(PeerId(9), BeforeFrame(81));
+    let prior_epoch = table.lease(entity).unwrap().binding.authority_epoch;
+    let renewed = table.join_peer(PeerId(9), BeforeFrame(100));
+    assert_eq!(renewed.len(), 1);
+    assert_eq!(renewed[0].owner, PeerId(9));
+    assert_eq!(renewed[0].effective_tick, BeforeFrame(100));
+    assert_eq!(renewed[0].authority_epoch, prior_epoch + 1);
 }
 
 #[test]
@@ -3879,4 +3886,112 @@ fn transport_framing_matches_frozen_network_bytes() {
     assert!(dual::decode_handshake_response(&reject).is_ok());
     assert!(wt::decode_handshake_response(3, &reject[1..]).is_ok());
     assert!(wt::decode_stream_frame(&stream[..6], 512).is_err());
+}
+
+#[test]
+fn mode_b_requires_prediction_and_ignores_pre_checkpoint_cuts() {
+    let mut config = default_cfg();
+    config.mode = SessionMode::AuthoritativeState;
+    config.max_prediction = 0;
+    assert_eq!(
+        config.validate(),
+        Err(SessionConfigError::InvalidPredictionHorizon)
+    );
+    config.max_prediction = 1;
+    let mut host = ToyBackend::new();
+    host.frame = BeforeFrame(100);
+    let mut session = RollbackSession::<ToySnap, i32>::new(config, 0).unwrap();
+    session.initialize_from_host(&mut host).unwrap();
+    let scope = ScopeId::DEFAULT;
+    assert!(!session.record_authoritative_cut(scope, CompletedTick(99)));
+    assert!(session.record_authoritative_cut(scope, CompletedTick(100)));
+    assert!(!session.confirm_authoritative_reconciled(
+        scope,
+        CompletedTick(99),
+        reelback_core::AuthoritativeDigest::Unchanged
+    ));
+    session.submit_local_input(1).unwrap();
+    assert!(matches!(
+        session
+            .execute_advance(&mut host, &RepeatLastInputPredictor, &mut NoopTelemetrySink)
+            .unwrap(),
+        AdvanceOutcome::Advanced { .. }
+    ));
+    assert!(session.confirm_authoritative_reconciled(
+        scope,
+        CompletedTick(100),
+        reelback_core::AuthoritativeDigest::Unchanged
+    ));
+}
+
+#[test]
+fn full_fragment_pool_reserves_all_downshifts_before_admission() {
+    const CHARGE: usize = 2048 + 128 + 35 * 64;
+    // The old cap fits two fully reserved transfers. At four slots test both
+    // completion at the 576-byte MTU and the last permitted layout change.
+    for (cap, admitted, final_chunk) in [(9216, 2, 523), (4 * CHARGE, 4, 523), (4 * CHARGE, 4, 64)]
+    {
+        let mut pool = LazyFragmentPool::with_refragment_floor(
+            DecodeBudget {
+                max_per_peer_reassembly_bytes: cap,
+                max_global_reassembly_bytes: cap,
+                ..Default::default()
+            },
+            1000,
+            64,
+        );
+        let id = SessionId::new(0, 1);
+        // Layouts for 1200, 1024 and 576-byte datagrams followed by the payload floor.
+        for chunk_bytes in [1080, 971, 523, 64] {
+            let chunks: Vec<_> = [7u8; 2048].chunks(chunk_bytes).collect();
+            let count = chunks.len() as u16;
+            for transfer_id in 1..=admitted {
+                let header = FragmentHeader {
+                    transfer_id,
+                    part_count: count,
+                    part_idx: count - 1,
+                    declared_total_bytes: 2048,
+                };
+                assert_eq!(
+                    pool.insert_fragment(id, header, chunks.last().unwrap(), Timestamp::ZERO),
+                    Ok(None)
+                );
+            }
+            assert_eq!(pool.global_accounted_bytes(), admitted as usize * CHARGE);
+            let extra = FragmentHeader {
+                transfer_id: admitted + 1,
+                part_count: count,
+                part_idx: count - 1,
+                declared_total_bytes: 2048,
+            };
+            assert_eq!(
+                pool.insert_fragment(id, extra, chunks.last().unwrap(), Timestamp::ZERO),
+                Err(DecodeError::BudgetExceeded)
+            );
+            if chunk_bytes == final_chunk {
+                for transfer_id in 1..=admitted {
+                    for part_idx in 0..count - 1 {
+                        let header = FragmentHeader {
+                            transfer_id,
+                            part_count: count,
+                            part_idx,
+                            declared_total_bytes: 2048,
+                        };
+                        assert_eq!(
+                            pool.insert_fragment(
+                                id,
+                                header,
+                                chunks[part_idx as usize],
+                                Timestamp::ZERO
+                            )
+                            .unwrap(),
+                            (part_idx == count - 2).then(|| vec![7; 2048])
+                        );
+                    }
+                }
+                break;
+            }
+        }
+        assert_eq!(pool.global_accounted_bytes(), 0);
+    }
 }

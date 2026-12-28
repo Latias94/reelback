@@ -204,6 +204,8 @@ pub enum SessionConfigError {
     InvalidLocalPlayer,
     /// `snapshot_capacity` must be `>= max_prediction + 1`.
     InsufficientSnapshotCapacity,
+    /// Mode B requires prediction before the first reconciliation.
+    InvalidPredictionHorizon,
     /// `input_capacity` must be `>= max_prediction + max_input_delay + 1`.
     InsufficientInputCapacity,
     /// `initial_input_delay` exceeds `max_input_delay`.
@@ -220,6 +222,9 @@ impl fmt::Display for SessionConfigError {
             Self::UnsupportedMode(mode) => write!(f, "unsupported session mode: {mode:?}"),
             Self::ZeroPlayers => f.write_str("player_count must be at least 1"),
             Self::InvalidLocalPlayer => f.write_str("local_player index out of bounds"),
+            Self::InvalidPredictionHorizon => {
+                f.write_str("AuthoritativeState requires max_prediction >= 1")
+            }
             Self::InsufficientSnapshotCapacity => {
                 f.write_str("snapshot_capacity must be >= max_prediction + 1")
             }

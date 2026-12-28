@@ -36,6 +36,7 @@ use crate::wire::{
 
 const CODE_SERVER_FULL: u16 = 503;
 const MAX_CONNECT_RETRIES_BEFORE_HELLO: u8 = 2;
+const MAX_CONFIRMING_RETRIES_BEFORE_HELLO: u8 = 8;
 /// Maximum simultaneous half-open or cached-rejected pending handshakes per remote address so
 /// one misbehaving client cannot evict legitimate peers from the global pending table.
 const MAX_PENDING_PER_ADDR: usize = 2;
@@ -910,7 +911,8 @@ impl UdpSessionState {
                         }
                     }
 
-                    if frame_count > before {
+                    if fast_first && paced && frame_count > before && self.has_reliable_tx_work(now)
+                    {
                         self.fast_first = false;
                     }
                     continue;
@@ -963,7 +965,14 @@ impl UdpSessionState {
                         payload_bytes += lane.commit_tx(tx, now, &self.rtt);
                         if first_pick {
                             self.bulk_first = !bulk;
-                            self.fast_first = !fast_first;
+                            if !fast_first
+                                && self.fast_tx.iter().any(|msg| {
+                                    !msg.is_expired(now)
+                                        && INNER_FAST_HEADER_BYTES + msg.payload.len() <= max_pt
+                                })
+                            {
+                                self.fast_first = true;
+                            }
                             first_pick = false;
                         }
                         if let Some(slot) = seqs.get_mut(*count) {
@@ -1929,6 +1938,7 @@ enum ClientPhase {
         connect_packet: Vec<u8>,
     },
     Confirming {
+        retries: u8,
         started_at: Timestamp,
         last_sent_at: Timestamp,
         sess: Box<UdpSessionState>,
@@ -2198,6 +2208,7 @@ impl UdpClientCore {
         sess.flush(now, &self.config, &mut self.outbound, &mut self.events);
 
         self.phase = ClientPhase::Confirming {
+            retries: 0,
             started_at,
             last_sent_at: now,
             sess,
@@ -2211,12 +2222,14 @@ impl UdpClientCore {
         let phase = core::mem::replace(&mut self.phase, ClientPhase::Closed);
         match phase {
             ClientPhase::Confirming {
+                retries,
                 started_at,
                 last_sent_at,
                 mut sess,
             } => {
                 if sess.keys.conn_id() != conn_id {
                     self.phase = ClientPhase::Confirming {
+                        retries,
                         started_at,
                         last_sent_at,
                         sess,
@@ -2266,6 +2279,7 @@ impl UdpClientCore {
                     });
                 } else {
                     self.phase = ClientPhase::Confirming {
+                        retries,
                         started_at,
                         last_sent_at,
                         sess,
@@ -2291,6 +2305,18 @@ impl UdpClientCore {
                 self.phase = other;
             }
         }
+    }
+
+    fn restart_hello(&mut self, started_at: Timestamp, now: Timestamp) {
+        self.client_nonce = ratchet_client_nonce(&self.client_nonce);
+        self.outbound.push_back(UdpDatagram {
+            peer: self.server_addr,
+            payload: encode_client_hello(&self.client_nonce),
+        });
+        self.phase = ClientPhase::HelloSent {
+            started_at,
+            last_sent_at: now,
+        };
     }
 
     fn drive_timers(&mut self, now: Timestamp) {
@@ -2332,18 +2358,8 @@ impl UdpClientCore {
                     });
                 } else if now.saturating_sub(*last_sent_at) >= self.config.handshake_retry_us {
                     if *retries >= MAX_CONNECT_RETRIES_BEFORE_HELLO {
-                        // Ratchet `client_nonce` before falling back to `ClientHello` so two
-                        // handshake attempts can never share a `client_nonce` or AEAD key!
                         let origin = *started_at;
-                        self.client_nonce = ratchet_client_nonce(&self.client_nonce);
-                        self.outbound.push_back(UdpDatagram {
-                            peer: self.server_addr,
-                            payload: encode_client_hello(&self.client_nonce),
-                        });
-                        self.phase = ClientPhase::HelloSent {
-                            started_at: origin,
-                            last_sent_at: now,
-                        };
+                        self.restart_hello(origin, now);
                     } else {
                         *retries = retries.saturating_add(1);
                         *last_sent_at = now;
@@ -2355,6 +2371,7 @@ impl UdpClientCore {
                 }
             }
             ClientPhase::Confirming {
+                retries,
                 started_at,
                 last_sent_at,
                 sess,
@@ -2370,6 +2387,14 @@ impl UdpClientCore {
                         reason: DisconnectReason::TimedOut,
                     });
                 } else if now.saturating_sub(*last_sent_at) >= self.config.handshake_retry_us {
+                    // The server may have discarded this session while AuthAccept
+                    // was lost. Retry a fresh attempt even without an overall timeout.
+                    if *retries >= MAX_CONFIRMING_RETRIES_BEFORE_HELLO {
+                        let origin = *started_at;
+                        self.restart_hello(origin, now);
+                        return;
+                    }
+                    *retries += 1;
                     *last_sent_at = now;
                     sess.pending_handshake_confirm = true;
                     sess.flush(now, &self.config, &mut self.outbound, &mut self.events);

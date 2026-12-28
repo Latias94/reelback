@@ -2868,6 +2868,40 @@ mod transport_regressions {
     }
 
     #[test]
+    fn uncontested_bulk_does_not_spend_intermittent_fast_priority() {
+        let mut cfg = config();
+        cfg.max_packets_per_flush = 1;
+        cfg.keepalive_interval_us = 0;
+        cfg.decode_budget.max_messages_per_packet = 1;
+        let (mut server, mut client, _) = pair(cfg.clone(), cfg);
+        let id = client.session_id();
+        for _ in 0..8 {
+            client
+                .try_send(id, OutboundMessage::reliable_bulk(vec![2; 900]))
+                .unwrap();
+        }
+        for (send_fast, expected) in [
+            (false, Lane::ReliableBulk),
+            (true, Lane::UnreliableFast),
+            (true, Lane::ReliableBulk),
+            (false, Lane::UnreliableFast),
+        ] {
+            if send_fast {
+                client
+                    .try_send(id, OutboundMessage::fast_input(vec![3], None))
+                    .unwrap();
+            }
+            client.flush(Timestamp::ZERO);
+            let packets = client.drain_outbound();
+            assert_eq!(packets.len(), 1);
+            server.receive_datagram(CLIENT, &packets[0].payload, Timestamp::ZERO);
+            let mut events = vec![];
+            let _ = server.poll(Timestamp::ZERO, &mut events, PollBudget::default());
+            assert_eq!(messages(&events).first().unwrap().0, expected);
+        }
+    }
+
+    #[test]
     fn fast_flood_cannot_starve_either_reliable_lane() {
         let mut cfg = config();
         cfg.congestion = CongestionConfig {
@@ -2924,6 +2958,78 @@ mod transport_regressions {
         }
         assert_eq!(client.telemetry(client.session_id()).unwrap().tx_bytes, 5);
         assert_eq!(server.telemetry(sid).unwrap().rx_bytes, 5);
+    }
+
+    #[test]
+    fn confirming_restarts_after_idle_eviction_without_overall_timeout() {
+        let mut cfg = config();
+        cfg.handshake_timeout_us = 0;
+        cfg.keepalive_interval_us = 0;
+        cfg.handshake_retry_us = 10_000;
+        cfg.idle_timeout_us = 100_000;
+        let mut server = Server::new(
+            UdpPsk::new([33; 32]),
+            [44; 32],
+            SequentialAuthHook::default(),
+            cfg.clone(),
+            Timestamp::ZERO,
+        );
+        let mut client = dial(cfg, 1);
+        let mut events = vec![];
+        let mut remote = vec![];
+        for round in 0..3 {
+            pump_virtual(
+                &mut server,
+                &mut client,
+                (SERVER, CLIENT),
+                Timestamp::ZERO,
+                |c2s, _, _| round == 2 && !c2s,
+                &mut remote,
+                &mut events,
+            );
+        }
+        assert!(connected_session(&remote).is_some());
+        assert!(events.is_empty());
+        let _ = server.poll(
+            Timestamp::from_millis(200),
+            &mut remote,
+            PollBudget::default(),
+        );
+        assert!(remote.iter().any(|e| matches!(
+            e,
+            TransportEvent::Disconnected {
+                reason: DisconnectReason::TimedOut,
+                ..
+            }
+        )));
+        let _ = server.drain_outbound();
+        let mut fresh = false;
+        for step in 1..=20 {
+            pump_virtual(
+                &mut server,
+                &mut client,
+                (SERVER, CLIENT),
+                Timestamp::from_millis(200 + step * 10),
+                |c2s, _, d| {
+                    if c2s && d.payload.first() == encode_client_hello(&[1; 24]).first() {
+                        assert_ne!(d.payload, encode_client_hello(&[1; 24]));
+                        fresh = true;
+                    }
+                    false
+                },
+                &mut remote,
+                &mut events,
+            );
+            if connected_session(&events).is_some() {
+                break;
+            }
+        }
+        assert!(fresh && connected_session(&events).is_some());
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, TransportEvent::Disconnected { .. }))
+        );
     }
 
     #[test]

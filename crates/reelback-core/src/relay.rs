@@ -475,15 +475,13 @@ impl RelayAuthorityTable {
             }
             let mut reassigned = Vec::new();
             for lease in self.leases.values_mut() {
-                if lease.binding.owner != peer || lease.is_guest {
-                    lease.binding.owner = peer;
-                    lease.binding.effective_tick = now_tick;
-                    lease.binding.authority_epoch = lease.binding.authority_epoch.saturating_add(1);
-                    lease.is_guest = false;
-                    lease.island_hop = 0;
-                    lease.leased_until = None;
-                    reassigned.push(lease.binding);
-                }
+                lease.binding.owner = peer;
+                lease.binding.effective_tick = now_tick;
+                lease.binding.authority_epoch = lease.binding.authority_epoch.saturating_add(1);
+                lease.is_guest = false;
+                lease.island_hop = 0;
+                lease.leased_until = None;
+                reassigned.push(lease.binding);
             }
             return reassigned;
         }

@@ -66,7 +66,8 @@ pub struct RollbackConfig {
     pub player_count: usize,
     /// Dense index of the local player (`0..player_count`).
     pub local_player: usize,
-    /// Maximum speculative prediction horizon in ticks (`0` = lockstep).
+    /// Maximum speculative prediction horizon in ticks. Only deterministic lockstep allows zero.
+    /// Mode B must predict before reconciling. Use [`crate::ClientRoom`] alone for interpolation.
     pub max_prediction: u16,
     /// Maximum permitted discrete input delay in ticks.
     pub max_input_delay: u8,
@@ -113,6 +114,9 @@ impl RollbackConfig {
         }
         if self.initial_input_delay > self.max_input_delay {
             return Err(SessionConfigError::InvalidInitialDelay);
+        }
+        if self.mode == SessionMode::AuthoritativeState && self.max_prediction == 0 {
+            return Err(SessionConfigError::InvalidPredictionHorizon);
         }
         let min_snap = usize::from(self.max_prediction) + 1;
         if self.snapshot_capacity < min_snap {
@@ -285,6 +289,19 @@ impl<S, I: Clone + PartialEq, E> RollbackSession<S, I, E> {
     where
         B: RollbackBackend<Snapshot = S, Input = I>,
     {
+        self.reinitialize_with_seed(backend, self.config.match_seed)
+    }
+
+    /// Starts a fresh match transactionally. Peers reusing a connection must agree
+    /// on a new seed for each match so stale input bundles and ACKs can be discarded.
+    pub fn reinitialize_with_seed<B>(
+        &mut self,
+        backend: &mut B,
+        match_seed: u64,
+    ) -> Result<BeforeFrame, SessionError<B::Error>>
+    where
+        B: RollbackBackend<Snapshot = S, Input = I>,
+    {
         if matches!(
             self.status,
             SessionStatus::Poisoned | SessionStatus::Halted | SessionStatus::Closed
@@ -299,9 +316,10 @@ impl<S, I: Clone + PartialEq, E> RollbackSession<S, I, E> {
         }
         self.ring.clear(backend);
         backend.recycle_slot(&mut self.rescue_slot);
+        self.config.match_seed = match_seed;
         self.reset_timeline(
             start,
-            ChecksumBasis::new(self.config.match_seed, start),
+            ChecksumBasis::new(match_seed, start),
             [0u8; 32],
             false,
         );
@@ -474,7 +492,8 @@ impl<S, I: Clone + PartialEq, E> RollbackSession<S, I, E> {
     /// Advances `frontier.materialized` strictly to the minimum materialized tick across all
     /// required Mode B scopes. Ignored if the session is not in Mode B or not runnable.
     pub fn record_authoritative_cut(&mut self, scope: ScopeId, tick: CompletedTick) -> bool {
-        if self.config.mode != SessionMode::AuthoritativeState
+        if tick.get() < self.floor_frame.get()
+            || self.config.mode != SessionMode::AuthoritativeState
             || !matches!(
                 self.status,
                 SessionStatus::Running | SessionStatus::WaitingForInputs
@@ -518,7 +537,8 @@ impl<S, I: Clone + PartialEq, E> RollbackSession<S, I, E> {
         {
             return false;
         }
-        if self.config.mode != SessionMode::AuthoritativeState
+        if tick.get() < self.floor_frame.get()
+            || self.config.mode != SessionMode::AuthoritativeState
             || !matches!(
                 self.status,
                 SessionStatus::Running | SessionStatus::WaitingForInputs

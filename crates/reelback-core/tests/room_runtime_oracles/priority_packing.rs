@@ -1084,3 +1084,71 @@ fn older_batches_reject_future_words_and_full_fits_when_residual_does_not() {
         assert_eq!(peer.on_state_ack(summary.batch_id, 1), 1);
     }
 }
+
+#[test]
+fn compact_atomic_residuals_retry_as_two_full_records_in_28_bytes() {
+    use reelback_wire::{ComponentSchema, FieldDesc, FieldKind, StateEncoding};
+    const FIELDS: &[FieldDesc] =
+        &[
+            FieldDesc::new("counter", FieldKind::BoundedU32 { min: 0, max: 63 })
+                .with_residual_bits(3),
+        ];
+    let mut schemas = SchemaTable::new();
+    let component = schemas
+        .register(ComponentSchema::new("Counter", 1, FIELDS).unwrap())
+        .unwrap();
+    let mut shadow = ShadowTable::new();
+    let mut peer = PeerReplicationState::new(PeerId(1));
+    let mut scoped = reelback_core::ScopedEntities::new();
+    let mut priority = PriorityAccumulator::new();
+    let mut packer = MtuStateDatagramPacker::new();
+    let candidates = [1, 2].map(|n| {
+        let entity = entity(n, 0);
+        scoped.on_enter_or_update(entity, ViewMask::PUBLIC);
+        PriorityCandidate {
+            entity,
+            component,
+            view: ViewMask::PUBLIC,
+            base_relevance: 100,
+            spawn_gen: 0,
+        }
+    });
+    let mut buf = [0u8; 28];
+    for (tick, value) in [(CompletedTick(1), 0), (CompletedTick(2), 63)] {
+        for c in candidates {
+            shadow
+                .upsert(&schemas, c.entity, component, tick, &[value], false)
+                .unwrap();
+        }
+        let result = packer
+            .prepare_compact_grouped_for_peer(
+                &shadow,
+                &schemas,
+                &peer,
+                &mut priority,
+                &scoped,
+                &candidates,
+                tick,
+                28,
+                &mut buf,
+                |_, _| 1,
+            )
+            .unwrap();
+        assert_eq!(
+            (
+                result.record_count,
+                result.bytes_written,
+                result.oversized_count
+            ),
+            (2, 28, 0)
+        );
+        assert!(
+            packer
+                .prepared_telemetry()
+                .iter()
+                .all(|r| r.encoding == StateEncoding::Full)
+        );
+        packer.commit_prepared(&mut peer, &mut priority).unwrap();
+        assert_eq!(peer.on_state_ack(result.batch_id, 0b11), 2);
+    }
+}
