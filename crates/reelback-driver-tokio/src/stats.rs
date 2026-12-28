@@ -82,6 +82,10 @@ impl SharedSessionStats {
         }
         true
     }
+    /// Payload bytes reserved by all lanes, including pending snapshots.
+    pub fn queued_bytes(&self) -> usize {
+        self.total_queued_bytes.load(Ordering::Relaxed)
+    }
     /// Record a completed write.
     pub fn record_sent(&self, bytes: usize) {
         self.tx_bytes.fetch_add(bytes as u64, Ordering::Relaxed);

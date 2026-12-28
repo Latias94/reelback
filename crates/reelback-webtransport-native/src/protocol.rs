@@ -4,17 +4,8 @@
 //! byte-for-byte with `reelback-webtransport-web`. This module adds the async `wtransport`
 //! stream reader.
 
-pub use reelback_core::transport_framing::wt::{
-    DATAGRAM_TAG_DATA, DATAGRAM_TAG_PING, DATAGRAM_TAG_PONG, DecodedWtDatagram as DecodedDatagram,
-    FRAME_TAG_DATA, FRAME_TAG_HANDSHAKE_OK, FRAME_TAG_HANDSHAKE_REJECT, FRAME_TAG_HANDSHAKE_REQ,
-    MAX_AUTH_PAYLOAD_BYTES, MAX_BULK_STREAMS, MAX_REASON_BYTES, MIN_BULK_STREAMS,
-    STREAM_ROLE_BULK_BASE, STREAM_ROLE_ORDERED, WT_PROTOCOL_VERSION,
-    WtHandshakeRequest as HandshakeRequest, WtHandshakeResponse as HandshakeResponse,
-    WtProtocolError as ProtocolError, bulk_role_for_slot, clamp_bulk_streams, decode_datagram,
-    decode_handshake_request, decode_handshake_response, decode_stream_frame, encode_datagram_data,
-    encode_handshake_ok, encode_handshake_reject, encode_handshake_request,
-    encode_keepalive_datagram, encode_stream_frame, parse_stream_role,
-};
+use crate::ProtocolError;
+pub use reelback_core::transport_framing::wt::*;
 
 /// Reads one length-prefixed stream frame enforcing `max_payload_bytes` BEFORE allocating.
 pub async fn read_stream_frame(
@@ -40,12 +31,14 @@ pub async fn read_stream_frame(
             .await
             .map_err(|_| ProtocolError::MalformedFrame)?;
     }
-    Ok((tag_buf[0], payload))
+    let [tag] = tag_buf;
+    Ok((tag, payload))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::HandshakeResponse;
 
     #[test]
     fn acceptance_requires_nonzero_reliable_limit() {

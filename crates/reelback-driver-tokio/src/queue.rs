@@ -93,6 +93,10 @@ impl<H> EventSender<H> {
             rx,
         ))
     }
+    /// Remaining lifecycle credits, excluding those already staged for polling.
+    pub fn available_control(&self) -> usize {
+        self.control.available_permits()
+    }
     /// Reserve one additional message slot per active session so a single blocked
     /// session cannot occupy every slot, even with a channel capacity of one.
     pub fn for_session(&self) -> Self {

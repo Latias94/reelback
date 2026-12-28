@@ -3,16 +3,15 @@
 //! Handshake frames reuse [`reelback_core::transport_framing::dual_limit`]; this module adds the
 //! WebSocket semantic-lane data frame (`0x10`).
 
-use std::fmt;
-
 use reelback_core::Lane;
 use reelback_core::transport_framing::dual_limit;
 
 pub use dual_limit::{
     HandshakeRequest, HandshakeResponse, MAX_AUTH_PAYLOAD_BYTES,
-    PROTOCOL_VERSION as WS_PROTOCOL_VERSION, TAG_HANDSHAKE_OK as WS_TAG_HANDSHAKE_OK,
-    TAG_HANDSHAKE_REJECT as WS_TAG_HANDSHAKE_REJECT, TAG_HANDSHAKE_REQ as WS_TAG_HANDSHAKE_REQ,
-    encode_handshake_ok, encode_handshake_reject,
+    PROTOCOL_VERSION as WS_PROTOCOL_VERSION, ProtocolError,
+    TAG_HANDSHAKE_OK as WS_TAG_HANDSHAKE_OK, TAG_HANDSHAKE_REJECT as WS_TAG_HANDSHAKE_REJECT,
+    TAG_HANDSHAKE_REQ as WS_TAG_HANDSHAKE_REQ, decode_handshake_request, decode_handshake_response,
+    encode_handshake_ok, encode_handshake_reject, encode_handshake_request,
 };
 
 /// Frame tag: application semantic-lane payload.
@@ -20,42 +19,6 @@ pub const WS_TAG_DATA: u8 = 0x10;
 
 /// Data frame flag bit 0: payload is a replaceable state snapshot.
 pub const WS_DATA_FLAG_REPLACEABLE_SNAPSHOT: u8 = 0x01;
-
-/// WebSocket binary framing error.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ProtocolError {
-    /// Frame was empty, truncated, or structurally invalid.
-    MalformedFrame,
-    /// Payload exceeded the configured lane limit.
-    PayloadTooLarge,
-    /// Protocol version did not match [`WS_PROTOCOL_VERSION`].
-    UnsupportedVersion(u16),
-    /// Encoded lane identifier was not one of `0..=2`.
-    InvalidLane(u8),
-}
-
-impl From<dual_limit::ProtocolError> for ProtocolError {
-    fn from(err: dual_limit::ProtocolError) -> Self {
-        match err {
-            dual_limit::ProtocolError::MalformedFrame => Self::MalformedFrame,
-            dual_limit::ProtocolError::PayloadTooLarge => Self::PayloadTooLarge,
-            dual_limit::ProtocolError::UnsupportedVersion(v) => Self::UnsupportedVersion(v),
-        }
-    }
-}
-
-impl fmt::Display for ProtocolError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::MalformedFrame => f.write_str("malformed WebSocket frame"),
-            Self::PayloadTooLarge => f.write_str("WebSocket payload exceeded configured limit"),
-            Self::UnsupportedVersion(v) => write!(f, "unsupported WS protocol version {v}"),
-            Self::InvalidLane(l) => write!(f, "invalid semantic lane byte {l}"),
-        }
-    }
-}
-
-impl std::error::Error for ProtocolError {}
 
 /// Decoded semantic data frame.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -66,26 +29,6 @@ pub struct DecodedDataFrame<'a> {
     pub is_replaceable_snapshot: bool,
     /// Raw application payload slice.
     pub payload: &'a [u8],
-}
-
-/// Encodes a client handshake request binary WebSocket frame carrying symmetric receive ceilings.
-pub fn encode_handshake_request(
-    max_reliable_message: u32,
-    max_unreliable_payload: u32,
-    auth_payload: &[u8],
-) -> Result<Vec<u8>, ProtocolError> {
-    dual_limit::encode_handshake_request(max_reliable_message, max_unreliable_payload, auth_payload)
-        .map_err(Into::into)
-}
-
-/// Decodes a client handshake request from a binary WebSocket message.
-pub fn decode_handshake_request(raw: &[u8]) -> Result<HandshakeRequest, ProtocolError> {
-    dual_limit::decode_handshake_request(raw).map_err(Into::into)
-}
-
-/// Decodes a server handshake response from a binary WebSocket message.
-pub fn decode_handshake_response(raw: &[u8]) -> Result<HandshakeResponse, ProtocolError> {
-    dual_limit::decode_handshake_response(raw).map_err(Into::into)
 }
 
 /// Encodes a semantic lane application payload into a binary WebSocket frame.
@@ -128,7 +71,7 @@ pub fn decode_data_frame(
         0 => Lane::UnreliableFast,
         1 => Lane::ReliableBulk,
         2 => Lane::ReliableOrdered,
-        other => return Err(ProtocolError::InvalidLane(other)),
+        _ => return Err(ProtocolError::MalformedFrame),
     };
     if (flags & !WS_DATA_FLAG_REPLACEABLE_SNAPSHOT) != 0 {
         return Err(ProtocolError::MalformedFrame);
@@ -151,6 +94,14 @@ pub fn decode_data_frame(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn invalid_lane_is_malformed() {
+        assert_eq!(
+            decode_data_frame(&[WS_TAG_DATA, 3, 0], 32, 32),
+            Err(ProtocolError::MalformedFrame)
+        );
+    }
 
     #[test]
     fn handshake_and_data_roundtrip() {

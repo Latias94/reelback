@@ -38,7 +38,7 @@ function stream() {
   return io;
 }
 
-function fixture({ response = ok, stall = -1, holdReady = false } = {}) {
+function fixture({ response = ok, stall = -1, holdReady = false, handshakeTimeoutMs = 100, wallOrigin = 5000 } = {}) {
   let now = 0, selfCloses = 0, timer, tick, ready, failReady, resumeOpen, resolveClosed, opened = 0, closes = 0;
   const posted = [], streams = [stream(), stream(), stream()];
   const datagrams = Object.assign(stream(), { maxDatagramSize: 1200 });
@@ -64,13 +64,14 @@ function fixture({ response = ok, stall = -1, holdReady = false } = {}) {
     },
     postMessage(msg, transfer = []) { posted.push(structuredClone(msg, { transfer })); },
     nowMs: () => now,
+    wallNowMs: () => wallOrigin + now,
     setTimeout(fn, delay) { timer = { fn, at: now + delay }; return 1; },
     clearTimeout() { timer = undefined; },
     setInterval(fn) { tick = fn; return 2; },
     clearInterval() { tick = undefined; },
   });
   const connected = dispatch({ type: 'connect', url: 'https://example.test',
-    handshakeTimeoutMs: 100, bulkStreams: 2, maxReliable: 65536,
+    handshakeTimeoutMs, bulkStreams: 2, maxReliable: 65536,
     preferredBulkChunk: 16, initialRxCredits: 1, authPayload: bytes('abcd').buffer });
   return { dispatch, streams, ready, failReady, resolveClosed, connected, datagrams, posted,
     resumeOpen: () => resumeOpen(), get selfCloses() { return selfCloses; },
@@ -638,7 +639,7 @@ test('Fast coalesces only while hidden and respects time spent in IPC', async ()
   f.dispatch({type:'visibility', hidden:false});
   assert.deepEqual(f.of('message').map(m => hex(m.payload)), ['02']);
   assert.equal(f.of('hidden_coalesced').length, 1);
-  await f.dispatch({type:'send', lane:0, remainingMs:10, postedAtMs:Date.now()-500, payload:bytes('01').buffer});
+  await f.dispatch({type:'send', lane:0, remainingMs:10, postedAtMs:4500, payload:bytes('01').buffer});
   assert.deepEqual(f.datagrams.writes, []);
   assert.deepEqual(f.of('tx_ack'), [{type:'tx_ack',lane:0,bytes:1,delivered:false}]);
   assert.equal(f.of('app_drop').length, 1);
@@ -701,4 +702,58 @@ test('a terminal datagram writer releases Fast credit without waiting for ready'
   assert.deepEqual(f.datagrams.writes, []);
   assert.deepEqual(f.of('app_drop'), [{type:'app_drop', count:1}]);
   assert.deepEqual(f.of('tx_ack'), [{type:'tx_ack', lane:0, bytes:1, delivered:false}]);
+});
+
+
+test('WT uses the configured handshake timeout across stream setup', async () => {
+  const f = fixture({ stall: 2, handshakeTimeoutMs: 37 });
+  await settle();
+  f.advance(36);
+  assert.equal(f.closes, 0);
+  f.advance(1);
+  await f.connected;
+  assert.deepEqual(f.posted, [{ type: 'disconnected', kind: 'timed_out', code: 0 }]);
+});
+
+test('injected wall time charges only IPC transit and keeps the inclusive deadline', async () => {
+  const f = fixture({ wallOrigin: 12345 });
+  await f.connected;
+  f.advance(10);
+  const send = postedAtMs => f.dispatch({ type: 'send', lane: 0, remainingMs: 2,
+    postedAtMs, payload: bytes('01').buffer });
+  await send(12353);
+  await send(12352.999);
+  assert.deepEqual(f.datagrams.writes, ['2001']);
+  assert.deepEqual(f.of('tx_ack').map(m => m.delivered), [true, false]);
+});
+
+test('one Fast sender owns ready and write even when desiredSize stays one', async () => {
+  const f = fixture();
+  let wake, finish, waiters = 0;
+  const ready = new Promise(resolve => { wake = resolve; });
+  const writes = [];
+  const writer = {
+    desiredSize: 0,
+    get ready() { waiters++; return ready; },
+    write(data) {
+      writes.push(hex(data));
+      if (writes.length === 1) return new Promise(resolve => { finish = resolve; });
+      return Promise.resolve();
+    },
+  };
+  f.datagrams.writable.getWriter = () => writer;
+  await f.connected;
+  const send = data => f.dispatch({ type: 'send', lane: 0, payload: bytes(data).buffer });
+  const first = send('aa'), second = send('bbbb');
+  await settle();
+  assert.equal(waiters, 1);
+  writer.desiredSize = 1;
+  wake();
+  await settle();
+  assert.deepEqual(writes, ['20aa']);
+  assert.deepEqual(f.of('tx_ack'), []);
+  finish();
+  await Promise.all([first, second]);
+  assert.deepEqual(writes, ['20aa', '20bbbb']);
+  assert.deepEqual(f.of('tx_ack').map(m => m.bytes), [1, 2]);
 });

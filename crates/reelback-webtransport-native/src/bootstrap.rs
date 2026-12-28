@@ -172,57 +172,59 @@ async fn serve(
 mod tests {
     use super::*;
     use tokio::net::TcpStream;
-    async fn request(addr: SocketAddr, request: &[u8]) -> String {
-        let mut stream = TcpStream::connect(addr).await.unwrap();
-        stream.write_all(request).await.unwrap();
+    async fn request(addr: SocketAddr, request: &[u8]) -> std::io::Result<String> {
+        let mut stream = TcpStream::connect(addr).await?;
+        stream.write_all(request).await?;
         let mut text = String::new();
-        stream.read_to_string(&mut text).await.unwrap();
-        text
+        stream.read_to_string(&mut text).await?;
+        Ok(text)
     }
 
     #[tokio::test]
-    async fn loopback_serves_identity_and_preflight() {
-        let identity = SelfSignedIdentity::build_dev_lan(["localhost"], 13).unwrap();
+    async fn loopback_serves_identity_and_preflight() -> Result<(), Box<dyn std::error::Error>> {
+        let identity = SelfSignedIdentity::build_dev_lan(["localhost"], 13)?;
         let server =
-            CertBootstrapServer::bind(([127, 0, 0, 1], 0).into(), &identity, &Handle::current())
-                .unwrap();
+            CertBootstrapServer::bind(([127, 0, 0, 1], 0).into(), &identity, &Handle::current())?;
         let addr = server.local_addr();
-        let _stalled = TcpStream::connect(addr).await.unwrap();
-        let response = request(addr, b"GET /cert-hash HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
-        verify_identity(&response, &identity);
-        let preflight = request(addr, b"OPTIONS /cert-hash HTTP/1.1\r\n\r\n").await;
+        let _stalled = TcpStream::connect(addr).await?;
+        let response = request(addr, b"GET /cert-hash HTTP/1.1\r\nHost: localhost\r\n\r\n").await?;
+        verify_identity(&response, &identity)?;
+        let preflight = request(addr, b"OPTIONS /cert-hash HTTP/1.1\r\n\r\n").await?;
         assert!(preflight.starts_with("HTTP/1.1 204"));
         assert!(preflight.contains("Access-Control-Allow-Origin: *"));
+        Ok(())
     }
 
     #[tokio::test]
-    async fn in_memory_http_contract_and_header_limit() {
-        let identity = SelfSignedIdentity::build_dev_lan(["localhost"], 13).unwrap();
+    async fn in_memory_http_contract_and_header_limit() -> Result<(), Box<dyn std::error::Error>> {
+        let identity = SelfSignedIdentity::build_dev_lan(["localhost"], 13)?;
         let ok_response = build_ok_response(&cert_json(identity.cert_sha256()));
         for (request, expected) in [
-            (&b"GET /cert-hash HTTP/1.1\r\n\r\n"[..], "200 OK"),
+            (b"GET /cert-hash HTTP/1.1\r\n\r\n".as_slice(), "200 OK"),
             (b"OPTIONS /cert-hash HTTP/1.1\r\n\r\n", "204 No Content"),
             (b"GET /cert-hashx HTTP/1.1\r\n\r\n", "404"),
             (&[b'x'; 4096], "431"),
         ] {
             let (mut client, server) = tokio::io::duplex(128);
             let exchange = async {
-                client.write_all(request).await.unwrap();
+                client.write_all(request).await?;
                 let mut text = String::new();
-                client.read_to_string(&mut text).await.unwrap();
-                text
+                client.read_to_string(&mut text).await?;
+                Ok::<_, std::io::Error>(text)
             };
             let (result, response) = tokio::join!(serve(server, &ok_response), exchange);
-            result.unwrap();
+            result?;
+            let response = response?;
             assert!(response.starts_with(&format!("HTTP/1.1 {expected}")));
             assert!(response.contains("Access-Control-Allow-Origin: *"));
             if expected == "200 OK" {
-                verify_identity(&response, &identity);
+                verify_identity(&response, &identity)?;
             }
         }
+        Ok(())
     }
 
-    fn verify_identity(response: &str, identity: &SelfSignedIdentity) {
+    fn verify_identity(response: &str, identity: &SelfSignedIdentity) -> Result<(), &'static str> {
         assert!(response.starts_with("HTTP/1.1 200 OK"));
         assert!(response.contains("Cache-Control: no-store"));
         let hash = identity.cert_sha256();
@@ -231,11 +233,11 @@ mod tests {
         assert!(response.contains(&format!(r#""sha256_bytes":{hash:?},"valid_days":14"#)));
         let encoded = response
             .split_once(r#""sha256_base64":""#)
-            .unwrap()
+            .ok_or("missing hash")?
             .1
             .split('"')
             .next()
-            .unwrap();
+            .ok_or("missing encoded digest")?;
         assert_eq!(encoded.len(), 44);
         assert!(encoded.ends_with('='));
         let mut bits = 0u32;
@@ -248,7 +250,7 @@ mod tests {
                 b'0'..=b'9' => ch - b'0' + 52,
                 b'+' => 62,
                 b'/' => 63,
-                _ => panic!("invalid base64"),
+                _ => return Err("invalid base64"),
             };
             bits = (bits << 6) | u32::from(digit);
             count += 6;
@@ -258,5 +260,6 @@ mod tests {
             }
         }
         assert_eq!(decoded, hash);
+        Ok(())
     }
 }

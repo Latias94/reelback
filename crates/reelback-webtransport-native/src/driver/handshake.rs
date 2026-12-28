@@ -1,84 +1,16 @@
 //! Cumulative-deadline handshake and fixed stream pool negotiation.
 use super::supervisor::{CloseConnOnDrop, run_active_session};
 use super::*;
-use crate::protocol::{
+use crate::{
     FRAME_TAG_HANDSHAKE_REQ, HandshakeResponse, STREAM_ROLE_ORDERED, bulk_role_for_slot,
     clamp_bulk_streams, decode_handshake_request, decode_handshake_response, encode_handshake_ok,
     encode_handshake_reject, encode_handshake_request, parse_stream_role, read_stream_frame,
 };
 
-pub(super) use reelback_driver_tokio::handshake::HandshakeStepError;
-
-pub(super) async fn report_handshake_error(
-    error: HandshakeStepError,
-    tx: &EventSender,
-    session: SessionId,
-    stage: u16,
-) {
-    let Some(reason) = error.disconnect_reason(stage) else {
-        return;
-    };
-    let _ = tx
-        .send(InternalEvent::Disconnected { session, reason })
-        .await;
-}
-
-pub(super) async fn send_handshake_ok<E>(
-    tx: &EventSender,
-    deadline: tokio::time::Instant,
-    shutdown: &mut watch::Receiver<bool>,
-    write: impl std::future::Future<Output = Result<(), E>>,
-) -> Result<queue::ControlPermit, HandshakeStepError> {
-    let ready = handshake_io(deadline, shutdown, tx.reserve_control()).await?;
-    handshake_io(deadline, shutdown, write).await?;
-    Ok(ready)
-}
-
-pub(super) async fn handshake_io<T, E>(
-    deadline: tokio::time::Instant,
-    shutdown: &mut watch::Receiver<bool>,
-    operation: impl std::future::IntoFuture<Output = Result<T, E>>,
-) -> Result<T, HandshakeStepError> {
-    run_until_deadline_or_shutdown(deadline, shutdown, operation)
-        .await?
-        .map_err(|_| HandshakeStepError::Io)
-}
-
-/// Runs `fut` bounded by a shared `deadline` and immediate cancellation on `shutdown_rx`.
-pub(super) async fn run_until_deadline_or_shutdown<F>(
-    deadline: tokio::time::Instant,
-    shutdown_rx: &mut watch::Receiver<bool>,
-    fut: F,
-) -> Result<F::Output, HandshakeStepError>
-where
-    F: std::future::IntoFuture,
-{
-    if *shutdown_rx.borrow() {
-        return Err(HandshakeStepError::Shutdown);
-    }
-    if tokio::time::Instant::now() >= deadline {
-        return Err(HandshakeStepError::Deadline);
-    }
-    tokio::select! {
-        biased;
-        _ = shutdown_rx.changed() => Err(HandshakeStepError::Shutdown),
-        res = tokio::time::timeout_at(deadline, fut.into_future()) => {
-            match res {
-                Ok(val) if tokio::time::Instant::now() < deadline => Ok(val),
-                _ => Err(HandshakeStepError::Deadline),
-            }
-        }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn run_server_session(
     incoming: wtransport::endpoint::IncomingSession,
-    session_id: SessionId,
     config: WebTransportConfig,
-    auth: AuthExecutor,
-    handshake_permit: OwnedSemaphorePermit,
-    session_sem: Arc<Semaphore>,
+    handshake: ServerHandshake,
     mut shutdown_rx: watch::Receiver<bool>,
     event_tx: EventSender,
     rt: Handle,
@@ -132,22 +64,16 @@ pub(super) async fn run_server_session(
         return;
     };
 
-    let Ok(auth_result) = run_until_deadline_or_shutdown(
-        deadline,
-        &mut shutdown_rx,
-        auth.authenticate(req.auth_payload, deadline.into_std()),
-    )
-    .await
-    else {
-        return;
-    };
-    // Release the auth-channel sender immediately so active sessions cannot keep the blocking
-    // auth worker thread alive after driver shutdown/drop.
-    drop(auth);
-    let peer_id = match auth_result {
-        Ok(id) => id,
-        Err(code) => {
-            if let Ok(rej) = encode_handshake_reject(code, "auth rejected") {
+    let session_id = handshake.session_id;
+    let (peer_id, session_permit) = match handshake
+        .authenticate(req.auth_payload, deadline, &mut shutdown_rx)
+        .await
+    {
+        Err(_) => return,
+        Ok(Ok(accepted)) => accepted,
+        Ok(Err(rejection)) => {
+            let (code, reason) = rejection.reason();
+            if let Ok(rej) = encode_handshake_reject(code, reason) {
                 let _ = run_until_deadline_or_shutdown(
                     deadline,
                     &mut shutdown_rx,
@@ -162,28 +88,13 @@ pub(super) async fn run_server_session(
                 let _ = run_until_deadline_or_shutdown(close_wait, &mut shutdown_rx, conn.closed())
                     .await;
             }
-            conn_guard.close_now(4, b"auth rejected");
+            let close_code = match rejection {
+                reelback_driver_tokio::handshake::AdmissionRejection::Auth(_) => 4,
+                reelback_driver_tokio::handshake::AdmissionRejection::Full => 5,
+            };
+            conn_guard.close_now(close_code, reason.as_bytes());
             return;
         }
-    };
-
-    // Acquire authenticated session capacity AFTER auth succeeds.
-    let Ok(session_permit) = session_sem.try_acquire_owned() else {
-        if let Ok(rej) = encode_handshake_reject(503, "server full") {
-            let _ = run_until_deadline_or_shutdown(
-                deadline,
-                &mut shutdown_rx,
-                ord_send.write_all(&rej),
-            )
-            .await;
-            let _ =
-                run_until_deadline_or_shutdown(deadline, &mut shutdown_rx, ord_send.finish()).await;
-            let close_wait = deadline.min(tokio::time::Instant::now() + Duration::from_millis(250));
-            let _ =
-                run_until_deadline_or_shutdown(close_wait, &mut shutdown_rx, conn.closed()).await;
-        }
-        conn_guard.close_now(5, b"server full");
-        return;
     };
 
     // Symmetric limit negotiation: both sides adopt the shared minimum `max_reliable_message`.
@@ -250,7 +161,7 @@ pub(super) async fn run_server_session(
     }
 
     // Release handshake permit now that the authenticated session permit is held.
-    drop(handshake_permit);
+    drop(handshake);
 
     run_active_session(
         ready,

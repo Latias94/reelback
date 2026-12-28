@@ -175,7 +175,7 @@ struct Handle {
     closed: Arc<AtomicU64>,
 }
 impl AsyncSessionHandle for Handle {
-    fn capabilities(&self) -> TransportCapabilities {
+    fn capabilities(&self, _: PayloadLimits) -> TransportCapabilities {
         TransportCapabilities {
             unreliable: UnreliableCapability::ReliableFallback,
             bulk: BulkCapability::ReliableOrdered,
@@ -184,8 +184,8 @@ impl AsyncSessionHandle for Handle {
             native_telemetry: false,
         }
     }
-    fn writer(&self, _: Lane) -> &mpsc::Sender<QueuedMessage> {
-        &self.tx
+    fn writer(&self, _: &OutboundMessage) -> Option<&mpsc::Sender<QueuedMessage>> {
+        Some(&self.tx)
     }
     fn stats(&self) -> &Arc<SharedSessionStats> {
         &self.stats
@@ -378,4 +378,45 @@ async fn unpolled_handle_is_closed_on_driver_drop() {
     tx.send(ready(A, &tx, closed.clone()).0).await.unwrap();
     drop(core);
     assert_eq!(closed.load(Ordering::Relaxed), 1);
+}
+
+#[tokio::test]
+async fn listener_limits_handshakes_and_authenticated_sessions_independently() {
+    let mut server = ServerAdmission::start(
+        |payload: &[u8]| {
+            if payload.is_empty() {
+                Err(409)
+            } else {
+                Ok(PeerId(7))
+            }
+        },
+        1,
+    )
+    .unwrap();
+    let capacity = server.available_handshakes();
+    let mut pending: Vec<_> = (0..capacity).map(|_| server.try_begin().unwrap()).collect();
+    assert!(server.try_begin().is_none());
+    assert_eq!(server.available_sessions(), 1);
+    let (_tx, mut stop) = watch::channel(false);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let first = pending.pop().unwrap();
+    let Ok(Ok((PeerId(7), active))) = first.authenticate(vec![1], deadline, &mut stop).await else {
+        panic!("first connection was not admitted")
+    };
+    drop(first);
+    assert_eq!(server.available_sessions(), 0);
+    assert_eq!(server.available_handshakes(), 1);
+    let refused = server.try_begin().unwrap();
+    assert!(matches!(
+        refused.authenticate(vec![], deadline, &mut stop).await,
+        Ok(Err(AdmissionRejection::Auth(409)))
+    ));
+    let full = pending.pop().unwrap();
+    assert!(matches!(
+        full.authenticate(vec![1], deadline, &mut stop).await,
+        Ok(Err(AdmissionRejection::Full))
+    ));
+    drop((active, refused, full, pending));
+    assert_eq!(server.available_handshakes(), capacity);
+    assert_eq!(server.available_sessions(), 1);
 }

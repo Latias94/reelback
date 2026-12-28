@@ -21,9 +21,114 @@ impl HandshakeStepError {
     }
 }
 
-use crate::{ControlPermit, DriverEvent, EventSender};
-use reelback_core::{DisconnectReason, SessionId};
-use tokio::sync::{Semaphore, mpsc, watch};
+use crate::{AuthExecutor, ControlPermit, DriverEvent, EventSender};
+use reelback_core::{AuthHook, DisconnectReason, PeerId, SessionId, SessionIdAllocator};
+use std::sync::Arc;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch};
+
+/// Per-listener admission state. Unauthenticated peers use an independent, bounded pool.
+pub struct ServerAdmission {
+    ids: SessionIdAllocator,
+    auth: AuthExecutor,
+    handshakes: Arc<Semaphore>,
+    sessions: Arc<Semaphore>,
+}
+
+impl ServerAdmission {
+    /// Start one serial authentication worker for this listener.
+    pub fn start(
+        hook: impl AuthHook + Send + 'static,
+        max_sessions: usize,
+    ) -> std::io::Result<Self> {
+        let capacity = max_sessions.max(16);
+        if max_sessions == 0 || capacity > Semaphore::MAX_PERMITS {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "invalid session capacity",
+            ));
+        }
+        Ok(Self {
+            ids: SessionIdAllocator::new(),
+            auth: AuthExecutor::start(hook, capacity)?,
+            handshakes: Arc::new(Semaphore::new(capacity)),
+            sessions: Arc::new(Semaphore::new(max_sessions)),
+        })
+    }
+
+    /// Reject excess handshakes before spawning a task or allocating a session ID.
+    pub fn try_begin(&mut self) -> Option<ServerHandshake> {
+        let permit = self.handshakes.clone().try_acquire_owned().ok()?;
+        Some(ServerHandshake {
+            session_id: self.ids.alloc(),
+            auth: self.auth.clone(),
+            sessions: self.sessions.clone(),
+            _permit: permit,
+        })
+    }
+
+    /// Available handshake slots, including any returned by cancelled tasks.
+    pub fn available_handshakes(&self) -> usize {
+        self.handshakes.available_permits()
+    }
+
+    /// Available authenticated session slots.
+    pub fn available_sessions(&self) -> usize {
+        self.sessions.available_permits()
+    }
+}
+
+/// Retain the handshake slot through the final transport-specific negotiation step.
+pub struct ServerHandshake {
+    /// Fresh ID for the connection being negotiated.
+    pub session_id: SessionId,
+    auth: AuthExecutor,
+    sessions: Arc<Semaphore>,
+    _permit: OwnedSemaphorePermit,
+}
+
+/// Wire rejection independent of the protocol's framing and close sequence.
+pub enum AdmissionRejection {
+    /// Application hook rejection, including hook failures.
+    Auth(u16),
+    /// Authenticated session capacity is exhausted.
+    Full,
+}
+
+impl AdmissionRejection {
+    /// Handshake rejection frame fields.
+    pub fn reason(&self) -> (u16, &'static str) {
+        match self {
+            Self::Auth(code) => (*code, "auth rejected"),
+            Self::Full => (503, "server full"),
+        }
+    }
+}
+
+impl ServerHandshake {
+    /// Charge an active slot only after authentication succeeds within the cumulative deadline.
+    pub async fn authenticate(
+        &self,
+        payload: Vec<u8>,
+        deadline: tokio::time::Instant,
+        shutdown: &mut watch::Receiver<bool>,
+    ) -> Result<Result<(PeerId, OwnedSemaphorePermit), AdmissionRejection>, HandshakeStepError>
+    {
+        let result = run_until_deadline_or_shutdown(
+            deadline,
+            shutdown,
+            self.auth.authenticate(payload, deadline.into_std()),
+        )
+        .await?;
+        Ok(result.map_err(AdmissionRejection::Auth).and_then(|peer| {
+            self.sessions
+                .clone()
+                .try_acquire_owned()
+                .map(|permit| (peer, permit))
+                .map_err(|_| AdmissionRejection::Full)
+        }))
+    }
+}
+
 /// Report a failed client handshake unless shutdown won.
 pub async fn report_handshake_error<H>(
     error: HandshakeStepError,
@@ -155,8 +260,15 @@ pub fn validate_async_limits(l: &AsyncTransportLimits) -> Result<(), &'static st
     {
         return Err("invalid payload budget");
     }
+    validate_timeouts([l.handshake_timeout, l.reliable_write_timeout])
+}
+
+/// Reject zero durations or intervals that cannot form an absolute deadline.
+pub fn validate_timeouts(
+    timeouts: impl IntoIterator<Item = std::time::Duration>,
+) -> Result<(), &'static str> {
     let now = std::time::Instant::now();
-    if [l.handshake_timeout, l.reliable_write_timeout]
+    if timeouts
         .into_iter()
         .any(|t| t.is_zero() || now.checked_add(t).is_none())
     {
