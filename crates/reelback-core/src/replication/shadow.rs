@@ -403,6 +403,20 @@ impl ShadowTable {
             .get(entry.word_offset..entry.word_offset + entry.word_len)
     }
 
+    /// Reads the latest pre-quantized words and last-updated tick for `(entity, component)`.
+    #[must_use]
+    pub fn latest_words_and_tick(
+        &self,
+        entity: EntityKey,
+        component: ComponentId,
+    ) -> Option<(&[u32], CompletedTick)> {
+        let (_, entry) = self.resolve_entry(entity, component, None)?;
+        let words = self
+            .words
+            .get(entry.word_offset..entry.word_offset + entry.word_len)?;
+        Some((words, entry.latest_tick))
+    }
+
     /// Resolves a non-zero generational [`HistoryHandle`], automatically falling back to the strided
     /// keyframe tier if the dense slot was overwritten while the strided copy survived.
     #[must_use]

@@ -17,7 +17,7 @@ import tempfile
 import time
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
-PINNED_GOLDEN_DIGEST = "baee0026cb4277caf5ba03925a49402aa01d8eba17b1d3415fcd1db6f2aacce7"
+PINNED_GOLDEN_DIGEST = "435606cd9321c2c1269d1ef6764bf9018cd7a76606df0cd9b1ef1aa8213c1697"
 MAX_DEMO_GZIP_BYTES = 160 * 1024
 MAX_DECODE_60HZ_MS = 2.0
 

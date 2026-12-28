@@ -259,6 +259,48 @@ def check_crate_dag(errors: list[str]) -> None:
             errors.append(f"[DAG] `{crate}` depth is {d}, exceeding max {MAX_FACADE_DAG_DEPTH}")
 
     check_lockfile_transitive_purity(root, workspace_deps, errors)
+    check_default_license_purity(errors)
+
+
+def check_default_license_purity(errors: list[str]) -> None:
+    """Ensure default feature trees never pull CDLA-Permissive-2.0 (`webpki-roots`)."""
+    offline = "--offline" in sys.argv[1:]
+    for crate in ("reelback", "reelback-baryx", "reelback-ws", "reelback-udp"):
+        cmd = [
+            "cargo",
+            "tree",
+            "--locked",
+            "-p",
+            crate,
+            "--edges",
+            "normal,build",
+            "--prefix",
+            "none",
+            "--format",
+            "{p}",
+        ]
+        if offline:
+            cmd.insert(3, "--offline")
+        proc = subprocess.run(
+            cmd,
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+        )
+        if proc.returncode != 0:
+            stderr = (proc.stderr or "").strip()
+            errors.append(f"[LICENSE] `cargo tree` failed for default features of `{crate}`: {stderr}")
+            continue
+        for line in (proc.stdout or "").splitlines():
+            pkg = line.strip().split(" ", 1)[0]
+            if pkg == "webpki-roots":
+                errors.append(
+                    f"[LICENSE] default features of `{crate}` must not pull `webpki-roots` (CDLA-Permissive-2.0)"
+                )
+                break
 
 
 def check_lockfile_transitive_purity(

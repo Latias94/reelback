@@ -1,7 +1,7 @@
 //! Host-side prediction decisions and render-only correction state.
 
 use crate::{
-    CompletedTick, PresentationSmoother, ReconcileThresholds, ReconcileZone,
+    CompletedTick, PresentationSmoother, ReconcileSample, ReconcileThresholds, ReconcileZone,
     classify_reconcile_zone,
 };
 
@@ -97,7 +97,7 @@ impl PredictedEntityController {
         predicted: &PredictedPose,
         authoritative: &PredictedPose,
     ) -> PredictedCorrectionResult {
-        let plan = self.classify(predicted, authoritative, false);
+        let plan = self.classify(predicted, authoritative, false, false);
         match self.commit_correction(auth_tick, plan) {
             CorrectionOutcome::Applied(r) => r,
             _ => PredictedCorrectionResult {
@@ -112,21 +112,28 @@ impl PredictedEntityController {
         &self,
         predicted: &PredictedPose,
         authoritative: &PredictedPose,
-        is_sleeping: bool,
+        local_sleeping: bool,
+        authoritative_sleeping: bool,
     ) -> CorrectionPlan {
         let delta = difference(predicted.position_m, authoritative.position_m);
         let velocity = difference(
             predicted.linear_velocity_mps.map(f64::from),
             authoritative.linear_velocity_mps.map(f64::from),
         );
-        let zone = classify_reconcile_zone(
-            true,
-            is_sleeping,
-            length(delta) as f32,
-            rotation_distance(predicted.rotation_xyzw, authoritative.rotation_xyzw),
-            length(velocity) as f32,
-            &self.thresholds,
+        let angular_velocity = difference(
+            predicted.angular_velocity_rps.map(f64::from),
+            authoritative.angular_velocity_rps.map(f64::from),
         );
+        let sample = ReconcileSample {
+            is_locally_owned: true,
+            local_sleeping,
+            authoritative_sleeping,
+            pos_err_m: length(delta) as f32,
+            rot_err_rad: rotation_distance(predicted.rotation_xyzw, authoritative.rotation_xyzw),
+            lin_vel_err_mps: length(velocity) as f32,
+            ang_vel_err_rad_s: length(angular_velocity) as f32,
+        };
+        let zone = classify_reconcile_zone(&sample, &self.thresholds);
         CorrectionPlan {
             zone,
             delta: delta.map(|x| x as f32),

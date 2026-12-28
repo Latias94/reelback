@@ -5,10 +5,12 @@
 
 mod baseline;
 mod client;
+mod cut;
 mod input_buffer;
 mod prediction;
 mod server;
 mod wire;
+pub(crate) use wire::build_app_outbound_message;
 
 use alloc::vec::Vec;
 
@@ -27,6 +29,10 @@ pub use prediction::{
 };
 pub use server::ServerRoom;
 
+/// One MTU-bounded Mode B confirmation part on [`Lane::UnreliableFast`].
+pub const WIRE_TAG_CONFIRMATION_CUT: u8 = 0x43;
+/// Structural epoch fence on [`Lane::ReliableOrdered`].
+pub const WIRE_TAG_SCOPE_EPOCH: u8 = 0x45;
 /// Wire tag on `Lane::ReliableOrdered` carrying client readiness + 32-byte schema fingerprint.
 pub const WIRE_TAG_CLIENT_IN_GAME: u8 = 0x47; // 'G'
 /// Wire tag on `Lane::ReliableOrdered` confirming server accepted schema & promoted peer to `InGame`.
@@ -348,9 +354,75 @@ impl Default for ClientRoomConfig {
     }
 }
 
+/// Full authoritative component projection for one observer view.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfirmationCutEntry {
+    /// Entity and spawn incarnation.
+    pub entity: EntityKey,
+    /// Registered schema identifier.
+    pub component: ComponentId,
+    /// Delivered fields. Hidden word slots are zeroed.
+    pub view: ViewMask,
+    /// Quantized component words in schema order.
+    pub words: Vec<u32>,
+}
+impl ConfirmationCutEntry {
+    /// Updates visible fields of the matching typed component.
+    pub fn apply<T: reelback_wire::ReplicateShadow>(
+        &self,
+        component: reelback_wire::TypedComponent<T>,
+        target: &mut T,
+    ) -> Result<(), reelback_wire::DecodeError> {
+        if self.component != component.id() || !self.view.is_valid() {
+            return Err(reelback_wire::DecodeError::SchemaMismatch);
+        }
+        target.apply_shadow_for_view(&self.words, self.view)
+    }
+    /// Decodes a complete value only when all registered fields were visible.
+    pub fn decode<T: reelback_wire::ReplicateShadow>(
+        &self,
+        component: reelback_wire::TypedComponent<T>,
+        schemas: &reelback_wire::SchemaTable,
+    ) -> Result<T, reelback_wire::DecodeError> {
+        let schema = schemas
+            .get(self.component)
+            .ok_or(reelback_wire::DecodeError::SchemaMismatch)?;
+        if self.component != component.id()
+            || !self.view.is_valid()
+            || schema.fields_for_view(self.view).count_ones() as usize != schema.fields().len()
+        {
+            return Err(reelback_wire::DecodeError::SchemaMismatch);
+        }
+        T::decode_shadow(&self.words)
+    }
+    /// Applies this projection to the host at its authoritative tick.
+    pub fn apply_to_bridge<B: crate::ReplicationBridge>(
+        &self,
+        tick: CompletedTick,
+        bridge: &mut B,
+    ) -> Result<(), B::Error> {
+        bridge.apply_component_words(self.entity, self.component, tick, self.view, &self.words)
+    }
+}
+
+/// All parts of an authoritative scope update with its structural fence satisfied.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfirmationCut {
+    /// Scope covered by this confirmation.
+    pub scope: crate::ScopeId,
+    /// Authoritative completed tick.
+    pub tick: CompletedTick,
+    /// Minimum structural epoch required by the sender.
+    pub required_structural_epoch: u32,
+    /// Component projections in original sender order.
+    pub entries: Vec<ConfirmationCutEntry>,
+}
+
 /// Events surfaced by [`ClientRoom::poll`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ClientRoomEvent {
+    /// The complete cut passed validation and its scope reached the required epoch.
+    ConfirmationCutReady(ConfirmationCut),
     /// Underlying transport connected; caller may now load level assets and call `signal_in_game`.
     Connected {
         /// Active client session handle.
@@ -498,7 +570,7 @@ pub enum AppMessageError {
     /// Driver rejection.
     Send(crate::SendError),
 }
-fn encode_app<M: AppMessage>(m: &M) -> Result<Vec<u8>, AppMessageError> {
+pub(crate) fn encode_app<M: AppMessage>(m: &M) -> Result<Vec<u8>, AppMessageError> {
     let mut body = Vec::new();
     m.encode(&mut body).map_err(AppMessageError::Encode)?;
     body.splice(..0, M::ID.to_le_bytes());

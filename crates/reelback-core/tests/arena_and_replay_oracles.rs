@@ -1442,3 +1442,317 @@ fn reliable_conflicts_and_future_overflow_disconnect_without_extra_insertions() 
         assert!(received.iter().any(|ev|matches!(ev,TransportEvent::Disconnected{reason:DisconnectReason::TransportFault(c),..} if *c==code)));
     }
 }
+
+#[test]
+fn mtu_rejection_keeps_live_and_historical_retry_slots_editable() {
+    let (server, _client, id) = link();
+    let mut world = Runs::default();
+    let mut session = RollbackSession::<Runs, Run>::new(arena_config(0), Run(0)).unwrap();
+    session.initialize_from_host(&mut world).unwrap();
+    let mut arena =
+        ArenaRoom::<_, Runs, _>::new(server, session, RepeatLastInputPredictor, Run(0), 4);
+    let now = Timestamp::ZERO;
+    let _ = arena.poll(now, PollBudget::default(), &mut vec![]);
+    arena.bind_peer_player(id, 1).unwrap();
+    for (frame, mtu, input, actual, retry) in [(0, 60, 44, 61, 43), (1, 50, 1, 60, 2)] {
+        assert!(arena.driver_mut().set_payload_limits(
+            id,
+            PayloadLimits {
+                max_unreliable_payload: mtu,
+                ..Default::default()
+            }
+        ));
+        let before = arena.session().local_sent_history().clone();
+        assert_eq!(
+            arena.advance_local_frame(&mut world, Run(input), now),
+            Err(ArenaRoomError::Send(SendError::TooLarge {
+                actual,
+                maximum: mtu
+            }))
+        );
+        assert_eq!(arena.session().local_sent_history(), &before);
+        if frame == 1 {
+            assert!(
+                arena
+                    .driver_mut()
+                    .set_payload_limits(id, PayloadLimits::default())
+            );
+        }
+        arena
+            .advance_local_frame(&mut world, Run(retry), now)
+            .unwrap();
+        assert_eq!(
+            arena
+                .session()
+                .local_sent_history()
+                .get(&BeforeFrame(frame)),
+            Some(&Run(retry))
+        );
+    }
+}
+
+#[test]
+fn arena_app_lanes_work_before_and_after_binding() {
+    #[derive(Debug, PartialEq)]
+    struct Ping<const N: u8>;
+    impl<const N: u8> AppMessage for Ping<N> {
+        const ID: u16 = 0x1234;
+        const LANE: Lane = match N {
+            0 => Lane::UnreliableFast,
+            1 => Lane::ReliableOrdered,
+            _ => Lane::ReliableBulk,
+        };
+        fn encode(&self, out: &mut Vec<u8>) -> Result<(), EncodeError> {
+            out.push(N);
+            Ok(())
+        }
+        fn decode(body: &[u8]) -> Result<Self, DecodeError> {
+            if body == [N] {
+                Ok(Self)
+            } else {
+                Err(DecodeError::ValueOutOfRange)
+            }
+        }
+    }
+    let (server, client, id) = link();
+    let mut left = room(server, 0, &mut World::default());
+    let mut right = room(client, 1, &mut World::default());
+    let now = Timestamp::ZERO;
+    assert_eq!(
+        left.send_app_message(id, Lane::ReliableBulk, &[]),
+        Err(SendError::NotConnected)
+    );
+    let _ = left.poll(now, PollBudget::default(), &mut vec![]);
+    let _ = right.poll(now, PollBudget::default(), &mut vec![]);
+    for bind in [false, true] {
+        if bind {
+            left.bind_peer_player(id, 1).unwrap();
+            right.bind_peer_player(id, 0).unwrap();
+        }
+        for lane in [
+            Lane::UnreliableFast,
+            Lane::ReliableOrdered,
+            Lane::ReliableBulk,
+        ] {
+            left.send_app_message(id, lane, b"raw").unwrap();
+        }
+        left.send_typed_app_message(id, &Ping::<0>).unwrap();
+        left.send_typed_app_message(id, &Ping::<1>).unwrap();
+        left.send_typed_app_message(id, &Ping::<2>).unwrap();
+        left.driver_mut()
+            .try_send(id, OutboundMessage::reliable_ordered(vec![0]))
+            .unwrap();
+        let mut reports = vec![];
+        for exclude in [Some(id), None] {
+            left.broadcast_app_message(Lane::ReliableBulk, &[], exclude, |s, r| {
+                reports.push((s, r))
+            });
+        }
+        assert_eq!(reports, [(id, Ok(()))]);
+        let mut events = vec![];
+        let _ = right.poll(now, PollBudget::default(), &mut events);
+        let messages: Vec<_> = events
+            .into_iter()
+            .filter_map(|e| match e {
+                ArenaRoomEvent::AppMessageReceived {
+                    session_id,
+                    lane,
+                    payload,
+                } => {
+                    assert_eq!(session_id, id);
+                    Some((lane, payload))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(messages.len(), 7);
+        assert!(messages.contains(&(Lane::ReliableBulk, vec![])));
+        for (n, lane) in [
+            Lane::UnreliableFast,
+            Lane::ReliableOrdered,
+            Lane::ReliableBulk,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert!(messages.contains(&(lane, b"raw".to_vec())));
+            assert!(messages.contains(&(lane, vec![0x34, 0x12, n as u8])));
+        }
+    }
+}
+
+#[test]
+fn confirmed_export_preserves_speculation_and_reports_replay() {
+    let (server, _client, _) = link();
+    let mut world = World::default();
+    let mut arena = room(server, 0, &mut world);
+    let mut telemetry = NetDbgBitProfiler::new();
+    arena
+        .advance_local_frame_with_telemetry(&mut world, 2, Timestamp::ZERO, &mut telemetry)
+        .unwrap();
+    assert!(
+        arena
+            .session_mut()
+            .receive_remote_input(1, BeforeFrame(0), 7)
+    );
+    arena
+        .advance_local_frame_with_telemetry(&mut world, 3, Timestamp::ZERO, &mut telemetry)
+        .unwrap();
+    assert_eq!((telemetry.rollbacks(), telemetry.replay_steps()), (1, 1));
+    let live = (world.frame, world.sum);
+    let mut bytes = vec![];
+    let (frame, anchor) = arena
+        .export_confirmed_portable_checkpoint(&mut world, &mut bytes, &mut telemetry)
+        .unwrap();
+    assert_eq!(frame, BeforeFrame(1));
+    assert_eq!(anchor.basis, arena.session().basis());
+    assert_eq!(live.0, 2);
+    assert_eq!((world.frame, world.sum), live);
+    let mut restored = World::default();
+    assert_eq!(restored.decode_checkpoint(&bytes), Ok(frame));
+    assert_eq!(restored.sum, 9);
+}
+
+#[test]
+fn effectful_arena_reports_replays_to_the_host_sink() {
+    let (server, _client, _) = link();
+    let mut world = World::default();
+    let mut session =
+        RollbackSession::<World, u32, SimulationPass>::new(arena_config(0), 0).unwrap();
+    session.initialize_from_host(&mut world).unwrap();
+    let mut arena = ArenaRoom::<_, World, _, SimulationPass>::new(
+        server,
+        session,
+        RepeatLastInputPredictor,
+        0,
+        2,
+    );
+    let mut telemetry = NetDbgBitProfiler::new();
+    arena
+        .advance_local_frame_effectful(&mut world, 2, Timestamp::ZERO)
+        .unwrap();
+    assert!(
+        arena
+            .session_mut()
+            .receive_remote_input(1, BeforeFrame(0), 7)
+    );
+    arena
+        .advance_local_frame_effectful_with_telemetry(
+            &mut world,
+            3,
+            Timestamp::ZERO,
+            &mut telemetry,
+        )
+        .unwrap();
+    assert_eq!((telemetry.rollbacks(), telemetry.replay_steps()), (1, 1));
+    assert_eq!(arena.drain_confirmed_effects()[0].1, SimulationPass::Replay);
+}
+
+#[test]
+fn reliable_fallback_waiting_frame_advances_after_mtu_shrinks() {
+    let (server, client, id) = link();
+    let mut cfg = arena_config(0);
+    cfg.max_prediction = 0;
+    let mut left_world = Runs::default();
+    let mut right_world = Runs::default();
+    let mut ls = RollbackSession::<Runs, Run>::new(cfg, Run(0)).unwrap();
+    ls.initialize_from_host(&mut left_world).unwrap();
+    let mut rs = RollbackSession::<Runs, Run>::new(
+        RollbackConfig {
+            local_player: 1,
+            ..cfg
+        },
+        Run(0),
+    )
+    .unwrap();
+    rs.initialize_from_host(&mut right_world).unwrap();
+
+    let mut left =
+        ArenaRoom::<_, Runs, _>::new(Reliable(server), ls, RepeatLastInputPredictor, Run(0), 2);
+    let mut right =
+        ArenaRoom::<_, Runs, _>::new(Reliable(client), rs, RepeatLastInputPredictor, Run(0), 2);
+    let now = Timestamp::ZERO;
+    let _ = left.poll(now, PollBudget::default(), &mut vec![]);
+    let _ = right.poll(now, PollBudget::default(), &mut vec![]);
+    left.bind_peer_player(id, 1).unwrap();
+    right.bind_peer_player(id, 0).unwrap();
+
+    // Frame 0 submits a large 80-byte input over ReliableFallback and waits for remote input.
+    assert_eq!(
+        left.advance_local_frame(&mut left_world, Run(80), now)
+            .unwrap(),
+        AdvanceOutcome::WaitingForInputs
+    );
+    // Path MTU shrinks below the 80-byte waiting sample (still >= ARENA_MIN_MTU = 50).
+    assert!(left.driver_mut().0.set_payload_limits(
+        id,
+        PayloadLimits {
+            max_unreliable_payload: 60,
+            ..Default::default()
+        },
+    ));
+    // Remote peer receives our frame 0 and sends its own small frame 0 back.
+    let _ = right.poll(now, PollBudget::default(), &mut vec![]);
+    assert!(matches!(
+        right
+            .advance_local_frame(&mut right_world, Run(1), now)
+            .unwrap(),
+        AdvanceOutcome::Advanced {
+            stepped_frame: BeforeFrame(0),
+            ..
+        }
+    ));
+    let _ = left.poll(now, PollBudget::default(), &mut vec![]);
+
+    // Frame 0 was already handed to ReliableFallback, so shrinking MTU MUST NOT deadlock advance!
+    assert!(matches!(
+        left.advance_local_frame(&mut left_world, Run(1), now)
+            .unwrap(),
+        AdvanceOutcome::Advanced {
+            stepped_frame: BeforeFrame(0),
+            ..
+        }
+    ));
+}
+
+#[test]
+fn session_mut_checkpoint_resyncs_arena_peer_cursors_automatically() {
+    let (server, client, id) = link();
+    let mut a = World::default();
+    let mut b = World::default();
+    let mut left = room(server, 0, &mut a);
+    let mut right = room(client, 1, &mut b);
+    let now = Timestamp::ZERO;
+    let _ = left.poll(now, PollBudget::default(), &mut vec![]);
+    let _ = right.poll(now, PollBudget::default(), &mut vec![]);
+    left.bind_peer_player(id, 1).unwrap();
+    right.bind_peer_player(id, 0).unwrap();
+
+    for frame in 1..=3u32 {
+        left.advance_local_frame(&mut a, frame, now).unwrap();
+        right.advance_local_frame(&mut b, frame + 10, now).unwrap();
+        let _ = left.poll(now, PollBudget::default(), &mut vec![]);
+        let _ = right.poll(now, PollBudget::default(), &mut vec![]);
+    }
+    assert!(left.peer_ack(id).unwrap().contiguous_through.is_some());
+
+    // Host installs a new-basis checkpoint directly via `session_mut()` (bypassing `resume_from_checkpoint`).
+    let mut ckpt = Vec::new();
+    let frame = a.encode_checkpoint(&mut ckpt).unwrap();
+    assert_eq!(frame, BeforeFrame(3));
+    let mut telemetry = NoopTelemetrySink;
+    left.session_mut()
+        .apply_portable_checkpoint(
+            &mut a,
+            &ckpt,
+            None,
+            CheckpointDelayPolicy::SeedWithDefault,
+            &mut telemetry,
+        )
+        .unwrap();
+
+    // Next poll/advance automatically detects the timeline reset and clears stale peer ACKs!
+    let _ = left.poll(now, PollBudget::default(), &mut vec![]);
+    assert_eq!(left.peer_ack(id).unwrap().contiguous_through, None);
+    assert_eq!(left.peer_ack(id).unwrap().membership_epoch, 0);
+}

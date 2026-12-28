@@ -44,6 +44,8 @@ extern crate alloc;
 #[cfg(feature = "std")]
 extern crate std;
 
+#[cfg(any(feature = "2d", feature = "3d"))]
+mod host_common;
 pub mod origin;
 
 #[cfg(feature = "3d")]
@@ -53,6 +55,19 @@ pub mod lag_comp;
 
 #[cfg(feature = "2d")]
 pub mod host2d;
+
+/// Re-export of `reelback-core` so host crates depending on `reelback-baryx` do not need to add
+/// a redundant direct `reelback-core` dependency just to implement `BaryxSimDriver2d/3d` or drive
+/// `BaryxHost2d/3d`.
+pub use reelback_core;
+pub use reelback_core::{
+    BeforeFrame, CompletedTick, DeterminismDiagnostics, EntityKey, NetworkEntityId,
+    NonDestructiveOutcome, NonDestructiveReconcile, PortableCheckpoint, QuarantineEntry,
+    QuarantineTable, ReconcileKinematics, ReconcileSample, ReconcileThresholds, ReconcileZone,
+    RollbackBackend, StageDigestEntry,
+};
+#[cfg(feature = "3d")]
+pub use reelback_core::{LagCompBackend, LagCompHit, LagCompQuery, LagCompRay};
 
 pub use origin::{
     BaryxCapacityParity, BaryxError, DEFAULT_MAX_CHECKPOINT_ENVELOPE_BYTES, OriginRegistry,

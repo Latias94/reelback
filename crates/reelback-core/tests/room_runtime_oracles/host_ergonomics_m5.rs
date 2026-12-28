@@ -407,13 +407,13 @@ fn prediction_deadband_decay_rollback_and_teleport_are_render_only() {
     let skip = controller.evaluate_authoritative(CompletedTick(1), &predicted, &auth);
     assert_eq!(skip.zone, ReconcileZone::SkipNoOp);
     assert_eq!(skip.visual_offset_m, [0.0; 3]);
-    predicted.position_m[0] = auth.position_m[0] - 0.125;
+    predicted.position_m[0] = auth.position_m[0] - 0.0625;
     let soft = controller.evaluate_authoritative(CompletedTick(2), &predicted, &auth);
     assert_eq!(soft.zone, ReconcileZone::SoftReconcile);
     assert!(!soft.should_hard_rollback);
-    assert_eq!(soft.visual_offset_m, [-0.125, 0.0, 0.0]);
+    assert_eq!(soft.visual_offset_m, [-0.0625, 0.0, 0.0]);
     let offset = controller.step_visual_offset(0.016, [1.0, 0.0, 0.0]);
-    assert!(offset[0] > -0.125 && offset[0] < 0.0);
+    assert!(offset[0] > -0.0625 && offset[0] < 0.0);
     assert_eq!(
         controller
             .evaluate_authoritative(CompletedTick(3), &auth, &auth)
@@ -448,7 +448,7 @@ fn prediction_deadband_decay_rollback_and_teleport_are_render_only() {
             .should_hard_rollback
     );
     use reelback_core::CorrectionOutcome;
-    let plan = controller.classify(&predicted, &auth, false);
+    let plan = controller.classify(&predicted, &auth, false, false);
     assert_eq!(controller.last_authoritative_tick(), Some(CompletedTick(7)));
     let previous = controller.visual_offset_m();
     assert_eq!(

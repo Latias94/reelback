@@ -77,6 +77,15 @@ pub enum ArenaRoomEvent<E> {
         /// Transport reason.
         reason: DisconnectReason,
     },
+    /// Application data delivered immediately, including during player negotiation.
+    AppMessageReceived {
+        /// Connected transport session.
+        session_id: SessionId,
+        /// Original delivery lane.
+        lane: Lane,
+        /// Message body without the room tag.
+        payload: Vec<u8>,
+    },
     /// Decoded remote input, including redundant retransmissions.
     RemoteInputReceived {
         /// Bound sender slot.
@@ -107,7 +116,8 @@ pub enum ArenaRoomError {
     Submit(SubmitInputError),
     /// Input could not be serialized.
     Encode(EncodeError),
-    /// Input bundle could not be enqueued. Retry with the same input.
+    /// Input bundle could not be enqueued. A failed MTU preflight leaves new inputs
+    /// editable. Once submitted, retries reuse the original sample.
     Send(SendError),
     /// Poll for the complete backend abort and recovery disposition.
     RollbackAborted,
@@ -133,6 +143,8 @@ struct Peer<I> {
 pub struct ArenaRoom<D, B: RollbackBackend, P, E = ()> {
     driver: D,
     session: RollbackSession<B::Snapshot, B::Input, E>,
+    synced_timeline_gen: u64,
+    synced_basis: crate::ChecksumBasis,
     predictor: P,
     default_input: B::Input,
     desired_redundancy: u8,
@@ -157,9 +169,13 @@ where
         default_input: B::Input,
         desired_redundancy: u8,
     ) -> Self {
+        let synced_timeline_gen = session.timeline_generation();
+        let synced_basis = session.basis();
         Self {
             driver,
             session,
+            synced_timeline_gen,
+            synced_basis,
             predictor,
             default_input,
             desired_redundancy,
@@ -177,6 +193,75 @@ where
     #[must_use]
     pub fn session(&self) -> &RollbackSession<B::Snapshot, B::Input, E> {
         &self.session
+    }
+
+    /// Direct access for advanced host operations. Prefer [`Self::resume_from_checkpoint`]
+    /// and [`Self::advance_local_frame`] to keep peer ACKs and history synchronized.
+    pub fn session_mut(&mut self) -> &mut RollbackSession<B::Snapshot, B::Input, E> {
+        &mut self.session
+    }
+
+    /// Exports the confirmed boundary while preserving the live speculative world.
+    pub fn export_confirmed_portable_checkpoint<T: crate::TelemetrySink, Err>(
+        &mut self,
+        backend: &mut B,
+        out: &mut Vec<u8>,
+        telemetry: &mut T,
+    ) -> Result<(BeforeFrame, crate::CheckpointAnchor), RollbackAbort<Err>>
+    where
+        B: crate::PortableCheckpoint<Error = Err> + RollbackBackend<Error = Err>,
+    {
+        self.session
+            .export_confirmed_portable_checkpoint(backend, out, telemetry)
+    }
+
+    /// Sends application data to a connected session even before player binding.
+    pub fn send_app_message(
+        &mut self,
+        session_id: SessionId,
+        lane: Lane,
+        payload: &[u8],
+    ) -> Result<(), SendError> {
+        if !self.peers.contains_key(&session_id) {
+            return Err(SendError::NotConnected);
+        }
+        self.driver
+            .try_send(
+                session_id,
+                crate::room::build_app_outbound_message(lane, payload),
+            )
+            .map_err(|r| r.error)
+    }
+
+    /// Sends a typed application message on its declared lane.
+    pub fn send_typed_app_message<M: crate::AppMessage>(
+        &mut self,
+        session_id: SessionId,
+        message: &M,
+    ) -> Result<(), crate::AppMessageError> {
+        let bytes = crate::room::encode_app(message)?;
+        self.send_app_message(session_id, M::LANE, &bytes)
+            .map_err(crate::AppMessageError::Send)
+    }
+
+    /// Reports delivery attempts to all connected sessions except the optional exclusion.
+    pub fn broadcast_app_message(
+        &mut self,
+        lane: Lane,
+        payload: &[u8],
+        exclude: Option<SessionId>,
+        mut report: impl FnMut(SessionId, Result<(), SendError>),
+    ) {
+        for &id in self.peers.keys() {
+            if Some(id) != exclude {
+                report(
+                    id,
+                    self.driver
+                        .try_send(id, crate::room::build_app_outbound_message(lane, payload))
+                        .map_err(|r| r.error),
+                );
+            }
+        }
     }
 
     /// Returns the session for checkpoint recovery or explicit backend cleanup.
@@ -203,6 +288,53 @@ where
         ((token as u32) ^ ((token >> 32) as u32)).max(1)
     }
 
+    fn sync_session_timeline(&mut self) {
+        let current_gen = self.session.timeline_generation();
+        if current_gen == self.synced_timeline_gen {
+            return;
+        }
+        let previous_basis = self.synced_basis;
+        let current_basis = self.session.basis();
+        let frame = self.session.input_window_origin();
+        self.synced_timeline_gen = current_gen;
+        self.synced_basis = current_basis;
+        let same_basis = previous_basis == current_basis;
+        let mut recovery = Vec::new();
+        for (&id, p) in &mut self.peers {
+            match p {
+                PeerState::Bound(p) => {
+                    recovery.extend(p.recovery_inputs.drain(..).map(|packet| (id, packet)));
+                    p.samples.clear();
+                    p.future.retain(|&f, _| same_basis && f >= frame);
+                    let cursor = p.ack.last_sent_reliable;
+                    p.ack = PeerInputAckState::default();
+                    if same_basis
+                        && self
+                            .driver
+                            .capabilities(id)
+                            .is_some_and(|c| c.unreliable == UnreliableCapability::ReliableFallback)
+                    {
+                        p.ack.last_sent_reliable = cursor;
+                    }
+                    p.last_digest = None;
+                }
+                PeerState::AwaitingBinding(packets) => {
+                    packets.retain(|packet| packet.first() == Some(&WIRE_TAG_ARENA_INPUT_BUNDLE));
+                }
+            }
+        }
+        let mut events = core::mem::take(&mut self.deferred);
+        events.clear();
+        for (id, packet) in recovery {
+            // Revalidate sender, timeline and frame window against the installed snapshot.
+            self.receive(id, &packet, &mut events);
+        }
+        self.deferred = events;
+        self.retry_future();
+        self.decoded.clear();
+        self.abort = None;
+    }
+
     /// Installs a checkpoint atomically. Transport bindings survive, old ACKs and samples do not.
     /// Same-basis recovery retains confirmed inputs for all players at and beyond the checkpoint.
     pub fn resume_from_checkpoint<T: crate::TelemetrySink, Err>(
@@ -216,6 +348,7 @@ where
     where
         B: crate::PortableCheckpoint<Error = Err> + RollbackBackend<Error = Err>,
     {
+        self.sync_session_timeline();
         let status = self.session.status();
         if matches!(
             status,
@@ -233,45 +366,10 @@ where
                 crate::RollbackAbortReason::InvalidBridgeInputs,
             ));
         }
-        let previous_basis = self.session.basis();
         let frame = self
             .session
             .apply_portable_checkpoint(backend, bytes, anchor, delay, telemetry)?;
-        let mut recovery = Vec::new();
-        for (&id, p) in &mut self.peers {
-            match p {
-                PeerState::Bound(p) => {
-                    recovery.extend(p.recovery_inputs.drain(..).map(|packet| (id, packet)));
-                    p.samples.clear();
-                    let same_basis = previous_basis == self.session.basis();
-                    p.future.retain(|&f, _| same_basis && f >= frame);
-                    let cursor = p.ack.last_sent_reliable;
-                    p.ack = PeerInputAckState::default();
-                    if same_basis
-                        && self
-                            .driver
-                            .capabilities(id)
-                            .is_some_and(|c| c.unreliable == UnreliableCapability::ReliableFallback)
-                    {
-                        p.ack.last_sent_reliable = cursor;
-                    }
-                    p.last_digest = None;
-                }
-                PeerState::AwaitingBinding(packets) => {
-                    packets.retain(|packet| packet.first() == Some(&WIRE_TAG_ARENA_INPUT_BUNDLE))
-                }
-            }
-        }
-        let mut events = core::mem::take(&mut self.deferred);
-        events.clear();
-        for (id, packet) in recovery {
-            // Revalidate sender, timeline and frame window against the installed snapshot.
-            self.receive(id, &packet, &mut events);
-        }
-        self.deferred = events;
-        self.retry_future();
-        self.decoded.clear();
-        self.abort = None;
+        self.sync_session_timeline();
         Ok(frame)
     }
     /// Increases input delay, using the configured default to fill new gaps.
@@ -286,6 +384,7 @@ where
         session_id: SessionId,
         player_idx: usize,
     ) -> Result<(), ArenaRoomError> {
+        self.sync_session_timeline();
         let cfg = self.session.config();
         if let Some(PeerState::Bound(peer)) = self.peers.get(&session_id) {
             return if peer.player == player_idx {
@@ -351,6 +450,7 @@ where
         budget: PollBudget,
         out: &mut Vec<ArenaRoomEvent<B::Error>>,
     ) -> PollOutcome {
+        self.sync_session_timeline();
         self.retry_future();
         out.append(&mut self.deferred);
         if let Some(abort) = self.abort.take() {
@@ -374,6 +474,17 @@ where
                     out.push(ArenaRoomEvent::PeerDisconnected {
                         session_id: session,
                         reason,
+                    });
+                }
+                TransportEvent::Message(mut m)
+                    if self.peers.contains_key(&m.session)
+                        && m.payload.first() == Some(&crate::WIRE_TAG_APP_MESSAGE) =>
+                {
+                    m.payload.remove(0);
+                    out.push(ArenaRoomEvent::AppMessageReceived {
+                        session_id: m.session,
+                        lane: m.lane,
+                        payload: m.payload,
                     });
                 }
                 TransportEvent::Message(m) if m.lane == Lane::UnreliableFast => {
@@ -664,11 +775,27 @@ where
         local_input: B::Input,
         now: Timestamp,
     ) -> Result<AdvanceOutcome, ArenaRoomError> {
+        self.advance_local_frame_with_telemetry(backend, local_input, now, &mut NoopTelemetrySink)
+    }
+
+    /// Advances one frame and forwards rollback telemetry to the host.
+    pub fn advance_local_frame_with_telemetry<T: crate::TelemetrySink>(
+        &mut self,
+        backend: &mut B,
+        local_input: B::Input,
+        now: Timestamp,
+        telemetry: &mut T,
+    ) -> Result<AdvanceOutcome, ArenaRoomError> {
         if let Err(abort) = self.session.require_plain_api() {
             self.abort.get_or_insert(abort);
             return Err(ArenaRoomError::RollbackAborted);
         }
-        let result = self.advance(backend, local_input, RollbackSession::execute_advance);
+        let result = self.advance(
+            backend,
+            local_input,
+            telemetry,
+            RollbackSession::execute_advance,
+        );
         self.driver.flush(now);
         result
     }
@@ -683,25 +810,47 @@ where
     where
         B: crate::EffectfulBackend<E>,
     {
+        self.advance_local_frame_effectful_with_telemetry(
+            backend,
+            local_input,
+            now,
+            &mut NoopTelemetrySink,
+        )
+    }
+
+    /// Advances with transactional effects and forwards rollback telemetry to the host.
+    pub fn advance_local_frame_effectful_with_telemetry<T: crate::TelemetrySink>(
+        &mut self,
+        backend: &mut B,
+        local_input: B::Input,
+        now: Timestamp,
+        telemetry: &mut T,
+    ) -> Result<AdvanceOutcome, ArenaRoomError>
+    where
+        B: crate::EffectfulBackend<E>,
+    {
         let result = self.advance(
             backend,
             local_input,
+            telemetry,
             RollbackSession::execute_advance_effectful,
         );
         self.driver.flush(now);
         result
     }
-    fn advance(
+    fn advance<T: crate::TelemetrySink>(
         &mut self,
         backend: &mut B,
         local_input: B::Input,
+        telemetry: &mut T,
         execute: impl FnOnce(
             &mut RollbackSession<B::Snapshot, B::Input, E>,
             &mut B,
             &P,
-            &mut NoopTelemetrySink,
+            &mut T,
         ) -> Result<AdvanceOutcome, RollbackAbort<B::Error>>,
     ) -> Result<AdvanceOutcome, ArenaRoomError> {
+        self.sync_session_timeline();
         match self.session.status() {
             SessionStatus::Halted => return Err(ArenaRoomError::Desync(DesyncPolicy::Halt)),
             SessionStatus::Resynchronizing => {
@@ -721,35 +870,18 @@ where
             return Err(ArenaRoomError::InvalidSession);
         }
         self.retry_future();
-        for (&id, state) in &self.peers {
-            if let PeerState::Bound(peer) = state
-                && self
-                    .driver
-                    .capabilities(id)
-                    .is_some_and(|c| c.unreliable == UnreliableCapability::ReliableFallback)
-                && peer
-                    .ack
-                    .next_reliable_frame(self.session.input_window_origin())
-                    .is_some_and(|f| self.session.was_local_frame_trimmed(f))
-            {
-                return Err(ArenaRoomError::NeedsResync);
-            }
-        }
         let target = self
             .session
             .current_frame()
             .checked_add(u64::from(self.session.input_delay()))
             .ok_or(ArenaRoomError::Submit(SubmitInputError::FrameOverflow))?;
-        if !self.session.local_sent_history().contains_key(&target) {
-            // A codec rejection must leave the slot free for a corrected input.
-            encode_input(&local_input, &mut self.live)?;
-            self.session
-                .submit_local_input(local_input)
-                .map_err(ArenaRoomError::Submit)?;
-        }
-        let mut frames = Vec::new();
+        let history = self.session.local_sent_history();
+        let existing = history.get(&target);
+        encode_input(existing.unwrap_or(&local_input), &mut self.live)?;
         let epoch = self.timeline_epoch();
-        let sender = self.session.config().local_player as u8;
+        let origin = self.session.input_window_origin();
+        let mut destinations = Vec::new();
+        // Snapshot every peer's limits before freezing a sample or sending to any peer.
         for (&id, state) in &mut self.peers {
             let PeerState::Bound(peer) = state else {
                 continue;
@@ -763,12 +895,53 @@ where
                 .payload_limits(id)
                 .ok_or(ArenaRoomError::Send(SendError::NotConnected))?
                 .max_unreliable_payload;
-            if mtu < ARENA_MIN_MTU {
-                return Err(ArenaRoomError::Send(SendError::TooLarge {
-                    actual: ARENA_MIN_MTU,
-                    maximum: mtu,
-                }));
+            check_mtu(ARENA_MIN_MTU, mtu)?;
+            let floor = origin.max(peer.ack.window_origin.unwrap_or_default());
+            let is_reliable_fallback = caps.unreliable == UnreliableCapability::ReliableFallback;
+            let start = if is_reliable_fallback {
+                let Some(next) = peer.ack.next_reliable_frame(floor) else {
+                    continue;
+                };
+                if self.session.was_local_frame_trimmed(next) {
+                    return Err(ArenaRoomError::NeedsResync);
+                }
+                next
+            } else if let Some(through) = peer.ack.contiguous_through {
+                floor.max(through.checked_add(1).unwrap_or(through))
+            } else {
+                floor
+            };
+            let target_needs_send = if is_reliable_fallback {
+                target >= start
+            } else {
+                target >= floor && !peer.ack.is_acked(floor, target)
+            };
+            let mut has_unacked = target_needs_send;
+            if target_needs_send {
+                check_mtu(BUNDLE_HEADER + 10 + self.live.len(), mtu)?;
             }
+            // MTU may have shrunk since these inputs were recorded. Skip ACKed gaps
+            // and frames already handed to a reliable transport.
+            for (&frame, input) in history.range(start..) {
+                if frame != target && !peer.ack.is_acked(floor, frame) {
+                    has_unacked = true;
+                    encode_input(input, &mut self.encoded)?;
+                    check_mtu(BUNDLE_HEADER + 10 + self.encoded.len(), mtu)?;
+                }
+            }
+            if !is_reliable_fallback && !has_unacked {
+                continue;
+            }
+            destinations.push((id, peer, caps, mtu));
+        }
+        if existing.is_none() {
+            self.session
+                .submit_local_input(local_input)
+                .map_err(ArenaRoomError::Submit)?;
+        }
+        let mut frames = Vec::new();
+        let sender = self.session.config().local_player as u8;
+        for (id, peer, caps, mtu) in destinations {
             // On `ReliableFallback`, drain all unsent frames (including seeded `initial_input_delay`
             // / `increase_input_delay` frames) so TCP peers never lag permanently by `input_delay`.
             let is_reliable_fallback = caps.unreliable == UnreliableCapability::ReliableFallback;
@@ -809,16 +982,11 @@ where
             }
         }
         // execute_advance invokes execute_reconcile first and preserves its replay count.
-        let outcome = execute(
-            &mut self.session,
-            backend,
-            &self.predictor,
-            &mut NoopTelemetrySink,
-        )
-        .map_err(|abort| {
-            self.abort = Some(abort);
-            ArenaRoomError::RollbackAborted
-        })?;
+        let outcome =
+            execute(&mut self.session, backend, &self.predictor, telemetry).map_err(|abort| {
+                self.abort = Some(abort);
+                ArenaRoomError::RollbackAborted
+            })?;
         if let Some(entry) = self.session.settled_log().latest() {
             for (&id, state) in &mut self.peers {
                 let PeerState::Bound(peer) = state else {
@@ -878,6 +1046,16 @@ fn encode_input<I: InputCodec<I>>(input: &I, bytes: &mut Vec<u8>) -> Result<u16,
     u16::try_from(bytes.len()).map_err(|_| ArenaRoomError::Encode(EncodeError::ValueOutOfRange))
 }
 
+fn check_mtu(actual: usize, maximum: usize) -> Result<(), ArenaRoomError> {
+    if actual > maximum {
+        return Err(ArenaRoomError::Send(SendError::TooLarge {
+            actual,
+            maximum,
+        }));
+    }
+    Ok(())
+}
+
 fn encode_bundle<I: InputCodec<I>>(
     sender: u8,
     epoch: u32,
@@ -892,12 +1070,7 @@ fn encode_bundle<I: InputCodec<I>>(
         .split_last()
         .ok_or(ArenaRoomError::Encode(EncodeError::ValueOutOfRange))?;
     let live_len = encode_input(input, live)?;
-    if BUNDLE_HEADER + 10 + live.len() > mtu {
-        return Err(ArenaRoomError::Send(SendError::TooLarge {
-            actual: BUNDLE_HEADER + 10 + live.len(),
-            maximum: mtu,
-        }));
-    }
+    check_mtu(BUNDLE_HEADER + 10 + live.len(), mtu)?;
     let mut bytes =
         Vec::with_capacity(mtu.min(BUNDLE_HEADER + (frames.len() + 1) * (10 + live.len())));
     bytes.extend_from_slice(&[WIRE_TAG_ARENA_INPUT_BUNDLE, sender]);
@@ -912,12 +1085,7 @@ fn encode_bundle<I: InputCodec<I>>(
         if count > 0 && actual + 10 + live.len() > mtu {
             break;
         }
-        if actual > mtu {
-            return Err(ArenaRoomError::Send(SendError::TooLarge {
-                actual,
-                maximum: mtu,
-            }));
-        }
+        check_mtu(actual, mtu)?;
         bytes.extend_from_slice(&frame.get().to_le_bytes());
         bytes.extend_from_slice(&len.to_le_bytes());
         bytes.extend_from_slice(encoded);

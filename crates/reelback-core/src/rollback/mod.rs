@@ -31,7 +31,7 @@ pub enum SessionMode {
     DeterministicRollback,
     /// Mode B: server-authoritative quantized projection with scoped `ConfirmationCut` and 3-zone reconciliation.
     AuthoritativeState,
-    /// Mode C (M3+): single-owner per-entity/bounded-island shared relay authority.
+    /// Mode C uses [`crate::RelayAuthorityTable`] or `reelback-relay` outside [`RollbackSession`].
     SharedRelayAuthority,
 }
 
@@ -498,14 +498,48 @@ pub trait AuthoritativePatch<B: RollbackBackend, E = ()> {
     fn apply_after_step(&mut self, tick: CompletedTick, backend: &mut B) -> Result<(), B::Error>;
 
     /// Edits only this tick's effects at commit, after all fallible replay work succeeds.
-    /// By default corrections (including closures) keep all effects at the patched tick.
-    fn reconcile_effects(&mut self, _effects: &mut AuthoritativeEffects<'_, E>) {}
+    /// Implementations must explicitly preserve, cancel or replace predicted effects.
+    fn reconcile_effects(&mut self, effects: &mut AuthoritativeEffects<'_, E>);
+}
+
+/// Commit-time disposition for all predicted effects at a corrected tick.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuthoritativeEffectPolicy {
+    /// Preserve the original effects.
+    KeepTickEffects,
+    /// Cancel every effect at the tick, including those from other scopes.
+    ClearTickEffects,
+}
+
+/// A host correction paired with an explicit effect policy.
+pub struct ClosureAuthoritativePatch<F> {
+    policy: AuthoritativeEffectPolicy,
+    apply: F,
+}
+impl<F> ClosureAuthoritativePatch<F> {
+    /// Wraps a host correction and its commit policy.
+    pub const fn new(policy: AuthoritativeEffectPolicy, apply: F) -> Self {
+        Self { policy, apply }
+    }
+}
+/// Wraps a correction that preserves the patched tick's effects.
+pub const fn patch_keeping_effects<F>(apply: F) -> ClosureAuthoritativePatch<F> {
+    ClosureAuthoritativePatch::new(AuthoritativeEffectPolicy::KeepTickEffects, apply)
+}
+/// Wraps a correction that cancels the patched tick's effects on commit.
+pub const fn patch_clearing_effects<F>(apply: F) -> ClosureAuthoritativePatch<F> {
+    ClosureAuthoritativePatch::new(AuthoritativeEffectPolicy::ClearTickEffects, apply)
 }
 impl<B: RollbackBackend, E, F: FnMut(CompletedTick, &mut B) -> Result<(), B::Error>>
-    AuthoritativePatch<B, E> for F
+    AuthoritativePatch<B, E> for ClosureAuthoritativePatch<F>
 {
     fn apply_after_step(&mut self, tick: CompletedTick, backend: &mut B) -> Result<(), B::Error> {
-        self(tick, backend)
+        (self.apply)(tick, backend)
+    }
+    fn reconcile_effects(&mut self, effects: &mut AuthoritativeEffects<'_, E>) {
+        if self.policy == AuthoritativeEffectPolicy::ClearTickEffects {
+            effects.clear_tick();
+        }
     }
 }
 /// Simulation phase observed by effectful hosts.

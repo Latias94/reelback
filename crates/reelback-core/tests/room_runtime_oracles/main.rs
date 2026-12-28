@@ -152,6 +152,7 @@ impl StateBatchSink for TestDecodeSink {
 }
 
 mod baseline_fuzz;
+mod bulk;
 mod egress_budget;
 mod host_ergonomics_m5;
 #[cfg(feature = "parallel")]

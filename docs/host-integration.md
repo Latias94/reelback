@@ -228,8 +228,14 @@ host engine supports:
   pre-allocated snapshot slots (`recycle_slot`) so warm CoW physics captures and restores allocate
   zero heap bytes.
 - **Zero-wake sleeping stacks (Mode B)**: In Tier-3 reconciliation, classify divergence via
-  `classify_reconcile_zone` before touching physics bodies. Entities inside `ReconcileThresholds`
-  return `ReconcileZone::SkipNoOp` and must never wake sleeping islands.
+  `classify_reconcile_zone(&ReconcileSample { .. }, &host.reconcile_thresholds())` before touching
+  physics bodies. `ReconcileThresholds::default()` matches `baryx::ReconcilePolicy::default()`
+  (`0.1 m` / `0.1 rad`, zero dead zone), includes angular-velocity deadband (`0.02 rad/s`), and
+  never returns `ReconcileZone::SkipNoOp` when `authoritative_sleeping != local_sleeping`.
+  `BaryxHost2d` / `BaryxHost3d` also fold `adapter_metadata_digest()` into
+  `RollbackBackend::state_digest()` (exposing raw physics via `world_state_digest()`), validate
+  strict `+1` `step_index` progression per tick, and provide transactional
+  `unbind_replicated_body` / `rebind_replicated_body` and `reclaim_quarantined`.
 - **Periodic hashing (`digest_interval`)**: For 60 Hz rollback arenas where per-frame BLAKE3 hashing
   is unnecessary overhead, set `RollbackConfig::digest_interval = 8` (hashes every 8th settled frame,
   reduces hashing frequency while locating the first divergent *sampled* tick via
@@ -324,20 +330,29 @@ and idiomatic Rust abstractions across Mode A, Mode B, and Mode C:
   references never leak into `PUBLIC` scopes), bind co-dependent entities into atomic
   `ReplicationGroup`s, map local ECS handles via `EntityMap<K>` / `EntityResolver<K>`, and reconcile
   optimistic client spawns with `PredictedSpawns<K>`.
-- **Per-entity `SyncTier`, Mode B patches & effectful simulation**: Assign `SyncTier::Predicted`,
-  `Interpolated`, or `DeterministicSpawnOnly` per entity; use `PredictedEntityController::classify`
-  + `commit_correction` for presentation smoothing, `ClientRoom::sample_interpolated_batch` for
-  bulk remote sampling, `RollbackSession::execute_authoritative_reconcile` /
-  `execute_authoritative_reconcile_effectful` (`AuthoritativePatch` + `AuthoritativeEffects`) for
-  branch-isolated Mode B state/effect reconciliation, and `SimulationPass` / `StepContext<'a, E>` /
-  `EffectfulBackend<E>` to separate live vs replay side effects.
-- **Typed `TransportMux`, turnkey rooms, zero-copy replay & hardened UDP**:
+- **Per-entity `SyncTier`, Mode B `ConfirmationCut`, patches & effectful simulation**: Assign
+  `SyncTier::Predicted`, `Interpolated`, or `DeterministicSpawnOnly` per entity; use
+  `ServerRoom::bump_scope_epoch` + `send_confirmation_cut` with `ClientRoomEvent::ConfirmationCutReady`
+  and `ClientRoom::rewind_confirmation_cuts` for bounded multi-part (`1..=64`) Mode B tick cuts
+  passing `ViewMask` into `ReplicationBridge::apply_component_words`; use
+  `PredictedEntityController::classify` + `commit_correction` for presentation smoothing,
+  `ClientRoom::sample_interpolated_batch` for bulk remote sampling,
+  `RollbackSession::execute_authoritative_reconcile` / `execute_authoritative_reconcile_effectful`
+  with explicit `AuthoritativePatch::reconcile_effects` (or `patch_clearing_effects` /
+  `patch_keeping_effects`), and `SimulationPass` / `StepContext<'a, E>` / `EffectfulBackend<E>` to
+  separate live vs replay side effects.
+- **Typed `TransportMux`, turnkey rooms, bulk chunking, zero-copy replay & hardened UDP**:
   - `TransportMux`: Mount concrete drivers via `mux.mount(driver) -> DriverKey<D>` for typed
     `driver_ref` / `driver_mut` access and `register_outbound_session_for(key, local_session)`.
   - Mode A: `ArenaRoom<D, B, P, E = ()>` bundles `RollbackSession` + `TransportDriver` +
-    timeline-isolated `InputAck` + basis-tagged `WIRE_TAG_ARENA_DIGEST` comparison, plus atomic
-    `ArenaRoom::resume_from_checkpoint`; `ReplayRecorder::into_bytes` / `ReplayPlayer::record_ref`
-    (`RBRPLY01`) provide zero-copy `#![no_std]` BLAKE3-authenticated replays with keyframe seeking.
+    timeline-isolated `InputAck` + basis-tagged `WIRE_TAG_ARENA_DIGEST` comparison, three-lane
+    `send_app_message` / `ArenaRoomEvent::AppMessageReceived`, pluggable `TelemetrySink`
+    (`advance_local_frame_with_telemetry`), `export_confirmed_portable_checkpoint`, and atomic
+    `ArenaRoom::resume_from_checkpoint`; pair multi-megabyte `RBBX` checkpoints (`4 MiB` envelope)
+    with `#![no_std]` `BulkChunkSender` / `BulkReassembler` (`BulkChunkConfig::from_payload_limits`)
+    to stream cleanly over `256 KiB` transport limits. `ReplayRecorder::into_bytes` /
+    `ReplayPlayer::record_ref` (`RBRPLY01`) provide zero-copy `#![no_std]` BLAKE3-authenticated
+    replays with keyframe seeking.
   - Mode C: `RelayClient<D>` + `RoomRelayServer` provide `despawn_entity` / `EntityDespawned`
     tombstones, fair round-robin incremental late-join/failover snapshot sync (`InitialStateReady` /
     `latest_state`), and `local_peer_id` / `has_state_authority` / `AuthorityStatus` write guards.

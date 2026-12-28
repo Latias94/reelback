@@ -873,10 +873,18 @@ async fn immediate_disconnect_after_queued_ordered_rpc_tears_down_without_partia
         &rt,
     )
     .unwrap();
-    let TransportEvent::Connected { session: cid, .. } = next(&mut client).await else {
+    async fn next_non_limit(driver: &mut impl TransportDriver) -> TransportEvent {
+        loop {
+            let ev = next(driver).await;
+            if !matches!(ev, TransportEvent::PayloadLimitsChanged { .. }) {
+                return ev;
+            }
+        }
+    }
+    let TransportEvent::Connected { session: cid, .. } = next_non_limit(&mut client).await else {
         panic!("client handshake")
     };
-    let TransportEvent::Connected { session: sid, .. } = next(&mut server).await else {
+    let TransportEvent::Connected { session: sid, .. } = next_non_limit(&mut server).await else {
         panic!("server handshake")
     };
     for msg in [
@@ -886,8 +894,10 @@ async fn immediate_disconnect_after_queued_ordered_rpc_tears_down_without_partia
     ] {
         let lane = msg.lane;
         client.try_send(cid, msg).unwrap();
+        let ev = next_non_limit(&mut server).await;
         assert!(
-            matches!(next(&mut server).await,TransportEvent::Message(m) if m.session==sid && m.lane==lane && m.payload.is_empty())
+            matches!(&ev, TransportEvent::Message(m) if m.session==sid && m.lane==lane && m.payload.is_empty()),
+            "expected empty message on {lane:?} for {sid:?}, got {ev:?}"
         );
     }
     client
@@ -896,10 +906,10 @@ async fn immediate_disconnect_after_queued_ordered_rpc_tears_down_without_partia
     client.disconnect(cid, DisconnectReason::LocalClose(42));
     assert!(client.capabilities(cid).is_none() && client.payload_limits(cid).is_none());
     drop(client);
-    let mut terminal = next(&mut server).await;
+    let mut terminal = next_non_limit(&mut server).await;
     if let TransportEvent::Message(m) = &terminal {
         assert_eq!(m.payload, vec![42; 8192]);
-        terminal = next(&mut server).await;
+        terminal = next_non_limit(&mut server).await;
     }
     assert_eq!(
         terminal,

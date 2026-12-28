@@ -1,0 +1,182 @@
+//! External-consumer compile & re-export surface gate (`BARYX-01`).
+//!
+//! Deliberately imports ONLY `reelback_baryx` (never `reelback_core` directly!) to guarantee
+//! downstream physics host crates can implement `BaryxSimDriver2d/3d` and drive `BaryxHost2d/3d`
+//! without adding a separate `reelback-core` dependency.
+
+#[cfg(feature = "3d")]
+#[test]
+fn consumer_3d_uses_only_reelback_baryx_reexports() {
+    use std::collections::BTreeMap;
+
+    use baryx_3d::{BodyDesc3d, BodyId, PhysicsError, Vec3, World3d};
+    use reelback_baryx::reelback_core::{PeerId, classify_reconcile_zone};
+    use reelback_baryx::{
+        BaryxHost3d, BaryxSimDriver3d, BeforeFrame, CompletedTick, DeterminismDiagnostics,
+        EntityKey, LagCompBackend, LagCompQuery, LagCompRay, LagCompRing3d, NetworkEntityId,
+        NonDestructiveOutcome, NonDestructiveReconcile, PortableCheckpoint, ReconcileKinematics,
+        ReconcileSample, ReconcileZone, RollbackBackend,
+    };
+
+    // Also verifies BARYX-06: BaryxSimDriver3d requires NO boilerplate capture_extra/restore_extra.
+    struct MinimalDriver3d;
+    impl BaryxSimDriver3d for MinimalDriver3d {
+        type Input = u8;
+        type ExtraSnapshot = ();
+
+        fn step_world(
+            &mut self,
+            world: &mut World3d,
+            _entities: &BTreeMap<EntityKey, BodyId>,
+            _frame: BeforeFrame,
+            dt: f32,
+            _inputs: &[Self::Input],
+        ) -> Result<(), PhysicsError> {
+            world.step(dt)
+        }
+    }
+
+    let mut host = BaryxHost3d::new(World3d::new(), MinimalDriver3d, 1.0 / 60.0);
+    let key = EntityKey::new(NetworkEntityId::new(1).unwrap(), 0);
+    host.create_replicated_body(key, BodyDesc3d::dynamic_at(Vec3::new(0.0, 2.0, 0.0)))
+        .unwrap();
+
+    let mut snap = None;
+    host.capture(&mut snap).unwrap();
+    host.step(BeforeFrame(0), &[0]).unwrap();
+    let _ = host.state_digest().unwrap();
+    let _ = host.parity_digest();
+    let _ = host.stage_digests();
+
+    let mut ckpt = Vec::new();
+    let frame = host.encode_checkpoint(&mut ckpt).unwrap();
+    assert_eq!(frame, BeforeFrame(1));
+
+    let th = host.reconcile_thresholds();
+    let sample = ReconcileSample {
+        is_locally_owned: true,
+        local_sleeping: false,
+        authoritative_sleeping: false,
+        pos_err_m: 0.05,
+        rot_err_rad: 0.02,
+        lin_vel_err_mps: 0.1,
+        ang_vel_err_rad_s: 0.0,
+    };
+    assert_eq!(
+        classify_reconcile_zone(&sample, &th),
+        ReconcileZone::SoftReconcile
+    );
+
+    let out = host
+        .reconcile_entity(
+            key,
+            &ReconcileKinematics {
+                position: [0.0, 2.0, 0.0],
+                rotation: [0.0, 0.0, 0.0, 1.0],
+                linear_velocity: [0.0; 3],
+                angular_velocity: [0.0; 3],
+                authoritative_sleeping: false,
+            },
+        )
+        .unwrap();
+    assert!(matches!(
+        out,
+        NonDestructiveOutcome::SkippedNoOp
+            | NonDestructiveOutcome::ReconciledPreservingWarmStart { .. }
+    ));
+
+    let mut lag_ring = LagCompRing3d::new(4);
+    let _ = lag_ring.query_swept_ray(&LagCompQuery {
+        shooter: PeerId(1),
+        target_tick: CompletedTick(0),
+        alpha_permille: 0,
+        claimed_rewind_ms: 0,
+        verified_rtt_ms: 50,
+        max_rewind_ms: 100,
+        ray: LagCompRay {
+            origin_f64: [0.0; 3],
+            dir_f64: [1.0, 0.0, 0.0],
+            max_distance: 10.0,
+        },
+    });
+}
+
+#[cfg(feature = "2d")]
+#[test]
+fn consumer_2d_uses_only_reelback_baryx_reexports() {
+    use std::collections::BTreeMap;
+
+    use baryx_2d::{BodyDesc2d, BodyId, PhysicsError, Vec2, World2d};
+    use reelback_baryx::reelback_core::classify_reconcile_zone;
+    use reelback_baryx::{
+        BaryxHost2d, BaryxSimDriver2d, BeforeFrame, DeterminismDiagnostics, EntityKey,
+        NetworkEntityId, NonDestructiveOutcome, NonDestructiveReconcile, PortableCheckpoint,
+        ReconcileKinematics, ReconcileSample, ReconcileZone, RollbackBackend,
+    };
+
+    struct MinimalDriver2d;
+    impl BaryxSimDriver2d for MinimalDriver2d {
+        type Input = u8;
+        type ExtraSnapshot = ();
+
+        fn step_world(
+            &mut self,
+            world: &mut World2d,
+            _entities: &BTreeMap<EntityKey, BodyId>,
+            _frame: BeforeFrame,
+            dt: f32,
+            _inputs: &[Self::Input],
+        ) -> Result<(), PhysicsError> {
+            world.step_default(dt)
+        }
+    }
+
+    let mut host = BaryxHost2d::new(World2d::new(), MinimalDriver2d, 1.0 / 60.0);
+    let key = EntityKey::new(NetworkEntityId::new(1).unwrap(), 0);
+    host.create_replicated_body(key, BodyDesc2d::dynamic_at(Vec2::new(0.0, 2.0)))
+        .unwrap();
+
+    let mut snap = None;
+    host.capture(&mut snap).unwrap();
+    host.step(BeforeFrame(0), &[0]).unwrap();
+    let _ = host.state_digest().unwrap();
+    let _ = host.parity_digest();
+    let _ = host.stage_digests();
+
+    let mut ckpt = Vec::new();
+    let frame = host.encode_checkpoint(&mut ckpt).unwrap();
+    assert_eq!(frame, BeforeFrame(1));
+
+    let th = host.reconcile_thresholds();
+    let sample = ReconcileSample {
+        is_locally_owned: true,
+        local_sleeping: false,
+        authoritative_sleeping: false,
+        pos_err_m: 0.05,
+        rot_err_rad: 0.02,
+        lin_vel_err_mps: 0.1,
+        ang_vel_err_rad_s: 0.0,
+    };
+    assert_eq!(
+        classify_reconcile_zone(&sample, &th),
+        ReconcileZone::SoftReconcile
+    );
+
+    let out = host
+        .reconcile_entity(
+            key,
+            &ReconcileKinematics {
+                position: [0.0, 2.0, 0.0],
+                rotation: [0.0, 0.0, 0.0, 1.0],
+                linear_velocity: [0.0; 3],
+                angular_velocity: [0.0; 3],
+                authoritative_sleeping: false,
+            },
+        )
+        .unwrap();
+    assert!(matches!(
+        out,
+        NonDestructiveOutcome::SkippedNoOp
+            | NonDestructiveOutcome::ReconciledPreservingWarmStart { .. }
+    ));
+}

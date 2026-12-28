@@ -16,7 +16,7 @@ use super::{
     WIRE_TAG_CLIENT_INPUT_BUNDLE, WIRE_TAG_FAST_ACK, WIRE_TAG_SCOPE_ACK, WIRE_TAG_SCOPE_LIFECYCLE,
 };
 
-pub(super) fn build_app_outbound_message(lane: Lane, payload: &[u8]) -> OutboundMessage {
+pub(crate) fn build_app_outbound_message(lane: Lane, payload: &[u8]) -> OutboundMessage {
     let mut framed = Vec::with_capacity(1 + payload.len());
     framed.push(WIRE_TAG_APP_MESSAGE);
     framed.extend_from_slice(payload);

@@ -1281,10 +1281,11 @@ fn e2e_m5_mid_match_hot_join_baryx_bulk_and_reconnect_isolation() {
     assert_eq!(server.in_game_peer_count(), 1);
 
     // Phase 1 (ticks 0..90): Authoritative server & Peer 1 simulate 90 ticks of real 3D physics.
+    let base_tick = srv_phys.tick().unwrap().get();
     for t in 0..90u64 {
         let input = if t < 60 { 12i8 } else { -6i8 };
-        srv_phys.step(BeforeFrame(t), &[input]).unwrap();
-        p1_phys.step(BeforeFrame(t), &[input]).unwrap();
+        srv_phys.step(BeforeFrame(base_tick + t), &[input]).unwrap();
+        p1_phys.step(BeforeFrame(base_tick + t), &[input]).unwrap();
         sync_phys_to_shadow(&srv_phys, &mut server, CompletedTick(t));
         now_us += 16_667;
         let now = Timestamp::from_micros(now_us);
@@ -1376,9 +1377,9 @@ fn e2e_m5_mid_match_hot_join_baryx_bulk_and_reconnect_isolation() {
     let mut p2_residual_count = 0usize;
     for t in 90..140u64 {
         let input = if t % 20 < 10 { 9i8 } else { -4i8 };
-        srv_phys.step(BeforeFrame(t), &[input]).unwrap();
-        p1_phys.step(BeforeFrame(t), &[input]).unwrap();
-        p2_phys.step(BeforeFrame(t), &[input]).unwrap();
+        srv_phys.step(BeforeFrame(base_tick + t), &[input]).unwrap();
+        p1_phys.step(BeforeFrame(base_tick + t), &[input]).unwrap();
+        p2_phys.step(BeforeFrame(base_tick + t), &[input]).unwrap();
         sync_phys_to_shadow(&srv_phys, &mut server, CompletedTick(t));
         now_us += 16_667;
         let now = Timestamp::from_micros(now_us);
@@ -1535,10 +1536,12 @@ fn e2e_m5_mid_match_hot_join_baryx_bulk_and_reconnect_isolation() {
 
     for t in 140..180u64 {
         let input = 7i8;
-        srv_phys.step(BeforeFrame(t), &[input]).unwrap();
-        p1_phys.step(BeforeFrame(t), &[input]).unwrap();
+        srv_phys.step(BeforeFrame(base_tick + t), &[input]).unwrap();
+        p1_phys.step(BeforeFrame(base_tick + t), &[input]).unwrap();
         if reconn_bulk_ok {
-            p2_reconn_phys.step(BeforeFrame(t), &[input]).unwrap();
+            p2_reconn_phys
+                .step(BeforeFrame(base_tick + t), &[input])
+                .unwrap();
         }
         sync_phys_to_shadow(&srv_phys, &mut server, CompletedTick(t));
         now_us += 16_667;
@@ -1589,7 +1592,9 @@ fn e2e_m5_mid_match_hot_join_baryx_bulk_and_reconnect_isolation() {
             {
                 p2_reconn_phys.decode_checkpoint(payload).unwrap();
                 // Checkpoint was encoded immediately before tick 140, so step tick 140 now.
-                p2_reconn_phys.step(BeforeFrame(t), &[input]).unwrap();
+                p2_reconn_phys
+                    .step(BeforeFrame(base_tick + t), &[input])
+                    .unwrap();
                 reconn_bulk_ok = true;
             }
         }

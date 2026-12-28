@@ -112,6 +112,14 @@ impl ConfirmationCutTracker {
         self.pending.len()
     }
 
+    pub(crate) fn is_pending(&self, key: &(ScopeId, CompletedTick)) -> bool {
+        self.pending.contains_key(key)
+    }
+
+    pub(crate) fn clear_pending(&mut self, scope: ScopeId, tick: CompletedTick) {
+        self.pending.remove(&(scope, tick));
+    }
+
     /// Records one arriving split-batch part (duplicate-safe and stale-tick safe).
     ///
     /// Rejects parts at or behind `materialized_tick(scope)` and bounds pending entries per scope.

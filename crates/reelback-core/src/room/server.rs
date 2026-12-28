@@ -16,7 +16,7 @@ use crate::diagnostics::{TelemetryEvent, TelemetrySink};
 use crate::identity::{EntityKey, NetworkEntityId, PeerId, SessionEntitySlot, SessionId};
 use crate::priority::{
     MtuStateDatagramPacker, PackedBatchSummary, PriorityAccumulator, PriorityCandidate,
-    RoomIntervals, ScopeLifecycleCmd, ScopedEntities, normalize_candidates,
+    RoomIntervals, ScopeLifecycleCmd, ScopedEntities, ScopedEntityPhase, normalize_candidates,
 };
 use crate::replication::{PeerReplicationState, ReplicationError, ShadowTable};
 use crate::timeline::{CompletedTick, Timestamp};
@@ -174,6 +174,8 @@ fn safe_mtu_tokens(mtu: usize) -> i64 {
 }
 
 struct ServerPeerState {
+    scope_epochs: crate::ScopeEpochTracker,
+    next_cut_gen: u32,
     peer: PeerId,
     state: ServerLifecycle,
     capabilities: TransportCapabilities,
@@ -671,6 +673,132 @@ impl ServerRoom {
         self.mux.try_send(session, msg).map_err(|r| r.error)
     }
 
+    /// Returns the last successfully queued structural epoch for a known peer.
+    #[must_use]
+    pub fn peer_scope_epoch(&self, session: SessionId, scope: crate::ScopeId) -> Option<u32> {
+        Some(self.peers.get(&session)?.scope_epochs.epoch(scope))
+    }
+
+    /// Queues an ordered fence after structural changes and advances only on acceptance.
+    ///
+    /// Fails closed with [`SendError::WouldBlock`] if the peer still has unsent `Spawn` or
+    /// `Despawn` lifecycle commands queued in [`ScopedEntities`], ensuring Lane 2
+    /// `WIRE_TAG_SCOPE_EPOCH` never overtakes pending structural lifecycle frames.
+    pub fn bump_scope_epoch(
+        &mut self,
+        session: SessionId,
+        scope: crate::ScopeId,
+    ) -> Result<u32, SendError> {
+        let peer = self
+            .peers
+            .get_mut(&session)
+            .filter(|p| p.state == ServerLifecycle::InGame)
+            .ok_or(SendError::NotConnected)?;
+        let has_unsent_lifecycle = peer.scoped.iter_pending_commands().any(|cmd| {
+            let (entity, mark) = match cmd {
+                ScopeLifecycleCmd::Spawn {
+                    entity, spawn_gen, ..
+                } => (
+                    entity,
+                    SentLifecycleMark {
+                        spawn_gen,
+                        is_despawn: false,
+                    },
+                ),
+                ScopeLifecycleCmd::Despawn { entity, spawn_gen } => (
+                    entity,
+                    SentLifecycleMark {
+                        spawn_gen,
+                        is_despawn: true,
+                    },
+                ),
+            };
+            peer.sent_lifecycle.get(&entity).copied() != Some(mark)
+        });
+        if has_unsent_lifecycle {
+            return Err(SendError::WouldBlock);
+        }
+        let next = peer.scope_epochs.epoch(scope).saturating_add(1);
+        let mut bytes = vec![super::WIRE_TAG_SCOPE_EPOCH];
+        bytes.extend_from_slice(&scope.0.to_le_bytes());
+        bytes.extend_from_slice(&next.to_le_bytes());
+        self.mux
+            .try_send(session, OutboundMessage::reliable_ordered(bytes))
+            .map_err(|r| r.error)?;
+        Ok(peer.scope_epochs.bump(scope))
+    }
+
+    /// Sends a complete projection of the latest shadow values for this scope and tick.
+    ///
+    /// Fails closed with [`SendError::WouldBlock`] if any referenced entity is currently
+    /// `PendingDespawn` (or `PendingSpawn` before its spawn is sent/acknowledged under
+    /// `require_spawn_ack_before_state`). Each transmitted attempt stamps a monotonic non-zero
+    /// `cut_gen` so retries across MTU changes never mix parts.
+    pub fn send_confirmation_cut(
+        &mut self,
+        session: SessionId,
+        scope: crate::ScopeId,
+        tick: CompletedTick,
+        entries: &[(EntityKey, ComponentId, ViewMask)],
+    ) -> Result<u8, ReplicationError> {
+        let (mtu, epoch, cut_gen) = {
+            let peer = self
+                .peers
+                .get(&session)
+                .filter(|p| p.state == ServerLifecycle::InGame)
+                .ok_or(SendError::NotConnected)?;
+            for &(entity, _, _) in entries {
+                match peer.scoped.phase(entity) {
+                    Some(ScopedEntityPhase::PendingDespawn { .. }) => {
+                        return Err(SendError::WouldBlock.into());
+                    }
+                    Some(ScopedEntityPhase::PendingSpawn { spawn_gen, .. }) => {
+                        let spawn_sent = peer.sent_lifecycle.get(&entity).copied()
+                            == Some(SentLifecycleMark {
+                                spawn_gen,
+                                is_despawn: false,
+                            });
+                        if self.config.require_spawn_ack_before_state || !spawn_sent {
+                            return Err(SendError::WouldBlock.into());
+                        }
+                    }
+                    Some(ScopedEntityPhase::Active { .. }) | None => {}
+                }
+            }
+            (
+                self.config.peer_mtu(peer.limits),
+                peer.scope_epochs.epoch(scope),
+                peer.next_cut_gen.max(1),
+            )
+        };
+        let parts = super::cut::encode_parts(
+            &self.schemas,
+            &self.shadow,
+            mtu,
+            super::cut::CutEncodeMeta {
+                scope,
+                tick,
+                epoch,
+                cut_gen,
+            },
+            entries,
+        )?;
+        let count = parts.len() as u8;
+        let mut advanced_gen = false;
+        for packet in parts {
+            self.mux
+                .try_send(session, OutboundMessage::fast_input(packet, None))
+                .map_err(|r| r.error)?;
+            if !advanced_gen {
+                if let Some(peer) = self.peers.get_mut(&session) {
+                    peer.next_cut_gen = cut_gen.wrapping_add(1).max(1);
+                }
+                advanced_gen = true;
+            }
+        }
+        Ok(count)
+    }
+
     /// Includes the parent in the child's visible scope. Passing None removes the link.
     pub fn set_entity_parent(&mut self, child: EntityKey, parent: Option<EntityKey>) {
         if let Some(parent) = parent {
@@ -938,6 +1066,8 @@ impl ServerRoom {
                                 state: ServerLifecycle::Loading,
                                 capabilities,
                                 limits,
+                                scope_epochs: crate::ScopeEpochTracker::new(),
+                                next_cut_gen: 1,
                                 replication: repl,
                                 scoped: ScopedEntities::new(),
                                 priority: PriorityAccumulator::new(),

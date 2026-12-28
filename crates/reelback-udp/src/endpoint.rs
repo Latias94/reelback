@@ -48,6 +48,11 @@ pub struct UdpConfig {
     /// Maximum encrypted UDP datagram payload size on the wire (default `1200` bytes).
     pub max_datagram_bytes: usize,
     /// Maximum single reliable message size across Lanes 1 & 2 (default `256 KiB`).
+    ///
+    /// Note: this bounds a single transport frame to preserve DoS & latency isolation. Larger
+    /// payloads (such as multi-megabyte `reelback-baryx` `RBBX` checkpoints up to `4 MiB`)
+    /// should be chunked across `Lane::ReliableBulk` via `reelback_core::BulkChunkSender` and
+    /// reassembled via `reelback_core::BulkReassembler` sized from `PayloadLimits`.
     pub max_reliable_message: usize,
     /// Maximum concurrent authenticated sessions on a server endpoint.
     pub max_sessions: usize,

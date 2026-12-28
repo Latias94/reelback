@@ -29,6 +29,11 @@ impl<E> AuthoritativeEffects<'_, E> {
             .retain(|id, _| id.frame.get() != self.tick.get());
     }
 
+    /// Clears all effects at the patched tick, across all sources.
+    pub fn clear_tick(&mut self) {
+        self.clear();
+    }
+
     /// Cancels one predicted effect.
     pub fn remove(&mut self, source: crate::EntityKey, ordinal: u16) {
         self.queue.pending.remove(&self.id(source, ordinal));

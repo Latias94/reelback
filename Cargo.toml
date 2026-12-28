@@ -81,7 +81,7 @@ blake3 = { version = "1.8.9", default-features = false, features = ["pure"] }
 chacha20poly1305 = { version = "0.11.0", default-features = false, features = ["zeroize"] }
 subtle = { version = "2.6.1", default-features = false }
 zeroize = { version = "1.9.2", default-features = false }
-getrandom = { version = "0.4.4" }
+getrandom = { version = "0.4" }
 proc-macro2 = "1.0.107"
 quote = "1.0.47"
 syn = { version = "3.0.10", default-features = false }
@@ -96,10 +96,11 @@ tokio = { version = "1.55", default-features = false }
 wtransport = { version = "0.7.2", default-features = false, features = ["self-signed", "ring"] }
 tokio-tungstenite = { version = "0.30.0", default-features = false }
 rustls = { version = "0.23.49", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-native-certs = "0.8"
 futures-util = { version = "0.3.34", default-features = false }
-wasm-bindgen = { version = "0.2.131", default-features = false }
-js-sys = { version = "0.3.108", default-features = false }
-web-sys = { version = "0.3.108", default-features = false }
+wasm-bindgen = { version = "0.2.100", default-features = false }
+js-sys = { version = "0.3.77", default-features = false }
+web-sys = { version = "0.3.77", default-features = false }
 
 [package.metadata.docs.rs]
 all-features = true

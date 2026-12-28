@@ -59,7 +59,13 @@ mod tests_3d {
         let (mut a, ka) = make(1, 3);
         let (mut b, kb) = make(2, 4);
         let (c, _) = make(1, 5);
-        assert_eq!(a.state_digest().unwrap(), c.state_digest().unwrap());
+        // Physics world is identical, while composite `state_digest()` folds adapter metadata
+        // (including quarantine exit ticks) so metadata drift is caught automatically (BARYX-03).
+        assert_eq!(
+            a.world_state_digest().unwrap(),
+            c.world_state_digest().unwrap()
+        );
+        assert_ne!(a.state_digest().unwrap(), c.state_digest().unwrap());
         assert_ne!(a.adapter_metadata_digest(), c.adapter_metadata_digest());
         let mut slot = None;
         a.capture(&mut slot).unwrap();

@@ -22,32 +22,76 @@ description: 明确回滚历史的归属，配置摘要采样间隔，避免微�
 先判断误差落在哪个区间，再决定是否写入物理世界。处于死区内的量化噪声无需唤醒休眠刚体。自有实体出现中等偏差时可做非破坏性纠偏，偏差严重时执行回滚。远端活动实体则走表现层插值。
 
 ```rust
-use reelback::core::{ReconcileThresholds, ReconcileZone, classify_reconcile_zone};
+use reelback::core::{ReconcileSample, ReconcileThresholds, ReconcileZone, classify_reconcile_zone};
 
 fn main() {
     let t = ReconcileThresholds::default();
 
-    // 1. Inside deadband -> zero physics writes, zero island wakes!
+    // 1. Inside deadband with matching sleep state -> zero physics writes, zero island wakes!
     assert_eq!(
-        classify_reconcile_zone(true, true, 0.002, 0.004, 0.01, &t),
+        classify_reconcile_zone(
+            &ReconcileSample {
+                is_locally_owned: true,
+                local_sleeping: true,
+                authoritative_sleeping: true,
+                pos_err_m: 0.002,
+                rot_err_rad: 0.004,
+                lin_vel_err_mps: 0.01,
+                ang_vel_err_rad_s: 0.005,
+            },
+            &t,
+        ),
         ReconcileZone::SkipNoOp
     );
 
     // 2. Medium error on owned entity with Tier-3 backend -> soft non-destructive reconcile.
     assert_eq!(
-        classify_reconcile_zone(true, false, 0.08, 0.05, 0.2, &t),
+        classify_reconcile_zone(
+            &ReconcileSample {
+                is_locally_owned: true,
+                local_sleeping: false,
+                authoritative_sleeping: false,
+                pos_err_m: 0.08,
+                rot_err_rad: 0.05,
+                lin_vel_err_mps: 0.2,
+                ang_vel_err_rad_s: 0.05,
+            },
+            &t,
+        ),
         ReconcileZone::SoftReconcile
     );
 
     // 3. Severe collision divergence -> full transactional rollback.
     assert_eq!(
-        classify_reconcile_zone(true, false, 0.80, 0.1, 1.0, &t),
+        classify_reconcile_zone(
+            &ReconcileSample {
+                is_locally_owned: true,
+                local_sleeping: false,
+                authoritative_sleeping: false,
+                pos_err_m: 0.80,
+                rot_err_rad: 0.1,
+                lin_vel_err_mps: 1.0,
+                ang_vel_err_rad_s: 0.5,
+            },
+            &t,
+        ),
         ReconcileZone::HardRollback
     );
 
     // 4. Remote awake entity -> interpolate smoothly in presentation space.
     assert_eq!(
-        classify_reconcile_zone(false, false, 0.12, 0.05, 0.5, &t),
+        classify_reconcile_zone(
+            &ReconcileSample {
+                is_locally_owned: false,
+                local_sleeping: false,
+                authoritative_sleeping: false,
+                pos_err_m: 0.12,
+                rot_err_rad: 0.05,
+                lin_vel_err_mps: 0.5,
+                ang_vel_err_rad_s: 0.1,
+            },
+            &t,
+        ),
         ReconcileZone::PredictiveInterpolate
     );
 }

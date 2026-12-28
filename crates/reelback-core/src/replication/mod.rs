@@ -21,8 +21,8 @@ pub use interest::{
 };
 pub use lag_comp::{
     DefaultAllowVetoPolicy, LagCompBackend, LagCompHit, LagCompQuery, LagCompRay,
-    LagCompVetoDecision, LagCompVetoPolicy, PresentationSmoother, ReconcileThresholds,
-    ReconcileZone, classify_reconcile_zone, decay_analog_input_mode_b,
+    LagCompVetoDecision, LagCompVetoPolicy, PresentationSmoother, ReconcileSample,
+    ReconcileThresholds, ReconcileZone, classify_reconcile_zone, decay_analog_input_mode_b,
 };
 pub use peer::{MAX_RECORDS_PER_STATE_BATCH, PeerBaseline, PeerReplicationState, SentRecordMeta};
 pub use shadow::{ShadowSlot, ShadowTable};
@@ -43,11 +43,13 @@ pub trait ReplicationBridge {
     ) -> Result<bool, Self::Error>;
 
     /// Applies decoded authoritative quantized `words` for `(entity, component)` at `tick`.
+    /// Preserve fields hidden by `view` even when their word slots contain zeros.
     fn apply_component_words(
         &mut self,
         entity: EntityKey,
         component: ComponentId,
         tick: CompletedTick,
+        view: reelback_wire::ViewMask,
         words: &[u32],
     ) -> Result<(), Self::Error>;
 }
@@ -55,6 +57,8 @@ pub trait ReplicationBridge {
 /// Errors returned by [`ShadowTable`] and [`PeerReplicationState`] operations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReplicationError {
+    /// The peer or transport rejected a send.
+    Send(crate::SendError),
     /// Referenced `ComponentId` was not registered in [`reelback_wire::SchemaTable`].
     UnknownSchema(ComponentId),
     /// Referenced `(EntityKey, ComponentId)` does not exist in [`ShadowTable`].
@@ -66,9 +70,9 @@ pub enum ReplicationError {
         /// Provided slice length.
         actual: usize,
     },
-    /// Outbound batch exceeded the 64-record `applied_mask` bit-width limit.
+    /// Batch exceeded 64 records or a confirmation cut exceeded 64 parts.
     BatchTooLarge {
-        /// Attempted record count.
+        /// Attempted record or part count.
         actual: usize,
     },
     /// Two-phase `commit_prepared` did not match the peer or `batch_id` captured in `prepare_for_peer`.
@@ -77,6 +81,12 @@ pub enum ReplicationError {
     Encode(EncodeError),
     /// Wire decoding failure.
     Decode(DecodeError),
+}
+
+impl From<crate::SendError> for ReplicationError {
+    fn from(value: crate::SendError) -> Self {
+        Self::Send(value)
+    }
 }
 
 impl From<EncodeError> for ReplicationError {
@@ -94,6 +104,7 @@ impl From<DecodeError> for ReplicationError {
 impl fmt::Display for ReplicationError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Send(e) => write!(f, "replication send error: {e}"),
             Self::UnknownSchema(id) => write!(f, "unknown component schema {:#018x}", id.0),
             Self::MissingShadowEntry => f.write_str("missing shadow table entry"),
             Self::WordLengthMismatch { expected, actual } => {
@@ -103,7 +114,7 @@ impl fmt::Display for ReplicationError {
                 )
             }
             Self::BatchTooLarge { actual } => {
-                write!(f, "sent batch exceeds 64-record mask limit ({actual} > 64)")
+                write!(f, "replication batch exceeds mask limit ({actual} > 64)")
             }
             Self::PreparedBatchMismatch => {
                 f.write_str("prepared batch does not match target peer or next batch_id")

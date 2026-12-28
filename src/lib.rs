@@ -132,13 +132,17 @@ pub use reelback_core::fallback::{
     FallbackPhase, FallbackStopReason, FallbackTransportDriver, ReconnectPolicy,
 };
 pub use reelback_core::{
-    AppMessage, AppMessageError, AuthoritativeDigest, AuthoritativeEffects, AuthoritativePatch,
-    ClientEventRef, ComponentUpdate, CorrectionOutcome, CorrectionPlan, DistanceSendRatePolicy,
-    DriverKey, EffectfulBackend, EgressBudgetConfig, EgressBudgetStatus, EntityKey, EntityMap,
-    EntityMapError, EntityResolver, InputAckPolicy, InterpolationClock, PredictedSpawns,
-    RemoteInputError, RenderTime, ReplayRecordRef, SessionError, SimulationPass, SpatialGridConfig,
-    SpatialGridError, SpatialGridInterest, SpatialPos, SpawnError, SpawnKey, StepContext,
-    TransportError, WIRE_TAG_STATE_BATCH_WITH_INPUT_ACK, decode_typed_app_message,
+    AppMessage, AppMessageError, AuthoritativeDigest, AuthoritativeEffectPolicy,
+    AuthoritativeEffects, AuthoritativePatch, BULK_CHUNK_HEADER_BYTES, BulkChunkConfig,
+    BulkChunkSender, BulkError, BulkReassembler, ClientEventRef, ClosureAuthoritativePatch,
+    CompletedBulkTransfer, ComponentUpdate, ConfirmationCut, ConfirmationCutEntry,
+    CorrectionOutcome, CorrectionPlan, DistanceSendRatePolicy, DriverKey, EffectfulBackend,
+    EgressBudgetConfig, EgressBudgetStatus, EntityKey, EntityMap, EntityMapError, EntityResolver,
+    InputAckPolicy, InterpolationClock, PredictedSpawns, ReconcileSample, RemoteInputError,
+    RenderTime, ReplayRecordRef, SessionError, SimulationPass, SpatialGridConfig, SpatialGridError,
+    SpatialGridInterest, SpatialPos, SpawnError, SpawnKey, StepContext, TransportError,
+    WIRE_TAG_CONFIRMATION_CUT, WIRE_TAG_SCOPE_EPOCH, WIRE_TAG_STATE_BATCH_WITH_INPUT_ACK,
+    decode_typed_app_message, encode_bulk_chunks, patch_clearing_effects, patch_keeping_effects,
 };
 pub use reelback_wire as wire;
 pub use reelback_wire::ReplicatedEnum;
@@ -234,8 +238,9 @@ impl RoomPreset {
                 deadband_pos_m: 0.005,
                 deadband_rot_rad: 0.01,
                 deadband_vel_mps: 0.02,
-                hard_rollback_pos_m: 0.25,
-                hard_rollback_rot_rad: 0.35,
+                deadband_ang_vel_rad_s: 0.02,
+                hard_rollback_pos_m: 0.1,
+                hard_rollback_rot_rad: 0.1,
                 supports_non_destructive: true,
             },
             interest: DualRadiusInterest::new(100 * 100, 125 * 125),
@@ -271,6 +276,7 @@ impl RoomPreset {
                 deadband_pos_m: 0.0,
                 deadband_rot_rad: 0.0,
                 deadband_vel_mps: 0.0,
+                deadband_ang_vel_rad_s: 0.0,
                 hard_rollback_pos_m: 0.0,
                 hard_rollback_rot_rad: 0.0,
                 supports_non_destructive: false,
@@ -368,6 +374,8 @@ impl RoomPreset {
             || r.deadband_rot_rad < 0.0
             || !r.deadband_vel_mps.is_finite()
             || r.deadband_vel_mps < 0.0
+            || !r.deadband_ang_vel_rad_s.is_finite()
+            || r.deadband_ang_vel_rad_s < 0.0
             || !r.hard_rollback_pos_m.is_finite()
             || r.hard_rollback_pos_m < r.deadband_pos_m
             || !r.hard_rollback_rot_rad.is_finite()

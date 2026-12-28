@@ -3051,3 +3051,6 @@ fn in_memory_deadline_is_inclusive_in_both_directions() {
         );
     }
 }
+
+#[path = "confirmation.rs"]
+mod confirmation;

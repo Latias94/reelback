@@ -757,3 +757,41 @@ fn stationary_reupgrade_after_only_the_first_wide_ack_reaches_server() {
         .poll(now, &mut events, PollBudget::default());
     assert!(events.is_empty(), "a confirmed view should not be resent");
 }
+
+#[test]
+fn cut_entries_preserve_hidden_fields_and_require_full_coverage_for_decode() {
+    let mut schemas = SchemaTable::new();
+    let actor = schemas.register_replicated::<ToyActor>().unwrap();
+    let mut entry = reelback_core::ConfirmationCutEntry {
+        entity: entity(3, 1),
+        component: actor.id(),
+        view: ViewMask::PUBLIC,
+        words: vec![90, 0],
+    };
+    let mut target = ToyActor { hp: 10, ammo: 22 };
+    entry.apply(actor, &mut target).unwrap();
+    assert_eq!(target, ToyActor { hp: 90, ammo: 22 });
+    assert_eq!(
+        entry.decode(actor, &schemas),
+        Err(DecodeError::SchemaMismatch)
+    );
+    entry.view = ViewMask::ALL;
+    assert_eq!(
+        entry.decode(actor, &schemas),
+        Ok(ToyActor { hp: 90, ammo: 0 })
+    );
+    assert_eq!(
+        entry.decode(actor, &SchemaTable::new()),
+        Err(DecodeError::SchemaMismatch)
+    );
+    entry.component = ComponentId(actor.id().0 ^ 1);
+    assert_eq!(
+        entry.apply(actor, &mut target),
+        Err(DecodeError::SchemaMismatch)
+    );
+    assert_eq!(
+        entry.decode(actor, &schemas),
+        Err(DecodeError::SchemaMismatch)
+    );
+    assert_eq!(target.ammo, 22);
+}

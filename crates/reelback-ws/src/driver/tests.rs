@@ -498,18 +498,70 @@ async fn continuously_busy_lanes_each_win_once_in_three_frames() -> Result<(), R
     Ok(())
 }
 
+#[cfg(any(feature = "native-roots", feature = "webpki-roots"))]
 #[test]
-fn explicit_tls_connector_preserves_root_constraints() {
+fn explicit_tls_connector_builds_rustls_client_config() {
     assert!(matches!(
-        tls_connector(),
+        default_tls_connector(),
         Ok(tokio_tungstenite::Connector::Rustls(_))
     ));
-    assert!(!webpki_roots::TLS_SERVER_ROOTS.is_empty());
-    assert!(
-        webpki_roots::TLS_SERVER_ROOTS
-            .iter()
-            .any(|r| r.name_constraints.is_some())
+    #[cfg(all(feature = "native-roots", not(feature = "webpki-roots")))]
+    {
+        assert!(matches!(
+            build_root_cert_store(Vec::new()),
+            Err(WebSocketError::InvalidConfig(_))
+        ));
+    }
+    #[cfg(feature = "webpki-roots")]
+    {
+        assert!(
+            build_root_cert_store(
+                #[cfg(feature = "native-roots")]
+                Vec::new(),
+            )
+            .is_ok()
+        );
+        assert!(!webpki_roots::TLS_SERVER_ROOTS.is_empty());
+        assert!(
+            webpki_roots::TLS_SERVER_ROOTS
+                .iter()
+                .any(|r| r.name_constraints.is_some())
+        );
+    }
+}
+
+#[cfg(any(feature = "native-roots", feature = "webpki-roots"))]
+#[tokio::test]
+async fn connect_with_tls_config_rejects_plaintext_ws_scheme()
+-> Result<(), Box<dyn std::error::Error>> {
+    #[allow(deprecated)]
+    let config = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()?
+    .with_root_certificates(rustls::RootCertStore::empty())
+    .with_no_client_auth();
+    let res = WebSocketClientDriver::connect_with_tls_config(
+        "ws://127.0.0.1:9".to_string(),
+        Arc::new(config),
+        Vec::new(),
+        WebSocketConfig::default(),
+        &Handle::current(),
     );
+    assert!(matches!(res, Err(WebSocketError::InvalidConfig(_))));
+    Ok(())
+}
+
+#[cfg(not(any(feature = "native-roots", feature = "webpki-roots")))]
+#[tokio::test]
+async fn plaintext_only_build_rejects_wss_without_root_store_feature() {
+    let res = WebSocketClientDriver::connect(
+        "wss://127.0.0.1:9".to_string(),
+        Vec::new(),
+        WebSocketConfig::default(),
+        &Handle::current(),
+    );
+    assert!(matches!(res, Err(WebSocketError::InvalidConfig(_))));
 }
 
 #[tokio::test]

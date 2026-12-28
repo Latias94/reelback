@@ -1364,7 +1364,18 @@ fn transport_mux_round_robin_clock_quarantine_reentry_and_smoother_nan_guard() {
 
     let th = ReconcileThresholds::default();
     assert_eq!(
-        classify_reconcile_zone(true, true, 0.001, 0.002, 0.005, &th),
+        classify_reconcile_zone(
+            &reelback_core::ReconcileSample {
+                is_locally_owned: true,
+                local_sleeping: true,
+                authoritative_sleeping: true,
+                pos_err_m: 0.001,
+                rot_err_rad: 0.002,
+                lin_vel_err_mps: 0.005,
+                ang_vel_err_rad_s: 0.0
+            },
+            &th
+        ),
         ReconcileZone::SkipNoOp
     );
     let aoi = DualRadiusInterest::new(100, 110);
@@ -2192,10 +2203,10 @@ fn authoritative_transaction_restores_correct_boundary_and_rescues_failures() {
                 &mut host,
                 ScopeId::DEFAULT,
                 CompletedTick(0),
-                |_, b: &mut ToyBackend| {
+                reelback_core::patch_keeping_effects(|_, b: &mut ToyBackend| {
                     b.state = 10;
                     if fail_patch { Err("patch") } else { Ok(()) }
-                },
+                }),
                 &predictor,
                 &mut sink,
             )
@@ -2212,12 +2223,12 @@ fn authoritative_transaction_restores_correct_boundary_and_rescues_failures() {
             &mut host,
             ScopeId::DEFAULT,
             CompletedTick(0),
-            |tick: CompletedTick, b: &mut ToyBackend| {
+            reelback_core::patch_keeping_effects(|tick: CompletedTick, b: &mut ToyBackend| {
                 assert_eq!(tick.next_before(), Some(b.frame));
                 b.state = 10;
                 digest = b.state_digest()?;
                 Ok(())
-            },
+            }),
             &predictor,
             &mut sink,
         )
@@ -2403,11 +2414,11 @@ fn failed_authoritative_rescue_poison_is_sticky() {
             &mut host,
             ScopeId::DEFAULT,
             CompletedTick(0),
-            |_, b: &mut ToyBackend| {
+            reelback_core::patch_keeping_effects(|_, b: &mut ToyBackend| {
                 b.state = 500;
                 b.fail_rescue_restore = true;
                 Err("patch")
-            },
+            }),
             &RepeatLastInputPredictor,
             &mut NoopTelemetrySink,
         )
@@ -2478,10 +2489,10 @@ fn multi_scope_patches_are_unique_and_transactional_per_branch() {
             h,
             scope,
             CompletedTick(tick),
-            |_, w: &mut ToyBackend| {
+            reelback_core::patch_keeping_effects(|_, w: &mut ToyBackend| {
                 w.state += 5;
                 Ok(())
-            },
+            }),
             &RepeatLastInputPredictor,
             &mut NoopTelemetrySink,
         )
@@ -2560,10 +2571,10 @@ fn same_tick_patches_compose_and_input_replay_invalidates_later_patches() {
                 &mut host,
                 scope,
                 CompletedTick(1),
-                |_, w: &mut ToyBackend| {
+                reelback_core::patch_keeping_effects(|_, w: &mut ToyBackend| {
                     w.state += 10;
                     Ok(())
-                },
+                }),
                 &RepeatLastInputPredictor,
                 &mut NoopTelemetrySink,
             )
@@ -2577,7 +2588,7 @@ fn same_tick_patches_compose_and_input_replay_invalidates_later_patches() {
             &mut host,
             a,
             CompletedTick(2),
-            |_, _: &mut ToyBackend| Ok(()),
+            reelback_core::patch_keeping_effects(|_, _: &mut ToyBackend| Ok(())),
             &RepeatLastInputPredictor,
             &mut NoopTelemetrySink,
         )
@@ -3347,4 +3358,293 @@ fn rollback_before_dynamic_spawn_cancels_effects_until_both_scopes_confirm() {
         events.iter().map(|(_, v)| *v).collect::<Vec<_>>(),
         [2, 3, 4]
     );
+}
+
+#[test]
+fn closure_policy_decides_patched_tick_effects_only() {
+    use reelback_core::{SimulationPass, patch_clearing_effects, patch_keeping_effects};
+    for keep in [true, false] {
+        let mut host = ToyBackend::new();
+        let mut session = authoritative_session::<SimulationPass>(&mut host, 1);
+        for _ in 0..2 {
+            session.submit_local_input(1).unwrap();
+            session
+                .execute_advance_effectful(
+                    &mut host,
+                    &RepeatLastInputPredictor,
+                    &mut NoopTelemetrySink,
+                )
+                .unwrap();
+        }
+        let patch = |_: CompletedTick, host: &mut ToyBackend| {
+            host.state = 7;
+            Ok(())
+        };
+        let patch = if keep {
+            patch_keeping_effects(patch)
+        } else {
+            patch_clearing_effects(patch)
+        };
+        session
+            .execute_authoritative_reconcile_effectful(
+                &mut host,
+                ScopeId::DEFAULT,
+                CompletedTick(0),
+                patch,
+                &RepeatLastInputPredictor,
+                &mut NoopTelemetrySink,
+            )
+            .unwrap();
+        let emitted = session.effects_mut().drain_confirmed(CompletedTick(0));
+        assert_eq!(emitted.len(), usize::from(keep));
+        assert_eq!(session.effects().pending_len(), 1);
+    }
+}
+
+#[test]
+fn reconcile_pose_velocity_and_sleep_boundaries() {
+    use reelback_core::{PredictedEntityController, PredictedPose, ReconcileSample};
+    let t = ReconcileThresholds::default();
+    assert_eq!((t.hard_rollback_pos_m, t.hard_rollback_rot_rad), (0.1, 0.1));
+    assert_eq!(
+        (
+            t.deadband_pos_m,
+            t.deadband_rot_rad,
+            t.deadband_vel_mps,
+            t.deadband_ang_vel_rad_s
+        ),
+        (0.005, 0.01, 0.02, 0.02)
+    );
+    let base = ReconcileSample {
+        is_locally_owned: true,
+        local_sleeping: false,
+        authoritative_sleeping: false,
+        pos_err_m: 0.005,
+        rot_err_rad: 0.01,
+        lin_vel_err_mps: 0.02,
+        ang_vel_err_rad_s: 0.02,
+    };
+    for (sample, zone) in [
+        (base, ReconcileZone::SkipNoOp),
+        (
+            ReconcileSample {
+                ang_vel_err_rad_s: 0.021,
+                ..base
+            },
+            ReconcileZone::SoftReconcile,
+        ),
+        (
+            ReconcileSample {
+                authoritative_sleeping: true,
+                ..base
+            },
+            ReconcileZone::SoftReconcile,
+        ),
+        (
+            ReconcileSample {
+                pos_err_m: 0.1,
+                rot_err_rad: 0.1,
+                ..base
+            },
+            ReconcileZone::SoftReconcile,
+        ),
+        (
+            ReconcileSample {
+                pos_err_m: 0.101,
+                ..base
+            },
+            ReconcileZone::HardRollback,
+        ),
+        (
+            ReconcileSample {
+                pos_err_m: f32::NAN,
+                ..base
+            },
+            ReconcileZone::HardRollback,
+        ),
+        (
+            ReconcileSample {
+                rot_err_rad: f32::NEG_INFINITY,
+                ..base
+            },
+            ReconcileZone::HardRollback,
+        ),
+        (
+            ReconcileSample {
+                ang_vel_err_rad_s: f32::NAN,
+                ..base
+            },
+            ReconcileZone::HardRollback,
+        ),
+        (
+            ReconcileSample {
+                lin_vel_err_mps: f32::NEG_INFINITY,
+                ..base
+            },
+            ReconcileZone::HardRollback,
+        ),
+        (
+            ReconcileSample {
+                is_locally_owned: false,
+                authoritative_sleeping: true,
+                ..base
+            },
+            ReconcileZone::PredictiveInterpolate,
+        ),
+        (
+            ReconcileSample {
+                is_locally_owned: false,
+                local_sleeping: true,
+                ..base
+            },
+            ReconcileZone::SoftReconcile,
+        ),
+    ] {
+        assert_eq!(classify_reconcile_zone(&sample, &t), zone);
+    }
+    let c = PredictedEntityController::new(t, 0.1, 2.0);
+    let pose = PredictedPose {
+        position_m: [0.0; 3],
+        rotation_xyzw: [0., 0., 0., 1.],
+        linear_velocity_mps: [0.; 3],
+        angular_velocity_rps: [0.; 3],
+    };
+    assert_eq!(
+        c.classify(&pose, &pose, true, true).zone,
+        ReconcileZone::SkipNoOp
+    );
+    assert_eq!(
+        c.classify(&pose, &pose, true, false).zone,
+        ReconcileZone::SoftReconcile
+    );
+    let spin = PredictedPose {
+        angular_velocity_rps: [0.015, 0.015, 0.],
+        ..pose
+    };
+    assert_eq!(
+        c.classify(&spin, &pose, false, false).zone,
+        ReconcileZone::SoftReconcile
+    );
+    // Negative error magnitudes are invalid and MUST fail closed out of SkipNoOp / SoftReconcile.
+    for (sample, expected) in [
+        (
+            ReconcileSample {
+                pos_err_m: -0.001,
+                ..base
+            },
+            ReconcileZone::HardRollback,
+        ),
+        (
+            ReconcileSample {
+                rot_err_rad: -0.001,
+                ..base
+            },
+            ReconcileZone::HardRollback,
+        ),
+        (
+            ReconcileSample {
+                lin_vel_err_mps: -0.01,
+                ..base
+            },
+            ReconcileZone::HardRollback,
+        ),
+        (
+            ReconcileSample {
+                ang_vel_err_rad_s: -0.01,
+                ..base
+            },
+            ReconcileZone::HardRollback,
+        ),
+    ] {
+        assert_eq!(classify_reconcile_zone(&sample, &t), expected);
+    }
+}
+
+#[test]
+fn unit_effectful_backend_requires_explicit_effect_policy() {
+    use reelback_core::{
+        EffectfulBackend, StepContext, patch_clearing_effects, patch_keeping_effects,
+    };
+
+    struct UnitEffectBackend(ToyBackend);
+    impl RollbackBackend for UnitEffectBackend {
+        type Snapshot = ToySnap;
+        type Input = i32;
+        type Error = &'static str;
+        fn tick(&self) -> Result<BeforeFrame, Self::Error> {
+            self.0.tick()
+        }
+        fn capture(&mut self, slot: &mut Option<Self::Snapshot>) -> Result<(), Self::Error> {
+            self.0.capture(slot)
+        }
+        fn restore(&mut self, snapshot: &Self::Snapshot) -> Result<(), Self::Error> {
+            self.0.restore(snapshot)
+        }
+        fn step(&mut self, frame: BeforeFrame, inputs: &[Self::Input]) -> Result<(), Self::Error> {
+            self.0.step(frame, inputs)
+        }
+        fn state_digest(&self) -> Result<[u8; 32], Self::Error> {
+            self.0.state_digest()
+        }
+    }
+    impl EffectfulBackend<()> for UnitEffectBackend {
+        fn step_with_context(
+            &mut self,
+            frame: BeforeFrame,
+            inputs: &[Self::Input],
+            context: &mut StepContext<'_, ()>,
+        ) -> Result<(), Self::Error> {
+            self.0.step(frame, inputs)?;
+            context.emit(EntityKey::new(NetworkEntityId::new(1).unwrap(), 0), 0, ());
+            Ok(())
+        }
+    }
+
+    for keep in [true, false] {
+        let mut host = UnitEffectBackend(ToyBackend::new());
+        let mut session = RollbackSession::<ToySnap, i32, ()>::new(
+            RollbackConfig {
+                mode: SessionMode::AuthoritativeState,
+                player_count: 1,
+                local_player: 0,
+                max_prediction: 4,
+                max_input_delay: 0,
+                initial_input_delay: 0,
+                snapshot_capacity: 6,
+                input_capacity: 8,
+                settled_log_capacity: 16,
+                digest_interval: 1,
+                match_seed: 11,
+                desync_policy: DesyncPolicy::DetectAndReport,
+            },
+            0,
+        )
+        .unwrap();
+        session.initialize_from_host(&mut host).unwrap();
+        session.submit_local_input(1).unwrap();
+        session
+            .execute_advance_effectful(&mut host, &RepeatLastInputPredictor, &mut NoopTelemetrySink)
+            .unwrap();
+        let patch = |_: CompletedTick, b: &mut UnitEffectBackend| {
+            b.0.state = 99;
+            Ok(())
+        };
+        let wrapped = if keep {
+            patch_keeping_effects(patch)
+        } else {
+            patch_clearing_effects(patch)
+        };
+        session
+            .execute_authoritative_reconcile_effectful(
+                &mut host,
+                ScopeId::DEFAULT,
+                CompletedTick(0),
+                wrapped,
+                &RepeatLastInputPredictor,
+                &mut NoopTelemetrySink,
+            )
+            .unwrap();
+        let drained = session.effects_mut().drain_confirmed(CompletedTick(0));
+        assert_eq!(drained.len(), usize::from(keep));
+    }
 }

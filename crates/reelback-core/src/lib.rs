@@ -119,6 +119,11 @@ extern crate alloc;
 #[cfg(feature = "std")]
 extern crate std;
 
+pub mod bulk;
+pub use bulk::{
+    BULK_CHUNK_HEADER_BYTES, BulkChunkConfig, BulkChunkSender, BulkError, BulkReassembler,
+    CompletedBulkTransfer, encode_bulk_chunks,
+};
 pub mod diagnostics;
 pub mod fallback;
 pub mod identity;
@@ -171,34 +176,37 @@ pub use replication::{
     ConfirmationCutPart, ConfirmationCutTracker, DefaultAllowVetoPolicy, DualRadiusInterest,
     HistoryHandle, InterestDecision, InterestEvaluator, LagCompBackend, LagCompHit, LagCompQuery,
     LagCompRay, LagCompVetoDecision, LagCompVetoPolicy, MAX_RECORDS_PER_STATE_BATCH, PeerBaseline,
-    PeerReplicationState, PresentationSmoother, QuarantineEntry, QuarantineTable,
+    PeerReplicationState, PresentationSmoother, QuarantineEntry, QuarantineTable, ReconcileSample,
     ReconcileThresholds, ReconcileZone, ReplicationBridge, ReplicationError, ScopeEpochTracker,
     SentRecordMeta, ShadowSlot, ShadowTable, SpatialGridConfig, SpatialGridError,
     SpatialGridInterest, SpatialPos, classify_reconcile_zone, decay_analog_input_mode_b,
 };
 pub use rollback::{
-    AbortDisposition, AdvanceOutcome, AuthoritativeDigest, AuthoritativeEffects,
-    AuthoritativePatch, CheckpointAnchor, CheckpointDelayPolicy, ChecksumBasis,
-    ConfirmedEffectQueue, DesyncPolicy, DeterminismDiagnostics, DigestVerifyOutcome,
-    EffectfulBackend, InputBundleLimits, InputPredictor, InputQueue, InsertInputOutcome,
-    MissingConfirmedInput, NonDestructiveOutcome, NonDestructiveReconcile, PeerInputAckState,
-    PortableCheckpoint, ReconcileKinematics, ReconcileOutcome, RemoteDigestSample,
-    RemoteInputError, RepeatLastInputPredictor, RescueFailure, RollbackAbort, RollbackAbortReason,
-    RollbackBackend, RollbackConfig, RollbackSession, SessionConfigError, SessionError,
-    SessionMode, SessionStatus, SettledPrefixEntry, SettledPrefixLog, SimulationPass, SnapshotRing,
-    StepContext, SubmitInputError, first_divergent_stage, pack_adaptive_input_bundle,
-    pack_adaptive_input_bundle_into,
+    AbortDisposition, AdvanceOutcome, AuthoritativeDigest, AuthoritativeEffectPolicy,
+    AuthoritativeEffects, AuthoritativePatch, CheckpointAnchor, CheckpointDelayPolicy,
+    ChecksumBasis, ClosureAuthoritativePatch, ConfirmedEffectQueue, DesyncPolicy,
+    DeterminismDiagnostics, DigestVerifyOutcome, EffectfulBackend, InputBundleLimits,
+    InputPredictor, InputQueue, InsertInputOutcome, MissingConfirmedInput, NonDestructiveOutcome,
+    NonDestructiveReconcile, PeerInputAckState, PortableCheckpoint, ReconcileKinematics,
+    ReconcileOutcome, RemoteDigestSample, RemoteInputError, RepeatLastInputPredictor,
+    RescueFailure, RollbackAbort, RollbackAbortReason, RollbackBackend, RollbackConfig,
+    RollbackSession, SessionConfigError, SessionError, SessionMode, SessionStatus,
+    SettledPrefixEntry, SettledPrefixLog, SimulationPass, SnapshotRing, StepContext,
+    SubmitInputError, first_divergent_stage, pack_adaptive_input_bundle,
+    pack_adaptive_input_bundle_into, patch_clearing_effects, patch_keeping_effects,
 };
 pub use room::{
     AppMessage, AppMessageError, ClientEventRef, ClientRoom, ClientRoomConfig, ClientRoomEvent,
-    ComponentUpdate, CorrectionOutcome, CorrectionPlan, DUPLICATE_PEER_DISCONNECT_CODE,
-    EgressBudgetConfig, EgressBudgetStatus, InputAckPolicy, InputIngestOutcome, PeerInputBuffer,
-    PeerInputBufferConfig, PeerStage, PredictedCorrectionResult, PredictedEntityController,
-    PredictedPose, SCHEMA_MISMATCH_DISCONNECT_CODE, ServerRoom, ServerRoomConfig, ServerRoomEvent,
-    SyncTier, WIRE_TAG_APP_MESSAGE, WIRE_TAG_CLIENT_IN_GAME, WIRE_TAG_CLIENT_INPUT,
-    WIRE_TAG_CLIENT_INPUT_BUNDLE, WIRE_TAG_CLOCK_PING, WIRE_TAG_CLOCK_PONG, WIRE_TAG_FAST_ACK,
-    WIRE_TAG_SCOPE_ACK, WIRE_TAG_SCOPE_LIFECYCLE, WIRE_TAG_SERVER_IN_GAME_ACK,
-    WIRE_TAG_SERVER_INPUT_ACK, WIRE_TAG_STATE_BATCH_WITH_INPUT_ACK, decode_typed_app_message,
+    ComponentUpdate, ConfirmationCut, ConfirmationCutEntry, CorrectionOutcome, CorrectionPlan,
+    DUPLICATE_PEER_DISCONNECT_CODE, EgressBudgetConfig, EgressBudgetStatus, InputAckPolicy,
+    InputIngestOutcome, PeerInputBuffer, PeerInputBufferConfig, PeerStage,
+    PredictedCorrectionResult, PredictedEntityController, PredictedPose,
+    SCHEMA_MISMATCH_DISCONNECT_CODE, ServerRoom, ServerRoomConfig, ServerRoomEvent, SyncTier,
+    WIRE_TAG_APP_MESSAGE, WIRE_TAG_CLIENT_IN_GAME, WIRE_TAG_CLIENT_INPUT,
+    WIRE_TAG_CLIENT_INPUT_BUNDLE, WIRE_TAG_CLOCK_PING, WIRE_TAG_CLOCK_PONG,
+    WIRE_TAG_CONFIRMATION_CUT, WIRE_TAG_FAST_ACK, WIRE_TAG_SCOPE_ACK, WIRE_TAG_SCOPE_EPOCH,
+    WIRE_TAG_SCOPE_LIFECYCLE, WIRE_TAG_SERVER_IN_GAME_ACK, WIRE_TAG_SERVER_INPUT_ACK,
+    WIRE_TAG_STATE_BATCH_WITH_INPUT_ACK, decode_typed_app_message,
 };
 pub use timeline::{
     BeforeFrame, ClockDilationController, CompletedTick, InputDelayController, RttEstimator,

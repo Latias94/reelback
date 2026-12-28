@@ -29,9 +29,10 @@ const GOLDEN_TICKS: u64 = 180;
 const GOLDEN_MATCH_SEED: u64 = 0x5245_454C_474F_4C44;
 
 // Pinned cross-architecture 256-bit BLAKE3 digest for `baryx 0.5.0` + `verim 0.4.1`
+// with composite `adapter_metadata_digest` folded into `RollbackBackend::state_digest`
 // (verified on Windows x86_64 MSVC, macOS ARM64, and wasm32-unknown-unknown).
 const PINNED_GOLDEN_DIGEST_HEX: Option<&str> =
-    Some("baee0026cb4277caf5ba03925a49402aa01d8eba17b1d3415fcd1db6f2aacce7");
+    Some("435606cd9321c2c1269d1ef6764bf9018cd7a76606df0cd9b1ef1aa8213c1697");
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 struct GoldenInput {

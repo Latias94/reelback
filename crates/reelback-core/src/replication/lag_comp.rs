@@ -12,6 +12,8 @@ pub struct ReconcileThresholds {
     pub deadband_rot_rad: f32,
     /// Linear velocity deadband in m/s.
     pub deadband_vel_mps: f32,
+    /// Angular velocity deadband in radians per second.
+    pub deadband_ang_vel_rad_s: f32,
     /// Position threshold above which soft reconcile escalates to hard rollback.
     pub hard_rollback_pos_m: f32,
     /// Rotation threshold above which soft reconcile escalates to hard rollback.
@@ -26,8 +28,9 @@ impl Default for ReconcileThresholds {
             deadband_pos_m: 0.005,
             deadband_rot_rad: 0.01,
             deadband_vel_mps: 0.02,
-            hard_rollback_pos_m: 0.25,
-            hard_rollback_rot_rad: 0.35,
+            deadband_ang_vel_rad_s: 0.02,
+            hard_rollback_pos_m: 0.1,
+            hard_rollback_rot_rad: 0.1,
             supports_non_destructive: true,
         }
     }
@@ -46,30 +49,56 @@ pub enum ReconcileZone {
     PredictiveInterpolate,
 }
 
-/// Classifies a Mode B entity divergence into the appropriate 3-zone reconciliation action.
+/// Ownership, sleep flags and error magnitudes for one entity at one tick.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ReconcileSample {
+    /// Whether the local host predicts this entity as its own.
+    pub is_locally_owned: bool,
+    /// Sleep flag on the predicted body.
+    pub local_sleeping: bool,
+    /// Sleep flag on the authoritative body.
+    pub authoritative_sleeping: bool,
+    /// Position error in meters.
+    pub pos_err_m: f32,
+    /// Orientation error in radians.
+    pub rot_err_rad: f32,
+    /// Linear velocity error in meters per second.
+    pub lin_vel_err_mps: f32,
+    /// Angular velocity error in radians per second.
+    pub ang_vel_err_rad_s: f32,
+}
+
+/// Classifies a Mode B divergence. Only finite non-negative errors and matching sleep flags can
+/// skip writes.
 #[must_use]
 pub fn classify_reconcile_zone(
-    is_locally_owned: bool,
-    is_sleeping: bool,
-    pos_err_m: f32,
-    rot_err_rad: f32,
-    vel_err_mps: f32,
+    sample: &ReconcileSample,
     thresholds: &ReconcileThresholds,
 ) -> ReconcileZone {
-    if pos_err_m <= thresholds.deadband_pos_m
-        && rot_err_rad <= thresholds.deadband_rot_rad
-        && vel_err_mps <= thresholds.deadband_vel_mps
+    let valid_pose = sample.pos_err_m.is_finite()
+        && sample.pos_err_m >= 0.0
+        && sample.rot_err_rad.is_finite()
+        && sample.rot_err_rad >= 0.0;
+    let valid_vel = sample.lin_vel_err_mps.is_finite()
+        && sample.lin_vel_err_mps >= 0.0
+        && sample.ang_vel_err_rad_s.is_finite()
+        && sample.ang_vel_err_rad_s >= 0.0;
+    if sample.local_sleeping == sample.authoritative_sleeping
+        && valid_pose
+        && valid_vel
+        && sample.pos_err_m <= thresholds.deadband_pos_m
+        && sample.rot_err_rad <= thresholds.deadband_rot_rad
+        && sample.lin_vel_err_mps <= thresholds.deadband_vel_mps
+        && sample.ang_vel_err_rad_s <= thresholds.deadband_ang_vel_rad_s
     {
-        return ReconcileZone::SkipNoOp;
-    }
-
-    if !is_locally_owned && !is_sleeping {
-        return ReconcileZone::PredictiveInterpolate;
-    }
-
-    if thresholds.supports_non_destructive
-        && pos_err_m <= thresholds.hard_rollback_pos_m
-        && rot_err_rad <= thresholds.hard_rollback_rot_rad
+        ReconcileZone::SkipNoOp
+    } else if !sample.is_locally_owned && !sample.local_sleeping {
+        ReconcileZone::PredictiveInterpolate
+    } else if thresholds.supports_non_destructive
+        && valid_pose
+        && valid_vel
+        && sample.pos_err_m <= thresholds.hard_rollback_pos_m
+        && sample.rot_err_rad <= thresholds.hard_rollback_rot_rad
     {
         ReconcileZone::SoftReconcile
     } else {

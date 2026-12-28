@@ -1,0 +1,675 @@
+use super::*;
+use reelback_core::{
+    BeforeFrame, ConfirmationCut, DriverKey, ReplicationBridge, ScopeId, WIRE_TAG_CONFIRMATION_CUT,
+    WIRE_TAG_SCOPE_EPOCH,
+};
+
+const SID: SessionId = SessionId::new(1, 1);
+const SCOPE: ScopeId = ScopeId(7);
+fn driver() -> ScriptedRoomDriver {
+    let mut d = ScriptedRoomDriver {
+        caps: test_caps(UnreliableCapability::ReliableFallback),
+        ..Default::default()
+    };
+    d.inbound.push_back(TransportEvent::Connected {
+        session: SID,
+        peer_id: Some(PeerId(12)),
+        capabilities: d.caps,
+        limits: d.limits,
+    });
+    d
+}
+fn message(lane: Lane, payload: Vec<u8>) -> TransportEvent {
+    TransportEvent::Message(InboundMessage {
+        session: SID,
+        lane,
+        received_at: Timestamp::ZERO,
+        payload,
+    })
+}
+fn server(mtu: usize) -> (ServerRoom, DriverKey<ScriptedRoomDriver>, ComponentId) {
+    let (schemas, id) = make_schema_table();
+    let mut hello = vec![WIRE_TAG_CLIENT_IN_GAME];
+    hello.extend(schemas.fingerprint().0);
+    let mut s = ServerRoom::new(
+        schemas,
+        ServerRoomConfig {
+            max_datagram_bytes: mtu,
+            ..Default::default()
+        },
+    );
+    let key = s.mount_driver(driver());
+    let _ = s.poll(Timestamp::ZERO, PollBudget::default(), &mut vec![]);
+    assert_eq!(s.bump_scope_epoch(SID, SCOPE), Err(SendError::NotConnected));
+    assert_eq!(
+        s.send_confirmation_cut(SID, SCOPE, CompletedTick(1), &[]),
+        Err(ReplicationError::Send(SendError::NotConnected))
+    );
+    s.mux_mut()
+        .driver_mut(key)
+        .unwrap()
+        .inbound
+        .push_back(message(Lane::ReliableOrdered, hello));
+    let _ = s.poll(Timestamp::ZERO, PollBudget::default(), &mut vec![]);
+    assert_eq!(s.in_game_peer_count(), 1);
+    for n in 1..=3 {
+        s.upsert_component(
+            entity(n, 3),
+            id,
+            CompletedTick(1),
+            &pack_words([0.; 3], n as u32, 77),
+            false,
+        )
+        .unwrap();
+    }
+    (s, key, id)
+}
+fn client(budget: DecodeBudget) -> ClientRoom<ScriptedRoomDriver> {
+    let mut c = ClientRoom::new(
+        driver(),
+        make_schema_table().0,
+        ClientRoomConfig {
+            decode_budget: budget,
+            ..Default::default()
+        },
+    );
+    let _ = c.poll(Timestamp::ZERO, PollBudget::default(), &mut vec![]);
+    c.signal_in_game().unwrap();
+    c.driver_mut().inbound.push_back(message(
+        Lane::ReliableOrdered,
+        vec![WIRE_TAG_SERVER_IN_GAME_ACK],
+    ));
+    let _ = c.poll(Timestamp::ZERO, PollBudget::default(), &mut vec![]);
+    assert_eq!(c.stage(), PeerStage::InGame);
+    c
+}
+fn deliver(c: &mut ClientRoom<ScriptedRoomDriver>, m: &OutboundMessage) -> Vec<ConfirmationCut> {
+    c.driver_mut()
+        .inbound
+        .push_back(message(m.lane, m.payload.clone()));
+    let mut events = vec![];
+    let _ = c.poll(Timestamp::ZERO, PollBudget::default(), &mut events);
+    events
+        .into_iter()
+        .filter_map(|e| {
+            if let ClientRoomEvent::ConfirmationCutReady(cut) = e {
+                Some(cut)
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+#[derive(Default)]
+struct Bridge(Vec<(EntityKey, ComponentId, CompletedTick, ViewMask, Vec<u32>)>);
+impl ReplicationBridge for Bridge {
+    type Error = ();
+    fn export_component_words(
+        &self,
+        _: EntityKey,
+        _: ComponentId,
+        _: &mut [u32],
+    ) -> Result<bool, ()> {
+        Err(())
+    }
+    fn apply_component_words(
+        &mut self,
+        e: EntityKey,
+        c: ComponentId,
+        t: CompletedTick,
+        v: ViewMask,
+        w: &[u32],
+    ) -> Result<(), ()> {
+        self.0.push((e, c, t, v, w.to_vec()));
+        Ok(())
+    }
+}
+
+#[test]
+fn ordered_epoch_releases_newest_complete_cut_in_part_order_and_rewind_drops_suffix() {
+    let (mut s, key, id) = server(72);
+    let mut c = client(DecodeBudget::default());
+    s.mux_mut().driver_mut(key).unwrap().fail_reliable_with = Some(SendError::WouldBlock);
+    assert_eq!(s.bump_scope_epoch(SID, SCOPE), Err(SendError::WouldBlock));
+    assert_eq!(s.peer_scope_epoch(SID, SCOPE), Some(0));
+    s.mux_mut().driver_mut(key).unwrap().fail_reliable_with = None;
+    assert_eq!(s.bump_scope_epoch(SID, SCOPE), Ok(1));
+    let entries = [
+        (entity(3, 3), id, ViewMask::OWNER),
+        (entity(2, 3), id, ViewMask::PUBLIC),
+        (entity(1, 3), id, ViewMask::ALL),
+    ];
+    for tick in 1..=2 {
+        assert_eq!(
+            s.send_confirmation_cut(SID, SCOPE, CompletedTick(tick), &entries),
+            Ok(3)
+        );
+    }
+    let frames: Vec<_> = s
+        .mux_mut()
+        .driver_mut(key)
+        .unwrap()
+        .staged_outbound
+        .drain(..)
+        .map(|(_, m)| m)
+        .collect();
+    assert_eq!(frames.len(), 7);
+    let epoch = &frames[0];
+    assert_eq!(epoch.lane, Lane::ReliableOrdered);
+    assert_eq!(
+        epoch.payload,
+        [WIRE_TAG_SCOPE_EPOCH, 7, 0, 0, 0, 1, 0, 0, 0]
+    );
+    for i in [1, 6, 5, 5, 4] {
+        let m = &frames[i];
+        assert!(m.payload.len() <= 72 && !m.is_replaceable_snapshot);
+        assert_eq!(m.payload[0], WIRE_TAG_CONFIRMATION_CUT);
+        assert_eq!(m.lane, Lane::UnreliableFast);
+        assert!(deliver(&mut c, m).is_empty());
+    }
+    assert_eq!(c.confirmation_cut_tracker().pending_len(), 2);
+    let mut bad_epoch = epoch.clone();
+    bad_epoch.payload.push(0);
+    assert!(deliver(&mut c, &bad_epoch).is_empty());
+    assert_eq!(c.scope_epochs().epoch(SCOPE), 0);
+    let cuts = deliver(&mut c, epoch);
+    assert_eq!(cuts.len(), 1);
+    let cut = &cuts[0];
+    assert_eq!(
+        (cut.tick, cut.scope, cut.required_structural_epoch),
+        (CompletedTick(2), SCOPE, 1)
+    );
+    assert_eq!(c.confirmation_cut_tracker().pending_len(), 0);
+    assert_eq!(cut.entries.len(), 3);
+    let mut bridge = Bridge::default();
+    for e in &cut.entries {
+        e.apply_to_bridge(cut.tick, &mut bridge).unwrap();
+    }
+    for (i, &(e, component, view)) in entries.iter().enumerate() {
+        let mut words = pack_words_full([0.; 3], 0, 0, 0);
+        if view.intersects(ViewMask::PUBLIC) {
+            words[6] = 3 - i as u32;
+        }
+        if view.intersects(ViewMask::OWNER) {
+            words[7] = 77;
+        }
+        if view.intersects(ViewMask::PREDICTED) {
+            words[8] = 50;
+        }
+        assert_eq!(bridge.0[i], (e, component, cut.tick, view, words.to_vec()));
+    }
+    for f in &frames {
+        assert!(deliver(&mut c, f).is_empty());
+    }
+    c.rewind_confirmation_cuts(BeforeFrame(2));
+    assert_eq!(
+        c.confirmation_cut_tracker().materialized_tick(SCOPE),
+        Some(CompletedTick(1))
+    );
+    assert!(deliver(&mut c, &frames[4]).is_empty());
+    c.rewind_confirmation_cuts(BeforeFrame(2));
+    for i in [6, 5] {
+        assert!(deliver(&mut c, &frames[i]).is_empty());
+    }
+    assert_eq!(deliver(&mut c, &frames[4]), cuts);
+}
+
+#[test]
+fn cut_preflight_has_no_partial_writes_and_empty_cut_round_trips() {
+    let (mut s, key, id) = server(50);
+    let small = (entity(1, 3), id, ViewMask::OWNER);
+    let tick = CompletedTick(9);
+    for (bad, err) in [
+        (
+            (small.0, id, ViewMask::ALL),
+            ReplicationError::Encode(EncodeError::BufferFull),
+        ),
+        (
+            (small.0, id, ViewMask(128)),
+            ReplicationError::Encode(EncodeError::InvalidSchema),
+        ),
+        (
+            (small.0, ComponentId(123), small.2),
+            ReplicationError::UnknownSchema(ComponentId(123)),
+        ),
+        (
+            (entity(4, 3), id, small.2),
+            ReplicationError::MissingShadowEntry,
+        ),
+    ] {
+        assert_eq!(
+            s.send_confirmation_cut(SID, SCOPE, tick, &[small, bad]),
+            Err(err)
+        );
+    }
+    assert_eq!(
+        s.send_confirmation_cut(SID, SCOPE, tick, &[small; 66]),
+        Err(ReplicationError::BatchTooLarge { actual: 66 })
+    );
+    let d = s.mux_mut().driver_mut(key).unwrap();
+    assert!(d.staged_outbound.is_empty());
+    d.fail_fast_with = Some(SendError::WouldBlock);
+    assert_eq!(
+        s.send_confirmation_cut(SID, SCOPE, tick, &[]),
+        Err(ReplicationError::Send(SendError::WouldBlock))
+    );
+    s.mux_mut().driver_mut(key).unwrap().fail_fast_with = None;
+    assert_eq!(s.send_confirmation_cut(SID, SCOPE, tick, &[]), Ok(1));
+    let (_, frame) = s
+        .mux_mut()
+        .driver_mut(key)
+        .unwrap()
+        .staged_outbound
+        .pop()
+        .unwrap();
+    assert_eq!(frame.payload.len(), 25);
+    assert_eq!(
+        deliver(&mut client(DecodeBudget::default()), &frame),
+        [ConfirmationCut {
+            scope: SCOPE,
+            tick,
+            required_structural_epoch: 0,
+            entries: vec![]
+        }]
+    );
+}
+
+#[test]
+fn bad_header_padding_trailing_and_decode_budgets_never_credit_a_part() {
+    let (mut s, key, id) = server(100);
+    let entry = (entity(2, 3), id, ViewMask::OWNER);
+    assert_eq!(
+        s.send_confirmation_cut(SID, SCOPE, CompletedTick(5), &[entry; 2]),
+        Ok(1)
+    );
+    let (_, frame) = s
+        .mux_mut()
+        .driver_mut(key)
+        .unwrap()
+        .staged_outbound
+        .pop()
+        .unwrap();
+    for budget in [
+        DecodeBudget {
+            max_datagram_bytes: frame.payload.len() - 1,
+            ..Default::default()
+        },
+        DecodeBudget {
+            max_records_per_packet: 1,
+            ..Default::default()
+        },
+        DecodeBudget {
+            max_work_units: 1,
+            ..Default::default()
+        },
+        DecodeBudget {
+            max_messages_per_packet: 0,
+            ..Default::default()
+        },
+    ] {
+        let mut c = client(budget);
+        assert!(deliver(&mut c, &frame).is_empty());
+        assert_eq!(c.confirmation_cut_tracker().pending_len(), 0);
+    }
+    let mut c = client(DecodeBudget::default());
+    for (index, value) in [
+        (17, 0),
+        (21, 1),
+        (22, 0),
+        (22, 65),
+        (23, 1),
+        (45, 128),
+        (46, 1),
+        (49, 128),
+    ] {
+        let mut bad = frame.clone();
+        bad.payload[index] = value;
+        assert!(deliver(&mut c, &bad).is_empty());
+    }
+    let mut bad = frame.clone();
+    bad.payload.push(0);
+    assert!(deliver(&mut c, &bad).is_empty());
+    assert_eq!(c.confirmation_cut_tracker().pending_len(), 0);
+    assert_eq!(deliver(&mut c, &frame)[0].entries.len(), 2);
+}
+
+#[test]
+fn evicted_parts_release_payload_budget_and_disconnect_resets_tracking() {
+    let (mut s, key, id) = server(1200);
+    let part = (entity(1, 3), id, ViewMask::OWNER);
+    assert_eq!(
+        s.send_confirmation_cut(SID, SCOPE, CompletedTick(1), &[part; 48]),
+        Ok(2)
+    );
+    let mut frame = s
+        .mux_mut()
+        .driver_mut(key)
+        .unwrap()
+        .staged_outbound
+        .remove(0)
+        .1;
+    let mut c = client(DecodeBudget::default());
+    // More than 2 MiB of cumulative traffic, with at most 32 incomplete ticks per scope.
+    for n in 0..2000u64 {
+        frame.payload[5..13].copy_from_slice(&n.to_le_bytes());
+        assert!(deliver(&mut c, &frame).is_empty());
+    }
+    assert_eq!(c.confirmation_cut_tracker().pending_len(), 32);
+    frame.payload[21] = 1;
+    assert_eq!(deliver(&mut c, &frame)[0].tick, CompletedTick(1999));
+    assert_eq!(c.confirmation_cut_tracker().pending_len(), 0);
+    frame.payload[21] = 0;
+    for scope in 100..700u32 {
+        frame.payload[1..5].copy_from_slice(&scope.to_le_bytes());
+        assert!(deliver(&mut c, &frame).is_empty());
+    }
+    let pending = c.confirmation_cut_tracker().pending_len();
+    assert!(pending > 0 && pending < 600);
+    c.rewind_confirmation_cuts(BeforeFrame(1999));
+    assert!(deliver(&mut c, &frame).is_empty());
+    assert_eq!(c.confirmation_cut_tracker().pending_len(), 1);
+    let epoch =
+        OutboundMessage::reliable_ordered(vec![WIRE_TAG_SCOPE_EPOCH, 7, 0, 0, 0, 1, 0, 0, 0]);
+    assert!(deliver(&mut c, &epoch).is_empty());
+    assert_eq!(c.scope_epochs().epoch(SCOPE), 1);
+    c.driver_mut()
+        .inbound
+        .push_back(TransportEvent::Disconnected {
+            session: SID,
+            reason: DisconnectReason::LocalClose(0),
+        });
+    let _ = c.poll(Timestamp::ZERO, PollBudget::default(), &mut vec![]);
+    assert_eq!(c.scope_epochs().epoch(SCOPE), 0);
+    assert_eq!(c.confirmation_cut_tracker().pending_len(), 0);
+    assert_eq!(c.confirmation_cut_tracker().materialized_tick(SCOPE), None);
+}
+
+#[test]
+fn sixty_four_parts_wait_for_every_bit_including_the_highest() {
+    let (mut s, key, id) = server(50);
+    let entries = [(entity(1, 3), id, ViewMask::OWNER); 64];
+    assert_eq!(
+        s.send_confirmation_cut(SID, SCOPE, CompletedTick(7), &entries),
+        Ok(64)
+    );
+    let mut c = client(DecodeBudget::default());
+    let packets = &s.mux_mut().driver_mut(key).unwrap().staged_outbound;
+    let ((_, last), others) = packets.split_last().unwrap();
+    for (_, m) in others {
+        assert!(deliver(&mut c, m).is_empty());
+    }
+    assert_eq!(deliver(&mut c, last)[0].entries.len(), 64);
+}
+
+#[test]
+fn cut_gen_prevents_mixing_parts_across_mtu_changed_retry() {
+    let (mut s, key, id) = server(1200);
+    // Upsert a 4th OWNER entity (25 B/record):
+    // - Attempt 1 at MTU=100 -> 2 parts: [e1, e2, e3] and [e4] (cut_gen = 1).
+    // - Attempt 2 at MTU=75  -> ALSO 2 parts: [e1, e2] and [e3, e4] (cut_gen = 2).
+    s.upsert_component(
+        entity(4, 3),
+        id,
+        CompletedTick(1),
+        &pack_words([0.; 3], 4, 77),
+        false,
+    )
+    .unwrap();
+    let entries = [
+        (entity(1, 3), id, ViewMask::OWNER),
+        (entity(2, 3), id, ViewMask::OWNER),
+        (entity(3, 3), id, ViewMask::OWNER),
+        (entity(4, 3), id, ViewMask::OWNER),
+    ];
+    // Attempt 1: MTU = 100 -> 2 parts: [e1, e2, e3] and [e4] (cut_gen = 1).
+    s.mux_mut()
+        .driver_mut(key)
+        .unwrap()
+        .inbound
+        .push_back(TransportEvent::PayloadLimitsChanged {
+            session: SID,
+            limits: PayloadLimits {
+                max_unreliable_payload: 100,
+                ..Default::default()
+            },
+        });
+    let _ = s.poll(Timestamp::ZERO, PollBudget::default(), &mut vec![]);
+    assert_eq!(
+        s.send_confirmation_cut(SID, SCOPE, CompletedTick(3), &entries),
+        Ok(2)
+    );
+    let gen1: Vec<_> = s
+        .mux_mut()
+        .driver_mut(key)
+        .unwrap()
+        .staged_outbound
+        .drain(..)
+        .map(|(_, m)| m)
+        .collect();
+    assert_eq!(gen1.len(), 2);
+
+    // Attempt 2: MTU = 75 -> ALSO 2 parts: [e1, e2] and [e3, e4] (cut_gen = 2).
+    s.mux_mut()
+        .driver_mut(key)
+        .unwrap()
+        .inbound
+        .push_back(TransportEvent::PayloadLimitsChanged {
+            session: SID,
+            limits: PayloadLimits {
+                max_unreliable_payload: 75,
+                ..Default::default()
+            },
+        });
+    let _ = s.poll(Timestamp::ZERO, PollBudget::default(), &mut vec![]);
+    assert_eq!(
+        s.send_confirmation_cut(SID, SCOPE, CompletedTick(3), &entries),
+        Ok(2)
+    );
+    let gen2: Vec<_> = s
+        .mux_mut()
+        .driver_mut(key)
+        .unwrap()
+        .staged_outbound
+        .drain(..)
+        .map(|(_, m)| m)
+        .collect();
+    assert_eq!(gen2.len(), 2);
+
+    let mut c = client(DecodeBudget::default());
+    // Receive part 1 of gen1 ([e4]), then part 0 of gen2 ([e1, e2]): MUST NOT mix into [e1, e2, e4]!
+    assert!(deliver(&mut c, &gen1[1]).is_empty());
+    assert!(deliver(&mut c, &gen2[0]).is_empty());
+    // Delayed stale part 0 of gen1 arrives after gen2 started: MUST be ignored!
+    assert!(deliver(&mut c, &gen1[0]).is_empty());
+    // Part 1 of gen2 completes the full 4-entry cut cleanly!
+    let cuts = deliver(&mut c, &gen2[1]);
+    assert_eq!(cuts.len(), 1);
+    assert_eq!(cuts[0].entries.len(), 4);
+    assert_eq!(
+        cuts[0]
+            .entries
+            .iter()
+            .map(|e| e.entity.network_id.get())
+            .collect::<Vec<_>>(),
+        vec![1, 2, 3, 4]
+    );
+}
+
+#[test]
+fn entering_client_buffers_early_cuts_and_loading_drops_them() {
+    let (mut s, key, id) = server(1200);
+    let entries = [(entity(1, 3), id, ViewMask::OWNER)];
+    assert_eq!(
+        s.send_confirmation_cut(SID, SCOPE, CompletedTick(1), &entries),
+        Ok(1)
+    );
+    let (_, cut_msg) = s
+        .mux_mut()
+        .driver_mut(key)
+        .unwrap()
+        .staged_outbound
+        .pop()
+        .unwrap();
+
+    let mut c = ClientRoom::new(driver(), make_schema_table().0, ClientRoomConfig::default());
+    let _ = c.poll(Timestamp::ZERO, PollBudget::default(), &mut vec![]);
+    assert_eq!(c.stage(), PeerStage::Loading);
+
+    // During Loading, cut must be ignored completely (not buffered or materialized).
+    assert!(deliver(&mut c, &cut_msg).is_empty());
+    assert_eq!(c.confirmation_cut_tracker().materialized_tick(SCOPE), None);
+
+    // Move to Entering: cut arriving ahead of InGameAck must be buffered and emitted strictly AFTER InGameConfirmed.
+    c.signal_in_game().unwrap();
+    assert_eq!(c.stage(), PeerStage::Entering);
+    assert!(deliver(&mut c, &cut_msg).is_empty());
+    assert_eq!(c.confirmation_cut_tracker().materialized_tick(SCOPE), None);
+
+    c.driver_mut().inbound.push_back(message(
+        Lane::ReliableOrdered,
+        vec![WIRE_TAG_SERVER_IN_GAME_ACK],
+    ));
+    let mut events = vec![];
+    let _ = c.poll(Timestamp::ZERO, PollBudget::default(), &mut events);
+    assert_eq!(c.stage(), PeerStage::InGame);
+    assert!(matches!(
+        events.first(),
+        Some(ClientRoomEvent::InGameConfirmed)
+    ));
+    let cuts: Vec<_> = events
+        .into_iter()
+        .filter_map(|e| match e {
+            ClientRoomEvent::ConfirmationCutReady(cut) => Some(cut),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(cuts.len(), 1);
+    assert_eq!(cuts[0].tick, CompletedTick(1));
+    assert_eq!(
+        c.confirmation_cut_tracker().materialized_tick(SCOPE),
+        Some(CompletedTick(1))
+    );
+}
+
+#[test]
+fn server_fences_scope_epoch_and_cuts_against_unsent_or_unacked_lifecycle() {
+    let (mut s, key, id) = server(1200);
+    let e1 = entity(1, 3);
+    // Block Lane 2 during broadcast_tick so Spawn for e1 enters PendingSpawn but remains UNSENT.
+    s.mux_mut().driver_mut(key).unwrap().fail_reliable_with = Some(SendError::WouldBlock);
+    let _ = s
+        .broadcast_tick(
+            CompletedTick(1),
+            Timestamp::ZERO,
+            |_sid, _peer, visible, _cands| {
+                visible.push((e1, ViewMask::OWNER));
+            },
+            &mut NoopTelemetrySink,
+        )
+        .unwrap();
+    // Unsent lifecycle command MUST block bump_scope_epoch (prevents epoch overtaking spawn)
+    // and MUST block send_confirmation_cut referencing e1.
+    assert_eq!(s.bump_scope_epoch(SID, SCOPE), Err(SendError::WouldBlock));
+    assert_eq!(
+        s.send_confirmation_cut(SID, SCOPE, CompletedTick(1), &[(e1, id, ViewMask::OWNER)]),
+        Err(ReplicationError::Send(SendError::WouldBlock))
+    );
+
+    // Unblock Lane 2 and flush Spawn on Lane 2 (still PendingSpawn awaiting ScopeAck).
+    s.mux_mut().driver_mut(key).unwrap().fail_reliable_with = None;
+    let _ = s
+        .broadcast_tick(
+            CompletedTick(2),
+            Timestamp::from_millis(16),
+            |_sid, _peer, visible, _cands| {
+                visible.push((e1, ViewMask::OWNER));
+            },
+            &mut NoopTelemetrySink,
+        )
+        .unwrap();
+    // Now Spawn IS queued on Lane 2 ahead of us -> bump_scope_epoch succeeds!
+    assert_eq!(s.bump_scope_epoch(SID, SCOPE), Ok(1));
+    // Under default `require_spawn_ack_before_state = true`, cut still waits for ScopeAck!
+    assert_eq!(
+        s.send_confirmation_cut(SID, SCOPE, CompletedTick(2), &[(e1, id, ViewMask::OWNER)]),
+        Err(ReplicationError::Send(SendError::WouldBlock))
+    );
+
+    // Deliver Spawn to client and return ScopeAck -> e1 becomes Active -> cut succeeds!
+    let mut c = client(DecodeBudget::default());
+    let server_driver = s.mux_mut().driver_mut(key).unwrap();
+    let server_msgs: Vec<_> = server_driver
+        .flushed_outbound
+        .drain(..)
+        .chain(server_driver.staged_outbound.drain(..))
+        .map(|(_, m)| m)
+        .collect();
+    for m in &server_msgs {
+        c.driver_mut()
+            .inbound
+            .push_back(message(m.lane, m.payload.clone()));
+    }
+    let _ = c.poll(
+        Timestamp::from_millis(16),
+        PollBudget::default(),
+        &mut vec![],
+    );
+    let client_driver = c.driver_mut();
+    let client_acks: Vec<_> = client_driver
+        .flushed_outbound
+        .drain(..)
+        .chain(client_driver.staged_outbound.drain(..))
+        .map(|(_, m)| m)
+        .collect();
+    for ack in client_acks {
+        s.mux_mut()
+            .driver_mut(key)
+            .unwrap()
+            .inbound
+            .push_back(message(ack.lane, ack.payload));
+    }
+    let _ = s.poll(
+        Timestamp::from_millis(16),
+        PollBudget::default(),
+        &mut vec![],
+    );
+    assert_eq!(
+        s.send_confirmation_cut(SID, SCOPE, CompletedTick(2), &[(e1, id, ViewMask::OWNER)]),
+        Ok(1)
+    );
+}
+
+#[test]
+fn confirmation_cut_rejects_future_shadow_state_for_older_tick() {
+    let (mut s, key, id) = server(1200);
+    let e1 = entity(1, 3);
+    s.upsert_component(
+        e1,
+        id,
+        CompletedTick(5),
+        &pack_words([1.0, 2.0, 3.0], 99, 77),
+        false,
+    )
+    .unwrap();
+    // Shadow is now at tick 5 -> requesting a cut stamped as tick 4 MUST fail closed!
+    assert_eq!(
+        s.send_confirmation_cut(SID, SCOPE, CompletedTick(4), &[(e1, id, ViewMask::OWNER)]),
+        Err(ReplicationError::MissingShadowEntry)
+    );
+    assert!(
+        s.mux_mut()
+            .driver_mut(key)
+            .unwrap()
+            .staged_outbound
+            .is_empty()
+    );
+    // Tick 5 (and tick 6 where e1 did not change) succeed.
+    assert_eq!(
+        s.send_confirmation_cut(SID, SCOPE, CompletedTick(5), &[(e1, id, ViewMask::OWNER)]),
+        Ok(1)
+    );
+    assert_eq!(
+        s.send_confirmation_cut(SID, SCOPE, CompletedTick(6), &[(e1, id, ViewMask::OWNER)]),
+        Ok(1)
+    );
+}

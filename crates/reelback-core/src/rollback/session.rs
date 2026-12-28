@@ -36,7 +36,8 @@ type Patch<'a, B, E> = (ScopeId, CompletedTick, &'a mut dyn AuthoritativePatch<B
 /// Configuration for [`RollbackSession`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RollbackConfig {
-    /// Correctness mode contract (`DeterministicRollback` or `AuthoritativeState`; Mode C planned M3+).
+    /// Correctness mode contract (`DeterministicRollback` or `AuthoritativeState`; Mode C uses
+    /// [`crate::RelayAuthorityTable`] or `reelback-relay` outside this session).
     pub mode: SessionMode,
     /// Number of player input slots.
     pub player_count: usize,
@@ -187,6 +188,7 @@ pub struct RollbackSession<S, I, E = ()> {
     invalidated_authoritative_patches: Vec<(ScopeId, CompletedTick)>,
     frontier: VerificationFrontier,
     basis: ChecksumBasis,
+    timeline_generation: u64,
     settled_log: SettledPrefixLog,
     effectful_active: bool,
     effects: ConfirmedEffectQueue<E>,
@@ -232,6 +234,7 @@ impl<S, I: Clone + PartialEq, E> RollbackSession<S, I, E> {
             invalidated_authoritative_patches: Vec::new(),
             frontier: VerificationFrontier::default(),
             basis: ChecksumBasis::new(config.match_seed, BeforeFrame::ZERO),
+            timeline_generation: 0,
             settled_log: SettledPrefixLog::new(config.settled_log_capacity),
             effectful_active: false,
             effects: ConfirmedEffectQueue::new(),
@@ -2029,6 +2032,10 @@ impl<S, I: Clone + PartialEq, E> RollbackSession<S, I, E> {
         self.status = SessionStatus::Closed;
     }
 
+    pub(crate) const fn timeline_generation(&self) -> u64 {
+        self.timeline_generation
+    }
+
     pub(crate) fn confirmed_effect_horizon(&self) -> Option<CompletedTick> {
         self.frontier
             .committed
@@ -2041,6 +2048,7 @@ impl<S, I: Clone + PartialEq, E> RollbackSession<S, I, E> {
         running_prefix: [u8; 32],
         same_epoch: bool,
     ) {
+        self.timeline_generation = self.timeline_generation.wrapping_add(1);
         let confirmed = self.confirmed_effect_horizon();
         self.current_frame = start;
         self.floor_frame = start;

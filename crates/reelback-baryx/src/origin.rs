@@ -13,7 +13,13 @@ use reelback_core::EntityKey;
 #[cfg(any(feature = "2d", feature = "3d"))]
 use reelback_core::{CompletedTick, NetworkEntityId, QuarantineTable};
 
-/// Default defensive cap (`4 MiB`) on encoded/decoded `reelback-baryx` portable checkpoint envelopes.
+/// Default defensive cap (`4 MiB`) on **reassembled** `reelback-baryx` portable checkpoint
+/// envelopes (`RBBX2D01` / `RBBX3D01`).
+///
+/// Transport drivers typically enforce a smaller single-message ceiling (for example, `256 KiB`
+/// default `max_reliable_message` in `reelback-udp` and `reelback-ws`) to preserve DoS and
+/// latency isolation. Pair large checkpoints with `reelback_core::BulkChunkSender` and
+/// `reelback_core::BulkReassembler` (sized from `PayloadLimits`) over `Lane::ReliableBulk`.
 pub const DEFAULT_MAX_CHECKPOINT_ENVELOPE_BYTES: usize = 4 * 1024 * 1024;
 
 /// Maximum warmed snapshot shells retained in per-host `recycled_pool` for steady-state reuse.
@@ -27,12 +33,23 @@ pub enum BaryxError {
     Physics(PhysicsError),
     /// Requested entity key has no bound body handle inside this adapter.
     UnknownEntity(EntityKey),
+    /// Provided physics body handle is null or does not exist in the underlying `baryx` world.
+    UnknownBody(BodyId),
+    /// Entity is currently quarantined and cannot be unbound or rebound until re-entered or reclaimed.
+    EntityQuarantined(EntityKey),
     /// Attempted to create a replicated body for an `EntityKey` that is already bound.
     DuplicateEntity(EntityKey),
     /// Attempted to bind a `BodyId` that is already bound to another `EntityKey`.
     DuplicateBody(BodyId),
     /// Body's `user_data` did not match the canonical `entity.network_id.get()` invariant.
     UserDataMismatch,
+    /// `BaryxSimDriver::step_world` failed to advance `world.step_index()` strictly by `+1`.
+    StepIndexMismatch {
+        /// Expected post-step index (`before.wrapping_add(1)`).
+        expected: u64,
+        /// Actual post-step index reported by `baryx`.
+        actual: u64,
+    },
     /// Handshake rollback capacities differed across peers (breaks `ExactInternal` parity).
     CapacityParityMismatch,
     /// Portable checkpoint framing or extra-state payload was truncated or malformed.
@@ -66,6 +83,21 @@ impl fmt::Display for BaryxError {
                     e.spawn_incarnation
                 )
             }
+            Self::UnknownBody(id) => {
+                write!(
+                    f,
+                    "unknown or null baryx body handle (index={}, gen={})",
+                    id.index, id.generation
+                )
+            }
+            Self::EntityQuarantined(e) => {
+                write!(
+                    f,
+                    "entity is quarantined and cannot be unbound/rebound (net_id={}, inc={})",
+                    e.network_id.get(),
+                    e.spawn_incarnation
+                )
+            }
             Self::DuplicateEntity(e) => {
                 write!(
                     f,
@@ -84,15 +116,21 @@ impl fmt::Display for BaryxError {
             Self::UserDataMismatch => {
                 f.write_str("body user_data did not match canonical entity network_id")
             }
+            Self::StepIndexMismatch { expected, actual } => {
+                write!(
+                    f,
+                    "driver step_world violated strict +1 step_index invariant (expected {expected}, actual {actual})"
+                )
+            }
             Self::CapacityParityMismatch => {
                 f.write_str("rollback capacity parity mismatch across peers")
             }
             Self::MalformedCheckpointFrame => {
                 f.write_str("malformed reelback-baryx portable checkpoint frame")
             }
-            Self::CheckpointTooLarge => {
-                f.write_str("reelback-baryx portable checkpoint exceeded size limit")
-            }
+            Self::CheckpointTooLarge => f.write_str(
+                "reelback-baryx portable checkpoint exceeded configured envelope limit (chunk large checkpoints with reelback_core::BulkChunkSender over Lane::ReliableBulk)",
+            ),
             Self::RollbackRescueFailed => {
                 f.write_str("internal rollback rescue failed; host world consistency unverified")
             }
