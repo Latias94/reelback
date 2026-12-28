@@ -276,7 +276,7 @@ macro_rules! socket_endpoint_methods {
             self.outbound.flush_with(send);
         }
         fn is_ingress_saturated(&self) -> bool {
-            self.events.len() >= self.config.max_pending_events.max(1)
+            self.events.data_len() >= self.config.max_pending_events.max(1)
         }
         fn has_pending_outbound(&self) -> bool {
             !self.outbound.packets.is_empty()

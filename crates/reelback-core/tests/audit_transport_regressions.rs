@@ -1,9 +1,9 @@
 //! Transport regressions exercised through the public driver contract.
 use reelback_core::{
     BoundedEventQueue, CandidateSpec, DisconnectReason, FallbackStopReason,
-    FallbackTransportDriver, InMemoryConfig, InMemoryServerDriver, OutboundMessage, PayloadLimits,
-    PollBudget, ReconnectPolicy, SendError, SequentialAuthHook, SessionId, Timestamp,
-    TransportDriver, TransportEvent, UnreliableCapability,
+    FallbackTransportDriver, InMemoryConfig, InMemoryServerDriver, InboundMessage, Lane,
+    OutboundMessage, PayloadLimits, PollBudget, ReconnectPolicy, SendError, SequentialAuthHook,
+    SessionId, Timestamp, TransportDriver, TransportEvent, UnreliableCapability,
 };
 
 const NOW: Timestamp = Timestamp::ZERO;
@@ -21,22 +21,35 @@ fn server(config: InMemoryConfig) -> InMemoryServerDriver {
 
 #[test]
 fn replay_credit_requires_both_local_and_global_room() {
-    let mut queue = BoundedEventQueue::new(2, 1, 1);
+    let mut queue = BoundedEventQueue::new(2, 1, 2);
     let a = SessionId::new(1, 1);
     let b = SessionId::new(2, 1);
     let c = SessionId::new(3, 1);
-    let marker = |session| TransportEvent::PayloadLimitsChanged {
+    let data = |session| {
+        TransportEvent::Message(InboundMessage {
+            session,
+            lane: Lane::ReliableOrdered,
+            payload: vec![1],
+            received_at: NOW,
+        })
+    };
+    let limits = |session| TransportEvent::PayloadLimitsChanged {
         session,
         limits: PayloadLimits::default(),
     };
-    queue.push(marker(a)).unwrap();
+    // Coalesced per-session metadata must never consume data quota.
+    queue.push(limits(a)).unwrap();
+    assert!(queue.can_accept_data(a));
+    assert!(queue.can_accept_data(b));
+
+    queue.push(data(a)).unwrap();
     assert!(!queue.can_accept_data(a));
     assert!(queue.can_accept_data(b));
-    queue.push(marker(b)).unwrap();
+    queue.push(data(b)).unwrap();
     assert!(!queue.can_accept_data(c));
     let _ = queue.drain_with_budget(
         PollBudget {
-            max_events: 1,
+            max_events: 2,
             ..Default::default()
         },
         &mut vec![],

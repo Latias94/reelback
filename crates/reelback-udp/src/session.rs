@@ -2,18 +2,6 @@
 use super::*;
 use reelback_core::{OutboundSendDisposition, validate_outbound_send};
 
-/// Socket backpressure measures messages only, while the host drains all event classes.
-pub(super) struct UdpIngress {
-    pub(super) queue: BoundedEventQueue,
-}
-
-#[cfg(all(feature = "std", not(target_arch = "wasm32")))]
-impl UdpIngress {
-    pub(super) fn len(&self) -> usize {
-        self.queue.data_len()
-    }
-}
-
 struct TxPacketBuilder {
     packet: Vec<u8>,
     max_len: usize,
@@ -709,12 +697,12 @@ impl UdpSessionState {
         now: Timestamp,
         config: &UdpConfig,
         out_datagrams: &mut OutboundDatagrams,
-        ingress: &mut UdpIngress,
+        events: &mut BoundedEventQueue,
     ) {
         if self.closed {
             return;
         }
-        self.drive_pmtu_and_timers(now, &mut ingress.queue);
+        self.drive_pmtu_and_timers(now, events);
         for _ in 0..config.max_packets_per_flush.max(1) {
             if out_datagrams.blocked || !out_datagrams.has_space() || self.tx_seq == u64::MAX {
                 break;

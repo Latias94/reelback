@@ -40,7 +40,7 @@ pub struct UdpServerCore<A: AuthHook> {
     registry: SessionRegistry,
     pending: PendingHandshakeTable,
     global: ReassemblyLedger,
-    events: session::UdpIngress,
+    events: BoundedEventQueue,
     outbound: OutboundDatagrams,
     rx_scratch: Vec<u8>,
 }
@@ -64,9 +64,7 @@ impl<A: AuthHook> UdpServerCore<A> {
             registry: SessionRegistry::default(),
             pending: PendingHandshakeTable::new(&config, &cookie_seed),
             global: ReassemblyLedger::new(config.reassembly_budget.max_global_reassembly_bytes),
-            events: session::UdpIngress {
-                queue: config.event_queue(config.max_sessions),
-            },
+            events: config.event_queue(config.max_sessions),
             config,
             outbound: OutboundDatagrams::default(),
             rx_scratch: Vec::with_capacity(rx_cap),
@@ -279,7 +277,7 @@ impl<A: AuthHook> UdpServerCore<A> {
         let free = self
             .config
             .control_slots()
-            .saturating_sub(self.events.queue.control_len());
+            .saturating_sub(self.events.control_len());
         let auth = if active >= self.config.max_sessions || free.saturating_sub(active) < 2 {
             Err(CODE_SERVER_FULL)
         } else {
@@ -322,7 +320,7 @@ impl<A: AuthHook> UdpServerCore<A> {
         state.last_rx_at = now;
         state.pending_auth_accept = Some(peer_id);
 
-        let _ = self.events.queue.push(TransportEvent::Connected {
+        let _ = self.events.push(TransportEvent::Connected {
             session: session_id,
             peer_id: Some(peer_id),
             capabilities: state.caps,
@@ -338,7 +336,7 @@ impl<A: AuthHook> UdpServerCore<A> {
 
     fn finish_packet(&mut self, session: SessionId, mut outcome: DataPacketOutcome) {
         let sessions = &mut self.registry.sessions;
-        if let Err(sid) = outcome.admit_messages(&mut self.events.queue, |id| {
+        if let Err(sid) = outcome.admit_messages(&mut self.events, |id| {
             if let Some(sess) = sessions.get_mut(&id) {
                 sess.record_drop();
             }
@@ -351,7 +349,7 @@ impl<A: AuthHook> UdpServerCore<A> {
 
     fn remove_session(&mut self, session_id: SessionId, reason: DisconnectReason) {
         if self.registry.remove(session_id, &mut self.global) {
-            let _ = self.events.queue.push(TransportEvent::Disconnected {
+            let _ = self.events.push(TransportEvent::Disconnected {
                 session: session_id,
                 reason,
             });
@@ -416,7 +414,7 @@ impl<A: AuthHook> TransportDriver for UdpServerCore<A> {
             self.flush(now);
         }
 
-        let mut outcome = self.events.queue.drain_with_budget(budget, events);
+        let mut outcome = self.events.drain_with_budget(budget, events);
         for sess in self.registry.sessions.values() {
             if let Some(ts) = sess.next_wakeup(now, &self.config) {
                 outcome.merge(PollOutcome {
@@ -551,10 +549,9 @@ pub(super) mod tests {
                 alloc::vec![42; initial.max_reliable_message],
             ))
             .map_err(|_| WireError::OutOfBounds)?;
-        assert!(sess.apply_blackhole_mtu_shrink(
-            UdpTransportParams::MIN_DATAGRAM,
-            &mut server.events.queue
-        ));
+        assert!(
+            sess.apply_blackhole_mtu_shrink(UdpTransportParams::MIN_DATAGRAM, &mut server.events)
+        );
         let tightened = sess.limits;
         assert_eq!(tightened.preferred_bulk_chunk, MIN_PMTU_PAYLOAD);
         assert_eq!(tightened.max_reliable_message, initial.max_reliable_message);
@@ -670,7 +667,7 @@ pub(super) mod tests {
                 },
             );
             assert!(out.has_pending_work && events.is_empty());
-            assert!(server.events.queue.len() <= server.config.max_pending_events);
+            assert!(server.events.len() <= server.config.max_pending_events);
         }
         #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
         assert!(crate::socket::UdpSansIoEndpoint::is_ingress_saturated(
@@ -790,10 +787,10 @@ pub(super) mod tests {
             .values_mut()
             .next()
             .ok_or(WireError::OutOfBounds)?;
-        assert!(sess.apply_blackhole_mtu_shrink(1024, &mut server.events.queue));
-        assert_eq!(server.events.queue.len(), 2);
-        assert_eq!(server.events.queue.data_len(), 1);
-        assert!(sess.apply_blackhole_mtu_shrink(576, &mut server.events.queue));
+        assert!(sess.apply_blackhole_mtu_shrink(1024, &mut server.events));
+        assert_eq!(server.events.len(), 2);
+        assert_eq!(server.events.data_len(), 1);
+        assert!(sess.apply_blackhole_mtu_shrink(576, &mut server.events));
         let latest = sess.limits;
         let mut events = Vec::new();
         let result = server.poll(
