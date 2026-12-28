@@ -52,7 +52,7 @@ use reelback_wire::{ComponentId, FieldBitStats, SchemaTable};
 pub use binary::{TraceError, TraceReader};
 pub use json::frame_to_json;
 #[cfg(feature = "std")]
-pub use sse::TraceSseServer;
+pub use sse::{SseBudgets, SseShutdownReport, TraceSseServer};
 
 /// Stable, dense RBTRC01 event tags.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -244,12 +244,54 @@ impl TraceDocument {
     }
 }
 
+/// Byte budgets for in-memory frame payloads and complete binary exports.
+#[derive(Debug, Clone, Copy)]
+pub struct TraceRecorderConfig {
+    /// Maximum retained ticks.
+    pub max_frames: usize,
+    /// Aggregate frame payload bytes, excluding allocator overhead.
+    pub max_history_bytes: usize,
+    /// Maximum payload of one tick, including its inline fields.
+    pub max_frame_bytes: usize,
+    /// Maximum encoded document length, including the checksum.
+    pub max_binary_snapshot_bytes: usize,
+}
+impl Default for TraceRecorderConfig {
+    fn default() -> Self {
+        Self {
+            max_frames: 256,
+            max_history_bytes: 32 << 20,
+            max_frame_bytes: 8 << 20,
+            max_binary_snapshot_bytes: 64 << 20,
+        }
+    }
+}
+impl TraceTickFrame {
+    fn payload_bytes(&self) -> usize {
+        size_of::<Self>()
+            + self.events.len() * size_of::<TraceEventRecord>()
+            + self
+                .components
+                .iter()
+                .map(|c| {
+                    size_of::<TraceComponentSample>() + c.field_bits.len() * size_of::<(u16, u32)>()
+                })
+                .sum::<usize>()
+    }
+}
+
 /// Bounded capture history. Only an open tick accepts telemetry.
 pub struct TraceRecorder {
     session_label: String,
     tick_hz: u16,
     dict: TraceSchemaDict,
-    max_frames: usize,
+    config: TraceRecorderConfig,
+    history_bytes: usize,
+    dropped_frames: u64,
+    fallback_rtt: Option<u64>,
+    // Include components reported only by the field profiler, in deterministic ID order.
+    fields: alloc::collections::BTreeMap<ComponentId, Vec<(u16, u32)>>,
+    open_bytes: usize,
     frames: VecDeque<TraceTickFrame>,
     current: Option<TraceTickFrame>,
     profiler: NetDbgBitProfiler,
@@ -267,15 +309,74 @@ impl TraceRecorder {
         schemas: &SchemaTable,
         max_frames: usize,
     ) -> Self {
+        Self::with_config(
+            session_label,
+            tick_hz,
+            schemas,
+            TraceRecorderConfig {
+                max_frames,
+                ..Default::default()
+            },
+        )
+    }
+    /// Create a recorder with explicit history and export limits.
+    pub fn with_config(
+        session_label: &str,
+        tick_hz: u16,
+        schemas: &SchemaTable,
+        config: TraceRecorderConfig,
+    ) -> Self {
         Self {
             session_label: session_label.into(),
             tick_hz,
             dict: schemas.into(),
-            max_frames,
+            config,
+            history_bytes: 0,
+            dropped_frames: 0,
+            fallback_rtt: None,
+            fields: Default::default(),
+            open_bytes: 0,
             frames: VecDeque::new(),
             current: None,
             profiler: NetDbgBitProfiler::new(),
         }
+    }
+    /// Number of evicted or oversized frames.
+    pub fn dropped_frames(&self) -> u64 {
+        self.dropped_frames
+    }
+    /// Retained payload bytes.
+    pub fn history_bytes(&self) -> usize {
+        self.history_bytes
+    }
+    fn frame_limit(&self) -> usize {
+        self.config
+            .max_frame_bytes
+            .min(self.config.max_history_bytes)
+    }
+    fn drop_tick(&mut self) {
+        self.current = None;
+        self.dropped_frames = self.dropped_frames.saturating_add(1);
+        self.profiler.reset();
+        self.fields.clear();
+    }
+    fn charge(&mut self, bytes: usize) -> bool {
+        if bytes > self.frame_limit().saturating_sub(self.open_bytes) {
+            self.drop_tick();
+            return false;
+        }
+        self.open_bytes += bytes;
+        true
+    }
+    fn track(&mut self, id: ComponentId) -> bool {
+        if self.fields.contains_key(&id) {
+            return true;
+        }
+        if !self.charge(size_of::<TraceComponentSample>()) {
+            return false;
+        }
+        self.fields.insert(id, Vec::new());
+        true
     }
     /// The immutable schema dictionary.
     pub fn dict(&self) -> &TraceSchemaDict {
@@ -288,23 +389,54 @@ impl TraceRecorder {
     /// Open a tick, discarding any unfinished sample.
     pub fn begin_tick(&mut self, tick: CompletedTick, timestamp_us: u64) {
         self.profiler.reset();
-        self.current = (self.max_frames > 0).then_some(TraceTickFrame {
+        self.fields.clear();
+        self.fallback_rtt = None;
+        self.open_bytes = size_of::<TraceTickFrame>();
+        self.current = (self.config.max_frames > 0).then_some(TraceTickFrame {
             tick,
             timestamp_us,
             clock_speed_permille: 1000,
             ..Default::default()
         });
     }
-    /// Merge optional deep field profiling for a component encoded this tick.
+    /// Merge sparse field costs independently of component-level telemetry.
     pub fn record_field_bits(&mut self, component: ComponentId, stats: &FieldBitStats) {
-        if self.current.is_some() {
-            self.profiler.record_field_stats(component, stats);
+        if self.current.is_none() || !self.track(component) {
+            return;
+        }
+        let limit = self.frame_limit();
+        let Some(fields) = self.fields.get_mut(&component) else {
+            return;
+        };
+        for (index, &bits) in stats
+            .field_bits
+            .iter()
+            .enumerate()
+            .filter(|(_, bits)| **bits != 0)
+        {
+            let index = index as u16;
+            match fields.binary_search_by_key(&index, |&(i, _)| i) {
+                Ok(i) => {
+                    if let Some((_, sum)) = fields.get_mut(i) {
+                        *sum = sum.saturating_add(narrow(bits));
+                    }
+                }
+                Err(i) => {
+                    let cost = size_of::<(u16, u32)>();
+                    if cost > limit.saturating_sub(self.open_bytes) {
+                        self.drop_tick();
+                        return;
+                    }
+                    self.open_bytes += cost;
+                    fields.insert(i, (index, narrow(bits)));
+                }
+            }
         }
     }
     /// Record the latest transport sample.
     pub fn record_transport_telemetry(&mut self, tel: &TransportTelemetry) {
         if let Some(f) = &mut self.current {
-            f.rtt_us = tel.smoothed_rtt_us.or(f.rtt_us);
+            f.rtt_us = tel.smoothed_rtt_us;
             f.jitter_us = tel.jitter_us;
             f.packet_loss_ppm = tel.packet_loss_ppm;
             f.queue_delay_us = tel.queue_delay_us;
@@ -318,12 +450,15 @@ impl TraceRecorder {
         if let Some(f) = &mut self.current {
             f.clock_speed_permille = snap.clock_speed_permille;
             f.input_delay_ticks = snap.input_delay_ticks;
-            f.rtt_us = f.rtt_us.or(snap.smoothed_rtt_us);
+            self.fallback_rtt = snap.smoothed_rtt_us;
         }
     }
     /// Attach a host marker without changing aggregate counters.
     pub fn record_custom_event(&mut self, category: TraceCategory, kind: u8, a: u64, b: u64) {
-        if let Some(f) = &mut self.current {
+        if self.current.is_some()
+            && self.charge(size_of::<TraceEventRecord>())
+            && let Some(f) = &mut self.current
+        {
             f.events.push(TraceEventRecord {
                 category,
                 kind,
@@ -335,18 +470,14 @@ impl TraceRecorder {
     /// Commit once and evict the oldest frame if necessary.
     pub fn finish_tick(&mut self) -> Option<&TraceTickFrame> {
         let mut frame = self.current.take()?;
+        frame.rtt_us = frame.rtt_us.or(self.fallback_rtt);
         let p = &self.profiler;
         frame.total_bits = p.total_component_bits();
         frame.rollback_steps = narrow(p.replay_steps());
         frame.budget_drops = narrow(p.budget_drops());
-        for (component, s) in p.iter_components() {
-            let field_bits = p
-                .field_stats(component)
-                .into_iter()
-                .flat_map(|stats| stats.field_bits.iter().enumerate())
-                .filter(|(_, bits)| **bits > 0)
-                .map(|(i, &bits)| (i as u16, narrow(bits)))
-                .collect();
+        let bytes = self.open_bytes;
+        for (component, field_bits) in core::mem::take(&mut self.fields) {
+            let s = p.component_stats(component).copied().unwrap_or_default();
             frame.components.push(TraceComponentSample {
                 component,
                 record_count: narrow(s.record_count),
@@ -358,9 +489,18 @@ impl TraceRecorder {
             });
         }
         self.profiler.reset();
-        if self.frames.len() == self.max_frames {
-            self.frames.pop_front();
+        if bytes > self.frame_limit() {
+            self.drop_tick();
+            return None;
         }
+        while self.frames.len() >= self.config.max_frames
+            || self.history_bytes > self.config.max_history_bytes - bytes
+        {
+            let old = self.frames.pop_front()?;
+            self.history_bytes -= old.payload_bytes();
+            self.dropped_frames = self.dropped_frames.saturating_add(1);
+        }
+        self.history_bytes += bytes;
         self.frames.push_back(frame);
         self.frames.back()
     }
@@ -368,6 +508,14 @@ impl TraceRecorder {
 
 impl TelemetrySink for TraceRecorder {
     fn on_event(&mut self, event: TelemetryEvent) {
+        if self.current.is_none() {
+            return;
+        }
+        if let TelemetryEvent::ComponentEncoded { component, .. } = event
+            && !self.track(component)
+        {
+            return;
+        }
         let Some(frame) = &mut self.current else {
             return;
         };

@@ -26,23 +26,17 @@ mod tests_3d {
 
     impl BaryxSimDriver3d for NoopDriver3d {
         type Input = u8;
-        type ExtraSnapshot = ();
 
         fn step_world(
-            &mut self,
+            &self,
             world: &mut World3d,
             _entities: &BTreeMap<EntityKey, BodyId>,
+            _extra: &mut (),
             _frame: BeforeFrame,
             dt: f32,
             _inputs: &[Self::Input],
         ) -> Result<(), PhysicsError> {
             world.step(dt)
-        }
-
-        fn capture_extra(&self, _slot: &mut Option<Self::ExtraSnapshot>) {}
-
-        fn restore_extra(&mut self, _snapshot: &Self::ExtraSnapshot) -> Result<(), PhysicsError> {
-            Ok(())
         }
     }
 
@@ -81,7 +75,7 @@ mod tests_3d {
             Err(BaryxError::DuplicateBody(body))
         );
         assert_eq!(
-            NoopDriver3d.decode_extra(&[1]),
+            reelback_baryx::BaryxRollbackExtra3d::decode(&mut (), &[1]),
             Err(BaryxError::MalformedCheckpointFrame)
         );
     }
@@ -300,7 +294,10 @@ mod tests_3d {
         host.set_max_checkpoint_envelope_bytes(1);
         assert_eq!(
             host.encode_checkpoint(&mut bytes),
-            Err(BaryxError::CheckpointTooLarge)
+            Err(BaryxError::CheckpointTooLarge {
+                actual: before.len(),
+                max_envelope: 1
+            })
         );
         assert_eq!(bytes, before);
     }
@@ -418,7 +415,7 @@ mod tests_3d {
 
         // Push tick 10 FIRST (with Volume 0 at world origin AND target/door at 100 km -> tests
         // Codex P0 wide-span f64 fallback AND cache invalidation when tick 11 arrives later!).
-        ring.push_frame(
+        ring.try_push_frame(
             CompletedTick(10),
             vec![
                 LagCompVolume3d {
@@ -451,7 +448,8 @@ mod tests_3d {
                     is_occluder: true,
                 },
             ],
-        );
+        )
+        .unwrap();
 
         let head_ray = LagCompRay {
             origin_f64: [99_990.0, 1.8, 0.0],
@@ -489,7 +487,7 @@ mod tests_3d {
         );
 
         // Now push tick 11: blast door slides closed across (99_995.0, 1.5, 0.0)!
-        ring.push_frame(
+        ring.try_push_frame(
             CompletedTick(11),
             vec![
                 LagCompVolume3d {
@@ -521,7 +519,8 @@ mod tests_3d {
                     is_occluder: true,
                 },
             ],
-        );
+        )
+        .unwrap();
 
         // At alpha = 0.25: door open -> ray hits head hitbox at 9.75 m despite origin_prop at [0,0,0]!
         let hit_open = ring
@@ -571,35 +570,39 @@ mod tests_3d {
 
         // Exact integer endpoint equivalence `(T, 1000) == (T+1, 0)` across new door spawn at T+1!
         let mut ep_ring = LagCompRing3d::new(8).with_tick_duration_ms(16);
-        ep_ring.push_frame(
-            CompletedTick(10),
-            vec![LagCompVolume3d {
-                entity: target_key,
-                volume_id: 0,
-                center_f64: [10.0, 0.0, 0.0],
-                half_extents: [1.0, 1.0, 1.0],
-                is_occluder: false,
-            }],
-        );
-        ep_ring.push_frame(
-            CompletedTick(11),
-            vec![
-                LagCompVolume3d {
+        ep_ring
+            .try_push_frame(
+                CompletedTick(10),
+                vec![LagCompVolume3d {
                     entity: target_key,
                     volume_id: 0,
                     center_f64: [10.0, 0.0, 0.0],
                     half_extents: [1.0, 1.0, 1.0],
                     is_occluder: false,
-                },
-                LagCompVolume3d {
-                    entity: door_key,
-                    volume_id: 0,
-                    center_f64: [5.0, 0.0, 0.0],
-                    half_extents: [1.0, 1.0, 1.0],
-                    is_occluder: true,
-                },
-            ],
-        );
+                }],
+            )
+            .unwrap();
+        ep_ring
+            .try_push_frame(
+                CompletedTick(11),
+                vec![
+                    LagCompVolume3d {
+                        entity: target_key,
+                        volume_id: 0,
+                        center_f64: [10.0, 0.0, 0.0],
+                        half_extents: [1.0, 1.0, 1.0],
+                        is_occluder: false,
+                    },
+                    LagCompVolume3d {
+                        entity: door_key,
+                        volume_id: 0,
+                        center_f64: [5.0, 0.0, 0.0],
+                        half_extents: [1.0, 1.0, 1.0],
+                        is_occluder: true,
+                    },
+                ],
+            )
+            .unwrap();
         let ep_ray = LagCompRay {
             origin_f64: [0.0, 0.0, 0.0],
             dir_f64: [1.0, 0.0, 0.0],
@@ -633,16 +636,18 @@ mod tests_3d {
         // Exact zero-truncation RTT bound: 140.8 ms requested > 140 ms cap MUST be rejected!
         let mut rtt_ring = LagCompRing3d::new(20).with_tick_duration_ms(16);
         for t in 10..=19u64 {
-            rtt_ring.push_frame(
-                CompletedTick(t),
-                vec![LagCompVolume3d {
-                    entity: target_key,
-                    volume_id: 0,
-                    center_f64: [10.0, 0.0, 0.0],
-                    half_extents: [1.0, 1.0, 1.0],
-                    is_occluder: false,
-                }],
-            );
+            rtt_ring
+                .try_push_frame(
+                    CompletedTick(t),
+                    vec![LagCompVolume3d {
+                        entity: target_key,
+                        volume_id: 0,
+                        center_f64: [10.0, 0.0, 0.0],
+                        half_extents: [1.0, 1.0, 1.0],
+                        is_occluder: false,
+                    }],
+                )
+                .unwrap();
         }
         assert!(
             rtt_ring
@@ -677,8 +682,10 @@ mod tests_3d {
                 is_occluder: true,
             },
         ];
-        tie_ring.push_frame(CompletedTick(1), vols.clone());
-        tie_ring.push_frame(CompletedTick(2), vols);
+        tie_ring
+            .try_push_frame(CompletedTick(1), vols.clone())
+            .unwrap();
+        tie_ring.try_push_frame(CompletedTick(2), vols).unwrap();
         let tie_hit = tie_ring
             .query_swept_ray(&LagCompQuery {
                 shooter: PeerId(1),
@@ -813,13 +820,13 @@ mod tests_3d_extensions {
         char_dir_x: i8,
     }
 
-    struct ArenaDriver {
+    struct ArenaState {
         character: CharacterVirtual3d,
         vehicle: VehicleController3d,
         commands: CommandBuffer3d,
     }
 
-    impl ArenaDriver {
+    impl ArenaState {
         fn setup(world: &mut World3d, steer_entity: EntityKey) -> (Self, BodyId) {
             let floor = world
                 .create_body(BodyDesc3d::static_at(Vec3::ZERO))
@@ -864,14 +871,15 @@ mod tests_3d_extensions {
         }
     }
 
-    impl BaryxSimDriver3d for ArenaDriver {
+    struct ArenaStep;
+    impl BaryxSimDriver3d<ArenaState> for ArenaStep {
         type Input = ArenaInput;
-        type ExtraSnapshot = Vec<u8>;
 
         fn step_world(
-            &mut self,
+            &self,
             world: &mut World3d,
             _entities: &BTreeMap<EntityKey, BodyId>,
+            extra: &mut ArenaState,
             frame: BeforeFrame,
             dt: f32,
             inputs: &[Self::Input],
@@ -881,38 +889,52 @@ mod tests_3d_extensions {
 
             world.sync_queries()?;
             let char_vx = f32::from(p1.char_dir_x) * 3.0;
-            self.character
+            extra
+                .character
                 .set_relative_velocity(Vec3::new(char_vx, 0.0, 0.0))?;
-            self.commands.clear(frame.get());
-            self.character.extended_update(
+            extra.commands.clear(frame.get());
+            extra.character.extended_update(
                 dt,
                 Vec3::new(0.0, -9.81, 0.0),
                 UpdateSettings::default(),
                 &world.query_view()?,
-                &mut self.commands,
+                &mut extra.commands,
             )?;
-            world.apply_batch_ordered(core::slice::from_mut(&mut self.commands))?;
+            world.apply_batch_ordered(core::slice::from_mut(&mut extra.commands))?;
 
             let v_in = VehicleInput {
                 throttle: f32::from(p0.throttle_i8) * 0.01,
                 steer: f32::from(p0.steer_i8) * 0.01,
                 ..VehicleInput::default()
             };
-            self.vehicle.prepare_step(world, dt, v_in)?;
+            extra.vehicle.prepare_step(world, dt, v_in)?;
             world.step(dt)?;
             Ok(())
         }
 
-        fn capture_extra(&self, slot: &mut Option<Self::ExtraSnapshot>) {
+        fn register_custom_constraints(
+            &self,
+            extra: &ArenaState,
+            registry: &mut baryx_3d::CustomConstraintRegistry3d,
+        ) -> Result<(), PhysicsError> {
+            extra.vehicle.register_codec(registry)
+        }
+    }
+    impl reelback_baryx::BaryxRollbackExtra3d for ArenaState {
+        type Snapshot = Vec<u8>;
+        fn on_shift_origin(&mut self, delta: Vec3) -> Result<(), PhysicsError> {
+            self.character.shift_origin(delta)
+        }
+        fn capture(&self, slot: &mut Option<Self::Snapshot>) {
             let buf = slot.get_or_insert_with(Vec::new);
             self.character.capture_state(buf);
         }
 
-        fn restore_extra(&mut self, snapshot: &Self::ExtraSnapshot) -> Result<(), PhysicsError> {
+        fn restore(&mut self, snapshot: &Self::Snapshot) -> Result<(), PhysicsError> {
             self.character.restore_state(snapshot)
         }
 
-        fn extra_digest(&self) -> Option<[u8; 32]> {
+        fn digest(&self) -> Option<[u8; 32]> {
             let mut raw = Vec::new();
             self.character.capture_state(&mut raw);
             let mut h = blake3::Hasher::new();
@@ -921,21 +943,14 @@ mod tests_3d_extensions {
             Some(*h.finalize().as_bytes())
         }
 
-        fn encode_extra(&self, out: &mut Vec<u8>) -> Result<(), BaryxError> {
+        fn encode(&self, out: &mut Vec<u8>) -> Result<(), BaryxError> {
             self.character.capture_state(out);
             Ok(())
         }
 
-        fn decode_extra(&mut self, bytes: &[u8]) -> Result<(), BaryxError> {
+        fn decode(&mut self, bytes: &[u8]) -> Result<(), BaryxError> {
             self.character.restore_state(bytes)?;
             Ok(())
-        }
-
-        fn register_custom_constraints(
-            &self,
-            registry: &mut baryx_3d::CustomConstraintRegistry3d,
-        ) -> Result<(), PhysicsError> {
-            self.vehicle.register_codec(registry)
         }
     }
 
@@ -951,8 +966,8 @@ mod tests_3d_extensions {
 
         let build_host = |populate_props: bool| {
             let mut world = World3d::new();
-            let (driver, chassis) = ArenaDriver::setup(&mut world, steer_key);
-            let mut host = BaryxHost3d::new(world, driver, 1.0 / 60.0);
+            let (state, chassis) = ArenaState::setup(&mut world, steer_key);
+            let mut host = BaryxHost3d::with_extra(world, ArenaStep, state, 1.0 / 60.0);
             if populate_props {
                 host.bind_existing_body(steer_key, chassis).unwrap();
                 for i in 0..8u64 {
@@ -1105,10 +1120,10 @@ mod tests_3d_extensions {
             None
         );
 
-        let char_pos = host_c.driver().character.position();
-        let char_vel = host_c.driver().character.linear_velocity();
+        let char_pos = host_c.extra().character.position();
+        let char_vel = host_c.extra().character.linear_velocity();
         let out = reelback_baryx::reconcile_character_3d(
-            &mut host_c.driver_mut().character,
+            &mut host_c.extra_mut().character,
             char_pos,
             char_vel,
             ReconcilePolicy::default(),
@@ -1135,7 +1150,7 @@ mod tests_2d {
     #[test]
     fn reject_unhandled_extra() {
         assert_eq!(
-            SimpleDriver2d.decode_extra(&[1]),
+            reelback_baryx::BaryxRollbackExtra2d::decode(&mut (), &[1]),
             Err(reelback_baryx::BaryxError::MalformedCheckpointFrame)
         );
     }
@@ -1144,12 +1159,12 @@ mod tests_2d {
 
     impl BaryxSimDriver2d for SimpleDriver2d {
         type Input = i8;
-        type ExtraSnapshot = ();
 
         fn step_world(
-            &mut self,
+            &self,
             world: &mut World2d,
             entities: &BTreeMap<EntityKey, BodyId>,
+            _extra: &mut (),
             _frame: BeforeFrame,
             dt: f32,
             inputs: &[Self::Input],
@@ -1222,7 +1237,7 @@ mod tests_2d {
         );
         assert_eq!(host.world().body_transform(id1).unwrap(), pre_tf);
 
-        // Quarantine, export RBBX2D01 checkpoint, decode into empty 2D host!
+        // Quarantine, export RBBX2D02 checkpoint, decode into empty 2D host!
         host.quarantine_entity(k1, CompletedTick(9)).unwrap();
         let mut ckpt = Vec::new();
         let f_ckpt = host.encode_checkpoint(&mut ckpt).unwrap();
@@ -1230,7 +1245,10 @@ mod tests_2d {
         host.set_max_checkpoint_envelope_bytes(1);
         assert_eq!(
             host.encode_checkpoint(&mut unchanged),
-            Err(BaryxError::CheckpointTooLarge)
+            Err(BaryxError::CheckpointTooLarge {
+                actual: ckpt.len(),
+                max_envelope: 1
+            })
         );
         assert_eq!(unchanged, [42]);
         assert_eq!(f_ckpt, BeforeFrame(10));

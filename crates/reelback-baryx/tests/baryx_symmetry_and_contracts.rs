@@ -34,12 +34,12 @@ mod symmetry_2d {
 
     impl BaryxSimDriver2d for ConfigurableDriver2d {
         type Input = u8;
-        type ExtraSnapshot = ();
 
         fn step_world(
-            &mut self,
+            &self,
             world: &mut World2d,
             _entities: &BTreeMap<EntityKey, BodyId>,
+            _extra: &mut (),
             _frame: BeforeFrame,
             dt: f32,
             _inputs: &[Self::Input],
@@ -433,38 +433,6 @@ mod symmetry_2d {
         );
         assert_eq!(host.world().step_index(), 0);
     }
-
-    #[test]
-    fn stateful_driver_forgetting_restore_extra_fails_closed_2d() {
-        struct CaptureOnlyDriver2d;
-        impl BaryxSimDriver2d for CaptureOnlyDriver2d {
-            type Input = u8;
-            type ExtraSnapshot = u32;
-
-            fn step_world(
-                &mut self,
-                world: &mut World2d,
-                _entities: &BTreeMap<EntityKey, BodyId>,
-                _frame: BeforeFrame,
-                dt: f32,
-                _inputs: &[Self::Input],
-            ) -> Result<(), PhysicsError> {
-                world.step_default(dt)
-            }
-
-            fn capture_extra(&self, slot: &mut Option<Self::ExtraSnapshot>) {
-                *slot = Some(42);
-            }
-        }
-
-        let mut host = BaryxHost2d::new(World2d::new(), CaptureOnlyDriver2d, 1.0 / 60.0);
-        let mut snap = None;
-        host.capture(&mut snap).unwrap();
-        assert_eq!(
-            host.restore(snap.as_ref().unwrap()),
-            Err(BaryxError::Physics(PhysicsError::BinaryCapabilityMissing))
-        );
-    }
 }
 
 #[cfg(feature = "3d")]
@@ -495,12 +463,12 @@ mod symmetry_3d {
 
     impl BaryxSimDriver3d for ConfigurableDriver3d {
         type Input = u8;
-        type ExtraSnapshot = ();
 
         fn step_world(
-            &mut self,
+            &self,
             world: &mut World3d,
             _entities: &BTreeMap<EntityKey, BodyId>,
+            _extra: &mut (),
             _frame: BeforeFrame,
             dt: f32,
             _inputs: &[Self::Input],
@@ -873,37 +841,5 @@ mod symmetry_3d {
             })
         );
         assert_eq!(host.world().step_index(), 0);
-    }
-
-    #[test]
-    fn stateful_driver_forgetting_restore_extra_fails_closed_3d() {
-        struct CaptureOnlyDriver3d;
-        impl BaryxSimDriver3d for CaptureOnlyDriver3d {
-            type Input = u8;
-            type ExtraSnapshot = u32;
-
-            fn step_world(
-                &mut self,
-                world: &mut World3d,
-                _entities: &BTreeMap<EntityKey, BodyId>,
-                _frame: BeforeFrame,
-                dt: f32,
-                _inputs: &[Self::Input],
-            ) -> Result<(), PhysicsError> {
-                world.step(dt)
-            }
-
-            fn capture_extra(&self, slot: &mut Option<Self::ExtraSnapshot>) {
-                *slot = Some(42);
-            }
-        }
-
-        let mut host = BaryxHost3d::new(World3d::new(), CaptureOnlyDriver3d, 1.0 / 60.0);
-        let mut snap = None;
-        host.capture(&mut snap).unwrap();
-        assert_eq!(
-            host.restore(snap.as_ref().unwrap()),
-            Err(BaryxError::Physics(PhysicsError::BinaryCapabilityMissing))
-        );
     }
 }

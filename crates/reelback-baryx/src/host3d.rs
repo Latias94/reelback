@@ -1,5 +1,5 @@
 //! Tier-3 3D `baryx-3d` adapter implementing `RollbackBackend`, `NonDestructiveReconcile`,
-//! `PortableCheckpoint` (`RBBX3D01` wrapping `BARYXWLD v1` + adapter registries + extra state),
+//! `PortableCheckpoint` (`RBBX3D02` wrapping `BARYXWLD v1` + adapter registries + extra state),
 //! `DeterminismDiagnostics` (6-stage `DeterminismLog`), canonical `user_data` mapping, and
 //! zero-phantom-wall AOI quarantine.
 
@@ -29,90 +29,38 @@ use crate::origin::{
 };
 
 /// Framing magic wrapping `OriginRegistry` + `entities` + `QuarantineTable` + `BARYXWLD v1` + extra state.
-const CHECKPOINT_ENVELOPE_MAGIC: &[u8; 8] = b"RBBX3D01";
+const CHECKPOINT_ENVELOPE_MAGIC: &[u8; 8] = b"RBBX3D02";
 /// Domain tag separating 3D composite `RollbackBackend::state_digest` hashes.
 const STATE_DIGEST_DOMAIN_3D: &[u8] = b"reelback.baryx3d.state_digest.v2";
 
-/// Host gameplay simulation driver plugged into [`BaryxHost3d`].
-///
-/// Allows game code to drive forces, impulses, `CharacterVirtual3d`, and `VehicleController3d`
-/// deterministically inside the `DeterministicFpGuard` boundary while keeping `World3d` snapshots,
-/// CoW recycling, adapter entity/quarantine/origin registries, and `RBBX3D01` checkpoints handled
-/// automatically by [`BaryxHost3d`].
-///
-/// # Per-Tick Hooks & Rollback Purity
-/// Construct stateless per-tick physics hooks as stack-local values inside [`Self::step_world`]
-/// derived purely from deterministic world state, snapshotted [`Self::ExtraSnapshot`] state, and
-/// `inputs`. Never retain un-snapshotted mutable hook state across ticks on the driver struct.
-///
-/// # `baryx v0.6` `RollbackParticipant` Alignment
-/// When integrating host-owned `baryx` extensions (`RollbackParticipant<P>` in `baryx v0.6+`),
-/// wire their capture/restore/digest/codec hooks directly into [`Self::capture_extra`],
-/// [`Self::restore_extra`], [`Self::extra_digest`], [`Self::encode_extra`], and
-/// [`Self::decode_extra`] for lock-free zero-copy rollback coordination.
-pub trait BaryxSimDriver3d {
-    /// Per-player deterministic input for one fixed tick.
-    type Input: Clone + PartialEq;
-    /// Optional extra state snapshotted alongside [`World3dSnapshot`] (e.g. `CharacterVirtual3d` state).
-    type ExtraSnapshot;
+use crate::host_common::{ReconcileAbort, validate_bindings};
+crate::host_common::rollback_extra!(BaryxRollbackExtra3d, Vec3);
 
+/// Stateless tick logic. Keep mutable simulation state in the world or in E.
+pub trait BaryxSimDriver3d<E: BaryxRollbackExtra3d = ()> {
+    /// Deterministic input for one player.
+    type Input: Clone + PartialEq;
     /// Applies ordered player `inputs` and steps `world` forward by one fixed `dt` tick.
     ///
     /// Executed strictly inside [`DeterministicFpGuard::enter`]. Implementations MUST advance
     /// `world.step_index()` by strictly `+1` (`BaryxHost3d::step` returns
     /// [`BaryxError::StepIndexMismatch`] otherwise).
     fn step_world(
-        &mut self,
+        &self,
         world: &mut World3d,
         entities: &BTreeMap<EntityKey, BodyId>,
+        extra: &mut E,
         frame: BeforeFrame,
         dt: f32,
         inputs: &[Self::Input],
     ) -> Result<(), PhysicsError>;
-
-    /// Captures any external controller state (e.g. `CharacterVirtual3d`) into `slot`.
-    fn capture_extra(&self, _slot: &mut Option<Self::ExtraSnapshot>) {}
-
-    /// Restores external controller state from `snapshot`.
-    ///
-    /// Stateless drivers leave `slot` as `None` in [`Self::capture_extra`], so this method is
-    /// never invoked. Any stateful driver that populates `Some(snapshot)` MUST override this
-    /// method; the default fails closed with `PhysicsError::BinaryCapabilityMissing` so rollback
-    /// rescue can never silently report success with stale driver state.
-    fn restore_extra(&mut self, _snapshot: &Self::ExtraSnapshot) -> Result<(), PhysicsError> {
-        Err(PhysicsError::BinaryCapabilityMissing)
-    }
-
-    /// Optional callback invoked inside [`BaryxHost3d::shift_origin`] so external controllers
-    /// (such as `CharacterVirtual3d`) shift their local coordinates in lockstep with `World3d`.
-    fn on_shift_origin(&mut self, _delta: Vec3) -> Result<(), PhysicsError> {
-        Ok(())
-    }
-
-    /// Optional extra state digest mixed into [`RollbackBackend::state_digest`].
-    fn extra_digest(&self) -> Option<[u8; 32]> {
-        None
-    }
-
-    /// Encodes optional external controller state into a portable checkpoint trailer.
-    fn encode_extra(&self, _out: &mut Vec<u8>) -> Result<(), BaryxError> {
-        Ok(())
-    }
-
-    /// Decodes optional external controller state from a portable checkpoint trailer.
-    fn decode_extra(&mut self, bytes: &[u8]) -> Result<(), BaryxError> {
-        if bytes.is_empty() {
-            Ok(())
-        } else {
-            Err(BaryxError::MalformedCheckpointFrame)
-        }
-    }
 
     /// Registers codecs for any `baryx-3d` custom solver constraints (such as
     /// `baryx_vehicle::VehicleController3d::register_codec`) so `BARYXWLD v1` portable
     /// checkpoints can encode and decode worlds containing solver-coupled extensions.
     fn register_custom_constraints(
         &self,
+        _extra: &E,
         _registry: &mut CustomConstraintRegistry3d,
     ) -> Result<(), PhysicsError> {
         Ok(())
@@ -164,29 +112,46 @@ impl<X> BaryxSnapshot3d<X> {
 ///
 /// [`RollbackBackend::state_digest`] folds the `ExactInternal` physics digest
 /// ([`Self::world_state_digest`]), [`Self::adapter_metadata_digest`] (entity bindings,
-/// quarantine exit ticks, and origin offset/epoch), and any optional [`BaryxSimDriver3d::extra_digest`]
+/// quarantine exit ticks, and origin offset/epoch), and any optional [`BaryxRollbackExtra3d::digest`]
 /// so metadata drift never goes undetected.
-pub struct BaryxHost3d<D: BaryxSimDriver3d> {
+pub struct BaryxHost3d<D: BaryxSimDriver3d<E>, E: BaryxRollbackExtra3d = ()> {
     world: World3d,
     driver: D,
+    extra: E,
     dt: f32,
     core: HostCore,
     reconcile_policy: ReconcilePolicy,
-    recycled_pool: Vec<BaryxSnapshot3d<D::ExtraSnapshot>>,
+    recycled_pool: Vec<BaryxSnapshot3d<E::Snapshot>>,
 }
 
 impl<D: BaryxSimDriver3d> BaryxHost3d<D> {
     /// Creates a new 3D Baryx host wrapping `world` and `driver` at fixed timestep `dt`.
     #[must_use]
     pub fn new(world: World3d, driver: D, dt: f32) -> Self {
+        Self::with_extra(world, driver, (), dt)
+    }
+}
+impl<D: BaryxSimDriver3d<E>, E: BaryxRollbackExtra3d> BaryxHost3d<D, E> {
+    /// Attaches a rollback participant to a new host.
+    pub fn with_extra(world: World3d, driver: D, extra: E, dt: f32) -> Self {
         Self {
             world,
             driver,
+            extra,
             dt,
             core: HostCore::new(),
             reconcile_policy: ReconcilePolicy::default(),
             recycled_pool: Vec::new(),
         }
+    }
+
+    /// Access extension state.
+    pub fn extra(&self) -> &E {
+        &self.extra
+    }
+    /// Update extension state.
+    pub fn extra_mut(&mut self) -> &mut E {
+        &mut self.extra
     }
 
     /// Hashes ordered entity/body bindings, quarantine exit ticks, and the origin offset and epoch.
@@ -196,7 +161,7 @@ impl<D: BaryxSimDriver3d> BaryxHost3d<D> {
     }
 
     /// Computes the raw `baryx-3d` `ExactInternal` physics-only digest without adapter metadata
-    /// or driver extra state.
+    /// or rollback extension state.
     pub fn world_state_digest(&self) -> Result<[u8; 32], BaryxError> {
         let _guard = DeterministicFpGuard::enter();
         self.world
@@ -415,41 +380,43 @@ impl<D: BaryxSimDriver3d> BaryxHost3d<D> {
         exit_tick: CompletedTick,
     ) -> Result<(), BaryxError> {
         let _guard = DeterministicFpGuard::enter();
-        let &id = self
-            .core
-            .entities
-            .get(&entity)
+        let id = self
+            .body_id(entity)
             .ok_or(BaryxError::UnknownEntity(entity))?;
-        self.set_enabled_checked(id, false, |world| {
-            world.sync_queries()?;
-            Ok(())
-        })?;
-        self.core.record_quarantine(entity, exit_tick);
+        let enabled = self
+            .world
+            .is_body_enabled(id)
+            .ok_or(BaryxError::UnknownBody(id))?;
+        self.set_enabled_checked(id, false)?;
+        self.core.record_quarantine(entity, exit_tick, enabled);
         Ok(())
     }
 
-    /// Re-enables a quarantined entity when the same `EntityKey` re-enters AOI before commit.
-    pub fn reenter_entity(&mut self, entity: EntityKey) -> Result<(), BaryxError> {
+    /// Restore the original enabled flag. Return false for an already active binding.
+    pub fn reenter_entity(&mut self, entity: EntityKey) -> Result<bool, BaryxError> {
         let _guard = DeterministicFpGuard::enter();
-        let &id = self
-            .core
-            .entities
-            .get(&entity)
+        let id = self
+            .body_id(entity)
             .ok_or(BaryxError::UnknownEntity(entity))?;
-        self.set_enabled_checked(id, true, |world| {
-            world.sync_queries()?;
-            Ok(())
-        })?;
+        if !self.core.quarantine.is_quarantined(entity) {
+            return Ok(false);
+        }
+        self.set_enabled_checked(id, !self.core.previously_disabled.contains(&entity))?;
         self.core.cancel_quarantine(entity);
+        Ok(true)
+    }
+    fn set_enabled_checked(&mut self, id: BodyId, enabled: bool) -> Result<(), BaryxError> {
+        self.world
+            .try_sync_transaction(|world| -> Result<(), BaryxError> {
+                world.set_body_enabled(id, enabled)?;
+                world.sync_queries()?;
+                Ok(())
+            })?;
+        self.refresh_stage_digests();
         Ok(())
     }
 
-    /// Physically destroys quarantined entities strictly behind `committed` (`exit_tick < committed`)
-    /// as an all-or-nothing transaction: pre-validates every bound handle and guards physics
-    /// destruction with a world snapshot backup so any failure restores pre-reclaim state cleanly.
-    ///
-    /// Note: once `baryx v0.6` is adopted, the inner destroy loop maps directly to
-    /// `World3d::destroy_bodies_batch`.
+    /// Destroy eligible bindings atomically after validating all handles.
     pub fn reclaim_quarantined(
         &mut self,
         committed: CompletedTick,
@@ -462,34 +429,22 @@ impl<D: BaryxSimDriver3d> BaryxHost3d<D> {
             return Ok(Vec::new());
         }
         if plan.has_live {
-            let mut backup = World3dSnapshot::default();
-            self.world.capture_snapshot(&mut backup);
-            let destroy_res: Result<(), BaryxError> = (|| {
-                for item in &plan.entries {
-                    if let Some(id) = item.body {
-                        self.world.destroy_body(id)?;
+            self.world
+                .try_sync_transaction(|world| -> Result<(), BaryxError> {
+                    for item in &plan.entries {
+                        if let Some(id) = item.body {
+                            world.destroy_body(id)?;
+                        }
                     }
-                }
-                self.world.sync_queries()?;
-                Ok(())
-            })();
-            if let Err(err) = destroy_res {
-                let rescued = self
-                    .world
-                    .restore_snapshot(&backup)
-                    .and_then(|()| self.world.sync_queries().map(|_| ()));
-                self.world.recycle_snapshot(&mut backup);
-                return Err(match rescued {
-                    Ok(()) => err,
-                    Err(_) => BaryxError::RollbackRescueFailed,
-                });
-            }
-            self.world.recycle_snapshot(&mut backup);
+                    world.sync_queries()?;
+                    Ok(())
+                })?;
+            self.refresh_stage_digests();
         }
         Ok(self.core.commit_reclaimed(&plan))
     }
 
-    /// Applies a single-owner floating-origin shift `delta` to `World3d` and driver extensions
+    /// Applies a single-owner floating-origin shift `delta` to `World3d` and rollback extensions
     /// atomically (capturing a joint backup snapshot so any failure restores pre-shift state).
     pub fn shift_origin(&mut self, delta: Vec3) -> Result<u32, BaryxError> {
         let _guard = DeterministicFpGuard::enter();
@@ -499,74 +454,33 @@ impl<D: BaryxSimDriver3d> BaryxHost3d<D> {
         let delta_f64 = [f64::from(delta.x), f64::from(delta.y), f64::from(delta.z)];
         let next_origin = self.core.origin.prepare_shift(delta_f64)?;
 
-        let mut backup_world = World3dSnapshot::default();
-        self.world.capture_snapshot(&mut backup_world);
-        let mut backup_extra = None;
-        self.driver.capture_extra(&mut backup_extra);
-
-        let result: Result<(), BaryxError> = (|| {
-            self.world.shift_origin(delta)?;
-            self.driver.on_shift_origin(delta)?;
-            self.world.sync_queries()?;
-            Ok(())
-        })();
-
-        if let Err(err) = result {
-            let rescued = Self::restore_backup_checked(
-                &mut self.world,
-                &mut self.driver,
-                &mut backup_world,
-                &backup_extra,
-            );
-            return Err(match rescued {
-                Ok(()) => err,
-                Err(rescue_err) => rescue_err,
-            });
-        }
-
-        self.world.recycle_snapshot(&mut backup_world);
-        self.core.origin = next_origin;
-        Ok(self.core.origin.epoch())
-    }
-
-    fn set_enabled_checked(
-        &mut self,
-        id: BodyId,
-        enabled: bool,
-        sync: impl FnOnce(&mut World3d) -> Result<(), BaryxError>,
-    ) -> Result<(), BaryxError> {
-        let mut backup = World3dSnapshot::default();
-        self.world.capture_snapshot(&mut backup);
-        let result = self
-            .world
-            .set_body_enabled(id, enabled)
-            .map_err(BaryxError::from)
-            .and_then(|_| sync(&mut self.world));
-        if let Err(error) = result {
-            // No driver callbacks ran during this mutation.
-            Self::restore_backup_checked(&mut self.world, &mut self.driver, &mut backup, &None)?;
-            return Err(error);
-        }
-        self.world.recycle_snapshot(&mut backup);
-        Ok(())
-    }
-
-    fn restore_backup_checked(
-        world: &mut World3d,
-        driver: &mut D,
-        backup_world: &mut World3dSnapshot,
-        backup_extra: &Option<D::ExtraSnapshot>,
-    ) -> Result<(), BaryxError> {
-        let res = (|| -> Result<(), PhysicsError> {
-            world.restore_snapshot(backup_world)?;
-            if let Some(ex) = backup_extra.as_ref() {
-                driver.restore_extra(ex)?;
-            }
+        self.with_extra_transaction(|world, extra| {
+            world.shift_origin(delta)?;
+            extra.on_shift_origin(delta)?;
             world.sync_queries()?;
             Ok(())
-        })();
-        world.recycle_snapshot(backup_world);
-        res.map_err(|_| BaryxError::RollbackRescueFailed)
+        })?;
+        self.core.origin = next_origin;
+        Ok(next_origin.epoch())
+    }
+
+    fn with_extra_transaction(
+        &mut self,
+        run: impl FnOnce(&mut World3d, &mut E) -> Result<(), BaryxError>,
+    ) -> Result<(), BaryxError> {
+        let mut before = None;
+        self.extra.capture(&mut before);
+        let result = self
+            .world
+            .try_sync_transaction(|world| run(world, &mut self.extra));
+        if result.is_ok() {
+            self.refresh_stage_digests();
+        } else if let Some(snapshot) = before {
+            self.extra
+                .restore(&snapshot)
+                .map_err(|_| BaryxError::RollbackRescueFailed)?;
+        }
+        result
     }
 
     fn refresh_stage_digests(&mut self) {
@@ -581,8 +495,8 @@ impl<D: BaryxSimDriver3d> BaryxHost3d<D> {
     }
 }
 
-impl<D: BaryxSimDriver3d> RollbackBackend for BaryxHost3d<D> {
-    type Snapshot = BaryxSnapshot3d<D::ExtraSnapshot>;
+impl<D: BaryxSimDriver3d<E>, E: BaryxRollbackExtra3d> RollbackBackend for BaryxHost3d<D, E> {
+    type Snapshot = BaryxSnapshot3d<E::Snapshot>;
     type Input = D::Input;
     type Error = BaryxError;
 
@@ -600,8 +514,11 @@ impl<D: BaryxSimDriver3d> RollbackBackend for BaryxHost3d<D> {
             })
         });
         self.world.capture_snapshot(&mut entry.world_snap);
+        if entry.meta.host_id != self.core.host_id {
+            entry.extra = None;
+        }
         entry.meta.capture_from(&self.core);
-        self.driver.capture_extra(&mut entry.extra);
+        self.extra.capture(&mut entry.extra);
         Ok(())
     }
 
@@ -609,7 +526,7 @@ impl<D: BaryxSimDriver3d> RollbackBackend for BaryxHost3d<D> {
         let _guard = DeterministicFpGuard::enter();
         self.world.restore_snapshot(&snapshot.world_snap)?;
         if let Some(extra) = snapshot.extra.as_ref() {
-            self.driver.restore_extra(extra)?;
+            self.extra.restore(extra)?;
         }
         self.world.sync_queries()?;
         snapshot.meta.restore_into(&mut self.core);
@@ -631,8 +548,14 @@ impl<D: BaryxSimDriver3d> RollbackBackend for BaryxHost3d<D> {
         let _guard = DeterministicFpGuard::enter();
         let before = self.world.step_index();
         verify_pre_step_index(frame.get(), before)?;
-        self.driver
-            .step_world(&mut self.world, &self.core.entities, frame, self.dt, inputs)?;
+        self.driver.step_world(
+            &mut self.world,
+            &self.core.entities,
+            &mut self.extra,
+            frame,
+            self.dt,
+            inputs,
+        )?;
         verify_step_index(before, self.world.step_index())?;
         self.refresh_stage_digests();
         Ok(())
@@ -646,12 +569,14 @@ impl<D: BaryxSimDriver3d> RollbackBackend for BaryxHost3d<D> {
             STATE_DIGEST_DOMAIN_3D,
             world_digest,
             meta_digest,
-            self.driver.extra_digest(),
+            self.extra.digest(),
         ))
     }
 }
 
-impl<D: BaryxSimDriver3d> NonDestructiveReconcile for BaryxHost3d<D> {
+impl<D: BaryxSimDriver3d<E>, E: BaryxRollbackExtra3d> NonDestructiveReconcile
+    for BaryxHost3d<D, E>
+{
     type Error = BaryxError;
 
     fn reconcile_entity(
@@ -667,17 +592,18 @@ impl<D: BaryxSimDriver3d> NonDestructiveReconcile for BaryxHost3d<D> {
             .ok_or(BaryxError::UnknownEntity(entity))?;
 
         // Quarantine & static safety: baryx::reconcile_body_state rejects Static and SET_DISABLED.
-        if self.core.quarantine.is_quarantined(entity)
-            || !self.world.is_body_enabled(id).unwrap_or(false)
+        if !self
+            .world
+            .is_body_enabled(id)
+            .ok_or(BaryxError::UnknownBody(id))?
+            || self.core.quarantine.is_quarantined(entity)
             || self.world.body_type(id) == Some(BodyType::Static)
         {
             return Ok(NonDestructiveOutcome::SkippedDisabledOrStatic);
         }
 
         let local_pos = self.core.origin.global_to_local(target.position);
-        if !local_pos[0].is_finite()
-            || !local_pos[1].is_finite()
-            || !local_pos[2].is_finite()
+        if !local_pos.iter().all(|v| v.is_finite())
             || !target.rotation.iter().all(|v| v.is_finite())
             || !target.linear_velocity.iter().all(|v| v.is_finite())
             || !target.angular_velocity.iter().all(|v| v.is_finite())
@@ -694,12 +620,8 @@ impl<D: BaryxSimDriver3d> NonDestructiveReconcile for BaryxHost3d<D> {
             return Err(BaryxError::InvalidKinematics);
         }
 
-        let q_raw = Quat::from_xyzw(
-            target.rotation[0],
-            target.rotation[1],
-            target.rotation[2],
-            target.rotation[3],
-        );
+        let [x, y, z, w] = target.rotation;
+        let q_raw = Quat::from_xyzw(x, y, z, w);
         let q_len_sq =
             q_raw.x * q_raw.x + q_raw.y * q_raw.y + q_raw.z * q_raw.z + q_raw.w * q_raw.w;
         if !q_len_sq.is_finite() || q_len_sq < 1e-8 {
@@ -720,11 +642,11 @@ impl<D: BaryxSimDriver3d> NonDestructiveReconcile for BaryxHost3d<D> {
         let cur_pose = self
             .world
             .body_transform(id)
-            .ok_or(BaryxError::UnknownEntity(entity))?;
+            .ok_or(BaryxError::UnknownBody(id))?;
         let (cur_lv, cur_av) = self
             .world
             .body_velocity(id)
-            .ok_or(BaryxError::UnknownEntity(entity))?;
+            .ok_or(BaryxError::UnknownBody(id))?;
         let was_awake = self.world.is_body_awake(id).unwrap_or(false);
 
         let dx = f64::from(pos_f32.x) - f64::from(cur_pose.p.x);
@@ -774,76 +696,48 @@ impl<D: BaryxSimDriver3d> NonDestructiveReconcile for BaryxHost3d<D> {
             step_policy.preserve_sleep = false;
         }
 
-        // Guard multi-step pose + sleep + query-sync mutation with a snapshot backup so a failure
-        // in `set_body_sleeping` or `sync_queries` never leaves a half-mutated pose behind!
-        let mut backup_world = World3dSnapshot::default();
-        self.world.capture_snapshot(&mut backup_world);
-
-        let apply_res: Result<(BaryxReconcileOutcome, bool), BaryxError> = (|| {
-            let outcome = self.world.reconcile_body_state(
+        let result = self.world.try_sync_transaction(|world| {
+            let outcome = world.reconcile_body_state(
                 id,
                 BodyPose3d::new(pos_f32, q),
                 lin_vel,
                 ang_vel,
                 step_policy,
             )?;
-
-            let mut sleep_changed = false;
-            if is_dynamic {
-                let post_awake = self.world.is_body_awake(id).unwrap_or(false);
-                if post_awake == target.authoritative_sleeping {
-                    self.world
-                        .set_body_sleeping(id, target.authoritative_sleeping)?;
-                    sleep_changed = true;
-                }
+            // Baryx normalizes again, which can move a rotation across the threshold.
+            if db.escalate_teleport_to_hard_rollback
+                && matches!(outcome, BaryxReconcileOutcome::Teleported)
+            {
+                return Err(ReconcileAbort::Teleport);
             }
-
-            if !matches!(outcome, BaryxReconcileOutcome::Skipped) || sleep_changed {
-                self.world.sync_queries()?;
+            let sleep_changed =
+                is_dynamic && world.is_body_awake(id) == Some(target.authoritative_sleeping);
+            if sleep_changed {
+                world.set_body_sleeping(id, target.authoritative_sleeping)?;
             }
-            Ok((outcome, sleep_changed))
-        })();
-
-        let (outcome, sleep_changed) = match apply_res {
-            Ok(v) => {
-                self.world.recycle_snapshot(&mut backup_world);
-                v
+            if matches!(outcome, BaryxReconcileOutcome::Skipped) && !sleep_changed {
+                return Ok(NonDestructiveOutcome::SkippedNoOp);
             }
-            Err(err) => {
-                let rescued = self
-                    .world
-                    .restore_snapshot(&backup_world)
-                    .and_then(|()| self.world.sync_queries().map(|_| ()));
-                self.world.recycle_snapshot(&mut backup_world);
-                if rescued.is_err() {
-                    return Err(BaryxError::RollbackRescueFailed);
-                }
-                return Err(err);
+            world.sync_queries()?;
+            Ok(match outcome {
+                BaryxReconcileOutcome::Teleported => NonDestructiveOutcome::Teleported,
+                _ => NonDestructiveOutcome::ReconciledPreservingWarmStart {
+                    woke_body: !was_awake && world.is_body_awake(id) == Some(true),
+                },
+            })
+        });
+        match result {
+            Err(ReconcileAbort::Teleport) => Ok(NonDestructiveOutcome::RequiresHardRollback),
+            Err(ReconcileAbort::Physics(err)) => Err(err.into()),
+            Ok(outcome) => {
+                self.refresh_stage_digests();
+                Ok(outcome)
             }
-        };
-
-        let now_awake = self.world.is_body_awake(id).unwrap_or(false);
-        match outcome {
-            BaryxReconcileOutcome::Skipped => {
-                if sleep_changed {
-                    Ok(NonDestructiveOutcome::ReconciledPreservingWarmStart {
-                        woke_body: !was_awake && now_awake,
-                    })
-                } else {
-                    Ok(NonDestructiveOutcome::SkippedNoOp)
-                }
-            }
-            BaryxReconcileOutcome::SoftReconciled => {
-                Ok(NonDestructiveOutcome::ReconciledPreservingWarmStart {
-                    woke_body: !was_awake && now_awake,
-                })
-            }
-            BaryxReconcileOutcome::Teleported => Ok(NonDestructiveOutcome::Teleported),
         }
     }
 }
 
-impl<D: BaryxSimDriver3d> PortableCheckpoint for BaryxHost3d<D> {
+impl<D: BaryxSimDriver3d<E>, E: BaryxRollbackExtra3d> PortableCheckpoint for BaryxHost3d<D, E> {
     type Error = BaryxError;
 
     fn checkpoint_format_tag(&self) -> &'static [u8] {
@@ -852,13 +746,20 @@ impl<D: BaryxSimDriver3d> PortableCheckpoint for BaryxHost3d<D> {
 
     fn encode_checkpoint(&self, out: &mut Vec<u8>) -> Result<BeforeFrame, Self::Error> {
         let _guard = DeterministicFpGuard::enter();
+        validate_bindings(&self.core.entities, &self.core.quarantine, |id| {
+            (
+                self.world.is_body_enabled(id),
+                self.world.body_user_data(id),
+            )
+        })?;
         let mut registry = CustomConstraintRegistry3d::new();
-        self.driver.register_custom_constraints(&mut registry)?;
+        self.driver
+            .register_custom_constraints(&self.extra, &mut registry)?;
         let mut world_bytes = Vec::new();
         self.world
             .encode_binary_state_with_registry(&mut world_bytes, &registry)?;
         let mut extra_bytes = Vec::new();
-        self.driver.encode_extra(&mut extra_bytes)?;
+        self.extra.encode(&mut extra_bytes)?;
 
         encode_adapter_envelope(
             EnvelopeEncodeInputs {
@@ -866,6 +767,7 @@ impl<D: BaryxSimDriver3d> PortableCheckpoint for BaryxHost3d<D> {
                 origin: &self.core.origin,
                 entities: &self.core.entities,
                 quarantine: &self.core.quarantine,
+                previously_disabled: &self.core.previously_disabled,
                 world_bytes: &world_bytes,
                 extra_bytes: &extra_bytes,
                 max_envelope_bytes: self.core.max_envelope_bytes,
@@ -882,71 +784,30 @@ impl<D: BaryxSimDriver3d> PortableCheckpoint for BaryxHost3d<D> {
             bytes,
             self.core.max_envelope_bytes,
         )?;
-
-        // Build and register custom constraint codecs BEFORE capturing `backup_world` so a
-        // registration failure never drops an unrecycled CoW snapshot.
         let mut registry = CustomConstraintRegistry3d::new();
-        self.driver.register_custom_constraints(&mut registry)?;
-
-        // Capture atomic backup before mutating `world` or `driver` so partial decode failures
-        // restore live state cleanly or explicitly surface `RollbackRescueFailed`!
-        let mut backup_world = World3dSnapshot::default();
-        self.world.capture_snapshot(&mut backup_world);
-        let mut backup_extra = None;
-        self.driver.capture_extra(&mut backup_extra);
-
-        let decode_res: Result<(), BaryxError> = (|| {
-            self.world.decode_binary_state_with_registry_and_limits(
+        self.driver
+            .register_custom_constraints(&self.extra, &mut registry)?;
+        let limits = self.core.binary_limits;
+        self.with_extra_transaction(|world, extra| {
+            world.decode_binary_state_with_registry_and_limits(
                 decoded.world_bytes,
                 &registry,
-                self.core.binary_limits,
+                limits,
             )?;
-
-            // Verify every persisted entity handle exists AND carries canonical `user_data`.
-            for (&entity, &body_id) in &decoded.entities {
-                if self.world.body_transform(body_id).is_none()
-                    || self.world.body_user_data(body_id) != Some(entity.network_id.get())
-                {
-                    return Err(BaryxError::MalformedCheckpointFrame);
-                }
-            }
-
-            // Enforce zero-phantom-wall invariant: every quarantined entity MUST be disabled!
-            for (q_entity, _) in decoded.quarantine.iter() {
-                let Some(&body_id) = decoded.entities.get(&q_entity) else {
-                    return Err(BaryxError::MalformedCheckpointFrame);
-                };
-                if self.world.is_body_enabled(body_id) != Some(false) {
-                    return Err(BaryxError::MalformedCheckpointFrame);
-                }
-            }
-
-            self.driver.decode_extra(decoded.extra_bytes)?;
-            self.world.sync_queries()?;
+            validate_bindings(&decoded.entities, &decoded.quarantine, |id| {
+                (world.is_body_enabled(id), world.body_user_data(id))
+            })
+            .map_err(|_| BaryxError::MalformedCheckpointFrame)?;
+            extra.decode(decoded.extra_bytes)?;
+            world.sync_queries()?;
             Ok(())
-        })();
-
-        if let Err(err) = decode_res {
-            let rescued = Self::restore_backup_checked(
-                &mut self.world,
-                &mut self.driver,
-                &mut backup_world,
-                &backup_extra,
-            );
-            return Err(match rescued {
-                Ok(()) => err,
-                Err(rescue_err) => rescue_err,
-            });
-        }
-
-        self.world.recycle_snapshot(&mut backup_world);
+        })?;
         self.core.commit_decoded_envelope(decoded);
-        self.refresh_stage_digests();
         Ok(BeforeFrame(self.world.step_index()))
     }
 }
 
-impl<D: BaryxSimDriver3d> DeterminismDiagnostics for BaryxHost3d<D> {
+impl<D: BaryxSimDriver3d<E>, E: BaryxRollbackExtra3d> DeterminismDiagnostics for BaryxHost3d<D, E> {
     fn stage_digests(&self) -> &[StageDigestEntry] {
         &self.core.cached_stages
     }
@@ -1007,63 +868,22 @@ pub fn reconcile_vehicle_3d(
     policy: ReconcilePolicy,
 ) -> Result<NonDestructiveOutcome, BaryxError> {
     let _guard = DeterministicFpGuard::enter();
-    let chassis = vehicle.chassis();
-    let was_awake = world.is_body_awake(chassis).unwrap_or(false);
-    let outcome = vehicle.reconcile_state(world, pose, lin_vel, ang_vel, wheels, policy)?;
-    if !matches!(outcome, BaryxReconcileOutcome::Skipped) {
-        world.sync_queries()?;
-    }
-    let now_awake = world.is_body_awake(chassis).unwrap_or(false);
-    Ok(match outcome {
-        BaryxReconcileOutcome::Skipped => NonDestructiveOutcome::SkippedNoOp,
-        BaryxReconcileOutcome::SoftReconciled => {
-            NonDestructiveOutcome::ReconciledPreservingWarmStart {
-                woke_body: !was_awake && now_awake,
-            }
+    world.try_sync_transaction(|world| {
+        let chassis = vehicle.chassis();
+        let was_awake = world.is_body_awake(chassis).unwrap_or(false);
+        let outcome = vehicle.reconcile_state(world, pose, lin_vel, ang_vel, wheels, policy)?;
+        if !matches!(outcome, BaryxReconcileOutcome::Skipped) {
+            world.sync_queries()?;
         }
-        BaryxReconcileOutcome::Teleported => NonDestructiveOutcome::Teleported,
+        let now_awake = world.is_body_awake(chassis).unwrap_or(false);
+        Ok(match outcome {
+            BaryxReconcileOutcome::Skipped => NonDestructiveOutcome::SkippedNoOp,
+            BaryxReconcileOutcome::SoftReconciled => {
+                NonDestructiveOutcome::ReconciledPreservingWarmStart {
+                    woke_body: !was_awake && now_awake,
+                }
+            }
+            BaryxReconcileOutcome::Teleported => NonDestructiveOutcome::Teleported,
+        })
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    struct NoopDriver3d;
-
-    impl BaryxSimDriver3d for NoopDriver3d {
-        type Input = u8;
-        type ExtraSnapshot = ();
-
-        fn step_world(
-            &mut self,
-            world: &mut World3d,
-            _entities: &BTreeMap<EntityKey, BodyId>,
-            _frame: BeforeFrame,
-            dt: f32,
-            _inputs: &[Self::Input],
-        ) -> Result<(), PhysicsError> {
-            world.step(dt)
-        }
-    }
-
-    #[test]
-    fn sync_failure_restores_enabled_state_in_both_directions() {
-        let mut host = BaryxHost3d::new(World3d::new(), NoopDriver3d, 1.0 / 60.0);
-        let key = EntityKey::new(reelback_core::NetworkEntityId::new(1).unwrap(), 0);
-        let id = host
-            .create_replicated_body(key, BodyDesc3d::dynamic_at(Vec3::ZERO))
-            .unwrap();
-        for enabled in [false, true] {
-            if enabled {
-                host.quarantine_entity(key, CompletedTick(1)).unwrap();
-            }
-            let result = host.set_enabled_checked(id, enabled, |world| {
-                assert_eq!(world.is_body_enabled(id), Some(enabled));
-                Err(BaryxError::InvalidKinematics)
-            });
-            assert_eq!(result, Err(BaryxError::InvalidKinematics));
-            assert_eq!(host.world().is_body_enabled(id), Some(!enabled));
-            assert_eq!(host.quarantine().is_quarantined(key), enabled);
-        }
-    }
 }

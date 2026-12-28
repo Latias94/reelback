@@ -110,8 +110,7 @@ impl DeadbandSettings {
             deadband_ang_vel_rad_s: self.deadband_ang_vel_rad_s,
             hard_rollback_pos_m,
             hard_rollback_rot_rad,
-            supports_non_destructive: preserve_warm_start
-                || !self.escalate_teleport_to_hard_rollback,
+            supports_non_destructive: preserve_warm_start,
         }
     }
 }
@@ -124,6 +123,7 @@ pub(crate) struct HostCore {
     pub entities_rev: u64,
     pub next_entities_rev: u64,
     pub quarantine: QuarantineTable,
+    pub previously_disabled: alloc::collections::BTreeSet<EntityKey>,
     pub quarantine_rev: u64,
     pub next_quarantine_rev: u64,
     pub origin: OriginRegistry,
@@ -143,6 +143,7 @@ impl HostCore {
             entities_rev: 1,
             next_entities_rev: 1,
             quarantine: QuarantineTable::new(),
+            previously_disabled: Default::default(),
             quarantine_rev: 1,
             next_quarantine_rev: 1,
             origin: OriginRegistry::new(),
@@ -251,13 +252,22 @@ impl HostCore {
         Ok(old_body)
     }
 
-    pub(crate) fn record_quarantine(&mut self, entity: EntityKey, exit_tick: CompletedTick) {
+    pub(crate) fn record_quarantine(
+        &mut self,
+        entity: EntityKey,
+        exit_tick: CompletedTick,
+        enabled: bool,
+    ) {
+        if !self.quarantine.is_quarantined(entity) && !enabled {
+            self.previously_disabled.insert(entity);
+        }
         self.quarantine.quarantine_on_exit(entity, exit_tick);
         self.bump_quarantine_rev();
     }
 
     pub(crate) fn cancel_quarantine(&mut self, entity: EntityKey) {
         if self.quarantine.cancel_on_reentry(entity) {
+            self.previously_disabled.remove(&entity);
             self.bump_quarantine_rev();
         }
     }
@@ -298,6 +308,7 @@ impl HostCore {
                 .quarantine
                 .confirm_reclaimed(item.entity, item.exit_tick)
             {
+                self.previously_disabled.remove(&item.entity);
                 quarantine_changed = true;
             }
             if let Some(id) = item.body {
@@ -323,12 +334,19 @@ impl HostCore {
         self.reverse = decoded.reverse;
         self.bump_entities_rev();
         self.quarantine = decoded.quarantine;
+        self.previously_disabled = decoded.previously_disabled;
         self.bump_quarantine_rev();
     }
 
     #[must_use]
     pub(crate) fn adapter_metadata_digest(&self, magic: &[u8]) -> [u8; 32] {
-        metadata_digest(magic, &self.entities, &self.quarantine, &self.origin)
+        metadata_digest(
+            magic,
+            &self.entities,
+            &self.quarantine,
+            &self.previously_disabled,
+            &self.origin,
+        )
     }
 }
 
@@ -351,6 +369,7 @@ pub(crate) struct SnapshotMeta {
     pub entities: BTreeMap<EntityKey, BodyId>,
     pub reverse: BTreeMap<BodyId, EntityKey>,
     pub quarantine: QuarantineTable,
+    pub previously_disabled: alloc::collections::BTreeSet<EntityKey>,
     pub origin: OriginRegistry,
     pub cached_stages: Vec<StageDigestEntry>,
     pub host_id: u64,
@@ -365,6 +384,7 @@ impl SnapshotMeta {
             entities: BTreeMap::new(),
             reverse: BTreeMap::new(),
             quarantine: QuarantineTable::new(),
+            previously_disabled: Default::default(),
             origin: OriginRegistry::new(),
             cached_stages: Vec::new(),
             host_id: 0,
@@ -381,6 +401,8 @@ impl SnapshotMeta {
         }
         if self.host_id != core.host_id || self.quarantine_rev != core.quarantine_rev {
             self.quarantine = core.quarantine.clone();
+            self.previously_disabled
+                .clone_from(&core.previously_disabled);
             self.quarantine_rev = core.quarantine_rev;
         }
         self.host_id = core.host_id;
@@ -406,6 +428,8 @@ impl SnapshotMeta {
             || self.quarantine_rev == 0
         {
             core.quarantine = self.quarantine.clone();
+            core.previously_disabled
+                .clone_from(&self.previously_disabled);
             if core.host_id == self.host_id {
                 core.quarantine_rev = self.quarantine_rev;
             } else {
@@ -480,3 +504,86 @@ pub(crate) fn verim_parity_digest() -> [u8; 32] {
     h.update(&verim::parity_digest_f64(SimdMode::Auto).to_le_bytes());
     *h.finalize().as_bytes()
 }
+
+/// A teleport is a transaction abort even when the engine reports success.
+pub(crate) enum ReconcileAbort {
+    Teleport,
+    Physics(baryx_foundation::error::PhysicsError),
+}
+impl From<baryx_foundation::error::PhysicsError> for ReconcileAbort {
+    fn from(error: baryx_foundation::error::PhysicsError) -> Self {
+        Self::Physics(error)
+    }
+}
+
+pub(crate) fn validate_bindings(
+    entities: &BTreeMap<EntityKey, BodyId>,
+    quarantine: &QuarantineTable,
+    inspect: impl Fn(BodyId) -> (Option<bool>, Option<u64>),
+) -> Result<(), BaryxError> {
+    for (&key, &id) in entities {
+        let (enabled, data) = inspect(id);
+        let enabled = enabled.ok_or(BaryxError::UnknownBody(id))?;
+        if data != Some(key.network_id.get()) {
+            return Err(BaryxError::UserDataMismatch);
+        }
+        if enabled && quarantine.is_quarantined(key) {
+            return Err(BaryxError::MalformedCheckpointFrame);
+        }
+    }
+    if quarantine
+        .iter()
+        .any(|(key, _)| !entities.contains_key(&key))
+    {
+        return Err(BaryxError::MalformedCheckpointFrame);
+    }
+    Ok(())
+}
+
+macro_rules! rollback_extra {
+    ($name:ident, $delta:ty) => {
+        /// All persistent gameplay state outside the physics world participates in rollback.
+        pub trait $name {
+            /// Host-local reusable snapshot.
+            type Snapshot;
+            /// Write a complete snapshot, reusing storage from this host if present.
+            fn capture(&self, slot: &mut Option<Self::Snapshot>);
+            /// Restore all state captured by the corresponding snapshot.
+            fn restore(&mut self, snapshot: &Self::Snapshot) -> Result<(), PhysicsError>;
+            /// Return the deterministic state digest, or None for stateless behavior.
+            fn digest(&self) -> Option<[u8; 32]>;
+            /// Serialize the portable trailer.
+            fn encode(&self, out: &mut Vec<u8>) -> Result<(), BaryxError>;
+            /// Validate and restore the full portable trailer.
+            fn decode(&mut self, bytes: &[u8]) -> Result<(), BaryxError>;
+            /// Rebase any local coordinates alongside the world.
+            fn on_shift_origin(&mut self, delta: $delta) -> Result<(), PhysicsError>;
+        }
+        impl $name for () {
+            type Snapshot = ();
+            fn capture(&self, slot: &mut Option<()>) {
+                *slot = None;
+            }
+            fn restore(&mut self, _: &()) -> Result<(), PhysicsError> {
+                Ok(())
+            }
+            fn digest(&self) -> Option<[u8; 32]> {
+                None
+            }
+            fn encode(&self, _: &mut Vec<u8>) -> Result<(), BaryxError> {
+                Ok(())
+            }
+            fn decode(&mut self, bytes: &[u8]) -> Result<(), BaryxError> {
+                if bytes.is_empty() {
+                    Ok(())
+                } else {
+                    Err(BaryxError::MalformedCheckpointFrame)
+                }
+            }
+            fn on_shift_origin(&mut self, _: $delta) -> Result<(), PhysicsError> {
+                Ok(())
+            }
+        }
+    };
+}
+pub(crate) use rollback_extra;

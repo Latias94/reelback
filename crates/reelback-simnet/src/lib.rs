@@ -18,7 +18,7 @@
 //! srv.poll(Timestamp::ZERO, &mut evs, PollBudget::default());
 //! cli.poll(Timestamp::ZERO, &mut evs, PollBudget::default());
 //!
-//! srv.try_send(s_sid, OutboundMessage::reliable_ordered(b"ping".to_vec())).unwrap();
+//! assert!(srv.try_send(s_sid, OutboundMessage::reliable_ordered(b"ping".to_vec())).is_ok());
 //! srv.flush(Timestamp::from_millis(1));
 //!
 //! evs.clear();
@@ -127,7 +127,7 @@ pub struct LinkProfile {
     pub reorder_extra_delay_us: u64,
     /// Probability of duplicating a datagram on `Lane::UnreliableFast` (ppm).
     pub duplicate_ppm: u32,
-    /// Optional bandwidth ceiling in bytes/second (models serialization queuing delay).
+    /// Optional bytes/second. Zero pauses pending sends and rejects new ones with WouldBlock.
     pub bandwidth_bytes_per_sec: Option<u64>,
     /// Maximum unreliable payload size in bytes (dynamically mutable to test path MTU shrink).
     pub max_unreliable_payload: usize,
@@ -276,26 +276,84 @@ impl LinkProfile {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct EndpointKey {
+    index: usize,
+    generation: u32,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Charge {
+    Original(Lane),
+    Duplicate,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Sender {
+    endpoint: EndpointKey,
+    session: SessionId,
+    charge: Charge,
+}
+
+/// Rolling history of the last 128 actual attempts, including native reliable loss.
+#[derive(Debug, Default)]
+struct LossWindow {
+    lost: u128,
+    samples: u32,
+}
+impl LossWindow {
+    fn record(&mut self, lost: bool) {
+        self.lost = (self.lost << 1) | u128::from(lost);
+        self.samples = (self.samples + 1).min(128);
+    }
+    fn ppm(&self) -> Option<u32> {
+        (self.lost.count_ones() * 1_000_000).checked_div(self.samples)
+    }
+}
+
 #[derive(Debug, Clone)]
 struct ScheduledEvent {
     deliver_at: Timestamp,
     seq: u64,
     event: TransportEvent,
     payload_bytes: usize,
-    sender_endpoint: Option<usize>,
-    sender_session: Option<SessionId>,
-    sender_lane: Option<Lane>,
+    sender: Option<Sender>,
+}
+
+/// Only an open link or a remote close still in flight can accept sends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    Open,
+    RemoteClosing,
+    Closed,
+    TerminalDelivered,
+}
+impl Phase {
+    fn connected(self) -> bool {
+        matches!(self, Self::Open | Self::RemoteClosing)
+    }
+    fn accepts(self, event: &TransportEvent) -> bool {
+        match self {
+            Self::Open | Self::RemoteClosing => true,
+            Self::Closed => matches!(event, TransportEvent::Disconnected { .. }),
+            Self::TerminalDelivered => false,
+        }
+    }
 }
 
 #[derive(Debug)]
 struct LinkState {
-    peer_endpoint: usize,
+    peer_endpoint: EndpointKey,
     peer_session: SessionId,
     profile: LinkProfile,
     limits: PayloadLimits,
-    connected: bool,
+    phase: Phase,
     in_burst_loss: bool,
     bandwidth_free_at: Timestamp,
+    serialization_remainder: u128,
+    loss: LossWindow,
+    duplicate_messages: usize,
+    duplicate_bytes: usize,
     ordered_tail_at: Timestamp,
     lost_tracker: LostRunTracker,
     tx_bytes: u64,
@@ -303,23 +361,25 @@ struct LinkState {
     application_drops: u64,
     in_flight_messages: [usize; 3],
     in_flight_bytes: [usize; 3],
-    terminal_scheduled: bool,
-    terminal_delivered: bool,
     pending_messages: [usize; 3],
     pending_bytes: [usize; 3],
     pending_outbound: Vec<OutboundMessage>,
 }
 
 impl LinkState {
-    fn new(peer_endpoint: usize, peer_session: SessionId, profile: LinkProfile) -> Self {
+    fn new(peer_endpoint: EndpointKey, peer_session: SessionId, profile: LinkProfile) -> Self {
         Self {
             peer_endpoint,
             peer_session,
             profile,
             limits: profile.payload_limits(0),
-            connected: true,
+            phase: Phase::Open,
             in_burst_loss: false,
             bandwidth_free_at: Timestamp::ZERO,
+            serialization_remainder: 0,
+            loss: LossWindow::default(),
+            duplicate_messages: 0,
+            duplicate_bytes: 0,
             ordered_tail_at: Timestamp::ZERO,
             lost_tracker: LostRunTracker::new(),
             tx_bytes: 0,
@@ -327,8 +387,6 @@ impl LinkState {
             application_drops: 0,
             in_flight_messages: [0; 3],
             in_flight_bytes: [0; 3],
-            terminal_scheduled: false,
-            terminal_delivered: false,
             pending_messages: [0; 3],
             pending_bytes: [0; 3],
             pending_outbound: Vec::new(),
@@ -343,13 +401,48 @@ impl LinkState {
             .fold(0, usize::saturating_add)
     }
     fn close(&mut self) {
-        self.connected = false;
+        self.phase = Phase::Closed;
         self.pending_outbound.clear();
         self.pending_messages = [0; 3];
         self.pending_bytes = [0; 3];
     }
     fn drained(&self) -> bool {
-        self.terminal_delivered && self.in_flight_messages == [0; 3]
+        self.phase == Phase::TerminalDelivered
+            && self.in_flight_messages == [0; 3]
+            && self.duplicate_messages == 0
+    }
+
+    fn departure(&mut self, now: Timestamp, bytes: usize) -> Timestamp {
+        if self.bandwidth_free_at < now {
+            self.bandwidth_free_at = now;
+            self.serialization_remainder = 0;
+        }
+        if let Some(rate) = self
+            .profile
+            .bandwidth_bytes_per_sec
+            .and_then(core::num::NonZeroU64::new)
+        {
+            let numerator = (bytes as u128) * 1_000_000 + self.serialization_remainder;
+            let rate = u128::from(rate.get());
+            self.serialization_remainder = numerator % rate;
+            let micros = (numerator / rate).min(u128::from(u64::MAX)) as u64;
+            self.bandwidth_free_at = self.bandwidth_free_at.saturating_add_micros(micros);
+        }
+        self.bandwidth_free_at
+    }
+    fn reserve_duplicate(&mut self, bytes: usize) -> bool {
+        if self.duplicate_messages >= MAX_QUEUED_MESSAGES
+            || bytes
+                > self
+                    .profile
+                    .max_send_queue_bytes
+                    .saturating_sub(self.duplicate_bytes)
+        {
+            return false;
+        }
+        self.duplicate_messages += 1;
+        self.duplicate_bytes += bytes;
+        true
     }
 
     fn sample_loss(&mut self, rng: &mut SplitMix64) -> bool {
@@ -380,6 +473,7 @@ impl LinkState {
 
 #[derive(Debug, Default)]
 struct EndpointState {
+    generation: u32,
     links: BTreeMap<SessionId, LinkState>,
     inbox: Vec<ScheduledEvent>,
     ids: SessionIdAllocator,
@@ -414,7 +508,8 @@ struct SimWorld {
     now: Timestamp,
     next_seq: u64,
     endpoints: Vec<EndpointState>,
-    scheduled: Vec<(usize, ScheduledEvent)>,
+    free: Vec<EndpointKey>,
+    scheduled: Vec<(EndpointKey, ScheduledEvent)>,
 }
 
 impl SimWorld {
@@ -424,6 +519,7 @@ impl SimWorld {
             now: Timestamp::ZERO,
             next_seq: 1,
             endpoints: Vec::new(),
+            free: Vec::new(),
             scheduled: Vec::new(),
         }
     }
@@ -434,9 +530,116 @@ impl SimWorld {
         s
     }
 
-    fn push_event(&mut self, target_ep: usize, ev: ScheduledEvent) {
-        if let Some(ep) = self.endpoints.get_mut(target_ep) {
+    fn endpoint(&self, key: EndpointKey) -> Option<&EndpointState> {
+        self.endpoints
+            .get(key.index)
+            .filter(|ep| ep.generation == key.generation)
+    }
+    fn endpoint_mut(&mut self, key: EndpointKey) -> Option<&mut EndpointState> {
+        self.endpoints
+            .get_mut(key.index)
+            .filter(|ep| ep.generation == key.generation)
+    }
+    fn push_event(&mut self, target: EndpointKey, ev: ScheduledEvent) {
+        if let Some(ep) = self.endpoint_mut(target) {
             ep.inbox.push(ev);
+        } else {
+            self.release(&ev);
+        }
+    }
+    fn release(&mut self, ev: &ScheduledEvent) {
+        let Some(sender) = ev.sender else {
+            return;
+        };
+        let Some(ep) = self.endpoint_mut(sender.endpoint) else {
+            return;
+        };
+        let Some(link) = ep.links.get_mut(&sender.session) else {
+            return;
+        };
+        match sender.charge {
+            Charge::Original(lane) => {
+                if let Some(count) = link.in_flight_messages.get_mut(lane.index()) {
+                    *count = count.saturating_sub(1);
+                }
+                if let Some(bytes) = link.in_flight_bytes.get_mut(lane.index()) {
+                    *bytes = bytes.saturating_sub(ev.payload_bytes);
+                }
+            }
+            Charge::Duplicate => {
+                link.duplicate_messages = link.duplicate_messages.saturating_sub(1);
+                link.duplicate_bytes = link.duplicate_bytes.saturating_sub(ev.payload_bytes);
+            }
+        }
+        if link.drained() {
+            ep.links.remove(&sender.session);
+        }
+    }
+    fn discard_session(&mut self, key: EndpointKey, session: SessionId) {
+        let Some(ep) = self.endpoint_mut(key) else {
+            return;
+        };
+        let removed: Vec<_> = ep
+            .inbox
+            .extract_if(.., |ev| event_session(&ev.event) == session)
+            .collect();
+        for ev in removed {
+            self.release(&ev);
+        }
+    }
+    fn retire(&mut self, key: EndpointKey) {
+        let Some(ep) = self.endpoint_mut(key) else {
+            return;
+        };
+        let old = core::mem::take(ep);
+        if let Some(generation) = key.generation.checked_add(1) {
+            self.free.push(EndpointKey {
+                index: key.index,
+                generation,
+            });
+        }
+        for ev in old.inbox {
+            self.release(&ev);
+        }
+        // An explicit graceful close owns its remote tail even if the sender is dropped.
+        for link in old.links.into_values() {
+            let session = link.peer_session;
+            let Some(peer) = self.endpoint_mut(link.peer_endpoint) else {
+                continue;
+            };
+            let Some(remote) = peer.links.get_mut(&session) else {
+                continue;
+            };
+            if remote.phase != Phase::Open {
+                continue;
+            }
+            let mut unseen = false;
+            peer.inbox.retain(|ev| {
+                if event_session(&ev.event) != session {
+                    return true;
+                }
+                unseen |= matches!(ev.event, TransportEvent::Connected { .. });
+                false
+            });
+            if unseen {
+                peer.links.remove(&session);
+                continue;
+            }
+            remote.close();
+            let seq = self.next_seq();
+            self.push_event(
+                link.peer_endpoint,
+                ScheduledEvent {
+                    deliver_at: self.now,
+                    seq,
+                    event: TransportEvent::Disconnected {
+                        session,
+                        reason: DisconnectReason::TransportFault(0),
+                    },
+                    sender: None,
+                    payload_bytes: 0,
+                },
+            );
         }
     }
 }
@@ -460,11 +663,22 @@ impl SimNetwork {
     #[must_use]
     pub fn create_endpoint(&self) -> SimDriver {
         let mut w = self.world.borrow_mut();
-        let id = w.endpoints.len();
-        w.endpoints.push(EndpointState::default());
+        let id = w.free.pop().unwrap_or_else(|| {
+            let index = w.endpoints.len();
+            w.endpoints.push(EndpointState::default());
+            EndpointKey {
+                index,
+                generation: 1,
+            }
+        });
+        if let Some(ep) = w.endpoints.get_mut(id.index) {
+            ep.generation = id.generation;
+            ep.ids = SessionIdAllocator::with_start(1, id.generation);
+        }
         SimDriver {
             endpoint_id: id,
-            world: Rc::clone(&self.world),
+            world: self.world.clone(),
+            owners: Rc::new(()),
         }
     }
 
@@ -496,12 +710,10 @@ impl SimNetwork {
         let mut w = self.world.borrow_mut();
         let now = w.now;
         let ea = w
-            .endpoints
-            .get(a.endpoint_id)
+            .endpoint(a.endpoint_id)
             .ok_or(ConnectError::InvalidEndpoint)?;
         let eb = w
-            .endpoints
-            .get(b.endpoint_id)
+            .endpoint(b.endpoint_id)
             .ok_or(ConnectError::InvalidEndpoint)?;
         let mut ids_a = ea.ids;
         let sess_a = ids_a
@@ -520,11 +732,11 @@ impl SimNetwork {
         let caps_b = profile_b_to_a.capabilities();
         let limits_b = link_b.limits;
 
-        if let Some(ep) = w.endpoints.get_mut(a.endpoint_id) {
+        if let Some(ep) = w.endpoint_mut(a.endpoint_id) {
             ep.ids = ids_a;
             ep.links.insert(sess_a, link_a);
         }
-        if let Some(ep) = w.endpoints.get_mut(b.endpoint_id) {
+        if let Some(ep) = w.endpoint_mut(b.endpoint_id) {
             ep.ids = ids_b;
             ep.links.insert(sess_b, link_b);
         }
@@ -542,9 +754,7 @@ impl SimNetwork {
                     limits: limits_a,
                 },
                 payload_bytes: 0,
-                sender_endpoint: None,
-                sender_session: None,
-                sender_lane: None,
+                sender: None,
             },
         );
         let seq_b = w.next_seq();
@@ -560,9 +770,7 @@ impl SimNetwork {
                     limits: limits_b,
                 },
                 payload_bytes: 0,
-                sender_endpoint: None,
-                sender_session: None,
-                sender_lane: None,
+                sender: None,
             },
         );
 
@@ -583,8 +791,7 @@ impl SimNetwork {
         let mut profile = self
             .world
             .borrow()
-            .endpoints
-            .get(driver.endpoint_id)?
+            .endpoint(driver.endpoint_id)?
             .links
             .get(&session)?
             .profile;
@@ -609,17 +816,21 @@ impl SimNetwork {
         let mut w = self.world.borrow_mut();
         let now = w.now;
         let updated_limits = {
-            let Some(ep) = w.endpoints.get_mut(driver.endpoint_id) else {
+            let Some(ep) = w.endpoint_mut(driver.endpoint_id) else {
                 return false;
             };
             let Some(link) = ep.links.get_mut(&session) else {
                 return false;
             };
-            if !link.connected {
+            if !link.phase.connected() {
                 return false;
             }
             let limits = profile.payload_limits(link.limits.revision);
             let capabilities_changed = profile.capabilities() != link.profile.capabilities();
+            if profile.bandwidth_bytes_per_sec != link.profile.bandwidth_bytes_per_sec {
+                link.serialization_remainder = 0;
+            }
+            link.in_burst_loss = false;
             link.profile = profile;
             if capabilities_changed || limits != link.limits {
                 link.limits = limits;
@@ -638,9 +849,7 @@ impl SimNetwork {
                     seq,
                     event: TransportEvent::PayloadLimitsChanged { session, limits },
                     payload_bytes: 0,
-                    sender_endpoint: None,
-                    sender_session: None,
-                    sender_lane: None,
+                    sender: None,
                 },
             );
         }
@@ -651,7 +860,9 @@ impl SimNetwork {
 /// Endpoint handle implementing `reelback-core`'s Sans-IO [`TransportDriver`].
 #[derive(Debug, Clone)]
 pub struct SimDriver {
-    endpoint_id: usize,
+    endpoint_id: EndpointKey,
+    // This token is shared only by clones of this driver, never by the network.
+    owners: Rc<()>,
     world: Rc<RefCell<SimWorld>>,
 }
 
@@ -660,10 +871,21 @@ impl SimDriver {
     #[inline]
     #[must_use]
     pub const fn endpoint_id(&self) -> usize {
-        self.endpoint_id
+        self.endpoint_id.index
+    }
+    /// Generation of this slot, incremented on every reuse.
+    pub const fn endpoint_generation(&self) -> u32 {
+        self.endpoint_id.generation
     }
 }
 
+impl Drop for SimDriver {
+    fn drop(&mut self) {
+        if Rc::strong_count(&self.owners) == 1 {
+            self.world.borrow_mut().retire(self.endpoint_id);
+        }
+    }
+}
 impl TransportDriver for SimDriver {
     fn poll(
         &mut self,
@@ -676,7 +898,7 @@ impl TransportDriver for SimDriver {
             w.now = now;
         }
 
-        let Some(ep) = w.endpoints.get_mut(self.endpoint_id) else {
+        let Some(ep) = w.endpoint_mut(self.endpoint_id) else {
             return PollOutcome::default();
         };
         // Partition in place so future packets do not enter the sort on every tick.
@@ -696,12 +918,10 @@ impl TransportDriver for SimDriver {
         let mut blocked = BTreeSet::new();
         for ev in due.drain(..) {
             let session = event_session(&ev.event);
-            let stale = matches!(ev.event, TransportEvent::Message(_))
-                && !w
-                    .endpoints
-                    .get(self.endpoint_id)
-                    .and_then(|ep| ep.links.get(&session))
-                    .is_some_and(|link| link.connected);
+            let stale = !w
+                .endpoint(self.endpoint_id)
+                .and_then(|ep| ep.links.get(&session))
+                .is_some_and(|link| link.phase.accepts(&ev.event));
             if !stale
                 && (blocked.contains(&session)
                     || tracker.try_consume(ev.payload_bytes) != PollBudgetDecision::Accept)
@@ -712,27 +932,11 @@ impl TransportDriver for SimDriver {
                 continue;
             }
 
-            // Always release sender in-flight accounting once an event reaches the receiver.
-            if let (Some(src_ep), Some(src_sess), Some(lane)) =
-                (ev.sender_endpoint, ev.sender_session, ev.sender_lane)
-                && let Some(ep) = w.endpoints.get_mut(src_ep)
-                && let Some(link) = ep.links.get_mut(&src_sess)
-            {
-                let li = lane.index();
-                if let Some(cnt) = link.in_flight_messages.get_mut(li) {
-                    *cnt = cnt.saturating_sub(1);
-                }
-                if let Some(b) = link.in_flight_bytes.get_mut(li) {
-                    *b = b.saturating_sub(ev.payload_bytes);
-                }
-                if link.drained() {
-                    ep.links.remove(&src_sess);
-                }
-            }
+            w.release(&ev);
             if stale {
                 continue;
             }
-            if let Some(ep) = w.endpoints.get_mut(self.endpoint_id)
+            if let Some(ep) = w.endpoint_mut(self.endpoint_id)
                 && let Some(link) = ep.links.get_mut(&session)
             {
                 match &ev.event {
@@ -741,7 +945,7 @@ impl TransportDriver for SimDriver {
                     }
                     TransportEvent::Disconnected { .. } => {
                         link.close();
-                        link.terminal_delivered = true;
+                        link.phase = Phase::TerminalDelivered;
                         if link.drained() {
                             ep.links.remove(&session);
                         }
@@ -752,7 +956,7 @@ impl TransportDriver for SimDriver {
             events.push(ev.event);
         }
 
-        if let Some(ep) = w.endpoints.get_mut(self.endpoint_id) {
+        if let Some(ep) = w.endpoint_mut(self.endpoint_id) {
             ep.due = due;
         }
         PollOutcome {
@@ -769,7 +973,7 @@ impl TransportDriver for SimDriver {
     ) -> Result<(), RejectedMessage> {
         let mut w = self.world.borrow_mut();
         let now = w.now;
-        let Some(ep) = w.endpoints.get_mut(self.endpoint_id) else {
+        let Some(ep) = w.endpoint_mut(self.endpoint_id) else {
             return Err(RejectedMessage {
                 message,
                 error: SendError::Closed,
@@ -781,7 +985,7 @@ impl TransportDriver for SimDriver {
                 error: SendError::NotConnected,
             });
         };
-        if !link.connected {
+        if !link.phase.connected() {
             return Err(RejectedMessage {
                 message,
                 error: SendError::NotConnected,
@@ -827,8 +1031,9 @@ impl TransportDriver for SimDriver {
             return Ok(());
         }
 
-        if link.pending_outbound.len() + link.in_flight_messages.iter().sum::<usize>()
-            >= MAX_QUEUED_MESSAGES
+        if link.profile.bandwidth_bytes_per_sec == Some(0)
+            || link.pending_outbound.len() + link.in_flight_messages.iter().sum::<usize>()
+                >= MAX_QUEUED_MESSAGES
             || actual > link.profile.max_send_queue_bytes.saturating_sub(queued)
         {
             return Err(RejectedMessage {
@@ -850,9 +1055,9 @@ impl TransportDriver for SimDriver {
 
     fn capabilities(&self, session: SessionId) -> Option<TransportCapabilities> {
         let w = self.world.borrow();
-        let ep = w.endpoints.get(self.endpoint_id)?;
+        let ep = w.endpoint(self.endpoint_id)?;
         let link = ep.links.get(&session)?;
-        if link.connected {
+        if link.phase.connected() {
             Some(link.profile.capabilities())
         } else {
             None
@@ -861,9 +1066,9 @@ impl TransportDriver for SimDriver {
 
     fn payload_limits(&self, session: SessionId) -> Option<PayloadLimits> {
         let w = self.world.borrow();
-        let ep = w.endpoints.get(self.endpoint_id)?;
+        let ep = w.endpoint(self.endpoint_id)?;
         let link = ep.links.get(&session)?;
-        if link.connected {
+        if link.phase.connected() {
             Some(link.limits)
         } else {
             None
@@ -872,7 +1077,7 @@ impl TransportDriver for SimDriver {
 
     fn telemetry(&self, session: SessionId) -> Option<TransportTelemetry> {
         let w = self.world.borrow();
-        let ep = w.endpoints.get(self.endpoint_id)?;
+        let ep = w.endpoint(self.endpoint_id)?;
         let link = ep.links.get(&session)?;
         let mut lanes = [LaneTelemetry::default(); 3];
         for (idx, lane_t) in lanes.iter_mut().enumerate() {
@@ -889,7 +1094,7 @@ impl TransportDriver for SimDriver {
             sampled_at: w.now,
             smoothed_rtt_us: Some(link.profile.one_way_latency_us.saturating_mul(2)),
             jitter_us: Some(link.profile.jitter_us),
-            packet_loss_ppm: Some(link.profile.random_loss_ppm),
+            packet_loss_ppm: link.loss.ppm(),
             max_consecutive_lost_run: link.lost_tracker.max_consecutive_lost_run(),
             tx_bytes: link.tx_bytes,
             rx_bytes: link.rx_bytes,
@@ -908,10 +1113,13 @@ impl TransportDriver for SimDriver {
         let now = w.now;
         let mut to_deliver = core::mem::take(&mut w.scheduled);
         let mut rng = w.rng;
-        let Some(ep) = w.endpoints.get_mut(self.endpoint_id) else {
+        let Some(ep) = w.endpoint_mut(self.endpoint_id) else {
             return;
         };
         for (&sess, link) in &mut ep.links {
+            if link.profile.bandwidth_bytes_per_sec == Some(0) {
+                continue;
+            }
             let mut outbound = core::mem::take(&mut link.pending_outbound);
             link.pending_messages = [0; 3];
             link.pending_bytes = [0; 3];
@@ -925,96 +1133,51 @@ impl TransportDriver for SimDriver {
                 let payload_len = msg.payload.len();
                 link.tx_bytes = link.tx_bytes.saturating_add(payload_len as u64);
 
-                // Bandwidth serialization pacing.
-                let mut depart = if link.bandwidth_free_at > now {
-                    link.bandwidth_free_at
-                } else {
-                    now
-                };
-                if let Some(bps) = link.profile.bandwidth_bytes_per_sec
-                    && bps > 0
-                {
-                    let ser_us = (payload_len as u64).saturating_mul(1_000_000) / bps;
-                    depart = depart.saturating_add_micros(ser_us);
-                    link.bandwidth_free_at = depart;
-                }
-
+                let depart = link.departure(now, payload_len);
                 let lost = link.sample_loss(&mut rng);
-                let mut delay_us = link.compute_base_delay_us(&mut rng);
-
-                let is_reliable_stream = link.profile.reliable_fallback_mode
-                    || matches!(msg.lane, Lane::ReliableBulk | Lane::ReliableOrdered);
-                let is_strictly_ordered =
-                    link.profile.reliable_fallback_mode || msg.lane == Lane::ReliableOrdered;
-
-                if !is_reliable_stream {
-                    // Lane::UnreliableFast datagram semantics.
+                link.loss.record(lost);
+                let mut delay = link.compute_base_delay_us(&mut rng);
+                let datagram =
+                    !link.profile.reliable_fallback_mode && msg.lane == Lane::UnreliableFast;
+                if datagram {
                     link.lost_tracker.observe(!lost);
                     if lost {
                         continue;
                     }
                     if rng.chance_ppm(link.profile.reorder_ppm) {
-                        delay_us = delay_us.saturating_add(link.profile.reorder_extra_delay_us);
+                        delay = delay.saturating_add(link.profile.reorder_extra_delay_us);
                     }
-                    let deliver_at = depart.saturating_add_micros(delay_us);
-                    let li = msg.lane.index();
-
-                    // Optional datagram duplication.
-                    let duplicate = rng
-                        .chance_ppm(link.profile.duplicate_ppm)
-                        .then(|| (deliver_at.saturating_add_micros(1000), msg.payload.clone()));
-                    for (copy_at, payload) in
-                        core::iter::once((deliver_at, msg.payload)).chain(duplicate)
-                    {
-                        if let Some(cnt) = link.in_flight_messages.get_mut(li) {
-                            *cnt = cnt.saturating_add(1);
-                        }
-                        if let Some(b) = link.in_flight_bytes.get_mut(li) {
-                            *b = b.saturating_add(payload_len);
-                        }
-                        to_deliver.push((
-                            link.peer_endpoint,
-                            ScheduledEvent {
-                                deliver_at: copy_at,
-                                seq: 0,
-                                event: TransportEvent::Message(InboundMessage {
-                                    session: link.peer_session,
-                                    lane: msg.lane,
-                                    received_at: copy_at,
-                                    payload,
-                                }),
-                                payload_bytes: payload_len,
-                                sender_endpoint: Some(self.endpoint_id),
-                                sender_session: Some(sess),
-                                sender_lane: Some(msg.lane),
-                            },
-                        ));
-                    }
-                } else {
-                    // Native-reliable delivery (QUIC stream / SCTP / TCP): simulated packet loss
-                    // adds native protocol RTT retransmit delay (zero drops, zero software ARQ).
-                    if lost {
-                        let rtt_penalty = link
-                            .profile
+                } else if lost {
+                    delay = delay.saturating_add(
+                        link.profile
                             .one_way_latency_us
                             .saturating_mul(2)
-                            .max(10_000);
-                        delay_us = delay_us.saturating_add(rtt_penalty);
-                    }
-                    let mut deliver_at = depart.saturating_add_micros(delay_us);
-                    if is_strictly_ordered {
-                        if deliver_at < link.ordered_tail_at {
-                            deliver_at = link.ordered_tail_at;
-                        }
-                        link.ordered_tail_at = deliver_at;
-                    }
-                    let li = msg.lane.index();
-                    if let Some(cnt) = link.in_flight_messages.get_mut(li) {
-                        *cnt = cnt.saturating_add(1);
-                    }
-                    if let Some(b) = link.in_flight_bytes.get_mut(li) {
-                        *b = b.saturating_add(payload_len);
-                    }
+                            .max(10_000),
+                    );
+                }
+                let mut at = depart.saturating_add_micros(delay);
+                if link.profile.reliable_fallback_mode || msg.lane == Lane::ReliableOrdered {
+                    at = at.max(link.ordered_tail_at);
+                    link.ordered_tail_at = at;
+                }
+                if let Some(count) = link.in_flight_messages.get_mut(msg.lane.index()) {
+                    *count += 1;
+                }
+                if let Some(bytes) = link.in_flight_bytes.get_mut(msg.lane.index()) {
+                    *bytes += payload_len;
+                }
+                let duplicate = (datagram
+                    && rng.chance_ppm(link.profile.duplicate_ppm)
+                    && link.reserve_duplicate(payload_len))
+                .then(|| {
+                    (
+                        at.saturating_add_micros(1000),
+                        msg.payload.clone(),
+                        Charge::Duplicate,
+                    )
+                });
+                let original = (at, msg.payload, Charge::Original(msg.lane));
+                for (deliver_at, payload, charge) in core::iter::once(original).chain(duplicate) {
                     to_deliver.push((
                         link.peer_endpoint,
                         ScheduledEvent {
@@ -1024,12 +1187,14 @@ impl TransportDriver for SimDriver {
                                 session: link.peer_session,
                                 lane: msg.lane,
                                 received_at: deliver_at,
-                                payload: msg.payload,
+                                payload,
                             }),
                             payload_bytes: payload_len,
-                            sender_endpoint: Some(self.endpoint_id),
-                            sender_session: Some(sess),
-                            sender_lane: Some(msg.lane),
+                            sender: Some(Sender {
+                                endpoint: self.endpoint_id,
+                                session: sess,
+                                charge,
+                            }),
                         },
                     ));
                 }
@@ -1046,33 +1211,49 @@ impl TransportDriver for SimDriver {
     }
 
     fn disconnect(&mut self, session: SessionId, reason: DisconnectReason) {
+        self.close(session, reason, false);
+    }
+}
+impl SimDriver {
+    /// Immediately discard unreceived traffic and close both directions.
+    pub fn abort_disconnect(&mut self, session: SessionId, reason: DisconnectReason) {
+        self.close(session, reason, true);
+    }
+    fn close(&mut self, session: SessionId, reason: DisconnectReason, abort: bool) {
         let mut w = self.world.borrow_mut();
         let now = w.now;
         let peer_info = {
-            let Some(ep) = w.endpoints.get_mut(self.endpoint_id) else {
+            let Some(ep) = w.endpoint_mut(self.endpoint_id) else {
                 return;
             };
             let Some(link) = ep.links.get_mut(&session) else {
                 return;
             };
-            if !link.connected {
+            if !link.phase.connected() {
                 return;
             }
-            link.close();
-            if link.terminal_scheduled {
+            if link.phase == Phase::RemoteClosing {
                 // Replace a remote close still in transit with this immediate local close.
                 ep.inbox.retain(|ev| {
                     !matches!(ev.event, TransportEvent::Disconnected { session: s, .. } if s == session)
                 });
             }
-            link.terminal_scheduled = true;
+            link.close();
             (
                 link.peer_endpoint,
                 link.peer_session,
-                link.profile.one_way_latency_us,
+                if abort {
+                    now
+                } else {
+                    now.saturating_add_micros(link.profile.one_way_latency_us)
+                        .max(link.ordered_tail_at)
+                },
             )
         };
 
+        if abort {
+            w.discard_session(self.endpoint_id, session);
+        }
         let seq_local = w.next_seq();
         w.push_event(
             self.endpoint_id,
@@ -1081,26 +1262,27 @@ impl TransportDriver for SimDriver {
                 seq: seq_local,
                 event: TransportEvent::Disconnected { session, reason },
                 payload_bytes: 0,
-                sender_endpoint: None,
-                sender_session: None,
-                sender_lane: None,
+                sender: None,
             },
         );
 
-        let (peer_ep, peer_sess, latency) = peer_info;
-        // Preserve virtual-time causality: do NOT flip `peer_link.connected = false` early;
-        // `SimDriver::poll` applies remote disconnect strictly when `Disconnected` arrives at `now + latency`!
+        let (peer_ep, peer_sess, remote_at) = peer_info;
+        // A graceful remote close becomes visible only when the peer polls its terminal event.
         let Some(peer) = w
-            .endpoints
-            .get_mut(peer_ep)
+            .endpoint_mut(peer_ep)
             .and_then(|ep| ep.links.get_mut(&peer_sess))
         else {
             return;
         };
-        if peer.terminal_scheduled {
+        if peer.phase != Phase::Open {
             return;
         }
-        peer.terminal_scheduled = true;
+        if abort {
+            peer.close();
+            w.discard_session(peer_ep, peer_sess);
+        } else {
+            peer.phase = Phase::RemoteClosing;
+        }
         let remote_reason = match reason {
             DisconnectReason::LocalClose(code) => DisconnectReason::RemoteClose(code),
             other => other,
@@ -1109,81 +1291,19 @@ impl TransportDriver for SimDriver {
         w.push_event(
             peer_ep,
             ScheduledEvent {
-                deliver_at: now.saturating_add_micros(latency),
+                deliver_at: remote_at,
                 seq: seq_remote,
                 event: TransportEvent::Disconnected {
                     session: peer_sess,
                     reason: remote_reason,
                 },
                 payload_bytes: 0,
-                sender_endpoint: None,
-                sender_session: None,
-                sender_lane: None,
+                sender: None,
             },
         );
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn wrapping_ids_skip_live_slots_and_churn_reclaims_both_sides() {
-        let net = SimNetwork::new(9);
-        let mut a = net.create_endpoint();
-        let mut b = net.create_endpoint();
-        let p = LinkProfile::lan();
-        let first = net.connect_pair(&a, &b, p, p);
-        net.world.borrow_mut().endpoints[0].ids = SessionIdAllocator::with_start(u32::MAX, 7);
-        let last = net.connect_pair(&a, &b, p, p);
-        let wrapped = net.connect_pair(&a, &b, p, p);
-        assert_eq!(last.0, SessionId::new(u32::MAX, 7));
-        assert_eq!(wrapped.0, SessionId::new(2, 8));
-        let mut events = Vec::new();
-        for (sa, sb) in [first, last, wrapped] {
-            a.try_send(sa, OutboundMessage::reliable_ordered(alloc::vec![1]))
-                .unwrap();
-            a.flush(Timestamp::ZERO);
-            a.disconnect(sa, DisconnectReason::LocalClose(1));
-            b.disconnect(sb, DisconnectReason::LocalClose(2));
-        }
-        for driver in [&mut a, &mut b] {
-            let _ = driver.poll(
-                Timestamp::from_millis(100),
-                &mut events,
-                PollBudget {
-                    max_events: 20,
-                    max_bytes: 0,
-                },
-            );
-        }
-        assert_eq!(
-            events
-                .iter()
-                .filter(|e| matches!(e, TransportEvent::Disconnected { .. }))
-                .count(),
-            6
-        );
-        assert!(
-            net.world
-                .borrow()
-                .endpoints
-                .iter()
-                .all(|ep| ep.links.is_empty() && ep.inbox.is_empty())
-        );
-    }
-
-    #[test]
-    fn zero_mtu_rejects_empty_fast_message_with_unsupported_lane() {
-        let net = SimNetwork::new(42);
-        let mut a = net.create_endpoint();
-        let b = net.create_endpoint();
-        let mut p = LinkProfile::lan();
-        p.max_unreliable_payload = 0;
-        let (sa, _sb) = net.connect_pair(&a, &b, p, p);
-        let err = a
-            .try_send(sa, OutboundMessage::fast_input(alloc::vec![], None))
-            .unwrap_err();
-        assert_eq!(err.error, SendError::UnsupportedLane);
-    }
-}
+#[path = "../endpoint_tests.rs"]
+mod tests;
