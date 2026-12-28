@@ -21,6 +21,10 @@ use reelback_core::{CompletedTick, EntityKey, LagCompBackend, LagCompHit, LagCom
 /// sub-millimeter hit accuracy even when distant volumes coexist with origin-anchored volumes.
 const SAFE_F32_REBASE_SPAN_M: f64 = 16_384.0;
 
+/// Repeated identity in a single lag compensation frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DuplicateVolume(pub EntityKey, pub u32);
+
 /// One historical hitbox or dynamic occluder bounding volume recorded at a server tick.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct LagCompVolume3d {
@@ -126,26 +130,32 @@ impl LagCompRing3d {
     ///
     /// Filters out non-finite or negative-extent volumes and invalidates any cached interval
     /// anchored at the preceding tick so newly arriving `T+1` frames are immediately reflected.
-    pub fn push_frame(&mut self, tick: CompletedTick, volumes: Vec<LagCompVolume3d>) {
+    /// Rejects duplicate keys before changing history or the interval cache.
+    pub fn try_push_frame(
+        &mut self,
+        tick: CompletedTick,
+        mut volumes: Vec<LagCompVolume3d>,
+    ) -> Result<(), DuplicateVolume> {
+        volumes.sort_unstable_by_key(|v| (v.entity, v.volume_id));
+        for [left, right] in volumes.array_windows() {
+            if (left.entity, left.volume_id) == (right.entity, right.volume_id) {
+                return Err(DuplicateVolume(left.entity, left.volume_id));
+            }
+        }
         if let Some(last) = self.frames.last() {
             if tick <= last.tick {
-                return;
+                return Ok(());
             }
             let prev_tick = last.tick;
             self.interval_cache.remove(&prev_tick);
         }
-        let sanitized: Vec<LagCompVolume3d> = volumes
-            .into_iter()
-            .filter(LagCompVolume3d::is_valid)
-            .collect();
-        self.frames.push(LagCompFrame3d {
-            tick,
-            volumes: sanitized,
-        });
+        volumes.retain(LagCompVolume3d::is_valid);
+        self.frames.push(LagCompFrame3d { tick, volumes });
         while self.frames.len() > self.max_frames {
             let removed = self.frames.remove(0);
             self.interval_cache.remove(&removed.tick);
         }
+        Ok(())
     }
 
     /// Number of retained historical ticks.
@@ -178,19 +188,19 @@ impl LagCompRing3d {
 
             let rebase_origin_f64 = f0.volumes.first().map_or([0.0; 3], |v| v.center_f64);
 
-            let mut f1_map: BTreeMap<(EntityKey, u32), LagCompVolume3d> = BTreeMap::new();
-            for &v in &f1.volumes {
-                f1_map.insert((v.entity, v.volume_id), v);
-            }
-
+            // Both frames are sorted and unique. Merge without a second lookup table.
+            let mut next = f1.volumes.iter().copied().peekable();
             let mut pairs = Vec::with_capacity(f0.volumes.len());
             let mut leaves = Vec::with_capacity(f0.volumes.len());
             let mut exceeds_f32_span = false;
 
             for &v0 in &f0.volumes {
-                let v1 = f1_map
-                    .get(&(v0.entity, v0.volume_id))
-                    .copied()
+                let key = (v0.entity, v0.volume_id);
+                while next.peek().is_some_and(|v| (v.entity, v.volume_id) < key) {
+                    next.next();
+                }
+                let v1 = next
+                    .next_if(|v| (v.entity, v.volume_id) == key)
                     .unwrap_or(v0);
                 let leaf_idx = pairs.len() as u32;
                 let max_h = [

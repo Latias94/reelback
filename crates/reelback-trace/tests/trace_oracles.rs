@@ -397,7 +397,7 @@ mod http {
 
     #[test]
     fn loopback_http_replay_live_limit_and_shutdown() {
-        let server = bind(1);
+        let mut server = bind(1);
         let addr = server.local_addr();
         server.publish_document_header(r#"{"tick_hz":60}"#.into());
         server.publish_frame_json("1".into());
@@ -428,7 +428,7 @@ mod http {
         assert!(headers.starts_with("HTTP/1.1 503 Service Unavailable\r\n"));
         assert_eq!(body, r#"{"error":"Service Unavailable"}"#);
         assert!(headers.ends_with(&format!("Content-Length: {}", body.len())));
-        drop(server);
+        assert!(server.shutdown_and_join(Duration::from_secs(1)).clean_exit);
         assert!(TcpStream::connect(addr).is_err());
     }
 
@@ -566,4 +566,92 @@ fn mixed_full_mask_and_residual_records_merge_fields_and_reset_between_ticks() {
     );
     assert!(doc.frames[1].components[0].field_bits.is_empty());
     assert_eq!(doc.frames[1].total_bits, 3);
+}
+
+#[test]
+fn field_only_samples_and_latest_optional_rtt_are_preserved() {
+    let mut r = recorder(2);
+    let mut stats = FieldBitStats::new();
+    stats.field_bits[1] = 9;
+    r.begin_tick(CompletedTick(0), 0);
+    r.record_field_bits(reelback_wire::ComponentId(3), &stats);
+    r.record_field_bits(reelback_wire::ComponentId(3), &stats);
+    r.record_transport_telemetry(&TransportTelemetry {
+        smoothed_rtt_us: Some(33),
+        ..Default::default()
+    });
+    r.record_netdbg_snapshot(&NetDbgSnapshot {
+        smoothed_rtt_us: Some(44),
+        ..Default::default()
+    });
+    r.record_transport_telemetry(&TransportTelemetry::default());
+    let f = r.finish_tick().unwrap();
+    assert_eq!(f.rtt_us, Some(44));
+    assert_eq!(f.components[0].field_bits, [(1, 18)]);
+    assert_eq!(f.components[0].record_count, 0);
+    r.begin_tick(CompletedTick(1), 1);
+    r.record_transport_telemetry(&TransportTelemetry {
+        smoothed_rtt_us: Some(55),
+        ..Default::default()
+    });
+    r.record_transport_telemetry(&TransportTelemetry::default());
+    assert_eq!(r.finish_tick().unwrap().rtt_us, None);
+    assert!(read(&r).frames[1].components.is_empty());
+}
+#[test]
+fn recorder_caps_open_ticks_history_and_binary_exports() {
+    let size = size_of::<TraceTickFrame>();
+    let mut r = TraceRecorder::with_config(
+        "sample",
+        60,
+        &SchemaTable::new(),
+        TraceRecorderConfig {
+            max_frames: 3,
+            max_frame_bytes: size,
+            max_history_bytes: 2 * size,
+            max_binary_snapshot_bytes: 8,
+        },
+    );
+    for i in 0..3 {
+        r.begin_tick(CompletedTick(i), i);
+        r.finish_tick().unwrap();
+    }
+    assert_eq!(r.history_bytes(), 2 * size);
+    assert_eq!(r.frames()[0].tick, CompletedTick(1));
+    r.begin_tick(CompletedTick(3), 3);
+    r.record_custom_event(TraceCategory::Rollback, 1, 0, 0);
+    assert!(r.finish_tick().is_none());
+    assert_eq!(r.dropped_frames(), 2);
+    assert_eq!(r.encode_rbtrace(), Err(TraceError::TooLarge));
+}
+
+#[test]
+fn repeated_fields_are_charged_once_and_new_fields_respect_the_open_tick_limit() {
+    use reelback_wire::ComponentId;
+    let bytes =
+        size_of::<TraceTickFrame>() + size_of::<TraceComponentSample>() + size_of::<(u16, u32)>();
+    let mut r = TraceRecorder::with_config(
+        "fields",
+        60,
+        &SchemaTable::new(),
+        TraceRecorderConfig {
+            max_frame_bytes: bytes,
+            max_history_bytes: bytes,
+            ..Default::default()
+        },
+    );
+    let mut stats = FieldBitStats::new();
+    stats.field_bits[2] = 7;
+    r.begin_tick(CompletedTick(1), 1);
+    for _ in 0..8 {
+        r.record_field_bits(ComponentId(2), &stats);
+    }
+    assert_eq!(r.finish_tick().unwrap().components[0].field_bits, [(2, 56)]);
+    assert_eq!(r.history_bytes(), bytes);
+    r.begin_tick(CompletedTick(2), 2);
+    stats.field_bits[1] = 1;
+    r.record_field_bits(ComponentId(2), &stats);
+    assert!(r.finish_tick().is_none());
+    assert_eq!(r.dropped_frames(), 1);
+    assert_eq!(r.frames()[0].tick, CompletedTick(1));
 }

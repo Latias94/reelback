@@ -430,3 +430,226 @@ fn fallback_toggle_refreshes_capabilities_at_unchanged_mtu() {
         assert_eq!(a.capabilities(sid), Some(profile.capabilities()));
     }
 }
+
+fn drain(driver: &mut reelback_simnet::SimDriver, us: u64) -> Vec<TransportEvent> {
+    let mut events = Vec::new();
+    let _ = driver.poll(Timestamp(us), &mut events, PollBudget::default());
+    events
+}
+#[test]
+fn ordered_tail_and_remote_termination_are_causal() {
+    use reelback_core::DisconnectReason;
+    for abort in [false, true] {
+        let net = SimNetwork::new(5);
+        let mut a = net.create_endpoint();
+        let mut b = net.create_endpoint();
+        let p = LinkProfile {
+            one_way_latency_us: 10,
+            jitter_us: 0,
+            bandwidth_bytes_per_sec: Some(1_000),
+            ..LinkProfile::lan()
+        };
+        let (sa, sb) = net.connect_pair(&a, &b, p, p);
+        drain(&mut a, 0);
+        drain(&mut b, 0);
+        for byte in [1, 2] {
+            a.try_send(sa, OutboundMessage::reliable_ordered(vec![byte]))
+                .unwrap();
+        }
+        a.flush(Timestamp::ZERO);
+        if abort {
+            a.abort_disconnect(sa, DisconnectReason::LocalClose(4));
+        } else {
+            a.disconnect(sa, DisconnectReason::LocalClose(4));
+        }
+        if !abort {
+            assert!(drain(&mut b, 1009).is_empty());
+            // The sender can be destroyed while the remote close is in transit.
+            drop(a);
+            let mut clock = net.create_endpoint();
+            clock.flush(Timestamp(2010));
+            net.set_max_unreliable_payload(&b, sb, 9).unwrap();
+            let mut out = Vec::new();
+            let _ = b.poll(
+                Timestamp(2010),
+                &mut out,
+                PollBudget {
+                    max_events: 1,
+                    max_bytes: 10,
+                },
+            );
+            assert!(matches!(&out[..],[TransportEvent::Message(m)] if m.payload==[1]));
+            assert!(
+                matches!(&drain(&mut b,2010)[..],[TransportEvent::Message(m),TransportEvent::Disconnected{..}] if m.payload==[2])
+            );
+        } else {
+            assert!(matches!(
+                &drain(&mut b, 0)[..],
+                [TransportEvent::Disconnected { .. }]
+            ));
+        }
+        assert!(drain(&mut b, 10000).is_empty());
+    }
+}
+#[test]
+fn fractional_pacing_accumulates_and_zero_pauses() {
+    let net = SimNetwork::new(4);
+    let mut a = net.create_endpoint();
+    let mut b = net.create_endpoint();
+    let p = LinkProfile {
+        bandwidth_bytes_per_sec: Some(2_500_000),
+        one_way_latency_us: 0,
+        jitter_us: 0,
+        ..LinkProfile::lan()
+    };
+    let (sa, _) = net.connect_pair(&a, &b, p, p);
+    drain(&mut b, 0);
+    for _ in 0..10 {
+        a.try_send(sa, OutboundMessage::reliable_ordered(vec![1]))
+            .unwrap();
+    }
+    net.set_link_profile(
+        &a,
+        sa,
+        LinkProfile {
+            bandwidth_bytes_per_sec: Some(0),
+            ..p
+        },
+    );
+    assert_eq!(
+        a.try_send(sa, OutboundMessage::reliable_ordered(vec![1]))
+            .unwrap_err()
+            .error,
+        SendError::WouldBlock
+    );
+    a.flush(Timestamp(0));
+    assert!(drain(&mut b, 10).is_empty());
+    net.set_link_profile(&a, sa, p);
+    a.flush(Timestamp(10));
+    let times: Vec<_> = drain(&mut b, 20)
+        .into_iter()
+        .filter_map(|e| match e {
+            TransportEvent::Message(m) => Some(m.received_at.0),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(times, [10, 10, 11, 11, 12, 12, 12, 13, 13, 14]);
+}
+#[test]
+fn burst_window_and_duplicate_budgets_follow_actual_attempts() {
+    let net = SimNetwork::new(1);
+    let mut a = net.create_endpoint();
+    let mut b = net.create_endpoint();
+    let mut p = LinkProfile {
+        burst_enter_ppm: 1_000_000,
+        burst_loss_ppm: 1_000_000,
+        burst_exit_ppm: 0,
+        jitter_us: 0,
+        max_send_queue_bytes: 1,
+        ..LinkProfile::lan()
+    };
+    let (sa, _) = net.connect_pair(&a, &b, p, p);
+    drain(&mut b, 0);
+    assert_eq!(a.telemetry(sa).unwrap().packet_loss_ppm, None);
+    let send = |a: &mut reelback_simnet::SimDriver| {
+        a.try_send(sa, OutboundMessage::fast_input(vec![1], None))
+            .unwrap();
+        a.flush(Timestamp::ZERO);
+    };
+    send(&mut a);
+    assert_eq!(a.telemetry(sa).unwrap().packet_loss_ppm, Some(1_000_000));
+    p.burst_enter_ppm = 0;
+    p.duplicate_ppm = 1_000_000;
+    net.set_link_profile(&a, sa, p);
+    send(&mut a);
+    let tel = a.telemetry(sa).unwrap();
+    assert_eq!(tel.packet_loss_ppm, Some(500_000));
+    let lane = &tel.lanes[Lane::UnreliableFast.index()];
+    assert_eq!(
+        (lane.queued_bytes, lane.queued_messages, lane.unacked_bytes),
+        (1, 1, Some(1))
+    );
+    assert_eq!(drain(&mut b, 5000).len(), 1);
+    send(&mut a);
+    // The first copy still occupies the independent one-byte duplicate budget.
+    assert_eq!(drain(&mut b, 12000).len(), 2);
+    for i in 1..=128 {
+        send(&mut a);
+        assert_eq!(drain(&mut b, 12000 + 6000 * i).len(), 2);
+    }
+    assert_eq!(a.telemetry(sa).unwrap().packet_loss_ppm, Some(0));
+}
+#[test]
+fn last_owner_recycles_endpoint_without_stale_delivery() {
+    let net = SimNetwork::new(1);
+    let mut server = net.create_endpoint();
+    let p = LinkProfile::lan();
+    for generation in 1..=128 {
+        let client = net.create_endpoint();
+        assert_eq!(client.endpoint_id(), 1);
+        assert_eq!(client.endpoint_generation(), generation);
+        let (sid, cid) = net.connect_pair(&server, &client, p, p);
+        assert_eq!(cid.generation, generation);
+        let clone = client.clone();
+        drop(client);
+        assert!(matches!(
+            &drain(&mut server, 0)[..],
+            [TransportEvent::Connected { .. }]
+        ));
+        server
+            .try_send(sid, OutboundMessage::reliable_ordered(vec![1]))
+            .unwrap();
+        server.flush(Timestamp::ZERO);
+        drop(clone);
+        assert!(server.capabilities(sid).is_none());
+        assert!(matches!(
+            &drain(&mut server, 0)[..],
+            [TransportEvent::Disconnected { .. }]
+        ));
+        assert!(server.telemetry(sid).is_none());
+    }
+    for _ in 0..128 {
+        let client = net.create_endpoint();
+        net.connect_pair(&server, &client, p, p);
+    }
+    assert!(drain(&mut server, 100000).is_empty());
+}
+
+#[test]
+fn duplicate_empty_messages_are_independently_bounded() {
+    let net = SimNetwork::new(3);
+    let mut a = net.create_endpoint();
+    let mut b = net.create_endpoint();
+    let p = LinkProfile {
+        duplicate_ppm: 1_000_000,
+        jitter_us: 0,
+        ..LinkProfile::lan()
+    };
+    let (sa, _) = net.connect_pair(&a, &b, p, p);
+    drain(&mut b, 0);
+    let cap = reelback_simnet::MAX_QUEUED_MESSAGES;
+    let send = |a: &mut reelback_simnet::SimDriver| {
+        a.try_send(sa, OutboundMessage::fast_input(Vec::new(), None))
+    };
+    for _ in 0..cap {
+        send(&mut a).unwrap();
+    }
+    a.flush(Timestamp::ZERO);
+    assert_eq!(
+        a.telemetry(sa).unwrap().lanes[Lane::UnreliableFast.index()].queued_messages,
+        cap
+    );
+    assert_eq!(send(&mut a).unwrap_err().error, SendError::WouldBlock);
+    let budget = PollBudget {
+        max_events: cap * 3,
+        max_bytes: 1,
+    };
+    let mut events = Vec::new();
+    let _ = b.poll(Timestamp(5000), &mut events, budget);
+    assert_eq!(events.len(), cap);
+    send(&mut a).unwrap();
+    a.flush(Timestamp(5000));
+    events.clear();
+    let _ = b.poll(Timestamp(12000), &mut events, budget);
+    assert_eq!(events.len(), cap + 1);
+}

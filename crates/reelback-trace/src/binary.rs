@@ -36,9 +36,12 @@ impl fmt::Display for TraceError {
 impl core::error::Error for TraceError {}
 
 type Result<T> = core::result::Result<T, TraceError>;
-struct Encoder(Vec<u8>);
+struct Encoder(Vec<u8>, usize);
 impl Encoder {
     fn put(&mut self, bytes: &[u8]) -> Result<()> {
+        if bytes.len() > self.1.saturating_sub(self.0.len()) {
+            return Err(TraceError::TooLarge);
+        }
         self.0
             .try_reserve(bytes.len())
             .map_err(|_| TraceError::Overflow)?;
@@ -118,7 +121,10 @@ impl Encoder {
 impl TraceRecorder {
     /// Encode committed frames, oldest first, with a BLAKE3 checksum over the entire body.
     pub fn encode_rbtrace(&self) -> Result<Vec<u8>> {
-        let mut w = Encoder(Vec::new());
+        self.encode_bounded(self.config.max_binary_snapshot_bytes)
+    }
+    pub(crate) fn encode_bounded(&self, limit: usize) -> Result<Vec<u8>> {
+        let mut w = Encoder(Vec::new(), limit.min(self.config.max_binary_snapshot_bytes));
         w.put(MAGIC)?;
         w.put(&VERSION.to_le_bytes())?;
         w.put(&self.tick_hz.to_le_bytes())?;

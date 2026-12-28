@@ -18,16 +18,16 @@ fn consumer_3d_uses_only_reelback_baryx_reexports() {
         ReconcileSample, ReconcileZone, RollbackBackend,
     };
 
-    // Also verifies BARYX-06: BaryxSimDriver3d requires NO boilerplate capture_extra/restore_extra.
+    // Stateless drivers need no rollback extension implementation.
     struct MinimalDriver3d;
     impl BaryxSimDriver3d for MinimalDriver3d {
         type Input = u8;
-        type ExtraSnapshot = ();
 
         fn step_world(
-            &mut self,
+            &self,
             world: &mut World3d,
             _entities: &BTreeMap<EntityKey, BodyId>,
+            _extra: &mut (),
             _frame: BeforeFrame,
             dt: f32,
             _inputs: &[Self::Input],
@@ -117,12 +117,12 @@ fn consumer_2d_uses_only_reelback_baryx_reexports() {
     struct MinimalDriver2d;
     impl BaryxSimDriver2d for MinimalDriver2d {
         type Input = u8;
-        type ExtraSnapshot = ();
 
         fn step_world(
-            &mut self,
+            &self,
             world: &mut World2d,
             _entities: &BTreeMap<EntityKey, BodyId>,
+            _extra: &mut (),
             _frame: BeforeFrame,
             dt: f32,
             _inputs: &[Self::Input],

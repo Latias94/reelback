@@ -19,48 +19,131 @@ const REJECT_TIMEOUT: Duration = Duration::from_millis(50);
 const PROBE_INTERVAL: Duration = Duration::from_millis(100);
 const KEEPALIVE: Duration = Duration::from_secs(2);
 
+/// Replay and export limits in bytes. Headers share the single-frame limit.
+#[derive(Debug, Clone, Copy)]
+pub struct SseBudgets {
+    /// Retained JSON frames.
+    pub max_history_bytes: usize,
+    /// Largest JSON frame or header.
+    pub max_frame_bytes: usize,
+    /// Largest complete RBTRC01 document.
+    pub max_binary_snapshot_bytes: usize,
+}
+impl Default for SseBudgets {
+    fn default() -> Self {
+        Self {
+            max_history_bytes: 32 << 20,
+            max_frame_bytes: 8 << 20,
+            max_binary_snapshot_bytes: 64 << 20,
+        }
+    }
+}
+/// Cumulative worker status after a shutdown attempt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SseShutdownReport {
+    /// All tasks exited without panic or poisoned state.
+    pub clean_exit: bool,
+    /// Workers still running, including the accept thread.
+    pub remaining: usize,
+    /// Failed thread joins.
+    pub panicked_threads: usize,
+    /// A poisoned lock required recovery.
+    pub poisoned: bool,
+}
+#[derive(Default)]
+struct Workers {
+    sockets: Vec<Arc<TcpStream>>,
+    tasks: Vec<JoinHandle<()>>,
+    accepting: bool,
+    panics: usize,
+}
 struct Log {
     header: Arc<str>,
     frames: VecDeque<Arc<str>>,
     binary: Option<Arc<[u8]>>,
     next: u64,
+    bytes: usize,
 }
 struct Shared {
     log: Mutex<Log>,
     changed: Condvar,
     stop: AtomicBool,
+    workers: Mutex<Workers>,
+    completed: Condvar,
+    poisoned: AtomicBool,
+    budgets: SseBudgets,
+    drops: AtomicUsize,
 }
 impl Shared {
-    fn new() -> Self {
+    fn new(budgets: SseBudgets) -> Self {
         Self {
             log: Mutex::new(Log {
                 header: Arc::from(r#"{"session_label":"Live","tick_hz":0,"components":[]}"#),
                 frames: VecDeque::new(),
                 binary: None,
                 next: 0,
+                bytes: 0,
             }),
             changed: Condvar::new(),
             stop: AtomicBool::new(false),
+            workers: Mutex::new(Workers {
+                accepting: true,
+                ..Default::default()
+            }),
+            completed: Condvar::new(),
+            poisoned: AtomicBool::new(false),
+            budgets,
+            drops: AtomicUsize::new(0),
         }
     }
     fn lock(&self) -> MutexGuard<'_, Log> {
-        self.log.lock().unwrap_or_else(|e| e.into_inner())
+        self.recover(&self.log, self.log.lock())
+    }
+    fn recover<T, U>(&self, mutex: &Mutex<T>, result: std::sync::LockResult<U>) -> U {
+        match result {
+            Ok(guard) => guard,
+            Err(error) => {
+                self.poisoned.store(true, Ordering::Release);
+                mutex.clear_poison();
+                error.into_inner()
+            }
+        }
+    }
+    fn workers(&self) -> MutexGuard<'_, Workers> {
+        self.recover(&self.workers, self.workers.lock())
+    }
+    fn dropped(&self) {
+        self.drops.fetch_add(1, Ordering::Relaxed);
     }
     fn stopped(&self) -> bool {
         self.stop.load(Ordering::Acquire)
     }
     fn publish(&self, json: String, header: bool) {
+        if json.len() > self.budgets.max_frame_bytes
+            || (!header && json.len() > self.budgets.max_history_bytes)
+        {
+            self.dropped();
+            return;
+        }
         // Newlines outside strings are JSON whitespace. Keep each SSE data field on one line.
         let data: Arc<str> = json.replace(['\r', '\n'], " ").into();
         let mut log = self.lock();
         if header {
             log.header = data;
             log.frames.clear();
+            log.bytes = 0;
             log.binary = None;
         } else {
-            if log.frames.len() == HISTORY {
-                log.frames.pop_front();
+            while log.frames.len() >= HISTORY
+                || log.bytes > self.budgets.max_history_bytes - data.len()
+            {
+                let Some(old) = log.frames.pop_front() else {
+                    break;
+                };
+                log.bytes -= old.len();
+                self.dropped();
             }
+            log.bytes += data.len();
             log.frames.push_back(data);
             log.next = log.next.wrapping_add(1);
         }
@@ -69,13 +152,39 @@ impl Shared {
     }
 }
 
-type Client = (TcpStream, JoinHandle<()>);
-
-struct ActiveSlot(Arc<AtomicUsize>);
-
+// Registered before spawning, so a spawn failure and an unwind also signal completion.
+struct ActiveSlot {
+    state: Arc<Shared>,
+    socket: Option<Arc<TcpStream>>,
+}
 impl Drop for ActiveSlot {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::Release);
+        let mut workers = self.state.workers();
+        if let Some(socket) = &self.socket {
+            workers.sockets.retain(|s| !Arc::ptr_eq(s, socket));
+        } else {
+            // If cancellation raced a registry update, finish interrupting active I/O here.
+            workers.interrupt();
+            workers.accepting = false;
+        }
+        self.state.completed.notify_all();
+    }
+}
+impl Workers {
+    fn interrupt(&self) {
+        for socket in &self.sockets {
+            let _ = socket.shutdown(Shutdown::Both);
+        }
+    }
+    fn reap(&mut self, all: bool) {
+        let mut i = 0;
+        while let Some(task) = self.tasks.get(i) {
+            if all || task.is_finished() {
+                self.panics += usize::from(self.tasks.swap_remove(i).join().is_err());
+            } else {
+                i += 1;
+            }
+        }
     }
 }
 
@@ -84,15 +193,23 @@ impl Drop for ActiveSlot {
 pub struct TraceSseServer {
     addr: SocketAddr,
     shared: Arc<Shared>,
-    worker: Option<JoinHandle<Vec<Client>>>,
+    worker: Option<JoinHandle<()>>,
 }
 impl TraceSseServer {
     /// Accept at most max_clients simultaneous connections, including pending requests.
     pub fn bind(addr: SocketAddr, max_clients: usize) -> io::Result<Self> {
+        Self::bind_with_budgets(addr, max_clients, SseBudgets::default())
+    }
+    /// Bind with explicit replay and binary snapshot limits.
+    pub fn bind_with_budgets(
+        addr: SocketAddr,
+        max_clients: usize,
+        budgets: SseBudgets,
+    ) -> io::Result<Self> {
         let listener = TcpListener::bind(addr)?;
         listener.set_nonblocking(true)?;
         let addr = listener.local_addr()?;
-        let shared = Arc::new(Shared::new());
+        let shared = Arc::new(Shared::new(budgets));
         let state = shared.clone();
         let worker = thread::Builder::new().spawn(move || accept(listener, state, max_clients))?;
         Ok(Self {
@@ -119,52 +236,80 @@ impl TraceSseServer {
         &self,
         recorder: &super::TraceRecorder,
     ) -> Result<(), super::TraceError> {
-        let bytes = recorder.encode_rbtrace()?.into();
+        let bytes = recorder
+            .encode_bounded(self.shared.budgets.max_binary_snapshot_bytes)
+            .inspect_err(|_| self.shared.dropped())?
+            .into();
         self.shared.lock().binary = Some(bytes);
         Ok(())
     }
-    /// Interrupt pending requests and stop accepting connections. Repeated calls are harmless.
-    /// Threads that outlive the shared one-second shutdown deadline are detached.
-    pub fn stop(&mut self) {
-        let Some(worker) = self.worker.take() else {
-            return;
-        };
-        let deadline = Instant::now() + Duration::from_secs(1);
-        let guard = self.shared.lock();
+    /// Evictions and rejected publications since binding.
+    pub fn dropped_items(&self) -> usize {
+        self.shared.drops.load(Ordering::Relaxed)
+    }
+    /// Cancel socket I/O without waiting for threads to exit.
+    pub fn request_stop(&self) {
         self.shared.stop.store(true, Ordering::Release);
-        drop(guard);
         self.shared.changed.notify_all();
-        worker.thread().unpark();
-        if let Some(clients) = join_until(worker, deadline) {
-            // Interrupt every blocked read/write before waiting for any client.
-            for (socket, _) in &clients {
-                let _ = socket.shutdown(Shutdown::Both);
+        if let Some(worker) = &self.worker {
+            worker.thread().unpark();
+        }
+        // Never wait for the registry in Drop. The accept guard also interrupts sockets
+        // on exit, covering a concurrent registration or worker completion.
+        match self.shared.workers.try_lock() {
+            Ok(workers) => workers.interrupt(),
+            Err(std::sync::TryLockError::Poisoned(error)) => self
+                .shared
+                .recover(&self.shared.workers, Err(error))
+                .interrupt(),
+            Err(std::sync::TryLockError::WouldBlock) => {}
+        }
+        self.shared.completed.notify_all();
+    }
+    /// Wait for worker completion. A timed-out call can be retried.
+    pub fn shutdown_and_join(&mut self, timeout: Duration) -> SseShutdownReport {
+        let start = Instant::now();
+        self.request_stop();
+        let mut workers = self.shared.workers();
+        workers.interrupt();
+        while workers.accepting || !workers.sockets.is_empty() {
+            let left = timeout.saturating_sub(start.elapsed());
+            if left.is_zero() {
+                break;
             }
-            for (_, task) in clients {
-                let _ = join_until(task, deadline);
-            }
+            let wait = self.shared.completed.wait_timeout(workers, left);
+            (workers, _) = self.shared.recover(&self.shared.workers, wait);
+        }
+        if !workers.accepting
+            && let Some(worker) = self.worker.take()
+        {
+            workers.panics += usize::from(worker.join().is_err());
+        }
+        let done = !workers.accepting && workers.sockets.is_empty();
+        workers.reap(done);
+        let remaining =
+            workers.tasks.len().max(workers.sockets.len()) + usize::from(workers.accepting);
+        let poisoned = self.shared.poisoned.load(Ordering::Acquire);
+        SseShutdownReport {
+            clean_exit: remaining == 0 && workers.panics == 0 && !poisoned,
+            remaining,
+            panicked_threads: workers.panics,
+            poisoned,
         }
     }
 }
 impl Drop for TraceSseServer {
     fn drop(&mut self) {
-        self.stop();
+        self.request_stop();
     }
 }
 
-fn join_until<T>(task: JoinHandle<T>, deadline: Instant) -> Option<T> {
-    while !task.is_finished() {
-        let left = deadline.checked_duration_since(Instant::now())?;
-        thread::sleep(left.min(Duration::from_millis(1)));
-    }
-    task.join().ok()
-}
-
-fn accept(listener: TcpListener, shared: Arc<Shared>, limit: usize) -> Vec<Client> {
-    let active = Arc::new(AtomicUsize::new(0));
-    let mut clients: Vec<Client> = Vec::new();
+fn accept(listener: TcpListener, shared: Arc<Shared>, limit: usize) {
+    let _accept = ActiveSlot {
+        state: shared.clone(),
+        socket: None,
+    };
     while !shared.stopped() {
-        clients.retain(|(_, task)| !task.is_finished());
         let (mut socket, _) = match listener.accept() {
             Ok(pair) => pair,
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
@@ -173,29 +318,36 @@ fn accept(listener: TcpListener, shared: Arc<Shared>, limit: usize) -> Vec<Clien
                 continue;
             }
         };
-        if active.load(Ordering::Acquire) >= limit {
+        let Ok(control) = socket.try_clone().map(Arc::new) else {
+            continue;
+        };
+        let mut workers = shared.workers();
+        if shared.stopped() {
+            break;
+        }
+        workers.reap(false);
+        if workers.sockets.len() >= limit {
+            drop(workers);
             let _ = reject(&mut socket, &shared);
             let _ = socket.shutdown(Shutdown::Write);
             continue;
         }
-        let Ok(control) = socket.try_clone() else {
-            continue;
+        workers.sockets.push(control.clone());
+        drop(workers);
+        let slot = ActiveSlot {
+            state: shared.clone(),
+            socket: Some(control),
         };
-        let state = shared.clone();
-        // Only the accept thread reserves slots. A failed spawn drops the guard too.
-        active.fetch_add(1, Ordering::Relaxed);
-        let slot = ActiveSlot(active.clone());
         if let Ok(task) = thread::Builder::new().spawn(move || {
             let _ = socket
                 .set_nonblocking(false)
-                .and_then(|()| process(&mut socket, &state));
+                .and_then(|()| process(&mut socket, &slot.state));
             drop(slot);
             let _ = socket.shutdown(Shutdown::Both);
         }) {
-            clients.push((control, task));
+            shared.workers().tasks.push(task);
         }
     }
-    clients
 }
 
 trait Socket: Write {
@@ -354,8 +506,13 @@ fn reply_parts(
         .iter()
         .try_fold(0usize, |len, part| len.checked_add(part.len()))
         .ok_or(io::ErrorKind::InvalidData)?;
+    let allow = if status == "405 Method Not Allowed" {
+        "Allow: GET, OPTIONS\r\n"
+    } else {
+        ""
+    };
     let headers = format!(
-        "HTTP/1.1 {status}\r\n{CORS}Connection: close\r\nContent-Type: {mime}\r\nContent-Length: {length}\r\n\r\n"
+        "HTTP/1.1 {status}\r\n{CORS}{allow}Connection: close\r\nContent-Type: {mime}\r\nContent-Length: {length}\r\n\r\n"
     );
     let deadline = Instant::now() + timeout;
     write_until(out, shared, &[headers.as_bytes()], deadline)?;
@@ -372,10 +529,30 @@ fn json(out: &mut impl Socket, shared: &Shared, status: &str, body: &str) -> io:
     )
 }
 fn route(out: &mut impl Socket, shared: &Shared, request: &[u8]) -> io::Result<()> {
-    let line = request.split(|&b| b == b'\r').next().unwrap_or_default();
-    let mut parts = line.split(|&b| b == b' ');
+    let end = request
+        .windows(2)
+        .position(|w| w == b"\r\n")
+        .unwrap_or(request.len());
+    let mut parts = request.get(..end).unwrap_or_default().split(|&b| b == b' ');
     let method = parts.next();
-    let path = parts.next().and_then(|p| p.split(|&b| b == b'?').next());
+    let target = parts.next();
+    let valid_method = method.is_some_and(|m| {
+        !m.is_empty()
+            && m.iter()
+                .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(b))
+    });
+    let valid_target = target.is_some_and(|t| {
+        (t.starts_with(b"/") || (t == b"*" && method == Some(b"OPTIONS")))
+            && t.iter().all(|b| b.is_ascii_graphic() && *b != b'#')
+    });
+    if !valid_method
+        || !valid_target
+        || !matches!(parts.next(), Some(b"HTTP/1.0" | b"HTTP/1.1"))
+        || parts.next().is_some()
+    {
+        return json(out, shared, "400 Bad Request", "");
+    }
+    let path = target.and_then(|p| p.split(|&b| b == b'?').next());
     match (method, path) {
         (Some(b"OPTIONS"), Some(_)) => write_all_bounded(
             out,
@@ -428,6 +605,9 @@ fn route(out: &mut impl Socket, shared: &Shared, request: &[u8]) -> io::Result<(
             )
         }
         (Some(b"GET"), Some(b"/stream")) => stream(out, shared),
+        (_, Some(b"/health" | b"/stream" | b"/trace.rbtrace" | b"/snapshot" | b"/trace.json")) => {
+            json(out, shared, "405 Method Not Allowed", "")
+        }
         _ => json(out, shared, "404 Not Found", ""),
     }
 }
@@ -474,10 +654,7 @@ fn stream(out: &mut impl Socket, shared: &Shared) -> io::Result<()> {
             cursor = cursor.wrapping_add(1);
         } else {
             let delay = PROBE_INTERVAL.min(KEEPALIVE.saturating_sub(last_write.elapsed()));
-            let (guard, _) = shared
-                .changed
-                .wait_timeout(log, delay)
-                .unwrap_or_else(|e| e.into_inner());
+            let (guard, _) = shared.recover(&shared.log, shared.changed.wait_timeout(log, delay));
             drop(guard);
             if shared.stopped() || out.peer_closed()? {
                 return Ok(());
@@ -492,218 +669,5 @@ fn stream(out: &mut impl Socket, shared: &Shared) -> io::Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::sync::mpsc;
-
-    struct Duplex<'a> {
-        request: &'a [u8],
-        response: Vec<u8>,
-        interrupt_read: bool,
-        interrupt_write: bool,
-    }
-    impl Read for Duplex<'_> {
-        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-            if core::mem::take(&mut self.interrupt_read) {
-                return Err(io::ErrorKind::Interrupted.into());
-            }
-            let n = 3.min(buf.len());
-            self.request.read(&mut buf[..n])
-        }
-    }
-    impl Socket for Duplex<'_> {
-        fn read_timeout(&self, timeout: Duration) -> io::Result<()> {
-            assert!(!timeout.is_zero() && timeout <= REQUEST_READ_TIMEOUT);
-            Ok(())
-        }
-        fn write_timeout(&self, timeout: Duration) -> io::Result<()> {
-            assert!(!timeout.is_zero() && timeout <= WRITE_TIMEOUT);
-            Ok(())
-        }
-        fn peer_closed(&self) -> io::Result<bool> {
-            Ok(self.request.is_empty())
-        }
-    }
-    impl Write for Duplex<'_> {
-        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-            if core::mem::take(&mut self.interrupt_write) {
-                return Err(io::ErrorKind::Interrupted.into());
-            }
-            self.response.write(&bytes[..bytes.len().min(7)])
-        }
-        fn flush(&mut self) -> io::Result<()> {
-            Ok(())
-        }
-    }
-    fn run(shared: &Shared, request: &str) -> String {
-        let mut socket = Duplex {
-            request: request.as_bytes(),
-            response: Vec::new(),
-            interrupt_read: true,
-            interrupt_write: true,
-        };
-        process(&mut socket, shared).unwrap();
-        String::from_utf8(socket.response).unwrap()
-    }
-
-    #[test]
-    fn interrupted_and_partial_io_preserves_query_routes() {
-        let shared = Shared::new();
-        shared.lock().binary = Some(Arc::from(b"test bytes".as_slice()));
-        for (path, suffix) in [
-            ("/health", r#"{"ok":true}"#),
-            ("/trace.json", r#""frames":[]}"#),
-            ("/trace.rbtrace", "test bytes"),
-            ("/stream", "\n\n"),
-        ] {
-            let response = run(&shared, &format!("GET {path}?cache=1 HTTP/1.1\r\n\r\n"));
-            assert!(response.starts_with("HTTP/1.1 200 OK\r\n"));
-            assert!(response.ends_with(suffix));
-            if path == "/stream" {
-                assert!(response.contains("event: header"));
-                assert!(!response.contains(": keepalive"));
-            }
-        }
-    }
-
-    #[test]
-    fn stopped_or_expired_writes_do_not_touch_the_socket() {
-        let shared = Shared::new();
-        let (tx, rx) = mpsc::sync_channel(1);
-        let mut pipe = Pipe(tx);
-        let mut send = |timeout| {
-            write_all_bounded(&mut pipe, &shared, &[b"x"], timeout)
-                .unwrap_err()
-                .kind()
-        };
-        assert_eq!(send(Duration::ZERO), io::ErrorKind::TimedOut);
-        shared.stop.store(true, Ordering::Release);
-        assert_eq!(send(WRITE_TIMEOUT), io::ErrorKind::ConnectionAborted);
-        assert!(rx.try_recv().is_err());
-    }
-
-    #[test]
-    fn fragmented_requests_and_exact_header_limit() {
-        let shared = Shared::new();
-        let prefix = "GET /health HTTP/1.1\r\nX: ";
-        for n in [4096, 4097] {
-            let result = run(
-                &shared,
-                &format!("{prefix}{}\r\n\r\n", "x".repeat(n - prefix.len() - 4)),
-            );
-            assert!(result.contains(CORS));
-            if n == 4096 {
-                assert!(result.ends_with(r#"{"ok":true}"#))
-            } else {
-                assert!(result.contains("431"))
-            }
-        }
-        for path in ["*", "/stream"] {
-            let response = run(&shared, &format!("OPTIONS {path} HTTP/1.1\r\n\r\n"));
-            assert!(response.contains("204 No Content") && !response.contains("Content-Length"));
-        }
-        assert!(run(&shared, "GET /missing HTTP/1.1\r\n\r\n").contains("404"));
-    }
-    #[test]
-    fn snapshot_is_bounded_and_header_change_resets_history() {
-        let shared = Shared::new();
-        let request = "GET /snapshot HTTP/1.1\r\n\r\n";
-        for i in 0..=HISTORY {
-            shared.publish(format!("{i}"), false);
-        }
-        let snapshot = run(&shared, request);
-        assert!(snapshot.contains(r#""frames":[1,2,3,"#));
-        assert!(snapshot.ends_with("255,256]}"));
-        shared.publish("{\r\n}".into(), true);
-        assert!(run(&shared, request).ends_with(r#"{"header":{  },"frames":[]}"#));
-    }
-
-    #[test]
-    fn explicit_stop_interrupts_a_large_snapshot_and_is_idempotent() {
-        let mut server =
-            TraceSseServer::bind((std::net::Ipv4Addr::LOCALHOST, 0).into(), 1).unwrap();
-        server.publish_frame_json(format!(r#""{}""#, "x".repeat(4 * 1024 * 1024)));
-        let shared = server.shared.clone();
-        let (tx, rx) = mpsc::sync_channel(0);
-        // Rendezvous inside the first large frame, independent of TCP buffer sizes.
-        let writer =
-            thread::spawn(move || route(&mut Pipe(tx), &shared, b"GET /snapshot HTTP/1.1"));
-        loop {
-            let part = rx.recv_timeout(WRITE_TIMEOUT).unwrap();
-            if part.len() >= 64 * 1024 {
-                assert_eq!(part.len(), 64 * 1024);
-                break;
-            }
-        }
-        let start = Instant::now();
-        server.stop();
-        server.stop();
-        assert!(server.worker.is_none());
-        // A write already in progress may finish before the next cancellation check.
-        if let Ok(part) = rx.recv_timeout(WRITE_TIMEOUT) {
-            assert_eq!(part.len(), 64 * 1024);
-        }
-        drop(rx);
-        assert_eq!(
-            writer.join().unwrap().unwrap_err().kind(),
-            io::ErrorKind::ConnectionAborted
-        );
-        assert!(start.elapsed() < Duration::from_secs(1));
-    }
-
-    struct Pipe(mpsc::SyncSender<Vec<u8>>);
-    impl Socket for Pipe {
-        fn read_timeout(&self, _: Duration) -> io::Result<()> {
-            Ok(())
-        }
-        fn write_timeout(&self, _: Duration) -> io::Result<()> {
-            Ok(())
-        }
-        fn peer_closed(&self) -> io::Result<bool> {
-            Ok(false)
-        }
-    }
-    impl Write for Pipe {
-        fn write(&mut self, data: &[u8]) -> io::Result<usize> {
-            self.0
-                .send(data.to_vec())
-                .map_err(|_| io::ErrorKind::BrokenPipe)?;
-            Ok(data.len())
-        }
-        fn flush(&mut self) -> io::Result<()> {
-            Ok(())
-        }
-    }
-    #[test]
-    fn stalled_writer_cannot_block_replay_or_live_delivery() {
-        let shared = Shared::new();
-        shared.publish("42".into(), true);
-        shared.publish("1".into(), false);
-        thread::scope(|scope| {
-            let (slow, blocked) = mpsc::sync_channel(0);
-            let (fast, rx) = mpsc::sync_channel(8);
-            let state = &shared;
-            scope.spawn(move || stream(&mut Pipe(slow), state).unwrap_err());
-            scope.spawn(move || stream(&mut Pipe(fast), state).unwrap_err());
-            // Synchronize with the first writer, then stop draining it.
-            blocked.recv_timeout(WRITE_TIMEOUT).unwrap();
-            let read = |suffix: &str| {
-                let mut bytes = Vec::new();
-                while !bytes.ends_with(suffix.as_bytes()) {
-                    bytes.extend(rx.recv_timeout(WRITE_TIMEOUT).unwrap());
-                }
-                String::from_utf8(bytes).unwrap()
-            };
-            let replay = read("event: frame\ndata: 1\n\n");
-            assert!(replay.contains("text/event-stream; charset=utf-8"));
-            assert!(replay.contains("event: header\ndata: 42\n\n"));
-            shared.publish("2".into(), false);
-            assert_eq!(read("\n\n"), "event: frame\ndata: 2\n\n");
-            shared.publish("43".into(), true);
-            assert_eq!(read("\n\n"), "event: header\ndata: 43\n\n");
-            drop(blocked);
-            drop(rx);
-            shared.publish("3".into(), false);
-        });
-    }
-}
+#[path = "../sse_tests.rs"]
+mod tests;

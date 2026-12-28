@@ -14,11 +14,11 @@ use reelback_core::EntityKey;
 use reelback_core::{CompletedTick, NetworkEntityId, QuarantineTable};
 
 /// Default defensive cap (`4 MiB`) on **reassembled** `reelback-baryx` portable checkpoint
-/// envelopes (`RBBX2D01` / `RBBX3D01`).
+/// envelopes (`RBBX2D02` / `RBBX3D02`).
 ///
 /// Transport drivers typically enforce a smaller single-message ceiling (for example, `256 KiB`
 /// default `max_reliable_message` in `reelback-udp` and `reelback-ws`) to preserve DoS and
-/// latency isolation. Pair large checkpoints with `reelback_core::BulkChunkSender` and
+/// latency isolation. Only when the envelope fits this cap but exceeds the message limit, pair checkpoints with `reelback_core::BulkChunkSender` and
 /// `reelback_core::BulkReassembler` (sized from `PayloadLimits`) over `Lane::ReliableBulk`.
 pub const DEFAULT_MAX_CHECKPOINT_ENVELOPE_BYTES: usize = 4 * 1024 * 1024;
 
@@ -55,7 +55,14 @@ pub enum BaryxError {
     /// Portable checkpoint framing or extra-state payload was truncated or malformed.
     MalformedCheckpointFrame,
     /// Portable checkpoint envelope exceeded the configured byte limit or `u32` section length bound.
-    CheckpointTooLarge,
+    CheckpointTooLarge {
+        /// Required bytes.
+        actual: usize,
+        /// Maximum permitted bytes.
+        max_envelope: usize,
+    },
+    /// A section length cannot be represented in the checkpoint format.
+    SectionTooLarge,
     /// Internal rollback rescue failed after a mid-operation error; caller MUST fail closed.
     RollbackRescueFailed,
     /// Non-finite or zero-length quaternion or kinematics rejected before mutating physics.
@@ -128,9 +135,16 @@ impl fmt::Display for BaryxError {
             Self::MalformedCheckpointFrame => {
                 f.write_str("malformed reelback-baryx portable checkpoint frame")
             }
-            Self::CheckpointTooLarge => f.write_str(
-                "reelback-baryx portable checkpoint exceeded configured envelope limit (chunk large checkpoints with reelback_core::BulkChunkSender over Lane::ReliableBulk)",
+            Self::CheckpointTooLarge {
+                actual,
+                max_envelope,
+            } => write!(
+                f,
+                "checkpoint requires {actual} bytes, exceeding the {max_envelope} byte envelope cap. Reduce state or raise the envelope cap"
             ),
+            Self::SectionTooLarge => {
+                f.write_str("checkpoint section exceeds format limits. Reduce state")
+            }
             Self::RollbackRescueFailed => {
                 f.write_str("internal rollback rescue failed; host world consistency unverified")
             }
@@ -293,6 +307,7 @@ pub(crate) struct DecodedEnvelope<'a> {
     pub entities: BTreeMap<EntityKey, BodyId>,
     pub reverse: BTreeMap<BodyId, EntityKey>,
     pub quarantine: QuarantineTable,
+    pub previously_disabled: BTreeSet<EntityKey>,
     pub world_bytes: &'a [u8],
     pub extra_bytes: &'a [u8],
 }
@@ -303,6 +318,7 @@ pub(crate) struct EnvelopeEncodeInputs<'a> {
     pub origin: &'a OriginRegistry,
     pub entities: &'a BTreeMap<EntityKey, BodyId>,
     pub quarantine: &'a QuarantineTable,
+    pub previously_disabled: &'a BTreeSet<EntityKey>,
     pub world_bytes: &'a [u8],
     pub extra_bytes: &'a [u8],
     pub max_envelope_bytes: usize,
@@ -314,13 +330,13 @@ pub(crate) fn encode_adapter_envelope(
     out: &mut Vec<u8>,
 ) -> Result<(), BaryxError> {
     let entity_count =
-        u32::try_from(inputs.entities.len()).map_err(|_| BaryxError::CheckpointTooLarge)?;
+        u32::try_from(inputs.entities.len()).map_err(|_| BaryxError::SectionTooLarge)?;
     let quarantine_count =
-        u32::try_from(inputs.quarantine.len()).map_err(|_| BaryxError::CheckpointTooLarge)?;
+        u32::try_from(inputs.quarantine.len()).map_err(|_| BaryxError::SectionTooLarge)?;
     let world_len =
-        u32::try_from(inputs.world_bytes.len()).map_err(|_| BaryxError::CheckpointTooLarge)?;
+        u32::try_from(inputs.world_bytes.len()).map_err(|_| BaryxError::SectionTooLarge)?;
     let extra_len =
-        u32::try_from(inputs.extra_bytes.len()).map_err(|_| BaryxError::CheckpointTooLarge)?;
+        u32::try_from(inputs.extra_bytes.len()).map_err(|_| BaryxError::SectionTooLarge)?;
 
     // Header: 8 magic + 24 origin_f64 + 4 origin_epoch + 4 entity_count + 4 quarantine_count
     //         + 4 world_len + 4 extra_len = 52 bytes.
@@ -328,20 +344,23 @@ pub(crate) fn encode_adapter_envelope(
         .entities
         .len()
         .checked_mul(20)
-        .ok_or(BaryxError::CheckpointTooLarge)?;
+        .ok_or(BaryxError::SectionTooLarge)?;
     let quarantine_bytes = inputs
         .quarantine
         .len()
-        .checked_mul(20)
-        .ok_or(BaryxError::CheckpointTooLarge)?;
+        .checked_mul(21)
+        .ok_or(BaryxError::SectionTooLarge)?;
     let total_len = 52usize
         .checked_add(entity_bytes)
         .and_then(|v| v.checked_add(quarantine_bytes))
         .and_then(|v| v.checked_add(inputs.world_bytes.len()))
         .and_then(|v| v.checked_add(inputs.extra_bytes.len()))
-        .ok_or(BaryxError::CheckpointTooLarge)?;
+        .ok_or(BaryxError::SectionTooLarge)?;
     if total_len > inputs.max_envelope_bytes {
-        return Err(BaryxError::CheckpointTooLarge);
+        return Err(BaryxError::CheckpointTooLarge {
+            actual: total_len,
+            max_envelope: inputs.max_envelope_bytes,
+        });
     }
 
     let mut staged = Vec::with_capacity(total_len);
@@ -364,6 +383,7 @@ pub(crate) fn encode_adapter_envelope(
         staged.extend_from_slice(&entity.network_id.get().to_le_bytes());
         staged.extend_from_slice(&entity.spawn_incarnation.to_le_bytes());
         staged.extend_from_slice(&entry.exit_tick.get().to_le_bytes());
+        staged.push(u8::from(inputs.previously_disabled.contains(&entity)));
     }
 
     staged.extend_from_slice(&world_len.to_le_bytes());
@@ -382,7 +402,10 @@ pub(crate) fn decode_adapter_envelope<'a>(
     max_envelope_bytes: usize,
 ) -> Result<DecodedEnvelope<'a>, BaryxError> {
     if bytes.len() > max_envelope_bytes {
-        return Err(BaryxError::CheckpointTooLarge);
+        return Err(BaryxError::CheckpointTooLarge {
+            actual: bytes.len(),
+            max_envelope: max_envelope_bytes,
+        });
     }
     if bytes.len() < 52 {
         return Err(BaryxError::MalformedCheckpointFrame);
@@ -453,20 +476,27 @@ pub(crate) fn decode_adapter_envelope<'a>(
     let quarantine_count = read_u32(&mut cursor)? as usize;
     let remaining_after_q_hdr = bytes.len().saturating_sub(cursor);
     if quarantine_count
-        .checked_mul(20)
+        .checked_mul(21)
         .is_none_or(|need| need > remaining_after_q_hdr)
     {
         return Err(BaryxError::MalformedCheckpointFrame);
     }
     let mut quarantine = QuarantineTable::new();
-    let mut seen_quarantine = BTreeSet::new();
+    let mut previously_disabled = BTreeSet::new();
     for _ in 0..quarantine_count {
         let net_raw = read_u64(&mut cursor)?;
         let net_id = NetworkEntityId::new(net_raw).ok_or(BaryxError::MalformedCheckpointFrame)?;
         let inc = read_u32(&mut cursor)?;
         let exit_tick = CompletedTick(read_u64(&mut cursor)?);
         let key = EntityKey::new(net_id, inc);
-        if !entities.contains_key(&key) || !seen_quarantine.insert(key) {
+        match take(&mut cursor, 1)? {
+            [0] => {}
+            [1] => {
+                previously_disabled.insert(key);
+            }
+            _ => return Err(BaryxError::MalformedCheckpointFrame),
+        }
+        if quarantine.is_quarantined(key) {
             return Err(BaryxError::MalformedCheckpointFrame);
         }
         quarantine.quarantine_on_exit(key, exit_tick);
@@ -486,6 +516,7 @@ pub(crate) fn decode_adapter_envelope<'a>(
         entities,
         reverse,
         quarantine,
+        previously_disabled,
         world_bytes,
         extra_bytes,
     })
@@ -503,6 +534,7 @@ pub(crate) fn metadata_digest(
     magic: &[u8],
     entities: &BTreeMap<EntityKey, BodyId>,
     quarantine: &QuarantineTable,
+    previously_disabled: &BTreeSet<EntityKey>,
     origin: &OriginRegistry,
 ) -> [u8; 32] {
     let mut h = blake3::Hasher::new_derive_key("reelback.baryx.adapter_metadata.v1");
@@ -519,6 +551,7 @@ pub(crate) fn metadata_digest(
         h.update(&key.network_id.get().to_le_bytes());
         h.update(&key.spawn_incarnation.to_le_bytes());
         h.update(&entry.exit_tick.get().to_le_bytes());
+        h.update(&[u8::from(previously_disabled.contains(&key))]);
     }
     for coord in origin.origin_f64() {
         h.update(&coord.to_le_bytes());

@@ -19,7 +19,6 @@ default = []
 std = ["reelback-core/std"]
 
 [dependencies]
-reelback-wire = { workspace = true, features = ["alloc"] }
 reelback-core = { workspace = true }
 
 [lints]

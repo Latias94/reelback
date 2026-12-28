@@ -6,7 +6,25 @@
 //! checkpoints, 6-stage `DeterminismLog` diagnostics, `DeterministicFpGuard`, zero-phantom-wall
 //! AOI quarantine, and 100 km `f64`-rebased swept `[T, T+1]` `Bvh4Tree3d` lag compensation.
 //!
-//! # Example — Capacity Parity Handshake Gate
+//! Both hosts use local f32 physics with an f64 global origin. The f64-world feature
+//! forwards Baryx support for its separate double-precision types. Neither adapter wraps
+//! those types. Only the 3D host exposes rollback capacity reservation in Baryx 0.5.
+//!
+//! # Stateful rollback
+//!
+//! Pass state through the extra parameter of the driver's step method. A capture-only
+//! implementation cannot accidentally inherit empty restore, digest, codec or shift hooks.
+//!
+//! ```compile_fail,E0046
+//! use reelback_baryx::BaryxRollbackExtra3d;
+//! struct Incomplete(u32);
+//! impl BaryxRollbackExtra3d for Incomplete {
+//!     type Snapshot = u32;
+//!     fn capture(&self, slot: &mut Option<u32>) { *slot = Some(self.0); }
+//! }
+//! ```
+//!
+//! # Capacity parity handshake
 //!
 //! ```rust
 //! use reelback_baryx::{BaryxCapacityParity, BaryxError};
@@ -76,13 +94,13 @@ pub use origin::{
 #[cfg(all(feature = "3d", feature = "vehicle"))]
 pub use host3d::reconcile_vehicle_3d;
 #[cfg(feature = "3d")]
-pub use host3d::{BaryxHost3d, BaryxSimDriver3d, BaryxSnapshot3d};
+pub use host3d::{BaryxHost3d, BaryxRollbackExtra3d, BaryxSimDriver3d, BaryxSnapshot3d};
 #[cfg(all(feature = "3d", feature = "character"))]
 pub use host3d::{reconcile_character_3d, reconcile_character_3d_with_rotation};
 #[cfg(feature = "3d")]
-pub use lag_comp::{LagCompRing3d, LagCompVolume3d};
+pub use lag_comp::{DuplicateVolume, LagCompRing3d, LagCompVolume3d};
 
 #[cfg(feature = "2d")]
-pub use host2d::{BaryxHost2d, BaryxSimDriver2d, BaryxSnapshot2d};
+pub use host2d::{BaryxHost2d, BaryxRollbackExtra2d, BaryxSimDriver2d, BaryxSnapshot2d};
 #[cfg(all(feature = "2d", feature = "character"))]
 pub use host2d::{reconcile_character_2d, reconcile_character_2d_with_rotation};
