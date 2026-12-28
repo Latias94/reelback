@@ -116,6 +116,33 @@ fn limits_coalesce_in_place_even_when_all_three_budgets_are_full() {
     assert_eq!((q.len(), q.data_len(), q.control_len()), (0, 0, 0));
 }
 #[test]
+fn push_message_rejects_without_eviction_when_shrunk_window_is_already_exceeded() {
+    let mut q = BoundedEventQueue::new(4, 4, 2);
+    for _ in 0..3 {
+        q.push_message(
+            InboundMessage {
+                session: A,
+                lane: Lane::UnreliableFast,
+                payload: vec![1],
+                received_at: Timestamp::ZERO,
+            },
+            4,
+        )
+        .unwrap();
+    }
+    let res = q.push_message(
+        InboundMessage {
+            session: A,
+            lane: Lane::ReliableOrdered,
+            payload: vec![2],
+            received_at: Timestamp::ZERO,
+        },
+        1,
+    );
+    assert!(matches!(res, Err((IngressError::CloseSession(A), _))));
+    assert_eq!(q.data_len(), 3);
+}
+#[test]
 fn reliable_replay_credits_ignore_limits_at_local_and_global_capacity() {
     let mut q = BoundedEventQueue::new(2, 1, 2);
     let a = msg(A, Lane::ReliableBulk, 7);

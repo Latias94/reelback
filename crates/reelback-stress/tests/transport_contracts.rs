@@ -173,27 +173,35 @@ impl<S: TransportDriver, C: TransportDriver, P: FnMut(&mut S, &mut [C], Timestam
             );
             self.incoming.clear();
         }
-        // All drivers must agree at enqueue time, even if a subsequent flush
-        // happens after the deadline and can shed an already queued datagram.
+        // Inclusive deadline: `now == deadline` is accepted at enqueue time, even if
+        // a later flush advances past `deadline` and sheds the queued datagram.
         let at_boundary = OutboundMessage::fast_input(vec![98], Some(self.now));
-        let expires = at_boundary.is_expired(self.now);
+        assert!(!at_boundary.is_expired(self.now));
         self.send(0, at_boundary);
         assert_eq!(
             self.clients[0]
                 .telemetry(id, self.now)
                 .unwrap()
                 .application_drops,
-            before + 1 + u64::from(expires)
+            before + 1
         );
         for _ in 0..12 {
             self.step(ONE);
         }
         let delivered = messages(&self.incoming);
-        if expires {
-            assert!(delivered.is_empty());
-        } else {
-            assert!(delivered.is_empty() || delivered == [(Lane::UnreliableFast, 98)]);
+        assert!(delivered.is_empty() || delivered == [(Lane::UnreliableFast, 98)]);
+        self.incoming.clear();
+
+        // Future deadline on `Lane::UnreliableFast` must deliver intact end-to-end.
+        let future = self.now.saturating_add_micros(10_000_000);
+        self.send(0, OutboundMessage::fast_input(vec![97], Some(future)));
+        for _ in 0..12 {
+            self.step(ONE);
+            if !self.incoming.is_empty() {
+                break;
+            }
         }
+        assert_eq!(messages(&self.incoming), [(Lane::UnreliableFast, 97)]);
         self.incoming.clear();
     }
     fn fast_burst(&mut self, mode: Pressure) {

@@ -174,15 +174,20 @@ impl BoundedEventQueue {
         window: usize,
     ) -> Result<Option<InboundMessage>, (IngressError, TransportEvent)> {
         let sid = message.session;
+        let limit = self.capacity.min(window);
         let local_full = self.session_full(sid);
         let mut evicted = None;
-        if local_full || self.data_len >= self.capacity.min(window) {
+        if local_full || self.data_len >= limit {
             let fast = message.lane == Lane::UnreliableFast;
             let same_session = local_full || fast;
-            let victim = self.events.iter().position(|e| {
-                matches!(e, TransportEvent::Message(m) if m.lane == Lane::UnreliableFast
-                    && (!same_session || m.session == sid))
-            });
+            let victim = (limit > 0 && self.data_len <= limit)
+                .then(|| {
+                    self.events.iter().position(|e| {
+                        matches!(e, TransportEvent::Message(m) if m.lane == Lane::UnreliableFast
+                            && (!same_session || m.session == sid))
+                    })
+                })
+                .flatten();
             if let Some(i) = victim
                 && let Some(TransportEvent::Message(m)) = self.events.remove(i)
             {
