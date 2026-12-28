@@ -1515,6 +1515,7 @@ dependencies = [
  "reelback-udp",
  "reelback-webrtc",
  "reelback-webtransport-native",
+ "reelback-webtransport-web",
  "reelback-wire",
  "reelback-ws",
  "tokio",

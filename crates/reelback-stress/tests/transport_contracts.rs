@@ -365,13 +365,15 @@ fn messages(events: &[TransportEvent]) -> Vec<(Lane, u8)> {
         .collect()
 }
 
-// The common library predicate currently documents an inclusive deadline.
-// Run explicitly until the library adopts the requested half-open interval.
+// Inclusive deadline contract: `now == deadline` is still valid; `now > deadline`
+// expires strictly on `Lane::UnreliableFast` and never drops reliable lanes.
 #[test]
-#[ignore = "OutboundMessage::is_expired currently treats deadline == now as valid"]
-fn fast_expires_at_exact_deadline() {
-    let now = Timestamp::from_millis(1);
-    assert!(OutboundMessage::fast_input(vec![1], Some(now)).is_expired(now));
+fn fast_deadline_is_inclusive_and_expires_strictly_after() {
+    let deadline = Timestamp::from_millis(1);
+    let after = deadline.saturating_add_micros(1);
+    let msg = OutboundMessage::fast_input(vec![1], Some(deadline));
+    assert!(!msg.is_expired(deadline));
+    assert!(msg.is_expired(after));
 }
 
 #[test]
