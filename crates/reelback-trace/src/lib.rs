@@ -1,4 +1,4 @@
-//! Structured `#![no_std]` NetTrace recorder/reader (`RBTRC01`) and optional live `std` SSE
+//! Structured `#![no_std]` NetTrace recorder/reader (`RBTRC02`) and optional live `std` SSE
 //! streaming server for Reelback's browser `NetDbg` timeline viewer.
 //!
 //! ```
@@ -8,7 +8,7 @@
 //!
 //! let mut recorder = TraceRecorder::new("match", 60, &SchemaTable::new(), 120);
 //! recorder.begin_tick(CompletedTick(7), 116_667);
-//! recorder.on_event(TelemetryEvent::BudgetDrop { lane: 0, bytes: 256 });
+//! recorder.on_event(TelemetryEvent::BudgetDrop { lane: reelback_core::Lane::UnreliableFast, bytes: 256 });
 //! recorder.finish_tick();
 //! let bytes = recorder.encode_rbtrace()?;
 //! let document = TraceReader::from_bytes(&bytes, 4096)?;
@@ -44,7 +44,7 @@ mod sse;
 
 use alloc::{collections::VecDeque, string::String, vec::Vec};
 use reelback_core::{
-    CompletedTick, NetDbgBitProfiler, NetDbgSnapshot, TelemetryEvent, TelemetrySink,
+    BeforeFrame, CompletedTick, Lane, NetDbgBitProfiler, PeerId, TelemetryEvent, TelemetrySink,
     TransportTelemetry,
 };
 use reelback_wire::{ComponentId, FieldBitStats, SchemaTable};
@@ -52,9 +52,9 @@ use reelback_wire::{ComponentId, FieldBitStats, SchemaTable};
 pub use binary::{TraceError, TraceReader};
 pub use json::frame_to_json;
 #[cfg(feature = "std")]
-pub use sse::{SseBudgets, SseShutdownReport, TraceSseServer};
+pub use sse::{SseShutdownReport, TracePublishError, TraceSseServer};
 
-/// Stable, dense RBTRC01 event tags.
+/// Stable, dense RBTRC02 event tags.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum TraceCategory {
@@ -111,18 +111,66 @@ pub struct TraceComponentSample {
     pub field_bits: Vec<(u16, u32)>,
 }
 
-/// Sink codes (kind, a, b) are replay (1, restore frame, steps), abort (2, rescued, 0),
-/// reconcile (3, woke, 0), desync (4, peer, tick) and drop (5, lane, bytes).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct TraceEventRecord {
-    /// Filter group.
-    pub category: TraceCategory,
-    /// Marker code.
-    pub kind: u8,
-    /// First argument.
-    pub a: u64,
-    /// Second argument.
-    pub b: u64,
+/// Core events with their original domain types. Component costs are aggregated separately.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BuiltinTraceEvent {
+    /// Completed replay.
+    RollbackExecuted {
+        /// Historical frame restored.
+        restore_frame: BeforeFrame,
+        /// Replayed simulation steps.
+        steps: u32,
+    },
+    /// Aborted replay.
+    RollbackAborted {
+        /// Whether the previous world was restored.
+        rescued: bool,
+    },
+    /// Confirmed digest mismatch.
+    DesyncDetected {
+        /// Reporting peer.
+        peer: PeerId,
+        /// Divergent tick.
+        tick: CompletedTick,
+    },
+    /// Packet dropped by a transport budget.
+    BudgetDrop {
+        /// Affected lane.
+        lane: Lane,
+        /// Payload length, portable across host pointer widths.
+        bytes: u64,
+    },
+}
+
+/// An event in capture order. All host marker codes are independent of built-in tags.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TraceEventPayload {
+    /// Structured telemetry.
+    Builtin(BuiltinTraceEvent),
+    /// Host-defined marker.
+    Custom {
+        /// Filter group.
+        category: TraceCategory,
+        /// Host-defined code.
+        kind: u16,
+        /// First opaque argument.
+        a: u64,
+        /// Second opaque argument.
+        b: u64,
+    },
+}
+impl TraceEventPayload {
+    /// Filter group derived from the event, or selected by the host.
+    pub const fn category(&self) -> TraceCategory {
+        use BuiltinTraceEvent::*;
+        match self {
+            Self::Custom { category, .. } => *category,
+            Self::Builtin(BudgetDrop { .. }) => TraceCategory::Bandwidth,
+            Self::Builtin(
+                RollbackExecuted { .. } | RollbackAborted { .. } | DesyncDetected { .. },
+            ) => TraceCategory::Rollback,
+        }
+    }
 }
 
 /// One tick. Missing transport measurements are distinct from zero.
@@ -159,7 +207,7 @@ pub struct TraceTickFrame {
     /// Wire costs in component ID order.
     pub components: Vec<TraceComponentSample>,
     /// Markers in emission order.
-    pub events: Vec<TraceEventRecord>,
+    pub events: Vec<TraceEventPayload>,
 }
 
 /// Parsed self-describing trace.
@@ -217,11 +265,11 @@ impl TraceDocument {
     pub fn events_by_category(
         &self,
         cat: TraceCategory,
-    ) -> impl Iterator<Item = (CompletedTick, &TraceEventRecord)> {
+    ) -> impl Iterator<Item = (CompletedTick, &TraceEventPayload)> {
         self.frames.iter().flat_map(move |f| {
             f.events
                 .iter()
-                .filter(move |e| e.category == cat)
+                .filter(move |e| e.category() == cat)
                 .map(move |e| (f.tick, e))
         })
     }
@@ -244,11 +292,26 @@ impl TraceDocument {
     }
 }
 
-/// Byte budgets for in-memory frame payloads and complete binary exports.
+/// Tick retention and export limits shared by recorders and live servers.
 #[derive(Debug, Clone, Copy)]
 pub struct TraceRecorderConfig {
-    /// Maximum retained ticks.
+    /// Maximum retained ticks. Zero disables capture.
     pub max_frames: usize,
+    /// Byte limits.
+    pub budgets: TraceBudgets,
+}
+impl Default for TraceRecorderConfig {
+    fn default() -> Self {
+        Self {
+            max_frames: 256,
+            budgets: TraceBudgets::default(),
+        }
+    }
+}
+
+/// Limits on retained payloads and binary exports.
+#[derive(Debug, Clone, Copy)]
+pub struct TraceBudgets {
     /// Aggregate frame payload bytes, excluding allocator overhead.
     pub max_history_bytes: usize,
     /// Maximum payload of one tick, including its inline fields.
@@ -256,10 +319,9 @@ pub struct TraceRecorderConfig {
     /// Maximum encoded document length, including the checksum.
     pub max_binary_snapshot_bytes: usize,
 }
-impl Default for TraceRecorderConfig {
+impl Default for TraceBudgets {
     fn default() -> Self {
         Self {
-            max_frames: 256,
             max_history_bytes: 32 << 20,
             max_frame_bytes: 8 << 20,
             max_binary_snapshot_bytes: 64 << 20,
@@ -269,7 +331,7 @@ impl Default for TraceRecorderConfig {
 impl TraceTickFrame {
     fn payload_bytes(&self) -> usize {
         size_of::<Self>()
-            + self.events.len() * size_of::<TraceEventRecord>()
+            + self.events.len() * size_of::<TraceEventPayload>()
             + self
                 .components
                 .iter()
@@ -280,19 +342,88 @@ impl TraceTickFrame {
     }
 }
 
-/// Bounded capture history. Only an open tick accepts telemetry.
-pub struct TraceRecorder {
+impl TraceBudgets {
+    fn frame_limit(self) -> usize {
+        self.max_frame_bytes.min(self.max_history_bytes)
+    }
+}
+
+#[derive(Clone)]
+struct Header {
     session_label: String,
     tick_hz: u16,
     dict: TraceSchemaDict,
+}
+
+// Live writers share immutable frames while the recorder owns its frames directly.
+#[derive(Clone)]
+struct History<F> {
     config: TraceRecorderConfig,
-    history_bytes: usize,
-    dropped_frames: u64,
+    frames: VecDeque<F>,
+    bytes: usize,
+    dropped: u64,
+}
+impl<F: core::borrow::Borrow<TraceTickFrame>> History<F> {
+    fn new(config: TraceRecorderConfig) -> Self {
+        Self {
+            config,
+            frames: VecDeque::new(),
+            bytes: 0,
+            dropped: 0,
+        }
+    }
+    fn push(&mut self, frame: F) -> bool {
+        let bytes = frame.borrow().payload_bytes();
+        if self.config.max_frames == 0 || bytes > self.config.budgets.frame_limit() {
+            self.dropped = self.dropped.saturating_add(1);
+            return false;
+        }
+        while self.frames.len() >= self.config.max_frames
+            || self.bytes > self.config.budgets.max_history_bytes - bytes
+        {
+            let Some(old) = self.frames.pop_front() else {
+                break;
+            };
+            self.bytes -= old.borrow().payload_bytes();
+            self.dropped = self.dropped.saturating_add(1);
+        }
+        self.bytes += bytes;
+        self.frames.push_back(frame);
+        true
+    }
+}
+
+/// Per-tick host metrics. Transport samples take precedence over the fallback RTT.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TraceFrameMetrics {
+    /// Clock multiplier, 1000 at normal speed.
+    pub clock_speed_permille: u16,
+    /// Discrete input delay.
+    pub input_delay_ticks: u8,
+    /// Bodies woken by corrections in this tick.
+    pub reconcile_wakes: u32,
+    /// RTT when the transport has no estimate.
+    pub smoothed_rtt_us: Option<u64>,
+}
+impl Default for TraceFrameMetrics {
+    fn default() -> Self {
+        Self {
+            clock_speed_permille: 1000,
+            input_delay_ticks: 0,
+            reconcile_wakes: 0,
+            smoothed_rtt_us: None,
+        }
+    }
+}
+
+/// Bounded capture history. Only an open tick accepts telemetry.
+pub struct TraceRecorder {
+    header: Header,
+    history: History<TraceTickFrame>,
     fallback_rtt: Option<u64>,
     // Include components reported only by the field profiler, in deterministic ID order.
     fields: alloc::collections::BTreeMap<ComponentId, Vec<(u16, u32)>>,
     open_bytes: usize,
-    frames: VecDeque<TraceTickFrame>,
     current: Option<TraceTickFrame>,
     profiler: NetDbgBitProfiler,
 }
@@ -327,36 +458,33 @@ impl TraceRecorder {
         config: TraceRecorderConfig,
     ) -> Self {
         Self {
-            session_label: session_label.into(),
-            tick_hz,
-            dict: schemas.into(),
-            config,
-            history_bytes: 0,
-            dropped_frames: 0,
+            header: Header {
+                session_label: session_label.into(),
+                tick_hz,
+                dict: schemas.into(),
+            },
+            history: History::new(config),
             fallback_rtt: None,
             fields: Default::default(),
             open_bytes: 0,
-            frames: VecDeque::new(),
             current: None,
             profiler: NetDbgBitProfiler::new(),
         }
     }
     /// Number of evicted or oversized frames.
     pub fn dropped_frames(&self) -> u64 {
-        self.dropped_frames
+        self.history.dropped
     }
     /// Retained payload bytes.
     pub fn history_bytes(&self) -> usize {
-        self.history_bytes
+        self.history.bytes
     }
     fn frame_limit(&self) -> usize {
-        self.config
-            .max_frame_bytes
-            .min(self.config.max_history_bytes)
+        self.history.config.budgets.frame_limit()
     }
     fn drop_tick(&mut self) {
         self.current = None;
-        self.dropped_frames = self.dropped_frames.saturating_add(1);
+        self.history.dropped = self.history.dropped.saturating_add(1);
         self.profiler.reset();
         self.fields.clear();
     }
@@ -380,11 +508,11 @@ impl TraceRecorder {
     }
     /// The immutable schema dictionary.
     pub fn dict(&self) -> &TraceSchemaDict {
-        &self.dict
+        &self.header.dict
     }
     /// Retained frames from oldest to newest.
     pub fn frames(&self) -> &VecDeque<TraceTickFrame> {
-        &self.frames
+        &self.history.frames
     }
     /// Open a tick, discarding any unfinished sample.
     pub fn begin_tick(&mut self, tick: CompletedTick, timestamp_us: u64) {
@@ -392,7 +520,7 @@ impl TraceRecorder {
         self.fields.clear();
         self.fallback_rtt = None;
         self.open_bytes = size_of::<TraceTickFrame>();
-        self.current = (self.config.max_frames > 0).then_some(TraceTickFrame {
+        self.current = (self.history.config.max_frames > 0).then_some(TraceTickFrame {
             tick,
             timestamp_us,
             clock_speed_permille: 1000,
@@ -444,27 +572,30 @@ impl TraceRecorder {
             f.acked_bandwidth_bps = tel.acked_bandwidth_bps;
         }
     }
-    /// Sample clock controls and fallback RTT. Replay and wake counts come from events,
-    /// since snapshot counters are cumulative.
-    pub fn record_netdbg_snapshot(&mut self, snap: &NetDbgSnapshot) {
+    /// Replace host metrics on the open tick. Replay counts come from telemetry.
+    pub fn set_frame_metrics(&mut self, metrics: TraceFrameMetrics) {
         if let Some(f) = &mut self.current {
-            f.clock_speed_permille = snap.clock_speed_permille;
-            f.input_delay_ticks = snap.input_delay_ticks;
-            self.fallback_rtt = snap.smoothed_rtt_us;
+            f.clock_speed_permille = metrics.clock_speed_permille;
+            f.input_delay_ticks = metrics.input_delay_ticks;
+            f.reconcile_wakes = metrics.reconcile_wakes;
+            self.fallback_rtt = metrics.smoothed_rtt_us;
         }
     }
     /// Attach a host marker without changing aggregate counters.
-    pub fn record_custom_event(&mut self, category: TraceCategory, kind: u8, a: u64, b: u64) {
+    pub fn record_custom_event(&mut self, category: TraceCategory, kind: u16, a: u64, b: u64) {
+        self.record_event(TraceEventPayload::Custom {
+            category,
+            kind,
+            a,
+            b,
+        });
+    }
+    fn record_event(&mut self, event: TraceEventPayload) {
         if self.current.is_some()
-            && self.charge(size_of::<TraceEventRecord>())
+            && self.charge(size_of::<TraceEventPayload>())
             && let Some(f) = &mut self.current
         {
-            f.events.push(TraceEventRecord {
-                category,
-                kind,
-                a,
-                b,
-            });
+            f.events.push(event);
         }
     }
     /// Commit once and evict the oldest frame if necessary.
@@ -475,7 +606,6 @@ impl TraceRecorder {
         frame.total_bits = p.total_component_bits();
         frame.rollback_steps = narrow(p.replay_steps());
         frame.budget_drops = narrow(p.budget_drops());
-        let bytes = self.open_bytes;
         for (component, field_bits) in core::mem::take(&mut self.fields) {
             let s = p.component_stats(component).copied().unwrap_or_default();
             frame.components.push(TraceComponentSample {
@@ -489,20 +619,10 @@ impl TraceRecorder {
             });
         }
         self.profiler.reset();
-        if bytes > self.frame_limit() {
-            self.drop_tick();
+        if !self.history.push(frame) {
             return None;
         }
-        while self.frames.len() >= self.config.max_frames
-            || self.history_bytes > self.config.max_history_bytes - bytes
-        {
-            let old = self.frames.pop_front()?;
-            self.history_bytes -= old.payload_bytes();
-            self.dropped_frames = self.dropped_frames.saturating_add(1);
-        }
-        self.history_bytes += bytes;
-        self.frames.push_back(frame);
-        self.frames.back()
+        self.history.frames.back()
     }
 }
 
@@ -516,26 +636,27 @@ impl TelemetrySink for TraceRecorder {
         {
             return;
         }
-        let Some(frame) = &mut self.current else {
-            return;
-        };
         self.profiler.on_event(event);
-        use TelemetryEvent::*;
-        use TraceCategory::*;
-        let (category, kind, a, b) = match event {
-            ComponentEncoded { .. } => return,
-            RollbackExecuted {
+        let builtin = match event {
+            TelemetryEvent::ComponentEncoded { .. } => return,
+            TelemetryEvent::RollbackExecuted {
                 restore_frame,
                 steps,
-            } => (Rollback, 1, restore_frame.0, u64::from(steps)),
-            RollbackAborted { rescued } => (Rollback, 2, u64::from(rescued), 0),
-            ReconciliationApplied { woke_body } => {
-                frame.reconcile_wakes = frame.reconcile_wakes.saturating_add(u32::from(woke_body));
-                (Reconcile, 3, u64::from(woke_body), 0)
+            } => BuiltinTraceEvent::RollbackExecuted {
+                restore_frame,
+                steps,
+            },
+            TelemetryEvent::RollbackAborted { rescued } => {
+                BuiltinTraceEvent::RollbackAborted { rescued }
             }
-            DesyncDetected { peer, tick } => (Rollback, 4, u64::from(peer.0), tick.0),
-            BudgetDrop { lane, bytes } => (Bandwidth, 5, u64::from(lane), bytes as u64),
+            TelemetryEvent::DesyncDetected { peer, tick } => {
+                BuiltinTraceEvent::DesyncDetected { peer, tick }
+            }
+            TelemetryEvent::BudgetDrop { lane, bytes } => BuiltinTraceEvent::BudgetDrop {
+                lane,
+                bytes: bytes as u64,
+            },
         };
-        self.record_custom_event(category, kind, a, b);
+        self.record_event(TraceEventPayload::Builtin(builtin));
     }
 }

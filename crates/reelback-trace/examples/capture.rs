@@ -1,6 +1,8 @@
 //! Generate matching binary and JSON captures for the NetDbg viewer.
 //! Pass an existing output directory. Both files must be new.
-use reelback_core::{CompletedTick, TelemetryEvent, TelemetrySink, TransportTelemetry};
+use reelback_core::{
+    BeforeFrame, CompletedTick, Lane, PeerId, TelemetryEvent, TelemetrySink, TransportTelemetry,
+};
 use reelback_trace::{TraceCategory, TraceRecorder};
 use reelback_wire::{
     ComponentSchema, FieldBitStats, FieldDesc, FieldKind, SchemaTable, StateEncoding,
@@ -45,6 +47,27 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             ..Default::default()
         });
         recorder.record_custom_event(TraceCategory::Custom, 42, tick, u64::MAX);
+        if tick == 48 {
+            recorder.on_event(TelemetryEvent::RollbackExecuted {
+                restore_frame: BeforeFrame(42),
+                steps: 6,
+            });
+            recorder.record_custom_event(TraceCategory::Rollback, 1, 42, 6);
+        }
+        if tick == 96 {
+            recorder.on_event(TelemetryEvent::BudgetDrop {
+                lane: Lane::ReliableBulk,
+                bytes: 920,
+            });
+            recorder.record_custom_event(TraceCategory::Bandwidth, u16::MAX, 1, 920);
+        }
+        if tick == 144 {
+            recorder.on_event(TelemetryEvent::DesyncDetected {
+                peer: PeerId(7),
+                tick: CompletedTick(tick),
+            });
+            recorder.on_event(TelemetryEvent::RollbackAborted { rescued: true });
+        }
         recorder.finish_tick();
     }
     File::create_new(dir.join("capture.rbtrace"))?.write_all(&recorder.encode_rbtrace()?)?;

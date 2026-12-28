@@ -1,5 +1,10 @@
 //! One bounded replay log, independent socket writers. No socket I/O under the log lock.
-use alloc::{collections::VecDeque, format, string::String, sync::Arc, vec::Vec};
+use super::{
+    Header, History, TraceBudgets, TraceRecorder, TraceRecorderConfig, TraceTickFrame,
+    frame_to_json,
+};
+use alloc::{format, sync::Arc, vec::Vec};
+use std::sync::mpsc;
 use std::{
     io::{self, Read, Write},
     net::{Shutdown, SocketAddr, TcpListener, TcpStream},
@@ -11,33 +16,30 @@ use std::{
     time::{Duration, Instant},
 };
 
-const HISTORY: usize = 256;
 const CORS: &str = "Access-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, OPTIONS\r\nAccess-Control-Allow-Headers: *\r\n";
+const WAKE_TIMEOUT: Duration = Duration::from_millis(250);
 const REQUEST_READ_TIMEOUT: Duration = Duration::from_secs(2);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
-const REJECT_TIMEOUT: Duration = Duration::from_millis(50);
 const PROBE_INTERVAL: Duration = Duration::from_millis(100);
 const KEEPALIVE: Duration = Duration::from_secs(2);
 
-/// Replay and export limits in bytes. Headers share the single-frame limit.
-#[derive(Debug, Clone, Copy)]
-pub struct SseBudgets {
-    /// Retained JSON frames.
-    pub max_history_bytes: usize,
-    /// Largest JSON frame or header.
-    pub max_frame_bytes: usize,
-    /// Largest complete RBTRC01 document.
-    pub max_binary_snapshot_bytes: usize,
+/// A rejected publication leaves the previous capture readable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TracePublishError {
+    /// Shutdown has started.
+    Stopped,
+    /// Publish a valid header before sending more frames.
+    MissingHeader,
+    /// The header or frame exceeds the configured limits, or capture is disabled.
+    TooLarge,
 }
-impl Default for SseBudgets {
-    fn default() -> Self {
-        Self {
-            max_history_bytes: 32 << 20,
-            max_frame_bytes: 8 << 20,
-            max_binary_snapshot_bytes: 64 << 20,
-        }
+impl core::fmt::Display for TracePublishError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "Trace publication failed: {self:?}")
     }
 }
+impl core::error::Error for TracePublishError {}
+
 /// Cumulative worker status after a shutdown attempt.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SseShutdownReport {
@@ -58,12 +60,10 @@ struct Workers {
     panics: usize,
 }
 struct Log {
-    header: Arc<str>,
-    header_rejected: bool,
-    frames: VecDeque<Arc<str>>,
-    binary: Option<Arc<[u8]>>,
+    header: Arc<Header>,
+    ready: bool,
+    history: History<Arc<TraceTickFrame>>,
     next: u64,
-    bytes: usize,
 }
 struct Shared {
     log: Mutex<Log>,
@@ -72,19 +72,24 @@ struct Shared {
     workers: Mutex<Workers>,
     completed: Condvar,
     poisoned: AtomicBool,
-    budgets: SseBudgets,
+    budgets: TraceBudgets,
     drops: AtomicUsize,
 }
 impl Shared {
-    fn new(budgets: SseBudgets) -> Self {
+    fn new(budgets: TraceBudgets) -> Self {
         Self {
             log: Mutex::new(Log {
-                header: Arc::from(r#"{"session_label":"Live","tick_hz":0,"components":[]}"#),
-                header_rejected: false,
-                frames: VecDeque::new(),
-                binary: None,
+                header: Arc::new(Header {
+                    session_label: "Live".into(),
+                    tick_hz: 0,
+                    dict: Default::default(),
+                }),
+                ready: false,
+                history: History::new(TraceRecorderConfig {
+                    budgets,
+                    ..Default::default()
+                }),
                 next: 0,
-                bytes: 0,
             }),
             changed: Condvar::new(),
             stop: AtomicBool::new(false),
@@ -114,52 +119,29 @@ impl Shared {
     fn workers(&self) -> MutexGuard<'_, Workers> {
         self.recover(&self.workers, self.workers.lock())
     }
-    fn dropped(&self) {
-        self.drops.fetch_add(1, Ordering::Relaxed);
-    }
     fn stopped(&self) -> bool {
         self.stop.load(Ordering::Acquire)
     }
-    fn publish(&self, json: String, header: bool) -> bool {
-        if json.len() > self.budgets.max_frame_bytes
-            || (!header && json.len() > self.budgets.max_history_bytes)
-        {
-            if header {
-                self.lock().header_rejected = true;
-            }
-            self.dropped();
-            return false;
-        }
-        // Newlines outside strings are JSON whitespace. Keep each SSE data field on one line.
-        let data: Arc<str> = json.replace(['\r', '\n'], " ").into();
+    fn snapshot(&self) -> (Arc<Header>, History<Arc<TraceTickFrame>>) {
+        let log = self.lock();
+        (log.header.clone(), log.history.clone())
+    }
+    fn publish(
+        &self,
+        update: impl FnOnce(&mut Log) -> Result<(), TracePublishError>,
+    ) -> Result<(), TracePublishError> {
         let mut log = self.lock();
-        if header {
-            log.header_rejected = false;
-            log.header = data;
-            log.frames.clear();
-            log.bytes = 0;
-            log.binary = None;
-        } else {
-            if log.header_rejected {
-                self.dropped();
-                return false;
-            }
-            while log.frames.len() >= HISTORY
-                || log.bytes > self.budgets.max_history_bytes - data.len()
-            {
-                let Some(old) = log.frames.pop_front() else {
-                    break;
-                };
-                log.bytes -= old.len();
-                self.dropped();
-            }
-            log.bytes += data.len();
-            log.frames.push_back(data);
-            log.next = log.next.wrapping_add(1);
+        if self.stopped() {
+            return Err(TracePublishError::Stopped);
         }
+        let result = update(&mut log);
         drop(log);
-        self.changed.notify_all();
-        true
+        if result.is_ok() {
+            self.changed.notify_all();
+        } else {
+            self.drops.fetch_add(1, Ordering::Relaxed);
+        }
+        result
     }
 }
 
@@ -200,61 +182,110 @@ impl Workers {
 }
 
 /// Plain HTTP diagnostics bridge with wildcard CORS. Bind only on a trusted interface.
-/// Up to 256 recent frames are replayed. Each socket has an independent writer and cursor.
+/// Each socket has an independent writer and cursor into the same typed history.
 pub struct TraceSseServer {
     addr: SocketAddr,
     shared: Arc<Shared>,
     worker: Option<JoinHandle<()>>,
+    wake: mpsc::SyncSender<()>,
 }
 impl TraceSseServer {
     /// Accept at most max_clients simultaneous connections, including pending requests.
     pub fn bind(addr: SocketAddr, max_clients: usize) -> io::Result<Self> {
-        Self::bind_with_budgets(addr, max_clients, SseBudgets::default())
+        Self::bind_with_budgets(addr, max_clients, TraceBudgets::default())
     }
     /// Bind with explicit replay and binary snapshot limits.
+    /// Fails if the host prevents self-connections needed to interrupt blocking accept.
     pub fn bind_with_budgets(
         addr: SocketAddr,
         max_clients: usize,
-        budgets: SseBudgets,
+        budgets: TraceBudgets,
     ) -> io::Result<Self> {
         let listener = TcpListener::bind(addr)?;
-        listener.set_nonblocking(true)?;
         let addr = listener.local_addr()?;
         let shared = Arc::new(Shared::new(budgets));
         let state = shared.clone();
-        let worker = thread::Builder::new().spawn(move || accept(listener, state, max_clients))?;
+        // std has no nonblocking TCP constructor. Allocate the wake worker at bind time
+        // so Drop only signals it, even if the TCP backlog is full or thread creation fails.
+        let (wake, rx) = mpsc::sync_channel(1);
+        let mut target = addr;
+        if target.ip().is_unspecified() {
+            target.set_ip(if target.is_ipv4() {
+                std::net::Ipv4Addr::LOCALHOST.into()
+            } else {
+                std::net::Ipv6Addr::LOCALHOST.into()
+            });
+        }
+        // Some sandboxes permit bind but forbid connect. Fail before starting a
+        // listener that cannot be woken. The probe never occupies a client slot.
+        let probe = TcpStream::connect_timeout(&target, WAKE_TIMEOUT)?;
+        let probe_addr = probe.local_addr()?;
+        let waker = thread::Builder::new().spawn(move || {
+            if rx.recv().is_ok() {
+                let _ = TcpStream::connect_timeout(&target, WAKE_TIMEOUT);
+            }
+        })?;
+        let worker = thread::Builder::new().spawn(move || {
+            let _accept = ActiveSlot {
+                state: state.clone(),
+                socket: None,
+            };
+            accept(&listener, &state, max_clients, Some(probe_addr));
+            if state.stopped() {
+                let _ = waker.join();
+            }
+        })?;
         Ok(Self {
             addr,
             shared,
             worker: Some(worker),
+            wake,
         })
     }
     /// Actual bound address, including any automatically assigned port.
     pub fn local_addr(&self) -> SocketAddr {
         self.addr
     }
-    /// Start a new document, replacing the previous header and replay history.
-    /// Returns false if the header exceeds the frame limit. The previous document
-    /// remains readable and new frames are dropped until a header succeeds.
-    pub fn publish_document_header(&self, header_json: String) -> bool {
-        self.shared.publish(header_json, true)
+    /// Start an empty capture using the recorder's dictionary and retention policy.
+    /// Server byte budgets are hard ceilings. A rejected header blocks further frames
+    /// until a valid header is published, keeping the previous capture intact.
+    pub fn publish_header(&self, recorder: &TraceRecorder) -> Result<(), TracePublishError> {
+        let mut config = recorder.history.config;
+        let b = &mut config.budgets;
+        let cap = self.shared.budgets;
+        b.max_frame_bytes = b.max_frame_bytes.min(cap.max_frame_bytes);
+        b.max_history_bytes = b.max_history_bytes.min(cap.max_history_bytes);
+        b.max_binary_snapshot_bytes = b
+            .max_binary_snapshot_bytes
+            .min(cap.max_binary_snapshot_bytes);
+        let fits = recorder.header_to_json().len() <= b.max_frame_bytes;
+        self.shared.publish(|log| {
+            log.ready = fits;
+            if !fits {
+                return Err(TracePublishError::TooLarge);
+            }
+            log.header = Arc::new(recorder.header.clone());
+            log.history = History::new(config);
+            log.next = 0;
+            Ok(())
+        })
     }
-    /// Append one JSON value and wake all writers without waiting for network I/O.
-    pub fn publish_frame_json(&self, frame_json: String) {
-        self.shared.publish(frame_json, false);
-    }
-    /// Serve a frozen capture at /trace.rbtrace until replaced or a new header is published.
-    /// The live /snapshot and /trace.json routes continue to reflect the JSON replay log.
-    pub fn publish_binary_snapshot(
-        &self,
-        recorder: &super::TraceRecorder,
-    ) -> Result<(), super::TraceError> {
-        let bytes = recorder
-            .encode_bounded(self.shared.budgets.max_binary_snapshot_bytes)
-            .inspect_err(|_| self.shared.dropped())?
-            .into();
-        self.shared.lock().binary = Some(bytes);
-        Ok(())
+    /// Append a committed tick and wake live readers without waiting for socket I/O.
+    pub fn publish_frame(&self, frame: TraceTickFrame) -> Result<(), TracePublishError> {
+        self.shared.publish(|log| {
+            if !log.ready {
+                return Err(TracePublishError::MissingHeader);
+            }
+            let before = log.history.frames.len();
+            if !log.history.push(Arc::new(frame)) {
+                return Err(TracePublishError::TooLarge);
+            }
+            self.shared
+                .drops
+                .fetch_add(before + 1 - log.history.frames.len(), Ordering::Relaxed);
+            log.next = log.next.wrapping_add(1);
+            Ok(())
+        })
     }
     /// Evictions and rejected publications since binding.
     pub fn dropped_items(&self) -> usize {
@@ -262,11 +293,11 @@ impl TraceSseServer {
     }
     /// Cancel socket I/O without waiting for threads to exit.
     pub fn request_stop(&self) {
-        self.shared.stop.store(true, Ordering::Release);
-        self.shared.changed.notify_all();
-        if let Some(worker) = &self.worker {
-            worker.thread().unpark();
+        if self.shared.stop.swap(true, Ordering::AcqRel) {
+            return;
         }
+        let _ = self.wake.try_send(());
+        self.shared.changed.notify_all();
         // Never wait for the registry in Drop. The accept guard also interrupts sockets
         // on exit, covering a concurrent registration or worker completion.
         match self.shared.workers.try_lock() {
@@ -317,20 +348,26 @@ impl Drop for TraceSseServer {
     }
 }
 
-fn accept(listener: TcpListener, shared: Arc<Shared>, limit: usize) {
-    let _accept = ActiveSlot {
-        state: shared.clone(),
-        socket: None,
-    };
+fn accept(
+    listener: &TcpListener,
+    shared: &Arc<Shared>,
+    limit: usize,
+    mut probe: Option<SocketAddr>,
+) {
     while !shared.stopped() {
-        let (mut socket, _) = match listener.accept() {
+        let (mut socket, peer) = match listener.accept() {
             Ok(pair) => pair,
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(_) => {
-                thread::park_timeout(Duration::from_millis(5));
-                continue;
-            }
+            Err(e) if e.kind() == io::ErrorKind::ConnectionAborted => continue,
+            Err(_) => break,
         };
+        if shared.stopped() {
+            break;
+        }
+        if probe == Some(peer) {
+            probe = None;
+            continue;
+        }
         let Ok(control) = socket.try_clone().map(Arc::new) else {
             continue;
         };
@@ -341,7 +378,7 @@ fn accept(listener: TcpListener, shared: Arc<Shared>, limit: usize) {
         workers.reap(false);
         if workers.sockets.len() >= limit {
             drop(workers);
-            let _ = reject(&mut socket, &shared);
+            reject(&mut socket);
             let _ = socket.shutdown(Shutdown::Write);
             continue;
         }
@@ -435,24 +472,17 @@ fn write_until(
     Ok(())
 }
 
-fn reject(socket: &mut TcpStream, shared: &Shared) -> io::Result<()> {
-    // Drain an already queued request before closing to avoid a TCP reset.
-    socket.set_nonblocking(true)?;
-    while !shared.stopped() {
-        match socket.read(&mut [0; 4096]) {
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            _ => break,
-        }
+fn reject(socket: &mut TcpStream) {
+    if socket.set_nonblocking(true).is_ok() {
+        // Drain only what is already queued. Both operations are single best-effort calls.
+        let _ = socket.read(&mut [0; 4096]);
+        let body = r#"{"error":"Service Unavailable"}"#;
+        let response = format!(
+            "HTTP/1.1 503 Service Unavailable\r\n{CORS}Connection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        let _ = socket.write(response.as_bytes());
     }
-    socket.set_nonblocking(false)?;
-    reply(
-        socket,
-        shared,
-        "503 Service Unavailable",
-        "application/json",
-        br#"{"error":"Service Unavailable"}"#,
-        REJECT_TIMEOUT,
-    )
 }
 
 fn process(socket: &mut (impl Read + Socket), shared: &Shared) -> io::Result<()> {
@@ -575,33 +605,35 @@ fn route(out: &mut impl Socket, shared: &Shared, request: &[u8]) -> io::Result<(
         ),
         (Some(b"GET"), Some(b"/health")) => json(out, shared, "200 OK", r#"{"ok":true}"#),
         (Some(b"GET"), Some(b"/trace.rbtrace")) => {
-            let snapshot = shared.lock().binary.clone();
-            let Some(bytes) = snapshot else {
-                return json(out, shared, "404 Not Found", "");
-            };
-            reply(
-                out,
-                shared,
-                "200 OK",
-                "application/octet-stream",
-                &bytes,
-                WRITE_TIMEOUT,
-            )
+            let (header, history) = shared.snapshot();
+            match header.encode(&history) {
+                Ok(bytes) => reply(
+                    out,
+                    shared,
+                    "200 OK",
+                    "application/octet-stream",
+                    &bytes,
+                    WRITE_TIMEOUT,
+                ),
+                Err(super::TraceError::TooLarge) => json(out, shared, "413 Content Too Large", ""),
+                Err(_) => json(out, shared, "500 Internal Server Error", ""),
+            }
         }
         (Some(b"GET"), Some(b"/snapshot" | b"/trace.json")) => {
-            let (header, frames) = {
-                let log = shared.lock();
-                (log.header.clone(), log.frames.clone())
-            };
-            // Borrow immutable entries after unlocking. Never concatenate the capture.
-            let mut body: Vec<&[u8]> = Vec::with_capacity(4 + 2 * frames.len());
-            body.push(br#"{"header":"#);
-            body.push(header.as_bytes());
-            body.push(br#","frames":["#);
-            for (i, frame) in frames.iter().enumerate() {
+            let (header, history) = shared.snapshot();
+            let header_json = header.to_json();
+            let mut frames = Vec::new();
+            for frame in history.frames {
                 if shared.stopped() {
                     return Err(io::ErrorKind::ConnectionAborted.into());
                 }
+                frames.push(frame_to_json(&frame, &header.dict));
+            }
+            let mut body: Vec<&[u8]> = Vec::new();
+            body.push(br#"{"header":"#);
+            body.push(header_json.as_bytes());
+            body.push(br#","frames":["#);
+            for (i, frame) in frames.iter().enumerate() {
                 if i != 0 {
                     body.push(b",");
                 }
@@ -639,25 +671,32 @@ fn stream(out: &mut impl Socket, shared: &Shared) -> io::Result<()> {
         }
         if !header.as_ref().is_some_and(|h| Arc::ptr_eq(h, &log.header)) {
             let data = log.header.clone();
-            cursor = log.next.wrapping_sub(log.frames.len() as u64);
+            cursor = log.next.wrapping_sub(log.history.frames.len() as u64);
             drop(log);
             write_all_bounded(
                 out,
                 shared,
-                &[b"event: header\ndata: ", data.as_bytes(), b"\n\n"],
+                &[b"event: header\ndata: ", data.to_json().as_bytes(), b"\n\n"],
                 WRITE_TIMEOUT,
             )?;
             header = Some(data);
         } else if cursor != log.next {
             // A writer that fell behind the ring reconnects for a consistent replay.
             let pending = log.next.wrapping_sub(cursor);
-            if pending > log.frames.len() as u64 {
+            if pending > log.history.frames.len() as u64 {
                 return Ok(());
             }
-            let Some(data) = log.frames.get(log.frames.len() - pending as usize).cloned() else {
+            let Some(data) = log
+                .history
+                .frames
+                .get(log.history.frames.len() - pending as usize)
+                .cloned()
+            else {
                 return Ok(());
             };
+            let owner = log.header.clone();
             drop(log);
+            let data = frame_to_json(&data, &owner.dict);
             write_all_bounded(
                 out,
                 shared,

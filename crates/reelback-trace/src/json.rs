@@ -22,16 +22,12 @@ fn quoted(s: &str) -> String {
     out
 }
 
-// Preserve wide tick numbers and marker payloads across JSON.parse.
-fn integer(n: u64) -> String {
-    if n > (1 << 53) - 1 {
-        quoted(&n.to_string())
-    } else {
-        n.to_string()
-    }
+// Every u64 is a decimal string, including zero. Missing measurements remain null.
+fn wide(n: u64) -> String {
+    alloc::format!(r#""{n}""#)
 }
 fn optional(n: Option<u64>) -> String {
-    n.map_or_else(|| "null".into(), integer)
+    n.map_or_else(|| "null".into(), wide)
 }
 
 fn array<T>(items: impl IntoIterator<Item = T>, mut emit: impl FnMut(T) -> String) -> String {
@@ -46,9 +42,8 @@ fn array<T>(items: impl IntoIterator<Item = T>, mut emit: impl FnMut(T) -> Strin
     out
 }
 
-impl TraceRecorder {
-    /// Header for TraceSseServer::publish_document_header.
-    pub fn header_to_json(&self) -> String {
+impl Header {
+    pub(super) fn to_json(&self) -> String {
         let components = array(&self.dict.components, |c| {
             alloc::format!(
                 r#"{{"id":"{}","name":{},"field_names":{}}}"#,
@@ -63,18 +58,42 @@ impl TraceRecorder {
             self.tick_hz
         )
     }
+}
+impl TraceRecorder {
+    /// Encode the session metadata and dictionary.
+    pub fn header_to_json(&self) -> String {
+        self.header.to_json()
+    }
     /// Snapshot compatible with the live server's /snapshot response.
     pub fn to_json(&self) -> String {
         alloc::format!(
             r#"{{"header":{},"frames":{}}}"#,
             self.header_to_json(),
-            array(&self.frames, |f| frame_to_json(f, &self.dict))
+            array(self.frames(), |f| frame_to_json(f, self.dict()))
         )
     }
-    /// Format a standalone frame for live publishing.
-    pub fn frame_to_json(frame: &TraceTickFrame, dict: &TraceSchemaDict) -> String {
-        frame_to_json(frame, dict)
-    }
+}
+
+fn event_json(e: &TraceEventPayload) -> String {
+    use BuiltinTraceEvent::*;
+    let category = e.category();
+    let (name, a, b) = match e {
+        TraceEventPayload::Custom { kind, a, b, .. } => {
+            return alloc::format!(
+                r#"{{"type":"Custom","category":"{category:?}","kind":{kind},"a":"{a}","b":"{b}"}}"#
+            );
+        }
+        TraceEventPayload::Builtin(event) => match event {
+            RollbackExecuted {
+                restore_frame,
+                steps,
+            } => ("RollbackExecuted", restore_frame.0, u64::from(*steps)),
+            RollbackAborted { rescued } => ("RollbackAborted", u64::from(*rescued), 0),
+            DesyncDetected { peer, tick } => ("DesyncDetected", u64::from(peer.0), tick.0),
+            BudgetDrop { lane, bytes } => ("BudgetDrop", *lane as u64, *bytes),
+        },
+    };
+    alloc::format!(r#"{{"type":"{name}","category":"{category:?}","a":"{a}","b":"{b}"}}"#)
 }
 
 /// Encode a standalone frame, including readable component names and exact decimal IDs.
@@ -97,30 +116,23 @@ pub fn frame_to_json(f: &TraceTickFrame, dict: &TraceSchemaDict) -> String {
             array(&c.field_bits, |(i, b)| alloc::format!("[{i},{b}]"))
         )
     });
-    let events = array(&f.events, |e| {
-        alloc::format!(
-            r#"{{"category":"{:?}","kind":{},"a":{},"b":{}}}"#,
-            e.category,
-            e.kind,
-            integer(e.a),
-            integer(e.b)
-        )
-    });
+    let events = array(&f.events, event_json);
     alloc::format!(
         concat!(
             r#"{{"tick":{},"timestamp_us":{},"total_bits":{},"rollback_steps":{},"reconcile_wakes":{},"budget_drops":{},"#,
             r#""rtt_us":{},"jitter_us":{},"packet_loss_ppm":{},"queue_delay_us":{},"estimated_bandwidth_bps":{},"acked_bandwidth_bps":{},"#,
             r#""clock_speed_permille":{},"input_delay_ticks":{},"components":{},"events":{}}}"#
         ),
-        integer(f.tick.0),
-        integer(f.timestamp_us),
-        integer(f.total_bits),
+        wide(f.tick.0),
+        wide(f.timestamp_us),
+        wide(f.total_bits),
         f.rollback_steps,
         f.reconcile_wakes,
         f.budget_drops,
         optional(f.rtt_us),
         optional(f.jitter_us),
-        optional(f.packet_loss_ppm.map(u64::from)),
+        f.packet_loss_ppm
+            .map_or_else(|| "null".into(), |n| n.to_string()),
         optional(f.queue_delay_us),
         optional(f.estimated_bandwidth_bps),
         optional(f.acked_bandwidth_bps),
@@ -129,4 +141,34 @@ pub fn frame_to_json(f: &TraceTickFrame, dict: &TraceSchemaDict) -> String {
         components,
         events
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wide_fields_have_one_json_type_across_the_entire_range() {
+        for n in [0, (1 << 53) - 1, 1 << 53, u64::MAX] {
+            let frame = TraceTickFrame {
+                tick: CompletedTick(n),
+                timestamp_us: n,
+                rtt_us: Some(n),
+                packet_loss_ppm: Some(0),
+                events: alloc::vec![TraceEventPayload::Custom {
+                    category: TraceCategory::Rollback,
+                    kind: u16::MAX,
+                    a: n,
+                    b: n
+                }],
+                ..Default::default()
+            };
+            let json = frame_to_json(&frame, &TraceSchemaDict::default());
+            for key in ["tick", "timestamp_us", "rtt_us", "a", "b"] {
+                assert!(json.contains(&alloc::format!(r#""{key}":"{n}""#)));
+            }
+            assert!(json.contains(r#""packet_loss_ppm":0,"#));
+            assert!(json.contains(r#""kind":65535,"#));
+        }
+    }
 }

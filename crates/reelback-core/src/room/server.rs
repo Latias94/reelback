@@ -1804,7 +1804,7 @@ impl PackContext<'_> {
             if batch_bytes.saturating_add(rec_bytes) > reliable_limit {
                 if work.to_send_cmds_scratch.is_empty() {
                     work.events.push(TelemetryEvent::BudgetDrop {
-                        lane: Lane::ReliableOrdered as u8,
+                        lane: Lane::ReliableOrdered,
                         bytes: SCOPE_BATCH_HEADER_BYTES + rec_bytes,
                     });
                 }
@@ -1994,7 +1994,7 @@ impl PackContext<'_> {
         }
         if summary.oversized_count > 0 {
             work.events.push(TelemetryEvent::BudgetDrop {
-                lane: Lane::UnreliableFast as u8,
+                lane: Lane::UnreliableFast,
                 bytes: peer_mtu,
             });
         }
@@ -2166,7 +2166,7 @@ impl ServerPeerState {
                 }
                 Err(rej) => {
                     telemetry.on_event(TelemetryEvent::BudgetDrop {
-                        lane: Lane::ReliableOrdered as u8,
+                        lane: Lane::ReliableOrdered,
                         bytes: rej.message.payload.len(),
                     });
                 }
@@ -2205,7 +2205,7 @@ impl ServerPeerState {
                 Err(rej) => {
                     work.packer.discard_prepared();
                     telemetry.on_event(TelemetryEvent::BudgetDrop {
-                        lane: Lane::UnreliableFast as u8,
+                        lane: Lane::UnreliableFast,
                         bytes: rej.message.payload.len(),
                     });
                 }

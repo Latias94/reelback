@@ -1,10 +1,17 @@
-//! RBTRC01 uses little-endian integers, u32 counts and byte-length-prefixed UTF-8.
+//! RBTRC02 uses little-endian integers, u32 counts and byte-length-prefixed UTF-8.
 //! Frames follow declaration order. A six-bit presence mask precedes optional values.
 use super::*;
 use core::fmt;
 
-const MAGIC: &[u8; 8] = b"RBTRC01\0";
-const VERSION: u16 = 1;
+const MAGIC: &[u8; 8] = b"RBTRC02\0";
+const VERSION: u16 = 2;
+
+// The tag determines the payload layout. Only CUSTOM has a category and host code.
+const CUSTOM: u8 = 0;
+const REPLAY: u8 = 1;
+const ABORT: u8 = 2;
+const DESYNC: u8 = 3;
+const DROP: u8 = 4;
 
 /// Errors during binary encoding or validated decoding.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -30,7 +37,7 @@ pub enum TraceError {
 }
 impl fmt::Display for TraceError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "RBTRC01: {self:?}")
+        write!(f, "RBTRC02: {self:?}")
     }
 }
 impl core::error::Error for TraceError {}
@@ -111,9 +118,39 @@ impl Encoder {
         }
         self.count(f.events.len())?;
         for e in &f.events {
-            self.put(&[e.category as u8, e.kind])?;
-            self.put(&e.a.to_le_bytes())?;
-            self.put(&e.b.to_le_bytes())?;
+            use BuiltinTraceEvent::*;
+            use TraceEventPayload::*;
+            match e {
+                Custom {
+                    category,
+                    kind,
+                    a,
+                    b,
+                } => {
+                    self.put(&[CUSTOM, *category as u8])?;
+                    self.put(&kind.to_le_bytes())?;
+                    self.put(&a.to_le_bytes())?;
+                    self.put(&b.to_le_bytes())?;
+                }
+                Builtin(RollbackExecuted {
+                    restore_frame,
+                    steps,
+                }) => {
+                    self.put(&[REPLAY])?;
+                    self.put(&restore_frame.0.to_le_bytes())?;
+                    self.put(&steps.to_le_bytes())?;
+                }
+                Builtin(RollbackAborted { rescued }) => self.put(&[ABORT, u8::from(*rescued)])?,
+                Builtin(DesyncDetected { peer, tick }) => {
+                    self.put(&[DESYNC])?;
+                    self.put(&peer.0.to_le_bytes())?;
+                    self.put(&tick.0.to_le_bytes())?;
+                }
+                Builtin(BudgetDrop { lane, bytes }) => {
+                    self.put(&[DROP, *lane as u8])?;
+                    self.put(&bytes.to_le_bytes())?;
+                }
+            }
         }
         Ok(())
     }
@@ -121,10 +158,15 @@ impl Encoder {
 impl TraceRecorder {
     /// Encode committed frames, oldest first, with a BLAKE3 checksum over the entire body.
     pub fn encode_rbtrace(&self) -> Result<Vec<u8>> {
-        self.encode_bounded(self.config.max_binary_snapshot_bytes)
+        self.header.encode(&self.history)
     }
-    pub(crate) fn encode_bounded(&self, limit: usize) -> Result<Vec<u8>> {
-        let mut w = Encoder(Vec::new(), limit.min(self.config.max_binary_snapshot_bytes));
+}
+impl Header {
+    pub(super) fn encode<F: core::borrow::Borrow<TraceTickFrame>>(
+        &self,
+        history: &History<F>,
+    ) -> Result<Vec<u8>> {
+        let mut w = Encoder(Vec::new(), history.config.budgets.max_binary_snapshot_bytes);
         w.put(MAGIC)?;
         w.put(&VERSION.to_le_bytes())?;
         w.put(&self.tick_hz.to_le_bytes())?;
@@ -138,9 +180,9 @@ impl TraceRecorder {
                 w.string(name)?;
             }
         }
-        w.count(self.frames.len())?;
-        for frame in &self.frames {
-            w.frame(frame)?;
+        w.count(history.frames.len())?;
+        for frame in &history.frames {
+            w.frame(frame.borrow())?;
         }
         w.put(blake3::hash(&w.0).as_bytes())?;
         Ok(w.0)
@@ -278,9 +320,16 @@ impl<'a> Decoder<'a> {
                     field_bits: r.list(6, |r| Ok((r.u16()?, r.u32()?)))?,
                 })
             })?,
-            events: self.list(18, |r| {
+            // The shortest event is an abort tag plus one canonical boolean.
+            events: self.list(2, Decoder::event)?,
+        })
+    }
+    fn event(&mut self) -> Result<TraceEventPayload> {
+        use BuiltinTraceEvent::*;
+        let builtin = match self.u8()? {
+            CUSTOM => {
                 use TraceCategory::*;
-                let category = match r.u8()? {
+                let category = match self.u8()? {
                     0 => Transport,
                     1 => Bandwidth,
                     2 => Rollback,
@@ -290,13 +339,39 @@ impl<'a> Decoder<'a> {
                     6 => Custom,
                     _ => return Err(TraceError::InvalidTag),
                 };
-                Ok(TraceEventRecord {
+                return Ok(TraceEventPayload::Custom {
                     category,
-                    kind: r.u8()?,
-                    a: r.u64()?,
-                    b: r.u64()?,
-                })
-            })?,
-        })
+                    kind: self.u16()?,
+                    a: self.u64()?,
+                    b: self.u64()?,
+                });
+            }
+            REPLAY => RollbackExecuted {
+                restore_frame: BeforeFrame(self.u64()?),
+                steps: self.u32()?,
+            },
+            ABORT => RollbackAborted {
+                rescued: match self.u8()? {
+                    0 => false,
+                    1 => true,
+                    _ => return Err(TraceError::InvalidTag),
+                },
+            },
+            DESYNC => DesyncDetected {
+                peer: PeerId(self.u32()?),
+                tick: CompletedTick(self.u64()?),
+            },
+            DROP => BudgetDrop {
+                lane: match self.u8()? {
+                    0 => Lane::UnreliableFast,
+                    1 => Lane::ReliableBulk,
+                    2 => Lane::ReliableOrdered,
+                    _ => return Err(TraceError::InvalidTag),
+                },
+                bytes: self.u64()?,
+            },
+            _ => return Err(TraceError::InvalidTag),
+        };
+        Ok(TraceEventPayload::Builtin(builtin))
     }
 }

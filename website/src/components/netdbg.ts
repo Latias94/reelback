@@ -20,12 +20,12 @@ async function readCapture(file: File): Promise<Trace> {
   if (file.size > maxBytes) throw new Error('Capture exceeds 32 MiB');
   const bytes = new Uint8Array(await file.arrayBuffer());
   const decoder = new TextDecoder('utf-8', { fatal: true });
-  if (bytes.length >= 8 && String.fromCharCode(...bytes.subarray(0, 8)) === 'RBTRC01\0') {
+  if (bytes.length >= 8 && String.fromCharCode(...bytes.subarray(0, 8)) === 'RBTRC02\0') {
     hashPromise ??= loadHashApi().catch(error => { hashPromise = undefined; throw error; });
     return decodeTrace(bytes, await hashPromise);
   }
   const text = decoder.decode(bytes);
-  if (!text.trimStart().startsWith('{')) throw new Error('Expected RBTRC01 or a JSON object');
+  if (!text.trimStart().startsWith('{')) throw new Error('Expected RBTRC02 or a JSON object');
   return parseJson(text);
 }
 
@@ -135,10 +135,12 @@ export function initNetDbg(root: HTMLElement) {
     }
     if (fieldCount > fieldLimit) fields.append(element('div', '+' + (fieldCount - fieldLimit) + t(' more', ' 项未显示')));
     if (!fields.childElementCount) fields.textContent = t('No field counters recorded.', '未记录字段统计。');
-    const kinds = new Map([['Rollback1', t('Replay', '回放')], ['Rollback2', t('Abort', '中止')], ['Reconcile3', t('Correction', '纠偏')],
-      ['Rollback4', t('Desync', '不同步')], ['Bandwidth5', t('Budget drop', '超出预算')]]);
+    const labelsByType = {
+      RollbackExecuted: t('Replay', '回放'), RollbackAborted: t('Abort', '中止'),
+      DesyncDetected: t('Desync', '不同步'), BudgetDrop: t('Budget drop', '超出预算'),
+    };
     for (const e of f.events.slice(0, eventLimit)) {
-      const kind = kinds.get(e.category + e.kind) ?? t('Marker ', '标记 ') + e.kind;
+      const kind = e.type === 'Custom' ? t('Marker ', '标记 ') + e.kind : labelsByType[e.type];
       events.append(element('div', e.category + ' · ' + kind + ' (' + e.a + ', ' + e.b + ')'));
     }
     if (f.events.length > eventLimit) events.append(element('div', '+' + (f.events.length - eventLimit) + t(' more', ' 项未显示')));
