@@ -318,7 +318,11 @@ impl TraceSseServer {
         self.shared.drops.load(Ordering::Relaxed)
     }
     fn signal_stop(&self) {
-        self.shared.stop.store(true, Ordering::Release);
+        // Serialize the stop transition with the predicate check before waiting.
+        {
+            let _guard = self.shared.lock();
+            self.shared.stop.store(true, Ordering::Release);
+        }
         if self
             .worker
             .as_ref()
@@ -411,6 +415,8 @@ fn recoverable_accept(error: &io::Error) -> bool {
         // ENFILE and EMFILE, plus platform-specific ENOBUFS.
         match error.raw_os_error() {
             Some(23 | 24) => true,
+            #[cfg(target_os = "linux")]
+            Some(71) => true, // EPROTO from a pending connection.
             #[cfg(any(target_os = "linux", target_os = "android"))]
             Some(105) => true,
             #[cfg(any(
@@ -436,7 +442,12 @@ fn accept_with_retry<T>(shared: &Shared, mut incoming: impl FnMut() -> io::Resul
         match incoming() {
             Ok(pair) => return Some(pair),
             Err(error) if recoverable_accept(&error) => {
-                thread::sleep(delay);
+                // Publishing a frame also notifies this condvar. Keep the backoff
+                // on unrelated wakes, but release the listener immediately on stop.
+                let wait = shared
+                    .changed
+                    .wait_timeout_while(shared.lock(), delay, |_| !shared.stopped());
+                drop(shared.recover(&shared.log, wait));
                 delay = (delay * 2).min(MAX_RETRY);
             }
             Err(_) => {

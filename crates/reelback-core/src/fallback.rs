@@ -144,6 +144,7 @@ enum FallbackState {
     Connecting {
         index: usize,
         deadline: Timestamp,
+        expired_probes_left: usize,
         driver: Box<dyn TransportDriver>,
     },
     Connected {
@@ -400,8 +401,6 @@ impl<F: FnMut(usize) -> Result<Box<dyn TransportDriver>, DisconnectReason>> Tran
         mut remaining: PollBudget,
     ) -> PollOutcome {
         let original_max_bytes = remaining.max_bytes;
-        // Bound both events and child calls, including polls that make no visible progress.
-        let mut probe_left = 64usize;
         loop {
             if self.pending_lifecycle.is_some() {
                 if remaining.max_events == 0 {
@@ -415,7 +414,7 @@ impl<F: FnMut(usize) -> Result<Box<dyn TransportDriver>, DisconnectReason>> Tran
                     remaining.max_events -= 1;
                 }
             }
-            let (driver, expired) = match &mut self.state {
+            let (driver, probe) = match &mut self.state {
                 Stopped(_) => return PollOutcome::default(),
                 Backoff { until } if now < *until => {
                     return PollOutcome {
@@ -438,6 +437,7 @@ impl<F: FnMut(usize) -> Result<Box<dyn TransportDriver>, DisconnectReason>> Tran
                                 index,
                                 driver,
                                 deadline: now.saturating_add_micros(candidate.connect_timeout_us),
+                                expired_probes_left: 64,
                             }
                         }
                         Err(reason) => self.fail(index, reason, now, None),
@@ -445,14 +445,17 @@ impl<F: FnMut(usize) -> Result<Box<dyn TransportDriver>, DisconnectReason>> Tran
                     continue;
                 }
                 Connecting {
-                    driver, deadline, ..
-                } => (driver, now >= *deadline),
-                Connected { driver, .. } => (driver, false),
+                    driver,
+                    deadline,
+                    expired_probes_left,
+                    ..
+                } => (driver, (now >= *deadline).then_some(expired_probes_left)),
+                Connected { driver, .. } => (driver, None),
             };
             // A queued rejection can follow a late handshake and arbitrary payloads.
-            let budget = if expired {
+            let budget = if let Some(&left) = probe.as_deref() {
                 PollBudget {
-                    max_events: probe_left,
+                    max_events: left,
                     max_bytes: usize::MAX,
                 }
             } else {
@@ -460,9 +463,11 @@ impl<F: FnMut(usize) -> Result<Box<dyn TransportDriver>, DisconnectReason>> Tran
             };
             let mut scratch = core::mem::take(&mut self.scratch);
             let mut outcome = driver.poll(now, &mut scratch, budget);
-            if expired {
-                probe_left = probe_left.saturating_sub(scratch.len().max(1));
+            // Probe once per poll. Pending I/O alone cannot extend the deadline.
+            if let Some(left) = probe {
+                *left = left.saturating_sub(scratch.len());
             }
+            let made_progress = !scratch.is_empty();
             let mut retired = false;
             for event in scratch.drain(..) {
                 let bytes = event.budget_bytes();
@@ -481,14 +486,14 @@ impl<F: FnMut(usize) -> Result<Box<dyn TransportDriver>, DisconnectReason>> Tran
                 continue;
             }
             if let Connecting {
-                index, deadline, ..
+                index,
+                deadline,
+                expired_probes_left,
+                ..
             } = self.state
             {
-                if expired {
-                    if outcome.has_pending_work {
-                        if probe_left > 0 {
-                            continue;
-                        }
+                if now >= deadline {
+                    if made_progress && outcome.has_pending_work && expired_probes_left > 0 {
                         return PollOutcome {
                             has_pending_work: true,
                             ..Default::default()

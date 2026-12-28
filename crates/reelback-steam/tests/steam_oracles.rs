@@ -778,6 +778,87 @@ fn early_replay_waits_for_undelivered_frames_to_drain() {
     );
 }
 
+#[test]
+fn reliable_burst_defers_mtu_change_without_closing() {
+    check_mtu_at_quota(false);
+}
+
+#[test]
+fn early_replay_defers_post_connect_mtu_change_without_closing() {
+    check_mtu_at_quota(true);
+}
+
+fn check_mtu_at_quota(early: bool) {
+    use reelback_steam::{GnsInboundFrame, GnsSendFlags, GnsSocketBackend};
+    let net = MockGnsNetwork::new();
+    let server = net.create_backend();
+    let mut client = net.create_backend();
+    let cfg = GnsConfig {
+        max_pending_events: 4,
+        max_sessions: 2,
+        ..Default::default()
+    };
+    let mut srv =
+        GnsTransportDriver::new_server(server.clone(), cfg, |_: &[u8]| Ok(PeerId(1))).unwrap();
+    let mut cli = GnsTransportDriver::new_client(client.clone(), cfg, vec![]).unwrap();
+    let (handle, peer) = net.connect(&server, &client, GnsQuickStatus::default());
+    let now = Timestamp::ZERO;
+    let mut events = vec![];
+    let _ = cli.poll(now, &mut events, PollBudget::default());
+    let _ = srv.poll(now, &mut events, PollBudget::default());
+    let sid = events.remove(0).session_id();
+    let mut frames = vec![];
+    if early {
+        client.poll_events(&mut frames, 1);
+    } else {
+        let _ = cli.poll(now, &mut events, PollBudget::default());
+    }
+    for i in 0..2 {
+        srv.try_send(sid, OutboundMessage::reliable_bulk(vec![i]), now)
+            .unwrap();
+    }
+    if early {
+        let [GnsInboundFrame::Message { payload, .. }] = frames.as_slice() else {
+            panic!()
+        };
+        srv.backend_mut()
+            .send_message(handle, 0, GnsSendFlags::RELIABLE_NO_NAGLE, payload)
+            .unwrap();
+        let _ = cli.poll(
+            now,
+            &mut events,
+            PollBudget {
+                max_events: 1,
+                ..Default::default()
+            },
+        );
+    }
+    assert!(matches!(
+        events.as_slice(),
+        [TransportEvent::Connected { .. }]
+    ));
+    let id = events.remove(0).session_id();
+    client.set_status(
+        peer,
+        GnsQuickStatus {
+            max_unreliable_payload: Some(502),
+            ..Default::default()
+        },
+    );
+    let result = cli.poll(now, &mut events, PollBudget::default());
+    assert!(result.has_pending_work);
+    assert!(
+        matches!(events.as_slice(), [TransportEvent::Message(a), TransportEvent::Message(b)] if a.payload == [0] && b.payload == [1])
+    );
+    assert_eq!(cli.payload_limits(id).unwrap().max_unreliable_payload, 500);
+    events.clear();
+    let _ = cli.poll(now, &mut events, PollBudget::default());
+    assert!(
+        matches!(events.as_slice(), [TransportEvent::PayloadLimitsChanged { session, limits }] if *session == id && limits.max_unreliable_payload == 500)
+    );
+    assert_eq!(cli.session_count(), 1);
+}
+
 fn check_early_replay(count: u8, budget: PollBudget) {
     use reelback_steam::{GnsInboundFrame, GnsSendFlags, GnsSocketBackend};
     let net = MockGnsNetwork::new();
@@ -1109,6 +1190,32 @@ mod callbacks {
         let mut events = vec![];
         let _ = driver.poll(Timestamp::ZERO, &mut events, PollBudget::default());
         events
+    }
+
+    #[test]
+    fn reused_dial_failure_survives_an_unpolled_close_exactly_once() {
+        use reelback_steam::GnsInboundFrame;
+        let mut backend = SteamworksGnsBackend::new(Api::default());
+        let h = GnsConnHandle(3);
+        backend.dialing(h);
+        backend.connected(h, false);
+        backend.poll_events(&mut vec![], 1);
+        let old = DisconnectReason::RemoteClose(7);
+        let failed = DisconnectReason::TimedOut;
+        backend.closed(h, old);
+        backend.closed(h, old);
+        backend.dialing(h);
+        backend.closed(h, failed);
+        backend.closed(h, failed);
+        let mut events = vec![];
+        backend.poll_events(&mut events, 1);
+        assert!(backend.close_pending(h));
+        backend.poll_events(&mut events, 8);
+        assert!(!backend.close_pending(h));
+        assert!(matches!(events.as_slice(), [
+            GnsInboundFrame::Closed { handle: a, reason: first },
+            GnsInboundFrame::Closed { handle: b, reason: second },
+        ] if *a == h && *b == h && *first == old && *second == failed));
     }
 
     #[test]

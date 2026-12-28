@@ -89,10 +89,34 @@ impl TxPacketBuilder {
 /// Handshake/lifecycle signals extracted while decrypting an authenticated `TAG_DATA` packet.
 #[derive(Debug, Default)]
 pub(super) struct DataPacketOutcome {
+    inbound: Vec<InboundMessage>,
     pub(super) remote_disconnect: Option<DisconnectReason>,
     pub(super) saw_handshake_confirm: bool,
     pub(super) auth_accept: Option<PeerId>,
     pub(super) auth_reject: Option<u16>,
+}
+
+impl DataPacketOutcome {
+    // A single datagram can complete several messages. Admit them only after
+    // Connected, and account evictions against the original sender.
+    pub(super) fn admit_messages(
+        &mut self,
+        events: &mut BoundedEventQueue,
+        mut dropped: impl FnMut(SessionId),
+    ) -> Result<(), SessionId> {
+        for msg in self.inbound.drain(..) {
+            let sid = msg.session;
+            match events.push(TransportEvent::Message(msg)) {
+                Ok(None) => {}
+                Ok(Some(evicted)) => dropped(evicted.session),
+                Err((IngressError::FastDropped, _)) => dropped(sid),
+                Err((IngressError::CloseSession(id), _)) => return Err(id),
+                // Message admission never uses lifecycle credits.
+                Err((IngressError::ControlFull, _)) => return Err(sid),
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Shared encrypted 3-lane session state used by both server and client endpoints.
@@ -111,6 +135,7 @@ pub(super) struct UdpSessionState {
     pub(super) caps: TransportCapabilities,
     /// Immutable negotiated ceilings. Local path discovery may further reduce TX size.
     params: UdpTransportParams,
+    pub(super) mtu_dirty: bool,
     max_tx_plaintext: usize,
     fast_tx: VecDeque<OutboundMessage>,
     fast_tx_bytes: usize,
@@ -178,6 +203,7 @@ impl UdpSessionState {
             limits,
             caps,
             params,
+            mtu_dirty: false,
             max_tx_plaintext,
             fast_tx: VecDeque::new(),
             fast_tx_bytes: 0,
@@ -204,11 +230,7 @@ impl UdpSessionState {
         }
     }
 
-    pub(super) fn apply_blackhole_mtu_shrink(
-        &mut self,
-        new_wire_datagram_bytes: usize,
-        out_events: &mut VecDeque<TransportEvent>,
-    ) -> bool {
+    pub(super) fn apply_blackhole_mtu_shrink(&mut self, new_wire_datagram_bytes: usize) -> bool {
         let new_pt = new_wire_datagram_bytes
             .saturating_sub(DATA_OVERHEAD_BYTES)
             .max(crate::wire::INNER_RELIABLE_CHUNK_HEADER_BYTES + 64);
@@ -252,11 +274,30 @@ impl UdpSessionState {
         }
         self.fast_tx = retained;
 
-        out_events.push_back(TransportEvent::PayloadLimitsChanged {
-            session: self.session_id,
-            limits: self.limits,
-        });
+        self.mtu_dirty = true;
         true
+    }
+
+    pub(super) fn record_drop(&mut self) {
+        self.application_drops = self.application_drops.saturating_add(1);
+    }
+
+    pub(super) fn queue_mtu(&mut self, events: &mut BoundedEventQueue) {
+        if self.mtu_dirty && events.can_accept_data(self.session_id) {
+            self.mtu_dirty = events
+                .push(TransportEvent::PayloadLimitsChanged {
+                    session: self.session_id,
+                    limits: self.limits,
+                })
+                .is_err();
+        }
+    }
+
+    // An older marker may itself occupy the final data slot. Deliver the
+    // latest value through that marker without requiring another credit.
+    pub(super) fn deliver_mtu(&mut self, limits: &mut PayloadLimits) {
+        *limits = self.limits;
+        self.mtu_dirty = false;
     }
 
     #[inline]
@@ -376,7 +417,6 @@ impl UdpSessionState {
         data: &[u8],
         now: Timestamp,
         config: &UdpConfig,
-        out_events: &mut VecDeque<TransportEvent>,
         global: &mut ReassemblyLedger,
     ) -> DataPacketOutcome {
         let mut outcome = DataPacketOutcome::default();
@@ -403,7 +443,7 @@ impl UdpSessionState {
         )
         .is_ok()
         {
-            self.process_decoded_frames(&frames, now, out_events, &mut outcome, global);
+            self.process_decoded_frames(&frames, now, &mut outcome, global);
         }
         self.rx_scratch = plaintext;
         outcome
@@ -420,7 +460,6 @@ impl UdpSessionState {
         data: &[u8],
         now: Timestamp,
         config: &UdpConfig,
-        out_post_connect_events: &mut VecDeque<TransportEvent>,
         global: &mut ReassemblyLedger,
     ) -> DataPacketOutcome {
         let mut outcome = DataPacketOutcome::default();
@@ -462,13 +501,7 @@ impl UdpSessionState {
                 self.last_rx_at = now;
                 self.peer_id = outcome.auth_accept;
                 // Process any piggybacked frames in this same `AuthAccept` packet after applying limits.
-                self.process_decoded_frames(
-                    &frames,
-                    now,
-                    out_post_connect_events,
-                    &mut outcome,
-                    global,
-                );
+                self.process_decoded_frames(&frames, now, &mut outcome, global);
             }
         }
         self.rx_scratch = plaintext;
@@ -479,11 +512,10 @@ impl UdpSessionState {
         &mut self,
         frames: &[InnerFrame<'_>],
         now: Timestamp,
-        out_events: &mut VecDeque<TransportEvent>,
         outcome: &mut DataPacketOutcome,
         global: &mut ReassemblyLedger,
     ) {
-        let mut inbound = Vec::new();
+        let inbound = &mut outcome.inbound;
         for &frame in frames {
             match frame {
                 InnerFrame::FastDatagram(payload) => {
@@ -516,7 +548,7 @@ impl UdpSessionState {
                             self.session_id,
                             chunk,
                             now,
-                            &mut inbound,
+                            inbound,
                             &mut Credits {
                                 peer: &mut self.peer_budget,
                                 global,
@@ -526,7 +558,7 @@ impl UdpSessionState {
                             self.session_id,
                             chunk,
                             now,
-                            &mut inbound,
+                            inbound,
                             &mut Credits {
                                 peer: &mut self.peer_budget,
                                 global,
@@ -611,7 +643,6 @@ impl UdpSessionState {
 
         for msg in inbound {
             self.rx_bytes = self.rx_bytes.saturating_add(msg.payload.len() as u64);
-            out_events.push_back(TransportEvent::Message(msg));
         }
 
         if let Some(code) = outcome.auth_reject {
@@ -656,7 +687,7 @@ impl UdpSessionState {
     pub(super) fn release_reassembly(&mut self, global: &mut ReassemblyLedger) {
         self.peer_budget.close(global);
     }
-    fn drive_pmtu_and_timers(&mut self, now: Timestamp, events: &mut VecDeque<TransportEvent>) {
+    fn drive_pmtu_and_timers(&mut self, now: Timestamp) {
         let srtt = self.rtt.srtt_us();
         let mut shrink = None;
         for lane in [&mut self.ordered, &mut self.bulk] {
@@ -669,7 +700,7 @@ impl UdpSessionState {
             });
         }
         if let Some(mtu) = shrink {
-            self.apply_blackhole_mtu_shrink(mtu, events);
+            self.apply_blackhole_mtu_shrink(mtu);
         }
         self.cc
             .accumulate_tokens(now, self.has_reliable_tx_work(now));
@@ -679,12 +710,11 @@ impl UdpSessionState {
         now: Timestamp,
         config: &UdpConfig,
         out_datagrams: &mut OutboundDatagrams,
-        out_events: &mut VecDeque<TransportEvent>,
     ) {
         if self.closed {
             return;
         }
-        self.drive_pmtu_and_timers(now, out_events);
+        self.drive_pmtu_and_timers(now);
         for _ in 0..config.max_packets_per_flush.max(1) {
             if out_datagrams.blocked || !out_datagrams.has_space() || self.tx_seq == u64::MAX {
                 break;

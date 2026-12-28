@@ -22,6 +22,7 @@ use reelback_core::DisconnectReason;
 /// use reelback_steam::{GnsConnHandle, GnsSocketBackend, SteamworksGnsBackend};
 /// use reelback_core::DisconnectReason;
 /// fn on_dial<S: GnsSocketBackend>(bridge: &mut SteamworksGnsBackend<S>, h: GnsConnHandle) {
+///     bridge.dialing(h);
 ///     bridge.connected(h, false);
 ///     // At the terminal callback, while the native handle is still readable:
 ///     bridge.closed(h, DisconnectReason::RemoteClose(0));
@@ -30,6 +31,7 @@ use reelback_core::DisconnectReason;
 pub struct SteamworksGnsBackend<S: GnsSocketBackend> {
     api: S,
     handles: BTreeSet<GnsConnHandle>,
+    dialing: BTreeSet<GnsConnHandle>,
     // Native ownership can advance before the driver consumes earlier incarnations.
     closing: BTreeMap<GnsConnHandle, usize>,
     last_read: Option<GnsConnHandle>,
@@ -42,6 +44,7 @@ impl<S: GnsSocketBackend> SteamworksGnsBackend<S> {
         Self {
             api,
             handles: BTreeSet::new(),
+            dialing: BTreeSet::new(),
             closing: BTreeMap::new(),
             last_read: None,
             events: VecDeque::new(),
@@ -53,8 +56,17 @@ impl<S: GnsSocketBackend> SteamworksGnsBackend<S> {
         &mut self.api
     }
 
+    /// Register each outbound dial before forwarding callbacks. This distinguishes
+    /// a reused handle's pre-connect failure from a repeated terminal callback.
+    pub fn dialing(&mut self, handle: GnsConnHandle) {
+        if !self.handles.contains(&handle) {
+            self.dialing.insert(handle);
+        }
+    }
+
     /// Transfers ownership of a newly established connection to the bridge.
     pub fn connected(&mut self, handle: GnsConnHandle, inbound: bool) {
+        self.dialing.remove(&handle);
         if self.handles.insert(handle) {
             self.events
                 .push_back(GnsInboundFrame::Connected { handle, inbound });
@@ -66,7 +78,7 @@ impl<S: GnsSocketBackend> SteamworksGnsBackend<S> {
     /// A dial may fail before the first connected callback.
     pub fn closed(&mut self, handle: GnsConnHandle, mut reason: DisconnectReason) {
         let active = self.handles.remove(&handle);
-        if !active && self.close_pending(handle) {
+        if !active && !self.dialing.remove(&handle) && self.close_pending(handle) {
             return;
         }
         *self.closing.entry(handle).or_default() += 1;
@@ -123,7 +135,7 @@ impl<S: GnsSocketBackend> SteamworksGnsBackend<S> {
 
 impl<S: GnsSocketBackend> Drop for SteamworksGnsBackend<S> {
     fn drop(&mut self) {
-        for &h in &self.handles {
+        for &h in self.handles.iter().chain(&self.dialing) {
             self.api.close_connection(h, 0, false);
         }
     }
@@ -225,7 +237,7 @@ impl<S: GnsSocketBackend> GnsSocketBackend for SteamworksGnsBackend<S> {
         });
         if consumed {
             self.consume_close(h);
-        } else if self.handles.remove(&h) {
+        } else if self.handles.remove(&h) || self.dialing.remove(&h) {
             self.api.close_connection(h, code, linger);
         }
     }

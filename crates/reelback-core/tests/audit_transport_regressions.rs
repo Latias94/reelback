@@ -175,7 +175,7 @@ fn queued(srv: &mut InMemoryServerDriver, count: usize, bytes: usize) -> Box<dyn
 
 #[test]
 fn deadline_probe_finds_rejection_behind_late_connection_and_data() {
-    for (max_events, count) in [(0, 0), (1, 0), (0, 1), (1, 1), (1, 80)] {
+    for (max_events, count) in [(0, 0), (1, 0), (0, 1), (1, 1), (1, 62)] {
         let mut srv = server(Default::default());
         let mut child = Some(queued(&mut srv, count, 48));
         srv.disconnect(SessionId::new(1, 1), REJECT);
@@ -191,12 +191,7 @@ fn deadline_probe_finds_rejection_behind_late_connection_and_data() {
             max_events,
             max_bytes: 0,
         };
-        let mut result = driver.poll(END, &mut out, budget);
-        if count == 80 {
-            assert!(out.is_empty() && result.has_pending_work);
-            assert_eq!(driver.active_candidate(), Some((0, "local")));
-            result = driver.poll(END, &mut out, budget);
-        }
+        let result = driver.poll(END, &mut out, budget);
         assert_eq!(
             driver.stop_reason(),
             Some(FallbackStopReason::AuthRejected(403))
@@ -267,4 +262,91 @@ fn preconnect_terminal_never_reuses_a_retired_external_id() {
     out.clear();
     let _ = sync.poll(NOW, &mut out, PollBudget::default());
     assert!(out.is_empty());
+}
+
+struct BusyChild {
+    streaming: bool,
+}
+impl TransportDriver for BusyChild {
+    fn poll(
+        &mut self,
+        now: Timestamp,
+        events: &mut Vec<TransportEvent>,
+        budget: PollBudget,
+    ) -> reelback_core::PollOutcome {
+        if now >= END {
+            assert!(budget.max_events >= 1);
+            assert_eq!(budget.max_bytes, usize::MAX);
+            if self.streaming {
+                for _ in 0..budget.max_events.min(9) {
+                    events.push(TransportEvent::Message(reelback_core::InboundMessage {
+                        session: SessionId::new(1, 1),
+                        lane: reelback_core::Lane::ReliableBulk,
+                        received_at: now,
+                        payload: vec![1],
+                    }));
+                }
+            }
+        }
+        reelback_core::PollOutcome {
+            has_pending_work: true,
+            ..Default::default()
+        }
+    }
+    fn try_send(
+        &mut self,
+        _: SessionId,
+        message: OutboundMessage,
+        _: Timestamp,
+    ) -> Result<(), reelback_core::RejectedMessage> {
+        Err(reelback_core::RejectedMessage {
+            error: SendError::NotConnected,
+            message,
+        })
+    }
+    fn capabilities(&self, _: SessionId) -> Option<reelback_core::TransportCapabilities> {
+        None
+    }
+    fn payload_limits(&self, _: SessionId) -> Option<PayloadLimits> {
+        None
+    }
+    fn telemetry(&self, _: SessionId, _: Timestamp) -> Option<reelback_core::TransportTelemetry> {
+        None
+    }
+    fn flush(&mut self, _: Timestamp) {}
+    fn disconnect(&mut self, _: SessionId, _: DisconnectReason) {}
+}
+
+fn check_busy_timeout(streaming: bool, polls: usize) {
+    let mut srv = server(Default::default());
+    let mut driver = FallbackTransportDriver::new(
+        vec![ROUTE, ROUTE],
+        ReconnectPolicy::no_reconnect(),
+        |index| {
+            if index == 0 {
+                Ok(Box::new(BusyChild { streaming }) as Box<dyn TransportDriver>)
+            } else {
+                Ok(queued(&mut srv, 0, 0))
+            }
+        },
+    )
+    .unwrap();
+    let mut out = vec![];
+    let _ = driver.poll(NOW, &mut out, NONE);
+    for _ in 1..polls {
+        assert!(driver.poll(END, &mut out, NONE).has_pending_work);
+        assert_eq!(driver.active_candidate(), Some((0, "local")));
+    }
+    let _ = driver.poll(END, &mut out, PollBudget::default());
+    assert_eq!(driver.last_failure(), Some(DisconnectReason::TimedOut));
+    assert_eq!(driver.active_candidate(), Some((1, "local")));
+    assert!(matches!(out.as_slice(), [TransportEvent::Connected { .. }]));
+}
+#[test]
+fn expired_empty_child_with_pending_io_times_out_immediately() {
+    check_busy_timeout(false, 1);
+}
+#[test]
+fn expired_unending_stream_exhausts_one_cumulative_probe_budget() {
+    check_busy_timeout(true, 8);
 }

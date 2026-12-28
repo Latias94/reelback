@@ -5,6 +5,15 @@ use super::*;
 use std::{io, net::UdpSocket};
 use str0m::net::Receive;
 
+fn recoverable_recv(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::Interrupted
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionRefused
+    ) || (cfg!(windows) && matches!(error.raw_os_error(), Some(10040 | 10052)))
+}
+
 impl WebRtcEngine {
     pub(in crate::driver) fn handle_datagram(
         &mut self,
@@ -125,6 +134,7 @@ impl WebRtcEngine {
                     }
                 }
                 Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
+                Err(err) if recoverable_recv(&err) => continue,
                 Err(err) => {
                     result = Err(WebRtcError::Io(err.to_string()));
                     break;
@@ -152,7 +162,14 @@ impl WebRtcEngine {
                 Ok(_) => {
                     let _ = self.outbound_datagrams.pop_front();
                 }
-                Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                    ) =>
+                {
+                    break;
+                }
                 Err(err) => {
                     let id = dgram.session;
                     self.outbound_datagrams.pop_front();
@@ -167,4 +184,20 @@ impl WebRtcEngine {
         }
         result
     }
+}
+
+#[test]
+fn recoverable_datagram_errors_do_not_end_the_receive_batch() {
+    use io::ErrorKind::*;
+    for kind in [Interrupted, ConnectionReset, ConnectionRefused] {
+        assert!(recoverable_recv(&kind.into()));
+    }
+    for code in [10040, 10052] {
+        assert_eq!(
+            recoverable_recv(&io::Error::from_raw_os_error(code)),
+            cfg!(windows)
+        );
+    }
+    assert!(!recoverable_recv(&InvalidInput.into()));
+    assert!(!recoverable_recv(&WouldBlock.into()));
 }
