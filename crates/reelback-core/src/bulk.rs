@@ -48,6 +48,8 @@ impl core::error::Error for BulkError {}
 pub struct BulkChunkConfig {
     /// Maximum frame including the chunk header, excluding the room tag.
     pub max_chunk_wire_bytes: usize,
+    /// Local sender preference excluding the room tag. Zero selects the hard ceiling.
+    pub preferred_chunk_wire_bytes: usize,
     /// Largest complete payload.
     pub max_reassembled_bytes: usize,
     /// Maximum number of simultaneous unfinished transfers.
@@ -59,6 +61,7 @@ impl Default for BulkChunkConfig {
     fn default() -> Self {
         Self {
             max_chunk_wire_bytes: 256 * 1024 - 1,
+            preferred_chunk_wire_bytes: 256 * 1024 - 1,
             max_reassembled_bytes: 4 * 1024 * 1024,
             max_concurrent_transfers: 4,
             max_total_buffered_bytes: 8 * 1024 * 1024,
@@ -69,11 +72,15 @@ impl BulkChunkConfig {
     /// Reserves one reliable message byte for the application tag.
     #[must_use]
     pub fn from_payload_limits(limits: PayloadLimits) -> Self {
+        let max_chunk_wire_bytes = limits.max_reliable_message.saturating_sub(1);
+        let preferred_chunk_wire_bytes = limits
+            .preferred_bulk_chunk
+            .saturating_sub(1)
+            .max(BULK_CHUNK_HEADER_BYTES + 1)
+            .min(max_chunk_wire_bytes);
         Self {
-            max_chunk_wire_bytes: limits
-                .max_reliable_message
-                .saturating_sub(1)
-                .min(limits.preferred_bulk_chunk),
+            max_chunk_wire_bytes,
+            preferred_chunk_wire_bytes,
             ..Self::default()
         }
     }
@@ -109,7 +116,10 @@ impl<'a> BulkChunkSender<'a> {
         if config.max_chunk_wire_bytes <= BULK_CHUNK_HEADER_BYTES {
             return Err(BulkError::FrameTooSmall);
         }
-        if config.max_reassembled_bytes == 0 || config.max_total_buffered_bytes == 0 {
+        if config.max_reassembled_bytes == 0
+            || config.max_total_buffered_bytes == 0
+            || config.max_concurrent_transfers == 0
+        {
             return Err(BulkError::InvalidConfig);
         }
         check_size(payload.len(), config.max_reassembled_bytes)?;
@@ -117,7 +127,16 @@ impl<'a> BulkChunkSender<'a> {
             return Err(BulkError::BufferBudgetExceeded);
         }
         check_size(payload.len(), u32::MAX as usize)?;
-        let chunk_size = config.max_chunk_wire_bytes - BULK_CHUNK_HEADER_BYTES;
+        let preferred = match config.preferred_chunk_wire_bytes {
+            0 => config.max_chunk_wire_bytes,
+            bytes => bytes.min(config.max_chunk_wire_bytes),
+        };
+        // Widen only as much as needed to represent the count on the wire.
+        let chunk_size = preferred
+            .saturating_sub(BULK_CHUNK_HEADER_BYTES)
+            .max(1)
+            .max(payload.len().div_ceil(usize::from(u16::MAX)))
+            .min(config.max_chunk_wire_bytes - BULK_CHUNK_HEADER_BYTES);
         let total_chunks = u16::try_from(payload.len().div_ceil(chunk_size).max(1))
             .map_err(|_| BulkError::TooManyChunks)?;
         Ok(Self {

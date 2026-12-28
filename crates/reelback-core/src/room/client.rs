@@ -122,6 +122,7 @@ pub struct ClientRoom<D: TransportDriver> {
     render_clock: crate::InterpolationClock,
     /// Bounded sliding ring of recent unacknowledged local inputs for Lane 0 redundancy bundling.
     pending_inputs: VecDeque<(CompletedTick, Vec<u8>)>,
+    evicted_unacked_through: Option<CompletedTick>,
     /// Latest Mode B `WIRE_TAG_SERVER_INPUT_ACK` summary (`(contiguous_through, selective_bitmap)`).
     last_input_ack: Option<(Option<CompletedTick>, u64)>,
     /// Latest server-observed input arrival-lead clock error in milli-ticks (`> 0` = speed up).
@@ -173,6 +174,7 @@ impl<D: TransportDriver> ClientRoom<D> {
             clock: config.clock,
             render_clock: crate::InterpolationClock::new(),
             pending_inputs: VecDeque::new(),
+            evicted_unacked_through: None,
             last_input_ack: None,
             last_clock_error_milli: None,
             pending_clock_error_milli: None,
@@ -219,6 +221,7 @@ impl<D: TransportDriver> ClientRoom<D> {
         self.clock = self.config.clock;
         self.render_clock = crate::InterpolationClock::new();
         self.pending_inputs.clear();
+        self.evicted_unacked_through = None;
         self.last_input_ack = None;
         self.last_clock_error_milli = None;
         self.pending_clock_error_milli = None;
@@ -641,7 +644,9 @@ impl<D: TransportDriver> ClientRoom<D> {
             return Err(SendError::NotConnected);
         }
         let existing = self.pending_inputs.iter().find(|(t, _)| *t == tick);
-        if existing.is_some_and(|(_, bytes)| bytes != input_bytes) {
+        if existing.is_some_and(|(_, bytes)| bytes != input_bytes)
+            || (existing.is_none() && self.evicted_unacked_through.is_some_and(|t| tick <= t))
+        {
             return Err(SendError::ConflictingInput(tick));
         }
         if input_bytes.len() > MAX_CLIENT_INPUT_PAYLOAD_BYTES {
@@ -711,8 +716,11 @@ impl<D: TransportDriver> ClientRoom<D> {
             let pos = self.pending_inputs.partition_point(|(t, _)| *t < tick);
             self.pending_inputs
                 .insert(pos, (tick, input_bytes.to_vec()));
-            if self.pending_inputs.len() > MAX_RETAINED_CLIENT_INPUTS {
-                self.pending_inputs.pop_front();
+            if self.pending_inputs.len() > MAX_RETAINED_CLIENT_INPUTS
+                && let Some((old, _)) = self.pending_inputs.pop_front()
+            {
+                self.evicted_unacked_through =
+                    Some(self.evicted_unacked_through.map_or(old, |t| t.max(old)));
             }
         }
         Ok(())
@@ -1303,6 +1311,9 @@ impl<D: TransportDriver> ClientRoom<D> {
             self.pending_clock_error_milli = Some(clock_err);
         }
         let (eff_contig, eff_bitmap) = self.last_input_ack.unwrap_or((contig, bitmap));
+        if eff_contig >= self.evicted_unacked_through {
+            self.evicted_unacked_through = None;
+        }
         let base = eff_contig.map_or(0, |c| c.get().saturating_add(1));
         self.pending_inputs.retain(|(t, _)| {
             if eff_contig.is_some_and(|c| *t <= c) {

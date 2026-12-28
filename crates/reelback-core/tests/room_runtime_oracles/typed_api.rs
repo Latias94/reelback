@@ -799,3 +799,19 @@ fn cut_entries_preserve_hidden_fields_and_require_full_coverage_for_decode() {
     );
     assert_eq!(target.ammo, 22);
 }
+
+#[test]
+fn unacked_inputs_remain_immutable_after_eviction() {
+    let (_server, mut client) = super::host_ergonomics_m5::rooms(SchemaTable::new(), 1200);
+    let _ = client.poll(Timestamp::ZERO, PollBudget::default(), &mut vec![]);
+    for t in 0..66 {
+        client.send_input(CompletedTick(t), &[t as u8]).unwrap();
+    }
+    for t in 0..2 {
+        assert_eq!(
+            client.send_input(CompletedTick(t), &[99]),
+            Err(reelback_core::SendError::ConflictingInput(CompletedTick(t)))
+        );
+    }
+    client.send_input(CompletedTick(2), &[2]).unwrap();
+}

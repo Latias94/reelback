@@ -1253,87 +1253,105 @@ impl MtuStateDatagramPacker {
                         * (STATE_RECORD_PREFIX_BYTES + MAX_SINGLE_RECORD_BYTES),
                 ));
             }
-            let mut bytes = 0;
-            let mut too_large = false;
-            for item in unit {
-                let cand = item.candidate;
-                let mut force_full = false;
-                let encoded = loop {
-                    let mut writer = BitWriter::new(&mut rec_buf);
-                    let result = peer
-                        .encode_at(
-                            shadow,
-                            schemas,
-                            cand.entity,
-                            cand.component,
-                            cand.view,
-                            tick,
-                            force_full,
-                            &mut writer,
-                        )
-                        .and_then(|(encoding, meta)| {
-                            let bits = writer.bits_written() as u32;
-                            Ok((encoding, meta, bits, writer.finish()?))
-                        });
-                    match result {
-                        Ok((encoding, meta, bits, len)) => {
-                            if let Some(prefix_len) = encode_record_prefix(
-                                compact,
+            // A residual can be individually valid yet leave too little space for
+            // a sibling (including the extra compact base revision). Retry the
+            // staged unit as Full before classifying it as oversized.
+            let mut full_group = false;
+            let (bytes, too_large) = loop {
+                let mut bytes = 0;
+                let mut too_large = false;
+                let mut has_residual = false;
+                for item in unit {
+                    let cand = item.candidate;
+                    let mut force_full = full_group;
+                    let encoded = loop {
+                        let mut writer = BitWriter::new(&mut rec_buf);
+                        let result = peer
+                            .encode_at(
+                                shadow,
                                 schemas,
-                                cand,
-                                &meta,
-                                len,
-                                &mut prefix,
-                            ) && bytes + prefix_len + len <= max_single_budget
-                            {
-                                break Some((encoding, meta, bits, len, prefix_len));
+                                cand.entity,
+                                cand.component,
+                                cand.view,
+                                tick,
+                                force_full,
+                                &mut writer,
+                            )
+                            .and_then(|(encoding, meta)| {
+                                let bits = writer.bits_written() as u32;
+                                Ok((encoding, meta, bits, writer.finish()?))
+                            });
+                        match result {
+                            Ok((encoding, meta, bits, len)) => {
+                                if let Some(prefix_len) = encode_record_prefix(
+                                    compact,
+                                    schemas,
+                                    cand,
+                                    &meta,
+                                    len,
+                                    &mut prefix,
+                                ) && bytes + prefix_len + len <= max_single_budget
+                                {
+                                    break Some((encoding, meta, bits, len, prefix_len));
+                                }
+                                if encoding != StateEncoding::Residual {
+                                    break None;
+                                }
                             }
-                            if encoding != StateEncoding::Residual {
-                                break None;
+                            Err(ReplicationError::Encode(EncodeError::BufferFull))
+                                if !force_full => {}
+                            Err(ReplicationError::Encode(EncodeError::BufferFull)) => break None,
+                            Err(e) => {
+                                self.discard_prepared();
+                                return Err(e);
                             }
                         }
-                        Err(ReplicationError::Encode(EncodeError::BufferFull)) if !force_full => {}
-                        Err(ReplicationError::Encode(EncodeError::BufferFull)) => break None,
-                        Err(e) => {
-                            self.discard_prepared();
-                            return Err(e);
-                        }
+                        force_full = true;
+                    };
+                    let Some((encoding, meta, bits_written, payload_len, prefix_len)) = encoded
+                    else {
+                        too_large = true;
+                        break;
+                    };
+                    has_residual |= encoding == StateEncoding::Residual;
+                    bytes += prefix_len + payload_len;
+                    // Keep measuring after running out of room to distinguish deferral
+                    // from a group that would exceed even an empty datagram.
+                    if !slots_fit || bytes > mtu - cursor {
+                        continue;
                     }
-                    force_full = true;
-                };
-                let Some((encoding, meta, bits_written, payload_len, prefix_len)) = encoded else {
-                    too_large = true;
-                    break;
-                };
-                bytes += prefix_len + payload_len;
-                // Keep measuring after running out of room to distinguish deferral
-                // from a group that would exceed even an empty datagram.
-                if !slots_fit || bytes > mtu - cursor {
+                    let (Some(header), Some(payload)) =
+                        (prefix.get(..prefix_len), rec_buf.get(..payload_len))
+                    else {
+                        too_large = true;
+                        break;
+                    };
+                    if stage {
+                        self.group_bytes.extend_from_slice(header);
+                        self.group_bytes.extend_from_slice(payload);
+                    } else if let Some((head, body)) = out_buf
+                        .get_mut(cursor..cursor + bytes)
+                        .and_then(|record| record.split_at_mut_checked(prefix_len))
+                    {
+                        head.copy_from_slice(header);
+                        body.copy_from_slice(payload);
+                    }
+                    self.metas_scratch.push(meta);
+                    self.telemetry_scratch.push(PreparedRecordTelemetry {
+                        component: cand.component,
+                        encoding,
+                        bits_written,
+                    });
+                }
+                if stage && !full_group && has_residual && too_large {
+                    self.metas_scratch.truncate(before);
+                    self.telemetry_scratch.truncate(before);
+                    self.group_bytes.clear();
+                    full_group = true;
                     continue;
                 }
-                let (Some(header), Some(payload)) =
-                    (prefix.get(..prefix_len), rec_buf.get(..payload_len))
-                else {
-                    too_large = true;
-                    break;
-                };
-                if stage {
-                    self.group_bytes.extend_from_slice(header);
-                    self.group_bytes.extend_from_slice(payload);
-                } else if let Some((head, body)) = out_buf
-                    .get_mut(cursor..cursor + bytes)
-                    .and_then(|record| record.split_at_mut_checked(prefix_len))
-                {
-                    head.copy_from_slice(header);
-                    body.copy_from_slice(payload);
-                }
-                self.metas_scratch.push(meta);
-                self.telemetry_scratch.push(PreparedRecordTelemetry {
-                    component: cand.component,
-                    encoding,
-                    bits_written,
-                });
-            }
+                break (bytes, too_large);
+            };
             if too_large {
                 oversized += unit.len();
             }

@@ -1528,10 +1528,14 @@ fn fresh_initialization_with_identical_basis_forgets_reliable_cursor() {
         .session_mut()
         .initialize_from_host(&mut world)
         .unwrap();
-    arena.advance_local_frame(&mut world, 9, now).unwrap();
+    let _ = arena.poll(now, PollBudget::default(), &mut vec![]);
+    assert!(arena.peer_ack(id).is_none());
+    assert!(arena.driver_mut().capabilities(id).is_none());
     let mut events = vec![];
     let _ = server.poll(now, &mut events, PollBudget::default());
-    assert!(events.iter().any(|e|matches!(e,TransportEvent::Message(m) if m.payload[0]==WIRE_TAG_ARENA_INPUT_BUNDLE && m.payload.ends_with(&9u32.to_le_bytes()))));
+    assert!(events.iter().any(|ev| matches!(ev,
+        TransportEvent::Disconnected {session,reason:DisconnectReason::RemoteClose(409)} if *session == id
+    )));
 }
 
 #[test]
@@ -1834,4 +1838,162 @@ fn poisoned_arena_can_install_a_fresh_checkpoint() {
     arena
         .advance_local_frame(&mut world, 2, Timestamp::ZERO)
         .unwrap();
+}
+
+#[test]
+fn fresh_seed_reuses_connection_but_discards_queued_inputs_and_acks() {
+    let (server, client, id) = link();
+    let (mut a, mut b) = (World::default(), World::default());
+    let mut left = room(Reliable(server), 0, &mut a);
+    let mut right = room(Reliable(client), 1, &mut b);
+    let now = Timestamp::ZERO;
+    left.bind_peer_player(id, 1).unwrap();
+    right.bind_peer_player(id, 0).unwrap();
+    let _ = left.poll(now, PollBudget::default(), &mut vec![]);
+    let old = left.timeline_epoch();
+    left.advance_local_frame(&mut a, 7, now).unwrap();
+    let _ = right.poll(now, PollBudget::default(), &mut vec![]);
+    right.advance_local_frame(&mut b, 99, now).unwrap();
+    a = World::default();
+    b = World::default();
+    left.session_mut()
+        .reinitialize_with_seed(&mut a, 9001)
+        .unwrap();
+    right
+        .session_mut()
+        .reinitialize_with_seed(&mut b, 9001)
+        .unwrap();
+    assert_ne!(left.timeline_epoch(), old);
+    assert_eq!(left.timeline_epoch(), right.timeline_epoch());
+    left.advance_local_frame(&mut a, 9, now).unwrap();
+    let mut events = vec![];
+    let _ = left.poll(now, PollBudget::default(), &mut events);
+    assert!(events.is_empty());
+    assert_eq!(left.peer_ack(id).unwrap().contiguous_through, None);
+    let _ = right.poll(now, PollBudget::default(), &mut events);
+    assert!(events.iter().any(|e| matches!(
+        e,
+        ArenaRoomEvent::RemoteInputReceived {
+            frame: BeforeFrame(0),
+            ..
+        }
+    )));
+    right.advance_local_frame(&mut b, 2, now).unwrap();
+    assert_eq!(b.sum, 11);
+    let _ = left.poll(now, PollBudget::default(), &mut events);
+    assert_eq!(
+        left.peer_ack(id).unwrap().contiguous_through,
+        Some(BeforeFrame(0))
+    );
+}
+
+#[test]
+fn poisoned_reliable_room_stages_one_shot_input_until_same_basis_restore() {
+    let (server, mut client, id) = link();
+    let mut world = World::default();
+    let mut arena = room(Reliable(server), 0, &mut world);
+    arena.bind_peer_player(id, 1).unwrap();
+    world.fail = true;
+    world.fail_restore = true;
+    let now = Timestamp::ZERO;
+    assert_eq!(
+        arena.advance_local_frame(&mut world, 1, now),
+        Err(ArenaRoomError::RollbackAborted)
+    );
+    assert_eq!(arena.session().status(), SessionStatus::Poisoned);
+    deliver_input(&mut client, id, 1, arena.timeline_epoch(), 0, 5);
+    client.flush(now);
+    let _ = arena.poll(now, PollBudget::default(), &mut vec![]);
+    world.fail = false;
+    world.fail_restore = false;
+    resume_at(&mut arena, &mut world, 0, true);
+    let mut events = vec![];
+    let _ = arena.poll(now, PollBudget::default(), &mut events);
+    assert!(events.iter().any(|e| matches!(
+        e,
+        ArenaRoomEvent::RemoteInputReceived {
+            frame: BeforeFrame(0),
+            ..
+        }
+    )));
+    arena.advance_local_frame(&mut world, 1, now).unwrap();
+    assert_eq!(world.sum, 6);
+}
+
+#[test]
+fn mtu_shrink_requires_resync_for_a_lost_body_or_unanswered_probes() {
+    for (body_arrives, answer) in [(true, true), (false, true), (false, false)] {
+        let (server, client, id) = link();
+        let mut world = Runs::default();
+        let mut session = RollbackSession::<Runs, Run>::new(arena_config(0), Run(0)).unwrap();
+        session.initialize_from_host(&mut world).unwrap();
+        let mut arena =
+            ArenaRoom::<_, Runs, _>::new(server, session, RepeatLastInputPredictor, Run(0), 4);
+        let mut second = RollbackSession::<Runs, Run>::new(arena_config(1), Run(0)).unwrap();
+        second.initialize_from_host(&mut Runs::default()).unwrap();
+        let mut other =
+            ArenaRoom::<_, Runs, _>::new(client, second, RepeatLastInputPredictor, Run(0), 4);
+        arena.bind_peer_player(id, 1).unwrap();
+        other.bind_peer_player(id, 0).unwrap();
+        let now = Timestamp::ZERO;
+        arena.advance_local_frame(&mut world, Run(43), now).unwrap();
+        let mut lost = vec![];
+        if body_arrives {
+            let _ = other.poll(now, PollBudget::default(), &mut vec![]);
+            let _ = arena
+                .driver_mut()
+                .poll(now, &mut lost, PollBudget::default());
+            assert!(lost.iter().any(
+                |e| matches!(e,TransportEvent::Message(m) if m.payload[0]==WIRE_TAG_ARENA_INPUT_ACK)
+            ));
+        } else {
+            let _ = other
+                .driver_mut()
+                .poll(now, &mut lost, PollBudget::default());
+            assert!(lost.iter().any(|e| {
+                matches!(e, TransportEvent::Message(m) if m.payload[0] == WIRE_TAG_ARENA_INPUT_BUNDLE)
+            }));
+        }
+        assert!(arena.driver_mut().set_payload_limits(
+            id,
+            PayloadLimits {
+                max_unreliable_payload: 50,
+                ..Default::default()
+            }
+        ));
+        // Consume the transport limit change before dropping the next input.
+        let _ = other.poll(now, PollBudget::default(), &mut vec![]);
+        for _ in 0..if answer { 1 } else { 4 } {
+            arena.advance_local_frame(&mut world, Run(1), now).unwrap();
+        }
+        if answer {
+            // Drop the short live bundle too. Only ACK_PING can elicit a reply.
+            lost.clear();
+            let _ = other.driver_mut().poll(
+                now,
+                &mut lost,
+                PollBudget {
+                    max_events: 1,
+                    ..Default::default()
+                },
+            );
+            assert!(
+                matches!(lost.as_slice(),[TransportEvent::Message(m)] if m.payload[0]==WIRE_TAG_ARENA_INPUT_BUNDLE)
+            );
+            let _ = other.poll(now, PollBudget::default(), &mut vec![]);
+            let _ = arena.poll(now, PollBudget::default(), &mut vec![]);
+            if body_arrives {
+                assert_eq!(
+                    arena.peer_ack(id).unwrap().contiguous_through,
+                    Some(BeforeFrame(0))
+                );
+                arena.advance_local_frame(&mut world, Run(1), now).unwrap();
+                continue;
+            }
+        }
+        assert_eq!(
+            arena.advance_local_frame(&mut world, Run(1), now),
+            Err(ArenaRoomError::NeedsResync)
+        );
+    }
 }

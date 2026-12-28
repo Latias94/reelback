@@ -1369,7 +1369,7 @@ const MAX_PENDING_TRANSFERS_PER_PEER: usize = 64;
 /// Hard cap on recently-completed transfer IDs retained per peer for UDP duplicate suppression.
 const MAX_COMPLETED_IDS_PER_PEER: usize = 256;
 /// Maximum blackhole path-MTU re-fragmentation upgrades permitted per in-flight bulk transfer.
-const MAX_FRAGMENT_REFRAGMENTS: u8 = 3;
+pub const MAX_FRAGMENT_REFRAGMENTS: u8 = 3;
 
 /// Lazy-chunked fragment reassembly pool defending against 1st-fragment and metadata OOM amplification (ADR-0003).
 ///
@@ -1378,6 +1378,7 @@ const MAX_FRAGMENT_REFRAGMENTS: u8 = 3;
 /// per-peer and global caps, and suppresses duplicated delivery of completed transfers.
 #[derive(Debug, Default)]
 pub struct LazyFragmentPool {
+    min_chunk_bytes: usize,
     budget: DecodeBudget,
     ttl_us: u64,
     global_payload_bytes: usize,
@@ -1418,7 +1419,19 @@ impl LazyFragmentPool {
     /// Creates a lazy reassembly pool governed by `budget` and fragment entry `ttl_us`.
     #[must_use]
     pub const fn new(budget: DecodeBudget, ttl_us: u64) -> Self {
+        Self::with_refragment_floor(budget, ttl_us, 0)
+    }
+
+    /// Reserves metadata at admission for layouts down to this chunk payload size.
+    /// Zero charges only the current layout.
+    #[must_use]
+    pub const fn with_refragment_floor(
+        budget: DecodeBudget,
+        ttl_us: u64,
+        min_chunk_bytes: usize,
+    ) -> Self {
         Self {
+            min_chunk_bytes,
             budget,
             ttl_us,
             global_payload_bytes: 0,
@@ -1526,7 +1539,16 @@ impl LazyFragmentPool {
         }
 
         // Reserve completion capacity once, while storing only arrived chunks.
-        let reservation = usize::from(part_count)
+        let mut reserved_parts = usize::from(part_count);
+        if self.min_chunk_bytes > 0 {
+            let floor = declared_total_bytes
+                .div_ceil(self.min_chunk_bytes)
+                .saturating_add(usize::from(MAX_FRAGMENT_REFRAGMENTS))
+                .min(declared_total_bytes)
+                .min(usize::from(u16::MAX));
+            reserved_parts = reserved_parts.max(floor);
+        }
+        let reservation = reserved_parts
             .checked_mul(FRAGMENT_PART_OVERHEAD_BYTES)
             .and_then(|n| n.checked_add(FRAGMENT_ENTRY_OVERHEAD_BYTES))
             .and_then(|n| n.checked_add(declared_total_bytes))

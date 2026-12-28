@@ -194,9 +194,31 @@ fn oversized_baryx_checkpoint_streams_over_default_udp_limits_via_bulk_chunker_a
     let mut reassembler = BulkReassembler::new(chunk_cfg).unwrap();
     let mut frame_buf = Vec::new();
     let mut received_ckpt = None;
+    // The room adds its tag after chunk encoding. Check the first full frame
+    // through the actual UDP encoder, including its transport overhead.
+    assert_eq!(limits.preferred_bulk_chunk, 1080);
+    assert!(sender.peek_next_frame(&mut frame_buf));
+    assert_eq!(frame_buf.len() + 1, limits.preferred_bulk_chunk);
+    server_room
+        .send_app_message(s_sid, Lane::ReliableBulk, &frame_buf)
+        .unwrap();
+    sender.advance();
+    server_room.driver_mut().flush(now);
+    let packets = server_room.driver_mut().drain_outbound();
+    assert_eq!(packets.len(), 1);
+    assert_eq!(
+        packets[0].payload.len(),
+        limits.preferred_bulk_chunk
+            + reelback_udp::wire::DATA_OVERHEAD_BYTES
+            + reelback_udp::wire::INNER_RELIABLE_CHUNK_HEADER_BYTES
+    );
+    client_room
+        .driver_mut()
+        .receive_datagram(server_addr, &packets[0].payload, now);
 
     for _ in 0..2000 {
         while sender.peek_next_frame(&mut frame_buf) {
+            assert!(frame_buf.len() < limits.preferred_bulk_chunk);
             match server_room.send_app_message(s_sid, Lane::ReliableBulk, &frame_buf) {
                 Ok(()) => {
                     sender.advance();
@@ -251,17 +273,28 @@ fn udp_reordered_concurrent_bulk_transfers_respect_logical_reassembly_budget() {
     use reelback::wire::DecodeBudget;
     use reelback_core::{OutboundMessage, TransportEvent};
 
-    // Each bulk payload is 4 KiB (split into >= 4 UDP fragments). Set a tight reassembly ceiling
-    // that fits two concurrent 4 KiB transfers with reordered fragments cleanly (UDP-2).
-    let udp_cfg = UdpConfig {
-        max_reliable_message: 16 * 1024,
+    // The receiver enforces a two-maximum-message minimum. Four 2048-byte
+    // reservations fill this cap exactly, including three layout changes.
+    const FAST_OVERHEAD: usize =
+        reelback_udp::wire::DATA_OVERHEAD_BYTES + reelback_udp::wire::INNER_FAST_HEADER_BYTES;
+    const SIZE: usize = 2048;
+    const CAP: usize = 4 * (SIZE + 128 + (SIZE / 64 + 3) * 64);
+    let mut udp_cfg = UdpConfig {
+        max_reliable_message: SIZE,
+        keepalive_interval_us: 0,
         decode_budget: DecodeBudget {
-            max_per_peer_reassembly_bytes: 12 * 1024,
-            max_global_reassembly_bytes: 12 * 1024,
+            max_messages_per_packet: 1,
+            max_per_peer_reassembly_bytes: CAP,
+            max_global_reassembly_bytes: CAP,
             ..DecodeBudget::default()
         },
         ..UdpConfig::default()
     };
+    udp_cfg.congestion.enabled = false;
+    udp_cfg.congestion.blackhole_loss_threshold = 2;
+    udp_cfg.reliable.delayed_ack_us = 0;
+    udp_cfg.reliable.max_rto_us = 100_000;
+    udp_cfg.reliable.fast_resend_threshold = 64;
     let psk = UdpPsk::new([0x33; 32]);
     let t0 = Timestamp::from_millis(10);
     let srv_addr = UdpPeerAddr::V4([127, 0, 0, 1], 41000);
@@ -306,53 +339,127 @@ fn udp_reordered_concurrent_bulk_transfers_respect_logical_reassembly_budget() {
         now = now.saturating_add_micros(16_000);
     }
     let s_sid = s_sid.expect("UDP server connected");
-    let _c_sid = c_sid.expect("UDP client connected");
-
-    let msg_a: Vec<u8> = (0..4096usize).map(|i| ((i * 7 + 1) & 0xFF) as u8).collect();
-    let msg_b: Vec<u8> = (0..4096usize)
-        .map(|i| ((i * 13 + 9) & 0xFF) as u8)
-        .collect();
-    server
-        .try_send(s_sid, OutboundMessage::reliable_bulk(msg_a.clone()))
-        .unwrap();
-    server
-        .try_send(s_sid, OutboundMessage::reliable_bulk(msg_b.clone()))
-        .unwrap();
-
-    let mut received = Vec::new();
-    for step in 0..400u64 {
-        let _ = server.poll(now, &mut s_ev, PollBudget::default());
-        let mut s_dgrams = server.drain_outbound();
-        // Reverse outbound fragment order on even steps to force tail-first / out-of-order reassembly.
-        if step % 2 == 0 {
-            s_dgrams.reverse();
+    let c_sid = c_sid.expect("UDP client connected");
+    let limits = server.payload_limits(s_sid).unwrap();
+    assert_eq!(
+        (limits.max_reliable_message, limits.preferred_bulk_chunk),
+        (SIZE, 1080)
+    );
+    let send = |server: &mut UdpServerCore<SequentialAuthHook>, start: u8, count: u8, now| {
+        for byte in start..start + count {
+            server
+                .try_send(s_sid, OutboundMessage::reliable_bulk(vec![byte; SIZE]))
+                .unwrap();
         }
-        for d in s_dgrams {
-            client.receive_datagram(srv_addr, &d.payload, now);
-        }
-        let _ = client.poll(now, &mut c_ev, PollBudget::default());
-        for ev in c_ev.drain(..) {
-            if let TransportEvent::Message(msg) = ev
-                && msg.lane == Lane::ReliableBulk
-            {
-                received.push(msg.payload);
-            }
-        }
+        server.flush(now);
+        let packets = server.drain_outbound();
+        assert_eq!(packets.len(), usize::from(count) * 2);
+        packets
+    };
+    let ack = |client: &mut UdpClientCore, server: &mut UdpServerCore<SequentialAuthHook>, now| {
+        client.flush(now);
         for d in client.drain_outbound() {
             server.receive_datagram(cli_addr, &d.payload, now);
         }
-        s_ev.clear();
-        if received.len() == 2 {
+    };
+    let take = |client: &mut UdpClientCore, now| {
+        let mut events = vec![];
+        let _ = client.poll(now, &mut events, PollBudget::default());
+        events
+            .into_iter()
+            .filter_map(|ev| match ev {
+                TransportEvent::Message(m) if m.lane == Lane::ReliableBulk => Some(m.payload),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let packets = send(&mut server, 1, 5, now);
+    let admitted = packets[..8].as_chunks::<2>().0;
+    for [_, tail] in admitted.iter().rev() {
+        client.receive_datagram(srv_addr, &tail.payload, now);
+    }
+    // Both parts of transfer five must remain unacknowledged at capacity.
+    for d in &packets[8..] {
+        client.receive_datagram(srv_addr, &d.payload, now);
+    }
+    assert!(take(&mut client, now).is_empty());
+    ack(&mut client, &mut server, now);
+    assert_eq!(
+        server.telemetry(s_sid).unwrap().lanes[1].unacked_bytes,
+        Some(4 * 1080 + SIZE)
+    );
+    for [head, _] in admitted {
+        client.receive_datagram(srv_addr, &head.payload, now);
+    }
+    assert_eq!(
+        take(&mut client, now),
+        (1..=4).map(|n| vec![n; SIZE]).collect::<Vec<_>>()
+    );
+    ack(&mut client, &mut server, now);
+    assert_eq!(
+        server.telemetry(s_sid).unwrap().lanes[1].unacked_bytes,
+        Some(SIZE)
+    );
+    // Reclaimed capacity accepts both parts on the first retransmission.
+    now = now.saturating_add_micros(110_000);
+    server.flush(now);
+    for d in server.drain_outbound() {
+        client.receive_datagram(srv_addr, &d.payload, now);
+    }
+    assert_eq!(take(&mut client, now), [vec![5; SIZE]]);
+    ack(&mut client, &mut server, now);
+    assert_eq!(
+        server.telemetry(s_sid).unwrap().lanes[1].unacked_bytes,
+        Some(0)
+    );
+
+    // Fill the pool again with tails only. Keep the reverse path live but
+    // deliver only the tail of each balanced three-part layout at 1024.
+    // The 576-byte path must then complete all four transfers.
+    let packets = send(&mut server, 6, 4, now);
+    for [_, tail] in packets.as_chunks::<2>().0.iter().rev() {
+        client.receive_datagram(srv_addr, &tail.payload, now);
+    }
+    ack(&mut client, &mut server, now);
+    assert_eq!(
+        server.telemetry(s_sid).unwrap().lanes[1].unacked_bytes,
+        Some(4 * 1080)
+    );
+    let mut received = vec![];
+    let mut path = vec![limits.max_unreliable_payload + FAST_OVERHEAD];
+    let mut tails_at_1024 = 0;
+    const TAIL_WIRE_BYTES: usize = SIZE / 3
+        + reelback_udp::wire::DATA_OVERHEAD_BYTES
+        + reelback_udp::wire::INNER_RELIABLE_CHUNK_HEADER_BYTES;
+    for _ in 0..40 {
+        now = now.saturating_add_micros(110_000);
+        client
+            .try_send(c_sid, OutboundMessage::fast_input(vec![1], None))
+            .unwrap();
+        ack(&mut client, &mut server, now);
+        let _ = server.poll(now, &mut s_ev, PollBudget::default());
+        let mtu = server.payload_limits(s_sid).unwrap().max_unreliable_payload + FAST_OVERHEAD;
+        if path.last() != Some(&mtu) {
+            path.push(mtu);
+        }
+        for d in server.drain_outbound().into_iter().rev() {
+            let tail = mtu == 1024 && d.payload.len() == TAIL_WIRE_BYTES;
+            if tail {
+                tails_at_1024 += 1;
+            }
+            if tail || d.payload.len() <= 576 {
+                client.receive_datagram(srv_addr, &d.payload, now);
+            }
+        }
+        received.extend(take(&mut client, now));
+        ack(&mut client, &mut server, now);
+        if received.len() == 4 {
             break;
         }
-        now = now.saturating_add_micros(10_000);
     }
-
-    assert_eq!(
-        received.len(),
-        2,
-        "both reordered concurrent Bulk messages must complete within tight logical budget"
-    );
-    assert!(received.contains(&msg_a));
-    assert!(received.contains(&msg_b));
+    assert_eq!(path, [1200, 1024, 576]);
+    assert_eq!(tails_at_1024, 4);
+    received.sort();
+    assert_eq!(received, (6..=9).map(|n| vec![n; SIZE]).collect::<Vec<_>>());
+    assert_eq!(server.telemetry(s_sid).unwrap().lanes[1].queued_messages, 0);
 }
