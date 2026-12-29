@@ -9,7 +9,7 @@
 #[cfg(feature = "2d")]
 mod symmetry_2d {
 
-    use baryx_2d::{BodyDesc2d, BodyId, PhysicsError, ReconcilePolicy, Vec2, World2d};
+    use baryx_2d::{BodyDesc2d, BodyId, ReconcilePolicy, Vec2, World2d};
     use reelback_baryx::reelback_core::{
         AbortDisposition, DesyncPolicy, DeterministicSession, NoopTelemetrySink,
         RepeatLastInputPredictor, RollbackAbortReason, RollbackConfig, classify_reconcile_zone,
@@ -42,14 +42,14 @@ mod symmetry_2d {
             dt: f32,
             _inputs: &[Self::Input],
             _: &mut reelback_baryx::StepContext<'_, ()>,
-        ) -> Result<(), PhysicsError> {
+        ) -> Result<(), reelback_baryx::BaryxError> {
             let world = step.world_mut();
             match self.behavior {
-                StepBehavior::Normal => world.step_default(dt),
+                StepBehavior::Normal => world.step_default(dt).map_err(Into::into),
                 StepBehavior::SkipStep => Ok(()),
                 StepBehavior::DoubleStep => {
                     world.step_default(dt)?;
-                    world.step_default(dt)
+                    world.step_default(dt).map_err(Into::into)
                 }
             }
         }
@@ -453,7 +453,7 @@ mod symmetry_2d {
 #[cfg(feature = "3d")]
 mod symmetry_3d {
 
-    use baryx_3d::{BodyDesc3d, BodyId, PhysicsError, ReconcilePolicy, Vec3, World3d};
+    use baryx_3d::{BodyDesc3d, BodyId, ReconcilePolicy, Vec3, World3d};
     use reelback_baryx::reelback_core::{
         AbortDisposition, DesyncPolicy, DeterministicSession, NoopTelemetrySink,
         RepeatLastInputPredictor, RollbackAbortReason, RollbackConfig, classify_reconcile_zone,
@@ -486,14 +486,14 @@ mod symmetry_3d {
             dt: f32,
             _inputs: &[Self::Input],
             _: &mut reelback_baryx::StepContext<'_, ()>,
-        ) -> Result<(), PhysicsError> {
+        ) -> Result<(), reelback_baryx::BaryxError> {
             let world = step.world_mut();
             match self.behavior {
-                StepBehavior::Normal => world.step(dt),
+                StepBehavior::Normal => world.step(dt).map_err(Into::into),
                 StepBehavior::SkipStep => Ok(()),
                 StepBehavior::DoubleStep => {
                     world.step(dt)?;
-                    world.step(dt)
+                    world.step(dt).map_err(Into::into)
                 }
             }
         }

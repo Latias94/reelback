@@ -20,12 +20,12 @@
 //! checkpoints and [OriginShiftable] for floating origins. Stateful digests are mandatory.
 //!
 //! ```compile_fail,E0046
-//! use reelback_baryx::RollbackState;
+//! use reelback_baryx::{BaryxError, RollbackState};
 //! struct Incomplete(u32);
 //! impl RollbackState for Incomplete {
 //!     type Snapshot = u32;
-//!     fn capture(&self) -> u32 { self.0 }
-//!     fn restore(&mut self, snapshot: &u32) { self.0 = *snapshot; }
+//!     fn capture_into(&self, slot: &mut Option<u32>) -> Result<(), BaryxError> { *slot = Some(self.0); Ok(()) }
+//!     fn restore(&mut self, snapshot: &u32) -> Result<(), BaryxError> { self.0 = *snapshot; Ok(()) }
 //! }
 //! ```
 //!
@@ -34,8 +34,8 @@
 //! ```rust
 //! # #[cfg(feature = "3d")]
 //! # {
-//! use baryx_3d::{World3d, PhysicsError};
-//! use reelback_baryx::{BaryxAdapter3d, BaryxSimDriver, BaryxStep, BeforeFrame,
+//! use baryx_3d::World3d;
+//! use reelback_baryx::{BaryxAdapter3d, BaryxError, BaryxSimDriver, BaryxStep, BeforeFrame,
 //!     Dim3d, RollbackBackend, StepContext};
 //!
 //! struct Driver;
@@ -43,8 +43,9 @@
 //!     type Input = ();
 //!     type Effect = ();
 //!     fn step_world(&self, step: &mut BaryxStep<'_, Dim3d>, _: BeforeFrame,
-//!         dt: f32, _: &[()], _: &mut StepContext<'_, ()>) -> Result<(), PhysicsError> {
-//!         step.world_mut().step(dt)
+//!         dt: f32, _: &[()], _: &mut StepContext<'_, ()>) -> Result<(), BaryxError> {
+//!         step.world_mut().step(dt)?;
+//!         Ok(())
 //!     }
 //! }
 //! let mut adapter = BaryxAdapter3d::new(1.0 / 60.0);

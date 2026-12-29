@@ -43,11 +43,11 @@ pub enum BaryxError {
     DuplicateBody(BodyId),
     /// Body's `user_data` did not match the canonical `entity.network_id.get()` invariant.
     UserDataMismatch,
-    /// `BaryxSimDriver::step_world` failed to advance `world.step_index()` strictly by `+1`.
+    /// The context or world disagrees with the requested simulation frame.
     StepIndexMismatch {
-        /// Expected post-step index (`before.wrapping_add(1)`).
+        /// Expected frame or post-step index (`before.wrapping_add(1)`).
         expected: u64,
-        /// Actual post-step index reported by `baryx`.
+        /// Actual context frame or world index.
         actual: u64,
     },
     /// Handshake rollback capacities differed across peers (breaks `ExactInternal` parity).
@@ -69,6 +69,8 @@ pub enum BaryxError {
     RollbackRescueFailed,
     /// Non-finite or zero-length quaternion or kinematics rejected before mutating physics.
     InvalidKinematics,
+    /// World or gameplay rebasing failed and the before-image was restored.
+    OriginShiftFailed,
     /// No further origin shifts can be represented.
     OriginEpochExhausted,
 }
@@ -128,7 +130,7 @@ impl fmt::Display for BaryxError {
             Self::StepIndexMismatch { expected, actual } => {
                 write!(
                     f,
-                    "driver step_world violated strict +1 step_index invariant (expected {expected}, actual {actual})"
+                    "simulation frame mismatch (expected {expected}, actual {actual})"
                 )
             }
             Self::CapacityParityMismatch => {
@@ -151,6 +153,7 @@ impl fmt::Display for BaryxError {
             Self::RollbackRescueFailed => {
                 f.write_str("internal rollback rescue failed; host world consistency unverified")
             }
+            Self::OriginShiftFailed => f.write_str("origin shift failed"),
             Self::OriginEpochExhausted => f.write_str("origin epoch exhausted"),
             Self::InvalidKinematics => f.write_str("non-finite or invalid kinematics"),
         }
