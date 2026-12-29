@@ -2,9 +2,10 @@
 use super::supervisor::{CloseConnOnDrop, run_active_session};
 use super::*;
 use crate::{
-    FRAME_TAG_HANDSHAKE_REQ, HandshakeResponse, STREAM_ROLE_ORDERED, bulk_role_for_slot,
-    clamp_bulk_streams, decode_handshake_request, decode_handshake_response, encode_handshake_ok,
-    encode_handshake_reject, encode_handshake_request, parse_stream_role, read_stream_frame,
+    FRAME_TAG_HANDSHAKE_REQ, HandshakeResponse, STREAM_ROLE_GAMEPLAY, STREAM_ROLE_ORDERED,
+    WtStreamRole, bulk_role_for_slot, clamp_bulk_streams, decode_handshake_request,
+    decode_handshake_response, encode_handshake_ok, encode_handshake_reject,
+    encode_handshake_request, parse_stream_role, read_stream_frame,
 };
 
 pub(super) async fn run_server_session(
@@ -118,13 +119,14 @@ pub(super) async fn run_server_session(
         return;
     };
 
-    // Accept the fixed pool of `negotiated_pool` (2..=4) long-lived bulk streams ONCE.
+    // QUIC can make role prefixes readable in any order.
+    let mut gameplay = None;
     let mut bulk_slots: Vec<Option<(SendStream, RecvStream)>> =
         (0..usize::from(negotiated_pool)).map(|_| None).collect();
-    for _ in 0..negotiated_pool {
+    for _ in 0..=negotiated_pool {
         let Ok((s, mut r)) = handshake_io(deadline, &mut shutdown_rx, conn.accept_bi()).await
         else {
-            conn_guard.close_now(6, b"bulk stream unavailable");
+            conn_guard.close_now(6, b"stream unavailable");
             return;
         };
         let mut b_role = [0u8; 1];
@@ -132,24 +134,28 @@ pub(super) async fn run_server_session(
             .await
             .is_err()
         {
-            conn_guard.close_now(6, b"bulk role read failed");
+            conn_guard.close_now(6, b"role read failed");
             return;
         }
         let [role] = b_role;
-        let Ok(Some(slot)) = parse_stream_role(role, negotiated_pool) else {
-            conn_guard.close_now(7, b"invalid bulk role");
+        let entry = match parse_stream_role(role, negotiated_pool) {
+            Ok(WtStreamRole::Gameplay) => Some(&mut gameplay),
+            Ok(WtStreamRole::Bulk(slot)) => bulk_slots.get_mut(usize::from(slot)),
+            _ => None,
+        };
+        let Some(entry) = entry else {
+            conn_guard.close_now(7, b"invalid stream role");
             return;
         };
-        let Some(slot_entry) = bulk_slots.get_mut(usize::from(slot)) else {
-            conn_guard.close_now(7, b"bulk slot out of range");
-            return;
-        };
-        if slot_entry.is_some() {
-            conn_guard.close_now(7, b"duplicate bulk role");
+        if entry.replace((s, r)).is_some() {
+            conn_guard.close_now(7, b"duplicate stream role");
             return;
         }
-        *slot_entry = Some((s, r));
     }
+    let Some(gameplay) = gameplay else {
+        conn_guard.close_now(7, b"missing gameplay stream");
+        return;
+    };
 
     let mut bulk_streams = Vec::with_capacity(usize::from(negotiated_pool));
     for opt in bulk_slots {
@@ -172,12 +178,12 @@ pub(super) async fn run_server_session(
         config,
         negotiated_max_rel_usize,
         (ord_send, ord_recv),
+        gameplay,
         bulk_streams,
         Some(session_permit),
         shutdown_rx,
         event_tx,
         rt,
-        true,
     )
     .await;
 }
@@ -268,7 +274,7 @@ pub(super) async fn run_client_session(
                 bulk_streams,
                 max_reliable_message,
                 ..
-            }) => (
+            }) if bulk_streams <= req_pool && max_reliable_message <= client_max_rel => (
                 bulk_streams,
                 (max_reliable_message as usize).min(config.max_reliable_message),
             ),
@@ -282,7 +288,7 @@ pub(super) async fn run_client_session(
                     .await;
                 return;
             }
-            Err(_) => {
+            Ok(HandshakeResponse::Accepted { .. }) | Err(_) => {
                 conn_guard.close_now(3, b"invalid handshake response");
                 let _ = event_tx
                     .send(InternalEvent::Disconnected {
@@ -293,6 +299,17 @@ pub(super) async fn run_client_session(
                 return;
             }
         };
+
+    let Some(opening) = steps.io(7, conn.open_bi()).await else {
+        return;
+    };
+    let Some((mut send, recv)) = steps.io(8, opening).await else {
+        return;
+    };
+    let Some(()) = steps.io(9, send.write_all(&[STREAM_ROLE_GAMEPLAY])).await else {
+        return;
+    };
+    let gameplay = (send, recv);
 
     // Open the fixed `2..=4` bulk stream pool ONCE for the lifetime of the connection!
     let mut bulk_streams = Vec::with_capacity(usize::from(negotiated_pool));
@@ -321,12 +338,12 @@ pub(super) async fn run_client_session(
         config,
         negotiated_max_rel,
         (ord_send, ord_recv),
+        gameplay,
         bulk_streams,
         None,
         shutdown_rx,
         event_tx,
         rt,
-        false,
     )
     .await;
     // Keep the client endpoint alive while QUIC transmits the application close.

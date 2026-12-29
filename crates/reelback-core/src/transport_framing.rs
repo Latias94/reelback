@@ -81,7 +81,7 @@ pub mod wt {
     use core::fmt;
 
     /// Current Reelback WebTransport framing protocol version.
-    pub const WT_PROTOCOL_VERSION: u16 = 1;
+    pub const WT_PROTOCOL_VERSION: u16 = 2;
 
     /// Minimum allowed fixed bulk stream pool size (ADR-0003).
     pub const MIN_BULK_STREAMS: u8 = 2;
@@ -90,6 +90,8 @@ pub mod wt {
 
     /// Dedicated strictly ordered stream role (`Lane::ReliableOrdered`).
     pub const STREAM_ROLE_ORDERED: u8 = 0x01;
+    /// Dedicated ordered gameplay stream.
+    pub const STREAM_ROLE_GAMEPLAY: u8 = 0x06;
     /// First fixed bulk stream pool role (`0x02..=0x05` maps to slots `0..4`).
     pub const STREAM_ROLE_BULK_BASE: u8 = 0x02;
 
@@ -103,26 +105,37 @@ pub mod wt {
     pub const FRAME_TAG_DATA: u8 = 0x10;
     /// Unordered application data on a pooled stream.
     pub const FRAME_TAG_UNORDERED: u8 = 0x11;
-    /// Gameplay data on the long-lived ordered stream.
-    pub const FRAME_TAG_GAMEPLAY: u8 = 0x12;
     /// Replaceable datagram, with no additional MTU overhead.
     pub const DATAGRAM_TAG_LATEST: u8 = 0x23;
 
     /// Select a data tag without opening additional streams.
     pub const fn stream_data_tag(lane: Lane) -> Option<u8> {
         match lane {
-            Lane::ReliableBulk | Lane::ReliableOrdered => Some(FRAME_TAG_DATA),
+            Lane::ReliableBulk | Lane::ReliableOrdered | Lane::ReliableOrderedGameplay => {
+                Some(FRAME_TAG_DATA)
+            }
             Lane::ReliableUnordered => Some(FRAME_TAG_UNORDERED),
-            Lane::ReliableOrderedGameplay => Some(FRAME_TAG_GAMEPLAY),
             _ => None,
         }
     }
+    /// Purpose of a bidirectional stream, fixed for its lifetime.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum WtStreamRole {
+        /// Handshake, structural events and ordered control.
+        Ordered,
+        /// Independently ordered gameplay messages.
+        Gameplay,
+        /// Zero-based slot in the negotiated bulk pool.
+        Bulk(u8),
+    }
+
     /// Validate the data tag against the negotiated stream role.
-    pub const fn stream_data_lane(role: Lane, tag: u8) -> Option<Lane> {
+    pub const fn stream_data_lane(role: WtStreamRole, tag: u8) -> Option<Lane> {
         match (role, tag) {
-            (Lane::ReliableBulk | Lane::ReliableOrdered, FRAME_TAG_DATA) => Some(role),
-            (Lane::ReliableBulk, FRAME_TAG_UNORDERED) => Some(Lane::ReliableUnordered),
-            (Lane::ReliableOrdered, FRAME_TAG_GAMEPLAY) => Some(Lane::ReliableOrderedGameplay),
+            (WtStreamRole::Ordered, FRAME_TAG_DATA) => Some(Lane::ReliableOrdered),
+            (WtStreamRole::Gameplay, FRAME_TAG_DATA) => Some(Lane::ReliableOrderedGameplay),
+            (WtStreamRole::Bulk(_), FRAME_TAG_DATA) => Some(Lane::ReliableBulk),
+            (WtStreamRole::Bulk(_), FRAME_TAG_UNORDERED) => Some(Lane::ReliableUnordered),
             _ => None,
         }
     }
@@ -133,6 +146,8 @@ pub mod wt {
     pub const DATAGRAM_TAG_PING: u8 = 0x21;
     /// Datagram tag: keepalive / background-tab pong (`[u64_le seq]`).
     pub const DATAGRAM_TAG_PONG: u8 = 0x22;
+    /// V2 receiver goodput report, a cumulative little-endian payload byte count.
+    pub const DATAGRAM_TAG_RECEIVED_BYTES: u8 = 0x24;
 
     pub use super::MAX_AUTH_PAYLOAD_BYTES;
 
@@ -163,7 +178,7 @@ pub mod wt {
     /// Decoded client handshake request.
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub struct WtHandshakeRequest {
-        /// Protocol version (`1`).
+        /// Protocol version (`2`).
         pub version: u16,
         /// Requested fixed bulk stream pool size (`2..=4`).
         pub bulk_streams: u8,
@@ -203,6 +218,8 @@ pub mod wt {
         Ping(u64),
         /// Keepalive pong sequence number.
         Pong(u64),
+        /// Cumulative admitted payload bytes, used only for telemetry.
+        ReceivedBytes(u64),
     }
 
     /// Clamps a requested bulk stream pool size strictly into `2..=4`.
@@ -222,22 +239,30 @@ pub mod wt {
     #[inline]
     #[must_use]
     pub const fn bulk_role_for_slot(slot: u8) -> u8 {
-        STREAM_ROLE_BULK_BASE.saturating_add(slot)
+        // Invalid slots must never alias the dedicated gameplay role.
+        if slot < MAX_BULK_STREAMS {
+            STREAM_ROLE_BULK_BASE + slot
+        } else {
+            0
+        }
     }
 
     /// Parses a wire stream role byte against a negotiated `pool_size` (`2..=4`).
-    /// Returns `Ok(None)` for `STREAM_ROLE_ORDERED`, or `Ok(Some(slot))` for valid bulk slots.
-    pub const fn parse_stream_role(role: u8, pool_size: u8) -> Result<Option<u8>, WtProtocolError> {
-        if role == STREAM_ROLE_ORDERED {
-            return Ok(None);
+    pub const fn parse_stream_role(
+        role: u8,
+        pool_size: u8,
+    ) -> Result<WtStreamRole, WtProtocolError> {
+        if pool_size < MIN_BULK_STREAMS || pool_size > MAX_BULK_STREAMS {
+            return Err(WtProtocolError::InvalidBulkPoolSize(pool_size));
         }
-        if role >= STREAM_ROLE_BULK_BASE {
-            let slot = role - STREAM_ROLE_BULK_BASE;
-            if slot < pool_size && pool_size <= MAX_BULK_STREAMS {
-                return Ok(Some(slot));
+        match role {
+            STREAM_ROLE_ORDERED => Ok(WtStreamRole::Ordered),
+            STREAM_ROLE_GAMEPLAY => Ok(WtStreamRole::Gameplay),
+            r if r >= STREAM_ROLE_BULK_BASE && r < STREAM_ROLE_BULK_BASE + pool_size => {
+                Ok(WtStreamRole::Bulk(r - STREAM_ROLE_BULK_BASE))
             }
+            _ => Err(WtProtocolError::MalformedFrame),
         }
-        Err(WtProtocolError::MalformedFrame)
     }
 
     /// Encodes a length-prefixed stream frame `[u32_be (1 + body.len()) | tag | body...]`.
@@ -411,6 +436,11 @@ pub mod wt {
         out
     }
 
+    /// Encode a cumulative receiver report without requesting retransmission.
+    pub fn encode_received_bytes(bytes: u64) -> [u8; 9] {
+        encode_keepalive_datagram(DATAGRAM_TAG_RECEIVED_BYTES, bytes)
+    }
+
     /// Encodes a keepalive ping (`DATAGRAM_TAG_PING`) or pong (`DATAGRAM_TAG_PONG`) datagram.
     #[must_use]
     pub fn encode_keepalive_datagram(tag: u8, seq: u64) -> [u8; 9] {
@@ -424,6 +454,12 @@ pub mod wt {
         match tag {
             DATAGRAM_TAG_DATA => Ok(DecodedWtDatagram::Data(Lane::UnreliableFast, rest)),
             DATAGRAM_TAG_LATEST => Ok(DecodedWtDatagram::Data(Lane::UnreliableLatest, rest)),
+            DATAGRAM_TAG_RECEIVED_BYTES => {
+                Ok(DecodedWtDatagram::ReceivedBytes(u64::from_le_bytes(
+                    rest.try_into()
+                        .map_err(|_| WtProtocolError::MalformedFrame)?,
+                )))
+            }
             DATAGRAM_TAG_PING | DATAGRAM_TAG_PONG => {
                 let seq = u64::from_le_bytes(
                     rest.try_into()

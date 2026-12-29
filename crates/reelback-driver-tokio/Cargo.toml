@@ -13,5 +13,8 @@ description = "Bounded Tokio transport driver primitives for Reelback."
 reelback-core = { workspace = true }
 tokio = { workspace = true, features = ["rt", "time", "sync", "macros"] }
 
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
+
 [lints]
 workspace = true

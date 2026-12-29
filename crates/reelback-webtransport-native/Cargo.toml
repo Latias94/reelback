@@ -19,7 +19,7 @@ reelback-driver-tokio = { workspace = true }
 reelback-wire = { workspace = true, features = ["std"] }
 reelback-core = { workspace = true, features = ["std"] }
 tokio = { workspace = true, features = ["rt", "net", "sync", "time", "macros"] }
-wtransport = { workspace = true }
+wtransport = { workspace = true, features = ["quinn"] }
 
 [dev-dependencies]
 reelback-baryx = { workspace = true, features = ["std", "3d"] }

@@ -1,5 +1,7 @@
 use super::*;
-use reelback_core::{PollBudget, RejectedMessage, SendError, TransportDriver, TransportEvent};
+use reelback_core::{
+    PollBudget, RejectedMessage, SendError, Timestamp, TransportDriver, TransportEvent,
+};
 use reelback_driver_tokio::AuthExecutor;
 use reelback_driver_tokio::HandshakeStepError;
 use tokio::sync::Semaphore;
@@ -14,6 +16,17 @@ fn config() -> WebTransportConfig {
         max_outbound_bytes_per_session: 32,
         ..WebTransportConfig::default()
     }
+}
+
+fn stage_events(core: &mut DriverCore) {
+    let _ = core.poll(
+        Timestamp::ZERO,
+        &mut Vec::new(),
+        PollBudget {
+            max_events: 0,
+            max_bytes: 0,
+        },
+    );
 }
 
 fn harness() -> Result<(DriverCore, EventSender), &'static str> {
@@ -38,6 +51,8 @@ fn ready(
         peer_id: Some(PeerId(71)),
         lane0_tx,
         lane2_tx,
+        gameplay_tx: mpsc::channel(8).0,
+        snapshots: Arc::default(),
         bulk_slot_txs: vec![lane1_tx],
         bulk_rr_low: AtomicUsize::new(0),
         close_tx: mpsc::channel(1).0,
@@ -125,7 +140,7 @@ async fn cancellation_drops_staged_ready_and_delivers_one_terminal() -> Result<(
     let session_id = SessionId::new(1, 1);
     let mut core = core.opening(session_id, tokio::spawn(std::future::pending()));
     assert!(tx.send(ready(&tx, session_id).0).await.is_ok());
-    core.flush(Timestamp::ZERO);
+    stage_events(&mut core);
     let mut client = WebTransportClientDriver { core, session_id };
     client.disconnect(session_id, DisconnectReason::LocalClose(5));
     assert!(tx.send(ready(&tx, session_id).0).await.is_err());
@@ -194,7 +209,7 @@ async fn inbound_credits_span_staging_and_leave_control_headroom() -> Result<(),
     let id = SessionId::new(1, 1);
     assert!(tx.send(ready(&tx, id).0).await.is_ok());
     assert!(tx.send(inbound(id, 32)).await.is_ok());
-    core.flush(Timestamp::ZERO);
+    stage_events(&mut core);
     let sibling = tx.for_session();
     assert!(
         tokio::time::timeout(Duration::from_millis(10), sibling.send(inbound(id, 1)))
@@ -222,7 +237,7 @@ async fn outbound_credits_survive_rejection_and_return_on_dequeue_and_close()
     let id = SessionId::new(1, 1);
     let (event, [mut ordered, _fast, bulk]) = ready(&tx, id);
     assert!(tx.send(event).await.is_ok());
-    core.flush(Timestamp::ZERO);
+    stage_events(&mut core);
     core.try_send(
         id,
         OutboundMessage::reliable_ordered(vec![1; 30]),
@@ -272,7 +287,7 @@ async fn fast_deadlines_expire_at_enqueue_and_dequeue() -> Result<(), Box<dyn st
     let id = SessionId::new(1, 1);
     let (event, [_, mut fast, _]) = ready(&tx, id);
     assert!(tx.send(event).await.is_ok());
-    core.flush(Timestamp(5));
+    let _ = core.poll(Timestamp(5), &mut Vec::new(), budget(0));
     core.try_send(
         id,
         OutboundMessage::fast_input(vec![], Some(Timestamp(5))),
@@ -304,6 +319,8 @@ async fn fast_deadlines_expire_at_enqueue_and_dequeue() -> Result<(), Box<dyn st
     assert!(core.capabilities(id).is_some());
     assert!(tx.send(terminal(id)).await.is_ok());
     core.flush(Timestamp(8));
+    assert!(core.capabilities(id).is_some());
+    let _ = core.poll(Timestamp(8), &mut Vec::new(), budget(0));
     assert!(core.capabilities(id).is_none());
     assert!(core.payload_limits(id).is_none());
     Ok(())
@@ -505,7 +522,7 @@ async fn disconnect_then_drop_preserves_rejection_for_the_ordered_writer()
         handle.close_tx = close_tx;
         let stats = handle.stats.clone();
         assert!(tx.send(event).await.is_ok());
-        core.flush(Timestamp::ZERO);
+        stage_events(&mut core);
         let close = local_close(&mut close_rx, &mut shutdown);
         tokio::pin!(close);
         if !already_queued {
@@ -548,7 +565,7 @@ async fn reliable_writer_fails_closed_on_encoding_error_or_stalled_partial_frame
         let id = SessionId::new(1, 1);
         let (event, [ordered, _, _]) = ready(&tx, id);
         assert!(tx.send(event).await.is_ok());
-        core.flush(Timestamp::ZERO);
+        stage_events(&mut core);
         let Some(handle) = core.handle(id) else {
             return Err("missing handle".into());
         };
@@ -596,7 +613,7 @@ async fn limits_changed_coalesces_in_place_without_exhausting_control_permits()
     let mut core = DriverCore::new(rx, tx.clock.clone(), watch::channel(false).0);
     let id = SessionId::new(1, 1);
     assert!(tx.send(ready(&tx, id).0).await.is_ok());
-    core.flush(Timestamp::ZERO);
+    stage_events(&mut core);
 
     // Send far more MTU updates than `control` semaphore capacity (`inbound_event_capacity = 4`),
     // draining between updates while leaving `pending_events` unpolled by caller.
@@ -615,7 +632,7 @@ async fn limits_changed_coalesces_in_place_without_exhausting_control_permits()
             .await
             .is_ok()
         );
-        core.flush(Timestamp::ZERO);
+        stage_events(&mut core);
         assert_eq!(tx.available_control(), 2);
     }
     let mut events = Vec::new();
@@ -795,7 +812,7 @@ async fn bulk_pool_reserves_slot_zero_for_small_messages() -> Result<(), Box<dyn
             (0..count).map(|_| mpsc::channel(1)).unzip();
         handle.bulk_slot_txs = senders;
         assert!(tx.send(event).await.is_ok());
-        core.flush(Timestamp::ZERO);
+        stage_events(&mut core);
         for slot in (1..count)
             .cycle()
             .take(2 * (count - 1))
@@ -816,5 +833,119 @@ async fn bulk_pool_reserves_slot_zero_for_small_messages() -> Result<(), Box<dyn
             );
         }
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn dedicated_queues_and_latest_wins_share_only_the_session_byte_limit()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (mut core, tx) = harness()?;
+    let id = SessionId::new(1, 1);
+    let (mut event, [mut ordered, _fast, _bulk]) = ready(&tx, id);
+    let InternalEvent::SessionReady { ref mut handle, .. } = event else {
+        return Err("missing session".into());
+    };
+    let (game_tx, mut game) = mpsc::channel(1);
+    handle.gameplay_tx = game_tx;
+    let snapshots = handle.snapshots.clone();
+    tx.send(event).await?;
+    let _ = core.poll(Timestamp::ZERO, &mut Vec::new(), budget(0));
+    for _ in 0..8 {
+        core.try_send(
+            id,
+            OutboundMessage::reliable_ordered(vec![1]),
+            Timestamp::ZERO,
+        )
+        .map_err(|e| e.error)?;
+    }
+    core.try_send(
+        id,
+        OutboundMessage::reliable_gameplay(vec![2]),
+        Timestamp::ZERO,
+    )
+    .map_err(|e| e.error)?;
+    for i in 0..10 {
+        core.try_send(
+            id,
+            OutboundMessage::fast_snapshot(vec![i; 23], None),
+            Timestamp::ZERO,
+        )
+        .map_err(|e| e.error)?;
+    }
+    let tel = core
+        .telemetry(id, Timestamp::ZERO)
+        .ok_or("missing telemetry")?;
+    assert_eq!(tel.application_drops, 9);
+    for (lane, messages, bytes) in [
+        (Lane::ReliableOrdered, 8, 8),
+        (Lane::ReliableOrderedGameplay, 1, 1),
+        (Lane::UnreliableLatest, 1, 23),
+    ] {
+        let counters = tel.lanes.get(lane.index()).ok_or("missing lane")?;
+        assert_eq!(
+            (
+                counters.queued_messages,
+                counters.queued_bytes,
+                counters.software_retransmits
+            ),
+            (messages, bytes, 0)
+        );
+    }
+    assert_eq!(
+        game.try_recv()?.dequeue().ok_or("expired")?.lane,
+        Lane::ReliableOrderedGameplay
+    );
+    assert_eq!(
+        ordered.try_recv()?.dequeue().ok_or("expired")?.lane,
+        Lane::ReliableOrdered
+    );
+    assert_eq!(
+        snapshots
+            .try_take()
+            .and_then(QueuedMessage::dequeue)
+            .ok_or("no snapshot")?
+            .payload
+            .as_ref(),
+        &[9; 23]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn client_trait_preserves_budget_and_implicit_session()
+-> Result<(), Box<dyn std::error::Error>> {
+    use reelback_core::{ClientTransport, ClientTransportEvent};
+    let (core, tx) = harness()?;
+    let session_id = SessionId::new(1, 1);
+    let (event, [mut ordered, _fast, _bulk]) = ready(&tx, session_id);
+    tx.send(event).await?;
+    tx.send(inbound(session_id, 8)).await?;
+    let mut client = WebTransportClientDriver { core, session_id };
+    let mut events = Vec::new();
+    let now = Timestamp(10);
+    ClientTransport::flush(&mut client, now);
+    assert!(ClientTransport::capabilities(&client).is_none());
+    assert!(
+        client
+            .poll_client(now, &mut events, budget(4))
+            .has_pending_work
+    );
+    assert!(matches!(
+        events.as_slice(),
+        [ClientTransportEvent::Connected { .. }]
+    ));
+    let _ = client.poll_client(now, &mut events, budget(8));
+    assert!(matches!(
+        events.last(),
+        Some(ClientTransportEvent::Message {
+            lane: Lane::ReliableOrdered,
+            ..
+        })
+    ));
+    ClientTransport::try_send(&mut client, OutboundMessage::reliable_ordered(vec![5]), now)
+        .map_err(|e| e.error)?;
+    assert!(ordered.try_recv()?.dequeue().is_some());
+    ClientTransport::disconnect(&mut client, DisconnectReason::LocalClose(0));
+    assert!(ClientTransport::payload_limits(&client).is_none());
     Ok(())
 }

@@ -1,8 +1,7 @@
 //! Shared WebTransport six-lane stream-role & length-prefixed framing protocol (ADR-0003).
 //!
-//! Pure wire codecs live in [`reelback_core::transport_framing::wt`] and are shared
-//! byte-for-byte with `reelback-webtransport-web`. This module adds the async `wtransport`
-//! stream reader.
+//! The v2 wire codec lives in [reelback_core::transport_framing::wt]. This module
+//! adds the asynchronous stream reader for native WebTransport.
 
 use crate::ProtocolError;
 pub use reelback_core::transport_framing::wt::*;
@@ -39,6 +38,45 @@ pub async fn read_stream_frame(
 mod tests {
     use super::*;
     use crate::HandshakeResponse;
+
+    #[test]
+    fn v2_roles_fence_the_fixed_pool_and_receiver_report() -> Result<(), ProtocolError> {
+        assert_eq!(WT_PROTOCOL_VERSION, 2);
+        assert_eq!(
+            encode_handshake_request(3, 0x01020304, b"a")?,
+            [0, 0, 0, 9, 1, 0, 2, 3, 1, 2, 3, 4, 97]
+        );
+        assert_eq!(
+            encode_handshake_ok(3, 1)?,
+            [0, 0, 0, 8, 2, 0, 2, 3, 0, 0, 0, 1]
+        );
+        assert!(parse_stream_role(bulk_role_for_slot(4), 4).is_err());
+        assert!(parse_stream_role(STREAM_ROLE_GAMEPLAY, 5).is_err());
+        assert_eq!(
+            decode_handshake_request(&[0, 1, 2, 0, 0, 0, 1]),
+            Err(ProtocolError::UnsupportedVersion(1))
+        );
+        for size in MIN_BULK_STREAMS..=MAX_BULK_STREAMS {
+            let roles = (0..=u8::MAX)
+                .filter_map(|role| parse_stream_role(role, size).ok())
+                .collect::<Vec<_>>();
+            assert_eq!(roles.len(), usize::from(size) + 2);
+            assert_eq!(parse_stream_role(1, size)?, WtStreamRole::Ordered);
+            assert_eq!(parse_stream_role(6, size)?, WtStreamRole::Gameplay);
+            for i in 0..size {
+                assert_eq!(
+                    parse_stream_role(bulk_role_for_slot(i), size)?,
+                    WtStreamRole::Bulk(i)
+                );
+            }
+        }
+        assert_eq!(
+            decode_datagram(&encode_received_bytes(42))?,
+            DecodedWtDatagram::ReceivedBytes(42)
+        );
+        assert!(decode_datagram(&[DATAGRAM_TAG_RECEIVED_BYTES, 1]).is_err());
+        Ok(())
+    }
 
     #[test]
     fn acceptance_requires_nonzero_reliable_limit() {

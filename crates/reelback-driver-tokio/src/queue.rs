@@ -1,10 +1,15 @@
 //! Admission permits follow events through both the async channel and the poll backlog.
-use crate::{AsyncTransportLimits, DriverEvent, SharedSessionStats, validate_async_limits};
-use reelback_core::{
-    DisconnectReason, Lane, OutboundMessage, RejectedMessage, SendError, SessionId,
+use crate::{
+    AsyncTransportLimits, ClockAnchor, DriverEvent, SharedSessionStats, validate_async_limits,
 };
-use std::sync::{Arc, atomic::AtomicU64};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
+use reelback_core::{
+    DisconnectReason, InboundMessage, Lane, OutboundMessage, RejectedMessage, SendError, SessionId,
+};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, Ordering},
+};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc};
 
 /// RAII admission credit held until a staged event is emitted or discarded.
 pub struct InboundCredit {
@@ -20,13 +25,15 @@ pub type EventReceiver<H> = mpsc::Receiver<(DriverEvent<H>, InboundCredit)>;
 pub struct EventSender<H> {
     byte_limit: usize,
     tx: mpsc::Sender<(DriverEvent<H>, InboundCredit)>,
-    bytes: Arc<Semaphore>,
-    data: Arc<Semaphore>,
-    data_slots: Arc<Semaphore>,
+    unreliable_slots: Arc<Semaphore>,
+    unreliable_bytes: Arc<Semaphore>,
+    reliable_bytes: Arc<Semaphore>,
+    shared_reliable: Arc<Semaphore>,
+    reliable_slots: Arc<Semaphore>,
     control: Arc<Semaphore>,
     session_slot: Arc<Semaphore>,
-    /// Shared monotonic writer clock.
-    pub clock: Arc<AtomicU64>,
+    /// Shared monotonic I/O clock.
+    pub clock: Arc<ClockAnchor>,
 }
 
 /// Reserve both the poll backlog credit and the physical channel slot before HandshakeOk.
@@ -51,10 +58,12 @@ impl<H> Clone for EventSender<H> {
         Self {
             tx: self.tx.clone(),
             clock: self.clock.clone(),
-            bytes: self.bytes.clone(),
+            unreliable_slots: self.unreliable_slots.clone(),
+            unreliable_bytes: self.unreliable_bytes.clone(),
+            reliable_bytes: self.reliable_bytes.clone(),
             byte_limit: self.byte_limit,
-            data: self.data.clone(),
-            data_slots: self.data_slots.clone(),
+            shared_reliable: self.shared_reliable.clone(),
+            reliable_slots: self.reliable_slots.clone(),
             control: self.control.clone(),
             session_slot: self.session_slot.clone(),
         }
@@ -83,9 +92,11 @@ impl<H> EventSender<H> {
             Self {
                 tx,
                 byte_limit: config.max_inbound_bytes,
-                bytes: Arc::new(Semaphore::new(config.max_inbound_bytes)),
-                data: Arc::new(Semaphore::new(capacity)),
-                data_slots: Arc::new(Semaphore::new(capacity + config.max_sessions)),
+                unreliable_slots: Arc::new(Semaphore::new(capacity)),
+                unreliable_bytes: Arc::new(Semaphore::new(config.max_inbound_bytes)),
+                reliable_bytes: Arc::new(Semaphore::new(config.max_inbound_bytes)),
+                shared_reliable: Arc::new(Semaphore::new(capacity)),
+                reliable_slots: Arc::new(Semaphore::new(capacity + config.max_sessions)),
                 control: Arc::new(Semaphore::new(config.max_sessions.max(capacity))),
                 session_slot: Arc::new(Semaphore::new(0)),
                 clock: Arc::default(),
@@ -128,6 +139,27 @@ impl<H> EventSender<H> {
         })
     }
 
+    /// Admit a timestamped frame. Unreliable traffic never waits for host polling.
+    pub async fn receive(
+        &self,
+        msg: InboundMessage,
+        stats: &SharedSessionStats,
+    ) -> Result<(), SendError> {
+        let bytes = msg.payload.len();
+        let unreliable = msg.lane.is_unreliable();
+        match self.send(DriverEvent::Inbound(msg)).await {
+            Err(SendError::WouldBlock | SendError::TooLarge { .. }) if unreliable => {
+                stats.record_drop();
+                Ok(())
+            }
+            Ok(()) => {
+                stats.record_received(bytes);
+                Ok(())
+            }
+            Err(error) => Err(error),
+        }
+    }
+
     /// Backpressure data independently of handshake and terminal traffic.
     pub async fn send(&self, event: DriverEvent<H>) -> Result<(), SendError> {
         let (slot, bytes, data_slot) = if let DriverEvent::Inbound(msg) = &event {
@@ -137,21 +169,42 @@ impl<H> EventSender<H> {
                 return Err(SendError::TooLarge { actual, maximum });
             }
             let size = actual as u32;
+            if msg.lane.is_unreliable() {
+                let slot = self
+                    .unreliable_slots
+                    .clone()
+                    .try_acquire_owned()
+                    .map_err(|_| SendError::WouldBlock)?;
+                let bytes = self
+                    .unreliable_bytes
+                    .clone()
+                    .try_acquire_many_owned(size)
+                    .map_err(|_| SendError::WouldBlock)?;
+                let credit = InboundCredit {
+                    _slot: slot,
+                    _bytes: Some(bytes),
+                    _data_slot: None,
+                };
+                return self.tx.try_send((event, credit)).map_err(|err| match err {
+                    mpsc::error::TrySendError::Full(_) => SendError::WouldBlock,
+                    mpsc::error::TrySendError::Closed(_) => SendError::Closed,
+                });
+            }
             let slot = tokio::select! {
                 biased;
                 permit = self.session_slot.clone().acquire_owned() => permit,
-                permit = self.data.clone().acquire_owned() => permit,
+                permit = self.shared_reliable.clone().acquire_owned() => permit,
                 _ = self.tx.closed() => return Err(SendError::Closed),
             }
             .map_err(|_| SendError::Closed)?;
             // Even if session handles churn before the host polls, their staged credits
             // cannot consume any of the reserved physical control capacity.
             let data_slot = tokio::select! {
-                permit=self.data_slots.clone().acquire_owned()=>permit.map_err(|_|SendError::Closed)?,
+                permit=self.reliable_slots.clone().acquire_owned()=>permit.map_err(|_|SendError::Closed)?,
                 _=self.tx.closed()=>return Err(SendError::Closed),
             };
             let bytes = tokio::select! {
-                permit = self.bytes.clone().acquire_many_owned(size) => permit.map_err(|_| SendError::Closed)?,
+                permit = self.reliable_bytes.clone().acquire_many_owned(size) => permit.map_err(|_| SendError::Closed)?,
                 _ = self.tx.closed() => return Err(SendError::Closed),
             };
             (slot, Some(bytes), data_slot)
@@ -225,6 +278,98 @@ impl QueuedMessage {
             None
         } else {
             Some(self.message)
+        }
+    }
+}
+
+/// Single producer, single writer. Only pending snapshots can be superseded.
+#[derive(Default)]
+pub struct LatestSnapshotSlot {
+    slot: Mutex<Option<QueuedMessage>>,
+    closed: AtomicBool,
+    notify: Notify,
+}
+
+impl LatestSnapshotSlot {
+    /// Replace the pending snapshot or shed it under byte pressure.
+    pub fn replace_latest(
+        &self,
+        stats: &Arc<SharedSessionStats>,
+        backpressure_bytes: usize,
+        message: OutboundMessage,
+    ) -> Result<(), RejectedMessage> {
+        if self.is_closed() {
+            return Err(RejectedMessage {
+                message,
+                error: SendError::NotConnected,
+            });
+        }
+        if stats.drop_expired(&message) {
+            return Ok(());
+        }
+
+        let mut guard = self
+            .slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.is_closed() {
+            return Err(RejectedMessage {
+                message,
+                error: SendError::NotConnected,
+            });
+        }
+        // Release the previous reservation before charging the replacement.
+        if guard.take().is_some() {
+            stats.record_drop();
+        }
+        if stats.queued_bytes() >= backpressure_bytes {
+            stats.record_drop();
+            return Ok(());
+        }
+        let Ok(next) = QueuedMessage::reserve(stats, message) else {
+            stats.record_drop();
+            return Ok(());
+        };
+        *guard = Some(next);
+        drop(guard);
+        self.notify.notify_one();
+        Ok(())
+    }
+
+    /// Take an available snapshot without waiting.
+    pub fn try_take(&self) -> Option<QueuedMessage> {
+        self.slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+    }
+
+    /// Release the outstanding credit and wake the consumer.
+    pub fn close(&self) {
+        self.closed.store(true, Ordering::Release);
+        drop(self.try_take());
+        self.notify.notify_waiters();
+    }
+
+    /// Whether the slot has been closed.
+    pub fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
+    }
+
+    /// Wait for a snapshot or closure.
+    pub async fn recv_latest(&self) -> Option<QueuedMessage> {
+        loop {
+            // Register before checking either condition, including concurrent close.
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if let Some(message) = self.try_take() {
+                return Some(message);
+            }
+            if self.is_closed() {
+                return None;
+            }
+            notified.await;
         }
     }
 }

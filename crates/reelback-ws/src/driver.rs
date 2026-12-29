@@ -5,11 +5,9 @@
 //! `accept()` errors, unauthenticated slot exhaustion, queue-counter races, and leaked tasks
 //! on `Drop`.
 
-mod queue;
 #[cfg(test)]
 mod tests;
-use queue::LatestSnapshotSlot;
-use reelback_core::RttSmoother;
+
 use reelback_core::transport_framing::auth_close::{
     decode_auth_close_reason, encode_auth_close_reason,
 };
@@ -20,7 +18,8 @@ use reelback_driver_tokio::handshake::{
 };
 use reelback_driver_tokio::{
     AsyncDriverCore, AsyncSessionHandle, AsyncTransportLimits, ControlPermit, DriverEvent,
-    QueuedMessage, SharedSessionStats, delegate_transport_driver, validate_async_limits,
+    LatestSnapshotSlot, QueuedMessage, SharedSessionStats, delegate_transport_driver,
+    validate_async_limits,
 };
 use std::fmt;
 use std::net::SocketAddr;
@@ -30,8 +29,8 @@ use std::time::{Duration, Instant};
 use futures_util::{SinkExt, StreamExt};
 use reelback_core::{
     AuthHook, BulkCapability, DisconnectReason, InboundMessage, Lane, OutboundMessage,
-    PayloadLimits, PeerId, RejectedMessage, ReliabilityOwner, SendError, SessionId, Timestamp,
-    TransportCapabilities, UnreliableCapability,
+    PayloadLimits, PeerId, RejectedMessage, ReliabilityOwner, SessionId, TransportCapabilities,
+    UnreliableCapability,
 };
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpSocket;
@@ -90,11 +89,11 @@ pub struct WebSocketConfig {
     pub ws_backpressure_bytes: usize,
     /// Per-lane FIFO capacity per session. Fast snapshots have a separate single slot.
     pub per_lane_queue_capacity: usize,
-    /// Shared inbound event queue capacity.
+    /// Inbound slots per reliability class shared across sessions.
     pub inbound_event_capacity: usize,
     /// Maximum concurrent authenticated sessions on a server listener.
     pub max_sessions: usize,
-    /// Payload bytes shared by the inbound channel and staged events (default 16 MiB).
+    /// Payload bytes per reliability class across queued and staged events (default 16 MiB each).
     /// Control events have separate slot credits and consume no payload bytes.
     pub max_inbound_bytes: usize,
     /// Total payload bytes queued across all lanes of one session (default 4 MiB).
@@ -290,6 +289,44 @@ impl WebSocketServerDriver {
         rt: &Handle,
     ) -> Result<Self, WebSocketError> {
         config.validate()?;
+        let admission =
+            ServerAdmission::start(auth, config.max_sessions).map_err(WebSocketError::Io)?;
+        Self::bind_inner(bind_addr, config, rt, admission)
+    }
+
+    /// Bind with a shared synchronous callback, permitting up to 16 parallel logins.
+    pub fn bind_concurrent(
+        bind_addr: SocketAddr,
+        config: WebSocketConfig,
+        auth: impl Fn(&[u8]) -> Result<PeerId, u16> + Send + Sync + 'static,
+        rt: &Handle,
+    ) -> Result<Self, WebSocketError> {
+        config.validate()?;
+        let admission =
+            ServerAdmission::concurrent(auth, config.max_sessions).map_err(WebSocketError::Io)?;
+        Self::bind_inner(bind_addr, config, rt, admission)
+    }
+
+    /// Bind with two-phase authentication driven by the host through ServerTransport.
+    pub fn bind_deferred_auth(
+        bind_addr: SocketAddr,
+        config: WebSocketConfig,
+        rt: &Handle,
+    ) -> Result<Self, WebSocketError> {
+        config.validate()?;
+        let (admission, channel) =
+            ServerAdmission::deferred(config.max_sessions).map_err(WebSocketError::Io)?;
+        let mut driver = Self::bind_inner(bind_addr, config, rt, admission)?;
+        driver.core.set_deferred_auth(channel);
+        Ok(driver)
+    }
+
+    fn bind_inner(
+        bind_addr: SocketAddr,
+        config: WebSocketConfig,
+        rt: &Handle,
+        mut admission: ServerAdmission,
+    ) -> Result<Self, WebSocketError> {
         let _enter = rt.enter();
         let socket = match bind_addr {
             SocketAddr::V4(_) => TcpSocket::new_v4(),
@@ -307,8 +344,6 @@ impl WebSocketServerDriver {
         let (mut core, event_tx) = AsyncDriverCore::channel(config.async_limits())
             .map_err(WebSocketError::InvalidConfig)?;
         let mut shutdown_rx = core.shutdown_receiver();
-        let mut admission =
-            ServerAdmission::start(auth, config.max_sessions).map_err(WebSocketError::Io)?;
         let accept_task = rt.spawn(async move {
             loop {
                 let accept_res = tokio::select! {
@@ -358,6 +393,7 @@ impl WebSocketServerDriver {
     }
 }
 
+reelback_driver_tokio::delegate_endpoints!(WebSocketClientDriver, WebSocketServerDriver);
 delegate_transport_driver!(WebSocketServerDriver, core);
 delegate_transport_driver!(WebSocketClientDriver, core);
 /// Native `ws://` / `wss://` client implementing [`reelback_core::TransportDriver`] (`ReliableFallback`).
@@ -839,16 +875,14 @@ fn decode_ws_close_code(frame: Option<CloseFrame>, accept_auth_reject: bool) -> 
 #[derive(Default)]
 struct PingState {
     pending: Option<(u64, Instant)>,
-    rtt: RttSmoother,
+    sent_bytes: u64,
 }
 
 impl PingState {
     fn pong(&mut self, seq: u64, now: Instant) -> Option<Duration> {
         let (_, sent) = self.pending.filter(|(expected, _)| *expected == seq)?;
         self.pending = None;
-        let elapsed = now.saturating_duration_since(sent);
-        let micros = u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX - 1);
-        Some(Duration::from_micros(self.rtt.observe(micros)))
+        Some(now.saturating_duration_since(sent))
     }
 }
 
@@ -926,6 +960,8 @@ async fn run_active_ws_session<S>(
         config.max_outbound_bytes_per_session,
         event_tx.clock.clone(),
     ));
+    // TCP delivers an ordered byte stream. Link-level loss is hidden.
+    stats.store_loss(0, 0, 0);
     let snapshot_slot = Arc::new(LatestSnapshotSlot::default());
     let (lane0_tx, lane0_rx) = mpsc::channel::<QueuedMessage>(config.per_lane_queue_capacity);
     let (lane1_tx, lane1_rx) = mpsc::channel::<QueuedMessage>(config.per_lane_queue_capacity);
@@ -993,7 +1029,11 @@ async fn run_active_ws_session<S>(
                     _ = ping_ticker.tick() => {
                         let seq = ping_seq;
                         ping_seq = ping_seq.wrapping_add(1);
-                        ping_state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).pending = Some((seq, Instant::now()));
+                        let mut probe = ping_state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                        // Keep the outstanding byte watermark when RTT exceeds a tick.
+                        if probe.pending.is_some_and(|(_,sent)|sent.elapsed()<idle_limit) {continue;}
+                        probe.pending = Some((seq, Instant::now()));
+                        probe.sent_bytes = st.sent_bytes();
                         (Message::Ping(seq.to_le_bytes().to_vec().into()), 0)
                     }
                     // After all senders drop, keep the sink alive for the coordinator's Close.
@@ -1027,6 +1067,7 @@ async fn run_active_ws_session<S>(
                         Ok(item) => item,
                         Err(_) => return (DisconnectReason::TimedOut, false),
                     };
+                    let received_at = ev_tx.clock.now();
                     match inbound {
                         Some(Ok(Message::Binary(raw))) => {
                             match decode_data_frame(
@@ -1038,14 +1079,10 @@ async fn run_active_ws_session<S>(
                                     let inbound_msg = InboundMessage {
                                         session: session_id,
                                         lane: frame.lane,
-                                        received_at: Timestamp::ZERO,
+                                        received_at,
                                         payload: raw.slice_ref(frame.payload).into(),
                                     };
-                                    if ev_tx
-                                        .send(InternalEvent::Inbound(inbound_msg))
-                                        .await
-                                        .is_err()
-                                    {
+                                    if ev_tx.receive(inbound_msg, &st).await.is_err() {
                                         return (DisconnectReason::LocalClose(0), false);
                                     }
                                 }
@@ -1065,6 +1102,7 @@ async fn run_active_ws_session<S>(
                                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                                 if let Some(rtt) = guard.pong(rx_seq, Instant::now()) {
                                     st.store_rtt(rtt);
+                                    st.confirm_delivery(guard.sent_bytes, true);
                                 }
                             }
                         }

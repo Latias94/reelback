@@ -134,7 +134,7 @@ async fn admission_survives_staging_and_keeps_sibling_and_control_capacity() {
 }
 #[test]
 fn credits_survive_failure_and_release_on_drop_or_dequeue() {
-    let clock = Arc::new(AtomicU64::default());
+    let clock = Arc::new(ClockAnchor::default());
     let stats = Arc::new(SharedSessionStats::new(4, clock.clone()));
     let reserve = || {
         QueuedMessage::reserve(
@@ -149,10 +149,10 @@ fn credits_survive_failure_and_release_on_drop_or_dequeue() {
         4
     );
     drop(queued);
-    clock.store(4, Ordering::Release);
+    clock.advance(Timestamp(4));
     assert!(reserve().unwrap().dequeue().is_some());
     let queued = reserve().unwrap();
-    clock.store(5, Ordering::Release);
+    clock.advance(Timestamp(5));
     assert!(queued.dequeue().is_none());
     stats.record_sent(3);
     stats.record_received(7);
@@ -419,4 +419,183 @@ async fn listener_limits_handshakes_and_authenticated_sessions_independently() {
     drop((active, refused, full, pending));
     assert_eq!(server.available_handshakes(), capacity);
     assert_eq!(server.available_sessions(), 1);
+}
+
+#[tokio::test]
+async fn flood_cannot_take_reliable_slots_or_bytes_and_flush_never_receives() {
+    for unreliable in [Lane::UnreliableFast, Lane::UnreliableLatest] {
+        for bytes in [1, 64] {
+            let (mut core, tx) = AsyncDriverCore::<Handle>::channel(config()).unwrap();
+            let tx = tx.for_session();
+            let (event, _writer) = ready(A, &tx, Arc::default());
+            tx.send(event).await.unwrap();
+            let initial = tx.clock.now();
+            core.flush(Timestamp(100_000_000));
+            assert_eq!(core.active_session_count(), 0);
+            let mut events = Vec::new();
+            let _ = core.poll(Timestamp::ZERO, &mut events, PollBudget::default());
+            events.clear();
+            let stats = core.handle(A).unwrap().stats().clone();
+            let arrival = tx.clock.now();
+            assert!(arrival >= initial && arrival >= Timestamp(100_000_000));
+            let frame = |lane, n| InboundMessage {
+                session: A,
+                lane,
+                received_at: arrival,
+                payload: vec![9; n].into(),
+            };
+            let flood = async {
+                for _ in 0..32 {
+                    tx.receive(frame(unreliable, bytes), &stats).await.unwrap();
+                }
+                for lane in [Lane::ReliableOrdered, Lane::ReliableOrderedGameplay] {
+                    tx.receive(frame(lane, 32), &stats).await.unwrap();
+                }
+            };
+            tokio::time::timeout(Duration::from_secs(1), flood)
+                .await
+                .unwrap();
+            let later = Timestamp(arrival.as_micros() + 1_000_000);
+            tx.send(DriverEvent::Disconnected {
+                session: A,
+                reason: DisconnectReason::RemoteClose(4),
+            })
+            .await
+            .unwrap();
+            core.flush(later);
+            assert_eq!(core.active_session_count(), 1);
+            let telemetry = core.telemetry(A, later).unwrap();
+            assert_eq!(telemetry.application_drops, 31);
+            assert_eq!(telemetry.rx_bytes, (64 + bytes) as u64);
+            let _ = core.poll(later, &mut events, PollBudget::default());
+            let lanes = events
+                .iter()
+                .filter_map(|e| {
+                    if let TransportEvent::Message(m) = e {
+                        assert_eq!(m.received_at, arrival);
+                        Some(m.lane)
+                    } else {
+                        None
+                    }
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(
+                lanes,
+                [
+                    unreliable,
+                    Lane::ReliableOrdered,
+                    Lane::ReliableOrderedGameplay
+                ]
+            );
+            assert_eq!(core.active_session_count(), 0);
+        }
+    }
+}
+
+#[tokio::test]
+async fn fast_login_finishes_while_slow_hook_is_parked() {
+    let (release, gate) = std::sync::mpsc::channel();
+    let gate = std::sync::Mutex::new(gate);
+    let started = Arc::new(tokio::sync::Notify::new());
+    let signal = started.clone();
+    let auth = AuthExecutor::start_concurrent(
+        move |payload| {
+            if payload == b"slow" {
+                signal.notify_one();
+                gate.lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(5))
+                    .map_err(|_| 503u16)?;
+                Ok(PeerId(10))
+            } else {
+                Ok(PeerId(11))
+            }
+        },
+        2,
+    )
+    .unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(4);
+    let worker = auth.clone();
+    let slow = tokio::spawn(async move { worker.authenticate(b"slow".to_vec(), deadline).await });
+    tokio::time::timeout(Duration::from_secs(2), started.notified())
+        .await
+        .unwrap();
+    assert_eq!(
+        auth.authenticate(b"fast".to_vec(), deadline).await,
+        Ok(PeerId(11))
+    );
+    assert!(!slow.is_finished());
+    release.send(()).unwrap();
+    assert_eq!(slow.await.unwrap(), Ok(PeerId(10)));
+}
+
+#[tokio::test]
+async fn deferred_auth_cancellation_reclaims_capacity_and_fences_stale_decisions() {
+    let (mut admission, channel) = ServerAdmission::deferred(1).unwrap();
+    let (mut core, _tx) = AsyncDriverCore::<Handle>::channel(config()).unwrap();
+    core.set_deferred_auth(channel);
+    let mut requests = Vec::new();
+    let mut stale = None;
+    for i in 0..20 {
+        let pending = admission.try_begin().unwrap();
+        let mut shutdown = core.shutdown_receiver();
+        let auth = pending.authenticate(
+            vec![i],
+            Instant::now() + Duration::from_secs(5),
+            &mut shutdown,
+        );
+        tokio::pin!(auth);
+        tokio::select! {biased; _=&mut auth=>panic!("decision missing"), _=std::future::ready(())=>{}}
+        core.poll_auth_requests(&mut requests);
+        let request = requests.pop().unwrap();
+        assert_eq!(request.payload.as_ref(), &[i]);
+        if let Some(id) = stale {
+            core.complete_auth(id, Ok(PeerId(99)));
+        }
+        stale = Some(request.id);
+        if i == 19 {
+            core.complete_auth(request.id, Err(403));
+            assert!(matches!(auth.await, Ok(Err(AdmissionRejection::Auth(403)))));
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn clock_anchors_at_first_host_sample_or_tracks_earlier_io() {
+    let anchored = ClockAnchor::default();
+    let early = ClockAnchor::default();
+    tokio::time::advance(Duration::from_secs(3)).await;
+    assert_eq!(early.now(), Timestamp(3_000_000));
+    anchored.advance(Timestamp(12));
+    early.advance(Timestamp(12));
+    tokio::time::advance(Duration::from_micros(500)).await;
+    assert_eq!(early.now(), Timestamp(3_000_500));
+    assert_eq!(anchored.now(), Timestamp(512));
+    anchored.advance(Timestamp(900));
+    anchored.advance(Timestamp(1));
+    assert_eq!(anchored.now(), Timestamp(900));
+}
+
+#[test]
+fn native_path_reports_loss_jitter_delay_and_receiver_confirmed_bytes() {
+    let stats = SharedSessionStats::new(4096, Arc::default());
+    stats.store_path(Duration::from_millis(8), Duration::from_millis(6), 12000);
+    stats.store_loss(3, 200, 2);
+    stats.record_sent(80);
+    stats.confirm_delivery(100, false);
+    assert!(
+        stats
+            .snapshot_telemetry(Timestamp::ZERO)
+            .acked_bandwidth_bps
+            .is_none()
+    );
+    stats.confirm_delivery(80, false);
+    let tel = stats.snapshot_telemetry(Timestamp::ZERO);
+    assert_eq!(tel.estimated_bandwidth_bps, Some(12_000_000));
+    assert!(tel.acked_bandwidth_bps.is_some_and(|bps| bps > 0));
+    assert_eq!(tel.max_consecutive_lost_run, 2);
+    assert_eq!(tel.packet_loss_ppm, Some(15_000));
+    assert_eq!(tel.queue_delay_us, Some(2000));
+    assert_eq!(tel.jitter_us, Some(4000));
+    assert!(tel.lanes.iter().all(|l| l.software_retransmits == 0));
 }

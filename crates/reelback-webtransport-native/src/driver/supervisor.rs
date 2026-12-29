@@ -2,9 +2,9 @@
 use super::*;
 use crate::{
     DATAGRAM_TAG_PING, DATAGRAM_TAG_PONG, DecodedDatagram, FRAME_TAG_HANDSHAKE_REJECT,
-    HandshakeResponse, decode_datagram, decode_handshake_response, encode_handshake_reject,
-    encode_keepalive_datagram, encode_lane_datagram, encode_stream_frame, stream_data_lane,
-    stream_data_tag,
+    HandshakeResponse, WtStreamRole, decode_datagram, decode_handshake_response,
+    encode_handshake_reject, encode_keepalive_datagram, encode_lane_datagram,
+    encode_received_bytes, encode_stream_frame, stream_data_lane, stream_data_tag,
 };
 use tokio::sync::oneshot;
 use wtransport::error::{ConnectionError, StreamReadError, StreamReadExactError};
@@ -52,12 +52,12 @@ pub(super) async fn run_active_session(
     config: WebTransportConfig,
     max_reliable_message: usize,
     ordered_stream: (SendStream, RecvStream),
+    gameplay_stream: (SendStream, RecvStream),
     bulk_streams: Vec<(SendStream, RecvStream)>,
     session_permit: Option<OwnedSemaphorePermit>,
     mut shutdown_rx: watch::Receiver<bool>,
     event_tx: EventSender,
     rt: Handle,
-    reject_extra_peer_streams: bool,
 ) {
     let mut limits =
         current_payload_limits(&conn, max_reliable_message, config.preferred_bulk_chunk, 1);
@@ -76,9 +76,11 @@ pub(super) async fn run_active_session(
         config.max_outbound_bytes_per_session,
         event_tx.clock.clone(),
     ));
-    stats.store_rtt(conn.rtt());
+    sample_path(&conn, &stats);
 
     let (lane0_tx, mut lane0_rx) = mpsc::channel::<QueuedMessage>(config.per_lane_queue_capacity);
+    let snapshots = Arc::new(LatestSnapshotSlot::default());
+    let (gameplay_tx, gameplay_rx) = mpsc::channel(config.per_lane_queue_capacity);
     let (lane2_tx, lane2_rx) = mpsc::channel::<QueuedMessage>(config.per_lane_queue_capacity);
     let (close_tx, mut close_rx) = mpsc::channel::<DisconnectReason>(4);
 
@@ -96,13 +98,20 @@ pub(super) async fn run_active_session(
 
     // Dropping a QUIC sender emits FIN. Keep both roles' reliable writers alive
     // until the supervisor sends the application close or ordered rejection.
-    let _stream_guards = (lane2_tx.clone(), bulk_slot_txs.clone());
+    let _stream_guards = (
+        lane0_tx.clone(),
+        lane2_tx.clone(),
+        gameplay_tx.clone(),
+        bulk_slot_txs.clone(),
+    );
     let handle = SessionHandle {
         peer_id,
         lane0_tx,
         bulk_slot_txs,
         bulk_rr_low: AtomicUsize::new(0),
         lane2_tx,
+        gameplay_tx,
+        snapshots: snapshots.clone(),
         close_tx,
         capabilities: caps,
         preferred_bulk_chunk: config.preferred_bulk_chunk,
@@ -114,95 +123,9 @@ pub(super) async fn run_active_session(
         limits,
     });
 
-    // `JoinSet` automatically aborts EVERY spawned child task on Drop (zero leaks on cancel!).
-    let mut sub_tasks: JoinSet<DisconnectReason> = JoinSet::new();
-
-    let accept_auth_reject = !reject_extra_peer_streams;
-
-    // 1. Unreliable datagram sender task.
-    {
-        let c = Arc::clone(&conn);
-        let st = Arc::clone(&stats);
-        let mtu = mtu.clone();
-        let ev_tx = event_tx.clone();
-        sub_tasks.spawn_on(
-            async move {
-                while let Some(queued) = lane0_rx.recv().await {
-                    let Some(msg) = queued.dequeue() else {
-                        continue;
-                    };
-                    let len = msg.payload.len();
-                    let Some(wire) = encode_lane_datagram(msg.lane, &msg.payload) else {
-                        return DisconnectReason::TransportFault(11);
-                    };
-                    let send_res = c.send_datagram(wire);
-                    if send_res.is_ok() {
-                        st.record_sent(len);
-                    } else {
-                        st.record_drop();
-                        if publish_mtu(&mtu, &c, &ev_tx, session_id).await.is_err() {
-                            return DisconnectReason::LocalClose(0);
-                        }
-                    }
-                }
-                DisconnectReason::LocalClose(0)
-            },
-            &rt,
-        );
-    }
-
-    // 2. Unreliable datagram receiver + dynamic MTU / RTT telemetry observer.
-    {
-        let c = Arc::clone(&conn);
-        let ev_tx = event_tx.clone();
-        let st = Arc::clone(&stats);
-        let mtu = mtu.clone();
-        sub_tasks.spawn_on(
-            async move {
-                loop {
-                    let dgram = match c.receive_datagram().await {
-                        Ok(dgram) => dgram,
-                        Err(err) => return map_connection_error(err, accept_auth_reject),
-                    };
-                    st.store_rtt(c.rtt());
-                    if publish_mtu(&mtu, &c, &ev_tx, session_id).await.is_err() {
-                        return DisconnectReason::LocalClose(0);
-                    }
-                    match decode_datagram(dgram.payload().as_ref()) {
-                        Ok(DecodedDatagram::Data(lane, bytes)) => {
-                            if bytes.len() > config.max_inbound_bytes {
-                                st.record_drop();
-                                continue;
-                            }
-                            if ev_tx
-                                .send(InternalEvent::Inbound(InboundMessage {
-                                    session: session_id,
-                                    lane,
-                                    payload: dgram.payload().slice_ref(bytes).into(),
-                                    received_at: Timestamp::ZERO,
-                                }))
-                                .await
-                                .is_err()
-                            {
-                                return DisconnectReason::LocalClose(0);
-                            }
-                        }
-                        Ok(DecodedDatagram::Ping(seq)) => {
-                            let pong = encode_keepalive_datagram(DATAGRAM_TAG_PONG, seq);
-                            let _ = c.send_datagram(pong.as_slice());
-                        }
-                        Ok(DecodedDatagram::Pong(_)) | Err(_) => {}
-                    }
-                }
-            },
-            &rt,
-        );
-    }
-
-    // One reader and one writer per negotiated stream. Every exit is terminal.
-    // Only the server's ordered stream may carry a terminal rejection. Keep the
-    // control path independent of the bounded application queue, even on driver drop.
-    let (auth_reject, ordered_control) = if reject_extra_peer_streams {
+    let accept_auth_reject = peer_id.is_none();
+    // Only the ordered stream carries post-connect rejection frames.
+    let (auth_reject, ordered_control) = if peer_id.is_some() {
         let (auth_reject_tx, auth_reject_rx) = oneshot::channel::<u16>();
         let (auth_reject_flushed_tx, auth_reject_flushed_rx) = oneshot::channel();
         (
@@ -212,87 +135,150 @@ pub(super) async fn run_active_session(
     } else {
         (None, None)
     };
-    let ordered = std::iter::once((
-        ordered_stream,
-        lane2_rx,
-        Lane::ReliableOrdered,
-        ordered_control,
-    ));
+    let dedicated = [
+        (
+            ordered_stream,
+            lane2_rx,
+            WtStreamRole::Ordered,
+            ordered_control,
+        ),
+        (gameplay_stream, gameplay_rx, WtStreamRole::Gameplay, None),
+    ];
     let bulk = bulk_streams
         .into_iter()
         .zip(bulk_slot_rxs)
-        .map(|(pair, rx)| (pair, rx, Lane::ReliableBulk, None));
-    for ((send, recv), rx, lane, control) in ordered.chain(bulk) {
-        sub_tasks.spawn_on(
-            write_reliable(
-                send,
-                rx,
-                stats.clone(),
-                max_reliable_message,
-                config.reliable_write_timeout,
-                control,
-            ),
-            &rt,
-        );
-        sub_tasks.spawn_on(
-            read_reliable(
-                recv,
-                event_tx.clone(),
-                session_id,
-                lane,
-                max_reliable_message,
-                accept_auth_reject,
-            ),
-            &rt,
-        );
+        .zip(0u8..)
+        .map(|((pair, rx), slot)| (pair, rx, WtStreamRole::Bulk(slot), None));
+    let mut readers = Vec::with_capacity(pool_len + 2);
+    let mut writers = Vec::with_capacity(pool_len + 2);
+    for ((send, recv), rx, role, control) in dedicated.into_iter().chain(bulk) {
+        writers.push(write_reliable(
+            send,
+            rx,
+            stats.clone(),
+            max_reliable_message,
+            config.reliable_write_timeout,
+            control,
+        ));
+        readers.push(read_reliable(
+            recv,
+            event_tx.clone(),
+            session_id,
+            role,
+            max_reliable_message,
+            accept_auth_reject,
+            stats.clone(),
+        ));
     }
 
-    // Keepalive ping & periodic RTT/MTU sampler (keeps MTU fresh even for outbound-only peers).
-    {
-        let c = Arc::clone(&conn);
-        let st = Arc::clone(&stats);
-        let mtu = mtu.clone();
-        let ev_tx = event_tx.clone();
-        let interval_ms = config.keepalive_interval_ms.max(250);
-        sub_tasks.spawn_on(
-            async move {
-                let mut seq: u64 = 1;
-                let mut ticker = tokio::time::interval(Duration::from_millis(interval_ms));
+    // The handshake task becomes RX and supervises exactly one abort-on-drop TX task.
+    // Each stream future lives for the entire select, including partial frame progress.
+    let mut tx_task = JoinSet::new();
+    let c = conn.clone();
+    let st = stats.clone();
+    let events = event_tx.clone();
+    let snapshots_guard = snapshots.clone();
+    tx_task.spawn_on(
+        async move {
+            let datagrams = async {
+                loop {
+                    let queued = tokio::select! {
+                        msg = lane0_rx.recv() => msg,
+                        msg = tokio::task::coop::cooperative(snapshots.recv_latest()) => msg,
+                    };
+                    let Some(queued) = queued else {
+                        return DisconnectReason::LocalClose(0);
+                    };
+                    let Some(msg) = queued.dequeue() else {
+                        continue;
+                    };
+                    let Some(wire) = encode_lane_datagram(msg.lane, &msg.payload) else {
+                        return DisconnectReason::TransportFault(11);
+                    };
+                    // Quinn may evict an older input to make room. Shed replaceable
+                    // snapshots before submitting them when the native buffer is full.
+                    if msg.is_replaceable()
+                        && c.quic_connection().datagram_send_buffer_space()
+                            < wire.len().saturating_add(8)
+                    {
+                        st.record_drop();
+                        continue;
+                    }
+                    if c.send_datagram(wire).is_ok() {
+                        st.record_sent(msg.payload.len());
+                    } else {
+                        st.record_drop();
+                        if publish_mtu(&mtu, &c, &events, session_id).await.is_err() {
+                            return DisconnectReason::LocalClose(0);
+                        }
+                    }
+                }
+            };
+            let sampler = async {
+                let mut seq = 0_u64;
+                let mut ticker =
+                    tokio::time::interval(Duration::from_millis(config.keepalive_interval_ms));
+                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                 loop {
                     ticker.tick().await;
-                    st.store_rtt(c.rtt());
-                    if publish_mtu(&mtu, &c, &ev_tx, session_id).await.is_err() {
+                    sample_path(&c, &st);
+                    seq = seq.wrapping_add(1);
+                    let _ = c.send_datagram(
+                        encode_keepalive_datagram(DATAGRAM_TAG_PING, seq).as_slice(),
+                    );
+                    let _ = c.send_datagram(encode_received_bytes(st.received_bytes()).as_slice());
+                    if publish_mtu(&mtu, &c, &events, session_id).await.is_err() {
                         return DisconnectReason::LocalClose(0);
                     }
-                    let ping = encode_keepalive_datagram(DATAGRAM_TAG_PING, seq);
-                    seq = seq.wrapping_add(1);
-                    let _ = c.send_datagram(ping.as_slice());
                 }
-            },
-            &rt,
-        );
-    }
+            };
+            tokio::select! {
+                reason = multiplex(writers) => reason,
+                reason = datagrams => reason,
+                reason = sampler => reason,
+            }
+        },
+        &rt,
+    );
 
-    // Server-side anti-stream-spam guard (closes peer trying to open streams beyond fixed pool;
-    // binds full `Result` so closing connection exits cleanly without `select!` panic).
-    if reject_extra_peer_streams {
-        let c = Arc::clone(&conn);
-        sub_tasks.spawn_on(
-            async move {
-                tokio::select! {
-                    res = c.accept_bi() => match res {
-                        Ok(_) => DisconnectReason::TransportFault(14),
-                        Err(err) => map_connection_error(err, false),
-                    },
-                    res = c.accept_uni() => match res {
-                        Ok(_) => DisconnectReason::TransportFault(15),
-                        Err(err) => map_connection_error(err, false),
-                    },
+    let datagrams = async {
+        loop {
+            let dgram = match conn.receive_datagram().await {
+                Ok(dgram) => dgram,
+                Err(err) => return map_connection_error(err, accept_auth_reject),
+            };
+            let received_at = event_tx.clock.now();
+            match decode_datagram(dgram.payload().as_ref()) {
+                Ok(DecodedDatagram::Data(lane, bytes)) => {
+                    let msg = InboundMessage {
+                        session: session_id,
+                        lane,
+                        received_at,
+                        payload: dgram.payload().slice_ref(bytes).into(),
+                    };
+                    if event_tx.receive(msg, &stats).await.is_err() {
+                        return DisconnectReason::LocalClose(0);
+                    }
                 }
-            },
-            &rt,
-        );
-    }
+                Ok(DecodedDatagram::Ping(seq)) => {
+                    let pong = encode_keepalive_datagram(DATAGRAM_TAG_PONG, seq);
+                    let _ = conn.send_datagram(pong.as_slice());
+                }
+                Ok(DecodedDatagram::ReceivedBytes(bytes)) => stats.confirm_delivery(bytes, false),
+                Ok(DecodedDatagram::Pong(_)) | Err(_) => {}
+            }
+            tokio::task::consume_budget().await;
+        }
+    };
+    let receive = async {
+        tokio::select! {
+            reason = multiplex(readers) => reason,
+            reason = datagrams => reason,
+            result = conn.accept_bi() => result.map_or_else(|err|map_connection_error(err,accept_auth_reject), |_| DisconnectReason::TransportFault(14)),
+            result = conn.accept_uni() => result.map_or_else(|err|map_connection_error(err,accept_auth_reject), |_| DisconnectReason::TransportFault(15)),
+        }
+    };
+    tokio::pin!(receive);
 
     // Wait for local disconnect, driver shutdown (`watch`), channel drop (`None`), or remote close.
     let connection_close =
@@ -300,7 +286,8 @@ pub(super) async fn run_active_session(
     let disconnect_reason = tokio::select! {
         biased;
         reason = local_close(&mut close_rx, &mut shutdown_rx) => reason,
-        done = sub_tasks.join_next() => {
+        reason = &mut receive => resolve_lane_exit(reason,connection_close()).await,
+        done = tx_task.join_next() => {
             // A driver drop can wake a lane between polling local_close and join_next.
             if let Ok(explicit) = close_rx.try_recv() {
                 explicit
@@ -330,10 +317,40 @@ pub(super) async fn run_active_session(
         }
         DisconnectReason::TimedOut => conn_guard.close_now(17, b"session ended"),
     }
-    sub_tasks.shutdown().await;
+    tx_task.shutdown().await;
+    snapshots_guard.close();
     event_tx
         .finish_session(session_permit, session_id, disconnect_reason)
         .await;
+}
+
+fn sample_path(conn: &Connection, stats: &SharedSessionStats) {
+    let path = conn.quic_connection().stats().path;
+    stats.store_path(conn.rtt(), path.min_rtt, path.cwnd);
+    stats.store_loss(
+        path.lost_packets,
+        path.sent_packets.saturating_sub(path.sent_plpmtud_probes),
+        0,
+    );
+}
+
+// At most six pinned futures. Rotate the first poll so one busy stream cannot
+// consume every cooperative budget. Never cancel an incomplete read or write.
+async fn multiplex<F: Future<Output = DisconnectReason>>(streams: Vec<F>) -> DisconnectReason {
+    let mut streams = streams.into_iter().map(Box::pin).collect::<Vec<_>>();
+    std::future::poll_fn(|cx| {
+        for stream in &mut streams {
+            let result = stream.as_mut().poll(cx);
+            if result.is_ready() {
+                return result;
+            }
+        }
+        if !streams.is_empty() {
+            streams.rotate_left(1);
+        }
+        std::task::Poll::Pending
+    })
+    .await
 }
 
 fn specificity(reason: DisconnectReason) -> u8 {
@@ -465,6 +482,7 @@ pub(super) async fn write_data_frames(
             }
         }
         stats.record_sent(msg.payload.len());
+        tokio::task::yield_now().await;
     }
 }
 
@@ -497,9 +515,10 @@ async fn read_reliable(
     mut stream: RecvStream,
     tx: EventSender,
     session: SessionId,
-    lane: Lane,
+    role: WtStreamRole,
     max_payload: usize,
     accept_auth_reject: bool,
+    stats: Arc<SharedSessionStats>,
 ) -> DisconnectReason {
     loop {
         let mut len_buf = [0u8; 4];
@@ -519,7 +538,7 @@ async fn read_reliable(
         let (lane, payload) = match read_frame_body(
             &mut stream,
             total_body,
-            lane,
+            role,
             max_payload,
             accept_auth_reject,
         )
@@ -528,36 +547,38 @@ async fn read_reliable(
             Ok(payload) => payload,
             Err(reason) => return reason,
         };
+        let received_at = tx.clock.now();
         let msg = InboundMessage {
             session,
             lane,
             payload: payload.into(),
-            received_at: Timestamp::ZERO,
+            received_at,
         };
-        if tx.send(InternalEvent::Inbound(msg)).await.is_err() {
+        if tx.receive(msg, &stats).await.is_err() {
             return DisconnectReason::LocalClose(0);
         }
+        tokio::task::yield_now().await;
     }
 }
 
 async fn read_frame_body(
     mut stream: impl tokio::io::AsyncRead + Unpin,
     total_body: usize,
-    lane: Lane,
+    role: WtStreamRole,
     max_payload: usize,
     accept_auth_reject: bool,
 ) -> Result<(Lane, Vec<u8>), DisconnectReason> {
     use tokio::io::AsyncReadExt;
     let fault = DisconnectReason::TransportFault(11);
     let payload_len = total_body.checked_sub(1).ok_or(fault)?;
-    let can_reject = lane == Lane::ReliableOrdered
+    let can_reject = role == WtStreamRole::Ordered
         && accept_auth_reject
         && (2..=2 + crate::protocol::MAX_REASON_BYTES).contains(&payload_len);
     if payload_len > max_payload && !can_reject {
         return Err(fault);
     }
     let tag = stream.read_u8().await.map_err(|_| fault)?;
-    let semantic = stream_data_lane(lane, tag);
+    let semantic = stream_data_lane(role, tag);
     if !(tag == FRAME_TAG_HANDSHAKE_REJECT && can_reject)
         && (semantic.is_none() || payload_len > max_payload)
     {
@@ -585,6 +606,46 @@ mod tests {
     use std::future::{pending, ready};
 
     #[tokio::test]
+    async fn blocked_control_writer_cannot_stall_gameplay() -> Result<(), Box<dyn std::error::Error>>
+    {
+        use tokio::io::AsyncReadExt;
+        let stats = Arc::new(SharedSessionStats::new(1024, Arc::default()));
+        let (control, mut blocked) = tokio::io::duplex(1);
+        let (game, mut peer) = tokio::io::duplex(64);
+        let mut writers = Vec::new();
+        let mut guards = Vec::new();
+        for (socket, message) in [
+            (control, OutboundMessage::reliable_ordered(vec![1; 32])),
+            (game, OutboundMessage::reliable_gameplay(vec![42])),
+        ] {
+            let (tx, rx) = mpsc::channel(1);
+            let queued = QueuedMessage::reserve(&stats, message).map_err(|e| e.error)?;
+            tx.try_send(queued).map_err(|_| "queue closed")?;
+            guards.push(tx);
+            writers.push(write_data_frames(
+                socket,
+                rx,
+                stats.clone(),
+                64,
+                Duration::from_secs(2),
+                None,
+            ));
+        }
+        let read = async {
+            let _prefix = blocked.read_u8().await?;
+            let mut wire = [0; 6];
+            peer.read_exact(&mut wire).await?;
+            Ok::<_, std::io::Error>(wire)
+        };
+        tokio::select! {
+            _ = multiplex(writers) => return Err("writer exited before gameplay arrived".into()),
+            wire = read => assert_eq!(wire?,[0,0,0,2,crate::FRAME_TAG_DATA,42]),
+        }
+        assert_eq!(stats.sent_bytes(), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn six_lanes_share_existing_stream_roles_and_datagrams()
     -> Result<(), crate::ProtocolError> {
         let malformed = crate::ProtocolError::MalformedFrame;
@@ -595,10 +656,10 @@ mod tests {
                     assert_eq!(decode_datagram(&wire)?, DecodedDatagram::Data(lane, bytes));
                     assert_eq!(stream_data_tag(lane), None);
                 } else {
-                    let role = if lane.is_ordered() {
-                        Lane::ReliableOrdered
-                    } else {
-                        Lane::ReliableBulk
+                    let role = match lane {
+                        Lane::ReliableOrdered => WtStreamRole::Ordered,
+                        Lane::ReliableOrderedGameplay => WtStreamRole::Gameplay,
+                        _ => WtStreamRole::Bulk(0),
                     };
                     let tag = stream_data_tag(lane).ok_or(malformed)?;
                     let frame = encode_stream_frame(tag, bytes, 64)?;
@@ -612,8 +673,8 @@ mod tests {
             }
         }
         for (role, tag) in [
-            (Lane::ReliableBulk, crate::FRAME_TAG_GAMEPLAY),
-            (Lane::ReliableOrdered, crate::FRAME_TAG_UNORDERED),
+            (WtStreamRole::Bulk(0), 0x12),
+            (WtStreamRole::Ordered, crate::FRAME_TAG_UNORDERED),
         ] {
             assert_eq!(
                 read_frame_body([tag].as_slice(), 1, role, 64, true).await,
@@ -629,9 +690,9 @@ mod tests {
         let frame = encode_handshake_reject(409, "auth rejected")?;
         let body = frame.get(4..).ok_or(crate::ProtocolError::MalformedFrame)?;
         for (lane, client, expected) in [
-            (Lane::ReliableOrdered, true, AuthRejected(409)),
-            (Lane::ReliableOrdered, false, TransportFault(11)),
-            (Lane::ReliableBulk, true, TransportFault(11)),
+            (WtStreamRole::Ordered, true, AuthRejected(409)),
+            (WtStreamRole::Ordered, false, TransportFault(11)),
+            (WtStreamRole::Bulk(0), true, TransportFault(11)),
         ] {
             assert_eq!(
                 read_frame_body(body, body.len(), lane, 512, client).await,
@@ -650,7 +711,7 @@ mod tests {
                 read_frame_body(
                     body.as_slice(),
                     body.len(),
-                    Lane::ReliableOrdered,
+                    WtStreamRole::Ordered,
                     512,
                     true
                 )

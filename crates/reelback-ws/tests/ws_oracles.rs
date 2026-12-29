@@ -1195,3 +1195,118 @@ async fn immediate_disconnect_after_queued_ordered_rpc_tears_down_without_partia
         }
     );
 }
+
+#[tokio::test]
+async fn deferred_auth_and_sessionless_client_report_bidirectional_goodput() {
+    use reelback_core::{ClientTransport, ClientTransportEvent, ServerTransport};
+    let rt = tokio::runtime::Handle::current();
+    let cfg = WebSocketConfig {
+        keepalive_interval_ms: 50,
+        ..Default::default()
+    };
+    let mut server =
+        WebSocketServerDriver::bind_deferred_auth((Ipv4Addr::LOCALHOST, 0).into(), cfg, &rt)
+            .unwrap();
+    let url = format!("ws://{}/", server.local_addr());
+    let connect = |payload| WebSocketClientDriver::connect(url.clone(), payload, cfg, &rt).unwrap();
+    let exercise = async {
+        let mut rejected = connect(vec![1]);
+        let mut client = connect(vec![2]);
+        let mut requests = Vec::new();
+        while requests.len() < 2 {
+            server.poll_auth_requests(&mut requests);
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(server.active_session_count(), 0);
+        let accept = requests
+            .iter()
+            .find(|r| r.payload.as_ref() == [2])
+            .unwrap()
+            .id;
+        let reject = requests
+            .iter()
+            .find(|r| r.payload.as_ref() == [1])
+            .unwrap()
+            .id;
+        server.complete_auth(accept, Ok(PeerId(77)));
+        let now = Timestamp::ZERO;
+        let mut remote = Vec::new();
+        while remote.is_empty() {
+            let _ = client.poll_client(now, &mut remote, PollBudget::default());
+            tokio::task::yield_now().await;
+        }
+        assert!(matches!(
+            remote.first(),
+            Some(ClientTransportEvent::Connected { .. })
+        ));
+        assert!(ClientTransport::capabilities(&client).is_some());
+        assert!(ClientTransport::payload_limits(&client).is_some());
+        let mut local = Vec::new();
+        while local.is_empty() {
+            let _ = server.poll(now, &mut local, PollBudget::default());
+            tokio::task::yield_now().await;
+        }
+        let id = local.first().unwrap().session_id();
+        assert_eq!(ServerTransport::peer_id(&server, id), Some(PeerId(77)));
+        assert_eq!(server.active_session_count(), 1);
+        server.complete_auth(reject, Err(403));
+        server.complete_auth(reject, Ok(PeerId(78)));
+        let mut denied = Vec::new();
+        while denied.is_empty() {
+            let _ = rejected.poll_client(now, &mut denied, PollBudget::default());
+            tokio::task::yield_now().await;
+        }
+        assert!(matches!(
+            denied.as_slice(),
+            [ClientTransportEvent::Disconnected {
+                reason: DisconnectReason::AuthRejected(403)
+            }]
+        ));
+        ClientTransport::try_send(
+            &mut client,
+            OutboundMessage::reliable_gameplay(vec![3; 128]),
+            now,
+        )
+        .unwrap();
+        ClientTransport::flush(&mut client, now);
+        server
+            .try_send(id, OutboundMessage::reliable_ordered(vec![4; 128]), now)
+            .unwrap();
+        let measured = |sample: reelback_core::TransportTelemetry| {
+            assert!(sample.lanes.iter().all(|l| l.software_retransmits == 0));
+            sample.smoothed_rtt_us.is_some()
+                && sample.jitter_us.is_some()
+                && sample.queue_delay_us.is_some()
+                && sample.packet_loss_ppm.is_some()
+                && sample.estimated_bandwidth_bps.is_some_and(|v| v > 0)
+                && sample.acked_bandwidth_bps.is_some_and(|v| v > 0)
+                && sample.rx_bytes == 128
+        };
+        loop {
+            let _ = server.poll(now, &mut local, PollBudget::default());
+            let _ = client.poll_client(now, &mut remote, PollBudget::default());
+            if measured(server.telemetry(id, now).unwrap())
+                && measured(ClientTransport::telemetry(&client, now).unwrap())
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(local.iter().any(|event| {
+            matches!(event, TransportEvent::Message(m) if m.lane == Lane::ReliableOrderedGameplay)
+        }));
+        assert!(remote.iter().any(|event| matches!(
+            event,
+            ClientTransportEvent::Message {
+                lane: Lane::ReliableOrdered,
+                ..
+            }
+        )));
+        server.disconnect(id, DisconnectReason::LocalClose(1));
+        assert_eq!(server.active_session_count(), 0);
+        ClientTransport::disconnect(&mut client, DisconnectReason::LocalClose(1));
+    };
+    tokio::time::timeout(Duration::from_secs(6), exercise)
+        .await
+        .unwrap();
+}

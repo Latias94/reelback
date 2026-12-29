@@ -21,7 +21,7 @@ impl HandshakeStepError {
     }
 }
 
-use crate::{AuthExecutor, ControlPermit, DriverEvent, EventSender};
+use crate::{AuthExecutor, ControlPermit, DriverEvent, EventSender, auth::DeferredAuthChannel};
 use reelback_core::{AuthHook, DisconnectReason, PeerId, SessionId, SessionIdAllocator};
 use std::sync::Arc;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch};
@@ -40,6 +40,35 @@ impl ServerAdmission {
         hook: impl AuthHook + Send + 'static,
         max_sessions: usize,
     ) -> std::io::Result<Self> {
+        let capacity = Self::capacity(max_sessions)?;
+        Ok(Self::new(
+            max_sessions,
+            capacity,
+            AuthExecutor::start(hook, capacity)?,
+        ))
+    }
+
+    /// Admit independent logins concurrently on a bounded blocking pool.
+    pub fn concurrent(
+        callback: impl Fn(&[u8]) -> Result<PeerId, u16> + Send + Sync + 'static,
+        max_sessions: usize,
+    ) -> std::io::Result<Self> {
+        let capacity = Self::capacity(max_sessions)?;
+        Ok(Self::new(
+            max_sessions,
+            capacity,
+            AuthExecutor::start_concurrent(callback, capacity.min(16))?,
+        ))
+    }
+
+    /// Return the listener and its host-side decision queue.
+    pub fn deferred(max_sessions: usize) -> std::io::Result<(Self, DeferredAuthChannel)> {
+        let capacity = Self::capacity(max_sessions)?;
+        let (auth, decisions) = AuthExecutor::deferred(capacity)?;
+        Ok((Self::new(max_sessions, capacity, auth), decisions))
+    }
+
+    fn capacity(max_sessions: usize) -> std::io::Result<usize> {
         let capacity = max_sessions.max(16);
         if max_sessions == 0 || capacity > Semaphore::MAX_PERMITS {
             return Err(std::io::Error::new(
@@ -47,12 +76,16 @@ impl ServerAdmission {
                 "invalid session capacity",
             ));
         }
-        Ok(Self {
+        Ok(capacity)
+    }
+
+    fn new(max_sessions: usize, capacity: usize, auth: AuthExecutor) -> Self {
+        Self {
             ids: SessionIdAllocator::new(),
-            auth: AuthExecutor::start(hook, capacity)?,
+            auth,
             handshakes: Arc::new(Semaphore::new(capacity)),
             sessions: Arc::new(Semaphore::new(max_sessions)),
-        })
+        }
     }
 
     /// Reject excess handshakes before spawning a task or allocating a session ID.
@@ -217,11 +250,11 @@ pub async fn local_close(
 pub struct AsyncTransportLimits {
     /// Maximum concurrent connection supervisors.
     pub max_sessions: usize,
-    /// Shared inbound data slots, in addition to one per session.
+    /// Slots per reliability class, plus one reliable slot per session.
     pub inbound_event_capacity: usize,
     /// Slots in each outbound lane.
     pub per_lane_queue_capacity: usize,
-    /// Total payload bytes awaiting delivery.
+    /// Payload bytes awaiting delivery per reliability class.
     pub max_inbound_bytes: usize,
     /// Shared outbound budget across all lanes of a session.
     pub max_outbound_bytes_per_session: usize,
@@ -235,6 +268,7 @@ pub struct AsyncTransportLimits {
 impl AsyncTransportLimits {
     pub(crate) fn channel_capacity(&self) -> usize {
         self.inbound_event_capacity
+            .saturating_mul(2)
             .saturating_add(self.max_sessions)
             .saturating_add(self.max_sessions.max(self.inbound_event_capacity))
     }

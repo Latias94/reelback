@@ -2,6 +2,8 @@ use crate::{
     AsyncTransportLimits, EventReceiver, EventSender, InboundCredit, QueuedMessage,
     SharedSessionStats,
 };
+use crate::{ClockAnchor, auth::DeferredAuthChannel};
+use reelback_core::{ClientTransportEvent, PendingAuthId, PendingAuthRequest};
 use reelback_core::{
     DisconnectReason, InboundMessage, OutboundMessage, OutboundSendDisposition, PayloadLimits,
     PeerId, PollBudget, PollOutcome, RejectedMessage, SendError, SessionId, Timestamp,
@@ -9,10 +11,7 @@ use reelback_core::{
     validate_outbound_send,
 };
 use std::collections::{BTreeMap, VecDeque};
-use std::sync::{
-    Arc,
-    atomic::{AtomicU64, Ordering},
-};
+use std::sync::Arc;
 use tokio::{
     sync::{mpsc, watch},
     task::JoinHandle,
@@ -97,12 +96,13 @@ use reelback_core::transport::DrainScratch;
 /// Host-side state for a server or a single outgoing connection. All operations are nonblocking.
 pub struct AsyncDriverCore<H: AsyncSessionHandle> {
     sessions: BTreeMap<SessionId, Session<H>>,
+    auth: Option<DeferredAuthChannel>,
     opening: Option<SessionId>,
     client: bool,
     rx: EventReceiver<H>,
     pending: VecDeque<Pending>,
     scratch: DrainScratch<Pending>,
-    clock: Arc<AtomicU64>,
+    clock: Arc<ClockAnchor>,
     shutdown: watch::Sender<bool>,
     tasks: Vec<JoinHandle<()>>,
     client_task: Option<JoinHandle<()>>,
@@ -115,9 +115,14 @@ impl<H: AsyncSessionHandle> AsyncDriverCore<H> {
         Ok((core, tx))
     }
     /// Use the event sender's clock and the supervisors' shutdown sender.
-    pub fn new(rx: EventReceiver<H>, clock: Arc<AtomicU64>, shutdown: watch::Sender<bool>) -> Self {
+    pub fn new(
+        rx: EventReceiver<H>,
+        clock: Arc<ClockAnchor>,
+        shutdown: watch::Sender<bool>,
+    ) -> Self {
         Self {
             sessions: BTreeMap::new(),
+            auth: None,
             opening: None,
             client: false,
             rx,
@@ -147,6 +152,26 @@ impl<H: AsyncSessionHandle> AsyncDriverCore<H> {
             .filter(|s| !s.closing)
             .map(|s| &s.handle)
     }
+    /// Attach the host half of deferred listener admission.
+    pub fn set_deferred_auth(&mut self, channel: DeferredAuthChannel) {
+        self.auth = Some(channel);
+    }
+    /// Append live authentication requests without waiting on I/O.
+    pub fn poll_auth_requests(&mut self, out: &mut Vec<PendingAuthRequest>) {
+        if let Some(auth) = &mut self.auth {
+            auth.poll(out);
+        }
+    }
+    /// Resolve one request. Stale and duplicate decisions have no effect.
+    pub fn complete_auth(&mut self, id: PendingAuthId, result: Result<PeerId, u16>) {
+        if let Some(auth) = &mut self.auth {
+            auth.complete(id, result);
+        }
+    }
+    /// Authenticated sessions that have not started closing.
+    pub fn active_session_count(&self) -> usize {
+        self.sessions.values().filter(|s| !s.closing).count()
+    }
     /// Look up an authenticated peer.
     pub fn peer_id(&self, id: SessionId) -> Option<PeerId> {
         self.handle(id)?.peer_id()
@@ -161,7 +186,7 @@ impl<H: AsyncSessionHandle> AsyncDriverCore<H> {
         self.shutdown.subscribe()
     }
     fn drain_channel_bounded(&mut self, now: Timestamp) {
-        self.clock.fetch_max(now.as_micros(), Ordering::Release);
+        self.clock.advance(now);
         // Snapshot once so even a continuous stream of stale notifications yields to the host.
         for _ in 0..self.rx.len() {
             let Ok((event, credit)) = self.rx.try_recv() else {
@@ -197,12 +222,10 @@ impl<H: AsyncSessionHandle> AsyncDriverCore<H> {
                         limits,
                     }
                 }
-                DriverEvent::Inbound(mut msg) => {
-                    let Some(handle) = self.handle(msg.session) else {
+                DriverEvent::Inbound(msg) => {
+                    if self.handle(msg.session).is_none() {
                         continue;
-                    };
-                    msg.received_at = now;
-                    handle.stats().record_received(msg.payload.len());
+                    }
                     TransportEvent::Message(msg)
                 }
                 DriverEvent::LimitsChanged { session, limits } => {
@@ -243,12 +266,19 @@ impl<H: AsyncSessionHandle> AsyncDriverCore<H> {
             self.pending.push_back((ev, Some(credit)));
         }
     }
-}
-impl<H: AsyncSessionHandle> TransportDriver for AsyncDriverCore<H> {
-    fn poll(
+    /// Poll a dedicated client directly into the sessionless event buffer.
+    pub fn poll_client(
         &mut self,
         now: Timestamp,
-        out: &mut Vec<TransportEvent>,
+        out: &mut Vec<ClientTransportEvent>,
+        budget: PollBudget,
+    ) -> PollOutcome {
+        self.poll_into(now, out, budget)
+    }
+    fn poll_into<E: From<TransportEvent>>(
+        &mut self,
+        now: Timestamp,
+        out: &mut Vec<E>,
         budget: PollBudget,
     ) -> PollOutcome {
         self.drain_channel_bounded(now);
@@ -264,11 +294,21 @@ impl<H: AsyncSessionHandle> TransportDriver for AsyncDriverCore<H> {
                 {
                     *opening = None;
                 }
-                out.push(event);
+                out.push(event.into());
             },
         );
         outcome.has_pending_work |= !self.rx.is_empty();
         outcome
+    }
+}
+impl<H: AsyncSessionHandle> TransportDriver for AsyncDriverCore<H> {
+    fn poll(
+        &mut self,
+        now: Timestamp,
+        out: &mut Vec<TransportEvent>,
+        budget: PollBudget,
+    ) -> PollOutcome {
+        self.poll_into(now, out, budget)
     }
     fn try_send(
         &mut self,
@@ -276,7 +316,7 @@ impl<H: AsyncSessionHandle> TransportDriver for AsyncDriverCore<H> {
         msg: OutboundMessage,
         now: Timestamp,
     ) -> Result<(), RejectedMessage> {
-        self.clock.fetch_max(now.as_micros(), Ordering::Release);
+        self.clock.advance(now);
         let Some(s) = self.sessions.get_mut(&id).filter(|s| !s.closing) else {
             return Err(RejectedMessage {
                 error: SendError::NotConnected,
@@ -308,7 +348,7 @@ impl<H: AsyncSessionHandle> TransportDriver for AsyncDriverCore<H> {
         )
     }
     fn flush(&mut self, now: Timestamp) {
-        self.drain_channel_bounded(now);
+        self.clock.advance(now);
     }
     fn disconnect(&mut self, id: SessionId, reason: DisconnectReason) {
         if self.opening == Some(id) {

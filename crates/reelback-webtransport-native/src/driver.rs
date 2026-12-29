@@ -2,7 +2,7 @@
 //!
 //! Enforces ADR-0003:
 //! - Six semantic lanes share QUIC datagrams, a fixed pool of 2..=4 long-lived streams
-//!   for bulk and unordered messages, and one ordered stream for control and gameplay.
+//!   for bulk and unordered messages, and independent control and gameplay streams.
 //! - Zero Double-ARQ (`software_retransmits == 0`).
 //! - Ownership-preserving non-blocking `try_send -> Result<(), RejectedMessage>`.
 //! - Dynamic `PayloadLimits` updates synchronized with QUIC `max_datagram_size()`.
@@ -25,7 +25,8 @@ use reelback_driver_tokio::handshake::{
 };
 use reelback_driver_tokio::{
     AsyncDriverCore, AsyncSessionHandle, AsyncTransportLimits, ControlPermit, DriverEvent,
-    QueuedMessage, SharedSessionStats, delegate_transport_driver, validate_async_limits,
+    LatestSnapshotSlot, QueuedMessage, SharedSessionStats, delegate_transport_driver,
+    validate_async_limits,
 };
 use std::fmt;
 use std::net::SocketAddr;
@@ -35,7 +36,7 @@ use std::time::Duration;
 
 use reelback_core::{
     AuthHook, BulkCapability, DisconnectReason, InboundMessage, Lane, OutboundMessage,
-    PayloadLimits, PeerId, ReliabilityOwner, SessionId, Timestamp, TransportCapabilities,
+    PayloadLimits, PeerId, ReliabilityOwner, SessionId, TransportCapabilities,
     UnreliableCapability,
 };
 use tokio::runtime::Handle;
@@ -83,11 +84,11 @@ pub struct WebTransportConfig {
     pub preferred_bulk_chunk: usize,
     /// Bounded outbound message queue capacity per lane per session (backpressure triggers `WouldBlock`).
     pub per_lane_queue_capacity: usize,
-    /// Bounded inbound event channel capacity shared across sessions.
+    /// Inbound slots per reliability class shared across sessions.
     pub inbound_event_capacity: usize,
     /// Maximum concurrent authenticated sessions on a server endpoint.
     pub max_sessions: usize,
-    /// Payload bytes shared by the inbound channel and staged events (default 16 MiB).
+    /// Payload bytes per reliability class across queued and staged events (default 16 MiB each).
     /// Control events have separate slot credits and consume no payload bytes.
     pub max_inbound_bytes: usize,
     /// Total payload bytes queued across all lanes of one session (default 4 MiB).
@@ -176,6 +177,8 @@ struct SessionHandle {
     bulk_slot_txs: Vec<mpsc::Sender<QueuedMessage>>,
     bulk_rr_low: AtomicUsize,
     lane2_tx: mpsc::Sender<QueuedMessage>,
+    gameplay_tx: mpsc::Sender<QueuedMessage>,
+    snapshots: Arc<LatestSnapshotSlot>,
     close_tx: mpsc::Sender<DisconnectReason>,
     capabilities: TransportCapabilities,
     preferred_bulk_chunk: usize,
@@ -202,10 +205,20 @@ impl AsyncSessionHandle for SessionHandle {
         }
     }
 
+    fn enqueue(&mut self, message: OutboundMessage) -> Result<(), reelback_core::RejectedMessage> {
+        if message.is_replaceable() {
+            self.snapshots
+                .replace_latest(&self.stats, usize::MAX, message)
+        } else {
+            self.enqueue_fifo(message)
+        }
+    }
+
     fn writer(&self, message: &OutboundMessage) -> Option<&mpsc::Sender<QueuedMessage>> {
         match message.lane {
             Lane::UnreliableFast | Lane::UnreliableLatest => Some(&self.lane0_tx),
-            Lane::ReliableOrdered | Lane::ReliableOrderedGameplay => Some(&self.lane2_tx),
+            Lane::ReliableOrdered => Some(&self.lane2_tx),
+            Lane::ReliableOrderedGameplay => Some(&self.gameplay_tx),
             Lane::ReliableBulk | Lane::ReliableUnordered => {
                 let count = self.bulk_slot_txs.len();
                 let slot = if count <= 1 || message.payload.len() <= self.preferred_bulk_chunk {
@@ -244,6 +257,47 @@ impl WebTransportServerDriver {
         rt: &Handle,
     ) -> Result<Self, WebTransportError> {
         config.validate()?;
+        let admission =
+            ServerAdmission::start(auth, config.max_sessions).map_err(WebTransportError::Io)?;
+        Self::bind_inner(bind_addr, identity, config, rt, admission)
+    }
+
+    /// Bind with a shared synchronous callback, permitting up to 16 parallel logins.
+    pub fn bind_concurrent(
+        bind_addr: SocketAddr,
+        identity: &SelfSignedIdentity,
+        config: WebTransportConfig,
+        auth: impl Fn(&[u8]) -> Result<PeerId, u16> + Send + Sync + 'static,
+        rt: &Handle,
+    ) -> Result<Self, WebTransportError> {
+        config.validate()?;
+        let admission = ServerAdmission::concurrent(auth, config.max_sessions)
+            .map_err(WebTransportError::Io)?;
+        Self::bind_inner(bind_addr, identity, config, rt, admission)
+    }
+
+    /// Bind with two-phase authentication driven by the host through ServerTransport.
+    pub fn bind_deferred_auth(
+        bind_addr: SocketAddr,
+        identity: &SelfSignedIdentity,
+        config: WebTransportConfig,
+        rt: &Handle,
+    ) -> Result<Self, WebTransportError> {
+        config.validate()?;
+        let (admission, channel) =
+            ServerAdmission::deferred(config.max_sessions).map_err(WebTransportError::Io)?;
+        let mut driver = Self::bind_inner(bind_addr, identity, config, rt, admission)?;
+        driver.core.set_deferred_auth(channel);
+        Ok(driver)
+    }
+
+    fn bind_inner(
+        bind_addr: SocketAddr,
+        identity: &SelfSignedIdentity,
+        config: WebTransportConfig,
+        rt: &Handle,
+        mut admission: ServerAdmission,
+    ) -> Result<Self, WebTransportError> {
         let server_cfg = ServerConfig::builder()
             .with_bind_address(bind_addr)
             .with_identity(identity.clone_identity())
@@ -258,8 +312,6 @@ impl WebTransportServerDriver {
         let (mut core, event_tx) = AsyncDriverCore::channel(config.async_limits())
             .map_err(WebTransportError::InvalidConfig)?;
         let mut shutdown_rx = core.shutdown_receiver();
-        let mut admission =
-            ServerAdmission::start(auth, config.max_sessions).map_err(WebTransportError::Io)?;
         let accept_task = rt.spawn(async move {
             loop {
                 let incoming = tokio::select! {
@@ -310,6 +362,7 @@ impl WebTransportServerDriver {
     }
 }
 
+reelback_driver_tokio::delegate_endpoints!(WebTransportClientDriver, WebTransportServerDriver);
 delegate_transport_driver!(WebTransportServerDriver, core);
 delegate_transport_driver!(WebTransportClientDriver, core);
 /// Native QUIC/WebTransport client implementing [`reelback_core::TransportDriver`].
