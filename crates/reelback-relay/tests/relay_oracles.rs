@@ -2670,6 +2670,144 @@ mod scripted {
     }
 
     #[test]
+    fn resync_replaces_stale_incarnation_even_when_replacement_epoch_is_higher_or_none() {
+        use reelback_core::AuthorityBinding;
+        use reelback_relay::RelayStateSample;
+
+        // Variant A: despawned incarnation had (epoch=1, seq=5); replacement entity after
+        // tombstone eviction is leased at epoch=2 with latest_state (epoch=1, seq=1, pos=[99,0,0]).
+        // Variant B: replacement entity has latest_state: None (must clear stale state).
+        // Variant C: surviving entity with exact identical sample suppresses duplicate event.
+        for variant in [0u8, 1, 2] {
+            let mut client = observer(3);
+            let old_binding = AuthorityBinding {
+                entity: key(1),
+                owner: PeerId(1),
+                authority_epoch: 1,
+                effective_tick: BeforeFrame(1),
+            };
+            let old_sample = RelayStateSample {
+                binding: old_binding,
+                state_seq: 5,
+                teleport_epoch: 0,
+                position_m: [1.0, 0.0, 0.0],
+                payload: b"old-incarnation".to_vec(),
+            };
+            {
+                let driver = client.driver_mut();
+                driver.enqueue(
+                    3,
+                    RelayWireMessage::TopologySync {
+                        topology_epoch: 1,
+                        session_owner: PeerId(1),
+                        local_peer_id: PeerId(3),
+                    },
+                );
+                driver.enqueue(
+                    3,
+                    RelayWireMessage::EntitySnapshot {
+                        binding: old_binding,
+                        teleport_epoch: 0,
+                        latest_state: Some(old_sample.clone()),
+                    },
+                );
+                driver.enqueue(
+                    3,
+                    RelayWireMessage::InitialStateReady {
+                        topology_epoch: 1,
+                        entity_count: 1,
+                        migrating: false,
+                    },
+                );
+            }
+            let _ = poll_client(&mut client);
+            assert_eq!(client.latest_state(key(1)), Some(&old_sample));
+
+            let new_binding = AuthorityBinding {
+                entity: key(1),
+                owner: PeerId(3),
+                authority_epoch: 2,
+                effective_tick: BeforeFrame(3),
+            };
+            let replacement_sample = RelayStateSample {
+                binding: AuthorityBinding {
+                    entity: key(1),
+                    owner: PeerId(2),
+                    authority_epoch: 1,
+                    effective_tick: BeforeFrame(3),
+                },
+                state_seq: 1,
+                teleport_epoch: 0,
+                position_m: [99.0, 0.0, 0.0],
+                payload: b"new-incarnation".to_vec(),
+            };
+            let snapshot_state = match variant {
+                0 => Some(replacement_sample.clone()),
+                1 => None,
+                _ => Some(old_sample.clone()),
+            };
+            {
+                let driver = client.driver_mut();
+                driver.enqueue(
+                    3,
+                    RelayWireMessage::TopologySync {
+                        topology_epoch: 2,
+                        session_owner: PeerId(2),
+                        local_peer_id: PeerId(3),
+                    },
+                );
+                driver.enqueue(
+                    3,
+                    RelayWireMessage::EntitySnapshot {
+                        binding: new_binding,
+                        teleport_epoch: 0,
+                        latest_state: snapshot_state,
+                    },
+                );
+                driver.enqueue(
+                    3,
+                    RelayWireMessage::InitialStateReady {
+                        topology_epoch: 2,
+                        entity_count: 1,
+                        migrating: false,
+                    },
+                );
+            }
+            let (_, events) = poll_client(&mut client);
+            match variant {
+                0 => {
+                    assert!(events.iter().any(|e| matches!(
+                        e,
+                        Event::RemoteStateUpdated {
+                            state_seq: 1,
+                            position_m,
+                            payload,
+                            ..
+                        } if *position_m == [99.0, 0.0, 0.0] && payload == b"new-incarnation"
+                    )));
+                    assert_eq!(client.latest_state(key(1)), Some(&replacement_sample));
+                }
+                1 => {
+                    assert!(
+                        !events
+                            .iter()
+                            .any(|e| matches!(e, Event::RemoteStateUpdated { .. }))
+                    );
+                    assert!(client.latest_state(key(1)).is_none());
+                }
+                _ => {
+                    assert!(
+                        !events
+                            .iter()
+                            .any(|e| matches!(e, Event::RemoteStateUpdated { .. }))
+                    );
+                    assert_eq!(client.latest_state(key(1)), Some(&old_sample));
+                }
+            }
+        }
+    }
+
+    #[test]
     fn mode_c_handoff_recovers_lost_final_pose_before_first_guest_write() {
         for block in [false, true] {
             let (mut relay, mut d) = room();

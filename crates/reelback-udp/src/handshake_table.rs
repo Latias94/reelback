@@ -73,9 +73,10 @@ struct HostIndex {
 }
 impl HostIndex {
     fn bucket(&self, key: UdpPeerAddr) -> usize {
-        let mut h = blake3::Hasher::new_keyed(&self.seed);
+        let mut h = zeroize::Zeroizing::new(blake3::Hasher::new_keyed(&self.seed));
         key.hash_into(&mut h);
-        let [a, b, c, d, ..] = *h.finalize().as_bytes();
+        let digest = zeroize::Zeroizing::new(h.finalize());
+        let [a, b, c, d, ..] = *digest.as_bytes();
         (u32::from_le_bytes([a, b, c, d]) as usize) % self.buckets.len().max(1)
     }
     fn grow(&mut self, entries: usize) {
@@ -121,8 +122,7 @@ pub(super) struct PendingHandshakeTable {
 impl PendingHandshakeTable {
     pub(super) fn new(config: &UdpConfig, seed: &[u8; 32]) -> Self {
         let limit = config.max_sessions.max(64);
-        let seed =
-            zeroize::Zeroizing::new(blake3::derive_key("reelback-udp pending host index", seed));
+        let seed = crate::crypto::derive_fields("reelback-udp pending host index", &[seed]);
         Self {
             pending_accepts: BTreeMap::new(),
             hs_to_pending: BTreeMap::new(),
@@ -248,7 +248,7 @@ impl PendingHandshakeTable {
         from: UdpPeerAddr,
         data: &[u8],
         config: &UdpConfig,
-        scratch: &'a mut Vec<u8>,
+        scratch: &'a mut zeroize::Zeroizing<Vec<u8>>,
         out: &mut OutboundDatagrams,
     ) -> Option<Confirmed<'a>> {
         if !(DATA_OVERHEAD_BYTES..=config.max_wire_data_bytes()).contains(&data.len()) {
@@ -269,27 +269,35 @@ impl PendingHandshakeTable {
         }
         let end = data.len() - AEAD_TAG_BYTES;
         let tag = read_array::<AEAD_TAG_BYTES>(data, end).ok()?;
-        scratch.clear();
+        crate::crypto::scrub_vec_preserve_capacity(scratch);
         scratch.extend_from_slice(data.get(DATA_HEADER_BYTES..end)?);
-        keys.decrypt_in_place_detached(
-            DataDirection::ClientToServer,
-            seq,
-            data.get(..DATA_HEADER_BYTES)?,
-            scratch,
-            &tag,
-        )
-        .ok()?;
-        let mut frames = Vec::new();
-        decode_inner_frames_bounded(
-            scratch,
-            usize::from(params.max_messages_per_packet),
-            &mut frames,
-        )
-        .ok()?;
-        if !frames
-            .iter()
-            .any(|f| matches!(f, InnerFrame::HandshakeConfirm))
+        if keys
+            .decrypt_in_place_detached(
+                DataDirection::ClientToServer,
+                seq,
+                data.get(..DATA_HEADER_BYTES)?,
+                scratch.as_mut_slice(),
+                &tag,
+            )
+            .is_err()
         {
+            crate::crypto::scrub_vec_preserve_capacity(scratch);
+            return None;
+        }
+        let has_confirm = {
+            let mut probe_frames = Vec::new();
+            decode_inner_frames_bounded(
+                scratch.as_slice(),
+                usize::from(params.max_messages_per_packet),
+                &mut probe_frames,
+            )
+            .is_ok()
+                && probe_frames
+                    .iter()
+                    .any(|f| matches!(f, InnerFrame::HandshakeConfirm))
+        };
+        if !has_confirm {
+            crate::crypto::scrub_vec_preserve_capacity(scratch);
             return None;
         }
         if let PendingEntry::Rejected(r) = entry {
@@ -299,11 +307,19 @@ impl PendingHandshakeTable {
                     payload: r.reject_packet.clone(),
                 });
             }
+            crate::crypto::scrub_vec_preserve_capacity(scratch);
             return None;
         }
-        let PendingEntry::AwaitingConfirm(pending) = self.remove(id)? else {
+        let Some(PendingEntry::AwaitingConfirm(pending)) = self.remove(id) else {
+            crate::crypto::scrub_vec_preserve_capacity(scratch);
             return None;
         };
+        let mut frames = Vec::new();
+        let _ = decode_inner_frames_bounded(
+            scratch.as_slice(),
+            usize::from(pending.params.max_messages_per_packet),
+            &mut frames,
+        );
         Some(Confirmed {
             pending,
             seq,

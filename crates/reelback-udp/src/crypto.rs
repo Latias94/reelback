@@ -127,10 +127,13 @@ impl UdpServerKeypair {
     /// Constructs a deterministic server identity keypair from 32 bytes of secret entropy.
     #[must_use]
     pub fn from_secret_bytes(secret_bytes: [u8; X25519_KEY_BYTES]) -> Self {
-        let mut raw = Zeroizing::new(secret_bytes);
-        let secret = StaticSecret::from(*raw);
+        let raw = Zeroizing::new(secret_bytes);
+        Self::from_secret_ref(&raw)
+    }
+
+    fn from_secret_ref(secret_bytes: &[u8; X25519_KEY_BYTES]) -> Self {
+        let secret = StaticSecret::from(*secret_bytes);
         let public = UdpPublicKey::from_bytes(PublicKey::from(&secret).to_bytes());
-        raw.zeroize();
         Self { secret, public }
     }
 
@@ -140,7 +143,7 @@ impl UdpServerKeypair {
         let mut raw = Zeroizing::new([0u8; X25519_KEY_BYTES]);
         getrandom::fill(&mut *raw)
             .map_err(|_| std::io::Error::other("OS CSPRNG unavailable for X25519 keypair"))?;
-        Ok(Self::from_secret_bytes(*raw))
+        Ok(Self::from_secret_ref(&raw))
     }
 
     /// Public X25519 key that clients pin when dialing this server.
@@ -181,11 +184,9 @@ pub(crate) struct EphemeralKeypair {
 
 impl EphemeralKeypair {
     #[must_use]
-    pub(crate) fn from_secret_bytes(secret_bytes: [u8; X25519_KEY_BYTES]) -> Self {
-        let mut raw = Zeroizing::new(secret_bytes);
-        let secret = StaticSecret::from(*raw);
+    pub(crate) fn from_secret_bytes(secret_bytes: &[u8; X25519_KEY_BYTES]) -> Self {
+        let secret = StaticSecret::from(*secret_bytes);
         let public = UdpPublicKey::from_bytes(PublicKey::from(&secret).to_bytes());
-        raw.zeroize();
         Self { secret, public }
     }
 
@@ -255,12 +256,9 @@ pub(crate) struct ClientEntropyRng {
 
 impl ClientEntropyRng {
     #[must_use]
-    pub(crate) fn new(seed: [u8; 32]) -> Self {
-        let seed = Zeroizing::new(seed);
-        let mut h = blake3::Hasher::new_keyed(&seed);
-        h.update(CLIENT_RNG_INIT_DOMAIN);
+    pub(crate) fn new(seed: &[u8; 32]) -> Self {
         Self {
-            state: Zeroizing::new(*h.finalize().as_bytes()),
+            state: keyed_blake3_zeroizing(seed, &[CLIENT_RNG_INIT_DOMAIN]),
         }
     }
 
@@ -268,23 +266,17 @@ impl ClientEntropyRng {
     /// forward with a one-way keyed hash so prior ephemeral keys are unrecoverable.
     #[must_use]
     pub(crate) fn next_attempt(&mut self) -> ([u8; NONCE_ENTROPY_BYTES], EphemeralKeypair) {
-        let mut nonce_h = blake3::Hasher::new_keyed(&self.state);
-        nonce_h.update(CLIENT_RNG_NONCE_DOMAIN);
-        let nonce_digest = nonce_h.finalize();
+        let nonce_digest = keyed_blake3_zeroizing(&self.state, &[CLIENT_RNG_NONCE_DOMAIN]);
         let mut nonce = [0u8; NONCE_ENTROPY_BYTES];
-        if let Some(prefix) = nonce_digest.as_bytes().get(..NONCE_ENTROPY_BYTES) {
+        if let Some(prefix) = nonce_digest.get(..NONCE_ENTROPY_BYTES) {
             nonce.copy_from_slice(prefix);
         }
 
-        let mut sk_h = blake3::Hasher::new_keyed(&self.state);
-        sk_h.update(CLIENT_RNG_SK_DOMAIN);
-        let sk_raw = Zeroizing::new(*sk_h.finalize().as_bytes());
-        let keypair = EphemeralKeypair::from_secret_bytes(*sk_raw);
+        let sk_raw = keyed_blake3_zeroizing(&self.state, &[CLIENT_RNG_SK_DOMAIN]);
+        let keypair = EphemeralKeypair::from_secret_bytes(&sk_raw);
 
         // Immediately ratchet forward (one-way) so memory dumps cannot invert prior keys.
-        let mut next_h = blake3::Hasher::new_keyed(&self.state);
-        next_h.update(CLIENT_RNG_RATCHET_DOMAIN);
-        let next_state = Zeroizing::new(*next_h.finalize().as_bytes());
+        let next_state = keyed_blake3_zeroizing(&self.state, &[CLIENT_RNG_RATCHET_DOMAIN]);
         *self.state = *next_state;
 
         (nonce, keypair)
@@ -301,12 +293,9 @@ pub(crate) struct ServerEphemeralRng {
 
 impl ServerEphemeralRng {
     #[must_use]
-    pub(crate) fn new(seed: [u8; 32]) -> Self {
-        let seed = Zeroizing::new(seed);
-        let mut h = blake3::Hasher::new_keyed(&seed);
-        h.update(SERVER_RNG_INIT_DOMAIN);
+    pub(crate) fn new(seed: &[u8; 32]) -> Self {
         Self {
-            secret: Zeroizing::new(*h.finalize().as_bytes()),
+            secret: keyed_blake3_zeroizing(seed, &[SERVER_RNG_INIT_DOMAIN]),
             counter: 0,
         }
     }
@@ -318,26 +307,17 @@ impl ServerEphemeralRng {
         self.counter = self.counter.wrapping_add(1);
         let ctr = self.counter.to_le_bytes();
 
-        let mut salt_h = blake3::Hasher::new_keyed(&self.secret);
-        salt_h.update(SERVER_RNG_SALT_DOMAIN);
-        salt_h.update(&ctr);
-        let salt_digest = salt_h.finalize();
+        let salt_digest = keyed_blake3_zeroizing(&self.secret, &[SERVER_RNG_SALT_DOMAIN, &ctr]);
         let mut salt = [0u8; NONCE_ENTROPY_BYTES];
-        if let Some(prefix) = salt_digest.as_bytes().get(..NONCE_ENTROPY_BYTES) {
+        if let Some(prefix) = salt_digest.get(..NONCE_ENTROPY_BYTES) {
             salt.copy_from_slice(prefix);
         }
 
-        let mut sk_h = blake3::Hasher::new_keyed(&self.secret);
-        sk_h.update(SERVER_RNG_SK_DOMAIN);
-        sk_h.update(&ctr);
-        let sk_raw = Zeroizing::new(*sk_h.finalize().as_bytes());
-        let keypair = EphemeralKeypair::from_secret_bytes(*sk_raw);
+        let sk_raw = keyed_blake3_zeroizing(&self.secret, &[SERVER_RNG_SK_DOMAIN, &ctr]);
+        let keypair = EphemeralKeypair::from_secret_bytes(&sk_raw);
 
         // Immediately ratchet internal secret forward (one-way) for immediate forward secrecy.
-        let mut rk = blake3::Hasher::new_keyed(&self.secret);
-        rk.update(SERVER_RNG_RATCHET_DOMAIN);
-        rk.update(&ctr);
-        let next_secret = Zeroizing::new(*rk.finalize().as_bytes());
+        let next_secret = keyed_blake3_zeroizing(&self.secret, &[SERVER_RNG_RATCHET_DOMAIN, &ctr]);
         *self.secret = *next_secret;
 
         (salt, keypair)
@@ -381,11 +361,14 @@ impl CookieSecret {
     #[must_use]
     pub fn new(initial_secret: [u8; 32], now_us: u64) -> Self {
         let initial_secret = Zeroizing::new(initial_secret);
-        let mut curr_hasher = blake3::Hasher::new_keyed(&initial_secret);
-        curr_hasher.update(COOKIE_INIT_CURR_DOMAIN);
-        let current: [u8; 32] = *curr_hasher.finalize().as_bytes();
+        Self::from_seed(&initial_secret, now_us)
+    }
+
+    #[must_use]
+    pub(crate) fn from_seed(seed: &[u8; 32], now_us: u64) -> Self {
+        let current = keyed_blake3_zeroizing(seed, &[COOKIE_INIT_CURR_DOMAIN]);
         Self {
-            current,
+            current: *current,
             previous: [0u8; 32],
             epoch: 1,
             last_rotated_us: now_us,
@@ -411,10 +394,11 @@ impl CookieSecret {
         let steps = (elapsed / rotation_period_us).min(4);
         for _ in 0..steps {
             let next_epoch = self.epoch.saturating_add(1);
-            let mut hasher = blake3::Hasher::new_keyed(&self.current);
-            hasher.update(b"reelback-udp-v2 rotate-cookie-secret");
-            hasher.update(&next_epoch.to_le_bytes());
-            let next_secret = Zeroizing::new(*hasher.finalize().as_bytes());
+            let epoch_le = next_epoch.to_le_bytes();
+            let next_secret = keyed_blake3_zeroizing(
+                &self.current,
+                &[b"reelback-udp-v2 rotate-cookie-secret", &epoch_le],
+            );
             self.previous.zeroize();
             self.previous = self.current;
             self.current = *next_secret;
@@ -432,13 +416,13 @@ impl CookieSecret {
         client_nonce: &[u8; NONCE_ENTROPY_BYTES],
         client_ephemeral_pk: &UdpPublicKey,
     ) -> [u8; NONCE_ENTROPY_BYTES] {
-        let mut hasher = blake3::Hasher::new_keyed(&self.current);
+        let mut hasher = Zeroizing::new(blake3::Hasher::new_keyed(&self.current));
         hasher.update(COOKIE_NONCE_DOMAIN);
         hasher.update(&self.epoch.to_le_bytes());
         addr.hash_into(&mut hasher);
         hasher.update(client_nonce);
         hasher.update(client_ephemeral_pk.as_bytes());
-        let digest = hasher.finalize();
+        let digest = Zeroizing::new(hasher.finalize());
         let mut out = [0u8; NONCE_ENTROPY_BYTES];
         if let Some(prefix) = digest.as_bytes().get(..NONCE_ENTROPY_BYTES) {
             out.copy_from_slice(prefix);
@@ -502,14 +486,14 @@ impl CookieSecret {
         server_nonce: &[u8; NONCE_ENTROPY_BYTES],
         client_ephemeral_pk: &UdpPublicKey,
     ) -> [u8; COOKIE_BYTES] {
-        let mut hasher = blake3::Hasher::new_keyed(secret);
+        let mut hasher = Zeroizing::new(blake3::Hasher::new_keyed(secret));
         hasher.update(COOKIE_DOMAIN);
         hasher.update(&epoch.to_le_bytes());
         addr.hash_into(&mut hasher);
         hasher.update(client_nonce);
         hasher.update(server_nonce);
         hasher.update(client_ephemeral_pk.as_bytes());
-        let digest = hasher.finalize();
+        let digest = Zeroizing::new(hasher.finalize());
         let mut out = [0u8; COOKIE_BYTES];
         if let Some(prefix) = digest.as_bytes().get(..COOKIE_BYTES) {
             out.copy_from_slice(prefix);
@@ -518,12 +502,28 @@ impl CookieSecret {
     }
 }
 
-fn derive_fields(context: &str, fields: &[&[u8]]) -> Zeroizing<[u8; 32]> {
-    let mut hasher = blake3::Hasher::new_derive_key(context);
+pub(crate) fn keyed_blake3_zeroizing(key: &[u8; 32], chunks: &[&[u8]]) -> Zeroizing<[u8; 32]> {
+    let mut hasher = Zeroizing::new(blake3::Hasher::new_keyed(key));
+    for chunk in chunks {
+        hasher.update(chunk);
+    }
+    let digest = Zeroizing::new(hasher.finalize());
+    Zeroizing::new(*digest.as_bytes())
+}
+
+pub(crate) fn derive_fields(context: &str, fields: &[&[u8]]) -> Zeroizing<[u8; 32]> {
+    let mut hasher = Zeroizing::new(blake3::Hasher::new_derive_key(context));
     for field in fields {
         hasher.update(field);
     }
-    Zeroizing::new(*hasher.finalize().as_bytes())
+    let digest = Zeroizing::new(hasher.finalize());
+    Zeroizing::new(*digest.as_bytes())
+}
+
+#[inline]
+pub(crate) fn scrub_vec_preserve_capacity(buf: &mut Zeroizing<alloc::vec::Vec<u8>>) {
+    buf.as_mut_slice().zeroize();
+    buf.clear();
 }
 
 fn routing_id(context: &str, fields: &[&[u8]]) -> u64 {
@@ -602,7 +602,7 @@ impl HandshakeTranscript {
     /// derived `hs_conn_id`.
     #[must_use]
     pub fn new(ctx: &HandshakeContext) -> Self {
-        let mut hasher = blake3::Hasher::new_derive_key(KDF_CONTEXT_HS_TRANSCRIPT);
+        let mut hasher = Zeroizing::new(blake3::Hasher::new_derive_key(KDF_CONTEXT_HS_TRANSCRIPT));
         hasher.update(&ctx.epoch.to_le_bytes());
         hasher.update(&ctx.client_nonce);
         hasher.update(&ctx.cookie_nonce);
@@ -610,8 +610,9 @@ impl HandshakeTranscript {
         hasher.update(ctx.client_ephemeral_pk.as_bytes());
         hasher.update(ctx.server_static_pk.as_bytes());
         hasher.update(&ctx.hs_conn_id().to_le_bytes());
+        let digest = Zeroizing::new(hasher.finalize());
         Self {
-            digest: Zeroizing::new(*hasher.finalize().as_bytes()),
+            digest: Zeroizing::new(*digest.as_bytes()),
         }
     }
 
@@ -622,23 +623,25 @@ impl HandshakeTranscript {
         ciphertext: &[u8],
         tag: &[u8; AEAD_TAG_BYTES],
     ) {
-        let mut hasher = blake3::Hasher::new_keyed(&self.digest);
+        let mut hasher = Zeroizing::new(blake3::Hasher::new_keyed(&self.digest));
         hasher.update(TRANSCRIPT_CLIENT_CONNECT_DOMAIN);
         update_len_prefixed(&mut hasher, aad);
         update_len_prefixed(&mut hasher, ciphertext);
         hasher.update(tag);
-        *self.digest = *hasher.finalize().as_bytes();
+        let digest = Zeroizing::new(hasher.finalize());
+        *self.digest = *digest.as_bytes();
     }
 
     /// Absorbs the wire `ServerAccept` AAD header (including `server_session_salt` and
     /// `server_ephemeral_pk`), encrypted negotiated `UdpTransportParams`, and AEAD tag.
     pub fn mix_server_accept(&mut self, aad: &[u8], ciphertext: &[u8], tag: &[u8; AEAD_TAG_BYTES]) {
-        let mut hasher = blake3::Hasher::new_keyed(&self.digest);
+        let mut hasher = Zeroizing::new(blake3::Hasher::new_keyed(&self.digest));
         hasher.update(TRANSCRIPT_SERVER_ACCEPT_DOMAIN);
         update_len_prefixed(&mut hasher, aad);
         update_len_prefixed(&mut hasher, ciphertext);
         hasher.update(tag);
-        *self.digest = *hasher.finalize().as_bytes();
+        let digest = Zeroizing::new(hasher.finalize());
+        *self.digest = *digest.as_bytes();
     }
 
     /// Snapshots the current 256-bit transcript digest without consuming the running state.
@@ -794,12 +797,15 @@ impl HandshakeKeys {
         transcript: &HandshakeTranscript,
     ) -> ChaCha20Poly1305 {
         let digest = transcript.digest();
-        let mut h = blake3::Hasher::new_keyed(&self.accept_base_secret);
-        h.update(KDF_CONTEXT_HS_S2C_ACCEPT);
-        h.update(server_session_salt);
-        h.update(server_ephemeral_pk.as_bytes());
-        h.update(&digest);
-        let raw = Zeroizing::new(*h.finalize().as_bytes());
+        let raw = keyed_blake3_zeroizing(
+            &self.accept_base_secret,
+            &[
+                KDF_CONTEXT_HS_S2C_ACCEPT,
+                server_session_salt,
+                server_ephemeral_pk.as_bytes(),
+                &digest,
+            ],
+        );
         ChaCha20Poly1305::new((&*raw).into())
     }
 }
@@ -1003,8 +1009,8 @@ impl ReplayWindow {
 fn streaming_kdf_matches_v2_transcripts_and_rejects_low_order_points() {
     let psk = UdpPsk::new([1; 32]);
     let server_kp = UdpServerKeypair::from_secret_bytes([0x11; 32]);
-    let client_ephem = EphemeralKeypair::from_secret_bytes([0x22; 32]);
-    let server_ephem = EphemeralKeypair::from_secret_bytes([0x33; 32]);
+    let client_ephem = EphemeralKeypair::from_secret_bytes(&[0x22; 32]);
+    let server_ephem = EphemeralKeypair::from_secret_bytes(&[0x33; 32]);
 
     // Low-order all-zero point MUST fail closed with WeakKeyExchange.
     assert_eq!(
