@@ -67,6 +67,7 @@ disallowed_methods = "deny"
 disallowed_types = "deny"
 
 [workspace.dependencies]
+bytes = { version = "1.12.2", default-features = false }
 reelback-wire = { version = "0.1.0", path = "crates/reelback-wire", default-features = false }
 reelback-core = { version = "0.1.0", path = "crates/reelback-core", default-features = false }
 reelback-simnet = { version = "0.1.0", path = "crates/reelback-simnet", default-features = false }

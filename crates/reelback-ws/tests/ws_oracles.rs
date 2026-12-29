@@ -409,7 +409,11 @@ fn transport_mux_unifies_native_webtransport_quic_and_websocket_fallback_servers
                         parsed.into_fast_message().unwrap()
                     }
                     Lane::ReliableOrdered => OutboundMessage::reliable_ordered(m.payload),
-                    Lane::ReliableBulk => OutboundMessage::reliable_bulk(m.payload),
+                    lane => OutboundMessage {
+                        lane,
+                        payload: m.payload,
+                        deadline: None,
+                    },
                 };
                 mux.try_send(m.session, echo, Timestamp::ZERO).unwrap();
             }
@@ -800,7 +804,10 @@ async fn ws_loopback_coalesces_only_snapshots_during_a_stalled_writer_burst() {
     }
     let telemetry = server.telemetry(id, Timestamp::ZERO).unwrap();
     assert_eq!(telemetry.application_drops, 59);
-    assert_eq!(telemetry.lanes.map(|l| l.queued_messages), [11, 1, 4]);
+    assert_eq!(
+        telemetry.lanes.map(|l| l.queued_messages),
+        [10, 1, 0, 1, 4, 0]
+    );
     let mut inputs = Vec::new();
     let mut ordered = Vec::new();
     let mut snapshots = Vec::new();
@@ -812,9 +819,10 @@ async fn ws_loopback_coalesces_only_snapshots_during_a_stalled_writer_burst() {
         assert_eq!(msg.session, client_id);
         match msg.lane {
             Lane::UnreliableFast if msg.payload.len() == 1 => inputs.push(msg.payload),
-            Lane::UnreliableFast => snapshots.push(msg.payload),
+            Lane::UnreliableLatest => snapshots.push(msg.payload),
             Lane::ReliableOrdered => ordered.push(msg.payload),
             Lane::ReliableBulk => bulks.push(msg.payload),
+            lane => panic!("unexpected lane {lane:?}"),
         }
     }
     assert_eq!(inputs, (0..10).map(|i| vec![i]).collect::<Vec<_>>());
@@ -861,7 +869,7 @@ mod rfc6455 {
         disconnected(&mut server, id, DisconnectReason::TimedOut).await;
         let (mut next, second) = open(&mut server).await;
         assert_ne!(id, second);
-        let frame = encode_data_frame(Lane::ReliableOrdered, false, b"still live", LIMIT).unwrap();
+        let frame = encode_data_frame(Lane::ReliableOrdered, b"still live", LIMIT).unwrap();
         next.send(Message::Binary(frame.into())).await.unwrap();
         assert_data(&mut server, second, b"still live").await;
         drop(silent);
@@ -917,7 +925,7 @@ mod rfc6455 {
         let mut server = server();
         let (mut ws, id) = open(&mut server).await;
         let payload = (0..=255).collect::<Vec<u8>>();
-        let data = encode_data_frame(Lane::ReliableOrdered, false, &payload, LIMIT).unwrap();
+        let data = encode_data_frame(Lane::ReliableOrdered, &payload, LIMIT).unwrap();
         fragmented(&mut ws, &data).await;
         assert_data(&mut server, id, &payload).await;
     }
@@ -927,7 +935,7 @@ mod rfc6455 {
         let mut server = server();
         let (mut ws, id) = open(&mut server).await;
         let payload = b"fragmented application data";
-        let data = encode_data_frame(Lane::ReliableOrdered, false, payload, LIMIT).unwrap();
+        let data = encode_data_frame(Lane::ReliableOrdered, payload, LIMIT).unwrap();
         let (start, end) = data.split_at(8);
         ws.send(Message::Frame(Frame::message(
             start.to_vec(),
@@ -992,7 +1000,7 @@ mod rfc6455 {
         let mut server = server();
         let (mut ws, id) = open(&mut server).await;
         // Bypass client masking for an otherwise valid Reelback data message.
-        let data = encode_data_frame(Lane::ReliableOrdered, false, b"hi", LIMIT).unwrap();
+        let data = encode_data_frame(Lane::ReliableOrdered, b"hi", LIMIT).unwrap();
         let mut raw = vec![0x82, data.len() as u8];
         raw.extend(data);
         ws.get_mut().write_all(&raw).await.unwrap();
@@ -1025,8 +1033,8 @@ mod rfc6455 {
     async fn oversized_payload_and_frame_header_release_the_only_permit() {
         let mut server = server();
         let (mut ws, id) = open(&mut server).await;
-        let data = encode_data_frame(Lane::ReliableOrdered, false, &vec![1; LIMIT + 1], LIMIT + 1)
-            .unwrap();
+        let data =
+            encode_data_frame(Lane::ReliableOrdered, &vec![1; LIMIT + 1], LIMIT + 1).unwrap();
         ws.send(Message::Binary(data.into())).await.unwrap();
         disconnected(&mut server, id, DisconnectReason::TransportFault(12)).await;
 
@@ -1039,7 +1047,7 @@ mod rfc6455 {
         disconnected(&mut server, id, DisconnectReason::TransportFault(15)).await;
 
         let (mut ws, id) = open(&mut server).await;
-        let data = encode_data_frame(Lane::ReliableOrdered, false, b"ok", LIMIT).unwrap();
+        let data = encode_data_frame(Lane::ReliableOrdered, b"ok", LIMIT).unwrap();
         ws.send(Message::Binary(data.into())).await.unwrap();
         assert_data(&mut server, id, b"ok").await;
     }

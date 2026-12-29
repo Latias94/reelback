@@ -47,16 +47,11 @@ pub fn decode_data_frame(
         return Err(ProtocolError::MalformedFrame);
     }
     let lane_byte = *raw.get(1).ok_or(ProtocolError::MalformedFrame)?;
-    let lane = match lane_byte {
-        0 => Lane::UnreliableFast,
-        1 => Lane::ReliableBulk,
-        2 => Lane::ReliableOrdered,
-        _ => return Err(ProtocolError::MalformedFrame),
-    };
+    let lane = Lane::from_u8(lane_byte).ok_or(ProtocolError::MalformedFrame)?;
     let payload = raw.get(2..).ok_or(ProtocolError::MalformedFrame)?;
     let limit = match lane {
-        Lane::UnreliableFast => max_unreliable_payload,
-        Lane::ReliableBulk | Lane::ReliableOrdered => max_reliable_message,
+        Lane::UnreliableFast | Lane::UnreliableLatest => max_unreliable_payload,
+        _ => max_reliable_message,
     };
     if payload.len() > limit {
         return Err(ProtocolError::PayloadTooLarge);

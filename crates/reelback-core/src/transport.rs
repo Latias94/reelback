@@ -1,6 +1,10 @@
-//! Semantic three-lane Sans-IO transport abstraction, ACK-lane purity, `TransportMux`,
+//! Semantic six-lane Sans-IO transport abstraction, ACK-lane purity, `TransportMux`,
 //! and lazy bounded fragment reassembly (ADR-0003).
 
+mod endpoints;
+mod payload;
+pub use endpoints::*;
+pub use payload::Payload;
 mod primitives;
 use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -17,21 +21,60 @@ use crate::timeline::{BeforeFrame, Timestamp};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum Lane {
-    /// Lane 0: unordered, unreliable, no-Nagle fast path for inputs, ACKs, and delta snapshots.
-    ///
-    /// Out-of-order datagrams MUST NOT be dropped at transport level so rollback `InputHistory`
-    /// can fill missing historical frames.
+    /// Unreliable inputs, ACKs and pings. Never coalesce late input history.
     UnreliableFast = 0,
-    /// Lane 1: reliable bulk transfers (full snapshots, `PortableCheckpoint`, replays).
-    ///
-    /// Unordered delivery is permitted; WebTransport drivers multiplex over 2–4 persistent streams.
-    ReliableBulk = 1,
-    /// Lane 2: strictly ordered reliable lightweight control and structural updates.
-    ReliableOrdered = 2,
+    /// Unreliable state snapshots eligible for latest-wins shedding.
+    UnreliableLatest = 1,
+    /// Independent reliable unordered messages.
+    ReliableUnordered = 2,
+    /// Reliable bulk transfers multiplexed over bounded long-lived streams.
+    ReliableBulk = 3,
+    /// Strictly ordered structural and control messages.
+    ReliableOrdered = 4,
+    /// Strictly ordered gameplay commands and RPCs.
+    ReliableOrderedGameplay = 5,
 }
-
 impl Lane {
-    /// Zero-based array index `0..3`.
+    /// Number of semantic lanes, independent of physical stream count.
+    pub const COUNT: usize = 6;
+    /// All lanes in wire order.
+    pub const ALL: [Self; Self::COUNT] = [
+        Self::UnreliableFast,
+        Self::UnreliableLatest,
+        Self::ReliableUnordered,
+        Self::ReliableBulk,
+        Self::ReliableOrdered,
+        Self::ReliableOrderedGameplay,
+    ];
+    /// Decode a lane discriminant, rejecting reserved values.
+    pub const fn from_u8(byte: u8) -> Option<Self> {
+        match byte {
+            0 => Some(Self::UnreliableFast),
+            1 => Some(Self::UnreliableLatest),
+            2 => Some(Self::ReliableUnordered),
+            3 => Some(Self::ReliableBulk),
+            4 => Some(Self::ReliableOrdered),
+            5 => Some(Self::ReliableOrderedGameplay),
+            _ => None,
+        }
+    }
+    /// Whether retransmission is unnecessary.
+    pub const fn is_unreliable(self) -> bool {
+        matches!(self, Self::UnreliableFast | Self::UnreliableLatest)
+    }
+    /// Whether newer state can supersede this payload.
+    pub const fn is_replaceable(self) -> bool {
+        matches!(self, Self::UnreliableLatest)
+    }
+    /// Whether delivery requires reliability.
+    pub const fn is_reliable(self) -> bool {
+        !self.is_unreliable()
+    }
+    /// Whether messages require in-order delivery within the lane.
+    pub const fn is_ordered(self) -> bool {
+        matches!(self, Self::ReliableOrdered | Self::ReliableOrderedGameplay)
+    }
+    /// Zero-based index into lane arrays.
     #[inline]
     #[must_use]
     pub const fn index(self) -> usize {
@@ -42,15 +85,15 @@ impl Lane {
 /// Declares which layer owns retransmission for a lane (Zero Double-ARQ Gate).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReliabilityOwner {
-    /// No retransmission (Lane 0 fast datagrams).
+    /// No retransmission (unreliable datagrams).
     None,
     /// Underlying protocol owns reliability natively (QUIC, Steam GNS, WebRTC SCTP, TCP/WS).
     Native,
-    /// Driver runs software selective ARQ (Raw UDP Lanes 1 & 2 only).
+    /// Driver runs software selective ARQ (reliable UDP lanes only).
     Software,
 }
 
-/// Underlying capability of `Lane::UnreliableFast`.
+/// Underlying capability of both unreliable lanes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UnreliableCapability {
     /// True unordered datagrams (QUIC Datagram, UDP, GNS UnreliableNoDelay).
@@ -59,7 +102,7 @@ pub enum UnreliableCapability {
     PartialReliability,
     /// Reliable TCP stream fallback (`wss://`): core MUST drop `input_redundancy` to `1`.
     ReliableFallback,
-    /// Fast lane unavailable.
+    /// Unreliable lanes unavailable.
     Unsupported,
 }
 
@@ -72,7 +115,7 @@ pub enum BulkCapability {
     IndependentStreams,
     /// Reliable unordered messages.
     ReliableUnordered,
-    /// Reliable ordered lane (e.g. GNS Lane 1 or TCP).
+    /// Reliable ordered delivery (e.g. GNS or TCP).
     ReliableOrdered,
 }
 
@@ -83,8 +126,8 @@ pub struct TransportCapabilities {
     pub unreliable: UnreliableCapability,
     /// Bulk-lane delivery semantics.
     pub bulk: BulkCapability,
-    /// Per-lane reliability owner `[Fast, Bulk, Ordered]`.
-    pub reliability_owner: [ReliabilityOwner; 3],
+    /// Per-lane reliability owner `in lane index order`.
+    pub reliability_owner: [ReliabilityOwner; Lane::COUNT],
     /// Whether transport payload is authenticated & encrypted on the wire.
     pub encrypted: bool,
     /// Whether the driver supplies native RTT/loss telemetry.
@@ -113,22 +156,43 @@ impl TransportCapabilities {
     #[inline]
     #[must_use]
     pub const fn obeys_zero_double_arq(&self) -> bool {
-        let [fast, bulk, ordered] = self.reliability_owner;
-        !matches!(fast, ReliabilityOwner::Software)
+        use ReliabilityOwner::{Native, Software};
+        let [fast, latest, ..] = self.reliability_owner;
+        !matches!(fast, Software)
+            && !matches!(latest, Software)
             && (!matches!(self.unreliable, UnreliableCapability::ReliableFallback)
                 || matches!(
-                    (bulk, ordered),
-                    (ReliabilityOwner::Native, ReliabilityOwner::Native)
+                    self.reliability_owner,
+                    [_, _, Native, Native, Native, Native]
                 ))
+    }
+    /// Delegate reliable delivery to the underlying transport.
+    pub const fn native_owners(
+        unreliable_owner: ReliabilityOwner,
+    ) -> [ReliabilityOwner; Lane::COUNT] {
+        use ReliabilityOwner::Native;
+        [
+            unreliable_owner,
+            unreliable_owner,
+            Native,
+            Native,
+            Native,
+            Native,
+        ]
+    }
+    /// Software ARQ for reliable lanes on raw datagram transports.
+    pub const fn software_reliable_owners() -> [ReliabilityOwner; Lane::COUNT] {
+        use ReliabilityOwner::{None, Software};
+        [None, None, Software, Software, Software, Software]
     }
 }
 
 /// Dynamic payload limits negotiated or updated when path MTU changes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PayloadLimits {
-    /// Maximum application payload accepted on `Lane::UnreliableFast` (after all framing overhead).
+    /// Maximum application payload on either unreliable lane after framing overhead.
     pub max_unreliable_payload: usize,
-    /// Maximum single message accepted on `Lane::ReliableBulk` / `Lane::ReliableOrdered`.
+    /// Maximum single message accepted on any reliable lane.
     pub max_reliable_message: usize,
     /// Preferred bulk chunk size for fair interleaving.
     pub preferred_bulk_chunk: usize,
@@ -185,8 +249,8 @@ pub struct TransportTelemetry {
     pub acked_bandwidth_bps: Option<u64>,
     /// Estimated bottleneck queueing delay above baseline `min_rtt` in microseconds.
     pub queue_delay_us: Option<u64>,
-    /// Per-lane counters `[Fast, Bulk, Ordered]`.
-    pub lanes: [LaneTelemetry; 3],
+    /// Per-lane counters `in lane index order`.
+    pub lanes: [LaneTelemetry; Lane::COUNT],
 }
 
 /// Outbound semantic message submitted to a [`TransportDriver`].
@@ -195,15 +259,16 @@ pub struct OutboundMessage {
     /// Semantic delivery lane.
     pub lane: Lane,
     /// Encoded payload bytes.
-    pub payload: Vec<u8>,
-    /// Optional expiration deadline for time-sensitive `UnreliableFast` payloads.
+    pub payload: Payload,
+    /// Optional expiration deadline for time-sensitive unreliable payloads.
     pub deadline: Option<Timestamp>,
-    /// Marks replaceable state snapshots that `ReliableFallback` (`wss://`) may safely drop under
-    /// `bufferedAmount` backpressure without ever dropping player inputs or Lane 2 updates.
-    pub is_replaceable_snapshot: bool,
 }
-
 impl OutboundMessage {
+    /// Whether backpressure can shed this message as stale state.
+    pub const fn is_replaceable(&self) -> bool {
+        self.lane.is_replaceable()
+    }
+
     /// The deadline is inclusive. A message without a deadline never expires.
     #[inline]
     #[must_use]
@@ -214,47 +279,58 @@ impl OutboundMessage {
         }
     }
 
-    /// Constructs an unreliable fast input/control message (never dropped as a replaceable snapshot).
+    /// Unreliable inputs, ACKs and pings. Never coalesce late input history.
     #[must_use]
-    pub fn fast_input(payload: Vec<u8>, deadline: Option<Timestamp>) -> Self {
+    pub fn fast_input(payload: impl Into<Payload>, deadline: Option<Timestamp>) -> Self {
         Self {
             lane: Lane::UnreliableFast,
-            payload,
+            payload: payload.into(),
             deadline,
-            is_replaceable_snapshot: false,
         }
     }
-
-    /// Constructs a replaceable unreliable state snapshot message.
+    /// Unreliable state snapshots eligible for latest-wins shedding.
     #[must_use]
-    pub fn fast_snapshot(payload: Vec<u8>, deadline: Option<Timestamp>) -> Self {
+    pub fn fast_snapshot(payload: impl Into<Payload>, deadline: Option<Timestamp>) -> Self {
         Self {
-            lane: Lane::UnreliableFast,
-            payload,
+            lane: Lane::UnreliableLatest,
+            payload: payload.into(),
             deadline,
-            is_replaceable_snapshot: true,
         }
     }
-
-    /// Constructs a `Lane::ReliableBulk` message.
+    /// Independent reliable unordered messages.
     #[must_use]
-    pub fn reliable_bulk(payload: Vec<u8>) -> Self {
+    pub fn reliable_unordered(payload: impl Into<Payload>) -> Self {
+        Self {
+            lane: Lane::ReliableUnordered,
+            payload: payload.into(),
+            deadline: None,
+        }
+    }
+    /// Reliable bulk transfers multiplexed over bounded long-lived streams.
+    #[must_use]
+    pub fn reliable_bulk(payload: impl Into<Payload>) -> Self {
         Self {
             lane: Lane::ReliableBulk,
-            payload,
+            payload: payload.into(),
             deadline: None,
-            is_replaceable_snapshot: false,
         }
     }
-
-    /// Constructs a `Lane::ReliableOrdered` structural/control message.
+    /// Strictly ordered structural and control messages.
     #[must_use]
-    pub fn reliable_ordered(payload: Vec<u8>) -> Self {
+    pub fn reliable_ordered(payload: impl Into<Payload>) -> Self {
         Self {
             lane: Lane::ReliableOrdered,
-            payload,
+            payload: payload.into(),
             deadline: None,
-            is_replaceable_snapshot: false,
+        }
+    }
+    /// Strictly ordered gameplay commands and RPCs.
+    #[must_use]
+    pub fn reliable_gameplay(payload: impl Into<Payload>) -> Self {
+        Self {
+            lane: Lane::ReliableOrderedGameplay,
+            payload: payload.into(),
+            deadline: None,
         }
     }
 }
@@ -330,12 +406,7 @@ impl FastAckMessage {
         let mut buf = [0u8; 32];
         let len = self.encode_into(&mut buf)?;
         let payload = buf.get(..len).ok_or(EncodeError::BufferFull)?.to_vec();
-        Ok(OutboundMessage {
-            lane: Lane::UnreliableFast,
-            payload,
-            deadline: None,
-            is_replaceable_snapshot: false,
-        })
+        Ok(OutboundMessage::fast_input(payload, None))
     }
 
     /// Decodes a [`FastAckMessage`] from a `Lane::UnreliableFast` payload.
@@ -394,7 +465,7 @@ pub struct InboundMessage {
     /// Monotonic timestamp when the driver received this payload.
     pub received_at: Timestamp,
     /// Raw payload bytes.
-    pub payload: Vec<u8>,
+    pub payload: Payload,
 }
 
 /// Explicit reason a [`TransportDriver::try_send`] refused to take ownership of a message.

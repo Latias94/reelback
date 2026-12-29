@@ -1,15 +1,15 @@
-//! Isolated `#![no_std]` Valve GameNetworkingSockets (GNS) / Steamworks semantic three-lane
+//! Isolated `#![no_std]` Valve GameNetworkingSockets (GNS) / Steamworks semantic six-lane
 //! [`reelback_core::TransportDriver`] adapter (ADR-0003).
 //!
 //! # Architecture
 //! Keeps proprietary C++ Steamworks SDK binaries out of the open-source dependency graph:
 //! - Games bind their `steamworks::NetworkingSockets` or Open-Source `GameNetworkingSockets`
 //!   handle via the minimal [`GnsSocketBackend`] trait.
-//! - [`GnsTransportDriver`] maps Reelback's 3 semantic lanes natively onto GNS flags & lane
+//! - [`GnsTransportDriver`] maps Reelback's six semantic lanes natively onto GNS flags & lane
 //!   priorities with **Zero Double-ARQ** (`software_retransmits == 0`):
-//!   - `Lane::UnreliableFast` -> `k_nSteamNetworkingSend_UnreliableNoDelay` (`UnreliableCapability::Datagram`)
-//!   - `Lane::ReliableBulk` -> GNS Lane 1 (`k_nSteamNetworkingSend_Reliable`, lower weight, `BulkCapability::ReliableOrdered`)
-//!   - `Lane::ReliableOrdered` -> GNS Lane 0 (`k_nSteamNetworkingSend_Reliable`, highest priority, carries symmetric `AuthHook` Steam Auth Session Ticket handshake)
+//!   - `Lane::UnreliableFast` and `Lane::UnreliableLatest` -> `k_nSteamNetworkingSend_UnreliableNoDelay` (`UnreliableCapability::Datagram`)
+//!   - `Lane::ReliableBulk` and `Lane::ReliableUnordered` -> GNS Lane 3 (`k_nSteamNetworkingSend_Reliable`, lower weight, `BulkCapability::ReliableOrdered`)
+//!   - `Lane::ReliableOrdered` and `Lane::ReliableOrderedGameplay` -> GNS Lane 0 (`k_nSteamNetworkingSend_Reliable`, highest priority, carries symmetric `AuthHook` Steam Auth Session Ticket handshake)
 //! - Maps native `SteamNetConnectionRealTimeStatus_t` ([`GnsQuickStatus`]) directly into
 //!   [`reelback_core::TransportTelemetry`].
 //! - The `mock` feature provides `MockGnsBackend` for deterministic in-process loopback and `TransportMux` tests.

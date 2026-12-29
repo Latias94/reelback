@@ -192,6 +192,22 @@ fn room_wire_costs_and_clock_survive_offline_capture() {
 }
 
 #[test]
+fn legacy_binary_lane_tags_stay_stable() {
+    for (code, lane) in [
+        (0, Lane::UnreliableFast),
+        (1, Lane::ReliableBulk),
+        (2, Lane::ReliableOrdered),
+    ] {
+        let mut r = recorder(1);
+        r.begin_tick(CompletedTick(1), 0);
+        r.on_event(TelemetryEvent::BudgetDrop { lane, bytes: 7 });
+        r.finish_tick();
+        assert_eq!(r.encode_rbtrace().unwrap()[79], code);
+        read(&r);
+    }
+}
+
+#[test]
 fn custom_markers_never_alias_builtin_events() {
     let mut r = recorder(1);
     r.begin_tick(CompletedTick(0), 0);
@@ -202,11 +218,7 @@ fn custom_markers_never_alias_builtin_events() {
     for kind in [0, 1, 2, 3, 4, 5, u16::MAX] {
         r.record_custom_event(TraceCategory::Rollback, kind, 7, 1);
     }
-    for lane in [
-        Lane::UnreliableFast,
-        Lane::ReliableBulk,
-        Lane::ReliableOrdered,
-    ] {
+    for lane in Lane::ALL {
         r.on_event(TelemetryEvent::BudgetDrop {
             lane,
             bytes: usize::MAX,
@@ -216,7 +228,7 @@ fn custom_markers_never_alias_builtin_events() {
     let doc = read(&r);
     let frame = &doc.frames[0];
     assert_eq!(frame.rollback_steps, 1);
-    assert_eq!(frame.budget_drops, 3);
+    assert_eq!(frame.budget_drops, Lane::COUNT as u32);
     assert!(matches!(frame.events[0], TraceEventPayload::Builtin(_)));
     assert!(matches!(
         frame.events[2],
@@ -348,7 +360,7 @@ fn valid_digest_does_not_authorize_malformed_lengths_or_tags() {
         assert_eq!(check(bad), err);
     }
     // A valid checksum must not admit noncanonical booleans or unknown lanes.
-    for (tag, value) in [(2, 2), (4, 3)] {
+    for (tag, value) in [(2, 2), (4, 6)] {
         let mut bad = body.clone();
         bad[78] = tag;
         bad[79] = value;

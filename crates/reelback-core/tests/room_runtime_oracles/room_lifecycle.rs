@@ -15,11 +15,7 @@ fn test_caps(unreliable: UnreliableCapability) -> TransportCapabilities {
     TransportCapabilities {
         unreliable,
         bulk: BulkCapability::ReliableUnordered,
-        reliability_owner: [
-            ReliabilityOwner::None,
-            ReliabilityOwner::Native,
-            ReliabilityOwner::Native,
-        ],
+        reliability_owner: TransportCapabilities::native_owners(ReliabilityOwner::None),
         encrypted: true,
         native_telemetry: false,
     }
@@ -2156,7 +2152,7 @@ impl TransportDriver for ScriptedRoomDriver {
                 error: err,
             });
         }
-        if message.lane == Lane::UnreliableFast
+        if message.lane.is_unreliable()
             && self
                 .fast_limit
                 .is_some_and(|limit| self.staged_outbound.len() >= limit)
@@ -2166,7 +2162,7 @@ impl TransportDriver for ScriptedRoomDriver {
                 error: SendError::WouldBlock,
             });
         }
-        if message.lane == Lane::UnreliableFast
+        if message.lane.is_unreliable()
             && let Some(err) = self.fail_fast_with
         {
             return Err(RejectedMessage {
@@ -2277,14 +2273,14 @@ fn server_room_poll_flushes_ack_rejects_server_peer_id_and_fails_closed_on_fatal
             session: s1,
             lane: Lane::ReliableOrdered,
             received_at: Timestamp::from_millis(10),
-            payload: in_game_msg.clone(),
+            payload: in_game_msg.clone().into(),
         }));
     drv.inbound
         .push_back(TransportEvent::Message(InboundMessage {
             session: s1,
             lane: Lane::UnreliableFast,
             received_at: Timestamp::from_millis(10),
-            payload: ping_msg,
+            payload: ping_msg.into(),
         }));
 
     let mut server = ServerRoom::new(schemas.clone(), ServerRoomConfig::default());
@@ -2343,7 +2339,7 @@ fn server_room_poll_flushes_ack_rejects_server_peer_id_and_fails_closed_on_fatal
             session: s1,
             lane: Lane::ReliableOrdered,
             received_at: Timestamp::from_millis(20),
-            payload: in_game_msg,
+            payload: in_game_msg.into(),
         }));
     let mut fatal_server = ServerRoom::new(schemas, ServerRoomConfig::default());
     fatal_server.mount_driver(SharedFlushDriver {
@@ -2391,7 +2387,7 @@ fn client_room_hardens_early_bulk_app_msg_unsolicited_ack_mtu_pause_and_scope_ac
             session: sid,
             lane: Lane::ReliableOrdered,
             received_at: Timestamp::from_millis(1),
-            payload: vec![WIRE_TAG_SERVER_IN_GAME_ACK, 2, 2, 32],
+            payload: vec![WIRE_TAG_SERVER_IN_GAME_ACK, 2, 2, 32].into(),
         }));
 
     let mut client = ClientRoom::new(drv, schemas, ClientRoomConfig::default());
@@ -2416,7 +2412,7 @@ fn client_room_hardens_early_bulk_app_msg_unsolicited_ack_mtu_pause_and_scope_ac
             session: sid,
             lane: Lane::ReliableBulk,
             received_at: Timestamp::from_millis(2),
-            payload: bulk_app,
+            payload: bulk_app.into(),
         }));
     c_evs.clear();
     let _ = client.poll(Timestamp::from_millis(2), PollBudget::default(), &mut c_evs);
@@ -2434,7 +2430,7 @@ fn client_room_hardens_early_bulk_app_msg_unsolicited_ack_mtu_pause_and_scope_ac
             session: sid,
             lane: Lane::ReliableOrdered,
             received_at: Timestamp::from_millis(3),
-            payload: vec![WIRE_TAG_SERVER_IN_GAME_ACK, 2, 2, 32],
+            payload: vec![WIRE_TAG_SERVER_IN_GAME_ACK, 2, 2, 32].into(),
         }));
     c_evs.clear();
     let _ = client.poll(Timestamp::from_millis(3), PollBudget::default(), &mut c_evs);
@@ -2532,7 +2528,7 @@ fn client_room_hardens_early_bulk_app_msg_unsolicited_ack_mtu_pause_and_scope_ac
                 session: sid,
                 lane: Lane::ReliableOrdered,
                 received_at: Timestamp::from_millis(10),
-                payload: p,
+                payload: p.into(),
             }));
     }
     // 4097th spawn followed immediately by an AppMessage in the SAME poll batch!
@@ -2544,7 +2540,7 @@ fn client_room_hardens_early_bulk_app_msg_unsolicited_ack_mtu_pause_and_scope_ac
             session: sid,
             lane: Lane::ReliableOrdered,
             received_at: Timestamp::from_millis(10),
-            payload: overflow_spawn,
+            payload: overflow_spawn.into(),
         }));
     let mut trailing_app = vec![WIRE_TAG_APP_MESSAGE];
     trailing_app.extend_from_slice(b"must-be-frozen");
@@ -2555,7 +2551,7 @@ fn client_room_hardens_early_bulk_app_msg_unsolicited_ack_mtu_pause_and_scope_ac
             session: sid,
             lane: Lane::ReliableOrdered,
             received_at: Timestamp::from_millis(10),
-            payload: trailing_app,
+            payload: trailing_app.into(),
         }));
 
     c_evs.clear();
@@ -2973,7 +2969,7 @@ fn mode_b_redundant_input_bundle_recovers_dropped_frames_dedups_and_drives_clock
             session: sid,
             lane: Lane::ReliableOrdered,
             received_at: t0,
-            payload: vec![WIRE_TAG_SERVER_IN_GAME_ACK, 2, 2, 32],
+            payload: vec![WIRE_TAG_SERVER_IN_GAME_ACK, 2, 2, 32].into(),
         }));
     let _ = ws_client.poll(t0, PollBudget::default(), &mut c_evs);
     ws_client.driver_mut().staged_outbound.clear();
@@ -3133,12 +3129,12 @@ fn lifecycle_burst_coalesces_blocked_acks_and_fences_old_lane_zero() {
         let _ = client.poll(now, PollBudget::default(), &mut events);
         events
     };
-    let inbound = |lane, payload| {
+    let inbound = |lane, payload: Vec<u8>| {
         TransportEvent::Message(InboundMessage {
             session: sid,
             lane,
             received_at: now,
-            payload,
+            payload: payload.into(),
         })
     };
     poll(&mut client);

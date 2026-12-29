@@ -1,8 +1,8 @@
-//! Headless Chromium <-> Native WebTransport 3-lane E2E echo server harness.
+//! Headless Chromium <-> Native WebTransport six-lane E2E echo server harness.
 //!
 //! Spawns a `SelfSignedIdentity` (13-day dev/LAN cert), `CertBootstrapServer` (`/cert-hash`),
 //! and `WebTransportServerDriver` on loopback, prints one JSON ready line to stdout, echoes
-//! messages on all 3 semantic lanes (`UnreliableFast`, `ReliableBulk`, `ReliableOrdered`), and
+//! messages on all six semantic lanes, and
 //! exits cleanly once the browser client disconnects (or on 20s safety timeout).
 
 #![forbid(unsafe_code)]
@@ -81,6 +81,11 @@ fn main() {
                 }
                 TransportEvent::Message(msg) => {
                     let reply = match msg.lane {
+                        Lane::UnreliableLatest => OutboundMessage::fast_snapshot(msg.payload, None),
+                        Lane::ReliableUnordered => OutboundMessage::reliable_unordered(msg.payload),
+                        Lane::ReliableOrderedGameplay => {
+                            OutboundMessage::reliable_gameplay(msg.payload)
+                        }
                         Lane::UnreliableFast => {
                             echoed_fast += 1;
                             OutboundMessage::fast_input(msg.payload, None)

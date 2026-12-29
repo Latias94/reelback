@@ -23,10 +23,10 @@
 //!   ephemeral secret keys and ratcheting internal PRNG states forward. Sessions promote (and
 //!   invoke [`reelback_core::AuthHook`]) only after the client's 3-way `HandshakeConfirm` proves
 //!   live possession of the fresh session keys.
-//! - **Three-lane isolation**:
-//!   - `Lane::UnreliableFast`: unretried datagrams (`software_retransmits == 0`) with deadline drop.
-//!   - `Lane::ReliableBulk`: unordered chunked transfer with lazy bounded reassembly and selective ARQ.
-//!   - `Lane::ReliableOrdered`: ordered reliable messages on an independent KCP-style selective ARQ
+//! - **Six semantic lanes over three physical paths**:
+//!   - `Lane::UnreliableFast` and `Lane::UnreliableLatest`: unretried datagrams (`software_retransmits == 0`) with deadline drop.
+//!   - `Lane::ReliableBulk` and `Lane::ReliableUnordered`: unordered chunked transfer with lazy bounded reassembly and selective ARQ.
+//!   - `Lane::ReliableOrdered` and `Lane::ReliableOrderedGameplay`: ordered reliable messages on an independent KCP-style selective ARQ
 //!     window (`1.5x` RTO backoff, fast retransmit after 2 out-of-order skips).
 //!
 //! # Example — Sans-IO 3-Way Authenticated Handshake

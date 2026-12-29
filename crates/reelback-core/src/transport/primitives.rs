@@ -5,7 +5,7 @@ impl PayloadLimits {
     /// Checks the negotiated ceiling before allocating or consuming a message.
     pub fn check_outbound(&self, msg: &OutboundMessage) -> Result<(), SendError> {
         let maximum = match msg.lane {
-            Lane::UnreliableFast => self.max_unreliable_payload,
+            Lane::UnreliableFast | Lane::UnreliableLatest => self.max_unreliable_payload,
             _ => self.max_reliable_message,
         };
         if maximum == 0 {
@@ -38,7 +38,7 @@ pub fn validate_outbound_send(
             message: msg,
         });
     }
-    Ok(if msg.lane == Lane::UnreliableFast && msg.is_expired(now) {
+    Ok(if msg.lane.is_unreliable() && msg.is_expired(now) {
         OutboundSendDisposition::ExpiredDrop
     } else {
         OutboundSendDisposition::Send(msg)
@@ -178,13 +178,24 @@ impl BoundedEventQueue {
         let local_full = self.session_full(sid);
         let mut evicted = None;
         if local_full || self.data_len >= limit {
-            let fast = message.lane == Lane::UnreliableFast;
+            let fast = message.lane.is_unreliable();
             let same_session = local_full || fast;
             let victim = (limit > 0 && self.data_len <= limit)
                 .then(|| {
-                    self.events.iter().position(|e| {
-                        matches!(e, TransportEvent::Message(m) if m.lane == Lane::UnreliableFast
+                    // A snapshot must never displace an input. Prefer stale snapshots
+                    // before applying normal datagram overflow policy to other traffic.
+                    let oldest = |lane| {
+                        self.events.iter().position(|e| {
+                            matches!(e, TransportEvent::Message(m) if m.lane == lane
                             && (!same_session || m.session == sid))
+                        })
+                    };
+                    oldest(Lane::UnreliableLatest).or_else(|| {
+                        if message.lane.is_replaceable() {
+                            None
+                        } else {
+                            oldest(Lane::UnreliableFast)
+                        }
                     })
                 })
                 .flatten();

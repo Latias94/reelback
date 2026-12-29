@@ -16,10 +16,10 @@ fn send_msg<D: TransportDriver>(
     msg: &RelayWireMessage,
 ) {
     let bytes = encode_relay_message(msg).unwrap();
-    let out = match msg.required_lane() {
-        Lane::UnreliableFast => OutboundMessage::fast_input(bytes, None),
-        Lane::ReliableBulk => OutboundMessage::reliable_bulk(bytes),
-        Lane::ReliableOrdered => OutboundMessage::reliable_ordered(bytes),
+    let out = OutboundMessage {
+        lane: msg.required_lane(),
+        payload: bytes.into(),
+        deadline: None,
     };
     driver.try_send(session, out, Timestamp::ZERO).unwrap();
 }
@@ -773,8 +773,8 @@ mod scripted {
     #[derive(Default)]
     struct Driver {
         events: Vec<TransportEvent>,
-        sent: Vec<(SessionId, Vec<u8>)>,
-        queued: Vec<(SessionId, Vec<u8>)>,
+        sent: Vec<(SessionId, reelback_core::Payload)>,
+        queued: Vec<(SessionId, reelback_core::Payload)>,
         reject: Option<SendError>,
         fail_through: u32,
         blocked: Option<SessionId>,
@@ -782,7 +782,7 @@ mod scripted {
         session_limits: Option<(SessionId, PayloadLimits)>,
         blocked_attempts: usize,
         blocked_datagrams: usize,
-        snapshots: std::collections::BTreeMap<SessionId, Vec<u8>>,
+        snapshots: std::collections::BTreeMap<SessionId, reelback_core::Payload>,
         closed: Vec<SessionId>,
     }
     fn sid(n: u32) -> SessionId {
@@ -797,7 +797,7 @@ mod scripted {
                 session: sid(n),
                 lane: msg.required_lane(),
                 received_at: Timestamp::from_micros(1),
-                payload: encode_relay_message(&msg).unwrap(),
+                payload: encode_relay_message(&msg).unwrap().into(),
             }));
         }
         fn register(&mut self, n: u64) {
@@ -875,7 +875,7 @@ mod scripted {
                     error: SendError::WouldBlock,
                 });
             }
-            if message.is_replaceable_snapshot {
+            if message.is_replaceable() {
                 self.snapshots.insert(session, message.payload);
             } else {
                 self.queued.push((session, message.payload));
@@ -925,7 +925,7 @@ mod scripted {
     }
 
     #[test]
-    fn last_recipient_takes_the_validated_datagram_allocation() {
+    fn all_recipients_share_the_validated_datagram_allocation() {
         let (mut relay, mut d) = room();
         d.register(1);
         let payload = encode_relay_message(&state(1, 1, 1, b"sample")).unwrap();
@@ -934,7 +934,7 @@ mod scripted {
             session: sid(1),
             lane: Lane::UnreliableFast,
             received_at: Timestamp::ZERO,
-            payload,
+            payload: payload.into(),
         }));
         let _ = d.poll_relay(&mut relay, 1);
         let recipients: Vec<_> = d
@@ -942,7 +942,7 @@ mod scripted {
             .iter()
             .filter_map(|(session, bytes)| (bytes.as_ptr() == allocation).then_some(*session))
             .collect();
-        assert_eq!(recipients, [sid(4)]);
+        assert_eq!(recipients, [sid(2), sid(3), sid(4)]);
         assert_eq!(relay.stats().forwarded_states, 1);
     }
 
@@ -3617,7 +3617,7 @@ mod scripted {
                 session: sid(2),
                 lane: Lane::UnreliableFast,
                 received_at: Timestamp::from_micros(2),
-                payload,
+                payload: payload.into(),
             }));
         }
         page(&mut relay, &mut d, 2, 64);
@@ -3651,7 +3651,7 @@ mod scripted {
                 session: sid(peer),
                 lane,
                 received_at: Timestamp::from_micros(3),
-                payload: encode_relay_message(&msg).unwrap(),
+                payload: encode_relay_message(&msg).unwrap().into(),
             }));
         }
         for msg in [
@@ -3787,7 +3787,7 @@ mod scripted {
             },
         );
         assert!(outcome.has_pending_work);
-        assert_eq!(d.sent, [(sid(2), bytes)]);
+        assert_eq!(d.sent, [(sid(2), bytes.into())]);
         assert_eq!(d.blocked_attempts, 1);
     }
 
@@ -4233,11 +4233,7 @@ mod scripted {
         let caps = TransportCapabilities {
             unreliable: UnreliableCapability::Datagram,
             bulk: BulkCapability::ReliableUnordered,
-            reliability_owner: [
-                ReliabilityOwner::None,
-                ReliabilityOwner::Native,
-                ReliabilityOwner::Native,
-            ],
+            reliability_owner: TransportCapabilities::native_owners(ReliabilityOwner::None),
             encrypted: true,
             native_telemetry: false,
         };

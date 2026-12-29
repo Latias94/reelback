@@ -8,7 +8,7 @@ repository.workspace = true
 homepage.workspace = true
 documentation = "https://docs.rs/reelback-steam"
 readme = "README.md"
-description = "Isolated #![no_std] Valve GameNetworkingSockets / Steamworks semantic 3-lane TransportDriver adapter for Reelback (ADR-0003)."
+description = "Isolated #![no_std] Valve GameNetworkingSockets / Steamworks semantic six-lane TransportDriver adapter for Reelback (ADR-0003)."
 
 [package.metadata.docs.rs]
 all-features = true

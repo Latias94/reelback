@@ -62,7 +62,7 @@ fn inbound(session: SessionId, size: usize) -> InternalEvent {
     InternalEvent::Inbound(InboundMessage {
         session,
         lane: Lane::ReliableOrdered,
-        payload: vec![0; size],
+        payload: vec![0; size].into(),
         received_at: Timestamp::ZERO,
     })
 }

@@ -244,7 +244,7 @@ pub(super) struct WebRtcSession {
     pub(super) lifecycle: PeerLifecycle,
     pub(super) connected_delivered: bool,
     pub(super) pending_normal: usize,
-    pub(super) channels: [Option<ChannelId>; 3],
+    pub(super) channels: [Option<ChannelId>; Lane::COUNT],
     pub(super) capabilities: TransportCapabilities,
     pub(super) remote_sdp_max_message_size: usize,
     pub(super) limits: PayloadLimits,
@@ -257,7 +257,7 @@ pub(super) struct WebRtcSession {
     pub(super) tx_bytes: u64,
     pub(super) rx_bytes: u64,
     pub(super) application_drops: u64,
-    pub(super) lane_buffered_bytes: [usize; 3],
+    pub(super) lane_buffered_bytes: [usize; Lane::COUNT],
 }
 
 impl WebRtcSession {
@@ -286,7 +286,7 @@ impl WebRtcSession {
                 pending_req: None,
                 pending_accept: None,
             },
-            channels: [None; 3],
+            channels: [None; Lane::COUNT],
             limits: PayloadLimits {
                 max_unreliable_payload: config.max_unreliable_payload,
                 max_reliable_message: config.max_reliable_message,
@@ -300,7 +300,7 @@ impl WebRtcSession {
             tx_bytes: 0,
             rx_bytes: 0,
             application_drops: 0,
-            lane_buffered_bytes: [0; 3],
+            lane_buffered_bytes: [0; Lane::COUNT],
         }
     }
 
@@ -315,13 +315,9 @@ impl WebRtcSession {
     }
 
     pub(super) fn lane_for_channel(&self, id: ChannelId) -> Option<Lane> {
-        [
-            Lane::UnreliableFast,
-            Lane::ReliableBulk,
-            Lane::ReliableOrdered,
-        ]
-        .into_iter()
-        .find(|&lane| self.channel_id(lane) == Some(id))
+        Lane::ALL
+            .into_iter()
+            .find(|&lane| self.channel_id(lane) == Some(id))
     }
 
     pub(super) fn all_channels_open(&self) -> bool {
@@ -359,15 +355,19 @@ impl WebRtcSession {
 
 pub(super) fn channel_config_matches_lane(lane: Lane, cfg: &ChannelConfig) -> bool {
     match lane {
-        Lane::UnreliableFast => {
+        Lane::UnreliableFast | Lane::UnreliableLatest => {
             !cfg.ordered
                 && matches!(
                     cfg.reliability,
                     Reliability::MaxRetransmits { retransmits: 0 }
                 )
         }
-        Lane::ReliableBulk => !cfg.ordered && matches!(cfg.reliability, Reliability::Reliable),
-        Lane::ReliableOrdered => cfg.ordered && matches!(cfg.reliability, Reliability::Reliable),
+        Lane::ReliableBulk | Lane::ReliableUnordered => {
+            !cfg.ordered && matches!(cfg.reliability, Reliability::Reliable)
+        }
+        Lane::ReliableOrdered | Lane::ReliableOrderedGameplay => {
+            cfg.ordered && matches!(cfg.reliability, Reliability::Reliable)
+        }
     }
 }
 

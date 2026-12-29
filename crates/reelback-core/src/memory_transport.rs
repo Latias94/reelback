@@ -85,11 +85,7 @@ impl Session {
                 UnreliableCapability::Datagram
             },
             bulk: BulkCapability::IndependentStreams,
-            reliability_owner: [
-                ReliabilityOwner::None,
-                ReliabilityOwner::Native,
-                ReliabilityOwner::Native,
-            ],
+            reliability_owner: TransportCapabilities::native_owners(ReliabilityOwner::None),
             encrypted: true,
             native_telemetry: true,
         }
@@ -335,6 +331,7 @@ impl InMemoryConnector {
                 client: Some(id),
             },
             session_id: id,
+            scratch: Vec::new(),
             rejected,
         }
     }
@@ -516,6 +513,7 @@ impl InMemoryServerDriver {
 pub struct InMemoryClientDriver {
     endpoint: Endpoint,
     session_id: SessionId,
+    scratch: Vec<TransportEvent>,
     rejected: Option<DisconnectReason>,
 }
 impl InMemoryClientDriver {
@@ -593,3 +591,54 @@ macro_rules! endpoint_driver {
 }
 endpoint_driver!(InMemoryServerDriver);
 endpoint_driver!(InMemoryClientDriver);
+
+impl crate::ServerTransport for InMemoryServerDriver {
+    fn peer_id(&self, session: SessionId) -> Option<PeerId> {
+        self.peer_id(session)
+    }
+    fn active_session_count(&self) -> usize {
+        self.endpoint
+            .hub
+            .borrow()
+            .sessions
+            .values()
+            .filter(|s| s.open() && s.peer.is_some())
+            .count()
+    }
+}
+impl crate::ClientTransport for InMemoryClientDriver {
+    fn poll_client(
+        &mut self,
+        now: Timestamp,
+        events: &mut Vec<crate::ClientTransportEvent>,
+        budget: PollBudget,
+    ) -> PollOutcome {
+        let mut scratch = core::mem::take(&mut self.scratch);
+        let outcome = self.poll(now, &mut scratch, budget);
+        events.extend(scratch.drain(..).map(crate::ClientTransportEvent::from));
+        self.scratch = scratch;
+        outcome
+    }
+    fn try_send(
+        &mut self,
+        message: OutboundMessage,
+        now: Timestamp,
+    ) -> Result<(), RejectedMessage> {
+        TransportDriver::try_send(self, self.session_id, message, now)
+    }
+    fn capabilities(&self) -> Option<TransportCapabilities> {
+        TransportDriver::capabilities(self, self.session_id)
+    }
+    fn payload_limits(&self) -> Option<PayloadLimits> {
+        TransportDriver::payload_limits(self, self.session_id)
+    }
+    fn telemetry(&self, now: Timestamp) -> Option<TransportTelemetry> {
+        TransportDriver::telemetry(self, self.session_id, now)
+    }
+    fn flush(&mut self, now: Timestamp) {
+        TransportDriver::flush(self, now)
+    }
+    fn disconnect(&mut self, reason: DisconnectReason) {
+        TransportDriver::disconnect(self, self.session_id, reason)
+    }
+}

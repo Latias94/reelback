@@ -416,8 +416,8 @@ fn main() {
     assert_eq!(rejected_bad, bad_auth_n);
     drop(bad_clients);
 
-    // 2. Active tick loop: clients send 48-byte Lane 0 input every tick + 32-byte Lane 2 ordered every 6 ticks;
-    //    server polls TransportMux, returns 96-byte timestamped snapshots back on Lane 0, echoes Lane 2 ordered,
+    // 2. Active tick loop: clients send 48-byte Lane 0 input every tick + 32-byte Lane 4 ordered every 6 ticks;
+    //    server polls TransportMux, returns 96-byte timestamped snapshots back on Lane 1, echoes Lane 4 ordered,
     //    and records server tick CPU latency.
     let mut tick_lat = LatencyRecorder::with_capacity(ticks);
     let mut by_kind: BTreeMap<_, _> = counts
@@ -501,11 +501,11 @@ fn main() {
                     let reply = match msg.lane {
                         Lane::ReliableOrdered => OutboundMessage::reliable_ordered(msg.payload),
                         Lane::UnreliableFast => {
-                            let mut snapshot = msg.payload;
+                            let mut snapshot = msg.payload.into_vec();
                             snapshot.resize(96, 0x55);
                             OutboundMessage::fast_snapshot(snapshot, None)
                         }
-                        Lane::ReliableBulk => continue,
+                        _ => continue,
                     };
                     match mux.try_send(msg.session, reply, now) {
                         Ok(()) => srv_msg_tx += 1,
@@ -545,13 +545,13 @@ fn main() {
                                 c.duplicate_acked += 1;
                             }
                         }
-                        Lane::UnreliableFast => {
+                        Lane::UnreliableLatest => {
                             let sent = u64::from_le_bytes(m.payload[2..10].try_into().unwrap());
                             stats
                                 .fast
                                 .record(Duration::from_micros(now_ts().as_micros() - sent));
                         }
-                        Lane::ReliableBulk => {}
+                        _ => {}
                     }
                 }
             }

@@ -106,7 +106,7 @@ enum ClientLifecycle {
     Loading(Connection),
     Entering {
         connection: Connection,
-        early_app_messages: VecDeque<(Lane, Vec<u8>)>,
+        early_app_messages: VecDeque<(Lane, crate::Payload)>,
         early_app_bytes: usize,
         early_cuts: VecDeque<Vec<u8>>,
         early_cut_bytes: usize,
@@ -936,7 +936,7 @@ impl<D: TransportDriver> ClientRoom<D> {
     }
 
     /// Sends one tick-stamped opaque client input payload on `Lane::UnreliableFast`
-    /// (`is_replaceable_snapshot = false`, never dropped by `wss://` snapshot backpressure).
+    /// (`non-replaceable`, never dropped by `wss://` snapshot backpressure).
     ///
     /// Automatically packs up to `effective_input_redundancy(desired_input_redundancy)` recent
     /// unacknowledged inputs newest-first within the current path MTU (`WIRE_TAG_CLIENT_INPUT_BUNDLE`)
@@ -1257,7 +1257,7 @@ impl<D: TransportDriver> ClientRoom<D> {
         &mut self,
         now: Timestamp,
         lane: Lane,
-        payload: &[u8],
+        payload: &crate::Payload,
         out_events: &mut dyn FnMut(ClientEventRef<'_>),
     ) {
         let Some((&tag, body)) = payload.split_first() else {
@@ -1433,7 +1433,7 @@ impl<D: TransportDriver> ClientRoom<D> {
                     self.fail_closed(SCOPE_ACK_OVERFLOW_FAULT_CODE);
                 }
             }
-            (Lane::UnreliableFast, WIRE_TAG_STATE_BATCH_COMPACT) => {
+            (Lane::UnreliableLatest | Lane::UnreliableFast, WIRE_TAG_STATE_BATCH_COMPACT) => {
                 let _ = self.handle_state_batch_datagram(now, payload, out_events);
             }
             (Lane::UnreliableFast, WIRE_TAG_SERVER_INPUT_ACK) => {
@@ -1443,7 +1443,10 @@ impl<D: TransportDriver> ClientRoom<D> {
                     self.apply_server_input_ack(contig, bitmap, clock_err, server_tick, seq, now);
                 }
             }
-            (Lane::UnreliableFast, WIRE_TAG_STATE_BATCH_WITH_INPUT_ACK) => {
+            (
+                Lane::UnreliableLatest | Lane::UnreliableFast,
+                WIRE_TAG_STATE_BATCH_WITH_INPUT_ACK,
+            ) => {
                 if payload.len() > self.config.decode_budget.max_packet_bytes {
                     return;
                 }
@@ -1479,7 +1482,7 @@ impl<D: TransportDriver> ClientRoom<D> {
                 }
             }
             (lane, WIRE_TAG_APP_MESSAGE) => {
-                if let Some(body) = payload.get(1..) {
+                if let Some((_, body)) = payload.strip_prefix_byte() {
                     match self.stage() {
                         PeerStage::Loading => {}
                         PeerStage::Entering => {
@@ -1498,13 +1501,13 @@ impl<D: TransportDriver> ClientRoom<D> {
                                 self.fail_closed(EARLY_APP_OVERFLOW_FAULT_CODE);
                             } else {
                                 *early_app_bytes = next_bytes;
-                                early_app_messages.push_back((lane, body.to_vec()));
+                                early_app_messages.push_back((lane, body));
                             }
                         }
                         PeerStage::InGame => {
                             out_events(ClientEventRef::AppMessageReceived {
                                 lane,
-                                payload: body,
+                                payload: &body,
                             });
                         }
                     }

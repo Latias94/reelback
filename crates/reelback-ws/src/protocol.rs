@@ -1,4 +1,4 @@
-//! Binary WebSocket three-lane message framing protocol (ADR-0003).
+//! Binary WebSocket six-lane message framing protocol (ADR-0003).
 //!
 //! Handshake frames reuse [`reelback_core::transport_framing::dual_limit`]; this module adds the
 //! WebSocket semantic-lane data frame (`0x10`).
@@ -25,8 +25,6 @@ pub const WS_DATA_FLAG_REPLACEABLE_SNAPSHOT: u8 = 0x01;
 pub struct DecodedDataFrame<'a> {
     /// Semantic lane carried by this WebSocket binary message.
     pub lane: Lane,
-    /// Whether the sender tagged this message as a replaceable state snapshot.
-    pub is_replaceable_snapshot: bool,
     /// Raw application payload slice.
     pub payload: &'a [u8],
 }
@@ -34,14 +32,13 @@ pub struct DecodedDataFrame<'a> {
 /// Encodes a semantic lane application payload into a binary WebSocket frame.
 pub fn encode_data_frame(
     lane: Lane,
-    is_replaceable_snapshot: bool,
     payload: &[u8],
     max_payload: usize,
 ) -> Result<Vec<u8>, ProtocolError> {
     if payload.len() > max_payload {
         return Err(ProtocolError::PayloadTooLarge);
     }
-    let flags = if is_replaceable_snapshot {
+    let flags = if lane.is_replaceable() {
         WS_DATA_FLAG_REPLACEABLE_SNAPSHOT
     } else {
         0
@@ -55,7 +52,7 @@ pub fn encode_data_frame(
 }
 
 /// Decodes a semantic lane application payload from a binary WebSocket message, enforcing the
-/// lane-specific ceiling (`max_unreliable_payload` for Lane 0 vs `max_reliable_message` for Lanes 1/2).
+/// lane-specific ceiling for unreliable or reliable traffic.
 pub fn decode_data_frame(
     raw: &[u8],
     max_unreliable_payload: usize,
@@ -67,28 +64,19 @@ pub fn decode_data_frame(
     }
     let lane_byte = *raw.get(1).ok_or(ProtocolError::MalformedFrame)?;
     let flags = *raw.get(2).ok_or(ProtocolError::MalformedFrame)?;
-    let lane = match lane_byte {
-        0 => Lane::UnreliableFast,
-        1 => Lane::ReliableBulk,
-        2 => Lane::ReliableOrdered,
-        _ => return Err(ProtocolError::MalformedFrame),
-    };
-    if (flags & !WS_DATA_FLAG_REPLACEABLE_SNAPSHOT) != 0 {
+    let lane = Lane::from_u8(lane_byte).ok_or(ProtocolError::MalformedFrame)?;
+    if flags != u8::from(lane.is_replaceable()) {
         return Err(ProtocolError::MalformedFrame);
     }
     let payload = raw.get(3..).ok_or(ProtocolError::MalformedFrame)?;
     let lane_limit = match lane {
-        Lane::UnreliableFast => max_unreliable_payload,
-        Lane::ReliableBulk | Lane::ReliableOrdered => max_reliable_message,
+        Lane::UnreliableFast | Lane::UnreliableLatest => max_unreliable_payload,
+        _ => max_reliable_message,
     };
     if payload.len() > lane_limit {
         return Err(ProtocolError::PayloadTooLarge);
     }
-    Ok(DecodedDataFrame {
-        lane,
-        is_replaceable_snapshot: (flags & WS_DATA_FLAG_REPLACEABLE_SNAPSHOT) != 0,
-        payload,
-    })
+    Ok(DecodedDataFrame { lane, payload })
 }
 
 #[cfg(test)]
@@ -96,9 +84,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn lane_byte_and_snapshot_flag_must_agree() -> Result<(), ProtocolError> {
+        for lane in Lane::ALL {
+            let wire = encode_data_frame(lane, b"abc", 3)?;
+            assert_eq!(
+                decode_data_frame(&wire, 3, 3)?,
+                DecodedDataFrame {
+                    lane,
+                    payload: b"abc"
+                }
+            );
+            let invalid = [WS_TAG_DATA, lane as u8, u8::from(!lane.is_replaceable())];
+            assert_eq!(
+                decode_data_frame(&invalid, 3, 3),
+                Err(ProtocolError::MalformedFrame)
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn invalid_lane_is_malformed() {
         assert_eq!(
-            decode_data_frame(&[WS_TAG_DATA, 3, 0], 32, 32),
+            decode_data_frame(&[WS_TAG_DATA, 6, 0], 32, 32),
             Err(ProtocolError::MalformedFrame)
         );
     }
@@ -139,7 +147,7 @@ mod tests {
             })
         );
 
-        let frame = encode_data_frame(Lane::UnreliableFast, true, &[0xAB; 800], 1200).ok();
+        let frame = encode_data_frame(Lane::UnreliableLatest, &[0xAB; 800], 1200).ok();
         let dec = frame
             .as_deref()
             .and_then(|f| decode_data_frame(f, 1200, 512).ok());

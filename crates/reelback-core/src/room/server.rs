@@ -242,7 +242,7 @@ struct InGamePeerState {
     replication: PeerReplicationState,
     scoped: ScopedEntities,
     priority: PriorityAccumulator,
-    /// Tracks which `(spawn_gen, is_despawn)` was already enqueued on reliable Lane 2 to prevent
+    /// Tracks which `(spawn_gen, is_despawn)` was already enqueued on reliable Lane 4 to prevent
     /// redundant reliable resends while waiting for `WIRE_TAG_SCOPE_ACK`.
     sent_lifecycle: BTreeMap<EntityKey, SentLifecycleMark>,
     /// Round-robin cursor preventing low-key AOI flapping from starving higher-key lifecycle cmds.
@@ -608,11 +608,12 @@ impl ServerRoom {
         exclude: Option<SessionId>,
         mut report: impl FnMut(SessionId, Result<(), SendError>),
     ) {
+        let msg = build_app_outbound_message(lane, payload);
         for (&id, p) in &mut self.peers {
             if Some(id) != exclude
                 && let Some(peer) = p.game_mut()
             {
-                let msg = build_app_outbound_message(lane, payload);
+                let msg = msg.clone();
                 let bytes = self.config.packet_bytes(msg.payload.len());
                 let result = self
                     .mux
@@ -877,7 +878,7 @@ impl ServerRoom {
     /// Queues an ordered fence after structural changes and advances only on acceptance.
     ///
     /// Fails closed with [`SendError::WouldBlock`] if the peer still has unsent `Spawn` or
-    /// `Despawn` lifecycle commands queued in [`ScopedEntities`], ensuring Lane 2
+    /// `Despawn` lifecycle commands queued in [`ScopedEntities`], ensuring Lane 4
     /// `WIRE_TAG_SCOPE_EPOCH` never overtakes pending structural lifecycle frames.
     pub fn bump_scope_epoch(
         &mut self,
@@ -1031,7 +1032,7 @@ impl ServerRoom {
                 OutboundMessage::fast_input(core::mem::take(packet), None),
                 self.frame_time,
             ) {
-                *packet = rejected.message.payload;
+                *packet = rejected.message.payload.into_vec();
                 return Err(rejected.error);
             }
             peer.charge_control(&self.config, bytes, &mut self.pending_poll_egress_bytes);
@@ -1175,7 +1176,7 @@ impl ServerRoom {
 
     /// Polls all mounted transports, preserves authenticated [`PeerId`]s, handles handshake
     /// readiness + schema verification + `WIRE_TAG_SERVER_IN_GAME_ACK`, Lane 0
-    /// `StateAck`/`BaselineMissing`/`ClockPing`/`ClientInput`, and Lane 2 `ScopeAck`, then
+    /// `StateAck`/`BaselineMissing`/`ClockPing`/`ClientInput`, and Lane 4 `ScopeAck`, then
     /// flushes mounted transports so handshake ACKs and clock pongs never stall when
     /// `broadcast_tick` is not called.
     pub fn poll(
@@ -1323,7 +1324,7 @@ impl ServerRoom {
 
     /// Reconciles AOI scopes, emits pending `Spawn`/`Despawn` commands on `Lane::ReliableOrdered`
     /// respecting per-peer `PayloadLimits::max_reliable_message`, packs MTU-bounded prioritized
-    /// dirty deltas on `Lane::UnreliableFast` (two-phase send-then-commit so `WouldBlock` preserves
+    /// dirty deltas on `Lane::UnreliableLatest` (two-phase send-then-commit so `WouldBlock` preserves
     /// priority debt), and flushes all mounted transports.
     ///
     /// Peers still in [`PeerStage::Loading`] or [`PeerStage::Entering`] are skipped completely
@@ -1525,7 +1526,7 @@ impl ServerRoom {
         &mut self,
         session: SessionId,
         lane: Lane,
-        payload: &[u8],
+        payload: &crate::Payload,
         out_events: &mut Vec<ServerRoomEvent>,
     ) {
         let Some(&tag) = payload.first() else {
@@ -1688,12 +1689,12 @@ impl ServerRoom {
                 if !matches!(p.state, PeerPhase::InGame(_)) {
                     return;
                 }
-                if let Some(body) = payload.get(1..) {
+                if let Some((_, body)) = payload.strip_prefix_byte() {
                     out_events.push(ServerRoomEvent::AppMessageReceived {
                         session,
                         peer: p.peer,
                         lane,
-                        payload: body.to_vec(),
+                        payload: body,
                     });
                 }
             }
@@ -1999,7 +2000,7 @@ impl PackContext<'_> {
         }
         if summary.oversized_count > 0 {
             work.events.push(TelemetryEvent::BudgetDrop {
-                lane: Lane::UnreliableFast,
+                lane: Lane::UnreliableLatest,
                 bytes: peer_mtu,
             });
         }
@@ -2213,7 +2214,7 @@ impl InGamePeerState {
                 Err(rej) => {
                     work.packer.discard();
                     telemetry.on_event(TelemetryEvent::BudgetDrop {
-                        lane: Lane::UnreliableFast,
+                        lane: rej.message.lane,
                         bytes: rej.message.payload.len(),
                     });
                 }

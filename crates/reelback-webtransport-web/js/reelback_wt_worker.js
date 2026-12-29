@@ -3,18 +3,18 @@
 // Zero-COOP/COEP design:
 // - Uses Transferable ArrayBuffer postMessage (no shared-memory cross-origin isolation needed).
 // - Always forces `{ allowPooling: false }` on `new WebTransport(url, opts)`.
-// - Opens a single Lane 2 ordered stream (`0x01`) plus a fixed `2..=4` pool of long-lived
-//   Lane 1 bulk streams (`0x02..=0x05`) ONCE per connection, avoiding Safari 26.4 WebKit #317084
+// - Opens a single Lane 4 ordered stream (`0x01`) plus a fixed `2..=4` pool of long-lived
+//   Lane 3 bulk streams (`0x02..=0x05`) ONCE per connection, avoiding Safari 26.4 WebKit #317084
 //   16 MiB dynamic-stream stalls.
 // - Wire format is byte-for-byte identical to `reelback-webtransport-native`, including symmetric
 //   `max_reliable_message` negotiation.
 // - O(N) chunk-queued StreamFrameReader, credit-based reliable RX backpressure, explicit zero-MTU
-//   propagation, and background-tab keepalive pings + inbound LANE_FAST coalescing.
+//   propagation, and background-tab keepalive pings + inbound LANE_LATEST coalescing.
 
 "use strict";
 
 const WT_PROTOCOL_VERSION = 1;
-const WS_PROTOCOL_VERSION = 1;
+const WS_PROTOCOL_VERSION = 2;
 const MIN_BULK_STREAMS = 2;
 const MAX_BULK_STREAMS = 4;
 const MAX_AUTH_PAYLOAD_BYTES = 16 * 1024;
@@ -33,8 +33,15 @@ const DATAGRAM_TAG_PING = 0x21;
 const DATAGRAM_TAG_PONG = 0x22;
 
 const LANE_FAST = 0;
-const LANE_BULK = 1;
-const LANE_ORDERED = 2;
+const LANE_LATEST = 1;
+const LANE_UNORDERED = 2;
+const LANE_BULK = 3;
+const LANE_ORDERED = 4;
+const LANE_GAMEPLAY = 5;
+const FRAME_TAG_UNORDERED = 0x11;
+const FRAME_TAG_GAMEPLAY = 0x12;
+const DATAGRAM_TAG_LATEST = 0x23;
+const unreliable = lane => lane === LANE_FAST || lane === LANE_LATEST;
 
 function authCloseCode(reason) {
   if (typeof reason !== "string" || !/^AUTH:[0-9]+$/.test(reason)) return null;
@@ -76,9 +83,9 @@ function encodeHandshakeRequest(bulkStreams, maxReliableMsg, authBytes) {
   return encodeStreamFrame(FRAME_TAG_HANDSHAKE_REQ, body, 7 + MAX_AUTH_PAYLOAD_BYTES);
 }
 
-function encodeDatagramData(payloadBytes) {
+function encodeDatagramData(lane, payloadBytes) {
   const out = new Uint8Array(1 + payloadBytes.byteLength);
-  out[0] = DATAGRAM_TAG_DATA;
+  out[0] = lane === LANE_LATEST ? DATAGRAM_TAG_LATEST : DATAGRAM_TAG_DATA;
   out.set(payloadBytes, 1);
   return out;
 }
@@ -205,26 +212,26 @@ function createWorkerRuntime({
     fastPressureDrops = 0;
   }
 
-  function receiveFast(payload, drainFast) {
-    if (!hidden) {
+  function receiveFast(item, drainFast) {
+    if (!hidden || item.lane === LANE_FAST) {
       if (pendingFast.length >= rxCreditLimit * 4) {
         fastPressureDrops++;
         return;
       }
-      pendingFast.push(payload);
+      pendingFast.push(item);
       return drainFast();
     }
     if (hiddenLatestDatagram !== null && !hiddenCoalescedNotified) {
       hiddenCoalescedNotified = true;
       postMessage({ type: "hidden_coalesced" });
     }
-    hiddenLatestDatagram = payload;
+    hiddenLatestDatagram = item;
   }
 
   function updateVisibility(next, drainFast) {
     hidden = next;
     if (hidden) {
-      while (pendingFast.length) receiveFast(pendingFast.shift(), drainFast);
+      for (const item of pendingFast.splice(0)) receiveFast(item, drainFast);
     } else {
       hiddenCoalescedNotified = false;
       if (hiddenLatestDatagram !== null) {
@@ -358,9 +365,9 @@ function createWorkerRuntime({
     }
 
     // Bound the browser message port even while the main thread is suspended.
-    function forwardFast(payload) {
+    function forwardFast({ lane, payload }) {
       fastInFlight += 1;
-      postMessage({ type: "message", lane: LANE_FAST, payload: payload.buffer }, [payload.buffer]);
+      postMessage({ type: "message", lane, payload: payload.buffer }, [payload.buffer]);
     }
 
     function drainFast() {
@@ -399,14 +406,17 @@ function createWorkerRuntime({
           if (lane === LANE_ORDERED && frame.tag === FRAME_TAG_HANDSHAKE_REJECT) {
             return handleRejection(frame.body, 11);
           }
-          if (frame.tag !== FRAME_TAG_DATA || frame.body.byteLength > maxReliable) {
+          const semantic = frame.tag === FRAME_TAG_DATA ? lane :
+            lane === LANE_ORDERED && frame.tag === FRAME_TAG_GAMEPLAY ? LANE_GAMEPLAY :
+            lane === LANE_BULK && frame.tag === FRAME_TAG_UNORDERED ? LANE_UNORDERED : null;
+          if (semantic === null || frame.body.byteLength > maxReliable) {
             cleanupAndNotify("transport_fault", 11);
             return;
           }
           if (!(await reserveRxSlot()) || closed) return;
           // `frame.body` already owns an exact-sized ArrayBuffer; transfer directly (zero extra copy!).
           postMessage(
-            { type: "message", lane, payload: frame.body.buffer },
+            { type: "message", lane: semantic, payload: frame.body.buffer },
             [frame.body.buffer]
           );
         }
@@ -427,10 +437,10 @@ function createWorkerRuntime({
           syncMaxDatagramSize();
           if (value.byteLength === 0) continue;
           const tag = value[0];
-          if (tag === DATAGRAM_TAG_DATA) {
+          if (tag === DATAGRAM_TAG_DATA || tag === DATAGRAM_TAG_LATEST) {
             const payload = new Uint8Array(value.byteLength - 1);
             payload.set(value.subarray(1));
-            receiveFast(payload, drainFast);
+            receiveFast({ lane: tag === DATAGRAM_TAG_DATA ? LANE_FAST : LANE_LATEST, payload }, drainFast);
           } else if (tag === DATAGRAM_TAG_PING && value.byteLength === 9) {
             const view = new DataView(value.buffer, value.byteOffset, 9);
             const seq = view.getBigUint64(1, true);
@@ -528,7 +538,7 @@ function createWorkerRuntime({
       }
 
       try {
-        // 1. Open Lane 2 ordered stream (`0x01`) and perform symmetric AuthHook handshake.
+        // 1. Open Lane 4 ordered stream (`0x01`) and perform symmetric AuthHook handshake.
         const ordStream = await openStream(localTransport);
         if (expired()) return;
         orderedWriter = ordStream.writer;
@@ -627,28 +637,28 @@ function createWorkerRuntime({
       try {
         // Recheck the absolute deadline and MTU after each writer wake.
         for (;;) {
-          if (closed || expired(bytes, deadline)) return;
+          if (closed || expired(lane, bytes, deadline)) return;
           syncMaxDatagramSize();
           const capacity = datagramWriter?.desiredSize;
           if (capacity == null || lastMaxUnreliable === 0 || bytes > lastMaxUnreliable) {
-            return dropFast(bytes);
+            return dropFast(lane, bytes);
           }
           if (capacity > 0) break;
           await datagramWriter.ready;
         }
-        await datagramWriter.write(encodeDatagramData(payload));
+        await datagramWriter.write(encodeDatagramData(lane, payload));
         if (closed) return;
         postMessage({ type: "tx_ack", lane, bytes, delivered: true });
       } catch (_) {
         if (closed) return;
         syncMaxDatagramSize();
-        dropFast(bytes);
+        dropFast(lane, bytes);
       }
     }
 
     async function send(item) {
       const { lane, bytes, payload } = item;
-      if (lane === LANE_FAST) {
+      if (unreliable(lane)) {
         const write = fastTail ? fastTail.then(() => writeFast(item)) : writeFast(item);
         fastTail = write;
         try { await write; } finally {
@@ -658,13 +668,13 @@ function createWorkerRuntime({
       }
 
       try {
-        if (lane === LANE_ORDERED) {
+        if (lane === LANE_ORDERED || lane === LANE_GAMEPLAY) {
           if (!orderedWriter) {
             postMessage({ type: "tx_ack", lane, bytes, delivered: false });
             return;
           }
-          await orderedWriter.write(encodeStreamFrame(FRAME_TAG_DATA, payload, maxReliable));
-        } else if (lane === LANE_BULK) {
+          await orderedWriter.write(encodeStreamFrame(lane === LANE_GAMEPLAY ? FRAME_TAG_GAMEPLAY : FRAME_TAG_DATA, payload, maxReliable));
+        } else if (lane === LANE_BULK || lane === LANE_UNORDERED) {
           if (bulkWriters.length === 0) {
             postMessage({ type: "tx_ack", lane, bytes, delivered: false });
             return;
@@ -675,7 +685,7 @@ function createWorkerRuntime({
             slot = 1 + (bulkRrCursor % lowCount);
             bulkRrCursor = (bulkRrCursor + 1) >>> 0;
           }
-          await bulkWriters[slot].write(encodeStreamFrame(FRAME_TAG_DATA, payload, maxReliable));
+          await bulkWriters[slot].write(encodeStreamFrame(lane === LANE_UNORDERED ? FRAME_TAG_UNORDERED : FRAME_TAG_DATA, payload, maxReliable));
         }
         if (!closed) postMessage({ type: "tx_ack", lane, bytes, delivered: true });
       } catch (_) {
@@ -743,9 +753,9 @@ function createWorkerRuntime({
         postMessage(msg, [msg.payload]);
       }
       while (wsReady && !hidden && pendingFast.length && rxInFlight < rxCreditLimit) {
-        const payload = pendingFast.shift().buffer;
+        const { lane, payload: { buffer: payload } } = pendingFast.shift();
         rxInFlight++;
-        postMessage({ type: "message", lane: LANE_FAST, payload }, [payload]);
+        postMessage({ type: "message", lane, payload }, [payload]);
       }
       if (wsClosingReason && !wsPending.length) {
         cleanupAndNotify(wsClosingReason.kind, wsClosingReason.code);
@@ -773,8 +783,8 @@ function createWorkerRuntime({
     }
 
     function validSocketPayload(lane, bytes) {
-      return (lane === LANE_FAST || lane === LANE_BULK || lane === LANE_ORDERED) &&
-        bytes <= (lane === LANE_FAST ? lastMaxUnreliable : maxReliable);
+      return (lane >= LANE_FAST && lane <= LANE_GAMEPLAY) &&
+        bytes <= (unreliable(lane) ? lastMaxUnreliable : maxReliable);
     }
 
     function socketMessage({ data }, deadline) {
@@ -783,11 +793,11 @@ function createWorkerRuntime({
       const frame = new Uint8Array(data);
       if (!wsReady) return socketHandshake(frame, deadline);
       const lane = frame[1];
-      if (frame.length < 3 || frame[0] !== FRAME_TAG_DATA || (frame[2] & ~1) !== 0 ||
+      if (frame.length < 3 || frame[0] !== FRAME_TAG_DATA || frame[2] !== Number(lane === LANE_LATEST) ||
           !validSocketPayload(lane, frame.length - 3)) {
         return cleanupAndNotify("transport_fault", 15);
       }
-      if (lane === LANE_FAST && (frame[2] & 1)) return receiveFast(frame.slice(3), drainSocketMessages);
+      if (lane === LANE_LATEST) return receiveFast({ lane, payload: frame.slice(3) }, drainSocketMessages);
       // All one-shot frames share host-consumption credits, including Lane 0 while hidden.
       if (wsPending.length >= rxCreditLimit * 4) return cleanupAndNotify("transport_fault", 22);
       wsPending.push({ type: "message", lane, payload: data.slice(3) });
@@ -837,7 +847,7 @@ function createWorkerRuntime({
     }
 
     function sendSocketFrame({ lane, bytes, frame, deadline }) {
-      if (expired(bytes, deadline)) return;
+      if (expired(lane, bytes, deadline)) return;
       // WebSocket.send silently discards data in CLOSING and CLOSED states.
       if (socket.readyState >= 2) {
         postMessage({ type: "tx_ack", lane, bytes, delivered: false });
@@ -865,12 +875,12 @@ function createWorkerRuntime({
       else if (nowMs() >= wsWriteDeadline) cleanupAndNotify("timed_out", 0);
     }
 
-    function send({ lane, bytes, payload, deadline, isReplaceableSnapshot }) {
+    function send({ lane, bytes, payload, deadline }) {
       if (!wsReady) return postMessage({ type: "tx_ack", lane, bytes, delivered: false });
       if (!validSocketPayload(lane, bytes)) return cleanupAndNotify("transport_fault", 15);
-      if (lane === LANE_FAST && isReplaceableSnapshot &&
+      if (lane === LANE_LATEST &&
           (wsTxQueue.length || socket.bufferedAmount >= wsBackpressureBytes)) {
-        return dropFast(bytes);
+        return dropFast(lane, bytes);
       }
       // Withholding tx_ack keeps each queued frame charged against BrowserCore's send window.
       if (wsTxQueue.length >= wsTxLimit) {
@@ -878,7 +888,7 @@ function createWorkerRuntime({
         return cleanupAndNotify("transport_fault", 22);
       }
       const frame = new Uint8Array(3 + bytes);
-      frame.set([FRAME_TAG_DATA, lane, isReplaceableSnapshot ? 1 : 0]);
+      frame.set([FRAME_TAG_DATA, lane, Number(lane === LANE_LATEST)]);
       frame.set(payload, 3);
       const item = { lane, bytes, frame, deadline };
       if (!wsTxQueue.length && socket.bufferedAmount < wsMaxReliableBufferedBytes) {
@@ -936,31 +946,34 @@ function createWorkerRuntime({
     return session.connect(cmd, deadline);
   }
 
-  function dropFast(bytes) {
+  function dropFast(lane, bytes) {
     postMessage({ type: "app_drop", count: 1 });
-    postMessage({ type: "tx_ack", lane: LANE_FAST, bytes, delivered: false });
+    postMessage({ type: "tx_ack", lane, bytes, delivered: false });
   }
 
-  function expired(bytes, deadline) {
+  function expired(lane, bytes, deadline) {
     if (deadline === undefined || nowMs() <= deadline) return false;
-    dropFast(bytes);
+    dropFast(lane, bytes);
     return true;
   }
 
   async function handleSend(cmd) {
-    const lane = cmd.lane >>> 0;
+    const lane = cmd.lane;
+    if (!Number.isInteger(lane) || lane < LANE_FAST || lane > LANE_GAMEPLAY) {
+      return cleanupAndNotify("transport_fault", 15);
+    }
     const payload = new Uint8Array(cmd.payload);
     const bytes = payload.byteLength;
     if (!session) return postMessage({ type: "tx_ack", lane, bytes, delivered: false });
     // Include time spent in IPC, then use the Worker's monotonic clock for local queues.
     let deadline;
-    if (lane === LANE_FAST && cmd.remainingMs != null) {
+    if (unreliable(lane) && cmd.remainingMs != null) {
       const transit = cmd.postedAtMs == null ? 0 : Math.max(0, wallNowMs() - cmd.postedAtMs);
       deadline = nowMs() + cmd.remainingMs - transit;
-      if (expired(bytes, deadline)) return;
+      if (expired(lane, bytes, deadline)) return;
     }
-    if (hidden && lane === LANE_FAST && cmd.isReplaceableSnapshot) return dropFast(bytes);
-    return session.send({ lane, payload, bytes, deadline, isReplaceableSnapshot: cmd.isReplaceableSnapshot });
+    if (hidden && lane === LANE_LATEST) return dropFast(lane, bytes);
+    return session.send({ lane, payload, bytes, deadline });
   }
 
   function dispatch(cmd) {

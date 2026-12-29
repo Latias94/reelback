@@ -64,7 +64,7 @@ pub enum ArenaRoomEvent {
         /// Original delivery lane.
         lane: Lane,
         /// Message body without the room tag.
-        payload: Vec<u8>,
+        payload: crate::Payload,
     },
     /// Decoded remote input, including redundant retransmissions.
     RemoteInputReceived {
@@ -301,16 +301,13 @@ where
         exclude: Option<SessionId>,
         mut report: impl FnMut(SessionId, Result<(), SendError>),
     ) {
+        let msg = crate::room::build_app_outbound_message(lane, payload);
         for &id in self.peers.keys() {
             if Some(id) != exclude {
                 report(
                     id,
                     self.driver
-                        .try_send(
-                            id,
-                            crate::room::build_app_outbound_message(lane, payload),
-                            self.frame_time,
-                        )
+                        .try_send(id, msg.clone(), self.frame_time)
                         .map_err(|r| r.error),
                 );
             }
@@ -829,15 +826,17 @@ where
                         self.disconnected(session, reason, true, out);
                     }
                 }
-                TransportEvent::Message(mut m)
+                TransportEvent::Message(m)
                     if self.peers.contains_key(&m.session)
                         && m.payload.first() == Some(&crate::wire_tags::WIRE_TAG_APP_MESSAGE) =>
                 {
-                    m.payload.remove(0);
+                    let Some((_, payload)) = m.payload.strip_prefix_byte() else {
+                        continue;
+                    };
                     out.push(ArenaRoomEvent::AppMessageReceived {
                         session_id: m.session,
                         lane: m.lane,
-                        payload: m.payload,
+                        payload,
                     });
                 }
                 TransportEvent::Message(m) if m.lane == Lane::UnreliableFast => {
@@ -967,7 +966,7 @@ where
     fn receive(
         &mut self,
         id: SessionId,
-        packet: &[u8],
+        packet: &crate::Payload,
         received_at: Timestamp,
         out: &mut Vec<ArenaRoomEvent>,
     ) {
@@ -986,7 +985,7 @@ where
             // Ordered transports hand off a frame only once. Keep it across failed restores.
             if peer.ingress.len() < MAX_EARLY_PACKETS {
                 peer.ingress
-                    .push(Ingress::Packet(packet.to_vec(), received_at));
+                    .push(Ingress::Packet(packet.clone(), received_at));
             } else {
                 self.protocol_fault(id, 413, out);
             }

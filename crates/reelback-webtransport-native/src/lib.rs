@@ -1,4 +1,4 @@
-//! Native QUIC/WebTransport semantic 3-lane [`reelback_core::TransportDriver`] (ADR-0003).
+//! Native QUIC/WebTransport semantic six-lane [`reelback_core::TransportDriver`] (ADR-0003).
 //!
 //! Features:
 //! - Isolated `tokio` + `wtransport` crate (keeps `reelback-core` and root `reelback` 100% `#![no_std]` and runtime-free).

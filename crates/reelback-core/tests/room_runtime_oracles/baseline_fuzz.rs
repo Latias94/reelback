@@ -28,10 +28,10 @@ fn server_client_room_stateful_baseline_parity_fuzz() {
     struct ChaosBridge {
         rng: SplitMix,
         chaos_enabled: bool,
-        to_client_lane0: Vec<(u64, Vec<u8>)>,
-        to_server_lane0: Vec<(u64, Vec<u8>)>,
-        to_client_lane2: Vec<Vec<u8>>,
-        to_server_lane2: Vec<Vec<u8>>,
+        to_client_lane0: Vec<(u64, (Lane, reelback_core::Payload))>,
+        to_server_lane0: Vec<(u64, (Lane, reelback_core::Payload))>,
+        to_client_lane2: Vec<reelback_core::Payload>,
+        to_server_lane2: Vec<reelback_core::Payload>,
     }
 
     struct ChaosEndpoint {
@@ -56,11 +56,9 @@ fn server_client_room_stateful_baseline_parity_fuzz() {
                     capabilities: reelback_core::TransportCapabilities {
                         unreliable: reelback_core::UnreliableCapability::Datagram,
                         bulk: reelback_core::BulkCapability::IndependentStreams,
-                        reliability_owner: [
+                        reliability_owner: reelback_core::TransportCapabilities::native_owners(
                             reelback_core::ReliabilityOwner::None,
-                            reelback_core::ReliabilityOwner::Native,
-                            reelback_core::ReliabilityOwner::Native,
-                        ],
+                        ),
                         encrypted: true,
                         native_telemetry: true,
                     },
@@ -96,10 +94,10 @@ fn server_client_room_stateful_baseline_parity_fuzz() {
                 }
             }
             *lane0 = remaining;
-            for payload in due {
+            for (lane, payload) in due {
                 events.push(TransportEvent::Message(reelback_core::InboundMessage {
                     session: self.sid,
-                    lane: Lane::UnreliableFast,
+                    lane,
                     received_at: now,
                     payload,
                 }));
@@ -138,9 +136,9 @@ fn server_client_room_stateful_baseline_parity_fuzz() {
             } else {
                 &mut b.to_server_lane0
             };
-            q.push((delay_us, message.payload.clone()));
+            q.push((delay_us, (message.lane, message.payload.clone())));
             if dup {
-                q.push((dup_delay, message.payload));
+                q.push((dup_delay, (message.lane, message.payload)));
             }
             Ok(())
         }
@@ -152,11 +150,9 @@ fn server_client_room_stateful_baseline_parity_fuzz() {
             Some(reelback_core::TransportCapabilities {
                 unreliable: reelback_core::UnreliableCapability::Datagram,
                 bulk: reelback_core::BulkCapability::IndependentStreams,
-                reliability_owner: [
+                reliability_owner: reelback_core::TransportCapabilities::native_owners(
                     reelback_core::ReliabilityOwner::None,
-                    reelback_core::ReliabilityOwner::Native,
-                    reelback_core::ReliabilityOwner::Native,
-                ],
+                ),
                 encrypted: true,
                 native_telemetry: true,
             })
@@ -397,10 +393,10 @@ fn asym_p1_client_baseline_rejects_stale_batch_id_for_residual_and_wider_view() 
     let full_view = ViewMask::PUBLIC.union(ViewMask::OWNER);
 
     struct ManualBridge {
-        s2c_lane0: Vec<Vec<u8>>,
-        c2s_lane0: Vec<Vec<u8>>,
-        s2c_lane2: Vec<Vec<u8>>,
-        c2s_lane2: Vec<Vec<u8>>,
+        s2c_lane0: Vec<(Lane, reelback_core::Payload)>,
+        c2s_lane0: Vec<(Lane, reelback_core::Payload)>,
+        s2c_lane2: Vec<reelback_core::Payload>,
+        c2s_lane2: Vec<reelback_core::Payload>,
     }
     struct ManualEp {
         is_server: bool,
@@ -423,11 +419,9 @@ fn asym_p1_client_baseline_rejects_stale_batch_id_for_residual_and_wider_view() 
                     capabilities: reelback_core::TransportCapabilities {
                         unreliable: reelback_core::UnreliableCapability::Datagram,
                         bulk: reelback_core::BulkCapability::IndependentStreams,
-                        reliability_owner: [
+                        reliability_owner: reelback_core::TransportCapabilities::native_owners(
                             reelback_core::ReliabilityOwner::None,
-                            reelback_core::ReliabilityOwner::Native,
-                            reelback_core::ReliabilityOwner::Native,
-                        ],
+                        ),
                         encrypted: true,
                         native_telemetry: true,
                     },
@@ -449,10 +443,10 @@ fn asym_p1_client_baseline_rejects_stale_batch_id_for_residual_and_wider_view() 
                     payload,
                 }));
             }
-            for payload in l0.drain(..) {
+            for (lane, payload) in l0.drain(..) {
                 events.push(TransportEvent::Message(reelback_core::InboundMessage {
                     session: self.sid,
-                    lane: Lane::UnreliableFast,
+                    lane,
                     received_at: now,
                     payload,
                 }));
@@ -469,8 +463,12 @@ fn asym_p1_client_baseline_rejects_stale_batch_id_for_residual_and_wider_view() 
             match (self.is_server, msg.lane) {
                 (true, Lane::ReliableOrdered) => b.s2c_lane2.push(msg.payload),
                 (false, Lane::ReliableOrdered) => b.c2s_lane2.push(msg.payload),
-                (true, Lane::UnreliableFast) => b.s2c_lane0.push(msg.payload),
-                (false, Lane::UnreliableFast) => b.c2s_lane0.push(msg.payload),
+                (true, Lane::UnreliableFast | Lane::UnreliableLatest) => {
+                    b.s2c_lane0.push((msg.lane, msg.payload))
+                }
+                (false, Lane::UnreliableFast | Lane::UnreliableLatest) => {
+                    b.c2s_lane0.push((msg.lane, msg.payload))
+                }
                 _ => {}
             }
             Ok(())
@@ -479,11 +477,9 @@ fn asym_p1_client_baseline_rejects_stale_batch_id_for_residual_and_wider_view() 
             Some(reelback_core::TransportCapabilities {
                 unreliable: reelback_core::UnreliableCapability::Datagram,
                 bulk: reelback_core::BulkCapability::IndependentStreams,
-                reliability_owner: [
+                reliability_owner: reelback_core::TransportCapabilities::native_owners(
                     reelback_core::ReliabilityOwner::None,
-                    reelback_core::ReliabilityOwner::Native,
-                    reelback_core::ReliabilityOwner::Native,
-                ],
+                ),
                 encrypted: true,
                 native_telemetry: true,
             })

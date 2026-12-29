@@ -95,6 +95,7 @@ fn copy_part(data: &[u8]) -> Option<Vec<u8>> {
 
 #[derive(Debug)]
 struct FragmentSlot {
+    lane: Lane,
     declared: usize,
     part_count: u16,
     refragment_count: u8,
@@ -108,7 +109,10 @@ impl FragmentSlot {
 
     // None rejects without changing any ACKed state. Some(None) accepts a partial or duplicate.
     fn insert(&mut self, c: IncomingChunk<'_>) -> Option<Option<Vec<u8>>> {
-        if self.declared != c.declared_total_bytes as usize || c.part_count < self.part_count {
+        if self.lane != c.lane
+            || self.declared != c.declared_total_bytes as usize
+            || c.part_count < self.part_count
+        {
             return None;
         }
         if c.part_count > self.part_count {
@@ -185,6 +189,7 @@ impl Fragments {
         self.0.insert(
             c.msg_id,
             FragmentSlot {
+                lane: c.lane,
                 declared,
                 part_count: c.part_count,
                 refragment_count: 0,
@@ -359,9 +364,9 @@ impl OrderedStreamReceiver {
         };
         let msg = InboundMessage {
             session,
-            lane: Lane::ReliableOrdered,
+            lane: c.lane,
             received_at: now,
-            payload,
+            payload: payload.into(),
         };
         if position == Position::Ahead {
             let compact = bill(msg.payload.len(), 1);
@@ -398,7 +403,7 @@ pub(crate) enum LaneReceiver {
 }
 impl LaneReceiver {
     pub(crate) fn new(lane: Lane, window: u32, limit: usize, max_message: usize) -> Self {
-        if lane == Lane::ReliableOrdered {
+        if lane.is_ordered() {
             Self::Ordered(OrderedStreamReceiver {
                 window: FragmentWindow::new(u64::from(window), max_message),
                 ahead: ReassemblyLedger::new(limit),
@@ -435,9 +440,9 @@ impl LaneReceiver {
                 if let Some(payload) = pool.receive(c, credits)? {
                     out.push(InboundMessage {
                         session,
-                        lane: Lane::ReliableBulk,
+                        lane: c.lane,
                         received_at: now,
-                        payload,
+                        payload: payload.into(),
                     });
                 }
                 Some(())
@@ -460,6 +465,7 @@ mod tests {
             global: &mut ReassemblyLedger::new(0),
         };
         let chunk = |msg_id| IncomingChunk {
+            lane: Lane::ReliableBulk,
             chunk_seq: msg_id,
             msg_id,
             part_idx: 0,
@@ -541,6 +547,7 @@ mod tests {
         // Without the unpaid part of the reserve, another small slot would fit.
         assert!(cap - small >= small);
         let tail = IncomingChunk {
+            lane: Lane::ReliableBulk,
             chunk_seq: 2,
             msg_id: 1,
             part_idx: 1,
@@ -570,7 +577,7 @@ mod tests {
             part_idx: 1,
             ..next
         };
-        for lane in [Lane::ReliableBulk, Lane::ReliableOrdered] {
+        for lane in Lane::ALL.into_iter().filter(|l| l.is_reliable()) {
             let mut receiver = LaneReceiver::new(lane, 4, cap, 512);
             let mut credits = Credits {
                 peer: &mut ReassemblyLedger::new(cap),
@@ -586,8 +593,13 @@ mod tests {
                 (next, true, cap),
                 (next_tail, true, 0),
             ] {
-                let result =
-                    receiver.receive(session, chunk, Timestamp::ZERO, &mut credits, &mut out);
+                let result = receiver.receive(
+                    session,
+                    IncomingChunk { lane, ..chunk },
+                    Timestamp::ZERO,
+                    &mut credits,
+                    &mut out,
+                );
                 assert_eq!(
                     result.is_some(),
                     accepted,
@@ -597,6 +609,7 @@ mod tests {
                 assert_eq!((credits.peer.used(), credits.global.used()), (used, used));
             }
             assert_eq!(out.len(), 2);
+            assert!(out.iter().all(|m| m.lane == lane));
             assert_eq!(out.first().map(|m| m.payload.len()), Some(128));
             assert_eq!(out.last().map(|m| m.payload.len()), Some(512));
         }
@@ -619,6 +632,7 @@ mod tests {
         let mut out = Vec::new();
         let session = SessionId::new(1, 1);
         let part = |chunk_seq, msg_id, part_idx| IncomingChunk {
+            lane: Lane::ReliableOrdered,
             chunk_seq,
             msg_id,
             part_idx,
@@ -663,6 +677,7 @@ mod tests {
         let mut out = Vec::new();
         let session = SessionId::new(1, 1);
         let mut chunk = IncomingChunk {
+            lane: Lane::ReliableOrdered,
             chunk_seq: 3,
             msg_id: 2,
             part_idx: 0,
@@ -677,6 +692,7 @@ mod tests {
         );
         assert_eq!(credits.global.used(), 0);
         chunk = IncomingChunk {
+            lane: Lane::ReliableOrdered,
             chunk_seq: 1,
             msg_id: 1,
             part_idx: 0,
@@ -719,6 +735,7 @@ mod tests {
         // Message 1's tail (seq 2, part 1/2) arrives while seq 1 is missing: it IS the
         // head message (`id == next`), so it must be admitted into the reserved head budget.
         let msg1_tail = IncomingChunk {
+            lane: Lane::ReliableBulk,
             chunk_seq: 2,
             msg_id: 1,
             part_idx: 1,
@@ -736,6 +753,7 @@ mod tests {
         // A huge successor (msg 3) must NOT consume the remaining `large_charge` and starve a
         // medium missing msg 2 once msg 1 releases only `small_charge`!
         let msg3_head = IncomingChunk {
+            lane: Lane::ReliableBulk,
             chunk_seq: 5,
             msg_id: 3,
             part_idx: 0,
@@ -751,6 +769,7 @@ mod tests {
 
         // Completing msg 1 releases `small_charge` and advances `next` to 2.
         let msg1_head = IncomingChunk {
+            lane: Lane::ReliableBulk,
             chunk_seq: 1,
             msg_id: 1,
             part_idx: 0,

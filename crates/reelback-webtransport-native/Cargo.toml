@@ -8,7 +8,7 @@ repository.workspace = true
 homepage.workspace = true
 documentation = "https://docs.rs/reelback-webtransport-native"
 readme = "README.md"
-description = "Native QUIC/WebTransport semantic 3-lane TransportDriver for Reelback with fixed 2..=4 bulk stream pool and clock-skew-safe self-signed identities (ADR-0003)."
+description = "Native QUIC/WebTransport semantic six-lane TransportDriver for Reelback with fixed 2..=4 bulk stream pool and clock-skew-safe self-signed identities (ADR-0003)."
 
 [package.metadata.docs.rs]
 all-features = true

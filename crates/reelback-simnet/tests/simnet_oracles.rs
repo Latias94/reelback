@@ -41,7 +41,7 @@ fn bad_wifi_chaos_is_bit_deterministic_and_zero_software_retransmit() {
             let _ = b.poll(now, &mut evs, PollBudget::default());
             for ev in &evs {
                 if let TransportEvent::Message(m) = ev {
-                    received.push((m.received_at.as_micros(), m.payload.clone()));
+                    received.push((m.received_at.as_micros(), m.payload.to_vec()));
                 }
             }
         }
@@ -51,7 +51,7 @@ fn bad_wifi_chaos_is_bit_deterministic_and_zero_software_retransmit() {
         let _ = b.poll(end, &mut evs, PollBudget::default());
         for ev in &evs {
             if let TransportEvent::Message(m) = ev {
-                received.push((m.received_at.as_micros(), m.payload.clone()));
+                received.push((m.received_at.as_micros(), m.payload.to_vec()));
             }
         }
         let tel = a.telemetry(sa, Timestamp::ZERO).unwrap();
@@ -184,7 +184,7 @@ fn websocket_reliable_fallback_drops_only_replaceable_snapshots_under_backpressu
     let payloads: Vec<Vec<u8>> = evs
         .into_iter()
         .filter_map(|e| match e {
-            TransportEvent::Message(m) => Some(m.payload),
+            TransportEvent::Message(m) => Some(m.payload.into_vec()),
             _ => None,
         })
         .collect();
@@ -328,7 +328,7 @@ fn poll_budget_preserves_reliable_ordered_fifo_and_disconnect_causality() {
     a.disconnect(sa, reelback_core::DisconnectReason::LocalClose(0));
     assert!(b.capabilities(sb).is_some()); // Still connected before Disconnected arrives!
 
-    // Also verify ReliableFallback NEVER drops Lane 2 even if marked `is_replaceable_snapshot`!
+    // Reliable fallback never sheds ordered control messages.
     let mut c = net.create_endpoint();
     let d = net.create_endpoint();
     let (sc, _sd) = net
@@ -349,9 +349,8 @@ fn poll_budget_preserves_reliable_ordered_fifo_and_disconnect_causality() {
         sc,
         OutboundMessage {
             lane: Lane::ReliableOrdered,
-            payload: b"LANE2_MUST_LIVE".to_vec(),
+            payload: b"LANE2_MUST_LIVE".to_vec().into(),
             deadline: None,
-            is_replaceable_snapshot: true,
         },
         Timestamp::ZERO,
     )

@@ -9,8 +9,8 @@ use reelback_core::ReassemblyBudget;
 use reelback_core::{
     AuthHook, BoundedEventQueue, BulkCapability, DisconnectReason, InboundMessage, IngressError,
     Lane, LaneTelemetry, OutboundMessage, PayloadLimits, PeerId, PollBudget, PollOutcome,
-    RejectedMessage, ReliabilityOwner, RttEstimator, SendError, SessionId, SessionIdAllocator,
-    Timestamp, TransportCapabilities, TransportDriver, TransportEvent, TransportTelemetry,
+    RejectedMessage, RttEstimator, SendError, SessionId, SessionIdAllocator, Timestamp,
+    TransportCapabilities, TransportDriver, TransportEvent, TransportTelemetry,
     UnreliableCapability,
 };
 
@@ -64,9 +64,9 @@ pub struct UdpConfig {
     /// (default `16`). Prevents one host possessing a shared room PSK from exhausting the server
     /// pending table, while allowing LAN / CGNAT / loopback deployments to raise the burst cap.
     pub max_pending_per_ip: usize,
-    /// Maximum queued outbound Fast messages per session. Zero disables Fast sends.
+    /// Shared outbound datagram count per session. Zero disables both unreliable lanes.
     pub max_fast_queued_messages: usize,
-    /// Maximum queued outbound `Lane::UnreliableFast` bytes per session.
+    /// Shared outbound datagram byte limit per session.
     pub max_fast_queued_bytes: usize,
     /// Maximum encrypted UDP packets emitted per session per `flush()` call (pacing burst cap).
     pub max_packets_per_flush: usize,
@@ -206,11 +206,7 @@ impl UdpConfig {
                 UnreliableCapability::Datagram
             },
             bulk: BulkCapability::ReliableUnordered,
-            reliability_owner: [
-                ReliabilityOwner::None,
-                ReliabilityOwner::Software,
-                ReliabilityOwner::Software,
-            ],
+            reliability_owner: TransportCapabilities::software_reliable_owners(),
             encrypted: true,
             native_telemetry: true,
         }

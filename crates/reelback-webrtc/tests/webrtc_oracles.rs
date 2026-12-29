@@ -184,11 +184,7 @@ fn webrtc_ice_lite_dtls_sctp_three_lanes_and_limits() {
     assert_eq!(caps.bulk, BulkCapability::ReliableUnordered);
     assert_eq!(
         caps.reliability_owner,
-        [
-            ReliabilityOwner::None,
-            ReliabilityOwner::Native,
-            ReliabilityOwner::Native,
-        ]
+        reelback_core::TransportCapabilities::native_owners(ReliabilityOwner::None)
     );
     assert!(caps.obeys_zero_double_arq());
     assert!(caps.encrypted);

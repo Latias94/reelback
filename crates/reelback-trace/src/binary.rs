@@ -13,6 +13,17 @@ const ABORT: u8 = 2;
 const DESYNC: u8 = 3;
 const DROP: u8 = 4;
 
+// Preserve the original RBTRC02 lane tags when reading historical captures.
+// These are file-format codes, independent of the transport discriminants.
+const TRACE_LANES: [Lane; Lane::COUNT] = [
+    Lane::UnreliableFast,
+    Lane::ReliableBulk,
+    Lane::ReliableOrdered,
+    Lane::UnreliableLatest,
+    Lane::ReliableUnordered,
+    Lane::ReliableOrderedGameplay,
+];
+
 /// Errors during binary encoding or validated decoding.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TraceError {
@@ -147,7 +158,11 @@ impl Encoder {
                     self.put(&tick.0.to_le_bytes())?;
                 }
                 Builtin(BudgetDrop { lane, bytes }) => {
-                    self.put(&[DROP, *lane as u8])?;
+                    let code = TRACE_LANES
+                        .iter()
+                        .position(|l| l == lane)
+                        .ok_or(TraceError::InvalidTag)?;
+                    self.put(&[DROP, code as u8])?;
                     self.put(&bytes.to_le_bytes())?;
                 }
             }
@@ -362,12 +377,9 @@ impl<'a> Decoder<'a> {
                 tick: CompletedTick(self.u64()?),
             },
             DROP => BudgetDrop {
-                lane: match self.u8()? {
-                    0 => Lane::UnreliableFast,
-                    1 => Lane::ReliableBulk,
-                    2 => Lane::ReliableOrdered,
-                    _ => return Err(TraceError::InvalidTag),
-                },
+                lane: *TRACE_LANES
+                    .get(usize::from(self.u8()?))
+                    .ok_or(TraceError::InvalidTag)?,
                 bytes: self.u64()?,
             },
             _ => return Err(TraceError::InvalidTag),

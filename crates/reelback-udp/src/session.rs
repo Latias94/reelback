@@ -119,7 +119,7 @@ impl DataPacketOutcome {
     }
 }
 
-/// Shared encrypted 3-lane session state used by both server and client endpoints.
+/// Shared encrypted six-lane session state used by both server and client endpoints.
 pub(super) struct UdpSessionState {
     peer_budget: ReassemblyLedger,
     pub(super) session_id: SessionId,
@@ -263,7 +263,7 @@ impl UdpSessionState {
         // The negotiated message ceiling already fits the minimum path payload.
         self.limits.revision = self.limits.revision.saturating_add(1);
 
-        // Prune any already-queued Lane 0 datagrams that now exceed the narrowed MTU so
+        // Prune any already-queued unreliable datagrams that now exceed the narrowed MTU so
         // `fast_tx` can never wedge or spin `next_wakeup()`.
         let max_fast = self.limits.max_unreliable_payload;
         let mut retained = VecDeque::with_capacity(self.fast_tx.len());
@@ -338,7 +338,7 @@ impl UdpSessionState {
             return Ok(());
         };
         match message.lane {
-            Lane::UnreliableFast => {
+            Lane::UnreliableFast | Lane::UnreliableLatest => {
                 let len = message.payload.len();
                 if self.fast_tx.len() >= config.max_fast_queued_messages
                     || self.fast_tx_bytes.saturating_add(len) > config.max_fast_queued_bytes
@@ -352,8 +352,10 @@ impl UdpSessionState {
                 self.fast_tx.push_back(message);
                 Ok(())
             }
-            Lane::ReliableBulk => self.bulk.tx.enqueue(message),
-            Lane::ReliableOrdered => self.ordered.tx.enqueue(message),
+            Lane::ReliableBulk | Lane::ReliableUnordered => self.bulk.tx.enqueue(message),
+            Lane::ReliableOrdered | Lane::ReliableOrderedGameplay => {
+                self.ordered.tx.enqueue(message)
+            }
         }
     }
 
@@ -511,12 +513,16 @@ impl UdpSessionState {
         let inbound = &mut outcome.inbound;
         for &frame in frames {
             match frame {
-                InnerFrame::FastDatagram(payload) => {
+                InnerFrame::FastDatagram(payload) | InnerFrame::LatestDatagram(payload) => {
                     inbound.push(reelback_core::InboundMessage {
                         session: self.session_id,
-                        lane: Lane::UnreliableFast,
+                        lane: if matches!(frame, InnerFrame::LatestDatagram(_)) {
+                            Lane::UnreliableLatest
+                        } else {
+                            Lane::UnreliableFast
+                        },
                         received_at: now,
-                        payload: payload.to_vec(),
+                        payload: reelback_core::Payload::copy_from_slice(payload),
                     });
                 }
                 InnerFrame::ReliableChunk {
@@ -529,6 +535,7 @@ impl UdpSessionState {
                     data,
                 } => {
                     let chunk = IncomingChunk {
+                        lane,
                         chunk_seq,
                         msg_id,
                         part_idx,
@@ -537,7 +544,7 @@ impl UdpSessionState {
                         data,
                     };
                     match lane {
-                        Lane::ReliableBulk => self.bulk.on_chunk(
+                        Lane::ReliableBulk | Lane::ReliableUnordered => self.bulk.on_chunk(
                             self.session_id,
                             chunk,
                             now,
@@ -547,17 +554,19 @@ impl UdpSessionState {
                                 global,
                             },
                         ),
-                        Lane::ReliableOrdered => self.ordered.on_chunk(
-                            self.session_id,
-                            chunk,
-                            now,
-                            inbound,
-                            &mut Credits {
-                                peer: &mut self.peer_budget,
-                                global,
-                            },
-                        ),
-                        Lane::UnreliableFast => {}
+                        Lane::ReliableOrdered | Lane::ReliableOrderedGameplay => {
+                            self.ordered.on_chunk(
+                                self.session_id,
+                                chunk,
+                                now,
+                                inbound,
+                                &mut Credits {
+                                    peer: &mut self.peer_budget,
+                                    global,
+                                },
+                            )
+                        }
+                        Lane::UnreliableFast | Lane::UnreliableLatest => {}
                     }
                 }
                 InnerFrame::ReliableAck {
@@ -567,17 +576,18 @@ impl UdpSessionState {
                     echo_seq,
                 } => {
                     let prog = match lane {
-                        Lane::ReliableBulk => {
+                        Lane::ReliableBulk | Lane::ReliableUnordered => {
                             self.bulk
                                 .tx
                                 .on_ack(una, sack_bits, echo_seq, now, &mut self.rtt)
                         }
-                        Lane::ReliableOrdered => {
-                            self.ordered
-                                .tx
-                                .on_ack(una, sack_bits, echo_seq, now, &mut self.rtt)
+                        Lane::ReliableOrdered | Lane::ReliableOrderedGameplay => self
+                            .ordered
+                            .tx
+                            .on_ack(una, sack_bits, echo_seq, now, &mut self.rtt),
+                        Lane::UnreliableFast | Lane::UnreliableLatest => {
+                            crate::reliable::AckProgress::default()
                         }
-                        Lane::UnreliableFast => crate::reliable::AckProgress::default(),
                     };
                     if prog.acked_bytes > 0 {
                         self.cc
@@ -627,9 +637,13 @@ impl UdpSessionState {
                     }
                 }
                 InnerFrame::ReliableSkip { lane, chunk_seq } => match lane {
-                    Lane::ReliableBulk => self.bulk.rx.on_skip(chunk_seq, now),
-                    Lane::ReliableOrdered => self.ordered.rx.on_skip(chunk_seq, now),
-                    Lane::UnreliableFast => {}
+                    Lane::ReliableBulk | Lane::ReliableUnordered => {
+                        self.bulk.rx.on_skip(chunk_seq, now)
+                    }
+                    Lane::ReliableOrdered | Lane::ReliableOrderedGameplay => {
+                        self.ordered.rx.on_skip(chunk_seq, now)
+                    }
+                    Lane::UnreliableFast | Lane::UnreliableLatest => {}
                 },
             }
         }
@@ -813,7 +827,11 @@ impl UdpSessionState {
             let expired = msg.is_expired(now);
             if !expired
                 && !b.append(
-                    InnerFrame::FastDatagram(&msg.payload),
+                    if msg.is_replaceable() {
+                        InnerFrame::LatestDatagram(&msg.payload)
+                    } else {
+                        InnerFrame::FastDatagram(&msg.payload)
+                    },
                     INNER_FAST_HEADER_BYTES + len,
                 )
             {
@@ -921,6 +939,8 @@ impl UdpSessionState {
             estimated_bandwidth_bps: self.cc.estimated_bandwidth_bps(),
             acked_bandwidth_bps: self.cc.acked_bandwidth_bps(now),
             queue_delay_us: self.cc.queue_delay_us(),
+            // Report each shared queue once under its primary lane. Summing across
+            // the six slots must not double-count ARQ bytes or retransmissions.
             lanes: [
                 LaneTelemetry {
                     queued_messages: self.fast_tx.len(),
@@ -928,8 +948,11 @@ impl UdpSessionState {
                     unacked_bytes: None,
                     software_retransmits: 0,
                 },
+                LaneTelemetry::default(),
+                LaneTelemetry::default(),
                 self.bulk.tx.telemetry(),
                 self.ordered.tx.telemetry(),
+                LaneTelemetry::default(),
             ],
         }
     }

@@ -89,7 +89,12 @@ fn host_ergonomics_typed_replicate_app_messages_peer_control_and_clock_dilation(
     assert!(server.peer_telemetry(active_sid, t0).is_some());
     assert!(server.peer_limits(active_sid).is_some());
 
-    // Bidirectional AppMessageReceived across Lane::ReliableOrdered and Lane::ReliableBulk!
+    for lane in Lane::ALL {
+        server
+            .send_app_message(active_sid, lane, &[lane as u8])
+            .unwrap();
+        client.send_app_message(lane, &[lane as u8]).unwrap();
+    }
     server
         .send_app_message(active_sid, Lane::ReliableOrdered, b"rpc:start")
         .unwrap();
@@ -125,6 +130,15 @@ fn host_ergonomics_typed_replicate_app_messages_peer_control_and_clock_dilation(
         e,
         ServerRoomEvent::AppMessageReceived { lane: Lane::ReliableOrdered, payload, .. } if payload == b"rpc:ready"
     )));
+
+    for expected in Lane::ALL {
+        assert!(c_evs.iter().any(|ev| matches!(ev,
+            ClientRoomEvent::AppMessageReceived { lane, payload }
+            if *lane == expected && payload == &[expected as u8])));
+        assert!(s_evs.iter().any(|ev| matches!(ev,
+            ServerRoomEvent::AppMessageReceived { lane, payload, .. }
+            if *lane == expected && payload == &[expected as u8])));
+    }
 
     // Typed `upsert_replicated` + partial-view `apply_replicated_at_rev` preserves hidden OWNER ammo!
     let e = entity(42, 0);

@@ -1,4 +1,4 @@
-//! Security, anti-amplification, anti-replay, 3-lane KCP ARQ, and real OS UDP loopback oracles.
+//! Security, anti-amplification, anti-replay, six-lane transport with KCP ARQ, and real OS UDP loopback oracles.
 
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
@@ -518,7 +518,10 @@ fn three_lane_isolation_kcp_fast_retransmit_and_lazy_bulk_recovery() {
     let caps = client.capabilities(client_sid).unwrap();
     assert_eq!(caps.unreliable, UnreliableCapability::Datagram);
     assert_eq!(caps.reliability_owner[0], ReliabilityOwner::None);
-    assert_eq!(caps.reliability_owner[1], ReliabilityOwner::Software);
+    assert_eq!(
+        caps.reliability_owner,
+        reelback_core::TransportCapabilities::software_reliable_owners()
+    );
     assert_eq!(caps.reliability_owner[2], ReliabilityOwner::Software);
     assert!(caps.obeys_zero_double_arq());
     assert!(caps.encrypted);
@@ -579,10 +582,15 @@ fn three_lane_isolation_kcp_fast_retransmit_and_lazy_bulk_recovery() {
         for ev in &sev {
             if let TransportEvent::Message(msg) = ev {
                 match msg.lane {
-                    Lane::UnreliableFast => received_fast.push(msg.payload.clone()),
-                    Lane::ReliableBulk => received_bulk.push(msg.payload.clone()),
+                    Lane::UnreliableLatest | Lane::UnreliableFast => {
+                        received_fast.push(msg.payload.to_vec())
+                    }
+                    Lane::ReliableBulk => received_bulk.push(msg.payload.to_vec()),
+                    Lane::ReliableOrderedGameplay | Lane::ReliableUnordered => {
+                        panic!("unexpected lane")
+                    }
                     Lane::ReliableOrdered => {
-                        received_ordered.push(String::from_utf8(msg.payload.clone()).unwrap());
+                        received_ordered.push(String::from_utf8(msg.payload.to_vec()).unwrap());
                     }
                 }
             }
@@ -596,7 +604,11 @@ fn three_lane_isolation_kcp_fast_retransmit_and_lazy_bulk_recovery() {
     let c_tel = client.telemetry(client_sid, Timestamp::ZERO).unwrap();
     assert_eq!(c_tel.application_drops, 1);
     assert_eq!(c_tel.lanes[0].software_retransmits, 0);
-    assert!(c_tel.lanes[1].software_retransmits + c_tel.lanes[2].software_retransmits > 0);
+    assert!(
+        c_tel.lanes[Lane::ReliableBulk.index()].software_retransmits
+            + c_tel.lanes[Lane::ReliableOrdered.index()].software_retransmits
+            > 0
+    );
     assert!(c_tel.smoothed_rtt_us.is_some());
 
     // Exact 24 KiB bulk payload & strict FIFO order on Lane 2 despite packet loss!
@@ -1274,7 +1286,7 @@ fn ordered_multipart_survives_delayed_head_and_enforces_unified_budget() {
         for ev in &sev {
             match ev {
                 TransportEvent::Message(m) if m.lane == Lane::ReliableOrdered => {
-                    received.push(m.payload.clone());
+                    received.push(m.payload.to_vec());
                 }
                 TransportEvent::Disconnected { reason, .. } => {
                     panic!(
@@ -1656,13 +1668,13 @@ fn audit_p1_kcp_second_fast_retransmit_works_on_multichunk_transfer() {
     sev.clear();
     for step in 6u64..80 {
         let now = Timestamp::from_millis(step * 5);
-        let prior_retx = client
-            .telemetry(csid, now)
-            .map_or(0, |t| t.lanes[1].software_retransmits);
+        let prior_retx = client.telemetry(csid, now).map_or(0, |t| {
+            t.lanes[Lane::ReliableBulk.index()].software_retransmits
+        });
         let _ = client.poll(now, &mut cev, PollBudget::default());
-        let after_retx = client
-            .telemetry(csid, now)
-            .map_or(0, |t| t.lanes[1].software_retransmits);
+        let after_retx = client.telemetry(csid, now).map_or(0, |t| {
+            t.lanes[Lane::ReliableBulk.index()].software_retransmits
+        });
         let is_first_fast_batch = prior_retx == 0 && after_retx >= 1 && !dropped_first_fast;
         let mut first_in_batch = true;
         while let Some(d) = client.pop_outbound() {
@@ -1686,9 +1698,9 @@ fn audit_p1_kcp_second_fast_retransmit_works_on_multichunk_transfer() {
         }
     }
     assert!(dropped_initial && dropped_first_fast);
-    let final_retx = client
-        .telemetry(csid, Timestamp::ZERO)
-        .map_or(0, |t| t.lanes[1].software_retransmits);
+    let final_retx = client.telemetry(csid, Timestamp::ZERO).map_or(0, |t| {
+        t.lanes[Lane::ReliableBulk.index()].software_retransmits
+    });
     assert!(
         final_retx >= 2,
         "chunk 1 must execute 2nd fast-retransmit before 5s RTO (retx={final_retx})"
@@ -2138,8 +2150,10 @@ fn m7_audit_p0_full_cwnd_next_wakeup_is_strictly_future_zero_spin() {
         let _ = client.poll(now, &mut cev, PollBudget::default());
         let sent = client.drain_outbound().len();
         let tel = client.telemetry(csid, now).unwrap();
-        let unacked = tel.lanes[1].unacked_bytes.unwrap_or(0);
-        let queued = tel.lanes[1].queued_bytes;
+        let unacked = tel.lanes[Lane::ReliableBulk.index()]
+            .unacked_bytes
+            .unwrap_or(0);
+        let queued = tel.lanes[Lane::ReliableBulk.index()].queued_bytes;
         if sent == 0 && unacked >= 4000 && queued > unacked {
             // Re-poll at the EXACT same `now` (simulating an event loop waking up):
             // `next_wakeup` MUST be strictly > `now` (never busy-spinning at `now`!).
@@ -2282,8 +2296,8 @@ fn m7_audit_p0_blackhole_same_part_count_1000b_and_delayed_tail_ack_never_deadlo
         "1000 B ReliableBulk must survive equal-naive-part-count blackhole + delayed tail ACK"
     );
     let tel = client.telemetry(csid, Timestamp::ZERO).unwrap();
-    assert_eq!(tel.lanes[1].queued_bytes, 0);
-    assert_eq!(tel.lanes[2].queued_bytes, 0);
+    assert_eq!(tel.lanes[Lane::ReliableBulk.index()].queued_bytes, 0);
+    assert_eq!(tel.lanes[Lane::ReliableOrdered.index()].queued_bytes, 0);
 }
 
 #[test]
@@ -2543,7 +2557,7 @@ fn m7_audit_p1_bulk_blackhole_70_partial_transfers_zero_zombie_leak_and_large_rx
     let got_bulk: Vec<Vec<u8>> = sev
         .iter()
         .filter_map(|e| match e {
-            TransportEvent::Message(m) if m.lane == Lane::ReliableBulk => Some(m.payload.clone()),
+            TransportEvent::Message(m) if m.lane == Lane::ReliableBulk => Some(m.payload.to_vec()),
             _ => None,
         })
         .collect();
@@ -3438,7 +3452,9 @@ mod transport_regressions {
                     );
                 }
                 assert!(
-                    c.telemetry(cid, Timestamp::ZERO).unwrap().lanes[1].software_retransmits > 0
+                    c.telemetry(cid, Timestamp::ZERO).unwrap().lanes[Lane::ReliableBulk.index()]
+                        .software_retransmits
+                        > 0
                 );
             }
         }
@@ -3478,7 +3494,8 @@ mod transport_regressions {
                 &mut events,
                 &mut vec![],
             );
-            if c.telemetry(id, now).unwrap().lanes[1].queued_messages == 0 {
+            if c.telemetry(id, now).unwrap().lanes[Lane::ReliableBulk.index()].queued_messages == 0
+            {
                 break;
             }
         }
@@ -3488,7 +3505,8 @@ mod transport_regressions {
             [(Lane::ReliableBulk, 2048), (Lane::ReliableBulk, 73_728)]
         );
         assert_eq!(
-            c.telemetry(id, Timestamp::ZERO).unwrap().lanes[1].queued_messages,
+            c.telemetry(id, Timestamp::ZERO).unwrap().lanes[Lane::ReliableBulk.index()]
+                .queued_messages,
             0
         );
     }
@@ -3529,13 +3547,16 @@ mod transport_regressions {
             if i == 0 {
                 assert_eq!(count, 64);
             }
-            if c.telemetry(id, now).unwrap().lanes[2].queued_messages == 0 {
+            if c.telemetry(id, now).unwrap().lanes[Lane::ReliableOrdered.index()].queued_messages
+                == 0
+            {
                 break;
             }
         }
         assert!(c.payload_limits(id).unwrap().revision > 1);
         assert_eq!(
-            c.telemetry(id, Timestamp::ZERO).unwrap().lanes[2].queued_bytes,
+            c.telemetry(id, Timestamp::ZERO).unwrap().lanes[Lane::ReliableOrdered.index()]
+                .queued_bytes,
             0
         );
         let actual = se
@@ -3578,7 +3599,10 @@ mod transport_regressions {
                 &mut se,
                 &mut vec![],
             );
-            if c.telemetry(id, Timestamp::ZERO).unwrap().lanes[1].queued_messages == 0 {
+            if c.telemetry(id, Timestamp::ZERO).unwrap().lanes[Lane::ReliableBulk.index()]
+                .queued_messages
+                == 0
+            {
                 break;
             }
         }
@@ -3677,7 +3701,8 @@ mod transport_regressions {
         .unwrap();
         s.flush(Timestamp::ZERO);
         assert_eq!(
-            s.telemetry(sid, Timestamp::ZERO).unwrap().lanes[2].queued_bytes,
+            s.telemetry(sid, Timestamp::ZERO).unwrap().lanes[Lane::ReliableOrdered.index()]
+                .queued_bytes,
             2000
         );
         let mut ev = vec![];
@@ -3806,7 +3831,8 @@ mod transport_regressions {
                 assert_eq!(lost, ack_count * 7 / 20);
             }
             assert_eq!(messages(&ev).len(), 320);
-            let lane = c.telemetry(cid, Timestamp::ZERO).unwrap().lanes[2];
+            let lane =
+                c.telemetry(cid, Timestamp::ZERO).unwrap().lanes[Lane::ReliableOrdered.index()];
             assert_eq!(lane.queued_bytes, 0);
             assert!(lane.software_retransmits < 32);
             assert_eq!(c.payload_limits(cid).unwrap().revision, 1);
@@ -3882,7 +3908,7 @@ fn noise_nkpsk_blocks_same_psk_peer_eavesdropping_and_active_mitm() {
     // Passive eavesdropper possessing the EXACT room `UdpPsk`, `server_public_key`, and full
     // cleartext `ClientConnect` transcript CANNOT decrypt `auth_payload` using any public-only or
     // rogue-keypair DH output.
-    let view = decode_client_connect(&connect.payload).expect("valid v2 connect");
+    let view = decode_client_connect(&connect.payload).expect("valid connect");
     let client_pk = UdpPublicKey::from_bytes(view.client_ephemeral_pk);
     let ctx = HandshakeContext {
         epoch: view.epoch,

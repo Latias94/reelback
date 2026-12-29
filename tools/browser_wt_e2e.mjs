@@ -8,10 +8,10 @@
 // 1. `CertBootstrapServer` HTTP `/cert-hash` CORS discovery + 14-day self-signed SHA-256 pinning.
 // 2. Zero-COOP/COEP Dedicated Web Worker (`reelback_wt_worker.js`) launching `new WebTransport`
 //    with `{ allowPooling: false, serverCertificateHashes: [...] }`.
-// 3. Real QUIC bidirectional handshake + echoes across all 3 semantic lanes:
+// 3. Real QUIC bidirectional handshake + echoes across all 6 semantic lanes:
 //    - Lane 0 (`UnreliableFast`): QUIC datagrams
-//    - Lane 1 (`ReliableBulk`): 32 KiB payload over fixed long-lived bulk stream pool
-//    - Lane 2 (`ReliableOrdered`): ordered control messages
+//    - Lane 3 (`ReliableBulk`): 32 KiB payload over fixed long-lived bulk stream pool
+//    - Lane 4 (`ReliableOrdered`): ordered control messages
 // 4. Dead QUIC endpoint -> WS fallback, post-connect auth rejection and normal close on both transports.
 
 import { spawn } from "node:child_process";
@@ -111,23 +111,23 @@ async function runBrowserTest({ wt_url, cert_url, dead_wt_url, ws_url }) {
   }
   function send(lane, bytes) {
     const payload = bytes.slice().buffer;
-    worker.postMessage({ type: "send", lane, payload, isReplaceableSnapshot: false }, [payload]);
+    worker.postMessage({ type: "send", lane, payload }, [payload]);
   }
-  async function echoes() {
-    const payloads = [encode("lane0-fast-ping"), Uint8Array.from({ length: 32 * 1024 }, (_, i) => i * 37),
-      encode("lane2-ordered-control-rpc")];
-    const [fastEchoOk, bulkEchoOk, orderedEchoOk] = await Promise.all(payloads.map(async (bytes, lane) => {
+  async function echoes(ws = false) {
+    const payloads = [encode("lane0-fast-ping"), encode("latest"), encode("unordered"), Uint8Array.from({ length: 32 * 1024 }, (_, i) => i * 37),
+      encode("lane4-ordered-control-rpc"), encode("gameplay")];
+    const [fastEchoOk, latestEchoOk, unorderedEchoOk, bulkEchoOk, orderedEchoOk, gameplayEchoOk] = await Promise.all(payloads.map(async (bytes, lane) => {
       const echo = waitFor("message", lane);
       send(lane, bytes);
       const received = new Uint8Array((await echo).payload);
-      worker.postMessage(lane === 0 ? "fast_ack" : { type: "rx_credit", count: 1 });
+      worker.postMessage(!ws && lane < 2 ? "fast_ack" : { type: "rx_credit", count: 1 });
       return received.length === bytes.length && received.every((v, i) => v === bytes[i]);
     }));
-    return { fastEchoOk, bulkEchoOk, orderedEchoOk };
+    return { fastEchoOk, latestEchoOk, unorderedEchoOk, bulkEchoOk, orderedEchoOk, gameplayEchoOk };
   }
   function triggerAuthReject() {
     const rejected = waitFor("disconnected");
-    send(2, encode("trigger-auth-reject"));
+    send(4, encode("trigger-auth-reject"));
     return rejected;
   }
   async function close(code) {
@@ -148,7 +148,7 @@ async function runBrowserTest({ wt_url, cert_url, dead_wt_url, ws_url }) {
 
     const ws = await dial([dead_wt_url, ws_url]);
     result.fallbackOk = ws.url === ws_url && ws.bulkStreams === 1 && ws.maxUnreliable === 1200;
-    result.ws = await echoes();
+    result.ws = await echoes(true);
     result.wsAuthClose = await triggerAuthReject();
 
     await dial([ws_url]);
@@ -354,15 +354,16 @@ async function main() {
         ["allowPooling === false + serverCertificateHashes", res.allowPoolingForcedFalse === true],
         ["connectedBulkStreams === 2", res.connectedBulkStreams === 2],
         ["maxUnreliable > 0", res.maxUnreliable > 0],
+        ...["latestEchoOk", "unorderedEchoOk", "gameplayEchoOk"].map(key => [key, res[key] && res.ws[key]]),
         ["Lane 0 UnreliableFast datagram echo", res.fastEchoOk === true],
-        ["Lane 1 ReliableBulk 32 KiB stream echo", res.bulkEchoOk === true],
-        ["Lane 2 ReliableOrdered stream echo", res.orderedEchoOk === true],
+        ["Lane 3 ReliableBulk 32 KiB stream echo", res.bulkEchoOk === true],
+        ["Lane 4 ReliableOrdered stream echo", res.orderedEchoOk === true],
         ["WT clean close", res.cleanCloseOk === true],
         ["WT post-connect AuthRejected(0x5343)", res.wtAuthClose.kind === "auth_rejected" && res.wtAuthClose.code === 21315],
         ["Dead WT -> WS fallback driven by the page", Boolean(res.deadWtFailure) && res.fallbackOk],
         ["WS Lane 0 fast echo", res.ws.fastEchoOk],
-        ["WS Lane 1 bulk 32 KiB echo", res.ws.bulkEchoOk],
-        ["WS Lane 2 ordered echo", res.ws.orderedEchoOk],
+        ["WS Lane 3 bulk 32 KiB echo", res.ws.bulkEchoOk],
+        ["WS Lane 4 ordered echo", res.ws.orderedEchoOk],
         ["WS post-connect AuthRejected(0x5343)", res.wsAuthClose.kind === "auth_rejected" && res.wsAuthClose.code === 21315],
         ["WS clean close confirmed by native peer", res.ws.cleanCloseOk && exit === 0],
       ];

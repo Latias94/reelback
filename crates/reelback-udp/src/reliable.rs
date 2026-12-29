@@ -3,8 +3,8 @@
 //! Reassembly and ordered delivery live in the shared fragment module.
 use crate::fragment::{Credits, LaneReceiver, MAX_FRAGMENT_REFRAGMENTS, MIN_PMTU_PAYLOAD};
 use alloc::collections::{BTreeMap, VecDeque};
-use alloc::sync::Arc;
 use alloc::vec::Vec;
+use reelback_core::Payload;
 
 use reelback_core::{
     InboundMessage, Lane, LaneTelemetry, OutboundMessage, RejectedMessage, RttEstimator, SendError,
@@ -19,7 +19,7 @@ use crate::wire::{
 /// Maximum in-flight window size matching the 64-bit selective ACK bitmask.
 pub const MAX_ARQ_WINDOW_CHUNKS: usize = 64;
 
-/// Tuning parameters for each reliable semantic lane (`ReliableBulk` and `ReliableOrdered`).
+/// Tuning parameters for each shared ARQ window (bulk or ordered).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ReliableLaneConfig {
     /// Maximum logical messages queued or in-flight per lane before returning `WouldBlock`.
@@ -61,6 +61,13 @@ impl Default for ReliableLaneConfig {
     }
 }
 
+// Each physical ARQ window multiplexes two semantic lanes. Preserve the lane
+// with the backing bytes through retransmission and MTU re-fragmentation.
+#[derive(Debug, Clone)]
+struct SharedMessage {
+    lane: Lane,
+    payload: Payload,
+}
 #[derive(Debug, Clone)]
 struct ChunkData {
     chunk_seq: u32,
@@ -70,15 +77,15 @@ struct ChunkData {
     declared_total_bytes: u32,
     /// Shared message backing buffer (1 allocation per message instead of N per-chunk copies;
     /// also enables exact blackhole MTU re-fragmentation even if a small tail chunk was ACKed).
-    message_buf: Arc<[u8]>,
+    message_buf: SharedMessage,
     offset: usize,
     len: usize,
 }
 
 impl ChunkData {
-    fn frame(&self, lane: Lane) -> InnerFrame<'_> {
+    fn frame(&self) -> InnerFrame<'_> {
         InnerFrame::ReliableChunk {
-            lane,
+            lane: self.message_buf.lane,
             chunk_seq: self.chunk_seq,
             msg_id: self.msg_id,
             part_idx: self.part_idx,
@@ -91,6 +98,7 @@ impl ChunkData {
     #[inline]
     fn payload(&self) -> &[u8] {
         self.message_buf
+            .payload
             .get(self.offset..self.offset.saturating_add(self.len))
             .unwrap_or(&[])
     }
@@ -151,7 +159,7 @@ struct InFlightChunk {
 }
 
 struct OversizedMsgPlan {
-    buf: Arc<[u8]>,
+    buf: SharedMessage,
     new_part_count: u16,
 }
 
@@ -163,6 +171,7 @@ struct RefragmentPlan {
 /// Borrowed incoming chunk descriptor passed from wire frame decoding into [`ReliableLaneState::on_chunk`].
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct IncomingChunk<'a> {
+    pub(crate) lane: Lane,
     pub(crate) chunk_seq: u32,
     pub(crate) msg_id: u32,
     pub(crate) part_idx: u16,
@@ -391,14 +400,14 @@ impl ArqTxWindow {
     }
 
     fn plan_refragment(&self, clamped: usize) -> Option<RefragmentPlan> {
-        let mut oversized_raw: BTreeMap<u32, (Arc<[u8]>, u16, bool)> = BTreeMap::new();
+        let mut oversized_raw: BTreeMap<u32, (SharedMessage, u16, bool)> = BTreeMap::new();
         for entry in self.in_flight.values() {
             if let InFlightPayload::Chunk(c) = &entry.payload
                 && c.len > clamped
             {
                 let rec = oversized_raw
                     .entry(c.msg_id)
-                    .or_insert_with(|| (Arc::clone(&c.message_buf), c.part_count, true));
+                    .or_insert_with(|| (c.message_buf.clone(), c.part_count, true));
                 rec.2 = true;
             }
         }
@@ -411,11 +420,7 @@ impl ArqTxWindow {
                         .map(|message| message.remaining_parts)
                         .unwrap_or(chunk.part_count)
                         < chunk.part_count;
-                    (
-                        Arc::clone(&chunk.message_buf),
-                        chunk.part_count,
-                        partially_acked,
-                    )
+                    (chunk.message_buf.clone(), chunk.part_count, partially_acked)
                 });
             }
         }
@@ -444,7 +449,7 @@ impl ArqTxWindow {
         let mut oversized = BTreeMap::new();
         let mut total_new_parts = 0usize;
         for (msg_id, (buf, old_part_count, might_exist_on_receiver)) in oversized_raw {
-            let len = buf.len();
+            let len = buf.payload.len();
             let min_parts = if len == 0 { 1 } else { len.div_ceil(clamped) };
             let desired_parts = if might_exist_on_receiver {
                 min_parts.max(usize::from(old_part_count).saturating_add(1))
@@ -559,7 +564,7 @@ impl ArqTxWindow {
 
         // 3. Re-slice each oversized message cleanly into `new_part_count` balanced parts `<= clamped`.
         for (msg_id, msg_plan) in plan.oversized {
-            let len = msg_plan.buf.len();
+            let len = msg_plan.buf.payload.len();
             let parts = usize::from(msg_plan.new_part_count);
             let declared_total_bytes = u32::try_from(len).unwrap_or(u32::MAX);
             if len == 0 {
@@ -585,7 +590,7 @@ impl ArqTxWindow {
                         part_idx: idx as u16,
                         part_count: msg_plan.new_part_count,
                         declared_total_bytes,
-                        message_buf: Arc::clone(&msg_plan.buf),
+                        message_buf: msg_plan.buf.clone(),
                         offset,
                         len: take,
                     });
@@ -687,7 +692,10 @@ impl ArqTxWindow {
         let mut seq = self.next_chunk_seq;
         self.next_chunk_seq = next_seq_end;
 
-        let shared_buf: Arc<[u8]> = Arc::from(message.payload);
+        let shared_buf: SharedMessage = SharedMessage {
+            lane: message.lane,
+            payload: message.payload,
+        };
         if len == 0 {
             self.pending_chunks.push_back(ChunkData {
                 chunk_seq: seq,
@@ -710,7 +718,7 @@ impl ArqTxWindow {
                     part_idx,
                     part_count,
                     declared_total_bytes,
-                    message_buf: Arc::clone(&shared_buf),
+                    message_buf: shared_buf.clone(),
                     offset,
                     len: take,
                 });
@@ -848,7 +856,7 @@ impl ArqTxWindow {
                 continue;
             }
             let frame = match &entry.payload {
-                InFlightPayload::Chunk(chunk) => chunk.frame(self.lane),
+                InFlightPayload::Chunk(chunk) => chunk.frame(),
                 InFlightPayload::Skip => InnerFrame::ReliableSkip {
                     lane: self.lane,
                     chunk_seq: seq,
@@ -879,7 +887,7 @@ impl ArqTxWindow {
         {
             return None;
         }
-        encode_inner_frame(&front.frame(self.lane), out).ok()?;
+        encode_inner_frame(&front.frame(), out).ok()?;
         let chunk = self.pending_chunks.pop_front()?;
         let wire_len = INNER_RELIABLE_CHUNK_HEADER_BYTES + chunk.len;
         let newly_sent = self
@@ -1139,6 +1147,7 @@ mod tests {
             lane.on_chunk(
                 SessionId::new(1, 1),
                 IncomingChunk {
+                    lane: Lane::ReliableBulk,
                     chunk_seq: seq,
                     msg_id: 1,
                     part_idx: (seq - 1) as u16,
@@ -1210,6 +1219,7 @@ mod tests {
                 lane.on_chunk(
                     SessionId::new(1, 1),
                     IncomingChunk {
+                        lane: Lane::ReliableBulk,
                         chunk_seq: 48,
                         msg_id: 2,
                         part_idx: 0,
@@ -1246,6 +1256,7 @@ mod tests {
                     lane.on_chunk(
                         SessionId::new(1, 1),
                         IncomingChunk {
+                            lane: Lane::ReliableBulk,
                             chunk_seq,
                             msg_id,
                             part_idx,
@@ -1294,6 +1305,7 @@ mod tests {
                     lane.on_chunk(
                         SessionId::new(1, 1),
                         IncomingChunk {
+                            lane: Lane::ReliableBulk,
                             chunk_seq: seq,
                             msg_id,
                             part_idx: part_idx as u16,
@@ -1329,6 +1341,7 @@ mod tests {
         let session = SessionId::new(1, 1);
         let mut out = vec![];
         let chunk = IncomingChunk {
+            lane: Lane::ReliableBulk,
             chunk_seq: 1,
             msg_id: 1,
             part_idx: 0,

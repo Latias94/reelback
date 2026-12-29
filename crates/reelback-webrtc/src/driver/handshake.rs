@@ -323,7 +323,7 @@ impl WebRtcEngine {
                 }
                 // Replay any early cross-channel frames that raced ahead of `HandshakeOk` (P1-10).
                 while let Some((lane, payload)) = early_replay.pop_front() {
-                    let ceiling = if lane == Lane::UnreliableFast {
+                    let ceiling = if lane.is_unreliable() {
                         limits.max_unreliable_payload
                     } else {
                         limits.max_reliable_message
@@ -339,7 +339,7 @@ impl WebRtcEngine {
                         session: session_id,
                         lane,
                         received_at: now,
-                        payload,
+                        payload: payload.into(),
                     })) {
                         self.teardown_session(session_id, DisconnectReason::TransportFault(7));
                         return;

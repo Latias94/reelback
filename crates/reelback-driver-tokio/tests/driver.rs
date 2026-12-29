@@ -89,7 +89,7 @@ fn data<H>(session: SessionId, n: usize) -> DriverEvent<H> {
         session,
         lane: Lane::ReliableOrdered,
         received_at: Timestamp::ZERO,
-        payload: vec![0; n],
+        payload: vec![0; n].into(),
     })
 }
 #[tokio::test]
@@ -179,7 +179,7 @@ impl AsyncSessionHandle for Handle {
         TransportCapabilities {
             unreliable: UnreliableCapability::ReliableFallback,
             bulk: BulkCapability::ReliableOrdered,
-            reliability_owner: [ReliabilityOwner::Native; 3],
+            reliability_owner: [ReliabilityOwner::Native; Lane::COUNT],
             encrypted: true,
             native_telemetry: false,
         }
