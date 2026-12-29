@@ -927,6 +927,7 @@ fn build_nonce(dir: u8, seq: u64) -> [u8; 12] {
 /// RFC 4303-style 64-bit sliding anti-replay window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct ReplayWindow {
+    baseline: u64,
     highest: u64,
     bitmap: u64,
 }
@@ -936,9 +937,22 @@ impl ReplayWindow {
     #[must_use]
     pub const fn new() -> Self {
         Self {
+            baseline: 1,
             highest: 0,
             bitmap: 0,
         }
+    }
+
+    /// Accepts the initial session-admission sequence `seq` and anchors `baseline = seq` so
+    /// pre-admission handshake sequence numbers (`1..seq`) never inflate `longest_gap()`.
+    pub(crate) fn accept_initial(&mut self, seq: u64) -> Result<(), CryptoError> {
+        if seq == 0 || self.highest != 0 {
+            return Err(CryptoError::ReplayedOrStale);
+        }
+        self.baseline = seq;
+        self.highest = seq;
+        self.bitmap = 1;
+        Ok(())
     }
 
     /// Highest authenticated packet sequence accepted so far (`0` if none).
@@ -950,9 +964,17 @@ impl ReplayWindow {
 
     /// Longest unfilled gap in the authenticated receive window, excluding pre-session bits.
     pub(crate) fn longest_gap(&self) -> u16 {
+        if self.highest == 0 {
+            return 0;
+        }
+        let span = self
+            .highest
+            .saturating_sub(self.baseline.max(1))
+            .saturating_add(1)
+            .min(64) as u32;
         let mut gaps = !self.bitmap
             & u64::MAX
-                .checked_shr(64u32.saturating_sub(self.highest.min(64) as u32))
+                .checked_shr(64u32.saturating_sub(span))
                 .unwrap_or(0);
         let mut longest = 0;
         while gaps != 0 {
@@ -965,7 +987,7 @@ impl ReplayWindow {
     /// Read-only check verifying `seq` is fresh without mutating state.
     #[must_use]
     pub const fn check(&self, seq: u64) -> bool {
-        if seq == 0 {
+        if seq == 0 || (self.highest > 0 && seq < self.baseline) {
             return false;
         }
         if seq > self.highest {

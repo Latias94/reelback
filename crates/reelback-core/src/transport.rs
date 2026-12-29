@@ -929,6 +929,13 @@ pub trait TransportDriver {
 
     /// Initiates session disconnect with `reason`.
     fn disconnect(&mut self, session: SessionId, reason: DisconnectReason);
+
+    /// Closes every active, accepted-but-unpublished, or pending session owned by this driver.
+    ///
+    /// Called by [`TransportMux::unmount`] after disconnecting explicitly routed sessions so
+    /// unannounced server-side sessions admitted under a zero-event poll budget are also torn down
+    /// cleanly.
+    fn close_all_sessions(&mut self, _reason: DisconnectReason) {}
 }
 
 /// Extension slot for opaque handshake ticket validation (Steam, EOS, JWT, custom).
@@ -1054,10 +1061,12 @@ impl<D: TransportDriver + 'static> TypedDriver for D {
         self
     }
 }
+type CloseClientFn = fn(&mut dyn TypedDriver, &[SessionId], DisconnectReason);
+
 struct DriverSlot {
     generation: u32,
     is_client: bool,
-    close_client: Option<fn(&mut dyn TypedDriver, DisconnectReason)>,
+    close_client: Option<CloseClientFn>,
     driver: Option<Box<dyn TypedDriver>>,
 }
 /// Multiplexes heterogeneous [`TransportDriver`] instances (e.g., Memory + WebTransport + Steam)
@@ -1141,11 +1150,14 @@ impl TransportMux {
     ) -> DriverKey<ClientAsDriver<C>> {
         fn close_adapted_client<C: ClientTransport + 'static>(
             drv: &mut dyn TypedDriver,
+            already_closed: &[SessionId],
             reason: DisconnectReason,
         ) {
             if let Some(adapted) = drv.as_any_mut().downcast_mut::<ClientAsDriver<C>>() {
                 let current = adapted.session_id();
-                adapted.disconnect(current, reason);
+                if !already_closed.contains(&current) {
+                    adapted.disconnect(current, reason);
+                }
             }
         }
         let adapted = ClientAsDriver::new(client);
@@ -1159,10 +1171,10 @@ impl TransportMux {
         key
     }
 
-    /// Unmounts a previously mounted driver, disconnects every live or dialing session belonging
-    /// to it, appends synthetic [`TransportEvent::Disconnected`] notifications to `disconnects`,
-    /// and returns the concrete driver instance. Returns `None` for a foreign, stale, or
-    /// wrong-type key.
+    /// Unmounts a previously mounted driver, disconnects every live, dialing, or accepted-but-
+    /// unpublished session belonging to it, appends synthetic [`TransportEvent::Disconnected`]
+    /// notifications to `disconnects`, and returns the concrete driver instance. Returns `None`
+    /// for a foreign, stale, or wrong-type key.
     pub fn unmount<D: TransportDriver + 'static>(
         &mut self,
         key: DriverKey<D>,
@@ -1191,22 +1203,27 @@ impl TransportMux {
         let slot = self.drivers.get_mut(key.index)?;
         let mut boxed = slot.driver.take()?;
         let close_client = slot.close_client.take();
+        let was_client = slot.is_client;
         slot.is_client = false;
         self.active_driver_count = self.active_driver_count.saturating_sub(1);
         self.free_slots.push(key.index);
+        let mut closed_locals = Vec::with_capacity(removed_sessions.len());
         for (local_session, mux_id) in removed_sessions {
             self.reverse.remove(&(key.index, local_session));
             self.routes.remove(&mux_id.index);
             boxed.disconnect(local_session, reason);
+            closed_locals.push(local_session);
             disconnects.push(TransportEvent::Disconnected {
                 session: mux_id,
                 reason,
             });
         }
-        // Also close any unpublished or reconnecting client session that had not yet bound a
-        // route in `reverse` (e.g. second reconnect generation before `Connected`).
+        // Close any unpublished or reconnecting client generation without double-disconnecting an
+        // already-routed session; for server drivers, close any accepted-but-unpublished sessions.
         if let Some(close_fn) = close_client {
-            close_fn(boxed.as_mut(), reason);
+            close_fn(boxed.as_mut(), &closed_locals, reason);
+        } else if !was_client {
+            boxed.close_all_sessions(reason);
         }
         boxed.into_any().downcast::<D>().ok().map(|d| *d)
     }

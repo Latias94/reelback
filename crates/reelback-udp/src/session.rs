@@ -27,6 +27,7 @@ struct TxPacketBuilder {
     max_len: usize,
     frames_left: u16,
     payload_bytes: usize,
+    retransmitted_data_chunks: u32,
     emitted: [([u32; 64], usize); RELIABLE_LANE_COUNT],
 }
 impl TxPacketBuilder {
@@ -38,6 +39,7 @@ impl TxPacketBuilder {
             max_len: DATA_HEADER_BYTES + max_plaintext,
             frames_left: frames,
             payload_bytes: 0,
+            retransmitted_data_chunks: 0,
             emitted: [([0; 64], 0); RELIABLE_LANE_COUNT],
         }
     }
@@ -87,12 +89,17 @@ impl TxPacketBuilder {
         let Some(slot) = seqs.get_mut(*count) else {
             return false;
         };
-        let Some((seq, bytes)) = lane.tx.emit(now, budget, &mut self.packet, rtt) else {
+        let Some((seq, bytes, retransmitted_chunk)) =
+            lane.tx.emit(now, budget, &mut self.packet, rtt)
+        else {
             return false;
         };
         *slot = seq;
         *count += 1;
         self.payload_bytes += bytes;
+        if retransmitted_chunk {
+            self.retransmitted_data_chunks = self.retransmitted_data_chunks.saturating_add(1);
+        }
         self.frames_left -= 1;
         true
     }
@@ -115,6 +122,7 @@ pub(super) struct DataPacketOutcome {
     inbound: Vec<InboundMessage>,
     pub(super) remote_disconnect: Option<DisconnectReason>,
     pub(super) saw_handshake_confirm: bool,
+    pub(super) saw_auth_pending: bool,
     pub(super) auth_accept: Option<PeerId>,
     pub(super) auth_reject: Option<u16>,
 }
@@ -152,7 +160,7 @@ pub(super) struct UdpSessionState {
     pub(super) keys: SessionKeys,
     tx_dir: DataDirection,
     rx_dir: DataDirection,
-    tx_seq: u64,
+    pub(super) tx_seq: u64,
     pub(super) replay: ReplayWindow,
     pub(super) limits: PayloadLimits,
     pub(super) caps: TransportCapabilities,
@@ -344,19 +352,13 @@ impl UdpSessionState {
         let cwnd_rem = cwnd.saturating_sub(total_unacked);
         let allow_min = if total_unacked == 0 {
             true
-        } else if self
-            .reliable
-            .get(lane_idx)
-            .is_some_and(|l| l.tx.has_admitted_or_recovery_work())
+        } else if let Some(lane) = self.reliable.get(lane_idx)
+            && lane.tx.has_admitted_multi_frag_work()
         {
-            // Never let unadmitted multi-fragment probes starve an already-admitted lane out of
-            // forward progress even when cwnd is minimal.
-            let admitted_unacked: usize = self
-                .reliable
-                .iter()
-                .map(|l| l.tx.admitted_unacked_bytes())
-                .fold(0, usize::saturating_add);
-            admitted_unacked == 0
+            // Every receiver-admitted multi-fragment message (`acked_parts > 0`) holds active
+            // receiver reassembly budget and MUST always be allowed one in-flight progress chunk,
+            // independent of unadmitted single-chunk or probe traffic on sibling lanes.
+            lane.tx.admitted_multi_frag_unacked_bytes() == 0
         } else {
             false
         };
@@ -434,18 +436,16 @@ impl UdpSessionState {
             }
             Lane::UnreliableLatest => {
                 let len = message.payload.len();
-                self.evict_latest_for_room(config, len);
-                if self.fast_tx.len() + self.latest_tx.len() >= config.max_fast_queued_messages
-                    || self
-                        .fast_tx_bytes
-                        .saturating_add(self.latest_tx_bytes)
-                        .saturating_add(len)
-                        > config.max_fast_queued_bytes
+                // Atomic pre-check BEFORE evicting existing snapshots: if non-replaceable fast
+                // traffic alone leaves no room for this snapshot, drop the incoming snapshot
+                // without destroying an already-queued valid snapshot.
+                if self.fast_tx.len() >= config.max_fast_queued_messages
+                    || self.fast_tx_bytes.saturating_add(len) > config.max_fast_queued_bytes
                 {
-                    // Shed incoming replaceable snapshot rather than blocking or starving inputs.
                     self.application_drops = self.application_drops.saturating_add(1);
                     return Ok(());
                 }
+                self.evict_latest_for_room(config, len);
                 self.latest_tx_bytes = self.latest_tx_bytes.saturating_add(len);
                 self.latest_tx.push_back(message);
                 Ok(())
@@ -590,6 +590,12 @@ impl UdpSessionState {
                     InnerFrame::ServerFull => {
                         outcome.remote_disconnect = Some(DisconnectReason::ServerFull);
                     }
+                    InnerFrame::AuthPending => {
+                        outcome.saw_auth_pending = true;
+                    }
+                    InnerFrame::AuthTimeout => {
+                        outcome.remote_disconnect = Some(DisconnectReason::TimedOut);
+                    }
                     InnerFrame::Disconnect(code) => {
                         outcome.remote_disconnect = Some(DisconnectReason::RemoteClose(code));
                     }
@@ -599,7 +605,7 @@ impl UdpSessionState {
 
             if outcome.auth_accept.is_some()
                 && outcome.auth_reject.is_none()
-                && self.replay.accept(seq).is_ok()
+                && self.replay.accept_initial(seq).is_ok()
             {
                 if config.allow_address_migration {
                     self.remote_addr = from;
@@ -745,6 +751,12 @@ impl UdpSessionState {
                         outcome.remote_disconnect = Some(DisconnectReason::RemoteClose(503));
                     }
                 }
+                InnerFrame::AuthPending => {}
+                InnerFrame::AuthTimeout => {
+                    if self.rx_dir == DataDirection::ServerToClient {
+                        outcome.remote_disconnect = Some(DisconnectReason::TimedOut);
+                    }
+                }
                 InnerFrame::ReliableSkip { lane, chunk_seq } => {
                     if let Some(idx) = reliable_slot(lane)
                         && let Some(state) = self.reliable.get_mut(idx)
@@ -850,12 +862,16 @@ impl UdpSessionState {
             }
             let emitted = builder.emitted;
             let bytes = builder.payload_bytes;
+            let retx_chunks = builder.retransmitted_data_chunks;
             let wire_len = builder.packet.len() + AEAD_TAG_BYTES;
             if !self.emit_packet(builder, out_datagrams) {
                 self.closed = true;
                 break;
             }
             self.tx_bytes = self.tx_bytes.saturating_add(bytes as u64);
+            for _ in 0..retx_chunks {
+                self.cc.on_reliable_chunk_retransmitted(now);
+            }
             if emitted.iter().any(|(_, n)| *n > 0) {
                 self.cc.on_paced_packet_sent(now, wire_len);
             } else {
@@ -919,17 +935,20 @@ impl UdpSessionState {
             }
             if paced {
                 let cap_probe = self.cap_unadmitted_probe();
-                // Two-pass priority scheduling: serve admitted / single-chunk / recovery lanes
-                // before unadmitted multi-fragment probe lanes so reassembly-admitted messages
-                // always complete and release receiver budget under any MTU / cwnd.
-                for want_admitted in [true, false] {
+                // Two-pass priority scheduling:
+                // - Pass 1 (`want_priority = true`): receiver-admitted multi-fragment completions
+                //   and retransmit/skip recovery so admitted reassembly memory drains first.
+                // - Pass 2 (`want_priority = false`): fair round-robin across BOTH single-chunk
+                //   messages and probe-capped unadmitted multi-fragment starts so continuous
+                //   single-chunk streams can never starve a Bulk transfer from starting.
+                for want_priority in [true, false] {
                     for offset in 0..RELIABLE_LANE_COUNT {
                         let idx = (start_lane + offset) % RELIABLE_LANE_COUNT;
-                        let is_admitted = self
+                        let is_priority = self
                             .reliable
                             .get(idx)
-                            .is_some_and(|l| l.tx.has_admitted_or_recovery_work());
-                        if is_admitted != want_admitted {
+                            .is_some_and(|l| l.tx.has_priority_work());
+                        if is_priority != want_priority {
                             continue;
                         }
                         let cwnd = self.cwnd_budget_for(idx);

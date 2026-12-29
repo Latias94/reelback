@@ -311,7 +311,7 @@ impl InMemoryConnector {
         } else if h.sessions.len() >= config.max_sessions.saturating_mul(4).max(16)
             || h.sessions.values().filter(|s| s.open()).count() >= config.max_sessions
         {
-            Some(DisconnectReason::TransportFault(1))
+            Some(DisconnectReason::ServerFull)
         } else {
             h.sessions.insert(
                 id,
@@ -583,6 +583,17 @@ impl TransportDriver for InMemoryServerDriver {
                 hub.pending.retain(|(session, _)| *session != id);
             }
         }
+    }
+    fn close_all_sessions(&mut self, reason: DisconnectReason) {
+        let mut hub = self.endpoint.hub.borrow_mut();
+        hub.pending.clear();
+        let side = self.endpoint.side();
+        for (&id, s) in &mut hub.sessions {
+            if self.endpoint.accepts(id) {
+                s.close(id, side, reason, false);
+            }
+        }
+        hub.reap();
     }
 }
 

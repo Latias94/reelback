@@ -388,3 +388,108 @@ fn dynamic_reliable_fallback_toggle_preserves_gameplay_and_ordered_fifo() -> Res
     );
     Ok(())
 }
+
+#[test]
+fn wave_b5_simnet_goodput_zero_queue_and_remote_closing_oracles() -> Result<(), ConnectError> {
+    let net = SimNetwork::new(29);
+    let mut a = net.create_endpoint();
+    let mut b = net.create_endpoint();
+    let mut p = LinkProfile::lan();
+    p.one_way_latency_us = 200_000;
+    p.jitter_us = 0;
+    let (sa, sb) = net.try_connect_pair(&a, &b, p, p)?;
+
+    // 1. Cold-start idle link reports acked_bandwidth_bps == None (not Some(0)).
+    assert_eq!(
+        a.telemetry(sa, Timestamp::from_millis(500))
+            .and_then(|t| t.acked_bandwidth_bps),
+        None
+    );
+
+    // 2. Observable RemoteClosing stale-drop does NOT credit acked_bandwidth_bps on sender!
+    a.try_send(
+        sa,
+        OutboundMessage::reliable_ordered(alloc::vec![7; 40_000]),
+        Timestamp::ZERO,
+    )
+    .unwrap();
+    a.flush(Timestamp::ZERO);
+    // B closes at 50ms -> RemoteClosing won't reach A until 250ms, while A's packet arrives at B at 200ms!
+    let _ = b.poll(
+        Timestamp::from_millis(50),
+        &mut Vec::new(),
+        PollBudget::default(),
+    );
+    b.disconnect(sb, DisconnectReason::LocalClose(4));
+    // B polls at 210ms -> A's 40 KiB payload is stale-dropped on closed session sb!
+    let mut b_evs = Vec::new();
+    let _ = b.poll(
+        Timestamp::from_millis(210),
+        &mut b_evs,
+        PollBudget::default(),
+    );
+    assert!(
+        !b_evs
+            .iter()
+            .any(|e| matches!(e, TransportEvent::Message(_)))
+    );
+    // A's session is STILL live at 210ms and MUST report None (no phantom goodput from dropped msg)!
+    let a_tel = a.telemetry(sa, Timestamp::from_millis(210)).unwrap();
+    assert_eq!(a_tel.acked_bandwidth_bps, None);
+
+    // 2b. Cold-start after 5s idle does NOT inject a fake 0 bps previous window!
+    let (sa3, _sb3) = net.try_connect_pair(&a, &b, p, p)?;
+    assert_eq!(
+        a.telemetry(sa3, Timestamp::from_millis(5_000))
+            .and_then(|t| t.acked_bandwidth_bps),
+        None
+    );
+    a.try_send(
+        sa3,
+        OutboundMessage::reliable_ordered(alloc::vec![9; 10_000]),
+        Timestamp::from_millis(5_000),
+    )
+    .unwrap();
+    a.flush(Timestamp::from_millis(5_000));
+    let _ = b.poll(
+        Timestamp::from_millis(5_210),
+        &mut Vec::new(),
+        PollBudget::default(),
+    );
+    a.try_send(
+        sa3,
+        OutboundMessage::reliable_ordered(alloc::vec![9; 10_000]),
+        Timestamp::from_millis(5_210),
+    )
+    .unwrap();
+    a.flush(Timestamp::from_millis(5_210));
+    let _ = b.poll(
+        Timestamp::from_millis(5_420),
+        &mut Vec::new(),
+        PollBudget::default(),
+    );
+    let cold_bps = a
+        .telemetry(sa3, Timestamp::from_millis(5_420))
+        .and_then(|t| t.acked_bandwidth_bps)
+        .unwrap_or(0);
+    assert!(
+        cold_bps >= 700_000,
+        "5s-idle cold-start burst must not be halved by synthetic 0 bps window: {cold_bps}"
+    );
+
+    // 3. SimPacketLink::send with max_send_queue_bytes == 0 matches SimDriver: rejects non-empty
+    // datagrams and suppresses duplicates when shrunk dynamically to 0!
+    let mut zero_q = LinkProfile::lan();
+    zero_q.max_send_queue_bytes = 0;
+    let mut link = SimPacketLink::new(31, zero_q);
+    assert!(!link.send(b"a".to_vec(), Timestamp::ZERO));
+    assert!(!link.send(b"hi".to_vec(), Timestamp::ZERO));
+    let mut non_zero = LinkProfile::lan();
+    non_zero.max_send_queue_bytes = 64;
+    non_zero.duplicate_ppm = 1_000_000;
+    link.set_profile(non_zero);
+    assert!(link.send(b"ok".to_vec(), Timestamp::ZERO));
+    link.set_profile(zero_q);
+    assert!(!link.send(b"blocked".to_vec(), Timestamp::from_millis(1)));
+    Ok(())
+}

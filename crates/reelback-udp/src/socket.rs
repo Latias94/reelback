@@ -320,6 +320,11 @@ impl<C: UdpEndpoint + TransportDriver> TransportDriver for UdpSocketBridge<C> {
         self.core.disconnect(session, reason);
         self.pump_socket_tx();
     }
+
+    fn close_all_sessions(&mut self, reason: DisconnectReason) {
+        self.core.close_all_sessions(reason);
+        self.pump_socket_tx();
+    }
 }
 
 impl<A: AuthHook> ServerTransport for UdpServerDriver<A> {

@@ -275,11 +275,44 @@ impl BoundedEventQueue {
         )
     }
 }
+/// Canonical status code carried by wire-level server-full rejections across transports.
+pub const SERVER_FULL_CODE: u16 = 503;
+
+/// Canonical wire-level rejection/close reason marker identifying [`DisconnectReason::ServerFull`].
+pub const SERVER_FULL_MARKER: &str = "FULL:503";
+
+/// Returns `true` iff a handshake rejection `(code, reason)` encodes canonical
+/// [`DisconnectReason::ServerFull`] rather than an application `AuthRejected` error.
+#[inline]
+#[must_use]
+pub fn is_server_full_handshake_reject(code: u16, reason: &str) -> bool {
+    code == SERVER_FULL_CODE && reason == SERVER_FULL_MARKER
+}
+
+/// Returns `true` iff a transport close reason string encodes canonical
+/// [`DisconnectReason::ServerFull`].
+#[inline]
+#[must_use]
+pub fn is_server_full_close_reason(reason: &str) -> bool {
+    reason == SERVER_FULL_MARKER
+}
+
+/// Outcome of pushing a frame into [`EarlyFrameBuffer::push_semantic`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EarlyPushOutcome {
+    /// Frame was buffered without displacing existing frames.
+    Buffered,
+    /// Frame was buffered after coalescing or evicting lower-priority unreliable frames.
+    ReplacedUnreliable,
+    /// Unreliable frame could not fit behind higher-priority traffic and was dropped cleanly.
+    DroppedUnreliable,
+}
+
 /// Maximum number of cross-lane frames buffered before handshake acceptance.
 pub const MAX_EARLY_FRAMES: usize = 32;
-/// Bounded pre-handshake FIFO, retaining the driver's lane identifier.
+/// Bounded pre-handshake FIFO, retaining the driver's lane identifier and semantic priority.
 pub struct EarlyFrameBuffer<L> {
-    frames: VecDeque<(L, Vec<u8>)>,
+    frames: VecDeque<(L, Lane, Vec<u8>)>,
     bytes: usize,
     limit: usize,
 }
@@ -292,7 +325,7 @@ impl<L> EarlyFrameBuffer<L> {
             limit: max_reliable.saturating_mul(2).max(256 * 1024),
         }
     }
-    /// Reject excess frames without mutating the FIFO.
+    /// Reject excess frames without mutating the FIFO (treats entries as reliable).
     pub fn push(&mut self, lane: L, payload: Vec<u8>) -> Result<(), (L, Vec<u8>)> {
         if self.frames.len() >= MAX_EARLY_FRAMES
             || payload.len() > self.limit.saturating_sub(self.bytes)
@@ -300,14 +333,148 @@ impl<L> EarlyFrameBuffer<L> {
             return Err((lane, payload));
         }
         self.bytes += payload.len();
-        self.frames.push_back((lane, payload));
+        self.frames
+            .push_back((lane, Lane::ReliableOrdered, payload));
         Ok(())
     }
+
+    /// Semantic-lane admission before handshake acceptance:
+    /// - `UnreliableLatest` coalesces with an existing latest snapshot or drops cleanly, never
+    ///   evicting `UnreliableFast` or reliable frames.
+    /// - `UnreliableFast` may atomically evict `UnreliableLatest` frames to make room, or drop
+    ///   cleanly without killing the handshake.
+    /// - Reliable frames atomically evict `UnreliableLatest` first, then `UnreliableFast`, so
+    ///   pre-handshake unreliable traffic can never fatally abort a handshake; only reliable-only
+    ///   saturation returns `Err`.
+    pub fn push_semantic(
+        &mut self,
+        raw_lane: L,
+        semantic: Lane,
+        payload: Vec<u8>,
+    ) -> Result<EarlyPushOutcome, (L, Vec<u8>)> {
+        let len = payload.len();
+        if len > self.limit {
+            return if semantic.is_unreliable() {
+                Ok(EarlyPushOutcome::DroppedUnreliable)
+            } else {
+                Err((raw_lane, payload))
+            };
+        }
+        let fits = |count: usize, bytes: usize, add: usize, limit: usize| {
+            count < MAX_EARLY_FRAMES && add <= limit.saturating_sub(bytes)
+        };
+
+        if semantic == Lane::UnreliableLatest {
+            // Coalesce latest snapshot if one is already buffered; otherwise admit only if room
+            // exists without touching any non-Latest frame.
+            if let Some(pos) = self
+                .frames
+                .iter()
+                .rposition(|(_, lane, _)| *lane == Lane::UnreliableLatest)
+            {
+                let old_len = self.frames.get(pos).map_or(0, |(_, _, p)| p.len());
+                let net_bytes = self.bytes.saturating_sub(old_len);
+                if len <= self.limit.saturating_sub(net_bytes) {
+                    if let Some((_, _, old)) = self.frames.remove(pos) {
+                        self.bytes = self.bytes.saturating_sub(old.len());
+                    }
+                    self.bytes += len;
+                    self.frames.push_back((raw_lane, semantic, payload));
+                    return Ok(EarlyPushOutcome::ReplacedUnreliable);
+                }
+                return Ok(EarlyPushOutcome::DroppedUnreliable);
+            }
+            if fits(self.frames.len(), self.bytes, len, self.limit) {
+                self.bytes += len;
+                self.frames.push_back((raw_lane, semantic, payload));
+                return Ok(EarlyPushOutcome::Buffered);
+            }
+            return Ok(EarlyPushOutcome::DroppedUnreliable);
+        }
+
+        if fits(self.frames.len(), self.bytes, len, self.limit) {
+            self.bytes += len;
+            self.frames.push_back((raw_lane, semantic, payload));
+            return Ok(EarlyPushOutcome::Buffered);
+        }
+
+        // Pre-check whether evicting lower-priority unreliable entries suffices BEFORE mutating.
+        let latest_count = self
+            .frames
+            .iter()
+            .filter(|(_, l, _)| *l == Lane::UnreliableLatest)
+            .count();
+        let latest_bytes: usize = self
+            .frames
+            .iter()
+            .filter(|(_, l, _)| *l == Lane::UnreliableLatest)
+            .map(|(_, _, p)| p.len())
+            .sum();
+        if semantic == Lane::UnreliableFast {
+            let rem_count = self.frames.len().saturating_sub(latest_count);
+            let rem_bytes = self.bytes.saturating_sub(latest_bytes);
+            if !fits(rem_count, rem_bytes, len, self.limit) {
+                return Ok(EarlyPushOutcome::DroppedUnreliable);
+            }
+            while !fits(self.frames.len(), self.bytes, len, self.limit) {
+                let Some(pos) = self
+                    .frames
+                    .iter()
+                    .position(|(_, l, _)| *l == Lane::UnreliableLatest)
+                else {
+                    break;
+                };
+                if let Some((_, _, evicted)) = self.frames.remove(pos) {
+                    self.bytes = self.bytes.saturating_sub(evicted.len());
+                }
+            }
+            self.bytes += len;
+            self.frames.push_back((raw_lane, semantic, payload));
+            return Ok(EarlyPushOutcome::ReplacedUnreliable);
+        }
+
+        // Reliable frame: may evict `UnreliableLatest` first, then `UnreliableFast`.
+        let fast_count = self
+            .frames
+            .iter()
+            .filter(|(_, l, _)| *l == Lane::UnreliableFast)
+            .count();
+        let fast_bytes: usize = self
+            .frames
+            .iter()
+            .filter(|(_, l, _)| *l == Lane::UnreliableFast)
+            .map(|(_, _, p)| p.len())
+            .sum();
+        let reliable_count = self
+            .frames
+            .len()
+            .saturating_sub(latest_count.saturating_add(fast_count));
+        let reliable_bytes = self
+            .bytes
+            .saturating_sub(latest_bytes.saturating_add(fast_bytes));
+        if !fits(reliable_count, reliable_bytes, len, self.limit) {
+            return Err((raw_lane, payload));
+        }
+        for victim in [Lane::UnreliableLatest, Lane::UnreliableFast] {
+            while !fits(self.frames.len(), self.bytes, len, self.limit) {
+                let Some(pos) = self.frames.iter().position(|(_, l, _)| *l == victim) else {
+                    break;
+                };
+                if let Some((_, _, evicted)) = self.frames.remove(pos) {
+                    self.bytes = self.bytes.saturating_sub(evicted.len());
+                }
+            }
+        }
+        self.bytes += len;
+        self.frames.push_back((raw_lane, semantic, payload));
+        Ok(EarlyPushOutcome::ReplacedUnreliable)
+    }
+
     /// Replay one frame and release its byte credit.
     pub fn pop_front(&mut self) -> Option<(L, Vec<u8>)> {
-        let frame = self.frames.pop_front()?;
-        self.bytes -= frame.1.len();
-        Some(frame)
+        let (lane, _, payload) = self.frames.pop_front()?;
+        self.bytes = self.bytes.saturating_sub(payload.len());
+        Some((lane, payload))
     }
     /// Number of buffered frames.
     pub fn len(&self) -> usize {
@@ -350,6 +517,7 @@ pub struct GoodputEstimator {
     min_window_us: u64,
     last_at: Option<Timestamp>,
     last_confirmed_bytes: u64,
+    highest_confirmed_bytes: u64,
     last_tx_bytes: u64,
     smoothed_bps: Option<u64>,
 }
@@ -368,6 +536,7 @@ impl GoodputEstimator {
             min_window_us: if min_window_us == 0 { 1 } else { min_window_us },
             last_at: None,
             last_confirmed_bytes: 0,
+            highest_confirmed_bytes: 0,
             last_tx_bytes: 0,
             smoothed_bps: None,
         }
@@ -384,7 +553,20 @@ impl GoodputEstimator {
     pub fn reset(&mut self) {
         self.last_at = None;
         self.last_confirmed_bytes = 0;
+        self.highest_confirmed_bytes = 0;
         self.last_tx_bytes = 0;
+        self.smoothed_bps = None;
+    }
+
+    /// Anchors an explicit initial baseline (e.g. `(0, 0, connected_at)` upon connection setup)
+    /// so the very first confirmed burst produces a valid goodput sample without waiting for a
+    /// second report.
+    pub fn anchor_baseline(&mut self, confirmed_bytes: u64, tx_bytes: u64, now: Timestamp) {
+        let clamped = confirmed_bytes.min(tx_bytes);
+        self.last_at = Some(now);
+        self.last_confirmed_bytes = clamped;
+        self.highest_confirmed_bytes = clamped;
+        self.last_tx_bytes = tx_bytes;
         self.smoothed_bps = None;
     }
 
@@ -400,9 +582,10 @@ impl GoodputEstimator {
         tx_bytes: u64,
         now: Timestamp,
     ) -> Option<u64> {
-        if confirmed_bytes > tx_bytes || confirmed_bytes < self.last_confirmed_bytes {
+        if confirmed_bytes > tx_bytes || confirmed_bytes < self.highest_confirmed_bytes {
             return None;
         }
+        self.highest_confirmed_bytes = confirmed_bytes;
         let Some(prev_at) = self.last_at else {
             self.last_at = Some(now);
             self.last_confirmed_bytes = confirmed_bytes;

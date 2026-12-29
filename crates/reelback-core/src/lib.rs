@@ -205,13 +205,15 @@ pub use timeline::{
 pub use transport::{
     AuthHook, BoundedEventQueue, BulkCapability, ClientAsDriver, ClientTransport,
     ClientTransportEvent, DEFAULT_GOODPUT_MIN_WINDOW_US, DisconnectReason, DriverKey,
-    EarlyFrameBuffer, FastAckMessage, GoodputEstimator, InboundMessage, IngressError, Lane,
-    LaneTelemetry, MAX_EARLY_FRAMES, OutboundMessage, OutboundSendDisposition, Payload,
-    PayloadLimits, PendingAuthId, PendingAuthRequest, PollBudget, PollBudgetDecision,
+    EarlyFrameBuffer, EarlyPushOutcome, FastAckMessage, GoodputEstimator, InboundMessage,
+    IngressError, Lane, LaneTelemetry, MAX_EARLY_FRAMES, OutboundMessage, OutboundSendDisposition,
+    Payload, PayloadLimits, PendingAuthId, PendingAuthRequest, PollBudget, PollBudgetDecision,
     PollBudgetTracker, PollOutcome, ReassemblyBudget, RejectedMessage, ReliabilityOwner,
-    RttSmoother, SendError, SequentialAuthHook, ServerTransport, SessionIdAllocator,
-    SingleSessionClient, TransportCapabilities, TransportDriver, TransportEvent, TransportMux,
-    TransportTelemetry, UnreliableCapability, drain_session_fenced_events, validate_outbound_send,
+    RttSmoother, SERVER_FULL_CODE, SERVER_FULL_MARKER, SendError, SequentialAuthHook,
+    ServerTransport, SessionIdAllocator, SingleSessionClient, TransportCapabilities,
+    TransportDriver, TransportEvent, TransportMux, TransportTelemetry, UnreliableCapability,
+    drain_session_fenced_events, is_server_full_close_reason, is_server_full_handshake_reject,
+    validate_outbound_send,
 };
 
 pub mod arena;

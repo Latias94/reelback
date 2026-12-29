@@ -241,11 +241,15 @@ enum FallbackState<T> {
         attempts: Vec<RacingAttempt<T>>,
         next_index: usize,
         next_stagger_at: Option<Timestamp>,
+        /// True if more than one candidate overlapped at any point during this race, even if an
+        /// earlier rival already exited before a later rival observed `DUPLICATE_PEER (409)`.
+        raced_multiple: bool,
     },
     Connected {
         index: usize,
         since: Timestamp,
         had_cancelled_rivals: bool,
+        connected_published: bool,
         driver: T,
     },
     Backoff {
@@ -404,8 +408,14 @@ impl<F: TransportFactory> FallbackTransportDriver<F> {
         }
         self.pending_resync = false;
         self.force_sequential_cycle = false;
+        let mut clear_unpublished = false;
         match &mut self.state {
-            Connected { driver, .. } => {
+            Connected {
+                driver,
+                connected_published,
+                ..
+            } => {
+                clear_unpublished = !*connected_published;
                 driver.disconnect(reason);
             }
             Racing { attempts, .. } => {
@@ -415,12 +425,28 @@ impl<F: TransportFactory> FallbackTransportDriver<F> {
             }
             _ => {}
         }
+        if clear_unpublished {
+            self.pending_events.clear();
+        }
         self.pending_events
             .push_back(ClientTransportEvent::Disconnected { reason });
         self.state = Stopped(FallbackStopReason::LocalCancelled);
     }
 
+    fn enter_rival_409_recovery(&mut self, now: Timestamp) {
+        let delay = self
+            .policy
+            .initial_backoff_us
+            .clamp(50_000, DEFAULT_STAGGER_DELAY_US);
+        self.force_sequential_cycle = true;
+        self.state = Backoff {
+            until: now.saturating_add_micros(delay),
+        };
+    }
+
     fn enter_backoff_or_stop(&mut self, now: Timestamp, emit_terminal: bool) {
+        // Sequential recovery only governs the single recovery cycle after a Happy Eyeballs 409.
+        self.force_sequential_cycle = false;
         if self.policy.max_cycles.is_some_and(|max| self.cycle >= max) {
             self.stop_terminal(
                 FallbackStopReason::Exhausted,
@@ -491,13 +517,13 @@ impl<F: TransportFactory> FallbackTransportDriver<F> {
             .push_back(ClientTransportEvent::Disconnected { reason });
         // If parallel Happy Eyeballs cancelled a rival that had momentarily claimed `PeerId` on
         // the server, the winning candidate can receive a transient `DUPLICATE_PEER (409)` right
-        // after promotion. Recover once cleanly via a sequential retry instead of dying.
+        // after promotion. Recover once cleanly after a brief backoff (giving the server time to
+        // process the cancelled rival's teardown) via a sequential retry without spending a cycle.
         if had_cancelled_rivals
             && reason == DisconnectReason::AuthRejected(DUPLICATE_PEER_DISCONNECT_CODE)
             && now.saturating_sub(since) < 5_000_000
         {
-            self.force_sequential_cycle = true;
-            self.state = Idle { next_index: 0 };
+            self.enter_rival_409_recovery(now);
             return;
         }
         match reason {
@@ -565,6 +591,14 @@ impl<F: TransportFactory> FallbackTransportDriver<F> {
                 break;
             }
             if let Some(ev) = self.pending_events.pop_front() {
+                if matches!(ev, ClientTransportEvent::Connected { .. })
+                    && let Connected {
+                        connected_published,
+                        ..
+                    } = &mut self.state
+                {
+                    *connected_published = true;
+                }
                 remaining.max_events -= 1;
                 remaining.max_bytes = remaining.max_bytes.saturating_sub(bytes);
                 events.push(ev);
@@ -589,6 +623,24 @@ impl<F: TransportFactory> FallbackTransportDriver<F> {
                     events,
                 ));
                 if !self.pending_events.is_empty() {
+                    // Advance inner connection timers without pulling new events while the host
+                    // drains buffered events under a tight budget.
+                    if let Connected { driver, .. } = &mut self.state {
+                        let mut empty = Vec::new();
+                        let timer_out = driver.poll_client(
+                            now,
+                            &mut empty,
+                            PollBudget {
+                                max_events: 0,
+                                max_bytes: 0,
+                            },
+                        );
+                        pending_out.next_wakeup =
+                            match (pending_out.next_wakeup, timer_out.next_wakeup) {
+                                (Some(a), Some(b)) => Some(a.min(b)),
+                                (a, b) => a.or(b),
+                            };
+                    }
                     return pending_out;
                 }
             }
@@ -620,6 +672,7 @@ impl<F: TransportFactory> FallbackTransportDriver<F> {
                                 attempts: vec![attempt],
                                 next_index: next_idx,
                                 next_stagger_at,
+                                raced_multiple: false,
                             };
                         }
                         Err(reason) => {
@@ -674,10 +727,14 @@ impl<F: TransportFactory> FallbackTransportDriver<F> {
             mut attempts,
             mut next_index,
             mut next_stagger_at,
+            mut raced_multiple,
         } = core::mem::replace(&mut self.state, Idle { next_index: 0 })
         else {
             return Some(PollOutcome::default());
         };
+        if attempts.len() > 1 {
+            raced_multiple = true;
+        }
 
         let mut combined = PollOutcome::default();
         let mut scratch = core::mem::take(&mut self.scratch);
@@ -687,7 +744,7 @@ impl<F: TransportFactory> FallbackTransportDriver<F> {
             let stagger_due = next_stagger_at.is_some_and(|stagger_at| now >= stagger_at)
                 && next_index < self.candidates.len();
             while i < attempts.len() {
-                let has_rivals = attempts.len() > 1;
+                let has_rivals = raced_multiple || attempts.len() > 1;
                 let Some(attempt) = attempts.get_mut(i) else {
                     break;
                 };
@@ -720,12 +777,28 @@ impl<F: TransportFactory> FallbackTransportDriver<F> {
                 let mut terminal_reason: Option<DisconnectReason> = None;
                 let mut failed_reason: Option<DisconnectReason> = None;
                 let mut trailing_events: Vec<ClientTransportEvent> = Vec::new();
-                let mut same_batch_disconnect: Option<DisconnectReason> = None;
+                let mut same_batch_rival_409 = false;
 
                 for ev in scratch.drain(..) {
                     if winner_connected.is_some() {
-                        if has_rivals && let ClientTransportEvent::Disconnected { reason } = ev {
-                            same_batch_disconnect = Some(reason);
+                        // Only absorb a same-batch `DUPLICATE_PEER (409)` without promoting when
+                        // ZERO application messages arrived and a rival race was active; any
+                        // candidate that already delivered business messages commits identically
+                        // regardless of PollBudget batching!
+                        if has_rivals
+                            && trailing_events
+                                .iter()
+                                .all(|e| !matches!(e, ClientTransportEvent::Message { .. }))
+                            && matches!(
+                                ev,
+                                ClientTransportEvent::Disconnected {
+                                    reason: DisconnectReason::AuthRejected(
+                                        DUPLICATE_PEER_DISCONNECT_CODE
+                                    )
+                                }
+                            )
+                        {
+                            same_batch_rival_409 = true;
                             break;
                         }
                         trailing_events.push(ev);
@@ -753,19 +826,12 @@ impl<F: TransportFactory> FallbackTransportDriver<F> {
                     }
                 }
 
-                // If a racing candidate with living rivals emitted Connected and Disconnected in
-                // the same poll batch, do not cancel living rivals — treat it as failed.
-                if let Some(reason) = same_batch_disconnect {
+                if same_batch_rival_409 {
                     winner_connected = None;
                     trailing_events.clear();
+                    let reason = DisconnectReason::AuthRejected(DUPLICATE_PEER_DISCONNECT_CODE);
                     self.last_failure = Some(reason);
-                    let is_rival_dup = has_rivals
-                        && reason == DisconnectReason::AuthRejected(DUPLICATE_PEER_DISCONNECT_CODE);
-                    if !reason.is_retryable() && !is_rival_dup {
-                        terminal_reason = Some(reason);
-                    } else {
-                        failed_reason = Some(reason);
-                    }
+                    failed_reason = Some(reason);
                 }
 
                 if let Some(reason) = terminal_reason {
@@ -778,19 +844,20 @@ impl<F: TransportFactory> FallbackTransportDriver<F> {
                 }
 
                 if let Some(conn_ev) = winner_connected {
-                    let had_cancelled_rivals = attempts.len() > 1;
+                    let had_cancelled_rivals = has_rivals;
                     let mut winner = attempts.remove(i);
                     for mut loser in attempts {
                         loser.driver.disconnect(DisconnectReason::LocalClose(0));
                     }
-                    // Start every new established session with a clean visibility resync latch.
-                    self.pending_resync = false;
+                    // Preserve any HardResync already accumulated on THIS winning connection
+                    // (e.g. a background-tab pause while Racing before outer poll promoted it).
+                    self.pending_resync = winner.driver.take_resync_needed();
                     self.force_sequential_cycle = false;
-                    let _ = winner.driver.take_resync_needed();
                     self.state = Connected {
                         index: winner.index,
                         since: now,
                         had_cancelled_rivals,
+                        connected_published: false,
                         driver: winner.driver,
                     };
                     self.pending_events.push_back(conn_ev);
@@ -881,11 +948,14 @@ impl<F: TransportFactory> FallbackTransportDriver<F> {
                     Ok(attempt) => {
                         next_stagger_at = self.compute_stagger_at(next_index, now);
                         attempts.push(attempt);
+                        if attempts.len() > 1 {
+                            raced_multiple = true;
+                        }
                         spawned_any = true;
                     }
                     Err(reason) => {
                         self.last_failure = Some(reason);
-                        let is_rival_dup = !attempts.is_empty()
+                        let is_rival_dup = (raced_multiple || !attempts.is_empty())
                             && reason
                                 == DisconnectReason::AuthRejected(DUPLICATE_PEER_DISCONNECT_CODE);
                         if !reason.is_retryable() && !is_rival_dup {
@@ -917,6 +987,14 @@ impl<F: TransportFactory> FallbackTransportDriver<F> {
         if attempts.is_empty() {
             if next_index < self.candidates.len() {
                 self.state = Idle { next_index };
+            } else if raced_multiple
+                && !self.force_sequential_cycle
+                && self.last_failure
+                    == Some(DisconnectReason::AuthRejected(
+                        DUPLICATE_PEER_DISCONNECT_CODE,
+                    ))
+            {
+                self.enter_rival_409_recovery(now);
             } else {
                 self.enter_backoff_or_stop(now, true);
             }
@@ -933,6 +1011,7 @@ impl<F: TransportFactory> FallbackTransportDriver<F> {
             attempts,
             next_index,
             next_stagger_at,
+            raced_multiple,
         };
         Some(combined)
     }

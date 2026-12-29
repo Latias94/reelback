@@ -3,7 +3,6 @@ use super::handshake_table::{Confirmed, PendingAccept, PendingHandshakeTable};
 use super::*;
 use reelback_core::{Payload, PendingAuthId, PendingAuthRequest, ServerTransport};
 
-const CODE_AUTH_TIMEOUT: u16 = 408;
 /// Default timeout for staged deferred authentication requests when `handshake_timeout_us == 0`,
 /// preventing abandoned half-open auth entries from pinning session capacity indefinitely.
 const DEFAULT_DEFERRED_AUTH_TIMEOUT_US: u64 = 5_000_000;
@@ -24,7 +23,16 @@ struct DeferredPendingAuth {
     from: UdpPeerAddr,
     host_key: UdpPeerAddr,
     pending: Box<PendingAccept>,
+    /// Sequence number of the initial `HandshakeConfirm` that staged deferred auth (used for
+    /// Karn's-rule RTT seeding, independent of subsequent liveness retries while auth is pending).
+    initial_confirm_seq: u64,
+    /// Highest authenticated `ClientToServer` sequence seen prior to session admission (used as
+    /// the replay/loss baseline so post-admission traffic reports zero phantom gaps).
     seq: u64,
+    /// Next unused `ServerToClient` AEAD packet sequence number so `INNER_AUTH_PENDING` progress
+    /// packets never reuse a nonce with subsequent `AuthAccept` / `AuthReject` / `ServerFull` /
+    /// `AuthTimeout` packets.
+    server_tx_seq: u64,
     created_at: Timestamp,
 }
 
@@ -67,12 +75,29 @@ impl DeferredAuthQueue {
         pending: Box<PendingAccept>,
         seq: u64,
         now: Timestamp,
+        outbound: &mut OutboundDatagrams,
     ) -> PendingAuthId {
         let id = self.alloc_id();
         let conn_id = pending.data_keys.conn_id();
         let hs_id = pending.hs_conn_id;
         let host_key = super::handshake_table::host_key(from);
         let payload = Payload::copy_from_slice(pending.auth_payload.as_slice());
+        let mut server_tx_seq = 1u64;
+        let mut pt = [crate::wire::INNER_AUTH_PENDING];
+        if outbound.has_space()
+            && let Some(pkt) = encrypt_small_data_packet(
+                &pending.data_keys,
+                DataDirection::ServerToClient,
+                server_tx_seq,
+                &mut pt,
+            )
+        {
+            outbound.push_back(UdpDatagram {
+                peer: from,
+                payload: pkt,
+            });
+            server_tx_seq = server_tx_seq.saturating_add(1);
+        }
         self.by_conn_id.insert(conn_id, id);
         self.by_hs_id.insert(hs_id, id);
         *self.by_host.entry(host_key).or_default() += 1;
@@ -82,7 +107,9 @@ impl DeferredAuthQueue {
                 from,
                 host_key,
                 pending,
+                initial_confirm_seq: seq,
                 seq,
+                server_tx_seq,
                 created_at: now,
             },
         );
@@ -105,14 +132,18 @@ impl DeferredAuthQueue {
 
     /// Processes an authenticated `TAG_DATA` packet arriving for a peer still awaiting deferred
     /// authentication: cancels the pending request immediately if the client sent
-    /// `InnerFrame::Disconnect`, and advances `entry.seq` on retried `HandshakeConfirm` packets so
-    /// subsequent session admission starts cleanly without phantom sequence gaps.
+    /// `InnerFrame::Disconnect`, advances `entry.seq` on any authenticated packet so admission
+    /// starts cleanly without phantom gaps, enforces combined per-host quota across NAT migration,
+    /// and echoes `INNER_AUTH_PENDING` on retried `HandshakeConfirm` packets.
+    #[allow(clippy::too_many_arguments)]
     fn handle_data_packet(
         &mut self,
         conn_id: u64,
         from: UdpPeerAddr,
         data: &[u8],
         config: &UdpConfig,
+        pending_table: &PendingHandshakeTable,
+        outbound: &mut OutboundDatagrams,
         rx_scratch: &mut zeroize::Zeroizing<Vec<u8>>,
     ) {
         if !(DATA_OVERHEAD_BYTES..=config.max_wire_data_bytes()).contains(&data.len()) {
@@ -177,11 +208,53 @@ impl DeferredAuthQueue {
         if saw_disconnect {
             let _ = self.take(id);
             self.outgoing.retain(|req| req.id != id);
-        } else if saw_confirm {
-            entry.seq = seq;
-            if config.allow_address_migration {
-                entry.from = from;
+            return;
+        }
+
+        let old_hk = entry.host_key;
+        let new_hk = super::handshake_table::host_key(from);
+        let migrated_host = config.allow_address_migration && new_hk != old_hk;
+        let can_migrate_host = if migrated_host {
+            let target_used = pending_table
+                .host_count(from)
+                .saturating_add(self.by_host.get(&new_hk).copied().unwrap_or(0));
+            target_used < pending_table.per_host_limit()
+        } else {
+            true
+        };
+
+        let Some(entry) = self.by_id.get_mut(&id) else {
+            return;
+        };
+        entry.seq = seq;
+        if config.allow_address_migration && can_migrate_host {
+            entry.from = from;
+            if migrated_host {
+                entry.host_key = new_hk;
+                if let Some(count) = self.by_host.get_mut(&old_hk) {
+                    *count = count.saturating_sub(1);
+                    if *count == 0 {
+                        self.by_host.remove(&old_hk);
+                    }
+                }
+                *self.by_host.entry(new_hk).or_default() += 1;
             }
+        }
+        if saw_confirm
+            && outbound.has_space()
+            && entry.server_tx_seq < u64::MAX
+            && let Some(pkt) = encrypt_small_data_packet(
+                &entry.pending.data_keys,
+                DataDirection::ServerToClient,
+                entry.server_tx_seq,
+                &mut [crate::wire::INNER_AUTH_PENDING],
+            )
+        {
+            outbound.push_back(UdpDatagram {
+                peer: entry.from,
+                payload: pkt,
+            });
+            entry.server_tx_seq = entry.server_tx_seq.saturating_add(1);
         }
     }
 
@@ -203,7 +276,13 @@ impl DeferredAuthQueue {
             .collect();
         for id in expired {
             if let Some(item) = self.take(id) {
-                pending_table.reject(item.from, *item.pending, CODE_AUTH_TIMEOUT, now, outbound);
+                pending_table.reject_timeout(
+                    item.from,
+                    *item.pending,
+                    item.server_tx_seq,
+                    now,
+                    outbound,
+                );
             }
         }
         if !self.outgoing.is_empty() {
@@ -478,14 +557,21 @@ impl<A: AuthHook> UdpServerCore<A> {
                 .pending
                 .resend(hs_cid, from, view.client_nonce, &mut self.outbound)
             || deferred_for_host >= per_host_limit
-            || (deferred_for_host > 0
-                && self
-                    .pending
-                    .host_count(from)
-                    .saturating_add(deferred_for_host)
-                    >= per_host_limit)
-            || !self.pending.has_space(from)
         {
+            return;
+        }
+        while deferred_for_host > 0
+            && self
+                .pending
+                .host_count(from)
+                .saturating_add(deferred_for_host)
+                >= per_host_limit
+        {
+            if !self.pending.evict_oldest_rejected_for_host(from) {
+                return;
+            }
+        }
+        if !self.pending.has_space(from) {
             return;
         }
 
@@ -559,6 +645,7 @@ impl<A: AuthHook> UdpServerCore<A> {
             auth_payload,
             accept_packet,
             created_at: now,
+            accept_resends: 0,
         });
     }
 
@@ -589,7 +676,15 @@ impl<A: AuthHook> UdpServerCore<A> {
             && deferred.contains_conn(conn_id)
         {
             let mut rx_scratch = core::mem::take(&mut self.rx_scratch);
-            deferred.handle_data_packet(conn_id, from, data, &self.config, &mut rx_scratch);
+            deferred.handle_data_packet(
+                conn_id,
+                from,
+                data,
+                &self.config,
+                &self.pending,
+                &mut self.outbound,
+                &mut rx_scratch,
+            );
             crate::crypto::scrub_vec_preserve_capacity(&mut rx_scratch);
             self.rx_scratch = rx_scratch;
             return;
@@ -633,14 +728,26 @@ impl<A: AuthHook> UdpServerCore<A> {
             drop(frames);
             crate::crypto::scrub_vec_preserve_capacity(&mut rx_scratch);
             self.rx_scratch = rx_scratch;
-            let host_has_quota = self.deferred_host_count(from) < self.pending.per_host_limit();
+            // Combined host quota check across remaining pending + deferred (handles NAT migration),
+            // reclaiming stale cached rejects for this host before rejecting a legitimate dial.
+            let deferred_host = self.deferred_host_count(from);
+            let per_host_limit = self.pending.per_host_limit();
+            while deferred_host < per_host_limit
+                && self.pending.host_count(from).saturating_add(deferred_host) >= per_host_limit
+            {
+                if !self.pending.evict_oldest_rejected_for_host(from) {
+                    break;
+                }
+            }
+            let host_has_quota =
+                self.pending.host_count(from).saturating_add(deferred_host) < per_host_limit;
             if !has_capacity || !host_has_quota {
                 self.pending
-                    .reject_full(from, *pending, now, &mut self.outbound);
+                    .reject_full(from, *pending, 1, now, &mut self.outbound);
                 return;
             }
             if let Some(deferred) = &mut self.deferred_auth {
-                deferred.stage(from, pending, seq, now);
+                deferred.stage(from, pending, seq, now, &mut self.outbound);
             }
             return;
         }
@@ -650,7 +757,7 @@ impl<A: AuthHook> UdpServerCore<A> {
             crate::crypto::scrub_vec_preserve_capacity(&mut rx_scratch);
             self.rx_scratch = rx_scratch;
             self.pending
-                .reject_full(from, *pending, now, &mut self.outbound);
+                .reject_full(from, *pending, 1, now, &mut self.outbound);
             return;
         }
         let peer_id = match self.auth_hook.authenticate(pending.auth_payload.as_slice()) {
@@ -660,7 +767,7 @@ impl<A: AuthHook> UdpServerCore<A> {
                 crate::crypto::scrub_vec_preserve_capacity(&mut rx_scratch);
                 self.rx_scratch = rx_scratch;
                 self.pending
-                    .reject(from, *pending, code, now, &mut self.outbound);
+                    .reject(from, *pending, code, 1, now, &mut self.outbound);
                 return;
             }
         };
@@ -669,13 +776,15 @@ impl<A: AuthHook> UdpServerCore<A> {
             crate::crypto::scrub_vec_preserve_capacity(&mut rx_scratch);
             self.rx_scratch = rx_scratch;
             self.pending
-                .reject_full(from, *pending, now, &mut self.outbound);
+                .reject_full(from, *pending, 1, now, &mut self.outbound);
             return;
         };
         self.admit_confirmed_session(
             from,
             *pending,
             seq,
+            seq,
+            1,
             peer_id,
             session_id,
             Some(&frames),
@@ -692,7 +801,9 @@ impl<A: AuthHook> UdpServerCore<A> {
         &mut self,
         from: UdpPeerAddr,
         pending: PendingAccept,
-        seq: u64,
+        initial_confirm_seq: u64,
+        replay_baseline_seq: u64,
+        initial_tx_seq: u64,
         peer_id: PeerId,
         session_id: SessionId,
         initial_frames: Option<&[InnerFrame<'_>]>,
@@ -716,15 +827,21 @@ impl<A: AuthHook> UdpServerCore<A> {
             pending.params,
             now,
         );
-        if state.replay.accept(seq).is_err() {
+        state.tx_seq = initial_tx_seq.max(1);
+        if state.replay.accept_initial(replay_baseline_seq).is_err() {
             return;
         }
-        // Register the accepted HandshakeConfirm sequence as the receiver loss baseline so
-        // subsequent packets (`seq + 1`, ...) never suffer phantom loss from skipped handshake
-        // sequence numbers, and seed initial SRTT from the 1-RTT ServerAccept -> Confirm delta.
-        state.cc.on_packet_received(now, seq, 0);
+        // Register the latest accepted pre-admission sequence as the receiver loss baseline so
+        // subsequent packets (`replay_baseline_seq + 1`, ...) never suffer phantom loss or false
+        // consecutive-loss runs. Only seed initial SRTT when neither `ServerAccept` nor the
+        // initial `HandshakeConfirm` was retried (Karn's rule).
+        state.cc.on_packet_received(now, replay_baseline_seq, 0);
         let hs_rtt_us = confirm_at.saturating_sub(pending.created_at);
-        if hs_rtt_us > 0 && hs_rtt_us < 5_000_000 {
+        if initial_confirm_seq == 1
+            && pending.accept_resends == 0
+            && hs_rtt_us > 0
+            && hs_rtt_us < 5_000_000
+        {
             state.rtt.observe(hs_rtt_us);
         }
 
@@ -915,6 +1032,29 @@ impl<A: AuthHook> TransportDriver for UdpServerCore<A> {
         }
         self.remove_session(session, reason);
     }
+
+    fn close_all_sessions(&mut self, reason: DisconnectReason) {
+        let ids: Vec<SessionId> = self.registry.sessions.keys().copied().collect();
+        for sid in ids {
+            self.disconnect(sid, reason);
+        }
+        if let Some(deferred) = &mut self.deferred_auth {
+            let now = self.last_now;
+            let pending_ids: Vec<PendingAuthId> = deferred.by_id.keys().copied().collect();
+            for id in pending_ids {
+                if let Some(item) = deferred.take(id) {
+                    self.pending.reject_full(
+                        item.from,
+                        *item.pending,
+                        item.server_tx_seq,
+                        now,
+                        &mut self.outbound,
+                    );
+                }
+            }
+            deferred.outgoing.clear();
+        }
+    }
 }
 
 #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
@@ -964,14 +1104,21 @@ impl<A: AuthHook> ServerTransport for UdpServerCore<A> {
                     .then(|| self.registry.allocate())
                     .flatten()
                 else {
-                    self.pending
-                        .reject_full(entry.from, *entry.pending, now, &mut self.outbound);
+                    self.pending.reject_full(
+                        entry.from,
+                        *entry.pending,
+                        entry.server_tx_seq,
+                        now,
+                        &mut self.outbound,
+                    );
                     return;
                 };
                 self.admit_confirmed_session(
                     entry.from,
                     *entry.pending,
+                    entry.initial_confirm_seq,
                     entry.seq,
+                    entry.server_tx_seq,
                     peer_id,
                     session_id,
                     None,
@@ -980,8 +1127,14 @@ impl<A: AuthHook> ServerTransport for UdpServerCore<A> {
                 );
             }
             Err(code) => {
-                self.pending
-                    .reject(entry.from, *entry.pending, code, now, &mut self.outbound);
+                self.pending.reject(
+                    entry.from,
+                    *entry.pending,
+                    code,
+                    entry.server_tx_seq,
+                    now,
+                    &mut self.outbound,
+                );
             }
         }
     }
@@ -1904,7 +2057,8 @@ pub(super) mod tests {
         let mut slow_reqs = Vec::new();
         slow_srv.poll_auth_requests(&mut slow_reqs);
         assert_eq!(slow_reqs.len(), 1);
-        // Client retries HandshakeConfirm for 2 full seconds while DB auth runs!
+        // Client retries HandshakeConfirm for 2 full seconds while DB auth runs (bidirectional
+        // link delivers server INNER_AUTH_PENDING liveness feedback)!
         for step in 1..=8u64 {
             let t = Timestamp::from_millis(50 + step * 250);
             let _ = slow_cli.poll_client(t, &mut Vec::new(), PollBudget::default());
@@ -1912,6 +2066,11 @@ pub(super) mod tests {
                 slow_srv.receive_datagram(slow_addr, &d.payload, t);
             }
             let _ = slow_srv.poll(t, &mut Vec::new(), PollBudget::default());
+            for d in slow_srv.drain_outbound() {
+                if d.peer == slow_addr {
+                    slow_cli.receive_datagram(server_addr, &d.payload, t);
+                }
+            }
         }
         let auth_done = Timestamp::from_millis(2_060);
         slow_srv.complete_auth(slow_reqs[0].id, Ok(PeerId(101)));
@@ -1940,6 +2099,7 @@ pub(super) mod tests {
             .ok_or(WireError::OutOfBounds)?;
         assert_eq!(s_tel.smoothed_rtt_us, Some(20_000));
         assert_eq!(s_tel.packet_loss_ppm, Some(0));
+        assert_eq!(s_tel.max_consecutive_lost_run, 0);
 
         // 5. Capacity full sends typed DisconnectReason::ServerFull (retryable), NOT AuthRejected!
         let mut overflow_cli = UdpClientCore::new(
@@ -2229,6 +2389,678 @@ pub(super) mod tests {
             e,
             TransportEvent::Message(m) if m.lane == Lane::UnreliableLatest && m.payload == [2; 8]
         )));
+        Ok(())
+    }
+
+    #[test]
+    fn wave_b5_udp_codex_p0_admitted_bulk_not_starved_by_ordered_single_chunks_with_cc()
+    -> Result<(), WireError> {
+        // Exact Codex P0 repro WITH congestion control ENABLED:
+        // MTU = 576, max_reliable_message = 8192, reassembly = 16_704.
+        // Bulk 8192 B chunk 0 arrives first and fills receiver reassembly budget; Ordered 1046 B +
+        // 4 x 523 B single-chunk successors MUST NOT starve admitted Bulk under cwnd!
+        let mut cfg = UdpConfig {
+            max_datagram_bytes: 576,
+            max_reliable_message: 8_192,
+            reassembly_budget: reelback_core::ReassemblyBudget {
+                max_per_peer_reassembly_bytes: 16_704,
+                max_global_reassembly_bytes: 16_704,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        cfg.congestion.enabled = true;
+        let (mut server, mut client) = connected_pair(cfg)?;
+        let mut now = Timestamp::from_millis(10);
+
+        // Queue Ordered 1046B + 4x523B + Bulk 8192B on client.
+        assert!(
+            client
+                .try_send(OutboundMessage::reliable_ordered(alloc::vec![1; 1046]), now)
+                .is_ok()
+        );
+        for i in 0..4u8 {
+            assert!(
+                client
+                    .try_send(
+                        OutboundMessage::reliable_ordered(alloc::vec![2 + i; 523]),
+                        now,
+                    )
+                    .is_ok()
+            );
+        }
+        assert!(
+            client
+                .try_send(OutboundMessage::reliable_bulk(alloc::vec![9; 8_192]), now)
+                .is_ok()
+        );
+
+        // First flush: drop initial Ordered packets so Bulk chunk 0 reaches server first and claims
+        // the reassembly budget, then drive cleanly with CC enabled!
+        client.flush(now);
+        let first_burst = client.drain_outbound();
+        let mut delivered_any_bulk = false;
+        for d in first_burst.into_iter().rev() {
+            if !delivered_any_bulk {
+                server.receive_datagram(UdpPeerAddr::Virtual(2), &d.payload, now);
+                if server.global.used() > 0 {
+                    delivered_any_bulk = true;
+                }
+            }
+        }
+        assert!(
+            delivered_any_bulk,
+            "bulk chunk 0 must occupy receiver reassembly budget"
+        );
+
+        let mut received_ordered = 0usize;
+        let mut received_bulk = 0usize;
+        for _ in 0..400 {
+            now = now.saturating_add_micros(20_000);
+            let mut c_evs = Vec::new();
+            let mut s_evs = Vec::new();
+            let _ = client.poll_client(now, &mut c_evs, PollBudget::default());
+            for d in client.drain_outbound() {
+                server.receive_datagram(UdpPeerAddr::Virtual(2), &d.payload, now);
+            }
+            let _ = server.poll(now, &mut s_evs, PollBudget::default());
+            for ev in s_evs {
+                if let TransportEvent::Message(m) = ev {
+                    match m.lane {
+                        Lane::ReliableOrdered => received_ordered += 1,
+                        Lane::ReliableBulk => {
+                            assert_eq!(m.payload.len(), 8_192);
+                            received_bulk += 1;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            for d in server.drain_outbound() {
+                client.receive_datagram(UdpPeerAddr::Virtual(1), &d.payload, now);
+            }
+            if received_ordered == 5 && received_bulk == 1 {
+                break;
+            }
+        }
+        assert_eq!(received_ordered, 5, "all ordered messages must deliver");
+        assert_eq!(
+            received_bulk, 1,
+            "admitted bulk must never deadlock under CC"
+        );
+        assert_eq!(server.global.used(), 0, "reassembly ledger must drain to 0");
+        Ok(())
+    }
+
+    #[test]
+    fn wave_b5_udp_continuous_single_chunks_do_not_starve_admitted_bulk() -> Result<(), WireError> {
+        let mut cfg = UdpConfig {
+            max_datagram_bytes: 576,
+            max_reliable_message: 8_192,
+            ..Default::default()
+        };
+        cfg.congestion.enabled = true;
+        let (mut server, mut client) = connected_pair(cfg)?;
+        let mut now = Timestamp::from_millis(10);
+        assert!(
+            client
+                .try_send(OutboundMessage::reliable_bulk(alloc::vec![7; 8_192]), now)
+                .is_ok()
+        );
+        let mut bulk_done = false;
+        for step in 0..300u32 {
+            now = now.saturating_add_micros(15_000);
+            // Continuously inject fresh single-chunk Ordered messages every tick!
+            let _ = client.try_send(
+                OutboundMessage::reliable_ordered(alloc::vec![(step & 0xFF) as u8; 256]),
+                now,
+            );
+            let _ = client.poll_client(now, &mut Vec::new(), PollBudget::default());
+            for d in client.drain_outbound() {
+                server.receive_datagram(UdpPeerAddr::Virtual(2), &d.payload, now);
+            }
+            let mut s_evs = Vec::new();
+            let _ = server.poll(now, &mut s_evs, PollBudget::default());
+            if s_evs
+                .iter()
+                .any(|e| matches!(e, TransportEvent::Message(m) if m.lane == Lane::ReliableBulk))
+            {
+                bulk_done = true;
+                break;
+            }
+            for d in server.drain_outbound() {
+                client.receive_datagram(UdpPeerAddr::Virtual(1), &d.payload, now);
+            }
+        }
+        assert!(
+            bulk_done,
+            "continuous single-chunk Ordered traffic must never starve admitted Bulk"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn wave_b5_udp_zero_timeout_deferred_reject_ttl_and_new_peer_admission() -> Result<(), WireError>
+    {
+        let server_kp = UdpServerKeypair::from_secret_bytes([31; 32]);
+        let server_pk = server_kp.public_key();
+        let psk = UdpPsk::new([32; 32]);
+        let server_addr = UdpPeerAddr::Virtual(1);
+        let cfg = UdpConfig {
+            max_sessions: 64,
+            handshake_timeout_us: 0,
+            ..Default::default()
+        };
+        let mut server = UdpServerCore::new_deferred_auth(
+            server_kp,
+            psk.clone(),
+            [33; 32],
+            cfg.clone(),
+            Timestamp::ZERO,
+        );
+
+        // Stage 64 distinct peers into deferred auth, then let all 64 expire at 5s!
+        for i in 0..64u8 {
+            let mut cli = UdpClientCore::new(
+                server_addr,
+                server_pk,
+                psk.clone(),
+                [100 + i; 32],
+                alloc::vec![i],
+                cfg.clone(),
+                Timestamp::ZERO,
+            )?;
+            let addr = UdpPeerAddr::V4([10, 1, 0, i + 1], 40_000);
+            for _ in 0..3 {
+                for d in cli.drain_outbound() {
+                    server.receive_datagram(addr, &d.payload, Timestamp::ZERO);
+                }
+                for d in server.drain_outbound() {
+                    if d.peer == addr {
+                        cli.receive_datagram(server_addr, &d.payload, Timestamp::ZERO);
+                    }
+                }
+            }
+        }
+        let mut reqs = Vec::new();
+        server.poll_auth_requests(&mut reqs);
+        assert_eq!(reqs.len(), 64);
+
+        let expired_t = Timestamp::from_micros(DEFAULT_DEFERRED_AUTH_TIMEOUT_US + 1_000);
+        let _ = server.poll(expired_t, &mut Vec::new(), PollBudget::default());
+        server.drain_outbound();
+
+        // Even BEFORE reject cache TTL expires, a 65th peer MUST be admitted immediately by
+        // evicting an oldest cached Rejected entry!
+        let mut cli65 = UdpClientCore::new(
+            server_addr,
+            server_pk,
+            psk,
+            [200; 32],
+            b"peer65".to_vec(),
+            cfg,
+            expired_t,
+        )?;
+        let addr65 = UdpPeerAddr::V4([10, 2, 0, 1], 41_000);
+        for _ in 0..3 {
+            for d in cli65.drain_outbound() {
+                server.receive_datagram(addr65, &d.payload, expired_t);
+            }
+            for d in server.drain_outbound() {
+                if d.peer == addr65 {
+                    cli65.receive_datagram(server_addr, &d.payload, expired_t);
+                }
+            }
+        }
+        reqs.clear();
+        server.poll_auth_requests(&mut reqs);
+        assert_eq!(
+            reqs.len(),
+            1,
+            "65th peer must not be locked out by cached rejects"
+        );
+        server.complete_auth(reqs[0].id, Ok(PeerId(65)));
+        assert_eq!(server.active_session_count(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn wave_b5_udp_slow_deferred_auth_fast_retry_timeout_vs_408_and_nat_eviction()
+    -> Result<(), WireError> {
+        let server_kp = UdpServerKeypair::from_secret_bytes([41; 32]);
+        let server_pk = server_kp.public_key();
+        let psk = UdpPsk::new([42; 32]);
+        let server_addr = UdpPeerAddr::Virtual(1);
+
+        // 1. Slow deferred auth (2000ms) with fast retry (50ms) and handshake_timeout_us = 0:
+        // INNER_AUTH_PENDING keeps the client on its FIRST handshake; dropping the first
+        // AuthAccept recovers on next retry with 0 phantom loss and 0 consecutive lost run!
+        let cfg = UdpConfig {
+            max_sessions: 4,
+            handshake_retry_us: 50_000,
+            handshake_timeout_us: 0,
+            ..Default::default()
+        };
+        let mut server = UdpServerCore::new_deferred_auth(
+            server_kp,
+            psk.clone(),
+            [43; 32],
+            cfg.clone(),
+            Timestamp::ZERO,
+        );
+        let mut client = UdpClientCore::new(
+            server_addr,
+            server_pk,
+            psk.clone(),
+            [44; 32],
+            b"jwt".to_vec(),
+            cfg.clone(),
+            Timestamp::ZERO,
+        )?;
+        let caddr = UdpPeerAddr::V4([10, 3, 0, 1], 42_000);
+        for _ in 0..3 {
+            for d in client.drain_outbound() {
+                server.receive_datagram(caddr, &d.payload, Timestamp::ZERO);
+            }
+            for d in server.drain_outbound() {
+                if d.peer == caddr {
+                    client.receive_datagram(server_addr, &d.payload, Timestamp::ZERO);
+                }
+            }
+        }
+        let mut reqs = Vec::new();
+        server.poll_auth_requests(&mut reqs);
+        assert_eq!(reqs.len(), 1);
+        // Run 40 retry intervals (2000ms) while auth is pending!
+        for step in 1..=40u64 {
+            let t = Timestamp::from_millis(step * 50);
+            let _ = client.poll_client(t, &mut Vec::new(), PollBudget::default());
+            for d in client.drain_outbound() {
+                server.receive_datagram(caddr, &d.payload, t);
+            }
+            for d in server.drain_outbound() {
+                if d.peer == caddr {
+                    client.receive_datagram(server_addr, &d.payload, t);
+                }
+            }
+        }
+        // Still the exact same single pending auth request (zero premature ClientHello restarts!).
+        let mut more_reqs = Vec::new();
+        server.poll_auth_requests(&mut more_reqs);
+        assert!(more_reqs.is_empty());
+
+        server.complete_auth(reqs[0].id, Ok(PeerId(77)));
+        // Drop the server's first AuthAccept packet to prove retry recovery!
+        let dropped_accept = server.drain_outbound();
+        assert!(!dropped_accept.is_empty());
+
+        let t_retry = Timestamp::from_millis(2_060);
+        let _ = client.poll_client(t_retry, &mut Vec::new(), PollBudget::default());
+        for d in client.drain_outbound() {
+            server.receive_datagram(caddr, &d.payload, t_retry);
+        }
+        for d in server.drain_outbound() {
+            if d.peer == caddr {
+                client.receive_datagram(server_addr, &d.payload, t_retry);
+            }
+        }
+        let mut cevs = Vec::new();
+        let _ = client.poll_client(t_retry, &mut cevs, PollBudget::default());
+        assert!(
+            cevs.iter()
+                .any(|e| matches!(e, ClientTransportEvent::Connected { .. }))
+        );
+        let c_tel = client.telemetry(t_retry).ok_or(WireError::OutOfBounds)?;
+        assert_eq!(c_tel.max_consecutive_lost_run, 0);
+        assert_eq!(c_tel.packet_loss_ppm, Some(0));
+        let sid = *server
+            .registry
+            .sessions
+            .keys()
+            .next()
+            .ok_or(WireError::OutOfBounds)?;
+        let s_tel = server
+            .telemetry(sid, t_retry)
+            .ok_or(WireError::OutOfBounds)?;
+        assert_eq!(s_tel.max_consecutive_lost_run, 0);
+        assert_eq!(s_tel.packet_loss_ppm, Some(0));
+
+        // 2. Server auth timeout emits DisconnectReason::TimedOut (retryable), distinct from
+        // host complete_auth(Err(408)) -> DisconnectReason::AuthRejected(408)!
+        let mut cli_to = UdpClientCore::new(
+            server_addr,
+            server_pk,
+            psk.clone(),
+            [45; 32],
+            b"timeout".to_vec(),
+            cfg.clone(),
+            t_retry,
+        )?;
+        let mut cli_408 = UdpClientCore::new(
+            server_addr,
+            server_pk,
+            psk.clone(),
+            [46; 32],
+            b"host408".to_vec(),
+            cfg.clone(),
+            t_retry,
+        )?;
+        let addr_to = UdpPeerAddr::V4([10, 3, 0, 2], 42_001);
+        let addr_408 = UdpPeerAddr::V4([10, 3, 0, 3], 42_002);
+        for (cli, addr) in [(&mut cli_to, addr_to), (&mut cli_408, addr_408)] {
+            for _ in 0..3 {
+                for d in cli.drain_outbound() {
+                    server.receive_datagram(addr, &d.payload, t_retry);
+                }
+                for d in server.drain_outbound() {
+                    if d.peer == addr {
+                        cli.receive_datagram(server_addr, &d.payload, t_retry);
+                    }
+                }
+            }
+        }
+        reqs.clear();
+        server.poll_auth_requests(&mut reqs);
+        assert_eq!(reqs.len(), 2);
+        // Host explicitly rejects second request with HTTP 408 -> AuthRejected(408)!
+        server.complete_auth(reqs[1].id, Err(408));
+        for d in server.drain_outbound() {
+            if d.peer == addr_408 {
+                cli_408.receive_datagram(server_addr, &d.payload, t_retry);
+            }
+        }
+        cevs.clear();
+        let _ = cli_408.poll_client(t_retry, &mut cevs, PollBudget::default());
+        assert_eq!(
+            cevs,
+            alloc::vec![ClientTransportEvent::Disconnected {
+                reason: DisconnectReason::AuthRejected(408),
+            }]
+        );
+        // Let first request expire on server -> INNER_AUTH_TIMEOUT -> DisconnectReason::TimedOut!
+        let t_exp = t_retry.saturating_add_micros(DEFAULT_DEFERRED_AUTH_TIMEOUT_US + 1_000);
+        let _ = server.poll(t_exp, &mut Vec::new(), PollBudget::default());
+        for d in server.drain_outbound() {
+            if d.peer == addr_to {
+                cli_to.receive_datagram(server_addr, &d.payload, t_exp);
+            }
+        }
+        cevs.clear();
+        let _ = cli_to.poll_client(t_exp, &mut cevs, PollBudget::default());
+        assert_eq!(
+            cevs,
+            alloc::vec![ClientTransportEvent::Disconnected {
+                reason: DisconnectReason::TimedOut,
+            }]
+        );
+
+        // 3. NAT eviction (no AuthPending reply): client restarts ClientHello after 4 retries!
+        let mut cli_ev = UdpClientCore::new(
+            server_addr,
+            server_pk,
+            psk,
+            [47; 32],
+            b"evicted".to_vec(),
+            cfg,
+            t_exp,
+        )?;
+        let addr_ev = UdpPeerAddr::V4([10, 3, 0, 4], 42_003);
+        // Deliver Hello -> Challenge -> Connect -> Accept so client enters Confirming, then drop
+        // all client confirms & clear server pending entry!
+        for _ in 0..2 {
+            for d in cli_ev.drain_outbound() {
+                server.receive_datagram(addr_ev, &d.payload, t_exp);
+            }
+            for d in server.drain_outbound() {
+                if d.peer == addr_ev {
+                    cli_ev.receive_datagram(server_addr, &d.payload, t_exp);
+                }
+            }
+        }
+        let _ = cli_ev.drain_outbound(); // drop initial HandshakeConfirm
+        let mut saw_hello_restart = false;
+        for step in 1..=6u64 {
+            let t = t_exp.saturating_add_micros(step * 50_000);
+            let _ = cli_ev.poll_client(t, &mut Vec::new(), PollBudget::default());
+            for d in cli_ev.drain_outbound() {
+                if d.payload.first() == Some(&TAG_CLIENT_HELLO) {
+                    saw_hello_restart = true;
+                }
+            }
+        }
+        assert!(
+            saw_hello_restart,
+            "unacknowledged Confirming must restart ClientHello after 4 retries"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn wave_b5_udp_out_of_order_disconnect_retires_pending_handshake() -> Result<(), WireError> {
+        let server_kp = UdpServerKeypair::from_secret_bytes([51; 32]);
+        let server_pk = server_kp.public_key();
+        let psk = UdpPsk::new([52; 32]);
+        let server_addr = UdpPeerAddr::Virtual(1);
+        let client_addr = UdpPeerAddr::Virtual(2);
+        let cfg = UdpConfig::default();
+        let mut server = UdpServerCore::new(
+            server_kp,
+            psk.clone(),
+            [53; 32],
+            reelback_core::SequentialAuthHook::default(),
+            cfg.clone(),
+            Timestamp::ZERO,
+        );
+        let mut client = UdpClientCore::new(
+            server_addr,
+            server_pk,
+            psk,
+            [54; 32],
+            Vec::new(),
+            cfg,
+            Timestamp::ZERO,
+        )?;
+        // Hello -> Challenge -> Connect -> Accept (client now queues HandshakeConfirm seq=1).
+        for _ in 0..2 {
+            for d in client.drain_outbound() {
+                server.receive_datagram(client_addr, &d.payload, Timestamp::ZERO);
+            }
+            for d in server.drain_outbound() {
+                client.receive_datagram(server_addr, &d.payload, Timestamp::ZERO);
+            }
+        }
+        assert_eq!(server.pending_handshake_count(), 1);
+        // Hold back HandshakeConfirm (seq=1), then client disconnects sending Disconnect(2,3,4).
+        let delayed_confirm = client.drain_outbound();
+        assert_eq!(delayed_confirm.len(), 1);
+        client.disconnect(DisconnectReason::LocalClose(12));
+        let close_pkts = client.drain_outbound();
+        assert!(!close_pkts.is_empty());
+        // Deliver Disconnect BEFORE delayed HandshakeConfirm!
+        for d in close_pkts {
+            server.receive_datagram(client_addr, &d.payload, Timestamp::from_millis(5));
+        }
+        assert_eq!(
+            server.pending_handshake_count(),
+            0,
+            "out-of-order Disconnect must retire pending handshake"
+        );
+        // Delayed HandshakeConfirm MUST NOT resurrect the cancelled dial!
+        for d in delayed_confirm {
+            server.receive_datagram(client_addr, &d.payload, Timestamp::from_millis(10));
+        }
+        assert_eq!(server.active_session_count(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn wave_b5_udp_karns_rule_unemitted_timeout_and_atomic_latest_oracles() -> Result<(), WireError>
+    {
+        let server_kp = UdpServerKeypair::from_secret_bytes([61; 32]);
+        let server_pk = server_kp.public_key();
+        let psk = UdpPsk::new([62; 32]);
+        let server_addr = UdpPeerAddr::Virtual(1);
+        let client_addr = UdpPeerAddr::Virtual(2);
+        let cfg = UdpConfig::default();
+        let mut server = UdpServerCore::new(
+            server_kp,
+            psk.clone(),
+            [63; 32],
+            reelback_core::SequentialAuthHook::default(),
+            cfg.clone(),
+            Timestamp::ZERO,
+        );
+        let mut client = UdpClientCore::new(
+            server_addr,
+            server_pk,
+            psk,
+            [64; 32],
+            Vec::new(),
+            cfg,
+            Timestamp::ZERO,
+        )?;
+        // Hello -> Challenge -> Connect -> drop first ServerAccept -> retry Connect -> Server resends Accept!
+        for d in client.drain_outbound() {
+            server.receive_datagram(client_addr, &d.payload, Timestamp::ZERO);
+        }
+        for d in server.drain_outbound() {
+            client.receive_datagram(server_addr, &d.payload, Timestamp::from_millis(10));
+        }
+        for d in client.drain_outbound() {
+            server.receive_datagram(client_addr, &d.payload, Timestamp::from_millis(20));
+        }
+        let _dropped_first_accept = server.drain_outbound();
+        // Client retries ClientConnect at 270ms -> server resends cached ServerAccept (accept_resends = 1)!
+        let _ = client.poll_client(
+            Timestamp::from_millis(270),
+            &mut Vec::new(),
+            PollBudget::default(),
+        );
+        for d in client.drain_outbound() {
+            server.receive_datagram(client_addr, &d.payload, Timestamp::from_millis(280));
+        }
+        for d in server.drain_outbound() {
+            client.receive_datagram(server_addr, &d.payload, Timestamp::from_millis(290));
+        }
+        for d in client.drain_outbound() {
+            server.receive_datagram(client_addr, &d.payload, Timestamp::from_millis(300));
+        }
+        let sid = *server
+            .registry
+            .sessions
+            .keys()
+            .next()
+            .ok_or(WireError::OutOfBounds)?;
+        // Karn's rule: server resent ServerAccept so handshake RTT is ambiguous and MUST NOT be seeded!
+        assert_eq!(
+            server
+                .telemetry(sid, Timestamp::from_millis(300))
+                .and_then(|t| t.smoothed_rtt_us),
+            None
+        );
+
+        // 2. Unemitted timeout while outbound socket is blocked MUST NOT pollute TxLossWindow!
+        let (mut s2, mut c2) = connected_pair(UdpConfig {
+            max_fast_queued_messages: 2,
+            max_fast_queued_bytes: 32,
+            ..Default::default()
+        })?;
+        let t0 = Timestamp::from_millis(10);
+        assert!(
+            c2.try_send(OutboundMessage::reliable_ordered(b"hello".to_vec()), t0)
+                .is_ok()
+        );
+        c2.flush(t0);
+        let _dropped = c2.drain_outbound();
+        // Block outbound socket and advance past RTO -> timer fires, but chunk is NOT emitted yet!
+        c2.outbound.blocked = true;
+        let t1 = t0.saturating_add_micros(600_000);
+        let _ = c2.poll_client(t1, &mut Vec::new(), PollBudget::default());
+        assert_eq!(
+            c2.telemetry(t1).and_then(|t| t.packet_loss_ppm),
+            Some(0),
+            "unemitted timeout must not record TxLossWindow loss before retransmit is emitted"
+        );
+        // Unblock and flush -> now retransmit emits and records loss!
+        c2.outbound.blocked = false;
+        c2.flush(t1);
+        assert!(
+            c2.telemetry(t1)
+                .and_then(|t| t.packet_loss_ppm)
+                .unwrap_or(0)
+                > 0
+        );
+
+        // 3. Atomic UnreliableLatest pre-check: oversized Latest sheds itself (Ok + drop count 1)
+        // WITHOUT evicting the existing valid 8B Latest snapshot!
+        assert!(
+            c2.try_send(OutboundMessage::fast_input(alloc::vec![1; 24], None), t1)
+                .is_ok()
+        );
+        assert!(
+            c2.try_send(OutboundMessage::fast_snapshot(alloc::vec![2; 8], None), t1)
+                .is_ok()
+        );
+        assert!(
+            c2.try_send(OutboundMessage::fast_snapshot(alloc::vec![3; 16], None), t1)
+                .is_ok()
+        );
+        let tel = c2.telemetry(t1).ok_or(WireError::OutOfBounds)?;
+        assert_eq!(tel.lanes[Lane::UnreliableLatest.index()].queued_messages, 1);
+        assert_eq!(tel.application_drops, 1);
+        c2.flush(t1);
+        for d in c2.drain_outbound() {
+            s2.receive_datagram(UdpPeerAddr::Virtual(2), &d.payload, t1);
+        }
+        let mut s2_evs = Vec::new();
+        let _ = s2.poll(t1, &mut s2_evs, PollBudget::default());
+        assert!(s2_evs.iter().any(|e| matches!(
+            e,
+            TransportEvent::Message(m) if m.lane == Lane::UnreliableLatest && m.payload == [2; 8]
+        )));
+
+        // 4. Sustained due-ACK pressure on lane 0 (Unordered) MUST NOT starve lane 3 (Gameplay)!
+        let mut ack_cfg = UdpConfig {
+            max_packets_per_flush: 1,
+            max_messages_per_packet: 1,
+            keepalive_interval_us: 0,
+            ..Default::default()
+        };
+        ack_cfg.congestion.enabled = false;
+        let (mut s3, mut c3) = connected_pair(ack_cfg)?;
+        let mut t = Timestamp::from_millis(10);
+        assert!(
+            c3.try_send(OutboundMessage::reliable_gameplay(alloc::vec![9; 16]), t)
+                .is_ok()
+        );
+        c3.flush(t);
+        for d in c3.drain_outbound() {
+            s3.receive_datagram(UdpPeerAddr::Virtual(2), &d.payload, t);
+        }
+        // On EVERY round, re-trigger a due ACK on lane 0 (ReliableUnordered) while flushing s3!
+        for round in 0..8u64 {
+            let t_send = t.saturating_add_micros(round * 40_000);
+            let _ = c3.try_send(
+                OutboundMessage::reliable_unordered(alloc::vec![1; 16]),
+                t_send,
+            );
+            c3.flush(t_send);
+            for d in c3.drain_outbound() {
+                s3.receive_datagram(UdpPeerAddr::Virtual(2), &d.payload, t_send);
+            }
+            let t_ack = t_send.saturating_add_micros(30_000);
+            s3.flush(t_ack);
+            for d in s3.drain_outbound() {
+                c3.receive_datagram(UdpPeerAddr::Virtual(1), &d.payload, t_ack);
+            }
+            t = t_ack;
+        }
+        let tel3 = c3.telemetry(t).ok_or(WireError::OutOfBounds)?;
+        assert_eq!(
+            tel3.lanes[Lane::ReliableOrderedGameplay.index()].queued_messages,
+            0,
+            "sustained due-ACK pressure on lane 0 must never starve Gameplay ACK"
+        );
         Ok(())
     }
 }

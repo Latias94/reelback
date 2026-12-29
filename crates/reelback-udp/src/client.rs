@@ -3,8 +3,11 @@ use super::*;
 use zeroize::Zeroizing;
 
 const MAX_CONNECT_RETRIES_BEFORE_HELLO: u8 = 2;
-const MIN_CONFIRMING_RETRIES_BEFORE_HELLO: u8 = 8;
-const MAX_CONFIRMING_RETRIES_BEFORE_HELLO: u8 = 32;
+/// Maximum consecutive unanswered `HandshakeConfirm` retries before cancelling the stale
+/// half-open attempt and restarting from `ClientHello`. Receiving `INNER_AUTH_PENDING` from a
+/// server performing slow deferred authentication resets this counter so slow auth completes on
+/// the first handshake while still recovering quickly from NAT eviction or dropped final replies.
+const MAX_UNACKED_CONFIRM_RETRIES_BEFORE_HELLO: u8 = 4;
 
 enum ClientPhase {
     HelloSent {
@@ -25,7 +28,7 @@ enum ClientPhase {
         connect_packet: Vec<u8>,
     },
     Confirming {
-        retries: u8,
+        unacked_retries: u8,
         started_at: Timestamp,
         last_sent_at: Timestamp,
         sess: Box<UdpSessionState>,
@@ -46,7 +49,7 @@ pub struct UdpClientCore {
     phase: ClientPhase,
     events: BoundedEventQueue,
     global: ReassemblyLedger,
-    outbound: OutboundDatagrams,
+    pub(super) outbound: OutboundDatagrams,
     client_poll_scratch: Vec<TransportEvent>,
 }
 
@@ -345,7 +348,7 @@ impl UdpClientCore {
         sess.flush(now, &self.config, &mut self.outbound, &mut self.events);
 
         self.phase = ClientPhase::Confirming {
-            retries: 0,
+            unacked_retries: 0,
             started_at,
             last_sent_at: now,
             sess,
@@ -359,14 +362,14 @@ impl UdpClientCore {
         let phase = core::mem::replace(&mut self.phase, ClientPhase::Closed);
         match phase {
             ClientPhase::Confirming {
-                retries,
+                mut unacked_retries,
                 started_at,
                 last_sent_at,
                 mut sess,
             } => {
                 if sess.keys.conn_id() != conn_id {
                     self.phase = ClientPhase::Confirming {
-                        retries,
+                        unacked_retries,
                         started_at,
                         last_sent_at,
                         sess,
@@ -391,8 +394,11 @@ impl UdpClientCore {
                     sess.release_reassembly(&mut self.global);
                     self.close_with_reason(reason);
                 } else {
+                    if outcome.saw_auth_pending {
+                        unacked_retries = 0;
+                    }
                     self.phase = ClientPhase::Confirming {
-                        retries,
+                        unacked_retries,
                         started_at,
                         last_sent_at,
                         sess,
@@ -517,7 +523,7 @@ impl UdpClientCore {
                 }
             }
             ClientPhase::Confirming {
-                retries,
+                unacked_retries,
                 started_at,
                 last_sent_at,
                 sess,
@@ -525,33 +531,20 @@ impl UdpClientCore {
                 if self.config.handshake_timeout_us != 0
                     && now.saturating_sub(*started_at) >= self.config.handshake_timeout_us
                 {
+                    sess.send_close(DisconnectReason::TimedOut, &mut self.outbound);
                     sess.release_reassembly(&mut self.global);
                     self.close_with_reason(DisconnectReason::TimedOut);
                 } else if now.saturating_sub(*last_sent_at) >= self.config.handshake_retry_us {
-                    // Align confirming retries with the configured handshake timeout so slow
-                    // deferred server authentication (e.g. 2 s JWT/DB check) completes on the
-                    // first handshake instead of restarting ClientHello prematurely.
-                    let max_confirm_retries = if self.config.handshake_timeout_us > 0
-                        && self.config.handshake_retry_us > 0
-                    {
-                        u8::try_from(
-                            self.config.handshake_timeout_us / self.config.handshake_retry_us,
-                        )
-                        .unwrap_or(MAX_CONFIRMING_RETRIES_BEFORE_HELLO)
-                        .clamp(
-                            MIN_CONFIRMING_RETRIES_BEFORE_HELLO,
-                            MAX_CONFIRMING_RETRIES_BEFORE_HELLO,
-                        )
-                    } else {
-                        MIN_CONFIRMING_RETRIES_BEFORE_HELLO
-                    };
-                    if *retries >= max_confirm_retries {
+                    if *unacked_retries >= MAX_UNACKED_CONFIRM_RETRIES_BEFORE_HELLO {
                         let origin = *started_at;
+                        // Cancel any surviving server-side pending/deferred handshake before
+                        // dialing fresh keys so abandoned dials never leak server auth slots.
+                        sess.send_close(DisconnectReason::TimedOut, &mut self.outbound);
                         sess.release_reassembly(&mut self.global);
                         self.restart_hello(origin, now);
                         return;
                     }
-                    *retries += 1;
+                    *unacked_retries = unacked_retries.saturating_add(1);
                     *last_sent_at = now;
                     sess.pending_handshake_confirm = true;
                     sess.flush(now, &self.config, &mut self.outbound, &mut self.events);

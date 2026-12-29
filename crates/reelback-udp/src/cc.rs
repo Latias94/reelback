@@ -402,7 +402,14 @@ impl UdpCongestionControl {
             self.max_datagram_bytes,
         );
     }
-    /// Records a reliable retransmission event (`is_rto == true` for timeout, `false` for fast-resend).
+    /// Charges an actually emitted reliable data-chunk retransmission into `tx_loss` symmetrically
+    /// with data-chunk ACKs (excluding `ReliableSkip` tombstones and unemitted timeouts).
+    pub(crate) fn on_reliable_chunk_retransmitted(&mut self, now: Timestamp) {
+        self.tx_loss.record_retransmit(now);
+    }
+
+    /// Records a reliable retransmission timer/fast-resend event (`is_rto == true` for timeout,
+    /// `false` for fast-resend) for congestion backoff and blackhole MTU detection.
     ///
     /// Returns `Some(new_max_datagram_bytes)` if persistent large-chunk RTOs (rate-limited to at
     /// most one blackhole strike per RTT so a single simultaneous burst timeout cannot false-trigger)
@@ -417,7 +424,6 @@ impl UdpCongestionControl {
         last_tx_wire_bytes: usize,
         chunk_first_sent_at: Timestamp,
     ) -> Option<usize> {
-        self.tx_loss.record_retransmit(now);
         if self.config.enabled {
             self.delay
                 .apply_backoff(now, srtt_us.unwrap_or(MIN_BACKOFF_US), self.config);

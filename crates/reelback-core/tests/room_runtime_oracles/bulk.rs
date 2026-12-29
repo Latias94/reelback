@@ -209,28 +209,18 @@ fn rejects_bad_geometry_conflicts_and_excess_reservations_without_poisoning_prog
     );
     assert!(rx.cancel_transfer(2));
     assert!(!rx.cancel_transfer(2));
-    // Re-raise budget to complete transfer 1 cleanly.
-    let mut rx_full = BulkReassembler::new(BulkReassemblerConfig {
-        max_total_buffered_bytes: 16 + 2 * BULK_INTERVAL_OVERHEAD_BYTES,
-        ..receive
-    })
-    .unwrap();
-    assert_eq!(rx_full.ingest(first, Timestamp::ZERO), Ok(None));
-    assert_eq!(rx_full.ingest(&chunks[2], Timestamp::ZERO), Ok(None));
+    // Reusing the SAME `rx` after rejections & cancellation MUST complete transfer 1 cleanly!
+    assert_eq!(rx.ingest(&chunks[2], Timestamp::ZERO), Ok(None));
     assert_eq!(
-        rx_full
-            .ingest(&chunks[1], Timestamp::ZERO)
+        rx.ingest(&chunks[1], Timestamp::ZERO)
             .unwrap()
             .unwrap()
             .payload,
         b"0123456789"
     );
-    rx_full.ingest(first, Timestamp::ZERO).unwrap();
-    rx_full.clear();
-    assert_eq!(
-        (rx_full.active_transfers(), rx_full.buffered_bytes()),
-        (0, 0)
-    );
+    assert_eq!(rx.ingest(first, Timestamp::ZERO), Ok(None));
+    rx.clear();
+    assert_eq!((rx.active_transfers(), rx.buffered_bytes()), (0, 0));
 }
 
 #[test]
@@ -622,11 +612,14 @@ fn wave_b4_bulk_lazy_memory_global_cap_cancel_slow_drip_and_atomic_replan() {
     );
     assert!(sender.cancel_outbound(p1, big_id));
 
-    // Next frame from p1 obeys shrunk preferred_bulk_chunk (<= 34 B), not 256 KiB!
+    // Next frame from p1 obeys shrunk preferred_bulk_chunk (exact 34 B at exact offset 31),
+    // proving the failed shrink rolled back atomically!
     let mut second_p1_frame = None;
     let _ = sender
         .drive_peer(p1, 1, |frame| {
-            assert!(frame.len() <= 34);
+            assert_eq!(frame.len(), 34);
+            let offset = u32::from_le_bytes(frame[10..14].try_into().unwrap());
+            assert_eq!(offset, 31);
             second_p1_frame = Some(frame);
             Ok(())
         })
@@ -694,4 +687,243 @@ fn wave_b4_bulk_lazy_memory_global_cap_cancel_slow_drip_and_atomic_replan() {
     );
     assert!(recv.cancel_inbound(p2, 1));
     assert_eq!(recv.global_buffered_inbound_bytes(), 0);
+}
+
+#[test]
+fn wave_b5_bulk_first_principles_oracles() {
+    // 1. Codex P1-1 exact repro: 2_097_121 B transfer hits WouldBlock, then an unrelated
+    // PayloadLimits revision (only max_unreliable_payload changes) arrives -> MUST NOT replan or
+    // corrupt chunk offsets; then an actual reliable shrink invalidates cached frame cleanly!
+    let total_len = 2_097_121usize;
+    let big_data: Vec<u8> = (0..total_len).map(|i| ((i * 31 + 7) % 251) as u8).collect();
+    let mut sender = BulkTransferManager::new(BulkManagerConfig {
+        framing_overhead_bytes: 1,
+        max_reassembled_bytes: 4 * 1024 * 1024,
+        max_outbound_transfers_per_peer: 2,
+        max_outbound_bytes_per_peer: 4 * 1024 * 1024,
+        max_global_inbound_bytes: 4 * 1024 * 1024 + 4096,
+        reassembler: BulkReassemblerConfig {
+            max_reassembled_bytes: 4 * 1024 * 1024,
+            max_total_buffered_bytes: 4 * 1024 * 1024 + 4096,
+            ..Default::default()
+        },
+    })
+    .unwrap();
+    let mut recv = BulkTransferManager::new(BulkManagerConfig {
+        framing_overhead_bytes: 1,
+        max_reassembled_bytes: 4 * 1024 * 1024,
+        max_global_inbound_bytes: 4 * 1024 * 1024 + 4096,
+        reassembler: BulkReassemblerConfig {
+            max_reassembled_bytes: 4 * 1024 * 1024,
+            max_total_buffered_bytes: 4 * 1024 * 1024 + 4096,
+            ..Default::default()
+        },
+        ..Default::default()
+    })
+    .unwrap();
+    let peer = SessionId::new(1, 1);
+    let initial = PayloadLimits {
+        max_unreliable_payload: 1200,
+        max_reliable_message: 262_144,
+        preferred_bulk_chunk: 65_536,
+        revision: 1,
+    };
+    sender.register_peer(peer, initial).unwrap();
+    recv.register_peer(peer, initial).unwrap();
+    let _tid = sender.enqueue(peer, big_data.clone()).unwrap();
+
+    // Send 1 chunk, then hit WouldBlock on chunk 2 (staging it in cache).
+    let mut received = None;
+    let mut attempt = 0usize;
+    let out = sender
+        .drive_peer(peer, 4, |frame| {
+            attempt += 1;
+            if attempt == 2 {
+                return Err(SendError::WouldBlock);
+            }
+            received = recv.ingest_frame(peer, &frame, Timestamp(10)).unwrap();
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(out.frames_sent, 1);
+    assert!(out.hit_would_block);
+
+    // Revision bump with ONLY max_unreliable_payload changed -> reliable chunk layout unchanged!
+    let unrel_only = PayloadLimits {
+        max_unreliable_payload: 900,
+        revision: 2,
+        ..initial
+    };
+    sender.on_payload_limits_changed(peer, unrel_only).unwrap();
+    recv.on_payload_limits_changed(peer, unrel_only).unwrap();
+
+    // Send 1 more chunk (cached frame) then hit WouldBlock again, then shrink reliable chunk size!
+    attempt = 0;
+    let out2 = sender
+        .drive_peer(peer, 4, |frame| {
+            attempt += 1;
+            if attempt == 2 {
+                return Err(SendError::WouldBlock);
+            }
+            received = recv.ingest_frame(peer, &frame, Timestamp(20)).unwrap();
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(out2.frames_sent, 1);
+    assert!(out2.hit_would_block);
+
+    // Real reliable shrink while a WouldBlock frame is cached MUST rebuild at the exact cursor!
+    let shrunk_rel = PayloadLimits {
+        max_unreliable_payload: 900,
+        max_reliable_message: 65_536,
+        preferred_bulk_chunk: 32_768,
+        revision: 3,
+    };
+    sender.on_payload_limits_changed(peer, shrunk_rel).unwrap();
+    recv.on_payload_limits_changed(peer, shrunk_rel).unwrap();
+
+    let out3 = sender
+        .drive_peer(peer, 512, |frame| {
+            assert!(frame.len() <= 32_767);
+            received = recv.ingest_frame(peer, &frame, Timestamp(30)).unwrap();
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(out3.transfers_completed, 1);
+    assert_eq!(received.expect("transfer must complete").payload, big_data);
+
+    // 2. Gemini #1 P1-1 / Codex P2-1, P2-2: reverse-order AND alternating-bridge reassembly
+    // on a large transfer (256 KiB in 1 KiB chunks) stays fast, exact, and frees all memory!
+    let payload_256k: Vec<u8> = (0usize..256 * 1024)
+        .map(|i| (i.wrapping_mul(17) & 0xFF) as u8)
+        .collect();
+    let chunk_cfg = BulkSenderConfig {
+        max_chunk_wire_bytes: BULK_CHUNK_HEADER_BYTES + 1024,
+        preferred_chunk_wire_bytes: BULK_CHUNK_HEADER_BYTES + 1024,
+        max_reassembled_bytes: 512 * 1024,
+    };
+    let mut rx = BulkReassembler::new(BulkReassemblerConfig {
+        max_chunk_wire_bytes: BULK_CHUNK_HEADER_BYTES + 1024,
+        max_reassembled_bytes: 512 * 1024,
+        max_total_buffered_bytes: 512 * 1024 + 4096,
+        max_transfer_duration_us: 100,
+        stall_timeout_us: 50,
+        ..Default::default()
+    })
+    .unwrap();
+    // Reverse order
+    let rev_frames = frames_for(10, &payload_256k, chunk_cfg).unwrap();
+    let mut rev_done = None;
+    for f in rev_frames.iter().rev() {
+        rev_done = rx.ingest(f, Timestamp(1)).unwrap();
+    }
+    assert_eq!(rev_done.unwrap().payload, payload_256k);
+    assert_eq!((rx.active_transfers(), rx.buffered_bytes()), (0, 0));
+
+    // Alternating bridge order (32 even chunks, then 32 odd bridges)
+    let bridge_data: Vec<u8> = (0..64 * 1024).map(|i| ((i ^ 0x5A) & 0xFF) as u8).collect();
+    let bridge_frames = frames_for(11, &bridge_data, chunk_cfg).unwrap();
+    let mut bridge_done = None;
+    for (idx, f) in bridge_frames.iter().enumerate() {
+        if idx % 2 == 0 {
+            assert_eq!(rx.ingest(f, Timestamp(2)).unwrap(), None);
+        }
+    }
+    for (idx, f) in bridge_frames.iter().enumerate() {
+        if idx % 2 == 1 {
+            bridge_done = rx.ingest(f, Timestamp(3)).unwrap();
+        }
+    }
+    assert_eq!(bridge_done.unwrap().payload, bridge_data);
+    assert_eq!((rx.active_transfers(), rx.buffered_bytes()), (0, 0));
+
+    // 3. Anti-resurrection on BOTH cancel_transfer AND max_transfer_duration_us expiry!
+    let small_frames = frames_for(12, &[5u8; 4096], chunk_cfg).unwrap();
+    assert_eq!(rx.ingest(&small_frames[0], Timestamp(10)), Ok(None));
+    assert!(rx.cancel_transfer(12));
+    assert_eq!(rx.ingest(&small_frames[1], Timestamp(11)), Ok(None));
+    assert_eq!(rx.active_transfers(), 0);
+
+    let expire_frames = frames_for(13, &[6u8; 4096], chunk_cfg).unwrap();
+    assert_eq!(rx.ingest(&expire_frames[0], Timestamp(20)), Ok(None));
+    // Touch at t=60 (< stall 50) then expire at t=120 (>= max_transfer_duration_us 100).
+    assert_eq!(rx.ingest(&expire_frames[1], Timestamp(60)), Ok(None));
+    assert_eq!(rx.evict_stalled(Timestamp(120)), 1);
+    // Late chunk after max-duration expiry MUST NOT resurrect transfer 13!
+    assert_eq!(rx.ingest(&expire_frames[2], Timestamp(121)), Ok(None));
+    assert_eq!(rx.active_transfers(), 0);
+
+    // 4. Lazy global stall eviction + pending_cancel_count / has_pending_outbound_work!
+    let mut tx_m = BulkTransferManager::new(BulkManagerConfig {
+        framing_overhead_bytes: 0,
+        max_reassembled_bytes: 4096,
+        max_global_inbound_bytes: 60,
+        reassembler: BulkReassemblerConfig {
+            max_total_buffered_bytes: 60,
+            stall_timeout_us: 50,
+            ..Default::default()
+        },
+        ..Default::default()
+    })
+    .unwrap();
+    let mut rx_m = BulkTransferManager::new(BulkManagerConfig {
+        framing_overhead_bytes: 0,
+        max_reassembled_bytes: 4096,
+        max_global_inbound_bytes: 60,
+        reassembler: BulkReassemblerConfig {
+            max_total_buffered_bytes: 60,
+            stall_timeout_us: 50,
+            ..Default::default()
+        },
+        ..Default::default()
+    })
+    .unwrap();
+    let lim = PayloadLimits {
+        max_reliable_message: 40,
+        preferred_bulk_chunk: 40,
+        ..Default::default()
+    };
+    let pa = SessionId::new(10, 1);
+    let pb = SessionId::new(11, 1);
+    tx_m.register_peer(pa, lim).unwrap();
+    tx_m.register_peer(pb, lim).unwrap();
+    rx_m.register_peer(pa, lim).unwrap();
+    rx_m.register_peer(pb, lim).unwrap();
+    let ta = tx_m.enqueue(pa, vec![1u8; 44]).unwrap();
+    let _tb = tx_m.enqueue(pb, vec![2u8; 44]).unwrap();
+    let mut fa = Vec::new();
+    let mut fb = Vec::new();
+    let _ = tx_m
+        .drive_peer(pa, 1, |f| {
+            fa.push(f);
+            Ok(())
+        })
+        .unwrap();
+    let _ = tx_m
+        .drive_peer(pb, 1, |f| {
+            fb.push(f);
+            Ok(())
+        })
+        .unwrap();
+    // pa takes 22B + 24B = 46B of global 60B budget; pb cannot fit at t=10.
+    assert_eq!(rx_m.ingest_frame(pa, &fa[0], Timestamp(10)), Ok(None));
+    assert_eq!(
+        rx_m.ingest_frame(pb, &fb[0], Timestamp(20)),
+        Err(BulkError::BufferBudgetExceeded)
+    );
+    // At t=65 (> pa's 50us stall timeout), pb's ingest_frame lazily evicts pa and succeeds!
+    assert_eq!(rx_m.ingest_frame(pb, &fb[0], Timestamp(65)), Ok(None));
+    assert_eq!(rx_m.active_inbound_transfers(pa), 0);
+    assert_eq!(rx_m.active_inbound_transfers(pb), 1);
+
+    // Cancel pa's remaining outbound transfer -> has_pending_outbound_work stays true until cancel
+    // wire frame is actually drained!
+    assert!(tx_m.cancel_outbound(pa, ta));
+    assert_eq!(tx_m.pending_outbound_transfers(pa), 0);
+    assert_eq!(tx_m.pending_cancel_count(pa), 1);
+    assert!(tx_m.has_pending_outbound_work(pa));
+    assert!(tx_m.has_any_pending_outbound_work());
+    let _ = tx_m.drive_peer(pa, 4, |_| Ok(())).unwrap();
+    assert_eq!(tx_m.pending_cancel_count(pa), 0);
+    assert!(!tx_m.has_pending_outbound_work(pa));
 }

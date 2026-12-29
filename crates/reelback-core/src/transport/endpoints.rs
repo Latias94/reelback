@@ -213,24 +213,42 @@ impl<D: TransportDriver> ClientTransport for SingleSessionClient<D> {
         events: &mut Vec<ClientTransportEvent>,
         budget: PollBudget,
     ) -> PollOutcome {
-        let mut outcome = self.driver.poll(now, &mut self.scratch, budget);
-        let mut emitted_ours = 0usize;
-        let mut dropped_foreign = 0usize;
-        for ev in self.scratch.drain(..) {
-            if ev.session_id() == self.session {
-                events.push(ClientTransportEvent::from(ev));
-                emitted_ours += 1;
-            } else {
-                dropped_foreign += 1;
+        if budget.max_events == 0 {
+            self.scratch.clear();
+            return self.driver.poll(now, &mut self.scratch, budget);
+        }
+        const MAX_FOREIGN_SCAN_PASSES: usize = 64;
+        let mut remaining = budget;
+        let mut combined = PollOutcome::default();
+        for _ in 0..MAX_FOREIGN_SCAN_PASSES {
+            self.scratch.clear();
+            let outcome = self.driver.poll(now, &mut self.scratch, remaining);
+            let mut dropped_foreign = 0usize;
+            for ev in self.scratch.drain(..) {
+                if ev.session_id() == self.session {
+                    let cost = ev.budget_bytes();
+                    remaining.max_events = remaining.max_events.saturating_sub(1);
+                    remaining.max_bytes = remaining.max_bytes.saturating_sub(cost);
+                    events.push(ClientTransportEvent::from(ev));
+                } else {
+                    dropped_foreign += 1;
+                }
+            }
+            combined.next_wakeup = match (combined.next_wakeup, outcome.next_wakeup) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
+            combined.has_pending_work = outcome.has_pending_work;
+            combined.blocked_event_min_bytes = outcome
+                .blocked_event_min_bytes
+                .filter(|&b| b > budget.max_bytes);
+            // Keep scanning within our bounded budget only when foreign events occupied the
+            // underlying poll window while the driver still reports pending work.
+            if !outcome.has_pending_work || remaining.max_events == 0 || dropped_foreign == 0 {
+                break;
             }
         }
-        // Do not leak sibling-session backpressure or blocked-event byte floors when only
-        // discarded foreign events occupied the underlying driver's budget.
-        if dropped_foreign > 0 && emitted_ours == 0 {
-            outcome.has_pending_work = false;
-            outcome.blocked_event_min_bytes = None;
-        }
-        outcome
+        combined
     }
     fn try_send(
         &mut self,

@@ -68,6 +68,10 @@ pub const INNER_AUTH_REJECT_BYTES: usize = 3;
 pub const INNER_RELIABLE_SKIP_BYTES: usize = 6;
 /// Exact byte length of an inner `ServerFull` capacity rejection frame (`1 B`).
 pub const INNER_SERVER_FULL_BYTES: usize = 1;
+/// Exact byte length of an inner `AuthPending` deferred-auth progress frame (`1 B`).
+pub const INNER_AUTH_PENDING_BYTES: usize = 1;
+/// Exact byte length of an inner `AuthTimeout` server-side auth timeout frame (`1 B`).
+pub const INNER_AUTH_TIMEOUT_BYTES: usize = 1;
 
 /// Inner frame kind tags inside an encrypted `Data` packet payload.
 pub const INNER_FAST_DATAGRAM: u8 = 0x01;
@@ -94,6 +98,10 @@ pub const INNER_RELIABLE_SKIP: u8 = 0x0A;
 pub const INNER_LATEST_DATAGRAM: u8 = 0x0B;
 /// Server capacity exhaustion rejection (retryable `DisconnectReason::ServerFull`).
 pub const INNER_SERVER_FULL: u8 = 0x0C;
+/// Server acknowledgment that `HandshakeConfirm` entered asynchronous deferred authentication.
+pub const INNER_AUTH_PENDING: u8 = 0x0D;
+/// Server-side deferred authentication timeout (retryable `DisconnectReason::TimedOut`).
+pub const INNER_AUTH_TIMEOUT: u8 = 0x0E;
 
 /// Wire decoding or encoding error.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -248,6 +256,10 @@ pub enum InnerFrame<'a> {
     AuthReject(u16),
     /// Server temporary capacity exhaustion rejection (retryable `DisconnectReason::ServerFull`).
     ServerFull,
+    /// Server progress signal confirming deferred authentication is actively running.
+    AuthPending,
+    /// Server-side deferred authentication timeout (maps to retryable `DisconnectReason::TimedOut`).
+    AuthTimeout,
     /// Idempotent tombstone retiring an obsolete in-flight `chunk_seq` after blackhole MTU shrink.
     ReliableSkip {
         /// Reliable lane (`ReliableUnordered`, `ReliableBulk`, `ReliableOrdered`, or `ReliableOrderedGameplay`).
@@ -538,6 +550,12 @@ pub fn encode_inner_frame(frame: &InnerFrame<'_>, out: &mut Vec<u8>) -> Result<(
         InnerFrame::ServerFull => {
             out.push(INNER_SERVER_FULL);
         }
+        InnerFrame::AuthPending => {
+            out.push(INNER_AUTH_PENDING);
+        }
+        InnerFrame::AuthTimeout => {
+            out.push(INNER_AUTH_TIMEOUT);
+        }
         InnerFrame::ReliableSkip { lane, chunk_seq } => {
             let lane_byte = reliable_lane_byte(lane)?;
             out.push(INNER_RELIABLE_SKIP);
@@ -653,6 +671,12 @@ pub fn decode_inner_frames_bounded<'a>(
             }
             INNER_SERVER_FULL => {
                 out.push(InnerFrame::ServerFull);
+            }
+            INNER_AUTH_PENDING => {
+                out.push(InnerFrame::AuthPending);
+            }
+            INNER_AUTH_TIMEOUT => {
+                out.push(InnerFrame::AuthTimeout);
             }
             INNER_RELIABLE_SKIP => {
                 let lane = parse_reliable_lane(*plaintext.get(pos).ok_or(WireError::Truncated)?)?;

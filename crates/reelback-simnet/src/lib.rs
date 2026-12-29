@@ -398,14 +398,24 @@ impl LinkState {
     }
 
     fn record_acked_bytes(&mut self, now: Timestamp, bytes: usize) {
+        if bytes == 0 {
+            return;
+        }
         let elapsed = now.saturating_sub(self.acked_window_start);
         if elapsed >= 1_000_000 {
-            if elapsed < 2_000_000 && self.acked_window_bytes > 0 {
-                self.acked_prev_bps = Some(
-                    ((u128::from(self.acked_window_bytes) * 8 * 1_000_000) / u128::from(elapsed))
+            if self.acked_window_bytes > 0 {
+                if elapsed < 2_000_000 {
+                    self.acked_prev_bps = Some(
+                        ((u128::from(self.acked_window_bytes) * 8 * 1_000_000)
+                            / u128::from(elapsed))
                         .min(u128::from(u64::MAX)) as u64,
-                );
-            } else {
+                    );
+                } else {
+                    self.acked_prev_bps = Some(0);
+                }
+            } else if self.acked_prev_bps.is_some() {
+                // Only decay previously active links; cold-start after idle connect leaves
+                // `acked_prev_bps = None` so the first real burst is not diluted by a fake 0 bps.
                 self.acked_prev_bps = Some(0);
             }
             self.acked_window_start = now;
@@ -1052,26 +1062,22 @@ impl TransportDriver for SimDriver {
             return Ok(());
         }
 
-        // Latest-wins shedding under queue saturation: pre-check whether non-replaceable traffic
-        // alone fits BEFORE evicting any snapshot so a rejected `WouldBlock` send is strictly
-        // atomic and destroys zero snapshots.
-        if link.profile.bandwidth_bytes_per_sec != Some(0) {
-            let replaceable_msgs = link
-                .pending_outbound
-                .iter()
-                .filter(|m| m.is_replaceable())
-                .count();
-            let replaceable_bytes: usize = link
-                .pending_outbound
-                .iter()
-                .filter(|m| m.is_replaceable())
-                .map(|m| m.payload.len())
-                .sum();
-            let non_replaceable_msgs = (link.pending_outbound.len()
-                + link.in_flight_messages.iter().sum::<usize>())
-            .saturating_sub(replaceable_msgs);
+        // Latest-wins shedding under queue saturation: check O(1) headroom first so normal
+        // non-saturated sends never scan `pending_outbound`; only when room is needed, verify
+        // O(1) per-lane `UnreliableLatest` counters BEFORE evicting so rejected `WouldBlock`
+        // sends stay strictly atomic.
+        let in_flight_msgs: usize = link.in_flight_messages.iter().sum();
+        let total_msgs = link.pending_outbound.len() + in_flight_msgs;
+        let needs_room_now = total_msgs >= MAX_QUEUED_MESSAGES
+            || actual > link.profile.max_send_queue_bytes.saturating_sub(queued);
+        if needs_room_now && link.profile.bandwidth_bytes_per_sec != Some(0) {
+            let latest_idx = Lane::UnreliableLatest.index();
+            let replaceable_msgs = link.pending_messages.get(latest_idx).copied().unwrap_or(0);
+            let replaceable_bytes = link.pending_bytes.get(latest_idx).copied().unwrap_or(0);
+            let non_replaceable_msgs = total_msgs.saturating_sub(replaceable_msgs);
             let non_replaceable_bytes = queued.saturating_sub(replaceable_bytes);
-            let can_fit_after_eviction = non_replaceable_msgs < MAX_QUEUED_MESSAGES
+            let can_fit_after_eviction = replaceable_msgs > 0
+                && non_replaceable_msgs < MAX_QUEUED_MESSAGES
                 && actual
                     <= link
                         .profile
@@ -1080,8 +1086,7 @@ impl TransportDriver for SimDriver {
 
             if can_fit_after_eviction {
                 let needs_room = |link: &LinkState, queued: usize| {
-                    link.pending_outbound.len() + link.in_flight_messages.iter().sum::<usize>()
-                        >= MAX_QUEUED_MESSAGES
+                    link.pending_outbound.len() + in_flight_msgs >= MAX_QUEUED_MESSAGES
                         || actual > link.profile.max_send_queue_bytes.saturating_sub(queued)
                 };
                 while needs_room(link, queued) {
@@ -1302,6 +1307,24 @@ impl TransportDriver for SimDriver {
 
     fn disconnect(&mut self, session: SessionId, reason: DisconnectReason) {
         self.close(session, reason, false);
+    }
+
+    fn close_all_sessions(&mut self, reason: DisconnectReason) {
+        let sessions: Vec<SessionId> = {
+            let w = self.world.borrow();
+            w.endpoint(self.endpoint_id)
+                .map(|ep| {
+                    ep.links
+                        .iter()
+                        .filter(|(_, l)| l.phase.connected())
+                        .map(|(&sid, _)| sid)
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        for sid in sessions {
+            self.close(sid, reason, false);
+        }
     }
 }
 impl SimDriver {
@@ -1537,12 +1560,11 @@ impl SimPacketLink {
             || self.profile.max_unreliable_payload == 0
             || len > self.profile.max_unreliable_payload
             || self.in_flight.len() >= MAX_QUEUED_MESSAGES
-            || (self.profile.max_send_queue_bytes > 0
-                && len
-                    > self
-                        .profile
-                        .max_send_queue_bytes
-                        .saturating_sub(self.in_flight_bytes))
+            || len
+                > self
+                    .profile
+                    .max_send_queue_bytes
+                    .saturating_sub(self.in_flight_bytes)
         {
             self.dropped = self.dropped.saturating_add(1);
             self.loss.record(true);
@@ -1599,12 +1621,11 @@ impl SimPacketLink {
         let deliver_at = depart.saturating_add_micros(delay);
         let duplicate = self.rng.chance_ppm(self.profile.duplicate_ppm)
             && self.in_flight.len() + 1 < MAX_QUEUED_MESSAGES
-            && (self.profile.max_send_queue_bytes == 0
-                || len.saturating_mul(2)
-                    <= self
-                        .profile
-                        .max_send_queue_bytes
-                        .saturating_sub(self.in_flight_bytes));
+            && len.saturating_mul(2)
+                <= self
+                    .profile
+                    .max_send_queue_bytes
+                    .saturating_sub(self.in_flight_bytes);
         if duplicate {
             let dup_seq = self.next_seq;
             self.next_seq = self.next_seq.wrapping_add(1);

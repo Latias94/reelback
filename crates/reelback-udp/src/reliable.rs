@@ -851,13 +851,14 @@ impl ArqTxWindow {
         }
     }
     /// Append and advance one entry. Recovery bypasses the congestion window.
+    /// Returns `(chunk_seq, newly_sent_payload_bytes, retransmitted_data_chunk)`.
     pub(crate) fn emit(
         &mut self,
         now: Timestamp,
         budget: TxChunkBudget,
         out: &mut Vec<u8>,
         rtt: &RttEstimator,
-    ) -> Option<(u32, usize)> {
+    ) -> Option<(u32, usize, bool)> {
         let base_rto = self.adaptive_rto_us(rtt);
         for (&seq, entry) in &mut self.in_flight {
             if (!entry.needs_immediate_tx && entry.loss_pending.is_none())
@@ -865,6 +866,7 @@ impl ArqTxWindow {
             {
                 continue;
             }
+            let is_data_chunk = matches!(entry.payload, InFlightPayload::Chunk(_));
             let frame = match &entry.payload {
                 InFlightPayload::Chunk(chunk) => chunk.frame(),
                 InFlightPayload::Skip => InnerFrame::ReliableSkip {
@@ -877,17 +879,19 @@ impl ArqTxWindow {
             entry.needs_immediate_tx = false;
             entry.fastack_skips = 0;
             entry.fast_resend_after_seq = self.highest_sent_seq.saturating_add(1);
-            if let Some(timeout) = entry.loss_pending.take() {
+            let retransmitted_data_chunk = if let Some(timeout) = entry.loss_pending.take() {
                 entry.retransmit_count = entry.retransmit_count.saturating_add(1);
                 if timeout {
                     entry.rto_us = (entry.rto_us.saturating_mul(3) / 2)
                         .clamp(self.config.min_rto_us, self.config.max_rto_us);
                 }
                 self.software_retransmits = self.software_retransmits.saturating_add(1);
+                is_data_chunk
             } else {
                 entry.rto_us = base_rto;
-            }
-            return Some((seq, 0));
+                false
+            };
+            return Some((seq, 0, retransmitted_data_chunk));
         }
         let front = self.pending_chunks.front()?;
         if (budget.cap_unadmitted_probe && self.is_unadmitted_probe_capped(front))
@@ -929,7 +933,7 @@ impl ArqTxWindow {
                 last_tx_wire_bytes: DATA_OVERHEAD_BYTES.saturating_add(wire_len),
             },
         );
-        Some((seq, newly_sent))
+        Some((seq, newly_sent, false))
     }
 
     /// Stamps the actual encrypted wire size of the UDP datagram that carried `seqs`.
@@ -982,30 +986,49 @@ impl ArqTxWindow {
                 .any(|e| matches!(&e.payload, InFlightPayload::Chunk(c) if c.part_count > 1))
     }
 
-    /// True if this lane's next fresh transmission is either a single-chunk message, an
-    /// already-admitted multi-fragment message (`acked_parts > 0`), or an urgent retransmit/skip.
-    #[must_use]
-    pub(crate) fn has_admitted_or_recovery_work(&self) -> bool {
-        if self
-            .in_flight
-            .values()
-            .any(|e| e.needs_immediate_tx || e.loss_pending.is_some())
-        {
-            return true;
-        }
-        self.pending_chunks
-            .front()
-            .is_some_and(|front| !self.is_unadmitted_multi_frag(front))
+    #[inline]
+    fn is_admitted_multi_frag(&self, chunk: &ChunkData) -> bool {
+        chunk.part_count > 1
+            && self
+                .tx_messages
+                .get(&chunk.msg_id)
+                .is_some_and(|m| m.acked_parts > 0)
     }
 
-    /// In-flight payload bytes belonging to already-admitted or single-chunk messages (excluding
-    /// unadmitted multi-fragment probes so they never block admitted lanes' minimum progress).
+    /// True if this lane's next pending chunk belongs to a multi-fragment message already proven
+    /// to hold receiver reassembly budget (`acked_parts > 0`).
     #[must_use]
-    pub(crate) fn admitted_unacked_bytes(&self) -> usize {
+    pub(crate) fn has_admitted_multi_frag_work(&self) -> bool {
+        self.pending_chunks
+            .front()
+            .is_some_and(|front| self.is_admitted_multi_frag(front))
+    }
+
+    /// True if this lane has urgent retransmit / skip recovery work ready.
+    #[must_use]
+    pub(crate) fn has_recovery_work(&self) -> bool {
+        self.in_flight
+            .values()
+            .any(|e| e.needs_immediate_tx || e.loss_pending.is_some())
+    }
+
+    /// True if this lane should be prioritized ahead of fresh single-chunk and probe traffic
+    /// (receiver-admitted multi-fragment completions and retransmit/skip recovery).
+    #[must_use]
+    pub(crate) fn has_priority_work(&self) -> bool {
+        self.has_admitted_multi_frag_work() || self.has_recovery_work()
+    }
+
+    /// In-flight payload bytes belonging strictly to receiver-admitted multi-fragment messages
+    /// (`part_count > 1 && acked_parts > 0`). Unadmitted single-chunk messages are intentionally
+    /// excluded so blocked single-chunk successors can never starve an admitted multi-fragment
+    /// message holding receiver reassembly memory.
+    #[must_use]
+    pub(crate) fn admitted_multi_frag_unacked_bytes(&self) -> usize {
         self.in_flight
             .values()
             .filter_map(|e| match &e.payload {
-                InFlightPayload::Chunk(c) if !self.is_unadmitted_multi_frag(c) => Some(c.len),
+                InFlightPayload::Chunk(c) if self.is_admitted_multi_frag(c) => Some(c.len),
                 _ => None,
             })
             .fold(0, usize::saturating_add)
@@ -1128,13 +1151,13 @@ mod tests {
         let rtt = RttEstimator::default();
         let mut bytes = lane
             .emit(Timestamp::ZERO, budget, &mut vec![], &rtt)
-            .map_or(0, |(_, n)| n);
+            .map_or(0, |(_, n, _)| n);
         assert!(bytes > 500);
         lane.refragment_for_max_chunk_payload(500);
         for _ in 0..4 {
             bytes += lane
                 .emit(Timestamp::ZERO, budget, &mut vec![], &rtt)
-                .map_or(0, |(_, n)| n);
+                .map_or(0, |(_, n, _)| n);
         }
         assert_eq!(bytes, 1500);
     }
@@ -1312,7 +1335,7 @@ mod tests {
                 assert_eq!((lane.rx.rx_una, peer.used(), global.used()), (47, 0, 0));
             }
             let mut wire = vec![];
-            let Some((seq, _)) = lane.tx.emit(now, budget(576), &mut wire, &rtt) else {
+            let Some((seq, _, _)) = lane.tx.emit(now, budget(576), &mut wire, &rtt) else {
                 break;
             };
             let mut frames = vec![];

@@ -1129,7 +1129,7 @@ fn failed_first_connection_reports_the_unbound_handle() {
     let _ = arena.poll(Timestamp::ZERO, PollBudget::default(), &mut events);
     assert!(
         matches!(events.as_slice(), [ArenaRoomEvent::PeerDisconnected {
-        session_id, peer_id: None, player_slot: None, reason: DisconnectReason::TransportFault(1)
+        session_id, peer_id: None, player_slot: None, reason: DisconnectReason::ServerFull
     }] if *session_id == id)
     );
 }
