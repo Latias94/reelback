@@ -707,7 +707,7 @@ impl<S, I: Clone + PartialEq, E> RollbackCore<S, I, E> {
         }
         let (anchor, membership) = checkpoint;
         let same = state.matches_timeline(anchor);
-        let (frame, basis, prefix) =
+        let (frame, basis, prefix, slots) =
             self.with_rescue(b, t, RescueTxn::Replace, |state, scratch, b| {
                 let frame = b
                     .decode_checkpoint(bytes)
@@ -722,7 +722,7 @@ impl<S, I: Clone + PartialEq, E> RollbackCore<S, I, E> {
                         checkpoint_frame: frame,
                     });
                 }
-                state.validate_membership(frame, same, membership)?;
+                let slots = state.validate_membership(frame, same, membership)?;
                 let digest = b.state_digest().map_err(RollbackAbortReason::Backend)?;
                 stage_snapshot(b, frame, &mut scratch.snaps)?;
                 frame
@@ -756,7 +756,7 @@ impl<S, I: Clone + PartialEq, E> RollbackCore<S, I, E> {
                     basis: state.basis.rotate(frame, &digest),
                     running_prefix: [0; 32],
                 });
-                Ok((frame, a.basis, a.running_prefix))
+                Ok((frame, a.basis, a.running_prefix, slots))
             })?;
         let state = &mut self.state;
         state.ring.clear(b);
@@ -765,11 +765,9 @@ impl<S, I: Clone + PartialEq, E> RollbackCore<S, I, E> {
         }
         state.input_delay = delay;
         state.reset_timeline(frame, basis, prefix, same);
-        if let Some(snapshot) = membership {
-            for (q, slot) in state.queues.iter_mut().zip(&snapshot.slots) {
-                q.disposition.clone_from(&slot.disposition);
-                q.repeat_value.clone_from(&slot.repeat_value);
-            }
+        for (q, slot) in state.queues.iter_mut().zip(slots) {
+            q.disposition = slot.disposition;
+            q.repeat_value = slot.repeat_value;
         }
         if let Some(c) = cuts {
             c.reset();
@@ -1181,18 +1179,21 @@ impl<S, I: Clone + PartialEq, E> CoreState<S, I, E> {
         frame: BeforeFrame,
         same: bool,
         snapshot: Option<&SessionMembership<I>>,
-    ) -> Result<(), RollbackAbortReason<Err>> {
+    ) -> Result<Vec<MembershipSlot<I>>, RollbackAbortReason<Err>> {
         if snapshot.is_some_and(|m| m.frame != frame || m.slots.len() != self.queues.len()) {
             return Err(RollbackAbortReason::InvalidMembership);
         }
+        // Resolve before reset_timeline can prune the exact predecessor. Without a
+        // roster, same-timeline recovery preserves the existing decisions in place.
+        let mut slots = snapshot.map(|m| m.slots.clone()).unwrap_or_default();
         for (index, q) in self.queues.iter().enumerate() {
-            let (decision, value) = if let Some(slot) = snapshot.and_then(|m| m.slots.get(index)) {
+            let slot = slots.get_mut(index);
+            let (decision, value) = if let Some(slot) = slot.as_deref() {
                 if (index == self.config.local_player
                     && slot.disposition != PlayerDisposition::Active)
                     || (same
                         && matches!(q.disposition, PlayerDisposition::Retired { .. })
-                        && (q.disposition != slot.disposition
-                            || (q.repeat_value.is_some() && q.repeat_value != slot.repeat_value)))
+                        && q.disposition != slot.disposition)
                 {
                     return Err(RollbackAbortReason::InvalidMembership);
                 }
@@ -1207,24 +1208,34 @@ impl<S, I: Clone + PartialEq, E> CoreState<S, I, E> {
                 replacement: ReplacementInput::RepeatLast,
             } = decision
             {
-                if value.is_none() && frame >= *effective_frame {
-                    return Err(RollbackAbortReason::MissingPredecessor);
-                }
                 let known = if *effective_frame == BeforeFrame::ZERO {
                     Some(&self.default_input)
                 } else if same {
-                    q.predecessor(*effective_frame)
+                    q.repeat_value
+                        .as_ref()
+                        .or_else(|| q.predecessor(*effective_frame))
                 } else {
                     None
                 };
-                if known.is_some() && known != value {
+                if let (Some(local), Some(remote)) = (known, value)
+                    && local != remote
+                {
                     return Err(RollbackAbortReason::InvalidMembership);
+                }
+                if value.is_none() && frame >= *effective_frame && (!same || known.is_none()) {
+                    return Err(RollbackAbortReason::MissingPredecessor);
+                }
+                if same
+                    && value.is_none()
+                    && let (Some(slot), Some(local)) = (slot, known)
+                {
+                    slot.repeat_value = Some(local.clone());
                 }
             } else if value.is_some() {
                 return Err(RollbackAbortReason::InvalidMembership);
             }
         }
-        Ok(())
+        Ok(slots)
     }
     fn matches_timeline(&self, anchor: Option<CheckpointAnchor>) -> bool {
         self.timeline_initialized && anchor.is_some_and(|a| a.basis == self.basis)

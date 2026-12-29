@@ -133,14 +133,14 @@ pub struct ArenaRoom<D, S, I, E = (), P = RepeatLastInputPredictor, T = NoopTele
 
     telemetry: T,
     peers: BTreeMap<SessionId, PeerState<I>>,
-    closing_sessions: VecDeque<SessionId>,
+    closing_sessions: Vec<SessionId>,
     deferred: Vec<ArenaRoomEvent>,
     encoded: EncodedInputRing,
     needs_backfill: bool,
     next_destination: usize,
     live: Vec<u8>,
     frames: Vec<BeforeFrame>,
-    destinations: Vec<(SessionId, TransportCapabilities, usize, Option<BeforeFrame>)>,
+    destinations: Vec<SessionId>,
     decoded: Vec<(BeforeFrame, I)>,
     events: Vec<TransportEvent>,
 }
@@ -195,6 +195,9 @@ where
         } else {
             ArenaRoomConfig::from(config.desired_redundancy)
         };
+        // Reserve two full rosters. A pending close belongs to its transport handle
+        // until the driver reports it, even if another rematch intervenes.
+        let closing_capacity = session.config().player_count.max(64).saturating_mul(2);
         let mut room = Self {
             frame_time: Timestamp::ZERO,
             config,
@@ -207,7 +210,7 @@ where
             driver,
             // An advanced session may commit and prune its retained inputs before
             // the first peer binds. Backfill on the first fallible operation.
-            needs_backfill: session.config().player_count > 1
+            needs_backfill: Self::remote_count(&session) > 0
                 && session.current_frame() > session.input_window_origin(),
             encoded: EncodedInputRing::new(session.local_input_floor()),
             session,
@@ -215,7 +218,7 @@ where
 
             telemetry,
             peers: BTreeMap::new(),
-            closing_sessions: VecDeque::new(),
+            closing_sessions: Vec::with_capacity(closing_capacity),
             deferred: Vec::new(),
 
             live: Vec::new(),
@@ -471,6 +474,7 @@ where
     }
     /// Increases input delay, using the configured default to fill new gaps.
     pub fn increase_input_delay(&mut self, delay: u8) {
+        self.prune_history();
         self.session
             .increase_input_delay(delay, &self.session.default_input().clone());
         if self.delay.current_delay() != self.session.input_delay() {
@@ -479,40 +483,90 @@ where
         self.seed_history();
     }
 
+    fn remote_count(session: &DeterministicSession<S, I, E>) -> usize {
+        let cfg = session.config();
+        (0..cfg.player_count)
+            .filter(|&player| {
+                player != cfg.local_player
+                    && !matches!(
+                        session.player_disposition(player),
+                        Some(PlayerDisposition::Retired { .. })
+                    )
+            })
+            .count()
+    }
+    fn history_capacity(&self) -> usize {
+        (self.session.config().input_capacity * 2).max(64)
+    }
+    fn prune_history(&mut self) {
+        let checkpoint = self.session.input_window_origin();
+        let mut bound = 0;
+        let mut floor = self.session.current_frame();
+        for (&id, state) in &mut self.peers {
+            if let PeerState::Bound(peer) = state {
+                if matches!(
+                    self.session.player_disposition(peer.player),
+                    Some(PlayerDisposition::Retired { .. })
+                ) {
+                    continue;
+                }
+                bound += 1;
+                if peer.send_origin < checkpoint
+                    && self.driver.capabilities(id).is_some_and(|caps| {
+                        caps.unreliable == UnreliableCapability::ReliableFallback
+                    })
+                {
+                    peer.resume_reliable(&self.encoded, checkpoint);
+                }
+                floor = floor.min(peer.first_missing());
+            }
+        }
+        let remotes = Self::remote_count(&self.session);
+        if remotes == 0 {
+            self.needs_backfill = false;
+        }
+        if bound < remotes {
+            let cap = self.history_capacity();
+            let target = self
+                .session
+                .current_frame()
+                .get()
+                .saturating_add(u64::from(self.session.input_delay()));
+            let retained = BeforeFrame(target.saturating_sub(cap as u64 - 1));
+            floor = floor.min(checkpoint.max(retained));
+        }
+        self.encoded.prune(floor);
+    }
     fn seed_history(&mut self) {
-        if self.session.timeline_initialized()
-            && self
-                .encode_delay_window::<core::convert::Infallible>()
-                .is_err()
-        {
-            self.needs_backfill = true;
+        if self.session.timeline_initialized() {
+            // Infallible transitions retry encoding on the next flush, bind or step.
+            // A seed failure says nothing about the availability of first-bind history.
+            let _ = self.encode_delay_window::<core::convert::Infallible>();
         }
     }
     fn encode_delay_window<Err>(&mut self) -> Result<(), ArenaRoomError<Err>> {
-        let current = self.session.current_frame();
-        let end = current
-            .checked_add(u64::from(self.session.input_delay()))
-            .ok_or(ArenaRoomError::Submit(SubmitInputError::FrameOverflow))?;
-        for raw in current.get()..=end.get() {
-            let f = BeforeFrame(raw);
-            if f >= self.encoded.floor
-                && self.encoded.get(f).is_none()
-                && let Some(input) = self.session.local_input(f)
-            {
-                if self.encoded.len() >= (self.session.config().input_capacity * 2).max(64) {
+        // A checkpoint bridge can extend past the configured delay, even at zero delay.
+        let mut frame = self.session.current_frame();
+        while let Some(input) = self.session.local_input(frame) {
+            if frame >= self.encoded.floor && self.encoded.get(frame).is_none() {
+                if self.encoded.len() >= self.history_capacity() {
                     return Err(ArenaRoomError::NeedsResync(ResyncReason::InputGap));
                 }
                 let mut bytes = self.encoded.buffer();
                 encode_input(input, &mut bytes)?;
-                self.encoded.insert(f, bytes);
+                self.encoded.insert(frame, bytes);
             }
+            let Some(next) = frame.checked_add(1) else {
+                break;
+            };
+            frame = next;
         }
         Ok(())
     }
     fn ensure_binding_history<Err>(&mut self) -> Result<(), ArenaRoomError<Err>> {
         let origin = self.session.input_window_origin();
         let current = self.session.current_frame();
-        let cap = (self.session.config().input_capacity * 2).max(64);
+        let cap = self.history_capacity();
         if current.get().saturating_sub(origin.get()) > cap as u64
             || (self.needs_backfill && self.encoded.floor > origin)
         {
@@ -572,7 +626,9 @@ where
     ) -> Result<(), ArenaRoomError> {
         let player_idx = usize::from(slot);
         let cfg = self.session.config();
-        self.closing_sessions.retain(|&id| id != session_id);
+        if self.closing_sessions.contains(&session_id) {
+            return Err(ArenaRoomError::InvalidBinding);
+        }
         if let Some(PeerState::Bound(peer)) = self.peers.get(&session_id) {
             return if peer.player == player_idx {
                 Ok(())
@@ -684,7 +740,7 @@ where
                 (peer.peer_id, Some(slot))
             }
             Some(PeerState::AwaitingBinding(_, identity, _)) => (identity, None),
-            None => return,
+            None => (None, None),
         };
         out.push(ArenaRoomEvent::PeerDisconnected {
             session_id: id,
@@ -694,12 +750,8 @@ where
         });
     }
     fn record_closing(&mut self, id: SessionId) {
-        const MAX_CLOSING_SESSIONS: usize = 64;
         if !self.closing_sessions.contains(&id) {
-            if self.closing_sessions.len() >= MAX_CLOSING_SESSIONS {
-                self.closing_sessions.pop_front();
-            }
-            self.closing_sessions.push_back(id);
+            self.closing_sessions.push(id);
         }
     }
     fn protocol_fault(&mut self, id: SessionId, code: u16, out: &mut Vec<ArenaRoomEvent>) {
@@ -770,8 +822,12 @@ where
                     }
                 }
                 TransportEvent::Disconnected { session, reason } => {
-                    self.closing_sessions.retain(|&id| id != session);
-                    self.disconnected(session, reason, true, out);
+                    if let Some(index) = self.closing_sessions.iter().position(|&id| id == session)
+                    {
+                        self.closing_sessions.swap_remove(index);
+                    } else {
+                        self.disconnected(session, reason, true, out);
+                    }
                 }
                 TransportEvent::Message(mut m)
                     if self.peers.contains_key(&m.session)
@@ -791,7 +847,10 @@ where
                         if m.payload.first() == Some(&WIRE_TAG_ARENA_CLOCK_SYNC) {
                             continue;
                         }
-                        if packets.len() < MAX_EARLY_PACKETS {
+                        let limit = MAX_EARLY_PACKETS.max(
+                            usize::from(self.session.config().max_input_delay).saturating_add(4),
+                        );
+                        if packets.len() < limit {
                             packets.push(Ingress::Packet(m.payload, m.received_at.min(now)));
                         } else {
                             self.protocol_fault(m.session, 413, out);
@@ -1093,6 +1152,7 @@ where
                 );
             }
         }
+        self.prune_history();
         self.update_pacing(self.frame_time);
         Ok(outcome)
     }
@@ -1293,6 +1353,8 @@ where
         backend: &mut B,
     ) -> Result<AdvanceOutcome, ArenaRoomError<B::Error>> {
         let reconciled = self.reconcile_pending(backend)?;
+        self.prune_history();
+        self.encode_delay_window()?;
         self.finish_step(backend, reconciled)
     }
     /// Send retained inputs and settled diagnostics, including while paused.
@@ -1301,7 +1363,9 @@ where
         if self.needs_backfill {
             self.ensure_binding_history()?;
         }
-        let result = self.preflight(None).and_then(|()| self.send_inputs());
+        self.prune_history();
+        self.encode_delay_window()?;
+        let result = self.send_inputs();
         if result.is_ok() {
             self.send_digest();
         }
@@ -1409,54 +1473,30 @@ where
             .current_frame()
             .checked_add(u64::from(self.session.input_delay()))
             .ok_or(ArenaRoomError::Submit(SubmitInputError::FrameOverflow))?;
-        let cap = (self.session.config().input_capacity * 2).max(64);
-        let checkpoint = self.session.input_window_origin();
-        let mut bound = 0;
-        let mut floor = target;
-        for (&id, state) in &mut self.peers {
-            if let PeerState::Bound(peer) = state {
-                if matches!(
-                    self.session.player_disposition(peer.player),
-                    Some(PlayerDisposition::Retired { .. })
-                ) {
-                    continue;
-                }
-                bound += 1;
-                if peer.send_origin < checkpoint
-                    && self.driver.capabilities(id).is_some_and(|caps| {
-                        caps.unreliable == UnreliableCapability::ReliableFallback
-                    })
-                {
-                    peer.resume_reliable(&self.encoded, checkpoint);
-                }
-                floor = floor.min(peer.first_missing());
-            }
-        }
-        if bound + 1 < self.session.config().player_count {
-            let retained = BeforeFrame(target.get().saturating_sub(cap as u64 - 1));
-            floor = floor.min(checkpoint.max(retained));
-        }
-        self.encoded.prune(floor);
-        // A forward checkpoint can separate two small runs by arbitrarily many ticks.
-        // Bound stored inputs, not the distance across that discontinuity.
-        let missing = (self.session.current_frame().get()..=target.get())
-            .filter(|&raw| {
-                BeforeFrame(raw) >= floor && self.encoded.get(BeforeFrame(raw)).is_none()
-            })
-            .count();
-        if self.encoded.len() + missing > cap {
-            return Err(ArenaRoomError::NeedsResync(ResyncReason::InputGap));
-        }
+        self.prune_history();
         self.encode_delay_window()?;
-        if self.session.local_input(target).is_some() {
-            // An immutable retry is history, even when it is still the live frame.
-            self.preflight(None)?;
-        } else {
+        if self.session.local_input(target).is_none() {
+            if self.encoded.len() >= self.history_capacity() {
+                return Err(ArenaRoomError::NeedsResync(ResyncReason::InputGap));
+            }
             if self.live.capacity() == 0 {
                 self.live = self.encoded.buffer();
             }
             encode_input(&local_input, &mut self.live)?;
-            self.preflight(Some((target, self.live.len())))?;
+            // Only a new sample needs an all-peer veto before it becomes immutable.
+            self.collect_destinations();
+            for &id in &self.destinations {
+                if let Some(PeerState::Bound(peer)) = self.peers.get_mut(&id) {
+                    Self::preflight_peer(
+                        &self.driver,
+                        &self.encoded,
+                        self.frame_time,
+                        id,
+                        peer,
+                        Some((target, self.live.len())),
+                    )?;
+                }
+            }
             self.session
                 .submit_local_input(local_input)
                 .map_err(ArenaRoomError::Submit)?;
@@ -1464,93 +1504,93 @@ where
         }
         Ok(target)
     }
-    fn preflight<Err>(
-        &mut self,
-        live: Option<(BeforeFrame, usize)>,
-    ) -> Result<(), ArenaRoomError<Err>> {
+    fn collect_destinations(&mut self) {
         self.destinations.clear();
-        // Snapshot every peer's limits before freezing a sample or sending to any peer.
-        for (&id, state) in &mut self.peers {
-            let PeerState::Bound(peer) = state else {
-                continue;
-            };
-            if matches!(
-                self.session.player_disposition(peer.player),
-                Some(PlayerDisposition::Retired { .. })
-            ) {
-                continue;
-            }
-            let caps = self
-                .driver
-                .capabilities(id)
-                .ok_or(ArenaRoomError::Send(SendError::NotConnected))?;
-            let limits = peer
-                .limits_for(self.driver.payload_limits(id))
-                .ok_or(ArenaRoomError::Send(SendError::NotConnected))?;
-            peer.update_limits(limits);
-            let mtu = limits.max_unreliable_payload;
-            if mtu < ARENA_MIN_MTU {
-                if let Some((&frame, _)) = self.encoded.iter().find(|(f, bytes)| {
-                    !peer.ack.is_acked(peer.send_origin, **f)
-                        && BUNDLE_HEADER + 10 + bytes.len() > mtu
-                }) && peer.probe_expired(frame, self.frame_time)
-                {
-                    return Err(ArenaRoomError::NeedsResync(ResyncReason::MtuExceeded));
-                }
-                check_mtu(ARENA_MIN_MTU, mtu)?;
-            }
-            let floor = peer
-                .send_origin
-                .max(peer.ack.window_origin.unwrap_or_default());
-            let is_reliable_fallback = caps.unreliable == UnreliableCapability::ReliableFallback;
-            let start = if is_reliable_fallback {
-                let Some(next) = peer.ack.next_reliable_frame(floor) else {
-                    continue;
-                };
-                if next < self.encoded.floor {
-                    return Err(ArenaRoomError::NeedsResync(ResyncReason::InputGap));
-                }
-                next
-            } else if let Some(through) = peer.ack.contiguous_through {
-                floor.max(through.checked_add(1).unwrap_or(through))
-            } else {
-                floor
-            };
-            let mut has_unacked = false;
-            if let Some((target, live_len)) = live
-                && target >= start
-                && !peer.ack.is_acked(floor, target)
+        for (&id, state) in &self.peers {
+            if let PeerState::Bound(peer) = state
+                && !matches!(
+                    self.session.player_disposition(peer.player),
+                    Some(PlayerDisposition::Retired { .. })
+                )
             {
-                check_mtu(BUNDLE_HEADER + 10 + live_len, mtu)?;
-                has_unacked = true;
+                self.destinations.push(id);
             }
-            let mut probe = None;
-            for (&frame, bytes) in self.encoded.iter().filter(|(f, _)| **f >= start) {
-                if live.is_none_or(|(target, _)| frame != target)
-                    && !peer.ack.is_acked(floor, frame)
-                {
-                    has_unacked = true;
-                    let required = BUNDLE_HEADER + 10 + bytes.len();
-                    if required > mtu {
-                        if peer.probe_expired(frame, self.frame_time) {
-                            return Err(ArenaRoomError::NeedsResync(ResyncReason::MtuExceeded));
-                        }
-                        probe = Some(frame);
-                        break;
+        }
+    }
+    fn preflight_peer<Err>(
+        driver: &D,
+        history: &EncodedInputRing,
+        now: Timestamp,
+        id: SessionId,
+        peer: &mut ArenaPeer<I>,
+        live: Option<(BeforeFrame, usize)>,
+    ) -> Result<Option<(TransportCapabilities, usize, bool)>, ArenaRoomError<Err>> {
+        let caps = driver
+            .capabilities(id)
+            .ok_or(ArenaRoomError::Send(SendError::NotConnected))?;
+        let limits = peer
+            .limits_for(driver.payload_limits(id))
+            .ok_or(ArenaRoomError::Send(SendError::NotConnected))?;
+        peer.update_limits(limits);
+        let mtu = limits.max_unreliable_payload;
+        if mtu < ARENA_MIN_MTU {
+            if let Some((&frame, _)) = history.iter().find(|(f, bytes)| {
+                !peer.ack.is_acked(peer.send_origin, **f) && BUNDLE_HEADER + 10 + bytes.len() > mtu
+            }) && peer.probe_expired(frame, now)
+            {
+                return Err(ArenaRoomError::NeedsResync(ResyncReason::MtuExceeded));
+            }
+            check_mtu(ARENA_MIN_MTU, mtu)?;
+        }
+        let floor = peer
+            .send_origin
+            .max(peer.ack.window_origin.unwrap_or_default());
+        let is_reliable_fallback = caps.unreliable == UnreliableCapability::ReliableFallback;
+        let start = if is_reliable_fallback {
+            let Some(next) = peer.ack.next_reliable_frame(floor) else {
+                return Ok(None);
+            };
+            if next < history.floor {
+                return Err(ArenaRoomError::NeedsResync(ResyncReason::InputGap));
+            }
+            next
+        } else if let Some(through) = peer.ack.contiguous_through {
+            floor.max(through.checked_add(1).unwrap_or(through))
+        } else {
+            floor
+        };
+        let mut has_unacked = false;
+        if let Some((target, live_len)) = live
+            && target >= start
+            && !peer.ack.is_acked(floor, target)
+        {
+            check_mtu(BUNDLE_HEADER + 10 + live_len, mtu)?;
+            has_unacked = true;
+        }
+        let mut probe = false;
+        for (&frame, bytes) in history.iter().filter(|(f, _)| **f >= start) {
+            if live.is_none_or(|(target, _)| frame != target) && !peer.ack.is_acked(floor, frame) {
+                has_unacked = true;
+                let required = BUNDLE_HEADER + 10 + bytes.len();
+                if required > mtu {
+                    if peer.probe_expired(frame, now) {
+                        return Err(ArenaRoomError::NeedsResync(ResyncReason::MtuExceeded));
                     }
+                    probe = true;
+                    break;
                 }
             }
-            if probe.is_none() {
-                peer.mtu_probe = None;
-            }
-            if !is_reliable_fallback && !has_unacked {
-                continue;
-            }
-            self.destinations.push((id, caps, mtu, probe));
         }
-        Ok(())
+        if !probe {
+            peer.mtu_probe = None;
+        }
+        if !is_reliable_fallback && !has_unacked {
+            return Ok(None);
+        }
+        Ok(Some((caps, mtu, probe)))
     }
     fn send_inputs<Err>(&mut self) -> Result<(), ArenaRoomError<Err>> {
+        self.collect_destinations();
         let epoch = self.timeline_epoch();
         let checkpoint = self.session.input_window_origin();
         let sender = self.session.config().local_player as u8;
@@ -1560,11 +1600,22 @@ where
             self.next_destination = (self.next_destination + 1) % count;
         }
         let mut failure = None;
-        for (id, caps, mtu, probe) in self.destinations.drain(..) {
+        for &id in &self.destinations {
             let Some(PeerState::Bound(peer)) = self.peers.get_mut(&id) else {
                 continue;
             };
             let result = (|| {
+                let Some((caps, mtu, probe)) = Self::preflight_peer(
+                    &self.driver,
+                    &self.encoded,
+                    self.frame_time,
+                    id,
+                    peer,
+                    None,
+                )?
+                else {
+                    return Ok(());
+                };
                 // On `ReliableFallback`, drain all unsent frames (including seeded `initial_input_delay`
                 // / `increase_input_delay` frames) so TCP peers never lag permanently by `input_delay`.
                 let is_reliable_fallback =
@@ -1603,7 +1654,7 @@ where
                         break;
                     }
                 }
-                if probe.is_some() {
+                if probe {
                     let mut ping = vec![WIRE_TAG_ARENA_ACK_PING, sender];
                     ping.extend_from_slice(&epoch.to_le_bytes());
                     self.driver
@@ -1612,16 +1663,23 @@ where
                 }
                 Ok(())
             })();
-            if result.is_err()
-                && matches!(
-                    failure,
-                    None | Some(ArenaRoomError::Send(SendError::WouldBlock))
-                )
+            if let Err(error) = result
+                && failure
+                    .as_ref()
+                    .is_none_or(|prior| Self::send_severity(&error) > Self::send_severity(prior))
             {
-                failure = result.err();
+                failure = Some(error);
             }
         }
         failure.map_or(Ok(()), Err)
+    }
+    fn send_severity<Err>(error: &ArenaRoomError<Err>) -> u8 {
+        match error {
+            ArenaRoomError::NeedsResync(_) => 3,
+            ArenaRoomError::Send(SendError::TooLarge { .. }) => 2,
+            ArenaRoomError::Send(SendError::WouldBlock) => 0,
+            _ => 1,
+        }
     }
     fn send_digest(&mut self) {
         let sender = self.session.config().local_player as u8;

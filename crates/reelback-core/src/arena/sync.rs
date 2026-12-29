@@ -99,6 +99,7 @@ const MAX_IN_FLIGHT: usize = 64;
 pub struct PeerTimeSync {
     rtt: RttEstimator,
     seq: u32,
+    min_valid_echo_seq: u32,
     sent: VecDeque<(u32, Timestamp)>,
     received: Option<(u32, Timestamp, Timestamp)>,
     last_adv: i32,
@@ -122,6 +123,7 @@ impl PeerTimeSync {
     }
     /// Clear simulation-dependent estimates while retaining the connection's echo history.
     pub fn reset_timeline_samples(&mut self) {
+        self.min_valid_echo_seq = self.seq;
         self.samples.clear();
         self.sum = 0;
         self.last_adv = 0;
@@ -212,6 +214,9 @@ impl PeerTimeSync {
         let now = self.received.map_or(now, |(_, _, at)| at.max(now));
         self.expire(now, config.stale_sample_timeout_us);
         self.received = Some((packet.seq, Timestamp(packet.sent_at_us), now));
+        // Old echoes still measure link RTT, but their frame comparison predates the restore.
+        let fresh_echo = packet.echo_seq != 0
+            && packet.echo_seq.wrapping_sub(self.min_valid_echo_seq) as i32 > 0;
         if let Some(index) = self.sent.iter().position(|&(seq, sent)| {
             seq == packet.echo_seq
                 && sent.as_micros() <= packet.echo_ts_us
@@ -220,7 +225,9 @@ impl PeerTimeSync {
         }) {
             self.sent.drain(..=index);
             self.rtt.observe(now.as_micros() - packet.echo_ts_us);
-            self.paired_at = Some(now);
+            if fresh_echo {
+                self.paired_at = Some(now);
+            }
         }
         let transit = i128::from(self.rtt.srtt_us().unwrap_or_default() / 2) * 1000
             / i128::from(config.tick_duration_us.get());
@@ -228,7 +235,7 @@ impl PeerTimeSync {
             (i128::from(local.get()) - i128::from(packet.current_frame.get())) * 1000 - transit;
         self.last_adv = delta.clamp(i128::from(i32::MIN), i128::from(i32::MAX)) as i32;
         // A one-way announcement cannot establish relative advantage.
-        if self.paired_at.is_none() || packet.echo_seq == 0 {
+        if self.paired_at.is_none() || !fresh_echo {
             return;
         }
         if self.samples.len() >= WINDOW {

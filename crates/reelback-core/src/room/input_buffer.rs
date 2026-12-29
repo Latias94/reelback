@@ -1,7 +1,7 @@
 //! Server-side per-peer Mode B input jitter buffer, redundant-bundle deduplication,
 //! Lane 0 `InputAck` builder, and real arrival-lead clock-error feedback.
 
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, VecDeque};
 use alloc::vec::Vec;
 
 use crate::timeline::CompletedTick;
@@ -11,6 +11,7 @@ use crate::timeline::CompletedTick;
 pub struct PeerInputBufferConfig {
     /// Target arrival lead (in simulation ticks ahead of `server_sim_tick`) absorbing network
     /// jitter without forcing late drops (default `2`).
+    /// Capped at the effective future limit.
     pub target_buffer_ticks: u8,
     /// Hard OOM bound on retained future input entries per peer (default `32`).
     pub max_buffered_ticks: usize,
@@ -21,6 +22,17 @@ pub struct PeerInputBufferConfig {
 }
 
 impl PeerInputBufferConfig {
+    pub(super) const fn normalized(mut self) -> Self {
+        // The handshake and admission window must describe the same attainable target.
+        if self.max_future_ticks == 0 {
+            self.max_future_ticks = 1;
+        }
+        if self.target_buffer_ticks as u64 > self.max_future_ticks {
+            self.target_buffer_ticks = self.max_future_ticks as u8;
+        }
+        self
+    }
+
     /// Const-friendly default configuration matching [`Default::default`].
     #[must_use]
     pub const fn default_config() -> Self {
@@ -68,6 +80,10 @@ pub struct PeerInputBuffer {
     received_contiguous: Option<CompletedTick>,
     discarded_through: Option<CompletedTick>,
     seen_mask: u64,
+    // Separate from receipt evidence. Bit zero represents discarded_through.
+    seen_late_bitmap: u64,
+    // Future rejections can be arbitrarily far apart.
+    recent_future: VecDeque<CompletedTick>,
     highest_received_tick: Option<CompletedTick>,
     smoothed_clock_error_milli: i16,
     pub(super) feedback_seq: u64,
@@ -81,13 +97,14 @@ impl PeerInputBuffer {
     #[must_use]
     pub const fn new(config: PeerInputBufferConfig) -> Self {
         Self {
-            config,
+            config: config.normalized(),
             entries: BTreeMap::new(),
             last_consumed_tick: None,
             received_contiguous: None,
             discarded_through: None,
             seen_mask: 0,
-
+            seen_late_bitmap: 0,
+            recent_future: VecDeque::new(),
             highest_received_tick: None,
             smoothed_clock_error_milli: 0,
             feedback_seq: 0,
@@ -211,24 +228,27 @@ impl PeerInputBuffer {
         if payload.len() > self.config.max_input_bytes {
             return InputIngestOutcome::Rejected;
         }
-        // 1. Suppress genuinely redelivered ticks (buffered, contiguous, or previously consumed).
+        // Suppress genuinely redelivered ticks (buffered, contiguous, or previously consumed).
         if self.was_received(tick) {
             self.total_duplicates = self.total_duplicates.saturating_add(1);
             return InputIngestOutcome::Duplicate;
         }
-        // 2. Drop previously-unseen late inputs behind the consumed simulation frontier while
-        //    recording negative arrival lead so Loop 2 clock dilation accelerates the lagging client.
         if self.discarded_through.is_some_and(|c| tick <= c) {
-            self.total_late_dropped = self.total_late_dropped.saturating_add(1);
-            if observe_clock {
-                self.observe_arrival_lead(tick, server_sim_tick);
-            }
-            return InputIngestOutcome::Late;
+            return self.drop_late(tick, server_sim_tick, observe_clock);
         }
         let max_allowed = server_sim_tick
             .get()
-            .saturating_add(self.config.max_future_ticks.max(1));
+            .saturating_add(self.config.max_future_ticks);
         if tick.get() > max_allowed {
+            if observe_clock && !self.recent_future.contains(&tick) {
+                if self.recent_future.len() >= 64 {
+                    self.recent_future.pop_front();
+                }
+                self.recent_future.push_back(tick);
+                // A hard admission failure overrides stale acceleration immediately.
+                self.smoothed_clock_error_milli = self.smoothed_clock_error_milli.min(0);
+                self.observe_arrival_lead(tick, server_sim_tick);
+            }
             return InputIngestOutcome::Rejected;
         }
 
@@ -238,11 +258,7 @@ impl PeerInputBuffer {
         if self.entries.len() >= max_buf {
             self.prune_before(server_sim_tick);
             if tick < server_sim_tick {
-                self.total_late_dropped = self.total_late_dropped.saturating_add(1);
-                if observe_clock {
-                    self.observe_arrival_lead(tick, server_sim_tick);
-                }
-                return InputIngestOutcome::Late;
+                return self.drop_late(tick, server_sim_tick, observe_clock);
             }
         }
         if self.entries.len() >= max_buf {
@@ -261,6 +277,26 @@ impl PeerInputBuffer {
         }
         self.advance_received_contiguous(tick, server_sim_tick);
         InputIngestOutcome::Accepted
+    }
+
+    fn drop_late(
+        &mut self,
+        tick: CompletedTick,
+        now: CompletedTick,
+        observe: bool,
+    ) -> InputIngestOutcome {
+        self.total_late_dropped = self.total_late_dropped.saturating_add(1);
+        // Older frames are outside the feedback window and cannot safely be deduplicated.
+        if observe
+            && let Some(end) = self.discarded_through
+            && let Some(delta) = end.get().checked_sub(tick.get())
+            && delta < 64
+            && self.seen_late_bitmap & (1 << delta) == 0
+        {
+            self.seen_late_bitmap |= 1 << delta;
+            self.observe_arrival_lead(tick, now);
+        }
+        InputIngestOutcome::Late
     }
 
     /// Reads the buffered payload for `sim_tick` without removing it.
@@ -283,10 +319,9 @@ impl PeerInputBuffer {
             return;
         }
         if let Some(p) = self.discarded_through {
-            self.seen_mask = self
-                .seen_mask
-                .checked_shl((end - p.get()).min(64) as u32)
-                .unwrap_or(0);
+            let shift = (end - p.get()).min(64) as u32;
+            self.seen_mask = self.seen_mask.checked_shl(shift).unwrap_or(0);
+            self.seen_late_bitmap = self.seen_late_bitmap.checked_shl(shift).unwrap_or(0);
         }
         self.discarded_through = Some(CompletedTick(end));
         while let Some((&oldest, _)) = self.entries.first_key_value()

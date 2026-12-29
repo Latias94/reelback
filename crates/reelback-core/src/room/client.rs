@@ -795,7 +795,12 @@ impl<D: TransportDriver> ClientRoom<D> {
         };
         if source != PacingSource::Held {
             self.last_fed_timeline_seq = self.timeline.sample_seq;
-            self.clock.update(error_milli_ticks);
+            // Keep the measured error visible, but never accelerate toward an unreachable lead.
+            self.clock.update(if lead.saturated {
+                error_milli_ticks.min(0)
+            } else {
+                error_milli_ticks
+            });
         }
         InputPacingAdvice {
             predicted_server_tick,
