@@ -190,7 +190,6 @@ pub fn q_abs_to_f64(q_abs: i64, frac_bits: u8) -> Result<f64, EncodeError> {
     Ok((q_abs as f64) / f64::from(1u32 << frac_bits))
 }
 
-#[cfg(not(feature = "verim"))]
 #[inline]
 fn round_ties_even_f64(x: f64) -> i64 {
     // IEEE-754 RNE magic-number trick exact for |x| <= 2^52; exact integers beyond 2^52 need no rounding.
@@ -204,6 +203,121 @@ fn round_ties_even_f64(x: f64) -> i64 {
         (x - TWO_52) + TWO_52
     };
     rounded as i64
+}
+
+/// Normalizes an XYZW rotation and packs it in the Quat32 smallest-three format.
+/// The first largest magnitude wins ties. Opposite signs encode the same rotation.
+pub fn pack_quat_smallest_three(q: [f32; 4]) -> Result<u32, EncodeError> {
+    let mut norm = 0.0;
+    let mut largest = 0;
+    let mut omitted = 0.0f32;
+    for (i, value) in q.into_iter().enumerate() {
+        encode_sim_f32(value)?;
+        norm += f64::from(value) * f64::from(value);
+        if value.abs() > omitted.abs() {
+            largest = i;
+            omitted = value;
+        }
+    }
+    if norm == 0.0 {
+        return Err(EncodeError::InvalidQuantizedState);
+    }
+    let scale = (511.0 * core::f64::consts::SQRT_2 / quat_sqrt(norm)).copysign(f64::from(omitted));
+    let mut packed = largest as u32;
+    let mut shift = 2;
+    for (i, value) in q.into_iter().enumerate() {
+        if i != largest {
+            let code = round_ties_even_f64(f64::from(value) * scale);
+            packed |= (code as u32 & 0x3ff) << shift;
+            shift += 10;
+        }
+    }
+    validate_quat_smallest_three_u32(packed).map_err(|_| EncodeError::InvalidQuantizedState)
+}
+
+/// Validates a Quat32 word and reconstructs XYZW with a nonnegative omitted component.
+pub fn unpack_quat_smallest_three(packed: u32) -> Result<[f32; 4], DecodeError> {
+    validate_quat_smallest_three_u32(packed)?;
+    let component = |shift: u32| {
+        f64::from(sign_extend_i32((packed >> shift) & 0x3ff, 10))
+            * (core::f64::consts::FRAC_1_SQRT_2 / 511.0)
+    };
+    let (a, b, c) = (component(2), component(12), component(22));
+    let sum = a * a + b * b + c * c;
+    let d = if sum < 1.0 { quat_sqrt(1.0 - sum) } else { 0.0 };
+    Ok(match packed & 3 {
+        0 => [d, a, b, c],
+        1 => [a, d, b, c],
+        2 => [a, b, d, c],
+        _ => [a, b, c, d],
+    }
+    .map(|v| v as f32))
+}
+
+#[cfg(feature = "verim")]
+fn quat_sqrt(x: f64) -> f64 {
+    verim::math::sqrt_f64(x)
+}
+
+// Both callers supply positive normal f64 values. Scale the significand to 105 or
+// 106 bits so its integer square root has 53 bits. A remainder above the root
+// rounds up because (r + 1/2)^2 = r^2 + r + 1/4. No libm or allocation required.
+#[cfg(not(feature = "verim"))]
+fn quat_sqrt(x: f64) -> f64 {
+    let bits = x.to_bits();
+    let exponent = (bits >> 52) as i32 - 1023;
+    let significand = (bits & ((1 << 52) - 1)) | (1 << 52);
+    let scaled = u128::from(significand) << (52 + (exponent & 1));
+    let root = scaled.isqrt();
+    let rounded = root + u128::from(scaled - root * root > root);
+    f64::from_bits(((((exponent >> 1) + 1022) as u64) << 52) + rounded as u64)
+}
+
+/// Quantizes one bounded vector coordinate on an inclusive uniform grid.
+/// Rejects inputs whose nearest grid point would decode to a noncanonical float.
+pub fn quantize_fixed(value: f32, min: f32, max: f32, bits: u8) -> Result<u32, EncodeError> {
+    let last = fixed_limit(min, max, bits).ok_or(EncodeError::InvalidSchema)?;
+    encode_sim_f32(value)?;
+    if !(min..=max).contains(&value) {
+        return Err(EncodeError::ValueOutOfRange);
+    }
+    let code = fixed_code(value, min, max, last);
+    let reconstructed = fixed_value(code, min, max, last);
+    encode_sim_f32(reconstructed)?;
+    Ok(code)
+}
+
+/// Reconstructs a bounded vector coordinate. Rejects out-of-grid codes and aliases
+/// that round to the same f32 as another code on a grid finer than the local ULP.
+pub fn dequantize_fixed(code: u32, min: f32, max: f32, bits: u8) -> Result<f32, DecodeError> {
+    let last = fixed_limit(min, max, bits).ok_or(DecodeError::SchemaMismatch)?;
+    if code > last {
+        return Err(DecodeError::ValueOutOfRange);
+    }
+    let value = fixed_value(code, min, max, last);
+    let value = decode_sim_f32(if value == 0.0 { 0 } else { value.to_bits() })?;
+    if fixed_code(value, min, max, last) != code {
+        return Err(DecodeError::NonCanonicalFloat);
+    }
+    Ok(value)
+}
+
+fn fixed_code(value: f32, min: f32, max: f32, last: u32) -> u32 {
+    let [v, lo, hi] = [value, min, max].map(f64::from);
+    round_ties_even_f64((v - lo) / (hi - lo) * f64::from(last)) as u32
+}
+
+fn fixed_value(code: u32, min: f32, max: f32, last: u32) -> f32 {
+    let weighted = f64::from(last - code) * f64::from(min) + f64::from(code) * f64::from(max);
+    (weighted / f64::from(last)) as f32
+}
+
+fn fixed_limit(min: f32, max: f32, bits: u8) -> Option<u32> {
+    (encode_sim_f32(min).is_ok()
+        && encode_sim_f32(max).is_ok()
+        && min < max
+        && (1..=24).contains(&bits))
+    .then(|| (1u32 << bits) - 1)
 }
 
 /// Splits canonical `q_abs` into its unique half-open `(cell, local)` pair.

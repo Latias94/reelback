@@ -1,5 +1,32 @@
 use super::*;
 
+/// Converts a host entity identifier to and from the two-word entity reference payload.
+/// Optional references have a separate presence field, so zero need not represent absence.
+pub trait ReplicatedEntityId: Copy {
+    /// Returns the stable wire representation.
+    fn to_wire_u64(self) -> u64;
+    /// Validates and reconstructs a host identifier.
+    fn from_wire_u64(raw: u64) -> Result<Self, DecodeError>;
+}
+
+impl ReplicatedEntityId for u64 {
+    fn to_wire_u64(self) -> u64 {
+        self
+    }
+    fn from_wire_u64(raw: u64) -> Result<Self, DecodeError> {
+        Ok(raw)
+    }
+}
+
+impl ReplicatedEntityId for core::num::NonZeroU64 {
+    fn to_wire_u64(self) -> u64 {
+        self.get()
+    }
+    fn from_wire_u64(raw: u64) -> Result<Self, DecodeError> {
+        Self::new(raw).ok_or(DecodeError::ValueOutOfRange)
+    }
+}
+
 /// Trait implemented by `#[derive(Replicate)]` (from `reelback-derive`) bridging typed Rust
 /// component structs directly to [`ComponentSchema`] and flat `[u32]` pre-quantized shadow words
 /// (ADR-0002).
@@ -23,6 +50,11 @@ pub trait ReplicateShadow: Sized {
 
     /// Decodes a typed component value from aligned `[u32]` shadow words (validating all fields).
     fn decode_shadow(words: &[u32]) -> Result<Self, DecodeError>;
+
+    /// Applies all replicated fields while preserving local-only state.
+    fn apply_shadow(&mut self, words: &[u32]) -> Result<(), DecodeError> {
+        self.apply_shadow_for_view(words, ViewMask::ALL)
+    }
 
     /// Applies only the fields visible to `view` from aligned `[u32]` shadow words onto `self`,
     /// preserving hidden fields unchanged so partial-view decodes (whose hidden words are zeroed)
@@ -75,6 +107,15 @@ impl<T: ReplicateShadow> TypedComponent<T> {
     #[must_use]
     pub const fn id(self) -> ComponentId {
         self.id
+    }
+
+    /// Rebuilds the descriptor on demand while keeping the handle ID-sized.
+    pub fn schema(self) -> Result<ComponentSchema, DecodeError> {
+        let schema = T::component_schema().map_err(|_| DecodeError::SchemaMismatch)?;
+        if schema.id() != self.id {
+            return Err(DecodeError::SchemaMismatch);
+        }
+        Ok(schema)
     }
 }
 
@@ -300,11 +341,27 @@ pub trait ReplicatedEnum: Copy {
     fn from_wire(raw: u32) -> Result<Self, DecodeError>;
 }
 
+// Application-managed IDs can outlive a layout revision. Bind validation proofs to both.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SchemaKey {
+    id: ComponentId,
+    fingerprint: SchemaFingerprint,
+}
+
+impl ComponentSchema {
+    fn key(&self) -> SchemaKey {
+        SchemaKey {
+            id: self.id,
+            fingerprint: self.fingerprint,
+        }
+    }
+}
+
 /// Immutable proof bound to a schema and its validated projection.
 #[derive(Clone, Copy, Debug)]
 pub struct ValidatedWords<'a> {
     words: &'a [u32],
-    id: ComponentId,
+    key: SchemaKey,
     fields: u64,
 }
 
@@ -319,7 +376,7 @@ impl<'a> ValidatedWords<'a> {
         schema: &ComponentSchema,
         required: u64,
     ) -> Result<&'a [u32], EncodeError> {
-        if self.id != schema.id || required & !self.fields != 0 {
+        if self.key != schema.key() || required & !self.fields != 0 {
             return Err(EncodeError::InvalidSchema);
         }
         Ok(self.words)
@@ -354,7 +411,7 @@ impl ComponentSchema {
         validate_fields(self, words, fields)?;
         Ok(ValidatedWords {
             words,
-            id: self.id,
+            key: self.key(),
             fields,
         })
     }
@@ -367,7 +424,7 @@ pub struct ValidatedWordSlab {
     words: alloc::vec::Vec<u32>,
     width: usize,
     slots: usize,
-    id: ComponentId,
+    key: SchemaKey,
     fields: u64,
 }
 
@@ -392,7 +449,7 @@ impl ValidatedWordSlab {
             words,
             width,
             slots,
-            id: first.id,
+            key: first.key,
             fields: first.fields,
         })
     }
@@ -405,7 +462,7 @@ impl ValidatedWordSlab {
         let start = index * self.width;
         Some(ValidatedWords {
             words: self.words.get(start..start + self.width)?,
-            id: self.id,
+            key: self.key,
             fields: self.fields,
         })
     }
@@ -413,7 +470,7 @@ impl ValidatedWordSlab {
     /// Store a snapshot of the same schema and projection.
     pub fn set(&mut self, index: usize, value: ValidatedWords<'_>) -> Result<(), EncodeError> {
         if index >= self.slots
-            || self.id != value.id
+            || self.key != value.key
             || self.fields != value.fields
             || value.words.len() != self.width
         {
@@ -434,7 +491,7 @@ impl ValidatedWordSlab {
 #[derive(Debug, Default)]
 pub struct ValidatedWordArena {
     words: alloc::vec::Vec<u32>,
-    spans: alloc::vec::Vec<(core::ops::Range<usize>, ComponentId, u64)>,
+    spans: alloc::vec::Vec<(core::ops::Range<usize>, SchemaKey, u64)>,
 }
 
 #[cfg(feature = "alloc")]
@@ -460,13 +517,13 @@ impl ValidatedWordArena {
         let start = self.words.len();
         self.words.extend_from_slice(value.words);
         self.spans
-            .push((start..self.words.len(), value.id, value.fields));
+            .push((start..self.words.len(), value.key, value.fields));
         index
     }
 
     /// Replace one entire snapshot, including its schema and projection.
     pub fn set(&mut self, index: usize, value: ValidatedWords<'_>) -> Result<(), EncodeError> {
-        let (range, id, fields) = self
+        let (range, key, fields) = self
             .spans
             .get_mut(index)
             .ok_or(EncodeError::WordCountMismatch)?;
@@ -477,7 +534,7 @@ impl ValidatedWordArena {
             .get_mut(range.clone())
             .ok_or(EncodeError::WordCountMismatch)?
             .copy_from_slice(value.words);
-        *id = value.id;
+        *key = value.key;
         *fields = value.fields;
         Ok(())
     }
@@ -485,10 +542,10 @@ impl ValidatedWordArena {
     /// Borrow an intact snapshot without revalidation.
     #[must_use]
     pub fn get(&self, index: usize) -> Option<ValidatedWords<'_>> {
-        let (range, id, fields) = self.spans.get(index)?;
+        let (range, key, fields) = self.spans.get(index)?;
         Some(ValidatedWords {
             words: self.words.get(range.clone())?,
-            id: *id,
+            key: *key,
             fields: *fields,
         })
     }

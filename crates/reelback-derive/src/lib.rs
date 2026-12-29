@@ -7,10 +7,21 @@
 //!
 //! # Supported Struct Attributes
 //! - `#[reelback(name = "CustomName", version = 2, crate_path = "::reelback::wire")]`
-//!   (defaults to `::reelback_wire`; pass `crate_path = "::reelback::wire"` when using the root
-//!   `reelback` facade crate with `features = ["derive"]`).
+//! - `#[reelback(component_id = 1, facade)]` selects `::reelback::wire` and an explicit ID.
+//!   Both options are independent. With only `reelback` in Cargo's `[dependencies]`,
+//!   the macro selects the facade automatically. Otherwise it defaults to `::reelback_wire`.
+//!   Use `crate_path` for aliases or conditional dependencies. By default the
+//!   schema hash determines the ID. Assign unique IDs when managing them explicitly.
 //!
 //! # Supported Field Attributes
+//! - `#[reelback(skip)]` preserves local state on apply. Decode uses `Default::default()`
+//!   or the expression supplied in `#[reelback(skip, default = "42")]`.
+//! - `#[reelback(quat)]` normalizes an XYZW `[f32; 4]` into one Quat32 field.
+//! - `#[reelback(dyadic_vec3, frac_bits = 10)]` maps `[f64; 3]` to three dyadic axes.
+//!   Precision is 0..=24 bits. Each axis stores a signed 54-bit lattice coordinate.
+//! - `#[reelback(fixed_vec3, min = -10, max = 10, bits = 12)]` maps `[f32; 3]` to
+//!   inclusive uniform grids with 1..=24 bits. Supply numeric literals for the bounds.
+//!   Use `fixed_vec2` or `dyadic_vec2` for pairs. Each axis supports residuals.
 //! - `#[reelback(bool)]` (`bool`)
 //! - `#[reelback(bounded_u32(min = 0, max = 100))]` (`u32`)
 //! - `#[reelback(bounded_i32(min = -50, max = 50))]` (`i32`)
@@ -19,17 +30,17 @@
 //! - `#[reelback(quat62)]` (`u64`)
 //! - `#[reelback(dyadic_i64(frac_bits = 10, cell_bits = 16, cell_min = -1024, cell_max = 1024))]` (`i64`)
 //! - `#[reelback(sim_f32)]` (`f32`)
-//! - `#[reelback(entity_ref)]` (`u64`)
+//! - `#[reelback(entity_ref)]` (`u64`, `NonZeroU64` or any `ReplicatedEntityId` wrapper)
 //! - `#[reelback(interned_id(bits = 16))]` (`u32`)
 //! - `#[reelback(enum_u32)]` (see [`ReplicateEnum`]) or `#[reelback(enum_u32(max = LIMIT, tag = "mode.v1"))]`
 //!   for a `Copy + Into<u32> + TryFrom<u32>` type with a custom wire mapping.
 //! - Optional modifiers: `name = "wire_field"`, `view = "public" | "interpolated" | "predicted" | "owner" | "all"`,
-//!   `residual_bits = 8` (`2..=24`, only on `enum_u32`, `bounded_u32`, `bounded_i32`, `unit_i16`, or `dyadic_i64`).
+//!   `residual_bits = 8` (`2..=24`, only on `enum_u32`, `bounded_u32`, `bounded_i32`, `unit_i16`, `dyadic_i64` or quantized vectors).
 //!
 //! Manual mappings must bump their tag whenever wire assignments change.
 //! Bare `#[reelback(enum_u32)]` hashes `ReplicatedEnum::TAG` into `SchemaFingerprint`.
 //!
-//! Any codec can be used on `[T; N]` (literal length 1..=64) or `Option<T>`. Arrays expand
+//! Any scalar codec can be used on `[T; N]` (literal length 1..=64) or `Option<T>`. Arrays expand
 //! to fields named `name_0` through `name_{N-1}`. Options expand to `name_present` and
 //! `name_value`. Absent payloads are zeroed and take no wire bits.
 //! Views default to all and can be combined, e.g. `view = "predicted | owner"`.
@@ -85,6 +96,7 @@
 
 use proc_macro::TokenStream;
 use syn::{DeriveInput, Expr, Ident, parse_macro_input};
+mod adapters;
 mod attr;
 mod codegen;
 use codegen::expand_replicate;
@@ -128,6 +140,48 @@ pub fn derive_replicate_enum(input: TokenStream) -> TokenStream {
 const MAX_SCHEMA_FIELDS: usize = 64;
 
 /// Derives `reelback_wire::ReplicateShadow` for a named struct with `#[reelback(...)]` annotations.
+///
+/// Local fields cannot carry wire metadata.
+/// ```compile_fail
+/// #[derive(reelback_derive::Replicate)]
+/// struct Local { #[reelback(skip, view = "owner")] cache: String }
+/// ```
+///
+/// A rotation uses four XYZW values.
+/// ```compile_fail
+/// #[derive(reelback_derive::Replicate)]
+/// struct Rotation { #[reelback(quat)] rot: [f32; 3] }
+/// ```
+///
+/// Fixed vectors require a nonempty range.
+/// ```compile_fail
+/// #[derive(reelback_derive::Replicate)]
+/// struct Speed { #[reelback(fixed_vec2, min=5, max=5, bits=8)] v: [f32; 2] }
+/// ```
+///
+/// Count expanded axes against the 64-field mask.
+/// ```compile_fail
+/// #[derive(reelback_derive::Replicate)]
+/// struct Oversized {
+///     #[reelback(bool)] flags: [bool; 62],
+///     #[reelback(dyadic_vec3, frac_bits=8)] pos: [f64; 3],
+/// }
+/// ```
+///
+/// Wrappers must implement the entity reference conversion trait.
+/// ```compile_fail,E0277
+/// #[derive(Clone, Copy)]
+/// struct NetId(u64);
+/// #[derive(reelback_derive::Replicate)]
+/// struct Link { #[reelback(entity_ref)] parent: Option<NetId> }
+/// ```
+///
+/// Select one wire path.
+/// ```compile_fail
+/// #[derive(reelback_derive::Replicate)]
+/// #[reelback(facade, crate_path = "::reelback_wire")]
+/// struct Duplicate { #[reelback(bool)] flag: bool }
+/// ```
 #[proc_macro_derive(Replicate, attributes(reelback))]
 pub fn derive_replicate(input: TokenStream) -> TokenStream {
     let ast = parse_macro_input!(input as DeriveInput);
@@ -152,6 +206,17 @@ enum ParsedFieldKind {
         max: Box<Expr>,
     },
     UnitI16,
+    Quat,
+    DyadicVec {
+        len: usize,
+        frac_bits: u8,
+    },
+    FixedVec {
+        len: usize,
+        min: f32,
+        max: f32,
+        bits: u8,
+    },
     Quat32,
     Quat62,
     DyadicI64 {
@@ -176,6 +241,8 @@ impl ParsedFieldKind {
                 | Self::BoundedI32 { .. }
                 | Self::UnitI16
                 | Self::DyadicI64 { .. }
+                | Self::FixedVec { .. }
+                | Self::DyadicVec { .. }
         )
     }
 }
@@ -193,6 +260,54 @@ struct ParsedField<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn adapter_errors_identify_the_invalid_field_contract() {
+        for (fields, expected) in [
+            ("#[reelback(skip, id=1)] a: u32", "skip cannot be combined"),
+            (
+                "#[reelback(bits=8, skip)] a: u32",
+                "skip cannot be combined",
+            ),
+            (
+                "#[reelback(bool)] #[reelback(skip)] a: bool",
+                "skip cannot be combined",
+            ),
+            ("#[reelback(quat)] a: [f64; 4]", "expected [f32; 4]"),
+            (
+                "#[reelback(fixed_vec3,min=0,max=1,bits=25)] a: [f32; 3]",
+                "bits in 1..=24",
+            ),
+            (
+                "#[reelback(fixed_vec3,min=0,max=1,bits=8)] a: [f32; 2]",
+                "expected [f32; 3]",
+            ),
+            (
+                "#[reelback(dyadic_vec3,frac_bits=25)] a: [f64; 3]",
+                "frac_bits in 0..=24",
+            ),
+            (
+                "#[reelback(dyadic_vec3)] a: [f64; 3]",
+                "frac_bits in 0..=24",
+            ),
+            (
+                "#[reelback(dyadic_vec3,frac_bits=8)] a: [f64; 3], #[reelback(bool)] a_2: bool",
+                "duplicate expanded field",
+            ),
+            (
+                "#[reelback(bool)] a: [bool;62], #[reelback(dyadic_vec3,frac_bits=8)] v: [f64;3]",
+                "at most 64 fields",
+            ),
+        ] {
+            let input = format!("struct Invalid {{ {fields} }}");
+            let ast = syn::parse_str(&input).unwrap();
+            let err = expand_replicate(&ast).unwrap_err();
+            assert!(
+                err.to_string().contains(expected),
+                "{fields} produced {err}"
+            );
+        }
+    }
 
     #[test]
     fn rejects_expanded_name_collisions() {

@@ -4,7 +4,16 @@ use quote::{format_ident, quote};
 use syn::Path;
 pub(super) fn expand_replicate(ast: &DeriveInput) -> syn::Result<TokenStream2> {
     let struct_ident = &ast.ident;
-    let (schema_name, schema_version, wire_crate, parsed_fields) = attr::parse(ast)?;
+    let attr::Component {
+        name: schema_name,
+        version: schema_version,
+        wire: wire_crate,
+        id,
+        fields: parsed_fields,
+        skipped,
+    } = attr::parse(ast)?;
+    let assign_id =
+        id.map(|id| quote!(.map(|__reelback_schema| __reelback_schema.with_id(#wire_crate::ComponentId(#id)))));
     let mut desc_tokens = Vec::new();
     let mut const_asserts = Vec::new();
     let mut encode_stmts = Vec::with_capacity(parsed_fields.len());
@@ -13,6 +22,13 @@ pub(super) fn expand_replicate(ast: &DeriveInput) -> syn::Result<TokenStream2> {
     let mut apply_commit_stmts = Vec::with_capacity(parsed_fields.len());
     let mut field_inits = Vec::with_capacity(parsed_fields.len());
 
+    for (ident, default) in skipped {
+        let init = match default {
+            Some(expr) => quote!(#expr),
+            None => quote!(::core::default::Default::default()),
+        };
+        field_inits.push(quote!(#ident: #init));
+    }
     let mut names = std::collections::BTreeSet::new();
     let mut word_cursor: usize = 0;
     // Mixed-site hygiene covers locals, but bare patterns also resolve module
@@ -87,7 +103,7 @@ pub(super) fn expand_replicate(ast: &DeriveInput) -> syn::Result<TokenStream2> {
                     #( #const_asserts )*
                     #wire_crate::ComponentSchema::new(
                         #schema_name, #schema_version, const { &[ #( #desc_tokens ),* ] }
-                    )
+                    ) #assign_id
                 }
 
                 fn word_count() -> ::core::result::Result<::core::primitive::usize, #wire_crate::EncodeError> {
@@ -162,7 +178,41 @@ impl ParsedField<'_> {
             ParsedFieldKind::Quat32 => ("quat32", 1, quote!(Quat32), quote!()),
             ParsedFieldKind::Quat62 => ("quat62", 2, quote!(Quat62), quote!()),
             ParsedFieldKind::SimF32 => ("sim_f32", 1, quote!(SimF32), quote!()),
-            ParsedFieldKind::EntityRef => ("entity_ref", 2, quote!(EntityRef), quote!()),
+            ParsedFieldKind::EntityRef => {
+                value =
+                    quote!(<#value_type as #wire_crate::ReplicatedEntityId>::to_wire_u64(#binding));
+                ("entity_ref", 2, quote!(EntityRef), quote!())
+            }
+            ParsedFieldKind::Quat => {
+                value = quote!(#wire_crate::pack_quat_smallest_three(#binding)?);
+                ("quat32", 1, quote!(Quat32), quote!())
+            }
+            ParsedFieldKind::FixedVec { min, max, bits, .. } => {
+                let last = (1u32 << bits) - 1;
+                value = quote!(#wire_crate::quant::quantize_fixed(#binding,#min,#max,#bits)?);
+                (
+                    "bounded_u32",
+                    1,
+                    quote!(BoundedU32 {min:0,max:#last}),
+                    quote!(,0,#last),
+                )
+            }
+            ParsedFieldKind::DyadicVec { frac_bits, .. } => {
+                // A signed 32-bit cell plus 22 local bits stays exactly representable in f64.
+                let config = quote!(#wire_crate::DyadicAxisConfig {
+                    frac_bits: #frac_bits,
+                    cell_bits: 22,
+                    cell_min: ::core::primitive::i32::MIN,
+                    cell_max: ::core::primitive::i32::MAX,
+                });
+                value = quote!(#wire_crate::q_abs_from_f64(#binding,#frac_bits)?);
+                (
+                    "dyadic_i64",
+                    2,
+                    quote!(DyadicI64(#config)),
+                    quote!(,#config),
+                )
+            }
             ParsedFieldKind::InternedId { bits } => (
                 "interned_id",
                 1,
@@ -225,6 +275,16 @@ impl ParsedField<'_> {
             }
             ParsedFieldKind::EnumU32 { .. } => {
                 quote!(<#value_type as ::core::convert::TryFrom<::core::primitive::u32>>::try_from(#raw).map_err(|_|#wire_crate::DecodeError::ValueOutOfRange)?)
+            }
+            ParsedFieldKind::EntityRef => {
+                quote!(<#value_type as #wire_crate::ReplicatedEntityId>::from_wire_u64(#raw)?)
+            }
+            ParsedFieldKind::Quat => quote!(#wire_crate::unpack_quat_smallest_three(#raw)?),
+            ParsedFieldKind::FixedVec { min, max, bits, .. } => {
+                quote!(#wire_crate::quant::dequantize_fixed(#raw,#min,#max,#bits)?)
+            }
+            ParsedFieldKind::DyadicVec { frac_bits, .. } => {
+                quote!(#wire_crate::q_abs_to_f64(#raw,#frac_bits).map_err(|_| #wire_crate::DecodeError::SchemaMismatch)?)
             }
             _ => raw,
         };

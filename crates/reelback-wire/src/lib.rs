@@ -87,20 +87,29 @@ mod bytes;
 pub use bytes::ByteReader;
 pub mod bits;
 pub mod error;
+#[cfg(feature = "alloc")]
+pub mod manifest;
 pub mod quant;
 pub mod schema;
 
 pub use bits::{BitReader, BitWriter, bits_required_u32};
 pub use error::{BudgetTracker, DecodeBudget, DecodeError, EncodeError};
+#[cfg(feature = "alloc")]
+pub use manifest::{
+    ManifestComponent, ManifestEvent, ManifestLayout, ManifestMismatch, ProtocolManifest,
+    SchemaError,
+};
 pub use quant::{
     CellCoord, DyadicAxisConfig, SUBNORMAL_FLUSH_THRESHOLD_F32, decode_sim_f32, dyadic_residual,
-    encode_sim_f32, join_cell, q_abs_from_f64, q_abs_to_f64, split_cell,
-    validate_quat_smallest_three_u32, validate_quat_smallest_three_u64, validate_unit_i16,
+    encode_sim_f32, join_cell, pack_quat_smallest_three, q_abs_from_f64, q_abs_to_f64, split_cell,
+    unpack_quat_smallest_three, validate_quat_smallest_three_u32, validate_quat_smallest_three_u64,
+    validate_unit_i16,
 };
 pub use schema::{
-    ComponentId, ComponentSchema, DecodedComponent, FieldBitStats, FieldDesc, FieldKind,
-    ReplicateShadow, ReplicatedEnum, SchemaFingerprint, StateEncoding, TypedComponent,
-    ValidatedWords, ViewMask, diff_component_words, mask_unused_high_bits, shadow_codec,
+    ComponentId, ComponentProjection, ComponentSchema, DecodedComponent, FieldBitStats, FieldDesc,
+    FieldKind, ReplicateShadow, ReplicatedEntityId, ReplicatedEnum, SchemaFingerprint,
+    StateEncoding, TypedComponent, ValidatedWords, ViewMask, diff_component_words,
+    mask_unused_high_bits, shadow_codec,
 };
 #[cfg(feature = "alloc")]
 pub use schema::{SchemaTable, ValidatedWordArena, ValidatedWordSlab};

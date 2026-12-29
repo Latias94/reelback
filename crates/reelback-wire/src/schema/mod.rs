@@ -7,12 +7,14 @@
 use crate::{DecodeError, DyadicAxisConfig, EncodeError, bits_required_u32};
 mod codec;
 mod profile;
+mod projection;
 mod shadow;
 pub mod shadow_codec;
 #[cfg(feature = "alloc")]
 mod table;
 pub use codec::DecodedComponent;
 pub use profile::FieldBitStats;
+pub use projection::ComponentProjection;
 pub use shadow::*;
 #[cfg(feature = "alloc")]
 pub use table::SchemaTable;
@@ -20,7 +22,7 @@ pub use table::SchemaTable;
 /// Maximum number of logical fields per component schema (backed by a `u64` change/view bitmask).
 pub const MAX_FIELDS_PER_SCHEMA: usize = 64;
 
-/// Stable 64-bit component protocol identifier derived from BLAKE3 domain-separated schema hashing.
+/// Stable 64-bit component protocol identifier, derived from the schema hash by default.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ComponentId(pub u64);
 
@@ -403,6 +405,14 @@ impl ComponentSchema {
         self.fields_for_view(view).count_ones() as usize == self.fields().len()
     }
 
+    /// Assigns an application-managed protocol ID. The schema fingerprint still describes
+    /// the entire layout. Tables reject conflicting layouts registered under the same ID.
+    #[must_use]
+    pub const fn with_id(mut self, id: ComponentId) -> Self {
+        self.id = id;
+        self
+    }
+
     /// Builds and validates a schema descriptor, computing its deterministic BLAKE3 fingerprint.
     pub fn new(
         name: &'static str,
@@ -533,7 +543,7 @@ impl ComponentSchema {
         self.version
     }
 
-    /// Deterministic 64-bit component ID (truncated BLAKE3 fingerprint).
+    /// Protocol ID, defaulting to the first 64 bits of the BLAKE3 fingerprint.
     #[inline]
     #[must_use]
     pub const fn id(&self) -> ComponentId {
