@@ -55,7 +55,11 @@ fn priority_accumulator_prevents_starvation_dedups_and_handles_oversized_and_wou
                     tick: CompletedTick(tick),
                     mtu: 320,
                     pack_budget_bytes: 320,
-                    policy: &|_, _| (0, 1),
+                    policy: &|_, _| reelback_core::SendPolicy {
+                        packing_group: reelback_core::PackingGroupId(0),
+                        min_interval_ticks: 1,
+                        ..Default::default()
+                    },
                 },
                 &mut datagram_buf,
             )
@@ -134,7 +138,11 @@ fn priority_accumulator_prevents_starvation_dedups_and_handles_oversized_and_wou
                 tick: CompletedTick(31),
                 mtu: 64,
                 pack_budget_bytes: 64,
-                policy: &|_, _| (0, 1),
+                policy: &|_, _| reelback_core::SendPolicy {
+                    packing_group: reelback_core::PackingGroupId(0),
+                    min_interval_ticks: 1,
+                    ..Default::default()
+                },
             },
             &mut tiny_buf,
         )
@@ -162,7 +170,11 @@ fn priority_accumulator_prevents_starvation_dedups_and_handles_oversized_and_wou
                 tick: CompletedTick(31),
                 mtu: 320,
                 pack_budget_bytes: 320,
-                policy: &|_, _| (0, 1),
+                policy: &|_, _| reelback_core::SendPolicy {
+                    packing_group: reelback_core::PackingGroupId(0),
+                    min_interval_ticks: 1,
+                    ..Default::default()
+                },
             },
             &mut datagram_buf,
         )
@@ -222,7 +234,11 @@ fn priority_accumulator_prevents_starvation_dedups_and_handles_oversized_and_wou
                 tick: CompletedTick(32),
                 mtu: 320,
                 pack_budget_bytes: 320,
-                policy: &|_, _| (0, 1),
+                policy: &|_, _| reelback_core::SendPolicy {
+                    packing_group: reelback_core::PackingGroupId(0),
+                    min_interval_ticks: 1,
+                    ..Default::default()
+                },
             },
             &mut datagram_buf,
         )
@@ -281,8 +297,9 @@ fn scoped_entities_ack_lifecycle_rejects_stale_acks_and_prevents_ghosts() {
     let gen1 = match cmds[0] {
         ScopeLifecycleCmd::Spawn {
             entity: e,
-            spawn_gen,
+            stamp: crate::LifecycleStamp { spawn_gen, .. },
             view,
+            ..
         } => {
             assert_eq!(e, e1);
             assert_eq!(view, ViewMask::PUBLIC);
@@ -639,7 +656,11 @@ fn audit_p2_packer_binding_tiebreak_view_dedup_lifecycle_fairness_and_poll_budge
                 tick: CompletedTick(1),
                 mtu: 256,
                 pack_budget_bytes: 256,
-                policy: &|_, _| (0, 1),
+                policy: &|_, _| reelback_core::SendPolicy {
+                    packing_group: reelback_core::PackingGroupId(0),
+                    min_interval_ticks: 1,
+                    ..Default::default()
+                },
             },
             &mut buf,
         )
@@ -658,7 +679,7 @@ fn audit_p2_packer_binding_tiebreak_view_dedup_lifecycle_fairness_and_poll_budge
             view: ViewMask::PUBLIC,
             base_relevance: 1000,
             spawn_gen: 1,
-        }],scoped:None,tick:CompletedTick(1),mtu:256,pack_budget_bytes:256,policy:&|_,_|(0,1)},
+        }],scoped:None,tick:CompletedTick(1),mtu:256,pack_budget_bytes:256,policy:&|_,_|reelback_core::SendPolicy{packing_group:reelback_core::PackingGroupId(0),min_interval_ticks:1,..Default::default()}},
         &mut buf,
     );
     assert!(err.is_err());
@@ -684,7 +705,11 @@ fn audit_p2_packer_binding_tiebreak_view_dedup_lifecycle_fairness_and_poll_budge
                 tick: CompletedTick(1),
                 mtu: 256,
                 pack_budget_bytes: 256,
-                policy: &|_, _| (0, 1),
+                policy: &|_, _| reelback_core::SendPolicy {
+                    packing_group: reelback_core::PackingGroupId(0),
+                    min_interval_ticks: 1,
+                    ..Default::default()
+                },
             },
             &mut buf,
         )
@@ -713,7 +738,11 @@ fn audit_p2_packer_binding_tiebreak_view_dedup_lifecycle_fairness_and_poll_budge
                 tick: CompletedTick(2),
                 mtu: 8,
                 pack_budget_bytes: 8,
-                policy: &|_, _| (0, 1),
+                policy: &|_, _| reelback_core::SendPolicy {
+                    packing_group: reelback_core::PackingGroupId(0),
+                    min_interval_ticks: 1,
+                    ..Default::default()
+                },
             },
             &mut tiny,
         )
@@ -739,7 +768,11 @@ fn audit_p2_packer_binding_tiebreak_view_dedup_lifecycle_fairness_and_poll_budge
                 tick: CompletedTick(2),
                 mtu: 8,
                 pack_budget_bytes: 8,
-                policy: &|_, _| (0, 1),
+                policy: &|_, _| reelback_core::SendPolicy {
+                    packing_group: reelback_core::PackingGroupId(0),
+                    min_interval_ticks: 1,
+                    ..Default::default()
+                },
             },
             &mut tiny,
         )
@@ -771,9 +804,31 @@ fn audit_p2_packer_binding_tiebreak_view_dedup_lifecycle_fairness_and_poll_budge
     ];
     let mut wins = [0u32; 2];
     for _ in 0..6 {
-        let ranked = sat_prio.accumulate_and_rank(&cands_sat);
-        let winner = ranked[0].entity;
-        sat_prio.mark_sent(winner, comp_id);
+        let mut fresh = PeerReplicationState::new(PeerId(1));
+        let summary = packer
+            .prepare(
+                crate::PackRequest {
+                    shadow: &shadow,
+                    schemas: &schemas,
+                    peer: &fresh,
+                    priority: &sat_prio,
+                    candidates: &cands_sat,
+                    scoped: None,
+                    tick: CompletedTick(1),
+                    mtu: 64,
+                    pack_budget_bytes: 64,
+                    policy: &|_, _| Default::default(),
+                },
+                &mut buf,
+            )
+            .unwrap();
+        assert_eq!(summary.record_count, 1);
+        packer.commit(&mut fresh, &mut sat_prio).unwrap();
+        let winner = if sat_prio.inspect(e1, comp_id) == Some((0, 0)) {
+            e1
+        } else {
+            e2
+        };
         if winner == e1 {
             wins[0] += 1;
         } else {
@@ -783,7 +838,7 @@ fn audit_p2_packer_binding_tiebreak_view_dedup_lifecycle_fairness_and_poll_budge
     assert_eq!(wins, [3, 3], "saturated candidates must alternate fairly");
 
     // P2-5: Disjoint duplicate views (OWNER vs PUBLIC) intersect to NONE in BOTH orders!
-    let mut disjoint_prio = PriorityAccumulator::new();
+    let disjoint_prio = PriorityAccumulator::new();
     for pair in [
         [
             PriorityCandidate {
@@ -819,7 +874,25 @@ fn audit_p2_packer_binding_tiebreak_view_dedup_lifecycle_fairness_and_poll_budge
         ],
     ] {
         assert!(
-            disjoint_prio.accumulate_and_rank(&pair).is_empty(),
+            packer
+                .prepare(
+                    crate::PackRequest {
+                        shadow: &shadow,
+                        schemas: &schemas,
+                        peer: &peer_a,
+                        priority: &disjoint_prio,
+                        candidates: &pair,
+                        scoped: None,
+                        tick: CompletedTick(1),
+                        mtu: 256,
+                        pack_budget_bytes: 256,
+                        policy: &|_, _| Default::default()
+                    },
+                    &mut buf
+                )
+                .unwrap()
+                .record_count
+                == 0,
             "disjoint duplicate views must collapse to empty regardless of input order"
         );
     }
@@ -969,7 +1042,11 @@ fn compact_authorization_precedes_intersection_and_slot_selection() {
                     tick: CompletedTick(1),
                     mtu: 512,
                     pack_budget_bytes: 512,
-                    policy: &|_, _| (0, 1),
+                    policy: &|_, _| reelback_core::SendPolicy {
+                        packing_group: reelback_core::PackingGroupId(0),
+                        min_interval_ticks: 1,
+                        ..Default::default()
+                    },
                 },
                 &mut [0; 512],
             )
@@ -1220,7 +1297,11 @@ fn older_batches_reject_future_words_and_full_fits_when_residual_does_not() {
                 tick: CompletedTick(1),
                 mtu: 41,
                 pack_budget_bytes: 41,
-                policy: &|_, _| (0, 1)
+                policy: &|_, _| reelback_core::SendPolicy {
+                    packing_group: reelback_core::PackingGroupId(0),
+                    min_interval_ticks: 1,
+                    ..Default::default()
+                }
             },
             &mut buf
         ),
@@ -1249,7 +1330,11 @@ fn older_batches_reject_future_words_and_full_fits_when_residual_does_not() {
                     tick: CompletedTick(tick),
                     mtu: 41,
                     pack_budget_bytes: 41,
-                    policy: &|_, _| (0, 1),
+                    policy: &|_, _| reelback_core::SendPolicy {
+                        packing_group: reelback_core::PackingGroupId(0),
+                        min_interval_ticks: 1,
+                        ..Default::default()
+                    },
                 },
                 &mut buf,
             )
@@ -1311,7 +1396,11 @@ fn compact_atomic_residuals_retry_as_two_full_records_in_28_bytes() {
                     tick,
                     mtu: 28,
                     pack_budget_bytes: 28,
-                    policy: &|_, _| (1, 1),
+                    policy: &|_, _| reelback_core::SendPolicy {
+                        packing_group: reelback_core::PackingGroupId(1),
+                        min_interval_ticks: 1,
+                        ..Default::default()
+                    },
                 },
                 &mut buf,
             )
@@ -1374,7 +1463,11 @@ fn mixed_inline_keys_keep_slot_siblings_compact_and_decode_atomically() {
                 tick: CompletedTick(1),
                 mtu: 256,
                 pack_budget_bytes: 256,
-                policy: &|_, _| (0, 1),
+                policy: &|_, _| reelback_core::SendPolicy {
+                    packing_group: reelback_core::PackingGroupId(0),
+                    min_interval_ticks: 1,
+                    ..Default::default()
+                },
             },
             &mut buf,
         )
@@ -1439,7 +1532,11 @@ fn fence_credit_is_local_even_with_more_than_64_atomic_groups() {
                 tick: CompletedTick(1),
                 mtu: 256,
                 pack_budget_bytes: 0,
-                policy: &|_, _| (0, 1),
+                policy: &|_, _| reelback_core::SendPolicy {
+                    packing_group: reelback_core::PackingGroupId(0),
+                    min_interval_ticks: 1,
+                    ..Default::default()
+                },
             },
             &mut bytes,
         )
@@ -1464,7 +1561,10 @@ fn fence_credit_is_local_even_with_more_than_64_atomic_groups() {
         }
     }
     // Every pair needs more than 64 bytes. The unrelated, high-priority delta fits on its own.
-    let policy = |key: EntityKey, _| ((key.network_id.get() / 2) as u32, 1);
+    let policy = |key: EntityKey, _| crate::SendPolicy {
+        packing_group: crate::PackingGroupId((key.network_id.get() / 2) as u32),
+        ..Default::default()
+    };
     let second = packer
         .prepare(
             reelback_core::PackRequest {
@@ -1499,7 +1599,11 @@ fn fence_credit_is_local_even_with_more_than_64_atomic_groups() {
                 tick: CompletedTick(3),
                 mtu: 256,
                 pack_budget_bytes: 0,
-                policy: &|_, _| (1, 1),
+                policy: &|_, _| reelback_core::SendPolicy {
+                    packing_group: reelback_core::PackingGroupId(1),
+                    min_interval_ticks: 1,
+                    ..Default::default()
+                },
             },
             &mut bytes,
         )

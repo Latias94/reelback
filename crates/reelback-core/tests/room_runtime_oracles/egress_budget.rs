@@ -353,7 +353,7 @@ fn mixed_priority_group_waits_together_then_flushes_on_sleep() {
     for key in [near, far] {
         room.server
             .entity_meta()
-            .set_entity_replication_group(key, 1);
+            .set_entity_packing_group(key, reelback_core::PackingGroupId(1));
     }
     room.step(1, 3);
     room.step(2, 3);
@@ -547,8 +547,12 @@ fn token_deficit_still_flushes_sleep_and_view_upgrade_with_atomic_group() {
     );
     let a = entity(1, 0);
     let b = entity(2, 0);
-    room.server.entity_meta().set_entity_replication_group(a, 7);
-    room.server.entity_meta().set_entity_replication_group(b, 7);
+    room.server
+        .entity_meta()
+        .set_entity_packing_group(a, reelback_core::PackingGroupId(7));
+    room.server
+        .entity_meta()
+        .set_entity_packing_group(b, reelback_core::PackingGroupId(7));
     // Spawn & establish initial baselines, consuming tokens into deficit.
     room.step(1, 10);
     room.step(2, 10);

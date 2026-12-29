@@ -739,7 +739,11 @@ fn server_and_client_room_guard_same_rev_full_view_merge_despawn_ghost_and_relia
                 tick: CompletedTick(11),
                 mtu: 512,
                 pack_budget_bytes: 512,
-                policy: &|_, _| (0, 1),
+                policy: &|_, _| reelback_core::SendPolicy {
+                    packing_group: reelback_core::PackingGroupId(0),
+                    min_interval_ticks: 1,
+                    ..Default::default()
+                },
             },
             &mut dgram_narrow,
         )
@@ -766,7 +770,11 @@ fn server_and_client_room_guard_same_rev_full_view_merge_despawn_ghost_and_relia
                 tick: CompletedTick(11),
                 mtu: 512,
                 pack_budget_bytes: 512,
-                policy: &|_, _| (0, 1),
+                policy: &|_, _| reelback_core::SendPolicy {
+                    packing_group: reelback_core::PackingGroupId(0),
+                    min_interval_ticks: 1,
+                    ..Default::default()
+                },
             },
             &mut dgram_wide,
         )
@@ -848,7 +856,11 @@ fn server_and_client_room_guard_same_rev_full_view_merge_despawn_ghost_and_relia
                 tick: CompletedTick(10),
                 mtu: 512,
                 pack_budget_bytes: 512,
-                policy: &|_, _| (0, 1),
+                policy: &|_, _| reelback_core::SendPolicy {
+                    packing_group: reelback_core::PackingGroupId(0),
+                    min_interval_ticks: 1,
+                    ..Default::default()
+                },
             },
             &mut dgram_pred,
         )
@@ -891,7 +903,11 @@ fn server_and_client_room_guard_same_rev_full_view_merge_despawn_ghost_and_relia
                 tick: CompletedTick(10),
                 mtu: 512,
                 pack_budget_bytes: 512,
-                policy: &|_, _| (0, 1),
+                policy: &|_, _| reelback_core::SendPolicy {
+                    packing_group: reelback_core::PackingGroupId(0),
+                    min_interval_ticks: 1,
+                    ..Default::default()
+                },
             },
             &mut d1,
         )
@@ -947,7 +963,11 @@ fn server_and_client_room_guard_same_rev_full_view_merge_despawn_ghost_and_relia
                 tick: CompletedTick(11),
                 mtu: 512,
                 pack_budget_bytes: 512,
-                policy: &|_, _| (0, 1),
+                policy: &|_, _| reelback_core::SendPolicy {
+                    packing_group: reelback_core::PackingGroupId(0),
+                    min_interval_ticks: 1,
+                    ..Default::default()
+                },
             },
             &mut d_owner,
         )
@@ -974,7 +994,11 @@ fn server_and_client_room_guard_same_rev_full_view_merge_despawn_ghost_and_relia
                 tick: CompletedTick(11),
                 mtu: 512,
                 pack_budget_bytes: 512,
-                policy: &|_, _| (0, 1),
+                policy: &|_, _| reelback_core::SendPolicy {
+                    packing_group: reelback_core::PackingGroupId(0),
+                    min_interval_ticks: 1,
+                    ..Default::default()
+                },
             },
             &mut d_pred,
         )
@@ -1059,7 +1083,11 @@ fn server_and_client_room_guard_same_rev_full_view_merge_despawn_ghost_and_relia
                 tick: CompletedTick(12),
                 mtu: 512,
                 pack_budget_bytes: 512,
-                policy: &|_, _| (0, 1),
+                policy: &|_, _| reelback_core::SendPolicy {
+                    packing_group: reelback_core::PackingGroupId(0),
+                    min_interval_ticks: 1,
+                    ..Default::default()
+                },
             },
             &mut d_wrong_gen,
         )
@@ -1165,7 +1193,11 @@ fn audit_p1_same_rev_narrow_full_lost_ack_post_evict_batch_watermark_and_zero_ge
                 tick: CompletedTick(2),
                 mtu: 512,
                 pack_budget_bytes: 512,
-                policy: &|_, _| (0, 1),
+                policy: &|_, _| reelback_core::SendPolicy {
+                    packing_group: reelback_core::PackingGroupId(0),
+                    min_interval_ticks: 1,
+                    ..Default::default()
+                },
             },
             &mut buf_a,
         )
@@ -1192,7 +1224,11 @@ fn audit_p1_same_rev_narrow_full_lost_ack_post_evict_batch_watermark_and_zero_ge
                 tick: CompletedTick(2),
                 mtu: 512,
                 pack_budget_bytes: 512,
-                policy: &|_, _| (0, 1),
+                policy: &|_, _| reelback_core::SendPolicy {
+                    packing_group: reelback_core::PackingGroupId(0),
+                    min_interval_ticks: 1,
+                    ..Default::default()
+                },
             },
             &mut buf_b,
         )
@@ -1265,7 +1301,11 @@ fn audit_p1_same_rev_narrow_full_lost_ack_post_evict_batch_watermark_and_zero_ge
                 tick: CompletedTick(3),
                 mtu: 512,
                 pack_budget_bytes: 512,
-                policy: &|_, _| (0, 1),
+                policy: &|_, _| reelback_core::SendPolicy {
+                    packing_group: reelback_core::PackingGroupId(0),
+                    min_interval_ticks: 1,
+                    ..Default::default()
+                },
             },
             &mut buf_res,
         )
@@ -1361,7 +1401,11 @@ fn audit_p1_same_rev_narrow_full_lost_ack_post_evict_batch_watermark_and_zero_ge
                 tick: CompletedTick(3),
                 mtu: 512,
                 pack_budget_bytes: 512,
-                policy: &|_, _| (0, 1),
+                policy: &|_, _| reelback_core::SendPolicy {
+                    packing_group: reelback_core::PackingGroupId(0),
+                    min_interval_ticks: 1,
+                    ..Default::default()
+                },
             },
             &mut buf_old,
         )
@@ -1423,7 +1467,11 @@ fn audit_p1_same_rev_narrow_full_lost_ack_post_evict_batch_watermark_and_zero_ge
                 tick: CompletedTick(4),
                 mtu: 512,
                 pack_budget_bytes: 512,
-                policy: &|_, _| (0, 1),
+                policy: &|_, _| reelback_core::SendPolicy {
+                    packing_group: reelback_core::PackingGroupId(0),
+                    min_interval_ticks: 1,
+                    ..Default::default()
+                },
             },
             &mut buf_zero_gen,
         )
@@ -1502,7 +1550,11 @@ fn audit_p1_missing_baseline_malformed_delta_atomicity_and_header_gates() {
                 tick: CompletedTick(1),
                 mtu: 512,
                 pack_budget_bytes: 512,
-                policy: &|_, _| (0, 1),
+                policy: &|_, _| reelback_core::SendPolicy {
+                    packing_group: reelback_core::PackingGroupId(0),
+                    min_interval_ticks: 1,
+                    ..Default::default()
+                },
             },
             &mut tmp,
         )
@@ -1553,7 +1605,11 @@ fn audit_p1_missing_baseline_malformed_delta_atomicity_and_header_gates() {
                 tick: CompletedTick(2),
                 mtu: 512,
                 pack_budget_bytes: 512,
-                policy: &|_, _| (0, 1),
+                policy: &|_, _| reelback_core::SendPolicy {
+                    packing_group: reelback_core::PackingGroupId(0),
+                    min_interval_ticks: 1,
+                    ..Default::default()
+                },
             },
             &mut batch_buf,
         )
@@ -2300,7 +2356,13 @@ fn server_room_poll_flushes_ack_rejects_server_peer_id_and_fails_closed_on_fatal
             .borrow()
             .iter()
             .any(|(_, m)| m.lane == Lane::ReliableOrdered
-                && m.payload == [WIRE_TAG_SERVER_IN_GAME_ACK, 2, 2, 32])
+                && m.payload
+                    == [
+                        WIRE_TAG_SERVER_IN_GAME_ACK,
+                        crate::ROOM_PROTOCOL_VERSION,
+                        2,
+                        32
+                    ])
     );
     assert!(
         shared_flushed
@@ -2379,7 +2441,13 @@ fn client_room_hardens_early_bulk_app_msg_unsolicited_ack_mtu_pause_and_scope_ac
             session: sid,
             lane: Lane::ReliableOrdered,
             received_at: Timestamp::from_millis(1),
-            payload: vec![WIRE_TAG_SERVER_IN_GAME_ACK, 2, 2, 32].into(),
+            payload: vec![
+                WIRE_TAG_SERVER_IN_GAME_ACK,
+                crate::ROOM_PROTOCOL_VERSION,
+                2,
+                32,
+            ]
+            .into(),
         }));
 
     let mut client = ClientRoom::new(drv, schemas, ClientRoomConfig::default());
@@ -2422,7 +2490,13 @@ fn client_room_hardens_early_bulk_app_msg_unsolicited_ack_mtu_pause_and_scope_ac
             session: sid,
             lane: Lane::ReliableOrdered,
             received_at: Timestamp::from_millis(3),
-            payload: vec![WIRE_TAG_SERVER_IN_GAME_ACK, 2, 2, 32].into(),
+            payload: vec![
+                WIRE_TAG_SERVER_IN_GAME_ACK,
+                crate::ROOM_PROTOCOL_VERSION,
+                2,
+                32,
+            ]
+            .into(),
         }));
     c_evs.clear();
     let _ = client.poll(Timestamp::from_millis(3), PollBudget::default(), &mut c_evs);
@@ -2505,8 +2579,9 @@ fn client_room_hardens_early_bulk_app_msg_unsolicited_ack_mtu_pause_and_scope_ac
             batch.extend_from_slice(&i.to_le_bytes()); // network_id
             batch.extend_from_slice(&0u32.to_le_bytes()); // incarnation
             batch.extend_from_slice(&1u64.to_le_bytes()); // spawn_gen
+            batch.extend([0; 12]);
             batch.push(ViewMask::PUBLIC.bits());
-            batch.extend_from_slice(&[0, 0, 0]); // no compact slot
+            batch.extend_from_slice(&[0, 0, 0, 0]); // no compact slot
         }
         batch.clone()
     };
@@ -2617,7 +2692,11 @@ fn compact_session_entity_slot_achieves_high_density_and_rejects_stale_gen_and_b
                 tick: CompletedTick(1),
                 mtu: 1200,
                 pack_budget_bytes: 1200,
-                policy: &|_, _| (0, 1),
+                policy: &|_, _| reelback_core::SendPolicy {
+                    packing_group: reelback_core::PackingGroupId(0),
+                    min_interval_ticks: 1,
+                    ..Default::default()
+                },
             },
             &mut full_buf,
         )
@@ -2641,7 +2720,11 @@ fn compact_session_entity_slot_achieves_high_density_and_rejects_stale_gen_and_b
                 tick: CompletedTick(1),
                 mtu: 1200,
                 pack_budget_bytes: 1200,
-                policy: &|_, _| (0, 1),
+                policy: &|_, _| reelback_core::SendPolicy {
+                    packing_group: reelback_core::PackingGroupId(0),
+                    min_interval_ticks: 1,
+                    ..Default::default()
+                },
             },
             &mut compact_buf,
         )
@@ -2659,7 +2742,11 @@ fn compact_session_entity_slot_achieves_high_density_and_rejects_stale_gen_and_b
                 tick: CompletedTick(1),
                 mtu: 1200,
                 pack_budget_bytes: 1200,
-                policy: &|_, _| (0, 1),
+                policy: &|_, _| reelback_core::SendPolicy {
+                    packing_group: reelback_core::PackingGroupId(0),
+                    min_interval_ticks: 1,
+                    ..Default::default()
+                },
             },
             &mut compact_buf,
         )
@@ -2704,7 +2791,11 @@ fn compact_session_entity_slot_achieves_high_density_and_rejects_stale_gen_and_b
                 tick: CompletedTick(2),
                 mtu: 1200,
                 pack_budget_bytes: 1200,
-                policy: &|_, _| (0, 1),
+                policy: &|_, _| reelback_core::SendPolicy {
+                    packing_group: reelback_core::PackingGroupId(0),
+                    min_interval_ticks: 1,
+                    ..Default::default()
+                },
             },
             &mut compact_buf,
         )
@@ -2738,12 +2829,17 @@ fn compact_session_entity_slot_achieves_high_density_and_rejects_stale_gen_and_b
     impl StateBatchSink for CountingSink {
         fn load_baseline(
             &mut self,
-            _: EntityKey,
+            e: EntityKey,
             _: ComponentId,
             _: u64,
-            _: &mut Vec<u32>,
+            words: &mut Vec<u32>,
         ) -> bool {
-            false
+            words.extend(pack_words(
+                [e.network_id.get() as f64 * 0.25, 1., 0.],
+                100,
+                10,
+            ));
+            true
         }
         fn on_record(&mut self, _: reelback_core::DecodedRecord<'_>) -> RecordApplyOutcome {
             self.seen += 1;
@@ -2961,7 +3057,13 @@ fn mode_b_redundant_input_bundle_recovers_dropped_frames_dedups_and_drives_clock
             session: sid,
             lane: Lane::ReliableOrdered,
             received_at: t0,
-            payload: vec![WIRE_TAG_SERVER_IN_GAME_ACK, 2, 2, 32].into(),
+            payload: vec![
+                WIRE_TAG_SERVER_IN_GAME_ACK,
+                crate::ROOM_PROTOCOL_VERSION,
+                2,
+                32,
+            ]
+            .into(),
         }));
     let _ = ws_client.poll(t0, PollBudget::default(), &mut c_evs);
     ws_client.driver_mut().staged_outbound.clear();
@@ -3133,7 +3235,12 @@ fn lifecycle_burst_coalesces_blocked_acks_and_fences_old_lane_zero() {
     client.signal_in_game().unwrap();
     client.driver_mut().inbound.push_back(inbound(
         Lane::ReliableOrdered,
-        vec![WIRE_TAG_SERVER_IN_GAME_ACK, 2, 2, 32],
+        vec![
+            WIRE_TAG_SERVER_IN_GAME_ACK,
+            crate::ROOM_PROTOCOL_VERSION,
+            2,
+            32,
+        ],
     ));
     poll(&mut client);
     client.driver_mut().flushed_outbound.clear();
@@ -3144,8 +3251,11 @@ fn lifecycle_burst_coalesces_blocked_acks_and_fences_old_lane_zero() {
         batch.extend(7u64.to_le_bytes());
         batch.extend(0u32.to_le_bytes());
         batch.extend(generation.to_le_bytes());
+        batch.extend([0; 12]);
         if kind == 0 {
-            batch.extend([ViewMask::PUBLIC.bits(), 0, 0, 0]);
+            batch.extend([ViewMask::PUBLIC.bits(), 0, 0, 0, 0]);
+        } else {
+            batch.push(0);
         }
     }
     client
@@ -3183,7 +3293,11 @@ fn lifecycle_burst_coalesces_blocked_acks_and_fences_old_lane_zero() {
                 tick: CompletedTick(1),
                 mtu: 512,
                 pack_budget_bytes: 512,
-                policy: &|_, _| (0, 1),
+                policy: &|_, _| reelback_core::SendPolicy {
+                    packing_group: reelback_core::PackingGroupId(0),
+                    min_interval_ticks: 1,
+                    ..Default::default()
+                },
             },
             &mut bytes,
         )
@@ -3196,9 +3310,20 @@ fn lifecycle_burst_coalesces_blocked_acks_and_fences_old_lane_zero() {
     assert!(matches!(
         events.as_slice(),
         [
-            ClientRoomEvent::EntitySpawned { spawn_gen: 1, .. },
-            ClientRoomEvent::EntityDespawned { spawn_gen: 1, .. },
-            ClientRoomEvent::EntitySpawned { spawn_gen: 2, .. }
+            ClientRoomEvent::EntitySpawned {
+                stamp: crate::LifecycleStamp { spawn_gen: 1, .. },
+                ..
+            },
+            ClientRoomEvent::EntityReady { .. },
+            ClientRoomEvent::EntityDespawned {
+                stamp: crate::LifecycleStamp { spawn_gen: 1, .. },
+                ..
+            },
+            ClientRoomEvent::EntitySpawned {
+                stamp: crate::LifecycleStamp { spawn_gen: 2, .. },
+                ..
+            },
+            ClientRoomEvent::EntityReady { .. }
         ]
     ));
     assert!(client.is_entity_spawned(key));

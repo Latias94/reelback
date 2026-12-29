@@ -291,7 +291,11 @@ impl Sender {
                     tick: CompletedTick(tick),
                     mtu: 256,
                     pack_budget_bytes: 256,
-                    policy: &|_, _| (0, 1),
+                    policy: &|_, _| reelback_core::SendPolicy {
+                        packing_group: reelback_core::PackingGroupId(0),
+                        min_interval_ticks: 1,
+                        ..Default::default()
+                    },
                 },
                 &mut buf,
             )
@@ -403,7 +407,11 @@ fn dots_mixed_rate_group_waits_as_one_and_flushes_for_sleep() {
                     tick,
                     mtu: 512,
                     pack_budget_bytes: 512,
-                    policy: &|_, _| (1, 1),
+                    policy: &|_, _| reelback_core::SendPolicy {
+                        packing_group: reelback_core::PackingGroupId(1),
+                        min_interval_ticks: 1,
+                        ..Default::default()
+                    },
                 },
                 &mut out,
             )
@@ -538,7 +546,6 @@ fn reentry_before_despawn_ack_keeps_phase_one_rates_and_resets_debt() {
                         Some(ScopedEntityPhase::PendingDespawn { .. })
                     ));
                     priority.set_min_send_interval(c.entity, component, 3);
-                    priority.accumulate_and_rank(&[c]);
                 }
                 5 => assert_eq!(priority.inspect(c.entity, component), Some((0, 0))),
                 9 => priority.set_min_send_interval(c.entity, component, 5),

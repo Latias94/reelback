@@ -59,3 +59,10 @@ pub const WIRE_TAG_ARENA_DIGEST: u8 = 0x63;
 pub const WIRE_TAG_ARENA_ACK_PING: u8 = 0x64;
 /// Mode A low-frequency frame clock and round-trip echo on the fast lane.
 pub const WIRE_TAG_ARENA_CLOCK_SYNC: u8 = 0x65;
+
+/// Causally fenced gameplay message on ReliableGameplay.
+pub const WIRE_TAG_GAMEPLAY_EVENT: u8 = 0x59;
+/// Cumulative component structural acknowledgment.
+pub const WIRE_TAG_COMPONENT_ACK: u8 = 0x5a;
+/// Scoped component edit carrying its minimum valid state revision.
+pub const WIRE_TAG_COMPONENT_EDIT: u8 = 0x5b;

@@ -4,14 +4,17 @@ use alloc::vec::Vec;
 
 use reelback_wire::{ByteReader, DecodeError, EncodeError, ViewMask};
 
+use super::{DeliveryDependency, GameplayEvent};
 use crate::identity::{EntityKey, NetworkEntityId, SessionEntitySlot};
-use crate::replication::ScopeLifecycleCmd;
 use crate::timeline::CompletedTick;
 use crate::transport::{FastAckMessage, Lane, OutboundMessage};
+use crate::{
+    ExitReason, LifecycleStamp, PeerId, PredictionKey, ScopeId, ScopeLifecycleCmd, SpawnLayoutId,
+};
 
 use super::{
     MAX_CLIENT_INPUT_PAYLOAD_BYTES, MAX_INPUT_BUNDLE_ENTRIES, MAX_SCOPE_RECORDS_PER_MSG,
-    SCOPE_BATCH_HEADER_BYTES, SCOPE_DESPAWN_OR_ACK_RECORD_BYTES, SCOPE_SPAWN_RECORD_BYTES,
+    SCOPE_ACK_RECORD_BYTES, SCOPE_BATCH_HEADER_BYTES, SCOPE_SPAWN_RECORD_BYTES,
     SERVER_INPUT_ACK_BYTES, WIRE_TAG_APP_MESSAGE, WIRE_TAG_CLIENT_INPUT_BUNDLE, WIRE_TAG_FAST_ACK,
     WIRE_TAG_SCOPE_ACK, WIRE_TAG_SCOPE_LIFECYCLE,
 };
@@ -37,46 +40,122 @@ pub(super) fn encode_tagged_fast_ack(ack: FastAckMessage) -> Result<OutboundMess
     Ok(OutboundMessage::fast_input(payload, None))
 }
 
+pub(super) fn lifecycle_record_bytes(cmd: ScopeLifecycleCmd) -> usize {
+    match cmd {
+        ScopeLifecycleCmd::Spawn {
+            layout,
+            prediction_key,
+            ..
+        } => {
+            SCOPE_SPAWN_RECORD_BYTES
+                + 2 * usize::from(layout.is_some())
+                + 14 * usize::from(prediction_key.is_some())
+        }
+        ScopeLifecycleCmd::Despawn { .. } => 34,
+        ScopeLifecycleCmd::InsertComponent { .. } => 42,
+        ScopeLifecycleCmd::RemoveComponent { .. } => 41,
+    }
+}
+const EDIT_HEADER: usize = 1 + 4 + 8;
+pub(super) fn component_edit_bytes(cmd: ScopeLifecycleCmd) -> usize {
+    EDIT_HEADER + SCOPE_BATCH_HEADER_BYTES + lifecycle_record_bytes(cmd)
+}
+pub(super) fn encode_component_edit(
+    scope: ScopeId,
+    min_rev: u64,
+    cmd: ScopeLifecycleCmd,
+) -> Vec<u8> {
+    let mut frame = Vec::with_capacity(component_edit_bytes(cmd));
+    frame.push(super::WIRE_TAG_COMPONENT_EDIT);
+    frame.extend(scope.0.to_le_bytes());
+    frame.extend(min_rev.to_le_bytes());
+    append_lifecycle(&mut frame, &[(cmd, None)]);
+    frame
+}
+pub(super) fn decode_component_edit(
+    payload: &[u8],
+    cmds: &mut Vec<(ScopeLifecycleCmd, Option<SessionEntitySlot>)>,
+) -> Result<(ScopeId, u64), DecodeError> {
+    let mut r = ByteReader::at(payload, 1)?;
+    let scope = ScopeId(r.read_u32_le()?);
+    let min_rev = r.read_u64_le()?;
+    decode_scope_lifecycle_batch_into(
+        payload
+            .get(EDIT_HEADER..)
+            .ok_or(DecodeError::UnexpectedEof)?,
+        cmds,
+    )?;
+    match cmds.as_slice() {
+        [(ScopeLifecycleCmd::InsertComponent { .. }, None)] if min_rev != 0 => Ok((scope, min_rev)),
+        [(ScopeLifecycleCmd::RemoveComponent { .. }, None)] if min_rev == 0 => Ok((scope, min_rev)),
+        _ => Err(DecodeError::SchemaMismatch),
+    }
+}
+
 pub(super) fn encode_scope_lifecycle_batch(
     cmds: &[(ScopeLifecycleCmd, Option<SessionEntitySlot>)],
 ) -> Result<Vec<u8>, EncodeError> {
     if cmds.len() > MAX_SCOPE_RECORDS_PER_MSG {
         return Err(EncodeError::BufferFull);
     }
-    let mut out =
-        Vec::with_capacity(SCOPE_BATCH_HEADER_BYTES + cmds.len() * SCOPE_SPAWN_RECORD_BYTES);
+    let mut out = Vec::with_capacity(
+        SCOPE_BATCH_HEADER_BYTES
+            + cmds
+                .iter()
+                .map(|(cmd, _)| lifecycle_record_bytes(*cmd))
+                .sum::<usize>(),
+    );
+    append_lifecycle(&mut out, cmds);
+    Ok(out)
+}
+fn append_lifecycle(out: &mut Vec<u8>, cmds: &[(ScopeLifecycleCmd, Option<SessionEntitySlot>)]) {
     out.push(WIRE_TAG_SCOPE_LIFECYCLE);
     out.extend_from_slice(&(cmds.len() as u16).to_le_bytes());
     for &(cmd, slot) in cmds {
+        let (entity, stamp) = cmd.identity();
+        out.push(match cmd {
+            ScopeLifecycleCmd::Spawn { .. } => 0,
+            ScopeLifecycleCmd::Despawn { .. } => 1,
+            ScopeLifecycleCmd::InsertComponent { .. } => 2,
+            ScopeLifecycleCmd::RemoveComponent { .. } => 3,
+        });
+        out.extend(entity.network_id.get().to_le_bytes());
+        out.extend(entity.spawn_incarnation.to_le_bytes());
+        out.extend(stamp.spawn_gen.to_le_bytes());
+        out.extend(stamp.effective_tick.get().to_le_bytes());
+        out.extend(stamp.structural_epoch.to_le_bytes());
         match cmd {
             ScopeLifecycleCmd::Spawn {
-                entity,
-                spawn_gen,
                 view,
+                layout,
+                prediction_key,
+                ..
             } => {
-                out.push(0u8);
-                out.extend_from_slice(&entity.network_id.get().to_le_bytes());
-                out.extend_from_slice(&entity.spawn_incarnation.to_le_bytes());
-                out.extend_from_slice(&spawn_gen.to_le_bytes());
                 out.push(view.bits());
-                let slot_bits: u32 = match slot {
-                    Some(s) => (1u32 << 18) | s.to_u32_18(),
-                    None => 0u32,
-                };
-                let sb = slot_bits.to_le_bytes();
-                out.push(sb[0]);
-                out.push(sb[1]);
-                out.push(sb[2]);
+                let bits = slot.map_or(0, |s| (1u32 << 18) | s.to_u32_18());
+                out.extend(bits.to_le_bytes().into_iter().take(3));
+                out.push(u8::from(layout.is_some()) | (u8::from(prediction_key.is_some()) << 1));
+                if let Some(id) = layout {
+                    out.extend(id.0.to_le_bytes());
+                }
+                if let Some(k) = prediction_key {
+                    out.extend(k.owner.0.to_le_bytes());
+                    out.extend(k.input_tick.get().to_le_bytes());
+                    out.extend(k.local_seq.to_le_bytes());
+                }
             }
-            ScopeLifecycleCmd::Despawn { entity, spawn_gen } => {
-                out.push(1u8);
-                out.extend_from_slice(&entity.network_id.get().to_le_bytes());
-                out.extend_from_slice(&entity.spawn_incarnation.to_le_bytes());
-                out.extend_from_slice(&spawn_gen.to_le_bytes());
+            ScopeLifecycleCmd::Despawn { reason, .. } => out.push(reason as u8),
+            ScopeLifecycleCmd::InsertComponent {
+                component, view, ..
+            } => {
+                out.extend(component.0.to_le_bytes());
+                out.push(view.bits());
+            }
+            ScopeLifecycleCmd::RemoveComponent { component, .. } => {
+                out.extend(component.0.to_le_bytes())
             }
         }
     }
-    Ok(out)
 }
 
 pub(super) fn decode_scope_lifecycle_batch_into(
@@ -108,6 +187,11 @@ pub(super) fn decode_scope_lifecycle_batch_into(
             return Err(DecodeError::ValueOutOfRange);
         }
         let entity = EntityKey::new(net_id, spawn_incarnation);
+        let stamp = LifecycleStamp {
+            spawn_gen,
+            effective_tick: CompletedTick(reader.read_u64_le()?),
+            structural_epoch: reader.read_u32_le()?,
+        };
         match kind {
             0 => {
                 let raw_view = reader.read_u8()?;
@@ -128,17 +212,70 @@ pub(super) fn decode_scope_lifecycle_batch_into(
                             .ok_or(DecodeError::ValueOutOfRange)?,
                     )
                 };
+                let flags = reader.read_u8()?;
+                if flags > 3 {
+                    return Err(DecodeError::ValueOutOfRange);
+                }
+                let layout = if flags & 1 != 0 {
+                    Some(SpawnLayoutId(reader.read_u16_le()?))
+                } else {
+                    None
+                };
+                let prediction_key = if flags & 2 != 0 {
+                    Some(PredictionKey {
+                        owner: PeerId(reader.read_u32_le()?),
+                        input_tick: CompletedTick(reader.read_u64_le()?),
+                        local_seq: reader.read_u16_le()?,
+                    })
+                } else {
+                    None
+                };
                 out.push((
                     ScopeLifecycleCmd::Spawn {
                         entity,
-                        spawn_gen,
+                        stamp,
                         view,
+                        layout,
+                        prediction_key,
                     },
                     slot,
                 ));
             }
             1 => {
-                out.push((ScopeLifecycleCmd::Despawn { entity, spawn_gen }, None));
+                let reason = match reader.read_u8()? {
+                    0 => ExitReason::OutOfInterest,
+                    1 => ExitReason::Destroyed,
+                    2 => ExitReason::Replaced,
+                    _ => return Err(DecodeError::ValueOutOfRange),
+                };
+                out.push((
+                    ScopeLifecycleCmd::Despawn {
+                        entity,
+                        stamp,
+                        reason,
+                    },
+                    None,
+                ));
+            }
+            2 | 3 => {
+                let component = reelback_wire::ComponentId(reader.read_u64_le()?);
+                let cmd = if kind == 2 {
+                    let view = ViewMask::from_bits(reader.read_u8()?)
+                        .ok_or(DecodeError::ValueOutOfRange)?;
+                    ScopeLifecycleCmd::InsertComponent {
+                        entity,
+                        stamp,
+                        component,
+                        view,
+                    }
+                } else {
+                    ScopeLifecycleCmd::RemoveComponent {
+                        entity,
+                        stamp,
+                        component,
+                    }
+                };
+                out.push((cmd, None));
             }
             _ => return Err(DecodeError::ValueOutOfRange),
         }
@@ -156,9 +293,8 @@ pub(super) fn encode_scope_ack_batch(
     if acks.len() > MAX_SCOPE_RECORDS_PER_MSG {
         return Err(EncodeError::BufferFull);
     }
-    let mut out = Vec::with_capacity(
-        SCOPE_BATCH_HEADER_BYTES + acks.len() * SCOPE_DESPAWN_OR_ACK_RECORD_BYTES,
-    );
+    let mut out =
+        Vec::with_capacity(SCOPE_BATCH_HEADER_BYTES + acks.len() * SCOPE_ACK_RECORD_BYTES);
     out.push(WIRE_TAG_SCOPE_ACK);
     out.extend_from_slice(&(acks.len() as u16).to_le_bytes());
     for &(is_spawn, entity, spawn_gen) in acks {
@@ -189,7 +325,7 @@ pub(super) fn decode_scope_ack_batch_into(
     let expected_len = SCOPE_BATCH_HEADER_BYTES
         .checked_add(
             count
-                .checked_mul(SCOPE_DESPAWN_OR_ACK_RECORD_BYTES)
+                .checked_mul(SCOPE_ACK_RECORD_BYTES)
                 .ok_or(DecodeError::BudgetExceeded)?,
         )
         .ok_or(DecodeError::BudgetExceeded)?;
@@ -310,4 +446,55 @@ pub(super) fn decode_server_input_ack_body(
         CompletedTick(reader.read_u64_le()?),
         reader.read_u64_le()?,
     ))
+}
+
+pub(super) fn gameplay_message(event: GameplayEvent) -> OutboundMessage {
+    let mut bytes = alloc::vec![super::WIRE_TAG_GAMEPLAY_EVENT];
+    bytes.extend(event.event_id.to_le_bytes());
+    bytes.extend(event.tick.get().to_le_bytes());
+    match event.dependency {
+        DeliveryDependency::Immediate => bytes.push(0),
+        DeliveryDependency::AfterSpawn(e) => {
+            bytes.push(1);
+            bytes.extend(e.network_id.get().to_le_bytes());
+            bytes.extend(e.spawn_incarnation.to_le_bytes());
+        }
+        DeliveryDependency::AtStructuralEpoch { scope, epoch } => {
+            bytes.push(2);
+            bytes.extend(scope.0.to_le_bytes());
+            bytes.extend(epoch.to_le_bytes());
+        }
+    }
+    bytes.extend_from_slice(&event.payload);
+    OutboundMessage {
+        lane: Lane::ReliableGameplay,
+        payload: bytes.into(),
+        deadline: None,
+    }
+}
+pub(super) fn decode_gameplay(payload: &crate::Payload) -> Result<GameplayEvent, DecodeError> {
+    let mut r = ByteReader::at(payload, 1)?;
+    let event_id = r.read_u16_le()?;
+    let tick = CompletedTick(r.read_u64_le()?);
+    let dependency = match r.read_u8()? {
+        0 => DeliveryDependency::Immediate,
+        1 => DeliveryDependency::AfterSpawn(
+            EntityKey::try_from_raw(r.read_u64_le()?, r.read_u32_le()?)
+                .ok_or(DecodeError::ValueOutOfRange)?,
+        ),
+        2 => DeliveryDependency::AtStructuralEpoch {
+            scope: ScopeId(r.read_u32_le()?),
+            epoch: r.read_u32_le()?,
+        },
+        _ => return Err(DecodeError::ValueOutOfRange),
+    };
+    let payload = payload
+        .try_slice(payload.len() - r.remaining()..payload.len())
+        .ok_or(DecodeError::UnexpectedEof)?;
+    Ok(GameplayEvent {
+        event_id,
+        tick,
+        dependency,
+        payload,
+    })
 }

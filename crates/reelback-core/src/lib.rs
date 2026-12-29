@@ -168,36 +168,11 @@ pub use memory_transport::{
     InMemoryClientDriver, InMemoryConfig, InMemoryConnector, InMemoryServerDriver,
 };
 pub use reelback_wire as wire;
-pub use replication::{
-    DualRadiusInterest, HistoryHandle, InterestDecision, LagCompBackend, LagCompHit, LagCompQuery,
-    LagCompRay, MAX_RECORDS_PER_STATE_BATCH, PeerBaseline, PeerReplicationState, QuarantineEntry,
-    QuarantineTable, ReplicationError, SentRecordMeta, ShadowSlot, ShadowTable, SleepingDebt,
-    SpatialGridConfig, SpatialGridError, SpatialGridInterest, SpatialPos, batch_codec,
-    batch_codec::{
-        DecodedBatchHeader, DecodedRecord, DecodedRecordAction, MtuStateDatagramPacker,
-        PackRequest, PackedBatchSummary, PreparedRecordTelemetry, RecordApplyOutcome,
-        StateBatchDecodeScratch, StateBatchSink, decode_compact_state_batch_datagram,
-    },
-    scheduler,
-    scheduler::*,
-    scope,
-    scope::*,
-};
+pub use replication::*;
 /// Protocol discriminants and byte limits for low-level encoders and drivers.
 pub mod wire_tags;
 pub use rollback::*;
-pub use room::{
-    AppMessage, AppMessageError, ClientEvent, ClientEventRef, ClientRoom, ClientRoomConfig,
-    ClientRoomEvent, ConfirmationCut, ConfirmationCutEntry, ConfirmationCutPlan,
-    DUPLICATE_PEER_DISCONNECT_CODE, EgressBudgetConfig, EgressBudgetStatus, EntityMetaTable,
-    InputAckPolicy, InputIngestOutcome, InputSubmitError, PeerInputBuffer, PeerInputBufferConfig,
-    PeerStage, PredictionConfig, SCHEMA_MISMATCH_DISCONNECT_CODE, ServerRoom, ServerRoomConfig,
-    ServerRoomEvent, decode_typed_app_message,
-};
-pub use room::{
-    ConfirmationCutPart, ConfirmationCutTracker, InputPacingAdvice, PacingSource,
-    ScopeEpochTracker, ServerTimelineEstimate,
-};
+pub use room::*;
 pub use timeline::{
     BeforeFrame, ClockDilationConfig, ClockDilationController, CompletedTick, InputDelayConfig,
     InputDelayController, RttEstimator, Timestamp, VerificationFrontier,

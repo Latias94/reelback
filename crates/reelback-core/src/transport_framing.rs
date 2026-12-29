@@ -111,7 +111,7 @@ pub mod wt {
     /// Select a data tag without opening additional streams.
     pub const fn stream_data_tag(lane: Lane) -> Option<u8> {
         match lane {
-            Lane::ReliableBulk | Lane::ReliableOrdered | Lane::ReliableOrderedGameplay => {
+            Lane::ReliableBulk | Lane::ReliableOrdered | Lane::ReliableGameplay => {
                 Some(FRAME_TAG_DATA)
             }
             Lane::ReliableUnordered => Some(FRAME_TAG_UNORDERED),
@@ -133,7 +133,7 @@ pub mod wt {
     pub const fn stream_data_lane(role: WtStreamRole, tag: u8) -> Option<Lane> {
         match (role, tag) {
             (WtStreamRole::Ordered, FRAME_TAG_DATA) => Some(Lane::ReliableOrdered),
-            (WtStreamRole::Gameplay, FRAME_TAG_DATA) => Some(Lane::ReliableOrderedGameplay),
+            (WtStreamRole::Gameplay, FRAME_TAG_DATA) => Some(Lane::ReliableGameplay),
             (WtStreamRole::Bulk(_), FRAME_TAG_DATA) => Some(Lane::ReliableBulk),
             (WtStreamRole::Bulk(_), FRAME_TAG_UNORDERED) => Some(Lane::ReliableUnordered),
             _ => None,
