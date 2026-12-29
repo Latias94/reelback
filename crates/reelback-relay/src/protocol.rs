@@ -63,6 +63,16 @@ pub struct RelayStateSample {
     pub payload: Vec<u8>,
 }
 
+impl RelayStateSample {
+    // Historical samples must strictly precede the active grant. At the
+    // current epoch only the exact binding can identify the writer.
+    pub(crate) fn fits_grant(&self, binding: AuthorityBinding, teleport_epoch: u32) -> bool {
+        self.teleport_epoch <= teleport_epoch
+            && self.binding.entity == binding.entity
+            && (self.binding == binding || self.binding.authority_epoch < binding.authority_epoch)
+    }
+}
+
 /// Wire messages exchanged between Mode C peers and [`crate::RoomRelayServer`].
 #[derive(Debug, Clone, PartialEq)]
 pub enum RelayWireMessage {
@@ -313,16 +323,14 @@ pub(crate) fn encode_snapshot(
     push_grant(&mut out, binding);
     out.extend_from_slice(&teleport_epoch.to_le_bytes());
     if let Some(sample) = latest {
-        if sample.teleport_epoch > teleport_epoch || sample.binding.entity != binding.entity {
+        if !sample.fits_grant(binding, teleport_epoch) {
             return Err(RelayError::Malformed);
         }
         if sample.binding == binding {
             out.push(1);
-        } else if sample.binding.authority_epoch < binding.authority_epoch {
+        } else {
             out.push(2);
             push_grant(&mut out, sample.binding);
-        } else {
-            return Err(RelayError::Malformed);
         }
         push_sample(
             &mut out,

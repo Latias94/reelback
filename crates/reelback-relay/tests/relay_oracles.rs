@@ -2429,6 +2429,247 @@ mod scripted {
     }
 
     #[test]
+    fn live_control_recovery_keeps_up_with_ten_peer_fanout() {
+        let (mut relay, mut d) = room();
+        for n in 5..=10 {
+            relay.bind_session_peer(sid(n), PeerId(n)).unwrap();
+        }
+        assert!(!d.poll_relay(&mut relay, 1).has_pending_work);
+        d.blocked = Some(sid(10));
+        for n in 1..=70 {
+            d.register(n);
+        }
+        assert!(d.poll_relay(&mut relay, 2).has_pending_work);
+        assert_eq!(d.blocked_attempts, 1);
+        d.blocked = None;
+        for tick in 3..=22 {
+            let first = (tick - 2) * 70 + 1;
+            for n in first..first + 70 {
+                d.register(n);
+            }
+            assert!(!d.poll_relay(&mut relay, tick).has_pending_work);
+            assert!(d.closed.is_empty());
+            for peer in 1..=10 {
+                let start = if tick == 3 && peer == 10 { 1 } else { first };
+                let grants = frames_for(&d, peer);
+                assert!(
+                    grants
+                        .iter()
+                        .map(|frame| match frame {
+                            RelayWireMessage::AuthorityGrant { binding, .. } => binding.entity,
+                            other => panic!("unexpected frame {other:?}"),
+                        })
+                        .eq((start..first + 70).map(key))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn concurrent_recovery_drains_more_than_one_poll_budget_under_load() {
+        let (mut relay, mut d) = room();
+        d.reject = Some(SendError::WouldBlock);
+        let mut sent = Vec::new();
+        for tick in 1..=3 {
+            for n in (tick - 1) * 70 + 1..=tick * 70 {
+                d.register(n);
+            }
+            let outcome = d.poll_relay(&mut relay, tick);
+            d.reject = None;
+            sent.append(&mut d.sent);
+            if tick == 3 {
+                // Two retry passes cover the original 280 controls, even with
+                // another 280 incoming on each tick.
+                assert!(!outcome.has_pending_work);
+            }
+        }
+        assert!(d.closed.is_empty());
+        d.sent = sent;
+        let expected: Vec<_> = (1..=210)
+            .map(|n| RelayWireMessage::AuthorityGrant {
+                binding: relay.authority().lease(key(n)).unwrap().binding,
+                teleport_epoch: 0,
+            })
+            .collect();
+        for peer in 1..=4 {
+            assert_eq!(frames_for(&d, peer), expected);
+        }
+    }
+
+    #[test]
+    fn full_control_fifo_recovers_before_expiry_and_inbound_fanout() {
+        let (mut relay, mut d) = room();
+        d.register(1);
+        d.enqueue(2, grab(1));
+        let expiry = d.poll_relay(&mut relay, 1).next_wakeup.unwrap();
+        d.blocked = Some(sid(3));
+        for n in 2..=257 {
+            d.register(n);
+        }
+        assert!(d.poll_relay(&mut relay, 2).has_pending_work);
+        assert_eq!(d.blocked_attempts, 1);
+        assert!(d.closed.is_empty());
+        d.blocked = None;
+        d.register(258);
+        assert!(
+            !d.poll_relay(&mut relay, expiry.as_micros())
+                .has_pending_work
+        );
+        assert!(d.closed.is_empty());
+        assert_eq!(relay.peer_for_session(sid(3)), Some(PeerId(3)));
+        let expected: Vec<_> = (2..=257)
+            .chain([1, 258])
+            .map(|n| RelayWireMessage::AuthorityGrant {
+                binding: relay.authority().lease(key(n)).unwrap().binding,
+                teleport_epoch: 0,
+            })
+            .collect();
+        assert_eq!(frames_for(&d, 3), expected);
+    }
+
+    #[test]
+    fn superseded_handoff_follows_intervening_entity_grant() {
+        let (mut relay, mut d) = room();
+        d.register(1);
+        let _ = d.poll_relay(&mut relay, 1);
+        d.blocked = Some(sid(2));
+        d.enqueue(2, grab(1));
+        d.register(2);
+        d.enqueue(
+            1,
+            RelayWireMessage::EntityDespawn {
+                entity: key(1),
+                authority_epoch: 2,
+            },
+        );
+        assert!(d.poll_relay(&mut relay, 2).has_pending_work);
+        d.blocked = None;
+        assert!(!d.poll_relay(&mut relay, 3).has_pending_work);
+        assert_eq!(
+            frames_for(&d, 2),
+            [
+                RelayWireMessage::AuthorityGrant {
+                    binding: relay.authority().lease(key(2)).unwrap().binding,
+                    teleport_epoch: 0,
+                },
+                RelayWireMessage::EntityDespawned {
+                    entity: key(1),
+                    authority_epoch: 2
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn regrant_to_blocked_owner_moves_refresh_behind_intervening_grant() {
+        let (mut relay, mut d) = room();
+        d.register(1);
+        let _ = d.poll_relay(&mut relay, 1);
+        d.blocked = Some(sid(2));
+        d.enqueue(2, grab(1));
+        d.enqueue(
+            2,
+            RelayWireMessage::ReleaseAuthority {
+                entity: key(1),
+                authority_epoch: 2,
+            },
+        );
+        d.register(2);
+        d.enqueue(2, grab(1));
+        assert!(d.poll_relay(&mut relay, 2).has_pending_work);
+        d.blocked = None;
+        assert!(!d.poll_relay(&mut relay, 3).has_pending_work);
+        assert!(matches!(frames_for(&d, 2).as_slice(), [
+            RelayWireMessage::AuthorityGrant { binding: first, .. },
+            RelayWireMessage::EntitySnapshot { binding: last, .. },
+        ] if first.entity == key(2) && last.entity == key(1) && last.authority_epoch == 4 && last.owner == PeerId(2)));
+    }
+
+    #[test]
+    fn post_barrier_mutation_follows_queued_topology_ready() {
+        let (mut relay, mut d) = room();
+        d.register(1);
+        d.events.push(disconnect(1));
+        let _ = d.poll_relay(&mut relay, 1);
+        let topology_epoch = relay.authority().topology_epoch();
+        for n in 2..=4 {
+            d.enqueue(n, RelayWireMessage::TopologyAck { topology_epoch });
+        }
+        d.blocked = Some(sid(3));
+        d.enqueue(3, grab(1));
+        assert!(d.poll_relay(&mut relay, 2).has_pending_work);
+        d.enqueue(2, RelayWireMessage::AuthorizeTeleport { entity: key(1) });
+        assert!(d.poll_relay(&mut relay, 3).has_pending_work);
+        d.blocked = None;
+        assert!(!d.poll_relay(&mut relay, 4).has_pending_work);
+        assert_eq!(
+            frames_for(&d, 3),
+            [
+                RelayWireMessage::TopologyReady { topology_epoch },
+                RelayWireMessage::EntitySnapshot {
+                    binding: relay.authority().lease(key(1)).unwrap().binding,
+                    teleport_epoch: 1,
+                    latest_state: None,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn resync_replaces_incompatible_cached_state_for_reused_key() {
+        for new_epoch in [1, 5] {
+            let mut client = observer(3);
+            for (topology_epoch, authority_epoch) in [(1, 5), (2, new_epoch)] {
+                let owner = PeerId(topology_epoch);
+                let driver = client.driver_mut();
+                driver.enqueue(
+                    3,
+                    RelayWireMessage::TopologySync {
+                        topology_epoch,
+                        session_owner: owner,
+                        local_peer_id: PeerId(3),
+                    },
+                );
+                driver.enqueue(
+                    3,
+                    RelayWireMessage::EntitySnapshot {
+                        binding: reelback_core::AuthorityBinding {
+                            entity: key(1),
+                            owner,
+                            authority_epoch,
+                            effective_tick: BeforeFrame(1),
+                        },
+                        teleport_epoch: 0,
+                        latest_state: None,
+                    },
+                );
+                driver.enqueue(
+                    3,
+                    RelayWireMessage::InitialStateReady {
+                        topology_epoch,
+                        entity_count: 1,
+                        migrating: false,
+                    },
+                );
+                let _ = poll_client(&mut client);
+                assert!(client.latest_state(key(1)).is_none());
+                client
+                    .driver_mut()
+                    .enqueue(3, state(1, authority_epoch, 1, &[topology_epoch as u8]));
+                let (_, events) = poll_client(&mut client);
+                assert!(matches!(
+                    events.as_slice(),
+                    [Event::RemoteStateUpdated { state_seq: 1, .. }]
+                ));
+                let latest = client.latest_state(key(1)).unwrap();
+                assert_eq!(latest.binding.owner, owner);
+                assert_eq!(latest.binding.authority_epoch, authority_epoch);
+                assert_eq!(latest.payload, [topology_epoch as u8]);
+            }
+        }
+    }
+
+    #[test]
     fn mode_c_handoff_recovers_lost_final_pose_before_first_guest_write() {
         for block in [false, true] {
             let (mut relay, mut d) = room();
@@ -2612,7 +2853,7 @@ mod scripted {
 
     #[test]
     fn mode_c_blocked_handoff_obeys_limit_shrink_and_despawn() {
-        for shrink in [false, true] {
+        for (shrink, still_blocked) in [(true, false), (false, true), (false, false)] {
             let (mut relay, mut d) = room();
             d.register(1);
             d.enqueue(1, state(1, 1, 1, &[7; 952]));
@@ -2620,7 +2861,14 @@ mod scripted {
             d.blocked = Some(sid(2));
             d.enqueue(2, grab(1));
             assert!(d.poll_relay(&mut relay, 2).has_pending_work);
-            d.blocked = None;
+            let handoff = RelayWireMessage::EntitySnapshot {
+                binding: relay.authority().lease(key(1)).unwrap().binding,
+                teleport_epoch: 0,
+                latest_state: relay.latest_state(key(1)).cloned(),
+            };
+            if !still_blocked {
+                d.blocked = None;
+            }
             if shrink {
                 d.session_limits = Some((
                     sid(2),
@@ -2638,7 +2886,7 @@ mod scripted {
                     },
                 );
             }
-            assert!(!d.poll_relay(&mut relay, 3).has_pending_work);
+            assert_eq!(d.poll_relay(&mut relay, 3).has_pending_work, still_blocked);
             if shrink {
                 assert_eq!(d.closed, [sid(2)]);
                 assert!(frames_for(&d, 2).is_empty());
@@ -2647,14 +2895,20 @@ mod scripted {
                     PeerId(1)
                 );
             } else {
+                let despawn = RelayWireMessage::EntityDespawned {
+                    entity: key(1),
+                    authority_epoch: 2,
+                };
+                if still_blocked {
+                    assert!(frames_for(&d, 2).is_empty());
+                    d.blocked = None;
+                    assert!(!d.poll_relay(&mut relay, 4).has_pending_work);
+                    assert_eq!(frames_for(&d, 2), [despawn]);
+                } else {
+                    // The retry succeeded before poll delivered the despawn.
+                    assert_eq!(frames_for(&d, 2), [handoff, despawn]);
+                }
                 assert!(d.closed.is_empty());
-                assert_eq!(
-                    frames_for(&d, 2),
-                    [RelayWireMessage::EntityDespawned {
-                        entity: key(1),
-                        authority_epoch: 2
-                    }]
-                );
             }
         }
     }
