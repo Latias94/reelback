@@ -156,12 +156,14 @@ pub mod prelude {
         CandidateSpec, FallbackStopReason, FallbackTransportDriver, ReconnectPolicy,
     };
     pub use reelback_core::{
-        AppMessage, ArenaRoom, ArenaRoomEvent, AuthHook, BeforeFrame, ClientEvent, ClientEventRef,
-        ClientRoom, ClientRoomConfig, ClientRoomEvent, CompletedTick, DisconnectReason,
-        EgressBudgetConfig, EntityKey, InMemoryClientDriver, InMemoryConfig, InMemoryServerDriver,
-        InputAckPolicy, Lane, NetDbgBitProfiler, NetworkEntityId, NoopTelemetrySink, PeerId,
-        PeerStage, PollBudget, PriorityCandidate, SequentialAuthHook, ServerRoom, ServerRoomConfig,
-        ServerRoomEvent, SessionId, Timestamp, TransportDriver, TransportMux,
+        AppMessage, ArenaPacing, ArenaRoom, ArenaRoomConfig, ArenaRoomEvent, AuthHook, BeforeFrame,
+        ClientEvent, ClientEventRef, ClientRoom, ClientRoomConfig, ClientRoomEvent, CompletedTick,
+        DisconnectReason, EgressBudgetConfig, EntityKey, InMemoryClientDriver, InMemoryConfig,
+        InMemoryServerDriver, InputAckPolicy, InputPacingAdvice, Lane, NetDbgBitProfiler,
+        NetworkEntityId, NoopTelemetrySink, PacingSource, PeerId, PeerStage, PlayerDisposition,
+        PlayerSlot, PollBudget, PriorityCandidate, ReplacementInput, RetireOutcome,
+        SequentialAuthHook, ServerRoom, ServerRoomConfig, ServerRoomEvent, SessionId, Timestamp,
+        TransportDriver, TransportMux,
     };
     pub use reelback_wire::{
         ComponentId, ReplicateShadow, ReplicatedEnum, SchemaTable, TypedComponent, ViewMask,
@@ -312,6 +314,20 @@ impl ArenaRollbackPreset {
         };
         preset.validate()?;
         Ok(preset)
+    }
+
+    /// Build the room policy for the host fixed-step duration.
+    pub fn room_config(
+        &self,
+        tick_duration_us: ::core::num::NonZeroU64,
+    ) -> reelback_core::ArenaRoomConfig {
+        reelback_core::ArenaRoomConfig {
+            desired_redundancy: self.desired_input_redundancy,
+            tick_duration_us,
+            clock: self.clock,
+            delay: self.delay,
+            ..Default::default()
+        }
     }
 
     /// Validate arena capacities, clock and delay alignment.

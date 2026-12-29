@@ -59,7 +59,7 @@ fn room<D: TransportDriver>(
     driver: D,
     local_player: usize,
     world: &mut World,
-) -> ArenaRoom<D, World, RepeatLastInputPredictor> {
+) -> ArenaRoom<D, World, u32, SimulationPass> {
     let cfg = arena_config(local_player);
     let mut session = DeterministicSession::new(cfg, 0).unwrap();
     session.initialize(world, 42).unwrap();
@@ -365,7 +365,7 @@ fn early_binding_replays_in_order_and_resync_commits_only_after_success() {
         let mut session = DeterministicSession::<World, u32, SimulationPass>::new(cfg, 0).unwrap();
         session.initialize(&mut world, 42).unwrap();
         let basis = session.basis();
-        let mut arena = ArenaRoom::<_, World, _>::new(server, session, RepeatLastInputPredictor, 4);
+        let mut arena = ArenaRoom::new(server, session, RepeatLastInputPredictor, 4);
         let now = Timestamp::ZERO;
         let _ = client.poll(now, &mut vec![], PollBudget::default());
         for frame in 0..2u64 {
@@ -430,11 +430,7 @@ fn early_binding_replays_in_order_and_resync_commits_only_after_success() {
         );
         let mut checkpoint = vec![];
         world.encode_checkpoint(&mut checkpoint).unwrap();
-        let resume = |arena: &mut ArenaRoom<
-            InMemoryServerDriver,
-            World,
-            RepeatLastInputPredictor,
-        >,
+        let resume = |arena: &mut ArenaRoom<InMemoryServerDriver, World, u32, SimulationPass>,
                       bytes: &[u8],
                       world: &mut World| {
             arena.resume_from_checkpoint(world, bytes, None, CheckpointDelayPolicy::SeedWithDefault)
@@ -546,7 +542,7 @@ fn effectful_arena_preserves_bound_ack_on_bad_checkpoint_and_resets_on_success()
     let mut session =
         DeterministicSession::<World, u32, SimulationPass>::new(arena_config(0), 0).unwrap();
     session.initialize(&mut a, 42).unwrap();
-    let mut left = ArenaRoom::<_, World, _>::new(server, session, RepeatLastInputPredictor, 2);
+    let mut left = ArenaRoom::new(server, session, RepeatLastInputPredictor, 2);
     let mut right = room(client, 1, &mut b);
     let now = Timestamp::ZERO;
     left.bind_peer_player(id, 1).unwrap();
@@ -663,7 +659,7 @@ fn reliable_fallback_drains_seeded_delay_before_receiver_binding() {
 }
 
 fn resume_at<D: TransportDriver>(
-    arena: &mut ArenaRoom<D, World, RepeatLastInputPredictor>,
+    arena: &mut ArenaRoom<D, World, u32, SimulationPass>,
     world: &mut World,
     frame: u64,
     same_basis: bool,
@@ -817,7 +813,7 @@ fn one_sided_reliable_resume_preserves_delivered_future_inputs_in_lockstep() {
     )
     .unwrap();
     session.initialize(&mut a, 42).unwrap();
-    let mut receiver = ArenaRoom::<_, World, _>::new(server, session, RepeatLastInputPredictor, 4);
+    let mut receiver = ArenaRoom::new(server, session, RepeatLastInputPredictor, 4);
     let mut sender = room(Reliable(client), 1, &mut b);
     receiver.bind_peer_player(id, 1).unwrap();
     sender.bind_peer_player(id, 0).unwrap();
@@ -1026,8 +1022,7 @@ fn reliable_lockstep_keeps_one_shot_inputs_across_resync_and_failed_restore() {
         session.status(),
         SessionStatus::Resynchronizing(ResyncReason::Desync)
     );
-    let mut receiver =
-        ArenaRoom::<_, World, _>::new(Reliable(server), session, RepeatLastInputPredictor, 4);
+    let mut receiver = ArenaRoom::new(Reliable(server), session, RepeatLastInputPredictor, 4);
     let mut sender = room(Reliable(client), 1, &mut b);
     receiver.bind_peer_player(id, 1).unwrap();
     sender.bind_peer_player(id, 0).unwrap();
@@ -1073,7 +1068,7 @@ fn lockstep_three_player_equivocation_survives_digest_loss_and_pinpoints_tick() 
     s.initialize(&mut a, 42).unwrap();
     let mut other = DeterministicSession::<World, u32, SimulationPass>::new(cfg, 0).unwrap();
     other.initialize(&mut b, 42).unwrap();
-    let mut room = ArenaRoom::<_, World, _>::new(server, s, RepeatLastInputPredictor, 4);
+    let mut room = ArenaRoom::new(server, s, RepeatLastInputPredictor, 4);
     room.bind_peer_player(id1, 1).unwrap();
     room.bind_peer_player(id2, 2).unwrap();
     let now = Timestamp::ZERO;
@@ -1226,10 +1221,8 @@ fn staggered_start_variable_and_empty_inputs_under_loss_and_asymmetric_delay() {
     };
     let now = Timestamp::ZERO;
     let _ = server.poll(now, &mut vec![], PollBudget::default());
-    let mut left =
-        ArenaRoom::<_, Runs, _>::new(server, make(0, &mut a), RepeatLastInputPredictor, 4);
-    let mut right =
-        ArenaRoom::<_, Runs, _>::new(client, make(1, &mut b), RepeatLastInputPredictor, 4);
+    let mut left = ArenaRoom::new(server, make(0, &mut a), RepeatLastInputPredictor, 4);
+    let mut right = ArenaRoom::new(client, make(1, &mut b), RepeatLastInputPredictor, 4);
     left.bind_peer_player(id, 1).unwrap();
     right.bind_peer_player(id, 0).unwrap();
     let _ = right.poll(now, PollBudget::default(), &mut vec![]);
@@ -1329,8 +1322,7 @@ fn reliable_future_inputs_survive_tight_recovery_window() {
     .unwrap();
     session.initialize(&mut world, 42).unwrap();
     session.record_desync_detected();
-    let mut arena =
-        ArenaRoom::<_, World, _>::new(Reliable(server), session, RepeatLastInputPredictor, 1);
+    let mut arena = ArenaRoom::new(Reliable(server), session, RepeatLastInputPredictor, 1);
     arena.bind_peer_player(id, 1).unwrap();
     for f in 0..24 {
         deliver_input(&mut client, id, 1, arena.timeline_epoch(), f, 2);
@@ -1460,8 +1452,8 @@ fn mtu_rejection_leaves_live_editable_and_lost_ack_does_not_block_short_inputs()
     session.initialize(&mut world, 42).unwrap();
     let mut second = DeterministicSession::<Runs, Run>::new(arena_config(1), Run(0)).unwrap();
     second.initialize(&mut remote, 42).unwrap();
-    let mut arena = ArenaRoom::<_, Runs, _>::new(server, session, RepeatLastInputPredictor, 4);
-    let mut other = ArenaRoom::<_, Runs, _>::new(client, second, RepeatLastInputPredictor, 4);
+    let mut arena = ArenaRoom::new(server, session, RepeatLastInputPredictor, 4);
+    let mut other = ArenaRoom::new(client, second, RepeatLastInputPredictor, 4);
     let now = Timestamp::ZERO;
     let _ = arena.poll(now, PollBudget::default(), &mut vec![]);
     arena.bind_peer_player(id, 1).unwrap();
@@ -1686,7 +1678,7 @@ fn effectful_arena_reports_replays_to_the_host_sink() {
     let mut session =
         DeterministicSession::<World, u32, SimulationPass>::new(arena_config(0), 0).unwrap();
     session.initialize(&mut world, 42).unwrap();
-    let mut arena = ArenaRoom::<_, World, _, _>::with_telemetry(
+    let mut arena = ArenaRoom::with_telemetry(
         server,
         session,
         RepeatLastInputPredictor,
@@ -1735,8 +1727,8 @@ fn reliable_fallback_waiting_frame_advances_after_mtu_shrinks() {
     .unwrap();
     rs.initialize(&mut right_world, 42).unwrap();
 
-    let mut left = ArenaRoom::<_, Runs, _>::new(Reliable(server), ls, RepeatLastInputPredictor, 2);
-    let mut right = ArenaRoom::<_, Runs, _>::new(Reliable(client), rs, RepeatLastInputPredictor, 2);
+    let mut left = ArenaRoom::new(Reliable(server), ls, RepeatLastInputPredictor, 2);
+    let mut right = ArenaRoom::new(Reliable(client), rs, RepeatLastInputPredictor, 2);
     let now = Timestamp::ZERO;
     let _ = left.poll(now, PollBudget::default(), &mut vec![]);
     let _ = right.poll(now, PollBudget::default(), &mut vec![]);
@@ -1919,10 +1911,10 @@ fn mtu_shrink_requires_resync_for_a_lost_body_or_unanswered_probes() {
         let mut world = Runs::default();
         let mut session = DeterministicSession::<Runs, Run>::new(arena_config(0), Run(0)).unwrap();
         session.initialize(&mut world, 42).unwrap();
-        let mut arena = ArenaRoom::<_, Runs, _>::new(server, session, RepeatLastInputPredictor, 4);
+        let mut arena = ArenaRoom::new(server, session, RepeatLastInputPredictor, 4);
         let mut second = DeterministicSession::<Runs, Run>::new(arena_config(1), Run(0)).unwrap();
         second.initialize(&mut Runs::default(), 42).unwrap();
-        let mut other = ArenaRoom::<_, Runs, _>::new(client, second, RepeatLastInputPredictor, 4);
+        let mut other = ArenaRoom::new(client, second, RepeatLastInputPredictor, 4);
         arena.bind_peer_player(id, 1).unwrap();
         other.bind_peer_player(id, 0).unwrap();
         let now = Timestamp::ZERO;
@@ -2076,22 +2068,15 @@ fn arena_reports_the_first_divergent_stage_and_emits_telemetry() {
     };
     let mut session = DeterministicSession::new(arena_config(0), 0).unwrap();
     session.initialize(&mut a, 42).unwrap();
-    let mut left = ArenaRoom::<_, World, _, _>::with_telemetry(
-        server,
-        session,
-        RepeatLastInputPredictor,
-        2,
-        Log::default(),
-    );
+    let mut left =
+        ArenaRoom::with_telemetry(server, session, RepeatLastInputPredictor, 2, Log::default());
     let mut right = room(client, 1, &mut b);
-    left.enable_diagnostics();
-    right.enable_diagnostics();
     left.bind_peer_player(id, 1).unwrap();
     right.bind_peer_player(id, 0).unwrap();
     left.receive_remote_input(1, BeforeFrame(0), 2).unwrap();
     right.receive_remote_input(0, BeforeFrame(0), 1).unwrap();
-    left.advance_local_frame(&mut a, 1, now).unwrap();
-    right.advance_local_frame(&mut b, 2, now).unwrap();
+    left.advance_local_frame_diagnosed(&mut a, 1, now).unwrap();
+    right.advance_local_frame_diagnosed(&mut b, 2, now).unwrap();
     let mut events = vec![];
     let _ = left.poll(now, PollBudget::default(), &mut events);
     assert!(events.iter().any(|e|matches!(e,ArenaRoomEvent::DesyncDetected(report) if report.first_divergent_stage==Some(4))));
@@ -2129,3 +2114,6 @@ fn sender_only_recovery_preserves_unacknowledged_frames() {
         .collect();
     assert_eq!(frames, [0, 1]);
 }
+
+#[path = "arena_and_replay_oracles/timing.rs"]
+mod timing;

@@ -305,7 +305,12 @@ fn host_ergonomics_typed_replicate_app_messages_peer_control_and_clock_dilation(
     assert!(client.recommended_input_lead_ticks(16_667) >= 2);
     // Repeatedly behind target -> dilation speeds up (> 1000 permille) after streak!
     let mut speed = 1000;
-    for _ in 0..4 {
+    for tick in 401..405 {
+        server.set_simulation_tick(CompletedTick(tick));
+        let now = Timestamp::from_millis(tick);
+        client.send_clock_ping(now).unwrap();
+        let _ = server.poll(now, PollBudget::default(), &mut s_evs);
+        let _ = client.poll(now, PollBudget::default(), &mut c_evs);
         speed = client.update_clock_dilation(0, 16_667);
     }
     assert!(

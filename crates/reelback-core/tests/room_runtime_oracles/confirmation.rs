@@ -98,7 +98,7 @@ fn client(budget: DecodeBudget) -> ClientRoom<ScriptedRoomDriver> {
     c.signal_in_game().unwrap();
     c.driver_mut().inbound.push_back(message(
         Lane::ReliableOrdered,
-        vec![WIRE_TAG_SERVER_IN_GAME_ACK],
+        vec![WIRE_TAG_SERVER_IN_GAME_ACK, 2],
     ));
     let _ = c.poll(Timestamp::ZERO, PollBudget::default(), &mut vec![]);
     assert_eq!(c.stage(), PeerStage::InGame);
@@ -538,7 +538,7 @@ fn entering_client_buffers_early_cuts_and_loading_drops_them() {
 
     c.driver_mut().inbound.push_back(message(
         Lane::ReliableOrdered,
-        vec![WIRE_TAG_SERVER_IN_GAME_ACK],
+        vec![WIRE_TAG_SERVER_IN_GAME_ACK, 2],
     ));
     let mut events = vec![];
     let _ = c.poll(Timestamp::ZERO, PollBudget::default(), &mut events);
@@ -755,7 +755,7 @@ fn resumable_cut_preserves_generation_through_backpressure_and_early_arrival() {
     }
     let ready = deliver(
         &mut c,
-        &OutboundMessage::reliable_ordered(vec![WIRE_TAG_SERVER_IN_GAME_ACK]),
+        &OutboundMessage::reliable_ordered(vec![WIRE_TAG_SERVER_IN_GAME_ACK, 2]),
     );
     assert_eq!(ready[0].entries.len(), 64);
     let mut c = client(DecodeBudget::default());

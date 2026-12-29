@@ -23,6 +23,61 @@ pub use session::{
     AdvanceOutcome, AuthoritativeSession, DeterministicSession, ReconcileOutcome, RollbackConfig,
 };
 
+/// Agreed input for a retired player's entire suffix.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReplacementInput<I> {
+    /// Use the session default.
+    DefaultInput,
+    /// Repeat the confirmation immediately before retirement, or the default at origin.
+    RepeatLast,
+    /// Use an explicit host-agreed value.
+    Fixed(I),
+}
+/// Membership of one deterministic input queue.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum PlayerDisposition<I> {
+    /// Connected or awaiting initial binding.
+    #[default]
+    Active,
+    /// Preserve history and require confirmations during the reconnect grace period.
+    Reconnecting,
+    /// Irrevocable decision for this match, agreed by the hosts.
+    Retired {
+        /// First replaced input, inclusive.
+        effective_frame: BeforeFrame,
+        /// Deterministic suffix policy.
+        replacement: ReplacementInput<I>,
+    },
+}
+/// Outcome of a coordinator retirement command.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RetireOutcome {
+    /// Installed the replacement, scheduling replay if necessary.
+    Retired,
+    /// Idempotent retransmission of the same command.
+    AlreadyRetired,
+}
+/// Invalid change to a deterministic remote slot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlayerDispositionError {
+    /// Slot outside the match.
+    InvalidPlayer,
+    /// Local input ownership cannot be transferred.
+    LocalPlayer,
+    /// A different policy is already final.
+    AlreadyRetired,
+    /// Frame precedes the checkpoint or belongs to the committed prefix.
+    Committed,
+    /// No runnable timeline.
+    InvalidSession,
+}
+impl fmt::Display for PlayerDispositionError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "player disposition failed ({self:?})")
+    }
+}
+impl core::error::Error for PlayerDispositionError {}
+
 /// Cause of a requested checkpoint recovery.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ResyncReason {
@@ -255,6 +310,8 @@ impl core::error::Error for SubmitInputError {}
 /// Outcome of inserting a confirmed input into an [`InputQueue`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InsertInputOutcome {
+    /// Retired suffix is owned by the agreed replacement policy.
+    IgnoredRetired,
     /// Newly inserted confirmed input; `mispredicted` is `true` if a simulated prediction differed.
     Inserted {
         /// True when a previously simulated prediction for this frame disagreed with the confirmed input.

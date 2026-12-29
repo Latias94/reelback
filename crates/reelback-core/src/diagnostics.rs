@@ -22,6 +22,8 @@ pub struct StageDigestEntry {
 /// Structured divergence report emitted when confirmed digests disagree.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DesyncReport {
+    /// Authenticated sender, or a nonzero slot-based identity on anonymous links.
+    pub peer: PeerId,
     /// Tick on which divergence was detected.
     pub detected_tick: CompletedTick,
     /// Earliest tick proven divergent by cumulative settled prefix bisection (`None` until bisected).

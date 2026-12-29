@@ -5,7 +5,7 @@ use super::ring::FrameRing;
 use crate::timeline::BeforeFrame;
 use crate::transport::FastAckMessage;
 
-use super::{InsertInputOutcome, MissingConfirmedInput};
+use super::{InsertInputOutcome, MissingConfirmedInput, PlayerDisposition, ReplacementInput};
 
 /// Deterministic input prediction strategy used when remote inputs have not arrived yet.
 pub trait InputPredictor<I> {
@@ -42,6 +42,9 @@ impl<I: Clone> InputPredictor<I> for RepeatLastInputPredictor {
 /// and commit-gated pruning (never evicting un-committed replay frames).
 #[derive(Debug, Clone)]
 pub struct InputQueue<I> {
+    pub(super) disposition: PlayerDisposition<I>,
+    // The exact predecessor must survive pruning and same-match checkpoint recovery.
+    pub(super) repeat_value: Option<I>,
     max_future_window: u64,
     floor_frame: BeforeFrame,
     confirmed_contiguous: Option<BeforeFrame>,
@@ -58,6 +61,8 @@ impl<I: Clone + PartialEq> InputQueue<I> {
         let cap = capacity.clamp(1, super::session::MAX_INPUT_CAPACITY);
         let max_future_window = (cap as u64).saturating_mul(2).max(16);
         Self {
+            disposition: PlayerDisposition::Active,
+            repeat_value: None,
             max_future_window,
             floor_frame,
             confirmed_contiguous: None,
@@ -69,6 +74,8 @@ impl<I: Clone + PartialEq> InputQueue<I> {
 
     /// Resets the queue cleanly to `new_floor` (e.g. after applying a [`super::PortableCheckpoint`]).
     pub fn reset(&mut self, new_floor: BeforeFrame) {
+        self.disposition = PlayerDisposition::Active;
+        self.repeat_value = None;
         self.floor_frame = new_floor;
         self.confirmed_contiguous = None;
         self.confirmed.clear();
@@ -100,6 +107,25 @@ impl<I: Clone + PartialEq> InputQueue<I> {
         self.confirmed_contiguous
     }
 
+    pub(super) fn replaced(&self, frame: BeforeFrame) -> bool {
+        matches!(self.disposition,PlayerDisposition::Retired{effective_frame,..} if frame>=effective_frame)
+    }
+    pub(super) fn suffix_confirmed(&self) -> bool {
+        self.replaced(
+            self.confirmed_contiguous
+                .and_then(|f| f.checked_add(1))
+                .unwrap_or(self.floor_frame),
+        ) || self.replaced(self.floor_frame)
+    }
+    pub(super) fn predecessor(&self, frame: BeforeFrame) -> Option<&I> {
+        let prev = frame.checked_sub(1)?;
+        self.get_confirmed(prev).or_else(|| {
+            self.evicted_predecessor
+                .as_ref()
+                .filter(|(f, _)| *f == prev)
+                .map(|(_, v)| v)
+        })
+    }
     /// Returns the confirmed input for `frame`, if still retained.
     #[must_use]
     pub fn get_confirmed(&self, frame: BeforeFrame) -> Option<&I> {
@@ -152,6 +178,19 @@ impl<I: Clone + PartialEq> InputQueue<I> {
         predictor: &P,
         default_input: &I,
     ) -> Result<(I, Option<I>), MissingConfirmedInput> {
+        if let PlayerDisposition::Retired {
+            effective_frame,
+            replacement,
+        } = &self.disposition
+            && frame >= *effective_frame
+        {
+            let value = match replacement {
+                ReplacementInput::DefaultInput => default_input,
+                ReplacementInput::Fixed(value) => value,
+                ReplacementInput::RepeatLast => self.repeat_value.as_ref().unwrap_or(default_input),
+            };
+            return Ok((value.clone(), None));
+        }
         if let Some(conf) = self.confirmed.get(frame.get()) {
             return Ok((conf.clone(), None));
         }

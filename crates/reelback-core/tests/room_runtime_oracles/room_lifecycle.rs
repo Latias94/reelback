@@ -2307,9 +2307,13 @@ fn server_room_poll_flushes_ack_rejects_server_peer_id_and_fails_closed_on_fatal
     );
     // Peer 7 promoted to InGame AND both ACK + PONG were flushed directly by `ServerRoom::poll()`!
     assert_eq!(server.in_game_peer_count(), 1);
-    assert!(shared_flushed.borrow().iter().any(
-        |(_, m)| m.lane == Lane::ReliableOrdered && m.payload == [WIRE_TAG_SERVER_IN_GAME_ACK]
-    ));
+    assert!(
+        shared_flushed
+            .borrow()
+            .iter()
+            .any(|(_, m)| m.lane == Lane::ReliableOrdered
+                && m.payload == [WIRE_TAG_SERVER_IN_GAME_ACK, 2])
+    );
     assert!(
         shared_flushed
             .borrow()
@@ -2387,7 +2391,7 @@ fn client_room_hardens_early_bulk_app_msg_unsolicited_ack_mtu_pause_and_scope_ac
             session: sid,
             lane: Lane::ReliableOrdered,
             received_at: Timestamp::from_millis(1),
-            payload: vec![WIRE_TAG_SERVER_IN_GAME_ACK],
+            payload: vec![WIRE_TAG_SERVER_IN_GAME_ACK, 2],
         }));
 
     let mut client = ClientRoom::new(drv, schemas, ClientRoomConfig::default());
@@ -2430,7 +2434,7 @@ fn client_room_hardens_early_bulk_app_msg_unsolicited_ack_mtu_pause_and_scope_ac
             session: sid,
             lane: Lane::ReliableOrdered,
             received_at: Timestamp::from_millis(3),
-            payload: vec![WIRE_TAG_SERVER_IN_GAME_ACK],
+            payload: vec![WIRE_TAG_SERVER_IN_GAME_ACK, 2],
         }));
     c_evs.clear();
     let _ = client.poll(Timestamp::from_millis(3), PollBudget::default(), &mut c_evs);
@@ -2969,7 +2973,7 @@ fn mode_b_redundant_input_bundle_recovers_dropped_frames_dedups_and_drives_clock
             session: sid,
             lane: Lane::ReliableOrdered,
             received_at: t0,
-            payload: vec![WIRE_TAG_SERVER_IN_GAME_ACK],
+            payload: vec![WIRE_TAG_SERVER_IN_GAME_ACK, 2],
         }));
     let _ = ws_client.poll(t0, PollBudget::default(), &mut c_evs);
     ws_client.driver_mut().staged_outbound.clear();
@@ -3141,7 +3145,7 @@ fn lifecycle_burst_coalesces_blocked_acks_and_fences_old_lane_zero() {
     client.signal_in_game().unwrap();
     client.driver_mut().inbound.push_back(inbound(
         Lane::ReliableOrdered,
-        vec![WIRE_TAG_SERVER_IN_GAME_ACK],
+        vec![WIRE_TAG_SERVER_IN_GAME_ACK, 2],
     ));
     poll(&mut client);
     client.driver_mut().flushed_outbound.clear();
