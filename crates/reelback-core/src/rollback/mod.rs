@@ -505,6 +505,29 @@ pub struct ReconcileKinematics {
     pub authoritative_sleeping: bool,
 }
 
+impl ReconcileKinematics {
+    /// Constructs a 2D planar reconciliation target (`z = 0`, yaw around `+Z`) deterministically
+    /// without requiring `std` trigonometry.
+    #[inline]
+    #[must_use]
+    pub fn from_2d(
+        position: [f64; 2],
+        angle_rad: f32,
+        linear_velocity: [f32; 2],
+        angular_velocity_rad_s: f32,
+        authoritative_sleeping: bool,
+    ) -> Self {
+        let (sz, cw) = crate::math::sin_cos_f32(angle_rad * 0.5);
+        Self {
+            position: [position[0], position[1], 0.0],
+            rotation: [0.0, 0.0, sz, cw],
+            linear_velocity: [linear_velocity[0], linear_velocity[1], 0.0],
+            angular_velocity: [0.0, 0.0, angular_velocity_rad_s],
+            authoritative_sleeping,
+        }
+    }
+}
+
 /// Tier-3 optional backend capability applying Mode B corrections without invalidating contact
 /// warm-start caches or waking sleeping resting stacks (ADR-0001).
 pub trait NonDestructiveReconcile {

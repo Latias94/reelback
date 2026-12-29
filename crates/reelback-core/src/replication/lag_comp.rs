@@ -51,8 +51,14 @@ impl LagCompQuery {
 pub struct LagCompHit {
     /// Entity struck by the ray (hitbox or dynamic occluder).
     pub entity: EntityKey,
+    /// Caller-assigned sub-volume identifier (e.g., headshot vs torso hitbox).
+    pub volume_id: u32,
     /// Hit distance along the ray in meters.
     pub distance: f64,
+    /// World-space double-precision impact point (`ray.origin + ray.dir * distance`).
+    pub hit_position: [f64; 3],
+    /// Outward unit surface normal at the impact point (zeroed if degenerate).
+    pub hit_normal: [f32; 3],
     /// True if a dynamic occluder (door/vehicle/platform) blocked line of sight before any target.
     pub is_occluder: bool,
     /// Historical tick evaluated.

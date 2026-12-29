@@ -385,7 +385,14 @@ impl LagCompBackend for LagCompRing3d {
 
         best_f64.map(|(distance, pair)| LagCompHit {
             entity: pair.entity,
+            volume_id: pair.volume_id,
             distance,
+            hit_position: [
+                query.ray.origin_f64[0] + dir[0] * distance,
+                query.ray.origin_f64[1] + dir[1] * distance,
+                query.ray.origin_f64[2] + dir[2] * distance,
+            ],
+            hit_normal: [0.0; 3],
             is_occluder: pair.is_occluder,
             rewind_tick: norm_tick,
             alpha_permille: norm_alpha,
