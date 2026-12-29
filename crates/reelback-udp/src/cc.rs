@@ -69,6 +69,114 @@ struct AckBucket {
     bytes: u64,
 }
 
+/// Fixed 128-sample sliding outcome window for zero-alloc loss-rate estimation.
+#[derive(Debug, Clone, Copy, Default)]
+struct LossWindow {
+    lost_bits: u128,
+    samples: u32,
+}
+
+impl LossWindow {
+    fn record(&mut self, lost: bool) {
+        self.lost_bits = (self.lost_bits << 1) | u128::from(lost);
+        self.samples = (self.samples + 1).min(128);
+    }
+
+    fn ppm(&self) -> Option<u32> {
+        if self.samples == 0 {
+            return None;
+        }
+        Some(
+            ((u64::from(self.lost_bits.count_ones()) * 1_000_000) / u64::from(self.samples)) as u32,
+        )
+    }
+}
+
+/// Receiver-side sequence gap loss tracker tolerating up to 4-packet reordering before
+/// classifying missing sequence numbers as lost.
+#[derive(Debug, Clone, Copy, Default)]
+struct RxSeqLossTracker {
+    highest_seq: u64,
+    /// Bit `k` (`0..64`) is set iff `highest_seq - k` was observed.
+    seen_mask: u64,
+    retired: LossWindow,
+}
+
+impl RxSeqLossTracker {
+    const REORDER_SLACK: u32 = 4;
+
+    fn observe(&mut self, seq: u64) {
+        if seq == 0 {
+            return;
+        }
+        if self.highest_seq == 0 {
+            self.highest_seq = seq;
+            self.seen_mask = 1;
+            return;
+        }
+        if seq > self.highest_seq {
+            let advance = seq - self.highest_seq;
+            if advance >= 64 {
+                // Flush the previous window into retired outcomes, capping giant skips to 128.
+                let flush_count = self.highest_seq.min(64) as u32;
+                for bit in (0..flush_count).rev() {
+                    self.retired.record(((self.seen_mask >> bit) & 1) == 0);
+                }
+                let gap = (advance - 64).min(128);
+                for _ in 0..gap {
+                    self.retired.record(true);
+                }
+                self.highest_seq = seq;
+                self.seen_mask = 1;
+            } else {
+                let shift = advance as u32;
+                let prev_valid = self.highest_seq.min(64) as u32;
+                if prev_valid + shift > 64 {
+                    let retire_n = (prev_valid + shift) - 64;
+                    let start_bit = prev_valid.saturating_sub(1);
+                    for i in 0..retire_n {
+                        let bit = start_bit.saturating_sub(i);
+                        self.retired.record(((self.seen_mask >> bit) & 1) == 0);
+                    }
+                }
+                self.seen_mask = (self.seen_mask << shift) | 1;
+                self.highest_seq = seq;
+            }
+        } else {
+            let delta = self.highest_seq - seq;
+            if delta < 64 {
+                self.seen_mask |= 1u64 << (delta as u32);
+            }
+        }
+    }
+
+    fn ppm(&self) -> Option<u32> {
+        if self.highest_seq == 0 {
+            return None;
+        }
+        // Combine retired outcomes with settled in-window packets older than REORDER_SLACK.
+        let mut lost = u64::from(self.retired.lost_bits.count_ones());
+        let mut total = u64::from(self.retired.samples);
+        let in_window = self.highest_seq.min(64) as u32;
+        if in_window > Self::REORDER_SLACK {
+            let settled = in_window - Self::REORDER_SLACK;
+            for bit in Self::REORDER_SLACK..in_window {
+                if ((self.seen_mask >> bit) & 1) == 0 {
+                    lost += 1;
+                }
+            }
+            total += u64::from(settled);
+        } else {
+            // Very early in session (< 5 packets): still report 0 ppm once traffic flows.
+            return Some(0);
+        }
+        if total == 0 {
+            return Some(0);
+        }
+        Some(((lost * 1_000_000) / total) as u32)
+    }
+}
+
 /// Pure `#![no_std]` zero-allocation congestion controller, pacer, goodput tracker, and blackhole
 /// MTU detector for a single UDP session.
 #[derive(Debug, Clone)]
@@ -79,6 +187,8 @@ pub(crate) struct UdpCongestionControl {
     delay: DelayRateController,
     goodput: GoodputWindow,
     path: BlackholeMtuDetector,
+    tx_loss: LossWindow,
+    rx_loss: RxSeqLossTracker,
 }
 #[derive(Debug, Clone)]
 struct TokenBucketPacer {
@@ -156,6 +266,8 @@ impl UdpCongestionControl {
                 blackhole_failing_wire_bytes: None,
                 last_blackhole_rto_at: None,
             },
+            tx_loss: LossWindow::default(),
+            rx_loss: RxSeqLossTracker::default(),
         }
     }
     pub(crate) fn set_max_datagram_bytes(&mut self, mtu: usize) {
@@ -196,8 +308,9 @@ impl UdpCongestionControl {
             .saturating_add(bytes as u64);
         self.delay.refresh_alr_window(now, self.max_datagram_bytes);
     }
-    pub(crate) fn on_packet_received(&mut self, now: Timestamp, _wire_bytes: usize) {
+    pub(crate) fn on_packet_received(&mut self, now: Timestamp, seq: u64, _wire_bytes: usize) {
         self.path.last_peer_rx_at = now;
+        self.rx_loss.observe(seq);
     }
     /// Records confirmed acked reliable bytes for `yojimbo`-style goodput estimation and blackhole reset.
     pub(crate) fn on_reliable_acked(
@@ -211,6 +324,7 @@ impl UdpCongestionControl {
         }
         self.path.on_ack(max_acked_wire_bytes);
         self.goodput.record(now, acked_bytes);
+        self.tx_loss.record(false);
     }
     pub(crate) fn on_rtt_sample(&mut self, now: Timestamp, sample: u64, srtt: u64, backlog: bool) {
         self.delay.on_rtt_sample(
@@ -237,6 +351,7 @@ impl UdpCongestionControl {
         last_tx_wire_bytes: usize,
         chunk_first_sent_at: Timestamp,
     ) -> Option<usize> {
+        self.tx_loss.record(true);
         if self.config.enabled {
             self.delay
                 .apply_backoff(now, srtt_us.unwrap_or(MIN_BACKOFF_US), self.config);
@@ -280,6 +395,18 @@ impl UdpCongestionControl {
     pub(crate) fn acked_bandwidth_bps(&self, now: Timestamp) -> Option<u64> {
         self.goodput.acked_bandwidth_bps(now)
     }
+    /// Rolling packet loss estimate in parts-per-million combining sender retransmits and
+    /// receiver sequence gaps.
+    #[inline]
+    #[must_use]
+    pub(crate) fn packet_loss_ppm(&self) -> Option<u32> {
+        match (self.tx_loss.ppm(), self.rx_loss.ppm()) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (Some(a), None) | (None, Some(a)) => Some(a),
+            (None, None) => None,
+        }
+    }
+
     /// Estimated bottleneck queueing delay above baseline `min_rtt` in microseconds.
     #[inline]
     #[must_use]
@@ -675,7 +802,7 @@ mod tests {
         }
 
         // Now a small Ping/ACK arrives at 1500ms proving path is alive for small packets!
-        cc.on_packet_received(Timestamp::from_millis(1_500), 64);
+        cc.on_packet_received(Timestamp::from_millis(1_500), 1, 64);
         let mut shrunk = None;
         for i in 1u64..=4 {
             shrunk = cc.on_reliable_retransmit(
@@ -690,7 +817,7 @@ mod tests {
         cc.set_max_datagram_bytes(BLACKHOLE_STEP_DATAGRAM_BYTES);
 
         // Four more large RTOs while coalesced 700B snapshots still arrive -> step down to 576B floor!
-        cc.on_packet_received(Timestamp::from_millis(3_000), 700);
+        cc.on_packet_received(Timestamp::from_millis(3_000), 2, 700);
         for i in 1u64..=4 {
             shrunk = cc.on_reliable_retransmit(
                 Timestamp::from_millis(3_000 + i * 200),
@@ -755,7 +882,7 @@ mod tests {
         // 4. Simultaneous burst of 4 large RTOs in the same millisecond must NOT false-trigger MTU shrink.
         let mut cc2 = UdpCongestionControl::new(CongestionConfig::default(), 1200, Timestamp::ZERO);
         let sent_at = Timestamp::from_millis(10);
-        cc2.on_packet_received(Timestamp::from_millis(200), 64);
+        cc2.on_packet_received(Timestamp::from_millis(200), 1, 64);
         let mut shrunk = None;
         for _ in 0..8 {
             shrunk = cc2.on_reliable_retransmit(

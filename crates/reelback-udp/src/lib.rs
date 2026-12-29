@@ -115,7 +115,7 @@ pub use crypto::{
     CookieSecret, CryptoError, DataDirection, HandshakeContext, HandshakeKeys, HandshakeTranscript,
     ReplayWindow, SessionKeys, UdpPsk, UdpPublicKey, UdpServerKeypair,
 };
-pub use endpoint::{UdpClientCore, UdpConfig, UdpDatagram, UdpServerCore};
+pub use endpoint::{DeferredAuthHook, UdpClientCore, UdpConfig, UdpDatagram, UdpServerCore};
 pub use reliable::ReliableLaneConfig;
 #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
 pub use socket::{UdpClientDriver, UdpEndpoint, UdpServerDriver, UdpSocketBridge};

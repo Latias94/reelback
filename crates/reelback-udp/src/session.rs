@@ -2,12 +2,32 @@
 use super::*;
 use reelback_core::{OutboundSendDisposition, validate_outbound_send};
 
+const RELIABLE_LANE_COUNT: usize = 4;
+
+const RELIABLE_LANES: [Lane; RELIABLE_LANE_COUNT] = [
+    Lane::ReliableUnordered,
+    Lane::ReliableBulk,
+    Lane::ReliableOrdered,
+    Lane::ReliableOrderedGameplay,
+];
+
+#[inline]
+const fn reliable_slot(lane: Lane) -> Option<usize> {
+    match lane {
+        Lane::ReliableUnordered => Some(0),
+        Lane::ReliableBulk => Some(1),
+        Lane::ReliableOrdered => Some(2),
+        Lane::ReliableOrderedGameplay => Some(3),
+        Lane::UnreliableFast | Lane::UnreliableLatest => None,
+    }
+}
+
 struct TxPacketBuilder {
     packet: Vec<u8>,
     max_len: usize,
     frames_left: u16,
     payload_bytes: usize,
-    emitted: [([u32; 64], usize); 2],
+    emitted: [([u32; 64], usize); RELIABLE_LANE_COUNT],
 }
 impl TxPacketBuilder {
     fn new(max_plaintext: usize, frames: u16) -> Self {
@@ -18,7 +38,7 @@ impl TxPacketBuilder {
             max_len: DATA_HEADER_BYTES + max_plaintext,
             frames_left: frames,
             payload_bytes: 0,
-            emitted: [([0; 64], 0); 2],
+            emitted: [([0; 64], 0); RELIABLE_LANE_COUNT],
         }
     }
     fn remaining(&self) -> usize {
@@ -48,7 +68,7 @@ impl TxPacketBuilder {
     fn reliable(
         &mut self,
         lane: &mut ReliableLaneState,
-        bulk: bool,
+        slot_idx: usize,
         now: Timestamp,
         rtt: &RttEstimator,
         cwnd: (usize, bool),
@@ -58,7 +78,7 @@ impl TxPacketBuilder {
             cwnd_remaining_bytes: cwnd.0,
             allow_min_progress: cwnd.1,
         };
-        let Some((seqs, count)) = self.emitted.get_mut(usize::from(bulk)) else {
+        let Some((seqs, count)) = self.emitted.get_mut(slot_idx) else {
             return false;
         };
         let Some(slot) = seqs.get_mut(*count) else {
@@ -138,11 +158,12 @@ pub(super) struct UdpSessionState {
     max_tx_plaintext: usize,
     fast_tx: VecDeque<OutboundMessage>,
     fast_tx_bytes: usize,
-    pub(super) bulk: ReliableLaneState,
-    ordered: ReliableLaneState,
+    latest_tx: VecDeque<OutboundMessage>,
+    latest_tx_bytes: usize,
+    pub(super) reliable: [ReliableLaneState; RELIABLE_LANE_COUNT],
     rtt: RttEstimator,
     cc: UdpCongestionControl,
-    bulk_first: bool,
+    reliable_cursor: usize,
     fast_first: bool,
     tx_bytes: u64,
     rx_bytes: u64,
@@ -183,10 +204,7 @@ impl UdpSessionState {
                 limits.preferred_bulk_chunk,
             )
         };
-        let (bulk, ordered) = (
-            make_lane(Lane::ReliableBulk),
-            make_lane(Lane::ReliableOrdered),
-        );
+        let reliable = RELIABLE_LANES.map(make_lane);
         Self {
             peer_budget: ReassemblyLedger::new(
                 config.reassembly_budget.max_per_peer_reassembly_bytes,
@@ -206,15 +224,16 @@ impl UdpSessionState {
             max_tx_plaintext,
             fast_tx: VecDeque::new(),
             fast_tx_bytes: 0,
-            bulk,
-            ordered,
+            latest_tx: VecDeque::new(),
+            latest_tx_bytes: 0,
+            reliable,
             rtt: RttEstimator::default(),
             cc: UdpCongestionControl::new(
                 config.congestion,
                 DATA_OVERHEAD_BYTES.saturating_add(max_tx_plaintext),
                 now,
             ),
-            bulk_first: false,
+            reliable_cursor: 2, // Start on ReliableOrdered
             fast_first: true,
             tx_bytes: 0,
             rx_bytes: 0,
@@ -244,38 +263,45 @@ impl UdpSessionState {
         let new_chunk = new_pt
             .saturating_sub(crate::wire::INNER_RELIABLE_CHUNK_HEADER_BYTES)
             .max(64);
-        // Atomic pre-validation across both lanes before mutating MTU, CC, limits, or queues.
-        if !self.bulk.tx.can_refragment_for_max_chunk_payload(new_chunk)
-            || !self
-                .ordered
-                .tx
-                .can_refragment_for_max_chunk_payload(new_chunk)
+        // Atomic pre-validation across all reliable lanes before mutating MTU, CC, limits, or queues.
+        if !self
+            .reliable
+            .iter()
+            .all(|l| l.tx.can_refragment_for_max_chunk_payload(new_chunk))
         {
             return false;
         }
         self.max_tx_plaintext = new_pt;
         self.cc
             .set_max_datagram_bytes(DATA_OVERHEAD_BYTES.saturating_add(new_pt));
-        self.bulk.tx.refragment_for_max_chunk_payload(new_chunk);
-        self.ordered.tx.refragment_for_max_chunk_payload(new_chunk);
+        for lane in &mut self.reliable {
+            lane.tx.refragment_for_max_chunk_payload(new_chunk);
+        }
         self.limits.max_unreliable_payload = self.limits.max_unreliable_payload.min(new_unrel);
         self.limits.preferred_bulk_chunk = self.limits.preferred_bulk_chunk.min(new_chunk);
         // The negotiated message ceiling already fits the minimum path payload.
         self.limits.revision = self.limits.revision.saturating_add(1);
 
         // Prune any already-queued unreliable datagrams that now exceed the narrowed MTU so
-        // `fast_tx` can never wedge or spin `next_wakeup()`.
+        // unreliable queues can never wedge or spin `next_wakeup()`.
         let max_fast = self.limits.max_unreliable_payload;
-        let mut retained = VecDeque::with_capacity(self.fast_tx.len());
-        while let Some(msg) = self.fast_tx.pop_front() {
-            if msg.payload.len() > max_fast {
-                self.fast_tx_bytes = self.fast_tx_bytes.saturating_sub(msg.payload.len());
-                self.application_drops = self.application_drops.saturating_add(1);
-            } else {
-                retained.push_back(msg);
+        let mut drops = 0u64;
+        for (queue, bytes) in [
+            (&mut self.fast_tx, &mut self.fast_tx_bytes),
+            (&mut self.latest_tx, &mut self.latest_tx_bytes),
+        ] {
+            let mut retained = VecDeque::with_capacity(queue.len());
+            while let Some(msg) = queue.pop_front() {
+                if msg.payload.len() > max_fast {
+                    *bytes = bytes.saturating_sub(msg.payload.len());
+                    drops = drops.saturating_add(1);
+                } else {
+                    retained.push_back(msg);
+                }
             }
+            *queue = retained;
         }
-        self.fast_tx = retained;
+        self.application_drops = self.application_drops.saturating_add(drops);
 
         let _ = events.push(TransportEvent::PayloadLimitsChanged {
             session: self.session_id,
@@ -290,32 +316,46 @@ impl UdpSessionState {
 
     #[inline]
     fn has_reliable_backlog(&self) -> bool {
-        self.ordered.tx.has_backlog() || self.bulk.tx.has_backlog()
+        self.reliable.iter().any(|l| l.tx.has_backlog())
     }
 
     #[inline]
     fn cwnd_budget(&self) -> (usize, bool) {
         let cwnd = self.cc.cwnd_bytes(self.rtt.srtt_us());
-        let total_unacked = self
-            .ordered
-            .tx
-            .unacked_bytes()
-            .saturating_add(self.bulk.tx.unacked_bytes());
+        let total_unacked: usize = self
+            .reliable
+            .iter()
+            .map(|l| l.tx.unacked_bytes())
+            .fold(0, usize::saturating_add);
         (cwnd.saturating_sub(total_unacked), total_unacked == 0)
     }
 
     #[inline]
     fn has_reliable_tx_work(&self, now: Timestamp) -> bool {
         let (cwnd_rem, allow_min) = self.cwnd_budget();
-        self.ordered
-            .tx
-            .next_tx_wakeup(now, cwnd_rem, allow_min, self.max_tx_plaintext)
-            .is_some_and(|t| t <= now)
-            || self
-                .bulk
-                .tx
-                .next_tx_wakeup(now, cwnd_rem, allow_min, self.max_tx_plaintext)
+        self.reliable.iter().any(|l| {
+            l.tx.next_tx_wakeup(now, cwnd_rem, allow_min, self.max_tx_plaintext)
                 .is_some_and(|t| t <= now)
+        })
+    }
+
+    fn evict_latest_for_room(&mut self, config: &UdpConfig, incoming_len: usize) {
+        while let Some(front) = self.latest_tx.front() {
+            let total_msgs = self.fast_tx.len() + self.latest_tx.len();
+            let total_bytes = self
+                .fast_tx_bytes
+                .saturating_add(self.latest_tx_bytes)
+                .saturating_add(incoming_len);
+            if total_msgs < config.max_fast_queued_messages
+                && total_bytes <= config.max_fast_queued_bytes
+            {
+                break;
+            }
+            let drop_len = front.payload.len();
+            self.latest_tx.pop_front();
+            self.latest_tx_bytes = self.latest_tx_bytes.saturating_sub(drop_len);
+            self.application_drops = self.application_drops.saturating_add(1);
+        }
     }
 
     pub(super) fn try_send(
@@ -338,10 +378,16 @@ impl UdpSessionState {
             return Ok(());
         };
         match message.lane {
-            Lane::UnreliableFast | Lane::UnreliableLatest => {
+            Lane::UnreliableFast => {
                 let len = message.payload.len();
-                if self.fast_tx.len() >= config.max_fast_queued_messages
-                    || self.fast_tx_bytes.saturating_add(len) > config.max_fast_queued_bytes
+                // Stale UnreliableLatest snapshots NEVER starve UnreliableFast inputs/ACKs.
+                self.evict_latest_for_room(config, len);
+                if self.fast_tx.len() + self.latest_tx.len() >= config.max_fast_queued_messages
+                    || self
+                        .fast_tx_bytes
+                        .saturating_add(self.latest_tx_bytes)
+                        .saturating_add(len)
+                        > config.max_fast_queued_bytes
                 {
                     return Err(RejectedMessage {
                         message,
@@ -352,9 +398,39 @@ impl UdpSessionState {
                 self.fast_tx.push_back(message);
                 Ok(())
             }
-            Lane::ReliableBulk | Lane::ReliableUnordered => self.bulk.tx.enqueue(message),
-            Lane::ReliableOrdered | Lane::ReliableOrderedGameplay => {
-                self.ordered.tx.enqueue(message)
+            Lane::UnreliableLatest => {
+                let len = message.payload.len();
+                self.evict_latest_for_room(config, len);
+                if self.fast_tx.len() + self.latest_tx.len() >= config.max_fast_queued_messages
+                    || self
+                        .fast_tx_bytes
+                        .saturating_add(self.latest_tx_bytes)
+                        .saturating_add(len)
+                        > config.max_fast_queued_bytes
+                {
+                    // Shed incoming replaceable snapshot rather than blocking or starving inputs.
+                    self.application_drops = self.application_drops.saturating_add(1);
+                    return Ok(());
+                }
+                self.latest_tx_bytes = self.latest_tx_bytes.saturating_add(len);
+                self.latest_tx.push_back(message);
+                Ok(())
+            }
+            lane => {
+                let Some(idx) = reliable_slot(lane) else {
+                    return Err(RejectedMessage {
+                        message,
+                        error: SendError::UnsupportedLane,
+                    });
+                };
+                if let Some(state) = self.reliable.get_mut(idx) {
+                    state.tx.enqueue(message)
+                } else {
+                    Err(RejectedMessage {
+                        message,
+                        error: SendError::UnsupportedLane,
+                    })
+                }
             }
         }
     }
@@ -423,7 +499,7 @@ impl UdpSessionState {
             self.remote_addr = from;
         }
         self.last_rx_at = now;
-        self.cc.on_packet_received(now, data.len());
+        self.cc.on_packet_received(now, seq, data.len());
 
         let mut plaintext = core::mem::take(&mut self.rx_scratch);
         let mut frames = Vec::new();
@@ -492,6 +568,7 @@ impl UdpSessionState {
                     self.remote_addr = from;
                 }
                 self.last_rx_at = now;
+                self.cc.on_packet_received(now, seq, data.len());
                 self.peer_id = outcome.auth_accept;
                 // Process any piggybacked frames in this same `AuthAccept` packet after applying limits.
                 self.process_decoded_frames(&frames, now, &mut outcome, global);
@@ -543,8 +620,10 @@ impl UdpSessionState {
                         declared_total_bytes,
                         data,
                     };
-                    match lane {
-                        Lane::ReliableBulk | Lane::ReliableUnordered => self.bulk.on_chunk(
+                    if let Some(idx) = reliable_slot(lane)
+                        && let Some(state) = self.reliable.get_mut(idx)
+                    {
+                        state.on_chunk(
                             self.session_id,
                             chunk,
                             now,
@@ -553,20 +632,7 @@ impl UdpSessionState {
                                 peer: &mut self.peer_budget,
                                 global,
                             },
-                        ),
-                        Lane::ReliableOrdered | Lane::ReliableOrderedGameplay => {
-                            self.ordered.on_chunk(
-                                self.session_id,
-                                chunk,
-                                now,
-                                inbound,
-                                &mut Credits {
-                                    peer: &mut self.peer_budget,
-                                    global,
-                                },
-                            )
-                        }
-                        Lane::UnreliableFast | Lane::UnreliableLatest => {}
+                        );
                     }
                 }
                 InnerFrame::ReliableAck {
@@ -575,19 +641,14 @@ impl UdpSessionState {
                     sack_bits,
                     echo_seq,
                 } => {
-                    let prog = match lane {
-                        Lane::ReliableBulk | Lane::ReliableUnordered => {
-                            self.bulk
-                                .tx
-                                .on_ack(una, sack_bits, echo_seq, now, &mut self.rtt)
-                        }
-                        Lane::ReliableOrdered | Lane::ReliableOrderedGameplay => self
-                            .ordered
+                    let prog = if let Some(idx) = reliable_slot(lane)
+                        && let Some(state) = self.reliable.get_mut(idx)
+                    {
+                        state
                             .tx
-                            .on_ack(una, sack_bits, echo_seq, now, &mut self.rtt),
-                        Lane::UnreliableFast | Lane::UnreliableLatest => {
-                            crate::reliable::AckProgress::default()
-                        }
+                            .on_ack(una, sack_bits, echo_seq, now, &mut self.rtt)
+                    } else {
+                        crate::reliable::AckProgress::default()
                     };
                     if prog.acked_bytes > 0 {
                         self.cc
@@ -636,15 +697,13 @@ impl UdpSessionState {
                         outcome.remote_disconnect = Some(DisconnectReason::RemoteClose(code));
                     }
                 }
-                InnerFrame::ReliableSkip { lane, chunk_seq } => match lane {
-                    Lane::ReliableBulk | Lane::ReliableUnordered => {
-                        self.bulk.rx.on_skip(chunk_seq, now)
+                InnerFrame::ReliableSkip { lane, chunk_seq } => {
+                    if let Some(idx) = reliable_slot(lane)
+                        && let Some(state) = self.reliable.get_mut(idx)
+                    {
+                        state.rx.on_skip(chunk_seq, now);
                     }
-                    Lane::ReliableOrdered | Lane::ReliableOrderedGameplay => {
-                        self.ordered.rx.on_skip(chunk_seq, now)
-                    }
-                    Lane::UnreliableFast | Lane::UnreliableLatest => {}
-                },
+                }
             }
         }
 
@@ -697,10 +756,14 @@ impl UdpSessionState {
     fn drive_pmtu_and_timers(&mut self, now: Timestamp, events: &mut BoundedEventQueue) {
         let srtt = self.rtt.srtt_us();
         let mut shrink = None;
-        for lane in [&mut self.ordered, &mut self.bulk] {
+        for lane in &mut self.reliable {
             lane.tx.drive_timers(now, |timeout, wire, sent| {
                 if shrink.is_none() {
                     shrink = self
+                        .cc
+                        .on_reliable_retransmit(now, srtt, timeout, wire, sent);
+                } else {
+                    let _ = self
                         .cc
                         .on_reliable_retransmit(now, srtt, timeout, wire, sent);
                 }
@@ -746,9 +809,11 @@ impl UdpSessionState {
             } else {
                 self.cc.record_wire_bytes(now, wire_len);
             }
-            for (lane, (seqs, n)) in [&mut self.ordered, &mut self.bulk].into_iter().zip(emitted) {
-                lane.tx
-                    .record_tx_packet_wire_bytes(seqs.get(..n).unwrap_or_default(), wire_len);
+            for (lane, (seqs, n)) in self.reliable.iter_mut().zip(emitted) {
+                if n > 0 {
+                    lane.tx
+                        .record_tx_packet_wire_bytes(seqs.get(..n).unwrap_or_default(), wire_len);
+                }
             }
         }
     }
@@ -781,11 +846,12 @@ impl UdpSessionState {
             self.last_ping_sent_at = now;
         }
         // Due ACKs are control traffic. Delayed ACKs may use leftover space below.
-        b.ack(&mut self.ordered, now, false);
-        b.ack(&mut self.bulk, now, false);
+        for lane in &mut self.reliable {
+            b.ack(lane, now, false);
+        }
         let paced = self.cc.can_send_paced();
         let fast_first = self.fast_first || !paced;
-        let bulk_first = self.bulk_first;
+        let start_lane = self.reliable_cursor % RELIABLE_LANE_COUNT;
         let mut first_reliable = true;
         while b.frames_left > 0 {
             let before = b.frames_left;
@@ -793,17 +859,16 @@ impl UdpSessionState {
                 self.fast_first = false;
             }
             if paced {
-                for bulk in [bulk_first, !bulk_first] {
+                for offset in 0..RELIABLE_LANE_COUNT {
+                    let idx = (start_lane + offset) % RELIABLE_LANE_COUNT;
                     let cwnd = self.cwnd_budget();
-                    let lane = if bulk {
-                        &mut self.bulk
-                    } else {
-                        &mut self.ordered
+                    let Some(lane) = self.reliable.get_mut(idx) else {
+                        continue;
                     };
-                    if b.reliable(lane, bulk, now, &self.rtt, cwnd) && first_reliable {
-                        self.bulk_first = !bulk;
+                    if b.reliable(lane, idx, now, &self.rtt, cwnd) && first_reliable {
+                        self.reliable_cursor = (idx + 1) % RELIABLE_LANE_COUNT;
                         first_reliable = false;
-                        if !fast_first && self.fast_tx.iter().any(|m| !m.is_expired(now)) {
+                        if !fast_first && self.has_unexpired_unreliable(now) {
                             self.fast_first = true;
                         }
                     }
@@ -817,34 +882,45 @@ impl UdpSessionState {
             }
         }
         if !b.empty() {
-            b.ack(&mut self.ordered, now, true);
-            b.ack(&mut self.bulk, now, true);
+            for lane in &mut self.reliable {
+                b.ack(lane, now, true);
+            }
         }
     }
+    fn has_unexpired_unreliable(&self, now: Timestamp) -> bool {
+        self.fast_tx.iter().any(|m| !m.is_expired(now))
+            || self.latest_tx.iter().any(|m| !m.is_expired(now))
+    }
     fn pack_fast(&mut self, b: &mut TxPacketBuilder, now: Timestamp) -> bool {
-        while let Some(msg) = self.fast_tx.front() {
-            let len = msg.payload.len();
-            let expired = msg.is_expired(now);
-            if !expired
-                && !b.append(
-                    if msg.is_replaceable() {
-                        InnerFrame::LatestDatagram(&msg.payload)
-                    } else {
-                        InnerFrame::FastDatagram(&msg.payload)
-                    },
-                    INNER_FAST_HEADER_BYTES + len,
-                )
-            {
-                return false;
+        // Prioritize UnreliableFast inputs/ACKs strictly ahead of UnreliableLatest snapshots.
+        for (queue, bytes) in [
+            (&mut self.fast_tx, &mut self.fast_tx_bytes),
+            (&mut self.latest_tx, &mut self.latest_tx_bytes),
+        ] {
+            while let Some(msg) = queue.front() {
+                let len = msg.payload.len();
+                let expired = msg.is_expired(now);
+                if !expired
+                    && !b.append(
+                        if msg.is_replaceable() {
+                            InnerFrame::LatestDatagram(&msg.payload)
+                        } else {
+                            InnerFrame::FastDatagram(&msg.payload)
+                        },
+                        INNER_FAST_HEADER_BYTES + len,
+                    )
+                {
+                    return false;
+                }
+                *bytes = bytes.saturating_sub(len);
+                queue.pop_front();
+                if expired {
+                    self.application_drops = self.application_drops.saturating_add(1);
+                    continue;
+                }
+                b.payload_bytes += len;
+                return true;
             }
-            self.fast_tx_bytes = self.fast_tx_bytes.saturating_sub(len);
-            self.fast_tx.pop_front();
-            if expired {
-                self.application_drops = self.application_drops.saturating_add(1);
-                continue;
-            }
-            b.payload_bytes += len;
-            return true;
         }
         false
     }
@@ -874,31 +950,24 @@ impl UdpSessionState {
             });
         };
         if !self.fast_tx.is_empty()
+            || !self.latest_tx.is_empty()
             || self.pending_pong.is_some()
             || self.pending_handshake_confirm
             || self.pending_auth_accept.is_some()
         {
             consider(now);
         }
-        if let Some(ts) = self.ordered.rx.next_ack_wakeup(now) {
-            consider(ts);
-        }
-        if let Some(ts) = self.bulk.rx.next_ack_wakeup(now) {
-            consider(ts);
+        for lane in &self.reliable {
+            if let Some(ts) = lane.rx.next_ack_wakeup(now) {
+                consider(ts);
+            }
         }
         let pace_wake = self.cc.next_pacing_wakeup(now);
         let (cwnd_rem, allow_min) = self.cwnd_budget();
-        for tx_ts in [
-            self.ordered
-                .tx
-                .next_tx_wakeup(now, cwnd_rem, allow_min, self.max_tx_plaintext),
-            self.bulk
-                .tx
-                .next_tx_wakeup(now, cwnd_rem, allow_min, self.max_tx_plaintext),
-        ]
-        .into_iter()
-        .flatten()
-        {
+        for tx_ts in self.reliable.iter().filter_map(|lane| {
+            lane.tx
+                .next_tx_wakeup(now, cwnd_rem, allow_min, self.max_tx_plaintext)
+        }) {
             // Spin-free pacing: if reliable TX is ready now but token bucket is negative, schedule
             // the exact microsecond wakeup when tokens refill.
             if tx_ts <= now {
@@ -927,11 +996,12 @@ impl UdpSessionState {
     }
 
     pub(super) fn telemetry(&self, now: Timestamp) -> TransportTelemetry {
+        let [unordered, bulk, ordered, gameplay] = &self.reliable;
         TransportTelemetry {
             sampled_at: now,
             smoothed_rtt_us: self.rtt.srtt_us(),
             jitter_us: self.rtt.jitter_us(),
-            packet_loss_ppm: None,
+            packet_loss_ppm: self.cc.packet_loss_ppm(),
             max_consecutive_lost_run: self.replay.longest_gap(),
             tx_bytes: self.tx_bytes,
             rx_bytes: self.rx_bytes,
@@ -939,8 +1009,6 @@ impl UdpSessionState {
             estimated_bandwidth_bps: self.cc.estimated_bandwidth_bps(),
             acked_bandwidth_bps: self.cc.acked_bandwidth_bps(now),
             queue_delay_us: self.cc.queue_delay_us(),
-            // Report each shared queue once under its primary lane. Summing across
-            // the six slots must not double-count ARQ bytes or retransmissions.
             lanes: [
                 LaneTelemetry {
                     queued_messages: self.fast_tx.len(),
@@ -948,11 +1016,16 @@ impl UdpSessionState {
                     unacked_bytes: None,
                     software_retransmits: 0,
                 },
-                LaneTelemetry::default(),
-                LaneTelemetry::default(),
-                self.bulk.tx.telemetry(),
-                self.ordered.tx.telemetry(),
-                LaneTelemetry::default(),
+                LaneTelemetry {
+                    queued_messages: self.latest_tx.len(),
+                    queued_bytes: self.latest_tx_bytes,
+                    unacked_bytes: None,
+                    software_retransmits: 0,
+                },
+                unordered.tx.telemetry(),
+                bulk.tx.telemetry(),
+                ordered.tx.telemetry(),
+                gameplay.tx.telemetry(),
             ],
         }
     }
