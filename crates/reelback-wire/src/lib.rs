@@ -6,8 +6,10 @@
 //! - [`quant`]: Global dyadic fixed-point [`DyadicAxisConfig`], smallest-three quaternion codecs
 //!   (`Quat32` / `Quat62`), canonical `SimF32` gates (`NaN`/`±Inf`/subnormal/`< 1e-20` rejection).
 //! - [`schema`]: Closed-algebra [`ComponentSchema`], order-independent BLAKE3 [`SchemaTable`],
-//!   view-filtered `Full`/`Delta` codecs, opt-in [`FieldBitStats`], and
-//!   [`ComponentSchema::decode_into`] for whole-batch atomic decoding.
+//!   typed [`TypedComponent`] / [`ComponentProjection`], view-filtered `Full`/`Delta` codecs,
+//!   opt-in [`FieldBitStats`], and [`ComponentSchema::decode_into`] for whole-batch atomic decoding.
+//! - [`manifest`]: Unified [`ProtocolManifest`] fingerprinting registered components, gameplay
+//!   events, and spawn layouts under a single readiness digest (`alloc` feature).
 //! - [`error`]: Typed [`EncodeError`], [`DecodeError`], and layered [`DecodeBudget`] /
 //!   [`BudgetTracker`] DoS guards.
 //!

@@ -6,17 +6,19 @@ description: Fast diagnosis of common schema mismatches, baseline healing loops,
 ## Diagnosing schema rejection
 
 Look for `ServerRoomEvent::SchemaMismatchRejected` on the server. UDP, native WebTransport,
-WebSocket and the browser Worker propagate `AuthRejected(0x5343)` even after connection.
-Automatic fallback stops here. A handshake rejection can carry a different code.
-Correlate the session with server logs, especially for platform-driven Steam and WebRTC closes.
+WebSocket and the browser Worker propagate `DisconnectReason::AuthRejected(AuthRejectReason::SchemaMismatch)`
+(wire code `0x5343`) even after connection. Automatic fallback stops here. A handshake rejection
+can carry a different `AuthRejectReason`. Correlate the session with server logs, especially for
+platform-driven Steam and WebRTC closes.
 
 After loading assets, call `signal_in_game()` once. The client moves from `PeerStage::Loading`
-to `PeerStage::Entering` and waits for the server's schema check. Start sending inputs and app
-messages when `ClientRoomEvent::InGameConfirmed` changes the stage to `PeerStage::InGame`.
+to `PeerStage::Entering` and waits for the server's unified `ProtocolManifest` check. Start sending
+inputs and app messages when `ClientRoomEvent::InGameConfirmed` changes the stage to
+`PeerStage::InGame`.
 
-- Verify identical field names, `FieldKind` bounds, `ViewMask`, `residual_bits`, and schema
-  versions across Native and Wasm32 builds (`SchemaTable::fingerprint()` is registration-order
-  independent).
+- Verify identical field names, `FieldKind` bounds, `ViewMask`, `residual_bits`, gameplay events,
+  spawn layouts, and schema versions across Native and Wasm32 builds (`SchemaTable::fingerprint()`
+  and `ProtocolManifest` digests are registration-order independent).
 
 ## Remote Entities Never Receive State After Connecting
 

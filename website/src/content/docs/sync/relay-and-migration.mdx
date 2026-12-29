@@ -7,7 +7,7 @@ Imagine two players carrying one crate. One client simulates the crate and publi
 
 ## Hand off one entity
 
-Only the session owner can register an entity. A guest can request a temporary lease for a nearby contact island. `RelayPreset::cooperative_relay` allows **12 entities per guest**, up to **two hops**, with a **four-second** lease. Another guest must wait for release or expiry. Ownership changes advance `authority_epoch`.
+Only the session owner can register an entity. A guest can request a temporary lease for a nearby contact island. `RelayConfig::cooperative()` allows **12 entities per guest**, up to **two hops**, with a **four-second** lease. Another guest must wait for release or expiry. Ownership changes advance `authority_epoch`.
 
 Release and despawn both require the current `u32` authority epoch. The example verifies that stale requests fail after each handoff.
 
@@ -17,7 +17,7 @@ use reelback::relay::RelayError;
 
 fn main() {
     let (host, guest) = (PeerId(1), PeerId(2));
-    let mut table = RelayPreset::cooperative_relay().build_authority_table(host).unwrap();
+    let mut table = RelayConfig::cooperative().build_authority_table(host).unwrap();
     let _ = table.join_peer(guest, BeforeFrame(0));
     let key = EntityKey::try_from_raw(1, 0).unwrap();
     let now = Timestamp::ZERO;

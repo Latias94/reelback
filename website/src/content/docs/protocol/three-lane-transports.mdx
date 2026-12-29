@@ -1,50 +1,55 @@
 ---
-title: Semantic Three-Lane Transports
+title: Semantic Six-Lane Transports
 description: Zero double-ARQ across InMemory, pure-Rust AEAD UDP, QUIC WebTransport, WebRTC DataChannels, WebSocket fallback, and Steam SDR.
 ---
 
-Every transport in Reelback implements the `!Send`-friendly Sans-IO `TransportDriver` trait over
-exactly **three semantic lanes** (ADR-0003):
+Every transport in Reelback implements the `!Send`-friendly Sans-IO `ClientTransport` /
+`ServerTransport` (`TransportDriver`) contracts over **six semantic lanes** mapped onto each
+protocol's native datagram and stream primitives (ADR-0003):
 
 | Lane | Semantics | Traffic |
 | --- | --- | --- |
-| `Lane::UnreliableFast` *(0)* | Unordered, unreliable, no-Nagle datagrams (never drops OOO packets) | Inputs, `InputAck`, `StateAck`, `BaselineMissing`, delta state batches, clock pings |
-| `Lane::ReliableBulk` *(1)* | Reliable unordered/multiplexed bulk transfers (`2..=4` persistent QUIC streams) | `PortableCheckpoint`, full join snapshots, replay chunks |
-| `Lane::ReliableOrdered` *(2)* | Strictly ordered reliable control channel | `AuthHook` handshake, `ClientInGame` + schema fingerprint, `ScopeLifecycle` Spawn/Despawn |
+| `Lane::UnreliableFast` *(0)* | Unordered, unreliable, no-Nagle datagrams (non-replaceable) | Inputs (`0x4A`), `InputAck`, `StateAck`, `BaselineMissing`, clock pings |
+| `Lane::UnreliableLatest` *(1)* | Unordered, unreliable, replaceable latest-wins datagrams | Mode B `0x54`/`0x55` delta state snapshots (shed under WS congestion) |
+| `Lane::ReliableUnordered` *(2)* | Reliable unordered independent messages (zero cross-message HoL) | Independent fire-and-forget gameplay RPCs, chat, notifications |
+| `Lane::ReliableBulk` *(3)* | Reliable unordered/multiplexed bulk transfers (`2..=4` persistent QUIC streams) | `PortableCheckpoint`, full join snapshots, replay chunks |
+| `Lane::ReliableOrdered` *(4)* | Strictly ordered structural control channel | `AuthHook` handshake, `ClientInGame` + `ProtocolManifest`, `ScopeLifecycle` Spawn/Despawn |
+| `Lane::ReliableOrderedGameplay` *(5)* | Ordered gameplay stream isolated from structural control HoL | Sequenced gameplay RPCs, match-phase events, confirmation cuts |
 
-Mode B sends client inputs on Lane 0 in `0x4A` bundles. A single input uses `count = 1`, including when `ReliableFallback` clamps redundancy to one.
+Mode B sends client inputs on `Lane::UnreliableFast` in `0x4A` bundles. A single input uses `count = 1`, including when `ReliableFallback` clamps redundancy to one.
 
 ## Zero Double-ARQ & ACK Purity
 
 - **Smart transports never run software retransmission**: QUIC, Steam GNS, WebRTC SCTP, and TCP/WS
   own reliability natively (`software_retransmits == 0`).
 - **ACK lane purity**: `InputAck`, `StateAck`, and `BaselineMissing` travel strictly on
-  `Lane::UnreliableFast` so a dropped Lane 2 control message can never head-of-line block delta
+  `Lane::UnreliableFast` so a dropped ordered control message can never head-of-line block delta
   baseline advancement.
 - **Input ACK piggybacking** combines an ACK and a state batch in a Lane 0 `0x55` envelope.
-  Before v0.1.0, deploy matching `ServerRoom` and `ClientRoom` versions to use this format.
+  Deploy matching `ServerRoom` and `ClientRoom` builds to use this format.
   `ReliableFallback` peers automatically receive rate-limited, non-replaceable standalone ACKs
   under `InputAckPolicy::PiggybackOnState`, so snapshot replacement cannot discard an ACK.
 - **Automatic `ReliableFallback` (`wss://`) safety**: `TransportCapabilities::effective_input_redundancy`
   automatically clamps input redundancy to `1` on TCP fallback transports while shedding only
-  `is_replaceable_snapshot` payloads under send-queue backpressure. On public WANs, use
+  `Lane::UnreliableLatest` payloads under send-queue backpressure. On public WANs, use
   `WebSocketConfig::wan_fallback()` (Latest-Wins `LatestSnapshotSlot` coalescing plus a tight
-  `tcp_send_buffer_bytes: Some(16 * 1024)` kernel `SO_SNDBUF` cap so congested TCP links never
-  buffer seconds of stale snapshots).
-- **Automatic Transport Fallback & 3-Transport `AuthRejected` Symmetry**: `FallbackTransportDriver`
-  (backed by `#![no_std]` `FallbackConnector`) dials ordered transport candidates (`UDP ->
-  WebTransport -> WebSocket` on native, `WebTransportWebDriver -> WebSocketWebDriver` in browsers).
-  Both browser drivers share the embedded Worker script (`WORKER_SCRIPT_SOURCE`) and need no
-  COOP/COEP headers. Each dial spawns an isolated, single-session Dedicated Worker. Never reuse a
-  Worker instance across reconnect or fallback attempts. All three network transports (`reelback-udp`,
-  `reelback-webtransport-native`, `reelback-ws`) and the browser Worker preserve post-connect
-  `DisconnectReason::AuthRejected(u16)` (`0x5343` schema mismatch, `409` duplicate `PeerId`) so
-  automatic failover stops fail-closed on authentication rejection instead of retrying.
+  `tcp_send_buffer_bytes: Some(16 * 1024)` kernel `SO_SNDBUF` cap). `reelback-ws` defaults to
+  `tls-native-roots` (optional `tls-webpki-roots`, or `default-features = false` for plain `ws://`
+  / TLS-proxy deployments).
+- **Automatic Transport Fallback, Visibility & `AuthRejectReason` Symmetry**: `FallbackTransportDriver`
+  dials ordered `ClientTransport` candidates (`UDP -> WebTransport -> WebSocket` on native,
+  `WebTransportWebDriver -> WebSocketWebDriver` in browsers) with Happy Eyeballs stagger and
+  forwards `notify_visibility` / `take_resync_needed` cleanly to the active browser transport.
+  Both browser drivers share `WORKER_SCRIPT_SOURCE` with zero COOP/COEP headers, spawning one
+  isolated Dedicated Worker per dial. Native and browser transports preserve post-connect
+  `DisconnectReason::AuthRejected(AuthRejectReason)` (`SchemaMismatch`, `DuplicatePeerId`,
+  `Custom(u16)`) so failover stops fail-closed on authentication rejection instead of retrying.
 - **Pure-Rust AEAD UDP (`reelback-udp`)**: For native deployments that want zero `tokio` and zero
-  TLS handshake bloat, `reelback-udp` implements a `#![no_std]` Sans-IO 3-lane protocol with
-  stateless BLAKE3 anti-amplification cookies (`< 0.58x`), RFC 8439 ChaCha20-Poly1305 AEAD, a
-  64-bit replay window, raw datagrams on `Lane::UnreliableFast`, and KCP-style selective ARQ
-  (`1.5x` RTO backoff, fast retransmit after 2 skips) + unified lazy `FragmentSlot` / `ReassemblyLedger` on Lanes 1/2.
+  TLS handshake bloat, `reelback-udp` implements a `#![no_std]` Sans-IO six-lane protocol with
+  Noise-NKpsk forward-secret X25519 + PSK key agreement, stateless BLAKE3 anti-amplification
+  cookies (`< 0.58x`), RFC 8439 ChaCha20-Poly1305 AEAD, a 64-bit replay window, raw datagrams on
+  unreliable lanes, and 4 independent KCP-style selective ARQ reliable lanes + lazy bounded
+  reassembly. Under `std`, `UdpSocketBridge::from_socket` also accepts pre-bound sockets.
 - **Self-signed development certificates (`CertBootstrapServer`)**: Native WebTransport servers
   can expose a lightweight CORS-enabled HTTP `/cert-hash` endpoint (`reelback-webtransport-native`)
   so local/LAN browser clients fetch the SHA-256 fingerprint for W3C `serverCertificateHashes`
@@ -60,8 +65,8 @@ wire overhead:
 
 ```rust
 use reelback::core::{
-    InMemoryConfig, InMemoryServerDriver, OutboundMessage, PollBudget, SequentialAuthHook,
-    Timestamp, TransportDriver, TransportEvent, TransportMux,
+    ClientTransport, ClientTransportEvent, InMemoryConfig, InMemoryServerDriver, OutboundMessage,
+    PollBudget, SequentialAuthHook, Timestamp, TransportEvent, TransportMux,
 };
 
 fn main() {
@@ -74,7 +79,7 @@ fn main() {
     let mut srv_evs = Vec::new();
     let mut cli_evs = Vec::new();
     let _ = mux.poll(Timestamp::ZERO, &mut srv_evs, PollBudget::default());
-    let _ = local_client.poll(Timestamp::ZERO, &mut cli_evs, PollBudget::default());
+    let _ = local_client.poll_client(Timestamp::ZERO, &mut cli_evs, PollBudget::default());
 
     let mux_sid = srv_evs
         .iter()
@@ -86,7 +91,7 @@ fn main() {
 
     mux.try_send(mux_sid, OutboundMessage::fast_input(b"hello".to_vec(), None), Timestamp::ZERO).unwrap();
     cli_evs.clear();
-    let _ = local_client.poll(Timestamp::from_millis(1), &mut cli_evs, PollBudget::default());
-    assert!(matches!(cli_evs.first(), Some(TransportEvent::Message(m)) if m.payload == b"hello"));
+    let _ = local_client.poll_client(Timestamp::from_millis(1), &mut cli_evs, PollBudget::default());
+    assert!(matches!(cli_evs.first(), Some(ClientTransportEvent::Message { payload, .. }) if payload == b"hello"));
 }
 ```

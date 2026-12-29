@@ -6,18 +6,18 @@ Practical engineering rules for integrating Reelback (`reelback`, `reelback-core
 and opt-in transport or physics adapters) into a custom Rust game engine, ECS schedule,
 Listen-Server, or Native + Browser Wasm32 cross-play stack.
 
-Use `ArenaRollbackPreset` for Mode A, `AuthoritativePreset` for Mode B and the `relay` feature for Mode C (`RelayPreset`). Each peer refills at the lowest applicable room share, peer limit and congestion estimate. ACKs and reliable sends use the same budget. Critical records and their atomic groups can borrow one MTU. Bit 23 selects inline keys per record in `0x54` batches. Even single inputs use `0x4A` bundles.
+Use `ArenaRollbackPreset` for Mode A, `AuthoritativePreset` for Mode B and the `relay` feature for Mode C (`RelayConfig::cooperative()`). Each peer refills at the lowest applicable room share, peer limit and congestion estimate. ACKs and reliable sends use the same budget. Critical records and their atomic groups can borrow one MTU. Bit 23 selects inline keys per record in `0x54` batches. Even single inputs use `0x4A` bundles.
 
 ## Choosing a Synchronization Mode
 
-Select one primary mode per room using the validated presets (`AuthoritativePreset` / `ArenaRollbackPreset` / `RelayPreset`)
+Select one primary mode per room using the validated presets (`AuthoritativePreset` / `ArenaRollbackPreset` / `RelayConfig`)
 before wiring custom adapters:
 
 | Mode | Preset Entry | Best For | Authoritative Truth |
 | --- | --- | --- | --- |
 | **Mode B — Authoritative State** *(default)* | `AuthoritativePreset::authoritative_action` | Action RPG, shooters, physics sandboxes, co-op, 2–128p cross-play | Dedicated or Listen-Server `ServerRoom` + `ShadowTable`; local client predicts & reconciles while remote entities interpolate. |
 | **Mode A — Deterministic Rollback** | `ArenaRollbackPreset::try_arena_rollback` | 2–8p fighting, sports, RTS, bit-exact `baryx` arenas | Shared deterministic `DeterministicSession` + `InputAck` gap repair + BLAKE3 settled-prefix verification. |
-| **Mode C — Shared Relay Authority** | `RelayPreset::cooperative_relay` | Zero-physics cloud relay co-op (e.g. physics party games) | Lightweight `RoomRelayServer` mediating single-owner leases, collaborator pulls, and atomic `TopologyBarrier` failover. |
+| **Mode C — Shared Relay Authority** | `RelayConfig::cooperative` | Zero-physics cloud relay co-op (e.g. physics party games) | Lightweight `RoomRelayServer` mediating single-owner leases, collaborator pulls, and atomic `TopologyBarrier` failover. |
 
 - **Start with Mode B unless you explicitly require bit-exact full-world lockstep**: Mode B tolerates
   minor cross-ISA floating-point drift outside a short prediction window, scales smoothly with AOI
@@ -31,14 +31,14 @@ before wiring custom adapters:
 ## Canonical Fixed-Tick Frame Order
 
 Keep all networking state transitions strictly Sans-IO inside your fixed simulation tick (`dt = 1/60s`),
-and keep presentation smoothing (`SnapshotInterpolationBuffer`, `PresentationSmoother`) isolated
+and keep presentation smoothing (`ClientPresentation`, `SampleHistory`, `PresentationSmoother`) isolated
 in your variable-rate render step so visual smoothing never feeds back into simulation inputs.
 
 ```text
 Authoritative Server / Listen-Server Host (fixed tick T):
   1. room.poll(now, budget, &mut server_events)
      - Admit new sessions (they enter PeerStage::Loading — zero state sent yet)
-     - Verify BLAKE3 SchemaFingerprint on ClientInGame -> PeerStage::InGame
+     - Verify unified ProtocolManifest readiness fingerprint on ClientInGame -> PeerStage::InGame
      - Consume ClientInputReceived, AppMessageReceived (RPCs / bulk), Lane 0 ACKs, Lane 2 ScopeAck
      - Kick misbehaving or idle peers immediately via room.disconnect_peer(session, reason)
   2. Step authoritative gameplay & physics simulation (tick T)
@@ -60,22 +60,23 @@ Client (Local Host Peer 0 or Remote Native/Wasm Client):
      - Handle EntitySpawned / EntityDespawned (guaranteed Spawn before ComponentUpdated)
      - On ComponentUpdated { entity, component, words, view, tick, .. }:
        - Typed partial-view merge: if let Some(result) = ev.apply_component(actor, &mut comp) { result? }
-       - Or raw exact words:       words
-       - Owned/predicted entity -> feed 3-zone reconciler / AuthoritativeSession
-       - Remote entity          -> push InterpTransformSample into client.interpolation_mut()
+       - Or schema-bound projection: ev.apply_projection(&projection, &mut target)
+       - Owned/predicted entity -> feed PredictedClientRoom / AuthoritativeSession
+       - Remote entity          -> push InterpTransformSample into presentation.interpolation_mut()
   2. Adjust local simulation cadence via client.update_clock_dilation(local_tick, tick_dt_us)
   3. Sample local input -> client.send_input(tick, &encoded_input)?
   4. Periodically probe RTT -> client.send_clock_ping(now)?
   5. Render phase (variable Hz, presentation-only):
-     - Query client.interpolation().sample(entity, render_time, dt_secs)
-       using render_time from client.advance_render_time(now, tick_duration_us)
-     - Apply PresentationSmoother::step_visual(render_dt, vel) to predicted entities
+     - Advance render_time = presentation.advance_from_room(&client, dt_us, tick_duration_us)
+     - Query presentation.interpolation().sample(entity, render_time, dt_secs)
+       (or presentation.sample_interpolated_batch(...) / generic SampleHistory<T>)
+     - Apply presentation.smoother_mut(entity).step_visual(render_dt, vel) to predicted entities
 ```
 
 - **Readiness fence (`PeerStage::Loading` -> `Entering` -> `InGame`)**: Never disable or bypass `signal_in_game()`.
   `ServerRoom` sends zero entity spawns, state snapshots, or app messages while a peer is loading
-  level assets, and freezes + disconnects schema-mismatched clients fail-closed with
-  `DisconnectReason::AuthRejected(SCHEMA_MISMATCH_DISCONNECT_CODE)`.
+  level assets, and freezes + disconnects mismatched clients fail-closed with
+  `DisconnectReason::AuthRejected(AuthRejectReason::SchemaMismatch)`.
 - **Prefer `ClientRoom::poll_with` for zero-copy, race-free bursts (or read the words owned by each buffered event)**:
   Use `client.poll_with(now, budget, |ev| ...)` to inspect borrowed `ClientEventRef::ComponentUpdated { words, .. }` slices inline with zero per-event heap allocation and zero risk of ring overwrite or despawn/reset races within a multi-packet burst. With buffered `client.poll(...)`, pair the `words` and `tick` from the same `ClientRoomEvent::ComponentUpdated` when pushing samples into `SnapshotInterpolationBuffer`.
 
@@ -222,22 +223,24 @@ host engine supports:
 | --- | --- | --- | --- |
 | **Tier 1** | `ReplicateShadow` | Mode B `PredictiveInterpolate`, `ShadowTable` bit-packing, Mode C shared relay | Any ECS, SlotMap, scene graph, kinematic-only server, or custom gameplay runtime |
 | **Tier 2** | + `RollbackBackend` | Full transactional `DeterministicSession` (off-ring `pre_plan_rescue`, `AbortDisposition`, `Poisoned` fail-closed guard) | Jolt (`StateRecorder`), Box2D v3, Rapier, custom deterministic steppers |
-| **Tier 3** | + `NonDestructiveReconcile`, `PortableCheckpoint`, `DeterminismDiagnostics` | Zero-wake sleeping-stack reconciliation, mid-match hot-join checkpoints (`BARYXWLD v1`), 6-stage desync bisection | First-party `reelback-baryx` (`BaryxHost2d` / `BaryxHost3d`) or custom engines |
+| **Tier 3** | + `NonDestructiveReconcile`, `PortableCheckpoint`, `DeterminismDiagnostics` | Zero-wake sleeping-stack reconciliation, mid-match hot-join checkpoints (`BARYXWLD v1`), 6-stage desync bisection | First-party `reelback-baryx` (`baryx 0.6`, `BaryxAdapter` / `BaryxHost2d` / `BaryxHost3d`) or custom engines |
 
 - **Transactional rescue invariant**: `DeterministicSession::execute_reconcile` (and
   `DeterministicSession::execute_advance`) captures an off-ring `pre_plan_rescue` snapshot before
   mutating your host world. Always implement `RollbackBackend::capture` / `restore` to reuse
   pre-allocated snapshot slots (`recycle_slot`) so warm CoW physics captures and restores allocate
   zero heap bytes.
-- **Zero-wake sleeping stacks (Mode B)**: In Tier-3 reconciliation, classify divergence via
-  `classify_reconcile_zone(&ReconcileSample { .. }, &host.reconcile_thresholds())` before touching
-  physics bodies. `ReconcileThresholds::default()` matches `baryx::ReconcilePolicy::default()`
-  (`0.1 m` / `0.1 rad`, zero dead zone), includes angular-velocity deadband (`0.02 rad/s`), and
-  never returns `ReconcileZone::SkipNoOp` when `authoritative_sleeping != local_sleeping`.
-  `BaryxHost2d` / `BaryxHost3d` also fold `adapter_metadata_digest()` into
-  `RollbackBackend::state_digest()` (exposing raw physics via `world_state_digest()`), validate
-  strict `+1` `step_index` progression per tick, and provide transactional
-  `unbind_replicated_body` / `rebind_replicated_body` and `reclaim_quarantined`.
+- **Zero-wake sleeping stacks & `baryx 0.6` symmetry (Mode B)**: In Tier-3 reconciliation, classify
+  divergence via `classify_reconcile_zone(&ReconcileSample { .. }, &host.reconcile_thresholds())`
+  before touching physics bodies. `ReconcileThresholds::default()` matches
+  `baryx::ReconcilePolicy::default()` (`0.1 m` / `0.1 rad`, zero dead zone), includes
+  angular-velocity deadband (`0.02 rad/s`), and never returns `ReconcileZone::SkipNoOp` when
+  `authoritative_sleeping != local_sleeping`. `BaryxAdapter<Dim>` / `BaryxHost2d` / `BaryxHost3d`
+  fold `adapter_metadata_digest()` into `RollbackBackend::state_digest()` (exposing raw physics via
+  `world_state_digest()`), validate strict `+1` `step_index` progression per tick, support symmetric
+  2D/3D `reserve_capacity_parity` and atomic `destroy_bodies_batch` quarantine reclamation, and pass
+  `&Dim::World` into `PortableState<Dim>` so world-owned handles (such as `baryx_vehicle`'s
+  `VehicleController3d::rebind`) rebind atomically inside `decode_checkpoint`.
 - **Periodic hashing** uses `RollbackConfig::digest_interval` of type `Option<NonZeroU32>`.
   Set it to `None` to disable periodic hashing or `NonZeroU32::new(8)` to hash every eighth
   settled frame. `SettledPrefixLog::locate_first_divergence` identifies the first divergent
@@ -313,58 +316,64 @@ fn main() {
 Beyond the core `ServerRoom` / `ClientRoom` loop, Reelback provides first-class host primitives
 and idiomatic Rust abstractions across Mode A, Mode B, and Mode C:
 
-- **Rich `#[derive(Replicate)]` types & variant-order fingerprinting**: Derive dense wire enums
-  with `#[derive(ReplicateEnum)]` (`#[reelback(enum_u32)]`, implementing `ReplicatedEnum` with
+- **Rich `#[derive(Replicate)]` types, projections & manifest fingerprinting**: Derive dense wire
+  enums with `#[derive(ReplicateEnum)]` (`#[reelback(enum_u32)]`, implementing `ReplicatedEnum` with
   variant-name/order BLAKE3 semantic tags so reordering variants never silently corrupts wire state),
-  fixed arrays `[T; N]` (`1..=64`), and `Option<T>` on any field codec while keeping zero-panic
-  `#![no_std]` output.
+  quantized vectors (`dyadic_vec2/3`, `fixed_vec2/3`, `quat`), `#[reelback(skip)]`, fixed arrays
+  `[T; N]` (`1..=64`), and `Option<T>` on any field codec while keeping zero-panic `#![no_std]`
+  output. Bind partial-view projections via `ComponentProjection::from_schema` and fingerprint
+  components, gameplay events, and spawn layouts together with `ProtocolManifest`.
 - **Compact `0x54` state batches, typed RPCs & borrowed event polling**: `ServerRoom` binds live
   scoped entities to per-peer `SessionEntitySlot` handles (`0x54`, typically 6–8 B with a slot, plus 20 B when the key is inline),
   supports typed `AppMessage` broadcast via `ServerRoom::broadcast_app_message`, and pairs with
   `ClientRoom::poll_with` (`ClientEventRef<'_>`) for zero-copy bursts.
   `ClientRoom::send_input` sends sliding redundant `WIRE_TAG_CLIENT_INPUT_BUNDLE` (`0x4A`,
   auto-clamped to `1` on `ReliableFallback`) into `ServerRoom`'s `PeerInputBuffer`, steering
-  `ClockDilationController` and `InterpolationClock` (`RenderTime`) automatically via `AuthoritativePreset`.
-- **AOI dependency closure, atomic `ReplicationGroup` & host identity maps**: Register parent
-  attachments (`server.entity_meta().set_entity_parent`) and `FieldKind::EntityRef` fields so `EntityMetaTable`
-  expands attached hierarchies (8-hop cycle-safe BFS, filtered per peer `ViewMask` so `OWNER`-only
-  references never leak into `PUBLIC` scopes), bind co-dependent entities into atomic
-  groups. Keep local handle mappings and prediction keys in the host.
-- **Mode B confirmation cuts and presentation**. Set structural domains with `EntityMetaTable::set_entity_scope`. Use
-  `ServerRoom::bump_scope_epoch` + `prepare_confirmation_cut` / `drive_confirmation_cut` with
-  `ClientRoomEvent::ConfirmationCutReady`
-  and `ClientRoom::rewind_confirmation_cuts` for bounded multi-part (`1..=64`) Mode B tick cuts
-  using `ConfirmationCutEntry::apply` to preserve hidden fields. Use
-  `PredictedEntityController::classify` + `commit_correction` for presentation smoothing
-  and `ClientRoom::sample_interpolated_batch` for bulk remote sampling.
+  `ClockDilationController` and `ClientPresentation::advance_from_room` (`RenderTime`) automatically via `AuthoritativePreset`.
+- **AOI dependency closure, atomic `ReplicationGroup` & `ReplicationWorld`**: Register parent
+  attachments (`server.entity_meta().set_entity_parent` or via `ReplicationWorld`) and
+  `FieldKind::EntityRef` fields so `EntityMetaTable` expands attached hierarchies (8-hop cycle-safe
+  BFS, filtered per peer `ViewMask` so `OWNER`-only references never leak into `PUBLIC` scopes),
+  and bind co-dependent entities into atomic packing/apply groups.
+- **Mode B confirmation cuts, prediction & presentation**. Set structural domains with
+  `EntityMetaTable::set_entity_scope`. Use `ServerRoom::bump_scope_epoch` +
+  `prepare_confirmation_cut` / `drive_confirmation_cut` with `CutAssembler`,
+  `ClientRoomEvent::ConfirmationCutReady`, and `ClientRoom::rewind_confirmation_cuts` for bounded
+  multi-part (`1..=64`) Mode B tick cuts using `ConfirmationCutEntry::apply` to preserve hidden
+  fields. Pair `ClientRoom` with `PredictedClientRoom` / `PredictedEntityController` for predicted
+  spawns and reconciliation, and keep remote interpolation isolated in `ClientPresentation`
+  (`sample_interpolated_batch`) or generic `SampleHistory<T>`.
   Pass an `EffectReconcile::{Keep, ClearTick, Custom}` variant to
   `AuthoritativeSession::execute_authoritative_reconcile` to preserve, clear, or edit effects
   at the corrected tick. Define the effect type with `RollbackBackend::Effect` and check
-  `StepContext::pass` for `SimulationPass::Live` or `SimulationPass::Replay` during each step.
-- **Typed `TransportMux`, turnkey rooms, bulk chunking, zero-copy replay & hardened UDP**:
+  `StepContext::pass()` for `SimulationPass::Live` or `SimulationPass::Replay` during each step.
+- **Typed `TransportMux`, turnkey rooms, bulk chunking, replay/spectator & hardened UDP**:
   - `TransportMux`: Mount concrete drivers via `mux.mount(driver) -> DriverKey<D>` for typed
     `driver` / `driver_mut` access and `register_outbound_session_for(key, local_session)`.
   - Mode A: `ArenaRoom<D, B, P = RepeatLastInputPredictor, T = NoopTelemetrySink>` bundles `DeterministicSession` +
     `TransportDriver` + timeline-isolated `InputAck` + basis-tagged `WIRE_TAG_ARENA_DIGEST`
-    comparison, three-lane `send_app_message` / `ArenaRoomEvent::AppMessageReceived`, built-in
+    comparison, six-lane `send_app_message` / `ArenaRoomEvent::AppMessageReceived`, built-in
     pluggable `TelemetrySink` (`ArenaRoom::with_telemetry`), `export_portable_checkpoint`,
     and atomic `ArenaRoom::resume_from_checkpoint`. Pair multi-megabyte `RBBX` checkpoints (`4 MiB`
-    envelope) with `#![no_std]` `BulkChunkSender` / `BulkReassembler`
+    envelope) with `#![no_std]` `BulkTransferManager` / `BulkChunkSender` / `BulkReassembler`
     (`BulkSenderConfig::from_payload_limits` / `BulkReassemblerConfig::from_payload_limits`)
     to stream cleanly over `256 KiB` transport limits. `ReplayRecorder::into_bytes` /
-    `ReplayPlayer::record_ref` (`RBRPLY01`) provide zero-copy `#![no_std]` BLAKE3-authenticated
-    replays with keyframe seeking.
-  - Mode C: `RelayClient<D>` + `RoomRelayServer` provide `despawn_entity` / `EntityDespawned`
-    tombstones, fair round-robin incremental late-join/failover snapshot sync (`InitialStateReady` /
-    `latest_state`), and `local_peer_id` / `has_state_authority` / `AuthorityStatus` write guards.
-  - Transports: `reelback-udp` provides a pure-Rust `#![no_std]` 3-way fresh-salt transcript-bound
-    AEAD + BLAKE3 anti-amplification cookie + unified `OrderedStreamReceiver` + asymmetric-MTU
-    3-lane UDP transport (zero `tokio`) with Valve GNS 1-MTU token-bucket pacing, `str0m`-style
-    delay/loss/ALR congestion control (`CongestionConfig`), `yojimbo`-style `acked_bandwidth_bps` /
-    `queue_delay_us` telemetry, and RFC 8899 silent path-MTU blackhole step-down (`1200 -> 1024 ->
-    576`) with live `ReliableSkip` in-flight re-fragmentation (`PayloadLimitsChanged`);
-    `reelback-steam` provides `SteamworksGnsBackend<S>`; `reelback-webtransport-native` provides
-    `CertBootstrapServer` for self-signed WebTransport dev certificates (10–13 days under the 14-day limit).
+    `ReplayPlayer::record_ref` (`RBRPLY01`) plus `ReplaySegment` and `SpectatorSession` provide
+    zero-copy `#![no_std]` BLAKE3-authenticated replays, keyframe seeking, and live/VOD playback.
+  - Mode C: `RelayClient<D>` + `RoomRelayServer` (`RelayConfig::cooperative()`) provide
+    `AuthorityPolicy` leases, room/entity properties, targeted RPC events, `despawn_entity` /
+    `EntityDespawned` tombstones, fair round-robin incremental late-join/failover snapshot sync
+    (`InitialStateReady` / `latest_state`), and `local_peer_id` / `has_state_authority` /
+    `AuthorityStatus` write guards.
+  - Transports: `reelback-udp` provides a pure-Rust `#![no_std]` Noise-NKpsk forward-secret
+    AEAD + BLAKE3 anti-amplification cookie + 6-lane UDP transport (zero `tokio`, plus
+    `UdpSocketBridge::from_socket` under `std`) with Valve GNS 1-MTU token-bucket pacing,
+    `str0m`-style delay/loss/ALR congestion control (`CongestionConfig`), `yojimbo`-style
+    `acked_bandwidth_bps` / `queue_delay_us` telemetry, and RFC 8899 silent path-MTU blackhole
+    step-down (`1200 -> 1024 -> 576`) with live `ReliableSkip` in-flight re-fragmentation
+    (`PayloadLimitsChanged`); `reelback-steam` provides `SteamworksGnsBackend<S>`;
+    `reelback-webtransport-native` provides `CertBootstrapServer` for self-signed WebTransport dev
+    certificates (10–13 days under the 14-day limit).
 
 ### Scaling and diagnostics
 
@@ -373,9 +382,9 @@ and idiomatic Rust abstractions across Mode A, Mode B, and Mode C:
     queries, pair with `ServerRoom::broadcast_tick_with_interest` + `DistanceSendRatePolicy` or
     an entity interval via `EntityMetaTable::set_entity_min_send_interval`. A peer can override this LOD cap via `PriorityAccumulator::set_min_send_interval`.
     Enable the `parallel` feature (`ServerRoomConfig::parallel_peer_threshold` / `parallel_max_threads`) for zero-dependency
-    `std::thread::scope` multi-core peer packing with bit-exact `serial == parallel` output.
+    multi-core worker-pool peer packing with bit-exact `serial == parallel` output and panic containment.
   - **Binary Tracing & Live NetDbg (`reelback-trace`)**: Record deterministic tick frames into
-    BLAKE3-authenticated `#![no_std]` `RBTRC01` captures (`TraceRecorder` / `TraceReader`, JSON
+    BLAKE3-authenticated `#![no_std]` `RBTRC02` captures (`TraceRecorder` / `TraceReader`, JSON
     export, multi-source timeline merge), stream live ticks over `TraceSseServer` (`/stream`,
     `/trace.json`, `/trace.rbtrace`, `/health`), and inspect 6 time-aligned tracks in the
     interactive browser NetDbg viewer (`/reelback/showcase/netdbg/`).
@@ -386,24 +395,29 @@ and idiomatic Rust abstractions across Mode A, Mode B, and Mode C:
     `ServerRoomConfig::wan_tuned(EgressBudgetConfig::cloud_wan(max_bps).with_packet_overhead(64))`
     to enable `InputAckPolicy::PiggybackOnState` (`WIRE_TAG_STATE_BATCH_WITH_INPUT_ACK = 0x55`),
     which combines the 20-byte Mode B `InputAck` and a `StateBatch` in one Lane 0 datagram.
-    Before v0.1.0, deploy the same version of `ServerRoom` and `ClientRoom` for `0x55` support.
+    Deploy matching `ServerRoom` and `ClientRoom` builds for `0x55` support.
     Idle or MTU-constrained peers can receive rate-limited standalone ACKs. `ReliableFallback`
     peers always receive standalone, non-replaceable ACKs so snapshot shedding cannot lose them.
     Configured framing overhead is charged on each accepted packet. Confirmation cuts resume from the first unsent part when the peer has enough tokens.
   - **Congestion-safe `WebSocket` fallback (`reelback-ws` & `reelback-webtransport-web`)**: Use
     `WebSocketConfig::wan_fallback()` on native servers (enabling Latest-Wins `LatestSnapshotSlot`
     coalescing plus `tcp_send_buffer_bytes: Some(16 * 1024)` to prevent OS kernel `SO_SNDBUF`
-    buffers from swallowing stale 60 Hz snapshots under WAN congestion). In browsers behind
-    UDP/QUIC-blocking proxies, pair `WebTransportWebDriver` with `WebSocketWebDriver`
-    (`WebSocketWebConfig::wan_fallback()`). Both drivers share the embedded Worker script
-    (`WORKER_SCRIPT_SOURCE`) and require no COOP/COEP headers. Each dial creates an isolated,
-    single-session Dedicated Worker. Never reuse a Worker instance for a reconnect or fallback dial.
-  - **Automatic failover & 3-transport `AuthRejected` symmetry**: Wrap ordered candidate drivers
-    (`UDP -> WebTransport -> WebSocket` on native, `WebTransport -> WebSocket` on Wasm32) in
-    `FallbackTransportDriver`. All three transports
-    (`reelback-udp`, `reelback-webtransport-native`, `reelback-ws`) and the browser Worker preserve
-    post-connect `DisconnectReason::AuthRejected(u16)` (`0x5343` schema mismatch, `409` duplicate
-    `PeerId`) unambiguously so `FallbackTransportDriver` stops fail-closed without retry loops.
+    buffers from swallowing stale 60 Hz snapshots under WAN congestion). `reelback-ws` defaults to
+    `tls-native-roots` (zero `CDLA-Permissive-2.0` default dependency), offers optional
+    `tls-webpki-roots`, and allows `default-features = false` for plain `ws://` or TLS-proxy setups.
+    In browsers behind UDP/QUIC-blocking proxies, pair `WebTransportWebDriver` with
+    `WebSocketWebDriver` (`WebSocketWebConfig::wan_fallback()`). Both drivers share the embedded
+    Worker script (`WORKER_SCRIPT_SOURCE`) and require no COOP/COEP headers. Each dial creates an
+    isolated, single-session Dedicated Worker. Never reuse a Worker instance for a reconnect or
+    fallback dial.
+  - **Automatic failover, visibility passthrough & `AuthRejectReason` symmetry**: Wrap ordered
+    candidate drivers (`UDP -> WebTransport -> WebSocket` on native, `WebTransport -> WebSocket` on
+    Wasm32) in `FallbackTransportDriver`. Forward tab visibility through
+    `ClientRoom::notify_visibility` / `take_resync_needed` (which `FallbackTransportDriver`
+    forwards cleanly to the active browser transport). All native and browser transports preserve
+    post-connect `DisconnectReason::AuthRejected(AuthRejectReason)` (`AuthRejectReason::SchemaMismatch`,
+    `AuthRejectReason::DuplicatePeerId`, or `AuthRejectReason::Custom(u16)`) unambiguously so
+    `FallbackTransportDriver` stops fail-closed without retry loops.
 
 ### Record and verify a replay
 

@@ -15,22 +15,22 @@ reelback = { version = "0.1", features = ["std", "simnet", "derive", "relay"] }
 | 功能 | 用途 | 何时启用 |
 | --- | --- | --- |
 | `std`（默认） | 为已启用的核心库和适配器提供标准库支持 | 构建 `no_std + alloc` 或精简 Wasm32 目标时可设置 `default-features = false`。 |
-| `relay` | `reelback::relay` | `RelayPreset::cooperative_relay()` |
+| `relay` | `reelback::relay` | `RelayConfig::cooperative()` |
 | `simnet` | 导出 `reelback::simnet` | 推荐放在 `[dev-dependencies]`，用虚拟时间复现延迟和丢包，无需打开套接字。 |
-| `derive` | 导出 `#[derive(Replicate)]` | 自动生成 `ComponentSchema` 和 `ReplicateShadow` 编解码实现。 |
-| `verim` | 确定性数值量化 | 需要跨指令集保持位级一致时使用。 |
-| `baryx-2d` / `baryx-3d` | 三级物理适配器 | 需要写时复制回滚、休眠物体无唤醒纠偏或 `BARYXWLD v1` 检查点时使用。 |
+| `derive` | 导出 `#[derive(Replicate)]` / `#[derive(ReplicateEnum)]` | 自动生成 `ComponentSchema` 和 `ReplicateShadow` 编解码实现。 |
+| `verim` | `verim 0.4` 确定性数值量化 | 需要跨指令集保持位级一致时使用。 |
+| `baryx-2d` / `baryx-3d` | 三级 `baryx 0.6` 物理适配器 | 需要 2D/3D 对称写时复制回滚、休眠物体无唤醒纠偏、原子批回收或 `BARYXWLD v1` 检查点时使用。 |
 
 ## 传输与中继依赖
 
 按目标平台单独添加适配器，避免让模拟层依赖异步运行时或浏览器接口。
 
-- `reelback-udp` 提供带认证的三通道 UDP，协议核心采用 Sans-IO。
-- `reelback-webtransport-native` 基于 `wtransport` 和 `rustls` 提供原生 QUIC 与 WebTransport，支持固定的大块数据流池和 10–13 天的自签名开发证书。
+- `reelback-udp` 提供带 Noise-NKpsk 认证的六通道 AEAD UDP，协议核心采用 Sans-IO，开启 `std` 特性支持 `UdpSocketBridge`。
+- `reelback-webtransport-native` 基于 `wtransport` 和 `rustls` 提供原生 QUIC 与 WebTransport，支持固定多路流池和 10–13 天的自签名开发证书。
 - `reelback-webtransport-web` 在浏览器的独立 Worker 中运行 WT 和 WS，无需 COOP/COEP。
-- `reelback-ws` 支持 `ws://` 和 `wss://`，回退时自动将输入冗余度限制为 1。
-- `reelback-webrtc` 通过 `str0m` 提供 ICE-Lite、DTLS 和 SCTP 数据通道，无需 `tokio`。
-- `reelback-steam` 通过 Valve GameNetworkingSockets 和 Steam SDR 接入三通道传输。
+- `reelback-ws` 支持 `ws://` 和 `wss://`（默认 `tls-native-roots`，可选 `tls-webpki-roots` 或关闭默认特性用于纯 `ws://`），回退时自动将输入冗余度限制为 1。
+- `reelback-webrtc` 通过 `str0m` 提供 ICE-Lite、DTLS 和六通道 SCTP 数据通道，无需 `tokio`。
+- `reelback-steam` 通过 Valve GameNetworkingSockets 和 Steam SDR 接入六通道传输。
 开启 `relay` 后，从 `reelback::relay` 导入模式 C 类型。
 
 ## 校验预设
@@ -47,7 +47,7 @@ fn main() {
     let arena = ArenaRollbackPreset::try_arena_rollback(2, 0, 0xCAFE).unwrap();
     assert_eq!(arena.rollback.player_count, 2);
 
-    let relay = RelayPreset::cooperative_relay();
+    let relay = RelayConfig::cooperative();
     relay.validate().unwrap();
 }
 ```

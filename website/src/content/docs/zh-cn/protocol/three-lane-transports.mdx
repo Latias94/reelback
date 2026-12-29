@@ -1,25 +1,28 @@
 ---
-title: 三条语义传输通道
-description: 为输入、快照、检查点和控制消息选择通道，在不同传输上避免重复重传。
+title: 六条语义传输通道
+description: 为输入、快照、大块检查点、结构控制与玩法事件选择语义通道，在不同传输上避免重复重传。
 ---
 
-所有传输都实现 Sans-IO 的 `TransportDriver`，驱动无需实现 `Send`。按消息用途选择通道，底层驱动负责映射到各自的传输机制。
+所有传输都实现 Sans-IO 的 `ClientTransport` / `ServerTransport`（`TransportDriver`）契约，驱动无需实现 `Send`。按消息用途选择六条语义通道，底层驱动负责映射到各自原生的数据报与多路流机制：
 
 | 通道 | 交付语义 | 典型消息 |
 | --- | --- | --- |
-| `Lane::UnreliableFast`（0） | 不可靠、无序，允许乱序到达 | 输入、`InputAck`、`StateAck`、`BaselineMissing`、增量状态、时钟探测 |
-| `Lane::ReliableBulk`（1） | 可靠，允许多路并发，QUIC 使用 2–4 条常驻流 | `PortableCheckpoint`、入房快照、录像分块 |
-| `Lane::ReliableOrdered`（2） | 可靠且严格有序 | `AuthHook` 握手、`ClientInGame` 与模式指纹、实体生成与销毁 |
+| `Lane::UnreliableFast`（0） | 不可靠、无序、不可替换 | 输入（`0x4A`）、`InputAck`、`StateAck`、`BaselineMissing`、时钟探测 |
+| `Lane::UnreliableLatest`（1） | 不可靠、无序、最新覆盖（WS 拥塞时可丢旧） | 模式 B `0x54`/`0x55` 增量状态快照 |
+| `Lane::ReliableUnordered`（2） | 可靠、无序，消息间零队头阻塞 | 独立即时玩法 RPC、聊天、通知 |
+| `Lane::ReliableBulk`（3） | 可靠，允许多路并发，QUIC 使用 2–4 条常驻流 | `PortableCheckpoint`、入房快照、录像分块 |
+| `Lane::ReliableOrdered`（4） | 可靠且严格有序（结构控制面） | `AuthHook` 握手、`ClientInGame` 与 `ProtocolManifest` 指纹、实体生成与销毁 |
+| `Lane::ReliableOrderedGameplay`（5） | 可靠有序的玩法通道（与结构控制面隔离） | 有序玩法 RPC、对局阶段事件、确认切片 |
 
-模式 B 的客户端输入始终通过通道 0 的 `0x4A` 输入包发送。单条输入使用 `count = 1`，包括 `ReliableFallback` 将冗余度降为 1 的情况。
+模式 B 的客户端输入始终通过 `Lane::UnreliableFast` 的 `0x4A` 输入包发送。单条输入使用 `count = 1`，包括 `ReliableFallback` 将冗余度降为 1 的情况。
 
 ## 避免重复重传和队头阻塞
 
 - QUIC、Steam GNS、WebRTC SCTP 和 TCP 已提供可靠交付，驱动不再叠加软件重传，`software_retransmits == 0`。
-- `InputAck`、`StateAck` 和 `BaselineMissing` 只走通道 0，避免基线推进依赖有序控制消息。版本匹配的客户端和服务端可通过 `0x55` 在状态批次中捎带输入确认。
-- 退回 WebSocket 后，`ReliableFallback` 将输入冗余度降为 1。`WebSocketConfig::wan_fallback()` 合并可替换的快照，并把 TCP 发送缓冲区目标设为 16 KiB。输入确认独立发送，不能随旧快照一起丢弃。
-- 原生端可依次尝试 UDP、WT、WS。浏览器的 WT 和 WS 驱动每次连接都新建独立 Worker，无需 COOP/COEP。遇到 `AuthRejected` 就停止回退。开发时可在可信网络中通过 `CertBootstrapServer` 的 `/cert-hash` 取得自签名证书指纹。
-- `reelback-udp` 使用 BLAKE3 防放大 Cookie、ChaCha20-Poly1305 和 64 位防重放窗口。通道 0 直接发送数据报，通道 1 和 2 执行选择性重传并通过统一的 `FragmentSlot` / `ReassemblyLedger` 按需重组分片。
+- `InputAck`、`StateAck` 和 `BaselineMissing` 只走 `Lane::UnreliableFast`，避免基线推进依赖有序控制消息。版本匹配的客户端和服务端可通过 `0x55` 在状态批次中捎带输入确认。
+- 退回 WebSocket 后，`ReliableFallback` 将输入冗余度降为 1。`WebSocketConfig::wan_fallback()` 只合并 `Lane::UnreliableLatest` 可替换快照，并把 TCP 发送缓冲区目标设为 16 KiB；`reelback-ws` 默认使用 `tls-native-roots`（可选 `tls-webpki-roots` 或关闭默认特性用于纯 `ws://`）。输入确认独立发送，不能随旧快照一起丢弃。
+- 原生端可依次尝试 UDP、WT、WS；浏览器的 WT 和 WS 驱动每次连接都新建独立 Worker，无需 COOP/COEP，并由 `FallbackTransportDriver` 直接透传 `notify_visibility` / `take_resync_needed`。遇到 `AuthRejected(AuthRejectReason)` 就停止回退。开发时可在可信网络中通过 `CertBootstrapServer` 的 `/cert-hash` 取得自签名证书指纹。
+- `reelback-udp` 使用 Noise-NKpsk 前向保密握手、BLAKE3 防放大 Cookie、ChaCha20-Poly1305 和 64 位防重放窗口；不可靠通道直接发送数据报，四条可靠通道执行独立选择性重传与按需有界分片重组；开启 `std` 后可通过 `UdpSocketBridge::from_socket` 接入外部已绑定套接字。
 
 连接超时、拒绝码与房间出口预算的配置见[传输回退与公网调优](/reelback/zh-cn/protocol/fallback-and-wan-tuning/)。
 
@@ -29,8 +32,8 @@ description: 为输入、快照、检查点和控制消息选择通道，在不�
 
 ```rust
 use reelback::core::{
-    InMemoryConfig, InMemoryServerDriver, OutboundMessage, PollBudget, SequentialAuthHook,
-    Timestamp, TransportDriver, TransportEvent, TransportMux,
+    ClientTransport, ClientTransportEvent, InMemoryConfig, InMemoryServerDriver, OutboundMessage,
+    PollBudget, SequentialAuthHook, Timestamp, TransportEvent, TransportMux,
 };
 
 fn main() {
@@ -43,7 +46,7 @@ fn main() {
     let mut srv_evs = Vec::new();
     let mut cli_evs = Vec::new();
     let _ = mux.poll(Timestamp::ZERO, &mut srv_evs, PollBudget::default());
-    let _ = local_client.poll(Timestamp::ZERO, &mut cli_evs, PollBudget::default());
+    let _ = local_client.poll_client(Timestamp::ZERO, &mut cli_evs, PollBudget::default());
 
     let mux_sid = srv_evs
         .iter()
@@ -55,7 +58,7 @@ fn main() {
 
     mux.try_send(mux_sid, OutboundMessage::fast_input(b"hello".to_vec(), None), Timestamp::ZERO).unwrap();
     cli_evs.clear();
-    let _ = local_client.poll(Timestamp::from_millis(1), &mut cli_evs, PollBudget::default());
-    assert!(matches!(cli_evs.first(), Some(TransportEvent::Message(m)) if m.payload == b"hello"));
+    let _ = local_client.poll_client(Timestamp::from_millis(1), &mut cli_evs, PollBudget::default());
+    assert!(matches!(cli_evs.first(), Some(ClientTransportEvent::Message { payload, .. }) if payload == b"hello"));
 }
 ```

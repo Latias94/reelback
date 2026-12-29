@@ -339,7 +339,8 @@ impl ClientControlOutbox {
 /// WebRTC, [`crate::FallbackTransportDriver`], or [`crate::SingleSessionClient`]) with
 /// schema-checked `InGame` readiness, `spawn_gen`-verified revision-keyed local baseline history,
 /// wakeup-scheduled `BaselineMissing` recovery, automatic Lane 0 `StateAck` replies, RTT/clock
-/// controllers, visibility pass-through, and [`SnapshotInterpolationBuffer`] (M4.4).
+/// controllers, visibility pass-through, and presentation handoff to [`crate::ClientPresentation`] /
+/// [`crate::SampleHistory`].
 pub struct ClientRoom<D: ClientTransport> {
     frame_time: Timestamp,
     layouts: SpawnLayoutRegistry,

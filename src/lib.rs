@@ -10,7 +10,25 @@
 //! | **Mode A — Deterministic Rollback** | [`ArenaRollbackPreset::try_arena_rollback`] | 2–8p fighting, sports, RTS, bit-exact `baryx` arenas |
 //! | **Mode C — Shared Relay Authority** | `RelayConfig::cooperative` | Zero-physics co-op cloud relay (`reelback-relay`) |
 //!
-//! For Mode B over a WAN, pass an [`core::EgressBudgetConfig`] to [`ServerRoomConfig::wan_tuned`]
+//! # Architecture & Key Entry Points
+//! - **Unified wire schemas & projections ([`wire`])**: Data-driven [`wire::SchemaTable`],
+//!   [`wire::ProtocolManifest`] readiness fingerprinting, typed [`wire::TypedComponent`] /
+//!   [`wire::ComponentProjection`], canonical dyadic `i64` large-world coordinates, and optional
+//!   `#[derive(Replicate)]` / `#[derive(ReplicateEnum)]` macros (`derive` feature).
+//! - **Rooms, presentation & replay ([`core`])**: [`core::ServerRoom`], [`core::ClientRoom`],
+//!   [`core::PredictedClientRoom`], [`core::ClientPresentation`] / [`core::SampleHistory`],
+//!   Mode A [`core::ArenaRoom`], portable `#![no_std]` [`core::ReplayRecorder`] /
+//!   [`core::ReplaySegment`] (`RBRPLY01`), and live/VOD [`core::SpectatorSession`].
+//! - **Semantic six-lane transports & failover**: Isolated transport crates (`reelback-udp`,
+//!   `reelback-webtransport-native`, `reelback-webtransport-web`, `reelback-ws`,
+//!   `reelback-webrtc`, `reelback-steam`) multiplexed via [`core::TransportMux`] and
+//!   RFC 8305 Happy Eyeballs [`core::FallbackTransportDriver`] (with browser visibility
+//!   passthrough and typed [`core::AuthRejectReason`] fail-closed stops).
+//! - **Tier-3 deterministic physics (`baryx-2d` / `baryx-3d`)**: Symmetric 2D & 3D `baryx 0.6` +
+//!   `verim` adapters (`BaryxAdapter` / `BaryxHost` / `PortableState<Dim>`) with zero-alloc CoW
+//!   snapshots, atomic `destroy_bodies_batch` AOI quarantine, and 100 km swept lag compensation.
+//!
+//! For Mode B over a WAN, pass a [`core::EgressBudgetConfig`] to [`core::ServerRoomConfig::wan_tuned`]
 //! to pace state updates and piggyback input acknowledgements on eligible snapshots.
 //!
 //! # Feature Flags

@@ -469,8 +469,8 @@ pub type WebTransportWebCore = BrowserCore<false>;
 /// Browser WebSocket state machine with a single ordered stream.
 pub type WebSocketWebCore = BrowserCore<true>;
 
-/// Pure `#![no_std]` Sans-IO [`TransportDriver`] state machine bridging `reelback-core` and the
-/// Dedicated Web Worker message channel.
+/// Pure `#![no_std]` Sans-IO [`reelback_core::ClientTransport`] state machine bridging
+/// `reelback-core` and the Dedicated Web Worker message channel.
 pub struct BrowserCore<const WS: bool> {
     session_id: SessionId,
     max_pending_events: usize,

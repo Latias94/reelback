@@ -28,13 +28,13 @@ use reelback::prelude::*;
 use reelback::relay::RoomRelayServer;
 
 fn main() {
-    let preset = RelayPreset::cooperative_relay();
-    preset.validate().unwrap();
+    let config = RelayConfig::cooperative();
+    config.validate().unwrap();
 
-    let relay = RoomRelayServer::new(preset.relay, PeerId(1)).unwrap();
+    let relay = RoomRelayServer::new(config.clone(), PeerId(1)).unwrap();
     assert_eq!(relay.stats().forwarded_states, 0);
 
-    let mut table = preset.build_authority_table(PeerId(1)).unwrap();
+    let mut table = config.build_authority_table(PeerId(1)).unwrap();
     let crate_ent = EntityKey::try_from_raw(10, 0).unwrap();
     let binding = table
         .register_entity(

@@ -1,5 +1,14 @@
-//! Shared native Tokio transport infrastructure.
+//! Shared native Tokio transport infrastructure for `reelback-webtransport-native` and
+//! `reelback-ws`.
+//!
+//! Provides bounded per-session queues ([`LatestSnapshotSlot`], [`EventSender`], [`EventReceiver`]),
+//! non-blocking deferred authentication ([`AuthExecutor`]), typed handshake fault propagation
+//! ([`HandshakeStepError`]), deterministic monotonic clock anchoring ([`ClockAnchor`]), and
+//! [`AsyncDriverCore`] so native async drivers share one audited admission and telemetry core
+//! while keeping `reelback-core` and root `reelback` strictly `#![no_std]` and runtime-free.
 #![forbid(unsafe_code)]
+#![doc(html_logo_url = "https://frankorz.com/reelback/mark.svg")]
+#![doc(html_favicon_url = "https://frankorz.com/reelback/mark.svg")]
 #![deny(
     clippy::unwrap_used,
     clippy::expect_used,

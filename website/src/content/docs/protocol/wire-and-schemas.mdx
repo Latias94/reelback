@@ -77,4 +77,8 @@ fn main() {
 `schemas.register_replicated::<T>()` returns a `TypedComponent<T>`. Keep this handle as `actor`
 for `upsert_replicated`, `decode_latest_replicated` and `apply_replicated_at_rev`. Use `PriorityCandidate::typed`
 to schedule the component and `ev.apply_component(actor, &mut state)` to merge a partial view.
+For partial-view subsets or cross-type projections, bind a `ComponentProjection::from_schema` and
+combine components, gameplay events, and spawn layouts into one `ProtocolManifest` readiness digest.
+`#[derive(Replicate)]` also supports `#[reelback(skip)]`, quantized vectors (`dyadic_vec2/3`,
+`fixed_vec2/3`, `quat`), fixed arrays `[T; N]`, `Option<T>`, and `#[derive(ReplicateEnum)]`.
 See [Your first room](/reelback/getting-started/quickstart-room/).

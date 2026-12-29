@@ -4,7 +4,10 @@
 //! # Architecture
 //!
 //! - **Zero `tokio`, zero `async`, zero C/C++ TLS**: the core protocol ([`UdpServerCore`] /
-//!   [`UdpClientCore`]) is completely Sans-IO and `#![no_std]` (+ `alloc`).
+//!   [`UdpClientCore`]) is completely Sans-IO and `#![no_std]` (+ `alloc`). With the `std`
+//!   feature enabled, [`UdpServerDriver`], [`UdpClientDriver`], and [`UdpSocketBridge::from_socket`]
+//!   bind standard non-blocking `std::net::UdpSocket` sockets (including externally bound or
+//!   pre-connected sockets) with zero async runtime overhead.
 //! - **Stateless anti-amplification cookies**: `ClientHello` packets shorter than
 //!   [`MIN_CLIENT_HELLO_BYTES`] (128 B) are silently dropped; valid `ClientHello` packets receive
 //!   a 73-byte BLAKE3-keyed, source-address-bound `CookieChallenge` (`< 0.58x` amplification)

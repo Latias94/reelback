@@ -5,9 +5,9 @@ description: 排查模式不兼容、远端缺少状态、基线反复丢失及�
 
 ## 为什么连接后被拒绝？
 
-在服务端查找 `ServerRoomEvent::SchemaMismatchRejected`。UDP、原生 WebTransport、WebSocket 和浏览器 Worker 在连接建立后仍会传递 `AuthRejected(0x5343)`，此时自动回退停止。握手拒绝可能携带其他错误码。对于 Steam 和 WebRTC，还要按会话核对平台回调与服务端日志。
+在服务端查找 `ServerRoomEvent::SchemaMismatchRejected`。UDP、原生 WebTransport、WebSocket 和浏览器 Worker 在连接建立后仍会传递 `DisconnectReason::AuthRejected(AuthRejectReason::SchemaMismatch)`（线缆码 `0x5343`），此时自动回退停止。握手拒绝可能携带其他 `AuthRejectReason`。对于 Steam 和 WebRTC，还要按会话核对平台回调与服务端日志。
 
-检查两端的字段名、`FieldKind` 取值范围、`ViewMask`、`residual_bits` 和版本。`SchemaTable::fingerprint()` 与注册顺序无关。资源加载完毕后调用一次 `signal_in_game()`，从 `Loading` 进入 `Entering`，等到 `InGameConfirmed` 再发送输入和应用消息。
+检查两端的字段名、`FieldKind` 取值范围、`ViewMask`、`residual_bits`、玩法事件、生成布局和版本。`SchemaTable::fingerprint()` 与 `ProtocolManifest` 摘要均与注册顺序无关。资源加载完毕后调用一次 `signal_in_game()`，从 `Loading` 进入 `Entering`，等到 `InGameConfirmed` 再发送输入和应用消息。
 
 ## 为什么远端收不到状态？
 

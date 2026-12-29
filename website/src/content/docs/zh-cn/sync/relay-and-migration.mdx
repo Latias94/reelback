@@ -7,7 +7,7 @@ description: 在模式 C 中交接实体写权限、拒绝过期命令，并为�
 
 ## 交接单个实体的写权限
 
-只有房主能注册实体。客端可以为接触岛中的实体申请临时租约。`RelayPreset::cooperative_relay` 默认限制每个客端最多持有 **12 个实体**，沿接触关系最多扩展**两跳**，租期为 **4 秒**。同一时刻只有一端能写入，其他客端需要等租约释放或过期。每次所有权变更都会推进 `authority_epoch`。
+只有房主能注册实体。客端可以为接触岛中的实体申请临时租约。`RelayConfig::cooperative()` 默认限制每个客端最多持有 **12 个实体**，沿接触关系最多扩展**两跳**，租期为 **4 秒**。同一时刻只有一端能写入，其他客端需要等租约释放或过期。每次所有权变更都会推进 `authority_epoch`。
 
 释放权限和销毁实体都需要匹配当前的 `u32` 权限代次。示例验证权限交接后旧代次的请求会被拒绝。
 
@@ -17,7 +17,7 @@ use reelback::relay::RelayError;
 
 fn main() {
     let (host, guest) = (PeerId(1), PeerId(2));
-    let mut table = RelayPreset::cooperative_relay().build_authority_table(host).unwrap();
+    let mut table = RelayConfig::cooperative().build_authority_table(host).unwrap();
     let _ = table.join_peer(guest, BeforeFrame(0));
     let key = EntityKey::try_from_raw(1, 0).unwrap();
     let now = Timestamp::ZERO;

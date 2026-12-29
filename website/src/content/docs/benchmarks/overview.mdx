@@ -7,11 +7,11 @@ description: Reproduce bandwidth density, 128-CCU server tick budgets, Linux tc 
 
 | Check | Recorded result | Reproduce |
 | --- | --- | --- |
-| Workspace nextest on Windows x86_64 and macOS ARM64 | **459/459** on each | `cargo nextest run --workspace --all-features` |
-| Real headless Chromium WT/WS E2E | **16/16** | `node tools/browser_wt_e2e.mjs` |
-| Dedicated Worker runtime | **34/34** | `node crates/reelback-webtransport-web/tests/worker_runtime.mjs` |
-| Wasm32 compact decode, 64 entities | **0.0132 ms/tick** | `python tools/check_wasm_budget.py` |
-| Three-scene Wasm32 demo after `wasm-opt -Oz` and gzip | **144.8 KiB** | `python tools/check_wasm_budget.py` |
+| Workspace nextest on Windows x86_64 and macOS ARM64 | **1,069/1,069** on each | `cargo nextest run --workspace --all-features` |
+| Real headless Chromium WT/WS E2E | **19/19** | `node tools/browser_wt_e2e.mjs` |
+| Dedicated Worker runtime | **69/69** | `node crates/reelback-webtransport-web/tests/worker_runtime.mjs` |
+| Wasm32 compact decode, 64 entities | **0.016–0.040 ms/tick** (`<= 2.00 ms`) | `python tools/check_wasm_budget.py` |
+| Three-scene Wasm32 demo after `wasm-opt -Oz` and gzip | **176.2 KiB** (`<= 192 KiB`) | `python tools/check_wasm_budget.py` |
 
 Run these commands from the repository root. Timings depend on hardware. The demo size is the compressed artifact, separate from the raw binary reported by `npm run test:wasm`.
 
@@ -42,7 +42,7 @@ against a 60 Hz (`16.67 ms`) frame budget:
 | **128 CCU** (500 ent, 48 visible/p, 24 active/p) | 1.861 ms | 2.708 ms | 16.25% |
 | **128 CCU Heavy** (500 ent, 64 visible/p, 32 active/p = 4,096 deltas/tick) | 3.372 ms | 3.792 ms | 22.75% |
 
-### 3. Three-Lane Anti-HoL under Real Linux Kernel `tc netem` (`hol_bench`)
+### 3. Anti-HoL under Real Linux Kernel `tc netem` (`hol_bench`)
 
 Cross-namespace `veth0 <-> veth1` with kernel `tc netem delay 40ms 5ms loss 3%` each direction
 (~80 ms RTT, ~6% round-trip loss) plus two 256 KiB `Lane::ReliableBulk` bursts during 60 Hz fast-lane
@@ -51,21 +51,22 @@ traffic:
 | Transport | Fast-Lane P50 | Fast-Lane P99 | Fast-Lane Max | Bulk Delivered |
 | --- | ---: | ---: | ---: | ---: |
 | WebSocket (TCP 1-Stream) | 180.74 ms | 677.30 ms | 692.80 ms | 2 / 2 |
-| WebTransport (QUIC 3-Lane) | 97.45 ms | 156.11 ms | 159.32 ms | 2 / 2 |
-| **`reelback-udp` (Pure-Rust AEAD 3-Lane)** | **81.99 ms** | **90.56 ms** | **90.93 ms** | **2 / 2** |
+| WebTransport (QUIC Multi-Stream) | 97.45 ms | 156.11 ms | 159.32 ms | 2 / 2 |
+| **`reelback-udp` (Pure-Rust AEAD)** | **81.99 ms** | **90.56 ms** | **90.93 ms** | **2 / 2** |
 
 ### 4. Cross-platform parity and network tests
 
 - **3-way bit-exact parity (`tools/check_wasm_budget.py`)**: Windows `x86_64` == macOS `ARM64` ==
-  Node.js V8 `wasm32-unknown-unknown` BLAKE3 digest over 180 ticks of 3D physics + 6-frame forced
-  rollbacks + tick-90 `BARYXWLD v1` hot-join.
-- **Wasm32 budgets**: 64-entity compact (`0x54`) decode averages **`0.0132 ms/tick`** (`<= 2.00 ms`
-  budget); full 3-scene client+server+simnet browser demo compresses to **`144.8 KiB` gzip**
-  (`<= 160 KiB` budget after `wasm-opt -Oz`).
+  Node.js V8 `wasm32-unknown-unknown` BLAKE3 digest over 180 ticks of 3D physics (`baryx 0.6.0` +
+  `verim 0.4.2`) + 6-frame forced rollbacks + tick-90 `BARYXWLD v1` hot-join with atomic vehicle
+  handle rebinding.
+- **Wasm32 budgets**: 64-entity compact (`0x54`) decode averages **`0.016–0.040 ms/tick`** (`<= 2.00 ms`
+  budget); full 3-scene client+server+simnet browser demo compresses to **`176.2 KiB` gzip**
+  (`<= 192 KiB` budget after `wasm-opt -Oz`).
 - **Real Headless Chromium WebTransport & `WT -> WS` Fallback E2E (`tools/browser_wt_e2e.mjs`)**:
-  **16/16 checks PASS** inside zero-COOP/COEP Dedicated Workers — covering native `wtransport` +
-  `CertBootstrapServer` 3-lane echo, WT & WS post-connect `AuthRejected(0x5343)` fail-closed
-  propagation, dead-WT -> live `WebSocketServerDriver` fallback, and 32 KiB WS bulk echo.
+  **19/19 checks PASS** inside zero-COOP/COEP Dedicated Workers — covering native `wtransport` +
+  `CertBootstrapServer` six-lane echo, WT & WS post-connect `AuthRejected` fail-closed
+  propagation, dead-WT -> live `WebSocketServerDriver` fallback, visibility resync, and 32 KiB WS bulk echo.
 - **High-BDP Constrained-Link Anti-HoL (`udp_net_stress`, Linux `tc netem` + `2 Mbps tc tbf`)**:
   Under 150 ms RTT + 2 Mbps bottleneck bandwidth with a 256 KiB bulk burst alongside 60 Hz fast-lane
   traffic, `reelback-udp` delivers 95.2% fast-lane packets during the bulk transfer (`max_lost_run = 1`,

@@ -47,4 +47,4 @@ fn main() {
 
 ## 在两次快照之间渲染
 
-把远端变换与本次更新的 tick 一起写入 `SnapshotInterpolationBuffer`。渲染时在 `f64` 世界坐标中采样。传送或重生时递增 `teleport_epoch`，让画面直接切换到新位置。可在 [Wasm 实验室](/reelback/zh-cn/showcase/playground/)中尝试瞬移。
+使用独立于 `ClientRoom` 的 `ClientPresentation`（集成 `SnapshotInterpolationBuffer`、`InterpolationClock` 与按实体管理的 `PresentationSmoother`）或面向自定义 `Interpolatable` 组件的泛型 `SampleHistory<T>` 管理表现层。把远端变换与对应 tick 写入后，调用 `presentation.advance_from_room(&client, dt_us, tick_duration_us)` 推进渲染时钟，并在 `f64` 世界坐标中调用 `sample` 或 `sample_interpolated_batch`。传送或重生时递增 `teleport_epoch`，让画面直接切换到新位置。可在 [Wasm 实验室](/reelback/zh-cn/showcase/playground/)中尝试瞬移。

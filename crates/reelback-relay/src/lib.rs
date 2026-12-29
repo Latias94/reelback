@@ -1,8 +1,13 @@
-//! Zero-physics Mode C `SharedRelayAuthority` room relay server (ADR-0004).
+//! Zero-physics Mode C `SharedRelayAuthority` room relay server & client (ADR-0004).
 //!
 //! Runs strictly `#![no_std]` (`alloc`-only) and `#![forbid(unsafe_code)]`, driving any
-//! [`reelback_core::TransportDriver`] or [`reelback_core::TransportMux`] without pulling any
-//! physics engine or async runtime.
+//! [`reelback_core::TransportDriver`], [`reelback_core::TransportMux`], or
+//! [`reelback_core::ClientTransport`] without pulling any physics engine or async runtime.
+//!
+//! Configure rooms with [`RelayConfig::cooperative`], enforce per-entity ownership and contact
+//! island leases via [`AuthorityPolicy`] and [`RelayAuthorityTable`], drive clients via
+//! [`RelayClient`], and exchange room/entity properties, targeted RPC events, and atomic
+//! [`TopologyBarrier`] host migrations over zero-copy [`reelback_core::Payload`] frames.
 //!
 //! # Example
 //!

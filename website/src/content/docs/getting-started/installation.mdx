@@ -17,24 +17,24 @@ reelback = { version = "0.1", features = ["std", "simnet", "derive", "relay"] }
 | Feature | Enables | Notes |
 | --- | --- | --- |
 | `std` *(default)* | `std` support in `wire`, `core`, `simnet`, `baryx` | Disable (`default-features = false`) for bare `#![no_std] + alloc` and Wasm32 targets. |
-| `relay` | `reelback::relay` | `RelayPreset::cooperative_relay()` |
+| `relay` | `reelback::relay` | `RelayConfig::cooperative()` |
 | `simnet` | Deterministic `reelback::simnet` weak-network conditioner | Zero sockets; ideal in `[dev-dependencies]` for 100×-speed chaos testing in `cargo nextest`. |
-| `derive` | `#[derive(Replicate)]` procedural macro | Generates static `ComponentSchema` and zero-panic `ReplicateShadow` codecs. |
-| `verim` | `verim` deterministic math quantization helpers | Keeps `reelback-wire` cross-ISA bit-exact. |
-| `baryx-2d` / `baryx-3d` | First-party Tier-3 `reelback::baryx` physics adapters | Zero-alloc CoW rollback, zero-wake sleeping reconcile, `BARYXWLD v1` checkpoints. |
+| `derive` | `#[derive(Replicate)]` / `#[derive(ReplicateEnum)]` macros | Generates static `ComponentSchema` and zero-panic `ReplicateShadow` codecs. |
+| `verim` | `verim 0.4` deterministic math quantization helpers | Keeps `reelback-wire` cross-ISA bit-exact. |
+| `baryx-2d` / `baryx-3d` | First-party Tier-3 `reelback::baryx` (`baryx 0.6`) physics adapters | Symmetric 2D/3D CoW rollback, zero-wake sleeping reconcile, atomic batch reclaim, `BARYXWLD v1` checkpoints. |
 
 ## Isolated Transport & Relay Crates
 
 Transports live in separate crates so async runtimes (`tokio`), `wtransport`, `str0m`, or `web-sys`
 never pollute your simulation or Wasm build graph:
 
-- `reelback-udp` — Authenticated three-lane UDP with a Sans-IO protocol core.
-- `reelback-webtransport-native` — Native QUIC / WebTransport (`wtransport` + `rustls`, fixed bulk stream pool, 10–13 day self-signed certs).
-- `reelback-webtransport-web` — Browser Wasm32 WebTransport + zero-COOP/COEP Dedicated Worker.
-- `reelback-ws` — `ws://`/`wss://` `ReliableFallback` with automatic `input_redundancy = 1` clamping.
-- `reelback-webrtc` — Sans-IO ICE-Lite + DTLS + SCTP DataChannels (`str0m`, zero `tokio`).
-- `reelback-steam` — `#![no_std]` Valve GameNetworkingSockets / Steam SDR 3-lane driver.
-- `reelback-relay` — `#![no_std]` Mode C zero-physics co-op `RoomRelayServer`.
+- `reelback-udp` — Authenticated six-lane AEAD UDP (Noise-NKpsk) with a Sans-IO protocol core and opt-in `std` `UdpSocketBridge`.
+- `reelback-webtransport-native` — Native QUIC / WebTransport (`wtransport` + `rustls`, fixed stream pool, 10–13 day self-signed certs).
+- `reelback-webtransport-web` — Browser Wasm32 WebTransport + WebSocket zero-COOP/COEP Dedicated Worker.
+- `reelback-ws` — `ws://`/`wss://` `ReliableFallback` (`tls-native-roots` default, optional `tls-webpki-roots` or `default-features = false` for plain `ws://`, automatic `input_redundancy = 1` clamping).
+- `reelback-webrtc` — Sans-IO ICE-Lite + DTLS + SCTP six-lane DataChannels (`str0m`, zero `tokio`).
+- `reelback-steam` — `#![no_std]` Valve GameNetworkingSockets / Steam SDR six-lane driver.
+- `reelback-relay` — `#![no_std]` Mode C zero-physics co-op `RoomRelayServer` and `RelayClient`.
 
 Enable `relay` to import Mode C types through `reelback::relay`.
 
@@ -52,7 +52,7 @@ fn main() {
     let arena = ArenaRollbackPreset::try_arena_rollback(2, 0, 0xCAFE).unwrap();
     assert_eq!(arena.rollback.player_count, 2);
 
-    let relay = RelayPreset::cooperative_relay();
+    let relay = RelayConfig::cooperative();
     relay.validate().unwrap();
 }
 ```

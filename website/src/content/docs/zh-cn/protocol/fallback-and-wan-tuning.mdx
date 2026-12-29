@@ -13,9 +13,9 @@ description: 区分 WebTransport 握手失败与认证拒绝，配置浏览器�
 | --- | --- |
 | 握手超时或传输故障 | 立即尝试本轮的下一个候选。 |
 | 所有候选都未能建立连接 | `ReconnectPolicy::default()` 允许再试五轮，轮次之间采用带抖动的退避。`no_reconnect()` 仍会把候选列表试完一轮。 |
-| 握手时或连接后收到 `AuthRejected(code)` | 立即停止，不再回退或自动重连。保留错误码，处理认证或模式兼容问题后再发起新的连接。 |
+| 握手时或连接后收到 `AuthRejected(reason)` | 立即停止，不再回退或自动重连。检查 `AuthRejectReason`，处理认证或模式兼容问题后再发起新的连接。 |
 
-例如，`409` 可能表示 `PeerId` 重复。遇到 `0x5343` 时，先核对服务端的[模式拒绝事件](/reelback/zh-cn/recipes/troubleshooting/)。下面的示例在本地模拟两次拨号结果，不需要套接字。即使时钟向前推进一分钟，也不会出现第三次拨号。
+例如，`AuthRejectReason::DuplicatePeerId`（`409`）表示 `PeerId` 重复；遇到 `AuthRejectReason::SchemaMismatch`（`0x5343`）时，先核对服务端的[模式拒绝事件](/reelback/zh-cn/recipes/troubleshooting/)。下面的示例在本地模拟两次拨号结果，不需要套接字。即使时钟向前推进一分钟，也不会出现第三次拨号。
 
 ```rust
 use reelback::prelude::*;
@@ -34,19 +34,24 @@ fn main() {
         CandidateSpec::new("WebSocket", 3000),
     ];
     let mut driver = FallbackTransportDriver::new(
-        candidates, ReconnectPolicy::default(), |index| {
+        candidates,
+        ReconnectPolicy::default(),
+        |index| -> Result<Box<dyn ClientTransport>, DisconnectReason> {
             attempts.push(index);
             match index {
                 0 => Err(DisconnectReason::TimedOut),
-                _ => Err(DisconnectReason::AuthRejected(0x5343)),
+                _ => Err(DisconnectReason::AuthRejected(AuthRejectReason::SchemaMismatch)),
             }
         },
     ).unwrap();
     let mut events = Vec::new();
     for now in [Timestamp::ZERO, Timestamp::from_millis(60_000)] {
-        let _ = driver.poll(now, &mut events, PollBudget::default());
+        let _ = driver.poll_client(now, &mut events, PollBudget::default());
     }
-    assert_eq!(driver.stop_reason(), Some(FallbackStopReason::AuthRejected(0x5343)));
+    assert_eq!(
+        driver.stop_reason(),
+        Some(FallbackStopReason::AuthRejected(AuthRejectReason::SchemaMismatch))
+    );
     drop(driver);
     assert_eq!(attempts, [0, 1]);
 }
@@ -55,7 +60,7 @@ fn main() {
 ## 在浏览器中连接
 
 1. 在可信开发局域网内，让 `CertBootstrapServer` 与原生 WT 服务共用同一个 `SelfSignedIdentity`。从 `/cert-hash` 获取 SHA-256 指纹，传给 `serverCertificateHashes`。JSON 的 `valid_days` 表示浏览器规定的 **14 天**上限。生成的自签名证书有效期为 10–13 天，为时钟误差留出余量。生产环境应通过经过认证的渠道获取信任信息。
-2. 先用 `WebTransportWebDriver`，再用配置了 `WebSocketWebConfig::wan_fallback()` 的 `WebSocketWebDriver`。两者共用 `WORKER_SCRIPT_SOURCE` 脚本，每次拨号都创建独立的单会话 Dedicated Worker，无需 COOP/COEP 响应头。
+2. 先用 `WebTransportWebDriver`，再用配置了 `WebSocketWebConfig::wan_fallback()` 的 `WebSocketWebDriver`。两者共用 `WORKER_SCRIPT_SOURCE` 脚本，每次拨号都创建独立的单会话 Dedicated Worker，无需 COOP/COEP 响应头。页面切后台与切回可通过 `ClientRoom::notify_visibility` / `take_resync_needed` 通知，`FallbackTransportDriver` 会直接透传给当前活动浏览器驱动，无需宿主额外封装代理句柄。
 3. 保持证书校验开启。[原生实连测试](https://github.com/Latias94/reelback/blob/main/crates/reelback-stress/tests/fallback_oracles.rs)中，WT 指纹不匹配会触发传输故障，在一秒内转接到 WS，无需等满三秒。若指纹正确且服务端明确返回 `403`，则 WS **拨号次数为零**。
 
 ## 计算模式 B 的带宽预算

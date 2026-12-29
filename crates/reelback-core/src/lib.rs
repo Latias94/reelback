@@ -2,24 +2,36 @@
 //! and Iris-style shadow replication microkernel (ADR-0001..0006).
 //!
 //! # Crate Map
-//! - [`room`]: High-level [`ServerRoom`] / [`ClientRoom`] runtime with `Loading -> InGame` BLAKE3
-//!   schema fence, ACK-confirmed Spawn/Despawn scopes, typed `ReplicateShadow` upserts/decodes,
-//!   application RPC & `Lane::ReliableBulk` pass-through, and RTT/clock dilation helpers.
+//! - [`room`]: High-level [`ServerRoom`] / [`ClientRoom`] / [`PredictedClientRoom`] runtime with
+//!   `Loading -> InGame` unified [`reelback_wire::ProtocolManifest`] readiness fence,
+//!   [`ReplicationWorld`] structural metadata, ACK-confirmed Spawn/Despawn scopes, bounded
+//!   multi-part [`CutAssembler`], typed [`reelback_wire::ComponentProjection`] & `ReplicateShadow`
+//!   upserts/decodes, optional `parallel` worker-pool packing, application RPC &
+//!   `Lane::ReliableBulk` pass-through, and RTT/clock dilation helpers.
 //!   [`EgressBudgetConfig`] controls WAN pacing and [`InputAckPolicy`] controls ACK delivery.
-//! - [`fallback`]: [`FallbackTransportDriver`] selects transports in
-//!   priority order, schedules reconnects, and stops on authentication rejection.
-//! - [`replication::scheduler`]: Anti-starvation [`PriorityAccumulator`], two-phase [`MtuStateDatagramPacker`],
-//!   whole-batch atomic [`decode_compact_state_batch_datagram`], and [`ScopedEntities`].
-//! - [`interp`]: Presentation-space `f64` [`SnapshotInterpolationBuffer`] with `SmoothingAction`,
-//!   shortest-path NLERP, `teleport_epoch`, and `MaxSmoothingDistance` anti-rubberband cuts.
-//! - [`replication`]: Iris-style shared [`ShadowTable`], [`PeerReplicationState`], 3-zone
-//!   reconciliation (`classify_reconcile_zone`), [`QuarantineTable`], [`PresentationSmoother`],
-//!   and swept `f64` [`LagCompBackend`].
-//! - [`rollback`]: Transactional [`DeterministicSession`] with off-ring rescue capture, `InputAck`,
+//! - [`fallback`]: RFC 8305 Happy Eyeballs [`FallbackTransportDriver`] selecting candidate
+//!   transports in priority order, forwarding browser visibility/foreground-resync signals,
+//!   scheduling reconnects, and failing closed on typed [`AuthRejectReason`] rejections.
+//! - [`bulk`]: Lazy, bounded [`BulkTransferManager`], [`BulkChunkSender`], and [`BulkReassembler`]
+//!   with wire-level cancellation frames and atomic dynamic MTU shrinkage.
+//! - [`interp`]: Presentation-space `f64` [`ClientPresentation`] & [`SampleHistory`] with
+//!   generic [`Interpolatable`] traits, [`SmoothingAction`], shortest-path NLERP,
+//!   `teleport_epoch`, and `MaxSmoothingDistance` anti-rubberband cuts.
+//! - [`replication`]: Iris-style shared read-only [`ShadowTable`], [`PeerReplicationState`],
+//!   anti-starvation [`PriorityAccumulator`], two-phase [`MtuStateDatagramPacker`], whole-batch
+//!   atomic [`decode_compact_state_batch_datagram`], [`ScopedEntities`], [`SpatialGridInterest`],
+//!   [`QuarantineTable`], and swept `f64` [`LagCompBackend`].
+//! - [`reconcile`]: 3-zone reconciliation (`classify_reconcile_zone`), [`PresentationSmoother`],
+//!   and [`ReconcileThresholds`] (aligned with `baryx` soft-reconcile defaults).
+//! - [`rollback`]: Transactional [`DeterministicSession`], turnkey Mode A [`ArenaRoom`],
+//!   portable `#![no_std]` [`ReplayRecorder`] / [`ReplayPlayer`] (`RBRPLY01`) + [`ReplaySegment`],
+//!   [`SpectatorSession`] live/VOD playback, off-ring rescue capture, `InputAck`,
 //!   `SettledPrefixLog`, and capability-tiered physics traits (`RollbackBackend`,
 //!   `NonDestructiveReconcile`, `PortableCheckpoint`, `DeterminismDiagnostics`).
-//! - [`transport`] & [`memory_transport`]: Semantic six-lane [`TransportDriver`], [`TransportMux`],
-//!   and `#![no_std]` Listen-Server [`InMemoryServerDriver`] / [`InMemoryClientDriver`].
+//! - [`transport`] & [`memory_transport`]: Semantic six-lane [`ClientTransport`] /
+//!   [`ServerTransport`] / [`TransportDriver`], zero-copy [`Payload`], typed [`TransportMux`],
+//!   unified [`GoodputEstimator`], and `#![no_std]` Listen-Server [`InMemoryServerDriver`] /
+//!   [`InMemoryClientDriver`].
 //! - [`timeline`] & [`diagnostics`]: RFC 6298 [`RttEstimator`], [`ClockDilationController`],
 //!   [`InputDelayController`], and zero-cost [`TelemetrySink`] / [`NetDbgBitProfiler`].
 //!

@@ -71,4 +71,4 @@ fn main() {
 }
 ```
 
-`schemas.register_replicated::<T>()` 返回 `TypedComponent<T>`。保留这个句柄，供 `upsert_replicated`、`decode_latest_replicated` 和 `apply_replicated_at_rev` 使用。用 `PriorityCandidate::typed` 安排发送，再用 `ev.apply_component(actor, &mut state)` 合并局部视图。完整流程见[创建第一个房间](/reelback/zh-cn/getting-started/quickstart-room/)。
+`schemas.register_replicated::<T>()` 返回 `TypedComponent<T>`。保留这个句柄，供 `upsert_replicated`、`decode_latest_replicated` 和 `apply_replicated_at_rev` 使用。用 `PriorityCandidate::typed` 安排发送，再用 `ev.apply_component(actor, &mut state)` 合并局部视图。需要局部子集投影时可调用 `ComponentProjection::from_schema`，并用 `ProtocolManifest` 将组件、玩法事件与生成布局统一纳入就绪指纹。`#[derive(Replicate)]` 同时支持 `#[reelback(skip)]`、量化向量（`dyadic_vec2/3`、`fixed_vec2/3`、`quat`）、定长数组 `[T; N]`、`Option<T>` 以及 `#[derive(ReplicateEnum)]`。完整流程见[创建第一个房间](/reelback/zh-cn/getting-started/quickstart-room/)。
