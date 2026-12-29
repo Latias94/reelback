@@ -38,10 +38,10 @@ impl BaryxSimDriver3d for StaticDriver {
 fn pump_udp_pair(
     server_room: &mut ArenaRoom<
         UdpServerCore<SequentialAuthHook>,
-        BaryxHost3d<StaticDriver>,
-        RepeatLastInputPredictor,
+        reelback_baryx::BaryxSnapshot3d,
+        u32,
     >,
-    client_room: &mut ArenaRoom<UdpClientCore, BaryxHost3d<StaticDriver>, RepeatLastInputPredictor>,
+    client_room: &mut ArenaRoom<UdpClientCore, reelback_baryx::BaryxSnapshot3d, u32>,
     now: Timestamp,
     s_events: &mut Vec<ArenaRoomEvent>,
     c_events: &mut Vec<ArenaRoomEvent>,
@@ -184,12 +184,12 @@ fn oversized_baryx_checkpoint_streams_over_default_udp_limits_via_bulk_chunker_a
             &mut c_events,
         );
         for ev in s_events.drain(..) {
-            if let ArenaRoomEvent::PeerConnected { session_id } = ev {
+            if let ArenaRoomEvent::PeerConnected { session_id, .. } = ev {
                 server_sid = Some(session_id);
             }
         }
         for ev in c_events.drain(..) {
-            if let ArenaRoomEvent::PeerConnected { session_id } = ev {
+            if let ArenaRoomEvent::PeerConnected { session_id, .. } = ev {
                 client_sid = Some(session_id);
             }
         }

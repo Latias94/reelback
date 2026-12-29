@@ -525,7 +525,7 @@ mod arena {
             self.net.disconnect(id, r);
         }
     }
-    type Room = ArenaRoom<Link, World, RepeatLastInputPredictor>;
+    type Room = ArenaRoom<Link, World, u32>;
     struct Player {
         room: Room,
         world: World,
