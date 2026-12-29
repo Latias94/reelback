@@ -153,19 +153,22 @@ pub mod prelude {
     pub use crate::RelayPreset;
     pub use crate::{ArenaRollbackPreset, AuthoritativePreset};
     pub use reelback_core::fallback::{
-        CandidateSpec, FallbackStopReason, FallbackTransportDriver, ReconnectPolicy,
+        BoxedTransportFactory, CandidateSpec, DEFAULT_STAGGER_DELAY_US, FallbackStopReason,
+        FallbackTransportDriver, ReconnectPolicy, TransportFactory,
     };
     pub use reelback_core::{
         AppMessage, ArenaPacing, ArenaRoom, ArenaRoomConfig, ArenaRoomEvent, AuthHook, BeforeFrame,
-        ClientAsDriver, ClientEvent, ClientEventRef, ClientRoom, ClientRoomConfig, ClientRoomEvent,
-        ClientTransport, ClientTransportEvent, CompletedTick, DisconnectReason, EgressBudgetConfig,
-        EntityKey, InMemoryClientDriver, InMemoryConfig, InMemoryServerDriver, InputAckPolicy,
-        InputPacingAdvice, Lane, MembershipSlot, NetDbgBitProfiler, NetworkEntityId,
-        NoopTelemetrySink, PacingSource, Payload, PeerId, PeerStage, PendingAuthId,
-        PendingAuthRequest, PlayerDisposition, PlayerSlot, PollBudget, PriorityCandidate,
-        ReplacementInput, RetireOutcome, SequentialAuthHook, ServerRoom, ServerRoomConfig,
-        ServerRoomEvent, ServerTransport, SessionId, SessionMembership, SingleSessionClient,
-        Timestamp, TransportDriver, TransportMux,
+        BulkChunkSender, BulkDriveOutcome, BulkError, BulkManagerConfig, BulkReassembler,
+        BulkReassemblerConfig, BulkSenderConfig, BulkTransferManager, ClientAsDriver, ClientEvent,
+        ClientEventRef, ClientRoom, ClientRoomConfig, ClientRoomEvent, ClientTransport,
+        ClientTransportEvent, CompletedBulkTransfer, CompletedTick, DisconnectReason,
+        EgressBudgetConfig, EntityKey, InMemoryClientDriver, InMemoryConfig, InMemoryServerDriver,
+        InputAckPolicy, InputPacingAdvice, Lane, MembershipSlot, NetDbgBitProfiler,
+        NetworkEntityId, NoopTelemetrySink, PacingSource, Payload, PeerId, PeerStage,
+        PendingAuthId, PendingAuthRequest, PlayerDisposition, PlayerSlot, PollBudget,
+        PriorityCandidate, ReplacementInput, RetireOutcome, SequentialAuthHook, ServerRoom,
+        ServerRoomConfig, ServerRoomEvent, ServerTransport, SessionId, SessionMembership,
+        SingleSessionClient, Timestamp, TransportDriver, TransportMux,
     };
     pub use reelback_wire::{
         ComponentId, ReplicateShadow, ReplicatedEnum, SchemaTable, TypedComponent, ViewMask,

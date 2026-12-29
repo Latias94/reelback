@@ -1,6 +1,8 @@
 use reelback_core::{
-    BulkChunkSender, BulkError, BulkReassembler, BulkReassemblerConfig, BulkSenderConfig,
-    CompletedBulkTransfer, PayloadLimits, Timestamp, wire_tags::BULK_CHUNK_HEADER_BYTES,
+    BULK_INTERVAL_OVERHEAD_BYTES, BulkChunkSender, BulkError, BulkManagerConfig, BulkReassembler,
+    BulkReassemblerConfig, BulkSenderConfig, BulkTransferManager, CompletedBulkTransfer,
+    MAX_BULK_DISJOINT_RANGES, Payload, PayloadLimits, SendError, SessionId, Timestamp,
+    decode_tagged_bulk, encode_tagged_bulk, wire_tags::BULK_CHUNK_HEADER_BYTES,
 };
 use std::{vec, vec::Vec};
 
@@ -16,7 +18,7 @@ fn checkpoint_retries_and_reassembles_final_chunk_first() {
     );
     assert_eq!(config, BulkSenderConfig::default());
     let data: Vec<u8> = (0..4 * 1024 * 1024).map(|i| (i % 251) as u8).collect();
-    let mut tx = BulkChunkSender::new(42, &data, config).unwrap();
+    let mut tx = BulkChunkSender::new(42, data.clone(), config).unwrap();
     assert_eq!((tx.transfer_id(), tx.total_chunks()), (42, 17));
     let mut rx = BulkReassembler::new(BulkReassemblerConfig::default()).unwrap();
     let mut frames = Vec::new();
@@ -39,14 +41,18 @@ fn checkpoint_retries_and_reassembles_final_chunk_first() {
         result = rx.ingest(frame, Timestamp::ZERO).unwrap();
         if result.is_none() {
             assert_eq!(rx.ingest(frame, Timestamp::ZERO), Ok(None));
-            assert_eq!(rx.buffered_bytes(), data.len());
+            assert_eq!(rx.payload_buffered_bytes(), data.len());
+            assert_eq!(
+                rx.buffered_bytes(),
+                data.len() + BULK_INTERVAL_OVERHEAD_BYTES
+            );
         }
     }
     assert_eq!(
         result.unwrap(),
         CompletedBulkTransfer {
             transfer_id: 42,
-            payload: data
+            payload: Payload::from(data),
         }
     );
     assert_eq!((rx.active_transfers(), rx.buffered_bytes()), (0, 0));
@@ -77,7 +83,7 @@ fn empty_and_multi_bitmap_transfers_cover_wire_boundaries() {
             results,
             vec![CompletedBulkTransfer {
                 transfer_id: 7,
-                payload: data
+                payload: Payload::from(data),
             }]
         );
     }
@@ -114,7 +120,8 @@ fn rejects_bad_geometry_conflicts_and_excess_reservations_without_poisoning_prog
         max_chunk_wire_bytes: 22,
         max_reassembled_bytes: 10,
         max_concurrent_transfers: 2,
-        max_total_buffered_bytes: 14,
+        // 10 + 8 (transfer 1) + 4 + 8 (transfer 2) = 30; a 5-byte second transfer needs 31 -> reject.
+        max_total_buffered_bytes: 14 + 2 * BULK_INTERVAL_OVERHEAD_BYTES,
         ..Default::default()
     };
     assert!(matches!(
@@ -186,7 +193,8 @@ fn rejects_bad_geometry_conflicts_and_excess_reservations_without_poisoning_prog
         ),
         Err(BufferBudgetExceeded)
     );
-    assert_eq!(rx.buffered_bytes(), 10);
+    assert_eq!(rx.payload_buffered_bytes(), 10);
+    assert_eq!(rx.buffered_bytes(), 10 + BULK_INTERVAL_OVERHEAD_BYTES);
     assert_eq!(
         rx.ingest(&frames_for(2, b"abcd", cfg_20).unwrap()[0], Timestamp::ZERO),
         Ok(None)
@@ -247,7 +255,7 @@ fn bulk_preference_is_local_and_widens_for_large_transfers() {
     };
     for (preference, size) in [(16 * 1024, 40000), (64, 4 * 1024 * 1024)] {
         let data = vec![42; size];
-        let mut tx = BulkChunkSender::new(1, &data, config(preference)).unwrap();
+        let mut tx = BulkChunkSender::new(1, data.clone(), config(preference)).unwrap();
         let mut rx = BulkReassembler::new(BulkReassemblerConfig::default()).unwrap();
         let mut frame = Vec::new();
         assert!(tx.peek_next_frame(&mut frame));
@@ -265,7 +273,7 @@ fn bulk_preference_is_local_and_widens_for_large_transfers() {
 }
 
 fn frames_for(id: u32, data: &[u8], config: BulkSenderConfig) -> Result<Vec<Vec<u8>>, BulkError> {
-    let mut tx = BulkChunkSender::new(id, data, config)?;
+    let mut tx = BulkChunkSender::new(id, Payload::copy_from_slice(data), config)?;
     let mut frames = Vec::new();
     let mut buf = Vec::new();
     while tx.peek_next_frame(&mut buf) {
@@ -313,4 +321,135 @@ fn changing_mtu_duplicates_and_stalls() {
     );
     assert_eq!(rx.ingest(&first, Timestamp(14)), Ok(None));
     assert_eq!(rx.active_transfers(), 0);
+}
+
+#[test]
+fn reassembler_coalesces_intervals_and_rejects_checkerboard_fragmentation_dos() {
+    let total = (MAX_BULK_DISJOINT_RANGES + 4) * 2;
+    let mut rx = BulkReassembler::new(BulkReassemblerConfig {
+        max_chunk_wire_bytes: 64,
+        max_reassembled_bytes: total,
+        max_concurrent_transfers: 2,
+        max_total_buffered_bytes: total
+            + (MAX_BULK_DISJOINT_RANGES + 2) * BULK_INTERVAL_OVERHEAD_BYTES,
+        ..Default::default()
+    })
+    .unwrap();
+
+    let make_chunk = |transfer_id: u32, offset: u32, byte: u8| {
+        let mut frame = Vec::with_capacity(BULK_CHUNK_HEADER_BYTES + 1);
+        frame.extend_from_slice(&[2, 0]);
+        frame.extend_from_slice(&transfer_id.to_le_bytes());
+        frame.extend_from_slice(&(total as u32).to_le_bytes());
+        frame.extend_from_slice(&offset.to_le_bytes());
+        frame.extend_from_slice(&1u32.to_le_bytes());
+        frame.push(byte);
+        frame
+    };
+
+    // Send MAX_BULK_DISJOINT_RANGES alternating 1-byte islands (offsets 0, 2, 4, ...).
+    for i in 0..MAX_BULK_DISJOINT_RANGES {
+        let frame = make_chunk(9, (i * 2) as u32, (i & 0xFF) as u8);
+        assert_eq!(rx.ingest(&frame, Timestamp(1)), Ok(None));
+    }
+    assert_eq!(
+        rx.buffered_bytes(),
+        total + MAX_BULK_DISJOINT_RANGES * BULK_INTERVAL_OVERHEAD_BYTES
+    );
+
+    // One more non-adjacent island MUST be rejected cleanly with TooManyFragments!
+    let dos_frame = make_chunk(9, (MAX_BULK_DISJOINT_RANGES * 2) as u32, 0xEE);
+    assert_eq!(
+        rx.ingest(&dos_frame, Timestamp(1)),
+        Err(BulkError::TooManyFragments)
+    );
+
+    // Bridging two adjacent islands (offset 1) MUST coalesce them and REDUCE buffered_bytes by 8!
+    let before = rx.buffered_bytes();
+    let bridge = make_chunk(9, 1, 0xAA);
+    assert_eq!(rx.ingest(&bridge, Timestamp(2)), Ok(None));
+    assert_eq!(rx.buffered_bytes(), before - BULK_INTERVAL_OVERHEAD_BYTES);
+    assert!(rx.cancel_transfer(9));
+    assert_eq!(rx.buffered_bytes(), 0);
+}
+
+#[test]
+fn bulk_transfer_manager_fans_out_zero_copy_handles_mtu_downshift_and_would_block() {
+    let mut sender_mgr = BulkTransferManager::new(BulkManagerConfig {
+        framing_overhead_bytes: 1,
+        max_reassembled_bytes: 64 * 1024,
+        max_outbound_transfers_per_peer: 4,
+        max_outbound_bytes_per_peer: 128 * 1024,
+        reassembler: BulkReassemblerConfig::default(),
+    })
+    .unwrap();
+    let mut recv_mgr = BulkTransferManager::new(BulkManagerConfig::default()).unwrap();
+
+    let p1 = SessionId::new(1, 1);
+    let p2 = SessionId::new(2, 1);
+    let initial_limits = PayloadLimits {
+        max_reliable_message: 128,
+        preferred_bulk_chunk: 64,
+        ..Default::default()
+    };
+    sender_mgr.register_peer(p1, initial_limits).unwrap();
+    sender_mgr.register_peer(p2, initial_limits).unwrap();
+    recv_mgr.register_peer(p1, initial_limits).unwrap();
+    recv_mgr.register_peer(p2, initial_limits).unwrap();
+
+    // Zero-copy tagged envelope shared across peers.
+    let raw: Vec<u8> = (0..200).map(|i| (i % 251) as u8).collect();
+    let tagged = encode_tagged_bulk(0x55, &raw);
+    let results = sender_mgr.enqueue_broadcast([p1, p2], tagged.clone());
+    assert_eq!(results.len(), 2);
+    assert!(results.iter().all(|(_, r)| r.is_ok()));
+    assert_eq!(sender_mgr.pending_outbound_transfers(p1), 1);
+    assert_eq!(sender_mgr.pending_outbound_bytes(p1), tagged.len());
+
+    // Drive 1 frame to p1, then simulate WouldBlock, then downshift MTU to 40 bytes mid-flight!
+    let mut delivered_p1 = None;
+    let mut attempts = 0usize;
+    let out1 = sender_mgr.drive_peer(p1, 4, |frame| {
+        attempts += 1;
+        if attempts == 2 {
+            return Err(SendError::WouldBlock);
+        }
+        assert!(frame.len() <= 63);
+        delivered_p1 = recv_mgr.ingest_frame(p1, frame, Timestamp(10)).unwrap();
+        Ok(())
+    });
+    assert_eq!(out1.frames_sent, 1);
+    assert!(out1.hit_would_block);
+    assert_eq!(out1.transfers_completed, 0);
+    assert!(delivered_p1.is_none());
+
+    // Dynamic MTU downshift mid-transfer!
+    let smaller = PayloadLimits {
+        max_reliable_message: 41,
+        preferred_bulk_chunk: 41,
+        revision: 1,
+        ..Default::default()
+    };
+    sender_mgr.on_payload_limits_changed(p1, smaller).unwrap();
+    recv_mgr.on_payload_limits_changed(p1, smaller).unwrap();
+
+    let out2 = sender_mgr.drive_peer(p1, 64, |frame| {
+        assert!(frame.len() <= 40);
+        delivered_p1 = recv_mgr.ingest_frame(p1, frame, Timestamp(20)).unwrap();
+        Ok(())
+    });
+    assert_eq!(out2.transfers_completed, 1);
+    assert_eq!(sender_mgr.pending_outbound_transfers(p1), 0);
+    assert_eq!(sender_mgr.pending_outbound_bytes(p1), 0);
+    let done = delivered_p1.expect("p1 transfer must complete");
+    let (kind, inner) = decode_tagged_bulk(&done.payload).expect("tagged header");
+    assert_eq!(kind, 0x55);
+    assert_eq!(inner, raw);
+    // Zero-copy slice check on decoded body!
+    assert_eq!(inner.as_ptr(), done.payload.as_ptr().wrapping_add(1));
+
+    // Peer disconnect cleans up all pending queues & reassemblers.
+    assert!(sender_mgr.on_peer_disconnected(p2));
+    assert_eq!(sender_mgr.pending_outbound_transfers(p2), 0);
+    assert_eq!(sender_mgr.peer_count(), 1);
 }

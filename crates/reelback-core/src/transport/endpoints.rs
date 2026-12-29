@@ -31,6 +31,20 @@ pub enum ClientTransportEvent {
         reason: DisconnectReason,
     },
 }
+impl ClientTransportEvent {
+    /// Canonical [`PollBudget::max_bytes`] cost for this event (`payload.len()` for messages,
+    /// and `0` for fixed-size control events).
+    #[inline]
+    #[must_use]
+    pub fn budget_bytes(&self) -> usize {
+        match self {
+            Self::Message { payload, .. } => payload.len(),
+            Self::Connected { .. }
+            | Self::PayloadLimitsChanged { .. }
+            | Self::Disconnected { .. } => 0,
+        }
+    }
+}
 impl From<TransportEvent> for ClientTransportEvent {
     fn from(event: TransportEvent) -> Self {
         match event {
@@ -88,6 +102,44 @@ pub trait ClientTransport {
         false
     }
 }
+impl<T: ClientTransport + ?Sized> ClientTransport for Box<T> {
+    fn poll_client(
+        &mut self,
+        now: Timestamp,
+        events: &mut Vec<ClientTransportEvent>,
+        budget: PollBudget,
+    ) -> PollOutcome {
+        ClientTransport::poll_client(&mut **self, now, events, budget)
+    }
+    fn try_send(
+        &mut self,
+        message: OutboundMessage,
+        now: Timestamp,
+    ) -> Result<(), RejectedMessage> {
+        ClientTransport::try_send(&mut **self, message, now)
+    }
+    fn capabilities(&self) -> Option<TransportCapabilities> {
+        ClientTransport::capabilities(&**self)
+    }
+    fn payload_limits(&self) -> Option<PayloadLimits> {
+        ClientTransport::payload_limits(&**self)
+    }
+    fn telemetry(&self, now: Timestamp) -> Option<TransportTelemetry> {
+        ClientTransport::telemetry(&**self, now)
+    }
+    fn flush(&mut self, now: Timestamp) {
+        ClientTransport::flush(&mut **self, now)
+    }
+    fn disconnect(&mut self, reason: DisconnectReason) {
+        ClientTransport::disconnect(&mut **self, reason)
+    }
+    fn notify_visibility(&mut self, visible: bool) {
+        ClientTransport::notify_visibility(&mut **self, visible)
+    }
+    fn take_resync_needed(&mut self) -> bool {
+        ClientTransport::take_resync_needed(&mut **self)
+    }
+}
 /// Opaque handle for a pending server authentication decision.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct PendingAuthId(pub u64);
@@ -128,6 +180,10 @@ impl<D> SingleSessionClient<D> {
     /// Recover the driver.
     pub fn into_inner(self) -> D {
         self.driver
+    }
+    /// Borrow the underlying driver.
+    pub const fn inner(&self) -> &D {
+        &self.driver
     }
     /// Access the underlying driver.
     pub fn inner_mut(&mut self) -> &mut D {
@@ -195,6 +251,10 @@ impl<C> ClientAsDriver<C> {
     /// Recover the client.
     pub fn into_inner(self) -> C {
         self.client
+    }
+    /// Borrow the underlying client.
+    pub const fn inner(&self) -> &C {
+        &self.client
     }
     /// Access client-specific controls.
     pub fn inner_mut(&mut self) -> &mut C {

@@ -60,6 +60,7 @@ pub enum IngressError {
 pub struct BoundedEventQueue {
     events: VecDeque<TransportEvent>,
     scratch: DrainScratch<TransportEvent>,
+    session_data_counts: BTreeMap<SessionId, usize>,
     capacity: usize,
     per_session: usize,
     controls: usize,
@@ -74,6 +75,7 @@ impl BoundedEventQueue {
         Self {
             events: VecDeque::new(),
             scratch: DrainScratch::new(),
+            session_data_counts: BTreeMap::new(),
             capacity,
             per_session,
             controls,
@@ -93,18 +95,33 @@ impl BoundedEventQueue {
     pub fn data_len(&self) -> usize {
         self.data_len
     }
+    /// Number of queued messages currently held for `sid` (O(log S)).
+    #[must_use]
+    pub fn session_data_len(&self, sid: SessionId) -> usize {
+        self.session_data_counts.get(&sid).copied().unwrap_or(0)
+    }
     /// Number of queued connection and disconnection notifications.
     pub fn control_len(&self) -> usize {
         self.control_len
     }
+    fn inc_session(&mut self, sid: SessionId) {
+        let count = self.session_data_counts.entry(sid).or_insert(0);
+        *count = count.saturating_add(1);
+    }
+    fn dec_session(&mut self, sid: SessionId) {
+        if let alloc::collections::btree_map::Entry::Occupied(mut entry) =
+            self.session_data_counts.entry(sid)
+        {
+            let next = entry.get().saturating_sub(1);
+            if next == 0 {
+                entry.remove();
+            } else {
+                *entry.get_mut() = next;
+            }
+        }
+    }
     fn session_full(&self, sid: SessionId) -> bool {
-        self.data_len >= self.per_session
-            && self
-                .events
-                .iter()
-                .filter(|e| matches!(e, TransportEvent::Message(m) if m.session == sid))
-                .count()
-                >= self.per_session
+        self.session_data_len(sid) >= self.per_session
     }
     /// Whether one more data event fits without evicting a queued datagram.
     pub fn can_accept_data(&self, sid: SessionId) -> bool {
@@ -202,6 +219,7 @@ impl BoundedEventQueue {
             if let Some(i) = victim
                 && let Some(TransportEvent::Message(m)) = self.events.remove(i)
             {
+                self.dec_session(m.session);
                 evicted = Some(m);
             } else {
                 let error = if fast {
@@ -214,6 +232,7 @@ impl BoundedEventQueue {
         } else {
             self.data_len += 1;
         }
+        self.inc_session(sid);
         self.events.push_back(TransportEvent::Message(message));
         Ok(evicted)
     }
@@ -223,16 +242,31 @@ impl BoundedEventQueue {
         budget: PollBudget,
         out: &mut Vec<TransportEvent>,
     ) -> PollOutcome {
+        let data_len = &mut self.data_len;
+        let control_len = &mut self.control_len;
+        let session_data_counts = &mut self.session_data_counts;
         self.scratch.drain(
             &mut self.events,
             budget,
             TransportEvent::session_id,
             TransportEvent::budget_bytes,
             |ev| {
-                match ev {
-                    TransportEvent::Message(_) => self.data_len -= 1,
+                match &ev {
+                    TransportEvent::Message(m) => {
+                        *data_len -= 1;
+                        if let alloc::collections::btree_map::Entry::Occupied(mut entry) =
+                            session_data_counts.entry(m.session)
+                        {
+                            let next = entry.get().saturating_sub(1);
+                            if next == 0 {
+                                entry.remove();
+                            } else {
+                                *entry.get_mut() = next;
+                            }
+                        }
+                    }
                     TransportEvent::Connected { .. } | TransportEvent::Disconnected { .. } => {
-                        self.control_len -= 1
+                        *control_len -= 1;
                     }
                     TransportEvent::PayloadLimitsChanged { .. } => {}
                 }
