@@ -11,13 +11,14 @@ pub(super) struct PendingAccept {
     pub(super) remote_addr: UdpPeerAddr,
     pub(super) client_nonce: [u8; NONCE_ENTROPY_BYTES],
     pub(super) data_keys: SessionKeys,
-    pub(super) auth_payload: Vec<u8>,
+    pub(super) auth_payload: zeroize::Zeroizing<Vec<u8>>,
     pub(super) accept_packet: Vec<u8>,
     pub(super) created_at: Timestamp,
 }
 
 struct RejectedPending {
     params: UdpTransportParams,
+    hs_conn_id: u64,
     remote_addr: UdpPeerAddr,
     data_keys: SessionKeys,
     reject_packet: Vec<u8>,
@@ -46,10 +47,10 @@ impl PendingEntry {
         }
     }
 
-    fn hs_conn_id(&self) -> Option<u64> {
+    fn hs_conn_id(&self) -> u64 {
         match self {
-            Self::AwaitingConfirm(p) => Some(p.hs_conn_id),
-            Self::Rejected(_) => None,
+            Self::AwaitingConfirm(p) => p.hs_conn_id,
+            Self::Rejected(r) => r.hs_conn_id,
         }
     }
 }
@@ -109,6 +110,7 @@ pub(super) struct Confirmed<'a> {
 pub(super) struct PendingHandshakeTable {
     pending_accepts: BTreeMap<u64, PendingEntry>,
     hs_to_pending: BTreeMap<u64, u64>,
+    awaiting_count: usize,
     by_addr: BTreeMap<UdpPeerAddr, AgeIndex>,
     by_host: HostIndex,
     age: AgeIndex,
@@ -124,6 +126,7 @@ impl PendingHandshakeTable {
         Self {
             pending_accepts: BTreeMap::new(),
             hs_to_pending: BTreeMap::new(),
+            awaiting_count: 0,
             by_addr: BTreeMap::new(),
             by_host: HostIndex {
                 seed,
@@ -136,7 +139,7 @@ impl PendingHandshakeTable {
         }
     }
     pub(super) fn count(&self) -> usize {
-        self.hs_to_pending.len()
+        self.awaiting_count
     }
     pub(super) fn contains(&self, id: u64) -> bool {
         self.pending_accepts.contains_key(&id)
@@ -155,9 +158,10 @@ impl PendingHandshakeTable {
     }
     fn remove(&mut self, id: u64) -> Option<PendingEntry> {
         let entry = self.pending_accepts.remove(&id)?;
-        if let Some(hs) = entry.hs_conn_id() {
-            self.hs_to_pending.remove(&hs);
+        if matches!(entry, PendingEntry::AwaitingConfirm(_)) {
+            self.awaiting_count = self.awaiting_count.saturating_sub(1);
         }
+        self.hs_to_pending.remove(&entry.hs_conn_id());
         let key = (entry.created_at(), id);
         self.age.remove(&key);
         let addr = entry.remote_addr();
@@ -206,8 +210,9 @@ impl PendingHandshakeTable {
         }
         self.by_addr.entry(addr).or_default().insert(key);
         self.age.insert(key);
-        if let Some(hs) = entry.hs_conn_id() {
-            self.hs_to_pending.insert(hs, id);
+        self.hs_to_pending.insert(entry.hs_conn_id(), id);
+        if matches!(entry, PendingEntry::AwaitingConfirm(_)) {
+            self.awaiting_count = self.awaiting_count.saturating_add(1);
         }
         self.pending_accepts.insert(id, entry);
     }
@@ -328,6 +333,7 @@ impl PendingHandshakeTable {
                 data_conn_id,
                 PendingEntry::Rejected(Box::new(RejectedPending {
                     params: pending.params,
+                    hs_conn_id: pending.hs_conn_id,
                     remote_addr: to,
                     data_keys,
                     reject_packet: packet,

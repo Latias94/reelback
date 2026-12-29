@@ -59,12 +59,13 @@ impl<A: AuthHook> UdpServerCore<A> {
         config: UdpConfig,
         now: Timestamp,
     ) -> Self {
+        let cookie_seed = zeroize::Zeroizing::new(cookie_seed);
         let rx_cap = config.max_plaintext_bytes();
         Self {
             server_keypair,
             psk,
-            cookie_secret: CookieSecret::new(cookie_seed, now.as_micros()),
-            ephemeral_rng: ServerEphemeralRng::new(cookie_seed),
+            cookie_secret: CookieSecret::new(*cookie_seed, now.as_micros()),
+            ephemeral_rng: ServerEphemeralRng::new(*cookie_seed),
             auth_hook,
             registry: SessionRegistry::default(),
             pending: PendingHandshakeTable::new(&config, &cookie_seed),
@@ -177,49 +178,47 @@ impl<A: AuthHook> UdpServerCore<A> {
             return;
         }
 
-        // Only perform X25519 DH after stateless source-address cookie proof succeeds.
-        let Ok(dh_static) = self.server_keypair.diffie_hellman(&client_pk) else {
-            return;
+        let ctx = HandshakeContext {
+            epoch: view.epoch,
+            client_nonce: view.client_nonce,
+            cookie_nonce: view.server_nonce,
+            cookie: view.cookie,
+            client_ephemeral_pk: client_pk,
+            server_static_pk: self.server_keypair.public_key(),
         };
-        let server_static_pk = self.server_keypair.public_key();
-        let hs_keys = HandshakeKeys::derive(
-            &self.psk,
-            &dh_static,
-            view.epoch,
-            &view.client_nonce,
-            &view.server_nonce,
-            &view.cookie,
-            &client_pk,
-            &server_static_pk,
-        );
-        self.rx_scratch.clear();
-        self.rx_scratch.extend_from_slice(view.ciphertext);
-        if hs_keys
-            .decrypt_client_connect(view.aad, &mut self.rx_scratch, &view.tag)
-            .is_err()
-        {
-            self.rx_scratch.clear();
-            return;
-        }
-        if self
-            .registry
-            .active_hs_ids
-            .contains_key(&hs_keys.hs_conn_id())
+        let hs_cid = ctx.hs_conn_id();
+        // Filter replays of active/rejected handshakes, cache-hit resends, and table saturation
+        // BEFORE performing any X25519 scalar multiplication.
+        if self.registry.active_hs_ids.contains_key(&hs_cid)
+            || self
+                .pending
+                .resend(hs_cid, from, view.client_nonce, &mut self.outbound)
+            || !self.pending.has_space(from)
         {
             return;
         }
 
-        if self.pending.resend(
-            hs_keys.hs_conn_id(),
-            from,
-            view.client_nonce,
-            &mut self.outbound,
-        ) || !self.pending.has_space(from)
+        // Only perform X25519 DH after stateless cookie proof and pre-DH table filters pass.
+        let Ok(dh_static) = self.server_keypair.diffie_hellman(&client_pk) else {
+            return;
+        };
+        let hs_keys = HandshakeKeys::derive(&self.psk, &dh_static, &ctx);
+        let mut auth_payload = zeroize::Zeroizing::new(view.ciphertext.to_vec());
+        if hs_keys
+            .decrypt_client_connect(view.aad, auth_payload.as_mut_slice(), &view.tag)
+            .is_err()
         {
             return;
         }
+
+        let mut base_transcript = HandshakeTranscript::new(&ctx);
+        base_transcript.mix_client_connect(view.aad, view.ciphertext, &view.tag);
+        let params = self.config.params().negotiate(view.params);
+
         // Draw a strictly fresh salt + single-use ephemeral X25519 keypair with explicit
-        // `data_cid` collision guard, scrubbing the ephemeral private key immediately after DH.
+        // `data_cid` collision guard, scrubbing the ephemeral private key immediately after DH
+        // and binding the full `ServerAccept` wire message (including negotiated `params`) into
+        // `SessionKeys`.
         let mut chosen = None;
         for _ in 0..8 {
             let (salt, server_ephemeral) = self.ephemeral_rng.next_handshake_ephemeral();
@@ -228,40 +227,28 @@ impl<A: AuthHook> UdpServerCore<A> {
                 return;
             };
             drop(server_ephemeral);
-            let candidate_keys = SessionKeys::derive(
-                &self.psk,
-                &dh_static,
-                &dh_ephemeral,
-                &view.client_nonce,
-                &view.server_nonce,
+            let Some((accept_packet, full_transcript)) = build_server_accept_packet(
+                &hs_keys,
                 &salt,
-                &client_pk,
                 &server_ephemeral_pk,
-                &server_static_pk,
-                &view.tag,
-            );
+                &base_transcript,
+                params,
+            ) else {
+                return;
+            };
+            let transcript_hash = full_transcript.digest();
+            let candidate_keys =
+                SessionKeys::derive(&self.psk, &dh_static, &dh_ephemeral, &transcript_hash);
             let cid = candidate_keys.conn_id();
             if !self.pending.contains(cid) && !self.registry.conn_id_to_session.contains_key(&cid) {
-                chosen = Some((salt, server_ephemeral_pk, candidate_keys));
+                chosen = Some((accept_packet, candidate_keys));
                 break;
             }
         }
-        let Some((server_session_salt, server_ephemeral_pk, data_keys)) = chosen else {
+        let Some((accept_packet, data_keys)) = chosen else {
             return;
         };
 
-        let params = self.config.params().negotiate(view.params);
-        let Some(accept_packet) = build_server_accept_packet(
-            &hs_keys,
-            &server_session_salt,
-            &server_ephemeral_pk,
-            &view.tag,
-            params,
-        ) else {
-            return;
-        };
-
-        let hs_cid = hs_keys.hs_conn_id();
         self.outbound.push_back(UdpDatagram {
             peer: from,
             payload: accept_packet.clone(),
@@ -272,7 +259,7 @@ impl<A: AuthHook> UdpServerCore<A> {
             remote_addr: from,
             client_nonce: view.client_nonce,
             data_keys,
-            auth_payload: self.rx_scratch.clone(),
+            auth_payload,
             accept_packet,
             created_at: now,
         });
@@ -325,7 +312,7 @@ impl<A: AuthHook> UdpServerCore<A> {
         let auth = if active >= self.config.max_sessions || free.saturating_sub(active) < 2 {
             Err(CODE_SERVER_FULL)
         } else {
-            self.auth_hook.authenticate(&pending.auth_payload)
+            self.auth_hook.authenticate(pending.auth_payload.as_slice())
         };
         let (peer_id, session_id) = match auth.and_then(|peer| {
             self.registry
@@ -420,9 +407,9 @@ fn build_server_accept_packet(
     hs_keys: &HandshakeKeys,
     server_session_salt: &[u8; NONCE_ENTROPY_BYTES],
     server_ephemeral_pk: &UdpPublicKey,
-    client_connect_tag: &[u8; AEAD_TAG_BYTES],
+    base_transcript: &HandshakeTranscript,
     params: UdpTransportParams,
-) -> Option<Vec<u8>> {
+) -> Option<(Vec<u8>, HandshakeTranscript)> {
     let mut aad = [0u8; SERVER_ACCEPT_HEADER_BYTES];
     if let Some(t) = aad.first_mut() {
         *t = TAG_SERVER_ACCEPT;
@@ -436,21 +423,23 @@ fn build_server_accept_packet(
     if let Some(epk) = aad.get_mut(9 + NONCE_ENTROPY_BYTES..SERVER_ACCEPT_HEADER_BYTES) {
         epk.copy_from_slice(server_ephemeral_pk.as_bytes());
     }
-    let mut pt = params.encode();
+    let mut ct = params.encode();
     let tag = hs_keys
         .encrypt_server_accept(
             server_session_salt,
             server_ephemeral_pk,
-            client_connect_tag,
+            base_transcript,
             &aad,
-            &mut pt,
+            &mut ct,
         )
         .ok()?;
-    let mut pkt = Vec::with_capacity(SERVER_ACCEPT_HEADER_BYTES + pt.len() + AEAD_TAG_BYTES);
+    let mut full_transcript = base_transcript.clone();
+    full_transcript.mix_server_accept(&aad, &ct, &tag);
+    let mut pkt = Vec::with_capacity(SERVER_ACCEPT_HEADER_BYTES + ct.len() + AEAD_TAG_BYTES);
     pkt.extend_from_slice(&aad);
-    pkt.extend_from_slice(&pt);
+    pkt.extend_from_slice(&ct);
     pkt.extend_from_slice(&tag);
-    Some(pkt)
+    Some((pkt, full_transcript))
 }
 
 impl<A: AuthHook> TransportDriver for UdpServerCore<A> {
@@ -533,9 +522,12 @@ impl<A: AuthHook> TransportDriver for UdpServerCore<A> {
 }
 
 #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
-impl<A: AuthHook> crate::socket::UdpSansIoEndpoint for UdpServerCore<A> {
+impl<A: AuthHook> crate::socket::sealed::Sealed for UdpServerCore<A> {
     socket_endpoint_methods!();
 }
+
+#[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+impl<A: AuthHook> crate::socket::UdpEndpoint for UdpServerCore<A> {}
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
@@ -729,9 +721,7 @@ pub(super) mod tests {
             assert!(server.events.len() <= server.config.max_pending_events);
         }
         #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
-        assert!(crate::socket::UdpSansIoEndpoint::is_ingress_saturated(
-            &server
-        ));
+        assert!(crate::socket::sealed::Sealed::is_ingress_saturated(&server));
         assert_eq!(
             server.telemetry(sid, now).map(|t| t.application_drops),
             Some(60)
@@ -863,7 +853,7 @@ pub(super) mod tests {
         assert!(result.has_pending_work);
         assert!(matches!(events.as_slice(), [TransportEvent::Message(_)]));
         #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
-        assert!(!crate::socket::UdpSansIoEndpoint::is_ingress_saturated(
+        assert!(!crate::socket::sealed::Sealed::is_ingress_saturated(
             &server
         ));
         events.clear();

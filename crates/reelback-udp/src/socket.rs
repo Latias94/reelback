@@ -6,6 +6,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 use std::io;
 use std::net::{SocketAddr, ToSocketAddrs, UdpSocket};
+use zeroize::Zeroizing;
 
 use reelback_core::{
     AuthHook, DisconnectReason, OutboundMessage, PayloadLimits, PollBudget, PollOutcome,
@@ -20,14 +21,22 @@ use crate::wire::UdpPeerAddr;
 pub(crate) const MAX_OUTBOUND_DATAGRAMS: usize = 1024;
 pub(crate) const MAX_OUTBOUND_BYTES: usize = 4 * 1024 * 1024;
 
-/// Socket operations shared by the two built-in Sans-IO endpoints.
-pub(crate) trait UdpSansIoEndpoint: TransportDriver {
-    fn receive_datagram(&mut self, from: UdpPeerAddr, data: &[u8], now: Timestamp);
-    fn set_outbound_limit(&mut self, limit: usize);
-    fn flush_outbound_with(&mut self, send: impl FnMut(&UdpDatagram) -> bool);
-    fn has_pending_outbound(&self) -> bool;
-    fn is_ingress_saturated(&self) -> bool;
+pub(crate) mod sealed {
+    use super::*;
+
+    /// Internal socket glue implemented by built-in Sans-IO UDP endpoints.
+    pub trait Sealed {
+        fn receive_datagram(&mut self, from: UdpPeerAddr, data: &[u8], now: Timestamp);
+        fn set_outbound_limit(&mut self, limit: usize);
+        fn flush_outbound_with(&mut self, send: impl FnMut(&UdpDatagram) -> bool);
+        fn has_pending_outbound(&self) -> bool;
+        fn is_ingress_saturated(&self) -> bool;
+    }
 }
+
+/// Sealed marker trait implemented by the built-in Sans-IO UDP endpoints
+/// ([`UdpServerCore`] and [`UdpClientCore`]) that can be mounted inside [`UdpSocketBridge`].
+pub trait UdpEndpoint: TransportDriver + sealed::Sealed {}
 pub(crate) fn outbound_limit(max_wire_bytes: usize) -> usize {
     MAX_OUTBOUND_DATAGRAMS.min(MAX_OUTBOUND_BYTES / max_wire_bytes.max(2048))
 }
@@ -56,9 +65,9 @@ pub(crate) fn send_packet(
     true
 }
 
-fn os_random_bytes<const N: usize>() -> io::Result<[u8; N]> {
-    let mut buf = [0u8; N];
-    getrandom::fill(&mut buf).map_err(|_| io::Error::other("OS CSPRNG unavailable"))?;
+fn os_random_bytes<const N: usize>() -> io::Result<Zeroizing<[u8; N]>> {
+    let mut buf = Zeroizing::new([0u8; N]);
+    getrandom::fill(&mut *buf).map_err(|_| io::Error::other("OS CSPRNG unavailable"))?;
     Ok(buf)
 }
 
@@ -84,8 +93,7 @@ fn is_ignorable_recv_err(err: &io::Error) -> bool {
 }
 
 /// Generic nonblocking socket mount for a built-in UDP endpoint.
-#[allow(private_bounds)]
-pub struct UdpSocketBridge<C: UdpSansIoEndpoint> {
+pub struct UdpSocketBridge<C> {
     socket: UdpSocket,
     core: C,
     rx_buf: Vec<u8>,
@@ -110,7 +118,7 @@ impl<A: AuthHook> UdpServerDriver<A> {
         socket.set_nonblocking(true)?;
         let cookie_seed = os_random_bytes::<32>()?;
         let rx_cap = config.max_wire_data_bytes().max(2048);
-        let core = UdpServerCore::new(server_keypair, psk, cookie_seed, auth_hook, config, now);
+        let core = UdpServerCore::new(server_keypair, psk, *cookie_seed, auth_hook, config, now);
         Ok(Self::mount(socket, core, rx_cap))
     }
 
@@ -129,7 +137,7 @@ impl<A: AuthHook> UdpServerDriver<A> {
     }
 }
 impl UdpClientDriver {
-    /// Binds an ephemeral local UDP socket and starts an authenticated Noise-IKpsk2 handshake
+    /// Binds an ephemeral local UDP socket and starts an authenticated Noise-NKpsk-style handshake
     /// against `server_public_key` at `server_addr`.
     pub fn connect(
         server_addr: SocketAddr,
@@ -151,7 +159,7 @@ impl UdpClientDriver {
             UdpPeerAddr::from(server_addr),
             server_public_key,
             psk,
-            client_entropy,
+            *client_entropy,
             auth_payload,
             config,
             now,
@@ -174,17 +182,7 @@ impl UdpClientDriver {
         self.core.session_id()
     }
 }
-#[allow(private_bounds)]
-impl<C: UdpSansIoEndpoint> UdpSocketBridge<C> {
-    fn mount(socket: UdpSocket, mut core: C, rx_cap: usize) -> Self {
-        core.set_outbound_limit(outbound_limit(rx_cap));
-        Self {
-            socket,
-            core,
-            rx_buf: vec![0; rx_cap],
-            max_rx_per_poll: 256,
-        }
-    }
+impl<C> UdpSocketBridge<C> {
     /// Read-only access to the underlying Sans-IO protocol state machine.
     #[inline]
     #[must_use]
@@ -210,6 +208,17 @@ impl<C: UdpSansIoEndpoint> UdpSocketBridge<C> {
     /// Returns the local bound UDP socket address.
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
         self.socket.local_addr()
+    }
+}
+impl<C: UdpEndpoint> UdpSocketBridge<C> {
+    fn mount(socket: UdpSocket, mut core: C, rx_cap: usize) -> Self {
+        core.set_outbound_limit(outbound_limit(rx_cap));
+        Self {
+            socket,
+            core,
+            rx_buf: vec![0; rx_cap],
+            max_rx_per_poll: 256,
+        }
     }
 
     fn pump_socket_rx(&mut self, now: Timestamp) -> bool {
@@ -239,7 +248,7 @@ impl<C: UdpSansIoEndpoint> UdpSocketBridge<C> {
     }
 }
 
-impl<C: UdpSansIoEndpoint> TransportDriver for UdpSocketBridge<C> {
+impl<C: UdpEndpoint> TransportDriver for UdpSocketBridge<C> {
     fn poll(
         &mut self,
         now: Timestamp,

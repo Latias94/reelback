@@ -9,7 +9,7 @@
 //!   [`MIN_CLIENT_HELLO_BYTES`] (128 B) are silently dropped; valid `ClientHello` packets receive
 //!   a 73-byte BLAKE3-keyed, source-address-bound `CookieChallenge` (`< 0.58x` amplification)
 //!   with zero server session allocation until authenticated `ClientConnect` completes.
-//! - **Noise-IKpsk2-style hybrid X25519 + PSK key agreement & immediate forward secrecy**:
+//! - **Noise-NKpsk-style hybrid X25519 + PSK key agreement & immediate forward secrecy**:
 //!   Every `ClientConnect`, `ServerAccept`, and `Data` packet is authenticated and encrypted with
 //!   RFC 8439 ChaCha20-Poly1305. Clients pin the server's static X25519 [`UdpPublicKey`] and send
 //!   a fresh ephemeral X25519 public key in `ClientHello` (bound into the stateless cookie with
@@ -17,8 +17,9 @@
 //!   `auth_payload` under `PSK || X25519(client_ephemeral_sk, server_static_pk)` so even peers
 //!   sharing a room [`UdpPsk`] cannot passively eavesdrop on or actively MITM other peers.
 //!   `ServerAccept` carries a single-use server ephemeral X25519 public key authenticated under
-//!   `HandshakeKeys`, deriving forward-secret data-plane [`SessionKeys`] from
-//!   `PSK || dh_static || dh_ephemeral || server_session_salt` and immediately zeroizing both
+//!   [`HandshakeKeys`] and a 256-bit [`HandshakeTranscript`], deriving forward-secret data-plane
+//!   [`SessionKeys`] from `PSK || dh_static || dh_ephemeral || transcript_hash` (binding every
+//!   wire byte including negotiated transport parameters) and immediately zeroizing both
 //!   ephemeral secret keys and ratcheting internal PRNG states forward. Sessions promote (and
 //!   invoke [`reelback_core::AuthHook`]) only after the client's 3-way `HandshakeConfirm` proves
 //!   live possession of the fresh session keys.
@@ -111,13 +112,13 @@ pub mod wire;
 
 pub use cc::{BLACKHOLE_FLOOR_DATAGRAM_BYTES, BLACKHOLE_STEP_DATAGRAM_BYTES, CongestionConfig};
 pub use crypto::{
-    CookieSecret, CryptoError, DataDirection, HandshakeKeys, ReplayWindow, SessionKeys, UdpPsk,
-    UdpPublicKey, UdpServerKeypair,
+    CookieSecret, CryptoError, DataDirection, HandshakeContext, HandshakeKeys, HandshakeTranscript,
+    ReplayWindow, SessionKeys, UdpPsk, UdpPublicKey, UdpServerKeypair,
 };
 pub use endpoint::{UdpClientCore, UdpConfig, UdpDatagram, UdpServerCore};
 pub use reliable::ReliableLaneConfig;
 #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
-pub use socket::{UdpClientDriver, UdpServerDriver, UdpSocketBridge};
+pub use socket::{UdpClientDriver, UdpEndpoint, UdpServerDriver, UdpSocketBridge};
 pub use wire::{
     AEAD_TAG_BYTES, COOKIE_BYTES, COOKIE_CHALLENGE_BYTES, ClientHelloView, DATA_HEADER_BYTES,
     DATA_OVERHEAD_BYTES, MAX_AUTH_PAYLOAD_BYTES, MIN_CLIENT_HELLO_BYTES, NONCE_ENTROPY_BYTES,

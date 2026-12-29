@@ -11,7 +11,8 @@ use reelback_core::{
     UnreliableCapability,
 };
 use reelback_udp::crypto::{
-    CookieSecret, CryptoError, DataDirection, HandshakeKeys, ReplayWindow, SessionKeys,
+    CookieSecret, CryptoError, DataDirection, HandshakeContext, HandshakeKeys, HandshakeTranscript,
+    ReplayWindow, SessionKeys,
 };
 use reelback_udp::wire::{
     COOKIE_CHALLENGE_BYTES, DATA_HEADER_BYTES, MIN_CLIENT_HELLO_BYTES, TAG_CLIENT_HELLO, TAG_DATA,
@@ -19,8 +20,8 @@ use reelback_udp::wire::{
 };
 use reelback_udp::{
     BLACKHOLE_FLOOR_DATAGRAM_BYTES, CongestionConfig, UdpClientCore, UdpClientDriver, UdpConfig,
-    UdpDatagram, UdpPeerAddr, UdpPsk, UdpPublicKey, UdpServerCore, UdpServerDriver,
-    UdpServerKeypair,
+    UdpDatagram, UdpEndpoint, UdpPeerAddr, UdpPsk, UdpPublicKey, UdpServerCore, UdpServerDriver,
+    UdpServerKeypair, UdpSocketBridge,
 };
 
 fn test_server_kp() -> UdpServerKeypair {
@@ -114,50 +115,44 @@ fn rfc8439_aead_vector_and_directional_key_separation() {
     assert_eq!(buf.as_slice(), expected_ct.as_slice());
     assert_eq!(tag.as_slice(), expected_tag.as_slice());
 
-    // SessionKeys directional separation, server-salt & transcript-tag uniqueness, AAD/tag tamper rejection.
+    // SessionKeys directional separation, full transcript uniqueness (including ServerAccept
+    // negotiated params & tag), and AAD/tag tamper rejection.
     let dh_s = [0xA1u8; 32];
     let dh_e = [0xB2u8; 32];
-    let c_pk = UdpPublicKey::from_bytes([0xC3u8; 32]);
-    let s_epk = UdpPublicKey::from_bytes([0xD4u8; 32]);
-    let s_pk = test_server_pk();
-    let keys = SessionKeys::derive(
-        &UdpPsk::new([0x5Au8; 32]),
-        &dh_s,
-        &dh_e,
-        &[0x11u8; 24],
-        &[0x22u8; 24],
-        &[0x33u8; 24],
-        &c_pk,
-        &s_epk,
-        &s_pk,
-        &[0x44u8; 16],
-    );
-    let keys_diff_salt = SessionKeys::derive(
-        &UdpPsk::new([0x5Au8; 32]),
-        &dh_s,
-        &dh_e,
-        &[0x11u8; 24],
-        &[0x22u8; 24],
-        &[0x34u8; 24],
-        &c_pk,
-        &s_epk,
-        &s_pk,
-        &[0x44u8; 16],
-    );
-    let keys_diff_tag = SessionKeys::derive(
-        &UdpPsk::new([0x5Au8; 32]),
-        &dh_s,
-        &dh_e,
-        &[0x11u8; 24],
-        &[0x22u8; 24],
-        &[0x33u8; 24],
-        &c_pk,
-        &s_epk,
-        &s_pk,
-        &[0x45u8; 16],
-    );
-    assert_ne!(keys.conn_id(), keys_diff_salt.conn_id());
-    assert_ne!(keys.conn_id(), keys_diff_tag.conn_id());
+    let ctx = HandshakeContext {
+        epoch: 1,
+        client_nonce: [0x11u8; 24],
+        cookie_nonce: [0x22u8; 24],
+        cookie: [0x33u8; 16],
+        client_ephemeral_pk: UdpPublicKey::from_bytes([0xC3u8; 32]),
+        server_static_pk: test_server_pk(),
+    };
+    let mut t1 = HandshakeTranscript::new(&ctx);
+    t1.mix_client_connect(b"connect-aad", b"connect-ct", &[0x44u8; 16]);
+    t1.mix_server_accept(b"accept-aad-1", b"params-1", &[0x55u8; 16]);
+
+    let mut t2 = HandshakeTranscript::new(&ctx);
+    t2.mix_client_connect(b"connect-aad", b"connect-ct", &[0x44u8; 16]);
+    t2.mix_server_accept(b"accept-aad-2", b"params-1", &[0x55u8; 16]);
+
+    let mut t3 = HandshakeTranscript::new(&ctx);
+    t3.mix_client_connect(b"connect-aad", b"connect-ct", &[0x44u8; 16]);
+    t3.mix_server_accept(b"accept-aad-1", b"params-2", &[0x55u8; 16]);
+
+    let mut t4 = HandshakeTranscript::new(&ctx);
+    t4.mix_client_connect(b"connect-aad", b"connect-ct", &[0x44u8; 16]);
+    t4.mix_server_accept(b"accept-aad-1", b"params-1", &[0x56u8; 16]);
+
+    let keys = SessionKeys::derive(&UdpPsk::new([0x5Au8; 32]), &dh_s, &dh_e, &t1.digest());
+    let keys_diff_accept_aad =
+        SessionKeys::derive(&UdpPsk::new([0x5Au8; 32]), &dh_s, &dh_e, &t2.digest());
+    let keys_diff_params =
+        SessionKeys::derive(&UdpPsk::new([0x5Au8; 32]), &dh_s, &dh_e, &t3.digest());
+    let keys_diff_accept_tag =
+        SessionKeys::derive(&UdpPsk::new([0x5Au8; 32]), &dh_s, &dh_e, &t4.digest());
+    assert_ne!(keys.conn_id(), keys_diff_accept_aad.conn_id());
+    assert_ne!(keys.conn_id(), keys_diff_params.conn_id());
+    assert_ne!(keys.conn_id(), keys_diff_accept_tag.conn_id());
     let mut msg = b"reelback-udp-payload".to_vec();
     let tag = keys
         .encrypt_in_place_detached(DataDirection::ClientToServer, 42, b"header-aad", &mut msg)
@@ -3850,7 +3845,7 @@ mod transport_regressions {
 }
 
 #[test]
-fn noise_ikpsk2_blocks_same_psk_peer_eavesdropping_and_active_mitm() {
+fn noise_nkpsk_blocks_same_psk_peer_eavesdropping_and_active_mitm() {
     let psk = UdpPsk::new([0x5Au8; 32]);
     let real_server_kp = UdpServerKeypair::from_secret_bytes([0x11u8; 32]);
     let rogue_peer_kp = UdpServerKeypair::from_secret_bytes([0xEEu8; 32]);
@@ -3889,32 +3884,22 @@ fn noise_ikpsk2_blocks_same_psk_peer_eavesdropping_and_active_mitm() {
     // rogue-keypair DH output.
     let view = decode_client_connect(&connect.payload).expect("valid v2 connect");
     let client_pk = UdpPublicKey::from_bytes(view.client_ephemeral_pk);
+    let ctx = HandshakeContext {
+        epoch: view.epoch,
+        client_nonce: view.client_nonce,
+        cookie_nonce: view.server_nonce,
+        cookie: view.cookie,
+        client_ephemeral_pk: client_pk,
+        server_static_pk: real_server_kp.public_key(),
+    };
     let rogue_dh = rogue_peer_kp.diffie_hellman(&client_pk).expect("rogue dh");
-    let forged_hs = HandshakeKeys::derive(
-        &psk,
-        &rogue_dh,
-        view.epoch,
-        &view.client_nonce,
-        &view.server_nonce,
-        &view.cookie,
-        &client_pk,
-        &real_server_kp.public_key(),
-    );
+    let forged_hs = HandshakeKeys::derive(&psk, &rogue_dh, &ctx);
     let mut ct_copy = view.ciphertext.to_vec();
     assert_eq!(
         forged_hs.decrypt_client_connect(view.aad, &mut ct_copy, &view.tag),
         Err(CryptoError::AuthFailed)
     );
-    let zero_dh_hs = HandshakeKeys::derive(
-        &psk,
-        &[0u8; 32],
-        view.epoch,
-        &view.client_nonce,
-        &view.server_nonce,
-        &view.cookie,
-        &client_pk,
-        &real_server_kp.public_key(),
-    );
+    let zero_dh_hs = HandshakeKeys::derive(&psk, &[0u8; 32], &ctx);
     let mut ct_copy2 = view.ciphertext.to_vec();
     assert_eq!(
         zero_dh_hs.decrypt_client_connect(view.aad, &mut ct_copy2, &view.tag),
@@ -3954,7 +3939,7 @@ fn noise_ikpsk2_blocks_same_psk_peer_eavesdropping_and_active_mitm() {
 }
 
 #[test]
-fn noise_ikpsk2_forward_secrecy_survives_static_key_and_psk_compromise() {
+fn noise_nkpsk_forward_secrecy_survives_static_key_and_psk_compromise() {
     let psk = UdpPsk::new([0x5Au8; 32]);
     let server_kp = UdpServerKeypair::from_secret_bytes([0x11u8; 32]);
     let server_addr = UdpPeerAddr::Virtual(1);
@@ -4017,27 +4002,29 @@ fn noise_ikpsk2_forward_secrecy_survives_static_key_and_psk_compromise() {
     let data_pkt = client.pop_outbound().unwrap().payload;
 
     // Post-compromise attacker steals BOTH `psk` AND `server_kp` (static secret), plus the full
-    // recorded transcript (`connect`, `accept`, `data_pkt`), and recovers `dh_static`,
-    // `server_session_salt`, and `server_ephemeral_pk`, but NOT the zeroized ephemeral private keys.
+    // recorded transcript (`connect`, `accept`, `data_pkt`), and reconstructs `dh_static` and the
+    // exact 256-bit `transcript_hash`, but NOT the zeroized ephemeral private keys.
     let view = decode_client_connect(&connect.payload).unwrap();
     let client_pk = UdpPublicKey::from_bytes(view.client_ephemeral_pk);
     let dh_static = server_kp.diffie_hellman(&client_pk).unwrap();
-    let salt: [u8; 24] = accept.payload[9..33].try_into().unwrap();
-    let server_ephem_pk = UdpPublicKey::from_bytes(accept.payload[33..65].try_into().unwrap());
+    let ctx = HandshakeContext {
+        epoch: view.epoch,
+        client_nonce: view.client_nonce,
+        cookie_nonce: view.server_nonce,
+        cookie: view.cookie,
+        client_ephemeral_pk: client_pk,
+        server_static_pk: server_kp.public_key(),
+    };
+    let mut transcript = HandshakeTranscript::new(&ctx);
+    transcript.mix_client_connect(view.aad, view.ciphertext, &view.tag);
+    let accept_hdr = reelback_udp::wire::SERVER_ACCEPT_HEADER_BYTES;
+    let accept_aad = &accept.payload[..accept_hdr];
+    let accept_ct = &accept.payload[accept_hdr..accept_hdr + 8];
+    let accept_tag: [u8; 16] = accept.payload[accept_hdr + 8..].try_into().unwrap();
+    transcript.mix_server_accept(accept_aad, accept_ct, &accept_tag);
 
     // Without `dh_ephemeral`, deriving keys with zeroed/guessed ephemeral secret CANNOT decrypt `data_pkt`.
-    let guessed = SessionKeys::derive(
-        &psk,
-        &dh_static,
-        &[0u8; 32],
-        &view.client_nonce,
-        &view.server_nonce,
-        &salt,
-        &client_pk,
-        &server_ephem_pk,
-        &server_kp.public_key(),
-        &view.tag,
-    );
+    let guessed = SessionKeys::derive(&psk, &dh_static, &[0u8; 32], &transcript.digest());
     let aad = &data_pkt[..DATA_HEADER_BYTES];
     let seq = u64::from_le_bytes(data_pkt[9..17].try_into().unwrap());
     let ct_end = data_pkt.len() - 16;
@@ -4050,7 +4037,7 @@ fn noise_ikpsk2_forward_secrecy_survives_static_key_and_psk_compromise() {
 }
 
 #[test]
-fn noise_ikpsk2_rejects_low_order_x25519_points_and_cookie_pk_swap() {
+fn noise_nkpsk_rejects_low_order_x25519_points_and_cookie_pk_swap() {
     let server_kp = UdpServerKeypair::from_secret_bytes([0x11u8; 32]);
     let psk = UdpPsk::new([0x22u8; 32]);
     let server_addr = UdpPeerAddr::Virtual(1);
@@ -4129,7 +4116,7 @@ fn noise_ikpsk2_rejects_low_order_x25519_points_and_cookie_pk_swap() {
 }
 
 #[test]
-fn noise_ikpsk2_public_server_with_psk_none_authenticates_and_protects_tokens() {
+fn noise_nkpsk_public_server_with_psk_none_authenticates_and_protects_tokens() {
     let kp = UdpServerKeypair::from_secret_bytes([0x66u8; 32]);
     let server_addr = UdpPeerAddr::Virtual(10);
     let client_addr = UdpPeerAddr::Virtual(20);
@@ -4179,7 +4166,7 @@ fn noise_ikpsk2_public_server_with_psk_none_authenticates_and_protects_tokens() 
 }
 
 #[test]
-fn noise_ikpsk2_rejects_legacy_v1_packets_fail_closed() {
+fn noise_nkpsk_rejects_legacy_v1_packets_fail_closed() {
     let kp = test_server_kp();
     let mut server = UdpServerCore::new(
         kp,
@@ -4198,7 +4185,83 @@ fn noise_ikpsk2_rejects_legacy_v1_packets_fail_closed() {
 }
 
 #[test]
-fn socket_bridge_exposes_core_and_socket_accessors() {
+fn replayed_client_connect_after_auth_reject_allocates_zero_pending_entries() {
+    struct CountingRejectAuth {
+        calls: usize,
+    }
+    impl AuthHook for CountingRejectAuth {
+        fn authenticate(&mut self, _auth_payload: &[u8]) -> Result<PeerId, u16> {
+            self.calls += 1;
+            Err(401)
+        }
+    }
+
+    let kp = test_server_kp();
+    let psk = UdpPsk::new([0x33u8; 32]);
+    let server_addr = UdpPeerAddr::Virtual(1);
+    let client_addr = UdpPeerAddr::Virtual(2);
+    let now = Timestamp::from_millis(10);
+
+    let mut server = UdpServerCore::new(
+        kp.clone(),
+        psk.clone(),
+        [0x44u8; 32],
+        CountingRejectAuth { calls: 0 },
+        UdpConfig::default(),
+        now,
+    );
+    let mut client = UdpClientCore::new(
+        server_addr,
+        kp.public_key(),
+        psk,
+        [0x55u8; 32],
+        b"bad-token".to_vec(),
+        UdpConfig::default(),
+        now,
+    )
+    .unwrap();
+
+    // Complete handshake through AuthReject, saving `connect` and `confirm`.
+    let hello = client.pop_outbound().unwrap();
+    server.receive_datagram(client_addr, &hello.payload, now);
+    let challenge = server.pop_outbound().unwrap();
+    client.receive_datagram(server_addr, &challenge.payload, now);
+    let connect = client.pop_outbound().unwrap();
+    server.receive_datagram(client_addr, &connect.payload, now);
+    let accept = server.pop_outbound().unwrap();
+    assert_eq!(server.pending_handshake_count(), 1);
+    client.receive_datagram(server_addr, &accept.payload, now);
+    let confirm = client.pop_outbound().unwrap();
+    server.receive_datagram(client_addr, &confirm.payload, now);
+    let reject_pkt = server.pop_outbound().expect("AuthReject packet");
+    assert_eq!(server.pending_handshake_count(), 0);
+    assert_eq!(server.active_session_count(), 0);
+
+    // Replaying the original `ClientConnect` MUST be absorbed by the cached `RejectedPending`
+    // entry before DH: zero new `ServerAccept`, zero pending accepts, and cached reject survives.
+    server.receive_datagram(client_addr, &connect.payload, now);
+    assert!(server.drain_outbound().is_empty());
+    assert_eq!(server.pending_handshake_count(), 0);
+
+    // Retried `HandshakeConfirm` STILL gets the cached `AuthReject` verbatim without re-running `AuthHook`.
+    server.receive_datagram(client_addr, &confirm.payload, now);
+    let resent_reject = server.pop_outbound().expect("cached AuthReject");
+    assert_eq!(resent_reject.payload, reject_pkt.payload);
+}
+
+#[test]
+fn socket_bridge_exposes_core_and_socket_accessors_without_private_bounds() {
+    fn inspect_bridge<C>(bridge: &UdpSocketBridge<C>) -> std::io::Result<SocketAddr> {
+        bridge.socket().local_addr()
+    }
+    fn poll_generic_endpoint<C: UdpEndpoint>(
+        bridge: &mut UdpSocketBridge<C>,
+        now: Timestamp,
+        events: &mut Vec<TransportEvent>,
+    ) {
+        let _ = bridge.poll(now, events, PollBudget::default());
+    }
+
     let kp = UdpServerKeypair::generate().expect("OS CSPRNG server keypair");
     let pk = kp.public_key();
     let mut server = UdpServerDriver::bind(
@@ -4213,5 +4276,8 @@ fn socket_bridge_exposes_core_and_socket_accessors() {
     assert_eq!(server.public_key(), pk);
     assert_eq!(server.core().public_key(), pk);
     assert_eq!(server.core_mut().active_session_count(), 0);
-    assert!(server.socket().local_addr().is_ok());
+    assert!(inspect_bridge(&server).is_ok());
+    let mut events = Vec::new();
+    poll_generic_endpoint(&mut server, Timestamp::ZERO, &mut events);
+    assert!(events.is_empty());
 }
