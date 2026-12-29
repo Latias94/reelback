@@ -439,9 +439,11 @@ impl ConfirmationCutEntry {
     }
 }
 
-/// Identity of a specific assembly, including replacements at the same tick.
+/// Identity of a specific assembly, including replacements and reconnects at the same tick.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct CutToken {
+    /// Assembler session instance preventing cross-reconnect token reuse.
+    pub instance_id: u64,
     /// Prediction domain.
     pub scope: crate::ScopeId,
     /// Authoritative tick.
@@ -453,6 +455,7 @@ impl ConfirmationCut {
     /// Identity to confirm or discard after validation.
     pub const fn token(&self) -> CutToken {
         CutToken {
+            instance_id: self.instance_id,
             scope: self.scope,
             tick: self.tick,
             generation: self.generation,
@@ -463,6 +466,8 @@ impl ConfirmationCut {
 /// All parts of an authoritative scope update with its structural fence satisfied.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConfirmationCut {
+    /// Assembler session instance that exposed this cut.
+    pub instance_id: u64,
     /// Sender generation of this assembly.
     pub generation: u32,
     /// Scope covered by this confirmation.

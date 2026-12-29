@@ -333,18 +333,23 @@ fn commands_replay_only_to_requester_and_reject_forged_replies() {
         .send_command(CommandTarget::SessionOwner, 1, b"self")
         .unwrap();
     r.tick();
-    assert!(matches!(
-        r.events(1),
-        [Event::CommandReceived {
-            from_peer: PeerId(1),
-            ..
-        }]
-    ));
-    r.c(1).respond_command(PeerId(1), id, 0, b"").unwrap();
+    let delivered_id = match r.events(1) {
+        [
+            Event::CommandReceived {
+                request_id,
+                from_peer: PeerId(1),
+                ..
+            },
+        ] => *request_id,
+        other => panic!("expected CommandReceived, got {other:?}"),
+    };
+    r.c(1)
+        .respond_command(PeerId(1), delivered_id, 0, b"")
+        .unwrap();
     r.tick();
     assert!(matches!(
         r.events(1),
-        [Event::CommandResponseReceived { .. }]
+        [Event::CommandResponseReceived { request_id, .. }] if *request_id == id
     ));
 }
 #[test]
@@ -1108,9 +1113,12 @@ fn command_retries_preserve_original_and_check_cached_identity_and_limits() {
     r.link.inject(2, command(9, target));
     r.tick();
     r.failed(2, 9, Fail::DuplicateInFlight);
-    assert_eq!(r.events(1).len(), 1);
+    let delivered_id = match r.events(1) {
+        [Event::CommandReceived { request_id, .. }] => *request_id,
+        other => panic!("expected 1 CommandReceived, got {other:?}"),
+    };
     r.c(1)
-        .respond_command(PeerId(2), 9, 200, vec![1; 200])
+        .respond_command(PeerId(2), delivered_id, 200, vec![1; 200])
         .unwrap();
     r.tick();
     let original = r.events(2).to_vec();
@@ -1793,4 +1801,168 @@ fn control_failure_stops_pending_data_writes_in_the_same_tick() {
     r.link.fail_control = Some(sid(3));
     r.tick();
     assert!(matches!(r.events(3), [Event::Disconnected { .. }]));
+}
+
+#[test]
+fn reparenting_ancestor_recalculates_live_hop_depth_and_oversized_command_does_not_cache() {
+    use reelback_relay::{RelayAuthorityTable, RelayConfig};
+    // 1. Reparenting B under A prevents guest leasing C under B when max_island_hops == 1.
+    let mut cfg = RelayConfig::cooperative();
+    cfg.max_island_hops = 1;
+    let mut table = RelayAuthorityTable::new(cfg, PeerId(1)).unwrap();
+    table.join_peer(PeerId(2), BeforeFrame::ZERO);
+    for id in [1u64, 2, 3] {
+        table
+            .register_entity(key(id), PeerId(1), BeforeFrame::ZERO, None, Timestamp::ZERO)
+            .unwrap();
+    }
+    table
+        .request_guest_island_lease(key(2), PeerId(2), 0, BeforeFrame(1), Timestamp::ZERO)
+        .unwrap();
+    table
+        .set_entity_parent(key(2), Some(key(1)), PeerId(1))
+        .unwrap();
+    table
+        .set_entity_parent(key(3), Some(key(2)), PeerId(1))
+        .unwrap();
+    // Renew B: updates stored island_hop from 0 to 1.
+    table
+        .request_guest_island_lease(
+            key(2),
+            PeerId(2),
+            0,
+            BeforeFrame(2),
+            Timestamp::from_micros(10),
+        )
+        .unwrap();
+    assert_eq!(table.lease(key(2)).unwrap().island_hop, 1);
+    // Requesting C must see live chain C -> B -> A (depth 2 > 1).
+    assert_eq!(
+        table.request_guest_island_lease(
+            key(3),
+            PeerId(2),
+            0,
+            BeforeFrame(3),
+            Timestamp::from_micros(20)
+        ),
+        Err(RelayError::IslandHopLimitExceeded)
+    );
+
+    // 2. Oversized command returns CapacityExceeded without caching payload for request_id 77.
+    let mut r = Room::configured(
+        RelayConfig::cooperative(),
+        RelayServerConfig {
+            max_app_message_bytes: 8,
+            ..Default::default()
+        },
+    );
+    r.link.inject(
+        2,
+        Wire::RelayCommand {
+            request_id: 77,
+            target: CommandTarget::SessionOwner,
+            command_id: 1,
+            payload: vec![0xAA; 16].into(),
+        },
+    );
+    r.tick();
+    assert_eq!(
+        r.events(2),
+        [Event::CommandResponseReceived {
+            request_id: 77,
+            responder: PeerId::SERVER,
+            outcome: CommandOutcome::Failed(CommandFailReason::CapacityExceeded),
+        }]
+    );
+    // Reusing request_id 77 with a valid small payload succeeds because oversized request wasn't cached!
+    r.link.inject(
+        2,
+        Wire::RelayCommand {
+            request_id: 77,
+            target: CommandTarget::SessionOwner,
+            command_id: 1,
+            payload: b"ok".into(),
+        },
+    );
+    r.tick();
+    let delivered = r.events(1);
+    assert_eq!(delivered.len(), 1);
+    if let Event::CommandReceived {
+        request_id: dispatch_id,
+        from_peer,
+        ..
+    } = delivered[0]
+    {
+        r.c(1)
+            .respond_command(from_peer, dispatch_id, 200, b"yes")
+            .unwrap();
+    } else {
+        panic!("expected CommandReceived, got {delivered:?}");
+    }
+    r.tick();
+    assert_eq!(
+        r.events(2),
+        [Event::CommandResponseReceived {
+            request_id: 77,
+            responder: PeerId(1),
+            outcome: CommandOutcome::Replied {
+                status_code: 200,
+                payload: b"yes".into(),
+            },
+        }]
+    );
+
+    // 3. Reconnecting requester reusing PeerId & request_id=1 must reject stale pre-disconnect replies.
+    let mut r = Room::new();
+    let req1 = r
+        .c(2)
+        .send_command(CommandTarget::SessionOwner, 5, b"old")
+        .unwrap();
+    assert_eq!(req1, 1);
+    r.tick();
+    let old_dispatch = match r.events(1) {
+        [Event::CommandReceived { request_id, .. }] => *request_id,
+        other => panic!("expected CommandReceived, got {other:?}"),
+    };
+    // Peer 2 disconnects and reconnects bound to the same PeerId(2) with a fresh RelayClient.
+    r.leave(2);
+    r.tick();
+    let _ = r.events(1);
+    r.join(2);
+    r.tick();
+    r.tick();
+    let _ = r.events(2);
+    let req_new = r
+        .c(2)
+        .send_command(CommandTarget::SessionOwner, 6, b"new")
+        .unwrap();
+    assert_eq!(req_new, 1);
+    r.tick();
+    let new_dispatch = match r.events(1) {
+        [Event::CommandReceived { request_id, .. }] => *request_id,
+        other => panic!("expected CommandReceived, got {other:?}"),
+    };
+    assert_ne!(old_dispatch, new_dispatch);
+    // Stale reply using old_dispatch must be rejected and NOT complete the new command.
+    r.c(1)
+        .respond_command(PeerId(2), old_dispatch, 200, b"stale")
+        .unwrap();
+    r.tick();
+    assert!(r.events(2).is_empty());
+    // Fresh reply using new_dispatch completes request_id 1 with the new response.
+    r.c(1)
+        .respond_command(PeerId(2), new_dispatch, 200, b"fresh")
+        .unwrap();
+    r.tick();
+    assert_eq!(
+        r.events(2),
+        [Event::CommandResponseReceived {
+            request_id: 1,
+            responder: PeerId(1),
+            outcome: CommandOutcome::Replied {
+                status_code: 200,
+                payload: b"fresh".into(),
+            },
+        }]
+    );
 }

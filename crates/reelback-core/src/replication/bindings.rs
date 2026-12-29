@@ -36,6 +36,7 @@ struct Prediction<H> {
     local: H,
     matched: Option<EntityKey>,
     tentative: bool,
+    created_in_replay: bool,
     suspended: bool,
 }
 /// Retains actions through the rollback horizon, even after death.
@@ -45,6 +46,7 @@ pub struct PredictedSpawnRegistry<H> {
     matched: BTreeMap<EntityKey, PredictionKey>,
     retired: BTreeSet<(CompletedTick, PredictionKey)>,
     committed: Option<CompletedTick>,
+    in_replay: bool,
 }
 impl<H> Default for PredictedSpawnRegistry<H> {
     fn default() -> Self {
@@ -53,6 +55,7 @@ impl<H> Default for PredictedSpawnRegistry<H> {
             matched: BTreeMap::new(),
             retired: BTreeSet::new(),
             committed: None,
+            in_replay: false,
         }
     }
 }
@@ -86,6 +89,7 @@ impl<H: Copy + Ord> PredictedSpawnRegistry<H> {
                 local,
                 matched: None,
                 tentative: false,
+                created_in_replay: self.in_replay,
                 suspended: false,
             },
         );
@@ -148,20 +152,46 @@ impl<H: Copy + Ord> PredictedSpawnRegistry<H> {
     }
     /// Mark speculative actions in the replay interval.
     pub fn begin_replay(&mut self, restore_frame: BeforeFrame) {
+        self.in_replay = true;
         for (k, p) in &mut self.active {
+            p.created_in_replay = false;
             p.tentative = p.matched.is_none() && k.input_tick.get() >= restore_frame.get();
         }
     }
-    /// Cancel tentative removals after restoring the host rescue snapshot.
-    pub fn abort_replay(&mut self) {
+    /// Cancel tentative removals and undo predictions registered during an aborted replay,
+    /// returning the aborted replay handles to release.
+    pub fn abort_replay(&mut self) -> Vec<(PredictionKey, H)> {
+        self.in_replay = false;
+        let aborted: Vec<_> = self
+            .active
+            .extract_if(.., |_, p| p.created_in_replay)
+            .map(|(k, p)| {
+                if let Some(entity) = p.matched {
+                    self.matched.remove(&entity);
+                }
+                (k, p.local)
+            })
+            .collect();
         for p in self.active.values_mut() {
             p.tentative = false;
         }
+        aborted
     }
     /// Return cancelled objects in key order.
     pub fn finish_replay(&mut self) -> Vec<(PredictionKey, H)> {
+        self.in_replay = false;
+        for p in self.active.values_mut() {
+            p.created_in_replay = false;
+        }
         self.active
             .extract_if(.., |_, p| p.tentative)
+            .map(|(k, p)| (k, p.local))
+            .collect()
+    }
+    /// Drain all unmatched speculative predictions (e.g. on disconnect teardown).
+    pub fn drain_unmatched(&mut self) -> Vec<(PredictionKey, H)> {
+        self.active
+            .extract_if(.., |_, p| p.matched.is_none())
             .map(|(k, p)| (k, p.local))
             .collect()
     }

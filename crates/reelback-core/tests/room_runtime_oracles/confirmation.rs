@@ -287,6 +287,7 @@ fn cut_preflight_has_no_partial_writes_and_empty_cut_round_trips() {
     assert_eq!(
         deliver(&mut client(DecodeBudget::default()), &frame),
         [ConfirmationCut {
+            instance_id: 1,
             generation: 2,
             scope: SCOPE,
             tick,

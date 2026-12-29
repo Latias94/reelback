@@ -760,6 +760,9 @@ impl<D: ClientTransport> RelayClient<D> {
             let mut receiver = BulkReassembler::new(BulkReassemblerConfig::default()).ok()?;
             let result = receiver.ingest(frame, now).ok()?;
             if self.receivers.len() >= 16 {
+                for (_, receiver) in self.receivers.values_mut() {
+                    receiver.evict_stalled(now);
+                }
                 let oldest = self
                     .receivers
                     .iter()

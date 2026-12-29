@@ -19,6 +19,7 @@ struct CommandFingerprint {
 }
 
 struct InflightCommand {
+    dispatch_id: u32,
     target_peer: PeerId,
     authority_epoch: Option<u32>,
     request: CommandFingerprint,
@@ -271,6 +272,8 @@ impl RoomRelayServer {
     ) {
         let reason = if let Some(peer) = lost {
             // The departing requester's history has already been removed.
+            self.command_dispatches
+                .retain(|_, &mut (_, req_peer, _)| req_peer != peer);
             for p in self.peers.values_mut() {
                 p.discard_data(Lane::ReliableOrderedGameplay, |msg| matches!(msg, Wire::RelayCommandDelivered { from_peer, .. } if from_peer == peer));
                 p.discard_data(Lane::ReliableBulk, |msg| matches!(msg, Wire::BulkChunkDelivered { from_peer, .. } if from_peer == peer));
@@ -284,6 +287,21 @@ impl RoomRelayServer {
         });
     }
 
+    fn alloc_command_dispatch(&mut self) -> Option<u32> {
+        let mut id = self.last_command_dispatch.wrapping_add(1);
+        for _ in 0..=1024u32 {
+            if id == 0 {
+                id = 1;
+            }
+            if !self.command_dispatches.contains_key(&id) {
+                self.last_command_dispatch = id;
+                return Some(id);
+            }
+            id = id.wrapping_add(1);
+        }
+        None
+    }
+
     fn fail_matching<D: TransportDriver>(
         &mut self,
         driver: &mut D,
@@ -291,12 +309,15 @@ impl RoomRelayServer {
         matches: impl Fn(&InflightCommand) -> bool,
     ) {
         let mut affected = BTreeMap::new();
+        let mut affected_dispatches = alloc::collections::BTreeSet::new();
         for (&requester, peer) in &mut self.peers {
             for (id, entry) in peer
                 .commands
                 .inflight
                 .extract_if(.., |_, entry| matches(entry))
             {
+                self.command_dispatches.remove(&entry.dispatch_id);
+                affected_dispatches.insert(entry.dispatch_id);
                 affected.insert((requester, id), entry.request);
             }
         }
@@ -305,7 +326,7 @@ impl RoomRelayServer {
         }
         for peer in self.peers.values_mut() {
             peer.discard_data(Lane::ReliableOrderedGameplay, |msg| matches!(msg,
-                Wire::RelayCommandDelivered { from_peer, request_id, .. } if affected.contains_key(&(from_peer, request_id))));
+                Wire::RelayCommandDelivered { request_id, .. } if affected_dispatches.contains(&request_id)));
         }
         for ((requester, id), request) in affected {
             self.command_reply(
@@ -331,12 +352,24 @@ impl RoomRelayServer {
         let Some(peer) = self.peers.get_mut(&requester) else {
             return Err(RelayError::UnauthorizedPeer);
         };
+        let requester_session = peer.session;
+        let lane = Lane::ReliableOrderedGameplay;
+        if payload.len() > self.limits.max_app_message_bytes {
+            self.command_reply(
+                driver,
+                requester,
+                request_id,
+                PeerId::SERVER,
+                CommandOutcome::Failed(Fail::CapacityExceeded),
+                None,
+            );
+            return Ok(());
+        }
         let request = CommandFingerprint {
             target,
             command_id,
             payload,
         };
-        let lane = Lane::ReliableOrderedGameplay;
         // A retry failure must neither retire the original nor replace its cached reply.
         let retry_failure = if peer.commands.inflight.contains_key(&request_id) {
             Some(Fail::DuplicateInFlight)
@@ -367,9 +400,7 @@ impl RoomRelayServer {
             Fail::BarrierActive
         } else if !peer.is_live() {
             Fail::Unauthorized
-        } else if peer.commands.inflight.len() >= self.limits.max_inflight_commands_per_peer
-            || request.payload.len() > self.limits.max_app_message_bytes
-        {
+        } else if peer.commands.inflight.len() >= self.limits.max_inflight_commands_per_peer {
             Fail::CapacityExceeded
         } else {
             let resolved = match target {
@@ -383,8 +414,19 @@ impl RoomRelayServer {
                 None => Fail::UnknownEntity,
                 Some((id, _)) if !self.live(id) => Fail::TargetDisconnected,
                 Some((id, authority_epoch)) => {
+                    let Some(dispatch_id) = self.alloc_command_dispatch() else {
+                        self.command_reply(
+                            driver,
+                            requester,
+                            request_id,
+                            PeerId::SERVER,
+                            CommandOutcome::Failed(Fail::CapacityExceeded),
+                            Some(request),
+                        );
+                        return Ok(());
+                    };
                     let bytes = encode_relay_message(&Wire::RelayCommandDelivered {
-                        request_id,
+                        request_id: dispatch_id,
                         from_peer: requester,
                         target,
                         command_id,
@@ -399,10 +441,13 @@ impl RoomRelayServer {
                     ) {
                         Fail::TargetDisconnected
                     } else {
+                        self.command_dispatches
+                            .insert(dispatch_id, (requester_session, requester, request_id));
                         if let Some(p) = self.peers.get_mut(&requester) {
                             p.commands.inflight.insert(
                                 request_id,
                                 InflightCommand {
+                                    dispatch_id,
                                     target_peer: id,
                                     authority_epoch,
                                     request,
@@ -440,7 +485,7 @@ impl RoomRelayServer {
                 payload,
             } => return self.command(driver, peer, request_id, target, command_id, payload),
             Wire::RelayCommandResponse {
-                request_id,
+                request_id: dispatch_id,
                 requester,
                 responder,
                 outcome:
@@ -449,20 +494,32 @@ impl RoomRelayServer {
                         payload,
                     },
             } => {
-                let inflight = &mut self
+                let &(expected_session, expected_requester, request_id) = self
+                    .command_dispatches
+                    .get(&dispatch_id)
+                    .ok_or(RelayError::UnauthorizedPeer)?;
+                if expected_requester != requester || responder != peer {
+                    return Err(RelayError::UnauthorizedPeer);
+                }
+                let req_peer = self
                     .peers
                     .get_mut(&requester)
-                    .ok_or(RelayError::UnauthorizedPeer)?
-                    .commands
-                    .inflight;
-                if responder != peer
-                    || !inflight
+                    .ok_or(RelayError::UnauthorizedPeer)?;
+                if req_peer.session != expected_session
+                    || !req_peer
+                        .commands
+                        .inflight
                         .get(&request_id)
-                        .is_some_and(|entry| entry.authorized(&self.authority, peer))
+                        .is_some_and(|e| {
+                            e.dispatch_id == dispatch_id && e.authorized(&self.authority, peer)
+                        })
                 {
                     return Err(RelayError::UnauthorizedPeer);
                 }
-                let entry = inflight
+                self.command_dispatches.remove(&dispatch_id);
+                let entry = req_peer
+                    .commands
+                    .inflight
                     .remove(&request_id)
                     .ok_or(RelayError::UnauthorizedPeer)?;
                 let (responder, outcome) = if payload.len() > self.limits.max_app_message_bytes

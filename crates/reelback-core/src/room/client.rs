@@ -228,7 +228,7 @@ struct ClientScopeIndex {
     // Evict oldest credits if Lane 4 stalls or the projection includes unscoped entities.
     early_components: super::BoundedTombstoneMap<
         (EntityKey, ComponentId),
-        (CompletedTick, u64),
+        (ScopeId, CompletedTick, u64),
         MAX_EARLY_COMPONENTS,
     >,
     confirmed_ready: Vec<ClientEventRef<'static>>,
@@ -436,7 +436,7 @@ impl<D: ClientTransport> ClientRoom<D> {
         self.scope.gameplay_bytes = 0;
         self.outbox.component_acks.clear();
         self.scope.scope_epochs = ScopeEpochTracker::new();
-        self.scope.confirmation_cuts = CutAssembler::new();
+        self.scope.confirmation_cuts.reset_for_reconnect();
         self.scope.early_components.clear();
         self.scope.confirmed_ready.clear();
         self.timeline = Default::default();
@@ -1446,8 +1446,10 @@ impl<D: ClientTransport> ClientRoom<D> {
             }
             if !self.scope.entities.contains_key(&entry.entity) {
                 let credits = &mut self.scope.early_components;
-                let credit = (token.tick, entry.record_rev);
-                if credits.get(&key).is_none_or(|old| *old < credit) {
+                let credit = (token.scope, token.tick, entry.record_rev);
+                if credits.get(&key).is_none_or(|&(_, old_tick, old_rev)| {
+                    (old_tick, old_rev) < (token.tick, entry.record_rev)
+                }) {
                     credits.insert(key, credit);
                 }
                 continue;
@@ -1471,6 +1473,14 @@ impl<D: ClientTransport> ClientRoom<D> {
             out(event);
         }
     }
+    pub(super) fn invalidate_cut_readiness(&mut self, invalidated: &[(ScopeId, CompletedTick)]) {
+        if invalidated.is_empty() {
+            return;
+        }
+        self.scope
+            .early_components
+            .retain(|_, &(scope, tick, _)| !invalidated.contains(&(scope, tick)));
+    }
     fn clear_early_components(&mut self, entity: EntityKey) {
         let range = (entity, ComponentId(0))..=(entity, ComponentId(u64::MAX));
         self.scope.early_components.remove_range(range);
@@ -1489,7 +1499,7 @@ impl<D: ClientTransport> ClientRoom<D> {
                 .scope
                 .early_components
                 .get(&key)
-                .is_some_and(|&(tick, rev)| {
+                .is_some_and(|&(_, tick, rev)| {
                     tick >= stamp.effective_tick
                         && self
                             .scope

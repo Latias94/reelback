@@ -379,6 +379,7 @@ struct PeerWork {
     fence_budget_bytes: usize,
 
     edit_count: usize,
+    lifecycle_oversized: Option<(usize, usize)>,
     piggybacked_input_ack: bool,
     visible_scratch: Vec<(EntityKey, ViewMask)>,
     candidates_scratch: Vec<PriorityCandidate>,
@@ -403,6 +404,7 @@ impl PeerWork {
             fence_budget_bytes: usize::MAX,
 
             edit_count: 0,
+            lifecycle_oversized: None,
             piggybacked_input_ack: false,
             visible_scratch: Vec::with_capacity(n),
             candidates_scratch: Vec::with_capacity(n),
@@ -2362,6 +2364,7 @@ impl PackContext<'_> {
         }
 
         work.to_send_cmds_scratch.clear();
+        work.lifecycle_oversized = None;
         let reliable_limit = peer_state.limits.max_reliable_message;
         let mut batch_bytes = SCOPE_BATCH_HEADER_BYTES;
 
@@ -2381,9 +2384,11 @@ impl PackContext<'_> {
             }
             if batch_bytes.saturating_add(rec_bytes) > reliable_limit {
                 if work.to_send_cmds_scratch.is_empty() {
+                    let needed = SCOPE_BATCH_HEADER_BYTES.saturating_add(rec_bytes);
+                    work.lifecycle_oversized = Some((needed, reliable_limit));
                     work.events.push(TelemetryEvent::BudgetDrop {
                         lane: Lane::ReliableOrdered,
-                        bytes: SCOPE_BATCH_HEADER_BYTES + rec_bytes,
+                        bytes: needed,
                     });
                 }
                 break;
@@ -2722,6 +2727,12 @@ impl InGamePeerState {
                     return Err(r.error.into());
                 }
             }
+        }
+        if let Some((actual, maximum)) = work.lifecycle_oversized.take() {
+            for event in work.events.drain(..) {
+                telemetry.on_event(event);
+            }
+            return Err(SendError::TooLarge { actual, maximum }.into());
         }
         if !blocked
             && !work.to_send_cmds_scratch.is_empty()

@@ -328,6 +328,7 @@ const MAX_PENDING_CUTS_PER_SCOPE: usize = 32;
 /// or unrelated scopes on Lane 4 HOL delays, automatically pruning superseded older ticks (ADR-0004).
 #[derive(Debug, Default, Clone)]
 pub struct CutAssembler {
+    instance_id: u64,
     pending: BTreeMap<CutKey, PendingCut>,
     bytes: usize,
     serial: u64,
@@ -340,12 +341,24 @@ impl CutAssembler {
     #[must_use]
     pub const fn new() -> Self {
         Self {
+            instance_id: 0,
             pending: BTreeMap::new(),
             bytes: 0,
             serial: 0,
             last_expire_at: None,
             confirmed: Vec::new(),
         }
+    }
+
+    /// Clears session state and advances the instance identifier so tokens exposed
+    /// before a reconnect can never match assemblies from the new connection.
+    pub fn reset_for_reconnect(&mut self) {
+        self.instance_id = self.instance_id.wrapping_add(1);
+        self.pending.clear();
+        self.bytes = 0;
+        self.serial = 0;
+        self.last_expire_at = None;
+        self.confirmed.clear();
     }
 
     /// Number of incomplete and unconfirmed cuts across all scopes.
@@ -544,6 +557,7 @@ impl CutAssembler {
         }
         cut.exposed.set(true);
         Some(ConfirmationCut {
+            instance_id: self.instance_id,
             generation: cut.generation,
             scope: key.0,
             tick: key.1,
@@ -611,10 +625,14 @@ impl CutAssembler {
         token: CutToken,
     ) -> Option<impl Iterator<Item = ConfirmationCutEntry> + use<>> {
         let CutToken {
+            instance_id,
             scope,
             tick,
             generation,
         } = token;
+        if instance_id != self.instance_id {
+            return None;
+        }
         let key = (scope, tick);
         if !self
             .pending
@@ -639,27 +657,18 @@ impl CutAssembler {
     }
     /// Reject a specific assembly without moving the confirmed frontier.
     pub fn discard_cut(&mut self, token: CutToken) -> bool {
+        if token.instance_id != self.instance_id {
+            return false;
+        }
         let key = (token.scope, token.tick);
         self.pending
             .get(&key)
             .is_some_and(|c| c.generation == token.generation)
             && self.remove(key).is_some()
     }
-    // Complete authority received in this same poll is independent of the
-    // simulated branch. Preserve those snapshots for subsequent transactions.
+    // Server-authoritative assemblies and in-progress parts on the wire are
+    // independent of local prediction replays. Rewind only the confirmed frontier.
     pub(super) fn rewind_replay(&mut self, restore_frame: BeforeFrame) {
-        self.rewind(restore_frame, true);
-    }
-    /// Rewinds an external split-batch tracker alongside a restored rollback branch.
-    /// Incomplete parts from the discarded suffix must not combine with new arrivals.
-    pub fn rewind_to(&mut self, restore_frame: BeforeFrame) {
-        self.rewind(restore_frame, false);
-    }
-    fn rewind(&mut self, restore_frame: BeforeFrame, keep_complete: bool) {
-        self.pending.retain(|&(_, tick), cut| {
-            tick.get() < restore_frame.get() || keep_complete && cut.is_parts_complete()
-        });
-        self.bytes = self.pending.values().map(|c| c.bytes).sum();
         self.confirmed.retain_mut(|(_, tick)| {
             if let Some(previous) = restore_frame.checked_sub(1) {
                 *tick = (*tick).min(previous.after_step());
@@ -668,6 +677,14 @@ impl CutAssembler {
                 false
             }
         });
+    }
+    /// Rewinds an external split-batch tracker alongside a restored rollback branch.
+    /// Incomplete parts from the discarded suffix must not combine with new arrivals.
+    pub fn rewind_to(&mut self, restore_frame: BeforeFrame) {
+        self.pending
+            .retain(|&(_, tick), _| tick.get() < restore_frame.get());
+        self.bytes = self.pending.values().map(|c| c.bytes).sum();
+        self.rewind_replay(restore_frame);
     }
 
     /// Highest confirmed tick for `scope`.

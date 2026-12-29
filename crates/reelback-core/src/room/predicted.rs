@@ -22,6 +22,8 @@ pub struct PredictedPollReport<H> {
     pub outcome: PollOutcome,
     /// Released host objects, including suspended predictions that expired.
     pub unbound_handles: Vec<(EntityKey, H)>,
+    /// Unmatched speculative handles released on disconnect.
+    pub unbound_predicted: Vec<(PredictionKey, H)>,
     /// Previously applied authority invalidated by replay.
     pub invalidated_patches: Vec<(ScopeId, CompletedTick)>,
     /// Number of committed scope cuts.
@@ -34,6 +36,7 @@ impl<H> Default for PredictedPollReport<H> {
         Self {
             outcome: PollOutcome::default(),
             unbound_handles: Vec::new(),
+            unbound_predicted: Vec::new(),
             invalidated_patches: Vec::new(),
             reconciled_cuts: 0,
             discarded_obsolete_cuts: 0,
@@ -125,9 +128,12 @@ impl<D: ClientTransport, S, I: Clone + PartialEq, E, H: Copy + Ord>
     }
     fn sync_invalidations(&mut self) {
         if let Some(restore) = self.session.pending_cut_rewind() {
-            self.report
-                .invalidated_patches
-                .extend(self.session.drain_invalidated_authoritative_patches());
+            let invalidated: Vec<_> = self
+                .session
+                .drain_invalidated_authoritative_patches()
+                .collect();
+            self.client.invalidate_cut_readiness(&invalidated);
+            self.report.invalidated_patches.extend(invalidated);
             self.client.cut_assembler_mut().rewind_replay(restore);
         }
     }
@@ -174,6 +180,9 @@ impl<D: ClientTransport, S, I: Clone + PartialEq, E, H: Copy + Ord>
                     self.report
                         .unbound_handles
                         .extend(self.predicted.drain_suspended(CompletedTick(u64::MAX)));
+                    self.report
+                        .unbound_predicted
+                        .extend(self.predicted.drain_unmatched());
                     self.predicted = Default::default();
                 }
                 _ => {}

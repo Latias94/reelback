@@ -39,6 +39,9 @@ impl<K: Copy + Ord, V, const N: usize> BoundedTombstoneMap<K, V, N> {
     pub fn remove_range(&mut self, range: core::ops::RangeInclusive<K>) {
         self.entries.extract_if(range, |_, _| true).for_each(drop);
     }
+    pub fn retain(&mut self, mut f: impl FnMut(&K, &V) -> bool) {
+        self.entries.retain(|k, (v, _)| f(k, v));
+    }
     pub fn get(&self, k: &K) -> Option<&V> {
         self.entries.get(k).map(|(value, _)| value)
     }

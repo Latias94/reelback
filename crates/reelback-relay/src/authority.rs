@@ -904,29 +904,30 @@ impl RelayAuthorityTable {
         Ok(())
     }
 
-    // Without an owned ancestor the root is the most conservative known origin.
+    // Walk the full live parent chain so reparenting an ancestor never relies on stale cached hops.
     fn effective_depth(
         &self,
         record: &EntityRecord,
         requester: PeerId,
         claimed: u8,
     ) -> Result<u8, RelayError> {
-        let mut depth = 0u8;
+        let mut hops = 0u8;
+        let mut depth = claimed;
         let mut cursor = record.parent;
         while let Some(key) = cursor {
-            depth = depth
+            hops = hops
                 .checked_add(1)
                 .ok_or(RelayError::IslandHopLimitExceeded)?;
             let ancestor = self.entities.get(&key).ok_or(RelayError::UnknownEntity)?;
+            depth = depth.max(hops);
             if ancestor.lease.binding.owner == requester {
-                depth = depth
+                let via_ancestor = hops
                     .checked_add(ancestor.lease.island_hop)
                     .ok_or(RelayError::IslandHopLimitExceeded)?;
-                break;
+                depth = depth.max(via_ancestor);
             }
             cursor = ancestor.parent;
         }
-        let depth = depth.max(claimed);
         if depth > self.config.max_island_hops || self.config.max_island_hops == 0 {
             return Err(RelayError::IslandHopLimitExceeded);
         }
@@ -999,6 +1000,7 @@ impl RelayAuthorityTable {
                 .ok_or(RelayError::UnknownEntity)?
                 .lease;
             lease.leased_until = deadline;
+            lease.island_hop = depth;
             return Ok(Decision::Renewed { binding: current });
         }
         // A direct request after expiry crosses reclamation and re-lease. Reserve both

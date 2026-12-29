@@ -384,6 +384,7 @@ fn attachment_lifetimes_do_not_alias() {
 fn coverage_checks_each_entity_and_projection_intersects_permissions() {
     let mut coverage = AuthorityCoverage::new();
     let mut cut = ConfirmationCut {
+        instance_id: 0,
         generation: 1,
         scope: ScopeId(2),
         tick: CompletedTick(1),
@@ -492,6 +493,7 @@ fn cut_generation_replacement_requires_a_fresh_epoch_check_and_explicit_confirma
     cuts.ingest_entries(part, 1, Timestamp::ZERO, vec![])
         .unwrap();
     let stale = reelback_core::CutToken {
+        instance_id: 0,
         scope,
         tick,
         generation: 1,
@@ -785,4 +787,55 @@ fn matched_aoi_exit_suspends_handle_until_reentry_and_terminal_cleanup() {
         [(entity(7), 71), (entity(9), 91)]
     );
     assert!(p.bindings().is_empty());
+}
+
+#[test]
+fn wave_c_final_polish_cut_instance_abort_replay_and_disconnect_unmatched() {
+    use reelback_core::DisconnectReason;
+    // 1. CutToken instance_id prevents cross-reconnect confirmation/discard.
+    let scope = ScopeId(1);
+    let tick = CompletedTick(2);
+    let mut cuts = CutAssembler::new();
+    let epochs = ScopeEpochTracker::new();
+    let part = ConfirmationCutPart {
+        scope,
+        tick,
+        required_structural_epoch: 0,
+        expected_parts: 1,
+        part_index: 0,
+    };
+    cuts.ingest_entries(part, 1, Timestamp::ZERO, vec![])
+        .unwrap();
+    let old_token = cuts.peek_ready_cut(scope, &epochs).unwrap().token();
+    cuts.reset_for_reconnect();
+    cuts.ingest_entries(part, 1, Timestamp::ZERO, vec![])
+        .unwrap();
+    let new_token = cuts.peek_ready_cut(scope, &epochs).unwrap().token();
+    assert_ne!(old_token.instance_id, new_token.instance_id);
+    assert!(!cuts.confirm_applied(old_token));
+    assert!(!cuts.discard_cut(old_token));
+    assert!(cuts.confirm_applied(new_token));
+
+    // 2. abort_replay removes predictions newly created inside the aborted replay.
+    let mut reg = PredictedSpawnRegistry::new();
+    let k1 = key(PeerId(1), 1);
+    let k2 = key(PeerId(1), 2);
+    assert_eq!(reg.register_predicted(k1, 100), Registration::Registered);
+    reg.begin_replay(BeforeFrame(0));
+    assert_eq!(reg.register_predicted(k2, 200), Registration::Registered);
+    assert_eq!(reg.abort_replay(), vec![(k2, 200)]);
+    assert!(reg.finish_replay().is_empty());
+    assert_eq!(reg.register_predicted(k2, 201), Registration::Registered);
+
+    // 3. Disconnecting PredictedClientRoom surfaces unmatched predictions in unbound_predicted.
+    let (mut s, mut p, mut h) = prediction_room(1);
+    let (sid, owner) = s.in_game_peers().next().unwrap();
+    let unmatched = key(owner, 99);
+    assert_eq!(
+        p.predicted_spawns_mut().register_predicted(unmatched, 777),
+        Registration::Registered
+    );
+    assert!(s.disconnect_peer(sid, DisconnectReason::LocalClose(0)));
+    let report = reconcile(&mut p, &mut h);
+    assert_eq!(report.unbound_predicted, vec![(unmatched, 777)]);
 }

@@ -1167,6 +1167,7 @@ fn mode_b_scoped_confirmation_cut_isolates_lane2_hol_prunes_old_and_dedups() {
     );
     assert_eq!(cuts.confirmed_frontier(scope_b), None);
     assert!(cuts.confirm_applied(reelback_core::CutToken {
+        instance_id: 0,
         scope: scope_b,
         tick: CompletedTick(10),
         generation: 1
@@ -1201,6 +1202,7 @@ fn mode_b_scoped_confirmation_cut_isolates_lane2_hol_prunes_old_and_dedups() {
         Some(CompletedTick(10))
     );
     assert!(cuts.confirm_applied(reelback_core::CutToken {
+        instance_id: 0,
         scope: scope_a,
         tick: CompletedTick(10),
         generation: 1
@@ -2679,6 +2681,7 @@ fn cut_rewind_discards_incomplete_suffix_and_permits_reapplication() {
         None
     );
     assert!(cuts.confirm_applied(reelback_core::CutToken {
+        instance_id: 0,
         scope: part.scope,
         tick: part.tick,
         generation: 1
@@ -4039,6 +4042,7 @@ fn late_structural_epoch_returns_complete_cut_once() {
     assert_eq!(
         cuts.peek_ready_cut(scope, &epochs),
         Some(reelback_core::ConfirmationCut {
+            instance_id: 0,
             generation: 1,
             scope,
             tick,
@@ -4047,6 +4051,7 @@ fn late_structural_epoch_returns_complete_cut_once() {
         })
     );
     assert!(cuts.confirm_applied(reelback_core::CutToken {
+        instance_id: 0,
         scope,
         tick,
         generation: 1
