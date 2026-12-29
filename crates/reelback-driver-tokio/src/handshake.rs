@@ -119,7 +119,29 @@ pub struct ServerHandshake {
     _permit: OwnedSemaphorePermit,
 }
 
+/// Reserved handshake body and application close marker for capacity exhaustion.
+pub const FULL_REASON: &str = "FULL:503";
+
+/// A hook may reject with 503 too. Only the reserved body denotes capacity.
+pub fn rejection_reason(code: u16, body: &str) -> DisconnectReason {
+    if code == 503 && body == FULL_REASON {
+        DisconnectReason::ServerFull
+    } else {
+        DisconnectReason::AuthRejected(code)
+    }
+}
+
+/// Interpret server-only rejection markers on an application close.
+pub fn server_close_reason(reason: &str, from_server: bool) -> Option<DisconnectReason> {
+    if from_server && reason == FULL_REASON {
+        return Some(DisconnectReason::ServerFull);
+    }
+    reelback_core::transport_framing::auth_close::decode_auth_close_reason(reason, from_server)
+        .map(DisconnectReason::AuthRejected)
+}
+
 /// Wire rejection independent of the protocol's framing and close sequence.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AdmissionRejection {
     /// Application hook rejection, including hook failures.
     Auth(u16),
@@ -128,11 +150,29 @@ pub enum AdmissionRejection {
 }
 
 impl AdmissionRejection {
+    /// Disconnect reason for an authenticated server rejection.
+    pub fn disconnect_reason(self) -> DisconnectReason {
+        match self {
+            Self::Auth(code) => DisconnectReason::AuthRejected(code),
+            Self::Full => DisconnectReason::ServerFull,
+        }
+    }
+
+    /// Application close marker with an unambiguous rejection domain.
+    pub fn close_marker(self) -> String {
+        match self {
+            Self::Auth(code) => {
+                reelback_core::transport_framing::auth_close::encode_auth_close_reason(code)
+            }
+            Self::Full => FULL_REASON.to_owned(),
+        }
+    }
+
     /// Handshake rejection frame fields.
     pub fn reason(&self) -> (u16, &'static str) {
         match self {
             Self::Auth(code) => (*code, "auth rejected"),
-            Self::Full => (503, "server full"),
+            Self::Full => (503, FULL_REASON),
         }
     }
 }
@@ -172,7 +212,9 @@ pub async fn report_handshake_error<H>(
     let Some(reason) = error.disconnect_reason(stage) else {
         return;
     };
-    let _ = tx.send(DriverEvent::Disconnected { session, reason }).await;
+    let _ = tx
+        .send_control(DriverEvent::Disconnected { session, reason })
+        .await;
 }
 
 /// Reserve admission before writing acceptance.
@@ -254,7 +296,9 @@ pub struct AsyncTransportLimits {
     pub inbound_event_capacity: usize,
     /// Slots in each outbound lane.
     pub per_lane_queue_capacity: usize,
-    /// Payload bytes awaiting delivery per reliability class.
+    /// Payload bytes per class (reliable, fast datagrams, latest snapshots).
+    /// Multiple sessions require room for one maximum frame plus up to 16 bytes
+    /// for a sibling control message.
     pub max_inbound_bytes: usize,
     /// Shared outbound budget across all lanes of a session.
     pub max_outbound_bytes_per_session: usize,
@@ -266,9 +310,22 @@ pub struct AsyncTransportLimits {
     pub reliable_write_timeout: std::time::Duration,
 }
 impl AsyncTransportLimits {
+    // Keep room for a sibling control frame even when one peer is fenced.
+    pub(crate) fn session_byte_limit(&self) -> usize {
+        if self.max_sessions <= 1 {
+            return self.max_inbound_bytes;
+        }
+        (self.max_inbound_bytes / self.max_sessions)
+            .max(self.max_payload.saturating_mul(2))
+            .min(
+                self.max_inbound_bytes
+                    .saturating_sub(self.max_payload.min(16)),
+            )
+    }
+
     pub(crate) fn channel_capacity(&self) -> usize {
         self.inbound_event_capacity
-            .saturating_mul(2)
+            .saturating_mul(3)
             .saturating_add(self.max_sessions)
             .saturating_add(self.max_sessions.max(self.inbound_event_capacity))
     }
@@ -290,7 +347,7 @@ pub fn validate_async_limits(l: &AsyncTransportLimits) -> Result<(), &'static st
     }
     if l.max_payload == 0
         || l.max_payload > u32::MAX as usize - 5
-        || l.max_payload > l.max_inbound_bytes.min(l.max_outbound_bytes_per_session)
+        || l.max_payload > l.session_byte_limit().min(l.max_outbound_bytes_per_session)
     {
         return Err("invalid payload budget");
     }

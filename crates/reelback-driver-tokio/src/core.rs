@@ -27,6 +27,8 @@ pub trait AsyncSessionHandle {
     }
     /// Counters shared with the writer tasks.
     fn stats(&self) -> &Arc<SharedSessionStats>;
+    /// Refresh native path measurements just before taking a telemetry snapshot.
+    fn refresh_telemetry(&self) {}
     /// Select a writer, e.g. by bulk stream availability.
     fn writer(&self, message: &OutboundMessage) -> Option<&mpsc::Sender<QueuedMessage>>;
     /// Reserve the physical slot before charging byte credits. Override for snapshot replacement.
@@ -339,13 +341,9 @@ impl<H: AsyncSessionHandle> TransportDriver for AsyncDriverCore<H> {
         Some(self.sessions.get(&id).filter(|s| !s.closing)?.limits)
     }
     fn telemetry(&self, id: SessionId, now: Timestamp) -> Option<TransportTelemetry> {
-        Some(
-            self.sessions
-                .get(&id)?
-                .handle
-                .stats()
-                .snapshot_telemetry(now),
-        )
+        let handle = &self.sessions.get(&id)?.handle;
+        handle.refresh_telemetry();
+        Some(handle.stats().snapshot_telemetry(now))
     }
     fn flush(&mut self, now: Timestamp) {
         self.clock.advance(now);

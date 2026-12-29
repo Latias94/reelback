@@ -23,7 +23,7 @@ pub use queue::{
     ControlPermit, EventReceiver, EventSender, InboundCredit, LatestSnapshotSlot, OutboundCredit,
     QueuedMessage,
 };
-pub use stats::{ClockAnchor, SharedSessionStats};
+pub use stats::{ClockAnchor, SendHandoff, SharedSessionStats};
 
 /// Forward the transport API of a native endpoint to its shared driver field.
 #[macro_export]

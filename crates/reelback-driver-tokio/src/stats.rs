@@ -1,13 +1,14 @@
 //! Session telemetry and atomic byte reservations.
 use reelback_core::{
-    Lane, LaneTelemetry, OutboundMessage, RttEstimator, Timestamp, TransportTelemetry,
+    GoodputEstimator, Lane, LaneTelemetry, OutboundMessage, RttEstimator, Timestamp,
+    TransportTelemetry,
 };
 use std::{
     sync::{
         Arc, Mutex, OnceLock,
         atomic::{AtomicU64, AtomicUsize, Ordering},
     },
-    time::{Duration, Instant},
+    time::Duration,
 };
 /// Maps monotonic I/O instants to the host timeline. Deadlines use host time only.
 #[derive(Debug)]
@@ -65,10 +66,9 @@ struct Measurements {
     loss_ppm: Option<u32>,
     max_lost_run: u16,
     estimate: Option<u64>,
-    acknowledged: Option<u64>,
-    last_report: Instant,
-    confirmed: u64,
-    written: u64,
+    live_srtt: Option<u64>,
+    live_jitter: Option<u64>,
+    goodput: GoodputEstimator,
 }
 
 fn rate(bytes: u64, micros: u64) -> u64 {
@@ -76,16 +76,16 @@ fn rate(bytes: u64, micros: u64) -> u64 {
     u64::try_from(bits).unwrap_or(u64::MAX)
 }
 
-fn smooth(previous: Option<u64>, sample: u64) -> u64 {
-    previous.map_or(sample, |old| {
-        ((u128::from(old) * 3 + u128::from(sample)) / 4) as u64
-    })
+// Delivery windows use elapsed I/O time only. Host clock synchronization can jump.
+fn elapsed(start: tokio::time::Instant) -> Timestamp {
+    Timestamp::from_micros(u64::try_from(start.elapsed().as_micros()).unwrap_or(u64::MAX))
 }
 
 /// Cross-task counters for one native session.
 #[derive(Debug)]
 pub struct SharedSessionStats {
     measurements: Mutex<Measurements>,
+    started: tokio::time::Instant,
     tx_bytes: AtomicU64,
     rx_bytes: AtomicU64,
     application_drops: AtomicU64,
@@ -98,17 +98,19 @@ pub struct SharedSessionStats {
 impl SharedSessionStats {
     /// Create counters sharing the host clock with the writer.
     pub fn new(max_outbound_bytes: usize, clock: Arc<ClockAnchor>) -> Self {
+        let mut goodput = GoodputEstimator::default();
+        goodput.observe_confirmed(0, 0, Timestamp::ZERO);
         Self {
+            started: tokio::time::Instant::now(),
             measurements: Mutex::new(Measurements {
                 rtt: RttEstimator::default(),
                 min_rtt: u64::MAX,
                 loss_ppm: None,
                 max_lost_run: 0,
                 estimate: None,
-                acknowledged: None,
-                last_report: Instant::now(),
-                confirmed: 0,
-                written: 0,
+                live_srtt: None,
+                live_jitter: None,
+                goodput,
             }),
             tx_bytes: AtomicU64::new(0),
             rx_bytes: AtomicU64::new(0),
@@ -134,14 +136,21 @@ impl SharedSessionStats {
         m.min_rtt = m.min_rtt.min(micros);
     }
 
-    /// Sample a native congestion window and its measured path latency.
-    pub fn store_path(&self, rtt: Duration, minimum: Duration, window: u64) {
-        self.store_rtt(rtt);
+    /// Publish the congestion controller's already-smoothed RTT and current path.
+    /// Live reads leave the periodic loss and jitter samples intact.
+    pub fn store_live_rtt_and_path(&self, srtt: Duration, minimum: Duration, window: u64) {
+        let micros = u64::try_from(srtt.as_micros()).unwrap_or(u64::MAX);
         let mut m = self.measurements();
-        m.min_rtt = m
-            .min_rtt
-            .min(u64::try_from(minimum.as_micros()).unwrap_or(u64::MAX));
-        m.estimate = Some(rate(window, m.rtt.srtt_us().unwrap_or(1)));
+        m.live_srtt = Some(micros);
+        m.min_rtt = u64::try_from(minimum.as_micros()).unwrap_or(u64::MAX);
+        m.estimate = (micros > 0).then(|| rate(window, micros));
+    }
+
+    /// Store periodic path samples independently of host telemetry polling frequency.
+    pub fn store_path_samples(&self, loss_ppm: Option<u32>, jitter_us: u64) {
+        let mut m = self.measurements();
+        m.loss_ppm = loss_ppm;
+        m.live_jitter = Some(jitter_us);
     }
 
     /// Publish transport loss counters. Unknown run lengths use zero.
@@ -161,27 +170,13 @@ impl SharedSessionStats {
         self.rx_bytes.load(Ordering::Relaxed)
     }
 
-    /// Advance receiver-confirmed goodput. Stream transports without a native congestion
-    /// window also use the interval's completed writes to estimate send throughput.
-    pub fn confirm_delivery(&self, received: u64, estimate_from_writes: bool) {
-        let mut m = self.measurements();
-        let written = self.sent_bytes();
-        if received < m.confirmed || received > written {
-            return;
-        }
-        let now = Instant::now();
-        let micros =
-            u64::try_from(now.duration_since(m.last_report).as_micros()).unwrap_or(u64::MAX);
-        m.acknowledged = Some(smooth(m.acknowledged, rate(received - m.confirmed, micros)));
-        if estimate_from_writes {
-            m.estimate = Some(smooth(
-                m.estimate,
-                rate(written.saturating_sub(m.written), micros),
-            ));
-        }
-        m.last_report = now;
-        m.confirmed = received;
-        m.written = written;
+    /// Advance observed delivery rate without changing the congestion controller estimate.
+    pub fn confirm_delivery(&self, received: u64) {
+        self.measurements().goodput.observe_confirmed(
+            received,
+            self.sent_bytes(),
+            elapsed(self.started),
+        );
     }
 
     pub(crate) fn record_enqueue(&self, lane: Lane, bytes: usize) -> bool {
@@ -209,6 +204,12 @@ impl SharedSessionStats {
     /// Record a completed write.
     pub fn record_sent(&self, bytes: usize) {
         self.tx_bytes.fetch_add(bytes as u64, Ordering::Relaxed);
+    }
+    /// Publish a wire handoff before a fast peer can acknowledge it. Failed or
+    /// cancelled writes automatically undo their contribution.
+    pub fn begin_send(&self, bytes: usize) -> SendHandoff<'_> {
+        self.record_sent(bytes);
+        SendHandoff { stats: self, bytes }
     }
     /// Record an accepted inbound payload.
     pub fn record_received(&self, bytes: usize) {
@@ -249,19 +250,44 @@ impl SharedSessionStats {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
         });
         let m = self.measurements();
+        let srtt = m.live_srtt.or_else(|| m.rtt.srtt_us());
         TransportTelemetry {
             sampled_at,
-            smoothed_rtt_us: m.rtt.srtt_us(),
-            jitter_us: m.rtt.jitter_us(),
-            queue_delay_us: m.rtt.srtt_us().map(|srtt| srtt.saturating_sub(m.min_rtt)),
+            smoothed_rtt_us: srtt,
+            jitter_us: m.live_jitter.or_else(|| m.rtt.jitter_us()),
+            queue_delay_us: srtt.map(|srtt| srtt.saturating_sub(m.min_rtt)),
             packet_loss_ppm: m.loss_ppm,
             max_consecutive_lost_run: m.max_lost_run,
             estimated_bandwidth_bps: m.estimate,
-            acked_bandwidth_bps: m.acknowledged,
+            acked_bandwidth_bps: m.goodput.bps(),
             tx_bytes: self.tx_bytes.load(Ordering::Relaxed),
             rx_bytes: self.rx_bytes.load(Ordering::Relaxed),
             application_drops: self.application_drops.load(Ordering::Relaxed),
             lanes,
+        }
+    }
+}
+
+/// In-progress write included in the local delivery watermark.
+#[must_use]
+pub struct SendHandoff<'a> {
+    stats: &'a SharedSessionStats,
+    bytes: usize,
+}
+
+impl SendHandoff<'_> {
+    /// Keep the bytes in the cumulative counter after a successful handoff.
+    pub fn commit(mut self) {
+        self.bytes = 0;
+    }
+}
+
+impl Drop for SendHandoff<'_> {
+    fn drop(&mut self) {
+        if self.bytes != 0 {
+            self.stats
+                .tx_bytes
+                .fetch_sub(self.bytes as u64, Ordering::Relaxed);
         }
     }
 }

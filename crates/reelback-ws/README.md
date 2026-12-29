@@ -3,7 +3,8 @@
 Isolated native ws:// and wss:// ReliableFallback TransportDriver for Reelback (ADR-0003).
 
 A matching Pong confirms the payload byte count sent before its Ping. The
-bandwidth fields track smoothed rates of completed writes and confirmed bytes.
+`acked_bandwidth_bps` field tracks confirmed goodput over windows of at least 100 ms.
+`estimated_bandwidth_bps` stays unset because TCP capacity is unavailable.
 The loss field describes the reliable WebSocket stream. TCP hides link-level
 loss and retransmissions.
 
@@ -12,10 +13,13 @@ callback (up to 16 concurrent logins) or `bind_deferred_auth` to resolve request
 `ServerTransport::poll_auth_requests` and `complete_auth`. A stateful `AuthHook` supplied
 to `bind` is called serially. Authentication shares the handshake deadline.
 
-The inbound slot and byte limits apply independently to reliable and unreliable
-messages. The combined payload budget is twice `max_inbound_bytes`. Excess unreliable
-messages increase `application_drops`. Poll to receive events. Flushing advances the
+Fast inputs and ACKs use reliable backpressure. Replaceable snapshots have a
+separate admission budget and increase `application_drops` when shed. The combined
+payload budget is twice `max_inbound_bytes`. Poll to receive events. Flushing advances the
 host clock without consuming events.
+
+With multiple sessions, the inbound budget must fit the largest frame plus
+`min(16, max_payload)` bytes of headroom for a sibling control message.
 
 See the [crate API](https://docs.rs/reelback-ws) and the [Reelback integration guide](https://frankorz.com/reelback/recipes/host-best-practices/).
 

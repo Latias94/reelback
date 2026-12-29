@@ -1228,6 +1228,7 @@ async fn deferred_auth_and_sessionless_client_report_bidirectional_goodput() {
     let rt = tokio::runtime::Handle::current();
     let cfg = WebSocketConfig {
         keepalive_interval_ms: 50,
+        max_sessions: 1,
         ..Default::default()
     };
     let mut server =
@@ -1275,7 +1276,7 @@ async fn deferred_auth_and_sessionless_client_report_bidirectional_goodput() {
         let id = local.first().unwrap().session_id();
         assert_eq!(ServerTransport::peer_id(&server, id), Some(PeerId(77)));
         assert_eq!(server.active_session_count(), 1);
-        server.complete_auth(reject, Err(403));
+        server.complete_auth(reject, Err(503));
         server.complete_auth(reject, Ok(PeerId(78)));
         let mut denied = Vec::new();
         while denied.is_empty() {
@@ -1285,9 +1286,28 @@ async fn deferred_auth_and_sessionless_client_report_bidirectional_goodput() {
         assert!(matches!(
             denied.as_slice(),
             [ClientTransportEvent::Disconnected {
-                reason: DisconnectReason::AuthRejected(403)
+                reason: DisconnectReason::AuthRejected(503)
             }]
         ));
+        let mut overflow = connect(vec![3]);
+        requests.clear();
+        while requests.is_empty() {
+            server.poll_auth_requests(&mut requests);
+            tokio::task::yield_now().await;
+        }
+        server.complete_auth(requests.pop().unwrap().id, Ok(PeerId(79)));
+        denied.clear();
+        while denied.is_empty() {
+            let _ = overflow.poll_client(now, &mut denied, PollBudget::default());
+            tokio::task::yield_now().await;
+        }
+        assert!(matches!(
+            denied.as_slice(),
+            [ClientTransportEvent::Disconnected {
+                reason: DisconnectReason::ServerFull
+            }]
+        ));
+        assert_eq!(server.active_session_count(), 1);
         ClientTransport::try_send(
             &mut client,
             OutboundMessage::reliable_gameplay(vec![3; 128]),
@@ -1304,7 +1324,7 @@ async fn deferred_auth_and_sessionless_client_report_bidirectional_goodput() {
                 && sample.jitter_us.is_some()
                 && sample.queue_delay_us.is_some()
                 && sample.packet_loss_ppm.is_some()
-                && sample.estimated_bandwidth_bps.is_some_and(|v| v > 0)
+                && sample.estimated_bandwidth_bps.is_none()
                 && sample.acked_bandwidth_bps.is_some_and(|v| v > 0)
                 && sample.rx_bytes == 128
         };

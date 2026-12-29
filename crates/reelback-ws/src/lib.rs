@@ -9,8 +9,8 @@
 //!   without pulling any root certificate store crate.
 //! - Reports [`reelback_core::UnreliableCapability::ReliableFallback`] so `reelback-core`
 //!   automatically clamps rollback input redundancy to `1` (anti-TCP-meltdown).
-//! - Keeps only the latest pending replaceable fast snapshot per session. When other queued
-//!   bytes reach [`WebSocketConfig::ws_backpressure_bytes`] or the replacement cannot fit,
+//! - Keeps only the latest pending replaceable fast snapshot per session. When the new total
+//!   would exceed [`WebSocketConfig::ws_backpressure_bytes`] or the replacement cannot fit,
 //!   both snapshots are shed. Each discarded snapshot contributes to
 //!   [`reelback_core::TransportTelemetry::application_drops`]. Inputs and reliable lanes
 //!   retain independent FIFO queues. See [`WebSocketConfig::wan_fallback`] for WAN limits.

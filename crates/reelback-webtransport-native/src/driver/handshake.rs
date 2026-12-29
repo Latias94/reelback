@@ -89,11 +89,7 @@ pub(super) async fn run_server_session(
                 let _ = run_until_deadline_or_shutdown(close_wait, &mut shutdown_rx, conn.closed())
                     .await;
             }
-            let close_code = match rejection {
-                reelback_driver_tokio::handshake::AdmissionRejection::Auth(_) => 4,
-                reelback_driver_tokio::handshake::AdmissionRejection::Full => 5,
-            };
-            conn_guard.close_now(close_code, reason.as_bytes());
+            conn_guard.close_now(u32::from(code), rejection.close_marker().as_bytes());
             return;
         }
     };
@@ -253,7 +249,7 @@ pub(super) async fn run_client_session(
     let client_max_rel = u32::try_from(config.max_reliable_message).unwrap_or(u32::MAX);
     let Ok(req_frame) = encode_handshake_request(req_pool, client_max_rel, &auth_payload) else {
         let _ = event_tx
-            .send(InternalEvent::Disconnected {
+            .send_control(InternalEvent::Disconnected {
                 session: session_id,
                 reason: DisconnectReason::TransportFault(4),
             })
@@ -263,9 +259,27 @@ pub(super) async fn run_client_session(
     let Some(()) = steps.io(5, ord_send.write_all(&req_frame)).await else {
         return;
     };
-    let Some((resp_tag, resp_body)) = steps.io(10, read_stream_frame(&mut ord_recv, 4096)).await
-    else {
-        return;
+    let (resp_tag, resp_body) = match handshake_io(
+        deadline,
+        steps.shutdown,
+        read_stream_frame(&mut ord_recv, 4096),
+    )
+    .await
+    {
+        Ok(reply) => reply,
+        Err(reelback_driver_tokio::HandshakeStepError::Io) => {
+            let reason =
+                supervisor::resolve_lane_exit(DisconnectReason::TransportFault(10), async {
+                    supervisor::map_connection_error(conn.closed().await, true)
+                })
+                .await;
+            event_tx.finish_session(None, session_id, reason).await;
+            return;
+        }
+        Err(error) => {
+            report_handshake_error(error, &event_tx, session_id, 10).await;
+            return;
+        }
     };
 
     let (negotiated_pool, negotiated_max_rel) =
@@ -278,12 +292,15 @@ pub(super) async fn run_client_session(
                 bulk_streams,
                 (max_reliable_message as usize).min(config.max_reliable_message),
             ),
-            Ok(HandshakeResponse::Rejected { reason_code, .. }) => {
+            Ok(HandshakeResponse::Rejected {
+                reason_code,
+                reason,
+            }) => {
                 conn_guard.close_now(4, b"auth rejected");
                 let _ = event_tx
-                    .send(InternalEvent::Disconnected {
+                    .send_control(InternalEvent::Disconnected {
                         session: session_id,
-                        reason: DisconnectReason::AuthRejected(reason_code),
+                        reason: rejection_reason(reason_code, &reason),
                     })
                     .await;
                 return;
@@ -291,7 +308,7 @@ pub(super) async fn run_client_session(
             Ok(HandshakeResponse::Accepted { .. }) | Err(_) => {
                 conn_guard.close_now(3, b"invalid handshake response");
                 let _ = event_tx
-                    .send(InternalEvent::Disconnected {
+                    .send_control(InternalEvent::Disconnected {
                         session: session_id,
                         reason: DisconnectReason::TransportFault(6),
                     })

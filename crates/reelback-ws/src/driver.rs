@@ -8,23 +8,24 @@
 #[cfg(test)]
 mod tests;
 
-use reelback_core::transport_framing::auth_close::{
-    decode_auth_close_reason, encode_auth_close_reason,
-};
+use reelback_core::transport_framing::auth_close::encode_auth_close_reason;
 use reelback_driver_tokio::HandshakeStepError;
 use reelback_driver_tokio::handshake::{
-    ServerAdmission, ServerHandshake, handshake_io, local_close, report_handshake_error,
-    run_until_deadline_or_shutdown, send_handshake_ok, validate_timeouts,
+    FULL_REASON, ServerAdmission, ServerHandshake, handshake_io, local_close, rejection_reason,
+    report_handshake_error, run_until_deadline_or_shutdown, send_handshake_ok, server_close_reason,
+    validate_timeouts,
 };
 use reelback_driver_tokio::{
     AsyncDriverCore, AsyncSessionHandle, AsyncTransportLimits, ControlPermit, DriverEvent,
     LatestSnapshotSlot, QueuedMessage, SharedSessionStats, delegate_transport_driver,
     validate_async_limits,
 };
+use std::collections::VecDeque;
 use std::fmt;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use tokio::time::Instant;
 
 use futures_util::{SinkExt, StreamExt};
 use reelback_core::{
@@ -38,9 +39,9 @@ use tokio::runtime::Handle;
 use tokio::sync::{OwnedSemaphorePermit, mpsc, oneshot, watch};
 use tokio::task::JoinSet;
 #[cfg(any(feature = "native-roots", feature = "webpki-roots"))]
-use tokio_tungstenite::connect_async_tls_with_config;
+use tokio_tungstenite::client_async_tls_with_config;
 #[cfg(not(any(feature = "native-roots", feature = "webpki-roots")))]
-use tokio_tungstenite::connect_async_with_config;
+use tokio_tungstenite::client_async_with_config;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tokio_tungstenite::tungstenite::protocol::{CloseFrame, WebSocketConfig as TungsteniteConfig};
@@ -84,7 +85,7 @@ pub struct WebSocketConfig {
     pub max_unreliable_payload: usize,
     /// Preferred bulk chunk size advertised in [`PayloadLimits`] (default `16 KiB`).
     pub preferred_bulk_chunk: usize,
-    /// At this many queued bytes excluding the pending snapshot (default 64 KiB),
+    /// If queued bytes including the replacement would exceed this limit (default 64 KiB),
     /// shed both pending and incoming replaceable snapshots. Other messages retain FIFO order.
     pub ws_backpressure_bytes: usize,
     /// Per-lane FIFO capacity per session. Fast snapshots have a separate single slot.
@@ -102,13 +103,13 @@ pub struct WebSocketConfig {
     pub reliable_write_timeout: Duration,
     /// Overall handshake completion deadline in milliseconds.
     pub handshake_timeout_ms: u64,
-    /// WebSocket ping keepalive interval in milliseconds.
+    /// WebSocket ping interval in milliseconds, at least 10 and below the idle timeout.
     pub keepalive_interval_ms: u64,
     /// Idle / slow-write timeout in milliseconds if no traffic/pong/progress occurs.
     pub idle_timeout_ms: u64,
     /// Whether the server listener sits behind a TLS reverse proxy (advertises `encrypted: true`).
     pub behind_tls_proxy: bool,
-    /// Optional OS TCP send buffer (`SO_SNDBUF`) ceiling in bytes applied to server sockets.
+    /// Optional OS TCP send buffer (`SO_SNDBUF`) ceiling in bytes applied to client and server sockets.
     ///
     /// Leaving this `None` uses the OS default (often 256 KiB–4 MiB with Linux `tcp_wmem`
     /// autotuning), which lets the kernel swallow hundreds of stale 60 Hz snapshots before
@@ -173,6 +174,11 @@ impl WebSocketConfig {
             ));
         }
         validate_async_limits(&self.async_limits()).map_err(WebSocketError::InvalidConfig)?;
+        if self.keepalive_interval_ms < 10 || self.keepalive_interval_ms >= self.idle_timeout_ms {
+            return Err(WebSocketError::InvalidConfig(
+                "keepalive must be >= 10 ms and below idle timeout",
+            ));
+        }
         validate_timeouts([
             Duration::from_millis(self.keepalive_interval_ms),
             Duration::from_millis(self.idle_timeout_ms),
@@ -214,10 +220,12 @@ impl WebSocketConfig {
 
 struct SessionHandle {
     peer_id: Option<PeerId>,
-    lane0_tx: mpsc::Sender<QueuedMessage>,
+    fast_tx: mpsc::Sender<QueuedMessage>,
     snapshot_slot: Arc<LatestSnapshotSlot>,
-    lane1_tx: mpsc::Sender<QueuedMessage>,
-    lane2_tx: mpsc::Sender<QueuedMessage>,
+    bulk_tx: mpsc::Sender<QueuedMessage>,
+    ordered_tx: mpsc::Sender<QueuedMessage>,
+    gameplay_tx: mpsc::Sender<QueuedMessage>,
+    unordered_tx: mpsc::Sender<QueuedMessage>,
     close_tx: mpsc::Sender<DisconnectReason>,
     capabilities: TransportCapabilities,
     backpressure_bytes: usize,
@@ -249,11 +257,14 @@ impl AsyncSessionHandle for SessionHandle {
     }
 
     fn writer(&self, message: &OutboundMessage) -> Option<&mpsc::Sender<QueuedMessage>> {
-        Some(match message.lane {
-            Lane::UnreliableFast | Lane::UnreliableLatest => &self.lane0_tx,
-            Lane::ReliableBulk | Lane::ReliableUnordered => &self.lane1_tx,
-            Lane::ReliableOrdered | Lane::ReliableOrderedGameplay => &self.lane2_tx,
-        })
+        match message.lane {
+            Lane::UnreliableFast => Some(&self.fast_tx),
+            Lane::ReliableBulk => Some(&self.bulk_tx),
+            Lane::ReliableUnordered => Some(&self.unordered_tx),
+            Lane::ReliableOrdered => Some(&self.ordered_tx),
+            Lane::ReliableOrderedGameplay => Some(&self.gameplay_tx),
+            _ => None,
+        }
     }
 
     fn enqueue(&mut self, message: OutboundMessage) -> Result<(), RejectedMessage> {
@@ -328,16 +339,10 @@ impl WebSocketServerDriver {
         mut admission: ServerAdmission,
     ) -> Result<Self, WebSocketError> {
         let _enter = rt.enter();
-        let socket = match bind_addr {
-            SocketAddr::V4(_) => TcpSocket::new_v4(),
-            SocketAddr::V6(_) => TcpSocket::new_v6(),
-        }
-        .map_err(WebSocketError::Io)?;
+        let socket = configured_socket(bind_addr, config.tcp_send_buffer_bytes)
+            .map_err(WebSocketError::Io)?;
         #[cfg(not(windows))]
         let _ = socket.set_reuseaddr(true);
-        if let Some(sndbuf) = config.tcp_send_buffer_bytes {
-            let _ = socket.set_send_buffer_size(sndbuf);
-        }
         socket.bind(bind_addr).map_err(WebSocketError::Io)?;
         let listener = socket.listen(1024).map_err(WebSocketError::Io)?;
         let local_addr = listener.local_addr().map_err(WebSocketError::Io)?;
@@ -490,7 +495,7 @@ impl WebSocketClientDriver {
                 session_id,
                 config,
                 shutdown_rx,
-                event_tx,
+                event_tx.for_session(),
                 rt_inner,
             )
             .await;
@@ -551,12 +556,17 @@ async fn close_handshake<S: AsyncRead + AsyncWrite + Unpin>(
     let _ = run_until_deadline_or_shutdown(end, shutdown, ws.close(None)).await;
 }
 
+enum HandshakeReply {
+    Binary(Vec<u8>),
+    Closed(Option<CloseFrame>),
+}
+
 async fn read_handshake_binary<S>(
     ws: &mut WebSocketStream<S>,
     deadline: tokio::time::Instant,
     shutdown_rx: &mut watch::Receiver<bool>,
     max_bytes: usize,
-) -> Result<Vec<u8>, HandshakeStepError>
+) -> Result<HandshakeReply, HandshakeStepError>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
@@ -567,13 +577,14 @@ where
                 if raw.len() > max_bytes {
                     return Err(HandshakeStepError::Io);
                 }
-                return Ok(raw.to_vec());
+                return Ok(HandshakeReply::Binary(raw.to_vec()));
             }
-            Some(Ok(Message::Ping(data))) => {
-                handshake_io(deadline, shutdown_rx, ws.send(Message::Pong(data))).await?;
+            Some(Ok(Message::Ping(_))) => {
+                handshake_io(deadline, shutdown_rx, ws.flush()).await?;
             }
             Some(Ok(Message::Pong(_) | Message::Frame(_))) => {}
-            Some(Ok(Message::Close(_) | Message::Text(_))) | Some(Err(_)) | None => {
+            Some(Ok(Message::Close(frame))) => return Ok(HandshakeReply::Closed(frame)),
+            Some(Ok(Message::Text(_))) | Some(Err(_)) | None => {
                 return Err(HandshakeStepError::Io);
             }
         }
@@ -600,7 +611,7 @@ async fn run_server_ws_session(
         return;
     };
 
-    let Ok(raw) = read_handshake_binary(
+    let Ok(HandshakeReply::Binary(raw)) = read_handshake_binary(
         &mut ws,
         deadline,
         &mut shutdown_rx,
@@ -632,7 +643,10 @@ async fn run_server_ws_session(
                 ws.send(Message::Binary(rej.into())),
             )
             .await;
-            close_handshake(&mut ws, deadline, &mut shutdown_rx).await;
+            let close = ws_close_frame(rejection.disconnect_reason());
+            let end = deadline.min(Instant::now() + Duration::from_millis(250));
+            let _ =
+                run_until_deadline_or_shutdown(end, &mut shutdown_rx, ws.close(Some(close))).await;
             return;
         }
     };
@@ -677,6 +691,57 @@ async fn run_server_ws_session(
     .await;
 }
 
+fn configured_socket(addr: SocketAddr, send_buffer: Option<u32>) -> std::io::Result<TcpSocket> {
+    let socket = if addr.is_ipv4() {
+        TcpSocket::new_v4()?
+    } else {
+        TcpSocket::new_v6()?
+    };
+    if let Some(size) = send_buffer {
+        socket.set_send_buffer_size(size)?;
+    }
+    Ok(socket)
+}
+
+// Configure the socket before TLS and the HTTP upgrade, trying all DNS results
+// within the same handshake deadline as the WebSocket negotiation.
+async fn connect_tcp(
+    url: &str,
+    send_buffer: Option<u32>,
+) -> std::io::Result<tokio::net::TcpStream> {
+    use std::io::{Error, ErrorKind};
+    use tokio_tungstenite::tungstenite::http::Uri;
+    let uri = url
+        .parse::<Uri>()
+        .map_err(|e| Error::new(ErrorKind::InvalidInput, e))?;
+    let host = uri
+        .host()
+        .ok_or(ErrorKind::InvalidInput)?
+        .trim_matches(['[', ']']);
+    let port = uri
+        .port_u16()
+        .unwrap_or(if uri.scheme_str() == Some("wss") {
+            443
+        } else {
+            80
+        });
+    let mut last_error = Error::from(ErrorKind::AddrNotAvailable);
+    for addr in tokio::net::lookup_host((host, port)).await? {
+        let result = async {
+            let socket = configured_socket(addr, send_buffer)?;
+            let stream = socket.connect(addr).await?;
+            stream.set_nodelay(true)?;
+            Ok(stream)
+        }
+        .await;
+        match result {
+            Ok(stream) => return Ok(stream),
+            Err(error) => last_error = error,
+        }
+    }
+    Err(last_error)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_client_ws_session(
     url: String,
@@ -696,31 +761,16 @@ async fn run_client_ws_session(
     let encrypted = connector.is_some();
     #[cfg(not(any(feature = "native-roots", feature = "webpki-roots")))]
     let encrypted = false;
-    #[cfg(any(feature = "native-roots", feature = "webpki-roots"))]
-    let connect_fut = connect_async_tls_with_config(&url, Some(ws_cfg), true, connector);
-    #[cfg(not(any(feature = "native-roots", feature = "webpki-roots")))]
-    let connect_fut = connect_async_with_config(&url, Some(ws_cfg), true);
-    let mut ws = match handshake_io(deadline, &mut shutdown_rx, connect_fut).await {
+    let connect_fut = async {
+        let stream = connect_tcp(&url, config.tcp_send_buffer_bytes).await?;
         #[cfg(any(feature = "native-roots", feature = "webpki-roots"))]
-        Ok((s, _resp)) if matches!(s.get_ref().get_ref().nodelay(), Ok(true)) => s,
+        let result = client_async_tls_with_config(&url, stream, Some(ws_cfg), connector).await;
         #[cfg(not(any(feature = "native-roots", feature = "webpki-roots")))]
-        Ok((s, _resp))
-            if matches!(
-                s.get_ref(),
-                tokio_tungstenite::MaybeTlsStream::Plain(tcp) if matches!(tcp.nodelay(), Ok(true))
-            ) =>
-        {
-            s
-        }
-        Ok(_) => {
-            let _ = event_tx
-                .send(InternalEvent::Disconnected {
-                    session: session_id,
-                    reason: DisconnectReason::TransportFault(1),
-                })
-                .await;
-            return;
-        }
+        let result = client_async_with_config(&url, stream, Some(ws_cfg)).await;
+        result
+    };
+    let mut ws = match handshake_io(deadline, &mut shutdown_rx, connect_fut).await {
+        Ok((s, _)) => s,
         Err(error) => {
             report_handshake_error(error, &event_tx, session_id, 1).await;
             return;
@@ -731,7 +781,7 @@ async fn run_client_ws_session(
     let cli_max_unrel = u32::try_from(config.max_unreliable_payload).unwrap_or(u32::MAX);
     let Ok(req_bytes) = encode_handshake_request(cli_max_rel, cli_max_unrel, &auth_payload) else {
         let _ = event_tx
-            .send(InternalEvent::Disconnected {
+            .send_control(InternalEvent::Disconnected {
                 session: session_id,
                 reason: DisconnectReason::TransportFault(2),
             })
@@ -749,7 +799,13 @@ async fn run_client_ws_session(
         return;
     }
     let resp_raw = match read_handshake_binary(&mut ws, deadline, &mut shutdown_rx, 4096).await {
-        Ok(bytes) => bytes,
+        Ok(HandshakeReply::Binary(bytes)) => bytes,
+        Ok(HandshakeReply::Closed(frame)) => {
+            event_tx
+                .finish_session(None, session_id, decode_ws_close_code(frame, true))
+                .await;
+            return;
+        }
         Err(error) => {
             report_handshake_error(error, &event_tx, session_id, 4).await;
             return;
@@ -765,12 +821,15 @@ async fn run_client_ws_session(
             (max_reliable_message as usize).min(config.max_reliable_message),
             (max_unreliable_payload as usize).min(config.max_unreliable_payload),
         ),
-        Ok(HandshakeResponse::Rejected { reason_code, .. }) => {
+        Ok(HandshakeResponse::Rejected {
+            reason_code,
+            reason,
+        }) => {
             close_handshake(&mut ws, deadline, &mut shutdown_rx).await;
             let _ = event_tx
-                .send(InternalEvent::Disconnected {
+                .send_control(InternalEvent::Disconnected {
                     session: session_id,
-                    reason: DisconnectReason::AuthRejected(reason_code),
+                    reason: rejection_reason(reason_code, &reason),
                 })
                 .await;
             return;
@@ -778,7 +837,7 @@ async fn run_client_ws_session(
         Err(_) => {
             close_handshake(&mut ws, deadline, &mut shutdown_rx).await;
             let _ = event_tx
-                .send(InternalEvent::Disconnected {
+                .send_control(InternalEvent::Disconnected {
                     session: session_id,
                     reason: DisconnectReason::TransportFault(5),
                 })
@@ -813,6 +872,10 @@ async fn run_client_ws_session(
 
 fn ws_close_frame(reason: DisconnectReason) -> CloseFrame {
     match reason {
+        DisconnectReason::ServerFull => CloseFrame {
+            code: CloseCode::Library(4503),
+            reason: FULL_REASON.into(),
+        },
         DisconnectReason::AuthRejected(c) => {
             // Preserve the full `u16` rejection code unambiguously across RFC 6455 close frames
             // (including `0x5343` schema mismatch & `409` duplicate identity) so clients never
@@ -855,8 +918,8 @@ fn decode_ws_close_code(frame: Option<CloseFrame>, accept_auth_reject: bool) -> 
             code: CloseCode::Library(code),
             reason,
         }) if (4000..=4999).contains(&code) => {
-            if let Some(auth_code) = decode_auth_close_reason(reason.as_str(), accept_auth_reject) {
-                return DisconnectReason::AuthRejected(auth_code);
+            if let Some(rejection) = server_close_reason(reason.as_str(), accept_auth_reject) {
+                return rejection;
             }
             DisconnectReason::RemoteClose(code - 4000)
         }
@@ -866,15 +929,21 @@ fn decode_ws_close_code(frame: Option<CloseFrame>, accept_auth_reject: bool) -> 
 
 #[derive(Default)]
 struct PingState {
-    pending: Option<(u64, Instant)>,
-    sent_bytes: u64,
+    pending: VecDeque<(u64, Instant, u64)>,
 }
 
 impl PingState {
-    fn pong(&mut self, seq: u64, now: Instant) -> Option<Duration> {
-        let (_, sent) = self.pending.filter(|(expected, _)| *expected == seq)?;
-        self.pending = None;
-        Some(now.saturating_duration_since(sent))
+    fn sent(&mut self, seq: u64, now: Instant, bytes: u64) {
+        if self.pending.len() == 16 {
+            self.pending.pop_front();
+        }
+        self.pending.push_back((seq, now, bytes));
+    }
+
+    fn pong(&mut self, seq: u64, now: Instant) -> Option<(Duration, u64)> {
+        let index = self.pending.iter().position(|(id, _, _)| *id == seq)?;
+        let (_, sent, bytes) = self.pending.remove(index)?;
+        Some((now.saturating_duration_since(sent), bytes))
     }
 }
 
@@ -886,29 +955,31 @@ enum WriterCloseCmd {
 // Poll in rotating order and advance only on delivery. A closed source must
 // neither starve another source nor end the session while data can still arrive.
 async fn next_data(
-    lanes: &mut [mpsc::Receiver<QueuedMessage>; 3],
+    lanes: &mut [mpsc::Receiver<QueuedMessage>; 5],
     snapshots: &LatestSnapshotSlot,
     cursor: &mut usize,
 ) -> Option<QueuedMessage> {
     use std::task::Poll;
 
-    let [ordered, input, bulk] = lanes;
+    let [ordered, gameplay, fast, unordered, bulk] = lanes;
     // Give the slot the same cooperative task budget as Tokio's channel receivers.
     let mut latest = std::pin::pin!(tokio::task::coop::cooperative(snapshots.recv_latest()));
     std::future::poll_fn(|cx| {
         let mut result = Poll::Ready(None);
-        for offset in 0..4 {
-            let source = (*cursor + offset) % 4;
+        for offset in 0..6 {
+            let source = (*cursor + offset) % 6;
             let polled = match source {
                 0 => ordered.poll_recv(cx),
-                1 => input.poll_recv(cx),
-                2 if snapshots.is_closed() => continue,
-                2 => latest.as_mut().poll(cx),
+                1 => gameplay.poll_recv(cx),
+                2 => fast.poll_recv(cx),
+                3 if snapshots.is_closed() => continue,
+                3 => latest.as_mut().poll(cx),
+                4 => unordered.poll_recv(cx),
                 _ => bulk.poll_recv(cx),
             };
             match polled {
                 Poll::Ready(Some(message)) => {
-                    *cursor = (source + 1) % 4;
+                    *cursor = (source + 1) % 6;
                     return Poll::Ready(Some(message));
                 }
                 Poll::Ready(None) => (),
@@ -955,17 +1026,21 @@ async fn run_active_ws_session<S>(
     // TCP delivers an ordered byte stream. Link-level loss is hidden.
     stats.store_loss(0, 0, 0);
     let snapshot_slot = Arc::new(LatestSnapshotSlot::default());
-    let (lane0_tx, lane0_rx) = mpsc::channel::<QueuedMessage>(config.per_lane_queue_capacity);
-    let (lane1_tx, lane1_rx) = mpsc::channel::<QueuedMessage>(config.per_lane_queue_capacity);
-    let (lane2_tx, lane2_rx) = mpsc::channel::<QueuedMessage>(config.per_lane_queue_capacity);
+    let (fast_tx, fast_rx) = mpsc::channel::<QueuedMessage>(config.per_lane_queue_capacity);
+    let (bulk_tx, bulk_rx) = mpsc::channel::<QueuedMessage>(config.per_lane_queue_capacity);
+    let (gameplay_tx, gameplay_rx) = mpsc::channel(config.per_lane_queue_capacity);
+    let (unordered_tx, unordered_rx) = mpsc::channel(config.per_lane_queue_capacity);
+    let (ordered_tx, ordered_rx) = mpsc::channel::<QueuedMessage>(config.per_lane_queue_capacity);
     let (close_tx, mut close_rx) = mpsc::channel::<DisconnectReason>(4);
 
     let handle = SessionHandle {
         peer_id,
-        lane0_tx,
+        fast_tx,
         snapshot_slot: snapshot_slot.clone(),
-        lane1_tx,
-        lane2_tx,
+        bulk_tx,
+        ordered_tx,
+        gameplay_tx,
+        unordered_tx,
         close_tx,
         capabilities: caps,
         backpressure_bytes: config.ws_backpressure_bytes,
@@ -977,10 +1052,10 @@ async fn run_active_ws_session<S>(
         limits,
     });
 
-    let ping_interval = Duration::from_millis(config.keepalive_interval_ms.max(250));
-    let idle_limit = Duration::from_millis(config.idle_timeout_ms.max(1_000));
+    let ping_interval = Duration::from_millis(config.keepalive_interval_ms);
+    let idle_limit = Duration::from_millis(config.idle_timeout_ms);
     let (mut ws_tx, mut ws_rx) = ws.split();
-    let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<Message>(16);
+    let (flush_tx, mut flush_rx) = mpsc::channel::<()>(1);
     let (graceful_close_tx, mut graceful_close_rx) = oneshot::channel::<WriterCloseCmd>();
     let (close_flushed_tx, close_flushed_rx) = oneshot::channel::<()>();
     let pending_ping = Arc::new(Mutex::new(PingState::default()));
@@ -993,9 +1068,9 @@ async fn run_active_ws_session<S>(
         let st = Arc::clone(&stats);
         let ping_state = Arc::clone(&pending_ping);
         sub_tasks.spawn_on(async move {
-            let mut lanes = [lane2_rx, lane0_rx, lane1_rx];
+            let mut lanes = [ordered_rx, gameplay_rx, fast_rx, unordered_rx, bulk_rx];
             let mut cursor = 0;
-            let mut ping_ticker = tokio::time::interval(ping_interval);
+            let mut ping_ticker = tokio::time::interval_at(Instant::now() + ping_interval, ping_interval);
             ping_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             let mut ping_seq = 1u64;
             loop {
@@ -1017,16 +1092,13 @@ async fn run_active_ws_session<S>(
                         let _ = close_flushed_tx.send(());
                         return (DisconnectReason::LocalClose(0), false);
                     }
-                    Some(ctrl) = ctrl_rx.recv() => (ctrl, 0),
+                    Some(()) = flush_rx.recv() => (None, 0),
                     _ = ping_ticker.tick() => {
                         let seq = ping_seq;
                         ping_seq = ping_seq.wrapping_add(1);
                         let mut probe = ping_state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                        // Keep the outstanding byte watermark when RTT exceeds a tick.
-                        if probe.pending.is_some_and(|(_,sent)|sent.elapsed()<idle_limit) {continue;}
-                        probe.pending = Some((seq, Instant::now()));
-                        probe.sent_bytes = st.sent_bytes();
-                        (Message::Ping(seq.to_le_bytes().to_vec().into()), 0)
+                        probe.sent(seq, Instant::now(), st.sent_bytes());
+                        (Some(Message::Ping(seq.to_le_bytes().to_vec().into())), 0)
                     }
                     // After all senders drop, keep the sink alive for the coordinator's Close.
                     Some(queued) = next_data(&mut lanes, &snapshots, &mut cursor) => {
@@ -1035,10 +1107,16 @@ async fn run_active_ws_session<S>(
                         let Ok(bytes) = encode_data_frame(msg.lane, &msg.payload, max) else {
                             return (DisconnectReason::TransportFault(11), false);
                         };
-                        (Message::Binary(bytes.into()), msg.payload.len())
+                        (Some(Message::Binary(bytes.into())), msg.payload.len())
                     }
                 };
-                match tokio::time::timeout(config.reliable_write_timeout, ws_tx.send(wire_msg)).await {
+                let write = async {
+                    match wire_msg {
+                        Some(msg) => ws_tx.send(msg).await,
+                        None => ws_tx.flush().await,
+                    }
+                };
+                match tokio::time::timeout(config.reliable_write_timeout, write).await {
                     Ok(Ok(())) => { st.record_sent(payload_len); }
                     Ok(Err(_)) => return (DisconnectReason::TransportFault(10), false),
                     Err(_) => return (DisconnectReason::TimedOut, false),
@@ -1085,8 +1163,9 @@ async fn run_active_ws_session<S>(
                                 Err(_) => return (DisconnectReason::TransportFault(12), false),
                             }
                         }
-                        Some(Ok(Message::Ping(data))) => {
-                            let _ = ctrl_tx.try_send(Message::Pong(data));
+                        Some(Ok(Message::Ping(_))) => {
+                            // Tungstenite already queued the Pong. Coalesce flush requests.
+                            let _ = flush_tx.try_send(());
                         }
                         Some(Ok(Message::Pong(data))) => {
                             if data.len() == 8
@@ -1096,9 +1175,9 @@ async fn run_active_ws_session<S>(
                                 let mut guard = ping_state
                                     .lock()
                                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                                if let Some(rtt) = guard.pong(rx_seq, Instant::now()) {
+                                if let Some((rtt, bytes)) = guard.pong(rx_seq, Instant::now()) {
                                     st.store_rtt(rtt);
-                                    st.confirm_delivery(guard.sent_bytes, true);
+                                    st.confirm_delivery(bytes);
                                 }
                             }
                         }

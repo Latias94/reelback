@@ -24,7 +24,7 @@ wtransport = { workspace = true, features = ["quinn"] }
 [dev-dependencies]
 reelback-baryx = { workspace = true, features = ["std", "3d"] }
 baryx-3d = { workspace = true, features = ["std"] }
-tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "test-util"] }
 
 [lints]
 workspace = true

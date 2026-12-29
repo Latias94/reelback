@@ -6,6 +6,15 @@
 use crate::ProtocolError;
 pub use reelback_core::transport_framing::wt::*;
 
+/// Length includes the semantic tag. The caller writes the payload separately.
+pub(crate) fn stream_header(tag: u8, len: usize, max: usize) -> Option<[u8; 5]> {
+    if len > max {
+        return None;
+    }
+    let [a, b, c, d] = u32::try_from(len.checked_add(1)?).ok()?.to_be_bytes();
+    Some([a, b, c, d, tag])
+}
+
 /// Reads one length-prefixed stream frame enforcing `max_payload_bytes` BEFORE allocating.
 pub async fn read_stream_frame(
     recv: &mut wtransport::RecvStream,
