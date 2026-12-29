@@ -290,6 +290,9 @@ impl WebRtcEngine {
         let answer = SdpAnswer::from_sdp_string(answer_sdp)
             .map_err(|e| WebRtcError::InvalidSdp(e.to_string()))?;
         let _ = self.time.instant_for(now);
+        if self.sessions.get(&session).is_some_and(|s| s.needs_drain) {
+            self.drain_session(session, now);
+        }
         let Some(sess) = self.sessions.get_mut(&session) else {
             return Err(WebRtcError::UnknownSession(session));
         };
@@ -311,7 +314,13 @@ impl WebRtcEngine {
         offer_sdp: &str,
         now: Timestamp,
     ) -> Result<(SessionId, String), WebRtcError> {
-        if !self.can_start_session() {
+        // A single extra association can transport a typed capacity rejection over SCTP.
+        let reject_full = !self.can_start_session();
+        if reject_full
+            && (self.sessions.len() != self.config.max_sessions
+                || self.sessions.values().any(|s| s.reject_full)
+                || self.pending_events.len() >= self.config.max_pending_events)
+        {
             return Err(WebRtcError::SessionLimitReached);
         }
         if offer_sdp.len() > MAX_SDP_BYTES {
@@ -343,6 +352,9 @@ impl WebRtcEngine {
                 remote_sdp_max_msg,
             ),
         );
+        if let Some(sess) = self.sessions.get_mut(&session_id) {
+            sess.reject_full = reject_full;
+        }
         self.drain_session(session_id, now);
         Ok((session_id, sdp))
     }
@@ -359,6 +371,7 @@ impl WebRtcEngine {
         let controls = config
             .max_sessions
             .saturating_mul(2)
+            .saturating_add(1) // terminal from the reject-only association
             .saturating_add(config.max_pending_events);
         BoundedEventQueue::new(data_capacity, config.max_pending_events, controls)
     }
@@ -377,6 +390,9 @@ impl WebRtcEngine {
         );
         self.pending_events = Self::event_queue(&self.config, capacity);
         self.data_capacity = capacity;
+        let victim = if evict_fast && queued.iter().any(|event| matches!(event, TransportEvent::Message(m) if m.lane == Lane::UnreliableLatest)) {
+            Lane::UnreliableLatest
+        } else { Lane::UnreliableFast };
         let mut evicted = false;
         for event in queued {
             if cancel == Some(event.session_id()) {
@@ -385,7 +401,7 @@ impl WebRtcEngine {
                     usize::from(matches!(event, TransportEvent::Connected { .. }));
             } else if evict_fast
                 && !evicted
-                && matches!(&event, TransportEvent::Message(m) if m.lane.is_unreliable())
+                && matches!(&event, TransportEvent::Message(m) if m.lane == victim)
             {
                 self.evict_fast(event.session_id());
                 self.normal_pending_events -= 1;
@@ -457,7 +473,22 @@ impl WebRtcEngine {
         true
     }
 
+    fn expire_handshake(&mut self, id: SessionId, now: Timestamp) -> bool {
+        let expired = self.sessions.get(&id).is_some_and(|s| {
+            matches!(s.lifecycle, PeerLifecycle::Handshaking { created_at, .. }
+                if now.saturating_sub(created_at) >= self.config.handshake_timeout_us)
+        });
+        if expired {
+            self.teardown_session(id, DisconnectReason::TimedOut);
+            return true;
+        }
+        false
+    }
+
     fn drain_session(&mut self, session_id: SessionId, now: Timestamp) {
+        if self.expire_handshake(session_id, now) {
+            return;
+        }
         let mut reached_timeout = false;
         for _ in 0..MAX_POLL_STEPS_PER_SESSION {
             let output = {
@@ -466,9 +497,7 @@ impl WebRtcEngine {
                 };
                 if !sess.rtc.is_alive() {
                     let reason = match sess.lifecycle {
-                        PeerLifecycle::Rejecting { reason_code, .. } => {
-                            DisconnectReason::AuthRejected(reason_code)
-                        }
+                        PeerLifecycle::Rejecting { reason, .. } => reason,
                         _ => DisconnectReason::RemoteClose(0),
                     };
                     self.teardown_session(session_id, reason);
@@ -736,9 +765,7 @@ impl WebRtcEngine {
                     let reason = self.sessions.get(&session_id).map_or(
                         DisconnectReason::RemoteClose(0),
                         |s| match s.lifecycle {
-                            PeerLifecycle::Rejecting { reason_code, .. } => {
-                                DisconnectReason::AuthRejected(reason_code)
-                            }
+                            PeerLifecycle::Rejecting { reason, .. } => reason,
                             _ => DisconnectReason::RemoteClose(0),
                         },
                     );
@@ -750,9 +777,7 @@ impl WebRtcEngine {
                     self.sessions
                         .get(&session_id)
                         .map_or(DisconnectReason::TimedOut, |s| match s.lifecycle {
-                            PeerLifecycle::Rejecting { reason_code, .. } => {
-                                DisconnectReason::AuthRejected(reason_code)
-                            }
+                            PeerLifecycle::Rejecting { reason, .. } => reason,
                             _ => DisconnectReason::TimedOut,
                         });
                 self.teardown_session(session_id, reason);
@@ -762,9 +787,7 @@ impl WebRtcEngine {
                     self.sessions
                         .get(&session_id)
                         .map_or(DisconnectReason::RemoteClose(0), |s| match s.lifecycle {
-                            PeerLifecycle::Rejecting { reason_code, .. } => {
-                                DisconnectReason::AuthRejected(reason_code)
-                            }
+                            PeerLifecycle::Rejecting { reason, .. } => reason,
                             _ => DisconnectReason::RemoteClose(0),
                         });
                 self.teardown_session(session_id, reason);
@@ -819,7 +842,7 @@ impl WebRtcEngine {
                 queued.packet.session != session_id || queued.terminal_deadline.is_some()
             });
             // Once Connected is published, the event FIFO owns all accepted messages.
-            if !sess.connected_delivered && matches!(sess.lifecycle, PeerLifecycle::Connected) {
+            if !sess.connected_delivered && sess.pending_normal > 0 {
                 self.repack(self.data_capacity, Some(session_id), false);
             }
             if matches!(reason, DisconnectReason::LocalClose(_)) && sess.rtc.is_alive() {
@@ -877,6 +900,9 @@ impl WebRtcEngine {
         let session_ids: Vec<SessionId> = self.sessions.keys().copied().collect();
 
         for sid in session_ids {
+            if self.expire_handshake(sid, now) {
+                continue;
+            }
             if self.sessions.get(&sid).is_some_and(|s| s.needs_drain) {
                 self.drain_session(sid, now);
                 if self.sessions.get(&sid).is_none_or(|s| s.needs_drain) {
@@ -887,47 +913,34 @@ impl WebRtcEngine {
             let mut action_timeout_reason: Option<DisconnectReason> = None;
             let mut retry_client_hs = false;
             let mut retry_server_auth = false;
-
             if let Some(sess) = self.sessions.get(&sid) {
                 match &sess.lifecycle {
                     PeerLifecycle::Handshaking {
-                        created_at,
                         client_handshake_sent,
                         pending_req,
                         pending_accept,
                         ..
-                    } => {
-                        let elapsed = now.as_micros().saturating_sub(created_at.as_micros());
-                        if elapsed >= self.config.handshake_timeout_us {
-                            action_timeout_reason = Some(DisconnectReason::TimedOut);
-                        } else {
-                            if self.role == Role::Client
-                                && !*client_handshake_sent
-                                && sess.all_channels_open()
-                            {
-                                retry_client_hs = true;
-                            }
-                            if self.role == Role::Server
-                                && (pending_req.is_some() || pending_accept.is_some())
-                                && sess.all_channels_open()
-                            {
-                                retry_server_auth = true;
-                            }
-                        }
+                    } if sess.all_channels_open() => {
+                        retry_client_hs = self.role == Role::Client && !client_handshake_sent;
+                        retry_server_auth = self.role == Role::Server
+                            && (pending_req.is_some() || pending_accept.is_some());
                     }
-                    PeerLifecycle::Rejecting {
-                        reason_code,
-                        close_at,
-                    } => {
-                        if now >= *close_at {
-                            action_timeout_reason =
-                                Some(DisconnectReason::AuthRejected(*reason_code));
-                        }
+                    PeerLifecycle::Rejecting { reason, close_at } if now >= *close_at => {
+                        action_timeout_reason = Some(*reason)
                     }
-                    PeerLifecycle::Connected | PeerLifecycle::Closed => {}
+                    _ => {}
                 }
             }
-
+            if let Some((auth, decision)) = self.sessions.get_mut(&sid).and_then(|s| {
+                let decision = s.pending_decision.take()?;
+                Some((s.deferred.take()?, decision))
+            }) && self.apply_auth(sid, auth.limits, decision, now)
+            {
+                self.drain_session(sid, now);
+                if self.sessions.get(&sid).is_none_or(|s| s.needs_drain) {
+                    continue;
+                }
+            }
             if let Some(reason) = action_timeout_reason {
                 self.teardown_session(sid, reason);
                 continue;
@@ -1204,6 +1217,9 @@ impl WebRtcEngine {
 
         match write_result {
             Ok(true) => {
+                if let Some(q) = sess.queues.get_mut(message.lane.index()) {
+                    q.sent(wire_len.max(1));
+                }
                 sess.tx_bytes = sess.tx_bytes.saturating_add(actual as u64);
                 sess.needs_drain = true;
                 let now = self.time.last_ts;
@@ -1257,7 +1273,23 @@ impl WebRtcEngine {
     }
 
     pub(super) fn disconnect(&mut self, session: SessionId, reason: DisconnectReason) {
-        self.teardown_session(session, reason);
+        if self.role == Role::Server
+            && matches!(
+                reason,
+                DisconnectReason::AuthRejected(_) | DisconnectReason::ServerFull
+            )
+            && self
+                .sessions
+                .get(&session)
+                .is_some_and(|s| matches!(s.lifecycle, PeerLifecycle::Connected))
+        {
+            let now = self.time.last_ts;
+            if self.reject(session, reason, now) {
+                self.drain_session(session, now);
+            }
+        } else {
+            self.teardown_session(session, reason);
+        }
     }
 }
 
@@ -1377,7 +1409,7 @@ mod tests {
                 .iter()
                 .find_map(|d| d.terminal_deadline)
                 .ok_or("no rejection generated")?;
-            server.pump_sends(|_| Err(std::io::ErrorKind::WouldBlock.into()))?;
+            server.pump_sends(None, |_| Err(std::io::ErrorKind::WouldBlock.into()))?;
             now = now.saturating_add_micros(260_000);
             let outcome = server.poll(now, &mut Vec::new(), PollBudget::default());
             assert!(!server.sessions.contains_key(&server_id));
@@ -1388,7 +1420,7 @@ mod tests {
                 continue;
             }
             let mut sent = Vec::new();
-            server.pump_sends(|d| {
+            server.pump_sends(None, |d| {
                 sent.push(d.clone());
                 Ok(d.payload.len())
             })?;
@@ -1531,13 +1563,13 @@ mod tests {
             std::io::ErrorKind::WouldBlock,
             std::io::ErrorKind::Interrupted,
         ] {
-            assert!(engine.pump_sends(|_| Err(kind.into())).is_ok());
+            assert!(engine.pump_sends(None, |_| Err(kind.into())).is_ok());
             assert_eq!(engine.outbound_datagrams.len(), 3);
         }
         let mut sent = vec![];
         assert!(
             engine
-                .pump_sends(|packet| {
+                .pump_sends(None, |packet| {
                     if packet.session == a {
                         return Err(std::io::ErrorKind::InvalidInput.into());
                     }
@@ -1695,6 +1727,19 @@ mod tests {
                 message(Lane::ReliableOrdered, 5)
             ]
         );
+        for lane in [
+            Lane::UnreliableFast,
+            Lane::UnreliableLatest,
+            Lane::ReliableOrdered,
+            Lane::ReliableBulk,
+        ] {
+            assert!(engine.push_event(message(lane, 1)));
+        }
+        assert!(engine.push_event(events.first().ok_or("missing connection")?.clone()));
+        events.clear();
+        let _ = engine.poll(now, &mut events, PollBudget::default());
+        assert!(events.contains(&message(Lane::UnreliableFast, 1)));
+        assert!(!events.contains(&message(Lane::UnreliableLatest, 1)));
         for n in 1..=4 {
             assert!(engine.push_event(message(Lane::ReliableBulk, n)));
         }

@@ -41,6 +41,13 @@ impl WebRtcEngine {
             (req, sdp_max)
         };
 
+        if self
+            .sessions
+            .get(&session_id)
+            .is_some_and(|s| s.reject_full)
+        {
+            return self.reject(session_id, DisconnectReason::ServerFull, now);
+        }
         let negotiated_rel = Self::effective_reliable_limit(
             &self.config,
             req.max_reliable_message as usize,
@@ -75,18 +82,7 @@ impl WebRtcEngine {
         self.apply_auth(session_id, limits, result, now)
     }
 
-    pub(in crate::driver) fn resolve_auth(
-        &mut self,
-        sid: SessionId,
-        limits: PayloadLimits,
-        result: Result<reelback_core::PeerId, u16>,
-    ) {
-        let now = self.time.last_ts;
-        if self.apply_auth(sid, limits, result, now) {
-            self.drain_session(sid, now);
-        }
-    }
-    fn apply_auth(
+    pub(super) fn apply_auth(
         &mut self,
         session_id: SessionId,
         limits: PayloadLimits,
@@ -102,31 +98,41 @@ impl WebRtcEngine {
                 }
                 self.try_finish_server_accept(session_id)
             }
-            Err(code) => {
-                let reject_frame = encode_handshake_reject(code, "authentication rejected");
-                let mut wrote = false;
-                if let Some(sess) = self.sessions.get_mut(&session_id) {
-                    if let Some(ord_id) = sess.channel_id(Lane::ReliableOrdered)
-                        && let Some(mut ch) = sess.rtc.channel(ord_id)
-                    {
-                        wrote = matches!(ch.write(true, &reject_frame), Ok(true));
-                    }
-                    if wrote {
-                        sess.needs_drain = true;
-                        sess.lifecycle = PeerLifecycle::Rejecting {
-                            reason_code: code,
-                            close_at: Timestamp::from_micros(
-                                now.as_micros().saturating_add(REJECT_LINGER_US),
-                            ),
-                        };
-                    }
-                }
-                if !wrote {
-                    self.teardown_session(session_id, DisconnectReason::AuthRejected(code));
-                }
-                wrote
-            }
+            Err(code) => self.reject(session_id, DisconnectReason::AuthRejected(code), now),
         }
+    }
+
+    pub(super) fn reject(
+        &mut self,
+        id: SessionId,
+        reason: DisconnectReason,
+        now: Timestamp,
+    ) -> bool {
+        let frame = match reason {
+            DisconnectReason::ServerFull => encode_handshake_reject(503, "FULL:503"),
+            DisconnectReason::AuthRejected(code) => {
+                encode_handshake_reject(code, "authentication rejected")
+            }
+            _ => return false,
+        };
+        if let Some(sess) = self.sessions.get_mut(&id)
+            && let Some(ord) = sess.channel_id(Lane::ReliableOrdered)
+            && let Some(mut ch) = sess.rtc.channel(ord)
+            && matches!(ch.write(true, &frame), Ok(true))
+        {
+            sess.needs_drain = true;
+            if let Some(q) = sess.queues.get_mut(Lane::ReliableOrdered.index()) {
+                q.sent(frame.len());
+            }
+            sess.metrics.next_probe = None;
+            sess.lifecycle = PeerLifecycle::Rejecting {
+                reason,
+                close_at: now.saturating_add_micros(REJECT_LINGER_US),
+            };
+            return true;
+        }
+        self.teardown_session(id, reason);
+        false
     }
 
     pub(super) fn try_finish_server_accept(&mut self, session_id: SessionId) -> bool {
@@ -153,7 +159,11 @@ impl WebRtcEngine {
             return false;
         };
         match ch.write(true, &ok_frame) {
-            Ok(true) => {}
+            Ok(true) => {
+                if let Some(q) = sess.queues.get_mut(Lane::ReliableOrdered.index()) {
+                    q.sent(ok_frame.len());
+                }
+            }
             Ok(false) => return false,
             Err(_) => {
                 self.teardown_session(session_id, DisconnectReason::TransportFault(3));
@@ -229,6 +239,9 @@ impl WebRtcEngine {
         };
         match ch.write(true, &frame) {
             Ok(true) => {
+                if let Some(q) = sess.queues.get_mut(Lane::ReliableOrdered.index()) {
+                    q.sent(frame.len());
+                }
                 sess.needs_drain = true;
                 if let PeerLifecycle::Handshaking {
                     client_handshake_sent,
@@ -297,7 +310,11 @@ impl WebRtcEngine {
         else {
             return;
         };
-        if !sent || !all_open {
+        let connected = self
+            .sessions
+            .get(&session_id)
+            .is_some_and(|s| matches!(s.lifecycle, PeerLifecycle::Connected));
+        if !(sent && all_open || connected && matches!(resp, HandshakeResponse::Rejected { .. })) {
             self.teardown_session(session_id, DisconnectReason::TransportFault(2));
             return;
         }
@@ -373,8 +390,18 @@ impl WebRtcEngine {
                     }
                 }
             }
-            HandshakeResponse::Rejected { reason_code, .. } => {
-                self.teardown_session(session_id, DisconnectReason::AuthRejected(reason_code));
+            HandshakeResponse::Rejected {
+                reason_code,
+                reason,
+            } => {
+                self.teardown_session(
+                    session_id,
+                    if reason.starts_with("FULL:") {
+                        DisconnectReason::ServerFull
+                    } else {
+                        DisconnectReason::AuthRejected(reason_code)
+                    },
+                );
             }
         }
     }

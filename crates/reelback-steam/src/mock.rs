@@ -196,6 +196,15 @@ impl MockGnsBackend {
 }
 
 impl GnsSocketBackend for MockGnsBackend {
+    fn close_pending(&self, handle: GnsConnHandle) -> bool {
+        self.net
+            .endpoints
+            .borrow()
+            .get(self.endpoint_id)
+            .and_then(|ep| ep.links.get(&handle))
+            .is_some_and(|l| l.closed)
+    }
+
     fn configure_lanes(
         &mut self,
         handle: GnsConnHandle,

@@ -1,6 +1,6 @@
 //! Data-only telemetry. RTP loss and TWCC are optional in str0m.
 use super::{Lane, Timestamp, WebRtcSession};
-use reelback_core::{LaneTelemetry, RttEstimator};
+use reelback_core::{GoodputEstimator, LaneTelemetry, RttEstimator};
 use std::{collections::VecDeque, net::SocketAddr};
 
 // str0m exposes per-stream byte counts, including in-flight data, but no message count.
@@ -12,9 +12,7 @@ pub(super) struct Queue {
 }
 impl Queue {
     pub(super) fn observe(&mut self, bytes: usize) {
-        if bytes > self.bytes {
-            self.lengths.push_back(bytes - self.bytes);
-        }
+        // A sample can include control traffic. Only explicit writes create messages.
         let mut released = self.bytes.saturating_sub(bytes);
         while released > 0
             && let Some(first) = self.lengths.front_mut()
@@ -27,6 +25,10 @@ impl Queue {
             self.lengths.pop_front();
         }
         self.bytes = bytes;
+    }
+    pub(super) fn sent(&mut self, wire_bytes: usize) {
+        self.lengths.push_back(wire_bytes);
+        self.bytes = self.bytes.saturating_add(wire_bytes);
     }
     pub(super) fn telemetry(&self) -> LaneTelemetry {
         LaneTelemetry {
@@ -44,10 +46,10 @@ pub(super) struct Metrics {
     pub(super) last_ice: Option<(SocketAddr, SocketAddr, u64)>,
     pub(super) native_bps: Option<u64>,
     pub(super) native_loss: Option<u32>,
-    pub(super) acked_bps: Option<u64>,
+    pub(super) goodput: GoodputEstimator,
     pub(super) next_probe: Option<Timestamp>,
     pending: Option<Timestamp>,
-    feedback: Option<(Timestamp, u64)>,
+    last_response: Option<Timestamp>,
     recent_losses: u64,
     samples: u32,
 }
@@ -75,15 +77,26 @@ impl Metrics {
         self.pending = None;
         self.observe_rtt(now.saturating_sub(sent));
         self.outcome(false);
-        if let Some((base, previous)) = self.feedback {
-            let elapsed = now.saturating_sub(base);
-            if elapsed == 0 || bytes < previous {
-                return;
-            }
-            let bps = u128::from(bytes - previous) * 8_000_000 / u128::from(elapsed);
-            self.acked_bps = Some(u64::try_from(bps).unwrap_or(u64::MAX));
+        self.goodput.observe_confirmed(bytes, tx, now);
+    }
+    pub(super) fn longest_loss_run(&self) -> u16 {
+        let mut bits = self.recent_losses;
+        let mut run = 0;
+        while bits != 0 {
+            bits &= bits << 1;
+            run += 1;
         }
-        self.feedback = Some((now, bytes));
+        run
+    }
+    fn allow_response(&mut self, now: Timestamp) -> bool {
+        if self
+            .last_response
+            .is_some_and(|last| now.saturating_sub(last) < 50_000)
+        {
+            return false;
+        }
+        self.last_response = Some(now);
+        true
     }
 }
 
@@ -107,6 +120,7 @@ impl WebRtcSession {
         }
         if let Some(q) = self.queues.get_mut(Lane::UnreliableFast.index()) {
             q.observe(before);
+            q.sent(text.len());
             q.observe(channel.buffered_amount());
         }
         self.needs_drain = true;
@@ -117,7 +131,6 @@ impl WebRtcSession {
             return false;
         }
         let interval = interval_ms.max(20).saturating_mul(1000);
-        self.metrics.feedback.get_or_insert((now, 0));
         let next = self
             .metrics
             .next_probe
@@ -157,7 +170,9 @@ impl WebRtcSession {
             .strip_prefix('P')
             .and_then(|v| u64::from_str_radix(v, 16).ok())
         {
-            if matches!(self.lifecycle, super::PeerLifecycle::Connected) {
+            if matches!(self.lifecycle, super::PeerLifecycle::Connected)
+                && self.metrics.allow_response(now)
+            {
                 self.write_control(&format!("A{stamp:x}:{:x}", self.rx_bytes));
             }
             return true;
@@ -173,4 +188,25 @@ impl WebRtcSession {
         }
         false
     }
+}
+
+#[test]
+fn partial_drain_keeps_write_boundaries_and_response_rate_is_bounded() {
+    let mut queue = Queue::default();
+    queue.sent(5);
+    queue.sent(7);
+    queue.observe(9);
+    queue.sent(4);
+    queue.observe(11);
+    assert_eq!(queue.telemetry().queued_messages, 2);
+    queue.observe(0);
+    assert_eq!(queue.telemetry().queued_messages, 0);
+    let mut m = Metrics::default();
+    assert!(m.allow_response(Timestamp::ZERO));
+    assert!(!m.allow_response(Timestamp::from_micros(49_999)));
+    assert!(m.allow_response(Timestamp::from_micros(50_000)));
+    for lost in [true, true, false, true, true, true, false] {
+        m.outcome(lost);
+    }
+    assert_eq!(m.longest_loss_run(), 3);
 }

@@ -38,9 +38,10 @@ function stream() {
   return io;
 }
 
-function fixture({ response = ok, stall = -1, holdReady = false, handshakeTimeoutMs = 100, wallOrigin = 5000 } = {}) {
-  let now = 0, selfCloses = 0, timer, tick, ready, failReady, resumeOpen, resolveClosed, opened = 0, closes = 0;
-  const posted = [], streams = [stream(), stream(), stream(), stream()];
+function fixture({ bulkStreams = 2, writeStallTimeoutMs, response = ok, stall = -1, holdReady = false, handshakeTimeoutMs = 100, wallOrigin = 5000 } = {}) {
+  let now = 0, selfCloses = 0, tick, ready, failReady, resumeOpen, resolveClosed, opened = 0, closes = 0;
+  const timers = new Set();
+  const posted = [], streams = Array.from({ length: bulkStreams + 2 }, stream);
   const datagrams = Object.assign(stream(), { maxDatagramSize: 1200 });
   const transport = {
     ready: new Promise((resolve, reject) => { ready = resolve; failReady = reject; }),
@@ -65,19 +66,19 @@ function fixture({ response = ok, stall = -1, holdReady = false, handshakeTimeou
     postMessage(msg, transfer = []) { posted.push(structuredClone(msg, { transfer })); },
     nowMs: () => now,
     wallNowMs: () => wallOrigin + now,
-    setTimeout(fn, delay) { timer = { fn, at: now + delay }; return 1; },
-    clearTimeout() { timer = undefined; },
+    setTimeout(fn, delay) { const timer = { fn, at: now + delay }; timers.add(timer); return timer; },
+    clearTimeout(timer) { timers.delete(timer); },
     setInterval(fn) { tick = fn; return 2; },
     clearInterval() { tick = undefined; },
   });
   const connected = dispatch({ type: 'connect', url: 'https://example.test',
-    handshakeTimeoutMs, bulkStreams: 2, maxReliable: 65536,
+    handshakeTimeoutMs, bulkStreams, writeStallTimeoutMs, maxReliable: 65536,
     preferredBulkChunk: 16, initialRxCredits: 1, authPayload: bytes('abcd').buffer });
   return { dispatch, streams, ready, failReady, resolveClosed, connected, datagrams, posted,
     resumeOpen: () => resumeOpen(), get selfCloses() { return selfCloses; },
     get closes() { return closes; }, get opened() { return opened; },
     of: type => posted.filter(m => m.type === type), tick: () => tick(),
-    advance(ms) { now += ms; if (timer && now >= timer.at) timer.fn(); },
+    advance(ms) { now += ms; for (const t of timers) if (now >= t.at) { timers.delete(t); t.fn(); } },
   };
 }
 
@@ -110,7 +111,7 @@ test('Ordered + Gameplay + two Bulk readers share exactly one credit and preserv
   assert.equal(f.datagrams.writes[0], '20abcd');
   assert.equal(f.streams[0].writes.at(-1), data);
   assert.equal(f.streams[1].writes.at(-1), data);
-  assert.equal(f.streams[2].writes.at(-1), data);
+  assert.equal(f.streams[3].writes.at(-1), data);
   f.dispatch({ type: 'disconnect', code: 0 });
   await settle();
   assert.ok(f.streams.every(s => s.aborted && s.cancelled));
@@ -338,7 +339,7 @@ test('WS drain is bounded and faults or local disconnect terminate immediately',
   }
 });
 
-test('WS saturated sends hold credits until handed to the socket in FIFO order', async () => {
+test('WS saturated sends hold credits until handed to the socket in rotating lane order', async () => {
   const f = socketFixture();
   f.feed(wsOk);
   const limit = 256 * 1024;
@@ -361,8 +362,8 @@ test('WS saturated sends hold credits until handed to the socket in FIFO order',
   assert.equal(f.of('tx_ack').length, 2);
   f.ws.bufferedAmount = 0;
   f.tick();
-  assert.deepEqual(f.writes, [wsRequest, wsFrames[2], wsFrames[1], '100000abcd']);
-  assert.deepEqual(f.of('tx_ack').map(m => [m.lane, m.delivered]), [[1,false],[4,true],[3,true],[0,true]]);
+  assert.deepEqual(f.writes, [wsRequest, wsFrames[2], '100000abcd', wsFrames[1]]);
+  assert.deepEqual(f.of('tx_ack').map(m => [m.lane, m.delivered]), [[1,false],[4,true],[0,true],[3,true]]);
   assert.equal(f.tick, undefined);
   f.ws.bufferedAmount = limit;
   await f.send(3);
@@ -501,6 +502,7 @@ test('WT and WS post-connect AUTH reason preserves the full u16 and rejects malf
     wt.resolveClosed({ closeCode: 900, reason });
     ws.ws.onclose({ code: 4900, reason });
     await settle();
+    wt.advance(0);
     for (const f of [wt, ws]) {
       assert.deepEqual(f.of('disconnected'), [{ type: 'disconnected',
         kind: auth === undefined ? 'remote_close' : 'auth_rejected', code: auth ?? 900 }]);
@@ -583,7 +585,7 @@ test('WT suspended writes and WS backlog racing remote and local close terminate
   for (const [i, lane] of [0,3,4,5].entries()) {
     const f = fixture(); await f.connected;
     let finish;
-    const io = [f.datagrams,f.streams[2],f.streams[0],f.streams[1]][i];
+    const io = [f.datagrams,f.streams[3],f.streams[0],f.streams[1]][i];
     io.write = () => new Promise((resolve,reject) => { finish = lane ? resolve : reject; });
     const send = f.dispatch({ type:'send',lane,payload:bytes('ab').buffer });
     await settle();
@@ -776,12 +778,13 @@ test('All six lanes retain their identity on the fixed WT pool and WS fallback',
   const frames = ['20abcd', '23abcd', '0000000311abcd', data, data, data];
   for (const [lane, frame] of frames.entries()) {
     await wt.dispatch({ type: 'send', lane, payload: bytes('abcd').buffer });
-    const io = lane < 2 ? wt.datagrams : lane < 4 ? wt.streams[2] : lane === 4 ? wt.streams[0] : wt.streams[1];
+    const io = lane < 2 ? wt.datagrams : lane < 4 ? wt.streams[lane] : lane === 4 ? wt.streams[0] : wt.streams[1];
     assert.equal(io.writes.at(-1), frame);
     io.feed(frame);
     await ws.send(lane);
     ws.feed(ws.writes.at(-1));
     await settle();
+    wt.advance(0);
     for (const f of [wt, ws]) {
       const msg = f.of('message').at(-1);
       assert.deepEqual([msg.lane, hex(msg.payload)], [lane, 'abcd']);
@@ -789,4 +792,91 @@ test('All six lanes retain their identity on the fixed WT pool and WS fallback',
     }
   }
   assert.equal(wt.opened, 4);
+});
+
+
+test('WT Fast wins the last credit, survives hidden state and reports hidden overflow once', async () => {
+  const f = fixture(); await f.connected;
+  for (let i = 0; i < 5; i++) f.datagrams.feed('230' + i);
+  f.datagrams.feed('20aa'); await settle(); f.advance(0);
+  assert.deepEqual(f.of('message').map(m => hex(m.payload)), ['aa']);
+  const h = fixture(); await h.connected;
+  h.dispatch({ type: 'visibility', hidden: true });
+  for (let i = 0; i < 9; ++i) h.datagrams.feed('200' + i);
+  await settle(); h.dispatch('fast_ack');
+  assert.deepEqual(h.of('message').map(m => hex(m.payload)), ['00','01']);
+  assert.equal(h.of('hidden_coalesced').length, 1);
+  assert.equal(h.of('app_drop')[0].count, 4);
+});
+
+test('WT rejects enlarged limits and reserves slot zero for unordered', async () => {
+  const pool3 = '000000080200020300010000';
+  for (const response of [pool3, '000000080200020200010001']) {
+    const f = fixture({ response }); await f.connected;
+    assert.deepEqual(f.of('disconnected'), [{ type:'disconnected',kind:'transport_fault',code:6 }]);
+  }
+  const f = fixture({ response: pool3, bulkStreams: 3 }); await f.connected;
+  for (const lane of [3,3,2,3]) await f.dispatch({type:'send', lane, payload:bytes('abcd').buffer});
+  assert.deepEqual(f.streams.slice(2).map(s => s.writes.slice(1)), [['0000000311abcd'],[data,data],[data]]);
+});
+
+test('WT exchanges cumulative payload watermarks without losing u64 precision', async () => {
+  const f = fixture(); await f.connected;
+  f.datagrams.feed('24feffffffffffffff'); f.datagrams.feed('2001'); f.streams[1].feed(data);
+  await settle(); f.tick(); await settle();
+  assert.deepEqual(f.of('rx_bytes_ack'), [{type:'rx_bytes_ack',bytes:0xfffffffffffffffen}]);
+  assert.ok(f.datagrams.writes.includes('240300000000000000'));
+});
+
+test('WT and WS preserve server full across handshake and close', async () => {
+  const response = '0000000b0301f746554c4c3a353033';
+  const a = fixture({response}), b = fixture(), c = socketFixture(), d = socketFixture();
+  await a.connected; await b.connected; b.resolveClosed({reason:'FULL:503'});
+  c.feed(response.slice(8)); d.feed(wsOk); d.ws.onclose({code:4503,reason:'FULL:503'}); await settle();
+  for (const f of [a,b,c,d]) assert.deepEqual(f.of('disconnected'), [{type:'disconnected',kind:'server_full',code:503}]);
+});
+
+test('WT replaces queued Latest, prioritizes Fast and expires both behind a stuck writer', async () => {
+  const f = fixture(); let wake;
+  const writes = [];
+  const writer = { desiredSize:0, ready:new Promise(resolve => { wake = resolve; }), write(b) { writes.push(hex(b)); } };
+  f.datagrams.writable.getWriter = () => writer; await f.connected;
+  const send = (lane, b, remainingMs) => f.dispatch({type:'send', lane, remainingMs, payload:bytes(b).buffer});
+  const pending = [send(1,'aa'),send(1,'bb'),send(0,'cc')];
+  writer.desiredSize = 1; wake(); await Promise.all(pending);
+  assert.deepEqual(writes,['20cc','23bb']);
+  writer.desiredSize = 0; writer.ready = new Promise(() => {});
+  const stalled = [send(1,'aa',5),send(0,'bb',4)]; f.advance(6); await Promise.all(stalled);
+  assert.deepEqual(f.of('tx_ack').map(m=>m.delivered),[false,true,true,false,false]);
+});
+
+test('WT times out each reliable stream independently of other lane activity', async () => {
+  for (const lane of [2,3,4,5]) {
+    const f = fixture({writeStallTimeoutMs:50}); await f.connected;
+    f.streams[lane % 4].write = () => new Promise(() => {});
+    const pending = f.dispatch({type:'send',lane,payload:bytes('aa').buffer}); await settle();
+    f.advance(49); assert.equal(f.closes,0); f.advance(1); await pending;
+    assert.equal(f.of('disconnected')[0].kind,'timed_out');
+  }
+});
+
+test('WS rotates interactive lanes ahead of queued bulk', async () => {
+  const f = socketFixture(); f.feed(wsOk); f.ws.bufferedAmount = 1 << 20;
+  for (const lane of [3,3,3,0,5,4,2]) await f.send(lane);
+  f.ws.bufferedAmount = 0; f.tick();
+  assert.deepEqual(f.of('tx_ack').map(m=>m.lane),[4,5,0,2,3,3,3]);
+});
+
+
+test('WT reliable progress extends the timer only for the stream that advanced', async () => {
+  const f = fixture({writeStallTimeoutMs: 50}); await f.connected;
+  let release;
+  f.streams[3].write = () => new Promise(resolve => { release = resolve; });
+  const send = () => f.dispatch({type:'send', lane:3, payload:bytes('ab').buffer});
+  const first = send(), second = send(); await settle();
+  f.advance(40); release(); await first; await settle();
+  f.advance(49); assert.equal(f.closes,0);
+  f.advance(1); await second;
+  assert.equal(f.of('disconnected')[0].kind,'timed_out');
+  assert.deepEqual(f.of('tx_ack').map(m => m.delivered), [true]);
 });

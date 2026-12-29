@@ -14,9 +14,9 @@ use super::{Role, WebRtcConfig, WebRtcDatagram, WebRtcError};
 use str0m::{Candidate, net::Protocol};
 
 macro_rules! endpoints {
-    ($(#[$doc:meta] $driver:ident { $($method:item)* }),+ $(,)?) => {$(
+    ($(#[$doc:meta] $driver:ident $( [ $field:ident : $ty:ty ] )? { $($method:item)* }),+ $(,)?) => {$(
         #[$doc]
-        pub struct $driver { engine: WebRtcEngine }
+        pub struct $driver { engine: WebRtcEngine, $($field: $ty,)? }
 
         impl $driver {
             $($method)*
@@ -37,20 +37,6 @@ macro_rules! endpoints {
                     .map_err(|e| WebRtcError::InvalidCandidate(e.to_string()))?;
                 self.engine.trickle(session, |s| s.register_local(candidate))
             }
-            /// Register a STUN mapping and its local base socket.
-            pub fn add_server_reflexive_candidate(&mut self, session: SessionId,
-                addr: SocketAddr, base: SocketAddr) -> Result<(), WebRtcError> {
-                let candidate = Candidate::server_reflexive(addr, base, Protocol::Udp)
-                    .map_err(|e| WebRtcError::InvalidCandidate(e.to_string()))?;
-                self.engine.trickle(session, |s| s.register_local(candidate))
-            }
-            /// Register a TURN allocation. The host routes relay traffic via TURN.
-            pub fn add_relayed_candidate(&mut self, session: SessionId,
-                addr: SocketAddr, local: SocketAddr) -> Result<(), WebRtcError> {
-                let candidate = Candidate::relayed(addr, local, Protocol::Udp)
-                    .map_err(|e| WebRtcError::InvalidCandidate(e.to_string()))?;
-                self.engine.trickle(session, |s| s.register_local(candidate))
-            }
             /// Local candidate SDP values including the initial host address.
             pub fn local_candidates(&self, session: SessionId) -> Result<&[String], WebRtcError> {
                 let sess = self.engine.sessions.get(&session).ok_or(WebRtcError::UnknownSession(session))?;
@@ -66,6 +52,10 @@ macro_rules! endpoints {
             pub fn poll_transmit(&mut self) -> Option<WebRtcDatagram> { self.engine.poll_transmit() }
             /// Drain all outbound UDP datagrams.
             pub fn drain_transmits(&mut self, out: &mut Vec<WebRtcDatagram>) { self.engine.drain_transmits(out); }
+            /// Pump all local candidate sockets, preserving each datagram's source address.
+            pub fn pump_udp_sockets(&mut self, sockets: &[&UdpSocket], now: Timestamp) -> Result<(), WebRtcError> {
+                self.engine.pump_udp_sockets(sockets, now)
+            }
             /// Pump up to 256 packets each way. Leaves the socket and its clones nonblocking.
             pub fn pump_udp_socket(&mut self, socket: &UdpSocket, now: Timestamp) -> Result<(), WebRtcError> {
                 self.engine.pump_udp_socket(socket, now)
@@ -136,11 +126,11 @@ endpoints! {
         pub fn session_count(&self) -> usize { self.engine.sessions.len() }
     },
     /// Sans-IO full-ICE client opening all six channels and presenting its ticket over SCTP.
-    WebRtcClientDriver {
+    WebRtcClientDriver [events: Vec<TransportEvent>] {
         /// Create a client bound logically to the local address.
         pub fn new(config: WebRtcConfig, local_addr: SocketAddr, auth_payload: Vec<u8>) -> Result<Self, WebRtcError> {
             let engine = WebRtcEngine::new(Role::Client, config, local_addr, None, auth_payload)?;
-            Ok(Self { engine })
+            Ok(Self { engine, events: Vec::new() })
         }
         /// Create an SDP offer after any prior session and its events have drained.
         pub fn create_offer(&mut self, now: Timestamp) -> Result<(SessionId, String), WebRtcError> {
@@ -169,7 +159,7 @@ impl reelback_core::ServerTransport for WebRtcServerDriver {
         for (&sid, sess) in &mut self.engine.sessions {
             if let Some(payload) = sess.deferred.as_mut().and_then(|a| a.payload.take()) {
                 out.push(PendingAuthRequest {
-                    id: auth_id(sid),
+                    id: PendingAuthId::from_session(sid),
                     payload,
                 });
             }
@@ -177,22 +167,40 @@ impl reelback_core::ServerTransport for WebRtcServerDriver {
     }
     fn complete_auth(&mut self, id: PendingAuthId, result: Result<PeerId, u16>) {
         // One ticket per generation. Stale decisions cannot match a reused slot.
-        let sid = SessionId::new(id.0 as u32, (id.0 >> 32) as u32);
-        let Some(sess) = self.engine.sessions.get_mut(&sid) else {
-            return;
-        };
-        if sess.deferred.as_ref().is_some_and(|a| a.payload.is_none())
-            && let Some(auth) = sess.deferred.take()
+        if let Some(sess) = self.engine.sessions.get_mut(&id.to_session())
+            && sess.deferred.as_ref().is_some_and(|a| a.payload.is_none())
         {
-            self.engine.resolve_auth(sid, auth.limits, result);
+            sess.pending_decision.get_or_insert(result);
         }
     }
 }
-fn auth_id(sid: SessionId) -> PendingAuthId {
-    PendingAuthId(u64::from(sid.generation) << 32 | u64::from(sid.index))
-}
 
 impl WebRtcClientDriver {
+    /// Register a STUN mapping and its local base socket.
+    pub fn add_server_reflexive_candidate(
+        &mut self,
+        session: SessionId,
+        addr: SocketAddr,
+        base: SocketAddr,
+    ) -> Result<(), WebRtcError> {
+        let candidate = Candidate::server_reflexive(addr, base, Protocol::Udp)
+            .map_err(|e| WebRtcError::InvalidCandidate(e.to_string()))?;
+        self.engine
+            .trickle(session, |s| s.register_local(candidate))
+    }
+    /// Register a TURN allocation. The host routes relay traffic via TURN.
+    pub fn add_relayed_candidate(
+        &mut self,
+        session: SessionId,
+        addr: SocketAddr,
+        local: SocketAddr,
+    ) -> Result<(), WebRtcError> {
+        let candidate = Candidate::relayed(addr, local, Protocol::Udp)
+            .map_err(|e| WebRtcError::InvalidCandidate(e.to_string()))?;
+        self.engine
+            .trickle(session, |s| s.register_local(candidate))
+    }
+
     fn session(&self) -> Option<SessionId> {
         self.engine.sessions.keys().next().copied()
     }
@@ -204,9 +212,8 @@ impl reelback_core::ClientTransport for WebRtcClientDriver {
         events: &mut Vec<ClientTransportEvent>,
         budget: PollBudget,
     ) -> PollOutcome {
-        let mut batch = Vec::new();
-        let outcome = self.engine.poll(now, &mut batch, budget);
-        events.extend(batch.into_iter().map(ClientTransportEvent::from));
+        let outcome = self.engine.poll(now, &mut self.events, budget);
+        events.extend(self.events.drain(..).map(ClientTransportEvent::from));
         outcome
     }
     fn try_send(

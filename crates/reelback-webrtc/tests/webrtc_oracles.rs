@@ -905,14 +905,15 @@ fn data_channel_feedback_measures_delivered_payload_and_probe_loss() {
     assert!(t.queue_delay_us.is_some());
     assert_eq!(t.packet_loss_ppm, Some(0));
     assert!(t.acked_bandwidth_bps.is_some_and(|b| b > 0), "{t:?}");
-    assert_eq!(t.estimated_bandwidth_bps, t.acked_bandwidth_bps);
+    assert_eq!(t.estimated_bandwidth_bps, None);
     assert_eq!(t.tx_bytes, 1000);
     assert!(t.lanes.iter().all(|l| l.software_retransmits == 0));
-    for _ in 0..8 {
+    for _ in 0..16 {
         now = now.saturating_add_micros(50_000);
         let _ = client.poll_client(now, &mut vec![], PollBudget::default());
         client.drain_transmits(&mut vec![]);
     }
+    assert!(client.telemetry(now).unwrap().max_consecutive_lost_run >= 2);
     assert!(
         client
             .telemetry(now)
@@ -1061,44 +1062,226 @@ fn first_negotiated_snapshot_fits_a_minimal_association() {
 }
 
 #[test]
-fn expired_rtc_auth_decision_cannot_reopen_the_peer() {
-    use reelback_core::ServerTransport;
-    let addr = |port| SocketAddr::from(([127, 0, 0, 1], port));
-    let mut server =
-        WebRtcServerDriver::new_deferred_auth(Default::default(), addr(35051)).unwrap();
-    let mut client = WebRtcClientDriver::new(Default::default(), addr(35052), vec![42]).unwrap();
-    let (cid, offer) = client.create_offer(Timestamp::ZERO).unwrap();
-    let (sid, answer) = server.accept_offer(&offer, Timestamp::ZERO).unwrap();
-    client.accept_answer(cid, &answer, Timestamp::ZERO).unwrap();
-    let mut requests = vec![];
-    let mut events = vec![];
-    for i in 0..200 {
+fn deferred_decisions_use_live_poll_time() {
+    for mode in [0, 1, 2] {
+        use reelback_core::ServerTransport;
+        let addr = |port| SocketAddr::from(([127, 0, 0, 1], port));
+        let mut server =
+            WebRtcServerDriver::new_deferred_auth(Default::default(), addr(35051)).unwrap();
+        let mut client =
+            WebRtcClientDriver::new(Default::default(), addr(35052), vec![42]).unwrap();
+        let (cid, offer) = client.create_offer(Timestamp::ZERO).unwrap();
+        let (sid, answer) = server.accept_offer(&offer, Timestamp::ZERO).unwrap();
+        client.accept_answer(cid, &answer, Timestamp::ZERO).unwrap();
+        let mut requests = vec![];
+        let mut events = vec![];
+        for i in 0..200 {
+            pump_pair(
+                &mut server,
+                &mut client,
+                Timestamp::from_millis(i * 10),
+                &mut events,
+                &mut vec![],
+            );
+            server.poll_auth_requests(&mut requests);
+            if !requests.is_empty() {
+                break;
+            }
+        }
+        assert_eq!(requests.len(), 1);
+        let id = requests[0].id;
+        if mode == 2 {
+            server.complete_auth(id, Err(419));
+            let live = Timestamp::from_millis(5000);
+            let _ = server.poll(live, &mut events, PollBudget::default());
+            assert_eq!(server.session_count(), 1);
+            let _ = server.poll(
+                live.saturating_add_micros(249_999),
+                &mut events,
+                PollBudget::default(),
+            );
+            assert_eq!(server.session_count(), 1);
+            let mut ce = vec![];
+            pump_pair(
+                &mut server,
+                &mut client,
+                live.saturating_add_micros(250_000),
+                &mut events,
+                &mut ce,
+            );
+            assert!(matches!(
+                ce.as_slice(),
+                [ClientTransportEvent::Disconnected {
+                    reason: DisconnectReason::AuthRejected(419)
+                }]
+            ));
+            assert_eq!(server.session_count(), 0);
+            continue;
+        }
+        if mode == 0 {
+            server.complete_auth(id, Ok(PeerId(42)));
+        }
+        let _ = server.poll(
+            Timestamp::from_millis(10_000),
+            &mut events,
+            PollBudget::default(),
+        );
+        server.complete_auth(requests[0].id, Ok(PeerId(42)));
+        assert_eq!(server.peer_id(sid), None);
+        assert_eq!(server.session_count(), 0);
+        assert!(matches!(
+            events.as_slice(),
+            [TransportEvent::Disconnected {
+                reason: DisconnectReason::TimedOut,
+                ..
+            }]
+        ));
+    }
+}
+
+#[test]
+fn server_rejections_survive_admission_and_post_connect_close() {
+    for reason in [
+        DisconnectReason::AuthRejected(503),
+        DisconnectReason::ServerFull,
+    ] {
+        let (mut server, mut client, sid, _, now) = edge_pair(Default::default());
+        server.disconnect(sid, reason);
+        let mut ce = vec![];
+        let mut se = vec![];
+        for tick in 0..40 {
+            pump_pair(
+                &mut server,
+                &mut client,
+                now.saturating_add_micros(tick * 10_000),
+                &mut se,
+                &mut ce,
+            );
+        }
+        assert!(
+            matches!(ce.as_slice(),[ClientTransportEvent::Disconnected{reason:r}] if *r==reason),
+            "{ce:?}"
+        );
+        assert!(matches!(se.as_slice(),[TransportEvent::Disconnected{reason:r,..}] if *r==reason));
+    }
+    let (mut server, _first, _, _, now) = edge_pair(WebRtcConfig {
+        max_sessions: 1,
+        ..Default::default()
+    });
+    let mut second = WebRtcClientDriver::new(
+        Default::default(),
+        SocketAddr::from(([127, 0, 0, 1], 35039)),
+        vec![],
+    )
+    .unwrap();
+    let (cid, offer) = second.create_offer(now).unwrap();
+    let (_, answer) = server.accept_offer(&offer, now).unwrap();
+    second.accept_answer(cid, &answer, now).unwrap();
+    let mut ce = vec![];
+    for tick in 0..200 {
         pump_pair(
             &mut server,
-            &mut client,
-            Timestamp::from_millis(i * 10),
-            &mut events,
+            &mut second,
+            now.saturating_add_micros(tick * 10_000),
             &mut vec![],
+            &mut ce,
         );
-        server.poll_auth_requests(&mut requests);
-        if !requests.is_empty() {
+        if !ce.is_empty() {
             break;
         }
     }
-    assert_eq!(requests.len(), 1);
-    let _ = server.poll(
-        Timestamp::from_millis(10_000),
-        &mut events,
-        PollBudget::default(),
+    assert!(
+        matches!(
+            ce.as_slice(),
+            [ClientTransportEvent::Disconnected {
+                reason: DisconnectReason::ServerFull
+            }]
+        ),
+        "{ce:?}"
     );
-    server.complete_auth(requests[0].id, Ok(PeerId(42)));
-    assert_eq!(server.peer_id(sid), None);
-    assert_eq!(server.session_count(), 0);
-    assert!(matches!(
-        events.as_slice(),
-        [TransportEvent::Disconnected {
-            reason: DisconnectReason::TimedOut,
-            ..
-        }]
-    ));
+}
+
+#[test]
+fn candidate_sockets_preserve_source_and_use_surviving_path() {
+    use std::net::UdpSocket;
+    let bind = || UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let (server_socket, primary, backup) = (bind(), bind(), bind());
+    let mut server = WebRtcServerDriver::new(
+        Default::default(),
+        server_socket.local_addr().unwrap(),
+        PrefixTokenAuth { next_peer: 1 },
+    )
+    .unwrap();
+    let mut client = WebRtcClientDriver::new(
+        Default::default(),
+        primary.local_addr().unwrap(),
+        b"WEBRTC-OK:backup".to_vec(),
+    )
+    .unwrap();
+    let (cid, offer) = client.create_offer(Timestamp::ZERO).unwrap();
+    let (sid, answer) = server.accept_offer(&offer, Timestamp::ZERO).unwrap();
+    client.accept_answer(cid, &answer, Timestamp::ZERO).unwrap();
+    // Establish the initial path and deliver data before disabling it.
+    let mut initial = vec![];
+    for tick in 0..200 {
+        let now = Timestamp::from_millis(tick * 10);
+        pump_pair(&mut server, &mut client, now, &mut initial, &mut vec![]);
+        if client.capabilities().is_some() {
+            client
+                .try_send(OutboundMessage::reliable_ordered(vec![41]), now)
+                .unwrap();
+            pump_pair(&mut server, &mut client, now, &mut initial, &mut vec![]);
+            break;
+        }
+    }
+    assert!(
+        initial
+            .iter()
+            .any(|ev| matches!(ev,TransportEvent::Message(m) if m.payload==[41]))
+    );
+    client
+        .add_local_candidate(cid, backup.local_addr().unwrap())
+        .unwrap();
+    server
+        .add_remote_candidate(sid, client.local_candidates(cid).unwrap().last().unwrap())
+        .unwrap();
+    // Only pump the disabled path through the OS. Route the backup in memory so this
+    // test also works in environments that discard loopback UDP packets.
+    let mut received = vec![];
+    let mut sent = false;
+    let mut retained = false;
+    for tick in 200..4000 {
+        let now = Timestamp::from_millis(tick * 10);
+        let _ = client.poll_client(now, &mut vec![], PollBudget::default());
+        client.pump_udp_sockets(&[&primary], now).unwrap();
+        while let Some(d) = client.poll_transmit() {
+            assert_eq!(d.source, backup.local_addr().unwrap());
+            retained = true;
+            server
+                .handle_datagram(d.source, d.destination, &d.payload, now)
+                .unwrap();
+        }
+        let _ = server.poll(now, &mut received, PollBudget::default());
+        while let Some(d) = server.poll_transmit() {
+            if d.destination == backup.local_addr().unwrap() {
+                client
+                    .handle_datagram(d.source, d.destination, &d.payload, now)
+                    .unwrap();
+            }
+        }
+        if !sent && tick >= 1600 && client.capabilities().is_some() {
+            client
+                .try_send(OutboundMessage::reliable_ordered(vec![42]), now)
+                .unwrap();
+            sent = true;
+        }
+        if received
+            .iter()
+            .any(|ev| matches!(ev,TransportEvent::Message(m) if m.payload==[42]))
+        {
+            assert!(retained);
+            return;
+        }
+    }
+    panic!("backup candidate failed: {received:?}");
 }

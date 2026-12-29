@@ -11,8 +11,8 @@ use reelback_core::transport_framing::dual_limit;
 pub use dual_limit::{
     HandshakeRequest, HandshakeResponse, MAX_AUTH_PAYLOAD_BYTES as MAX_STEAM_TICKET_BYTES,
     MAX_REASON_BYTES as MAX_REJECT_REASON_BYTES, PROTOCOL_VERSION as GNS_PROTOCOL_VERSION,
-    ProtocolError, decode_handshake_request, decode_handshake_response, encode_handshake_ok,
-    encode_handshake_reject, encode_handshake_request,
+    ProtocolError, TAG_HANDSHAKE_REJECT, decode_handshake_request, decode_handshake_response,
+    encode_handshake_ok, encode_handshake_reject, encode_handshake_request,
 };
 
 /// Framing overhead (`[TAG_DATA, lane_byte]`) prepended to every GNS application message.
