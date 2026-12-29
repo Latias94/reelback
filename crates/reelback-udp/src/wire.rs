@@ -66,6 +66,8 @@ pub const INNER_AUTH_ACCEPT_BYTES: usize = 13;
 pub const INNER_AUTH_REJECT_BYTES: usize = 3;
 /// Exact byte length of an inner `ReliableSkip` frame (`1 + 1 + 4 = 6 B`).
 pub const INNER_RELIABLE_SKIP_BYTES: usize = 6;
+/// Exact byte length of an inner `ServerFull` capacity rejection frame (`1 B`).
+pub const INNER_SERVER_FULL_BYTES: usize = 1;
 
 /// Inner frame kind tags inside an encrypted `Data` packet payload.
 pub const INNER_FAST_DATAGRAM: u8 = 0x01;
@@ -90,6 +92,8 @@ pub const INNER_AUTH_REJECT: u8 = 0x09;
 pub const INNER_RELIABLE_SKIP: u8 = 0x0A;
 /// Replaceable datagram with the same header length as a fast input.
 pub const INNER_LATEST_DATAGRAM: u8 = 0x0B;
+/// Server capacity exhaustion rejection (retryable `DisconnectReason::ServerFull`).
+pub const INNER_SERVER_FULL: u8 = 0x0C;
 
 /// Wire decoding or encoding error.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -214,7 +218,7 @@ pub enum InnerFrame<'a> {
         /// Chunk payload slice.
         data: &'a [u8],
     },
-    /// KCP-style UNA + 64-bit selective ACK for `Lane::ReliableBulk` or `Lane::ReliableOrdered`.
+    /// KCP-style UNA + 64-bit selective ACK for any of the four reliable lanes.
     ReliableAck {
         /// Acknowledged reliable lane.
         lane: Lane,
@@ -242,9 +246,11 @@ pub enum InnerFrame<'a> {
     },
     /// Server authentication rejection carrying application reason code.
     AuthReject(u16),
+    /// Server temporary capacity exhaustion rejection (retryable `DisconnectReason::ServerFull`).
+    ServerFull,
     /// Idempotent tombstone retiring an obsolete in-flight `chunk_seq` after blackhole MTU shrink.
     ReliableSkip {
-        /// Reliable lane (`ReliableBulk` or `ReliableOrdered`).
+        /// Reliable lane (`ReliableUnordered`, `ReliableBulk`, `ReliableOrdered`, or `ReliableOrderedGameplay`).
         lane: Lane,
         /// Retired monotonic chunk sequence number (`>= 1`).
         chunk_seq: u32,
@@ -529,6 +535,9 @@ pub fn encode_inner_frame(frame: &InnerFrame<'_>, out: &mut Vec<u8>) -> Result<(
             out.push(INNER_AUTH_REJECT);
             out.extend_from_slice(&code.to_le_bytes());
         }
+        InnerFrame::ServerFull => {
+            out.push(INNER_SERVER_FULL);
+        }
         InnerFrame::ReliableSkip { lane, chunk_seq } => {
             let lane_byte = reliable_lane_byte(lane)?;
             out.push(INNER_RELIABLE_SKIP);
@@ -641,6 +650,9 @@ pub fn decode_inner_frames_bounded<'a>(
                 let code = read_u16_le(plaintext, pos)?;
                 pos += 2;
                 out.push(InnerFrame::AuthReject(code));
+            }
+            INNER_SERVER_FULL => {
+                out.push(InnerFrame::ServerFull);
             }
             INNER_RELIABLE_SKIP => {
                 let lane = parse_reliable_lane(*plaintext.get(pos).ok_or(WireError::Truncated)?)?;

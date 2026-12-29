@@ -19,7 +19,8 @@ use crate::wire::{
 /// Maximum in-flight window size matching the 64-bit selective ACK bitmask.
 pub const MAX_ARQ_WINDOW_CHUNKS: usize = 64;
 
-/// Tuning parameters for each shared ARQ window (bulk or ordered).
+/// Tuning parameters for each of the four independent reliable ARQ windows
+/// (`ReliableUnordered`, `ReliableBulk`, `ReliableOrdered`, `ReliableOrderedGameplay`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ReliableLaneConfig {
     /// Maximum logical messages queued or in-flight per lane before returning `WouldBlock`.
@@ -61,8 +62,8 @@ impl Default for ReliableLaneConfig {
     }
 }
 
-// Each physical ARQ window multiplexes two semantic lanes. Preserve the lane
-// with the backing bytes through retransmission and MTU re-fragmentation.
+// Shared refcounted message backing every fragment of a reliable message through
+// retransmission and blackhole MTU re-fragmentation without per-chunk copies.
 #[derive(Debug, Clone)]
 struct SharedMessage {
     lane: Lane,
@@ -108,6 +109,7 @@ impl ChunkData {
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct AckProgress {
     pub(crate) acked_bytes: usize,
+    pub(crate) acked_chunks: u32,
     pub(crate) max_acked_wire_bytes: usize,
     pub(crate) rtt_sample_us: Option<u64>,
 }
@@ -117,6 +119,10 @@ pub(crate) struct TxChunkBudget {
     pub(crate) max_bytes: usize,
     pub(crate) cwnd_remaining_bytes: usize,
     pub(crate) allow_min_progress: bool,
+    /// When multiple reliable lanes concurrently carry multi-fragment messages, cap any
+    /// unadmitted multi-fragment head (`acked_parts == 0`) to a single probe chunk in flight so
+    /// unadmitted lanes cannot fill the shared cwnd and deadlock lanes holding reassembly slots.
+    pub(crate) cap_unadmitted_probe: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -182,6 +188,7 @@ pub(crate) struct IncomingChunk<'a> {
 #[derive(Debug)]
 struct TxMessage {
     remaining_parts: u16,
+    acked_parts: u16,
     reserved_parts: u32,
     // Chunks are first sent in offset order, including after PMTU re-slicing.
     sent_prefix: usize,
@@ -733,6 +740,7 @@ impl ArqTxWindow {
             msg_id,
             TxMessage {
                 remaining_parts: part_count,
+                acked_parts: 0,
                 reserved_parts,
                 sent_prefix: 0,
             },
@@ -792,6 +800,7 @@ impl ArqTxWindow {
                 if let InFlightPayload::Chunk(chunk) = entry.payload {
                     let bytes = chunk.len;
                     progress.acked_bytes = progress.acked_bytes.saturating_add(bytes);
+                    progress.acked_chunks = progress.acked_chunks.saturating_add(1);
                     self.queued_bytes = self.queued_bytes.saturating_sub(bytes);
                     self.unacked_bytes = self.unacked_bytes.saturating_sub(bytes);
                     if seq == echo_seq && entry.retransmit_count == 0 {
@@ -800,6 +809,7 @@ impl ArqTxWindow {
                         progress.rtt_sample_us = Some(sample);
                     }
                     if let Some(message) = self.tx_messages.get_mut(&chunk.msg_id) {
+                        message.acked_parts = message.acked_parts.saturating_add(1);
                         message.remaining_parts = message.remaining_parts.saturating_sub(1);
                         if message.remaining_parts == 0 {
                             self.reserved_parts =
@@ -880,7 +890,8 @@ impl ArqTxWindow {
             return Some((seq, 0));
         }
         let front = self.pending_chunks.front()?;
-        if self.in_flight.len() >= self.config.max_in_flight_chunks
+        if (budget.cap_unadmitted_probe && self.is_unadmitted_probe_capped(front))
+            || self.in_flight.len() >= self.config.max_in_flight_chunks
             || front.chunk_seq > self.peer_una.saturating_add(MAX_ARQ_WINDOW_CHUNKS as u32)
             || (front.len > budget.cwnd_remaining_bytes && !budget.allow_min_progress)
             || INNER_RELIABLE_CHUNK_HEADER_BYTES + front.len > budget.max_bytes
@@ -942,11 +953,70 @@ impl ArqTxWindow {
         !self.pending_chunks.is_empty() || !self.in_flight.is_empty()
     }
 
+    #[inline]
+    fn is_unadmitted_multi_frag(&self, chunk: &ChunkData) -> bool {
+        chunk.part_count > 1
+            && self
+                .tx_messages
+                .get(&chunk.msg_id)
+                .is_some_and(|m| m.acked_parts == 0)
+    }
+
+    #[inline]
+    fn is_unadmitted_probe_capped(&self, front: &ChunkData) -> bool {
+        self.is_unadmitted_multi_frag(front)
+            && self.in_flight.values().any(|entry| {
+                matches!(&entry.payload, InFlightPayload::Chunk(c) if c.msg_id == front.msg_id)
+            })
+    }
+
+    /// True if this lane currently has any multi-fragment message pending or in flight.
+    #[must_use]
+    pub(crate) fn has_multi_frag_work(&self) -> bool {
+        self.pending_chunks
+            .front()
+            .is_some_and(|c| c.part_count > 1)
+            || self
+                .in_flight
+                .values()
+                .any(|e| matches!(&e.payload, InFlightPayload::Chunk(c) if c.part_count > 1))
+    }
+
+    /// True if this lane's next fresh transmission is either a single-chunk message, an
+    /// already-admitted multi-fragment message (`acked_parts > 0`), or an urgent retransmit/skip.
+    #[must_use]
+    pub(crate) fn has_admitted_or_recovery_work(&self) -> bool {
+        if self
+            .in_flight
+            .values()
+            .any(|e| e.needs_immediate_tx || e.loss_pending.is_some())
+        {
+            return true;
+        }
+        self.pending_chunks
+            .front()
+            .is_some_and(|front| !self.is_unadmitted_multi_frag(front))
+    }
+
+    /// In-flight payload bytes belonging to already-admitted or single-chunk messages (excluding
+    /// unadmitted multi-fragment probes so they never block admitted lanes' minimum progress).
+    #[must_use]
+    pub(crate) fn admitted_unacked_bytes(&self) -> usize {
+        self.in_flight
+            .values()
+            .filter_map(|e| match &e.payload {
+                InFlightPayload::Chunk(c) if !self.is_unadmitted_multi_frag(c) => Some(c.len),
+                _ => None,
+            })
+            .fold(0, usize::saturating_add)
+    }
+
     pub(crate) fn next_tx_wakeup(
         &self,
         now: Timestamp,
         cwnd_remaining_bytes: usize,
         allow_min_progress: bool,
+        cap_unadmitted_probe: bool,
         max_tx_plaintext: usize,
     ) -> Option<Timestamp> {
         let mut earliest: Option<Timestamp> = None;
@@ -970,6 +1040,7 @@ impl ArqTxWindow {
             }
         }
         if let Some(front) = self.pending_chunks.front()
+            && !(cap_unadmitted_probe && self.is_unadmitted_probe_capped(front))
             && self.in_flight.len() < self.config.max_in_flight_chunks
             && front.chunk_seq <= self.peer_una.saturating_add(MAX_ARQ_WINDOW_CHUNKS as u32)
             && (front.len <= cwnd_remaining_bytes || allow_min_progress)
@@ -1052,6 +1123,7 @@ mod tests {
             max_bytes: 1200,
             cwnd_remaining_bytes: 4096,
             allow_min_progress: true,
+            cap_unadmitted_probe: false,
         };
         let rtt = RttEstimator::default();
         let mut bytes = lane
@@ -1078,6 +1150,7 @@ mod tests {
             max_bytes: 1200,
             cwnd_remaining_bytes: 1200,
             allow_min_progress: true,
+            cap_unadmitted_probe: false,
         };
         let rtt = RttEstimator::default();
         let first = lane.emit(Timestamp::ZERO, budget, &mut vec![], &rtt);
@@ -1107,6 +1180,7 @@ mod tests {
                     max_bytes: 1200,
                     cwnd_remaining_bytes: 1200,
                     allow_min_progress: true,
+                    cap_unadmitted_probe: false,
                 },
                 &mut vec![],
                 &RttEstimator::default(),
@@ -1203,6 +1277,7 @@ mod tests {
             max_bytes: mtu - DATA_OVERHEAD_BYTES,
             cwnd_remaining_bytes: usize::MAX,
             allow_min_progress: true,
+            cap_unadmitted_probe: false,
         };
         lane.tx.refragment_for_max_chunk_payload(payload(1024));
         // Lose a full window: 47 head parts and the first 523-byte successor part.

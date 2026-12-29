@@ -3,7 +3,8 @@ use super::*;
 use zeroize::Zeroizing;
 
 const MAX_CONNECT_RETRIES_BEFORE_HELLO: u8 = 2;
-const MAX_CONFIRMING_RETRIES_BEFORE_HELLO: u8 = 8;
+const MIN_CONFIRMING_RETRIES_BEFORE_HELLO: u8 = 8;
+const MAX_CONFIRMING_RETRIES_BEFORE_HELLO: u8 = 32;
 
 enum ClientPhase {
     HelloSent {
@@ -33,7 +34,7 @@ enum ClientPhase {
     Closed,
 }
 
-/// Pure `#![no_std]` Sans-IO authenticated UDP client implementing [`TransportDriver`].
+/// Pure `#![no_std]` Sans-IO authenticated UDP client implementing [`reelback_core::ClientTransport`].
 pub struct UdpClientCore {
     session_id: SessionId,
     server_addr: UdpPeerAddr,
@@ -269,9 +270,11 @@ impl UdpClientCore {
             return;
         };
 
-        let (started_at, params, data_keys) = {
+        let (started_at, hs_rtt_us, params, data_keys) = {
             let ClientPhase::ConnectSent {
                 started_at,
+                last_sent_at,
+                retries,
                 client_ephemeral,
                 dh_static,
                 hs_keys,
@@ -315,7 +318,10 @@ impl UdpClientCore {
             full_transcript.mix_server_accept(aad, ciphertext, &tag);
             let transcript_hash = full_transcript.digest();
             let data_keys = SessionKeys::derive(psk, dh_static, &dh_ephemeral, &transcript_hash);
-            (*started_at, params, data_keys)
+            let hs_rtt_us = (*retries == 0)
+                .then(|| now.saturating_sub(*last_sent_at))
+                .filter(|&sample| sample > 0 && sample < 5_000_000);
+            (*started_at, hs_rtt_us, params, data_keys)
         };
 
         // Transitioning out of `ConnectSent` immediately drops and zeroizes `client_ephemeral`,
@@ -332,6 +338,9 @@ impl UdpClientCore {
             params,
             now,
         ));
+        if let Some(sample) = hs_rtt_us {
+            sess.rtt.observe(sample);
+        }
         sess.pending_handshake_confirm = true;
         sess.flush(now, &self.config, &mut self.outbound, &mut self.events);
 
@@ -519,9 +528,24 @@ impl UdpClientCore {
                     sess.release_reassembly(&mut self.global);
                     self.close_with_reason(DisconnectReason::TimedOut);
                 } else if now.saturating_sub(*last_sent_at) >= self.config.handshake_retry_us {
-                    // The server may have discarded this session while AuthAccept
-                    // was lost. Retry a fresh attempt even without an overall timeout.
-                    if *retries >= MAX_CONFIRMING_RETRIES_BEFORE_HELLO {
+                    // Align confirming retries with the configured handshake timeout so slow
+                    // deferred server authentication (e.g. 2 s JWT/DB check) completes on the
+                    // first handshake instead of restarting ClientHello prematurely.
+                    let max_confirm_retries = if self.config.handshake_timeout_us > 0
+                        && self.config.handshake_retry_us > 0
+                    {
+                        u8::try_from(
+                            self.config.handshake_timeout_us / self.config.handshake_retry_us,
+                        )
+                        .unwrap_or(MAX_CONFIRMING_RETRIES_BEFORE_HELLO)
+                        .clamp(
+                            MIN_CONFIRMING_RETRIES_BEFORE_HELLO,
+                            MAX_CONFIRMING_RETRIES_BEFORE_HELLO,
+                        )
+                    } else {
+                        MIN_CONFIRMING_RETRIES_BEFORE_HELLO
+                    };
+                    if *retries >= max_confirm_retries {
                         let origin = *started_at;
                         sess.release_reassembly(&mut self.global);
                         self.restart_hello(origin, now);

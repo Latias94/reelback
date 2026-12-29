@@ -1,5 +1,5 @@
-//! `#![no_std]` Sans-IO authenticated UDP server ([`UdpServerCore`]) and client
-//! ([`UdpClientCore`]) implementing [`reelback_core::TransportDriver`].
+//! `#![no_std]` Sans-IO authenticated UDP server ([`UdpServerCore`], [`reelback_core::TransportDriver`])
+//! and client ([`UdpClientCore`], [`reelback_core::ClientTransport`]).
 
 use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, VecDeque};
@@ -47,7 +47,7 @@ const MAX_PENDING_PER_IP: usize = 16;
 pub struct UdpConfig {
     /// Maximum encrypted UDP datagram payload size on the wire (default `1200` bytes).
     pub max_datagram_bytes: usize,
-    /// Maximum single reliable message size across Lanes 1 & 2 (default `256 KiB`).
+    /// Maximum single reliable message size across all four reliable lanes (default `256 KiB`).
     ///
     /// Capped at 65,532 minimum-sized chunks to allow re-fragmentation after PMTU changes.
     /// This bounds a single transport frame to preserve DoS & latency isolation. Larger
@@ -85,7 +85,8 @@ pub struct UdpConfig {
     ///
     /// Defaults to `false` (strict source address pinning) to prevent reflection/redirection.
     pub allow_address_migration: bool,
-    /// Reliable ARQ parameters shared by `Lane::ReliableBulk` and `Lane::ReliableOrdered`.
+    /// Reliable ARQ parameters shared by the four independent reliable lanes
+    /// (`ReliableUnordered`, `ReliableBulk`, `ReliableOrdered`, `ReliableOrderedGameplay`).
     pub reliable: ReliableLaneConfig,
     /// Congestion control, GNS token-bucket pacing, and blackhole path-MTU fallback settings.
     pub congestion: CongestionConfig,

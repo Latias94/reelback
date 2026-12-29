@@ -4,6 +4,9 @@ use super::*;
 use reelback_core::{Payload, PendingAuthId, PendingAuthRequest, ServerTransport};
 
 const CODE_AUTH_TIMEOUT: u16 = 408;
+/// Default timeout for staged deferred authentication requests when `handshake_timeout_us == 0`,
+/// preventing abandoned half-open auth entries from pinning session capacity indefinitely.
+const DEFAULT_DEFERRED_AUTH_TIMEOUT_US: u64 = 5_000_000;
 
 /// Marker [`AuthHook`] for [`UdpServerCore::new_deferred_auth`] /
 /// [`crate::UdpServerDriver::bind_deferred_auth`], delegating peer admission to non-blocking
@@ -19,6 +22,7 @@ impl AuthHook for DeferredAuthHook {
 
 struct DeferredPendingAuth {
     from: UdpPeerAddr,
+    host_key: UdpPeerAddr,
     pending: Box<PendingAccept>,
     seq: u64,
     created_at: Timestamp,
@@ -30,6 +34,7 @@ struct DeferredAuthQueue {
     by_id: BTreeMap<PendingAuthId, DeferredPendingAuth>,
     by_conn_id: BTreeMap<u64, PendingAuthId>,
     by_hs_id: BTreeMap<u64, PendingAuthId>,
+    by_host: BTreeMap<UdpPeerAddr, usize>,
     outgoing: VecDeque<PendingAuthRequest>,
 }
 
@@ -41,6 +46,11 @@ impl DeferredAuthQueue {
 
     fn len(&self) -> usize {
         self.by_id.len()
+    }
+
+    fn host_count(&self, addr: UdpPeerAddr) -> usize {
+        let key = super::handshake_table::host_key(addr);
+        self.by_host.get(&key).copied().unwrap_or(0)
     }
 
     fn contains_hs(&self, hs_id: u64) -> bool {
@@ -61,13 +71,16 @@ impl DeferredAuthQueue {
         let id = self.alloc_id();
         let conn_id = pending.data_keys.conn_id();
         let hs_id = pending.hs_conn_id;
+        let host_key = super::handshake_table::host_key(from);
         let payload = Payload::copy_from_slice(pending.auth_payload.as_slice());
         self.by_conn_id.insert(conn_id, id);
         self.by_hs_id.insert(hs_id, id);
+        *self.by_host.entry(host_key).or_default() += 1;
         self.by_id.insert(
             id,
             DeferredPendingAuth {
                 from,
+                host_key,
                 pending,
                 seq,
                 created_at: now,
@@ -81,7 +94,95 @@ impl DeferredAuthQueue {
         let entry = self.by_id.remove(&id)?;
         self.by_conn_id.remove(&entry.pending.data_keys.conn_id());
         self.by_hs_id.remove(&entry.pending.hs_conn_id);
+        if let Some(count) = self.by_host.get_mut(&entry.host_key) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                self.by_host.remove(&entry.host_key);
+            }
+        }
         Some(entry)
+    }
+
+    /// Processes an authenticated `TAG_DATA` packet arriving for a peer still awaiting deferred
+    /// authentication: cancels the pending request immediately if the client sent
+    /// `InnerFrame::Disconnect`, and advances `entry.seq` on retried `HandshakeConfirm` packets so
+    /// subsequent session admission starts cleanly without phantom sequence gaps.
+    fn handle_data_packet(
+        &mut self,
+        conn_id: u64,
+        from: UdpPeerAddr,
+        data: &[u8],
+        config: &UdpConfig,
+        rx_scratch: &mut zeroize::Zeroizing<Vec<u8>>,
+    ) {
+        if !(DATA_OVERHEAD_BYTES..=config.max_wire_data_bytes()).contains(&data.len()) {
+            return;
+        }
+        let Ok(seq) = read_u64_le(data, 9) else {
+            return;
+        };
+        let Some(&id) = self.by_conn_id.get(&conn_id) else {
+            return;
+        };
+        let Some(entry) = self.by_id.get_mut(&id) else {
+            return;
+        };
+        if seq <= entry.seq
+            || (!config.allow_address_migration && from != entry.from)
+            || data.len() > usize::from(entry.pending.params.max_datagram_bytes)
+        {
+            return;
+        }
+        let end = data.len() - AEAD_TAG_BYTES;
+        let (Ok(tag), Some(aad), Some(ct)) = (
+            read_array::<AEAD_TAG_BYTES>(data, end),
+            data.get(..DATA_HEADER_BYTES),
+            data.get(DATA_HEADER_BYTES..end),
+        ) else {
+            return;
+        };
+        crate::crypto::scrub_vec_preserve_capacity(rx_scratch);
+        rx_scratch.extend_from_slice(ct);
+        if entry
+            .pending
+            .data_keys
+            .decrypt_in_place_detached(
+                DataDirection::ClientToServer,
+                seq,
+                aad,
+                rx_scratch.as_mut_slice(),
+                &tag,
+            )
+            .is_err()
+        {
+            return;
+        }
+        let mut frames = Vec::new();
+        if decode_inner_frames_bounded(
+            rx_scratch.as_slice(),
+            usize::from(entry.pending.params.max_messages_per_packet),
+            &mut frames,
+        )
+        .is_err()
+        {
+            return;
+        }
+        let saw_disconnect = frames
+            .iter()
+            .any(|f| matches!(f, InnerFrame::Disconnect(_)));
+        let saw_confirm = frames
+            .iter()
+            .any(|f| matches!(f, InnerFrame::HandshakeConfirm));
+        drop(frames);
+        if saw_disconnect {
+            let _ = self.take(id);
+            self.outgoing.retain(|req| req.id != id);
+        } else if saw_confirm {
+            entry.seq = seq;
+            if config.allow_address_migration {
+                entry.from = from;
+            }
+        }
     }
 
     fn prune_expired(
@@ -261,19 +362,31 @@ impl<A: AuthHook> UdpServerCore<A> {
         self.cookie_secret.epoch()
     }
 
+    #[inline]
+    const fn deferred_timeout_us(&self) -> u64 {
+        if self.config.handshake_timeout_us == 0 {
+            DEFAULT_DEFERRED_AUTH_TIMEOUT_US
+        } else {
+            self.config.handshake_timeout_us
+        }
+    }
+
+    #[inline]
+    fn deferred_host_count(&self, from: UdpPeerAddr) -> usize {
+        self.deferred_auth
+            .as_ref()
+            .map_or(0, |deferred| deferred.host_count(from))
+    }
+
     /// Feeds one received UDP datagram into the Sans-IO server state machine.
     pub fn receive_datagram(&mut self, from: UdpPeerAddr, data: &[u8], now: Timestamp) {
         self.last_now = self.last_now.max(now);
         self.cookie_secret
             .maybe_rotate(now.as_micros(), self.config.cookie_rotation_us);
         self.pending.prune(now);
+        let deferred_timeout = self.deferred_timeout_us();
         if let Some(deferred) = &mut self.deferred_auth {
-            deferred.prune_expired(
-                now,
-                self.config.handshake_timeout_us,
-                &mut self.pending,
-                &mut self.outbound,
-            );
+            deferred.prune_expired(now, deferred_timeout, &mut self.pending, &mut self.outbound);
         }
 
         let Some(&tag) = data.first() else {
@@ -352,8 +465,10 @@ impl<A: AuthHook> UdpServerCore<A> {
             server_static_pk: self.server_keypair.public_key(),
         };
         let hs_cid = ctx.hs_conn_id();
-        // Filter replays of active/rejected handshakes, cache-hit resends, and table saturation
-        // BEFORE performing any X25519 scalar multiplication.
+        // Filter replays of active/rejected handshakes, cache-hit resends, per-host deferred
+        // quotas, and table saturation BEFORE performing any X25519 scalar multiplication.
+        let deferred_for_host = self.deferred_host_count(from);
+        let per_host_limit = self.pending.per_host_limit();
         if self.registry.active_hs_ids.contains_key(&hs_cid)
             || self
                 .deferred_auth
@@ -362,6 +477,13 @@ impl<A: AuthHook> UdpServerCore<A> {
             || self
                 .pending
                 .resend(hs_cid, from, view.client_nonce, &mut self.outbound)
+            || deferred_for_host >= per_host_limit
+            || (deferred_for_host > 0
+                && self
+                    .pending
+                    .host_count(from)
+                    .saturating_add(deferred_for_host)
+                    >= per_host_limit)
             || !self.pending.has_space(from)
         {
             return;
@@ -463,11 +585,13 @@ impl<A: AuthHook> UdpServerCore<A> {
             return;
         }
 
-        if self
-            .deferred_auth
-            .as_ref()
-            .is_some_and(|d| d.contains_conn(conn_id))
+        if let Some(deferred) = &mut self.deferred_auth
+            && deferred.contains_conn(conn_id)
         {
+            let mut rx_scratch = core::mem::take(&mut self.rx_scratch);
+            deferred.handle_data_packet(conn_id, from, data, &self.config, &mut rx_scratch);
+            crate::crypto::scrub_vec_preserve_capacity(&mut rx_scratch);
+            self.rx_scratch = rx_scratch;
             return;
         }
 
@@ -488,27 +612,31 @@ impl<A: AuthHook> UdpServerCore<A> {
             self.rx_scratch = rx_scratch;
             return;
         };
-        // Reserve both controls before admission, including a future terminal
-        // for each live peer even under repeated churn without host polls.
+        // Reserve full control slots before admission: 1 future terminal per active peer,
+        // 2 (`Connected` + terminal) per already-staged deferred peer, and 2 for this new peer.
+        let active_len = self.registry.sessions.len();
         let deferred_len = self
             .deferred_auth
             .as_ref()
             .map_or(0, DeferredAuthQueue::len);
-        let occupied = self.registry.sessions.len().saturating_add(deferred_len);
+        let occupied = active_len.saturating_add(deferred_len);
         let free = self
             .config
             .control_slots()
             .saturating_sub(self.events.control_len());
-        let has_capacity =
-            occupied < self.config.max_sessions && free.saturating_sub(occupied) >= 2;
+        let required_control = active_len
+            .saturating_add(deferred_len.saturating_mul(2))
+            .saturating_add(2);
+        let has_capacity = occupied < self.config.max_sessions && free >= required_control;
 
         if self.deferred_auth.is_some() {
             drop(frames);
             crate::crypto::scrub_vec_preserve_capacity(&mut rx_scratch);
             self.rx_scratch = rx_scratch;
-            if !has_capacity {
+            let host_has_quota = self.deferred_host_count(from) < self.pending.per_host_limit();
+            if !has_capacity || !host_has_quota {
                 self.pending
-                    .reject(from, *pending, CODE_SERVER_FULL, now, &mut self.outbound);
+                    .reject_full(from, *pending, now, &mut self.outbound);
                 return;
             }
             if let Some(deferred) = &mut self.deferred_auth {
@@ -517,18 +645,16 @@ impl<A: AuthHook> UdpServerCore<A> {
             return;
         }
 
-        let auth = if !has_capacity {
-            Err(CODE_SERVER_FULL)
-        } else {
-            self.auth_hook.authenticate(pending.auth_payload.as_slice())
-        };
-        let (peer_id, session_id) = match auth.and_then(|peer| {
-            self.registry
-                .allocate()
-                .map(|id| (peer, id))
-                .ok_or(CODE_SERVER_FULL)
-        }) {
-            Ok(pair) => pair,
+        if !has_capacity {
+            drop(frames);
+            crate::crypto::scrub_vec_preserve_capacity(&mut rx_scratch);
+            self.rx_scratch = rx_scratch;
+            self.pending
+                .reject_full(from, *pending, now, &mut self.outbound);
+            return;
+        }
+        let peer_id = match self.auth_hook.authenticate(pending.auth_payload.as_slice()) {
+            Ok(peer) => peer,
             Err(code) => {
                 drop(frames);
                 crate::crypto::scrub_vec_preserve_capacity(&mut rx_scratch);
@@ -538,7 +664,24 @@ impl<A: AuthHook> UdpServerCore<A> {
                 return;
             }
         };
-        self.admit_confirmed_session(from, *pending, seq, peer_id, session_id, Some(&frames), now);
+        let Some(session_id) = self.registry.allocate() else {
+            drop(frames);
+            crate::crypto::scrub_vec_preserve_capacity(&mut rx_scratch);
+            self.rx_scratch = rx_scratch;
+            self.pending
+                .reject_full(from, *pending, now, &mut self.outbound);
+            return;
+        };
+        self.admit_confirmed_session(
+            from,
+            *pending,
+            seq,
+            peer_id,
+            session_id,
+            Some(&frames),
+            now,
+            now,
+        );
         drop(frames);
         crate::crypto::scrub_vec_preserve_capacity(&mut rx_scratch);
         self.rx_scratch = rx_scratch;
@@ -553,6 +696,7 @@ impl<A: AuthHook> UdpServerCore<A> {
         peer_id: PeerId,
         session_id: SessionId,
         initial_frames: Option<&[InnerFrame<'_>]>,
+        confirm_at: Timestamp,
         now: Timestamp,
     ) {
         let peer_addr = if self.config.allow_address_migration {
@@ -574,6 +718,14 @@ impl<A: AuthHook> UdpServerCore<A> {
         );
         if state.replay.accept(seq).is_err() {
             return;
+        }
+        // Register the accepted HandshakeConfirm sequence as the receiver loss baseline so
+        // subsequent packets (`seq + 1`, ...) never suffer phantom loss from skipped handshake
+        // sequence numbers, and seed initial SRTT from the 1-RTT ServerAccept -> Confirm delta.
+        state.cc.on_packet_received(now, seq, 0);
+        let hs_rtt_us = confirm_at.saturating_sub(pending.created_at);
+        if hs_rtt_us > 0 && hs_rtt_us < 5_000_000 {
+            state.rtt.observe(hs_rtt_us);
         }
 
         state.last_rx_at = now;
@@ -683,13 +835,9 @@ impl<A: AuthHook> TransportDriver for UdpServerCore<A> {
         self.cookie_secret
             .maybe_rotate(now.as_micros(), self.config.cookie_rotation_us);
         self.pending.prune(now);
+        let deferred_timeout = self.deferred_timeout_us();
         if let Some(deferred) = &mut self.deferred_auth {
-            deferred.prune_expired(
-                now,
-                self.config.handshake_timeout_us,
-                &mut self.pending,
-                &mut self.outbound,
-            );
+            deferred.prune_expired(now, deferred_timeout, &mut self.pending, &mut self.outbound);
         }
         self.check_idle_timeouts(now);
         if !self.outbound.blocked {
@@ -714,7 +862,7 @@ impl<A: AuthHook> TransportDriver for UdpServerCore<A> {
             });
         }
         if let Some(deferred) = &self.deferred_auth
-            && let Some(expiry) = deferred.next_expiry(self.config.handshake_timeout_us)
+            && let Some(expiry) = deferred.next_expiry(deferred_timeout)
         {
             outcome.merge(PollOutcome {
                 next_wakeup: Some(expiry),
@@ -800,22 +948,24 @@ impl<A: AuthHook> ServerTransport for UdpServerCore<A> {
         match result {
             Ok(peer_id) => {
                 let active = self.registry.sessions.len();
+                let remaining_deferred = self
+                    .deferred_auth
+                    .as_ref()
+                    .map_or(0, DeferredAuthQueue::len);
                 let free = self
                     .config
                     .control_slots()
                     .saturating_sub(self.events.control_len());
+                let required_control = active
+                    .saturating_add(remaining_deferred.saturating_mul(2))
+                    .saturating_add(2);
                 let Some(session_id) = (active < self.config.max_sessions
-                    && free.saturating_sub(active) >= 2)
+                    && free >= required_control)
                     .then(|| self.registry.allocate())
                     .flatten()
                 else {
-                    self.pending.reject(
-                        entry.from,
-                        *entry.pending,
-                        CODE_SERVER_FULL,
-                        now,
-                        &mut self.outbound,
-                    );
+                    self.pending
+                        .reject_full(entry.from, *entry.pending, now, &mut self.outbound);
                     return;
                 };
                 self.admit_confirmed_session(
@@ -825,6 +975,7 @@ impl<A: AuthHook> ServerTransport for UdpServerCore<A> {
                     peer_id,
                     session_id,
                     None,
+                    entry.created_at,
                     now,
                 );
             }
@@ -1544,6 +1695,540 @@ pub(super) mod tests {
                 reason: DisconnectReason::AuthRejected(403)
             }]
         );
+        Ok(())
+    }
+
+    #[test]
+    fn four_lane_concurrent_large_messages_complete_without_reassembly_deadlock()
+    -> Result<(), WireError> {
+        // Case 1: exact Codex P0-1 repro (4 lanes x 192 KiB @ 576B MTU, default 1 MiB reassembly).
+        // Case 2: theoretical extreme — 4 concurrent messages each at 100% of max_reliable_message
+        //         where ONLY 1 single message can fit inside the entire per-peer reassembly cap!
+        for (per_peer_budget, requested_size) in [(1024 * 1024, 192 * 1024), (420 * 1024, 0)] {
+            let mut cfg = UdpConfig {
+                max_datagram_bytes: 576,
+                max_reliable_message: 256 * 1024,
+                ..Default::default()
+            };
+            cfg.congestion.enabled = false;
+            cfg.reliable.max_queued_bytes = 512 * 1024;
+            cfg.reassembly_budget.max_reliable_message_bytes = 256 * 1024;
+            cfg.reassembly_budget.max_per_peer_reassembly_bytes = per_peer_budget;
+            cfg.reassembly_budget.max_global_reassembly_bytes = per_peer_budget;
+
+            let (mut server, mut client) = connected_pair(cfg)?;
+            let max_msg = client
+                .payload_limits()
+                .ok_or(WireError::OutOfBounds)?
+                .max_reliable_message;
+            let msg_size = if requested_size == 0 {
+                max_msg
+            } else {
+                requested_size
+            };
+            assert!(msg_size <= max_msg);
+            let mut now = Timestamp::from_millis(10);
+            let lanes = [
+                (Lane::ReliableUnordered, 0x11u8),
+                (Lane::ReliableBulk, 0x22u8),
+                (Lane::ReliableOrdered, 0x33u8),
+                (Lane::ReliableOrderedGameplay, 0x44u8),
+            ];
+            for (lane, fill) in lanes {
+                assert!(
+                    client
+                        .try_send(
+                            OutboundMessage {
+                                lane,
+                                payload: alloc::vec![fill; msg_size].into(),
+                                deadline: None,
+                            },
+                            now,
+                        )
+                        .is_ok()
+                );
+            }
+
+            let mut received = [false; 4];
+            for _ in 0..8_000 {
+                now = now.saturating_add_micros(5_000);
+                client.flush(now);
+                for d in client.drain_outbound() {
+                    server.receive_datagram(UdpPeerAddr::Virtual(2), &d.payload, now);
+                }
+                let mut s_evs = Vec::new();
+                let _ = server.poll(now, &mut s_evs, PollBudget::default());
+                for ev in s_evs {
+                    if let TransportEvent::Message(m) = ev {
+                        assert_eq!(m.payload.len(), msg_size);
+                        if let Some(pos) = lanes.iter().position(|(l, _)| *l == m.lane) {
+                            assert_eq!(m.payload.first().copied(), Some(lanes[pos].1));
+                            received[pos] = true;
+                        }
+                    }
+                }
+                for d in server.drain_outbound() {
+                    client.receive_datagram(UdpPeerAddr::Virtual(1), &d.payload, now);
+                }
+                let mut c_evs = Vec::new();
+                let _ = client.poll_client(now, &mut c_evs, PollBudget::default());
+                if received.iter().all(|&done| done) {
+                    break;
+                }
+            }
+            assert!(
+                received.iter().all(|&done| done),
+                "4-lane lossless transfer stalled under per_peer_budget={per_peer_budget} msg_size={msg_size}: {received:?}"
+            );
+            assert_eq!(server.global.used(), 0);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn deferred_auth_per_ip_quota_timeout_disconnect_cancel_and_server_full()
+    -> Result<(), WireError> {
+        let server_kp = UdpServerKeypair::from_secret_bytes([7; 32]);
+        let server_pk = server_kp.public_key();
+        let psk = UdpPsk::new([42; 32]);
+        let server_addr = UdpPeerAddr::V4([10, 0, 0, 1], 9000);
+        let attacker_ip = [10, 0, 0, 9];
+        let now = Timestamp::from_millis(10);
+
+        let cfg = UdpConfig {
+            max_sessions: 8,
+            max_pending_per_ip: 2,
+            handshake_timeout_us: 0, // Must still fall back to DEFAULT_DEFERRED_AUTH_TIMEOUT_US!
+            ..Default::default()
+        };
+        let mut server = UdpServerCore::new_deferred_auth(
+            server_kp.clone(),
+            psk.clone(),
+            [1; 32],
+            cfg.clone(),
+            now,
+        );
+
+        let drive_hs = |server: &mut UdpServerCore<DeferredAuthHook>,
+                        cli: &mut UdpClientCore,
+                        addr: UdpPeerAddr,
+                        t: Timestamp| {
+            for _ in 0..3 {
+                for d in cli.drain_outbound() {
+                    server.receive_datagram(addr, &d.payload, t);
+                }
+                for d in server.drain_outbound() {
+                    if d.peer == addr {
+                        cli.receive_datagram(server_addr, &d.payload, t);
+                    }
+                }
+            }
+        };
+
+        // 1. Single IP cannot stage more than `max_pending_per_ip` (2) deferred requests.
+        let mut attacker_clients = Vec::new();
+        for i in 0..5u8 {
+            let mut cli = UdpClientCore::new(
+                server_addr,
+                server_pk,
+                psk.clone(),
+                [20 + i; 32],
+                alloc::vec![i],
+                cfg.clone(),
+                now,
+            )?;
+            let addr = UdpPeerAddr::V4(attacker_ip, 40_000 + u16::from(i));
+            drive_hs(&mut server, &mut cli, addr, now);
+            attacker_clients.push((cli, addr));
+        }
+        let mut reqs = Vec::new();
+        server.poll_auth_requests(&mut reqs);
+        assert_eq!(
+            reqs.len(),
+            2,
+            "single IP must be capped at max_pending_per_ip"
+        );
+
+        // 2. Client disconnect during deferred auth cancels request -> late complete_auth creates 0 ghost sessions.
+        let (ref mut first_cli, first_addr) = attacker_clients[0];
+        first_cli.disconnect(DisconnectReason::LocalClose(9));
+        for d in first_cli.drain_outbound() {
+            server.receive_datagram(first_addr, &d.payload, now.saturating_add_micros(5_000));
+        }
+        server.complete_auth(reqs[0].id, Ok(PeerId(88)));
+        assert_eq!(server.active_session_count(), 0);
+
+        // 3. Even with handshake_timeout_us == 0, remaining deferred auth expires after 5s default.
+        let expired_t = now.saturating_add_micros(DEFAULT_DEFERRED_AUTH_TIMEOUT_US + 1_000);
+        let _ = server.poll(expired_t, &mut Vec::new(), PollBudget::default());
+        server.complete_auth(reqs[1].id, Ok(PeerId(89)));
+        assert_eq!(server.active_session_count(), 0);
+
+        // 4. Slow 2s deferred auth succeeds on first handshake with true network RTT & 0 loss!
+        let slow_cfg = UdpConfig {
+            max_sessions: 1,
+            handshake_timeout_us: 5_000_000,
+            handshake_retry_us: 250_000,
+            ..Default::default()
+        };
+        let mut slow_srv = UdpServerCore::new_deferred_auth(
+            server_kp,
+            psk.clone(),
+            [2; 32],
+            slow_cfg.clone(),
+            Timestamp::ZERO,
+        );
+        let mut slow_cli = UdpClientCore::new(
+            server_addr,
+            server_pk,
+            psk.clone(),
+            [90; 32],
+            b"slow".to_vec(),
+            slow_cfg.clone(),
+            Timestamp::ZERO,
+        )?;
+        let slow_addr = UdpPeerAddr::V4([10, 0, 0, 50], 50000);
+        // Simulate 10ms one-way latency during handshake (20ms RTT).
+        for (i, t_ms) in [10u64, 20, 30, 40, 50].into_iter().enumerate() {
+            let t = Timestamp::from_millis(t_ms);
+            if i % 2 == 0 {
+                for d in slow_cli.drain_outbound() {
+                    slow_srv.receive_datagram(slow_addr, &d.payload, t);
+                }
+            } else {
+                for d in slow_srv.drain_outbound() {
+                    slow_cli.receive_datagram(server_addr, &d.payload, t);
+                }
+            }
+        }
+        let mut slow_reqs = Vec::new();
+        slow_srv.poll_auth_requests(&mut slow_reqs);
+        assert_eq!(slow_reqs.len(), 1);
+        // Client retries HandshakeConfirm for 2 full seconds while DB auth runs!
+        for step in 1..=8u64 {
+            let t = Timestamp::from_millis(50 + step * 250);
+            let _ = slow_cli.poll_client(t, &mut Vec::new(), PollBudget::default());
+            for d in slow_cli.drain_outbound() {
+                slow_srv.receive_datagram(slow_addr, &d.payload, t);
+            }
+            let _ = slow_srv.poll(t, &mut Vec::new(), PollBudget::default());
+        }
+        let auth_done = Timestamp::from_millis(2_060);
+        slow_srv.complete_auth(slow_reqs[0].id, Ok(PeerId(101)));
+        assert_eq!(slow_srv.active_session_count(), 1);
+        for d in slow_srv.drain_outbound() {
+            slow_cli.receive_datagram(server_addr, &d.payload, auth_done);
+        }
+        let mut s_evs = Vec::new();
+        let _ = slow_srv.poll(auth_done, &mut s_evs, PollBudget::default());
+        let mut c_evs = Vec::new();
+        let _ = slow_cli.poll_client(auth_done, &mut c_evs, PollBudget::default());
+        assert!(
+            c_evs
+                .iter()
+                .any(|e| matches!(e, ClientTransportEvent::Connected { .. }))
+        );
+        let sid = *slow_srv
+            .registry
+            .sessions
+            .keys()
+            .next()
+            .ok_or(WireError::OutOfBounds)?;
+        // Network handshake RTT must be ~20ms (NOT 2000ms DB delay!) and loss must be 0!
+        let s_tel = slow_srv
+            .telemetry(sid, auth_done)
+            .ok_or(WireError::OutOfBounds)?;
+        assert_eq!(s_tel.smoothed_rtt_us, Some(20_000));
+        assert_eq!(s_tel.packet_loss_ppm, Some(0));
+
+        // 5. Capacity full sends typed DisconnectReason::ServerFull (retryable), NOT AuthRejected!
+        let mut overflow_cli = UdpClientCore::new(
+            server_addr,
+            server_pk,
+            psk,
+            [91; 32],
+            b"overflow".to_vec(),
+            slow_cfg,
+            auth_done,
+        )?;
+        let overflow_addr = UdpPeerAddr::V4([10, 0, 0, 51], 50001);
+        for _ in 0..4 {
+            for d in overflow_cli.drain_outbound() {
+                slow_srv.receive_datagram(overflow_addr, &d.payload, auth_done);
+            }
+            for d in slow_srv.drain_outbound() {
+                if d.peer == overflow_addr {
+                    overflow_cli.receive_datagram(server_addr, &d.payload, auth_done);
+                }
+            }
+        }
+        let mut ov_evs = Vec::new();
+        let _ = overflow_cli.poll_client(auth_done, &mut ov_evs, PollBudget::default());
+        assert_eq!(
+            ov_evs,
+            alloc::vec![ClientTransportEvent::Disconnected {
+                reason: DisconnectReason::ServerFull,
+            }]
+        );
+        assert!(DisconnectReason::ServerFull.is_retryable());
+        assert!(!DisconnectReason::AuthRejected(503).is_retryable());
+        Ok(())
+    }
+
+    #[test]
+    fn zero_loss_link_reports_zero_ppm_decays_reliable_loss_and_seeds_handshake_rtt()
+    -> Result<(), WireError> {
+        let cfg = UdpConfig::default();
+        let server_kp = UdpServerKeypair::from_secret_bytes([7; 32]);
+        let server_pk = server_kp.public_key();
+        let psk = UdpPsk::new([42; 32]);
+        let server_addr = UdpPeerAddr::Virtual(1);
+        let client_addr = UdpPeerAddr::Virtual(2);
+        let mut server = UdpServerCore::new(
+            server_kp,
+            psk.clone(),
+            [1; 32],
+            reelback_core::SequentialAuthHook::default(),
+            cfg.clone(),
+            Timestamp::ZERO,
+        );
+        let mut client = UdpClientCore::new(
+            server_addr,
+            server_pk,
+            psk,
+            [2; 32],
+            Vec::new(),
+            cfg,
+            Timestamp::ZERO,
+        )?;
+
+        // Handshake with 10ms one-way latency (20ms RTT).
+        for (i, t_ms) in [10u64, 20, 30, 40, 50, 60].into_iter().enumerate() {
+            let t = Timestamp::from_millis(t_ms);
+            if i % 2 == 0 {
+                for d in client.drain_outbound() {
+                    server.receive_datagram(client_addr, &d.payload, t);
+                }
+            } else {
+                for d in server.drain_outbound() {
+                    client.receive_datagram(server_addr, &d.payload, t);
+                }
+            }
+        }
+        let sid = *server
+            .registry
+            .sessions
+            .keys()
+            .next()
+            .ok_or(WireError::OutOfBounds)?;
+        let t0 = Timestamp::from_millis(70);
+        // Both endpoints immediately have handshake-seeded RTT and 0 ppm loss!
+        assert_eq!(
+            server.telemetry(sid, t0).and_then(|t| t.smoothed_rtt_us),
+            Some(20_000)
+        );
+        assert_eq!(
+            client.telemetry(t0).and_then(|t| t.smoothed_rtt_us),
+            Some(20_000)
+        );
+        assert_eq!(
+            server.telemetry(sid, t0).and_then(|t| t.packet_loss_ppm),
+            Some(0)
+        );
+        assert_eq!(
+            client.telemetry(t0).and_then(|t| t.packet_loss_ppm),
+            Some(0)
+        );
+
+        // 32 clean datagrams in both directions -> strictly 0 ppm loss (no phantom loss).
+        let mut now = t0;
+        for i in 0..32u8 {
+            now = now.saturating_add_micros(5_000);
+            assert!(
+                client
+                    .try_send(OutboundMessage::fast_input(alloc::vec![i], None), now)
+                    .is_ok()
+            );
+            assert!(
+                server
+                    .try_send(sid, OutboundMessage::fast_input(alloc::vec![i], None), now)
+                    .is_ok()
+            );
+            client.flush(now);
+            server.flush(now);
+            for d in client.drain_outbound() {
+                server.receive_datagram(client_addr, &d.payload, now);
+            }
+            for d in server.drain_outbound() {
+                client.receive_datagram(server_addr, &d.payload, now);
+            }
+        }
+        assert_eq!(
+            server.telemetry(sid, now).and_then(|t| t.packet_loss_ppm),
+            Some(0)
+        );
+        assert_eq!(
+            client.telemetry(now).and_then(|t| t.packet_loss_ppm),
+            Some(0)
+        );
+
+        // Force one reliable retransmit on client, then confirm tx loss decays back to 0 after 5s!
+        assert!(
+            client
+                .try_send(OutboundMessage::reliable_ordered(b"drop-me".to_vec()), now)
+                .is_ok()
+        );
+        client.flush(now);
+        let _dropped = client.drain_outbound();
+        now = now.saturating_add_micros(500_000);
+        client.flush(now);
+        for d in client.drain_outbound() {
+            server.receive_datagram(client_addr, &d.payload, now);
+        }
+        let _ = server.poll(
+            now.saturating_add_micros(30_000),
+            &mut Vec::new(),
+            PollBudget::default(),
+        );
+        for d in server.drain_outbound() {
+            client.receive_datagram(server_addr, &d.payload, now.saturating_add_micros(30_000));
+        }
+        assert!(
+            client
+                .telemetry(now.saturating_add_micros(30_000))
+                .and_then(|t| t.packet_loss_ppm)
+                .unwrap_or(0)
+                > 0
+        );
+        // Advance 5 seconds and send clean traffic -> stale reliable loss bucket expires back to 0!
+        let later = now.saturating_add_micros(5_500_000);
+        assert!(
+            client
+                .try_send(OutboundMessage::fast_input(b"clean".to_vec(), None), later)
+                .is_ok()
+        );
+        assert!(
+            server
+                .try_send(
+                    sid,
+                    OutboundMessage::fast_input(b"clean".to_vec(), None),
+                    later
+                )
+                .is_ok()
+        );
+        client.flush(later);
+        server.flush(later);
+        for d in client.drain_outbound() {
+            server.receive_datagram(client_addr, &d.payload, later);
+        }
+        for d in server.drain_outbound() {
+            client.receive_datagram(server_addr, &d.payload, later);
+        }
+        assert_eq!(
+            client.telemetry(later).and_then(|t| t.packet_loss_ppm),
+            Some(0)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn due_ack_rotation_does_not_starve_ordered_or_gameplay_lanes() -> Result<(), WireError> {
+        let mut cfg = UdpConfig {
+            max_packets_per_flush: 1,
+            max_messages_per_packet: 1,
+            keepalive_interval_us: 0,
+            ..Default::default()
+        };
+        cfg.congestion.enabled = false;
+        let (mut server, mut client) = connected_pair(cfg)?;
+        let now = Timestamp::from_millis(10);
+        for lane in [
+            Lane::ReliableUnordered,
+            Lane::ReliableBulk,
+            Lane::ReliableOrdered,
+            Lane::ReliableOrderedGameplay,
+        ] {
+            assert!(
+                client
+                    .try_send(
+                        OutboundMessage {
+                            lane,
+                            payload: alloc::vec![7; 16].into(),
+                            deadline: None,
+                        },
+                        now,
+                    )
+                    .is_ok()
+            );
+            client.flush(now);
+            for d in client.drain_outbound() {
+                server.receive_datagram(UdpPeerAddr::Virtual(2), &d.payload, now);
+            }
+        }
+        // Advance past delayed-ACK deadline; 4 single-frame flushes MUST rotate across all 4 lanes!
+        let ack_time = now.saturating_add_micros(30_000);
+        for _ in 0..4 {
+            server.flush(ack_time);
+            for d in server.drain_outbound() {
+                client.receive_datagram(UdpPeerAddr::Virtual(1), &d.payload, ack_time);
+            }
+        }
+        let tel = client.telemetry(ack_time).ok_or(WireError::OutOfBounds)?;
+        for lane in [
+            Lane::ReliableUnordered,
+            Lane::ReliableBulk,
+            Lane::ReliableOrdered,
+            Lane::ReliableOrderedGameplay,
+        ] {
+            assert_eq!(
+                tel.lanes[lane.index()].queued_messages,
+                0,
+                "ACK starved on lane {lane:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn would_block_fast_send_preserves_latest_snapshots_atomically() -> Result<(), WireError> {
+        let cfg = UdpConfig {
+            max_fast_queued_messages: 4,
+            max_fast_queued_bytes: 32,
+            ..Default::default()
+        };
+        let (mut server, mut client) = connected_pair(cfg)?;
+        let now = Timestamp::from_millis(10);
+        // Queue 24B non-replaceable fast input + 8B replaceable snapshot (fills 32B cap).
+        assert!(
+            client
+                .try_send(OutboundMessage::fast_input(alloc::vec![1; 24], None), now)
+                .is_ok()
+        );
+        assert!(
+            client
+                .try_send(OutboundMessage::fast_snapshot(alloc::vec![2; 8], None), now)
+                .is_ok()
+        );
+        // Attempt 16B fast input -> even evicting the 8B snapshot leaves 24 + 16 = 40 > 32, so it
+        // MUST fail with WouldBlock WITHOUT evicting the existing 8B snapshot!
+        let err = client
+            .try_send(OutboundMessage::fast_input(alloc::vec![3; 16], None), now)
+            .err();
+        assert_eq!(err.map(|e| e.error), Some(SendError::WouldBlock));
+        let tel = client.telemetry(now).ok_or(WireError::OutOfBounds)?;
+        assert_eq!(tel.lanes[Lane::UnreliableLatest.index()].queued_messages, 1);
+        assert_eq!(tel.application_drops, 0);
+        // Flush and verify the preserved snapshot still delivers!
+        client.flush(now);
+        for d in client.drain_outbound() {
+            server.receive_datagram(UdpPeerAddr::Virtual(2), &d.payload, now);
+        }
+        let mut s_evs = Vec::new();
+        let _ = server.poll(now, &mut s_evs, PollBudget::default());
+        assert!(s_evs.iter().any(|e| matches!(
+            e,
+            TransportEvent::Message(m) if m.lane == Lane::UnreliableLatest && m.payload == [2; 8]
+        )));
         Ok(())
     }
 }

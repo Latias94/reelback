@@ -58,12 +58,13 @@ impl TxPacketBuilder {
         self.frames_left -= 1;
         true
     }
-    fn ack(&mut self, lane: &mut ReliableLaneState, now: Timestamp, piggyback: bool) {
+    fn ack(&mut self, lane: &mut ReliableLaneState, now: Timestamp, piggyback: bool) -> bool {
         if self.remaining() >= INNER_RELIABLE_ACK_BYTES
             && let Some(frame) = lane.rx.take_ack_frame(now, piggyback)
         {
-            self.append(frame, INNER_RELIABLE_ACK_BYTES);
+            return self.append(frame, INNER_RELIABLE_ACK_BYTES);
         }
+        false
     }
     fn reliable(
         &mut self,
@@ -72,11 +73,13 @@ impl TxPacketBuilder {
         now: Timestamp,
         rtt: &RttEstimator,
         cwnd: (usize, bool),
+        cap_unadmitted_probe: bool,
     ) -> bool {
         let budget = TxChunkBudget {
             max_bytes: self.remaining(),
             cwnd_remaining_bytes: cwnd.0,
             allow_min_progress: cwnd.1,
+            cap_unadmitted_probe,
         };
         let Some((seqs, count)) = self.emitted.get_mut(slot_idx) else {
             return false;
@@ -161,9 +164,10 @@ pub(super) struct UdpSessionState {
     latest_tx: VecDeque<OutboundMessage>,
     latest_tx_bytes: usize,
     pub(super) reliable: [ReliableLaneState; RELIABLE_LANE_COUNT],
-    rtt: RttEstimator,
-    cc: UdpCongestionControl,
+    pub(super) rtt: RttEstimator,
+    pub(super) cc: UdpCongestionControl,
     reliable_cursor: usize,
+    ack_cursor: usize,
     fast_first: bool,
     tx_bytes: u64,
     rx_bytes: u64,
@@ -234,6 +238,7 @@ impl UdpSessionState {
                 now,
             ),
             reliable_cursor: 2, // Start on ReliableOrdered
+            ack_cursor: 0,
             fast_first: true,
             tx_bytes: 0,
             rx_bytes: 0,
@@ -320,22 +325,53 @@ impl UdpSessionState {
     }
 
     #[inline]
-    fn cwnd_budget(&self) -> (usize, bool) {
+    fn cap_unadmitted_probe(&self) -> bool {
+        self.reliable
+            .iter()
+            .filter(|l| l.tx.has_multi_frag_work())
+            .count()
+            > 1
+    }
+
+    #[inline]
+    fn cwnd_budget_for(&self, lane_idx: usize) -> (usize, bool) {
         let cwnd = self.cc.cwnd_bytes(self.rtt.srtt_us());
         let total_unacked: usize = self
             .reliable
             .iter()
             .map(|l| l.tx.unacked_bytes())
             .fold(0, usize::saturating_add);
-        (cwnd.saturating_sub(total_unacked), total_unacked == 0)
+        let cwnd_rem = cwnd.saturating_sub(total_unacked);
+        let allow_min = if total_unacked == 0 {
+            true
+        } else if self
+            .reliable
+            .get(lane_idx)
+            .is_some_and(|l| l.tx.has_admitted_or_recovery_work())
+        {
+            // Never let unadmitted multi-fragment probes starve an already-admitted lane out of
+            // forward progress even when cwnd is minimal.
+            let admitted_unacked: usize = self
+                .reliable
+                .iter()
+                .map(|l| l.tx.admitted_unacked_bytes())
+                .fold(0, usize::saturating_add);
+            admitted_unacked == 0
+        } else {
+            false
+        };
+        (cwnd_rem, allow_min)
     }
 
     #[inline]
     fn has_reliable_tx_work(&self, now: Timestamp) -> bool {
-        let (cwnd_rem, allow_min) = self.cwnd_budget();
-        self.reliable.iter().any(|l| {
-            l.tx.next_tx_wakeup(now, cwnd_rem, allow_min, self.max_tx_plaintext)
-                .is_some_and(|t| t <= now)
+        let cap_probe = self.cap_unadmitted_probe();
+        (0..RELIABLE_LANE_COUNT).any(|idx| {
+            let (cwnd_rem, allow_min) = self.cwnd_budget_for(idx);
+            self.reliable.get(idx).is_some_and(|l| {
+                l.tx.next_tx_wakeup(now, cwnd_rem, allow_min, cap_probe, self.max_tx_plaintext)
+                    .is_some_and(|t| t <= now)
+            })
         })
     }
 
@@ -380,20 +416,18 @@ impl UdpSessionState {
         match message.lane {
             Lane::UnreliableFast => {
                 let len = message.payload.len();
-                // Stale UnreliableLatest snapshots NEVER starve UnreliableFast inputs/ACKs.
-                self.evict_latest_for_room(config, len);
-                if self.fast_tx.len() + self.latest_tx.len() >= config.max_fast_queued_messages
-                    || self
-                        .fast_tx_bytes
-                        .saturating_add(self.latest_tx_bytes)
-                        .saturating_add(len)
-                        > config.max_fast_queued_bytes
+                // Pre-check capacity BEFORE evicting any `UnreliableLatest` snapshot so a rejected
+                // `WouldBlock` send is strictly atomic and destroys zero snapshots.
+                if self.fast_tx.len() >= config.max_fast_queued_messages
+                    || self.fast_tx_bytes.saturating_add(len) > config.max_fast_queued_bytes
                 {
                     return Err(RejectedMessage {
                         message,
                         error: SendError::WouldBlock,
                     });
                 }
+                // Stale UnreliableLatest snapshots NEVER starve UnreliableFast inputs/ACKs.
+                self.evict_latest_for_room(config, len);
                 self.fast_tx_bytes = self.fast_tx_bytes.saturating_add(len);
                 self.fast_tx.push_back(message);
                 Ok(())
@@ -553,6 +587,9 @@ impl UdpSessionState {
                     InnerFrame::AuthReject(code) => {
                         outcome.auth_reject = Some(code);
                     }
+                    InnerFrame::ServerFull => {
+                        outcome.remote_disconnect = Some(DisconnectReason::ServerFull);
+                    }
                     InnerFrame::Disconnect(code) => {
                         outcome.remote_disconnect = Some(DisconnectReason::RemoteClose(code));
                     }
@@ -650,9 +687,13 @@ impl UdpSessionState {
                     } else {
                         crate::reliable::AckProgress::default()
                     };
-                    if prog.acked_bytes > 0 {
-                        self.cc
-                            .on_reliable_acked(now, prog.acked_bytes, prog.max_acked_wire_bytes);
+                    if prog.acked_bytes > 0 || prog.acked_chunks > 0 {
+                        self.cc.on_reliable_acked(
+                            now,
+                            prog.acked_bytes,
+                            prog.acked_chunks,
+                            prog.max_acked_wire_bytes,
+                        );
                     }
                     if let Some(sample) = prog.rtt_sample_us {
                         self.cc.on_rtt_sample(
@@ -697,6 +738,13 @@ impl UdpSessionState {
                         outcome.remote_disconnect = Some(DisconnectReason::RemoteClose(code));
                     }
                 }
+                InnerFrame::ServerFull => {
+                    if self.rx_dir == DataDirection::ServerToClient {
+                        outcome.remote_disconnect = Some(DisconnectReason::ServerFull);
+                    } else {
+                        outcome.remote_disconnect = Some(DisconnectReason::RemoteClose(503));
+                    }
+                }
                 InnerFrame::ReliableSkip { lane, chunk_seq } => {
                     if let Some(idx) = reliable_slot(lane)
                         && let Some(state) = self.reliable.get_mut(idx)
@@ -730,6 +778,9 @@ impl UdpSessionState {
                 if self.tx_dir == DataDirection::ServerToClient =>
             {
                 InnerFrame::AuthReject(code)
+            }
+            DisconnectReason::ServerFull if self.tx_dir == DataDirection::ServerToClient => {
+                InnerFrame::ServerFull
             }
             DisconnectReason::ServerFull => InnerFrame::Disconnect(503),
             DisconnectReason::AuthRejected(code)
@@ -846,9 +897,16 @@ impl UdpSessionState {
         {
             self.last_ping_sent_at = now;
         }
-        // Due ACKs are control traffic. Delayed ACKs may use leftover space below.
-        for lane in &mut self.reliable {
-            b.ack(lane, now, false);
+        // Due ACKs are control traffic; rotate across lanes so tight send budgets never starve
+        // higher-index reliable lanes (Ordered / Gameplay).
+        let ack_start = self.ack_cursor % RELIABLE_LANE_COUNT;
+        for offset in 0..RELIABLE_LANE_COUNT {
+            let idx = (ack_start + offset) % RELIABLE_LANE_COUNT;
+            if let Some(lane) = self.reliable.get_mut(idx)
+                && b.ack(lane, now, false)
+            {
+                self.ack_cursor = (idx + 1) % RELIABLE_LANE_COUNT;
+            }
         }
         let paced = self.cc.can_send_paced();
         let fast_first = self.fast_first || !paced;
@@ -860,17 +918,31 @@ impl UdpSessionState {
                 self.fast_first = false;
             }
             if paced {
-                for offset in 0..RELIABLE_LANE_COUNT {
-                    let idx = (start_lane + offset) % RELIABLE_LANE_COUNT;
-                    let cwnd = self.cwnd_budget();
-                    let Some(lane) = self.reliable.get_mut(idx) else {
-                        continue;
-                    };
-                    if b.reliable(lane, idx, now, &self.rtt, cwnd) && first_reliable {
-                        self.reliable_cursor = (idx + 1) % RELIABLE_LANE_COUNT;
-                        first_reliable = false;
-                        if !fast_first && self.has_unexpired_unreliable(now) {
-                            self.fast_first = true;
+                let cap_probe = self.cap_unadmitted_probe();
+                // Two-pass priority scheduling: serve admitted / single-chunk / recovery lanes
+                // before unadmitted multi-fragment probe lanes so reassembly-admitted messages
+                // always complete and release receiver budget under any MTU / cwnd.
+                for want_admitted in [true, false] {
+                    for offset in 0..RELIABLE_LANE_COUNT {
+                        let idx = (start_lane + offset) % RELIABLE_LANE_COUNT;
+                        let is_admitted = self
+                            .reliable
+                            .get(idx)
+                            .is_some_and(|l| l.tx.has_admitted_or_recovery_work());
+                        if is_admitted != want_admitted {
+                            continue;
+                        }
+                        let cwnd = self.cwnd_budget_for(idx);
+                        let Some(lane) = self.reliable.get_mut(idx) else {
+                            continue;
+                        };
+                        if b.reliable(lane, idx, now, &self.rtt, cwnd, cap_probe) && first_reliable
+                        {
+                            self.reliable_cursor = (idx + 1) % RELIABLE_LANE_COUNT;
+                            first_reliable = false;
+                            if !fast_first && self.has_unexpired_unreliable(now) {
+                                self.fast_first = true;
+                            }
                         }
                     }
                 }
@@ -883,8 +955,14 @@ impl UdpSessionState {
             }
         }
         if !b.empty() {
-            for lane in &mut self.reliable {
-                b.ack(lane, now, true);
+            let pig_start = self.ack_cursor % RELIABLE_LANE_COUNT;
+            for offset in 0..RELIABLE_LANE_COUNT {
+                let idx = (pig_start + offset) % RELIABLE_LANE_COUNT;
+                if let Some(lane) = self.reliable.get_mut(idx)
+                    && b.ack(lane, now, true)
+                {
+                    self.ack_cursor = (idx + 1) % RELIABLE_LANE_COUNT;
+                }
             }
         }
     }
@@ -964,11 +1042,15 @@ impl UdpSessionState {
             }
         }
         let pace_wake = self.cc.next_pacing_wakeup(now);
-        let (cwnd_rem, allow_min) = self.cwnd_budget();
-        for tx_ts in self.reliable.iter().filter_map(|lane| {
-            lane.tx
-                .next_tx_wakeup(now, cwnd_rem, allow_min, self.max_tx_plaintext)
-        }) {
+        let cap_probe = self.cap_unadmitted_probe();
+        for idx in 0..RELIABLE_LANE_COUNT {
+            let (cwnd_rem, allow_min) = self.cwnd_budget_for(idx);
+            let Some(tx_ts) = self.reliable.get(idx).and_then(|lane| {
+                lane.tx
+                    .next_tx_wakeup(now, cwnd_rem, allow_min, cap_probe, self.max_tx_plaintext)
+            }) else {
+                continue;
+            };
             // Spin-free pacing: if reliable TX is ready now but token bucket is negative, schedule
             // the exact microsecond wakeup when tokens refill.
             if tx_ts <= now {
@@ -1002,7 +1084,7 @@ impl UdpSessionState {
             sampled_at: now,
             smoothed_rtt_us: self.rtt.srtt_us(),
             jitter_us: self.rtt.jitter_us(),
-            packet_loss_ppm: self.cc.packet_loss_ppm(),
+            packet_loss_ppm: self.cc.packet_loss_ppm(now),
             max_consecutive_lost_run: self.replay.longest_gap(),
             tx_bytes: self.tx_bytes,
             rx_bytes: self.rx_bytes,

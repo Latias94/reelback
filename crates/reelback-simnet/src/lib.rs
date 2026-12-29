@@ -362,7 +362,12 @@ struct LinkState {
 }
 
 impl LinkState {
-    fn new(peer_endpoint: EndpointKey, peer_session: SessionId, profile: LinkProfile) -> Self {
+    fn new(
+        peer_endpoint: EndpointKey,
+        peer_session: SessionId,
+        profile: LinkProfile,
+        now: Timestamp,
+    ) -> Self {
         Self {
             peer_endpoint,
             peer_session,
@@ -380,7 +385,7 @@ impl LinkState {
             lost_tracker: LostRunTracker::new(),
             tx_bytes: 0,
             rx_bytes: 0,
-            acked_window_start: Timestamp::ZERO,
+            acked_window_start: now,
             acked_window_bytes: 0,
             acked_prev_bps: None,
             application_drops: 0,
@@ -569,10 +574,10 @@ impl SimWorld {
         if let Some(ep) = self.endpoint_mut(target) {
             ep.inbox.push(ev);
         } else {
-            self.release(&ev);
+            self.release(&ev, false);
         }
     }
-    fn release(&mut self, ev: &ScheduledEvent) {
+    fn release(&mut self, ev: &ScheduledEvent, delivered: bool) {
         let Some(sender) = ev.sender else {
             return;
         };
@@ -591,7 +596,7 @@ impl SimWorld {
                 if let Some(bytes) = link.in_flight_bytes.get_mut(lane.index()) {
                     *bytes = bytes.saturating_sub(ev.payload_bytes);
                 }
-                if ev.payload_bytes > 0 {
+                if delivered && ev.payload_bytes > 0 {
                     link.record_acked_bytes(now, ev.payload_bytes);
                 }
             }
@@ -613,7 +618,7 @@ impl SimWorld {
             .extract_if(.., |ev| ev.event.session_id() == session)
             .collect();
         for ev in removed {
-            self.release(&ev);
+            self.release(&ev, false);
         }
     }
     fn retire(&mut self, key: EndpointKey) {
@@ -628,7 +633,7 @@ impl SimWorld {
             });
         }
         for ev in old.inbox {
-            self.release(&ev);
+            self.release(&ev, false);
         }
         // An explicit graceful close owns its remote tail even if the sender is dropped.
         for link in old.links.into_values() {
@@ -742,8 +747,8 @@ impl SimNetwork {
             .alloc_unused(|i| (same && i == sess_a.index) || eb.links.keys().any(|s| s.index == i))
             .ok_or(ConnectError::SessionsExhausted)?;
 
-        let link_a = LinkState::new(b.endpoint_id, sess_b, profile_a_to_b);
-        let link_b = LinkState::new(a.endpoint_id, sess_a, profile_b_to_a);
+        let link_a = LinkState::new(b.endpoint_id, sess_b, profile_a_to_b, now);
+        let link_b = LinkState::new(a.endpoint_id, sess_a, profile_b_to_a, now);
         let caps_a = profile_a_to_b.capabilities();
         let limits_a = link_a.limits;
         let caps_b = profile_b_to_a.capabilities();
@@ -854,6 +859,14 @@ impl SimNetwork {
             {
                 link.in_burst_loss = false;
             }
+            // Synchronize both ordered delivery tails whenever switching into or out of
+            // `reliable_fallback_mode` so in-flight `ReliableOrderedGameplay` messages can never
+            // be overtaken by newer messages on the newly-switched ordering domain.
+            if profile.reliable_fallback_mode != link.profile.reliable_fallback_mode {
+                let barrier = link.ordered_tail_at.max(link.gameplay_tail_at);
+                link.ordered_tail_at = barrier;
+                link.gameplay_tail_at = barrier;
+            }
             link.profile = profile;
             if capabilities_changed || limits != link.limits {
                 link.limits = limits;
@@ -960,7 +973,7 @@ impl TransportDriver for SimDriver {
                 continue;
             }
 
-            w.release(&ev);
+            w.release(&ev, !stale);
             if stale {
                 continue;
             }
@@ -1039,34 +1052,58 @@ impl TransportDriver for SimDriver {
             return Ok(());
         }
 
-        // Latest-wins shedding under queue saturation: evict older pending UnreliableLatest
-        // snapshots before rejecting UnreliableFast or reliable messages; shed incoming snapshot
-        // if non-replaceable traffic alone fills the queue.
+        // Latest-wins shedding under queue saturation: pre-check whether non-replaceable traffic
+        // alone fits BEFORE evicting any snapshot so a rejected `WouldBlock` send is strictly
+        // atomic and destroys zero snapshots.
         if link.profile.bandwidth_bytes_per_sec != Some(0) {
-            let needs_room = |link: &LinkState, queued: usize| {
-                link.pending_outbound.len() + link.in_flight_messages.iter().sum::<usize>()
-                    >= MAX_QUEUED_MESSAGES
-                    || actual > link.profile.max_send_queue_bytes.saturating_sub(queued)
-            };
-            while needs_room(link, queued) {
-                let Some(pos) = link
-                    .pending_outbound
-                    .iter()
-                    .position(|m| m.is_replaceable())
-                else {
-                    break;
+            let replaceable_msgs = link
+                .pending_outbound
+                .iter()
+                .filter(|m| m.is_replaceable())
+                .count();
+            let replaceable_bytes: usize = link
+                .pending_outbound
+                .iter()
+                .filter(|m| m.is_replaceable())
+                .map(|m| m.payload.len())
+                .sum();
+            let non_replaceable_msgs = (link.pending_outbound.len()
+                + link.in_flight_messages.iter().sum::<usize>())
+            .saturating_sub(replaceable_msgs);
+            let non_replaceable_bytes = queued.saturating_sub(replaceable_bytes);
+            let can_fit_after_eviction = non_replaceable_msgs < MAX_QUEUED_MESSAGES
+                && actual
+                    <= link
+                        .profile
+                        .max_send_queue_bytes
+                        .saturating_sub(non_replaceable_bytes);
+
+            if can_fit_after_eviction {
+                let needs_room = |link: &LinkState, queued: usize| {
+                    link.pending_outbound.len() + link.in_flight_messages.iter().sum::<usize>()
+                        >= MAX_QUEUED_MESSAGES
+                        || actual > link.profile.max_send_queue_bytes.saturating_sub(queued)
                 };
-                let dropped = link.pending_outbound.remove(pos);
-                let dlen = dropped.payload.len();
-                let dlane = dropped.lane.index();
-                if let Some(c) = link.pending_messages.get_mut(dlane) {
-                    *c = c.saturating_sub(1);
+                while needs_room(link, queued) {
+                    let Some(pos) = link
+                        .pending_outbound
+                        .iter()
+                        .position(|m| m.is_replaceable())
+                    else {
+                        break;
+                    };
+                    let dropped = link.pending_outbound.remove(pos);
+                    let dlen = dropped.payload.len();
+                    let dlane = dropped.lane.index();
+                    if let Some(c) = link.pending_messages.get_mut(dlane) {
+                        *c = c.saturating_sub(1);
+                    }
+                    if let Some(b) = link.pending_bytes.get_mut(dlane) {
+                        *b = b.saturating_sub(dlen);
+                    }
+                    link.application_drops = link.application_drops.saturating_add(1);
+                    queued = link.total_queued_bytes();
                 }
-                if let Some(b) = link.pending_bytes.get_mut(dlane) {
-                    *b = b.saturating_sub(dlen);
-                }
-                link.application_drops = link.application_drops.saturating_add(1);
-                queued = link.total_queued_bytes();
             }
         }
 
@@ -1446,6 +1483,7 @@ pub struct SimPacketLink {
     dropped: u64,
     loss: LossWindow,
     in_flight: Vec<QueuedPacket>,
+    in_flight_bytes: usize,
 }
 
 impl SimPacketLink {
@@ -1465,6 +1503,7 @@ impl SimPacketLink {
                 samples: 0,
             },
             in_flight: Vec::new(),
+            in_flight_bytes: 0,
         }
     }
 
@@ -1480,6 +1519,13 @@ impl SimPacketLink {
         if profile.bandwidth_bytes_per_sec != self.profile.bandwidth_bytes_per_sec {
             self.serialization_remainder = 0;
         }
+        if profile.random_loss_ppm != self.profile.random_loss_ppm
+            || profile.burst_enter_ppm != self.profile.burst_enter_ppm
+            || profile.burst_exit_ppm != self.profile.burst_exit_ppm
+            || profile.burst_loss_ppm != self.profile.burst_loss_ppm
+        {
+            self.in_burst_loss = false;
+        }
         self.profile = profile;
     }
 
@@ -1488,9 +1534,15 @@ impl SimPacketLink {
     pub fn send(&mut self, datagram: Vec<u8>, now: Timestamp) -> bool {
         let len = datagram.len();
         if self.profile.bandwidth_bytes_per_sec == Some(0)
-            || (self.profile.max_unreliable_payload > 0
-                && len > self.profile.max_unreliable_payload)
+            || self.profile.max_unreliable_payload == 0
+            || len > self.profile.max_unreliable_payload
             || self.in_flight.len() >= MAX_QUEUED_MESSAGES
+            || (self.profile.max_send_queue_bytes > 0
+                && len
+                    > self
+                        .profile
+                        .max_send_queue_bytes
+                        .saturating_sub(self.in_flight_bytes))
         {
             self.dropped = self.dropped.saturating_add(1);
             self.loss.record(true);
@@ -1546,10 +1598,17 @@ impl SimPacketLink {
         }
         let deliver_at = depart.saturating_add_micros(delay);
         let duplicate = self.rng.chance_ppm(self.profile.duplicate_ppm)
-            && self.in_flight.len() + 1 < MAX_QUEUED_MESSAGES;
+            && self.in_flight.len() + 1 < MAX_QUEUED_MESSAGES
+            && (self.profile.max_send_queue_bytes == 0
+                || len.saturating_mul(2)
+                    <= self
+                        .profile
+                        .max_send_queue_bytes
+                        .saturating_sub(self.in_flight_bytes));
         if duplicate {
             let dup_seq = self.next_seq;
             self.next_seq = self.next_seq.wrapping_add(1);
+            self.in_flight_bytes = self.in_flight_bytes.saturating_add(len);
             self.in_flight.push(QueuedPacket {
                 deliver_at: deliver_at.saturating_add_micros(1_000),
                 seq: dup_seq,
@@ -1558,6 +1617,7 @@ impl SimPacketLink {
         }
         let seq = self.next_seq;
         self.next_seq = self.next_seq.wrapping_add(1);
+        self.in_flight_bytes = self.in_flight_bytes.saturating_add(len);
         self.in_flight.push(QueuedPacket {
             deliver_at,
             seq,
@@ -1573,7 +1633,9 @@ impl SimPacketLink {
         let mut i = 0;
         while let Some(pkt) = self.in_flight.get(i) {
             if pkt.deliver_at <= now {
-                due.push(self.in_flight.swap_remove(i));
+                let removed = self.in_flight.swap_remove(i);
+                self.in_flight_bytes = self.in_flight_bytes.saturating_sub(removed.payload.len());
+                due.push(removed);
             } else {
                 i += 1;
             }

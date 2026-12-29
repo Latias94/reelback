@@ -69,7 +69,81 @@ struct AckBucket {
     bytes: u64,
 }
 
-/// Fixed 128-sample sliding outcome window for zero-alloc loss-rate estimation.
+/// Number of 1-second buckets retained for sender reliable-chunk retransmit loss so stale
+/// reliable loss decays cleanly after traffic shifts to unreliable gameplay lanes.
+const TX_LOSS_BUCKETS: usize = 4;
+const TX_LOSS_BUCKET_US: u64 = 1_000_000;
+
+#[derive(Debug, Clone, Copy, Default)]
+struct TxLossBucket {
+    slot_id: u64,
+    acked_chunks: u32,
+    retransmitted_chunks: u32,
+}
+
+/// Time-windowed sender chunk-loss estimator charging per-chunk ACKs symmetrically with
+/// per-chunk retransmissions and expiring stale buckets automatically after 4 seconds.
+#[derive(Debug, Clone, Copy, Default)]
+struct TxLossWindow {
+    buckets: [TxLossBucket; TX_LOSS_BUCKETS],
+    any_recorded: bool,
+}
+
+impl TxLossWindow {
+    fn bucket_mut(&mut self, now: Timestamp) -> &mut TxLossBucket {
+        let slot_id = now.as_micros() / TX_LOSS_BUCKET_US;
+        let idx = (slot_id as usize) % TX_LOSS_BUCKETS;
+        // `idx < TX_LOSS_BUCKETS` by `%`.
+        let bucket = match idx {
+            0 => &mut self.buckets[0],
+            1 => &mut self.buckets[1],
+            2 => &mut self.buckets[2],
+            _ => &mut self.buckets[3],
+        };
+        if !self.any_recorded || bucket.slot_id != slot_id {
+            bucket.slot_id = slot_id;
+            bucket.acked_chunks = 0;
+            bucket.retransmitted_chunks = 0;
+        }
+        self.any_recorded = true;
+        bucket
+    }
+
+    fn record_acked(&mut self, now: Timestamp, chunks: u32) {
+        if chunks == 0 {
+            return;
+        }
+        let b = self.bucket_mut(now);
+        b.acked_chunks = b.acked_chunks.saturating_add(chunks);
+    }
+
+    fn record_retransmit(&mut self, now: Timestamp) {
+        let b = self.bucket_mut(now);
+        b.retransmitted_chunks = b.retransmitted_chunks.saturating_add(1);
+    }
+
+    fn ppm(&self, now: Timestamp) -> Option<u32> {
+        if !self.any_recorded {
+            return None;
+        }
+        let cur_slot = now.as_micros() / TX_LOSS_BUCKET_US;
+        let mut acked = 0u64;
+        let mut retx = 0u64;
+        for b in &self.buckets {
+            if cur_slot.saturating_sub(b.slot_id) < TX_LOSS_BUCKETS as u64 {
+                acked = acked.saturating_add(u64::from(b.acked_chunks));
+                retx = retx.saturating_add(u64::from(b.retransmitted_chunks));
+            }
+        }
+        let total = acked.saturating_add(retx);
+        if total == 0 {
+            return None;
+        }
+        Some(((retx * 1_000_000) / total).min(1_000_000) as u32)
+    }
+}
+
+/// Fixed 128-sample sliding outcome window for zero-alloc retired sequence loss tracking.
 #[derive(Debug, Clone, Copy, Default)]
 struct LossWindow {
     lost_bits: u128,
@@ -81,21 +155,13 @@ impl LossWindow {
         self.lost_bits = (self.lost_bits << 1) | u128::from(lost);
         self.samples = (self.samples + 1).min(128);
     }
-
-    fn ppm(&self) -> Option<u32> {
-        if self.samples == 0 {
-            return None;
-        }
-        Some(
-            ((u64::from(self.lost_bits.count_ones()) * 1_000_000) / u64::from(self.samples)) as u32,
-        )
-    }
 }
 
 /// Receiver-side sequence gap loss tracker tolerating up to 4-packet reordering before
 /// classifying missing sequence numbers as lost.
 #[derive(Debug, Clone, Copy, Default)]
 struct RxSeqLossTracker {
+    first_seq: u64,
     highest_seq: u64,
     /// Bit `k` (`0..64`) is set iff `highest_seq - k` was observed.
     seen_mask: u64,
@@ -110,16 +176,16 @@ impl RxSeqLossTracker {
             return;
         }
         if self.highest_seq == 0 {
+            self.first_seq = seq;
             self.highest_seq = seq;
             self.seen_mask = 1;
             return;
         }
         if seq > self.highest_seq {
             let advance = seq - self.highest_seq;
+            let prev_span = (self.highest_seq - self.first_seq + 1).min(64) as u32;
             if advance >= 64 {
-                // Flush the previous window into retired outcomes, capping giant skips to 128.
-                let flush_count = self.highest_seq.min(64) as u32;
-                for bit in (0..flush_count).rev() {
+                for bit in (0..prev_span).rev() {
                     self.retired.record(((self.seen_mask >> bit) & 1) == 0);
                 }
                 let gap = (advance - 64).min(128);
@@ -130,10 +196,9 @@ impl RxSeqLossTracker {
                 self.seen_mask = 1;
             } else {
                 let shift = advance as u32;
-                let prev_valid = self.highest_seq.min(64) as u32;
-                if prev_valid + shift > 64 {
-                    let retire_n = (prev_valid + shift) - 64;
-                    let start_bit = prev_valid.saturating_sub(1);
+                if prev_span + shift > 64 {
+                    let retire_n = (prev_span + shift) - 64;
+                    let start_bit = prev_span.saturating_sub(1);
                     for i in 0..retire_n {
                         let bit = start_bit.saturating_sub(i);
                         self.retired.record(((self.seen_mask >> bit) & 1) == 0);
@@ -142,7 +207,7 @@ impl RxSeqLossTracker {
                 self.seen_mask = (self.seen_mask << shift) | 1;
                 self.highest_seq = seq;
             }
-        } else {
+        } else if seq >= self.first_seq {
             let delta = self.highest_seq - seq;
             if delta < 64 {
                 self.seen_mask |= 1u64 << (delta as u32);
@@ -157,7 +222,7 @@ impl RxSeqLossTracker {
         // Combine retired outcomes with settled in-window packets older than REORDER_SLACK.
         let mut lost = u64::from(self.retired.lost_bits.count_ones());
         let mut total = u64::from(self.retired.samples);
-        let in_window = self.highest_seq.min(64) as u32;
+        let in_window = (self.highest_seq - self.first_seq + 1).min(64) as u32;
         if in_window > Self::REORDER_SLACK {
             let settled = in_window - Self::REORDER_SLACK;
             for bit in Self::REORDER_SLACK..in_window {
@@ -187,7 +252,7 @@ pub(crate) struct UdpCongestionControl {
     delay: DelayRateController,
     goodput: GoodputWindow,
     path: BlackholeMtuDetector,
-    tx_loss: LossWindow,
+    tx_loss: TxLossWindow,
     rx_loss: RxSeqLossTracker,
 }
 #[derive(Debug, Clone)]
@@ -266,7 +331,7 @@ impl UdpCongestionControl {
                 blackhole_failing_wire_bytes: None,
                 last_blackhole_rto_at: None,
             },
-            tx_loss: LossWindow::default(),
+            tx_loss: TxLossWindow::default(),
             rx_loss: RxSeqLossTracker::default(),
         }
     }
@@ -317,14 +382,15 @@ impl UdpCongestionControl {
         &mut self,
         now: Timestamp,
         acked_bytes: usize,
+        acked_chunks: u32,
         max_acked_wire_bytes: usize,
     ) {
-        if acked_bytes == 0 {
+        if acked_bytes == 0 && acked_chunks == 0 {
             return;
         }
         self.path.on_ack(max_acked_wire_bytes);
         self.goodput.record(now, acked_bytes);
-        self.tx_loss.record(false);
+        self.tx_loss.record_acked(now, acked_chunks);
     }
     pub(crate) fn on_rtt_sample(&mut self, now: Timestamp, sample: u64, srtt: u64, backlog: bool) {
         self.delay.on_rtt_sample(
@@ -351,7 +417,7 @@ impl UdpCongestionControl {
         last_tx_wire_bytes: usize,
         chunk_first_sent_at: Timestamp,
     ) -> Option<usize> {
-        self.tx_loss.record(true);
+        self.tx_loss.record_retransmit(now);
         if self.config.enabled {
             self.delay
                 .apply_backoff(now, srtt_us.unwrap_or(MIN_BACKOFF_US), self.config);
@@ -395,12 +461,12 @@ impl UdpCongestionControl {
     pub(crate) fn acked_bandwidth_bps(&self, now: Timestamp) -> Option<u64> {
         self.goodput.acked_bandwidth_bps(now)
     }
-    /// Rolling packet loss estimate in parts-per-million combining sender retransmits and
-    /// receiver sequence gaps.
+    /// Rolling packet loss estimate in parts-per-million combining time-windowed sender reliable
+    /// chunk retransmits and receiver sequence gaps.
     #[inline]
     #[must_use]
-    pub(crate) fn packet_loss_ppm(&self) -> Option<u32> {
-        match (self.tx_loss.ppm(), self.rx_loss.ppm()) {
+    pub(crate) fn packet_loss_ppm(&self, now: Timestamp) -> Option<u32> {
+        match (self.tx_loss.ppm(now), self.rx_loss.ppm()) {
             (Some(a), Some(b)) => Some(a.max(b)),
             (Some(a), None) | (None, Some(a)) => Some(a),
             (None, None) => None,
@@ -694,9 +760,9 @@ mod tests {
                 .is_none()
             );
         }
-        cc.on_reliable_acked(Timestamp::from_millis(201), 500, 999);
+        cc.on_reliable_acked(Timestamp::from_millis(201), 500, 1, 999);
         assert_eq!(cc.path.consecutive_large_rtos, 2);
-        cc.on_reliable_acked(Timestamp::from_millis(202), 500, 1000);
+        cc.on_reliable_acked(Timestamp::from_millis(202), 500, 1, 1000);
         assert_eq!(cc.path.consecutive_large_rtos, 0);
         assert_eq!(cc.path.blackhole_failing_wire_bytes, None);
     }
@@ -773,7 +839,7 @@ mod tests {
         // 10 KiB confirmed in each 125ms bucket for 1 second => 80 KiB/s = 655_360 bps.
         for i in 0u64..8 {
             let t = Timestamp::from_micros(i * ACK_BUCKET_US + 10_000);
-            cc.on_reliable_acked(t, 10 * 1024, 1024);
+            cc.on_reliable_acked(t, 10 * 1024, 10, 1024);
         }
         let bps = cc.acked_bandwidth_bps(Timestamp::from_micros(7 * ACK_BUCKET_US + 50_000));
         assert_eq!(bps, Some(80 * 1024 * 8));

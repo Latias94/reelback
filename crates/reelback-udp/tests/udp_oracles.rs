@@ -513,12 +513,17 @@ fn three_lane_isolation_kcp_fast_retransmit_and_lazy_bulk_recovery() {
         .expect("server connected");
     let caps = client.capabilities().unwrap();
     assert_eq!(caps.unreliable, UnreliableCapability::Datagram);
-    assert_eq!(caps.reliability_owner[0], ReliabilityOwner::None);
     assert_eq!(
         caps.reliability_owner,
-        reelback_core::TransportCapabilities::software_reliable_owners()
+        [
+            ReliabilityOwner::None,
+            ReliabilityOwner::None,
+            ReliabilityOwner::Software,
+            ReliabilityOwner::Software,
+            ReliabilityOwner::Software,
+            ReliabilityOwner::Software,
+        ]
     );
-    assert_eq!(caps.reliability_owner[2], ReliabilityOwner::Software);
     assert!(caps.obeys_zero_double_arq());
     assert!(caps.encrypted);
 
@@ -574,8 +579,9 @@ fn three_lane_isolation_kcp_fast_retransmit_and_lazy_bulk_recovery() {
         for ev in &sev {
             if let TransportEvent::Message(msg) = ev {
                 match msg.lane {
-                    Lane::UnreliableLatest | Lane::UnreliableFast => {
-                        received_fast.push(msg.payload.to_vec())
+                    Lane::UnreliableFast => received_fast.push(msg.payload.to_vec()),
+                    Lane::UnreliableLatest => {
+                        panic!("expired UnreliableLatest snapshot must never be delivered")
                     }
                     Lane::ReliableBulk => received_bulk.push(msg.payload.to_vec()),
                     Lane::ReliableOrderedGameplay | Lane::ReliableUnordered => {

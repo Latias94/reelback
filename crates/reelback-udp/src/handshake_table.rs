@@ -56,12 +56,16 @@ impl PendingEntry {
 }
 
 // Port-independent key, including the IPv6 scope for link-local peers.
-fn host(addr: UdpPeerAddr) -> UdpPeerAddr {
+pub(super) fn host_key(addr: UdpPeerAddr) -> UdpPeerAddr {
     match addr {
         UdpPeerAddr::V4(ip, _) => UdpPeerAddr::V4(ip, 0),
         UdpPeerAddr::V6(ip, _, scope) => UdpPeerAddr::V6(ip, 0, scope),
         virtual_addr => virtual_addr,
     }
+}
+
+fn host(addr: UdpPeerAddr) -> UdpPeerAddr {
+    host_key(addr)
 }
 
 type AgeIndex = BTreeSet<(Timestamp, u64)>;
@@ -140,6 +144,12 @@ impl PendingHandshakeTable {
     }
     pub(super) fn count(&self) -> usize {
         self.awaiting_count
+    }
+    pub(super) fn host_count(&self, addr: UdpPeerAddr) -> usize {
+        self.by_host.get(addr).map_or(0, BTreeSet::len)
+    }
+    pub(super) const fn per_host_limit(&self) -> usize {
+        self.per_host
     }
     pub(super) fn contains(&self, id: u64) -> bool {
         self.pending_accepts.contains_key(&id)
@@ -334,12 +344,34 @@ impl PendingHandshakeTable {
         now: Timestamp,
         out: &mut OutboundDatagrams,
     ) {
-        let data_keys = pending.data_keys;
-        let data_conn_id = data_keys.conn_id();
         let [lo, hi] = code.to_le_bytes();
         let mut pt = [crate::wire::INNER_AUTH_REJECT, lo, hi];
+        self.send_cached_reject(to, pending, &mut pt, now, out);
+    }
+
+    pub(super) fn reject_full(
+        &mut self,
+        to: UdpPeerAddr,
+        pending: PendingAccept,
+        now: Timestamp,
+        out: &mut OutboundDatagrams,
+    ) {
+        let mut pt = [crate::wire::INNER_SERVER_FULL];
+        self.send_cached_reject(to, pending, &mut pt, now, out);
+    }
+
+    fn send_cached_reject(
+        &mut self,
+        to: UdpPeerAddr,
+        pending: PendingAccept,
+        pt: &mut [u8],
+        now: Timestamp,
+        out: &mut OutboundDatagrams,
+    ) {
+        let data_keys = pending.data_keys;
+        let data_conn_id = data_keys.conn_id();
         if let Some(packet) =
-            encrypt_small_data_packet(&data_keys, DataDirection::ServerToClient, 1, &mut pt)
+            encrypt_small_data_packet(&data_keys, DataDirection::ServerToClient, 1, pt)
         {
             out.push_back(UdpDatagram {
                 peer: to,
