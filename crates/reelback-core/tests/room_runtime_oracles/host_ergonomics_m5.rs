@@ -523,7 +523,7 @@ fn prediction_deadband_decay_rollback_and_teleport_are_render_only() {
 
 #[test]
 fn batch_interpolation_skips_missing_tracks_and_reuses_output() {
-    let (_, mut client) = rooms(SchemaTable::new(), 1200);
+    let mut client = reelback_core::ClientPresentation::new(Default::default());
     let keys = [entity(2, 0), entity(3, 0), entity(1, 0)];
     for key in [keys[0], keys[2]] {
         for tick in 1..=2 {
@@ -691,4 +691,53 @@ fn compact_exhaustion_retires_all_generations_and_uses_full_key() {
     assert!(summary.bytes_written > 0);
     assert_eq!(buf[0], WIRE_TAG_STATE_BATCH_COMPACT);
     assert_ne!(buf[STATE_BATCH_HEADER_BYTES + 2] & 0x80, 0);
+}
+
+#[test]
+fn standalone_view_tracks_poll_with_lifecycle() {
+    let (mut server, mut client) = rooms(SchemaTable::new(), 1200);
+    let mut view = reelback_core::ClientPresentation::new(Default::default());
+    let a = entity(1, 0);
+    let b = entity(2, 0);
+    for key in [a, b] {
+        view.interpolation_mut()
+            .push_sample(key, Default::default());
+        view.smoother_mut(key).visual_offset = [1.; 3];
+    }
+    let _ = view.advance_render_time(0, CompletedTick(10), 0, 0, 1000);
+    let _ = broadcast(
+        &mut server,
+        &mut client,
+        1,
+        &[(a, ViewMask::PUBLIC), (b, ViewMask::PUBLIC)],
+        &[],
+    );
+    server.despawn_entity(a);
+    let now = Timestamp::from_millis(32);
+    server
+        .broadcast_tick(
+            CompletedTick(2),
+            now,
+            |_, _, visible, _| visible.push((b, ViewMask::PUBLIC)),
+            &mut NoopTelemetrySink,
+        )
+        .unwrap();
+    let _ = client.poll_with(now, PollBudget::default(), |event| {
+        view.on_client_event(&event)
+    });
+    assert!(view.smoother(a).is_none());
+    assert!(view.smoother(b).is_some());
+    assert_eq!(view.interpolation().entity_count(), 1);
+    let sid = server.in_game_peers().next().unwrap().0;
+    assert!(server.disconnect_peer(sid, DisconnectReason::LocalClose(12)));
+    let _ = client.poll_with(now, PollBudget::default(), |event| {
+        view.on_client_event(&event)
+    });
+    assert!(view.smoother(b).is_none());
+    assert_eq!(view.interpolation().entity_count(), 0);
+    assert!(
+        view.render_clock_mut()
+            .advance_render_time(now, core::num::NonZeroU64::MIN)
+            .is_none()
+    );
 }

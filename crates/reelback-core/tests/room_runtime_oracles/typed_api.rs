@@ -308,12 +308,10 @@ fn host_ergonomics_typed_replicate_app_messages_peer_control_and_clock_dilation(
         &mut c_evs,
     );
     assert!(client.recommended_render_tick().is_some());
+    let mut presentation = reelback_core::ClientPresentation::new(Default::default());
     assert!(
-        client
-            .advance_render_time(
-                Timestamp::from_millis(401),
-                std::num::NonZeroU64::new(16_667).unwrap()
-            )
+        presentation
+            .advance_from_room(&client, 1000, 16_667)
             .is_some()
     );
     assert!(client.recommended_input_lead_ticks(16_667) >= 2);

@@ -2145,3 +2145,6 @@ fn sender_only_recovery_preserves_unacknowledged_frames() {
 
 #[path = "arena_and_replay_oracles/timing.rs"]
 mod timing;
+
+#[path = "arena_and_replay_oracles/streaming.rs"]
+mod streaming;

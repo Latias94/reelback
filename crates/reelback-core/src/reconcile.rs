@@ -1,4 +1,5 @@
 //! Mode B prediction, reconciliation and presentation.
+use crate::interp::{nlerp_shortest_path, normalize_quat_or_identity};
 use crate::{CompletedTick, SessionConfigError, math::sqrt_f64};
 
 /// Mode B three-zone reconciliation thresholds (ADR-0004).
@@ -112,6 +113,12 @@ pub fn classify_reconcile_zone(
 pub struct PresentationSmoother {
     /// Remaining visual offset `[dx, dy, dz]` applied purely to render transforms.
     pub visual_offset: [f32; 3],
+    /// World-space rotation residual, XYZW, applied on the left.
+    pub visual_rot_offset: [f32; 4],
+    /// Maximum smoothed turn in radians.
+    pub rot_snap_rad: f32,
+    /// Half-life for post-replay pose decay, in seconds.
+    pub half_life_s: f32,
     /// Base decay rate per second (`1/s`).
     pub base_decay_rate: f32,
     /// Extra multiplier applied along the entity's velocity direction (`>= 1.0`).
@@ -126,6 +133,9 @@ impl Default for PresentationSmoother {
     fn default() -> Self {
         Self {
             visual_offset: [0.0; 3],
+            visual_rot_offset: IDENTITY,
+            rot_snap_rad: 1.5,
+            half_life_s: core::f32::consts::LN_2 / 12.,
             base_decay_rate: 12.0,
             directional_decay_multiplier: 1.75,
             snap_floor_m: 0.002,
@@ -134,7 +144,99 @@ impl Default for PresentationSmoother {
     }
 }
 
+const IDENTITY: [f32; 4] = [0., 0., 0., 1.];
+fn quat_mul([x, y, z, w]: [f32; 4], [a, b, c, d]: [f32; 4]) -> [f32; 4] {
+    normalize_quat_or_identity([
+        w * a + x * d + y * c - z * b,
+        w * b - x * c + y * d + z * a,
+        w * c + x * b - y * a + z * d,
+        w * d - x * a - y * b - z * c,
+    ])
+    .map(flush_small)
+}
+fn flush_small(x: f32) -> f32 {
+    if x.is_normal() { x } else { 0. }
+}
+// Split 2^-t into an exact power of two and a polynomial on [-ln(2), 0].
+fn decay_factor(dt: f32, half_life: f32) -> f32 {
+    if !half_life.is_finite() || half_life <= 0. {
+        return 0.;
+    }
+    let t = dt / half_life;
+    if t >= 126. {
+        return 0.;
+    }
+    let n = t as u32;
+    let x = -f64::from(t - n as f32) * core::f64::consts::LN_2;
+    let mut exp = 1.;
+    for k in (1..=10).rev() {
+        exp = 1. + exp * x / f64::from(k);
+    }
+    f32::from_bits((127 - n) << 23) * exp as f32
+}
 impl PresentationSmoother {
+    /// Preserve the pre-replay rendered pose across a correction to the live world.
+    pub fn on_post_replay_jump(
+        &mut self,
+        pre_replay_pos: [f64; 3],
+        pre_replay_rot: [f32; 4],
+        post_replay_pos: [f64; 3],
+        post_replay_rot: [f32; 4],
+    ) {
+        let (rendered, rot) = self.apply_to_pose(pre_replay_pos, pre_replay_rot);
+        self.visual_offset = [0.; 3];
+        self.on_simulation_correction(difference(rendered, post_replay_pos).map(|v| v as f32));
+        self.visual_offset = self.visual_offset.map(flush_small);
+        let [x, y, z, w] = normalize_quat_or_identity(post_replay_rot);
+        let mut err = quat_mul(rot, [-x, -y, -z, w]);
+        let [_, _, _, real] = err;
+        if real < 0. {
+            err = err.map(|v| -v);
+        }
+        self.visual_rot_offset = if rotation_distance(err, IDENTITY) <= self.rot_snap_rad
+            && pre_replay_rot
+                .iter()
+                .chain(&post_replay_rot)
+                .all(|v| v.is_finite())
+        {
+            err
+        } else {
+            IDENTITY
+        };
+    }
+    /// Apply the residual to a simulation pose without changing the simulation.
+    #[must_use]
+    pub fn apply_to_pose(&self, mut sim_pos: [f64; 3], sim_rot: [f32; 4]) -> ([f64; 3], [f32; 4]) {
+        for (v, offset) in sim_pos.iter_mut().zip(self.visual_offset) {
+            *v += f64::from(flush_small(offset));
+        }
+        (
+            sim_pos,
+            quat_mul(self.visual_rot_offset, normalize_quat_or_identity(sim_rot)),
+        )
+    }
+    fn decay_rotation(&mut self, factor: f32) {
+        let q = nlerp_shortest_path(IDENTITY, self.visual_rot_offset, factor).map(flush_small);
+        let [x, y, z, _] = q;
+        self.visual_rot_offset = if x * x + y * y + z * z < 1e-14 {
+            IDENTITY
+        } else {
+            q
+        };
+    }
+    /// Exponentially decay translation and shortest-path NLERP the rotation toward identity.
+    pub fn advance(&mut self, dt_s: f32) {
+        if !dt_s.is_finite() || dt_s <= 0. {
+            return;
+        }
+        let factor = decay_factor(dt_s, self.half_life_s);
+        self.decay_rotation(factor);
+        self.visual_offset = self.visual_offset.map(|v| flush_small(v * factor));
+        if dot3(self.visual_offset, self.visual_offset) <= self.snap_floor_m * self.snap_floor_m {
+            self.visual_offset = [0.; 3];
+        }
+    }
+
     /// Accumulates a simulation correction delta (`old_sim_pos - new_sim_pos`) into render space.
     pub fn on_simulation_correction(&mut self, correction_delta: [f32; 3]) {
         if !correction_delta[0].is_finite()
@@ -158,6 +260,7 @@ impl PresentationSmoother {
         if !dt_secs.is_finite() || dt_secs <= 0.0 {
             return;
         }
+        self.decay_rotation(decay_factor(dt_secs, self.half_life_s));
         let err_sq = dot3(self.visual_offset, self.visual_offset);
         if !err_sq.is_finite() || err_sq <= self.snap_floor_m * self.snap_floor_m {
             self.visual_offset = [0.0; 3];
@@ -300,6 +403,7 @@ pub struct PredictedEntityController {
     thresholds: ReconcileThresholds,
     smoother: PresentationSmoother,
     last_authoritative_tick: Option<CompletedTick>,
+    pre_replay: Option<PredictedPose>,
 }
 
 impl PredictedEntityController {
@@ -312,6 +416,7 @@ impl PredictedEntityController {
     ) -> Self {
         let mut smoother = PresentationSmoother::default();
         if half_life_s.is_finite() && half_life_s > 0.0 {
+            smoother.half_life_s = half_life_s;
             smoother.base_decay_rate = core::f32::consts::LN_2 / half_life_s;
         }
         if max_snap_distance_m.is_finite() && max_snap_distance_m >= 0.0 {
@@ -321,6 +426,7 @@ impl PredictedEntityController {
             thresholds,
             smoother,
             last_authoritative_tick: None,
+            pre_replay: None,
         }
     }
 
@@ -389,7 +495,8 @@ impl PredictedEntityController {
         if matches!(
             zone,
             ReconcileZone::SoftReconcile | ReconcileZone::HardRollback
-        ) {
+        ) && self.pre_replay.is_none()
+        {
             self.smoother.on_simulation_correction(delta);
         }
         CorrectionOutcome::Applied(PredictedCorrectionResult {
@@ -399,6 +506,28 @@ impl PredictedEntityController {
         })
     }
 
+    /// Capture the live simulation pose before applying a correction and replaying.
+    /// While pending, correction commits skip the historical translation approximation.
+    pub fn begin_replay_smoothing(&mut self, pose: PredictedPose) {
+        self.pre_replay = Some(pose);
+    }
+    /// Discard the pending pose when the host transaction aborts.
+    pub fn cancel_replay_smoothing(&mut self) {
+        self.pre_replay = None;
+    }
+    /// Measure the actual jump after replay. Returns false if no capture is pending.
+    pub fn finish_replay_smoothing(&mut self, pose: PredictedPose) -> bool {
+        let Some(pre) = self.pre_replay.take() else {
+            return false;
+        };
+        self.smoother.on_post_replay_jump(
+            pre.position_m,
+            pre.rotation_xyzw,
+            pose.position_m,
+            pose.rotation_xyzw,
+        );
+        true
+    }
     /// Returns the tick of the most recently evaluated authoritative pose.
     #[must_use]
     pub const fn last_authoritative_tick(&self) -> Option<CompletedTick> {

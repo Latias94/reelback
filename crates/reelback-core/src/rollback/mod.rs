@@ -6,6 +6,8 @@ mod input_queue;
 mod prefix_log;
 mod ring;
 mod session;
+mod spectator;
+pub use spectator::{SpectatorAdvanceOutcome, SpectatorConfig, SpectatorError, SpectatorSession};
 
 use alloc::vec::Vec;
 use core::fmt;
@@ -14,13 +16,14 @@ use crate::diagnostics::{DesyncReport, StageDigestEntry};
 use crate::identity::{EntityKey, PeerId, ScopeId};
 use crate::timeline::{BeforeFrame, CompletedTick};
 
-pub use input_queue::{InputPredictor, InputQueue, RepeatLastInputPredictor};
+pub use input_queue::{InputPredictor, InputQueue, PredictionContext, RepeatLastInputPredictor};
 pub use prefix_log::{
     AuthoritativeEffects, ChecksumBasis, ConfirmedEffectQueue, SettledPrefixEntry, SettledPrefixLog,
 };
 pub use ring::SnapshotRing;
 pub use session::{
     AdvanceOutcome, AuthoritativeSession, DeterministicSession, ReconcileOutcome, RollbackConfig,
+    SettledFrame,
 };
 
 /// Agreed input for a retired player's entire suffix.

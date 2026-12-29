@@ -249,6 +249,16 @@ where
         &self.session
     }
 
+    /// Consume the room's committed input stream without giving up the live session.
+    pub fn drain_settled_frames(&mut self) -> impl Iterator<Item = crate::SettledFrame<I>> + '_ {
+        self.session.drain_settled_frames()
+    }
+
+    /// Set the maximum number of unread committed frames. Zero disables capture.
+    pub fn set_settled_frame_capacity(&mut self, capacity: usize) {
+        self.session.set_settled_frame_capacity(capacity);
+    }
+
     /// Exports the confirmed boundary while preserving the live speculative world.
     pub fn export_portable_checkpoint<B, Err>(
         &mut self,
@@ -1325,22 +1335,78 @@ where
         }
     }
 
+    /// Compare environment digests once at startup or join, outside the digest packet stream.
+    pub fn verify_environment_parity<B: crate::DeterminismDiagnostics>(
+        &self,
+        backend: &B,
+        expected_parity: [u8; 32],
+    ) -> Result<(), crate::ParityMismatch> {
+        let actual = backend.parity_digest();
+        if actual == expected_parity {
+            Ok(())
+        } else {
+            Err(crate::ParityMismatch {
+                expected: expected_parity,
+                actual,
+            })
+        }
+    }
+    /// Retained diagnostics for a successful live or replay step.
+    pub fn stage_digests_at(&self, tick: CompletedTick) -> Option<&[crate::StageDigestEntry]> {
+        self.steps
+            .iter()
+            .find(|s| s.tick == tick)
+            .map(|s| s.stages.as_slice())
+    }
+    fn record_step(
+        steps: &mut VecDeque<DiagnosticStep>,
+        tick: CompletedTick,
+        entries: Option<&[crate::StageDigestEntry]>,
+    ) {
+        if let Some(entries) = entries
+            && entries.len() <= MAX_STAGES
+        {
+            if steps.len() >= 64 {
+                steps.pop_front();
+            }
+            steps.push_back(DiagnosticStep {
+                tick,
+                stages: entries.to_vec(),
+            });
+        }
+    }
     /// Reconcile inbound corrections without sending or advancing live time.
     pub fn reconcile_pending<B: RollbackBackend<Snapshot = S, Input = I, Effect = E>>(
         &mut self,
         backend: &mut B,
+    ) -> Result<ReconcileOutcome, ArenaRoomError<B::Error>> {
+        self.reconcile_with_stages(backend, |_| None)
+    }
+    fn reconcile_with_stages<B: RollbackBackend<Snapshot = S, Input = I, Effect = E>>(
+        &mut self,
+        backend: &mut B,
+        stages: impl Fn(&B) -> Option<&[crate::StageDigestEntry]>,
     ) -> Result<ReconcileOutcome, ArenaRoomError<B::Error>> {
         self.check_running()?;
         if self.needs_backfill {
             self.ensure_binding_history()?;
         }
         self.retry_future();
-        if let Some(bad) = self.session.pending_rollback_frame() {
+        let pending = self.session.pending_rollback_frame();
+        let mut staged = VecDeque::new();
+        let outcome = self
+            .session
+            .reconcile_observed(backend, &self.predictor, &mut self.telemetry, |tick, b| {
+                Self::record_step(&mut staged, tick, stages(b));
+            })
+            .map_err(ArenaRoomError::RollbackAborted)?;
+        if let Some(bad) = pending {
             self.steps.retain(|s| s.tick.get() < bad.get());
+            let excess = (self.steps.len() + staged.len()).saturating_sub(64);
+            self.steps.drain(..excess);
+            self.steps.append(&mut staged);
         }
-        self.session
-            .execute_reconcile(backend, &self.predictor, &mut self.telemetry)
-            .map_err(ArenaRoomError::RollbackAborted)
+        Ok(outcome)
     }
     /// Freeze the current delay-adjusted input without sending. Retries reuse the first value.
     pub fn submit_local_input(&mut self, input: I) -> Result<BeforeFrame, ArenaRoomError> {
@@ -1398,11 +1464,11 @@ where
         backend: &mut B,
         input: I,
         now: Timestamp,
-        stages: impl FnOnce(&B) -> Option<&[crate::StageDigestEntry]>,
+        stages: impl Fn(&B) -> Option<&[crate::StageDigestEntry]>,
     ) -> Result<AdvanceOutcome, ArenaRoomError<B::Error>> {
         self.frame_time = now;
         let result = (|| {
-            let reconciled = self.reconcile_pending(backend)?;
+            let reconciled = self.reconcile_with_stages(backend, &stages)?;
             self.stage_local(input)?;
             self.send_inputs()?;
             let outcome = self.finish_step(backend, reconciled)?;
@@ -1411,16 +1477,8 @@ where
                 digest: Some(_),
                 ..
             } = outcome
-                && let Some(entries) = stages(backend)
-                && entries.len() <= MAX_STAGES
             {
-                if self.steps.len() >= 64 {
-                    self.steps.pop_front();
-                }
-                self.steps.push_back(DiagnosticStep {
-                    tick: stepped_frame.after_step(),
-                    stages: entries.to_vec(),
-                });
+                Self::record_step(&mut self.steps, stepped_frame.after_step(), stages(backend));
             }
             self.send_digest();
             Ok(outcome)

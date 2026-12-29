@@ -7,17 +7,32 @@ use crate::transport::FastAckMessage;
 
 use super::{InsertInputOutcome, MissingConfirmedInput, PlayerDisposition, ReplacementInput};
 
+/// Causal input history available to a prediction strategy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PredictionContext {
+    /// Player slot.
+    pub player: usize,
+    /// Frame requiring prediction.
+    pub target_frame: BeforeFrame,
+    /// Source of the supplied input, including a pruned predecessor.
+    pub last_confirmed_frame: Option<BeforeFrame>,
+}
+impl PredictionContext {
+    /// Distance from the last confirmation, counting from frame zero if absent.
+    #[must_use]
+    pub const fn missing_ticks(&self) -> u64 {
+        match self.last_confirmed_frame {
+            Some(last) => self.target_frame.get().saturating_sub(last.get()),
+            None => self.target_frame.get().saturating_add(1),
+        }
+    }
+}
+
 /// Deterministic input prediction strategy used when remote inputs have not arrived yet.
 pub trait InputPredictor<I> {
     /// Produces a predicted input for `(player, frame)` given the latest confirmed input strictly
     /// before `frame` (if any).
-    fn predict(
-        &self,
-        player: usize,
-        frame: BeforeFrame,
-        last_confirmed: Option<&I>,
-        default_input: &I,
-    ) -> I;
+    fn predict(&self, ctx: PredictionContext, last_confirmed: Option<&I>, default_input: &I) -> I;
 }
 
 /// Standard Mode A predictor repeating the player's last confirmed input strictly before `frame`.
@@ -25,13 +40,7 @@ pub trait InputPredictor<I> {
 pub struct RepeatLastInputPredictor;
 
 impl<I: Clone> InputPredictor<I> for RepeatLastInputPredictor {
-    fn predict(
-        &self,
-        _player: usize,
-        _frame: BeforeFrame,
-        last_confirmed: Option<&I>,
-        default_input: &I,
-    ) -> I {
+    fn predict(&self, _ctx: PredictionContext, last_confirmed: Option<&I>, default_input: &I) -> I {
         last_confirmed
             .cloned()
             .unwrap_or_else(|| default_input.clone())
@@ -133,6 +142,24 @@ impl<I: Clone + PartialEq> InputQueue<I> {
         self.confirmed.get(frame.get())
     }
 
+    // A Mode B cut can settle predictions made by a custom predictor.
+    pub(super) fn settled_input<'a>(&'a self, frame: BeforeFrame, default: &'a I) -> Option<&'a I> {
+        if let PlayerDisposition::Retired {
+            effective_frame,
+            replacement,
+        } = &self.disposition
+            && frame >= *effective_frame
+        {
+            return match replacement {
+                ReplacementInput::Fixed(v) => Some(v),
+                ReplacementInput::RepeatLast => self.repeat_value.as_ref(),
+                ReplacementInput::DefaultInput => Some(default),
+            };
+        }
+        self.get_confirmed(frame)
+            .or_else(|| self.predicted_used.get(frame.get()))
+    }
+
     fn in_window(&self, frame: BeforeFrame) -> bool {
         frame >= self.floor_frame
             && frame.get()
@@ -210,13 +237,20 @@ impl<I: Clone + PartialEq> InputQueue<I> {
         // Strictly causal predecessor: ONLY consider confirmed inputs at `< frame`.
         let pred_source = (self.floor_frame.get()..frame.get())
             .rev()
-            .find_map(|k| self.confirmed.get(k))
+            .find_map(|k| self.confirmed.get(k).map(|v| (BeforeFrame(k), v)))
             .or_else(|| {
                 self.evicted_predecessor
                     .as_ref()
-                    .and_then(|(f, v)| if *f < frame { Some(v) } else { None })
+                    .filter(|(f, _)| *f < frame)
+                    .map(|(f, v)| (*f, v))
             });
-        let predicted = predictor.predict(player, frame, pred_source, default_input);
+        let (last_confirmed_frame, last) = pred_source.unzip();
+        let ctx = PredictionContext {
+            player,
+            target_frame: frame,
+            last_confirmed_frame,
+        };
+        let predicted = predictor.predict(ctx, last, default_input);
         Ok((predicted.clone(), Some(predicted)))
     }
 

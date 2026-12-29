@@ -255,3 +255,18 @@ impl TelemetrySink for NetDbgBitProfiler {
         }
     }
 }
+
+/// Environment digests differed during startup or join.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ParityMismatch {
+    /// Digest agreed by the match participants.
+    pub expected: [u8; 32],
+    /// Digest reported by the local backend.
+    pub actual: [u8; 32],
+}
+impl core::fmt::Display for ParityMismatch {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("determinism environment mismatch")
+    }
+}
+impl core::error::Error for ParityMismatch {}
