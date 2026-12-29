@@ -396,7 +396,8 @@ impl ConfirmationCutEntry {
         let schema = schemas
             .get(self.component)
             .ok_or(reelback_wire::DecodeError::SchemaMismatch)?;
-        self.projection().decode(component, schema)
+        reelback_wire::ComponentProjection::from_schema(schema, self.view, &self.words)
+            .decode(component, schema)
     }
 }
 
@@ -727,7 +728,7 @@ impl<W: AsRef<[u32]>, B> ClientEvent<W, B> {
                     return Some(Err(reelback_wire::DecodeError::SchemaMismatch));
                 };
                 Some(
-                    reelback_wire::ComponentProjection::new(*comp_id, *view, words.as_ref())
+                    reelback_wire::ComponentProjection::from_schema(schema, *view, words.as_ref())
                         .decode(component, schema)
                         .map(|value| (*entity, *tick, *view, value)),
                 )

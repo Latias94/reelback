@@ -645,19 +645,20 @@ impl<D: ClientTransport> ClientRoom<D> {
         };
         let view = ring.view_at(rev).ok_or(DecodeError::SchemaMismatch)?;
         let schema = self.schemas.get(id).ok_or(DecodeError::SchemaMismatch)?;
-        reelback_wire::ComponentProjection::new(id, view, words)
+        reelback_wire::ComponentProjection::from_schema(schema, view, words)
             .decode(component, schema)
             .map(Some)
     }
 
     /// Borrows the latest materialized [`reelback_wire::ComponentProjection`] for
-    /// `(entity, component)`, if present.
+    /// `(entity, component)`, bound to its registered schema fingerprint, if present.
     #[must_use]
     pub fn latest_projection(
         &self,
         entity: EntityKey,
         component: ComponentId,
     ) -> Option<reelback_wire::ComponentProjection<'_>> {
+        let schema = self.schemas.get(component)?;
         let ring = self
             .scope
             .components
@@ -666,13 +667,14 @@ impl<D: ClientTransport> ClientRoom<D> {
             .as_ref()?;
         let words = ring.latest_words()?;
         let view = ring.view_at(None)?;
-        Some(reelback_wire::ComponentProjection::new(
-            component, view, words,
+        Some(reelback_wire::ComponentProjection::from_schema(
+            schema, view, words,
         ))
     }
 
     /// Borrows the materialized [`reelback_wire::ComponentProjection`] at `rev` for
-    /// `(entity, component)`, if still retained in the client baseline ring.
+    /// `(entity, component)`, bound to its registered schema fingerprint, if still retained in the
+    /// client baseline ring.
     #[must_use]
     pub fn projection_at_rev(
         &self,
@@ -680,6 +682,7 @@ impl<D: ClientTransport> ClientRoom<D> {
         component: ComponentId,
         rev: u64,
     ) -> Option<reelback_wire::ComponentProjection<'_>> {
+        let schema = self.schemas.get(component)?;
         let ring = self
             .scope
             .components
@@ -688,8 +691,8 @@ impl<D: ClientTransport> ClientRoom<D> {
             .as_ref()?;
         let words = ring.lookup_rev(rev)?;
         let view = ring.view_at(Some(rev))?;
-        Some(reelback_wire::ComponentProjection::new(
-            component, view, words,
+        Some(reelback_wire::ComponentProjection::from_schema(
+            schema, view, words,
         ))
     }
     /// Applies ONLY the fields visible under `view` from materialized revision `rev` onto `target`,
@@ -718,7 +721,8 @@ impl<D: ClientTransport> ClientRoom<D> {
         if schema.fields_for_view(view) & !schema.fields_for_view(available) != 0 {
             return Err(DecodeError::SchemaMismatch);
         }
-        reelback_wire::ComponentProjection::new(id, view, words).apply(component, target)?;
+        reelback_wire::ComponentProjection::from_schema(schema, view, words)
+            .apply_with_schema(component, schema, target)?;
         Ok(true)
     }
 
