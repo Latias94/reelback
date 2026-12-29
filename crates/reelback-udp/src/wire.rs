@@ -7,9 +7,9 @@ use reelback_core::Lane;
 
 /// Protocol version nibble encoded into the upper 4 bits of the outer packet tag.
 ///
-/// Version 2 mandates Noise-IKpsk2-style hybrid ephemeral X25519 + PSK key agreement with
-/// zero extra round trips, per-session forward secrecy, and stateless cookie binding to the
-/// client's ephemeral public key.
+/// Version 2 mandates Noise-NKpsk-style hybrid ephemeral X25519 + PSK key agreement with
+/// zero extra round trips, per-session forward secrecy, full 256-bit transcript binding, and
+/// stateless cookie binding to the client's ephemeral public key.
 pub const UDP_PROTOCOL_VERSION: u8 = 2;
 
 /// Packet tag: padded client hello (`>= 128 B`, triggers stateless cookie challenge).

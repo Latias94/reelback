@@ -17,12 +17,10 @@ enum ClientPhase {
         started_at: Timestamp,
         last_sent_at: Timestamp,
         retries: u8,
-        client_nonce: [u8; NONCE_ENTROPY_BYTES],
         client_ephemeral: EphemeralKeypair,
         dh_static: Zeroizing<[u8; X25519_KEY_BYTES]>,
-        cookie_nonce: [u8; NONCE_ENTROPY_BYTES],
         hs_keys: HandshakeKeys,
-        connect_tag: [u8; AEAD_TAG_BYTES],
+        transcript: HandshakeTranscript,
         connect_packet: Vec<u8>,
     },
     Confirming {
@@ -40,9 +38,9 @@ pub struct UdpClientCore {
     session_id: SessionId,
     server_addr: UdpPeerAddr,
     server_public_key: UdpPublicKey,
-    psk: UdpPsk,
+    psk: Option<UdpPsk>,
     entropy: Option<ClientEntropyRng>,
-    auth_payload: Vec<u8>,
+    auth_payload: Option<Zeroizing<Vec<u8>>>,
     config: UdpConfig,
     phase: ClientPhase,
     events: BoundedEventQueue,
@@ -57,7 +55,8 @@ impl UdpClientCore {
     ///
     /// `client_entropy` must be 32 bytes of fresh high-entropy randomness (supplied by OS CSPRNG
     /// in [`crate::UdpClientDriver::connect`], or a deterministic seed in Sans-IO tests). The
-    /// internal PRNG ratchets forward on every attempt and is zeroized upon entering `Connected`.
+    /// internal PRNG ratchets forward on every attempt and all handshake secrets (`psk`,
+    /// `auth_payload`, `entropy`) are scrubbed upon entering `Connected` or `Closed`.
     pub fn new(
         server_addr: UdpPeerAddr,
         server_public_key: UdpPublicKey,
@@ -67,6 +66,7 @@ impl UdpClientCore {
         config: UdpConfig,
         now: Timestamp,
     ) -> Result<Self, WireError> {
+        let auth_payload = Zeroizing::new(auth_payload);
         if auth_payload.len() > MAX_AUTH_PAYLOAD_BYTES {
             return Err(WireError::OutOfBounds);
         }
@@ -93,9 +93,9 @@ impl UdpClientCore {
             session_id,
             server_addr,
             server_public_key,
-            psk,
+            psk: Some(psk),
             entropy: Some(rng),
-            auth_payload,
+            auth_payload: Some(auth_payload),
             events: config.event_queue(1),
             config,
             phase,
@@ -163,19 +163,21 @@ impl UdpClientCore {
             };
             return;
         }
+        let Some(psk) = self.psk.as_ref() else {
+            self.phase = ClientPhase::Closed;
+            return;
+        };
         let client_pk = client_ephemeral.public_key();
-        let hs_keys = HandshakeKeys::derive(
-            &self.psk,
-            &dh_static,
-            ch.epoch,
-            &client_nonce,
-            &ch.server_nonce,
-            &ch.cookie,
-            &client_pk,
-            &self.server_public_key,
-        );
-        let Some((connect_packet, connect_tag)) =
-            self.build_client_connect(&ch, &client_pk, &hs_keys)
+        let ctx = HandshakeContext {
+            epoch: ch.epoch,
+            client_nonce,
+            cookie_nonce: ch.server_nonce,
+            cookie: ch.cookie,
+            client_ephemeral_pk: client_pk,
+            server_static_pk: self.server_public_key,
+        };
+        let hs_keys = HandshakeKeys::derive(psk, &dh_static, &ctx);
+        let Some((connect_packet, transcript)) = self.build_client_connect(&ch, &ctx, &hs_keys)
         else {
             self.phase = ClientPhase::HelloSent {
                 started_at,
@@ -194,12 +196,10 @@ impl UdpClientCore {
             started_at,
             last_sent_at: now,
             retries: 0,
-            client_nonce,
             client_ephemeral,
             dh_static,
-            cookie_nonce: ch.server_nonce,
             hs_keys,
-            connect_tag,
+            transcript,
             connect_packet,
         };
     }
@@ -207,10 +207,11 @@ impl UdpClientCore {
     fn build_client_connect(
         &self,
         ch: &CookieChallenge,
-        client_pk: &UdpPublicKey,
+        ctx: &HandshakeContext,
         hs_keys: &HandshakeKeys,
-    ) -> Option<(Vec<u8>, [u8; AEAD_TAG_BYTES])> {
-        let auth_len = u16::try_from(self.auth_payload.len()).ok()?;
+    ) -> Option<(Vec<u8>, HandshakeTranscript)> {
+        let auth_payload = self.auth_payload.as_ref()?;
+        let auth_len = u16::try_from(auth_payload.len()).ok()?;
         let mut aad = [0u8; CLIENT_CONNECT_HEADER_BYTES];
         aad[0] = TAG_CLIENT_CONNECT;
         if let Some(dst) = aad.get_mut(1..9) {
@@ -226,22 +227,23 @@ impl UdpClientCore {
             dst.copy_from_slice(&ch.cookie);
         }
         if let Some(dst) = aad.get_mut(73..105) {
-            dst.copy_from_slice(client_pk.as_bytes());
+            dst.copy_from_slice(ctx.client_ephemeral_pk.as_bytes());
         }
         if let Some(dst) = aad.get_mut(105..107) {
             dst.copy_from_slice(&auth_len.to_le_bytes());
         }
         aad.get_mut(107..)?
             .copy_from_slice(&self.config.params().encode());
-        let mut pkt = Vec::with_capacity(
-            CLIENT_CONNECT_HEADER_BYTES + self.auth_payload.len() + AEAD_TAG_BYTES,
-        );
+        let mut pkt =
+            Vec::with_capacity(CLIENT_CONNECT_HEADER_BYTES + auth_payload.len() + AEAD_TAG_BYTES);
         pkt.extend_from_slice(&aad);
-        pkt.extend_from_slice(&self.auth_payload);
+        pkt.extend_from_slice(auth_payload);
         let ct_slice = pkt.get_mut(CLIENT_CONNECT_HEADER_BYTES..)?;
         let tag = hs_keys.encrypt_client_connect(&aad, ct_slice).ok()?;
+        let mut transcript = HandshakeTranscript::new(ctx);
+        transcript.mix_client_connect(&aad, ct_slice, &tag);
         pkt.extend_from_slice(&tag);
-        Some((pkt, tag))
+        Some((pkt, transcript))
     }
 
     fn handle_server_accept(&mut self, data: &[u8], now: Timestamp) {
@@ -274,15 +276,16 @@ impl UdpClientCore {
         let (started_at, params, data_keys) = {
             let ClientPhase::ConnectSent {
                 started_at,
-                client_nonce,
                 client_ephemeral,
                 dh_static,
-                cookie_nonce,
                 hs_keys,
-                connect_tag,
+                transcript,
                 ..
             } = &self.phase
             else {
+                return;
+            };
+            let Some(psk) = self.psk.as_ref() else {
                 return;
             };
             if hs_conn_id != hs_keys.hs_conn_id() {
@@ -294,7 +297,7 @@ impl UdpClientCore {
                 .decrypt_server_accept(
                     &server_session_salt,
                     &server_ephemeral_pk,
-                    connect_tag,
+                    transcript,
                     aad,
                     &mut pt,
                     &tag,
@@ -312,18 +315,10 @@ impl UdpClientCore {
             let Ok(dh_ephemeral) = client_ephemeral.diffie_hellman(&server_ephemeral_pk) else {
                 return;
             };
-            let data_keys = SessionKeys::derive(
-                &self.psk,
-                dh_static,
-                &dh_ephemeral,
-                client_nonce,
-                cookie_nonce,
-                &server_session_salt,
-                &client_ephemeral.public_key(),
-                &server_ephemeral_pk,
-                &self.server_public_key,
-                connect_tag,
-            );
+            let mut full_transcript = transcript.clone();
+            full_transcript.mix_server_accept(aad, ciphertext, &tag);
+            let transcript_hash = full_transcript.digest();
+            let data_keys = SessionKeys::derive(psk, dh_static, &dh_ephemeral, &transcript_hash);
             (*started_at, params, data_keys)
         };
 
@@ -377,14 +372,9 @@ impl UdpClientCore {
                     sess.receive_confirming_packet(from, data, now, &self.config, &mut self.global);
                 if let Some(code) = outcome.auth_reject {
                     sess.release_reassembly(&mut self.global);
-                    self.entropy = None;
-                    self.phase = ClientPhase::Closed;
-                    let _ = self.events.push(TransportEvent::Disconnected {
-                        session: self.session_id,
-                        reason: DisconnectReason::AuthRejected(code),
-                    });
+                    self.close_with_reason(DisconnectReason::AuthRejected(code));
                 } else if outcome.auth_accept.is_some() {
-                    self.entropy = None;
+                    self.scrub_handshake_secrets();
                     let _ = self.events.push(TransportEvent::Connected {
                         session: self.session_id,
                         peer_id: None,
@@ -394,12 +384,7 @@ impl UdpClientCore {
                     self.finish_packet(sess, outcome);
                 } else if let Some(reason) = outcome.remote_disconnect {
                     sess.release_reassembly(&mut self.global);
-                    self.entropy = None;
-                    self.phase = ClientPhase::Closed;
-                    let _ = self.events.push(TransportEvent::Disconnected {
-                        session: self.session_id,
-                        reason,
-                    });
+                    self.close_with_reason(reason);
                 } else {
                     self.phase = ClientPhase::Confirming {
                         retries,
@@ -439,8 +424,14 @@ impl UdpClientCore {
         }
     }
 
-    fn close_with_reason(&mut self, reason: DisconnectReason) {
+    fn scrub_handshake_secrets(&mut self) {
         self.entropy = None;
+        self.psk = None;
+        self.auth_payload = None;
+    }
+
+    fn close_with_reason(&mut self, reason: DisconnectReason) {
+        self.scrub_handshake_secrets();
         self.phase = ClientPhase::Closed;
         let _ = self.events.push(TransportEvent::Disconnected {
             session: self.session_id,
@@ -450,13 +441,12 @@ impl UdpClientCore {
 
     fn restart_hello(&mut self, started_at: Timestamp, now: Timestamp) {
         let Some(rng) = self.entropy.as_mut() else {
-            self.phase = ClientPhase::Closed;
+            self.close_with_reason(DisconnectReason::TransportFault(14));
             return;
         };
         let (client_nonce, client_ephemeral) = rng.next_attempt();
         let Ok(dh_static) = client_ephemeral.diffie_hellman(&self.server_public_key) else {
-            self.entropy = None;
-            self.phase = ClientPhase::Closed;
+            self.close_with_reason(DisconnectReason::TransportFault(14));
             return;
         };
         self.outbound.push_back(UdpDatagram {
@@ -484,12 +474,7 @@ impl UdpClientCore {
                 if self.config.handshake_timeout_us != 0
                     && now.saturating_sub(*started_at) >= self.config.handshake_timeout_us
                 {
-                    self.entropy = None;
-                    self.phase = ClientPhase::Closed;
-                    let _ = self.events.push(TransportEvent::Disconnected {
-                        session: self.session_id,
-                        reason: DisconnectReason::TimedOut,
-                    });
+                    self.close_with_reason(DisconnectReason::TimedOut);
                 } else if now.saturating_sub(*last_sent_at) >= self.config.handshake_retry_us {
                     *last_sent_at = now;
                     self.outbound.push_back(UdpDatagram {
@@ -511,12 +496,7 @@ impl UdpClientCore {
                 if self.config.handshake_timeout_us != 0
                     && now.saturating_sub(*started_at) >= self.config.handshake_timeout_us
                 {
-                    self.entropy = None;
-                    self.phase = ClientPhase::Closed;
-                    let _ = self.events.push(TransportEvent::Disconnected {
-                        session: self.session_id,
-                        reason: DisconnectReason::TimedOut,
-                    });
+                    self.close_with_reason(DisconnectReason::TimedOut);
                 } else if now.saturating_sub(*last_sent_at) >= self.config.handshake_retry_us {
                     if *retries >= MAX_CONNECT_RETRIES_BEFORE_HELLO {
                         let origin = *started_at;
@@ -562,11 +542,7 @@ impl UdpClientCore {
                     && now.saturating_sub(sess.last_rx_at) >= self.config.idle_timeout_us
                 {
                     sess.release_reassembly(&mut self.global);
-                    self.phase = ClientPhase::Closed;
-                    let _ = self.events.push(TransportEvent::Disconnected {
-                        session: self.session_id,
-                        reason: DisconnectReason::TimedOut,
-                    });
+                    self.close_with_reason(DisconnectReason::TimedOut);
                 }
             }
             ClientPhase::Closed => {}
@@ -700,19 +676,17 @@ impl TransportDriver for UdpClientCore {
             }
             _ => {}
         }
-        self.entropy = None;
-        self.phase = ClientPhase::Closed;
-        let _ = self.events.push(TransportEvent::Disconnected {
-            session: self.session_id,
-            reason,
-        });
+        self.close_with_reason(reason);
     }
 }
 
 #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
-impl crate::socket::UdpSansIoEndpoint for UdpClientCore {
+impl crate::socket::sealed::Sealed for UdpClientCore {
     socket_endpoint_methods!();
 }
+
+#[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+impl crate::socket::UdpEndpoint for UdpClientCore {}
 
 #[cfg(test)]
 mod tests {
@@ -795,6 +769,65 @@ mod tests {
         client.outbound.blocked = false;
         client.flush(now);
         assert_eq!(client.drain_outbound().len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn client_scrubs_handshake_secrets_on_connect_and_close() -> Result<(), WireError> {
+        let now = Timestamp::ZERO;
+        let server_kp = UdpServerKeypair::from_secret_bytes([7; 32]);
+        let server_pk = server_kp.public_key();
+        let psk = UdpPsk::new([42; 32]);
+        let cfg = UdpConfig::default();
+        let mut server = UdpServerCore::new(
+            server_kp,
+            psk.clone(),
+            [1; 32],
+            reelback_core::SequentialAuthHook::default(),
+            cfg.clone(),
+            now,
+        );
+        let mut client = UdpClientCore::new(
+            UdpPeerAddr::Virtual(1),
+            server_pk,
+            psk.clone(),
+            [2; 32],
+            b"secret-session-jwt".to_vec(),
+            cfg.clone(),
+            now,
+        )?;
+        assert!(client.psk.is_some());
+        assert!(client.auth_payload.is_some());
+        assert!(client.entropy.is_some());
+        for _ in 0..3 {
+            for d in client.drain_outbound() {
+                server.receive_datagram(UdpPeerAddr::Virtual(2), &d.payload, now);
+            }
+            for d in server.drain_outbound() {
+                client.receive_datagram(UdpPeerAddr::Virtual(1), &d.payload, now);
+            }
+        }
+        assert!(matches!(client.phase, ClientPhase::Connected(_)));
+        assert!(client.psk.is_none());
+        assert!(client.auth_payload.is_none());
+        assert!(client.entropy.is_none());
+
+        // Closing before handshake completion MUST also scrub all handshake secrets.
+        let mut aborted = UdpClientCore::new(
+            UdpPeerAddr::Virtual(1),
+            server_pk,
+            psk,
+            [3; 32],
+            b"aborted-secret".to_vec(),
+            cfg,
+            now,
+        )?;
+        let sid = aborted.session_id();
+        aborted.disconnect(sid, DisconnectReason::LocalClose(0));
+        assert!(matches!(aborted.phase, ClientPhase::Closed));
+        assert!(aborted.psk.is_none());
+        assert!(aborted.auth_payload.is_none());
+        assert!(aborted.entropy.is_none());
         Ok(())
     }
 }
