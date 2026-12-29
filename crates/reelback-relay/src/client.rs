@@ -789,6 +789,13 @@ impl<D: TransportDriver> RelayClient<D> {
         if record.binding != binding {
             record.last_sent = 0;
         }
+        // A key may have been retired and registered again while this mirror
+        // was hidden. Only retain history valid under the replacement grant.
+        if record.topology_epoch != topology_epoch {
+            record
+                .latest
+                .take_if(|sample| !sample.fits_grant(binding, teleport_epoch));
+        }
         record.binding = binding;
         record.teleport_epoch = teleport_epoch;
         record.topology_epoch = topology_epoch;

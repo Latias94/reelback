@@ -125,20 +125,49 @@ impl RelayPeer {
         matches!(self.phase, PeerSyncPhase::Live)
     }
 
-    fn pending_refresh(&mut self, entity: EntityKey) -> Option<&mut PendingSnapshot> {
-        self.control_outbox.iter_mut().find_map(|item| match item {
-            PendingControl::Snapshot(key, pending)
-                if *key == entity && matches!(pending, PendingSnapshot::Refresh) =>
-            {
-                Some(pending)
-            }
-            _ => None,
-        })
+    // A replacement inherits the new mutation's position relative to other
+    // entities and TopologyReady. Never coalesce across a queued despawn.
+    fn supersede_refresh(&mut self, entity: EntityKey, pending: PendingSnapshot) -> bool {
+        let Some(index) = self.control_outbox.iter().position(|item| {
+            matches!(item, PendingControl::Snapshot(key, PendingSnapshot::Refresh) if *key == entity)
+        }) else {
+            return false;
+        };
+        self.control_outbox.remove(index);
+        self.control_outbox
+            .push_back(PendingControl::Snapshot(entity, pending));
+        true
     }
 
-    // Fresh controls take the immediate path only when the FIFO is empty. Retries
-    // come from its head and share the room's snapshot budget.
     fn send_control<D: TransportDriver>(
+        &mut self,
+        driver: &mut D,
+        authority: &RelayAuthorityTable,
+        now: Timestamp,
+        control: PendingControl,
+        folding_expiries: bool,
+    ) {
+        // Spend each fresh send on the FIFO head so fanout cannot outgrow
+        // the shared retry pass. During expiry folding only do this at capacity.
+        if !self.backpressured {
+            if self.control_outbox.is_empty() {
+                self.try_control(driver, authority, now, control, None);
+                return;
+            }
+            if (!folding_expiries || self.control_outbox.len() >= MAX_PENDING_CONTROL_PER_PEER)
+                && let Some(front) = self.control_outbox.pop_front()
+            {
+                self.try_control(driver, authority, now, front, None);
+            }
+        }
+        if self.control_outbox.len() >= MAX_PENDING_CONTROL_PER_PEER {
+            self.phase = PeerSyncPhase::Failed;
+        } else if self.is_live() {
+            self.control_outbox.push_back(control);
+        }
+    }
+
+    fn try_control<D: TransportDriver>(
         &mut self,
         driver: &mut D,
         authority: &RelayAuthorityTable,
@@ -146,14 +175,6 @@ impl RelayPeer {
         control: PendingControl,
         budget: Option<&mut PollBudgetTracker>,
     ) -> SendStep {
-        if budget.is_none() && (self.backpressured || !self.control_outbox.is_empty()) {
-            if self.control_outbox.len() >= MAX_PENDING_CONTROL_PER_PEER {
-                self.phase = PeerSyncPhase::Failed;
-            } else {
-                self.control_outbox.push_back(control);
-            }
-            return SendStep::Skipped;
-        }
         let (message, snapshot) = match control {
             PendingControl::Frame(message) => (message, None),
             PendingControl::Snapshot(key, pending) => {
@@ -292,6 +313,7 @@ pub struct RoomRelayServer {
     authority: RelayAuthorityTable,
     session_to_peer: BTreeMap<SessionId, PeerId>,
     peers: BTreeMap<PeerId, RelayPeer>,
+    folding_expiries: bool,
     control_after: Option<PeerId>,
     snapshot_after: Option<PeerId>,
     limits: RelayServerConfig,
@@ -333,6 +355,7 @@ impl RoomRelayServer {
             barrier_announced: false,
             session_to_peer: BTreeMap::new(),
             peers: BTreeMap::new(),
+            folding_expiries: false,
             control_after: None,
             snapshot_after: None,
             last_sim_tick: BeforeFrame::ZERO,
@@ -345,7 +368,7 @@ impl RoomRelayServer {
         })
     }
 
-    /// Latest accepted state, retained across owner changes until despawn.
+    /// Latest accepted state retained while its grant is valid snapshot history.
     pub fn latest_state(&self, entity: EntityKey) -> Option<&RelayStateSample> {
         self.authority.latest_state(entity)
     }
@@ -497,8 +520,6 @@ impl RoomRelayServer {
         page: &mut PollBudgetTracker,
         page_limit: PollBudget,
     ) {
-        // Resolve deferred handoffs after this tick's expiries and disconnects.
-        self.flush_pending_controls(driver, page);
         let mut peers = core::mem::take(&mut self.recipients);
         // Give every joiner a chance to ACK before spending slots on entity pages.
         for want_header in [true, false] {
@@ -662,7 +683,8 @@ impl RoomRelayServer {
     /// Changed entities can use the remaining room allowance after the scan.
     /// The first refresh seals the set of state updates to replay. Further
     /// structural changes remain ordered until live fanout takes over.
-    /// All bootstrap and control retries share 64 frames and 16 KiB per tick.
+    /// Joiners share 64 frames and 16 KiB per tick. Live control FIFOs get a
+    /// separate round-robin retry pass up to the poll budget before new input.
     pub fn tick<D: TransportDriver>(
         &mut self,
         driver: &mut D,
@@ -672,6 +694,7 @@ impl RoomRelayServer {
     ) -> PollOutcome {
         // 0. Recheck negotiated limits before accepting updates or retrying snapshots.
         self.frame_time = now;
+        self.folding_expiries = true;
         self.last_sim_tick = self.last_sim_tick.max(sim_tick);
         for peer in self.peers.values_mut() {
             peer.backpressured = false;
@@ -691,17 +714,15 @@ impl RoomRelayServer {
                 self.peers.get(&id).is_some_and(RelayPeer::is_live)
             });
         // Respect positive caller budgets while preserving control-only polling (zero
-        // inbound bytes). The room caps are shared by all cursors and their retries.
-        let page_limit = if budget.max_bytes == 0 && budget.max_events > 0 {
-            PollBudget {
-                max_events: SNAPSHOT_MESSAGES,
-                max_bytes: SNAPSHOT_BYTES,
-            }
+        // inbound bytes). Only bootstrap scans share the smaller room caps.
+        let retry_limit = if budget.max_bytes == 0 && budget.max_events > 0 {
+            PollBudget::default()
         } else {
-            PollBudget {
-                max_events: budget.max_events.min(SNAPSHOT_MESSAGES),
-                max_bytes: budget.max_bytes.min(SNAPSHOT_BYTES),
-            }
+            budget
+        };
+        let page_limit = PollBudget {
+            max_events: retry_limit.max_events.min(SNAPSHOT_MESSAGES),
+            max_bytes: retry_limit.max_bytes.min(SNAPSHOT_BYTES),
         };
         let mut snapshot_budget = PollBudgetTracker::new(page_limit);
 
@@ -736,6 +757,12 @@ impl RoomRelayServer {
             self.broadcast_grant(driver, binding);
         }
 
+        self.drain_failures(driver, now, sim_tick);
+        // Fold expired handoffs before encoding retries, then free FIFO space
+        // before poll can fan out another batch of reliable controls.
+        self.folding_expiries = false;
+        let mut retries = PollBudgetTracker::new(retry_limit);
+        self.flush_pending_controls(driver, &mut retries);
         self.drain_failures(driver, now, sim_tick);
         // 3. Poll transport events reusing `self.event_scratch` allocation capacity.
         self.event_scratch.clear();
@@ -831,10 +858,14 @@ impl RoomRelayServer {
         }
         self.event_scratch = events;
         self.sync_peer_snapshots(driver, &mut snapshot_budget, page_limit);
-        if let Some(min) = snapshot_budget.blocked_event_min_bytes() {
-            outcome.blocked_event_min_bytes =
-                Some(outcome.blocked_event_min_bytes.map_or(min, |n| n.min(min)));
-        }
+        outcome.blocked_event_min_bytes = [
+            outcome.blocked_event_min_bytes,
+            retries.blocked_event_min_bytes(),
+            snapshot_budget.blocked_event_min_bytes(),
+        ]
+        .into_iter()
+        .flatten()
+        .min();
         self.drain_failures(driver, now, sim_tick);
 
         if elapsed_sim_ticks > 0 {
@@ -1098,7 +1129,7 @@ impl RoomRelayServer {
                 let Some(control) = peer.control_outbox.pop_front() else {
                     return SendStep::Skipped;
                 };
-                peer.send_control(
+                peer.try_control(
                     driver,
                     &self.authority,
                     self.frame_time,
@@ -1121,14 +1152,14 @@ impl RoomRelayServer {
         // Syncing peers already get the complete record through their scan or dirty set.
         if let Some(peer) = self.peers.get_mut(&binding.owner)
             && peer.is_live()
-            && peer.pending_refresh(entity).is_none()
+            && !peer.supersede_refresh(entity, PendingSnapshot::Refresh)
         {
             peer.send_control(
                 driver,
                 &self.authority,
                 self.frame_time,
                 PendingControl::Snapshot(entity, PendingSnapshot::Refresh),
-                None,
+                self.folding_expiries,
             );
         }
         if let Ok(payload) = encode_relay_message(&grant) {
@@ -1184,11 +1215,8 @@ impl RoomRelayServer {
                 PeerSyncPhase::Live if Some(id) != exclude => {
                     if out.lane == Lane::ReliableOrdered
                         && let Some((key, pending)) = entity
-                        && let Some(queued) = peer.pending_refresh(key)
+                        && peer.supersede_refresh(key, pending)
                     {
-                        // Fold later grants and teleports into the refresh. Despawn
-                        // replaces it so a reused key cannot cross incarnations.
-                        *queued = pending;
                         continue;
                     }
                     peers.push(id);
@@ -1257,7 +1285,7 @@ impl RoomRelayServer {
             &self.authority,
             self.frame_time,
             PendingControl::Frame(out),
-            None,
+            self.folding_expiries,
         );
         peer.is_live()
     }

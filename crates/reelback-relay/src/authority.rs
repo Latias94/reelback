@@ -493,6 +493,34 @@ struct EntityRecord {
     latest_state: Option<RelayStateSample>,
 }
 
+impl EntityRecord {
+    // Expiry, disconnect and empty-room recovery cannot leave a departed
+    // writer in charge. Keep kinematic history even if the wire epoch is full.
+    fn reassign(
+        &mut self,
+        owner: PeerId,
+        tick: BeforeFrame,
+        cached_bytes: &mut usize,
+    ) -> AuthorityBinding {
+        let lease = &mut self.lease;
+        let binding = &mut lease.binding;
+        binding.owner = owner;
+        binding.effective_tick = tick;
+        if let Some(next) = binding.authority_epoch.checked_add(1) {
+            binding.authority_epoch = next;
+        } else if let Some(stale) = self
+            .latest_state
+            .take_if(|sample| !sample.fits_grant(*binding, lease.teleport_epoch))
+        {
+            *cached_bytes -= stale.payload.len();
+        }
+        lease.is_guest = false;
+        lease.island_hop = 0;
+        lease.leased_until = None;
+        *binding
+    }
+}
+
 struct BoundedTombstones {
     keys: BTreeSet<EntityKey>,
     order: VecDeque<EntityKey>,
@@ -601,8 +629,8 @@ impl RelayAuthorityTable {
     /// `now_tick`.
     ///
     /// - If the room was empty (no live `session_owner`), `peer` is promoted to `session_owner`
-    ///   and any orphaned entities are reassigned to `peer` with bumped `authority_epoch` (while
-    ///   preserving entity kinematic history/budget).
+    ///   and orphaned entities are reassigned to `peer`, preserving kinematic history and budget.
+    ///   At epoch exhaustion only samples compatible with the new binding survive.
     /// - If a [`TopologyBarrier`] is currently active and `peer` is newly joining, `peer` is added
     ///   to `pending_acks` so the barrier cannot lift before the newly joined peer confirms the
     ///   active topology epoch.
@@ -618,14 +646,8 @@ impl RelayAuthorityTable {
                 self.barrier.topology_epoch = self.barrier.topology_epoch.saturating_add(1);
             }
             let mut reassigned = Vec::new();
-            for EntityRecord { lease, .. } in self.entities.values_mut() {
-                lease.binding.owner = peer;
-                lease.binding.effective_tick = now_tick;
-                lease.binding.authority_epoch = lease.binding.authority_epoch.saturating_add(1);
-                lease.is_guest = false;
-                lease.island_hop = 0;
-                lease.leased_until = None;
-                reassigned.push(lease.binding);
+            for record in self.entities.values_mut() {
+                reassigned.push(record.reassign(peer, now_tick, &mut self.cached_bytes));
             }
             return reassigned;
         }
@@ -787,6 +809,7 @@ impl RelayAuthorityTable {
     /// Enforces `hop_depth <= max_island_hops`, `guest_count < max_guest_entities_per_peer`, and
     /// prevents stealing an entity already held by a different non-`session_owner` peer (single-owner
     /// lock: only `session_owner`-held entities can be leased out to guests until released).
+    /// Returns [`RelayError::EpochExhausted`] if a grant would leave no epoch for reclamation.
     pub fn request_guest_island_lease(
         &mut self,
         entity: EntityKey,
@@ -837,6 +860,8 @@ impl RelayAuthorityTable {
             .binding
             .authority_epoch
             .checked_add(steps)
+            // A live guest must always be reclaimable without reusing its epoch.
+            .filter(|epoch| *epoch < u32::MAX)
             .ok_or(RelayError::EpochExhausted)?;
         lease.binding.owner = requester;
         lease.binding.authority_epoch = next_epoch;
@@ -901,18 +926,12 @@ impl RelayAuthorityTable {
         }
         let session_owner = self.barrier.session_owner;
         let mut released = Vec::new();
-        for EntityRecord { lease, .. } in self.entities.values_mut() {
-            if lease.is_guest
-                && let Some(until) = lease.leased_until
+        for record in self.entities.values_mut() {
+            if record.lease.is_guest
+                && let Some(until) = record.lease.leased_until
                 && now >= until
             {
-                lease.binding.owner = session_owner;
-                lease.binding.authority_epoch = lease.binding.authority_epoch.saturating_add(1);
-                lease.binding.effective_tick = tick;
-                lease.is_guest = false;
-                lease.island_hop = 0;
-                lease.leased_until = None;
-                released.push(lease.binding);
+                released.push(record.reassign(session_owner, tick, &mut self.cached_bytes));
             }
         }
         for binding in &released {
@@ -1293,7 +1312,8 @@ impl RelayAuthorityTable {
     ///   new `session_owner`, activates [`TopologyBarrier`], converts any existing guest leases
     ///   already held by the new `session_owner` into permanent ownership (clearing `is_guest` and
     ///   `leased_until`), and transfers all entities owned by the departed peer one-way to the new
-    ///   `session_owner` with bumped `authority_epoch`.
+    ///   `session_owner`. At epoch exhaustion the new topology replaces the grant and incompatible
+    ///   cached samples are discarded.
     /// - Otherwise releases all entities owned by `peer` one-way back to `session_owner`.
     pub fn on_peer_disconnected_at(
         &mut self,
@@ -1322,15 +1342,10 @@ impl RelayAuthorityTable {
 
         let target_owner = self.barrier.session_owner;
         let mut released_entities = Vec::new();
-        for EntityRecord { lease, .. } in self.entities.values_mut() {
+        for record in self.entities.values_mut() {
+            let lease = &mut record.lease;
             if lease.binding.owner == peer {
-                lease.binding.owner = target_owner;
-                lease.binding.authority_epoch = lease.binding.authority_epoch.saturating_add(1);
-                lease.binding.effective_tick = tick;
-                lease.is_guest = false;
-                lease.island_hop = 0;
-                lease.leased_until = None;
-                released_entities.push(lease.binding);
+                released_entities.push(record.reassign(target_owner, tick, &mut self.cached_bytes));
             } else if owner_migration.is_some()
                 && lease.binding.owner == target_owner
                 && lease.is_guest
@@ -1453,4 +1468,71 @@ fn libm_sqrt_f64(x: f64) -> f64 {
         i += 1;
     }
     y * undo_scale
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::encode_snapshot;
+    use reelback_core::NetworkEntityId;
+
+    #[test]
+    fn exhausted_epochs_retain_only_encodable_history() -> Result<(), RelayError> {
+        let entity = EntityKey::new(NetworkEntityId::new(1).ok_or(RelayError::UnknownEntity)?, 0);
+        let owner = PeerId(1);
+        let guest = PeerId(2);
+        let now = Timestamp::ZERO;
+        let tick = BeforeFrame(1);
+        for epoch in [u32::MAX - 1, u32::MAX] {
+            let mut table = RelayAuthorityTable::new(RelayConfig::default(), owner)?;
+            table.join_peer(guest, tick);
+            table.register_entity(entity, owner, tick, None, now)?;
+            // Seed the boundary directly instead of iterating billions of leases.
+            let record = table
+                .entities
+                .get_mut(&entity)
+                .ok_or(RelayError::UnknownEntity)?;
+            record.lease.binding.authority_epoch = epoch;
+            assert_eq!(
+                table.request_guest_island_lease(entity, guest, 1, tick, now),
+                Err(RelayError::EpochExhausted)
+            );
+            table.accept_update(
+                owner,
+                StateUpdate {
+                    entity,
+                    authority_epoch: epoch,
+                    state_seq: 1,
+                    sample: KinematicSample {
+                        position_m: [0.0; 3],
+                        observed_at: now,
+                        teleport_epoch: 0,
+                    },
+                    payload: alloc::vec![42],
+                },
+                1,
+                1,
+            )?;
+            table.on_peer_disconnected_at(owner, BeforeFrame(2), now);
+            let binding = table
+                .lease(entity)
+                .ok_or(RelayError::UnknownEntity)?
+                .binding;
+            assert_eq!(binding.authority_epoch, u32::MAX);
+            assert_eq!(binding.owner, guest);
+            assert_eq!(table.cached_bytes, usize::from(epoch < u32::MAX));
+            assert_eq!(table.latest_state(entity).is_some(), epoch < u32::MAX);
+            encode_snapshot(binding, 0, table.latest_state(entity))?;
+            table.on_peer_disconnected_at(guest, BeforeFrame(3), now);
+            table.join_peer(owner, BeforeFrame(4));
+            let rebound = table
+                .lease(entity)
+                .ok_or(RelayError::UnknownEntity)?
+                .binding;
+            assert_eq!(rebound.owner, owner);
+            assert_eq!(table.cached_bytes, usize::from(epoch < u32::MAX));
+            encode_snapshot(rebound, 0, table.latest_state(entity))?;
+        }
+        Ok(())
+    }
 }
