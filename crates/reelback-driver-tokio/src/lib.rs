@@ -74,6 +74,10 @@ macro_rules! delegate_transport_driver {
                 self.$field.flush(now);
             }
 
+            fn close_all_sessions(&mut self, reason: ::reelback_core::DisconnectReason) {
+                self.$field.close_all_sessions(reason);
+            }
+
             fn disconnect(
                 &mut self,
                 session: ::reelback_core::SessionId,

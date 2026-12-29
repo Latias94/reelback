@@ -17,9 +17,9 @@ mod tests;
 
 use handshake::{run_client_session, run_server_session};
 use reelback_driver_tokio::handshake::{
-    ServerAdmission, ServerHandshake, handshake_io, local_close, rejection_reason,
-    report_handshake_error, run_until_deadline_or_shutdown, send_handshake_ok, server_close_reason,
-    validate_timeouts,
+    ServerAdmission, ServerHandshake, application_rejection, handshake_io, local_close,
+    rejection_reason, report_handshake_error, run_until_deadline_or_shutdown, send_handshake_ok,
+    valid_server_limit, validate_timeouts,
 };
 use reelback_driver_tokio::{
     AsyncDriverCore, AsyncSessionHandle, AsyncTransportLimits, ControlPermit, DriverEvent,
@@ -82,7 +82,8 @@ pub struct WebTransportConfig {
     pub preferred_bulk_chunk: usize,
     /// Bounded outbound message queue capacity per lane per session (backpressure triggers `WouldBlock`).
     pub per_lane_queue_capacity: usize,
-    /// Inbound slots per reliability class shared across sessions.
+    /// Inbound slots per class shared across sessions. Fast datagrams, snapshots
+    /// and control events each have a minimum of one slot per session.
     pub inbound_event_capacity: usize,
     /// Maximum concurrent authenticated sessions on a server endpoint.
     pub max_sessions: usize,
@@ -426,8 +427,11 @@ impl WebTransportClientDriver {
 
         let _enter = rt.enter();
         let endpoint = Endpoint::client(client_cfg).map_err(WebTransportError::Io)?;
-        let (core, event_tx) = AsyncDriverCore::channel(config.async_limits())
-            .map_err(WebTransportError::InvalidConfig)?;
+        let (core, event_tx) = AsyncDriverCore::channel(AsyncTransportLimits {
+            max_sessions: 1,
+            ..config.async_limits()
+        })
+        .map_err(WebTransportError::InvalidConfig)?;
         let shutdown_rx = core.shutdown_receiver();
         let session_id = SessionId::new(1, 1);
 

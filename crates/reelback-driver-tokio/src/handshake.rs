@@ -120,20 +120,41 @@ pub struct ServerHandshake {
 }
 
 /// Reserved handshake body and application close marker for capacity exhaustion.
-pub const FULL_REASON: &str = "FULL:503";
+pub use reelback_core::SERVER_FULL_MARKER as FULL_REASON;
 
 /// A hook may reject with 503 too. Only the reserved body denotes capacity.
 pub fn rejection_reason(code: u16, body: &str) -> DisconnectReason {
-    if code == 503 && body == FULL_REASON {
+    if reelback_core::is_server_full_handshake_reject(code, body) {
         DisconnectReason::ServerFull
     } else {
         DisconnectReason::AuthRejected(code)
     }
 }
 
+/// An acceptance may narrow a validated client offer, never expand it.
+pub fn valid_server_limit(advertised: u32, offered: u32) -> bool {
+    (1..=offered).contains(&advertised)
+}
+
+/// Classify a transport close using its decoded application code and marker.
+pub fn application_rejection(
+    code: u64,
+    reason: &str,
+    from_server: bool,
+) -> Option<DisconnectReason> {
+    match server_close_reason(reason, from_server) {
+        Some(DisconnectReason::ServerFull)
+            if code != u64::from(reelback_core::SERVER_FULL_CODE) =>
+        {
+            None
+        }
+        other => other,
+    }
+}
+
 /// Interpret server-only rejection markers on an application close.
 pub fn server_close_reason(reason: &str, from_server: bool) -> Option<DisconnectReason> {
-    if from_server && reason == FULL_REASON {
+    if from_server && reelback_core::is_server_full_close_reason(reason) {
         return Some(DisconnectReason::ServerFull);
     }
     reelback_core::transport_framing::auth_close::decode_auth_close_reason(reason, from_server)
@@ -172,7 +193,7 @@ impl AdmissionRejection {
     pub fn reason(&self) -> (u16, &'static str) {
         match self {
             Self::Auth(code) => (*code, "auth rejected"),
-            Self::Full => (503, FULL_REASON),
+            Self::Full => (reelback_core::SERVER_FULL_CODE, FULL_REASON),
         }
     }
 }
@@ -292,7 +313,8 @@ pub async fn local_close(
 pub struct AsyncTransportLimits {
     /// Maximum concurrent connection supervisors.
     pub max_sessions: usize,
-    /// Slots per reliability class, plus one reliable slot per session.
+    /// Shared slots per class. Reliable adds one reserved slot per session.
+    /// Datagram and control pools have a floor of one slot per session.
     pub inbound_event_capacity: usize,
     /// Slots in each outbound lane.
     pub per_lane_queue_capacity: usize,
@@ -323,11 +345,16 @@ impl AsyncTransportLimits {
             )
     }
 
+    pub(crate) fn datagram_slots(&self) -> usize {
+        self.inbound_event_capacity.max(self.max_sessions)
+    }
+
     pub(crate) fn channel_capacity(&self) -> usize {
-        self.inbound_event_capacity
+        // Fast, Latest and control each have a session floor.
+        self.datagram_slots()
             .saturating_mul(3)
+            .saturating_add(self.inbound_event_capacity)
             .saturating_add(self.max_sessions)
-            .saturating_add(self.max_sessions.max(self.inbound_event_capacity))
     }
 }
 /// Check timer arithmetic, frame lengths, byte budgets and aggregate channel size.
