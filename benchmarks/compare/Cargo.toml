@@ -13,7 +13,7 @@ description = "Isolated apples-to-apples comparative benchmarks: reelback vs bin
 reelback-wire = { path = "../../crates/reelback-wire", features = ["std", "verim"] }
 reelback-core = { path = "../../crates/reelback-core", features = ["std", "verim"] }
 reelback-baryx = { path = "../../crates/reelback-baryx", features = ["std", "3d", "f64-world"] }
-baryx-3d = { version = "0.5.0", features = ["std", "f64-world"] }
+baryx-3d = { version = "0.6.0", features = ["std", "f64-world"] }
 serde = { version = "1.0", features = ["derive"] }
 renet = { version = "2.0.1" }
 renet_netcode = { version = "2.0.1" }

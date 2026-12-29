@@ -134,7 +134,7 @@ fn consumer_2d_uses_only_reelback_baryx_reexports() {
             _: &mut reelback_baryx::StepContext<'_, ()>,
         ) -> Result<(), reelback_baryx::BaryxError> {
             let world = step.world_mut();
-            world.step_default(dt).map_err(Into::into)
+            world.step(dt).map_err(Into::into)
         }
     }
 

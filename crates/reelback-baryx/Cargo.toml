@@ -30,7 +30,6 @@ std = [
 "2d" = ["dep:baryx-2d", "baryx-character?/2d"]
 "3d" = ["dep:baryx-3d", "baryx-character?/3d"]
 # Forward double-precision engine types. Both hosts still wrap local f32 worlds.
-# Only the 3D host supports pre-reserving rollback capacity in Baryx 0.5.
 f64-world = [
     "baryx-2d?/f64-world",
     "baryx-3d?/f64-world",

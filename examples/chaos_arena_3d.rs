@@ -211,14 +211,31 @@ impl RollbackState for ChaosArenaExtra {
     }
 }
 
-impl PortableState for ChaosArenaExtra {
-    fn encode_portable(&self, out: &mut Vec<u8>) -> Result<(), BaryxError> {
+impl PortableState<Dim3d> for ChaosArenaExtra {
+    fn encode_portable(&self, _world: &World3d, out: &mut Vec<u8>) -> Result<(), BaryxError> {
         self.character.capture_state(out);
+        out.extend_from_slice(&self.vehicle.constraint_id().raw().to_le_bytes());
         Ok(())
     }
 
-    fn decode_portable(&mut self, bytes: &[u8]) -> Result<(), BaryxError> {
-        self.character.restore_state(bytes)?;
+    fn decode_portable(&mut self, world: &World3d, bytes: &[u8]) -> Result<(), BaryxError> {
+        let split = bytes
+            .len()
+            .checked_sub(8)
+            .ok_or(BaryxError::MalformedCheckpointFrame)?;
+        let (char_bytes, ordinal_bytes) = bytes.split_at(split);
+        let ordinal = u64::from_le_bytes(
+            ordinal_bytes
+                .try_into()
+                .map_err(|_| BaryxError::MalformedCheckpointFrame)?,
+        );
+        let id = world
+            .constraint_handle(ordinal)
+            .ok_or(BaryxError::MalformedCheckpointFrame)?;
+        let rebound =
+            VehicleController3d::rebind(world, id, baryx_vehicle::VehicleCallbacks3d::default())?;
+        self.character.restore_state(char_bytes)?;
+        self.vehicle = rebound;
         Ok(())
     }
 }

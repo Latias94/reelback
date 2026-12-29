@@ -45,11 +45,11 @@ mod symmetry_2d {
         ) -> Result<(), reelback_baryx::BaryxError> {
             let world = step.world_mut();
             match self.behavior {
-                StepBehavior::Normal => world.step_default(dt).map_err(Into::into),
+                StepBehavior::Normal => world.step(dt).map_err(Into::into),
                 StepBehavior::SkipStep => Ok(()),
                 StepBehavior::DoubleStep => {
-                    world.step_default(dt)?;
-                    world.step_default(dt).map_err(Into::into)
+                    world.step(dt)?;
+                    world.step(dt).map_err(Into::into)
                 }
             }
         }

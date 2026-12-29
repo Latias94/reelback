@@ -1,10 +1,12 @@
 use crate::engine::{Correction, Hooks};
-use crate::{BaryxDim, BaryxError, BaryxHost, BaryxSnapshot, ReconcileKinematics};
+use crate::{
+    BaryxCapacityParity, BaryxDim, BaryxError, BaryxHost, BaryxSnapshot, ReconcileKinematics,
+};
 #[cfg(feature = "character")]
 use crate::{NonDestructiveOutcome, engine::ReconcilePolicy, host::map_reconcile_outcome};
 use baryx_2d::{
-    BodyDesc2d, BodyId, CustomConstraintRegistry2d, DigestMode, PhysicsError, Rot2, Transform2,
-    Vec2, World2d, World2dSnapshot,
+    BodyDesc2d, BodyId, CustomConstraintRegistry2d, PhysicsError, Rot2, Transform2, Vec2, World2d,
+    World2dSnapshot,
 };
 #[cfg(feature = "character")]
 use verim::fp_guard::DeterministicFpGuard;
@@ -27,31 +29,24 @@ impl BaryxDim for Dim2d {
     type ShiftDelta = Vec2;
     type Pose = Transform2;
     type AngularVelocity = f32;
-    type Parity = ();
     const MAGIC: &'static [u8; 8] = b"RBBX2D02";
     const DOMAIN: &'static [u8] = b"reelback.baryx2d.state_digest.v2";
 }
 impl Hooks<Dim2d> for Dim2d {
-    fn digest(world: &World2d) -> Result<[u8; 32], PhysicsError> {
-        world.canonical_digest(DigestMode::ExactInternal)
-    }
-    fn sync(world: &mut World2d) -> Result<(), PhysicsError> {
-        world.sync_queries();
-        Ok(())
-    }
-    fn reserve(_: &mut World2d, _: ()) -> Result<(), PhysicsError> {
-        Ok(())
-    }
-    fn set_body_enabled_synced(
-        world: &mut World2d,
-        _: (),
-        id: BodyId,
-        enabled: bool,
-    ) -> Result<(), BaryxError> {
-        // No fallible work follows this write in 2D.
-        world.set_body_enabled(id, enabled)?;
-        world.sync_queries();
-        Ok(())
+    fn validate_checkpoint_capacity(
+        world: &World2d,
+        parity: Option<BaryxCapacityParity>,
+    ) -> Result<(), PhysicsError> {
+        let Some(p) = parity else { return Ok(()) };
+        let stats = world.stats();
+        if stats.contact_pair_count > p.pairs {
+            return Err(PhysicsError::InvalidParameter);
+        }
+        let n = stats.shape_count as u64;
+        if n.saturating_mul(n.saturating_sub(1)) / 2 <= p.pairs as u64 {
+            return Ok(());
+        }
+        validate_awake_pairs(world, p.pairs)
     }
     fn displacement(delta: Vec2) -> [f64; 3] {
         [delta.x.into(), delta.y.into(), 0.]
@@ -68,6 +63,46 @@ impl Hooks<Dim2d> for Dim2d {
         let (lv, av) = world.body_velocity(id).ok_or(BaryxError::UnknownBody(id))?;
         correction(cur, lv, av, local, target)
     }
+}
+
+fn validate_awake_pairs(world: &World2d, mut remaining: usize) -> Result<(), PhysicsError> {
+    use alloc::{collections::BTreeSet, vec::Vec};
+    use baryx_2d::QueryFilter2d;
+
+    let mut visited = BTreeSet::new();
+    let mut hits = Vec::new();
+    let mut result = Ok(());
+    world.visit_shapes(|id, body, desc| {
+        if result.is_err() || world.is_body_awake(body) != Some(true) {
+            return;
+        }
+        let Some(pose) = world.body_transform(body) else {
+            result = Err(PhysicsError::InvalidHandle);
+            return;
+        };
+        let world_tf = Transform2 {
+            p: pose.transform_point(desc.local_transform.p),
+            q: pose.q * desc.local_transform.q,
+        };
+        let aabb = desc.shape.compute_aabb(world_tf);
+        let filter = QueryFilter2d {
+            collision: desc.filter,
+            exclude_body: Some(body),
+            ..QueryFilter2d::ALL
+        };
+        world.query_aabb(aabb, filter, &mut hits);
+        visited.insert(id);
+        let new_pairs = hits
+            .iter()
+            .filter(|other| !visited.contains(*other))
+            .count();
+        if new_pairs > remaining {
+            result = Err(PhysicsError::InvalidParameter);
+        } else {
+            remaining -= new_pairs;
+        }
+    });
+    result
 }
 fn correction(
     cur: Transform2,

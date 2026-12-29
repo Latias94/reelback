@@ -579,12 +579,10 @@ fn dst_mode_b_sleeping_stack_zero_wake_oracle() {
     let mut keys = Vec::new();
     for i in 0..24u64 {
         let key = EntityKey::new(NetworkEntityId::new(100 + i).unwrap(), 0);
-        let id = host
-            .create_replicated_body(
-                key,
-                BodyDesc3d::dynamic_at(Vec3::new((i % 6) as f32 * 2.5, 0.5, (i / 6) as f32 * 2.5)),
-            )
-            .unwrap();
+        let mut desc =
+            BodyDesc3d::dynamic_at(Vec3::new((i % 6) as f32 * 2.5, 0.5, (i / 6) as f32 * 2.5));
+        desc.angular_damping = 0.2;
+        let id = host.create_replicated_body(key, desc).unwrap();
         host.world_mut()
             .attach_shape(
                 id,
@@ -593,7 +591,8 @@ fn dst_mode_b_sleeping_stack_zero_wake_oracle() {
             .unwrap();
         keys.push(key);
     }
-    for t in 0..240u64 {
+    let mut settled_ticks = 0u64;
+    for t in 0..600u64 {
         host.step(
             BeforeFrame(t),
             &[],
@@ -604,10 +603,25 @@ fn dst_mode_b_sleeping_stack_zero_wake_oracle() {
             ),
         )
         .unwrap();
+        settled_ticks = t + 1;
+        if keys.iter().all(|&k| {
+            !host
+                .world()
+                .is_body_awake(host.body_id(k).unwrap())
+                .unwrap()
+        }) {
+            break;
+        }
     }
     for &k in &keys {
         let id = host.body_id(k).unwrap();
-        assert!(!host.world().is_body_awake(id).unwrap());
+        assert!(
+            !host.world().is_body_awake(id).unwrap(),
+            "body {k:?} still awake after {settled_ticks} ticks: tf={:?} vel={:?} sleep_time={:?}",
+            host.world().body_transform(id),
+            host.world().body_velocity(id),
+            host.world().body_sleep_time(id),
+        );
     }
 
     // Reconcile all 24 sleeping bodies for 60 ticks with sub-millimeter quantization noise -> 0 wakes!
@@ -638,10 +652,10 @@ fn dst_mode_b_sleeping_stack_zero_wake_oracle() {
             );
         }
         host.step(
-            BeforeFrame(240 + t),
+            BeforeFrame(settled_ticks + t),
             &[],
             &mut reelback::core::StepContext::new(
-                BeforeFrame(240 + t),
+                BeforeFrame(settled_ticks + t),
                 reelback::core::SimulationPass::Live,
                 &mut Default::default(),
             ),

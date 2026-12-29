@@ -31,11 +31,12 @@ use reelback_baryx::{
 const GOLDEN_TICKS: u64 = 180;
 const GOLDEN_MATCH_SEED: u64 = 0x5245_454C_474F_4C44;
 
-// Pinned cross-architecture 256-bit BLAKE3 digest for `baryx 0.5.0` + `verim 0.4.1`
+// Pinned cross-architecture 256-bit BLAKE3 digest for `baryx 0.6.0` + `verim 0.4.2`
 // with composite `adapter_metadata_digest` (`RBBX3D02`) folded into `RollbackBackend::state_digest`
-// (verified on Windows x86_64 MSVC, macOS ARM64, and wasm32-unknown-unknown).
+// and atomic `PortableState<Dim3d>` vehicle handle rebinding (verified on Windows x86_64 MSVC,
+// wasm32-unknown-unknown, and macOS ARM64).
 const PINNED_GOLDEN_DIGEST_HEX: Option<&str> =
-    Some("6b2879f732e3202e12b6ebe9292edadb22a9ba00ce2248b057f3445ec1f93edb");
+    Some("0fcb96615e731043a8ee1f5ebbe73120e7b5daab9505368507beeb1d69ac328e");
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 struct GoldenInput {
@@ -209,14 +210,31 @@ impl RollbackState for GoldenExtra {
     }
 }
 
-impl PortableState for GoldenExtra {
-    fn encode_portable(&self, out: &mut Vec<u8>) -> Result<(), BaryxError> {
+impl PortableState<Dim3d> for GoldenExtra {
+    fn encode_portable(&self, _world: &World3d, out: &mut Vec<u8>) -> Result<(), BaryxError> {
         self.character.capture_state(out);
+        out.extend_from_slice(&self.vehicle.constraint_id().raw().to_le_bytes());
         Ok(())
     }
 
-    fn decode_portable(&mut self, bytes: &[u8]) -> Result<(), BaryxError> {
-        self.character.restore_state(bytes)?;
+    fn decode_portable(&mut self, world: &World3d, bytes: &[u8]) -> Result<(), BaryxError> {
+        let split = bytes
+            .len()
+            .checked_sub(8)
+            .ok_or(BaryxError::MalformedCheckpointFrame)?;
+        let (char_bytes, ordinal_bytes) = bytes.split_at(split);
+        let ordinal = u64::from_le_bytes(
+            ordinal_bytes
+                .try_into()
+                .map_err(|_| BaryxError::MalformedCheckpointFrame)?,
+        );
+        let id = world
+            .constraint_handle(ordinal)
+            .ok_or(BaryxError::MalformedCheckpointFrame)?;
+        let rebound =
+            VehicleController3d::rebind(world, id, baryx_vehicle::VehicleCallbacks3d::default())?;
+        self.character.restore_state(char_bytes)?;
+        self.vehicle = rebound;
         Ok(())
     }
 }

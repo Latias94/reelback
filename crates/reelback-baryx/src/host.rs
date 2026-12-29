@@ -15,7 +15,7 @@ use crate::metadata::{
     verify_step_index, verim_parity_digest,
 };
 use crate::origin::{
-    BaryxError, DEFAULT_MAX_CHECKPOINT_ENVELOPE_BYTES, EnvelopeEncodeInputs,
+    BaryxCapacityParity, BaryxError, DEFAULT_MAX_CHECKPOINT_ENVELOPE_BYTES, EnvelopeEncodeInputs,
     MAX_RECYCLED_SNAPSHOT_POOL, OriginRegistry, decode_adapter_envelope, encode_adapter_envelope,
     next_host_id,
 };
@@ -38,11 +38,19 @@ pub trait RollbackState {
 }
 
 /// Optional codec for the gameplay trailer in a portable checkpoint.
-pub trait PortableState: RollbackState {
-    /// Append the complete trailer.
-    fn encode_portable(&self, out: &mut Vec<u8>) -> Result<(), BaryxError>;
-    /// Validate and restore the complete trailer.
-    fn decode_portable(&mut self, bytes: &[u8]) -> Result<(), BaryxError>;
+///
+/// Both [`encode_portable`](Self::encode_portable) and [`decode_portable`](Self::decode_portable)
+/// receive `&Dim::World` so world-owned controller handles (such as `baryx_vehicle`
+/// `UserConstraintId` ordinals) can be serialized and atomically rebound against the freshly
+/// decoded world inside the checkpoint transaction.
+pub trait PortableState<Dim: BaryxDim>: RollbackState {
+    /// Append the complete trailer for `world`.
+    fn encode_portable(&self, world: &Dim::World, out: &mut Vec<u8>) -> Result<(), BaryxError>;
+    /// Validate and restore the complete trailer against the freshly decoded `world`.
+    ///
+    /// Runs as the final fallible step inside the same composite transaction as `world.decode`;
+    /// returning `Err` atomically rolls back both `world` and `self`.
+    fn decode_portable(&mut self, world: &Dim::World, bytes: &[u8]) -> Result<(), BaryxError>;
 }
 
 /// Gameplay state that can rebase local coordinates alongside the world.
@@ -65,11 +73,11 @@ impl RollbackState for () {
         [0; 32]
     }
 }
-impl PortableState for () {
-    fn encode_portable(&self, _: &mut Vec<u8>) -> Result<(), BaryxError> {
+impl<Dim: BaryxDim> PortableState<Dim> for () {
+    fn encode_portable(&self, _: &Dim::World, _: &mut Vec<u8>) -> Result<(), BaryxError> {
         Ok(())
     }
-    fn decode_portable(&mut self, bytes: &[u8]) -> Result<(), BaryxError> {
+    fn decode_portable(&mut self, _: &Dim::World, bytes: &[u8]) -> Result<(), BaryxError> {
         if bytes.is_empty() {
             Ok(())
         } else {
@@ -85,19 +93,23 @@ impl<Delta> OriginShiftable<Delta> for () {
 
 pub(crate) fn run_world_tx<Dim: BaryxDim, T, E: From<PhysicsError>>(
     world: &mut Dim::World,
-    parity: Dim::Parity,
+    parity: Option<BaryxCapacityParity>,
     run: impl FnOnce(&mut Dim::World) -> Result<T, E>,
 ) -> Result<T, TxError<E>> {
     let result = world.transaction(|world| {
         let value = run(world).map_err(TxError::Op)?;
         // Reapply the local budget before publishing a replacement world. A failed
         // reservation must still be able to roll back the entire operation.
-        Dim::reserve(world, parity).map_err(|e| TxError::Op(e.into()))?;
+        world
+            .reserve_rollback_capacity(parity)
+            .map_err(|e| TxError::Op(e.into()))?;
         Ok(value)
     });
-    // Baryx 0.5 drops its before-image without recycling CoW pages, even on abort.
+    // Ensure local rollback reservations remain active even if the transaction aborted.
     if result.is_err() {
-        Dim::reserve(world, parity).map_err(TxError::Rescue)?;
+        world
+            .reserve_rollback_capacity(parity)
+            .map_err(TxError::Rescue)?;
     }
     result
 }
@@ -134,7 +146,7 @@ fn capture_extra<E: RollbackState>(
 // even if the engine failed to restore its own snapshot.
 fn run_composite_tx<Dim: BaryxDim, E: RollbackState>(
     world: &mut Dim::World,
-    parity: Dim::Parity,
+    parity: Option<BaryxCapacityParity>,
     extra: &mut E,
     run: impl FnOnce(&mut Dim::World, &mut E) -> Result<(), BaryxError>,
 ) -> Result<(), BaryxError> {
@@ -190,7 +202,7 @@ pub trait BaryxSimDriver<Dim: BaryxDim, E = ()> {
 /// entity/quarantine/origin/diagnostic state and optional external controller state.
 pub struct BaryxSnapshot<Dim: BaryxDim, X = ()> {
     world_snap: Dim::WorldSnapshot,
-    reserved_parity: Dim::Parity,
+    reserved_parity: Option<BaryxCapacityParity>,
     host_id: u64,
     meta: Metadata,
     extra: Option<X>,
@@ -286,7 +298,7 @@ pub struct ReconcileContext<'a, Dim: BaryxDim, E> {
 
 /// Persistent adapter metadata and snapshot pool, independent of the live world and gameplay.
 pub struct BaryxAdapter<Dim: BaryxDim> {
-    pub(crate) reserved_parity: Dim::Parity,
+    pub(crate) reserved_parity: Option<BaryxCapacityParity>,
     dt: f32,
     entities_rev: u64,
     host_id: u64,
@@ -303,7 +315,7 @@ impl<Dim: BaryxDim> BaryxAdapter<Dim> {
     #[must_use]
     pub fn new(dt: f32) -> Self {
         Self {
-            reserved_parity: Dim::Parity::default(),
+            reserved_parity: None,
             dt,
             entities_rev: 0,
             host_id: next_host_id(),
@@ -373,7 +385,20 @@ impl<Dim: BaryxDim> BaryxAdapter<Dim> {
     /// or rollback extension state.
     pub fn world_state_digest(&self, world: &Dim::World) -> Result<[u8; 32], BaryxError> {
         let _guard = DeterministicFpGuard::enter();
-        Ok(Dim::digest(world)?)
+        Ok(world.digest()?)
+    }
+
+    /// Reserve a local rollback budget for the bound 2D or 3D world and retain it across
+    /// portable checkpoint imports.
+    pub fn reserve_capacity_parity(
+        &mut self,
+        world: &mut Dim::World,
+        parity: BaryxCapacityParity,
+    ) -> Result<(), BaryxError> {
+        let _guard = DeterministicFpGuard::enter();
+        world.reserve_rollback_capacity(Some(parity))?;
+        self.reserved_parity = Some(parity);
+        Ok(())
     }
 
     /// Enables or disables `baryx` 6-stage `DeterminismLog` capture.
@@ -445,7 +470,7 @@ impl<Dim: BaryxDim> BaryxAdapter<Dim> {
             if matches!(outcome, ReconcileOutcome::Skipped) && !sleep_changed {
                 return Ok(NonDestructiveOutcome::SkippedNoOp);
             }
-            Dim::sync(world)?;
+            world.sync_queries()?;
             Ok(match outcome {
                 ReconcileOutcome::Teleported => NonDestructiveOutcome::Teleported,
                 _ => NonDestructiveOutcome::ReconciledPreservingWarmStart {
@@ -652,7 +677,7 @@ impl<Dim: BaryxDim> BaryxAdapter<Dim> {
         self.check_live(world, id)?;
         run_world_tx::<Dim, _, BaryxError>(world, self.reserved_parity, |world| {
             world.destroy_body(id)?;
-            Ok(Dim::sync(world)?)
+            Ok(world.sync_queries()?)
         })?;
         self.meta.unbind(entity, id);
         self.invalidate_bindings();
@@ -742,10 +767,18 @@ impl<Dim: BaryxDim> BaryxAdapter<Dim> {
         id: BodyId,
         enabled: bool,
     ) -> Result<(), BaryxError> {
-        Dim::set_body_enabled_synced(world, self.reserved_parity, id, enabled)
+        Ok(run_world_tx::<Dim, _, BaryxError>(
+            world,
+            self.reserved_parity,
+            |world| {
+                world.set_body_enabled(id, enabled)?;
+                world.sync_queries()?;
+                Ok(())
+            },
+        )?)
     }
 
-    /// Destroy eligible bindings atomically after validating all handles.
+    /// Destroy eligible bindings atomically via `destroy_bodies_batch` after validating all handles.
     pub fn reclaim_quarantined(
         &mut self,
         world: &mut Dim::World,
@@ -764,10 +797,8 @@ impl<Dim: BaryxDim> BaryxAdapter<Dim> {
             bodies.push(id);
         }
         run_world_tx::<Dim, _, BaryxError>(world, self.reserved_parity, |world| {
-            for &id in &bodies {
-                world.destroy_body(id)?;
-            }
-            Ok(Dim::sync(world)?)
+            world.destroy_bodies_batch(&bodies)?;
+            Ok(world.sync_queries()?)
         })?;
         let mut destroyed = Vec::with_capacity(eligible.len());
         for ((entity, exit_tick), id) in eligible.into_iter().zip(bodies) {
@@ -802,7 +833,9 @@ impl<Dim: BaryxDim> BaryxAdapter<Dim> {
             extra
                 .shift_origin(delta)
                 .map_err(|_| BaryxError::OriginShiftFailed)?;
-            Dim::sync(world).map_err(|_| BaryxError::OriginShiftFailed)
+            world
+                .sync_queries()
+                .map_err(|_| BaryxError::OriginShiftFailed)
         })?;
         self.meta.origin = next_origin;
         Ok(next_origin.epoch())
@@ -816,12 +849,12 @@ impl<Dim: BaryxDim> BaryxAdapter<Dim> {
         let _guard = DeterministicFpGuard::enter();
         Ok(compose_state_digest(
             Dim::DOMAIN,
-            Dim::digest(world)?,
+            world.digest()?,
             self.adapter_metadata_digest(),
             E::IS_STATEFUL.then(|| extra.digest()),
         ))
     }
-    fn encode_checkpoint<D: BaryxSimDriver<Dim, E>, E: PortableState>(
+    fn encode_checkpoint<D: BaryxSimDriver<Dim, E>, E: PortableState<Dim>>(
         &self,
         world: &Dim::World,
         driver: &D,
@@ -836,7 +869,7 @@ impl<Dim: BaryxDim> BaryxAdapter<Dim> {
         let mut world_bytes = Vec::new();
         world.encode(&mut world_bytes, &registry)?;
         let mut extra_bytes = Vec::new();
-        extra.encode_portable(&mut extra_bytes)?;
+        extra.encode_portable(world, &mut extra_bytes)?;
 
         encode_adapter_envelope(
             EnvelopeEncodeInputs {
@@ -942,6 +975,14 @@ impl<Dim: BaryxDim, D, E> BaryxHost<Dim, D, E> {
     /// or rollback extension state.
     pub fn world_state_digest(&self) -> Result<[u8; 32], BaryxError> {
         self.adapter.world_state_digest(&self.world)
+    }
+    /// Set a local hard rollback budget retained across portable checkpoint imports (2D and 3D).
+    pub fn reserve_capacity_parity(
+        &mut self,
+        parity: BaryxCapacityParity,
+    ) -> Result<(), BaryxError> {
+        self.adapter
+            .reserve_capacity_parity(&mut self.world, parity)
     }
     /// Enables or disables `baryx` 6-stage `DeterminismLog` capture.
     pub fn set_determinism_log_enabled(&mut self, enabled: bool) -> Result<(), BaryxError> {
@@ -1172,7 +1213,7 @@ impl<Dim: BaryxDim, D: BaryxSimDriver<Dim, E>, E: RollbackState> RollbackBackend
             let (world_snap, cached_stages) = self.adapter.recycled_pool.pop().unwrap_or_default();
             BaryxSnapshot {
                 world_snap,
-                reserved_parity: Dim::Parity::default(),
+                reserved_parity: None,
                 host_id: self.adapter.host_id,
                 meta: Metadata {
                     bindings: self.adapter.meta.bindings.clone(),
@@ -1203,7 +1244,7 @@ impl<Dim: BaryxDim, D: BaryxSimDriver<Dim, E>, E: RollbackState> RollbackBackend
         if let Some(extra) = snapshot.extra.as_ref() {
             self.extra.restore(extra)?;
         }
-        Dim::sync(self.world)?;
+        self.world.sync_queries()?;
         self.adapter.reserved_parity = snapshot.reserved_parity;
         if !Arc::ptr_eq(&self.adapter.meta.bindings, &snapshot.meta.bindings) {
             self.adapter.invalidate_bindings();
@@ -1272,7 +1313,7 @@ impl<Dim: BaryxDim, D: BaryxSimDriver<Dim, E>, E: RollbackState> NonDestructiveR
     }
 }
 
-impl<Dim: BaryxDim, D: BaryxSimDriver<Dim, E>, E: PortableState> PortableCheckpoint
+impl<Dim: BaryxDim, D: BaryxSimDriver<Dim, E>, E: PortableState<Dim>> PortableCheckpoint
     for BaryxBackendRef<'_, Dim, D, E>
 {
     type Error = BaryxError;
@@ -1292,9 +1333,10 @@ impl<Dim: BaryxDim, D: BaryxSimDriver<Dim, E>, E: PortableState> PortableCheckpo
                 (world.is_body_enabled(id), world.body_user_data(id))
             })
             .map_err(|_| BaryxError::MalformedCheckpointFrame)?;
-            Dim::sync(world)?;
+            world.sync_queries()?;
             Dim::validate_checkpoint_capacity(world, parity)?;
-            extra.decode_portable(decoded.extra_bytes)
+            world.reserve_rollback_capacity(parity)?;
+            extra.decode_portable(world, decoded.extra_bytes)
         })?;
         self.adapter.meta.commit_decoded_envelope(decoded);
         self.adapter.invalidate_bindings();
@@ -1370,7 +1412,7 @@ impl<Dim: BaryxDim, D: BaryxSimDriver<Dim, E>, E: RollbackState> NonDestructiveR
         self.as_backend_ref().reconcile_entity(entity, target)
     }
 }
-impl<Dim: BaryxDim, D: BaryxSimDriver<Dim, E>, E: PortableState> PortableCheckpoint
+impl<Dim: BaryxDim, D: BaryxSimDriver<Dim, E>, E: PortableState<Dim>> PortableCheckpoint
     for BaryxHost<Dim, D, E>
 {
     type Error = BaryxError;

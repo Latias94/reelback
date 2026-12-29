@@ -75,7 +75,7 @@ mod tests_3d {
             Err(BaryxError::DuplicateBody(body))
         );
         assert_eq!(
-            reelback_baryx::PortableState::decode_portable(&mut (), &[1]),
+            reelback_baryx::PortableState::<Dim3d>::decode_portable(&mut (), &World3d::new(), &[1]),
             Err(BaryxError::MalformedCheckpointFrame)
         );
     }
@@ -975,14 +975,34 @@ mod tests_3d_extensions {
             *h.finalize().as_bytes()
         }
     }
-    impl reelback_baryx::PortableState for ArenaState {
-        fn encode_portable(&self, out: &mut Vec<u8>) -> Result<(), BaryxError> {
+    impl reelback_baryx::PortableState<Dim3d> for ArenaState {
+        fn encode_portable(&self, _world: &World3d, out: &mut Vec<u8>) -> Result<(), BaryxError> {
             self.character.capture_state(out);
+            out.extend_from_slice(&self.vehicle.constraint_id().raw().to_le_bytes());
             Ok(())
         }
 
-        fn decode_portable(&mut self, bytes: &[u8]) -> Result<(), BaryxError> {
-            self.character.restore_state(bytes)?;
+        fn decode_portable(&mut self, world: &World3d, bytes: &[u8]) -> Result<(), BaryxError> {
+            let split = bytes
+                .len()
+                .checked_sub(8)
+                .ok_or(BaryxError::MalformedCheckpointFrame)?;
+            let (char_bytes, ordinal_bytes) = bytes.split_at(split);
+            let ordinal = u64::from_le_bytes(
+                ordinal_bytes
+                    .try_into()
+                    .map_err(|_| BaryxError::MalformedCheckpointFrame)?,
+            );
+            let id = world
+                .constraint_handle(ordinal)
+                .ok_or(BaryxError::MalformedCheckpointFrame)?;
+            let rebound = VehicleController3d::rebind(
+                world,
+                id,
+                baryx_vehicle::VehicleCallbacks3d::default(),
+            )?;
+            self.character.restore_state(char_bytes)?;
+            self.vehicle = rebound;
             Ok(())
         }
     }
@@ -1262,7 +1282,7 @@ mod tests_2d {
     #[test]
     fn reject_unhandled_extra() {
         assert_eq!(
-            reelback_baryx::PortableState::decode_portable(&mut (), &[1]),
+            reelback_baryx::PortableState::<Dim2d>::decode_portable(&mut (), &World2d::new(), &[1]),
             Err(reelback_baryx::BaryxError::MalformedCheckpointFrame)
         );
     }
@@ -1288,7 +1308,7 @@ mod tests_2d {
                     let _ = world.apply_force(id, Vec2::new(fx, 0.0));
                 }
             }
-            world.step_default(dt).map_err(Into::into)
+            world.step(dt).map_err(Into::into)
         }
     }
 
@@ -1305,7 +1325,7 @@ mod tests_2d {
                 ShapeDesc2d::new(Shape2d::Box(Box2d::try_new(Vec2::splat(0.5)).unwrap())),
             )
             .unwrap();
-        host.world_mut().sync_queries();
+        host.world_mut().sync_queries().unwrap();
 
         // Duplicate EntityKey rejected cleanly.
         assert_eq!(
@@ -1409,7 +1429,7 @@ mod tests_2d {
                 ShapeDesc2d::new(Shape2d::Box(Box2d::try_new(Vec2::splat(0.5)).unwrap())),
             )
             .unwrap();
-        host.world_mut().sync_queries();
+        host.world_mut().sync_queries().unwrap();
 
         host.step(
             BeforeFrame(0),
@@ -1503,7 +1523,7 @@ fn planar_character_and_body_share_global_kinematics() {
             _: &[()],
             _: &mut StepContext<'_, ()>,
         ) -> Result<(), reelback_baryx::BaryxError> {
-            step.world_mut().step_default(dt).map_err(Into::into)
+            step.world_mut().step(dt).map_err(Into::into)
         }
     }
     let mut host = BaryxHost2d::new(World2d::new(), Driver, 1. / 60.);

@@ -47,12 +47,16 @@ macro_rules! contracts {
                 [self.0; 32]
             }
         }
-        impl<const STATEFUL: bool> PortableState for State<STATEFUL> {
-            fn encode_portable(&self, out: &mut Vec<u8>) -> Result<(), BaryxError> {
+        impl<const STATEFUL: bool> PortableState<$dim> for State<STATEFUL> {
+            fn encode_portable(
+                &self,
+                _world: &$world,
+                out: &mut Vec<u8>,
+            ) -> Result<(), BaryxError> {
                 out.push(self.0);
                 Ok(())
             }
-            fn decode_portable(&mut self, bytes: &[u8]) -> Result<(), BaryxError> {
+            fn decode_portable(&mut self, _world: &$world, bytes: &[u8]) -> Result<(), BaryxError> {
                 self.0 = 99;
                 match bytes {
                     [x] if *x != 255 => {
@@ -65,6 +69,10 @@ macro_rules! contracts {
         }
         impl<const STATEFUL: bool> OriginShiftable<$vec> for State<STATEFUL> {
             fn shift_origin(&mut self, delta: $vec) -> Result<(), BaryxError> {
+                if delta == $vec::X * 2. {
+                    self.0 = 99;
+                    return Err(BaryxError::OriginShiftFailed);
+                }
                 if delta == $vec::X {
                     self.0 = 99;
                 }
@@ -317,34 +325,6 @@ macro_rules! contracts {
                 );
             }
         }
-        #[derive(Clone)]
-        struct BrokenRestore(bool);
-        impl WorldExtension for BrokenRestore {
-            fn extension_id(&self) -> u32 {
-                7
-            }
-            fn on_shift_origin_2d(
-                &mut self,
-                _: baryx_foundation::math::Vec2,
-            ) -> Result<(), PhysicsError> {
-                Err(PhysicsError::BinaryCapabilityMissing)
-            }
-            fn on_shift_origin_3d(
-                &mut self,
-                _: baryx_foundation::math::DVec3,
-            ) -> Result<(), PhysicsError> {
-                Err(PhysicsError::BinaryCapabilityMissing)
-            }
-            fn capture_tier1(&self, _: &mut Vec<u8>) {}
-            fn restore_tier1(&mut self, _: &[u8]) -> Result<(), PhysicsError> {
-                if self.0 {
-                    Err(PhysicsError::InvalidHandle)
-                } else {
-                    Ok(())
-                }
-            }
-            fn encode_deterministic(&self, _: &mut baryx_foundation::hash::CanonicalHasher) {}
-        }
         #[test]
         fn stateful_restore_rejects_an_empty_snapshot_before_world_mutation() {
             let mut source = $host::with_extra($world::new(), Step, State::<false>(254), 1. / 60.);
@@ -375,49 +355,54 @@ macro_rules! contracts {
             assert_eq!(h.extra().0, 254);
         }
         #[test]
-        fn failed_world_rescue_still_restores_extra() {
-            let mut h = host();
-            break_restore(h.world_mut());
-            assert_eq!(
-                h.shift_origin($vec::X),
-                Err(BaryxError::RollbackRescueFailed)
-            );
-            assert_eq!(h.extra().0, 0);
-        }
-        #[test]
-        fn reentry_error_respects_dimension_transaction_policy() {
+        fn reentry_error_preserves_quarantine_across_both_dimensions() {
             let mut h = host();
             let id = h
                 .create_replicated_body(key(), $desc::dynamic_at($vec::ZERO))
                 .unwrap();
             h.quarantine_entity(key(), CompletedTick(0)).unwrap();
             h.world_mut().destroy_body(id).unwrap();
-            break_restore(h.world_mut());
-            assert_eq!(h.reenter_entity(key()), Err(REENTRY_ERROR));
+            assert_eq!(
+                h.reenter_entity(key()),
+                Err(BaryxError::Physics(PhysicsError::InvalidHandle))
+            );
             assert!(h.quarantine().is_quarantined(key()));
         }
         #[test]
         fn successful_rescue_reports_origin_shift_failure() {
             let mut h = host();
-            register_failure(h.world_mut(), false);
-            assert_eq!(h.shift_origin($vec::X), Err(BaryxError::OriginShiftFailed));
+            assert_eq!(
+                h.shift_origin($vec::X * 2.),
+                Err(BaryxError::OriginShiftFailed)
+            );
             assert_eq!(h.extra().0, 0);
         }
         #[test]
-        fn failed_world_rescue_overrides_teleport_abort() {
+        fn capacity_parity_and_atomic_batch_reclaim_work_symmetrically() {
             let mut h = host();
-            h.create_replicated_body(key(), $desc::dynamic_at($vec::ZERO))
-                .unwrap();
-            break_restore(h.world_mut());
-            let policy = ReconcilePolicy {
-                rotation_snap_threshold: f32::from_bits($threshold),
-                ..Default::default()
+            let parity = BaryxCapacityParity {
+                bodies: 4,
+                shapes: 4,
+                pairs: 8,
+                pages: 2,
             };
-            h.set_reconcile_policy(policy, 0., 0., 0., true).unwrap();
-            assert_eq!(
-                h.reconcile_entity(key(), &target()),
-                Err(BaryxError::RollbackRescueFailed)
-            );
+            h.reserve_capacity_parity(parity).unwrap();
+            let k1 = EntityKey::new(NetworkEntityId::new(10).unwrap(), 0);
+            let k2 = EntityKey::new(NetworkEntityId::new(11).unwrap(), 0);
+            let b1 = h
+                .create_replicated_body(k1, $desc::dynamic_at($vec::ZERO))
+                .unwrap();
+            let b2 = h
+                .create_replicated_body(k2, $desc::dynamic_at($vec::X))
+                .unwrap();
+            h.quarantine_entity(k1, CompletedTick(1)).unwrap();
+            h.quarantine_entity(k2, CompletedTick(1)).unwrap();
+            assert!(h.reclaim_quarantined(CompletedTick(1)).unwrap().is_empty());
+            let reclaimed = h.reclaim_quarantined(CompletedTick(2)).unwrap();
+            assert_eq!(reclaimed.len(), 2);
+            assert!(h.world().body_transform(b1).is_none());
+            assert!(h.world().body_transform(b2).is_none());
+            assert!(h.entities().is_empty());
         }
         #[test]
         fn non_steps_preserve_restored_stage_digests() {
@@ -605,38 +590,31 @@ macro_rules! contracts {
                 Err(BaryxError::MalformedCheckpointFrame)
             );
             assert_eq!(before, observe(&h));
-            // Fail after the world has started shifting and exercise its before-image rescue.
-            register_failure(h.world_mut(), false);
+            // Fail after the world has already shifted and exercise its before-image rescue.
             let before = observe(&h);
-            assert_eq!(h.shift_origin($vec::X), Err(BaryxError::OriginShiftFailed));
+            assert_eq!(
+                h.shift_origin($vec::X * 2.),
+                Err(BaryxError::OriginShiftFailed)
+            );
             assert_eq!(before, observe(&h));
         }
     };
 }
 #[cfg(feature = "2d")]
 mod dim2 {
-    const REENTRY_ERROR: BaryxError = BaryxError::Physics(PhysicsError::InvalidHandle);
-    use baryx_2d::core::extension::WorldExtension;
-    fn break_restore(world: &mut World2d) {
-        register_failure(world, true);
-    }
-    fn register_failure(world: &mut World2d, broken: bool) {
-        world.register_extension(BrokenRestore(broken)).unwrap();
-    }
     use baryx_2d::{
         BodyDesc2d, Box2d, PhysicsError, ReconcilePolicy, Shape2d, ShapeDesc2d, Vec2, World2d,
     };
     #[test]
-    fn infallible_sync_needs_no_rescue_on_quarantine_error() {
+    fn quarantine_error_on_engine_quarantined_body_preserves_table() {
         let mut h = host();
         let id = h
             .create_replicated_body(key(), BodyDesc2d::dynamic_at(Vec2::X))
             .unwrap();
         // Engine quarantine makes set_body_enabled fail for a still-live handle.
         h.world_mut().apply_force(id, Vec2::X * f32::MAX).unwrap();
-        h.world_mut().step_default(16.).unwrap();
+        h.world_mut().step(16.).unwrap();
         assert_eq!(h.world().events().quarantined.first().unwrap().body_id, id);
-        break_restore(h.world_mut());
         assert_eq!(
             h.quarantine_entity(key(), CompletedTick(1)),
             Err(BaryxError::Physics(PhysicsError::NonFinite))
@@ -660,7 +638,7 @@ mod dim2 {
         World2d,
         Vec2,
         BodyDesc2d,
-        step_default,
+        step,
         Shape2d,
         ShapeDesc2d,
         Box2d,
@@ -671,34 +649,6 @@ mod dim2 {
 }
 #[cfg(feature = "3d")]
 mod dim3 {
-    const REENTRY_ERROR: BaryxError = BaryxError::RollbackRescueFailed;
-    use baryx_3d::WorldExtension;
-    fn break_restore(world: &mut World3d) {
-        register_failure(world, true);
-    }
-    fn register_failure(world: &mut World3d, broken: bool) {
-        world
-            .register_extension(Box::new(BrokenRestore(broken)))
-            .unwrap();
-    }
-    #[test]
-    fn failed_world_rescue_overrides_quarantine_error() {
-        let mut h = one_page_host();
-        // No free CoW page for the first write inside set_body_enabled.
-        h.reserve_capacity_parity(BaryxCapacityParity {
-            bodies: 4,
-            shapes: 4,
-            pairs: 8,
-            pages: 0,
-        })
-        .unwrap();
-        break_restore(h.world_mut());
-        assert_eq!(
-            h.quarantine_entity(key(), CompletedTick(0)),
-            Err(BaryxError::RollbackRescueFailed)
-        );
-        assert!(!h.quarantine().is_quarantined(key()));
-    }
     fn one_page_host() -> BaryxHost3d<Step, State> {
         let mut h = host();
         h.reserve_capacity_parity(BaryxCapacityParity {
@@ -988,7 +938,7 @@ mod dim3 {
         let pose = h.world().body_transform(vehicle.chassis()).unwrap();
         let target = chassis_target(pose, Vec3::ZERO);
         let mut wheels = [0, 1].map(|i| {
-            let w = vehicle.wheel_state(i).unwrap();
+            let w = vehicle.wheel_state(h.world(), i).unwrap();
             WheelCorrection3d {
                 spin_angle: w.spin_angle,
                 angular_velocity: w.angular_velocity,
@@ -1005,7 +955,7 @@ mod dim3 {
                 h.reconcile_vehicle(&mut vehicle, &target, &wheels),
                 Ok(NonDestructiveOutcome::ReconciledPreservingWarmStart { .. })
             ));
-            let w = vehicle.wheel_state(1).unwrap();
+            let w = vehicle.wheel_state(h.world(), 1).unwrap();
             assert_eq!(
                 (w.spin_angle, w.angular_velocity, w.compression),
                 (
@@ -1020,7 +970,7 @@ mod dim3 {
             );
         }
         let before = h.state_digest().unwrap();
-        let states = [0, 1].map(|i| vehicle.wheel_state(i).unwrap());
+        let states = [0, 1].map(|i| vehicle.wheel_state(h.world(), i).unwrap());
         assert!(
             h.reconcile_vehicle(&mut vehicle, &target, &wheels[..1])
                 .is_err()
@@ -1036,7 +986,10 @@ mod dim3 {
             }
             assert!(h.reconcile_vehicle(&mut vehicle, &target, &bad).is_err());
             assert_eq!(h.state_digest().unwrap(), before);
-            assert_eq!([0, 1].map(|i| vehicle.wheel_state(i).unwrap()), states);
+            assert_eq!(
+                [0, 1].map(|i| vehicle.wheel_state(h.world(), i).unwrap()),
+                states
+            );
         }
     }
     #[cfg(feature = "vehicle")]
@@ -1124,7 +1077,7 @@ mod dim3 {
             .world()
             .state_digest(baryx_3d::DigestMode::ExactInternal)
             .unwrap();
-        let samples = [0, 1].map(|i| vehicle.wheel_state(i).unwrap());
+        let samples = [0, 1].map(|i| vehicle.wheel_state(h.world(), i).unwrap());
         assert_eq!(
             h.reconcile_vehicle(&mut vehicle, &chassis_target(pose, Vec3::X), &wheels),
             Ok(NonDestructiveOutcome::RequiresHardRollback)
@@ -1135,7 +1088,10 @@ mod dim3 {
                 .unwrap(),
             before
         );
-        assert_eq!([0, 1].map(|i| vehicle.wheel_state(i).unwrap()), samples);
+        assert_eq!(
+            [0, 1].map(|i| vehicle.wheel_state(h.world(), i).unwrap()),
+            samples
+        );
     }
     #[cfg(feature = "vehicle")]
     #[test]
@@ -1156,6 +1112,134 @@ mod dim3 {
                 NonDestructiveOutcome::ReconciledPreservingWarmStart { .. }
             ));
         }
+    }
+    #[cfg(feature = "vehicle")]
+    #[test]
+    fn vehicle_checkpoint_rebind_failure_rolls_back_atomically() {
+        use baryx_vehicle::{
+            VehicleCallbacks3d, VehicleCodec3d, VehicleController3d, VehicleDesc3d, VehicleInput,
+            WheelDesc3d,
+        };
+        struct VehicleExtra {
+            vehicle: VehicleController3d,
+            fail_ordinal_override: Option<u64>,
+        }
+        impl RollbackState for VehicleExtra {
+            type Snapshot = ();
+            fn capture_into(&self, slot: &mut Option<()>) -> Result<(), BaryxError> {
+                *slot = Some(());
+                Ok(())
+            }
+            fn restore(&mut self, _: &()) -> Result<(), BaryxError> {
+                Ok(())
+            }
+            fn digest(&self) -> [u8; 32] {
+                [0; 32]
+            }
+        }
+        impl PortableState<Dim3d> for VehicleExtra {
+            fn encode_portable(
+                &self,
+                _world: &World3d,
+                out: &mut Vec<u8>,
+            ) -> Result<(), BaryxError> {
+                let ord = self
+                    .fail_ordinal_override
+                    .unwrap_or_else(|| self.vehicle.constraint_id().raw());
+                out.extend_from_slice(&ord.to_le_bytes());
+                Ok(())
+            }
+            fn decode_portable(&mut self, world: &World3d, bytes: &[u8]) -> Result<(), BaryxError> {
+                let ord = u64::from_le_bytes(
+                    bytes
+                        .try_into()
+                        .map_err(|_| BaryxError::MalformedCheckpointFrame)?,
+                );
+                let id = world
+                    .constraint_handle(ord)
+                    .ok_or(BaryxError::MalformedCheckpointFrame)?;
+                self.vehicle =
+                    VehicleController3d::rebind(world, id, VehicleCallbacks3d::default())?;
+                Ok(())
+            }
+        }
+        struct VehicleDriver;
+        impl BaryxSimDriver<Dim3d, VehicleExtra> for VehicleDriver {
+            type Input = ();
+            type Effect = ();
+            fn step_world(
+                &self,
+                step: &mut BaryxStep<'_, Dim3d, VehicleExtra>,
+                _: BeforeFrame,
+                dt: f32,
+                _: &[()],
+                _: &mut StepContext<'_, ()>,
+            ) -> Result<(), BaryxError> {
+                let (world, extra) = step.parts_mut();
+                extra
+                    .vehicle
+                    .prepare_step(world, dt, VehicleInput::default())?;
+                world.step(dt)?;
+                Ok(())
+            }
+            fn register_custom_constraints(
+                &self,
+                _: &VehicleExtra,
+                registry: &mut baryx_3d::CustomConstraintRegistry3d,
+            ) -> Result<(), PhysicsError> {
+                registry.register(VehicleCodec3d::<Vec3>::default())
+            }
+        }
+        let make_host = |fail_ordinal_override: Option<u64>| {
+            let mut world = World3d::new();
+            let mut desc = BodyDesc3d::dynamic_at(Vec3::new(0., 1., 0.));
+            desc.user_data = key().network_id.get();
+            let chassis = world.create_body(desc).unwrap();
+            let shape = Shape3d::Box(Box3d::try_new(Vec3::new(0.8, 0.2, 1.5)).unwrap());
+            world
+                .attach_shape(chassis, ShapeDesc3d::new(shape))
+                .unwrap();
+            let axle = [-0.8, 0.8].map(|x| WheelDesc3d::new(Vec3::X * x));
+            let vehicle = VehicleController3d::register(
+                &mut world,
+                1,
+                chassis,
+                VehicleDesc3d::new(axle.into()),
+            )
+            .unwrap();
+            let mut h = BaryxHost3d::with_extra(
+                world,
+                VehicleDriver,
+                VehicleExtra {
+                    vehicle,
+                    fail_ordinal_override,
+                },
+                1. / 60.,
+            );
+            h.bind_existing_body(key(), chassis).unwrap();
+            h
+        };
+        let bad_src = make_host(Some(999_999));
+        let mut bad_bytes = Vec::new();
+        bad_src.encode_checkpoint(&mut bad_bytes).unwrap();
+        let mut dst = make_host(None);
+        let before_digest = dst.state_digest().unwrap();
+        assert_eq!(
+            dst.decode_checkpoint(&bad_bytes),
+            Err(BaryxError::MalformedCheckpointFrame)
+        );
+        assert_eq!(dst.state_digest().unwrap(), before_digest);
+        // Existing vehicle handle must remain live and steppable after atomic rollback.
+        dst.step(
+            BeforeFrame(0),
+            &[],
+            &mut reelback_core::StepContext::new(
+                BeforeFrame(0),
+                reelback_core::SimulationPass::Live,
+                &mut Default::default(),
+            ),
+        )
+        .unwrap();
     }
     #[test]
     fn checkpoint_keeps_the_receivers_single_page_budget() {

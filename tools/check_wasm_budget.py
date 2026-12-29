@@ -17,7 +17,7 @@ import tempfile
 import time
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
-PINNED_GOLDEN_DIGEST = "6b2879f732e3202e12b6ebe9292edadb22a9ba00ce2248b057f3445ec1f93edb"
+PINNED_GOLDEN_DIGEST = "0fcb96615e731043a8ee1f5ebbe73120e7b5daab9505368507beeb1d69ac328e"
 # Full-stack browser demo (`ServerRoom` + `ClientRoom` + `SimNet` + `DeterministicSession`).
 # Measured ~164 KiB gzip after Wave C (full Mode B structural lifecycle, CutAssembler, causal
 # events, and container consolidation); 192 KiB catches regressions while leaving clean headroom.

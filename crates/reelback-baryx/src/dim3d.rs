@@ -1,3 +1,4 @@
+use crate::BaryxCapacityParity;
 #[cfg(any(feature = "character", feature = "vehicle"))]
 use crate::NonDestructiveOutcome;
 #[cfg(feature = "character")]
@@ -5,12 +6,12 @@ use crate::engine::ReconcilePolicy;
 use crate::engine::{Correction, Hooks};
 #[cfg(feature = "character")]
 use crate::host::map_reconcile_outcome;
-use crate::{BaryxCapacityParity, host::run_world_tx};
 use crate::{BaryxDim, BaryxError, BaryxHost, BaryxSnapshot, ReconcileKinematics};
 use baryx_3d::{
-    BodyDesc3d, BodyId, BodyPose3d, BodyType, CustomConstraintRegistry3d, DigestMode, PhysicsError,
-    Quat, Vec3, World3d, World3dSnapshot,
+    BodyDesc3d, BodyId, BodyPose3d, BodyType, CustomConstraintRegistry3d, PhysicsError, Quat, Vec3,
+    World3d, World3dSnapshot,
 };
+#[cfg(any(feature = "character", feature = "vehicle"))]
 use verim::fp_guard::DeterministicFpGuard;
 
 /// Local 3D Baryx world.
@@ -31,26 +32,10 @@ impl BaryxDim for Dim3d {
     type ShiftDelta = Vec3;
     type Pose = BodyPose3d<Vec3>;
     type AngularVelocity = Vec3;
-    type Parity = Option<BaryxCapacityParity>;
     const MAGIC: &'static [u8; 8] = b"RBBX3D02";
     const DOMAIN: &'static [u8] = b"reelback.baryx3d.state_digest.v2";
 }
 impl Hooks<Dim3d> for Dim3d {
-    fn digest(world: &World3d) -> Result<[u8; 32], PhysicsError> {
-        world.state_digest(DigestMode::ExactInternal)
-    }
-    fn sync(world: &mut World3d) -> Result<(), PhysicsError> {
-        world.sync_queries().map(|_| ())
-    }
-    fn reserve(
-        world: &mut World3d,
-        parity: Option<BaryxCapacityParity>,
-    ) -> Result<(), PhysicsError> {
-        if let Some(p) = parity {
-            world.reserve_rollback_capacity(p.bodies, p.shapes, p.pairs, p.pages)?;
-        }
-        Ok(())
-    }
     fn validate_checkpoint_capacity(
         world: &World3d,
         parity: Option<BaryxCapacityParity>,
@@ -67,22 +52,6 @@ impl Hooks<Dim3d> for Dim3d {
             return Ok(());
         }
         validate_awake_pairs(world, p.pairs)
-    }
-    fn set_body_enabled_synced(
-        world: &mut World3d,
-        parity: Option<BaryxCapacityParity>,
-        id: BodyId,
-        enabled: bool,
-    ) -> Result<(), BaryxError> {
-        Ok(run_world_tx::<Self, _, BaryxError>(
-            world,
-            parity,
-            |world| {
-                world.set_body_enabled(id, enabled)?;
-                world.sync_queries()?;
-                Ok(())
-            },
-        )?)
     }
     fn displacement(delta: Vec3) -> [f64; 3] {
         [delta.x.into(), delta.y.into(), delta.z.into()]
@@ -206,17 +175,9 @@ fn validate_awake_pairs(world: &World3d, mut remaining: usize) -> Result<(), Phy
     result
 }
 
+#[cfg(feature = "vehicle")]
 impl<D, E> BaryxHost3d<D, E> {
-    /// Set a local hard budget retained across portable checkpoint imports.
-    pub fn reserve_capacity_parity(
-        &mut self,
-        parity: BaryxCapacityParity,
-    ) -> Result<(), BaryxError> {
-        self.adapter
-            .reserve_capacity_parity(&mut self.world, parity)
-    }
     /// Correct a registered chassis and wheels using global position in meters.
-    #[cfg(feature = "vehicle")]
     pub fn reconcile_vehicle(
         &mut self,
         vehicle: &mut baryx_vehicle::VehicleController3d,
@@ -227,21 +188,10 @@ impl<D, E> BaryxHost3d<D, E> {
             .reconcile_vehicle(&mut self.world, vehicle, target, wheels)
     }
 }
+#[cfg(feature = "vehicle")]
 impl BaryxAdapter3d {
-    /// Reserve a local rollback budget for the bound world.
-    pub fn reserve_capacity_parity(
-        &mut self,
-        world: &mut World3d,
-        parity: BaryxCapacityParity,
-    ) -> Result<(), BaryxError> {
-        let _guard = DeterministicFpGuard::enter();
-        Dim3d::reserve(world, Some(parity))?;
-        self.reserved_parity = Some(parity);
-        Ok(())
-    }
     /// Apply global chassis kinematics and wheel samples as one transaction.
     /// Wheel samples must match exactly for a chassis deadband skip.
-    #[cfg(feature = "vehicle")]
     pub fn reconcile_vehicle(
         &self,
         world: &mut World3d,
@@ -261,7 +211,7 @@ impl BaryxAdapter3d {
             {
                 return Err(PhysicsError::NonFinite.into());
             }
-            let current = vehicle.wheel_state(index)?;
+            let current = vehicle.wheel_state(world, index)?;
             unchanged &= sample.spin_angle == current.spin_angle
                 && sample.angular_velocity == current.angular_velocity
                 && sample.compression == current.compression;

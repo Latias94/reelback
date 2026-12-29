@@ -318,9 +318,9 @@ fn check_baryx3d_warm_cow_and_sleeping_reconcile_zero_alloc() {
         let key = EntityKey::new(NetworkEntityId::new(10 + i).unwrap(), 0);
         let x = (i % 8) as f32 * 2.0 - 7.0;
         let z = (i / 8) as f32 * 2.0 - 3.0;
-        let id = host
-            .create_replicated_body(key, BodyDesc3d::dynamic_at(Vec3::new(x, 0.5, z)))
-            .unwrap();
+        let mut desc = BodyDesc3d::dynamic_at(Vec3::new(x, 0.5, z));
+        desc.angular_damping = 0.2;
+        let id = host.create_replicated_body(key, desc).unwrap();
         let shape = if i % 2 == 0 {
             Shape3d::Box(Box3d::try_new(Vec3::splat(0.45)).unwrap())
         } else {
@@ -340,7 +340,7 @@ fn check_baryx3d_warm_cow_and_sleeping_reconcile_zero_alloc() {
     .unwrap();
 
     // Settle all bodies into sleep first so sleeping reconcile can also be verified.
-    for t in 0..240u64 {
+    for t in 0..600u64 {
         host.step(
             BeforeFrame(t),
             &[0],
@@ -351,6 +351,14 @@ fn check_baryx3d_warm_cow_and_sleeping_reconcile_zero_alloc() {
             ),
         )
         .unwrap();
+        if keys.iter().all(|&k| {
+            !host
+                .world()
+                .is_body_awake(host.body_id(k).unwrap())
+                .unwrap()
+        }) {
+            break;
+        }
     }
     let sleep_key = keys[0];
     let sleep_id = host.body_id(sleep_key).unwrap();

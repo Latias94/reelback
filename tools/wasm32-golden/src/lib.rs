@@ -10,7 +10,7 @@ use std::fmt::Write as _;
 use std::sync::atomic::{AtomicU8, Ordering};
 
 use baryx_3d::{
-    BodyDesc3d, BodyId, Box3d, CommandBuffer3d, HalfSpace3d, PhysicsError, Shape3d, ShapeDesc3d,
+    BodyDesc3d, Box3d, CommandBuffer3d, HalfSpace3d, PhysicsError, Shape3d, ShapeDesc3d,
     Sphere3d, Vec3, World3d,
 };
 use baryx_character::{CharacterSettings3d, CharacterVirtual3d, UpdateSettings};
@@ -209,14 +209,34 @@ impl RollbackState for GoldenExtra {
     }
 }
 
-impl PortableState for GoldenExtra {
-    fn encode_portable(&self, out: &mut Vec<u8>) -> Result<(), BaryxError> {
+impl PortableState<Dim3d> for GoldenExtra {
+    fn encode_portable(&self, _world: &World3d, out: &mut Vec<u8>) -> Result<(), BaryxError> {
         self.character.capture_state(out);
+        out.extend_from_slice(&self.vehicle.constraint_id().raw().to_le_bytes());
         Ok(())
     }
 
-    fn decode_portable(&mut self, bytes: &[u8]) -> Result<(), BaryxError> {
-        self.character.restore_state(bytes)?;
+    fn decode_portable(&mut self, world: &World3d, bytes: &[u8]) -> Result<(), BaryxError> {
+        let split = bytes
+            .len()
+            .checked_sub(8)
+            .ok_or(BaryxError::MalformedCheckpointFrame)?;
+        let (char_bytes, ordinal_bytes) = bytes.split_at(split);
+        let ordinal = u64::from_le_bytes(
+            ordinal_bytes
+                .try_into()
+                .map_err(|_| BaryxError::MalformedCheckpointFrame)?,
+        );
+        let id = world
+            .constraint_handle(ordinal)
+            .ok_or(BaryxError::MalformedCheckpointFrame)?;
+        let rebound = VehicleController3d::rebind(
+            world,
+            id,
+            baryx_vehicle::VehicleCallbacks3d::default(),
+        )?;
+        self.character.restore_state(char_bytes)?;
+        self.vehicle = rebound;
         Ok(())
     }
 }

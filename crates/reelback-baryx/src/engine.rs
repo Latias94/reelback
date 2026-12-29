@@ -1,10 +1,10 @@
-//! Static dispatch over Baryx 0.5's two unrelated concrete world APIs.
-use crate::{BaryxError, ReconcileKinematics, StageDigestEntry};
+//! Static dispatch over Baryx 0.6's symmetric 2D and 3D world APIs.
+use crate::{BaryxCapacityParity, BaryxError, ReconcileKinematics, StageDigestEntry};
 use alloc::vec::Vec;
 #[cfg(feature = "2d")]
-pub(crate) use baryx_2d::{BodyType, ReconcileOutcome, ReconcilePolicy};
+pub(crate) use baryx_2d::{BodyType, DigestMode, ReconcileOutcome, ReconcilePolicy};
 #[cfg(not(feature = "2d"))]
-pub(crate) use baryx_3d::{BodyType, ReconcileOutcome, ReconcilePolicy};
+pub(crate) use baryx_3d::{BodyType, DigestMode, ReconcileOutcome, ReconcilePolicy};
 use baryx_foundation::{binary::BinaryLimits, error::PhysicsError, id::BodyId};
 
 /// Sealed dimension of a local f32 Baryx host. Both engines share foundation `BodyId`.
@@ -23,8 +23,6 @@ pub trait BaryxDim: Sized + Hooks<Self> {
     type Pose;
     /// Scalar in 2D, vector in 3D.
     type AngularVelocity;
-    /// Host-local rollback budget, empty in 2D.
-    type Parity: Copy + Default;
     /// Portable envelope identifier, also used for metadata hashing.
     const MAGIC: &'static [u8; 8];
     /// Composite state digest domain.
@@ -43,21 +41,10 @@ pub struct Correction<D: BaryxDim> {
 
 // Private supertrait seals the dimension and keeps internal operations off the public API.
 pub trait Hooks<D: BaryxDim> {
-    fn digest(world: &D::World) -> Result<[u8; 32], PhysicsError>;
-    fn sync(world: &mut D::World) -> Result<(), PhysicsError>;
-    fn reserve(world: &mut D::World, parity: D::Parity) -> Result<(), PhysicsError>;
     fn validate_checkpoint_capacity(
-        _world: &D::World,
-        _parity: D::Parity,
-    ) -> Result<(), PhysicsError> {
-        Ok(())
-    }
-    fn set_body_enabled_synced(
-        world: &mut D::World,
-        parity: D::Parity,
-        id: BodyId,
-        enabled: bool,
-    ) -> Result<(), BaryxError>;
+        world: &D::World,
+        parity: Option<BaryxCapacityParity>,
+    ) -> Result<(), PhysicsError>;
     fn displacement(delta: D::ShiftDelta) -> [f64; 3];
     fn correction(
         world: &D::World,
@@ -73,6 +60,12 @@ pub trait Engine<D: BaryxDim>: Sized {
         &mut self,
         run: impl FnOnce(&mut Self) -> Result<T, E>,
     ) -> Result<T, E>;
+    fn digest(&self) -> Result<[u8; 32], PhysicsError>;
+    fn sync_queries(&mut self) -> Result<(), PhysicsError>;
+    fn reserve_rollback_capacity(
+        &mut self,
+        parity: Option<BaryxCapacityParity>,
+    ) -> Result<(), PhysicsError>;
     fn capture_snapshot(&mut self, out: &mut D::WorldSnapshot);
     fn restore_snapshot(&mut self, snap: &D::WorldSnapshot) -> Result<(), PhysicsError>;
     fn recycle_snapshot(&mut self, snap: &mut D::WorldSnapshot);
@@ -81,9 +74,11 @@ pub trait Engine<D: BaryxDim>: Sized {
     fn stages(&self, out: &mut Vec<StageDigestEntry>);
     fn create(&mut self, desc: D::BodyDesc, user_data: u64) -> Result<BodyId, PhysicsError>;
     fn destroy_body(&mut self, id: BodyId) -> Result<(), PhysicsError>;
+    fn destroy_bodies_batch(&mut self, ids: &[BodyId]) -> Result<(), PhysicsError>;
     fn exists(&self, id: BodyId) -> bool;
     fn body_user_data(&self, id: BodyId) -> Option<u64>;
     fn is_body_enabled(&self, id: BodyId) -> Option<bool>;
+    fn set_body_enabled(&mut self, id: BodyId, enabled: bool) -> Result<(), PhysicsError>;
     fn body_type(&self, id: BodyId) -> Option<BodyType>;
     fn is_body_awake(&self, id: BodyId) -> Option<bool>;
     fn set_body_sleeping(&mut self, id: BodyId, sleep: bool) -> Result<(), PhysicsError>;
@@ -115,6 +110,23 @@ macro_rules! impl_engine {
                 run: impl FnOnce(&mut Self) -> Result<T, E>,
             ) -> Result<T, E> {
                 self.try_sync_transaction(run)
+            }
+            fn digest(&self) -> Result<[u8; 32], PhysicsError> {
+                self.state_digest(DigestMode::ExactInternal)
+            }
+            fn sync_queries(&mut self) -> Result<(), PhysicsError> {
+                <$world>::sync_queries(self).map(|_| ())
+            }
+            fn reserve_rollback_capacity(
+                &mut self,
+                parity: Option<BaryxCapacityParity>,
+            ) -> Result<(), PhysicsError> {
+                if let Some(p) = parity {
+                    <$world>::reserve_rollback_capacity(
+                        self, p.bodies, p.shapes, p.pairs, p.pages,
+                    )?;
+                }
+                Ok(())
             }
             fn capture_snapshot(&mut self, out: &mut <$dim as BaryxDim>::WorldSnapshot) {
                 <$world>::capture_snapshot(self, out)
@@ -157,6 +169,9 @@ macro_rules! impl_engine {
             fn destroy_body(&mut self, id: BodyId) -> Result<(), PhysicsError> {
                 self.destroy_body(id)
             }
+            fn destroy_bodies_batch(&mut self, ids: &[BodyId]) -> Result<(), PhysicsError> {
+                <$world>::destroy_bodies_batch(self, ids)
+            }
             fn exists(&self, id: BodyId) -> bool {
                 self.body_transform(id).is_some()
             }
@@ -165,6 +180,9 @@ macro_rules! impl_engine {
             }
             fn is_body_enabled(&self, id: BodyId) -> Option<bool> {
                 self.is_body_enabled(id)
+            }
+            fn set_body_enabled(&mut self, id: BodyId, enabled: bool) -> Result<(), PhysicsError> {
+                <$world>::set_body_enabled(self, id, enabled)
             }
             fn body_type(&self, id: BodyId) -> Option<BodyType> {
                 self.body_type(id)
