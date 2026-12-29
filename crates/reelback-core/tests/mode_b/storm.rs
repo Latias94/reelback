@@ -3,9 +3,9 @@ use reelback_core::{
     AuthorityCoverage, ClientRoom, ClientRoomEvent, ConfirmationCut, ConfirmationCutEntry,
     CoverageError, CoverageRule, DeliveryDependency, EntityBindings, EntityTarget, EventAudience,
     InMemoryServerDriver, PredictedClientRoom, PredictedRegisterOutcome as Registration,
-    PredictedSpawnRegistry, PredictionError, PredictionKey, ProjectionId, ProjectionLayoutId,
-    ProjectionSpec, ProjectionTable, ReferenceResolver, ReferenceResolverError, ResolveOutcome,
-    SequentialAuthHook, ServerRoom, TrafficClass,
+    PredictedSpawnRegistry, PredictionError, PredictionKey, ProjectionId, ProjectionSpec,
+    ProjectionTable, ReferenceResolver, ReferenceResolverError, ResolveOutcome, SequentialAuthHook,
+    ServerRoom, TrafficClass,
 };
 use reelback_wire::ComponentId;
 fn entity(n: u64) -> EntityKey {
@@ -240,8 +240,13 @@ fn projectile_storm_merges_two_corrections_and_retries_failed_host_application()
             .count()
     };
     assert_eq!(ready_count(&events), 0);
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, ClientRoomEvent::ConfirmationCutReady(_)))
+    );
     let mut passes = 0;
-    let _ = predicted
+    let report = predicted
         .poll_and_reconcile(
             now,
             budget,
@@ -264,6 +269,7 @@ fn projectile_storm_merges_two_corrections_and_retries_failed_host_application()
             },
         )
         .unwrap();
+    assert_eq!(report.reconciled_cuts, 2);
     assert_eq!(passes, 1);
     assert_eq!(ready_count(&events), 7);
     assert_eq!(
@@ -365,11 +371,20 @@ fn attachment_lifetimes_do_not_alias() {
     b.unbind(child);
     assert_eq!(r.pending_len(), 0);
     assert_eq!(b.entity(22), None);
+    r.resolve_or_defer(&b, new, EntityTarget::Exact(child), 1)
+        .unwrap();
+    r.clear();
+    assert_eq!(r.pending_len(), 0);
+    assert_eq!(b.iter().collect::<Vec<_>>(), [(new, 33)]);
+    assert_eq!(b.drain().collect::<Vec<_>>(), [(new, 33)]);
+    assert!(b.is_empty());
+    assert_eq!(b.entity(33), None);
 }
 #[test]
 fn coverage_checks_each_entity_and_projection_intersects_permissions() {
-    let mut coverage = AuthorityCoverage::new(ProjectionLayoutId(3));
+    let mut coverage = AuthorityCoverage::new();
     let mut cut = ConfirmationCut {
+        generation: 1,
         scope: ScopeId(2),
         tick: CompletedTick(1),
         required_structural_epoch: 0,
@@ -398,6 +413,7 @@ fn coverage_checks_each_entity_and_projection_intersects_permissions() {
         },
     );
     cut.entries.push(ConfirmationCutEntry {
+        record_rev: 1,
         entity: e,
         component: id,
         view: ViewMask::PUBLIC,
@@ -407,6 +423,7 @@ fn coverage_checks_each_entity_and_projection_intersects_permissions() {
     cut.entries[0].view = ViewMask::ALL;
     coverage.validate_cut(&cut).unwrap();
     cut.entries.push(ConfirmationCutEntry {
+        record_rev: 1,
         entity: entity(8),
         component: id,
         view: ViewMask::OWNER,
@@ -474,7 +491,12 @@ fn cut_generation_replacement_requires_a_fresh_epoch_check_and_explicit_confirma
     };
     cuts.ingest_entries(part, 1, Timestamp::ZERO, vec![])
         .unwrap();
-    assert!(!cuts.confirm_applied(scope, tick));
+    let stale = reelback_core::CutToken {
+        scope,
+        tick,
+        generation: 1,
+    };
+    assert!(!cuts.confirm_applied(stale));
     assert!(cuts.ready_cuts(&epochs).is_empty());
     epochs.bump(scope);
     assert_eq!(cuts.ready_cuts(&epochs).len(), 1);
@@ -482,12 +504,16 @@ fn cut_generation_replacement_requires_a_fresh_epoch_check_and_explicit_confirma
     part.required_structural_epoch = 2;
     cuts.ingest_entries(part, 2, Timestamp::ZERO, vec![])
         .unwrap();
-    assert!(!cuts.confirm_applied(scope, tick));
+    assert!(!cuts.confirm_applied(stale));
     epochs.bump(scope);
     assert!(cuts.peek_ready_cut(scope, &epochs).is_some());
-    assert!(cuts.discard_cut(scope, tick));
+    assert!(!cuts.confirm_applied(stale));
+    assert!(!cuts.discard_cut(stale));
+    let current = cuts.peek_ready_cut(scope, &epochs).unwrap().token();
+    assert_eq!(current.generation, 2);
+    assert!(cuts.discard_cut(current));
     assert_eq!(cuts.confirmed_frontier(scope), None);
-    assert!(!cuts.confirm_applied(scope, tick));
+    assert!(!cuts.confirm_applied(stale));
     cuts.ingest_entries(part, 3, Timestamp::ZERO, vec![])
         .unwrap();
     assert_eq!(cuts.ready_cuts(&epochs).len(), 1);
@@ -572,4 +598,191 @@ fn spatial_rooms_and_team_restrictions_compose_with_owner_and_force_overrides() 
     assert_eq!(visible, [1, 3, 6]);
     assert_eq!(server.timeline().simulation_tick, CompletedTick(6));
     assert_eq!(server.timeline().broadcast_tick, CompletedTick(0));
+}
+
+type PredictionRoom = PredictedClientRoom<
+    reelback_core::InMemoryClientDriver,
+    ToySnap,
+    i32,
+    reelback_core::SimulationPass,
+>;
+fn prediction_room(players: usize) -> (ServerRoom, PredictionRoom, ToyBackend) {
+    let driver = InMemoryServerDriver::new(Default::default(), SequentialAuthHook::default());
+    let mut client = ClientRoom::new(
+        driver.connector().connect_local_client(vec![]),
+        SchemaTable::new(),
+        Default::default(),
+    );
+    let mut server = ServerRoom::new(SchemaTable::new(), Default::default());
+    server.mount_driver(driver);
+    let now = Timestamp::ZERO;
+    let _ = server.poll(now, PollBudget::default(), &mut vec![]);
+    let _ = client.poll(now, PollBudget::default(), &mut vec![]);
+    client.signal_in_game().unwrap();
+    let _ = server.poll(now, PollBudget::default(), &mut vec![]);
+    let _ = client.poll(now, PollBudget::default(), &mut vec![]);
+    let mut host = ToyBackend::new();
+    let mut session = authoritative_session(&mut host, players);
+    for _ in 0..5 {
+        session.submit_local_input(0).unwrap();
+        session
+            .execute_advance(&mut host, &RepeatLastInputPredictor, &mut NoopTelemetrySink)
+            .unwrap();
+    }
+    (
+        server,
+        PredictedClientRoom::new(client, session, AuthorityCoverage::new()),
+        host,
+    )
+}
+fn queue_cut(room: &mut PredictionRoom, scope: ScopeId, t: u64) {
+    room.client_mut()
+        .cut_assembler_mut()
+        .ingest_entries(
+            ConfirmationCutPart {
+                tick: CompletedTick(t),
+                scope,
+                part_index: 0,
+                expected_parts: 1,
+                required_structural_epoch: 0,
+            },
+            1,
+            Timestamp::ZERO,
+            vec![ConfirmationCutEntry {
+                entity: entity(1),
+                component: ComponentId(1),
+                record_rev: t + 1,
+                view: ViewMask::PUBLIC,
+                words: vec![1],
+            }],
+        )
+        .unwrap();
+}
+fn reconcile(
+    room: &mut PredictionRoom,
+    host: &mut ToyBackend,
+) -> reelback_core::PredictedPollReport<u64> {
+    let mut events = vec![];
+    let report = room
+        .poll_and_reconcile(
+            Timestamp::ZERO,
+            PollBudget::default(),
+            &mut events,
+            host,
+            &RepeatLastInputPredictor,
+            &mut NoopTelemetrySink,
+            EffectReconcile::Keep,
+            |cuts, h| {
+                assert_eq!(h.frame.get(), cuts[0].tick.get() + 1);
+                Ok(())
+            },
+        )
+        .unwrap();
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, ClientRoomEvent::ConfirmationCutReady(_)))
+    );
+    report
+}
+#[test]
+fn earlier_scope_replay_preserves_complete_newer_cut_and_reports_lost_patch() {
+    let (_server, mut p, mut h) = prediction_room(1);
+    let (a, b) = (ScopeId(1), ScopeId(2));
+    p.session_mut().set_required_scopes(&[a, b]);
+    queue_cut(&mut p, a, 3);
+    assert_eq!(reconcile(&mut p, &mut h).reconciled_cuts, 1);
+    queue_cut(&mut p, b, 3);
+    queue_cut(&mut p, b, 1);
+    let report = reconcile(&mut p, &mut h);
+    assert_eq!(report.invalidated_patches, [(a, CompletedTick(3))]);
+    assert_eq!(report.reconciled_cuts, 2);
+    assert_eq!(
+        p.client().cut_assembler().confirmed_frontier(b),
+        Some(CompletedTick(3))
+    );
+    assert_eq!(p.client().cut_assembler().pending_len(), 0);
+    assert!(reconcile(&mut p, &mut h).invalidated_patches.is_empty());
+}
+#[test]
+fn obsolete_auxiliary_authority_does_not_wedge_the_next_tick() {
+    let (_server, mut p, mut h) = prediction_room(1);
+    queue_cut(&mut p, ScopeId::DEFAULT, 2);
+    reconcile(&mut p, &mut h);
+    assert_eq!(p.session().frontier().committed(), Some(CompletedTick(2)));
+    queue_cut(&mut p, ScopeId(99), 1);
+    queue_cut(&mut p, ScopeId(99), 2);
+    queue_cut(&mut p, ScopeId::DEFAULT, 3);
+    let report = reconcile(&mut p, &mut h);
+    assert_eq!(report.discarded_obsolete_cuts, 2);
+    assert_eq!(report.reconciled_cuts, 1);
+    assert_eq!(p.session().frontier().committed(), Some(CompletedTick(3)));
+}
+#[test]
+fn input_misprediction_reconciles_before_authoritative_correction() {
+    let (_server, mut p, mut h) = prediction_room(2);
+    p.session_mut()
+        .receive_remote_input(1, BeforeFrame(0), 9)
+        .unwrap();
+    assert_eq!(p.session().pending_rollback_frame(), Some(BeforeFrame(0)));
+    queue_cut(&mut p, ScopeId::DEFAULT, 2);
+    assert_eq!(reconcile(&mut p, &mut h).reconciled_cuts, 1);
+    assert_eq!(p.session().pending_rollback_frame(), None);
+}
+#[test]
+fn matched_aoi_exit_suspends_handle_until_reentry_and_terminal_cleanup() {
+    use reelback_core::{DisconnectReason, ExitReason};
+    let (mut s, mut p, mut h) = prediction_room(1);
+    let (sid, owner) = s.in_game_peers().next().unwrap();
+    let k = key(owner, 1);
+    let e = entity(11);
+    p.predicted_spawns_mut().register_predicted(k, 42);
+    p.begin_prediction_replay(BeforeFrame(0));
+    p.predicted_spawns_mut().abort_replay();
+    assert!(p.finish_prediction_replay().is_empty());
+    s.set_prediction_key(e, k);
+    let step = |s: &mut ServerRoom, p: &mut PredictionRoom, h: &mut ToyBackend, t, visible| {
+        s.broadcast_tick(
+            CompletedTick(t),
+            Timestamp::ZERO,
+            |_, _, vis, _| {
+                if visible {
+                    vis.push((e, ViewMask::PUBLIC));
+                }
+            },
+            &mut NoopTelemetrySink,
+        )
+        .unwrap();
+        let report = reconcile(p, h);
+        let _ = s.poll(Timestamp::ZERO, PollBudget::default(), &mut vec![]);
+        report
+    };
+    step(&mut s, &mut p, &mut h, 1, true);
+    assert_eq!(p.bindings().local(e), Some(42));
+    assert!(
+        step(&mut s, &mut p, &mut h, 2, false)
+            .unbound_handles
+            .is_empty()
+    );
+    assert!(p.bindings().is_empty());
+    step(&mut s, &mut p, &mut h, 3, true);
+    assert_eq!(p.bindings().local(e), Some(42));
+    s.begin_replication(CompletedTick(4))
+        .despawn(e, ExitReason::Destroyed);
+    assert_eq!(
+        step(&mut s, &mut p, &mut h, 4, false).unbound_handles,
+        [(e, 42)]
+    );
+    assert_eq!(
+        p.predicted_spawns_mut().register_predicted(k, 8),
+        Registration::AlreadyRetired
+    );
+    p.bindings_mut().bind(entity(9), 91);
+    p.bindings_mut().bind(entity(7), 71);
+    assert!(s.disconnect_peer(sid, DisconnectReason::LocalClose(0)));
+    assert_eq!(
+        reconcile(&mut p, &mut h).unbound_handles,
+        [(entity(7), 71), (entity(9), 91)]
+    );
+    assert!(p.bindings().is_empty());
 }

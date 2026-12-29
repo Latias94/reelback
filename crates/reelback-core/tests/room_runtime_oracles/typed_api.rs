@@ -986,6 +986,7 @@ fn cut_entries_preserve_hidden_fields_and_require_full_coverage_for_decode() {
     let mut schemas = SchemaTable::new();
     let actor = schemas.register_replicated::<ToyActor>().unwrap();
     let mut entry = reelback_core::ConfirmationCutEntry {
+        record_rev: 1,
         entity: entity(3, 1),
         component: actor.id(),
         view: ViewMask::PUBLIC,

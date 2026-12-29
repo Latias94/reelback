@@ -1770,6 +1770,10 @@ impl<S, I: Clone + PartialEq, E> AuthoritativeSession<S, I, E> {
     fn parts(&mut self) -> (&mut RollbackCore<S, I, E>, Option<&mut ScopeCutState>) {
         (&mut self.core, Some(&mut self.cuts))
     }
+    /// Earliest input frame still eligible for an authoritative correction.
+    pub(crate) const fn floor_frame(&self) -> BeforeFrame {
+        self.core.state.floor_frame
+    }
     /// Corrections invalidated by a later replay.
     pub fn invalidated_authoritative_patches(&self) -> &[(ScopeId, CompletedTick)] {
         &self.cuts.invalidated

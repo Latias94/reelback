@@ -42,7 +42,7 @@ pub(crate) struct ShadowEntry {
     pub(super) slot_generation: u64,
     pub(super) word_slot: usize,
     pub(super) word_len: usize,
-    pub(super) latest_rev: u64,
+    pub(crate) latest_rev: u64,
     pub(super) latest_tick: CompletedTick,
     pub(super) latest_handle: Option<HistoryHandle>,
     /// Per-`ViewMask` bit (`0..4`) last-changed revision (`u64`, wrap-free).

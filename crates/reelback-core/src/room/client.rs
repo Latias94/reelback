@@ -181,7 +181,7 @@ fn materialize(
     entity: EntityKey,
     component: ComponentId,
     tick: CompletedTick,
-    out: &mut dyn FnMut(ClientEventRef<'_>),
+    out: &mut dyn FnMut(ClientEventRef<'static>),
 ) {
     if let Some(ent) = entities.get_mut(&entity)
         && let Some(p) = ent.pending_ready.as_mut()
@@ -206,6 +206,13 @@ struct ComponentFence {
     stamp: LifecycleStamp,
     min_rev: Option<u64>,
 }
+impl ComponentFence {
+    fn permits(self, rev: u64, tick: CompletedTick) -> bool {
+        self.min_rev
+            .is_some_and(|min| rev >= min && tick >= self.stamp.effective_tick)
+    }
+}
+const MAX_EARLY_COMPONENTS: usize = 4096;
 #[derive(Default)]
 struct ClientComponentState {
     baseline: Option<ClientBaselineRing>,
@@ -218,6 +225,13 @@ struct ClientScopeIndex {
     gameplay_bytes: usize,
     scope_epochs: ScopeEpochTracker,
     confirmation_cuts: CutAssembler,
+    // Evict oldest credits if Lane 4 stalls or the projection includes unscoped entities.
+    early_components: super::BoundedTombstoneMap<
+        (EntityKey, ComponentId),
+        (CompletedTick, u64),
+        MAX_EARLY_COMPONENTS,
+    >,
+    confirmed_ready: Vec<ClientEventRef<'static>>,
     /// Currently spawned entities with their active `spawn_gen`, slot, and layout readiness.
     entities: Entities,
     /// O(1) slot lookup table mapping 14-bit `SessionEntitySlot` -> `(gen, EntityKey, spawn_gen)`.
@@ -423,6 +437,8 @@ impl<D: ClientTransport> ClientRoom<D> {
         self.outbox.component_acks.clear();
         self.scope.scope_epochs = ScopeEpochTracker::new();
         self.scope.confirmation_cuts = CutAssembler::new();
+        self.scope.early_components.clear();
+        self.scope.confirmed_ready.clear();
         self.timeline = Default::default();
         self.last_fed_timeline_seq = 0;
         self.ack_feedback_seq = 0;
@@ -1173,6 +1189,7 @@ impl<D: ClientTransport> ClientRoom<D> {
     ) -> PollOutcome {
         self.frame_time = now;
         self.scope.confirmation_cuts.expire(now);
+        self.drain_confirmed_ready(out_events);
         self.drain_gameplay(out_events);
         if !self.disconnecting() {
             let _ = self.flush_pending_scope_acks();
@@ -1235,6 +1252,15 @@ impl<D: ClientTransport> ClientRoom<D> {
             }
         }
         self.transport_events_scratch = events;
+        if !self.defer_cut_readiness {
+            for cut in self
+                .scope
+                .confirmation_cuts
+                .drain_notifications(&self.scope.scope_epochs)
+            {
+                out_events(ClientEventRef::ConfirmationCutReady(cut));
+            }
+        }
 
         let scope_retryable = self.is_connected() && self.flush_pending_scope_acks();
         let resync_retryable =
@@ -1312,7 +1338,7 @@ impl<D: ClientTransport> ClientRoom<D> {
             .all(|c| self.schemas.get(*c).is_some())
             && self.layouts.register(layout)
     }
-    /// Explicit confirmation or discard after host application.
+    /// Low-level assembly access. Use [Self::confirm_cut_applied] for layout readiness.
     pub fn cut_assembler_mut(&mut self) -> &mut CutAssembler {
         &mut self.scope.confirmation_cuts
     }
@@ -1320,11 +1346,31 @@ impl<D: ClientTransport> ClientRoom<D> {
     pub fn pending_gameplay_events(&self) -> usize {
         self.scope.gameplay.len()
     }
-    fn satisfied(&self, d: DeliveryDependency) -> bool {
+    fn obsolete(&self, event: &GameplayEvent) -> bool {
+        let DeliveryDependency::AfterSpawn(e) = event.dependency else {
+            return false;
+        };
+        event.spawn_gen != 0
+            && (self
+                .scope
+                .max_despawn_gen
+                .get(&e)
+                .is_some_and(|&g| g >= event.spawn_gen)
+                || self
+                    .scope
+                    .entities
+                    .get(&e)
+                    .is_some_and(|ent| ent.spawn_gen > event.spawn_gen))
+    }
+    fn satisfied(&self, event: &GameplayEvent) -> bool {
         self.stage() == PeerStage::InGame
-            && match d {
+            && match event.dependency {
                 DeliveryDependency::Immediate => true,
-                DeliveryDependency::AfterSpawn(e) => self.is_entity_spawned(e),
+                DeliveryDependency::AfterSpawn(e) => self
+                    .scope
+                    .entities
+                    .get(&e)
+                    .is_some_and(|ent| event.spawn_gen == 0 || ent.spawn_gen == event.spawn_gen),
                 DeliveryDependency::AtStructuralEpoch { scope, epoch } => {
                     self.scope.scope_epochs.epoch(scope) >= epoch
                 }
@@ -1333,8 +1379,9 @@ impl<D: ClientTransport> ClientRoom<D> {
     fn drain_gameplay(&mut self, out: &mut dyn FnMut(ClientEventRef<'_>)) {
         for _ in 0..self.scope.gameplay.len() {
             if let Some((at, event)) = self.scope.gameplay.pop_front() {
-                let expired = self.frame_time.saturating_sub(at) >= GAMEPLAY_TTL_US;
-                let ready = self.satisfied(event.dependency);
+                let expired =
+                    self.frame_time.saturating_sub(at) >= GAMEPLAY_TTL_US || self.obsolete(&event);
+                let ready = self.satisfied(&event);
                 if expired || ready {
                     self.scope.gameplay_bytes -= event.payload.len();
                     if !expired {
@@ -1352,7 +1399,10 @@ impl<D: ClientTransport> ClientRoom<D> {
         event: GameplayEvent,
         out: &mut dyn FnMut(ClientEventRef<'_>),
     ) {
-        if self.satisfied(event.dependency) {
+        if self.obsolete(&event) {
+            return;
+        }
+        if self.satisfied(&event) {
             out(ClientEventRef::GameplayEventReceived(event));
             return;
         }
@@ -1378,78 +1428,93 @@ impl<D: ClientTransport> ClientRoom<D> {
     pub(super) fn defer_cut_readiness(&mut self) {
         self.defer_cut_readiness = true;
     }
-    pub(super) fn materialize_cut(
-        &mut self,
-        cut: &crate::ConfirmationCut,
-        out: &mut dyn FnMut(ClientEventRef<'_>),
-    ) {
-        for entry in &cut.entries {
-            if !self
+    /// Confirm host application. Newly ready entities are delivered on the next poll.
+    pub fn confirm_cut_applied(&mut self, token: super::CutToken) -> bool {
+        let Some(entries) = self.scope.confirmation_cuts.take_confirmed(token) else {
+            return false;
+        };
+        for entry in entries {
+            let key = (entry.entity, entry.component);
+            if self
                 .scope
                 .components
-                .get(&(entry.entity, entry.component))
+                .get(&key)
                 .and_then(|c| c.fence)
-                .is_some_and(|f| f.min_rev.is_none() || cut.tick < f.stamp.effective_tick)
+                .is_some_and(|f| !f.permits(entry.record_rev, token.tick))
             {
-                materialize(
-                    &mut self.scope.entities,
-                    entry.entity,
-                    entry.component,
-                    cut.tick,
-                    out,
-                );
+                continue;
             }
+            if !self.scope.entities.contains_key(&entry.entity) {
+                let credits = &mut self.scope.early_components;
+                let credit = (token.tick, entry.record_rev);
+                if credits.get(&key).is_none_or(|old| *old < credit) {
+                    credits.insert(key, credit);
+                }
+                continue;
+            }
+            materialize(
+                &mut self.scope.entities,
+                entry.entity,
+                entry.component,
+                token.tick,
+                &mut |event| self.scope.confirmed_ready.push(event),
+            );
+        }
+        true
+    }
+    /// Drop a rejected generation without publishing readiness.
+    pub fn discard_cut(&mut self, token: super::CutToken) -> bool {
+        self.scope.confirmation_cuts.discard_cut(token)
+    }
+    pub(super) fn drain_confirmed_ready(&mut self, out: &mut dyn FnMut(ClientEventRef<'_>)) {
+        for event in self.scope.confirmed_ready.drain(..) {
+            out(event);
         }
     }
-    fn notify_cut(&mut self, scope: ScopeId, out: &mut dyn FnMut(ClientEventRef<'_>)) {
-        if let Some(cut) = self
-            .scope
-            .confirmation_cuts
-            .notification(scope, &self.scope.scope_epochs)
-        {
-            if self.defer_cut_readiness {
-                out(ClientEventRef::ConfirmationCutReady(cut));
-                return;
-            }
-            let mut ready = Vec::new();
-            self.materialize_cut(&cut, &mut |e| ready.push(e.into_owned()));
-            out(ClientEventRef::ConfirmationCutReady(cut));
-            for event in ready {
-                if let ClientRoomEvent::EntityReady {
-                    entity,
-                    stamp,
-                    layout,
-                    prediction_key,
-                } = event
-                {
-                    out(ClientEventRef::EntityReady {
-                        entity,
-                        stamp,
-                        layout,
-                        prediction_key,
-                    });
-                }
-            }
-        }
+    fn clear_early_components(&mut self, entity: EntityKey) {
+        let range = (entity, ComponentId(0))..=(entity, ComponentId(u64::MAX));
+        self.scope.early_components.remove_range(range);
+    }
+    fn pending_layout(
+        &self,
+        entity: EntityKey,
+        stamp: LifecycleStamp,
+        layout: SpawnLayoutId,
+        prediction_key: Option<PredictionKey>,
+    ) -> Option<PendingReady> {
+        let mut missing = self.layouts.get(layout)?.required_components.clone();
+        missing.retain(|&component| {
+            let key = (entity, component);
+            !self
+                .scope
+                .early_components
+                .get(&key)
+                .is_some_and(|&(tick, rev)| {
+                    tick >= stamp.effective_tick
+                        && self
+                            .scope
+                            .components
+                            .get(&key)
+                            .and_then(|c| c.fence)
+                            .is_none_or(|f| f.permits(rev, tick))
+                })
+        });
+        (!missing.is_empty()).then_some(PendingReady {
+            stamp,
+            layout,
+            prediction_key,
+            missing,
+        })
     }
     /// Drops the discarded branch's payloads and rewinds its confirmation frontiers.
     pub fn rewind_confirmation_cuts(&mut self, restore_frame: BeforeFrame) {
         self.scope.confirmation_cuts.rewind_to(restore_frame);
     }
-    fn receive_cut(
-        &mut self,
-        now: Timestamp,
-        payload: &[u8],
-        out: &mut dyn FnMut(ClientEventRef<'_>),
-    ) -> Result<(), DecodeError> {
+    fn receive_cut(&mut self, now: Timestamp, payload: &[u8]) -> Result<(), DecodeError> {
         let mut budget = BudgetTracker::new(self.config.decode_budget);
-        if let Some((scope, _)) =
-            self.scope
-                .confirmation_cuts
-                .ingest_part(payload, &self.schemas, &mut budget, now)?
-        {
-            self.notify_cut(scope, out);
-        }
+        self.scope
+            .confirmation_cuts
+            .ingest_part(payload, &self.schemas, &mut budget, now)?;
         Ok(())
     }
 
@@ -1479,7 +1544,6 @@ impl<D: ClientTransport> ClientRoom<D> {
                 if let (Ok(scope), Ok(epoch)) = (reader.read_u32_le(), reader.read_u32_le()) {
                     let scope = ScopeId(scope);
                     self.scope.scope_epochs.advance_to(scope, epoch);
-                    self.notify_cut(scope, out_events);
                     self.drain_gameplay(out_events);
                 }
             }
@@ -1501,7 +1565,7 @@ impl<D: ClientTransport> ClientRoom<D> {
                     }
                 }
                 PeerStage::InGame => {
-                    let _ = self.receive_cut(self.frame_time, payload, out_events);
+                    let _ = self.receive_cut(self.frame_time, payload);
                 }
             },
             (Lane::ReliableOrdered, WIRE_TAG_SERVER_IN_GAME_ACK) => {
@@ -1538,7 +1602,7 @@ impl<D: ClientTransport> ClientRoom<D> {
                     }
                     self.drain_gameplay(out_events);
                     for payload in cuts {
-                        let _ = self.receive_cut(self.frame_time, &payload, out_events);
+                        let _ = self.receive_cut(self.frame_time, &payload);
                     }
                 }
             }
@@ -1559,7 +1623,11 @@ impl<D: ClientTransport> ClientRoom<D> {
                     for (cmd, slot) in cmds.drain(..) {
                         let (entity, stamp) = cmd.identity();
                         let spawn_gen = stamp.spawn_gen;
-                        if !self.outbox.can_record_pending_scope_ack(entity) {
+                        if matches!(
+                            cmd,
+                            ScopeLifecycleCmd::Spawn { .. } | ScopeLifecycleCmd::Despawn { .. }
+                        ) && !self.outbox.can_record_pending_scope_ack(entity)
+                        {
                             ack_overflow = true;
                             break;
                         }
@@ -1601,20 +1669,10 @@ impl<D: ClientTransport> ClientRoom<D> {
                                             reason: ExitReason::Replaced,
                                         });
                                     }
-                                    let pending_ready =
-                                        layout.and_then(|id| self.layouts.get(id)).and_then(|l| {
-                                            (!l.required_components.is_empty()).then(|| {
-                                                let mut missing = l.required_components.clone();
-                                                missing.sort_unstable();
-                                                missing.dedup();
-                                                PendingReady {
-                                                    stamp,
-                                                    layout: l.id,
-                                                    prediction_key,
-                                                    missing,
-                                                }
-                                            })
-                                        });
+                                    let pending_ready = layout.and_then(|id| {
+                                        self.pending_layout(entity, stamp, id, prediction_key)
+                                    });
+                                    self.clear_early_components(entity);
                                     let emit_ready_now = pending_ready.is_none();
                                     self.scope.entities.insert(
                                         entity,
@@ -1655,8 +1713,10 @@ impl<D: ClientTransport> ClientRoom<D> {
                                     .get(&entity)
                                     .is_none_or(|e| e.spawn_gen <= spawn_gen)
                                 {
+                                    self.clear_early_components(entity);
                                     self.scope.gameplay.retain(|(_, ev)| {
                                         ev.dependency != DeliveryDependency::AfterSpawn(entity)
+                                            || ev.spawn_gen > spawn_gen
                                     });
                                     self.scope.gameplay_bytes = self
                                         .scope
@@ -1764,7 +1824,6 @@ impl<D: ClientTransport> ClientRoom<D> {
                                     }
                                     Err(i) => self.outbox.component_acks.insert(i, (domain, epoch)),
                                 }
-                                self.notify_cut(domain, out_events);
                                 self.drain_gameplay(out_events);
                             }
                         }
@@ -2140,20 +2199,18 @@ impl ClientBatchSink<'_> {
                 .components
                 .get(&(r.entity, r.component))
                 .and_then(|c| c.fence)
-                .is_none_or(|f| {
-                    f.min_rev
-                        .is_some_and(|min| r.record_rev >= min && r.tick >= f.stamp.effective_tick)
-                })
+                .is_none_or(|f| f.permits(r.record_rev, r.tick))
     }
 }
 impl StateBatchSink for ClientBatchSink<'_> {
-    fn can_apply_record(&self, r: &crate::DecodedRecord<'_>) -> bool {
-        self.authorized(r)
-            && self
-                .components
-                .get(&(r.entity, r.component))
-                .and_then(|c| c.baseline.as_ref())
-                .is_none_or(|b| b.can_insert(r))
+    fn preflight_record(&self, r: &crate::DecodedRecord<'_>) -> crate::PreflightDecision {
+        if !self.authorized(r) {
+            return crate::PreflightDecision::Reject;
+        }
+        self.components
+            .get(&(r.entity, r.component))
+            .and_then(|c| c.baseline.as_ref())
+            .map_or(crate::PreflightDecision::Ready, |b| b.preflight(r))
     }
     fn materialized_fields(&self, entity: EntityKey, component: ComponentId, rev: u64) -> u64 {
         self.components
@@ -2230,7 +2287,9 @@ impl StateBatchSink for ClientBatchSink<'_> {
                                 encoding,
                                 words: decoded_words,
                             });
-                            materialize(self.entities, entity, component, tick, self.out_events);
+                            materialize(self.entities, entity, component, tick, &mut |event| {
+                                (self.out_events)(event)
+                            });
                         }
                         RecordApplyOutcome::Applied
                     }

@@ -59,6 +59,8 @@ pub enum DeliveryDependency {
 /// Gameplay message after causal delivery.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GameplayEvent {
+    /// Peer lifecycle generation for AfterSpawn, or zero when emitted before scoping.
+    pub spawn_gen: u64,
     /// Game-defined type.
     pub event_id: u16,
     /// Occurrence tick.
@@ -394,6 +396,8 @@ impl ViewFilteredWords<'_> {
 /// Full authoritative component projection for one observer view.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConfirmationCutEntry {
+    /// Shadow revision fenced by component insertion.
+    pub record_rev: u64,
     /// Entity and spawn incarnation.
     pub entity: EntityKey,
     /// Registered schema identifier.
@@ -435,9 +439,32 @@ impl ConfirmationCutEntry {
     }
 }
 
+/// Identity of a specific assembly, including replacements at the same tick.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct CutToken {
+    /// Prediction domain.
+    pub scope: crate::ScopeId,
+    /// Authoritative tick.
+    pub tick: CompletedTick,
+    /// Sender generation.
+    pub generation: u32,
+}
+impl ConfirmationCut {
+    /// Identity to confirm or discard after validation.
+    pub const fn token(&self) -> CutToken {
+        CutToken {
+            scope: self.scope,
+            tick: self.tick,
+            generation: self.generation,
+        }
+    }
+}
+
 /// All parts of an authoritative scope update with its structural fence satisfied.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConfirmationCut {
+    /// Sender generation of this assembly.
+    pub generation: u32,
     /// Scope covered by this confirmation.
     pub scope: crate::ScopeId,
     /// Authoritative completed tick.

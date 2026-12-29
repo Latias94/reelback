@@ -482,13 +482,15 @@ fn full_mtu_cut(bps: u64) {
     let id = schemas
         .register(ComponentSchema::new("Byte", 1, &FIELDS).unwrap())
         .unwrap();
-    let cfg =
-        ServerRoomConfig::wan_tuned(EgressBudgetConfig::cloud_wan(bps).with_packet_overhead(64));
+    let cfg = ServerRoomConfig {
+        max_datagram_bytes: 1147,
+        ..ServerRoomConfig::wan_tuned(EgressBudgetConfig::cloud_wan(bps).with_packet_overhead(64))
+    };
     let (mut server, mut client) = rooms(schemas, cfg);
     let sid = client.driver().session_id();
     let tick = CompletedTick(1);
-    // 25-byte header plus 45 records with 23-byte headers and 9-bit projections.
-    let entries: Vec<_> = (1..=45)
+    // 25-byte header plus 34 records with 31-byte headers and 9-bit projections.
+    let entries: Vec<_> = (1..=34)
         .map(|n| {
             server
                 .upsert_component(entity(n), id, tick, &[1], false)
@@ -505,7 +507,7 @@ fn full_mtu_cut(bps: u64) {
     assert_eq!(packet.len(), 1);
     assert_eq!(
         (packet[0][0], packet[0].len()),
-        (WIRE_TAG_CONFIRMATION_CUT, 1150)
+        (WIRE_TAG_CONFIRMATION_CUT, 1147)
     );
     let mut second = server
         .prepare_confirmation_cut(sid, ScopeId::DEFAULT, CompletedTick(2), &entries)
@@ -519,16 +521,16 @@ fn full_mtu_cut(bps: u64) {
         broadcast(&mut server, 1, &[]);
         assert_eq!(
             server.egress_status().estimated_room_egress_bps,
-            1214 * 8_000_000 / 16_666
+            1211 * 8_000_000 / 16_666
         );
     }
     server.drive_confirmation_cut(&mut second).unwrap();
-    assert_eq!(packets(&mut client)[0].len(), 1150);
+    assert_eq!(packets(&mut client)[0].len(), 1147);
     if bps == 0 {
         broadcast(&mut server, 1, &[]);
         assert_eq!(
             server.egress_status().estimated_room_egress_bps,
-            2 * 1214 * 8_000_000 / 16_666
+            2 * 1211 * 8_000_000 / 16_666
         );
         let mut third = server
             .prepare_confirmation_cut(sid, ScopeId::DEFAULT, CompletedTick(3), &entries)
@@ -542,7 +544,7 @@ fn unlimited_full_cut_charges_overhead_without_blocking() {
 }
 #[test]
 fn paced_full_cut_refills_the_entire_wire_charge() {
-    full_mtu_cut(1214 * 8 * 60);
+    full_mtu_cut(1211 * 8 * 60);
 }
 
 fn bool_schema() -> (SchemaTable, ComponentId) {

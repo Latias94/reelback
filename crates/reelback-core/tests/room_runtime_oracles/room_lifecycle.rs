@@ -2568,7 +2568,6 @@ fn client_room_hardens_early_bulk_app_msg_unsolicited_ack_mtu_pause_and_scope_ac
     assert!(resumed_out.next_wakeup.is_some());
 
     // ScopeAck overflow check BEFORE mutating `spawned` + immediate disconnect freeze within same poll!
-    client.driver_mut().fail_reliable_with = Some(SendError::WouldBlock);
     let mut batch = Vec::new();
     let mut make_spawn_batch = |start: u64, count: u64| {
         batch.clear();
@@ -2585,6 +2584,22 @@ fn client_room_hardens_early_bulk_app_msg_unsolicited_ack_mtu_pause_and_scope_ac
         }
         batch.clone()
     };
+    // A previously acknowledged entity has no slot in the saturated scope queue.
+    client
+        .driver_mut()
+        .inbound
+        .push_back(TransportEvent::Message(InboundMessage {
+            session: sid,
+            lane: Lane::ReliableOrdered,
+            received_at: Timestamp::from_millis(9),
+            payload: make_spawn_batch(5000, 1).into(),
+        }));
+    let _ = client.poll(
+        Timestamp::from_millis(9),
+        PollBudget::default(),
+        &mut vec![],
+    );
+    client.driver_mut().fail_reliable_with = Some(SendError::WouldBlock);
     // Queue 4096 distinct spawns (16 * 256) to hit `MAX_PENDING_SCOPE_ACKS` exactly.
     for chunk_idx in 0..16u64 {
         let p = make_spawn_batch(1 + chunk_idx * 256, 256);
@@ -2596,6 +2611,30 @@ fn client_room_hardens_early_bulk_app_msg_unsolicited_ack_mtu_pause_and_scope_ac
                 lane: Lane::ReliableOrdered,
                 received_at: Timestamp::from_millis(10),
                 payload: p.into(),
+            }));
+    }
+    for (epoch, kind, rev) in [(1u32, 3, 0u64), (2, 2, 2)] {
+        let mut edit = vec![crate::wire_tags::WIRE_TAG_COMPONENT_EDIT];
+        edit.extend(0u32.to_le_bytes());
+        edit.extend(rev.to_le_bytes());
+        edit.extend([WIRE_TAG_SCOPE_LIFECYCLE, 1, 0, kind]);
+        edit.extend(5000u64.to_le_bytes());
+        edit.extend(0u32.to_le_bytes());
+        edit.extend(1u64.to_le_bytes());
+        edit.extend(10u64.to_le_bytes());
+        edit.extend(epoch.to_le_bytes());
+        edit.extend(comp_id.0.to_le_bytes());
+        if kind == 2 {
+            edit.push(ViewMask::PUBLIC.bits());
+        }
+        client
+            .driver_mut()
+            .inbound
+            .push_back(TransportEvent::Message(InboundMessage {
+                session: sid,
+                lane: Lane::ReliableOrdered,
+                received_at: Timestamp::from_millis(10),
+                payload: edit.into(),
             }));
     }
     // 4097th spawn followed immediately by an AppMessage in the SAME poll batch!
@@ -2627,7 +2666,17 @@ fn client_room_hardens_early_bulk_app_msg_unsolicited_ack_mtu_pause_and_scope_ac
         PollBudget::default(),
         &mut c_evs,
     );
-    assert_eq!(client.spawned_entity_count(), 4096);
+    assert_eq!(client.spawned_entity_count(), 4097);
+    assert!(
+        c_evs
+            .iter()
+            .any(|e| matches!(e, ClientRoomEvent::ComponentRemoved { .. }))
+    );
+    assert!(
+        c_evs
+            .iter()
+            .any(|e| matches!(e, ClientRoomEvent::ComponentInserted { .. }))
+    );
     assert!(
         !client.is_entity_spawned(entity(4097, 0)),
         "4097th entity must NOT be mutated into `spawned` on ScopeAck overflow"

@@ -200,7 +200,7 @@ fn ordered_epoch_releases_newest_complete_cut_in_part_order_and_rewind_drops_suf
         (cut.tick, cut.scope, cut.required_structural_epoch),
         (CompletedTick(2), SCOPE, 1)
     );
-    assert!(c.cut_assembler_mut().confirm_applied(SCOPE, cut.tick));
+    assert!(c.confirm_cut_applied(cut.token()));
     assert_eq!(c.cut_assembler().pending_len(), 0);
     assert_eq!(cut.entries.len(), 3);
     let mut bridge = Bridge::default();
@@ -240,10 +240,14 @@ fn ordered_epoch_releases_newest_complete_cut_in_part_order_and_rewind_drops_suf
 
 #[test]
 fn cut_preflight_has_no_partial_writes_and_empty_cut_round_trips() {
-    let (mut s, key, id) = server(50);
+    let (mut s, key, id) = server(58);
     let small = (entity(1, 3), id, ViewMask::OWNER);
     let tick = CompletedTick(9);
     for (bad, err) in [
+        (
+            (small.0, id, ViewMask::NONE),
+            ReplicationError::Encode(EncodeError::ValueOutOfRange),
+        ),
         (
             (small.0, id, ViewMask::ALL),
             ReplicationError::Encode(EncodeError::BufferFull),
@@ -283,6 +287,7 @@ fn cut_preflight_has_no_partial_writes_and_empty_cut_round_trips() {
     assert_eq!(
         deliver(&mut client(DecodeBudget::default()), &frame),
         [ConfirmationCut {
+            generation: 2,
             scope: SCOPE,
             tick,
             required_structural_epoch: 0,
@@ -335,9 +340,10 @@ fn bad_header_padding_trailing_and_decode_budgets_never_credit_a_part() {
         (22, 0),
         (22, 65),
         (23, 1),
-        (45, 128),
-        (46, 1),
-        (49, 128),
+        (53, 0),
+        (53, 128),
+        (54, 1),
+        (57, 128),
     ] {
         let mut bad = frame.clone();
         let mut bytes = bad.payload.into_vec();
@@ -381,11 +387,9 @@ fn evicted_parts_release_payload_budget_and_disconnect_resets_tracking() {
     let mut bytes = frame.payload.into_vec();
     bytes[21] = 1;
     frame.payload = bytes.into();
-    assert_eq!(deliver(&mut c, &frame)[0].tick, CompletedTick(1999));
-    assert!(
-        c.cut_assembler_mut()
-            .confirm_applied(SCOPE, CompletedTick(1999))
-    );
+    let cut = deliver(&mut c, &frame).remove(0);
+    assert_eq!(cut.tick, CompletedTick(1999));
+    assert!(c.confirm_cut_applied(cut.token()));
     assert_eq!(c.cut_assembler().pending_len(), 0);
     let mut bytes = frame.payload.into_vec();
     bytes[21] = 0;
@@ -427,7 +431,7 @@ fn evicted_parts_release_payload_budget_and_disconnect_resets_tracking() {
 
 #[test]
 fn sixty_four_parts_wait_for_every_bit_including_the_highest() {
-    let (mut s, key, id) = server(50);
+    let (mut s, key, id) = server(58);
     let entries = [(entity(1, 3), id, ViewMask::OWNER); 64];
     assert_eq!(
         send_cut(&mut s, SID, SCOPE, CompletedTick(7), &entries),
@@ -445,9 +449,9 @@ fn sixty_four_parts_wait_for_every_bit_including_the_highest() {
 #[test]
 fn cut_gen_prevents_mixing_parts_across_mtu_changed_retry() {
     let (mut s, key, id) = server(1200);
-    // Upsert a 4th OWNER entity (25 B/record):
-    // - Attempt 1 at MTU=100 -> 2 parts: [e1, e2, e3] and [e4] (cut_gen = 1).
-    // - Attempt 2 at MTU=75  -> ALSO 2 parts: [e1, e2] and [e3, e4] (cut_gen = 2).
+    // Upsert a 4th OWNER entity (33 B/record):
+    // - Attempt 1 at MTU=124 -> 2 parts: [e1, e2, e3] and [e4] (cut_gen = 1).
+    // - Attempt 2 at MTU=91  -> ALSO 2 parts: [e1, e2] and [e3, e4] (cut_gen = 2).
     s.upsert_component(
         entity(4, 3),
         id,
@@ -462,7 +466,7 @@ fn cut_gen_prevents_mixing_parts_across_mtu_changed_retry() {
         (entity(3, 3), id, ViewMask::OWNER),
         (entity(4, 3), id, ViewMask::OWNER),
     ];
-    // Attempt 1: MTU = 100 -> 2 parts: [e1, e2, e3] and [e4] (cut_gen = 1).
+    // Attempt 1: MTU = 124 -> 2 parts: [e1, e2, e3] and [e4] (cut_gen = 1).
     s.mux_mut()
         .driver_mut(key)
         .unwrap()
@@ -470,7 +474,7 @@ fn cut_gen_prevents_mixing_parts_across_mtu_changed_retry() {
         .push_back(TransportEvent::PayloadLimitsChanged {
             session: SID,
             limits: PayloadLimits {
-                max_unreliable_payload: 100,
+                max_unreliable_payload: 124,
                 ..Default::default()
             },
         });
@@ -489,7 +493,7 @@ fn cut_gen_prevents_mixing_parts_across_mtu_changed_retry() {
         .collect();
     assert_eq!(gen1.len(), 2);
 
-    // Attempt 2: MTU = 75 -> ALSO 2 parts: [e1, e2] and [e3, e4] (cut_gen = 2).
+    // Attempt 2: MTU = 91 -> ALSO 2 parts: [e1, e2] and [e3, e4] (cut_gen = 2).
     s.mux_mut()
         .driver_mut(key)
         .unwrap()
@@ -497,7 +501,7 @@ fn cut_gen_prevents_mixing_parts_across_mtu_changed_retry() {
         .push_back(TransportEvent::PayloadLimitsChanged {
             session: SID,
             limits: PayloadLimits {
-                max_unreliable_payload: 75,
+                max_unreliable_payload: 91,
                 ..Default::default()
             },
         });
@@ -592,10 +596,7 @@ fn entering_client_buffers_early_cuts_and_loading_drops_them() {
     assert_eq!(cuts.len(), 1);
     assert_eq!(cuts[0].tick, CompletedTick(1));
     assert_eq!(c.cut_assembler().confirmed_frontier(SCOPE), None);
-    assert!(
-        c.cut_assembler_mut()
-            .confirm_applied(SCOPE, CompletedTick(1))
-    );
+    assert!(c.confirm_cut_applied(cuts[0].token()));
     assert_eq!(
         c.cut_assembler().confirmed_frontier(SCOPE),
         Some(CompletedTick(1))
@@ -763,7 +764,7 @@ fn confirmation_cut_rejects_future_shadow_state_for_older_tick() {
 
 #[test]
 fn resumable_cut_preserves_generation_through_backpressure_and_early_arrival() {
-    let (mut server, key, id) = server(50);
+    let (mut server, key, id) = server(58);
     let mut plan = server
         .prepare_confirmation_cut(
             SID,
@@ -1147,6 +1148,29 @@ fn feedback_sequence_advances_without_a_receipt_frontier() {
 }
 
 #[test]
+fn readiness_v3_matches_independent_hello_and_ack_vectors() {
+    assert_eq!(crate::ROOM_PROTOCOL_VERSION, 3);
+    let (schemas, _) = make_schema_table();
+    let mut expected = blake3::Hasher::new_derive_key("reelback.room.readiness");
+    expected.update(&[3]);
+    expected.update(&schemas.fingerprint().0);
+    let mut hello = vec![0x47];
+    hello.extend(expected.finalize().as_bytes());
+    let mut c = ClientRoom::new(driver(), schemas.clone(), ClientRoomConfig::default());
+    let _ = c.poll(Timestamp::ZERO, PollBudget::default(), &mut vec![]);
+    c.signal_in_game().unwrap();
+    assert_eq!(c.driver().staged_outbound[0].1.payload, hello);
+    let mut s = ServerRoom::new(schemas, Default::default());
+    let mut d = driver();
+    d.inbound.push_back(message(Lane::ReliableOrdered, hello));
+    let k = s.mount_driver(d);
+    let _ = s.poll(Timestamp::ZERO, PollBudget::default(), &mut vec![]);
+    let ack = &s.mux_mut().driver_mut(k).unwrap().flushed_outbound[0].1;
+    assert_eq!(ack.payload, [0x48, 3, 2, 32]);
+    deliver(&mut c, ack);
+    assert_eq!(c.stage(), PeerStage::InGame);
+}
+#[test]
 fn readiness_rejects_old_protocol_and_links_below_control_mtu() {
     use reelback_core::room::{CONTROL_MTU_FAULT, PROTOCOL_MISMATCH, SERVER_INPUT_ACK_BYTES};
     let mut c = ClientRoom::new(driver(), make_schema_table().0, ClientRoomConfig::default());
@@ -1154,7 +1178,7 @@ fn readiness_rejects_old_protocol_and_links_below_control_mtu() {
     c.signal_in_game().unwrap();
     deliver(
         &mut c,
-        &OutboundMessage::reliable_ordered(vec![WIRE_TAG_SERVER_IN_GAME_ACK, 2]),
+        &OutboundMessage::reliable_ordered(vec![0x48, 2, 2, 32]),
     );
     assert_eq!(
         c.driver().disconnected,

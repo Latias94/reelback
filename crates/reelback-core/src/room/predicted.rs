@@ -2,8 +2,8 @@
 use super::{AuthorityCoverage, ClientRoom, ClientRoomEvent, ConfirmationCut, CoverageError};
 use crate::{
     AuthoritativeSession, BeforeFrame, ClientTransport, CompletedTick, EffectReconcile,
-    EntityBindings, InputPredictor, PollBudget, PollOutcome, PredictedSpawnRegistry, PredictionKey,
-    ReconcileOutcome, RollbackAbort, RollbackBackend, TelemetrySink, Timestamp,
+    EntityBindings, EntityKey, InputPredictor, PollBudget, PollOutcome, PredictedSpawnRegistry,
+    PredictionKey, RollbackAbort, RollbackBackend, ScopeId, TelemetrySink, Timestamp,
 };
 use alloc::vec::Vec;
 
@@ -15,6 +15,31 @@ pub enum PredictionError<E> {
     /// Transactional host application or replay failed.
     Rollback(RollbackAbort<E>),
 }
+/// Network progress and host cleanup produced by a prediction poll.
+#[derive(Debug)]
+pub struct PredictedPollReport<H> {
+    /// Network scheduling hints.
+    pub outcome: PollOutcome,
+    /// Released host objects, including suspended predictions that expired.
+    pub unbound_handles: Vec<(EntityKey, H)>,
+    /// Previously applied authority invalidated by replay.
+    pub invalidated_patches: Vec<(ScopeId, CompletedTick)>,
+    /// Number of committed scope cuts.
+    pub reconciled_cuts: usize,
+    /// Number of assemblies behind the irreversible frontier or rollback window.
+    pub discarded_obsolete_cuts: usize,
+}
+impl<H> Default for PredictedPollReport<H> {
+    fn default() -> Self {
+        Self {
+            outcome: PollOutcome::default(),
+            unbound_handles: Vec::new(),
+            invalidated_patches: Vec::new(),
+            reconciled_cuts: 0,
+            discarded_obsolete_cuts: 0,
+        }
+    }
+}
 /// Mode B client owning network, branch history and host object identity together.
 pub struct PredictedClientRoom<D: ClientTransport, S, I, E, H = u64> {
     client: ClientRoom<D>,
@@ -22,6 +47,7 @@ pub struct PredictedClientRoom<D: ClientTransport, S, I, E, H = u64> {
     coverage: AuthorityCoverage,
     predicted: PredictedSpawnRegistry<H>,
     bindings: EntityBindings<H>,
+    report: PredictedPollReport<H>,
 }
 impl<D: ClientTransport, S, I: Clone + PartialEq, E, H: Copy + Ord>
     PredictedClientRoom<D, S, I, E, H>
@@ -39,6 +65,7 @@ impl<D: ClientTransport, S, I: Clone + PartialEq, E, H: Copy + Ord>
             coverage,
             predicted: Default::default(),
             bindings: Default::default(),
+            report: Default::default(),
         }
     }
     /// Transport and replication state.
@@ -87,20 +114,21 @@ impl<D: ClientTransport, S, I: Clone + PartialEq, E, H: Copy + Ord>
     }
     /// Release retired keys through a committed tick.
     pub fn prune_committed(&mut self, tick: CompletedTick) {
+        self.report
+            .unbound_handles
+            .extend(self.predicted.drain_suspended(tick));
         self.predicted.prune_committed(tick);
     }
-    fn sync_invalidations(&mut self, local_replay: bool) {
-        let Some(restore) = self.session.pending_cut_rewind() else {
-            return;
-        };
-        let invalidated = self
-            .session
-            .drain_invalidated_authoritative_patches()
-            .count();
-        if local_replay && invalidated == 0 {
+    /// Recover cleanup after an error. Uncollected work carries over to the next successful poll.
+    pub fn take_pending_report(&mut self) -> PredictedPollReport<H> {
+        core::mem::take(&mut self.report)
+    }
+    fn sync_invalidations(&mut self) {
+        if let Some(restore) = self.session.pending_cut_rewind() {
+            self.report
+                .invalidated_patches
+                .extend(self.session.drain_invalidated_authoritative_patches());
             self.client.cut_assembler_mut().rewind_replay(restore);
-        } else {
-            self.client.rewind_confirmation_cuts(restore);
         }
     }
     /// Poll and forward events even if a later application fails. Eligible cuts for
@@ -117,10 +145,10 @@ impl<D: ClientTransport, S, I: Clone + PartialEq, E, H: Copy + Ord>
         telemetry: &mut impl TelemetrySink,
         mut effects: EffectReconcile<'_, E>,
         mut apply: impl FnMut(&[ConfirmationCut], &mut B) -> Result<(), B::Error>,
-    ) -> Result<PollOutcome, PredictionError<B::Error>> {
-        self.sync_invalidations(false);
+    ) -> Result<PredictedPollReport<H>, PredictionError<B::Error>> {
+        self.sync_invalidations();
         let start = events.len();
-        let outcome = self.client.poll(now, budget, events);
+        self.report.outcome = self.client.poll(now, budget, events);
         for event in events.iter().skip(start) {
             match event {
                 ClientRoomEvent::EntitySpawned {
@@ -132,26 +160,50 @@ impl<D: ClientTransport, S, I: Clone + PartialEq, E, H: Copy + Ord>
                         self.bindings.bind(*entity, h);
                     }
                 }
-                ClientRoomEvent::EntityDespawned { entity, .. } => {
-                    self.predicted.on_authoritative_despawn(*entity);
-                    self.bindings.unbind(*entity);
+                ClientRoomEvent::EntityDespawned { entity, reason, .. } => {
+                    let released = self.predicted.on_authoritative_exit(*entity, *reason);
+                    let bound = self.bindings.unbind(*entity);
+                    if !self.predicted.suspended(*entity)
+                        && let Some(h) = bound.or(released)
+                    {
+                        self.report.unbound_handles.push((*entity, h));
+                    }
                 }
                 ClientRoomEvent::Disconnected { .. } => {
-                    self.bindings = Default::default();
+                    self.report.unbound_handles.extend(self.bindings.drain());
+                    self.report
+                        .unbound_handles
+                        .extend(self.predicted.drain_suspended(CompletedTick(u64::MAX)));
                     self.predicted = Default::default();
                 }
                 _ => {}
             }
         }
-        let ready = self
-            .client
-            .cut_assembler()
-            .ready_cuts(self.client.scope_epochs());
+        if self.session.pending_rollback_frame().is_some() {
+            self.session
+                .execute_reconcile(backend, predictor, telemetry)
+                .map_err(PredictionError::Rollback)?;
+            self.sync_invalidations();
+        }
+        let ready = self.client.cut_assembler().ready_before(
+            self.client.scope_epochs(),
+            Some(self.session.current_frame()),
+        );
         for group in ready.chunk_by(|a, b| a.tick == b.tick) {
             let Some(first) = group.first() else { continue };
             let tick = first.tick;
-            if tick.get() >= self.session.current_frame().get() {
-                break;
+            if self
+                .session
+                .frontier()
+                .committed()
+                .is_some_and(|c| tick <= c)
+                || tick.get() < self.session.floor_frame().get()
+            {
+                for cut in group {
+                    self.report.discarded_obsolete_cuts +=
+                        usize::from(self.client.discard_cut(cut.token()));
+                }
+                continue;
             }
             for cut in group {
                 self.coverage
@@ -164,8 +216,7 @@ impl<D: ClientTransport, S, I: Clone + PartialEq, E, H: Copy + Ord>
                 EffectReconcile::ClearTick => EffectReconcile::ClearTick,
                 EffectReconcile::Custom(f) => EffectReconcile::Custom(&mut **f),
             };
-            let result = self
-                .session
+            self.session
                 .execute_authoritative_reconcile_scopes(
                     backend,
                     &scopes,
@@ -177,26 +228,17 @@ impl<D: ClientTransport, S, I: Clone + PartialEq, E, H: Copy + Ord>
                 )
                 .map_err(PredictionError::Rollback)?;
             for cut in group {
-                if self
-                    .client
-                    .cut_assembler_mut()
-                    .confirm_applied(cut.scope, tick)
-                {
-                    self.client
-                        .materialize_cut(cut, &mut |event| events.push(event.into_owned()));
+                if self.client.confirm_cut_applied(cut.token()) {
+                    self.report.reconciled_cuts += 1;
                 }
             }
-            if matches!(result, ReconcileOutcome::Replayed { .. }) {
-                let invalidated = !self.session.invalidated_authoritative_patches().is_empty();
-                self.sync_invalidations(true);
-                if invalidated {
-                    break;
-                }
-            }
+            self.client
+                .drain_confirmed_ready(&mut |event| events.push(event.into_owned()));
+            self.sync_invalidations();
         }
         if let Some(t) = self.session.frontier().committed() {
             self.prune_committed(t);
         }
-        Ok(outcome)
+        Ok(self.take_pending_report())
     }
 }

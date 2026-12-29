@@ -3,35 +3,44 @@ use alloc::collections::{BTreeMap, VecDeque};
 use alloc::vec::Vec;
 /// A newer tombstone for the same key supersedes older FIFO nodes.
 pub(super) struct BoundedTombstoneMap<K, V, const N: usize> {
-    pub entries: BTreeMap<K, V>,
-    order: VecDeque<(K, V)>,
+    entries: BTreeMap<K, (V, u64)>,
+    order: VecDeque<(K, u64)>,
+    sequence: u64,
 }
 impl<K, V, const N: usize> Default for BoundedTombstoneMap<K, V, N> {
     fn default() -> Self {
         Self {
             entries: BTreeMap::new(),
             order: VecDeque::new(),
+            sequence: 0,
         }
     }
 }
-impl<K: Copy + Ord, V: Copy + Eq, const N: usize> BoundedTombstoneMap<K, V, N> {
+impl<K: Copy + Ord, V, const N: usize> BoundedTombstoneMap<K, V, N> {
     pub fn insert(&mut self, k: K, v: V) {
-        self.entries.insert(k, v);
-        self.order.push_back((k, v));
+        self.sequence = self.sequence.wrapping_add(1);
+        self.entries.insert(k, (v, self.sequence));
+        self.order.push_back((k, self.sequence));
         while self.entries.len() > N
-            && let Some((old, value)) = self.order.pop_front()
+            && let Some((old, seq)) = self.order.pop_front()
         {
-            if self.entries.get(&old) == Some(&value) {
+            if self.entries.get(&old).is_some_and(|(_, id)| *id == seq) {
                 self.entries.remove(&old);
             }
         }
-        if self.order.len() > N * 2 {
+        if self.order.len() > N.saturating_mul(2) {
             self.order
-                .retain(|(key, value)| self.entries.get(key) == Some(value));
+                .retain(|(key, seq)| self.entries.get(key).is_some_and(|(_, id)| id == seq));
         }
     }
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+    pub fn remove_range(&mut self, range: core::ops::RangeInclusive<K>) {
+        self.entries.extract_if(range, |_, _| true).for_each(drop);
+    }
     pub fn get(&self, k: &K) -> Option<&V> {
-        self.entries.get(k)
+        self.entries.get(k).map(|(value, _)| value)
     }
     pub fn remove(&mut self, k: &K) {
         self.entries.remove(k);
@@ -89,4 +98,20 @@ impl PeerIdRegistry {
             }
         }
     }
+}
+
+#[test]
+fn identical_reinsertions_do_not_keep_stale_fifo_nodes() {
+    let mut map = BoundedTombstoneMap::<u32, u32, 2>::default();
+    for _ in 0..101 {
+        map.remove(&1);
+        map.insert(1, 7);
+        assert!(map.order.len() <= 4);
+    }
+    map.insert(2, 7);
+    map.remove(&1);
+    map.insert(1, 7);
+    map.insert(3, 7);
+    assert_eq!(map.get(&2), None);
+    assert_eq!(map.get(&1), Some(&7));
 }

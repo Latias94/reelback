@@ -79,11 +79,12 @@ pub(super) fn decode_component_edit(
     let mut r = ByteReader::at(payload, 1)?;
     let scope = ScopeId(r.read_u32_le()?);
     let min_rev = r.read_u64_le()?;
-    decode_scope_lifecycle_batch_into(
+    decode_lifecycle_records(
         payload
             .get(EDIT_HEADER..)
             .ok_or(DecodeError::UnexpectedEof)?,
         cmds,
+        true,
     )?;
     match cmds.as_slice() {
         [(ScopeLifecycleCmd::InsertComponent { .. }, None)] if min_rev != 0 => Ok((scope, min_rev)),
@@ -162,6 +163,13 @@ pub(super) fn decode_scope_lifecycle_batch_into(
     bytes: &[u8],
     out: &mut Vec<(ScopeLifecycleCmd, Option<SessionEntitySlot>)>,
 ) -> Result<(), DecodeError> {
+    decode_lifecycle_records(bytes, out, false)
+}
+fn decode_lifecycle_records(
+    bytes: &[u8],
+    out: &mut Vec<(ScopeLifecycleCmd, Option<SessionEntitySlot>)>,
+    component_edit: bool,
+) -> Result<(), DecodeError> {
     out.clear();
     if bytes.len() < SCOPE_BATCH_HEADER_BYTES {
         return Err(DecodeError::UnexpectedEof);
@@ -179,6 +187,9 @@ pub(super) fn decode_scope_lifecycle_batch_into(
     }
     for _ in 0..count {
         let kind = reader.read_u8()?;
+        if component_edit != matches!(kind, 2 | 3) {
+            return Err(DecodeError::SchemaMismatch);
+        }
         let raw_id = reader.read_u64_le()?;
         let net_id = NetworkEntityId::new(raw_id).ok_or(DecodeError::ValueOutOfRange)?;
         let spawn_incarnation = reader.read_u32_le()?;
@@ -448,7 +459,7 @@ pub(super) fn decode_server_input_ack_body(
     ))
 }
 
-pub(super) fn gameplay_message(event: GameplayEvent) -> OutboundMessage {
+pub(super) fn gameplay_message(event: &GameplayEvent) -> OutboundMessage {
     let mut bytes = alloc::vec![super::WIRE_TAG_GAMEPLAY_EVENT];
     bytes.extend(event.event_id.to_le_bytes());
     bytes.extend(event.tick.get().to_le_bytes());
@@ -458,6 +469,7 @@ pub(super) fn gameplay_message(event: GameplayEvent) -> OutboundMessage {
             bytes.push(1);
             bytes.extend(e.network_id.get().to_le_bytes());
             bytes.extend(e.spawn_incarnation.to_le_bytes());
+            bytes.extend(event.spawn_gen.to_le_bytes());
         }
         DeliveryDependency::AtStructuralEpoch { scope, epoch } => {
             bytes.push(2);
@@ -488,10 +500,16 @@ pub(super) fn decode_gameplay(payload: &crate::Payload) -> Result<GameplayEvent,
         },
         _ => return Err(DecodeError::ValueOutOfRange),
     };
+    let spawn_gen = if matches!(dependency, DeliveryDependency::AfterSpawn(_)) {
+        r.read_u64_le()?
+    } else {
+        0
+    };
     let payload = payload
         .try_slice(payload.len() - r.remaining()..payload.len())
         .ok_or(DecodeError::UnexpectedEof)?;
     Ok(GameplayEvent {
+        spawn_gen,
         event_id,
         tick,
         dependency,

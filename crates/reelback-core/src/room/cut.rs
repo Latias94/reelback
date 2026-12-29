@@ -1,5 +1,5 @@
 //! View-filtered full component records. Lengths count bytes including zero bit padding.
-use super::{ConfirmationCutEntry, WIRE_TAG_CONFIRMATION_CUT};
+use super::{ConfirmationCutEntry, CutToken, WIRE_TAG_CONFIRMATION_CUT};
 use crate::{
     BeforeFrame, CompletedTick, ConfirmationCut, EntityKey, ReplicationError, ScopeId, ShadowTable,
     Timestamp,
@@ -11,7 +11,7 @@ use reelback_wire::{
 };
 
 const HEADER: usize = 25;
-const RECORD: usize = 23;
+const RECORD: usize = 31;
 
 pub(super) struct CutEncodeMeta {
     pub scope: ScopeId,
@@ -54,7 +54,10 @@ pub(super) fn encode_parts(
         let schema = schemas
             .get(component)
             .ok_or(ReplicationError::UnknownSchema(component))?;
-        let (_, _, words) = shadow.resolve_for_tick(entity, component, tick, None)?;
+        if view == ViewMask::NONE {
+            return Err(EncodeError::ValueOutOfRange.into());
+        }
+        let (_, entry, words) = shadow.resolve_for_tick(entity, component, tick, None)?;
         encoded.resize((schema.max_full_bits() as usize).div_ceil(8), 0);
         let mut writer = BitWriter::new(&mut encoded);
         schema.encode_full(words, view, &mut writer, None)?;
@@ -75,6 +78,7 @@ pub(super) fn encode_parts(
         packet.extend_from_slice(&entity.network_id.get().to_le_bytes());
         packet.extend_from_slice(&entity.spawn_incarnation.to_le_bytes());
         packet.extend_from_slice(&component.0.to_le_bytes());
+        packet.extend_from_slice(&entry.latest_rev.to_le_bytes());
         packet.push(view.bits());
         packet.extend_from_slice(&size.to_le_bytes());
         packet.extend_from_slice(encoded.get(..len).ok_or(EncodeError::BufferFull)?);
@@ -136,7 +140,7 @@ pub(super) fn decode_header(
 /// Charge both wire bytes and expanded projections so sparse views cannot evade the cap.
 pub(super) fn measure_entries(bytes: &[u8], schemas: &SchemaTable) -> Result<usize, DecodeError> {
     let mut charge = bytes.len();
-    visit_entries(bytes, schemas, |_, _, _, schema, _| {
+    visit_entries(bytes, schemas, |_, _, _, _, schema, _| {
         charge = charge.saturating_add(
             size_of::<ConfirmationCutEntry>() + schema.word_count() * size_of::<u32>(),
         );
@@ -151,6 +155,7 @@ fn visit_entries(
     mut visit: impl FnMut(
         EntityKey,
         ComponentId,
+        u64,
         ViewMask,
         &reelback_wire::ComponentSchema,
         &[u8],
@@ -165,11 +170,15 @@ fn visit_entries(
         let entity = EntityKey::try_from_raw(reader.read_u64_le()?, reader.read_u32_le()?)
             .ok_or(DecodeError::ValueOutOfRange)?;
         let component = ComponentId(reader.read_u64_le()?);
+        let record_rev = reader.read_u64_le()?;
         let view = ViewMask::from_bits(reader.read_u8()?).ok_or(DecodeError::ValueOutOfRange)?;
+        if record_rev == 0 || view == ViewMask::NONE {
+            return Err(DecodeError::ValueOutOfRange);
+        }
         let len = usize::from(reader.read_u16_le()?);
         let data = reader.read_bytes(len)?;
         let schema = schemas.get(component).ok_or(DecodeError::SchemaMismatch)?;
-        visit(entity, component, view, schema, data)?;
+        visit(entity, component, record_rev, view, schema, data)?;
     }
     reader.finish()
 }
@@ -181,29 +190,35 @@ pub(super) fn decode_entries(
 ) -> Result<Vec<ConfirmationCutEntry>, DecodeError> {
     let mut entries = Vec::new();
     let mut counts = alloc::collections::BTreeMap::new();
-    visit_entries(bytes, schemas, |entity, component, view, schema, data| {
-        let count = counts.entry(entity).or_insert(0);
-        budget.select_entity(*count)?;
-        *count += 1;
-        let mut words = vec![0; schema.word_count()];
-        let mut reader = BitReader::new(data);
-        // The wire codec charges one record and all visible fields to this shared budget.
-        if schema
-            .decode_into(None, view, &mut reader, budget, &mut words)?
-            .encoding
-            != StateEncoding::Full
-        {
-            return Err(DecodeError::SchemaMismatch);
-        }
-        reader.finish()?;
-        entries.push(ConfirmationCutEntry {
-            entity,
-            component,
-            view,
-            words,
-        });
-        Ok(())
-    })?;
+    visit_entries(
+        bytes,
+        schemas,
+        |entity, component, record_rev, view, schema, data| {
+            let count = counts.entry(entity).or_insert(0);
+            budget.select_entity(*count)?;
+            *count += 1;
+            let mut words = vec![0; schema.word_count()];
+            let mut reader = BitReader::new(data);
+            // The wire codec charges one record and all visible fields to this shared budget.
+            if schema
+                .decode_into(None, view, &mut reader, budget, &mut words)?
+                .encoding
+                != StateEncoding::Full
+            {
+                return Err(DecodeError::SchemaMismatch);
+            }
+            reader.finish()?;
+            entries.push(ConfirmationCutEntry {
+                record_rev,
+                entity,
+                component,
+                view,
+                words,
+            });
+            Ok(())
+        },
+    )?;
+    entries.shrink_to_fit();
     Ok(entries)
 }
 
@@ -316,6 +331,7 @@ pub struct CutAssembler {
     pending: BTreeMap<CutKey, PendingCut>,
     bytes: usize,
     serial: u64,
+    last_expire_at: Option<Timestamp>,
     confirmed: Vec<(ScopeId, CompletedTick)>,
 }
 
@@ -327,6 +343,7 @@ impl CutAssembler {
             pending: BTreeMap::new(),
             bytes: 0,
             serial: 0,
+            last_expire_at: None,
             confirmed: Vec::new(),
         }
     }
@@ -346,6 +363,13 @@ impl CutAssembler {
 
     /// Expire both incomplete and unconfirmed cuts.
     pub fn expire(&mut self, now: Timestamp) {
+        if self.last_expire_at == Some(now) {
+            return;
+        }
+        self.last_expire_at = Some(now);
+        if self.pending.is_empty() {
+            return;
+        }
         self.pending
             .retain(|_, cut| now.saturating_sub(cut.arrival.0) < CUT_TTL_US);
         self.bytes = self.pending.values().map(|c| c.bytes).sum();
@@ -376,6 +400,12 @@ impl CutAssembler {
         now: Timestamp,
         entries: Vec<ConfirmationCutEntry>,
     ) -> Result<Option<(ScopeId, CompletedTick)>, DecodeError> {
+        if entries
+            .iter()
+            .any(|e| e.view == ViewMask::NONE || e.record_rev == 0)
+        {
+            return Err(DecodeError::ValueOutOfRange);
+        }
         let charge = entries.iter().fold(
             entries
                 .capacity()
@@ -439,7 +469,15 @@ impl CutAssembler {
                 scope_victim = Some(oldest);
             }
         }
-        let charge = charge.saturating_add(size_of::<(u8, Vec<ConfirmationCutEntry>)>());
+        let charge = if retained == 0 {
+            charge.saturating_add(
+                size_of::<PendingCut>()
+                    + usize::from(part.expected_parts)
+                        * size_of::<(u8, Vec<ConfirmationCutEntry>)>(),
+            )
+        } else {
+            charge
+        };
         if charge > MAX_PENDING_CUT_BYTES - retained {
             return Err(DecodeError::BudgetExceeded);
         }
@@ -469,7 +507,7 @@ impl CutAssembler {
                 exposed: core::cell::Cell::new(false),
                 generation,
                 arrival: (now, self.serial),
-                parts: Vec::new(),
+                parts: Vec::with_capacity(usize::from(part.expected_parts)),
                 bytes: 0,
                 required_structural_epoch: part.required_structural_epoch,
                 expected_parts: part.expected_parts,
@@ -506,6 +544,7 @@ impl CutAssembler {
         }
         cut.exposed.set(true);
         Some(ConfirmationCut {
+            generation: cut.generation,
             scope: key.0,
             tick: key.1,
             required_structural_epoch: cut.required_structural_epoch,
@@ -516,14 +555,23 @@ impl CutAssembler {
                 .collect(),
         })
     }
-    pub(super) fn notification(
+    pub(super) fn drain_notifications(
         &mut self,
-        scope: ScopeId,
         epochs: &ScopeEpochTracker,
-    ) -> Option<ConfirmationCut> {
-        let cut = self.peek_ready_cut(scope, epochs)?;
-        let c = self.pending.get_mut(&(scope, cut.tick))?;
-        (!core::mem::replace(&mut c.notified, true)).then_some(cut)
+    ) -> Vec<ConfirmationCut> {
+        let mut ready: Vec<_> = self
+            .pending
+            .iter()
+            .filter(|(_, c)| !c.notified)
+            .filter_map(|(&key, _)| self.ready(key, epochs))
+            .collect();
+        ready.sort_unstable_by_key(|c| (c.tick, c.scope));
+        for cut in &ready {
+            if let Some(c) = self.pending.get_mut(&(cut.scope, cut.tick)) {
+                c.notified = true;
+            }
+        }
+        ready
     }
     /// Latest structurally eligible snapshot for one scope. Retained until explicit confirmation.
     pub fn peek_ready_cut(
@@ -538,21 +586,44 @@ impl CutAssembler {
     }
     /// Every eligible snapshot in tick then scope order.
     pub fn ready_cuts(&self, epochs: &ScopeEpochTracker) -> Vec<ConfirmationCut> {
+        self.ready_before(epochs, None)
+    }
+    pub(super) fn ready_before(
+        &self,
+        epochs: &ScopeEpochTracker,
+        before: Option<BeforeFrame>,
+    ) -> Vec<ConfirmationCut> {
         let mut ready: Vec<_> = self
             .pending
             .iter()
-            .filter(|(_, c)| c.is_parts_complete())
+            .filter(|((_, tick), _)| before.is_none_or(|frame| tick.get() < frame.get()))
             .filter_map(|(&key, _)| self.ready(key, epochs))
             .collect();
         ready.sort_unstable_by_key(|c| (c.tick, c.scope));
         ready
     }
     /// Commit an exposed cut after host success, pruning the superseded prefix.
-    pub fn confirm_applied(&mut self, scope: ScopeId, tick: CompletedTick) -> bool {
+    pub fn confirm_applied(&mut self, token: CutToken) -> bool {
+        self.take_confirmed(token).is_some()
+    }
+    pub(super) fn take_confirmed(
+        &mut self,
+        token: CutToken,
+    ) -> Option<impl Iterator<Item = ConfirmationCutEntry> + use<>> {
+        let CutToken {
+            scope,
+            tick,
+            generation,
+        } = token;
         let key = (scope, tick);
-        if !self.pending.get(&key).is_some_and(|c| c.exposed.get()) {
-            return false;
+        if !self
+            .pending
+            .get(&key)
+            .is_some_and(|c| c.exposed.get() && c.generation == generation)
+        {
+            return None;
         }
+        let cut = self.remove(key)?;
         while let Some((&old, _)) = self.pending.range((scope, CompletedTick(0))..=key).next() {
             self.remove(old);
         }
@@ -564,11 +635,15 @@ impl CutAssembler {
             }
             Err(i) => self.confirmed.insert(i, (scope, tick)),
         }
-        true
+        Some(cut.parts.into_iter().flat_map(|(_, entries)| entries))
     }
     /// Reject a specific assembly without moving the confirmed frontier.
-    pub fn discard_cut(&mut self, scope: ScopeId, tick: CompletedTick) -> bool {
-        self.remove((scope, tick)).is_some()
+    pub fn discard_cut(&mut self, token: CutToken) -> bool {
+        let key = (token.scope, token.tick);
+        self.pending
+            .get(&key)
+            .is_some_and(|c| c.generation == token.generation)
+            && self.remove(key).is_some()
     }
     // Complete authority received in this same poll is independent of the
     // simulated branch. Preserve those snapshots for subsequent transactions.
@@ -621,7 +696,8 @@ mod cut_admission_tests {
             required_structural_epoch: 0,
         };
         let charge = MAX_PENDING_CUT_BYTES / MAX_PENDING_CUTS_PER_SCOPE
-            - size_of::<(u8, Vec<ConfirmationCutEntry>)>();
+            - size_of::<PendingCut>()
+            - 2 * size_of::<(u8, Vec<ConfirmationCutEntry>)>();
         for t in 0..32 {
             assert!(
                 tracker
@@ -682,9 +758,6 @@ mod cut_admission_tests {
     }
 }
 
-/// Game-defined authoritative projection version.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct ProjectionLayoutId(pub u16);
 /// Minimum coverage for a scope. Extra visible fields are allowed.
 #[derive(Debug, Default, Clone)]
 pub struct CoverageRule {
@@ -708,17 +781,12 @@ pub enum CoverageError {
 /// Local projection contract independent of transport assembly.
 #[derive(Debug, Default)]
 pub struct AuthorityCoverage {
-    /// Layout selected by the host.
-    pub layout: ProjectionLayoutId,
     rules: Vec<(ScopeId, CoverageRule)>,
 }
 impl AuthorityCoverage {
     /// Start with nonempty cuts required everywhere.
-    pub fn new(layout: ProjectionLayoutId) -> Self {
-        Self {
-            layout,
-            ..Self::default()
-        }
+    pub fn new() -> Self {
+        Self::default()
     }
     /// Set the contract for one scope.
     pub fn set_rule(&mut self, scope: ScopeId, rule: CoverageRule) {
