@@ -1,8 +1,17 @@
 //! Zero-physics Mode C `RoomRelayServer` driving any [`reelback_core::TransportDriver`]
 //! (including [`reelback_core::TransportMux`]).
 
+mod leases;
+mod properties;
+mod routing;
+use crate::{
+    AuthorityPolicy, LeaseDecisionOutcome as Decision, LeaseDenyReason, RelayWireMessage as Wire,
+};
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::vec::Vec;
+use leases::PendingLeaseApproval;
+use properties::{Properties, PropertyId};
+use routing::CommandHistory;
 
 use reelback_core::{
     AuthorityBinding, BeforeFrame, DisconnectReason, EntityKey, Lane, OutboundMessage, PeerId,
@@ -12,7 +21,7 @@ use reelback_core::{
 
 use crate::protocol::{
     MAX_RELAY_STATE_PAYLOAD, MAX_SNAPSHOT_OVERHEAD, RelayStateSample, RelayWireMessage,
-    decode_relay_message, encode_relay_message, encode_snapshot,
+    decode_frame, encode_relay_message, encode_snapshot,
 };
 use crate::{
     KinematicSample, RelayAuthorityTable, RelayConfig, RelayError, authority::StateUpdate,
@@ -25,13 +34,27 @@ const MAX_PENDING_CONTROL_PER_PEER: usize = 256;
 const SNAPSHOT_MESSAGES: usize = 64;
 const SNAPSHOT_BYTES: usize = 16 * 1024;
 
-/// Room limits for verified state payloads. Metadata is bounded by RelayConfig::max_entities.
+/// Per-room retention and per-peer routing limits for application data.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RelayServerConfig {
     /// Per-entity payload ceiling, up to MAX_RELAY_STATE_PAYLOAD.
     pub max_state_payload_bytes: usize,
-    /// Total retained application bytes in this room.
+    /// Total retained state payload bytes in this room.
     pub max_cached_state_bytes: usize,
+    /// Number of completed command responses retained per requester.
+    pub max_dedup_commands_per_peer: usize,
+    /// Unanswered commands allowed per requester.
+    pub max_inflight_commands_per_peer: usize,
+    /// Maximum distinct keys in the room scope.
+    pub max_room_properties: usize,
+    /// Maximum distinct keys per incarnation.
+    pub max_properties_per_entity: usize,
+    /// Maximum opaque bytes per value, also constrained by the bootstrap page.
+    pub max_property_value_bytes: usize,
+    /// Aggregate retained property value bytes.
+    pub max_cached_property_bytes: usize,
+    /// Maximum body size of a single application message, event or command.
+    pub max_app_message_bytes: usize,
 }
 
 impl Default for RelayServerConfig {
@@ -39,6 +62,13 @@ impl Default for RelayServerConfig {
         Self {
             max_state_payload_bytes: MAX_RELAY_STATE_PAYLOAD,
             max_cached_state_bytes: 4 * 1024 * 1024,
+            max_dedup_commands_per_peer: 64,
+            max_inflight_commands_per_peer: 32,
+            max_room_properties: 256,
+            max_properties_per_entity: 32,
+            max_property_value_bytes: 8192,
+            max_cached_property_bytes: 4 * 1024 * 1024,
+            max_app_message_bytes: 256 * 1024 - 64,
         }
     }
 }
@@ -77,6 +107,15 @@ impl PendingSnapshot {
 // Keep a blocked handoff in reliable order without retaining a stale grant or payload.
 enum PendingControl {
     Frame(OutboundMessage),
+    // These frames are outside the snapshot stream and must survive a restart.
+    Application(OutboundMessage),
+    Approval(u32, OutboundMessage),
+    // Request results survive a topology restart even when controls are rebuilt.
+    Decision {
+        request_id: u32,
+        entity: EntityKey,
+        outcome: Decision,
+    },
     Snapshot(EntityKey, PendingSnapshot),
 }
 
@@ -86,6 +125,8 @@ enum PeerSyncPhase {
         scan_cursor: Option<EntityKey>,
         dirty: BTreeMap<EntityKey, PendingSnapshot>,
         refresh_closed: bool,
+        property_cursor: Option<PropertyId>,
+        dirty_properties: BTreeMap<PropertyId, u64>,
     },
     Live,
     Failed,
@@ -98,6 +139,8 @@ impl PeerSyncPhase {
             scan_cursor: None,
             dirty: BTreeMap::new(),
             refresh_closed: false,
+            property_cursor: None,
+            dirty_properties: BTreeMap::new(),
         }
     }
 }
@@ -108,6 +151,8 @@ struct RelayPeer {
     control_outbox: VecDeque<PendingControl>,
     backpressured: bool,
     reliable_limit: Option<usize>,
+    commands: CommandHistory,
+    data_outboxes: [VecDeque<OutboundMessage>; Lane::COUNT],
 }
 
 impl RelayPeer {
@@ -118,6 +163,8 @@ impl RelayPeer {
             control_outbox: VecDeque::new(),
             backpressured: false,
             reliable_limit: None,
+            commands: CommandHistory::default(),
+            data_outboxes: Default::default(),
         }
     }
 
@@ -136,6 +183,26 @@ impl RelayPeer {
         self.control_outbox.remove(index);
         self.control_outbox
             .push_back(PendingControl::Snapshot(entity, pending));
+        // Positive decisions must follow the state barrier even if the snapshot
+        // moves past other controls. Validate the grant again at actual send time.
+        let mut moved = Vec::new();
+        for _ in 0..self.control_outbox.len() {
+            if let Some(item) = self.control_outbox.pop_front() {
+                if matches!(
+                    item,
+                    PendingControl::Decision {
+                        entity: key,
+                        outcome: Decision::Granted { .. } | Decision::Renewed { .. },
+                        ..
+                    } if key == entity
+                ) {
+                    moved.push(item);
+                } else {
+                    self.control_outbox.push_back(item);
+                }
+            }
+        }
+        self.control_outbox.extend(moved);
         true
     }
 
@@ -162,7 +229,7 @@ impl RelayPeer {
         }
         if self.control_outbox.len() >= MAX_PENDING_CONTROL_PER_PEER {
             self.phase = PeerSyncPhase::Failed;
-        } else if self.is_live() {
+        } else if self.is_live() || matches!(control, PendingControl::Decision { .. }) {
             self.control_outbox.push_back(control);
         }
     }
@@ -177,6 +244,36 @@ impl RelayPeer {
     ) -> SendStep {
         let (message, snapshot) = match control {
             PendingControl::Frame(message) => (message, None),
+            PendingControl::Approval(_, ref message) | PendingControl::Application(ref message) => {
+                (message.clone(), Some(control))
+            }
+            PendingControl::Decision {
+                request_id,
+                entity,
+                mut outcome,
+            } => {
+                if let Decision::Granted { binding, .. } | Decision::Renewed { binding } = outcome {
+                    outcome = match authority.lease(entity) {
+                        Some(lease) if lease.binding == binding => match outcome {
+                            Decision::Granted { .. } => Decision::Granted {
+                                binding,
+                                teleport_epoch: lease.teleport_epoch,
+                            },
+                            _ => outcome,
+                        },
+                        _ => Decision::Denied(LeaseDenyReason::OwnerChanged),
+                    };
+                }
+                let Ok(bytes) = encode_relay_message(&Wire::LeaseDecision {
+                    request_id,
+                    entity,
+                    outcome,
+                }) else {
+                    self.phase = PeerSyncPhase::Failed;
+                    return SendStep::Skipped;
+                };
+                (OutboundMessage::reliable_ordered(bytes), Some(control))
+            }
             PendingControl::Snapshot(key, pending) => {
                 let Ok(bytes) = pending.encode(authority, key) else {
                     self.phase = PeerSyncPhase::Failed;
@@ -212,8 +309,15 @@ impl RelayPeer {
         }
     }
 
-    fn set_reliable_limit(&mut self, limit: usize, authority: &RelayAuthorityTable) {
-        if self.reliable_limit != Some(limit) && !snapshots_fit(authority, limit) {
+    fn set_reliable_limit(
+        &mut self,
+        limit: usize,
+        authority: &RelayAuthorityTable,
+        properties: &Properties,
+    ) {
+        if self.reliable_limit != Some(limit)
+            && (!snapshots_fit(authority, limit) || !properties.fit(limit))
+        {
             self.phase = PeerSyncPhase::Failed;
         }
         self.reliable_limit = Some(limit);
@@ -311,10 +415,14 @@ pub struct RelayServerStats {
 pub struct RoomRelayServer {
     frame_time: Timestamp,
     authority: RelayAuthorityTable,
+    properties: Properties,
+    approvals: BTreeMap<u32, PendingLeaseApproval>,
+    last_approval: u32,
     session_to_peer: BTreeMap<SessionId, PeerId>,
     peers: BTreeMap<PeerId, RelayPeer>,
     folding_expiries: bool,
     control_after: Option<PeerId>,
+    data_after: [Option<PeerId>; Lane::COUNT],
     snapshot_after: Option<PeerId>,
     limits: RelayServerConfig,
     barrier_announced: bool,
@@ -342,6 +450,7 @@ impl RoomRelayServer {
         limits: RelayServerConfig,
     ) -> Result<Self, RelayError> {
         if initial_owner == PeerId::SERVER
+            || limits.max_dedup_commands_per_peer == 0
             || limits.max_state_payload_bytes > MAX_RELAY_STATE_PAYLOAD
             || u32::try_from(config.max_entities).is_err()
         {
@@ -351,12 +460,16 @@ impl RoomRelayServer {
         Ok(Self {
             frame_time: Timestamp::ZERO,
             authority,
+            properties: Properties::default(),
+            approvals: BTreeMap::new(),
+            last_approval: 0,
             limits,
             barrier_announced: false,
             session_to_peer: BTreeMap::new(),
             peers: BTreeMap::new(),
             folding_expiries: false,
             control_after: None,
+            data_after: Default::default(),
             snapshot_after: None,
             last_sim_tick: BeforeFrame::ZERO,
             recipients: Vec::new(),
@@ -466,12 +579,14 @@ impl RoomRelayServer {
         if let Some(reason) = close_transport_reason {
             driver.disconnect(connection.session, reason);
         }
+        self.discard_requests_from(peer);
+        self.fail_commands(driver, Some(peer));
         if !self.authority.is_peer_live(peer) {
             return;
         }
         let report = self.authority.on_peer_disconnected_at(peer, sim_tick, now);
         if report.owner_migration.is_some() {
-            self.restart_topology();
+            self.restart_topology(driver);
         }
         for binding in report
             .released_entities
@@ -503,15 +618,22 @@ impl RoomRelayServer {
         }
     }
 
-    fn restart_topology(&mut self) {
+    fn restart_topology<D: TransportDriver>(&mut self, driver: &mut D) {
         self.stats.owner_migrations = self.stats.owner_migrations.saturating_add(1);
         self.barrier_announced = false;
         for peer in self.peers.values_mut() {
             if !matches!(peer.phase, PeerSyncPhase::Failed) {
-                peer.control_outbox.clear();
+                peer.control_outbox.retain(|item| {
+                    matches!(
+                        item,
+                        PendingControl::Decision { .. } | PendingControl::Application(_)
+                    )
+                });
                 peer.phase = PeerSyncPhase::start();
             }
         }
+        self.fail_commands(driver, None);
+        self.cancel_approvals(driver, None, LeaseDenyReason::BarrierActive);
     }
 
     fn sync_peer_snapshots<D: TransportDriver>(
@@ -555,9 +677,14 @@ impl RoomRelayServer {
                     .iter()
                     .filter_map(|(&id, peer)| match &peer.phase {
                         PeerSyncPhase::Syncing {
-                            scan_cursor, dirty, ..
+                            scan_cursor,
+                            dirty,
+                            property_cursor,
+                            dirty_properties,
+                            ..
                         } if !peer.backpressured
-                            && !dirty.is_empty()
+                            && (!dirty.is_empty() || !dirty_properties.is_empty())
+                            && self.properties.next(*property_cursor).is_none()
                             && self.authority.next_entity(*scan_cursor).is_none() =>
                         {
                             Some(id)
@@ -598,6 +725,8 @@ impl RoomRelayServer {
             scan_cursor,
             dirty,
             refresh_closed,
+            property_cursor,
+            dirty_properties,
         } = &mut peer.phase
         else {
             return SendStep::Skipped;
@@ -610,6 +739,20 @@ impl RoomRelayServer {
         } else {
             self.authority.next_entity(*scan_cursor)
         };
+        let property = if !*header_sent || page_key.is_some() {
+            None
+        } else if replay {
+            dirty_properties.keys().next().copied()
+        } else {
+            self.properties.next(*property_cursor)
+        };
+        // An entity inserted behind the cursor can have properties ahead of it.
+        // Publish its structural refresh (including any old despawn) first.
+        let dependency = property.and_then(|(scope, _)| match scope {
+            crate::PropertyScope::Entity(key) if dirty.contains_key(&key) => Some(key),
+            _ => None,
+        });
+        let page_key = page_key.or(dependency);
         let frame = if !*header_sent {
             encode_relay_message(&RelayWireMessage::TopologySync {
                 topology_epoch,
@@ -622,12 +765,16 @@ impl RoomRelayServer {
                 .copied()
                 .unwrap_or(PendingSnapshot::Refresh)
                 .encode(&self.authority, entity)
-        } else if !dirty.is_empty() {
+        } else if let Some(id) = property {
+            self.properties
+                .encode(id, dirty_properties.get(&id).copied())
+        } else if !dirty.is_empty() || !dirty_properties.is_empty() {
             return SendStep::Skipped;
         } else {
             encode_relay_message(&RelayWireMessage::InitialStateReady {
                 topology_epoch,
                 entity_count: self.authority.leases().len() as u32,
+                property_count: self.properties.count(),
                 migrating: self.authority.barrier().is_active(),
             })
         };
@@ -660,7 +807,7 @@ impl RoomRelayServer {
             // Freeze the state refresh set on its first successful replay. Each
             // pending key still reads the newest sample on retry. Structural
             // changes always queue, even after the cut.
-            *refresh_closed |= replay;
+            *refresh_closed |= replay || dependency.is_some();
             if matches!(dirty.remove(&key), Some(PendingSnapshot::Despawn { .. }))
                 && self.authority.lease(key).is_some()
             {
@@ -669,6 +816,11 @@ impl RoomRelayServer {
             }
             SendStep::SentWithMore
         } else {
+            if let Some(id) = property {
+                *property_cursor = (*property_cursor).max(Some(id));
+                dirty_properties.remove(&id);
+                return SendStep::SentWithMore;
+            }
             self.barrier_announced |= self.authority.barrier().is_active();
             peer.phase = PeerSyncPhase::Live;
             SendStep::Sent
@@ -700,7 +852,11 @@ impl RoomRelayServer {
             peer.backpressured = false;
             // Manually bound sessions do not necessarily produce a Connected event.
             if let Some(limits) = driver.payload_limits(peer.session) {
-                peer.set_reliable_limit(limits.max_reliable_message, &self.authority);
+                peer.set_reliable_limit(
+                    limits.max_reliable_message,
+                    &self.authority,
+                    &self.properties,
+                );
             }
         }
         self.drain_failures(driver, now, sim_tick);
@@ -743,7 +899,7 @@ impl RoomRelayServer {
                 );
             }
             if timeout_report.owner_migration.is_some() {
-                self.restart_topology();
+                self.restart_topology(driver);
             }
             for binding in timeout_report.released_entities {
                 self.broadcast_grant(driver, binding);
@@ -762,7 +918,9 @@ impl RoomRelayServer {
         // before poll can fan out another batch of reliable controls.
         self.folding_expiries = false;
         let mut retries = PollBudgetTracker::new(retry_limit);
+        self.poll_lease_approval_timeouts(driver, now);
         self.flush_pending_controls(driver, &mut retries);
+        let data_blocked = self.flush_data(driver, retry_limit);
         self.drain_failures(driver, now, sim_tick);
         // 3. Poll transport events reusing `self.event_scratch` allocation capacity.
         self.event_scratch.clear();
@@ -783,9 +941,9 @@ impl RoomRelayServer {
                         .get(&session)
                         .and_then(|id| self.peers.get_mut(id))
                     {
-                        peer.set_reliable_limit(limit, &self.authority);
+                        peer.set_reliable_limit(limit, &self.authority, &self.properties);
                     } else {
-                        if !snapshots_fit(&self.authority, limit) {
+                        if !snapshots_fit(&self.authority, limit) || !self.properties.fit(limit) {
                             driver.disconnect(session, DisconnectReason::TransportFault(9));
                             continue;
                         }
@@ -830,19 +988,19 @@ impl RoomRelayServer {
                     let Some(&peer) = self.session_to_peer.get(&msg.session) else {
                         continue;
                     };
-                    let wire_msg = match decode_relay_message(&msg.payload) {
+                    let wire_msg = match decode_frame(&msg.payload) {
                         Ok(message) => message,
                         Err(error) => {
                             self.record_reject(peer, error);
                             continue;
                         }
                     };
-                    // Enforce semantic lane purity (structural control on Lane 4, states/pulls on Lane 0).
-                    if msg.lane != wire_msg.required_lane() {
+                    // Application frames inherit the transport lane. All typed frames have a fixed lane.
+                    if !wire_msg.accepts_lane(msg.lane) {
                         self.record_reject(peer, RelayError::UnauthorizedPeer);
                         continue;
                     }
-                    self.handle_message(driver, peer, wire_msg, msg.payload, now, sim_tick);
+                    self.handle_message(driver, peer, wire_msg, msg.payload, msg.lane, sim_tick);
                 }
                 TransportEvent::PayloadLimitsChanged { session, limits } => {
                     if let Some(peer) = self
@@ -850,7 +1008,11 @@ impl RoomRelayServer {
                         .get(&session)
                         .and_then(|id| self.peers.get_mut(id))
                     {
-                        peer.set_reliable_limit(limits.max_reliable_message, &self.authority);
+                        peer.set_reliable_limit(
+                            limits.max_reliable_message,
+                            &self.authority,
+                            &self.properties,
+                        );
                     }
                 }
             }
@@ -861,6 +1023,7 @@ impl RoomRelayServer {
         outcome.blocked_event_min_bytes = [
             outcome.blocked_event_min_bytes,
             retries.blocked_event_min_bytes(),
+            data_blocked,
             snapshot_budget.blocked_event_min_bytes(),
         ]
         .into_iter()
@@ -905,7 +1068,9 @@ impl RoomRelayServer {
 
         // Report pending control retries, barrier timeout, and earliest guest lease expiry.
         if self.peers.values().any(|p| {
-            !p.control_outbox.is_empty() || matches!(p.phase, PeerSyncPhase::Syncing { .. })
+            !p.control_outbox.is_empty()
+                || p.data_outboxes.iter().any(|q| !q.is_empty())
+                || matches!(p.phase, PeerSyncPhase::Syncing { .. })
         }) {
             outcome.has_pending_work = true;
         }
@@ -917,7 +1082,16 @@ impl RoomRelayServer {
                 _ => deadline,
             });
         }
-        if let Some(expiry) = self.authority.next_lease_expiry() {
+        if let Some(expiry) = self
+            .authority
+            .next_lease_expiry()
+            .into_iter()
+            .chain(self.approvals.values().map(|p| {
+                p.created_at
+                    .saturating_add_micros(self.authority.config().lease_approval_timeout_us)
+            }))
+            .min()
+        {
             outcome.next_wakeup = Some(match outcome.next_wakeup {
                 Some(cur) if cur < expiry => cur,
                 _ => expiry,
@@ -932,15 +1106,27 @@ impl RoomRelayServer {
         peer: PeerId,
         msg: RelayWireMessage,
         frame: reelback_core::Payload,
-        now: Timestamp,
+        lane: Lane,
         sim_tick: BeforeFrame,
     ) {
+        let now = self.frame_time;
         match msg {
-            RelayWireMessage::RegisterEntity { entity, position_m } => {
-                match self
-                    .authority
-                    .register_entity(entity, peer, sim_tick, Some(position_m), now)
-                {
+            Wire::RegisterEntity { entity, position_m }
+            | Wire::RegisterEntityWithPolicy {
+                entity, position_m, ..
+            } => {
+                let policy = match msg {
+                    Wire::RegisterEntityWithPolicy { policy, .. } => policy,
+                    _ => self.authority.config().default_authority_policy,
+                };
+                match self.authority.register_entity_with_policy(
+                    entity,
+                    peer,
+                    sim_tick,
+                    Some(position_m),
+                    now,
+                    policy,
+                ) {
                     Ok(binding) => {
                         // Registration has no previous writer or retained sample.
                         self.broadcast(
@@ -963,6 +1149,8 @@ impl RoomRelayServer {
                     .unregister_entity(entity, peer, authority_epoch)
                 {
                     Ok(_) => {
+                        self.purge_properties(entity);
+                        self.cancel_approvals(driver, Some(entity), LeaseDenyReason::OwnerChanged);
                         self.broadcast(
                             driver,
                             &RelayWireMessage::EntityDespawned {
@@ -974,20 +1162,40 @@ impl RoomRelayServer {
                     Err(err) => self.record_reject(peer, err),
                 }
             }
-            RelayWireMessage::RequestGuestLease { entity, hop_depth } => {
-                let previous = self.authority.lease(entity).map(|lease| lease.binding);
-                match self
-                    .authority
-                    .request_guest_island_lease(entity, peer, hop_depth, sim_tick, now)
-                {
-                    // TTL-only renewals do not change the mirrored grant.
-                    Ok(binding) if Some(binding) == previous => {}
-                    Ok(binding) => {
+            Wire::RequestGuestLease {
+                entity,
+                hop_depth,
+                request_id,
+            } => self.request_lease(driver, peer, request_id, entity, hop_depth, sim_tick),
+            Wire::LeaseApprovalResponse {
+                request_id,
+                approve,
+            } => self.answer_approval(driver, peer, request_id, approve, sim_tick),
+            Wire::SetEntityAuthorityPolicy { entity, policy } => match self
+                .authority
+                .set_entity_authority_policy(entity, policy, peer, sim_tick)
+            {
+                Ok(reclaim) => {
+                    if policy != AuthorityPolicy::OwnerApproval {
+                        self.cancel_approvals(driver, Some(entity), LeaseDenyReason::OwnerChanged);
+                    }
+                    if let Some(binding) = reclaim {
                         self.broadcast_grant(driver, binding);
                     }
-                    Err(err) => self.record_reject(peer, err),
                 }
-            }
+                Err(err) => self.record_reject(peer, err),
+            },
+            Wire::SetProperty {
+                scope,
+                key,
+                authority_epoch,
+                value,
+            } => self.write_property(driver, peer, (scope, key), authority_epoch, Some(value)),
+            Wire::RemoveProperty {
+                scope,
+                key,
+                authority_epoch,
+            } => self.write_property(driver, peer, (scope, key), authority_epoch, None),
             RelayWireMessage::ReleaseAuthority {
                 entity,
                 authority_epoch,
@@ -1091,15 +1299,10 @@ impl RoomRelayServer {
                     self.record_reject(peer, err);
                 }
             }
-            RelayWireMessage::AuthorityGrant { .. }
-            | RelayWireMessage::TeleportAuthorized { .. }
-            | RelayWireMessage::EntityDespawned { .. }
-            | RelayWireMessage::EntitySnapshot { .. }
-            | RelayWireMessage::InitialStateReady { .. }
-            | RelayWireMessage::TopologyReady { .. }
-            | RelayWireMessage::TopologySync { .. } => {
-                // Server-only outbound control messages rejected if spoofed by a client.
-                self.record_reject(peer, RelayError::UnauthorizedPeer);
+            other => {
+                if let Err(err) = self.route(driver, peer, lane, other) {
+                    self.record_reject(peer, err);
+                }
             }
         }
     }
@@ -1142,6 +1345,7 @@ impl RoomRelayServer {
 
     fn broadcast_grant<D: TransportDriver>(&mut self, driver: &mut D, binding: AuthorityBinding) {
         let entity = binding.entity;
+        self.cancel_approvals(driver, Some(entity), LeaseDenyReason::OwnerChanged);
         let Some(lease) = self.authority.lease(entity) else {
             return;
         };
@@ -1276,6 +1480,9 @@ impl RoomRelayServer {
         };
         if !peer.is_live() {
             return false;
+        }
+        if out.lane.is_reliable() && out.lane != Lane::ReliableOrdered {
+            return peer.send_data(driver, out, self.frame_time);
         }
         if out.lane != Lane::ReliableOrdered {
             return driver.try_send(peer.session, out, self.frame_time).is_ok();

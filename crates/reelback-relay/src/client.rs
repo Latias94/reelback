@@ -1,32 +1,31 @@
 //! Single-session Mode C client. The relay remains the authority for all grants.
 use crate::{
-    RelayError, RelayStateSample, RelayWireMessage as Wire, decode_relay_message,
-    encode_relay_message, encode_state_update,
+    AuthorityPolicy, CommandOutcome, CommandTarget, LeaseDecisionOutcome, PropertyKey,
+    PropertyRecord, PropertyScope, RelayAppTarget, RelayError, RelayEventDelivery,
+    RelayEventTarget, RelayStateSample, RelayWireMessage as Wire, encode_relay_message,
+    encode_state_update, protocol::decode_frame,
 };
-use alloc::{collections::BTreeMap, vec::Vec};
+use alloc::{
+    collections::{BTreeMap, VecDeque},
+    vec::Vec,
+};
 use reelback_core::{
-    AuthorityBinding, ClientTransport, ClientTransportEvent, DisconnectReason, EntityKey, Lane,
-    OutboundMessage, PeerId, PollBudget, PollOutcome, SendError, Timestamp, TransportTelemetry,
+    AuthorityBinding, BulkChunkSender, BulkReassembler, BulkReassemblerConfig, BulkSenderConfig,
+    ClientTransport, ClientTransportEvent, DisconnectReason, EntityKey, Lane, OutboundMessage,
+    Payload, PeerId, PollBudget, PollOutcome, SendError, Timestamp, TransportTelemetry,
 };
 
-/// Progress of a topology acknowledgement during bootstrap.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AckStatus {
-    /// Retry the acknowledgement when the driver accepts it.
-    Pending,
-    /// The driver accepted the acknowledgement.
-    Sent,
-}
-
-/// Remaining gates after the ordered snapshot completes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum BarrierWait {
-    /// Only the local acknowledgement remains.
-    LocalAck,
-    /// Wait for the relay to lift the barrier.
-    Relay,
-    /// Both local and relay confirmation remain.
-    Both,
+/// Progress of the current topology handshake, separate from the host write gate.
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RelaySyncDiagnostics {
+    /// The transport accepted the acknowledgment for this header.
+    pub topology_ack_sent: bool,
+    /// Local backpressure is delaying the acknowledgment.
+    pub awaiting_local_ack: bool,
+    /// Waiting for the relay to lift its migration barrier.
+    pub awaiting_relay_ready: bool,
+    /// Replacing a previously synchronized topology.
+    pub resyncing: bool,
 }
 
 /// A session is writable only after both the snapshot and topology handshake complete.
@@ -44,10 +43,6 @@ pub enum RelayClientState {
         topology_epoch: u32,
         /// Elected room owner.
         session_owner: PeerId,
-        /// Local acknowledgement progress.
-        ack: AckStatus,
-        /// Whether this header replaces an earlier topology.
-        resync: bool,
     },
     /// Snapshot complete, waiting for topology confirmation.
     AwaitingBarrier {
@@ -57,8 +52,6 @@ pub enum RelayClientState {
         topology_epoch: u32,
         /// Elected room owner.
         session_owner: PeerId,
-        /// Outstanding confirmations.
-        waiting: BarrierWait,
     },
     /// Application writes are permitted.
     Ready {
@@ -77,19 +70,6 @@ pub enum RelayClientState {
 }
 
 impl RelayClientState {
-    fn needs_ack(self) -> bool {
-        matches!(
-            self,
-            Self::Bootstrapping {
-                ack: AckStatus::Pending,
-                ..
-            } | Self::AwaitingBarrier {
-                waiting: BarrierWait::Both | BarrierWait::LocalAck,
-                ..
-            }
-        )
-    }
-
     fn topology(self) -> Option<(PeerId, u32, PeerId)> {
         match self {
             Self::Bootstrapping {
@@ -131,6 +111,89 @@ pub enum AuthorityStatus {
 /// Events delivered after updating the local mirror.
 #[derive(Debug, Clone, PartialEq)]
 pub enum RelayClientEvent {
+    /// A routed request for the local application.
+    CommandReceived {
+        /// Nonzero correlation ID.
+        request_id: u32,
+        /// Authenticated sender.
+        from_peer: PeerId,
+        /// Routing address.
+        target: CommandTarget,
+        /// Application command type.
+        command_id: u16,
+        /// Opaque bytes.
+        payload: Payload,
+    },
+    /// Final response for a local request.
+    CommandResponseReceived {
+        /// Nonzero correlation ID.
+        request_id: u32,
+        /// Authorized responder or the relay for failures.
+        responder: PeerId,
+        /// Decision for this request.
+        outcome: CommandOutcome,
+    },
+    /// Transient event from a live peer.
+    EventReceived {
+        /// Authenticated sender.
+        from_peer: PeerId,
+        /// Application event type.
+        event_id: u16,
+        /// Delivery semantics.
+        delivery: RelayEventDelivery,
+        /// Opaque bytes.
+        payload: Payload,
+    },
+    /// Opaque message received on its original lane.
+    AppMessageReceived {
+        /// Authenticated sender.
+        from_peer: PeerId,
+        /// Transport lane.
+        lane: Lane,
+        /// Opaque bytes.
+        payload: Payload,
+    },
+    /// Reassembled transfer from this sender.
+    BulkTransferCompleted {
+        /// Authenticated sender.
+        from_peer: PeerId,
+        /// Sender-local transfer ID.
+        transfer_id: u32,
+        /// Opaque bytes.
+        payload: Payload,
+    },
+    /// A persistent property was removed.
+    PropertyRemoved {
+        /// Property lifetime.
+        scope: PropertyScope,
+        /// Application property identifier.
+        key: PropertyKey,
+        /// Relay-assigned change sequence.
+        revision: u64,
+    },
+    /// Interim or terminal lease result.
+    LeaseDecided {
+        /// Nonzero correlation ID.
+        request_id: u32,
+        /// Target incarnation.
+        entity: EntityKey,
+        /// Decision for this request.
+        outcome: LeaseDecisionOutcome,
+    },
+    /// Consent needed for a lease transfer.
+    LeaseApprovalRequested {
+        /// Nonzero correlation ID.
+        request_id: u32,
+        /// Target incarnation.
+        entity: EntityKey,
+        /// Original requester.
+        requester: PeerId,
+        /// Requested island distance.
+        hop_depth: u8,
+    },
+
+    /// The current value of a persistent property.
+    PropertyUpdated(PropertyRecord),
     /// A transport session is ready.
     Connected,
     /// Session and authority mirror were discarded.
@@ -151,6 +214,8 @@ pub enum RelayClientEvent {
         topology_epoch: u32,
         /// Number of live grants.
         entity_count: u32,
+        /// Number of live properties.
+        property_count: u32,
     },
     /// A topology barrier has lifted.
     TopologyReady {
@@ -220,6 +285,12 @@ pub struct RelayClient<D> {
     frame_time: Timestamp,
     driver: D,
     state: RelayClientState,
+    sync: RelaySyncDiagnostics,
+    last_request: u32,
+    last_transfer: u32,
+    properties: BTreeMap<(PropertyScope, PropertyKey), PropertyRecord>,
+    senders: VecDeque<(RelayAppTarget, BulkChunkSender)>,
+    receivers: BTreeMap<PeerId, (Timestamp, BulkReassembler)>,
     entities: BTreeMap<EntityKey, ClientEntity>,
     event_scratch: Vec<ClientTransportEvent>,
 }
@@ -231,6 +302,12 @@ impl<D: ClientTransport> RelayClient<D> {
             frame_time: Timestamp::ZERO,
             driver,
             state: RelayClientState::Disconnected,
+            sync: RelaySyncDiagnostics::default(),
+            last_request: 0,
+            last_transfer: 0,
+            properties: BTreeMap::new(),
+            senders: VecDeque::new(),
+            receivers: BTreeMap::new(),
             entities: BTreeMap::new(),
             event_scratch: Vec::new(),
         }
@@ -344,11 +421,13 @@ impl<D: ClientTransport> RelayClient<D> {
         if !self.is_connected() {
             return Err(RelayError::Send(SendError::NotConnected));
         }
-        let bytes = encode_relay_message(&msg)?;
-        let out = if msg.required_lane() == Lane::ReliableOrdered {
-            OutboundMessage::reliable_ordered(bytes)
-        } else {
-            OutboundMessage::fast_input(bytes, None)
+        self.send_on(msg.required_lane(), msg)
+    }
+    fn send_on(&mut self, lane: Lane, msg: Wire) -> Result<(), RelayError> {
+        let out = OutboundMessage {
+            lane,
+            payload: encode_relay_message(&msg)?.into(),
+            deadline: None,
         };
         self.driver
             .try_send(out, self.frame_time)
@@ -382,14 +461,288 @@ impl<D: ClientTransport> RelayClient<D> {
         })
     }
 
-    /// Requests a bounded guest lease.
-    pub fn request_guest_lease(
+    /// Detailed handshake progress for diagnostics.
+    pub const fn sync_diagnostics(&self) -> RelaySyncDiagnostics {
+        self.sync
+    }
+
+    /// Registers an entity with its initial ownership policy.
+    pub fn register_entity_with_policy(
         &mut self,
         entity: EntityKey,
-        hop_depth: u8,
+        position_m: [f32; 3],
+        policy: AuthorityPolicy,
     ) -> Result<(), RelayError> {
         self.ensure_writable()?;
-        self.send(Wire::RequestGuestLease { entity, hop_depth })
+        self.send(Wire::RegisterEntityWithPolicy {
+            entity,
+            position_m,
+            policy,
+        })
+    }
+    /// Changes the transfer policy as session owner.
+    pub fn set_entity_authority_policy(
+        &mut self,
+        entity: EntityKey,
+        policy: AuthorityPolicy,
+    ) -> Result<(), RelayError> {
+        self.require_owner()?;
+        self.send(Wire::SetEntityAuthorityPolicy { entity, policy })
+    }
+    fn require_owner(&self) -> Result<(), RelayError> {
+        if Some(self.ensure_writable()?) != self.session_owner() {
+            return Err(RelayError::UnauthorizedPeer);
+        }
+        Ok(())
+    }
+    fn next_request(&mut self) -> Result<u32, RelayError> {
+        self.ensure_writable()?;
+        self.last_request = self
+            .last_request
+            .checked_add(1)
+            .ok_or(RelayError::SequenceExhausted)?;
+        Ok(self.last_request)
+    }
+    /// Requests a lease and returns the correlation ID for subsequent decisions.
+    pub fn request_lease(&mut self, entity: EntityKey, hop_depth: u8) -> Result<u32, RelayError> {
+        let request_id = self.next_request()?;
+        self.send(Wire::RequestGuestLease {
+            request_id,
+            entity,
+            hop_depth,
+        })?;
+        Ok(request_id)
+    }
+    /// Responds to the relay-issued consent ID from an approval event.
+    pub fn respond_lease_approval(
+        &mut self,
+        request_id: u32,
+        approve: bool,
+    ) -> Result<(), RelayError> {
+        self.ensure_writable()?;
+        self.send(Wire::LeaseApprovalResponse {
+            request_id,
+            approve,
+        })
+    }
+    /// Routes a request once and returns its nonzero correlation ID.
+    pub fn send_command(
+        &mut self,
+        target: CommandTarget,
+        command_id: u16,
+        payload: impl Into<Payload>,
+    ) -> Result<u32, RelayError> {
+        let request_id = self.next_request()?;
+        self.send(Wire::RelayCommand {
+            request_id,
+            target,
+            command_id,
+            payload: payload.into(),
+        })?;
+        Ok(request_id)
+    }
+    /// Replies to a command using the original sender and ID.
+    pub fn respond_command(
+        &mut self,
+        requester: PeerId,
+        request_id: u32,
+        status_code: u16,
+        payload: impl Into<Payload>,
+    ) -> Result<(), RelayError> {
+        let responder = self.ensure_writable()?;
+        self.send(Wire::RelayCommandResponse {
+            request_id,
+            requester,
+            responder,
+            outcome: CommandOutcome::Replied {
+                status_code,
+                payload: payload.into(),
+            },
+        })
+    }
+    /// Sends a transient gameplay event to current recipients.
+    pub fn send_event(
+        &mut self,
+        target: RelayEventTarget,
+        delivery: RelayEventDelivery,
+        event_id: u16,
+        payload: impl Into<Payload>,
+    ) -> Result<(), RelayError> {
+        self.ensure_writable()?;
+        self.send(Wire::RelayEvent {
+            target,
+            delivery,
+            event_id,
+            payload: payload.into(),
+        })
+    }
+    /// Sends an application message on any semantic lane.
+    pub fn send_app_message(
+        &mut self,
+        lane: Lane,
+        target: RelayAppTarget,
+        payload: impl Into<Payload>,
+    ) -> Result<(), RelayError> {
+        self.ensure_writable()?;
+        self.send_on(
+            lane,
+            Wire::AppMessage {
+                target,
+                payload: payload.into(),
+            },
+        )
+    }
+    /// Sets a persistent room value as session owner.
+    pub fn set_room_property(
+        &mut self,
+        key: PropertyKey,
+        value: impl Into<Payload>,
+    ) -> Result<(), RelayError> {
+        self.require_owner()?;
+        self.send(Wire::SetProperty {
+            scope: PropertyScope::Room,
+            key,
+            authority_epoch: 0,
+            value: value.into(),
+        })
+    }
+    /// Deletes a room value as session owner.
+    pub fn remove_room_property(&mut self, key: PropertyKey) -> Result<(), RelayError> {
+        self.require_owner()?;
+        self.send(Wire::RemoveProperty {
+            scope: PropertyScope::Room,
+            key,
+            authority_epoch: 0,
+        })
+    }
+    /// Sets an entity value against the current grant.
+    pub fn set_entity_property(
+        &mut self,
+        entity: EntityKey,
+        key: PropertyKey,
+        value: impl Into<Payload>,
+    ) -> Result<(), RelayError> {
+        let authority_epoch = self.managed_epoch(entity)?;
+        self.send(Wire::SetProperty {
+            scope: PropertyScope::Entity(entity),
+            key,
+            authority_epoch,
+            value: value.into(),
+        })
+    }
+    /// Removes an entity value against the current grant.
+    pub fn remove_entity_property(
+        &mut self,
+        entity: EntityKey,
+        key: PropertyKey,
+    ) -> Result<(), RelayError> {
+        let authority_epoch = self.managed_epoch(entity)?;
+        self.send(Wire::RemoveProperty {
+            scope: PropertyScope::Entity(entity),
+            key,
+            authority_epoch,
+        })
+    }
+    /// Current value in the active topology.
+    pub fn property(&self, scope: PropertyScope, key: PropertyKey) -> Option<&PropertyRecord> {
+        self.properties.get(&(scope, key))
+    }
+    fn scoped(&self, scope: PropertyScope) -> impl Iterator<Item = &PropertyRecord> {
+        self.properties
+            .range((scope, PropertyKey(0))..=(scope, PropertyKey(u16::MAX)))
+            .map(|(_, r)| r)
+    }
+    /// Room values ordered by application key.
+    pub fn room_properties(&self) -> impl Iterator<Item = &PropertyRecord> {
+        self.scoped(PropertyScope::Room)
+    }
+    /// Entity values ordered by application key.
+    pub fn entity_properties(&self, entity: EntityKey) -> impl Iterator<Item = &PropertyRecord> {
+        self.scoped(PropertyScope::Entity(entity))
+    }
+
+    // Reserve space for both the addressed and authenticated envelopes.
+    fn chunk_limits(&self) -> BulkSenderConfig {
+        let mut limits = self.driver.payload_limits().unwrap_or_default();
+        limits.max_reliable_message = limits.max_reliable_message.min(256 * 1024);
+        BulkSenderConfig::from_payload_limits(limits, 6)
+    }
+    /// Queues one of up to four simultaneous transfers of up to 4 MiB each.
+    pub fn begin_bulk_send(
+        &mut self,
+        target: RelayAppTarget,
+        payload: impl Into<Payload>,
+    ) -> Result<u32, RelayError> {
+        self.ensure_writable()?;
+        if self.senders.len() >= 4 {
+            return Err(RelayError::CapacityExceeded);
+        }
+        let id = self
+            .last_transfer
+            .checked_add(1)
+            .ok_or(RelayError::SequenceExhausted)?;
+        let sender =
+            BulkChunkSender::new(id, payload, self.chunk_limits()).map_err(RelayError::Bulk)?;
+        self.senders.push_back((target, sender));
+        self.last_transfer = id;
+        Ok(id)
+    }
+    /// Sends up to the requested number of chunks, retaining the cursor on backpressure.
+    pub fn drive_bulk(&mut self, max_frames: usize) -> Result<usize, RelayError> {
+        self.ensure_writable()?;
+        let mut sent = 0;
+        let limits = self.chunk_limits();
+        while sent < max_frames {
+            let Some((target, sender)) = self.senders.front_mut() else {
+                break;
+            };
+            sender
+                .reconfigure_limits(limits)
+                .map_err(RelayError::Bulk)?;
+            let frame = Wire::BulkChunk {
+                target: *target,
+                payload: sender
+                    .peek_next_frame_payload(None)
+                    .ok_or(RelayError::Malformed)?,
+            };
+            match self.send(frame) {
+                Ok(()) => {}
+                Err(RelayError::Send(SendError::WouldBlock)) => break,
+                Err(error) => {
+                    self.senders.pop_front();
+                    return Err(error);
+                }
+            }
+            if let Some((target, mut sender)) = self.senders.pop_front() {
+                sender.advance();
+                if !sender.is_finished() {
+                    self.senders.push_back((target, sender));
+                }
+            }
+            sent += 1;
+        }
+        Ok(sent)
+    }
+    fn ingest_bulk(&mut self, from_peer: PeerId, frame: &Payload) -> Option<RelayClientEvent> {
+        // Bound the sender namespace as well as each sparse reassembly buffer.
+        if self.receivers.len() >= 16 && !self.receivers.contains_key(&from_peer) {
+            return None;
+        }
+        let (last, receiver) = match self.receivers.entry(from_peer) {
+            alloc::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
+            alloc::collections::btree_map::Entry::Vacant(e) => e.insert((
+                self.frame_time,
+                BulkReassembler::new(BulkReassemblerConfig::default()).ok()?,
+            )),
+        };
+        let result = receiver.ingest(frame, self.frame_time).ok()?;
+        *last = self.frame_time;
+        let complete = result?;
+        Some(RelayClientEvent::BulkTransferCompleted {
+            from_peer,
+            transfer_id: complete.transfer_id,
+            payload: complete.payload,
+        })
     }
 
     /// Returns the entity to the session owner.
@@ -462,39 +815,47 @@ impl<D: ClientTransport> RelayClient<D> {
         })
     }
 
+    fn clear_session(&mut self) {
+        self.entities.clear();
+        self.properties.clear();
+        self.senders.clear();
+        self.receivers.clear();
+        self.sync = RelaySyncDiagnostics::default();
+    }
+    fn finish_barrier(&mut self) {
+        if let RelayClientState::AwaitingBarrier {
+            peer,
+            session_owner,
+            topology_epoch,
+        } = self.state
+            && !self.sync.awaiting_local_ack
+            && !self.sync.awaiting_relay_ready
+        {
+            self.sync.resyncing = false;
+            self.state = RelayClientState::Ready {
+                peer,
+                session_owner,
+                topology_epoch,
+            };
+        }
+    }
     fn retry_ack(&mut self, out: &mut Vec<RelayClientEvent>) {
-        if !self.state.needs_ack() {
+        if !self.sync.awaiting_local_ack {
             return;
         }
-        let topology_epoch = self.topology_epoch();
-        match self.send(Wire::TopologyAck { topology_epoch }) {
-            Ok(()) => match &mut self.state {
-                RelayClientState::Bootstrapping { ack, .. } => *ack = AckStatus::Sent,
-                RelayClientState::AwaitingBarrier {
-                    peer,
-                    session_owner,
-                    waiting,
-                    ..
-                } => {
-                    if *waiting == BarrierWait::LocalAck {
-                        self.state = RelayClientState::Ready {
-                            peer: *peer,
-                            session_owner: *session_owner,
-                            topology_epoch,
-                        };
-                    } else {
-                        *waiting = BarrierWait::Relay;
-                    }
-                }
-                _ => {}
-            },
+        match self.send(Wire::TopologyAck {
+            topology_epoch: self.topology_epoch(),
+        }) {
+            Ok(()) => {
+                self.sync.topology_ack_sent = true;
+                self.sync.awaiting_local_ack = false;
+                self.finish_barrier();
+            }
             Err(RelayError::Send(SendError::WouldBlock)) => {}
             Err(error) => {
-                if self.is_connected() {
-                    self.state = RelayClientState::Faulted { error };
-                    self.entities.clear();
-                    out.push(RelayClientEvent::Fault { error });
-                }
+                self.state = RelayClientState::Faulted { error };
+                self.clear_session();
+                out.push(RelayClientEvent::Fault { error });
             }
         }
     }
@@ -518,13 +879,13 @@ impl<D: ClientTransport> RelayClient<D> {
                 }
                 ClientTransportEvent::Disconnected { reason } => {
                     self.state = RelayClientState::Disconnected;
-                    self.entities.clear();
+                    self.clear_session();
                     out.push(RelayClientEvent::Disconnected { reason });
                 }
                 ClientTransportEvent::Message { lane, payload, .. } if self.is_connected() => {
-                    if let Ok(msg) = decode_relay_message(&payload)
-                        && msg.required_lane() == lane
-                        && let Some(event) = self.apply(msg, out)
+                    if let Ok(msg) = decode_frame(&payload)
+                        && msg.accepts_lane(lane)
+                        && let Some(event) = self.apply(msg, lane, out)
                     {
                         out.push(event);
                     }
@@ -535,11 +896,22 @@ impl<D: ClientTransport> RelayClient<D> {
         self.event_scratch = events;
         self.retry_ack(out);
         self.driver.flush(now);
-        outcome.has_pending_work |= self.state.needs_ack();
+        self.receivers.retain(|_, (last, receiver)| {
+            receiver.evict_stalled(now);
+            receiver.active_transfers() > 0
+                || last.saturating_add_micros(BulkReassemblerConfig::default().stall_timeout_us)
+                    > now
+        });
+        outcome.has_pending_work |= self.sync.awaiting_local_ack || !self.senders.is_empty();
         outcome
     }
 
-    fn apply(&mut self, msg: Wire, out: &mut Vec<RelayClientEvent>) -> Option<RelayClientEvent> {
+    fn apply(
+        &mut self,
+        msg: Wire,
+        lane: Lane,
+        out: &mut Vec<RelayClientEvent>,
+    ) -> Option<RelayClientEvent> {
         use RelayClientState as State;
         if !self.is_connected() || matches!(self.state, State::Faulted { .. }) {
             return None;
@@ -551,12 +923,16 @@ impl<D: ClientTransport> RelayClient<D> {
                 local_peer_id,
             } if self.local_peer_id().is_none() || topology_epoch > self.topology_epoch() => {
                 // Generation tags hide the old mirror immediately, even across interrupted scans.
+                self.properties.clear();
+                self.sync = RelaySyncDiagnostics {
+                    awaiting_local_ack: true,
+                    resyncing: self.local_peer_id().is_some(),
+                    ..Default::default()
+                };
                 self.state = State::Bootstrapping {
                     peer: local_peer_id,
                     topology_epoch,
                     session_owner,
-                    ack: AckStatus::Pending,
-                    resync: self.local_peer_id().is_some(),
                 };
                 RelayClientEvent::TopologySynced {
                     topology_epoch,
@@ -566,19 +942,19 @@ impl<D: ClientTransport> RelayClient<D> {
             Wire::InitialStateReady {
                 topology_epoch,
                 entity_count,
+                property_count,
                 migrating,
             } => {
                 let State::Bootstrapping {
                     peer,
                     session_owner,
-                    ack,
-                    resync,
                     ..
                 } = self.state
                 else {
                     return None;
                 };
-                if topology_epoch != self.topology_epoch()
+                if self.properties.len() != property_count as usize
+                    || topology_epoch != self.topology_epoch()
                     || self
                         .entities
                         .values()
@@ -598,28 +974,18 @@ impl<D: ClientTransport> RelayClient<D> {
                     });
                     false
                 });
-                self.state = match (ack, migrating) {
-                    (AckStatus::Sent, false) => State::Ready {
-                        peer,
-                        topology_epoch,
-                        session_owner,
-                    },
-                    _ => State::AwaitingBarrier {
-                        peer,
-                        topology_epoch,
-                        session_owner,
-                        waiting: if !migrating {
-                            BarrierWait::LocalAck
-                        } else if ack == AckStatus::Pending {
-                            BarrierWait::Both
-                        } else {
-                            BarrierWait::Relay
-                        },
-                    },
+                let resync = self.sync.resyncing;
+                self.sync.awaiting_relay_ready = migrating;
+                self.state = State::AwaitingBarrier {
+                    peer,
+                    topology_epoch,
+                    session_owner,
                 };
+                self.finish_barrier();
                 out.push(RelayClientEvent::InitialStateReady {
                     topology_epoch,
                     entity_count,
+                    property_count,
                 });
                 if !resync || migrating {
                     return None;
@@ -627,30 +993,118 @@ impl<D: ClientTransport> RelayClient<D> {
                 RelayClientEvent::TopologyReady { topology_epoch }
             }
             Wire::TopologyReady { topology_epoch } if topology_epoch == self.topology_epoch() => {
-                let State::AwaitingBarrier {
-                    peer,
-                    session_owner,
-                    waiting,
-                    ..
-                } = self.state
-                else {
+                if !self.sync.awaiting_relay_ready {
                     return None;
-                };
-                self.state = match waiting {
-                    BarrierWait::Relay => State::Ready {
-                        peer,
-                        topology_epoch,
-                        session_owner,
-                    },
-                    BarrierWait::Both => State::AwaitingBarrier {
-                        peer,
-                        topology_epoch,
-                        session_owner,
-                        waiting: BarrierWait::LocalAck,
-                    },
-                    BarrierWait::LocalAck => return None,
-                };
+                }
+                self.sync.awaiting_relay_ready = false;
+                self.finish_barrier();
                 RelayClientEvent::TopologyReady { topology_epoch }
+            }
+            Wire::RelayCommandDelivered {
+                request_id,
+                from_peer,
+                target,
+                command_id,
+                payload,
+            } => RelayClientEvent::CommandReceived {
+                request_id,
+                from_peer,
+                target,
+                command_id,
+                payload,
+            },
+            Wire::RelayCommandResponse {
+                request_id,
+                requester,
+                responder,
+                outcome,
+            } if self.local_peer_id() == Some(requester) => {
+                RelayClientEvent::CommandResponseReceived {
+                    request_id,
+                    responder,
+                    outcome,
+                }
+            }
+            Wire::RelayEventDelivered {
+                from_peer,
+                event_id,
+                delivery,
+                payload,
+                ..
+            } => RelayClientEvent::EventReceived {
+                from_peer,
+                event_id,
+                delivery,
+                payload,
+            },
+            Wire::AppMessageDelivered { from_peer, payload } => {
+                RelayClientEvent::AppMessageReceived {
+                    from_peer,
+                    lane,
+                    payload,
+                }
+            }
+            Wire::BulkChunkDelivered { from_peer, payload } => {
+                return self.ingest_bulk(from_peer, &payload);
+            }
+            Wire::LeaseDecision {
+                request_id,
+                entity,
+                outcome,
+            } => RelayClientEvent::LeaseDecided {
+                request_id,
+                entity,
+                outcome,
+            },
+            Wire::LeaseApprovalRequested {
+                request_id,
+                entity,
+                requester,
+                hop_depth,
+            } => RelayClientEvent::LeaseApprovalRequested {
+                request_id,
+                entity,
+                requester,
+                hop_depth,
+            },
+            Wire::PropertyUpdated {
+                scope,
+                key,
+                revision,
+                value,
+            } if self.state.topology().is_some() => {
+                if let PropertyScope::Entity(entity) = scope {
+                    self.lease(entity)?;
+                }
+                if self
+                    .property(scope, key)
+                    .is_some_and(|r| r.revision >= revision)
+                {
+                    return None;
+                }
+                let record = PropertyRecord {
+                    scope,
+                    key,
+                    revision,
+                    value,
+                };
+                self.properties.insert((scope, key), record.clone());
+                RelayClientEvent::PropertyUpdated(record)
+            }
+            Wire::PropertyRemoved {
+                scope,
+                key,
+                revision,
+            } => {
+                if self.property(scope, key)?.revision >= revision {
+                    return None;
+                }
+                self.properties.remove(&(scope, key));
+                RelayClientEvent::PropertyRemoved {
+                    scope,
+                    key,
+                    revision,
+                }
             }
             Wire::EntityDespawned {
                 entity,
@@ -660,6 +1114,8 @@ impl<D: ClientTransport> RelayClient<D> {
                 .is_none_or(|b| b.authority_epoch <= authority_epoch) =>
             {
                 self.entities.remove(&entity);
+                self.properties
+                    .retain(|(scope, _), _| *scope != PropertyScope::Entity(entity));
                 RelayClientEvent::EntityDespawned {
                     entity,
                     authority_epoch,

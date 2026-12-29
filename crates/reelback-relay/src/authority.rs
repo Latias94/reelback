@@ -21,9 +21,30 @@ use core::fmt;
 use crate::RelayStateSample;
 use reelback_core::{AuthorityBinding, BeforeFrame, EntityKey, PeerId, SendError, Timestamp};
 
+/// Transfer rule for a registered entity.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum AuthorityPolicy {
+    /// Only the elected session owner can hold this grant.
+    SessionOwnerOnly = 0,
+    /// Guests may borrow from the session owner until expiry or release.
+    #[default]
+    ExclusiveLease = 1,
+    /// Transfers require the current owner's consent.
+    OwnerApproval = 2,
+    /// A validated requester may replace another guest directly.
+    AllowOverride = 3,
+}
+
 /// Configuration invariants for Mode C [`RelayAuthorityTable`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RelayConfig {
+    /// Policy used when registration omits an explicit override.
+    pub default_authority_policy: AuthorityPolicy,
+    /// Maximum unanswered approvals in the room.
+    pub max_pending_lease_approvals: usize,
+    /// Time allowed for consent in microseconds.
+    pub lease_approval_timeout_us: u64,
     /// Maximum number of tracked entities in the room.
     pub max_entities: usize,
     /// Maximum concurrent guest-owned entities per non-`session_owner` peer (prevents island
@@ -50,6 +71,9 @@ pub struct RelayConfig {
 impl Default for RelayConfig {
     fn default() -> Self {
         Self {
+            default_authority_policy: AuthorityPolicy::ExclusiveLease,
+            max_pending_lease_approvals: 128,
+            lease_approval_timeout_us: 5_000_000,
             max_entities: 4096,
             max_guest_entities_per_peer: 16,
             max_island_hops: 2,
@@ -68,6 +92,7 @@ impl RelayConfig {
     /// Validates all Mode C configuration parameters.
     pub fn validate(&self) -> Result<(), RelayError> {
         if self.max_entities == 0
+            || self.lease_approval_timeout_us == 0
             || self.max_pull_ttl_ticks == 0
             || self.max_pulls_per_entity == 0
             || self.guest_lease_duration_us == 0
@@ -86,40 +111,19 @@ impl RelayConfig {
         }
         Ok(())
     }
-}
 
-/// Opinionated Mode C (`SharedRelayAuthority`) preset for zero-physics co-op relay rooms (ADR-0004,
-/// ADR-0006).
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct RelayPreset {
-    /// Mode C single-owner & bounded-island authority configuration.
-    pub relay: RelayConfig,
-}
-
-impl RelayPreset {
-    /// Default validated Mode C co-op relay preset (single-owner lock, bounded guest islands,
-    /// clamped TTL-decayed collaborator pulls, kinematic envelope sentinel).
+    /// Cooperative rooms with shorter leases and tighter movement limits.
     #[must_use]
-    pub const fn cooperative_relay() -> Self {
+    pub fn cooperative() -> Self {
         Self {
-            relay: RelayConfig {
-                max_entities: 2048,
-                max_guest_entities_per_peer: 12,
-                max_island_hops: 2,
-                max_pull_magnitude: 40.0,
-                max_pull_ttl_ticks: 12,
-                max_pulls_per_entity: 8,
-                max_speed_mps: 35.0,
-                kinematic_margin_m: 0.5,
-                guest_lease_duration_us: 4_000_000,
-                topology_barrier_timeout_us: 5_000_000,
-            },
+            max_entities: 2048,
+            max_guest_entities_per_peer: 12,
+            max_pull_magnitude: 40.0,
+            max_pull_ttl_ticks: 12,
+            max_speed_mps: 35.0,
+            guest_lease_duration_us: 4_000_000,
+            ..Self::default()
         }
-    }
-
-    /// Validates the preset's room limits.
-    pub fn validate(&self) -> Result<(), RelayError> {
-        self.relay.validate()
     }
 
     /// Builds a validated [`RelayAuthorityTable`] rooted at `session_owner`.
@@ -127,13 +131,17 @@ impl RelayPreset {
         &self,
         session_owner: PeerId,
     ) -> Result<RelayAuthorityTable, RelayError> {
-        RelayAuthorityTable::new(self.relay, session_owner)
+        RelayAuthorityTable::new(*self, session_owner)
     }
 }
 
 /// Typed zero-panic errors returned by Mode C authority & relay checks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RelayError {
+    /// Bulk framing or transfer budget error.
+    Bulk(reelback_core::BulkError),
+    /// A property count, cache or routing limit was exceeded.
+    CapacityExceeded,
     /// Truncated or structurally invalid wire message.
     Malformed,
     /// Payload outside the relay wire domain.
@@ -192,6 +200,8 @@ pub enum RelayError {
 impl fmt::Display for RelayError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Bulk(error) => error.fmt(f),
+            Self::CapacityExceeded => f.write_str("relay capacity exceeded"),
             Self::Malformed => f.write_str("malformed relay message"),
             Self::PayloadInvalid => f.write_str("invalid relay payload"),
             Self::MissingAuthority => f.write_str("no local authority for this entity"),
@@ -489,6 +499,8 @@ pub(crate) struct StateUpdate {
 }
 
 struct EntityRecord {
+    policy: AuthorityPolicy,
+    parent: Option<EntityKey>,
     lease: AuthorityLease,
     latest_state: Option<RelayStateSample>,
 }
@@ -701,6 +713,26 @@ impl RelayAuthorityTable {
         initial_pos_m: Option<[f32; 3]>,
         now: Timestamp,
     ) -> Result<AuthorityBinding, RelayError> {
+        self.register_entity_with_policy(
+            entity,
+            caller,
+            tick,
+            initial_pos_m,
+            now,
+            self.config.default_authority_policy,
+        )
+    }
+
+    /// Registers an entity with an explicit ownership rule.
+    pub fn register_entity_with_policy(
+        &mut self,
+        entity: EntityKey,
+        caller: PeerId,
+        tick: BeforeFrame,
+        initial_pos_m: Option<[f32; 3]>,
+        now: Timestamp,
+        policy: AuthorityPolicy,
+    ) -> Result<AuthorityBinding, RelayError> {
         self.ensure_barrier_open()?;
         if caller != self.barrier.session_owner || !self.live_peers.contains(&caller) {
             return Err(RelayError::UnauthorizedPeer);
@@ -734,6 +766,8 @@ impl RelayAuthorityTable {
         self.entities.insert(
             entity,
             EntityRecord {
+                policy,
+                parent: None,
                 latest_state: None,
                 lease: AuthorityLease {
                     binding,
@@ -800,16 +834,103 @@ impl RelayAuthorityTable {
             self.cached_bytes -= state.payload.len();
         }
         self.pulls.remove(&entity);
+        for record in self.entities.values_mut() {
+            if record.parent == Some(entity) {
+                record.parent = None;
+            }
+        }
         self.tombstones.retire(entity);
         Ok(UnregisterOutcome { binding })
     }
 
-    /// Grants a bounded guest contact-island lease on `entity` to `requester` at `hop_depth`.
-    ///
-    /// Enforces `hop_depth <= max_island_hops`, `guest_count < max_guest_entities_per_peer`, and
-    /// prevents stealing an entity already held by a different non-`session_owner` peer (single-owner
-    /// lock: only `session_owner`-held entities can be leased out to guests until released).
-    /// Returns [`RelayError::EpochExhausted`] if a grant would leave no epoch for reclamation.
+    /// Active rule for a registered incarnation.
+    pub fn authority_policy(&self, entity: EntityKey) -> Option<AuthorityPolicy> {
+        self.entities.get(&entity).map(|e| e.policy)
+    }
+
+    fn require_session_owner(&self, caller: PeerId) -> Result<(), RelayError> {
+        self.ensure_barrier_open()?;
+        if caller != self.session_owner() || !self.is_peer_live(caller) {
+            return Err(RelayError::UnauthorizedPeer);
+        }
+        Ok(())
+    }
+
+    /// Changes the rule, reclaiming a guest grant atomically for owner-only entities.
+    pub fn set_entity_authority_policy(
+        &mut self,
+        entity: EntityKey,
+        policy: AuthorityPolicy,
+        caller: PeerId,
+        tick: BeforeFrame,
+    ) -> Result<Option<AuthorityBinding>, RelayError> {
+        self.require_session_owner(caller)?;
+        let binding = self.lease(entity).ok_or(RelayError::UnknownEntity)?.binding;
+        let reclaimed = if policy == AuthorityPolicy::SessionOwnerOnly && binding.owner != caller {
+            Some(self.release_to_session_owner(entity, caller, binding.authority_epoch, tick)?)
+        } else {
+            None
+        };
+        self.entities
+            .get_mut(&entity)
+            .ok_or(RelayError::UnknownEntity)?
+            .policy = policy;
+        Ok(reclaimed)
+    }
+
+    /// Links a contact island. Missing ancestors and cycles leave the graph unchanged.
+    pub fn set_entity_parent(
+        &mut self,
+        child: EntityKey,
+        parent: Option<EntityKey>,
+        caller: PeerId,
+    ) -> Result<(), RelayError> {
+        self.require_session_owner(caller)?;
+        let mut cursor = parent;
+        while let Some(key) = cursor {
+            if key == child {
+                return Err(RelayError::PayloadInvalid);
+            }
+            cursor = self
+                .entities
+                .get(&key)
+                .ok_or(RelayError::UnknownEntity)?
+                .parent;
+        }
+        self.entities
+            .get_mut(&child)
+            .ok_or(RelayError::UnknownEntity)?
+            .parent = parent;
+        Ok(())
+    }
+
+    // Without an owned ancestor the root is the most conservative known origin.
+    fn effective_depth(
+        &self,
+        record: &EntityRecord,
+        requester: PeerId,
+        claimed: u8,
+    ) -> Result<u8, RelayError> {
+        let mut depth = 0u8;
+        let mut cursor = record.parent;
+        while let Some(key) = cursor {
+            depth = depth
+                .checked_add(1)
+                .ok_or(RelayError::IslandHopLimitExceeded)?;
+            let ancestor = self.entities.get(&key).ok_or(RelayError::UnknownEntity)?;
+            if ancestor.lease.binding.owner == requester {
+                break;
+            }
+            cursor = ancestor.parent;
+        }
+        let depth = depth.max(claimed);
+        if depth > self.config.max_island_hops || self.config.max_island_hops == 0 {
+            return Err(RelayError::IslandHopLimitExceeded);
+        }
+        Ok(depth)
+    }
+
+    /// Attempts a synchronous grant. Transfers requiring consent use the room approval flow.
     pub fn request_guest_island_lease(
         &mut self,
         entity: EntityKey,
@@ -818,60 +939,99 @@ impl RelayAuthorityTable {
         tick: BeforeFrame,
         now: Timestamp,
     ) -> Result<AuthorityBinding, RelayError> {
+        match self.decide_lease(entity, requester, hop_depth, tick, now, None)? {
+            crate::LeaseDecisionOutcome::Granted { binding, .. }
+            | crate::LeaseDecisionOutcome::Renewed { binding } => Ok(binding),
+            _ => Err(RelayError::UnauthorizedPeer),
+        }
+    }
+
+    pub(crate) fn decide_lease(
+        &mut self,
+        entity: EntityKey,
+        requester: PeerId,
+        hop_depth: u8,
+        tick: BeforeFrame,
+        now: Timestamp,
+        consent: Option<AuthorityBinding>,
+    ) -> Result<crate::LeaseDecisionOutcome, RelayError> {
+        use crate::{LeaseDecisionOutcome as Decision, LeaseDenyReason as Deny};
         self.ensure_barrier_open()?;
-        if !self.live_peers.contains(&requester) {
+        if !self.is_peer_live(requester) {
             return Err(RelayError::UnauthorizedPeer);
         }
-        let session_owner = self.barrier.session_owner;
-        if requester != session_owner
-            && (self.config.max_island_hops == 0 || hop_depth > self.config.max_island_hops)
-        {
-            return Err(RelayError::IslandHopLimitExceeded);
-        }
-        let current_guest_count = self.guest_count_for_peer(requester);
-        let lease = self
+        let record = self
             .entities
-            .get_mut(&entity)
-            .map(|e| &mut e.lease)
+            .get(&entity)
             .ok_or(RelayError::UnknownEntity)?;
-
-        // A renewal after expiry crosses two grants (reclaim and re-lease).
-        // Reserve both epochs before mutation so exhaustion cannot partially transfer ownership.
-        let steps = if lease.binding.owner == requester {
-            if !lease.is_guest {
-                return Ok(lease.binding);
-            }
-            if lease.leased_until.is_some_and(|until| now < until) {
-                lease.leased_until =
-                    Some(now.saturating_add_micros(self.config.guest_lease_duration_us));
-                return Ok(lease.binding);
-            }
-            2
+        let current = record.lease.binding;
+        let guest = requester != self.session_owner();
+        let transfer = current.owner != requester;
+        if guest && record.policy == AuthorityPolicy::SessionOwnerOnly {
+            return Ok(Decision::Denied(Deny::PolicyForbidsTransfer));
+        }
+        if transfer
+            && record.policy == AuthorityPolicy::ExclusiveLease
+            && current.owner != self.session_owner()
+        {
+            return Ok(Decision::Denied(Deny::HeldByAnotherPeer));
+        }
+        let depth = if guest {
+            self.effective_depth(record, requester, hop_depth)?
         } else {
-            if lease.binding.owner != session_owner {
-                return Err(RelayError::UnauthorizedPeer);
-            }
-            if current_guest_count >= self.config.max_guest_entities_per_peer {
-                return Err(RelayError::GuestQuotaExceeded);
-            }
-            1
+            0
         };
-        let next_epoch = lease
-            .binding
+        if transfer
+            && guest
+            && self.guest_count_for_peer(requester) >= self.config.max_guest_entities_per_peer
+        {
+            return Err(RelayError::GuestQuotaExceeded);
+        }
+        let deadline =
+            guest.then(|| now.saturating_add_micros(self.config.guest_lease_duration_us));
+        if !transfer && record.lease.leased_until.is_none_or(|until| now < until) {
+            let lease = &mut self
+                .entities
+                .get_mut(&entity)
+                .ok_or(RelayError::UnknownEntity)?
+                .lease;
+            lease.leased_until = deadline;
+            return Ok(Decision::Renewed { binding: current });
+        }
+        // A direct request after expiry crosses reclamation and re-lease. Reserve both
+        // generations, plus a future reclaim for every new guest, before changing state.
+        let steps = if transfer { 1 } else { 2 };
+        let epoch = current
             .authority_epoch
             .checked_add(steps)
-            // A live guest must always be reclaimable without reusing its epoch.
-            .filter(|epoch| *epoch < u32::MAX)
+            .filter(|e| !guest || *e < u32::MAX)
             .ok_or(RelayError::EpochExhausted)?;
-        lease.binding.owner = requester;
-        lease.binding.authority_epoch = next_epoch;
-        lease.binding.effective_tick = tick;
-        lease.is_guest = true;
-        lease.island_hop = hop_depth;
-        lease.leased_until = Some(now.saturating_add_micros(self.config.guest_lease_duration_us));
-        let binding = lease.binding;
+        if record.policy == AuthorityPolicy::OwnerApproval && consent != Some(current) {
+            return Ok(Decision::PendingApproval {
+                owner: current.owner,
+            });
+        }
+        let lease = &mut self
+            .entities
+            .get_mut(&entity)
+            .ok_or(RelayError::UnknownEntity)?
+            .lease;
+        let binding = AuthorityBinding {
+            entity,
+            owner: requester,
+            authority_epoch: epoch,
+            effective_tick: tick,
+        };
+        lease.binding = binding;
+        lease.is_guest = guest;
+        lease.island_hop = depth;
+        lease.leased_until = deadline;
+        let teleport_epoch = lease.teleport_epoch;
         self.prune_owner_self_pulls(entity, requester);
-        Ok(binding)
+        Ok(Decision::Granted {
+            binding,
+            teleport_epoch,
+        })
     }
 
     /// One-way release of `entity` back to `session_owner` (callable by the current owner or
