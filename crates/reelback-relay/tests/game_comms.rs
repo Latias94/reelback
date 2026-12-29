@@ -31,7 +31,9 @@ struct Link {
     input: Vec<TransportEvent>,
     output: Vec<TransportEvent>,
     blocked: Option<Lane>,
+    fail_control: Option<SessionId>,
     cap: Option<usize>,
+    peer_limits: BTreeMap<SessionId, PayloadLimits>,
 }
 impl Link {
     fn inject(&mut self, n: u32, frame: Wire) {
@@ -55,6 +57,12 @@ impl TransportDriver for Link {
         now: Timestamp,
     ) -> Result<(), RejectedMessage> {
         let lane = message.lane;
+        if self.fail_control == Some(session) && lane == Lane::ReliableOrdered {
+            return Err(RejectedMessage {
+                message,
+                error: SendError::NotConnected,
+            });
+        }
         if Some(lane) == self.blocked {
             return Err(RejectedMessage {
                 message,
@@ -93,7 +101,10 @@ impl TransportDriver for Link {
             native_telemetry: false,
         })
     }
-    fn payload_limits(&self, _: SessionId) -> Option<PayloadLimits> {
+    fn payload_limits(&self, session: SessionId) -> Option<PayloadLimits> {
+        if let Some(limits) = self.peer_limits.get(&session) {
+            return Some(*limits);
+        }
         Some(PayloadLimits {
             max_reliable_message: self.cap.unwrap_or(65536),
             ..limits()
@@ -164,6 +175,9 @@ impl Room {
         self.page(64);
     }
     fn page(&mut self, max_events: usize) {
+        let _ = self.poll_page(max_events);
+    }
+    fn poll_page(&mut self, max_events: usize) -> PollOutcome {
         self.time += 1;
         let now = Timestamp::from_micros(self.time);
         for c in self.clients.values_mut() {
@@ -171,7 +185,7 @@ impl Room {
                 .input
                 .append(&mut c.driver_mut().inner_mut().output);
         }
-        let _ = self.relay.tick(
+        let outcome = self.relay.tick(
             &mut self.link,
             now,
             BeforeFrame(self.time),
@@ -197,6 +211,7 @@ impl Room {
                 self.events.entry(n).or_default(),
             );
         }
+        outcome
     }
     fn register(&mut self, policy: Policy) {
         self.c(1)
@@ -810,7 +825,10 @@ fn approval_timeout_capacity_despawn_and_migration_always_finish_requests() {
     r.request(2);
     r.leave(1);
     r.tick();
-    assert_eq!(r.decision(2, 1), Decision::Denied(Deny::BarrierActive));
+    assert!(matches!(
+        r.events(2).last(),
+        Some(Event::InitialStateReady { .. })
+    ));
     r.link.inject(
         3,
         Wire::RequestGuestLease {
@@ -820,6 +838,7 @@ fn approval_timeout_capacity_despawn_and_migration_always_finish_requests() {
         },
     );
     r.tick();
+    assert_eq!(r.decision(2, 1), Decision::Denied(Deny::BarrierActive));
     assert_eq!(r.decision(3, 10), Decision::Denied(Deny::BarrierActive));
 }
 #[test]
@@ -856,8 +875,12 @@ fn cooperative_configuration_and_trusted_parent_chain_bound_hops() {
         Err(RelayError::IslandHopLimitExceeded)
     );
     request(&mut table, 2).unwrap();
-    request(&mut table, 3).unwrap();
-    assert_eq!(table.lease(key(3)).unwrap().island_hop, 1);
+    assert_eq!(table.lease(key(1)).unwrap().island_hop, 0);
+    assert_eq!(table.lease(key(2)).unwrap().island_hop, 1);
+    assert_eq!(
+        request(&mut table, 3),
+        Err(RelayError::IslandHopLimitExceeded)
+    );
 }
 #[test]
 fn approval_rechecks_quota_and_hop_depth_on_commit() {
@@ -964,12 +987,22 @@ fn pre_live_requests_cannot_take_authority_or_receive_transients() {
         )
         .unwrap();
     r.page(1);
-    assert_eq!(r.decision(4, 1), Decision::Denied(Deny::Unauthorized));
+    assert!(matches!(
+        r.events(4),
+        [Event::Connected, Event::TopologySynced { .. }]
+    ));
     assert!(
         !r.events(4)
             .iter()
             .any(|e| matches!(e, Event::EventReceived { .. }))
     );
+    r.tick();
+    assert!(matches!(
+        r.events(4).last(),
+        Some(Event::InitialStateReady { .. })
+    ));
+    r.tick();
+    assert_eq!(r.decision(4, 1), Decision::Denied(Deny::Unauthorized));
     assert!(r.c(1).has_state_authority(key(1)));
 }
 #[test]
@@ -1065,4 +1098,699 @@ fn bulk_limit_is_inclusive_and_adapts_to_reduced_chunk_budget() {
             payload: vec![7; len].into()
         }]
     );
+}
+
+#[test]
+fn command_retries_preserve_original_and_check_cached_identity_and_limits() {
+    let mut r = Room::new();
+    let target = CommandTarget::SessionOwner;
+    r.link.inject(2, command(9, target));
+    r.link.inject(2, command(9, target));
+    r.tick();
+    r.failed(2, 9, Fail::DuplicateInFlight);
+    assert_eq!(r.events(1).len(), 1);
+    r.c(1)
+        .respond_command(PeerId(2), 9, 200, vec![1; 200])
+        .unwrap();
+    r.tick();
+    let original = r.events(2).to_vec();
+    assert!(matches!(
+        original.as_slice(),
+        [Event::CommandResponseReceived {
+            outcome: CommandOutcome::Replied { .. },
+            ..
+        }]
+    ));
+    for (dest, command_id, payload) in [
+        (CommandTarget::EntityOwner(key(1)), 7, b"once"),
+        (target, 8, b"once"),
+        (target, 7, b"else"),
+    ] {
+        r.link.inject(
+            2,
+            Wire::RelayCommand {
+                request_id: 9,
+                target: dest,
+                command_id,
+                payload: payload.into(),
+            },
+        );
+        r.tick();
+        r.failed(2, 9, Fail::Unauthorized);
+        assert!(r.events(1).is_empty());
+    }
+    r.link.cap = Some(128);
+    r.link.inject(2, command(9, target));
+    r.tick();
+    r.failed(2, 9, Fail::CapacityExceeded);
+    r.link.cap = None;
+    r.link.inject(2, command(9, target));
+    r.tick();
+    assert_eq!(r.events(2), original);
+}
+
+#[test]
+fn entity_commands_reject_session_owner_and_stale_guest_replies() {
+    let mut r = Room::new();
+    r.register(Policy::AllowOverride);
+    r.request(2);
+    r.link
+        .inject(3, command(1, CommandTarget::EntityOwner(key(1))));
+    r.tick();
+    r.c(1)
+        .respond_command(PeerId(3), 1, 0, b"wrong owner")
+        .unwrap();
+    r.tick();
+    assert_eq!(
+        r.relay.drain_rejects()[0].error,
+        RelayError::UnauthorizedPeer
+    );
+    assert!(r.events(3).is_empty());
+    r.c(2).release_authority(key(1)).unwrap();
+    r.c(2)
+        .respond_command(PeerId(3), 1, 0, b"too late")
+        .unwrap();
+    r.tick();
+    r.failed(3, 1, Fail::TopologyChanged);
+    assert_eq!(
+        r.relay.drain_rejects()[0].error,
+        RelayError::UnauthorizedPeer
+    );
+}
+
+#[test]
+fn invalidation_purges_only_stale_deliveries_under_backpressure() {
+    for despawn in [false, true] {
+        let mut r = Room::new();
+        r.register(Policy::AllowOverride);
+        r.link.blocked = Some(Lane::ReliableOrderedGameplay);
+        r.link
+            .inject(3, command(1, CommandTarget::EntityOwner(key(1))));
+        r.link.inject(3, command(2, CommandTarget::SessionOwner));
+        r.tick();
+        let reason = if despawn {
+            r.c(1).despawn_entity(key(1)).unwrap();
+            Fail::UnknownEntity
+        } else {
+            r.c(2).request_lease(key(1), 0).unwrap();
+            Fail::TopologyChanged
+        };
+        r.tick();
+        r.link.blocked = None;
+        r.tick();
+        assert!(matches!(
+            r.events(1),
+            [Event::CommandReceived { request_id: 2, .. }]
+        ));
+        r.failed(3, 1, reason);
+    }
+}
+
+#[test]
+fn command_deadlines_wake_in_order_and_retire_blocked_deliveries() {
+    let mut r = Room::configured(
+        Default::default(),
+        RelayServerConfig {
+            command_timeout_us: 10,
+            ..Default::default()
+        },
+    );
+    r.link.blocked = Some(Lane::ReliableOrderedGameplay);
+    r.link.inject(2, command(1, CommandTarget::SessionOwner));
+    let first = r.time + 11;
+    assert_eq!(
+        r.poll_page(64).next_wakeup,
+        Some(Timestamp::from_micros(first))
+    );
+    r.link.inject(2, command(2, CommandTarget::SessionOwner));
+    assert_eq!(
+        r.poll_page(64).next_wakeup,
+        Some(Timestamp::from_micros(first))
+    );
+    r.time = first - 1;
+    r.link.blocked = None;
+    assert_eq!(
+        r.poll_page(64).next_wakeup,
+        Some(Timestamp::from_micros(first + 1))
+    );
+    r.failed(2, 1, Fail::TimedOut);
+    assert!(matches!(
+        r.events(1),
+        [Event::CommandReceived { request_id: 2, .. }]
+    ));
+    r.c(1).respond_command(PeerId(2), 2, 0, b"late").unwrap();
+    assert_eq!(r.poll_page(64).next_wakeup, None);
+    r.failed(2, 2, Fail::TimedOut);
+    assert_eq!(
+        r.relay.drain_rejects()[0].error,
+        RelayError::UnauthorizedPeer
+    );
+}
+
+#[test]
+fn retained_application_and_denial_wait_for_failover_snapshot() {
+    let mut r = Room::new();
+    r.register(Policy::OwnerApproval);
+    r.request(2);
+    r.link.blocked = Some(Lane::ReliableOrdered);
+    r.c(3)
+        .send_app_message(
+            Lane::ReliableOrdered,
+            RelayAppTarget::Peer(PeerId(2)),
+            b"kept",
+        )
+        .unwrap();
+    r.tick();
+    r.link.blocked = None;
+    r.leave(1);
+    // With no retry budget the old FIFO head is still pending at migration.
+    r.page(0);
+    assert!(r.events(2).is_empty());
+    r.tick();
+    assert!(matches!(
+        r.events(2),
+        [
+            Event::TopologySynced { .. },
+            Event::AuthorityGranted { .. },
+            Event::InitialStateReady { .. }
+        ]
+    ));
+    r.tick();
+    assert!(matches!(
+        r.events(2),
+        [
+            Event::AppMessageReceived { .. },
+            Event::LeaseDecided {
+                outcome: Decision::Denied(Deny::BarrierActive),
+                ..
+            },
+            Event::TopologyReady { .. }
+        ]
+    ));
+}
+
+#[test]
+fn syncing_owner_cannot_mutate_authority_or_state() {
+    let mut r = Room::new();
+    r.register(Policy::AllowOverride);
+    r.leave(1);
+    let entity = key(1);
+    let attempts = [
+        Wire::RegisterEntity {
+            entity: key(2),
+            position_m: [0.; 3],
+        },
+        Wire::RegisterEntityWithPolicy {
+            entity: key(3),
+            position_m: [0.; 3],
+            policy: Policy::AllowOverride,
+        },
+        Wire::SetEntityAuthorityPolicy {
+            entity,
+            policy: Policy::OwnerApproval,
+        },
+        Wire::EntityDespawn {
+            entity,
+            authority_epoch: 2,
+        },
+        Wire::AuthorizeTeleport { entity },
+        Wire::ReleaseAuthority {
+            entity,
+            authority_epoch: 2,
+        },
+        Wire::StateUpdate {
+            entity,
+            authority_epoch: 2,
+            state_seq: 1,
+            teleport_epoch: 0,
+            position_m: [0.; 3],
+            payload: b"x".into(),
+        },
+        Wire::SetEntityParent {
+            entity,
+            parent: None,
+        },
+        Wire::CollaboratorPull {
+            entity,
+            pull_xyz: [1.; 3],
+            ttl_ticks: 1,
+        },
+    ];
+    let count = attempts.len();
+    for msg in attempts {
+        r.link.inject(2, msg);
+    }
+    r.tick();
+    let rejects = r.relay.drain_rejects();
+    assert_eq!(rejects.len(), count);
+    assert!(rejects.iter().all(|r| r.error == RelayError::NotReady));
+    assert_eq!(r.relay.authority().leases().len(), 1);
+    assert!(r.relay.latest_state(entity).is_none());
+    // Snapshots are done, but the client ACKs are still in transit.
+    r.link.inject(
+        3,
+        Wire::RelayEvent {
+            target: RelayEventTarget::EntityOwner(entity),
+            delivery: RelayEventDelivery::Reliable,
+            event_id: 1,
+            payload: b"x".into(),
+        },
+    );
+    r.tick();
+    assert!(matches!(
+        r.relay.drain_rejects()[0].error,
+        RelayError::TopologyBarrierActive { .. }
+    ));
+    assert!(
+        !r.events(2)
+            .iter()
+            .any(|e| matches!(e, Event::EventReceived { .. }))
+    );
+}
+
+#[test]
+fn approval_limits_reserve_space_for_other_requesters_and_reject_duplicates() {
+    let mut r = Room::configured(
+        RelayConfig {
+            max_guest_entities_per_peer: 1,
+            max_pending_lease_approvals: 10,
+            ..Default::default()
+        },
+        Default::default(),
+    );
+    for n in 1..=5 {
+        r.c(1)
+            .register_entity_with_policy(key(n), [0.; 3], Policy::OwnerApproval)
+            .unwrap();
+    }
+    r.tick();
+    let request = |request_id, n| Wire::RequestGuestLease {
+        request_id,
+        entity: key(n),
+        hop_depth: 0,
+    };
+    r.link.inject(2, request(1, 1));
+    r.tick();
+    let token = r.token(1, 2);
+    r.link.inject(2, request(1, 2));
+    r.link.inject(2, request(6, 1));
+    r.tick();
+    assert!(r.events(1).is_empty());
+    for id in [1, 6] {
+        assert_eq!(r.decision(2, id), Decision::Denied(Deny::CapacityExceeded));
+    }
+    for n in 2..=5 {
+        r.link.inject(2, request(n, u64::from(n)));
+    }
+    r.link.inject(3, request(1, 5));
+    r.tick();
+    assert_eq!(r.events(1).len(), 4);
+    assert_eq!(r.decision(2, 5), Decision::Denied(Deny::CapacityExceeded));
+    assert_eq!(
+        r.decision(3, 1),
+        Decision::PendingApproval { owner: PeerId(1) }
+    );
+    r.c(1).respond_lease_approval(token, true).unwrap();
+    r.tick();
+    assert!(matches!(r.decision(2, 1), Decision::Granted { .. }));
+}
+
+#[test]
+fn absent_removals_emit_no_wire_frames_or_revision_gaps_even_at_zero_capacity() {
+    for cap in [0, 1] {
+        let mut r = Room::configured(
+            Default::default(),
+            RelayServerConfig {
+                max_room_properties: cap,
+                ..Default::default()
+            },
+        );
+        r.join(4);
+        r.page(1);
+        for _ in 0..3 {
+            r.c(1).remove_room_property(A).unwrap();
+        }
+        // Inspect the raw relay output since clients also ignore unknown removals.
+        let mut frames = std::mem::take(&mut r.c(1).driver_mut().inner_mut().output);
+        r.link.input.append(&mut frames);
+        let _ = r.relay.tick(
+            &mut r.link,
+            Timestamp::from_micros(r.time),
+            BeforeFrame(r.time),
+            PollBudget::default(),
+        );
+        assert!(r.link.output.iter().all(|e| matches!(e, TransportEvent::Message(m) if m.session == sid(4) && matches!(decode_relay_message(&m.payload), Ok(Wire::InitialStateReady { .. })))));
+        assert_eq!(r.link.output.len(), 1);
+        assert!(r.relay.drain_rejects().is_empty());
+        if cap > 0 {
+            r.c(1).set_room_property(A, b"value").unwrap();
+            r.tick();
+            assert_eq!(
+                r.relay.property(PropertyScope::Room, A).unwrap().revision,
+                1
+            );
+            r.c(1).remove_room_property(A).unwrap();
+            r.c(1).remove_room_property(A).unwrap();
+            r.c(1).set_room_property(A, b"new").unwrap();
+            r.tick();
+            assert_eq!(
+                r.relay.property(PropertyScope::Room, A).unwrap().revision,
+                3
+            );
+        }
+    }
+}
+
+#[test]
+fn parent_links_roundtrip_and_only_live_session_owner_can_update_them() {
+    let mut r = Room::configured(
+        RelayConfig {
+            max_island_hops: 1,
+            ..Default::default()
+        },
+        Default::default(),
+    );
+    for n in 1..=3 {
+        r.c(1).register_entity(key(n), [0.; 3]).unwrap();
+    }
+    r.tick();
+    r.c(1).set_entity_parent(key(2), Some(key(1))).unwrap();
+    r.c(1).set_entity_parent(key(3), Some(key(2))).unwrap();
+    r.tick();
+    let detach = Wire::SetEntityParent {
+        entity: key(3),
+        parent: None,
+    };
+    let mut bytes = encode_relay_message(&detach).unwrap();
+    *bytes.last_mut().unwrap() = 2;
+    assert_eq!(decode_relay_message(&bytes), Err(RelayError::Malformed));
+    assert_eq!(
+        r.c(2).set_entity_parent(key(3), None),
+        Err(RelayError::UnauthorizedPeer)
+    );
+    r.link.inject(2, detach);
+    let id = r.c(2).request_lease(key(3), 0).unwrap();
+    r.tick();
+    assert_eq!(
+        r.relay.drain_rejects()[0].error,
+        RelayError::UnauthorizedPeer
+    );
+    assert_eq!(r.decision(2, id), Decision::Denied(Deny::HopLimitExceeded));
+    r.c(1).set_entity_parent(key(3), None).unwrap();
+    let id = r.c(2).request_lease(key(3), 0).unwrap();
+    r.tick();
+    assert!(matches!(r.decision(2, id), Decision::Granted { .. }));
+}
+
+#[test]
+fn fanout_skips_only_oversized_recipients_and_unicast_counts_origin_bytes() {
+    for (lane, delivery) in [
+        (Lane::ReliableOrderedGameplay, RelayEventDelivery::Reliable),
+        (Lane::UnreliableFast, RelayEventDelivery::Unreliable),
+    ] {
+        let mut r = Room::new();
+        let event = |target| Wire::RelayEvent {
+            target,
+            delivery,
+            event_id: 42,
+            payload: vec![3; 128].into(),
+        };
+        let cap = encode_relay_message(&event(RelayEventTarget::BroadcastExceptSelf))
+            .unwrap()
+            .len();
+        let small = PayloadLimits {
+            max_unreliable_payload: cap,
+            max_reliable_message: cap,
+            ..limits()
+        };
+        r.link.peer_limits.insert(sid(2), small);
+        r.link
+            .inject(1, event(RelayEventTarget::BroadcastExceptSelf));
+        r.tick();
+        assert!(r.events(1).is_empty() && r.events(2).is_empty());
+        assert!(matches!(
+            r.events(3),
+            [Event::EventReceived { event_id: 42, .. }]
+        ));
+        assert_eq!(
+            r.relay.drain_rejects()[0].error,
+            RelayError::CapacityExceeded
+        );
+        let unicast = event(RelayEventTarget::Peer(PeerId(2)));
+        let wire = encode_relay_message(&unicast).unwrap().len();
+        r.link.peer_limits.remove(&sid(2));
+        for extra in [3, 4] {
+            let limits = PayloadLimits {
+                max_reliable_message: wire + extra,
+                max_unreliable_payload: wire + extra,
+                ..limits()
+            };
+            r.link.input.push(TransportEvent::PayloadLimitsChanged {
+                session: sid(2),
+                limits,
+            });
+            r.link.inject(1, unicast.clone());
+            r.tick();
+            assert_eq!(r.events(2).len(), usize::from(extra == 4), "{lane:?}");
+            assert_eq!(r.relay.drain_rejects().len(), usize::from(extra == 3));
+        }
+    }
+}
+
+#[test]
+fn resync_aborts_senders_without_repeating_unchanged_grants_or_teleports() {
+    let mut r = Room::new();
+    r.register(Policy::ExclusiveLease);
+    r.c(1).authorize_teleport(key(1)).unwrap();
+    r.tick();
+    let c = r.c(3);
+    let binding = c.lease(key(1)).unwrap();
+    let a = c
+        .begin_bulk_send(RelayAppTarget::SessionOwner, vec![0; 131072])
+        .unwrap();
+    let b = c
+        .begin_bulk_send(RelayAppTarget::Peer(PeerId(2)), vec![1; 131072])
+        .unwrap();
+    assert_eq!(c.drive_bulk(2).unwrap(), 2);
+    let link = c.driver_mut().inner_mut();
+    link.inject(
+        3,
+        Wire::EntityDespawned {
+            entity: key(9),
+            authority_epoch: 1,
+        },
+    );
+    link.inject(
+        3,
+        Wire::TopologySync {
+            topology_epoch: 2,
+            local_peer_id: PeerId(3),
+            session_owner: PeerId(2),
+        },
+    );
+    link.inject(
+        3,
+        Wire::EntitySnapshot {
+            binding,
+            teleport_epoch: 1,
+            latest_state: None,
+        },
+    );
+    link.inject(
+        3,
+        Wire::InitialStateReady {
+            topology_epoch: 2,
+            entity_count: 1,
+            property_count: 0,
+            migrating: false,
+        },
+    );
+    let mut events = Vec::new();
+    let outcome = c.poll(
+        Timestamp::from_micros(10),
+        PollBudget::default(),
+        &mut events,
+    );
+    assert!(!outcome.has_pending_work);
+    assert!(
+        matches!(events.as_slice(), [Event::BulkTransferAborted { transfer_id: x }, Event::BulkTransferAborted { transfer_id: y }, Event::TopologySynced { .. }, Event::InitialStateReady { .. }, Event::TopologyReady { .. }] if (*x,*y)==(a,b))
+    );
+    assert_eq!(c.lease(key(1)), Some(binding));
+    assert_eq!(c.teleport_epoch(key(1)), 1);
+    assert_eq!(c.drive_bulk(10).unwrap(), 0);
+}
+
+#[test]
+fn failed_bulk_replan_and_manual_cancellation_leave_next_sender_runnable() {
+    let mut r = Room::new();
+    let c = r.c(2);
+    let target = RelayAppTarget::SessionOwner;
+    let large = c.begin_bulk_send(target, vec![7; 4 * 1024 * 1024]).unwrap();
+    let cancelled = c.begin_bulk_send(target, b"cancel").unwrap();
+    let small = c.begin_bulk_send(target, b"ok").unwrap();
+    assert!(c.cancel_bulk_send(cancelled));
+    assert!(!c.cancel_bulk_send(cancelled));
+    c.driver_mut().inner_mut().cap = Some(32);
+    assert_eq!(
+        c.drive_bulk(1),
+        Err(RelayError::Bulk(reelback_core::BulkError::TooManyChunks))
+    );
+    assert!(!c.cancel_bulk_send(large));
+    assert_eq!(c.drive_bulk(2).unwrap(), 1);
+    r.tick();
+    assert_eq!(
+        r.events(1),
+        [Event::BulkTransferCompleted {
+            from_peer: PeerId(2),
+            transfer_id: small,
+            payload: b"ok".into()
+        }]
+    );
+}
+
+#[test]
+fn receiver_eviction_preserves_active_and_recent_peers_and_ignores_invalid_newcomers() {
+    use reelback_core::{BulkChunkSender, BulkSenderConfig};
+    let mut r = Room::new();
+    let c = r.c(1);
+    let one = BulkChunkSender::new(1, b"ok", BulkSenderConfig::default())
+        .unwrap()
+        .peek_next_frame_payload(None)
+        .unwrap();
+    let mut two = BulkChunkSender::new(
+        1,
+        vec![9; 20],
+        BulkSenderConfig {
+            max_chunk_wire_bytes: 28,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut ingest = |n, payload, now| {
+        c.driver_mut().inner_mut().inject(
+            1,
+            Wire::BulkChunkDelivered {
+                from_peer: PeerId(n),
+                payload,
+            },
+        );
+        let mut events = Vec::new();
+        let _ = c.poll(
+            Timestamp::from_micros(now),
+            PollBudget::default(),
+            &mut events,
+        );
+        events
+    };
+    assert!(ingest(2, two.peek_next_frame_payload(None).unwrap(), 4).is_empty());
+    two.advance();
+    for n in 3..=17 {
+        assert_eq!(ingest(n, one.clone(), u64::from(n) + 2).len(), 1);
+    }
+    assert!(ingest(18, b"invalid".into(), 20).is_empty());
+    // A malformed frame must not evict peer 3 and erase its dedup history.
+    assert!(ingest(3, one.clone(), 21).is_empty());
+    assert_eq!(ingest(18, one.clone(), 22).len(), 1);
+    assert!(ingest(3, one.clone(), 23).is_empty());
+    assert_eq!(ingest(4, one, 24).len(), 1);
+    assert_eq!(
+        ingest(2, two.peek_next_frame_payload(None).unwrap(), 25),
+        [Event::BulkTransferCompleted {
+            from_peer: PeerId(2),
+            transfer_id: 1,
+            payload: vec![9; 20].into()
+        }]
+    );
+}
+
+#[test]
+fn full_bulk_transfer_survives_backpressure_with_eight_kib_frames() {
+    let mut r = Room::new();
+    let payload = vec![42; 4 * 1024 * 1024];
+    let c = r.c(2);
+    c.driver_mut().inner_mut().cap = Some(8192);
+    let transfer_id = c
+        .begin_bulk_send(RelayAppTarget::SessionOwner, payload.clone())
+        .unwrap();
+    let count = c.drive_bulk(1024).unwrap();
+    assert_eq!(count, 514);
+    r.link.blocked = Some(Lane::ReliableBulk);
+    assert!(r.poll_page(1024).has_pending_work);
+    assert!(r.events(1).is_empty());
+    r.link.blocked = None;
+    assert!(!r.poll_page(1024).has_pending_work);
+    assert_eq!(
+        r.events(1),
+        [Event::BulkTransferCompleted {
+            from_peer: PeerId(2),
+            transfer_id,
+            payload: payload.into()
+        }]
+    );
+}
+
+#[test]
+fn disconnected_senders_lose_only_their_own_pending_bulk_chunks() {
+    let mut r = Room::new();
+    for n in [2, 3] {
+        r.c(n)
+            .begin_bulk_send(RelayAppTarget::SessionOwner, b"queued")
+            .unwrap();
+        r.c(n).drive_bulk(1).unwrap();
+    }
+    r.link.blocked = Some(Lane::ReliableBulk);
+    r.tick();
+    r.leave(2);
+    r.tick();
+    r.link.blocked = None;
+    r.tick();
+    assert!(matches!(
+        r.events(1),
+        [Event::BulkTransferCompleted {
+            from_peer: PeerId(3),
+            ..
+        }]
+    ));
+}
+
+#[test]
+fn data_queue_enforces_byte_cap_before_bulk_frame_cap() {
+    let mut r = Room::new();
+    r.link.blocked = Some(Lane::ReliableBulk);
+    for _ in 0..128 {
+        r.link.inject(
+            1,
+            Wire::BulkChunk {
+                target: RelayAppTarget::Peer(PeerId(3)),
+                payload: vec![0; 65536 - 5].into(),
+            },
+        );
+    }
+    r.tick();
+    assert!(r.c(3).is_connected());
+    r.c(1)
+        .send_app_message(
+            Lane::ReliableBulk,
+            RelayAppTarget::Peer(PeerId(3)),
+            b"overflow",
+        )
+        .unwrap();
+    r.tick();
+    assert!(!r.c(3).is_connected());
+    assert!(r.c(2).is_connected());
+}
+
+#[test]
+fn control_failure_stops_pending_data_writes_in_the_same_tick() {
+    let mut r = Room::new();
+    let target = RelayAppTarget::Peer(PeerId(3));
+    for lane in [Lane::ReliableUnordered, Lane::ReliableOrdered] {
+        r.link.blocked = Some(lane);
+        r.c(1).send_app_message(lane, target, b"blocked").unwrap();
+        r.page(0);
+    }
+    r.link.blocked = None;
+    r.link.fail_control = Some(sid(3));
+    r.tick();
+    assert!(matches!(r.events(3), [Event::Disconnected { .. }]));
 }

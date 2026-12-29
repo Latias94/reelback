@@ -118,7 +118,22 @@ impl RoomRelayServer {
         let Some(token) = self.last_approval.checked_add(1) else {
             return self.denied(requester, RelayError::CapacityExceeded);
         };
-        if self.approvals.len() >= self.authority.config().max_pending_lease_approvals {
+        let config = self.authority.config();
+        let per_peer = config
+            .max_guest_entities_per_peer
+            .max(4)
+            .min(config.max_pending_lease_approvals.div_ceil(2));
+        let mut pending = 0;
+        for approval in self.approvals.values().filter(|p| p.requester == requester) {
+            if approval.current.entity == entity || approval.request_id == request_id {
+                return self.denied(requester, RelayError::CapacityExceeded);
+            }
+            pending += 1;
+        }
+        if pending >= per_peer
+            || self.approvals.len() >= config.max_pending_lease_approvals
+            || peer.control_outbox.len() >= MAX_PENDING_CONTROL_PER_PEER
+        {
             return self.denied(requester, RelayError::CapacityExceeded);
         }
         let Ok(bytes) = encode_relay_message(&Wire::LeaseApprovalRequested {

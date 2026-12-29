@@ -153,6 +153,11 @@ pub enum RelayClientEvent {
         /// Opaque bytes.
         payload: Payload,
     },
+    /// A topology change interrupted an outgoing transfer.
+    BulkTransferAborted {
+        /// Local transfer whose remaining chunks were discarded.
+        transfer_id: u32,
+    },
     /// Reassembled transfer from this sender.
     BulkTransferCompleted {
         /// Authenticated sender.
@@ -480,6 +485,15 @@ impl<D: ClientTransport> RelayClient<D> {
             policy,
         })
     }
+    /// Sets or clears a trusted contact-island parent as session owner.
+    pub fn set_entity_parent(
+        &mut self,
+        entity: EntityKey,
+        parent: Option<EntityKey>,
+    ) -> Result<(), RelayError> {
+        self.require_owner()?;
+        self.send(Wire::SetEntityParent { entity, parent })
+    }
     /// Changes the transfer policy as session owner.
     pub fn set_entity_authority_policy(
         &mut self,
@@ -687,6 +701,17 @@ impl<D: ClientTransport> RelayClient<D> {
         self.last_transfer = id;
         Ok(id)
     }
+    /// Cancels any unsent chunks of a queued transfer. Returns whether it was pending.
+    pub fn cancel_bulk_send(&mut self, transfer_id: u32) -> bool {
+        let Some(index) = self
+            .senders
+            .iter()
+            .position(|(_, sender)| sender.transfer_id() == transfer_id)
+        else {
+            return false;
+        };
+        self.senders.remove(index).is_some()
+    }
     /// Sends up to the requested number of chunks, retaining the cursor on backpressure.
     pub fn drive_bulk(&mut self, max_frames: usize) -> Result<usize, RelayError> {
         self.ensure_writable()?;
@@ -696,9 +721,10 @@ impl<D: ClientTransport> RelayClient<D> {
             let Some((target, sender)) = self.senders.front_mut() else {
                 break;
             };
-            sender
-                .reconfigure_limits(limits)
-                .map_err(RelayError::Bulk)?;
+            if let Err(error) = sender.reconfigure_limits(limits) {
+                self.senders.pop_front();
+                return Err(RelayError::Bulk(error));
+            }
             let frame = Wire::BulkChunk {
                 target: *target,
                 payload: sender
@@ -724,20 +750,27 @@ impl<D: ClientTransport> RelayClient<D> {
         Ok(sent)
     }
     fn ingest_bulk(&mut self, from_peer: PeerId, frame: &Payload) -> Option<RelayClientEvent> {
-        // Bound the sender namespace as well as each sparse reassembly buffer.
-        if self.receivers.len() >= 16 && !self.receivers.contains_key(&from_peer) {
-            return None;
-        }
-        let (last, receiver) = match self.receivers.entry(from_peer) {
-            alloc::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
-            alloc::collections::btree_map::Entry::Vacant(e) => e.insert((
-                self.frame_time,
-                BulkReassembler::new(BulkReassemblerConfig::default()).ok()?,
-            )),
-        };
-        let result = receiver.ingest(frame, self.frame_time).ok()?;
-        *last = self.frame_time;
-        let complete = result?;
+        let now = self.frame_time;
+        let complete = if let Some((last, receiver)) = self.receivers.get_mut(&from_peer) {
+            let result = receiver.ingest(frame, now).ok()?;
+            *last = now;
+            result
+        } else {
+            // Validate before reserving a namespace or evicting any idle sender.
+            let mut receiver = BulkReassembler::new(BulkReassemblerConfig::default()).ok()?;
+            let result = receiver.ingest(frame, now).ok()?;
+            if self.receivers.len() >= 16 {
+                let oldest = self
+                    .receivers
+                    .iter()
+                    .filter(|(_, (_, r))| r.active_transfers() == 0)
+                    .min_by_key(|(_, (last, _))| *last)
+                    .map(|(&id, _)| id)?;
+                self.receivers.remove(&oldest);
+            }
+            self.receivers.insert(from_peer, (now, receiver));
+            result
+        }?;
         Some(RelayClientEvent::BulkTransferCompleted {
             from_peer,
             transfer_id: complete.transfer_id,
@@ -929,6 +962,13 @@ impl<D: ClientTransport> RelayClient<D> {
                     resyncing: self.local_peer_id().is_some(),
                     ..Default::default()
                 };
+                if self.sync.resyncing {
+                    for (_, sender) in self.senders.drain(..) {
+                        out.push(RelayClientEvent::BulkTransferAborted {
+                            transfer_id: sender.transfer_id(),
+                        });
+                    }
+                }
                 self.state = State::Bootstrapping {
                     peer: local_peer_id,
                     topology_epoch,
@@ -1113,7 +1153,7 @@ impl<D: ClientTransport> RelayClient<D> {
                 .lease(entity)
                 .is_none_or(|b| b.authority_epoch <= authority_epoch) =>
             {
-                self.entities.remove(&entity);
+                self.entities.remove(&entity)?;
                 self.properties
                     .retain(|(scope, _), _| *scope != PropertyScope::Entity(entity));
                 RelayClientEvent::EntityDespawned {
@@ -1222,27 +1262,27 @@ impl<D: ClientTransport> RelayClient<D> {
     ) -> Option<bool> {
         let entity = binding.entity;
         let topology_epoch = self.topology_epoch();
-        let old = self.current(entity);
-        if old.is_some_and(|e| {
-            binding.authority_epoch < e.binding.authority_epoch
-                || (binding.authority_epoch == e.binding.authority_epoch && binding != e.binding)
-                || teleport_epoch < e.teleport_epoch
-        }) {
+        let old = self.entities.get(&entity);
+        let cross_topology = old.is_some_and(|e| e.topology_epoch != topology_epoch);
+        if !cross_topology
+            && old.is_some_and(|e| {
+                binding.authority_epoch < e.binding.authority_epoch
+                    || (binding.authority_epoch == e.binding.authority_epoch
+                        && binding != e.binding)
+                    || teleport_epoch < e.teleport_epoch
+            })
+        {
             return None;
         }
         if old.is_none_or(|e| e.binding != binding) {
             out.push(RelayClientEvent::AuthorityGranted { binding });
         }
-        if teleport_epoch > self.teleport_epoch(entity) {
+        if teleport_epoch > 0 && old.is_none_or(|e| e.teleport_epoch != teleport_epoch) {
             out.push(RelayClientEvent::TeleportAuthorized {
                 entity,
                 teleport_epoch,
             });
         }
-        let cross_topology = self
-            .entities
-            .get(&entity)
-            .is_some_and(|existing| existing.topology_epoch != topology_epoch);
         let record = self.entities.entry(entity).or_insert(ClientEntity {
             topology_epoch,
             binding,

@@ -995,6 +995,7 @@ mod scripted {
         let mut relay = RoomRelayServer::new(RelayConfig::default(), PeerId(1)).unwrap();
         let mut d = Driver::default();
         relay.bind_session_peer(sid(1), PeerId(1)).unwrap();
+        let _ = d.poll_relay(&mut relay, 0);
         d.register(1);
         d.enqueue(1, RelayWireMessage::AuthorizeTeleport { entity: key(1) });
         d.enqueue(
@@ -1061,6 +1062,7 @@ mod scripted {
         let mut relay = RoomRelayServer::new(preset, PeerId(1)).unwrap();
         let mut d = Driver::default();
         d.events.push(connected(1, Some(PeerId(1))));
+        let _ = d.poll_relay(&mut relay, 0);
         d.register(1);
         d.enqueue(1, RelayWireMessage::AuthorizeTeleport { entity: key(1) });
         d.enqueue(1, teleported_state(1, 1, 9, 1));
@@ -1736,6 +1738,7 @@ mod scripted {
         let mut relay = RoomRelayServer::new(RelayConfig::default(), PeerId(1)).unwrap();
         let mut d = Driver::default();
         d.events.push(connected(1, Some(PeerId(1))));
+        let _ = d.poll_relay(&mut relay, 0);
         d.register(1);
         let _ = d.poll_relay(&mut relay, 1);
         d.events.push(disconnect(1));
@@ -2145,6 +2148,7 @@ mod scripted {
         .unwrap();
         let mut d = Driver::default();
         relay.bind_session_peer(sid(1), PeerId(1)).unwrap();
+        let _ = d.poll_relay(&mut relay, 0);
         d.register(1);
         page(&mut relay, &mut d, 1, 64);
         relay.bind_session_peer(sid(2), PeerId(2)).unwrap();
@@ -2246,6 +2250,7 @@ mod scripted {
         .unwrap();
         let mut d = Driver::default();
         relay.bind_session_peer(sid(1), PeerId(1)).unwrap();
+        let _ = d.poll_relay(&mut relay, 0);
         d.register(1);
         page(&mut relay, &mut d, 1, 64);
         relay.bind_session_peer(sid(2), PeerId(2)).unwrap();
@@ -2360,6 +2365,9 @@ mod scripted {
         let mut d = Driver::default();
         let mut owner = observer(2);
         let mut collaborator = observer(3);
+        let _ = d.poll_relay(&mut relay, 0);
+        deliver_reliable(&mut d, 2, &mut owner);
+        deliver_reliable(&mut d, 3, &mut collaborator);
         for n in 1..=4 {
             d.register(n);
         }
@@ -4068,13 +4076,15 @@ mod scripted {
             relay.bind_session_peer(sid(2), PeerId(2)).unwrap();
             let mut d = Driver::default();
             let mut client = observer(2);
-            d.register(1);
-            page(&mut relay, &mut d, 1, 64);
+            page(&mut relay, &mut d, 0, 64);
             let initial = deliver_reliable(&mut d, 2, &mut client);
             assert!(matches!(
                 initial.last(),
                 Some(Event::InitialStateReady { .. })
             ));
+            d.register(1);
+            page(&mut relay, &mut d, 1, 64);
+            deliver_reliable(&mut d, 2, &mut client);
             page(&mut relay, &mut d, 2, slots);
             d.events.push(disconnect(1));
             page(&mut relay, &mut d, 3, slots);
@@ -4110,6 +4120,7 @@ mod scripted {
         let entity = key(1);
         for result in [
             client.register_entity(entity, [0.0; 3]),
+            client.set_entity_parent(entity, None),
             client.despawn_entity(entity),
             client.request_lease(entity, 1).map(|_| ()),
             client.release_authority(entity),
