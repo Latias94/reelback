@@ -108,7 +108,7 @@ enum ClientLifecycle {
         connection: Connection,
         early_app_messages: VecDeque<(Lane, crate::Payload)>,
         early_app_bytes: usize,
-        early_cuts: VecDeque<Vec<u8>>,
+        early_cuts: VecDeque<crate::Payload>,
         early_cut_bytes: usize,
     },
     InGame(Connection),
@@ -394,10 +394,11 @@ impl<D: ClientTransport> ClientRoom<D> {
         self.driver.telemetry(now)
     }
 
-    /// Forwards page/window visibility transitions to the underlying [`ClientTransport`].
+    /// Forwards page/window visibility transitions at monotonic host time `now` to the underlying
+    /// [`ClientTransport`].
     #[inline]
-    pub fn notify_visibility(&mut self, visible: bool) {
-        self.driver.notify_visibility(visible);
+    pub fn notify_visibility(&mut self, visible: bool, now: Timestamp) {
+        self.driver.notify_visibility(visible, now);
     }
 
     /// Consumes any pending transport-level hard-resync request (e.g. after background tab throttling).
@@ -1266,7 +1267,7 @@ impl<D: ClientTransport> ClientRoom<D> {
                     let next_bytes = early_cut_bytes.saturating_add(payload.len());
                     if early_cuts.len() < MAX_EARLY_CUT_PARTS && next_bytes <= MAX_EARLY_CUT_BYTES {
                         *early_cut_bytes = next_bytes;
-                        early_cuts.push_back(payload.to_vec());
+                        early_cuts.push_back(payload.clone());
                     }
                 }
                 PeerStage::InGame => {
@@ -1311,6 +1312,9 @@ impl<D: ClientTransport> ClientRoom<D> {
                 }
             }
             (Lane::ReliableOrdered, WIRE_TAG_SCOPE_LIFECYCLE) => {
+                if self.stage() != PeerStage::InGame {
+                    return;
+                }
                 let mut cmds = core::mem::take(&mut self.scope_cmds_scratch);
                 let mut ack_overflow = false;
                 let ok = decode_scope_lifecycle_batch_into(payload, &mut cmds).is_ok();
@@ -1414,10 +1418,7 @@ impl<D: ClientTransport> ClientRoom<D> {
                     self.apply_server_input_ack(contig, bitmap, clock_err, server_tick, seq, now);
                 }
             }
-            (
-                Lane::UnreliableLatest | Lane::UnreliableFast,
-                WIRE_TAG_STATE_BATCH_WITH_INPUT_ACK,
-            ) => {
+            (Lane::UnreliableFast, WIRE_TAG_STATE_BATCH_WITH_INPUT_ACK) => {
                 if payload.len() > self.config.decode_budget.max_packet_bytes {
                     return;
                 }

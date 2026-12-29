@@ -335,3 +335,99 @@ impl RttSmoother {
         value
     }
 }
+
+/// Default minimum sampling interval for [`GoodputEstimator`] (100 ms) to prevent micro-window
+/// jitter or peer-spoofed multi-Gbps spikes.
+pub const DEFAULT_GOODPUT_MIN_WINDOW_US: u64 = 100_000;
+
+/// Idle-safe, spoof-resistant receiver-confirmed goodput estimator in bits per second.
+///
+/// Shared across native Tokio, WebTransport-Web, and WebRTC drivers so observed delivery rates
+/// never decay toward `0 bps` on quiet links, never spike on sub-millisecond reports, and reject
+/// peer-reported watermarks that exceed transmitted bytes or move backwards.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GoodputEstimator {
+    min_window_us: u64,
+    last_at: Option<Timestamp>,
+    last_confirmed_bytes: u64,
+    last_tx_bytes: u64,
+    smoothed_bps: Option<u64>,
+}
+
+impl Default for GoodputEstimator {
+    fn default() -> Self {
+        Self::new(DEFAULT_GOODPUT_MIN_WINDOW_US)
+    }
+}
+
+impl GoodputEstimator {
+    /// Creates an estimator with a minimum elapsed window in microseconds (clamped to `>= 1`).
+    #[must_use]
+    pub const fn new(min_window_us: u64) -> Self {
+        Self {
+            min_window_us: if min_window_us == 0 { 1 } else { min_window_us },
+            last_at: None,
+            last_confirmed_bytes: 0,
+            last_tx_bytes: 0,
+            smoothed_bps: None,
+        }
+    }
+
+    /// Latest smoothed receiver-confirmed goodput in bits per second, if observed.
+    #[inline]
+    #[must_use]
+    pub const fn bps(&self) -> Option<u64> {
+        self.smoothed_bps
+    }
+
+    /// Resets all watermarks and smoothed estimates (e.g. on reconnect).
+    pub fn reset(&mut self) {
+        self.last_at = None;
+        self.last_confirmed_bytes = 0;
+        self.last_tx_bytes = 0;
+        self.smoothed_bps = None;
+    }
+
+    /// Records a peer-confirmed cumulative received-byte watermark against local cumulative
+    /// transmitted bytes at monotonic timestamp `now`.
+    ///
+    /// Returns `Some(smoothed_bps)` when a valid non-idle window completes; returns `None` when
+    /// establishing the initial baseline, rejecting an invalid/regressing watermark, waiting for
+    /// `min_window_us`, or skipping an idle interval (`confirmed` and `tx` both unchanged).
+    pub fn observe_confirmed(
+        &mut self,
+        confirmed_bytes: u64,
+        tx_bytes: u64,
+        now: Timestamp,
+    ) -> Option<u64> {
+        if confirmed_bytes > tx_bytes || confirmed_bytes < self.last_confirmed_bytes {
+            return None;
+        }
+        let Some(prev_at) = self.last_at else {
+            self.last_at = Some(now);
+            self.last_confirmed_bytes = confirmed_bytes;
+            self.last_tx_bytes = tx_bytes;
+            return None;
+        };
+        let dt_us = now.saturating_sub(prev_at);
+        if dt_us < self.min_window_us {
+            return None;
+        }
+        let delta_confirmed = confirmed_bytes - self.last_confirmed_bytes;
+        let delta_tx = tx_bytes.saturating_sub(self.last_tx_bytes);
+        self.last_at = Some(now);
+        self.last_confirmed_bytes = confirmed_bytes;
+        self.last_tx_bytes = tx_bytes;
+        // Idle interval: no new bytes were confirmed and nothing new was sent — preserve EWMA.
+        if delta_confirmed == 0 && delta_tx == 0 {
+            return None;
+        }
+        let sample_bps = u128::from(delta_confirmed).saturating_mul(8_000_000) / u128::from(dt_us);
+        let sample_bps = u64::try_from(sample_bps).unwrap_or(u64::MAX);
+        let smoothed = self.smoothed_bps.map_or(sample_bps, |old| {
+            ((u128::from(old) * 3 + u128::from(sample_bps)) / 4) as u64
+        });
+        self.smoothed_bps = Some(smoothed);
+        Some(smoothed)
+    }
+}

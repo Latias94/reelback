@@ -126,9 +126,10 @@ mod room_runtime_oracles;
 
 pub mod bulk;
 pub use bulk::{
-    BULK_INTERVAL_OVERHEAD_BYTES, BulkChunkSender, BulkDriveOutcome, BulkError, BulkManagerConfig,
-    BulkReassembler, BulkReassemblerConfig, BulkSenderConfig, BulkTransferManager,
-    CompletedBulkTransfer, MAX_BULK_DISJOINT_RANGES, decode_tagged_bulk, encode_tagged_bulk,
+    BULK_INTERVAL_OVERHEAD_BYTES, BulkChunkSender, BulkDriveError, BulkDriveOutcome, BulkError,
+    BulkManagerConfig, BulkReassembler, BulkReassemblerConfig, BulkSenderConfig,
+    BulkTransferManager, CompletedBulkTransfer, MAX_BULK_DISJOINT_RANGES, decode_tagged_bulk,
+    encode_bulk_cancel_frame, encode_tagged_bulk,
 };
 pub mod diagnostics;
 pub mod fallback;
@@ -203,14 +204,14 @@ pub use timeline::{
 };
 pub use transport::{
     AuthHook, BoundedEventQueue, BulkCapability, ClientAsDriver, ClientTransport,
-    ClientTransportEvent, DisconnectReason, DriverKey, EarlyFrameBuffer, FastAckMessage,
-    InboundMessage, IngressError, Lane, LaneTelemetry, MAX_EARLY_FRAMES, OutboundMessage,
-    OutboundSendDisposition, Payload, PayloadLimits, PendingAuthId, PendingAuthRequest, PollBudget,
-    PollBudgetDecision, PollBudgetTracker, PollOutcome, ReassemblyBudget, RejectedMessage,
-    ReliabilityOwner, RttSmoother, SendError, SequentialAuthHook, ServerTransport,
-    SessionIdAllocator, SingleSessionClient, TransportCapabilities, TransportDriver,
-    TransportEvent, TransportMux, TransportTelemetry, UnreliableCapability,
-    drain_session_fenced_events, validate_outbound_send,
+    ClientTransportEvent, DEFAULT_GOODPUT_MIN_WINDOW_US, DisconnectReason, DriverKey,
+    EarlyFrameBuffer, FastAckMessage, GoodputEstimator, InboundMessage, IngressError, Lane,
+    LaneTelemetry, MAX_EARLY_FRAMES, OutboundMessage, OutboundSendDisposition, Payload,
+    PayloadLimits, PendingAuthId, PendingAuthRequest, PollBudget, PollBudgetDecision,
+    PollBudgetTracker, PollOutcome, ReassemblyBudget, RejectedMessage, ReliabilityOwner,
+    RttSmoother, SendError, SequentialAuthHook, ServerTransport, SessionIdAllocator,
+    SingleSessionClient, TransportCapabilities, TransportDriver, TransportEvent, TransportMux,
+    TransportTelemetry, UnreliableCapability, drain_session_fenced_events, validate_outbound_send,
 };
 
 pub mod arena;

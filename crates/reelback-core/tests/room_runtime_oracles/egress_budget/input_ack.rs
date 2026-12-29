@@ -18,7 +18,28 @@ fn tags(room: &Room) -> Vec<u8> {
         .packets
         .iter()
         .filter(|(_, m)| m.lane.is_unreliable())
-        .map(|(_, m)| m.payload[0])
+        .map(|(_, m)| {
+            // Enforce strict ACK-lane purity: every standalone InputAck (`0x54`) and piggybacked
+            // state+InputAck (`0x55`) MUST travel on `Lane::UnreliableFast`, while pure state
+            // batches (`0x51`) travel on replaceable `Lane::UnreliableLatest`.
+            match m.payload[0] {
+                WIRE_TAG_SERVER_INPUT_ACK | WIRE_TAG_STATE_BATCH_WITH_INPUT_ACK => {
+                    assert_eq!(
+                        m.lane,
+                        Lane::UnreliableFast,
+                        "ACK-carrying packet tag {:#x} must use Lane::UnreliableFast",
+                        m.payload[0]
+                    );
+                    assert!(!m.is_replaceable());
+                }
+                WIRE_TAG_STATE_BATCH_COMPACT => {
+                    assert_eq!(m.lane, Lane::UnreliableLatest);
+                    assert!(m.is_replaceable());
+                }
+                _ => {}
+            }
+            m.payload[0]
+        })
         .collect()
 }
 
@@ -265,12 +286,24 @@ fn malformed_envelopes_cannot_apply_either_half_of_a_full_key_batch() {
             .mux_mut()
             .try_send(
                 session,
-                OutboundMessage::fast_snapshot(payload, None),
+                OutboundMessage::fast_input(payload, None),
                 Timestamp::ZERO,
             )
             .unwrap();
         let _ = room.clients[0].poll(Timestamp::from_millis(40), POLL, &mut Vec::new());
     };
+    // Verify 0x55 arriving on replaceable `UnreliableLatest` is rejected (ACK lane purity).
+    room.server
+        .mux_mut()
+        .try_send(
+            session,
+            OutboundMessage::fast_snapshot(frame.clone(), None),
+            Timestamp::ZERO,
+        )
+        .unwrap();
+    let _ = room.clients[0].poll(Timestamp::from_millis(35), POLL, &mut Vec::new());
+    assert_eq!(room.clients[0].last_input_ack(), None);
+    assert_eq!(room.clients[0].pending_input_count(), 1);
     let mut invalid = vec![
         frame[..ACK_BYTES - 1].to_vec(),
         frame[..ACK_BYTES].to_vec(),
@@ -511,4 +544,34 @@ fn six_tick_rtt_uses_the_same_eight_tick_target_at_both_render_rates() {
     for buffer in [2, 5] {
         assert_eq!(trace(1, buffer), trace(4, buffer));
     }
+}
+
+#[test]
+fn wave_b4_piggybacked_input_ack_is_never_overwritten_by_subsequent_pure_snapshot() {
+    let mut room = single(ServerRoomConfig::wan_tuned(EgressBudgetConfig::default()));
+    room.step(1, 1);
+
+    // Tick 2 carries an input -> ServerRoom emits 0x55 on Lane::UnreliableFast (non-replaceable).
+    room.clients[0]
+        .send_input(CompletedTick(2), b"last")
+        .unwrap();
+    room.step(2, 1);
+    let tick2_packets = room.capture().packets.clone();
+    assert_eq!(tick2_packets.len(), 1);
+    assert_eq!(tick2_packets[0].1.lane, Lane::UnreliableFast);
+    assert!(!tick2_packets[0].1.is_replaceable());
+    assert_eq!(
+        tick2_packets[0].1.payload[0],
+        WIRE_TAG_STATE_BATCH_WITH_INPUT_ACK
+    );
+
+    // Tick 3 has no new input -> ServerRoom emits 0x51 on Lane::UnreliableLatest (replaceable).
+    room.step(3, 1);
+    let tick3_packets = room.capture().packets.clone();
+    assert_eq!(tick3_packets.len(), 1);
+    assert_eq!(tick3_packets[0].1.lane, Lane::UnreliableLatest);
+    assert!(tick3_packets[0].1.is_replaceable());
+    assert_eq!(tick3_packets[0].1.payload[0], WIRE_TAG_STATE_BATCH_COMPACT);
+
+    assert_eq!(room.clients[0].pending_input_count(), 0);
 }

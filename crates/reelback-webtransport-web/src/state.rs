@@ -679,13 +679,13 @@ impl<const WS: bool> BrowserCore<WS> {
         }
     }
 
-    pub(crate) fn notify_page_visibility(&mut self, visible: bool) {
+    pub(crate) fn notify_page_visibility(&mut self, visible: bool, now: Timestamp) {
         let next = if visible {
             PageVisibility::Visible
         } else {
             PageVisibility::Hidden
         };
-        self.apply_visibility(next, self.host_now.unwrap_or(Timestamp::ZERO));
+        self.set_visibility(next, now);
     }
 
     /// Updates browser tab visibility and enqueues [`WorkerCommand::SetVisibility`] when changed.
@@ -983,6 +983,7 @@ impl<const WS: bool> BrowserCore<WS> {
             | DisconnectReason::RemoteClose(c)
             | DisconnectReason::AuthRejected(c)
             | DisconnectReason::TransportFault(c) => c,
+            DisconnectReason::ServerFull => 503,
             DisconnectReason::TimedOut => 0,
         };
         self.outbound_commands
@@ -1085,8 +1086,8 @@ impl<const WS: bool> reelback_core::ClientTransport for BrowserCore<WS> {
         self.fail_closed(reason);
     }
 
-    fn notify_visibility(&mut self, visible: bool) {
-        self.notify_page_visibility(visible);
+    fn notify_visibility(&mut self, visible: bool, now: Timestamp) {
+        self.notify_page_visibility(visible, now);
     }
 
     fn take_resync_needed(&mut self) -> bool {

@@ -314,6 +314,9 @@ pub(super) async fn run_active_session(
             }
             conn_guard.close_now(u32::from(code), encode_auth_close_reason(code).as_bytes());
         }
+        DisconnectReason::ServerFull => {
+            conn_guard.close_now(503, b"FULL:503");
+        }
         DisconnectReason::LocalClose(code)
         | DisconnectReason::RemoteClose(code)
         | DisconnectReason::TransportFault(code) => {
@@ -359,7 +362,7 @@ async fn multiplex<F: Future<Output = DisconnectReason>>(streams: Vec<F>) -> Dis
 
 fn specificity(reason: DisconnectReason) -> u8 {
     match reason {
-        DisconnectReason::AuthRejected(_) => 4,
+        DisconnectReason::AuthRejected(_) | DisconnectReason::ServerFull => 4,
         DisconnectReason::RemoteClose(0) => 1,
         DisconnectReason::RemoteClose(_) => 3,
         DisconnectReason::TransportFault(_) | DisconnectReason::TimedOut => 2,

@@ -12,7 +12,9 @@
 use crate::RelayError;
 use alloc::vec::Vec;
 
-use reelback_core::{AuthorityBinding, BeforeFrame, EntityKey, Lane, NetworkEntityId, PeerId};
+use reelback_core::{
+    AuthorityBinding, BeforeFrame, EntityKey, Lane, NetworkEntityId, Payload, PeerId,
+};
 use reelback_wire::{ByteReader, DecodeError, decode_sim_f32, encode_sim_f32};
 
 /// Maximum application state payload inside one Mode C `StateUpdate` packet (`1024` bytes).
@@ -59,8 +61,8 @@ pub struct RelayStateSample {
     pub teleport_epoch: u32,
     /// Verified world position in meters.
     pub position_m: [f32; 3],
-    /// Opaque application state.
-    pub payload: Vec<u8>,
+    /// Opaque application state (zero-copy refcounted `Payload`).
+    pub payload: Payload,
 }
 
 impl RelayStateSample {
@@ -180,7 +182,7 @@ pub enum RelayWireMessage {
         /// World-space position in meters verified by `KinematicEnvelopeSentinel`.
         position_m: [f32; 3],
         /// Opaque quantized component payload forwarded to remote observers.
-        payload: Vec<u8>,
+        payload: Payload,
     },
     /// Fast-lane collaborator pull vector forwarded only to `entity`'s current owner.
     CollaboratorPull {
@@ -258,12 +260,12 @@ fn read_vec3(r: &mut ByteReader<'_>) -> Result<[f32; 3], RelayError> {
     Ok(v)
 }
 
-fn read_payload(r: &mut ByteReader<'_>) -> Result<Vec<u8>, RelayError> {
+fn read_payload(r: &mut ByteReader<'_>) -> Result<Payload, RelayError> {
     let len = usize::from(r.read_u16_le()?);
     if len > MAX_RELAY_STATE_PAYLOAD {
         return Err(RelayError::PayloadInvalid);
     }
-    Ok(r.read_bytes(len)?.to_vec())
+    Ok(Payload::copy_from_slice(r.read_bytes(len)?))
 }
 
 fn push_sample(

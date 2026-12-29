@@ -1,5 +1,5 @@
-//! Versioned reliable-bulk framing, bounded out-of-order reassembly, and multi-peer bulk
-//! transfer management backed by zero-copy [`Payload`] buffers.
+//! Versioned reliable-bulk framing, strictly lazy bounded out-of-order reassembly, and multi-peer
+//! bulk transfer management backed by zero-copy [`Payload`] buffers.
 
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::vec::Vec;
@@ -10,15 +10,17 @@ use crate::wire_tags::*;
 use crate::{Payload, PayloadLimits, SendError, SessionId, Timestamp};
 
 const VERSION: u8 = 2;
+const FLAG_DATA: u8 = 0;
+const FLAG_CANCEL: u8 = 1;
 
-/// Fixed cross-ISA accounting cost per disjoint received byte interval `(u32, u32)`.
+/// Fixed cross-ISA accounting cost per disjoint received byte run `(u32, Vec<u8>)`.
 ///
-/// Using fixed-width `u32` range pairs guarantees identical memory budget enforcement on 32-bit
-/// (`wasm32`) and 64-bit (`x86_64`, `aarch64`) targets while replacing per-byte bitmaps (up to
-/// 512 KiB for a 4 MiB transfer) with 8 bytes per contiguous received run.
-pub const BULK_INTERVAL_OVERHEAD_BYTES: usize = core::mem::size_of::<(u32, u32)>();
+/// Using a canonical 24-byte constant guarantees identical memory budget enforcement on 32-bit
+/// (`wasm32`) and 64-bit (`x86_64`, `aarch64`) targets while charging only actually received bytes
+/// (zero eager allocation amplification).
+pub const BULK_INTERVAL_OVERHEAD_BYTES: usize = 24;
 
-/// Maximum disjoint received byte ranges retained per unfinished transfer before rejecting
+/// Maximum disjoint received byte runs retained per unfinished transfer before rejecting
 /// pathological checkerboard fragmentation attacks.
 pub const MAX_BULK_DISJOINT_RANGES: usize = 1024;
 
@@ -91,11 +93,15 @@ impl BulkSenderConfig {
         let max_chunk_wire_bytes = limits
             .max_reliable_message
             .saturating_sub(framing_overhead_bytes);
-        let preferred_chunk_wire_bytes = limits
-            .preferred_bulk_chunk
-            .saturating_sub(framing_overhead_bytes)
-            .max(BULK_CHUNK_HEADER_BYTES + 1)
-            .min(max_chunk_wire_bytes);
+        let preferred_chunk_wire_bytes = if limits.preferred_bulk_chunk == 0 {
+            max_chunk_wire_bytes
+        } else {
+            limits
+                .preferred_bulk_chunk
+                .saturating_sub(framing_overhead_bytes)
+                .max(BULK_CHUNK_HEADER_BYTES + 1)
+                .min(max_chunk_wire_bytes)
+        };
         Self {
             max_chunk_wire_bytes,
             preferred_chunk_wire_bytes,
@@ -106,9 +112,10 @@ impl BulkSenderConfig {
 
 /// Per-peer receiver ceilings.
 ///
-/// `max_total_buffered_bytes` bounds the combined declared payload length **plus** fixed-width
-/// interval tracking metadata (`BULK_INTERVAL_OVERHEAD_BYTES` = 8 B per disjoint received run)
-/// across all unfinished transfers for one peer.
+/// `max_total_buffered_bytes` bounds the combined **actually received** payload bytes plus
+/// fixed-width run metadata ([`BULK_INTERVAL_OVERHEAD_BYTES`] per disjoint received run) across
+/// all unfinished transfers for one peer. Transfers never eagerly allocate `total` bytes before
+/// those bytes arrive on the wire.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BulkReassemblerConfig {
     /// Maximum bytes in one chunk including its header.
@@ -117,11 +124,14 @@ pub struct BulkReassemblerConfig {
     pub max_reassembled_bytes: usize,
     /// Maximum number of partial transfers per peer.
     pub max_concurrent_transfers: usize,
-    /// Combined declared payload + interval metadata budget of partial transfers.
+    /// Combined actually-received payload + run metadata budget of partial transfers.
     pub max_total_buffered_bytes: usize,
     /// Maximum idle time without new bytes in microseconds.
     pub stall_timeout_us: u64,
-    /// Number of recently completed IDs retained to suppress duplicates.
+    /// Maximum total lifetime of an unfinished transfer in microseconds (`0` disables).
+    /// Defeats slow-drip attacks that send 1 byte just before `stall_timeout_us`.
+    pub max_transfer_duration_us: u64,
+    /// Number of recently completed or cancelled IDs retained to suppress duplicates/resurrection.
     pub completed_capacity: usize,
 }
 
@@ -133,6 +143,7 @@ impl Default for BulkReassemblerConfig {
             max_concurrent_transfers: 4,
             max_total_buffered_bytes: 8 * 1024 * 1024,
             stall_timeout_us: 30_000_000,
+            max_transfer_duration_us: 300_000_000,
             completed_capacity: 64,
         }
     }
@@ -158,6 +169,22 @@ fn check_size(actual: usize, max: usize) -> Result<(), BulkError> {
     Ok(())
 }
 
+/// Encodes a wire cancel control frame (`FLAG_CANCEL`) telling the receiver to immediately release
+/// partial reassembly buffers for `transfer_id` and suppress any late chunks.
+#[must_use]
+pub fn encode_bulk_cancel_frame(transfer_id: u32, prefix: Option<u8>) -> Payload {
+    let mut out = Vec::with_capacity(BULK_CHUNK_HEADER_BYTES + usize::from(prefix.is_some()));
+    if let Some(tag) = prefix {
+        out.push(tag);
+    }
+    out.extend_from_slice(&[VERSION, FLAG_CANCEL]);
+    out.extend_from_slice(&transfer_id.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    Payload::from(out)
+}
+
 /// Prepends a 1-byte application bulk kind discriminant to `payload`, returning an owned
 /// [`Payload`] ready for zero-copy fan-out across [`BulkTransferManager`].
 #[must_use]
@@ -172,6 +199,13 @@ pub fn encode_tagged_bulk(kind: u8, payload: &[u8]) -> Payload {
 #[must_use]
 pub fn decode_tagged_bulk(payload: &Payload) -> Option<(u8, Payload)> {
     payload.strip_prefix_byte()
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ReplanLayout {
+    max_chunk_wire_bytes: usize,
+    chunk_size: usize,
+    total_chunks: u16,
 }
 
 /// Owned, zero-copy bulk transfer sender cursor backed by [`Payload`].
@@ -234,28 +268,76 @@ impl BulkChunkSender {
         })
     }
 
-    /// Replans only unsent bytes when the transport `PayloadLimits` changes mid-transfer.
-    pub fn set_max_chunk_wire_bytes(&mut self, limit: usize) -> Result<(), BulkError> {
-        if self.is_finished() {
-            return Ok(());
+    fn plan_reconfigure(&self, config: BulkSenderConfig) -> Result<ReplanLayout, BulkError> {
+        if config.max_chunk_wire_bytes <= BULK_CHUNK_HEADER_BYTES {
+            return Err(BulkError::FrameTooSmall);
         }
-        let n = limit
-            .min(self.max_chunk_wire_bytes)
-            .checked_sub(BULK_CHUNK_HEADER_BYTES)
-            .filter(|n| *n > 0)
-            .ok_or(BulkError::FrameTooSmall)?;
-        let remaining = (self.payload.len() - self.offset).div_ceil(n).max(1);
-        self.total_chunks = u16::try_from(remaining)
+        if self.is_finished() {
+            return Ok(ReplanLayout {
+                max_chunk_wire_bytes: config.max_chunk_wire_bytes,
+                chunk_size: self.chunk_size,
+                total_chunks: self.total_chunks,
+            });
+        }
+        let max_body = config.max_chunk_wire_bytes - BULK_CHUNK_HEADER_BYTES;
+        let preferred = match config.preferred_chunk_wire_bytes {
+            0 => config.max_chunk_wire_bytes,
+            bytes => bytes.min(config.max_chunk_wire_bytes),
+        };
+        let remaining_bytes = self.payload.len().saturating_sub(self.offset);
+        let remaining_slots = usize::from(u16::MAX.saturating_sub(self.index));
+        if remaining_slots == 0 {
+            return Err(BulkError::TooManyChunks);
+        }
+        let min_chunk_for_slots = remaining_bytes.div_ceil(remaining_slots).max(1);
+        if min_chunk_for_slots > max_body {
+            return Err(BulkError::TooManyChunks);
+        }
+        let chunk_size = preferred
+            .saturating_sub(BULK_CHUNK_HEADER_BYTES)
+            .max(1)
+            .max(min_chunk_for_slots)
+            .min(max_body);
+        let remaining_chunks = remaining_bytes.div_ceil(chunk_size).max(1);
+        let total_chunks = u16::try_from(remaining_chunks)
             .ok()
             .and_then(|n| self.index.checked_add(n))
             .ok_or(BulkError::TooManyChunks)?;
-        self.chunk_size = n;
+        Ok(ReplanLayout {
+            max_chunk_wire_bytes: config.max_chunk_wire_bytes,
+            chunk_size,
+            total_chunks,
+        })
+    }
+
+    fn commit_reconfigure(&mut self, layout: ReplanLayout) {
+        self.max_chunk_wire_bytes = layout.max_chunk_wire_bytes;
+        self.chunk_size = layout.chunk_size;
+        self.total_chunks = layout.total_chunks;
+    }
+
+    /// Replans only unsent bytes when transport `PayloadLimits` changes mid-transfer, preserving
+    /// `preferred_chunk_wire_bytes` for fair interleaving while respecting the hard ceiling.
+    pub fn reconfigure_limits(&mut self, config: BulkSenderConfig) -> Result<(), BulkError> {
+        let layout = self.plan_reconfigure(config)?;
+        self.commit_reconfigure(layout);
         Ok(())
     }
 
     /// Replaces `out` with the current chunk frame without consuming it. Returns `false` at end.
     pub fn peek_next_frame(&self, out: &mut Vec<u8>) -> bool {
         self.peek_next_frame_with_prefix(None, out)
+    }
+
+    /// Builds an owned [`Payload`] for the current chunk frame without advancing the cursor.
+    #[must_use]
+    pub fn peek_next_frame_payload(&self, prefix: Option<u8>) -> Option<Payload> {
+        let mut out = Vec::new();
+        if self.peek_next_frame_with_prefix(prefix, &mut out) {
+            Some(Payload::from(out))
+        } else {
+            None
+        }
     }
 
     /// Replaces `out` with an optional 1-byte outer protocol tag followed by the current chunk
@@ -272,10 +354,11 @@ impl BulkChunkSender {
         let Some(body) = self.payload.get(offset..end) else {
             return false;
         };
+        out.reserve(BULK_CHUNK_HEADER_BYTES + usize::from(prefix.is_some()) + body.len());
         if let Some(tag) = prefix {
             out.push(tag);
         }
-        out.extend_from_slice(&[VERSION, 0]);
+        out.extend_from_slice(&[VERSION, FLAG_DATA]);
         out.extend_from_slice(&self.transfer_id.to_le_bytes());
         out.extend_from_slice(&(self.payload.len() as u32).to_le_bytes());
         out.extend_from_slice(&(offset as u32).to_le_bytes());
@@ -303,10 +386,22 @@ impl BulkChunkSender {
         self.index == self.total_chunks
     }
 
+    /// Current planned chunk body size in bytes (excluding the 18-byte chunk header).
+    #[must_use]
+    pub const fn chunk_size(&self) -> usize {
+        self.chunk_size
+    }
+
     /// Total frames planned for this transfer.
     #[must_use]
     pub const fn total_chunks(&self) -> u16 {
         self.total_chunks
+    }
+
+    /// Number of chunk frames already accepted by the transport.
+    #[must_use]
+    pub const fn chunks_sent(&self) -> u16 {
+        self.index
     }
 
     /// Remaining frames including the current frame.
@@ -351,29 +446,31 @@ pub struct CompletedBulkTransfer {
 
 #[derive(Debug)]
 struct Transfer {
-    payload: Vec<u8>,
-    /// Sorted, strictly non-overlapping and non-adjacent half-open byte intervals `[start, end)`.
-    received: Vec<(u32, u32)>,
+    declared_total: usize,
+    /// Sorted, strictly non-overlapping and non-adjacent received byte runs `(start, bytes)`.
+    /// Adjacent chunks coalesce on arrival, so when `remaining == 0`, `runs` has length 1 and
+    /// converts directly into [`Payload`] with zero final merge copy.
+    runs: Vec<(u32, Vec<u8>)>,
+    received_bytes: usize,
     remaining: usize,
+    created_at: Timestamp,
     last_progress: Timestamp,
 }
 
 impl Transfer {
     #[inline]
     fn accounted_bytes(&self) -> usize {
-        self.payload.len().saturating_add(
-            self.received
-                .len()
-                .saturating_mul(BULK_INTERVAL_OVERHEAD_BYTES),
-        )
+        self.received_bytes
+            .saturating_add(self.runs.len().saturating_mul(BULK_INTERVAL_OVERHEAD_BYTES))
     }
 }
 
-/// Bounded out-of-order reassembly using coalesced half-open byte intervals.
+/// Strictly lazy bounded out-of-order reassembly using coalesced received byte runs.
 ///
-/// Transfer IDs are scoped to one peer. Memory accounting includes both the declared payload
-/// storage and the exact fixed-width interval metadata (`8` bytes per disjoint run, capped at
-/// [`MAX_BULK_DISJOINT_RANGES`]).
+/// Transfer IDs are scoped to one peer. Memory is allocated only for **actually received** bytes
+/// plus fixed-width per-run overhead ([`BULK_INTERVAL_OVERHEAD_BYTES`], capped at
+/// [`MAX_BULK_DISJOINT_RANGES`]), preventing small-chunk memory amplification attacks while
+/// completing in-order transfers with zero final merge copy.
 #[derive(Debug)]
 pub struct BulkReassembler {
     config: BulkReassemblerConfig,
@@ -402,7 +499,14 @@ impl BulkReassembler {
         })
     }
 
-    /// Updates the accepted single-chunk wire ceiling when transport `PayloadLimits` changes.
+    /// Current accepted single-chunk wire ceiling.
+    #[inline]
+    #[must_use]
+    pub const fn max_chunk_wire_bytes(&self) -> usize {
+        self.config.max_chunk_wire_bytes
+    }
+
+    /// Updates the accepted single-chunk wire ceiling.
     pub fn set_max_chunk_wire_bytes(
         &mut self,
         max_chunk_wire_bytes: usize,
@@ -414,11 +518,16 @@ impl BulkReassembler {
         Ok(())
     }
 
-    /// Expires unfinished transfers by last useful progress. Duplicate chunks never renew timers.
+    /// Expires unfinished transfers that exceeded either `stall_timeout_us` (idle without new
+    /// bytes) or `max_transfer_duration_us` (total wall lifetime, defeating slow-drip pinning).
     pub fn evict_stalled(&mut self, now: Timestamp) -> usize {
         let n = self.active.len();
+        let stall = self.config.stall_timeout_us;
+        let max_dur = self.config.max_transfer_duration_us;
         self.active.retain(|_, t| {
-            if now.saturating_sub(t.last_progress) >= self.config.stall_timeout_us {
+            let stalled = now.saturating_sub(t.last_progress) >= stall;
+            let expired = max_dur > 0 && now.saturating_sub(t.created_at) >= max_dur;
+            if stalled || expired {
                 self.buffered = self.buffered.saturating_sub(t.accounted_bytes());
                 false
             } else {
@@ -429,13 +538,17 @@ impl BulkReassembler {
     }
 
     fn record_completed(&mut self, transfer_id: u32) {
+        if self.completed.contains(&transfer_id) {
+            return;
+        }
         if self.completed.len() >= self.config.completed_capacity {
             self.completed.pop_front();
         }
         self.completed.push_back(transfer_id);
     }
 
-    /// Accepts a chunk and returns the complete payload once all byte ranges are present.
+    /// Accepts a chunk or cancel frame and returns the complete payload once all byte ranges have
+    /// arrived.
     pub fn ingest(
         &mut self,
         frame: &[u8],
@@ -451,33 +564,47 @@ impl BulkReassembler {
         if version != VERSION {
             return Err(BulkError::UnsupportedVersion(version));
         }
-        if reader.read_u8() != Ok(0) {
-            return Err(BulkError::MalformedFrame);
-        }
+        let flags = reader.read_u8().map_err(|_| BulkError::FrameTooSmall)?;
         let mut field = || reader.read_u32_le().map_err(|_| BulkError::FrameTooSmall);
         let transfer_id = field()?;
         if transfer_id == 0 {
             return Err(BulkError::ZeroTransferId);
         }
         let total_u32 = field()?;
-        let total = total_u32 as usize;
-        check_size(total, self.config.max_reassembled_bytes)?;
         let start_u32 = field()?;
         let len_u32 = field()?;
+
+        if flags == FLAG_CANCEL {
+            if total_u32 != 0 || start_u32 != 0 || len_u32 != 0 || !body.is_empty() {
+                return Err(BulkError::MalformedFrame);
+            }
+            let _ = self.cancel_transfer(transfer_id);
+            self.record_completed(transfer_id);
+            return Ok(None);
+        }
+        if flags != FLAG_DATA {
+            return Err(BulkError::MalformedFrame);
+        }
+
+        let total = total_u32 as usize;
+        check_size(total, self.config.max_reassembled_bytes)?;
         let start = start_u32 as usize;
         let len = len_u32 as usize;
-        let end = start
-            .checked_add(len)
-            .filter(|&end| end <= total)
-            .ok_or(BulkError::MalformedFrame)?;
+        if start.checked_add(len).is_none_or(|end| end > total) {
+            return Err(BulkError::MalformedFrame);
+        }
         if len != body.len() || (len == 0 && total != 0) {
             return Err(BulkError::MalformedFrame);
         }
         if self.completed.contains(&transfer_id) {
             return Ok(None);
         }
-        // Empty payload completes in one zero-body frame without touching active buffers.
+        // Empty payload completes in one zero-body frame, but must never hijack an active
+        // non-empty transfer sharing the same ID.
         if total == 0 {
+            if self.active.contains_key(&transfer_id) {
+                return Err(BulkError::ConflictingChunk);
+            }
             self.record_completed(transfer_id);
             return Ok(Some(CompletedBulkTransfer {
                 transfer_id,
@@ -495,7 +622,19 @@ impl BulkReassembler {
             .ok_or(BulkError::MalformedFrame)?;
 
         if !self.active.contains_key(&transfer_id) {
-            let initial_cost = total
+            if len == total {
+                let mut payload = Vec::new();
+                payload
+                    .try_reserve_exact(len)
+                    .map_err(|_| BulkError::BufferBudgetExceeded)?;
+                payload.extend_from_slice(body);
+                self.record_completed(transfer_id);
+                return Ok(Some(CompletedBulkTransfer {
+                    transfer_id,
+                    payload: Payload::from(payload),
+                }));
+            }
+            let initial_cost = len
                 .checked_add(BULK_INTERVAL_OVERHEAD_BYTES)
                 .ok_or(BulkError::BufferBudgetExceeded)?;
             if initial_cost > self.config.max_total_buffered_bytes
@@ -503,35 +642,24 @@ impl BulkReassembler {
             {
                 return Err(BulkError::BufferBudgetExceeded);
             }
-            let mut payload = Vec::new();
-            payload
-                .try_reserve_exact(total)
+            let mut first_run = Vec::new();
+            first_run
+                .try_reserve_exact(len)
                 .map_err(|_| BulkError::BufferBudgetExceeded)?;
-            payload.resize(total, 0);
-            let slot = payload
-                .get_mut(start..end)
-                .ok_or(BulkError::MalformedFrame)?;
-            slot.copy_from_slice(body);
-            let remaining = total - len;
-            if remaining == 0 {
-                self.record_completed(transfer_id);
-                return Ok(Some(CompletedBulkTransfer {
-                    transfer_id,
-                    payload: Payload::from(payload),
-                }));
-            }
-            let mut received = Vec::new();
-            received
-                .try_reserve(1)
+            first_run.extend_from_slice(body);
+            let mut runs = Vec::new();
+            runs.try_reserve(1)
                 .map_err(|_| BulkError::BufferBudgetExceeded)?;
-            received.push((start_u32, end_u32));
+            runs.push((start_u32, first_run));
             self.buffered += initial_cost;
             self.active.insert(
                 transfer_id,
                 Transfer {
-                    payload,
-                    received,
-                    remaining,
+                    declared_total: total,
+                    runs,
+                    received_bytes: len,
+                    remaining: total - len,
+                    created_at: now,
                     last_progress: now,
                 },
             );
@@ -542,19 +670,29 @@ impl BulkReassembler {
             .active
             .get_mut(&transfer_id)
             .ok_or(BulkError::MalformedFrame)?;
-        if t.payload.len() != total {
+        if t.declared_total != total {
             return Err(BulkError::ConflictingChunk);
         }
 
-        // Locate insertion slot in sorted disjoint interval table:
-        // all intervals in `0..idx` have `a <= start_u32`, and all in `idx..` have `a > start_u32`.
-        let idx = t.received.partition_point(|&(a, _)| a <= start_u32);
-        let prev = idx.checked_sub(1).and_then(|i| t.received.get(i).copied());
-        let next = t.received.get(idx).copied();
+        // Locate insertion slot in sorted disjoint run table:
+        // all runs in `0..idx` have `run_start <= start_u32`, all in `idx..` have `run_start > start_u32`.
+        let idx = t.runs.partition_point(|(a, _)| *a <= start_u32);
+        let prev_bounds = idx.checked_sub(1).and_then(|i| {
+            t.runs
+                .get(i)
+                .map(|(a, buf)| (*a, a.saturating_add(buf.len() as u32)))
+        });
+        let next_start = t.runs.get(idx).map(|(a, _)| *a);
 
-        if let Some((pa, pb)) = prev {
+        if let Some((pa, pb)) = prev_bounds {
             if pa <= start_u32 && end_u32 <= pb {
-                let existing = t.payload.get(start..end).ok_or(BulkError::MalformedFrame)?;
+                let rel_start = (start_u32 - pa) as usize;
+                let rel_end = rel_start + len;
+                let existing = t
+                    .runs
+                    .get(idx - 1)
+                    .and_then(|(_, buf)| buf.get(rel_start..rel_end))
+                    .ok_or(BulkError::MalformedFrame)?;
                 return if existing == body {
                     Ok(None)
                 } else {
@@ -565,79 +703,112 @@ impl BulkReassembler {
                 return Err(BulkError::ConflictingChunk);
             }
         }
-        if let Some((na, _)) = next
+        if let Some(na) = next_start
             && na < end_u32
         {
             return Err(BulkError::ConflictingChunk);
         }
 
-        let touch_prev = prev.is_some_and(|(_, pb)| pb == start_u32);
-        let touch_next = next.is_some_and(|(na, _)| na == end_u32);
+        let touch_prev = prev_bounds.is_some_and(|(_, pb)| pb == start_u32);
+        let touch_next = next_start.is_some_and(|na| na == end_u32);
 
-        if !touch_prev && !touch_next {
-            if t.received.len() >= MAX_BULK_DISJOINT_RANGES {
-                return Err(BulkError::TooManyFragments);
-            }
-            if self.buffered
-                > self
-                    .config
-                    .max_total_buffered_bytes
-                    .saturating_sub(BULK_INTERVAL_OVERHEAD_BYTES)
-                || BULK_INTERVAL_OVERHEAD_BYTES > self.config.max_total_buffered_bytes
-            {
-                return Err(BulkError::BufferBudgetExceeded);
-            }
-            t.received
-                .try_reserve(1)
-                .map_err(|_| BulkError::BufferBudgetExceeded)?;
+        if !touch_prev && !touch_next && t.runs.len() >= MAX_BULK_DISJOINT_RANGES {
+            return Err(BulkError::TooManyFragments);
         }
 
-        let slot = t
-            .payload
-            .get_mut(start..end)
-            .ok_or(BulkError::MalformedFrame)?;
-        slot.copy_from_slice(body);
+        // Compute exact net budget change BEFORE allocating or mutating.
+        let added_overhead = if !touch_prev && !touch_next {
+            BULK_INTERVAL_OVERHEAD_BYTES
+        } else {
+            0
+        };
+        let freed_overhead = if touch_prev && touch_next {
+            BULK_INTERVAL_OVERHEAD_BYTES
+        } else {
+            0
+        };
+        let extra_cost = len
+            .checked_add(added_overhead)
+            .ok_or(BulkError::BufferBudgetExceeded)?;
+        let projected = self
+            .buffered
+            .saturating_sub(freed_overhead)
+            .checked_add(extra_cost)
+            .ok_or(BulkError::BufferBudgetExceeded)?;
+        if projected > self.config.max_total_buffered_bytes {
+            return Err(BulkError::BufferBudgetExceeded);
+        }
 
         match (touch_prev, touch_next) {
             (true, true) => {
-                let merged_end = next.map_or(end_u32, |(_, nb)| nb);
-                if let Some(prev_slot) = t.received.get_mut(idx - 1) {
-                    prev_slot.1 = merged_end;
+                let next_len = t.runs.get(idx).map_or(0, |(_, b)| b.len());
+                if let Some((_, prev_buf)) = t.runs.get_mut(idx - 1) {
+                    prev_buf
+                        .try_reserve(len.saturating_add(next_len))
+                        .map_err(|_| BulkError::BufferBudgetExceeded)?;
                 }
-                t.received.remove(idx);
-                self.buffered = self.buffered.saturating_sub(BULK_INTERVAL_OVERHEAD_BYTES);
+                let (_, next_buf) = t.runs.remove(idx);
+                if let Some((_, prev_buf)) = t.runs.get_mut(idx - 1) {
+                    prev_buf.extend_from_slice(body);
+                    prev_buf.extend_from_slice(&next_buf);
+                }
             }
             (true, false) => {
-                if let Some(prev_slot) = t.received.get_mut(idx - 1) {
-                    prev_slot.1 = end_u32;
+                if let Some((_, prev_buf)) = t.runs.get_mut(idx - 1) {
+                    prev_buf
+                        .try_reserve(len)
+                        .map_err(|_| BulkError::BufferBudgetExceeded)?;
+                    prev_buf.extend_from_slice(body);
                 }
             }
             (false, true) => {
-                if let Some(next_slot) = t.received.get_mut(idx) {
-                    next_slot.0 = start_u32;
+                let next_len = t.runs.get(idx).map_or(0, |(_, b)| b.len());
+                let mut merged = Vec::new();
+                merged
+                    .try_reserve(len.saturating_add(next_len))
+                    .map_err(|_| BulkError::BufferBudgetExceeded)?;
+                merged.extend_from_slice(body);
+                if let Some((slot_start, next_buf)) = t.runs.get_mut(idx) {
+                    merged.extend_from_slice(next_buf);
+                    *slot_start = start_u32;
+                    *next_buf = merged;
                 }
             }
             (false, false) => {
-                t.received.insert(idx, (start_u32, end_u32));
-                self.buffered = self.buffered.saturating_add(BULK_INTERVAL_OVERHEAD_BYTES);
+                let mut run = Vec::new();
+                run.try_reserve_exact(len)
+                    .map_err(|_| BulkError::BufferBudgetExceeded)?;
+                run.extend_from_slice(body);
+                t.runs
+                    .try_reserve(1)
+                    .map_err(|_| BulkError::BufferBudgetExceeded)?;
+                t.runs.insert(idx, (start_u32, run));
             }
         }
 
+        t.received_bytes += len;
         t.remaining -= len;
         t.last_progress = now.max(t.last_progress);
+        self.buffered = projected;
+
         if t.remaining != 0 {
             return Ok(None);
         }
 
-        let finished = self
+        let mut finished = self
             .active
             .remove(&transfer_id)
             .ok_or(BulkError::MalformedFrame)?;
         self.buffered = self.buffered.saturating_sub(finished.accounted_bytes());
         self.record_completed(transfer_id);
+        let completed_buf = finished
+            .runs
+            .pop()
+            .map(|(_, buf)| buf)
+            .ok_or(BulkError::MalformedFrame)?;
         Ok(Some(CompletedBulkTransfer {
             transfer_id,
-            payload: Payload::from(finished.payload),
+            payload: Payload::from(completed_buf),
         }))
     }
 
@@ -663,17 +834,17 @@ impl BulkReassembler {
         self.active.len()
     }
 
-    /// Total accounted memory (declared payload + fixed-width interval metadata) across all
-    /// unfinished transfers.
+    /// Total accounted memory (actually received payload bytes + fixed-width run metadata) across
+    /// all unfinished transfers.
     #[must_use]
     pub const fn buffered_bytes(&self) -> usize {
         self.buffered
     }
 
-    /// Sum of declared payload sizes across unfinished transfers, excluding interval metadata.
+    /// Sum of actually received payload bytes across unfinished transfers, excluding run metadata.
     #[must_use]
     pub fn payload_buffered_bytes(&self) -> usize {
-        self.active.values().map(|t| t.payload.len()).sum()
+        self.active.values().map(|t| t.received_bytes).sum()
     }
 }
 
@@ -688,6 +859,9 @@ pub struct BulkManagerConfig {
     pub max_outbound_transfers_per_peer: usize,
     /// Maximum cumulative outbound payload bytes queued per peer.
     pub max_outbound_bytes_per_peer: usize,
+    /// Global ceiling across ALL peers' unfinished inbound reassembly buffers (prevents
+    /// multi-peer cumulative RAM amplification).
+    pub max_global_inbound_bytes: usize,
     /// Base per-peer inbound reassembler ceilings (chunk ceiling refreshed from `PayloadLimits`).
     pub reassembler: BulkReassemblerConfig,
 }
@@ -699,22 +873,44 @@ impl Default for BulkManagerConfig {
             max_reassembled_bytes: 4 * 1024 * 1024,
             max_outbound_transfers_per_peer: 8,
             max_outbound_bytes_per_peer: 16 * 1024 * 1024,
+            max_global_inbound_bytes: 32 * 1024 * 1024,
             reassembler: BulkReassemblerConfig::default(),
         }
     }
 }
 
+/// Structured permanent send failure recorded by [`BulkTransferManager::drive_peer`] or
+/// [`BulkTransferManager::drive_all`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BulkDriveError {
+    /// Peer session whose outbound send failed.
+    pub session: SessionId,
+    /// Transfer ID at the head of that peer's queue (`0` for a standalone cancel frame).
+    pub transfer_id: u32,
+    /// Underlying non-`WouldBlock` transport error.
+    pub error: SendError,
+}
+
 /// Summary returned by [`BulkTransferManager::drive_peer`] and [`BulkTransferManager::drive_all`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct BulkDriveOutcome {
-    /// Chunk frames accepted by the transport.
+    /// Chunk or cancel frames accepted by the transport.
     pub frames_sent: usize,
     /// Complete outbound transfers finished in this drive pass.
     pub transfers_completed: usize,
     /// True if at least one peer paused on `SendError::WouldBlock`.
     pub hit_would_block: bool,
-    /// First non-`WouldBlock` send error encountered, if any.
-    pub fatal_error: Option<SendError>,
+    /// Per-peer permanent send errors encountered during this drive pass.
+    pub errors: Vec<BulkDriveError>,
+}
+
+impl BulkDriveOutcome {
+    /// Convenience accessor for the first non-`WouldBlock` error encountered, if any.
+    #[inline]
+    #[must_use]
+    pub fn first_error(&self) -> Option<&BulkDriveError> {
+        self.errors.first()
+    }
 }
 
 struct PeerBulkState {
@@ -722,6 +918,10 @@ struct PeerBulkState {
     next_transfer_id: u32,
     outbound: VecDeque<BulkChunkSender>,
     outbound_bytes: usize,
+    /// Pending wire cancel frames for partially-sent cancelled transfers.
+    pending_cancels: VecDeque<(u32, Payload)>,
+    /// Cached next outbound data frame (`Payload` refcount reused on `WouldBlock` retries).
+    staged_frame: Option<(u32, u16, Payload)>,
     reassembler: BulkReassembler,
 }
 
@@ -733,14 +933,14 @@ impl PeerBulkState {
     }
 }
 
-/// Multi-peer owned manager for outbound bulk chunking, dynamic MTU re-planning, backpressure
-/// resumption, and bounded inbound reassembly.
+/// Multi-peer owned manager for outbound bulk chunking, dynamic MTU re-planning, wire cancel
+/// signaling, zero-copy retry caching, and globally-bounded strictly-lazy inbound reassembly.
 ///
 /// Shares one [`Payload`] across multiple recipients in O(1) clone cost without heap copies.
 pub struct BulkTransferManager {
     config: BulkManagerConfig,
     peers: BTreeMap<SessionId, PeerBulkState>,
-    frame_scratch: Vec<u8>,
+    global_inbound_bytes: usize,
 }
 
 impl BulkTransferManager {
@@ -749,6 +949,7 @@ impl BulkTransferManager {
         if config.max_reassembled_bytes == 0
             || config.max_outbound_transfers_per_peer == 0
             || config.max_outbound_bytes_per_peer == 0
+            || config.max_global_inbound_bytes == 0
         {
             return Err(BulkError::InvalidConfig);
         }
@@ -757,7 +958,7 @@ impl BulkTransferManager {
         Ok(Self {
             config,
             peers: BTreeMap::new(),
-            frame_scratch: Vec::new(),
+            global_inbound_bytes: 0,
         })
     }
 
@@ -785,26 +986,55 @@ impl BulkTransferManager {
                 next_transfer_id: 1,
                 outbound: VecDeque::new(),
                 outbound_bytes: 0,
+                pending_cancels: VecDeque::new(),
+                staged_frame: None,
                 reassembler,
             },
         );
         Ok(())
     }
 
-    /// Applies updated [`PayloadLimits`] to both active outbound cursors and the peer's
-    /// inbound reassembler.
+    /// Atomically applies updated [`PayloadLimits`] to active outbound cursors while preserving
+    /// `preferred_bulk_chunk` and keeping the inbound reassembler ceiling monotonic high-water so
+    /// already-in-flight reliable chunks from before a TX shrink are never rejected.
+    ///
+    /// Stale updates (`limits.revision < current.revision`) are safely ignored as no-ops.
     pub fn on_payload_limits_changed(
         &mut self,
         session: SessionId,
         limits: PayloadLimits,
     ) -> Result<(), BulkError> {
         let peer = self.peers.get_mut(&session).ok_or(BulkError::UnknownPeer)?;
-        let chunk_limit = limits
-            .max_reliable_message
-            .saturating_sub(self.config.framing_overhead_bytes);
-        peer.reassembler.set_max_chunk_wire_bytes(chunk_limit)?;
-        for sender in &mut peer.outbound {
-            sender.set_max_chunk_wire_bytes(chunk_limit)?;
+        if limits.revision < peer.limits.revision {
+            return Ok(());
+        }
+        let mut sender_cfg =
+            BulkSenderConfig::from_payload_limits(limits, self.config.framing_overhead_bytes);
+        sender_cfg.max_reassembled_bytes = self.config.max_reassembled_bytes;
+        if sender_cfg.max_chunk_wire_bytes <= BULK_CHUNK_HEADER_BYTES {
+            return Err(BulkError::FrameTooSmall);
+        }
+
+        // Phase 1: Validate and compute all replanned layouts without mutating any state.
+        let mut plans = Vec::with_capacity(peer.outbound.len());
+        for sender in &peer.outbound {
+            plans.push(sender.plan_reconfigure(sender_cfg)?);
+        }
+        let rx_high_water = peer
+            .reassembler
+            .max_chunk_wire_bytes()
+            .max(sender_cfg.max_chunk_wire_bytes);
+
+        // Phase 2: Commit atomically.
+        peer.reassembler.set_max_chunk_wire_bytes(rx_high_water)?;
+        for (sender, layout) in peer.outbound.iter_mut().zip(plans) {
+            sender.commit_reconfigure(layout);
+        }
+        // Only invalidate cached staged frame if reliable framing limits actually changed.
+        if limits.max_reliable_message != peer.limits.max_reliable_message
+            || limits.preferred_bulk_chunk != peer.limits.preferred_bulk_chunk
+        {
+            peer.staged_frame = None;
         }
         peer.limits = limits;
         Ok(())
@@ -812,7 +1042,13 @@ impl BulkTransferManager {
 
     /// Removes all outbound and inbound transfer state for a disconnected peer.
     pub fn on_peer_disconnected(&mut self, session: SessionId) -> bool {
-        self.peers.remove(&session).is_some()
+        let Some(removed) = self.peers.remove(&session) else {
+            return false;
+        };
+        self.global_inbound_bytes = self
+            .global_inbound_bytes
+            .saturating_sub(removed.reassembler.buffered_bytes());
+        true
     }
 
     /// Queues an owned [`Payload`] for reliable bulk delivery to `session`, returning its
@@ -857,6 +1093,10 @@ impl BulkTransferManager {
     }
 
     /// Cancels a queued or partially sent outbound transfer, returning whether it existed.
+    ///
+    /// If at least one chunk was already transmitted to the peer, a lightweight 18-byte cancel
+    /// control frame (`FLAG_CANCEL`) is queued for emission on the next drive pass so the remote
+    /// receiver frees partial reassembly buffers immediately instead of waiting for `stall_timeout_us`.
     pub fn cancel_outbound(&mut self, session: SessionId, transfer_id: u32) -> bool {
         let Some(peer) = self.peers.get_mut(&session) else {
             return false;
@@ -870,42 +1110,112 @@ impl BulkTransferManager {
         };
         if let Some(removed) = peer.outbound.remove(pos) {
             peer.outbound_bytes = peer.outbound_bytes.saturating_sub(removed.total_bytes());
+            if peer
+                .staged_frame
+                .as_ref()
+                .is_some_and(|(id, _, _)| *id == transfer_id)
+            {
+                peer.staged_frame = None;
+            }
+            if removed.chunks_sent() > 0 {
+                peer.pending_cancels
+                    .push_back((transfer_id, encode_bulk_cancel_frame(transfer_id, None)));
+            }
             return true;
         }
         false
     }
 
-    /// Drives up to `max_frames` queued outbound frames for `session`.
+    /// Cancels an active inbound transfer for `session`, returning whether it existed.
+    pub fn cancel_inbound(&mut self, session: SessionId, transfer_id: u32) -> bool {
+        let Some(peer) = self.peers.get_mut(&session) else {
+            return false;
+        };
+        let before = peer.reassembler.buffered_bytes();
+        let existed = peer.reassembler.cancel_transfer(transfer_id);
+        let after = peer.reassembler.buffered_bytes();
+        self.global_inbound_bytes = self
+            .global_inbound_bytes
+            .saturating_sub(before.saturating_sub(after));
+        existed
+    }
+
+    /// Drives up to `max_frames` queued outbound frames for `session`, handing the callback an
+    /// owned [`Payload`] (cached across `SendError::WouldBlock` retries with zero re-encoding).
     ///
-    /// Stops cleanly on `SendError::WouldBlock` without advancing the cursor so the next tick
-    /// retries the exact same chunk.
+    /// Returns `Err(BulkError::UnknownPeer)` if `session` is not registered.
     pub fn drive_peer(
         &mut self,
         session: SessionId,
         max_frames: usize,
-        mut send_frame: impl FnMut(&[u8]) -> Result<(), SendError>,
-    ) -> BulkDriveOutcome {
+        mut send_frame: impl FnMut(Payload) -> Result<(), SendError>,
+    ) -> Result<BulkDriveOutcome, BulkError> {
+        let peer = self.peers.get_mut(&session).ok_or(BulkError::UnknownPeer)?;
         let mut out = BulkDriveOutcome::default();
         if max_frames == 0 {
-            return out;
+            return Ok(out);
         }
-        let Some(peer) = self.peers.get_mut(&session) else {
-            return out;
-        };
-        let mut scratch = core::mem::take(&mut self.frame_scratch);
+
+        // Prioritize lightweight cancel frames so remote peers free memory before new data arrives.
+        while out.frames_sent < max_frames {
+            let Some((cancel_id, cancel_frame)) = peer.pending_cancels.front().cloned() else {
+                break;
+            };
+            match send_frame(cancel_frame) {
+                Ok(()) => {
+                    let _ = peer.pending_cancels.pop_front();
+                    out.frames_sent += 1;
+                }
+                Err(SendError::WouldBlock) => {
+                    out.hit_would_block = true;
+                    return Ok(out);
+                }
+                Err(error) => {
+                    out.errors.push(BulkDriveError {
+                        session,
+                        transfer_id: cancel_id,
+                        error,
+                    });
+                    return Ok(out);
+                }
+            }
+        }
+
         while out.frames_sent < max_frames {
             let Some(front) = peer.outbound.front_mut() else {
                 break;
             };
-            if !front.peek_next_frame(&mut scratch) {
+            if front.is_finished() {
                 if let Some(done) = peer.outbound.pop_front() {
                     peer.outbound_bytes = peer.outbound_bytes.saturating_sub(done.total_bytes());
+                    peer.staged_frame = None;
                     out.transfers_completed += 1;
                 }
                 continue;
             }
-            match send_frame(&scratch) {
+            let transfer_id = front.transfer_id();
+            let chunk_index = front.chunks_sent();
+            let cached_matches = peer
+                .staged_frame
+                .as_ref()
+                .is_some_and(|(id, idx, _)| *id == transfer_id && *idx == chunk_index);
+            if !cached_matches {
+                let Some(built) = front.peek_next_frame_payload(None) else {
+                    if let Some(done) = peer.outbound.pop_front() {
+                        peer.outbound_bytes =
+                            peer.outbound_bytes.saturating_sub(done.total_bytes());
+                        out.transfers_completed += 1;
+                    }
+                    continue;
+                };
+                peer.staged_frame = Some((transfer_id, chunk_index, built));
+            }
+            let Some((_, _, frame)) = peer.staged_frame.as_ref() else {
+                break;
+            };
+            match send_frame(frame.clone()) {
                 Ok(()) => {
+                    peer.staged_frame = None;
                     let _ = front.advance();
                     out.frames_sent += 1;
                     if front.is_finished()
@@ -920,42 +1230,45 @@ impl BulkTransferManager {
                     out.hit_would_block = true;
                     break;
                 }
-                Err(err) => {
-                    out.fatal_error = Some(err);
+                Err(error) => {
+                    out.errors.push(BulkDriveError {
+                        session,
+                        transfer_id,
+                        error,
+                    });
                     break;
                 }
             }
         }
-        self.frame_scratch = scratch;
-        out
+        Ok(out)
     }
 
     /// Drives up to `max_frames_per_peer` outbound frames across all registered peers.
     pub fn drive_all(
         &mut self,
         max_frames_per_peer: usize,
-        mut send_frame: impl FnMut(SessionId, &[u8]) -> Result<(), SendError>,
+        mut send_frame: impl FnMut(SessionId, Payload) -> Result<(), SendError>,
     ) -> BulkDriveOutcome {
         let sessions: Vec<SessionId> = self.peers.keys().copied().collect();
         let mut combined = BulkDriveOutcome::default();
         for session in sessions {
-            let res = self.drive_peer(session, max_frames_per_peer, |frame| {
+            let Ok(res) = self.drive_peer(session, max_frames_per_peer, |frame| {
                 send_frame(session, frame)
-            });
+            }) else {
+                continue;
+            };
             combined.frames_sent = combined.frames_sent.saturating_add(res.frames_sent);
             combined.transfers_completed = combined
                 .transfers_completed
                 .saturating_add(res.transfers_completed);
             combined.hit_would_block |= res.hit_would_block;
-            if combined.fatal_error.is_none() {
-                combined.fatal_error = res.fatal_error;
-            }
+            combined.errors.extend(res.errors);
         }
         combined
     }
 
-    /// Ingests an inbound chunk frame from `session`, returning the completed payload once all
-    /// byte ranges have arrived.
+    /// Ingests an inbound chunk or cancel frame from `session`, enforcing both per-peer and global
+    /// inbound memory caps, and returns the completed payload once all byte ranges have arrived.
     pub fn ingest_frame(
         &mut self,
         session: SessionId,
@@ -963,15 +1276,32 @@ impl BulkTransferManager {
         now: Timestamp,
     ) -> Result<Option<CompletedBulkTransfer>, BulkError> {
         let peer = self.peers.get_mut(&session).ok_or(BulkError::UnknownPeer)?;
-        peer.reassembler.ingest(frame, now)
+        let before = peer.reassembler.buffered_bytes();
+        // Temporarily tighten this peer's cap to respect the remaining global budget.
+        let other_peers_bytes = self.global_inbound_bytes.saturating_sub(before);
+        let global_headroom = self
+            .config
+            .max_global_inbound_bytes
+            .saturating_sub(other_peers_bytes);
+        let saved_cap = peer.reassembler.config.max_total_buffered_bytes;
+        peer.reassembler.config.max_total_buffered_bytes = saved_cap.min(global_headroom);
+        let result = peer.reassembler.ingest(frame, now);
+        peer.reassembler.config.max_total_buffered_bytes = saved_cap;
+        let after = peer.reassembler.buffered_bytes();
+        self.global_inbound_bytes = other_peers_bytes.saturating_add(after);
+        result
     }
 
-    /// Evicts stalled inbound transfers across all registered peers.
+    /// Evicts stalled or max-lifetime-expired inbound transfers across all registered peers.
     pub fn evict_stalled(&mut self, now: Timestamp) -> usize {
-        self.peers
-            .values_mut()
-            .map(|p| p.reassembler.evict_stalled(now))
-            .sum()
+        let mut evicted = 0usize;
+        let mut total_bytes = 0usize;
+        for peer in self.peers.values_mut() {
+            evicted = evicted.saturating_add(peer.reassembler.evict_stalled(now));
+            total_bytes = total_bytes.saturating_add(peer.reassembler.buffered_bytes());
+        }
+        self.global_inbound_bytes = total_bytes;
+        evicted
     }
 
     /// Number of registered peers.
@@ -1000,11 +1330,17 @@ impl BulkTransferManager {
             .map_or(0, |p| p.reassembler.active_transfers())
     }
 
-    /// Total accounted inbound memory (payload + interval metadata) for `session`.
+    /// Total accounted inbound memory (actually received payload + run metadata) for `session`.
     #[must_use]
     pub fn buffered_inbound_bytes(&self, session: SessionId) -> usize {
         self.peers
             .get(&session)
             .map_or(0, |p| p.reassembler.buffered_bytes())
+    }
+
+    /// Total accounted inbound memory across ALL registered peers.
+    #[must_use]
+    pub const fn global_buffered_inbound_bytes(&self) -> usize {
+        self.global_inbound_bytes
     }
 }

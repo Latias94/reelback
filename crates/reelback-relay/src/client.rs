@@ -193,8 +193,8 @@ pub enum RelayClientEvent {
         teleport_epoch: u32,
         /// World position in meters.
         position_m: [f32; 3],
-        /// Application data.
-        payload: Vec<u8>,
+        /// Application data (zero-copy refcounted `Payload`).
+        payload: reelback_core::Payload,
     },
     /// A collaborator requests a pull from the owner.
     CollaboratorPullReceived {
@@ -252,9 +252,10 @@ impl<D: ClientTransport> RelayClient<D> {
         self.driver.telemetry(now)
     }
 
-    /// Forwards page/window visibility transitions to the underlying [`ClientTransport`].
-    pub fn notify_visibility(&mut self, visible: bool) {
-        self.driver.notify_visibility(visible);
+    /// Forwards page/window visibility transitions at monotonic host time `now` to the underlying
+    /// [`ClientTransport`].
+    pub fn notify_visibility(&mut self, visible: bool, now: Timestamp) {
+        self.driver.notify_visibility(visible, now);
     }
 
     /// Consumes any pending transport-level hard-resync request.
@@ -316,6 +317,13 @@ impl<D: ClientTransport> RelayClient<D> {
     /// Latest authorized teleport counter, initially zero.
     pub fn teleport_epoch(&self, entity: EntityKey) -> u32 {
         self.current(entity).map_or(0, |e| e.teleport_epoch)
+    }
+
+    /// Read-only access to the underlying transport.
+    #[inline]
+    #[must_use]
+    pub const fn driver(&self) -> &D {
+        &self.driver
     }
 
     /// Access to the underlying transport for connection management.
@@ -430,9 +438,6 @@ impl<D: ClientTransport> RelayClient<D> {
             position_m,
             payload.as_ref(),
         )?;
-        if !self.is_connected() {
-            return Err(RelayError::Send(SendError::NotConnected));
-        }
         self.driver
             .try_send(OutboundMessage::fast_input(bytes, None), self.frame_time)
             .map_err(|r| RelayError::Send(r.error))?;

@@ -40,8 +40,8 @@ fn exercise_client_unqualified<C: ClientTransport>(client: &mut C, now: Timestam
     let _ = client.telemetry(now);
     let _ = client.try_send(OutboundMessage::fast_input(vec![1], None), now);
     client.flush(now);
-    client.notify_visibility(false);
-    client.notify_visibility(true);
+    client.notify_visibility(false, now);
+    client.notify_visibility(true, now);
     let _ = client.take_resync_needed();
     client.disconnect(DisconnectReason::LocalClose(0));
 }
@@ -63,7 +63,7 @@ fn prelude_zero_e0034_ambiguity_across_all_client_and_server_drivers() {
     let _ = mem_cli.telemetry(now);
     let _ = mem_cli.try_send(OutboundMessage::fast_input(vec![1], None), now);
     mem_cli.flush(now);
-    mem_cli.notify_visibility(true);
+    mem_cli.notify_visibility(true, now);
     assert!(!mem_cli.take_resync_needed());
     mem_cli.disconnect(DisconnectReason::LocalClose(0));
 
@@ -80,7 +80,7 @@ fn prelude_zero_e0034_ambiguity_across_all_client_and_server_drivers() {
     let _ = fb.telemetry(now);
     let _ = fb.try_send(OutboundMessage::fast_input(vec![1], None), now);
     fb.flush(now);
-    fb.notify_visibility(false);
+    fb.notify_visibility(false, now);
     let _ = fb.take_resync_needed();
     fb.disconnect(DisconnectReason::LocalClose(0));
 
@@ -208,7 +208,7 @@ fn prelude_zero_e0034_ambiguity_across_all_client_and_server_drivers() {
     let _ = wt_web.telemetry(now);
     let _ = wt_web.try_send(OutboundMessage::fast_input(vec![1], None), now);
     wt_web.flush(now);
-    wt_web.notify_visibility(false);
+    wt_web.notify_visibility(false, now);
     let _ = wt_web.take_resync_needed();
     wt_web.disconnect(DisconnectReason::LocalClose(0));
 
@@ -223,7 +223,7 @@ fn prelude_zero_e0034_ambiguity_across_all_client_and_server_drivers() {
     let _ = ws_web.telemetry(now);
     let _ = ws_web.try_send(OutboundMessage::fast_input(vec![1], None), now);
     ws_web.flush(now);
-    ws_web.notify_visibility(false);
+    ws_web.notify_visibility(false, now);
     let _ = ws_web.take_resync_needed();
     ws_web.disconnect(DisconnectReason::LocalClose(0));
 }
@@ -320,11 +320,11 @@ fn sixty_four_peer_zero_copy_payload_fanout_and_bulk_broadcast() {
         let t = now.saturating_add_micros(round * 1000);
         let outcome = mgr.drive_all(4, |sid, frame| {
             server
-                .try_send(sid, OutboundMessage::reliable_bulk(frame.to_vec()), t)
+                .try_send(sid, OutboundMessage::reliable_bulk(frame), t)
                 .map_err(|r| r.error)
         });
         total_transfers_done += outcome.transfers_completed;
-        assert_eq!(outcome.fatal_error, None);
+        assert!(outcome.errors.is_empty());
         for (idx, c) in clients.iter_mut().enumerate() {
             c_evs.clear();
             let _ = c.poll_client(t, &mut c_evs, PollBudget::default());
@@ -688,17 +688,13 @@ fn browser_visibility_resync_passthrough_through_client_room_and_fallback() {
         assert!(room.is_connected());
         assert!(!room.take_resync_needed());
 
-        // Hide tab via `ClientRoom::notify_visibility(false)`, advance past 1s threshold, resume!
-        room.notify_visibility(false);
-        let _ = room.poll(
-            t0.saturating_add_micros(1_500_000),
-            PollBudget::default(),
-            &mut events,
-        );
-        room.notify_visibility(true);
+        // Real browser background-tab pause: hide at t0, do NOT call room.poll while hidden
+        // (simulating suspended rAF), then return visible 1.5s later!
+        room.notify_visibility(false, t0);
+        room.notify_visibility(true, t0.saturating_add_micros(1_500_000));
         assert!(
             room.take_resync_needed(),
-            "ClientRoom -> FallbackTransportDriver -> BrowserCore (is_ws={is_ws}) must propagate resync"
+            "ClientRoom -> FallbackTransportDriver -> BrowserCore (is_ws={is_ws}) must propagate resync even with zero polls while hidden"
         );
         assert!(!room.take_resync_needed());
     }

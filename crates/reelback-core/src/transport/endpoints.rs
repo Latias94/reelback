@@ -95,8 +95,8 @@ pub trait ClientTransport {
     fn flush(&mut self, now: Timestamp);
     /// Initiate session teardown.
     fn disconnect(&mut self, reason: DisconnectReason);
-    /// Notify the transport of page visibility changes.
-    fn notify_visibility(&mut self, _visible: bool) {}
+    /// Notify the transport of page visibility changes at monotonic host time `now`.
+    fn notify_visibility(&mut self, _visible: bool, _now: Timestamp) {}
     /// Consume a pending resynchronization request.
     fn take_resync_needed(&mut self) -> bool {
         false
@@ -133,8 +133,8 @@ impl<T: ClientTransport + ?Sized> ClientTransport for Box<T> {
     fn disconnect(&mut self, reason: DisconnectReason) {
         ClientTransport::disconnect(&mut **self, reason)
     }
-    fn notify_visibility(&mut self, visible: bool) {
-        ClientTransport::notify_visibility(&mut **self, visible)
+    fn notify_visibility(&mut self, visible: bool, now: Timestamp) {
+        ClientTransport::notify_visibility(&mut **self, visible, now)
     }
     fn take_resync_needed(&mut self) -> bool {
         ClientTransport::take_resync_needed(&mut **self)
@@ -143,6 +143,22 @@ impl<T: ClientTransport + ?Sized> ClientTransport for Box<T> {
 /// Opaque handle for a pending server authentication decision.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct PendingAuthId(pub u64);
+
+impl PendingAuthId {
+    /// Encodes a generational [`SessionId`] into a unique [`PendingAuthId`].
+    #[inline]
+    #[must_use]
+    pub const fn from_session(session: SessionId) -> Self {
+        Self((session.generation as u64) << 32 | (session.index as u64))
+    }
+
+    /// Decodes a [`PendingAuthId`] previously built with [`Self::from_session`].
+    #[inline]
+    #[must_use]
+    pub const fn to_session(self) -> SessionId {
+        SessionId::new(self.0 as u32, (self.0 >> 32) as u32)
+    }
+}
 /// Authentication payload awaiting host review.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PendingAuthRequest {
@@ -197,13 +213,23 @@ impl<D: TransportDriver> ClientTransport for SingleSessionClient<D> {
         events: &mut Vec<ClientTransportEvent>,
         budget: PollBudget,
     ) -> PollOutcome {
-        let outcome = self.driver.poll(now, &mut self.scratch, budget);
-        events.extend(
-            self.scratch
-                .drain(..)
-                .filter(|e| e.session_id() == self.session)
-                .map(ClientTransportEvent::from),
-        );
+        let mut outcome = self.driver.poll(now, &mut self.scratch, budget);
+        let mut emitted_ours = 0usize;
+        let mut dropped_foreign = 0usize;
+        for ev in self.scratch.drain(..) {
+            if ev.session_id() == self.session {
+                events.push(ClientTransportEvent::from(ev));
+                emitted_ours += 1;
+            } else {
+                dropped_foreign += 1;
+            }
+        }
+        // Do not leak sibling-session backpressure or blocked-event byte floors when only
+        // discarded foreign events occupied the underlying driver's budget.
+        if dropped_foreign > 0 && emitted_ours == 0 {
+            outcome.has_pending_work = false;
+            outcome.blocked_event_min_bytes = None;
+        }
         outcome
     }
     fn try_send(
@@ -263,9 +289,23 @@ impl<C> ClientAsDriver<C> {
     pub const fn inner(&self) -> &C {
         &self.client
     }
-    /// Access client-specific controls.
+    /// Access client-specific Sans-IO pumps (such as `receive_datagram`, `drain_outbound`, or
+    /// `push_worker_event`).
+    ///
+    /// Callers must continue polling exclusively through [`TransportDriver::poll`] on the adapter
+    /// so generational [`SessionId`] transitions remain synchronized.
     pub fn inner_mut(&mut self) -> &mut C {
         &mut self.client
+    }
+}
+impl<C: ClientTransport> ClientAsDriver<C> {
+    /// Forwards page/window visibility transitions to the adapted [`ClientTransport`].
+    pub fn notify_visibility(&mut self, visible: bool, now: Timestamp) {
+        self.client.notify_visibility(visible, now);
+    }
+    /// Consumes a pending transport-level hard-resync request from the adapted [`ClientTransport`].
+    pub fn take_resync_needed(&mut self) -> bool {
+        self.client.take_resync_needed()
     }
 }
 impl<C: ClientTransport> TransportDriver for ClientAsDriver<C> {

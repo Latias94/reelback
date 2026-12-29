@@ -1317,10 +1317,10 @@ fn browser_clients_track_visibility_and_worker_goodput() {
     fn exercise<const WS: bool>(mut core: reelback_webtransport_web::state::BrowserCore<WS>) {
         let start = Timestamp::from_micros(9_000_000);
         let client: &mut dyn ClientTransport = &mut core;
-        client.notify_visibility(false);
+        client.notify_visibility(false, start);
         let mut events = Vec::new();
         let _ = client.poll_client(start, &mut events, PollBudget::default());
-        client.notify_visibility(true);
+        client.notify_visibility(true, start);
         assert!(!client.take_resync_needed());
         core.push_worker_event(ws_connected(), start);
         for rtt_us in [16_000, 32_000] {
@@ -1351,13 +1351,9 @@ fn browser_clients_track_visibility_and_worker_goodput() {
         assert_eq!(t.queue_delay_us, Some(2000));
         assert_eq!(t.estimated_bandwidth_bps, Some(8000));
         assert_eq!(t.acked_bandwidth_bps, Some(8000));
-        client.notify_visibility(false);
-        let _ = client.poll_client(
-            now.saturating_add_micros(1_500_000),
-            &mut events,
-            PollBudget::default(),
-        );
-        client.notify_visibility(true);
+        // Real browser pause: hide, DO NOT call poll while hidden, then return 1.5s later!
+        client.notify_visibility(false, now);
+        client.notify_visibility(true, now.saturating_add_micros(1_500_000));
         assert!(client.take_resync_needed());
         assert!(!client.take_resync_needed());
     }

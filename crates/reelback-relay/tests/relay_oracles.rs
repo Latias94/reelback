@@ -234,7 +234,7 @@ fn mode_c_relay_single_owner_kinematic_sentinel_clamped_pulls_and_atomic_failove
             authority_epoch: 2,
             teleport_epoch: 0,
             position_m: [500.0, 0.0, 0.0],
-            payload: vec![1, 2, 3],
+            payload: vec![1, 2, 3].into(),
         },
     );
     step_all(
@@ -278,7 +278,7 @@ fn mode_c_relay_single_owner_kinematic_sentinel_clamped_pulls_and_atomic_failove
             authority_epoch: 2,
             teleport_epoch: 1,
             position_m: [500.0, 0.0, 0.0],
-            payload: vec![9, 8, 7],
+            payload: vec![9, 8, 7].into(),
         },
     );
     step_all(
@@ -362,7 +362,7 @@ fn mode_c_relay_single_owner_kinematic_sentinel_clamped_pulls_and_atomic_failove
             authority_epoch: 2,
             teleport_epoch: 1,
             position_m: [500.1, 0.0, 0.0],
-            payload: vec![4],
+            payload: vec![4].into(),
         },
     );
     step_all(
@@ -410,7 +410,7 @@ fn mode_c_relay_single_owner_kinematic_sentinel_clamped_pulls_and_atomic_failove
             authority_epoch: 2,
             teleport_epoch: 1,
             position_m: [500.2, 0.0, 0.0],
-            payload: vec![5],
+            payload: vec![5].into(),
         },
     );
     step_all(
@@ -470,7 +470,7 @@ fn mode_c_relay_single_owner_kinematic_sentinel_clamped_pulls_and_atomic_failove
             authority_epoch: 2,
             teleport_epoch: 0,
             position_m: [500.2, 0.0, 0.0],
-            payload: vec![6],
+            payload: vec![6].into(),
         },
     );
     step_all(
@@ -511,7 +511,7 @@ fn mode_c_relay_single_owner_kinematic_sentinel_clamped_pulls_and_atomic_failove
             authority_epoch: 2,
             teleport_epoch: 1,
             position_m: [500.2, 0.0, 0.0],
-            payload: vec![7],
+            payload: vec![7].into(),
         },
     );
     // Two same-tick steps of 0.24 m each exceed the 0.25 m slack.
@@ -524,7 +524,7 @@ fn mode_c_relay_single_owner_kinematic_sentinel_clamped_pulls_and_atomic_failove
             authority_epoch: 2,
             teleport_epoch: 1,
             position_m: [500.44, 0.0, 0.0],
-            payload: vec![8],
+            payload: vec![8].into(),
         },
     );
     send_msg(
@@ -536,7 +536,7 @@ fn mode_c_relay_single_owner_kinematic_sentinel_clamped_pulls_and_atomic_failove
             authority_epoch: 2,
             teleport_epoch: 1,
             position_m: [500.68, 0.0, 0.0],
-            payload: vec![9],
+            payload: vec![9].into(),
         },
     );
     step_all(
@@ -953,7 +953,7 @@ mod scripted {
             state_seq,
             teleport_epoch: 0,
             position_m: [0.0; 3],
-            payload: bytes.to_vec(),
+            payload: bytes.to_vec().into(),
         }
     }
 
@@ -1000,7 +1000,7 @@ mod scripted {
                 state_seq: 99,
                 teleport_epoch: 1,
                 position_m: [100.0, 0.0, 0.0],
-                payload: b"saved".to_vec(),
+                payload: b"saved".to_vec().into(),
             },
         );
         let _ = d.poll_relay(&mut relay, 1);
@@ -1080,7 +1080,7 @@ mod scripted {
                 state_seq: 1,
                 teleport_epoch: 1,
                 position_m: [500.0; 3],
-                payload: vec![],
+                payload: vec![].into(),
             },
         );
         page(&mut relay, &mut d, 81, 64);
@@ -1205,7 +1205,7 @@ mod scripted {
                     state_seq: u32::MAX - 1,
                     teleport_epoch: 0,
                     position_m: [0.0; 3],
-                    payload: vec![],
+                    payload: vec![].into(),
                 }),
             },
         );
@@ -1288,7 +1288,7 @@ mod scripted {
             state_seq: u32::MAX,
             teleport_epoch: 3,
             position_m: [1.0; 3],
-            payload: vec![42; 1024],
+            payload: vec![42; 1024].into(),
         };
         let snapshot = |latest_state| RelayWireMessage::EntitySnapshot {
             binding,
@@ -1773,7 +1773,7 @@ mod scripted {
                     state_seq: 2,
                     teleport_epoch: 3,
                     position_m: [500.0, n as f32, 1.0],
-                    payload: b"resting".to_vec(),
+                    payload: b"resting".to_vec().into(),
                 },
             );
             d.enqueue(1, auth);
@@ -1922,7 +1922,7 @@ mod scripted {
                         state_seq: 2,
                         teleport_epoch: 2,
                         position_m: [500.0, 1.0, 2.0],
-                        payload: b"stationary".to_vec(),
+                        payload: b"stationary".to_vec().into(),
                     },
                 );
                 jumped = true;
@@ -2441,7 +2441,7 @@ mod scripted {
             state_seq: seq,
             teleport_epoch: 0,
             position_m: [f32::from(x), 0.0, 0.0],
-            payload: vec![x],
+            payload: vec![x].into(),
         }
     }
 
@@ -2723,7 +2723,7 @@ mod scripted {
                 state_seq: 5,
                 teleport_epoch: 0,
                 position_m: [1.0, 0.0, 0.0],
-                payload: b"old-incarnation".to_vec(),
+                payload: b"old-incarnation".to_vec().into(),
             };
             {
                 let driver = client.driver_mut();
@@ -2771,7 +2771,7 @@ mod scripted {
                 state_seq: 1,
                 teleport_epoch: 0,
                 position_m: [99.0, 0.0, 0.0],
-                payload: b"new-incarnation".to_vec(),
+                payload: b"new-incarnation".to_vec().into(),
             };
             let snapshot_state = match variant {
                 0 => Some(replacement_sample.clone()),
@@ -3140,7 +3140,7 @@ mod scripted {
                 state_seq,
                 teleport_epoch: 1,
                 position_m: [42.0, 0.0, 0.0],
-                payload: vec![42],
+                payload: vec![42].into(),
             }),
         };
         let driver = client.driver_mut();
@@ -3344,7 +3344,7 @@ mod scripted {
             state_seq: seq,
             teleport_epoch,
             position_m: [0.0; 3],
-            payload: seq.to_le_bytes().to_vec(),
+            payload: seq.to_le_bytes().to_vec().into(),
         }
     }
 

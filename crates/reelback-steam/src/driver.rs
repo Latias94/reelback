@@ -530,6 +530,7 @@ impl<B: GnsSocketBackend> GnsTransportDriver<B> {
                     | DisconnectReason::RemoteClose(c)
                     | DisconnectReason::AuthRejected(c)
                     | DisconnectReason::TransportFault(c) => c,
+                    DisconnectReason::ServerFull => 503,
                     DisconnectReason::TimedOut => 0,
                 };
                 if linger {

@@ -255,7 +255,7 @@ pub fn run_mode_c_seed(seed: u64, ticks: u64, profile: LinkProfile, trigger_fail
                                 state_seq: t as u32,
                                 teleport_epoch: ent_tp_epoch,
                                 position_m: [pos[0] + 500.0, pos[1], pos[2]],
-                                payload: vec![0xDE, 0xAD],
+                                payload: vec![0xDE, 0xAD].into(),
                             },
                         );
                         speedhack_sent = true;
@@ -270,7 +270,7 @@ pub fn run_mode_c_seed(seed: u64, ticks: u64, profile: LinkProfile, trigger_fail
                                 state_seq: t as u32,
                                 teleport_epoch: ent_tp_epoch,
                                 position_m: *pos,
-                                payload: vec![(t & 0xFF) as u8; 16],
+                                payload: vec![(t & 0xFF) as u8; 16].into(),
                             },
                         );
                     }

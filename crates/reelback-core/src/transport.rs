@@ -518,12 +518,27 @@ pub enum DisconnectReason {
     LocalClose(u16),
     /// Peer initiated close.
     RemoteClose(u16),
-    /// Handshake or authentication rejected.
+    /// Handshake or authentication rejected (permanent credential/identity failure).
     AuthRejected(u16),
+    /// Server rejected admission due to temporary session capacity exhaustion (retryable).
+    ServerFull,
     /// Idle or keepalive timeout.
     TimedOut,
     /// Underlying protocol or I/O error.
     TransportFault(u16),
+}
+
+impl DisconnectReason {
+    /// Returns `true` when automatic fallback/reconnect may safely try another candidate or retry
+    /// after backoff, and `false` for permanent local cancellations or authentication rejections.
+    #[inline]
+    #[must_use]
+    pub const fn is_retryable(self) -> bool {
+        matches!(
+            self,
+            Self::ServerFull | Self::TimedOut | Self::TransportFault(_) | Self::RemoteClose(_)
+        )
+    }
 }
 
 /// Polling budget bounding per-frame event processing work.
@@ -1041,6 +1056,8 @@ impl<D: TransportDriver + 'static> TypedDriver for D {
 }
 struct DriverSlot {
     generation: u32,
+    is_client: bool,
+    close_client: Option<fn(&mut dyn TypedDriver, DisconnectReason)>,
     driver: Option<Box<dyn TypedDriver>>,
 }
 /// Multiplexes heterogeneous [`TransportDriver`] instances (e.g., Memory + WebTransport + Steam)
@@ -1089,12 +1106,16 @@ impl TransportMux {
             && let Some(slot) = self.drivers.get_mut(slot_idx)
         {
             slot.generation = slot.generation.wrapping_add(1).max(1);
+            slot.is_client = false;
+            slot.close_client = None;
             slot.driver = Some(boxed);
             (slot_idx, slot.generation)
         } else {
             let index = self.drivers.len();
             self.drivers.push(DriverSlot {
                 generation: 1,
+                is_client: false,
+                close_client: None,
                 driver: Some(boxed),
             });
             (index, 1)
@@ -1111,17 +1132,37 @@ impl TransportMux {
         }
     }
 
-    /// Mounts a single-session [`ClientTransport`] into this multiplexer via [`ClientAsDriver`].
+    /// Mounts a single-session [`ClientTransport`] into this multiplexer via [`ClientAsDriver`],
+    /// automatically registering its initial outbound route so pre-connect failures and early
+    /// `unmount()` calls are never lost.
     pub fn mount_client<C: ClientTransport + 'static>(
         &mut self,
         client: C,
     ) -> DriverKey<ClientAsDriver<C>> {
-        self.mount(ClientAsDriver::new(client))
+        fn close_adapted_client<C: ClientTransport + 'static>(
+            drv: &mut dyn TypedDriver,
+            reason: DisconnectReason,
+        ) {
+            if let Some(adapted) = drv.as_any_mut().downcast_mut::<ClientAsDriver<C>>() {
+                let current = adapted.session_id();
+                adapted.disconnect(current, reason);
+            }
+        }
+        let adapted = ClientAsDriver::new(client);
+        let initial_local = adapted.session_id();
+        let key = self.mount(adapted);
+        if let Some(slot) = self.drivers.get_mut(key.index) {
+            slot.is_client = true;
+            slot.close_client = Some(close_adapted_client::<C>);
+        }
+        let _ = self.get_or_bind_route(key.index, key.generation, initial_local);
+        key
     }
 
-    /// Unmounts a previously mounted driver, disconnects every live session belonging to it,
-    /// appends synthetic [`TransportEvent::Disconnected`] notifications to `disconnects`, and
-    /// returns the concrete driver instance. Returns `None` for a foreign, stale, or wrong-type key.
+    /// Unmounts a previously mounted driver, disconnects every live or dialing session belonging
+    /// to it, appends synthetic [`TransportEvent::Disconnected`] notifications to `disconnects`,
+    /// and returns the concrete driver instance. Returns `None` for a foreign, stale, or
+    /// wrong-type key.
     pub fn unmount<D: TransportDriver + 'static>(
         &mut self,
         key: DriverKey<D>,
@@ -1149,6 +1190,8 @@ impl TransportMux {
         }
         let slot = self.drivers.get_mut(key.index)?;
         let mut boxed = slot.driver.take()?;
+        let close_client = slot.close_client.take();
+        slot.is_client = false;
         self.active_driver_count = self.active_driver_count.saturating_sub(1);
         self.free_slots.push(key.index);
         for (local_session, mux_id) in removed_sessions {
@@ -1159,6 +1202,11 @@ impl TransportMux {
                 session: mux_id,
                 reason,
             });
+        }
+        // Also close any unpublished or reconnecting client session that had not yet bound a
+        // route in `reverse` (e.g. second reconnect generation before `Connected`).
+        if let Some(close_fn) = close_client {
+            close_fn(boxed.as_mut(), reason);
         }
         boxed.into_any().downcast::<D>().ok().map(|d| *d)
     }
@@ -1232,22 +1280,21 @@ impl TransportMux {
         let mut tracker = PollBudgetTracker::new(budget);
         let mut scratch = core::mem::take(&mut self.poll_scratch);
         let start = self.poll_cursor % slot_count;
-        let mut next_cursor = (start + 1) % slot_count;
+        let mut next_cursor: Option<usize> = None;
 
+        // Always poll every active driver (even once `remaining.max_events == 0`) so internal
+        // timers, sockets, keepalives, and `next_wakeup` deadlines keep advancing without false
+        // `has_pending_work` spin-loops on idle drivers.
         for offset in 0..slot_count {
             let driver_idx = (start + offset) % slot_count;
             let Some(slot) = self.drivers.get_mut(driver_idx) else {
                 continue;
             };
             let driver_generation = slot.generation;
+            let is_client = slot.is_client;
             let Some(driver) = slot.driver.as_deref_mut() else {
                 continue;
             };
-            if tracker.events_exhausted() {
-                combined.has_pending_work = true;
-                next_cursor = driver_idx;
-                break;
-            }
             let remaining = tracker.remaining();
             scratch.clear();
             let mut outcome = driver.poll(now, &mut scratch, remaining);
@@ -1256,6 +1303,9 @@ impl TransportMux {
             outcome.blocked_event_min_bytes = outcome
                 .blocked_event_min_bytes
                 .filter(|&b| b > budget.max_bytes);
+            if offset > 0 && outcome.has_pending_work && next_cursor.is_none() {
+                next_cursor = Some(driver_idx);
+            }
             combined.merge(outcome);
 
             for ev in scratch.drain(..) {
@@ -1299,13 +1349,23 @@ impl TransportMux {
                                 session: mux_id,
                                 reason,
                             });
+                        } else if is_client {
+                            // Pre-connect terminal disconnect on a reconnecting client attempt
+                            // never had a bound route; allocate a fresh generational SessionId
+                            // without inserting into `routes` so the host still observes failure.
+                            let mux_id = self.id_alloc.alloc();
+                            tracker.record_emitted(0);
+                            events.push(TransportEvent::Disconnected {
+                                session: mux_id,
+                                reason,
+                            });
                         }
                     }
                 }
             }
         }
 
-        self.poll_cursor = next_cursor;
+        self.poll_cursor = next_cursor.unwrap_or((start + 1) % slot_count);
         self.poll_scratch = scratch;
         combined
     }

@@ -33,13 +33,13 @@
 //! # Ok::<(), reelback_core::FallbackConfigError>(())
 //! ```
 
-use alloc::{boxed::Box, vec, vec::Vec};
+use alloc::{boxed::Box, collections::VecDeque, vec, vec::Vec};
 use core::fmt;
 
 use crate::{
-    ClientTransport, ClientTransportEvent, DisconnectReason, OutboundMessage, PayloadLimits,
-    PollBudget, PollOutcome, RejectedMessage, SendError, Timestamp, TransportCapabilities,
-    TransportTelemetry,
+    ClientTransport, ClientTransportEvent, DUPLICATE_PEER_DISCONNECT_CODE, DisconnectReason,
+    OutboundMessage, PayloadLimits, PollBudget, PollOutcome, RejectedMessage, SendError, Timestamp,
+    TransportCapabilities, TransportTelemetry,
 };
 
 /// Default RFC 8305 Happy Eyeballs stagger delay before racing the next candidate (250 ms).
@@ -189,6 +189,8 @@ pub enum FallbackConfigError {
     InvalidJitterPermille,
     /// Happy Eyeballs stagger delay must be `None` (sequential) or `Some(us > 0)`.
     InvalidStaggerDelay,
+    /// `reset_cycle_after_connected_us` must be positive when reconnect cycles are enabled.
+    ZeroResetAfterConnected,
 }
 
 impl fmt::Display for FallbackConfigError {
@@ -202,6 +204,9 @@ impl fmt::Display for FallbackConfigError {
             Self::InvalidJitterPermille => f.write_str("jitter must be in 0..=500 per mille"),
             Self::InvalidStaggerDelay => {
                 f.write_str("stagger delay must be None or a positive duration")
+            }
+            Self::ZeroResetAfterConnected => {
+                f.write_str("reset_cycle_after_connected_us must be positive")
             }
         }
     }
@@ -240,6 +245,7 @@ enum FallbackState<T> {
     Connected {
         index: usize,
         since: Timestamp,
+        had_cancelled_rivals: bool,
         driver: T,
     },
     Backoff {
@@ -262,7 +268,8 @@ pub struct FallbackTransportDriver<F: TransportFactory> {
     state: FallbackState<F::Transport>,
     cycle: u32,
     rng: u64,
-    pending_lifecycle: Option<ClientTransportEvent>,
+    pending_events: VecDeque<ClientTransportEvent>,
+    force_sequential_cycle: bool,
     last_failure: Option<DisconnectReason>,
     last_visibility: Option<bool>,
     pending_resync: bool,
@@ -309,6 +316,9 @@ impl<F: TransportFactory> FallbackTransportDriver<F> {
         if policy.stagger_delay_us == Some(0) {
             return Err(FallbackConfigError::InvalidStaggerDelay);
         }
+        if policy.max_cycles != Some(0) && policy.reset_cycle_after_connected_us == 0 {
+            return Err(FallbackConfigError::ZeroResetAfterConnected);
+        }
         Ok(Self {
             candidates,
             policy,
@@ -316,7 +326,8 @@ impl<F: TransportFactory> FallbackTransportDriver<F> {
             state: Idle { next_index: 0 },
             cycle: 0,
             rng: policy.jitter_seed,
-            pending_lifecycle: None,
+            pending_events: VecDeque::new(),
+            force_sequential_cycle: false,
             last_failure: None,
             last_visibility: None,
             pending_resync: false,
@@ -391,10 +402,11 @@ impl<F: TransportFactory> FallbackTransportDriver<F> {
         if matches!(self.state, Stopped(_)) {
             return;
         }
+        self.pending_resync = false;
+        self.force_sequential_cycle = false;
         match &mut self.state {
             Connected { driver, .. } => {
                 driver.disconnect(reason);
-                self.pending_lifecycle = Some(ClientTransportEvent::Disconnected { reason });
             }
             Racing { attempts, .. } => {
                 for attempt in attempts.iter_mut() {
@@ -403,24 +415,34 @@ impl<F: TransportFactory> FallbackTransportDriver<F> {
             }
             _ => {}
         }
+        self.pending_events
+            .push_back(ClientTransportEvent::Disconnected { reason });
         self.state = Stopped(FallbackStopReason::LocalCancelled);
     }
 
-    fn enter_backoff_or_stop(&mut self, now: Timestamp) {
+    fn enter_backoff_or_stop(&mut self, now: Timestamp, emit_terminal: bool) {
         if self.policy.max_cycles.is_some_and(|max| self.cycle >= max) {
-            self.state = Stopped(FallbackStopReason::Exhausted);
+            self.stop_terminal(
+                self.last_failure.unwrap_or(DisconnectReason::TimedOut),
+                emit_terminal,
+            );
             return;
         }
         let until = now.saturating_add_micros(self.delay());
         self.cycle = self.cycle.saturating_add(1);
-        self.state = if until <= now {
-            Stopped(FallbackStopReason::Exhausted)
+        if until <= now {
+            self.stop_terminal(
+                self.last_failure.unwrap_or(DisconnectReason::TimedOut),
+                emit_terminal,
+            );
         } else {
-            Backoff { until }
-        };
+            self.state = Backoff { until };
+        }
     }
 
     fn stop_terminal(&mut self, reason: DisconnectReason, emit_disconnect: bool) {
+        self.pending_resync = false;
+        self.force_sequential_cycle = false;
         let stop = match reason {
             DisconnectReason::AuthRejected(code) => FallbackStopReason::AuthRejected(code),
             DisconnectReason::LocalClose(_) => FallbackStopReason::LocalCancelled,
@@ -434,19 +456,40 @@ impl<F: TransportFactory> FallbackTransportDriver<F> {
         }
         self.state = Stopped(stop);
         if emit_disconnect {
-            self.pending_lifecycle = Some(ClientTransportEvent::Disconnected { reason });
+            self.pending_events
+                .push_back(ClientTransportEvent::Disconnected { reason });
         }
     }
 
     fn handle_established_disconnect(&mut self, reason: DisconnectReason, now: Timestamp) {
         self.last_failure = Some(reason);
-        let Connected { since, .. } = self.state else {
+        self.pending_resync = false;
+        let Connected {
+            since,
+            had_cancelled_rivals,
+            ..
+        } = self.state
+        else {
             return;
         };
-        if now.saturating_sub(since) >= self.policy.reset_cycle_after_connected_us {
+        if self.policy.reset_cycle_after_connected_us > 0
+            && now.saturating_sub(since) >= self.policy.reset_cycle_after_connected_us
+        {
             self.cycle = 0;
         }
-        self.pending_lifecycle = Some(ClientTransportEvent::Disconnected { reason });
+        self.pending_events
+            .push_back(ClientTransportEvent::Disconnected { reason });
+        // If parallel Happy Eyeballs cancelled a rival that had momentarily claimed `PeerId` on
+        // the server, the winning candidate can receive a transient `DUPLICATE_PEER (409)` right
+        // after promotion. Recover once cleanly via a sequential retry instead of dying.
+        if had_cancelled_rivals
+            && reason == DisconnectReason::AuthRejected(DUPLICATE_PEER_DISCONNECT_CODE)
+            && now.saturating_sub(since) < 5_000_000
+        {
+            self.force_sequential_cycle = true;
+            self.state = Idle { next_index: 0 };
+            return;
+        }
         match reason {
             DisconnectReason::AuthRejected(code) => {
                 self.state = Stopped(FallbackStopReason::AuthRejected(code));
@@ -457,12 +500,12 @@ impl<F: TransportFactory> FallbackTransportDriver<F> {
             DisconnectReason::RemoteClose(code) if !self.policy.retry_on_remote_close => {
                 self.state = Stopped(FallbackStopReason::RemoteClosed(code));
             }
-            _ => self.enter_backoff_or_stop(now),
+            _ => self.enter_backoff_or_stop(now, false),
         }
     }
 
     fn compute_stagger_at(&self, next_index: usize, now: Timestamp) -> Option<Timestamp> {
-        if next_index >= self.candidates.len() {
+        if self.force_sequential_cycle || next_index >= self.candidates.len() {
             return None;
         }
         self.policy
@@ -481,7 +524,7 @@ impl<F: TransportFactory> FallbackTransportDriver<F> {
             .ok_or(DisconnectReason::TransportFault(0))?;
         let mut driver = self.dial.dial(index)?;
         if let Some(visible) = self.last_visibility {
-            driver.notify_visibility(visible);
+            driver.notify_visibility(visible, now);
         }
         Ok(RacingAttempt {
             index,
@@ -491,6 +534,35 @@ impl<F: TransportFactory> FallbackTransportDriver<F> {
         })
     }
 
+    fn drain_pending_events(
+        &mut self,
+        remaining: &mut PollBudget,
+        original_max_bytes: usize,
+        events: &mut Vec<ClientTransportEvent>,
+    ) -> PollOutcome {
+        let mut out = PollOutcome::default();
+        while let Some(front) = self.pending_events.front() {
+            if remaining.max_events == 0 {
+                out.has_pending_work = true;
+                break;
+            }
+            let bytes = front.budget_bytes();
+            if bytes > 0 && bytes > remaining.max_bytes {
+                out.has_pending_work = true;
+                if bytes > original_max_bytes {
+                    out.blocked_event_min_bytes = Some(bytes);
+                }
+                break;
+            }
+            if let Some(ev) = self.pending_events.pop_front() {
+                remaining.max_events -= 1;
+                remaining.max_bytes = remaining.max_bytes.saturating_sub(bytes);
+                events.push(ev);
+            }
+        }
+        out
+    }
+
     fn poll_inner(
         &mut self,
         now: Timestamp,
@@ -498,27 +570,27 @@ impl<F: TransportFactory> FallbackTransportDriver<F> {
         events: &mut Vec<ClientTransportEvent>,
     ) -> PollOutcome {
         let original_max_bytes = remaining.max_bytes;
+        let mut pending_out = PollOutcome::default();
         loop {
-            if self.pending_lifecycle.is_some() {
-                if remaining.max_events == 0 {
-                    return PollOutcome {
-                        has_pending_work: true,
-                        ..Default::default()
-                    };
-                }
-                if let Some(event) = self.pending_lifecycle.take() {
-                    events.push(event);
-                    remaining.max_events -= 1;
+            if !self.pending_events.is_empty() {
+                pending_out.merge(self.drain_pending_events(
+                    &mut remaining,
+                    original_max_bytes,
+                    events,
+                ));
+                if !self.pending_events.is_empty() {
+                    return pending_out;
                 }
             }
 
             match &self.state {
-                Stopped(_) => return PollOutcome::default(),
+                Stopped(_) => return pending_out,
                 Backoff { until } if now < *until => {
-                    return PollOutcome {
+                    pending_out.merge(PollOutcome {
                         next_wakeup: Some(*until),
                         ..Default::default()
-                    };
+                    });
+                    return pending_out;
                 }
                 Backoff { .. } => {
                     self.state = Idle { next_index: 0 };
@@ -527,7 +599,7 @@ impl<F: TransportFactory> FallbackTransportDriver<F> {
                 Idle { next_index } => {
                     let index = *next_index;
                     if index >= self.candidates.len() {
-                        self.enter_backoff_or_stop(now);
+                        self.enter_backoff_or_stop(now, true);
                         continue;
                     }
                     match self.dial_attempt(index, now) {
@@ -542,34 +614,33 @@ impl<F: TransportFactory> FallbackTransportDriver<F> {
                         }
                         Err(reason) => {
                             self.last_failure = Some(reason);
-                            match reason {
-                                DisconnectReason::AuthRejected(_)
-                                | DisconnectReason::LocalClose(_) => {
-                                    self.stop_terminal(reason, false);
-                                }
-                                _ if index + 1 < self.candidates.len() => {
-                                    self.state = Idle {
-                                        next_index: index + 1,
-                                    };
-                                }
-                                _ => self.enter_backoff_or_stop(now),
+                            if !reason.is_retryable() {
+                                self.stop_terminal(reason, true);
+                            } else if index + 1 < self.candidates.len() {
+                                self.state = Idle {
+                                    next_index: index + 1,
+                                };
+                            } else {
+                                self.enter_backoff_or_stop(now, true);
                             }
                         }
                     }
                     continue;
                 }
                 Racing { .. } => {
-                    if let Some(outcome) =
+                    if let Some(mut outcome) =
                         self.poll_racing(now, &mut remaining, original_max_bytes, events)
                     {
+                        outcome.merge(pending_out);
                         return outcome;
                     }
                     continue;
                 }
                 Connected { .. } => {
-                    if let Some(outcome) =
+                    if let Some(mut outcome) =
                         self.poll_connected(now, &mut remaining, original_max_bytes, events)
                     {
+                        outcome.merge(pending_out);
                         return outcome;
                     }
                     continue;
@@ -599,14 +670,25 @@ impl<F: TransportFactory> FallbackTransportDriver<F> {
         let mut i = 0;
         let mut launched_stagger = false;
         loop {
+            let stagger_due = next_stagger_at.is_some_and(|stagger_at| now >= stagger_at)
+                && next_index < self.candidates.len();
             while i < attempts.len() {
+                let has_rivals = attempts.len() > 1;
                 let Some(attempt) = attempts.get_mut(i) else {
                     break;
                 };
                 let expired = now >= attempt.deadline;
+                // When a candidate has expired or a Happy Eyeballs stagger dial is due, probe
+                // with a bounded internal lifecycle budget so `max_events == 0` never hides a
+                // queued `Connected`/`AuthRejected` or triggers spurious parallel dials.
                 let budget = if expired {
                     PollBudget {
                         max_events: attempt.expired_probes_left,
+                        max_bytes: usize::MAX,
+                    }
+                } else if stagger_due && remaining.max_events == 0 {
+                    PollBudget {
+                        max_events: 8,
                         max_bytes: usize::MAX,
                     }
                 } else {
@@ -624,19 +706,26 @@ impl<F: TransportFactory> FallbackTransportDriver<F> {
                 let mut terminal_reason: Option<DisconnectReason> = None;
                 let mut failed_reason: Option<DisconnectReason> = None;
                 let mut trailing_events: Vec<ClientTransportEvent> = Vec::new();
+                let mut same_batch_disconnect: Option<DisconnectReason> = None;
 
                 for ev in scratch.drain(..) {
                     if winner_connected.is_some() {
+                        if has_rivals && let ClientTransportEvent::Disconnected { reason } = ev {
+                            same_batch_disconnect = Some(reason);
+                            break;
+                        }
                         trailing_events.push(ev);
                         continue;
                     }
                     match ev {
                         ClientTransportEvent::Disconnected { reason } => {
                             self.last_failure = Some(reason);
-                            if matches!(
-                                reason,
-                                DisconnectReason::AuthRejected(_) | DisconnectReason::LocalClose(_)
-                            ) {
+                            let is_rival_dup = has_rivals
+                                && reason
+                                    == DisconnectReason::AuthRejected(
+                                        DUPLICATE_PEER_DISCONNECT_CODE,
+                                    );
+                            if !reason.is_retryable() && !is_rival_dup {
                                 terminal_reason = Some(reason);
                             } else {
                                 failed_reason = Some(reason);
@@ -650,6 +739,21 @@ impl<F: TransportFactory> FallbackTransportDriver<F> {
                     }
                 }
 
+                // If a racing candidate with living rivals emitted Connected and Disconnected in
+                // the same poll batch, do not cancel living rivals — treat it as failed.
+                if let Some(reason) = same_batch_disconnect {
+                    winner_connected = None;
+                    trailing_events.clear();
+                    self.last_failure = Some(reason);
+                    let is_rival_dup = has_rivals
+                        && reason == DisconnectReason::AuthRejected(DUPLICATE_PEER_DISCONNECT_CODE);
+                    if !reason.is_retryable() && !is_rival_dup {
+                        terminal_reason = Some(reason);
+                    } else {
+                        failed_reason = Some(reason);
+                    }
+                }
+
                 if let Some(reason) = terminal_reason {
                     self.scratch = scratch;
                     for mut a in attempts {
@@ -660,47 +764,57 @@ impl<F: TransportFactory> FallbackTransportDriver<F> {
                 }
 
                 if let Some(conn_ev) = winner_connected {
+                    let had_cancelled_rivals = attempts.len() > 1;
                     let mut winner = attempts.remove(i);
                     for mut loser in attempts {
                         loser.driver.disconnect(DisconnectReason::LocalClose(0));
                     }
-                    self.pending_resync |= winner.driver.take_resync_needed();
+                    // Start every new established session with a clean visibility resync latch.
+                    self.pending_resync = false;
+                    self.force_sequential_cycle = false;
+                    let _ = winner.driver.take_resync_needed();
                     self.state = Connected {
                         index: winner.index,
                         since: now,
+                        had_cancelled_rivals,
                         driver: winner.driver,
                     };
-                    events.push(conn_ev);
-                    remaining.max_events = remaining.max_events.saturating_sub(1);
+                    self.pending_events.push_back(conn_ev);
                     let mut retired = false;
                     for ev in trailing_events {
-                        let bytes = ev.budget_bytes();
                         match ev {
                             ClientTransportEvent::Disconnected { reason } => {
                                 self.handle_established_disconnect(reason, now);
                                 retired = true;
                                 break;
                             }
-                            other => {
-                                events.push(other);
-                                remaining.max_events = remaining.max_events.saturating_sub(1);
-                                remaining.max_bytes = remaining.max_bytes.saturating_sub(bytes);
-                            }
+                            other => self.pending_events.push_back(other),
                         }
                     }
                     self.scratch = scratch;
                     if retired {
                         return None;
                     }
+                    let drained = self.drain_pending_events(remaining, original_max_bytes, events);
                     outcome.blocked_event_min_bytes = outcome
                         .blocked_event_min_bytes
                         .filter(|&n| n > original_max_bytes);
+                    outcome.merge(drained);
                     return Some(outcome);
                 }
 
                 if failed_reason.is_some() {
                     let mut failed = attempts.remove(i);
                     failed.driver.disconnect(DisconnectReason::LocalClose(0));
+                    // RFC 8305 §5: on candidate failure, launch the next candidate immediately
+                    // instead of waiting out the remaining stagger timer.
+                    if next_index < self.candidates.len()
+                        && self.policy.stagger_delay_us.is_some()
+                        && !self.force_sequential_cycle
+                    {
+                        next_stagger_at = Some(now);
+                        launched_stagger = false;
+                    }
                     continue;
                 }
 
@@ -714,6 +828,13 @@ impl<F: TransportFactory> FallbackTransportDriver<F> {
                     self.last_failure = Some(DisconnectReason::TimedOut);
                     let mut timed_out = attempts.remove(i);
                     timed_out.driver.disconnect(DisconnectReason::TimedOut);
+                    if next_index < self.candidates.len()
+                        && self.policy.stagger_delay_us.is_some()
+                        && !self.force_sequential_cycle
+                    {
+                        next_stagger_at = Some(now);
+                        launched_stagger = false;
+                    }
                     continue;
                 }
 
@@ -742,24 +863,29 @@ impl<F: TransportFactory> FallbackTransportDriver<F> {
             {
                 let idx = next_index;
                 next_index += 1;
-                next_stagger_at = self.compute_stagger_at(next_index, now);
                 match self.dial_attempt(idx, now) {
                     Ok(attempt) => {
+                        next_stagger_at = self.compute_stagger_at(next_index, now);
                         attempts.push(attempt);
                         spawned_any = true;
                     }
                     Err(reason) => {
                         self.last_failure = Some(reason);
-                        if matches!(
-                            reason,
-                            DisconnectReason::AuthRejected(_) | DisconnectReason::LocalClose(_)
-                        ) {
+                        let is_rival_dup = !attempts.is_empty()
+                            && reason
+                                == DisconnectReason::AuthRejected(DUPLICATE_PEER_DISCONNECT_CODE);
+                        if !reason.is_retryable() && !is_rival_dup {
                             self.scratch = scratch;
                             for mut a in attempts {
                                 a.driver.disconnect(DisconnectReason::LocalClose(0));
                             }
-                            self.stop_terminal(reason, false);
+                            self.stop_terminal(reason, true);
                             return None;
+                        }
+                        // RFC 8305 §5: synchronous candidate failure must immediately try the next
+                        // candidate without waiting another stagger delay.
+                        if next_index >= self.candidates.len() {
+                            next_stagger_at = None;
                         }
                     }
                 }
@@ -774,7 +900,7 @@ impl<F: TransportFactory> FallbackTransportDriver<F> {
             if next_index < self.candidates.len() {
                 self.state = Idle { next_index };
             } else {
-                self.enter_backoff_or_stop(now);
+                self.enter_backoff_or_stop(now, true);
             }
             return None;
         }
@@ -850,13 +976,17 @@ impl<F: TransportFactory> ClientTransport for FallbackTransportDriver<F> {
         message: OutboundMessage,
         now: Timestamp,
     ) -> Result<(), RejectedMessage> {
-        if let Connected { driver, .. } = &mut self.state {
-            return driver.try_send(message, now);
+        match &mut self.state {
+            Connected { driver, .. } => driver.try_send(message, now),
+            Stopped(_) => Err(RejectedMessage {
+                message,
+                error: SendError::Closed,
+            }),
+            _ => Err(RejectedMessage {
+                message,
+                error: SendError::NotConnected,
+            }),
         }
-        Err(RejectedMessage {
-            message,
-            error: SendError::NotConnected,
-        })
     }
 
     fn capabilities(&self) -> Option<TransportCapabilities> {
@@ -899,13 +1029,13 @@ impl<F: TransportFactory> ClientTransport for FallbackTransportDriver<F> {
         self.close(reason);
     }
 
-    fn notify_visibility(&mut self, visible: bool) {
+    fn notify_visibility(&mut self, visible: bool, now: Timestamp) {
         self.last_visibility = Some(visible);
         match &mut self.state {
-            Connected { driver, .. } => driver.notify_visibility(visible),
+            Connected { driver, .. } => driver.notify_visibility(visible, now),
             Racing { attempts, .. } => {
                 for attempt in attempts.iter_mut() {
-                    attempt.driver.notify_visibility(visible);
+                    attempt.driver.notify_visibility(visible, now);
                 }
             }
             _ => {}
@@ -1338,7 +1468,7 @@ mod tests {
             fn disconnect(&mut self, _: DisconnectReason) {
                 self.disconnected.set(true);
             }
-            fn notify_visibility(&mut self, visible: bool) {
+            fn notify_visibility(&mut self, visible: bool, _now: Timestamp) {
                 self.visible_events.borrow_mut().push(visible);
                 if visible {
                     self.resync_flag.set(true);
@@ -1400,7 +1530,7 @@ mod tests {
             FallbackTransportDriver::new(vec![WT, WS], ReconnectPolicy::default(), factory)?;
 
         // Tab goes hidden before WS is even dialed!
-        drv.notify_visibility(false);
+        drv.notify_visibility(false, Timestamp(0));
         let mut evs = Vec::new();
         let out0 = drv.poll_client(Timestamp(0), &mut evs, PollBudget::default());
         assert_eq!(*dials.borrow(), vec![0]);
@@ -1425,7 +1555,7 @@ mod tests {
         assert!(loser_disconnected.get());
 
         // Foreground return propagates through FallbackTransportDriver and surfaces take_resync_needed()!
-        drv.notify_visibility(true);
+        drv.notify_visibility(true, Timestamp::from_millis(300));
         assert_eq!(*winner_vis.borrow(), vec![false, true]);
         assert!(drv.take_resync_needed());
         assert!(!drv.take_resync_needed());

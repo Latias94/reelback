@@ -731,6 +731,7 @@ impl UdpSessionState {
             {
                 InnerFrame::AuthReject(code)
             }
+            DisconnectReason::ServerFull => InnerFrame::Disconnect(503),
             DisconnectReason::AuthRejected(code)
             | DisconnectReason::LocalClose(code)
             | DisconnectReason::RemoteClose(code)

@@ -153,23 +153,26 @@ pub mod prelude {
     pub use crate::RelayPreset;
     pub use crate::{ArenaRollbackPreset, AuthoritativePreset};
     pub use reelback_core::fallback::{
-        BoxedTransportFactory, CandidateSpec, DEFAULT_STAGGER_DELAY_US, FallbackStopReason,
-        FallbackTransportDriver, ReconnectPolicy, TransportFactory,
+        BoxedTransportFactory, CandidateSpec, DEFAULT_STAGGER_DELAY_US, FallbackConfigError,
+        FallbackStopReason, FallbackTransportDriver, ReconnectPolicy, TransportFactory,
     };
     pub use reelback_core::{
         AppMessage, ArenaPacing, ArenaRoom, ArenaRoomConfig, ArenaRoomEvent, AuthHook, BeforeFrame,
-        BulkChunkSender, BulkDriveOutcome, BulkError, BulkManagerConfig, BulkReassembler,
-        BulkReassemblerConfig, BulkSenderConfig, BulkTransferManager, ClientAsDriver, ClientEvent,
-        ClientEventRef, ClientRoom, ClientRoomConfig, ClientRoomEvent, ClientTransport,
-        ClientTransportEvent, CompletedBulkTransfer, CompletedTick, DisconnectReason,
-        EgressBudgetConfig, EgressBudgetStatus, EntityKey, InMemoryClientDriver, InMemoryConfig,
+        BulkChunkSender, BulkDriveError, BulkDriveOutcome, BulkError, BulkManagerConfig,
+        BulkReassembler, BulkReassemblerConfig, BulkSenderConfig, BulkTransferManager,
+        ClientAsDriver, ClientEvent, ClientEventRef, ClientRoom, ClientRoomConfig, ClientRoomEvent,
+        ClientTransport, ClientTransportEvent, CompletedBulkTransfer, CompletedTick,
+        DisconnectReason, DriverKey, EgressBudgetConfig, EgressBudgetStatus, EntityKey,
+        GoodputEstimator, InMemoryClientDriver, InMemoryConfig, InMemoryConnector,
         InMemoryServerDriver, InputAckPolicy, InputPacingAdvice, Lane, MembershipSlot,
-        NetDbgBitProfiler, NetworkEntityId, NoopTelemetrySink, PacingSource, Payload,
-        PayloadLimits, PeerId, PeerStage, PendingAuthId, PendingAuthRequest, PlayerDisposition,
-        PlayerSlot, PollBudget, PriorityCandidate, ReplacementInput, RetireOutcome,
-        SequentialAuthHook, ServerRoom, ServerRoomConfig, ServerRoomEvent, ServerTransport,
-        SessionId, SessionMembership, SingleSessionClient, Timestamp, TransportCapabilities,
-        TransportDriver, TransportMux, TransportTelemetry,
+        NetDbgBitProfiler, NetworkEntityId, NoopTelemetrySink, OutboundMessage, PacingSource,
+        Payload, PayloadLimits, PeerId, PeerStage, PendingAuthId, PendingAuthRequest,
+        PlayerDisposition, PlayerSlot, PollBudget, PollOutcome, PriorityCandidate,
+        ReplacementInput, RetireOutcome, SendError, SequentialAuthHook, ServerRoom,
+        ServerRoomConfig, ServerRoomEvent, ServerTransport, SessionId, SessionMembership,
+        SingleSessionClient, Timestamp, TransportCapabilities, TransportDriver, TransportEvent,
+        TransportMux, TransportTelemetry, decode_tagged_bulk, encode_bulk_cancel_frame,
+        encode_tagged_bulk,
     };
     pub use reelback_wire::{
         ComponentId, ReplicateShadow, ReplicatedEnum, SchemaTable, TypedComponent, ViewMask,

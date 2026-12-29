@@ -641,10 +641,16 @@ fn td09_client_scope_ack_overflow_fails_closed() {
         _ => panic!("tight peer must connect"),
     };
     cli_tight.signal_in_game().unwrap();
+    // Complete InGame handshake so WIRE_TAG_SCOPE_LIFECYCLE passes the InGame stage gate.
+    se.clear();
+    let _ = srv_tight.poll(Timestamp::from_millis(10), PollBudget::default(), &mut se);
+    ce.clear();
+    let _ = cli_tight.poll(Timestamp::from_millis(10), PollBudget::default(), &mut ce);
+    assert_eq!(cli_tight.stage(), PeerStage::InGame);
 
     let mut disconnected_fault = false;
-    for batch in 0..18u64 {
-        if batch < 17 {
+    for batch in 0..19u64 {
+        if batch < 18 {
             let mut payload = Vec::with_capacity(3 + 256 * 25);
             payload.push(WIRE_TAG_SCOPE_LIFECYCLE);
             payload.extend_from_slice(&256u16.to_le_bytes());
@@ -687,6 +693,113 @@ fn td09_client_scope_ack_overflow_fails_closed() {
     assert!(
         disconnected_fault,
         "ClientRoom must fail closed with TransportFault(0x5341) when pending_scope_acks overflows"
+    );
+}
+
+#[test]
+fn wave_b4_scope_lifecycle_is_gated_on_in_game_and_server_unmount_releases_peer_id() {
+    use reelback_core::wire_tags::WIRE_TAG_SCOPE_LIFECYCLE;
+    let (schemas, _) = make_schema_table();
+
+    // 1. Misbehaving server sending WIRE_TAG_SCOPE_LIFECYCLE before InGameConfirmed must be ignored.
+    let mem = InMemoryServerDriver::new(InMemoryConfig::default(), SequentialAuthHook::default());
+    let conn = mem.connector();
+    let mut srv = ServerRoom::new(schemas.clone(), ServerRoomConfig::default());
+    let srv_key = srv.mount_driver(mem);
+    let mut cli = ClientRoom::new(
+        conn.connect_local_client(Vec::new()),
+        schemas.clone(),
+        ClientRoomConfig::default(),
+    );
+    let (mut se, mut ce) = (Vec::new(), Vec::new());
+    let t0 = Timestamp::from_millis(10);
+    let _ = srv.poll(t0, PollBudget::default(), &mut se);
+    let _ = cli.poll(t0, PollBudget::default(), &mut ce);
+    let sid = match se.first() {
+        Some(ServerRoomEvent::PeerConnected { session, .. }) => *session,
+        _ => panic!("peer must connect"),
+    };
+    assert_eq!(cli.stage(), PeerStage::Loading);
+
+    let mut spawn_payload = Vec::with_capacity(28);
+    spawn_payload.push(WIRE_TAG_SCOPE_LIFECYCLE);
+    spawn_payload.extend_from_slice(&1u16.to_le_bytes());
+    spawn_payload.push(0); // Spawn
+    spawn_payload.extend_from_slice(&77u64.to_le_bytes());
+    spawn_payload.extend_from_slice(&0u32.to_le_bytes());
+    spawn_payload.extend_from_slice(&1u64.to_le_bytes());
+    spawn_payload.push(ViewMask::PUBLIC.bits());
+    spawn_payload.extend_from_slice(&[0, 0, 0]);
+    srv.mux_mut()
+        .try_send(sid, OutboundMessage::reliable_ordered(spawn_payload), t0)
+        .unwrap();
+    ce.clear();
+    let _ = cli.poll(Timestamp::from_millis(20), PollBudget::default(), &mut ce);
+    assert!(
+        !ce.iter()
+            .any(|e| matches!(e, ClientRoomEvent::EntitySpawned { .. })),
+        "WIRE_TAG_SCOPE_LIFECYCLE must be ignored before PeerStage::InGame"
+    );
+
+    // 2. ServerRoom::unmount_driver must tear down live peers and release PeerId for reconnect.
+    let fixed_auth = |token: &[u8]| {
+        if token == b"p7" {
+            Ok(PeerId(7))
+        } else {
+            Err(401)
+        }
+    };
+    let mem_a = InMemoryServerDriver::new(InMemoryConfig::default(), fixed_auth);
+    let conn_a = mem_a.connector();
+    let mem_b = InMemoryServerDriver::new(InMemoryConfig::default(), fixed_auth);
+    let conn_b = mem_b.connector();
+    let key_a = srv.mount_driver(mem_a);
+    let _key_b = srv.mount_driver(mem_b);
+    let mut c_a = ClientRoom::new(
+        conn_a.connect_local_client(b"p7".to_vec()),
+        schemas.clone(),
+        ClientRoomConfig::default(),
+    );
+    se.clear();
+    let _ = srv.poll(Timestamp::from_millis(30), PollBudget::default(), &mut se);
+    let _ = c_a.poll(Timestamp::from_millis(30), PollBudget::default(), &mut ce);
+    assert_eq!(srv.peer_count(), 2);
+
+    // Unmount driver A cleanly via ServerRoom::unmount_driver.
+    se.clear();
+    let removed = srv.unmount_driver(key_a, DisconnectReason::LocalClose(9), &mut se);
+    assert!(removed.is_some());
+    assert!(se.iter().any(|e| matches!(
+        e,
+        ServerRoomEvent::PeerDisconnected {
+            peer: PeerId(7),
+            reason: DisconnectReason::LocalClose(9),
+            ..
+        }
+    )));
+    assert_eq!(srv.peer_count(), 1);
+
+    // Same PeerId(7) can immediately reconnect on driver B without DUPLICATE_PEER (409)!
+    let mut c_b = ClientRoom::new(
+        conn_b.connect_local_client(b"p7".to_vec()),
+        schemas,
+        ClientRoomConfig::default(),
+    );
+    se.clear();
+    ce.clear();
+    let _ = srv.poll(Timestamp::from_millis(40), PollBudget::default(), &mut se);
+    let _ = c_b.poll(Timestamp::from_millis(40), PollBudget::default(), &mut ce);
+    assert!(se.iter().any(|e| matches!(
+        e,
+        ServerRoomEvent::PeerConnected {
+            peer: PeerId(7),
+            ..
+        }
+    )));
+    assert!(c_b.is_connected());
+    assert!(
+        srv.unmount_driver(srv_key, DisconnectReason::LocalClose(0), &mut se)
+            .is_some()
     );
 }
 

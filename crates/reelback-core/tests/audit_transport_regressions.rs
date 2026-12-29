@@ -282,7 +282,10 @@ fn preconnect_terminal_never_reuses_a_retired_external_id() {
             .unwrap();
     let mut cli_out = vec![];
     let _ = sync.poll_client(NOW, &mut cli_out, PollBudget::default());
-    assert!(cli_out.is_empty());
+    assert!(matches!(
+        cli_out.as_slice(),
+        [ClientTransportEvent::Disconnected { reason }] if *reason == REJECT
+    ));
 }
 
 struct BusyChild {

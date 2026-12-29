@@ -36,15 +36,18 @@ fn checkpoint_retries_and_reassembles_final_chunk_first() {
     }
     assert!(tx.is_finished() && !tx.advance());
     let mut result = None;
+    let mut received_so_far = 0usize;
     for frame in frames.iter().rev() {
         assert!(result.is_none());
+        received_so_far += frame.len() - BULK_CHUNK_HEADER_BYTES;
         result = rx.ingest(frame, Timestamp::ZERO).unwrap();
         if result.is_none() {
             assert_eq!(rx.ingest(frame, Timestamp::ZERO), Ok(None));
-            assert_eq!(rx.payload_buffered_bytes(), data.len());
+            // Strictly lazy: only actually received payload bytes are buffered!
+            assert_eq!(rx.payload_buffered_bytes(), received_so_far);
             assert_eq!(
                 rx.buffered_bytes(),
-                data.len() + BULK_INTERVAL_OVERHEAD_BYTES
+                received_so_far + BULK_INTERVAL_OVERHEAD_BYTES
             );
         }
     }
@@ -120,8 +123,9 @@ fn rejects_bad_geometry_conflicts_and_excess_reservations_without_poisoning_prog
         max_chunk_wire_bytes: 22,
         max_reassembled_bytes: 10,
         max_concurrent_transfers: 2,
-        // 10 + 8 (transfer 1) + 4 + 8 (transfer 2) = 30; a 5-byte second transfer needs 31 -> reject.
-        max_total_buffered_bytes: 14 + 2 * BULK_INTERVAL_OVERHEAD_BYTES,
+        // Strictly lazy: chunk 0 of transfer 1 carries 4 bytes (4 + 24), plus a 2-byte chunk
+        // of transfer 2 (2 + 24) fits in 6 + 2*24; a 4-byte chunk of transfer 2 exceeds it!
+        max_total_buffered_bytes: 6 + 2 * BULK_INTERVAL_OVERHEAD_BYTES,
         ..Default::default()
     };
     assert!(matches!(
@@ -193,8 +197,8 @@ fn rejects_bad_geometry_conflicts_and_excess_reservations_without_poisoning_prog
         ),
         Err(BufferBudgetExceeded)
     );
-    assert_eq!(rx.payload_buffered_bytes(), 10);
-    assert_eq!(rx.buffered_bytes(), 10 + BULK_INTERVAL_OVERHEAD_BYTES);
+    assert_eq!(rx.payload_buffered_bytes(), 4);
+    assert_eq!(rx.buffered_bytes(), 4 + BULK_INTERVAL_OVERHEAD_BYTES);
     assert_eq!(
         rx.ingest(&frames_for(2, b"abcd", cfg_20).unwrap()[0], Timestamp::ZERO),
         Ok(None)
@@ -205,17 +209,28 @@ fn rejects_bad_geometry_conflicts_and_excess_reservations_without_poisoning_prog
     );
     assert!(rx.cancel_transfer(2));
     assert!(!rx.cancel_transfer(2));
-    assert_eq!(rx.ingest(&chunks[2], Timestamp::ZERO), Ok(None));
+    // Re-raise budget to complete transfer 1 cleanly.
+    let mut rx_full = BulkReassembler::new(BulkReassemblerConfig {
+        max_total_buffered_bytes: 16 + 2 * BULK_INTERVAL_OVERHEAD_BYTES,
+        ..receive
+    })
+    .unwrap();
+    assert_eq!(rx_full.ingest(first, Timestamp::ZERO), Ok(None));
+    assert_eq!(rx_full.ingest(&chunks[2], Timestamp::ZERO), Ok(None));
     assert_eq!(
-        rx.ingest(&chunks[1], Timestamp::ZERO)
+        rx_full
+            .ingest(&chunks[1], Timestamp::ZERO)
             .unwrap()
             .unwrap()
             .payload,
         b"0123456789"
     );
-    rx.ingest(first, Timestamp::ZERO).unwrap();
-    rx.clear();
-    assert_eq!((rx.active_transfers(), rx.buffered_bytes()), (0, 0));
+    rx_full.ingest(first, Timestamp::ZERO).unwrap();
+    rx_full.clear();
+    assert_eq!(
+        (rx_full.active_transfers(), rx_full.buffered_bytes()),
+        (0, 0)
+    );
 }
 
 #[test]
@@ -303,10 +318,20 @@ fn changing_mtu_duplicates_and_stalls() {
     assert!(tx.peek_next_frame(&mut buf));
     let first = buf.clone();
     tx.advance();
-    tx.set_max_chunk_wire_bytes(usize::MAX).unwrap();
+    tx.reconfigure_limits(BulkSenderConfig {
+        max_chunk_wire_bytes: 24,
+        preferred_chunk_wire_bytes: 24,
+        ..Default::default()
+    })
+    .unwrap();
     assert!(tx.peek_next_frame(&mut buf));
     assert_eq!(buf.len(), 24);
-    tx.set_max_chunk_wire_bytes(21).unwrap();
+    tx.reconfigure_limits(BulkSenderConfig {
+        max_chunk_wire_bytes: 21,
+        preferred_chunk_wire_bytes: 21,
+        ..Default::default()
+    })
+    .unwrap();
     assert_eq!(rx.ingest(&first, Timestamp(1)), Ok(None));
     assert_eq!(rx.ingest(&first, Timestamp(9)), Ok(None));
     assert_eq!(rx.evict_stalled(Timestamp(11)), 1);
@@ -354,7 +379,7 @@ fn reassembler_coalesces_intervals_and_rejects_checkerboard_fragmentation_dos() 
     }
     assert_eq!(
         rx.buffered_bytes(),
-        total + MAX_BULK_DISJOINT_RANGES * BULK_INTERVAL_OVERHEAD_BYTES
+        MAX_BULK_DISJOINT_RANGES + MAX_BULK_DISJOINT_RANGES * BULK_INTERVAL_OVERHEAD_BYTES
     );
 
     // One more non-adjacent island MUST be rejected cleanly with TooManyFragments!
@@ -364,11 +389,14 @@ fn reassembler_coalesces_intervals_and_rejects_checkerboard_fragmentation_dos() 
         Err(BulkError::TooManyFragments)
     );
 
-    // Bridging two adjacent islands (offset 1) MUST coalesce them and REDUCE buffered_bytes by 8!
+    // Bridging two adjacent islands (offset 1) MUST coalesce them (+1 byte, -1 run overhead)!
     let before = rx.buffered_bytes();
     let bridge = make_chunk(9, 1, 0xAA);
     assert_eq!(rx.ingest(&bridge, Timestamp(2)), Ok(None));
-    assert_eq!(rx.buffered_bytes(), before - BULK_INTERVAL_OVERHEAD_BYTES);
+    assert_eq!(
+        rx.buffered_bytes(),
+        before + 1 - BULK_INTERVAL_OVERHEAD_BYTES
+    );
     assert!(rx.cancel_transfer(9));
     assert_eq!(rx.buffered_bytes(), 0);
 }
@@ -380,6 +408,7 @@ fn bulk_transfer_manager_fans_out_zero_copy_handles_mtu_downshift_and_would_bloc
         max_reassembled_bytes: 64 * 1024,
         max_outbound_transfers_per_peer: 4,
         max_outbound_bytes_per_peer: 128 * 1024,
+        max_global_inbound_bytes: 256 * 1024,
         reassembler: BulkReassemblerConfig::default(),
     })
     .unwrap();
@@ -409,15 +438,17 @@ fn bulk_transfer_manager_fans_out_zero_copy_handles_mtu_downshift_and_would_bloc
     // Drive 1 frame to p1, then simulate WouldBlock, then downshift MTU to 40 bytes mid-flight!
     let mut delivered_p1 = None;
     let mut attempts = 0usize;
-    let out1 = sender_mgr.drive_peer(p1, 4, |frame| {
-        attempts += 1;
-        if attempts == 2 {
-            return Err(SendError::WouldBlock);
-        }
-        assert!(frame.len() <= 63);
-        delivered_p1 = recv_mgr.ingest_frame(p1, frame, Timestamp(10)).unwrap();
-        Ok(())
-    });
+    let out1 = sender_mgr
+        .drive_peer(p1, 4, |frame| {
+            attempts += 1;
+            if attempts == 2 {
+                return Err(SendError::WouldBlock);
+            }
+            assert!(frame.len() <= 63);
+            delivered_p1 = recv_mgr.ingest_frame(p1, &frame, Timestamp(10)).unwrap();
+            Ok(())
+        })
+        .unwrap();
     assert_eq!(out1.frames_sent, 1);
     assert!(out1.hit_would_block);
     assert_eq!(out1.transfers_completed, 0);
@@ -433,11 +464,13 @@ fn bulk_transfer_manager_fans_out_zero_copy_handles_mtu_downshift_and_would_bloc
     sender_mgr.on_payload_limits_changed(p1, smaller).unwrap();
     recv_mgr.on_payload_limits_changed(p1, smaller).unwrap();
 
-    let out2 = sender_mgr.drive_peer(p1, 64, |frame| {
-        assert!(frame.len() <= 40);
-        delivered_p1 = recv_mgr.ingest_frame(p1, frame, Timestamp(20)).unwrap();
-        Ok(())
-    });
+    let out2 = sender_mgr
+        .drive_peer(p1, 64, |frame| {
+            assert!(frame.len() <= 40);
+            delivered_p1 = recv_mgr.ingest_frame(p1, &frame, Timestamp(20)).unwrap();
+            Ok(())
+        })
+        .unwrap();
     assert_eq!(out2.transfers_completed, 1);
     assert_eq!(sender_mgr.pending_outbound_transfers(p1), 0);
     assert_eq!(sender_mgr.pending_outbound_bytes(p1), 0);
@@ -452,4 +485,213 @@ fn bulk_transfer_manager_fans_out_zero_copy_handles_mtu_downshift_and_would_bloc
     assert!(sender_mgr.on_peer_disconnected(p2));
     assert_eq!(sender_mgr.pending_outbound_transfers(p2), 0);
     assert_eq!(sender_mgr.peer_count(), 1);
+}
+
+#[test]
+fn wave_b4_bulk_lazy_memory_global_cap_cancel_slow_drip_and_atomic_replan() {
+    // 1. Strictly lazy: a 1-byte chunk claiming total = 4 MiB buffers 1 B + 24 B, NOT 4 MiB!
+    let mut rx = BulkReassembler::new(BulkReassemblerConfig {
+        max_total_buffered_bytes: 1024,
+        max_transfer_duration_us: 100,
+        stall_timeout_us: 60,
+        ..Default::default()
+    })
+    .unwrap();
+    let mut tiny_claim = Vec::with_capacity(BULK_CHUNK_HEADER_BYTES + 1);
+    tiny_claim.extend_from_slice(&[2, 0]);
+    tiny_claim.extend_from_slice(&1u32.to_le_bytes()); // id = 1
+    tiny_claim.extend_from_slice(&(4 * 1024 * 1024u32).to_le_bytes()); // declared 4 MiB!
+    tiny_claim.extend_from_slice(&0u32.to_le_bytes());
+    tiny_claim.extend_from_slice(&1u32.to_le_bytes());
+    tiny_claim.push(0xAA);
+    assert_eq!(rx.ingest(&tiny_claim, Timestamp(10)), Ok(None));
+    assert_eq!(rx.payload_buffered_bytes(), 1);
+    assert_eq!(rx.buffered_bytes(), 1 + BULK_INTERVAL_OVERHEAD_BYTES);
+
+    // 2. total == 0 frame sharing active transfer_id=1 must return ConflictingChunk, NEVER hijack!
+    let zero_hijack = [2, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    assert_eq!(
+        rx.ingest(&zero_hijack, Timestamp(20)),
+        Err(BulkError::ConflictingChunk)
+    );
+    assert_eq!(rx.active_transfers(), 1);
+
+    // 3. Slow-drip attack: sending 1 new byte every 40 us (< stall_timeout 60 us) still expires
+    // at max_transfer_duration_us = 100 us (t = 110)!
+    let mut drip = tiny_claim.clone();
+    drip[10..14].copy_from_slice(&1u32.to_le_bytes());
+    drip[18] = 0xBB;
+    assert_eq!(rx.ingest(&drip, Timestamp(50)), Ok(None));
+    drip[10..14].copy_from_slice(&2u32.to_le_bytes());
+    drip[18] = 0xCC;
+    assert_eq!(rx.ingest(&drip, Timestamp(90)), Ok(None));
+    assert_eq!(rx.active_transfers(), 1);
+    assert_eq!(rx.evict_stalled(Timestamp(110)), 1);
+    assert_eq!((rx.active_transfers(), rx.buffered_bytes()), (0, 0));
+
+    // 4. BulkTransferManager global inbound cap, wire cancel frame, atomic replan preserving
+    // preferred_bulk_chunk, RX high-water compatibility, and zero-copy WouldBlock retry!
+    let mut sender = BulkTransferManager::new(BulkManagerConfig {
+        framing_overhead_bytes: 1,
+        max_reassembled_bytes: 256 * 1024,
+        max_outbound_transfers_per_peer: 4,
+        max_outbound_bytes_per_peer: 512 * 1024,
+        max_global_inbound_bytes: 120,
+        reassembler: BulkReassemblerConfig::default(),
+    })
+    .unwrap();
+    let mut recv = BulkTransferManager::new(BulkManagerConfig {
+        framing_overhead_bytes: 1,
+        max_reassembled_bytes: 256 * 1024,
+        max_global_inbound_bytes: 120,
+        reassembler: BulkReassemblerConfig {
+            max_total_buffered_bytes: 120,
+            ..Default::default()
+        },
+        ..Default::default()
+    })
+    .unwrap();
+    let p1 = SessionId::new(1, 1);
+    let p2 = SessionId::new(2, 1);
+    let limits = PayloadLimits {
+        max_reliable_message: 256 * 1024,
+        preferred_bulk_chunk: 50,
+        revision: 1,
+        ..Default::default()
+    };
+    sender.register_peer(p1, limits).unwrap();
+    sender.register_peer(p2, limits).unwrap();
+    recv.register_peer(p1, limits).unwrap();
+    recv.register_peer(p2, limits).unwrap();
+
+    // Unknown peer returns Err(UnknownPeer).
+    assert_eq!(
+        sender.drive_peer(SessionId::new(99, 1), 1, |_| Ok(())),
+        Err(BulkError::UnknownPeer)
+    );
+
+    // Enqueue 100-byte transfer on p1 and 100-byte transfer on p2.
+    let id1 = sender.enqueue(p1, vec![1u8; 100]).unwrap();
+    let _id2 = sender.enqueue(p2, vec![2u8; 100]).unwrap();
+
+    // Cached Payload retry: WouldBlock retry reuses the exact same Payload pointer!
+    let mut seen_ptrs = Vec::new();
+    let wb = sender
+        .drive_peer(p1, 1, |frame| {
+            seen_ptrs.push(frame.as_ptr());
+            Err(SendError::WouldBlock)
+        })
+        .unwrap();
+    assert!(wb.hit_would_block);
+    let mut first_p1_frame = None;
+    let ok1 = sender
+        .drive_peer(p1, 1, |frame| {
+            seen_ptrs.push(frame.as_ptr());
+            first_p1_frame = Some(frame);
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(ok1.frames_sent, 1);
+    assert_eq!(seen_ptrs[0], seen_ptrs[1]);
+    let frame1 = first_p1_frame.unwrap();
+    assert!(frame1.len() <= 49);
+
+    // MTU shrink: max_reliable_message stays 256 KiB while preferred_bulk_chunk shrinks 50 -> 35.
+    // Must shrink chunk size to <= 34, NEVER blow up to 256 KiB!
+    let shrunk = PayloadLimits {
+        max_reliable_message: 256 * 1024,
+        preferred_bulk_chunk: 35,
+        revision: 2,
+        ..Default::default()
+    };
+    sender.on_payload_limits_changed(p1, shrunk).unwrap();
+    // Stale revision 1 is ignored.
+    sender.on_payload_limits_changed(p1, limits).unwrap();
+    // Non-atomic rollback check: invalid shrink to 20 B with a 100_000 B second transfer fails
+    // atomically without mutating earlier sender!
+    let big_id = sender.enqueue(p1, vec![9u8; 100_000]).unwrap();
+    let impossible = PayloadLimits {
+        max_reliable_message: 20, // 1 B body -> needs 100_000 > u16::MAX chunks
+        preferred_bulk_chunk: 20,
+        revision: 3,
+        ..Default::default()
+    };
+    assert_eq!(
+        sender.on_payload_limits_changed(p1, impossible),
+        Err(BulkError::TooManyChunks)
+    );
+    assert!(sender.cancel_outbound(p1, big_id));
+
+    // Next frame from p1 obeys shrunk preferred_bulk_chunk (<= 34 B), not 256 KiB!
+    let mut second_p1_frame = None;
+    let _ = sender
+        .drive_peer(p1, 1, |frame| {
+            assert!(frame.len() <= 34);
+            second_p1_frame = Some(frame);
+            Ok(())
+        })
+        .unwrap();
+
+    // Receiver shrinks TX limits BEFORE the pre-shrink 49-byte frame arrives -> RX high-water
+    // compatibility still accepts `frame1` cleanly!
+    recv.on_payload_limits_changed(
+        p1,
+        PayloadLimits {
+            max_reliable_message: 35,
+            preferred_bulk_chunk: 35,
+            revision: 2,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(recv.ingest_frame(p1, &frame1, Timestamp(10)), Ok(None));
+    assert!(recv.global_buffered_inbound_bytes() > 0);
+
+    // Send 2 frames from p2; global cap (120 B) rejects p2's second chunk while p1 holds ~55 B.
+    let mut p2_frames = Vec::new();
+    let _ = sender
+        .drive_peer(p2, 2, |f| {
+            p2_frames.push(f);
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(
+        recv.ingest_frame(p2, &p2_frames[0], Timestamp(11)),
+        Ok(None)
+    );
+    assert_eq!(
+        recv.ingest_frame(p2, &p2_frames[1], Timestamp(12)),
+        Err(BulkError::BufferBudgetExceeded)
+    );
+
+    // Cancel partially-sent transfer `id1` -> emits wire FLAG_CANCEL frame -> receiver frees p1's
+    // buffer immediately AND ignores late `second_p1_frame` instead of resurrecting!
+    assert!(sender.cancel_outbound(p1, id1));
+    let mut cancel_wire = None;
+    let c_out = sender
+        .drive_peer(p1, 1, |frame| {
+            cancel_wire = Some(frame);
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(c_out.frames_sent, 1);
+    assert_eq!(
+        recv.ingest_frame(p1, &cancel_wire.unwrap(), Timestamp(13)),
+        Ok(None)
+    );
+    assert_eq!(recv.active_inbound_transfers(p1), 0);
+    assert_eq!(recv.buffered_inbound_bytes(p1), 0);
+    // Late chunk cannot resurrect cancelled transfer!
+    assert_eq!(
+        recv.ingest_frame(p1, &second_p1_frame.unwrap(), Timestamp(14)),
+        Ok(None)
+    );
+    assert_eq!(recv.active_inbound_transfers(p1), 0);
+    // Now p2 fits inside global cap!
+    assert_eq!(
+        recv.ingest_frame(p2, &p2_frames[1], Timestamp(15)),
+        Ok(None)
+    );
+    assert!(recv.cancel_inbound(p2, 1));
+    assert_eq!(recv.global_buffered_inbound_bytes(), 0);
 }

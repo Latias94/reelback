@@ -372,7 +372,10 @@ fn sync_failures_are_bounded_and_never_invent_sessions() {
         for budget in [ZERO, PollBudget::default()] {
             let _ = driver.poll_client(Timestamp(0), &mut out, budget);
         }
-        assert!(out.is_empty());
+        assert!(matches!(
+            out.as_slice(),
+            [ClientTransportEvent::Disconnected { reason }] if *reason == fault
+        ));
         assert_eq!(driver.last_failure(), Some(fault));
         assert_eq!(calls.get(), if fault == FAULT { 300 } else { 1 });
         assert_eq!(
@@ -415,7 +418,12 @@ fn dial_abort_and_deadline_are_fenced_even_under_zero_budget() {
         driver.cancel();
         driver.cancel();
         let _ = driver.poll_client(Timestamp(u64::MAX), &mut out, PollBudget::default());
-        assert!(out.is_empty());
+        assert!(matches!(
+            out.as_slice(),
+            [ClientTransportEvent::Disconnected {
+                reason: DisconnectReason::LocalClose(0)
+            }]
+        ));
         assert_eq!(calls.get(), cancel_at.min(2));
         assert_eq!(
             driver.stop_reason(),
@@ -697,7 +705,7 @@ fn client_and_server_share_payloads_and_report_only_active_sessions() {
             matches!(received.as_slice(),[ClientTransportEvent::Message{lane:actual,payload,..}] if *actual==lane && payload.as_ptr()==body.as_ptr())
         );
     }
-    client.notify_visibility(false);
+    client.notify_visibility(false, now);
     assert!(!client.take_resync_needed());
     ClientTransport::disconnect(&mut client, DisconnectReason::LocalClose(7));
     assert_eq!(server.active_session_count(), 0);
@@ -894,4 +902,341 @@ fn bounded_event_queue_tracks_per_session_counts_across_evictions_and_drains() {
         (0, 0, 0)
     );
     assert_eq!(q.data_len(), 0);
+}
+
+#[test]
+fn wave_b4_goodput_estimator_is_idle_safe_and_spoof_resistant() {
+    use reelback_core::GoodputEstimator;
+    let mut est = GoodputEstimator::default();
+    assert_eq!(est.bps(), None);
+    // Initial watermark establishes baseline without emitting bogus 0 bps.
+    assert_eq!(est.observe_confirmed(0, 0, Timestamp(1_000_000)), None);
+    assert_eq!(est.bps(), None);
+    // Sub-100ms micro-window spoof is ignored.
+    assert_eq!(
+        est.observe_confirmed(10_000, 10_000, Timestamp(1_000_001)),
+        None
+    );
+    // Peer claiming confirmed > tx is rejected.
+    assert_eq!(
+        est.observe_confirmed(20_000, 10_000, Timestamp(1_200_000)),
+        None
+    );
+    // Valid 100ms window with 10_000 bytes confirmed -> 800_000 bps.
+    assert_eq!(
+        est.observe_confirmed(10_000, 10_000, Timestamp(1_100_000)),
+        Some(800_000)
+    );
+    // Idle 1-second tick (no new tx, no new confirmed) MUST preserve 800_000 bps, NOT decay to 0!
+    assert_eq!(
+        est.observe_confirmed(10_000, 10_000, Timestamp(2_100_000)),
+        None
+    );
+    assert_eq!(est.bps(), Some(800_000));
+    // Regressing watermark is rejected.
+    assert_eq!(
+        est.observe_confirmed(5_000, 10_000, Timestamp(2_500_000)),
+        None
+    );
+    assert_eq!(est.bps(), Some(800_000));
+}
+
+#[test]
+fn wave_b4_transport_mux_zero_budget_idle_and_mount_client_lifecycle() {
+    // 1. Idle mux with max_events == 0 must return has_pending_work == false (no CPU spin)
+    // while still polling every mounted driver and propagating next_wakeup!
+    let mut mux = TransportMux::new();
+    let srv_a = InMemoryServerDriver::new(InMemoryConfig::default(), SequentialAuthHook::default());
+    let srv_b = InMemoryServerDriver::new(InMemoryConfig::default(), SequentialAuthHook::default());
+    let _ka = mux.mount(srv_a);
+    let _kb = mux.mount(srv_b);
+    let mut out = Vec::new();
+    let idle = mux.poll(Timestamp(10), &mut out, ZERO);
+    assert!(!idle.has_pending_work);
+    assert!(out.is_empty());
+
+    // 2. mount_client automatically registers outbound route so pre-connect AuthRejected reaches
+    // the caller instead of being silently dropped, and unmount closes unpublished sessions!
+    let mut auth_srv = InMemoryServerDriver::new(InMemoryConfig::default(), |t: &[u8]| {
+        if t == b"good" {
+            Ok(PeerId(1))
+        } else {
+            Err(401)
+        }
+    });
+    let conn = auth_srv.connector();
+    let mut cli_mux = TransportMux::new();
+    let _bad_key = cli_mux.mount_client(conn.connect_local_client(b"bad".to_vec()));
+    let _ = auth_srv.poll(Timestamp(20), &mut Vec::new(), PollBudget::default());
+    out.clear();
+    let _ = cli_mux.poll(Timestamp(20), &mut out, PollBudget::default());
+    assert!(matches!(
+        out.as_slice(),
+        [TransportEvent::Disconnected {
+            reason: DisconnectReason::AuthRejected(401),
+            ..
+        }]
+    ));
+
+    // Unmount BEFORE first poll must still close the unpublished connected client session!
+    let good_key = cli_mux.mount_client(conn.connect_local_client(b"good".to_vec()));
+    let _ = auth_srv.poll(Timestamp(30), &mut Vec::new(), PollBudget::default());
+    assert_eq!(auth_srv.active_session_count(), 1);
+    let mut disconnects = Vec::new();
+    let removed = cli_mux.unmount(good_key, DisconnectReason::LocalClose(5), &mut disconnects);
+    assert!(removed.is_some());
+    assert_eq!(disconnects.len(), 1);
+    assert_eq!(auth_srv.active_session_count(), 0);
+}
+
+#[test]
+fn wave_b4_fallback_rfc8305_stagger_server_full_zero_budget_and_duplicate_peer_rival() {
+    use core::cell::{Cell, RefCell};
+    use std::rc::Rc;
+
+    // 1. reset_cycle_after_connected_us == 0 is rejected when retries are enabled.
+    assert_eq!(
+        FallbackTransportDriver::boxed(
+            vec![ROUTE],
+            ReconnectPolicy {
+                reset_cycle_after_connected_us: 0,
+                ..ReconnectPolicy::default()
+            },
+            |_| Err(FAULT)
+        )
+        .err(),
+        Some(FallbackConfigError::ZeroResetAfterConnected)
+    );
+
+    // 2. DisconnectReason::ServerFull is retryable and falls back to the next candidate!
+    let mut srv =
+        InMemoryServerDriver::new(InMemoryConfig::default(), SequentialAuthHook::default());
+    let conn = srv.connector();
+    let mut dialed = Vec::new();
+    let mut fb_full = FallbackTransportDriver::boxed(
+        vec![ROUTE, ROUTE],
+        ReconnectPolicy::no_reconnect(),
+        |idx| {
+            dialed.push(idx);
+            if idx == 0 {
+                Err(DisconnectReason::ServerFull)
+            } else {
+                Ok(Box::new(conn.connect_local_client(Vec::new())))
+            }
+        },
+    )
+    .unwrap();
+    let mut evs = Vec::new();
+    let _ = fb_full.poll_client(Timestamp(0), &mut evs, PollBudget::default());
+    let _ = srv.poll(Timestamp(0), &mut Vec::new(), PollBudget::default());
+    let _ = fb_full.poll_client(Timestamp(10), &mut evs, PollBudget::default());
+    assert!(matches!(
+        evs.as_slice(),
+        [ClientTransportEvent::Connected { .. }]
+    ));
+    assert_eq!(fb_full.active_candidate(), Some((1, "memory")));
+
+    // 3. RFC 8305 §5: synchronous middle-candidate failure at stagger time IMMEDIATELY dials
+    // candidate 2 without wasting another 250ms stagger delay!
+    struct NeverConnects;
+    impl ClientTransport for NeverConnects {
+        fn poll_client(
+            &mut self,
+            _: Timestamp,
+            _: &mut Vec<ClientTransportEvent>,
+            _: PollBudget,
+        ) -> PollOutcome {
+            PollOutcome::default()
+        }
+        fn try_send(
+            &mut self,
+            message: OutboundMessage,
+            _: Timestamp,
+        ) -> Result<(), RejectedMessage> {
+            Err(RejectedMessage {
+                message,
+                error: SendError::NotConnected,
+            })
+        }
+        fn capabilities(&self) -> Option<TransportCapabilities> {
+            None
+        }
+        fn payload_limits(&self) -> Option<PayloadLimits> {
+            None
+        }
+        fn telemetry(&self, _: Timestamp) -> Option<TransportTelemetry> {
+            None
+        }
+        fn flush(&mut self, _: Timestamp) {}
+        fn disconnect(&mut self, _: DisconnectReason) {}
+    }
+
+    let dials = Rc::new(RefCell::new(Vec::new()));
+    let dials_ref = dials.clone();
+    let mut fb_stagger = FallbackTransportDriver::boxed(
+        vec![
+            CandidateSpec::new("a", 2000),
+            CandidateSpec::new("b", 2000),
+            CandidateSpec::new("c", 2000),
+        ],
+        ReconnectPolicy::no_reconnect(),
+        move |idx| {
+            dials_ref.borrow_mut().push(idx);
+            if idx == 1 {
+                Err(FAULT)
+            } else {
+                Ok(Box::new(NeverConnects))
+            }
+        },
+    )
+    .unwrap();
+    evs.clear();
+    let _ = fb_stagger.poll_client(Timestamp(0), &mut evs, PollBudget::default());
+    assert_eq!(*dials.borrow(), vec![0]);
+    // At t = 250ms, candidate 1 fails synchronously -> candidate 2 MUST launch immediately at 250ms!
+    let _ = fb_stagger.poll_client(Timestamp::from_millis(250), &mut evs, PollBudget::default());
+    assert_eq!(*dials.borrow(), vec![0, 1, 2]);
+    assert_eq!(fb_stagger.racing_count(), 2);
+
+    // 4. Zero PollBudget at stagger time probes queued Connected on candidate 0 and NEVER dials
+    // candidate 1 spuriously!
+    let mut srv_z =
+        InMemoryServerDriver::new(InMemoryConfig::default(), SequentialAuthHook::default());
+    let conn_z = srv_z.connector();
+    let z_dials = Rc::new(Cell::new(0usize));
+    let z_dials_ref = z_dials.clone();
+    let mut fb_zero = FallbackTransportDriver::boxed(
+        vec![CandidateSpec::new("a", 2000), CandidateSpec::new("b", 2000)],
+        ReconnectPolicy::no_reconnect(),
+        move |idx| {
+            z_dials_ref.set(z_dials_ref.get() + 1);
+            assert_eq!(
+                idx, 0,
+                "candidate 1 must never be dialed when candidate 0 already connected"
+            );
+            Ok(Box::new(conn_z.connect_local_client(Vec::new())))
+        },
+    )
+    .unwrap();
+    evs.clear();
+    let _ = fb_zero.poll_client(Timestamp(0), &mut evs, ZERO);
+    let _ = srv_z.poll(Timestamp(10), &mut Vec::new(), PollBudget::default());
+    // At stagger time (250ms) with ZERO budget: candidate 0 is probed internally & wins without
+    // spawning candidate 1; Connected is staged in pending_events for the next non-zero poll!
+    let out_z = fb_zero.poll_client(Timestamp::from_millis(250), &mut evs, ZERO);
+    assert!(out_z.has_pending_work);
+    assert!(evs.is_empty());
+    assert_eq!(z_dials.get(), 1);
+    assert_eq!(fb_zero.active_candidate(), Some((0, "a")));
+    let _ = fb_zero.poll_client(Timestamp::from_millis(251), &mut evs, PollBudget::default());
+    assert!(matches!(
+        evs.as_slice(),
+        [ClientTransportEvent::Connected { .. }]
+    ));
+
+    // 5. Stopped FallbackTransportDriver returns SendError::Closed (not NotConnected).
+    fb_stagger.cancel();
+    assert_eq!(
+        fb_stagger
+            .try_send(OutboundMessage::fast_input(vec![1], None), Timestamp(300))
+            .unwrap_err()
+            .error,
+        SendError::Closed
+    );
+
+    // 6. Happy Eyeballs rival DUPLICATE_PEER (409) on candidate A while candidate B is still
+    // racing drops ONLY A and lets B win!
+    struct ScriptedCandidate {
+        event_at: Timestamp,
+        event: Option<ClientTransportEvent>,
+    }
+    impl ClientTransport for ScriptedCandidate {
+        fn poll_client(
+            &mut self,
+            now: Timestamp,
+            events: &mut Vec<ClientTransportEvent>,
+            budget: PollBudget,
+        ) -> PollOutcome {
+            if now >= self.event_at
+                && budget.max_events > 0
+                && let Some(ev) = self.event.take()
+            {
+                events.push(ev);
+            }
+            PollOutcome::default()
+        }
+        fn try_send(
+            &mut self,
+            message: OutboundMessage,
+            _: Timestamp,
+        ) -> Result<(), RejectedMessage> {
+            Err(RejectedMessage {
+                message,
+                error: SendError::NotConnected,
+            })
+        }
+        fn capabilities(&self) -> Option<TransportCapabilities> {
+            None
+        }
+        fn payload_limits(&self) -> Option<PayloadLimits> {
+            None
+        }
+        fn telemetry(&self, _: Timestamp) -> Option<TransportTelemetry> {
+            None
+        }
+        fn flush(&mut self, _: Timestamp) {}
+        fn disconnect(&mut self, _: DisconnectReason) {}
+    }
+
+    let mut fb_dup = FallbackTransportDriver::boxed(
+        vec![
+            CandidateSpec::new("wt", 2000),
+            CandidateSpec::new("ws", 2000),
+        ],
+        ReconnectPolicy::no_reconnect(),
+        |idx| {
+            if idx == 0 {
+                Ok(Box::new(ScriptedCandidate {
+                    event_at: Timestamp::from_millis(300),
+                    event: Some(ClientTransportEvent::Disconnected {
+                        reason: DisconnectReason::AuthRejected(
+                            reelback_core::DUPLICATE_PEER_DISCONNECT_CODE,
+                        ),
+                    }),
+                }))
+            } else {
+                Ok(Box::new(ScriptedCandidate {
+                    event_at: Timestamp::from_millis(310),
+                    event: Some(ClientTransportEvent::Connected {
+                        capabilities: TransportCapabilities {
+                            unreliable: UnreliableCapability::ReliableFallback,
+                            bulk: BulkCapability::ReliableOrdered,
+                            reliability_owner: TransportCapabilities::native_owners(
+                                ReliabilityOwner::Native,
+                            ),
+                            encrypted: true,
+                            native_telemetry: false,
+                        },
+                        limits: PayloadLimits::default(),
+                    }),
+                }))
+            }
+        },
+    )
+    .unwrap();
+    evs.clear();
+    let _ = fb_dup.poll_client(Timestamp(0), &mut evs, PollBudget::default());
+    let _ = fb_dup.poll_client(Timestamp::from_millis(250), &mut evs, PollBudget::default());
+    assert_eq!(fb_dup.racing_count(), 2);
+    // At 300ms, candidate 0 receives DUPLICATE_PEER (409) while candidate 1 is alive -> must NOT
+    // cancel candidate 1!
+    let _ = fb_dup.poll_client(Timestamp::from_millis(300), &mut evs, PollBudget::default());
+    assert_eq!(fb_dup.stop_reason(), None);
+    assert_eq!(fb_dup.racing_count(), 1);
+    let _ = fb_dup.poll_client(Timestamp::from_millis(310), &mut evs, PollBudget::default());
+    assert!(matches!(
+        evs.as_slice(),
+        [ClientTransportEvent::Connected { .. }]
+    ));
+    assert_eq!(fb_dup.active_candidate(), Some((1, "ws")));
 }

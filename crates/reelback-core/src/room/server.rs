@@ -21,7 +21,7 @@ use crate::replication::{
 use crate::replication::{PeerReplicationState, ReplicationError, ShadowTable};
 use crate::timeline::{CompletedTick, Timestamp};
 use crate::transport::{
-    DisconnectReason, FastAckMessage, Lane, OutboundMessage, PayloadLimits, PollBudget,
+    DisconnectReason, DriverKey, FastAckMessage, Lane, OutboundMessage, PayloadLimits, PollBudget,
     PollOutcome, SendError, TransportCapabilities, TransportDriver, TransportEvent, TransportMux,
     TransportTelemetry, UnreliableCapability,
 };
@@ -658,6 +658,32 @@ impl ServerRoom {
     #[inline]
     pub fn mux_mut(&mut self) -> &mut TransportMux {
         &mut self.mux
+    }
+
+    /// Unmounts a mounted transport driver from the room, running full per-peer teardown
+    /// (releasing `PeerId`s, replication state, and emitting [`ServerRoomEvent::PeerDisconnected`])
+    /// for every live session owned by that driver.
+    pub fn unmount_driver<D: TransportDriver + 'static>(
+        &mut self,
+        key: DriverKey<D>,
+        reason: DisconnectReason,
+        out_events: &mut Vec<ServerRoomEvent>,
+    ) -> Option<D> {
+        let mut synthetic = Vec::new();
+        let driver = self.mux.unmount(key, reason, &mut synthetic)?;
+        for ev in synthetic {
+            if let TransportEvent::Disconnected { session, reason } = ev
+                && let Some(removed) = self.peers.remove(&session)
+            {
+                self.ids.sessions.remove(&removed.peer);
+                out_events.push(ServerRoomEvent::PeerDisconnected {
+                    session,
+                    peer: removed.peer,
+                    reason,
+                });
+            }
+        }
+        Some(driver)
     }
 
     /// Read-only access to the room's [`SchemaTable`].
@@ -1941,7 +1967,8 @@ impl PackContext<'_> {
             self.config.input_ack_policy,
             InputAckPolicy::PiggybackOnState { .. }
         ) && peer_state.input_ack_dirty
-            // A fallback writer may shed an accepted snapshot before it reaches the wire.
+            // On ReliableFallback (`ws://`), keep standalone `InputAck` on `UnreliableFast` and
+            // pure state snapshots on `UnreliableLatest` so snapshots remain independently sheddable.
             && peer_state.capabilities.unreliable != UnreliableCapability::ReliableFallback
             && peer_mtu > SERVER_INPUT_ACK_BYTES + crate::wire_tags::STATE_BATCH_HEADER_BYTES
         {
@@ -2189,7 +2216,14 @@ impl InGamePeerState {
         if summary.record_count > 0
             && let Some(slice) = work.datagram_buf.get(..summary.bytes_written)
         {
-            let msg = OutboundMessage::fast_snapshot(slice.to_vec(), None);
+            // Packets carrying a piggybacked `InputAck` (`0x55`) MUST travel on
+            // `Lane::UnreliableFast` (never replaceable `UnreliableLatest`) so a newer pure state
+            // snapshot in a driver's latest-wins slot can never overwrite and drop the final ACK.
+            let msg = if work.piggybacked_input_ack {
+                OutboundMessage::fast_input(slice.to_vec(), None)
+            } else {
+                OutboundMessage::fast_snapshot(slice.to_vec(), None)
+            };
             match mux.try_send(session, msg, now) {
                 Ok(()) => {
                     work.dispatched_bytes = work

@@ -191,8 +191,8 @@ impl<const WS: bool> BrowserDriver<WS> {
         self.core.borrow_mut().take_foreground_resync_needed()
     }
 
-    fn notify_page_visibility(&mut self, visible: bool) {
-        self.core.borrow_mut().notify_page_visibility(visible);
+    fn notify_page_visibility(&mut self, visible: bool, now: Timestamp) {
+        self.core.borrow_mut().notify_page_visibility(visible, now);
         let _ = self.pump_commands();
     }
 
@@ -299,8 +299,8 @@ impl<const WS: bool> ClientTransport for BrowserDriver<WS> {
         let _ = self.pump_commands();
     }
 
-    fn notify_visibility(&mut self, visible: bool) {
-        self.notify_page_visibility(visible);
+    fn notify_visibility(&mut self, visible: bool, now: Timestamp) {
+        self.notify_page_visibility(visible, now);
     }
 
     fn take_resync_needed(&mut self) -> bool {

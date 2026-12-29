@@ -485,7 +485,7 @@ pub(crate) struct StateUpdate {
     pub authority_epoch: u32,
     pub state_seq: u32,
     pub sample: KinematicSample,
-    pub payload: Vec<u8>,
+    pub payload: reelback_core::Payload,
 }
 
 struct EntityRecord {
@@ -1508,7 +1508,7 @@ mod tests {
                         observed_at: now,
                         teleport_epoch: 0,
                     },
-                    payload: alloc::vec![42],
+                    payload: reelback_core::Payload::from(alloc::vec![42]),
                 },
                 1,
                 1,

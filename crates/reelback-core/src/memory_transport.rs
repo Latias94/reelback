@@ -533,63 +533,58 @@ impl InMemoryClientDriver {
         self.rejected.is_some()
     }
 }
-macro_rules! endpoint_driver {
-    ($ty:ty) => {
-        impl TransportDriver for $ty {
-            fn poll(
-                &mut self,
-                now: Timestamp,
-                out: &mut Vec<TransportEvent>,
-                budget: PollBudget,
-            ) -> PollOutcome {
-                if self.prepare(out, budget) {
-                    return PollOutcome {
-                        has_pending_work: true,
-                        ..Default::default()
-                    };
-                }
-                self.endpoint
-                    .hub
-                    .borrow_mut()
-                    .drain(self.endpoint.client, now, out, budget)
-            }
-            fn try_send(
-                &mut self,
-                id: SessionId,
-                msg: OutboundMessage,
-                now: Timestamp,
-            ) -> Result<(), RejectedMessage> {
-                self.endpoint.send(id, msg, now)
-            }
-            fn payload_limits(&self, id: SessionId) -> Option<PayloadLimits> {
-                self.endpoint.inspect(id, |s| s.limits)
-            }
-            fn capabilities(&self, id: SessionId) -> Option<TransportCapabilities> {
-                self.endpoint.inspect(id, Session::capabilities)
-            }
-            fn telemetry(&self, id: SessionId, now: Timestamp) -> Option<TransportTelemetry> {
-                self.endpoint.inspect(id, |s| TransportTelemetry {
-                    sampled_at: now,
-                    ..s.half(self.endpoint.side()).stats
-                })
-            }
-            fn flush(&mut self, _: Timestamp) {}
-            fn disconnect(&mut self, id: SessionId, reason: DisconnectReason) {
-                if !self.endpoint.accepts(id) {
-                    return;
-                }
-                let mut hub = self.endpoint.hub.borrow_mut();
-                if let Some(s) = hub.sessions.get_mut(&id) {
-                    s.close(id, self.endpoint.side(), reason, false);
-                    if s.peer.is_none() {
-                        hub.pending.retain(|(session, _)| *session != id);
-                    }
-                }
+impl TransportDriver for InMemoryServerDriver {
+    fn poll(
+        &mut self,
+        now: Timestamp,
+        out: &mut Vec<TransportEvent>,
+        budget: PollBudget,
+    ) -> PollOutcome {
+        if self.prepare(out, budget) {
+            return PollOutcome {
+                has_pending_work: true,
+                ..Default::default()
+            };
+        }
+        self.endpoint
+            .hub
+            .borrow_mut()
+            .drain(self.endpoint.client, now, out, budget)
+    }
+    fn try_send(
+        &mut self,
+        id: SessionId,
+        msg: OutboundMessage,
+        now: Timestamp,
+    ) -> Result<(), RejectedMessage> {
+        self.endpoint.send(id, msg, now)
+    }
+    fn payload_limits(&self, id: SessionId) -> Option<PayloadLimits> {
+        self.endpoint.inspect(id, |s| s.limits)
+    }
+    fn capabilities(&self, id: SessionId) -> Option<TransportCapabilities> {
+        self.endpoint.inspect(id, Session::capabilities)
+    }
+    fn telemetry(&self, id: SessionId, now: Timestamp) -> Option<TransportTelemetry> {
+        self.endpoint.inspect(id, |s| TransportTelemetry {
+            sampled_at: now,
+            ..s.half(self.endpoint.side()).stats
+        })
+    }
+    fn flush(&mut self, _: Timestamp) {}
+    fn disconnect(&mut self, id: SessionId, reason: DisconnectReason) {
+        if !self.endpoint.accepts(id) {
+            return;
+        }
+        let mut hub = self.endpoint.hub.borrow_mut();
+        if let Some(s) = hub.sessions.get_mut(&id) {
+            s.close(id, self.endpoint.side(), reason, false);
+            if s.peer.is_none() {
+                hub.pending.retain(|(session, _)| *session != id);
             }
         }
-    };
+    }
 }
-endpoint_driver!(InMemoryServerDriver);
 
 impl crate::ServerTransport for InMemoryServerDriver {
     fn peer_id(&self, session: SessionId) -> Option<PeerId> {
