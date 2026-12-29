@@ -15,7 +15,7 @@ pub(super) fn expand_replicate(ast: &DeriveInput) -> syn::Result<TokenStream2> {
     let assign_id =
         id.map(|id| quote!(.map(|__reelback_schema| __reelback_schema.with_id(#wire_crate::ComponentId(#id)))));
     let mut desc_tokens = Vec::new();
-    let mut const_asserts = Vec::new();
+    let mut schema_checks = Vec::new();
     let mut encode_stmts = Vec::with_capacity(parsed_fields.len());
     let mut decode_stmts = Vec::with_capacity(parsed_fields.len());
     let mut apply_decode_stmts = Vec::with_capacity(parsed_fields.len());
@@ -24,7 +24,7 @@ pub(super) fn expand_replicate(ast: &DeriveInput) -> syn::Result<TokenStream2> {
 
     for (ident, default) in skipped {
         let init = match default {
-            Some(expr) => quote!(#expr),
+            Some(expr) => quote!((#expr)),
             None => quote!(::core::default::Default::default()),
         };
         field_inits.push(quote!(#ident: #init));
@@ -66,7 +66,7 @@ pub(super) fn expand_replicate(ast: &DeriveInput) -> syn::Result<TokenStream2> {
             };
             view_expr = quote!((#view_expr).union(#mask));
         }
-        let codec = pf.scalar_codec(&wire_crate, &mut const_asserts);
+        let codec = pf.scalar_codec(&wire_crate, &mut schema_checks);
         let (encode_field, decode_value_expr) = pf.expand_shape(
             &wire_crate,
             &view_expr,
@@ -100,7 +100,7 @@ pub(super) fn expand_replicate(ast: &DeriveInput) -> syn::Result<TokenStream2> {
             #[automatically_derived]
             impl #wire_crate::ReplicateShadow for #struct_ident {
                 fn component_schema() -> ::core::result::Result<#wire_crate::ComponentSchema, #wire_crate::EncodeError> {
-                    #( #const_asserts )*
+                    #( #schema_checks )*
                     #wire_crate::ComponentSchema::new(
                         #schema_name, #schema_version, const { &[ #( #desc_tokens ),* ] }
                     ) #assign_id
@@ -154,7 +154,7 @@ impl ParsedField<'_> {
     fn scalar_codec(
         &self,
         wire_crate: &Path,
-        const_asserts: &mut Vec<TokenStream2>,
+        schema_checks: &mut Vec<TokenStream2>,
     ) -> shape::ScalarCodec {
         let value_type = self.value_type;
 
@@ -188,6 +188,11 @@ impl ParsedField<'_> {
                 ("quat32", 1, quote!(Quat32), quote!())
             }
             ParsedFieldKind::FixedVec { min, max, bits, .. } => {
+                schema_checks.push(quote! {
+                    if !#wire_crate::quant::fixed_grid_is_canonical(#min, #max, #bits) {
+                        return ::core::result::Result::Err(#wire_crate::EncodeError::InvalidSchema);
+                    }
+                });
                 let last = (1u32 << bits) - 1;
                 value = quote!(#wire_crate::quant::quantize_fixed(#binding,#min,#max,#bits)?);
                 (
@@ -249,7 +254,7 @@ impl ParsedField<'_> {
                     quote!(#max)
                 } else {
                     value = quote!(<#value_type as #wire_crate::ReplicatedEnum>::to_wire(#binding));
-                    const_asserts.push(quote! {
+                    schema_checks.push(quote! {
                         const { ::core::assert!(
                             <#value_type as #wire_crate::ReplicatedEnum>::VARIANT_NAMES.len() as ::core::primitive::u64
                                 == <#value_type as #wire_crate::ReplicatedEnum>::MAX_ORDINAL as ::core::primitive::u64 + 1
@@ -261,7 +266,7 @@ impl ParsedField<'_> {
             }
         };
         let kind = quote!(#wire_crate::FieldKind::#kind);
-        const_asserts.push(quote!(
+        schema_checks.push(quote!(
             const { ::core::assert!((#kind).validate().is_ok(),"invalid reelback field parameters") };
         ));
         let write = format_ident!("encode_{}", name);

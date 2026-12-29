@@ -51,7 +51,10 @@ pub trait ReplicateShadow: Sized {
     /// Decodes a typed component value from aligned `[u32]` shadow words (validating all fields).
     fn decode_shadow(words: &[u32]) -> Result<Self, DecodeError>;
 
-    /// Applies all replicated fields while preserving local-only state.
+    /// Delegates to [`Self::apply_shadow_for_view`] with [`ViewMask::ALL`].
+    /// The derive updates replicated fields in place and preserves `#[reelback(skip)]` fields.
+    /// Manual implementations with local-only state **must** override
+    /// [`Self::apply_shadow_for_view`] to preserve that state.
     fn apply_shadow(&mut self, words: &[u32]) -> Result<(), DecodeError> {
         self.apply_shadow_for_view(words, ViewMask::ALL)
     }
@@ -61,9 +64,13 @@ pub trait ReplicateShadow: Sized {
     /// never fail domain checks on non-zero-origin fields (e.g. `DyadicI64` with `cell_min > 0`).
     ///
     /// **Atomicity & safety contract**: implementations MUST validate all visible fields before
-    /// mutating `self` (so returning `Err` leaves `self` untouched). The default implementation
-    /// fails closed on partial views (`view != ViewMask::ALL`) so manual implementations cannot
-    /// accidentally clobber hidden fields.
+    /// mutating `self` (so returning `Err` leaves `self` untouched).
+    ///
+    /// The default rejects partial views and replaces the entire value with
+    /// `*self = Self::decode_shadow(words)?` for [`ViewMask::ALL`]. Manual implementations
+    /// with local-only fields **must** override this method and commit only visible fields.
+    /// `#[derive(Replicate)]` does this for every view, leaving `#[reelback(skip)]` fields
+    /// untouched. Their defaults are used only when constructing a new value.
     fn apply_shadow_for_view(&mut self, words: &[u32], view: ViewMask) -> Result<(), DecodeError> {
         if view != ViewMask::ALL {
             return Err(DecodeError::SchemaMismatch);
@@ -73,31 +80,38 @@ pub trait ReplicateShadow: Sized {
     }
 }
 
-/// Zero-overhead compile-time typed handle binding a [`ReplicateShadow`] Rust struct `T` to its
-/// deterministic [`ComponentId`].
+/// Typed handle binding a [`ReplicateShadow`] type to its protocol ID and schema layout.
 ///
 /// Returned by [`SchemaTable::register_replicated`] or constructed via [`TypedComponent::new`],
 /// preventing mismatched `(T, ComponentId)` arguments on typed room upserts and decodes without
 /// re-hashing schemas per tick.
 pub struct TypedComponent<T: ReplicateShadow> {
     id: ComponentId,
+    fingerprint: SchemaFingerprint,
+    word_count: usize,
+    complete_views: u16,
     _marker: core::marker::PhantomData<fn() -> T>,
 }
 
 impl<T: ReplicateShadow> TypedComponent<T> {
     /// Derives the typed component handle from `T::component_schema()`.
     pub fn new() -> Result<Self, EncodeError> {
-        Ok(Self {
-            id: T::component_schema()?.id(),
-            _marker: core::marker::PhantomData,
-        })
+        Ok(Self::from_schema(&T::component_schema()?))
     }
 
-    #[cfg(feature = "alloc")]
-    #[inline]
-    pub(crate) const fn from_registered_id(id: ComponentId) -> Self {
+    pub(super) fn from_schema(schema: &ComponentSchema) -> Self {
+        // One bit for each possible union of the four observer permissions.
+        let mut complete_views = 0u16;
+        for bits in 0..=ViewMask::ALL.bits() {
+            if schema.is_full_view(ViewMask(bits)) {
+                complete_views |= 1 << bits;
+            }
+        }
         Self {
-            id,
+            id: schema.id(),
+            fingerprint: schema.fingerprint(),
+            word_count: schema.word_count(),
+            complete_views,
             _marker: core::marker::PhantomData,
         }
     }
@@ -109,10 +123,32 @@ impl<T: ReplicateShadow> TypedComponent<T> {
         self.id
     }
 
-    /// Rebuilds the descriptor on demand while keeping the handle ID-sized.
+    /// Returns the cached layout fingerprint, independent of any explicit ID.
+    #[must_use]
+    pub const fn fingerprint(self) -> SchemaFingerprint {
+        self.fingerprint
+    }
+
+    /// Returns the exact full-width shadow length, including hidden fields.
+    #[must_use]
+    pub const fn word_count(self) -> usize {
+        self.word_count
+    }
+
+    pub(super) fn is_full_view(self, view: ViewMask) -> bool {
+        self.complete_views & (1 << view.bits()) != 0
+    }
+
+    pub(super) fn matches(self, schema: &ComponentSchema) -> bool {
+        self.id == schema.id()
+            && self.fingerprint == schema.fingerprint()
+            && self.word_count == schema.word_count()
+    }
+
+    /// Rebuilds the full descriptor on demand and checks it against the cached identity.
     pub fn schema(self) -> Result<ComponentSchema, DecodeError> {
         let schema = T::component_schema().map_err(|_| DecodeError::SchemaMismatch)?;
-        if schema.id() != self.id {
+        if !self.matches(&schema) {
             return Err(DecodeError::SchemaMismatch);
         }
         Ok(schema)
@@ -130,14 +166,18 @@ impl<T: ReplicateShadow> Clone for TypedComponent<T> {
 
 impl<T: ReplicateShadow> core::fmt::Debug for TypedComponent<T> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_tuple("TypedComponent").field(&self.id).finish()
+        f.debug_struct("TypedComponent")
+            .field("id", &self.id)
+            .field("fingerprint", &self.fingerprint)
+            .field("word_count", &self.word_count)
+            .finish()
     }
 }
 
 impl<T: ReplicateShadow> PartialEq for TypedComponent<T> {
     #[inline]
     fn eq(&self, other: &Self) -> bool {
-        self.id == other.id
+        self.id == other.id && self.fingerprint == other.fingerprint
     }
 }
 
@@ -153,7 +193,7 @@ impl<T: ReplicateShadow> PartialOrd for TypedComponent<T> {
 impl<T: ReplicateShadow> Ord for TypedComponent<T> {
     #[inline]
     fn cmp(&self, other: &Self) -> core::cmp::Ordering {
-        self.id.cmp(&other.id)
+        (self.id, &self.fingerprint.0).cmp(&(other.id, &other.fingerprint.0))
     }
 }
 
@@ -161,6 +201,7 @@ impl<T: ReplicateShadow> core::hash::Hash for TypedComponent<T> {
     #[inline]
     fn hash<H: core::hash::Hasher>(&self, state: &mut H) {
         self.id.hash(state);
+        self.fingerprint.hash(state);
     }
 }
 

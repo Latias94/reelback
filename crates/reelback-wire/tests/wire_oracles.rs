@@ -50,6 +50,35 @@ const VEHICLE_FIELDS: &[FieldDesc] = &[
 ];
 
 #[test]
+fn dyadic_float_gate_checks_magnitude_before_rounding() {
+    for bits in [0, 10, 24] {
+        for sign in [1.0, -1.0] {
+            for value in [0.0, 1e-20] {
+                assert_eq!(q_abs_from_f64(sign * value, bits), Ok(0));
+            }
+            for tiny in [
+                1e-20_f64.next_down(),
+                1e-21,
+                1e-30,
+                f64::MIN_POSITIVE / 2.0,
+                f64::from_bits(1),
+            ] {
+                assert_eq!(
+                    q_abs_from_f64(sign * tiny, bits),
+                    Err(EncodeError::NonCanonicalFloat)
+                );
+            }
+            for value in [f64::NAN, f64::INFINITY] {
+                assert_eq!(
+                    q_abs_from_f64(sign * value, bits),
+                    Err(EncodeError::NonFiniteFloat)
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn bitstream_roundtrip_and_offset_aware_lengths() {
     for prefix_bits in 0..8u8 {
         let mut buf = [0u8; 64];

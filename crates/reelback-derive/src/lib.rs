@@ -8,9 +8,9 @@
 //! # Supported Struct Attributes
 //! - `#[reelback(name = "CustomName", version = 2, crate_path = "::reelback::wire")]`
 //! - `#[reelback(component_id = 1, facade)]` selects `::reelback::wire` and an explicit ID.
-//!   Both options are independent. With only `reelback` in Cargo's `[dependencies]`,
-//!   the macro selects the facade automatically. Otherwise it defaults to `::reelback_wire`.
-//!   Use `crate_path` for aliases or conditional dependencies. By default the
+//!   Both options are independent. The macro selects the facade when normal dependencies
+//!   name `reelback` without `reelback-wire`. It considers all target tables without
+//!   evaluating their predicates. Use `crate_path` for aliases or conflicting targets. By default the
 //!   schema hash determines the ID. Assign unique IDs when managing them explicitly.
 //!
 //! # Supported Field Attributes
@@ -21,6 +21,7 @@
 //!   Precision is 0..=24 bits. Each axis stores a signed 54-bit lattice coordinate.
 //! - `#[reelback(fixed_vec3, min = -10, max = 10, bits = 12)]` maps `[f32; 3]` to
 //!   inclusive uniform grids with 1..=24 bits. Supply numeric literals for the bounds.
+//!   Schema construction rejects grids with aliased or noncanonical decoded values.
 //!   Use `fixed_vec2` or `dyadic_vec2` for pairs. Each axis supports residuals.
 //! - `#[reelback(bool)]` (`bool`)
 //! - `#[reelback(bounded_u32(min = 0, max = 100))]` (`u32`)
@@ -147,6 +148,15 @@ const MAX_SCHEMA_FIELDS: usize = 64;
 /// struct Local { #[reelback(skip, view = "owner")] cache: String }
 /// ```
 ///
+/// A quoted default must be a valid Rust expression.
+/// ```compile_fail
+/// #[derive(reelback_derive::Replicate)]
+/// struct InvalidDefault {
+///     #[reelback(bool)] active: bool,
+///     #[reelback(skip, default = "[0; ]")] cache: [u8; 4],
+/// }
+/// ```
+///
 /// A rotation uses four XYZW values.
 /// ```compile_fail
 /// #[derive(reelback_derive::Replicate)]
@@ -264,6 +274,10 @@ mod tests {
     #[test]
     fn adapter_errors_identify_the_invalid_field_contract() {
         for (fields, expected) in [
+            (
+                r#"#[reelback(skip, default = "")] a: ()"#,
+                "nonempty default expression",
+            ),
             ("#[reelback(skip, id=1)] a: u32", "skip cannot be combined"),
             (
                 "#[reelback(bits=8, skip)] a: u32",

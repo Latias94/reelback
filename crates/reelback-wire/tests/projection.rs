@@ -12,7 +12,7 @@ impl ReplicateShadow for Flags {
             FieldDesc::new("alive", FieldKind::Bool).with_view(ViewMask::PUBLIC),
             FieldDesc::new("ready", FieldKind::Bool).with_view(ViewMask::OWNER),
         ];
-        ComponentSchema::new("Flags", 1, FIELDS)
+        Ok(ComponentSchema::new("Flags", 1, FIELDS)?.with_id(ComponentId(42)))
     }
     fn encode_shadow(&self, words: &mut [u32]) -> Result<(), EncodeError> {
         shadow_codec::encode_bool(words, 0, self.0)?;
@@ -104,10 +104,119 @@ fn projection_checks_ids_layout_and_exact_word_count_before_dispatch() {
     ] {
         assert!(!projection.is_complete_for(&schema));
         assert_eq!(projection.apply(handle, &mut target), Err(error));
+        assert_eq!(
+            projection.apply_with_schema(handle, &schema, &mut target),
+            Err(error)
+        );
         assert_eq!(projection.decode(handle, &schema), Err(error));
         assert_eq!(projection.decode_complete(handle), Err(error));
         assert_eq!(target, Flags(false, false));
     }
+}
+
+#[test]
+fn bound_projections_reject_reused_ids_even_at_the_same_width() {
+    let handle = TypedComponent::<Flags>::new().unwrap();
+    let schema = Flags::component_schema().unwrap();
+    const OLD: &[FieldDesc] = &[
+        FieldDesc::new("alive", FieldKind::Bool).with_view(ViewMask::OWNER),
+        FieldDesc::new("ready", FieldKind::Bool).with_view(ViewMask::PUBLIC),
+    ];
+    let old = ComponentSchema::new("Flags", 1, OLD)
+        .unwrap()
+        .with_id(ComponentId(42));
+    assert_eq!(old.id(), handle.id());
+    assert_eq!(old.word_count(), handle.word_count());
+    assert_ne!(old.fingerprint(), handle.fingerprint());
+    let mut target = Flags(false, false);
+    let mismatch = DecodeError::SchemaMismatch;
+    let stale = ComponentProjection::from_schema(&old, ViewMask::ALL, &[1, 1]);
+    assert!(!stale.is_complete_for(&schema));
+    assert_eq!(stale.apply(handle, &mut target), Err(mismatch));
+    assert_eq!(stale.decode_complete(handle), Err(mismatch));
+    for supplied in [&schema, &old] {
+        assert_eq!(
+            stale.apply_with_schema(handle, supplied, &mut target),
+            Err(mismatch)
+        );
+        assert_eq!(stale.decode(handle, supplied), Err(mismatch));
+    }
+    let current = ComponentProjection::from_schema(&schema, ViewMask::ALL, &[1, 1]);
+    assert_eq!(
+        current.apply_with_schema(handle, &old, &mut target),
+        Err(mismatch)
+    );
+    assert_eq!(current.decode(handle, &old), Err(mismatch));
+    assert_eq!(target, Flags(false, false));
+}
+
+#[test]
+fn manual_apply_preserves_local_state_without_rebuilding_the_schema() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static BUILDS: AtomicUsize = AtomicUsize::new(0);
+    #[derive(Debug, PartialEq)]
+    struct LocalFlags {
+        flags: Flags,
+        cache: u32,
+    }
+    impl ReplicateShadow for LocalFlags {
+        fn component_schema() -> Result<ComponentSchema, EncodeError> {
+            BUILDS.fetch_add(1, Ordering::Relaxed);
+            Flags::component_schema()
+        }
+        fn encode_shadow(&self, words: &mut [u32]) -> Result<(), EncodeError> {
+            self.flags.encode_shadow(words)
+        }
+        fn decode_shadow(words: &[u32]) -> Result<Self, DecodeError> {
+            Ok(Self {
+                flags: Flags::decode_shadow(words)?,
+                cache: 0,
+            })
+        }
+        fn apply_shadow_for_view(
+            &mut self,
+            words: &[u32],
+            view: ViewMask,
+        ) -> Result<(), DecodeError> {
+            self.flags.apply_shadow_for_view(words, view)
+        }
+    }
+    let schema = Flags::component_schema().unwrap();
+    let handle = TypedComponent::<LocalFlags>::new().unwrap();
+    assert_eq!(BUILDS.load(Ordering::Relaxed), 1);
+    assert_eq!(handle.fingerprint(), schema.fingerprint());
+    assert_eq!(handle.word_count(), schema.word_count());
+    #[cfg(feature = "alloc")]
+    let handle = {
+        let registered = reelback_wire::SchemaTable::new()
+            .register_replicated::<LocalFlags>()
+            .unwrap();
+        assert_eq!(registered, handle);
+        assert_eq!(BUILDS.load(Ordering::Relaxed), 2);
+        registered
+    };
+    let before = BUILDS.load(Ordering::Relaxed);
+    let mut target = LocalFlags {
+        flags: Flags(false, false),
+        cache: 99,
+    };
+    target.apply_shadow(&[1, 1]).unwrap();
+    assert_eq!(target.flags, Flags(true, true));
+    assert_eq!(target.cache, 99);
+    for bits in 0..=ViewMask::ALL.bits() {
+        let view = ViewMask::from_bits(bits).unwrap();
+        let projection = ComponentProjection::from_schema(&schema, view, &[0, 1]);
+        projection.apply(handle, &mut target).unwrap();
+        projection
+            .apply_with_schema(handle, &schema, &mut target)
+            .unwrap();
+        assert_eq!(target.cache, 99);
+        let decoded = projection.decode_complete(handle);
+        assert_eq!(decoded.is_ok(), schema.is_full_view(view));
+        assert_eq!(projection.decode(handle, &schema), decoded);
+    }
+    assert_eq!(target.flags, Flags(false, true));
+    assert_eq!(BUILDS.load(Ordering::Relaxed), before);
 }
 
 #[test]
@@ -179,6 +288,44 @@ fn fixed_codes_check_bounds_and_reencode_canonically() {
         let value = dequantize_fixed(code, -10., 10., 12).unwrap();
         assert_eq!(quantize_fixed(value, -10., 10., 12), Ok(code));
     }
+}
+
+#[test]
+fn fixed_grid_validation_matches_the_scalar_codec_at_precision_boundaries() {
+    use reelback_wire::quant::{dequantize_fixed, fixed_grid_is_canonical, quantize_fixed};
+    for bits in 1..=12 {
+        let last = (1u32 << bits) - 1;
+        let aligned = f32::from_bits(1f32.to_bits() + last);
+        for (min, max) in [
+            (1., aligned.next_down()),
+            (1., aligned),
+            (-aligned, -1.),
+            (1., aligned.next_up()),
+            (0., 1e-20),
+            (-1e-20, 0.),
+            (-1e-20, 2e-20),
+            (-1., 2.),
+            (-f32::MAX, f32::MAX),
+        ] {
+            let mut previous = f32::NEG_INFINITY;
+            let valid = (0..=last).all(|code| {
+                let Ok(value) = dequantize_fixed(code, min, max, bits) else {
+                    return false;
+                };
+                let increasing = value > previous;
+                previous = value;
+                increasing && quantize_fixed(value, min, max, bits) == Ok(code)
+            });
+            assert_eq!(
+                fixed_grid_is_canonical(min, max, bits),
+                valid,
+                "{min}..{max} at {bits} bits"
+            );
+        }
+    }
+    assert!(fixed_grid_is_canonical(0., 1., 24));
+    assert!(fixed_grid_is_canonical(0., 16_777_215., 24));
+    assert!(!fixed_grid_is_canonical(1., 2., 24));
 }
 
 #[test]

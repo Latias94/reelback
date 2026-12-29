@@ -61,13 +61,14 @@ impl SchemaTable {
     }
 
     /// Registers a `#[derive(Replicate)]` (or manual [`ReplicateShadow`]) component type directly
-    /// and returns its zero-overhead compile-time [`TypedComponent<T>`] handle.
+    /// and returns a [`TypedComponent<T>`] cached from the same descriptor.
     pub fn register_replicated<T: ReplicateShadow>(
         &mut self,
     ) -> Result<TypedComponent<T>, EncodeError> {
         let schema = T::component_schema()?;
-        let id = self.register(schema)?;
-        Ok(TypedComponent::from_registered_id(id))
+        let component = TypedComponent::from_schema(&schema);
+        self.register(schema)?;
+        Ok(component)
     }
 
     /// Looks up a registered component schema by ID in `O(log N)`.
