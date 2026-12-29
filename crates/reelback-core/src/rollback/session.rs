@@ -1,6 +1,6 @@
 //! Single-owner transactional `DeterministicSession` and `RollbackConfig`.
 
-use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::vec::Vec;
 
 use crate::diagnostics::{DesyncReport, TelemetryEvent, TelemetrySink};
@@ -202,6 +202,17 @@ struct RollbackCore<S, I, E> {
     state: CoreState<S, I, E>,
     scratch: PlanScratch<S, I>,
 }
+/// One irreversible simulation step in player slot order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SettledFrame<I> {
+    /// Completed simulation tick.
+    pub tick: CompletedTick,
+    /// Confirmed inputs, including replacements and predictions ratified by a Mode B cut.
+    pub inputs: Vec<I>,
+    /// Post-step digest when enabled for this tick.
+    pub state_digest: Option<[u8; 32]>,
+}
+
 struct CoreState<S, I, E> {
     config: RollbackConfig,
     status: SessionStatus,
@@ -217,6 +228,8 @@ struct CoreState<S, I, E> {
     timeline_initialized: bool,
     basis: ChecksumBasis,
     settled_log: SettledPrefixLog,
+    settled_frames: VecDeque<SettledFrame<I>>,
+    settled_capacity: usize,
     effects: ConfirmedEffectQueue<E>,
     total_replay_steps: u64,
 }
@@ -308,6 +321,8 @@ impl<S, I: Clone + PartialEq, E> RollbackCore<S, I, E> {
                 frontier: VerificationFrontier::default(),
                 timeline_initialized: false,
                 basis: ChecksumBasis::default(),
+                settled_frames: VecDeque::new(),
+                settled_capacity: 256,
                 settled_log: SettledPrefixLog::new(config.settled_log_capacity),
                 effects: ConfirmedEffectQueue::new(),
                 total_replay_steps: 0,
@@ -453,6 +468,7 @@ impl<S, I: Clone + PartialEq, E> RollbackCore<S, I, E> {
         p: &impl InputPredictor<I>,
         t: &mut impl TelemetrySink,
         mut patch: Option<Correction<'_, '_, B>>,
+        mut observe: impl FnMut(CompletedTick, &B),
     ) -> Result<ReconcileOutcome, RollbackAbort<B::Error>> {
         let state = &self.state;
         if !state.runnable() {
@@ -540,6 +556,9 @@ impl<S, I: Clone + PartialEq, E> RollbackCore<S, I, E> {
                     },
                 )?;
                 state.stage_digest(b, frame.after_step(), &mut scratch.digests)?;
+                if state.should_digest_tick(frame.after_step()) {
+                    observe(frame.after_step(), b);
+                }
             }
             Ok(())
         })?;
@@ -937,11 +956,38 @@ impl<S, I: Clone + PartialEq, E> CoreState<S, I, E> {
                 .unwrap_or(self.floor_frame);
             for raw in start.get()..=target.get() {
                 let tick = CompletedTick(raw);
+                let inputs = if self.settled_capacity > 0 {
+                    let Some(inputs) = self
+                        .queues
+                        .iter()
+                        .map(|q| {
+                            q.settled_input(BeforeFrame(raw), &self.default_input)
+                                .cloned()
+                        })
+                        .collect::<Option<Vec<_>>>()
+                    else {
+                        self.status = SessionStatus::Resynchronizing(ResyncReason::InputGap);
+                        break;
+                    };
+                    Some(inputs)
+                } else {
+                    None
+                };
                 let digest = self.speculative_digests.remove(raw);
                 if (self.should_digest_tick(tick) && digest.is_none())
                     || !self.frontier.mark_committed(tick)
                 {
                     break;
+                }
+                if let Some(inputs) = inputs {
+                    if self.settled_frames.len() == self.settled_capacity {
+                        self.settled_frames.pop_front();
+                    }
+                    self.settled_frames.push_back(SettledFrame {
+                        tick,
+                        inputs,
+                        state_digest: digest,
+                    });
                 }
                 if let Some(d) = digest {
                     self.settled_log.record_settled(tick, d, self.basis.token);
@@ -1274,6 +1320,7 @@ impl<S, I: Clone + PartialEq, E> CoreState<S, I, E> {
             }
         }
         self.speculative_digests.clear();
+        self.settled_frames.clear();
         self.first_incorrect_frame = None;
         if !same_epoch {
             self.frontier = VerificationFrontier::default();
@@ -1364,6 +1411,18 @@ macro_rules! common_api {
             pub const fn basis(&self) -> ChecksumBasis {
                 self.core.state.basis
             }
+            /// Consume committed frames oldest first. Stopping early preserves unread frames.
+            /// Installing a checkpoint resets the stream.
+            pub fn drain_settled_frames(&mut self) -> impl Iterator<Item = SettledFrame<I>> + '_ {
+                core::iter::from_fn(|| self.core.state.settled_frames.pop_front())
+            }
+            /// Retain at most this many frames (default 256). Zero disables capture.
+            pub fn set_settled_frame_capacity(&mut self, cap: usize) {
+                let state = &mut self.core.state;
+                state.settled_capacity = cap;
+                let excess = state.settled_frames.len().saturating_sub(cap);
+                state.settled_frames.drain(..excess);
+            }
             /// Settled state digests and running prefixes.
             pub const fn settled_log(&self) -> &SettledPrefixLog {
                 &self.core.state.settled_log
@@ -1429,7 +1488,7 @@ macro_rules! common_api {
                 t: &mut impl TelemetrySink,
             ) -> Result<ReconcileOutcome, RollbackAbort<B::Error>> {
                 let (core, cuts) = self.parts();
-                core.reconcile(cuts, b, p, t, None)
+                core.reconcile(cuts, b, p, t, None, |_, _| {})
             }
             /// Reconcile pending corrections and attempt one new step.
             pub fn execute_advance<B: RollbackBackend<Snapshot = S, Input = I, Effect = E>>(
@@ -1505,6 +1564,15 @@ impl<S, I: Clone + PartialEq, E> DeterministicSession<S, I, E> {
     }
     fn parts(&mut self) -> (&mut RollbackCore<S, I, E>, Option<&mut ScopeCutState>) {
         (&mut self.core, None)
+    }
+    pub(crate) fn reconcile_observed<B: RollbackBackend<Snapshot = S, Input = I, Effect = E>>(
+        &mut self,
+        b: &mut B,
+        p: &impl InputPredictor<I>,
+        t: &mut impl TelemetrySink,
+        observe: impl FnMut(CompletedTick, &B),
+    ) -> Result<ReconcileOutcome, RollbackAbort<B::Error>> {
+        self.core.reconcile(None, b, p, t, None, observe)
     }
     /// Export alongside the settled checkpoint before accepting any further commands.
     pub fn export_membership(&self) -> SessionMembership<I> {
@@ -1898,6 +1966,7 @@ impl<S, I: Clone + PartialEq, E> AuthoritativeSession<S, I, E> {
                 apply: &mut apply,
                 effects,
             }),
+            |_, _| {},
         )
     }
 }

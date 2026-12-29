@@ -149,8 +149,8 @@ pub mod transport;
 pub mod transport_framing;
 
 pub use diagnostics::{
-    DesyncReport, NetDbgBitProfiler, NetDbgComponentStats, NoopTelemetrySink, StageDigestEntry,
-    TelemetryEvent, TelemetrySink,
+    DesyncReport, NetDbgBitProfiler, NetDbgComponentStats, NoopTelemetrySink, ParityMismatch,
+    StageDigestEntry, TelemetryEvent, TelemetrySink,
 };
 pub use fallback::{
     BoxedTransportFactory, CandidateSpec, DEFAULT_STAGGER_DELAY_US, FallbackConfigError,
@@ -161,8 +161,9 @@ pub use identity::{
     SessionId,
 };
 pub use interp::{
-    EntityInterpTrack, InterpConfig, InterpOutput, InterpTransformSample, InterpolationClock,
-    RenderTime, SmoothingAction, SnapshotInterpolationBuffer,
+    ClientPresentation, DiscontinuityPolicy, EntityInterpTrack, InterpConfig, InterpOutput,
+    InterpTransformSample, Interpolatable, InterpolationClock, RenderTime, SampleHistory,
+    SmoothingAction, SnapshotInterpolationBuffer,
 };
 pub use memory_transport::{
     InMemoryClientDriver, InMemoryConfig, InMemoryConnector, InMemoryServerDriver,
@@ -199,6 +200,7 @@ pub use arena::{
     InputCodec, PeerInputAckState, PeerTimeSync, PlayerSlot, pack_adaptive_input_bundle_into,
 };
 pub use replay::{
-    REELBACK_REPLAY_MAGIC, ReplayHeader, ReplayPlayer, ReplayRecordKind, ReplayRecordRef,
-    ReplayRecorder,
+    CheckpointAnchor as ReplayCheckpointAnchor, REELBACK_REPLAY_MAGIC, REELBACK_SEGMENT_MAGIC,
+    ReplayHeader, ReplayPlayer, ReplayRecordKind, ReplayRecordRef, ReplayRecorder, ReplaySegment,
+    ReplaySegmentBuilder, ReplaySegmentFrame, ReplaySegmentHeader,
 };

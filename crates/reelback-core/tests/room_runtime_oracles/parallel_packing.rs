@@ -370,3 +370,86 @@ fn sixty_four_peers_match_serial_packets_ring_scope_and_telemetry_under_backpres
         .unwrap();
     assert!(stats.full_count > 0 && stats.delta_count > 0);
 }
+
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn host_executor_and_reused_workers_match_serial_for_64_peers() {
+    let mut worlds = [
+        World::new(usize::MAX, 1),
+        World::new(2, 4),
+        World::new(2, 4),
+    ];
+    let mut ids = None;
+    for tick in 1..=8 {
+        let now = Timestamp(tick * 16_000);
+        let mut packets = None;
+        for (mode, world) in worlds.iter_mut().enumerate() {
+            let _ = world.server.poll(now, BUDGET, &mut Vec::new());
+            let key = entity(256, 0);
+            let component = world.component;
+            world
+                .server
+                .upsert_component(
+                    key,
+                    component,
+                    CompletedTick(tick),
+                    &[0, 0, tick as u32],
+                    false,
+                )
+                .unwrap();
+            let interest = |_: SessionId, _: PeerId, v: &mut Vec<_>, c: &mut Vec<_>| {
+                v.push((key, ViewMask::PUBLIC));
+                c.push(PriorityCandidate {
+                    entity: key,
+                    component,
+                    view: ViewMask::PUBLIC,
+                    base_relevance: 100,
+                    spawn_gen: 0,
+                });
+            };
+            if mode == 2 {
+                let mut ran = false;
+                world
+                    .server
+                    .broadcast_tick_with_executor(
+                        CompletedTick(tick),
+                        now,
+                        interest,
+                        |tasks| {
+                            assert_eq!(tasks.len(), 64);
+                            ran = true;
+                            std::thread::scope(|s| {
+                                for chunk in tasks[1..].chunks_mut(16).rev() {
+                                    s.spawn(move || {
+                                        for unit in chunk {
+                                            unit.prepare();
+                                            unit.prepare();
+                                        }
+                                    });
+                                }
+                            });
+                        },
+                        &mut world.events,
+                    )
+                    .unwrap();
+                assert!(ran);
+            } else {
+                world
+                    .server
+                    .broadcast_tick(CompletedTick(tick), now, interest, &mut world.events)
+                    .unwrap();
+                if mode == 1 {
+                    let current = world.server.worker_ids();
+                    assert_eq!(current.len(), 3);
+                    assert_eq!(&current, ids.get_or_insert_with(|| current.clone()));
+                }
+            }
+            for client in &mut world.clients {
+                let _ = client.poll(now, BUDGET, &mut Vec::new());
+            }
+            let actual = &world.capture().packets;
+            assert!(!actual.is_empty());
+            assert_eq!(actual, packets.get_or_insert_with(|| actual.clone()));
+        }
+    }
+}

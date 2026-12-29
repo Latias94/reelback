@@ -756,6 +756,8 @@ impl EntityMetaTable {
 /// `Loading -> InGame` readiness + schema fingerprint fence (M4.4).
 pub struct ServerRoom {
     room_id: u64,
+    #[cfg(all(feature = "parallel", not(target_family = "wasm")))]
+    workers: pool::WorkerPool,
     config: ServerRoomConfig,
     egress: EgressMeter,
 
@@ -793,6 +795,8 @@ impl ServerRoom {
         });
         Self {
             room_id,
+            #[cfg(all(feature = "parallel", not(target_family = "wasm")))]
+            workers: pool::WorkerPool::default(),
             config,
             egress: EgressMeter::default(),
 
@@ -1840,7 +1844,49 @@ impl ServerRoom {
         &mut self,
         tick: CompletedTick,
         now: Timestamp,
+        interest: F,
+        telemetry: &mut impl TelemetrySink,
+    ) -> Result<usize, ReplicationError>
+    where
+        F: FnMut(
+            SessionId,
+            PeerId,
+            &ScopedEntities,
+            &mut PriorityAccumulator,
+            &mut Vec<(EntityKey, ViewMask)>,
+            &mut Vec<PriorityCandidate>,
+        ),
+    {
+        self.broadcast_impl(tick, now, interest, None, telemetry)
+    }
+    /// Broadcast with host scheduling. Prepare disjoint chunks concurrently and join
+    /// them before returning. Skipped units run on the caller. Dispatch stays ordered.
+    pub fn broadcast_tick_with_executor<F, Ex>(
+        &mut self,
+        tick: CompletedTick,
+        now: Timestamp,
         mut interest: F,
+        mut executor: Ex,
+        telemetry: &mut impl TelemetrySink,
+    ) -> Result<usize, ReplicationError>
+    where
+        F: FnMut(SessionId, PeerId, &mut Vec<(EntityKey, ViewMask)>, &mut Vec<PriorityCandidate>),
+        Ex: FnMut(&mut [PeerPrepareUnit<'_>]),
+    {
+        self.broadcast_impl(
+            tick,
+            now,
+            |sid, peer, _, _, visible, candidates| interest(sid, peer, visible, candidates),
+            Some(&mut executor),
+            telemetry,
+        )
+    }
+    fn broadcast_impl<F>(
+        &mut self,
+        tick: CompletedTick,
+        now: Timestamp,
+        mut interest: F,
+        executor: Option<&mut PrepareExecutor<'_>>,
         telemetry: &mut impl TelemetrySink,
     ) -> Result<usize, ReplicationError>
     where
@@ -1880,6 +1926,10 @@ impl ServerRoom {
             self.plan_egress(cfg);
         }
         // Phase 2: exclusively owned peer state, immutable world and configuration.
+        #[cfg(all(feature = "parallel", not(target_family = "wasm")))]
+        if executor.is_none() && self.prepare_pooled(tick)? {
+            return self.dispatch_prepared(now, telemetry);
+        }
         let context = PackContext {
             simulation_tick: self.timeline.simulation_tick,
             tick,
@@ -1889,7 +1939,7 @@ impl ServerRoom {
             dependencies: &self.dependencies,
             globally_despawned: &self.globally_despawned,
         };
-        context.prepare_all(&mut self.peers);
+        context.prepare_all(&mut self.peers, executor);
         self.dispatch_prepared(now, telemetry)
     }
 
@@ -2205,6 +2255,23 @@ impl ServerRoom {
     }
 }
 
+#[cfg(all(feature = "parallel", not(target_family = "wasm")))]
+mod pool;
+
+type PrepareExecutor<'a> = dyn FnMut(&mut [PeerPrepareUnit<'_>]) + 'a;
+/// Exclusive preparation work for one in-game peer. Safe to send to a scoped task pool.
+pub struct PeerPrepareUnit<'a> {
+    context: &'a PackContext<'a>,
+    peer: &'a mut InGamePeerState,
+}
+impl PeerPrepareUnit<'_> {
+    /// Prepare this peer at most once, retaining any error for ordered dispatch.
+    pub fn prepare(&mut self) {
+        if self.peer.work.prepared.is_none() {
+            self.peer.work.prepared = Some(self.context.prepare(self.peer));
+        }
+    }
+}
 struct PackContext<'a> {
     simulation_tick: CompletedTick,
     tick: CompletedTick,
@@ -2216,55 +2283,25 @@ struct PackContext<'a> {
 }
 
 impl PackContext<'_> {
-    fn prepare_all(&self, peers: &mut BTreeMap<SessionId, ServerPeerState>) {
-        #[cfg(all(feature = "parallel", not(target_family = "wasm")))]
-        if peers.len() >= self.config.parallel_peer_threshold
-            && self.config.parallel_max_threads != 1
-        {
-            let count = peers
-                .values()
-                .filter(|p| matches!(p.state, PeerPhase::InGame(_)))
-                .count();
-            if count >= self.config.parallel_peer_threshold.max(2) {
-                let workers = match self.config.parallel_max_threads {
-                    0 => {
-                        static WORKERS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-                        *WORKERS.get_or_init(|| {
-                            std::thread::available_parallelism().map_or(1, usize::from)
-                        })
-                    }
-                    n => n,
-                }
-                .clamp(1, count);
-                if workers > 1 {
-                    let mut eligible: Vec<_> = peers
-                        .values_mut()
-                        .filter_map(ServerPeerState::game_mut)
-                        .collect();
-                    std::thread::scope(|scope| {
-                        let mut chunks = eligible.chunks_mut(count.div_ceil(workers));
-                        let local = chunks.next();
-                        for chunk in chunks {
-                            // Resource exhaustion leaves this chunk for the caller after joining.
-                            let _ = std::thread::Builder::new().spawn_scoped(scope, move || {
-                                for peer in chunk {
-                                    peer.work.prepared = Some(self.prepare(peer));
-                                }
-                            });
-                        }
-                        if let Some(chunk) = local {
-                            for peer in chunk {
-                                peer.work.prepared = Some(self.prepare(peer));
-                            }
-                        }
-                    });
-                }
+    fn prepare_all(
+        &self,
+        peers: &mut BTreeMap<SessionId, ServerPeerState>,
+        executor: Option<&mut PrepareExecutor<'_>>,
+    ) {
+        let eligible = peers.values_mut().filter_map(ServerPeerState::game_mut);
+        if let Some(execute) = executor {
+            let mut tasks: Vec<_> = eligible
+                .map(|peer| PeerPrepareUnit {
+                    context: self,
+                    peer,
+                })
+                .collect();
+            execute(&mut tasks);
+            for task in &mut tasks {
+                task.prepare();
             }
-        }
-        for peer in peers.values_mut() {
-            if let Some(peer) = peer.game_mut()
-                && peer.work.prepared.is_none()
-            {
+        } else {
+            for peer in eligible {
                 peer.work.prepared = Some(self.prepare(peer));
             }
         }

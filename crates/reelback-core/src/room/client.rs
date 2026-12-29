@@ -64,7 +64,6 @@ use reelback_wire::{
 };
 
 use crate::identity::{EntityKey, SessionEntitySlot};
-use crate::interp::{InterpOutput, SnapshotInterpolationBuffer};
 use crate::replication::{
     DecodedRecordAction, RecordApplyOutcome, ScopeLifecycleCmd, StateBatchDecodeScratch,
     StateBatchSink, decode_compact_state_batch_datagram,
@@ -361,10 +360,8 @@ pub struct ClientRoom<D: ClientTransport> {
     // Measured target offset from the server anchor when no RTT estimate is available.
     arrival_lead_milli: Option<u32>,
     last_fed_ack_seq: u64,
-    interpolation: SnapshotInterpolationBuffer,
     rtt: RttEstimator,
     clock: ClockDilationController,
-    render_clock: crate::InterpolationClock,
     /// Bounded sliding ring of recent unacknowledged local inputs for Lane 0 redundancy bundling.
     pending_inputs: VecDeque<(CompletedTick, Vec<u8>)>,
     evicted_unacked_through: Option<CompletedTick>,
@@ -403,10 +400,8 @@ impl<D: ClientTransport> ClientRoom<D> {
             ack_feedback_seq: 0,
             arrival_lead_milli: None,
             last_fed_ack_seq: 0,
-            interpolation: SnapshotInterpolationBuffer::new(config.interp),
             rtt: RttEstimator::default(),
             clock: ClockDilationController::new(config.clock).unwrap_or_default(),
-            render_clock: crate::InterpolationClock::new(),
             pending_inputs: VecDeque::new(),
             evicted_unacked_through: None,
             last_input_ack: None,
@@ -448,10 +443,8 @@ impl<D: ClientTransport> ClientRoom<D> {
         self.scope.slot_bindings.clear();
         self.scope.max_despawn_gen.clear();
         self.scope.components.clear();
-        self.interpolation.clear();
         self.rtt = RttEstimator::default();
         self.clock = ClockDilationController::new(self.config.clock).unwrap_or_default();
-        self.render_clock = crate::InterpolationClock::new();
         self.pending_inputs.clear();
         self.evicted_unacked_through = None;
         self.last_input_ack = None;
@@ -567,43 +560,6 @@ impl<D: ClientTransport> ClientRoom<D> {
     #[inline]
     pub fn clock_dilation_mut(&mut self) -> &mut ClockDilationController {
         &mut self.clock
-    }
-
-    /// Remote entity presentation-space [`SnapshotInterpolationBuffer`].
-    #[inline]
-    #[must_use]
-    pub const fn interpolation(&self) -> &SnapshotInterpolationBuffer {
-        &self.interpolation
-    }
-
-    /// Mutable access to [`SnapshotInterpolationBuffer`].
-    #[inline]
-    pub fn interpolation_mut(&mut self) -> &mut SnapshotInterpolationBuffer {
-        &mut self.interpolation
-    }
-
-    /// Samples available tracks in input order, reusing the caller's output allocation.
-    pub fn sample_interpolated_batch(
-        &self,
-        entities: &[EntityKey],
-        render_tick: u64,
-        render_frac: f32,
-        dt_secs: f32,
-        out: &mut Vec<(EntityKey, InterpOutput)>,
-    ) {
-        out.clear();
-        for &entity in entities {
-            if let Some(sample) = self.interpolation.sample(
-                entity,
-                crate::RenderTime {
-                    whole: CompletedTick(render_tick),
-                    fraction: render_frac,
-                },
-                dt_secs,
-            ) {
-                out.push((entity, sample));
-            }
-        }
     }
 
     /// Returns whether `entity` is currently spawned in this client's scope.
@@ -743,17 +699,8 @@ impl<D: ClientTransport> ClientRoom<D> {
         self.input_lead(dt).ticks
     }
 
-    /// Fractional render cursor anchored by validated snapshots and clock replies.
-    pub fn advance_render_time(
-        &mut self,
-        now: Timestamp,
-        tick_duration_us: core::num::NonZeroU64,
-    ) -> Option<crate::RenderTime> {
-        self.render_clock.advance_render_time(now, tick_duration_us)
-    }
-
     /// Convenience render-cursor base tick (`last_server_tick`) for feeding into
-    /// [`SnapshotInterpolationBuffer::sample`].
+    /// [`crate::SnapshotInterpolationBuffer::sample`].
     #[inline]
     #[must_use]
     pub const fn recommended_render_tick(&self) -> Option<u64> {
@@ -797,7 +744,6 @@ impl<D: ClientTransport> ClientRoom<D> {
         }
         self.timeline.server_tick = tick;
         self.timeline.observed_at = self.timeline.observed_at.max(at);
-        self.render_clock.observe(tick, self.timeline.observed_at);
         self.timeline.sample_seq = self.timeline.sample_seq.saturating_add(1);
     }
 
@@ -1312,7 +1258,6 @@ impl<D: ClientTransport> ClientRoom<D> {
         self.outbox
             .pending_baseline_missing
             .retain(|&((e, _), _)| e != entity);
-        self.interpolation.remove_entity(entity);
     }
 
     /// Structural epochs received on the ordered lane.

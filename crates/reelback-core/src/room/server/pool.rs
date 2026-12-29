@@ -1,0 +1,185 @@
+//! Persistent native workers. Only owned peer boxes and immutable world data cross threads.
+use super::*;
+use alloc::sync::Arc;
+use std::{sync::mpsc, thread};
+
+struct World {
+    tick: CompletedTick,
+    simulation_tick: CompletedTick,
+    config: ServerRoomConfig,
+    schemas: SchemaTable,
+    shadow: ShadowTable,
+    dependencies: EntityMetaTable,
+    despawned: GlobalDespawns,
+}
+impl World {
+    fn context(&self) -> PackContext<'_> {
+        PackContext {
+            simulation_tick: self.simulation_tick,
+            tick: self.tick,
+            config: &self.config,
+            schemas: &self.schemas,
+            shadow: &self.shadow,
+            dependencies: &self.dependencies,
+            globally_despawned: &self.despawned,
+        }
+    }
+}
+type Batch = Vec<(SessionId, Box<InGamePeerState>)>;
+struct Job {
+    world: Arc<World>,
+    batch: Batch,
+}
+impl Job {
+    fn run(mut self) -> Batch {
+        let context = self.world.context();
+        for (_, peer) in &mut self.batch {
+            peer.work.prepared = Some(context.prepare(peer));
+        }
+        self.batch
+    }
+}
+struct Worker {
+    send: mpsc::SyncSender<Job>,
+    done: mpsc::Receiver<Batch>,
+    handle: thread::JoinHandle<()>,
+    scratch: Batch,
+}
+impl Worker {
+    fn spawn() -> Option<Self> {
+        let (send, recv) = mpsc::sync_channel::<Job>(1);
+        let (reply, done) = mpsc::sync_channel(1);
+        let handle = thread::Builder::new()
+            .name("reelback-pack".into())
+            .spawn(move || {
+                while let Ok(job) = recv.recv() {
+                    // Release the world reference before signaling completion.
+                    if reply.send(job.run()).is_err() {
+                        break;
+                    }
+                }
+            })
+            .ok()?;
+        Some(Self {
+            send,
+            done,
+            handle,
+            scratch: Vec::new(),
+        })
+    }
+}
+#[derive(Default)]
+pub(super) struct WorkerPool(Vec<Worker>);
+impl Drop for WorkerPool {
+    fn drop(&mut self) {
+        for worker in self.0.drain(..) {
+            drop(worker.send);
+            let _ = worker.handle.join();
+        }
+    }
+}
+impl ServerRoom {
+    // Move the world once, without cloning schemas, shadow words or dependency edges.
+    // The caller handles the final partition while the other workers are busy.
+    pub(super) fn prepare_pooled(&mut self, tick: CompletedTick) -> Result<bool, ReplicationError> {
+        let threshold = self.config.parallel_peer_threshold.max(2);
+        if self.peers.len() < threshold || self.config.parallel_max_threads == 1 {
+            return Ok(false);
+        }
+        let count = self.in_game_peer_count();
+        if count < threshold {
+            return Ok(false);
+        }
+        let limit = match self.config.parallel_max_threads {
+            0 => {
+                static AUTO: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+                *AUTO.get_or_init(|| thread::available_parallelism().map_or(1, usize::from))
+            }
+            n => n,
+        };
+        let workers = &mut self.workers.0;
+        while workers.len() + 1 < count.min(limit) {
+            let Some(worker) = Worker::spawn() else {
+                break;
+            };
+            workers.push(worker);
+        }
+        if workers.is_empty() {
+            return Ok(false);
+        }
+        let world = Arc::new(World {
+            tick,
+            simulation_tick: self.timeline.simulation_tick,
+            config: self.config,
+            schemas: core::mem::take(&mut self.schemas),
+            shadow: core::mem::take(&mut self.shadow),
+            dependencies: core::mem::replace(
+                &mut self.dependencies,
+                EntityMetaTable::new(&SchemaTable::new()),
+            ),
+            despawned: core::mem::take(&mut self.globally_despawned),
+        });
+        let active = workers.len().min(count - 1);
+        let mut peers = self.peers.iter_mut().filter(|(_, p)| p.game().is_some());
+        let mut pending = 0;
+        for (index, worker) in workers.iter_mut().take(active).enumerate() {
+            let size = count / (active + 1) + usize::from(index < count % (active + 1));
+            for (&sid, peer) in peers.by_ref().take(size) {
+                if let PeerPhase::InGame(game) =
+                    core::mem::replace(&mut peer.state, PeerPhase::Entering)
+                {
+                    worker.scratch.push((sid, game));
+                }
+            }
+            let job = Job {
+                world: world.clone(),
+                batch: core::mem::take(&mut worker.scratch),
+            };
+            if let Err(err) = worker.send.send(job) {
+                worker.scratch = err.0.run();
+                break;
+            }
+            pending += 1;
+        }
+        let context = world.context();
+        for (_, peer) in peers {
+            if let Some(game) = peer.game_mut() {
+                game.work.prepared = Some(context.prepare(game));
+            }
+        }
+        let mut failed = false;
+        for (index, worker) in workers.iter_mut().take(active).enumerate() {
+            if index < pending {
+                match worker.done.recv() {
+                    Ok(batch) => worker.scratch = batch,
+                    Err(_) => failed = true,
+                }
+            }
+            for (sid, game) in worker.scratch.drain(..) {
+                if let Some(peer) = self.peers.get_mut(&sid) {
+                    peer.state = PeerPhase::InGame(game);
+                }
+            }
+        }
+        let world = Arc::try_unwrap(world).map_err(|_| ReplicationError::PreparedBatchMismatch)?;
+        self.schemas = world.schemas;
+        self.shadow = world.shadow;
+        self.dependencies = world.dependencies;
+        self.globally_despawned = world.despawned;
+        if failed {
+            return Err(ReplicationError::PreparedBatchMismatch);
+        }
+        Ok(true)
+    }
+}
+
+#[cfg(test)]
+impl ServerRoom {
+    pub(crate) fn worker_ids(&self) -> Vec<thread::ThreadId> {
+        self.workers
+            .0
+            .iter()
+            .map(|w| w.handle.thread().id())
+            .collect()
+    }
+}

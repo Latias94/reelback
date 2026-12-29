@@ -447,3 +447,292 @@ impl ReplayPlayer {
             .filter(move |r| (start..=end).contains(&r.tick()))
     }
 }
+
+use crate::CompletedTick;
+/// Signature for a chained streaming segment.
+pub const REELBACK_SEGMENT_MAGIC: [u8; 8] = *b"RBRSEG01";
+const MAX_SEGMENT_BYTES: usize = 16 * 1024 * 1024;
+const MAX_SEGMENT_FRAMES: u32 = 65536;
+// Magic, index, first tick, frame count, previous digest, anchor flag and trailing digest.
+const SEGMENT_FIXED: usize = 8 + 4 + 8 + 4 + 32 + 1 + 32;
+
+/// Portable state immediately after a completed tick.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckpointAnchor {
+    /// Last included tick.
+    pub tick: CompletedTick,
+    /// Digest of the decoded world.
+    pub state_digest: [u8; 32],
+    /// Backend-specific checkpoint bytes.
+    pub payload: Vec<u8>,
+}
+/// Metadata covered by the segment digest.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReplaySegmentHeader {
+    /// Monotonic segment number.
+    pub segment_index: u32,
+    /// First input tick, immediately after any anchor.
+    pub start_tick: CompletedTick,
+    /// Number of contiguous frames. Builders accept zero for automatic counting.
+    pub frame_count: u32,
+    /// Digest of the previous segment or a host-agreed initial value.
+    pub prev_segment_digest: [u8; 32],
+    /// State digest of the optional checkpoint.
+    pub anchor_digest: Option<[u8; 32]>,
+}
+/// One application-encoded row of settled inputs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReplaySegmentFrame {
+    /// Completed tick.
+    pub tick: CompletedTick,
+    /// Application encoding in player order.
+    pub encoded_inputs: Vec<u8>,
+    /// Optional post-step state digest.
+    pub state_digest: Option<[u8; 32]>,
+}
+/// Immutable verified segment. The digest covers all preceding bytes, including the chain link.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReplaySegment {
+    header: ReplaySegmentHeader,
+    anchor: Option<CheckpointAnchor>,
+    frames: Vec<ReplaySegmentFrame>,
+    segment_digest: [u8; 32],
+}
+/// Incremental segment encoder, limited to 65536 frames and 16 MiB including metadata.
+pub struct ReplaySegmentBuilder {
+    segment: ReplaySegment,
+    bytes: usize,
+}
+impl ReplaySegmentBuilder {
+    /// Start a segment. An anchor must describe the boundary before start_tick.
+    pub fn new(header: ReplaySegmentHeader, anchor: Option<CheckpointAnchor>) -> Self {
+        let bytes = anchor.as_ref().map_or(SEGMENT_FIXED, |a| {
+            (SEGMENT_FIXED + 44).saturating_add(a.payload.len())
+        });
+        Self {
+            segment: ReplaySegment {
+                header,
+                anchor,
+                frames: Vec::new(),
+                segment_digest: [0; 32],
+            },
+            bytes,
+        }
+    }
+    /// Append the next contiguous tick. Invalid pushes leave the builder unchanged.
+    pub fn push_frame(
+        &mut self,
+        tick: CompletedTick,
+        encoded_inputs: impl AsRef<[u8]>,
+        state_digest: impl Into<Option<[u8; 32]>>,
+    ) -> Result<(), EncodeError> {
+        let data = encoded_inputs.as_ref();
+        let state_digest = state_digest.into();
+        let n = self.segment.frames.len() as u32;
+        let h = &self.segment.header;
+        if h.start_tick.get().checked_add(u64::from(n)) != Some(tick.get())
+            || tick.next_before().is_none()
+            || (h.frame_count != 0 && n >= h.frame_count)
+        {
+            return Err(EncodeError::ValueOutOfRange);
+        }
+        let bytes = self
+            .bytes
+            .saturating_add(5 + 32 * usize::from(state_digest.is_some()))
+            .saturating_add(data.len());
+        if n >= MAX_SEGMENT_FRAMES || bytes > MAX_SEGMENT_BYTES {
+            return Err(EncodeError::BudgetExceeded);
+        }
+        self.segment.frames.push(ReplaySegmentFrame {
+            tick,
+            encoded_inputs: data.to_vec(),
+            state_digest,
+        });
+        self.bytes = bytes;
+        Ok(())
+    }
+    /// Seal a nonempty segment and check declared metadata.
+    pub fn finish(mut self) -> Result<ReplaySegment, EncodeError> {
+        let s = &mut self.segment;
+        let h = &mut s.header;
+        if self.bytes > MAX_SEGMENT_BYTES {
+            return Err(EncodeError::BudgetExceeded);
+        }
+        if s.frames.is_empty() || (h.frame_count != 0 && h.frame_count as usize != s.frames.len()) {
+            return Err(EncodeError::ValueOutOfRange);
+        }
+        h.frame_count = s.frames.len() as u32;
+        if let Some(a) = &s.anchor {
+            if a.tick.get().checked_add(1) != Some(h.start_tick.get()) {
+                return Err(EncodeError::ValueOutOfRange);
+            }
+            h.anchor_digest.get_or_insert(a.state_digest);
+        }
+        if h.anchor_digest != s.anchor.as_ref().map(|a| a.state_digest) {
+            return Err(EncodeError::ValueOutOfRange);
+        }
+        let mut hash = segment_hasher();
+        s.visit_bytes(|bytes| {
+            hash.update(bytes);
+        });
+        s.segment_digest = *hash.finalize().as_bytes();
+        Ok(self.segment)
+    }
+}
+fn segment_hasher() -> blake3::Hasher {
+    let mut h = blake3::Hasher::new();
+    h.update(b"reelback.replay.segment.v1");
+    h
+}
+fn read_digest(reader: &mut ByteReader<'_>) -> Result<[u8; 32], DecodeError> {
+    reader
+        .read_bytes(32)?
+        .try_into()
+        .map_err(|_| DecodeError::UnexpectedEof)
+}
+fn read_blob(reader: &mut ByteReader<'_>) -> Result<Vec<u8>, DecodeError> {
+    let len = reader.read_u32_le()? as usize;
+    Ok(reader.read_bytes(len)?.to_vec())
+}
+impl ReplaySegment {
+    /// Validated metadata.
+    pub fn header(&self) -> &ReplaySegmentHeader {
+        &self.header
+    }
+    /// Optional portable world preceding the first input.
+    pub fn anchor(&self) -> Option<&CheckpointAnchor> {
+        self.anchor.as_ref()
+    }
+    /// Chain link to supply to the next builder.
+    pub fn segment_digest(&self) -> [u8; 32] {
+        self.segment_digest
+    }
+    /// Rows in simulation order.
+    pub fn frames(&self) -> impl ExactSizeIterator<Item = &ReplaySegmentFrame> {
+        self.frames.iter()
+    }
+    /// Check sequence, contiguous tick range and digest linkage.
+    pub fn verify_follows(&self, prev: &Self) -> bool {
+        self.header.prev_segment_digest == prev.segment_digest
+            && prev.header.segment_index.checked_add(1) == Some(self.header.segment_index)
+            && prev
+                .header
+                .start_tick
+                .get()
+                .checked_add(u64::from(prev.header.frame_count))
+                == Some(self.header.start_tick.get())
+    }
+    // Ticks are implicit. All integer fields use little endian encoding.
+    fn visit_bytes(&self, mut put: impl FnMut(&[u8])) {
+        let h = &self.header;
+        put(&REELBACK_SEGMENT_MAGIC);
+        put(&h.segment_index.to_le_bytes());
+        put(&h.start_tick.get().to_le_bytes());
+        put(&h.frame_count.to_le_bytes());
+        put(&h.prev_segment_digest);
+        put(&[u8::from(self.anchor.is_some())]);
+        if let Some(a) = &self.anchor {
+            put(&a.tick.get().to_le_bytes());
+            put(&a.state_digest);
+            put(&(a.payload.len() as u32).to_le_bytes());
+            put(&a.payload);
+        }
+        for f in &self.frames {
+            put(&[u8::from(f.state_digest.is_some())]);
+            if let Some(d) = &f.state_digest {
+                put(d);
+            }
+            put(&(f.encoded_inputs.len() as u32).to_le_bytes());
+            put(&f.encoded_inputs);
+        }
+    }
+    /// Serialize the segment with a trailing BLAKE3 digest.
+    pub fn encode(&self) -> Result<Vec<u8>, EncodeError> {
+        let mut len = 32;
+        self.visit_bytes(|b| len += b.len());
+        let mut bytes = Vec::new();
+        bytes
+            .try_reserve_exact(len)
+            .map_err(|_| EncodeError::BufferFull)?;
+        self.visit_bytes(|b| bytes.extend_from_slice(b));
+        bytes.extend_from_slice(&self.segment_digest);
+        Ok(bytes)
+    }
+    /// Verify the checksum before allocating payloads. Reject reserved flags, gaps and trailing data.
+    pub fn decode(bytes: &[u8]) -> Result<Self, DecodeError> {
+        if bytes.len() > MAX_SEGMENT_BYTES {
+            return Err(DecodeError::BudgetExceeded);
+        }
+        if bytes.len() < SEGMENT_FIXED {
+            return Err(DecodeError::UnexpectedEof);
+        }
+        let (body, tail) = bytes
+            .split_at_checked(bytes.len() - 32)
+            .ok_or(DecodeError::UnexpectedEof)?;
+        let digest = *segment_hasher().update(body).finalize().as_bytes();
+        if digest != tail {
+            return Err(DecodeError::SchemaMismatch);
+        }
+        let mut r = ByteReader::new(body);
+        if r.read_bytes(8)? != REELBACK_SEGMENT_MAGIC {
+            return Err(DecodeError::SchemaMismatch);
+        }
+        let segment_index = r.read_u32_le()?;
+        let start_tick = CompletedTick(r.read_u64_le()?);
+        let frame_count = r.read_u32_le()?;
+        if !(1..=MAX_SEGMENT_FRAMES).contains(&frame_count)
+            || start_tick
+                .get()
+                .checked_add(u64::from(frame_count))
+                .is_none()
+        {
+            return Err(DecodeError::ValueOutOfRange);
+        }
+        let prev_segment_digest = read_digest(&mut r)?;
+        let anchor = match r.read_u8()? {
+            0 => None,
+            1 => {
+                let tick = CompletedTick(r.read_u64_le()?);
+                if tick.get().checked_add(1) != Some(start_tick.get()) {
+                    return Err(DecodeError::ValueOutOfRange);
+                }
+                Some(CheckpointAnchor {
+                    tick,
+                    state_digest: read_digest(&mut r)?,
+                    payload: read_blob(&mut r)?,
+                })
+            }
+            _ => return Err(DecodeError::ReservedCode),
+        };
+        let header = ReplaySegmentHeader {
+            segment_index,
+            start_tick,
+            frame_count,
+            prev_segment_digest,
+            anchor_digest: anchor.as_ref().map(|a| a.state_digest),
+        };
+        if frame_count as usize > r.remaining() / 5 {
+            return Err(DecodeError::UnexpectedEof);
+        }
+        let mut frames = Vec::with_capacity(frame_count as usize);
+        for i in 0..frame_count {
+            let state_digest = match r.read_u8()? {
+                0 => None,
+                1 => Some(read_digest(&mut r)?),
+                _ => return Err(DecodeError::ReservedCode),
+            };
+            frames.push(ReplaySegmentFrame {
+                tick: CompletedTick(start_tick.get() + u64::from(i)),
+                encoded_inputs: read_blob(&mut r)?,
+                state_digest,
+            });
+        }
+        r.finish()?;
+        Ok(Self {
+            header,
+            anchor,
+            frames,
+            segment_digest: digest,
+        })
+    }
+}

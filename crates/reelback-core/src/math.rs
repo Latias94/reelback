@@ -96,15 +96,16 @@ mod tests {
         for i in -720..=720 {
             let a = (i as f32) * 0.017_453_292;
             let (s, c) = super::sin_cos_f32(a);
+            let (reference_s, reference_c) = a.sin_cos();
             assert!(
-                (s - a.sin()).abs() <= 2e-6,
+                (s - reference_s).abs() <= 2e-6,
                 "sin mismatch at {a}: {s} vs {}",
-                a.sin()
+                reference_s
             );
             assert!(
-                (c - a.cos()).abs() <= 2e-6,
+                (c - reference_c).abs() <= 2e-6,
                 "cos mismatch at {a}: {c} vs {}",
-                a.cos()
+                reference_c
             );
         }
     }

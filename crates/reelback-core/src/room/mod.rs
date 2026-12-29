@@ -19,7 +19,6 @@ use alloc::vec::Vec;
 use reelback_wire::{ComponentId, DecodeBudget, StateEncoding, ViewMask};
 
 use crate::identity::{EntityKey, PeerId, SessionId};
-use crate::interp::InterpConfig;
 use crate::timeline::CompletedTick;
 use crate::transport::{DisconnectReason, Lane, PayloadLimits};
 
@@ -233,7 +232,7 @@ pub struct ServerRoomConfig {
     pub batch_ring_record_capacity: usize,
     /// Per-peer Mode B input jitter buffer & arrival-lead estimation policy.
     pub input_buffer: PeerInputBufferConfig,
-    /// Minimum in-game peer count for scoped parallel packing under `feature = "parallel"`
+    /// Minimum in-game peer count for pooled parallel packing under `feature = "parallel"`
     /// (default `16`; set `usize::MAX` to force serial execution).
     pub parallel_peer_threshold: usize,
     /// Maximum worker threads including the caller under `feature = "parallel"` (`0` = auto).
@@ -253,7 +252,7 @@ impl ServerRoomConfig {
         }
     }
 
-    /// Whether this build supports scoped multi-thread peer packing (`feature = "parallel"` on non-wasm).
+    /// Whether this build supports pooled multi-thread peer packing (`feature = "parallel"` on non-wasm).
     pub const PARALLEL_SUPPORTED: bool =
         cfg!(all(feature = "parallel", not(target_family = "wasm")));
 }
@@ -344,8 +343,6 @@ pub struct ClientRoomConfig {
     pub clock: crate::ClockDilationConfig,
     /// Decode budget bounding untrusted state datagrams.
     pub decode_budget: DecodeBudget,
-    /// Remote entity interpolation policy (`SmoothingAction`, delay, `MaxSmoothingDistance`).
-    pub interp: InterpConfig,
     /// Desired sliding-window input redundancy (`1..=16`, default `4`). Automatically clamped to
     /// `1` on `ReliableFallback` transports (`ws://`/`wss://`) via
     /// [`crate::TransportCapabilities::effective_input_redundancy`].
@@ -358,7 +355,6 @@ impl Default for ClientRoomConfig {
             prediction: None,
             decode_budget: DecodeBudget::default(),
             clock: crate::ClockDilationConfig::new(),
-            interp: InterpConfig::default(),
             desired_input_redundancy: 4,
         }
     }
