@@ -1540,6 +1540,7 @@ dependencies = [
  "reelback-core",
  "reelback-wire",
  "subtle",
+ "x25519-dalek",
  "zeroize",
 ]
 

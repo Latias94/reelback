@@ -1,5 +1,5 @@
-//! Authenticated encryption (RFC 8439 ChaCha20-Poly1305), domain-separated BLAKE3 handshake &
-//! session key derivation with per-session server salt and transcript binding, rotating stateless
+//! Authenticated encryption (RFC 8439 ChaCha20-Poly1305), Noise-IKpsk2-style hybrid ephemeral
+//! X25519 + PSK key agreement with immediate per-session forward secrecy, rotating stateless
 //! anti-amplification cookies, and a 64-bit anti-replay window.
 
 use core::fmt;
@@ -7,23 +7,30 @@ use core::fmt;
 use chacha20poly1305::aead::inout::InOutBuf;
 use chacha20poly1305::{AeadInOut, ChaCha20Poly1305, Key, KeyInit, Nonce, Tag};
 use subtle::ConstantTimeEq;
-use zeroize::Zeroize;
+use x25519_dalek::{PublicKey, StaticSecret};
+use zeroize::{Zeroize, Zeroizing};
 
-use crate::wire::{AEAD_TAG_BYTES, COOKIE_BYTES, NONCE_ENTROPY_BYTES, UdpPeerAddr};
+use crate::wire::{
+    AEAD_TAG_BYTES, COOKIE_BYTES, NONCE_ENTROPY_BYTES, UdpPeerAddr, X25519_KEY_BYTES,
+};
 
-const KDF_CONTEXT_HS_CONN_ID: &str = "reelback-udp-v1 hs-conn-id";
-const KDF_CONTEXT_HS_C2S: &str = "reelback-udp-v1 hs-c2s-connect";
-const KDF_CONTEXT_HS_ACCEPT_BASE: &str = "reelback-udp-v1 hs-accept-base";
-const KDF_CONTEXT_HS_S2C_ACCEPT: &[u8] = b"reelback-udp-v1 hs-s2c-accept";
-const KDF_CONTEXT_DATA_CONN_ID: &str = "reelback-udp-v1 data-conn-id";
-const KDF_CONTEXT_DATA_C2S: &str = "reelback-udp-v1 data-c2s-aead-key";
-const KDF_CONTEXT_DATA_S2C: &str = "reelback-udp-v1 data-s2c-aead-key";
-const KDF_CONTEXT_CLIENT_RATCHET: &str = "reelback-udp-v1 client-nonce-ratchet";
-const COOKIE_DOMAIN: &[u8] = b"reelback-udp-v1 stateless-cookie";
-const COOKIE_NONCE_DOMAIN: &[u8] = b"reelback-udp-v1 cookie-nonce";
-const SALT_GEN_INIT_DOMAIN: &[u8] = b"reelback-udp-v1 salt-gen-init";
-const SALT_GEN_REKEY_DOMAIN: &[u8] = b"reelback-udp-v1 salt-gen-rekey";
-const SALT_GEN_STEP_DOMAIN: &[u8] = b"reelback-udp-v1 server-session-salt";
+const KDF_CONTEXT_HS_CONN_ID: &str = "reelback-udp-v2 hs-conn-id";
+const KDF_CONTEXT_HS_C2S: &str = "reelback-udp-v2 hs-c2s-connect";
+const KDF_CONTEXT_HS_ACCEPT_BASE: &str = "reelback-udp-v2 hs-accept-base";
+const KDF_CONTEXT_HS_S2C_ACCEPT: &[u8] = b"reelback-udp-v2 hs-s2c-accept";
+const KDF_CONTEXT_DATA_CONN_ID: &str = "reelback-udp-v2 data-conn-id";
+const KDF_CONTEXT_DATA_C2S: &str = "reelback-udp-v2 data-c2s-aead-key";
+const KDF_CONTEXT_DATA_S2C: &str = "reelback-udp-v2 data-s2c-aead-key";
+const CLIENT_RNG_INIT_DOMAIN: &[u8] = b"reelback-udp-v2 client-rng-init";
+const CLIENT_RNG_NONCE_DOMAIN: &[u8] = b"reelback-udp-v2 client-rng-nonce";
+const CLIENT_RNG_SK_DOMAIN: &[u8] = b"reelback-udp-v2 client-rng-x25519-sk";
+const CLIENT_RNG_RATCHET_DOMAIN: &[u8] = b"reelback-udp-v2 client-rng-ratchet";
+const COOKIE_DOMAIN: &[u8] = b"reelback-udp-v2 stateless-cookie";
+const COOKIE_NONCE_DOMAIN: &[u8] = b"reelback-udp-v2 cookie-nonce";
+const SERVER_RNG_INIT_DOMAIN: &[u8] = b"reelback-udp-v2 server-rng-init";
+const SERVER_RNG_SALT_DOMAIN: &[u8] = b"reelback-udp-v2 server-session-salt";
+const SERVER_RNG_SK_DOMAIN: &[u8] = b"reelback-udp-v2 server-ephemeral-sk";
+const SERVER_RNG_RATCHET_DOMAIN: &[u8] = b"reelback-udp-v2 server-rng-ratchet";
 
 /// Errors raised by UDP cryptographic primitives.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -36,6 +43,8 @@ pub enum CryptoError {
     NonceExhausted,
     /// Ciphertext slice was shorter than the 16-byte Poly1305 tag.
     CiphertextTooShort,
+    /// X25519 Diffie-Hellman yielded a non-contributory (low-order / all-zero) shared secret.
+    WeakKeyExchange,
 }
 
 impl fmt::Display for CryptoError {
@@ -45,6 +54,7 @@ impl fmt::Display for CryptoError {
             Self::ReplayedOrStale => f.write_str("packet sequence replayed or outside window"),
             Self::NonceExhausted => f.write_str("64-bit packet nonce sequence exhausted"),
             Self::CiphertextTooShort => f.write_str("ciphertext shorter than Poly1305 tag"),
+            Self::WeakKeyExchange => f.write_str("non-contributory X25519 key exchange rejected"),
         }
     }
 }
@@ -60,16 +70,145 @@ pub enum DataDirection {
     /// Post-handshake server-to-client `Data` traffic (`seq >= 1`).
     ServerToClient = 0x02,
 }
+
 #[repr(u8)]
 enum ControlTag {
     /// `ClientConnect` handshake payload (`seq = 0`, under [`HandshakeKeys`]).
     ClientConnectCtrl = 0x81,
-    /// `ServerAccept` handshake reply (`seq = 0`, under per-salt + transcript accept key).
+    /// `ServerAccept` handshake reply (`seq = 0`, under per-salt + ephemeral-pk + transcript key).
     ServerAcceptCtrl = 0x82,
 }
 
-/// 256-bit pre-shared room/match key shared between server and authorized clients.
+/// 32-byte X25519 public key identifying a UDP server or one ephemeral handshake participant.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct UdpPublicKey([u8; X25519_KEY_BYTES]);
+
+impl UdpPublicKey {
+    /// Wraps raw 32-byte X25519 public key octets.
+    #[must_use]
+    pub const fn from_bytes(bytes: [u8; X25519_KEY_BYTES]) -> Self {
+        Self(bytes)
+    }
+
+    /// Borrows the raw 32-byte public key octets.
+    #[inline]
+    #[must_use]
+    pub const fn as_bytes(&self) -> &[u8; X25519_KEY_BYTES] {
+        &self.0
+    }
+}
+
+impl fmt::Debug for UdpPublicKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "UdpPublicKey({:02x}{:02x}{:02x}{:02x}..{:02x}{:02x})",
+            self.0[0], self.0[1], self.0[2], self.0[3], self.0[30], self.0[31]
+        )
+    }
+}
+
+/// Static X25519 server identity keypair authenticating the UDP server to connecting clients.
 ///
+/// Clients pin the public [`UdpPublicKey`] (safe to publish in server lists or matchmakers) so
+/// even a malicious peer holding a shared [`UdpPsk`] cannot passively decrypt another client's
+/// `auth_payload` or actively MITM the server. Secret material is zeroized on drop.
+#[derive(Clone)]
+pub struct UdpServerKeypair {
+    secret: StaticSecret,
+    public: UdpPublicKey,
+}
+
+impl UdpServerKeypair {
+    /// Constructs a deterministic server identity keypair from 32 bytes of secret entropy.
+    #[must_use]
+    pub fn from_secret_bytes(secret_bytes: [u8; X25519_KEY_BYTES]) -> Self {
+        let mut raw = Zeroizing::new(secret_bytes);
+        let secret = StaticSecret::from(*raw);
+        let public = UdpPublicKey::from_bytes(PublicKey::from(&secret).to_bytes());
+        raw.zeroize();
+        Self { secret, public }
+    }
+
+    /// Generates a fresh server identity keypair using the OS CSPRNG.
+    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+    pub fn generate() -> std::io::Result<Self> {
+        let mut raw = Zeroizing::new([0u8; X25519_KEY_BYTES]);
+        getrandom::fill(&mut *raw)
+            .map_err(|_| std::io::Error::other("OS CSPRNG unavailable for X25519 keypair"))?;
+        Ok(Self::from_secret_bytes(*raw))
+    }
+
+    /// Public X25519 key that clients pin when dialing this server.
+    #[inline]
+    #[must_use]
+    pub const fn public_key(&self) -> UdpPublicKey {
+        self.public
+    }
+
+    /// Performs X25519 Diffie-Hellman against `peer_pk`, rejecting non-contributory low-order points.
+    pub fn diffie_hellman(
+        &self,
+        peer_pk: &UdpPublicKey,
+    ) -> Result<Zeroizing<[u8; X25519_KEY_BYTES]>, CryptoError> {
+        let shared = self
+            .secret
+            .diffie_hellman(&PublicKey::from(*peer_pk.as_bytes()));
+        if !shared.was_contributory() {
+            return Err(CryptoError::WeakKeyExchange);
+        }
+        Ok(Zeroizing::new(shared.to_bytes()))
+    }
+}
+
+impl fmt::Debug for UdpServerKeypair {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("UdpServerKeypair")
+            .field("public", &self.public)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Single-use X25519 ephemeral keypair scrubbed automatically on drop.
+pub(crate) struct EphemeralKeypair {
+    secret: StaticSecret,
+    public: UdpPublicKey,
+}
+
+impl EphemeralKeypair {
+    #[must_use]
+    pub(crate) fn from_secret_bytes(secret_bytes: [u8; X25519_KEY_BYTES]) -> Self {
+        let mut raw = Zeroizing::new(secret_bytes);
+        let secret = StaticSecret::from(*raw);
+        let public = UdpPublicKey::from_bytes(PublicKey::from(&secret).to_bytes());
+        raw.zeroize();
+        Self { secret, public }
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) const fn public_key(&self) -> UdpPublicKey {
+        self.public
+    }
+
+    pub(crate) fn diffie_hellman(
+        &self,
+        peer_pk: &UdpPublicKey,
+    ) -> Result<Zeroizing<[u8; X25519_KEY_BYTES]>, CryptoError> {
+        let shared = self
+            .secret
+            .diffie_hellman(&PublicKey::from(*peer_pk.as_bytes()));
+        if !shared.was_contributory() {
+            return Err(CryptoError::WeakKeyExchange);
+        }
+        Ok(Zeroizing::new(shared.to_bytes()))
+    }
+}
+
+/// Optional 256-bit pre-shared room/match key mixed alongside X25519 DH for defense-in-depth.
+///
+/// Public servers authenticating purely via [`UdpServerKeypair`] + `AuthHook` tokens can pass
+/// [`UdpPsk::NONE`]; private/LAN rooms can supply a 32-byte secret via [`UdpPsk::new`].
 /// Key material is scrubbed from memory on drop and never printed by [`fmt::Debug`].
 #[derive(Clone)]
 pub struct UdpPsk([u8; 32]);
@@ -81,6 +220,9 @@ impl Drop for UdpPsk {
 }
 
 impl UdpPsk {
+    /// Zero PSK sentinel for public servers relying on [`UdpServerKeypair`] + `AuthHook` + ephemeral X25519.
+    pub const NONE: Self = Self([0u8; 32]);
+
     /// Wraps a 32-byte pre-shared secret key.
     #[must_use]
     pub const fn new(bytes: [u8; 32]) -> Self {
@@ -101,59 +243,97 @@ impl fmt::Debug for UdpPsk {
     }
 }
 
-/// Deterministically ratchets a 192-bit client nonce to a fresh value on handshake fallback so
-/// two `ClientHello` / `ClientConnect` attempts can never reuse the same `client_nonce`.
-#[must_use]
-pub(crate) fn ratchet_client_nonce(prev: &[u8; NONCE_ENTROPY_BYTES]) -> [u8; NONCE_ENTROPY_BYTES] {
-    let digest = blake3::derive_key(KDF_CONTEXT_CLIENT_RATCHET, prev);
-    let mut out = [0u8; NONCE_ENTROPY_BYTES];
-    if let Some(prefix) = digest.get(..NONCE_ENTROPY_BYTES) {
-        out.copy_from_slice(prefix);
-    }
-    out
+/// Forward-secure `#![no_std]` client handshake PRNG that ratchets its state via one-way BLAKE3
+/// on every handshake attempt so post-compromise RAM cannot recover prior ephemeral secret keys.
+pub(crate) struct ClientEntropyRng {
+    state: Zeroizing<[u8; 32]>,
 }
 
-/// Monotonic `#![no_std]` server salt generator producing strictly unique 192-bit
-/// `server_session_salt` values for every newly issued `ServerAccept`.
-#[derive(Clone)]
-pub(crate) struct SaltGenerator {
-    secret: [u8; 32],
-    counter: u64,
-}
-
-impl Drop for SaltGenerator {
-    fn drop(&mut self) {
-        self.secret.zeroize();
-    }
-}
-
-impl SaltGenerator {
+impl ClientEntropyRng {
     #[must_use]
     pub(crate) fn new(seed: [u8; 32]) -> Self {
         let mut h = blake3::Hasher::new_keyed(&seed);
-        h.update(SALT_GEN_INIT_DOMAIN);
-        let secret = *h.finalize().as_bytes();
-        Self { secret, counter: 0 }
+        h.update(CLIENT_RNG_INIT_DOMAIN);
+        Self {
+            state: Zeroizing::new(*h.finalize().as_bytes()),
+        }
+    }
+
+    /// Produces a fresh `(client_nonce, EphemeralKeypair)` and immediately ratchets internal state
+    /// forward with a one-way keyed hash so prior ephemeral keys are unrecoverable.
+    #[must_use]
+    pub(crate) fn next_attempt(&mut self) -> ([u8; NONCE_ENTROPY_BYTES], EphemeralKeypair) {
+        let mut nonce_h = blake3::Hasher::new_keyed(&self.state);
+        nonce_h.update(CLIENT_RNG_NONCE_DOMAIN);
+        let nonce_digest = nonce_h.finalize();
+        let mut nonce = [0u8; NONCE_ENTROPY_BYTES];
+        if let Some(prefix) = nonce_digest.as_bytes().get(..NONCE_ENTROPY_BYTES) {
+            nonce.copy_from_slice(prefix);
+        }
+
+        let mut sk_h = blake3::Hasher::new_keyed(&self.state);
+        sk_h.update(CLIENT_RNG_SK_DOMAIN);
+        let sk_raw = Zeroizing::new(*sk_h.finalize().as_bytes());
+        let keypair = EphemeralKeypair::from_secret_bytes(*sk_raw);
+
+        // Immediately ratchet forward (one-way) so memory dumps cannot invert prior keys.
+        let mut next_h = blake3::Hasher::new_keyed(&self.state);
+        next_h.update(CLIENT_RNG_RATCHET_DOMAIN);
+        let next_state = *next_h.finalize().as_bytes();
+        *self.state = next_state;
+
+        (nonce, keypair)
+    }
+}
+
+/// Forward-secure `#![no_std]` server PRNG generating strictly unique `(server_session_salt,
+/// EphemeralKeypair)` pairs for every `ServerAccept` and ratcheting its seed immediately after
+/// every draw so post-compromise server memory cannot recover prior session DH secrets.
+pub(crate) struct ServerEphemeralRng {
+    secret: Zeroizing<[u8; 32]>,
+    counter: u64,
+}
+
+impl ServerEphemeralRng {
+    #[must_use]
+    pub(crate) fn new(seed: [u8; 32]) -> Self {
+        let mut h = blake3::Hasher::new_keyed(&seed);
+        h.update(SERVER_RNG_INIT_DOMAIN);
+        Self {
+            secret: Zeroizing::new(*h.finalize().as_bytes()),
+            counter: 0,
+        }
     }
 
     #[must_use]
-    pub(crate) fn next_salt(&mut self) -> [u8; NONCE_ENTROPY_BYTES] {
+    pub(crate) fn next_handshake_ephemeral(
+        &mut self,
+    ) -> ([u8; NONCE_ENTROPY_BYTES], EphemeralKeypair) {
         self.counter = self.counter.wrapping_add(1);
-        if self.counter == 0 {
-            let mut rk = blake3::Hasher::new_keyed(&self.secret);
-            rk.update(SALT_GEN_REKEY_DOMAIN);
-            self.secret = *rk.finalize().as_bytes();
-            self.counter = 1;
+        let ctr = self.counter.to_le_bytes();
+
+        let mut salt_h = blake3::Hasher::new_keyed(&self.secret);
+        salt_h.update(SERVER_RNG_SALT_DOMAIN);
+        salt_h.update(&ctr);
+        let salt_digest = salt_h.finalize();
+        let mut salt = [0u8; NONCE_ENTROPY_BYTES];
+        if let Some(prefix) = salt_digest.as_bytes().get(..NONCE_ENTROPY_BYTES) {
+            salt.copy_from_slice(prefix);
         }
-        let mut h = blake3::Hasher::new_keyed(&self.secret);
-        h.update(SALT_GEN_STEP_DOMAIN);
-        h.update(&self.counter.to_le_bytes());
-        let digest = h.finalize();
-        let mut out = [0u8; NONCE_ENTROPY_BYTES];
-        if let Some(prefix) = digest.as_bytes().get(..NONCE_ENTROPY_BYTES) {
-            out.copy_from_slice(prefix);
-        }
-        out
+
+        let mut sk_h = blake3::Hasher::new_keyed(&self.secret);
+        sk_h.update(SERVER_RNG_SK_DOMAIN);
+        sk_h.update(&ctr);
+        let sk_raw = Zeroizing::new(*sk_h.finalize().as_bytes());
+        let keypair = EphemeralKeypair::from_secret_bytes(*sk_raw);
+
+        // Immediately ratchet internal secret forward (one-way) for immediate forward secrecy.
+        let mut rk = blake3::Hasher::new_keyed(&self.secret);
+        rk.update(SERVER_RNG_RATCHET_DOMAIN);
+        rk.update(&ctr);
+        *self.secret = *rk.finalize().as_bytes();
+
+        (salt, keypair)
     }
 }
 
@@ -190,7 +370,7 @@ impl CookieSecret {
     #[must_use]
     pub fn new(initial_secret: [u8; 32], now_us: u64) -> Self {
         let mut prev_hasher = blake3::Hasher::new_keyed(&initial_secret);
-        prev_hasher.update(b"reelback-udp-v1 init-prev-cookie-secret");
+        prev_hasher.update(b"reelback-udp-v2 init-prev-cookie-secret");
         let previous: [u8; 32] = *prev_hasher.finalize().as_bytes();
         Self {
             current: initial_secret,
@@ -220,9 +400,10 @@ impl CookieSecret {
         for _ in 0..steps {
             let next_epoch = self.epoch.saturating_add(1);
             let mut hasher = blake3::Hasher::new_keyed(&self.current);
-            hasher.update(b"reelback-udp-v1 rotate-cookie-secret");
+            hasher.update(b"reelback-udp-v2 rotate-cookie-secret");
             hasher.update(&next_epoch.to_le_bytes());
             let next_secret = *hasher.finalize().as_bytes();
+            self.previous.zeroize();
             self.previous = self.current;
             self.current = next_secret;
             self.epoch = next_epoch;
@@ -230,19 +411,21 @@ impl CookieSecret {
         self.last_rotated_us = now_us;
     }
 
-    /// Deterministically derives a stateless 24-byte `server_nonce` (cookie nonce) for
-    /// `(epoch, addr, client_nonce)`.
+    /// Deterministically derives a stateless 24-byte `server_nonce` (cookie nonce) bound to
+    /// `(epoch, addr, client_nonce, client_ephemeral_pk)`.
     #[must_use]
     pub fn derive_server_nonce(
         &self,
         addr: UdpPeerAddr,
         client_nonce: &[u8; NONCE_ENTROPY_BYTES],
+        client_ephemeral_pk: &UdpPublicKey,
     ) -> [u8; NONCE_ENTROPY_BYTES] {
         let mut hasher = blake3::Hasher::new_keyed(&self.current);
         hasher.update(COOKIE_NONCE_DOMAIN);
         hasher.update(&self.epoch.to_le_bytes());
         addr.hash_into(&mut hasher);
         hasher.update(client_nonce);
+        hasher.update(client_ephemeral_pk.as_bytes());
         let digest = hasher.finalize();
         let mut out = [0u8; NONCE_ENTROPY_BYTES];
         if let Some(prefix) = digest.as_bytes().get(..NONCE_ENTROPY_BYTES) {
@@ -251,15 +434,23 @@ impl CookieSecret {
         out
     }
 
-    /// Computes a 128-bit address-bound stateless cookie for the active epoch.
+    /// Computes a 128-bit address- and key-bound stateless cookie for the active epoch.
     #[must_use]
     pub fn compute_current(
         &self,
         addr: UdpPeerAddr,
         client_nonce: &[u8; NONCE_ENTROPY_BYTES],
         server_nonce: &[u8; NONCE_ENTROPY_BYTES],
+        client_ephemeral_pk: &UdpPublicKey,
     ) -> [u8; COOKIE_BYTES] {
-        Self::mac(&self.current, self.epoch, addr, client_nonce, server_nonce)
+        Self::mac(
+            &self.current,
+            self.epoch,
+            addr,
+            client_nonce,
+            server_nonce,
+            client_ephemeral_pk,
+        )
     }
 
     /// Verifies `cookie` in constant time against the active epoch or the immediately preceding epoch.
@@ -270,6 +461,7 @@ impl CookieSecret {
         addr: UdpPeerAddr,
         client_nonce: &[u8; NONCE_ENTROPY_BYTES],
         server_nonce: &[u8; NONCE_ENTROPY_BYTES],
+        client_ephemeral_pk: &UdpPublicKey,
         cookie: &[u8; COOKIE_BYTES],
     ) -> bool {
         let secret = if epoch == self.epoch {
@@ -279,7 +471,14 @@ impl CookieSecret {
         } else {
             return false;
         };
-        let expected = Self::mac(secret, epoch, addr, client_nonce, server_nonce);
+        let expected = Self::mac(
+            secret,
+            epoch,
+            addr,
+            client_nonce,
+            server_nonce,
+            client_ephemeral_pk,
+        );
         bool::from(expected.ct_eq(cookie))
     }
 
@@ -289,6 +488,7 @@ impl CookieSecret {
         addr: UdpPeerAddr,
         client_nonce: &[u8; NONCE_ENTROPY_BYTES],
         server_nonce: &[u8; NONCE_ENTROPY_BYTES],
+        client_ephemeral_pk: &UdpPublicKey,
     ) -> [u8; COOKIE_BYTES] {
         let mut hasher = blake3::Hasher::new_keyed(secret);
         hasher.update(COOKIE_DOMAIN);
@@ -296,6 +496,7 @@ impl CookieSecret {
         addr.hash_into(&mut hasher);
         hasher.update(client_nonce);
         hasher.update(server_nonce);
+        hasher.update(client_ephemeral_pk.as_bytes());
         let digest = hasher.finalize();
         let mut out = [0u8; COOKIE_BYTES];
         if let Some(prefix) = digest.as_bytes().get(..COOKIE_BYTES) {
@@ -312,16 +513,21 @@ fn derive_fields(context: &str, fields: &[&[u8]]) -> [u8; 32] {
     }
     *hasher.finalize().as_bytes()
 }
+
 fn routing_id(context: &str, fields: &[&[u8]]) -> u64 {
     let digest = derive_fields(context, fields);
     let [a, b, c, d, e, f, g, h, ..] = digest;
     u64::from_le_bytes([a, b, c, d, e, f, g, h]) | 1
 }
-/// Handshake-stage keys derived from `(psk, epoch, client_nonce, cookie_nonce, cookie)`.
+
+/// Handshake-stage keys derived from `(psk, dh_static, epoch, client_nonce, cookie_nonce,
+/// cookie, client_ephemeral_pk, server_static_pk)`.
 ///
-/// Binding `epoch` and `cookie` into `c2s_connect` ensures distinct `CookieChallenge` values
-/// never share a ChaCha20-Poly1305 key, and binding `client_connect_tag` + `server_session_salt`
-/// into `ServerAccept` guarantees full transcript commitment and zero `(key, nonce)` reuse.
+/// Mixing `dh_static = X25519(client_ephemeral_sk, server_static_pk)` into `c2s_connect`
+/// protects `ClientConnect`'s `auth_payload` from both passive eavesdroppers and active MITM
+/// peers sharing the same [`UdpPsk`]. Binding `server_session_salt`, `server_ephemeral_pk`, and
+/// `client_connect_tag` into `ServerAccept` authenticates the server's ephemeral X25519 key with
+/// zero extra round trips.
 #[derive(Clone)]
 pub struct HandshakeKeys {
     hs_conn_id: u64,
@@ -344,28 +550,42 @@ impl fmt::Debug for HandshakeKeys {
 }
 
 impl HandshakeKeys {
-    /// Derives handshake routing ID, `ClientConnect` AEAD cipher, and per-handshake base secret
-    /// bound to `(psk, epoch, client_nonce, cookie_nonce, cookie)`.
+    /// Derives handshake routing ID, `ClientConnect` AEAD cipher, and per-handshake accept base
+    /// secret bound to both `psk` and `dh_static = X25519(c_sk, server_static_pk)`.
+    #[allow(clippy::too_many_arguments)]
     #[must_use]
     pub fn derive(
         psk: &UdpPsk,
+        dh_static: &[u8; X25519_KEY_BYTES],
         epoch: u64,
         client_nonce: &[u8; NONCE_ENTROPY_BYTES],
         cookie_nonce: &[u8; NONCE_ENTROPY_BYTES],
         cookie: &[u8; COOKIE_BYTES],
+        client_ephemeral_pk: &UdpPublicKey,
+        server_static_pk: &UdpPublicKey,
     ) -> Self {
         let epoch = epoch.to_le_bytes();
         let hs_conn_id = routing_id(
             KDF_CONTEXT_HS_CONN_ID,
-            &[&epoch, client_nonce, cookie_nonce, cookie],
+            &[
+                &epoch,
+                client_nonce,
+                cookie_nonce,
+                cookie,
+                client_ephemeral_pk.as_bytes(),
+                server_static_pk.as_bytes(),
+            ],
         );
         let id = hs_conn_id.to_le_bytes();
         let fields: &[&[u8]] = &[
             psk.as_bytes(),
+            dh_static,
             &epoch,
             client_nonce,
             cookie_nonce,
             cookie,
+            client_ephemeral_pk.as_bytes(),
+            server_static_pk.as_bytes(),
             &id,
         ];
         let mut raw = derive_fields(KDF_CONTEXT_HS_C2S, fields);
@@ -417,16 +637,18 @@ impl HandshakeKeys {
             .map_err(|_| CryptoError::AuthFailed)
     }
 
-    /// Encrypts a `ServerAccept` payload under a fresh key bound to both `server_session_salt` and
-    /// `client_connect_tag` (transcript commitment).
+    /// Encrypts a `ServerAccept` payload under a fresh key bound to `server_session_salt`,
+    /// `server_ephemeral_pk`, and `client_connect_tag` (full transcript commitment).
     pub fn encrypt_server_accept(
         &self,
         server_session_salt: &[u8; NONCE_ENTROPY_BYTES],
+        server_ephemeral_pk: &UdpPublicKey,
         client_connect_tag: &[u8; AEAD_TAG_BYTES],
         aad: &[u8],
         buf: &mut [u8],
     ) -> Result<[u8; AEAD_TAG_BYTES], CryptoError> {
-        let cipher = self.accept_cipher(server_session_salt, client_connect_tag);
+        let cipher =
+            self.accept_cipher(server_session_salt, server_ephemeral_pk, client_connect_tag);
         let nonce = Nonce::from(build_nonce(ControlTag::ServerAcceptCtrl as u8, 0));
         let tag = cipher
             .encrypt_inout_detached(&nonce, aad, InOutBuf::from(buf))
@@ -436,16 +658,19 @@ impl HandshakeKeys {
         Ok(out)
     }
 
-    /// Decrypts a `ServerAccept` payload bound to `server_session_salt` and `client_connect_tag`.
+    /// Decrypts a `ServerAccept` payload bound to `server_session_salt`, `server_ephemeral_pk`,
+    /// and `client_connect_tag`.
     pub fn decrypt_server_accept(
         &self,
         server_session_salt: &[u8; NONCE_ENTROPY_BYTES],
+        server_ephemeral_pk: &UdpPublicKey,
         client_connect_tag: &[u8; AEAD_TAG_BYTES],
         aad: &[u8],
         buf: &mut [u8],
         tag: &[u8; AEAD_TAG_BYTES],
     ) -> Result<(), CryptoError> {
-        let cipher = self.accept_cipher(server_session_salt, client_connect_tag);
+        let cipher =
+            self.accept_cipher(server_session_salt, server_ephemeral_pk, client_connect_tag);
         let nonce = Nonce::from(build_nonce(ControlTag::ServerAcceptCtrl as u8, 0));
         let parsed_tag = Tag::from(*tag);
         cipher
@@ -456,11 +681,13 @@ impl HandshakeKeys {
     fn accept_cipher(
         &self,
         server_session_salt: &[u8; NONCE_ENTROPY_BYTES],
+        server_ephemeral_pk: &UdpPublicKey,
         client_connect_tag: &[u8; AEAD_TAG_BYTES],
     ) -> ChaCha20Poly1305 {
         let mut h = blake3::Hasher::new_keyed(&self.accept_base_secret);
         h.update(KDF_CONTEXT_HS_S2C_ACCEPT);
         h.update(server_session_salt);
+        h.update(server_ephemeral_pk.as_bytes());
         h.update(client_connect_tag);
         let mut raw = *h.finalize().as_bytes();
         let cipher = ChaCha20Poly1305::new(&Key::from(raw));
@@ -470,7 +697,11 @@ impl HandshakeKeys {
 }
 
 /// Directional RFC 8439 ChaCha20-Poly1305 data-plane session cipher pair derived from
-/// `(psk, client_nonce, cookie_nonce, server_session_salt, client_connect_tag)`.
+/// `(psk, dh_static, dh_ephemeral, client_nonce, cookie_nonce, server_session_salt,
+/// client_ephemeral_pk, server_ephemeral_pk, server_static_pk, client_connect_tag)`.
+///
+/// Mixing `dh_ephemeral = X25519(client_ephemeral_sk, server_ephemeral_sk)` provides immediate
+/// forward secrecy as soon as both ephemeral private keys are zeroized upon handshake completion.
 #[derive(Clone)]
 pub struct SessionKeys {
     conn_id: u64,
@@ -487,14 +718,21 @@ impl fmt::Debug for SessionKeys {
 }
 
 impl SessionKeys {
-    /// Derives a fresh per-session non-zero wire `conn_id` and independent `C2S` / `S2C` AEAD keys
-    /// cryptographically bound to `server_session_salt` and the authenticated `client_connect_tag`.
+    /// Derives a fresh per-session non-zero wire `conn_id` and forward-secret `C2S` / `S2C` AEAD
+    /// keys cryptographically bound to `psk`, `dh_static`, `dh_ephemeral`, `server_session_salt`,
+    /// all public keys, and `client_connect_tag`.
+    #[allow(clippy::too_many_arguments)]
     #[must_use]
     pub fn derive(
         psk: &UdpPsk,
+        dh_static: &[u8; X25519_KEY_BYTES],
+        dh_ephemeral: &[u8; X25519_KEY_BYTES],
         client_nonce: &[u8; NONCE_ENTROPY_BYTES],
         cookie_nonce: &[u8; NONCE_ENTROPY_BYTES],
         server_session_salt: &[u8; NONCE_ENTROPY_BYTES],
+        client_ephemeral_pk: &UdpPublicKey,
+        server_ephemeral_pk: &UdpPublicKey,
+        server_static_pk: &UdpPublicKey,
         client_connect_tag: &[u8; AEAD_TAG_BYTES],
     ) -> Self {
         let conn_id = routing_id(
@@ -503,15 +741,23 @@ impl SessionKeys {
                 client_nonce,
                 cookie_nonce,
                 server_session_salt,
+                client_ephemeral_pk.as_bytes(),
+                server_ephemeral_pk.as_bytes(),
+                server_static_pk.as_bytes(),
                 client_connect_tag,
             ],
         );
         let id = conn_id.to_le_bytes();
         let fields: &[&[u8]] = &[
             psk.as_bytes(),
+            dh_static,
+            dh_ephemeral,
             client_nonce,
             cookie_nonce,
             server_session_salt,
+            client_ephemeral_pk.as_bytes(),
+            server_ephemeral_pk.as_bytes(),
+            server_static_pk.as_bytes(),
             client_connect_tag,
             &id,
         ];
@@ -672,20 +918,82 @@ impl ReplayWindow {
 }
 
 #[test]
-fn streaming_kdf_matches_v1_transcripts() {
+fn streaming_kdf_matches_v2_transcripts_and_rejects_low_order_points() {
     let psk = UdpPsk::new([1; 32]);
+    let server_kp = UdpServerKeypair::from_secret_bytes([0x11; 32]);
+    let client_ephem = EphemeralKeypair::from_secret_bytes([0x22; 32]);
+    let server_ephem = EphemeralKeypair::from_secret_bytes([0x33; 32]);
+
+    // Low-order all-zero point MUST fail closed with WeakKeyExchange.
+    assert_eq!(
+        server_kp.diffie_hellman(&UdpPublicKey::from_bytes([0u8; 32])),
+        Err(CryptoError::WeakKeyExchange)
+    );
+
+    let dh_static_c = client_ephem
+        .diffie_hellman(&server_kp.public_key())
+        .expect("valid static DH");
+    let dh_static_s = server_kp
+        .diffie_hellman(&client_ephem.public_key())
+        .expect("valid static DH");
+    assert_eq!(*dh_static_c, *dh_static_s);
+
+    let dh_ephem_c = client_ephem
+        .diffie_hellman(&server_ephem.public_key())
+        .expect("valid ephemeral DH");
+    let dh_ephem_s = server_ephem
+        .diffie_hellman(&client_ephem.public_key())
+        .expect("valid ephemeral DH");
+    assert_eq!(*dh_ephem_c, *dh_ephem_s);
+
     let (client, cookie_nonce, cookie, salt, tag) = ([2; 24], [3; 24], [4; 16], [5; 24], [6; 16]);
     let epoch = 0x12345678_u64;
-    let hs = HandshakeKeys::derive(&psk, epoch, &client, &cookie_nonce, &cookie);
-    let data = SessionKeys::derive(&psk, &client, &cookie_nonce, &salt, &tag);
+    let c_pk = client_ephem.public_key();
+    let s_epk = server_ephem.public_key();
+    let s_pk = server_kp.public_key();
+
+    let hs = HandshakeKeys::derive(
+        &psk,
+        &dh_static_c,
+        epoch,
+        &client,
+        &cookie_nonce,
+        &cookie,
+        &c_pk,
+        &s_pk,
+    );
+    let data = SessionKeys::derive(
+        &psk,
+        &dh_static_c,
+        &dh_ephem_c,
+        &client,
+        &cookie_nonce,
+        &salt,
+        &c_pk,
+        &s_epk,
+        &s_pk,
+        &tag,
+    );
+
     let hs_transcript = [
         epoch.to_le_bytes().as_slice(),
         &client,
         &cookie_nonce,
         &cookie,
+        c_pk.as_bytes(),
+        s_pk.as_bytes(),
     ]
     .concat();
-    let data_transcript = [client.as_slice(), &cookie_nonce, &salt, &tag].concat();
+    let data_transcript = [
+        client.as_slice(),
+        &cookie_nonce,
+        &salt,
+        c_pk.as_bytes(),
+        s_epk.as_bytes(),
+        s_pk.as_bytes(),
+        &tag,
+    ]
+    .concat();
     for (context, transcript, id) in [
         (
             KDF_CONTEXT_HS_CONN_ID,
@@ -707,14 +1015,18 @@ fn streaming_kdf_matches_v1_transcripts() {
             Some(id)
         );
     }
+
     let hs_material = [
         psk.as_bytes().as_slice(),
+        dh_static_c.as_slice(),
         &hs_transcript,
         &hs.hs_conn_id().to_le_bytes(),
     ]
     .concat();
     let data_material = [
         psk.as_bytes().as_slice(),
+        dh_static_c.as_slice(),
+        dh_ephem_c.as_slice(),
         &data_transcript,
         &data.conn_id().to_le_bytes(),
     ]
@@ -732,7 +1044,7 @@ fn streaming_kdf_matches_v1_transcripts() {
         let seal = |key: &ChaCha20Poly1305| {
             key.encrypt_inout_detached(
                 &Nonce::from(build_nonce(domain, 0)),
-                b"v1",
+                b"v2",
                 InOutBuf::from([7u8; 5].as_mut_slice()),
             )
             .ok()

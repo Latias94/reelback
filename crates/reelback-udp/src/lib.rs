@@ -9,13 +9,19 @@
 //!   [`MIN_CLIENT_HELLO_BYTES`] (128 B) are silently dropped; valid `ClientHello` packets receive
 //!   a 73-byte BLAKE3-keyed, source-address-bound `CookieChallenge` (`< 0.58x` amplification)
 //!   with zero server session allocation until authenticated `ClientConnect` completes.
-//! - **Authenticated encryption & 3-way fresh-salt key schedule**: Every `ClientConnect`,
-//!   `ServerAccept`, and `Data` packet is authenticated and encrypted with RFC 8439
-//!   ChaCha20-Poly1305. Each `ServerAccept` mixes a strictly unique server-generated 192-bit
-//!   `server_session_salt` into both its own AEAD key and the data-plane [`SessionKeys`], and
-//!   sessions promote (and invoke [`reelback_core::AuthHook`]) only after the client's 3-way
-//!   `HandshakeConfirm` proves live possession of the fresh session keys — preventing AEAD nonce
-//!   reuse and post-disconnect replay resurrection without stateful tombstone caches.
+//! - **Noise-IKpsk2-style hybrid X25519 + PSK key agreement & immediate forward secrecy**:
+//!   Every `ClientConnect`, `ServerAccept`, and `Data` packet is authenticated and encrypted with
+//!   RFC 8439 ChaCha20-Poly1305. Clients pin the server's static X25519 [`UdpPublicKey`] and send
+//!   a fresh ephemeral X25519 public key in `ClientHello` (bound into the stateless cookie with
+//!   zero pre-cookie elliptic-curve CPU work on the server). `ClientConnect` encrypts
+//!   `auth_payload` under `PSK || X25519(client_ephemeral_sk, server_static_pk)` so even peers
+//!   sharing a room [`UdpPsk`] cannot passively eavesdrop on or actively MITM other peers.
+//!   `ServerAccept` carries a single-use server ephemeral X25519 public key authenticated under
+//!   `HandshakeKeys`, deriving forward-secret data-plane [`SessionKeys`] from
+//!   `PSK || dh_static || dh_ephemeral || server_session_salt` and immediately zeroizing both
+//!   ephemeral secret keys and ratcheting internal PRNG states forward. Sessions promote (and
+//!   invoke [`reelback_core::AuthHook`]) only after the client's 3-way `HandshakeConfirm` proves
+//!   live possession of the fresh session keys.
 //! - **Three-lane isolation**:
 //!   - `Lane::UnreliableFast`: unretried datagrams (`software_retransmits == 0`) with deadline drop.
 //!   - `Lane::ReliableBulk`: unordered chunked transfer with lazy bounded reassembly and selective ARQ.
@@ -26,14 +32,19 @@
 //!
 //! ```rust
 //! use reelback_core::{PeerId, PollBudget, Timestamp, TransportDriver, TransportEvent};
-//! use reelback_udp::{UdpClientCore, UdpConfig, UdpPeerAddr, UdpPsk, UdpServerCore};
+//! use reelback_udp::{
+//!     UdpClientCore, UdpConfig, UdpPeerAddr, UdpPsk, UdpServerCore, UdpServerKeypair,
+//! };
 //!
+//! let server_keypair = UdpServerKeypair::from_secret_bytes([0x77; 32]);
+//! let server_pk = server_keypair.public_key();
 //! let psk = UdpPsk::new([0x5A; 32]);
 //! let server_addr = UdpPeerAddr::V4([127, 0, 0, 1], 9000);
 //! let client_addr = UdpPeerAddr::V4([127, 0, 0, 1], 45000);
 //! let mut now = Timestamp::from_millis(16);
 //!
 //! let mut server = UdpServerCore::new(
+//!     server_keypair,
 //!     psk.clone(),
 //!     [0x11; 32],
 //!     |token: &[u8]| if token == b"ok" { Ok(PeerId(7)) } else { Err(401) },
@@ -42,8 +53,9 @@
 //! );
 //! let mut client = UdpClientCore::new(
 //!     server_addr,
+//!     server_pk,
 //!     psk,
-//!     [0x22; 24],
+//!     [0x22; 32],
 //!     b"ok".to_vec(),
 //!     UdpConfig::default(),
 //!     now,
@@ -100,13 +112,14 @@ pub mod wire;
 pub use cc::{BLACKHOLE_FLOOR_DATAGRAM_BYTES, BLACKHOLE_STEP_DATAGRAM_BYTES, CongestionConfig};
 pub use crypto::{
     CookieSecret, CryptoError, DataDirection, HandshakeKeys, ReplayWindow, SessionKeys, UdpPsk,
+    UdpPublicKey, UdpServerKeypair,
 };
 pub use endpoint::{UdpClientCore, UdpConfig, UdpDatagram, UdpServerCore};
 pub use reliable::ReliableLaneConfig;
 #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
 pub use socket::{UdpClientDriver, UdpServerDriver, UdpSocketBridge};
 pub use wire::{
-    AEAD_TAG_BYTES, COOKIE_BYTES, COOKIE_CHALLENGE_BYTES, DATA_HEADER_BYTES, DATA_OVERHEAD_BYTES,
-    MAX_AUTH_PAYLOAD_BYTES, MIN_CLIENT_HELLO_BYTES, NONCE_ENTROPY_BYTES, UDP_PROTOCOL_VERSION,
-    UdpPeerAddr, WireError,
+    AEAD_TAG_BYTES, COOKIE_BYTES, COOKIE_CHALLENGE_BYTES, ClientHelloView, DATA_HEADER_BYTES,
+    DATA_OVERHEAD_BYTES, MAX_AUTH_PAYLOAD_BYTES, MIN_CLIENT_HELLO_BYTES, NONCE_ENTROPY_BYTES,
+    UDP_PROTOCOL_VERSION, UdpPeerAddr, WireError, X25519_KEY_BYTES,
 };

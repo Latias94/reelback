@@ -6,7 +6,11 @@ use core::fmt;
 use reelback_core::Lane;
 
 /// Protocol version nibble encoded into the upper 4 bits of the outer packet tag.
-pub const UDP_PROTOCOL_VERSION: u8 = 1;
+///
+/// Version 2 mandates Noise-IKpsk2-style hybrid ephemeral X25519 + PSK key agreement with
+/// zero extra round trips, per-session forward secrecy, and stateless cookie binding to the
+/// client's ephemeral public key.
+pub const UDP_PROTOCOL_VERSION: u8 = 2;
 
 /// Packet tag: padded client hello (`>= 128 B`, triggers stateless cookie challenge).
 pub const TAG_CLIENT_HELLO: u8 = (UDP_PROTOCOL_VERSION << 4) | 0x01;
@@ -23,6 +27,8 @@ pub const TAG_SERVER_ACCEPT: u8 = (UDP_PROTOCOL_VERSION << 4) | 0x05;
 pub const MIN_CLIENT_HELLO_BYTES: usize = 128;
 /// Exact byte length of `CookieChallenge`: `1 + 8 + 24 + 24 + 16 = 73` bytes.
 pub const COOKIE_CHALLENGE_BYTES: usize = 73;
+/// X25519 elliptic-curve public/secret key size in bytes.
+pub const X25519_KEY_BYTES: usize = 32;
 /// Nonce entropy length (192 bits) used for client and server handshake nonces.
 pub const NONCE_ENTROPY_BYTES: usize = 24;
 /// Truncated BLAKE3 keyed MAC cookie length (128 bits).
@@ -33,10 +39,12 @@ pub const AEAD_TAG_BYTES: usize = 16;
 pub const DATA_HEADER_BYTES: usize = 17;
 /// Total per-packet outer overhead on encrypted `Data` packets (`17 B header + 16 B tag = 33 B`).
 pub const DATA_OVERHEAD_BYTES: usize = DATA_HEADER_BYTES + AEAD_TAG_BYTES;
-/// Cleartext AAD header size of `ClientConnect` (`1 + 8 + 24 + 24 + 16 + 2 + 8 = 83` bytes).
-pub const CLIENT_CONNECT_HEADER_BYTES: usize = 83;
-/// Cleartext AAD header size of `ServerAccept` (`1 + 8 + 24 = 33` bytes: tag + `hs_conn_id` + `server_session_salt`).
-pub const SERVER_ACCEPT_HEADER_BYTES: usize = 1 + 8 + NONCE_ENTROPY_BYTES;
+/// Cleartext AAD header size of `ClientConnect` (`1 + 8 + 24 + 24 + 16 + 32 + 2 + 8 = 115` bytes).
+pub const CLIENT_CONNECT_HEADER_BYTES: usize =
+    1 + 8 + NONCE_ENTROPY_BYTES + NONCE_ENTROPY_BYTES + COOKIE_BYTES + X25519_KEY_BYTES + 2 + 8;
+/// Cleartext AAD header size of `ServerAccept` (`1 + 8 + 24 + 32 = 65` bytes:
+/// tag + `hs_conn_id` + `server_session_salt` + `server_ephemeral_pk`).
+pub const SERVER_ACCEPT_HEADER_BYTES: usize = 1 + 8 + NONCE_ENTROPY_BYTES + X25519_KEY_BYTES;
 /// Maximum opaque `auth_payload` size carried inside `ClientConnect`.
 pub const MAX_AUTH_PAYLOAD_BYTES: usize = 1024;
 /// Maximum inner fast-datagram frame header overhead (`1 B kind + 2 B len`).
@@ -238,30 +246,44 @@ pub enum InnerFrame<'a> {
     },
 }
 
-/// Encodes a padded `ClientHello` packet (`128` bytes).
+/// Decoded `ClientHello` carrying the client's 192-bit nonce and 32-byte X25519 ephemeral key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ClientHelloView {
+    /// Client's 192-bit ephemeral nonce.
+    pub client_nonce: [u8; NONCE_ENTROPY_BYTES],
+    /// Client's 32-byte X25519 ephemeral public key.
+    pub client_ephemeral_pk: [u8; X25519_KEY_BYTES],
+}
+
+/// Encodes a padded `ClientHello` packet (`128` bytes) carrying `client_nonce` and
+/// `client_ephemeral_pk`.
 #[must_use]
-pub fn encode_client_hello(client_nonce: &[u8; NONCE_ENTROPY_BYTES]) -> Vec<u8> {
+pub fn encode_client_hello(
+    client_nonce: &[u8; NONCE_ENTROPY_BYTES],
+    client_ephemeral_pk: &[u8; X25519_KEY_BYTES],
+) -> Vec<u8> {
     let mut out = Vec::with_capacity(MIN_CLIENT_HELLO_BYTES);
     out.push(TAG_CLIENT_HELLO);
     out.extend_from_slice(client_nonce);
+    out.extend_from_slice(client_ephemeral_pk);
     out.resize(MIN_CLIENT_HELLO_BYTES, 0);
     out
 }
 
 /// Parses a `ClientHello` enforcing the anti-amplification minimum size (`>= 128` bytes).
-pub fn decode_client_hello(data: &[u8]) -> Result<[u8; NONCE_ENTROPY_BYTES], WireError> {
+pub fn decode_client_hello(data: &[u8]) -> Result<ClientHelloView, WireError> {
     if data.len() < MIN_CLIENT_HELLO_BYTES {
         return Err(WireError::Truncated);
     }
     if data.first().copied() != Some(TAG_CLIENT_HELLO) {
         return Err(WireError::InvalidTag);
     }
-    let slice = data
-        .get(1..1 + NONCE_ENTROPY_BYTES)
-        .ok_or(WireError::Truncated)?;
-    let mut nonce = [0u8; NONCE_ENTROPY_BYTES];
-    nonce.copy_from_slice(slice);
-    Ok(nonce)
+    let client_nonce = read_array::<NONCE_ENTROPY_BYTES>(data, 1)?;
+    let client_ephemeral_pk = read_array::<X25519_KEY_BYTES>(data, 1 + NONCE_ENTROPY_BYTES)?;
+    Ok(ClientHelloView {
+        client_nonce,
+        client_ephemeral_pk,
+    })
 }
 
 /// Encodes a 73-byte stateless `CookieChallenge`.
@@ -373,7 +395,9 @@ pub struct ClientConnectView<'a> {
     pub server_nonce: [u8; NONCE_ENTROPY_BYTES],
     /// Echoed stateless cookie.
     pub cookie: [u8; COOKIE_BYTES],
-    /// Cleartext AAD slice (`83` bytes).
+    /// Client's 32-byte X25519 ephemeral public key bound into both the cookie and AAD.
+    pub client_ephemeral_pk: [u8; X25519_KEY_BYTES],
+    /// Cleartext AAD slice (`115` bytes).
     pub aad: &'a [u8],
     /// Encrypted `auth_payload` ciphertext bytes.
     pub ciphertext: &'a [u8],
@@ -393,7 +417,8 @@ pub fn decode_client_connect(data: &[u8]) -> Result<ClientConnectView<'_>, WireE
     let client_nonce = read_array::<NONCE_ENTROPY_BYTES>(data, 9)?;
     let server_nonce = read_array::<NONCE_ENTROPY_BYTES>(data, 33)?;
     let cookie = read_array::<COOKIE_BYTES>(data, 57)?;
-    let auth_len = usize::from(read_u16_le(data, 73)?);
+    let client_ephemeral_pk = read_array::<X25519_KEY_BYTES>(data, 73)?;
+    let auth_len = usize::from(read_u16_le(data, 105)?);
     if auth_len > MAX_AUTH_PAYLOAD_BYTES {
         return Err(WireError::OutOfBounds);
     }
@@ -414,13 +439,14 @@ pub fn decode_client_connect(data: &[u8]) -> Result<ClientConnectView<'_>, WireE
     let tag = read_array::<AEAD_TAG_BYTES>(data, ct_end)?;
     Ok(ClientConnectView {
         params: UdpTransportParams::decode(
-            data.get(75..CLIENT_CONNECT_HEADER_BYTES)
+            data.get(107..CLIENT_CONNECT_HEADER_BYTES)
                 .ok_or(WireError::Truncated)?,
         )?,
         epoch,
         client_nonce,
         server_nonce,
         cookie,
+        client_ephemeral_pk,
         aad,
         ciphertext,
         tag,

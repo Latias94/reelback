@@ -4,8 +4,8 @@ Pure-Rust, `#![no_std]`-core, `#![forbid(unsafe_code)]` authenticated UDP [`Tran
 
 ## Security & Wire Properties
 
-- **Stateless BLAKE3 anti-amplification handshake**: Clients must pad `ClientHello` to at least 128 bytes; the server answers with a 73-byte address-bound `CookieChallenge` (amplification factor `< 0.58x`) and allocates **zero** session state until a valid, non-expired cookie and AEAD-authenticated `ClientConnect` arrive.
-- **ChaCha20-Poly1305 AEAD + domain-separated session keys**: Separate `C2S` and `S2C` 256-bit keys are derived via BLAKE3 KDF from the pre-shared room/connect key, client/server nonces, and wire connection ID, with key material zeroized on drop.
+- **Stateless BLAKE3 anti-amplification handshake**: Clients must pad `ClientHello` to at least 128 bytes; the server answers with a 73-byte address- and ephemeral-key-bound `CookieChallenge` (amplification factor `< 0.58x`) with **zero** elliptic-curve CPU work or session allocation until a valid, non-expired cookie and AEAD-authenticated `ClientConnect` arrive.
+- **Noise-IKpsk2-style hybrid X25519 + PSK key agreement & immediate forward secrecy**: Clients pin the server's static X25519 `UdpPublicKey`, encrypting `ClientConnect` `auth_payload` under `PSK || X25519(client_ephemeral_sk, server_static_pk)` (blocking passive eavesdropping and active MITM even by peers sharing a room `UdpPsk`). `ServerAccept` mixes a single-use server ephemeral X25519 keypair and fresh 192-bit `server_session_salt` into forward-secret `C2S` and `S2C` RFC 8439 ChaCha20-Poly1305 keys, immediately zeroizing both ephemeral secret keys and ratcheting internal PRNG states forward.
 - **64-bit sliding anti-replay window**: Checked prior to decryption to shed obvious replays cheaply and advanced **only after** AEAD tag verification succeeds (immune to spoofed high-sequence DoS).
 - **Semantic 3-lane isolation (ADR-0003)**:
   - `Lane::UnreliableFast`: Raw encrypted datagrams with deadline expiry (`software_retransmits == 0`).

@@ -82,6 +82,7 @@ reelback-derive = { version = "0.1.0", path = "crates/reelback-derive" }
 blake3 = { version = "1.8.9", default-features = false, features = ["pure"] }
 chacha20poly1305 = { version = "0.11.0", default-features = false, features = ["zeroize"] }
 subtle = { version = "2.6.1", default-features = false }
+x25519-dalek = { version = "3.0.0", default-features = false, features = ["static_secrets", "precomputed-tables", "zeroize"] }
 zeroize = { version = "1.9.2", default-features = false }
 getrandom = { version = "0.4" }
 proc-macro2 = "1.0.107"

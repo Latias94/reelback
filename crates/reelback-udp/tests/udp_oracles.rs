@@ -10,15 +10,26 @@ use reelback_core::{
     SequentialAuthHook, SessionId, Timestamp, TransportDriver, TransportEvent, TransportMux,
     UnreliableCapability,
 };
-use reelback_udp::crypto::{CookieSecret, CryptoError, DataDirection, ReplayWindow, SessionKeys};
+use reelback_udp::crypto::{
+    CookieSecret, CryptoError, DataDirection, HandshakeKeys, ReplayWindow, SessionKeys,
+};
 use reelback_udp::wire::{
-    COOKIE_CHALLENGE_BYTES, DATA_HEADER_BYTES, MIN_CLIENT_HELLO_BYTES, TAG_DATA,
-    encode_client_hello,
+    COOKIE_CHALLENGE_BYTES, DATA_HEADER_BYTES, MIN_CLIENT_HELLO_BYTES, TAG_CLIENT_HELLO, TAG_DATA,
+    decode_client_connect, decode_client_hello, encode_client_hello,
 };
 use reelback_udp::{
     BLACKHOLE_FLOOR_DATAGRAM_BYTES, CongestionConfig, UdpClientCore, UdpClientDriver, UdpConfig,
-    UdpDatagram, UdpPeerAddr, UdpPsk, UdpServerCore, UdpServerDriver,
+    UdpDatagram, UdpPeerAddr, UdpPsk, UdpPublicKey, UdpServerCore, UdpServerDriver,
+    UdpServerKeypair,
 };
+
+fn test_server_kp() -> UdpServerKeypair {
+    UdpServerKeypair::from_secret_bytes([0x99u8; 32])
+}
+
+fn test_server_pk() -> UdpPublicKey {
+    test_server_kp().public_key()
+}
 
 struct RejectingAuth(u16);
 
@@ -104,25 +115,45 @@ fn rfc8439_aead_vector_and_directional_key_separation() {
     assert_eq!(tag.as_slice(), expected_tag.as_slice());
 
     // SessionKeys directional separation, server-salt & transcript-tag uniqueness, AAD/tag tamper rejection.
+    let dh_s = [0xA1u8; 32];
+    let dh_e = [0xB2u8; 32];
+    let c_pk = UdpPublicKey::from_bytes([0xC3u8; 32]);
+    let s_epk = UdpPublicKey::from_bytes([0xD4u8; 32]);
+    let s_pk = test_server_pk();
     let keys = SessionKeys::derive(
         &UdpPsk::new([0x5Au8; 32]),
+        &dh_s,
+        &dh_e,
         &[0x11u8; 24],
         &[0x22u8; 24],
         &[0x33u8; 24],
+        &c_pk,
+        &s_epk,
+        &s_pk,
         &[0x44u8; 16],
     );
     let keys_diff_salt = SessionKeys::derive(
         &UdpPsk::new([0x5Au8; 32]),
+        &dh_s,
+        &dh_e,
         &[0x11u8; 24],
         &[0x22u8; 24],
         &[0x34u8; 24],
+        &c_pk,
+        &s_epk,
+        &s_pk,
         &[0x44u8; 16],
     );
     let keys_diff_tag = SessionKeys::derive(
         &UdpPsk::new([0x5Au8; 32]),
+        &dh_s,
+        &dh_e,
         &[0x11u8; 24],
         &[0x22u8; 24],
         &[0x33u8; 24],
+        &c_pk,
+        &s_epk,
+        &s_pk,
         &[0x45u8; 16],
     );
     assert_ne!(keys.conn_id(), keys_diff_salt.conn_id());
@@ -189,6 +220,7 @@ fn anti_amplification_cookie_rotation_and_zero_pre_auth_state() {
         ..UdpConfig::default()
     };
     let mut server = UdpServerCore::new(
+        test_server_kp(),
         psk.clone(),
         [0xAAu8; 32],
         RejectingAuth(401),
@@ -198,15 +230,32 @@ fn anti_amplification_cookie_rotation_and_zero_pre_auth_state() {
     let client_addr = UdpPeerAddr::V4([10, 0, 0, 5], 40001);
     let spoofed_addr = UdpPeerAddr::V4([10, 0, 0, 99], 40001);
 
+    // Construct client first so `valid_hello` carries its real X25519 ephemeral public key.
+    let server_addr = UdpPeerAddr::V4([10, 0, 0, 1], 9000);
+    let mut client = UdpClientCore::new(
+        server_addr,
+        server.public_key(),
+        psk.clone(),
+        [0x44u8; 32],
+        b"valid-token".to_vec(),
+        cfg.clone(),
+        Timestamp::from_millis(10),
+    )
+    .expect("valid UDP auth payload");
+    let valid_hello = client
+        .drain_outbound()
+        .pop()
+        .expect("initial hello")
+        .payload;
+
     // 1. Undersized ClientHello (< 128 B) MUST get ZERO reply (anti-amplification).
-    let mut short_hello = encode_client_hello(&[0x44u8; 24]);
+    let mut short_hello = valid_hello.clone();
     short_hello.truncate(MIN_CLIENT_HELLO_BYTES - 1);
     server.receive_datagram(client_addr, &short_hello, Timestamp::from_millis(10));
     assert!(server.drain_outbound().is_empty());
     assert_eq!(server.active_session_count(), 0);
 
     // 2. Valid 128 B ClientHello gets 73 B CookieChallenge (< 0.58x) and allocates 0 sessions.
-    let valid_hello = encode_client_hello(&[0x44u8; 24]);
     assert_eq!(valid_hello.len(), MIN_CLIENT_HELLO_BYTES);
     server.receive_datagram(client_addr, &valid_hello, Timestamp::from_millis(10));
     let challenges = server.drain_outbound();
@@ -216,17 +265,6 @@ fn anti_amplification_cookie_rotation_and_zero_pre_auth_state() {
     assert_eq!(server.active_session_count(), 0);
 
     // 3. Build a ClientConnect from that challenge and test address binding + epoch rotation.
-    let server_addr = UdpPeerAddr::V4([10, 0, 0, 1], 9000);
-    let mut client = UdpClientCore::new(
-        server_addr,
-        psk.clone(),
-        [0x44u8; 24],
-        b"valid-token".to_vec(),
-        cfg.clone(),
-        Timestamp::from_millis(10),
-    )
-    .expect("valid UDP auth payload");
-    let _ = client.drain_outbound(); // discard client's initial hello
     client.receive_datagram(
         server_addr,
         &challenges[0].payload,
@@ -293,19 +331,23 @@ fn anti_amplification_cookie_rotation_and_zero_pre_auth_state() {
 
     // Verify CookieSecret rejects cookies older than previous epoch (2 rotations).
     let mut secret = CookieSecret::new([0xBBu8; 32], 0);
-    let sn = secret.derive_server_nonce(client_addr, &[1u8; 24]);
-    let c1 = secret.compute_current(client_addr, &[1u8; 24], &sn);
-    assert!(secret.verify(1, client_addr, &[1u8; 24], &sn, &c1));
+    let test_pk = UdpPublicKey::from_bytes([0xCCu8; 32]);
+    let other_pk = UdpPublicKey::from_bytes([0xCDu8; 32]);
+    let sn = secret.derive_server_nonce(client_addr, &[1u8; 24], &test_pk);
+    let c1 = secret.compute_current(client_addr, &[1u8; 24], &sn, &test_pk);
+    assert!(secret.verify(1, client_addr, &[1u8; 24], &sn, &test_pk, &c1));
+    assert!(!secret.verify(1, client_addr, &[1u8; 24], &sn, &other_pk, &c1));
     secret.maybe_rotate(10_000_000, 10_000_000); // epoch 2
-    assert!(secret.verify(1, client_addr, &[1u8; 24], &sn, &c1));
+    assert!(secret.verify(1, client_addr, &[1u8; 24], &sn, &test_pk, &c1));
     secret.maybe_rotate(20_000_000, 10_000_000); // epoch 3
-    assert!(!secret.verify(1, client_addr, &[1u8; 24], &sn, &c1));
+    assert!(!secret.verify(1, client_addr, &[1u8; 24], &sn, &test_pk, &c1));
 
     // Wrong auth token returns authenticated AuthRejected(401) and allocates 0 extra sessions.
     let mut bad_client = UdpClientCore::new(
         server_addr,
+        test_server_pk(),
         psk,
-        [0x55u8; 24],
+        [0x55u8; 32],
         b"bad-token".to_vec(),
         cfg,
         Timestamp::from_millis(50),
@@ -356,6 +398,7 @@ fn anti_replay_window_and_unauthenticated_high_seq_dos_defense() {
     let server_addr = UdpPeerAddr::Virtual(1);
     let client_addr = UdpPeerAddr::Virtual(2);
     let mut server = UdpServerCore::new(
+        test_server_kp(),
         psk.clone(),
         [0x11u8; 32],
         SequentialAuthHook::default(),
@@ -364,8 +407,9 @@ fn anti_replay_window_and_unauthenticated_high_seq_dos_defense() {
     );
     let mut client = UdpClientCore::new(
         server_addr,
+        test_server_pk(),
         psk,
-        [0x22u8; 24],
+        [0x22u8; 32],
         b"ok".to_vec(),
         cfg,
         Timestamp::ZERO,
@@ -437,6 +481,7 @@ fn three_lane_isolation_kcp_fast_retransmit_and_lazy_bulk_recovery() {
     let server_addr = UdpPeerAddr::Virtual(10);
     let client_addr = UdpPeerAddr::Virtual(20);
     let mut server = UdpServerCore::new(
+        test_server_kp(),
         psk.clone(),
         [0xCCu8; 32],
         SequentialAuthHook::default(),
@@ -445,8 +490,9 @@ fn three_lane_isolation_kcp_fast_retransmit_and_lazy_bulk_recovery() {
     );
     let mut client = UdpClientCore::new(
         server_addr,
+        test_server_pk(),
         psk,
-        [0xDDu8; 24],
+        [0xDDu8; 32],
         b"player-1".to_vec(),
         cfg,
         Timestamp::ZERO,
@@ -596,15 +642,23 @@ fn post_connect_close_burst_preserves_auth_rejection_only_from_server() {
         ] {
             let psk = UdpPsk::new([42; 32]);
             let mut server = UdpServerCore::new(
+                test_server_kp(),
                 psk.clone(),
                 [1; 32],
                 SequentialAuthHook::default(),
                 UdpConfig::default(),
                 now,
             );
-            let mut client =
-                UdpClientCore::new(addrs.0, psk, [2; 24], Vec::new(), UdpConfig::default(), now)
-                    .expect("valid UDP auth payload");
+            let mut client = UdpClientCore::new(
+                addrs.0,
+                test_server_pk(),
+                psk,
+                [2; 32],
+                Vec::new(),
+                UdpConfig::default(),
+                now,
+            )
+            .expect("valid UDP auth payload");
             let (mut se, mut ce) = (Vec::new(), Vec::new());
             for _ in 0..3 {
                 pump_virtual(
@@ -669,6 +723,7 @@ fn socket_post_connect_auth_rejection_is_server_only() {
             let psk = UdpPsk::new([42; 32]);
             let mut server = UdpServerDriver::bind(
                 "127.0.0.1:0",
+                test_server_kp(),
                 psk.clone(),
                 SequentialAuthHook::default(),
                 UdpConfig::default(),
@@ -677,6 +732,7 @@ fn socket_post_connect_auth_rejection_is_server_only() {
             .unwrap();
             let mut client = UdpClientDriver::connect(
                 server.local_addr().unwrap(),
+                server.public_key(),
                 psk,
                 Vec::new(),
                 UdpConfig::default(),
@@ -727,6 +783,7 @@ fn real_os_udp_socket_loopback_and_transport_mux_interop() {
 
     let server = UdpServerDriver::bind(
         "127.0.0.1:0",
+        test_server_kp(),
         psk.clone(),
         SequentialAuthHook::default(),
         cfg.clone(),
@@ -734,13 +791,20 @@ fn real_os_udp_socket_loopback_and_transport_mux_interop() {
     )
     .expect("bind server udp");
     let server_addr: SocketAddr = server.local_addr().expect("local_addr");
+    let server_pk = server.public_key();
 
     let mut mux = TransportMux::new();
     let _driver_idx = mux.mount(server);
 
-    let mut client =
-        UdpClientDriver::connect(server_addr, psk, b"loopback-client".to_vec(), cfg, now())
-            .expect("connect client udp");
+    let mut client = UdpClientDriver::connect(
+        server_addr,
+        server_pk,
+        psk,
+        b"loopback-client".to_vec(),
+        cfg,
+        now(),
+    )
+    .expect("connect client udp");
     let client_sid = client.session_id();
 
     let mut server_sid: Option<SessionId> = None;
@@ -896,6 +960,7 @@ fn audit_p0_post_disconnect_replay_blocked_and_ordered_hol_never_deadlocks() {
 
     let auth_calls = Arc::new(AtomicUsize::new(0));
     let mut server = UdpServerCore::new(
+        test_server_kp(),
         psk.clone(),
         [0x88u8; 32],
         CountingAuth {
@@ -907,8 +972,9 @@ fn audit_p0_post_disconnect_replay_blocked_and_ordered_hol_never_deadlocks() {
     );
     let mut client = UdpClientCore::new(
         server_addr,
+        test_server_pk(),
         psk.clone(),
-        [0x77u8; 24],
+        [0x77u8; 32],
         b"tok".to_vec(),
         cfg.clone(),
         Timestamp::ZERO,
@@ -1073,8 +1139,9 @@ fn audit_p0_post_disconnect_replay_blocked_and_ordered_hol_never_deadlocks() {
     // 4. Spoofed CookieChallenge followed by real server responses recovers automatically!
     let mut client2 = UdpClientCore::new(
         server_addr,
+        test_server_pk(),
         psk,
-        [0x55u8; 24],
+        [0x55u8; 32],
         b"recover".to_vec(),
         cfg,
         Timestamp::from_millis(3000),
@@ -1130,6 +1197,7 @@ fn ordered_multipart_survives_delayed_head_and_enforces_unified_budget() {
     let server_addr = UdpPeerAddr::Virtual(300);
     let client_addr = UdpPeerAddr::Virtual(301);
     let mut server = UdpServerCore::new(
+        test_server_kp(),
         psk.clone(),
         [0x44u8; 32],
         SequentialAuthHook::default(),
@@ -1138,8 +1206,9 @@ fn ordered_multipart_survives_delayed_head_and_enforces_unified_budget() {
     );
     let mut client = UdpClientCore::new(
         server_addr,
+        test_server_pk(),
         psk,
-        [0x33u8; 24],
+        [0x33u8; 32],
         b"multi".to_vec(),
         cfg,
         Timestamp::ZERO,
@@ -1242,17 +1311,22 @@ fn p0_fallback_ratchets_client_nonce_and_lost_auth_reject_recovers_cached() {
     //    with the same `client_nonce` or AEAD key!
     let mut client = UdpClientCore::new(
         server_addr,
+        test_server_pk(),
         psk.clone(),
-        [0x12u8; 24],
+        [0x12u8; 32],
         b"secret-claim".to_vec(),
         cfg.clone(),
         Timestamp::ZERO,
     )
     .expect("valid UDP auth payload");
     let hello1 = client.drain_outbound().pop().unwrap();
-    let nonce1 = hello1.payload[1..25].to_vec();
-    let fake_ch =
-        reelback_udp::wire::encode_cookie_challenge(1, &[0x12u8; 24], &[0xAAu8; 24], &[0xFFu8; 16]);
+    let parsed1 = decode_client_hello(&hello1.payload).unwrap();
+    let fake_ch = reelback_udp::wire::encode_cookie_challenge(
+        1,
+        &parsed1.client_nonce,
+        &[0xAAu8; 24],
+        &[0xFFu8; 16],
+    );
     client.receive_datagram(server_addr, &fake_ch, Timestamp::from_millis(10));
     let _connect1 = client.drain_outbound().pop().unwrap();
 
@@ -1272,15 +1346,20 @@ fn p0_fallback_ratchets_client_nonce_and_lost_auth_reject_recovers_cached() {
         }
     }
     let hello2 = fallback_hello.expect("client must fall back to ClientHello");
-    let nonce2 = hello2.payload[1..25].to_vec();
+    let parsed2 = decode_client_hello(&hello2.payload).unwrap();
     assert_ne!(
-        nonce1, nonce2,
+        parsed1.client_nonce, parsed2.client_nonce,
         "ConnectSent -> HelloSent fallback MUST ratchet client_nonce to prevent AEAD key reuse"
+    );
+    assert_ne!(
+        parsed1.client_ephemeral_pk, parsed2.client_ephemeral_pk,
+        "ConnectSent -> HelloSent fallback MUST ratchet client_ephemeral_pk for forward secrecy"
     );
 
     // 2. P1-6: If the server's first `AuthReject` datagram is dropped in flight, the client's
     //    retried `HandshakeConfirm` must still receive the cached `AuthReject(403)` verbatim!
     let mut server = UdpServerCore::new(
+        test_server_kp(),
         psk.clone(),
         [0x77u8; 32],
         RejectingAuth(403),
@@ -1289,8 +1368,9 @@ fn p0_fallback_ratchets_client_nonce_and_lost_auth_reject_recovers_cached() {
     );
     let mut bad_client = UdpClientCore::new(
         server_addr,
+        test_server_pk(),
         psk,
-        [0x88u8; 24],
+        [0x88u8; 32],
         b"wrong-token".to_vec(),
         cfg,
         Timestamp::ZERO,
@@ -1347,6 +1427,7 @@ fn audit_p1_asymmetric_mtu_clamps_tx_coalescing_and_chunk_size() {
     };
 
     let mut server = UdpServerCore::new(
+        test_server_kp(),
         psk.clone(),
         [0x11u8; 32],
         SequentialAuthHook::default(),
@@ -1355,8 +1436,9 @@ fn audit_p1_asymmetric_mtu_clamps_tx_coalescing_and_chunk_size() {
     );
     let mut client = UdpClientCore::new(
         server_addr,
+        test_server_pk(),
         psk,
-        [0x22u8; 24],
+        [0x22u8; 32],
         b"asym-mtu".to_vec(),
         cli_cfg,
         Timestamp::ZERO,
@@ -1465,6 +1547,7 @@ fn audit_p1_rejected_pending_requires_aead_and_blocks_reflection() {
         ..UdpConfig::default()
     };
     let mut server = UdpServerCore::new(
+        test_server_kp(),
         psk.clone(),
         [0x55u8; 32],
         RejectingAuth(403),
@@ -1473,8 +1556,9 @@ fn audit_p1_rejected_pending_requires_aead_and_blocks_reflection() {
     );
     let mut bad_client = UdpClientCore::new(
         server_addr,
+        test_server_pk(),
         psk,
-        [0x66u8; 24],
+        [0x66u8; 32],
         b"bad".to_vec(),
         cfg,
         Timestamp::ZERO,
@@ -1529,6 +1613,7 @@ fn audit_p1_kcp_second_fast_retransmit_works_on_multichunk_transfer() {
     cfg.max_packets_per_flush = 8;
 
     let mut server = UdpServerCore::new(
+        test_server_kp(),
         psk.clone(),
         [0x33u8; 32],
         SequentialAuthHook::default(),
@@ -1537,8 +1622,9 @@ fn audit_p1_kcp_second_fast_retransmit_works_on_multichunk_transfer() {
     );
     let mut client = UdpClientCore::new(
         server_addr,
+        test_server_pk(),
         psk,
-        [0x44u8; 24],
+        [0x44u8; 32],
         b"kcp-fast".to_vec(),
         cfg,
         Timestamp::ZERO,
@@ -1638,6 +1724,7 @@ fn m7_gns_pacer_throttles_bulk_burst_while_lane0_bypasses_zero_stall() {
     };
 
     let mut server = UdpServerCore::new(
+        test_server_kp(),
         psk.clone(),
         [0x12u8; 32],
         SequentialAuthHook::default(),
@@ -1646,8 +1733,9 @@ fn m7_gns_pacer_throttles_bulk_burst_while_lane0_bypasses_zero_stall() {
     );
     let mut client = UdpClientCore::new(
         server_addr,
+        test_server_pk(),
         psk,
-        [0x34u8; 24],
+        [0x34u8; 32],
         b"pacer-test".to_vec(),
         cfg,
         Timestamp::ZERO,
@@ -1771,6 +1859,7 @@ fn m7_blackhole_mtu_shrinks_and_refragments_inflight_ordered_and_bulk() {
     cfg.reliable.max_rto_us = 120_000;
 
     let mut server = UdpServerCore::new(
+        test_server_kp(),
         psk.clone(),
         [0x55u8; 32],
         SequentialAuthHook::default(),
@@ -1779,8 +1868,9 @@ fn m7_blackhole_mtu_shrinks_and_refragments_inflight_ordered_and_bulk() {
     );
     let mut client = UdpClientCore::new(
         server_addr,
+        test_server_pk(),
         psk,
-        [0x66u8; 24],
+        [0x66u8; 32],
         b"blackhole-mtu".to_vec(),
         cfg,
         Timestamp::ZERO,
@@ -1890,6 +1980,7 @@ fn m7_str0m_delay_bloat_triggers_gentle_backoff_and_telemetry() {
     };
 
     let mut server = UdpServerCore::new(
+        test_server_kp(),
         psk.clone(),
         [0x77u8; 32],
         SequentialAuthHook::default(),
@@ -1898,8 +1989,9 @@ fn m7_str0m_delay_bloat_triggers_gentle_backoff_and_telemetry() {
     );
     let mut client = UdpClientCore::new(
         server_addr,
+        test_server_pk(),
         psk,
-        [0x88u8; 24],
+        [0x88u8; 32],
         b"delay-cc".to_vec(),
         cfg,
         Timestamp::ZERO,
@@ -2007,6 +2099,7 @@ fn m7_audit_p0_full_cwnd_next_wakeup_is_strictly_future_zero_spin() {
     cfg.keepalive_interval_us = 2_000_000;
 
     let mut server = UdpServerCore::new(
+        test_server_kp(),
         psk.clone(),
         [0x19u8; 32],
         SequentialAuthHook::default(),
@@ -2015,8 +2108,9 @@ fn m7_audit_p0_full_cwnd_next_wakeup_is_strictly_future_zero_spin() {
     );
     let mut client = UdpClientCore::new(
         server_addr,
+        test_server_pk(),
         psk,
-        [0x29u8; 24],
+        [0x29u8; 32],
         b"cwnd-spin".to_vec(),
         cfg,
         Timestamp::ZERO,
@@ -2091,6 +2185,7 @@ fn m7_audit_p0_blackhole_same_part_count_1000b_and_delayed_tail_ack_never_deadlo
     cfg.reliable.max_rto_us = 100_000;
 
     let mut server = UdpServerCore::new(
+        test_server_kp(),
         psk.clone(),
         [0x31u8; 32],
         SequentialAuthHook::default(),
@@ -2099,8 +2194,9 @@ fn m7_audit_p0_blackhole_same_part_count_1000b_and_delayed_tail_ack_never_deadlo
     );
     let mut client = UdpClientCore::new(
         server_addr,
+        test_server_pk(),
         psk,
-        [0x41u8; 24],
+        [0x41u8; 32],
         b"same-part-count".to_vec(),
         cfg,
         Timestamp::ZERO,
@@ -2212,6 +2308,7 @@ fn m7_audit_p0_head_with_180_queued_rpcs_and_oversized_fast_tx_survive_blackhole
     cfg.reliable.max_queued_messages = 256;
 
     let mut server = UdpServerCore::new(
+        test_server_kp(),
         psk.clone(),
         [0x51u8; 32],
         SequentialAuthHook::default(),
@@ -2220,8 +2317,9 @@ fn m7_audit_p0_head_with_180_queued_rpcs_and_oversized_fast_tx_survive_blackhole
     );
     let mut client = UdpClientCore::new(
         server_addr,
+        test_server_pk(),
         psk,
-        [0x61u8; 24],
+        [0x61u8; 32],
         b"fifo-hol".to_vec(),
         cfg,
         Timestamp::ZERO,
@@ -2365,6 +2463,7 @@ fn m7_audit_p1_bulk_blackhole_70_partial_transfers_zero_zombie_leak_and_large_rx
     cfg.congestion.initial_rate_bps = 8 * 512 * 1024;
 
     let mut server = UdpServerCore::new(
+        test_server_kp(),
         psk.clone(),
         [0x71u8; 32],
         SequentialAuthHook::default(),
@@ -2373,8 +2472,9 @@ fn m7_audit_p1_bulk_blackhole_70_partial_transfers_zero_zombie_leak_and_large_rx
     );
     let mut client = UdpClientCore::new(
         server_addr,
+        test_server_pk(),
         psk,
-        [0x81u8; 24],
+        [0x81u8; 32],
         b"bulk-no-zombie".to_vec(),
         cfg,
         Timestamp::ZERO,
@@ -2477,6 +2577,7 @@ fn asym_p1_bulk_single_part_ack_drop_plus_blackhole_refragment_delivers_once() {
     cfg.congestion.initial_rate_bps = 8 * 512 * 1024;
 
     let mut server = UdpServerCore::new(
+        test_server_kp(),
         psk.clone(),
         [0x82u8; 32],
         SequentialAuthHook::default(),
@@ -2485,8 +2586,9 @@ fn asym_p1_bulk_single_part_ack_drop_plus_blackhole_refragment_delivers_once() {
     );
     let mut client = UdpClientCore::new(
         server_addr,
+        test_server_pk(),
         psk,
-        [0x92u8; 24],
+        [0x92u8; 32],
         b"bulk-dedup".to_vec(),
         cfg,
         Timestamp::ZERO,
@@ -2616,6 +2718,7 @@ fn asym_p1_blackhole_mtu_shrink_never_emits_oversized_or_retired_packet_and_hono
     cfg.congestion.initial_rate_bps = 8 * 512 * 1024;
 
     let mut server = UdpServerCore::new(
+        test_server_kp(),
         psk.clone(),
         [0x83u8; 32],
         SequentialAuthHook::default(),
@@ -2624,8 +2727,9 @@ fn asym_p1_blackhole_mtu_shrink_never_emits_oversized_or_retired_packet_and_hono
     );
     let mut client = UdpClientCore::new(
         server_addr,
+        test_server_pk(),
         psk.clone(),
-        [0x93u8; 24],
+        [0x93u8; 32],
         b"shrink-clean".to_vec(),
         cfg.clone(),
         Timestamp::ZERO,
@@ -2736,6 +2840,7 @@ fn asym_p1_blackhole_mtu_shrink_never_emits_oversized_or_retired_packet_and_hono
         ..UdpConfig::default()
     };
     let mut burst_srv = UdpServerCore::new(
+        test_server_kp(),
         psk.clone(),
         [0x84u8; 32],
         SequentialAuthHook::default(),
@@ -2745,10 +2850,11 @@ fn asym_p1_blackhole_mtu_shrink_never_emits_oversized_or_retired_packet_and_hono
     let mut clients: Vec<(UdpPeerAddr, UdpClientCore)> = (0u16..24)
         .map(|i| {
             let addr = UdpPeerAddr::V4([127, 0, 0, 1], 40_000 + i);
-            let mut nonce = [0u8; 24];
+            let mut nonce = [0u8; 32];
             nonce[0] = (i as u8).wrapping_add(1);
             let cli = UdpClientCore::new(
                 UdpPeerAddr::V4([127, 0, 0, 1], 9000),
+                test_server_pk(),
                 psk.clone(),
                 nonce,
                 format!("burst-{i}").into_bytes(),
@@ -2788,7 +2894,6 @@ fn asym_p1_blackhole_mtu_shrink_never_emits_oversized_or_retired_packet_and_hono
 mod transport_regressions {
     use super::*;
     use reelback_core::SendError;
-    use reelback_udp::wire::decode_client_connect;
     const SERVER: UdpPeerAddr = UdpPeerAddr::Virtual(101);
     const CLIENT: UdpPeerAddr = UdpPeerAddr::Virtual(102);
     type Server = UdpServerCore<SequentialAuthHook>;
@@ -2812,8 +2917,9 @@ mod transport_regressions {
     fn dial(cfg: UdpConfig, nonce: u8) -> UdpClientCore {
         UdpClientCore::new(
             SERVER,
+            test_server_pk(),
             UdpPsk::new([33; 32]),
-            [nonce; 24],
+            [nonce; 32],
             vec![],
             cfg,
             Timestamp::ZERO,
@@ -2840,6 +2946,7 @@ mod transport_regressions {
 
     fn pair(sc: UdpConfig, cc: UdpConfig) -> (Server, UdpClientCore, SessionId) {
         let mut server = Server::new(
+            test_server_kp(),
             UdpPsk::new([33; 32]),
             [44; 32],
             SequentialAuthHook::default(),
@@ -2956,6 +3063,7 @@ mod transport_regressions {
     fn v1_client_params_strict_bounds_and_oversized_auth_fail_closed() {
         let mut c = dial(config(), 2);
         let mut server = Server::new(
+            test_server_kp(),
             UdpPsk::new([33; 32]),
             [44; 32],
             SequentialAuthHook::default(),
@@ -2969,16 +3077,17 @@ mod transport_regressions {
             Timestamp::ZERO,
         );
         let connect = c.pop_outbound().unwrap().payload;
-        assert_eq!(&connect[75..83], &[176, 4, 0, 0, 4, 0, 1, 0]);
-        for (offset, value) in [(75, 0u16), (75, 116), (75, u16::MAX), (81, 0)] {
+        assert_eq!(&connect[107..115], &[176, 4, 0, 0, 4, 0, 1, 0]);
+        for (offset, value) in [(107, 0u16), (107, 116), (107, u16::MAX), (113, 0)] {
             let mut bad = connect.clone();
             bad[offset..offset + 2].copy_from_slice(&value.to_le_bytes());
             assert!(decode_client_connect(&bad).is_err());
         }
         let oversized = UdpClientCore::new(
             SERVER,
+            test_server_pk(),
             UdpPsk::new([33; 32]),
-            [2; 24],
+            [2; 32],
             vec![1; 1025],
             config(),
             Timestamp::ZERO,
@@ -3119,6 +3228,7 @@ mod transport_regressions {
         cfg.handshake_retry_us = 10_000;
         cfg.idle_timeout_us = 100_000;
         let mut server = Server::new(
+            test_server_kp(),
             UdpPsk::new([33; 32]),
             [44; 32],
             SequentialAuthHook::default(),
@@ -3126,6 +3236,10 @@ mod transport_regressions {
             Timestamp::ZERO,
         );
         let mut client = dial(cfg, 1);
+        let initial_hello = client.pop_outbound().unwrap();
+        let initial_hello_bytes = initial_hello.payload.clone();
+        let initial_parsed = decode_client_hello(&initial_hello_bytes).unwrap();
+        server.receive_datagram(CLIENT, &initial_hello.payload, Timestamp::ZERO);
         let mut events = vec![];
         let mut remote = vec![];
         for round in 0..3 {
@@ -3162,8 +3276,14 @@ mod transport_regressions {
                 (SERVER, CLIENT),
                 Timestamp::from_millis(200 + step * 10),
                 |c2s, _, d| {
-                    if c2s && d.payload.first() == encode_client_hello(&[1; 24]).first() {
-                        assert_ne!(d.payload, encode_client_hello(&[1; 24]));
+                    if c2s && d.payload.first() == Some(&TAG_CLIENT_HELLO) {
+                        assert_ne!(d.payload, initial_hello_bytes);
+                        let retried = decode_client_hello(&d.payload).unwrap();
+                        assert_ne!(retried.client_nonce, initial_parsed.client_nonce);
+                        assert_ne!(
+                            retried.client_ephemeral_pk,
+                            initial_parsed.client_ephemeral_pk
+                        );
                         fresh = true;
                     }
                     false
@@ -3188,6 +3308,7 @@ mod transport_regressions {
         let mut cfg = config();
         cfg.handshake_timeout_us = 0;
         let mut server = Server::new(
+            test_server_kp(),
             UdpPsk::new([33; 32]),
             [44; 32],
             SequentialAuthHook::default(),
@@ -3726,4 +3847,371 @@ mod transport_regressions {
             }]
         ));
     }
+}
+
+#[test]
+fn noise_ikpsk2_blocks_same_psk_peer_eavesdropping_and_active_mitm() {
+    let psk = UdpPsk::new([0x5Au8; 32]);
+    let real_server_kp = UdpServerKeypair::from_secret_bytes([0x11u8; 32]);
+    let rogue_peer_kp = UdpServerKeypair::from_secret_bytes([0xEEu8; 32]);
+    let server_addr = UdpPeerAddr::V4([10, 0, 0, 1], 9000);
+    let client_addr = UdpPeerAddr::V4([10, 0, 0, 2], 41000);
+    let now = Timestamp::from_millis(10);
+
+    let mut server = UdpServerCore::new(
+        real_server_kp.clone(),
+        psk.clone(),
+        [0x22u8; 32],
+        RejectingAuth(401),
+        UdpConfig::default(),
+        now,
+    );
+    let mut client = UdpClientCore::new(
+        server_addr,
+        real_server_kp.public_key(),
+        psk.clone(),
+        [0x33u8; 32],
+        b"valid-token".to_vec(),
+        UdpConfig::default(),
+        now,
+    )
+    .expect("valid handshake init");
+
+    // Step 1: Capture full cleartext handshake transcript on the wire.
+    let hello = client.pop_outbound().expect("hello");
+    server.receive_datagram(client_addr, &hello.payload, now);
+    let challenge = server.pop_outbound().expect("challenge");
+    client.receive_datagram(server_addr, &challenge.payload, now);
+    let connect = client.pop_outbound().expect("connect");
+
+    // Passive eavesdropper possessing the EXACT room `UdpPsk`, `server_public_key`, and full
+    // cleartext `ClientConnect` transcript CANNOT decrypt `auth_payload` using any public-only or
+    // rogue-keypair DH output.
+    let view = decode_client_connect(&connect.payload).expect("valid v2 connect");
+    let client_pk = UdpPublicKey::from_bytes(view.client_ephemeral_pk);
+    let rogue_dh = rogue_peer_kp.diffie_hellman(&client_pk).expect("rogue dh");
+    let forged_hs = HandshakeKeys::derive(
+        &psk,
+        &rogue_dh,
+        view.epoch,
+        &view.client_nonce,
+        &view.server_nonce,
+        &view.cookie,
+        &client_pk,
+        &real_server_kp.public_key(),
+    );
+    let mut ct_copy = view.ciphertext.to_vec();
+    assert_eq!(
+        forged_hs.decrypt_client_connect(view.aad, &mut ct_copy, &view.tag),
+        Err(CryptoError::AuthFailed)
+    );
+    let zero_dh_hs = HandshakeKeys::derive(
+        &psk,
+        &[0u8; 32],
+        view.epoch,
+        &view.client_nonce,
+        &view.server_nonce,
+        &view.cookie,
+        &client_pk,
+        &real_server_kp.public_key(),
+    );
+    let mut ct_copy2 = view.ciphertext.to_vec();
+    assert_eq!(
+        zero_dh_hs.decrypt_client_connect(view.aad, &mut ct_copy2, &view.tag),
+        Err(CryptoError::AuthFailed)
+    );
+
+    // Active MITM rogue server with the SAME room `UdpPsk` cannot accept or impersonate the server.
+    let mut rogue_server = UdpServerCore::new(
+        rogue_peer_kp,
+        psk,
+        [0x22u8; 32],
+        SequentialAuthHook::default(),
+        UdpConfig::default(),
+        now,
+    );
+    rogue_server.receive_datagram(client_addr, &hello.payload, now);
+    let rogue_challenge = rogue_server.pop_outbound().expect("rogue challenge");
+    let mut victim = UdpClientCore::new(
+        server_addr,
+        real_server_kp.public_key(),
+        UdpPsk::new([0x5Au8; 32]),
+        [0x33u8; 32],
+        b"valid-token".to_vec(),
+        UdpConfig::default(),
+        now,
+    )
+    .unwrap();
+    let _ = victim.drain_outbound();
+    victim.receive_datagram(server_addr, &rogue_challenge.payload, now);
+    let victim_connect = victim.pop_outbound().expect("victim connect");
+    rogue_server.receive_datagram(client_addr, &victim_connect.payload, now);
+    assert!(
+        rogue_server.drain_outbound().is_empty(),
+        "rogue MITM server must fail AEAD decryption of ClientConnect"
+    );
+    assert_eq!(rogue_server.pending_handshake_count(), 0);
+}
+
+#[test]
+fn noise_ikpsk2_forward_secrecy_survives_static_key_and_psk_compromise() {
+    let psk = UdpPsk::new([0x5Au8; 32]);
+    let server_kp = UdpServerKeypair::from_secret_bytes([0x11u8; 32]);
+    let server_addr = UdpPeerAddr::Virtual(1);
+    let client_addr = UdpPeerAddr::Virtual(2);
+    let now = Timestamp::from_millis(10);
+
+    let mut server = UdpServerCore::new(
+        server_kp.clone(),
+        psk.clone(),
+        [0x44u8; 32],
+        SequentialAuthHook::default(),
+        UdpConfig::default(),
+        now,
+    );
+    let mut client = UdpClientCore::new(
+        server_addr,
+        server_kp.public_key(),
+        psk.clone(),
+        [0x55u8; 32],
+        b"secret-jwt".to_vec(),
+        UdpConfig::default(),
+        now,
+    )
+    .unwrap();
+
+    // Record the entire wire transcript from ClientHello through first data packet.
+    let hello = client.pop_outbound().unwrap();
+    server.receive_datagram(client_addr, &hello.payload, now);
+    let challenge = server.pop_outbound().unwrap();
+    client.receive_datagram(server_addr, &challenge.payload, now);
+    let connect = client.pop_outbound().unwrap();
+    server.receive_datagram(client_addr, &connect.payload, now);
+    let accept = server.pop_outbound().unwrap();
+    client.receive_datagram(server_addr, &accept.payload, now);
+    let confirm = client.pop_outbound().unwrap();
+    server.receive_datagram(client_addr, &confirm.payload, now);
+    let auth_accept = server.pop_outbound().unwrap();
+    client.receive_datagram(server_addr, &auth_accept.payload, now);
+    let (mut sev, mut cev) = (Vec::new(), Vec::new());
+    let _ = server.poll(now, &mut sev, PollBudget::default());
+    let _ = client.poll(now, &mut cev, PollBudget::default());
+    assert!(
+        sev.iter()
+            .any(|e| matches!(e, TransportEvent::Connected { .. }))
+    );
+    assert!(
+        cev.iter()
+            .any(|e| matches!(e, TransportEvent::Connected { .. }))
+    );
+
+    // Send an encrypted application packet after handshake completion.
+    client
+        .try_send(
+            client.session_id(),
+            OutboundMessage::fast_input(b"classified-gameplay-move".to_vec(), None),
+            now,
+        )
+        .unwrap();
+    client.flush(now);
+    let data_pkt = client.pop_outbound().unwrap().payload;
+
+    // Post-compromise attacker steals BOTH `psk` AND `server_kp` (static secret), plus the full
+    // recorded transcript (`connect`, `accept`, `data_pkt`), and recovers `dh_static`,
+    // `server_session_salt`, and `server_ephemeral_pk`, but NOT the zeroized ephemeral private keys.
+    let view = decode_client_connect(&connect.payload).unwrap();
+    let client_pk = UdpPublicKey::from_bytes(view.client_ephemeral_pk);
+    let dh_static = server_kp.diffie_hellman(&client_pk).unwrap();
+    let salt: [u8; 24] = accept.payload[9..33].try_into().unwrap();
+    let server_ephem_pk = UdpPublicKey::from_bytes(accept.payload[33..65].try_into().unwrap());
+
+    // Without `dh_ephemeral`, deriving keys with zeroed/guessed ephemeral secret CANNOT decrypt `data_pkt`.
+    let guessed = SessionKeys::derive(
+        &psk,
+        &dh_static,
+        &[0u8; 32],
+        &view.client_nonce,
+        &view.server_nonce,
+        &salt,
+        &client_pk,
+        &server_ephem_pk,
+        &server_kp.public_key(),
+        &view.tag,
+    );
+    let aad = &data_pkt[..DATA_HEADER_BYTES];
+    let seq = u64::from_le_bytes(data_pkt[9..17].try_into().unwrap());
+    let ct_end = data_pkt.len() - 16;
+    let mut ct = data_pkt[DATA_HEADER_BYTES..ct_end].to_vec();
+    let tag: [u8; 16] = data_pkt[ct_end..].try_into().unwrap();
+    assert_eq!(
+        guessed.decrypt_in_place_detached(DataDirection::ClientToServer, seq, aad, &mut ct, &tag),
+        Err(CryptoError::AuthFailed)
+    );
+}
+
+#[test]
+fn noise_ikpsk2_rejects_low_order_x25519_points_and_cookie_pk_swap() {
+    let server_kp = UdpServerKeypair::from_secret_bytes([0x11u8; 32]);
+    let psk = UdpPsk::new([0x22u8; 32]);
+    let server_addr = UdpPeerAddr::Virtual(1);
+    let client_addr = UdpPeerAddr::Virtual(2);
+    let now = Timestamp::from_millis(10);
+
+    // 1. Client rejects all-zero / low-order `server_public_key` immediately at construction.
+    let low_order_points: [[u8; 32]; 2] = [
+        [0u8; 32],
+        [
+            0xe0, 0xeb, 0x7a, 0x7c, 0x3b, 0x41, 0xb8, 0xae, 0x16, 0x56, 0xe3, 0xfa, 0xf1, 0x9f,
+            0xc4, 0x6a, 0xda, 0x09, 0x8d, 0xeb, 0x9c, 0x32, 0xb1, 0xfd, 0x86, 0x62, 0x05, 0x16,
+            0x5f, 0x49, 0xb8, 0x00,
+        ],
+    ];
+    for weak_pk in low_order_points {
+        assert!(matches!(
+            UdpClientCore::new(
+                server_addr,
+                UdpPublicKey::from_bytes(weak_pk),
+                psk.clone(),
+                [0x33u8; 32],
+                Vec::new(),
+                UdpConfig::default(),
+                now,
+            ),
+            Err(reelback_udp::WireError::OutOfBounds)
+        ));
+    }
+
+    // 2. Server rejects a ClientConnect carrying a low-order `client_ephemeral_pk` even with valid cookie.
+    let mut server = UdpServerCore::new(
+        server_kp.clone(),
+        psk.clone(),
+        [0x44u8; 32],
+        SequentialAuthHook::default(),
+        UdpConfig::default(),
+        now,
+    );
+    let weak_hello = encode_client_hello(&[0x77u8; 24], &[0u8; 32]);
+    server.receive_datagram(client_addr, &weak_hello, now);
+    let weak_challenge = server.pop_outbound().expect("stateless challenge");
+    let ch = reelback_udp::wire::decode_cookie_challenge(&weak_challenge.payload).unwrap();
+    let mut forged_connect = vec![0u8; reelback_udp::wire::CLIENT_CONNECT_HEADER_BYTES + 16];
+    forged_connect[0] = reelback_udp::wire::TAG_CLIENT_CONNECT;
+    forged_connect[1..9].copy_from_slice(&ch.epoch.to_le_bytes());
+    forged_connect[9..33].copy_from_slice(&ch.client_nonce);
+    forged_connect[33..57].copy_from_slice(&ch.server_nonce);
+    forged_connect[57..73].copy_from_slice(&ch.cookie);
+    // [73..105] remains all-zero low-order public key; params = default valid values.
+    forged_connect[107..115].copy_from_slice(&[176, 4, 0, 0, 4, 0, 1, 0]);
+    server.receive_datagram(client_addr, &forged_connect, now);
+    assert!(server.drain_outbound().is_empty());
+    assert_eq!(server.pending_handshake_count(), 0);
+
+    // 3. Swapping `client_ephemeral_pk` between ClientHello and ClientConnect invalidates cookie.
+    let mut real_client = UdpClientCore::new(
+        server_addr,
+        server_kp.public_key(),
+        psk,
+        [0x88u8; 32],
+        b"ok".to_vec(),
+        UdpConfig::default(),
+        now,
+    )
+    .unwrap();
+    let hello = real_client.pop_outbound().unwrap();
+    server.receive_datagram(client_addr, &hello.payload, now);
+    let challenge = server.pop_outbound().unwrap();
+    real_client.receive_datagram(server_addr, &challenge.payload, now);
+    let mut connect = real_client.pop_outbound().unwrap().payload;
+    connect[73] ^= 0x01; // flip bit in client_ephemeral_pk
+    server.receive_datagram(client_addr, &connect, now);
+    assert!(server.drain_outbound().is_empty());
+    assert_eq!(server.pending_handshake_count(), 0);
+}
+
+#[test]
+fn noise_ikpsk2_public_server_with_psk_none_authenticates_and_protects_tokens() {
+    let kp = UdpServerKeypair::from_secret_bytes([0x66u8; 32]);
+    let server_addr = UdpPeerAddr::Virtual(10);
+    let client_addr = UdpPeerAddr::Virtual(20);
+    let now = Timestamp::from_millis(16);
+
+    let mut server = UdpServerCore::new(
+        kp.clone(),
+        UdpPsk::NONE,
+        [0x12u8; 32],
+        RejectingAuth(403),
+        UdpConfig::default(),
+        now,
+    );
+    let mut client = UdpClientCore::new(
+        server_addr,
+        kp.public_key(),
+        UdpPsk::NONE,
+        [0x34u8; 32],
+        b"valid-token".to_vec(),
+        UdpConfig::default(),
+        now,
+    )
+    .unwrap();
+    let (mut sev, mut cev) = (Vec::new(), Vec::new());
+    for _ in 0..4 {
+        pump_virtual(
+            &mut server,
+            &mut client,
+            (server_addr, client_addr),
+            now,
+            |_, _, _| false,
+            &mut sev,
+            &mut cev,
+        );
+    }
+    assert!(sev.iter().any(|e| matches!(
+        e,
+        TransportEvent::Connected {
+            peer_id: Some(PeerId(77)),
+            ..
+        }
+    )));
+    assert!(
+        cev.iter()
+            .any(|e| matches!(e, TransportEvent::Connected { .. }))
+    );
+}
+
+#[test]
+fn noise_ikpsk2_rejects_legacy_v1_packets_fail_closed() {
+    let kp = test_server_kp();
+    let mut server = UdpServerCore::new(
+        kp,
+        UdpPsk::new([0x11u8; 32]),
+        [0x22u8; 32],
+        SequentialAuthHook::default(),
+        UdpConfig::default(),
+        Timestamp::ZERO,
+    );
+    // Legacy v1 ClientHello had tag 0x11 (`(1 << 4) | 0x01`).
+    let mut legacy_v1_hello = vec![0u8; MIN_CLIENT_HELLO_BYTES];
+    legacy_v1_hello[0] = 0x11;
+    server.receive_datagram(UdpPeerAddr::Virtual(9), &legacy_v1_hello, Timestamp::ZERO);
+    assert!(server.drain_outbound().is_empty());
+    assert_eq!(server.active_session_count(), 0);
+}
+
+#[test]
+fn socket_bridge_exposes_core_and_socket_accessors() {
+    let kp = UdpServerKeypair::generate().expect("OS CSPRNG server keypair");
+    let pk = kp.public_key();
+    let mut server = UdpServerDriver::bind(
+        "127.0.0.1:0",
+        kp,
+        UdpPsk::NONE,
+        SequentialAuthHook::default(),
+        UdpConfig::default(),
+        Timestamp::ZERO,
+    )
+    .expect("bind");
+    assert_eq!(server.public_key(), pk);
+    assert_eq!(server.core().public_key(), pk);
+    assert_eq!(server.core_mut().active_session_count(), 0);
+    assert!(server.socket().local_addr().is_ok());
 }

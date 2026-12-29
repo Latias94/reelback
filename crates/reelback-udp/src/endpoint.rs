@@ -16,8 +16,8 @@ use reelback_core::{
 
 use crate::cc::{CongestionConfig, UdpCongestionControl};
 use crate::crypto::{
-    CookieSecret, DataDirection, HandshakeKeys, ReplayWindow, SaltGenerator, SessionKeys, UdpPsk,
-    ratchet_client_nonce,
+    ClientEntropyRng, CookieSecret, DataDirection, EphemeralKeypair, HandshakeKeys, ReplayWindow,
+    ServerEphemeralRng, SessionKeys, UdpPsk, UdpPublicKey, UdpServerKeypair,
 };
 use crate::fragment::{Credits, MIN_PMTU_PAYLOAD, ReassemblyLedger};
 use crate::reliable::{
@@ -25,14 +25,15 @@ use crate::reliable::{
     max_refragmentable_message_bytes,
 };
 use crate::wire::{
-    AEAD_TAG_BYTES, CLIENT_CONNECT_HEADER_BYTES, CookieChallenge, DATA_HEADER_BYTES,
-    DATA_OVERHEAD_BYTES, INNER_AUTH_ACCEPT_BYTES, INNER_DISCONNECT_BYTES, INNER_FAST_HEADER_BYTES,
-    INNER_HANDSHAKE_CONFIRM_BYTES, INNER_PING_PONG_BYTES, INNER_RELIABLE_ACK_BYTES, InnerFrame,
-    MAX_AUTH_PAYLOAD_BYTES, NONCE_ENTROPY_BYTES, SERVER_ACCEPT_HEADER_BYTES, TAG_CLIENT_CONNECT,
-    TAG_CLIENT_HELLO, TAG_COOKIE_CHALLENGE, TAG_DATA, TAG_SERVER_ACCEPT, UdpPeerAddr,
-    UdpTransportParams, WireError, decode_client_connect, decode_client_hello,
-    decode_cookie_challenge, decode_inner_frames_bounded, encode_client_hello,
-    encode_cookie_challenge, encode_inner_frame, read_array, read_u64_le,
+    AEAD_TAG_BYTES, CLIENT_CONNECT_HEADER_BYTES, ClientHelloView, CookieChallenge,
+    DATA_HEADER_BYTES, DATA_OVERHEAD_BYTES, INNER_AUTH_ACCEPT_BYTES, INNER_DISCONNECT_BYTES,
+    INNER_FAST_HEADER_BYTES, INNER_HANDSHAKE_CONFIRM_BYTES, INNER_PING_PONG_BYTES,
+    INNER_RELIABLE_ACK_BYTES, InnerFrame, MAX_AUTH_PAYLOAD_BYTES, NONCE_ENTROPY_BYTES,
+    SERVER_ACCEPT_HEADER_BYTES, TAG_CLIENT_CONNECT, TAG_CLIENT_HELLO, TAG_COOKIE_CHALLENGE,
+    TAG_DATA, TAG_SERVER_ACCEPT, UdpPeerAddr, UdpTransportParams, WireError, X25519_KEY_BYTES,
+    decode_client_connect, decode_client_hello, decode_cookie_challenge,
+    decode_inner_frames_bounded, encode_client_hello, encode_cookie_challenge, encode_inner_frame,
+    read_array, read_u64_le,
 };
 
 const CODE_SERVER_FULL: u16 = 503;

@@ -13,9 +13,9 @@ use reelback_core::{
     TransportTelemetry,
 };
 
-use crate::crypto::UdpPsk;
+use crate::crypto::{UdpPsk, UdpPublicKey, UdpServerKeypair};
 use crate::endpoint::{UdpClientCore, UdpConfig, UdpServerCore};
-use crate::wire::{NONCE_ENTROPY_BYTES, UdpPeerAddr};
+use crate::wire::UdpPeerAddr;
 
 pub(crate) const MAX_OUTBOUND_DATAGRAMS: usize = 1024;
 pub(crate) const MAX_OUTBOUND_BYTES: usize = 4 * 1024 * 1024;
@@ -96,9 +96,11 @@ pub type UdpServerDriver<A> = UdpSocketBridge<UdpServerCore<A>>;
 /// Authenticated UDP client socket.
 pub type UdpClientDriver = UdpSocketBridge<UdpClientCore>;
 impl<A: AuthHook> UdpServerDriver<A> {
-    /// Binds a non-blocking UDP socket on `bind_addr` using OS CSPRNG entropy for stateless cookies.
+    /// Binds a non-blocking UDP socket on `bind_addr` using `server_keypair` and OS CSPRNG
+    /// entropy for stateless cookies and ephemeral session keys.
     pub fn bind<S: ToSocketAddrs>(
         bind_addr: S,
+        server_keypair: UdpServerKeypair,
         psk: UdpPsk,
         auth_hook: A,
         config: UdpConfig,
@@ -108,9 +110,17 @@ impl<A: AuthHook> UdpServerDriver<A> {
         socket.set_nonblocking(true)?;
         let cookie_seed = os_random_bytes::<32>()?;
         let rx_cap = config.max_wire_data_bytes().max(2048);
-        let core = UdpServerCore::new(psk, cookie_seed, auth_hook, config, now);
+        let core = UdpServerCore::new(server_keypair, psk, cookie_seed, auth_hook, config, now);
         Ok(Self::mount(socket, core, rx_cap))
     }
+
+    /// Public static X25519 identity key that clients pin when dialing this server.
+    #[inline]
+    #[must_use]
+    pub const fn public_key(&self) -> UdpPublicKey {
+        self.core.public_key()
+    }
+
     /// Number of currently authenticated active sessions.
     #[inline]
     #[must_use]
@@ -119,9 +129,11 @@ impl<A: AuthHook> UdpServerDriver<A> {
     }
 }
 impl UdpClientDriver {
-    /// Binds an ephemeral local UDP socket and starts an authenticated handshake with `server_addr`.
+    /// Binds an ephemeral local UDP socket and starts an authenticated Noise-IKpsk2 handshake
+    /// against `server_public_key` at `server_addr`.
     pub fn connect(
         server_addr: SocketAddr,
+        server_public_key: UdpPublicKey,
         psk: UdpPsk,
         auth_payload: Vec<u8>,
         config: UdpConfig,
@@ -133,12 +145,13 @@ impl UdpClientDriver {
         };
         let socket = UdpSocket::bind(bind_addr)?;
         socket.set_nonblocking(true)?;
-        let client_nonce = os_random_bytes::<NONCE_ENTROPY_BYTES>()?;
+        let client_entropy = os_random_bytes::<32>()?;
         let rx_cap = config.max_wire_data_bytes().max(2048);
         let core = UdpClientCore::new(
             UdpPeerAddr::from(server_addr),
+            server_public_key,
             psk,
-            client_nonce,
+            client_entropy,
             auth_payload,
             config,
             now,
@@ -146,7 +159,7 @@ impl UdpClientDriver {
         .map_err(|_| {
             io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "auth_payload exceeds MAX_AUTH_PAYLOAD_BYTES",
+                "invalid UDP client handshake parameters (auth_payload too large or weak server_public_key)",
             )
         })?;
         let mut driver = Self::mount(socket, core, rx_cap);
@@ -171,6 +184,24 @@ impl<C: UdpSansIoEndpoint> UdpSocketBridge<C> {
             rx_buf: vec![0; rx_cap],
             max_rx_per_poll: 256,
         }
+    }
+    /// Read-only access to the underlying Sans-IO protocol state machine.
+    #[inline]
+    #[must_use]
+    pub const fn core(&self) -> &C {
+        &self.core
+    }
+    /// Mutable access to the underlying Sans-IO protocol state machine.
+    #[inline]
+    #[must_use]
+    pub fn core_mut(&mut self) -> &mut C {
+        &mut self.core
+    }
+    /// Read-only access to the underlying OS `UdpSocket` (for socket option tuning or inspection).
+    #[inline]
+    #[must_use]
+    pub const fn socket(&self) -> &UdpSocket {
+        &self.socket
     }
     /// Bound socket work per poll (default 256, minimum 1).
     pub fn set_max_rx_datagrams_per_poll(&mut self, limit: usize) {
