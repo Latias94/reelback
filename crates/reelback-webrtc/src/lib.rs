@@ -15,9 +15,12 @@
 //!
 //! Only the structural channel uses a binary frame tag. Other channels use binary
 //! data for nonempty payloads and a single text NUL to represent empty payloads.
+//! The fast channel also carries text probes and responses. Data-only sessions report
+//! round-trip probe loss and peer-confirmed payload goodput when media stats are absent.
+//! Bandwidth falls back to this measured goodput when no native estimate is available.
 //!
 //! # Authentication failures
-//! The server runs the hook synchronously while polling. A handshake rejection
+//! The server authenticates synchronously or queues tickets for host review. A handshake rejection
 //! surfaces as AuthRejected(code) locally and on the client when the ordered reject
 //! frame arrives. A timeout or channel failure without that frame has no authenticated
 //! rejection code. After admission a plain SCTP shutdown cannot convey AuthRejected.
@@ -72,7 +75,8 @@ pub mod driver;
 pub mod protocol;
 
 pub use driver::{
-    WebRtcClientDriver, WebRtcConfig, WebRtcDatagram, WebRtcError, WebRtcServerDriver,
+    IceServerConfig, SignalingMessage, WebRtcClientDriver, WebRtcConfig, WebRtcDatagram,
+    WebRtcError, WebRtcServerDriver,
 };
 pub use protocol::{
     HandshakeRequest, HandshakeResponse, LABEL_BULK, LABEL_FAST, LABEL_GAMEPLAY, LABEL_LATEST,

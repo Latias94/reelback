@@ -16,7 +16,8 @@ use reelback_core::DisconnectReason;
 /// Forward connection callbacks to [Self::connected] and [Self::closed]. The
 /// bridge polls handles round-robin and drains pending messages before closing.
 /// Map SDK send limits and ignored sends to [GnsSendError::BufferFull]. Use
-/// SendMessages with m_idxLane for nonzero lanes.
+/// SendMessages with m_idxLane for lanes 0 through 3. Return the original m_idxLane
+/// on receive and forward all native rate, queue and quality observations in GnsQuickStatus.
 ///
 /// ```rust
 /// use reelback_steam::{GnsConnHandle, GnsSocketBackend, SteamworksGnsBackend};
@@ -168,7 +169,7 @@ impl<S: GnsSocketBackend> GnsSocketBackend for SteamworksGnsBackend<S> {
         flags: GnsSendFlags,
         payload: &[u8],
     ) -> Result<(), GnsSendError> {
-        if !self.live(h) {
+        if !self.live(h) || lane >= 4 {
             return Err(GnsSendError::NotConnected);
         }
         self.api.send_message(h, lane, flags, payload)

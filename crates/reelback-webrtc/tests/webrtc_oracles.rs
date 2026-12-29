@@ -209,7 +209,7 @@ fn webrtc_ice_lite_dtls_sctp_three_lanes_and_limits() {
     );
     assert_eq!(rej.message, oversized);
 
-    // Exercise all 3 lanes bidirectionally.
+    // Exercise input, bulk and structural control bidirectionally.
     client
         .try_send(
             client_sid,
@@ -382,7 +382,8 @@ fn webrtc_handshake_timeout_and_mux_integration() {
     };
 
     let mut client =
-        WebRtcClientDriver::new(cfg, client_addr, b"WEBRTC-OK:timeout".to_vec()).expect("client");
+        WebRtcClientDriver::new(cfg.clone(), client_addr, b"WEBRTC-OK:timeout".to_vec())
+            .expect("client");
     let mut server = WebRtcServerDriver::new(cfg, server_addr, PrefixTokenAuth { next_peer: 1 })
         .expect("server");
 
@@ -450,8 +451,12 @@ fn webrtc_sdp_max_message_size_deducts_ordered_overhead_and_config_gates_handsha
         sctp_max_buffered_amount: 256 * 1024,
         ..WebRtcConfig::default()
     };
-    let mut server =
-        WebRtcServerDriver::new(cfg_64k, server_addr, PrefixTokenAuth { next_peer: 1 }).unwrap();
+    let mut server = WebRtcServerDriver::new(
+        cfg_64k.clone(),
+        server_addr,
+        PrefixTokenAuth { next_peer: 1 },
+    )
+    .unwrap();
     let mut client =
         WebRtcClientDriver::new(cfg_64k, client_addr, b"WEBRTC-OK:64k".to_vec()).unwrap();
 
@@ -654,7 +659,7 @@ fn webrtc_dtls_flight_loss_recovers_and_mid_session_nat_rebind_survives_without_
 }
 
 #[test]
-fn webrtc_empty_messages_survive_all_three_data_channels() {
+fn webrtc_empty_messages_survive_all_six_data_channels() {
     // str0m #1143. Empty data and a one-byte zero must stay distinguishable.
     let mut server = WebRtcServerDriver::new(
         Default::default(),
@@ -683,11 +688,12 @@ fn webrtc_empty_messages_survive_all_three_data_channels() {
         );
         if !sent && client.capabilities(cid).is_some() {
             for payload in [vec![], vec![0]] {
-                for msg in [
-                    OutboundMessage::fast_input(payload.clone(), None),
-                    OutboundMessage::reliable_bulk(payload.clone()),
-                    OutboundMessage::reliable_ordered(payload),
-                ] {
+                for lane in Lane::ALL {
+                    let msg = OutboundMessage {
+                        lane,
+                        payload: payload.clone().into(),
+                        deadline: None,
+                    };
                     client.try_send(cid, msg, Timestamp::ZERO).unwrap();
                 }
             }
@@ -697,16 +703,12 @@ fn webrtc_empty_messages_survive_all_three_data_channels() {
             .iter()
             .filter(|e| matches!(e, TransportEvent::Message(_)))
             .count()
-            == 6
+            == 12
         {
             break;
         }
     }
-    for lane in [
-        Lane::UnreliableFast,
-        Lane::ReliableBulk,
-        Lane::ReliableOrdered,
-    ] {
+    for lane in Lane::ALL {
         assert!(
             se.iter().any(
                 |ev| matches!(ev,TransportEvent::Message(m) if m.lane==lane && m.payload==[0])
@@ -730,7 +732,7 @@ fn fast_deadlines_obey_the_same_sctp_buffer_limit() {
         ..Default::default()
     };
     let mut server = WebRtcServerDriver::new(
-        cfg,
+        cfg.clone(),
         SocketAddr::from(([127, 0, 0, 1], 35021)),
         PrefixTokenAuth { next_peer: 1 },
     )
@@ -772,4 +774,351 @@ fn fast_deadlines_obey_the_same_sctp_buffer_limit() {
         }
     }
     panic!("SCTP did not apply backpressure with ACKs withheld");
+}
+
+fn edge_pair(
+    config: WebRtcConfig,
+) -> (
+    WebRtcServerDriver,
+    WebRtcClientDriver,
+    SessionId,
+    SessionId,
+    Timestamp,
+) {
+    let mut server = WebRtcServerDriver::new(
+        config.clone(),
+        SocketAddr::from(([127, 0, 0, 1], 35031)),
+        PrefixTokenAuth { next_peer: 1 },
+    )
+    .unwrap();
+    let mut client = WebRtcClientDriver::new(
+        config,
+        SocketAddr::from(([127, 0, 0, 1], 35032)),
+        b"WEBRTC-OK:edge".to_vec(),
+    )
+    .unwrap();
+    let (cid, offer) = client.create_offer(Timestamp::ZERO).unwrap();
+    let (sid, answer) = server.accept_offer(&offer, Timestamp::ZERO).unwrap();
+    client.accept_answer(cid, &answer, Timestamp::ZERO).unwrap();
+    for tick in 0..200 {
+        let now = Timestamp::from_millis(tick * 10);
+        pump_pair(&mut server, &mut client, now, &mut vec![], &mut vec![]);
+        if client.capabilities(cid).is_some() {
+            return (server, client, sid, cid, now);
+        }
+    }
+    panic!("data channels did not open");
+}
+
+#[test]
+fn gameplay_bypasses_a_missing_structural_sctp_packet() {
+    let (mut server, mut client, _, cid, now) = edge_pair(WebRtcConfig {
+        stats_interval_ms: 0,
+        ..Default::default()
+    });
+    client
+        .try_send(cid, OutboundMessage::reliable_ordered(vec![11]), now)
+        .unwrap();
+    let mut held = vec![];
+    client.drain_transmits(&mut held);
+    assert!(!held.is_empty());
+    client
+        .try_send(
+            cid,
+            OutboundMessage {
+                lane: Lane::ReliableOrderedGameplay,
+                payload: vec![12].into(),
+                deadline: None,
+            },
+            now,
+        )
+        .unwrap();
+    let mut se = vec![];
+    while let Some(d) = client.poll_transmit() {
+        server
+            .handle_datagram(d.source, d.destination, &d.payload, now)
+            .unwrap();
+    }
+    let _ = server.poll(now, &mut se, PollBudget::default());
+    assert!(
+        matches!(se.as_slice(),[TransportEvent::Message(m)] if m.lane==Lane::ReliableOrderedGameplay && m.payload==[12]),
+        "{se:?}"
+    );
+    for d in held {
+        server
+            .handle_datagram(d.source, d.destination, &d.payload, now)
+            .unwrap();
+    }
+    let _ = server.poll(now, &mut se, PollBudget::default());
+    assert!(
+        matches!(se.last(),Some(TransportEvent::Message(m)) if m.lane==Lane::ReliableOrdered && m.payload==[11])
+    );
+}
+
+#[test]
+fn snapshot_pressure_preserves_input_and_control_capacity() {
+    for udp in [false, true] {
+        let (_, mut client, _, cid, now) = edge_pair(WebRtcConfig {
+            max_outbound_datagrams: if udp { 16 } else { 2048 },
+            max_reliable_message: 2048,
+            max_unreliable_payload: 1024,
+            sctp_max_buffered_amount: if udp { 65536 } else { 4096 },
+            stats_interval_ms: 0,
+            ..Default::default()
+        });
+        for _ in 0..16 {
+            client
+                .try_send(cid, OutboundMessage::fast_snapshot(vec![1; 512], None), now)
+                .unwrap();
+            if !udp {
+                client.drain_transmits(&mut vec![]);
+            }
+        }
+        let telemetry = client.telemetry(cid, now).unwrap();
+        let q = telemetry.lanes[Lane::UnreliableLatest.index()];
+        assert!(telemetry.application_drops > 0, "{telemetry:?}");
+        assert_eq!(q.queued_bytes, q.queued_messages * 512);
+        assert_eq!(q.queued_messages as u64 + telemetry.application_drops, 16);
+        client
+            .try_send(cid, OutboundMessage::fast_input(vec![2; 128], None), now)
+            .unwrap();
+        client
+            .try_send(cid, OutboundMessage::reliable_ordered(vec![3; 128]), now)
+            .unwrap();
+    }
+}
+
+#[test]
+fn data_channel_feedback_measures_delivered_payload_and_probe_loss() {
+    let (mut server, mut client, _, cid, mut now) = edge_pair(WebRtcConfig {
+        stats_interval_ms: 50,
+        ..Default::default()
+    });
+    for i in 0..40 {
+        now = now.saturating_add_micros(10_000);
+        if i % 4 == 0 {
+            client
+                .try_send(cid, OutboundMessage::fast_input(vec![3; 100], None), now)
+                .unwrap();
+        }
+        let _ = client.poll(now, &mut vec![], PollBudget::default());
+        while let Some(d) = client.poll_transmit() {
+            server
+                .handle_datagram(d.source, d.destination, &d.payload, now)
+                .unwrap();
+        }
+        let _ = server.poll(now, &mut vec![], PollBudget::default());
+        now = now.saturating_add_micros(5_000);
+        while let Some(d) = server.poll_transmit() {
+            client
+                .handle_datagram(d.source, d.destination, &d.payload, now)
+                .unwrap();
+        }
+    }
+    let t = client.telemetry(cid, now).unwrap();
+    assert!(t.smoothed_rtt_us.is_some_and(|r| r > 0), "{t:?}");
+    assert!(t.jitter_us.is_some());
+    assert!(t.queue_delay_us.is_some());
+    assert_eq!(t.packet_loss_ppm, Some(0));
+    assert!(t.acked_bandwidth_bps.is_some_and(|b| b > 0), "{t:?}");
+    assert_eq!(t.estimated_bandwidth_bps, t.acked_bandwidth_bps);
+    assert_eq!(t.tx_bytes, 1000);
+    assert!(t.lanes.iter().all(|l| l.software_retransmits == 0));
+    for _ in 0..8 {
+        now = now.saturating_add_micros(50_000);
+        let _ = client.poll(now, &mut vec![], PollBudget::default());
+        client.drain_transmits(&mut vec![]);
+    }
+    assert!(
+        client
+            .telemetry(cid, now)
+            .unwrap()
+            .packet_loss_ppm
+            .is_some_and(|p| p > 0)
+    );
+}
+
+#[test]
+fn trickle_signaling_and_deferred_auth_through_client_and_server_traits() {
+    use reelback_core::{ClientTransportEvent, ServerTransport};
+    use reelback_webrtc::{IceServerConfig, SignalingMessage, WebRtcError};
+    for accept in [false, true] {
+        let ice = IceServerConfig {
+            urls: vec!["turn:example.test".into()],
+            username: Some("guest".into()),
+            credential: Some("private".into()),
+        };
+        let cfg = WebRtcConfig {
+            ice_servers: vec![ice.clone()],
+            ..Default::default()
+        };
+        let addr = |port| SocketAddr::from(([127, 0, 0, 1], port));
+        let mut server = WebRtcServerDriver::new_deferred_auth(cfg.clone(), addr(35041)).unwrap();
+        let mut client = WebRtcClientDriver::new(cfg, addr(35042), vec![4, 5]).unwrap();
+        assert_eq!(client.ice_servers(), &[ice]);
+        let (cid, offer) = client.create_offer(Timestamp::ZERO).unwrap();
+        assert!(matches!(
+            client.create_offer(Timestamp::ZERO),
+            Err(WebRtcError::SessionLimitReached)
+        ));
+        let SignalingMessage::OfferSdp(offer) = SignalingMessage::offer(offer) else {
+            panic!()
+        };
+        let (sid, answer) = server.accept_offer(&offer, Timestamp::ZERO).unwrap();
+        let SignalingMessage::AnswerSdp(answer) = SignalingMessage::answer(answer) else {
+            panic!()
+        };
+        client.accept_answer(cid, &answer, Timestamp::ZERO).unwrap();
+        client.add_local_candidate(cid, addr(35043)).unwrap();
+        server.add_local_candidate(sid, addr(35044)).unwrap();
+        assert_eq!(client.local_candidates(cid).unwrap().len(), 2);
+        let SignalingMessage::IceCandidate { candidate, .. } = SignalingMessage::ice_candidate(
+            client
+                .local_candidates(cid)
+                .unwrap()
+                .last()
+                .unwrap()
+                .clone(),
+        ) else {
+            panic!()
+        };
+        server.add_remote_candidate(sid, &candidate).unwrap();
+        client
+            .add_remote_candidate(cid, server.local_candidates(sid).unwrap().last().unwrap())
+            .unwrap();
+        assert!(matches!(
+            client.add_remote_candidate(cid, "invalid"),
+            Err(WebRtcError::InvalidCandidate(_))
+        ));
+        let mut ce = vec![];
+        let mut se = vec![];
+        let mut decided = false;
+        for tick in 0..300 {
+            let now = Timestamp::from_millis(tick * 10);
+            let _ = reelback_core::ClientTransport::poll_client(
+                &mut client,
+                now,
+                &mut ce,
+                PollBudget::default(),
+            );
+            let _ = server.poll(now, &mut se, PollBudget::default());
+            while let Some(d) = client.poll_transmit() {
+                server
+                    .handle_datagram(d.source, d.destination, &d.payload, now)
+                    .unwrap();
+            }
+            while let Some(d) = server.poll_transmit() {
+                client
+                    .handle_datagram(d.source, d.destination, &d.payload, now)
+                    .unwrap();
+            }
+            let mut requests = vec![];
+            server.poll_auth_requests(&mut requests);
+            server.poll_auth_requests(&mut requests);
+            if let Some(req) = requests.first() {
+                assert!(!decided);
+                decided = true;
+                assert_eq!(requests.len(), 1);
+                assert_eq!(&*req.payload, &[4, 5]);
+                assert_eq!(server.active_session_count(), 0);
+                assert!(server.peer_id(sid).is_none());
+                server.complete_auth(req.id, if accept { Ok(PeerId(27)) } else { Err(403) });
+                server.complete_auth(req.id, Ok(PeerId(100)));
+            }
+            if !ce.is_empty() && !se.is_empty() {
+                break;
+            }
+        }
+        assert!(decided);
+        assert_eq!(server.active_session_count(), usize::from(accept));
+        if accept {
+            assert_eq!(ServerTransport::peer_id(&server, sid), Some(PeerId(27)));
+            assert!(matches!(
+                ce.as_slice(),
+                [ClientTransportEvent::Connected { .. }]
+            ));
+        } else {
+            assert!(matches!(
+                ce.as_slice(),
+                [ClientTransportEvent::Disconnected {
+                    reason: DisconnectReason::AuthRejected(403)
+                }]
+            ));
+            assert!(matches!(
+                se.as_slice(),
+                [TransportEvent::Disconnected {
+                    reason: DisconnectReason::AuthRejected(403),
+                    ..
+                }]
+            ));
+        }
+    }
+}
+
+#[test]
+fn first_negotiated_snapshot_fits_a_minimal_association() {
+    let (mut server, mut client, _, cid, now) = edge_pair(WebRtcConfig {
+        max_reliable_message: 1024,
+        max_unreliable_payload: 1024,
+        sctp_max_buffered_amount: 1040,
+        stats_interval_ms: 0,
+        ..Default::default()
+    });
+    let now = now.saturating_add_micros(500_000);
+    pump_pair(&mut server, &mut client, now, &mut vec![], &mut vec![]);
+    client
+        .try_send(
+            cid,
+            OutboundMessage::fast_snapshot(vec![42; 1024], None),
+            now,
+        )
+        .unwrap();
+    let mut se = vec![];
+    pump_pair(&mut server, &mut client, now, &mut se, &mut vec![]);
+    assert!(
+        matches!(se.as_slice(),[TransportEvent::Message(m)] if m.lane==Lane::UnreliableLatest && m.payload.len()==1024)
+    );
+}
+
+#[test]
+fn expired_rtc_auth_decision_cannot_reopen_the_peer() {
+    use reelback_core::ServerTransport;
+    let addr = |port| SocketAddr::from(([127, 0, 0, 1], port));
+    let mut server =
+        WebRtcServerDriver::new_deferred_auth(Default::default(), addr(35051)).unwrap();
+    let mut client = WebRtcClientDriver::new(Default::default(), addr(35052), vec![42]).unwrap();
+    let (cid, offer) = client.create_offer(Timestamp::ZERO).unwrap();
+    let (sid, answer) = server.accept_offer(&offer, Timestamp::ZERO).unwrap();
+    client.accept_answer(cid, &answer, Timestamp::ZERO).unwrap();
+    let mut requests = vec![];
+    let mut events = vec![];
+    for i in 0..200 {
+        pump_pair(
+            &mut server,
+            &mut client,
+            Timestamp::from_millis(i * 10),
+            &mut events,
+            &mut vec![],
+        );
+        server.poll_auth_requests(&mut requests);
+        if !requests.is_empty() {
+            break;
+        }
+    }
+    assert_eq!(requests.len(), 1);
+    let _ = server.poll(
+        Timestamp::from_millis(10_000),
+        &mut events,
+        PollBudget::default(),
+    );
+    server.complete_auth(requests[0].id, Ok(PeerId(42)));
+    assert_eq!(server.peer_id(sid), None);
+    assert_eq!(server.session_count(), 0);
+    assert!(matches!(
+        events.as_slice(),
+        [TransportEvent::Disconnected {
+            reason: DisconnectReason::TimedOut,
+            ..
+        }]
+    ));
 }

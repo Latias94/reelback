@@ -1,6 +1,9 @@
 //! Sans-IO WebRTC (ICE-Lite + DTLS + SCTP) [`reelback_core::TransportDriver`] built on `str0m`
 //! (ADR-0001, ADR-0003).
 
+mod metrics;
+mod signaling;
+pub use signaling::{IceServerConfig, SignalingMessage};
 mod endpoints;
 mod engine;
 
@@ -11,8 +14,8 @@ use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
 use reelback_core::{
-    EarlyFrameBuffer, Lane, LaneTelemetry, PayloadLimits, PeerId, SessionId, Timestamp,
-    TransportCapabilities, TransportTelemetry,
+    EarlyFrameBuffer, Lane, PayloadLimits, PeerId, SessionId, Timestamp, TransportCapabilities,
+    TransportTelemetry,
 };
 use str0m::Rtc;
 use str0m::change::SdpPendingOffer;
@@ -42,8 +45,10 @@ pub(super) const ORDERED_FRAME_OVERHEAD: usize = 1;
 pub(super) const HANDSHAKE_REQ_HEADER_BYTES: usize = 11;
 
 /// Configuration for [`WebRtcServerDriver`] and [`WebRtcClientDriver`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WebRtcConfig {
+    /// STUN/TURN services for host-driven gathering. See [IceServerConfig].
+    pub ice_servers: Vec<IceServerConfig>,
     /// Maximum single reliable message byte length (`Lane::ReliableBulk` / `Lane::ReliableOrdered`).
     pub max_reliable_message: usize,
     /// Maximum single unreliable fast payload byte length (`Lane::UnreliableFast`).
@@ -61,13 +66,14 @@ pub struct WebRtcConfig {
     /// Shared inbound event capacity (at least four). Disconnects are accounted separately.
     /// When retained messages block the queue, active sessions have one extra slot each.
     pub max_pending_events: usize,
-    /// Statistics emission interval in milliseconds (`0` disables periodic `PeerStats`).
+    /// Statistics interval in milliseconds. Zero disables periodic stats and probes.
     pub stats_interval_ms: u64,
 }
 
 impl Default for WebRtcConfig {
     fn default() -> Self {
         Self {
+            ice_servers: Vec::new(),
             max_reliable_message: 64 * 1024,
             max_unreliable_payload: 1150,
             preferred_bulk_chunk: 8 * 1024,
@@ -237,7 +243,14 @@ pub(super) enum PeerLifecycle {
     Closed,
 }
 
+pub(super) struct DeferredAuth {
+    payload: Option<reelback_core::Payload>,
+    limits: PayloadLimits,
+}
+
 pub(super) struct WebRtcSession {
+    local_candidates: Vec<String>,
+    deferred: Option<DeferredAuth>,
     pub(super) rtc: Rtc,
     pub(super) pending_offer: Option<SdpPendingOffer>,
     pub(super) peer_id: Option<PeerId>,
@@ -252,26 +265,27 @@ pub(super) struct WebRtcSession {
     pub(super) next_timeout: Option<Instant>,
     /// True whenever `Rtc` has pending output because `drain_session` hit its per-step ceiling.
     pub(super) needs_drain: bool,
-    pub(super) smoothed_rtt_us: Option<u64>,
-    pub(super) packet_loss_ppm: Option<u32>,
+    metrics: metrics::Metrics,
     pub(super) tx_bytes: u64,
     pub(super) rx_bytes: u64,
     pub(super) application_drops: u64,
-    pub(super) lane_buffered_bytes: [usize; Lane::COUNT],
+    queues: [metrics::Queue; Lane::COUNT],
 }
 
 impl WebRtcSession {
     fn new_handshaking(
         rtc: Rtc,
-        next_timeout: Option<Instant>,
+        (next_timeout, host): (Option<Instant>, String),
         now: Timestamp,
-        config: WebRtcConfig,
+        config: &WebRtcConfig,
         capabilities: TransportCapabilities,
         pending_offer: Option<SdpPendingOffer>,
         remote_sdp_max_message_size: usize,
     ) -> Self {
         Self {
             rtc,
+            local_candidates: vec![host],
+            deferred: None,
             next_timeout,
             pending_offer,
             capabilities,
@@ -295,12 +309,11 @@ impl WebRtcSession {
             },
             remote_addr: None,
             needs_drain: true,
-            smoothed_rtt_us: None,
-            packet_loss_ppm: None,
+            metrics: metrics::Metrics::default(),
             tx_bytes: 0,
             rx_bytes: 0,
             application_drops: 0,
-            lane_buffered_bytes: [0; Lane::COUNT],
+            queues: Default::default(),
         }
     }
 
@@ -325,10 +338,12 @@ impl WebRtcSession {
     }
 
     pub(super) fn refresh_buffered_amounts(&mut self) {
-        for (channel, bytes) in self.channels.iter().zip(&mut self.lane_buffered_bytes) {
-            *bytes = channel
-                .and_then(|id| self.rtc.channel(id))
-                .map_or(0, |mut ch| ch.buffered_amount());
+        for (channel, queue) in self.channels.iter().zip(&mut self.queues) {
+            queue.observe(
+                channel
+                    .and_then(|id| self.rtc.channel(id))
+                    .map_or(0, |mut ch| ch.buffered_amount()),
+            );
         }
     }
 
@@ -337,18 +352,17 @@ impl WebRtcSession {
         // once under `queued_bytes` and keep `unacked_bytes: None` so callers never double-count.
         TransportTelemetry {
             sampled_at: now,
-            smoothed_rtt_us: self.smoothed_rtt_us,
-            jitter_us: None,
-            packet_loss_ppm: self.packet_loss_ppm,
+            smoothed_rtt_us: self.metrics.rtt.srtt_us(),
+            jitter_us: self.metrics.rtt.jitter_us(),
+            packet_loss_ppm: self.metrics.loss(),
+            estimated_bandwidth_bps: self.metrics.native_bps.or(self.metrics.acked_bps),
+            acked_bandwidth_bps: self.metrics.acked_bps,
+            queue_delay_us: self.metrics.delay(),
             max_consecutive_lost_run: 0,
             tx_bytes: self.tx_bytes,
             rx_bytes: self.rx_bytes,
             application_drops: self.application_drops,
-            lanes: self.lane_buffered_bytes.map(|queued_bytes| LaneTelemetry {
-                queued_bytes,
-                ..Default::default()
-            }),
-            ..TransportTelemetry::default()
+            lanes: self.queues.each_ref().map(metrics::Queue::telemetry),
         }
     }
 }
