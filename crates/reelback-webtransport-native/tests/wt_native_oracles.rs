@@ -939,3 +939,199 @@ async fn immediate_disconnect_after_queued_ordered_rpc_tears_down_without_partia
         }
     );
 }
+
+#[tokio::test]
+async fn deferred_auth_and_sessionless_client_report_bidirectional_goodput() {
+    use reelback_core::{ClientTransport, ClientTransportEvent, ServerTransport};
+    let rt = tokio::runtime::Handle::current();
+    let cfg = WebTransportConfig {
+        keepalive_interval_ms: 50,
+        ..Default::default()
+    };
+    let identity = SelfSignedIdentity::build_dev_lan(["localhost", "127.0.0.1"], 12).unwrap();
+    let mut server = WebTransportServerDriver::bind_deferred_auth(
+        (Ipv4Addr::LOCALHOST, 0).into(),
+        &identity,
+        cfg,
+        &rt,
+    )
+    .unwrap();
+    let url = format!("https://{}", server.local_addr());
+    let tls = ClientTlsConfig::ServerCertificateHashes(vec![server.cert_sha256()]);
+    let connect = |payload| {
+        WebTransportClientDriver::connect(url.clone(), tls.clone(), payload, cfg, &rt).unwrap()
+    };
+    let exercise = async {
+        let mut rejected = connect(vec![1]);
+        let mut client = connect(vec![2]);
+        let mut requests = Vec::new();
+        while requests.len() < 2 {
+            server.poll_auth_requests(&mut requests);
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(server.active_session_count(), 0);
+        let accept = requests
+            .iter()
+            .find(|r| r.payload.as_ref() == [2])
+            .unwrap()
+            .id;
+        let reject = requests
+            .iter()
+            .find(|r| r.payload.as_ref() == [1])
+            .unwrap()
+            .id;
+        server.complete_auth(accept, Ok(PeerId(77)));
+        let now = Timestamp::ZERO;
+        let mut remote = Vec::new();
+        while remote.is_empty() {
+            let _ = client.poll_client(now, &mut remote, PollBudget::default());
+            tokio::task::yield_now().await;
+        }
+        assert!(matches!(
+            remote.first(),
+            Some(ClientTransportEvent::Connected { .. })
+        ));
+        assert!(ClientTransport::capabilities(&client).is_some());
+        assert!(ClientTransport::payload_limits(&client).is_some());
+        let mut local = Vec::new();
+        while local.is_empty() {
+            let _ = server.poll(now, &mut local, PollBudget::default());
+            tokio::task::yield_now().await;
+        }
+        let id = local.first().unwrap().session_id();
+        assert_eq!(ServerTransport::peer_id(&server, id), Some(PeerId(77)));
+        assert_eq!(server.active_session_count(), 1);
+        server.complete_auth(reject, Err(403));
+        server.complete_auth(reject, Ok(PeerId(78)));
+        let mut denied = Vec::new();
+        while denied.is_empty() {
+            let _ = rejected.poll_client(now, &mut denied, PollBudget::default());
+            tokio::task::yield_now().await;
+        }
+        assert!(matches!(
+            denied.as_slice(),
+            [ClientTransportEvent::Disconnected {
+                reason: DisconnectReason::AuthRejected(403)
+            }]
+        ));
+        ClientTransport::try_send(
+            &mut client,
+            OutboundMessage::reliable_gameplay(vec![3; 128]),
+            now,
+        )
+        .unwrap();
+        ClientTransport::flush(&mut client, now);
+        server
+            .try_send(id, OutboundMessage::reliable_ordered(vec![4; 128]), now)
+            .unwrap();
+        let measured = |sample: reelback_core::TransportTelemetry| {
+            assert!(sample.lanes.iter().all(|l| l.software_retransmits == 0));
+            sample.smoothed_rtt_us.is_some()
+                && sample.jitter_us.is_some()
+                && sample.queue_delay_us.is_some()
+                && sample.packet_loss_ppm.is_some()
+                && sample.estimated_bandwidth_bps.is_some_and(|v| v > 0)
+                && sample.acked_bandwidth_bps.is_some_and(|v| v > 0)
+                && sample.rx_bytes == 128
+        };
+        loop {
+            let _ = server.poll(now, &mut local, PollBudget::default());
+            let _ = client.poll_client(now, &mut remote, PollBudget::default());
+            if measured(server.telemetry(id, now).unwrap())
+                && measured(ClientTransport::telemetry(&client, now).unwrap())
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(local.iter().any(|event| {
+            matches!(event, TransportEvent::Message(m) if m.lane == Lane::ReliableOrderedGameplay)
+        }));
+        assert!(remote.iter().any(|event| matches!(
+            event,
+            ClientTransportEvent::Message {
+                lane: Lane::ReliableOrdered,
+                ..
+            }
+        )));
+        server.disconnect(id, DisconnectReason::LocalClose(1));
+        assert_eq!(server.active_session_count(), 0);
+        ClientTransport::disconnect(&mut client, DisconnectReason::LocalClose(1));
+    };
+    tokio::time::timeout(Duration::from_secs(6), exercise)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn incomplete_ordered_frame_does_not_delay_gameplay_on_separate_quic_stream() {
+    use reelback_webtransport_native::protocol::*;
+    let identity = SelfSignedIdentity::build_dev_lan(["localhost", "127.0.0.1"], 12).unwrap();
+    let mut server = WebTransportServerDriver::bind_concurrent(
+        (Ipv4Addr::LOCALHOST, 0).into(),
+        &identity,
+        WebTransportConfig::default(),
+        |_| Ok(PeerId(1)),
+        &tokio::runtime::Handle::current(),
+    )
+    .unwrap();
+    let cfg = wtransport::ClientConfig::builder()
+        .with_bind_default()
+        .with_server_certificate_hashes([wtransport::tls::Sha256Digest::new(server.cert_sha256())])
+        .build();
+    let endpoint = wtransport::Endpoint::client(cfg).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let conn = endpoint
+            .connect(format!("https://{}", server.local_addr()))
+            .await
+            .unwrap();
+        let (mut ordered, mut ordered_rx) = conn.open_bi().await.unwrap().await.unwrap();
+        ordered.write_all(&[STREAM_ROLE_ORDERED]).await.unwrap();
+        ordered
+            .write_all(&encode_handshake_request(2, 1024, b"").unwrap())
+            .await
+            .unwrap();
+        let (tag, body) = read_stream_frame(&mut ordered_rx, 1024).await.unwrap();
+        assert!(matches!(
+            decode_handshake_response(tag, &body),
+            Ok(WtHandshakeResponse::Accepted { version: 2, .. })
+        ));
+        let (mut gameplay, _rx) = conn.open_bi().await.unwrap().await.unwrap();
+        gameplay.write_all(&[STREAM_ROLE_GAMEPLAY]).await.unwrap();
+        let mut pool = Vec::new();
+        for slot in 0..2 {
+            let (mut stream, recv) = conn.open_bi().await.unwrap().await.unwrap();
+            stream.write_all(&[bulk_role_for_slot(slot)]).await.unwrap();
+            pool.push((stream, recv));
+        }
+        let control = encode_stream_frame(FRAME_TAG_DATA, b"control", 1024).unwrap();
+        let (prefix, rest) = control.split_at(6);
+        ordered.write_all(prefix).await.unwrap();
+        gameplay
+            .write_all(&encode_stream_frame(FRAME_TAG_DATA, b"gameplay", 1024).unwrap())
+            .await
+            .unwrap();
+        for expected in [Lane::ReliableOrderedGameplay, Lane::ReliableOrdered] {
+            let mut events = vec![];
+            loop {
+                let _ = server.poll(Timestamp::ZERO, &mut events, PollBudget::default());
+                if let Some(msg) = events.iter().find_map(|e| {
+                    if let TransportEvent::Message(m) = e {
+                        Some(m)
+                    } else {
+                        None
+                    }
+                }) {
+                    assert_eq!(msg.lane, expected);
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+            if expected == Lane::ReliableOrderedGameplay {
+                ordered.write_all(rest).await.unwrap();
+            }
+        }
+    })
+    .await
+    .unwrap();
+}
