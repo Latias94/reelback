@@ -6,7 +6,7 @@ use baryx_foundation::{error::PhysicsError, id::BodyId};
 use reelback_core::{
     BeforeFrame, CompletedTick, DeterminismDiagnostics, EntityKey, NonDestructiveOutcome,
     NonDestructiveReconcile, PortableCheckpoint, QuarantineTable, ReconcileKinematics,
-    ReconcileThresholds, RollbackBackend, StageDigestEntry,
+    ReconcileThresholds, RollbackBackend, StageDigestEntry, StepContext,
 };
 use verim::fp_guard::DeterministicFpGuard;
 
@@ -20,51 +20,59 @@ use crate::origin::{
     next_host_id,
 };
 
-/// Persistent gameplay state outside the physics world. `Delta` is `Vec2` or `Vec3`.
-pub trait BaryxRollbackExtra<Delta = baryx_foundation::math::Vec3> {
-    /// Host-local reusable snapshot.
+/// Gameplay state included in local snapshots and the deterministic state digest.
+pub trait RollbackState {
+    /// Complete local before-image.
     type Snapshot;
-    /// Only stateless participants may leave the capture slot empty.
+    /// Set to false only for stateless participants with no digest or snapshot data.
     const IS_STATEFUL: bool = true;
-    /// Write a complete snapshot, reusing storage from this host if present.
-    fn capture(&self, slot: &mut Option<Self::Snapshot>) -> Result<(), BaryxError>;
-    /// Restore all state captured by the corresponding snapshot.
-    fn restore(&mut self, snapshot: &Self::Snapshot) -> Result<(), PhysicsError>;
-    /// Deterministic extension digest, or None for stateless behavior.
-    fn digest(&self) -> Option<[u8; 32]>;
-    /// Serialize the portable trailer.
-    fn encode(&self, out: &mut Vec<u8>) -> Result<(), BaryxError>;
-    /// Validate and restore the full portable trailer.
-    fn decode(&mut self, bytes: &[u8]) -> Result<(), BaryxError>;
-    /// Rebase any local coordinates alongside the world.
-    fn on_shift_origin(&mut self, delta: Delta) -> Result<(), PhysicsError>;
+    /// Capture all state needed for replay.
+    fn capture(&self) -> Self::Snapshot;
+    /// Restore a previously captured before-image.
+    fn restore(&mut self, snapshot: &Self::Snapshot);
+    /// Return a deterministic digest covering all gameplay state.
+    fn digest(&self) -> [u8; 32];
+    /// Take reusable storage before a local snapshot is discarded.
+    fn recycle_slot(&mut self, _slot: &mut Option<Self::Snapshot>) {}
 }
-impl<Delta> BaryxRollbackExtra<Delta> for () {
+
+/// Optional codec for the gameplay trailer in a portable checkpoint.
+pub trait PortableState: RollbackState {
+    /// Append the complete trailer.
+    fn encode_portable(&self, out: &mut Vec<u8>) -> Result<(), BaryxError>;
+    /// Validate and restore the complete trailer.
+    fn decode_portable(&mut self, bytes: &[u8]) -> Result<(), BaryxError>;
+}
+
+/// Gameplay state that can rebase local coordinates alongside the world.
+pub trait OriginShiftable<Delta> {
+    /// Apply the displacement after a successful world shift.
+    fn on_shift_origin(&mut self, delta: Delta);
+}
+
+impl RollbackState for () {
     type Snapshot = ();
     const IS_STATEFUL: bool = false;
-    fn capture(&self, slot: &mut Option<()>) -> Result<(), BaryxError> {
-        *slot = None;
+    fn capture(&self) {}
+    fn restore(&mut self, _: &()) {}
+    fn digest(&self) -> [u8; 32] {
+        [0; 32]
+    }
+}
+impl PortableState for () {
+    fn encode_portable(&self, _: &mut Vec<u8>) -> Result<(), BaryxError> {
         Ok(())
     }
-    fn restore(&mut self, _: &()) -> Result<(), PhysicsError> {
-        Ok(())
-    }
-    fn digest(&self) -> Option<[u8; 32]> {
-        None
-    }
-    fn encode(&self, _: &mut Vec<u8>) -> Result<(), BaryxError> {
-        Ok(())
-    }
-    fn decode(&mut self, bytes: &[u8]) -> Result<(), BaryxError> {
+    fn decode_portable(&mut self, bytes: &[u8]) -> Result<(), BaryxError> {
         if bytes.is_empty() {
             Ok(())
         } else {
             Err(BaryxError::MalformedCheckpointFrame)
         }
     }
-    fn on_shift_origin(&mut self, _: Delta) -> Result<(), PhysicsError> {
-        Ok(())
-    }
+}
+impl<Delta> OriginShiftable<Delta> for () {
+    fn on_shift_origin(&mut self, _: Delta) {}
 }
 
 pub(crate) fn run_world_tx<Dim: BaryxDim, T, E: From<PhysicsError>>(
@@ -90,6 +98,8 @@ pub(crate) fn run_world_tx<Dim: BaryxDim, T, E: From<PhysicsError>>(
 pub trait BaryxSimDriver<Dim: BaryxDim, E = ()> {
     /// Deterministic input for one player.
     type Input: Clone + PartialEq;
+    /// Event staged for confirmation by the session.
+    type Effect;
     /// Applies ordered player `inputs` and steps `world` forward by one fixed `dt` tick.
     ///
     /// Executed strictly inside [`DeterministicFpGuard::enter`]. Implementations MUST advance
@@ -97,12 +107,11 @@ pub trait BaryxSimDriver<Dim: BaryxDim, E = ()> {
     /// [`BaryxError::StepIndexMismatch`] otherwise).
     fn step_world(
         &self,
-        world: &mut Dim::World,
-        entities: &BTreeMap<EntityKey, BodyId>,
-        extra: &mut E,
+        step: &mut BaryxStep<'_, Dim, E>,
         frame: BeforeFrame,
         dt: f32,
         inputs: &[Self::Input],
+        ctx: &mut StepContext<'_, Self::Effect>,
     ) -> Result<(), PhysicsError>;
 
     /// Register the solver extension codecs needed by portable checkpoints.
@@ -152,22 +161,59 @@ impl<Dim: BaryxDim, X> BaryxSnapshot<Dim, X> {
     }
 }
 
-/// First-party Tier-3 Baryx physics host adapter for `reelback-core` (ADR-0001, ADR-0005).
-///
-/// [`RollbackBackend::state_digest`] folds the `ExactInternal` physics digest
-/// ([`Self::world_state_digest`]), [`Self::adapter_metadata_digest`] (entity bindings,
-/// quarantine exit ticks, and origin offset/epoch), and any optional [`BaryxRollbackExtra::digest`]
-/// so metadata drift never goes undetected.
-pub struct BaryxHost<
-    Dim: BaryxDim,
-    D: BaryxSimDriver<Dim, E>,
-    E: BaryxRollbackExtra<Dim::ShiftDelta> = (),
-> {
+/// Owning host for applications that keep physics and gameplay together.
+pub struct BaryxHost<Dim: BaryxDim, D, E = ()> {
     pub(crate) world: Dim::World,
-    pub(crate) reserved_parity: Dim::Parity,
+    pub(crate) adapter: BaryxAdapter<Dim>,
     driver: D,
     extra: E,
+}
+
+/// Short-lived backend borrowing independent ECS resources for one or more operations.
+pub struct BaryxBackendRef<'a, Dim: BaryxDim, D, E = ()> {
+    adapter: &'a mut BaryxAdapter<Dim>,
+    world: &'a mut Dim::World,
+    driver: &'a D,
+    extra: &'a mut E,
+}
+
+impl<Dim: BaryxDim, D, E> BaryxBackendRef<'_, Dim, D, E> {
+    /// Apply an authoritative patch to resources at the restored session boundary.
+    pub fn with_reconcile_context<R>(
+        &mut self,
+        run: impl FnOnce(ReconcileContext<'_, Dim, E>) -> R,
+    ) -> R {
+        self.adapter
+            .with_reconcile_context(self.world, self.extra, run)
+    }
+}
+
+/// Simulation view. Entity changes are captured and restored with the world.
+pub struct BaryxStep<'a, Dim: BaryxDim, E = ()> {
+    adapter: &'a mut BaryxAdapter<Dim>,
+    world: &'a mut Dim::World,
+    extra: &'a mut E,
+}
+
+/// Disjoint controller and world borrows with access to origin and reconciliation policy.
+pub struct ReconcileContext<'a, Dim: BaryxDim, E> {
+    /// Live local physics world.
+    pub world: &'a mut Dim::World,
+    /// Gameplay state containing the controllers.
+    pub extra: &'a mut E,
+    /// Shared reconciliation helpers and binding metadata.
+    pub adapter: &'a BaryxAdapter<Dim>,
+    /// Current local frame of reference.
+    pub origin: &'a OriginRegistry,
+    /// Current Baryx correction policy.
+    pub policy: &'a ReconcilePolicy,
+}
+
+/// Persistent adapter metadata and snapshot pool, independent of the live world and gameplay.
+pub struct BaryxAdapter<Dim: BaryxDim> {
+    pub(crate) reserved_parity: Dim::Parity,
     dt: f32,
+    entities_rev: u64,
     host_id: u64,
     meta: Metadata,
     pub(crate) deadbands: Deadbands,
@@ -177,24 +223,14 @@ pub struct BaryxHost<
     recycled_pool: Vec<(Dim::WorldSnapshot, Vec<StageDigestEntry>)>,
 }
 
-impl<Dim: BaryxDim, D: BaryxSimDriver<Dim>> BaryxHost<Dim, D> {
-    /// Creates a new Baryx host wrapping `world` and `driver` at fixed timestep `dt`.
-    pub fn new(world: Dim::World, driver: D, dt: f32) -> Self {
-        Self::with_extra(world, driver, (), dt)
-    }
-}
-impl<Dim: BaryxDim, D: BaryxSimDriver<Dim, E>, E: BaryxRollbackExtra<Dim::ShiftDelta>>
-    BaryxHost<Dim, D, E>
-{
-    /// Attaches a rollback participant to a new host.
+impl<Dim: BaryxDim> BaryxAdapter<Dim> {
+    /// Create a binding registry and snapshot pool for a fixed timestep in seconds.
     #[must_use]
-    pub fn with_extra(world: Dim::World, driver: D, extra: E, dt: f32) -> Self {
+    pub fn new(dt: f32) -> Self {
         Self {
-            world,
             reserved_parity: Dim::Parity::default(),
-            driver,
-            extra,
             dt,
+            entities_rev: 0,
             host_id: next_host_id(),
             meta: Metadata::default(),
             deadbands: Deadbands::default(),
@@ -205,15 +241,54 @@ impl<Dim: BaryxDim, D: BaryxSimDriver<Dim, E>, E: BaryxRollbackExtra<Dim::ShiftD
         }
     }
 
-    /// Access extension state.
-    pub fn extra(&self) -> &E {
-        &self.extra
+    /// Borrow the same live world and gameplay resources on each session call.
+    pub fn bind_backend<'a, D, E>(
+        &'a mut self,
+        world: &'a mut Dim::World,
+        driver: &'a D,
+        extra: &'a mut E,
+    ) -> BaryxBackendRef<'a, Dim, D, E> {
+        BaryxBackendRef {
+            adapter: self,
+            world,
+            driver,
+            extra,
+        }
     }
-    /// Update extension state.
-    pub fn extra_mut(&mut self) -> &mut E {
-        &mut self.extra
+    /// Reconcile a controller inside gameplay state without overlapping world borrows.
+    pub fn with_reconcile_context<E, R>(
+        &self,
+        world: &mut Dim::World,
+        extra: &mut E,
+        run: impl FnOnce(ReconcileContext<'_, Dim, E>) -> R,
+    ) -> R {
+        run(ReconcileContext {
+            world,
+            extra,
+            adapter: self,
+            origin: self.origin(),
+            policy: &self.reconcile_policy,
+        })
+    }
+    /// Adapter-local change counter for ECS binding caches. Compare for equality only.
+    /// Replacing bindings during restore or import invalidates the cache even across branches.
+    /// The counter is excluded from portable data and deterministic digests.
+    pub const fn entities_rev(&self) -> u64 {
+        self.entities_rev
     }
 
+    fn invalidate_bindings(&mut self) {
+        self.entities_rev = self.entities_rev.wrapping_add(1);
+    }
+
+    /// Reverse lookup for a bound physics handle.
+    pub fn reverse_entities(&self) -> &BTreeMap<BodyId, EntityKey> {
+        &self.meta.bindings.reverse
+    }
+    /// Check whether this binding is waiting for final reclamation.
+    pub fn is_quarantined(&self, entity: EntityKey) -> bool {
+        self.quarantine().is_quarantined(entity)
+    }
     /// Hashes ordered entity/body bindings, quarantine exit ticks, and the origin offset and epoch.
     pub fn adapter_metadata_digest(&self) -> [u8; 32] {
         self.meta.digest(Dim::MAGIC)
@@ -221,19 +296,107 @@ impl<Dim: BaryxDim, D: BaryxSimDriver<Dim, E>, E: BaryxRollbackExtra<Dim::ShiftD
 
     /// Computes the raw Baryx `ExactInternal` physics-only digest without adapter metadata
     /// or rollback extension state.
-    pub fn world_state_digest(&self) -> Result<[u8; 32], BaryxError> {
+    pub fn world_state_digest(&self, world: &Dim::World) -> Result<[u8; 32], BaryxError> {
         let _guard = DeterministicFpGuard::enter();
-        Ok(Dim::digest(&self.world)?)
+        Ok(Dim::digest(world)?)
     }
 
     /// Enables or disables `baryx` 6-stage `DeterminismLog` capture.
-    pub fn set_determinism_log_enabled(&mut self, enabled: bool) -> Result<(), BaryxError> {
-        Ok(self.world.set_log(enabled)?)
+    pub fn set_determinism_log_enabled(
+        &mut self,
+        world: &mut Dim::World,
+        enabled: bool,
+    ) -> Result<(), BaryxError> {
+        Ok(world.set_log(enabled)?)
     }
 
     /// Returns the currently active `baryx` non-destructive [`ReconcilePolicy`].
     pub const fn reconcile_policy(&self) -> ReconcilePolicy {
         self.reconcile_policy
+    }
+
+    // Use identical eligibility, deadband, wake and transaction rules for rigid bodies
+    // and registered vehicle chassis. Wheel state participates in the world transaction.
+    pub(crate) fn reconcile_body(
+        &self,
+        world: &mut Dim::World,
+        id: BodyId,
+        target: &ReconcileKinematics,
+        apply: impl FnOnce(
+            &mut Dim::World,
+            crate::engine::Correction<Dim>,
+            ReconcilePolicy,
+        ) -> Result<ReconcileOutcome, PhysicsError>,
+    ) -> Result<NonDestructiveOutcome, BaryxError> {
+        let _guard = DeterministicFpGuard::enter();
+        let body_type = world.body_type(id);
+        // Quarantine & static safety: baryx::reconcile_body_state rejects Static and SET_DISABLED.
+        if !world
+            .is_body_enabled(id)
+            .ok_or(BaryxError::UnknownBody(id))?
+            || self.is_body_quarantined(id)
+            || body_type == Some(BodyType::Static)
+        {
+            return Ok(NonDestructiveOutcome::SkippedDisabledOrStatic);
+        }
+
+        let local_pos = self.meta.origin.global_to_local(target.position);
+        let correction = Dim::correction(world, id, local_pos, target)?;
+        let was_awake = world.is_body_awake(id) == Some(true);
+        let is_dynamic = body_type == Some(BodyType::Dynamic);
+        let sleep_matches = !is_dynamic || was_awake != target.authoritative_sleeping;
+
+        if let Some(outcome) = self.preflight(&correction, sleep_matches) {
+            return Ok(outcome);
+        }
+        let db = &self.deadbands;
+        // Apply small velocities even when an authoritative wake breaks sleep.
+        let mut step_policy = self.reconcile_policy;
+        if is_dynamic && !was_awake && !target.authoritative_sleeping {
+            step_policy.preserve_sleep = false;
+        }
+
+        let result = run_world_tx::<Dim, _, _>(world, self.reserved_parity, |world| {
+            let outcome = apply(world, correction, step_policy)?;
+            // Baryx normalizes again, which can move a rotation across the threshold.
+            db.check_outcome(outcome)?;
+            let sleep_changed =
+                is_dynamic && world.is_body_awake(id) == Some(target.authoritative_sleeping);
+            if sleep_changed {
+                world.set_body_sleeping(id, target.authoritative_sleeping)?;
+            }
+            if matches!(outcome, ReconcileOutcome::Skipped) && !sleep_changed {
+                return Ok(NonDestructiveOutcome::SkippedNoOp);
+            }
+            Dim::sync(world)?;
+            Ok(match outcome {
+                ReconcileOutcome::Teleported => NonDestructiveOutcome::Teleported,
+                _ => NonDestructiveOutcome::ReconciledPreservingWarmStart {
+                    woke_body: !was_awake && world.is_body_awake(id) == Some(true),
+                },
+            })
+        });
+        finish_reconcile(result)
+    }
+
+    pub(crate) fn preflight(
+        &self,
+        c: &crate::engine::Correction<Dim>,
+        sleep_matches: bool,
+    ) -> Option<NonDestructiveOutcome> {
+        let db = &self.deadbands;
+        if sleep_matches
+            && c.pos_sq <= db.pos_sq
+            && c.angle <= db.thresholds.deadband_rot_rad
+            && c.vel_sq <= db.vel_sq
+            && c.ang_vel_sq <= db.ang_vel_sq
+        {
+            return Some(NonDestructiveOutcome::SkippedNoOp);
+        }
+        if db.escalate && !self.reconcile_policy.allows_soft(c.pos_sq, c.angle) {
+            return Some(NonDestructiveOutcome::RequiresHardRollback);
+        }
+        None
     }
 
     /// Export the same Mode B thresholds used by `reconcile_entity`.
@@ -294,26 +457,6 @@ impl<Dim: BaryxDim, D: BaryxSimDriver<Dim, E>, E: BaryxRollbackExtra<Dim::ShiftD
         self.max_envelope_bytes = max_bytes;
     }
 
-    /// Read-only access to the underlying physics world.
-    pub const fn world(&self) -> &Dim::World {
-        &self.world
-    }
-
-    /// Mutable access to the underlying physics world.
-    pub fn world_mut(&mut self) -> &mut Dim::World {
-        &mut self.world
-    }
-
-    /// Read-only access to the gameplay simulation driver.
-    pub const fn driver(&self) -> &D {
-        &self.driver
-    }
-
-    /// Mutable access to the gameplay simulation driver.
-    pub fn driver_mut(&mut self) -> &mut D {
-        &mut self.driver
-    }
-
     /// Read-only access to the `EntityKey -> BodyId` mapping.
     pub fn entities(&self) -> &BTreeMap<EntityKey, BodyId> {
         &self.meta.bindings.entities
@@ -338,41 +481,54 @@ impl<Dim: BaryxDim, D: BaryxSimDriver<Dim, E>, E: BaryxRollbackExtra<Dim::ShiftD
     /// `user_data = entity.network_id.get()` so `ExactInternal` digests match across peers (ADR-0001).
     pub fn create_replicated_body(
         &mut self,
+        world: &mut Dim::World,
         entity: EntityKey,
         desc: Dim::BodyDesc,
     ) -> Result<BodyId, BaryxError> {
         let _guard = DeterministicFpGuard::enter();
         self.meta.ensure_unbound(entity)?;
-        let id = self.world.create(desc, entity.network_id.get())?;
+        let id = world.create(desc, entity.network_id.get())?;
         self.meta.bind(entity, id);
+        self.invalidate_bindings();
         Ok(id)
     }
 
     /// Bind a live body after checking uniqueness and its canonical network ID.
-    pub fn bind_existing_body(&mut self, entity: EntityKey, id: BodyId) -> Result<(), BaryxError> {
-        self.check_live(id)?;
+    pub fn bind_existing_body(
+        &mut self,
+        world: &Dim::World,
+        entity: EntityKey,
+        id: BodyId,
+    ) -> Result<(), BaryxError> {
+        self.check_live(world, id)?;
         self.meta.ensure_unbound(entity)?;
-        self.bind_checked(entity, id)
+        self.bind_checked(world, entity, id)
     }
 
-    fn check_live(&self, id: BodyId) -> Result<(), BaryxError> {
-        if id.is_null() || !self.world.exists(id) {
+    fn check_live(&self, world: &Dim::World, id: BodyId) -> Result<(), BaryxError> {
+        if id.is_null() || !world.exists(id) {
             return Err(BaryxError::UnknownBody(id));
         }
         Ok(())
     }
 
-    fn bind_checked(&mut self, entity: EntityKey, id: BodyId) -> Result<(), BaryxError> {
+    fn bind_checked(
+        &mut self,
+        world: &Dim::World,
+        entity: EntityKey,
+        id: BodyId,
+    ) -> Result<(), BaryxError> {
         if let Some(&owner) = self.meta.bindings.reverse.get(&id)
             && owner != entity
         {
             return Err(BaryxError::DuplicateBody(id));
         }
-        if self.world.body_user_data(id) != Some(entity.network_id.get()) {
+        if world.body_user_data(id) != Some(entity.network_id.get()) {
             return Err(BaryxError::UserDataMismatch);
         }
         if self.body_id(entity) != Some(id) {
             self.meta.bind(entity, id);
+            self.invalidate_bindings();
         }
         Ok(())
     }
@@ -381,18 +537,20 @@ impl<Dim: BaryxDim, D: BaryxSimDriver<Dim, E>, E: BaryxRollbackExtra<Dim::ShiftD
     pub fn unbind_replicated_body(&mut self, entity: EntityKey) -> Result<BodyId, BaryxError> {
         let id = self.meta.active_body(entity)?;
         self.meta.unbind(entity, id);
+        self.invalidate_bindings();
         Ok(id)
     }
 
     /// Replace a non-quarantined binding after validating the new body's identity.
     pub fn rebind_replicated_body(
         &mut self,
+        world: &Dim::World,
         entity: EntityKey,
         new_body: BodyId,
     ) -> Result<BodyId, BaryxError> {
         let old = self.meta.active_body(entity)?;
-        self.check_live(new_body)?;
-        self.bind_checked(entity, new_body)?;
+        self.check_live(world, new_body)?;
+        self.bind_checked(world, entity, new_body)?;
         Ok(old)
     }
 
@@ -401,8 +559,7 @@ impl<Dim: BaryxDim, D: BaryxSimDriver<Dim, E>, E: BaryxRollbackExtra<Dim::ShiftD
         self.entities().get(&entity).copied()
     }
 
-    #[cfg(feature = "vehicle")]
-    pub(crate) fn is_body_quarantined(&self, id: BodyId) -> bool {
+    fn is_body_quarantined(&self, id: BodyId) -> bool {
         self.meta
             .bindings
             .reverse
@@ -414,16 +571,16 @@ impl<Dim: BaryxDim, D: BaryxSimDriver<Dim, E>, E: BaryxRollbackExtra<Dim::ShiftD
     /// rollback-safe quarantine at `exit_tick`, eliminating phantom solid walls on AOI exit (ADR-0005).
     pub fn quarantine_entity(
         &mut self,
+        world: &mut Dim::World,
         entity: EntityKey,
         exit_tick: CompletedTick,
     ) -> Result<(), BaryxError> {
         let _guard = DeterministicFpGuard::enter();
         let id = self.meta.body(entity)?;
-        let enabled = self
-            .world
+        let enabled = world
             .is_body_enabled(id)
             .ok_or(BaryxError::UnknownBody(id))?;
-        self.set_enabled_checked(id, false)?;
+        self.set_enabled_checked(world, id, false)?;
         let visibility = Arc::make_mut(&mut self.meta.visibility);
         if !enabled && !visibility.quarantine.is_quarantined(entity) {
             visibility.previously_disabled.insert(entity);
@@ -433,13 +590,18 @@ impl<Dim: BaryxDim, D: BaryxSimDriver<Dim, E>, E: BaryxRollbackExtra<Dim::ShiftD
     }
 
     /// Restore the original enabled flag. Return false for an already active binding.
-    pub fn reenter_entity(&mut self, entity: EntityKey) -> Result<bool, BaryxError> {
+    pub fn reenter_entity(
+        &mut self,
+        world: &mut Dim::World,
+        entity: EntityKey,
+    ) -> Result<bool, BaryxError> {
         let _guard = DeterministicFpGuard::enter();
         let id = self.meta.body(entity)?;
         if !self.quarantine().is_quarantined(entity) {
             return Ok(false);
         }
         self.set_enabled_checked(
+            world,
             id,
             !self.meta.visibility.previously_disabled.contains(&entity),
         )?;
@@ -448,13 +610,19 @@ impl<Dim: BaryxDim, D: BaryxSimDriver<Dim, E>, E: BaryxRollbackExtra<Dim::ShiftD
         visibility.previously_disabled.remove(&entity);
         Ok(true)
     }
-    fn set_enabled_checked(&mut self, id: BodyId, enabled: bool) -> Result<(), BaryxError> {
-        Dim::set_body_enabled_synced(&mut self.world, self.reserved_parity, id, enabled)
+    fn set_enabled_checked(
+        &mut self,
+        world: &mut Dim::World,
+        id: BodyId,
+        enabled: bool,
+    ) -> Result<(), BaryxError> {
+        Dim::set_body_enabled_synced(world, self.reserved_parity, id, enabled)
     }
 
     /// Destroy eligible bindings atomically after validating all handles.
     pub fn reclaim_quarantined(
         &mut self,
+        world: &mut Dim::World,
         committed: CompletedTick,
     ) -> Result<Vec<EntityKey>, BaryxError> {
         let _guard = DeterministicFpGuard::enter();
@@ -466,10 +634,10 @@ impl<Dim: BaryxDim, D: BaryxSimDriver<Dim, E>, E: BaryxRollbackExtra<Dim::ShiftD
         let mut bodies = Vec::with_capacity(eligible.len());
         for &(entity, _) in &eligible {
             let id = self.meta.body(entity)?;
-            self.check_live(id)?;
+            self.check_live(world, id)?;
             bodies.push(id);
         }
-        run_world_tx::<Dim, _, BaryxError>(&mut self.world, self.reserved_parity, |world| {
+        run_world_tx::<Dim, _, BaryxError>(world, self.reserved_parity, |world| {
             for &id in &bodies {
                 world.destroy_body(id)?;
             }
@@ -483,12 +651,17 @@ impl<Dim: BaryxDim, D: BaryxSimDriver<Dim, E>, E: BaryxRollbackExtra<Dim::ShiftD
             self.meta.unbind(entity, id);
             destroyed.push(entity);
         }
+        self.invalidate_bindings();
         Ok(destroyed)
     }
 
-    /// Applies a single-owner floating-origin shift `delta` to `Dim::World` and rollback extensions
-    /// atomically (capturing a joint backup snapshot so any failure restores pre-shift state).
-    pub fn shift_origin(&mut self, delta: Dim::ShiftDelta) -> Result<u32, BaryxError> {
+    /// Shift the world transactionally, then publish the new origin and rebase gameplay.
+    pub fn shift_origin<E: OriginShiftable<Dim::ShiftDelta>>(
+        &mut self,
+        world: &mut Dim::World,
+        extra: &mut E,
+        delta: Dim::ShiftDelta,
+    ) -> Result<u32, BaryxError> {
         let _guard = DeterministicFpGuard::enter();
         let delta_f64 = Dim::displacement(delta);
         if !delta_f64.iter().all(|x| x.is_finite()) {
@@ -496,255 +669,44 @@ impl<Dim: BaryxDim, D: BaryxSimDriver<Dim, E>, E: BaryxRollbackExtra<Dim::ShiftD
         }
         let next_origin = self.meta.origin.prepare_shift(delta_f64)?;
 
-        self.with_extra_transaction(|world, extra| {
+        run_world_tx::<Dim, _, BaryxError>(world, self.reserved_parity, |world| {
             world.shift_origin(delta)?;
-            extra.on_shift_origin(delta)?;
-            Dim::sync(world)?;
-            Ok(())
+            Ok(Dim::sync(world)?)
         })?;
+        extra.on_shift_origin(delta);
         self.meta.origin = next_origin;
         Ok(next_origin.epoch())
     }
 
-    fn with_extra_transaction(
-        &mut self,
-        run: impl FnOnce(&mut Dim::World, &mut E) -> Result<(), BaryxError>,
-    ) -> Result<(), BaryxError> {
-        let mut before = None;
-        self.capture_extra(&mut before)?;
-        let result = run_world_tx::<Dim, _, _>(&mut self.world, self.reserved_parity, |world| {
-            run(world, &mut self.extra)
-        });
-        if result.is_err()
-            && let Some(snapshot) = before
-        {
-            self.extra
-                .restore(&snapshot)
-                .map_err(|_| BaryxError::RollbackRescueFailed)?;
-        }
-        result.map_err(Into::into)
-    }
-
-    fn constraint_registry(&self) -> Result<Dim::ConstraintRegistry, PhysicsError> {
-        let mut registry = Dim::ConstraintRegistry::default();
-        self.driver
-            .register_custom_constraints(&self.extra, &mut registry)?;
-        Ok(registry)
-    }
-
-    fn capture_extra(&self, slot: &mut Option<E::Snapshot>) -> Result<(), BaryxError> {
-        self.extra.capture(slot)?;
-        if E::IS_STATEFUL && slot.is_none() {
-            return Err(BaryxError::InvalidExtraSnapshot);
-        }
-        Ok(())
-    }
-}
-
-impl<Dim: BaryxDim, D: BaryxSimDriver<Dim, E>, E: BaryxRollbackExtra<Dim::ShiftDelta>>
-    RollbackBackend for BaryxHost<Dim, D, E>
-{
-    type Effect = ();
-    type Snapshot = BaryxSnapshot<Dim, E::Snapshot>;
-    type Input = D::Input;
-    type Error = BaryxError;
-
-    fn tick(&self) -> Result<BeforeFrame, Self::Error> {
-        Ok(BeforeFrame(self.world.step_index()))
-    }
-
-    fn capture(&mut self, slot: &mut Option<Self::Snapshot>) -> Result<(), Self::Error> {
+    fn state_digest<E: RollbackState>(
+        &self,
+        world: &Dim::World,
+        extra: &E,
+    ) -> Result<[u8; 32], BaryxError> {
         let _guard = DeterministicFpGuard::enter();
-        let entry = slot.get_or_insert_with(|| {
-            let (world_snap, cached_stages) = self.recycled_pool.pop().unwrap_or_default();
-            BaryxSnapshot {
-                world_snap,
-                reserved_parity: Dim::Parity::default(),
-                host_id: 0,
-                meta: Metadata {
-                    bindings: self.meta.bindings.clone(),
-                    visibility: self.meta.visibility.clone(),
-                    origin: self.meta.origin,
-                    cached_stages,
-                },
-                extra: None,
-            }
-        });
-        if entry.host_id != self.host_id {
-            entry.extra = None;
-        }
-        // Never publish a mixture of the old world and a partially updated extension.
-        if let Err(error) = self.capture_extra(&mut entry.extra) {
-            self.recycle_slot(slot);
-            return Err(error);
-        }
-        self.world.capture_snapshot(&mut entry.world_snap);
-        entry.reserved_parity = self.reserved_parity;
-        entry.host_id = self.host_id;
-        entry.meta.copy_from(&self.meta);
-        Ok(())
-    }
-
-    fn restore(&mut self, snapshot: &Self::Snapshot) -> Result<(), Self::Error> {
-        let _guard = DeterministicFpGuard::enter();
-        if E::IS_STATEFUL && snapshot.extra.is_none() {
-            return Err(BaryxError::InvalidExtraSnapshot);
-        }
-        self.world.restore_snapshot(&snapshot.world_snap)?;
-        self.reserved_parity = snapshot.reserved_parity;
-        if let Some(extra) = snapshot.extra.as_ref() {
-            self.extra.restore(extra)?;
-        }
-        Dim::sync(&mut self.world)?;
-        self.meta.copy_from(&snapshot.meta);
-        Ok(())
-    }
-
-    fn recycle_slot(&mut self, slot: &mut Option<Self::Snapshot>) {
-        if let Some(mut snap) = slot.take() {
-            self.world.recycle_snapshot(&mut snap.world_snap);
-            // Retain only reusable buffers. A pooled slot must not pin old registries.
-            if self.recycled_pool.len() < MAX_RECYCLED_SNAPSHOT_POOL {
-                snap.meta.cached_stages.clear();
-                self.recycled_pool
-                    .push((snap.world_snap, snap.meta.cached_stages));
-            }
-        }
-    }
-
-    fn step(
-        &mut self,
-        frame: BeforeFrame,
-        inputs: &[Self::Input],
-        _: &mut reelback_core::StepContext<'_, ()>,
-    ) -> Result<(), Self::Error> {
-        let _guard = DeterministicFpGuard::enter();
-        let before = self.world.step_index();
-        verify_step_index(frame.get(), before)?;
-        self.driver.step_world(
-            &mut self.world,
-            &self.meta.bindings.entities,
-            &mut self.extra,
-            frame,
-            self.dt,
-            inputs,
-        )?;
-        verify_step_index(before.wrapping_add(1), self.world.step_index())?;
-        self.world.stages(&mut self.meta.cached_stages);
-        Ok(())
-    }
-
-    fn state_digest(&self) -> Result<[u8; 32], Self::Error> {
-        let _guard = DeterministicFpGuard::enter();
-        let world_digest = Dim::digest(&self.world)?;
-        let meta_digest = self.adapter_metadata_digest();
         Ok(compose_state_digest(
             Dim::DOMAIN,
-            world_digest,
-            meta_digest,
-            self.extra.digest(),
+            Dim::digest(world)?,
+            self.adapter_metadata_digest(),
+            E::IS_STATEFUL.then(|| extra.digest()),
         ))
     }
-}
-
-impl<Dim: BaryxDim, D: BaryxSimDriver<Dim, E>, E: BaryxRollbackExtra<Dim::ShiftDelta>>
-    NonDestructiveReconcile for BaryxHost<Dim, D, E>
-{
-    type Error = BaryxError;
-
-    fn reconcile_entity(
-        &mut self,
-        entity: EntityKey,
-        target: &ReconcileKinematics,
-    ) -> Result<NonDestructiveOutcome, Self::Error> {
-        let _guard = DeterministicFpGuard::enter();
-        let id = self.meta.body(entity)?;
-        let body_type = self.world.body_type(id);
-        // Quarantine & static safety: baryx::reconcile_body_state rejects Static and SET_DISABLED.
-        if !self
-            .world
-            .is_body_enabled(id)
-            .ok_or(BaryxError::UnknownBody(id))?
-            || self.quarantine().is_quarantined(entity)
-            || body_type == Some(BodyType::Static)
-        {
-            return Ok(NonDestructiveOutcome::SkippedDisabledOrStatic);
-        }
-
-        let local_pos = self.meta.origin.global_to_local(target.position);
-        let correction = Dim::correction(&self.world, id, local_pos, target)?;
-        let was_awake = self.world.is_body_awake(id) == Some(true);
-        let is_dynamic = body_type == Some(BodyType::Dynamic);
-        let sleep_matches = !is_dynamic || was_awake != target.authoritative_sleeping;
-
-        // Skip all writes inside the deadband to preserve resting stacks.
-        let db = &self.deadbands;
-        if correction.pos_sq <= db.pos_sq
-            && correction.angle <= db.thresholds.deadband_rot_rad
-            && correction.vel_sq <= db.vel_sq
-            && correction.ang_vel_sq <= db.ang_vel_sq
-            && sleep_matches
-        {
-            return Ok(NonDestructiveOutcome::SkippedNoOp);
-        }
-
-        // Reject hard corrections before taking a transaction snapshot.
-        if db.escalate
-            && !self
-                .reconcile_policy
-                .allows_soft(correction.pos_sq, correction.angle)
-        {
-            return Ok(NonDestructiveOutcome::RequiresHardRollback);
-        }
-
-        // Apply small velocities even when an authoritative wake breaks sleep.
-        let mut step_policy = self.reconcile_policy;
-        if is_dynamic && !was_awake && !target.authoritative_sleeping {
-            step_policy.preserve_sleep = false;
-        }
-
-        let result = run_world_tx::<Dim, _, _>(&mut self.world, self.reserved_parity, |world| {
-            let outcome = world.reconcile(id, correction, step_policy)?;
-            // Baryx normalizes again, which can move a rotation across the threshold.
-            db.check_outcome(outcome)?;
-            let sleep_changed =
-                is_dynamic && world.is_body_awake(id) == Some(target.authoritative_sleeping);
-            if sleep_changed {
-                world.set_body_sleeping(id, target.authoritative_sleeping)?;
-            }
-            if matches!(outcome, ReconcileOutcome::Skipped) && !sleep_changed {
-                return Ok(NonDestructiveOutcome::SkippedNoOp);
-            }
-            Dim::sync(world)?;
-            Ok(match outcome {
-                ReconcileOutcome::Teleported => NonDestructiveOutcome::Teleported,
-                _ => NonDestructiveOutcome::ReconciledPreservingWarmStart {
-                    woke_body: !was_awake && world.is_body_awake(id) == Some(true),
-                },
-            })
-        });
-        finish_reconcile(result)
-    }
-}
-
-impl<Dim: BaryxDim, D: BaryxSimDriver<Dim, E>, E: BaryxRollbackExtra<Dim::ShiftDelta>>
-    PortableCheckpoint for BaryxHost<Dim, D, E>
-{
-    type Error = BaryxError;
-
-    fn encode_checkpoint(&self, out: &mut Vec<u8>) -> Result<BeforeFrame, Self::Error> {
+    fn encode_checkpoint<D: BaryxSimDriver<Dim, E>, E: PortableState>(
+        &self,
+        world: &Dim::World,
+        driver: &D,
+        extra: &E,
+        out: &mut Vec<u8>,
+    ) -> Result<BeforeFrame, BaryxError> {
         let _guard = DeterministicFpGuard::enter();
         validate_bindings(self.entities(), self.quarantine(), |id| {
-            (
-                self.world.is_body_enabled(id),
-                self.world.body_user_data(id),
-            )
+            (world.is_body_enabled(id), world.body_user_data(id))
         })?;
-        let registry = self.constraint_registry()?;
+        let registry = constraint_registry::<Dim, _, _>(driver, extra)?;
         let mut world_bytes = Vec::new();
-        self.world.encode(&mut world_bytes, &registry)?;
+        world.encode(&mut world_bytes, &registry)?;
         let mut extra_bytes = Vec::new();
-        self.extra.encode(&mut extra_bytes)?;
+        extra.encode_portable(&mut extra_bytes)?;
 
         encode_adapter_envelope(
             EnvelopeEncodeInputs {
@@ -759,16 +721,418 @@ impl<Dim: BaryxDim, D: BaryxSimDriver<Dim, E>, E: BaryxRollbackExtra<Dim::ShiftD
             },
             out,
         )?;
+        Ok(BeforeFrame(world.step_index()))
+    }
+}
+
+fn constraint_registry<Dim: BaryxDim, D: BaryxSimDriver<Dim, E>, E>(
+    driver: &D,
+    extra: &E,
+) -> Result<Dim::ConstraintRegistry, PhysicsError> {
+    let mut registry = Dim::ConstraintRegistry::default();
+    driver.register_custom_constraints(extra, &mut registry)?;
+    Ok(registry)
+}
+
+impl<Dim: BaryxDim, D: BaryxSimDriver<Dim>> BaryxHost<Dim, D> {
+    /// Own a local physics world without additional gameplay state.
+    pub fn new(world: Dim::World, driver: D, dt: f32) -> Self {
+        Self::with_extra(world, driver, (), dt)
+    }
+}
+impl<Dim: BaryxDim, D, E> BaryxHost<Dim, D, E> {
+    /// Own the world, simulation driver, and gameplay state.
+    pub fn with_extra(world: Dim::World, driver: D, extra: E, dt: f32) -> Self {
+        Self {
+            world,
+            adapter: BaryxAdapter::new(dt),
+            driver,
+            extra,
+        }
+    }
+    /// Borrow this host through the ECS backend API.
+    pub fn as_backend_ref(&mut self) -> BaryxBackendRef<'_, Dim, D, E> {
+        self.adapter
+            .bind_backend(&mut self.world, &self.driver, &mut self.extra)
+    }
+    /// Access adapter metadata.
+    pub fn adapter(&self) -> &BaryxAdapter<Dim> {
+        &self.adapter
+    }
+    /// Borrow gameplay controllers and the world together for reconciliation.
+    pub fn with_reconcile_context<R>(
+        &mut self,
+        run: impl FnOnce(ReconcileContext<'_, Dim, E>) -> R,
+    ) -> R {
+        self.adapter
+            .with_reconcile_context(&mut self.world, &mut self.extra, run)
+    }
+    /// Rebase local physics and gameplay together.
+    pub fn shift_origin(&mut self, delta: Dim::ShiftDelta) -> Result<u32, BaryxError>
+    where
+        E: OriginShiftable<Dim::ShiftDelta>,
+    {
+        self.adapter
+            .shift_origin(&mut self.world, &mut self.extra, delta)
+    }
+    /// Access extension state.
+    pub fn extra(&self) -> &E {
+        &self.extra
+    }
+    /// Update extension state.
+    pub fn extra_mut(&mut self) -> &mut E {
+        &mut self.extra
+    }
+
+    /// Read-only access to the underlying physics world.
+    pub const fn world(&self) -> &Dim::World {
+        &self.world
+    }
+
+    /// Mutable access to the underlying physics world.
+    pub fn world_mut(&mut self) -> &mut Dim::World {
+        &mut self.world
+    }
+
+    /// Read-only access to the gameplay simulation driver.
+    pub const fn driver(&self) -> &D {
+        &self.driver
+    }
+
+    /// Mutable access to the gameplay simulation driver.
+    pub fn driver_mut(&mut self) -> &mut D {
+        &mut self.driver
+    }
+
+    /// Hashes ordered entity/body bindings, quarantine exit ticks, and the origin offset and epoch.
+    pub fn adapter_metadata_digest(&self) -> [u8; 32] {
+        self.adapter.adapter_metadata_digest()
+    }
+    /// Computes the raw Baryx `ExactInternal` physics-only digest without adapter metadata
+    /// or rollback extension state.
+    pub fn world_state_digest(&self) -> Result<[u8; 32], BaryxError> {
+        self.adapter.world_state_digest(&self.world)
+    }
+    /// Enables or disables `baryx` 6-stage `DeterminismLog` capture.
+    pub fn set_determinism_log_enabled(&mut self, enabled: bool) -> Result<(), BaryxError> {
+        self.adapter
+            .set_determinism_log_enabled(&mut self.world, enabled)
+    }
+    /// Returns the currently active `baryx` non-destructive [`ReconcilePolicy`].
+    pub const fn reconcile_policy(&self) -> ReconcilePolicy {
+        self.adapter.reconcile_policy()
+    }
+    /// Export the same Mode B thresholds used by `reconcile_entity`.
+    pub fn reconcile_thresholds(&self) -> ReconcileThresholds {
+        self.adapter.reconcile_thresholds()
+    }
+    /// Configures `baryx` non-destructive [`ReconcilePolicy`] and Mode B deadband thresholds.
+    ///
+    /// Sets both linear and angular velocity deadbands to `deadband_vel_mps` (use
+    /// [`Self::set_deadband_ang_vel_rad_s`] afterwards if angular deadband should differ).
+    pub fn set_reconcile_policy(
+        &mut self,
+        policy: ReconcilePolicy,
+        deadband_pos_m: f32,
+        deadband_rot_rad: f32,
+        deadband_vel_mps: f32,
+        escalate_teleport_to_hard_rollback: bool,
+    ) -> Result<(), BaryxError> {
+        self.adapter.set_reconcile_policy(
+            policy,
+            deadband_pos_m,
+            deadband_rot_rad,
+            deadband_vel_mps,
+            escalate_teleport_to_hard_rollback,
+        )
+    }
+    /// Overrides the angular velocity deadband (rad/s) independently of linear velocity deadband.
+    pub fn set_deadband_ang_vel_rad_s(&mut self, rad_s: f32) -> Result<(), BaryxError> {
+        self.adapter.set_deadband_ang_vel_rad_s(rad_s)
+    }
+    /// Configures defensive `BinaryLimits` enforced when decoding `BARYXWLD v1` checkpoints.
+    pub fn set_binary_limits(&mut self, limits: BinaryLimits) {
+        self.adapter.set_binary_limits(limits)
+    }
+    /// Limit reassembled checkpoint envelopes in bytes (default 4 MiB).
+    pub fn set_max_checkpoint_envelope_bytes(&mut self, max_bytes: usize) {
+        self.adapter.set_max_checkpoint_envelope_bytes(max_bytes)
+    }
+    /// Read-only access to the `EntityKey -> BodyId` mapping.
+    pub fn entities(&self) -> &BTreeMap<EntityKey, BodyId> {
+        self.adapter.entities()
+    }
+    /// Read-only access to the zero-phantom-wall [`QuarantineTable`].
+    pub fn quarantine(&self) -> &QuarantineTable {
+        self.adapter.quarantine()
+    }
+    /// Read-only access to the single-owner [`OriginRegistry`].
+    pub const fn origin(&self) -> &OriginRegistry {
+        self.adapter.origin()
+    }
+    /// Number of warmed snapshot shells currently cached in the host recycle pool.
+    pub fn recycled_pool_len(&self) -> usize {
+        self.adapter.recycled_pool_len()
+    }
+    /// Creates a body in `Dim::World` while enforcing unique `EntityKey` binding and canonical
+    /// `user_data = entity.network_id.get()` so `ExactInternal` digests match across peers (ADR-0001).
+    pub fn create_replicated_body(
+        &mut self,
+        entity: EntityKey,
+        desc: Dim::BodyDesc,
+    ) -> Result<BodyId, BaryxError> {
+        self.adapter
+            .create_replicated_body(&mut self.world, entity, desc)
+    }
+    /// Bind a live body after checking uniqueness and its canonical network ID.
+    pub fn bind_existing_body(&mut self, entity: EntityKey, id: BodyId) -> Result<(), BaryxError> {
+        self.adapter.bind_existing_body(&self.world, entity, id)
+    }
+    /// Unbind a non-quarantined entity without destroying its physics body.
+    pub fn unbind_replicated_body(&mut self, entity: EntityKey) -> Result<BodyId, BaryxError> {
+        self.adapter.unbind_replicated_body(entity)
+    }
+    /// Replace a non-quarantined binding after validating the new body's identity.
+    pub fn rebind_replicated_body(
+        &mut self,
+        entity: EntityKey,
+        new_body: BodyId,
+    ) -> Result<BodyId, BaryxError> {
+        self.adapter
+            .rebind_replicated_body(&self.world, entity, new_body)
+    }
+    /// Resolves the `BodyId` for `entity`.
+    pub fn body_id(&self, entity: EntityKey) -> Option<BodyId> {
+        self.adapter.body_id(entity)
+    }
+    /// Immediately disables live collision (`set_body_enabled(false)`) and places `entity` into
+    /// rollback-safe quarantine at `exit_tick`, eliminating phantom solid walls on AOI exit (ADR-0005).
+    pub fn quarantine_entity(
+        &mut self,
+        entity: EntityKey,
+        exit_tick: CompletedTick,
+    ) -> Result<(), BaryxError> {
+        self.adapter
+            .quarantine_entity(&mut self.world, entity, exit_tick)
+    }
+    /// Restore the original enabled flag. Return false for an already active binding.
+    pub fn reenter_entity(&mut self, entity: EntityKey) -> Result<bool, BaryxError> {
+        self.adapter.reenter_entity(&mut self.world, entity)
+    }
+    /// Destroy eligible bindings atomically after validating all handles.
+    pub fn reclaim_quarantined(
+        &mut self,
+        committed: CompletedTick,
+    ) -> Result<Vec<EntityKey>, BaryxError> {
+        self.adapter.reclaim_quarantined(&mut self.world, committed)
+    }
+}
+impl<Dim: BaryxDim, E> BaryxStep<'_, Dim, E> {
+    /// Read the local physics world.
+    pub fn world(&self) -> &Dim::World {
+        self.world
+    }
+    /// Mutate the local physics world.
+    pub fn world_mut(&mut self) -> &mut Dim::World {
+        self.world
+    }
+    /// Read gameplay state.
+    pub fn extra(&self) -> &E {
+        self.extra
+    }
+    /// Mutate gameplay state.
+    pub fn extra_mut(&mut self) -> &mut E {
+        self.extra
+    }
+    /// Borrow both independent resources for controller updates.
+    pub fn parts_mut(&mut self) -> (&mut Dim::World, &mut E) {
+        (self.world, self.extra)
+    }
+    /// Borrow the world alongside the ordered bindings for input application.
+    pub fn world_and_entities(&mut self) -> (&mut Dim::World, &BTreeMap<EntityKey, BodyId>) {
+        (self.world, self.adapter.entities())
+    }
+    /// Check quarantine before issuing simulation commands.
+    pub fn is_quarantined(&self, entity: EntityKey) -> bool {
+        self.adapter.is_quarantined(entity)
+    }
+    /// Read-only access to the `EntityKey -> BodyId` mapping.
+    pub fn entities(&self) -> &BTreeMap<EntityKey, BodyId> {
+        self.adapter.entities()
+    }
+    /// Read-only access to the single-owner [`OriginRegistry`].
+    pub const fn origin(&self) -> &OriginRegistry {
+        self.adapter.origin()
+    }
+    /// Creates a body in `Dim::World` while enforcing unique `EntityKey` binding and canonical
+    /// `user_data = entity.network_id.get()` so `ExactInternal` digests match across peers (ADR-0001).
+    pub fn create_replicated_body(
+        &mut self,
+        entity: EntityKey,
+        desc: Dim::BodyDesc,
+    ) -> Result<BodyId, BaryxError> {
+        self.adapter
+            .create_replicated_body(self.world, entity, desc)
+    }
+    /// Bind a live body after checking uniqueness and its canonical network ID.
+    pub fn bind_replicated_body(
+        &mut self,
+        entity: EntityKey,
+        id: BodyId,
+    ) -> Result<(), BaryxError> {
+        self.adapter.bind_existing_body(self.world, entity, id)
+    }
+    /// Unbind a non-quarantined entity without destroying its physics body.
+    pub fn unbind_replicated_body(&mut self, entity: EntityKey) -> Result<BodyId, BaryxError> {
+        self.adapter.unbind_replicated_body(entity)
+    }
+    /// Replace a non-quarantined binding after validating the new body's identity.
+    pub fn rebind_replicated_body(
+        &mut self,
+        entity: EntityKey,
+        new_body: BodyId,
+    ) -> Result<BodyId, BaryxError> {
+        self.adapter
+            .rebind_replicated_body(self.world, entity, new_body)
+    }
+    /// Resolves the `BodyId` for `entity`.
+    pub fn body_id(&self, entity: EntityKey) -> Option<BodyId> {
+        self.adapter.body_id(entity)
+    }
+}
+impl<Dim: BaryxDim, D: BaryxSimDriver<Dim, E>, E: RollbackState> RollbackBackend
+    for BaryxBackendRef<'_, Dim, D, E>
+{
+    type Effect = D::Effect;
+    type Snapshot = BaryxSnapshot<Dim, E::Snapshot>;
+    type Input = D::Input;
+    type Error = BaryxError;
+
+    fn tick(&self) -> Result<BeforeFrame, Self::Error> {
         Ok(BeforeFrame(self.world.step_index()))
     }
 
+    fn capture(&mut self, slot: &mut Option<Self::Snapshot>) -> Result<(), Self::Error> {
+        let _guard = DeterministicFpGuard::enter();
+        let entry = slot.get_or_insert_with(|| {
+            let (world_snap, cached_stages) = self.adapter.recycled_pool.pop().unwrap_or_default();
+            BaryxSnapshot {
+                world_snap,
+                reserved_parity: Dim::Parity::default(),
+                host_id: 0,
+                meta: Metadata {
+                    bindings: self.adapter.meta.bindings.clone(),
+                    visibility: self.adapter.meta.visibility.clone(),
+                    origin: self.adapter.meta.origin,
+                    cached_stages,
+                },
+                extra: None,
+            }
+        });
+        if entry.host_id == self.adapter.host_id && entry.extra.is_some() {
+            self.extra.recycle_slot(&mut entry.extra);
+        }
+        entry.extra = E::IS_STATEFUL.then(|| self.extra.capture());
+        self.world.capture_snapshot(&mut entry.world_snap);
+        entry.reserved_parity = self.adapter.reserved_parity;
+        entry.host_id = self.adapter.host_id;
+        entry.meta.copy_from(&self.adapter.meta);
+        Ok(())
+    }
+
+    fn restore(&mut self, snapshot: &Self::Snapshot) -> Result<(), Self::Error> {
+        let _guard = DeterministicFpGuard::enter();
+        if E::IS_STATEFUL && snapshot.extra.is_none() {
+            return Err(BaryxError::InvalidExtraSnapshot);
+        }
+        self.world.restore_snapshot(&snapshot.world_snap)?;
+        self.adapter.reserved_parity = snapshot.reserved_parity;
+        if let Some(extra) = snapshot.extra.as_ref() {
+            self.extra.restore(extra);
+        }
+        Dim::sync(self.world)?;
+        if !Arc::ptr_eq(&self.adapter.meta.bindings, &snapshot.meta.bindings) {
+            self.adapter.invalidate_bindings();
+        }
+        self.adapter.meta.copy_from(&snapshot.meta);
+        Ok(())
+    }
+
+    fn recycle_slot(&mut self, slot: &mut Option<Self::Snapshot>) {
+        if let Some(mut snap) = slot.take() {
+            if snap.host_id == self.adapter.host_id && snap.extra.is_some() {
+                self.extra.recycle_slot(&mut snap.extra);
+            }
+            self.world.recycle_snapshot(&mut snap.world_snap);
+            // Retain only reusable buffers. A pooled slot must not pin old registries.
+            if self.adapter.recycled_pool.len() < MAX_RECYCLED_SNAPSHOT_POOL {
+                snap.meta.cached_stages.clear();
+                self.adapter
+                    .recycled_pool
+                    .push((snap.world_snap, snap.meta.cached_stages));
+            }
+        }
+    }
+
+    fn step(
+        &mut self,
+        frame: BeforeFrame,
+        inputs: &[Self::Input],
+        ctx: &mut StepContext<'_, Self::Effect>,
+    ) -> Result<(), Self::Error> {
+        let _guard = DeterministicFpGuard::enter();
+        let before = self.world.step_index();
+        verify_step_index(frame.get(), before)?;
+        let dt = self.adapter.dt;
+        let mut step = BaryxStep {
+            adapter: self.adapter,
+            world: self.world,
+            extra: self.extra,
+        };
+        self.driver.step_world(&mut step, frame, dt, inputs, ctx)?;
+        verify_step_index(before.wrapping_add(1), self.world.step_index())?;
+        self.world.stages(&mut self.adapter.meta.cached_stages);
+        Ok(())
+    }
+
+    fn state_digest(&self) -> Result<[u8; 32], Self::Error> {
+        self.adapter.state_digest(self.world, self.extra)
+    }
+}
+impl<Dim: BaryxDim, D: BaryxSimDriver<Dim, E>, E: RollbackState> NonDestructiveReconcile
+    for BaryxBackendRef<'_, Dim, D, E>
+{
+    type Error = BaryxError;
+
+    fn reconcile_entity(
+        &mut self,
+        entity: EntityKey,
+        target: &ReconcileKinematics,
+    ) -> Result<NonDestructiveOutcome, Self::Error> {
+        let id = self.adapter.meta.body(entity)?;
+        self.adapter
+            .reconcile_body(self.world, id, target, |world, correction, policy| {
+                world.reconcile(id, correction, policy)
+            })
+    }
+}
+
+impl<Dim: BaryxDim, D: BaryxSimDriver<Dim, E>, E: PortableState> PortableCheckpoint
+    for BaryxBackendRef<'_, Dim, D, E>
+{
+    type Error = BaryxError;
+    fn encode_checkpoint(&self, out: &mut Vec<u8>) -> Result<BeforeFrame, Self::Error> {
+        self.adapter
+            .encode_checkpoint(self.world, self.driver, self.extra, out)
+    }
     fn decode_checkpoint(&mut self, bytes: &[u8]) -> Result<BeforeFrame, Self::Error> {
         let _guard = DeterministicFpGuard::enter();
-        let decoded = decode_adapter_envelope(Dim::MAGIC, bytes, self.max_envelope_bytes)?;
-        let registry = self.constraint_registry()?;
-        let limits = self.binary_limits;
-        let parity = self.reserved_parity;
-        self.with_extra_transaction(|world, extra| {
+        let decoded = decode_adapter_envelope(Dim::MAGIC, bytes, self.adapter.max_envelope_bytes)?;
+        let registry = constraint_registry::<Dim, _, _>(self.driver, self.extra)?;
+        let limits = self.adapter.binary_limits;
+        let parity = self.adapter.reserved_parity;
+        let mut before = E::IS_STATEFUL.then(|| self.extra.capture());
+        let result = run_world_tx::<Dim, _, BaryxError>(self.world, parity, |world| {
             world.decode(decoded.world_bytes, &registry, limits)?;
             validate_bindings(&decoded.entities, &decoded.quarantine, |id| {
                 (world.is_body_enabled(id), world.body_user_data(id))
@@ -776,20 +1140,30 @@ impl<Dim: BaryxDim, D: BaryxSimDriver<Dim, E>, E: BaryxRollbackExtra<Dim::ShiftD
             .map_err(|_| BaryxError::MalformedCheckpointFrame)?;
             Dim::sync(world)?;
             Dim::validate_checkpoint_capacity(world, parity)?;
-            extra.decode(decoded.extra_bytes)?;
+            self.extra.decode_portable(decoded.extra_bytes)?;
             Ok(())
-        })?;
-        self.meta.commit_decoded_envelope(decoded);
-        self.world.stages(&mut self.meta.cached_stages);
+        });
+        if result.is_err()
+            && let Some(snapshot) = before.as_ref()
+        {
+            self.extra.restore(snapshot);
+        }
+        if before.is_some() {
+            self.extra.recycle_slot(&mut before);
+        }
+        result?;
+        self.adapter.meta.commit_decoded_envelope(decoded);
+        self.adapter.invalidate_bindings();
+        self.world.stages(&mut self.adapter.meta.cached_stages);
         Ok(BeforeFrame(self.world.step_index()))
     }
 }
 
-impl<Dim: BaryxDim, D: BaryxSimDriver<Dim, E>, E: BaryxRollbackExtra<Dim::ShiftDelta>>
-    DeterminismDiagnostics for BaryxHost<Dim, D, E>
+impl<Dim: BaryxDim, D: BaryxSimDriver<Dim, E>, E: RollbackState> DeterminismDiagnostics
+    for BaryxBackendRef<'_, Dim, D, E>
 {
     fn stage_digests(&self) -> &[StageDigestEntry] {
-        &self.meta.cached_stages
+        &self.adapter.meta.cached_stages
     }
 
     fn parity_digest(&self) -> [u8; 32] {
@@ -797,72 +1171,74 @@ impl<Dim: BaryxDim, D: BaryxSimDriver<Dim, E>, E: BaryxRollbackExtra<Dim::ShiftD
     }
 }
 
-// Stable Rust lacks implementable trait aliases. Preserve the short impl syntax
-// while generic hosts depend only on BaryxSimDriver<Dim, E>.
-macro_rules! driver_alias {
-    ($name:ident,$dim:ty,$world:ty,$registry:ty) => {
-        /// Dimension-specific shorthand for implementing `BaryxSimDriver`.
-        pub trait $name<E = ()> {
-            /// Deterministic input for one player.
-            type Input: Clone + PartialEq;
-            /// Advance exactly one tick with the ordered player inputs.
-            fn step_world(
-                &self,
-                world: &mut $world,
-                entities: &BTreeMap<EntityKey, BodyId>,
-                extra: &mut E,
-                frame: BeforeFrame,
-                dt: f32,
-                inputs: &[Self::Input],
-            ) -> Result<(), PhysicsError>;
-            /// Register codecs used for portable checkpoints.
-            fn register_custom_constraints(
-                &self,
-                _extra: &E,
-                _registry: &mut $registry,
-            ) -> Result<(), PhysicsError> {
-                Ok(())
-            }
-        }
-        impl<T: $name<E>, E> BaryxSimDriver<$dim, E> for T {
-            type Input = T::Input;
-            fn step_world(
-                &self,
-                world: &mut $world,
-                entities: &BTreeMap<EntityKey, BodyId>,
-                extra: &mut E,
-                frame: BeforeFrame,
-                dt: f32,
-                inputs: &[Self::Input],
-            ) -> Result<(), PhysicsError> {
-                $name::step_world(self, world, entities, extra, frame, dt, inputs)
-            }
-            fn register_custom_constraints(
-                &self,
-                extra: &E,
-                registry: &mut $registry,
-            ) -> Result<(), PhysicsError> {
-                $name::register_custom_constraints(self, extra, registry)
-            }
-        }
-    };
-}
-#[cfg(feature = "2d")]
-driver_alias!(
-    BaryxSimDriver2d,
-    crate::Dim2d,
-    baryx_2d::World2d,
-    baryx_2d::CustomConstraintRegistry2d
-);
-#[cfg(feature = "3d")]
-driver_alias!(
-    BaryxSimDriver3d,
-    crate::Dim3d,
-    baryx_3d::World3d,
-    baryx_3d::CustomConstraintRegistry3d
-);
+impl<Dim: BaryxDim, D: BaryxSimDriver<Dim, E>, E: RollbackState> DeterminismDiagnostics
+    for BaryxHost<Dim, D, E>
+{
+    fn stage_digests(&self) -> &[StageDigestEntry] {
+        &self.adapter.meta.cached_stages
+    }
 
-#[cfg(any(feature = "character", feature = "vehicle"))]
+    fn parity_digest(&self) -> [u8; 32] {
+        verim_parity_digest()
+    }
+}
+
+impl<Dim: BaryxDim, D: BaryxSimDriver<Dim, E>, E: RollbackState> RollbackBackend
+    for BaryxHost<Dim, D, E>
+{
+    type Effect = D::Effect;
+    type Input = D::Input;
+    type Snapshot = BaryxSnapshot<Dim, E::Snapshot>;
+    type Error = BaryxError;
+    fn tick(&self) -> Result<BeforeFrame, Self::Error> {
+        Ok(BeforeFrame(self.world.step_index()))
+    }
+    fn capture(&mut self, slot: &mut Option<Self::Snapshot>) -> Result<(), Self::Error> {
+        self.as_backend_ref().capture(slot)
+    }
+    fn restore(&mut self, snapshot: &Self::Snapshot) -> Result<(), Self::Error> {
+        self.as_backend_ref().restore(snapshot)
+    }
+    fn recycle_slot(&mut self, slot: &mut Option<Self::Snapshot>) {
+        self.as_backend_ref().recycle_slot(slot)
+    }
+    fn step(
+        &mut self,
+        frame: BeforeFrame,
+        inputs: &[Self::Input],
+        ctx: &mut StepContext<'_, Self::Effect>,
+    ) -> Result<(), Self::Error> {
+        self.as_backend_ref().step(frame, inputs, ctx)
+    }
+    fn state_digest(&self) -> Result<[u8; 32], Self::Error> {
+        self.adapter.state_digest(&self.world, &self.extra)
+    }
+}
+impl<Dim: BaryxDim, D: BaryxSimDriver<Dim, E>, E: RollbackState> NonDestructiveReconcile
+    for BaryxHost<Dim, D, E>
+{
+    type Error = BaryxError;
+    fn reconcile_entity(
+        &mut self,
+        entity: EntityKey,
+        target: &ReconcileKinematics,
+    ) -> Result<NonDestructiveOutcome, Self::Error> {
+        self.as_backend_ref().reconcile_entity(entity, target)
+    }
+}
+impl<Dim: BaryxDim, D: BaryxSimDriver<Dim, E>, E: PortableState> PortableCheckpoint
+    for BaryxHost<Dim, D, E>
+{
+    type Error = BaryxError;
+    fn encode_checkpoint(&self, out: &mut Vec<u8>) -> Result<BeforeFrame, Self::Error> {
+        self.adapter
+            .encode_checkpoint(&self.world, &self.driver, &self.extra, out)
+    }
+    fn decode_checkpoint(&mut self, bytes: &[u8]) -> Result<BeforeFrame, Self::Error> {
+        self.as_backend_ref().decode_checkpoint(bytes)
+    }
+}
+#[cfg(feature = "character")]
 pub(crate) fn map_reconcile_outcome(
     outcome: ReconcileOutcome,
     woke_body: bool,

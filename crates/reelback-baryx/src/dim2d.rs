@@ -15,7 +15,10 @@ pub struct Dim2d;
 pub type BaryxHost2d<D, E = ()> = BaryxHost<Dim2d, D, E>;
 /// 2D rollback snapshot.
 pub type BaryxSnapshot2d<X = ()> = BaryxSnapshot<Dim2d, X>;
-pub use crate::host::BaryxSimDriver2d;
+/// Adapter for independently owned resources.
+pub type BaryxAdapter2d = crate::BaryxAdapter<Dim2d>;
+/// Temporary session backend for independently owned resources.
+pub type BaryxBackendRef2d<'a, D, E = ()> = crate::BaryxBackendRef<'a, Dim2d, D, E>;
 impl BaryxDim for Dim2d {
     type World = World2d;
     type WorldSnapshot = World2dSnapshot;
@@ -56,53 +59,63 @@ impl Hooks<Dim2d> for Dim2d {
     fn correction(
         world: &World2d,
         id: BodyId,
-        [x, y, _]: [f64; 3],
+        local: [f64; 3],
         target: &ReconcileKinematics,
     ) -> Result<Correction<Self>, BaryxError> {
-        let pos = Vec2::new(x as f32, y as f32);
-        let [vx, vy, _] = target.linear_velocity;
-        let linear = Vec2::new(vx, vy);
-        let [_, _, angular] = target.angular_velocity;
-        let [qx, qy, qz, qw] = target.rotation;
-        if !pos.is_finite()
-            || !linear.is_finite()
-            || !angular.is_finite()
-            || !target.rotation.iter().all(|v| v.is_finite())
-            || qx.abs() > 1e-4
-            || qy.abs() > 1e-4
-        {
-            return Err(BaryxError::InvalidKinematics);
-        }
-        let (z, w) = (f64::from(qz), f64::from(qw));
-        let norm = verim::math::sqrt_f64(z * z + w * w);
-        if norm < 1e-4 {
-            return Err(BaryxError::InvalidKinematics);
-        }
-        let (z, w) = ((z / norm) as f32, (w / norm) as f32);
-        let q = Rot2 {
-            cos: w * w - z * z,
-            sin: 2. * w * z,
-        }
-        .normalize();
         let cur = world
             .body_transform(id)
             .ok_or(BaryxError::UnknownBody(id))?;
         let (lv, av) = world.body_velocity(id).ok_or(BaryxError::UnknownBody(id))?;
-        let dx = f64::from(pos.x) - f64::from(cur.p.x);
-        let dy = f64::from(pos.y) - f64::from(cur.p.y);
-        let rel = cur.q.inv_mul(q);
-        let dw = angular - av;
-        Ok(Correction {
-            pose: Transform2 { p: pos, q },
-            linear,
-            angular,
-            pos_sq: dx * dx + dy * dy,
-            angle: verim::math::atan2(rel.sin, rel.cos).abs(),
-            vel_sq: (linear - lv).length_squared(),
-            ang_vel_sq: dw * dw,
-        })
+        correction(cur, lv, av, local, target)
     }
 }
+fn correction(
+    cur: Transform2,
+    lv: Vec2,
+    av: f32,
+    [x, y, _]: [f64; 3],
+    target: &ReconcileKinematics,
+) -> Result<Correction<Dim2d>, BaryxError> {
+    let pos = Vec2::new(x as f32, y as f32);
+    let [vx, vy, _] = target.linear_velocity;
+    let linear = Vec2::new(vx, vy);
+    let [_, _, angular] = target.angular_velocity;
+    let [qx, qy, qz, qw] = target.rotation;
+    if !pos.is_finite()
+        || !linear.is_finite()
+        || !angular.is_finite()
+        || !target.rotation.iter().all(|v| v.is_finite())
+        || qx.abs() > 1e-4
+        || qy.abs() > 1e-4
+    {
+        return Err(BaryxError::InvalidKinematics);
+    }
+    let (z, w) = (f64::from(qz), f64::from(qw));
+    let norm = verim::math::sqrt_f64(z * z + w * w);
+    if norm < 1e-4 {
+        return Err(BaryxError::InvalidKinematics);
+    }
+    let (z, w) = ((z / norm) as f32, (w / norm) as f32);
+    let q = Rot2 {
+        cos: w * w - z * z,
+        sin: 2. * w * z,
+    }
+    .normalize();
+    let dx = f64::from(pos.x) - f64::from(cur.p.x);
+    let dy = f64::from(pos.y) - f64::from(cur.p.y);
+    let rel = cur.q.inv_mul(q);
+    let dw = angular - av;
+    Ok(Correction {
+        pose: Transform2 { p: pos, q },
+        linear,
+        angular,
+        pos_sq: dx * dx + dy * dy,
+        angle: verim::math::atan2(rel.sin, rel.cos).abs(),
+        vel_sq: (linear - lv).length_squared(),
+        ang_vel_sq: dw * dw,
+    })
+}
+
 /// Helper wrapping `baryx_character::CharacterVirtual2d::reconcile_state` into `NonDestructiveOutcome`.
 #[cfg(feature = "character")]
 pub fn reconcile_character_2d(
@@ -128,4 +141,60 @@ pub fn reconcile_character_2d_with_rotation(
     let _guard = DeterministicFpGuard::enter();
     let outcome = character.reconcile_state_with_rotation(position, rotation, velocity, policy)?;
     Ok(map_reconcile_outcome(outcome, false))
+}
+
+#[cfg(feature = "character")]
+impl<D, E> BaryxHost2d<D, E> {
+    /// Reconcile a virtual character using a global target and the host policy.
+    pub fn reconcile_character(
+        &self,
+        character: &mut baryx_character::CharacterVirtual2d,
+        target: &ReconcileKinematics,
+    ) -> Result<NonDestructiveOutcome, BaryxError> {
+        self.adapter.reconcile_character(character, target)
+    }
+}
+#[cfg(feature = "character")]
+impl BaryxAdapter2d {
+    /// Correct global position, orientation and linear velocity. Virtual characters
+    /// have no angular velocity or sleep state.
+    pub fn reconcile_character(
+        &self,
+        character: &mut baryx_character::CharacterVirtual2d,
+        target: &ReconcileKinematics,
+    ) -> Result<NonDestructiveOutcome, BaryxError> {
+        let _guard = DeterministicFpGuard::enter();
+        let mut c = correction(
+            Transform2 {
+                p: character.position(),
+                q: character.rotation(),
+            },
+            character.linear_velocity(),
+            0.,
+            self.origin().global_to_local(target.position),
+            target,
+        )?;
+        c.ang_vel_sq = 0.;
+        if let Some(outcome) = self.preflight(&c, true) {
+            return Ok(outcome);
+        }
+        // A second normalization in Baryx can cross the angular snap threshold.
+        let mut backup = alloc::vec::Vec::new();
+        if self.deadbands.escalate {
+            character.capture_state(&mut backup);
+        }
+        let outcome = character.reconcile_state_with_rotation(
+            c.pose.p,
+            c.pose.q,
+            c.linear,
+            self.reconcile_policy(),
+        )?;
+        if self.deadbands.check_outcome(outcome).is_err() {
+            character
+                .restore_state(&backup)
+                .map_err(|_| BaryxError::RollbackRescueFailed)?;
+            return Ok(NonDestructiveOutcome::RequiresHardRollback);
+        }
+        Ok(map_reconcile_outcome(outcome, false))
+    }
 }

@@ -1,10 +1,12 @@
+#[cfg(any(feature = "character", feature = "vehicle"))]
+use crate::NonDestructiveOutcome;
 #[cfg(feature = "character")]
 use crate::engine::ReconcilePolicy;
 use crate::engine::{Correction, Hooks};
-use crate::{BaryxCapacityParity, BaryxRollbackExtra, BaryxSimDriver, host::run_world_tx};
+#[cfg(feature = "character")]
+use crate::host::map_reconcile_outcome;
+use crate::{BaryxCapacityParity, host::run_world_tx};
 use crate::{BaryxDim, BaryxError, BaryxHost, BaryxSnapshot, ReconcileKinematics};
-#[cfg(any(feature = "character", feature = "vehicle"))]
-use crate::{NonDestructiveOutcome, host::map_reconcile_outcome};
 use baryx_3d::{
     BodyDesc3d, BodyId, BodyPose3d, BodyType, CustomConstraintRegistry3d, DigestMode, PhysicsError,
     Quat, Vec3, World3d, World3dSnapshot,
@@ -17,7 +19,10 @@ pub struct Dim3d;
 pub type BaryxHost3d<D, E = ()> = BaryxHost<Dim3d, D, E>;
 /// 3D rollback snapshot.
 pub type BaryxSnapshot3d<X = ()> = BaryxSnapshot<Dim3d, X>;
-pub use crate::host::BaryxSimDriver3d;
+/// Adapter for independently owned resources.
+pub type BaryxAdapter3d = crate::BaryxAdapter<Dim3d>;
+/// Temporary session backend for independently owned resources.
+pub type BaryxBackendRef3d<'a, D, E = ()> = crate::BaryxBackendRef<'a, Dim3d, D, E>;
 impl BaryxDim for Dim3d {
     type World = World3d;
     type WorldSnapshot = World3dSnapshot;
@@ -85,56 +90,65 @@ impl Hooks<Dim3d> for Dim3d {
     fn correction(
         world: &World3d,
         id: BodyId,
-        [x, y, z]: [f64; 3],
+        local: [f64; 3],
         target: &ReconcileKinematics,
     ) -> Result<Correction<Self>, BaryxError> {
-        let pos = Vec3::new(x as f32, y as f32, z as f32);
-        let [vx, vy, vz] = target.linear_velocity;
-        let linear = Vec3::new(vx, vy, vz);
-        let [ax, ay, az] = target.angular_velocity;
-        let angular = Vec3::new(ax, ay, az);
-        let [x, y, z, w] = target.rotation.map(f64::from);
-        let q_len_sq = x * x + y * y + z * z + w * w;
-        if !pos.is_finite()
-            || !linear.is_finite()
-            || !angular.is_finite()
-            || !q_len_sq.is_finite()
-            || q_len_sq < 1e-8
-        {
-            return Err(BaryxError::InvalidKinematics);
-        }
-        // Keep Baryx's exact rounding at soft/teleport boundaries. Scale only
-        // inputs whose f32 dot product might overflow (including rounding margin).
-        let [x, y, z, w] = if q_len_sq > f64::from(f32::MAX) * 0.5 {
-            let len = verim::math::sqrt_f64(q_len_sq);
-            [x, y, z, w].map(|v| (v / len) as f32)
-        } else {
-            target.rotation
-        };
-        let q = Quat::from_xyzw(x, y, z, w).normalize();
         let cur = world
             .body_transform(id)
             .ok_or(BaryxError::UnknownBody(id))?;
         let (lv, av) = world.body_velocity(id).ok_or(BaryxError::UnknownBody(id))?;
-        let dx = f64::from(pos.x) - f64::from(cur.p.x);
-        let dy = f64::from(pos.y) - f64::from(cur.p.y);
-        let dz = f64::from(pos.z) - f64::from(cur.p.z);
-        let angle = if q == cur.q {
-            0.
-        } else {
-            let r = cur.q.inv_mul(q);
-            2. * verim::math::atan2(Vec3::new(r.x, r.y, r.z).length(), r.w.abs())
-        };
-        Ok(Correction {
-            pose: BodyPose3d::new(pos, q),
-            linear,
-            angular,
-            pos_sq: dx * dx + dy * dy + dz * dz,
-            angle,
-            vel_sq: (linear - lv).length_squared(),
-            ang_vel_sq: (angular - av).length_squared(),
-        })
+        correction(cur, lv, av, local, target)
     }
+}
+fn correction(
+    cur: BodyPose3d<Vec3>,
+    lv: Vec3,
+    av: Vec3,
+    [x, y, z]: [f64; 3],
+    target: &ReconcileKinematics,
+) -> Result<Correction<Dim3d>, BaryxError> {
+    let pos = Vec3::new(x as f32, y as f32, z as f32);
+    let [vx, vy, vz] = target.linear_velocity;
+    let linear = Vec3::new(vx, vy, vz);
+    let [ax, ay, az] = target.angular_velocity;
+    let angular = Vec3::new(ax, ay, az);
+    let [x, y, z, w] = target.rotation.map(f64::from);
+    let q_len_sq = x * x + y * y + z * z + w * w;
+    if !pos.is_finite()
+        || !linear.is_finite()
+        || !angular.is_finite()
+        || !q_len_sq.is_finite()
+        || q_len_sq < 1e-8
+    {
+        return Err(BaryxError::InvalidKinematics);
+    }
+    // Keep Baryx's exact rounding at soft/teleport boundaries. Scale only
+    // inputs whose f32 dot product might overflow (including rounding margin).
+    let [x, y, z, w] = if q_len_sq > f64::from(f32::MAX) * 0.5 {
+        let len = verim::math::sqrt_f64(q_len_sq);
+        [x, y, z, w].map(|v| (v / len) as f32)
+    } else {
+        target.rotation
+    };
+    let q = Quat::from_xyzw(x, y, z, w).normalize();
+    let dx = f64::from(pos.x) - f64::from(cur.p.x);
+    let dy = f64::from(pos.y) - f64::from(cur.p.y);
+    let dz = f64::from(pos.z) - f64::from(cur.p.z);
+    let angle = if q == cur.q {
+        0.
+    } else {
+        let r = cur.q.inv_mul(q);
+        2. * verim::math::atan2(Vec3::new(r.x, r.y, r.z).length(), r.w.abs())
+    };
+    Ok(Correction {
+        pose: BodyPose3d::new(pos, q),
+        linear,
+        angular,
+        pos_sq: dx * dx + dy * dy + dz * dz,
+        angle,
+        vel_sq: (linear - lv).length_squared(),
+        ang_vel_sq: (angular - av).length_squared(),
+    })
 }
 
 // A checkpoint may precede its first collision pass. Query the published BVH
@@ -192,58 +206,52 @@ fn validate_awake_pairs(world: &World3d, mut remaining: usize) -> Result<(), Phy
     result
 }
 
-impl<D: BaryxSimDriver<Dim3d, E>, E: BaryxRollbackExtra<Vec3>> BaryxHost3d<D, E> {
+impl<D, E> BaryxHost3d<D, E> {
     /// Set a local hard budget retained across portable checkpoint imports.
     pub fn reserve_capacity_parity(
         &mut self,
         parity: BaryxCapacityParity,
     ) -> Result<(), BaryxError> {
-        let _guard = DeterministicFpGuard::enter();
-        Dim3d::reserve(&mut self.world, Some(parity))?;
-        self.reserved_parity = Some(parity);
-        Ok(())
+        self.adapter
+            .reserve_capacity_parity(&mut self.world, parity)
     }
-    /// Correct a registered chassis and wheels using [`Self::reconcile_policy`].
-    /// Supply `pose` in local-origin `Vec3` coordinates. After an origin shift,
-    /// convert global positions to the current local origin before calling.
-    /// Vehicle corrections bypass entity deadband thresholds. The host's
-    /// teleport escalation policy still applies.
+    /// Correct a registered chassis and wheels using global position in meters.
     #[cfg(feature = "vehicle")]
     pub fn reconcile_vehicle(
         &mut self,
         vehicle: &mut baryx_vehicle::VehicleController3d,
-        pose: BodyPose3d<Vec3>,
-        lin_vel: Vec3,
-        ang_vel: Vec3,
+        target: &ReconcileKinematics,
         wheels: &[baryx_vehicle::WheelCorrection3d],
     ) -> Result<NonDestructiveOutcome, BaryxError> {
+        self.adapter
+            .reconcile_vehicle(&mut self.world, vehicle, target, wheels)
+    }
+}
+impl BaryxAdapter3d {
+    /// Reserve a local rollback budget for the bound world.
+    pub fn reserve_capacity_parity(
+        &mut self,
+        world: &mut World3d,
+        parity: BaryxCapacityParity,
+    ) -> Result<(), BaryxError> {
         let _guard = DeterministicFpGuard::enter();
-        let chassis = vehicle.chassis();
-        if !self
-            .world
-            .is_body_enabled(chassis)
-            .ok_or(BaryxError::UnknownBody(chassis))?
-            || self.world.body_type(chassis) == Some(BodyType::Static)
-            || self.is_body_quarantined(chassis)
-        {
-            return Ok(NonDestructiveOutcome::SkippedDisabledOrStatic);
-        }
-        let policy = self.reconcile_policy();
-        let result = run_world_tx::<Dim3d, _, _>(&mut self.world, self.reserved_parity, |world| {
-            let was_awake = world.is_body_awake(chassis) == Some(true);
-            let outcome = vehicle.reconcile_state(world, pose, lin_vel, ang_vel, wheels, policy)?;
-            // Registered wheels are a world extension, so abort restores both
-            // the controller's shared frame and its chassis.
-            self.deadbands.check_outcome(outcome)?;
-            if !matches!(outcome, baryx_3d::ReconcileOutcome::Skipped) {
-                world.sync_queries()?;
-            }
-            Ok(map_reconcile_outcome(
-                outcome,
-                !was_awake && world.is_body_awake(chassis) == Some(true),
-            ))
-        });
-        crate::metadata::finish_reconcile(result)
+        Dim3d::reserve(world, Some(parity))?;
+        self.reserved_parity = Some(parity);
+        Ok(())
+    }
+    /// Apply global chassis kinematics and wheel samples as one transaction.
+    /// The chassis deadband gates the whole correction, including wheel changes.
+    #[cfg(feature = "vehicle")]
+    pub fn reconcile_vehicle(
+        &self,
+        world: &mut World3d,
+        vehicle: &mut baryx_vehicle::VehicleController3d,
+        target: &ReconcileKinematics,
+        wheels: &[baryx_vehicle::WheelCorrection3d],
+    ) -> Result<NonDestructiveOutcome, BaryxError> {
+        self.reconcile_body(world, vehicle.chassis(), target, |world, c, policy| {
+            vehicle.reconcile_state(world, c.pose, c.linear, c.angular, wheels, policy)
+        })
     }
 }
 /// Helper wrapping `baryx_character::CharacterVirtual3d::reconcile_state` into `NonDestructiveOutcome`.
@@ -271,4 +279,57 @@ pub fn reconcile_character_3d_with_rotation(
     let _guard = DeterministicFpGuard::enter();
     let outcome = character.reconcile_state_with_rotation(position, rotation, velocity, policy)?;
     Ok(map_reconcile_outcome(outcome, false))
+}
+
+#[cfg(feature = "character")]
+impl<D, E> BaryxHost3d<D, E> {
+    /// Reconcile a virtual character using a global target and the host policy.
+    pub fn reconcile_character(
+        &self,
+        character: &mut baryx_character::CharacterVirtual3d,
+        target: &ReconcileKinematics,
+    ) -> Result<NonDestructiveOutcome, BaryxError> {
+        self.adapter.reconcile_character(character, target)
+    }
+}
+#[cfg(feature = "character")]
+impl BaryxAdapter3d {
+    /// Correct global position, orientation and linear velocity. Virtual characters
+    /// have no angular velocity or sleep state.
+    pub fn reconcile_character(
+        &self,
+        character: &mut baryx_character::CharacterVirtual3d,
+        target: &ReconcileKinematics,
+    ) -> Result<NonDestructiveOutcome, BaryxError> {
+        let _guard = DeterministicFpGuard::enter();
+        let mut c = correction(
+            BodyPose3d::new(character.position(), character.rotation()),
+            character.linear_velocity(),
+            Vec3::ZERO,
+            self.origin().global_to_local(target.position),
+            target,
+        )?;
+        c.ang_vel_sq = 0.;
+        if let Some(outcome) = self.preflight(&c, true) {
+            return Ok(outcome);
+        }
+        // A second normalization in Baryx can cross the angular snap threshold.
+        let mut backup = alloc::vec::Vec::new();
+        if self.deadbands.escalate {
+            character.capture_state(&mut backup);
+        }
+        let outcome = character.reconcile_state_with_rotation(
+            c.pose.p,
+            c.pose.q,
+            c.linear,
+            self.reconcile_policy(),
+        )?;
+        if self.deadbands.check_outcome(outcome).is_err() {
+            character
+                .restore_state(&backup)
+                .map_err(|_| BaryxError::RollbackRescueFailed)?;
+            return Ok(NonDestructiveOutcome::RequiresHardRollback);
+        }
+        Ok(map_reconcile_outcome(outcome, false))
+    }
 }

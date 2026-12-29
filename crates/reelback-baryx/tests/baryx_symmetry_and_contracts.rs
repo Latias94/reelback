@@ -8,7 +8,6 @@
 
 #[cfg(feature = "2d")]
 mod symmetry_2d {
-    use std::collections::BTreeMap;
 
     use baryx_2d::{BodyDesc2d, BodyId, PhysicsError, ReconcilePolicy, Vec2, World2d};
     use reelback_baryx::reelback_core::{
@@ -16,7 +15,7 @@ mod symmetry_2d {
         RepeatLastInputPredictor, RollbackAbortReason, RollbackConfig, classify_reconcile_zone,
     };
     use reelback_baryx::{
-        BaryxError, BaryxHost2d, BaryxSimDriver2d, BeforeFrame, CompletedTick, EntityKey,
+        BaryxError, BaryxHost2d, BaryxSimDriver, BeforeFrame, CompletedTick, Dim2d, EntityKey,
         NetworkEntityId, NonDestructiveOutcome, NonDestructiveReconcile, ReconcileKinematics,
         ReconcileSample, ReconcileThresholds, ReconcileZone, RollbackBackend,
     };
@@ -32,18 +31,19 @@ mod symmetry_2d {
         behavior: StepBehavior,
     }
 
-    impl BaryxSimDriver2d for ConfigurableDriver2d {
+    impl BaryxSimDriver<Dim2d> for ConfigurableDriver2d {
         type Input = u8;
 
+        type Effect = ();
         fn step_world(
             &self,
-            world: &mut World2d,
-            _entities: &BTreeMap<EntityKey, BodyId>,
-            _extra: &mut (),
+            step: &mut reelback_baryx::BaryxStep<'_, Dim2d>,
             _frame: BeforeFrame,
             dt: f32,
             _inputs: &[Self::Input],
+            _: &mut reelback_baryx::StepContext<'_, ()>,
         ) -> Result<(), PhysicsError> {
+            let world = step.world_mut();
             match self.behavior {
                 StepBehavior::Normal => world.step_default(dt),
                 StepBehavior::SkipStep => Ok(()),
@@ -452,7 +452,6 @@ mod symmetry_2d {
 
 #[cfg(feature = "3d")]
 mod symmetry_3d {
-    use std::collections::BTreeMap;
 
     use baryx_3d::{BodyDesc3d, BodyId, PhysicsError, ReconcilePolicy, Vec3, World3d};
     use reelback_baryx::reelback_core::{
@@ -460,7 +459,7 @@ mod symmetry_3d {
         RepeatLastInputPredictor, RollbackAbortReason, RollbackConfig, classify_reconcile_zone,
     };
     use reelback_baryx::{
-        BaryxError, BaryxHost3d, BaryxSimDriver3d, BeforeFrame, CompletedTick, EntityKey,
+        BaryxError, BaryxHost3d, BaryxSimDriver, BeforeFrame, CompletedTick, Dim3d, EntityKey,
         NetworkEntityId, NonDestructiveOutcome, NonDestructiveReconcile, ReconcileKinematics,
         ReconcileSample, ReconcileThresholds, ReconcileZone, RollbackBackend,
     };
@@ -476,18 +475,19 @@ mod symmetry_3d {
         behavior: StepBehavior,
     }
 
-    impl BaryxSimDriver3d for ConfigurableDriver3d {
+    impl BaryxSimDriver<Dim3d> for ConfigurableDriver3d {
         type Input = u8;
 
+        type Effect = ();
         fn step_world(
             &self,
-            world: &mut World3d,
-            _entities: &BTreeMap<EntityKey, BodyId>,
-            _extra: &mut (),
+            step: &mut reelback_baryx::BaryxStep<'_, Dim3d>,
             _frame: BeforeFrame,
             dt: f32,
             _inputs: &[Self::Input],
+            _: &mut reelback_baryx::StepContext<'_, ()>,
         ) -> Result<(), PhysicsError> {
+            let world = step.world_mut();
             match self.behavior {
                 StepBehavior::Normal => world.step(dt),
                 StepBehavior::SkipStep => Ok(()),

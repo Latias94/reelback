@@ -12,7 +12,7 @@ use alloc::{boxed::Box, collections::VecDeque};
 use baryx_foundation::bvh::{Bvh4BuildScratch3d, Bvh4Leaf3d, Bvh4Tree3d, CollisionFilter, Ray3d};
 use baryx_foundation::math::{Aabb3, Vec3};
 use baryx_foundation::simd::SimdMode;
-use reelback_core::{CompletedTick, EntityKey, LagCompBackend, LagCompHit, LagCompQuery};
+use reelback_core::{CompletedTick, EntityKey, LagCompBackend, LagCompHit, LagCompQuery, PeerId};
 
 /// Safe single-precision rebasing radius (`16 km`) around `rebase_origin_f64`.
 ///
@@ -24,11 +24,24 @@ const SAFE_F32_REBASE_SPAN_M: f64 = 16_384.0;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DuplicateVolume(pub EntityKey, pub u32);
 
+/// Exact shape fitted inside a part's interpolated historical bounds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LagCompShape {
+    /// Full axis-aligned box, used by default.
+    Aabb,
+    /// Inscribed sphere (circle for planar queries).
+    Sphere,
+    /// Vertical capsule with the largest radius that fits the bounds.
+    CapsuleY,
+}
+
 /// One historical hitbox or dynamic occluder bounding volume recorded at a server tick.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct LagCompVolume3d {
     /// Global entity identity.
     pub entity: EntityKey,
+    /// Owning peer, excluded from its own shots.
+    pub owner: Option<PeerId>,
     /// Per-entity sub-volume identifier (e.g. head=0, torso=1, limb=2) so multi-part hitboxes
     /// pair accurately across `[T, T+1]` instead of overwriting each other.
     pub volume_id: u32,
@@ -69,6 +82,7 @@ struct CachedBvh {
 #[derive(Debug, Clone, Copy)]
 struct SweptVolumePair {
     entity: EntityKey,
+    owner: Option<PeerId>,
     volume_id: u32,
     p0: [f64; 3],
     p1: [f64; 3],
@@ -169,6 +183,19 @@ impl LagCompRing3d {
         self.frames.is_empty()
     }
 
+    /// Drop all history and cached trees, retaining the tick configuration.
+    pub fn clear(&mut self) {
+        self.frames.clear();
+    }
+    /// Earliest retained server tick.
+    pub fn oldest_tick(&self) -> Option<CompletedTick> {
+        self.frames.front().map(|f| f.tick)
+    }
+    /// Most recent retained server tick.
+    pub fn latest_tick(&self) -> Option<CompletedTick> {
+        self.frames.back().map(|f| f.tick)
+    }
+
     fn ensure_bvh(&mut self, tick: CompletedTick, swept: bool) -> Option<&CachedBvh> {
         let idx = self.frames.binary_search_by_key(&tick, |f| f.tick).ok()?;
         let frame = self.frames.get(idx)?;
@@ -243,6 +270,7 @@ impl LagCompRing3d {
                 .unwrap_or(v0);
             let pair = SweptVolumePair {
                 entity: v0.entity,
+                owner: v0.owner,
                 volume_id: v0.volume_id,
                 p0: v0.center_f64,
                 p1: v1.center_f64,
@@ -285,7 +313,9 @@ impl LagCompRing3d {
         max_distance: f64,
         alpha: f64,
         pair: SweptVolumePair,
-    ) -> Option<f64> {
+        shape: LagCompShape,
+        planar: bool,
+    ) -> Option<(f64, [f32; 3])> {
         let center = [
             pair.p0[0] + (pair.p1[0] - pair.p0[0]) * alpha,
             pair.p0[1] + (pair.p1[1] - pair.p0[1]) * alpha,
@@ -296,12 +326,61 @@ impl LagCompRing3d {
             f64::from(pair.h0[1]) + (f64::from(pair.h1[1]) - f64::from(pair.h0[1])) * alpha,
             f64::from(pair.h0[2]) + (f64::from(pair.h1[2]) - f64::from(pair.h0[2])) * alpha,
         ];
-        ray_aabb_intersect_f64(origin_f64, norm_dir, max_distance, center, half_extents)
+        if shape == LagCompShape::Aabb {
+            return ray_aabb_intersect_f64(
+                origin_f64,
+                norm_dir,
+                max_distance,
+                center,
+                half_extents,
+            );
+        }
+        let [hx, hy, hz] = half_extents;
+        let xy = if hx < hy { hx } else { hy };
+        let radius = if !planar && hz < xy { hz } else { xy };
+        let segment = if shape == LagCompShape::CapsuleY {
+            hy - radius
+        } else {
+            0.
+        };
+        ray_capsule_y(origin_f64, norm_dir, max_distance, center, radius, segment)
     }
 }
 
 impl LagCompBackend for LagCompRing3d {
     fn query_swept_ray(&mut self, query: &LagCompQuery) -> Option<LagCompHit> {
+        self.query_ray_filtered(query, |_, _, _| true)
+    }
+}
+impl LagCompRing3d {
+    /// Filter candidates by entity, volume ID and occlusion flag after excluding the shooter.
+    /// Ownership is sampled at the base tick. Predicates should be independent of visit order.
+    pub fn query_ray_filtered(
+        &mut self,
+        query: &LagCompQuery,
+        mut predicate: impl FnMut(EntityKey, u32, bool) -> bool,
+    ) -> Option<LagCompHit> {
+        self.query_ray_with_shapes(query, |key, id, wall| {
+            predicate(key, id, wall).then_some(LagCompShape::Aabb)
+        })
+    }
+
+    /// Select exact geometry per part. Return None to exclude the part.
+    /// The selection uses the same shooter filter, rewind cap and cached swept bounds.
+    pub fn query_ray_with_shapes(
+        &mut self,
+        query: &LagCompQuery,
+        select: impl FnMut(EntityKey, u32, bool) -> Option<LagCompShape>,
+    ) -> Option<LagCompHit> {
+        self.query(query, false, select)
+    }
+
+    fn query(
+        &mut self,
+        query: &LagCompQuery,
+        planar: bool,
+        mut select: impl FnMut(EntityKey, u32, bool) -> Option<LagCompShape>,
+    ) -> Option<LagCompHit> {
         if !query.ray.origin_f64.iter().all(|v| v.is_finite())
             || !query.ray.dir_f64.iter().all(|v| v.is_finite())
             || !query.ray.max_distance.is_finite()
@@ -349,16 +428,24 @@ impl LagCompBackend for LagCompRing3d {
         let alpha = f64::from(norm_alpha) * 0.001;
         let cached = self.ensure_bvh(norm_tick, norm_alpha != 0)?;
         let mut best_f64 = None;
-        let mut evaluate = |pair| {
-            let t = Self::eval_pair_f64(
+        let mut normal = [0.; 3];
+        let mut evaluate = |pair: SweptVolumePair| {
+            if pair.owner == Some(query.shooter) {
+                return None;
+            }
+            let shape = select(pair.entity, pair.volume_id, pair.is_occluder)?;
+            let (t, face) = Self::eval_pair_f64(
                 query.ray.origin_f64,
                 norm_dir,
                 query.ray.max_distance,
                 alpha,
                 pair,
+                shape,
+                planar,
             )?;
             if is_better_hit(t, pair, best_f64) {
                 best_f64 = Some((t, pair));
+                normal = face;
             }
             Some(t)
         };
@@ -388,11 +475,11 @@ impl LagCompBackend for LagCompRing3d {
             volume_id: pair.volume_id,
             distance,
             hit_position: [
-                query.ray.origin_f64[0] + dir[0] * distance,
-                query.ray.origin_f64[1] + dir[1] * distance,
-                query.ray.origin_f64[2] + dir[2] * distance,
+                query.ray.origin_f64[0] + norm_dir[0] * distance,
+                query.ray.origin_f64[1] + norm_dir[1] * distance,
+                query.ray.origin_f64[2] + norm_dir[2] * distance,
             ],
-            hit_normal: [0.0; 3],
+            hit_normal: normal,
             is_occluder: pair.is_occluder,
             rewind_tick: norm_tick,
             alpha_permille: norm_alpha,
@@ -420,25 +507,104 @@ fn is_better_hit(
     (!pair.is_occluder, pair.entity, pair.volume_id) < (!bp.is_occluder, bp.entity, bp.volume_id)
 }
 
+// Solve in the part's local frame. Projecting onto the ray avoids subtracting
+// two squared world distances when a long shot grazes a small target.
+fn ray_capsule_y(
+    [ox, oy, oz]: [f64; 3],
+    [dx, dy, dz]: [f64; 3],
+    max_t: f64,
+    [cx, cy, cz]: [f64; 3],
+    radius: f64,
+    segment: f64,
+) -> Option<(f64, [f32; 3])> {
+    if radius <= 0. || !segment.is_finite() || segment < 0. {
+        return None;
+    }
+    let (x, y, z) = (ox - cx, oy - cy, oz - cz);
+    let radial_y = |h: f64| h - h.clamp(-segment, segment);
+    let length_sq = |a: f64, b: f64, c: f64| a * a + b * b + c * c;
+    let r2 = radius * radius;
+    let start_sq = length_sq(x, radial_y(y), z);
+    if start_sq == r2 {
+        return Some((0., [x, radial_y(y), z].map(|v| (v / radius) as f32)));
+    }
+    if start_sq < r2 {
+        return Some((0., [0.; 3]));
+    }
+    let mut best = None;
+    // The lateral surface is an infinite cylinder clipped to the segment.
+    // Both end spheres are contained in the capsule, so the first entry wins.
+    let mut consider = |offset_y: f64, velocity_y: f64, side: bool| {
+        let speed_sq = length_sq(dx, velocity_y, dz);
+        if speed_sq == 0. {
+            return;
+        }
+        let closest = -(x * dx + offset_y * velocity_y + z * dz) / speed_sq;
+        let gap = r2
+            - length_sq(
+                x + closest * dx,
+                offset_y + closest * velocity_y,
+                z + closest * dz,
+            );
+        if gap < 0. {
+            return;
+        }
+        let t = closest - verim::math::sqrt_f64(gap / speed_sq);
+        if t.is_finite()
+            && t >= 0.
+            && t <= max_t
+            && (!side || (y + t * dy).abs() <= segment)
+            && best.is_none_or(|old| t < old)
+        {
+            best = Some(t);
+        }
+    };
+    consider(y - segment, dy, false);
+    if segment > 0. {
+        consider(y + segment, dy, false);
+        consider(0., 0., true);
+    }
+    let t = best?;
+    let (a, b, c) = (x + t * dx, radial_y(y + t * dy), z + t * dz);
+    let len = verim::math::sqrt_f64(length_sq(a, b, c));
+    if !len.is_finite() || len == 0. {
+        return None;
+    }
+    Some((t, [a, b, c].map(|v| (v / len) as f32)))
+}
+
 fn ray_aabb_intersect_f64(
     origin: [f64; 3],
     dir: [f64; 3],
     max_t: f64,
     center: [f64; 3],
     half_extents: [f64; 3],
-) -> Option<f64> {
+) -> Option<(f64, [f32; 3])> {
     let mut t_min = 0.0f64;
     let mut t_max = max_t;
-    for (o, d, c, h) in [
+    // Inside hits retain distance zero and have no unique entry face.
+    let mut normal = [0.; 3];
+    let mut boundary = [0.; 3];
+    for ((o, d, c, h), axis) in [
         (origin[0], dir[0], center[0], half_extents[0]),
         (origin[1], dir[1], center[1], half_extents[1]),
         (origin[2], dir[2], center[2], half_extents[2]),
-    ] {
+    ]
+    .into_iter()
+    .zip([[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]])
+    {
         if !o.is_finite() || !d.is_finite() || !c.is_finite() || !h.is_finite() || h < 0.0 {
             return None;
         }
         let lo = c - h;
         let hi = c + h;
+        if h > 0. && boundary == [0.; 3] {
+            if o == lo {
+                boundary = axis.map(|v| -v);
+            } else if o == hi {
+                boundary = axis;
+            }
+        }
         if d.abs() <= 1e-20 {
             if o < lo || o > hi {
                 return None;
@@ -450,7 +616,8 @@ fn ray_aabb_intersect_f64(
             if t0 > t1 {
                 core::mem::swap(&mut t0, &mut t1);
             }
-            if t0 > t_min {
+            if t0 > t_min || (t0 == t_min && normal == [0.; 3]) {
+                normal = if d > 0. { axis.map(|v| -v) } else { axis };
                 t_min = t0;
             }
             if t1 < t_max {
@@ -462,7 +629,7 @@ fn ray_aabb_intersect_f64(
         }
     }
     if t_min.is_finite() && t_min >= 0.0 && t_min <= max_t {
-        Some(t_min)
+        Some((t_min, if normal == [0.; 3] { boundary } else { normal }))
     } else {
         None
     }
@@ -505,7 +672,7 @@ impl CachedBvh {
         // Subtracting the rebase origin can round an exact global endpoint outside
         // the local cube. Clip against the same padded envelope as its leaves.
         let span = SAFE_F32_REBASE_SPAN_M + f64::from(BVH_PAD);
-        let entry = ray_aabb_intersect_f64(local, dir, max, [0.; 3], [span; 3])?;
+        let (entry, _) = ray_aabb_intersect_f64(local, dir, max, [0.; 3], [span; 3])?;
         let [x, y, z] = local;
         let [dx, dy, dz] = dir;
         let remaining = max - entry;
@@ -526,3 +693,117 @@ impl CachedBvh {
 #[cfg(test)]
 #[path = "../tests/support/lag_comp.rs"]
 mod tests;
+
+#[cfg(feature = "2d")]
+/// One historical hitbox or dynamic occluder bounding volume recorded at a server tick.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LagCompVolume2d {
+    /// Global entity identity.
+    pub entity: EntityKey,
+    /// Owning peer, excluded from its own shots.
+    pub owner: Option<PeerId>,
+    /// Per-entity sub-volume identifier (e.g. head=0, torso=1, limb=2) so multi-part hitboxes
+    /// pair accurately across `[T, T+1]` instead of overwriting each other.
+    pub volume_id: u32,
+    /// World-space center in double precision (supports 100 km open worlds).
+    pub center_f64: [f64; 2],
+    /// Conservative non-negative half-extents `[hx, hy]` in meters.
+    pub half_extents: [f32; 2],
+    /// True if this volume is a dynamic occluder (door, moving platform, vehicle hull) rather than a damage hitbox.
+    pub is_occluder: bool,
+}
+
+/// Planar history using zero-thickness boxes in the same BVH and exact f64 refinement.
+/// Rays must lie in the XY plane with zero Z origin and direction.
+#[cfg(feature = "2d")]
+pub struct LagCompRing2d(LagCompRing3d);
+#[cfg(feature = "2d")]
+impl LagCompRing2d {
+    /// Retain at least two ticks at a default interval of 16 ms.
+    #[must_use]
+    pub fn new(max_frames: usize) -> Self {
+        Self(LagCompRing3d::new(max_frames))
+    }
+    /// Set the server tick duration in milliseconds.
+    #[must_use]
+    pub fn with_tick_duration_ms(self, ms: u16) -> Self {
+        Self(self.0.with_tick_duration_ms(ms))
+    }
+    /// Set the exact server tick rate without rounding to whole milliseconds.
+    #[must_use]
+    pub fn with_tick_rate_hz(self, hz: u32) -> Self {
+        Self(self.0.with_tick_rate_hz(hz))
+    }
+    /// Record a tick, rejecting duplicate identities before changing history.
+    pub fn try_push_frame(
+        &mut self,
+        tick: CompletedTick,
+        volumes: Vec<LagCompVolume2d>,
+    ) -> Result<(), DuplicateVolume> {
+        self.0.try_push_frame(
+            tick,
+            volumes
+                .into_iter()
+                .map(|v| {
+                    let [x, y] = v.center_f64;
+                    let [hx, hy] = v.half_extents;
+                    LagCompVolume3d {
+                        entity: v.entity,
+                        owner: v.owner,
+                        volume_id: v.volume_id,
+                        center_f64: [x, y, 0.],
+                        half_extents: [hx, hy, 0.],
+                        is_occluder: v.is_occluder,
+                    }
+                })
+                .collect(),
+        )
+    }
+    /// Number of retained ticks.
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+    /// True if no ticks are retained.
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+    /// Drop all history and cached trees.
+    pub fn clear(&mut self) {
+        self.0.clear()
+    }
+    /// Earliest retained tick.
+    pub fn oldest_tick(&self) -> Option<CompletedTick> {
+        self.0.oldest_tick()
+    }
+    /// Most recent retained tick.
+    pub fn latest_tick(&self) -> Option<CompletedTick> {
+        self.0.latest_tick()
+    }
+    /// Apply a per-part filter after excluding the shooter.
+    pub fn query_ray_filtered(
+        &mut self,
+        query: &LagCompQuery,
+        mut predicate: impl FnMut(EntityKey, u32, bool) -> bool,
+    ) -> Option<LagCompHit> {
+        self.query_ray_with_shapes(query, |key, id, wall| {
+            predicate(key, id, wall).then_some(LagCompShape::Aabb)
+        })
+    }
+    /// Select a rectangle, circle or vertical capsule per part. Return None to exclude it.
+    pub fn query_ray_with_shapes(
+        &mut self,
+        query: &LagCompQuery,
+        select: impl FnMut(EntityKey, u32, bool) -> Option<LagCompShape>,
+    ) -> Option<LagCompHit> {
+        if query.ray.origin_f64[2] != 0. || query.ray.dir_f64[2] != 0. {
+            return None;
+        }
+        self.0.query(query, true, select)
+    }
+}
+#[cfg(feature = "2d")]
+impl LagCompBackend for LagCompRing2d {
+    fn query_swept_ray(&mut self, query: &LagCompQuery) -> Option<LagCompHit> {
+        self.query_ray_filtered(query, |_, _, _| true)
+    }
+}

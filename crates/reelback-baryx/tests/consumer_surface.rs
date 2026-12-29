@@ -1,18 +1,16 @@
 //! External-consumer compile & re-export surface gate (`BARYX-01`).
 //!
 //! Deliberately imports ONLY `reelback_baryx` (never `reelback_core` directly!) to guarantee
-//! downstream physics host crates can implement `BaryxSimDriver2d/3d` and drive `BaryxHost2d/3d`
+//! downstream physics host crates can implement `BaryxSimDriver` and drive `BaryxHost2d/3d`
 //! without adding a separate `reelback-core` dependency.
 
 #[cfg(feature = "3d")]
 #[test]
 fn consumer_3d_uses_only_reelback_baryx_reexports() {
-    use std::collections::BTreeMap;
-
-    use baryx_3d::{BodyDesc3d, BodyId, PhysicsError, Vec3, World3d};
+    use baryx_3d::{BodyDesc3d, PhysicsError, Vec3, World3d};
     use reelback_baryx::reelback_core::{PeerId, classify_reconcile_zone};
     use reelback_baryx::{
-        BaryxHost3d, BaryxSimDriver3d, BeforeFrame, CompletedTick, DeterminismDiagnostics,
+        BaryxHost3d, BaryxSimDriver, BeforeFrame, CompletedTick, DeterminismDiagnostics, Dim3d,
         EntityKey, LagCompBackend, LagCompQuery, LagCompRay, LagCompRing3d, NetworkEntityId,
         NonDestructiveOutcome, NonDestructiveReconcile, PortableCheckpoint, ReconcileKinematics,
         ReconcileSample, ReconcileZone, RollbackBackend,
@@ -20,18 +18,19 @@ fn consumer_3d_uses_only_reelback_baryx_reexports() {
 
     // Stateless drivers need no rollback extension implementation.
     struct MinimalDriver3d;
-    impl BaryxSimDriver3d for MinimalDriver3d {
+    impl BaryxSimDriver<Dim3d> for MinimalDriver3d {
         type Input = u8;
 
+        type Effect = ();
         fn step_world(
             &self,
-            world: &mut World3d,
-            _entities: &BTreeMap<EntityKey, BodyId>,
-            _extra: &mut (),
+            step: &mut reelback_baryx::BaryxStep<'_, Dim3d>,
             _frame: BeforeFrame,
             dt: f32,
             _inputs: &[Self::Input],
+            _: &mut reelback_baryx::StepContext<'_, ()>,
         ) -> Result<(), PhysicsError> {
+            let world = step.world_mut();
             world.step(dt)
         }
     }
@@ -113,29 +112,28 @@ fn consumer_3d_uses_only_reelback_baryx_reexports() {
 #[cfg(feature = "2d")]
 #[test]
 fn consumer_2d_uses_only_reelback_baryx_reexports() {
-    use std::collections::BTreeMap;
-
-    use baryx_2d::{BodyDesc2d, BodyId, PhysicsError, Vec2, World2d};
+    use baryx_2d::{BodyDesc2d, PhysicsError, Vec2, World2d};
     use reelback_baryx::reelback_core::classify_reconcile_zone;
     use reelback_baryx::{
-        BaryxHost2d, BaryxSimDriver2d, BeforeFrame, DeterminismDiagnostics, EntityKey,
+        BaryxHost2d, BaryxSimDriver, BeforeFrame, DeterminismDiagnostics, Dim2d, EntityKey,
         NetworkEntityId, NonDestructiveOutcome, NonDestructiveReconcile, PortableCheckpoint,
         ReconcileKinematics, ReconcileSample, ReconcileZone, RollbackBackend,
     };
 
     struct MinimalDriver2d;
-    impl BaryxSimDriver2d for MinimalDriver2d {
+    impl BaryxSimDriver<Dim2d> for MinimalDriver2d {
         type Input = u8;
 
+        type Effect = ();
         fn step_world(
             &self,
-            world: &mut World2d,
-            _entities: &BTreeMap<EntityKey, BodyId>,
-            _extra: &mut (),
+            step: &mut reelback_baryx::BaryxStep<'_, Dim2d>,
             _frame: BeforeFrame,
             dt: f32,
             _inputs: &[Self::Input],
+            _: &mut reelback_baryx::StepContext<'_, ()>,
         ) -> Result<(), PhysicsError> {
+            let world = step.world_mut();
             world.step_default(dt)
         }
     }
@@ -202,19 +200,19 @@ fn consumer_2d_uses_only_reelback_baryx_reexports() {
 #[cfg(any(feature = "2d", feature = "3d"))]
 #[test]
 fn generic_driver_can_be_implemented_without_a_dimension_shorthand() {
-    use baryx_foundation::{error::PhysicsError, id::BodyId};
-    use reelback_baryx::{BaryxDim, BaryxSimDriver, BeforeFrame, EntityKey};
+    use baryx_foundation::error::PhysicsError;
+    use reelback_baryx::{BaryxDim, BaryxSimDriver, BeforeFrame};
     struct Driver;
     impl<D: BaryxDim> BaryxSimDriver<D> for Driver {
         type Input = ();
+        type Effect = ();
         fn step_world(
             &self,
-            _: &mut D::World,
-            _: &std::collections::BTreeMap<EntityKey, BodyId>,
-            _: &mut (),
+            _: &mut reelback_baryx::BaryxStep<'_, D>,
             _: BeforeFrame,
             _: f32,
             _: &[()],
+            _: &mut reelback_baryx::StepContext<'_, ()>,
         ) -> Result<(), PhysicsError> {
             Err(PhysicsError::BinaryCapabilityMissing)
         }
@@ -224,3 +222,7 @@ fn generic_driver_can_be_implemented_without_a_dimension_shorthand() {
     #[cfg(feature = "3d")]
     let _ = reelback_baryx::BaryxHost3d::new(baryx_3d::World3d::new(), Driver, 1. / 60.);
 }
+
+#[cfg(feature = "3d")]
+#[path = "support/borrowed.rs"]
+mod borrowed;
