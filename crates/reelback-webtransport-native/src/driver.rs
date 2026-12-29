@@ -364,7 +364,6 @@ impl WebTransportServerDriver {
 
 reelback_driver_tokio::delegate_endpoints!(WebTransportClientDriver, WebTransportServerDriver);
 delegate_transport_driver!(WebTransportServerDriver, core);
-delegate_transport_driver!(WebTransportClientDriver, core);
 /// Native QUIC/WebTransport client implementing [`reelback_core::TransportDriver`].
 pub struct WebTransportClientDriver {
     session_id: SessionId,
@@ -437,13 +436,6 @@ impl WebTransportClientDriver {
         let core = core.opening(session_id, conn_task);
 
         Ok(Self { session_id, core })
-    }
-
-    /// Assigned client [`SessionId`].
-    #[inline]
-    #[must_use]
-    pub const fn session_id(&self) -> SessionId {
-        self.session_id
     }
 }
 

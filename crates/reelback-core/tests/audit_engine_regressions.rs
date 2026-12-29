@@ -129,7 +129,7 @@ fn checkpoint_ack_releases_a_full_unacknowledged_datagram_window() {
     let id = client.session_id();
     let (mut a, mut b) = (World::default(), World::default());
     let mut left = arena(server, 2, 0, &mut a);
-    let mut right = arena(client, 2, 1, &mut b);
+    let mut right = arena(ClientAsDriver::new(client), 2, 1, &mut b);
     received(&mut left);
     received(&mut right);
     left.bind_peer_player(id, 1).unwrap();
@@ -206,7 +206,7 @@ fn reliable_forward_checkpoint_crosses_the_gap_on_both_peers() {
         let id = client.session_id();
         let (mut a, mut b) = (World::default(), World::default());
         let mut left = arena(Reliable(server), 2, 0, &mut a);
-        let mut right = arena(Reliable(client), 2, 1, &mut b);
+        let mut right = arena(Reliable(ClientAsDriver::new(client)), 2, 1, &mut b);
         received(&mut left);
         received(&mut right);
         left.bind_peer_player(id, 1).unwrap();
@@ -248,7 +248,7 @@ fn rewrapped_session_sends_retained_local_history_before_live_sample() {
         RepeatLastInputPredictor,
         1,
     );
-    let mut right = arena(Reliable(client), 2, 1, &mut b);
+    let mut right = arena(Reliable(ClientAsDriver::new(client)), 2, 1, &mut b);
     received(&mut left);
     received(&mut right);
     left.bind_peer_player(id, 1).unwrap();
@@ -266,13 +266,15 @@ fn late_datagram_peer_receives_the_already_acked_prefix() {
     let (ab, ac) = (first.session_id(), late.session_id());
     let (mut a, mut b, mut c) = (World::default(), World::default(), World::default());
     let mut left = arena(server, 3, 0, &mut a);
-    let mut right = arena(first, 3, 1, &mut b);
-    let mut third = arena(late, 3, 2, &mut c);
+    let mut right = arena(ClientAsDriver::new(first), 3, 1, &mut b);
+    let mut third = arena(ClientAsDriver::new(late), 3, 2, &mut c);
+    let right_sid = right.driver_mut().session_id();
+    let third_sid = third.driver_mut().session_id();
     received(&mut left);
     received(&mut right);
     received(&mut third);
     left.bind_peer_player(ab, 1).unwrap();
-    right.bind_peer_player(ab, 0).unwrap();
+    right.bind_peer_player(right_sid, 0).unwrap();
     for f in 0..3 {
         left.advance_local_frame(&mut a, 1, Timestamp::ZERO)
             .unwrap();
@@ -287,7 +289,7 @@ fn late_datagram_peer_receives_the_already_acked_prefix() {
         );
     }
     left.bind_peer_player(ac, 2).unwrap();
-    third.bind_peer_player(ac, 0).unwrap();
+    third.bind_peer_player(third_sid, 0).unwrap();
     left.advance_local_frame(&mut a, 4, Timestamp::ZERO)
         .unwrap();
     assert_eq!(received(&mut third), [0, 1, 2, 3]);
@@ -448,11 +450,11 @@ fn packets(client: &mut ClientRoom<InMemoryClientDriver>) -> Vec<Vec<u8>> {
     let mut events = Vec::new();
     let _ = client
         .driver_mut()
-        .poll(Timestamp::ZERO, &mut events, PollBudget::default());
+        .poll_client(Timestamp::ZERO, &mut events, PollBudget::default());
     events
         .into_iter()
         .filter_map(|event| match event {
-            TransportEvent::Message(m) => Some(m.payload.into_vec()),
+            ClientTransportEvent::Message { payload, .. } => Some(payload.into_vec()),
             _ => None,
         })
         .collect()
@@ -483,7 +485,7 @@ fn full_mtu_cut(bps: u64) {
     let cfg =
         ServerRoomConfig::wan_tuned(EgressBudgetConfig::cloud_wan(bps).with_packet_overhead(64));
     let (mut server, mut client) = rooms(schemas, cfg);
-    let sid = client.session_id().unwrap();
+    let sid = client.driver().session_id();
     let tick = CompletedTick(1);
     // 25-byte header plus 45 records with 23-byte headers and 9-bit projections.
     let entries: Vec<_> = (1..=45)
@@ -755,7 +757,7 @@ fn reliable_checkpoint_drains_blocked_tail_before_crossing_gap() {
     let id = client.session_id();
     let (mut a, mut b) = (World::default(), World::default());
     let mut left = arena(Reliable(server), 2, 0, &mut a);
-    let mut right = arena(Reliable(client), 2, 1, &mut b);
+    let mut right = arena(Reliable(ClientAsDriver::new(client)), 2, 1, &mut b);
     received(&mut left);
     received(&mut right);
     left.bind_peer_player(id, 1).unwrap();

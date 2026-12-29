@@ -260,7 +260,7 @@ fn bench_ccu(
         for c in &mut clients {
             c_evs.clear();
             let _ = c.poll(now, poll_budget, &mut c_evs);
-            if c.session_id().is_some() && c.stage() == reelback_core::PeerStage::Loading {
+            if c.is_connected() && c.stage() == reelback_core::PeerStage::Loading {
                 let _ = c.signal_in_game();
             }
         }

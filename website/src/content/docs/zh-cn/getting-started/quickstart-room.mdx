@@ -33,7 +33,9 @@ fn main() {
     let connector = mem.connector();
     let sim = SimNetwork::new(42);
     let (srv, cli) = (sim.create_endpoint(), sim.create_endpoint());
-    sim.try_connect_pair(&srv, &cli, LinkProfile::lan(), LinkProfile::lan()).unwrap();
+    let (_, cli_sid) = sim
+        .try_connect_pair(&srv, &cli, LinkProfile::lan(), LinkProfile::lan())
+        .unwrap();
 
     let mut server = ServerRoom::new(schemas.clone(), ServerRoomConfig::default());
     server.mount_driver(mem);
@@ -42,7 +44,10 @@ fn main() {
         connector.connect_local_client(b"local".to_vec()),
         schemas.clone(), ClientRoomConfig::default(),
     );
-    let mut remote = ClientRoom::new(cli, schemas, ClientRoomConfig::default());
+    let mut remote = ClientRoom::new(
+        SingleSessionClient::new(cli, cli_sid),
+        schemas, ClientRoomConfig::default(),
+    );
     let (mut local_view, mut remote_view) = (Player::default(), Player::default());
     let (mut se, mut he, mut re) = (Vec::new(), Vec::new(), Vec::new());
     let mut profiler = NetDbgBitProfiler::new();
@@ -55,10 +60,10 @@ fn main() {
         let _ = server.poll(now, PollBudget::default(), &mut se);
         let _ = host.poll(now, PollBudget::default(), &mut he);
         let _ = remote.poll(now, PollBudget::default(), &mut re);
-        if host.session_id().is_some() && host.stage() == PeerStage::Loading {
+        if host.is_connected() && host.stage() == PeerStage::Loading {
             host.signal_in_game().unwrap();
         }
-        if remote.session_id().is_some() && remote.stage() == PeerStage::Loading {
+        if remote.is_connected() && remote.stage() == PeerStage::Loading {
             remote.signal_in_game().unwrap();
         }
         for (events, view) in [(&he, &mut local_view), (&re, &mut remote_view)] {

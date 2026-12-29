@@ -446,10 +446,18 @@ async fn flood_cannot_take_reliable_slots_or_bytes_and_flush_never_receives() {
             };
             let flood = async {
                 for _ in 0..32 {
-                    tx.receive(frame(unreliable, bytes), &stats).await.unwrap();
+                    tx.receive(
+                        frame(unreliable, bytes),
+                        &stats,
+                        UnreliableCapability::Datagram,
+                    )
+                    .await
+                    .unwrap();
                 }
                 for lane in [Lane::ReliableOrdered, Lane::ReliableOrderedGameplay] {
-                    tx.receive(frame(lane, 32), &stats).await.unwrap();
+                    tx.receive(frame(lane, 32), &stats, UnreliableCapability::Datagram)
+                        .await
+                        .unwrap();
                 }
             };
             tokio::time::timeout(Duration::from_secs(1), flood)
@@ -490,6 +498,94 @@ async fn flood_cannot_take_reliable_slots_or_bytes_and_flush_never_receives() {
             assert_eq!(core.active_session_count(), 0);
         }
     }
+}
+
+#[tokio::test]
+async fn reliable_fallback_sheds_snapshots_but_backpressures_fast_inputs() {
+    let (mut core, tx) = AsyncDriverCore::<Handle>::channel(config()).unwrap();
+    let tx = tx.for_session();
+    let (event, _writer) = ready(A, &tx, Arc::default());
+    tx.send(event).await.unwrap();
+    let mut events = Vec::new();
+    let _ = core.poll(Timestamp::ZERO, &mut events, PollBudget::default());
+    events.clear();
+    let stats = core.handle(A).unwrap().stats().clone();
+    let frame = |lane, tag| InboundMessage {
+        session: A,
+        lane,
+        received_at: Timestamp(10),
+        payload: vec![tag].into(),
+    };
+    // Replaceable snapshots still shed without stalling on ReliableFallback.
+    for i in 0..8u8 {
+        tx.receive(
+            frame(Lane::UnreliableLatest, i),
+            &stats,
+            UnreliableCapability::ReliableFallback,
+        )
+        .await
+        .unwrap();
+    }
+    assert_eq!(
+        core.telemetry(A, Timestamp(10)).unwrap().application_drops,
+        7
+    );
+
+    // Non-redundant UnreliableFast inputs must never silently drop on ReliableFallback:
+    // the first two fill session_slot + shared_reliable (capacity 1 + 1 = 2), and the third
+    // backpressures until host polling frees a credit.
+    tx.receive(
+        frame(Lane::UnreliableFast, 10),
+        &stats,
+        UnreliableCapability::ReliableFallback,
+    )
+    .await
+    .unwrap();
+    tx.receive(
+        frame(Lane::UnreliableFast, 11),
+        &stats,
+        UnreliableCapability::ReliableFallback,
+    )
+    .await
+    .unwrap();
+    let blocked = tokio::spawn({
+        let tx = tx.clone();
+        let stats = stats.clone();
+        async move {
+            tx.receive(
+                frame(Lane::UnreliableFast, 12),
+                &stats,
+                UnreliableCapability::ReliableFallback,
+            )
+            .await
+            .unwrap();
+        }
+    });
+    tokio::task::yield_now().await;
+    assert!(
+        !blocked.is_finished(),
+        "ReliableFallback must backpressure UnreliableFast instead of dropping it"
+    );
+
+    // Host poll frees credits -> blocked fast input completes with zero additional drops.
+    let _ = core.poll(Timestamp(20), &mut events, PollBudget::default());
+    tokio::time::timeout(Duration::from_secs(1), blocked)
+        .await
+        .unwrap()
+        .unwrap();
+    let _ = core.poll(Timestamp(25), &mut events, PollBudget::default());
+    assert_eq!(
+        core.telemetry(A, Timestamp(25)).unwrap().application_drops,
+        7
+    );
+    let fast_tags: Vec<u8> = events
+        .iter()
+        .filter_map(|e| match e {
+            TransportEvent::Message(m) if m.lane == Lane::UnreliableFast => Some(m.payload[0]),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(fast_tags, [10, 11, 12]);
 }
 
 #[tokio::test]

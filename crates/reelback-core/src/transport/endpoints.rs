@@ -230,23 +230,30 @@ impl<D: TransportDriver> ClientTransport for SingleSessionClient<D> {
     }
 }
 /// Mount a sessionless client in a transport multiplexer.
+///
+/// Assigns a fresh generational [`SessionId`] per connection lifecycle so reconnecting clients
+/// (such as [`crate::FallbackTransportDriver`]) never reuse retired session handles.
 pub struct ClientAsDriver<C> {
     client: C,
+    ids: SessionIdAllocator,
+    current: SessionId,
     scratch: Vec<ClientTransportEvent>,
 }
 impl<C> ClientAsDriver<C> {
-    /// Stable local handle used for all events and operations.
-    pub const SESSION_ID: SessionId = SessionId::new(1, 1);
     /// Wrap a client without initiating a new connection.
-    pub const fn new(client: C) -> Self {
+    pub fn new(client: C) -> Self {
+        let mut ids = SessionIdAllocator::new();
+        let current = ids.alloc();
         Self {
             client,
+            ids,
+            current,
             scratch: Vec::new(),
         }
     }
-    /// Local handle for early route registration.
+    /// Current local handle for early route registration or pre-connect cancellation.
     pub const fn session_id(&self) -> SessionId {
-        Self::SESSION_ID
+        self.current
     }
     /// Recover the client.
     pub fn into_inner(self) -> C {
@@ -269,34 +276,37 @@ impl<C: ClientTransport> TransportDriver for ClientAsDriver<C> {
         budget: PollBudget,
     ) -> PollOutcome {
         let outcome = self.client.poll_client(now, &mut self.scratch, budget);
-        let session = Self::SESSION_ID;
-        events.extend(self.scratch.drain(..).map(|event| match event {
-            ClientTransportEvent::Connected {
-                capabilities,
-                limits,
-            } => TransportEvent::Connected {
-                session,
-                peer_id: None,
-                capabilities,
-                limits,
-            },
-            ClientTransportEvent::Message {
-                lane,
-                received_at,
-                payload,
-            } => TransportEvent::Message(InboundMessage {
-                session,
-                lane,
-                received_at,
-                payload,
-            }),
-            ClientTransportEvent::PayloadLimitsChanged { limits } => {
-                TransportEvent::PayloadLimitsChanged { session, limits }
+        for event in self.scratch.drain(..) {
+            let session = self.current;
+            match event {
+                ClientTransportEvent::Connected {
+                    capabilities,
+                    limits,
+                } => events.push(TransportEvent::Connected {
+                    session,
+                    peer_id: None,
+                    capabilities,
+                    limits,
+                }),
+                ClientTransportEvent::Message {
+                    lane,
+                    received_at,
+                    payload,
+                } => events.push(TransportEvent::Message(InboundMessage {
+                    session,
+                    lane,
+                    received_at,
+                    payload,
+                })),
+                ClientTransportEvent::PayloadLimitsChanged { limits } => {
+                    events.push(TransportEvent::PayloadLimitsChanged { session, limits });
+                }
+                ClientTransportEvent::Disconnected { reason } => {
+                    events.push(TransportEvent::Disconnected { session, reason });
+                    self.current = self.ids.alloc();
+                }
             }
-            ClientTransportEvent::Disconnected { reason } => {
-                TransportEvent::Disconnected { session, reason }
-            }
-        }));
+        }
         outcome
     }
     fn try_send(
@@ -305,7 +315,7 @@ impl<C: ClientTransport> TransportDriver for ClientAsDriver<C> {
         message: OutboundMessage,
         now: Timestamp,
     ) -> Result<(), RejectedMessage> {
-        if session != Self::SESSION_ID {
+        if session != self.current {
             return Err(RejectedMessage {
                 message,
                 error: SendError::NotConnected,
@@ -314,17 +324,17 @@ impl<C: ClientTransport> TransportDriver for ClientAsDriver<C> {
         self.client.try_send(message, now)
     }
     fn capabilities(&self, session: SessionId) -> Option<TransportCapabilities> {
-        (session == Self::SESSION_ID)
+        (session == self.current)
             .then(|| self.client.capabilities())
             .flatten()
     }
     fn payload_limits(&self, session: SessionId) -> Option<PayloadLimits> {
-        (session == Self::SESSION_ID)
+        (session == self.current)
             .then(|| self.client.payload_limits())
             .flatten()
     }
     fn telemetry(&self, session: SessionId, now: Timestamp) -> Option<TransportTelemetry> {
-        (session == Self::SESSION_ID)
+        (session == self.current)
             .then(|| self.client.telemetry(now))
             .flatten()
     }
@@ -332,7 +342,7 @@ impl<C: ClientTransport> TransportDriver for ClientAsDriver<C> {
         self.client.flush(now)
     }
     fn disconnect(&mut self, session: SessionId, reason: DisconnectReason) {
-        if session == Self::SESSION_ID {
+        if session == self.current {
             self.client.disconnect(reason)
         }
     }

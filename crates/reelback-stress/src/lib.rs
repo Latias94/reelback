@@ -687,11 +687,11 @@ pub mod webrtc_udp {
         }
     }
 
-    impl TransportDriver for UdpWebRtcClientAdapter {
-        fn poll(
+    impl reelback_core::ClientTransport for UdpWebRtcClientAdapter {
+        fn poll_client(
             &mut self,
             now: Timestamp,
-            events: &mut Vec<TransportEvent>,
+            events: &mut Vec<reelback_core::ClientTransportEvent>,
             budget: PollBudget,
         ) -> PollOutcome {
             if let Some((sid, rx)) = self.pending_answer.take() {
@@ -710,7 +710,7 @@ pub mod webrtc_udp {
             }
             self.errors
                 .pump(self.inner.pump_udp_socket(&self.socket, now));
-            let out = self.inner.poll(now, events, budget);
+            let out = self.inner.poll_client(now, events, budget);
             self.errors
                 .pump(self.inner.pump_udp_socket(&self.socket, now));
             out
@@ -718,23 +718,22 @@ pub mod webrtc_udp {
 
         fn try_send(
             &mut self,
-            session: SessionId,
             msg: OutboundMessage,
             now: Timestamp,
         ) -> Result<(), RejectedMessage> {
-            self.inner.try_send(session, msg, now)
+            self.inner.try_send(msg, now)
         }
 
-        fn payload_limits(&self, session: SessionId) -> Option<PayloadLimits> {
-            self.inner.payload_limits(session)
+        fn payload_limits(&self) -> Option<PayloadLimits> {
+            self.inner.payload_limits()
         }
 
-        fn capabilities(&self, session: SessionId) -> Option<TransportCapabilities> {
-            self.inner.capabilities(session)
+        fn capabilities(&self) -> Option<TransportCapabilities> {
+            self.inner.capabilities()
         }
 
-        fn telemetry(&self, session: SessionId, now: Timestamp) -> Option<TransportTelemetry> {
-            self.inner.telemetry(session, now)
+        fn telemetry(&self, now: Timestamp) -> Option<TransportTelemetry> {
+            self.inner.telemetry(now)
         }
 
         fn flush(&mut self, now: Timestamp) {
@@ -743,8 +742,8 @@ pub mod webrtc_udp {
                 .pump(self.inner.pump_udp_socket(&self.socket, now));
         }
 
-        fn disconnect(&mut self, session: SessionId, reason: DisconnectReason) {
-            self.inner.disconnect(session, reason);
+        fn disconnect(&mut self, reason: DisconnectReason) {
+            self.inner.disconnect(reason);
         }
     }
 }

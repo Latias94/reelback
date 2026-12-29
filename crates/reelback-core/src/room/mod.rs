@@ -409,8 +409,6 @@ pub enum ClientEvent<W, B> {
     ConfirmationCutReady(ConfirmationCut),
     /// Underlying transport connected; caller may now load level assets and call `signal_in_game`.
     Connected {
-        /// Active client session handle.
-        session: SessionId,
         /// Initial dynamic payload limits.
         limits: PayloadLimits,
     },
@@ -490,7 +488,7 @@ impl ClientEventRef<'_> {
         use ClientRoomEvent as Owned;
         match self {
             Self::ConfirmationCutReady(cut) => Owned::ConfirmationCutReady(cut),
-            Self::Connected { session, limits } => Owned::Connected { session, limits },
+            Self::Connected { limits } => Owned::Connected { limits },
             Self::Disconnected { reason } => Owned::Disconnected { reason },
             Self::InGameConfirmed => Owned::InGameConfirmed,
             Self::EntitySpawned {

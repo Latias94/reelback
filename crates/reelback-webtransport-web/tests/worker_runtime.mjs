@@ -6,8 +6,8 @@ import { setImmediate as settle } from 'node:timers/promises';
 const { createWorkerRuntime } = createRequire(import.meta.url)('../js/reelback_wt_worker.js');
 const bytes = hex => Uint8Array.from(Buffer.from(hex, 'hex'));
 const hex = data => Buffer.from(data).toString('hex');
-const ok = '000000080200010200010000';
-const request = '0000000a0100010200010000abcd';
+const ok = '000000080200020200010000';
+const request = '0000000a0100020200010000abcd';
 const data = '0000000310abcd';
 const reject = n => (n + 3).toString(16).padStart(8, '0') + '030193' + '61'.repeat(n);
 const golden = [request, ok, data, '20abcd', ...[0, 1, 256].map(reject)];
@@ -40,7 +40,7 @@ function stream() {
 
 function fixture({ response = ok, stall = -1, holdReady = false, handshakeTimeoutMs = 100, wallOrigin = 5000 } = {}) {
   let now = 0, selfCloses = 0, timer, tick, ready, failReady, resumeOpen, resolveClosed, opened = 0, closes = 0;
-  const posted = [], streams = [stream(), stream(), stream()];
+  const posted = [], streams = [stream(), stream(), stream(), stream()];
   const datagrams = Object.assign(stream(), { maxDatagramSize: 1200 });
   const transport = {
     ready: new Promise((resolve, reject) => { ready = resolve; failReady = reject; }),
@@ -81,17 +81,17 @@ function fixture({ response = ok, stall = -1, holdReady = false, handshakeTimeou
   };
 }
 
-test('Ordered + two Bulk readers share exactly one credit and preserve each stream FIFO', async () => {
+test('Ordered + Gameplay + two Bulk readers share exactly one credit and preserve each stream FIFO', async () => {
   const f = fixture();
   await f.connected;
-  assert.equal(f.opened, 3);
-  assert.deepEqual(f.streams.map(s => s.writes), [['01', request], ['02'], ['03']]);
+  assert.equal(f.opened, 4);
+  assert.deepEqual(f.streams.map(s => s.writes), [['01', request], ['06'], ['02'], ['03']]);
   assert.equal(f.of('connected')[0].maxReliable, 65536);
   f.advance(101);
   for (const [i, s] of f.streams.entries()) {
     s.feed('00000002100' + i + '00000002101' + i);
   }
-  for (let granted = 0; granted < 6; granted++) {
+  for (let granted = 0; granted < 8; granted++) {
     if (granted) f.dispatch({ type: 'rx_credit', count: 1 });
     await settle();
     const msgs = f.of('message');
@@ -99,23 +99,25 @@ test('Ordered + two Bulk readers share exactly one credit and preserve each stre
     assert.equal(f.closes, 0);
   }
   const messages = f.of('message');
-  assert.deepEqual(messages.map(m => hex(m.payload)).sort(), ['00','01','02','10','11','12']);
+  assert.deepEqual(messages.map(m => hex(m.payload)).sort(), ['00','01','02','03','10','11','12','13']);
   for (const [i, s] of f.streams.entries()) {
     const pair = messages.filter(m => hex(m.payload).endsWith(String(i)));
-    assert.deepEqual(pair.map(m => m.lane), i ? [3,3] : [4,4]);
+    const expectedLane = i === 0 ? 4 : i === 1 ? 5 : 3;
+    assert.deepEqual(pair.map(m => m.lane), [expectedLane, expectedLane]);
     assert.deepEqual(pair.map(m => hex(m.payload)), ['0' + i, '1' + i]);
   }
-  for (const lane of [0, 3, 4]) await f.dispatch({ type: 'send', lane, payload: bytes('abcd').buffer });
+  for (const lane of [0, 3, 4, 5]) await f.dispatch({ type: 'send', lane, payload: bytes('abcd').buffer });
   assert.equal(f.datagrams.writes[0], '20abcd');
   assert.equal(f.streams[0].writes.at(-1), data);
   assert.equal(f.streams[1].writes.at(-1), data);
+  assert.equal(f.streams[2].writes.at(-1), data);
   f.dispatch({ type: 'disconnect', code: 0 });
   await settle();
   assert.ok(f.streams.every(s => s.aborted && s.cancelled));
 });
 
 for (const [phase, stall, response] of [['ready', -1, ok], ['ordered open', 0, ok],
-  ['response', -1, null], ['last bulk open', 2, ok]]) {
+  ['response', -1, null], ['gameplay open', 1, ok], ['last bulk open', 3, ok]]) {
   test('one cumulative deadline through ' + phase, async () => {
     const f = fixture({ holdReady: true, stall, response });
     f.advance(70);
@@ -578,10 +580,10 @@ test('WT datagram size shrink and rejected write each release a credit', async (
 });
 
 test('WT suspended writes and WS backlog racing remote and local close terminate once', async () => {
-  for (const [i, lane] of [0,3,4].entries()) {
+  for (const [i, lane] of [0,3,4,5].entries()) {
     const f = fixture(); await f.connected;
     let finish;
-    const io = [f.datagrams,f.streams[1],f.streams[0]][i];
+    const io = [f.datagrams,f.streams[2],f.streams[0],f.streams[1]][i];
     io.write = () => new Promise((resolve,reject) => { finish = lane ? resolve : reject; });
     const send = f.dispatch({ type:'send',lane,payload:bytes('ab').buffer });
     await settle();
@@ -771,10 +773,10 @@ test('reserved and non-integer lanes never produce a successful send', async () 
 test('All six lanes retain their identity on the fixed WT pool and WS fallback', async () => {
   const wt = fixture(); await wt.connected;
   const ws = socketFixture(); ws.feed(wsOk);
-  const frames = ['20abcd', '23abcd', '0000000311abcd', data, data, '0000000312abcd'];
+  const frames = ['20abcd', '23abcd', '0000000311abcd', data, data, data];
   for (const [lane, frame] of frames.entries()) {
     await wt.dispatch({ type: 'send', lane, payload: bytes('abcd').buffer });
-    const io = lane < 2 ? wt.datagrams : lane < 4 ? wt.streams[1] : wt.streams[0];
+    const io = lane < 2 ? wt.datagrams : lane < 4 ? wt.streams[2] : lane === 4 ? wt.streams[0] : wt.streams[1];
     assert.equal(io.writes.at(-1), frame);
     io.feed(frame);
     await ws.send(lane);
@@ -786,5 +788,5 @@ test('All six lanes retain their identity on the fixed WT pool and WS fallback',
       f.dispatch(f === wt && lane < 2 ? 'fast_ack' : { type: 'rx_credit', count: 1 });
     }
   }
-  assert.equal(wt.opened, 3);
+  assert.equal(wt.opened, 4);
 });

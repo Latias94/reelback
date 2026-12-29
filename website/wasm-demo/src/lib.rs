@@ -10,7 +10,8 @@ use reelback_core::{
     NoopTelemetrySink, OutboundMessage, PeerId, PeerInputAckState, PeerReplicationState,
     PollBudget, PriorityAccumulator, PriorityCandidate, RecordApplyOutcome,
     RepeatLastInputPredictor, RollbackBackend, RollbackConfig, ServerRoom, ServerRoomConfig,
-    SessionId, ShadowTable, SmoothingAction, StateBatchDecodeScratch, StateBatchSink,
+    SessionId, ShadowTable, SingleSessionClient, SmoothingAction, StateBatchDecodeScratch,
+    StateBatchSink,
     TelemetryEvent, TelemetrySink, Timestamp, TransportDriver, TransportEvent,
     compute_base_relevance, decode_compact_state_batch_datagram, pack_adaptive_input_bundle_into,
 };
@@ -175,7 +176,7 @@ impl TelemetrySink for ActorBitMeter {
 struct ModeBScene {
     comp_id: ComponentId,
     server: ServerRoom,
-    client: ClientRoom<SimDriver>,
+    client: ClientRoom<SingleSessionClient<SimDriver>>,
     actors: Vec<ActorSim>,
     client_actors: [ClientActor; MODE_B_ACTORS],
     profiler: ActorBitMeter,
@@ -201,7 +202,9 @@ impl ModeBScene {
         let srv_drv = sim.create_endpoint();
         let cli_drv = sim.create_endpoint();
         let profile = make_link_profile(rtt_ms, loss_pct, mtu);
-        let _ = sim.try_connect_pair(&srv_drv, &cli_drv, profile, profile);
+        let (_srv_sid, cli_sid) = sim
+            .try_connect_pair(&srv_drv, &cli_drv, profile, profile)
+            .expect("connect sim pair");
 
         let mut server = ServerRoom::new(
             schemas.clone(),
@@ -213,7 +216,7 @@ impl ModeBScene {
         server.mount_driver(srv_drv);
 
         let mut client = ClientRoom::new(
-            cli_drv,
+            SingleSessionClient::new(cli_drv, cli_sid),
             schemas,
             ClientRoomConfig {
                 decode_budget: DecodeBudget::default(),
@@ -261,8 +264,7 @@ impl ModeBScene {
             let now = Timestamp::from_micros(now_us);
             let _ = server.poll(now, PollBudget::default(), &mut s_evs);
             let _ = client.poll(now, PollBudget::default(), &mut c_evs);
-            if client.session_id().is_some() && client.stage() == reelback_core::PeerStage::Loading
-            {
+            if client.is_connected() && client.stage() == reelback_core::PeerStage::Loading {
                 let _ = client.signal_in_game();
             }
             if client.stage() == reelback_core::PeerStage::InGame {
@@ -400,7 +402,7 @@ impl ModeBScene {
         let _ = self
             .client
             .poll(now, PollBudget::default(), &mut self.c_evs);
-        if self.client.session_id().is_some()
+        if self.client.is_connected()
             && self.client.stage() == reelback_core::PeerStage::Loading
         {
             let _ = self.client.signal_in_game();

@@ -838,6 +838,7 @@ impl<A: AuthHook> ServerTransport for UdpServerCore<A> {
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
+    use reelback_core::{ClientTransport, ClientTransportEvent};
 
     pub(in crate::endpoint) fn connected_pair(
         cfg: UdpConfig,
@@ -872,7 +873,7 @@ pub(super) mod tests {
             for packet in server.drain_outbound() {
                 client.receive_datagram(server_addr, &packet.payload, now);
             }
-            let _ = client.poll(now, &mut Vec::new(), PollBudget::default());
+            let _ = client.poll_client(now, &mut Vec::new(), PollBudget::default());
         }
         Ok((server, client))
     }
@@ -892,7 +893,7 @@ pub(super) mod tests {
             max_refragmentable_message_bytes(MIN_PMTU_PAYLOAD)
         );
         let (mut server, client) = connected_pair(cfg)?;
-        assert_eq!(client.payload_limits(client.session_id()), Some(initial));
+        assert_eq!(client.payload_limits(), Some(initial));
         let sess = server
             .registry
             .sessions
@@ -928,16 +929,15 @@ pub(super) mod tests {
         let client_addr = UdpPeerAddr::Virtual(2);
         let cfg = UdpConfig::default();
         let (mut server, mut client) = connected_pair(cfg.clone())?;
-        let session = client.session_id();
         let reason = DisconnectReason::AuthRejected(409);
-        client.disconnect(session, reason);
+        client.disconnect(reason);
         assert_eq!(
             {
                 let mut events = Vec::new();
-                let _ = client.poll(Timestamp::ZERO, &mut events, PollBudget::default());
+                let _ = client.poll_client(Timestamp::ZERO, &mut events, PollBudget::default());
                 events.pop()
             },
-            Some(TransportEvent::Disconnected { session, reason })
+            Some(ClientTransportEvent::Disconnected { reason })
         );
         let packets = client.drain_outbound();
         assert_eq!(packets.len(), 3);
@@ -1005,11 +1005,7 @@ pub(super) mod tests {
         for i in 0..64 {
             assert!(
                 client
-                    .try_send(
-                        client.session_id(),
-                        OutboundMessage::fast_input(alloc::vec![i], None),
-                        now
-                    )
+                    .try_send(OutboundMessage::fast_input(alloc::vec![i], None), now)
                     .is_ok()
             );
             client.flush(now);
@@ -1062,11 +1058,7 @@ pub(super) mod tests {
         assert_ne!(sid, other);
         assert!(
             first
-                .try_send(
-                    first.session_id(),
-                    OutboundMessage::reliable_bulk(alloc::vec![1;2048]),
-                    now
-                )
+                .try_send(OutboundMessage::reliable_bulk(alloc::vec![1;2048]), now)
                 .is_ok()
         );
         first.flush(now);
@@ -1078,11 +1070,7 @@ pub(super) mod tests {
             for _ in 0..count {
                 assert!(
                     client
-                        .try_send(
-                            client.session_id(),
-                            OutboundMessage::reliable_ordered(alloc::vec![addr]),
-                            now
-                        )
+                        .try_send(OutboundMessage::reliable_ordered(alloc::vec![addr]), now)
                         .is_ok()
                 );
             }
@@ -1105,13 +1093,12 @@ pub(super) mod tests {
                 first.receive_datagram(UdpPeerAddr::Virtual(1), &d.payload, now);
             }
         }
-        events.clear();
-        let _ = first.poll(now, &mut events, PollBudget::default());
+        let mut client_events = Vec::new();
+        let _ = first.poll_client(now, &mut client_events, PollBudget::default());
         assert!(matches!(
-            events.as_slice(),
-            [TransportEvent::Disconnected {
+            client_events.as_slice(),
+            [ClientTransportEvent::Disconnected {
                 reason: DisconnectReason::RemoteClose(13),
-                ..
             }]
         ));
         Ok(())
@@ -1126,11 +1113,7 @@ pub(super) mod tests {
         let now = Timestamp::ZERO;
         assert!(
             client
-                .try_send(
-                    client.session_id(),
-                    OutboundMessage::reliable_bulk(alloc::vec![1]),
-                    now
-                )
+                .try_send(OutboundMessage::reliable_bulk(alloc::vec![1]), now)
                 .is_ok()
         );
         client.flush(now);
@@ -1187,7 +1170,7 @@ pub(super) mod tests {
         let mut second = connect_second(&mut server, cfg)?;
         let start = |client: &mut UdpClientCore, msg| -> Result<_, WireError> {
             client
-                .try_send(client.session_id(), msg, now)
+                .try_send(msg, now)
                 .map_err(|_| WireError::OutOfBounds)?;
             client.flush(now);
             client.pop_outbound().ok_or(WireError::OutOfBounds)
@@ -1276,7 +1259,6 @@ pub(super) mod tests {
         assert!(
             client
                 .try_send(
-                    client.session_id(),
                     OutboundMessage::fast_input(b"classified-gameplay-payload".to_vec(), None),
                     now,
                 )
@@ -1306,48 +1288,44 @@ pub(super) mod tests {
         };
         let (mut server, mut client) = connected_pair(cfg)?;
         let now = Timestamp::from_millis(10);
-        let sid = client.session_id();
         // Saturate with 16 replaceable snapshots -> older snapshots coalesce/shed cleanly!
         for i in 0..16u8 {
             assert!(
-                TransportDriver::try_send(
-                    &mut client,
-                    sid,
-                    OutboundMessage::fast_snapshot(alloc::vec![i; 16], None),
-                    now,
-                )
-                .is_ok()
+                client
+                    .try_send(
+                        OutboundMessage::fast_snapshot(alloc::vec![i; 16], None),
+                        now,
+                    )
+                    .is_ok()
             );
         }
         // Now push 4 UnreliableFast inputs -> ALL 4 MUST succeed by evicting stale snapshots!
         for i in 0..4u8 {
             assert!(
-                TransportDriver::try_send(
-                    &mut client,
-                    sid,
-                    OutboundMessage::fast_input(alloc::vec![0xA0 + i; 8], None),
-                    now,
-                )
-                .is_ok()
+                client
+                    .try_send(
+                        OutboundMessage::fast_input(alloc::vec![0xA0 + i; 8], None),
+                        now,
+                    )
+                    .is_ok()
             );
         }
         // Another snapshot while fast_tx fills the cap sheds cleanly (Ok(())) with application_drops!
         assert!(
-            TransportDriver::try_send(
-                &mut client,
-                sid,
-                OutboundMessage::fast_snapshot(alloc::vec![0xFF; 8], None),
-                now,
-            )
-            .is_ok()
+            client
+                .try_send(
+                    OutboundMessage::fast_snapshot(alloc::vec![0xFF; 8], None),
+                    now,
+                )
+                .is_ok()
         );
-        let tel = TransportDriver::telemetry(&client, sid, now).ok_or(WireError::OutOfBounds)?;
+        let tel = client.telemetry(now).ok_or(WireError::OutOfBounds)?;
         assert_eq!(tel.lanes[0].queued_messages, 4);
         assert_eq!(tel.lanes[1].queued_messages, 0);
         assert!(tel.application_drops >= 17);
 
         // Flush and verify all 4 fast inputs arrive intact at server!
-        TransportDriver::flush(&mut client, now);
+        client.flush(now);
         for d in client.drain_outbound() {
             server.receive_datagram(UdpPeerAddr::Virtual(2), &d.payload, now);
         }
@@ -1373,41 +1351,28 @@ pub(super) mod tests {
         cfg.congestion.enabled = false;
         let (mut server, mut client) = connected_pair(cfg)?;
         let now = Timestamp::from_millis(10);
-        let c_sid = client.session_id();
         // Send structural ordered #1 (will be dropped in transit!), then #2 on ReliableOrdered.
         assert!(
-            TransportDriver::try_send(
-                &mut client,
-                c_sid,
-                OutboundMessage::reliable_ordered(b"struct-1".to_vec()),
-                now,
-            )
-            .is_ok()
+            client
+                .try_send(OutboundMessage::reliable_ordered(b"struct-1".to_vec()), now)
+                .is_ok()
         );
-        TransportDriver::flush(&mut client, now);
+        client.flush(now);
         let dropped_struct_1 = client.drain_outbound();
         assert!(!dropped_struct_1.is_empty()); // Dropped on wire!
 
         // Send structural #2 AND gameplay #1 on ReliableOrderedGameplay.
         assert!(
-            TransportDriver::try_send(
-                &mut client,
-                c_sid,
-                OutboundMessage::reliable_ordered(b"struct-2".to_vec()),
-                now,
-            )
-            .is_ok()
+            client
+                .try_send(OutboundMessage::reliable_ordered(b"struct-2".to_vec()), now)
+                .is_ok()
         );
         assert!(
-            TransportDriver::try_send(
-                &mut client,
-                c_sid,
-                OutboundMessage::reliable_gameplay(b"rpc-1".to_vec()),
-                now,
-            )
-            .is_ok()
+            client
+                .try_send(OutboundMessage::reliable_gameplay(b"rpc-1".to_vec()), now)
+                .is_ok()
         );
-        TransportDriver::flush(&mut client, now);
+        client.flush(now);
         for d in client.drain_outbound() {
             server.receive_datagram(UdpPeerAddr::Virtual(2), &d.payload, now);
         }
@@ -1448,7 +1413,6 @@ pub(super) mod tests {
     fn telemetry_reports_real_packet_loss_ppm_on_dropped_datagrams() -> Result<(), WireError> {
         let cfg = UdpConfig::default();
         let (mut server, mut client) = connected_pair(cfg)?;
-        let c_sid = client.session_id();
         let s_sid = *server
             .registry
             .sessions
@@ -1460,15 +1424,11 @@ pub(super) mod tests {
         for i in 0..20u8 {
             now = now.saturating_add_micros(5_000);
             assert!(
-                TransportDriver::try_send(
-                    &mut client,
-                    c_sid,
-                    OutboundMessage::fast_input(alloc::vec![i], None),
-                    now,
-                )
-                .is_ok()
+                client
+                    .try_send(OutboundMessage::fast_input(alloc::vec![i], None), now)
+                    .is_ok()
             );
-            TransportDriver::flush(&mut client, now);
+            client.flush(now);
             for d in client.drain_outbound() {
                 if i % 4 != 1 {
                     server.receive_datagram(UdpPeerAddr::Virtual(2), &d.payload, now);
@@ -1487,7 +1447,6 @@ pub(super) mod tests {
     #[test]
     fn deferred_auth_accept_reject_and_client_server_transport_contracts() -> Result<(), WireError>
     {
-        use reelback_core::{ClientTransport, ClientTransportEvent};
         let cfg = UdpConfig::default();
         let now = Timestamp::from_millis(10);
         let server_kp = UdpServerKeypair::from_secret_bytes([7; 32]);

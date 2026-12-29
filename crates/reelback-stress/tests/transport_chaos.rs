@@ -15,12 +15,12 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::time::{Duration, Instant};
 
 use reelback_core::{
-    AuthHook, BeforeFrame, ClientRoom, ClientRoomConfig, ClientRoomEvent, CompletedTick,
-    DisconnectReason, EntityKey, FastAckMessage, InMemoryConfig, InMemoryServerDriver, Lane,
-    NetworkEntityId, NoopTelemetrySink, OutboundMessage, PeerId, PeerStage, PollBudget,
-    PriorityCandidate, ReliabilityOwner, ScopedEntities, SequentialAuthHook, ServerRoom,
-    ServerRoomConfig, SessionEntitySlot, SessionId, Timestamp, TransportDriver, TransportEvent,
-    TransportMux, UnreliableCapability,
+    AuthHook, BeforeFrame, ClientRoom, ClientRoomConfig, ClientRoomEvent, ClientTransport,
+    ClientTransportEvent, CompletedTick, DisconnectReason, EntityKey, FastAckMessage,
+    InMemoryConfig, InMemoryServerDriver, Lane, NetworkEntityId, NoopTelemetrySink,
+    OutboundMessage, PeerId, PeerStage, PollBudget, PriorityCandidate, ReliabilityOwner,
+    ScopedEntities, SequentialAuthHook, ServerRoom, ServerRoomConfig, SessionEntitySlot, SessionId,
+    Timestamp, TransportDriver, TransportEvent, TransportMux, UnreliableCapability,
 };
 use reelback_simnet::SplitMix64;
 use reelback_steam::{GnsConfig, GnsQuickStatus, GnsTransportDriver, MockGnsNetwork};
@@ -87,9 +87,8 @@ fn gns_stateful_chaos_fuzz_and_zero_double_arq() {
             let status = GnsQuickStatus {
                 ping_ms: Some(10 + rng.range_inclusive(60) as u32),
                 packet_loss_ppm: Some(rng.range_inclusive(10_000) as u32),
-                pending_reliable_bytes: 0,
-                pending_unreliable_bytes: 0,
                 max_unreliable_payload: Some(1100),
+                ..Default::default()
             };
             let (_, cli_h) = net.connect(&srv_backend, &b, status);
             let drv = GnsTransportDriver::new_client(
@@ -158,9 +157,8 @@ fn gns_stateful_chaos_fuzz_and_zero_double_arq() {
                             GnsQuickStatus {
                                 ping_ms: Some(45),
                                 packet_loss_ppm: Some(500),
-                                pending_reliable_bytes: 0,
-                                pending_unreliable_bytes: 0,
                                 max_unreliable_payload: Some(640),
+                                ..Default::default()
                             },
                         );
                     }
@@ -254,7 +252,7 @@ fn webrtc_str0m_stateful_chaos_fuzz_with_impairment() {
             let (csid, offer) = cli.create_offer(now).unwrap();
             let (_ssid, answer) = server.accept_offer(&offer, now).unwrap();
             cli.accept_answer(csid, &answer, now).unwrap();
-            clients.push((cli, cli_addr, csid, false, false));
+            clients.push((cli, cli_addr, false, false));
         }
 
         let mut srv_evs = Vec::new();
@@ -285,34 +283,31 @@ fn webrtc_str0m_stateful_chaos_fuzz_with_impairment() {
                     if step > 80 && rng.chance_ppm(40_000) {
                         continue;
                     }
-                    for (cli, cli_addr, _, _, _) in &mut clients {
+                    for (cli, cli_addr, _, _) in &mut clients {
                         if d.destination == *cli_addr {
                             let _ = cli.handle_datagram(d.source, d.destination, &d.payload, now);
                         }
                     }
                 }
 
-                for (idx, (cli, _, csid, connected, rejected)) in clients.iter_mut().enumerate() {
+                for (idx, (cli, _, connected, rejected)) in clients.iter_mut().enumerate() {
                     cli_evs.clear();
-                    let _ = cli.poll(now, &mut cli_evs, PollBudget::default());
+                    let _ = cli.poll_client(now, &mut cli_evs, PollBudget::default());
                     for ev in cli_evs.drain(..) {
                         match ev {
-                            TransportEvent::Connected { .. } => *connected = true,
-                            TransportEvent::Disconnected {
+                            ClientTransportEvent::Connected { .. } => *connected = true,
+                            ClientTransportEvent::Disconnected {
                                 reason: DisconnectReason::AuthRejected(403),
-                                ..
                             } => *rejected = true,
                             _ => {}
                         }
                     }
                     if *connected && (60..140).contains(&step) && step % 10 == 0 {
                         let _ = cli.try_send(
-                            *csid,
                             OutboundMessage::fast_input(vec![idx as u8, (step & 0xFF) as u8], None),
                             now,
                         );
                         let _ = cli.try_send(
-                            *csid,
                             OutboundMessage::reliable_ordered(vec![0xAA, idx as u8, step as u8]),
                             now,
                         );
@@ -330,11 +325,11 @@ fn webrtc_str0m_stateful_chaos_fuzz_with_impairment() {
         }
 
         assert!(
-            clients[0].3 && clients[1].3,
+            clients[0].2 && clients[1].2,
             "valid WebRTC clients must connect"
         );
         assert!(
-            clients[2].4,
+            clients[2].3,
             "bad WebRTC client must receive AuthRejected(403)"
         );
         assert!(
@@ -385,7 +380,7 @@ fn run_mixed_transport_mux_harness(per_transport: usize, bad_auth_count: usize, 
     let ws_url = format!("ws://127.0.0.1:{}", ws_srv.local_addr().port());
 
     let (rtc_srv, rtc_sig) = UdpWebRtcServerAdapter::bind_loopback(
-        rtc_cfg,
+        rtc_cfg.clone(),
         PrefixTokenAuth {
             prefix: b"MIX-OK:",
             next_peer: 2000,
@@ -418,14 +413,14 @@ fn run_mixed_transport_mux_harness(per_transport: usize, bad_auth_count: usize, 
     let now_ts = || Timestamp::from_micros(t_start.elapsed().as_micros().max(1) as u64);
 
     struct ClientSlot {
-        driver: Box<dyn TransportDriver>,
-        sid: Option<SessionId>,
+        driver: Box<dyn ClientTransport>,
+        connected: bool,
         is_ws: bool,
         ordered_sent: usize,
         echo_rx: usize,
         alive: bool,
     }
-    let connect = |kind, token: Vec<u8>| -> Box<dyn TransportDriver> {
+    let connect = |kind, token: Vec<u8>| -> Box<dyn ClientTransport> {
         match kind {
             0 => Box::new(
                 UdpClientDriver::connect(
@@ -452,16 +447,21 @@ fn run_mixed_transport_mux_harness(per_transport: usize, bad_auth_count: usize, 
                 WebSocketClientDriver::connect(ws_url.clone(), token, ws_cfg, rt.handle()).unwrap(),
             ),
             _ => Box::new(
-                UdpWebRtcClientAdapter::connect_loopback(rtc_cfg, token, &rtc_sig, now_ts())
-                    .unwrap()
-                    .0,
+                UdpWebRtcClientAdapter::connect_loopback(
+                    rtc_cfg.clone(),
+                    token,
+                    &rtc_sig,
+                    now_ts(),
+                )
+                .unwrap()
+                .0,
             ),
         }
     };
     let mut clients: Vec<_> = (0..total_valid)
         .map(|i| ClientSlot {
             driver: connect(i % 4, format!("MIX-OK:{i}").into_bytes()),
-            sid: None,
+            connected: false,
             is_ws: i % 4 == 2,
             ordered_sent: 0,
             echo_rx: 0,
@@ -490,17 +490,14 @@ fn run_mixed_transport_mux_harness(per_transport: usize, bad_auth_count: usize, 
 
         for c in &mut clients {
             cli_evs.clear();
-            let _ = c.driver.poll(now, &mut cli_evs, PollBudget::default());
+            let _ = c
+                .driver
+                .poll_client(now, &mut cli_evs, PollBudget::default());
             for ev in cli_evs.drain(..) {
-                if let TransportEvent::Disconnected { reason, .. } = ev {
+                if let ClientTransportEvent::Disconnected { reason } = ev {
                     panic!("valid client disconnected during handshake: {reason:?}");
                 }
-                if let TransportEvent::Connected {
-                    session,
-                    capabilities,
-                    ..
-                } = ev
-                {
+                if let ClientTransportEvent::Connected { capabilities, .. } = ev {
                     assert!(capabilities.obeys_zero_double_arq());
                     if c.is_ws {
                         assert_eq!(
@@ -509,7 +506,7 @@ fn run_mixed_transport_mux_harness(per_transport: usize, bad_auth_count: usize, 
                         );
                         assert_eq!(capabilities.effective_input_redundancy(4), 1);
                     }
-                    c.sid = Some(session);
+                    c.connected = true;
                 }
             }
             c.driver.flush(now);
@@ -519,13 +516,12 @@ fn run_mixed_transport_mux_harness(per_transport: usize, bad_auth_count: usize, 
                 continue;
             }
             cli_evs.clear();
-            let _ = bad.poll(now, &mut cli_evs, PollBudget::default());
+            let _ = bad.poll_client(now, &mut cli_evs, PollBudget::default());
             if cli_evs.iter().any(|e| {
                 matches!(
                     e,
-                    TransportEvent::Disconnected {
+                    ClientTransportEvent::Disconnected {
                         reason: DisconnectReason::AuthRejected(403),
-                        ..
                     }
                 )
             }) {
@@ -534,7 +530,7 @@ fn run_mixed_transport_mux_harness(per_transport: usize, bad_auth_count: usize, 
             bad.flush(now);
         }
 
-        if clients.iter().all(|c| c.sid.is_some())
+        if clients.iter().all(|c| c.connected)
             && srv_sessions.len() == total_valid
             && bad_clients.iter().all(|(_, rej)| *rej)
         {
@@ -552,7 +548,7 @@ fn run_mixed_transport_mux_harness(per_transport: usize, bad_auth_count: usize, 
         bad_clients.iter().all(|(_, rej)| *rej),
         "all {bad_auth_count} invalid-auth probes must receive AuthRejected(403)"
     );
-    assert!(clients.iter().all(|c| c.sid.is_some()));
+    assert!(clients.iter().all(|c| c.connected));
     assert_eq!(
         mux.driver(udp_key).unwrap().active_session_count(),
         per_transport
@@ -568,27 +564,27 @@ fn run_mixed_transport_mux_harness(per_transport: usize, bad_auth_count: usize, 
                 continue;
             }
             if t == ticks / 2 && idx < 4 {
-                if let Some(sid) = c.sid {
-                    c.driver.disconnect(sid, DisconnectReason::LocalClose(0));
+                if c.connected {
+                    c.driver.disconnect(DisconnectReason::LocalClose(0));
                     c.driver.flush(now);
                 }
                 c.alive = false;
                 churned += 1;
                 continue;
             }
-            if let Some(sid) = c.sid {
+            if c.connected {
                 let fast = OutboundMessage::fast_input(
                     vec![0xF0, (idx & 0xFF) as u8, (t & 0xFF) as u8],
                     None,
                 );
-                let _ = c.driver.try_send(sid, fast, now);
+                let _ = c.driver.try_send(fast, now);
                 if t % 4 == 0 {
                     let ord = OutboundMessage::reliable_ordered(vec![
                         0xC0,
                         (idx & 0xFF) as u8,
                         (t & 0xFF) as u8,
                     ]);
-                    if c.driver.try_send(sid, ord, now).is_ok() {
+                    if c.driver.try_send(ord, now).is_ok() {
                         c.ordered_sent += 1;
                     }
                 }
@@ -626,10 +622,14 @@ fn run_mixed_transport_mux_harness(per_transport: usize, bad_auth_count: usize, 
                 continue;
             }
             cli_evs.clear();
-            let _ = c.driver.poll(now, &mut cli_evs, PollBudget::default());
+            let _ = c
+                .driver
+                .poll_client(now, &mut cli_evs, PollBudget::default());
             for ev in cli_evs.drain(..) {
-                if let TransportEvent::Message(m) = ev
-                    && m.lane == Lane::ReliableOrdered
+                if let ClientTransportEvent::Message {
+                    lane: Lane::ReliableOrdered,
+                    ..
+                } = ev
                 {
                     c.echo_rx += 1;
                 }
@@ -665,10 +665,14 @@ fn run_mixed_transport_mux_harness(per_transport: usize, bad_auth_count: usize, 
                 continue;
             }
             cli_evs.clear();
-            let _ = c.driver.poll(now, &mut cli_evs, PollBudget::default());
+            let _ = c
+                .driver
+                .poll_client(now, &mut cli_evs, PollBudget::default());
             for ev in cli_evs.drain(..) {
-                if let TransportEvent::Message(m) = ev
-                    && m.lane == Lane::ReliableOrdered
+                if let ClientTransportEvent::Message {
+                    lane: Lane::ReliableOrdered,
+                    ..
+                } = ev
                 {
                     c.echo_rx += 1;
                 }
@@ -710,10 +714,8 @@ fn run_mixed_transport_mux_harness(per_transport: usize, bad_auth_count: usize, 
     // Phase 3: Clean teardown of all surviving clients -> verify zero leaked server sessions!
     let now = now_ts();
     for c in &mut clients {
-        if c.alive
-            && let Some(sid) = c.sid
-        {
-            c.driver.disconnect(sid, DisconnectReason::LocalClose(0));
+        if c.alive && c.connected {
+            c.driver.disconnect(DisconnectReason::LocalClose(0));
             c.driver.flush(now);
         }
     }
@@ -729,7 +731,9 @@ fn run_mixed_transport_mux_harness(per_transport: usize, bad_auth_count: usize, 
         }
         for c in &mut clients {
             cli_evs.clear();
-            let _ = c.driver.poll(now, &mut cli_evs, PollBudget::default());
+            let _ = c
+                .driver
+                .poll_client(now, &mut cli_evs, PollBudget::default());
         }
         std::thread::yield_now();
     }
@@ -916,13 +920,13 @@ fn churn_memory_rooms() {
                 }
             }
         }
-        let local = client.session_id().unwrap();
+        assert!(client.is_connected());
         client
             .driver_mut()
-            .disconnect(local, DisconnectReason::LocalClose(0));
+            .disconnect(DisconnectReason::LocalClose(0));
         let _ = client.poll(now, budget, &mut ce);
         let _ = server.poll(now, budget, &mut se);
-        assert!(client.session_id().is_none());
+        assert!(!client.is_connected());
         assert_eq!(server.peer_count(), 0);
         assert_eq!(server.in_game_peer_count(), 0);
         assert_eq!(server.session_for_peer(peer), None);
@@ -1006,11 +1010,11 @@ fn churn_udp() {
             now = now.saturating_add_micros(1000);
             transfer(&mut server, &mut client, now, false);
             let _ = server.poll(now, &mut se, PollBudget::default());
-            let _ = client.poll(now, &mut ce, PollBudget::default());
+            let _ = client.poll_client(now, &mut ce, PollBudget::default());
             if server.active_session_count() == 1
                 && ce
                     .iter()
-                    .any(|e| matches!(e, TransportEvent::Connected { .. }))
+                    .any(|e| matches!(e, ClientTransportEvent::Connected { .. }))
             {
                 break;
             }
@@ -1021,10 +1025,10 @@ fn churn_udp() {
         );
         assert!(
             ce.iter()
-                .any(|e| matches!(e, TransportEvent::Connected { .. }))
+                .any(|e| matches!(e, ClientTransportEvent::Connected { .. }))
         );
         assert_eq!(server.active_session_count(), 1);
-        client.disconnect(client.session_id(), DisconnectReason::LocalClose(0));
+        client.disconnect(DisconnectReason::LocalClose(0));
         transfer(&mut server, &mut client, now, false);
         let _ = server.poll(now, &mut se, PollBudget::default());
         assert!(
@@ -1133,7 +1137,7 @@ fn soak_long_uptime_timestamps_and_high_sequence_boundaries() {
                 pongs += 1;
             }
         }
-        if client.stage() == PeerStage::Loading && client.session_id().is_some() {
+        if client.stage() == PeerStage::Loading && client.is_connected() {
             client.signal_in_game().unwrap();
         }
         dropped
@@ -1186,7 +1190,7 @@ fn soak_long_uptime_timestamps_and_high_sequence_boundaries() {
         pump(&mut server, &mut client, now, false);
     }
     assert_eq!(server.peer_count(), 0);
-    assert!(client.session_id().is_none());
+    assert!(!client.is_connected());
     assert!(pongs >= 5, "clock stalled: {pongs} responses");
     let hub = server.mux().driver(key).unwrap();
     assert_eq!(

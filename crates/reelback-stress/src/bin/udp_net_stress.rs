@@ -16,8 +16,8 @@ use std::net::{IpAddr, SocketAddr, UdpSocket};
 use std::time::{Duration, Instant};
 
 use reelback_core::{
-    DisconnectReason, Lane, OutboundMessage, PollBudget, SequentialAuthHook, SessionId, Timestamp,
-    TransportDriver, TransportEvent,
+    ClientTransport, ClientTransportEvent, DisconnectReason, Lane, OutboundMessage, PollBudget,
+    SequentialAuthHook, Timestamp, TransportDriver, TransportEvent,
 };
 use reelback_udp::wire::{DATA_HEADER_BYTES, TAG_DATA};
 use reelback_udp::{
@@ -213,7 +213,6 @@ fn run_fairness(
 
     struct UdpFlow {
         driver: UdpClientDriver,
-        sid: SessionId,
         connected: bool,
         bulk_chunks_done: usize,
         bulk_bytes_rx: usize,
@@ -234,10 +233,8 @@ fn run_fairness(
                 now(),
             )
             .expect("connect udp flow");
-            let sid = drv.session_id();
             UdpFlow {
                 driver: drv,
-                sid,
                 connected: false,
                 bulk_chunks_done: 0,
                 bulk_bytes_rx: 0,
@@ -249,20 +246,18 @@ fn run_fairness(
         })
         .collect();
 
-    let mut ws_comp: Option<(WebSocketClientDriver, SessionId, bool, usize, usize)> =
-        if tcp_competitor {
-            let drv = WebSocketClientDriver::connect(
-                format!("ws://{server_ip}:{ws_port}/"),
-                b"tcp-comp".to_vec(),
-                ws_config(),
-                rt.handle(),
-            )
-            .expect("connect ws competitor");
-            let sid = drv.session_id();
-            Some((drv, sid, false, 0, 0))
-        } else {
-            None
-        };
+    let mut ws_comp: Option<(WebSocketClientDriver, bool, usize, usize)> = if tcp_competitor {
+        let drv = WebSocketClientDriver::connect(
+            format!("ws://{server_ip}:{ws_port}/"),
+            b"tcp-comp".to_vec(),
+            ws_config(),
+            rt.handle(),
+        )
+        .expect("connect ws competitor");
+        Some((drv, false, 0, 0))
+    } else {
+        None
+    };
 
     // Wait for all flows to connect.
     let mut evs = Vec::new();
@@ -271,10 +266,10 @@ fn run_fairness(
         let mut all_ready = true;
         for f in &mut flows {
             evs.clear();
-            let _ = f.driver.poll(t, &mut evs, budget);
+            let _ = f.driver.poll_client(t, &mut evs, budget);
             if evs
                 .iter()
-                .any(|e| matches!(e, TransportEvent::Connected { .. }))
+                .any(|e| matches!(e, ClientTransportEvent::Connected { .. }))
             {
                 f.connected = true;
             }
@@ -282,12 +277,12 @@ fn run_fairness(
                 all_ready = false;
             }
         }
-        if let Some((drv, _, connected, _, _)) = &mut ws_comp {
+        if let Some((drv, connected, _, _)) = &mut ws_comp {
             evs.clear();
-            let _ = drv.poll(t, &mut evs, budget);
+            let _ = drv.poll_client(t, &mut evs, budget);
             if evs
                 .iter()
-                .any(|e| matches!(e, TransportEvent::Connected { .. }))
+                .any(|e| matches!(e, ClientTransportEvent::Connected { .. }))
             {
                 *connected = true;
             }
@@ -312,16 +307,14 @@ fn run_fairness(
         f.bulk_started_at = Some(bench_start);
         f.driver
             .try_send(
-                f.sid,
                 OutboundMessage::reliable_ordered(bulk_req_payload(FAIRNESS_BULK_BYTES)),
                 now(),
             )
             .unwrap();
     }
-    if let Some((drv, sid, _, sent_reqs, _)) = &mut ws_comp {
+    if let Some((drv, _, sent_reqs, _)) = &mut ws_comp {
         for _ in 0..3 {
             let _ = drv.try_send(
-                *sid,
                 OutboundMessage::reliable_ordered(bulk_req_payload(FAIRNESS_BULK_BYTES)),
                 now(),
             );
@@ -348,29 +341,28 @@ fn run_fairness(
                 payload.extend_from_slice(&(f.fast_sent as u64).to_le_bytes());
                 payload.extend_from_slice(&t.as_micros().to_le_bytes());
                 if f.driver
-                    .try_send(f.sid, OutboundMessage::fast_input(payload, None), now())
+                    .try_send(OutboundMessage::fast_input(payload, None), now())
                     .is_ok()
                 {
                     f.fast_sent += 1;
                 }
             }
             evs.clear();
-            let _ = f.driver.poll(t, &mut evs, budget);
+            let _ = f.driver.poll_client(t, &mut evs, budget);
             for ev in &evs {
-                if let TransportEvent::Message(m) = ev {
-                    match m.lane {
-                        Lane::UnreliableLatest if m.payload.len() == 16 => {
-                            let sent_us = u64::from_le_bytes(m.payload[8..16].try_into().unwrap());
+                if let ClientTransportEvent::Message { lane, payload, .. } = ev {
+                    match lane {
+                        Lane::UnreliableLatest if payload.len() == 16 => {
+                            let sent_us = u64::from_le_bytes(payload[8..16].try_into().unwrap());
                             let rtt_ms =
                                 (now().as_micros().saturating_sub(sent_us) as f64) / 1000.0;
                             f.fast_rtts_ms.push(rtt_ms);
                         }
                         Lane::ReliableBulk => {
                             f.bulk_chunks_done += 1;
-                            f.bulk_bytes_rx += m.payload.len();
+                            f.bulk_bytes_rx += payload.len();
                             if f.bulk_chunks_done < target_bulks_per_udp {
                                 let _ = f.driver.try_send(
-                                    f.sid,
                                     OutboundMessage::reliable_ordered(bulk_req_payload(
                                         FAIRNESS_BULK_BYTES,
                                     )),
@@ -387,17 +379,19 @@ fn run_fairness(
             f.driver.flush(t);
         }
 
-        if let Some((drv, sid, _, sent_reqs, rx_bytes)) = &mut ws_comp {
+        if let Some((drv, _, sent_reqs, rx_bytes)) = &mut ws_comp {
             evs.clear();
-            let _ = drv.poll(t, &mut evs, budget);
+            let _ = drv.poll_client(t, &mut evs, budget);
             for ev in &evs {
-                if let TransportEvent::Message(m) = ev
-                    && m.lane == Lane::ReliableBulk
+                if let ClientTransportEvent::Message {
+                    lane: Lane::ReliableBulk,
+                    payload,
+                    ..
+                } = ev
                 {
-                    *rx_bytes += m.payload.len();
+                    *rx_bytes += payload.len();
                     if *sent_reqs < 16 {
                         let _ = drv.try_send(
-                            *sid,
                             OutboundMessage::reliable_ordered(bulk_req_payload(
                                 FAIRNESS_BULK_BYTES,
                             )),
@@ -426,7 +420,7 @@ fn run_fairness(
     let mut metrics = Vec::new();
     for (idx, f) in flows.iter_mut().enumerate() {
         f.fast_rtts_ms.sort_by(|a, b| a.total_cmp(b));
-        let tel = f.driver.telemetry(f.sid, now());
+        let tel = f.driver.telemetry(now());
         let dur_raw = f
             .bulk_finished_at
             .unwrap_or_else(Instant::now)
@@ -446,7 +440,7 @@ fn run_fairness(
                 .as_ref()
                 .and_then(|x| x.acked_bandwidth_bps.map(|b| b / 1000)),
         });
-        f.driver.disconnect(f.sid, DisconnectReason::LocalClose(0));
+        f.driver.disconnect(DisconnectReason::LocalClose(0));
     }
 
     println!(
@@ -473,7 +467,7 @@ fn run_fairness(
             m.est_bw_kbps.map_or_else(|| "-".into(), |v| v.to_string()),
         );
     }
-    if let Some((mut drv, sid, _, _, rx_bytes)) = ws_comp {
+    if let Some((mut drv, _, _, rx_bytes)) = ws_comp {
         let tcp_kbps = (rx_bytes as f64 * 8.0) / (total_elapsed * 1000.0);
         println!(
             "{:<18} | {:>9} | {:>11.1} | {:>9} | {:>8} | {:>8} | {:>10}",
@@ -485,7 +479,7 @@ fn run_fairness(
             "-",
             "-"
         );
-        drv.disconnect(sid, DisconnectReason::LocalClose(0));
+        drv.disconnect(DisconnectReason::LocalClose(0));
     }
 
     let sum: f64 = rates.iter().sum();
@@ -530,17 +524,16 @@ fn run_gemodel(server_ip: IpAddr, udp_port: u16) {
         now(),
     )
     .expect("connect udp gemodel");
-    let sid = cli.session_id();
 
     let mut evs = Vec::new();
     let mut connected = false;
     while start.elapsed() < Duration::from_secs(10) {
         let t = now();
         evs.clear();
-        let _ = cli.poll(t, &mut evs, budget);
+        let _ = cli.poll_client(t, &mut evs, budget);
         if evs
             .iter()
-            .any(|e| matches!(e, TransportEvent::Connected { .. }))
+            .any(|e| matches!(e, ClientTransportEvent::Connected { .. }))
         {
             connected = true;
             break;
@@ -554,14 +547,12 @@ fn run_gemodel(server_ip: IpAddr, udp_port: u16) {
 
     // Request 128 KiB Bulk + send 64 sequential Ordered RPCs + 180 x 60 Hz Fast pings!
     cli.try_send(
-        sid,
         OutboundMessage::reliable_ordered(bulk_req_payload(GEMODEL_BULK_BYTES)),
         now(),
     )
     .unwrap();
     for idx in 0u32..64 {
         cli.try_send(
-            sid,
             OutboundMessage::reliable_ordered(format!("ge-rpc-{idx}").into_bytes()),
             now(),
         )
@@ -584,7 +575,7 @@ fn run_gemodel(server_ip: IpAddr, udp_port: u16) {
             payload.extend_from_slice(&(fast_sent as u64).to_le_bytes());
             payload.extend_from_slice(&t.as_micros().to_le_bytes());
             if cli
-                .try_send(sid, OutboundMessage::fast_input(payload, None), now())
+                .try_send(OutboundMessage::fast_input(payload, None), now())
                 .is_ok()
             {
                 fast_sent += 1;
@@ -593,20 +584,20 @@ fn run_gemodel(server_ip: IpAddr, udp_port: u16) {
         }
 
         evs.clear();
-        let _ = cli.poll(t, &mut evs, budget);
+        let _ = cli.poll_client(t, &mut evs, budget);
         for ev in &evs {
-            if let TransportEvent::Message(m) = ev {
-                match m.lane {
-                    Lane::UnreliableLatest if m.payload.len() == 16 => {
-                        let sent_us = u64::from_le_bytes(m.payload[8..16].try_into().unwrap());
+            if let ClientTransportEvent::Message { lane, payload, .. } = ev {
+                match lane {
+                    Lane::UnreliableLatest if payload.len() == 16 => {
+                        let sent_us = u64::from_le_bytes(payload[8..16].try_into().unwrap());
                         let rtt_ms = (now().as_micros().saturating_sub(sent_us) as f64) / 1000.0;
                         fast_rtts_ms.push(rtt_ms);
                     }
-                    Lane::ReliableBulk if m.payload.len() == GEMODEL_BULK_BYTES => {
+                    Lane::ReliableBulk if payload.len() == GEMODEL_BULK_BYTES => {
                         got_bulk = true;
                     }
                     Lane::ReliableOrdered => {
-                        if let Ok(s) = String::from_utf8(m.payload.to_vec()) {
+                        if let Ok(s) = String::from_utf8(payload.to_vec()) {
                             ordered_rx.push(s);
                         }
                     }
@@ -623,7 +614,7 @@ fn run_gemodel(server_ip: IpAddr, udp_port: u16) {
     }
 
     fast_rtts_ms.sort_by(|a, b| a.total_cmp(b));
-    let tel = cli.telemetry(sid, now()).expect("telemetry");
+    let tel = cli.telemetry(now()).expect("telemetry");
     println!("\n=== Gilbert-Elliott Burst Loss + Reorder Stress ===");
     println!(
         "Bulk 128KiB: {} | Ordered FIFO: {}/64 | Fast Rx: {}/{} | P50={:.2}ms P95={:.2}ms P99={:.2}ms | Retransmits bulk={} ordered={}",
@@ -650,7 +641,7 @@ fn run_gemodel(server_ip: IpAddr, udp_port: u16) {
         fast_rtts_ms.len() >= 100,
         "majority of Lane 0 fast pings must arrive despite burst loss"
     );
-    cli.disconnect(sid, DisconnectReason::LocalClose(0));
+    cli.disconnect(DisconnectReason::LocalClose(0));
 }
 
 fn run_nat_migration(server_ip: IpAddr, udp_port: u16) {
@@ -678,7 +669,6 @@ fn run_nat_migration(server_ip: IpAddr, udp_port: u16) {
         now(),
     )
     .expect("valid UDP auth payload");
-    let sid = client.session_id();
     let mut rx_buf = [0u8; 2048];
     let mut evs = Vec::new();
     let mut connected = false;
@@ -687,7 +677,7 @@ fn run_nat_migration(server_ip: IpAddr, udp_port: u16) {
     let mut pump = |sock: &UdpSocket,
                     cli: &mut UdpClientCore,
                     t: Timestamp,
-                    out_evs: &mut Vec<TransportEvent>,
+                    out_evs: &mut Vec<ClientTransportEvent>,
                     conn_id_out: &mut Option<[u8; 8]>| {
         for d in cli.drain_outbound() {
             if conn_id_out.is_none()
@@ -704,7 +694,7 @@ fn run_nat_migration(server_ip: IpAddr, udp_port: u16) {
             cli.receive_datagram(UdpPeerAddr::from(from), &rx_buf[..n], t);
         }
         out_evs.clear();
-        let _ = cli.poll(t, out_evs, budget);
+        let _ = cli.poll_client(t, out_evs, budget);
         for d in cli.drain_outbound() {
             if conn_id_out.is_none()
                 && d.payload.first().copied() == Some(TAG_DATA)
@@ -728,7 +718,7 @@ fn run_nat_migration(server_ip: IpAddr, udp_port: u16) {
         );
         if evs
             .iter()
-            .any(|e| matches!(e, TransportEvent::Connected { .. }))
+            .any(|e| matches!(e, ClientTransportEvent::Connected { .. }))
         {
             connected = true;
             break;
@@ -748,12 +738,11 @@ fn run_nat_migration(server_ip: IpAddr, udp_port: u16) {
         .iter()
         .fold(0u32, |acc, &b| acc.wrapping_add(u32::from(b)));
     client
-        .try_send(sid, OutboundMessage::reliable_bulk(bulk_blob), now())
+        .try_send(OutboundMessage::reliable_bulk(bulk_blob), now())
         .unwrap();
     for idx in 0u32..30 {
         client
             .try_send(
-                sid,
                 OutboundMessage::reliable_ordered(format!("pre-{idx}").into_bytes()),
                 now(),
             )
@@ -786,7 +775,6 @@ fn run_nat_migration(server_ip: IpAddr, udp_port: u16) {
             for idx in 0u32..30 {
                 client
                     .try_send(
-                        sid,
                         OutboundMessage::reliable_ordered(format!("post-{idx}").into_bytes()),
                         now(),
                     )
@@ -795,7 +783,6 @@ fn run_nat_migration(server_ip: IpAddr, udp_port: u16) {
             for idx in 0u32..20 {
                 client
                     .try_send(
-                        sid,
                         OutboundMessage::fast_input(format!("fast-{idx}").into_bytes(), None),
                         now(),
                     )
@@ -824,18 +811,18 @@ fn run_nat_migration(server_ip: IpAddr, udp_port: u16) {
             &mut observed_conn_id,
         );
         for ev in &evs {
-            if let TransportEvent::Message(m) = ev {
-                match m.lane {
+            if let ClientTransportEvent::Message { lane, payload, .. } = ev {
+                match lane {
                     Lane::UnreliableLatest if migrated => post_fast_rx += 1,
                     Lane::ReliableOrdered => {
-                        if m.payload.len() == 12 && &m.payload[..4] == b"BDON" {
+                        if payload.len() == 12 && &payload[..4] == b"BDON" {
                             let len =
-                                u32::from_le_bytes(m.payload[4..8].try_into().unwrap()) as usize;
-                            let sum = u32::from_le_bytes(m.payload[8..12].try_into().unwrap());
+                                u32::from_le_bytes(payload[4..8].try_into().unwrap()) as usize;
+                            let sum = u32::from_le_bytes(payload[8..12].try_into().unwrap());
                             assert_eq!(len, NAT_BULK_BYTES);
                             assert_eq!(sum, expected_sum);
                             bulk_acked = true;
-                        } else if let Ok(s) = String::from_utf8(m.payload.to_vec()) {
+                        } else if let Ok(s) = String::from_utf8(payload.to_vec()) {
                             ordered_rx.push(s);
                         }
                     }
@@ -893,7 +880,6 @@ fn run_high_bdp(server_ip: IpAddr, udp_port: u16) {
         now(),
     )
     .expect("connect high-BDP client");
-    let sid = client.session_id();
     let mut events = Vec::new();
     let mut requested = None;
     let mut bulk_time = None;
@@ -908,14 +894,13 @@ fn run_high_bdp(server_ip: IpAddr, udp_port: u16) {
 
     while start.elapsed() < Duration::from_secs(25) {
         let t = now();
-        let _ = client.poll(t, &mut events, PollBudget::default());
+        let _ = client.poll_client(t, &mut events, PollBudget::default());
         for event in events.drain(..) {
             match event {
-                TransportEvent::Connected { .. } => {
+                ClientTransportEvent::Connected { .. } => {
                     requested = Some(Instant::now());
                     client
                         .try_send(
-                            sid,
                             OutboundMessage::reliable_ordered(bulk_req_payload(BULK)),
                             now(),
                         )
@@ -923,21 +908,17 @@ fn run_high_bdp(server_ip: IpAddr, udp_port: u16) {
                     for idx in 0..RPCS {
                         let rpc = format!("hbdp-rpc-{idx}");
                         client
-                            .try_send(
-                                sid,
-                                OutboundMessage::reliable_ordered(rpc.into_bytes()),
-                                now(),
-                            )
+                            .try_send(OutboundMessage::reliable_ordered(rpc.into_bytes()), now())
                             .expect("queue ordered RPC");
                     }
                 }
-                TransportEvent::Message(msg) => match msg.lane {
+                ClientTransportEvent::Message { lane, payload, .. } => match lane {
                     Lane::ReliableOrderedGameplay | Lane::ReliableUnordered => continue,
                     Lane::ReliableBulk => {
                         let elapsed = requested.expect("unsolicited bulk").elapsed();
-                        assert_eq!(msg.payload.len(), BULK, "wrong bulk length");
+                        assert_eq!(payload.len(), BULK, "wrong bulk length");
                         assert!(
-                            msg.payload
+                            payload
                                 .iter()
                                 .enumerate()
                                 .all(|(i, &byte)| byte == bulk_byte(i)),
@@ -948,7 +929,7 @@ fn run_high_bdp(server_ip: IpAddr, udp_port: u16) {
                     }
                     Lane::ReliableOrdered => {
                         assert_eq!(
-                            msg.payload,
+                            payload,
                             format!("hbdp-rpc-{ordered}").as_bytes(),
                             "strict FIFO violated"
                         );
@@ -956,7 +937,7 @@ fn run_high_bdp(server_ip: IpAddr, udp_port: u16) {
                     }
                     Lane::UnreliableFast | Lane::UnreliableLatest => {
                         let seq = u32::from_le_bytes(
-                            msg.payload.as_slice().try_into().expect("invalid probe"),
+                            payload.as_slice().try_into().expect("invalid probe"),
                         );
                         let idx = seq as usize;
                         if let Some(stamp) = sent_at.get_mut(idx).and_then(Option::take) {
@@ -971,7 +952,7 @@ fn run_high_bdp(server_ip: IpAddr, udp_port: u16) {
                         }
                     }
                 },
-                TransportEvent::Disconnected { reason, .. } => {
+                ClientTransportEvent::Disconnected { reason } => {
                     panic!("high-BDP disconnect {reason:?}")
                 }
                 _ => {}
@@ -985,7 +966,7 @@ fn run_high_bdp(server_ip: IpAddr, udp_port: u16) {
             let stamp = now();
             let probe = (sent as u32).to_le_bytes().to_vec();
             client
-                .try_send(sid, OutboundMessage::fast_input(probe, None), now())
+                .try_send(OutboundMessage::fast_input(probe, None), now())
                 .expect("queue fast probe");
             sent_at[sent] = Some(stamp);
             sent += 1;
@@ -1018,7 +999,7 @@ fn run_high_bdp(server_ip: IpAddr, udp_port: u16) {
             max_consecutive_lost = max_consecutive_lost.max(cur_lost);
         }
     }
-    let tel = client.telemetry(sid, now()).expect("high-BDP telemetry");
+    let tel = client.telemetry(now()).expect("high-BDP telemetry");
     let metric = |value: Option<u64>| {
         value.map_or_else(|| "-".into(), |v| format!("{:.2}", v as f64 / 1000.0))
     };

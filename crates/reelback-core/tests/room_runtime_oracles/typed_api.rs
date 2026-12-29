@@ -494,31 +494,39 @@ fn td07_in_memory_server_skips_oversized_front_without_starving_sibling() {
     let mut evs = Vec::new();
     let _ = mem_fair.poll(t0, &mut evs, PollBudget::default());
     let mut c_ev = Vec::new();
-    let _ = big_cli.poll(t0, &mut c_ev, PollBudget::default());
-    let big_sid = match c_ev.first() {
-        Some(TransportEvent::Connected { session, .. }) => *session,
-        _ => panic!("big client must connect"),
-    };
+    let _ = reelback_core::ClientTransport::poll_client(
+        &mut big_cli,
+        t0,
+        &mut c_ev,
+        PollBudget::default(),
+    );
+    assert!(matches!(
+        c_ev.first(),
+        Some(reelback_core::ClientTransportEvent::Connected { .. })
+    ));
     c_ev.clear();
-    let _ = small_cli.poll(t0, &mut c_ev, PollBudget::default());
-    let small_sid = match c_ev.first() {
-        Some(TransportEvent::Connected { session, .. }) => *session,
-        _ => panic!("small client must connect"),
-    };
-    big_cli
-        .try_send(
-            big_sid,
-            OutboundMessage::reliable_ordered(vec![0xAA; 200]),
-            Timestamp::ZERO,
-        )
-        .unwrap();
-    small_cli
-        .try_send(
-            small_sid,
-            OutboundMessage::reliable_ordered(vec![0xBB; 16]),
-            Timestamp::ZERO,
-        )
-        .unwrap();
+    let _ = reelback_core::ClientTransport::poll_client(
+        &mut small_cli,
+        t0,
+        &mut c_ev,
+        PollBudget::default(),
+    );
+    assert!(matches!(
+        c_ev.first(),
+        Some(reelback_core::ClientTransportEvent::Connected { .. })
+    ));
+    reelback_core::ClientTransport::try_send(
+        &mut big_cli,
+        OutboundMessage::reliable_ordered(vec![0xAA; 200]),
+        Timestamp::ZERO,
+    )
+    .unwrap();
+    reelback_core::ClientTransport::try_send(
+        &mut small_cli,
+        OutboundMessage::reliable_ordered(vec![0xBB; 16]),
+        Timestamp::ZERO,
+    )
+    .unwrap();
     evs.clear();
     let out = mem_fair.poll(
         Timestamp::from_millis(12),
@@ -832,9 +840,12 @@ fn stationary_reupgrade_after_only_the_first_wide_ack_reaches_server() {
     let _ = server.poll(now, PollBudget::default(), &mut vec![]);
     broadcast(&mut server, 5, ViewMask::ALL);
     let mut events = vec![];
-    let _ = client
-        .driver_mut()
-        .poll(now, &mut events, PollBudget::default());
+    let _ = reelback_core::ClientTransport::poll_client(
+        client.driver_mut(),
+        now,
+        &mut events,
+        PollBudget::default(),
+    );
     assert!(events.is_empty(), "a confirmed view should not be resent");
 }
 

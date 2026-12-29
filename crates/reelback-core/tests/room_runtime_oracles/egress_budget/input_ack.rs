@@ -82,7 +82,7 @@ fn continuous_inputs_leave_the_full_mtu_available_for_atomic_groups() {
             .set_entity_replication_group(entity(id, 0), 1);
     }
     room.step(1, 3);
-    let sid = room.clients[0].session_id().unwrap();
+    let sid = room.clients[0].driver().session_id();
     // Measure the first full batch without an ACK on an identical link.
     let mut reference = single(ServerRoomConfig::default());
     reference.step(1, 3);
@@ -126,7 +126,7 @@ fn reliable_fallback_sheds_only_snapshots_and_acks_the_last_input() {
         );
         room.step(1, 1);
         if !initially_fallback {
-            let sid = room.clients[0].session_id().unwrap();
+            let sid = room.clients[0].driver().session_id();
             room.capture_mut().reliable_fallback = true;
             assert!(room.capture_mut().inner.set_payload_limits(
                 sid,
@@ -194,7 +194,7 @@ fn dynamic_mtu_includes_the_prefix_and_tiny_packets_fall_back() {
     for mtu in [ACK_BYTES + STATE_BATCH_HEADER_BYTES, 80] {
         let mut room = single(ServerRoomConfig::wan_tuned(EgressBudgetConfig::default()));
         room.step(1, 10);
-        let sid = room.clients[0].session_id().unwrap();
+        let sid = room.clients[0].driver().session_id();
         assert!(room.capture_mut().inner.set_payload_limits(
             sid,
             PayloadLimits {

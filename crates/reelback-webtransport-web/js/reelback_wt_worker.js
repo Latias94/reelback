@@ -13,7 +13,7 @@
 
 "use strict";
 
-const WT_PROTOCOL_VERSION = 1;
+const WT_PROTOCOL_VERSION = 2;
 const WS_PROTOCOL_VERSION = 2;
 const MIN_BULK_STREAMS = 2;
 const MAX_BULK_STREAMS = 4;
@@ -21,6 +21,7 @@ const MAX_AUTH_PAYLOAD_BYTES = 16 * 1024;
 
 const STREAM_ROLE_ORDERED = 0x01;
 const STREAM_ROLE_BULK_BASE = 0x02;
+const STREAM_ROLE_GAMEPLAY = 0x06;
 
 const FRAME_TAG_HANDSHAKE_REQ = 0x01;
 const FRAME_TAG_HANDSHAKE_OK = 0x02;
@@ -31,6 +32,7 @@ const FRAME_TAG_DATA = 0x10;
 const DATAGRAM_TAG_DATA = 0x20;
 const DATAGRAM_TAG_PING = 0x21;
 const DATAGRAM_TAG_PONG = 0x22;
+const DATAGRAM_TAG_RECEIVED_BYTES = 0x24;
 
 const LANE_FAST = 0;
 const LANE_LATEST = 1;
@@ -39,7 +41,6 @@ const LANE_BULK = 3;
 const LANE_ORDERED = 4;
 const LANE_GAMEPLAY = 5;
 const FRAME_TAG_UNORDERED = 0x11;
-const FRAME_TAG_GAMEPLAY = 0x12;
 const DATAGRAM_TAG_LATEST = 0x23;
 const unreliable = lane => lane === LANE_FAST || lane === LANE_LATEST;
 
@@ -294,6 +295,7 @@ function createWorkerRuntime({
     let reportedMtu = null;
     let transport = null;
     let orderedWriter = null;
+    let gameplayWriter = null;
     let bulkWriters = [];
     let datagramWriter = null;
     let keepaliveTimer = null;
@@ -407,7 +409,6 @@ function createWorkerRuntime({
             return handleRejection(frame.body, 11);
           }
           const semantic = frame.tag === FRAME_TAG_DATA ? lane :
-            lane === LANE_ORDERED && frame.tag === FRAME_TAG_GAMEPLAY ? LANE_GAMEPLAY :
             lane === LANE_BULK && frame.tag === FRAME_TAG_UNORDERED ? LANE_UNORDERED : null;
           if (semantic === null || frame.body.byteLength > maxReliable) {
             cleanupAndNotify("transport_fault", 11);
@@ -458,6 +459,8 @@ function createWorkerRuntime({
               const rttUs = Math.max(0, Math.round((nowMs() - sentMs) * 1000));
               if (!hidden && rttUs < 5000000) postMessage({ type: "rtt", rttUs });
             }
+          } else if (tag === DATAGRAM_TAG_RECEIVED_BYTES && value.byteLength === 9) {
+            // Optional v2 receiver goodput telemetry frame; ignore safely if not consumed locally.
           }
         }
       } catch (_) {
@@ -578,7 +581,15 @@ function createWorkerRuntime({
         }
         maxReliable = Math.min(maxReliable, negotiatedMaxRel);
 
-        // 2. Open fixed 2..=4 long-lived bulk stream pool ONCE (zero dynamic opens!).
+        // 2. Open dedicated Lane 5 gameplay stream (`0x06`) + fixed 2..=4 bulk stream pool ONCE
+        // (total 4..=6 long-lived bidirectional streams; zero dynamic stream opens!).
+        const gpStream = await openStream(localTransport);
+        if (expired()) return;
+        gameplayWriter = gpStream.writer;
+        const gameplayReader = gpStream.reader;
+        await gameplayWriter.write(new Uint8Array([STREAM_ROLE_GAMEPLAY]));
+        if (expired()) return;
+
         bulkWriters = [];
         const bulkReaders = [];
         for (let slot = 0; slot < negotiatedPool; slot++) {
@@ -609,6 +620,7 @@ function createWorkerRuntime({
 
         // 3. Start background pumps + independent Worker keepalive ping & MTU poll loop.
         pumpStreamReads(ordReader, LANE_ORDERED);
+        pumpStreamReads(gameplayReader, LANE_GAMEPLAY);
         for (const br of bulkReaders) {
           pumpStreamReads(br, LANE_BULK);
         }
@@ -668,12 +680,18 @@ function createWorkerRuntime({
       }
 
       try {
-        if (lane === LANE_ORDERED || lane === LANE_GAMEPLAY) {
+        if (lane === LANE_ORDERED) {
           if (!orderedWriter) {
             postMessage({ type: "tx_ack", lane, bytes, delivered: false });
             return;
           }
-          await orderedWriter.write(encodeStreamFrame(lane === LANE_GAMEPLAY ? FRAME_TAG_GAMEPLAY : FRAME_TAG_DATA, payload, maxReliable));
+          await orderedWriter.write(encodeStreamFrame(FRAME_TAG_DATA, payload, maxReliable));
+        } else if (lane === LANE_GAMEPLAY) {
+          if (!gameplayWriter) {
+            postMessage({ type: "tx_ack", lane, bytes, delivered: false });
+            return;
+          }
+          await gameplayWriter.write(encodeStreamFrame(FRAME_TAG_DATA, payload, maxReliable));
         } else if (lane === LANE_BULK || lane === LANE_UNORDERED) {
           if (bulkWriters.length === 0) {
             postMessage({ type: "tx_ack", lane, bytes, delivered: false });

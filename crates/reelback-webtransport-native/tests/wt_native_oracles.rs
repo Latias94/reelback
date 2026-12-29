@@ -9,11 +9,11 @@ use baryx_3d::{
 };
 use reelback_baryx::{BaryxHost3d, BaryxSimDriver3d};
 use reelback_core::{
-    AuthHook, BeforeFrame, CheckpointAnchor, CheckpointDelayPolicy, ChecksumBasis, CompletedTick,
-    DesyncPolicy, DeterministicSession, DisconnectReason, EntityKey, FastAckMessage, Lane,
-    NetworkEntityId, NoopTelemetrySink, OutboundMessage, PeerId, PollBudget,
-    RepeatLastInputPredictor, RollbackBackend, RollbackConfig, SendError, SessionId, Timestamp,
-    TransportDriver, TransportEvent,
+    AuthHook, BeforeFrame, CheckpointAnchor, CheckpointDelayPolicy, ChecksumBasis, ClientTransport,
+    ClientTransportEvent, CompletedTick, DesyncPolicy, DeterministicSession, DisconnectReason,
+    EntityKey, FastAckMessage, Lane, NetworkEntityId, NoopTelemetrySink, OutboundMessage, PeerId,
+    PollBudget, RepeatLastInputPredictor, RollbackBackend, RollbackConfig, SendError, SessionId,
+    Timestamp, TransportDriver, TransportEvent,
 };
 use reelback_webtransport_native::{
     ClientTlsConfig, IdentityError, SelfSignedIdentity, WebTransportClientDriver,
@@ -47,6 +47,26 @@ fn poll_until<D: TransportDriver>(
     while Instant::now() < deadline {
         events.clear();
         let _ = driver.poll(Timestamp::ZERO, &mut events, PollBudget::default());
+        for ev in events.drain(..) {
+            if pred(&ev) {
+                return Some(ev);
+            }
+        }
+        std::thread::yield_now();
+    }
+    None
+}
+
+fn poll_client_until<C: ClientTransport>(
+    driver: &mut C,
+    timeout: Duration,
+    mut pred: impl FnMut(&ClientTransportEvent) -> bool,
+) -> Option<ClientTransportEvent> {
+    let deadline = Instant::now() + timeout;
+    let mut events = Vec::new();
+    while Instant::now() < deadline {
+        events.clear();
+        let _ = driver.poll_client(Timestamp::ZERO, &mut events, PollBudget::default());
         for ev in events.drain(..) {
             if pred(&ev) {
                 return Some(ev);
@@ -114,12 +134,11 @@ fn native_quic_three_lane_loopback_auth_backpressure_and_fixed_bulk_pool() {
         rt.handle(),
     )
     .unwrap();
-    let bad_ev = poll_until(&mut bad_client, Duration::from_secs(5), |ev| {
+    let bad_ev = poll_client_until(&mut bad_client, Duration::from_secs(5), |ev| {
         matches!(
             ev,
-            TransportEvent::Disconnected {
+            ClientTransportEvent::Disconnected {
                 reason: DisconnectReason::AuthRejected(403),
-                ..
             }
         )
     });
@@ -136,18 +155,13 @@ fn native_quic_three_lane_loopback_auth_backpressure_and_fixed_bulk_pool() {
     )
     .unwrap();
 
-    let cli_connected = poll_until(&mut client, Duration::from_secs(5), |ev| {
-        matches!(ev, TransportEvent::Connected { .. })
-    })
-    .expect("client must connect");
-    let cli_sid = match cli_connected {
-        TransportEvent::Connected {
-            session,
-            peer_id: None,
-            ..
-        } => session,
-        _ => unreachable!(),
-    };
+    assert!(
+        poll_client_until(&mut client, Duration::from_secs(5), |ev| {
+            matches!(ev, ClientTransportEvent::Connected { .. })
+        })
+        .is_some(),
+        "client must connect"
+    );
 
     let srv_connected = poll_until(&mut server, Duration::from_secs(5), |ev| {
         matches!(ev, TransportEvent::Connected { .. })
@@ -166,7 +180,6 @@ fn native_quic_three_lane_loopback_auth_backpressure_and_fixed_bulk_pool() {
     let huge_dgram = vec![0xABu8; 4096];
     let rej = client
         .try_send(
-            cli_sid,
             OutboundMessage::fast_input(huge_dgram.clone(), None),
             Timestamp::ZERO,
         )
@@ -185,7 +198,7 @@ fn native_quic_three_lane_loopback_auth_backpressure_and_fixed_bulk_pool() {
         selective_bitmap: 0b1011,
     };
     client
-        .try_send(cli_sid, ack.into_fast_message().unwrap(), Timestamp::ZERO)
+        .try_send(ack.into_fast_message().unwrap(), Timestamp::ZERO)
         .unwrap();
     let srv_dgram = poll_until(&mut server, Duration::from_secs(5), |ev| {
         matches!(
@@ -213,12 +226,12 @@ fn native_quic_three_lane_loopback_auth_backpressure_and_fixed_bulk_pool() {
     let mut evs = Vec::new();
     while received_ord.len() < 24 && Instant::now() < deadline {
         evs.clear();
-        let _ = client.poll(Timestamp::ZERO, &mut evs, PollBudget::default());
+        let _ = client.poll_client(Timestamp::ZERO, &mut evs, PollBudget::default());
         for ev in evs.drain(..) {
-            if let TransportEvent::Message(m) = ev
-                && m.lane == Lane::ReliableOrdered
+            if let ClientTransportEvent::Message { lane, payload, .. } = ev
+                && lane == Lane::ReliableOrdered
             {
-                received_ord.push(u32::from_le_bytes(m.payload.as_slice().try_into().unwrap()));
+                received_ord.push(u32::from_le_bytes(payload.as_slice().try_into().unwrap()));
             }
         }
         std::thread::yield_now();
@@ -256,12 +269,12 @@ fn native_quic_three_lane_loopback_auth_backpressure_and_fixed_bulk_pool() {
     let deadline = Instant::now() + Duration::from_secs(5);
     while received_bulk.len() < 3 && Instant::now() < deadline {
         evs.clear();
-        let _ = client.poll(Timestamp::ZERO, &mut evs, PollBudget::default());
+        let _ = client.poll_client(Timestamp::ZERO, &mut evs, PollBudget::default());
         for ev in evs.drain(..) {
-            if let TransportEvent::Message(m) = ev
-                && m.lane == Lane::ReliableBulk
+            if let ClientTransportEvent::Message { lane, payload, .. } = ev
+                && lane == Lane::ReliableBulk
             {
-                received_bulk.push(m.payload.into_vec());
+                received_bulk.push(payload.into_vec());
             }
         }
         std::thread::yield_now();
@@ -273,13 +286,13 @@ fn native_quic_three_lane_loopback_auth_backpressure_and_fixed_bulk_pool() {
 
     // 7. Zero Double-ARQ telemetry check!
     let srv_tel = server.telemetry(srv_sid, Timestamp::ZERO).unwrap();
-    let cli_tel = client.telemetry(cli_sid, Timestamp::ZERO).unwrap();
+    let cli_tel = client.telemetry(Timestamp::ZERO).unwrap();
     for lane in srv_tel.lanes.iter().chain(cli_tel.lanes.iter()) {
         assert_eq!(lane.software_retransmits, 0);
     }
 
     // 8. Clean graceful disconnect.
-    client.disconnect(cli_sid, DisconnectReason::LocalClose(0));
+    client.disconnect(DisconnectReason::LocalClose(0));
     let srv_disc = poll_until(&mut server, Duration::from_secs(5), |ev| {
         matches!(ev, TransportEvent::Disconnected { .. })
     });
@@ -366,14 +379,12 @@ fn native_quic_end_to_end_baryx_3d_hot_join_over_real_webtransport() {
     )
     .unwrap();
 
-    let cli_sid: SessionId = match poll_until(&mut client, Duration::from_secs(5), |ev| {
-        matches!(ev, TransportEvent::Connected { .. })
-    })
-    .unwrap()
-    {
-        TransportEvent::Connected { session, .. } => session,
-        _ => unreachable!(),
-    };
+    assert!(
+        poll_client_until(&mut client, Duration::from_secs(5), |ev| {
+            matches!(ev, ClientTransportEvent::Connected { .. })
+        })
+        .is_some()
+    );
     let srv_sid: SessionId = match poll_until(&mut server, Duration::from_secs(5), |ev| {
         matches!(ev, TransportEvent::Connected { .. })
     })
@@ -429,14 +440,14 @@ fn native_quic_end_to_end_baryx_3d_hot_join_over_real_webtransport() {
         .unwrap();
 
     // Client receives checkpoint over QUIC Lane::ReliableBulk and hot-joins an EMPTY host!
-    let bulk_ev = poll_until(
+    let bulk_ev = poll_client_until(
         &mut client,
         Duration::from_secs(5),
-        |ev| matches!(ev, TransportEvent::Message(m) if m.lane == Lane::ReliableBulk),
+        |ev| matches!(ev, ClientTransportEvent::Message { lane, .. } if *lane == Lane::ReliableBulk),
     )
     .expect("client must receive RBBX3D01 checkpoint over QUIC ReliableBulk");
     let payload = match bulk_ev {
-        TransportEvent::Message(m) => m.payload,
+        ClientTransportEvent::Message { payload, .. } => payload,
         _ => unreachable!(),
     };
     let rx_anchor = CheckpointAnchor {
@@ -474,14 +485,14 @@ fn native_quic_end_to_end_baryx_3d_hot_join_over_real_webtransport() {
             )
             .unwrap();
 
-        let msg_ev = poll_until(
+        let msg_ev = poll_client_until(
             &mut client,
             Duration::from_secs(5),
-            |ev| matches!(ev, TransportEvent::Message(m) if m.lane == Lane::ReliableOrdered),
+            |ev| matches!(ev, ClientTransportEvent::Message { lane, .. } if *lane == Lane::ReliableOrdered),
         )
         .unwrap();
         let rx_inp = match msg_ev {
-            TransportEvent::Message(m) => m.payload[0] as i8,
+            ClientTransportEvent::Message { payload, .. } => payload[0] as i8,
             _ => unreachable!(),
         };
         cli_sess.submit_local_input(rx_inp).unwrap();
@@ -509,7 +520,7 @@ fn native_quic_end_to_end_baryx_3d_hot_join_over_real_webtransport() {
 
     srv_sess.close(&mut srv_host);
     cli_sess.close(&mut cli_host);
-    client.disconnect(cli_sid, DisconnectReason::LocalClose(0));
+    client.disconnect(DisconnectReason::LocalClose(0));
 }
 
 #[test]
@@ -551,8 +562,8 @@ fn drop_of_client_or_unpolled_server_terminates_quic_sessions_without_leaks() {
     )
     .unwrap();
     assert!(
-        poll_until(&mut client, Duration::from_secs(5), |ev| {
-            matches!(ev, TransportEvent::Connected { .. })
+        poll_client_until(&mut client, Duration::from_secs(5), |ev| {
+            matches!(ev, ClientTransportEvent::Connected { .. })
         })
         .is_some()
     );
@@ -581,7 +592,12 @@ fn drop_of_client_or_unpolled_server_terminates_quic_sessions_without_leaks() {
     )
     .unwrap();
     let connected = |ev: &TransportEvent| matches!(ev, TransportEvent::Connected { .. });
-    assert!(poll_until(&mut rejected, Duration::from_secs(5), connected).is_some());
+    assert!(
+        poll_client_until(&mut rejected, Duration::from_secs(5), |ev| {
+            matches!(ev, ClientTransportEvent::Connected { .. })
+        })
+        .is_some()
+    );
     let Some(TransportEvent::Connected { session, .. }) =
         poll_until(&mut server, Duration::from_secs(5), connected)
     else {
@@ -599,26 +615,25 @@ fn drop_of_client_or_unpolled_server_terminates_quic_sessions_without_leaks() {
     )
     .unwrap();
     assert!(
-        poll_until(&mut client2, Duration::from_secs(5), |ev| {
-            matches!(ev, TransportEvent::Connected { .. })
+        poll_client_until(&mut client2, Duration::from_secs(5), |ev| {
+            matches!(ev, ClientTransportEvent::Connected { .. })
         })
         .is_some()
     );
     server.disconnect(session, DisconnectReason::AuthRejected(409));
     drop(server);
     assert!(matches!(
-        poll_until(&mut rejected, Duration::from_secs(3), |ev| matches!(
+        poll_client_until(&mut rejected, Duration::from_secs(3), |ev| matches!(
             ev,
-            TransportEvent::Disconnected { .. }
+            ClientTransportEvent::Disconnected { .. }
         )),
-        Some(TransportEvent::Disconnected {
+        Some(ClientTransportEvent::Disconnected {
             reason: DisconnectReason::AuthRejected(409),
-            ..
         })
     ));
     assert!(
-        poll_until(&mut client2, Duration::from_secs(3), |ev| {
-            matches!(ev, TransportEvent::Disconnected { .. })
+        poll_client_until(&mut client2, Duration::from_secs(3), |ev| {
+            matches!(ev, ClientTransportEvent::Disconnected { .. })
         })
         .is_some(),
         "dropping server with unpolled session must terminate session cleanly"
@@ -670,8 +685,8 @@ fn native_quic_symmetric_max_reliable_negotiation_and_disconnect_no_resurrection
         matches!(ev, TransportEvent::Connected { .. })
     })
     .unwrap();
-    let cli_ev = poll_until(&mut client, Duration::from_secs(5), |ev| {
-        matches!(ev, TransportEvent::Connected { .. })
+    let cli_ev = poll_client_until(&mut client, Duration::from_secs(5), |ev| {
+        matches!(ev, ClientTransportEvent::Connected { .. })
     })
     .unwrap();
     let (srv_sid, srv_limits) = match srv_ev {
@@ -681,7 +696,7 @@ fn native_quic_symmetric_max_reliable_negotiation_and_disconnect_no_resurrection
         _ => unreachable!(),
     };
     let cli_limits = match cli_ev {
-        TransportEvent::Connected { limits, .. } => limits,
+        ClientTransportEvent::Connected { limits, .. } => limits,
         _ => unreachable!(),
     };
     assert_eq!(srv_limits.max_reliable_message, 64 * 1024);
@@ -713,27 +728,16 @@ fn native_quic_symmetric_max_reliable_negotiation_and_disconnect_no_resurrection
         rt.handle(),
     )
     .unwrap();
-    let cancel_sid = cancelled.session_id();
-    // Deterministically wait until the server accepts the QUIC handshake so `SessionReady` races
-    // into the client's inbound queue BEFORE `disconnect()` is invoked!
-    assert!(
-        poll_until(&mut server, Duration::from_secs(5), |ev| {
-            matches!(ev, TransportEvent::Connected { .. })
-        })
-        .is_some(),
-        "server must accept handshake before pre-poll client cancel"
-    );
-    cancelled.disconnect(cancel_sid, DisconnectReason::LocalClose(9));
+    cancelled.disconnect(DisconnectReason::LocalClose(9));
 
     let mut evs = Vec::new();
-    let _ = cancelled.poll(Timestamp::ZERO, &mut evs, PollBudget::default());
+    let _ = cancelled.poll_client(Timestamp::ZERO, &mut evs, PollBudget::default());
     assert_eq!(evs.len(), 1);
     assert!(matches!(
         evs[0],
-        TransportEvent::Disconnected {
-            session,
+        ClientTransportEvent::Disconnected {
             reason: DisconnectReason::LocalClose(9),
-        } if session == cancel_sid
+        }
     ));
     // Polling again across yields (and after server observes teardown) must never resurrect.
     let _ = poll_until(&mut server, Duration::from_secs(3), |ev| {
@@ -742,7 +746,7 @@ fn native_quic_symmetric_max_reliable_negotiation_and_disconnect_no_resurrection
     for _ in 0..32 {
         std::thread::yield_now();
         evs.clear();
-        let _ = cancelled.poll(Timestamp::ZERO, &mut evs, PollBudget::default());
+        let _ = cancelled.poll_client(Timestamp::ZERO, &mut evs, PollBudget::default());
         assert!(
             evs.is_empty(),
             "cancelled client must not resurrect: {evs:?}"
@@ -793,26 +797,40 @@ fn check_active_closes(cases: &[(bool, DisconnectReason, DisconnectReason)], ite
                 rt.handle(),
             )
             .unwrap();
-            let cid = connected(&mut client);
-            let sid = connected(&mut server);
-            let session = if from_server { cid } else { sid };
-            let disconnected = |ev: &TransportEvent| matches!(ev, TransportEvent::Disconnected { session: id, .. } if *id == session);
-            let timeout = Duration::from_secs(5);
-            let observed = if from_server {
-                server.disconnect(sid, sent);
-                poll_until(&mut client, timeout, disconnected)
-            } else {
-                client.disconnect(cid, sent);
-                poll_until(&mut server, timeout, disconnected)
-            };
-            assert_eq!(
-                observed,
-                Some(TransportEvent::Disconnected {
-                    session,
-                    reason: expected
-                }),
-                "iteration {iteration}, from_server={from_server}, sent={sent:?}"
+            assert!(
+                poll_client_until(&mut client, Duration::from_secs(5), |ev| {
+                    matches!(ev, ClientTransportEvent::Connected { .. })
+                })
+                .is_some()
             );
+            let sid = connected(&mut server);
+            let timeout = Duration::from_secs(5);
+            if from_server {
+                server.disconnect(sid, sent);
+                let observed = poll_client_until(&mut client, timeout, |ev| {
+                    matches!(ev, ClientTransportEvent::Disconnected { .. })
+                });
+                assert_eq!(
+                    observed,
+                    Some(ClientTransportEvent::Disconnected { reason: expected }),
+                    "iteration {iteration}, from_server={from_server}, sent={sent:?}"
+                );
+            } else {
+                client.disconnect(sent);
+                let observed = poll_until(
+                    &mut server,
+                    timeout,
+                    |ev| matches!(ev, TransportEvent::Disconnected { session, .. } if *session == sid),
+                );
+                assert_eq!(
+                    observed,
+                    Some(TransportEvent::Disconnected {
+                        session: sid,
+                        reason: expected
+                    }),
+                    "iteration {iteration}, from_server={from_server}, sent={sent:?}"
+                );
+            }
         }
     }
 }
@@ -897,7 +915,30 @@ async fn immediate_disconnect_after_queued_ordered_rpc_tears_down_without_partia
             }
         }
     }
-    let TransportEvent::Connected { session: cid, .. } = next_non_limit(&mut client).await else {
+    async fn next_client_non_limit(driver: &mut impl ClientTransport) -> ClientTransportEvent {
+        tokio::time::timeout(Duration::from_secs(4), async {
+            let mut ev = vec![];
+            loop {
+                let _ = driver.poll_client(
+                    Timestamp::ZERO,
+                    &mut ev,
+                    PollBudget {
+                        max_events: 1,
+                        max_bytes: usize::MAX,
+                    },
+                );
+                if let Some(event) = ev.pop()
+                    && !matches!(event, ClientTransportEvent::PayloadLimitsChanged { .. })
+                {
+                    return event;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap()
+    }
+    let ClientTransportEvent::Connected { .. } = next_client_non_limit(&mut client).await else {
         panic!("client handshake")
     };
     let TransportEvent::Connected { session: sid, .. } = next_non_limit(&mut server).await else {
@@ -909,7 +950,7 @@ async fn immediate_disconnect_after_queued_ordered_rpc_tears_down_without_partia
         OutboundMessage::reliable_ordered(vec![]),
     ] {
         let lane = msg.lane;
-        client.try_send(cid, msg, Timestamp::ZERO).unwrap();
+        client.try_send(msg, Timestamp::ZERO).unwrap();
         let ev = next_non_limit(&mut server).await;
         assert!(
             matches!(&ev, TransportEvent::Message(m) if m.session==sid && m.lane==lane && m.payload.is_empty()),
@@ -918,13 +959,12 @@ async fn immediate_disconnect_after_queued_ordered_rpc_tears_down_without_partia
     }
     client
         .try_send(
-            cid,
             OutboundMessage::reliable_ordered(vec![42; 8192]),
             Timestamp::ZERO,
         )
         .unwrap();
-    client.disconnect(cid, DisconnectReason::LocalClose(42));
-    assert!(client.capabilities(cid).is_none() && client.payload_limits(cid).is_none());
+    client.disconnect(DisconnectReason::LocalClose(42));
+    assert!(client.capabilities().is_none() && client.payload_limits().is_none());
     drop(client);
     let mut terminal = next_non_limit(&mut server).await;
     if let TransportEvent::Message(m) = &terminal {

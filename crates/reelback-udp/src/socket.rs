@@ -37,7 +37,7 @@ pub(crate) mod sealed {
 
 /// Sealed marker trait implemented by the built-in Sans-IO UDP endpoints
 /// ([`UdpServerCore`] and [`UdpClientCore`]) that can be mounted inside [`UdpSocketBridge`].
-pub trait UdpEndpoint: TransportDriver + sealed::Sealed {}
+pub trait UdpEndpoint: sealed::Sealed {}
 pub(crate) fn outbound_limit(max_wire_bytes: usize) -> usize {
     MAX_OUTBOUND_DATAGRAMS.min(MAX_OUTBOUND_BYTES / max_wire_bytes.max(2048))
 }
@@ -194,13 +194,6 @@ impl UdpClientDriver {
         driver.pump_socket_tx();
         Ok(driver)
     }
-
-    /// Stable local [`SessionId`] of this client session.
-    #[inline]
-    #[must_use]
-    pub const fn session_id(&self) -> SessionId {
-        self.core.session_id()
-    }
 }
 impl<C> UdpSocketBridge<C> {
     /// Read-only access to the underlying Sans-IO protocol state machine.
@@ -268,7 +261,7 @@ impl<C: UdpEndpoint> UdpSocketBridge<C> {
     }
 }
 
-impl<C: UdpEndpoint> TransportDriver for UdpSocketBridge<C> {
+impl<C: UdpEndpoint + TransportDriver> TransportDriver for UdpSocketBridge<C> {
     fn poll(
         &mut self,
         now: Timestamp,
@@ -395,7 +388,11 @@ impl ClientTransport for UdpClientDriver {
     }
 
     fn flush(&mut self, now: Timestamp) {
-        TransportDriver::flush(self, now);
+        self.pump_socket_tx();
+        if !sealed::Sealed::has_pending_outbound(&self.core) {
+            ClientTransport::flush(&mut self.core, now);
+            self.pump_socket_tx();
+        }
     }
 
     fn disconnect(&mut self, reason: DisconnectReason) {

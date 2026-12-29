@@ -10,7 +10,7 @@
 //! ```
 //! use reelback_core::{
 //!     CandidateSpec, ClientTransport, DisconnectReason, FallbackStopReason,
-//!     FallbackTransportDriver, PollBudget, ReconnectPolicy, Timestamp, TransportDriver,
+//!     FallbackTransportDriver, PollBudget, ReconnectPolicy, Timestamp,
 //! };
 //!
 //! let candidates = vec![
@@ -27,7 +27,7 @@
 //!     }
 //! })?;
 //! let mut events = Vec::new();
-//! let _ = driver.poll(Timestamp::ZERO, &mut events, PollBudget::default());
+//! let _ = driver.poll_client(Timestamp::ZERO, &mut events, PollBudget::default());
 //! assert_eq!(driver.stop_reason(), Some(FallbackStopReason::AuthRejected(409)));
 //! assert_eq!(attempts, [0, 1]);
 //! # Ok::<(), reelback_core::FallbackConfigError>(())
@@ -37,9 +37,8 @@ use alloc::{boxed::Box, vec, vec::Vec};
 use core::fmt;
 
 use crate::{
-    ClientTransport, ClientTransportEvent, DisconnectReason, InboundMessage, OutboundMessage,
-    PayloadLimits, PollBudget, PollOutcome, RejectedMessage, SendError, SessionId,
-    SessionIdAllocator, Timestamp, TransportCapabilities, TransportDriver, TransportEvent,
+    ClientTransport, ClientTransportEvent, DisconnectReason, OutboundMessage, PayloadLimits,
+    PollBudget, PollOutcome, RejectedMessage, SendError, Timestamp, TransportCapabilities,
     TransportTelemetry,
 };
 
@@ -241,7 +240,6 @@ enum FallbackState<T> {
     Connected {
         index: usize,
         since: Timestamp,
-        external: SessionId,
         driver: T,
     },
     Backoff {
@@ -254,8 +252,9 @@ use FallbackState::*;
 /// Client dialer with priority ordering, RFC 8305 Happy Eyeballs staggered racing, reconnect
 /// backoff, and browser visibility pass-through.
 ///
-/// Implements both [`ClientTransport`] (sessionless) and [`TransportDriver`] (assigning a fresh
-/// generational [`SessionId`] per established connection for seamless [`crate::ClientRoom`] use).
+/// Implements [`ClientTransport`] directly for [`crate::ClientRoom`] and `RelayClient`. To mount
+/// inside a multi-session [`crate::TransportMux`], wrap with [`crate::ClientAsDriver`] (or call
+/// [`crate::TransportMux::mount_client`]).
 pub struct FallbackTransportDriver<F: TransportFactory> {
     candidates: Vec<CandidateSpec>,
     policy: ReconnectPolicy,
@@ -263,8 +262,7 @@ pub struct FallbackTransportDriver<F: TransportFactory> {
     state: FallbackState<F::Transport>,
     cycle: u32,
     rng: u64,
-    session_ids: SessionIdAllocator,
-    pending_lifecycle: Option<(SessionId, ClientTransportEvent)>,
+    pending_lifecycle: Option<ClientTransportEvent>,
     last_failure: Option<DisconnectReason>,
     last_visibility: Option<bool>,
     pending_resync: bool,
@@ -318,7 +316,6 @@ impl<F: TransportFactory> FallbackTransportDriver<F> {
             state: Idle { next_index: 0 },
             cycle: 0,
             rng: policy.jitter_seed,
-            session_ids: SessionIdAllocator::new(),
             pending_lifecycle: None,
             last_failure: None,
             last_visibility: None,
@@ -395,12 +392,9 @@ impl<F: TransportFactory> FallbackTransportDriver<F> {
             return;
         }
         match &mut self.state {
-            Connected {
-                external, driver, ..
-            } => {
+            Connected { driver, .. } => {
                 driver.disconnect(reason);
-                self.pending_lifecycle =
-                    Some((*external, ClientTransportEvent::Disconnected { reason }));
+                self.pending_lifecycle = Some(ClientTransportEvent::Disconnected { reason });
             }
             Racing { attempts, .. } => {
                 for attempt in attempts.iter_mut() {
@@ -426,12 +420,7 @@ impl<F: TransportFactory> FallbackTransportDriver<F> {
         };
     }
 
-    fn stop_terminal(
-        &mut self,
-        reason: DisconnectReason,
-        established_session: Option<SessionId>,
-        from_child_event: bool,
-    ) {
+    fn stop_terminal(&mut self, reason: DisconnectReason, emit_disconnect: bool) {
         let stop = match reason {
             DisconnectReason::AuthRejected(code) => FallbackStopReason::AuthRejected(code),
             DisconnectReason::LocalClose(_) => FallbackStopReason::LocalCancelled,
@@ -444,26 +433,20 @@ impl<F: TransportFactory> FallbackTransportDriver<F> {
             }
         }
         self.state = Stopped(stop);
-        if let Some(session) = established_session {
-            self.pending_lifecycle = Some((session, ClientTransportEvent::Disconnected { reason }));
-        } else if from_child_event {
-            let session = self.session_ids.alloc();
-            self.pending_lifecycle = Some((session, ClientTransportEvent::Disconnected { reason }));
+        if emit_disconnect {
+            self.pending_lifecycle = Some(ClientTransportEvent::Disconnected { reason });
         }
     }
 
     fn handle_established_disconnect(&mut self, reason: DisconnectReason, now: Timestamp) {
         self.last_failure = Some(reason);
-        let Connected {
-            external, since, ..
-        } = self.state
-        else {
+        let Connected { since, .. } = self.state else {
             return;
         };
         if now.saturating_sub(since) >= self.policy.reset_cycle_after_connected_us {
             self.cycle = 0;
         }
-        self.pending_lifecycle = Some((external, ClientTransportEvent::Disconnected { reason }));
+        self.pending_lifecycle = Some(ClientTransportEvent::Disconnected { reason });
         match reason {
             DisconnectReason::AuthRejected(code) => {
                 self.state = Stopped(FallbackStopReason::AuthRejected(code));
@@ -512,7 +495,7 @@ impl<F: TransportFactory> FallbackTransportDriver<F> {
         &mut self,
         now: Timestamp,
         mut remaining: PollBudget,
-        mut emit: impl FnMut(SessionId, ClientTransportEvent),
+        events: &mut Vec<ClientTransportEvent>,
     ) -> PollOutcome {
         let original_max_bytes = remaining.max_bytes;
         loop {
@@ -523,8 +506,8 @@ impl<F: TransportFactory> FallbackTransportDriver<F> {
                         ..Default::default()
                     };
                 }
-                if let Some((session, event)) = self.pending_lifecycle.take() {
-                    emit(session, event);
+                if let Some(event) = self.pending_lifecycle.take() {
+                    events.push(event);
                     remaining.max_events -= 1;
                 }
             }
@@ -562,7 +545,7 @@ impl<F: TransportFactory> FallbackTransportDriver<F> {
                             match reason {
                                 DisconnectReason::AuthRejected(_)
                                 | DisconnectReason::LocalClose(_) => {
-                                    self.stop_terminal(reason, None, false);
+                                    self.stop_terminal(reason, false);
                                 }
                                 _ if index + 1 < self.candidates.len() => {
                                     self.state = Idle {
@@ -577,7 +560,7 @@ impl<F: TransportFactory> FallbackTransportDriver<F> {
                 }
                 Racing { .. } => {
                     if let Some(outcome) =
-                        self.poll_racing(now, &mut remaining, original_max_bytes, &mut emit)
+                        self.poll_racing(now, &mut remaining, original_max_bytes, events)
                     {
                         return outcome;
                     }
@@ -585,7 +568,7 @@ impl<F: TransportFactory> FallbackTransportDriver<F> {
                 }
                 Connected { .. } => {
                     if let Some(outcome) =
-                        self.poll_connected(now, &mut remaining, original_max_bytes, &mut emit)
+                        self.poll_connected(now, &mut remaining, original_max_bytes, events)
                     {
                         return outcome;
                     }
@@ -600,7 +583,7 @@ impl<F: TransportFactory> FallbackTransportDriver<F> {
         now: Timestamp,
         remaining: &mut PollBudget,
         original_max_bytes: usize,
-        emit: &mut impl FnMut(SessionId, ClientTransportEvent),
+        events: &mut Vec<ClientTransportEvent>,
     ) -> Option<PollOutcome> {
         let Racing {
             mut attempts,
@@ -672,7 +655,7 @@ impl<F: TransportFactory> FallbackTransportDriver<F> {
                     for mut a in attempts {
                         a.driver.disconnect(DisconnectReason::LocalClose(0));
                     }
-                    self.stop_terminal(reason, None, true);
+                    self.stop_terminal(reason, true);
                     return None;
                 }
 
@@ -681,15 +664,13 @@ impl<F: TransportFactory> FallbackTransportDriver<F> {
                     for mut loser in attempts {
                         loser.driver.disconnect(DisconnectReason::LocalClose(0));
                     }
-                    let external = self.session_ids.alloc();
                     self.pending_resync |= winner.driver.take_resync_needed();
                     self.state = Connected {
                         index: winner.index,
                         since: now,
-                        external,
                         driver: winner.driver,
                     };
-                    emit(external, conn_ev);
+                    events.push(conn_ev);
                     remaining.max_events = remaining.max_events.saturating_sub(1);
                     let mut retired = false;
                     for ev in trailing_events {
@@ -701,7 +682,7 @@ impl<F: TransportFactory> FallbackTransportDriver<F> {
                                 break;
                             }
                             other => {
-                                emit(external, other);
+                                events.push(other);
                                 remaining.max_events = remaining.max_events.saturating_sub(1);
                                 remaining.max_bytes = remaining.max_bytes.saturating_sub(bytes);
                             }
@@ -777,7 +758,7 @@ impl<F: TransportFactory> FallbackTransportDriver<F> {
                             for mut a in attempts {
                                 a.driver.disconnect(DisconnectReason::LocalClose(0));
                             }
-                            self.stop_terminal(reason, None, false);
+                            self.stop_terminal(reason, false);
                             return None;
                         }
                     }
@@ -817,15 +798,11 @@ impl<F: TransportFactory> FallbackTransportDriver<F> {
         now: Timestamp,
         remaining: &mut PollBudget,
         original_max_bytes: usize,
-        emit: &mut impl FnMut(SessionId, ClientTransportEvent),
+        events: &mut Vec<ClientTransportEvent>,
     ) -> Option<PollOutcome> {
-        let Connected {
-            external, driver, ..
-        } = &mut self.state
-        else {
+        let Connected { driver, .. } = &mut self.state else {
             return Some(PollOutcome::default());
         };
-        let external = *external;
         let mut scratch = core::mem::take(&mut self.scratch);
         scratch.clear();
         let mut outcome = driver.poll_client(now, &mut scratch, *remaining);
@@ -841,7 +818,7 @@ impl<F: TransportFactory> FallbackTransportDriver<F> {
                 }
                 ClientTransportEvent::Connected { .. } => {}
                 other => {
-                    emit(external, other);
+                    events.push(other);
                     remaining.max_events = remaining.max_events.saturating_sub(1);
                     remaining.max_bytes = remaining.max_bytes.saturating_sub(bytes);
                 }
@@ -856,18 +833,6 @@ impl<F: TransportFactory> FallbackTransportDriver<F> {
             .filter(|&n| n > original_max_bytes);
         Some(outcome)
     }
-
-    fn connected_driver(&self, id: SessionId) -> Option<&F::Transport> {
-        if let Connected {
-            driver, external, ..
-        } = &self.state
-            && *external == id
-        {
-            Some(driver)
-        } else {
-            None
-        }
-    }
 }
 
 impl<F: TransportFactory> ClientTransport for FallbackTransportDriver<F> {
@@ -877,7 +842,7 @@ impl<F: TransportFactory> ClientTransport for FallbackTransportDriver<F> {
         events: &mut Vec<ClientTransportEvent>,
         budget: PollBudget,
     ) -> PollOutcome {
-        self.poll_inner(now, budget, |_, ev| events.push(ev))
+        self.poll_inner(now, budget, events)
     }
 
     fn try_send(
@@ -952,86 +917,6 @@ impl<F: TransportFactory> ClientTransport for FallbackTransportDriver<F> {
             self.pending_resync |= driver.take_resync_needed();
         }
         core::mem::take(&mut self.pending_resync)
-    }
-}
-
-impl<F: TransportFactory> TransportDriver for FallbackTransportDriver<F> {
-    fn poll(
-        &mut self,
-        now: Timestamp,
-        out: &mut Vec<TransportEvent>,
-        budget: PollBudget,
-    ) -> PollOutcome {
-        self.poll_inner(now, budget, |session, ev| {
-            out.push(match ev {
-                ClientTransportEvent::Connected {
-                    capabilities,
-                    limits,
-                } => TransportEvent::Connected {
-                    session,
-                    peer_id: None,
-                    capabilities,
-                    limits,
-                },
-                ClientTransportEvent::Message {
-                    lane,
-                    received_at,
-                    payload,
-                } => TransportEvent::Message(InboundMessage {
-                    session,
-                    lane,
-                    received_at,
-                    payload,
-                }),
-                ClientTransportEvent::PayloadLimitsChanged { limits } => {
-                    TransportEvent::PayloadLimitsChanged { session, limits }
-                }
-                ClientTransportEvent::Disconnected { reason } => {
-                    TransportEvent::Disconnected { session, reason }
-                }
-            });
-        })
-    }
-
-    fn try_send(
-        &mut self,
-        id: SessionId,
-        msg: OutboundMessage,
-        now: Timestamp,
-    ) -> Result<(), RejectedMessage> {
-        if let Connected {
-            driver, external, ..
-        } = &mut self.state
-            && id == *external
-        {
-            return driver.try_send(msg, now);
-        }
-        Err(RejectedMessage {
-            message: msg,
-            error: SendError::NotConnected,
-        })
-    }
-
-    fn capabilities(&self, id: SessionId) -> Option<TransportCapabilities> {
-        self.connected_driver(id)?.capabilities()
-    }
-
-    fn payload_limits(&self, id: SessionId) -> Option<PayloadLimits> {
-        self.connected_driver(id)?.payload_limits()
-    }
-
-    fn telemetry(&self, id: SessionId, now: Timestamp) -> Option<TransportTelemetry> {
-        self.connected_driver(id)?.telemetry(now)
-    }
-
-    fn flush(&mut self, now: Timestamp) {
-        ClientTransport::flush(self, now);
-    }
-
-    fn disconnect(&mut self, id: SessionId, reason: DisconnectReason) {
-        if self.connected_driver(id).is_some() {
-            self.close(reason);
-        }
     }
 }
 
@@ -1134,7 +1019,12 @@ mod tests {
         let mut room = ClientRoom::new(driver, SchemaTable::new(), ClientRoomConfig::default());
         let mut events = Vec::new();
         let _ = room.poll(Timestamp::ZERO, PollBudget::default(), &mut events);
-        let _ = rejected.poll(Timestamp::ZERO, &mut Vec::new(), PollBudget::default());
+        let _ = crate::TransportDriver::poll(
+            &mut rejected,
+            Timestamp::ZERO,
+            &mut Vec::new(),
+            PollBudget::default(),
+        );
         for now in [Timestamp::ZERO, Timestamp(u64::MAX)] {
             assert_eq!(
                 room.poll(now, PollBudget::default(), &mut events),
@@ -1179,7 +1069,7 @@ mod tests {
                 (3, 1) => b.connect_local_client(vec![]),
                 _ => return Err(FAULT),
             };
-            assert_eq!(client.session_id(), SessionId::new(1, 1));
+            assert_eq!(client.session_id(), crate::SessionId::new(1, 1));
             Ok(Box::new(client))
         })?;
         let mut client = ClientRoom::new(d, SchemaTable::new(), ClientRoomConfig::default());
@@ -1193,8 +1083,7 @@ mod tests {
             let _ = server.poll(now, budget, &mut se);
             let _ = client.poll(now, budget, &mut ce);
             assert!(matches!(ce.as_slice(), [ClientRoomEvent::Connected { .. }]));
-            let sid = SessionId::new(index, 1);
-            assert_eq!(client.session_id(), Some(sid));
+            assert!(client.is_connected());
             assert_eq!(client.stage(), PeerStage::Loading);
             client.signal_in_game()?;
             let _ = server.poll(now, budget, &mut se);
@@ -1209,24 +1098,12 @@ mod tests {
                 assert_eq!(out.next_wakeup, Some(Timestamp(110)));
                 assert_eq!(ce, vec![ClientRoomEvent::Disconnected { reason: FAULT }]);
                 assert_eq!(client.stage(), PeerStage::Loading);
-                assert_eq!(client.session_id(), None);
+                assert!(!client.is_connected());
             } else {
-                let old = SessionId::new(1, 1);
                 let driver = client.driver_mut();
-                assert!(TransportDriver::capabilities(driver, old).is_none());
-                assert!(TransportDriver::payload_limits(driver, sid).is_some());
-                assert!(TransportDriver::telemetry(driver, sid, now).is_some());
-                TransportDriver::disconnect(driver, old, DisconnectReason::LocalClose(1));
-                assert!(TransportDriver::capabilities(driver, sid).is_some());
-                assert!(
-                    TransportDriver::try_send(
-                        driver,
-                        old,
-                        OutboundMessage::reliable_ordered(vec![1]),
-                        now,
-                    )
-                    .is_err()
-                );
+                assert!(driver.payload_limits().is_some());
+                assert!(driver.telemetry(now).is_some());
+                assert!(driver.capabilities().is_some());
                 server.send_app_message(peer, crate::Lane::ReliableOrdered, b"new")?;
                 ce.clear();
                 let out = client.poll(
@@ -1243,11 +1120,9 @@ mod tests {
                 assert!(
                     matches!(ce.last(), Some(ClientRoomEvent::AppMessageReceived { payload, .. }) if payload == b"new")
                 );
-                TransportDriver::disconnect(
-                    client.driver_mut(),
-                    sid,
-                    DisconnectReason::LocalClose(7),
-                );
+                client
+                    .driver_mut()
+                    .disconnect(DisconnectReason::LocalClose(7));
                 client.driver_mut().cancel();
                 ce.clear();
                 for _ in 0..2 {
@@ -1288,7 +1163,7 @@ mod tests {
         )?;
         let mut evs = Vec::new();
         // The first poll starts the dial without delivering any events.
-        let out0 = drv.poll(
+        let out0 = drv.poll_client(
             Timestamp(0),
             &mut evs,
             PollBudget {
@@ -1300,13 +1175,18 @@ mod tests {
         assert!(out0.has_pending_work || out0.next_wakeup.is_some());
         // Server processes handshake and queues `AuthRejected(401)` to client.
         let mut srv_owned = srv;
-        let _ = srv_owned.poll(Timestamp(0), &mut Vec::new(), PollBudget::default());
+        let _ = crate::TransportDriver::poll(
+            &mut srv_owned,
+            Timestamp(0),
+            &mut Vec::new(),
+            PollBudget::default(),
+        );
 
         // Next poll occurs AT/PAST the 100ms connect deadline: `AuthRejected(401)` MUST win over
         // timeout failover and candidate 1 MUST NEVER be dialed!
         let now = Timestamp::from_millis(200);
         for _ in 0..2 {
-            let outcome = drv.poll(
+            let outcome = drv.poll_client(
                 now,
                 &mut evs,
                 PollBudget {
@@ -1322,8 +1202,8 @@ mod tests {
             );
             assert_eq!(dials.get(), 1);
         }
-        let _ = drv.poll(now, &mut evs, PollBudget::default());
-        let _ = drv.poll(now, &mut evs, PollBudget::default());
+        let _ = drv.poll_client(now, &mut evs, PollBudget::default());
+        let _ = drv.poll_client(now, &mut evs, PollBudget::default());
         assert_eq!(dials.get(), 1);
         assert_eq!(
             drv.stop_reason(),
@@ -1331,9 +1211,8 @@ mod tests {
         );
         assert!(matches!(
             evs.as_slice(),
-            [TransportEvent::Disconnected {
+            [ClientTransportEvent::Disconnected {
                 reason: DisconnectReason::AuthRejected(401),
-                ..
             }]
         ));
         Ok(())
@@ -1342,6 +1221,7 @@ mod tests {
     #[test]
     fn stale_session_disconnect_never_cancels_idle_backoff_or_connecting()
     -> Result<(), FallbackConfigError> {
+        use crate::{ClientAsDriver, SessionId, TransportDriver, TransportEvent};
         let a = InMemoryServerDriver::new(InMemoryConfig::default(), SequentialAuthHook::default());
         let b = InMemoryServerDriver::new(InMemoryConfig::default(), SequentialAuthHook::default());
         let (a_conn, b_conn) = (a.connector(), b.connector());
@@ -1355,7 +1235,7 @@ mod tests {
             jitter_permille: 0,
             ..ReconnectPolicy::default()
         };
-        let mut drv = FallbackTransportDriver::new(vec![UDP], policy, |_| {
+        let mut drv = ClientAsDriver::new(FallbackTransportDriver::new(vec![UDP], policy, |_| {
             let n = dials.get() + 1;
             dials.set(n);
             Ok(Box::new(if n == 1 {
@@ -1363,10 +1243,10 @@ mod tests {
             } else {
                 b_conn.connect_local_client(vec![])
             }))
-        })?;
+        })?);
         let stale = SessionId::new(99, 1);
-        TransportDriver::disconnect(&mut drv, stale, DisconnectReason::LocalClose(0));
-        assert_eq!(drv.stop_reason(), None);
+        drv.disconnect(stale, DisconnectReason::LocalClose(0));
+        assert_eq!(drv.inner().stop_reason(), None);
 
         let mut evs = Vec::new();
         let _ = drv.poll(Timestamp(0), &mut evs, PollBudget::default());
@@ -1380,10 +1260,10 @@ mod tests {
         server.disconnect_peer(SessionId::new(1, 1), FAULT);
         evs.clear();
         let _ = drv.poll(Timestamp(10), &mut evs, PollBudget::default());
-        assert!(matches!(drv.state, Backoff { .. }));
+        assert!(matches!(drv.inner().state, Backoff { .. }));
 
-        TransportDriver::disconnect(&mut drv, first_sid, DisconnectReason::LocalClose(0));
-        assert!(matches!(drv.state, Backoff { .. }));
+        drv.disconnect(first_sid, DisconnectReason::LocalClose(0));
+        assert!(matches!(drv.inner().state, Backoff { .. }));
 
         evs.clear();
         let _ = drv.poll(Timestamp(110), &mut evs, PollBudget::default());

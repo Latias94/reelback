@@ -3029,14 +3029,22 @@ fn asym_p2_memory_transport_zero_unreliable_and_reconcile_discards_staged_effect
     let mut cli = srv.connector().connect_local_client(vec![]);
     let sid = cli.session_id();
     let mut evs = Vec::new();
+    let mut cli_evs = Vec::new();
     let _ = srv.poll(Timestamp::ZERO, &mut evs, PollBudget::default());
-    let _ = cli.poll(Timestamp::ZERO, &mut evs, PollBudget::default());
+    let _ = reelback_core::ClientTransport::poll_client(
+        &mut cli,
+        Timestamp::ZERO,
+        &mut cli_evs,
+        PollBudget::default(),
+    );
     assert_eq!(
         srv.capabilities(sid).unwrap().unreliable,
         UnreliableCapability::Unsupported
     );
     assert_eq!(
-        cli.capabilities(sid).unwrap().unreliable,
+        reelback_core::ClientTransport::capabilities(&cli)
+            .unwrap()
+            .unreliable,
         UnreliableCapability::Unsupported
     );
     assert_eq!(
@@ -3050,10 +3058,10 @@ fn asym_p2_memory_transport_zero_unreliable_and_reconcile_discards_staged_effect
         SendError::UnsupportedLane
     );
     assert_eq!(
-        cli.try_send(
-            sid,
+        reelback_core::ClientTransport::try_send(
+            &mut cli,
             OutboundMessage::fast_input(vec![1], None),
-            Timestamp::ZERO
+            Timestamp::ZERO,
         )
         .unwrap_err()
         .error,
@@ -3717,7 +3725,7 @@ fn event_limit_stops_before_even_inspecting_the_next_session() {
 fn transport_framing_matches_frozen_network_bytes() {
     use reelback_core::transport_framing::{dual_limit as dual, wt};
     let raw = wt::encode_handshake_request(3, 0x01020304, b"a").unwrap();
-    assert_eq!(raw, [0, 0, 0, 9, 1, 0, 1, 3, 1, 2, 3, 4, 97]);
+    assert_eq!(raw, [0, 0, 0, 9, 1, 0, 2, 3, 1, 2, 3, 4, 97]);
     let (tag, body, n) = wt::decode_stream_frame(&raw, 64).unwrap();
     assert_eq!((tag, n), (wt::FRAME_TAG_HANDSHAKE_REQ, raw.len()));
     assert_eq!(
@@ -3726,7 +3734,7 @@ fn transport_framing_matches_frozen_network_bytes() {
     );
     assert_eq!(
         wt::encode_handshake_ok(3, 1).unwrap(),
-        [0, 0, 0, 8, 2, 0, 1, 3, 0, 0, 0, 1]
+        [0, 0, 0, 8, 2, 0, 2, 3, 0, 0, 0, 1]
     );
     let ping = wt::encode_keepalive_datagram(wt::DATAGRAM_TAG_PING, 42);
     assert_eq!(ping, [0x21, 42, 0, 0, 0, 0, 0, 0, 0]);

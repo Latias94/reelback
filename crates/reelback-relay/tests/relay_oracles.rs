@@ -902,6 +902,45 @@ mod scripted {
             self.closed.push(session);
         }
     }
+    impl reelback_core::ClientTransport for Driver {
+        fn poll_client(
+            &mut self,
+            now: Timestamp,
+            out: &mut Vec<reelback_core::ClientTransportEvent>,
+            budget: PollBudget,
+        ) -> PollOutcome {
+            let mut batch = Vec::new();
+            let outcome = TransportDriver::poll(self, now, &mut batch, budget);
+            out.extend(
+                batch
+                    .into_iter()
+                    .map(reelback_core::ClientTransportEvent::from),
+            );
+            outcome
+        }
+        fn try_send(
+            &mut self,
+            message: OutboundMessage,
+            now: Timestamp,
+        ) -> Result<(), RejectedMessage> {
+            TransportDriver::try_send(self, sid(1), message, now)
+        }
+        fn capabilities(&self) -> Option<TransportCapabilities> {
+            TransportDriver::capabilities(self, sid(1))
+        }
+        fn payload_limits(&self) -> Option<PayloadLimits> {
+            TransportDriver::payload_limits(self, sid(1))
+        }
+        fn telemetry(&self, now: Timestamp) -> Option<TransportTelemetry> {
+            TransportDriver::telemetry(self, sid(1), now)
+        }
+        fn flush(&mut self, now: Timestamp) {
+            TransportDriver::flush(self, now);
+        }
+        fn disconnect(&mut self, reason: DisconnectReason) {
+            TransportDriver::disconnect(self, sid(1), reason);
+        }
+    }
     use reelback_relay::{
         AuthorityStatus, RelayClient, RelayClientEvent as Event, RelayClientState,
         RelayServerConfig,
@@ -1377,7 +1416,6 @@ mod scripted {
             assert_eq!(
                 c.state(),
                 RelayClientState::Faulted {
-                    session: sid(1),
                     error: RelayError::Send(error)
                 }
             );
@@ -1606,8 +1644,7 @@ mod scripted {
             }
         }
         let (_, events) = poll_client(client);
-        for (session, bytes) in client.driver_mut().sent.drain(..) {
-            assert_eq!(session, sid(n));
+        for (_, bytes) in client.driver_mut().sent.drain(..) {
             let ack = decode_relay_message(&bytes).unwrap();
             assert!(matches!(ack, RelayWireMessage::TopologyAck { .. }));
             d.enqueue(n, ack);
@@ -1636,26 +1673,14 @@ mod scripted {
                     session: sid(5),
                     reason,
                 });
-            assert_eq!(
-                poll_client(&mut client).1,
-                [Event::Disconnected {
-                    session_id: sid(5),
-                    reason
-                }]
-            );
-            assert_eq!(client.session_id(), None);
+            assert_eq!(poll_client(&mut client).1, [Event::Disconnected { reason }]);
+            assert!(!client.is_connected());
             assert_eq!(client.local_peer_id(), None);
             assert_eq!(client.topology_epoch(), 0);
         }
-        client
-            .driver_mut()
-            .events
-            .extend([connected(6, None), disconnect(5)]);
-        assert_eq!(
-            poll_client(&mut client).1,
-            [Event::Connected { session_id: sid(6) }]
-        );
-        assert_eq!(client.session_id(), Some(sid(6)));
+        client.driver_mut().events.push(connected(6, None));
+        assert_eq!(poll_client(&mut client).1, [Event::Connected]);
+        assert!(client.is_connected());
     }
 
     fn assert_mirror(relay: &RoomRelayServer, client: &RelayClient<Driver>) {
@@ -2428,6 +2453,13 @@ mod scripted {
             .collect()
     }
 
+    fn client_frames(d: &Driver) -> Vec<RelayWireMessage> {
+        d.sent
+            .iter()
+            .map(|(_, bytes)| decode_relay_message(bytes).unwrap())
+            .collect()
+    }
+
     #[test]
     fn live_control_recovery_keeps_up_with_ten_peer_fanout() {
         let (mut relay, mut d) = room();
@@ -2884,7 +2916,7 @@ mod scripted {
             let position = guest.latest_state(entity).unwrap().position_m;
             guest.send_state_update(entity, position, [42]).unwrap();
             let _ = poll_client(&mut guest);
-            let sent = frames_for(guest.driver_mut(), 2);
+            let sent = client_frames(guest.driver_mut());
             assert_eq!(sent, [pose(8, 1, 42)]);
             for msg in sent {
                 d.enqueue(2, msg);
@@ -2951,7 +2983,7 @@ mod scripted {
                 .send_state_update(entity, [f32::from(x), 0.0, 0.0], [x])
                 .unwrap();
             let _ = poll_client(&mut guest);
-            assert_eq!(frames_for(guest.driver_mut(), 2), [pose(2, 1, x)]);
+            assert_eq!(client_frames(guest.driver_mut()), [pose(2, 1, x)]);
             d.enqueue(2, pose(2, 1, x));
             let _ = d.poll_relay(&mut relay, 2_000_000);
             assert_eq!(frames_for(&d, 1), [pose(2, 1, x)]);
@@ -2984,7 +3016,7 @@ mod scripted {
                 .send_state_update(entity, [f32::from(x), 0.0, 0.0], [x])
                 .unwrap();
             let _ = poll_client(&mut owner);
-            assert_eq!(frames_for(owner.driver_mut(), 1), [pose(3, 1, x)]);
+            assert_eq!(client_frames(owner.driver_mut()), [pose(3, 1, x)]);
             assert!(relay.drain_rejects().is_empty());
         }
     }
@@ -3489,12 +3521,12 @@ mod scripted {
             );
             assert_mirror(&relay, client);
         }
-        let owner = &mut clients[0].1;
+        let (owner_n, owner) = &mut clients[0];
         owner
             .send_state_update(key(1), [0.0; 3], b"resumed")
             .unwrap();
-        let (session, bytes) = owner.driver_mut().queued.pop().unwrap();
-        d.enqueue(session.index, decode_relay_message(&bytes).unwrap());
+        let (_, bytes) = owner.driver_mut().queued.pop().unwrap();
+        d.enqueue(*owner_n, decode_relay_message(&bytes).unwrap());
         page(&mut relay, &mut d, 6, 64);
         assert_eq!(relay.latest_state(key(1)).unwrap().payload, b"resumed");
         assert!(d.sent.iter().all(|(_, bytes)| matches!(
@@ -4041,7 +4073,7 @@ mod scripted {
         assert_writes_blocked(&mut client, RelayError::Send(SendError::NotConnected));
         let blocked = RelayError::NotReady;
         let _ = poll_client(&mut client);
-        assert!(matches!(client.state(), RelayClientState::Connected { .. }));
+        assert_eq!(client.state(), RelayClientState::Connected);
         assert_writes_blocked(&mut client, blocked);
         client.driver_mut().enqueue(
             2,
@@ -4434,17 +4466,17 @@ fn relay_client_roundtrip_and_automatic_failover_ack() {
     let (s1, c1) = network
         .try_connect_pair(&server, &one, LinkProfile::lan(), LinkProfile::lan())
         .unwrap();
-    let (s2, _) = network
+    let (s2, c2) = network
         .try_connect_pair(&server, &two, LinkProfile::lan(), LinkProfile::lan())
         .unwrap();
     let mut relay = RoomRelayServer::new(RelayConfig::default(), PeerId(1)).unwrap();
     relay.bind_session_peer(s1, PeerId(1)).unwrap();
     relay.bind_session_peer(s2, PeerId(2)).unwrap();
-    let mut a = RelayClient::new(one);
-    let mut b = RelayClient::new(two);
+    let mut a = RelayClient::new(reelback_core::SingleSessionClient::new(one, c1));
+    let mut b = RelayClient::new(reelback_core::SingleSessionClient::new(two, c2));
     let mut tick = 0;
-    let mut pump = |a: &mut RelayClient<SimDriver>,
-                    b: &mut RelayClient<SimDriver>,
+    let mut pump = |a: &mut RelayClient<reelback_core::SingleSessionClient<SimDriver>>,
+                    b: &mut RelayClient<reelback_core::SingleSessionClient<SimDriver>>,
                     relay: &mut RoomRelayServer| {
         let (mut ae, mut be) = (vec![], vec![]);
         for _ in 0..4 {
@@ -4457,7 +4489,7 @@ fn relay_client_roundtrip_and_automatic_failover_ack() {
         (ae, be)
     };
     let (ae, _) = pump(&mut a, &mut b, &mut relay);
-    assert!(ae.iter().any(|e| matches!(e, Event::Connected { .. })));
+    assert!(ae.iter().any(|e| matches!(e, Event::Connected)));
     let entity = EntityKey::new(NetworkEntityId::new(7).unwrap(), 0);
     a.register_entity(entity, [0.0; 3]).unwrap();
     pump(&mut a, &mut b, &mut relay);
@@ -4528,8 +4560,7 @@ fn relay_client_roundtrip_and_automatic_failover_ack() {
     b.release_authority(entity).unwrap();
     pump(&mut a, &mut b, &mut relay);
     assert_eq!(b.lease(entity).unwrap().owner, PeerId(1));
-    a.driver_mut()
-        .disconnect(c1, DisconnectReason::LocalClose(0));
+    reelback_core::ClientTransport::disconnect(a.driver_mut(), DisconnectReason::LocalClose(0));
     let (_, be) = pump(&mut a, &mut b, &mut relay);
     assert!(be.iter().any(|e| matches!(
         e,
@@ -4548,7 +4579,7 @@ fn relay_client_roundtrip_and_automatic_failover_ack() {
     assert!(!relay.authority().barrier().is_active());
     assert_eq!(relay.stats().barrier_evictions, 0);
     assert!(a.lease(entity).is_none());
-    assert!(a.session_id().is_none());
+    assert!(!a.is_connected());
 }
 
 #[test]

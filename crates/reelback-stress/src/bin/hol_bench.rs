@@ -13,8 +13,8 @@ use std::net::{IpAddr, SocketAddr};
 use std::time::{Duration, Instant};
 
 use reelback_core::{
-    DisconnectReason, Lane, OutboundMessage, PollBudget, SequentialAuthHook, SessionId, Timestamp,
-    TransportDriver, TransportEvent,
+    ClientTransport, ClientTransportEvent, DisconnectReason, Lane, OutboundMessage, PollBudget,
+    SequentialAuthHook, Timestamp, TransportDriver, TransportEvent,
 };
 use reelback_udp::{UdpClientDriver, UdpConfig, UdpPsk, UdpServerDriver, UdpServerKeypair};
 use reelback_webtransport_native::{
@@ -93,11 +93,7 @@ fn ws_config() -> WebSocketConfig {
     }
 }
 
-fn run_client_side(
-    name: &'static str,
-    client: &mut dyn TransportDriver,
-    client_sid: SessionId,
-) -> HolStats {
+fn run_client_side(name: &'static str, client: &mut dyn ClientTransport) -> HolStats {
     let start = Instant::now();
     let now = || Timestamp::from_micros(start.elapsed().as_micros() as u64);
     let budget = PollBudget {
@@ -110,10 +106,10 @@ fn run_client_side(
     while start.elapsed() < Duration::from_secs(10) {
         let t = now();
         cev.clear();
-        let _ = client.poll(t, &mut cev, budget);
+        let _ = client.poll_client(t, &mut cev, budget);
         if cev
             .iter()
-            .any(|e| matches!(e, TransportEvent::Connected { .. }))
+            .any(|e| matches!(e, ClientTransportEvent::Connected { .. }))
         {
             connected = true;
             break;
@@ -139,11 +135,7 @@ fn run_client_side(
             payload.extend_from_slice(&(fast_sent as u64).to_le_bytes());
             payload.extend_from_slice(&t.as_micros().to_le_bytes());
             if client
-                .try_send(
-                    client_sid,
-                    OutboundMessage::fast_input(payload, None),
-                    now(),
-                )
+                .try_send(OutboundMessage::fast_input(payload, None), now())
                 .is_ok()
             {
                 fast_sent += 1;
@@ -152,16 +144,16 @@ fn run_client_side(
         }
 
         cev.clear();
-        let _ = client.poll(t, &mut cev, budget);
+        let _ = client.poll_client(t, &mut cev, budget);
         for ev in &cev {
-            if let TransportEvent::Message(msg) = ev {
-                match msg.lane {
-                    Lane::UnreliableFast if msg.payload.len() == 16 => {
-                        let sent_us = u64::from_le_bytes(msg.payload[8..16].try_into().unwrap());
+            if let ClientTransportEvent::Message { lane, payload, .. } = ev {
+                match lane {
+                    Lane::UnreliableFast if payload.len() == 16 => {
+                        let sent_us = u64::from_le_bytes(payload[8..16].try_into().unwrap());
                         let rtt_ms = (now().as_micros().saturating_sub(sent_us) as f64) / 1000.0;
                         fast_latencies_ms.push(rtt_ms);
                     }
-                    Lane::ReliableBulk if msg.payload.len() == BULK_PAYLOAD_BYTES => {
+                    Lane::ReliableBulk if payload.len() == BULK_PAYLOAD_BYTES => {
                         bulk_recv += 1;
                     }
                     _ => {}
@@ -179,7 +171,7 @@ fn run_client_side(
         std::thread::sleep(Duration::from_millis(1));
     }
 
-    client.disconnect(client_sid, DisconnectReason::LocalClose(0));
+    client.disconnect(DisconnectReason::LocalClose(0));
     client.flush(now());
     std::thread::sleep(Duration::from_millis(50));
 
@@ -354,12 +346,7 @@ fn run_client_process(
             rt.handle(),
         )
         .unwrap();
-        let csid = cli.session_id();
-        results.push(run_client_side(
-            "WebTransport (QUIC 3-Lane)",
-            &mut cli,
-            csid,
-        ));
+        results.push(run_client_side("WebTransport (QUIC 3-Lane)", &mut cli));
     }
     {
         let mut cli = UdpClientDriver::connect(
@@ -371,20 +358,14 @@ fn run_client_process(
             Timestamp::ZERO,
         )
         .unwrap();
-        let csid = cli.session_id();
-        results.push(run_client_side(
-            "reelback-udp (AEAD 3-Lane)",
-            &mut cli,
-            csid,
-        ));
+        results.push(run_client_side("reelback-udp (AEAD 3-Lane)", &mut cli));
     }
     {
         let ws_cfg = ws_config();
         let url = format!("ws://{server_ip}:{ws_port}/");
         let mut cli =
             WebSocketClientDriver::connect(url, b"hol-ws".to_vec(), ws_cfg, rt.handle()).unwrap();
-        let csid = cli.session_id();
-        results.push(run_client_side("WebSocket (TCP 1-Stream)", &mut cli, csid));
+        results.push(run_client_side("WebSocket (TCP 1-Stream)", &mut cli));
     }
     print_table(&results);
 }

@@ -590,7 +590,6 @@ macro_rules! endpoint_driver {
     };
 }
 endpoint_driver!(InMemoryServerDriver);
-endpoint_driver!(InMemoryClientDriver);
 
 impl crate::ServerTransport for InMemoryServerDriver {
     fn peer_id(&self, session: SessionId) -> Option<PeerId> {
@@ -614,7 +613,18 @@ impl crate::ClientTransport for InMemoryClientDriver {
         budget: PollBudget,
     ) -> PollOutcome {
         let mut scratch = core::mem::take(&mut self.scratch);
-        let outcome = self.poll(now, &mut scratch, budget);
+        scratch.clear();
+        let outcome = if self.prepare(&mut scratch, budget) {
+            PollOutcome {
+                has_pending_work: true,
+                ..Default::default()
+            }
+        } else {
+            self.endpoint
+                .hub
+                .borrow_mut()
+                .drain(self.endpoint.client, now, &mut scratch, budget)
+        };
         events.extend(scratch.drain(..).map(crate::ClientTransportEvent::from));
         self.scratch = scratch;
         outcome
@@ -624,21 +634,34 @@ impl crate::ClientTransport for InMemoryClientDriver {
         message: OutboundMessage,
         now: Timestamp,
     ) -> Result<(), RejectedMessage> {
-        TransportDriver::try_send(self, self.session_id, message, now)
+        self.endpoint.send(self.session_id, message, now)
     }
     fn capabilities(&self) -> Option<TransportCapabilities> {
-        TransportDriver::capabilities(self, self.session_id)
+        self.endpoint
+            .inspect(self.session_id, Session::capabilities)
     }
     fn payload_limits(&self) -> Option<PayloadLimits> {
-        TransportDriver::payload_limits(self, self.session_id)
+        self.endpoint.inspect(self.session_id, |s| s.limits)
     }
     fn telemetry(&self, now: Timestamp) -> Option<TransportTelemetry> {
-        TransportDriver::telemetry(self, self.session_id, now)
+        self.endpoint
+            .inspect(self.session_id, |s| TransportTelemetry {
+                sampled_at: now,
+                ..s.half(self.endpoint.side()).stats
+            })
     }
-    fn flush(&mut self, now: Timestamp) {
-        TransportDriver::flush(self, now)
-    }
+    fn flush(&mut self, _now: Timestamp) {}
     fn disconnect(&mut self, reason: DisconnectReason) {
-        TransportDriver::disconnect(self, self.session_id, reason)
+        if !self.endpoint.accepts(self.session_id) {
+            return;
+        }
+        let mut hub = self.endpoint.hub.borrow_mut();
+        if let Some(s) = hub.sessions.get_mut(&self.session_id) {
+            s.close(self.session_id, self.endpoint.side(), reason, false);
+            if s.peer.is_none() {
+                hub.pending
+                    .retain(|(session, _)| *session != self.session_id);
+            }
+        }
     }
 }

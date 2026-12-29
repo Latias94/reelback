@@ -141,18 +141,18 @@ async fn cancellation_drops_staged_ready_and_delivers_one_terminal() -> Result<(
     let mut core = core.opening(session_id, tokio::spawn(std::future::pending()));
     assert!(tx.send(ready(&tx, session_id).0).await.is_ok());
     stage_events(&mut core);
+    use reelback_core::{ClientTransport, ClientTransportEvent};
     let mut client = WebTransportClientDriver { core, session_id };
-    client.disconnect(session_id, DisconnectReason::LocalClose(5));
+    client.disconnect(DisconnectReason::LocalClose(5));
     assert!(tx.send(ready(&tx, session_id).0).await.is_err());
     let mut events = Vec::new();
-    let _ = client.poll(Timestamp::ZERO, &mut events, budget(0));
-    client.disconnect(session_id, DisconnectReason::LocalClose(6));
-    let _ = client.poll(Timestamp::ZERO, &mut events, budget(0));
+    let _ = client.poll_client(Timestamp::ZERO, &mut events, budget(0));
+    client.disconnect(DisconnectReason::LocalClose(6));
+    let _ = client.poll_client(Timestamp::ZERO, &mut events, budget(0));
     assert!(matches!(
         events.as_slice(),
-        [TransportEvent::Disconnected {
+        [ClientTransportEvent::Disconnected {
             reason: DisconnectReason::LocalClose(5),
-            ..
         }]
     ));
     assert!(client.core.handle(session_id).is_none());
@@ -671,14 +671,15 @@ async fn established_client_drop_leaves_supervisor_alive_to_take_explicit_code()
     let mut core = core.opening(id, task);
     assert!(tx.send(event).await.is_ok());
     let _ = core.poll(Timestamp::ZERO, &mut Vec::new(), budget(0));
+    use reelback_core::ClientTransport;
     let mut client = WebTransportClientDriver {
         core,
         session_id: id,
     };
     let reason = DisconnectReason::LocalClose(42);
-    client.disconnect(id, reason);
-    assert!(client.capabilities(id).is_none());
-    assert!(client.payload_limits(id).is_none());
+    client.disconnect(reason);
+    assert!(client.capabilities().is_none());
+    assert!(client.payload_limits().is_none());
     drop(client);
     assert_eq!(observed.await, Ok(reason));
     Ok(())

@@ -103,25 +103,34 @@ macro_rules! delegate_endpoints {
                 message: ::reelback_core::OutboundMessage,
                 now: ::reelback_core::Timestamp,
             ) -> Result<(), ::reelback_core::RejectedMessage> {
-                ::reelback_core::TransportDriver::try_send(self, self.session_id, message, now)
+                ::reelback_core::TransportDriver::try_send(
+                    &mut self.core,
+                    self.session_id,
+                    message,
+                    now,
+                )
             }
             fn capabilities(&self) -> Option<::reelback_core::TransportCapabilities> {
-                ::reelback_core::TransportDriver::capabilities(self, self.session_id)
+                ::reelback_core::TransportDriver::capabilities(&self.core, self.session_id)
             }
             fn payload_limits(&self) -> Option<::reelback_core::PayloadLimits> {
-                ::reelback_core::TransportDriver::payload_limits(self, self.session_id)
+                ::reelback_core::TransportDriver::payload_limits(&self.core, self.session_id)
             }
             fn telemetry(
                 &self,
                 now: ::reelback_core::Timestamp,
             ) -> Option<::reelback_core::TransportTelemetry> {
-                ::reelback_core::TransportDriver::telemetry(self, self.session_id, now)
+                ::reelback_core::TransportDriver::telemetry(&self.core, self.session_id, now)
             }
             fn flush(&mut self, now: ::reelback_core::Timestamp) {
-                ::reelback_core::TransportDriver::flush(self, now);
+                ::reelback_core::TransportDriver::flush(&mut self.core, now);
             }
             fn disconnect(&mut self, reason: ::reelback_core::DisconnectReason) {
-                ::reelback_core::TransportDriver::disconnect(self, self.session_id, reason);
+                ::reelback_core::TransportDriver::disconnect(
+                    &mut self.core,
+                    self.session_id,
+                    reason,
+                );
             }
         }
         impl ::reelback_core::ServerTransport for $server {

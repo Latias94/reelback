@@ -1111,6 +1111,14 @@ impl TransportMux {
         }
     }
 
+    /// Mounts a single-session [`ClientTransport`] into this multiplexer via [`ClientAsDriver`].
+    pub fn mount_client<C: ClientTransport + 'static>(
+        &mut self,
+        client: C,
+    ) -> DriverKey<ClientAsDriver<C>> {
+        self.mount(ClientAsDriver::new(client))
+    }
+
     /// Unmounts a previously mounted driver, disconnects every live session belonging to it,
     /// appends synthetic [`TransportEvent::Disconnected`] notifications to `disconnects`, and
     /// returns the concrete driver instance. Returns `None` for a foreign, stale, or wrong-type key.

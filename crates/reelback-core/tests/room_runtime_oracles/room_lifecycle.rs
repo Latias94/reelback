@@ -2,13 +2,13 @@ use super::*;
 use std::collections::VecDeque;
 
 use reelback_core::{
-    BulkCapability, InboundMessage, InputIngestOutcome, PeerInputBuffer, PeerInputBufferConfig,
-    PollOutcome, RejectedMessage, ReliabilityOwner, SessionEntitySlot, TransportCapabilities,
-    TransportTelemetry, UnreliableCapability, decode_compact_state_batch_datagram,
-    drain_session_fenced_events, wire_tags::WIRE_TAG_APP_MESSAGE,
-    wire_tags::WIRE_TAG_CLIENT_INPUT_BUNDLE, wire_tags::WIRE_TAG_CLOCK_PING,
-    wire_tags::WIRE_TAG_CLOCK_PONG, wire_tags::WIRE_TAG_SERVER_IN_GAME_ACK,
-    wire_tags::WIRE_TAG_STATE_BATCH_COMPACT,
+    BulkCapability, ClientTransport, ClientTransportEvent, InboundMessage, InputIngestOutcome,
+    PeerInputBuffer, PeerInputBufferConfig, PollOutcome, RejectedMessage, ReliabilityOwner,
+    SessionEntitySlot, TransportCapabilities, TransportTelemetry, UnreliableCapability,
+    decode_compact_state_batch_datagram, drain_session_fenced_events,
+    wire_tags::WIRE_TAG_APP_MESSAGE, wire_tags::WIRE_TAG_CLIENT_INPUT_BUNDLE,
+    wire_tags::WIRE_TAG_CLOCK_PING, wire_tags::WIRE_TAG_CLOCK_PONG,
+    wire_tags::WIRE_TAG_SERVER_IN_GAME_ACK, wire_tags::WIRE_TAG_STATE_BATCH_COMPACT,
 };
 
 fn test_caps(unreliable: UnreliableCapability) -> TransportCapabilities {
@@ -84,12 +84,11 @@ fn in_memory_transport_handles_reentrant_auth_disconnect_barrier_and_fair_pollin
     let mut bad_evs = Vec::new();
     assert!(connector.peer_id(bad_client.session_id()).is_none());
     let _ = mux.poll(Timestamp::ZERO, &mut Vec::new(), PollBudget::default());
-    let _ = bad_client.poll(Timestamp::ZERO, &mut bad_evs, PollBudget::default());
+    let _ = bad_client.poll_client(Timestamp::ZERO, &mut bad_evs, PollBudget::default());
     assert!(matches!(
         bad_evs.as_slice(),
-        [TransportEvent::Disconnected {
+        [reelback_core::ClientTransportEvent::Disconnected {
             reason: DisconnectReason::AuthRejected(403),
-            ..
         }]
     ));
 
@@ -113,36 +112,24 @@ fn in_memory_transport_handles_reentrant_auth_disconnect_barrier_and_fair_pollin
 
     let mut c1_evs = Vec::new();
     let mut c2_evs = Vec::new();
-    let _ = c1.poll(
+    let _ = c1.poll_client(
         Timestamp::from_millis(1),
         &mut c1_evs,
         PollBudget::default(),
     );
-    let _ = c2.poll(
+    let _ = c2.poll_client(
         Timestamp::from_millis(1),
         &mut c2_evs,
         PollBudget::default(),
     );
 
     // 3. Round-robin fairness under max_events=1: busy c1 MUST NOT starve c2!
-    c1.try_send(
-        c1.session_id(),
-        OutboundMessage::fast_input(vec![1], None),
-        Timestamp::ZERO,
-    )
-    .unwrap();
-    c1.try_send(
-        c1.session_id(),
-        OutboundMessage::fast_input(vec![2], None),
-        Timestamp::ZERO,
-    )
-    .unwrap();
-    c2.try_send(
-        c2.session_id(),
-        OutboundMessage::fast_input(vec![9], None),
-        Timestamp::ZERO,
-    )
-    .unwrap();
+    c1.try_send(OutboundMessage::fast_input(vec![1], None), Timestamp::ZERO)
+        .unwrap();
+    c1.try_send(OutboundMessage::fast_input(vec![2], None), Timestamp::ZERO)
+        .unwrap();
+    c2.try_send(OutboundMessage::fast_input(vec![9], None), Timestamp::ZERO)
+        .unwrap();
     let mut seen_payloads = Vec::new();
     for step in 0..3 {
         srv_evs.clear();
@@ -190,18 +177,17 @@ fn in_memory_transport_handles_reentrant_auth_disconnect_barrier_and_fair_pollin
     .unwrap();
     mux.disconnect(connected_sids[0], DisconnectReason::LocalClose(7));
     c1_evs.clear();
-    let _ = c1.poll(
+    let _ = c1.poll_client(
         Timestamp::from_millis(10),
         &mut c1_evs,
         PollBudget::default(),
     );
     assert_eq!(c1_evs.len(), 2);
-    assert!(matches!(c1_evs[0], TransportEvent::Message(_)));
+    assert!(matches!(c1_evs[0], ClientTransportEvent::Message { .. }));
     assert!(matches!(
         c1_evs[1],
-        TransportEvent::Disconnected {
+        ClientTransportEvent::Disconnected {
             reason: DisconnectReason::RemoteClose(7),
-            ..
         }
     ));
 
@@ -213,7 +199,7 @@ fn in_memory_transport_handles_reentrant_auth_disconnect_barrier_and_fair_pollin
         "AuthHook holding InMemoryConnector must drop cleanly without Rc cycle"
     );
     c1_evs.clear();
-    let _ = c1.poll(
+    let _ = c1.poll_client(
         Timestamp::from_millis(11),
         &mut c1_evs,
         PollBudget::default(),
@@ -424,7 +410,6 @@ fn server_and_client_room_enforce_fence_schema_wrong_lane_ack_and_single_queue_r
     assert_eq!(profiler.component_stats(comp_id).unwrap().full_count, 1);
 
     // Send real batch_id=1 StateAck on WRONG lane (`ReliableOrdered`) -> server MUST ignore it!
-    let sid = host_client.session_id().unwrap();
     let mut wrong_lane = vec![WIRE_TAG_FAST_ACK];
     let mut raw = [0u8; 32];
     let n = FastAckMessage::StateAck {
@@ -437,7 +422,6 @@ fn server_and_client_room_enforce_fence_schema_wrong_lane_ack_and_single_queue_r
     host_client
         .driver_mut()
         .try_send(
-            sid,
             OutboundMessage::reliable_ordered(wrong_lane),
             Timestamp::ZERO,
         )
@@ -1711,7 +1695,7 @@ fn audit_p1_schema_mismatch_same_poll_freeze_and_stationary_resync_retry() {
     let mut raw_evs = Vec::new();
     let t0 = Timestamp::from_millis(16);
     let _ = server.poll(t0, PollBudget::default(), &mut s_evs);
-    let _ = raw_cli.poll(t0, &mut raw_evs, PollBudget::default());
+    let _ = raw_cli.poll_client(t0, &mut raw_evs, PollBudget::default());
 
     let mut bad_ig = vec![WIRE_TAG_CLIENT_IN_GAME];
     bad_ig.extend_from_slice(&[0xEE; 32]);
@@ -1723,25 +1707,13 @@ fn audit_p1_schema_mismatch_same_poll_freeze_and_stationary_resync_retry() {
     inp.extend_from_slice(&[0xAA, 0xBB]);
 
     raw_cli
-        .try_send(
-            raw_cli.session_id(),
-            OutboundMessage::reliable_ordered(bad_ig),
-            Timestamp::ZERO,
-        )
+        .try_send(OutboundMessage::reliable_ordered(bad_ig), Timestamp::ZERO)
         .unwrap();
     raw_cli
-        .try_send(
-            raw_cli.session_id(),
-            OutboundMessage::reliable_ordered(good_ig),
-            Timestamp::ZERO,
-        )
+        .try_send(OutboundMessage::reliable_ordered(good_ig), Timestamp::ZERO)
         .unwrap();
     raw_cli
-        .try_send(
-            raw_cli.session_id(),
-            OutboundMessage::fast_input(inp, None),
-            Timestamp::ZERO,
-        )
+        .try_send(OutboundMessage::fast_input(inp, None), Timestamp::ZERO)
         .unwrap();
 
     s_evs.clear();
@@ -1776,18 +1748,17 @@ fn audit_p1_schema_mismatch_same_poll_freeze_and_stationary_resync_retry() {
         inner: reelback_core::InMemoryClientDriver,
         dropped_first_bm: bool,
     }
-    impl TransportDriver for DropOnceBaselineDriver {
-        fn poll(
+    impl reelback_core::ClientTransport for DropOnceBaselineDriver {
+        fn poll_client(
             &mut self,
             now: Timestamp,
-            events: &mut Vec<TransportEvent>,
+            events: &mut Vec<reelback_core::ClientTransportEvent>,
             budget: PollBudget,
         ) -> reelback_core::PollOutcome {
-            self.inner.poll(now, events, budget)
+            self.inner.poll_client(now, events, budget)
         }
         fn try_send(
             &mut self,
-            session: SessionId,
             message: OutboundMessage,
             now: Timestamp,
         ) -> Result<(), reelback_core::RejectedMessage> {
@@ -1803,26 +1774,22 @@ fn audit_p1_schema_mismatch_same_poll_freeze_and_stationary_resync_retry() {
                 self.dropped_first_bm = true;
                 return Ok(());
             }
-            self.inner.try_send(session, message, now)
+            self.inner.try_send(message, now)
         }
-        fn capabilities(&self, session: SessionId) -> Option<reelback_core::TransportCapabilities> {
-            self.inner.capabilities(session)
+        fn capabilities(&self) -> Option<reelback_core::TransportCapabilities> {
+            self.inner.capabilities()
         }
-        fn payload_limits(&self, session: SessionId) -> Option<PayloadLimits> {
-            self.inner.payload_limits(session)
+        fn payload_limits(&self) -> Option<PayloadLimits> {
+            self.inner.payload_limits()
         }
-        fn telemetry(
-            &self,
-            session: SessionId,
-            now: Timestamp,
-        ) -> Option<reelback_core::TransportTelemetry> {
-            self.inner.telemetry(session, now)
+        fn telemetry(&self, now: Timestamp) -> Option<reelback_core::TransportTelemetry> {
+            self.inner.telemetry(now)
         }
         fn flush(&mut self, now: Timestamp) {
             self.inner.flush(now);
         }
-        fn disconnect(&mut self, session: SessionId, reason: DisconnectReason) {
-            self.inner.disconnect(session, reason);
+        fn disconnect(&mut self, reason: DisconnectReason) {
+            self.inner.disconnect(reason);
         }
     }
 
@@ -1852,7 +1819,7 @@ fn audit_p1_schema_mismatch_same_poll_freeze_and_stationary_resync_retry() {
         let now = Timestamp::from_millis(step * 16 + 100);
         let _ = server.poll(now, PollBudget::default(), &mut s_evs);
         let _ = client.poll(now, PollBudget::default(), &mut c_evs);
-        if client.session_id().is_some() && client.stage() == PeerStage::Loading {
+        if client.is_connected() && client.stage() == PeerStage::Loading {
             client.signal_in_game().unwrap();
         }
         server
@@ -1963,12 +1930,9 @@ fn in_memory_server_driver_preserves_large_session_fairness_under_bytes_exhauste
     let now = Timestamp::from_millis(1);
     let _ = srv.poll(now, &mut evs, PollBudget::default());
     let mut tmp = Vec::new();
-    let _ = ca.poll(now, &mut tmp, PollBudget::default());
-    let _ = cb.poll(now, &mut tmp, PollBudget::default());
-    let _ = cc.poll(now, &mut tmp, PollBudget::default());
-    let sa = ca.session_id();
-    let sb = cb.session_id();
-    let sc = cc.session_id();
+    let _ = ca.poll_client(now, &mut tmp, PollBudget::default());
+    let _ = cb.poll_client(now, &mut tmp, PollBudget::default());
+    let _ = cc.poll_client(now, &mut tmp, PollBudget::default());
 
     let server_sessions: Vec<SessionId> = evs
         .iter()
@@ -1982,11 +1946,11 @@ fn in_memory_server_driver_preserves_large_session_fairness_under_bytes_exhauste
 
     // Queue 10B on A, 60B on B, 10B on C; continuously refill A and C on every poll under
     // `max_bytes = 64`. B MUST NOT starve!
-    ca.try_send(sa, OutboundMessage::reliable_ordered(vec![1; 10]), now)
+    ca.try_send(OutboundMessage::reliable_ordered(vec![1; 10]), now)
         .unwrap();
-    cb.try_send(sb, OutboundMessage::reliable_ordered(vec![2; 60]), now)
+    cb.try_send(OutboundMessage::reliable_ordered(vec![2; 60]), now)
         .unwrap();
-    cc.try_send(sc, OutboundMessage::reliable_ordered(vec![3; 10]), now)
+    cc.try_send(OutboundMessage::reliable_ordered(vec![3; 10]), now)
         .unwrap();
 
     evs.clear();
@@ -2004,9 +1968,9 @@ fn in_memory_server_driver_preserves_large_session_fairness_under_bytes_exhauste
     assert_eq!(evs.len(), 2);
 
     // Refill A and C immediately before Poll 2!
-    ca.try_send(sa, OutboundMessage::reliable_ordered(vec![1; 10]), now)
+    ca.try_send(OutboundMessage::reliable_ordered(vec![1; 10]), now)
         .unwrap();
-    cc.try_send(sc, OutboundMessage::reliable_ordered(vec![3; 10]), now)
+    cc.try_send(OutboundMessage::reliable_ordered(vec![3; 10]), now)
         .unwrap();
 
     evs.clear();
@@ -2040,23 +2004,15 @@ fn transport_mux_filters_blocked_event_min_bytes_against_fresh_budget() {
     let mut evs = Vec::new();
     let now = Timestamp::from_millis(1);
     let _ = mux.poll(now, &mut evs, PollBudget::default());
-    let _ = c0.poll(now, &mut Vec::new(), PollBudget::default());
-    let _ = c1.poll(now, &mut Vec::new(), PollBudget::default());
+    let _ = c0.poll_client(now, &mut Vec::new(), PollBudget::default());
+    let _ = c1.poll_client(now, &mut Vec::new(), PollBudget::default());
 
     // Driver 0 sends 40B, Driver 1 sends 50B. Under `max_bytes = 64`, 50B fits a fresh poll so
     // `blocked_event_min_bytes` MUST be `None` (not `Some(50)`).
-    c0.try_send(
-        c0.session_id(),
-        OutboundMessage::reliable_ordered(vec![0xA; 40]),
-        now,
-    )
-    .unwrap();
-    c1.try_send(
-        c1.session_id(),
-        OutboundMessage::reliable_ordered(vec![0xB; 50]),
-        now,
-    )
-    .unwrap();
+    c0.try_send(OutboundMessage::reliable_ordered(vec![0xA; 40]), now)
+        .unwrap();
+    c1.try_send(OutboundMessage::reliable_ordered(vec![0xB; 50]), now)
+        .unwrap();
 
     evs.clear();
     let out1 = mux.poll(
@@ -2075,12 +2031,8 @@ fn transport_mux_filters_blocked_event_min_bytes_against_fresh_budget() {
     evs.clear();
     let _ = mux.poll(now, &mut evs, PollBudget::default());
     assert_eq!(evs.len(), 1);
-    c1.try_send(
-        c1.session_id(),
-        OutboundMessage::reliable_ordered(vec![0xC; 100]),
-        now,
-    )
-    .unwrap();
+    c1.try_send(OutboundMessage::reliable_ordered(vec![0xC; 100]), now)
+        .unwrap();
     evs.clear();
     let out2 = mux.poll(
         now,
@@ -2195,6 +2147,46 @@ impl TransportDriver for ScriptedRoomDriver {
     }
 }
 
+impl reelback_core::ClientTransport for ScriptedRoomDriver {
+    fn poll_client(
+        &mut self,
+        now: Timestamp,
+        events: &mut Vec<reelback_core::ClientTransportEvent>,
+        budget: PollBudget,
+    ) -> PollOutcome {
+        let mut batch = Vec::new();
+        let outcome = TransportDriver::poll(self, now, &mut batch, budget);
+        events.extend(
+            batch
+                .into_iter()
+                .map(reelback_core::ClientTransportEvent::from),
+        );
+        outcome
+    }
+    fn try_send(
+        &mut self,
+        message: OutboundMessage,
+        now: Timestamp,
+    ) -> Result<(), RejectedMessage> {
+        TransportDriver::try_send(self, SessionId::new(1, 1), message, now)
+    }
+    fn capabilities(&self) -> Option<TransportCapabilities> {
+        TransportDriver::capabilities(self, SessionId::new(1, 1))
+    }
+    fn payload_limits(&self) -> Option<PayloadLimits> {
+        TransportDriver::payload_limits(self, SessionId::new(1, 1))
+    }
+    fn telemetry(&self, now: Timestamp) -> Option<TransportTelemetry> {
+        TransportDriver::telemetry(self, SessionId::new(1, 1), now)
+    }
+    fn flush(&mut self, now: Timestamp) {
+        TransportDriver::flush(self, now);
+    }
+    fn disconnect(&mut self, reason: DisconnectReason) {
+        TransportDriver::disconnect(self, SessionId::new(1, 1), reason);
+    }
+}
+
 #[test]
 fn server_room_poll_flushes_ack_rejects_server_peer_id_and_fails_closed_on_fatal_ack() {
     let (schemas, _) = make_schema_table();
@@ -2232,25 +2224,25 @@ fn server_room_poll_flushes_ack_rejects_server_peer_id_and_fails_closed_on_fatal
             message: OutboundMessage,
             now: Timestamp,
         ) -> Result<(), RejectedMessage> {
-            self.inner.try_send(session, message, now)
+            TransportDriver::try_send(&mut self.inner, session, message, now)
         }
         fn capabilities(&self, session: SessionId) -> Option<TransportCapabilities> {
-            self.inner.capabilities(session)
+            TransportDriver::capabilities(&self.inner, session)
         }
         fn payload_limits(&self, session: SessionId) -> Option<PayloadLimits> {
-            self.inner.payload_limits(session)
+            TransportDriver::payload_limits(&self.inner, session)
         }
         fn telemetry(&self, session: SessionId, now: Timestamp) -> Option<TransportTelemetry> {
-            self.inner.telemetry(session, now)
+            TransportDriver::telemetry(&self.inner, session, now)
         }
         fn flush(&mut self, now: Timestamp) {
-            self.inner.flush(now);
+            TransportDriver::flush(&mut self.inner, now);
             self.flushed
                 .borrow_mut()
                 .append(&mut self.inner.flushed_outbound);
         }
         fn disconnect(&mut self, session: SessionId, reason: DisconnectReason) {
-            self.inner.disconnect(session, reason);
+            TransportDriver::disconnect(&mut self.inner, session, reason);
             self.disc.borrow_mut().push((session, reason));
         }
     }
@@ -3229,22 +3221,30 @@ fn lifecycle_burst_coalesces_blocked_acks_and_fences_old_lane_zero() {
 fn in_memory_deadline_is_inclusive_in_both_directions() {
     let mut server =
         InMemoryServerDriver::new(InMemoryConfig::default(), SequentialAuthHook::default());
-    let mut client = server.connect_local_client(vec![]);
+    let client = server.connect_local_client(vec![]);
     let id = client.session_id();
+    let mut client = reelback_core::ClientAsDriver::new(client);
+    let cid = client.session_id();
     let deadline = Timestamp::from_micros(10);
     let now = Timestamp::from_micros(11);
-    for driver in [&mut server as &mut dyn TransportDriver, &mut client] {
+    for (driver, _) in [
+        (&mut server as &mut dyn TransportDriver, id),
+        (&mut client, cid),
+    ] {
         let _ = driver.poll(
             Timestamp::from_micros(9),
             &mut vec![],
             PollBudget::default(),
         );
     }
-    for driver in [&mut server as &mut dyn TransportDriver, &mut client] {
+    for (driver, sid) in [
+        (&mut server as &mut dyn TransportDriver, id),
+        (&mut client, cid),
+    ] {
         let message = OutboundMessage::fast_input(vec![1], Some(deadline));
         driver
             .try_send(
-                id,
+                sid,
                 OutboundMessage::fast_input(vec![0], Some(deadline)),
                 Timestamp(9),
             )
@@ -3252,15 +3252,15 @@ fn in_memory_deadline_is_inclusive_in_both_directions() {
         driver.flush(deadline);
         assert!(!message.is_expired(deadline));
         assert!(message.is_expired(now));
-        driver.try_send(id, message.clone(), deadline).unwrap();
+        driver.try_send(sid, message.clone(), deadline).unwrap();
         driver.flush(now);
         driver.flush(Timestamp::ZERO);
-        driver.try_send(id, message, now).unwrap();
-        let max = driver.payload_limits(id).unwrap().max_unreliable_payload;
+        driver.try_send(sid, message, now).unwrap();
+        let max = driver.payload_limits(sid).unwrap().max_unreliable_payload;
         assert!(matches!(
             driver
                 .try_send(
-                    id,
+                    sid,
                     OutboundMessage::fast_input(vec![0; max + 1], Some(deadline)),
                     now
                 )
@@ -3269,9 +3269,9 @@ fn in_memory_deadline_is_inclusive_in_both_directions() {
             reelback_core::SendError::TooLarge { .. }
         ));
         driver
-            .try_send(id, OutboundMessage::fast_snapshot(vec![2], None), now)
+            .try_send(sid, OutboundMessage::fast_snapshot(vec![2], None), now)
             .unwrap();
-        assert_eq!(driver.telemetry(id, now).unwrap().application_drops, 1);
+        assert_eq!(driver.telemetry(sid, now).unwrap().application_drops, 1);
     }
     for driver in [&mut server as &mut dyn TransportDriver, &mut client] {
         let mut events = vec![];

@@ -5,8 +5,8 @@ use crate::{
 };
 use alloc::{collections::BTreeMap, vec::Vec};
 use reelback_core::{
-    AuthorityBinding, DisconnectReason, EntityKey, Lane, OutboundMessage, PeerId, PollBudget,
-    PollOutcome, SendError, SessionId, Timestamp, TransportDriver, TransportEvent,
+    AuthorityBinding, ClientTransport, ClientTransportEvent, DisconnectReason, EntityKey, Lane,
+    OutboundMessage, PeerId, PollBudget, PollOutcome, SendError, Timestamp, TransportTelemetry,
 };
 
 /// Progress of a topology acknowledgement during bootstrap.
@@ -35,14 +35,9 @@ pub enum RelayClientState {
     /// No active transport session.
     Disconnected,
     /// Waiting for a topology header.
-    Connected {
-        /// Transport connection.
-        session: SessionId,
-    },
+    Connected,
     /// Applying ordered entity snapshots.
     Bootstrapping {
-        /// Transport connection.
-        session: SessionId,
         /// Assigned local identity.
         peer: PeerId,
         /// Active topology generation.
@@ -56,8 +51,6 @@ pub enum RelayClientState {
     },
     /// Snapshot complete, waiting for topology confirmation.
     AwaitingBarrier {
-        /// Transport connection.
-        session: SessionId,
         /// Assigned local identity.
         peer: PeerId,
         /// Active topology generation.
@@ -69,8 +62,6 @@ pub enum RelayClientState {
     },
     /// Application writes are permitted.
     Ready {
-        /// Transport connection.
-        session: SessionId,
         /// Assigned local identity.
         peer: PeerId,
         /// Active topology generation.
@@ -80,8 +71,6 @@ pub enum RelayClientState {
     },
     /// Terminal acknowledgement failure until disconnect.
     Faulted {
-        /// Transport connection.
-        session: SessionId,
         /// Permanent failure returned to writers.
         error: RelayError,
     },
@@ -143,14 +132,9 @@ pub enum AuthorityStatus {
 #[derive(Debug, Clone, PartialEq)]
 pub enum RelayClientEvent {
     /// A transport session is ready.
-    Connected {
-        /// Active connection.
-        session_id: SessionId,
-    },
+    Connected,
     /// Session and authority mirror were discarded.
     Disconnected {
-        /// Retired connection.
-        session_id: SessionId,
         /// Driver close cause.
         reason: DisconnectReason,
     },
@@ -237,10 +221,10 @@ pub struct RelayClient<D> {
     driver: D,
     state: RelayClientState,
     entities: BTreeMap<EntityKey, ClientEntity>,
-    event_scratch: Vec<TransportEvent>,
+    event_scratch: Vec<ClientTransportEvent>,
 }
 
-impl<D: TransportDriver> RelayClient<D> {
+impl<D: ClientTransport> RelayClient<D> {
     /// Starts listening for the driver's Connected event.
     pub fn new(driver: D) -> Self {
         Self {
@@ -257,16 +241,25 @@ impl<D: TransportDriver> RelayClient<D> {
         self.state
     }
 
-    /// Current transport connection.
-    pub fn session_id(&self) -> Option<SessionId> {
-        match self.state {
-            RelayClientState::Disconnected => None,
-            RelayClientState::Connected { session }
-            | RelayClientState::Bootstrapping { session, .. }
-            | RelayClientState::AwaitingBarrier { session, .. }
-            | RelayClientState::Ready { session, .. }
-            | RelayClientState::Faulted { session, .. } => Some(session),
-        }
+    /// Whether a transport session is currently active (connected, bootstrapping, ready, or faulted).
+    pub const fn is_connected(&self) -> bool {
+        !matches!(self.state, RelayClientState::Disconnected)
+    }
+
+    /// Samples transport telemetry for the active connection.
+    #[must_use]
+    pub fn telemetry(&self, now: Timestamp) -> Option<TransportTelemetry> {
+        self.driver.telemetry(now)
+    }
+
+    /// Forwards page/window visibility transitions to the underlying [`ClientTransport`].
+    pub fn notify_visibility(&mut self, visible: bool) {
+        self.driver.notify_visibility(visible);
+    }
+
+    /// Consumes any pending transport-level hard-resync request.
+    pub fn take_resync_needed(&mut self) -> bool {
+        self.driver.take_resync_needed()
     }
 
     /// Last topology generation, or zero before synchronization.
@@ -302,7 +295,7 @@ impl<D: TransportDriver> RelayClient<D> {
     /// Current grant, gated by bootstrap and failover completion.
     pub fn authority_status(&self, entity: EntityKey) -> AuthorityStatus {
         let Ok(peer) = self.ensure_writable() else {
-            return if self.session_id().is_some() {
+            return if self.is_connected() {
                 AuthorityStatus::Migrating
             } else {
                 AuthorityStatus::Unknown
@@ -340,9 +333,9 @@ impl<D: TransportDriver> RelayClient<D> {
     }
 
     fn send(&mut self, msg: Wire) -> Result<(), RelayError> {
-        let session = self
-            .session_id()
-            .ok_or(RelayError::Send(SendError::NotConnected))?;
+        if !self.is_connected() {
+            return Err(RelayError::Send(SendError::NotConnected));
+        }
         let bytes = encode_relay_message(&msg)?;
         let out = if msg.required_lane() == Lane::ReliableOrdered {
             OutboundMessage::reliable_ordered(bytes)
@@ -350,7 +343,7 @@ impl<D: TransportDriver> RelayClient<D> {
             OutboundMessage::fast_input(bytes, None)
         };
         self.driver
-            .try_send(session, out, self.frame_time)
+            .try_send(out, self.frame_time)
             .map_err(|r| RelayError::Send(r.error))
     }
 
@@ -437,15 +430,11 @@ impl<D: TransportDriver> RelayClient<D> {
             position_m,
             payload.as_ref(),
         )?;
-        let session = self
-            .session_id()
-            .ok_or(RelayError::Send(SendError::NotConnected))?;
+        if !self.is_connected() {
+            return Err(RelayError::Send(SendError::NotConnected));
+        }
         self.driver
-            .try_send(
-                session,
-                OutboundMessage::fast_input(bytes, None),
-                self.frame_time,
-            )
+            .try_send(OutboundMessage::fast_input(bytes, None), self.frame_time)
             .map_err(|r| RelayError::Send(r.error))?;
         if let Some(record) = self.entities.get_mut(&entity) {
             record.last_sent = seq;
@@ -477,7 +466,6 @@ impl<D: TransportDriver> RelayClient<D> {
             Ok(()) => match &mut self.state {
                 RelayClientState::Bootstrapping { ack, .. } => *ack = AckStatus::Sent,
                 RelayClientState::AwaitingBarrier {
-                    session,
                     peer,
                     session_owner,
                     waiting,
@@ -485,7 +473,6 @@ impl<D: TransportDriver> RelayClient<D> {
                 } => {
                     if *waiting == BarrierWait::LocalAck {
                         self.state = RelayClientState::Ready {
-                            session: *session,
                             peer: *peer,
                             session_owner: *session_owner,
                             topology_epoch,
@@ -498,8 +485,8 @@ impl<D: TransportDriver> RelayClient<D> {
             },
             Err(RelayError::Send(SendError::WouldBlock)) => {}
             Err(error) => {
-                if let Some(session) = self.session_id() {
-                    self.state = RelayClientState::Faulted { session, error };
+                if self.is_connected() {
+                    self.state = RelayClientState::Faulted { error };
                     self.entities.clear();
                     out.push(RelayClientEvent::Fault { error });
                 }
@@ -515,29 +502,23 @@ impl<D: TransportDriver> RelayClient<D> {
         out: &mut Vec<RelayClientEvent>,
     ) -> PollOutcome {
         let mut events = core::mem::take(&mut self.event_scratch);
+        events.clear();
         self.frame_time = now;
-        let mut outcome = self.driver.poll(now, &mut events, budget);
+        let mut outcome = self.driver.poll_client(now, &mut events, budget);
         for event in events.drain(..) {
             match event {
-                TransportEvent::Connected { session, .. } if self.session_id().is_none() => {
-                    self.state = RelayClientState::Connected { session };
-                    out.push(RelayClientEvent::Connected {
-                        session_id: session,
-                    });
+                ClientTransportEvent::Connected { .. } if !self.is_connected() => {
+                    self.state = RelayClientState::Connected;
+                    out.push(RelayClientEvent::Connected);
                 }
-                TransportEvent::Disconnected { session, reason }
-                    if self.session_id().is_none() || Some(session) == self.session_id() =>
-                {
+                ClientTransportEvent::Disconnected { reason } => {
                     self.state = RelayClientState::Disconnected;
                     self.entities.clear();
-                    out.push(RelayClientEvent::Disconnected {
-                        session_id: session,
-                        reason,
-                    });
+                    out.push(RelayClientEvent::Disconnected { reason });
                 }
-                TransportEvent::Message(m) if Some(m.session) == self.session_id() => {
-                    if let Ok(msg) = decode_relay_message(&m.payload)
-                        && msg.required_lane() == m.lane
+                ClientTransportEvent::Message { lane, payload, .. } if self.is_connected() => {
+                    if let Ok(msg) = decode_relay_message(&payload)
+                        && msg.required_lane() == lane
                         && let Some(event) = self.apply(msg, out)
                     {
                         out.push(event);
@@ -555,8 +536,7 @@ impl<D: TransportDriver> RelayClient<D> {
 
     fn apply(&mut self, msg: Wire, out: &mut Vec<RelayClientEvent>) -> Option<RelayClientEvent> {
         use RelayClientState as State;
-        let session = self.session_id()?;
-        if matches!(self.state, State::Faulted { .. }) {
+        if !self.is_connected() || matches!(self.state, State::Faulted { .. }) {
             return None;
         }
         Some(match msg {
@@ -567,7 +547,6 @@ impl<D: TransportDriver> RelayClient<D> {
             } if self.local_peer_id().is_none() || topology_epoch > self.topology_epoch() => {
                 // Generation tags hide the old mirror immediately, even across interrupted scans.
                 self.state = State::Bootstrapping {
-                    session,
                     peer: local_peer_id,
                     topology_epoch,
                     session_owner,
@@ -616,13 +595,11 @@ impl<D: TransportDriver> RelayClient<D> {
                 });
                 self.state = match (ack, migrating) {
                     (AckStatus::Sent, false) => State::Ready {
-                        session,
                         peer,
                         topology_epoch,
                         session_owner,
                     },
                     _ => State::AwaitingBarrier {
-                        session,
                         peer,
                         topology_epoch,
                         session_owner,
@@ -656,13 +633,11 @@ impl<D: TransportDriver> RelayClient<D> {
                 };
                 self.state = match waiting {
                     BarrierWait::Relay => State::Ready {
-                        session,
                         peer,
                         topology_epoch,
                         session_owner,
                     },
                     BarrierWait::Both => State::AwaitingBarrier {
-                        session,
                         peer,
                         topology_epoch,
                         session_owner,

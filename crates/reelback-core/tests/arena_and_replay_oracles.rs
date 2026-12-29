@@ -3,13 +3,14 @@ use reelback_core::wire::{DecodeError, EncodeError};
 use reelback_core::wire_tags::*;
 use reelback_core::{
     AppMessage, ArenaPacing, ArenaRoom, ArenaRoomConfig, ArenaRoomError, ArenaRoomEvent,
-    BeforeFrame, CompletedTick, DisconnectReason, EntityKey, FastAckMessage, InMemoryClientDriver,
-    InMemoryConfig, InMemoryServerDriver, InboundMessage, InputCodec, Lane, NetDbgBitProfiler,
-    NetworkEntityId, NoopTelemetrySink, OutboundMessage, Payload, PayloadLimits, PeerId,
-    PeerInputAckState, PlayerSlot, PollBudget, PollOutcome, RejectedMessage, ReplayPlayer,
-    ReplayRecordKind, ReplayRecordRef, ReplayRecorder, SendError, SequentialAuthHook, SessionId,
-    StageDigestEntry, TelemetryEvent, TelemetrySink, Timestamp, TransportCapabilities,
-    TransportDriver, TransportEvent, TransportTelemetry, UnreliableCapability, rollback::*,
+    BeforeFrame, ClientAsDriver, ClientTransport, ClientTransportEvent, CompletedTick,
+    DisconnectReason, EntityKey, FastAckMessage, InMemoryClientDriver, InMemoryConfig,
+    InMemoryServerDriver, InboundMessage, InputCodec, Lane, NetDbgBitProfiler, NetworkEntityId,
+    NoopTelemetrySink, OutboundMessage, Payload, PayloadLimits, PeerId, PeerInputAckState,
+    PlayerSlot, PollBudget, PollOutcome, RejectedMessage, ReplayPlayer, ReplayRecordKind,
+    ReplayRecordRef, ReplayRecorder, SendError, SequentialAuthHook, SessionId, StageDigestEntry,
+    TelemetryEvent, TelemetrySink, Timestamp, TransportCapabilities, TransportDriver,
+    TransportEvent, TransportTelemetry, UnreliableCapability, rollback::*,
 };
 
 #[derive(Default, Clone)]
@@ -82,7 +83,11 @@ fn bundle_header(sender: u8, epoch: u32, count: u8) -> Vec<u8> {
     bytes
 }
 
-fn link() -> (InMemoryServerDriver, InMemoryClientDriver, SessionId) {
+fn link() -> (
+    InMemoryServerDriver,
+    ClientAsDriver<InMemoryClientDriver>,
+    SessionId,
+) {
     let mut server =
         InMemoryServerDriver::new(InMemoryConfig::default(), SequentialAuthHook::default());
     let client = server.connect_local_client(vec![]);
@@ -95,7 +100,7 @@ fn link() -> (InMemoryServerDriver, InMemoryClientDriver, SessionId) {
             max_bytes: 0,
         },
     );
-    (server, client, id)
+    (server, ClientAsDriver::new(client), id)
 }
 
 #[test]
@@ -1012,6 +1017,22 @@ fn deliver_input(
         .unwrap();
 }
 
+fn deliver_client_input(
+    driver: &mut impl ClientTransport,
+    player: u8,
+    epoch: u32,
+    frame: u64,
+    value: u32,
+) {
+    let mut bytes = bundle_header(player, epoch, 1);
+    bytes.extend(frame.to_le_bytes());
+    bytes.extend(4u16.to_le_bytes());
+    bytes.extend(value.to_le_bytes());
+    driver
+        .try_send(OutboundMessage::fast_input(bytes, None), Timestamp::ZERO)
+        .unwrap();
+}
+
 #[test]
 fn reliable_lockstep_keeps_one_shot_inputs_across_resync_and_failed_restore() {
     let (server, client, id) = link();
@@ -1084,11 +1105,11 @@ fn lockstep_three_player_equivocation_survives_digest_loss_and_pinpoints_tick() 
     let mut events = vec![];
     let _ = room.poll(now, PollBudget::default(), &mut events);
     let _ = p1.poll(now, &mut vec![], PollBudget::default());
-    let _ = p2.poll(now, &mut vec![], PollBudget::default());
+    let _ = p2.poll_client(now, &mut vec![], PollBudget::default());
     let mut prefixes = vec![];
     for f in 0..6u64 {
         deliver_input(&mut p1, id1, 1, room.timeline_epoch(), f, 3);
-        deliver_input(&mut p2, id2, 2, room.timeline_epoch(), f, 4);
+        deliver_client_input(&mut p2, 2, room.timeline_epoch(), f, 4);
         let _ = room.poll(now, PollBudget::default(), &mut events);
         room.advance_local_frame(&mut a, 1, now).unwrap();
         other.submit_local_input(1).unwrap();
@@ -1151,10 +1172,10 @@ fn unbound_flood_disconnects_then_rebinds_a_fresh_generation() {
         let fresh = client.session_id();
         assert_ne!(id, fresh);
         let _ = arena.poll(now, PollBudget::default(), &mut vec![]);
-        let _ = client.poll(now, &mut vec![], PollBudget::default());
+        let _ = client.poll_client(now, &mut vec![], PollBudget::default());
         arena.bind_peer_player(fresh, 1).unwrap();
         assert_eq!(arena.peer_ack(fresh).unwrap().last_sent_reliable, None);
-        client.disconnect(fresh, DisconnectReason::TransportFault(7));
+        client.disconnect(DisconnectReason::TransportFault(7));
         let _ = arena.poll(now, PollBudget::default(), &mut vec![]);
         assert!(arena.peer_ack(fresh).is_none());
     }

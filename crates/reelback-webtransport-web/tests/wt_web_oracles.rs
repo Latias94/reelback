@@ -3,11 +3,11 @@
 //! - Embedded zero-COOP/COEP Dedicated Web Worker script static invariants (`allowPooling: false`,
 //!   `Transferable` `ArrayBuffer` `postMessage`, zero `SharedArrayBuffer`, fixed `2..=4` bulk pool).
 //! - Background-tab `VisibilityResilienceController` keepalive shedding & foreground `HardResync`.
-//! - Full `TransportDriver` Sans-IO contract (ownership-preserving errors, Zero Double-ARQ, RTT).
+//! - Full `ClientTransport` Sans-IO contract (ownership-preserving errors, Zero Double-ARQ, RTT).
 
 use reelback_core::{
-    BulkCapability, DisconnectReason, Lane, OutboundMessage, PollBudget, SendError, Timestamp,
-    TransportDriver, TransportEvent, UnreliableCapability,
+    BulkCapability, ClientTransport, ClientTransportEvent, DisconnectReason, Lane, OutboundMessage,
+    PollBudget, SendError, Timestamp, UnreliableCapability,
 };
 use reelback_webtransport_web::{
     DATAGRAM_TAG_PING, DATAGRAM_TAG_PONG, DecodedDatagram, FRAME_TAG_DATA, HandshakeResponse,
@@ -41,8 +41,9 @@ fn embedded_worker_script_obeys_zero_coop_coep_and_safari_fixed_pool_invariants(
         code_only.contains("self.postMessage(msg, transferList)"),
         "worker must transfer ArrayBuffers without cloning"
     );
-    // Must match native wire roles `0x01` Ordered + `0x02..=0x05` fixed 2..=4 bulk pool.
+    // Must match native wire roles `0x01` Ordered + `0x06` Gameplay + `0x02..=0x05` fixed 2..=4 bulk pool.
     assert!(code_only.contains("STREAM_ROLE_ORDERED = 0x01"));
+    assert!(code_only.contains("STREAM_ROLE_GAMEPLAY = 0x06"));
     assert!(code_only.contains("STREAM_ROLE_BULK_BASE = 0x02"));
     assert!(code_only.contains("MIN_BULK_STREAMS = 2"));
     assert!(code_only.contains("MAX_BULK_STREAMS = 4"));
@@ -85,7 +86,7 @@ fn wire_framing_is_byte_for_byte_identical_to_reelback_webtransport_native() {
     assert_eq!(
         decode_handshake_response(ok_tag, ok_body).unwrap(),
         HandshakeResponse::Accepted {
-            version: 1,
+            version: 2,
             bulk_streams: 3,
             max_reliable_message: 256 * 1024,
         }
@@ -151,7 +152,6 @@ fn core_driver_handles_handshake_zero_double_arq_and_background_tab_hard_resync(
         cfg,
     )
     .unwrap();
-    let sid = core.session_id();
 
     // Initial Connect command enqueued with clamped pool size & cert hashes.
     match core.pop_worker_command().unwrap() {
@@ -182,20 +182,18 @@ fn core_driver_handles_handshake_zero_double_arq_and_background_tab_hard_resync(
         Timestamp::from_micros(10_000),
     );
     let mut evs = Vec::new();
-    let _ = core.poll(
+    let _ = core.poll_client(
         Timestamp::from_micros(10_000),
         &mut evs,
         PollBudget::default(),
     );
     assert_eq!(evs.len(), 1);
     match evs.pop().unwrap() {
-        TransportEvent::Connected {
-            session,
+        ClientTransportEvent::Connected {
             capabilities,
             limits,
             ..
         } => {
-            assert_eq!(session, sid);
             assert_eq!(capabilities.unreliable, UnreliableCapability::Datagram);
             assert_eq!(capabilities.bulk, BulkCapability::MultiplexedLongStreams);
             assert!(capabilities.obeys_zero_double_arq());
@@ -210,7 +208,6 @@ fn core_driver_handles_handshake_zero_double_arq_and_background_tab_hard_resync(
     let big = vec![0x99; 2048];
     let rej = core
         .try_send(
-            sid,
             OutboundMessage::fast_input(big.clone(), None),
             Timestamp::ZERO,
         )
@@ -237,7 +234,6 @@ fn core_driver_handles_handshake_zero_double_arq_and_background_tab_hard_resync(
 
     // Replaceable snapshot is shed cleanly (`application_drops == 1`), no WorkerCommand queued!
     core.try_send(
-        sid,
         OutboundMessage::fast_snapshot(vec![1, 2, 3], None),
         Timestamp::ZERO,
     )
@@ -246,29 +242,23 @@ fn core_driver_handles_handshake_zero_double_arq_and_background_tab_hard_resync(
 
     // Non-replaceable input is STILL forwarded to the Worker and tracked in-flight until `TxAck`!
     core.try_send(
-        sid,
         OutboundMessage::fast_input(vec![4, 5], None),
         Timestamp::ZERO,
     )
     .unwrap();
     core.try_send(
-        sid,
         OutboundMessage::reliable_ordered(vec![6, 7, 8]),
         Timestamp::ZERO,
     )
     .unwrap();
     // Third in-flight send hits `max_outbound_commands == 2` -> ownership-preserving `WouldBlock`!
     let wb = core
-        .try_send(
-            sid,
-            OutboundMessage::fast_input(vec![9], None),
-            Timestamp::ZERO,
-        )
+        .try_send(OutboundMessage::fast_input(vec![9], None), Timestamp::ZERO)
         .unwrap_err();
     assert_eq!(wb.error, SendError::WouldBlock);
     assert_eq!(wb.message.payload, vec![9]);
 
-    let tel_inflight = core.telemetry(sid, Timestamp::ZERO).unwrap();
+    let tel_inflight = core.telemetry(Timestamp::ZERO).unwrap();
     assert_eq!(
         tel_inflight.lanes[Lane::UnreliableFast.index()].queued_messages,
         1
@@ -303,7 +293,7 @@ fn core_driver_handles_handshake_zero_double_arq_and_background_tab_hard_resync(
         },
         Timestamp::ZERO,
     );
-    assert_eq!(core.telemetry(sid, Timestamp::ZERO).unwrap().tx_bytes, 2);
+    assert_eq!(core.telemetry(Timestamp::ZERO).unwrap().tx_bytes, 2);
     assert!(matches!(
         core.pop_worker_command(),
         Some(WorkerCommand::Send {
@@ -326,20 +316,16 @@ fn core_driver_handles_handshake_zero_double_arq_and_background_tab_hard_resync(
         },
         Timestamp::ZERO,
     );
-    assert_eq!(core.payload_limits(sid).unwrap().max_unreliable_payload, 0);
-    assert_eq!(core.payload_limits(sid).unwrap().revision, 2);
+    assert_eq!(core.payload_limits().unwrap().max_unreliable_payload, 0);
+    assert_eq!(core.payload_limits().unwrap().revision, 2);
     assert_eq!(
-        core.capabilities(sid).unwrap().unreliable,
+        core.capabilities().unwrap().unreliable,
         UnreliableCapability::Unsupported
     );
     assert_eq!(
-        core.try_send(
-            sid,
-            OutboundMessage::fast_input(vec![1], None),
-            Timestamp::ZERO
-        )
-        .unwrap_err()
-        .error,
+        core.try_send(OutboundMessage::fast_input(vec![1], None), Timestamp::ZERO)
+            .unwrap_err()
+            .error,
         SendError::UnsupportedLane
     );
     core.push_worker_event(
@@ -348,13 +334,10 @@ fn core_driver_handles_handshake_zero_double_arq_and_background_tab_hard_resync(
         },
         Timestamp::ZERO,
     );
+    assert_eq!(core.payload_limits().unwrap().max_unreliable_payload, 900);
+    assert_eq!(core.payload_limits().unwrap().revision, 3);
     assert_eq!(
-        core.payload_limits(sid).unwrap().max_unreliable_payload,
-        900
-    );
-    assert_eq!(core.payload_limits(sid).unwrap().revision, 3);
-    assert_eq!(
-        core.capabilities(sid).unwrap().unreliable,
+        core.capabilities().unwrap().unreliable,
         UnreliableCapability::Datagram
     );
 
@@ -383,7 +366,7 @@ fn core_driver_handles_handshake_zero_double_arq_and_background_tab_hard_resync(
     core.push_worker_event(WorkerEvent::HiddenCoalesced, Timestamp::ZERO);
     assert!(core.take_foreground_resync_needed());
 
-    // Strict PollBudget.max_bytes + fresh `poll(now)` stamp + `GrantRxCredit` replenishment!
+    // Strict PollBudget.max_bytes + fresh `poll_client(now)` stamp + `GrantRxCredit` replenishment!
     core.push_worker_event(
         WorkerEvent::Message {
             lane: Lane::ReliableOrdered,
@@ -392,7 +375,7 @@ fn core_driver_handles_handshake_zero_double_arq_and_background_tab_hard_resync(
         Timestamp::ZERO,
     );
     evs.clear();
-    let _ = core.poll(
+    let _ = core.poll_client(
         Timestamp::from_micros(3_500_000),
         &mut evs,
         PollBudget {
@@ -402,31 +385,31 @@ fn core_driver_handles_handshake_zero_double_arq_and_background_tab_hard_resync(
     );
     assert!(
         evs.iter()
-            .all(|ev| !matches!(ev, TransportEvent::Message(_))),
+            .all(|ev| !matches!(ev, ClientTransportEvent::Message { .. })),
         "strict max_bytes=0 must not emit non-empty message"
     );
 
     evs.clear();
-    let _ = core.poll(
+    let _ = core.poll_client(
         Timestamp::from_micros(4_000_000),
         &mut evs,
         PollBudget::default(),
     );
-    let msg = evs
+    let received_at = evs
         .iter()
         .find_map(|ev| match ev {
-            TransportEvent::Message(m) => Some(m),
+            ClientTransportEvent::Message { received_at, .. } => Some(*received_at),
             _ => None,
         })
         .expect("expected ReliableOrdered message");
-    assert_eq!(msg.received_at, Timestamp::from_micros(4_000_000));
+    assert_eq!(received_at, Timestamp::from_micros(4_000_000));
     assert!(matches!(
         core.pop_worker_command(),
         Some(WorkerCommand::GrantRxCredit { count: 1 })
     ));
 
     // Telemetry verifies RTT, application_drops == 1, drained queues == 0, and Zero Double-ARQ.
-    let tel = core.telemetry(sid, Timestamp::ZERO).unwrap();
+    let tel = core.telemetry(Timestamp::ZERO).unwrap();
     assert_eq!(tel.smoothed_rtt_us, Some(24_500));
     assert_eq!(tel.application_drops, 1);
     for lane in &tel.lanes {
@@ -436,7 +419,7 @@ fn core_driver_handles_handshake_zero_double_arq_and_background_tab_hard_resync(
     }
 
     // Graceful disconnect transitions to Closed: late Connected MUST NOT resurrect session!
-    core.disconnect(sid, DisconnectReason::LocalClose(7));
+    core.disconnect(DisconnectReason::LocalClose(7));
     assert!(matches!(
         core.pop_worker_command(),
         Some(WorkerCommand::Disconnect { code: 7 })
@@ -450,7 +433,7 @@ fn core_driver_handles_handshake_zero_double_arq_and_background_tab_hard_resync(
         },
         Timestamp::from_micros(5_000_000),
     );
-    assert!(core.capabilities(sid).is_none());
+    assert!(core.capabilities().is_none());
 }
 
 #[test]
@@ -540,14 +523,14 @@ fn deferred_connected_does_not_synthesize_an_initial_mtu_change() {
         max_events: 0,
         max_bytes: 0,
     };
-    assert!(d.poll(now, &mut events, zero).has_pending_work);
+    assert!(d.poll_client(now, &mut events, zero).has_pending_work);
     assert!(events.is_empty());
     assert!(
-        !d.poll(now, &mut events, PollBudget::default())
+        !d.poll_client(now, &mut events, PollBudget::default())
             .has_pending_work
     );
     assert!(
-        matches!(events.as_slice(), [TransportEvent::Connected { limits, .. }] if limits.revision == 1)
+        matches!(events.as_slice(), [ClientTransportEvent::Connected { limits, .. }] if limits.revision == 1)
     );
     events.clear();
     d.push_worker_event(
@@ -556,9 +539,9 @@ fn deferred_connected_does_not_synthesize_an_initial_mtu_change() {
         },
         now,
     );
-    let _ = d.poll(now, &mut events, PollBudget::default());
+    let _ = d.poll_client(now, &mut events, PollBudget::default());
     assert!(
-        matches!(events.as_slice(), [TransportEvent::PayloadLimitsChanged { limits, .. }] if limits.revision == 2)
+        matches!(events.as_slice(), [ClientTransportEvent::PayloadLimitsChanged { limits, .. }] if limits.revision == 2)
     );
 }
 
@@ -571,7 +554,6 @@ fn strict_budget_coalesces_mtu_and_returns_credit_only_after_delivery() {
     assert_eq!(cfg.initial_rx_credits(), 1);
     let mut d = WebTransportWebCore::connect("https://example.test".into(), vec![], cfg).unwrap();
     d.pop_worker_command();
-    let sid = d.session_id();
     let now = Timestamp::ZERO;
     let mut events = Vec::new();
     let zero = PollBudget {
@@ -595,12 +577,12 @@ fn strict_budget_coalesces_mtu_and_returns_credit_only_after_delivery() {
             now,
         );
     }
-    let _ = d.poll(now, &mut events, zero);
+    let _ = d.poll_client(now, &mut events, zero);
     assert!(
-        matches!(events.as_slice(),[TransportEvent::Connected{peer_id:None,..}, TransportEvent::PayloadLimitsChanged{limits,..}] if limits.max_unreliable_payload==0)
+        matches!(events.as_slice(),[ClientTransportEvent::Connected{..}, ClientTransportEvent::PayloadLimitsChanged{limits,..}] if limits.max_unreliable_payload==0)
     );
     assert_eq!(
-        d.capabilities(sid).unwrap().unreliable,
+        d.capabilities().unwrap().unreliable,
         UnreliableCapability::Unsupported
     );
     events.clear();
@@ -613,10 +595,10 @@ fn strict_budget_coalesces_mtu_and_returns_credit_only_after_delivery() {
             now,
         );
     }
-    let out = d.poll(now, &mut events, zero);
+    let out = d.poll_client(now, &mut events, zero);
     assert!(events.is_empty() && out.has_pending_work && d.pop_worker_command().is_none());
     assert_eq!(out.blocked_event_min_bytes, Some(7));
-    let out = d.poll(
+    let out = d.poll_client(
         now,
         &mut events,
         PollBudget {
@@ -631,13 +613,13 @@ fn strict_budget_coalesces_mtu_and_returns_credit_only_after_delivery() {
         d.pop_worker_command(),
         Some(WorkerCommand::GrantRxCredit { count: 1 })
     );
-    let _ = d.poll(now, &mut events, PollBudget::default());
-    d.disconnect(sid, DisconnectReason::LocalClose(0));
+    let _ = d.poll_client(now, &mut events, PollBudget::default());
+    d.disconnect(DisconnectReason::LocalClose(0));
     events.clear();
-    let _ = d.poll(now, &mut events, zero);
+    let _ = d.poll_client(now, &mut events, zero);
     assert!(matches!(
         events.as_slice(),
-        [TransportEvent::Disconnected { .. }]
+        [ClientTransportEvent::Disconnected { .. }]
     ));
 }
 
@@ -707,9 +689,9 @@ fn mtu_jitter_cannot_spend_the_last_reliable_credit() {
         now,
     );
     let mut events = vec![];
-    let _ = core.poll(now, &mut events, PollBudget::default());
+    let _ = core.poll_client(now, &mut events, PollBudget::default());
     assert!(
-        matches!(events.as_slice(),[TransportEvent::Connected{..},TransportEvent::Message(m),TransportEvent::PayloadLimitsChanged{limits,..}] if m.payload==[42] && limits.max_unreliable_payload==700)
+        matches!(events.as_slice(),[ClientTransportEvent::Connected{..},ClientTransportEvent::Message { payload, .. },ClientTransportEvent::PayloadLimitsChanged{limits,..}] if payload.as_slice()==[42] && limits.max_unreliable_payload==700)
     );
 }
 
@@ -735,7 +717,6 @@ fn phase4_config_protocol_and_closed_push_worker_event_guards() {
         WebTransportWebConfig::default(),
     )
     .unwrap();
-    let sid = core.session_id();
     assert!(core.push_worker_event(
         WorkerEvent::Connected {
             bulk_streams: 2,
@@ -745,7 +726,7 @@ fn phase4_config_protocol_and_closed_push_worker_event_guards() {
         },
         Timestamp::ZERO,
     ));
-    core.disconnect(sid, DisconnectReason::LocalClose(0));
+    core.disconnect(DisconnectReason::LocalClose(0));
     assert!(!core.push_worker_event(
         WorkerEvent::Message {
             lane: Lane::UnreliableFast,
@@ -778,8 +759,7 @@ fn websocket_core_preserves_native_fallback_semantics_and_credits() {
         ("wss://example.test/path", true),
     ] {
         let mut core = WebSocketWebCore::connect(url.into(), vec![42], config).unwrap();
-        let sid = core.session_id();
-        assert!(core.capabilities(sid).is_none());
+        assert!(core.capabilities().is_none());
         assert!(
             matches!(core.pop_worker_command(), Some(WorkerCommand::ConnectWebSocket {
             ws_backpressure_bytes: 16384, max_unreliable_payload: 1200, initial_rx_credits: 256, auth_payload, ..
@@ -788,11 +768,11 @@ fn websocket_core_preserves_native_fallback_semantics_and_credits() {
         let now = Timestamp::ZERO;
         core.push_worker_event(ws_connected(), now);
         let mut events = Vec::new();
-        let _ = core.poll(now, &mut events, PollBudget::default());
-        let caps = core.capabilities(sid).unwrap();
-        let limits = core.payload_limits(sid).unwrap();
+        let _ = core.poll_client(now, &mut events, PollBudget::default());
+        let caps = core.capabilities().unwrap();
+        let limits = core.payload_limits().unwrap();
         assert!(
-            matches!(events.as_slice(), [TransportEvent::Connected {session, capabilities, ..}] if *session == sid && *capabilities == caps)
+            matches!(events.as_slice(), [ClientTransportEvent::Connected { capabilities, .. }] if *capabilities == caps)
         );
         assert_eq!(caps.unreliable, UnreliableCapability::ReliableFallback);
         assert_eq!(caps.bulk, BulkCapability::ReliableOrdered);
@@ -811,9 +791,9 @@ fn websocket_core_preserves_native_fallback_semantics_and_credits() {
             },
             now,
         );
-        assert_eq!(core.payload_limits(sid), Some(limits));
+        assert_eq!(core.payload_limits(), Some(limits));
         let rejected = core
-            .try_send(sid, OutboundMessage::fast_input(vec![7; 1201], None), now)
+            .try_send(OutboundMessage::fast_input(vec![7; 1201], None), now)
             .unwrap_err();
         assert_eq!(rejected.message.payload, vec![7; 1201]);
         assert_eq!(
@@ -829,7 +809,7 @@ fn websocket_core_preserves_native_fallback_semantics_and_credits() {
             OutboundMessage::reliable_ordered(vec![3]),
         ] {
             let lane = msg.lane;
-            core.try_send(sid, msg, now).unwrap();
+            core.try_send(msg, now).unwrap();
             assert!(
                 matches!(core.pop_worker_command(),Some(WorkerCommand::Send {lane: sent,..}) if sent == lane)
             );
@@ -850,14 +830,14 @@ fn websocket_core_preserves_native_fallback_semantics_and_credits() {
             );
         }
         events.clear();
-        let _ = core.poll(now, &mut events, PollBudget::default());
+        let _ = core.poll_client(now, &mut events, PollBudget::default());
         assert_eq!(events.len(), 3);
         assert_eq!(
             core.pop_worker_command(),
             Some(WorkerCommand::GrantRxCredit { count: 3 })
         );
-        assert_eq!(core.telemetry(sid, now).unwrap().tx_bytes, 3);
-        core.disconnect(sid, DisconnectReason::LocalClose(7));
+        assert_eq!(core.telemetry(now).unwrap().tx_bytes, 3);
+        core.disconnect(DisconnectReason::LocalClose(7));
         assert_eq!(
             core.pop_worker_command(),
             Some(WorkerCommand::Disconnect { code: 7 })
@@ -873,29 +853,20 @@ fn websocket_send_window_reopens_only_after_worker_ack() {
         ..WebSocketWebConfig::default()
     };
     let mut core = WebSocketWebCore::connect("wss://example.test".into(), vec![], config).unwrap();
-    let sid = core.session_id();
     core.pop_worker_command();
     core.push_worker_event(ws_connected(), Timestamp::ZERO);
-    core.try_send(
-        sid,
-        OutboundMessage::reliable_ordered(vec![1]),
-        Timestamp::ZERO,
-    )
-    .unwrap();
+    core.try_send(OutboundMessage::reliable_ordered(vec![1]), Timestamp::ZERO)
+        .unwrap();
     assert!(matches!(
         core.pop_worker_command(),
         Some(WorkerCommand::Send { .. })
     ));
     let rejected = core
-        .try_send(
-            sid,
-            OutboundMessage::reliable_bulk(vec![2, 3]),
-            Timestamp::ZERO,
-        )
+        .try_send(OutboundMessage::reliable_bulk(vec![2, 3]), Timestamp::ZERO)
         .unwrap_err();
     assert_eq!(rejected.error, SendError::WouldBlock);
     assert_eq!(rejected.message.payload, [2, 3]);
-    assert_eq!(core.telemetry(sid, Timestamp::ZERO).unwrap().tx_bytes, 0);
+    assert_eq!(core.telemetry(Timestamp::ZERO).unwrap().tx_bytes, 0);
     core.push_worker_event(
         WorkerEvent::TxAck {
             lane: Lane::ReliableOrdered,
@@ -904,9 +875,8 @@ fn websocket_send_window_reopens_only_after_worker_ack() {
         },
         Timestamp::ZERO,
     );
-    assert_eq!(core.telemetry(sid, Timestamp::ZERO).unwrap().tx_bytes, 1);
-    core.try_send(sid, rejected.message, Timestamp::ZERO)
-        .unwrap();
+    assert_eq!(core.telemetry(Timestamp::ZERO).unwrap().tx_bytes, 1);
+    core.try_send(rejected.message, Timestamp::ZERO).unwrap();
 }
 
 fn ws_connected() -> WorkerEvent {
@@ -921,7 +891,8 @@ fn ws_connected() -> WorkerEvent {
 #[test]
 fn browser_candidate_failover_stops_on_auth_rejection_before_or_after_connect() {
     use reelback_core::{
-        CandidateSpec, FallbackStopReason, FallbackTransportDriver, ReconnectPolicy,
+        CandidateSpec, ClientTransport, FallbackStopReason, FallbackTransportDriver,
+        ReconnectPolicy,
     };
     let now = Timestamp::ZERO;
     let auth = DisconnectReason::AuthRejected(0x5343);
@@ -931,10 +902,10 @@ fn browser_candidate_failover_stops_on_auth_rejection_before_or_after_connect() 
         DisconnectReason::TransportFault(1),
     ] {
         let mut attempts = Vec::new();
-        let mut fallback = FallbackTransportDriver::new(
+        let mut fallback = FallbackTransportDriver::boxed(
             vec![CandidateSpec::new("wt", 100), CandidateSpec::new("ws", 100)],
             ReconnectPolicy::default(),
-            |index| -> Result<Box<dyn TransportDriver>, DisconnectReason> {
+            |index| -> Result<Box<dyn ClientTransport>, DisconnectReason> {
                 attempts.push(index);
                 if index == 0 {
                     let mut wt = WebTransportWebCore::connect(
@@ -966,7 +937,7 @@ fn browser_candidate_failover_stops_on_auth_rejection_before_or_after_connect() 
         .unwrap();
         let mut events = vec![];
         for _ in 0..4 {
-            let _ = fallback.poll(now, &mut events, PollBudget::default());
+            let _ = fallback.poll_client(now, &mut events, PollBudget::default());
         }
         assert_eq!(
             fallback.stop_reason(),
@@ -975,7 +946,7 @@ fn browser_candidate_failover_stops_on_auth_rejection_before_or_after_connect() 
         assert_eq!(attempts.len(), 1 + usize::from(first_failure != auth));
         assert_eq!(events.len(), 1);
         assert!(
-            matches!(events.last(),Some(TransportEvent::Disconnected {reason,..}) if *reason == auth)
+            matches!(events.last(),Some(ClientTransportEvent::Disconnected {reason,..}) if *reason == auth)
         );
     }
 }
@@ -995,27 +966,23 @@ fn browser_staged_connect_cancel_deadlines_and_thaw_samples() {
         let mut core =
             WebSocketWebCore::connect("wss://example.test".into(), vec![], Default::default())
                 .unwrap();
-        let sid = core.session_id();
         core.pop_worker_command();
         core.push_worker_event(ws_connected(), now);
         for sample in [16_000, 32_000, 5_000_000] {
             core.push_worker_event(WorkerEvent::RttSample { rtt_us: sample }, now);
         }
-        assert_eq!(
-            core.telemetry(sid, now).unwrap().smoothed_rtt_us,
-            Some(18_000)
-        );
+        assert_eq!(core.telemetry(now).unwrap().smoothed_rtt_us, Some(18_000));
         for dl in [Timestamp::ZERO, now] {
-            core.try_send(sid, OutboundMessage::fast_input(vec![], Some(dl)), now)
+            core.try_send(OutboundMessage::fast_input(vec![], Some(dl)), now)
                 .unwrap();
             assert_eq!(
                 matches!(core.pop_worker_command(), Some(WorkerCommand::Send { .. })),
                 dl == now
             );
         }
-        assert_eq!(core.telemetry(sid, now).unwrap().application_drops, 1);
+        assert_eq!(core.telemetry(now).unwrap().application_drops, 1);
         if local {
-            core.disconnect(sid, DisconnectReason::LocalClose(9));
+            core.disconnect(DisconnectReason::LocalClose(9));
         } else {
             core.push_worker_event(
                 WorkerEvent::Disconnected {
@@ -1025,10 +992,10 @@ fn browser_staged_connect_cancel_deadlines_and_thaw_samples() {
             );
         }
         let mut events = vec![];
-        let _ = core.poll(now, &mut events, PollBudget::default());
+        let _ = core.poll_client(now, &mut events, PollBudget::default());
         assert!(matches!(
             events.as_slice(),
-            [TransportEvent::Disconnected { .. }]
+            [ClientTransportEvent::Disconnected { .. }]
         ));
     }
 }
@@ -1063,9 +1030,9 @@ fn ws_one_credit_tracks_host_consumption_and_close_fences_app_data() {
             now,
         );
         if n == 0 {
-            let _ = core.poll(now, &mut events, one);
+            let _ = core.poll_client(now, &mut events, one);
         }
-        let _ = core.poll(
+        let _ = core.poll_client(
             now,
             &mut events,
             PollBudget {
@@ -1074,8 +1041,10 @@ fn ws_one_credit_tracks_host_consumption_and_close_fences_app_data() {
             },
         );
         assert_eq!(core.pop_worker_command(), None);
-        let _ = core.poll(now, &mut events, one);
-        assert!(matches!(events.last(),Some(TransportEvent::Message(m)) if m.payload==[n]));
+        let _ = core.poll_client(now, &mut events, one);
+        assert!(
+            matches!(events.last(),Some(ClientTransportEvent::Message { payload, .. }) if payload.as_slice()==[n])
+        );
         assert_eq!(
             core.pop_worker_command(),
             Some(WorkerCommand::GrantRxCredit { count: 1 })
@@ -1113,9 +1082,9 @@ fn ws_one_credit_tracks_host_consumption_and_close_fences_app_data() {
             now,
         );
         events.clear();
-        let _ = core.poll(now, &mut events, PollBudget::default());
+        let _ = core.poll_client(now, &mut events, PollBudget::default());
         assert!(
-            matches!(events.as_slice(),[TransportEvent::Connected{..},TransportEvent::Message(m),TransportEvent::Disconnected{reason,..}] if m.payload==[42] && *reason==if overflow{DisconnectReason::TransportFault(22)}else{DisconnectReason::RemoteClose(0)})
+            matches!(events.as_slice(),[ClientTransportEvent::Connected{..},ClientTransportEvent::Message { payload, .. },ClientTransportEvent::Disconnected{reason,..}] if payload.as_slice()==[42] && *reason==if overflow{DisconnectReason::TransportFault(22)}else{DisconnectReason::RemoteClose(0)})
         );
     }
 }
@@ -1131,7 +1100,6 @@ fn fast_budget_and_interleaved_mtu_revisions_survive_backpressure() {
         },
     )
     .unwrap();
-    let sid = core.session_id();
     let now = Timestamp::from_millis(100);
     core.pop_worker_command();
     core.push_worker_event(
@@ -1144,7 +1112,6 @@ fn fast_budget_and_interleaved_mtu_revisions_survive_backpressure() {
         now,
     );
     core.try_send(
-        sid,
         OutboundMessage::fast_input(vec![1], Some(Timestamp::from_millis(108))),
         now.saturating_add_micros(1000),
     )
@@ -1158,7 +1125,6 @@ fn fast_budget_and_interleaved_mtu_revisions_survive_backpressure() {
     ));
     for us in [1, 499, 999] {
         core.try_send(
-            sid,
             OutboundMessage::fast_input(vec![2], Some(now.saturating_add_micros(us))),
             now,
         )
@@ -1184,7 +1150,7 @@ fn fast_budget_and_interleaved_mtu_revisions_survive_backpressure() {
     }
     let mut events = vec![];
     for _ in 0..6 {
-        let _ = core.poll(
+        let _ = core.poll_client(
             now,
             &mut events,
             PollBudget {
@@ -1196,7 +1162,7 @@ fn fast_budget_and_interleaved_mtu_revisions_survive_backpressure() {
     let revisions: Vec<_> = events
         .iter()
         .filter_map(|e| match e {
-            TransportEvent::PayloadLimitsChanged { limits, .. } => Some(limits.revision),
+            ClientTransportEvent::PayloadLimitsChanged { limits, .. } => Some(limits.revision),
             _ => None,
         })
         .collect();
@@ -1234,7 +1200,6 @@ fn wt_full_window_preserves_reliable_fifo_and_latest_mtu() {
             },
         )
         .unwrap();
-        let sid = core.session_id();
         core.pop_worker_command();
         core.push_worker_event(
             WorkerEvent::Connected {
@@ -1247,7 +1212,7 @@ fn wt_full_window_preserves_reliable_fifo_and_latest_mtu() {
         );
         let mut out = vec![];
         if poll_connected {
-            let _ = core.poll(now, &mut out, PollBudget::default());
+            let _ = core.poll_client(now, &mut out, PollBudget::default());
         }
         let packet = |lane, n| WorkerEvent::Message {
             lane,
@@ -1266,11 +1231,11 @@ fn wt_full_window_preserves_reliable_fifo_and_latest_mtu() {
         ] {
             assert!(core.push_worker_event(event, now));
         }
-        assert_eq!(core.telemetry(sid, now).unwrap().application_drops, 2);
-        let outcome = core.poll(now, &mut out, PollBudget::default());
+        assert_eq!(core.telemetry(now).unwrap().application_drops, 2);
+        let outcome = core.poll_client(now, &mut out, PollBudget::default());
         assert!(!outcome.has_pending_work);
         assert!(
-            matches!(out.as_slice(),[TransportEvent::Connected{..},TransportEvent::Message(a),TransportEvent::Message(b),TransportEvent::PayloadLimitsChanged{limits,..}] if a.payload==[3] && b.payload==[4] && limits.max_unreliable_payload==800 && limits.revision==3)
+            matches!(out.as_slice(),[ClientTransportEvent::Connected{..},ClientTransportEvent::Message { payload: a, .. },ClientTransportEvent::Message { payload: b, .. },ClientTransportEvent::PayloadLimitsChanged{limits,..}] if a.as_slice()==[3] && b.as_slice()==[4] && limits.max_unreliable_payload==800 && limits.revision==3)
         );
         assert_eq!(
             core.pop_worker_command(),
@@ -1301,7 +1266,7 @@ fn wt_sheds_new_fast_then_oldest_fast_and_closes_on_reliable_overflow() {
         now,
     );
     let mut out = vec![];
-    let _ = core.poll(now, &mut out, PollBudget::default());
+    let _ = core.poll_client(now, &mut out, PollBudget::default());
     out.clear();
     for n in 1..=3 {
         core.push_worker_event(
@@ -1319,7 +1284,7 @@ fn wt_sheds_new_fast_then_oldest_fast_and_closes_on_reliable_overflow() {
         },
         now,
     );
-    let _ = core.poll(
+    let _ = core.poll_client(
         now,
         &mut out,
         PollBudget {
@@ -1327,7 +1292,9 @@ fn wt_sheds_new_fast_then_oldest_fast_and_closes_on_reliable_overflow() {
             max_bytes: 1,
         },
     );
-    assert!(matches!(out.as_slice(),[TransportEvent::Message(m)] if m.payload==[2]));
+    assert!(
+        matches!(out.as_slice(),[ClientTransportEvent::Message { payload, .. }] if payload.as_slice()==[2])
+    );
     for n in 5..=6 {
         core.push_worker_event(
             WorkerEvent::Message {
@@ -1338,9 +1305,9 @@ fn wt_sheds_new_fast_then_oldest_fast_and_closes_on_reliable_overflow() {
         );
     }
     out.clear();
-    let _ = core.poll(now, &mut out, PollBudget::default());
+    let _ = core.poll_client(now, &mut out, PollBudget::default());
     assert!(
-        matches!(out.as_slice(),[TransportEvent::Message(a),TransportEvent::Message(b),TransportEvent::Disconnected{reason:DisconnectReason::TransportFault(22),..}] if a.payload==[4] && b.payload==[5])
+        matches!(out.as_slice(),[ClientTransportEvent::Message { payload: a, .. },ClientTransportEvent::Message { payload: b, .. },ClientTransportEvent::Disconnected{reason:DisconnectReason::TransportFault(22),..}] if a.as_slice()==[4] && b.as_slice()==[5])
     );
 }
 

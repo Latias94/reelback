@@ -10,8 +10,8 @@ use reelback_core::{
     BoundedEventQueue, BulkCapability, DisconnectReason, InboundMessage, Lane, LaneTelemetry,
     OutboundMessage, OutboundSendDisposition, PayloadLimits, PollBudget, PollOutcome,
     RejectedMessage, ReliabilityOwner, RttEstimator, SendError, SessionId, Timestamp,
-    TransportCapabilities, TransportDriver, TransportEvent, TransportTelemetry,
-    UnreliableCapability, validate_outbound_send,
+    TransportCapabilities, TransportEvent, TransportTelemetry, UnreliableCapability,
+    validate_outbound_send,
 };
 
 use crate::protocol::{MAX_AUTH_PAYLOAD_BYTES, clamp_bulk_streams};
@@ -661,13 +661,6 @@ impl<const WS: bool> BrowserCore<WS> {
         }
     }
 
-    /// Assigned client [`SessionId`].
-    #[inline]
-    #[must_use]
-    pub const fn session_id(&self) -> SessionId {
-        self.session_id
-    }
-
     /// Negotiated stream count (1 for WS, `2..=4`).
     #[inline]
     #[must_use]
@@ -749,12 +742,11 @@ impl<const WS: bool> BrowserCore<WS> {
     /// Validate before taking a worker credit. Preserve ownership on every rejection.
     pub fn prepare_send(
         &mut self,
-        session: SessionId,
         message: OutboundMessage,
         now: Timestamp,
     ) -> Result<Option<OutboundMessage>, RejectedMessage> {
         self.observe_time(now);
-        if self.lifecycle != SessionLifecycle::Connected || session != self.session_id {
+        if self.lifecycle != SessionLifecycle::Connected {
             return Err(RejectedMessage {
                 message,
                 error: SendError::NotConnected,
@@ -998,19 +990,20 @@ impl<const WS: bool> BrowserCore<WS> {
     }
 }
 
-impl<const WS: bool> TransportDriver for BrowserCore<WS> {
-    fn poll(
+impl<const WS: bool> reelback_core::ClientTransport for BrowserCore<WS> {
+    fn poll_client(
         &mut self,
         now: Timestamp,
-        events: &mut Vec<TransportEvent>,
+        events: &mut Vec<reelback_core::ClientTransportEvent>,
         budget: PollBudget,
     ) -> PollOutcome {
         self.observe_time(now);
-        let start = events.len();
-        let outcome = self.pending_events.drain_with_budget(budget, events);
+        let mut batch = core::mem::take(&mut self.client_events);
+        batch.clear();
+        let outcome = self.pending_events.drain_with_budget(budget, &mut batch);
         let mut drained_reliable = 0usize;
-        for ev in events.iter_mut().skip(start) {
-            if let TransportEvent::Message(m) = ev {
+        for mut ev in batch.drain(..) {
+            if let TransportEvent::Message(ref mut m) = ev {
                 if m.received_at == Timestamp::ZERO && now != Timestamp::ZERO {
                     m.received_at = now;
                 }
@@ -1018,7 +1011,9 @@ impl<const WS: bool> TransportDriver for BrowserCore<WS> {
                     drained_reliable = drained_reliable.saturating_add(1);
                 }
             }
+            events.push(reelback_core::ClientTransportEvent::from(ev));
         }
+        self.client_events = batch;
         if drained_reliable > 0 && matches!(self.lifecycle, SessionLifecycle::Connected) {
             self.outbound_commands
                 .push_back(WorkerCommand::GrantRxCredit {
@@ -1031,11 +1026,10 @@ impl<const WS: bool> TransportDriver for BrowserCore<WS> {
 
     fn try_send(
         &mut self,
-        session: SessionId,
         message: OutboundMessage,
         now: Timestamp,
     ) -> Result<(), RejectedMessage> {
-        if let Some(message) = self.prepare_send(session, message, now)? {
+        if let Some(message) = self.prepare_send(message, now)? {
             self.record_dispatched(message.lane, message.payload.len());
             self.outbound_commands.push_back(WorkerCommand::Send {
                 remaining_us: self.remaining_us(&message, now),
@@ -1046,18 +1040,16 @@ impl<const WS: bool> TransportDriver for BrowserCore<WS> {
         Ok(())
     }
 
-    fn capabilities(&self, session: SessionId) -> Option<TransportCapabilities> {
-        (matches!(self.lifecycle, SessionLifecycle::Connected) && session == self.session_id)
-            .then_some(self.capabilities)
+    fn capabilities(&self) -> Option<TransportCapabilities> {
+        matches!(self.lifecycle, SessionLifecycle::Connected).then_some(self.capabilities)
     }
 
-    fn payload_limits(&self, session: SessionId) -> Option<PayloadLimits> {
-        (matches!(self.lifecycle, SessionLifecycle::Connected) && session == self.session_id)
-            .then_some(self.limits)
+    fn payload_limits(&self) -> Option<PayloadLimits> {
+        matches!(self.lifecycle, SessionLifecycle::Connected).then_some(self.limits)
     }
 
-    fn telemetry(&self, session: SessionId, now: Timestamp) -> Option<TransportTelemetry> {
-        if !matches!(self.lifecycle, SessionLifecycle::Connected) || session != self.session_id {
+    fn telemetry(&self, now: Timestamp) -> Option<TransportTelemetry> {
+        if !matches!(self.lifecycle, SessionLifecycle::Connected) {
             return None;
         }
         // Zero Double-ARQ: the browser handles reliability natively.
@@ -1086,19 +1078,26 @@ impl<const WS: bool> TransportDriver for BrowserCore<WS> {
         self.observe_time(now);
     }
 
-    fn disconnect(&mut self, session: SessionId, reason: DisconnectReason) {
-        if session != self.session_id || matches!(self.lifecycle, SessionLifecycle::Closed) {
+    fn disconnect(&mut self, reason: DisconnectReason) {
+        if matches!(self.lifecycle, SessionLifecycle::Closed) {
             return;
         }
         self.fail_closed(reason);
     }
-}
 
-browser_client!(BrowserCore);
+    fn notify_visibility(&mut self, visible: bool) {
+        self.notify_page_visibility(visible);
+    }
+
+    fn take_resync_needed(&mut self) -> bool {
+        self.take_foreground_resync_needed()
+    }
+}
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use reelback_core::ClientTransport;
     #[test]
     fn ipc_post_commits_only_on_success_and_fault_is_terminal() -> Result<(), WebTransportWebError>
     {
@@ -1120,18 +1119,17 @@ mod tests {
             core.outbound_commands.front(),
             Some(WorkerCommand::SetVisibility { .. })
         ));
-        core.disconnect(core.session_id(), DisconnectReason::LocalClose(7));
+        core.disconnect(DisconnectReason::LocalClose(7));
         core.ipc_failed();
         let mut events = Vec::new();
         for _ in 0..2 {
-            let _ = core.poll(Timestamp::ZERO, &mut events, PollBudget::default());
+            let _ = core.poll_client(Timestamp::ZERO, &mut events, PollBudget::default());
             core.ipc_failed();
         }
         assert!(matches!(
             events.as_slice(),
-            [TransportEvent::Disconnected {
+            [reelback_core::ClientTransportEvent::Disconnected {
                 reason: DisconnectReason::TransportFault(23),
-                ..
             }]
         ));
         assert!(core.pop_worker_command().is_none());

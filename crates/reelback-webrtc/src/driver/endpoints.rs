@@ -71,21 +71,41 @@ macro_rules! endpoints {
                 self.engine.pump_udp_socket(socket, now)
             }
         }
-
-        impl TransportDriver for $driver {
-            fn poll(&mut self, now: Timestamp, events: &mut Vec<TransportEvent>, budget: PollBudget) -> PollOutcome {
-                self.engine.poll(now, events, budget)
-            }
-            fn try_send(&mut self, session: SessionId, message: OutboundMessage, now: Timestamp) -> Result<(), RejectedMessage> {
-                self.engine.try_send(session, message, now)
-            }
-            fn capabilities(&self, id: SessionId) -> Option<TransportCapabilities> { self.engine.capabilities_for(id) }
-            fn payload_limits(&self, id: SessionId) -> Option<PayloadLimits> { self.engine.payload_limits_for(id) }
-            fn telemetry(&self, id: SessionId, now: Timestamp) -> Option<TransportTelemetry> { self.engine.telemetry_for(id, now) }
-            fn flush(&mut self, now: Timestamp) { self.engine.flush(now); }
-            fn disconnect(&mut self, id: SessionId, reason: DisconnectReason) { self.engine.disconnect(id, reason); }
-        }
     )+};
+}
+
+impl TransportDriver for WebRtcServerDriver {
+    fn poll(
+        &mut self,
+        now: Timestamp,
+        events: &mut Vec<TransportEvent>,
+        budget: PollBudget,
+    ) -> PollOutcome {
+        self.engine.poll(now, events, budget)
+    }
+    fn try_send(
+        &mut self,
+        session: SessionId,
+        message: OutboundMessage,
+        now: Timestamp,
+    ) -> Result<(), RejectedMessage> {
+        self.engine.try_send(session, message, now)
+    }
+    fn capabilities(&self, id: SessionId) -> Option<TransportCapabilities> {
+        self.engine.capabilities_for(id)
+    }
+    fn payload_limits(&self, id: SessionId) -> Option<PayloadLimits> {
+        self.engine.payload_limits_for(id)
+    }
+    fn telemetry(&self, id: SessionId, now: Timestamp) -> Option<TransportTelemetry> {
+        self.engine.telemetry_for(id, now)
+    }
+    fn flush(&mut self, now: Timestamp) {
+        self.engine.flush(now);
+    }
+    fn disconnect(&mut self, id: SessionId, reason: DisconnectReason) {
+        self.engine.disconnect(id, reason);
+    }
 }
 
 endpoints! {

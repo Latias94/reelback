@@ -297,10 +297,10 @@ fn auth_close_is_directional_and_decimal() {
 #[test]
 fn wire_handshake_golden_vectors() {
     let request = wt::encode_handshake_request(2, 0x01020304, &[9]).unwrap();
-    assert_eq!(request, [0, 0, 0, 9, 1, 0, 1, 2, 1, 2, 3, 4, 9]);
+    assert_eq!(request, [0, 0, 0, 9, 1, 0, 2, 2, 1, 2, 3, 4, 9]);
     assert_eq!(
         wt::encode_handshake_ok(2, 0x01020304).unwrap(),
-        [0, 0, 0, 8, 2, 0, 1, 2, 1, 2, 3, 4]
+        [0, 0, 0, 8, 2, 0, 2, 2, 1, 2, 3, 4]
     );
     assert_eq!(
         wt::encode_handshake_reject(401, "a").unwrap(),
@@ -336,9 +336,8 @@ fn cancellation_before_admission_does_not_invoke_the_hook_or_consume_a_slot() {
         SequentialAuthHook::default(),
     );
     let mut cancelled = server.connect_local_client(vec![]);
-    let id = cancelled.session_id();
     let reason = DisconnectReason::LocalClose(12);
-    TransportDriver::disconnect(&mut cancelled, id, reason);
+    cancelled.disconnect(reason);
     let next = server.connect_local_client(vec![]);
     let mut out = Vec::new();
     let budget = PollBudget {
@@ -350,15 +349,9 @@ fn cancellation_before_admission_does_not_invoke_the_hook_or_consume_a_slot() {
     assert!(
         matches!(out.as_slice(), [TransportEvent::Connected { session, peer_id: Some(PeerId(1)), .. }] if *session == next.session_id())
     );
-    out.clear();
-    let _ = cancelled.poll(Timestamp(2), &mut out, budget);
-    assert_eq!(
-        out,
-        [TransportEvent::Disconnected {
-            session: id,
-            reason
-        }]
-    );
+    let mut cli_out = Vec::new();
+    let _ = cancelled.poll_client(Timestamp(2), &mut cli_out, budget);
+    assert_eq!(cli_out, [ClientTransportEvent::Disconnected { reason }]);
 }
 
 #[test]
@@ -377,7 +370,7 @@ fn sync_failures_are_bounded_and_never_invent_sessions() {
         .unwrap();
         let mut out = vec![];
         for budget in [ZERO, PollBudget::default()] {
-            let _ = driver.poll(Timestamp(0), &mut out, budget);
+            let _ = driver.poll_client(Timestamp(0), &mut out, budget);
         }
         assert!(out.is_empty());
         assert_eq!(driver.last_failure(), Some(fault));
@@ -410,18 +403,18 @@ fn dial_abort_and_deadline_are_fenced_even_under_zero_budget() {
             .unwrap();
         let mut out = vec![];
         if cancel_at > 0 {
-            let result = driver.poll(Timestamp(0), &mut out, ZERO);
+            let result = driver.poll_client(Timestamp(0), &mut out, ZERO);
             assert_eq!(result.next_wakeup, Some(Timestamp(1000)));
             let _ = server.poll(Timestamp(1), &mut vec![], PollBudget::default());
         }
         if cancel_at > 1 {
-            let result = driver.poll(Timestamp(1000), &mut out, ZERO);
+            let result = driver.poll_client(Timestamp(1000), &mut out, ZERO);
             assert!(result.next_wakeup.is_some());
             assert_eq!(calls.get(), 2);
         }
         driver.cancel();
         driver.cancel();
-        let _ = driver.poll(Timestamp(u64::MAX), &mut out, PollBudget::default());
+        let _ = driver.poll_client(Timestamp(u64::MAX), &mut out, PollBudget::default());
         assert!(out.is_empty());
         assert_eq!(calls.get(), cancel_at.min(2));
         assert_eq!(
@@ -436,22 +429,24 @@ fn rapid_drops_escalate_stable_sessions_restore_cycles_and_terminal_is_ordered()
         InMemoryServerDriver::new(InMemoryConfig::default(), SequentialAuthHook::default());
     let conn = server.connector();
     let calls = Cell::new(0);
-    let mut driver = FallbackTransportDriver::new(
-        vec![ROUTE],
-        ReconnectPolicy {
-            initial_backoff_us: 10,
-            max_backoff_us: 100,
-            max_cycles: Some(2),
-            jitter_permille: 0,
-            reset_cycle_after_connected_us: 50,
-            ..Default::default()
-        },
-        |_| {
-            calls.set(calls.get() + 1);
-            Ok(Box::new(conn.connect_local_client(vec![])))
-        },
-    )
-    .unwrap();
+    let mut driver = ClientAsDriver::new(
+        FallbackTransportDriver::new(
+            vec![ROUTE],
+            ReconnectPolicy {
+                initial_backoff_us: 10,
+                max_backoff_us: 100,
+                max_cycles: Some(2),
+                jitter_permille: 0,
+                reset_cycle_after_connected_us: 50,
+                ..Default::default()
+            },
+            |_| {
+                calls.set(calls.get() + 1);
+                Ok(Box::new(conn.connect_local_client(vec![])))
+            },
+        )
+        .unwrap(),
+    );
     let mut output = vec![];
     let mut now = Timestamp::ZERO;
     for (i, (lifetime, delay)) in [(1, 10), (1, 20), (50, 10), (1, 20), (1, 0)]
@@ -506,7 +501,10 @@ fn rapid_drops_escalate_stable_sessions_restore_cycles_and_terminal_is_ordered()
         now = now.saturating_add_micros(delay);
         assert_eq!(result.next_wakeup, (delay != 0).then_some(now));
     }
-    assert_eq!(driver.stop_reason(), Some(FallbackStopReason::Exhausted));
+    assert_eq!(
+        driver.inner().stop_reason(),
+        Some(FallbackStopReason::Exhausted)
+    );
 }
 #[test]
 fn seeded_jitter_is_deterministic_capped_and_stops_at_clock_saturation() {
@@ -526,7 +524,7 @@ fn seeded_jitter_is_deterministic_capped_and_stops_at_clock_saturation() {
         for i in 0..20 {
             let base = (500_000u64 << i).min(15_000_000);
             let next = d
-                .poll(now, &mut vec![], PollBudget::default())
+                .poll_client(now, &mut vec![], PollBudget::default())
                 .next_wakeup
                 .unwrap();
             let delay = next.saturating_sub(now);
@@ -534,7 +532,7 @@ fn seeded_jitter_is_deterministic_capped_and_stops_at_clock_saturation() {
             delays.push(delay);
             now = next;
         }
-        let _ = d.poll(Timestamp(u64::MAX), &mut vec![], PollBudget::default());
+        let _ = d.poll_client(Timestamp(u64::MAX), &mut vec![], PollBudget::default());
         assert_eq!(d.stop_reason(), Some(FallbackStopReason::Exhausted));
         delays
     };
@@ -561,17 +559,17 @@ fn clean_remote_close_and_post_connect_auth_are_terminal() {
                 Ok(Box::new(conn.connect_local_client(vec![])))
             })
             .unwrap();
-        let _ = d.poll(Timestamp::ZERO, &mut vec![], ZERO);
+        let _ = d.poll_client(Timestamp::ZERO, &mut vec![], ZERO);
         let mut out = vec![];
         let _ = server.poll(Timestamp::ZERO, &mut out, PollBudget::default());
         server.disconnect(out.first().unwrap().session_id(), reason);
-        out.clear();
-        let _ = d.poll(Timestamp(1), &mut out, PollBudget::default());
+        let mut cli_out = vec![];
+        let _ = d.poll_client(Timestamp(1), &mut cli_out, PollBudget::default());
         assert!(matches!(
-            out.as_slice(),
+            cli_out.as_slice(),
             [
-                TransportEvent::Connected { .. },
-                TransportEvent::Disconnected { .. }
+                ClientTransportEvent::Connected { .. },
+                ClientTransportEvent::Disconnected { .. }
             ]
         ));
         assert_eq!(d.stop_reason(), Some(stop));
@@ -716,7 +714,10 @@ fn adapters_preserve_budget_handles_and_mux_events() {
     let budget = PollBudget::default();
     let mut events = vec![];
     let _ = server.poll(now, &mut events, budget);
-    let mut wrapped = ClientAsDriver::new(SingleSessionClient::new(client, id));
+    let mut wrapped = ClientAsDriver::new(SingleSessionClient::new(
+        ClientAsDriver::new(client),
+        SessionId::new(1, 1),
+    ));
     let local = wrapped.session_id();
     assert_eq!(local, SessionId::new(1, 1));
     assert_ne!(id, local);

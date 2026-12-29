@@ -3,7 +3,9 @@
 
 use reelback_core::*;
 use reelback_simnet::{LinkProfile, SimNetwork};
-use reelback_steam::{GnsConfig, GnsQuickStatus, GnsTransportDriver, MockGnsNetwork};
+use reelback_steam::{
+    GnsClientDriver, GnsConfig, GnsQuickStatus, GnsTransportDriver, MockGnsNetwork,
+};
 use reelback_udp::{
     UdpClientCore, UdpConfig, UdpPeerAddr, UdpPsk, UdpServerCore, UdpServerKeypair,
 };
@@ -40,11 +42,10 @@ struct Pair<S, C, P> {
     pump: P,
     now: Timestamp,
     server_ids: Vec<SessionId>,
-    client_ids: Vec<SessionId>,
     incoming: Vec<TransportEvent>,
-    replies: Vec<Vec<TransportEvent>>,
+    replies: Vec<Vec<ClientTransportEvent>>,
 }
-fn pair<S: TransportDriver, C: TransportDriver, P: FnMut(&mut S, &mut [C], Timestamp)>(
+fn pair<S: TransportDriver, C: ClientTransport, P: FnMut(&mut S, &mut [C], Timestamp)>(
     server: S,
     clients: Vec<C>,
     pump: P,
@@ -56,7 +57,6 @@ fn pair<S: TransportDriver, C: TransportDriver, P: FnMut(&mut S, &mut [C], Times
         pump,
         now: Timestamp::ZERO,
         server_ids: vec![],
-        client_ids: vec![],
         incoming: vec![],
     };
     h.until(|h| {
@@ -68,7 +68,7 @@ fn pair<S: TransportDriver, C: TransportDriver, P: FnMut(&mut S, &mut [C], Times
             && h.replies.iter().all(|events| {
                 events
                     .iter()
-                    .any(|e| matches!(e, TransportEvent::Connected { .. }))
+                    .any(|e| matches!(e, ClientTransportEvent::Connected { .. }))
             })
     });
     let mut ids = vec![];
@@ -84,19 +84,20 @@ fn pair<S: TransportDriver, C: TransportDriver, P: FnMut(&mut S, &mut [C], Times
     ids.sort_by_key(|entry| entry.0);
     h.server_ids = ids.into_iter().map(|entry| entry.1).collect();
     for events in &mut h.replies {
+        let mut connected = false;
         for event in events.drain(..) {
             match event {
-                TransportEvent::Connected { session, .. } => h.client_ids.push(session),
-                TransportEvent::PayloadLimitsChanged { .. } => {}
+                ClientTransportEvent::Connected { .. } => connected = true,
+                ClientTransportEvent::PayloadLimitsChanged { .. } => {}
                 _ => panic!("unexpected handshake event {event:?}"),
             }
         }
+        assert!(connected);
     }
-    assert_eq!(h.client_ids.len(), h.clients.len());
     h
 }
 
-impl<S: TransportDriver, C: TransportDriver, P: FnMut(&mut S, &mut [C], Timestamp)> Pair<S, C, P> {
+impl<S: TransportDriver, C: ClientTransport, P: FnMut(&mut S, &mut [C], Timestamp)> Pair<S, C, P> {
     fn step(&mut self, budget: PollBudget) {
         self.now = self.now.saturating_add_micros(5_000);
         let before = self.incoming.len();
@@ -111,7 +112,7 @@ impl<S: TransportDriver, C: TransportDriver, P: FnMut(&mut S, &mut [C], Timestam
         );
         self.server.flush(self.now);
         for (client, events) in self.clients.iter_mut().zip(&mut self.replies) {
-            let _ = client.poll(self.now, events, ONE);
+            let _ = client.poll_client(self.now, events, ONE);
             client.flush(self.now);
         }
         (self.pump)(&mut self.server, &mut self.clients, self.now);
@@ -134,9 +135,7 @@ impl<S: TransportDriver, C: TransportDriver, P: FnMut(&mut S, &mut [C], Timestam
         }
     }
     fn send(&mut self, i: usize, m: OutboundMessage) {
-        self.clients[i]
-            .try_send(self.client_ids[i], m, self.now)
-            .unwrap();
+        self.clients[i].try_send(m, self.now).unwrap();
     }
     fn lane_fidelity(&mut self) {
         for lane in Lane::ALL {
@@ -154,16 +153,15 @@ impl<S: TransportDriver, C: TransportDriver, P: FnMut(&mut S, &mut [C], Timestam
         }
     }
     fn deadlines(&mut self) {
-        let id = self.client_ids[0];
         let before = self.clients[0]
-            .telemetry(id, self.now)
+            .telemetry(self.now)
             .unwrap()
             .application_drops;
         let past = Timestamp::from_micros(self.now.as_micros() - 1);
         self.send(0, OutboundMessage::fast_input(vec![99], Some(past)));
         assert_eq!(
             self.clients[0]
-                .telemetry(id, self.now)
+                .telemetry(self.now)
                 .unwrap()
                 .application_drops,
             before + 1
@@ -183,7 +181,7 @@ impl<S: TransportDriver, C: TransportDriver, P: FnMut(&mut S, &mut [C], Timestam
             assert_eq!(got, [(Lane::ReliableOrdered, 1), (Lane::ReliableBulk, 2)]);
             assert_eq!(
                 self.clients[0]
-                    .telemetry(id, self.now)
+                    .telemetry(self.now)
                     .unwrap()
                     .application_drops,
                 before + 1
@@ -197,7 +195,7 @@ impl<S: TransportDriver, C: TransportDriver, P: FnMut(&mut S, &mut [C], Timestam
         self.send(0, at_boundary);
         assert_eq!(
             self.clients[0]
-                .telemetry(id, self.now)
+                .telemetry(self.now)
                 .unwrap()
                 .application_drops,
             before + 1
@@ -227,7 +225,7 @@ impl<S: TransportDriver, C: TransportDriver, P: FnMut(&mut S, &mut [C], Timestam
         let mut accepted = 0;
         for i in 0..24 {
             let msg = OutboundMessage::fast_input(vec![i], None);
-            match self.clients[0].try_send(self.client_ids[0], msg, self.now) {
+            match self.clients[0].try_send(msg, self.now) {
                 Ok(()) => accepted += 1,
                 Err(e) => {
                     assert!(matches!(mode, Pressure::Sender));
@@ -353,7 +351,7 @@ impl<S: TransportDriver, C: TransportDriver, P: FnMut(&mut S, &mut [C], Timestam
             .unwrap();
         self.until(|h| {
             messages(&h.incoming).contains(&(Lane::ReliableOrdered, 55))
-                && messages(&h.replies[1]).contains(&(Lane::ReliableBulk, 66))
+                && client_messages(&h.replies[1]).contains(&(Lane::ReliableBulk, 66))
         });
         assert!(self.incoming.iter().all(|e| e.session_id() == good));
         self.incoming.clear();
@@ -385,6 +383,19 @@ fn messages(events: &[TransportEvent]) -> Vec<(Lane, u8)> {
                 Some((m.lane, m.payload[0]))
             }
             TransportEvent::Disconnected { .. } => panic!("unexpected close {e:?}"),
+            _ => None,
+        })
+        .collect()
+}
+fn client_messages(events: &[ClientTransportEvent]) -> Vec<(Lane, u8)> {
+    events
+        .iter()
+        .filter_map(|e| match e {
+            ClientTransportEvent::Message { lane, payload, .. } => {
+                assert_eq!(payload.len(), 1);
+                Some((*lane, payload[0]))
+            }
+            ClientTransportEvent::Disconnected { .. } => panic!("unexpected close {e:?}"),
             _ => None,
         })
         .collect()
@@ -435,9 +446,10 @@ fn simnet() {
         max_send_queue_bytes: CAP,
         ..LinkProfile::lan()
     };
-    net.try_connect_pair(&s, &c, LinkProfile::lan(), link)
+    let (_, cid) = net
+        .try_connect_pair(&s, &c, LinkProfile::lan(), link)
         .unwrap();
-    let mut h = pair(s, vec![c], |_, _, _| {});
+    let mut h = pair(s, vec![SingleSessionClient::new(c, cid)], |_, _, _| {});
     h.lane_fidelity();
     h.deadlines();
     h.fast_burst(Pressure::Sender);
@@ -460,7 +472,7 @@ fn gns() {
         .map(|i| {
             let b = net.create_backend();
             handles.push(net.connect(&backend, &b, GnsQuickStatus::default()).0);
-            GnsTransportDriver::new_client(b, cfg, vec![i]).unwrap()
+            GnsClientDriver::new(b, cfg, vec![i]).unwrap()
         })
         .collect();
     let mut h = pair(server, clients, |_, _, _| {});
@@ -592,10 +604,11 @@ fn webrtc_virtual() {
         ..Default::default()
     };
     let addr = |port| std::net::SocketAddr::from(([127, 0, 0, 1], port));
-    let mut server = WebRtcServerDriver::new(cfg, addr(4200), Auth).unwrap();
+    let mut server = WebRtcServerDriver::new(cfg.clone(), addr(4200), Auth).unwrap();
     let clients = (1..=2)
         .map(|i| {
-            let mut c = WebRtcClientDriver::new(cfg, addr(4200 + u16::from(i)), vec![i]).unwrap();
+            let mut c =
+                WebRtcClientDriver::new(cfg.clone(), addr(4200 + u16::from(i)), vec![i]).unwrap();
             let (id, offer) = c.create_offer(Timestamp::ZERO).unwrap();
             let (_, answer) = server.accept_offer(&offer, Timestamp::ZERO).unwrap();
             c.accept_answer(id, &answer, Timestamp::ZERO).unwrap();
@@ -641,41 +654,45 @@ fn browser<const WS: bool>(mut server: BrowserCore<WS>, mut client: BrowserCore<
         );
     }
     let mut credits = CAP / 2;
-    let mut h = pair(server, vec![client], move |s, clients, now| {
-        while let Some(command) = s.pop_worker_command() {
-            if let WorkerCommand::GrantRxCredit { count } = command {
-                credits += count;
-            }
-        }
-        let c = &mut clients[0];
-        // WS consumes a Worker credit for every lane. For WT we deliberately
-        // inject a full window of Worker events to stress control admission.
-        while (!WS || credits > 0)
-            && let Some(command) = c.pop_worker_command()
-        {
-            if let WorkerCommand::Send { lane, payload, .. } = command {
-                if WS {
-                    credits -= 1;
+    let mut h = pair(
+        ClientAsDriver::new(server),
+        vec![client],
+        move |s, clients, now| {
+            while let Some(command) = s.inner_mut().pop_worker_command() {
+                if let WorkerCommand::GrantRxCredit { count } = command {
+                    credits += count;
                 }
-                let bytes = payload.len();
-                s.push_worker_event(
-                    WorkerEvent::Message {
-                        lane,
-                        payload: payload.into_vec(),
-                    },
-                    now,
-                );
-                c.push_worker_event(
-                    WorkerEvent::TxAck {
-                        lane,
-                        bytes,
-                        delivered: true,
-                    },
-                    now,
-                );
             }
-        }
-    });
+            let c = &mut clients[0];
+            // WS consumes a Worker credit for every lane. For WT we deliberately
+            // inject a full window of Worker events to stress control admission.
+            while (!WS || credits > 0)
+                && let Some(command) = c.pop_worker_command()
+            {
+                if let WorkerCommand::Send { lane, payload, .. } = command {
+                    if WS {
+                        credits -= 1;
+                    }
+                    let bytes = payload.len();
+                    s.inner_mut().push_worker_event(
+                        WorkerEvent::Message {
+                            lane,
+                            payload: payload.into_vec(),
+                        },
+                        now,
+                    );
+                    c.push_worker_event(
+                        WorkerEvent::TxAck {
+                            lane,
+                            bytes,
+                            delivered: true,
+                        },
+                        now,
+                    );
+                }
+            }
+        },
+    );
     h.lane_fidelity();
     h.deadlines();
     h.fast_burst(if WS {
@@ -685,7 +702,7 @@ fn browser<const WS: bool>(mut server: BrowserCore<WS>, mut client: BrowserCore<
     });
     if !WS {
         h.mtu(CAP, |s, _, n, t| {
-            s.push_worker_event(
+            s.inner_mut().push_worker_event(
                 WorkerEvent::PayloadLimitsChanged {
                     max_unreliable_payload: n,
                 },
@@ -749,20 +766,19 @@ fn fallback_reject_and_timeout_retire_pending_sessions() {
         )
         .unwrap();
         let mut events = vec![];
-        let _ = f.poll(Timestamp::ZERO, &mut events, ONE);
+        let _ = f.poll_client(Timestamp::ZERO, &mut events, ONE);
         if reject {
             let _ = s.poll(Timestamp::ZERO, &mut vec![], ONE);
         }
         let now = Timestamp::from_millis(11);
-        let _ = f.poll(now, &mut events, ONE);
+        let _ = f.poll_client(now, &mut events, ONE);
         assert_eq!(f.active_candidate(), None);
         if reject {
             assert_eq!(f.stop_reason(), Some(FallbackStopReason::AuthRejected(403)));
             assert!(matches!(
                 events.as_slice(),
-                [TransportEvent::Disconnected {
+                [ClientTransportEvent::Disconnected {
                     reason: DisconnectReason::AuthRejected(403),
-                    ..
                 }]
             ));
         } else {
@@ -784,6 +800,8 @@ fn fallback_reject_and_timeout_retire_pending_sessions() {
 #[test]
 fn fallback_never_reuses_external_session_ids() {
     // Both children deliberately start their own allocator at the same ID.
+    // Mounting the reconnecting `FallbackTransportDriver` through `ClientAsDriver`
+    // must assign a fresh generational `SessionId` per connection lifecycle.
     let mut servers = [0, 1].map(|_| InMemoryServerDriver::new(InMemoryConfig::default(), Auth));
     let mut connectors = servers.each_ref().map(|s| s.connector()).into_iter();
     let policy = ReconnectPolicy {
@@ -793,13 +811,14 @@ fn fallback_never_reuses_external_session_ids() {
         retry_on_remote_close: true,
         ..ReconnectPolicy::no_reconnect()
     };
-    let mut f =
+    let mut f = ClientAsDriver::new(
         FallbackTransportDriver::new(vec![CandidateSpec::new("memory", 100)], policy, |_| {
             Ok(Box::new(
                 connectors.next().unwrap().connect_local_client(vec![1]),
             ))
         })
-        .unwrap();
+        .unwrap(),
+    );
     let mut ids = vec![];
     for (i, s) in servers.iter_mut().enumerate() {
         let now = Timestamp::from_millis(i as u64);
@@ -828,7 +847,7 @@ fn fallback_never_reuses_external_session_ids() {
         );
         assert!(f.capabilities(external).is_none());
     }
-    assert_eq!(f.stop_reason(), Some(FallbackStopReason::Exhausted));
+    assert_eq!(f.inner().stop_reason(), Some(FallbackStopReason::Exhausted));
 }
 
 mod loopback_contracts {
@@ -854,7 +873,7 @@ mod loopback_contracts {
     }
     // With max_sessions=1, the subsequent successful dial proves that the
     // failed authentication did not consume the server's only session slot.
-    fn reject(rt: &Runtime, mut bad: impl TransportDriver) {
+    fn reject(rt: &Runtime, mut bad: impl ClientTransport) {
         let mut events = vec![];
         rt.block_on(async {
             tokio::time::timeout(Duration::from_secs(1), async {
@@ -863,15 +882,15 @@ mod loopback_contracts {
                 while events.is_empty() {
                     ticks.tick().await;
                     let now = Timestamp::from_micros(start.elapsed().as_micros() as u64);
-                    let _ = bad.poll(now, &mut events, ONE);
+                    let _ = bad.poll_client(now, &mut events, ONE);
                 }
             })
             .await
             .expect("loopback rejection timeout");
         });
-        terminal(&bad, &events, DisconnectReason::AuthRejected(403));
+        terminal_client(&bad, &events, DisconnectReason::AuthRejected(403));
     }
-    fn exercise<S: TransportDriver, C: TransportDriver>(
+    fn exercise<S: TransportDriver, C: ClientTransport>(
         rt: &Runtime,
         s: S,
         clients: Vec<C>,
@@ -975,25 +994,43 @@ mod loopback_contracts {
             max_pending_events: CAP,
             ..Default::default()
         };
-        let (s, signal) = UdpWebRtcServerAdapter::bind_loopback(cfg, Auth).unwrap();
+        let (s, signal) = UdpWebRtcServerAdapter::bind_loopback(cfg.clone(), Auth).unwrap();
         let clients = (1..=2)
             .map(|i| {
-                UdpWebRtcClientAdapter::connect_loopback(cfg, vec![i], &signal, Timestamp::ZERO)
-                    .unwrap()
-                    .0
+                UdpWebRtcClientAdapter::connect_loopback(
+                    cfg.clone(),
+                    vec![i],
+                    &signal,
+                    Timestamp::ZERO,
+                )
+                .unwrap()
+                .0
             })
             .collect();
         exercise(&rt, s, clients, Pressure::Shedding(CAP));
     }
 }
 
-fn terminal(client: &impl TransportDriver, events: &[TransportEvent], expected: DisconnectReason) {
+fn terminal(driver: &impl TransportDriver, events: &[TransportEvent], expected: DisconnectReason) {
     let [TransportEvent::Disconnected { session, reason }] = events else {
         panic!("expected a single terminal event, got {events:?}")
     };
     assert_eq!(*reason, expected);
-    assert!(client.capabilities(*session).is_none());
-    assert!(client.payload_limits(*session).is_none());
+    assert!(driver.capabilities(*session).is_none());
+    assert!(driver.payload_limits(*session).is_none());
+}
+
+fn terminal_client(
+    client: &impl ClientTransport,
+    events: &[ClientTransportEvent],
+    expected: DisconnectReason,
+) {
+    let [ClientTransportEvent::Disconnected { reason }] = events else {
+        panic!("expected a single terminal event, got {events:?}")
+    };
+    assert_eq!(*reason, expected);
+    assert!(client.capabilities().is_none());
+    assert!(client.payload_limits().is_none());
 }
 
 #[test]
@@ -1021,7 +1058,7 @@ fn udp_preconnect() {
         let mut events = vec![];
         for tick in 0..40 {
             let now = Timestamp::from_millis(tick * 10);
-            let _ = c.poll(now, &mut events, ONE);
+            let _ = c.poll_client(now, &mut events, ONE);
             for d in c.drain_outbound() {
                 s.receive_datagram(UdpPeerAddr::Virtual(2), &d.payload, now);
             }
@@ -1034,7 +1071,7 @@ fn udp_preconnect() {
                 }
             }
         }
-        terminal(
+        terminal_client(
             &c,
             &events,
             if timeout {
@@ -1059,20 +1096,20 @@ fn gns_preconnect() {
         ..Default::default()
     };
     let mut s = GnsTransportDriver::new_server(backend.clone(), cfg, Auth).unwrap();
-    let mut c = GnsTransportDriver::new_client(bad.clone(), cfg, vec![3]).unwrap();
+    let mut c = GnsClientDriver::new(bad.clone(), cfg, vec![3]).unwrap();
     net.connect(&backend, &bad, GnsQuickStatus::default());
     net.connect(&backend, &silent, GnsQuickStatus::default());
     let mut events = vec![];
     let mut server_events = vec![];
     for ms in [0, 10, 20, 30, 250, 300] {
         let now = Timestamp::from_millis(ms);
-        let _ = c.poll(now, &mut events, ONE);
+        let _ = c.poll_client(now, &mut events, ONE);
         let _ = s.poll(now, &mut server_events, ONE);
         if ms == 30 {
             assert_eq!(s.session_count(), 1);
         }
     }
-    terminal(&c, &events, DisconnectReason::AuthRejected(403));
+    terminal_client(&c, &events, DisconnectReason::AuthRejected(403));
     assert!(
         !server_events
             .iter()
@@ -1089,7 +1126,8 @@ fn webrtc_preconnect() {
             handshake_timeout_us: 500_000,
             ..Default::default()
         };
-        let mut s = WebRtcServerDriver::new(cfg, ([127, 0, 0, 1], 4200).into(), Auth).unwrap();
+        let mut s =
+            WebRtcServerDriver::new(cfg.clone(), ([127, 0, 0, 1], 4200).into(), Auth).unwrap();
         let mut c = WebRtcClientDriver::new(cfg, ([127, 0, 0, 1], 4201).into(), vec![3]).unwrap();
         let (id, offer) = c.create_offer(Timestamp::ZERO).unwrap();
         let (_, answer) = s.accept_offer(&offer, Timestamp::ZERO).unwrap();
@@ -1098,7 +1136,7 @@ fn webrtc_preconnect() {
         let mut server_events = vec![];
         for tick in 0..160 {
             let now = Timestamp::from_millis(tick * 10);
-            let _ = c.poll(now, &mut events, ONE);
+            let _ = c.poll_client(now, &mut events, ONE);
             let _ = s.poll(now, &mut server_events, ONE);
             if !timeout {
                 rtc_pump(&mut s, std::slice::from_mut(&mut c), now);
@@ -1109,7 +1147,7 @@ fn webrtc_preconnect() {
         } else {
             DisconnectReason::AuthRejected(403)
         };
-        terminal(&c, &events, reason);
+        terminal_client(&c, &events, reason);
         terminal(&s, &server_events, reason);
         assert_eq!(s.session_count(), 0);
     }
@@ -1122,9 +1160,9 @@ fn browser_preconnect() {
         c.push_worker_event(WorkerEvent::Disconnected { reason }, Timestamp::ZERO);
         let mut events = vec![];
         for _ in 0..2 {
-            let _ = c.poll(Timestamp::ZERO, &mut events, ONE);
+            let _ = c.poll_client(Timestamp::ZERO, &mut events, ONE);
         }
-        terminal(&c, &events, reason);
+        terminal_client(&c, &events, reason);
     }
     for reason in [
         DisconnectReason::AuthRejected(403),

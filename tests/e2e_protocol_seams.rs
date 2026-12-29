@@ -1051,7 +1051,7 @@ fn e2e_m4_listen_server_host_and_impaired_remote_client_converge_under_single_mu
     let sim = SimNetwork::new(0x4D34_C0DE);
     let sim_srv_drv = sim.create_endpoint();
     let sim_cli_drv = sim.create_endpoint();
-    let _ = sim
+    let (_sim_srv_sid, sim_cli_sid) = sim
         .try_connect_pair(
             &sim_srv_drv,
             &sim_cli_drv,
@@ -1075,8 +1075,11 @@ fn e2e_m4_listen_server_host_and_impaired_remote_client_converge_under_single_mu
         schemas.clone(),
         ClientRoomConfig::default(),
     );
-    let mut remote_client =
-        ClientRoom::new(sim_cli_drv, schemas.clone(), ClientRoomConfig::default());
+    let mut remote_client = ClientRoom::new(
+        reelback::core::SingleSessionClient::new(sim_cli_drv, sim_cli_sid),
+        schemas.clone(),
+        ClientRoomConfig::default(),
+    );
 
     let mut s_evs = Vec::new();
     let mut h_evs = Vec::new();
@@ -1095,7 +1098,7 @@ fn e2e_m4_listen_server_host_and_impaired_remote_client_converge_under_single_mu
         let _ = server.poll(now, PollBudget::default(), &mut s_evs);
         let _ = host_client.poll(now, PollBudget::default(), &mut h_evs);
         let _ = remote_client.poll(now, PollBudget::default(), &mut r_evs);
-        if host_client.session_id().is_some() && remote_client.session_id().is_some() {
+        if host_client.is_connected() && remote_client.is_connected() {
             break;
         }
     }
@@ -1445,7 +1448,7 @@ fn e2e_m5_mid_match_hot_join_baryx_bulk_and_reconnect_isolation() {
         let now = Timestamp::from_micros(now_us);
         let _ = server.poll(now, PollBudget::default(), &mut s_evs);
         let _ = p2_client_old.poll(now, PollBudget::default(), &mut c2_evs);
-        if p2_client_old.session_id().is_some() && p2_client_old.stage() == PeerStage::Loading {
+        if p2_client_old.is_connected() && p2_client_old.stage() == PeerStage::Loading {
             let _ = p2_client_old.signal_in_game();
         }
     }
@@ -1656,7 +1659,7 @@ fn e2e_m5_mid_match_hot_join_baryx_bulk_and_reconnect_isolation() {
         }
         let _ = p2_client_old.poll(now, PollBudget::default(), &mut c2_evs);
         let _ = p2_client_new.poll(now, PollBudget::default(), &mut c2_evs);
-        if p2_client_new.session_id().is_some() && p2_client_new.stage() == PeerStage::Loading {
+        if p2_client_new.is_connected() && p2_client_new.stage() == PeerStage::Loading {
             let _ = p2_client_new.signal_in_game();
         }
     }

@@ -66,57 +66,6 @@
 extern crate alloc;
 
 pub use reelback_core::transport_framing::wt as protocol;
-// Use the same credit and failure paths as the mux, including the Wasm IPC pump.
-macro_rules! browser_client {
-    ($ty:ident) => {
-        impl<const WS: bool> reelback_core::ClientTransport for $ty<WS> {
-            fn poll_client(
-                &mut self,
-                now: Timestamp,
-                events: &mut Vec<reelback_core::ClientTransportEvent>,
-                budget: PollBudget,
-            ) -> PollOutcome {
-                let mut batch = core::mem::take(&mut self.client_events);
-                let outcome = TransportDriver::poll(self, now, &mut batch, budget);
-                events.extend(
-                    batch
-                        .drain(..)
-                        .map(reelback_core::ClientTransportEvent::from),
-                );
-                self.client_events = batch;
-                outcome
-            }
-            fn try_send(
-                &mut self,
-                message: OutboundMessage,
-                now: Timestamp,
-            ) -> Result<(), RejectedMessage> {
-                TransportDriver::try_send(self, self.session_id(), message, now)
-            }
-            fn capabilities(&self) -> Option<TransportCapabilities> {
-                TransportDriver::capabilities(self, self.session_id())
-            }
-            fn payload_limits(&self) -> Option<PayloadLimits> {
-                TransportDriver::payload_limits(self, self.session_id())
-            }
-            fn telemetry(&self, now: Timestamp) -> Option<TransportTelemetry> {
-                TransportDriver::telemetry(self, self.session_id(), now)
-            }
-            fn flush(&mut self, now: Timestamp) {
-                TransportDriver::flush(self, now);
-            }
-            fn disconnect(&mut self, reason: DisconnectReason) {
-                TransportDriver::disconnect(self, self.session_id(), reason);
-            }
-            fn notify_visibility(&mut self, visible: bool) {
-                self.notify_page_visibility(visible);
-            }
-            fn take_resync_needed(&mut self) -> bool {
-                self.take_foreground_resync_needed()
-            }
-        }
-    };
-}
 
 pub mod state;
 

@@ -32,7 +32,10 @@
 //! # Example — Sans-IO 3-Way Authenticated Handshake
 //!
 //! ```rust
-//! use reelback_core::{PeerId, PollBudget, Timestamp, TransportDriver, TransportEvent};
+//! use reelback_core::{
+//!     ClientTransport, ClientTransportEvent, PeerId, PollBudget, Timestamp, TransportDriver,
+//!     TransportEvent,
+//! };
 //! use reelback_udp::{
 //!     UdpClientCore, UdpConfig, UdpPeerAddr, UdpPsk, UdpServerCore, UdpServerKeypair,
 //! };
@@ -65,7 +68,7 @@
 //! let (mut s_evs, mut c_evs) = (Vec::new(), Vec::new());
 //! for _ in 0..8 {
 //!     now = now.saturating_add_micros(16_000);
-//!     client.poll(now, &mut c_evs, PollBudget::default());
+//!     client.poll_client(now, &mut c_evs, PollBudget::default());
 //!     while let Some(dg) = client.pop_outbound() {
 //!         server.receive_datagram(client_addr, &dg.payload, now);
 //!     }
@@ -75,7 +78,7 @@
 //!     }
 //! }
 //! assert!(s_evs.iter().any(|e| matches!(e, TransportEvent::Connected { peer_id: Some(PeerId(7)), .. })));
-//! assert!(c_evs.iter().any(|e| matches!(e, TransportEvent::Connected { .. })));
+//! assert!(c_evs.iter().any(|e| matches!(e, ClientTransportEvent::Connected { .. })));
 //! # Ok::<(), reelback_udp::WireError>(())
 //! ```
 

@@ -6,11 +6,11 @@ use std::net::{Ipv4Addr, UdpSocket};
 use std::time::{Duration, Instant};
 
 use reelback_core::{
-    AuthHook, CandidateSpec, ClientRoom, ClientRoomConfig, ClientRoomEvent, CompletedTick,
-    DisconnectReason, EntityKey, FallbackStopReason, FallbackTransportDriver, Lane,
-    NetworkEntityId, NoopTelemetrySink, PeerId, PeerStage, PollBudget, PriorityCandidate,
-    ReconnectPolicy, SequentialAuthHook, ServerRoom, ServerRoomConfig, ServerRoomEvent, SessionId,
-    Timestamp, TransportDriver, UnreliableCapability,
+    AuthHook, CandidateSpec, ClientRoom, ClientRoomConfig, ClientRoomEvent, ClientTransport,
+    ClientTransportEvent, CompletedTick, DisconnectReason, EntityKey, FallbackStopReason,
+    FallbackTransportDriver, Lane, NetworkEntityId, NoopTelemetrySink, PeerId, PeerStage,
+    PollBudget, PriorityCandidate, ReconnectPolicy, SequentialAuthHook, ServerRoom,
+    ServerRoomConfig, ServerRoomEvent, Timestamp, TransportDriver, UnreliableCapability,
 };
 use reelback_udp::{UdpClientDriver, UdpConfig, UdpPsk, UdpServerDriver, UdpServerKeypair};
 use reelback_webtransport_native::{
@@ -44,7 +44,7 @@ fn listen(rt: &Runtime, server: &mut ServerRoom, auth: impl AuthHook + Send + 's
     url
 }
 
-fn ws_client(rt: &Runtime, url: &str) -> Box<dyn TransportDriver> {
+fn ws_client(rt: &Runtime, url: &str) -> Box<dyn ClientTransport> {
     Box::new(
         WebSocketClientDriver::connect(
             url.to_owned(),
@@ -89,13 +89,12 @@ impl Game {
     }
 
     // Require both a spawn and a subsequent change, plus an ordered round trip on this session.
-    fn play<D: TransportDriver>(&mut self, client: &mut ClientRoom<D>, hp: u32) -> SessionId {
+    fn play<D: ClientTransport>(&mut self, client: &mut ClientRoom<D>, hp: u32) {
         let deadline = Instant::now() + Duration::from_secs(6);
         let (mut se, mut ce) = (Vec::new(), Vec::new());
         let entity = EntityKey::new(NetworkEntityId::new(7).unwrap(), 0);
         let component = self.component;
-        let (mut confirmed, mut echoed, mut spawned) = (false, false, false);
-        let mut connected = None;
+        let (mut confirmed, mut echoed, mut spawned, mut connected) = (false, false, false, false);
         while Instant::now() < deadline {
             let now = self.now();
             let _ = self.server.poll(now, PollBudget::default(), &mut se);
@@ -142,8 +141,9 @@ impl Game {
             let _ = client.poll(now, PollBudget::default(), &mut ce);
             for event in ce.drain(..) {
                 match event {
-                    ClientRoomEvent::Connected { session, .. } => {
-                        assert!(connected.replace(session).is_none());
+                    ClientRoomEvent::Connected { .. } => {
+                        assert!(!connected);
+                        connected = true;
                         assert_eq!(client.stage(), PeerStage::Loading);
                         let caps = client.capabilities().unwrap();
                         assert_eq!(caps.unreliable, UnreliableCapability::ReliableFallback);
@@ -171,12 +171,13 @@ impl Game {
             spawned |= words == Some(&[hp][..]);
             if echoed && confirmed && spawned && words == Some(&[hp - 1][..]) {
                 assert_eq!(client.stage(), PeerStage::InGame);
-                return connected.unwrap();
+                assert!(connected);
+                return;
             }
             std::thread::sleep(Duration::from_millis(2));
         }
         panic!(
-            "game deadline, connected={connected:?} confirmed={confirmed} spawned={spawned} echoed={echoed}"
+            "game deadline, connected={connected} confirmed={confirmed} spawned={spawned} echoed={echoed}"
         );
     }
 }
@@ -189,7 +190,7 @@ fn unreachable_webtransport_falls_back_to_live_websocket_gameplay() {
     // Hold a silent UDP port for the entire handshake to prevent a bind race.
     let sink = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let wt_url = format!("https://{}", sink.local_addr().unwrap());
-    let driver = FallbackTransportDriver::new(
+    let driver = FallbackTransportDriver::boxed(
         vec![CandidateSpec::new("webtransport", 300), WS],
         ReconnectPolicy::no_reconnect(),
         |index| {
@@ -213,9 +214,11 @@ fn unreachable_webtransport_falls_back_to_live_websocket_gameplay() {
     let mut client = ClientRoom::new(driver, game.schemas.clone(), ClientRoomConfig::default());
     game.play(&mut client, 90);
     assert_eq!(client.driver().active_candidate(), Some((1, "websocket")));
+    // With RFC 8305 Happy Eyeballs (250ms stagger), WS wins the race before the 300ms WT timeout
+    // (last_failure == None) or after WT fails (TimedOut / TransportFault).
     assert!(matches!(
         client.driver().last_failure(),
-        Some(DisconnectReason::TimedOut | DisconnectReason::TransportFault(_))
+        None | Some(DisconnectReason::TimedOut | DisconnectReason::TransportFault(_))
     ));
 }
 
@@ -286,7 +289,7 @@ fn live_websocket_reconnects_and_replication_resumes() {
     let driver =
         FallbackTransportDriver::new(vec![WS], policy, |_| Ok(ws_client(&rt, &url))).unwrap();
     let mut client = ClientRoom::new(driver, game.schemas.clone(), ClientRoomConfig::default());
-    let first = game.play(&mut client, 80);
+    game.play(&mut client, 80);
     let (sid, _) = game.server.in_game_peers().next().unwrap();
     assert!(
         game.server
@@ -314,14 +317,15 @@ fn live_websocket_reconnects_and_replication_resumes() {
             );
             assert_eq!(out.next_wakeup, Some(now.saturating_add_micros(40_000)));
             assert_eq!(client.stage(), PeerStage::Loading);
-            assert_eq!(client.session_id(), None);
+            assert!(!client.is_connected());
             break;
         }
         std::thread::sleep(Duration::from_millis(2));
     }
-    let second = game.play(&mut client, 50);
-    assert_ne!(first, second);
-    assert!(client.driver().capabilities(first).is_none());
+    game.play(&mut client, 50);
+    let (second_sid, _) = game.server.in_game_peers().next().unwrap();
+    assert_ne!(sid, second_sid);
+    assert!(client.capabilities().is_some());
 }
 
 struct FixedPeer;
@@ -331,7 +335,7 @@ impl AuthHook for FixedPeer {
     }
 }
 
-fn check_post_connect_rejections<D: TransportDriver + 'static>(
+fn check_post_connect_rejections<D: ClientTransport + 'static>(
     game: &mut Game,
     candidate: CandidateSpec,
     dial: impl Fn(Timestamp) -> D,
@@ -354,7 +358,7 @@ fn check_post_connect_rejections<D: TransportDriver + 'static>(
         game.schemas.clone(),
         ClientRoomConfig::default(),
     );
-    while holder.session_id().is_none() || game.server.session_for_peer(PeerId(77)).is_none() {
+    while !holder.is_connected() || game.server.session_for_peer(PeerId(77)).is_none() {
         assert!(
             Instant::now() < deadline,
             "holder failed to connect: {se:?} {ce:?}"
@@ -369,7 +373,7 @@ fn check_post_connect_rejections<D: TransportDriver + 'static>(
     assert_eq!(game.server.session_for_peer(PeerId(77)), original);
 }
 
-fn assert_stops_after_one_dial<D: TransportDriver + 'static>(
+fn assert_stops_after_one_dial<D: ClientTransport + 'static>(
     game: &mut Game,
     candidate: CandidateSpec,
     dial: impl Fn(Timestamp) -> D,
@@ -528,10 +532,10 @@ fn current_thread_fallback_disconnect_flushes_ws_close_code_to_server() {
             .unwrap();
 
         let (mut se, mut ce) = (Vec::new(), Vec::new());
-        let mut cli_sid = None;
+        let mut cli_connected = false;
         let mut srv_connected = false;
         let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-        while (cli_sid.is_none() || !srv_connected) && tokio::time::Instant::now() < deadline {
+        while (!cli_connected || !srv_connected) && tokio::time::Instant::now() < deadline {
             se.clear();
             let _ = server.poll(Timestamp::ZERO, &mut se, PollBudget::default());
             if se
@@ -541,16 +545,16 @@ fn current_thread_fallback_disconnect_flushes_ws_close_code_to_server() {
                 srv_connected = true;
             }
             ce.clear();
-            let _ = drv.poll(Timestamp::ZERO, &mut ce, PollBudget::default());
+            let _ = drv.poll_client(Timestamp::ZERO, &mut ce, PollBudget::default());
             for ev in ce.drain(..) {
-                if let reelback_core::TransportEvent::Connected { session, .. } = ev {
-                    cli_sid = Some(session);
+                if matches!(ev, ClientTransportEvent::Connected { .. }) {
+                    cli_connected = true;
                 }
             }
             tokio::time::sleep(Duration::from_millis(2)).await;
         }
-        let sid = cli_sid.expect("fallback ws must connect");
-        drv.disconnect(sid, DisconnectReason::LocalClose(42));
+        assert!(cli_connected, "fallback ws must connect");
+        drv.disconnect(DisconnectReason::LocalClose(42));
 
         let mut observed = None;
         let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
@@ -597,7 +601,7 @@ fn wt_wrong_cert_hash_fails_fast_over_to_ws_while_wt_auth_reject_stops_without_w
         }
         let calls = Cell::new(0);
         let started = Instant::now();
-        let mut driver = FallbackTransportDriver::new(
+        let mut driver = FallbackTransportDriver::boxed(
             vec![CandidateSpec::new("webtransport", 3000), WS],
             ReconnectPolicy::no_reconnect(),
             |i| {
@@ -623,14 +627,14 @@ fn wt_wrong_cert_hash_fails_fast_over_to_ws_while_wt_auth_reject_stops_without_w
         let mut events = vec![];
         while events.is_empty() && started.elapsed() < Duration::from_secs(4) {
             let now = Timestamp::from_micros(started.elapsed().as_micros() as u64);
-            let _ = driver.poll(now, &mut events, PollBudget::default());
+            let _ = driver.poll_client(now, &mut events, PollBudget::default());
             std::thread::yield_now();
         }
         if wrong_hash {
             assert_eq!(driver.active_candidate(), Some((1, "websocket")));
             assert!(matches!(
                 events.as_slice(),
-                [reelback_core::TransportEvent::Connected { .. }]
+                [ClientTransportEvent::Connected { .. }]
             ));
             assert!(started.elapsed() < Duration::from_secs(1));
             assert_eq!(calls.get(), 2);
@@ -639,7 +643,7 @@ fn wt_wrong_cert_hash_fails_fast_over_to_ws_while_wt_auth_reject_stops_without_w
                 Some(DisconnectReason::TransportFault(_))
             ));
         } else {
-            let _ = driver.poll(
+            let _ = driver.poll_client(
                 Timestamp::from_millis(60_000),
                 &mut events,
                 PollBudget::default(),

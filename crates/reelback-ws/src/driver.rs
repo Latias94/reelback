@@ -395,7 +395,6 @@ impl WebSocketServerDriver {
 
 reelback_driver_tokio::delegate_endpoints!(WebSocketClientDriver, WebSocketServerDriver);
 delegate_transport_driver!(WebSocketServerDriver, core);
-delegate_transport_driver!(WebSocketClientDriver, core);
 /// Native `ws://` / `wss://` client implementing [`reelback_core::TransportDriver`] (`ReliableFallback`).
 pub struct WebSocketClientDriver {
     session_id: SessionId,
@@ -499,13 +498,6 @@ impl WebSocketClientDriver {
         let core = core.opening(session_id, conn_task);
 
         Ok(Self { session_id, core })
-    }
-
-    /// Assigned client [`SessionId`].
-    #[inline]
-    #[must_use]
-    pub const fn session_id(&self) -> SessionId {
-        self.session_id
     }
 }
 
@@ -1082,7 +1074,11 @@ async fn run_active_ws_session<S>(
                                         received_at,
                                         payload: raw.slice_ref(frame.payload).into(),
                                     };
-                                    if ev_tx.receive(inbound_msg, &st).await.is_err() {
+                                    if ev_tx
+                                        .receive(inbound_msg, &st, caps.unreliable)
+                                        .await
+                                        .is_err()
+                                    {
                                         return (DisconnectReason::LocalClose(0), false);
                                     }
                                 }

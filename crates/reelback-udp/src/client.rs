@@ -106,13 +106,6 @@ impl UdpClientCore {
         })
     }
 
-    /// Stable local [`SessionId`] of this client session (for `TransportMux::register_outbound_session_for`).
-    #[inline]
-    #[must_use]
-    pub const fn session_id(&self) -> SessionId {
-        self.session_id
-    }
-
     /// Feeds one received UDP datagram into the client state machine.
     pub fn receive_datagram(&mut self, from: UdpPeerAddr, data: &[u8], now: Timestamp) {
         let pre_auth = !matches!(self.phase, ClientPhase::Connected(_));
@@ -418,7 +411,7 @@ impl UdpClientCore {
             .is_err()
         {
             self.phase = ClientPhase::Connected(sess);
-            self.disconnect(self.session_id, DisconnectReason::TransportFault(13));
+            reelback_core::ClientTransport::disconnect(self, DisconnectReason::TransportFault(13));
         } else if let Some(reason) = outcome.remote_disconnect {
             sess.release_reassembly(&mut self.global);
             self.close_with_reason(reason);
@@ -553,11 +546,19 @@ impl UdpClientCore {
     }
 }
 
-impl TransportDriver for UdpClientCore {
-    fn poll(
+#[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+impl crate::socket::sealed::Sealed for UdpClientCore {
+    socket_endpoint_methods!();
+}
+
+#[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+impl crate::socket::UdpEndpoint for UdpClientCore {}
+
+impl reelback_core::ClientTransport for UdpClientCore {
+    fn poll_client(
         &mut self,
         now: Timestamp,
-        events: &mut Vec<TransportEvent>,
+        events: &mut Vec<reelback_core::ClientTransportEvent>,
         budget: PollBudget,
     ) -> PollOutcome {
         self.drive_timers(now);
@@ -565,7 +566,16 @@ impl TransportDriver for UdpClientCore {
             self.flush(now);
         }
 
-        let mut outcome = self.events.drain_with_budget(budget, events);
+        let mut scratch = core::mem::take(&mut self.client_poll_scratch);
+        scratch.clear();
+        let mut outcome = self.events.drain_with_budget(budget, &mut scratch);
+        events.extend(
+            scratch
+                .drain(..)
+                .map(reelback_core::ClientTransportEvent::from),
+        );
+        self.client_poll_scratch = scratch;
+
         let wakeup = match &self.phase {
             ClientPhase::HelloSent {
                 started_at,
@@ -607,16 +617,9 @@ impl TransportDriver for UdpClientCore {
 
     fn try_send(
         &mut self,
-        session: SessionId,
         message: OutboundMessage,
         now: Timestamp,
     ) -> Result<(), RejectedMessage> {
-        if session != self.session_id {
-            return Err(RejectedMessage {
-                message,
-                error: SendError::NotConnected,
-            });
-        }
         match &mut self.phase {
             ClientPhase::Connected(sess) => sess.try_send(message, &self.config, now),
             ClientPhase::Closed => Err(RejectedMessage {
@@ -632,30 +635,21 @@ impl TransportDriver for UdpClientCore {
         }
     }
 
-    fn capabilities(&self, session: SessionId) -> Option<TransportCapabilities> {
-        if session != self.session_id {
-            return None;
-        }
+    fn capabilities(&self) -> Option<TransportCapabilities> {
         match &self.phase {
             ClientPhase::Connected(sess) => Some(sess.caps),
             _ => None,
         }
     }
 
-    fn payload_limits(&self, session: SessionId) -> Option<PayloadLimits> {
-        if session != self.session_id {
-            return None;
-        }
+    fn payload_limits(&self) -> Option<PayloadLimits> {
         match &self.phase {
             ClientPhase::Connected(sess) => Some(sess.limits),
             _ => None,
         }
     }
 
-    fn telemetry(&self, session: SessionId, now: Timestamp) -> Option<TransportTelemetry> {
-        if session != self.session_id {
-            return None;
-        }
+    fn telemetry(&self, now: Timestamp) -> Option<TransportTelemetry> {
         match &self.phase {
             ClientPhase::Connected(sess) => Some(sess.telemetry(now)),
             _ => None,
@@ -668,8 +662,8 @@ impl TransportDriver for UdpClientCore {
         }
     }
 
-    fn disconnect(&mut self, session: SessionId, reason: DisconnectReason) {
-        if session != self.session_id || matches!(self.phase, ClientPhase::Closed) {
+    fn disconnect(&mut self, reason: DisconnectReason) {
+        if matches!(self.phase, ClientPhase::Closed) {
             return;
         }
         match &mut self.phase {
@@ -683,66 +677,11 @@ impl TransportDriver for UdpClientCore {
     }
 }
 
-#[cfg(all(feature = "std", not(target_arch = "wasm32")))]
-impl crate::socket::sealed::Sealed for UdpClientCore {
-    socket_endpoint_methods!();
-}
-
-#[cfg(all(feature = "std", not(target_arch = "wasm32")))]
-impl crate::socket::UdpEndpoint for UdpClientCore {}
-
-impl reelback_core::ClientTransport for UdpClientCore {
-    fn poll_client(
-        &mut self,
-        now: Timestamp,
-        events: &mut Vec<reelback_core::ClientTransportEvent>,
-        budget: PollBudget,
-    ) -> PollOutcome {
-        let mut scratch = core::mem::take(&mut self.client_poll_scratch);
-        scratch.clear();
-        let outcome = TransportDriver::poll(self, now, &mut scratch, budget);
-        events.extend(
-            scratch
-                .drain(..)
-                .map(reelback_core::ClientTransportEvent::from),
-        );
-        self.client_poll_scratch = scratch;
-        outcome
-    }
-
-    fn try_send(
-        &mut self,
-        message: OutboundMessage,
-        now: Timestamp,
-    ) -> Result<(), RejectedMessage> {
-        TransportDriver::try_send(self, self.session_id, message, now)
-    }
-
-    fn capabilities(&self) -> Option<TransportCapabilities> {
-        TransportDriver::capabilities(self, self.session_id)
-    }
-
-    fn payload_limits(&self) -> Option<PayloadLimits> {
-        TransportDriver::payload_limits(self, self.session_id)
-    }
-
-    fn telemetry(&self, now: Timestamp) -> Option<TransportTelemetry> {
-        TransportDriver::telemetry(self, self.session_id, now)
-    }
-
-    fn flush(&mut self, now: Timestamp) {
-        TransportDriver::flush(self, now)
-    }
-
-    fn disconnect(&mut self, reason: DisconnectReason) {
-        TransportDriver::disconnect(self, self.session_id, reason)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::super::server::tests::connected_pair;
     use super::*;
+    use reelback_core::{ClientTransport, ClientTransportEvent};
     #[test]
     fn client_drops_fast_behind_reliable_then_closes_on_reliable_overflow() -> Result<(), WireError>
     {
@@ -753,7 +692,6 @@ mod tests {
         cfg.congestion.enabled = false;
         let (mut server, mut client) = connected_pair(cfg)?;
         let now = Timestamp::ZERO;
-        let id = client.session_id();
         for (i, message) in [
             OutboundMessage::reliable_ordered(alloc::vec![1]),
             OutboundMessage::fast_input(alloc::vec![2], None),
@@ -769,16 +707,13 @@ mod tests {
             }
             if i == 1 {
                 assert_eq!(client.events.len(), 1);
-                assert_eq!(
-                    client.telemetry(id, now).map(|t| t.application_drops),
-                    Some(1)
-                );
+                assert_eq!(client.telemetry(now).map(|t| t.application_drops), Some(1));
             }
         }
         let mut events = Vec::new();
-        let _ = client.poll(now, &mut events, PollBudget::default());
+        let _ = client.poll_client(now, &mut events, PollBudget::default());
         assert!(
-            matches!(events.as_slice(), [TransportEvent::Message(m), TransportEvent::Disconnected {session, reason: DisconnectReason::TransportFault(13)}] if m.payload == [1] && *session == id)
+            matches!(events.as_slice(), [ClientTransportEvent::Message { payload, .. }, ClientTransportEvent::Disconnected {reason: DisconnectReason::TransportFault(13)}] if payload.as_slice() == [1])
         );
         assert_eq!(client.drain_outbound().len(), 3);
         Ok(())
@@ -791,26 +726,24 @@ mod tests {
             max_fast_queued_messages: 1,
             ..Default::default()
         })?;
-        let id = client.session_id();
         let now = Timestamp::from_micros(10);
         client.flush(now);
         client.drain_outbound();
         client.outbound.blocked = true;
         client
             .try_send(
-                id,
                 OutboundMessage::fast_input(alloc::vec![1], Some(Timestamp::ZERO)),
                 now,
             )
             .map_err(|_| WireError::OutOfBounds)?;
         client
-            .try_send(id, OutboundMessage::fast_input(alloc::vec![2], None), now)
+            .try_send(OutboundMessage::fast_input(alloc::vec![2], None), now)
             .map_err(|_| WireError::OutOfBounds)?;
         for _ in 0..128 {
-            let _ = client.poll(now, &mut Vec::new(), PollBudget::default());
+            let _ = client.poll_client(now, &mut Vec::new(), PollBudget::default());
             assert!(client.pop_outbound().is_none());
             assert!(matches!(
-                client.try_send(id, OutboundMessage::fast_input(alloc::vec![3], None), now),
+                client.try_send(OutboundMessage::fast_input(alloc::vec![3], None), now),
                 Err(RejectedMessage {
                     error: SendError::WouldBlock,
                     ..
@@ -873,8 +806,7 @@ mod tests {
             cfg,
             now,
         )?;
-        let sid = aborted.session_id();
-        aborted.disconnect(sid, DisconnectReason::LocalClose(0));
+        aborted.disconnect(DisconnectReason::LocalClose(0));
         assert!(matches!(aborted.phase, ClientPhase::Closed));
         assert!(aborted.psk.is_none());
         assert!(aborted.auth_payload.is_none());

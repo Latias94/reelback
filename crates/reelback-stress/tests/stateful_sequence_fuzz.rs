@@ -92,7 +92,7 @@ mod udp {
         let (mut se, mut ce) = (vec![], vec![]);
         for _ in 0..8 {
             now = now.saturating_add_micros(1000);
-            let _ = rx.poll(now, &mut ce, PollBudget::default());
+            let _ = rx.poll_client(now, &mut ce, PollBudget::default());
             for d in rx.drain_outbound() {
                 tx.receive_datagram(CLIENT, &d.payload, now);
             }
@@ -101,21 +101,33 @@ mod udp {
                 rx.receive_datagram(SERVER, &d.payload, now);
             }
         }
-        let connected = |events: Vec<TransportEvent>| {
-            events
-                .into_iter()
-                .find_map(|e| match e {
-                    TransportEvent::Connected { session, .. } => Some(session),
-                    _ => None,
-                })
-                .unwrap()
-        };
-        let (sid, cid) = (connected(se), connected(ce));
+        let sid = se
+            .into_iter()
+            .find_map(|e| match e {
+                TransportEvent::Connected { session, .. } => Some(session),
+                _ => None,
+            })
+            .unwrap();
+        assert!(
+            ce.into_iter()
+                .any(|e| matches!(e, ClientTransportEvent::Connected { .. }))
+        );
         let limits = tx.payload_limits(sid).unwrap();
         assert_eq!(limits.max_reliable_message, size);
         assert_eq!(limits.max_unreliable_payload + OVERHEAD, 1200);
-        let (mut expected, mut received) = ([vec![], vec![]], [vec![], vec![]]);
-        let arq_windows = [Lane::ReliableOrdered, Lane::ReliableBulk];
+        let bucket = |lane: Lane| match lane {
+            Lane::ReliableOrdered => 0,
+            Lane::ReliableOrderedGameplay => 1,
+            Lane::ReliableBulk | Lane::ReliableUnordered => 2,
+            Lane::UnreliableFast | Lane::UnreliableLatest => unreachable!(),
+        };
+        let (mut expected, mut received) = ([vec![], vec![], vec![]], [vec![], vec![], vec![]]);
+        let arq_windows = [
+            Lane::ReliableOrdered,
+            Lane::ReliableOrderedGameplay,
+            Lane::ReliableBulk,
+            Lane::ReliableUnordered,
+        ];
         let steps = rng.steps();
         let target = if rng.pick(2) == 0 { 1024 } else { 576 };
         let mut mtu = 1200;
@@ -140,7 +152,7 @@ mod udp {
                         (_, 0) => OutboundMessage::reliable_bulk(body.clone()),
                         _ => OutboundMessage::reliable_unordered(body.clone()),
                     };
-                    expected[i].push((msg.lane as u8, body));
+                    expected[bucket(msg.lane)].push((msg.lane as u8, body));
                     tx.try_send(sid, msg, now).unwrap();
                 }
                 tx.try_send(
@@ -152,7 +164,7 @@ mod udp {
             }
             // Prove reverse-path liveness even while large packets time out.
             if !healed {
-                rx.try_send(cid, OutboundMessage::fast_input(vec![1], None), now)
+                rx.try_send(OutboundMessage::fast_input(vec![1], None), now)
                     .unwrap();
             }
             rx.flush(now);
@@ -196,13 +208,13 @@ mod udp {
                 }
             };
             let mut events = vec![];
-            let _ = rx.poll(now, &mut events, budget);
+            let _ = rx.poll_client(now, &mut events, budget);
             for e in events {
                 match e {
-                    TransportEvent::Message(m) if m.lane.is_reliable() => received
-                        [usize::from(!m.lane.is_ordered())]
-                    .push((m.lane as u8, m.payload.into_vec())),
-                    TransportEvent::Disconnected { .. } => panic!("{e:?}"),
+                    ClientTransportEvent::Message { lane, payload, .. } if lane.is_reliable() => {
+                        received[bucket(lane)].push((lane as u8, payload.into_vec()));
+                    }
+                    ClientTransportEvent::Disconnected { .. } => panic!("{e:?}"),
                     _ => {}
                 }
             }
@@ -228,9 +240,10 @@ mod udp {
                 (0, 0, Some(0))
             );
         }
-        // Compare multisets, preserving duplicates, and leave Ordered unsorted.
-        expected[1].sort();
-        received[1].sort();
+        // Compare multisets for unordered reliable lanes while enforcing strict
+        // per-lane FIFO ordering independently on ReliableOrdered and ReliableOrderedGameplay.
+        expected[2].sort();
+        received[2].sort();
         assert_eq!(received, expected);
     }
 }
@@ -403,8 +416,10 @@ mod relay {
         room.pump(32, 32);
         room.verify(&keys);
         let mut owner = room.clients.remove(0);
-        let id = owner.session_id().unwrap();
-        TransportDriver::disconnect(owner.driver_mut(), id, DisconnectReason::LocalClose(0));
+        assert!(owner.is_connected());
+        owner
+            .driver_mut()
+            .disconnect(DisconnectReason::LocalClose(0));
         room.pump(2, 1 + rng.pick(4));
         room.pump(12, 32);
         assert_ne!(room.server.authority().session_owner(), PeerId(1));

@@ -895,7 +895,8 @@ fn audit_p2_packer_binding_tiebreak_view_dedup_lifecycle_fairness_and_poll_budge
     let mut evs = Vec::new();
     let _ = drv_s.poll(Timestamp::ZERO, &mut Vec::new(), PollBudget::default());
     // 0-byte Connected still passes even with max_bytes=0!
-    let _ = drv_c.poll(
+    let _ = reelback_core::ClientTransport::poll_client(
+        &mut drv_c,
         Timestamp::ZERO,
         &mut evs,
         PollBudget {
@@ -904,18 +905,17 @@ fn audit_p2_packer_binding_tiebreak_view_dedup_lifecycle_fairness_and_poll_budge
         },
     );
     assert_eq!(evs.len(), 1);
-    drv_c
-        .try_send(
-            drv_c.session_id(),
-            OutboundMessage::fast_input(vec![1, 2, 3, 4], None),
-            Timestamp::ZERO,
-        )
-        .unwrap();
-    evs.clear();
+    reelback_core::ClientTransport::try_send(
+        &mut drv_c,
+        OutboundMessage::fast_input(vec![1, 2, 3, 4], None),
+        Timestamp::ZERO,
+    )
+    .unwrap();
+    let mut s_evs = Vec::new();
     // Verify 4-byte Message is blocked at max_bytes=2!
     let outcome = drv_s.poll(
         Timestamp::ZERO,
-        &mut evs,
+        &mut s_evs,
         PollBudget {
             max_events: 8,
             max_bytes: 2,
@@ -923,7 +923,9 @@ fn audit_p2_packer_binding_tiebreak_view_dedup_lifecycle_fairness_and_poll_budge
     );
     assert!(outcome.has_pending_work);
     assert!(
-        !evs.iter().any(|e| matches!(e, TransportEvent::Message(_))),
+        !s_evs
+            .iter()
+            .any(|e| matches!(e, TransportEvent::Message(_))),
         "first positive-byte message exceeding max_bytes must not bypass PollBudget::max_bytes"
     );
 }

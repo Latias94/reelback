@@ -4,6 +4,7 @@ use crate::{
 };
 use reelback_core::{
     DisconnectReason, InboundMessage, Lane, OutboundMessage, RejectedMessage, SendError, SessionId,
+    UnreliableCapability,
 };
 use std::sync::{
     Arc, Mutex,
@@ -139,16 +140,28 @@ impl<H> EventSender<H> {
         })
     }
 
-    /// Admit a timestamped frame. Unreliable traffic never waits for host polling.
+    /// Admit a timestamped frame under the transport's [`UnreliableCapability`] policy.
+    ///
+    /// On [`UnreliableCapability::Datagram`] transports, all unreliable lanes (`UnreliableFast`
+    /// and `UnreliableLatest`) shed on saturation instead of stalling the reader or starving
+    /// reliable traffic. On [`UnreliableCapability::ReliableFallback`] (`ws://`/`wss://`), only
+    /// replaceable snapshots (`UnreliableLatest`) shed on saturation so non-redundant
+    /// (`redundancy == 1`) `UnreliableFast` inputs and standalone ACKs are never silently dropped.
     pub async fn receive(
         &self,
         msg: InboundMessage,
         stats: &SharedSessionStats,
+        unreliable: UnreliableCapability,
     ) -> Result<(), SendError> {
+        let sheddable = match unreliable {
+            UnreliableCapability::ReliableFallback => msg.lane.is_replaceable(),
+            UnreliableCapability::Datagram
+            | UnreliableCapability::PartialReliability
+            | UnreliableCapability::Unsupported => msg.lane.is_unreliable(),
+        };
         let bytes = msg.payload.len();
-        let unreliable = msg.lane.is_unreliable();
-        match self.send(DriverEvent::Inbound(msg)).await {
-            Err(SendError::WouldBlock | SendError::TooLarge { .. }) if unreliable => {
+        match self.send_inbound(msg, sheddable).await {
+            Err(SendError::WouldBlock | SendError::TooLarge { .. }) if sheddable => {
                 stats.record_drop();
                 Ok(())
             }
@@ -160,72 +173,80 @@ impl<H> EventSender<H> {
         }
     }
 
-    /// Backpressure data independently of handshake and terminal traffic.
-    pub async fn send(&self, event: DriverEvent<H>) -> Result<(), SendError> {
-        let (slot, bytes, data_slot) = if let DriverEvent::Inbound(msg) = &event {
-            let maximum = self.byte_limit.min(u32::MAX as usize);
-            let actual = msg.payload.len();
-            if actual > maximum {
-                return Err(SendError::TooLarge { actual, maximum });
-            }
-            let size = actual as u32;
-            if msg.lane.is_unreliable() {
-                let slot = self
-                    .unreliable_slots
-                    .clone()
-                    .try_acquire_owned()
-                    .map_err(|_| SendError::WouldBlock)?;
-                let bytes = self
-                    .unreliable_bytes
-                    .clone()
-                    .try_acquire_many_owned(size)
-                    .map_err(|_| SendError::WouldBlock)?;
-                let credit = InboundCredit {
-                    _slot: slot,
-                    _bytes: Some(bytes),
-                    _data_slot: None,
-                };
-                return self.tx.try_send((event, credit)).map_err(|err| match err {
-                    mpsc::error::TrySendError::Full(_) => SendError::WouldBlock,
-                    mpsc::error::TrySendError::Closed(_) => SendError::Closed,
-                });
-            }
-            let slot = tokio::select! {
-                biased;
-                permit = self.session_slot.clone().acquire_owned() => permit,
-                permit = self.shared_reliable.clone().acquire_owned() => permit,
-                _ = self.tx.closed() => return Err(SendError::Closed),
-            }
-            .map_err(|_| SendError::Closed)?;
-            // Even if session handles churn before the host polls, their staged credits
-            // cannot consume any of the reserved physical control capacity.
-            let data_slot = tokio::select! {
-                permit=self.reliable_slots.clone().acquire_owned()=>permit.map_err(|_|SendError::Closed)?,
-                _=self.tx.closed()=>return Err(SendError::Closed),
+    async fn send_inbound(&self, msg: InboundMessage, sheddable: bool) -> Result<(), SendError> {
+        let maximum = self.byte_limit.min(u32::MAX as usize);
+        let actual = msg.payload.len();
+        if actual > maximum {
+            return Err(SendError::TooLarge { actual, maximum });
+        }
+        let size = actual as u32;
+        let event = DriverEvent::Inbound(msg);
+        if sheddable {
+            let slot = self
+                .unreliable_slots
+                .clone()
+                .try_acquire_owned()
+                .map_err(|_| SendError::WouldBlock)?;
+            let bytes = self
+                .unreliable_bytes
+                .clone()
+                .try_acquire_many_owned(size)
+                .map_err(|_| SendError::WouldBlock)?;
+            let credit = InboundCredit {
+                _slot: slot,
+                _bytes: Some(bytes),
+                _data_slot: None,
             };
-            let bytes = tokio::select! {
-                permit = self.reliable_bytes.clone().acquire_many_owned(size) => permit.map_err(|_| SendError::Closed)?,
-                _ = self.tx.closed() => return Err(SendError::Closed),
-            };
-            (slot, Some(bytes), data_slot)
-        } else {
-            self.reserve_control()
-                .await?
-                .send(event)
-                .map_err(|_| SendError::Closed)?;
-            return Ok(());
+            return self.tx.try_send((event, credit)).map_err(|err| match err {
+                mpsc::error::TrySendError::Full(_) => SendError::WouldBlock,
+                mpsc::error::TrySendError::Closed(_) => SendError::Closed,
+            });
+        }
+        let slot = tokio::select! {
+            biased;
+            permit = self.session_slot.clone().acquire_owned() => permit,
+            permit = self.shared_reliable.clone().acquire_owned() => permit,
+            _ = self.tx.closed() => return Err(SendError::Closed),
+        }
+        .map_err(|_| SendError::Closed)?;
+        // Even if session handles churn before the host polls, their staged credits
+        // cannot consume any of the reserved physical control capacity.
+        let data_slot = tokio::select! {
+            permit = self.reliable_slots.clone().acquire_owned() => permit.map_err(|_| SendError::Closed)?,
+            _ = self.tx.closed() => return Err(SendError::Closed),
+        };
+        let bytes = tokio::select! {
+            permit = self.reliable_bytes.clone().acquire_many_owned(size) => permit.map_err(|_| SendError::Closed)?,
+            _ = self.tx.closed() => return Err(SendError::Closed),
         };
         self.tx
             .send((
                 event,
                 InboundCredit {
                     _slot: slot,
-                    _bytes: bytes,
+                    _bytes: Some(bytes),
                     _data_slot: Some(data_slot),
                 },
             ))
             .await
             .map_err(|_| SendError::Closed)
+    }
+
+    /// Backpressure data independently of handshake and terminal traffic.
+    pub async fn send(&self, event: DriverEvent<H>) -> Result<(), SendError> {
+        match event {
+            DriverEvent::Inbound(msg) => {
+                let sheddable = msg.lane.is_unreliable();
+                self.send_inbound(msg, sheddable).await
+            }
+            other => {
+                self.reserve_control()
+                    .await?
+                    .send(other)
+                    .map_err(|_| SendError::Closed)?;
+                Ok(())
+            }
+        }
     }
 }
 

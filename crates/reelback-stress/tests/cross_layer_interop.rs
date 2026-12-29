@@ -10,9 +10,10 @@ use reelback_baryx::{
     ReconcileThresholds, RollbackBackend,
 };
 use reelback_core::{
-    ArenaRoom, ArenaRoomEvent, BulkChunkSender, BulkReassembler, BulkSenderConfig, DesyncPolicy,
-    DeterministicSession, Lane, NoopTelemetrySink, PollBudget, RepeatLastInputPredictor,
-    RollbackConfig, SendError, SequentialAuthHook, Timestamp, TransportDriver,
+    ArenaRoom, ArenaRoomEvent, BulkChunkSender, BulkReassembler, BulkSenderConfig, ClientAsDriver,
+    ClientTransport, ClientTransportEvent, DesyncPolicy, DeterministicSession, Lane,
+    NoopTelemetrySink, PollBudget, RepeatLastInputPredictor, RollbackConfig, SendError,
+    SequentialAuthHook, Timestamp, TransportDriver,
 };
 use reelback_udp::{
     UdpClientCore, UdpConfig, UdpPeerAddr, UdpPsk, UdpServerCore, UdpServerKeypair,
@@ -41,7 +42,11 @@ fn pump_udp_pair(
         reelback_baryx::BaryxSnapshot3d,
         u32,
     >,
-    client_room: &mut ArenaRoom<UdpClientCore, reelback_baryx::BaryxSnapshot3d, u32>,
+    client_room: &mut ArenaRoom<
+        ClientAsDriver<UdpClientCore>,
+        reelback_baryx::BaryxSnapshot3d,
+        u32,
+    >,
     now: Timestamp,
     s_events: &mut Vec<ArenaRoomEvent>,
     c_events: &mut Vec<ArenaRoomEvent>,
@@ -50,7 +55,7 @@ fn pump_udp_pair(
     let client_addr = UdpPeerAddr::V4([127, 0, 0, 1], 40001);
     let _ = server_room.poll(now, PollBudget::default(), s_events);
     let _ = client_room.poll(now, PollBudget::default(), c_events);
-    for dgram in client_room.driver_mut().drain_outbound() {
+    for dgram in client_room.driver_mut().inner_mut().drain_outbound() {
         server_room
             .driver_mut()
             .receive_datagram(client_addr, &dgram.payload, now);
@@ -59,6 +64,7 @@ fn pump_udp_pair(
     for dgram in server_room.driver_mut().drain_outbound() {
         client_room
             .driver_mut()
+            .inner_mut()
             .receive_datagram(server_addr, &dgram.payload, now);
     }
     let _ = client_room.poll(now, PollBudget::default(), c_events);
@@ -169,7 +175,12 @@ fn oversized_baryx_checkpoint_streams_over_default_udp_limits_via_bulk_chunker_a
     .unwrap();
 
     let mut server_room = ArenaRoom::new(server_driver, s_sess, RepeatLastInputPredictor, 2);
-    let mut client_room = ArenaRoom::new(client_driver, c_sess, RepeatLastInputPredictor, 2);
+    let mut client_room = ArenaRoom::new(
+        ClientAsDriver::new(client_driver),
+        c_sess,
+        RepeatLastInputPredictor,
+        2,
+    );
 
     let (mut s_events, mut c_events) = (Vec::new(), Vec::new());
     let mut now = Timestamp::from_millis(10);
@@ -210,7 +221,7 @@ fn oversized_baryx_checkpoint_streams_over_default_udp_limits_via_bulk_chunker_a
     // Chunked transfer works BEFORE bind_peer_player (AwaitingBinding hot-join workflow!).
     let limits = server_room.driver_mut().payload_limits(s_sid).unwrap();
     let chunk_cfg = BulkSenderConfig::from_payload_limits(limits, 1);
-    let mut sender = BulkChunkSender::new(1, &ckpt_bytes, chunk_cfg).unwrap();
+    let mut sender = BulkChunkSender::new(1, ckpt_bytes.clone(), chunk_cfg).unwrap();
     assert!(sender.total_chunks() >= 2);
     let mut reassembler = BulkReassembler::new(
         reelback_core::BulkReassemblerConfig::from_payload_limits(limits, 1),
@@ -238,6 +249,7 @@ fn oversized_baryx_checkpoint_streams_over_default_udp_limits_via_bulk_chunker_a
     );
     client_room
         .driver_mut()
+        .inner_mut()
         .receive_datagram(server_addr, &packets[0].payload, now);
 
     for _ in 0..2000 {
@@ -339,10 +351,10 @@ fn udp_reordered_concurrent_bulk_transfers_respect_logical_reassembly_budget() {
     let (mut s_ev, mut c_ev) = (Vec::new(), Vec::new());
     let mut now = t0;
     let mut s_sid = None;
-    let mut c_sid = None;
+    let mut c_connected = false;
     for _ in 0..40 {
         let _ = server.poll(now, &mut s_ev, PollBudget::default());
-        let _ = client.poll(now, &mut c_ev, PollBudget::default());
+        let _ = client.poll_client(now, &mut c_ev, PollBudget::default());
         for d in client.drain_outbound() {
             server.receive_datagram(cli_addr, &d.payload, now);
         }
@@ -350,24 +362,24 @@ fn udp_reordered_concurrent_bulk_transfers_respect_logical_reassembly_budget() {
         for d in server.drain_outbound() {
             client.receive_datagram(srv_addr, &d.payload, now);
         }
-        let _ = client.poll(now, &mut c_ev, PollBudget::default());
+        let _ = client.poll_client(now, &mut c_ev, PollBudget::default());
         for ev in s_ev.drain(..) {
             if let TransportEvent::Connected { session, .. } = ev {
                 s_sid = Some(session);
             }
         }
         for ev in c_ev.drain(..) {
-            if let TransportEvent::Connected { session, .. } = ev {
-                c_sid = Some(session);
+            if matches!(ev, ClientTransportEvent::Connected { .. }) {
+                c_connected = true;
             }
         }
-        if s_sid.is_some() && c_sid.is_some() {
+        if s_sid.is_some() && c_connected {
             break;
         }
         now = now.saturating_add_micros(16_000);
     }
     let s_sid = s_sid.expect("UDP server connected");
-    let c_sid = c_sid.expect("UDP client connected");
+    assert!(c_connected, "UDP client connected");
     let limits = server.payload_limits(s_sid).unwrap();
     assert_eq!(
         (limits.max_reliable_message, limits.preferred_bulk_chunk),
@@ -392,11 +404,15 @@ fn udp_reordered_concurrent_bulk_transfers_respect_logical_reassembly_budget() {
     };
     let take = |client: &mut UdpClientCore, now| {
         let mut events = vec![];
-        let _ = client.poll(now, &mut events, PollBudget::default());
+        let _ = client.poll_client(now, &mut events, PollBudget::default());
         events
             .into_iter()
             .filter_map(|ev| match ev {
-                TransportEvent::Message(m) if m.lane == Lane::ReliableBulk => Some(m.payload),
+                ClientTransportEvent::Message {
+                    lane: Lane::ReliableBulk,
+                    payload,
+                    ..
+                } => Some(payload),
                 _ => None,
             })
             .collect::<Vec<_>>()
@@ -462,7 +478,7 @@ fn udp_reordered_concurrent_bulk_transfers_respect_logical_reassembly_budget() {
     for _ in 0..40 {
         now = now.saturating_add_micros(110_000);
         client
-            .try_send(c_sid, OutboundMessage::fast_input(vec![1], None), now)
+            .try_send(OutboundMessage::fast_input(vec![1], None), now)
             .unwrap();
         ack(&mut client, &mut server, now);
         let _ = server.poll(now, &mut s_ev, PollBudget::default());

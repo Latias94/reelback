@@ -404,29 +404,33 @@ fn dst_mode_c_alternating_owners_continue_after_total_downstream_datagram_loss()
     let mut relay = RoomRelayServer::new(RelayConfig::default(), PeerId(1)).unwrap();
     let connect = |relay: &mut RoomRelayServer, id| {
         let driver = net.create_endpoint();
-        let (session, _) = net
+        let (session, client_sid) = net
             .try_connect_pair(&server, &driver, LinkProfile::lan(), LinkProfile::lan())
             .unwrap();
         relay.bind_session_peer(session, PeerId(id)).unwrap();
-        (session, RelayClient::new(driver))
+        (
+            session,
+            RelayClient::new(reelback::core::SingleSessionClient::new(driver, client_sid)),
+        )
     };
     let (one, mut owner) = connect(&mut relay, 1);
     let (two, mut guest) = connect(&mut relay, 2);
     let entity = EntityKey::new(NetworkEntityId::new(42).unwrap(), 0);
     let mut tick = 0;
-    let mut pump = |server: &mut SimDriver,
-                    relay: &mut RoomRelayServer,
-                    a: &mut RelayClient<SimDriver>,
-                    b: &mut RelayClient<SimDriver>| {
-        for _ in 0..4 {
-            tick += 1;
-            let now = Timestamp::from_millis(tick * 25);
-            let _ = a.poll(now, PollBudget::default(), &mut Vec::new());
-            let _ = b.poll(now, PollBudget::default(), &mut Vec::new());
-            let _ = relay.tick(server, now, BeforeFrame(tick), PollBudget::default());
-        }
-        assert!(relay.drain_rejects().is_empty());
-    };
+    let mut pump =
+        |server: &mut SimDriver,
+         relay: &mut RoomRelayServer,
+         a: &mut RelayClient<reelback::core::SingleSessionClient<SimDriver>>,
+         b: &mut RelayClient<reelback::core::SingleSessionClient<SimDriver>>| {
+            for _ in 0..4 {
+                tick += 1;
+                let now = Timestamp::from_millis(tick * 25);
+                let _ = a.poll(now, PollBudget::default(), &mut Vec::new());
+                let _ = b.poll(now, PollBudget::default(), &mut Vec::new());
+                let _ = relay.tick(server, now, BeforeFrame(tick), PollBudget::default());
+            }
+            assert!(relay.drain_rejects().is_empty());
+        };
     pump(&mut server, &mut relay, &mut owner, &mut guest);
     owner.register_entity(entity, [0.0; 3]).unwrap();
     pump(&mut server, &mut relay, &mut owner, &mut guest);

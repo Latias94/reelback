@@ -14,12 +14,12 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use reelback_core::{
-    AppMessage, AuthHook, ClientRoom, ClientRoomConfig, ClientRoomEvent, CompletedTick,
-    DisconnectReason, DistanceSendRatePolicy, DualRadiusInterest, EntityKey, Lane, NetworkEntityId,
-    NoopTelemetrySink, OutboundMessage, PeerId, PeerStage, PollBudget, PollOutcome,
-    PriorityCandidate, ReliabilityOwner, ServerRoom, ServerRoomConfig, SessionId,
-    SpatialGridConfig, SpatialGridInterest, SpatialPos, Timestamp, TransportDriver, TransportEvent,
-    TransportMux, decode_typed_app_message,
+    AppMessage, AuthHook, ClientRoom, ClientRoomConfig, ClientRoomEvent, ClientTransport,
+    ClientTransportEvent, CompletedTick, DisconnectReason, DistanceSendRatePolicy,
+    DualRadiusInterest, EntityKey, Lane, NetworkEntityId, NoopTelemetrySink, OutboundMessage,
+    PeerId, PeerStage, PollBudget, PollOutcome, PriorityCandidate, ReliabilityOwner, ServerRoom,
+    ServerRoomConfig, SessionId, SpatialGridConfig, SpatialGridInterest, SpatialPos, Timestamp,
+    TransportEvent, TransportMux, decode_typed_app_message,
 };
 use reelback_stress::webrtc_udp::{UdpWebRtcClientAdapter, UdpWebRtcServerAdapter};
 use reelback_stress::{LatencyRecorder, format_ns};
@@ -50,7 +50,7 @@ impl AuthHook for TokenAuth {
     }
 }
 
-type ClientDriver = Box<dyn TransportDriver>;
+type ClientDriver = Box<dyn ClientTransport>;
 type Probes = Vec<(ClientDriver, bool)>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -66,7 +66,6 @@ enum TransportKind {
 struct ClientState {
     kind: TransportKind,
     driver: ClientDriver,
-    sid: Option<SessionId>,
     connected: bool,
     alive: bool,
     app_rx: u64,
@@ -97,14 +96,14 @@ fn poll_probes(probes: &mut Probes, now: Timestamp) -> PollOutcome {
         if *rejected {
             continue;
         }
-        outcome.merge(driver.poll(now, &mut events, PollBudget::default()));
+        outcome.merge(driver.poll_client(now, &mut events, PollBudget::default()));
         for ev in events.drain(..) {
             match ev {
-                TransportEvent::Disconnected {
+                ClientTransportEvent::Disconnected {
                     reason: DisconnectReason::AuthRejected(403),
-                    ..
                 } => *rejected = true,
-                TransportEvent::Connected { .. } | TransportEvent::Disconnected { .. } => {
+                ClientTransportEvent::Connected { .. }
+                | ClientTransportEvent::Disconnected { .. } => {
                     panic!("invalid token: {ev:?}")
                 }
                 _ => {}
@@ -138,11 +137,7 @@ impl ClientState {
     fn capture_bytes(&self, now: Timestamp, by_kind: &mut BTreeMap<TransportKind, EchoStats>) {
         let stats = by_kind.get_mut(&self.kind).unwrap();
         stats.app_rx += self.app_rx;
-        stats.wire_rx += self
-            .driver
-            .telemetry(self.sid.unwrap(), now)
-            .unwrap()
-            .rx_bytes;
+        stats.wire_rx += self.driver.telemetry(now).unwrap().rx_bytes;
     }
 }
 
@@ -230,7 +225,8 @@ fn main() {
     let ws_url = format!("ws://127.0.0.1:{}", ws_srv.local_addr().port());
 
     let (rtc_srv, rtc_sig) =
-        UdpWebRtcServerAdapter::bind_loopback(rtc_cfg, TokenAuth { next_peer: 20_000 }).unwrap();
+        UdpWebRtcServerAdapter::bind_loopback(rtc_cfg.clone(), TokenAuth { next_peer: 20_000 })
+            .unwrap();
 
     let t0 = Instant::now();
     let now_ts = || Timestamp::from_micros(t0.elapsed().as_micros().max(1) as u64);
@@ -285,9 +281,14 @@ fn main() {
                 WebSocketClientDriver::connect(ws_url.clone(), token, ws_cfg, rt.handle()).unwrap(),
             ),
             TransportKind::WebRtc => Box::new(
-                UdpWebRtcClientAdapter::connect_loopback(rtc_cfg, token, &rtc_sig, now_ts())
-                    .unwrap()
-                    .0,
+                UdpWebRtcClientAdapter::connect_loopback(
+                    rtc_cfg.clone(),
+                    token,
+                    &rtc_sig,
+                    now_ts(),
+                )
+                .unwrap()
+                .0,
             ),
         }
     };
@@ -339,7 +340,6 @@ fn main() {
         .map(|(kind, driver)| ClientState {
             kind,
             driver,
-            sid: None,
             connected: false,
             alive: true,
             app_rx: 0,
@@ -376,13 +376,15 @@ fn main() {
         mux.flush(now);
         for c in &mut clients {
             cli_evs.clear();
-            outcome.merge(c.driver.poll(now, &mut cli_evs, PollBudget::default()));
+            outcome.merge(
+                c.driver
+                    .poll_client(now, &mut cli_evs, PollBudget::default()),
+            );
             for ev in cli_evs.drain(..) {
-                if let TransportEvent::Disconnected { reason, .. } = ev {
+                if let ClientTransportEvent::Disconnected { reason } = ev {
                     panic!("valid {:?} client failed handshake: {reason:?}", c.kind);
                 }
-                if let TransportEvent::Connected { session, .. } = ev {
-                    c.sid = Some(session);
+                if matches!(ev, ClientTransportEvent::Connected { .. }) {
                     c.connected = true;
                 }
             }
@@ -401,7 +403,7 @@ fn main() {
     let (udp_errors, signaling_errors) = rtc_sig.error_counts();
     eprintln!("Handshake UDP errors={udp_errors}, signaling errors={signaling_errors}");
     assert!(
-        clients.iter().all(|c| c.connected && c.sid.is_some()),
+        clients.iter().all(|c| c.connected),
         "incomplete client handshake, connected {} of {total_clients}, server sessions {}",
         clients.iter().filter(|c| c.connected).count(),
         srv_sessions.len()
@@ -457,13 +459,12 @@ fn main() {
                 if !c.alive || c.retiring {
                     continue;
                 }
-                let sid = c.sid.expect("handshake complete");
                 let mut input = vec![0x11; 48];
                 input[0] = idx as u8;
                 input[1] = tick as u8;
                 input[2..10].copy_from_slice(&now_ts().as_micros().to_le_bytes());
                 if c.driver
-                    .try_send(sid, OutboundMessage::fast_input(input, None), now)
+                    .try_send(OutboundMessage::fast_input(input, None), now)
                     .is_ok()
                 {
                     app_tx_bytes += 48;
@@ -474,7 +475,7 @@ fn main() {
                     let mut ping = vec![0x22; 32];
                     ping[..4].copy_from_slice(&seq.to_le_bytes());
                     if c.driver
-                        .try_send(sid, OutboundMessage::reliable_ordered(ping), now)
+                        .try_send(OutboundMessage::reliable_ordered(ping), now)
                         .is_ok()
                     {
                         c.accepted += 1;
@@ -528,15 +529,18 @@ fn main() {
                 continue;
             }
             cli_evs.clear();
-            outcome.merge(c.driver.poll(now, &mut cli_evs, PollBudget::default()));
+            outcome.merge(
+                c.driver
+                    .poll_client(now, &mut cli_evs, PollBudget::default()),
+            );
             for ev in cli_evs.drain(..) {
-                if let TransportEvent::Message(m) = ev {
-                    c.app_rx += m.payload.len() as u64;
+                if let ClientTransportEvent::Message { lane, payload, .. } = ev {
+                    c.app_rx += payload.len() as u64;
                     let stats = by_kind.get_mut(&c.kind).unwrap();
-                    match m.lane {
+                    match lane {
                         Lane::ReliableOrdered => {
-                            assert_eq!(m.payload.len(), 32, "unexpected ordered echo size");
-                            let seq = u32::from_le_bytes(m.payload[..4].try_into().unwrap());
+                            assert_eq!(payload.len(), 32, "unexpected ordered echo size");
+                            let seq = u32::from_le_bytes(payload[..4].try_into().unwrap());
                             if let Some(sent_at) = c.pending_echo_ts.remove(&seq) {
                                 c.unique_acked += 1;
                                 let rtt = sent_at.elapsed();
@@ -546,7 +550,7 @@ fn main() {
                             }
                         }
                         Lane::UnreliableLatest => {
-                            let sent = u64::from_le_bytes(m.payload[2..10].try_into().unwrap());
+                            let sent = u64::from_le_bytes(payload[2..10].try_into().unwrap());
                             stats
                                 .fast
                                 .record(Duration::from_micros(now_ts().as_micros() - sent));
@@ -558,8 +562,7 @@ fn main() {
             // Stop producing work at churn time, but keep polling until every accepted seq settles.
             if c.retiring && c.pending_echo_ts.is_empty() {
                 c.capture_bytes(now_ts(), &mut by_kind);
-                c.driver
-                    .disconnect(c.sid.unwrap(), DisconnectReason::LocalClose(0));
+                c.driver.disconnect(DisconnectReason::LocalClose(0));
                 c.alive = false;
                 churned += 1;
             }
@@ -613,11 +616,9 @@ fn main() {
     // 3. Clean teardown -> assert zero leaked server sessions!
     let now = now_ts();
     for c in &mut clients {
-        if c.alive
-            && let Some(sid) = c.sid
-        {
+        if c.alive && c.connected {
             c.capture_bytes(now_ts(), &mut by_kind);
-            c.driver.disconnect(sid, DisconnectReason::LocalClose(0));
+            c.driver.disconnect(DisconnectReason::LocalClose(0));
             c.driver.flush(now);
         }
     }
@@ -633,7 +634,10 @@ fn main() {
         }
         for c in &mut clients {
             cli_evs.clear();
-            outcome.merge(c.driver.poll(now, &mut cli_evs, PollBudget::default()));
+            outcome.merge(
+                c.driver
+                    .poll_client(now, &mut cli_evs, PollBudget::default()),
+            );
         }
         mux.flush(now);
         wait_for_poll(now, outcome, close_deadline);
@@ -741,7 +745,7 @@ impl AppMessage for Pulse {
 
 struct RoomPeer {
     kind: TransportKind,
-    room: ClientRoom<TransportMux>,
+    room: ClientRoom<ClientDriver>,
     closed: bool,
     spawns: usize,
     despawns: usize,
@@ -776,10 +780,9 @@ impl RoomPeer {
     }
 
     fn close(&mut self, now: Timestamp) {
-        let session = self.room.session_id().unwrap();
         self.room
             .driver_mut()
-            .disconnect(session, DisconnectReason::LocalClose(0));
+            .disconnect(DisconnectReason::LocalClose(0));
         self.room.driver_mut().flush(now);
         self.closed = true;
     }
@@ -841,18 +844,14 @@ fn run_room(
     *server.mux_mut() = mux;
     let mut peers: Vec<_> = drivers
         .into_iter()
-        .map(|(kind, driver)| {
-            let mut client = TransportMux::new();
-            client.mount(driver);
-            RoomPeer {
-                kind,
-                room: ClientRoom::new(client, schemas.clone(), ClientRoomConfig::default()),
-                closed: false,
-                spawns: 0,
-                despawns: 0,
-                updates: 0,
-                pulses: 0,
-            }
+        .map(|(kind, driver)| RoomPeer {
+            kind,
+            room: ClientRoom::new(driver, schemas.clone(), ClientRoomConfig::default()),
+            closed: false,
+            spawns: 0,
+            despawns: 0,
+            updates: 0,
+            pulses: 0,
         })
         .collect();
     let count = peers.len();

@@ -518,7 +518,7 @@ fn ultra_low_bandwidth_room_stays_within_budget_and_large_mtu_never_panics() {
         },
         make_schema_table(),
     );
-    let sid = huge_mtu.clients[0].session_id().unwrap();
+    let sid = huge_mtu.clients[0].driver().session_id();
     assert!(huge_mtu.capture_mut().inner.set_payload_limits(
         sid,
         reelback_core::PayloadLimits {

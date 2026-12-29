@@ -67,25 +67,20 @@ fn reliable_retry_past_deadline_delivers_on_both_lanes() {
         ..Default::default()
     });
     let mut client = srv.connect_local_client(vec![]);
-    let id = client.session_id();
     let _ = srv.poll(NOW, &mut vec![], PollBudget::default());
     for mut msg in [
         OutboundMessage::reliable_ordered(vec![1]),
         OutboundMessage::reliable_bulk(vec![2]),
     ] {
         msg.deadline = Some(END);
-        TransportDriver::try_send(
-            &mut client,
-            id,
-            OutboundMessage::fast_input(vec![0], Some(END)),
-            END,
-        )
-        .unwrap();
-        let rejected = TransportDriver::try_send(&mut client, id, msg.clone(), END).unwrap_err();
+        client
+            .try_send(OutboundMessage::fast_input(vec![0], Some(END)), END)
+            .unwrap();
+        let rejected = client.try_send(msg.clone(), END).unwrap_err();
         assert_eq!(rejected.error, SendError::WouldBlock);
         let _ = srv.poll(END, &mut vec![], PollBudget::default());
         let late = Timestamp(1001);
-        TransportDriver::try_send(&mut client, id, rejected.message, late).unwrap();
+        client.try_send(rejected.message, late).unwrap();
         let mut out = vec![];
         let _ = srv.poll(late, &mut out, PollBudget::default());
         assert!(
@@ -101,14 +96,9 @@ fn oversized_head_reports_size_without_anchoring_round_robin() {
     let _ = srv.poll(NOW, &mut vec![], PollBudget::default());
     for (client, n) in &mut clients {
         for _ in 0..6 {
-            let sid = client.session_id();
-            TransportDriver::try_send(
-                client,
-                sid,
-                OutboundMessage::reliable_ordered(vec![0; *n]),
-                NOW,
-            )
-            .unwrap();
+            client
+                .try_send(OutboundMessage::reliable_ordered(vec![0; *n]), NOW)
+                .unwrap();
         }
     }
     for len in [8, 60].into_iter().cycle().take(12) {
@@ -154,28 +144,38 @@ fn datagram_capability_tracks_limit_changes_before_and_after_admission() {
             if before {
                 assert!(srv.set_payload_limits(id, updated));
             }
-            for driver in [&mut srv as &mut dyn TransportDriver, &mut client] {
-                let mut out = vec![];
-                let _ = driver.poll(NOW, &mut out, PollBudget::default());
-                let expected = if before { changed } else { initial };
-                assert!(
-                    matches!(out.as_slice(), [TransportEvent::Connected { capabilities, limits, .. }]
-                        if limits.max_unreliable_payload == expected && capabilities.unreliable == capability(expected))
-                );
-            }
+            let expected = if before { changed } else { initial };
+            let mut srv_out = vec![];
+            let _ = srv.poll(NOW, &mut srv_out, PollBudget::default());
+            assert!(
+                matches!(srv_out.as_slice(), [TransportEvent::Connected { capabilities, limits, .. }]
+                    if limits.max_unreliable_payload == expected && capabilities.unreliable == capability(expected))
+            );
+            let mut cli_out = vec![];
+            let _ = client.poll_client(NOW, &mut cli_out, PollBudget::default());
+            assert!(
+                matches!(cli_out.as_slice(), [ClientTransportEvent::Connected { capabilities, limits }]
+                    if limits.max_unreliable_payload == expected && capabilities.unreliable == capability(expected))
+            );
             if !before {
                 assert!(srv.set_payload_limits(id, updated));
             }
-            for driver in [&srv as &dyn TransportDriver, &client] {
-                assert_eq!(
-                    driver.capabilities(id).unwrap().unreliable,
-                    capability(changed)
-                );
-                assert_eq!(
-                    driver.payload_limits(id).unwrap().max_unreliable_payload,
-                    changed
-                );
-            }
+            assert_eq!(
+                srv.capabilities(id).unwrap().unreliable,
+                capability(changed)
+            );
+            assert_eq!(
+                srv.payload_limits(id).unwrap().max_unreliable_payload,
+                changed
+            );
+            assert_eq!(
+                client.capabilities().unwrap().unreliable,
+                capability(changed)
+            );
+            assert_eq!(
+                client.payload_limits().unwrap().max_unreliable_payload,
+                changed
+            );
         }
     }
 }
@@ -205,12 +205,12 @@ fn deadline_probe_finds_rejection_behind_late_connection_and_data() {
         )
         .unwrap();
         let mut out = vec![];
-        let _ = driver.poll(NOW, &mut out, NONE);
+        let _ = driver.poll_client(NOW, &mut out, NONE);
         let budget = PollBudget {
             max_events,
             max_bytes: 0,
         };
-        let result = driver.poll(END, &mut out, budget);
+        let result = driver.poll_client(END, &mut out, budget);
         assert_eq!(
             driver.stop_reason(),
             Some(FallbackStopReason::AuthRejected(403))
@@ -218,10 +218,10 @@ fn deadline_probe_finds_rejection_behind_late_connection_and_data() {
         if max_events == 0 {
             assert!(out.is_empty() && result.has_pending_work);
         }
-        let _ = driver.poll(END, &mut out, PollBudget::default());
+        let _ = driver.poll_client(END, &mut out, PollBudget::default());
         assert!(matches!(
             out.as_slice(),
-            [TransportEvent::Disconnected { reason: REJECT, .. }]
+            [ClientTransportEvent::Disconnected { reason: REJECT }]
         ));
     }
 }
@@ -236,8 +236,8 @@ fn expired_payload_leaves_fresh_candidate_its_full_byte_budget() {
         })
         .unwrap();
     let mut out = vec![];
-    let _ = driver.poll(NOW, &mut out, NONE);
-    let result = driver.poll(
+    let _ = driver.poll_client(NOW, &mut out, NONE);
+    let result = driver.poll_client(
         END,
         &mut out,
         PollBudget {
@@ -247,7 +247,7 @@ fn expired_payload_leaves_fresh_candidate_its_full_byte_budget() {
     );
     assert_eq!(result.blocked_event_min_bytes, None);
     assert!(
-        matches!(out.as_slice(), [TransportEvent::Connected { .. }, TransportEvent::Message(m)] if m.payload.len() == 32)
+        matches!(out.as_slice(), [ClientTransportEvent::Connected { .. }, ClientTransportEvent::Message { payload, .. }] if payload.len() == 32)
     );
 }
 
@@ -260,10 +260,12 @@ fn preconnect_terminal_never_reuses_a_retired_external_id() {
     assert_eq!(second.session_id(), SessionId::new(1, 1));
     b.disconnect(second.session_id(), REJECT);
     let mut attempts = [first, Box::new(second)].into_iter();
-    let mut driver = FallbackTransportDriver::new(vec![ROUTE], ReconnectPolicy::default(), |_| {
-        Ok(attempts.next().unwrap())
-    })
-    .unwrap();
+    let mut driver = reelback_core::ClientAsDriver::new(
+        FallbackTransportDriver::new(vec![ROUTE], ReconnectPolicy::default(), |_| {
+            Ok(attempts.next().unwrap())
+        })
+        .unwrap(),
+    );
     let mut out = vec![];
     let wake = driver
         .poll(NOW, &mut out, PollBudget::default())
@@ -278,9 +280,9 @@ fn preconnect_terminal_never_reuses_a_retired_external_id() {
     let mut sync =
         FallbackTransportDriver::boxed(vec![ROUTE], ReconnectPolicy::default(), |_| Err(REJECT))
             .unwrap();
-    out.clear();
-    let _ = sync.poll(NOW, &mut out, PollBudget::default());
-    assert!(out.is_empty());
+    let mut cli_out = vec![];
+    let _ = sync.poll_client(NOW, &mut cli_out, PollBudget::default());
+    assert!(cli_out.is_empty());
 }
 
 struct BusyChild {
@@ -349,15 +351,18 @@ fn check_busy_timeout(streaming: bool, polls: usize) {
     )
     .unwrap();
     let mut out = vec![];
-    let _ = driver.poll(NOW, &mut out, NONE);
+    let _ = driver.poll_client(NOW, &mut out, NONE);
     for _ in 1..polls {
-        assert!(driver.poll(END, &mut out, NONE).has_pending_work);
+        assert!(driver.poll_client(END, &mut out, NONE).has_pending_work);
         assert_eq!(driver.active_candidate(), Some((0, "local")));
     }
-    let _ = driver.poll(END, &mut out, PollBudget::default());
+    let _ = driver.poll_client(END, &mut out, PollBudget::default());
     assert_eq!(driver.last_failure(), Some(DisconnectReason::TimedOut));
     assert_eq!(driver.active_candidate(), Some((1, "local")));
-    assert!(matches!(out.as_slice(), [TransportEvent::Connected { .. }]));
+    assert!(matches!(
+        out.as_slice(),
+        [ClientTransportEvent::Connected { .. }]
+    ));
 }
 #[test]
 fn expired_empty_child_with_pending_io_times_out_immediately() {

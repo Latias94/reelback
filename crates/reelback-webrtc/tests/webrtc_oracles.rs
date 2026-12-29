@@ -3,9 +3,9 @@
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
 use reelback_core::{
-    AuthHook, BulkCapability, DisconnectReason, Lane, OutboundMessage, PeerId, PollBudget,
-    ReliabilityOwner, SendError, SessionId, Timestamp, TransportDriver, TransportEvent,
-    TransportMux, UnreliableCapability,
+    AuthHook, BulkCapability, ClientAsDriver, ClientTransport, ClientTransportEvent,
+    DisconnectReason, Lane, OutboundMessage, PeerId, PollBudget, ReliabilityOwner, SendError,
+    SessionId, Timestamp, TransportDriver, TransportEvent, TransportMux, UnreliableCapability,
 };
 use reelback_webrtc::{WebRtcClientDriver, WebRtcConfig, WebRtcServerDriver};
 
@@ -30,13 +30,13 @@ fn pump_pair(
     client: &mut WebRtcClientDriver,
     now: Timestamp,
     server_events: &mut Vec<TransportEvent>,
-    client_events: &mut Vec<TransportEvent>,
+    client_events: &mut Vec<ClientTransportEvent>,
 ) {
     let mut tx_s = Vec::new();
     let mut tx_c = Vec::new();
     for _ in 0..8 {
         let _ = server.poll(now, server_events, PollBudget::default());
-        let _ = client.poll(now, client_events, PollBudget::default());
+        let _ = client.poll_client(now, client_events, PollBudget::default());
         tx_s.clear();
         tx_c.clear();
         server.drain_transmits(&mut tx_s);
@@ -100,9 +100,10 @@ fn webrtc_ice_lite_dtls_sctp_three_lanes_and_limits() {
         ) {
             server_connected = true;
         }
-        if client_events.iter().any(
-            |e| matches!(e, TransportEvent::Connected { session, .. } if *session == client_sid),
-        ) {
+        if client_events
+            .iter()
+            .any(|e| matches!(e, ClientTransportEvent::Connected { .. }))
+        {
             client_connected = true;
         }
         if server_connected && client_connected {
@@ -130,33 +131,23 @@ fn webrtc_ice_lite_dtls_sctp_three_lanes_and_limits() {
     assert!(
         client_events
             .iter()
-            .any(|e| matches!(e, TransportEvent::Connected { peer_id: None, .. }))
+            .any(|e| matches!(e, ClientTransportEvent::Connected { .. }))
     );
-    let before = client.telemetry(client_sid, now).unwrap().application_drops;
+    let before = client.telemetry(now).unwrap().application_drops;
     for deadline in [Timestamp::ZERO, now.saturating_add_micros(10)] {
         client
-            .try_send(
-                client_sid,
-                OutboundMessage::fast_input(vec![9], Some(deadline)),
-                now,
-            )
+            .try_send(OutboundMessage::fast_input(vec![9], Some(deadline)), now)
             .unwrap();
     }
-    assert_eq!(
-        client.telemetry(client_sid, now).unwrap().application_drops,
-        before + 1
-    );
+    assert_eq!(client.telemetry(now).unwrap().application_drops, before + 1);
     // A live deadline is checked at handoff, so the following untimed frame
     // cannot overtake it even if the deadline passes before the next poll.
     client
-        .try_send(client_sid, OutboundMessage::fast_input(vec![10], None), now)
+        .try_send(OutboundMessage::fast_input(vec![10], None), now)
         .unwrap();
     now = now.saturating_add_micros(20);
     client.flush(now);
-    assert_eq!(
-        client.telemetry(client_sid, now).unwrap().application_drops,
-        before + 1
-    );
+    assert_eq!(client.telemetry(now).unwrap().application_drops, before + 1);
 
     for _ in 0..20 {
         pump_pair(
@@ -179,7 +170,7 @@ fn webrtc_ice_lite_dtls_sctp_three_lanes_and_limits() {
         .collect();
     assert_eq!(fast, [[9], [10]]);
 
-    let caps = client.capabilities(client_sid).expect("client caps");
+    let caps = client.capabilities().expect("client caps");
     assert_eq!(caps.unreliable, UnreliableCapability::PartialReliability);
     assert_eq!(caps.bulk, BulkCapability::ReliableUnordered);
     assert_eq!(
@@ -190,7 +181,7 @@ fn webrtc_ice_lite_dtls_sctp_three_lanes_and_limits() {
     assert!(caps.encrypted);
 
     // Symmetric negotiated minimum ceilings: min(32KiB, 16KiB) and min(1100, 1200).
-    let limits = client.payload_limits(client_sid).expect("client limits");
+    let limits = client.payload_limits().expect("client limits");
     assert_eq!(limits.max_reliable_message, 16 * 1024);
     assert_eq!(limits.max_unreliable_payload, 1100);
     assert_eq!(server.payload_limits(server_sid), Some(limits));
@@ -198,7 +189,7 @@ fn webrtc_ice_lite_dtls_sctp_three_lanes_and_limits() {
     // Ownership-preserving TooLarge rejection on Lane::UnreliableFast.
     let oversized = OutboundMessage::fast_input(vec![0xAA; 1101], None);
     let rej = client
-        .try_send(client_sid, oversized.clone(), now)
+        .try_send(oversized.clone(), now)
         .expect_err("oversized fast payload rejected");
     assert_eq!(
         rej.error,
@@ -212,7 +203,6 @@ fn webrtc_ice_lite_dtls_sctp_three_lanes_and_limits() {
     // Exercise input, bulk and structural control bidirectionally.
     client
         .try_send(
-            client_sid,
             OutboundMessage::fast_input(
                 b"fast-input-42".to_vec(),
                 Some(now.saturating_add_micros(100_000)),
@@ -222,15 +212,10 @@ fn webrtc_ice_lite_dtls_sctp_three_lanes_and_limits() {
         .expect("send fast");
     let bulk_blob: Vec<u8> = (0..12_000usize).map(|i| (i % 251) as u8).collect();
     client
-        .try_send(
-            client_sid,
-            OutboundMessage::reliable_bulk(bulk_blob.clone()),
-            now,
-        )
+        .try_send(OutboundMessage::reliable_bulk(bulk_blob.clone()), now)
         .expect("send bulk");
     client
         .try_send(
-            client_sid,
             OutboundMessage::reliable_ordered(b"ordered-ctrl".to_vec()),
             now,
         )
@@ -280,11 +265,11 @@ fn webrtc_ice_lite_dtls_sctp_three_lanes_and_limits() {
     );
     assert!(client_events.iter().any(|e| matches!(
         e,
-        TransportEvent::Message(m)
-            if m.lane == Lane::ReliableOrdered && m.payload == b"server-welcome"
+        ClientTransportEvent::Message { lane, payload, .. }
+            if *lane == Lane::ReliableOrdered && payload == b"server-welcome"
     )));
 
-    let tele = client.telemetry(client_sid, now).expect("telemetry");
+    let tele = client.telemetry(now).expect("telemetry");
     assert!(tele.tx_bytes >= 12_000);
     assert!(tele.rx_bytes >= b"server-welcome".len() as u64);
     assert_eq!(tele.lanes[0].software_retransmits, 0);
@@ -294,7 +279,7 @@ fn webrtc_ice_lite_dtls_sctp_three_lanes_and_limits() {
     // Graceful LocalClose must emit DTLS close_notify so remote server observes closure promptly.
     server_events.clear();
     client_events.clear();
-    client.disconnect(client_sid, DisconnectReason::LocalClose(0));
+    client.disconnect(DisconnectReason::LocalClose(0));
     for _ in 0..20 {
         pump_pair(
             &mut server,
@@ -352,10 +337,9 @@ fn webrtc_auth_rejection_surfaces_auth_rejected_on_both_ends() {
     assert!(
         client_events.iter().any(|e| matches!(
             e,
-            TransportEvent::Disconnected {
-                session,
+            ClientTransportEvent::Disconnected {
                 reason: DisconnectReason::AuthRejected(403),
-            } if *session == client_sid
+            }
         )),
         "client must observe AuthRejected(403), got: {client_events:?}"
     );
@@ -395,10 +379,12 @@ fn webrtc_handshake_timeout_and_mux_integration() {
         .expect("accept");
 
     // Mount client into TransportMux and pre-register outbound session without delivering UDP packets.
+    let wrapped = ClientAsDriver::new(client);
+    let local_sid = wrapped.session_id();
     let mut mux = TransportMux::new();
-    let drv_idx = mux.mount(client);
+    let drv_idx = mux.mount(wrapped);
     let mux_sid: SessionId = mux
-        .register_outbound_session_for(drv_idx, client_sid)
+        .register_outbound_session_for(drv_idx, local_sid)
         .unwrap();
 
     let mut events = Vec::new();
@@ -487,20 +473,18 @@ fn webrtc_sdp_max_message_size_deducts_ordered_overhead_and_config_gates_handsha
             &mut server_events,
             &mut client_events,
         );
-        if client.payload_limits(client_sid).is_some()
-            && server.payload_limits(server_sid).is_some()
-        {
+        if client.payload_limits().is_some() && server.payload_limits(server_sid).is_some() {
             break;
         }
         now = Timestamp::from_micros(now.as_micros() + 10_000);
     }
 
-    let limits = client.payload_limits(client_sid).expect("connected limits");
+    let limits = client.payload_limits().expect("connected limits");
     assert_eq!(limits.max_reliable_message, 65_535);
     assert_eq!(server.payload_limits(server_sid), Some(limits));
 
     // Verify P2-14: WebRTC telemetry reports buffered bytes only in `queued_bytes` (`unacked_bytes: None`).
-    let tele = client.telemetry(client_sid, now).expect("telemetry");
+    let tele = client.telemetry(now).expect("telemetry");
     for lane in &tele.lanes {
         assert_eq!(lane.unacked_bytes, None);
     }
@@ -509,7 +493,6 @@ fn webrtc_sdp_max_message_size_deducts_ordered_overhead_and_config_gates_handsha
     let max_ord_payload = vec![0x5A; 65_535];
     client
         .try_send(
-            client_sid,
             OutboundMessage::reliable_ordered(max_ord_payload.clone()),
             now,
         )
@@ -603,10 +586,10 @@ fn webrtc_dtls_flight_loss_recovers_and_mid_session_nat_rebind_survives_without_
     for tick in 0..1600 {
         let now = Timestamp::from_millis(tick * 10);
         let _ = server.poll(now, &mut se, PollBudget::default());
-        let _ = client.poll(now, &mut ce, PollBudget::default());
+        let _ = client.poll_client(now, &mut ce, PollBudget::default());
         if mapping == original
             && server.capabilities(sid).is_some()
-            && client.capabilities(cid).is_some()
+            && client.capabilities().is_some()
         {
             assert!(dropped);
             mapping = rebound;
@@ -634,23 +617,25 @@ fn webrtc_dtls_flight_loss_recovers_and_mid_session_nat_rebind_survives_without_
                     .try_send(sid, OutboundMessage::reliable_ordered(vec![42]), now)
                     .unwrap();
                 client
-                    .try_send(cid, OutboundMessage::reliable_ordered(vec![7]), now)
+                    .try_send(OutboundMessage::reliable_ordered(vec![7]), now)
                     .unwrap();
                 sent = true;
             }
         }
         assert!(
             !se.iter()
-                .chain(&ce)
-                .any(|ev| matches!(ev, TransportEvent::Disconnected { .. })),
+                .any(|ev| matches!(ev, TransportEvent::Disconnected { .. }))
+                && !ce
+                    .iter()
+                    .any(|ev| matches!(ev, ClientTransportEvent::Disconnected { .. })),
             "{se:?} {ce:?}"
         );
         if ce
             .iter()
-            .any(|e| matches!(e,TransportEvent::Message(m) if m.payload==[42]))
+            .any(|e| matches!(e, ClientTransportEvent::Message { payload, .. } if payload == &[42]))
             && se
                 .iter()
-                .any(|e| matches!(e,TransportEvent::Message(m) if m.payload==[7]))
+                .any(|e| matches!(e, TransportEvent::Message(m) if m.payload == [7]))
         {
             return;
         }
@@ -686,7 +671,7 @@ fn webrtc_empty_messages_survive_all_six_data_channels() {
             &mut se,
             &mut ce,
         );
-        if !sent && client.capabilities(cid).is_some() {
+        if !sent && client.capabilities().is_some() {
             for payload in [vec![], vec![0]] {
                 for lane in Lane::ALL {
                     let msg = OutboundMessage {
@@ -694,7 +679,7 @@ fn webrtc_empty_messages_survive_all_six_data_channels() {
                         payload: payload.clone().into(),
                         deadline: None,
                     };
-                    client.try_send(cid, msg, Timestamp::ZERO).unwrap();
+                    client.try_send(msg, Timestamp::ZERO).unwrap();
                 }
             }
             sent = true;
@@ -749,24 +734,24 @@ fn fast_deadlines_obey_the_same_sctp_buffer_limit() {
     client.accept_answer(sid, &answer, now).unwrap();
     for _ in 0..200 {
         pump_pair(&mut server, &mut client, now, &mut vec![], &mut vec![]);
-        if client.capabilities(sid).is_some() {
+        if client.capabilities().is_some() {
             break;
         }
         now = now.saturating_add_micros(10_000);
     }
-    assert!(client.capabilities(sid).is_some());
+    assert!(client.capabilities().is_some());
     // Withhold peer ACKs but keep the UDP queue empty. Only SCTP can block.
     let fast = |deadline| OutboundMessage::fast_input(vec![42; 1024], deadline);
     for n in 0..64 {
         let msg = fast((n % 2 == 0).then_some(now));
-        let result = client.try_send(sid, msg, now);
+        let result = client.try_send(msg, now);
         client.drain_transmits(&mut Vec::new());
         if let Err(rejected) = result {
             assert!(n > 0);
             assert_eq!(rejected.error, SendError::WouldBlock);
             for deadline in [Some(now), None] {
                 let msg = fast(deadline);
-                let rejected = client.try_send(sid, msg.clone(), now).unwrap_err();
+                let rejected = client.try_send(msg.clone(), now).unwrap_err();
                 assert_eq!(rejected.error, SendError::WouldBlock);
                 assert_eq!(rejected.message, msg);
             }
@@ -803,7 +788,7 @@ fn edge_pair(
     for tick in 0..200 {
         let now = Timestamp::from_millis(tick * 10);
         pump_pair(&mut server, &mut client, now, &mut vec![], &mut vec![]);
-        if client.capabilities(cid).is_some() {
+        if client.capabilities().is_some() {
             return (server, client, sid, cid, now);
         }
     }
@@ -812,19 +797,18 @@ fn edge_pair(
 
 #[test]
 fn gameplay_bypasses_a_missing_structural_sctp_packet() {
-    let (mut server, mut client, _, cid, now) = edge_pair(WebRtcConfig {
+    let (mut server, mut client, _, _, now) = edge_pair(WebRtcConfig {
         stats_interval_ms: 0,
         ..Default::default()
     });
     client
-        .try_send(cid, OutboundMessage::reliable_ordered(vec![11]), now)
+        .try_send(OutboundMessage::reliable_ordered(vec![11]), now)
         .unwrap();
     let mut held = vec![];
     client.drain_transmits(&mut held);
     assert!(!held.is_empty());
     client
         .try_send(
-            cid,
             OutboundMessage {
                 lane: Lane::ReliableOrderedGameplay,
                 payload: vec![12].into(),
@@ -858,7 +842,7 @@ fn gameplay_bypasses_a_missing_structural_sctp_packet() {
 #[test]
 fn snapshot_pressure_preserves_input_and_control_capacity() {
     for udp in [false, true] {
-        let (_, mut client, _, cid, now) = edge_pair(WebRtcConfig {
+        let (_, mut client, _, _, now) = edge_pair(WebRtcConfig {
             max_outbound_datagrams: if udp { 16 } else { 2048 },
             max_reliable_message: 2048,
             max_unreliable_payload: 1024,
@@ -868,29 +852,29 @@ fn snapshot_pressure_preserves_input_and_control_capacity() {
         });
         for _ in 0..16 {
             client
-                .try_send(cid, OutboundMessage::fast_snapshot(vec![1; 512], None), now)
+                .try_send(OutboundMessage::fast_snapshot(vec![1; 512], None), now)
                 .unwrap();
             if !udp {
                 client.drain_transmits(&mut vec![]);
             }
         }
-        let telemetry = client.telemetry(cid, now).unwrap();
+        let telemetry = client.telemetry(now).unwrap();
         let q = telemetry.lanes[Lane::UnreliableLatest.index()];
         assert!(telemetry.application_drops > 0, "{telemetry:?}");
         assert_eq!(q.queued_bytes, q.queued_messages * 512);
         assert_eq!(q.queued_messages as u64 + telemetry.application_drops, 16);
         client
-            .try_send(cid, OutboundMessage::fast_input(vec![2; 128], None), now)
+            .try_send(OutboundMessage::fast_input(vec![2; 128], None), now)
             .unwrap();
         client
-            .try_send(cid, OutboundMessage::reliable_ordered(vec![3; 128]), now)
+            .try_send(OutboundMessage::reliable_ordered(vec![3; 128]), now)
             .unwrap();
     }
 }
 
 #[test]
 fn data_channel_feedback_measures_delivered_payload_and_probe_loss() {
-    let (mut server, mut client, _, cid, mut now) = edge_pair(WebRtcConfig {
+    let (mut server, mut client, _, _, mut now) = edge_pair(WebRtcConfig {
         stats_interval_ms: 50,
         ..Default::default()
     });
@@ -898,10 +882,10 @@ fn data_channel_feedback_measures_delivered_payload_and_probe_loss() {
         now = now.saturating_add_micros(10_000);
         if i % 4 == 0 {
             client
-                .try_send(cid, OutboundMessage::fast_input(vec![3; 100], None), now)
+                .try_send(OutboundMessage::fast_input(vec![3; 100], None), now)
                 .unwrap();
         }
-        let _ = client.poll(now, &mut vec![], PollBudget::default());
+        let _ = client.poll_client(now, &mut vec![], PollBudget::default());
         while let Some(d) = client.poll_transmit() {
             server
                 .handle_datagram(d.source, d.destination, &d.payload, now)
@@ -915,7 +899,7 @@ fn data_channel_feedback_measures_delivered_payload_and_probe_loss() {
                 .unwrap();
         }
     }
-    let t = client.telemetry(cid, now).unwrap();
+    let t = client.telemetry(now).unwrap();
     assert!(t.smoothed_rtt_us.is_some_and(|r| r > 0), "{t:?}");
     assert!(t.jitter_us.is_some());
     assert!(t.queue_delay_us.is_some());
@@ -926,12 +910,12 @@ fn data_channel_feedback_measures_delivered_payload_and_probe_loss() {
     assert!(t.lanes.iter().all(|l| l.software_retransmits == 0));
     for _ in 0..8 {
         now = now.saturating_add_micros(50_000);
-        let _ = client.poll(now, &mut vec![], PollBudget::default());
+        let _ = client.poll_client(now, &mut vec![], PollBudget::default());
         client.drain_transmits(&mut vec![]);
     }
     assert!(
         client
-            .telemetry(cid, now)
+            .telemetry(now)
             .unwrap()
             .packet_loss_ppm
             .is_some_and(|p| p > 0)
@@ -1057,7 +1041,7 @@ fn trickle_signaling_and_deferred_auth_through_client_and_server_traits() {
 
 #[test]
 fn first_negotiated_snapshot_fits_a_minimal_association() {
-    let (mut server, mut client, _, cid, now) = edge_pair(WebRtcConfig {
+    let (mut server, mut client, _, _, now) = edge_pair(WebRtcConfig {
         max_reliable_message: 1024,
         max_unreliable_payload: 1024,
         sctp_max_buffered_amount: 1040,
@@ -1067,11 +1051,7 @@ fn first_negotiated_snapshot_fits_a_minimal_association() {
     let now = now.saturating_add_micros(500_000);
     pump_pair(&mut server, &mut client, now, &mut vec![], &mut vec![]);
     client
-        .try_send(
-            cid,
-            OutboundMessage::fast_snapshot(vec![42; 1024], None),
-            now,
-        )
+        .try_send(OutboundMessage::fast_snapshot(vec![42; 1024], None), now)
         .unwrap();
     let mut se = vec![];
     pump_pair(&mut server, &mut client, now, &mut se, &mut vec![]);

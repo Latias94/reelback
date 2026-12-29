@@ -1,7 +1,8 @@
-//! Sans-IO single-session `ClientRoom` runtime pairing any `TransportDriver` with
+//! Sans-IO single-session `ClientRoom` runtime pairing any `ClientTransport` with
 //! `Loading -> Entering -> InGame` server-confirmed readiness, `spawn_gen`-verified revision-keyed
 //! baseline history, wakeup-scheduled `BaselineMissing` recovery, bounded `ScopeAck` flushing,
-//! automatic Lane 0 `StateAck`, RTT/clock dilation, and `SnapshotInterpolationBuffer`.
+//! automatic Lane 0 `StateAck`, RTT/clock dilation, browser visibility pass-through, and
+//! `SnapshotInterpolationBuffer`.
 
 use core::num::NonZeroU64;
 
@@ -54,7 +55,7 @@ pub struct InputPacingAdvice {
     /// Newly consumed feedback, if any.
     pub source: PacingSource,
 }
-use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
+use alloc::collections::{BTreeMap, VecDeque};
 use alloc::vec::Vec;
 
 use reelback_wire::{
@@ -62,7 +63,7 @@ use reelback_wire::{
     TypedComponent, ViewMask,
 };
 
-use crate::identity::{EntityKey, SessionEntitySlot, SessionId};
+use crate::identity::{EntityKey, SessionEntitySlot};
 use crate::interp::{InterpOutput, SnapshotInterpolationBuffer};
 use crate::replication::{
     DecodedRecordAction, RecordApplyOutcome, ScopeLifecycleCmd, StateBatchDecodeScratch,
@@ -70,8 +71,8 @@ use crate::replication::{
 };
 use crate::timeline::{ClockDilationController, CompletedTick, RttEstimator, Timestamp};
 use crate::transport::{
-    DisconnectReason, FastAckMessage, Lane, OutboundMessage, PayloadLimits, PollBudget,
-    PollOutcome, SendError, TransportCapabilities, TransportDriver, TransportEvent,
+    ClientTransport, ClientTransportEvent, DisconnectReason, FastAckMessage, Lane, OutboundMessage,
+    PayloadLimits, PollBudget, PollOutcome, SendError, TransportCapabilities, TransportTelemetry,
 };
 use crate::wire_tags::WIRE_TAG_STATE_BATCH_COMPACT;
 use crate::{BeforeFrame, ConfirmationCutTracker, ScopeEpochTracker, ScopeId};
@@ -97,7 +98,6 @@ const MAX_EARLY_CUT_BYTES: usize = 128 * 1024;
 
 #[derive(Clone, Copy)]
 struct Connection {
-    session: SessionId,
     capabilities: TransportCapabilities,
     limits: PayloadLimits,
 }
@@ -112,7 +112,7 @@ enum ClientLifecycle {
         early_cut_bytes: usize,
     },
     InGame(Connection),
-    Closing(SessionId),
+    Closing,
 }
 impl ClientLifecycle {
     const fn connection(&self) -> Option<&Connection> {
@@ -140,8 +140,6 @@ const SCOPE_ACK_OVERFLOW_FAULT_CODE: u16 = 0x5341;
 const MIN_BASELINE_RESYNC_RETRY_US: u64 = 100_000;
 /// Maximum retry backoff for unhealed Lane 0 `BaselineMissing` recovery requests (1 s).
 const MAX_BASELINE_RESYNC_RETRY_US: u64 = 1_000_000;
-/// Bounded tracking cap for extra rejected sessions on muxed `ClientRoom` drivers.
-const MAX_REJECTED_SESSIONS: usize = 64;
 /// Maximum cross-lane early `AppMessage`s buffered while awaiting `WIRE_TAG_SERVER_IN_GAME_ACK`.
 const MAX_EARLY_APP_MESSAGES: usize = 16;
 /// Maximum cumulative bytes of early `AppMessage`s buffered during `PeerStage::Entering`.
@@ -256,12 +254,13 @@ impl ClientControlOutbox {
         true
     }
 }
-/// High-level Sans-IO single-session client room runtime pairing any [`TransportDriver`]
+/// High-level Sans-IO single-session client room runtime pairing any [`ClientTransport`]
 /// (including [`crate::InMemoryClientDriver`] for Listen-Server Host Player 0, WebTransport,
-/// WebRTC, or `SimNetwork`) with schema-checked `InGame` readiness, `spawn_gen`-verified
-/// revision-keyed local baseline history, wakeup-scheduled `BaselineMissing` recovery, automatic
-/// Lane 0 `StateAck` replies, RTT/clock controllers, and [`SnapshotInterpolationBuffer`] (M4.4).
-pub struct ClientRoom<D: TransportDriver> {
+/// WebRTC, [`crate::FallbackTransportDriver`], or [`crate::SingleSessionClient`]) with
+/// schema-checked `InGame` readiness, `spawn_gen`-verified revision-keyed local baseline history,
+/// wakeup-scheduled `BaselineMissing` recovery, automatic Lane 0 `StateAck` replies, RTT/clock
+/// controllers, visibility pass-through, and [`SnapshotInterpolationBuffer`] (M4.4).
+pub struct ClientRoom<D: ClientTransport> {
     frame_time: Timestamp,
     driver: D,
     schemas: SchemaTable,
@@ -269,7 +268,6 @@ pub struct ClientRoom<D: TransportDriver> {
     lifecycle: ClientLifecycle,
     outbox: ClientControlOutbox,
     scope: ClientScopeIndex,
-    rejected_sessions: BTreeSet<SessionId>,
     timeline: ServerTimelineEstimate,
     last_fed_timeline_seq: u64,
     ack_feedback_seq: u64,
@@ -287,13 +285,13 @@ pub struct ClientRoom<D: TransportDriver> {
     last_input_ack: Option<(Option<CompletedTick>, u64)>,
     /// Latest server-observed input arrival-lead clock error in milli-ticks (`> 0` = speed up).
     last_clock_error_milli: Option<i16>,
-    transport_events_scratch: Vec<TransportEvent>,
+    transport_events_scratch: Vec<ClientTransportEvent>,
     decode_scratch: StateBatchDecodeScratch,
     missing_baselines_scratch: Vec<(EntityKey, ComponentId)>,
     scope_cmds_scratch: Vec<(ScopeLifecycleCmd, Option<SessionEntitySlot>)>,
 }
 
-impl<D: TransportDriver> ClientRoom<D> {
+impl<D: ClientTransport> ClientRoom<D> {
     /// Creates a new client room wrapping `driver` and `schemas`.
     #[must_use]
     pub fn new(driver: D, schemas: SchemaTable, config: ClientRoomConfig) -> Self {
@@ -311,7 +309,6 @@ impl<D: TransportDriver> ClientRoom<D> {
             lifecycle: ClientLifecycle::Offline,
             outbox: Default::default(),
             scope: Default::default(),
-            rejected_sessions: BTreeSet::new(),
             timeline: Default::default(),
             last_fed_timeline_seq: 0,
             ack_feedback_seq: 0,
@@ -333,7 +330,7 @@ impl<D: TransportDriver> ClientRoom<D> {
     }
 
     fn disconnecting(&self) -> bool {
-        matches!(self.lifecycle, ClientLifecycle::Closing(_))
+        matches!(self.lifecycle, ClientLifecycle::Closing)
     }
     /// Encodes and sends a typed message on its declared lane.
     pub fn send_typed_app_message<M: super::AppMessage>(
@@ -370,33 +367,43 @@ impl<D: TransportDriver> ClientRoom<D> {
         self.outbox.pending_baseline_missing.clear();
     }
 
-    /// Read-only access to the underlying [`TransportDriver`].
+    /// Read-only access to the underlying [`ClientTransport`].
     #[inline]
     #[must_use]
     pub const fn driver(&self) -> &D {
         &self.driver
     }
 
-    /// Mutable access to the underlying [`TransportDriver`].
+    /// Mutable access to the underlying [`ClientTransport`].
     #[inline]
     pub fn driver_mut(&mut self) -> &mut D {
         &mut self.driver
     }
 
-    /// Active client [`SessionId`], once connected.
+    /// Whether the underlying transport session is currently established (and not closing).
     #[inline]
     #[must_use]
-    pub const fn session_id(&self) -> Option<SessionId> {
-        match self.lifecycle.connection() {
-            Some(c) => Some(c.session),
-            None => {
-                if let ClientLifecycle::Closing(id) = self.lifecycle {
-                    Some(id)
-                } else {
-                    None
-                }
-            }
-        }
+    pub const fn is_connected(&self) -> bool {
+        self.lifecycle.connection().is_some()
+    }
+
+    /// Samples transport telemetry for the active connection.
+    #[inline]
+    #[must_use]
+    pub fn telemetry(&self, now: Timestamp) -> Option<TransportTelemetry> {
+        self.driver.telemetry(now)
+    }
+
+    /// Forwards page/window visibility transitions to the underlying [`ClientTransport`].
+    #[inline]
+    pub fn notify_visibility(&mut self, visible: bool) {
+        self.driver.notify_visibility(visible);
+    }
+
+    /// Consumes any pending transport-level hard-resync request (e.g. after background tab throttling).
+    #[inline]
+    pub fn take_resync_needed(&mut self) -> bool {
+        self.driver.take_resync_needed()
     }
     /// Negotiated transport capabilities, once connected.
     #[inline]
@@ -834,13 +841,12 @@ impl<D: TransportDriver> ClientRoom<D> {
     /// so cross-lane gameplay messages can never arrive while the server is still in `Loading`
     /// (`TD-09`).
     pub fn send_app_message(&mut self, lane: Lane, payload: &[u8]) -> Result<(), SendError> {
-        let session = self.session_id().ok_or(SendError::NotConnected)?;
-        if self.disconnecting() || self.stage() != PeerStage::InGame {
+        if !self.is_connected() || self.stage() != PeerStage::InGame {
             return Err(SendError::NotConnected);
         }
         let msg = build_app_outbound_message(lane, payload);
         self.driver
-            .try_send(session, msg, self.frame_time)
+            .try_send(msg, self.frame_time)
             .map_err(|r| r.error)
     }
 
@@ -905,8 +911,7 @@ impl<D: TransportDriver> ClientRoom<D> {
     ///
     /// Idempotent when already `Entering` or `InGame`.
     pub fn signal_in_game(&mut self) -> Result<(), SendError> {
-        let session = self.session_id().ok_or(SendError::NotConnected)?;
-        if self.disconnecting() {
+        if !self.is_connected() {
             return Err(SendError::NotConnected);
         }
         if matches!(self.stage(), PeerStage::Entering | PeerStage::InGame) {
@@ -917,11 +922,7 @@ impl<D: TransportDriver> ClientRoom<D> {
         payload.push(WIRE_TAG_CLIENT_IN_GAME);
         payload.extend_from_slice(&fp);
         self.driver
-            .try_send(
-                session,
-                OutboundMessage::reliable_ordered(payload),
-                self.frame_time,
-            )
+            .try_send(OutboundMessage::reliable_ordered(payload), self.frame_time)
             .map_err(|r| r.error)?;
         if let ClientLifecycle::Loading(connection) = self.lifecycle {
             self.lifecycle = ClientLifecycle::Entering {
@@ -950,8 +951,7 @@ impl<D: TransportDriver> ClientRoom<D> {
         tick: CompletedTick,
         input_bytes: &[u8],
     ) -> Result<(), super::InputSubmitError> {
-        let session = self.session_id().ok_or(SendError::NotConnected)?;
-        if self.disconnecting() || self.stage() != PeerStage::InGame {
+        if !self.is_connected() || self.stage() != PeerStage::InGame {
             return Err(SendError::NotConnected.into());
         }
         let existing = self.pending_inputs.iter().find(|(t, _)| *t == tick);
@@ -1018,11 +1018,7 @@ impl<D: TransportDriver> ClientRoom<D> {
             append(tick, input_bytes);
         }
         self.driver
-            .try_send(
-                session,
-                OutboundMessage::fast_input(payload, None),
-                self.frame_time,
-            )
+            .try_send(OutboundMessage::fast_input(payload, None), self.frame_time)
             .map_err(|r| r.error)?;
         if existing.is_none() {
             let pos = self.pending_inputs.partition_point(|(t, _)| *t < tick);
@@ -1040,15 +1036,14 @@ impl<D: TransportDriver> ClientRoom<D> {
 
     /// Sends one Lane 0 clock ping carrying `now` microseconds to measure RTT and server tick.
     pub fn send_clock_ping(&mut self, now: Timestamp) -> Result<(), SendError> {
-        let session = self.session_id().ok_or(SendError::NotConnected)?;
-        if self.disconnecting() {
+        if !self.is_connected() {
             return Err(SendError::NotConnected);
         }
         let mut payload = Vec::with_capacity(9);
         payload.push(WIRE_TAG_CLOCK_PING);
         payload.extend_from_slice(&now.as_micros().to_le_bytes());
         self.driver
-            .try_send(session, OutboundMessage::fast_input(payload, None), now)
+            .try_send(OutboundMessage::fast_input(payload, None), now)
             .map_err(|r| r.error)
     }
 
@@ -1088,49 +1083,32 @@ impl<D: TransportDriver> ClientRoom<D> {
 
         let mut events = core::mem::take(&mut self.transport_events_scratch);
         events.clear();
-        let mut outcome = self.driver.poll(now, &mut events, budget);
+        let mut outcome = self.driver.poll_client(now, &mut events, budget);
 
         for ev in events.drain(..) {
             match ev {
-                TransportEvent::Connected {
-                    session,
+                ClientTransportEvent::Connected {
                     capabilities,
                     limits,
-                    ..
                 } => {
-                    if let Some(active) = self.session_id() {
-                        if active == session {
-                            continue;
-                        }
-                        if self.rejected_sessions.len() >= MAX_REJECTED_SESSIONS
-                            && let Some(&oldest) = self.rejected_sessions.first()
-                        {
-                            self.rejected_sessions.remove(&oldest);
-                        }
-                        self.rejected_sessions.insert(session);
-                        self.driver
-                            .disconnect(session, DisconnectReason::LocalClose(0));
+                    if self.is_connected() || self.disconnecting() {
                         continue;
                     }
                     self.reset_session_state();
-                    self.rejected_sessions.remove(&session);
                     self.lifecycle = ClientLifecycle::Loading(Connection {
-                        session,
                         capabilities,
                         limits,
                     });
-                    out_events(ClientEventRef::Connected { session, limits });
+                    out_events(ClientEventRef::Connected { limits });
                 }
-                TransportEvent::PayloadLimitsChanged { session, limits } => {
-                    if self.session_id() == Some(session) && !self.disconnecting() {
-                        if let Some(c) = self.lifecycle.connection_mut() {
-                            if limits.revision < c.limits.revision {
-                                continue;
-                            }
-                            c.limits = limits;
-                            if let Some(caps) = self.driver.capabilities(session) {
-                                c.capabilities = caps;
-                            }
+                ClientTransportEvent::PayloadLimitsChanged { limits } => {
+                    if let Some(c) = self.lifecycle.connection_mut() {
+                        if limits.revision < c.limits.revision {
+                            continue;
+                        }
+                        c.limits = limits;
+                        if let Some(caps) = self.driver.capabilities() {
+                            c.capabilities = caps;
                         }
                         if limits.max_unreliable_payload > 0 {
                             for state in self.outbox.pending_baseline_missing.values_mut() {
@@ -1142,34 +1120,27 @@ impl<D: TransportDriver> ClientRoom<D> {
                         }
                     }
                 }
-                TransportEvent::Disconnected { session, reason } => {
-                    if self.rejected_sessions.remove(&session) {
-                        continue;
-                    }
-                    if self.session_id().is_some() && self.session_id() != Some(session) {
-                        continue;
-                    }
+                ClientTransportEvent::Disconnected { reason } => {
                     self.reset_session_state();
                     out_events(ClientEventRef::Disconnected { reason });
                 }
-                TransportEvent::Message(msg) => {
-                    if self.session_id() != Some(msg.session) || self.disconnecting() {
+                ClientTransportEvent::Message {
+                    lane,
+                    received_at,
+                    payload,
+                } => {
+                    if !self.is_connected() {
                         continue;
                     }
-                    self.handle_inbound_message(
-                        msg.received_at.min(now),
-                        msg.lane,
-                        &msg.payload,
-                        out_events,
-                    );
+                    self.handle_inbound_message(received_at.min(now), lane, &payload, out_events);
                 }
             }
         }
         self.transport_events_scratch = events;
 
-        let scope_retryable = !self.disconnecting() && self.flush_pending_scope_acks();
+        let scope_retryable = self.is_connected() && self.flush_pending_scope_acks();
         let resync_retryable =
-            !self.disconnecting() && self.flush_pending_baseline_missing(now, out_events);
+            self.is_connected() && self.flush_pending_baseline_missing(now, out_events);
         self.driver.flush(now);
 
         // Merge client-side retryable control/recovery work & earliest retry deadline into
@@ -1177,7 +1148,7 @@ impl<D: TransportDriver> ClientRoom<D> {
         if scope_retryable || resync_retryable {
             outcome.has_pending_work = true;
         }
-        if self.session_id().is_some() && !self.disconnecting() {
+        if self.is_connected() {
             for state in self.outbox.pending_baseline_missing.values() {
                 if state.paused_for_mtu {
                     continue;
@@ -1573,13 +1544,13 @@ impl<D: TransportDriver> ClientRoom<D> {
         let _ = self.flush_pending_baseline_missing(now, out_events);
 
         if applied_mask != 0
-            && let Some(session) = self.session_id()
+            && self.is_connected()
             && let Ok(ack_msg) = encode_tagged_fast_ack(FastAckMessage::StateAck {
                 batch_id: header.batch_id,
                 applied_mask,
             })
         {
-            let _ = self.driver.try_send(session, ack_msg, now);
+            let _ = self.driver.try_send(ack_msg, now);
         }
         Ok(())
     }
@@ -1625,22 +1596,17 @@ impl<D: TransportDriver> ClientRoom<D> {
     }
 
     fn fail_closed(&mut self, fault_code: u16) {
-        if let Some(session) = self.session_id() {
-            self.lifecycle = ClientLifecycle::Closing(session);
-        }
-        if let Some(session) = self.session_id() {
+        if self.is_connected() {
+            self.lifecycle = ClientLifecycle::Closing;
             self.driver
-                .disconnect(session, DisconnectReason::TransportFault(fault_code));
+                .disconnect(DisconnectReason::TransportFault(fault_code));
         }
     }
 
     /// Flushes queued `ScopeAck` batches, returning `true` only if retryable `WouldBlock` backlog
     /// remains.
     fn flush_pending_scope_acks(&mut self) -> bool {
-        let Some(session) = self.session_id() else {
-            return false;
-        };
-        if self.outbox.pending_scope_acks.is_empty() {
+        if !self.is_connected() || self.outbox.pending_scope_acks.is_empty() {
             return false;
         }
         let reliable_limit = self
@@ -1668,11 +1634,10 @@ impl<D: TransportDriver> ClientRoom<D> {
             let Ok(payload) = encode_scope_ack_batch(&chunk) else {
                 break;
             };
-            match self.driver.try_send(
-                session,
-                OutboundMessage::reliable_ordered(payload),
-                self.frame_time,
-            ) {
+            match self
+                .driver
+                .try_send(OutboundMessage::reliable_ordered(payload), self.frame_time)
+            {
                 Ok(()) => {
                     for &(_, entity, _) in &chunk {
                         self.outbox.pending_scope_acks.remove(&entity);
@@ -1696,10 +1661,7 @@ impl<D: TransportDriver> ClientRoom<D> {
         now: Timestamp,
         out_events: &mut dyn FnMut(ClientEventRef<'_>),
     ) -> bool {
-        let Some(session) = self.session_id() else {
-            return false;
-        };
-        if self.outbox.pending_baseline_missing.is_empty() {
+        if !self.is_connected() || self.outbox.pending_baseline_missing.is_empty() {
             return false;
         }
         let mut sent_updates = core::mem::take(&mut self.outbox.resync_sent_scratch);
@@ -1715,7 +1677,7 @@ impl<D: TransportDriver> ClientRoom<D> {
             else {
                 continue;
             };
-            match self.driver.try_send(session, bm_msg, now) {
+            match self.driver.try_send(bm_msg, now) {
                 Ok(()) => {
                     sent_updates.push(((entity, component), state.retry_delay_us));
                     out_events(ClientEventRef::BaselineMissingSent { entity, component });

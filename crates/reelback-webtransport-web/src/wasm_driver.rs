@@ -9,9 +9,9 @@ use core::cell::RefCell;
 
 use js_sys::{Array, ArrayBuffer, Object, Reflect, Uint8Array};
 use reelback_core::{
-    DisconnectReason, Lane, OutboundMessage, PayloadLimits, PollBudget, PollOutcome,
-    RejectedMessage, SendError, SessionId, Timestamp, TransportCapabilities, TransportDriver,
-    TransportEvent, TransportTelemetry,
+    ClientTransport, ClientTransportEvent, DisconnectReason, Lane, OutboundMessage, PayloadLimits,
+    PollBudget, PollOutcome, RejectedMessage, SendError, Timestamp, TransportCapabilities,
+    TransportTelemetry,
 };
 use wasm_bindgen::JsCast;
 use wasm_bindgen::JsValue;
@@ -39,15 +39,14 @@ pub type WebTransportWebDriver = BrowserDriver<false>;
 /// WebSocket client with a single ordered connection.
 pub type WebSocketWebDriver = BrowserDriver<true>;
 
-/// Browser Wasm32 [`TransportDriver`] backed by a Dedicated Web Worker.
+/// Browser Wasm32 [`ClientTransport`] backed by a Dedicated Web Worker.
 ///
-/// Intentionally `!Send` (permitted by `reelback_core::TransportDriver`) so browser DOM/Worker
+/// Intentionally `!Send` (permitted by `reelback_core::ClientTransport`) so browser DOM/Worker
 /// handles live directly on the Wasm32 main thread with zero `SharedArrayBuffer` or COOP/COEP
 /// headers.
 pub struct BrowserDriver<const WS: bool> {
     core: Rc<RefCell<BrowserCore<WS>>>,
     worker: Worker,
-    client_events: Vec<TransportEvent>,
     blob_url: Option<String>,
     disconnect_posted: bool,
     _on_message: Closure<dyn FnMut(MessageEvent)>,
@@ -172,7 +171,6 @@ impl<const WS: bool> BrowserDriver<WS> {
             core,
             worker,
             blob_url,
-            client_events: Vec::new(),
             disconnect_posted: false,
             _on_message: on_message,
             _on_error: on_error,
@@ -180,12 +178,6 @@ impl<const WS: bool> BrowserDriver<WS> {
         };
         driver.pump_commands()?;
         Ok(driver)
-    }
-
-    /// Assigned client [`SessionId`].
-    #[must_use]
-    pub fn session_id(&self) -> SessionId {
-        self.core.borrow().session_id()
     }
 
     /// Forwards browser `document.visibilityState` transitions to the resilience controller & Worker.
@@ -238,15 +230,15 @@ impl<const WS: bool> Drop for BrowserDriver<WS> {
     }
 }
 
-impl<const WS: bool> TransportDriver for BrowserDriver<WS> {
-    fn poll(
+impl<const WS: bool> ClientTransport for BrowserDriver<WS> {
+    fn poll_client(
         &mut self,
         now: Timestamp,
-        events: &mut Vec<TransportEvent>,
+        events: &mut Vec<ClientTransportEvent>,
         budget: PollBudget,
     ) -> PollOutcome {
         let _ = self.pump_commands();
-        let mut outcome = self.core.borrow_mut().poll(now, events, budget);
+        let mut outcome = self.core.borrow_mut().poll_client(now, events, budget);
         if self.pump_commands().is_err() {
             outcome.has_pending_work = true;
             outcome.blocked_event_min_bytes = None;
@@ -256,7 +248,6 @@ impl<const WS: bool> TransportDriver for BrowserDriver<WS> {
 
     fn try_send(
         &mut self,
-        session: SessionId,
         message: OutboundMessage,
         now: Timestamp,
     ) -> Result<(), RejectedMessage> {
@@ -266,7 +257,7 @@ impl<const WS: bool> TransportDriver for BrowserDriver<WS> {
                 error: SendError::Closed,
             });
         }
-        let prepared = self.core.borrow_mut().prepare_send(session, message, now)?;
+        let prepared = self.core.borrow_mut().prepare_send(message, now)?;
         if let Some(message) = prepared {
             // Transfer directly without silent drop: if Worker IPC fails, return ownership!
             let remaining_us = self.core.borrow().remaining_us(&message, now);
@@ -286,16 +277,16 @@ impl<const WS: bool> TransportDriver for BrowserDriver<WS> {
         Ok(())
     }
 
-    fn capabilities(&self, session: SessionId) -> Option<TransportCapabilities> {
-        self.core.borrow().capabilities(session)
+    fn capabilities(&self) -> Option<TransportCapabilities> {
+        self.core.borrow().capabilities()
     }
 
-    fn payload_limits(&self, session: SessionId) -> Option<PayloadLimits> {
-        self.core.borrow().payload_limits(session)
+    fn payload_limits(&self) -> Option<PayloadLimits> {
+        self.core.borrow().payload_limits()
     }
 
-    fn telemetry(&self, session: SessionId, now: Timestamp) -> Option<TransportTelemetry> {
-        self.core.borrow().telemetry(session, now)
+    fn telemetry(&self, now: Timestamp) -> Option<TransportTelemetry> {
+        self.core.borrow().telemetry(now)
     }
 
     fn flush(&mut self, now: Timestamp) {
@@ -303,9 +294,17 @@ impl<const WS: bool> TransportDriver for BrowserDriver<WS> {
         self.core.borrow_mut().flush(now);
     }
 
-    fn disconnect(&mut self, session: SessionId, reason: DisconnectReason) {
-        self.core.borrow_mut().disconnect(session, reason);
+    fn disconnect(&mut self, reason: DisconnectReason) {
+        self.core.borrow_mut().disconnect(reason);
         let _ = self.pump_commands();
+    }
+
+    fn notify_visibility(&mut self, visible: bool) {
+        self.notify_page_visibility(visible);
+    }
+
+    fn take_resync_needed(&mut self) -> bool {
+        self.take_foreground_resync_needed()
     }
 }
 
@@ -562,5 +561,3 @@ fn parse_worker_event(data: &JsValue) -> Option<WorkerEvent> {
         _ => None,
     }
 }
-
-browser_client!(BrowserDriver);

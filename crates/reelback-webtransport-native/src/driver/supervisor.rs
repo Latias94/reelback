@@ -256,7 +256,11 @@ pub(super) async fn run_active_session(
                         received_at,
                         payload: dgram.payload().slice_ref(bytes).into(),
                     };
-                    if event_tx.receive(msg, &stats).await.is_err() {
+                    if event_tx
+                        .receive(msg, &stats, UnreliableCapability::Datagram)
+                        .await
+                        .is_err()
+                    {
                         return DisconnectReason::LocalClose(0);
                     }
                 }
@@ -554,7 +558,11 @@ async fn read_reliable(
             payload: payload.into(),
             received_at,
         };
-        if tx.receive(msg, &stats).await.is_err() {
+        if tx
+            .receive(msg, &stats, UnreliableCapability::Datagram)
+            .await
+            .is_err()
+        {
             return DisconnectReason::LocalClose(0);
         }
         tokio::task::yield_now().await;

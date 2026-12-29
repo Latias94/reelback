@@ -201,12 +201,15 @@ fn server_client_room_stateful_baseline_parity_fuzz() {
             bridge: Rc::clone(&bridge),
         });
         let mut client = ClientRoom::new(
-            ChaosEndpoint {
-                is_server: false,
-                connected_sent: false,
-                sid: SessionId::new(1, 1),
-                bridge: Rc::clone(&bridge),
-            },
+            reelback_core::SingleSessionClient::new(
+                ChaosEndpoint {
+                    is_server: false,
+                    connected_sent: false,
+                    sid: SessionId::new(1, 1),
+                    bridge: Rc::clone(&bridge),
+                },
+                SessionId::new(1, 1),
+            ),
             schemas.clone(),
             ClientRoomConfig::default(),
         );
@@ -292,7 +295,7 @@ fn server_client_room_stateful_baseline_parity_fuzz() {
 
             let _ = server.poll(now, PollBudget::default(), &mut s_evs);
             let _ = client.poll(now, PollBudget::default(), &mut c_evs);
-            if client.session_id().is_some() && client.stage() == PeerStage::Loading {
+            if client.is_connected() && client.stage() == PeerStage::Loading {
                 client.signal_in_game().unwrap();
             }
             server
@@ -512,12 +515,15 @@ fn asym_p1_client_baseline_rejects_stale_batch_id_for_residual_and_wider_view() 
         bridge: Rc::clone(&bridge),
     });
     let mut client = ClientRoom::new(
-        ManualEp {
-            is_server: false,
-            connected: false,
-            sid: SessionId::new(1, 1),
-            bridge: Rc::clone(&bridge),
-        },
+        reelback_core::SingleSessionClient::new(
+            ManualEp {
+                is_server: false,
+                connected: false,
+                sid: SessionId::new(1, 1),
+                bridge: Rc::clone(&bridge),
+            },
+            SessionId::new(1, 1),
+        ),
         schemas.clone(),
         ClientRoomConfig::default(),
     );

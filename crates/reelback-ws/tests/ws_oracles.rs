@@ -5,9 +5,9 @@ use std::time::{Duration, Instant};
 
 use futures_util::{SinkExt, StreamExt};
 use reelback_core::{
-    AuthHook, BeforeFrame, BulkCapability, DisconnectReason, FastAckMessage, Lane, OutboundMessage,
-    PeerId, PollBudget, SendError, SessionId, Timestamp, TransportDriver, TransportEvent,
-    TransportMux, UnreliableCapability,
+    AuthHook, BeforeFrame, BulkCapability, ClientAsDriver, ClientTransport, ClientTransportEvent,
+    DisconnectReason, FastAckMessage, Lane, OutboundMessage, PeerId, PollBudget, SendError,
+    SessionId, Timestamp, TransportDriver, TransportEvent, TransportMux, UnreliableCapability,
 };
 use reelback_webtransport_native::{
     ClientTlsConfig, SelfSignedIdentity, WebTransportClientDriver, WebTransportConfig,
@@ -62,6 +62,26 @@ fn poll_until<D: TransportDriver>(
     None
 }
 
+fn poll_client_until<C: ClientTransport>(
+    driver: &mut C,
+    timeout: Duration,
+    mut pred: impl FnMut(&ClientTransportEvent) -> bool,
+) -> Option<ClientTransportEvent> {
+    let deadline = Instant::now() + timeout;
+    let mut events = Vec::new();
+    while Instant::now() < deadline {
+        events.clear();
+        let _ = driver.poll_client(Timestamp::ZERO, &mut events, PollBudget::default());
+        for ev in events.drain(..) {
+            if pred(&ev) {
+                return Some(ev);
+            }
+        }
+        std::thread::yield_now();
+    }
+    None
+}
+
 #[test]
 fn ws_reliable_fallback_auth_redundancy_clamp_and_selective_snapshot_drop() {
     let rt = tokio::runtime::Builder::new_multi_thread()
@@ -94,12 +114,11 @@ fn ws_reliable_fallback_auth_redundancy_clamp_and_selective_snapshot_drop() {
     // 1. Auth rejection returns exact code 401.
     let mut bad_cli =
         WebSocketClientDriver::connect(url.clone(), b"bad".to_vec(), cfg, rt.handle()).unwrap();
-    let bad_ev = poll_until(&mut bad_cli, Duration::from_secs(5), |ev| {
+    let bad_ev = poll_client_until(&mut bad_cli, Duration::from_secs(5), |ev| {
         matches!(
             ev,
-            TransportEvent::Disconnected {
+            ClientTransportEvent::Disconnected {
                 reason: DisconnectReason::AuthRejected(401),
-                ..
             }
         )
     });
@@ -109,17 +128,12 @@ fn ws_reliable_fallback_auth_redundancy_clamp_and_selective_snapshot_drop() {
     // 2. Valid client connects and advertises ReliableFallback + redundancy clamp == 1.
     let mut client =
         WebSocketClientDriver::connect(url, b"ws-pass".to_vec(), cfg, rt.handle()).unwrap();
-    let cli_ev = poll_until(&mut client, Duration::from_secs(5), |ev| {
-        matches!(ev, TransportEvent::Connected { .. })
+    let cli_ev = poll_client_until(&mut client, Duration::from_secs(5), |ev| {
+        matches!(ev, ClientTransportEvent::Connected { .. })
     })
     .expect("ws client must connect");
-    let (cli_sid, cli_caps) = match cli_ev {
-        TransportEvent::Connected {
-            session,
-            peer_id: None,
-            capabilities,
-            ..
-        } => (session, capabilities),
+    let cli_caps = match cli_ev {
+        ClientTransportEvent::Connected { capabilities, .. } => capabilities,
         _ => unreachable!(),
     };
     assert_eq!(cli_caps.unreliable, UnreliableCapability::ReliableFallback);
@@ -146,7 +160,6 @@ fn ws_reliable_fallback_auth_redundancy_clamp_and_selective_snapshot_drop() {
     let too_big = vec![0xEEu8; 4096];
     let rej = client
         .try_send(
-            cli_sid,
             OutboundMessage::fast_input(too_big.clone(), None),
             Timestamp::ZERO,
         )
@@ -219,17 +232,17 @@ fn ws_reliable_fallback_auth_redundancy_clamp_and_selective_snapshot_drop() {
     while (rx_inputs.len() < 8 || rx_ordered.len() < 4 || !rx_bulk_ok) && Instant::now() < deadline
     {
         evs.clear();
-        let _ = client.poll(Timestamp::ZERO, &mut evs, PollBudget::default());
+        let _ = client.poll_client(Timestamp::ZERO, &mut evs, PollBudget::default());
         for ev in evs.drain(..) {
-            if let TransportEvent::Message(m) = ev {
-                match m.lane {
-                    Lane::UnreliableFast if m.payload.len() == 2 && m.payload[0] == 0xF0 => {
-                        rx_inputs.push(m.payload[1]);
+            if let ClientTransportEvent::Message { lane, payload, .. } = ev {
+                match lane {
+                    Lane::UnreliableFast if payload.len() == 2 && payload[0] == 0xF0 => {
+                        rx_inputs.push(payload[1]);
                     }
-                    Lane::ReliableOrdered if m.payload.len() == 2 && m.payload[0] == 0xC0 => {
-                        rx_ordered.push(m.payload[1]);
+                    Lane::ReliableOrdered if payload.len() == 2 && payload[0] == 0xC0 => {
+                        rx_ordered.push(payload[1]);
                     }
-                    Lane::ReliableBulk if m.payload == bulk_blob => {
+                    Lane::ReliableBulk if payload == bulk_blob => {
                         rx_bulk_ok = true;
                     }
                     _ => {}
@@ -242,7 +255,7 @@ fn ws_reliable_fallback_auth_redundancy_clamp_and_selective_snapshot_drop() {
     assert_eq!(rx_ordered, (0..4u8).collect::<Vec<_>>());
     assert!(rx_bulk_ok);
 
-    client.disconnect(cli_sid, DisconnectReason::LocalClose(0));
+    client.disconnect(DisconnectReason::LocalClose(0));
     let disc = poll_until(&mut server, Duration::from_secs(5), |ev| {
         matches!(ev, TransportEvent::Disconnected { .. })
     });
@@ -304,22 +317,18 @@ fn transport_mux_unifies_native_webtransport_quic_and_websocket_fallback_servers
     let mut ws_client =
         WebSocketClientDriver::connect(ws_url, b"mux-token".to_vec(), ws_cfg, rt.handle()).unwrap();
 
-    let wt_cli_sid = match poll_until(&mut wt_client, Duration::from_secs(5), |ev| {
-        matches!(ev, TransportEvent::Connected { .. })
-    })
-    .unwrap()
-    {
-        TransportEvent::Connected { session, .. } => session,
-        _ => unreachable!(),
-    };
-    let ws_cli_sid = match poll_until(&mut ws_client, Duration::from_secs(5), |ev| {
-        matches!(ev, TransportEvent::Connected { .. })
-    })
-    .unwrap()
-    {
-        TransportEvent::Connected { session, .. } => session,
-        _ => unreachable!(),
-    };
+    assert!(
+        poll_client_until(&mut wt_client, Duration::from_secs(5), |ev| {
+            matches!(ev, ClientTransportEvent::Connected { .. })
+        })
+        .is_some()
+    );
+    assert!(
+        poll_client_until(&mut ws_client, Duration::from_secs(5), |ev| {
+            matches!(ev, ClientTransportEvent::Connected { .. })
+        })
+        .is_some()
+    );
 
     // Collect BOTH heterogeneous sessions from the single `TransportMux` namespace!
     let mut mux_sessions: Vec<(SessionId, UnreliableCapability)> = Vec::new();
@@ -367,29 +376,19 @@ fn transport_mux_unifies_native_webtransport_quic_and_websocket_fallback_servers
         selective_bitmap: 0b101,
     };
     wt_client
-        .try_send(
-            wt_cli_sid,
-            ack_wt.into_fast_message().unwrap(),
-            Timestamp::ZERO,
-        )
+        .try_send(ack_wt.into_fast_message().unwrap(), Timestamp::ZERO)
         .unwrap();
     ws_client
-        .try_send(
-            ws_cli_sid,
-            ack_ws.into_fast_message().unwrap(),
-            Timestamp::ZERO,
-        )
+        .try_send(ack_ws.into_fast_message().unwrap(), Timestamp::ZERO)
         .unwrap();
     wt_client
         .try_send(
-            wt_cli_sid,
             OutboundMessage::reliable_ordered(b"CTRL:WT".to_vec()),
             Timestamp::ZERO,
         )
         .unwrap();
     ws_client
         .try_send(
-            ws_cli_sid,
             OutboundMessage::reliable_ordered(b"CTRL:WS".to_vec()),
             Timestamp::ZERO,
         )
@@ -422,23 +421,23 @@ fn transport_mux_unifies_native_webtransport_quic_and_websocket_fallback_servers
     }
     assert_eq!(mux_rx, 4);
 
-    let wt_ack_echo = poll_until(
+    let wt_ack_echo = poll_client_until(
         &mut wt_client,
         Duration::from_secs(5),
-        |ev| matches!(ev, TransportEvent::Message(m) if m.lane == Lane::UnreliableFast),
+        |ev| matches!(ev, ClientTransportEvent::Message { lane, .. } if *lane == Lane::UnreliableFast),
     )
     .unwrap();
-    let ws_ack_echo = poll_until(
+    let ws_ack_echo = poll_client_until(
         &mut ws_client,
         Duration::from_secs(5),
-        |ev| matches!(ev, TransportEvent::Message(m) if m.lane == Lane::UnreliableFast),
+        |ev| matches!(ev, ClientTransportEvent::Message { lane, .. } if *lane == Lane::UnreliableFast),
     )
     .unwrap();
-    if let TransportEvent::Message(m) = wt_ack_echo {
-        assert_eq!(FastAckMessage::decode(&m.payload).unwrap(), ack_wt);
+    if let ClientTransportEvent::Message { payload, .. } = wt_ack_echo {
+        assert_eq!(FastAckMessage::decode(&payload).unwrap(), ack_wt);
     }
-    if let TransportEvent::Message(m) = ws_ack_echo {
-        assert_eq!(FastAckMessage::decode(&m.payload).unwrap(), ack_ws);
+    if let ClientTransportEvent::Message { payload, .. } = ws_ack_echo {
+        assert_eq!(FastAckMessage::decode(&payload).unwrap(), ack_ws);
     }
 }
 
@@ -470,8 +469,8 @@ fn drop_of_unpolled_ws_server_terminates_active_client_promptly() {
     let mut client =
         WebSocketClientDriver::connect(url, b"ws-drop".to_vec(), cfg, rt.handle()).unwrap();
     assert!(
-        poll_until(&mut client, Duration::from_secs(5), |ev| {
-            matches!(ev, TransportEvent::Connected { .. })
+        poll_client_until(&mut client, Duration::from_secs(5), |ev| {
+            matches!(ev, ClientTransportEvent::Connected { .. })
         })
         .is_some()
     );
@@ -479,8 +478,8 @@ fn drop_of_unpolled_ws_server_terminates_active_client_promptly() {
     // Server was NEVER polled; dropping it MUST broadcast shutdown and close the peer socket!
     drop(server);
     assert!(
-        poll_until(&mut client, Duration::from_secs(3), |ev| {
-            matches!(ev, TransportEvent::Disconnected { .. })
+        poll_client_until(&mut client, Duration::from_secs(3), |ev| {
+            matches!(ev, ClientTransportEvent::Disconnected { .. })
         })
         .is_some(),
         "dropping unpolled WS server must close connected peers cleanly"
@@ -520,9 +519,10 @@ fn ws_symmetric_limit_negotiation_and_mux_client_auth_rejection() {
     let url = format!("ws://127.0.0.1:{}", server.local_addr().port());
 
     // 1. Client mounted in TransportMux with pre-registered outbound session surfaces AuthRejected!
-    let bad_cli =
+    let bad_cli = ClientAsDriver::new(
         WebSocketClientDriver::connect(url.clone(), b"nope".to_vec(), cli_cfg, rt.handle())
-            .unwrap();
+            .unwrap(),
+    );
     let bad_local_sid = bad_cli.session_id();
     let mut cli_mux = TransportMux::new();
     let d_idx = cli_mux.mount(bad_cli);
@@ -556,8 +556,8 @@ fn ws_symmetric_limit_negotiation_and_mux_client_auth_rejection() {
     // 2. Asymmetric configs negotiate shared minimum (32 KiB reliable, 800 B fast) on BOTH ends!
     let mut client =
         WebSocketClientDriver::connect(url, b"sym-ok".to_vec(), cli_cfg, rt.handle()).unwrap();
-    let cli_connected = poll_until(&mut client, Duration::from_secs(5), |ev| {
-        matches!(ev, TransportEvent::Connected { .. })
+    let cli_connected = poll_client_until(&mut client, Duration::from_secs(5), |ev| {
+        matches!(ev, ClientTransportEvent::Connected { .. })
     })
     .unwrap();
     let srv_connected = poll_until(&mut server, Duration::from_secs(5), |ev| {
@@ -571,7 +571,7 @@ fn ws_symmetric_limit_negotiation_and_mux_client_auth_rejection() {
         _ => unreachable!(),
     };
     let cli_limits = match cli_connected {
-        TransportEvent::Connected { limits, .. } => limits,
+        ClientTransportEvent::Connected { limits, .. } => limits,
         _ => unreachable!(),
     };
     assert_eq!(srv_limits.max_reliable_message, 32 * 1024);
@@ -622,19 +622,17 @@ fn ws_graceful_close_propagates_rfc6455_close_code_without_transport_fault() {
     let mut c1 =
         WebSocketClientDriver::connect(url.clone(), b"close-ws".to_vec(), cfg, rt.handle())
             .unwrap();
-    let c1_sid = match poll_until(&mut c1, Duration::from_secs(5), |ev| {
-        matches!(ev, TransportEvent::Connected { .. })
-    })
-    .unwrap()
-    {
-        TransportEvent::Connected { session, .. } => session,
-        _ => unreachable!(),
-    };
+    assert!(
+        poll_client_until(&mut c1, Duration::from_secs(5), |ev| {
+            matches!(ev, ClientTransportEvent::Connected { .. })
+        })
+        .is_some()
+    );
     let _ = poll_until(&mut server, Duration::from_secs(5), |ev| {
         matches!(ev, TransportEvent::Connected { .. })
     })
     .unwrap();
-    c1.disconnect(c1_sid, DisconnectReason::LocalClose(42));
+    c1.disconnect(DisconnectReason::LocalClose(42));
     let srv_disc = poll_until(&mut server, Duration::from_secs(5), |ev| {
         matches!(ev, TransportEvent::Disconnected { .. })
     })
@@ -654,8 +652,8 @@ fn ws_graceful_close_propagates_rfc6455_close_code_without_transport_fault() {
     let mut c2 =
         WebSocketClientDriver::connect(url.clone(), b"close-ws".to_vec(), cfg, rt.handle())
             .unwrap();
-    let _ = poll_until(&mut c2, Duration::from_secs(5), |ev| {
-        matches!(ev, TransportEvent::Connected { .. })
+    let _ = poll_client_until(&mut c2, Duration::from_secs(5), |ev| {
+        matches!(ev, ClientTransportEvent::Connected { .. })
     })
     .unwrap();
     let s2_sid = match poll_until(&mut server, Duration::from_secs(5), |ev| {
@@ -667,16 +665,15 @@ fn ws_graceful_close_propagates_rfc6455_close_code_without_transport_fault() {
         _ => unreachable!(),
     };
     server.disconnect(s2_sid, DisconnectReason::LocalClose(77));
-    let cli_disc = poll_until(&mut c2, Duration::from_secs(5), |ev| {
-        matches!(ev, TransportEvent::Disconnected { .. })
+    let cli_disc = poll_client_until(&mut c2, Duration::from_secs(5), |ev| {
+        matches!(ev, ClientTransportEvent::Disconnected { .. })
     })
     .unwrap();
     assert!(
         matches!(
             cli_disc,
-            TransportEvent::Disconnected {
+            ClientTransportEvent::Disconnected {
                 reason: DisconnectReason::RemoteClose(77),
-                ..
             }
         ),
         "expected RemoteClose(77), got {cli_disc:?}"
@@ -685,8 +682,8 @@ fn ws_graceful_close_propagates_rfc6455_close_code_without_transport_fault() {
     // 3. Server `Drop` -> Client observes `RemoteClose(0)` cleanly.
     let mut c3 =
         WebSocketClientDriver::connect(url, b"close-ws".to_vec(), cfg, rt.handle()).unwrap();
-    let _ = poll_until(&mut c3, Duration::from_secs(5), |ev| {
-        matches!(ev, TransportEvent::Connected { .. })
+    let _ = poll_client_until(&mut c3, Duration::from_secs(5), |ev| {
+        matches!(ev, ClientTransportEvent::Connected { .. })
     })
     .unwrap();
     let _ = poll_until(&mut server, Duration::from_secs(5), |ev| {
@@ -694,16 +691,15 @@ fn ws_graceful_close_propagates_rfc6455_close_code_without_transport_fault() {
     })
     .unwrap();
     drop(server);
-    let drop_disc = poll_until(&mut c3, Duration::from_secs(5), |ev| {
-        matches!(ev, TransportEvent::Disconnected { .. })
+    let drop_disc = poll_client_until(&mut c3, Duration::from_secs(5), |ev| {
+        matches!(ev, ClientTransportEvent::Disconnected { .. })
     })
     .unwrap();
     assert!(
         matches!(
             drop_disc,
-            TransportEvent::Disconnected {
+            ClientTransportEvent::Disconnected {
                 reason: DisconnectReason::RemoteClose(0),
-                ..
             }
         ),
         "expected RemoteClose(0) on server drop, got {drop_disc:?}"
@@ -745,6 +741,35 @@ async fn next_event(driver: &mut impl TransportDriver) -> TransportEvent {
     .expect("timed out waiting for a driver event")
 }
 
+async fn next_client_event(driver: &mut impl ClientTransport) -> ClientTransportEvent {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let mut events = Vec::new();
+        loop {
+            let _ = driver.poll_client(
+                Timestamp::ZERO,
+                &mut events,
+                PollBudget {
+                    max_events: 1,
+                    max_bytes: usize::MAX,
+                },
+            );
+            if let Some(event) = events.pop() {
+                return event;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("timed out waiting for a client driver event")
+}
+
+async fn client_connected(driver: &mut impl ClientTransport) {
+    match next_client_event(driver).await {
+        ClientTransportEvent::Connected { .. } => {}
+        other => panic!("expected client connection, got {other:?}"),
+    }
+}
+
 async fn connected(driver: &mut impl TransportDriver) -> SessionId {
     match next_event(driver).await {
         TransportEvent::Connected { session, .. } => session,
@@ -765,7 +790,7 @@ async fn ws_loopback_coalesces_only_snapshots_during_a_stalled_writer_burst() {
         &Handle::current(),
     )
     .unwrap();
-    let client_id = connected(&mut client).await;
+    client_connected(&mut client).await;
     let id = connected(&mut server).await;
     let bulk = vec![0x5a; 32 * 1024];
     server
@@ -813,15 +838,16 @@ async fn ws_loopback_coalesces_only_snapshots_during_a_stalled_writer_burst() {
     let mut snapshots = Vec::new();
     let mut bulks = Vec::new();
     for _ in 0..16 {
-        let TransportEvent::Message(msg) = next_event(&mut client).await else {
+        let ClientTransportEvent::Message { lane, payload, .. } =
+            next_client_event(&mut client).await
+        else {
             panic!("disconnected during coalesced burst");
         };
-        assert_eq!(msg.session, client_id);
-        match msg.lane {
-            Lane::UnreliableFast if msg.payload.len() == 1 => inputs.push(msg.payload),
-            Lane::UnreliableLatest => snapshots.push(msg.payload),
-            Lane::ReliableOrdered => ordered.push(msg.payload),
-            Lane::ReliableBulk => bulks.push(msg.payload),
+        match lane {
+            Lane::UnreliableFast if payload.len() == 1 => inputs.push(payload),
+            Lane::UnreliableLatest => snapshots.push(payload),
+            Lane::ReliableOrdered => ordered.push(payload),
+            Lane::ReliableBulk => bulks.push(payload),
             lane => panic!("unexpected lane {lane:?}"),
         }
     }
@@ -1101,6 +1127,7 @@ mod rfc6455 {
             let mut cli_connected = false;
             let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
             let mut evs = Vec::new();
+            let mut cli_evs = Vec::new();
             while (srv_sid.is_none() || !cli_connected) && tokio::time::Instant::now() < deadline {
                 evs.clear();
                 let _ = server.poll(Timestamp::ZERO, &mut evs, PollBudget::default());
@@ -1109,11 +1136,11 @@ mod rfc6455 {
                         srv_sid = Some(session);
                     }
                 }
-                evs.clear();
-                let _ = client.poll(Timestamp::ZERO, &mut evs, PollBudget::default());
-                if evs
+                cli_evs.clear();
+                let _ = client.poll_client(Timestamp::ZERO, &mut cli_evs, PollBudget::default());
+                if cli_evs
                     .iter()
-                    .any(|e| matches!(e, TransportEvent::Connected { .. }))
+                    .any(|e| matches!(e, ClientTransportEvent::Connected { .. }))
                 {
                     cli_connected = true;
                 }
@@ -1133,10 +1160,10 @@ mod rfc6455 {
                 {
                     srv_closed = true;
                 }
-                evs.clear();
-                let _ = client.poll(Timestamp::ZERO, &mut evs, PollBudget::default());
-                for ev in evs.drain(..) {
-                    if let TransportEvent::Disconnected { reason, .. } = ev {
+                cli_evs.clear();
+                let _ = client.poll_client(Timestamp::ZERO, &mut cli_evs, PollBudget::default());
+                for ev in cli_evs.drain(..) {
+                    if let ClientTransportEvent::Disconnected { reason } = ev {
                         observed = Some(reason);
                     }
                 }
@@ -1159,7 +1186,7 @@ async fn immediate_disconnect_after_queued_ordered_rpc_tears_down_without_partia
         &Handle::current(),
     )
     .unwrap();
-    let cid = connected(&mut client).await;
+    client_connected(&mut client).await;
     let sid = connected(&mut server).await;
     for msg in [
         OutboundMessage::fast_input(vec![], Some(Timestamp::ZERO)),
@@ -1167,20 +1194,19 @@ async fn immediate_disconnect_after_queued_ordered_rpc_tears_down_without_partia
         OutboundMessage::reliable_ordered(vec![]),
     ] {
         let lane = msg.lane;
-        client.try_send(cid, msg, Timestamp::ZERO).unwrap();
+        client.try_send(msg, Timestamp::ZERO).unwrap();
         assert!(
             matches!(next_event(&mut server).await,TransportEvent::Message(m) if m.session==sid && m.lane==lane && m.payload.is_empty())
         );
     }
     client
         .try_send(
-            cid,
             OutboundMessage::reliable_ordered(vec![42; 8192]),
             Timestamp::ZERO,
         )
         .unwrap();
-    client.disconnect(cid, DisconnectReason::LocalClose(42));
-    assert!(client.capabilities(cid).is_none() && client.payload_limits(cid).is_none());
+    client.disconnect(DisconnectReason::LocalClose(42));
+    assert!(client.capabilities().is_none() && client.payload_limits().is_none());
     drop(client);
     let mut terminal = next_event(&mut server).await;
     if let TransportEvent::Message(m) = &terminal {
