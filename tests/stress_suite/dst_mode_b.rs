@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use baryx_3d::{BodyDesc3d, Box3d, HalfSpace3d, PhysicsError, Shape3d, ShapeDesc3d, Vec3, World3d};
+use baryx_3d::{BodyDesc3d, Box3d, HalfSpace3d, Shape3d, ShapeDesc3d, Vec3, World3d};
 use reelback::core::{
     BeforeFrame, CompletedTick, ConfirmationCutPart, CutAssembler, EntityKey, FastAckMessage,
     InterestDecision, LagCompBackend, LagCompQuery, LagCompRay, Lane, NetworkEntityId,
@@ -476,8 +476,9 @@ impl BaryxSimDriver<Dim3d> for NoopPhysicsDriver {
         dt: f32,
         _inputs: &[Self::Input],
         _ctx: &mut StepContext<'_, Self::Effect>,
-    ) -> Result<(), PhysicsError> {
-        step.world_mut().step(dt)
+    ) -> Result<(), reelback_baryx::BaryxError> {
+        step.world_mut().step(dt)?;
+        Ok(())
     }
 }
 

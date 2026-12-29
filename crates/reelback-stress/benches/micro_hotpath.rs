@@ -2,11 +2,9 @@
 
 #![forbid(unsafe_code)]
 
-use baryx_3d::{
-    BodyDesc3d, Box3d, HalfSpace3d, PhysicsError, Shape3d, ShapeDesc3d, Sphere3d, Vec3, World3d,
-};
+use baryx_3d::{BodyDesc3d, Box3d, HalfSpace3d, Shape3d, ShapeDesc3d, Sphere3d, Vec3, World3d};
 use reelback_baryx::{
-    BaryxCapacityParity, BaryxHost3d, BaryxSimDriver, BaryxStep, Dim3d, LagCompRing3d,
+    BaryxCapacityParity, BaryxError, BaryxHost3d, BaryxSimDriver, BaryxStep, Dim3d, LagCompRing3d,
     LagCompVolume3d, StepContext,
 };
 use reelback_core::{
@@ -77,8 +75,9 @@ impl BaryxSimDriver<Dim3d> for BenchPhysicsDriver {
         dt: f32,
         _inputs: &[Self::Input],
         _ctx: &mut StepContext<'_, Self::Effect>,
-    ) -> Result<(), PhysicsError> {
-        step.world_mut().step(dt)
+    ) -> Result<(), BaryxError> {
+        step.world_mut().step(dt)?;
+        Ok(())
     }
 }
 

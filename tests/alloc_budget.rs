@@ -9,9 +9,7 @@ use std::collections::BTreeMap;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use baryx_3d::{
-    BodyDesc3d, Box3d, HalfSpace3d, PhysicsError, Shape3d, ShapeDesc3d, Sphere3d, Vec3, World3d,
-};
+use baryx_3d::{BodyDesc3d, Box3d, HalfSpace3d, Shape3d, ShapeDesc3d, Sphere3d, Vec3, World3d};
 use reelback::core::{
     BeforeFrame, ClientRoom, ClientRoomConfig, CompletedTick, DecodedRecordAction, DesyncPolicy,
     DeterministicSession, EntityKey, FastAckMessage, InMemoryConfig, InMemoryServerDriver,
@@ -27,7 +25,7 @@ use reelback::wire::{
     FieldDesc, FieldKind, SchemaTable, ViewMask, q_abs_from_f64,
 };
 use reelback_baryx::{
-    BaryxCapacityParity, BaryxHost3d, BaryxSimDriver, BaryxStep, Dim3d, StepContext,
+    BaryxCapacityParity, BaryxError, BaryxHost3d, BaryxSimDriver, BaryxStep, Dim3d, StepContext,
 };
 
 struct CountingAlloc;
@@ -294,8 +292,9 @@ impl BaryxSimDriver<Dim3d> for ZeroAllocDriver {
         dt: f32,
         _inputs: &[Self::Input],
         _ctx: &mut StepContext<'_, Self::Effect>,
-    ) -> Result<(), PhysicsError> {
-        step.world_mut().step(dt)
+    ) -> Result<(), BaryxError> {
+        step.world_mut().step(dt)?;
+        Ok(())
     }
 }
 

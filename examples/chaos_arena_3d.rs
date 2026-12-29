@@ -146,7 +146,7 @@ impl BaryxSimDriver<Dim3d, ChaosArenaExtra> for ChaosArenaDriver {
         dt: f32,
         inputs: &[Self::Input],
         _ctx: &mut StepContext<'_, Self::Effect>,
-    ) -> Result<(), PhysicsError> {
+    ) -> Result<(), BaryxError> {
         let (world, extra) = step.parts_mut();
         let p0 = inputs.first().copied().unwrap_or_default();
         let p1 = inputs.get(1).copied().unwrap_or_default();
@@ -173,7 +173,8 @@ impl BaryxSimDriver<Dim3d, ChaosArenaExtra> for ChaosArenaDriver {
             ..VehicleInput::default()
         };
         extra.vehicle.prepare_step(world, dt, vin)?;
-        world.step(dt)
+        world.step(dt)?;
+        Ok(())
     }
 
     fn register_custom_constraints(
@@ -188,14 +189,16 @@ impl BaryxSimDriver<Dim3d, ChaosArenaExtra> for ChaosArenaDriver {
 impl RollbackState for ChaosArenaExtra {
     type Snapshot = Vec<u8>;
 
-    fn capture(&self) -> Self::Snapshot {
-        let mut buf = Vec::new();
-        self.character.capture_state(&mut buf);
-        buf
+    fn capture_into(&self, slot: &mut Option<Self::Snapshot>) -> Result<(), BaryxError> {
+        let buf = slot.get_or_insert_with(Vec::new);
+        buf.clear();
+        self.character.capture_state(buf);
+        Ok(())
     }
 
-    fn restore(&mut self, snapshot: &Self::Snapshot) {
-        let _ = self.character.restore_state(snapshot);
+    fn restore(&mut self, snapshot: &Self::Snapshot) -> Result<(), BaryxError> {
+        self.character.restore_state(snapshot)?;
+        Ok(())
     }
 
     fn digest(&self) -> [u8; 32] {
@@ -221,8 +224,9 @@ impl PortableState for ChaosArenaExtra {
 }
 
 impl OriginShiftable<Vec3> for ChaosArenaExtra {
-    fn on_shift_origin(&mut self, delta: Vec3) {
-        let _ = self.character.shift_origin(delta);
+    fn shift_origin(&mut self, delta: Vec3) -> Result<(), BaryxError> {
+        self.character.shift_origin(delta)?;
+        Ok(())
     }
 }
 

@@ -12,9 +12,7 @@
 
 use std::collections::BTreeMap;
 
-use baryx_3d::{
-    BodyDesc3d, Box3d, HalfSpace3d, PhysicsError, Shape3d, ShapeDesc3d, Sphere3d, Vec3, World3d,
-};
+use baryx_3d::{BodyDesc3d, Box3d, HalfSpace3d, Shape3d, ShapeDesc3d, Sphere3d, Vec3, World3d};
 use reelback::AuthoritativePreset;
 use reelback::core::{
     AuthoritativeSession, BeforeFrame, ClientRoom, ClientRoomConfig, ClientRoomEvent,
@@ -106,7 +104,7 @@ impl BaryxSimDriver<Dim3d> for ModeBDriver {
         dt: f32,
         inputs: &[Self::Input],
         _ctx: &mut StepContext<'_, Self::Effect>,
-    ) -> Result<(), PhysicsError> {
+    ) -> Result<(), BaryxError> {
         let push = f32::from(inputs.first().copied().unwrap_or(0)) * 5.0;
         let actor_key = EntityKey::new(NetworkEntityId::new(1).unwrap(), 0);
         if let Some(id) = step.body_id(actor_key)
@@ -114,7 +112,8 @@ impl BaryxSimDriver<Dim3d> for ModeBDriver {
         {
             let _ = step.world_mut().apply_force(id, Vec3::new(push, 0.0, 0.0));
         }
-        step.world_mut().step(dt)
+        step.world_mut().step(dt)?;
+        Ok(())
     }
 }
 

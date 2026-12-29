@@ -13,13 +13,13 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use baryx_3d::{
-    BodyDesc3d, BodyId, Box3d, DigestMode, HalfSpace3d, PhysicsError, Shape3d, ShapeDesc3d,
+    BodyDesc3d, BodyId, Box3d, DigestMode, HalfSpace3d, Shape3d, ShapeDesc3d,
     Sphere3d, Vec3, World3d, World3dSnapshot,
 };
 use ggrs::{Config, GgrsRequest, SessionBuilder};
 use reelback::ArenaRollbackPreset;
 use reelback_baryx::{
-    BaryxCapacityParity, BaryxHost3d, BaryxSimDriver, BaryxStep, Dim3d, StepContext,
+    BaryxCapacityParity, BaryxError, BaryxHost3d, BaryxSimDriver, BaryxStep, Dim3d, StepContext,
 };
 use reelback_core::{
     BeforeFrame, DeterministicSession, EntityKey, NetworkEntityId, NoopTelemetrySink,
@@ -169,7 +169,7 @@ impl BaryxSimDriver<Dim3d> for ReelbackCompareDriver {
         dt: f32,
         inputs: &[Self::Input],
         _ctx: &mut StepContext<'_, Self::Effect>,
-    ) -> Result<(), PhysicsError> {
+    ) -> Result<(), BaryxError> {
         for (idx, inp) in inputs.iter().enumerate() {
             if let Some(net_id) = NetworkEntityId::new((idx + 1) as u64)
                 && let Some(id) = step.body_id(EntityKey::new(net_id, 0))
@@ -180,7 +180,8 @@ impl BaryxSimDriver<Dim3d> for ReelbackCompareDriver {
                 );
             }
         }
-        step.world_mut().step(dt)
+        step.world_mut().step(dt)?;
+        Ok(())
     }
 }
 

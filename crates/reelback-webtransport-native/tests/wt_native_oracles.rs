@@ -3,7 +3,7 @@
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use baryx_3d::{BodyDesc3d, Box3d, HalfSpace3d, PhysicsError, Shape3d, ShapeDesc3d, Vec3, World3d};
+use baryx_3d::{BodyDesc3d, Box3d, HalfSpace3d, Shape3d, ShapeDesc3d, Vec3, World3d};
 use reelback_baryx::{BaryxHost3d, BaryxSimDriver, BaryxStep, Dim3d};
 use reelback_core::{
     AuthHook, BeforeFrame, CheckpointAnchor, CheckpointDelayPolicy, ChecksumBasis, ClientTransport,
@@ -311,7 +311,7 @@ impl BaryxSimDriver<Dim3d> for PushDriver3d {
         dt: f32,
         inputs: &[Self::Input],
         _ctx: &mut reelback_core::StepContext<'_, Self::Effect>,
-    ) -> Result<(), PhysicsError> {
+    ) -> Result<(), reelback_baryx::BaryxError> {
         let fx = f32::from(inputs.first().copied().unwrap_or(0)) * 4.0;
         let (world, entities) = step.world_and_entities();
         for &id in entities.values() {
@@ -319,7 +319,8 @@ impl BaryxSimDriver<Dim3d> for PushDriver3d {
                 let _ = world.apply_force(id, Vec3::new(fx, 0.0, 0.0));
             }
         }
-        world.step(dt)
+        world.step(dt)?;
+        Ok(())
     }
 }
 

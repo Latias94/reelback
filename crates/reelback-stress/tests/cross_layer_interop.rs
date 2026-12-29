@@ -1,7 +1,7 @@
 //! Cross-layer interoperability contract tests spanning `reelback-core`, `reelback-baryx`,
 //! `reelback-udp`, and root `AuthoritativePreset` defaults (`REELBACK-03`, `REELBACK-05`, `BARYX-04`).
 
-use baryx_3d::{BodyDesc3d, Box3d, PhysicsError, Shape3d, ShapeDesc3d, Vec3, World3d};
+use baryx_3d::{BodyDesc3d, Box3d, Shape3d, ShapeDesc3d, Vec3, World3d};
 use reelback::AuthoritativePreset;
 use reelback_baryx::{
     BaryxHost3d, BaryxSimDriver, BaryxStep, BeforeFrame, Dim3d, EntityKey, NetworkEntityId,
@@ -29,8 +29,9 @@ impl BaryxSimDriver<Dim3d> for StaticDriver {
         dt: f32,
         _inputs: &[Self::Input],
         _ctx: &mut StepContext<'_, Self::Effect>,
-    ) -> Result<(), PhysicsError> {
-        step.world_mut().step(dt)
+    ) -> Result<(), reelback_baryx::BaryxError> {
+        step.world_mut().step(dt)?;
+        Ok(())
     }
 }
 

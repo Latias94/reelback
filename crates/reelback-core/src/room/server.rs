@@ -263,6 +263,7 @@ enum PeerPhase {
     InGame(Box<InGamePeerState>),
     /// Temporarily checked out to a parallel pack worker (`ServerRoom::prepare_pooled`).
     /// Never treated as `Entering`, and fail-closed disconnected if a worker exits abnormally.
+    #[cfg(feature = "parallel")]
     Packing,
     Disconnecting,
 }
@@ -271,7 +272,9 @@ impl PeerPhase {
         Some(match self {
             Self::Loading => PeerStage::Loading,
             Self::Entering => PeerStage::Entering,
-            Self::InGame(_) | Self::Packing => PeerStage::InGame,
+            Self::InGame(_) => PeerStage::InGame,
+            #[cfg(feature = "parallel")]
+            Self::Packing => PeerStage::InGame,
             Self::Disconnecting => return None,
         })
     }

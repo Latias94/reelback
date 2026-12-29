@@ -7,9 +7,7 @@
 
 use std::collections::BTreeMap;
 
-use baryx_3d::{
-    BodyDesc3d, Box3d, HalfSpace3d, PhysicsError, Shape3d, ShapeDesc3d, Sphere3d, Vec3, World3d,
-};
+use baryx_3d::{BodyDesc3d, Box3d, HalfSpace3d, Shape3d, ShapeDesc3d, Sphere3d, Vec3, World3d};
 use reelback::ArenaRollbackPreset;
 use reelback::core::{
     AbortDisposition, BeforeFrame, CheckpointAnchor, CheckpointDelayPolicy, ChecksumBasis,
@@ -47,7 +45,7 @@ impl BaryxSimDriver<Dim3d> for DstPhysicsDriver {
         dt: f32,
         inputs: &[Self::Input],
         _ctx: &mut StepContext<'_, Self::Effect>,
-    ) -> Result<(), PhysicsError> {
+    ) -> Result<(), BaryxError> {
         for (p_idx, inp) in inputs.iter().enumerate() {
             if let Some(net_id) = NetworkEntityId::new((p_idx + 1) as u64) {
                 let key = EntityKey::new(net_id, 0);
@@ -59,7 +57,8 @@ impl BaryxSimDriver<Dim3d> for DstPhysicsDriver {
                 }
             }
         }
-        step.world_mut().step(dt)
+        step.world_mut().step(dt)?;
+        Ok(())
     }
 }
 
