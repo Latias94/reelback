@@ -14,7 +14,9 @@ use reelback_core::{
     DeterministicSession, Lane, NoopTelemetrySink, PollBudget, RepeatLastInputPredictor,
     RollbackConfig, SendError, SequentialAuthHook, Timestamp, TransportDriver,
 };
-use reelback_udp::{UdpClientCore, UdpConfig, UdpPeerAddr, UdpPsk, UdpServerCore};
+use reelback_udp::{
+    UdpClientCore, UdpConfig, UdpPeerAddr, UdpPsk, UdpServerCore, UdpServerKeypair,
+};
 
 struct StaticDriver;
 impl BaryxSimDriver3d for StaticDriver {
@@ -121,18 +123,28 @@ fn oversized_baryx_checkpoint_streams_over_default_udp_limits_via_bulk_chunker_a
     );
 
     let psk = UdpPsk::new([0x5A; 32]);
+    let kp = UdpServerKeypair::from_secret_bytes([0x12; 32]);
+    let pk = kp.public_key();
     let t0 = Timestamp::from_millis(10);
     let server_addr = UdpPeerAddr::V4([127, 0, 0, 1], 40000);
     let server_driver = UdpServerCore::new(
+        kp,
         psk.clone(),
         [0x11; 32],
         SequentialAuthHook::default(),
         udp_cfg.clone(),
         t0,
     );
-    let client_driver =
-        UdpClientCore::new(server_addr, psk, [0x22; 24], b"join".to_vec(), udp_cfg, t0)
-            .expect("valid UDP auth payload");
+    let client_driver = UdpClientCore::new(
+        server_addr,
+        pk,
+        psk,
+        [0x22; 32],
+        b"join".to_vec(),
+        udp_cfg,
+        t0,
+    )
+    .expect("valid UDP auth payload");
 
     let rb_cfg = RollbackConfig {
         player_count: 2,
@@ -307,18 +319,22 @@ fn udp_reordered_concurrent_bulk_transfers_respect_logical_reassembly_budget() {
     udp_cfg.reliable.max_rto_us = 100_000;
     udp_cfg.reliable.fast_resend_threshold = 64;
     let psk = UdpPsk::new([0x33; 32]);
+    let kp = UdpServerKeypair::from_secret_bytes([0x45; 32]);
+    let pk = kp.public_key();
     let t0 = Timestamp::from_millis(10);
     let srv_addr = UdpPeerAddr::V4([127, 0, 0, 1], 41000);
     let cli_addr = UdpPeerAddr::V4([127, 0, 0, 1], 41001);
     let mut server = UdpServerCore::new(
+        kp,
         psk.clone(),
         [0x44; 32],
         SequentialAuthHook::default(),
         udp_cfg.clone(),
         t0,
     );
-    let mut client = UdpClientCore::new(srv_addr, psk, [0x55; 24], b"bulk".to_vec(), udp_cfg, t0)
-        .expect("valid UDP auth payload");
+    let mut client =
+        UdpClientCore::new(srv_addr, pk, psk, [0x55; 32], b"bulk".to_vec(), udp_cfg, t0)
+            .expect("valid UDP auth payload");
 
     let (mut s_ev, mut c_ev) = (Vec::new(), Vec::new());
     let mut now = t0;

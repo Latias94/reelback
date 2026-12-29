@@ -23,7 +23,7 @@ use reelback_core::{
 };
 use reelback_stress::webrtc_udp::{UdpWebRtcClientAdapter, UdpWebRtcServerAdapter};
 use reelback_stress::{LatencyRecorder, format_ns};
-use reelback_udp::{UdpClientDriver, UdpConfig, UdpPsk, UdpServerDriver};
+use reelback_udp::{UdpClientDriver, UdpConfig, UdpPsk, UdpServerDriver, UdpServerKeypair};
 use reelback_webrtc::WebRtcConfig;
 use reelback_webtransport_native::{
     ClientTlsConfig, SelfSignedIdentity, WebTransportClientDriver, WebTransportConfig,
@@ -242,6 +242,7 @@ fn main() {
     };
     let udp_srv = UdpServerDriver::bind(
         (Ipv4Addr::LOCALHOST, 0),
+        UdpServerKeypair::from_secret_bytes([0x43; 32]),
         psk.clone(),
         TokenAuth { next_peer: 30_000 },
         udp_cfg.clone(),
@@ -249,6 +250,7 @@ fn main() {
     )
     .unwrap();
     let udp_addr = udp_srv.local_addr().unwrap();
+    let udp_pk = udp_srv.public_key();
     let mut mux = TransportMux::new();
     let udp_key = mux.mount(udp_srv);
     mux.mount(wt_srv);
@@ -259,8 +261,15 @@ fn main() {
             #[cfg(test)]
             TransportKind::Memory => unreachable!(),
             TransportKind::Udp => Box::new(
-                UdpClientDriver::connect(udp_addr, psk.clone(), token, udp_cfg.clone(), now_ts())
-                    .unwrap(),
+                UdpClientDriver::connect(
+                    udp_addr,
+                    udp_pk,
+                    psk.clone(),
+                    token,
+                    udp_cfg.clone(),
+                    now_ts(),
+                )
+                .unwrap(),
             ),
             TransportKind::Quic => Box::new(
                 WebTransportClientDriver::connect(

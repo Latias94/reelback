@@ -22,10 +22,12 @@ use reelback_core::{
 use reelback_udp::wire::{DATA_HEADER_BYTES, TAG_DATA};
 use reelback_udp::{
     UdpClientCore, UdpClientDriver, UdpConfig, UdpPeerAddr, UdpPsk, UdpServerDriver,
+    UdpServerKeypair,
 };
 use reelback_ws::{WebSocketClientDriver, WebSocketConfig, WebSocketServerDriver};
 
 const SHARED_PSK: [u8; 32] = [0x67u8; 32];
+const STRESS_SERVER_KEY: [u8; 32] = [0x68u8; 32];
 const FAIRNESS_BULK_BYTES: usize = 256 * 1024;
 const GEMODEL_BULK_BYTES: usize = 128 * 1024;
 const NAT_BULK_BYTES: usize = 128 * 1024;
@@ -67,6 +69,7 @@ fn run_server(ip: IpAddr, allow_migration: bool, rt: &tokio::runtime::Runtime) {
     let now = || Timestamp::from_micros(start.elapsed().as_micros() as u64);
     let mut udp_srv = UdpServerDriver::bind(
         SocketAddr::new(ip, 0),
+        UdpServerKeypair::from_secret_bytes(STRESS_SERVER_KEY),
         UdpPsk::new(SHARED_PSK),
         SequentialAuthHook::default(),
         udp_config(allow_migration),
@@ -223,6 +226,7 @@ fn run_fairness(
         .map(|idx| {
             let drv = UdpClientDriver::connect(
                 SocketAddr::new(server_ip, udp_port),
+                UdpServerKeypair::from_secret_bytes(STRESS_SERVER_KEY).public_key(),
                 UdpPsk::new(SHARED_PSK),
                 format!("fair-{idx}").into_bytes(),
                 udp_config(false),
@@ -518,6 +522,7 @@ fn run_gemodel(server_ip: IpAddr, udp_port: u16) {
 
     let mut cli = UdpClientDriver::connect(
         SocketAddr::new(server_ip, udp_port),
+        UdpServerKeypair::from_secret_bytes(STRESS_SERVER_KEY).public_key(),
         UdpPsk::new(SHARED_PSK),
         b"gemodel-burst".to_vec(),
         udp_config(false),
@@ -664,8 +669,9 @@ fn run_nat_migration(server_ip: IpAddr, udp_port: u16) {
     let mut active_sock = sock_a;
     let mut client = UdpClientCore::new(
         server_peer_addr,
+        UdpServerKeypair::from_secret_bytes(STRESS_SERVER_KEY).public_key(),
         UdpPsk::new(SHARED_PSK),
-        [0x39u8; 24],
+        [0x39u8; 32],
         b"nat-migrate".to_vec(),
         udp_config(true),
         now(),
@@ -879,6 +885,7 @@ fn run_high_bdp(server_ip: IpAddr, udp_port: u16) {
     let now = || Timestamp::from_micros(start.elapsed().as_micros() as u64);
     let mut client = UdpClientDriver::connect(
         SocketAddr::new(server_ip, udp_port),
+        UdpServerKeypair::from_secret_bytes(STRESS_SERVER_KEY).public_key(),
         UdpPsk::new(SHARED_PSK),
         b"high-bdp".to_vec(),
         udp_config(false),

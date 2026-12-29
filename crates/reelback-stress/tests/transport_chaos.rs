@@ -28,6 +28,7 @@ use reelback_stress::webrtc_udp::{UdpWebRtcClientAdapter, UdpWebRtcServerAdapter
 use reelback_trace::{TraceRecorder, TraceSseServer, frame_to_json};
 use reelback_udp::{
     UdpClientCore, UdpClientDriver, UdpConfig, UdpPeerAddr, UdpPsk, UdpServerCore, UdpServerDriver,
+    UdpServerKeypair,
 };
 use reelback_webrtc::{WebRtcClientDriver, WebRtcConfig, WebRtcServerDriver};
 use reelback_webtransport_native::{
@@ -396,6 +397,7 @@ fn run_mixed_transport_mux_harness(per_transport: usize, bad_auth_count: usize, 
     let psk = UdpPsk::new([0x19; 32]);
     let udp_srv = UdpServerDriver::bind(
         (Ipv4Addr::LOCALHOST, 0),
+        UdpServerKeypair::from_secret_bytes([0x20; 32]),
         psk.clone(),
         PrefixTokenAuth {
             prefix: b"MIX-OK:",
@@ -406,6 +408,7 @@ fn run_mixed_transport_mux_harness(per_transport: usize, bad_auth_count: usize, 
     )
     .unwrap();
     let addr = udp_srv.local_addr().unwrap();
+    let udp_pk = udp_srv.public_key();
     let udp_key = mux.mount(udp_srv);
     mux.mount(wt_srv);
     mux.mount(ws_srv);
@@ -425,8 +428,15 @@ fn run_mixed_transport_mux_harness(per_transport: usize, bad_auth_count: usize, 
     let connect = |kind, token: Vec<u8>| -> Box<dyn TransportDriver> {
         match kind {
             0 => Box::new(
-                UdpClientDriver::connect(addr, psk.clone(), token, UdpConfig::default(), now_ts())
-                    .unwrap(),
+                UdpClientDriver::connect(
+                    addr,
+                    udp_pk,
+                    psk.clone(),
+                    token,
+                    UdpConfig::default(),
+                    now_ts(),
+                )
+                .unwrap(),
             ),
             1 => Box::new(
                 WebTransportClientDriver::connect(
@@ -941,6 +951,7 @@ type UdpHub = UdpServerCore<SequentialAuthHook>;
 
 fn udp_server(now: Timestamp) -> UdpHub {
     UdpServerCore::new(
+        UdpServerKeypair::from_secret_bytes([0x12; 32]),
         UdpPsk::new([0x11; 32]),
         [0x28; 32],
         SequentialAuthHook::default(),
@@ -949,12 +960,13 @@ fn udp_server(now: Timestamp) -> UdpHub {
     )
 }
 fn udp_client(id: u64, now: Timestamp) -> UdpClientCore {
-    let mut nonce = [0; 24];
-    nonce[..8].copy_from_slice(&id.to_le_bytes());
+    let mut entropy = [0; 32];
+    entropy[..8].copy_from_slice(&id.to_le_bytes());
     UdpClientCore::new(
         SERVER_ADDR,
+        UdpServerKeypair::from_secret_bytes([0x12; 32]).public_key(),
         UdpPsk::new([0x11; 32]),
-        nonce,
+        entropy,
         b"soak".to_vec(),
         UdpConfig::default(),
         now,

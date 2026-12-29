@@ -4,7 +4,9 @@
 use reelback_core::*;
 use reelback_simnet::{LinkProfile, SimNetwork};
 use reelback_steam::{GnsConfig, GnsQuickStatus, GnsTransportDriver, MockGnsNetwork};
-use reelback_udp::{UdpClientCore, UdpConfig, UdpPeerAddr, UdpPsk, UdpServerCore};
+use reelback_udp::{
+    UdpClientCore, UdpConfig, UdpPeerAddr, UdpPsk, UdpServerCore, UdpServerKeypair,
+};
 use reelback_webrtc::{WebRtcClientDriver, WebRtcConfig, WebRtcServerDriver};
 use reelback_webtransport_web::{
     WebSocketWebConfig, WebSocketWebCore, WebTransportWebConfig, WebTransportWebCore,
@@ -473,13 +475,23 @@ fn udp_sans_io() {
     cfg.congestion.enabled = false;
     cfg.reliable.max_rto_us = 100_000;
     let ceiling = std::cell::Cell::new(1200);
-    let server = UdpServerCore::new(psk.clone(), [3; 32], Auth, cfg.clone(), Timestamp::ZERO);
+    let server_kp = UdpServerKeypair::from_secret_bytes([16; 32]);
+    let server_pk = server_kp.public_key();
+    let server = UdpServerCore::new(
+        server_kp,
+        psk.clone(),
+        [3; 32],
+        Auth,
+        cfg.clone(),
+        Timestamp::ZERO,
+    );
     let clients = (1..=2)
         .map(|i| {
             UdpClientCore::new(
                 addr,
+                server_pk,
                 psk.clone(),
-                [i; 24],
+                [i; 32],
                 vec![i],
                 cfg.clone(),
                 Timestamp::ZERO,
@@ -903,12 +915,21 @@ mod loopback_contracts {
             max_messages_per_packet: 1,
             ..Default::default()
         };
-        let s =
-            UdpServerDriver::bind(LOCAL, psk.clone(), Auth, cfg.clone(), Timestamp::ZERO).unwrap();
+        let s = UdpServerDriver::bind(
+            LOCAL,
+            UdpServerKeypair::from_secret_bytes([30; 32]),
+            psk.clone(),
+            Auth,
+            cfg.clone(),
+            Timestamp::ZERO,
+        )
+        .unwrap();
+        let pk = s.public_key();
         let clients = (1..=2)
             .map(|i| {
                 UdpClientDriver::connect(
                     s.local_addr().unwrap(),
+                    pk,
                     psk.clone(),
                     vec![i],
                     cfg.clone(),
@@ -955,11 +976,15 @@ fn udp_preconnect() {
             handshake_timeout_us: 200_000,
             ..Default::default()
         };
-        let mut s = UdpServerCore::new(psk.clone(), [1; 32], Auth, cfg.clone(), Timestamp::ZERO);
+        let kp = UdpServerKeypair::from_secret_bytes([4; 32]);
+        let pk = kp.public_key();
+        let mut s =
+            UdpServerCore::new(kp, psk.clone(), [1; 32], Auth, cfg.clone(), Timestamp::ZERO);
         let mut c = UdpClientCore::new(
             UdpPeerAddr::Virtual(1),
+            pk,
             psk,
-            [2; 24],
+            [2; 32],
             vec![3],
             cfg,
             Timestamp::ZERO,

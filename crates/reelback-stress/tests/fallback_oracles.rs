@@ -12,7 +12,7 @@ use reelback_core::{
     ReconnectPolicy, SequentialAuthHook, ServerRoom, ServerRoomConfig, ServerRoomEvent, SessionId,
     Timestamp, TransportDriver, UnreliableCapability,
 };
-use reelback_udp::{UdpClientDriver, UdpConfig, UdpPsk, UdpServerDriver};
+use reelback_udp::{UdpClientDriver, UdpConfig, UdpPsk, UdpServerDriver, UdpServerKeypair};
 use reelback_webtransport_native::{
     ClientTlsConfig, SelfSignedIdentity, WebTransportClientDriver, WebTransportConfig,
     WebTransportServerDriver,
@@ -452,6 +452,7 @@ fn post_connect_schema_mismatch_and_duplicate_peer_never_reconnect_over_udp() {
     let psk = UdpPsk::new([42; 32]);
     let server = UdpServerDriver::bind(
         (Ipv4Addr::LOCALHOST, 0),
+        UdpServerKeypair::from_secret_bytes([43; 32]),
         psk.clone(),
         FixedPeer,
         UdpConfig::default(),
@@ -459,9 +460,11 @@ fn post_connect_schema_mismatch_and_duplicate_peer_never_reconnect_over_udp() {
     )
     .unwrap();
     let addr = server.local_addr().unwrap();
+    let pk = server.public_key();
     game.server.mount_driver(server);
     check_post_connect_rejections(&mut game, CandidateSpec::new("udp", 3000), |now| {
-        UdpClientDriver::connect(addr, psk.clone(), Vec::new(), UdpConfig::default(), now).unwrap()
+        UdpClientDriver::connect(addr, pk, psk.clone(), Vec::new(), UdpConfig::default(), now)
+            .unwrap()
     });
 }
 

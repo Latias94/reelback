@@ -49,7 +49,9 @@ fn fuzz_udp_pmtu_and_reassembly_liveness() {
 
 mod udp {
     use super::*;
-    use reelback_udp::{UdpClientCore, UdpConfig, UdpPeerAddr, UdpPsk, UdpServerCore, wire};
+    use reelback_udp::{
+        UdpClientCore, UdpConfig, UdpPeerAddr, UdpPsk, UdpServerCore, UdpServerKeypair, wire,
+    };
     const SERVER: UdpPeerAddr = UdpPeerAddr::V4([127, 0, 0, 1], 41000);
     const CLIENT: UdpPeerAddr = UdpPeerAddr::V4([127, 0, 0, 1], 41001);
     const OVERHEAD: usize = wire::DATA_OVERHEAD_BYTES + wire::INNER_FAST_HEADER_BYTES;
@@ -75,15 +77,18 @@ mod udp {
         config.reliable.delayed_ack_us = 0;
         config.reliable.max_rto_us = 100_000;
         let psk = UdpPsk::new([7; 32]);
+        let kp = UdpServerKeypair::from_secret_bytes([8; 32]);
+        let pk = kp.public_key();
         let mut now = Timestamp::ZERO;
         let mut tx = UdpServerCore::new(
+            kp,
             psk.clone(),
             [4; 32],
             SequentialAuthHook::default(),
             config.clone(),
             now,
         );
-        let mut rx = UdpClientCore::new(SERVER, psk, [3; 24], vec![1], config, now).unwrap();
+        let mut rx = UdpClientCore::new(SERVER, pk, psk, [3; 32], vec![1], config, now).unwrap();
         let (mut se, mut ce) = (vec![], vec![]);
         for _ in 0..8 {
             now = now.saturating_add_micros(1000);

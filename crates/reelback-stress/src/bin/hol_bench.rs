@@ -16,7 +16,7 @@ use reelback_core::{
     DisconnectReason, Lane, OutboundMessage, PollBudget, SequentialAuthHook, SessionId, Timestamp,
     TransportDriver, TransportEvent,
 };
-use reelback_udp::{UdpClientDriver, UdpConfig, UdpPsk, UdpServerDriver};
+use reelback_udp::{UdpClientDriver, UdpConfig, UdpPsk, UdpServerDriver, UdpServerKeypair};
 use reelback_webtransport_native::{
     ClientTlsConfig, SelfSignedIdentity, WebTransportClientDriver, WebTransportConfig,
     WebTransportServerDriver,
@@ -27,6 +27,7 @@ const FAST_PACKETS: usize = 120; // 2 seconds at 60 Hz
 const BULK_PAYLOAD_BYTES: usize = 256 * 1024;
 const BULK_BURST_TICKS: [usize; 2] = [20, 70];
 const SHARED_PSK: [u8; 32] = [0x55u8; 32];
+const BENCH_SERVER_KEY: [u8; 32] = [0x56u8; 32];
 
 struct HolStats {
     name: &'static str,
@@ -253,6 +254,7 @@ fn run_server_process(bind_ip: IpAddr, rt: &tokio::runtime::Runtime) {
 
     let mut udp_srv = UdpServerDriver::bind(
         SocketAddr::new(bind_ip, 0),
+        UdpServerKeypair::from_secret_bytes(BENCH_SERVER_KEY),
         UdpPsk::new(SHARED_PSK),
         SequentialAuthHook::default(),
         udp_config(),
@@ -362,6 +364,7 @@ fn run_client_process(
     {
         let mut cli = UdpClientDriver::connect(
             SocketAddr::new(server_ip, udp_port),
+            UdpServerKeypair::from_secret_bytes(BENCH_SERVER_KEY).public_key(),
             UdpPsk::new(SHARED_PSK),
             b"hol-udp".to_vec(),
             udp_config(),
@@ -429,6 +432,7 @@ fn main() {
 
     let mut udp_srv = UdpServerDriver::bind(
         SocketAddr::new(ip, 0),
+        UdpServerKeypair::from_secret_bytes(BENCH_SERVER_KEY),
         UdpPsk::new(SHARED_PSK),
         SequentialAuthHook::default(),
         udp_config(),
