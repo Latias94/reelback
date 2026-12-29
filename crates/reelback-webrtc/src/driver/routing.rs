@@ -107,6 +107,18 @@ impl WebRtcEngine {
         out.extend(self.outbound_datagrams.drain(..).map(|d| d.packet));
     }
 
+    pub(in crate::driver) fn pump_udp_sockets(
+        &mut self,
+        sockets: &[&UdpSocket],
+        now: Timestamp,
+    ) -> Result<(), WebRtcError> {
+        let mut result = Ok(());
+        for socket in sockets {
+            result = result.and(self.pump_udp_socket(socket, now));
+        }
+        result
+    }
+
     pub(in crate::driver) fn pump_udp_socket(
         &mut self,
         socket: &UdpSocket,
@@ -145,22 +157,31 @@ impl WebRtcEngine {
         result?;
 
         self.flush(now);
-        self.pump_sends(|dgram| socket.send_to(&dgram.payload, dgram.destination))
+        self.pump_sends(Some(local), |dgram| {
+            socket.send_to(&dgram.payload, dgram.destination)
+        })
     }
 
     pub(super) fn pump_sends(
         &mut self,
+        local: Option<SocketAddr>,
         mut send: impl FnMut(&WebRtcDatagram) -> io::Result<usize>,
     ) -> Result<(), WebRtcError> {
         let mut result = Ok(());
-        for _ in 0..MAX_UDP_PUMP_PACKETS {
-            let Some(dgram) = self.outbound_datagrams.front() else {
-                break;
-            };
-            let dgram = &dgram.packet;
+        let mut index = 0;
+        let mut sent = 0;
+        while sent < MAX_UDP_PUMP_PACKETS
+            && let Some(queued) = self.outbound_datagrams.get(index)
+        {
+            let dgram = &queued.packet;
+            if local.is_some_and(|addr| dgram.source != addr) {
+                index += 1;
+                continue;
+            }
+            sent += 1;
             match send(dgram) {
                 Ok(_) => {
-                    let _ = self.outbound_datagrams.pop_front();
+                    let _ = self.outbound_datagrams.remove(index);
                 }
                 Err(err)
                     if matches!(
@@ -172,7 +193,7 @@ impl WebRtcEngine {
                 }
                 Err(err) => {
                     let id = dgram.session;
-                    self.outbound_datagrams.pop_front();
+                    self.outbound_datagrams.remove(index);
                     if let Some(session) = self.sessions.get_mut(&id) {
                         session.application_drops = session.application_drops.saturating_add(1);
                     }

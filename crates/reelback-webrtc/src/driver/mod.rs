@@ -57,7 +57,8 @@ pub struct WebRtcConfig {
     pub preferred_bulk_chunk: usize,
     /// Total SCTP send buffer ceiling across all DataChannels (must be `>= max(max_reliable, max_unreliable) + 16`).
     pub sctp_max_buffered_amount: usize,
-    /// Maximum concurrent sessions (server capacity bound; client typically uses `1` per offer).
+    /// Maximum concurrent admitted sessions. A server may temporarily negotiate one
+    /// additional association solely to deliver a typed capacity rejection over SCTP.
     pub max_sessions: usize,
     /// Maximum time allowed for ICE + DTLS + SCTP + `AuthHook` handshake completion in microseconds.
     pub handshake_timeout_us: u64,
@@ -237,7 +238,7 @@ pub(super) enum PeerLifecycle {
     },
     Connected,
     Rejecting {
-        reason_code: u16,
+        reason: reelback_core::DisconnectReason,
         close_at: Timestamp,
     },
     Closed,
@@ -249,6 +250,8 @@ pub(super) struct DeferredAuth {
 }
 
 pub(super) struct WebRtcSession {
+    pending_decision: Option<Result<PeerId, u16>>,
+    reject_full: bool,
     local_candidates: Vec<String>,
     deferred: Option<DeferredAuth>,
     pub(super) rtc: Rtc,
@@ -286,6 +289,8 @@ impl WebRtcSession {
             rtc,
             local_candidates: vec![host],
             deferred: None,
+            pending_decision: None,
+            reject_full: false,
             next_timeout,
             pending_offer,
             capabilities,
@@ -355,10 +360,10 @@ impl WebRtcSession {
             smoothed_rtt_us: self.metrics.rtt.srtt_us(),
             jitter_us: self.metrics.rtt.jitter_us(),
             packet_loss_ppm: self.metrics.loss(),
-            estimated_bandwidth_bps: self.metrics.native_bps.or(self.metrics.acked_bps),
-            acked_bandwidth_bps: self.metrics.acked_bps,
+            estimated_bandwidth_bps: self.metrics.native_bps,
+            acked_bandwidth_bps: self.metrics.goodput.bps(),
             queue_delay_us: self.metrics.delay(),
-            max_consecutive_lost_run: 0,
+            max_consecutive_lost_run: self.metrics.longest_loss_run(),
             tx_bytes: self.tx_bytes,
             rx_bytes: self.rx_bytes,
             application_drops: self.application_drops,

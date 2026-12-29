@@ -142,6 +142,7 @@ fn core_driver_handles_handshake_zero_double_arq_and_background_tab_hard_resync(
         max_outbound_commands: 2,
         max_pending_events: 4,
         keepalive_interval_ms: 1_000,
+        write_stall_timeout_ms: 123,
         handshake_timeout_ms: 731,
         hidden_resync_threshold_us: 1_500_000,
         server_certificate_hashes: vec![[0xAB; 32]],
@@ -159,6 +160,7 @@ fn core_driver_handles_handshake_zero_double_arq_and_background_tab_hard_resync(
             url,
             bulk_streams,
             handshake_timeout_ms: 731,
+            write_stall_timeout_ms: 123,
             server_certificate_hashes,
             auth_payload,
             ..
@@ -1323,6 +1325,7 @@ fn browser_clients_track_visibility_and_worker_goodput() {
         client.notify_visibility(true, start);
         assert!(!client.take_resync_needed());
         core.push_worker_event(ws_connected(), start);
+        core.push_worker_event(WorkerEvent::PeerReceivedBytes { bytes: 0 }, start);
         for rtt_us in [16_000, 32_000] {
             core.push_worker_event(WorkerEvent::RttSample { rtt_us }, start);
         }
@@ -1349,8 +1352,14 @@ fn browser_clients_track_visibility_and_worker_goodput() {
         assert_eq!(t.smoothed_rtt_us, Some(18_000));
         assert_eq!(t.jitter_us, Some(10_000));
         assert_eq!(t.queue_delay_us, Some(2000));
-        assert_eq!(t.estimated_bandwidth_bps, Some(8000));
-        assert_eq!(t.acked_bandwidth_bps, Some(8000));
+        assert_eq!(t.estimated_bandwidth_bps, None);
+        assert_eq!(t.acked_bandwidth_bps, None);
+        core.push_worker_event(WorkerEvent::PeerReceivedBytes { bytes: 100 }, now);
+        let client: &mut dyn ClientTransport = &mut core;
+        assert_eq!(
+            client.telemetry(now).unwrap().acked_bandwidth_bps,
+            (!WS).then_some(8000)
+        );
         // Real browser pause: hide, DO NOT call poll while hidden, then return 1.5s later!
         client.notify_visibility(false, now);
         client.notify_visibility(true, now.saturating_add_micros(1_500_000));
@@ -1364,4 +1373,62 @@ fn browser_clients_track_visibility_and_worker_goodput() {
     exercise(
         WebSocketWebCore::connect("wss://example.test".into(), vec![], Default::default()).unwrap(),
     );
+}
+
+#[test]
+fn stalled_bulk_leaves_interactive_credits() {
+    let mut core = WebTransportWebCore::connect(
+        "https://example.test".into(),
+        vec![],
+        WebTransportWebConfig {
+            max_outbound_commands: 4,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let now = Timestamp::ZERO;
+    core.push_worker_event(ws_connected(), now);
+    core.try_send(OutboundMessage::reliable_bulk(vec![1]), now)
+        .unwrap();
+    assert_eq!(
+        core.try_send(OutboundMessage::reliable_bulk(vec![1]), now)
+            .unwrap_err()
+            .error,
+        SendError::WouldBlock
+    );
+    for msg in [
+        OutboundMessage::fast_input(vec![1], None),
+        OutboundMessage::reliable_ordered(vec![1]),
+        OutboundMessage::reliable_gameplay(vec![1]),
+    ] {
+        core.try_send(msg, now).unwrap();
+    }
+}
+
+#[test]
+fn hidden_host_ingress_loss_requires_resync_even_before_the_time_threshold() {
+    let mut core = WebTransportWebCore::connect(
+        "https://example.test".into(),
+        vec![],
+        WebTransportWebConfig {
+            max_pending_events: 2,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let now = Timestamp::ZERO;
+    core.push_worker_event(ws_connected(), now);
+    core.notify_visibility(false, now);
+    for n in 0..3 {
+        core.push_worker_event(
+            WorkerEvent::Message {
+                lane: Lane::UnreliableFast,
+                payload: vec![n],
+            },
+            now,
+        );
+    }
+    core.notify_visibility(true, now.saturating_add_micros(1));
+    assert!(core.take_resync_needed());
+    assert!(!core.take_resync_needed());
 }

@@ -147,7 +147,7 @@ impl<const WS: bool> BrowserDriver<WS> {
 
         let core_err = Rc::clone(&core);
         let on_error = Closure::wrap(Box::new(move |_ev: JsValue| {
-            core_err.borrow_mut().push_worker_event(
+            core_err.borrow_mut().process_worker_event(
                 WorkerEvent::Disconnected {
                     reason: DisconnectReason::TransportFault(20),
                 },
@@ -158,7 +158,7 @@ impl<const WS: bool> BrowserDriver<WS> {
 
         let core_merr = Rc::clone(&core);
         let on_message_error = Closure::wrap(Box::new(move |_ev: MessageEvent| {
-            core_merr.borrow_mut().push_worker_event(
+            core_merr.borrow_mut().process_worker_event(
                 WorkerEvent::Disconnected {
                     reason: DisconnectReason::TransportFault(21),
                 },
@@ -411,6 +411,7 @@ fn post_worker_command(
             if let WorkerCommand::Connect {
                 bulk_streams,
                 keepalive_interval_ms,
+                write_stall_timeout_ms,
                 server_certificate_hashes,
                 ..
             } = cmd
@@ -424,6 +425,11 @@ fn post_worker_command(
                     &obj,
                     "keepaliveIntervalMs",
                     &JsValue::from_f64(f64::from(*keepalive_interval_ms)),
+                )?;
+                set_prop(
+                    &obj,
+                    "writeStallTimeoutMs",
+                    &JsValue::from_f64(f64::from(*write_stall_timeout_ms)),
                 )?;
                 let hashes_arr = Array::new();
                 for h in server_certificate_hashes {
@@ -534,6 +540,9 @@ fn parse_worker_event(data: &JsValue) -> Option<WorkerEvent> {
         "payload_limits_changed" => Some(WorkerEvent::PayloadLimitsChanged {
             max_unreliable_payload: get_u64(data, "maxUnreliable")? as usize,
         }),
+        "rx_bytes_ack" => Some(WorkerEvent::PeerReceivedBytes {
+            bytes: u64::try_from(Reflect::get(data, &JsValue::from_str("bytes")).ok()?).ok()?,
+        }),
         "tx_ack" => Some(WorkerEvent::TxAck {
             lane: parse_lane(get_u64(data, "lane")?)?,
             bytes: get_u64(data, "bytes")? as usize,
@@ -550,6 +559,7 @@ fn parse_worker_event(data: &JsValue) -> Option<WorkerEvent> {
             let sub = get_str(data, "kind").unwrap_or_default();
             let code = get_u64(data, "code").unwrap_or(0) as u16;
             let reason = match sub.as_str() {
+                "server_full" => DisconnectReason::ServerFull,
                 "auth_rejected" => DisconnectReason::AuthRejected(code),
                 "timed_out" => DisconnectReason::TimedOut,
                 "local_close" => DisconnectReason::LocalClose(code),

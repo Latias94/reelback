@@ -50,7 +50,7 @@ pub use driver::{
 };
 pub use protocol::{
     GNS_PROTOCOL_VERSION, HandshakeRequest, HandshakeResponse, MAX_STEAM_TICKET_BYTES,
-    ProtocolError,
+    ProtocolError, TAG_HANDSHAKE_REJECT,
 };
 pub use steamworks_bridge::SteamworksGnsBackend;
 

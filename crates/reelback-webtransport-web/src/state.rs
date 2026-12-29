@@ -7,9 +7,9 @@ use alloc::vec::Vec;
 use core::fmt;
 
 use reelback_core::{
-    BoundedEventQueue, BulkCapability, DisconnectReason, InboundMessage, Lane, LaneTelemetry,
-    OutboundMessage, OutboundSendDisposition, PayloadLimits, PollBudget, PollOutcome,
-    RejectedMessage, ReliabilityOwner, RttEstimator, SendError, SessionId, Timestamp,
+    BoundedEventQueue, BulkCapability, DisconnectReason, GoodputEstimator, InboundMessage, Lane,
+    LaneTelemetry, OutboundMessage, OutboundSendDisposition, PayloadLimits, PollBudget,
+    PollOutcome, RejectedMessage, ReliabilityOwner, RttEstimator, SendError, SessionId, Timestamp,
     TransportCapabilities, TransportEvent, TransportTelemetry, UnreliableCapability,
     validate_outbound_send,
 };
@@ -41,7 +41,7 @@ pub struct WebTransportWebConfig {
     pub bulk_stream_pool_size: u8,
     /// Maximum single reliable message size in bytes (default `256 KiB`).
     pub max_reliable_message: usize,
-    /// Preferred bulk chunk size separating priority slot `0` from round-robin slots `1..N`.
+    /// Preferred size for application-level bulk chunks in bytes.
     pub preferred_bulk_chunk: usize,
     /// Maximum concurrent in-flight outbound sends before `try_send` returns `WouldBlock`.
     pub max_outbound_commands: usize,
@@ -50,6 +50,8 @@ pub struct WebTransportWebConfig {
     pub max_pending_events: usize,
     /// Worker-side QUIC keepalive datagram interval in milliseconds (runs independent of rAF).
     pub keepalive_interval_ms: u32,
+    /// Reliable stream write-progress timeout in milliseconds.
+    pub write_stall_timeout_ms: u32,
     /// Cumulative deadline for establishing all streams, in milliseconds.
     pub handshake_timeout_ms: u32,
     /// Minimum hidden-tab duration in microseconds before foreground return triggers `HardResync`
@@ -68,6 +70,7 @@ impl Default for WebTransportWebConfig {
             max_outbound_commands: 512,
             max_pending_events: 4096,
             keepalive_interval_ms: 2_000,
+            write_stall_timeout_ms: 5000,
             handshake_timeout_ms: 10_000,
             hidden_resync_threshold_us: 1_500_000,
             server_certificate_hashes: Vec::new(),
@@ -78,6 +81,11 @@ impl Default for WebTransportWebConfig {
 impl WebTransportWebConfig {
     /// Validates configuration parameters.
     pub fn validate(&self) -> Result<(), WebTransportWebError> {
+        if !(1..=i32::MAX as u32).contains(&self.write_stall_timeout_ms) {
+            return Err(WebTransportWebError::InvalidConfig(
+                "invalid WT write stall timeout",
+            ));
+        }
         if self.handshake_timeout_ms == 0 || self.handshake_timeout_ms > i32::MAX as u32 {
             return Err(WebTransportWebError::InvalidConfig(
                 "invalid WT handshake timeout",
@@ -328,6 +336,8 @@ pub enum WorkerCommand {
         preferred_bulk_chunk: usize,
         /// Worker-side keepalive ping interval in milliseconds.
         keepalive_interval_ms: u32,
+        /// Reliable stream write-progress timeout in milliseconds.
+        write_stall_timeout_ms: u32,
         /// Overall handshake deadline.
         handshake_timeout_ms: u32,
         /// Initial reliable RX credit window preventing Worker -> main-thread OOM.
@@ -405,6 +415,11 @@ pub enum WorkerEvent {
         /// Raw payload bytes.
         payload: Vec<u8>,
     },
+    /// Peer-reported WT payload watermark, independent of Worker write completion.
+    PeerReceivedBytes {
+        /// Cumulative payload bytes received by the peer.
+        bytes: u64,
+    },
     /// Updated keepalive datagram RTT sample in microseconds.
     RttSample {
         /// Measured round-trip time in microseconds.
@@ -445,52 +460,6 @@ enum SessionLifecycle {
     Closed,
 }
 
-// Two consecutive buckets bound the history independently of polling frequency.
-// TxAck confirms worker delivery only. Browsers expose no per-message remote ACK here.
-#[derive(Default)]
-struct Goodput {
-    start: Option<Timestamp>,
-    previous: Option<(Timestamp, u64, u64)>,
-    sent: u64,
-    delivered: u64,
-}
-impl Goodput {
-    fn advance(&mut self, now: Timestamp) {
-        let start = *self.start.get_or_insert(now);
-        if now.saturating_sub(start) >= 1_000_000 {
-            self.previous = Some((start, self.sent, self.delivered));
-            self.start = Some(now);
-            self.sent = 0;
-            self.delivered = 0;
-        }
-    }
-    fn rates(&self, now: Timestamp) -> (Option<u64>, Option<u64>) {
-        let Some(start) = self.start else {
-            return (None, None);
-        };
-        let (base, sent, delivered) = self
-            .previous
-            .filter(|(t, _, _)| now.saturating_sub(*t) < 2_000_000)
-            .unwrap_or((start, 0, 0));
-        let elapsed = now.saturating_sub(base);
-        let rate = |bytes: u64| {
-            if elapsed == 0 || bytes == 0 {
-                return None;
-            }
-            let bps = u128::from(bytes) * 8_000_000 / u128::from(elapsed);
-            Some(if elapsed >= 2_000_000 {
-                0
-            } else {
-                u64::try_from(bps).unwrap_or(u64::MAX)
-            })
-        };
-        (
-            rate(self.sent.saturating_add(sent)),
-            rate(self.delivered.saturating_add(delivered)),
-        )
-    }
-}
-
 /// Browser WebTransport state machine with a fixed bulk stream pool.
 pub type WebTransportWebCore = BrowserCore<false>;
 /// Browser WebSocket state machine with a single ordered stream.
@@ -511,7 +480,7 @@ pub struct BrowserCore<const WS: bool> {
     visibility: VisibilityResilienceController,
     rtt: RttEstimator,
     min_rtt_us: Option<u64>,
-    goodput: Goodput,
+    goodput: GoodputEstimator,
     host_now: Option<Timestamp>,
     client_events: Vec<TransportEvent>,
     tx_bytes: u64,
@@ -553,6 +522,7 @@ impl WebTransportWebCore {
             bulk_streams: clamped_pool,
             max_reliable_message: config.max_reliable_message,
             preferred_bulk_chunk: config.preferred_bulk_chunk,
+            write_stall_timeout_ms: config.write_stall_timeout_ms,
             keepalive_interval_ms: config.keepalive_interval_ms.min(i32::MAX as u32),
             handshake_timeout_ms: config.handshake_timeout_ms,
             initial_rx_credits,
@@ -650,7 +620,7 @@ impl<const WS: bool> BrowserCore<WS> {
             pending_events: BoundedEventQueue::new(max_pending_events, max_pending_events, 2),
             rtt: RttEstimator::default(),
             min_rtt_us: None,
-            goodput: Goodput::default(),
+            goodput: GoodputEstimator::default(),
             host_now: None,
             client_events: Vec::new(),
             tx_bytes: 0,
@@ -669,14 +639,8 @@ impl<const WS: bool> BrowserCore<WS> {
     }
 
     fn observe_time(&mut self, now: Timestamp) {
-        if self.host_now.is_none() && self.visibility.is_hidden() {
-            self.visibility.hidden_since = Some(now);
-        }
         let now = self.host_now.map_or(now, |prior| prior.max(now));
         self.host_now = Some(now);
-        if self.lifecycle == SessionLifecycle::Connected {
-            self.goodput.advance(now);
-        }
     }
 
     pub(crate) fn notify_page_visibility(&mut self, visible: bool, now: Timestamp) {
@@ -756,7 +720,30 @@ impl<const WS: bool> BrowserCore<WS> {
             OutboundSendDisposition::Send(message)
                 if !(self.visibility.is_hidden() && message.is_replaceable()) =>
             {
-                if self.in_flight_sends >= self.max_outbound_commands {
+                // Reserve one credit per idle lane. Small windows keep one shared slot.
+                let reserved = [
+                    Lane::UnreliableFast,
+                    Lane::ReliableOrdered,
+                    Lane::ReliableOrderedGameplay,
+                    Lane::ReliableUnordered,
+                    Lane::UnreliableLatest,
+                    Lane::ReliableBulk,
+                ]
+                .into_iter()
+                .take(if self.max_outbound_commands >= Lane::COUNT {
+                    Lane::COUNT
+                } else {
+                    self.max_outbound_commands.saturating_sub(1)
+                })
+                .filter(|&lane| {
+                    lane != message.lane
+                        && self
+                            .lanes
+                            .get(lane.index())
+                            .is_some_and(|q| q.queued_messages == 0)
+                })
+                .count();
+                if self.in_flight_sends >= self.max_outbound_commands.saturating_sub(reserved) {
                     return Err(RejectedMessage {
                         message,
                         error: SendError::WouldBlock,
@@ -774,7 +761,6 @@ impl<const WS: bool> BrowserCore<WS> {
     /// Records a message handed off to the Worker (credits freed upon `WorkerEvent::TxAck`;
     /// `tx_bytes` is accumulated ONLY when `TxAck { delivered: true, .. }` confirms transmission).
     pub fn record_dispatched(&mut self, lane: Lane, bytes: usize) {
-        self.goodput.sent = self.goodput.sent.saturating_add(bytes as u64);
         self.in_flight_sends = self.in_flight_sends.saturating_add(1);
         if let Some(dst) = self.lanes.get_mut(lane.index()) {
             dst.queued_messages = dst.queued_messages.saturating_add(1);
@@ -812,9 +798,6 @@ impl<const WS: bool> BrowserCore<WS> {
                     return true;
                 }
                 self.lifecycle = SessionLifecycle::Connected;
-                if let Some(host_now) = self.host_now {
-                    self.goodput.advance(host_now);
-                }
                 let effective_max_rel = max_reliable_message.min(self.limits.max_reliable_message);
 
                 let max_unreliable_payload = if WS {
@@ -885,6 +868,15 @@ impl<const WS: bool> BrowserCore<WS> {
                         .push_latest_limits(self.session_id, self.limits);
                 }
             }
+            WorkerEvent::PeerReceivedBytes { bytes } => {
+                if !WS && self.lifecycle == SessionLifecycle::Connected {
+                    self.goodput.observe_confirmed(
+                        bytes,
+                        self.tx_bytes,
+                        self.host_now.unwrap_or(now),
+                    );
+                }
+            }
             WorkerEvent::TxAck {
                 lane,
                 bytes,
@@ -896,7 +888,6 @@ impl<const WS: bool> BrowserCore<WS> {
                     dst.queued_bytes = dst.queued_bytes.saturating_sub(bytes);
                 }
                 if delivered {
-                    self.goodput.delivered = self.goodput.delivered.saturating_add(bytes as u64);
                     self.tx_bytes = self.tx_bytes.saturating_add(bytes as u64);
                 }
             }
@@ -918,6 +909,14 @@ impl<const WS: bool> BrowserCore<WS> {
             BoundedEventQueue::new(self.max_pending_events, self.max_pending_events, 2);
     }
 
+    fn record_ingress_drop(&mut self) {
+        self.application_drops = self.application_drops.saturating_add(1);
+        // Worker callbacks can return port credits while host polling is suspended.
+        if self.visibility.is_hidden() {
+            self.visibility.mark_worker_hidden_coalesced();
+        }
+    }
+
     fn admit_message(&mut self, message: InboundMessage) -> bool {
         // Connected occupies one browser credit until delivered. Limits use none.
         let window = self
@@ -930,14 +929,14 @@ impl<const WS: bool> BrowserCore<WS> {
                 return false;
             }
             if message.lane.is_unreliable() {
-                self.application_drops = self.application_drops.saturating_add(1);
+                self.record_ingress_drop();
                 return false;
             }
         }
         match self.pending_events.push_message(message, window) {
             Ok(evicted) => {
                 if evicted.is_some() {
-                    self.application_drops = self.application_drops.saturating_add(1);
+                    self.record_ingress_drop();
                 }
                 true
             }
@@ -1054,7 +1053,6 @@ impl<const WS: bool> reelback_core::ClientTransport for BrowserCore<WS> {
             return None;
         }
         // Zero Double-ARQ: the browser handles reliability natively.
-        let (estimated_bandwidth_bps, acked_bandwidth_bps) = self.goodput.rates(now);
         Some(TransportTelemetry {
             sampled_at: now,
             smoothed_rtt_us: self.rtt.srtt_us(),
@@ -1064,8 +1062,8 @@ impl<const WS: bool> reelback_core::ClientTransport for BrowserCore<WS> {
                 .srtt_us()
                 .zip(self.min_rtt_us)
                 .map(|(rtt, min)| rtt.saturating_sub(min)),
-            estimated_bandwidth_bps,
-            acked_bandwidth_bps,
+            estimated_bandwidth_bps: None,
+            acked_bandwidth_bps: self.goodput.bps(),
             packet_loss_ppm: None,
             max_consecutive_lost_run: 0,
             tx_bytes: self.tx_bytes,
