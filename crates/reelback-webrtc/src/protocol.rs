@@ -64,7 +64,7 @@ pub enum OrderedFrame<'a> {
     HandshakeReq(HandshakeRequest),
     /// Server handshake response (only valid during client-side `Handshaking`).
     HandshakeResp(HandshakeResponse),
-    /// Application ordered payload (only valid once `Connected`).
+    /// Ordered payload. Clients defer delivery until handshake acceptance.
     AppData(&'a [u8]),
 }
 

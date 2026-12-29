@@ -27,6 +27,8 @@ const FRAME_TAG_HANDSHAKE_REQ = 0x01;
 const FRAME_TAG_HANDSHAKE_OK = 0x02;
 const FRAME_TAG_HANDSHAKE_REJECT = 0x03;
 const MAX_REJECT_BYTES = 2 + 256;
+const SERVER_FULL_CODE = 503;
+const SERVER_FULL_MARKER = "FULL:503";
 const FRAME_TAG_DATA = 0x10;
 
 const DATAGRAM_TAG_DATA = 0x20;
@@ -271,12 +273,12 @@ function createWorkerRuntime({
     closeSelf();
   }
 
-  function deferClose(kind, code, delay) {
+  function deferClose(kind, code, delay, marker) {
     if (closed || closeTimer !== null) return;
-    closeTimer = setTimeout(() => cleanupAndNotify(kind, code), delay);
+    closeTimer = setTimeout(() => cleanupAndNotify(kind, code, marker), delay);
   }
 
-  function cleanupAndNotify(kind, code) {
+  function cleanupAndNotify(kind, code, marker) {
     if (closed) return;
     closed = true;
     if (closeTimer !== null) clearTimeout(closeTimer);
@@ -292,7 +294,10 @@ function createWorkerRuntime({
     reportFastDrops();
     hiddenLatestDatagram = null;
     session?.close(kind, code);
-    postMessage({ type: "disconnected", kind, code: (code >>> 0) & 0xffff });
+    const terminal = { type: "disconnected", kind, code: (code >>> 0) & 0xffff };
+    // Forward only the canonical marker for independent validation at the Wasm boundary.
+    if (kind === "server_full") terminal.marker = marker;
+    postMessage(terminal);
   }
 
   function handleRejection(body, faultCode) {
@@ -301,12 +306,13 @@ function createWorkerRuntime({
     }
     let reason;
     try {
-      reason = new TextDecoder("utf-8", { fatal: true }).decode(body.subarray(2));
+      reason = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(body.subarray(2));
     } catch (_) {
       return cleanupAndNotify("transport_fault", faultCode);
     }
     const code = new DataView(body.buffer, body.byteOffset, 2).getUint16(0, false);
-    cleanupAndNotify(reason.startsWith("FULL:") ? "server_full" : "auth_rejected", code);
+    const full = code === SERVER_FULL_CODE && reason === SERVER_FULL_MARKER;
+    cleanupAndNotify(full ? "server_full" : "auth_rejected", code, reason);
   }
 
   function createWtSession() {
@@ -331,17 +337,57 @@ function createWorkerRuntime({
     // Reserve only after decoding one frame. Idle streams consume no credits.
     // In-flight includes slots transferred to waiters before their microtasks resume.
     let rxCreditWaiters = [];
+    let lastGranted = LANE_BULK;
+    const rxOrder = [LANE_ORDERED, LANE_GAMEPLAY, LANE_UNORDERED, LANE_BULK];
+    let orderedBlocked = false;
+    let orderedReader;
+    let transportClose;
+    let connectedAt;
+    let feedbackBusy = false;
+    let feedbackPending;
 
-    function reserveRxSlot() {
+    function publishFeedback(sample) {
+      if (feedbackBusy) {
+        feedbackPending = sample;
+        return;
+      }
+      feedbackBusy = true;
+      postMessage(sample);
+    }
+
+    // A sibling FIN can race the Ordered reader while it is parked on host credit.
+    function streamClosed(kind, code) {
+      if (closed || closeTimer !== null) return;
+      const deadline = nowMs() + 5000;
+      function check() {
+        if ((orderedBlocked || orderedReader?.availableBytes) && nowMs() < deadline) {
+          closeTimer = setTimeout(check, Math.min(25, deadline - nowMs()));
+        } else if (transportClose) {
+          cleanupAndNotify(transportClose.kind, transportClose.code);
+        } else cleanupAndNotify(kind, code);
+      }
+      closeTimer = setTimeout(check, 25);
+    }
+
+    function transportEnded(kind, code) {
+      if (orderedBlocked || orderedReader?.availableBytes) {
+        transportClose = { kind, code };
+        return streamClosed(kind, code);
+      }
+      cleanupAndNotify(kind, code);
+    }
+
+    function reserveRxSlot(lane) {
       if (closed) {
         return Promise.resolve(false);
       }
       if (rxInFlight < rxCreditLimit) {
         rxInFlight += 1;
+        lastGranted = lane;
         return Promise.resolve(true);
       }
       return new Promise((resolve) => {
-        rxCreditWaiters.push(resolve);
+        rxCreditWaiters.push({ lane, resolve });
       });
     }
 
@@ -352,14 +398,21 @@ function createWorkerRuntime({
       while (rxInFlight < rxCreditLimit && rxCreditWaiters.length) {
         // Transfer ownership synchronously, before a resumed reader can run.
         rxInFlight += 1;
-        rxCreditWaiters.shift()(true);
+        for (let i = 1; i <= rxOrder.length; i++) {
+          const lane = rxOrder[(rxOrder.indexOf(lastGranted) + i) % rxOrder.length];
+          const index = rxCreditWaiters.findIndex(w => w.lane === lane);
+          if (index < 0) continue;
+          lastGranted = lane;
+          rxCreditWaiters.splice(index, 1)[0].resolve(true);
+          break;
+        }
       }
     }
 
     function releaseAllRxWaiters() {
       const waiters = rxCreditWaiters;
       rxCreditWaiters = [];
-      for (const wake of waiters) {
+      for (const { resolve: wake } of waiters) {
         wake(false);
       }
     }
@@ -429,7 +482,7 @@ function createWorkerRuntime({
           const frame = await reader.readFrame(limit);
           if (closed) return;
           // A FIN or reset can precede the session's more specific closed notification.
-          if (!frame) return deferClose("remote_close", 0, 25);
+          if (!frame) return streamClosed("remote_close", 0);
           if (lane === LANE_ORDERED && frame.tag === FRAME_TAG_HANDSHAKE_REJECT) {
             return handleRejection(frame.body, 11);
           }
@@ -439,7 +492,10 @@ function createWorkerRuntime({
             cleanupAndNotify("transport_fault", 11);
             return;
           }
-          if (!(await reserveRxSlot()) || closed) return;
+          if (lane === LANE_ORDERED) orderedBlocked = true;
+          const granted = await reserveRxSlot(semantic);
+          if (lane === LANE_ORDERED) orderedBlocked = false;
+          if (!granted || closed) return;
           rxBytes += BigInt(frame.body.byteLength);
           // `frame.body` already owns an exact-sized ArrayBuffer; transfer directly (zero extra copy!).
           postMessage(
@@ -448,7 +504,9 @@ function createWorkerRuntime({
           );
         }
       } catch (_) {
-        deferClose("transport_fault", 12, 25);
+        streamClosed("transport_fault", 12);
+      } finally {
+        if (lane === LANE_ORDERED) orderedReader = null;
       }
     }
 
@@ -475,8 +533,7 @@ function createWorkerRuntime({
             const view = new DataView(value.buffer, value.byteOffset, 9);
             const seq = view.getBigUint64(1, true);
             if (!fastTail && datagramWriter && datagramWriter.desiredSize > 0) {
-              datagramWriter
-                .write(encodeKeepaliveDatagram(DATAGRAM_TAG_PONG, seq))
+              writeWithProgress(datagramWriter, encodeKeepaliveDatagram(DATAGRAM_TAG_PONG, seq))
                 .catch(() => {});
             }
           } else if (tag === DATAGRAM_TAG_PONG && value.byteLength === 9) {
@@ -490,11 +547,11 @@ function createWorkerRuntime({
             }
           } else if (tag === DATAGRAM_TAG_RECEIVED_BYTES && value.byteLength === 9) {
             const bytes = new DataView(value.buffer, value.byteOffset, 9).getBigUint64(1, true);
-            postMessage({ type: "rx_bytes_ack", bytes });
+            publishFeedback({ type: "rx_bytes_ack", bytes, tsUs: Math.round((nowMs() - connectedAt) * 1000) });
           }
         }
       } catch (_) {
-        deferClose("transport_fault", 13, 25);
+        streamClosed("transport_fault", 13);
       }
     }
 
@@ -518,6 +575,9 @@ function createWorkerRuntime({
         for (const stop of progress.pending) stop();
       }
       writeProgress.clear();
+      if (activeDatagram && kind === "timed_out") {
+        postMessage({ type: "tx_ack", lane: activeDatagram.lane, bytes: activeDatagram.bytes, delivered: false });
+      }
       for (const item of outboundFast.splice(0)) finishPending(item);
       if (pendingOutboundLatest) finishPending(pendingOutboundLatest);
       bulkWriters = [];
@@ -562,16 +622,18 @@ function createWorkerRuntime({
         transport = localTransport;
         localTransport.closed.then(
           (info) => {
-            if (info?.reason?.startsWith("FULL:")) return cleanupAndNotify("server_full", 503);
+            if (info?.reason === SERVER_FULL_MARKER) {
+              return cleanupAndNotify("server_full", SERVER_FULL_CODE, info.reason);
+            }
             const auth = authCloseCode(info?.reason);
             if (auth !== null) return cleanupAndNotify("auth_rejected", auth);
             const code =
               info && typeof info.closeCode === "number" && Number.isFinite(info.closeCode)
                 ? Math.max(0, Math.min(0xffff, info.closeCode >>> 0))
                 : 0;
-            cleanupAndNotify("remote_close", code);
+            transportEnded("remote_close", code);
           },
-          () => cleanupAndNotify("transport_fault", 1)
+          () => transportEnded("transport_fault", 1)
         );
         await localTransport.ready;
         if (expired()) return;
@@ -596,7 +658,7 @@ function createWorkerRuntime({
         const resp = await ordReader.readFrame(4096);
         if (expired()) return;
         if (!resp) {
-          cleanupAndNotify("timed_out", 0);
+          deferClose("timed_out", 0, 25);
           return;
         }
         if (resp.tag === FRAME_TAG_HANDSHAKE_REJECT) {
@@ -650,6 +712,8 @@ function createWorkerRuntime({
         lastMaxUnreliable = detectedUnreliable === null ? 1199 : detectedUnreliable;
 
         reportedMtu = lastMaxUnreliable;
+        connectedAt = nowMs();
+        orderedReader = ordReader;
         postMessage({
           type: "connected",
           bulkStreams: negotiatedPool,
@@ -674,17 +738,17 @@ function createWorkerRuntime({
           pingSeq += 1n;
           if (pendingPings.size >= 32) pendingPings.delete(pendingPings.keys().next().value);
           pendingPings.set(seq, nowMs());
-          datagramWriter
-            .write(encodeKeepaliveDatagram(DATAGRAM_TAG_PING, seq))
+          const epoch = fastEpoch;
+          writeWithProgress(datagramWriter, encodeKeepaliveDatagram(DATAGRAM_TAG_PING, seq))
             .then(() => {
-              if (!closed && !fastTail && datagramWriter.desiredSize > 0) {
-                return datagramWriter.write(encodeKeepaliveDatagram(DATAGRAM_TAG_RECEIVED_BYTES, rxBytes));
+              if (!closed && !fastTail && epoch === fastEpoch && datagramWriter.desiredSize > 0) {
+                return writeWithProgress(datagramWriter, encodeKeepaliveDatagram(DATAGRAM_TAG_RECEIVED_BYTES, rxBytes));
               }
             })
             .catch(() => {});
         }, keepaliveMs);
       } catch (_) {
-        cleanupAndNotify("transport_fault", 7);
+        deferClose("transport_fault", 7, 25);
       }
     }
 
@@ -692,6 +756,8 @@ function createWorkerRuntime({
     const outboundFast = [];
     let pendingOutboundLatest = null;
     let fastTail = false;
+    let fastEpoch = 0;
+    let activeDatagram;
     function finishPending(item) {
       if (item.timer != null) clearTimeout(item.timer);
       if (!closed) dropFast(item.lane, item.bytes);
@@ -716,6 +782,7 @@ function createWorkerRuntime({
     async function pumpFast() {
       if (fastTail) return;
       fastTail = true;
+      fastEpoch++;
       while (!closed && (outboundFast.length || pendingOutboundLatest)) {
         syncMaxDatagramSize();
         const item = outboundFast[0] ?? pendingOutboundLatest;
@@ -736,19 +803,21 @@ function createWorkerRuntime({
           continue;
         }
         try {
-          await datagramWriter.write(encodeDatagramData(lane, payload));
+          activeDatagram = item;
+          await writeWithProgress(datagramWriter, encodeDatagramData(lane, payload));
           if (!closed) postMessage({ type: "tx_ack", lane, bytes, delivered: true });
         } catch (_) {
           syncMaxDatagramSize();
           if (!closed) dropFast(lane, bytes);
         }
+        activeDatagram = null;
         item.resolve();
       }
       fastTail = false;
     }
 
     // Reset the stall deadline only on completion, never on enqueue behind a stuck write.
-    async function writeReliable(writer, frame) {
+    async function writeWithProgress(writer, frame) {
       let progress = writeProgress.get(writer);
       const arm = () => setTimeout(() => cleanupAndNotify("timed_out", 0), writeStallTimeoutMs);
       if (!progress) {
@@ -758,12 +827,16 @@ function createWorkerRuntime({
       let stop;
       const stopped = new Promise(resolve => { stop = resolve; });
       progress.pending.add(stop);
-      await Promise.race([writer.write(frame), stopped]);
-      progress.pending.delete(stop);
-      if (closed) return;
-      clearTimeout(progress.timer);
-      if (progress.pending.size) progress.timer = arm();
-      else writeProgress.delete(writer);
+      try {
+        await Promise.race([writer.write(frame), stopped]);
+      } finally {
+        progress.pending.delete(stop);
+        if (!closed) {
+          clearTimeout(progress.timer);
+          if (progress.pending.size) progress.timer = arm();
+          else writeProgress.delete(writer);
+        }
+      }
     }
 
     async function send(item) {
@@ -787,13 +860,13 @@ function createWorkerRuntime({
             postMessage({ type: "tx_ack", lane, bytes, delivered: false });
             return;
           }
-          await writeReliable(orderedWriter, encodeStreamFrame(FRAME_TAG_DATA, payload, maxReliable));
+          await writeWithProgress(orderedWriter, encodeStreamFrame(FRAME_TAG_DATA, payload, maxReliable));
         } else if (lane === LANE_GAMEPLAY) {
           if (!gameplayWriter) {
             postMessage({ type: "tx_ack", lane, bytes, delivered: false });
             return;
           }
-          await writeReliable(gameplayWriter, encodeStreamFrame(FRAME_TAG_DATA, payload, maxReliable));
+          await writeWithProgress(gameplayWriter, encodeStreamFrame(FRAME_TAG_DATA, payload, maxReliable));
         } else if (lane === LANE_BULK || lane === LANE_UNORDERED) {
           if (bulkWriters.length === 0) {
             postMessage({ type: "tx_ack", lane, bytes, delivered: false });
@@ -805,7 +878,7 @@ function createWorkerRuntime({
             slot = 1 + (bulkRrCursor % lowCount);
             bulkRrCursor = (bulkRrCursor + 1) >>> 0;
           }
-          await writeReliable(bulkWriters[slot], encodeStreamFrame(lane === LANE_UNORDERED ? FRAME_TAG_UNORDERED : FRAME_TAG_DATA, payload, maxReliable));
+          await writeWithProgress(bulkWriters[slot], encodeStreamFrame(lane === LANE_UNORDERED ? FRAME_TAG_UNORDERED : FRAME_TAG_DATA, payload, maxReliable));
         }
         if (!closed) postMessage({ type: "tx_ack", lane, bytes, delivered: true });
       } catch (_) {
@@ -816,6 +889,12 @@ function createWorkerRuntime({
     }
 
     function grantRxCredits(cmd) {
+      if (cmd === "feedback_ack") {
+        feedbackBusy = false;
+        if (feedbackPending) publishFeedback(feedbackPending);
+        feedbackPending = undefined;
+        return;
+      }
       if (cmd === "mtu_ack") {
         mtuInFlight = false;
         return publishMtu();
@@ -848,15 +927,16 @@ function createWorkerRuntime({
     let wsLastBufferedAmount = 0;
     let wsClosingReason = null;
     const wsPending = [];
-    const wsLanes = [LANE_ORDERED, LANE_GAMEPLAY, LANE_FAST, LANE_UNORDERED, LANE_BULK];
+    const wsLanes = [LANE_ORDERED, LANE_GAMEPLAY, LANE_FAST, LANE_UNORDERED, LANE_BULK, LANE_LATEST];
     const wsQueues = new Map(wsLanes.map(lane => [lane, []]));
     let wsCursor = 0;
     let wsQueued = 0;
 
-    function nextWsTx() {
-      while (wsQueued) {
+    function nextWsTx(writing = false) {
+      for (let i = 0; i < wsLanes.length; i++) {
         const queue = wsQueues.get(wsLanes[wsCursor]);
         wsCursor = (wsCursor + 1) % wsLanes.length;
+        if (writing && queue[0]?.lane === LANE_LATEST && socket.bufferedAmount >= wsBackpressureBytes) continue;
         if (queue.length) {
           wsQueued--;
           return queue.shift();
@@ -868,17 +948,19 @@ function createWorkerRuntime({
       if (closed || wsClosingReason) return;
       socket = null;
       wsReady = false;
-      const full = reason?.startsWith("FULL:");
+      const full = reason === SERVER_FULL_MARKER;
       if (!full && code !== 1000 && !(code >= 4000 && code <= 4999)) {
         return cleanupAndNotify("transport_fault", code === 1002 ? 15 : 1);
       }
       const auth = code === 1000 ? null : authCloseCode(reason);
       const kind = full ? "server_full" : auth === null ? "remote_close" : "auth_rejected";
-      const appCode = full ? 503 : auth ?? (code === 1000 ? 0 : code - 4000);
-      if (!wsPending.length) return cleanupAndNotify(kind, appCode);
+      const appCode = full ? SERVER_FULL_CODE : auth ?? (code === 1000 ? 0 : code - 4000);
+      const marker = full ? reason : undefined;
+      if (!wsPending.length) return cleanupAndNotify(kind, appCode, marker);
+      wsClosingReason = { kind, code: appCode, marker };
+      postMessage({ type: "ws_closing" });
       stopSocketSends();
-      wsClosingReason = { kind, code: appCode };
-      deferClose("transport_fault", 22, 5000);
+      deferClose(kind, appCode, 5000, marker);
     }
 
     function drainSocketMessages() {
@@ -893,7 +975,7 @@ function createWorkerRuntime({
         postMessage({ type: "message", lane, payload }, [payload]);
       }
       if (wsClosingReason && !wsPending.length) {
-        cleanupAndNotify(wsClosingReason.kind, wsClosingReason.code);
+        cleanupAndNotify(wsClosingReason.kind, wsClosingReason.code, wsClosingReason.marker);
       }
     }
 
@@ -904,15 +986,17 @@ function createWorkerRuntime({
         return handleRejection(frame.subarray(1), 6);
       }
       if (frame[0] !== FRAME_TAG_HANDSHAKE_OK || frame.length !== 11 ||
-          view.getUint16(1) !== WS_PROTOCOL_VERSION || !view.getUint32(3) || !view.getUint32(7)) {
+          view.getUint16(1) !== WS_PROTOCOL_VERSION || !view.getUint32(3) || !view.getUint32(7) ||
+          view.getUint32(3) > maxReliable || view.getUint32(7) > lastMaxUnreliable) {
         return cleanupAndNotify("transport_fault", 6);
       }
-      maxReliable = Math.min(maxReliable, view.getUint32(3));
+      maxReliable = view.getUint32(3);
       wsMaxReliableBufferedBytes = Math.max(wsBackpressureBytes * 4, maxReliable, 256 * 1024);
-      lastMaxUnreliable = Math.min(lastMaxUnreliable, view.getUint32(7));
+      lastMaxUnreliable = view.getUint32(7);
       clearTimeout(handshakeTimer);
       handshakeTimer = null;
       wsReady = true;
+      if (socket.bufferedAmount > 0) monitorSocketWrites();
       postMessage({ type: "connected", bulkStreams: 1, maxReliable,
         maxUnreliable: lastMaxUnreliable, preferredBulkChunk });
     }
@@ -1001,21 +1085,23 @@ function createWorkerRuntime({
       if (closed || !socket) return;
       if (socket.bufferedAmount < wsLastBufferedAmount) wsWriteDeadline = nowMs() + wsWriteStallTimeoutMs;
       while (wsQueued && socket.bufferedAmount < wsMaxReliableBufferedBytes) {
-        sendSocketFrame(nextWsTx());
-        if (closed || !socket) return;
-        wsWriteDeadline = nowMs() + wsWriteStallTimeoutMs;
+        const item = nextWsTx(true);
+        if (!item) break;
+        sendSocketFrame(item);
+        if (closed || !socket || wsTxTimer === null) return;
       }
       wsLastBufferedAmount = socket.bufferedAmount;
-      if (!wsQueued) stopSocketSends();
+      if (!wsQueued && !wsLastBufferedAmount) stopSocketSends();
       else if (nowMs() >= wsWriteDeadline) cleanupAndNotify("timed_out", 0);
     }
 
     function send({ lane, bytes, payload, deadline }) {
       if (!wsReady) return postMessage({ type: "tx_ack", lane, bytes, delivered: false });
       if (!validSocketPayload(lane, bytes)) return cleanupAndNotify("transport_fault", 15);
-      if (lane === LANE_LATEST &&
-          (wsQueued || socket.bufferedAmount >= wsBackpressureBytes)) {
-        return dropFast(lane, bytes);
+      const queue = wsQueues.get(lane);
+      if (lane === LANE_LATEST && queue.length) {
+        dropFast(lane, queue.shift().bytes);
+        wsQueued--;
       }
       // Withholding tx_ack keeps each queued frame charged against BrowserCore's send window.
       if (wsQueued >= wsTxLimit) {
@@ -1026,16 +1112,21 @@ function createWorkerRuntime({
       frame.set([FRAME_TAG_DATA, lane, Number(lane === LANE_LATEST)]);
       frame.set(payload, 3);
       const item = { lane, bytes, frame, deadline };
-      if (!wsQueued && socket.bufferedAmount < wsMaxReliableBufferedBytes) {
-        return sendSocketFrame(item);
-      }
-      if (!wsQueued) {
-        wsLastBufferedAmount = socket.bufferedAmount;
+      const immediate = wsQueued === wsQueues.get(LANE_LATEST).length &&
+        socket.bufferedAmount < wsMaxReliableBufferedBytes &&
+        (lane !== LANE_LATEST || socket.bufferedAmount < wsBackpressureBytes);
+      queue.push(item);
+      wsQueued++;
+      monitorSocketWrites();
+      if (immediate) drainSocketSends();
+    }
+
+    function monitorSocketWrites() {
+      if (wsTxTimer === null || socket.bufferedAmount < wsLastBufferedAmount) {
         wsWriteDeadline = nowMs() + wsWriteStallTimeoutMs;
       }
-      wsQueues.get(lane).push(item);
-      wsQueued++;
       if (wsTxTimer === null) wsTxTimer = setInterval(drainSocketSends, 10);
+      wsLastBufferedAmount = socket.bufferedAmount;
     }
 
     function grantRxCredits(cmd) {
@@ -1059,6 +1150,11 @@ function createWorkerRuntime({
     }
 
     function setVisibility(next) {
+      const latest = wsQueues.get(LANE_LATEST);
+      if (next && latest.length) {
+        dropFast(LANE_LATEST, latest.shift().bytes);
+        wsQueued--;
+      }
       updateVisibility(next, drainSocketMessages);
     }
 
@@ -1118,7 +1214,7 @@ function createWorkerRuntime({
       if (cmd?.type === "disconnect" && closeTimer === null) closeWorker();
       return;
     }
-    if (cmd === "mtu_ack" || cmd === "fast_ack" || cmd?.type === "rx_credit") {
+    if (cmd === "feedback_ack" || cmd === "mtu_ack" || cmd === "fast_ack" || cmd?.type === "rx_credit") {
       return session?.grantRxCredits(cmd);
     }
     switch (cmd?.type) {

@@ -1285,3 +1285,143 @@ fn candidate_sockets_preserve_source_and_use_surviving_path() {
     }
     panic!("backup candidate failed: {received:?}");
 }
+
+#[test]
+fn capacity_rejection_does_not_consume_a_freed_normal_slot() {
+    use reelback_webrtc::WebRtcError;
+    let (mut server, _first, first_id, _, now) = edge_pair(WebRtcConfig {
+        max_sessions: 1,
+        ..Default::default()
+    });
+    let new_client = |port| {
+        WebRtcClientDriver::new(
+            Default::default(),
+            SocketAddr::from(([127, 0, 0, 1], port)),
+            b"WEBRTC-OK:next".to_vec(),
+        )
+        .unwrap()
+    };
+    let mut second = new_client(35132);
+    let (_, offer) = second.create_offer(now).unwrap();
+    let _ = server.accept_offer(&offer, now).unwrap();
+    let mut third = new_client(35133);
+    let (cid, offer) = third.create_offer(now).unwrap();
+    assert!(matches!(
+        server.accept_offer(&offer, now),
+        Err(WebRtcError::SessionLimitReached)
+    ));
+    server.disconnect(first_id, DisconnectReason::LocalClose(0));
+    let (sid, answer) = server.accept_offer(&offer, now).unwrap();
+    third.accept_answer(cid, &answer, now).unwrap();
+    let mut events = vec![];
+    for tick in 0..200 {
+        pump_pair(
+            &mut server,
+            &mut third,
+            now.saturating_add_micros(tick * 10_000),
+            &mut vec![],
+            &mut events,
+        );
+        if !events.is_empty() {
+            break;
+        }
+    }
+    assert!(
+        matches!(events.as_slice(), [ClientTransportEvent::Connected { .. }]),
+        "{events:?}"
+    );
+    assert!(server.peer_id(sid).is_some());
+    assert_eq!(server.session_count(), 2);
+    server.close_all_sessions(DisconnectReason::LocalClose(7));
+    assert_eq!(server.session_count(), 0);
+    let mut se = vec![];
+    let _ = server.poll(
+        now.saturating_add_micros(3_000_000),
+        &mut se,
+        PollBudget::default(),
+    );
+    assert_eq!(se.len(), 2);
+    assert!(se.iter().all(|e| matches!(
+        e,
+        TransportEvent::Disconnected {
+            reason: DisconnectReason::LocalClose(7),
+            ..
+        }
+    )));
+}
+
+#[test]
+fn sctp_backpressure_retries_ordered_rejection_across_polls() {
+    let (mut server, mut client, sid, _, now) = edge_pair(WebRtcConfig {
+        max_reliable_message: 1024,
+        max_unreliable_payload: 1024,
+        sctp_max_buffered_amount: 1040,
+        stats_interval_ms: 0,
+        ..Default::default()
+    });
+    let now = now.saturating_add_micros(500_000);
+    pump_pair(&mut server, &mut client, now, &mut vec![], &mut vec![]);
+    server
+        .try_send(sid, OutboundMessage::reliable_ordered(vec![5; 1024]), now)
+        .unwrap();
+    server.disconnect(sid, DisconnectReason::AuthRejected(403));
+    let mut se = vec![];
+    let mut ce = vec![];
+    let _ = server.poll(now, &mut se, PollBudget::default());
+    assert!(se.is_empty());
+    let later = now.saturating_add_micros(300_000);
+    let _ = server.poll(later, &mut se, PollBudget::default());
+    assert!(se.is_empty(), "{se:?}");
+    for tick in 0..100 {
+        pump_pair(
+            &mut server,
+            &mut client,
+            later.saturating_add_micros(tick * 10_000),
+            &mut se,
+            &mut ce,
+        );
+    }
+    assert!(
+        matches!(ce.as_slice(),[ClientTransportEvent::Message{lane:Lane::ReliableOrdered,payload,..},ClientTransportEvent::Disconnected{reason:DisconnectReason::AuthRejected(403)}] if payload.as_slice()==[5;1024]),
+        "{ce:?}"
+    );
+    assert!(matches!(
+        se.as_slice(),
+        [TransportEvent::Disconnected {
+            reason: DisconnectReason::AuthRejected(403),
+            ..
+        }]
+    ));
+}
+
+#[test]
+fn zero_loss_probe_rates_and_first_idle_burst_goodput() {
+    for stats_interval_ms in [20, 49, 50, 100] {
+        let (mut server, mut client, sid, _, mut now) = edge_pair(WebRtcConfig {
+            stats_interval_ms,
+            ..Default::default()
+        });
+        client
+            .try_send(OutboundMessage::fast_input(vec![7; 100], None), now)
+            .unwrap();
+        server
+            .try_send(sid, OutboundMessage::fast_input(vec![6; 100], None), now)
+            .unwrap();
+        pump_pair(&mut server, &mut client, now, &mut vec![], &mut vec![]);
+        for _ in 0..50 {
+            now = now.saturating_add_micros(stats_interval_ms * 1000);
+            pump_pair(&mut server, &mut client, now, &mut vec![], &mut vec![]);
+        }
+        for t in [
+            client.telemetry(now).unwrap(),
+            server.telemetry(sid, now).unwrap(),
+        ] {
+            assert_eq!(t.packet_loss_ppm, Some(0), "{stats_interval_ms} ms");
+            assert_eq!(t.max_consecutive_lost_run, 0);
+            assert!(
+                t.acked_bandwidth_bps.is_some_and(|bps| bps > 0),
+                "{stats_interval_ms} ms {t:?}"
+            );
+        }
+    }
+}

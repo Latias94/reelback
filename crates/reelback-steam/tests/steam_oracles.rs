@@ -1486,7 +1486,7 @@ mod callbacks {
         }
     }
     #[test]
-    fn blocked_ticket_rejection_retries_once_and_closes_with_code() {
+    fn blocked_ticket_rejection_waits_for_acceptance_before_linger() {
         let mut server = GnsTransportDriver::new_server(
             SteamworksGnsBackend::new(Api::default()),
             GnsConfig::default(),
@@ -1506,7 +1506,61 @@ mod callbacks {
         assert!(poll(&mut server).is_empty());
         let api = server.backend_mut().api_mut();
         assert_eq!(api.attempts, 2);
-        assert_eq!(api.close, Some((403, false, 0)));
+        assert_eq!(api.close, None);
+        assert!(poll(&mut server).is_empty());
+        let api = server.backend_mut().api_mut();
+        assert_eq!(api.attempts, 3);
+        assert_eq!(api.close, None);
+        api.blocked = false;
+        assert!(poll(&mut server).is_empty());
+        let api = server.backend_mut().api_mut();
+        assert_eq!(api.attempts, 4);
+        assert_eq!(api.close, Some((403, true, 1)));
+    }
+
+    #[test]
+    fn blocked_request_allows_rejection_only_and_requires_canonical_full() {
+        use reelback_steam::protocol::{encode_handshake_ok, encode_handshake_reject};
+        for (frame, reason) in [
+            (
+                encode_handshake_reject(403, "FULL:503"),
+                DisconnectReason::AuthRejected(403),
+            ),
+            (
+                encode_handshake_reject(503, "FULL:maintenance"),
+                DisconnectReason::AuthRejected(503),
+            ),
+            (
+                encode_handshake_reject(503, "FULL:503"),
+                DisconnectReason::ServerFull,
+            ),
+            (
+                encode_handshake_ok(64, 64),
+                DisconnectReason::TransportFault(6),
+            ),
+        ] {
+            let mut client = GnsClientDriver::new(
+                SteamworksGnsBackend::new(Api::default()),
+                Default::default(),
+                vec![],
+            )
+            .unwrap();
+            let backend = client.backend_mut();
+            backend.connected(GnsConnHandle(7), false);
+            backend.api_mut().blocked = true;
+            backend.api_mut().pending.push_back((0, frame));
+            let mut events = vec![];
+            let _ = reelback_core::ClientTransport::poll_client(
+                &mut client,
+                Timestamp::ZERO,
+                &mut events,
+                PollBudget::default(),
+            );
+            assert!(
+                matches!(events.as_slice(),[reelback_core::ClientTransportEvent::Disconnected{reason:r}] if *r==reason),
+                "{events:?}"
+            );
+        }
     }
 }
 
@@ -1801,67 +1855,79 @@ fn cancelling_before_poll_closes_queued_and_late_dials_without_sending() {
 
 #[test]
 fn blocked_old_generation_fences_next_native_connection() {
-    use reelback_core::{ClientTransport, ClientTransportEvent};
-    use reelback_steam::{
-        GnsSendFlags, GnsSocketBackend,
-        protocol::{encode_data_frame, encode_handshake_ok},
-    };
-    let net = MockGnsNetwork::new();
-    let mut sb = net.create_backend();
-    let cb = net.create_backend();
-    let mut client = GnsClientDriver::new(cb.clone(), Default::default(), vec![1]).unwrap();
-    let (h, _) = net.connect(&sb, &cb, Default::default());
-    let now = Timestamp::ZERO;
-    let budget = PollBudget::default();
-    let mut events = vec![];
-    let _ = client.poll_client(now, &mut events, budget);
-    sb.send_message(
-        h,
-        0,
-        GnsSendFlags::RELIABLE,
-        &encode_handshake_ok(1000, 100),
-    )
-    .unwrap();
-    let _ = client.poll_client(now, &mut events, budget);
-    events.clear();
-    sb.send_message(
-        h,
-        0,
-        GnsSendFlags::RELIABLE,
-        &encode_data_frame(Lane::ReliableOrdered, &[7; 8], 100).unwrap(),
-    )
-    .unwrap();
-    sb.close_connection(h, 7, true);
-    let (h2, c2) = net.connect(&sb, &cb, Default::default());
-    for _ in 0..2 {
-        let _ = client.poll_client(
-            now,
-            &mut events,
-            PollBudget {
-                max_bytes: 1,
-                ..budget
-            },
+    for cancel in [false, true] {
+        use reelback_core::{ClientTransport, ClientTransportEvent};
+        use reelback_steam::{
+            GnsSendFlags, GnsSocketBackend,
+            protocol::{encode_data_frame, encode_handshake_ok},
+        };
+        let net = MockGnsNetwork::new();
+        let mut sb = net.create_backend();
+        let cb = net.create_backend();
+        let mut client = GnsClientDriver::new(cb.clone(), Default::default(), vec![1]).unwrap();
+        let (h, _) = net.connect(&sb, &cb, Default::default());
+        let now = Timestamp::ZERO;
+        let budget = PollBudget::default();
+        let mut events = vec![];
+        let _ = client.poll_client(now, &mut events, budget);
+        sb.send_message(
+            h,
+            0,
+            GnsSendFlags::RELIABLE,
+            &encode_handshake_ok(1000, 100),
+        )
+        .unwrap();
+        let _ = client.poll_client(now, &mut events, budget);
+        events.clear();
+        sb.send_message(
+            h,
+            0,
+            GnsSendFlags::RELIABLE,
+            &encode_data_frame(Lane::ReliableOrdered, &[7; 8], 100).unwrap(),
+        )
+        .unwrap();
+        sb.close_connection(h, 7, true);
+        let (h2, c2) = net.connect(&sb, &cb, Default::default());
+        for _ in 0..2 {
+            let _ = client.poll_client(
+                now,
+                &mut events,
+                PollBudget {
+                    max_bytes: 1,
+                    ..budget
+                },
+            );
+            assert!(events.is_empty());
+            assert!(cb.configured_lanes(c2).is_empty());
+        }
+        if cancel {
+            client.disconnect(DisconnectReason::LocalClose(0));
+        }
+        let _ = client.poll_client(now, &mut events, budget);
+        assert!(
+            matches!(events.as_slice(),[ClientTransportEvent::Message{payload,..},ClientTransportEvent::Disconnected{reason:DisconnectReason::RemoteClose(7)}] if *payload==[7;8])
         );
-        assert!(events.is_empty());
-        assert!(cb.configured_lanes(c2).is_empty());
+        events.clear();
+        if cancel {
+            let _ = client.poll_client(now, &mut events, budget);
+            assert!(events.is_empty());
+            assert!(cb.configured_lanes(c2).is_empty());
+            assert_eq!(cb.active_link_count(), 0);
+            continue;
+        }
+        sb.send_message(
+            h2,
+            0,
+            GnsSendFlags::RELIABLE,
+            &encode_handshake_ok(1000, 100),
+        )
+        .unwrap();
+        let _ = client.poll_client(now, &mut events, budget);
+        assert!(matches!(
+            events.as_slice(),
+            [ClientTransportEvent::Connected { .. }]
+        ));
     }
-    let _ = client.poll_client(now, &mut events, budget);
-    assert!(
-        matches!(events.as_slice(),[ClientTransportEvent::Message{payload,..},ClientTransportEvent::Disconnected{reason:DisconnectReason::RemoteClose(7)}] if *payload==[7;8])
-    );
-    events.clear();
-    sb.send_message(
-        h2,
-        0,
-        GnsSendFlags::RELIABLE,
-        &encode_handshake_ok(1000, 100),
-    )
-    .unwrap();
-    let _ = client.poll_client(now, &mut events, budget);
-    assert!(matches!(
-        events.as_slice(),
-        [ClientTransportEvent::Connected { .. }]
-    ));
 }
 
 #[test]
@@ -1879,6 +1945,15 @@ fn early_unreliable_overflow_counts_loss_and_keeps_session() {
     let now = Timestamp::ZERO;
     let mut events = vec![];
     let _ = client.poll_client(now, &mut events, PollBudget::default());
+    for i in 0..32 {
+        sb.send_message(
+            h,
+            0,
+            GnsSendFlags::RELIABLE,
+            &encode_data_frame(Lane::UnreliableLatest, &[i], 100).unwrap(),
+        )
+        .unwrap();
+    }
     for i in 0..40 {
         let lane = if i % 2 == 0 {
             Lane::UnreliableFast
@@ -1890,6 +1965,15 @@ fn early_unreliable_overflow_counts_loss_and_keeps_session() {
             0,
             GnsSendFlags::RELIABLE,
             &encode_data_frame(lane, &[i], 100).unwrap(),
+        )
+        .unwrap();
+    }
+    for i in 0..10 {
+        sb.send_message(
+            h,
+            0,
+            GnsSendFlags::RELIABLE,
+            &encode_data_frame(Lane::ReliableOrdered, &[i], 100).unwrap(),
         )
         .unwrap();
     }
@@ -1905,6 +1989,148 @@ fn early_unreliable_overflow_counts_loss_and_keeps_session() {
         events.first(),
         Some(ClientTransportEvent::Connected { .. })
     ));
-    assert_eq!(events.len(), 33);
-    assert_eq!(client.telemetry(now).unwrap().application_drops, 8);
+    let received = |target| {
+        events
+            .iter()
+            .filter_map(|e| match e {
+                ClientTransportEvent::Message { lane, payload, .. } if *lane == target => {
+                    Some(payload.as_slice().to_vec())
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(events.len(), 32);
+    assert_eq!(
+        received(Lane::UnreliableFast),
+        (0..40).step_by(2).map(|n| vec![n]).collect::<Vec<_>>()
+    );
+    assert_eq!(
+        received(Lane::ReliableOrdered),
+        (0..10).map(|n| vec![n]).collect::<Vec<_>>()
+    );
+    assert_eq!(received(Lane::UnreliableLatest), [vec![39]]);
+    assert_eq!(client.telemetry(now).unwrap().application_drops, 51);
+}
+
+#[test]
+fn rejection_retries_across_full_receiver_queue_or_expires() {
+    use reelback_core::{ClientTransport, ClientTransportEvent};
+    for reason in [
+        DisconnectReason::ServerFull,
+        DisconnectReason::AuthRejected(503),
+    ] {
+        for expire in [true, false] {
+            let net = MockGnsNetwork::new();
+            let sb = net.create_backend();
+            let cb = net.create_backend();
+            net.connect(&sb, &cb, Default::default());
+            let mut server =
+                GnsTransportDriver::new_server(sb.clone(), Default::default(), |_: &[u8]| {
+                    Ok(PeerId(1))
+                })
+                .unwrap();
+            let mut client = GnsClientDriver::new(cb, Default::default(), vec![]).unwrap();
+            let now = Timestamp::ZERO;
+            let budget = PollBudget::default();
+            let mut se = vec![];
+            let _ = client.poll_client(now, &mut vec![], budget);
+            let _ = server.poll(now, &mut se, budget);
+            let _ = client.poll_client(now, &mut vec![], budget);
+            let [TransportEvent::Connected { session, .. }] = se.as_slice() else {
+                panic!("{se:?}")
+            };
+            for i in 0..=255 {
+                server
+                    .try_send(*session, OutboundMessage::reliable_ordered(vec![i]), now)
+                    .unwrap();
+            }
+            server.disconnect(*session, reason);
+            assert!(
+                server
+                    .try_send(*session, OutboundMessage::reliable_ordered(vec![0]), now)
+                    .is_err()
+            );
+            let out = server.poll(now, &mut vec![], budget);
+            assert!(out.next_wakeup.is_some());
+            assert_eq!(sb.active_link_count(), 1);
+            if expire {
+                let _ = server.poll(Timestamp::from_millis(11000), &mut vec![], budget);
+                assert_eq!(sb.active_link_count(), 0);
+                continue;
+            }
+            let mut ce = vec![];
+            let _ = client.poll_client(now, &mut ce, budget);
+            assert_eq!(ce.len(), 256);
+            for (i, event) in ce.drain(..).enumerate() {
+                assert!(
+                    matches!(event,ClientTransportEvent::Message{payload,..} if payload.as_slice()==[i as u8])
+                );
+            }
+            let _ = server.poll(Timestamp::from_millis(5), &mut vec![], budget);
+            let _ = client.poll_client(Timestamp::from_millis(5), &mut ce, budget);
+            assert!(
+                matches!(ce.as_slice(),[ClientTransportEvent::Disconnected{reason:r}] if *r==reason),
+                "{ce:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn close_all_cancels_unpublished_and_pending_steam_sessions() {
+    use reelback_core::ClientTransport;
+    let net = MockGnsNetwork::new();
+    let sb = net.create_backend();
+    let cb = net.create_backend();
+    net.connect(&sb, &cb, Default::default());
+    net.connect(&sb, &net.create_backend(), Default::default());
+    let mut server =
+        GnsTransportDriver::new_server(sb.clone(), Default::default(), |_: &[u8]| Ok(PeerId(1)))
+            .unwrap();
+    let mut client = GnsClientDriver::new(cb, Default::default(), vec![]).unwrap();
+    let _ = client.poll_client(Timestamp::ZERO, &mut vec![], PollBudget::default());
+    let _ = server.poll(
+        Timestamp::ZERO,
+        &mut vec![],
+        PollBudget {
+            max_events: 0,
+            max_bytes: 0,
+        },
+    );
+    assert_eq!(server.session_count(), 2);
+    server.close_all_sessions(DisconnectReason::LocalClose(9));
+    assert_eq!(server.session_count(), 0);
+    assert_eq!(sb.active_link_count(), 0);
+    let mut events = vec![];
+    let _ = server.poll(Timestamp::ZERO, &mut events, PollBudget::default());
+    assert!(events.is_empty());
+}
+
+#[test]
+fn steam_rejects_oversized_handshake_ok() {
+    use reelback_core::{ClientTransport, ClientTransportEvent};
+    use reelback_steam::{GnsSendFlags, GnsSocketBackend, protocol::encode_handshake_ok};
+    for (rel, fast) in [(262145, 1200), (65536, 1201)] {
+        let net = MockGnsNetwork::new();
+        let mut sb = net.create_backend();
+        let cb = net.create_backend();
+        let (h, _) = net.connect(&sb, &cb, Default::default());
+        let mut client = GnsClientDriver::new(cb, Default::default(), vec![]).unwrap();
+        sb.send_message(
+            h,
+            0,
+            GnsSendFlags::RELIABLE,
+            &encode_handshake_ok(rel, fast),
+        )
+        .unwrap();
+        let mut events = vec![];
+        let _ = client.poll_client(Timestamp::ZERO, &mut events, PollBudget::default());
+        assert!(matches!(
+            events.as_slice(),
+            [ClientTransportEvent::Disconnected {
+                reason: DisconnectReason::TransportFault(6)
+            }]
+        ));
+    }
 }

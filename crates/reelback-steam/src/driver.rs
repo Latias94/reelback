@@ -8,11 +8,12 @@ use alloc::{
 use core::{cell::Cell, fmt};
 use reelback_core::{
     AuthHook, BoundedEventQueue, BulkCapability, ClientTransport, ClientTransportEvent,
-    DisconnectReason, EarlyFrameBuffer, InboundMessage, IngressError, Lane, LaneTelemetry,
-    OutboundMessage, OutboundSendDisposition, Payload, PayloadLimits, PeerId, PendingAuthId,
-    PendingAuthRequest, PollBudget, PollOutcome, RejectedMessage, ReliabilityOwner, SendError,
-    ServerTransport, SessionId, SessionIdAllocator, Timestamp, TransportCapabilities,
-    TransportDriver, TransportEvent, TransportTelemetry, UnreliableCapability,
+    DisconnectReason, EarlyFrameBuffer, EarlyPushOutcome, InboundMessage, IngressError, Lane,
+    LaneTelemetry, OutboundMessage, OutboundSendDisposition, Payload, PayloadLimits, PeerId,
+    PendingAuthId, PendingAuthRequest, PollBudget, PollOutcome, RejectedMessage, ReliabilityOwner,
+    SERVER_FULL_CODE, SERVER_FULL_MARKER, SendError, ServerTransport, SessionId,
+    SessionIdAllocator, Timestamp, TransportCapabilities, TransportDriver, TransportEvent,
+    TransportTelemetry, UnreliableCapability, is_server_full_handshake_reject,
     validate_outbound_send,
 };
 
@@ -278,7 +279,7 @@ struct PendingTicket {
 }
 
 fn rejection_reason(code: u16, reason: &str) -> DisconnectReason {
-    if reason.starts_with("FULL:") {
+    if is_server_full_handshake_reject(code, reason) {
         DisconnectReason::ServerFull
     } else {
         DisconnectReason::AuthRejected(code)
@@ -300,6 +301,11 @@ enum PeerLifecycle {
         pending_server_accept: Option<PendingGnsAccept>,
     },
     Connected,
+    Rejecting {
+        reason: DisconnectReason,
+        frame: Vec<u8>,
+        deadline: Option<Timestamp>,
+    },
 }
 
 struct GnsSession {
@@ -360,6 +366,7 @@ pub struct GnsTransportDriver<B: GnsSocketBackend> {
     ids: SessionIdAllocator,
     pending_events: BoundedEventQueue,
     queued_terminals: usize,
+    capacity_rejection: Option<SessionId>,
     retry_control: VecDeque<TransportEvent>,
     raw_scratch: Vec<GnsInboundFrame>,
     replay: Option<(SessionId, EarlyFrameBuffer<u16>)>,
@@ -412,6 +419,7 @@ impl<B: GnsSocketBackend> GnsTransportDriver<B> {
             ids: SessionIdAllocator::new(),
             pending_events: config.event_queue(),
             queued_terminals: 0,
+            capacity_rejection: None,
             retry_control: VecDeque::new(),
             raw_scratch: Vec::new(),
             replay: None,
@@ -445,7 +453,7 @@ impl<B: GnsSocketBackend> GnsTransportDriver<B> {
         self.sessions.get(&session).and_then(|s| s.peer_id)
     }
 
-    /// Number of currently tracked (handshaking + connected) GNS sessions.
+    /// Number of tracked GNS sessions, including any pending rejection.
     #[must_use]
     pub fn session_count(&self) -> usize {
         self.sessions.len()
@@ -532,6 +540,9 @@ impl<B: GnsSocketBackend> GnsTransportDriver<B> {
         emit_event: bool,
     ) {
         if let Some(sess) = self.sessions.remove(&sid) {
+            if self.capacity_rejection == Some(sid) {
+                self.capacity_rejection = None;
+            }
             if self.handle_to_session.get(&sess.handle) == Some(&sid) {
                 self.handle_to_session.remove(&sess.handle);
             }
@@ -548,7 +559,7 @@ impl<B: GnsSocketBackend> GnsTransportDriver<B> {
                     | DisconnectReason::RemoteClose(c)
                     | DisconnectReason::AuthRejected(c)
                     | DisconnectReason::TransportFault(c) => c,
-                    DisconnectReason::ServerFull => 503,
+                    DisconnectReason::ServerFull => SERVER_FULL_CODE,
                     DisconnectReason::TimedOut => 0,
                 };
                 if linger {
@@ -745,15 +756,19 @@ impl<B: GnsSocketBackend> GnsTransportDriver<B> {
             && (!self.pending_events.is_empty() || !self.retry_control.is_empty())
     }
 
-    fn pump_backend(&mut self, now: Timestamp) -> bool {
+    fn refill_control(&mut self) {
         while let Some(event) = self.retry_control.pop_front() {
             let terminal = matches!(event, TransportEvent::Disconnected { .. });
             if let Err((_, event)) = self.pending_events.push(event) {
                 self.retry_control.push_front(event);
-                return true;
+                break;
             }
             self.queued_terminals += usize::from(terminal);
         }
+    }
+
+    fn pump_backend(&mut self, now: Timestamp) -> bool {
+        self.refill_control();
         for _ in 0..self.config.max_pending_events {
             if let Some((sid, frames)) = &mut self.replay {
                 if frames.is_empty() {
@@ -796,16 +811,17 @@ impl<B: GnsSocketBackend> GnsTransportDriver<B> {
                         self.backend.close_connection(handle, 8, false);
                         continue;
                     }
-                    if self.sessions.len() >= self.config.max_sessions
-                        || self.queued_terminals >= self.config.max_pending_events
-                    {
-                        if is_server {
-                            self.send_rejection(handle, 503, "FULL:503");
-                            self.backend.flush_connection(handle);
-                            self.backend.close_connection(handle, 503, true);
-                        } else {
-                            self.backend.close_connection(handle, 8, false);
-                        }
+                    let normal =
+                        self.sessions.len() - usize::from(self.capacity_rejection.is_some());
+                    let full = normal >= self.config.max_sessions
+                        || self.queued_terminals >= self.config.max_pending_events;
+                    // One additional association can hold a blocked capacity rejection.
+                    if full && (!is_server || self.capacity_rejection.is_some()) {
+                        self.backend.close_connection(
+                            handle,
+                            if is_server { SERVER_FULL_CODE } else { 8 },
+                            false,
+                        );
                         continue;
                     }
                     if self.backend.configure_lanes(handle, &LANES).is_err() {
@@ -857,7 +873,10 @@ impl<B: GnsSocketBackend> GnsTransportDriver<B> {
                     );
                     self.handle_to_session.insert(handle, sid);
 
-                    if !inbound {
+                    if full {
+                        self.capacity_rejection = Some(sid);
+                        self.disconnect(sid, DisconnectReason::ServerFull);
+                    } else if !inbound {
                         self.try_send_client_handshake(sid);
                     }
                 }
@@ -869,6 +888,13 @@ impl<B: GnsSocketBackend> GnsTransportDriver<B> {
                     let Some(&sid) = self.handle_to_session.get(&handle) else {
                         continue;
                     };
+                    if self
+                        .sessions
+                        .get(&sid)
+                        .is_some_and(|s| matches!(s.lifecycle, PeerLifecycle::Rejecting { .. }))
+                    {
+                        continue;
+                    }
                     let is_connected = self
                         .sessions
                         .get(&sid)
@@ -912,27 +938,31 @@ impl<B: GnsSocketBackend> GnsTransportDriver<B> {
                         && ((1..=3).contains(&gns_lane)
                             || (gns_lane == 0 && payload.first() == Some(&WIRE_TAG_DATA)));
                     if is_early_client_data {
-                        let unreliable = gns_lane == 0
-                            && payload
-                                .get(1)
-                                .and_then(|&b| Lane::from_u8(b))
-                                .is_some_and(Lane::is_unreliable);
+                        let semantic = payload
+                            .get(1)
+                            .and_then(|&b| Lane::from_u8(b))
+                            .filter(|&lane| route(lane).0 == gns_lane)
+                            .unwrap_or(Lane::ReliableOrdered);
                         if let Some(sess) = self.sessions.get_mut(&sid)
                             && let PeerLifecycle::Handshaking { early_frames, .. } =
                                 &mut sess.lifecycle
-                            && early_frames.push(gns_lane, payload).is_err()
                         {
-                            if unreliable {
-                                self.record_drop(sid);
-                                continue;
+                            let before = early_frames.len();
+                            match early_frames.push_semantic(gns_lane, semantic, payload) {
+                                Ok(EarlyPushOutcome::Buffered) => {}
+                                Ok(_) => {
+                                    sess.application_drops = sess
+                                        .application_drops
+                                        .saturating_add((before + 1 - early_frames.len()) as u64)
+                                }
+                                Err(_) => self.teardown_session(
+                                    sid,
+                                    DisconnectReason::TransportFault(11),
+                                    true,
+                                    false,
+                                    true,
+                                ),
                             }
-                            self.teardown_session(
-                                sid,
-                                DisconnectReason::TransportFault(11),
-                                true,
-                                false,
-                                true,
-                            );
                         }
                         continue;
                     }
@@ -1002,7 +1032,7 @@ impl<B: GnsSocketBackend> GnsTransportDriver<B> {
 
             if let Role::Server(hook) = &mut self.role {
                 let decision = hook.authenticate(&req.auth_payload);
-                self.resolve_ticket(sid, handle, neg_rel, neg_unrel, decision);
+                self.resolve_ticket(sid, neg_rel, neg_unrel, decision);
             } else if let Some(sess) = self.sessions.get_mut(&sid) {
                 sess.pending_ticket = Some(PendingTicket {
                     payload: Some(req.auth_payload.into()),
@@ -1020,43 +1050,20 @@ impl<B: GnsSocketBackend> GnsTransportDriver<B> {
                     }
                 )
             });
-            if !sent && self.backend.close_pending(handle) {
-                // A terminal ticket rejection can precede the first host poll. Accept
-                // only the rejection, never an unsolicited successful handshake.
-                if let Ok(HandshakeResponse::Rejected {
-                    reason_code,
-                    reason,
-                }) = decode_handshake_response(payload)
-                {
-                    self.teardown_session(
-                        sid,
-                        rejection_reason(reason_code, &reason),
-                        true,
-                        false,
-                        true,
-                    );
-                }
-                return;
-            }
-            if !sent {
-                self.teardown_session(sid, DisconnectReason::TransportFault(6), true, false, true);
-                return;
-            }
             match decode_handshake_response(payload) {
                 Ok(HandshakeResponse::Accepted {
                     max_reliable_message,
                     max_unreliable_payload,
                     ..
                 }) => {
-                    let neg_rel = self
-                        .config
-                        .max_reliable_message
-                        .min(max_reliable_message as usize);
-                    let neg_unrel = self
-                        .config
-                        .max_unreliable_payload
-                        .min(max_unreliable_payload as usize);
-                    if neg_rel == 0 || neg_unrel == 0 {
+                    let neg_rel = max_reliable_message as usize;
+                    let neg_unrel = max_unreliable_payload as usize;
+                    if !sent
+                        || neg_rel == 0
+                        || neg_unrel == 0
+                        || neg_rel > self.config.max_reliable_message
+                        || neg_unrel > self.config.max_unreliable_payload
+                    {
                         self.teardown_session(
                             sid,
                             DisconnectReason::TransportFault(6),
@@ -1112,24 +1119,40 @@ impl<B: GnsSocketBackend> GnsTransportDriver<B> {
             }
         }
     }
-    fn send_rejection(&mut self, handle: GnsConnHandle, code: u16, reason: &str) -> bool {
-        let frame = encode_handshake_reject(code, reason);
-        let send = |backend: &mut B| {
-            backend.send_message(handle, 0, GnsSendFlags::RELIABLE_NO_NAGLE, &frame)
+    fn drive_rejection(&mut self, sid: SessionId, now: Option<Timestamp>) {
+        let Some(sess) = self.sessions.get_mut(&sid) else {
+            return;
         };
-        match send(&mut self.backend) {
-            Err(GnsSendError::BufferFull) => {
-                self.backend.flush_connection(handle);
-                send(&mut self.backend).is_ok()
-            }
-            result => result.is_ok(),
+        let PeerLifecycle::Rejecting {
+            reason,
+            frame,
+            deadline,
+        } = &mut sess.lifecycle
+        else {
+            return;
+        };
+        let reason = *reason;
+        if let Some(now) = now
+            && now
+                >= *deadline.get_or_insert_with(|| {
+                    now.saturating_add_micros(self.config.handshake_timeout_us)
+                })
+        {
+            self.teardown_session(sid, reason, true, false, true);
+            return;
+        }
+        match self
+            .backend
+            .send_message(sess.handle, 0, GnsSendFlags::RELIABLE_NO_NAGLE, frame)
+        {
+            Err(GnsSendError::BufferFull) => self.backend.flush_connection(sess.handle),
+            result => self.teardown_session(sid, reason, true, result.is_ok(), true),
         }
     }
 
     fn resolve_ticket(
         &mut self,
         sid: SessionId,
-        handle: GnsConnHandle,
         neg_rel: usize,
         neg_unrel: usize,
         decision: Result<PeerId, u16>,
@@ -1156,8 +1179,7 @@ impl<B: GnsSocketBackend> GnsTransportDriver<B> {
                 self.try_finish_server_accept(sid);
             }
             Err(code) => {
-                let sent = self.send_rejection(handle, code, "steam ticket rejected");
-                self.teardown_session(sid, DisconnectReason::AuthRejected(code), true, sent, false);
+                self.disconnect(sid, DisconnectReason::AuthRejected(code));
             }
         }
     }
@@ -1195,8 +1217,7 @@ impl<B: GnsSocketBackend> ServerTransport for GnsTransportDriver<B> {
             .is_some_and(|t| t.payload.is_none())
             && let Some(ticket) = sess.pending_ticket.take()
         {
-            let handle = sess.handle;
-            self.resolve_ticket(sid, handle, ticket.neg_rel, ticket.neg_unrel, result);
+            self.resolve_ticket(sid, ticket.neg_rel, ticket.neg_unrel, result);
         }
     }
 }
@@ -1205,7 +1226,7 @@ impl<B: GnsSocketBackend> ServerTransport for GnsTransportDriver<B> {
 pub struct GnsClientDriver<B: GnsSocketBackend> {
     driver: GnsTransportDriver<B>,
     events: Vec<TransportEvent>,
-    cancelled: bool,
+    cancelled_pending_dial: bool,
 }
 impl<B: GnsSocketBackend> GnsClientDriver<B> {
     /// Present a Steam ticket when the dedicated backend connects.
@@ -1214,7 +1235,7 @@ impl<B: GnsSocketBackend> GnsClientDriver<B> {
         Ok(Self {
             driver: GnsTransportDriver::new_client(backend, config, auth_payload)?,
             events: Vec::new(),
-            cancelled: false,
+            cancelled_pending_dial: false,
         })
     }
     /// Access the native callback bridge.
@@ -1232,7 +1253,7 @@ impl<B: GnsSocketBackend> ClientTransport for GnsClientDriver<B> {
         events: &mut Vec<ClientTransportEvent>,
         budget: PollBudget,
     ) -> PollOutcome {
-        if self.cancelled {
+        if self.cancelled_pending_dial && !self.driver.client_busy() {
             // The host may still deliver native callbacks for a cancelled dial.
             let driver = &mut self.driver;
             driver
@@ -1281,8 +1302,8 @@ impl<B: GnsSocketBackend> ClientTransport for GnsClientDriver<B> {
     fn disconnect(&mut self, reason: DisconnectReason) {
         if let Some(sid) = self.session() {
             self.driver.disconnect(sid, reason);
-        } else if !self.driver.client_busy() {
-            self.cancelled = true;
+        } else {
+            self.cancelled_pending_dial = true;
         }
     }
 }
@@ -1326,6 +1347,7 @@ impl<B: GnsSocketBackend> TransportDriver for GnsTransportDriver<B> {
                     }
                 }
                 PeerLifecycle::Connected => 4u8,
+                PeerLifecycle::Rejecting { .. } => 5u8,
             });
             match action {
                 Some(1) => {
@@ -1334,26 +1356,44 @@ impl<B: GnsSocketBackend> TransportDriver for GnsTransportDriver<B> {
                 Some(2) => self.try_send_client_handshake(sid),
                 Some(3) => self.try_finish_server_accept(sid),
                 Some(4) => self.refresh_dynamic_mtu(sid),
+                Some(5) => self.drive_rejection(sid, Some(now)),
                 _ => {}
             }
         }
 
-        let start = events.len();
-        let drain_out = self.pending_events.drain_with_budget(budget, events);
-        for event in events.iter().skip(start) {
-            match event {
-                TransportEvent::Connected { session, .. } => {
-                    if let Some(sess) = self.sessions.get_mut(session) {
-                        sess.connected_delivered = true;
+        let mut remaining = budget;
+        let drain_out = loop {
+            let start = events.len();
+            let outcome = self.pending_events.drain_with_budget(remaining, events);
+            for event in events.iter().skip(start) {
+                remaining.max_events = remaining.max_events.saturating_sub(1);
+                remaining.max_bytes = remaining.max_bytes.saturating_sub(event.budget_bytes());
+                match event {
+                    TransportEvent::Connected { session, .. } => {
+                        if let Some(sess) = self.sessions.get_mut(session) {
+                            sess.connected_delivered = true;
+                        }
                     }
+                    TransportEvent::Disconnected { .. } => self.queued_terminals -= 1,
+                    _ => {}
                 }
-                TransportEvent::Disconnected { .. } => self.queued_terminals -= 1,
-                _ => {}
             }
-        }
-
+            let waiting = self.retry_control.len();
+            self.refill_control();
+            if remaining.max_events == 0 || self.retry_control.len() == waiting {
+                break outcome;
+            }
+        };
         let mut next_wakeup: Option<Timestamp> = None;
         for sess in self.sessions.values() {
+            if let PeerLifecycle::Rejecting {
+                deadline: Some(end),
+                ..
+            } = sess.lifecycle
+            {
+                let retry = end.min(now.saturating_add_micros(HANDSHAKE_RETRY_WAKEUP_US));
+                next_wakeup = Some(next_wakeup.map_or(retry, |old| old.min(retry)));
+            }
             if let PeerLifecycle::Handshaking {
                 created_at,
                 client_handshake_sent,
@@ -1383,7 +1423,10 @@ impl<B: GnsSocketBackend> TransportDriver for GnsTransportDriver<B> {
 
         PollOutcome {
             next_wakeup,
-            has_pending_work: drain_out.has_pending_work || backend_had_more,
+            has_pending_work: drain_out.has_pending_work
+                || backend_had_more
+                || !self.retry_control.is_empty()
+                || !self.pending_events.is_empty(),
             ..drain_out
         }
     }
@@ -1533,20 +1576,43 @@ impl<B: GnsSocketBackend> TransportDriver for GnsTransportDriver<B> {
     }
 
     fn disconnect(&mut self, session: SessionId, reason: DisconnectReason) {
-        if !matches!(self.role, Role::Client)
-            && let Some(handle) = self.sessions.get(&session).map(|s| s.handle)
-        {
-            match reason {
-                DisconnectReason::ServerFull => {
-                    self.send_rejection(handle, 503, "FULL:503");
-                }
-                DisconnectReason::AuthRejected(code) => {
-                    self.send_rejection(handle, code, "steam ticket rejected");
-                }
-                _ => {}
-            }
+        let Some(sess) = self.sessions.get_mut(&session) else {
+            return;
+        };
+        if matches!(sess.lifecycle, PeerLifecycle::Rejecting { .. }) {
+            return;
         }
-        self.teardown_session(session, reason, true, true, true);
+        let rejection = match reason {
+            DisconnectReason::ServerFull => Some((SERVER_FULL_CODE, SERVER_FULL_MARKER)),
+            DisconnectReason::AuthRejected(code) => Some((code, "steam ticket rejected")),
+            _ => None,
+        };
+        if !matches!(self.role, Role::Client)
+            && let Some((code, marker)) = rejection
+        {
+            let unpublished =
+                !sess.connected_delivered && matches!(sess.lifecycle, PeerLifecycle::Connected);
+            sess.pending_ticket = None;
+            sess.peer_id = None;
+            sess.lifecycle = PeerLifecycle::Rejecting {
+                reason,
+                frame: encode_handshake_reject(code, marker),
+                deadline: None,
+            };
+            if unpublished {
+                self.cancel_unpublished(session);
+            }
+            self.drive_rejection(session, None);
+        } else {
+            self.teardown_session(session, reason, true, true, true);
+        }
+    }
+
+    fn close_all_sessions(&mut self, reason: DisconnectReason) {
+        let sessions: Vec<_> = self.sessions.keys().copied().collect();
+        for sid in sessions {
+            self.disconnect(sid, reason);
+        }
     }
 }
 
@@ -1569,11 +1635,38 @@ mod tests {
         }
         assert_eq!(driver.retry_control.len(), 2);
         let mut events = Vec::new();
-        for _ in 0..3 {
-            let _ = driver.poll(Timestamp::ZERO, &mut events, PollBudget::default());
+        for i in 0..3 {
+            let out = driver.poll(
+                Timestamp::ZERO,
+                &mut events,
+                PollBudget {
+                    max_events: 1,
+                    max_bytes: 1,
+                },
+            );
+            assert_eq!(events.len(), i + 1);
+            assert_eq!(out.has_pending_work, i < 2);
         }
         assert!(events.iter().map(|e| e.session_id().index).eq(1..=3));
         assert_eq!(driver.queued_terminals, 0);
+        for n in 4..=6 {
+            driver.queue_event(TransportEvent::Disconnected {
+                session: SessionId::new(n, 1),
+                reason: DisconnectReason::TimedOut,
+            });
+        }
+        let _ = driver.poll(
+            Timestamp::ZERO,
+            &mut events,
+            PollBudget {
+                max_events: 2,
+                max_bytes: 0,
+            },
+        );
+        assert!(events.iter().map(|e| e.session_id().index).eq(1..=5));
+        let out = driver.poll(Timestamp::ZERO, &mut events, PollBudget::default());
+        assert!(!out.has_pending_work);
+        assert_eq!(events.len(), 6);
         Ok(())
     }
 

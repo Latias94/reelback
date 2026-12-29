@@ -33,7 +33,7 @@ impl WebRtcEngine {
                 return false;
             };
             if pending_accept.is_some() {
-                return self.try_finish_server_accept(session_id);
+                return self.try_finish_server_accept(session_id, now);
             }
             let Some(req) = pending_req.take() else {
                 return false;
@@ -96,7 +96,7 @@ impl WebRtcEngine {
                 {
                     *pending_accept = Some(PendingServerAccept { peer_id, limits });
                 }
-                self.try_finish_server_accept(session_id)
+                self.try_finish_server_accept(session_id, now)
             }
             Err(code) => self.reject(session_id, DisconnectReason::AuthRejected(code), now),
         }
@@ -108,34 +108,94 @@ impl WebRtcEngine {
         reason: DisconnectReason,
         now: Timestamp,
     ) -> bool {
+        self.queue_rejection(id, reason);
+        self.drive_rejection(id, now)
+    }
+
+    pub(super) fn queue_rejection(&mut self, id: SessionId, reason: DisconnectReason) {
+        let Some(sess) = self.sessions.get_mut(&id) else {
+            return;
+        };
         let frame = match reason {
-            DisconnectReason::ServerFull => encode_handshake_reject(503, "FULL:503"),
+            DisconnectReason::ServerFull => encode_handshake_reject(
+                reelback_core::SERVER_FULL_CODE,
+                reelback_core::SERVER_FULL_MARKER,
+            ),
             DisconnectReason::AuthRejected(code) => {
                 encode_handshake_reject(code, "authentication rejected")
             }
-            _ => return false,
+            _ => return,
         };
-        if let Some(sess) = self.sessions.get_mut(&id)
-            && let Some(ord) = sess.channel_id(Lane::ReliableOrdered)
-            && let Some(mut ch) = sess.rtc.channel(ord)
-            && matches!(ch.write(true, &frame), Ok(true))
-        {
-            sess.needs_drain = true;
-            if let Some(q) = sess.queues.get_mut(Lane::ReliableOrdered.index()) {
-                q.sent(frame.len());
-            }
-            sess.metrics.next_probe = None;
-            sess.lifecycle = PeerLifecycle::Rejecting {
-                reason,
-                close_at: now.saturating_add_micros(REJECT_LINGER_US),
-            };
-            return true;
+        sess.metrics.next_probe = None;
+        sess.peer_id = None;
+        sess.lifecycle = PeerLifecycle::PendingReject {
+            reason,
+            frame,
+            deadline: None,
+        };
+        if !sess.connected_delivered && sess.pending_normal != 0 {
+            sess.pending_normal = 0;
+            self.repack(self.data_capacity, Some(id), false);
         }
-        self.teardown_session(id, reason);
-        false
     }
 
-    pub(super) fn try_finish_server_accept(&mut self, session_id: SessionId) -> bool {
+    // A host disconnect has no clock. Anchor retries on the first live poll, then
+    // start the delivery linger only once SCTP actually owns the ordered frame.
+    pub(super) fn drive_rejection(&mut self, id: SessionId, now: Timestamp) -> bool {
+        let Some(sess) = self.sessions.get_mut(&id) else {
+            return false;
+        };
+        let ord = sess.channel_id(Lane::ReliableOrdered);
+        let PeerLifecycle::PendingReject {
+            reason,
+            frame,
+            deadline,
+        } = &mut sess.lifecycle
+        else {
+            return false;
+        };
+        let reason = *reason;
+        if now
+            >= *deadline
+                .get_or_insert_with(|| now.saturating_add_micros(self.config.handshake_timeout_us))
+        {
+            self.teardown_session(id, reason);
+            return false;
+        }
+        if sess.needs_drain || self.outbound_datagrams.len() >= self.config.max_outbound_datagrams {
+            return false;
+        }
+        let result = ord
+            .and_then(|ord| sess.rtc.channel(ord))
+            .map(|mut ch| ch.write(true, frame));
+        match result {
+            Some(Ok(false)) => return false,
+            Some(Ok(true)) => {}
+            _ => {
+                self.teardown_session(id, reason);
+                return false;
+            }
+        }
+        sess.needs_drain = true;
+        if let Some(q) = sess.queues.get_mut(Lane::ReliableOrdered.index()) {
+            q.sent(frame.len());
+        }
+        let close_at = now.saturating_add_micros(REJECT_LINGER_US);
+        sess.lifecycle = PeerLifecycle::Rejecting { reason, close_at };
+        // The peer must receive all preceding ordered TSNs before the rejection.
+        for queued in &mut self.outbound_datagrams {
+            if queued.packet.session == id {
+                queued.terminal_deadline = Some(close_at.saturating_add_micros(REJECT_LINGER_US));
+            }
+        }
+        true
+    }
+
+    pub(super) fn try_finish_server_accept(
+        &mut self,
+        session_id: SessionId,
+        now: Timestamp,
+    ) -> bool {
         let Some(sess) = self.sessions.get_mut(&session_id) else {
             return false;
         };
@@ -181,6 +241,7 @@ impl WebRtcEngine {
         else {
             return false;
         };
+        sess.metrics.goodput.anchor_baseline(0, 0, now);
         sess.peer_id = Some(accepted.peer_id);
         sess.limits = accepted.limits;
 
@@ -334,7 +395,11 @@ impl WebRtcEngine {
                     .max_unreliable_payload
                     .min(max_unreliable_payload as usize)
                     .min(remote_sdp_max_msg);
-                if negotiated_rel == 0 || negotiated_unrel == 0 {
+                if negotiated_rel == 0
+                    || negotiated_unrel == 0
+                    || negotiated_rel != max_reliable_message as usize
+                    || negotiated_unrel != max_unreliable_payload as usize
+                {
                     self.teardown_session(session_id, DisconnectReason::TransportFault(2));
                     return;
                 }
@@ -347,6 +412,7 @@ impl WebRtcEngine {
                     else {
                         return;
                     };
+                    sess.metrics.goodput.anchor_baseline(0, 0, now);
                     sess.limits = PayloadLimits {
                         max_unreliable_payload: negotiated_unrel,
                         max_reliable_message: negotiated_rel,
@@ -396,7 +462,7 @@ impl WebRtcEngine {
             } => {
                 self.teardown_session(
                     session_id,
-                    if reason.starts_with("FULL:") {
+                    if reelback_core::is_server_full_handshake_reject(reason_code, &reason) {
                         DisconnectReason::ServerFull
                     } else {
                         DisconnectReason::AuthRejected(reason_code)
