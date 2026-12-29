@@ -348,6 +348,9 @@ impl<H: AsyncSessionHandle> TransportDriver for AsyncDriverCore<H> {
     fn flush(&mut self, now: Timestamp) {
         self.clock.advance(now);
     }
+    fn close_all_sessions(&mut self, reason: DisconnectReason) {
+        self.stop(reason);
+    }
     fn disconnect(&mut self, id: SessionId, reason: DisconnectReason) {
         if self.opening == Some(id) {
             self.opening = None;
@@ -372,25 +375,34 @@ impl<H: AsyncSessionHandle> TransportDriver for AsyncDriverCore<H> {
         }
     }
 }
-impl<H: AsyncSessionHandle> Drop for AsyncDriverCore<H> {
-    fn drop(&mut self) {
+impl<H: AsyncSessionHandle> AsyncDriverCore<H> {
+    fn stop(&mut self, reason: DisconnectReason) {
         for session in self.sessions.values_mut().filter(|s| !s.closing) {
-            session.handle.close(DisconnectReason::LocalClose(0));
+            session.handle.close(reason);
         }
         self.rx.close();
         while let Ok((event, _)) = self.rx.try_recv() {
             if let DriverEvent::SessionReady { mut handle, .. } = event {
-                handle.close(DisconnectReason::LocalClose(0));
+                handle.close(reason);
             }
         }
-        let _ = self.shutdown.send(true);
-        for task in &self.tasks {
+        self.pending.clear();
+        self.sessions.clear();
+        self.auth = None;
+        self.shutdown.send_replace(true);
+        for task in self.tasks.drain(..) {
             task.abort();
         }
-        if self.opening.is_some()
+        if self.opening.take().is_some()
             && let Some(task) = self.client_task.take()
         {
             task.abort();
         }
+    }
+}
+
+impl<H: AsyncSessionHandle> Drop for AsyncDriverCore<H> {
+    fn drop(&mut self) {
+        self.stop(DisconnectReason::LocalClose(0));
     }
 }

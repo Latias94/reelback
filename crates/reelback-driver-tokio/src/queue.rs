@@ -8,57 +8,63 @@ use reelback_core::{
 };
 use std::sync::{
     Arc, Mutex,
-    atomic::{AtomicBool, AtomicUsize, Ordering},
+    atomic::{AtomicBool, Ordering},
 };
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc};
 
 /// RAII admission credit held until a staged event is emitted or discarded.
 pub struct InboundCredit {
     _slot: OwnedSemaphorePermit,
-    _data_slot: Option<OwnedSemaphorePermit>,
     _bytes: Option<OwnedSemaphorePermit>,
-    _global: Option<GlobalCredit>,
+    _global: Option<(OwnedSemaphorePermit, OwnedSemaphorePermit)>,
+    // Fields drop in declaration order. Wake readers only after all credits return.
+    _wake: Option<WakeReaders>,
 }
 
-// Never queue a partial acquisition on the global budget. A large waiter
-// must leave every free byte available to smaller frames on other sessions.
-struct BytePool {
-    available: AtomicUsize,
-    released: Notify,
+struct WakeReaders(Arc<Notify>);
+impl Drop for WakeReaders {
+    fn drop(&mut self) {
+        self.0.notify_waiters();
+    }
 }
 
-impl BytePool {
-    async fn acquire(self: &Arc<Self>, size: usize) -> GlobalCredit {
-        loop {
-            // notify_waiters also wakes a future created but not yet polled.
-            let released = self.released.notified();
-            if self
-                .available
-                .try_update(Ordering::Relaxed, Ordering::Relaxed, |free| {
-                    free.checked_sub(size)
-                })
-                .is_ok()
-            {
-                return GlobalCredit {
-                    pool: self.clone(),
-                    size,
-                };
-            }
-            released.await;
+struct Quota {
+    slots: Arc<Semaphore>,
+    bytes: Arc<Semaphore>,
+}
+
+impl Quota {
+    fn new(slots: usize, bytes: usize) -> Self {
+        Self {
+            slots: Arc::new(Semaphore::new(slots)),
+            bytes: Arc::new(Semaphore::new(bytes)),
         }
     }
 }
 
-struct GlobalCredit {
-    pool: Arc<BytePool>,
-    size: usize,
+struct Quotas {
+    fast: Quota,
+    latest: Quota,
+    reliable: Quota,
 }
 
-impl Drop for GlobalCredit {
-    fn drop(&mut self) {
-        self.pool.available.fetch_add(self.size, Ordering::Relaxed);
-        self.pool.released.notify_waiters();
+impl Quotas {
+    fn new(slots: usize, bytes: usize, reliable: Quota) -> Self {
+        Self {
+            fast: Quota::new(slots, bytes),
+            latest: Quota::new(slots, bytes),
+            reliable,
+        }
     }
+}
+
+struct InboundPool {
+    limits: AsyncTransportLimits,
+    global: Quotas,
+    shared_reliable: Arc<Semaphore>,
+    // Readers must never observe a tentative debit and sleep on its silent rollback.
+    admission: Mutex<()>,
+    released: Arc<Notify>,
 }
 
 /// Bounded event channel consumer.
@@ -66,19 +72,10 @@ pub type EventReceiver<H> = mpsc::Receiver<(DriverEvent<H>, InboundCredit)>;
 
 /// Producer shared by the connection tasks of one driver.
 pub struct EventSender<H> {
-    byte_limit: usize,
     tx: mpsc::Sender<(DriverEvent<H>, InboundCredit)>,
-    fast_slots: Arc<Semaphore>,
-    fast_bytes: Arc<Semaphore>,
-    latest_slots: Arc<Semaphore>,
-    latest_bytes: Arc<Semaphore>,
-    session_limit: usize,
-    session_reliable_bytes: Arc<Semaphore>,
-    reliable_bytes: Arc<BytePool>,
-    shared_reliable: Arc<Semaphore>,
-    reliable_slots: Arc<Semaphore>,
+    pool: Arc<InboundPool>,
+    session: Arc<Quotas>,
     control: Arc<Semaphore>,
-    session_slot: Arc<Semaphore>,
     /// Shared monotonic I/O clock.
     pub clock: Arc<ClockAnchor>,
 }
@@ -95,8 +92,12 @@ impl<H> ControlPermit<H> {
         if matches!(event, DriverEvent::Inbound(_)) {
             return Err(event);
         }
-        self.channel.send((event, self.credit));
-        Ok(())
+        // An owned permit can otherwise publish after Receiver::close(). The
+        // control credit guarantees a physical slot even after releasing it.
+        self.channel
+            .release()
+            .try_send((event, self.credit))
+            .map_err(|error| error.into_inner().0)
     }
 }
 
@@ -105,18 +106,9 @@ impl<H> Clone for EventSender<H> {
         Self {
             tx: self.tx.clone(),
             clock: self.clock.clone(),
-            fast_slots: self.fast_slots.clone(),
-            fast_bytes: self.fast_bytes.clone(),
-            latest_slots: self.latest_slots.clone(),
-            latest_bytes: self.latest_bytes.clone(),
-            session_limit: self.session_limit,
-            session_reliable_bytes: self.session_reliable_bytes.clone(),
-            reliable_bytes: self.reliable_bytes.clone(),
-            byte_limit: self.byte_limit,
-            shared_reliable: self.shared_reliable.clone(),
-            reliable_slots: self.reliable_slots.clone(),
+            pool: self.pool.clone(),
+            session: self.session.clone(),
             control: self.control.clone(),
-            session_slot: self.session_slot.clone(),
         }
     }
 }
@@ -143,21 +135,23 @@ impl<H> EventSender<H> {
         Ok((
             Self {
                 tx,
-                byte_limit: config.max_inbound_bytes,
-                fast_slots: Arc::new(Semaphore::new(capacity)),
-                fast_bytes: Arc::new(Semaphore::new(config.max_inbound_bytes)),
-                latest_slots: Arc::new(Semaphore::new(capacity)),
-                latest_bytes: Arc::new(Semaphore::new(config.max_inbound_bytes)),
-                session_limit,
-                session_reliable_bytes: Arc::new(Semaphore::new(session_limit)),
-                reliable_bytes: Arc::new(BytePool {
-                    available: AtomicUsize::new(config.max_inbound_bytes),
-                    released: Notify::new(),
+                pool: Arc::new(InboundPool {
+                    limits: config,
+                    global: Quotas::new(
+                        config.datagram_slots(),
+                        config.max_inbound_bytes,
+                        Quota::new(capacity + config.max_sessions, config.max_inbound_bytes),
+                    ),
+                    shared_reliable: Arc::new(Semaphore::new(capacity)),
+                    admission: Mutex::new(()),
+                    released: Arc::default(),
                 }),
-                shared_reliable: Arc::new(Semaphore::new(capacity)),
-                reliable_slots: Arc::new(Semaphore::new(capacity + config.max_sessions)),
+                session: Arc::new(Quotas::new(
+                    capacity,
+                    config.max_inbound_bytes,
+                    Quota::new(0, session_limit),
+                )),
                 control: Arc::new(Semaphore::new(config.max_sessions.max(capacity))),
-                session_slot: Arc::new(Semaphore::new(0)),
                 clock: Arc::default(),
             },
             rx,
@@ -167,12 +161,18 @@ impl<H> EventSender<H> {
     pub fn available_control(&self) -> usize {
         self.control.available_permits()
     }
-    /// Reserve one additional message slot per active session so a single blocked
-    /// session cannot occupy every slot, even with a channel capacity of one.
+    /// Allocate independent Fast and Latest shares and one reserved reliable slot.
+    /// All readers for a session must clone the same returned sender.
     pub fn for_session(&self) -> Self {
+        let limits = self.pool.limits;
+        let slots = limits.datagram_slots().div_ceil(limits.max_sessions);
+        let bytes = (limits.max_inbound_bytes / limits.max_sessions).max(limits.max_payload);
         Self {
-            session_slot: Arc::new(Semaphore::new(1)),
-            session_reliable_bytes: Arc::new(Semaphore::new(self.session_limit)),
+            session: Arc::new(Quotas::new(
+                slots,
+                bytes,
+                Quota::new(1, limits.session_byte_limit()),
+            )),
             ..self.clone()
         }
     }
@@ -194,7 +194,7 @@ impl<H> EventSender<H> {
             credit: InboundCredit {
                 _slot: slot,
                 _bytes: None,
-                _data_slot: None,
+                _wake: None,
                 _global: None,
             },
         })
@@ -235,9 +235,9 @@ impl<H> EventSender<H> {
 
     async fn send_inbound(&self, msg: InboundMessage, sheddable: bool) -> Result<(), SendError> {
         let maximum = if sheddable {
-            self.byte_limit
+            self.pool.limits.max_inbound_bytes
         } else {
-            self.session_limit
+            self.pool.limits.session_byte_limit()
         }
         .min(u32::MAX as usize);
         let actual = msg.payload.len();
@@ -245,66 +245,65 @@ impl<H> EventSender<H> {
             return Err(SendError::TooLarge { actual, maximum });
         }
         let size = actual as u32;
-        let latest = msg.lane.is_replaceable();
-        let event = DriverEvent::Inbound(msg);
-        if sheddable {
-            let (slots, bytes) = if latest {
-                (&self.latest_slots, &self.latest_bytes)
+        let global = &self.pool.global;
+        let credit = if sheddable {
+            let (local, global) = if msg.lane.is_replaceable() {
+                (&self.session.latest, &global.latest)
             } else {
-                (&self.fast_slots, &self.fast_bytes)
+                (&self.session.fast, &global.fast)
             };
-            let slot = slots
-                .clone()
-                .try_acquire_owned()
-                .map_err(|_| SendError::WouldBlock)?;
-            let bytes = bytes
-                .clone()
-                .try_acquire_many_owned(size)
-                .map_err(|_| SendError::WouldBlock)?;
-            let credit = InboundCredit {
-                _slot: slot,
-                _bytes: Some(bytes),
-                _data_slot: None,
-                _global: None,
-            };
-            return self.tx.try_send((event, credit)).map_err(|err| match err {
+            self.try_credit(local, global, size, false)
+                .ok_or(SendError::WouldBlock)?
+        } else {
+            loop {
+                // notify_waiters covers notifications between creation and first poll.
+                let released = self.pool.released.notified();
+                if let Some(credit) =
+                    self.try_credit(&self.session.reliable, &global.reliable, size, true)
+                {
+                    break credit;
+                }
+                tokio::select! {
+                    _ = self.tx.closed() => return Err(SendError::Closed),
+                    _ = released => (),
+                }
+            }
+        };
+        // The physical channel covers the sum of all class and control credits.
+        self.tx
+            .try_send((DriverEvent::Inbound(msg), credit))
+            .map_err(|err| match err {
                 mpsc::error::TrySendError::Full(_) => SendError::WouldBlock,
                 mpsc::error::TrySendError::Closed(_) => SendError::Closed,
-            });
-        }
-        let bytes = tokio::select! {
-            permit = self.session_reliable_bytes.clone().acquire_many_owned(size) => permit.map_err(|_| SendError::Closed)?,
-            _ = self.tx.closed() => return Err(SendError::Closed),
+            })
+    }
+
+    fn try_credit(
+        &self,
+        local: &Quota,
+        global: &Quota,
+        size: u32,
+        reliable: bool,
+    ) -> Option<InboundCredit> {
+        let _guard = self
+            .pool
+            .admission
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let slot = match local.slots.clone().try_acquire_owned() {
+            Ok(slot) => slot,
+            Err(_) if reliable => self.pool.shared_reliable.clone().try_acquire_owned().ok()?,
+            Err(_) => return None,
         };
-        let slot = tokio::select! {
-            biased;
-            permit = self.session_slot.clone().acquire_owned() => permit,
-            permit = self.shared_reliable.clone().acquire_owned() => permit,
-            _ = self.tx.closed() => return Err(SendError::Closed),
-        }
-        .map_err(|_| SendError::Closed)?;
-        // Even if session handles churn before the host polls, their staged credits
-        // cannot consume any of the reserved physical control capacity.
-        let data_slot = tokio::select! {
-            permit = self.reliable_slots.clone().acquire_owned() => permit.map_err(|_| SendError::Closed)?,
-            _ = self.tx.closed() => return Err(SendError::Closed),
-        };
-        let global = tokio::select! {
-            permit = self.reliable_bytes.acquire(actual) => permit,
-            _ = self.tx.closed() => return Err(SendError::Closed),
-        };
-        self.tx
-            .send((
-                event,
-                InboundCredit {
-                    _slot: slot,
-                    _bytes: Some(bytes),
-                    _data_slot: Some(data_slot),
-                    _global: Some(global),
-                },
-            ))
-            .await
-            .map_err(|_| SendError::Closed)
+        let bytes = local.bytes.clone().try_acquire_many_owned(size).ok()?;
+        let global_slot = global.slots.clone().try_acquire_owned().ok()?;
+        let global_bytes = global.bytes.clone().try_acquire_many_owned(size).ok()?;
+        Some(InboundCredit {
+            _slot: slot,
+            _bytes: Some(bytes),
+            _global: Some((global_slot, global_bytes)),
+            _wake: reliable.then(|| WakeReaders(self.pool.released.clone())),
+        })
     }
 
     /// Publish lifecycle and limit changes. Payloads must go through [Self::receive].
@@ -315,7 +314,7 @@ impl<H> EventSender<H> {
         self.reserve_control()
             .await?
             .send(event)
-            .map_err(|_| SendError::UnsupportedLane)
+            .map_err(|_| SendError::Closed)
     }
 }
 

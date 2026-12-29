@@ -466,3 +466,76 @@ async fn dedicated_queues_and_latest_wins_share_only_the_session_byte_limit()
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn semantic_lane_capacity_is_independent_of_pool_width()
+-> Result<(), Box<dyn std::error::Error>> {
+    for count in 2..=4 {
+        for capacity in [1, 64] {
+            let (mut core, tx) = harness()?;
+            let id = SessionId::new(1, 1);
+            let (mut event, _lanes) = ready(&tx, id);
+            let InternalEvent::SessionReady { ref mut handle, .. } = event else {
+                return Err("missing handle".into());
+            };
+            let (senders, mut receivers) = supervisor::pool_queues(count, capacity);
+            handle.bulk_slot_txs = senders;
+            handle.stats = Arc::new(
+                SharedSessionStats::new(1024, tx.clock.clone()).with_lane_capacity(capacity),
+            );
+            tx.send_control(event).await?;
+            stage_events(&mut core);
+            for msg in [
+                OutboundMessage::reliable_bulk(vec![1]),
+                OutboundMessage::reliable_unordered(vec![2]),
+            ] {
+                for _ in 0..capacity {
+                    core.try_send(id, msg.clone(), Timestamp::ZERO)
+                        .map_err(|e| e.error)?;
+                }
+                assert!(
+                    matches!(core.try_send(id,msg.clone(),Timestamp::ZERO),Err(e) if e.error==SendError::WouldBlock && e.message==msg)
+                );
+            }
+            let mut queues = receivers.iter_mut();
+            assert_eq!(queues.next().ok_or("missing unordered")?.len(), capacity);
+            assert_eq!(queues.map(|rx| rx.len()).sum::<usize>(), capacity);
+            drop(receivers.get_mut(1).ok_or("missing bulk")?.try_recv()?);
+            core.try_send(id, OutboundMessage::reliable_bulk(vec![3]), Timestamp::ZERO)
+                .map_err(|e| e.error)?;
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn unmount_stops_unpublished_server_session_with_requested_reason()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (mut core, tx) = harness()?;
+    let id = SessionId::new(1, 1);
+    let (mut event, _lanes) = ready(&tx, id);
+    let InternalEvent::SessionReady { ref mut handle, .. } = event else {
+        return Err("missing session".into());
+    };
+    let (close, mut reasons) = mpsc::channel(1);
+    handle.close_tx = close;
+    tx.send_control(event).await?;
+    stage_events(&mut core);
+    assert_eq!(core.active_session_count(), 1);
+    let mut mux = reelback_core::TransportMux::default();
+    let key = mux.mount(WebTransportServerDriver {
+        local_addr: ([127, 0, 0, 1], 0).into(),
+        cert_sha256: [0; 32],
+        core,
+    });
+    let reason = DisconnectReason::LocalClose(77);
+    let mut events = Vec::new();
+    let mut server = mux
+        .unmount(key, reason, &mut events)
+        .ok_or("missing driver")?;
+    assert_eq!(reasons.try_recv()?, reason);
+    let _ = server.poll(Timestamp::ZERO, &mut events, PollBudget::default());
+    assert!(events.is_empty());
+    assert!(server.capabilities(id).is_none());
+    Ok(())
+}

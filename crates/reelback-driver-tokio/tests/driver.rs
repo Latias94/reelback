@@ -192,8 +192,12 @@ fn credits_survive_failure_and_release_on_drop_or_dequeue() {
         (3, 7, 1, Some(13), 0)
     );
 }
+type TestWriter = Arc<std::sync::Mutex<mpsc::Receiver<QueuedMessage>>>;
 struct Handle {
+    writers: [TestWriter; 2],
     tx: mpsc::Sender<QueuedMessage>,
+    ordered: mpsc::Sender<QueuedMessage>,
+    snapshots: LatestSnapshotSlot,
     stats: Arc<SharedSessionStats>,
     closed: Arc<AtomicU64>,
 }
@@ -207,8 +211,20 @@ impl AsyncSessionHandle for Handle {
             native_telemetry: false,
         }
     }
-    fn writer(&self, _: &OutboundMessage) -> Option<&mpsc::Sender<QueuedMessage>> {
-        Some(&self.tx)
+    fn writer(&self, message: &OutboundMessage) -> Option<&mpsc::Sender<QueuedMessage>> {
+        Some(if message.lane == Lane::ReliableOrdered {
+            &self.ordered
+        } else {
+            &self.tx
+        })
+    }
+    fn enqueue(&mut self, message: OutboundMessage) -> Result<(), reelback_core::RejectedMessage> {
+        if message.is_replaceable() {
+            self.snapshots
+                .replace_latest(&self.stats, usize::MAX, message)
+        } else {
+            self.enqueue_fifo(message)
+        }
     }
     fn stats(&self) -> &Arc<SharedSessionStats> {
         &self.stats
@@ -220,6 +236,12 @@ impl AsyncSessionHandle for Handle {
             .store_live_rtt_and_path(live, Duration::ZERO, 1000);
     }
     fn close(&mut self, _: DisconnectReason) {
+        for writer in &self.writers {
+            let mut rx = writer.lock().unwrap();
+            rx.close();
+            while rx.try_recv().is_ok() {}
+        }
+        self.snapshots.close();
         self.closed.fetch_add(1, Ordering::Relaxed);
     }
 }
@@ -227,19 +249,24 @@ fn ready(
     session: SessionId,
     events: &EventSender<Handle>,
     closed: Arc<AtomicU64>,
-) -> (DriverEvent<Handle>, mpsc::Receiver<QueuedMessage>) {
+) -> (DriverEvent<Handle>, [TestWriter; 2]) {
+    let (ordered, ordered_rx) = mpsc::channel(1);
     let (tx, rx) = mpsc::channel(1);
+    let writers = [rx, ordered_rx].map(|rx| Arc::new(std::sync::Mutex::new(rx)));
     (
         DriverEvent::SessionReady {
             session,
             handle: Handle {
+                writers: writers.clone(),
                 tx,
+                ordered,
+                snapshots: LatestSnapshotSlot::default(),
                 closed,
                 stats: Arc::new(SharedSessionStats::new(32, events.clock.clone())),
             },
             limits: PayloadLimits::default(),
         },
-        rx,
+        writers,
     )
 }
 #[tokio::test]
@@ -252,7 +279,7 @@ async fn host_fences_data_coalesces_limits_and_closes_once() {
     let (shutdown, watch) = watch::channel(false);
     let mut core = AsyncDriverCore::new(rx, tx.clock.clone(), shutdown);
     let closed = Arc::<AtomicU64>::default();
-    let (first, mut writer) = ready(A, &tx, closed.clone());
+    let (first, [writer, _ordered]) = ready(A, &tx, closed.clone());
     tx.send_control(first).await.unwrap();
     tx.send_control(ready(B, &tx, closed.clone()).0)
         .await
@@ -268,7 +295,7 @@ async fn host_fences_data_coalesces_limits_and_closes_once() {
         Timestamp(3),
     )
     .unwrap();
-    assert!(writer.is_empty());
+    assert!(writer.lock().unwrap().is_empty());
     core.try_send(A, OutboundMessage::reliable_bulk(vec![0]), now)
         .unwrap();
     assert_eq!(
@@ -277,7 +304,7 @@ async fn host_fences_data_coalesces_limits_and_closes_once() {
             .error,
         SendError::WouldBlock
     );
-    drop(writer.try_recv().unwrap());
+    drop(writer.lock().unwrap().try_recv().unwrap());
     let first_sample = core.telemetry(A, Timestamp(12)).unwrap();
     assert_eq!(first_sample.sampled_at, Timestamp(12));
     assert_eq!(first_sample.smoothed_rtt_us, Some(1));
@@ -727,7 +754,9 @@ async fn clock_anchors_at_first_host_sample_or_tracks_earlier_io() {
 async fn native_path_reports_loss_jitter_delay_and_receiver_confirmed_bytes() {
     let stats = SharedSessionStats::new(4096, Arc::default());
     stats.store_live_rtt_and_path(Duration::from_millis(80), Duration::from_millis(6), 12000);
-    stats.store_path_samples(None, 4000);
+    stats.store_path_samples(None, None);
+    assert_eq!(stats.snapshot_telemetry(Timestamp::ZERO).jitter_us, None);
+    stats.store_path_samples(None, Some(4000));
     stats.store_live_rtt_and_path(Duration::from_millis(8), Duration::from_millis(6), 12000);
     stats.store_loss(3, 200, 2);
     stats.record_sent(80);
@@ -1092,4 +1121,197 @@ async fn sessionless_client_obeys_cumulative_budget_and_preserves_fifo() {
     assert!(
         matches!(events.as_slice(),[ClientTransportEvent::Message { payload, .. }] if payload.len()==4)
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn stalled_bulk_leaves_all_session_credits_available_to_gameplay() {
+    let (tx, mut rx) = EventSender::<()>::channel(AsyncTransportLimits {
+        max_inbound_bytes: 48,
+        ..config()
+    })
+    .unwrap();
+    let stats = SharedSessionStats::new(32, tx.clock.clone());
+    let mode = UnreliableCapability::Datagram;
+    let (a, b) = (tx.for_session(), tx.for_session());
+    a.receive(data(A, 32), &stats, mode).await.unwrap();
+    let bulk = b.receive(
+        InboundMessage {
+            lane: Lane::ReliableBulk,
+            ..data(B, 32)
+        },
+        &stats,
+        mode,
+    );
+    tokio::pin!(bulk);
+    tokio::select! {biased; _ = &mut bulk => panic!("global quota bypass"), _ = std::future::ready(()) => ()}
+    let game = b.receive(
+        InboundMessage {
+            lane: Lane::ReliableOrderedGameplay,
+            ..data(B, 16)
+        },
+        &stats,
+        mode,
+    );
+    tokio::select! {biased; result = game => result.unwrap(), _ = std::future::ready(()) => panic!("partial reservation")}
+    assert_eq!(rx.len(), 2);
+    drop(rx.try_recv().unwrap());
+    assert!(
+        matches!(rx.try_recv(), Ok((DriverEvent::Inbound(m),_)) if m.session==B && m.lane==Lane::ReliableOrderedGameplay)
+    );
+    tokio::time::timeout(Duration::from_secs(1), &mut bulk)
+        .await
+        .unwrap()
+        .unwrap();
+    let held = rx.try_recv().unwrap();
+    let waiting = b.receive(data(B, 1), &stats, mode);
+    tokio::pin!(waiting);
+    tokio::select! {biased; _ = &mut waiting => panic!("session quota bypass"), _ = std::future::ready(()) => ()}
+    rx.close();
+    assert_eq!(waiting.await, Err(SendError::Closed));
+    drop(held);
+}
+
+#[tokio::test]
+async fn unreliable_flood_reserves_sibling_slots_and_bytes_in_each_lane() {
+    for lane in [Lane::UnreliableFast, Lane::UnreliableLatest] {
+        for (capacity, size, count) in [(1, 1, 1), (8, 1, 4), (8, 32, 1)] {
+            let (tx, mut rx) = EventSender::<()>::channel(AsyncTransportLimits {
+                inbound_event_capacity: capacity,
+                ..config()
+            })
+            .unwrap();
+            let (a, b) = (tx.for_session(), tx.for_session());
+            let stats = SharedSessionStats::new(32, tx.clock.clone());
+            for _ in 0..64 {
+                a.receive(
+                    InboundMessage {
+                        lane,
+                        ..data(A, size)
+                    },
+                    &stats,
+                    UnreliableCapability::Datagram,
+                )
+                .await
+                .unwrap();
+            }
+            assert_eq!(rx.len(), count);
+            b.receive(
+                InboundMessage {
+                    lane,
+                    ..data(B, 32)
+                },
+                &stats,
+                UnreliableCapability::Datagram,
+            )
+            .await
+            .unwrap();
+            for _ in 0..count {
+                drop(rx.try_recv().unwrap());
+            }
+            assert!(
+                matches!(rx.try_recv(), Ok((DriverEvent::Inbound(m),_)) if m.session==B && m.lane==lane && m.payload.len()==32)
+            );
+            assert_eq!(
+                stats.snapshot_telemetry(Timestamp::ZERO).application_drops,
+                64 - count as u64
+            );
+        }
+    }
+}
+
+#[test]
+fn capacity_marker_is_exact_and_server_only() {
+    use DisconnectReason::{AuthRejected, ServerFull};
+    assert_eq!(rejection_reason(503, "FULL:503"), ServerFull);
+    assert_eq!(rejection_reason(403, "FULL:503"), AuthRejected(403));
+    for marker in ["FULL:503x", "FULL:403", "FULL:503 ", "FULL:"] {
+        assert_eq!(rejection_reason(503, marker), AuthRejected(503));
+        assert_eq!(server_close_reason(marker, true), None);
+    }
+    assert_eq!(server_close_reason("FULL:503", true), Some(ServerFull));
+    assert_eq!(server_close_reason("FULL:503", false), None);
+}
+
+#[tokio::test]
+async fn unmount_closes_staged_unpolled_and_in_flight_sessions_once() {
+    let (core, tx) = AsyncDriverCore::<Handle>::channel(AsyncTransportLimits {
+        inbound_event_capacity: 3,
+        ..config()
+    })
+    .unwrap();
+    let shutdown = core.shutdown_receiver();
+    let closed = Arc::<AtomicU64>::default();
+    let mut mux = reelback_core::TransportMux::default();
+    let key = mux.mount(core);
+    tx.send_control(ready(A, &tx, closed.clone()).0)
+        .await
+        .unwrap();
+    let mut out = vec![];
+    let _ = mux.poll(
+        Timestamp::ZERO,
+        &mut out,
+        PollBudget {
+            max_events: 0,
+            max_bytes: 0,
+        },
+    );
+    tx.send_control(ready(B, &tx, closed.clone()).0)
+        .await
+        .unwrap();
+    let inflight = tx.reserve_control().await.unwrap();
+    let mut stopped = mux
+        .unmount(key, DisconnectReason::LocalClose(77), &mut out)
+        .unwrap();
+    assert!(*shutdown.borrow());
+    assert!(
+        inflight
+            .send(ready(SessionId::new(3, 1), &tx, closed.clone()).0)
+            .is_err()
+    );
+    assert_eq!(stopped.active_session_count(), 0);
+    let _ = stopped.poll(Timestamp::ZERO, &mut out, PollBudget::default());
+    assert!(out.is_empty());
+    drop(stopped);
+    assert_eq!(closed.load(Ordering::Relaxed), 2);
+}
+
+#[tokio::test]
+async fn two_fifos_and_latest_share_one_outbound_budget() {
+    let (mut core, tx) = AsyncDriverCore::<Handle>::channel(config()).unwrap();
+    let (event, [bulk, ordered]) = ready(A, &tx, Arc::default());
+    tx.send_control(event).await.unwrap();
+    let now = Timestamp::ZERO;
+    let _ = core.poll(now, &mut vec![], PollBudget::default());
+    let stats = core.handle(A).unwrap().stats.clone();
+    core.try_send(A, OutboundMessage::reliable_ordered(vec![1; 30]), now)
+        .unwrap();
+    let original = OutboundMessage::reliable_bulk(vec![2, 3, 4]);
+    let payload_ptr = original.payload.as_ptr();
+    let expected = original.clone();
+    let rejected = core.try_send(A, original, now).unwrap_err();
+    assert_eq!(rejected.message.payload.as_ptr(), payload_ptr);
+    assert_eq!(rejected.error, SendError::WouldBlock);
+    assert_eq!(rejected.message, expected);
+    assert_eq!(stats.queued_bytes(), 30);
+    assert_eq!(
+        ordered
+            .lock()
+            .unwrap()
+            .try_recv()
+            .unwrap()
+            .dequeue()
+            .unwrap()
+            .payload,
+        vec![1; 30]
+    );
+    core.try_send(A, OutboundMessage::reliable_bulk(vec![5; 32]), now)
+        .unwrap();
+    core.try_send(A, OutboundMessage::fast_snapshot(vec![6], None), now)
+        .unwrap();
+    assert_eq!(stats.queued_bytes(), 32);
+    assert_eq!(stats.snapshot_telemetry(now).application_drops, 1);
+    assert_eq!(bulk.lock().unwrap().len(), 1);
+    core.disconnect(A, DisconnectReason::LocalClose(0));
+    assert!(bulk.lock().unwrap().is_empty());
+    assert_eq!(stats.queued_bytes(), 0);
 }

@@ -207,6 +207,25 @@ impl ClientHandshake<'_> {
     }
 }
 
+fn client_response(
+    tag: u8,
+    body: &[u8],
+    pool: u8,
+    reliable: u32,
+) -> Result<HandshakeResponse, crate::ProtocolError> {
+    let response = decode_handshake_response(tag, body)?;
+    if let HandshakeResponse::Accepted {
+        bulk_streams,
+        max_reliable_message,
+        ..
+    } = response
+        && (bulk_streams > pool || !valid_server_limit(max_reliable_message, reliable))
+    {
+        return Err(crate::ProtocolError::MalformedFrame);
+    }
+    Ok(response)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn run_client_session(
     endpoint: Endpoint<wtransport::endpoint::endpoint_side::Client>,
@@ -283,15 +302,12 @@ pub(super) async fn run_client_session(
     };
 
     let (negotiated_pool, negotiated_max_rel) =
-        match decode_handshake_response(resp_tag, &resp_body) {
+        match client_response(resp_tag, &resp_body, req_pool, client_max_rel) {
             Ok(HandshakeResponse::Accepted {
                 bulk_streams,
                 max_reliable_message,
                 ..
-            }) if bulk_streams <= req_pool && max_reliable_message <= client_max_rel => (
-                bulk_streams,
-                (max_reliable_message as usize).min(config.max_reliable_message),
-            ),
+            }) => (bulk_streams, max_reliable_message as usize),
             Ok(HandshakeResponse::Rejected {
                 reason_code,
                 reason,
@@ -305,7 +321,7 @@ pub(super) async fn run_client_session(
                     .await;
                 return;
             }
-            Ok(HandshakeResponse::Accepted { .. }) | Err(_) => {
+            Err(_) => {
                 conn_guard.close_now(3, b"invalid handshake response");
                 let _ = event_tx
                     .send_control(InternalEvent::Disconnected {
@@ -365,4 +381,22 @@ pub(super) async fn run_client_session(
     .await;
     // Keep the client endpoint alive while QUIC transmits the application close.
     let _ = tokio::time::timeout(Duration::from_secs(1), endpoint.wait_idle()).await;
+}
+
+#[test]
+fn client_refuses_expanded_pool_and_reliable_ceiling() -> Result<(), crate::ProtocolError> {
+    for (pool, rel, valid) in [
+        (2, 32, true),
+        (3, 32, false),
+        (2, 33, false),
+        (2, u32::MAX, false),
+    ] {
+        let wire = encode_handshake_ok(pool, rel)?;
+        let (&tag, body) = wire
+            .get(4..)
+            .and_then(<[u8]>::split_first)
+            .ok_or(crate::ProtocolError::MalformedFrame)?;
+        assert_eq!(client_response(tag, body, 2, 32).is_ok(), valid);
+    }
+    Ok(())
 }

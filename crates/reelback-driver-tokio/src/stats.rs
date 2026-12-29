@@ -93,13 +93,14 @@ pub struct SharedSessionStats {
     lanes: [Mutex<LaneTelemetry>; Lane::COUNT],
     clock: Arc<ClockAnchor>,
     max_outbound_bytes: usize,
+    lane_capacity: usize,
 }
 
 impl SharedSessionStats {
     /// Create counters sharing the host clock with the writer.
     pub fn new(max_outbound_bytes: usize, clock: Arc<ClockAnchor>) -> Self {
         let mut goodput = GoodputEstimator::default();
-        goodput.observe_confirmed(0, 0, Timestamp::ZERO);
+        goodput.anchor_baseline(0, 0, Timestamp::ZERO);
         Self {
             started: tokio::time::Instant::now(),
             measurements: Mutex::new(Measurements {
@@ -118,8 +119,15 @@ impl SharedSessionStats {
             total_queued_bytes: AtomicUsize::new(0),
             clock,
             max_outbound_bytes,
+            lane_capacity: usize::MAX,
             lanes: Default::default(),
         }
+    }
+
+    /// Bound each semantic lane across all its physical writer queues.
+    pub fn with_lane_capacity(mut self, capacity: usize) -> Self {
+        self.lane_capacity = capacity;
+        self
     }
 
     fn measurements(&self) -> std::sync::MutexGuard<'_, Measurements> {
@@ -147,10 +155,10 @@ impl SharedSessionStats {
     }
 
     /// Store periodic path samples independently of host telemetry polling frequency.
-    pub fn store_path_samples(&self, loss_ppm: Option<u32>, jitter_us: u64) {
+    pub fn store_path_samples(&self, loss_ppm: Option<u32>, jitter_us: Option<u64>) {
         let mut m = self.measurements();
         m.loss_ppm = loss_ppm;
-        m.live_jitter = Some(jitter_us);
+        m.live_jitter = jitter_us;
     }
 
     /// Publish transport loss counters. Unknown run lengths use zero.
@@ -180,6 +188,15 @@ impl SharedSessionStats {
     }
 
     pub(crate) fn record_enqueue(&self, lane: Lane, bytes: usize) -> bool {
+        let Some(counters) = self.lanes.get(lane.index()) else {
+            return false;
+        };
+        let mut counters = counters
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if counters.queued_messages >= self.lane_capacity {
+            return false;
+        }
         if self
             .total_queued_bytes
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
@@ -190,11 +207,8 @@ impl SharedSessionStats {
         {
             return false;
         }
-        if let Some(c) = self.lanes.get(lane.index()) {
-            let mut lane = c.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            lane.queued_messages += 1;
-            lane.queued_bytes += bytes;
-        }
+        counters.queued_messages += 1;
+        counters.queued_bytes += bytes;
         true
     }
     /// Payload bytes reserved by all lanes, including pending snapshots.

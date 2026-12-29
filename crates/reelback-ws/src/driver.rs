@@ -11,9 +11,9 @@ mod tests;
 use reelback_core::transport_framing::auth_close::encode_auth_close_reason;
 use reelback_driver_tokio::HandshakeStepError;
 use reelback_driver_tokio::handshake::{
-    FULL_REASON, ServerAdmission, ServerHandshake, handshake_io, local_close, rejection_reason,
-    report_handshake_error, run_until_deadline_or_shutdown, send_handshake_ok, server_close_reason,
-    validate_timeouts,
+    FULL_REASON, ServerAdmission, ServerHandshake, application_rejection, handshake_io,
+    local_close, rejection_reason, report_handshake_error, run_until_deadline_or_shutdown,
+    send_handshake_ok, valid_server_limit, validate_timeouts,
 };
 use reelback_driver_tokio::{
     AsyncDriverCore, AsyncSessionHandle, AsyncTransportLimits, ControlPermit, DriverEvent,
@@ -90,7 +90,8 @@ pub struct WebSocketConfig {
     pub ws_backpressure_bytes: usize,
     /// Per-lane FIFO capacity per session. Fast snapshots have a separate single slot.
     pub per_lane_queue_capacity: usize,
-    /// Inbound slots per reliability class shared across sessions.
+    /// Inbound slots per class shared across sessions. Fast datagrams, snapshots
+    /// and control events each have a minimum of one slot per session.
     pub inbound_event_capacity: usize,
     /// Maximum concurrent authenticated sessions on a server listener.
     pub max_sessions: usize,
@@ -480,8 +481,11 @@ impl WebSocketClientDriver {
                 "auth_payload exceeds MAX_AUTH_PAYLOAD_BYTES",
             ));
         }
-        let (core, event_tx) = AsyncDriverCore::channel(config.async_limits())
-            .map_err(WebSocketError::InvalidConfig)?;
+        let (core, event_tx) = AsyncDriverCore::channel(AsyncTransportLimits {
+            max_sessions: 1,
+            ..config.async_limits()
+        })
+        .map_err(WebSocketError::InvalidConfig)?;
         let shutdown_rx = core.shutdown_receiver();
         let session_id = SessionId::new(1, 1);
 
@@ -742,6 +746,25 @@ async fn connect_tcp(
     Err(last_error)
 }
 
+fn client_response(
+    raw: &[u8],
+    reliable: u32,
+    unreliable: u32,
+) -> Result<HandshakeResponse, crate::protocol::ProtocolError> {
+    let response = decode_handshake_response(raw)?;
+    if let HandshakeResponse::Accepted {
+        max_reliable_message,
+        max_unreliable_payload,
+        ..
+    } = response
+        && (!valid_server_limit(max_reliable_message, reliable)
+            || !valid_server_limit(max_unreliable_payload, unreliable))
+    {
+        return Err(crate::protocol::ProtocolError::PayloadTooLarge);
+    }
+    Ok(response)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_client_ws_session(
     url: String,
@@ -812,39 +835,40 @@ async fn run_client_ws_session(
         }
     };
 
-    let (negotiated_max_rel, negotiated_max_unrel) = match decode_handshake_response(&resp_raw) {
-        Ok(HandshakeResponse::Accepted {
-            max_reliable_message,
-            max_unreliable_payload,
-            ..
-        }) => (
-            (max_reliable_message as usize).min(config.max_reliable_message),
-            (max_unreliable_payload as usize).min(config.max_unreliable_payload),
-        ),
-        Ok(HandshakeResponse::Rejected {
-            reason_code,
-            reason,
-        }) => {
-            close_handshake(&mut ws, deadline, &mut shutdown_rx).await;
-            let _ = event_tx
-                .send_control(InternalEvent::Disconnected {
-                    session: session_id,
-                    reason: rejection_reason(reason_code, &reason),
-                })
-                .await;
-            return;
-        }
-        Err(_) => {
-            close_handshake(&mut ws, deadline, &mut shutdown_rx).await;
-            let _ = event_tx
-                .send_control(InternalEvent::Disconnected {
-                    session: session_id,
-                    reason: DisconnectReason::TransportFault(5),
-                })
-                .await;
-            return;
-        }
-    };
+    let (negotiated_max_rel, negotiated_max_unrel) =
+        match client_response(&resp_raw, cli_max_rel, cli_max_unrel) {
+            Ok(HandshakeResponse::Accepted {
+                max_reliable_message,
+                max_unreliable_payload,
+                ..
+            }) => (
+                max_reliable_message as usize,
+                max_unreliable_payload as usize,
+            ),
+            Ok(HandshakeResponse::Rejected {
+                reason_code,
+                reason,
+            }) => {
+                close_handshake(&mut ws, deadline, &mut shutdown_rx).await;
+                let _ = event_tx
+                    .send_control(InternalEvent::Disconnected {
+                        session: session_id,
+                        reason: rejection_reason(reason_code, &reason),
+                    })
+                    .await;
+                return;
+            }
+            Err(_) => {
+                close_handshake(&mut ws, deadline, &mut shutdown_rx).await;
+                let _ = event_tx
+                    .send_control(InternalEvent::Disconnected {
+                        session: session_id,
+                        reason: DisconnectReason::TransportFault(5),
+                    })
+                    .await;
+                return;
+            }
+        };
 
     let ready = match handshake_io(deadline, &mut shutdown_rx, event_tx.reserve_control()).await {
         Ok(ready) => ready,
@@ -873,7 +897,7 @@ async fn run_client_ws_session(
 fn ws_close_frame(reason: DisconnectReason) -> CloseFrame {
     match reason {
         DisconnectReason::ServerFull => CloseFrame {
-            code: CloseCode::Library(4503),
+            code: CloseCode::Library(4000 + reelback_core::SERVER_FULL_CODE),
             reason: FULL_REASON.into(),
         },
         DisconnectReason::AuthRejected(c) => {
@@ -918,7 +942,9 @@ fn decode_ws_close_code(frame: Option<CloseFrame>, accept_auth_reject: bool) -> 
             code: CloseCode::Library(code),
             reason,
         }) if (4000..=4999).contains(&code) => {
-            if let Some(rejection) = server_close_reason(reason.as_str(), accept_auth_reject) {
+            if let Some(rejection) =
+                application_rejection(u64::from(code - 4000), reason.as_str(), accept_auth_reject)
+            {
                 return rejection;
             }
             DisconnectReason::RemoteClose(code - 4000)
@@ -933,16 +959,24 @@ struct PingState {
 }
 
 impl PingState {
-    fn sent(&mut self, seq: u64, now: Instant, bytes: u64) {
-        if self.pending.len() == 16 {
+    fn try_probe(&mut self, seq: u64, now: Instant, bytes: u64, timeout: Duration) -> bool {
+        while self
+            .pending
+            .front()
+            .is_some_and(|(_, sent, _)| now.saturating_duration_since(*sent) >= timeout)
+        {
             self.pending.pop_front();
         }
+        if self.pending.len() >= 16 {
+            return false;
+        }
         self.pending.push_back((seq, now, bytes));
+        true
     }
 
     fn pong(&mut self, seq: u64, now: Instant) -> Option<(Duration, u64)> {
         let index = self.pending.iter().position(|(id, _, _)| *id == seq)?;
-        let (_, sent, bytes) = self.pending.remove(index)?;
+        let (_, sent, bytes) = self.pending.drain(..=index).next_back()?;
         Some((now.saturating_duration_since(sent), bytes))
     }
 }
@@ -1095,9 +1129,11 @@ async fn run_active_ws_session<S>(
                     Some(()) = flush_rx.recv() => (None, 0),
                     _ = ping_ticker.tick() => {
                         let seq = ping_seq;
-                        ping_seq = ping_seq.wrapping_add(1);
                         let mut probe = ping_state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                        probe.sent(seq, Instant::now(), st.sent_bytes());
+                        if !probe.try_probe(seq, Instant::now(), st.sent_bytes(), idle_limit) {
+                            continue;
+                        }
+                        ping_seq = ping_seq.wrapping_add(1);
                         (Some(Message::Ping(seq.to_le_bytes().to_vec().into())), 0)
                     }
                     // After all senders drop, keep the sink alive for the coordinator's Close.

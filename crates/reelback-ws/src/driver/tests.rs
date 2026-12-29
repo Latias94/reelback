@@ -945,16 +945,86 @@ async fn client_close_cannot_spoof_server_auth_rejection() -> Result<(), Box<dyn
 fn matching_pongs_sample_once_per_probe() {
     let start = Instant::now();
     let mut state = PingState::default();
-    for seq in 1..=17 {
-        state.sent(seq, start, seq * 100);
+    let timeout = Duration::from_secs(1);
+    for seq in 1..=16 {
+        assert!(state.try_probe(seq, start, seq * 100, timeout));
     }
     let now = start + Duration::from_millis(8);
+    assert!(!state.try_probe(17, now, 1700, timeout));
     assert_eq!(state.pending.len(), 16);
-    assert_eq!(state.pong(1, now), None);
-    assert_eq!(state.pong(99, now), None);
-    assert_eq!(state.pong(17, now), Some((Duration::from_millis(8), 1700)));
     assert_eq!(state.pong(17, now), None);
-    assert_eq!(state.pong(2, now), Some((Duration::from_millis(8), 200)));
+    assert_eq!(state.pong(99, now), None);
+    assert_eq!(state.pong(1, now), Some((Duration::from_millis(8), 100)));
+    assert!(state.try_probe(17, now, 1700, timeout));
+    assert_eq!(state.pong(15, now), Some((Duration::from_millis(8), 1500)));
+    assert_eq!(state.pong(15, now), None);
+    assert_eq!(state.pong(2, now), None);
+    assert_eq!(state.pending.len(), 2);
+    assert!(state.try_probe(18, start + timeout, 1800, timeout));
+    assert_eq!(state.pong(16, start + timeout), None);
+    assert_eq!(
+        state.pong(17, start + timeout),
+        Some((Duration::from_millis(992), 1700))
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn slow_pongs_keep_sampling_across_full_probe_windows() -> Result<(), &'static str> {
+    let stats = SharedSessionStats::new(32, Arc::default());
+    let mut probes = PingState::default();
+    let mut network = VecDeque::new();
+    let mut last = 0;
+    for tick in 1..=200_u64 {
+        tokio::time::advance(Duration::from_millis(10)).await;
+        let now = Instant::now();
+        stats.record_sent(100);
+        let admitted = probes.try_probe(tick, now, stats.sent_bytes(), Duration::from_secs(1));
+        if admitted {
+            network.push_back((tick + 20, tick));
+        }
+        if (17..=20).contains(&tick) {
+            assert!(!admitted);
+        }
+        if network.front().is_some_and(|(due, _)| *due == tick) {
+            let (_, id) = network.pop_front().ok_or("missing pong")?;
+            let (rtt, bytes) = probes.pong(id, now).ok_or("live probe evicted")?;
+            assert_eq!(rtt, Duration::from_millis(200));
+            assert!(bytes > last);
+            last = bytes;
+            stats.store_rtt(rtt);
+            stats.confirm_delivery(bytes);
+            assert_eq!(probes.pong(id - 1, now), None);
+        }
+        if tick >= 21 {
+            let tel = stats.snapshot_telemetry(Timestamp::ZERO);
+            assert_eq!(tel.smoothed_rtt_us, Some(200_000));
+            assert!(tel.acked_bandwidth_bps.is_some_and(|rate| rate > 0));
+        }
+    }
+    assert!(last >= 17_500);
+    assert!(
+        stats
+            .snapshot_telemetry(Timestamp::ZERO)
+            .acked_bandwidth_bps
+            .is_some_and(|rate| rate > 75_000)
+    );
+    Ok(())
+}
+
+#[test]
+fn client_refuses_expanded_handshake_limits() {
+    for (rel, unrel) in [(33, 16), (32, 17), (u32::MAX, 1), (1, u32::MAX)] {
+        assert!(client_response(&encode_handshake_ok(rel, unrel), 32, 16).is_err());
+    }
+    assert!(client_response(&encode_handshake_ok(32, 16), 32, 16).is_ok());
+    let frame = CloseFrame {
+        code: CloseCode::Library(4403),
+        reason: FULL_REASON.into(),
+    };
+    assert_eq!(
+        decode_ws_close_code(Some(frame), true),
+        DisconnectReason::RemoteClose(403)
+    );
 }
 
 #[tokio::test]
@@ -1178,7 +1248,12 @@ async fn idle_pongs_preserve_goodput_without_estimating_tcp_capacity() -> Result
     let mut probes = PingState::default();
     stats.record_sent(32);
     for seq in 1..=32 {
-        probes.sent(seq, Instant::now(), stats.sent_bytes());
+        assert!(probes.try_probe(
+            seq,
+            Instant::now(),
+            stats.sent_bytes(),
+            Duration::from_secs(1)
+        ));
         tokio::time::advance(Duration::from_millis(100)).await;
         let (rtt, bytes) = probes.pong(seq, Instant::now()).ok_or("missing probe")?;
         stats.store_rtt(rtt);
@@ -1292,5 +1367,36 @@ async fn exhausted_listener_and_hook_send_distinct_503_frames()
         assert_eq!(decode_ws_close_code(frame, true), expected);
         task.await?;
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn unmount_stops_unpublished_server_session_with_requested_reason()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (mut core, tx) = harness()?;
+    let id = SessionId::new(1, 1);
+    let (mut event, _lanes) = ready(&tx, id);
+    let InternalEvent::SessionReady { ref mut handle, .. } = event else {
+        return Err("missing session".into());
+    };
+    let (close, mut reasons) = mpsc::channel(1);
+    handle.close_tx = close;
+    tx.send_control(event).await?;
+    stage_events(&mut core);
+    assert_eq!(core.active_session_count(), 1);
+    let mut mux = reelback_core::TransportMux::default();
+    let key = mux.mount(WebSocketServerDriver {
+        local_addr: ([127, 0, 0, 1], 0).into(),
+        core,
+    });
+    let reason = DisconnectReason::LocalClose(77);
+    let mut events = Vec::new();
+    let mut server = mux
+        .unmount(key, reason, &mut events)
+        .ok_or("missing driver")?;
+    assert_eq!(reasons.try_recv()?, reason);
+    let _ = server.poll(Timestamp::ZERO, &mut events, PollBudget::default());
+    assert!(events.is_empty());
+    assert!(server.capabilities(id).is_none());
     Ok(())
 }

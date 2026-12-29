@@ -806,6 +806,20 @@ fn check_active_closes(cases: &[(bool, DisconnectReason, DisconnectReason)], ite
             let sid = connected(&mut server);
             let timeout = Duration::from_secs(5);
             if from_server {
+                if matches!(
+                    sent,
+                    DisconnectReason::AuthRejected(_) | DisconnectReason::ServerFull
+                ) {
+                    for i in 0..16 {
+                        server
+                            .try_send(
+                                sid,
+                                OutboundMessage::reliable_ordered(vec![i; 8192]),
+                                Timestamp::ZERO,
+                            )
+                            .unwrap();
+                    }
+                }
                 server.disconnect(sid, sent);
                 let observed = poll_client_until(&mut client, timeout, |ev| {
                     matches!(ev, ClientTransportEvent::Disconnected { .. })
@@ -853,7 +867,13 @@ fn post_connect_auth_rejection_survives_lane_shutdown_and_is_server_only() {
     check_active_closes(
         &[
             (true, AuthRejected(0x5343), AuthRejected(0x5343)),
+            (true, AuthRejected(403), AuthRejected(403)),
             (true, AuthRejected(409), AuthRejected(409)),
+            (
+                true,
+                DisconnectReason::ServerFull,
+                DisconnectReason::ServerFull,
+            ),
             (true, LocalClose(409), RemoteClose(409)),
             (false, AuthRejected(0x5343), RemoteClose(0x5343)),
             (false, AuthRejected(409), RemoteClose(409)),
