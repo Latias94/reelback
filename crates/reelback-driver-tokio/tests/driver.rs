@@ -84,17 +84,29 @@ async fn shutdown_precedes_deadline_and_io() {
         ))
     ));
 }
-fn data<H>(session: SessionId, n: usize) -> DriverEvent<H> {
-    DriverEvent::Inbound(InboundMessage {
+fn data(session: SessionId, n: usize) -> InboundMessage {
+    InboundMessage {
         session,
         lane: Lane::ReliableOrdered,
         received_at: Timestamp::ZERO,
         payload: vec![0; n].into(),
-    })
+    }
 }
 #[tokio::test]
 async fn admission_survives_staging_and_keeps_sibling_and_control_capacity() {
+    assert!(
+        validate_async_limits(&AsyncTransportLimits {
+            max_sessions: 1,
+            max_inbound_bytes: 32,
+            ..config()
+        })
+        .is_ok()
+    );
     for invalid in [
+        AsyncTransportLimits {
+            max_inbound_bytes: 47,
+            ..config()
+        },
         AsyncTransportLimits {
             max_sessions: usize::MAX,
             ..config()
@@ -111,15 +123,22 @@ async fn admission_survives_staging_and_keeps_sibling_and_control_capacity() {
         assert!(EventSender::<()>::channel(invalid).is_err());
     }
     let (tx, mut rx) = EventSender::<()>::channel(config()).unwrap();
+    let stats = SharedSessionStats::new(32, tx.clock.clone());
     let a = tx.for_session();
     let b = tx.for_session();
-    a.send(data(A, 12)).await.unwrap();
-    a.send(data(A, 12)).await.unwrap();
+    a.receive(data(A, 12), &stats, UnreliableCapability::Datagram)
+        .await
+        .unwrap();
+    a.receive(data(A, 12), &stats, UnreliableCapability::Datagram)
+        .await
+        .unwrap();
     let held = rx.try_recv().unwrap();
-    let pending = a.send(data(A, 1));
+    let pending = a.receive(data(A, 1), &stats, UnreliableCapability::Datagram);
     tokio::pin!(pending);
     tokio::select! {biased;_= &mut pending=>panic!("quota bypass"),_=tokio::task::yield_now()=>{}}
-    b.send(data(B, 1)).await.unwrap();
+    b.receive(data(B, 1), &stats, UnreliableCapability::Datagram)
+        .await
+        .unwrap();
     let c = tx.reserve_control().await.unwrap();
     let d = tx.reserve_control().await.unwrap();
     let next = tx.reserve_control();
@@ -127,10 +146,14 @@ async fn admission_survives_staging_and_keeps_sibling_and_control_capacity() {
     tokio::select! {biased;_= &mut next=>panic!("control overflow"),_=tokio::task::yield_now()=>{}}
     drop(c);
     drop(next.await.unwrap());
-    assert!(d.send(data(B, 65)).is_err());
+    assert!(d.send(DriverEvent::Inbound(data(B, 65))).is_err());
     drop(held);
     pending.await.unwrap();
-    assert!(b.send(data(B, 65)).await.is_err());
+    assert!(
+        b.receive(data(B, 65), &stats, UnreliableCapability::Datagram)
+            .await
+            .is_err()
+    );
 }
 #[test]
 fn credits_survive_failure_and_release_on_drop_or_dequeue() {
@@ -190,6 +213,12 @@ impl AsyncSessionHandle for Handle {
     fn stats(&self) -> &Arc<SharedSessionStats> {
         &self.stats
     }
+    fn refresh_telemetry(&self) {
+        // A stand-in for a native path that changes independently of host polling.
+        let live = Duration::from_micros(self.stats.received_bytes() + 1);
+        self.stats
+            .store_live_rtt_and_path(live, Duration::ZERO, 1000);
+    }
     fn close(&mut self, _: DisconnectReason) {
         self.closed.fetch_add(1, Ordering::Relaxed);
     }
@@ -224,8 +253,10 @@ async fn host_fences_data_coalesces_limits_and_closes_once() {
     let mut core = AsyncDriverCore::new(rx, tx.clock.clone(), shutdown);
     let closed = Arc::<AtomicU64>::default();
     let (first, mut writer) = ready(A, &tx, closed.clone());
-    tx.send(first).await.unwrap();
-    tx.send(ready(B, &tx, closed.clone()).0).await.unwrap();
+    tx.send_control(first).await.unwrap();
+    tx.send_control(ready(B, &tx, closed.clone()).0)
+        .await
+        .unwrap();
     let mut out = vec![];
     let now = Timestamp(2);
     let _ = core.poll(now, &mut out, PollBudget::default());
@@ -247,13 +278,19 @@ async fn host_fences_data_coalesces_limits_and_closes_once() {
         SendError::WouldBlock
     );
     drop(writer.try_recv().unwrap());
+    let first_sample = core.telemetry(A, Timestamp(12)).unwrap();
+    assert_eq!(first_sample.sampled_at, Timestamp(12));
+    assert_eq!(first_sample.smoothed_rtt_us, Some(1));
+    let stats = core.handle(A).unwrap().stats().clone();
+    tx.receive(data(A, 7), &stats, UnreliableCapability::Datagram)
+        .await
+        .unwrap();
     assert_eq!(
-        core.telemetry(A, Timestamp(12)).unwrap().sampled_at,
-        Timestamp(12)
+        core.telemetry(A, Timestamp(13)).unwrap().smoothed_rtt_us,
+        Some(8)
     );
-    tx.send(data(A, 7)).await.unwrap();
     for revision in [1, 3, 2] {
-        tx.send(DriverEvent::LimitsChanged {
+        tx.send_control(DriverEvent::LimitsChanged {
             session: A,
             limits: PayloadLimits {
                 revision,
@@ -263,10 +300,14 @@ async fn host_fences_data_coalesces_limits_and_closes_once() {
         .await
         .unwrap();
     }
-    tx.send(data(B, 1)).await.unwrap();
+    tx.receive(data(B, 1), &stats, UnreliableCapability::Datagram)
+        .await
+        .unwrap();
     tx.finish_session(None, A, DisconnectReason::RemoteClose(3))
         .await;
-    tx.send(data(A, 1)).await.unwrap();
+    tx.receive(data(A, 1), &stats, UnreliableCapability::Datagram)
+        .await
+        .unwrap();
     let result = core.poll(
         now,
         &mut out,
@@ -293,7 +334,9 @@ async fn cancelled_opening_never_resurrects() {
         let mut core = AsyncDriverCore::new(rx, tx.clock.clone(), watch::channel(false).0)
             .opening(A, tokio::spawn(std::future::pending()));
         let closed = Arc::<AtomicU64>::default();
-        tx.send(ready(A, &tx, closed.clone()).0).await.unwrap();
+        tx.send_control(ready(A, &tx, closed.clone()).0)
+            .await
+            .unwrap();
         let mut out = vec![];
         if staged {
             let _ = core.poll(
@@ -324,7 +367,9 @@ async fn cancellation_fences_a_complete_undelivered_session() {
     let (tx, rx) = EventSender::channel(config()).unwrap();
     let mut core = AsyncDriverCore::new(rx, tx.clock.clone(), watch::channel(false).0)
         .opening(A, tokio::spawn(std::future::pending()));
-    tx.send(ready(A, &tx, Arc::default()).0).await.unwrap();
+    tx.send_control(ready(A, &tx, Arc::default()).0)
+        .await
+        .unwrap();
     tx.finish_session(None, A, DisconnectReason::RemoteClose(4))
         .await;
     let mut out = Vec::new();
@@ -375,7 +420,9 @@ async fn unpolled_handle_is_closed_on_driver_drop() {
     let (tx, rx) = EventSender::channel(config()).unwrap();
     let core = AsyncDriverCore::new(rx, tx.clock.clone(), watch::channel(false).0);
     let closed = Arc::<AtomicU64>::default();
-    tx.send(ready(A, &tx, closed.clone()).0).await.unwrap();
+    tx.send_control(ready(A, &tx, closed.clone()).0)
+        .await
+        .unwrap();
     drop(core);
     assert_eq!(closed.load(Ordering::Relaxed), 1);
 }
@@ -425,10 +472,14 @@ async fn listener_limits_handshakes_and_authenticated_sessions_independently() {
 async fn flood_cannot_take_reliable_slots_or_bytes_and_flush_never_receives() {
     for unreliable in [Lane::UnreliableFast, Lane::UnreliableLatest] {
         for bytes in [1, 64] {
-            let (mut core, tx) = AsyncDriverCore::<Handle>::channel(config()).unwrap();
+            let (mut core, tx) = AsyncDriverCore::<Handle>::channel(AsyncTransportLimits {
+                max_sessions: 1,
+                ..config()
+            })
+            .unwrap();
             let tx = tx.for_session();
             let (event, _writer) = ready(A, &tx, Arc::default());
-            tx.send(event).await.unwrap();
+            tx.send_control(event).await.unwrap();
             let initial = tx.clock.now();
             core.flush(Timestamp(100_000_000));
             assert_eq!(core.active_session_count(), 0);
@@ -464,7 +515,7 @@ async fn flood_cannot_take_reliable_slots_or_bytes_and_flush_never_receives() {
                 .await
                 .unwrap();
             let later = Timestamp(arrival.as_micros() + 1_000_000);
-            tx.send(DriverEvent::Disconnected {
+            tx.send_control(DriverEvent::Disconnected {
                 session: A,
                 reason: DisconnectReason::RemoteClose(4),
             })
@@ -505,7 +556,7 @@ async fn reliable_fallback_sheds_snapshots_but_backpressures_fast_inputs() {
     let (mut core, tx) = AsyncDriverCore::<Handle>::channel(config()).unwrap();
     let tx = tx.for_session();
     let (event, _writer) = ready(A, &tx, Arc::default());
-    tx.send(event).await.unwrap();
+    tx.send_control(event).await.unwrap();
     let mut events = Vec::new();
     let _ = core.poll(Timestamp::ZERO, &mut events, PollBudget::default());
     events.clear();
@@ -672,26 +723,373 @@ async fn clock_anchors_at_first_host_sample_or_tracks_earlier_io() {
     assert_eq!(anchored.now(), Timestamp(900));
 }
 
-#[test]
-fn native_path_reports_loss_jitter_delay_and_receiver_confirmed_bytes() {
+#[tokio::test(start_paused = true)]
+async fn native_path_reports_loss_jitter_delay_and_receiver_confirmed_bytes() {
     let stats = SharedSessionStats::new(4096, Arc::default());
-    stats.store_path(Duration::from_millis(8), Duration::from_millis(6), 12000);
+    stats.store_live_rtt_and_path(Duration::from_millis(80), Duration::from_millis(6), 12000);
+    stats.store_path_samples(None, 4000);
+    stats.store_live_rtt_and_path(Duration::from_millis(8), Duration::from_millis(6), 12000);
     stats.store_loss(3, 200, 2);
     stats.record_sent(80);
-    stats.confirm_delivery(100, false);
+    stats.confirm_delivery(100);
+    tokio::time::advance(Duration::from_micros(1)).await;
+    stats.confirm_delivery(80);
     assert!(
         stats
             .snapshot_telemetry(Timestamp::ZERO)
             .acked_bandwidth_bps
             .is_none()
     );
-    stats.confirm_delivery(80, false);
+    tokio::time::advance(Duration::from_micros(99_999)).await;
+    stats.confirm_delivery(80);
     let tel = stats.snapshot_telemetry(Timestamp::ZERO);
     assert_eq!(tel.estimated_bandwidth_bps, Some(12_000_000));
-    assert!(tel.acked_bandwidth_bps.is_some_and(|bps| bps > 0));
+    assert_eq!(tel.smoothed_rtt_us, Some(8000));
+    assert_eq!(tel.acked_bandwidth_bps, Some(6400));
     assert_eq!(tel.max_consecutive_lost_run, 2);
     assert_eq!(tel.packet_loss_ppm, Some(15_000));
     assert_eq!(tel.queue_delay_us, Some(2000));
     assert_eq!(tel.jitter_us, Some(4000));
     assert!(tel.lanes.iter().all(|l| l.software_retransmits == 0));
+}
+
+struct BlockingHook(
+    std::sync::mpsc::Receiver<()>,
+    Option<tokio::sync::oneshot::Sender<()>>,
+);
+impl AuthHook for BlockingHook {
+    fn authenticate(&mut self, _: &[u8]) -> Result<PeerId, u16> {
+        if let Some(tx) = self.1.take() {
+            let _ = tx.send(());
+        }
+        let _ = self.0.recv_timeout(Duration::from_secs(3));
+        Ok(PeerId(23))
+    }
+}
+
+#[tokio::test]
+async fn slow_auth_and_queued_wait_share_deadline_without_stalling_runtime() -> std::io::Result<()>
+{
+    let (release, gate) = std::sync::mpsc::channel();
+    let (started, entered) = tokio::sync::oneshot::channel();
+    let auth = AuthExecutor::start(BlockingHook(gate, Some(started)), 1)?;
+    let (_stop, mut shutdown) = watch::channel(false);
+    let mut shutdown2 = shutdown.clone();
+    let deadline = Instant::now() + Duration::from_millis(100);
+    let (mut core, tx) =
+        AsyncDriverCore::<Handle>::channel(config()).map_err(std::io::Error::other)?;
+    let other = async {
+        assert!(matches!(
+            tokio::time::timeout_at(deadline, entered).await,
+            Ok(Ok(()))
+        ));
+        let id = SessionId::new(1, 1);
+        assert!(
+            tx.send_control(ready(id, &tx, Arc::default()).0)
+                .await
+                .is_ok()
+        );
+        assert!(
+            tx.receive(
+                data(id, 3),
+                &SharedSessionStats::new(32, tx.clock.clone()),
+                UnreliableCapability::Datagram
+            )
+            .await
+            .is_ok()
+        );
+        let mut events = Vec::new();
+        let _ = core.poll(Timestamp::ZERO, &mut events, PollBudget::default());
+        assert_eq!(events.len(), 2);
+        assert!(Instant::now() < deadline);
+    };
+    let (first, waiting, ()) = tokio::join!(
+        run_until_deadline_or_shutdown(
+            deadline,
+            &mut shutdown,
+            auth.authenticate(vec![], deadline.into_std())
+        ),
+        run_until_deadline_or_shutdown(
+            deadline,
+            &mut shutdown2,
+            auth.authenticate(vec![], deadline.into_std())
+        ),
+        other
+    );
+    assert_eq!(first, Err(HandshakeStepError::Deadline));
+    assert_eq!(waiting, Err(HandshakeStepError::Deadline));
+    drop(release);
+    let later = Instant::now() + Duration::from_secs(1);
+    assert_eq!(
+        run_until_deadline_or_shutdown(
+            later,
+            &mut shutdown,
+            auth.authenticate(vec![], later.into_std())
+        )
+        .await,
+        Ok(Ok(PeerId(23)))
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn unpolled_ready_blocks_the_next_handshake_ok_until_admission()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (tx, mut events) = EventSender::channel(AsyncTransportLimits {
+        inbound_event_capacity: 1,
+        max_sessions: 1,
+        ..config()
+    })?;
+    let active = Arc::new(tokio::sync::Semaphore::new(1));
+    let a = SessionId::new(1, 1);
+    let b = SessionId::new(2, 1);
+    tx.reserve_control()
+        .await
+        .map_err(|_| "driver closed")?
+        .send(ready(a, &tx, Arc::default()).0)
+        .map_err(|_| "invalid control event")?;
+    let closing = tx.finish_session(
+        active.clone().try_acquire_owned().ok(),
+        a,
+        DisconnectReason::RemoteClose(1),
+    );
+    tokio::pin!(closing);
+    assert!(
+        tokio::select! { biased; _ = &mut closing => false, _ = std::future::ready(()) => true }
+    );
+    let _b_slot = active.try_acquire_owned()?;
+    let (shutdown, mut rx) = watch::channel(false);
+    let wrote = std::cell::Cell::new(false);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    {
+        let handshake = send_handshake_ok(&tx, deadline, &mut rx, async {
+            wrote.set(true);
+            Ok::<_, ()>(())
+        });
+        tokio::pin!(handshake);
+        assert!(
+            tokio::select! { biased; _ = &mut handshake => false, _ = std::future::ready(()) => true }
+        );
+        assert!(!wrote.get());
+        shutdown.send(true)?;
+        assert!(matches!(handshake.await, Err(HandshakeStepError::Shutdown)));
+        assert!(!wrote.get());
+    }
+    drop(events.recv().await.ok_or("missing event")?);
+    closing.await;
+    drop(events.recv().await.ok_or("missing event")?);
+    let (_shutdown, mut rx) = watch::channel(false);
+    let permit = send_handshake_ok(&tx, deadline, &mut rx, async { Ok::<_, ()>(()) })
+        .await
+        .map_err(|_| "handshake failed")?;
+    assert!(permit.send(ready(b, &tx, Arc::default()).0).is_ok());
+    assert!(
+        matches!(events.try_recv(), Ok((DriverEvent::SessionReady { session, .. }, _)) if session == b)
+    );
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn fenced_max_frame_never_blocks_sibling_control() {
+    const MAX: usize = 256 * 1024;
+    for capacity in [MAX + 16, 2 * MAX + 16] {
+        let (mut core, tx) = AsyncDriverCore::<Handle>::channel(AsyncTransportLimits {
+            max_payload: MAX,
+            max_outbound_bytes_per_session: MAX,
+            max_inbound_bytes: capacity,
+            inbound_event_capacity: 8,
+            ..config()
+        })
+        .unwrap();
+        let a = tx.for_session();
+        let b = tx.for_session();
+        for id in [A, B] {
+            tx.send_control(ready(id, &tx, Arc::default()).0)
+                .await
+                .unwrap();
+        }
+        let mut out = Vec::new();
+        let budget = PollBudget {
+            max_bytes: 16,
+            max_events: 8,
+        };
+        let _ = core.poll(Timestamp::ZERO, &mut out, budget);
+        out.clear();
+        let sa = core.handle(A).unwrap().stats().clone();
+        let sb = core.handle(B).unwrap().stats().clone();
+        let mode = UnreliableCapability::Datagram;
+        for _ in 0..capacity / MAX {
+            a.receive(data(A, MAX), &sa, mode).await.unwrap();
+        }
+        assert_eq!(
+            core.poll(Timestamp::ZERO, &mut out, budget)
+                .blocked_event_min_bytes,
+            Some(MAX)
+        );
+        let blocked = a.receive(data(A, MAX), &sa, mode);
+        tokio::pin!(blocked);
+        tokio::select! { biased; _ = &mut blocked => panic!("session quota bypassed"), _ = std::future::ready(()) => {} }
+        tokio::time::timeout(Duration::from_secs(1), b.receive(data(B, 16), &sb, mode))
+            .await
+            .unwrap()
+            .unwrap();
+        let _ = core.poll(Timestamp::ZERO, &mut out, budget);
+        assert!(matches!(out.as_slice(), [TransportEvent::Message(m)] if m.session == B));
+        let _ = core.poll(
+            Timestamp::ZERO,
+            &mut out,
+            PollBudget {
+                max_bytes: MAX,
+                max_events: 1,
+            },
+        );
+        blocked.await.unwrap();
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn global_bytes_bypass_large_waiter_and_return_on_drop() {
+    let (tx, mut rx) = EventSender::<()>::channel(AsyncTransportLimits {
+        max_sessions: 3,
+        inbound_event_capacity: 8,
+        ..config()
+    })
+    .unwrap();
+    let stats = SharedSessionStats::new(32, tx.clock.clone());
+    let mode = UnreliableCapability::Datagram;
+    let a = tx.for_session();
+    let b = tx.for_session();
+    let c = tx.for_session();
+    a.receive(data(A, 32), &stats, mode).await.unwrap();
+    a.receive(data(A, 16), &stats, mode).await.unwrap();
+    let blocked = b.receive(data(B, 32), &stats, mode);
+    tokio::pin!(blocked);
+    tokio::select! { biased; _ = &mut blocked => panic!("global quota bypassed"), _ = std::future::ready(()) => {} }
+    tokio::time::timeout(
+        Duration::from_secs(1),
+        c.receive(data(SessionId::new(3, 1), 16), &stats, mode),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    drop(rx.try_recv().unwrap());
+    blocked.await.unwrap();
+}
+
+#[tokio::test]
+async fn snapshot_flood_leaves_fast_bytes_and_slots_untouched() {
+    for mode in [
+        UnreliableCapability::Datagram,
+        UnreliableCapability::PartialReliability,
+    ] {
+        let (tx, mut rx) = EventSender::<()>::channel(config()).unwrap();
+        let stats = SharedSessionStats::new(32, tx.clock.clone());
+        let mut msg = data(A, 64);
+        msg.lane = Lane::UnreliableLatest;
+        for _ in 0..10 {
+            tx.receive(msg.clone(), &stats, mode).await.unwrap();
+        }
+        msg.lane = Lane::UnreliableFast;
+        assert_eq!(
+            tx.send_control(DriverEvent::Inbound(msg.clone())).await,
+            Err(SendError::UnsupportedLane)
+        );
+        tx.receive(msg, &stats, mode).await.unwrap();
+        assert_eq!(
+            stats.snapshot_telemetry(Timestamp::ZERO).application_drops,
+            9
+        );
+        for lane in [Lane::UnreliableLatest, Lane::UnreliableFast] {
+            assert!(matches!(rx.try_recv(),Ok((DriverEvent::Inbound(m),_)) if m.lane==lane));
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn wire_handoff_accepts_immediate_reports_and_reverts_cancelled_bytes() {
+    let stats = SharedSessionStats::new(32, Arc::default());
+    tokio::time::advance(Duration::from_millis(100)).await;
+    let handoff = stats.begin_send(32);
+    stats.confirm_delivery(32);
+    handoff.commit();
+    drop(stats.begin_send(16));
+    assert_eq!(stats.sent_bytes(), 32);
+    assert_eq!(
+        stats
+            .snapshot_telemetry(Timestamp::ZERO)
+            .acked_bandwidth_bps,
+        Some(2560)
+    );
+}
+
+#[tokio::test]
+async fn churn_discards_stale_generations_and_duplicate_terminal_events() {
+    let (mut core, tx) = AsyncDriverCore::<Handle>::channel(AsyncTransportLimits {
+        inbound_event_capacity: 8,
+        ..config()
+    })
+    .unwrap();
+    let stats = SharedSessionStats::new(32, tx.clock.clone());
+    for generation in 1..=512 {
+        let id = SessionId::new(7, generation);
+        let stale = SessionId::new(7, generation - 1);
+        let reason = DisconnectReason::RemoteClose(1);
+        tx.send_control(ready(id, &tx, Arc::default()).0)
+            .await
+            .unwrap();
+        tx.receive(data(stale, 1), &stats, UnreliableCapability::Datagram)
+            .await
+            .unwrap();
+        tx.finish_session(None, stale, reason).await;
+        tx.finish_session(None, id, reason).await;
+        tx.receive(data(id, 1), &stats, UnreliableCapability::Datagram)
+            .await
+            .unwrap();
+        tx.finish_session(None, id, reason).await;
+        let mut events = Vec::new();
+        let outcome = core.poll(Timestamp::ZERO, &mut events, PollBudget::default());
+        assert!(
+            matches!(events.as_slice(),[TransportEvent::Connected { session, .. }, TransportEvent::Disconnected { session: closed, .. }] if *session == id && *closed == id)
+        );
+        assert!(!outcome.has_pending_work);
+        assert_eq!(core.active_session_count(), 0);
+    }
+}
+
+#[tokio::test]
+async fn sessionless_client_obeys_cumulative_budget_and_preserves_fifo() {
+    use reelback_core::ClientTransportEvent;
+    let (core, tx) = AsyncDriverCore::<Handle>::channel(config()).unwrap();
+    let mut core = core.opening(A, tokio::spawn(std::future::pending()));
+    let tx = tx.for_session();
+    let stats = SharedSessionStats::new(32, tx.clock.clone());
+    tx.send_control(ready(A, &tx, Arc::default()).0)
+        .await
+        .unwrap();
+    for len in [3, 4] {
+        tx.receive(data(A, len), &stats, UnreliableCapability::Datagram)
+            .await
+            .unwrap();
+    }
+    let mut events = Vec::new();
+    let budget = PollBudget {
+        max_bytes: 5,
+        max_events: 8,
+    };
+    assert!(
+        core.poll_client(Timestamp::ZERO, &mut events, budget)
+            .has_pending_work
+    );
+    assert!(
+        matches!(events.as_slice(),[ClientTransportEvent::Connected { .. }, ClientTransportEvent::Message { payload, .. }] if payload.len()==3)
+    );
+    events.clear();
+    assert!(
+        !core
+            .poll_client(Timestamp::ZERO, &mut events, budget)
+            .has_pending_work
+    );
+    assert!(
+        matches!(events.as_slice(),[ClientTransportEvent::Message { payload, .. }] if payload.len()==4)
+    );
 }

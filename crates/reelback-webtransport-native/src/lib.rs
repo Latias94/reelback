@@ -2,8 +2,8 @@
 //!
 //! Features:
 //! - Isolated `tokio` + `wtransport` crate (keeps `reelback-core` and root `reelback` 100% `#![no_std]` and runtime-free).
-//! - Fixed `2..=4` long-lived multiplexed `Lane::ReliableBulk` streams (`BulkHigh` / `BulkLow`),
-//!   eliminating dynamic per-transfer stream creation and Safari WebKit `#317084` stalls.
+//! - A fixed pool of two to four streams reserves slot zero for reliable unordered messages.
+//!   Bulk chunks rotate over all remaining streams.
 //! - Clock-skew-safe [`SelfSignedIdentity`] (`not_before = now - 1h`, `10..=13` days validity)
 //!   plus SHA-256 certificate hash pinning and ACME/PEM loader.
 //! - Zero Double-ARQ (`software_retransmits == 0`), `AuthHook` handshake gating, dynamic

@@ -16,12 +16,10 @@ mod supervisor;
 mod tests;
 
 use handshake::{run_client_session, run_server_session};
-use reelback_core::transport_framing::auth_close::{
-    decode_auth_close_reason, encode_auth_close_reason,
-};
 use reelback_driver_tokio::handshake::{
-    ServerAdmission, ServerHandshake, handshake_io, local_close, report_handshake_error,
-    run_until_deadline_or_shutdown, send_handshake_ok, validate_timeouts,
+    ServerAdmission, ServerHandshake, handshake_io, local_close, rejection_reason,
+    report_handshake_error, run_until_deadline_or_shutdown, send_handshake_ok, server_close_reason,
+    validate_timeouts,
 };
 use reelback_driver_tokio::{
     AsyncDriverCore, AsyncSessionHandle, AsyncTransportLimits, ControlPermit, DriverEvent,
@@ -31,7 +29,7 @@ use reelback_driver_tokio::{
 use std::fmt;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use reelback_core::{
@@ -80,7 +78,7 @@ pub struct WebTransportConfig {
     pub bulk_stream_pool_size: u8,
     /// Maximum single reliable message payload size in bytes (default `256 KiB`).
     pub max_reliable_message: usize,
-    /// Threshold separating priority `BulkHigh` (slot 0) from round-robin `BulkLow` (slots `1..pool`).
+    /// Preferred bulk chunk size advertised to the host. All bulk chunks use slots 1 and up.
     pub preferred_bulk_chunk: usize,
     /// Bounded outbound message queue capacity per lane per session (backpressure triggers `WouldBlock`).
     pub per_lane_queue_capacity: usize,
@@ -139,6 +137,11 @@ impl WebTransportConfig {
     /// Validates config parameters before starting an endpoint.
     pub fn validate(&self) -> Result<(), WebTransportError> {
         validate_async_limits(&self.async_limits()).map_err(WebTransportError::InvalidConfig)?;
+        if self.keepalive_interval_ms >= self.max_idle_timeout_ms {
+            return Err(WebTransportError::InvalidConfig(
+                "keepalive must precede idle timeout",
+            ));
+        }
         validate_timeouts([
             Duration::from_millis(self.keepalive_interval_ms),
             Duration::from_millis(self.max_idle_timeout_ms),
@@ -172,22 +175,29 @@ pub enum ClientTlsConfig {
 struct SessionHandle {
     peer_id: Option<PeerId>,
     lane0_tx: mpsc::Sender<QueuedMessage>,
-    /// Direct per-slot senders for the fixed `2..=4` bulk stream pool (zero double-buffering,
-    /// zero `BulkHigh` HoL blocking behind `BulkLow`).
+    /// Slot zero belongs to unordered messages. Bulk rotates over the rest.
     bulk_slot_txs: Vec<mpsc::Sender<QueuedMessage>>,
-    bulk_rr_low: AtomicUsize,
+    bulk_cursor: AtomicUsize,
     lane2_tx: mpsc::Sender<QueuedMessage>,
     gameplay_tx: mpsc::Sender<QueuedMessage>,
     snapshots: Arc<LatestSnapshotSlot>,
     close_tx: mpsc::Sender<DisconnectReason>,
     capabilities: TransportCapabilities,
-    preferred_bulk_chunk: usize,
+    connection: Weak<Connection>,
     stats: Arc<SharedSessionStats>,
 }
 
 impl AsyncSessionHandle for SessionHandle {
     fn stats(&self) -> &Arc<SharedSessionStats> {
         &self.stats
+    }
+
+    fn refresh_telemetry(&self) {
+        if let Some(conn) = self.connection.upgrade() {
+            let path = conn.quic_connection().stats().path;
+            self.stats
+                .store_live_rtt_and_path(path.rtt, path.min_rtt, path.cwnd);
+        }
     }
 
     fn peer_id(&self) -> Option<PeerId> {
@@ -216,18 +226,20 @@ impl AsyncSessionHandle for SessionHandle {
 
     fn writer(&self, message: &OutboundMessage) -> Option<&mpsc::Sender<QueuedMessage>> {
         match message.lane {
-            Lane::UnreliableFast | Lane::UnreliableLatest => Some(&self.lane0_tx),
+            Lane::UnreliableFast => Some(&self.lane0_tx),
             Lane::ReliableOrdered => Some(&self.lane2_tx),
             Lane::ReliableOrderedGameplay => Some(&self.gameplay_tx),
-            Lane::ReliableBulk | Lane::ReliableUnordered => {
+            Lane::ReliableUnordered => self.bulk_slot_txs.first(),
+            Lane::ReliableBulk => {
                 let count = self.bulk_slot_txs.len();
-                let slot = if count <= 1 || message.payload.len() <= self.preferred_bulk_chunk {
+                let slot = if count <= 1 {
                     0
                 } else {
-                    1 + self.bulk_rr_low.fetch_add(1, Ordering::Relaxed) % (count - 1)
+                    1 + self.bulk_cursor.fetch_add(1, Ordering::Relaxed) % (count - 1)
                 };
                 self.bulk_slot_txs.get(slot)
             }
+            _ => None,
         }
     }
 }
@@ -428,7 +440,7 @@ impl WebTransportClientDriver {
                 session_id,
                 config,
                 shutdown_rx,
-                event_tx,
+                event_tx.for_session(),
                 rt_inner,
             )
             .await;

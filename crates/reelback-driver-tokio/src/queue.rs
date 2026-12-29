@@ -8,7 +8,7 @@ use reelback_core::{
 };
 use std::sync::{
     Arc, Mutex,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc};
 
@@ -17,6 +17,48 @@ pub struct InboundCredit {
     _slot: OwnedSemaphorePermit,
     _data_slot: Option<OwnedSemaphorePermit>,
     _bytes: Option<OwnedSemaphorePermit>,
+    _global: Option<GlobalCredit>,
+}
+
+// Never queue a partial acquisition on the global budget. A large waiter
+// must leave every free byte available to smaller frames on other sessions.
+struct BytePool {
+    available: AtomicUsize,
+    released: Notify,
+}
+
+impl BytePool {
+    async fn acquire(self: &Arc<Self>, size: usize) -> GlobalCredit {
+        loop {
+            // notify_waiters also wakes a future created but not yet polled.
+            let released = self.released.notified();
+            if self
+                .available
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |free| {
+                    free.checked_sub(size)
+                })
+                .is_ok()
+            {
+                return GlobalCredit {
+                    pool: self.clone(),
+                    size,
+                };
+            }
+            released.await;
+        }
+    }
+}
+
+struct GlobalCredit {
+    pool: Arc<BytePool>,
+    size: usize,
+}
+
+impl Drop for GlobalCredit {
+    fn drop(&mut self) {
+        self.pool.available.fetch_add(self.size, Ordering::Relaxed);
+        self.pool.released.notify_waiters();
+    }
 }
 
 /// Bounded event channel consumer.
@@ -26,9 +68,13 @@ pub type EventReceiver<H> = mpsc::Receiver<(DriverEvent<H>, InboundCredit)>;
 pub struct EventSender<H> {
     byte_limit: usize,
     tx: mpsc::Sender<(DriverEvent<H>, InboundCredit)>,
-    unreliable_slots: Arc<Semaphore>,
-    unreliable_bytes: Arc<Semaphore>,
-    reliable_bytes: Arc<Semaphore>,
+    fast_slots: Arc<Semaphore>,
+    fast_bytes: Arc<Semaphore>,
+    latest_slots: Arc<Semaphore>,
+    latest_bytes: Arc<Semaphore>,
+    session_limit: usize,
+    session_reliable_bytes: Arc<Semaphore>,
+    reliable_bytes: Arc<BytePool>,
     shared_reliable: Arc<Semaphore>,
     reliable_slots: Arc<Semaphore>,
     control: Arc<Semaphore>,
@@ -59,8 +105,12 @@ impl<H> Clone for EventSender<H> {
         Self {
             tx: self.tx.clone(),
             clock: self.clock.clone(),
-            unreliable_slots: self.unreliable_slots.clone(),
-            unreliable_bytes: self.unreliable_bytes.clone(),
+            fast_slots: self.fast_slots.clone(),
+            fast_bytes: self.fast_bytes.clone(),
+            latest_slots: self.latest_slots.clone(),
+            latest_bytes: self.latest_bytes.clone(),
+            session_limit: self.session_limit,
+            session_reliable_bytes: self.session_reliable_bytes.clone(),
             reliable_bytes: self.reliable_bytes.clone(),
             byte_limit: self.byte_limit,
             shared_reliable: self.shared_reliable.clone(),
@@ -81,21 +131,29 @@ impl<H> EventSender<H> {
     ) {
         drop(active);
         let _ = self
-            .send(DriverEvent::Disconnected { session, reason })
+            .send_control(DriverEvent::Disconnected { session, reason })
             .await;
     }
     /// Allocate data slots plus per-session and independent lifecycle capacity.
     pub fn channel(config: AsyncTransportLimits) -> Result<(Self, EventReceiver<H>), &'static str> {
         validate_async_limits(&config)?;
         let capacity = config.inbound_event_capacity;
+        let session_limit = config.session_byte_limit();
         let (tx, rx) = mpsc::channel(config.channel_capacity());
         Ok((
             Self {
                 tx,
                 byte_limit: config.max_inbound_bytes,
-                unreliable_slots: Arc::new(Semaphore::new(capacity)),
-                unreliable_bytes: Arc::new(Semaphore::new(config.max_inbound_bytes)),
-                reliable_bytes: Arc::new(Semaphore::new(config.max_inbound_bytes)),
+                fast_slots: Arc::new(Semaphore::new(capacity)),
+                fast_bytes: Arc::new(Semaphore::new(config.max_inbound_bytes)),
+                latest_slots: Arc::new(Semaphore::new(capacity)),
+                latest_bytes: Arc::new(Semaphore::new(config.max_inbound_bytes)),
+                session_limit,
+                session_reliable_bytes: Arc::new(Semaphore::new(session_limit)),
+                reliable_bytes: Arc::new(BytePool {
+                    available: AtomicUsize::new(config.max_inbound_bytes),
+                    released: Notify::new(),
+                }),
                 shared_reliable: Arc::new(Semaphore::new(capacity)),
                 reliable_slots: Arc::new(Semaphore::new(capacity + config.max_sessions)),
                 control: Arc::new(Semaphore::new(config.max_sessions.max(capacity))),
@@ -114,6 +172,7 @@ impl<H> EventSender<H> {
     pub fn for_session(&self) -> Self {
         Self {
             session_slot: Arc::new(Semaphore::new(1)),
+            session_reliable_bytes: Arc::new(Semaphore::new(self.session_limit)),
             ..self.clone()
         }
     }
@@ -136,6 +195,7 @@ impl<H> EventSender<H> {
                 _slot: slot,
                 _bytes: None,
                 _data_slot: None,
+                _global: None,
             },
         })
     }
@@ -174,21 +234,30 @@ impl<H> EventSender<H> {
     }
 
     async fn send_inbound(&self, msg: InboundMessage, sheddable: bool) -> Result<(), SendError> {
-        let maximum = self.byte_limit.min(u32::MAX as usize);
+        let maximum = if sheddable {
+            self.byte_limit
+        } else {
+            self.session_limit
+        }
+        .min(u32::MAX as usize);
         let actual = msg.payload.len();
         if actual > maximum {
             return Err(SendError::TooLarge { actual, maximum });
         }
         let size = actual as u32;
+        let latest = msg.lane.is_replaceable();
         let event = DriverEvent::Inbound(msg);
         if sheddable {
-            let slot = self
-                .unreliable_slots
+            let (slots, bytes) = if latest {
+                (&self.latest_slots, &self.latest_bytes)
+            } else {
+                (&self.fast_slots, &self.fast_bytes)
+            };
+            let slot = slots
                 .clone()
                 .try_acquire_owned()
                 .map_err(|_| SendError::WouldBlock)?;
-            let bytes = self
-                .unreliable_bytes
+            let bytes = bytes
                 .clone()
                 .try_acquire_many_owned(size)
                 .map_err(|_| SendError::WouldBlock)?;
@@ -196,12 +265,17 @@ impl<H> EventSender<H> {
                 _slot: slot,
                 _bytes: Some(bytes),
                 _data_slot: None,
+                _global: None,
             };
             return self.tx.try_send((event, credit)).map_err(|err| match err {
                 mpsc::error::TrySendError::Full(_) => SendError::WouldBlock,
                 mpsc::error::TrySendError::Closed(_) => SendError::Closed,
             });
         }
+        let bytes = tokio::select! {
+            permit = self.session_reliable_bytes.clone().acquire_many_owned(size) => permit.map_err(|_| SendError::Closed)?,
+            _ = self.tx.closed() => return Err(SendError::Closed),
+        };
         let slot = tokio::select! {
             biased;
             permit = self.session_slot.clone().acquire_owned() => permit,
@@ -215,8 +289,8 @@ impl<H> EventSender<H> {
             permit = self.reliable_slots.clone().acquire_owned() => permit.map_err(|_| SendError::Closed)?,
             _ = self.tx.closed() => return Err(SendError::Closed),
         };
-        let bytes = tokio::select! {
-            permit = self.reliable_bytes.clone().acquire_many_owned(size) => permit.map_err(|_| SendError::Closed)?,
+        let global = tokio::select! {
+            permit = self.reliable_bytes.acquire(actual) => permit,
             _ = self.tx.closed() => return Err(SendError::Closed),
         };
         self.tx
@@ -226,27 +300,22 @@ impl<H> EventSender<H> {
                     _slot: slot,
                     _bytes: Some(bytes),
                     _data_slot: Some(data_slot),
+                    _global: Some(global),
                 },
             ))
             .await
             .map_err(|_| SendError::Closed)
     }
 
-    /// Backpressure data independently of handshake and terminal traffic.
-    pub async fn send(&self, event: DriverEvent<H>) -> Result<(), SendError> {
-        match event {
-            DriverEvent::Inbound(msg) => {
-                let sheddable = msg.lane.is_unreliable();
-                self.send_inbound(msg, sheddable).await
-            }
-            other => {
-                self.reserve_control()
-                    .await?
-                    .send(other)
-                    .map_err(|_| SendError::Closed)?;
-                Ok(())
-            }
+    /// Publish lifecycle and limit changes. Payloads must go through [Self::receive].
+    pub async fn send_control(&self, event: DriverEvent<H>) -> Result<(), SendError> {
+        if matches!(event, DriverEvent::Inbound(_)) {
+            return Err(SendError::UnsupportedLane);
         }
+        self.reserve_control()
+            .await?
+            .send(event)
+            .map_err(|_| SendError::UnsupportedLane)
     }
 }
 
@@ -343,7 +412,9 @@ impl LatestSnapshotSlot {
         if guard.take().is_some() {
             stats.record_drop();
         }
-        if stats.queued_bytes() >= backpressure_bytes {
+        if backpressure_bytes == 0
+            || stats.queued_bytes().saturating_add(message.payload.len()) > backpressure_bytes
+        {
             stats.record_drop();
             return Ok(());
         }

@@ -4,8 +4,9 @@ use crate::{
     DATAGRAM_TAG_PING, DATAGRAM_TAG_PONG, DecodedDatagram, FRAME_TAG_HANDSHAKE_REJECT,
     HandshakeResponse, WtStreamRole, decode_datagram, decode_handshake_response,
     encode_handshake_reject, encode_keepalive_datagram, encode_lane_datagram,
-    encode_received_bytes, encode_stream_frame, stream_data_lane, stream_data_tag,
+    encode_received_bytes, stream_data_lane, stream_data_tag,
 };
+use reelback_driver_tokio::handshake::AdmissionRejection;
 use tokio::sync::oneshot;
 use wtransport::error::{ConnectionError, StreamReadError, StreamReadExactError};
 
@@ -66,17 +67,18 @@ pub(super) async fn run_active_session(
         .min(config.max_inbound_bytes)
         .min(config.max_outbound_bytes_per_session);
     let caps = config.capabilities();
-    let mtu = Arc::new(PathMtu {
-        limits_state: Mutex::new(limits),
+    let mut mtu = PathMtu {
+        limits_state: limits,
         max_fast_bytes: config
             .max_inbound_bytes
             .min(config.max_outbound_bytes_per_session),
-    });
+    };
     let stats = Arc::new(SharedSessionStats::new(
         config.max_outbound_bytes_per_session,
         event_tx.clock.clone(),
     ));
-    sample_path(&conn, &stats);
+    let mut samples = PathSamples::default();
+    samples.sample_path(&conn, &stats);
 
     let (lane0_tx, mut lane0_rx) = mpsc::channel::<QueuedMessage>(config.per_lane_queue_capacity);
     let snapshots = Arc::new(LatestSnapshotSlot::default());
@@ -84,8 +86,7 @@ pub(super) async fn run_active_session(
     let (lane2_tx, lane2_rx) = mpsc::channel::<QueuedMessage>(config.per_lane_queue_capacity);
     let (close_tx, mut close_rx) = mpsc::channel::<DisconnectReason>(4);
 
-    // Direct per-slot channels for the fixed 2..=4 bulk pool (zero double-buffering and zero
-    // BulkHigh HoL blocking behind BulkLow).
+    // Direct per-stream queues keep unordered traffic independent of bulk writes.
     let pool_len = bulk_streams.len().max(1);
     let per_slot_cap = (config.per_lane_queue_capacity / pool_len).max(1);
     let mut bulk_slot_txs = Vec::with_capacity(pool_len);
@@ -108,13 +109,13 @@ pub(super) async fn run_active_session(
         peer_id,
         lane0_tx,
         bulk_slot_txs,
-        bulk_rr_low: AtomicUsize::new(0),
+        bulk_cursor: AtomicUsize::new(0),
         lane2_tx,
         gameplay_tx,
         snapshots: snapshots.clone(),
         close_tx,
         capabilities: caps,
-        preferred_bulk_chunk: config.preferred_bulk_chunk,
+        connection: Arc::downgrade(&conn),
         stats: Arc::clone(&stats),
     };
     let _ = ready.send(InternalEvent::SessionReady {
@@ -126,7 +127,7 @@ pub(super) async fn run_active_session(
     let accept_auth_reject = peer_id.is_none();
     // Only the ordered stream carries post-connect rejection frames.
     let (auth_reject, ordered_control) = if peer_id.is_some() {
-        let (auth_reject_tx, auth_reject_rx) = oneshot::channel::<u16>();
+        let (auth_reject_tx, auth_reject_rx) = oneshot::channel::<AdmissionRejection>();
         let (auth_reject_flushed_tx, auth_reject_flushed_rx) = oneshot::channel();
         (
             Some((auth_reject_tx, auth_reject_flushed_rx)),
@@ -181,8 +182,20 @@ pub(super) async fn run_active_session(
     tx_task.spawn_on(
         async move {
             let datagrams = async {
+                let mut ticker = probe_interval(Duration::from_millis(config.keepalive_interval_ms));
+                let mut seq = 0_u64;
                 loop {
                     let queued = tokio::select! {
+                        _ = ticker.tick() => {
+                            samples.sample_path(&c, &st);
+                            seq = seq.wrapping_add(1);
+                            let _ = c.send_datagram(encode_keepalive_datagram(DATAGRAM_TAG_PING, seq).as_slice());
+                            let _ = c.send_datagram(encode_received_bytes(st.received_bytes()).as_slice());
+                            if publish_mtu(&mut mtu, &c, &events, session_id).await.is_err() {
+                                return DisconnectReason::LocalClose(0);
+                            }
+                            continue;
+                        }
                         msg = lane0_rx.recv() => msg,
                         msg = tokio::task::coop::cooperative(snapshots.recv_latest()) => msg,
                     };
@@ -204,38 +217,21 @@ pub(super) async fn run_active_session(
                         st.record_drop();
                         continue;
                     }
+                    let handoff = st.begin_send(msg.payload.len());
                     if c.send_datagram(wire).is_ok() {
-                        st.record_sent(msg.payload.len());
+                        handoff.commit();
                     } else {
+                        drop(handoff);
                         st.record_drop();
-                        if publish_mtu(&mtu, &c, &events, session_id).await.is_err() {
+                        if publish_mtu(&mut mtu, &c, &events, session_id).await.is_err() {
                             return DisconnectReason::LocalClose(0);
                         }
-                    }
-                }
-            };
-            let sampler = async {
-                let mut seq = 0_u64;
-                let mut ticker =
-                    tokio::time::interval(Duration::from_millis(config.keepalive_interval_ms));
-                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-                loop {
-                    ticker.tick().await;
-                    sample_path(&c, &st);
-                    seq = seq.wrapping_add(1);
-                    let _ = c.send_datagram(
-                        encode_keepalive_datagram(DATAGRAM_TAG_PING, seq).as_slice(),
-                    );
-                    let _ = c.send_datagram(encode_received_bytes(st.received_bytes()).as_slice());
-                    if publish_mtu(&mtu, &c, &events, session_id).await.is_err() {
-                        return DisconnectReason::LocalClose(0);
                     }
                 }
             };
             tokio::select! {
                 reason = multiplex(writers) => reason,
                 reason = datagrams => reason,
-                reason = sampler => reason,
             }
         },
         &rt,
@@ -268,7 +264,7 @@ pub(super) async fn run_active_session(
                     let pong = encode_keepalive_datagram(DATAGRAM_TAG_PONG, seq);
                     let _ = conn.send_datagram(pong.as_slice());
                 }
-                Ok(DecodedDatagram::ReceivedBytes(bytes)) => stats.confirm_delivery(bytes, false),
+                Ok(DecodedDatagram::ReceivedBytes(bytes)) => stats.confirm_delivery(bytes),
                 Ok(DecodedDatagram::Pong(_)) | Err(_) => {}
             }
             tokio::task::consume_budget().await;
@@ -305,17 +301,21 @@ pub(super) async fn run_active_session(
     };
 
     match disconnect_reason {
-        DisconnectReason::AuthRejected(code) => {
-            // QUIC CONNECTION_CLOSE alone does not expose the reason to browser clients.
-            if let Some((auth_reject_tx, auth_reject_flushed_rx)) = auth_reject {
-                let _ = auth_reject_tx.send(code);
-                let _ = tokio::time::timeout(REJECT_FLUSH_TIMEOUT, auth_reject_flushed_rx).await;
+        DisconnectReason::AuthRejected(_) | DisconnectReason::ServerFull => {
+            let rejection = match disconnect_reason {
+                DisconnectReason::AuthRejected(code) => AdmissionRejection::Auth(code),
+                _ => AdmissionRejection::Full,
+            };
+            // Browser clients also need a rejection on the ordered stream.
+            if let Some((reject_tx, flushed)) = auth_reject {
+                let _ = reject_tx.send(rejection);
+                let _ = tokio::time::timeout(REJECT_FLUSH_TIMEOUT, flushed).await;
                 let _ = tokio::time::timeout(Duration::from_millis(100), conn.closed()).await;
             }
-            conn_guard.close_now(u32::from(code), encode_auth_close_reason(code).as_bytes());
-        }
-        DisconnectReason::ServerFull => {
-            conn_guard.close_now(503, b"FULL:503");
+            conn_guard.close_now(
+                u32::from(rejection.reason().0),
+                rejection.close_marker().as_bytes(),
+            );
         }
         DisconnectReason::LocalClose(code)
         | DisconnectReason::RemoteClose(code)
@@ -331,14 +331,51 @@ pub(super) async fn run_active_session(
         .await;
 }
 
-fn sample_path(conn: &Connection, stats: &SharedSessionStats) {
-    let path = conn.quic_connection().stats().path;
-    stats.store_path(conn.rtt(), path.min_rtt, path.cwnd);
-    stats.store_loss(
-        path.lost_packets,
-        path.sent_packets.saturating_sub(path.sent_plpmtud_probes),
-        0,
-    );
+fn probe_interval(period: Duration) -> tokio::time::Interval {
+    let mut ticker = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    ticker
+}
+
+#[derive(Default)]
+struct PathSamples {
+    previous: Option<(u64, u64, Duration)>,
+    loss_ppm: Option<u32>,
+    jitter_us: u64,
+}
+
+impl PathSamples {
+    fn sample_path(&mut self, conn: &Connection, stats: &SharedSessionStats) {
+        let path = conn.quic_connection().stats().path;
+        self.observe(
+            path.lost_packets,
+            path.sent_packets.saturating_sub(path.sent_plpmtud_probes),
+            path.rtt,
+        );
+        stats.store_path_samples(self.loss_ppm, self.jitter_us);
+    }
+
+    fn observe(&mut self, lost: u64, sent: u64, srtt: Duration) {
+        let Some((old_lost, old_sent, old_rtt)) = self.previous.replace((lost, sent, srtt)) else {
+            return;
+        };
+        if sent < old_sent || lost < old_lost {
+            self.loss_ppm = None;
+            self.jitter_us = 0;
+            return;
+        }
+        // Quinn exposes SRTT but not RTTVAR. Track variation between periodic
+        // samples separately so host polling never smooths the live SRTT again.
+        let change = srtt.abs_diff(old_rtt).as_micros();
+        self.jitter_us =
+            u64::try_from((3 * u128::from(self.jitter_us) + change) / 4).unwrap_or(u64::MAX);
+        let sent_delta = sent - old_sent;
+        if sent_delta > 0 {
+            let sample = (u128::from((lost - old_lost).min(sent_delta)) * 1_000_000
+                / u128::from(sent_delta)) as u32;
+            self.loss_ppm = Some(self.loss_ppm.map_or(sample, |old| (3 * old + sample) / 4));
+        }
+    }
 }
 
 // At most six pinned futures. Rotate the first poll so one busy stream cannot
@@ -370,48 +407,41 @@ fn specificity(reason: DisconnectReason) -> u8 {
     }
 }
 
-// FIN and write errors can race APPLICATION_CLOSE. Poll the connection once more after
-// joining the lane, without waiting for a live half-closed connection to terminate.
-async fn resolve_lane_exit(
+// FIN/reset can arrive just ahead of APPLICATION_CLOSE.
+pub(super) async fn resolve_lane_exit(
     lane_reason: DisconnectReason,
     closed: impl Future<Output = DisconnectReason>,
 ) -> DisconnectReason {
-    tokio::select! {
-        biased;
-        reason = closed => if specificity(reason) >= specificity(lane_reason) { reason } else { lane_reason },
-        _ = std::future::ready(()) => lane_reason,
+    match tokio::time::timeout(Duration::from_millis(25), closed).await {
+        Ok(reason) if specificity(reason) >= specificity(lane_reason) => reason,
+        _ => lane_reason,
     }
 }
 
 struct PathMtu {
-    limits_state: Mutex<PayloadLimits>,
+    limits_state: PayloadLimits,
     max_fast_bytes: usize,
 }
 impl PathMtu {
-    /// Atomically checks QUIC `max_datagram_size()` under a single lock so concurrent observers
-    /// can never regress `PayloadLimits.revision`.
-    fn check_mtu_update(&self, conn: &Connection) -> Option<PayloadLimits> {
-        let mut guard = self
-            .limits_state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+    fn check_mtu_update(&mut self, conn: &Connection) -> Option<PayloadLimits> {
+        let limits = &mut self.limits_state;
         let new_max = current_max_unreliable_payload(conn).min(self.max_fast_bytes);
-        if new_max == guard.max_unreliable_payload {
+        if new_max == limits.max_unreliable_payload {
             return None;
         }
-        guard.max_unreliable_payload = new_max;
-        guard.revision = guard.revision.saturating_add(1);
-        Some(*guard)
+        limits.max_unreliable_payload = new_max;
+        limits.revision = limits.revision.saturating_add(1);
+        Some(*limits)
     }
 }
 async fn publish_mtu(
-    mtu: &PathMtu,
+    mtu: &mut PathMtu,
     conn: &Connection,
     tx: &EventSender,
     session: SessionId,
 ) -> Result<(), reelback_core::SendError> {
     if let Some(limits) = mtu.check_mtu_update(conn) {
-        tx.send(InternalEvent::LimitsChanged { session, limits })
+        tx.send_control(InternalEvent::LimitsChanged { session, limits })
             .await?;
     }
     Ok(())
@@ -423,13 +453,19 @@ async fn write_reliable(
     stats: Arc<SharedSessionStats>,
     max_payload: usize,
     timeout: Duration,
-    control: Option<(oneshot::Receiver<u16>, oneshot::Sender<()>)>,
+    control: Option<(oneshot::Receiver<AdmissionRejection>, oneshot::Sender<()>)>,
 ) -> DisconnectReason {
     let (reject, flushed) = control.unzip();
     let reason = write_data_frames(&mut stream, rx, stats, max_payload, timeout, reject).await;
-    if let (DisconnectReason::AuthRejected(code), Some(flushed)) = (reason, flushed) {
+    let rejection = match reason {
+        DisconnectReason::AuthRejected(code) => AdmissionRejection::Auth(code),
+        DisconnectReason::ServerFull => AdmissionRejection::Full,
+        _ => return reason,
+    };
+    if let Some(flushed) = flushed {
+        let (code, body) = rejection.reason();
         let _ = tokio::time::timeout(REJECT_FLUSH_TIMEOUT, async {
-            if let Ok(frame) = encode_handshake_reject(code, "auth rejected")
+            if let Ok(frame) = encode_handshake_reject(code, body)
                 && stream.write_all(&frame).await.is_ok()
             {
                 let _ = stream.finish().await;
@@ -447,7 +483,7 @@ pub(super) async fn write_data_frames(
     stats: Arc<SharedSessionStats>,
     max_payload: usize,
     timeout: Duration,
-    mut reject: Option<oneshot::Receiver<u16>>,
+    mut reject: Option<oneshot::Receiver<AdmissionRejection>>,
 ) -> DisconnectReason {
     loop {
         // Switch only at frame boundaries. Dropping the driver closes the data queue
@@ -455,7 +491,7 @@ pub(super) async fn write_data_frames(
         let queued = if let Some(reject) = &mut reject {
             tokio::select! {
                 biased;
-                code = reject => return code.map_or(DisconnectReason::LocalClose(0), DisconnectReason::AuthRejected),
+                rejection = reject => return rejection.map_or(DisconnectReason::LocalClose(0), AdmissionRejection::disconnect_reason),
                 Some(queued) = rx.recv() => queued,
             }
         } else if let Some(queued) = rx.recv().await {
@@ -469,40 +505,56 @@ pub(super) async fn write_data_frames(
         let Some(tag) = stream_data_tag(msg.lane) else {
             return DisconnectReason::TransportFault(11);
         };
-        let Ok(frame) = encode_stream_frame(tag, &msg.payload, max_payload) else {
+        let Some(header) = crate::protocol::stream_header(tag, msg.payload.len(), max_payload)
+        else {
             return DisconnectReason::TransportFault(10);
         };
-        // Reset the progress timer only after the stream accepts bytes. A partial
-        // frame is never retried on a different stream.
-        let mut remaining = frame.as_slice();
-        while !remaining.is_empty() {
-            let write = tokio::io::AsyncWriteExt::write(&mut stream, remaining);
-            match tokio::time::timeout(timeout, write).await {
-                Ok(Ok(0) | Err(_)) => return DisconnectReason::TransportFault(12),
-                Ok(Ok(n)) => {
-                    let Some(rest) = remaining.get(n..) else {
-                        return DisconnectReason::TransportFault(12);
-                    };
-                    remaining = rest;
-                }
-                Err(_) => return DisconnectReason::TimedOut,
-            }
+        // Keep the per-progress deadline even on partial writes. No payload copy.
+        if let Err(reason) = write_segment(&mut stream, &header, timeout).await {
+            return reason;
         }
-        stats.record_sent(msg.payload.len());
+        let handoff = stats.begin_send(msg.payload.len());
+        if let Err(reason) = write_segment(&mut stream, &msg.payload, timeout).await {
+            return reason;
+        }
+        handoff.commit();
         tokio::task::yield_now().await;
     }
 }
 
+async fn write_segment(
+    stream: &mut (impl tokio::io::AsyncWrite + Unpin),
+    mut bytes: &[u8],
+    timeout: Duration,
+) -> Result<(), DisconnectReason> {
+    use tokio::io::AsyncWriteExt;
+    let fault = DisconnectReason::TransportFault(12);
+    while !bytes.is_empty() {
+        let n = tokio::time::timeout(timeout, stream.write(bytes))
+            .await
+            .map_err(|_| DisconnectReason::TimedOut)?
+            .map_err(|_| fault)?;
+        if n == 0 {
+            return Err(fault);
+        }
+        bytes = bytes.get(n..).ok_or(fault)?;
+    }
+    Ok(())
+}
+
 fn map_application_close(code: u64, reason: &[u8], accept_auth_reject: bool) -> DisconnectReason {
     if let Ok(reason) = std::str::from_utf8(reason)
-        && let Some(auth_code) = decode_auth_close_reason(reason, accept_auth_reject)
+        && let Some(rejection) = server_close_reason(reason, accept_auth_reject)
     {
-        return DisconnectReason::AuthRejected(auth_code);
+        return rejection;
     }
     DisconnectReason::RemoteClose(u16::try_from(code).unwrap_or(u16::MAX))
 }
 
-fn map_connection_error(err: ConnectionError, accept_auth_reject: bool) -> DisconnectReason {
+pub(super) fn map_connection_error(
+    err: ConnectionError,
+    accept_auth_reject: bool,
+) -> DisconnectReason {
     match err {
         ConnectionError::ApplicationClosed(close) => map_application_close(
             close.code().into_inner(),
@@ -599,9 +651,10 @@ async fn read_frame_body(
     stream.read_exact(&mut payload).await.map_err(|_| fault)?;
     if tag == FRAME_TAG_HANDSHAKE_REJECT {
         return Err(match decode_handshake_response(tag, &payload) {
-            Ok(HandshakeResponse::Rejected { reason_code, .. }) => {
-                DisconnectReason::AuthRejected(reason_code)
-            }
+            Ok(HandshakeResponse::Rejected {
+                reason_code,
+                reason,
+            }) => rejection_reason(reason_code, &reason),
             _ => fault,
         });
     }
@@ -673,7 +726,7 @@ mod tests {
                         _ => WtStreamRole::Bulk(0),
                     };
                     let tag = stream_data_tag(lane).ok_or(malformed)?;
-                    let frame = encode_stream_frame(tag, bytes, 64)?;
+                    let frame = crate::encode_stream_frame(tag, bytes, 64)?;
                     let body = frame.get(4..).ok_or(malformed)?;
                     assert_eq!(
                         read_frame_body(body, body.len(), role, 64, false).await,
@@ -752,20 +805,25 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn lane_exit_prefers_a_ready_close_but_never_waits_for_one() {
+    #[tokio::test(start_paused = true)]
+    async fn lane_exit_allows_a_bounded_grace_period_for_application_close() {
         for lane in [RemoteClose(0), TransportFault(11), TransportFault(12)] {
             let rejected = map_application_close(409, b"AUTH:409", true);
             assert_eq!(
                 resolve_lane_exit(lane, ready(rejected)).await,
                 AuthRejected(409)
             );
-            let immediate = tokio::select! {
-                biased;
-                reason = resolve_lane_exit(lane, pending()) => Some(reason),
-                _ = ready(()) => None,
+            let late = async {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                DisconnectReason::ServerFull
             };
-            assert_eq!(immediate, Some(lane));
+            assert_eq!(
+                resolve_lane_exit(lane, late).await,
+                DisconnectReason::ServerFull
+            );
+            let start = tokio::time::Instant::now();
+            assert_eq!(resolve_lane_exit(lane, pending()).await, lane);
+            assert!(start.elapsed() >= Duration::from_millis(25));
         }
     }
 
@@ -792,5 +850,77 @@ mod tests {
         ] {
             assert_eq!(map_application_close(409, reason, true), RemoteClose(409));
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn first_probe_waits_for_the_configured_interval() {
+        let start = tokio::time::Instant::now();
+        let period = Duration::from_millis(20);
+        let mut ticker = probe_interval(period);
+        assert_eq!(ticker.tick().await, start + period);
+        assert_eq!(ticker.tick().await, start + period * 2);
+    }
+
+    #[test]
+    fn recent_loss_is_visible_after_a_long_clean_window() {
+        let mut samples = PathSamples::default();
+        samples.observe(0, 10, Duration::from_millis(10));
+        samples.observe(0, 1_000_000, Duration::from_millis(10));
+        assert_eq!(samples.loss_ppm, Some(0));
+        samples.observe(5, 1_000_010, Duration::from_millis(30));
+        assert_eq!(samples.loss_ppm, Some(125_000));
+        assert_eq!(samples.jitter_us, 5000);
+        samples.observe(5, 1_000_010, Duration::from_millis(30));
+        assert_eq!(samples.loss_ppm, Some(125_000));
+        samples.observe(5, 1_000_020, Duration::from_millis(30));
+        assert_eq!(samples.loss_ppm, Some(93_750));
+    }
+
+    #[tokio::test]
+    async fn full_and_hook_503_are_distinct_on_ordered_stream_and_close()
+    -> Result<(), crate::ProtocolError> {
+        for (rejection, marker, expected) in [
+            (
+                AdmissionRejection::Full,
+                reelback_driver_tokio::handshake::FULL_REASON,
+                DisconnectReason::ServerFull,
+            ),
+            (AdmissionRejection::Auth(503), "AUTH:503", AuthRejected(503)),
+        ] {
+            assert_eq!(rejection.close_marker(), marker);
+            let (code, body) = rejection.reason();
+            let wire = encode_handshake_reject(code, body)?;
+            let frame = wire.get(4..).ok_or(crate::ProtocolError::MalformedFrame)?;
+            assert_eq!(
+                read_frame_body(frame, frame.len(), WtStreamRole::Ordered, 32, true).await,
+                Err(expected)
+            );
+            assert_eq!(
+                map_application_close(503, marker.as_bytes(), true),
+                expected
+            );
+            assert_eq!(
+                map_application_close(503, marker.as_bytes(), false),
+                RemoteClose(503)
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn split_header_matches_wire_codec_for_empty_and_max_frames() -> Result<(), crate::ProtocolError>
+    {
+        for len in [0, 1, 16 * 1024, 256 * 1024] {
+            let payload = vec![1; len];
+            let wire = crate::encode_stream_frame(crate::FRAME_TAG_DATA, &payload, len)?;
+            let header = crate::protocol::stream_header(crate::FRAME_TAG_DATA, len, len)
+                .ok_or(crate::ProtocolError::MalformedFrame)?;
+            assert_eq!(wire.get(..5), Some(header.as_slice()));
+        }
+        assert_eq!(
+            crate::protocol::stream_header(1, usize::MAX, usize::MAX),
+            None
+        );
+        Ok(())
     }
 }

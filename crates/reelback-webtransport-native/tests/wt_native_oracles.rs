@@ -239,7 +239,7 @@ fn native_quic_three_lane_loopback_auth_backpressure_and_fixed_bulk_pool() {
     let expected_ord: Vec<u32> = (0..24u32).collect();
     assert_eq!(received_ord, expected_ord);
 
-    // 6. Lane 1 ReliableBulk fixed stream pool: 1 small BulkHigh + 2 large 180 KiB BulkLow chunks!
+    // Both small and large bulk chunks use the bulk portion of the fixed pool.
     let small_bulk: Vec<u8> = (0..1024u32).map(|v| (v & 0xff) as u8).collect();
     let large_a: Vec<u8> = (0..180_000u32).map(|v| ((v * 7) & 0xff) as u8).collect();
     let large_b: Vec<u8> = (0..180_000u32).map(|v| ((v * 13) & 0xff) as u8).collect();
@@ -986,6 +986,7 @@ async fn deferred_auth_and_sessionless_client_report_bidirectional_goodput() {
     let rt = tokio::runtime::Handle::current();
     let cfg = WebTransportConfig {
         keepalive_interval_ms: 50,
+        max_sessions: 1,
         ..Default::default()
     };
     let identity = SelfSignedIdentity::build_dev_lan(["localhost", "127.0.0.1"], 12).unwrap();
@@ -1041,7 +1042,7 @@ async fn deferred_auth_and_sessionless_client_report_bidirectional_goodput() {
         let id = local.first().unwrap().session_id();
         assert_eq!(ServerTransport::peer_id(&server, id), Some(PeerId(77)));
         assert_eq!(server.active_session_count(), 1);
-        server.complete_auth(reject, Err(403));
+        server.complete_auth(reject, Err(503));
         server.complete_auth(reject, Ok(PeerId(78)));
         let mut denied = Vec::new();
         while denied.is_empty() {
@@ -1051,9 +1052,28 @@ async fn deferred_auth_and_sessionless_client_report_bidirectional_goodput() {
         assert!(matches!(
             denied.as_slice(),
             [ClientTransportEvent::Disconnected {
-                reason: DisconnectReason::AuthRejected(403)
+                reason: DisconnectReason::AuthRejected(503)
             }]
         ));
+        let mut overflow = connect(vec![3]);
+        requests.clear();
+        while requests.is_empty() {
+            server.poll_auth_requests(&mut requests);
+            tokio::task::yield_now().await;
+        }
+        server.complete_auth(requests.pop().unwrap().id, Ok(PeerId(79)));
+        denied.clear();
+        while denied.is_empty() {
+            let _ = overflow.poll_client(now, &mut denied, PollBudget::default());
+            tokio::task::yield_now().await;
+        }
+        assert!(matches!(
+            denied.as_slice(),
+            [ClientTransportEvent::Disconnected {
+                reason: DisconnectReason::ServerFull
+            }]
+        ));
+        assert_eq!(server.active_session_count(), 1);
         ClientTransport::try_send(
             &mut client,
             OutboundMessage::reliable_gameplay(vec![3; 128]),
