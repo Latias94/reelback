@@ -51,12 +51,12 @@ fn arena<D: TransportDriver>(
     players: usize,
     local: usize,
     host: &mut World,
-) -> ArenaRoom<D, World> {
+) -> ArenaRoom<D, u64, u32> {
     let mut s = DeterministicSession::new(RollbackConfig::new(players, local, 8, 2), 0).unwrap();
     s.initialize(host, 42).unwrap();
     ArenaRoom::new(driver, s, RepeatLastInputPredictor, 5)
 }
-fn received<D: TransportDriver>(room: &mut ArenaRoom<D, World>) -> Vec<u64> {
+fn received<D: TransportDriver>(room: &mut ArenaRoom<D, u64, u32>) -> Vec<u64> {
     let mut events = vec![];
     let _ = room.poll(Timestamp::ZERO, PollBudget::default(), &mut events);
     events
@@ -108,7 +108,7 @@ impl<D: TransportDriver> TransportDriver for Reliable<D> {
     }
 }
 
-fn resume<D: TransportDriver>(room: &mut ArenaRoom<D, World>, host: &mut World, frame: u64) {
+fn resume<D: TransportDriver>(room: &mut ArenaRoom<D, u64, u32>, host: &mut World, frame: u64) {
     let anchor = CheckpointAnchor {
         basis: room.session().basis(),
         running_prefix: [0; 32],
@@ -178,7 +178,7 @@ fn seed_zero_preserves_lobby_bindings_only_on_first_initialization() {
     let client = server.connect_local_client(vec![]);
     let id = client.session_id();
     let session = DeterministicSession::new(RollbackConfig::new(2, 0, 8, 2), 0).unwrap();
-    let mut room = ArenaRoom::<_, World>::new(server, session, RepeatLastInputPredictor, 5);
+    let mut room = ArenaRoom::new(server, session, RepeatLastInputPredictor, 5);
     let mut host = World::default();
     received(&mut room);
     room.bind_peer_player(id, 1).unwrap();
@@ -193,7 +193,7 @@ fn seed_zero_preserves_lobby_bindings_only_on_first_initialization() {
     assert!(room.peer_ack(id).is_none());
     assert!(events.iter().any(|event| matches!(event,
         ArenaRoomEvent::PeerDisconnected {
-            session_id, reason: DisconnectReason::LocalClose(409)
+            session_id, reason: DisconnectReason::LocalClose(409),..
         } if *session_id == id
     )));
 }
@@ -242,7 +242,7 @@ fn rewrapped_session_sends_retained_local_history_before_live_sample() {
     let server = server_driver();
     let client = server.connect_local_client(vec![]);
     let id = client.session_id();
-    let mut left = ArenaRoom::<_, World>::new(
+    let mut left = ArenaRoom::new(
         Reliable(server),
         old.into_session(),
         RepeatLastInputPredictor,
@@ -307,17 +307,10 @@ fn rewrapped_session_reports_a_pruned_gap_on_both_capabilities() {
         let client = server.connect_local_client(vec![]);
         let id = client.session_id();
         let result = if reliable {
-            ArenaRoom::<_, World>::new(Reliable(server), s, RepeatLastInputPredictor, 1)
-                .bind_peer_player(id, 1)
+            ArenaRoom::new(Reliable(server), s, RepeatLastInputPredictor, 1).bind_peer_player(id, 1)
         } else {
-            ArenaRoom::<_, World>::with_telemetry(
-                server,
-                s,
-                RepeatLastInputPredictor,
-                1,
-                NoopTelemetrySink,
-            )
-            .bind_peer_player(id, 1)
+            ArenaRoom::with_telemetry(server, s, RepeatLastInputPredictor, 1, NoopTelemetrySink)
+                .bind_peer_player(id, 1)
         };
         assert_eq!(
             result,
@@ -598,7 +591,7 @@ fn stripping_twenty_byte_ack_keeps_seven_byte_record_and_atomic_pair() {
         packets.iter().map(|p| (p[0], p.len())).collect::<Vec<_>>(),
         [
             (WIRE_TAG_STATE_BATCH_COMPACT, 14 + 7 + 78),
-            (WIRE_TAG_SERVER_INPUT_ACK, 20)
+            (WIRE_TAG_SERVER_INPUT_ACK, 28)
         ]
     );
     assert_eq!(packets[0][1], 3);

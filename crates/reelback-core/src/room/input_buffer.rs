@@ -11,7 +11,7 @@ use crate::timeline::CompletedTick;
 pub struct PeerInputBufferConfig {
     /// Target arrival lead (in simulation ticks ahead of `server_sim_tick`) absorbing network
     /// jitter without forcing late drops (default `2`).
-    pub target_buffer_ticks: u16,
+    pub target_buffer_ticks: u8,
     /// Hard OOM bound on retained future input entries per peer (default `32`).
     pub max_buffered_ticks: usize,
     /// Maximum ticks ahead of `server_sim_tick` accepted from an untrusted client (default `32`).

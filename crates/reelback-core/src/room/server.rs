@@ -544,7 +544,7 @@ pub struct ServerRoom {
     next_despawn_seq: u64,
     peers: BTreeMap<SessionId, ServerPeerState>,
     ids: super::PeerIdRegistry,
-    last_broadcast_tick: CompletedTick,
+    simulation_tick: CompletedTick,
 
     transport_events_scratch: Vec<TransportEvent>,
     scope_acks_scratch: Vec<(bool, EntityKey, u64)>,
@@ -580,7 +580,7 @@ impl ServerRoom {
             next_despawn_seq: 1,
             peers: BTreeMap::new(),
             ids: Default::default(),
-            last_broadcast_tick: CompletedTick(0),
+            simulation_tick: CompletedTick(0),
 
             transport_events_scratch: Vec::new(),
             scope_acks_scratch: Vec::new(),
@@ -749,10 +749,12 @@ impl ServerRoom {
 
     /// Sets the authoritative simulation tick used by per-peer [`PeerInputBuffer`] instances when
     /// measuring client input arrival lead and bounding future lookahead (also updated
-    /// automatically by [`Self::broadcast_tick`]).
+    /// automatically by [`Self::broadcast_tick`]). When simulation runs faster than broadcasts,
+    /// call this before polling inputs on every simulation step. A delayed broadcast cannot
+    /// rewind the simulation clock used for lead measurement, ACKs or pongs.
     #[inline]
     pub fn set_simulation_tick(&mut self, tick: CompletedTick) {
-        self.last_broadcast_tick = tick;
+        self.simulation_tick = self.simulation_tick.max(tick);
     }
 
     /// Consumes the buffered client input for `(session, sim_tick)` from that peer's
@@ -1127,7 +1129,10 @@ impl ServerRoom {
         if !matches!(peer_state.state, PeerPhase::Entering) {
             return;
         }
-        let msg = OutboundMessage::reliable_ordered(vec![WIRE_TAG_SERVER_IN_GAME_ACK]);
+        let msg = OutboundMessage::reliable_ordered(vec![
+            WIRE_TAG_SERVER_IN_GAME_ACK,
+            config.input_buffer.target_buffer_ticks,
+        ]);
         match mux.try_send(session, msg, now) {
             Ok(()) => {
                 peer_state.promote(config);
@@ -1266,7 +1271,7 @@ impl ServerRoom {
                 if let Some(peer) = peer.game_mut()
                     && peer.input_ack_dirty
                 {
-                    match peer.send_input_ack(session, &mut self.mux, now) {
+                    match peer.send_input_ack(session, &mut self.mux, now, self.simulation_tick) {
                         Ok(()) if self.config.egress_budget.is_some() => {
                             let bytes = self.config.packet_bytes(SERVER_INPUT_ACK_BYTES);
                             peer.charge_control(
@@ -1339,7 +1344,7 @@ impl ServerRoom {
         ),
     {
         self.frame_time = now;
-        self.last_broadcast_tick = tick;
+        self.simulation_tick = self.simulation_tick.max(tick);
         self.dependencies.cache_edges(&self.schemas, &self.shadow)?;
         // Phase 1: callbacks never cross a thread boundary, even when the host captures Rc.
         for (&session, peer) in &mut self.peers {
@@ -1365,6 +1370,7 @@ impl ServerRoom {
         }
         // Phase 2: exclusively owned peer state, immutable world and configuration.
         let context = PackContext {
+            simulation_tick: self.simulation_tick,
             tick,
             config: &self.config,
             schemas: &self.schemas,
@@ -1462,7 +1468,14 @@ impl ServerRoom {
             let Some(peer) = peer.game_mut() else {
                 continue;
             };
-            let dispatched = peer.dispatch(session, &mut self.mux, telemetry, &self.config, now);
+            let dispatched = peer.dispatch(
+                session,
+                &mut self.mux,
+                telemetry,
+                &self.config,
+                now,
+                self.simulation_tick,
+            );
             // A commit can fail after the transport has already accepted the payload.
             if self.config.egress_budget.is_some() {
                 total_bytes = total_bytes.saturating_add(peer.work.dispatched_bytes);
@@ -1589,7 +1602,7 @@ impl ServerRoom {
                 }
             }
             (Lane::UnreliableFast, WIRE_TAG_CLIENT_INPUT_BUNDLE) => {
-                let sim_tick = self.last_broadcast_tick;
+                let sim_tick = self.simulation_tick;
                 let mut spans = core::mem::take(&mut self.input_bundle_scratch);
                 if decode_client_input_bundle_into(payload, &mut spans).is_ok()
                     && let Some(p) = self.peers.get_mut(&session)
@@ -1626,7 +1639,7 @@ impl ServerRoom {
                     let mut pong = Vec::with_capacity(17);
                     pong.push(WIRE_TAG_CLOCK_PONG);
                     pong.extend_from_slice(&client_sent_us.to_le_bytes());
-                    pong.extend_from_slice(&self.last_broadcast_tick.get().to_le_bytes());
+                    pong.extend_from_slice(&self.simulation_tick.get().to_le_bytes());
                     let bytes = self.config.packet_bytes(pong.len());
                     if self
                         .mux
@@ -1671,6 +1684,7 @@ impl ServerRoom {
 }
 
 struct PackContext<'a> {
+    simulation_tick: CompletedTick,
     tick: CompletedTick,
     config: &'a ServerRoomConfig,
     schemas: &'a SchemaTable,
@@ -1957,6 +1971,7 @@ impl PackContext<'_> {
             encode_server_input_ack(
                 prefix,
                 WIRE_TAG_STATE_BATCH_WITH_INPUT_ACK,
+                self.simulation_tick,
                 peer_state.input_buffer.build_ack_summary(),
             );
             summary.bytes_written += SERVER_INPUT_ACK_BYTES;
@@ -2074,11 +2089,13 @@ impl InGamePeerState {
         session: SessionId,
         mux: &mut TransportMux,
         now: Timestamp,
+        simulation_tick: CompletedTick,
     ) -> Result<(), SendError> {
         let mut ack = [0; SERVER_INPUT_ACK_BYTES];
         encode_server_input_ack(
             &mut ack,
             WIRE_TAG_SERVER_INPUT_ACK,
+            simulation_tick,
             self.input_buffer.build_ack_summary(),
         );
         mux.try_send(
@@ -2099,6 +2116,7 @@ impl InGamePeerState {
         telemetry: &mut impl TelemetrySink,
         config: &ServerRoomConfig,
         now: Timestamp,
+        simulation_tick: CompletedTick,
     ) -> Result<bool, ReplicationError> {
         let work = &mut self.work;
         work.dispatched_bytes = 0;
@@ -2190,7 +2208,9 @@ impl InGamePeerState {
             && self
                 .last_input_ack_at
                 .is_none_or(|prev| now.saturating_sub(prev) >= max_standalone_interval_us)
-            && self.send_input_ack(session, mux, now).is_ok()
+            && self
+                .send_input_ack(session, mux, now, simulation_tick)
+                .is_ok()
         {
             self.work.dispatched_bytes = self
                 .work

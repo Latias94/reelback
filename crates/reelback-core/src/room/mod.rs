@@ -21,7 +21,7 @@ use crate::interp::InterpConfig;
 use crate::timeline::CompletedTick;
 use crate::transport::{DisconnectReason, Lane, PayloadLimits};
 
-pub use client::ClientRoom;
+pub use client::{ClientRoom, InputPacingAdvice, PacingSource, ServerTimelineEstimate};
 pub use input_buffer::{InputIngestOutcome, PeerInputBuffer, PeerInputBufferConfig};
 pub use server::{ConfirmationCutPlan, EntityMetaTable, ServerRoom};
 
@@ -46,7 +46,7 @@ pub(crate) const MAX_CLIENT_INPUT_PAYLOAD_BYTES: usize = 1024;
 /// Maximum redundant inputs packed into a single `WIRE_TAG_CLIENT_INPUT_BUNDLE` datagram.
 pub(crate) const MAX_INPUT_BUNDLE_ENTRIES: usize = 16;
 /// Fixed wire size of a `WIRE_TAG_SERVER_INPUT_ACK` datagram on `Lane::UnreliableFast`.
-pub(crate) const SERVER_INPUT_ACK_BYTES: usize = 20;
+pub(crate) const SERVER_INPUT_ACK_BYTES: usize = 28;
 /// Default safety ceiling on packed state datagram payload bytes.
 pub(crate) const DEFAULT_MAX_DATAGRAM_BYTES: usize = 1200;
 

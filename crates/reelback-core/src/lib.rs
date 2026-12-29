@@ -192,7 +192,10 @@ pub use room::{
     PeerStage, PredictionConfig, SCHEMA_MISMATCH_DISCONNECT_CODE, ServerRoom, ServerRoomConfig,
     ServerRoomEvent, decode_typed_app_message,
 };
-pub use room::{ConfirmationCutPart, ConfirmationCutTracker, ScopeEpochTracker};
+pub use room::{
+    ConfirmationCutPart, ConfirmationCutTracker, InputPacingAdvice, PacingSource,
+    ScopeEpochTracker, ServerTimelineEstimate,
+};
 pub use timeline::{
     BeforeFrame, ClockDilationConfig, ClockDilationController, CompletedTick, InputDelayConfig,
     InputDelayController, RttEstimator, Timestamp, VerificationFrontier,
@@ -211,8 +214,8 @@ pub mod arena;
 pub mod replay;
 
 pub use arena::{
-    ArenaRoom, ArenaRoomError, ArenaRoomEvent, InputBundleLimits, InputCodec, PeerInputAckState,
-    pack_adaptive_input_bundle_into,
+    ArenaPacing, ArenaRoom, ArenaRoomConfig, ArenaRoomError, ArenaRoomEvent, InputBundleLimits,
+    InputCodec, PeerInputAckState, PeerTimeSync, PlayerSlot, pack_adaptive_input_bundle_into,
 };
 pub use replay::{
     REELBACK_REPLAY_MAGIC, ReplayHeader, ReplayPlayer, ReplayRecordKind, ReplayRecordRef,

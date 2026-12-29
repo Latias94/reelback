@@ -178,9 +178,36 @@ pub(super) struct DigestPacket {
     pub prefix: [u8; 32],
     pub stages: Vec<StageDigestEntry>,
 }
+/// Echo timestamp is the original sender timestamp plus residence time at
+/// this peer, so clocks need no shared origin and periodic sends do not inflate RTT.
+pub(super) struct ClockPacket {
+    pub current_frame: BeforeFrame,
+    pub input_delay: u8,
+    pub seq: u32,
+    pub sent_at_us: u64,
+    pub echo_seq: u32,
+    pub echo_ts_us: u64,
+    pub observed_remote_adv_milli: i32,
+}
+impl ClockPacket {
+    pub fn encode(&self, sender: u8, epoch: u32) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(43);
+        bytes.extend_from_slice(&[WIRE_TAG_ARENA_CLOCK_SYNC, sender]);
+        bytes.extend_from_slice(&epoch.to_le_bytes());
+        bytes.extend_from_slice(&self.current_frame.get().to_le_bytes());
+        bytes.push(self.input_delay);
+        bytes.extend_from_slice(&self.seq.to_le_bytes());
+        bytes.extend_from_slice(&self.sent_at_us.to_le_bytes());
+        bytes.extend_from_slice(&self.echo_seq.to_le_bytes());
+        bytes.extend_from_slice(&self.echo_ts_us.to_le_bytes());
+        bytes.extend_from_slice(&self.observed_remote_adv_milli.to_le_bytes());
+        bytes
+    }
+}
 pub(super) enum Inbound<'a> {
     Bundle(u32, &'a [u8]),
     Ping(u32),
+    Clock(u32, ClockPacket),
     Ack(BeforeFrame, FastAckMessage),
     Digest(CompletedTick, DigestPacket),
 }
@@ -196,6 +223,18 @@ pub(super) fn decode_packet(packet: &[u8], player: usize) -> Result<Inbound<'_>,
         WIRE_TAG_ARENA_INPUT_BUNDLE => {
             Inbound::Bundle(r.read_u32_le()?, r.read_bytes(r.remaining())?)
         }
+        WIRE_TAG_ARENA_CLOCK_SYNC => Inbound::Clock(
+            r.read_u32_le()?,
+            ClockPacket {
+                current_frame: BeforeFrame(r.read_u64_le()?),
+                input_delay: r.read_u8()?,
+                seq: r.read_u32_le()?,
+                sent_at_us: r.read_u64_le()?,
+                echo_seq: r.read_u32_le()?,
+                echo_ts_us: r.read_u64_le()?,
+                observed_remote_adv_milli: r.read_u32_le()? as i32,
+            },
+        ),
         WIRE_TAG_ARENA_ACK_PING => Inbound::Ping(r.read_u32_le()?),
         WIRE_TAG_ARENA_INPUT_ACK => Inbound::Ack(
             BeforeFrame(r.read_u64_le()?),

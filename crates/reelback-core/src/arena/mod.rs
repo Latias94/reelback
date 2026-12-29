@@ -2,7 +2,9 @@
 //! player slot. Bind transport sessions explicitly before accepting peer data.
 mod peer;
 mod room;
+mod sync;
 mod wire;
 pub use peer::PeerInputAckState;
 pub use room::*;
+pub use sync::*;
 pub use wire::*;

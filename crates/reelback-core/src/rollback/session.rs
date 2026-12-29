@@ -1004,6 +1004,9 @@ impl<S, I: Clone + PartialEq, E> CoreState<S, I, E> {
     pub fn all_players_confirmed_through(&self) -> Option<BeforeFrame> {
         let mut min_frame: Option<BeforeFrame> = None;
         for q in &self.queues {
+            if q.suffix_confirmed() {
+                continue;
+            }
             let c = q.confirmed_contiguous()?;
             min_frame = Some(match min_frame {
                 Some(cur) if cur < c => cur,
@@ -1035,7 +1038,9 @@ impl<S, I: Clone + PartialEq, E> CoreState<S, I, E> {
                 Ok((target, canonical))
             }
             InsertInputOutcome::ConflictingDuplicate => Err(SubmitInputError::ConflictingDuplicate),
-            InsertInputOutcome::OutOfWindow => Err(SubmitInputError::OutOfWindow),
+            InsertInputOutcome::IgnoredRetired | InsertInputOutcome::OutOfWindow => {
+                Err(SubmitInputError::OutOfWindow)
+            }
         }
     }
 
@@ -1083,6 +1088,9 @@ impl<S, I: Clone + PartialEq, E> CoreState<S, I, E> {
         ) {
             return Err(RemoteInputError::InvalidStatus(self.status));
         }
+        if self.queues.get(player).is_some_and(|q| q.replaced(frame)) {
+            return Ok(InsertInputOutcome::IgnoredRetired);
+        }
         if self
             .frontier
             .committed()
@@ -1100,12 +1108,24 @@ impl<S, I: Clone + PartialEq, E> CoreState<S, I, E> {
         let outcome = q.insert_confirmed(frame, input);
         let mispredicted = match outcome {
             InsertInputOutcome::Inserted { mispredicted } => mispredicted,
-            InsertInputOutcome::IdenticalDuplicate => false,
+            InsertInputOutcome::IgnoredRetired | InsertInputOutcome::IdenticalDuplicate => false,
             InsertInputOutcome::ConflictingDuplicate => {
                 return Err(RemoteInputError::ConflictingDuplicate);
             }
             InsertInputOutcome::OutOfWindow => return Err(RemoteInputError::OutOfWindow),
         };
+        // The predecessor can match its prediction yet change a previously
+        // simulated RepeatLast suffix. Invalidate that suffix independently.
+        if let PlayerDisposition::Retired {
+            effective_frame,
+            replacement: ReplacementInput::RepeatLast,
+        } = q.disposition
+            && frame.checked_add(1) == Some(effective_frame)
+            && q.repeat_value.is_none()
+        {
+            q.repeat_value = q.get_confirmed(frame).cloned();
+            self.mark_incorrect(effective_frame);
+        }
         if mispredicted {
             self.mark_incorrect(frame);
         }
@@ -1320,6 +1340,17 @@ macro_rules! common_api {
                 t: &mut impl TelemetrySink,
             ) -> Result<AdvanceOutcome, RollbackAbort<B::Error>> {
                 let reconciled = self.execute_reconcile(b, p, t)?;
+                self.advance_reconciled(b, p, t, reconciled)
+            }
+            pub(crate) fn advance_reconciled<
+                B: RollbackBackend<Snapshot = S, Input = I, Effect = E>,
+            >(
+                &mut self,
+                b: &mut B,
+                p: &impl InputPredictor<I>,
+                t: &mut impl TelemetrySink,
+                reconciled: ReconcileOutcome,
+            ) -> Result<AdvanceOutcome, RollbackAbort<B::Error>> {
                 let (core, cuts) = self.parts();
                 core.advance_forward(cuts, b, p, t, reconciled)
                     .map_err(|mut abort| {
@@ -1375,6 +1406,87 @@ impl<S, I: Clone + PartialEq, E> DeterministicSession<S, I, E> {
     }
     fn parts(&mut self) -> (&mut RollbackCore<S, I, E>, Option<&mut ScopeCutState>) {
         (&mut self.core, None)
+    }
+    /// Current membership of a slot, including disconnected and retired players.
+    pub fn player_disposition(&self, player: usize) -> Option<&PlayerDisposition<I>> {
+        Some(&self.core.state.queues.get(player)?.disposition)
+    }
+    fn remote_queue(
+        &mut self,
+        player: usize,
+    ) -> Result<&mut InputQueue<I>, PlayerDispositionError> {
+        if player == self.config().local_player {
+            return Err(PlayerDispositionError::LocalPlayer);
+        }
+        self.core
+            .state
+            .queues
+            .get_mut(player)
+            .ok_or(PlayerDispositionError::InvalidPlayer)
+    }
+    fn set_membership(
+        &mut self,
+        player: usize,
+        disposition: PlayerDisposition<I>,
+    ) -> Result<(), PlayerDispositionError> {
+        let queue = self.remote_queue(player)?;
+        if matches!(queue.disposition, PlayerDisposition::Retired { .. }) {
+            return Err(PlayerDispositionError::AlreadyRetired);
+        }
+        queue.disposition = disposition;
+        Ok(())
+    }
+    /// Preserve all predictions and confirmations while waiting for reconnection.
+    pub fn set_player_reconnecting(&mut self, player: usize) -> Result<(), PlayerDispositionError> {
+        self.set_membership(player, PlayerDisposition::Reconnecting)
+    }
+    /// Reattach a remote slot without clearing history.
+    pub fn reactivate_player(&mut self, player: usize) -> Result<(), PlayerDispositionError> {
+        self.set_membership(player, PlayerDisposition::Active)
+    }
+    /// Install a host-coordinated retirement. Every surviving host must agree on
+    /// the frame and policy. Missing inputs before the boundary still gate commit.
+    pub fn retire_player(
+        &mut self,
+        player: usize,
+        effective_frame: BeforeFrame,
+        replacement: ReplacementInput<I>,
+    ) -> Result<RetireOutcome, PlayerDispositionError> {
+        let decision = PlayerDisposition::Retired {
+            effective_frame,
+            replacement,
+        };
+        let old = &self.remote_queue(player)?.disposition;
+        if *old == decision {
+            return Ok(RetireOutcome::AlreadyRetired);
+        }
+        if matches!(old, PlayerDisposition::Retired { .. }) {
+            return Err(PlayerDispositionError::AlreadyRetired);
+        }
+        if !self.core.state.runnable() {
+            return Err(PlayerDispositionError::InvalidSession);
+        }
+        if effective_frame < self.input_window_origin()
+            || self
+                .frontier()
+                .committed()
+                .is_some_and(|t| effective_frame.get() <= t.get())
+        {
+            return Err(PlayerDispositionError::Committed);
+        }
+        let q = self.remote_queue(player)?;
+        if matches!(
+            decision,
+            PlayerDisposition::Retired {
+                replacement: ReplacementInput::RepeatLast,
+                ..
+            }
+        ) {
+            q.repeat_value = q.predecessor(effective_frame).cloned();
+        }
+        q.disposition = decision;
+        self.core.state.mark_incorrect(effective_frame);
+        Ok(RetireOutcome::Retired)
     }
     /// Highest input frame confirmed continuously by every player.
     pub fn all_players_confirmed_through(&self) -> Option<BeforeFrame> {
@@ -1432,6 +1544,18 @@ impl<S, I: Clone + PartialEq, E> DeterministicSession<S, I, E> {
         diagnostics: Option<&dyn DeterminismDiagnostics>,
         telemetry: &mut T,
     ) -> DigestVerifyOutcome {
+        self.verify_remote_stages(
+            sample,
+            diagnostics.map(DeterminismDiagnostics::stage_digests),
+            telemetry,
+        )
+    }
+    pub(crate) fn verify_remote_stages<T: TelemetrySink>(
+        &mut self,
+        sample: RemoteDigestSample<'_>,
+        diagnostics: Option<&[StageDigestEntry]>,
+        telemetry: &mut T,
+    ) -> DigestVerifyOutcome {
         let Some(local) = self.core.state.settled_log.get(sample.tick) else {
             return DigestVerifyOutcome::MissingLocalEntry;
         };
@@ -1449,10 +1573,11 @@ impl<S, I: Clone + PartialEq, E> DeterministicSession<S, I, E> {
             return DigestVerifyOutcome::Match;
         }
         let div_stage = match (diagnostics, sample.stage_digests) {
-            (Some(d), Some(rem)) => first_divergent_stage(d.stage_digests(), rem),
+            (Some(d), Some(rem)) => first_divergent_stage(d, rem),
             _ => None,
         };
         let report = DesyncReport {
+            peer: sample.peer,
             detected_tick: sample.tick,
             first_divergent_tick: None,
             local_digest,

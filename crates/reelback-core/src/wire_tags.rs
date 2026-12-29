@@ -6,7 +6,7 @@ pub const WIRE_TAG_CONFIRMATION_CUT: u8 = 0x43;
 pub const WIRE_TAG_SCOPE_EPOCH: u8 = 0x45;
 /// Wire tag on `Lane::ReliableOrdered` carrying client readiness + 32-byte schema fingerprint.
 pub const WIRE_TAG_CLIENT_IN_GAME: u8 = 0x47; // 'G'
-/// Wire tag on `Lane::ReliableOrdered` confirming server accepted schema & promoted peer to `InGame`.
+/// Wire tag on `Lane::ReliableOrdered` confirming schema acceptance, followed by the target input buffer (u8).
 pub const WIRE_TAG_SERVER_IN_GAME_ACK: u8 = 0x48; // 'H'
 /// Wire tag on `Lane::ReliableOrdered` carrying batched `Spawn` / `Despawn` commands.
 pub const WIRE_TAG_SCOPE_LIFECYCLE: u8 = 0x4C; // 'L'
@@ -18,7 +18,7 @@ pub const WIRE_TAG_FAST_ACK: u8 = 0x41; // 'A'
 /// client inputs (auto-clamped to single input on `ReliableFallback` transports).
 pub const WIRE_TAG_CLIENT_INPUT_BUNDLE: u8 = 0x4A; // 'J'
 /// Wire tag on `Lane::UnreliableFast` carrying server Mode B `InputAck` (`contiguous_through`,
-/// 64-bit selective bitmap, and arrival-lead `clock_error_milli` for Loop 2 dilation).
+/// 64-bit selective bitmap, arrival-lead `clock_error_milli` and server simulation tick (u64)).
 pub const WIRE_TAG_SERVER_INPUT_ACK: u8 = 0x4E; // 'N'
 /// Lane 0 Mode B input ACK followed by one complete state batch.
 pub const WIRE_TAG_STATE_BATCH_WITH_INPUT_ACK: u8 = 0x55;
@@ -57,3 +57,5 @@ pub const WIRE_TAG_ARENA_INPUT_ACK: u8 = 0x62;
 pub const WIRE_TAG_ARENA_DIGEST: u8 = 0x63;
 /// Requests a fresh input ACK for this sender and timeline epoch.
 pub const WIRE_TAG_ARENA_ACK_PING: u8 = 0x64;
+/// Mode A low-frequency frame clock and round-trip echo on the fast lane.
+pub const WIRE_TAG_ARENA_CLOCK_SYNC: u8 = 0x65;

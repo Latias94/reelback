@@ -268,13 +268,16 @@ pub(super) fn decode_client_input_bundle_into(
 pub(super) fn encode_server_input_ack(
     out: &mut [u8; SERVER_INPUT_ACK_BYTES],
     tag: u8,
+    simulation_tick: CompletedTick,
     (contiguous, bitmap, clock_error): (Option<CompletedTick>, u64, i16),
 ) {
     let [wire_tag, has_contig, body @ ..] = out;
     *wire_tag = tag;
     *has_contig = u8::from(contiguous.is_some());
     let (tick, rest) = body.split_at_mut(8);
-    let (bits, error) = rest.split_at_mut(8);
+    let (bits, suffix) = rest.split_at_mut(8);
+    let (error, simulation) = suffix.split_at_mut(2);
+    simulation.copy_from_slice(&simulation_tick.get().to_le_bytes());
     tick.copy_from_slice(&contiguous.map_or(0, CompletedTick::get).to_le_bytes());
     bits.copy_from_slice(&bitmap.to_le_bytes());
     error.copy_from_slice(&clock_error.to_le_bytes());
@@ -283,7 +286,7 @@ pub(super) fn encode_server_input_ack(
 /// The caller has already matched the Lane 0 tag.
 pub(super) fn decode_server_input_ack_body(
     bytes: &[u8],
-) -> Result<(Option<CompletedTick>, u64, i16), DecodeError> {
+) -> Result<(Option<CompletedTick>, u64, i16, CompletedTick), DecodeError> {
     if bytes.len() != SERVER_INPUT_ACK_BYTES - 1 {
         return Err(DecodeError::UnexpectedEof);
     }
@@ -297,5 +300,10 @@ pub(super) fn decode_server_input_ack_body(
     };
     let selective_bitmap = reader.read_u64_le()?;
     let clock_error_milli = reader.read_u16_le()? as i16;
-    Ok((contig, selective_bitmap, clock_error_milli))
+    Ok((
+        contig,
+        selective_bitmap,
+        clock_error_milli,
+        CompletedTick(reader.read_u64_le()?),
+    ))
 }

@@ -4,7 +4,7 @@ use reelback_core::{
     wire_tags::WIRE_TAG_STATE_BATCH_COMPACT, wire_tags::WIRE_TAG_STATE_BATCH_WITH_INPUT_ACK,
 };
 
-const ACK_BYTES: usize = 20;
+const ACK_BYTES: usize = 28;
 
 fn single(config: ServerRoomConfig) -> Room {
     let mut room = Room::with_schema(1, config, make_schema_table());
@@ -58,7 +58,7 @@ fn one_lane_zero_packet_replaces_two_and_keeps_the_same_ack_and_state() {
         let packets = &immediate.capture().packets;
         let datagram = &combined.capture().packets[0].1.payload;
         assert_eq!(datagram[0], 0x55);
-        assert_eq!(&datagram[1..ACK_BYTES], &packets[0].1.payload[1..]);
+        assert_eq!(&datagram[1..20], &packets[0].1.payload[1..20]);
         assert_eq!(&datagram[ACK_BYTES..], packets[1].1.payload.as_slice());
         let client = &combined.clients[0];
         assert_eq!(client.pending_input_count(), 0);
@@ -270,11 +270,11 @@ fn malformed_envelopes_cannot_apply_either_half_of_a_full_key_batch() {
         let _ = room.clients[0].poll(Timestamp::from_millis(40), POLL, &mut Vec::new());
     };
     let mut invalid = vec![
-        frame[..19].to_vec(),
-        frame[..20].to_vec(),
+        frame[..ACK_BYTES - 1].to_vec(),
+        frame[..ACK_BYTES].to_vec(),
         frame[..frame.len() - 1].to_vec(),
     ];
-    for (offset, value) in [(1, 2), (20, 0x55), (21, 0)] {
+    for (offset, value) in [(1, 2), (ACK_BYTES, 0x55), (ACK_BYTES + 1, 0)] {
         let mut bad = frame.clone();
         bad[offset] = value;
         invalid.push(bad);
@@ -408,7 +408,7 @@ fn piggybacks_are_bit_identical_across_twenty_peers() {
 }
 
 #[test]
-fn piggyback_clock_samples_are_consumed_once_then_use_local_lead() {
+fn piggyback_clock_samples_are_consumed_once_even_if_render_lead_changes() {
     let mut room = single(ServerRoomConfig::wan_tuned(EgressBudgetConfig::default()));
     room.step(1, 1);
     room.clients[0]
@@ -427,5 +427,79 @@ fn piggyback_clock_samples_are_consumed_once_then_use_local_lead() {
     for _ in 0..8 {
         c.update_clock_dilation(target + 8, 16667);
     }
-    assert!(c.clock_dilation().speed_permille() < 1000);
+    assert_eq!(c.clock_dilation().speed_permille(), 1000);
+}
+
+#[test]
+fn six_tick_rtt_uses_the_same_eight_tick_target_at_both_render_rates() {
+    use reelback_core::PacingSource;
+    use std::num::NonZeroU64;
+    fn trace(substeps: u64, buffer: u8) -> Vec<u16> {
+        let mut cfg = ServerRoomConfig::default();
+        cfg.input_buffer.target_buffer_ticks = buffer;
+        let mut room = single(cfg);
+        let client = &mut room.clients[0];
+        let dt = NonZeroU64::new(16_667).unwrap();
+        let time = |tick| Timestamp(tick * dt.get());
+        // Let RFC 6298's initial variance decay on a stable six-tick round trip.
+        for n in 1..=48 {
+            client.send_clock_ping(time(n * 8)).unwrap();
+            let _ = room.server.poll(time(n * 8 + 3), POLL, &mut vec![]);
+            let _ = client.poll(time(n * 8 + 6), POLL, &mut vec![]);
+        }
+        assert_eq!(client.rtt().srtt_us(), Some(6 * dt.get()));
+        assert_eq!(client.rtt().jitter_us(), Some(0));
+        let mut speeds = vec![];
+        for tick in 1..=24 {
+            let now = time(400 + tick);
+            // No broadcasts. The host advances simulation on every step.
+            room.server.set_simulation_tick(CompletedTick(tick));
+            if tick % 2 == 1 {
+                client
+                    .send_input(CompletedTick(tick + u64::from(buffer)), b"x")
+                    .unwrap();
+            } else {
+                client.send_clock_ping(time(400 + tick - 6)).unwrap();
+            }
+            let _ = room.server.poll(time(400 + tick - 3), POLL, &mut vec![]);
+            let _ = client.poll(now, POLL, &mut vec![]);
+            let target = tick + 6 + u64::from(buffer);
+            let local = target + if tick > 16 { 3 } else { 0 };
+            let advice = client.update_input_pacing(now, CompletedTick(local), dt);
+            assert_eq!(advice.predicted_server_tick, CompletedTick(tick + 3));
+            assert_eq!(advice.target_input_tick, CompletedTick(target));
+            if tick % 2 == 1 {
+                assert_eq!(client.last_clock_error_milli(), Some(0));
+                assert_eq!(advice.source, PacingSource::ServerInputAck);
+            } else {
+                assert_eq!(advice.source, PacingSource::TimelineEstimate);
+            }
+            if tick <= 16 {
+                assert_eq!((advice.error_milli_ticks, advice.speed_permille), (0, 1000));
+            }
+            for n in 1..substeps {
+                let held = client.update_input_pacing(
+                    now.saturating_add_micros(n * dt.get() / substeps),
+                    CompletedTick(local),
+                    dt,
+                );
+                assert_eq!(held.source, PacingSource::Held);
+                assert_eq!(held.speed_permille, advice.speed_permille);
+                assert_eq!(held.target_input_tick, advice.target_input_tick);
+            }
+            speeds.push(advice.speed_permille);
+        }
+        let held = client.update_input_pacing(time(429), CompletedTick(0), dt);
+        assert_eq!(held.feedback_age_us, 5 * dt.get());
+        assert_eq!(
+            held.target_input_tick,
+            CompletedTick(29 + 6 + u64::from(buffer))
+        );
+        assert_eq!(held.speed_permille, speeds[23]);
+        assert_eq!(&speeds[16..20], &[1000, 1000, 998, 996]);
+        speeds
+    }
+    for buffer in [2, 5] {
+        assert_eq!(trace(1, buffer), trace(4, buffer));
+    }
 }

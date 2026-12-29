@@ -55,10 +55,13 @@ pub(super) enum Ingress<I> {
     Future(BeforeFrame, I),
 }
 pub(super) enum PeerState<I> {
-    AwaitingBinding(Vec<Ingress<I>>),
-    Bound(ArenaPeer<I>),
+    AwaitingBinding(Vec<Ingress<I>>, Option<crate::PeerId>, crate::PayloadLimits),
+    Bound(alloc::boxed::Box<ArenaPeer<I>>),
 }
 pub(super) struct ArenaPeer<I> {
+    pub peer_id: Option<crate::PeerId>,
+    pub limits: Option<crate::PayloadLimits>,
+    pub sync: super::PeerTimeSync,
     pub mtu_probe: Option<(BeforeFrame, Timestamp)>,
     pub ingress: Vec<Ingress<I>>,
     pub player: usize,
@@ -69,6 +72,30 @@ pub(super) struct ArenaPeer<I> {
     pub samples: BTreeMap<CompletedTick, super::wire::DigestPacket>,
 }
 impl<I> ArenaPeer<I> {
+    pub fn update_limits(&mut self, limits: crate::PayloadLimits) {
+        if self.limits.is_none_or(|l| l.revision <= limits.revision) {
+            if self
+                .limits
+                .is_none_or(|l| l.max_unreliable_payload != limits.max_unreliable_payload)
+            {
+                self.mtu_probe = None;
+            }
+            self.limits = Some(limits);
+        }
+    }
+    pub fn limits_for(
+        &self,
+        current: Option<crate::PayloadLimits>,
+    ) -> Option<crate::PayloadLimits> {
+        match (self.limits, current) {
+            (Some(cached), Some(live)) if cached.revision >= live.revision => Some(cached),
+            _ => current.or(self.limits),
+        }
+    }
+    pub fn identity(&self) -> crate::PeerId {
+        self.peer_id
+            .unwrap_or(crate::PeerId(self.player as u32 + 1))
+    }
     pub fn probe_expired(&mut self, frame: BeforeFrame, now: Timestamp) -> bool {
         if self.mtu_probe.is_none_or(|(f, _)| f != frame) {
             self.mtu_probe = Some((frame, now.saturating_add_micros(MTU_TIMEOUT_US)));
