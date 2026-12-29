@@ -389,12 +389,9 @@ pub fn run_mode_b_seed(seed: u64, ticks: u64, profile: LinkProfile) {
                         Vec::new(),
                     )
                     .unwrap();
-                if let Some(m_tick) = cli_cuts
-                    .peek_ready_cut(scope, &cli_epochs)
-                    .map(|cut| cut.tick)
-                {
-                    let _ = quarantine.reclaim_committed(m_tick);
-                    let _ = cli_cuts.confirm_applied(scope, m_tick);
+                if let Some(cut) = cli_cuts.peek_ready_cut(scope, &cli_epochs) {
+                    let _ = quarantine.reclaim_committed(cut.tick);
+                    let _ = cli_cuts.confirm_applied(cut.token());
                 }
             }
         }

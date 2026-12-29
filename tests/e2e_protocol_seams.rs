@@ -568,10 +568,9 @@ fn e2e_multipart_confirmation_cut_residual_dropped_ack_and_baseline_missing_reco
                 Vec::new(),
             )
             .unwrap();
-        if let Some(m_tick) = cli_cuts
-            .peek_ready_cut(scope, cli_epochs)
-            .map(|cut| cut.tick)
-        {
+        if let Some(cut) = cli_cuts.peek_ready_cut(scope, cli_epochs) {
+            let m_tick = cut.tick;
+            let token = cut.token();
             assert!(cli_sess.record_authoritative_cut(scope, m_tick));
             if let Some(batch) = cli_staged.remove(&(scope, m_tick)) {
                 for (ent, w, sleep_flag) in batch {
@@ -608,7 +607,7 @@ fn e2e_multipart_confirmation_cut_residual_dropped_ack_and_baseline_missing_reco
                 m_tick,
                 reelback_core::AuthoritativeDigest::Corrected(d),
             ));
-            assert!(cli_cuts.confirm_applied(scope, m_tick));
+            assert!(cli_cuts.confirm_applied(token));
         }
         Ok(true)
     };
