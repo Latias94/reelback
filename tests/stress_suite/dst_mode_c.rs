@@ -12,7 +12,7 @@ use reelback::core::{
     PollBudget, SessionId, Timestamp, TransportDriver, TransportEvent,
 };
 use reelback_relay::{
-    RelayConfig, RelayError, RelayWireMessage, RoomRelayServer, decode_relay_message,
+    RelayClient, RelayConfig, RelayError, RelayWireMessage, RoomRelayServer, decode_relay_message,
     encode_relay_message,
 };
 use reelback_simnet::{LinkProfile, SimDriver, SimNetwork, SplitMix64};
@@ -145,6 +145,12 @@ pub fn run_mode_c_seed(seed: u64, ticks: u64, profile: LinkProfile, trigger_fail
                 match ev {
                     TransportEvent::Message(msg) => {
                         if let Ok(wire) = decode_relay_message(&msg.payload) {
+                            if let RelayWireMessage::AuthorityGrant { binding, .. } = &wire {
+                                assert!(
+                                    binding.owner != *p_id || binding.authority_epoch == 1,
+                                    "bare owner handoff {binding:?} (REELBACK_DST_SEED=0x{seed:016x})"
+                                );
+                            }
                             match wire {
                                 RelayWireMessage::AuthorityGrant {
                                     binding,
@@ -389,6 +395,75 @@ pub fn run_mode_c_seed(seed: u64, ticks: u64, profile: LinkProfile, trigger_fail
         }
     }
     let _ = (peer_auth_epoch, peer_tp_epoch);
+}
+
+#[test]
+fn dst_mode_c_alternating_owners_continue_after_total_downstream_datagram_loss() {
+    let net = SimNetwork::new(0xC002_0042);
+    let mut server = net.create_endpoint();
+    let mut relay = RoomRelayServer::new(RelayConfig::default(), PeerId(1)).unwrap();
+    let connect = |relay: &mut RoomRelayServer, id| {
+        let driver = net.create_endpoint();
+        let (session, _) = net
+            .try_connect_pair(&server, &driver, LinkProfile::lan(), LinkProfile::lan())
+            .unwrap();
+        relay.bind_session_peer(session, PeerId(id)).unwrap();
+        (session, RelayClient::new(driver))
+    };
+    let (one, mut owner) = connect(&mut relay, 1);
+    let (two, mut guest) = connect(&mut relay, 2);
+    let entity = EntityKey::new(NetworkEntityId::new(42).unwrap(), 0);
+    let mut tick = 0;
+    let mut pump = |server: &mut SimDriver,
+                    relay: &mut RoomRelayServer,
+                    a: &mut RelayClient<SimDriver>,
+                    b: &mut RelayClient<SimDriver>| {
+        for _ in 0..4 {
+            tick += 1;
+            let now = Timestamp::from_millis(tick * 25);
+            let _ = a.poll(now, PollBudget::default(), &mut Vec::new());
+            let _ = b.poll(now, PollBudget::default(), &mut Vec::new());
+            let _ = relay.tick(server, now, BeforeFrame(tick), PollBudget::default());
+        }
+        assert!(relay.drain_rejects().is_empty());
+    };
+    pump(&mut server, &mut relay, &mut owner, &mut guest);
+    owner.register_entity(entity, [0.0; 3]).unwrap();
+    pump(&mut server, &mut relay, &mut owner, &mut guest);
+    let loss = LinkProfile {
+        random_loss_ppm: 1_000_000,
+        ..LinkProfile::lan()
+    };
+    for epoch in 1..=16u8 {
+        let (writer, next, downstream) = if epoch % 2 == 1 {
+            (&mut owner, &mut guest, two)
+        } else {
+            (&mut guest, &mut owner, one)
+        };
+        let mut position = writer
+            .latest_state(entity)
+            .map_or([0.0; 3], |s| s.position_m);
+        position[0] += 1.0;
+        assert!(net.set_link_profile(&server, downstream, loss));
+        writer.send_state_update(entity, position, [epoch]).unwrap();
+        pump(&mut server, &mut relay, writer, next);
+        let cached = relay.latest_state(entity).unwrap().clone();
+        assert_eq!(
+            (cached.binding.authority_epoch, cached.state_seq),
+            (u32::from(epoch), 1)
+        );
+        assert_eq!(cached.position_m, [f32::from(epoch), 0.0, 0.0]);
+        assert_ne!(next.latest_state(entity), Some(&cached));
+        assert!(net.set_link_profile(&server, downstream, LinkProfile::lan()));
+        if epoch % 2 == 1 {
+            next.request_guest_lease(entity, 1).unwrap();
+        } else {
+            writer.release_authority(entity).unwrap();
+        }
+        pump(&mut server, &mut relay, writer, next);
+        assert!(next.has_state_authority(entity));
+        assert_eq!(next.latest_state(entity), Some(&cached));
+    }
 }
 
 #[test]
