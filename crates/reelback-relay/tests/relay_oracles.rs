@@ -2267,6 +2267,11 @@ mod scripted {
         assert_eq!(relay.latest_state(key(1)).unwrap().payload.len(), 952);
         d.enqueue(2, grab(1));
         let _ = d.poll_relay(&mut relay, 2);
+        assert!(
+            d.sent
+                .iter()
+                .any(|(session, frame)| *session == sid(2) && frame.len() == 1024)
+        );
         let mut join = connected(5, Some(PeerId(5)));
         if let TransportEvent::Connected {
             limits: negotiated, ..
@@ -2401,6 +2406,386 @@ mod scripted {
         RelayWireMessage::RequestGuestLease {
             entity: key(n),
             hop_depth: 1,
+        }
+    }
+
+    fn pose(epoch: u32, seq: u32, x: u8) -> RelayWireMessage {
+        RelayWireMessage::StateUpdate {
+            entity: key(1),
+            authority_epoch: epoch,
+            state_seq: seq,
+            teleport_epoch: 0,
+            position_m: [f32::from(x), 0.0, 0.0],
+            payload: vec![x],
+        }
+    }
+
+    fn frames_for(d: &Driver, n: u32) -> Vec<RelayWireMessage> {
+        d.sent
+            .iter()
+            .filter(|(s, _)| *s == sid(n))
+            .map(|(_, bytes)| decode_relay_message(bytes).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn mode_c_handoff_recovers_lost_final_pose_before_first_guest_write() {
+        for block in [false, true] {
+            let (mut relay, mut d) = room();
+            let mut guest = observer(2);
+            deliver_reliable(&mut d, 2, &mut guest);
+            let entity = key(1);
+            d.enqueue(
+                1,
+                RelayWireMessage::RegisterEntity {
+                    entity,
+                    position_m: [40.0, 0.0, 0.0],
+                },
+            );
+            // Three full lease cycles put the original owner at epoch 7.
+            for authority_epoch in [2, 4, 6] {
+                d.enqueue(3, grab(1));
+                d.enqueue(
+                    3,
+                    RelayWireMessage::ReleaseAuthority {
+                        entity,
+                        authority_epoch,
+                    },
+                );
+            }
+            d.enqueue(1, pose(7, 1, 40));
+            let _ = d.poll_relay(&mut relay, 1);
+            deliver(&mut d, 2, &mut guest, true);
+            assert_eq!(guest.latest_state(entity).unwrap().payload, [40]);
+            d.enqueue(1, pose(7, 2, 42));
+            let _ = d.poll_relay(&mut relay, 50_001);
+            assert_eq!(frames_for(&d, 2), [pose(7, 2, 42)]);
+            deliver_reliable(&mut d, 2, &mut guest);
+            let sample = relay.latest_state(entity).unwrap().clone();
+            assert_eq!(sample.payload, [42]);
+            d.blocked = block.then_some(sid(2));
+            d.enqueue(2, grab(1));
+            let outcome = d.poll_relay(&mut relay, 50_002);
+            let binding = relay.authority().lease(entity).unwrap().binding;
+            assert_eq!((binding.owner, binding.authority_epoch), (PeerId(2), 8));
+            for id in [1, 3, 4] {
+                assert_eq!(
+                    frames_for(&d, id),
+                    [RelayWireMessage::AuthorityGrant {
+                        binding,
+                        teleport_epoch: 0
+                    }]
+                );
+            }
+            if block {
+                assert!(outcome.has_pending_work);
+                assert_eq!(d.blocked_attempts, 1);
+                assert!(deliver_reliable(&mut d, 2, &mut guest).is_empty());
+                d.blocked = None;
+                assert!(!d.poll_relay(&mut relay, 50_003).has_pending_work);
+            }
+            assert!(!guest.has_state_authority(entity));
+            assert_eq!(guest.latest_state(entity).unwrap().payload, [40]);
+            assert_eq!(
+                frames_for(&d, 2),
+                [RelayWireMessage::EntitySnapshot {
+                    binding,
+                    teleport_epoch: 0,
+                    latest_state: Some(sample.clone()),
+                }]
+            );
+            assert!(
+                matches!(deliver_reliable(&mut d, 2, &mut guest).as_slice(), [
+                Event::AuthorityGranted { binding: grant },
+                Event::RemoteStateUpdated { authority_epoch: 7, state_seq: 2, .. }
+            ] if *grant == binding)
+            );
+            assert!(guest.has_state_authority(entity));
+            assert_eq!(guest.latest_state(entity), Some(&sample));
+            let position = guest.latest_state(entity).unwrap().position_m;
+            guest.send_state_update(entity, position, [42]).unwrap();
+            let _ = poll_client(&mut guest);
+            let sent = frames_for(guest.driver_mut(), 2);
+            assert_eq!(sent, [pose(8, 1, 42)]);
+            for msg in sent {
+                d.enqueue(2, msg);
+            }
+            let _ = d.poll_relay(&mut relay, 50_004);
+            assert!(relay.drain_rejects().is_empty());
+            assert_eq!(relay.latest_state(entity).unwrap().binding, binding);
+            // At this dt the stale X40 start would exceed the sentinel's margin.
+            d.enqueue(2, pose(8, 2, 40));
+            let _ = d.poll_relay(&mut relay, 50_005);
+            assert_eq!(
+                relay.drain_rejects().pop().unwrap().error,
+                RelayError::KinematicEnvelopeViolation
+            );
+        }
+    }
+
+    #[test]
+    fn mode_c_reclaim_recovers_guest_pose_on_release_expiry_and_disconnect() {
+        enum Reclaim {
+            Release,
+            Expire,
+            Disconnect,
+        }
+        for (cause, x) in [
+            (Reclaim::Release, 55),
+            (Reclaim::Expire, 60),
+            (Reclaim::Disconnect, 65),
+        ] {
+            let (mut relay, mut d) = room();
+            let entity = key(1);
+            let mut owner = observer(1);
+            let mut guest = observer(2);
+            deliver_reliable(&mut d, 1, &mut owner);
+            deliver_reliable(&mut d, 2, &mut guest);
+            d.register(1);
+            let _ = d.poll_relay(&mut relay, 1);
+            assert!(matches!(
+                frames_for(&d, 1).as_slice(),
+                [RelayWireMessage::AuthorityGrant { .. }]
+            ));
+            deliver_reliable(&mut d, 1, &mut owner);
+            deliver_reliable(&mut d, 2, &mut guest);
+            // Advance the local send counter even though the relay never sees this packet.
+            owner.send_state_update(entity, [0.0; 3], []).unwrap();
+            owner.driver_mut().queued.clear();
+            d.enqueue(2, grab(1));
+            let expiry = d.poll_relay(&mut relay, 2).next_wakeup.unwrap();
+            deliver_reliable(&mut d, 1, &mut owner);
+            assert!(!owner.has_state_authority(entity));
+            assert!(matches!(
+                frames_for(&d, 2).as_slice(),
+                [RelayWireMessage::EntitySnapshot {
+                    latest_state: None,
+                    ..
+                }]
+            ));
+            assert!(matches!(
+                deliver_reliable(&mut d, 2, &mut guest).as_slice(),
+                [Event::AuthorityGranted { .. }]
+            ));
+            assert!(guest.has_state_authority(entity));
+            guest
+                .send_state_update(entity, [f32::from(x), 0.0, 0.0], [x])
+                .unwrap();
+            let _ = poll_client(&mut guest);
+            assert_eq!(frames_for(guest.driver_mut(), 2), [pose(2, 1, x)]);
+            d.enqueue(2, pose(2, 1, x));
+            let _ = d.poll_relay(&mut relay, 2_000_000);
+            assert_eq!(frames_for(&d, 1), [pose(2, 1, x)]);
+            deliver_reliable(&mut d, 1, &mut owner);
+            assert!(owner.latest_state(entity).is_none());
+            let mut tick = 2_000_001;
+            match cause {
+                Reclaim::Release => d.enqueue(
+                    2,
+                    RelayWireMessage::ReleaseAuthority {
+                        entity,
+                        authority_epoch: 2,
+                    },
+                ),
+                Reclaim::Expire => tick = expiry.as_micros() - 1,
+                Reclaim::Disconnect => d.events.push(disconnect(2)),
+            }
+            let _ = d.poll_relay(&mut relay, tick);
+            let binding = relay.authority().lease(entity).unwrap().binding;
+            assert_eq!((binding.owner, binding.authority_epoch), (PeerId(1), 3));
+            assert!(
+                matches!(deliver_reliable(&mut d, 1, &mut owner).as_slice(), [
+                Event::AuthorityGranted { binding: grant },
+                Event::RemoteStateUpdated { authority_epoch: 2, payload, .. }
+            ] if *grant == binding && payload == &[x])
+            );
+            assert!(owner.has_state_authority(entity));
+            assert_eq!(owner.latest_state(entity), relay.latest_state(entity));
+            owner
+                .send_state_update(entity, [f32::from(x), 0.0, 0.0], [x])
+                .unwrap();
+            let _ = poll_client(&mut owner);
+            assert_eq!(frames_for(owner.driver_mut(), 1), [pose(3, 1, x)]);
+            assert!(relay.drain_rejects().is_empty());
+        }
+    }
+
+    #[test]
+    fn mode_c_blocked_handoff_obeys_limit_shrink_and_despawn() {
+        for shrink in [false, true] {
+            let (mut relay, mut d) = room();
+            d.register(1);
+            d.enqueue(1, state(1, 1, 1, &[7; 952]));
+            let _ = d.poll_relay(&mut relay, 1);
+            d.blocked = Some(sid(2));
+            d.enqueue(2, grab(1));
+            assert!(d.poll_relay(&mut relay, 2).has_pending_work);
+            d.blocked = None;
+            if shrink {
+                d.session_limits = Some((
+                    sid(2),
+                    PayloadLimits {
+                        max_reliable_message: 1023,
+                        ..Default::default()
+                    },
+                ));
+            } else {
+                d.enqueue(
+                    1,
+                    RelayWireMessage::EntityDespawn {
+                        entity: key(1),
+                        authority_epoch: 2,
+                    },
+                );
+            }
+            assert!(!d.poll_relay(&mut relay, 3).has_pending_work);
+            if shrink {
+                assert_eq!(d.closed, [sid(2)]);
+                assert!(frames_for(&d, 2).is_empty());
+                assert_eq!(
+                    relay.authority().lease(key(1)).unwrap().binding.owner,
+                    PeerId(1)
+                );
+            } else {
+                assert!(d.closed.is_empty());
+                assert_eq!(
+                    frames_for(&d, 2),
+                    [RelayWireMessage::EntityDespawned {
+                        entity: key(1),
+                        authority_epoch: 2
+                    }]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn mode_c_blocked_handoff_refreshes_as_observer_if_lease_expired() {
+        let (mut relay, mut d) = room();
+        let mut guest = observer(2);
+        deliver_reliable(&mut d, 2, &mut guest);
+        d.register(1);
+        let _ = d.poll_relay(&mut relay, 1);
+        deliver_reliable(&mut d, 2, &mut guest);
+        d.enqueue(1, pose(1, 1, 42));
+        d.enqueue(2, grab(1));
+        d.blocked = Some(sid(2));
+        let expiry = d.poll_relay(&mut relay, 2_000_000).next_wakeup.unwrap();
+        d.blocked = None;
+        let _ = d.poll_relay(&mut relay, expiry.as_micros());
+        let binding = relay.authority().lease(key(1)).unwrap().binding;
+        assert_eq!(
+            frames_for(&d, 2),
+            [RelayWireMessage::EntitySnapshot {
+                binding,
+                teleport_epoch: 0,
+                latest_state: relay.latest_state(key(1)).cloned(),
+            }]
+        );
+        deliver_reliable(&mut d, 2, &mut guest);
+        assert_eq!(
+            guest.authority_status(key(1)),
+            AuthorityStatus::Remote(PeerId(1))
+        );
+        assert_eq!(guest.latest_state(key(1)).unwrap().payload, [42]);
+    }
+
+    #[test]
+    fn mode_c_handoff_during_barrier_rejects_replays_and_future_teleports() {
+        use reelback_core::AuthorityBinding;
+        use reelback_relay::RelayStateSample;
+        let mut client = observer(2);
+        let entity = key(1);
+        let previous = AuthorityBinding {
+            entity,
+            owner: PeerId(1),
+            authority_epoch: 7,
+            effective_tick: BeforeFrame(1),
+        };
+        let current = AuthorityBinding {
+            owner: PeerId(2),
+            authority_epoch: 8,
+            effective_tick: BeforeFrame(2),
+            ..previous
+        };
+        let snapshot = |binding, state_seq| RelayWireMessage::EntitySnapshot {
+            binding,
+            teleport_epoch: 2,
+            latest_state: Some(RelayStateSample {
+                binding: previous,
+                state_seq,
+                teleport_epoch: 1,
+                position_m: [42.0, 0.0, 0.0],
+                payload: vec![42],
+            }),
+        };
+        let driver = client.driver_mut();
+        driver.enqueue(
+            2,
+            RelayWireMessage::TopologySync {
+                topology_epoch: 2,
+                session_owner: PeerId(1),
+                local_peer_id: PeerId(2),
+            },
+        );
+        driver.enqueue(
+            2,
+            RelayWireMessage::InitialStateReady {
+                topology_epoch: 2,
+                entity_count: 0,
+                migrating: true,
+            },
+        );
+        driver.enqueue(
+            2,
+            RelayWireMessage::AuthorityGrant {
+                binding: previous,
+                teleport_epoch: 0,
+            },
+        );
+        let _ = poll_client(&mut client);
+        assert!(matches!(
+            client.state(),
+            RelayClientState::AwaitingBarrier { .. }
+        ));
+        client.driver_mut().enqueue(2, snapshot(current, 2));
+        assert!(matches!(
+            poll_client(&mut client).1.as_slice(),
+            [
+                Event::AuthorityGranted { .. },
+                Event::TeleportAuthorized {
+                    teleport_epoch: 2,
+                    ..
+                },
+                Event::RemoteStateUpdated {
+                    authority_epoch: 7,
+                    state_seq: 2,
+                    teleport_epoch: 1,
+                    ..
+                }
+            ]
+        ));
+        assert_eq!(
+            client.send_state_update(entity, [42.0, 0.0, 0.0], []),
+            Err(RelayError::NotReady)
+        );
+        client
+            .driver_mut()
+            .enqueue(2, RelayWireMessage::TopologyReady { topology_epoch: 2 });
+        let _ = poll_client(&mut client);
+        assert!(client.has_state_authority(entity));
+        let cached = client.latest_state(entity).unwrap().clone();
+        for msg in [
+            snapshot(current, 2),
+            snapshot(current, 1),
+            snapshot(previous, 99),
+            teleported_state(1, 7, 99, 2),
+            teleported_state(1, 8, 1, 3),
+        ] {
+            client.driver_mut().enqueue(2, msg);
+            assert!(poll_client(&mut client).1.is_empty());
+            assert_eq!(client.lease(entity), Some(current));
+            assert_eq!(client.latest_state(entity), Some(&cached));
         }
     }
 

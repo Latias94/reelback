@@ -129,7 +129,7 @@ pub enum RelayWireMessage {
         /// Last grant generation.
         authority_epoch: u32,
     },
-    /// Atomic bootstrap record for one live entity.
+    /// Atomic bootstrap, refresh or new-owner handoff for one live entity.
     EntitySnapshot {
         /// Current lease, independent of the last sample's provenance.
         binding: AuthorityBinding,

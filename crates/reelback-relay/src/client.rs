@@ -197,7 +197,7 @@ pub enum RelayClientEvent {
         /// New teleport counter.
         teleport_epoch: u32,
     },
-    /// Validated relay state from a live datagram or the reliable bootstrap.
+    /// Validated relay state from a live datagram, bootstrap or authority handoff.
     RemoteStateUpdated {
         /// Target entity.
         entity: EntityKey,
@@ -689,7 +689,9 @@ impl<D: TransportDriver> RelayClient<D> {
                 binding,
                 teleport_epoch,
                 latest_state,
-            } if matches!(self.state, State::Bootstrapping { .. }) => {
+            } if self.state.topology().is_some() => {
+                // Publish the grant and its retained pose in the same poll. The
+                // topology barrier still gates writes independently of the grant.
                 self.apply_grant(binding, teleport_epoch, out)?;
                 return self.accept_state(latest_state?);
             }
@@ -796,6 +798,9 @@ impl<D: TransportDriver> RelayClient<D> {
     fn accept_state(&mut self, sample: RelayStateSample) -> Option<RelayClientEvent> {
         let entity = sample.binding.entity;
         let authority_epoch = sample.binding.authority_epoch;
+        // Snapshots retain the previous writer's provenance. Compare samples
+        // against each other, never against the newly installed grant. Live
+        // datagrams must already have matched that grant in apply().
         if sample.teleport_epoch > self.teleport_epoch(entity)
             || self.latest_state(entity).is_some_and(|last| {
                 sample.teleport_epoch < last.teleport_epoch
