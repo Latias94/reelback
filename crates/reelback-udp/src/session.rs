@@ -154,7 +154,8 @@ pub(super) struct UdpSessionState {
     pub(super) pending_auth_accept: Option<PeerId>,
     closed: bool,
     /// Reusable decryption buffer eliminating per-packet heap allocation on `receive_data_packet`.
-    pub(super) rx_scratch: Vec<u8>,
+    /// Wrapped in `Zeroizing` and scrubbed on every packet exit so plaintext never lingers in RAM.
+    pub(super) rx_scratch: zeroize::Zeroizing<Vec<u8>>,
 }
 
 impl UdpSessionState {
@@ -224,7 +225,7 @@ impl UdpSessionState {
             pending_handshake_confirm: false,
             pending_auth_accept: None,
             closed: false,
-            rx_scratch: Vec::with_capacity(max_tx_plaintext),
+            rx_scratch: zeroize::Zeroizing::new(Vec::with_capacity(max_tx_plaintext)),
         }
     }
 
@@ -384,14 +385,14 @@ impl UdpSessionState {
         let ciphertext = data.get(DATA_HEADER_BYTES..ct_end)?;
         let tag = read_array::<AEAD_TAG_BYTES>(data, ct_end).ok()?;
 
-        self.rx_scratch.clear();
+        crate::crypto::scrub_vec_preserve_capacity(&mut self.rx_scratch);
         self.rx_scratch.extend_from_slice(ciphertext);
         if self
             .keys
-            .decrypt_in_place_detached(self.rx_dir, seq, aad, &mut self.rx_scratch, &tag)
+            .decrypt_in_place_detached(self.rx_dir, seq, aad, self.rx_scratch.as_mut_slice(), &tag)
             .is_err()
         {
-            self.rx_scratch.clear();
+            crate::crypto::scrub_vec_preserve_capacity(&mut self.rx_scratch);
             return None;
         }
         Some(seq)
@@ -413,6 +414,7 @@ impl UdpSessionState {
 
         let prev_highest = self.replay.highest_seq();
         let Ok(_) = self.replay.accept(seq) else {
+            crate::crypto::scrub_vec_preserve_capacity(&mut self.rx_scratch);
             return outcome;
         };
         if config.allow_address_migration && seq > prev_highest {
@@ -421,10 +423,10 @@ impl UdpSessionState {
         self.last_rx_at = now;
         self.cc.on_packet_received(now, data.len());
 
-        let plaintext = core::mem::take(&mut self.rx_scratch);
+        let mut plaintext = core::mem::take(&mut self.rx_scratch);
         let mut frames = Vec::new();
         if decode_inner_frames_bounded(
-            &plaintext,
+            plaintext.as_slice(),
             usize::from(self.params.max_messages_per_packet),
             &mut frames,
         )
@@ -432,6 +434,8 @@ impl UdpSessionState {
         {
             self.process_decoded_frames(&frames, now, &mut outcome, global);
         }
+        drop(frames);
+        crate::crypto::scrub_vec_preserve_capacity(&mut plaintext);
         self.rx_scratch = plaintext;
         outcome
     }
@@ -454,10 +458,10 @@ impl UdpSessionState {
             return outcome;
         };
 
-        let plaintext = core::mem::take(&mut self.rx_scratch);
+        let mut plaintext = core::mem::take(&mut self.rx_scratch);
         let mut frames = Vec::new();
         if decode_inner_frames_bounded(
-            &plaintext,
+            plaintext.as_slice(),
             usize::from(self.params.max_messages_per_packet),
             &mut frames,
         )
@@ -491,6 +495,8 @@ impl UdpSessionState {
                 self.process_decoded_frames(&frames, now, &mut outcome, global);
             }
         }
+        drop(frames);
+        crate::crypto::scrub_vec_preserve_capacity(&mut plaintext);
         self.rx_scratch = plaintext;
         outcome
     }

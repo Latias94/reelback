@@ -336,7 +336,7 @@ pub fn decode_cookie_challenge(data: &[u8]) -> Result<CookieChallenge, WireError
     })
 }
 
-/// Authenticated v1 data-plane limits shared by all three handshake packets.
+/// Authenticated data-plane limits negotiated across the v2 handshake packets.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct UdpTransportParams {
     /// UDP payload including header and authentication tag.

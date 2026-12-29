@@ -66,11 +66,12 @@ impl UdpClientCore {
         config: UdpConfig,
         now: Timestamp,
     ) -> Result<Self, WireError> {
+        let client_entropy = Zeroizing::new(client_entropy);
         let auth_payload = Zeroizing::new(auth_payload);
         if auth_payload.len() > MAX_AUTH_PAYLOAD_BYTES {
             return Err(WireError::OutOfBounds);
         }
-        let mut rng = ClientEntropyRng::new(client_entropy);
+        let mut rng = ClientEntropyRng::new(&client_entropy);
         let (client_nonce, client_ephemeral) = rng.next_attempt();
         let dh_static = client_ephemeral
             .diffie_hellman(&server_public_key)
@@ -164,7 +165,7 @@ impl UdpClientCore {
             return;
         }
         let Some(psk) = self.psk.as_ref() else {
-            self.phase = ClientPhase::Closed;
+            self.close_with_reason(DisconnectReason::TransportFault(14));
             return;
         };
         let client_pk = client_ephemeral.public_key();

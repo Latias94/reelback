@@ -178,7 +178,7 @@ struct TxMessage {
     sent_prefix: usize,
 }
 
-/// A v1 fragment count fits in sixteen bits, including after path MTU reduction.
+/// A wire fragment count fits in sixteen bits, including after path MTU reduction.
 pub(crate) fn max_refragmentable_message_bytes(payload: usize) -> usize {
     usize::from(u16::MAX - u16::from(MAX_FRAGMENT_REFRAGMENTS)).saturating_mul(payload)
 }

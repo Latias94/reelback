@@ -692,7 +692,31 @@ impl<D: TransportDriver> RelayClient<D> {
             } if self.state.topology().is_some() => {
                 // Publish the grant and its retained pose in the same poll. The
                 // topology barrier still gates writes independently of the grant.
-                self.apply_grant(binding, teleport_epoch, out)?;
+                // Across a topology resync, `EntitySnapshot` is authoritative for
+                // `latest_state` (including `None` and re-registered incarnations).
+                let cross_topology = self.apply_grant(binding, teleport_epoch, out)?;
+                if cross_topology {
+                    let record = self.entities.get_mut(&binding.entity)?;
+                    return match latest_state {
+                        None => {
+                            record.latest = None;
+                            None
+                        }
+                        Some(sample) if record.latest.as_ref() == Some(&sample) => None,
+                        Some(sample) => {
+                            let event = RelayClientEvent::RemoteStateUpdated {
+                                entity: sample.binding.entity,
+                                authority_epoch: sample.binding.authority_epoch,
+                                state_seq: sample.state_seq,
+                                teleport_epoch: sample.teleport_epoch,
+                                position_m: sample.position_m,
+                                payload: sample.payload.clone(),
+                            };
+                            record.latest = Some(sample);
+                            Some(event)
+                        }
+                    };
+                }
                 return self.accept_state(latest_state?);
             }
             Wire::AuthorityGrant {
@@ -759,7 +783,7 @@ impl<D: TransportDriver> RelayClient<D> {
         binding: AuthorityBinding,
         teleport_epoch: u32,
         out: &mut Vec<RelayClientEvent>,
-    ) -> Option<()> {
+    ) -> Option<bool> {
         let entity = binding.entity;
         let topology_epoch = self.topology_epoch();
         let old = self.current(entity);
@@ -779,6 +803,10 @@ impl<D: TransportDriver> RelayClient<D> {
                 teleport_epoch,
             });
         }
+        let cross_topology = self
+            .entities
+            .get(&entity)
+            .is_some_and(|existing| existing.topology_epoch != topology_epoch);
         let record = self.entities.entry(entity).or_insert(ClientEntity {
             topology_epoch,
             binding,
@@ -789,17 +817,10 @@ impl<D: TransportDriver> RelayClient<D> {
         if record.binding != binding {
             record.last_sent = 0;
         }
-        // A key may have been retired and registered again while this mirror
-        // was hidden. Only retain history valid under the replacement grant.
-        if record.topology_epoch != topology_epoch {
-            record
-                .latest
-                .take_if(|sample| !sample.fits_grant(binding, teleport_epoch));
-        }
         record.binding = binding;
         record.teleport_epoch = teleport_epoch;
         record.topology_epoch = topology_epoch;
-        Some(())
+        Some(cross_topology)
     }
 
     fn accept_state(&mut self, sample: RelayStateSample) -> Option<RelayClientEvent> {

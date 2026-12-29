@@ -43,7 +43,7 @@ pub struct UdpServerCore<A: AuthHook> {
     global: ReassemblyLedger,
     events: BoundedEventQueue,
     outbound: OutboundDatagrams,
-    rx_scratch: Vec<u8>,
+    rx_scratch: zeroize::Zeroizing<Vec<u8>>,
 }
 
 impl<A: AuthHook> UdpServerCore<A> {
@@ -64,8 +64,8 @@ impl<A: AuthHook> UdpServerCore<A> {
         Self {
             server_keypair,
             psk,
-            cookie_secret: CookieSecret::new(*cookie_seed, now.as_micros()),
-            ephemeral_rng: ServerEphemeralRng::new(*cookie_seed),
+            cookie_secret: CookieSecret::from_seed(&cookie_seed, now.as_micros()),
+            ephemeral_rng: ServerEphemeralRng::new(&cookie_seed),
             auth_hook,
             registry: SessionRegistry::default(),
             pending: PendingHandshakeTable::new(&config, &cookie_seed),
@@ -73,7 +73,7 @@ impl<A: AuthHook> UdpServerCore<A> {
             events: config.event_queue(config.max_sessions),
             config,
             outbound: OutboundDatagrams::default(),
-            rx_scratch: Vec::with_capacity(rx_cap),
+            rx_scratch: zeroize::Zeroizing::new(Vec::with_capacity(rx_cap)),
         }
     }
 
@@ -322,6 +322,8 @@ impl<A: AuthHook> UdpServerCore<A> {
         }) {
             Ok(pair) => pair,
             Err(code) => {
+                drop(frames);
+                crate::crypto::scrub_vec_preserve_capacity(&mut self.rx_scratch);
                 self.pending
                     .reject(from, *pending, code, now, &mut self.outbound);
                 return;
@@ -345,6 +347,8 @@ impl<A: AuthHook> UdpServerCore<A> {
             now,
         );
         if state.replay.accept(seq).is_err() {
+            drop(frames);
+            crate::crypto::scrub_vec_preserve_capacity(&mut self.rx_scratch);
             return;
         }
 
@@ -360,6 +364,8 @@ impl<A: AuthHook> UdpServerCore<A> {
 
         let mut outcome = DataPacketOutcome::default();
         state.process_decoded_frames(&frames, now, &mut outcome, &mut self.global);
+        drop(frames);
+        crate::crypto::scrub_vec_preserve_capacity(&mut self.rx_scratch);
         state.flush(now, &self.config, &mut self.outbound, &mut self.events);
         self.registry.insert(state);
         self.finish_packet(session_id, outcome);
@@ -956,6 +962,37 @@ pub(super) mod tests {
         server.receive_datagram(from, &connect.payload, now);
         assert_eq!(server.pop_outbound(), Some(accept));
         assert_eq!(server.pending_handshake_count(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn rx_scratch_is_scrubbed_after_handshake_and_data_packets() -> Result<(), WireError> {
+        let cfg = UdpConfig::default();
+        let (mut server, mut client) = connected_pair(cfg)?;
+        let now = Timestamp::from_millis(10);
+        // Server handshake scratch MUST be empty after HandshakeConfirm completed.
+        assert!(server.rx_scratch.is_empty());
+        assert!(
+            client
+                .try_send(
+                    client.session_id(),
+                    OutboundMessage::fast_input(b"classified-gameplay-payload".to_vec(), None),
+                    now,
+                )
+                .is_ok()
+        );
+        client.flush(now);
+        for d in client.drain_outbound() {
+            server.receive_datagram(UdpPeerAddr::Virtual(2), &d.payload, now);
+        }
+        let sess = server
+            .registry
+            .sessions
+            .values()
+            .next()
+            .ok_or(WireError::OutOfBounds)?;
+        assert!(sess.rx_scratch.is_empty());
+        assert!(sess.rx_scratch.capacity() > 0);
         Ok(())
     }
 }
