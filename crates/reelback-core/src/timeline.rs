@@ -459,16 +459,25 @@ impl InputDelayController {
     /// Initialize the delay and clear pressure history.
     pub fn new(config: InputDelayConfig) -> Result<Self, crate::SessionConfigError> {
         config.validate()?;
-        Ok(Self {
+        Ok(Self::from_validated(config, config.initial_delay))
+    }
+    pub(crate) fn from_validated(config: InputDelayConfig, current_delay: u8) -> Self {
+        Self {
             config,
-            current_delay: config.initial_delay,
+            current_delay,
             high_pressure_streak: 0,
             calm_streak: 0,
-        })
+        }
     }
     /// Validated settings driving this delay controller.
     pub const fn config(&self) -> InputDelayConfig {
         self.config
+    }
+    /// Match the live session after a reset or a host-driven increase.
+    pub(crate) fn synchronize(&mut self, delay: u8) {
+        self.current_delay = delay;
+        self.high_pressure_streak = 0;
+        self.calm_streak = 0;
     }
     /// Currently active input delay in ticks.
     #[inline]

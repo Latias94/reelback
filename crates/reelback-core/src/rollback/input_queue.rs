@@ -85,11 +85,12 @@ impl<I: Clone + PartialEq> InputQueue<I> {
 
     /// A reliable sender may already have handed off future inputs exactly once.
     pub(super) fn resume_confirmed(&mut self, start: BeforeFrame) {
+        let predecessor = start.checked_sub(1).zip(self.predecessor(start).cloned());
         self.confirmed.retain_from(start.get());
         self.floor_frame = start;
         self.confirmed_contiguous = None;
         self.predicted_used.clear();
-        self.evicted_predecessor = None;
+        self.evicted_predecessor = predecessor;
         self.advance_contiguous();
     }
 
@@ -187,7 +188,14 @@ impl<I: Clone + PartialEq> InputQueue<I> {
             let value = match replacement {
                 ReplacementInput::DefaultInput => default_input,
                 ReplacementInput::Fixed(value) => value,
-                ReplacementInput::RepeatLast => self.repeat_value.as_ref().unwrap_or(default_input),
+                ReplacementInput::RepeatLast => match &self.repeat_value {
+                    Some(value) => value,
+                    // The gap gates commit. Its arrival invalidates this speculative suffix.
+                    None if *effective_frame > self.floor_frame => {
+                        return Ok((default_input.clone(), Some(default_input.clone())));
+                    }
+                    None => return Err(MissingConfirmedInput { frame }),
+                },
             };
             return Ok((value.clone(), None));
         }

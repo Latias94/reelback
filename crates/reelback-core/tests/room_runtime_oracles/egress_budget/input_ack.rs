@@ -4,7 +4,7 @@ use reelback_core::{
     wire_tags::WIRE_TAG_STATE_BATCH_COMPACT, wire_tags::WIRE_TAG_STATE_BATCH_WITH_INPUT_ACK,
 };
 
-const ACK_BYTES: usize = 28;
+const ACK_BYTES: usize = 36;
 
 fn single(config: ServerRoomConfig) -> Room {
     let mut room = Room::with_schema(1, config, make_schema_table());
@@ -76,17 +76,17 @@ fn one_lane_zero_packet_replaces_two_and_keeps_the_same_ack_and_state() {
 #[test]
 fn continuous_inputs_leave_the_full_mtu_available_for_atomic_groups() {
     let mut room = single(ServerRoomConfig::wan_tuned(EgressBudgetConfig::default()));
-    for id in 1..=2 {
+    for id in 1..=3 {
         room.server
             .entity_meta()
             .set_entity_replication_group(entity(id, 0), 1);
     }
-    room.step(1, 2);
+    room.step(1, 3);
     let sid = room.clients[0].session_id().unwrap();
     // Measure the first full batch without an ACK on an identical link.
     let mut reference = single(ServerRoomConfig::default());
-    reference.step(1, 2);
-    let mtu = reference.step(2, 2);
+    reference.step(1, 3);
+    let mtu = reference.step(2, 3);
     assert!(mtu > ACK_BYTES + STATE_BATCH_HEADER_BYTES);
     assert!(room.capture_mut().inner.set_payload_limits(
         sid,
@@ -99,7 +99,7 @@ fn continuous_inputs_leave_the_full_mtu_available_for_atomic_groups() {
         room.clients[0]
             .send_input(CompletedTick(tick), b"input")
             .unwrap();
-        room.step(tick, 2);
+        room.step(tick, 3);
         if tick == 2 {
             assert_eq!(
                 tags(&room),
@@ -107,7 +107,7 @@ fn continuous_inputs_leave_the_full_mtu_available_for_atomic_groups() {
             );
             assert_eq!(room.capture().packets[0].1.payload.len(), mtu);
         }
-        for id in 1..=2 {
+        for id in 1..=3 {
             assert_eq!(room.updates[&entity(id, 0)], tick as usize - 1);
         }
         assert_eq!(room.drops.0, 0);
@@ -230,6 +230,8 @@ fn malformed_envelopes_cannot_apply_either_half_of_a_full_key_batch() {
     frame.extend_from_slice(&2u64.to_le_bytes());
     frame.extend_from_slice(&0u64.to_le_bytes());
     frame.extend_from_slice(&(-1234i16).to_le_bytes());
+    frame.extend(2u64.to_le_bytes());
+    frame.extend(1u64.to_le_bytes());
     frame.resize(512, 0);
     let summary = MtuStateDatagramPacker::new()
         .prepare(
@@ -456,7 +458,10 @@ fn six_tick_rtt_uses_the_same_eight_tick_target_at_both_render_rates() {
             room.server.set_simulation_tick(CompletedTick(tick));
             if tick % 2 == 1 {
                 client
-                    .send_input(CompletedTick(tick + u64::from(buffer)), b"x")
+                    .send_input(
+                        CompletedTick(tick + u64::from(buffer) + if tick > 16 { 3 } else { 0 }),
+                        b"x",
+                    )
                     .unwrap();
             } else {
                 client.send_clock_ping(time(400 + tick - 6)).unwrap();
@@ -469,7 +474,11 @@ fn six_tick_rtt_uses_the_same_eight_tick_target_at_both_render_rates() {
             assert_eq!(advice.predicted_server_tick, CompletedTick(tick + 3));
             assert_eq!(advice.target_input_tick, CompletedTick(target));
             if tick % 2 == 1 {
-                assert_eq!(client.last_clock_error_milli(), Some(0));
+                if tick > 16 {
+                    assert!(client.last_clock_error_milli().unwrap() < 0);
+                } else {
+                    assert_eq!(client.last_clock_error_milli(), Some(0));
+                }
                 assert_eq!(advice.source, PacingSource::ServerInputAck);
             } else {
                 assert_eq!(advice.source, PacingSource::TimelineEstimate);

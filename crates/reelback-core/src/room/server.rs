@@ -1131,7 +1131,12 @@ impl ServerRoom {
         }
         let msg = OutboundMessage::reliable_ordered(vec![
             WIRE_TAG_SERVER_IN_GAME_ACK,
+            super::ROOM_PROTOCOL_VERSION,
             config.input_buffer.target_buffer_ticks,
+            config
+                .input_buffer
+                .max_future_ticks
+                .clamp(1, u64::from(u8::MAX)) as u8,
         ]);
         match mux.try_send(session, msg, now) {
             Ok(()) => {
@@ -1195,6 +1200,13 @@ impl ServerRoom {
                     if self.peers.contains_key(&session) {
                         continue;
                     }
+                    if limits.max_unreliable_payload < SERVER_INPUT_ACK_BYTES {
+                        self.mux.disconnect(
+                            session,
+                            DisconnectReason::TransportFault(super::CONTROL_MTU_FAULT),
+                        );
+                        continue;
+                    }
                     // Preserve AuthHook-authenticated PeerId when supplied; reject reserved
                     // `PeerId::SERVER` (0) and fail closed on duplicate live identities (`TD-02`).
                     let resolved_peer = match peer_id {
@@ -1238,6 +1250,17 @@ impl ServerRoom {
                 }
                 TransportEvent::PayloadLimitsChanged { session, limits } => {
                     if let Some(p) = self.peers.get_mut(&session) {
+                        if limits.revision < p.limits.revision {
+                            continue;
+                        }
+                        if limits.max_unreliable_payload < SERVER_INPUT_ACK_BYTES {
+                            p.state = PeerPhase::Disconnecting;
+                            self.mux.disconnect(
+                                session,
+                                DisconnectReason::TransportFault(super::CONTROL_MTU_FAULT),
+                            );
+                            continue;
+                        }
                         p.limits = limits;
                         if let Some(g) = p.game_mut() {
                             g.limits = limits;
@@ -1516,13 +1539,8 @@ impl ServerRoom {
         }
         match (lane, tag) {
             (Lane::ReliableOrdered, WIRE_TAG_CLIENT_IN_GAME) => {
-                let Some(fp_bytes) = payload.get(1..33) else {
-                    return;
-                };
-                if payload.len() != 33 {
-                    return;
-                }
-                let expected = self.schemas.fingerprint().0;
+                let fp_bytes = payload.get(1..).unwrap_or_default();
+                let expected = super::readiness_fingerprint(&self.schemas);
                 if fp_bytes != expected.as_slice() {
                     if let Some(p) = self.peers.get_mut(&session) {
                         p.state = PeerPhase::Disconnecting;
@@ -1972,6 +1990,7 @@ impl PackContext<'_> {
                 prefix,
                 WIRE_TAG_STATE_BATCH_WITH_INPUT_ACK,
                 self.simulation_tick,
+                peer_state.input_buffer.feedback_seq,
                 peer_state.input_buffer.build_ack_summary(),
             );
             summary.bytes_written += SERVER_INPUT_ACK_BYTES;
@@ -2096,6 +2115,7 @@ impl InGamePeerState {
             &mut ack,
             WIRE_TAG_SERVER_INPUT_ACK,
             simulation_tick,
+            self.input_buffer.feedback_seq,
             self.input_buffer.build_ack_summary(),
         );
         mux.try_send(

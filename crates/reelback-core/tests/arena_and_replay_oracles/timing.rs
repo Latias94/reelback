@@ -484,3 +484,540 @@ fn drift_and_asymmetric_latency_converge_independently_of_input_labels() {
     let (_, unpaced) = run([1, 3], [70_000, 10_000], [600, 599], false);
     assert!(imbalance < unpaced);
 }
+
+#[test]
+fn repeat_last_survives_one_sided_checkpoint_and_membership_transfer() {
+    let mut peers = [0, 1].map(|local| {
+        let mut w = World::default();
+        let mut s = session(&mut w, 3, local, 0);
+        for f in 0..10 {
+            s.submit_local_input(1).unwrap();
+            s.receive_remote_input(1 - local, BeforeFrame(f), 1)
+                .unwrap();
+            s.receive_remote_input(2, BeforeFrame(f), 7).unwrap();
+            s.execute_advance(&mut w, &RepeatLastInputPredictor, &mut NoopTelemetrySink)
+                .unwrap();
+        }
+        assert_eq!(s.drain_confirmed_effects().count(), 10);
+        (s, w)
+    });
+    let [(a, wa), (b, wb)] = &mut peers;
+    let mut bytes = vec![];
+    let (f, anchor) = b
+        .export_portable_checkpoint(wb, &mut bytes, &mut NoopTelemetrySink)
+        .unwrap();
+    assert_eq!(f, BeforeFrame(10));
+    a.apply_portable_checkpoint(
+        wa,
+        &bytes,
+        Some(anchor),
+        CheckpointDelayPolicy::NoLocalSeed,
+        &mut NoopTelemetrySink,
+    )
+    .unwrap();
+    for s in [&mut *a, &mut *b] {
+        s.retire_player(2, f, ReplacementInput::RepeatLast).unwrap();
+    }
+    let membership = b.export_membership();
+    assert_eq!(a.export_membership(), membership);
+    assert_eq!(membership.slots[2].repeat_value, Some(7));
+    let mut wc = World::default();
+    let mut c = session(&mut wc, 3, 0, 0);
+    c.retire_player(2, f, ReplacementInput::RepeatLast).unwrap();
+    let abort = c
+        .apply_portable_checkpoint(
+            &mut wc,
+            &bytes,
+            Some(anchor),
+            CheckpointDelayPolicy::NoLocalSeed,
+            &mut NoopTelemetrySink,
+        )
+        .unwrap_err();
+    assert_eq!(abort.reason, RollbackAbortReason::MissingPredecessor);
+    assert_eq!(
+        (wc.frame, wc.sum, c.current_frame()),
+        (0, 0, BeforeFrame::ZERO)
+    );
+    c.install_portable_checkpoint_with_membership(
+        &mut wc,
+        &bytes,
+        &membership,
+        CheckpointDelayPolicy::NoLocalSeed,
+        &mut NoopTelemetrySink,
+    )
+    .unwrap();
+    assert_eq!(c.export_membership(), membership);
+    for (s, w) in [(&mut *a, &mut *wa), (&mut *b, &mut *wb), (&mut c, &mut wc)] {
+        for raw in 10..25 {
+            s.submit_local_input(1).unwrap();
+            s.receive_remote_input(1 - s.config().local_player, BeforeFrame(raw), 1)
+                .unwrap();
+            s.execute_advance(w, &RepeatLastInputPredictor, &mut NoopTelemetrySink)
+                .unwrap();
+        }
+        assert_eq!(w.sum, 225);
+    }
+    assert_eq!(wa.state_digest(), wb.state_digest());
+    assert_eq!(a.settled_log().latest(), b.settled_log().latest());
+    assert_eq!(a.settled_log().latest(), c.settled_log().latest());
+    let effects = a.drain_confirmed_effects().collect::<Vec<_>>();
+    assert_eq!(effects.len(), 15);
+    assert_eq!(effects, b.drain_confirmed_effects().collect::<Vec<_>>());
+    assert_eq!(effects, c.drain_confirmed_effects().collect::<Vec<_>>());
+    let mut w = World::default();
+    let mut empty = session(&mut w, 3, 0, 0);
+    empty
+        .apply_portable_checkpoint(
+            &mut w,
+            &bytes,
+            Some(anchor),
+            CheckpointDelayPolicy::NoLocalSeed,
+            &mut NoopTelemetrySink,
+        )
+        .unwrap();
+    assert_eq!(
+        empty.retire_player(2, f, ReplacementInput::RepeatLast),
+        Err(PlayerDispositionError::MissingPredecessor)
+    );
+    empty
+        .retire_player(2, f, ReplacementInput::Fixed(7))
+        .unwrap();
+}
+
+#[test]
+fn checkpoint_preserves_clock_sequences_on_both_links() {
+    let (server, client, id) = link();
+    let mut w = World::default();
+    let mut left = room(server, 0, &mut w);
+    let mut right = room(client, 1, &mut World::default());
+    left.bind_peer_player(id, PlayerSlot(1)).unwrap();
+    right.bind_peer_player(id, PlayerSlot(0)).unwrap();
+    let pump =
+        |n: u64,
+         left: &mut ArenaRoom<InMemoryServerDriver, World, u32, SimulationPass>,
+         right: &mut ArenaRoom<InMemoryClientDriver, World, u32, SimulationPass>| {
+            let at = Timestamp(n * 100_000);
+            let _ = left.poll(at, PollBudget::default(), &mut vec![]);
+            let _ = right.poll(at, PollBudget::default(), &mut vec![]);
+        };
+    for n in 1..=112 {
+        pump(n, &mut left, &mut right);
+    }
+    let seq = right.peer_time_sync(id).unwrap().observation_sequence();
+    assert!(seq > 100);
+    let mut bytes = vec![];
+    let (_, anchor) = left.export_portable_checkpoint(&mut w, &mut bytes).unwrap();
+    left.resume_from_checkpoint(
+        &mut w,
+        &bytes,
+        Some(anchor),
+        CheckpointDelayPolicy::NoLocalSeed,
+    )
+    .unwrap();
+    assert_eq!(left.pacing(), ArenaPacing::default());
+    for n in 113..=115 {
+        pump(n, &mut left, &mut right);
+    }
+    assert!(right.peer_time_sync(id).unwrap().observation_sequence() > seq);
+    assert!(left.pacing().limiting_peer.is_some() && right.pacing().limiting_peer.is_some());
+}
+
+#[test]
+fn retirement_ignores_queued_and_new_suffix_digests() {
+    let (server, mut remote, id) = link();
+    let mut w = World::default();
+    let mut arena = room(server, 0, &mut w);
+    arena.bind_peer_player(id, PlayerSlot(1)).unwrap();
+    let mut events = vec![];
+    for tick in 0u64..=1 {
+        let mut digest = vec![WIRE_TAG_ARENA_DIGEST, 1];
+        digest.extend(tick.to_le_bytes());
+        digest.extend(arena.session().basis().token.to_le_bytes());
+        digest.extend([0; 32]);
+        remote
+            .try_send(
+                id,
+                OutboundMessage::fast_input(digest, None),
+                Timestamp::ZERO,
+            )
+            .unwrap();
+        let _ = arena.poll(Timestamp::ZERO, PollBudget::default(), &mut events);
+        if tick == 0 {
+            arena
+                .retire_player(PlayerSlot(1), BeforeFrame(0), ReplacementInput::RepeatLast)
+                .unwrap();
+        }
+        arena
+            .advance_local_frame(&mut w, 3, Timestamp::ZERO)
+            .unwrap();
+        let _ = arena.poll(Timestamp::ZERO, PollBudget::default(), &mut events);
+        assert_eq!(arena.session().status(), SessionStatus::Running);
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, ArenaRoomEvent::DesyncDetected(_)))
+        );
+    }
+}
+
+#[test]
+fn delayed_split_step_transmits_seeds_and_requires_the_live_target() {
+    let (server, mut client, id) = link();
+    let mut w = World::default();
+    let mut arena = ArenaRoom::new(
+        Reliable(server),
+        session(&mut w, 2, 0, 2),
+        RepeatLastInputPredictor,
+        2,
+    );
+    arena.bind_peer_player(id, PlayerSlot(1)).unwrap();
+    assert_eq!(
+        arena.try_advance(&mut w),
+        Err(ArenaRoomError::InvalidSession)
+    );
+    assert_eq!(w.frame, 0);
+    arena.flush_outbound(Timestamp::ZERO).unwrap();
+    assert_eq!(
+        arena.peer_ack(id).unwrap().last_sent_reliable,
+        Some(BeforeFrame(1))
+    );
+    let mut events = vec![];
+    let _ = client.poll(Timestamp::ZERO, &mut events, PollBudget::default());
+    assert_eq!(events.iter().filter(|e|matches!(e,TransportEvent::Message(m) if m.payload[0]==WIRE_TAG_ARENA_INPUT_BUNDLE)).count(),2);
+    assert_eq!(arena.submit_local_input(7), Ok(BeforeFrame(2)));
+    arena.try_advance(&mut w).unwrap();
+    assert_eq!(
+        arena.try_advance(&mut w),
+        Err(ArenaRoomError::InvalidSession)
+    );
+    arena.increase_input_delay(3);
+    for _ in 0..3 {
+        arena.evaluate_input_delay(100, 0);
+    }
+    assert_eq!(arena.session().input_delay(), 4);
+}
+
+#[test]
+fn reconcile_backfills_before_matching_confirmation_prunes_frame_zero() {
+    let (server, _client, id) = link();
+    let mut w = World::default();
+    let mut s = session(&mut w, 2, 0, 0);
+    s.submit_local_input(77).unwrap();
+    s.execute_advance(&mut w, &RepeatLastInputPredictor, &mut NoopTelemetrySink)
+        .unwrap();
+    s.receive_remote_input(1, BeforeFrame(0), 0).unwrap();
+    assert_eq!(s.frontier().committed(), None);
+    let mut arena = ArenaRoom::new(Reliable(server), s, RepeatLastInputPredictor, 1);
+    arena.reconcile_pending(&mut w).unwrap();
+    assert_eq!(
+        arena.session().frontier().committed(),
+        Some(CompletedTick(0))
+    );
+    arena.bind_peer_player(id, PlayerSlot(1)).unwrap();
+    arena.flush_outbound(Timestamp::ZERO).unwrap();
+    assert_eq!(
+        arena.peer_ack(id).unwrap().last_sent_reliable,
+        Some(BeforeFrame(0))
+    );
+}
+
+#[test]
+fn anonymous_reconnect_starts_at_the_full_history_origin() {
+    let (mut server, client, id) = link();
+    let mut w = World::default();
+    let mut arena = room(Reliable(client), 1, &mut w);
+    let now = Timestamp::ZERO;
+    let mut events = vec![];
+    let _ = arena.poll(now, PollBudget::default(), &mut events);
+    arena.bind_peer_player(id, PlayerSlot(0)).unwrap();
+    arena.advance_local_frame(&mut w, 5, now).unwrap();
+    let mut ack = vec![WIRE_TAG_ARENA_INPUT_ACK, 0];
+    ack.extend(0u64.to_le_bytes());
+    ack.extend(
+        FastAckMessage::InputAck {
+            membership_epoch: arena.timeline_epoch(),
+            contiguous_through: Some(BeforeFrame(0)),
+            selective_bitmap: 0,
+        }
+        .into_fast_message()
+        .unwrap()
+        .payload,
+    );
+    server
+        .try_send(id, OutboundMessage::fast_input(ack, None), now)
+        .unwrap();
+    let _ = arena.poll(now, PollBudget::default(), &mut events);
+    assert_eq!(
+        arena.peer_ack(id).unwrap().contiguous_through,
+        Some(BeforeFrame(0))
+    );
+    server.disconnect(id, DisconnectReason::LocalClose(1));
+    let _ = arena.poll(now, PollBudget::default(), &mut events);
+    assert!(events.iter().any(|e| matches!(
+        e,
+        ArenaRoomEvent::PeerDisconnected {
+            player_slot: Some(PlayerSlot(0)),
+            peer_id: None,
+            ..
+        }
+    )));
+    let new = server.connect_local_client(vec![]);
+    let next = new.session_id();
+    let _ = server.poll(now, &mut vec![], PollBudget::default());
+    arena.driver_mut().0 = new;
+    let _ = arena.poll(now, PollBudget::default(), &mut events);
+    assert_eq!(
+        arena.rebind_reconnecting_peer(next, PlayerSlot(0), Some(BeforeFrame(1))),
+        Err(ArenaRoomError::InvalidBinding)
+    );
+    arena.bind_peer_player(next, PlayerSlot(0)).unwrap();
+    arena.flush_outbound(now).unwrap();
+    assert_eq!(
+        arena.peer_ack(next).unwrap().last_sent_reliable,
+        Some(BeforeFrame(0))
+    );
+}
+
+#[test]
+fn blocked_first_stream_does_not_starve_other_destinations() {
+    let server = InMemoryServerDriver::new(
+        InMemoryConfig {
+            max_pending_messages: 1,
+            ..Default::default()
+        },
+        SequentialAuthHook::default(),
+    );
+    let slow = server.connect_local_client(vec![]);
+    let mut fast = server.connect_local_client(vec![]);
+    let mut w = World::default();
+    let mut arena = ArenaRoom::new(
+        Reliable(server),
+        session(&mut w, 3, 0, 0),
+        RepeatLastInputPredictor,
+        1,
+    );
+    let now = Timestamp::ZERO;
+    let _ = arena.poll(now, PollBudget::default(), &mut vec![]);
+    arena
+        .bind_peer_player(slow.session_id(), PlayerSlot(1))
+        .unwrap();
+    arena
+        .bind_peer_player(fast.session_id(), PlayerSlot(2))
+        .unwrap();
+    for raw in 0u64..8 {
+        arena.submit_local_input(8).unwrap();
+        let result = arena.flush_outbound(now);
+        if raw == 0 {
+            result.unwrap();
+        } else {
+            assert_eq!(result, Err(ArenaRoomError::Send(SendError::WouldBlock)));
+        }
+        arena.try_advance(&mut w).unwrap();
+        let mut events = vec![];
+        let _ = fast.poll(now, &mut events, PollBudget::default());
+        assert!(events.iter().any(|e|matches!(e,TransportEvent::Message(m) if m.payload[0]==WIRE_TAG_ARENA_INPUT_BUNDLE && m.payload[7..15]==raw.to_le_bytes())));
+        assert_eq!(
+            arena
+                .peer_ack(fast.session_id())
+                .unwrap()
+                .last_sent_reliable,
+            Some(BeforeFrame(raw))
+        );
+    }
+    assert_eq!(
+        arena
+            .peer_ack(slow.session_id())
+            .unwrap()
+            .last_sent_reliable,
+        Some(BeforeFrame(0))
+    );
+}
+
+#[test]
+fn frozen_live_sample_uses_bounded_mtu_probes() {
+    let (server, _client, id) = link();
+    let mut w = Runs::default();
+    let mut s = DeterministicSession::<Runs, Run>::new(arena_config(0), Run(0)).unwrap();
+    s.initialize(&mut w, 42).unwrap();
+    let mut arena = ArenaRoom::new(server, s, RepeatLastInputPredictor, 2);
+    arena.bind_peer_player(id, PlayerSlot(1)).unwrap();
+    let change = |mtu, arena: &mut ArenaRoom<InMemoryServerDriver, Runs, Run>| {
+        assert!(arena.driver_mut().set_payload_limits(
+            id,
+            PayloadLimits {
+                max_unreliable_payload: mtu,
+                ..Default::default()
+            }
+        ));
+        let _ = arena.poll(Timestamp::ZERO, PollBudget::default(), &mut vec![]);
+    };
+    change(50, &mut arena);
+    assert!(matches!(
+        arena.submit_local_input(Run(43)),
+        Err(ArenaRoomError::Send(SendError::TooLarge { .. }))
+    ));
+    assert!(arena.session().local_input(BeforeFrame(0)).is_none());
+    change(128, &mut arena);
+    arena.submit_local_input(Run(43)).unwrap();
+    change(50, &mut arena);
+    arena
+        .advance_local_frame(&mut w, Run(1), Timestamp::ZERO)
+        .unwrap();
+    assert_eq!(w.0[0][0], Run(43));
+    assert_eq!(
+        arena.flush_outbound(Timestamp(250_001)),
+        Err(ArenaRoomError::NeedsResync(ResyncReason::MtuExceeded))
+    );
+}
+
+#[test]
+fn prebinding_clocks_do_not_fill_the_early_input_queue() {
+    let (server, mut client, id) = link();
+    let mut arena = room(server, 0, &mut World::default());
+    let mut events = vec![];
+    let _ = arena.poll(Timestamp::ZERO, PollBudget::default(), &mut events);
+    for seq in 1u32..=100 {
+        let mut packet = vec![WIRE_TAG_ARENA_CLOCK_SYNC, 1];
+        packet.extend(arena.timeline_epoch().to_le_bytes());
+        packet.extend(0u64.to_le_bytes());
+        packet.extend(seq.to_le_bytes());
+        packet.resize(42, 0);
+        client
+            .try_send(
+                id,
+                OutboundMessage::fast_input(packet, None),
+                Timestamp::ZERO,
+            )
+            .unwrap();
+        let _ = arena.poll(Timestamp::ZERO, PollBudget::default(), &mut events);
+    }
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, ArenaRoomEvent::PeerDisconnected { .. }))
+    );
+    arena.bind_peer_player(id, PlayerSlot(1)).unwrap();
+    deliver_input(&mut client, id, 1, arena.timeline_epoch(), 0, 7);
+    deliver_input(&mut client, id, 1, arena.timeline_epoch(), 0, 8);
+    for _ in 0..2 {
+        let _ = arena.poll(Timestamp::ZERO, PollBudget::default(), &mut events);
+    }
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| matches!(
+                e,
+                ArenaRoomEvent::PeerDisconnected {
+                    peer_id: Some(PeerId(1)),
+                    player_slot: Some(PlayerSlot(1)),
+                    reason: DisconnectReason::TransportFault(409),
+                    ..
+                }
+            ))
+            .count(),
+        1
+    );
+    assert_eq!(
+        arena.session().player_disposition(1),
+        Some(&PlayerDisposition::Reconnecting)
+    );
+}
+
+#[test]
+fn verified_rebind_needs_both_an_identity_and_a_valid_origin() {
+    let server = InMemoryServerDriver::new(Default::default(), |_: &[u8]| Ok(PeerId(42)));
+    let mut original = server.connect_local_client(vec![]);
+    let mut w = World::default();
+    let mut arena = room(Reliable(server), 0, &mut w);
+    let now = Timestamp::ZERO;
+    let _ = arena.poll(now, PollBudget::default(), &mut vec![]);
+    arena
+        .bind_peer_player(original.session_id(), PlayerSlot(1))
+        .unwrap();
+    arena.advance_local_frame(&mut w, 7, now).unwrap();
+    original.disconnect(original.session_id(), DisconnectReason::LocalClose(1));
+    let _ = arena.poll(now, PollBudget::default(), &mut vec![]);
+    let new = arena.driver_mut().0.connect_local_client(vec![]);
+    let id = new.session_id();
+    let _ = arena.poll(now, PollBudget::default(), &mut vec![]);
+    assert_eq!(
+        arena.rebind_reconnecting_peer(id, PlayerSlot(1), Some(BeforeFrame(2))),
+        Err(ArenaRoomError::InvalidBinding)
+    );
+    arena
+        .rebind_reconnecting_peer(id, PlayerSlot(1), Some(BeforeFrame(1)))
+        .unwrap();
+    arena.flush_outbound(now).unwrap();
+    assert_eq!(arena.peer_ack(id).unwrap().last_sent_reliable, None);
+    arena.advance_local_frame(&mut w, 8, now).unwrap();
+    assert_eq!(
+        arena.peer_ack(id).unwrap().last_sent_reliable,
+        Some(BeforeFrame(1))
+    );
+}
+
+#[test]
+fn one_way_clocks_cannot_stall_and_new_limiting_peer_keeps_its_sample() {
+    let server = InMemoryServerDriver::new(Default::default(), SequentialAuthHook::default());
+    let mut a = server.connect_local_client(vec![]);
+    let mut b = server.connect_local_client(vec![]);
+    let mut w = World::default();
+    let mut config = ArenaRoomConfig::default();
+    config.clock.required_streak = 0;
+    assert_eq!(
+        config.validate(),
+        Err(SessionConfigError::InvalidPresetConstraint)
+    );
+    config.clock.required_streak = 1;
+    let mut arena = ArenaRoom::try_new(
+        server,
+        session(&mut w, 3, 0, 0),
+        RepeatLastInputPredictor,
+        config,
+    )
+    .unwrap();
+    let _ = arena.poll(Timestamp::ZERO, PollBudget::default(), &mut vec![]);
+    arena
+        .bind_peer_player(a.session_id(), PlayerSlot(1))
+        .unwrap();
+    arena
+        .bind_peer_player(b.session_id(), PlayerSlot(2))
+        .unwrap();
+    let epoch = arena.timeline_epoch();
+    let announce =
+        |driver: &mut InMemoryClientDriver, player, seq: u32, echo: u32, advantage: i32| {
+            let mut packet = vec![WIRE_TAG_ARENA_CLOCK_SYNC, player];
+            packet.extend(epoch.to_le_bytes());
+            packet.extend(0u64.to_le_bytes());
+            packet.extend(seq.to_le_bytes());
+            packet.extend(100_000u64.to_le_bytes());
+            packet.extend(echo.to_le_bytes());
+            packet.extend(100_000u64.to_le_bytes());
+            packet.extend(advantage.to_le_bytes());
+            driver
+                .try_send(
+                    driver.session_id(),
+                    OutboundMessage::fast_input(packet, None),
+                    Timestamp(100_000),
+                )
+                .unwrap();
+        };
+    announce(&mut a, 1, 1, 0, -100_000);
+    let _ = arena.poll(Timestamp(100_000), PollBudget::default(), &mut vec![]);
+    assert_eq!(arena.pacing(), ArenaPacing::default());
+    announce(&mut a, 1, 2, 1, -6000);
+    announce(&mut b, 2, 2, 1, -4000);
+    let _ = arena.poll(Timestamp(100_000), PollBudget::default(), &mut vec![]);
+    assert_eq!(arena.pacing().limiting_peer, Some(PeerId(1)));
+    assert_eq!(arena.pacing().speed_permille, 998);
+    arena
+        .retire_player(
+            PlayerSlot(1),
+            BeforeFrame::ZERO,
+            ReplacementInput::DefaultInput,
+        )
+        .unwrap();
+    assert_eq!(arena.pacing().limiting_peer, Some(PeerId(2)));
+    assert_eq!(arena.pacing().speed_permille, 996);
+    assert_eq!(arena.update_pacing(Timestamp(100_000)).speed_permille, 996);
+}

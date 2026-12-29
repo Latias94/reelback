@@ -591,7 +591,7 @@ fn stripping_twenty_byte_ack_keeps_seven_byte_record_and_atomic_pair() {
         packets.iter().map(|p| (p[0], p.len())).collect::<Vec<_>>(),
         [
             (WIRE_TAG_STATE_BATCH_COMPACT, 14 + 7 + 78),
-            (WIRE_TAG_SERVER_INPUT_ACK, 28)
+            (WIRE_TAG_SERVER_INPUT_ACK, 36)
         ]
     );
     assert_eq!(packets[0][1], 3);

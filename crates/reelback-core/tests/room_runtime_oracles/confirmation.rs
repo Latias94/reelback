@@ -48,7 +48,7 @@ fn server_with_spawn_fence(
 ) -> (ServerRoom, DriverKey<ScriptedRoomDriver>, ComponentId) {
     let (schemas, id) = make_schema_table();
     let mut hello = vec![WIRE_TAG_CLIENT_IN_GAME];
-    hello.extend(schemas.fingerprint().0);
+    hello.extend(reelback_core::room::readiness_fingerprint(&schemas));
     let mut s = ServerRoom::new(
         schemas,
         ServerRoomConfig {
@@ -98,7 +98,7 @@ fn client(budget: DecodeBudget) -> ClientRoom<ScriptedRoomDriver> {
     c.signal_in_game().unwrap();
     c.driver_mut().inbound.push_back(message(
         Lane::ReliableOrdered,
-        vec![WIRE_TAG_SERVER_IN_GAME_ACK, 2],
+        vec![WIRE_TAG_SERVER_IN_GAME_ACK, 2, 2, 32],
     ));
     let _ = c.poll(Timestamp::ZERO, PollBudget::default(), &mut vec![]);
     assert_eq!(c.stage(), PeerStage::InGame);
@@ -538,7 +538,7 @@ fn entering_client_buffers_early_cuts_and_loading_drops_them() {
 
     c.driver_mut().inbound.push_back(message(
         Lane::ReliableOrdered,
-        vec![WIRE_TAG_SERVER_IN_GAME_ACK, 2],
+        vec![WIRE_TAG_SERVER_IN_GAME_ACK, 2, 2, 32],
     ));
     let mut events = vec![];
     let _ = c.poll(Timestamp::ZERO, PollBudget::default(), &mut events);
@@ -755,7 +755,7 @@ fn resumable_cut_preserves_generation_through_backpressure_and_early_arrival() {
     }
     let ready = deliver(
         &mut c,
-        &OutboundMessage::reliable_ordered(vec![WIRE_TAG_SERVER_IN_GAME_ACK, 2]),
+        &OutboundMessage::reliable_ordered(vec![WIRE_TAG_SERVER_IN_GAME_ACK, 2, 2, 32]),
     );
     assert_eq!(ready[0].entries.len(), 64);
     let mut c = client(DecodeBudget::default());
@@ -924,4 +924,214 @@ fn pending_lifecycle_blocks_only_its_structural_domain() {
         server.bump_scope_epoch(SID, SCOPE),
         Err(SendError::WouldBlock)
     );
+}
+
+#[test]
+fn arrival_feedback_converges_over_100ms_without_pings() {
+    use reelback_core::PacingSource;
+    use std::collections::VecDeque;
+    let (mut server, key, _) = server(1200);
+    let mut c = client(DecodeBudget::default());
+    server
+        .mux_mut()
+        .driver_mut(key)
+        .unwrap()
+        .flushed_outbound
+        .clear();
+    c.driver_mut().flushed_outbound.clear();
+    let dt = std::num::NonZeroU64::new(10_000).unwrap();
+    let mut upstream = VecDeque::new();
+    let mut downstream = VecDeque::new();
+    let mut local = 0;
+    let mut accumulator = 0;
+    let mut accelerated = false;
+    for step in 0u64..1200 {
+        let now = Timestamp(step * dt.get());
+        let tick = CompletedTick(step);
+        server.set_simulation_tick(tick);
+        let d = server.mux_mut().driver_mut(key).unwrap();
+        while upstream.front().is_some_and(|(at, _)| *at <= step) {
+            d.inbound.push_back(upstream.pop_front().unwrap().1);
+        }
+        let _ = server.poll(now, PollBudget::default(), &mut vec![]);
+        for (_, m) in server
+            .mux_mut()
+            .driver_mut(key)
+            .unwrap()
+            .flushed_outbound
+            .drain(..)
+        {
+            downstream.push_back((step + 5, m));
+        }
+        let consumed = server.take_peer_input(SID, tick);
+        if step >= 1000 {
+            assert_eq!(consumed, Some(vec![1]));
+            assert_eq!(server.peer_input_buffer(SID).unwrap().buffered_len(), 2);
+        }
+        while downstream.front().is_some_and(|(at, _)| *at <= step) {
+            let (_, m) = downstream.pop_front().unwrap();
+            c.driver_mut()
+                .inbound
+                .push_back(TransportEvent::Message(InboundMessage {
+                    session: SID,
+                    received_at: now,
+                    lane: m.lane,
+                    payload: m.payload,
+                }));
+        }
+        let _ = c.poll(now, PollBudget::default(), &mut vec![]);
+        let advice = c.update_input_pacing(now, CompletedTick(local), dt);
+        if step >= 1000 {
+            assert_eq!(advice.predicted_server_tick, tick);
+            assert_eq!(advice.target_input_tick, CompletedTick(local));
+        }
+        if advice.speed_permille > 1000 && advice.source == PacingSource::ServerInputAck {
+            accelerated = true;
+        }
+        assert_eq!(c.rtt().srtt_us(), None);
+        accumulator += u64::from(advice.speed_permille);
+        while accumulator >= 1000 {
+            accumulator -= 1000;
+            c.send_input(CompletedTick(local), &[1]).unwrap();
+            local += 1;
+        }
+        for (_, m) in c.driver_mut().staged_outbound.drain(..) {
+            upstream.push_back((step + 5, message(m.lane, m.payload)));
+        }
+    }
+    assert!(accelerated);
+    assert_eq!(c.recommended_input_lead_ticks(dt.get()), 12);
+    assert_eq!(c.clock_dilation().speed_permille(), 1000);
+}
+
+#[test]
+fn rtt_spike_obeys_both_ceilings_and_uses_receipt_time() {
+    use reelback_core::{PredictionConfig, RollbackConfig};
+    let dt = std::num::NonZeroU64::new(16_667).unwrap();
+    for limit in [8u8, 32] {
+        let mut c = ClientRoom::new(
+            driver(),
+            make_schema_table().0,
+            ClientRoomConfig {
+                prediction: Some(PredictionConfig {
+                    match_seed: 1,
+                    rollback: RollbackConfig::new(1, 0, 12, 0),
+                    reconcile: Default::default(),
+                }),
+                ..Default::default()
+            },
+        );
+        let _ = c.poll(Timestamp::ZERO, PollBudget::default(), &mut vec![]);
+        c.signal_in_game().unwrap();
+        deliver(
+            &mut c,
+            &OutboundMessage::reliable_ordered(vec![WIRE_TAG_SERVER_IN_GAME_ACK, 2, 2, limit]),
+        );
+        c.send_clock_ping(Timestamp::ZERO).unwrap();
+        let mut pong = vec![WIRE_TAG_CLOCK_PONG];
+        pong.extend(0u64.to_le_bytes());
+        pong.extend(100u64.to_le_bytes());
+        c.driver_mut()
+            .inbound
+            .push_back(TransportEvent::Message(InboundMessage {
+                session: SID,
+                lane: Lane::UnreliableFast,
+                received_at: Timestamp(1_000_000),
+                payload: pong,
+            }));
+        let now = Timestamp(1_005_000);
+        let _ = c.poll(now, PollBudget::default(), &mut vec![]);
+        assert_eq!(c.rtt().srtt_us(), Some(1_000_000));
+        let advice = c.update_input_pacing(now, CompletedTick(100), dt);
+        assert!(advice.saturated);
+        assert_eq!(advice.feedback_age_us, 5000);
+        let lead = c.recommended_input_lead_ticks(dt.get());
+        assert_eq!(lead, u16::from(limit.min(12)));
+        assert_eq!(
+            advice.target_input_tick,
+            CompletedTick(100 + u64::from(lead))
+        );
+        assert_eq!(advice.error_milli_ticks, i32::from(lead) * 1000 + 299);
+    }
+}
+
+#[test]
+fn feedback_sequence_advances_without_a_receipt_frontier() {
+    let (mut s, key, _) = server(1200);
+    let mut c = client(DecodeBudget::default());
+    s.set_simulation_tick(CompletedTick(100));
+    s.mux_mut()
+        .driver_mut(key)
+        .unwrap()
+        .flushed_outbound
+        .clear();
+    let dt = std::num::NonZeroU64::new(10_000).unwrap();
+    for tick in [102, 103, 103] {
+        c.send_input(CompletedTick(tick), b"x").unwrap();
+        let (_, m) = c.driver_mut().staged_outbound.pop().unwrap();
+        s.mux_mut()
+            .driver_mut(key)
+            .unwrap()
+            .inbound
+            .push_back(message(m.lane, m.payload));
+        let _ = s.poll(Timestamp::ZERO, PollBudget::default(), &mut vec![]);
+        let (_, ack) = s
+            .mux_mut()
+            .driver_mut(key)
+            .unwrap()
+            .flushed_outbound
+            .pop()
+            .unwrap();
+        let previous = c.last_clock_error_milli();
+        deliver(&mut c, &ack);
+        assert_eq!(c.last_input_ack(), Some((None, 0)));
+        assert_eq!(c.server_timeline().unwrap().sample_seq, 1);
+        let advice = c.update_input_pacing(Timestamp::ZERO, CompletedTick(0), dt);
+        if previous == Some(-250) {
+            assert_eq!(advice.source, reelback_core::PacingSource::Held);
+        } else {
+            assert_eq!(advice.source, reelback_core::PacingSource::ServerInputAck);
+        }
+    }
+    assert_eq!(c.last_clock_error_milli(), Some(-250));
+}
+
+#[test]
+fn readiness_rejects_old_protocol_and_links_below_control_mtu() {
+    use reelback_core::room::{CONTROL_MTU_FAULT, PROTOCOL_MISMATCH, SERVER_INPUT_ACK_BYTES};
+    let mut c = ClientRoom::new(driver(), make_schema_table().0, ClientRoomConfig::default());
+    let _ = c.poll(Timestamp::ZERO, PollBudget::default(), &mut vec![]);
+    c.signal_in_game().unwrap();
+    deliver(
+        &mut c,
+        &OutboundMessage::reliable_ordered(vec![WIRE_TAG_SERVER_IN_GAME_ACK, 2]),
+    );
+    assert_eq!(
+        c.driver().disconnected,
+        [(SID, DisconnectReason::TransportFault(PROTOCOL_MISMATCH))]
+    );
+    for shrink in [false, true] {
+        let mut d = driver();
+        let tiny = PayloadLimits {
+            max_unreliable_payload: SERVER_INPUT_ACK_BYTES - 1,
+            revision: 2,
+            ..Default::default()
+        };
+        if shrink {
+            d.inbound.push_back(TransportEvent::PayloadLimitsChanged {
+                session: SID,
+                limits: tiny,
+            });
+        } else if let Some(TransportEvent::Connected { limits, .. }) = d.inbound.front_mut() {
+            *limits = tiny;
+        }
+        d.limits = tiny;
+        let mut s = ServerRoom::new(make_schema_table().0, Default::default());
+        let key = s.mount_driver(d);
+        let _ = s.poll(Timestamp::ZERO, PollBudget::default(), &mut vec![]);
+        assert_eq!(
+            s.mux_mut().driver_mut(key).unwrap().disconnected,
+            [(SID, DisconnectReason::TransportFault(CONTROL_MTU_FAULT))]
+        );
+    }
 }

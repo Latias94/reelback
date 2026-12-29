@@ -4,9 +4,9 @@
 pub const WIRE_TAG_CONFIRMATION_CUT: u8 = 0x43;
 /// Structural epoch fence on [`crate::Lane::ReliableOrdered`].
 pub const WIRE_TAG_SCOPE_EPOCH: u8 = 0x45;
-/// Wire tag on `Lane::ReliableOrdered` carrying client readiness + 32-byte schema fingerprint.
+/// Wire tag on `Lane::ReliableOrdered` carrying client readiness + 32-byte version-bound schema fingerprint.
 pub const WIRE_TAG_CLIENT_IN_GAME: u8 = 0x47; // 'G'
-/// Wire tag on `Lane::ReliableOrdered` confirming schema acceptance, followed by the target input buffer (u8).
+/// Wire tag on `Lane::ReliableOrdered` confirming schema acceptance, followed by version, target buffer and future window (three bytes).
 pub const WIRE_TAG_SERVER_IN_GAME_ACK: u8 = 0x48; // 'H'
 /// Wire tag on `Lane::ReliableOrdered` carrying batched `Spawn` / `Despawn` commands.
 pub const WIRE_TAG_SCOPE_LIFECYCLE: u8 = 0x4C; // 'L'
@@ -18,7 +18,7 @@ pub const WIRE_TAG_FAST_ACK: u8 = 0x41; // 'A'
 /// client inputs (auto-clamped to single input on `ReliableFallback` transports).
 pub const WIRE_TAG_CLIENT_INPUT_BUNDLE: u8 = 0x4A; // 'J'
 /// Wire tag on `Lane::UnreliableFast` carrying server Mode B `InputAck` (`contiguous_through`,
-/// 64-bit selective bitmap, arrival-lead `clock_error_milli` and server simulation tick (u64)).
+/// 64-bit selective bitmap, arrival-lead `clock_error_milli`, simulation tick and feedback sequence (u64 each)).
 pub const WIRE_TAG_SERVER_INPUT_ACK: u8 = 0x4E; // 'N'
 /// Lane 0 Mode B input ACK followed by one complete state batch.
 pub const WIRE_TAG_STATE_BATCH_WITH_INPUT_ACK: u8 = 0x55;

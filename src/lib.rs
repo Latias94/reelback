@@ -159,11 +159,11 @@ pub mod prelude {
         AppMessage, ArenaPacing, ArenaRoom, ArenaRoomConfig, ArenaRoomEvent, AuthHook, BeforeFrame,
         ClientEvent, ClientEventRef, ClientRoom, ClientRoomConfig, ClientRoomEvent, CompletedTick,
         DisconnectReason, EgressBudgetConfig, EntityKey, InMemoryClientDriver, InMemoryConfig,
-        InMemoryServerDriver, InputAckPolicy, InputPacingAdvice, Lane, NetDbgBitProfiler,
-        NetworkEntityId, NoopTelemetrySink, PacingSource, PeerId, PeerStage, PlayerDisposition,
-        PlayerSlot, PollBudget, PriorityCandidate, ReplacementInput, RetireOutcome,
-        SequentialAuthHook, ServerRoom, ServerRoomConfig, ServerRoomEvent, SessionId, Timestamp,
-        TransportDriver, TransportMux,
+        InMemoryServerDriver, InputAckPolicy, InputPacingAdvice, Lane, MembershipSlot,
+        NetDbgBitProfiler, NetworkEntityId, NoopTelemetrySink, PacingSource, PeerId, PeerStage,
+        PlayerDisposition, PlayerSlot, PollBudget, PriorityCandidate, ReplacementInput,
+        RetireOutcome, SequentialAuthHook, ServerRoom, ServerRoomConfig, ServerRoomEvent,
+        SessionId, SessionMembership, Timestamp, TransportDriver, TransportMux,
     };
     pub use reelback_wire::{
         ComponentId, ReplicateShadow, ReplicatedEnum, SchemaTable, TypedComponent, ViewMask,
