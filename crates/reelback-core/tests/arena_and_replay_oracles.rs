@@ -52,7 +52,7 @@ impl RollbackBackend for World {
         ctx.emit(
             EntityKey::new(NetworkEntityId::new(1).unwrap(), 0),
             0,
-            ctx.pass,
+            ctx.pass(),
         );
         assert_eq!(frame.0, self.frame);
         self.frame += 1;

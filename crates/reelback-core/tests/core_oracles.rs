@@ -128,17 +128,17 @@ impl RollbackBackend for ToyBackend {
         inputs: &[Self::Input],
         ctx: &mut reelback_core::StepContext<'_, Self::Effect>,
     ) -> Result<(), Self::Error> {
-        assert_eq!(ctx.frame, frame);
+        assert_eq!(ctx.frame(), frame);
         ctx.emit(
             EntityKey::new(NetworkEntityId::new(1).unwrap(), 0),
             0,
-            ctx.pass,
+            ctx.pass(),
         );
         if self.extra_effect && frame.get() == 0 {
             ctx.emit(
                 EntityKey::new(NetworkEntityId::new(2).unwrap(), 0),
                 0,
-                ctx.pass,
+                ctx.pass(),
             );
         }
         if self.fault == FaultKind::FailStepAt(frame.get()) {
@@ -3578,7 +3578,7 @@ fn unit_effectful_backend_requires_explicit_effect_policy() {
             self.0.step(
                 frame,
                 inputs,
-                &mut StepContext::new(frame, context.pass, &mut Default::default()),
+                &mut StepContext::new(frame, context.pass(), &mut Default::default()),
             )?;
             context.emit(EntityKey::new(NetworkEntityId::new(1).unwrap(), 0), 0, ());
             Ok(())

@@ -645,10 +645,8 @@ pub enum SimulationPass {
 }
 /// Transactional effect writer for a single step.
 pub struct StepContext<'a, E> {
-    /// Current simulation pass.
-    pub pass: SimulationPass,
-    /// Current pre-step frame.
-    pub frame: BeforeFrame,
+    pass: SimulationPass,
+    frame: BeforeFrame,
     effects: &'a mut ConfirmedEffectQueue<E>,
 }
 impl<'a, E> StepContext<'a, E> {
@@ -663,6 +661,20 @@ impl<'a, E> StepContext<'a, E> {
             pass,
             effects,
         }
+    }
+
+    /// Current simulation pass (read-only so drivers cannot forge live/replay phase).
+    #[inline]
+    #[must_use]
+    pub const fn pass(&self) -> SimulationPass {
+        self.pass
+    }
+
+    /// Current pre-step frame (read-only so drivers cannot misattribute emitted effects).
+    #[inline]
+    #[must_use]
+    pub const fn frame(&self) -> BeforeFrame {
+        self.frame
     }
 
     /// Stages an effect until the plan succeeds.

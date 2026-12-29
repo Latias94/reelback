@@ -42,7 +42,7 @@ impl BaryxSimDriver<Dim3d, Scores> for Play {
         ctx: &mut StepContext<'_, u8>,
     ) -> Result<(), PhysicsError> {
         let player = key();
-        assert_eq!(frame, ctx.frame);
+        assert_eq!(frame, ctx.frame());
         assert_eq!(step.origin().epoch(), 0);
         assert!(!step.is_quarantined(player));
         if frame == BeforeFrame(0) {
