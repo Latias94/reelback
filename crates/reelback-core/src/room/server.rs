@@ -120,7 +120,7 @@ pub enum TrafficClass {
 }
 impl TrafficClass {
     fn app(lane: Lane) -> Self {
-        if lane == Lane::ReliableGameplay {
+        if lane == Lane::ReliableOrderedGameplay {
             Self::GameplayEvent
         } else {
             Self::Bulk
@@ -251,12 +251,6 @@ impl EgressMeter {
         }
     }
 }
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct SentLifecycleMark {
-    spawn_gen: u64,
-    is_despawn: bool,
-}
-
 enum PeerPhase {
     Loading,
     Entering,
@@ -328,8 +322,6 @@ impl ServerPeerState {
             replication: repl,
             scoped: ScopedEntities::new(),
             priority: PriorityAccumulator::new(),
-            sent_lifecycle: BTreeMap::new(),
-            pending_inserts: BTreeMap::new(),
 
             edits: VecDeque::new(),
             last_component_epoch: 0,
@@ -350,9 +342,6 @@ struct ComponentEdit {
     sent: bool,
 }
 struct InGamePeerState {
-    // Gate fast-lane state until the client has opened this component lifetime.
-    pending_inserts: BTreeMap<(EntityKey, ComponentId), LifecycleStamp>,
-
     edits: VecDeque<ComponentEdit>,
     last_component_epoch: u32,
     scope_epochs: crate::ScopeEpochTracker,
@@ -364,9 +353,6 @@ struct InGamePeerState {
     replication: PeerReplicationState,
     scoped: ScopedEntities,
     priority: PriorityAccumulator,
-    /// Tracks which `(spawn_gen, is_despawn)` was already enqueued on reliable Lane 4 to prevent
-    /// redundant reliable resends while waiting for `WIRE_TAG_SCOPE_ACK`.
-    sent_lifecycle: BTreeMap<EntityKey, SentLifecycleMark>,
     /// Round-robin cursor preventing low-key AOI flapping from starving higher-key lifecycle cmds.
     lifecycle_cursor: Option<EntityKey>,
     /// Server-side Mode B input jitter buffer, deduplicator, and arrival-lead clock estimator.
@@ -428,20 +414,64 @@ impl PeerWork {
     }
 }
 
+struct EntityMetaRecord {
+    scope: crate::ScopeId,
+    owner: Option<PeerId>,
+    layout: Option<SpawnLayoutId>,
+    prediction: Option<PredictionKey>,
+    packing_group: PackingGroupId,
+    interval: u16,
+    parent: Option<EntityKey>,
+    component_policies: Vec<(ComponentId, ComponentPolicy)>,
+}
+
+impl Default for EntityMetaRecord {
+    fn default() -> Self {
+        Self {
+            scope: crate::ScopeId::DEFAULT,
+            owner: None,
+            layout: None,
+            prediction: None,
+            packing_group: PackingGroupId::default(),
+            interval: 0,
+            parent: None,
+            component_policies: Vec::new(),
+        }
+    }
+}
+
+impl EntityMetaRecord {
+    fn is_empty(&self) -> bool {
+        self.scope == crate::ScopeId::DEFAULT
+            && self.owner.is_none()
+            && self.layout.is_none()
+            && self.prediction.is_none()
+            && self.packing_group.0 == 0
+            && self.interval == 0
+            && self.parent.is_none()
+            && self.component_policies.is_empty()
+    }
+}
+
+#[derive(Default, Clone, Copy)]
+struct ComponentPolicy {
+    packing_group: PackingGroupId,
+    apply_group: ApplyGroupId,
+}
+
+impl ComponentPolicy {
+    fn is_empty(&self) -> bool {
+        self.packing_group.0 == 0 && self.apply_group.0 == 0
+    }
+}
+
 /// Room-wide replication policies and cached dependency edges.
 pub struct EntityMetaTable {
-    owners: BTreeMap<EntityKey, PeerId>,
-    layouts: BTreeMap<EntityKey, SpawnLayoutId>,
-    predictions: BTreeMap<EntityKey, PredictionKey>,
-    apply_groups: BTreeMap<(EntityKey, ComponentId), ApplyGroupId>,
+    entities: BTreeMap<EntityKey, EntityMetaRecord>,
     rooms: StaticRoomInterest,
-    scopes: BTreeMap<EntityKey, crate::ScopeId>,
-    entity_groups: BTreeMap<EntityKey, PackingGroupId>,
-    component_groups: BTreeMap<(EntityKey, ComponentId), PackingGroupId>,
-    entity_intervals: BTreeMap<EntityKey, u16>,
     edges: Vec<(EntityKey, ViewMask, EntityKey)>,
-    entity_parents: BTreeMap<EntityKey, EntityKey>,
     live_entity_by_net_id: BTreeMap<NetworkEntityId, EntityKey>,
+    parent_count: usize,
     auto_entity_ref_closure: bool,
     has_entity_refs: bool,
 }
@@ -452,23 +482,64 @@ struct ClosureScratch {
 }
 
 impl EntityMetaTable {
+    fn update_entity(&mut self, entity: EntityKey, f: impl FnOnce(&mut EntityMetaRecord)) {
+        let entry = self.entities.entry(entity).or_default();
+        f(entry);
+        if entry.is_empty() {
+            self.entities.remove(&entity);
+        }
+    }
+
+    fn update_component(
+        &mut self,
+        entity: EntityKey,
+        component: ComponentId,
+        f: impl FnOnce(&mut ComponentPolicy),
+    ) {
+        self.update_entity(entity, |rec| {
+            if let Some(pos) = rec
+                .component_policies
+                .iter()
+                .position(|&(c, _)| c == component)
+            {
+                if let Some(slot) = rec.component_policies.get_mut(pos) {
+                    f(&mut slot.1);
+                    if slot.1.is_empty() {
+                        rec.component_policies.swap_remove(pos);
+                    }
+                }
+            } else {
+                let mut policy = ComponentPolicy::default();
+                f(&mut policy);
+                if !policy.is_empty() {
+                    rec.component_policies.push((component, policy));
+                }
+            }
+        });
+    }
+
     /// Set the structural fence domain used on the next visibility reconciliation.
     pub fn set_entity_scope(&mut self, entity: EntityKey, scope: crate::ScopeId) {
-        self.scopes.insert(entity, scope);
+        self.update_entity(entity, |r| r.scope = scope);
     }
     /// Includes the parent in the child's visible scope. Passing None removes the link.
     pub fn set_entity_parent(&mut self, child: EntityKey, parent: Option<EntityKey>) {
-        if let Some(parent) = parent {
-            self.entity_parents.insert(child, parent);
-        } else {
-            self.entity_parents.remove(&child);
+        let had_parent = self
+            .entities
+            .get(&child)
+            .is_some_and(|r| r.parent.is_some());
+        if had_parent && parent.is_none() {
+            self.parent_count = self.parent_count.saturating_sub(1);
+        } else if !had_parent && parent.is_some() {
+            self.parent_count = self.parent_count.saturating_add(1);
         }
+        self.update_entity(child, |r| r.parent = parent);
     }
 
     /// Returns the child's explicit parent, if any.
     #[must_use]
     pub fn entity_parent(&self, child: EntityKey) -> Option<EntityKey> {
-        self.entity_parents.get(&child).copied()
+        self.entities.get(&child).and_then(|r| r.parent)
     }
 
     /// Follows live entity references during scope expansion (enabled by default).
@@ -484,29 +555,21 @@ impl EntityMetaTable {
         component: ComponentId,
         group_id: PackingGroupId,
     ) {
-        if group_id.0 == 0 {
-            self.component_groups.remove(&(entity, component));
-        } else {
-            self.component_groups.insert((entity, component), group_id);
-        }
+        self.update_component(entity, component, |p| p.packing_group = group_id);
     }
 
     /// Sets the default group for current and future components. Zero clears the default.
     pub fn set_entity_packing_group(&mut self, entity: EntityKey, group_id: PackingGroupId) {
-        if group_id.0 == 0 {
-            self.entity_groups.remove(&entity);
-        } else {
-            self.entity_groups.insert(entity, group_id);
-        }
+        self.update_entity(entity, |r| r.packing_group = group_id);
     }
 
     /// Sets the default send interval for all components of an entity across peers.
     pub fn set_entity_min_send_interval(&mut self, entity: EntityKey, ticks: u16) {
-        self.entity_intervals.insert(entity, ticks.max(1));
+        self.update_entity(entity, |r| r.interval = ticks.max(1));
     }
     /// Removes the room default, revealing any per-peer entity interval.
     pub fn clear_entity_min_send_interval(&mut self, entity: EntityKey) {
-        self.entity_intervals.remove(&entity);
+        self.update_entity(entity, |r| r.interval = 0);
     }
 
     fn mark_live(&mut self, entity: EntityKey) {
@@ -524,49 +587,51 @@ impl EntityMetaTable {
         if live.get(&entity.network_id) == Some(&entity) {
             live.remove(&entity.network_id);
         }
-        self.entity_parents
-            .retain(|&child, parent| child != entity && *parent != entity);
-        self.entity_groups.remove(&entity);
-        self.component_groups.retain(|&(key, _), _| key != entity);
-        self.entity_intervals.remove(&entity);
-        self.scopes.remove(&entity);
-        self.owners.remove(&entity);
-        self.layouts.remove(&entity);
-        self.predictions.remove(&entity);
+        if let Some(removed) = self.entities.remove(&entity)
+            && removed.parent.is_some()
+        {
+            self.parent_count = self.parent_count.saturating_sub(1);
+        }
+        if self.parent_count > 0 {
+            let mut cleared = 0usize;
+            self.entities.retain(|_, r| {
+                if r.parent == Some(entity) {
+                    r.parent = None;
+                    cleared += 1;
+                }
+                !r.is_empty()
+            });
+            self.parent_count = self.parent_count.saturating_sub(cleared);
+        }
         self.rooms.clear_entity(entity);
-        self.apply_groups.retain(|(e, _), _| *e != entity);
     }
     fn policy(&self, entity: EntityKey, component: ComponentId) -> SendPolicy {
+        let ent = self.entities.get(&entity);
+        let comp = ent.and_then(|e| {
+            e.component_policies
+                .iter()
+                .find(|&&(c, _)| c == component)
+                .map(|&(_, p)| p)
+        });
+        let packing_group = comp
+            .map(|c| c.packing_group)
+            .filter(|g| g.0 != 0)
+            .or_else(|| ent.map(|e| e.packing_group))
+            .unwrap_or_default();
         SendPolicy {
-            apply_group: self
-                .apply_groups
-                .get(&(entity, component))
-                .copied()
-                .unwrap_or_default(),
-            packing_group: self
-                .component_groups
-                .get(&(entity, component))
-                .or_else(|| self.entity_groups.get(&entity))
-                .copied()
-                .unwrap_or_default(),
-            min_interval_ticks: self.entity_intervals.get(&entity).copied().unwrap_or(1),
+            apply_group: comp.map(|c| c.apply_group).unwrap_or_default(),
+            packing_group,
+            min_interval_ticks: ent.map(|e| e.interval).filter(|&i| i != 0).unwrap_or(1),
         }
     }
 
     fn new(schemas: &SchemaTable) -> Self {
         Self {
-            scopes: BTreeMap::new(),
-            owners: BTreeMap::new(),
-            layouts: BTreeMap::new(),
-            predictions: BTreeMap::new(),
-            apply_groups: BTreeMap::new(),
+            entities: BTreeMap::new(),
             rooms: StaticRoomInterest::default(),
-            entity_groups: BTreeMap::new(),
-            component_groups: BTreeMap::new(),
-            entity_intervals: BTreeMap::new(),
             edges: Vec::new(),
-            entity_parents: BTreeMap::new(),
             live_entity_by_net_id: BTreeMap::new(),
+            parent_count: 0,
             auto_entity_ref_closure: true,
             has_entity_refs: schemas.schemas().iter().any(|s| s.entity_ref_mask() != 0),
         }
@@ -618,7 +683,7 @@ impl EntityMetaTable {
         despawned: &BTreeMap<EntityKey, u64>,
     ) -> Result<(), EncodeError> {
         let follow_refs = self.auto_entity_ref_closure && !!self.has_entity_refs;
-        if visible.is_empty() || (self.entity_parents.is_empty() && !follow_refs) {
+        if visible.is_empty() || (self.parent_count == 0 && !follow_refs) {
             return Ok(());
         }
         scratch.visited.clear();
@@ -632,7 +697,7 @@ impl EntityMetaTable {
         for _ in 0..8 {
             scratch.next.clear();
             for &(entity, view) in visible.iter().skip(start) {
-                if let Some(&parent) = self.entity_parents.get(&entity) {
+                if let Some(parent) = self.entity_parent(entity) {
                     scratch.next.push(parent);
                 }
                 if !follow_refs {
@@ -764,6 +829,10 @@ impl ServerRoom {
             dependency,
             payload: payload.into(),
         });
+        let target_owner = match audience {
+            EventAudience::Owner(e) => self.entity_owner(e),
+            _ => None,
+        };
         let mut sent = 0;
         for (&id, p) in &mut self.peers {
             let Some(peer) = p.game_mut() else { continue };
@@ -771,7 +840,7 @@ impl ServerRoom {
                 EventAudience::Broadcast => true,
                 EventAudience::Peer(s) => id == s,
                 EventAudience::Observers(e) => peer.scoped.visible_view(e).is_some(),
-                EventAudience::Owner(e) => self.dependencies.owners.get(&e) == Some(&peer.peer),
+                EventAudience::Owner(_) => target_owner == Some(peer.peer),
             };
             if selected
                 && peer
@@ -866,7 +935,7 @@ impl ServerRoom {
             if let TransportEvent::Disconnected { session, reason } = ev
                 && let Some(removed) = self.peers.remove(&session)
             {
-                self.ids.sessions.remove(&removed.peer);
+                self.ids.remove(removed.peer);
                 out_events.push(ServerRoomEvent::PeerDisconnected {
                     session,
                     peer: removed.peer,
@@ -915,20 +984,21 @@ impl ServerRoom {
         if self.layouts.get(id).is_none() {
             return false;
         }
-        self.dependencies.layouts.insert(e, id);
+        self.dependencies.update_entity(e, |r| r.layout = Some(id));
         true
     }
     /// Attach an owner-private prediction echo.
     pub fn set_prediction_key(&mut self, e: EntityKey, key: PredictionKey) {
-        self.dependencies.predictions.insert(e, key);
+        self.dependencies
+            .update_entity(e, |r| r.prediction = Some(key));
     }
     /// Set the authenticated owner.
     pub fn set_owner(&mut self, e: EntityKey, p: PeerId) {
-        self.dependencies.owners.insert(e, p);
+        self.dependencies.update_entity(e, |r| r.owner = Some(p));
     }
     /// Current authenticated owner.
     pub fn entity_owner(&self, e: EntityKey) -> Option<PeerId> {
-        self.dependencies.owners.get(&e).copied()
+        self.dependencies.entities.get(&e).and_then(|r| r.owner)
     }
     /// Current incarnation for reference expansion.
     pub fn live_entity(&self, id: NetworkEntityId) -> Option<EntityKey> {
@@ -958,10 +1028,9 @@ impl ServerRoom {
     ) {
         let scope = self
             .dependencies
-            .scopes
+            .entities
             .get(&entity)
-            .copied()
-            .unwrap_or(ScopeId::DEFAULT);
+            .map_or(ScopeId::DEFAULT, |m| m.scope);
         for (&session, state) in &mut self.peers {
             let Some(peer) = state.game_mut() else {
                 continue;
@@ -977,7 +1046,7 @@ impl ServerRoom {
             else {
                 continue;
             };
-            if !spawn_sent(&peer.sent_lifecycle, entity, spawn_gen) {
+            if !peer.scoped.is_spawn_sent(entity, spawn_gen) {
                 continue;
             }
             // A peer that never acknowledges structural traffic must resynchronize
@@ -1005,7 +1074,6 @@ impl ServerRoom {
             };
             peer.last_component_epoch = stamp.structural_epoch;
             let cmd = if revision.is_some() {
-                peer.pending_inserts.insert((entity, component), stamp);
                 ScopeLifecycleCmd::InsertComponent {
                     entity,
                     stamp,
@@ -1067,7 +1135,7 @@ impl ServerRoom {
     /// Looks up the active [`SessionId`] assigned to `peer`, if connected and not disconnecting.
     #[must_use]
     pub fn session_for_peer(&self, peer: PeerId) -> Option<SessionId> {
-        let &sid = self.ids.sessions.get(&peer)?;
+        let sid = self.ids.get(peer)?;
         self.peers
             .get(&sid)
             .filter(|p| !matches!(p.state, PeerPhase::Disconnecting))
@@ -1241,12 +1309,12 @@ impl ServerRoom {
             .ok_or(SendError::NotConnected)?;
         let has_unsent_lifecycle = peer.scoped.iter_pending_commands().any(|cmd| {
             let (entity, stamp) = cmd.identity();
-            let mark = SentLifecycleMark {
-                spawn_gen: stamp.spawn_gen,
-                is_despawn: matches!(cmd, ScopeLifecycleCmd::Despawn { .. }),
-            };
+            let mark = (
+                stamp.spawn_gen,
+                matches!(cmd, ScopeLifecycleCmd::Despawn { .. }),
+            );
             peer.scoped.scope_id(entity) == scope
-                && peer.sent_lifecycle.get(&entity).copied() != Some(mark)
+                && peer.scoped.sent_lifecycle(entity) != Some(mark)
         });
         if has_unsent_lifecycle || peer.edits.iter().any(|e| e.scope == scope && !e.sent) {
             return Err(SendError::WouldBlock);
@@ -1291,7 +1359,7 @@ impl ServerRoom {
                 .and_then(ServerPeerState::game)
                 .ok_or(SendError::NotConnected)?;
             for &(entity, component, _) in entries {
-                if peer.pending_inserts.contains_key(&(entity, component)) {
+                if peer.has_pending_insert(entity, component) {
                     return Err(SendError::WouldBlock.into());
                 }
                 match peer.scoped.phase(entity) {
@@ -1300,7 +1368,7 @@ impl ServerRoom {
                     }
                     Some(ScopedEntityPhase::PendingSpawn { spawn_gen, .. }) => {
                         if self.config.require_spawn_ack_before_state
-                            || !spawn_sent(&peer.sent_lifecycle, entity, spawn_gen)
+                            || !peer.scoped.is_spawn_sent(entity, spawn_gen)
                         {
                             return Err(SendError::WouldBlock.into());
                         }
@@ -1469,7 +1537,7 @@ impl ServerRoom {
         {
             let epoch = peer.scope_epochs.epoch(peer.scoped.scope_id(entity));
             if peer.scoped.exit_at(entity, tick, epoch, reason).is_some()
-                && !peer.sent_lifecycle.contains_key(&entity)
+                && peer.scoped.sent_lifecycle(entity).is_none()
             {
                 peer.scoped.cancel_unsent_despawn(entity);
             }
@@ -1582,7 +1650,7 @@ impl ServerRoom {
                                     .disconnect(session, DisconnectReason::AuthRejected(403));
                                 continue;
                             }
-                            if self.ids.sessions.contains_key(&auth_peer) {
+                            if self.ids.contains(auth_peer) {
                                 self.mux.disconnect(
                                     session,
                                     DisconnectReason::AuthRejected(DUPLICATE_PEER_DISCONNECT_CODE),
@@ -1603,7 +1671,7 @@ impl ServerRoom {
                                 limits,
                             },
                         );
-                        self.ids.sessions.insert(peer, session);
+                        self.ids.insert(peer, session);
                         out_events.push(ServerRoomEvent::PeerConnected {
                             session,
                             peer,
@@ -1641,7 +1709,7 @@ impl ServerRoom {
                 }
                 TransportEvent::Disconnected { session, reason } => {
                     if let Some(removed) = self.peers.remove(&session) {
-                        self.ids.sessions.remove(&removed.peer);
+                        self.ids.remove(removed.peer);
                         out_events.push(ServerRoomEvent::PeerDisconnected {
                             session,
                             peer: removed.peer,
@@ -1937,23 +2005,9 @@ impl ServerRoom {
                     && let (Ok(scope), Ok(epoch)) = (r.read_u32_le(), r.read_u32_le())
                 {
                     p.edits.retain(|e| {
-                        if !e.sent
+                        !e.sent
                             || e.scope != ScopeId(scope)
                             || e.cmd.identity().1.structural_epoch > epoch
-                        {
-                            return true;
-                        }
-                        if let ScopeLifecycleCmd::InsertComponent {
-                            entity,
-                            component,
-                            stamp,
-                            ..
-                        } = e.cmd
-                            && p.pending_inserts.get(&(entity, component)) == Some(&stamp)
-                        {
-                            p.pending_inserts.remove(&(entity, component));
-                        }
-                        false
                     });
                 }
             }
@@ -1974,17 +2028,11 @@ impl ServerRoom {
                 {
                     for &(is_spawn, entity, spawn_gen) in &acks {
                         if is_spawn {
-                            if spawn_sent(&p.sent_lifecycle, entity, spawn_gen) {
+                            if p.scoped.is_spawn_sent(entity, spawn_gen) {
                                 p.scoped.confirm_spawn_acked(entity, spawn_gen);
                             }
-                        } else if p.sent_lifecycle.get(&entity)
-                            == Some(&SentLifecycleMark {
-                                spawn_gen,
-                                is_despawn: true,
-                            })
-                            && p.scoped.confirm_despawn_acked(entity, spawn_gen)
-                        {
-                            p.sent_lifecycle.remove(&entity);
+                        } else if p.scoped.sent_lifecycle(entity) == Some((spawn_gen, true)) {
+                            p.scoped.confirm_despawn_acked(entity, spawn_gen);
                         }
                     }
                 }
@@ -2207,34 +2255,32 @@ impl PackContext<'_> {
         }
         max_cmds_cfg -= work.edit_count;
 
-        for &(entity, _) in &work.visible_scratch {
-            let scope = self
-                .dependencies
-                .scopes
-                .get(&entity)
-                .copied()
-                .unwrap_or(crate::ScopeId::DEFAULT);
-            peer_state.scoped.tag_scope(entity, scope);
-        }
         peer_state.scoped.sync_visible_at(
             &work.visible_scratch,
             self.tick,
+            |entity| {
+                self.dependencies
+                    .entities
+                    .get(&entity)
+                    .map_or(crate::ScopeId::DEFAULT, |r| r.scope)
+            },
             |scope| peer_state.scope_epochs.epoch(scope),
             |entity| {
-                (
-                    self.dependencies.layouts.get(&entity).copied(),
-                    self.dependencies
-                        .predictions
-                        .get(&entity)
-                        .copied()
-                        .filter(|k| k.owner == peer_state.peer),
-                )
+                self.dependencies
+                    .entities
+                    .get(&entity)
+                    .map_or((None, None), |r| {
+                        (
+                            r.layout,
+                            r.prediction.filter(|k| k.owner == peer_state.peer),
+                        )
+                    })
             },
         );
         work.unsent_despawns_scratch.clear();
         for cmd in peer_state.scoped.iter_pending_commands() {
             if let ScopeLifecycleCmd::Despawn { entity, .. } = cmd
-                && !peer_state.sent_lifecycle.contains_key(&entity)
+                && peer_state.scoped.sent_lifecycle(entity).is_none()
             {
                 work.unsent_despawns_scratch.push(entity);
             }
@@ -2256,12 +2302,9 @@ impl PackContext<'_> {
         {
             let (entity, stamp) = cmd.identity();
             let spawn_gen = stamp.spawn_gen;
-            let mark = SentLifecycleMark {
-                spawn_gen,
-                is_despawn: matches!(cmd, ScopeLifecycleCmd::Despawn { .. }),
-            };
+            let mark = (spawn_gen, matches!(cmd, ScopeLifecycleCmd::Despawn { .. }));
             let rec_bytes = super::wire::lifecycle_record_bytes(cmd);
-            if peer_state.sent_lifecycle.get(&entity).copied() == Some(mark) {
+            if peer_state.scoped.sent_lifecycle(entity) == Some(mark) {
                 continue;
             }
             if work.to_send_cmds_scratch.len() >= max_cmds_cfg {
@@ -2279,9 +2322,9 @@ impl PackContext<'_> {
             match cmd {
                 ScopeLifecycleCmd::Spawn { entity, .. } => {
                     if peer_state
-                        .sent_lifecycle
-                        .get(&entity)
-                        .is_some_and(|m| m.spawn_gen != spawn_gen)
+                        .scoped
+                        .sent_lifecycle(entity)
+                        .is_some_and(|(gen_val, _)| gen_val != spawn_gen)
                     {
                         peer_state.replication.clear_entity(entity);
                         peer_state.priority.reset_entity_scheduling(entity);
@@ -2314,19 +2357,18 @@ impl PackContext<'_> {
         let tick = self.tick;
         work.piggybacked_input_ack = false;
         // The room owns generations. Leave view intersection and deduplication to the packer.
+        let edits = &peer_state.edits;
+        let scoped = &peer_state.scoped;
         work.candidates_scratch.retain_mut(|cand| {
             cand.spawn_gen = 0;
-            if peer_state
-                .pending_inserts
-                .contains_key(&(cand.entity, cand.component))
-            {
+            if has_pending_insert(edits, scoped, cand.entity, cand.component) {
                 return false;
             }
-            match peer_state.scoped.phase(cand.entity) {
+            match scoped.phase(cand.entity) {
                 Some(ScopedEntityPhase::Active { .. }) => true,
                 Some(ScopedEntityPhase::PendingSpawn { spawn_gen, .. }) => {
                     !self.config.require_spawn_ack_before_state
-                        && spawn_sent(&peer_state.sent_lifecycle, cand.entity, spawn_gen)
+                        && scoped.is_spawn_sent(cand.entity, spawn_gen)
                 }
                 _ => false,
             }
@@ -2420,19 +2462,38 @@ impl PackContext<'_> {
     }
 }
 
-fn spawn_sent(
-    sent: &BTreeMap<EntityKey, SentLifecycleMark>,
+fn has_pending_insert(
+    edits: &VecDeque<ComponentEdit>,
+    scoped: &ScopedEntities,
     entity: EntityKey,
-    spawn_gen: u64,
+    component: ComponentId,
 ) -> bool {
-    sent.get(&entity)
-        == Some(&SentLifecycleMark {
-            spawn_gen,
-            is_despawn: false,
-        })
+    if edits.is_empty() {
+        return false;
+    }
+    let active_gen = match scoped.phase(entity) {
+        Some(ScopedEntityPhase::Active { spawn_gen, .. })
+        | Some(ScopedEntityPhase::PendingSpawn { spawn_gen, .. }) => spawn_gen,
+        _ => return false,
+    };
+    edits.iter().any(|e| {
+        matches!(
+            e.cmd,
+            ScopeLifecycleCmd::InsertComponent {
+                entity: e2,
+                component: c2,
+                stamp,
+                ..
+            } if e2 == entity && c2 == component && stamp.spawn_gen == active_gen
+        )
+    })
 }
 
 impl InGamePeerState {
+    fn has_pending_insert(&self, entity: EntityKey, component: ComponentId) -> bool {
+        has_pending_insert(&self.edits, &self.scoped, entity, component)
+    }
+
     fn is_unlimited(&self) -> bool {
         self.ledger.unlimited
     }
@@ -2582,13 +2643,8 @@ impl InGamePeerState {
                         let (entity, stamp) = cmd.identity();
                         let spawn_gen = stamp.spawn_gen;
                         let is_despawn = matches!(cmd, ScopeLifecycleCmd::Despawn { .. });
-                        self.sent_lifecycle.insert(
-                            entity,
-                            SentLifecycleMark {
-                                spawn_gen,
-                                is_despawn,
-                            },
-                        );
+                        self.scoped
+                            .mark_lifecycle_sent(entity, spawn_gen, is_despawn);
                         self.lifecycle_cursor = Some(entity);
                     }
                 }
@@ -2834,11 +2890,9 @@ impl ReplicationWorld<'_> {
     }
     /// Select a receiver commit group.
     pub fn set_apply_group(&mut self, e: EntityKey, c: ComponentId, g: ApplyGroupId) {
-        if g.0 == 0 {
-            self.room.dependencies.apply_groups.remove(&(e, c));
-        } else {
-            self.room.dependencies.apply_groups.insert((e, c), g);
-        }
+        self.room
+            .dependencies
+            .update_component(e, c, |p| p.apply_group = g);
     }
     /// Set the default interval for this entity.
     pub fn set_min_send_interval(&mut self, e: EntityKey, ticks: u16) {

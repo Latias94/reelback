@@ -8,7 +8,7 @@
 //! | --- | --- | --- |
 //! | **Mode B — Authoritative State** *(default)* | [`AuthoritativePreset::authoritative_action`] | Action, shooter, physics sandbox, 2–128p cross-play |
 //! | **Mode A — Deterministic Rollback** | [`ArenaRollbackPreset::try_arena_rollback`] | 2–8p fighting, sports, RTS, bit-exact `baryx` arenas |
-//! | **Mode C — Shared Relay Authority** | `RelayPreset::cooperative_relay` | Zero-physics co-op cloud relay (`reelback-relay`) |
+//! | **Mode C — Shared Relay Authority** | `RelayConfig::cooperative` | Zero-physics co-op cloud relay (`reelback-relay`) |
 //!
 //! For Mode B over a WAN, pass an [`core::EgressBudgetConfig`] to [`ServerRoomConfig::wan_tuned`]
 //! to pace state updates and piggyback input acknowledgements on eligible snapshots.
@@ -131,7 +131,7 @@ pub use reelback_core as core;
 #[cfg(feature = "relay")]
 pub use reelback_relay as relay;
 #[cfg(feature = "relay")]
-pub use reelback_relay::RelayPreset;
+pub use reelback_relay::RelayConfig;
 pub use reelback_wire as wire;
 
 #[cfg(feature = "simnet")]
@@ -149,30 +149,43 @@ pub use reelback_derive::{Replicate, ReplicateEnum};
 /// Curated host-integration prelude exporting the highest-frequency room, identity, schema,
 /// and transport types behind one `use reelback::prelude::*;`.
 pub mod prelude {
-    #[cfg(feature = "relay")]
-    pub use crate::RelayPreset;
     pub use crate::{ArenaRollbackPreset, AuthoritativePreset};
     pub use reelback_core::fallback::{
         BoxedTransportFactory, CandidateSpec, DEFAULT_STAGGER_DELAY_US, FallbackConfigError,
         FallbackStopReason, FallbackTransportDriver, ReconnectPolicy, TransportFactory,
     };
     pub use reelback_core::{
-        AppMessage, ArenaPacing, ArenaRoom, ArenaRoomConfig, ArenaRoomEvent, AuthHook, BeforeFrame,
-        BulkChunkSender, BulkDriveError, BulkDriveOutcome, BulkError, BulkManagerConfig,
-        BulkReassembler, BulkReassemblerConfig, BulkSenderConfig, BulkTransferManager,
-        ClientAsDriver, ClientEvent, ClientEventRef, ClientRoom, ClientRoomConfig, ClientRoomEvent,
-        ClientTransport, ClientTransportEvent, CompletedBulkTransfer, CompletedTick,
-        DisconnectReason, DriverKey, EgressBudgetConfig, EgressBudgetStatus, EntityKey,
-        GoodputEstimator, InMemoryClientDriver, InMemoryConfig, InMemoryConnector,
-        InMemoryServerDriver, InputAckPolicy, InputPacingAdvice, Lane, MembershipSlot,
-        NetDbgBitProfiler, NetworkEntityId, NoopTelemetrySink, OutboundMessage, PacingSource,
-        Payload, PayloadLimits, PeerId, PeerStage, PendingAuthId, PendingAuthRequest,
-        PlayerDisposition, PlayerSlot, PollBudget, PollOutcome, PriorityCandidate,
-        ReplacementInput, RetireOutcome, SendError, SequentialAuthHook, ServerRoom,
-        ServerRoomConfig, ServerRoomEvent, ServerTransport, SessionId, SessionMembership,
-        SingleSessionClient, Timestamp, TransportCapabilities, TransportDriver, TransportEvent,
+        AppMessage, ApplyGroupId, ArenaPacing, ArenaRoom, ArenaRoomConfig, ArenaRoomEvent,
+        AuthHook, AuthorityCoverage, BeforeFrame, BudgetAdmission, BulkChunkSender, BulkDriveError,
+        BulkDriveOutcome, BulkError, BulkManagerConfig, BulkReassembler, BulkReassemblerConfig,
+        BulkSenderConfig, BulkTransferManager, ClientAsDriver, ClientEvent, ClientEventRef,
+        ClientRoom, ClientRoomConfig, ClientRoomEvent, ClientTransport, ClientTransportEvent,
+        CompletedBulkTransfer, CompletedTick, ComposedInterest, CoverageError, CoverageRule,
+        CutAssembler, DeferredReason, DeliveryDependency, DisconnectReason, DriverKey,
+        EgressBudgetConfig, EgressBudgetStatus, EntityBindings, EntityKey, EntityTarget,
+        EventAudience, ExitReason, GameplayEvent, GoodputEstimator, InMemoryClientDriver,
+        InMemoryConfig, InMemoryConnector, InMemoryServerDriver, InputAckPolicy, InputPacingAdvice,
+        InterestFilter, InterestRoomId, Lane, LifecycleStamp, MembershipSlot, NetDbgBitProfiler,
+        NetworkEntityId, NoopTelemetrySink, OutboundMessage, OversizedUnitReport,
+        OwnershipProjection, PacingSource, PackingGroupId, Payload, PayloadLimits, PeerId,
+        PeerStage, PendingAuthId, PendingAuthRequest, PlayerDisposition, PlayerSlot, PollBudget,
+        PollOutcome, PredictedClientRoom, PredictedRegisterOutcome, PredictedSpawnRegistry,
+        PredictionError, PredictionKey, PriorityCandidate, ProjectionId, ProjectionLayoutId,
+        ProjectionSpec, ProjectionTable, ReferenceResolver, ReferenceResolverError,
+        ReplacementInput, ReplicationWorld, ResolveOutcome, ResolvedReference, RetireOutcome,
+        SendError, SendPolicy, SequentialAuthHook, ServerRoom, ServerRoomConfig, ServerRoomEvent,
+        ServerTimeline, ServerTransport, SessionId, SessionMembership, SingleSessionClient,
+        SpawnLayout, SpawnLayoutId, SpawnLayoutRegistry, StaticRoomInterest, TeamVisibility,
+        Timestamp, TrafficClass, TransportCapabilities, TransportDriver, TransportEvent,
         TransportMux, TransportTelemetry, decode_tagged_bulk, encode_bulk_cancel_frame,
         encode_tagged_bulk,
+    };
+    #[cfg(feature = "relay")]
+    pub use reelback_relay::{
+        AuthorityPolicy, AuthorityStatus, CommandFailReason, CommandOutcome, CommandTarget,
+        LeaseDecisionOutcome, LeaseDenyReason, PropertyKey, PropertyRecord, PropertyScope,
+        RelayAppTarget, RelayClient, RelayClientEvent, RelayClientState, RelayConfig, RelayError,
+        RelayEventDelivery, RelayEventTarget, RelaySyncDiagnostics, RoomRelayServer,
     };
     pub use reelback_wire::{
         ComponentId, ReplicateShadow, ReplicatedEnum, SchemaTable, TypedComponent, ViewMask,

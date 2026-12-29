@@ -160,16 +160,23 @@ impl ScopeLifecycleCmd {
     }
 }
 
+#[derive(Debug, Clone)]
+struct ScopedEntry {
+    scope: ScopeId,
+    phase: ScopedEntityPhase,
+    // Freeze lifetime and projection metadata at the transition, before any
+    // send limit or transport backpressure can postpone publication.
+    pending: Option<ScopeLifecycleCmd>,
+    slot: Option<SessionEntitySlot>,
+    /// Last reliable lifecycle mark `(spawn_gen, is_despawn)` accepted by the transport.
+    sent: Option<(u64, bool)>,
+}
+
 /// Per-peer ACK-tracked entity scope table preventing dropped Spawn/Despawn ghosts and assigning
 /// compact 18-bit [`SessionEntitySlot`] handles (`14-bit slot + 4-bit gen`, ADR-0005).
 #[derive(Debug, Default, Clone)]
 pub struct ScopedEntities {
-    scopes: BTreeMap<EntityKey, ScopeId>,
-    entries: BTreeMap<EntityKey, ScopedEntityPhase>,
-    // Freeze lifetime and projection metadata at the transition, before any
-    // send limit or transport backpressure can postpone publication.
-    pending: BTreeMap<EntityKey, ScopeLifecycleCmd>,
-    entity_slots: BTreeMap<EntityKey, SessionEntitySlot>,
+    entries: BTreeMap<EntityKey, ScopedEntry>,
     free_slots: VecDeque<(u16, u8)>,
     next_slot_index: u16,
     exit_scratch: Vec<EntityKey>,
@@ -180,26 +187,15 @@ pub struct ScopedEntities {
 impl ScopedEntities {
     /// Structural fence domain of this entity. Unassigned entities use the default scope.
     pub fn scope_id(&self, entity: EntityKey) -> ScopeId {
-        self.scopes
+        self.entries
             .get(&entity)
-            .copied()
-            .unwrap_or(ScopeId::DEFAULT)
-    }
-    pub(crate) fn tag_scope(&mut self, entity: EntityKey, scope: ScopeId) {
-        if scope == ScopeId::DEFAULT {
-            self.scopes.remove(&entity);
-        } else {
-            self.scopes.insert(entity, scope);
-        }
+            .map_or(ScopeId::DEFAULT, |e| e.scope)
     }
     /// Creates an empty per-peer scope tracker.
     #[must_use]
     pub const fn new() -> Self {
         Self {
-            scopes: BTreeMap::new(),
             entries: BTreeMap::new(),
-            pending: BTreeMap::new(),
-            entity_slots: BTreeMap::new(),
             free_slots: VecDeque::new(),
             next_slot_index: 0,
             exit_scratch: Vec::new(),
@@ -224,9 +220,6 @@ impl ScopedEntities {
     /// Clears all tracked entities and compact slot bindings (e.g. on peer disconnect/reset).
     pub fn clear(&mut self) {
         self.entries.clear();
-        self.pending.clear();
-        self.scopes.clear();
-        self.entity_slots.clear();
         self.free_slots.clear();
         self.next_slot_index = 0;
         self.exit_scratch.clear();
@@ -237,7 +230,26 @@ impl ScopedEntities {
     #[inline]
     #[must_use]
     pub fn slot_for(&self, entity: EntityKey) -> Option<SessionEntitySlot> {
-        self.entity_slots.get(&entity).copied()
+        self.entries.get(&entity).and_then(|e| e.slot)
+    }
+
+    pub(crate) fn sent_lifecycle(&self, entity: EntityKey) -> Option<(u64, bool)> {
+        self.entries.get(&entity).and_then(|e| e.sent)
+    }
+
+    pub(crate) fn is_spawn_sent(&self, entity: EntityKey, spawn_gen: u64) -> bool {
+        self.sent_lifecycle(entity) == Some((spawn_gen, false))
+    }
+
+    pub(crate) fn mark_lifecycle_sent(
+        &mut self,
+        entity: EntityKey,
+        spawn_gen: u64,
+        is_despawn: bool,
+    ) {
+        if let Some(entry) = self.entries.get_mut(&entity) {
+            entry.sent = Some((spawn_gen, is_despawn));
+        }
     }
 
     fn alloc_slot(&mut self) -> Option<SessionEntitySlot> {
@@ -254,8 +266,8 @@ impl ScopedEntities {
         None
     }
 
-    fn release_slot(&mut self, entity: EntityKey) {
-        if let Some(slot) = self.entity_slots.remove(&entity) {
+    fn recycle_slot(&mut self, slot: Option<SessionEntitySlot>) {
+        if let Some(slot) = slot {
             if slot.generation() == SessionEntitySlot::MAX_GEN {
                 return;
             }
@@ -288,16 +300,16 @@ impl ScopedEntities {
     #[inline]
     #[must_use]
     pub fn phase(&self, entity: EntityKey) -> Option<ScopedEntityPhase> {
-        self.entries.get(&entity).copied()
+        self.entries.get(&entity).map(|e| e.phase)
     }
 
     /// Returns the active observer [`ViewMask`] if `entity` is `PendingSpawn` or `Active`.
     #[inline]
     #[must_use]
     pub fn visible_view(&self, entity: EntityKey) -> Option<ViewMask> {
-        match self.entries.get(&entity)? {
+        match self.entries.get(&entity)?.phase {
             ScopedEntityPhase::PendingSpawn { view, .. }
-            | ScopedEntityPhase::Active { view, .. } => Some(*view),
+            | ScopedEntityPhase::Active { view, .. } => Some(view),
             ScopedEntityPhase::PendingDespawn { .. } => None,
         }
     }
@@ -305,55 +317,70 @@ impl ScopedEntities {
     /// Marks `entity` as visible under `view`, transitioning to `PendingSpawn` on new entry or
     /// updating the view in place when already visible.
     pub fn on_enter_or_update(&mut self, entity: EntityKey, view: ViewMask) -> u64 {
-        self.enter(entity, view, |spawn_gen| ScopeLifecycleCmd::Spawn {
-            entity,
-            view,
-            stamp: LifecycleStamp {
-                spawn_gen,
-                ..Default::default()
-            },
-            layout: None,
-            prediction_key: None,
+        self.enter(entity, view, ScopeId::DEFAULT, |spawn_gen| {
+            ScopeLifecycleCmd::Spawn {
+                entity,
+                view,
+                stamp: LifecycleStamp {
+                    spawn_gen,
+                    ..Default::default()
+                },
+                layout: None,
+                prediction_key: None,
+            }
         })
     }
     fn enter(
         &mut self,
         entity: EntityKey,
         view: ViewMask,
+        scope: ScopeId,
         spawn: impl FnOnce(u64) -> ScopeLifecycleCmd,
     ) -> u64 {
-        match self.entries.get_mut(&entity) {
-            Some(ScopedEntityPhase::PendingSpawn {
-                spawn_gen,
-                view: cur_view,
-            })
-            | Some(ScopedEntityPhase::Active {
-                spawn_gen,
-                view: cur_view,
-            }) => {
-                if *cur_view != view
-                    && let Some(ScopeLifecycleCmd::Spawn { view: initial, .. }) =
-                        self.pending.get_mut(&entity)
-                {
-                    *initial = view;
+        let mut prev_sent = None;
+        if let Some(entry) = self.entries.get_mut(&entity) {
+            entry.scope = scope;
+            match &mut entry.phase {
+                ScopedEntityPhase::PendingSpawn {
+                    spawn_gen,
+                    view: cur_view,
                 }
-                *cur_view = view;
-                *spawn_gen
-            }
-            Some(ScopedEntityPhase::PendingDespawn { .. }) | None => {
-                // Release any prior slot (bumping its 4-bit generation) before allocating a fresh
-                // handle so delayed Lane 0 datagrams from a previous incarnation can never alias.
-                self.release_slot(entity);
-                if let Some(slot) = self.alloc_slot() {
-                    self.entity_slots.insert(entity, slot);
+                | ScopedEntityPhase::Active {
+                    spawn_gen,
+                    view: cur_view,
+                } => {
+                    if *cur_view != view
+                        && let Some(ScopeLifecycleCmd::Spawn { view: initial, .. }) =
+                            entry.pending.as_mut()
+                    {
+                        *initial = view;
+                    }
+                    *cur_view = view;
+                    return *spawn_gen;
                 }
-                let spawn_gen = self.alloc_spawn_gen();
-                self.pending.insert(entity, spawn(spawn_gen));
-                self.entries
-                    .insert(entity, ScopedEntityPhase::PendingSpawn { spawn_gen, view });
-                spawn_gen
+                ScopedEntityPhase::PendingDespawn { .. } => {
+                    prev_sent = entry.sent;
+                    let old_slot = entry.slot.take();
+                    self.recycle_slot(old_slot);
+                }
             }
         }
+        // Release any prior slot (bumping its 4-bit generation) before allocating a fresh
+        // handle so delayed Lane 0 datagrams from a previous incarnation can never alias.
+        let slot = self.alloc_slot();
+        let spawn_gen = self.alloc_spawn_gen();
+        let cmd = spawn(spawn_gen);
+        self.entries.insert(
+            entity,
+            ScopedEntry {
+                scope,
+                phase: ScopedEntityPhase::PendingSpawn { spawn_gen, view },
+                pending: Some(cmd),
+                slot,
+                sent: prev_sent,
+            },
+        );
+        spawn_gen
     }
 
     /// Marks `entity` as exited from peer AOI, transitioning to `PendingDespawn` until ACKed.
@@ -367,27 +394,23 @@ impl ScopedEntities {
         structural_epoch: u32,
         reason: ExitReason,
     ) -> Option<u64> {
-        match self.entries.get(&entity).copied() {
-            Some(ScopedEntityPhase::PendingSpawn { spawn_gen, .. })
-            | Some(ScopedEntityPhase::Active { spawn_gen, .. }) => {
-                self.pending.insert(
+        let entry = self.entries.get_mut(&entity)?;
+        match entry.phase {
+            ScopedEntityPhase::PendingSpawn { spawn_gen, .. }
+            | ScopedEntityPhase::Active { spawn_gen, .. } => {
+                entry.pending = Some(ScopeLifecycleCmd::Despawn {
                     entity,
-                    ScopeLifecycleCmd::Despawn {
-                        entity,
-                        stamp: LifecycleStamp {
-                            spawn_gen,
-                            effective_tick,
-                            structural_epoch,
-                        },
-                        reason,
+                    stamp: LifecycleStamp {
+                        spawn_gen,
+                        effective_tick,
+                        structural_epoch,
                     },
-                );
-                self.entries
-                    .insert(entity, ScopedEntityPhase::PendingDespawn { spawn_gen });
+                    reason,
+                });
+                entry.phase = ScopedEntityPhase::PendingDespawn { spawn_gen };
                 Some(spawn_gen)
             }
-            Some(ScopedEntityPhase::PendingDespawn { spawn_gen }) => Some(spawn_gen),
-            None => None,
+            ScopedEntityPhase::PendingDespawn { spawn_gen } => Some(spawn_gen),
         }
     }
 
@@ -399,12 +422,19 @@ impl ScopedEntities {
     /// against the sorted `entries` map (`O(N log N)` worst-case, zero heap allocations once
     /// warmed, eliminating `O(N^2)` per-peer steady-state scans).
     pub fn sync_visible(&mut self, visible: &[(EntityKey, ViewMask)]) {
-        self.sync_visible_at(visible, CompletedTick(0), |_| 0, |_| (None, None));
+        self.sync_visible_at(
+            visible,
+            CompletedTick(0),
+            |_| ScopeId::DEFAULT,
+            |_| 0,
+            |_| (None, None),
+        );
     }
     pub(crate) fn sync_visible_at(
         &mut self,
         visible: &[(EntityKey, ViewMask)],
         effective_tick: CompletedTick,
+        scope_of: impl Fn(EntityKey) -> ScopeId,
         epoch: impl Fn(ScopeId) -> u32,
         metadata: impl Fn(EntityKey) -> (Option<SpawnLayoutId>, Option<PredictionKey>),
     ) {
@@ -417,9 +447,9 @@ impl ScopedEntities {
         self.visible_keys_scratch.dedup();
 
         let mut vis_idx = 0usize;
-        for (&ent, &phase) in &self.entries {
+        for (&ent, entry) in &self.entries {
             if !matches!(
-                phase,
+                entry.phase,
                 ScopedEntityPhase::PendingSpawn { .. } | ScopedEntityPhase::Active { .. }
             ) {
                 continue;
@@ -446,8 +476,8 @@ impl ScopedEntities {
             );
         }
         for &(ent, view) in visible {
-            let scope = self.scope_id(ent);
-            self.enter(ent, view, |spawn_gen| {
+            let scope = scope_of(ent);
+            self.enter(ent, view, scope, |spawn_gen| {
                 let (layout, prediction_key) = metadata(ent);
                 ScopeLifecycleCmd::Spawn {
                     entity: ent,
@@ -479,29 +509,28 @@ impl ScopedEntities {
     ) -> impl Iterator<Item = ScopeLifecycleCmd> + '_ {
         let (tail, head) = match after {
             Some(cursor) => (
-                self.pending
+                self.entries
                     .range((Bound::Excluded(cursor), Bound::Unbounded)),
                 Some(
-                    self.pending
+                    self.entries
                         .range((Bound::Unbounded, Bound::Included(cursor))),
                 ),
             ),
-            None => (self.pending.range(..), None),
+            None => (self.entries.range(..), None),
         };
-        tail.chain(head.into_iter().flatten()).map(|(_, cmd)| *cmd)
+        tail.chain(head.into_iter().flatten())
+            .filter_map(|(_, entry)| entry.pending)
     }
 
     /// Removes a `PendingDespawn` entry that was never transmitted to the peer (e.g. an entity
     /// entered `PendingSpawn` and exited before any `Spawn` or prior generation was ever sent).
     pub fn cancel_unsent_despawn(&mut self, entity: EntityKey) -> bool {
         if matches!(
-            self.entries.get(&entity),
+            self.entries.get(&entity).map(|e| e.phase),
             Some(ScopedEntityPhase::PendingDespawn { .. })
-        ) {
-            self.entries.remove(&entity);
-            self.pending.remove(&entity);
-            self.scopes.remove(&entity);
-            self.release_slot(entity);
+        ) && let Some(removed) = self.entries.remove(&entity)
+        {
+            self.recycle_slot(removed.slot);
             true
         } else {
             false
@@ -520,15 +549,15 @@ impl ScopedEntities {
     /// Confirms client receipt of `Spawn(entity, spawn_gen)`, promoting it to `Active` ONLY if
     /// `spawn_gen` still matches.
     pub fn confirm_spawn_acked(&mut self, entity: EntityKey, spawn_gen: u64) -> bool {
-        if let Some(ScopedEntityPhase::PendingSpawn {
-            spawn_gen: cur_gen,
-            view,
-        }) = self.entries.get(&entity).copied()
+        if let Some(entry) = self.entries.get_mut(&entity)
+            && let ScopedEntityPhase::PendingSpawn {
+                spawn_gen: cur_gen,
+                view,
+            } = entry.phase
             && cur_gen == spawn_gen
         {
-            self.pending.remove(&entity);
-            self.entries
-                .insert(entity, ScopedEntityPhase::Active { spawn_gen, view });
+            entry.pending = None;
+            entry.phase = ScopedEntityPhase::Active { spawn_gen, view };
             return true;
         }
         false
@@ -539,13 +568,11 @@ impl ScopedEntities {
     /// [`SessionEntitySlot`] to the FIFO free list with an incremented 4-bit generation.
     pub fn confirm_despawn_acked(&mut self, entity: EntityKey, spawn_gen: u64) -> bool {
         if let Some(ScopedEntityPhase::PendingDespawn { spawn_gen: cur_gen }) =
-            self.entries.get(&entity).copied()
+            self.entries.get(&entity).map(|e| e.phase)
             && cur_gen == spawn_gen
+            && let Some(removed) = self.entries.remove(&entity)
         {
-            self.entries.remove(&entity);
-            self.pending.remove(&entity);
-            self.scopes.remove(&entity);
-            self.release_slot(entity);
+            self.recycle_slot(removed.slot);
             return true;
         }
         false
@@ -555,7 +582,7 @@ impl ScopedEntities {
     pub fn iter_visible(&self) -> impl Iterator<Item = (EntityKey, ViewMask, bool)> + '_ {
         self.entries
             .iter()
-            .filter_map(|(&entity, &phase)| match phase {
+            .filter_map(|(&entity, entry)| match entry.phase {
                 ScopedEntityPhase::PendingSpawn { view, .. } => Some((entity, view, false)),
                 ScopedEntityPhase::Active { view, .. } => Some((entity, view, true)),
                 ScopedEntityPhase::PendingDespawn { .. } => None,

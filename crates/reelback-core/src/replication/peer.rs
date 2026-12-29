@@ -78,6 +78,7 @@ struct PeerBaselineEntry {
     // Cache the latest valid send stamp alongside the baseline. The ACK path
     // needs only the existing baseline lookup and constant-time comparisons.
     valid_stamp: Option<Stamp>,
+    component_invalidation_epoch: u64,
     baseline: PeerBaseline,
     sleep_rev: Option<u64>,
     shadow_slot: Option<ShadowSlot>,
@@ -128,7 +129,6 @@ struct Invalidations {
     epoch: u64,
     global_clear_epoch: u64,
     entity_invalidation_epoch: BTreeMap<EntityKey, u64>,
-    component_invalidation_epoch: BTreeMap<(EntityKey, ComponentId), u64>,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Stamp {
@@ -137,23 +137,21 @@ struct Stamp {
     component: u64,
 }
 impl Invalidations {
-    fn invalidate(&mut self, entity: EntityKey, component: Option<ComponentId>) {
+    fn invalidate_entity(&mut self, entity: EntityKey) {
         self.epoch = self.epoch.saturating_add(1);
-        if self.entity_invalidation_epoch.len() + self.component_invalidation_epoch.len()
+        if self.entity_invalidation_epoch.len()
             >= SENT_BATCH_RING_CAPACITY * MAX_RECORDS_PER_STATE_BATCH
         {
             self.global_clear_epoch = self.epoch;
             self.entity_invalidation_epoch.clear();
-            self.component_invalidation_epoch.clear();
         }
-        if let Some(c) = component {
-            self.component_invalidation_epoch
-                .insert((entity, c), self.epoch);
-        } else {
-            self.entity_invalidation_epoch.insert(entity, self.epoch);
-        }
+        self.entity_invalidation_epoch.insert(entity, self.epoch);
     }
-    fn stamp(&self, e: EntityKey, c: ComponentId) -> Stamp {
+    fn bump_component_epoch(&mut self) -> u64 {
+        self.epoch = self.epoch.saturating_add(1);
+        self.epoch
+    }
+    fn stamp(&self, e: EntityKey, component_epoch: u64) -> Stamp {
         Stamp {
             global: self.global_clear_epoch,
             entity: self
@@ -161,15 +159,11 @@ impl Invalidations {
                 .get(&e)
                 .copied()
                 .unwrap_or_default(),
-            component: self
-                .component_invalidation_epoch
-                .get(&(e, c))
-                .copied()
-                .unwrap_or_default(),
+            component: component_epoch,
         }
     }
-    fn valid(&self, stamp: Stamp, entity: EntityKey, component: ComponentId) -> bool {
-        stamp == self.stamp(entity, component)
+    fn valid(&self, stamp: Stamp, entity: EntityKey, component_epoch: u64) -> bool {
+        stamp == self.stamp(entity, component_epoch)
     }
 }
 
@@ -286,9 +280,13 @@ impl PeerReplicationState {
     }
 
     pub(super) fn commit_sleep_debt(&mut self, record: &ResolvedRecord) -> bool {
+        let comp_epoch = self
+            .baselines
+            .get(&(record.entity, record.component))
+            .map_or(0, |e| e.component_invalidation_epoch);
         if !self
             .invalidations
-            .valid(record.encode_epoch, record.entity, record.component)
+            .valid(record.encode_epoch, record.entity, comp_epoch)
         {
             return false;
         }
@@ -331,7 +329,9 @@ impl PeerReplicationState {
             slot,
             base,
             urgency,
-            encode_epoch: self.invalidations.stamp(entity, component),
+            encode_epoch: self
+                .invalidations
+                .stamp(entity, entry.map_or(0, |e| e.component_invalidation_epoch)),
             sleep_rev: state
                 .is_sleeping
                 .then_some(state.sleep_enter_rev)
@@ -378,7 +378,9 @@ impl PeerReplicationState {
                 slot,
                 base: entry.map(|e| e.baseline),
                 urgency: RecordUrgency::Normal,
-                encode_epoch: self.invalidations.stamp(entity, component),
+                encode_epoch: self
+                    .invalidations
+                    .stamp(entity, entry.map_or(0, |e| e.component_invalidation_epoch)),
                 sleep_rev: None,
             },
             CompletedTick(u64::MAX),
@@ -500,9 +502,13 @@ impl PeerReplicationState {
             fill(&mut slot.records);
             for (i, rec) in slot.records.iter_mut().enumerate() {
                 rec.send_seq = start_seq.saturating_add(i as u64);
+                let comp_epoch = self
+                    .baselines
+                    .get(&(rec.entity, rec.component))
+                    .map_or(0, |e| e.component_invalidation_epoch);
                 if self
                     .invalidations
-                    .valid(rec.encode_epoch, rec.entity, rec.component)
+                    .valid(rec.encode_epoch, rec.entity, comp_epoch)
                 {
                     let entry = self
                         .baselines
@@ -612,23 +618,27 @@ impl PeerReplicationState {
 
     /// Invalidate in-flight records for one key without visiting the ring.
     pub fn on_baseline_missing(&mut self, entity: EntityKey, component: ComponentId) {
-        self.invalidations.invalidate(entity, Some(component));
-        if let Some(entry) = self.baselines.get_mut(&(entity, component)) {
-            entry.valid_stamp = None;
-            entry.acked_observer_view = None;
-            entry.baseline.acked_history = None;
-            entry.baseline.acked_view_mask = ViewMask::NONE;
-        }
+        let ep = self.invalidations.bump_component_epoch();
+        let entry = self.baselines.entry((entity, component)).or_default();
+        entry.component_invalidation_epoch = ep;
+        entry.valid_stamp = None;
+        entry.acked_observer_view = None;
+        entry.baseline.acked_history = None;
+        entry.baseline.acked_view_mask = ViewMask::NONE;
     }
 
     /// Forget the baseline, view and sleep debt for one removed component.
     pub fn clear_component(&mut self, entity: EntityKey, component: ComponentId) {
-        self.invalidations.invalidate(entity, Some(component));
-        self.baselines.remove(&(entity, component));
+        let ep = self.invalidations.bump_component_epoch();
+        let entry = self.baselines.entry((entity, component)).or_default();
+        *entry = PeerBaselineEntry {
+            component_invalidation_epoch: ep,
+            ..PeerBaselineEntry::default()
+        };
     }
     /// Invalidate all outstanding sends for an entity and release its baselines.
     pub fn clear_entity(&mut self, entity: EntityKey) {
-        self.invalidations.invalidate(entity, None);
+        self.invalidations.invalidate_entity(entity);
         let range = (entity, ComponentId(0))..=(entity, ComponentId(u64::MAX));
 
         while let Some((&key, _)) = self.baselines.range(range.clone()).next() {

@@ -207,33 +207,46 @@ pub(super) fn decode_entries(
     Ok(entries)
 }
 
-use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::collections::BTreeMap;
 
 /// Per-scope structural epoch tracker replacing world-global `required_struct_seq` (ADR-0004).
 #[derive(Debug, Default, Clone)]
 pub struct ScopeEpochTracker {
-    epochs: BTreeMap<ScopeId, u32>,
+    epochs: Vec<(ScopeId, u32)>,
 }
 
 impl ScopeEpochTracker {
     /// Creates an empty per-scope tracker.
     #[must_use]
     pub const fn new() -> Self {
-        Self {
-            epochs: BTreeMap::new(),
-        }
+        Self { epochs: Vec::new() }
     }
 
     /// Current structural epoch for `scope` (`0` if untouched).
     #[must_use]
     pub fn epoch(&self, scope: ScopeId) -> u32 {
-        self.epochs.get(&scope).copied().unwrap_or(0)
+        self.epochs
+            .binary_search_by_key(&scope, |&(s, _)| s)
+            .ok()
+            .and_then(|i| self.epochs.get(i))
+            .map_or(0, |&(_, e)| e)
+    }
+
+    fn set_epoch(&mut self, scope: ScopeId, epoch: u32) {
+        match self.epochs.binary_search_by_key(&scope, |&(s, _)| s) {
+            Ok(i) => {
+                if let Some(slot) = self.epochs.get_mut(i) {
+                    slot.1 = epoch;
+                }
+            }
+            Err(i) => self.epochs.insert(i, (scope, epoch)),
+        }
     }
 
     /// Bumps ONLY `scope`'s structural epoch, never stalling unrelated scopes.
     pub fn bump(&mut self, scope: ScopeId) -> u32 {
         let next = self.epoch(scope).saturating_add(1);
-        self.epochs.insert(scope, next);
+        self.set_epoch(scope, next);
         next
     }
 
@@ -241,7 +254,7 @@ impl ScopeEpochTracker {
     pub fn advance_to(&mut self, scope: ScopeId, epoch: u32) {
         let cur = self.epoch(scope);
         if epoch > cur {
-            self.epochs.insert(scope, epoch);
+            self.set_epoch(scope, epoch);
         }
     }
 }
@@ -262,7 +275,7 @@ pub struct ConfirmationCutPart {
 }
 
 type CutKey = (ScopeId, CompletedTick);
-type Arrival = (Timestamp, u64, CutKey);
+type Arrival = (Timestamp, u64);
 const MAX_PENDING_CUT_BYTES: usize = 2 * 1024 * 1024;
 const CUT_TTL_US: u64 = 30_000_000;
 #[derive(Debug, Clone)]
@@ -271,7 +284,7 @@ struct PendingCut {
     exposed: core::cell::Cell<bool>,
     notified: bool,
     generation: u32,
-    parts: BTreeMap<u8, Vec<ConfirmationCutEntry>>,
+    parts: Vec<(u8, Vec<ConfirmationCutEntry>)>,
     bytes: usize,
     required_structural_epoch: u32,
     expected_parts: u8,
@@ -301,11 +314,9 @@ const MAX_PENDING_CUTS_PER_SCOPE: usize = 32;
 #[derive(Debug, Default, Clone)]
 pub struct CutAssembler {
     pending: BTreeMap<CutKey, PendingCut>,
-    incomplete: BTreeSet<Arrival>,
-    waiting: BTreeSet<Arrival>,
     bytes: usize,
     serial: u64,
-    confirmed: BTreeMap<ScopeId, CompletedTick>,
+    confirmed: Vec<(ScopeId, CompletedTick)>,
 }
 
 impl CutAssembler {
@@ -314,11 +325,9 @@ impl CutAssembler {
     pub const fn new() -> Self {
         Self {
             pending: BTreeMap::new(),
-            incomplete: BTreeSet::new(),
-            waiting: BTreeSet::new(),
             bytes: 0,
             serial: 0,
-            confirmed: BTreeMap::new(),
+            confirmed: Vec::new(),
         }
     }
 
@@ -331,24 +340,15 @@ impl CutAssembler {
 
     fn remove(&mut self, key: CutKey) -> Option<PendingCut> {
         let cut = self.pending.remove(&key)?;
-        self.incomplete.remove(&cut.arrival);
-        self.waiting.remove(&cut.arrival);
         self.bytes -= cut.bytes;
         Some(cut)
     }
 
     /// Expire both incomplete and unconfirmed cuts.
     pub fn expire(&mut self, now: Timestamp) {
-        while let Some(&(at, _, key)) = self
-            .incomplete
-            .first()
-            .into_iter()
-            .chain(self.waiting.first())
-            .min()
-            && now.saturating_sub(at) >= CUT_TTL_US
-        {
-            self.remove(key);
-        }
+        self.pending
+            .retain(|_, cut| now.saturating_sub(cut.arrival.0) < CUT_TTL_US);
+        self.bytes = self.pending.values().map(|c| c.bytes).sum();
     }
 
     /// Decode one tagged part. Completion only identifies a candidate for epoch checks.
@@ -450,11 +450,12 @@ impl CutAssembler {
             self.remove(oldest);
         }
         while self.bytes - replaced > MAX_PENDING_CUT_BYTES - charge {
-            let &(_, _, victim) = self
-                .incomplete
+            let victim = self
+                .pending
                 .iter()
-                .chain(&self.waiting)
-                .find(|a| a.2 != key)
+                .filter(|&(&k, _)| k != key)
+                .min_by_key(|&(&k, c)| (c.is_parts_complete(), c.arrival, k))
+                .map(|(&k, _)| k)
                 .ok_or(DecodeError::BudgetExceeded)?;
             self.remove(victim);
         }
@@ -463,14 +464,12 @@ impl CutAssembler {
         }
         let cut = self.pending.entry(key).or_insert_with(|| {
             self.serial = self.serial.wrapping_add(1);
-            let arrival = (now, self.serial, key);
-            self.incomplete.insert(arrival);
             PendingCut {
                 notified: false,
                 exposed: core::cell::Cell::new(false),
                 generation,
-                arrival,
-                parts: BTreeMap::new(),
+                arrival: (now, self.serial),
+                parts: Vec::new(),
                 bytes: 0,
                 required_structural_epoch: part.required_structural_epoch,
                 expected_parts: part.expected_parts,
@@ -481,14 +480,22 @@ impl CutAssembler {
             .required_structural_epoch
             .max(part.required_structural_epoch);
         cut.received_mask |= bit;
-        cut.parts.insert(part.part_index, entries);
+        match cut
+            .parts
+            .binary_search_by_key(&part.part_index, |&(i, _)| i)
+        {
+            Ok(i) => {
+                if let Some(slot) = cut.parts.get_mut(i) {
+                    slot.1 = entries;
+                }
+            }
+            Err(i) => cut.parts.insert(i, (part.part_index, entries)),
+        }
         cut.bytes += charge;
         self.bytes += charge;
         if !cut.is_parts_complete() {
             return Ok(None);
         }
-        self.incomplete.remove(&cut.arrival);
-        self.waiting.insert(cut.arrival);
         Ok(Some(key))
     }
 
@@ -502,7 +509,11 @@ impl CutAssembler {
             scope: key.0,
             tick: key.1,
             required_structural_epoch: cut.required_structural_epoch,
-            entries: cut.parts.values().flatten().cloned().collect(),
+            entries: cut
+                .parts
+                .iter()
+                .flat_map(|(_, v)| v.iter().cloned())
+                .collect(),
         })
     }
     pub(super) fn notification(
@@ -528,9 +539,10 @@ impl CutAssembler {
     /// Every eligible snapshot in tick then scope order.
     pub fn ready_cuts(&self, epochs: &ScopeEpochTracker) -> Vec<ConfirmationCut> {
         let mut ready: Vec<_> = self
-            .waiting
+            .pending
             .iter()
-            .filter_map(|a| self.ready(a.2, epochs))
+            .filter(|(_, c)| c.is_parts_complete())
+            .filter_map(|(&key, _)| self.ready(key, epochs))
             .collect();
         ready.sort_unstable_by_key(|c| (c.tick, c.scope));
         ready
@@ -544,7 +556,14 @@ impl CutAssembler {
         while let Some((&old, _)) = self.pending.range((scope, CompletedTick(0))..=key).next() {
             self.remove(old);
         }
-        self.confirmed.insert(scope, tick);
+        match self.confirmed.binary_search_by_key(&scope, |&(s, _)| s) {
+            Ok(i) => {
+                if let Some(slot) = self.confirmed.get_mut(i) {
+                    slot.1 = tick;
+                }
+            }
+            Err(i) => self.confirmed.insert(i, (scope, tick)),
+        }
         true
     }
     /// Reject a specific assembly without moving the confirmed frontier.
@@ -565,10 +584,8 @@ impl CutAssembler {
         self.pending.retain(|&(_, tick), cut| {
             tick.get() < restore_frame.get() || keep_complete && cut.is_parts_complete()
         });
-        self.incomplete.retain(|a| self.pending.contains_key(&a.2));
-        self.waiting.retain(|a| self.pending.contains_key(&a.2));
         self.bytes = self.pending.values().map(|c| c.bytes).sum();
-        self.confirmed.retain(|_, tick| {
+        self.confirmed.retain_mut(|(_, tick)| {
             if let Some(previous) = restore_frame.checked_sub(1) {
                 *tick = (*tick).min(previous.after_step());
                 true
@@ -581,7 +598,11 @@ impl CutAssembler {
     /// Highest confirmed tick for `scope`.
     #[must_use]
     pub fn confirmed_frontier(&self, scope: ScopeId) -> Option<CompletedTick> {
-        self.confirmed.get(&scope).copied()
+        self.confirmed
+            .binary_search_by_key(&scope, |&(s, _)| s)
+            .ok()
+            .and_then(|i| self.confirmed.get(i))
+            .map(|&(_, tick)| tick)
     }
 }
 
@@ -617,7 +638,14 @@ mod cut_admission_tests {
                     .is_ok()
             );
         }
-        let arrivals = tracker.incomplete.clone();
+        let snapshot = |t: &CutAssembler| -> Vec<(Arrival, CutKey)> {
+            t.pending
+                .iter()
+                .filter(|(_, c)| !c.is_parts_complete())
+                .map(|(&k, c)| (c.arrival, k))
+                .collect()
+        };
+        let arrivals = snapshot(&tracker);
         for scope in [ScopeId(1), ScopeId(2)] {
             for size in [usize::MAX, MAX_PENDING_CUT_BYTES, charge] {
                 let result = tracker.admit(
@@ -632,7 +660,7 @@ mod cut_admission_tests {
                     || Err(DecodeError::UnexpectedEof),
                 );
                 assert!(result.is_err());
-                assert_eq!(tracker.incomplete, arrivals);
+                assert_eq!(snapshot(&tracker), arrivals);
                 assert_eq!(tracker.pending_len(), 32);
                 assert_eq!(tracker.bytes, MAX_PENDING_CUT_BYTES);
             }
@@ -682,7 +710,7 @@ pub enum CoverageError {
 pub struct AuthorityCoverage {
     /// Layout selected by the host.
     pub layout: ProjectionLayoutId,
-    rules: BTreeMap<ScopeId, CoverageRule>,
+    rules: Vec<(ScopeId, CoverageRule)>,
 }
 impl AuthorityCoverage {
     /// Start with nonempty cuts required everywhere.
@@ -694,23 +722,44 @@ impl AuthorityCoverage {
     }
     /// Set the contract for one scope.
     pub fn set_rule(&mut self, scope: ScopeId, rule: CoverageRule) {
-        self.rules.insert(scope, rule);
+        match self.rules.binary_search_by_key(&scope, |&(s, _)| s) {
+            Ok(i) => {
+                if let Some(slot) = self.rules.get_mut(i) {
+                    slot.1 = rule;
+                }
+            }
+            Err(i) => self.rules.insert(i, (scope, rule)),
+        }
     }
     /// Verify exact entries and minimum bit coverage before a rollback transaction.
     pub fn validate_cut(&self, cut: &ConfirmationCut) -> Result<(), CoverageError> {
         let default = CoverageRule::default();
-        let rule = self.rules.get(&cut.scope).unwrap_or(&default);
+        let rule = self
+            .rules
+            .binary_search_by_key(&cut.scope, |&(s, _)| s)
+            .ok()
+            .and_then(|i| self.rules.get(i))
+            .map_or(&default, |(_, r)| r);
         if cut.entries.is_empty() && !rule.allow_empty {
             return Err(CoverageError::Empty(cut.scope));
         }
-        let mut index = BTreeMap::new();
-        let mut entities = BTreeSet::new();
+        let mut index: Vec<((EntityKey, ComponentId), ViewMask)> =
+            Vec::with_capacity(cut.entries.len());
+        let mut entities: Vec<EntityKey> = Vec::with_capacity(cut.entries.len());
         for e in &cut.entries {
-            entities.insert(e.entity);
-            if index.insert((e.entity, e.component), e.view).is_some() {
-                return Err(CoverageError::Duplicate(e.entity, e.component));
+            entities.push(e.entity);
+            index.push(((e.entity, e.component), e.view));
+        }
+        index.sort_unstable_by_key(|&(k, _)| k);
+        for w in index.windows(2) {
+            if let [a, b] = w
+                && a.0 == b.0
+            {
+                return Err(CoverageError::Duplicate(a.0.0, a.0.1));
             }
         }
+        entities.sort_unstable();
+        entities.dedup();
         for (entity, component, view) in
             rule.required_entries
                 .iter()
@@ -721,10 +770,12 @@ impl AuthorityCoverage {
                         .map(move |&(c, v)| (e, c, v))
                 }))
         {
-            if !index
-                .get(&(entity, component))
-                .is_some_and(|v| v.contains(view))
-            {
+            let found = index
+                .binary_search_by_key(&(entity, component), |&(k, _)| k)
+                .ok()
+                .and_then(|i| index.get(i))
+                .is_some_and(|&(_, v)| v.contains(view));
+            if !found {
                 return Err(CoverageError::Missing(entity, component, view));
             }
         }

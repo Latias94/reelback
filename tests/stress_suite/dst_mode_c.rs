@@ -287,6 +287,7 @@ pub fn run_mode_c_seed(seed: u64, ticks: u64, profile: LinkProfile, trigger_fail
                             actor_drv,
                             *actor_sid,
                             &RelayWireMessage::RequestGuestLease {
+                                request_id: (t as u32).max(1),
                                 entity: ent,
                                 hop_depth: hop,
                             },
@@ -460,7 +461,7 @@ fn dst_mode_c_alternating_owners_continue_after_total_downstream_datagram_loss()
         assert_ne!(next.latest_state(entity), Some(&cached));
         assert!(net.set_link_profile(&server, downstream, LinkProfile::lan()));
         if epoch % 2 == 1 {
-            next.request_guest_lease(entity, 1).unwrap();
+            next.request_lease(entity, 1).unwrap();
         } else {
             writer.release_authority(entity).unwrap();
         }

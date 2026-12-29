@@ -359,7 +359,7 @@ mod relay {
         room.pump(3, 32);
         room.verify(&keys);
         let first = keys[0];
-        room.clients[1].request_guest_lease(first, 1).unwrap();
+        room.clients[1].request_lease(first, 1).unwrap();
         room.pump(3, 32);
         assert_eq!(room.clients[1].lease(first).unwrap().authority_epoch, 2);
         room.join();

@@ -7,9 +7,9 @@ use baryx_3d::{
     BodyDesc3d, BodyId, Box3d, HalfSpace3d, PhysicsError, Shape3d, ShapeDesc3d, Vec3, World3d,
 };
 use reelback::core::{
-    BeforeFrame, CompletedTick, ConfirmationCutPart, ConfirmationCutTracker, EntityKey,
-    FastAckMessage, InterestDecision, LagCompBackend, LagCompQuery, LagCompRay, Lane,
-    NetworkEntityId, NonDestructiveOutcome, NonDestructiveReconcile, OutboundMessage, PeerId,
+    BeforeFrame, CompletedTick, ConfirmationCutPart, CutAssembler, EntityKey, FastAckMessage,
+    InterestDecision, LagCompBackend, LagCompQuery, LagCompRay, Lane, NetworkEntityId,
+    NonDestructiveOutcome, NonDestructiveReconcile, OutboundMessage, OwnershipProjection, PeerId,
     PeerReplicationState, PollBudget, QuarantineTable, ReconcileKinematics, RollbackBackend,
     ScopeEpochTracker, ScopeId, ShadowTable, Timestamp, TransportDriver, TransportEvent,
 };
@@ -109,8 +109,8 @@ pub fn run_mode_b_seed(seed: u64, ticks: u64, profile: LinkProfile) {
     let scope = ScopeId(1);
     let mut cli_epochs = ScopeEpochTracker::new();
     cli_epochs.advance_to(scope, 1);
-    let mut cli_cuts = ConfirmationCutTracker::new();
-    let mut cli_history: BTreeMap<(EntityKey, u64), (u32, [u32; 8])> = BTreeMap::new();
+    let mut cli_cuts = CutAssembler::new();
+    let mut cli_history: BTreeMap<(EntityKey, u64), (u32, ViewMask, [u32; 8])> = BTreeMap::new();
     let mut cli_latest: BTreeMap<EntityKey, [u32; 8]> = BTreeMap::new();
     let mut cli_latest_meta: BTreeMap<EntityKey, (u64, u32)> = BTreeMap::new();
 
@@ -170,7 +170,7 @@ pub fn run_mode_b_seed(seed: u64, ticks: u64, profile: LinkProfile) {
         // 2. Evaluate dual-radius AOI & quarantine transitions, refreshing sleeping_debt strictly for visible entities.
         for (idx, &entity) in entities.iter().enumerate() {
             let currently_vis = visible.contains(&entity);
-            match interest.evaluate(PeerId(1), entity, dist_sq_tbl[idx], currently_vis) {
+            match interest.evaluate_distance(dist_sq_tbl[idx], currently_vis) {
                 InterestDecision::Enter => {
                     visible.insert(entity);
                     let _ = quarantine.cancel_on_reentry(entity);
@@ -202,7 +202,7 @@ pub fn run_mode_b_seed(seed: u64, ticks: u64, profile: LinkProfile) {
             } else {
                 None
             };
-            let view = interest.view_mask(PeerId(1), entity, owner);
+            let view = OwnershipProjection.view_mask(PeerId(1), entity, owner);
             if peer.needs_send(&shadow, entity, comp_id, view) {
                 to_send.push((entity, view));
             }
@@ -286,7 +286,7 @@ pub fn run_mode_b_seed(seed: u64, ticks: u64, profile: LinkProfile) {
                         None
                     } else {
                         match cli_history.get(&(entity, base_rev)) {
-                            Some((_, w)) => Some(&w[..]),
+                            Some((_, v, w)) => Some((&w[..], *v)),
                             None => {
                                 let bm = FastAckMessage::BaselineMissing {
                                     entity,
@@ -310,7 +310,7 @@ pub fn run_mode_b_seed(seed: u64, ticks: u64, profile: LinkProfile) {
                     let mut decoded = [0u32; 8];
                     let mut r = BitReader::new(cbytes);
                     let mut budget = BudgetTracker::new(DecodeBudget::default());
-                    let dec_res = PeerReplicationState::decode_component_from_wire(
+                    let dec_res = reelback::core::decode_component_record(
                         &schemas,
                         comp_id,
                         view,
@@ -324,11 +324,14 @@ pub fn run_mode_b_seed(seed: u64, ticks: u64, profile: LinkProfile) {
                         // reordered datagrams never overwrite newer baselines — while deliberately
                         // replacing the full slot on NEWER demotions (zeroing hidden OWNER words)
                         // to prove `PeerReplicationState` itself handles same-rev demotions safely!
-                        let update_hist = cli_history
-                            .get(&(entity, target_rev))
-                            .is_none_or(|&(cur_b, _)| (batch_id.wrapping_sub(cur_b) as i32) >= 0);
+                        let update_hist =
+                            cli_history
+                                .get(&(entity, target_rev))
+                                .is_none_or(|&(cur_b, _, _)| {
+                                    (batch_id.wrapping_sub(cur_b) as i32) >= 0
+                                });
                         if update_hist {
-                            cli_history.insert((entity, target_rev), (batch_id, decoded));
+                            cli_history.insert((entity, target_rev), (batch_id, view, decoded));
                         }
                         let advance_latest = match cli_latest_meta.get(&entity).copied() {
                             None => true,
@@ -372,8 +375,8 @@ pub fn run_mode_b_seed(seed: u64, ticks: u64, profile: LinkProfile) {
                     let _ = cli_drv.try_send(c_to_s, OutboundMessage::fast_input(out, None), now);
                 }
 
-                if let Some(m_tick) = cli_cuts
-                    .receive(
+                let _ = cli_cuts
+                    .ingest_entries(
                         ConfirmationCutPart {
                             tick: pkt_tick,
                             scope,
@@ -383,14 +386,15 @@ pub fn run_mode_b_seed(seed: u64, ticks: u64, profile: LinkProfile) {
                         },
                         1,
                         Timestamp::ZERO,
-                        &cli_epochs,
-                        || Ok(0),
-                        || Ok(Vec::new()),
+                        Vec::new(),
                     )
-                    .unwrap()
+                    .unwrap();
+                if let Some(m_tick) = cli_cuts
+                    .peek_ready_cut(scope, &cli_epochs)
                     .map(|cut| cut.tick)
                 {
                     let _ = quarantine.reclaim_committed(m_tick);
+                    let _ = cli_cuts.confirm_applied(scope, m_tick);
                 }
             }
         }
@@ -457,7 +461,7 @@ pub fn run_mode_b_seed(seed: u64, ticks: u64, profile: LinkProfile) {
         }
     }
     assert!(
-        peer.sleeping_debt().is_empty(),
+        !peer.has_sleeping_debt(),
         "sleeping_debt must drain to 0 after settle window (REELBACK_DST_SEED=0x{seed:016x})"
     );
 }

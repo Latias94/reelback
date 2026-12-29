@@ -772,3 +772,40 @@ fn repeated_fields_are_charged_once_and_new_fields_respect_the_open_tick_limit()
     assert_eq!(r.dropped_frames(), 1);
     assert_eq!(r.frames()[0].tick, CompletedTick(1));
 }
+
+#[test]
+fn oversized_unit_event_roundtrips_binary_and_json() {
+    use reelback_core::{
+        ApplyGroupId, EntityKey, NetworkEntityId, OversizedUnitReport, PackingGroupId,
+    };
+    let mut r = recorder(4);
+    let entity = EntityKey::new(NetworkEntityId::new(42).unwrap(), 3);
+    r.begin_tick(CompletedTick(9), 150_000);
+    r.on_event(TelemetryEvent::OversizedUnit(OversizedUnitReport {
+        packing_group: PackingGroupId(7),
+        apply_group: ApplyGroupId(11),
+        first_entity: entity,
+        record_count: 5,
+    }));
+    let frame = r.finish_tick().unwrap().clone();
+    let expected = TraceEventPayload::Builtin(BuiltinTraceEvent::OversizedUnit {
+        packing_group: PackingGroupId(7),
+        apply_group: ApplyGroupId(11),
+        first_entity: entity,
+        record_count: 5,
+    });
+    assert_eq!(frame.events, [expected]);
+    assert_eq!(expected.category(), TraceCategory::Bandwidth);
+
+    let doc = read(&r);
+    assert_eq!(doc.frames.len(), 1);
+    assert_eq!(doc.frames[0].events, [expected]);
+
+    let json = frame_to_json(&doc.frames[0], &doc.dict);
+    assert!(json.contains(r#""type":"OversizedUnit""#));
+    assert!(json.contains(r#""packing_group":7"#));
+    assert!(json.contains(r#""apply_group":11"#));
+    assert!(json.contains(r#""entity_id":"42""#));
+    assert!(json.contains(r#""spawn_incarnation":3"#));
+    assert!(json.contains(r#""record_count":5"#));
+}

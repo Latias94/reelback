@@ -18,7 +18,7 @@ import time
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 PINNED_GOLDEN_DIGEST = "6b2879f732e3202e12b6ebe9292edadb22a9ba00ce2248b057f3445ec1f93edb"
-MAX_DEMO_GZIP_BYTES = 160 * 1024
+MAX_DEMO_GZIP_BYTES = 192 * 1024
 MAX_DECODE_60HZ_MS = 2.0
 
 

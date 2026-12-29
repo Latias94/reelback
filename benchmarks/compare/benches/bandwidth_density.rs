@@ -150,12 +150,12 @@ fn measure_reelback(compact: bool) -> (usize, usize, usize, f64) {
     let pending: Vec<_> = scoped.iter_pending_commands().collect();
     for cmd in pending {
         if let reelback_core::ScopeLifecycleCmd::Spawn {
-            entity, spawn_gen, ..
+            entity, stamp, ..
         } = cmd
         {
-            assert!(scoped.confirm_spawn_acked(entity, spawn_gen));
+            assert!(scoped.confirm_spawn_acked(entity, stamp.spawn_gen));
             let idx = (entity.network_id.get() - 1) as usize;
-            cands[idx].spawn_gen = spawn_gen;
+            cands[idx].spawn_gen = stamp.spawn_gen;
         }
     }
 
@@ -175,7 +175,7 @@ fn measure_reelback(compact: bool) -> (usize, usize, usize, f64) {
                         tick: CompletedTick(1),
                         mtu: MAX_MTU_PAYLOAD,
                         pack_budget_bytes: MAX_MTU_PAYLOAD,
-                        policy: &|_, _| (0, 1),
+                        policy: &|_, _| reelback_core::SendPolicy::default(),
                     },
                     &mut buf,
                 )
@@ -193,7 +193,7 @@ fn measure_reelback(compact: bool) -> (usize, usize, usize, f64) {
                         tick: CompletedTick(1),
                         mtu: MAX_MTU_PAYLOAD,
                         pack_budget_bytes: MAX_MTU_PAYLOAD,
-                        policy: &|_, _| (0, 1),
+                        policy: &|_, _| reelback_core::SendPolicy::default(),
                     },
                     &mut buf,
                 )
@@ -244,7 +244,7 @@ fn measure_reelback(compact: bool) -> (usize, usize, usize, f64) {
                         tick: CompletedTick(2),
                         mtu: MAX_MTU_PAYLOAD,
                         pack_budget_bytes: MAX_MTU_PAYLOAD,
-                        policy: &|_, _| (0, 1),
+                        policy: &|_, _| reelback_core::SendPolicy::default(),
                     },
                     &mut buf,
                 )
@@ -262,7 +262,7 @@ fn measure_reelback(compact: bool) -> (usize, usize, usize, f64) {
                         tick: CompletedTick(2),
                         mtu: MAX_MTU_PAYLOAD,
                         pack_budget_bytes: MAX_MTU_PAYLOAD,
-                        policy: &|_, _| (0, 1),
+                        policy: &|_, _| reelback_core::SendPolicy::default(),
                     },
                     &mut buf,
                 )

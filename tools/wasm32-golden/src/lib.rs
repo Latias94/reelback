@@ -493,19 +493,19 @@ pub extern "C" fn bench_compact_decode(iterations: u32) -> u32 {
     let pending: Vec<_> = scoped.iter_pending_commands().collect();
     for cmd in pending {
         if let reelback::core::ScopeLifecycleCmd::Spawn {
-            entity, spawn_gen, ..
+            entity, stamp, ..
         } = cmd
         {
-            assert!(scoped.confirm_spawn_acked(entity, spawn_gen));
+            assert!(scoped.confirm_spawn_acked(entity, stamp.spawn_gen));
             if let Some(slot) = scoped.slot_for(entity) {
-                slot_map.insert(slot, (entity, spawn_gen));
+                slot_map.insert(slot, (entity, stamp.spawn_gen));
             }
             cands.push(PriorityCandidate {
                 entity,
                 component: comp_id,
                 view: ViewMask::PUBLIC,
                 base_relevance: 2000,
-                spawn_gen,
+                spawn_gen: stamp.spawn_gen,
             });
         }
     }
@@ -525,7 +525,7 @@ pub extern "C" fn bench_compact_decode(iterations: u32) -> u32 {
                     tick: CompletedTick(1),
                     mtu: 1200,
                     pack_budget_bytes: 1200,
-                    policy: &|_, _| (0, 1),
+                    policy: &|_, _| reelback::core::SendPolicy::default(),
                 },
                 &mut dgram,
             )
@@ -562,7 +562,7 @@ pub extern "C" fn bench_compact_decode(iterations: u32) -> u32 {
                 tick: CompletedTick(2),
                 mtu: 1200,
                 pack_budget_bytes: 1200,
-                policy: &|_, _| (0, 1),
+                policy: &|_, _| reelback::core::SendPolicy::default(),
             },
             &mut dgram,
         )

@@ -107,7 +107,7 @@ impl ShadowEntry {
 #[derive(Debug, Default)]
 pub struct ShadowTable {
     words: ValidatedWordArena,
-    free_word_slots: BTreeMap<usize, Vec<usize>>,
+    free_word_slots: Vec<(usize, Vec<usize>)>,
     entries: Vec<Option<ShadowEntry>>,
     free_slots: Vec<u32>,
     index: BTreeMap<(EntityKey, ComponentId), ShadowSlot>,
@@ -126,7 +126,7 @@ impl ShadowTable {
     pub const fn new() -> Self {
         Self {
             words: ValidatedWordArena::new(),
-            free_word_slots: BTreeMap::new(),
+            free_word_slots: Vec::new(),
             entries: Vec::new(),
             free_slots: Vec::new(),
             index: BTreeMap::new(),
@@ -303,13 +303,17 @@ impl ShadowTable {
             Ok(rev)
         } else {
             let history_words = ValidatedWordSlab::new(validated, TOTAL_HISTORY_SLOTS)?;
-            let word_slot =
-                if let Some(index) = self.free_word_slots.get_mut(&word_len).and_then(Vec::pop) {
-                    self.words.set(index, validated)?;
-                    index
-                } else {
-                    self.words.push(validated)
-                };
+            let word_slot = if let Some(index) = self
+                .free_word_slots
+                .iter_mut()
+                .find(|(len, _)| *len == word_len)
+                .and_then(|(_, slots)| slots.pop())
+            {
+                self.words.set(index, validated)?;
+                index
+            } else {
+                self.words.push(validated)
+            };
             self.global_rev = self.global_rev.saturating_add(1).max(1);
             let rev = self.global_rev;
             let slot_gen = self.next_slot_gen.max(1);
@@ -466,10 +470,16 @@ impl ShadowTable {
             && let Some(cell) = self.entries.get_mut(slot.index as usize)
             && let Some(entry) = cell.take()
         {
-            self.free_word_slots
-                .entry(entry.word_len)
-                .or_default()
-                .push(entry.word_slot);
+            if let Some((_, slots)) = self
+                .free_word_slots
+                .iter_mut()
+                .find(|(len, _)| *len == entry.word_len)
+            {
+                slots.push(entry.word_slot);
+            } else {
+                self.free_word_slots
+                    .push((entry.word_len, alloc::vec![entry.word_slot]));
+            }
             self.free_slots.push(slot.index);
             return true;
         }

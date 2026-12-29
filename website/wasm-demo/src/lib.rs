@@ -1203,7 +1203,7 @@ impl MtuPriorityScene {
                     tick: CompletedTick(self.tick),
                     mtu: self.mtu_bytes,
                     pack_budget_bytes: self.mtu_bytes,
-                    policy: &|_, _| (0, 1),
+                    policy: &|_, _| reelback_core::SendPolicy::default(),
                 },
                 &mut self.datagram_buf,
             )

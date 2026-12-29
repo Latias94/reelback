@@ -1,7 +1,7 @@
 //! Server-side per-peer Mode B input jitter buffer, redundant-bundle deduplication,
 //! Lane 0 `InputAck` builder, and real arrival-lead clock-error feedback.
 
-use alloc::collections::{BTreeMap, VecDeque};
+use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 
 use crate::timeline::CompletedTick;
@@ -74,7 +74,7 @@ pub enum InputIngestOutcome {
 #[derive(Debug, Clone)]
 pub struct PeerInputBuffer {
     config: PeerInputBufferConfig,
-    entries: BTreeMap<CompletedTick, Vec<u8>>,
+    entries: Vec<(CompletedTick, Vec<u8>)>,
     last_consumed_tick: Option<CompletedTick>,
     /// Genuine contiguous received frontier (never jumped past missing gaps on consumption).
     received_contiguous: Option<CompletedTick>,
@@ -98,7 +98,7 @@ impl PeerInputBuffer {
     pub const fn new(config: PeerInputBufferConfig) -> Self {
         Self {
             config: config.normalized(),
-            entries: BTreeMap::new(),
+            entries: Vec::new(),
             last_consumed_tick: None,
             received_contiguous: None,
             discarded_through: None,
@@ -197,7 +197,11 @@ impl PeerInputBuffer {
     }
 
     fn was_received(&self, tick: CompletedTick) -> bool {
-        if self.entries.contains_key(&tick) {
+        if self
+            .entries
+            .binary_search_by_key(&tick, |&(t, _)| t)
+            .is_ok()
+        {
             return true;
         }
         if self.received_contiguous.is_some_and(|r| tick <= r) {
@@ -265,7 +269,14 @@ impl PeerInputBuffer {
             return InputIngestOutcome::Rejected;
         }
 
-        self.entries.insert(tick, payload.to_vec());
+        match self.entries.binary_search_by_key(&tick, |&(t, _)| t) {
+            Ok(i) => {
+                if let Some(slot) = self.entries.get_mut(i) {
+                    slot.1 = payload.to_vec();
+                }
+            }
+            Err(i) => self.entries.insert(i, (tick, payload.to_vec())),
+        }
         self.total_accepted = self.total_accepted.saturating_add(1);
         if self.highest_received_tick.is_none_or(|h| tick > h) {
             self.highest_received_tick = Some(tick);
@@ -302,7 +313,11 @@ impl PeerInputBuffer {
     /// Reads the buffered payload for `sim_tick` without removing it.
     #[must_use]
     pub fn peek_for_tick(&self, sim_tick: CompletedTick) -> Option<&[u8]> {
-        self.entries.get(&sim_tick).map(Vec::as_slice)
+        self.entries
+            .binary_search_by_key(&sim_tick, |&(t, _)| t)
+            .ok()
+            .and_then(|i| self.entries.get(i))
+            .map(|(_, v)| v.as_slice())
     }
 
     /// Prunes buffered entries strictly older than `min_tick` without advancing `last_consumed_tick`
@@ -324,14 +339,19 @@ impl PeerInputBuffer {
             self.seen_late_bitmap = self.seen_late_bitmap.checked_shl(shift).unwrap_or(0);
         }
         self.discarded_through = Some(CompletedTick(end));
-        while let Some((&oldest, _)) = self.entries.first_key_value()
-            && oldest.get() <= end
-        {
-            self.entries.pop_first();
+        let mut drop_count = 0usize;
+        for &(oldest, _) in &self.entries {
+            if oldest.get() > end {
+                break;
+            }
+            drop_count += 1;
             let delta = end - oldest.get();
             if delta < 64 {
                 self.seen_mask |= 1 << delta;
             }
+        }
+        if drop_count > 0 {
+            self.entries.drain(..drop_count);
         }
         self.advance_received_contiguous_from_existing();
     }
@@ -343,7 +363,11 @@ impl PeerInputBuffer {
             self.last_consumed_tick
                 .map_or(sim_tick, |last| last.max(sim_tick)),
         );
-        let taken = self.entries.remove(&sim_tick);
+        let taken = self
+            .entries
+            .binary_search_by_key(&sim_tick, |&(t, _)| t)
+            .ok()
+            .map(|i| self.entries.remove(i).1);
         self.discard_through(sim_tick.get());
         if taken.is_some() {
             self.seen_mask |= 1;
@@ -368,7 +392,7 @@ impl PeerInputBuffer {
             None => 0,
         };
         let mut bitmap = 0u64;
-        for &tick in self.entries.keys() {
+        for &(tick, _) in &self.entries {
             if let Some(delta) = tick.get().checked_sub(base)
                 && delta < 64
             {

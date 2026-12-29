@@ -7,7 +7,7 @@ pub use endpoints::*;
 pub use payload::Payload;
 mod primitives;
 use alloc::boxed::Box;
-use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
+use alloc::collections::{BTreeMap, VecDeque};
 use alloc::vec::Vec;
 use core::fmt;
 pub use primitives::*;
@@ -32,7 +32,7 @@ pub enum Lane {
     /// Strictly ordered structural and control messages.
     ReliableOrdered = 4,
     /// Strictly ordered gameplay commands and RPCs.
-    ReliableGameplay = 5,
+    ReliableOrderedGameplay = 5,
 }
 impl Lane {
     /// Number of semantic lanes, independent of physical stream count.
@@ -44,7 +44,7 @@ impl Lane {
         Self::ReliableUnordered,
         Self::ReliableBulk,
         Self::ReliableOrdered,
-        Self::ReliableGameplay,
+        Self::ReliableOrderedGameplay,
     ];
     /// Decode a lane discriminant, rejecting reserved values.
     pub const fn from_u8(byte: u8) -> Option<Self> {
@@ -54,7 +54,7 @@ impl Lane {
             2 => Some(Self::ReliableUnordered),
             3 => Some(Self::ReliableBulk),
             4 => Some(Self::ReliableOrdered),
-            5 => Some(Self::ReliableGameplay),
+            5 => Some(Self::ReliableOrderedGameplay),
             _ => None,
         }
     }
@@ -72,7 +72,7 @@ impl Lane {
     }
     /// Whether messages require in-order delivery within the lane.
     pub const fn is_ordered(self) -> bool {
-        matches!(self, Self::ReliableOrdered | Self::ReliableGameplay)
+        matches!(self, Self::ReliableOrdered | Self::ReliableOrderedGameplay)
     }
     /// Zero-based index into lane arrays.
     #[inline]
@@ -328,7 +328,7 @@ impl OutboundMessage {
     #[must_use]
     pub fn reliable_gameplay(payload: impl Into<Payload>) -> Self {
         Self {
-            lane: Lane::ReliableGameplay,
+            lane: Lane::ReliableOrderedGameplay,
             payload: payload.into(),
             deadline: None,
         }
@@ -796,7 +796,7 @@ impl TransportEvent {
 
 /// Reusable storage for processing a bounded event backlog without re-allocating deferred events.
 pub struct DrainScratch<Q> {
-    blocked: BTreeSet<SessionId>,
+    blocked: Vec<SessionId>,
     deferred: Vec<Q>,
 }
 impl<Q> Default for DrainScratch<Q> {
@@ -808,7 +808,7 @@ impl<Q> DrainScratch<Q> {
     /// Create empty scratch storage without allocating.
     pub const fn new() -> Self {
         Self {
-            blocked: BTreeSet::new(),
+            blocked: Vec::new(),
             deferred: Vec::new(),
         }
     }
@@ -827,10 +827,12 @@ impl<Q> DrainScratch<Q> {
         while !tracker.events_exhausted() {
             let Some(item) = queue.pop_front() else { break };
             let id = session_of(&item);
-            if self.blocked.contains(&id)
+            if self.blocked.binary_search(&id).is_ok()
                 || tracker.try_consume(bytes_of(&item)) != PollBudgetDecision::Accept
             {
-                self.blocked.insert(id);
+                if let Err(pos) = self.blocked.binary_search(&id) {
+                    self.blocked.insert(pos, id);
+                }
                 self.deferred.push(item);
             } else {
                 on_emit(item);

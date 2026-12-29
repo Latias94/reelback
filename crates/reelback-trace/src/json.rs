@@ -91,6 +91,23 @@ fn event_json(e: &TraceEventPayload) -> String {
             RollbackAborted { rescued } => ("RollbackAborted", u64::from(*rescued), 0),
             DesyncDetected { peer, tick } => ("DesyncDetected", u64::from(peer.0), tick.0),
             BudgetDrop { lane, bytes } => ("BudgetDrop", *lane as u64, *bytes),
+            OversizedUnit {
+                packing_group,
+                apply_group,
+                first_entity,
+                record_count,
+            } => {
+                return alloc::format!(
+                    r#"{{"type":"OversizedUnit","category":"{category:?}","packing_group":{},"apply_group":{},"entity_id":"{}","spawn_incarnation":{},"record_count":{},"a":"{}","b":"{}"}}"#,
+                    packing_group.0,
+                    apply_group.0,
+                    first_entity.network_id.get(),
+                    first_entity.spawn_incarnation,
+                    record_count,
+                    first_entity.network_id.get(),
+                    record_count
+                );
+            }
         },
     };
     alloc::format!(r#"{{"type":"{name}","category":"{category:?}","a":"{a}","b":"{b}"}}"#)

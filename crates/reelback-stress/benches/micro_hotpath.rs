@@ -365,9 +365,9 @@ fn main() {
             "1,000 entity hysteresis checks/op",
             || {
                 let mut vis = 0usize;
-                for (i, &e) in entities.iter().enumerate() {
+                for (i, &_e) in entities.iter().enumerate() {
                     if !matches!(
-                        aoi.evaluate(PeerId(1), e, dists[i], i % 2 == 0),
+                        aoi.evaluate_distance(dists[i], i % 2 == 0),
                         reelback_core::InterestDecision::Exit
                     ) {
                         vis += 1;

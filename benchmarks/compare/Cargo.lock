@@ -58,6 +58,9 @@ name = "arrayvec"
 version = "0.7.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "47a64a0fd06e123e9e3cf3ad01432af17dcab8185e8023edcf184fe696f9675d"
+dependencies = [
+ "zeroize",
+]
 
 [[package]]
 name = "asn1-rs"
@@ -328,6 +331,7 @@ dependencies = [
  "cfg-if",
  "constant_time_eq",
  "cpufeatures 0.3.2",
+ "zeroize",
 ]
 
 [[package]]
@@ -1916,6 +1920,7 @@ name = "reelback-core"
 version = "0.1.0"
 dependencies = [
  "blake3",
+ "bytes",
  "reelback-wire",
 ]
 
@@ -1957,6 +1962,7 @@ dependencies = [
  "reelback-core",
  "reelback-wire",
  "subtle",
+ "x25519-dalek",
  "zeroize",
 ]
 

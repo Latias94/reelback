@@ -603,7 +603,6 @@ fn check_m4_priority_packer_decode_and_interp_zero_alloc() {
     let mut peer = PeerReplicationState::new(PeerId(1));
     peer.reserve_batch_ring_capacity(64);
     let mut priority = PriorityAccumulator::new();
-    priority.reserve_scratch(32);
     let mut packer = MtuStateDatagramPacker::new();
     packer.reserve_candidates(32);
     let mut decode_scratch = StateBatchDecodeScratch::with_capacity(8);
@@ -643,7 +642,7 @@ fn check_m4_priority_packer_decode_and_interp_zero_alloc() {
                 tick: CompletedTick(0),
                 mtu: 2560,
                 pack_budget_bytes: 2560,
-                policy: &|_, _| (0, 1),
+                policy: &|_, _| reelback::core::SendPolicy::default(),
             },
             &mut datagram,
         )
@@ -690,7 +689,7 @@ fn check_m4_priority_packer_decode_and_interp_zero_alloc() {
                         tick: CompletedTick(tick),
                         mtu: 180,
                         pack_budget_bytes: 180,
-                        policy: &|_, _| (0, 1),
+                        policy: &|_, _| reelback::core::SendPolicy::default(),
                     }, // tight MTU: forces continuous deferred_count > 0 every tick!
                     &mut datagram,
                 )

@@ -44,8 +44,8 @@ mod sse;
 
 use alloc::{collections::VecDeque, string::String, vec::Vec};
 use reelback_core::{
-    BeforeFrame, CompletedTick, Lane, NetDbgBitProfiler, PeerId, TelemetryEvent, TelemetrySink,
-    TransportTelemetry,
+    ApplyGroupId, BeforeFrame, CompletedTick, EntityKey, Lane, NetDbgBitProfiler, PackingGroupId,
+    PeerId, TelemetryEvent, TelemetrySink, TransportTelemetry,
 };
 use reelback_wire::{ComponentId, FieldBitStats, SchemaTable};
 
@@ -140,6 +140,17 @@ pub enum BuiltinTraceEvent {
         /// Payload length, portable across host pointer widths.
         bytes: u64,
     },
+    /// Co-packing or atomic apply unit exceeded the physical datagram ceiling.
+    OversizedUnit {
+        /// Packing constraint of the first record.
+        packing_group: PackingGroupId,
+        /// Atomic commit constraint of the first record.
+        apply_group: ApplyGroupId,
+        /// First entity in the oversized unit.
+        first_entity: EntityKey,
+        /// Number of records in the unit, portable across pointer widths.
+        record_count: u32,
+    },
 }
 
 /// An event in capture order. All host marker codes are independent of built-in tags.
@@ -165,7 +176,7 @@ impl TraceEventPayload {
         use BuiltinTraceEvent::*;
         match self {
             Self::Custom { category, .. } => *category,
-            Self::Builtin(BudgetDrop { .. }) => TraceCategory::Bandwidth,
+            Self::Builtin(BudgetDrop { .. } | OversizedUnit { .. }) => TraceCategory::Bandwidth,
             Self::Builtin(
                 RollbackExecuted { .. } | RollbackAborted { .. } | DesyncDetected { .. },
             ) => TraceCategory::Rollback,
@@ -655,6 +666,12 @@ impl TelemetrySink for TraceRecorder {
             TelemetryEvent::BudgetDrop { lane, bytes } => BuiltinTraceEvent::BudgetDrop {
                 lane,
                 bytes: bytes as u64,
+            },
+            TelemetryEvent::OversizedUnit(report) => BuiltinTraceEvent::OversizedUnit {
+                packing_group: report.packing_group,
+                apply_group: report.apply_group,
+                first_entity: report.first_entity,
+                record_count: narrow(report.record_count as u64),
             },
         };
         self.record_event(TraceEventPayload::Builtin(builtin));

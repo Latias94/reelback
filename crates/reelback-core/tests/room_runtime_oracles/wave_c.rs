@@ -378,7 +378,7 @@ fn causal_delivery_waits_for_ordered_lane_and_bounds_its_fifo() {
     let mut traffic = frames(&mut s, k);
     let epoch = traffic.pop().unwrap();
     for m in &traffic {
-        assert_eq!(m.lane, Lane::ReliableGameplay);
+        assert_eq!(m.lane, Lane::ReliableOrderedGameplay);
         assert!(push(&mut c, m).is_empty());
     }
     assert_eq!(c.pending_gameplay_events(), 3);

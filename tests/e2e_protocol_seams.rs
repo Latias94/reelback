@@ -19,13 +19,13 @@ use baryx_3d::{
 use reelback::AuthoritativePreset;
 use reelback::core::{
     AuthoritativeSession, BeforeFrame, ClientRoom, ClientRoomConfig, ClientRoomEvent,
-    CompletedTick, ConfirmationCutPart, ConfirmationCutTracker, EntityKey, FastAckMessage,
-    InMemoryConfig, InMemoryServerDriver, InterpTransformSample, Lane, NetDbgBitProfiler,
-    NetworkEntityId, NonDestructiveOutcome, NonDestructiveReconcile, NoopTelemetrySink,
-    OutboundMessage, PeerId, PeerReplicationState, PollBudget, PriorityCandidate,
-    ReconcileKinematics, RepeatLastInputPredictor, RollbackBackend, ScopeEpochTracker, ScopeId,
-    SequentialAuthHook, ServerRoom, ServerRoomConfig, SessionConfigError, SessionEntitySlot,
-    SessionStatus, ShadowTable, Timestamp, TransportDriver, TransportEvent, compute_base_relevance,
+    CompletedTick, ConfirmationCutPart, CutAssembler, EntityKey, FastAckMessage, InMemoryConfig,
+    InMemoryServerDriver, InterpTransformSample, Lane, NetDbgBitProfiler, NetworkEntityId,
+    NonDestructiveOutcome, NonDestructiveReconcile, NoopTelemetrySink, OutboundMessage, PeerId,
+    PeerReplicationState, PollBudget, PriorityCandidate, ReconcileKinematics,
+    RepeatLastInputPredictor, RollbackBackend, ScopeEpochTracker, ScopeId, SequentialAuthHook,
+    ServerRoom, ServerRoomConfig, SessionConfigError, SessionEntitySlot, SessionStatus,
+    ShadowTable, Timestamp, TransportDriver, TransportEvent, compute_base_relevance,
 };
 use reelback::wire::{
     BitReader, BitWriter, BudgetTracker, ComponentSchema, DecodeBudget, DyadicAxisConfig,
@@ -375,7 +375,7 @@ fn e2e_multipart_confirmation_cut_residual_dropped_ack_and_baseline_missing_reco
         .unwrap();
     cli_sess.set_required_scopes(&[scope_actor, scope_props]);
     let mut cli_epochs = ScopeEpochTracker::new();
-    let mut cli_cuts = ConfirmationCutTracker::new();
+    let mut cli_cuts = CutAssembler::new();
     let mut cli_slot_table: BTreeMap<SessionEntitySlot, EntityKey> = BTreeMap::new();
     let mut cli_deferred_lane0: Vec<Vec<u8>> = Vec::new();
     // Bounded per-entity baseline history keyed by `rev` so dropped StateAcks never corrupt Residuals!
@@ -461,7 +461,7 @@ fn e2e_multipart_confirmation_cut_residual_dropped_ack_and_baseline_missing_reco
                                 drop_ack: bool,
                                 cli_slot_table: &BTreeMap<SessionEntitySlot, EntityKey>,
                                 cli_epochs: &ScopeEpochTracker,
-                                cli_cuts: &mut ConfirmationCutTracker,
+                                cli_cuts: &mut CutAssembler,
                                 cli_history: &mut BTreeMap<(EntityKey, u64), [u32; 6]>,
                                 cli_staged: &mut StagedScopeMap,
                                 cli_host: &mut BaryxHost3d<ModeBDriver>,
@@ -515,11 +515,11 @@ fn e2e_multipart_confirmation_cut_residual_dropped_ack_and_baseline_missing_reco
 
         let mut words = [0u32; 6];
         let mut r = BitReader::new(&payload[44..]);
-        let _enc = PeerReplicationState::decode_component_from_wire(
+        let _enc = reelback::core::decode_component_record(
             &schemas,
             comp_id,
             ViewMask::PUBLIC,
-            base_slice,
+            base_slice.map(|s| (s, ViewMask::PUBLIC)),
             &mut r,
             budget,
             &mut words,
@@ -554,8 +554,8 @@ fn e2e_multipart_confirmation_cut_residual_dropped_ack_and_baseline_missing_reco
             .or_default()
             .push((entity, words, auth_sleeping));
 
-        if let Some(m_tick) = cli_cuts
-            .receive(
+        let _ = cli_cuts
+            .ingest_entries(
                 ConfirmationCutPart {
                     tick,
                     scope,
@@ -565,11 +565,11 @@ fn e2e_multipart_confirmation_cut_residual_dropped_ack_and_baseline_missing_reco
                 },
                 1,
                 Timestamp::ZERO,
-                cli_epochs,
-                || Ok(0),
-                || Ok(Vec::new()),
+                Vec::new(),
             )
-            .unwrap()
+            .unwrap();
+        if let Some(m_tick) = cli_cuts
+            .peek_ready_cut(scope, cli_epochs)
             .map(|cut| cut.tick)
         {
             assert!(cli_sess.record_authoritative_cut(scope, m_tick));
@@ -608,6 +608,7 @@ fn e2e_multipart_confirmation_cut_residual_dropped_ack_and_baseline_missing_reco
                 m_tick,
                 reelback_core::AuthoritativeDigest::Corrected(d),
             ));
+            assert!(cli_cuts.confirm_applied(scope, m_tick));
         }
         Ok(true)
     };
@@ -779,7 +780,7 @@ fn e2e_multipart_confirmation_cut_residual_dropped_ack_and_baseline_missing_reco
             Ok(true)
         );
     }
-    assert_eq!(cli_cuts.materialized_tick(scope_props), None);
+    assert_eq!(cli_cuts.confirmed_frontier(scope_props), None);
     assert_eq!(cli_sess.frontier().committed(), None);
 
     // Apply final packet 2 (crate_a = part 0 of 2): completes out-of-order 2-part cut -> commits t0!
@@ -821,7 +822,7 @@ fn e2e_multipart_confirmation_cut_residual_dropped_ack_and_baseline_missing_reco
         }
     }
     assert_eq!(acked, 3);
-    assert!(srv_peer.sleeping_debt().is_empty());
+    assert!(!srv_peer.has_sleeping_debt());
 
     // === TICK 1: Real RESIDUAL delta with DROPPED StateAck! ===
     let f1 = BeforeFrame(start_frame.get() + 1);

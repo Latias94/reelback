@@ -168,28 +168,37 @@ struct PendingReady {
     stamp: LifecycleStamp,
     layout: SpawnLayoutId,
     prediction_key: Option<PredictionKey>,
-    missing: alloc::collections::BTreeSet<ComponentId>,
+    missing: Vec<ComponentId>,
 }
-type Readiness = BTreeMap<EntityKey, PendingReady>;
+struct ClientEntityState {
+    spawn_gen: u64,
+    slot: Option<SessionEntitySlot>,
+    pending_ready: Option<PendingReady>,
+}
+type Entities = BTreeMap<EntityKey, ClientEntityState>;
 fn materialize(
-    pending: &mut Readiness,
+    entities: &mut Entities,
     entity: EntityKey,
     component: ComponentId,
     tick: CompletedTick,
     out: &mut dyn FnMut(ClientEventRef<'_>),
 ) {
-    if let Some(p) = pending.get_mut(&entity)
+    if let Some(ent) = entities.get_mut(&entity)
+        && let Some(p) = ent.pending_ready.as_mut()
         && tick >= p.stamp.effective_tick
-        && p.missing.remove(&component)
-        && p.missing.is_empty()
+        && let Some(pos) = p.missing.iter().position(|&c| c == component)
     {
-        out(ClientEventRef::EntityReady {
-            entity,
-            stamp: p.stamp,
-            layout: Some(p.layout),
-            prediction_key: p.prediction_key,
-        });
-        pending.remove(&entity);
+        p.missing.swap_remove(pos);
+        if p.missing.is_empty()
+            && let Some(done) = ent.pending_ready.take()
+        {
+            out(ClientEventRef::EntityReady {
+                entity,
+                stamp: done.stamp,
+                layout: Some(done.layout),
+                prediction_key: done.prediction_key,
+            });
+        }
     }
 }
 #[derive(Clone, Copy)]
@@ -197,31 +206,40 @@ struct ComponentFence {
     stamp: LifecycleStamp,
     min_rev: Option<u64>,
 }
-type Fences = BTreeMap<(EntityKey, ComponentId), ComponentFence>;
+#[derive(Default)]
+struct ClientComponentState {
+    baseline: Option<ClientBaselineRing>,
+    fence: Option<ComponentFence>,
+}
+type Components = BTreeMap<(EntityKey, ComponentId), ClientComponentState>;
 #[derive(Default)]
 struct ClientScopeIndex {
-    pending_ready: Readiness,
-    fences: Fences,
     gameplay: VecDeque<(Timestamp, GameplayEvent)>,
     gameplay_bytes: usize,
     scope_epochs: ScopeEpochTracker,
     confirmation_cuts: CutAssembler,
-    /// Currently spawned entities mapped to their active per-peer `spawn_gen` (`P2-13`).
-    spawned: BTreeMap<EntityKey, u64>,
+    /// Currently spawned entities with their active `spawn_gen`, slot, and layout readiness.
+    entities: Entities,
     /// O(1) slot lookup table mapping 14-bit `SessionEntitySlot` -> `(gen, EntityKey, spawn_gen)`.
     slot_bindings: Vec<Option<(u8, EntityKey, u64)>>,
-    /// Reverse map from `EntityKey` to its active `SessionEntitySlot` for O(log N) despawn cleanup.
-    entity_slots: BTreeMap<EntityKey, SessionEntitySlot>,
     max_despawn_gen: super::BoundedTombstoneMap<EntityKey, u64, MAX_DESPAWN_TOMBSTONES>,
-    baselines: BTreeMap<(EntityKey, ComponentId), ClientBaselineRing>,
+    components: Components,
 }
+type PendingBaselineMissing = Vec<((EntityKey, ComponentId), BaselineRecoveryState)>;
+
+fn remove_pending_missing(list: &mut PendingBaselineMissing, key: (EntityKey, ComponentId)) {
+    if let Some(pos) = list.iter().position(|&(k, _)| k == key) {
+        list.swap_remove(pos);
+    }
+}
+
 #[derive(Default)]
 struct ClientControlOutbox {
-    component_acks: BTreeMap<ScopeId, u32>,
+    component_acks: Vec<(ScopeId, u32)>,
     /// Coalesced per-entity reliable `ScopeAck` table dynamically chunked by `max_reliable_message`.
     pending_scope_acks: BTreeMap<EntityKey, (bool, u64)>,
     /// Retryable `BaselineMissing` recovery table retained with exponential backoff until healed.
-    pending_baseline_missing: BTreeMap<(EntityKey, ComponentId), BaselineRecoveryState>,
+    pending_baseline_missing: PendingBaselineMissing,
     scope_ack_chunk_scratch: Vec<(bool, EntityKey, u64)>,
     resync_sent_scratch: Vec<((EntityKey, ComponentId), u64)>,
 }
@@ -235,26 +253,32 @@ impl ClientScopeIndex {
         if let Some(entry) = self.slot_bindings.get_mut(idx) {
             if let Some((old_gen, old_entity, _)) = *entry
                 && old_entity != entity
-                && self
-                    .entity_slots
-                    .get(&old_entity)
+                && let Some(old_ent) = self.entities.get_mut(&old_entity)
+                && old_ent
+                    .slot
                     .is_some_and(|s| s.slot() == slot.slot() && s.generation() == old_gen)
             {
-                self.entity_slots.remove(&old_entity);
+                old_ent.slot = None;
             }
             *entry = Some((slot.generation(), entity, spawn_gen));
         }
-        self.entity_slots.insert(entity, slot);
+        if let Some(ent) = self.entities.get_mut(&entity) {
+            ent.slot = Some(slot);
+        }
     }
 
     fn unbind_entity_slot(&mut self, entity: EntityKey) {
-        if let Some(old_slot) = self.entity_slots.remove(&entity) {
-            let idx = usize::from(old_slot.slot());
-            if let Some(entry) = self.slot_bindings.get_mut(idx)
-                && matches!(*entry, Some((g, e, _)) if g == old_slot.generation() && e == entity)
-            {
-                *entry = None;
-            }
+        if let Some(old_slot) = self.entities.get_mut(&entity).and_then(|e| e.slot.take()) {
+            self.clear_slot_binding(entity, old_slot);
+        }
+    }
+
+    fn clear_slot_binding(&mut self, entity: EntityKey, old_slot: SessionEntitySlot) {
+        let idx = usize::from(old_slot.slot());
+        if let Some(entry) = self.slot_bindings.get_mut(idx)
+            && matches!(*entry, Some((g, e, _)) if g == old_slot.generation() && e == entity)
+        {
+            *entry = None;
         }
     }
 
@@ -394,8 +418,6 @@ impl<D: ClientTransport> ClientRoom<D> {
     }
     fn reset_session_state(&mut self) {
         self.lifecycle = ClientLifecycle::Offline;
-        self.scope.pending_ready.clear();
-        self.scope.fences.clear();
         self.scope.gameplay.clear();
         self.scope.gameplay_bytes = 0;
         self.outbox.component_acks.clear();
@@ -406,11 +428,10 @@ impl<D: ClientTransport> ClientRoom<D> {
         self.ack_feedback_seq = 0;
         self.arrival_lead_milli = None;
         self.last_fed_ack_seq = 0;
-        self.scope.spawned.clear();
+        self.scope.entities.clear();
         self.scope.slot_bindings.clear();
-        self.scope.entity_slots.clear();
         self.scope.max_despawn_gen.clear();
-        self.scope.baselines.clear();
+        self.scope.components.clear();
         self.interpolation.clear();
         self.rtt = RttEstimator::default();
         self.clock = ClockDilationController::new(self.config.clock).unwrap_or_default();
@@ -572,14 +593,14 @@ impl<D: ClientTransport> ClientRoom<D> {
     /// Returns whether `entity` is currently spawned in this client's scope.
     #[must_use]
     pub fn is_entity_spawned(&self, entity: EntityKey) -> bool {
-        self.scope.spawned.contains_key(&entity)
+        self.scope.entities.contains_key(&entity)
     }
 
     /// Total number of entities currently spawned on this client.
     #[inline]
     #[must_use]
     pub fn spawned_entity_count(&self) -> usize {
-        self.scope.spawned.len()
+        self.scope.entities.len()
     }
 
     /// Reads the latest materialized quantized words for `(entity, component)`.
@@ -590,8 +611,9 @@ impl<D: ClientTransport> ClientRoom<D> {
         component: ComponentId,
     ) -> Option<&[u32]> {
         self.scope
-            .baselines
+            .components
             .get(&(entity, component))
+            .and_then(|c| c.baseline.as_ref())
             .and_then(ClientBaselineRing::latest_words)
     }
 
@@ -605,8 +627,9 @@ impl<D: ClientTransport> ClientRoom<D> {
         rev: u64,
     ) -> Option<&[u32]> {
         self.scope
-            .baselines
+            .components
             .get(&(entity, component))
+            .and_then(|c| c.baseline.as_ref())
             .and_then(|ring| ring.lookup_rev(rev))
     }
 
@@ -638,7 +661,12 @@ impl<D: ClientTransport> ClientRoom<D> {
         rev: Option<u64>,
     ) -> Result<Option<T>, DecodeError> {
         let id = component.id();
-        let Some(ring) = self.scope.baselines.get(&(entity, id)) else {
+        let Some(ring) = self
+            .scope
+            .components
+            .get(&(entity, id))
+            .and_then(|c| c.baseline.as_ref())
+        else {
             return Ok(None);
         };
         let Some(words) = (match rev {
@@ -671,8 +699,9 @@ impl<D: ClientTransport> ClientRoom<D> {
         let schema = self.schemas.get(id).ok_or(DecodeError::SchemaMismatch)?;
         let available = self
             .scope
-            .baselines
+            .components
             .get(&(entity, id))
+            .and_then(|c| c.baseline.as_ref())
             .and_then(|r| r.view_at(Some(rev)))
             .ok_or(DecodeError::SchemaMismatch)?;
         if schema.fields_for_view(view) & !schema.fields_for_view(available) != 0 {
@@ -916,8 +945,9 @@ impl<D: ClientTransport> ClientRoom<D> {
         component: ComponentId,
     ) -> bool {
         self.scope
-            .baselines
+            .components
             .get_mut(&(entity, component))
+            .and_then(|c| c.baseline.as_mut())
             .is_some_and(ClientBaselineRing::evict_words)
     }
 
@@ -926,17 +956,19 @@ impl<D: ClientTransport> ClientRoom<D> {
     pub fn request_baseline_resync(&mut self, entity: EntityKey, component: ComponentId) -> bool {
         if self
             .scope
-            .fences
+            .components
             .get(&(entity, component))
-            .is_some_and(|f| f.min_rev.is_none())
+            .is_some_and(|c| c.fence.is_some_and(|f| f.min_rev.is_none()))
         {
             return false;
         }
         let initial_delay = self.initial_resync_retry_us();
-        if let Some(state) = self
+        let key = (entity, component);
+        if let Some((_, state)) = self
             .outbox
             .pending_baseline_missing
-            .get_mut(&(entity, component))
+            .iter_mut()
+            .find(|(k, _)| *k == key)
         {
             state.next_send_at = None;
             state.retry_delay_us = initial_delay;
@@ -946,14 +978,14 @@ impl<D: ClientTransport> ClientRoom<D> {
         if self.outbox.pending_baseline_missing.len() >= MAX_PENDING_BASELINE_MISSING {
             return false;
         }
-        self.outbox.pending_baseline_missing.insert(
-            (entity, component),
+        self.outbox.pending_baseline_missing.push((
+            key,
             BaselineRecoveryState {
                 next_send_at: None,
                 retry_delay_us: initial_delay,
                 paused_for_mtu: false,
             },
-        );
+        ));
         true
     }
 
@@ -1177,7 +1209,7 @@ impl<D: ClientTransport> ClientRoom<D> {
                             c.capabilities = caps;
                         }
                         if limits.max_unreliable_payload > 0 {
-                            for state in self.outbox.pending_baseline_missing.values_mut() {
+                            for (_, state) in &mut self.outbox.pending_baseline_missing {
                                 if state.paused_for_mtu {
                                     state.paused_for_mtu = false;
                                     state.next_send_at = None;
@@ -1224,7 +1256,7 @@ impl<D: ClientTransport> ClientRoom<D> {
             {
                 outcome.next_wakeup = Some(outcome.next_wakeup.map_or(expiry, |w| w.min(expiry)));
             }
-            for state in self.outbox.pending_baseline_missing.values() {
+            for (_, state) in &self.outbox.pending_baseline_missing {
                 if state.paused_for_mtu {
                     continue;
                 }
@@ -1246,27 +1278,14 @@ impl<D: ClientTransport> ClientRoom<D> {
     }
 
     fn clear_entity_state(&mut self, entity: EntityKey) {
-        self.scope.pending_ready.remove(&entity);
-        self.scope
-            .fences
-            .extract_if(
-                (entity, ComponentId(0))..=(entity, ComponentId(u64::MAX)),
-                |_, _| true,
-            )
-            .for_each(drop);
         self.scope.unbind_entity_slot(entity);
         let range = (entity, ComponentId(0))..=(entity, ComponentId(u64::MAX));
-        while let Some((&key, _)) = self.scope.baselines.range(range.clone()).next() {
-            self.scope.baselines.remove(&key);
+        while let Some((&key, _)) = self.scope.components.range(range.clone()).next() {
+            self.scope.components.remove(&key);
         }
-        while let Some((&key, _)) = self
-            .outbox
+        self.outbox
             .pending_baseline_missing
-            .range(range.clone())
-            .next()
-        {
-            self.outbox.pending_baseline_missing.remove(&key);
-        }
+            .retain(|&((e, _), _)| e != entity);
         self.interpolation.remove_entity(entity);
     }
 
@@ -1367,12 +1386,13 @@ impl<D: ClientTransport> ClientRoom<D> {
         for entry in &cut.entries {
             if !self
                 .scope
-                .fences
+                .components
                 .get(&(entry.entity, entry.component))
+                .and_then(|c| c.fence)
                 .is_some_and(|f| f.min_rev.is_none() || cut.tick < f.stamp.effective_tick)
             {
                 materialize(
-                    &mut self.scope.pending_ready,
+                    &mut self.scope.entities,
                     entry.entity,
                     entry.component,
                     cut.tick,
@@ -1444,7 +1464,7 @@ impl<D: ClientTransport> ClientRoom<D> {
             return;
         };
         match (lane, tag) {
-            (Lane::ReliableGameplay, super::WIRE_TAG_GAMEPLAY_EVENT)
+            (Lane::ReliableOrderedGameplay, super::WIRE_TAG_GAMEPLAY_EVENT)
                 if self.stage() != PeerStage::Loading =>
             {
                 if let Ok(event) = super::wire::decode_gameplay(payload) {
@@ -1561,23 +1581,49 @@ impl<D: ClientTransport> ClientRoom<D> {
                                     .is_none_or(|&g| spawn_gen > g)
                                     && self
                                         .scope
-                                        .spawned
+                                        .entities
                                         .get(&entity)
-                                        .is_none_or(|&g| spawn_gen > g)
+                                        .is_none_or(|e| spawn_gen > e.spawn_gen)
                                 {
-                                    if let Some(prev) = self.scope.spawned.insert(entity, spawn_gen)
-                                    {
-                                        self.scope.record_despawn_tombstone(entity, prev);
+                                    if let Some(prev_ent) = self.scope.entities.remove(&entity) {
+                                        if let Some(old_slot) = prev_ent.slot {
+                                            self.scope.clear_slot_binding(entity, old_slot);
+                                        }
+                                        self.scope
+                                            .record_despawn_tombstone(entity, prev_ent.spawn_gen);
                                         self.clear_entity_state(entity);
                                         out_events(ClientEventRef::EntityDespawned {
                                             entity,
                                             stamp: LifecycleStamp {
-                                                spawn_gen: prev,
+                                                spawn_gen: prev_ent.spawn_gen,
                                                 ..stamp
                                             },
                                             reason: ExitReason::Replaced,
                                         });
                                     }
+                                    let pending_ready =
+                                        layout.and_then(|id| self.layouts.get(id)).and_then(|l| {
+                                            (!l.required_components.is_empty()).then(|| {
+                                                let mut missing = l.required_components.clone();
+                                                missing.sort_unstable();
+                                                missing.dedup();
+                                                PendingReady {
+                                                    stamp,
+                                                    layout: l.id,
+                                                    prediction_key,
+                                                    missing,
+                                                }
+                                            })
+                                        });
+                                    let emit_ready_now = pending_ready.is_none();
+                                    self.scope.entities.insert(
+                                        entity,
+                                        ClientEntityState {
+                                            spawn_gen,
+                                            slot: None,
+                                            pending_ready,
+                                        },
+                                    );
                                     if let Some(slot) = slot {
                                         self.scope.bind_entity_slot(entity, spawn_gen, slot);
                                     }
@@ -1588,23 +1634,7 @@ impl<D: ClientTransport> ClientRoom<D> {
                                         layout,
                                         prediction_key,
                                     });
-                                    if let Some(l) = layout.and_then(|id| self.layouts.get(id))
-                                        && !l.required_components.is_empty()
-                                    {
-                                        self.scope.pending_ready.insert(
-                                            entity,
-                                            PendingReady {
-                                                stamp,
-                                                layout: l.id,
-                                                prediction_key,
-                                                missing: l
-                                                    .required_components
-                                                    .iter()
-                                                    .copied()
-                                                    .collect(),
-                                            },
-                                        );
-                                    } else {
+                                    if emit_ready_now {
                                         out_events(ClientEventRef::EntityReady {
                                             entity,
                                             stamp,
@@ -1621,9 +1651,9 @@ impl<D: ClientTransport> ClientRoom<D> {
                                 self.scope.record_despawn_tombstone(entity, spawn_gen);
                                 if self
                                     .scope
-                                    .spawned
+                                    .entities
                                     .get(&entity)
-                                    .is_none_or(|&g| g <= spawn_gen)
+                                    .is_none_or(|e| e.spawn_gen <= spawn_gen)
                                 {
                                     self.scope.gameplay.retain(|(_, ev)| {
                                         ev.dependency != DeliveryDependency::AfterSpawn(entity)
@@ -1634,7 +1664,10 @@ impl<D: ClientTransport> ClientRoom<D> {
                                         .iter()
                                         .map(|(_, ev)| ev.payload.len())
                                         .sum();
-                                    if self.scope.spawned.remove(&entity).is_some() {
+                                    if let Some(removed) = self.scope.entities.remove(&entity) {
+                                        if let Some(old_slot) = removed.slot {
+                                            self.scope.clear_slot_binding(entity, old_slot);
+                                        }
                                         self.clear_entity_state(entity);
                                         out_events(ClientEventRef::EntityDespawned {
                                             entity,
@@ -1650,27 +1683,41 @@ impl<D: ClientTransport> ClientRoom<D> {
                             | ScopeLifecycleCmd::RemoveComponent { component, .. } => {
                                 if self.schemas.get(component).is_none()
                                     || self.outbox.component_acks.len() >= MAX_PENDING_SCOPE_ACKS
-                                        && !self.outbox.component_acks.contains_key(&domain)
+                                        && self
+                                            .outbox
+                                            .component_acks
+                                            .binary_search_by_key(&domain, |&(s, _)| s)
+                                            .is_err()
                                 {
                                     ack_overflow = true;
                                     break;
                                 }
                                 let key = (entity, component);
-                                if self.scope.spawned.get(&entity) == Some(&spawn_gen)
-                                    && self.scope.fences.get(&key).is_none_or(|f| {
-                                        stamp.structural_epoch > f.stamp.structural_epoch
-                                    })
+                                if self
+                                    .scope
+                                    .entities
+                                    .get(&entity)
+                                    .is_some_and(|e| e.spawn_gen == spawn_gen)
+                                    && self
+                                        .scope
+                                        .components
+                                        .get(&key)
+                                        .and_then(|c| c.fence)
+                                        .is_none_or(|f| {
+                                            stamp.structural_epoch > f.stamp.structural_epoch
+                                        })
                                 {
-                                    self.scope.baselines.remove(&key);
-                                    self.outbox.pending_baseline_missing.remove(&key);
+                                    remove_pending_missing(
+                                        &mut self.outbox.pending_baseline_missing,
+                                        key,
+                                    );
+                                    let comp = self.scope.components.entry(key).or_default();
+                                    comp.baseline = None;
                                     if let ScopeLifecycleCmd::InsertComponent { view, .. } = cmd {
-                                        self.scope.fences.insert(
-                                            key,
-                                            ComponentFence {
-                                                stamp,
-                                                min_rev: Some(min_rev),
-                                            },
-                                        );
+                                        comp.fence = Some(ComponentFence {
+                                            stamp,
+                                            min_rev: Some(min_rev),
+                                        });
                                         out_events(ClientEventRef::ComponentInserted {
                                             entity,
                                             stamp,
@@ -1678,19 +1725,21 @@ impl<D: ClientTransport> ClientRoom<D> {
                                             view,
                                         });
                                     } else {
-                                        self.scope.fences.insert(
-                                            key,
-                                            ComponentFence {
-                                                stamp,
-                                                min_rev: None,
-                                            },
-                                        );
-                                        if let Some(p) = self.scope.pending_ready.get_mut(&entity)
+                                        comp.fence = Some(ComponentFence {
+                                            stamp,
+                                            min_rev: None,
+                                        });
+                                        if let Some(p) = self
+                                            .scope
+                                            .entities
+                                            .get_mut(&entity)
+                                            .and_then(|e| e.pending_ready.as_mut())
                                             && self.layouts.get(p.layout).is_some_and(|l| {
                                                 l.required_components.contains(&component)
                                             })
+                                            && !p.missing.contains(&component)
                                         {
-                                            p.missing.insert(component);
+                                            p.missing.push(component);
                                         }
                                         out_events(ClientEventRef::ComponentRemoved {
                                             entity,
@@ -1702,9 +1751,19 @@ impl<D: ClientTransport> ClientRoom<D> {
                                 self.scope
                                     .scope_epochs
                                     .advance_to(domain, stamp.structural_epoch);
-                                self.outbox
+                                let epoch = self.scope.scope_epochs.epoch(domain);
+                                match self
+                                    .outbox
                                     .component_acks
-                                    .insert(domain, self.scope.scope_epochs.epoch(domain));
+                                    .binary_search_by_key(&domain, |&(s, _)| s)
+                                {
+                                    Ok(i) => {
+                                        if let Some(slot) = self.outbox.component_acks.get_mut(i) {
+                                            slot.1 = epoch;
+                                        }
+                                    }
+                                    Err(i) => self.outbox.component_acks.insert(i, (domain, epoch)),
+                                }
                                 self.notify_cut(domain, out_events);
                                 self.drain_gameplay(out_events);
                             }
@@ -1808,10 +1867,8 @@ impl<D: ClientTransport> ClientRoom<D> {
         let slot_bindings = &self.scope.slot_bindings;
         let mut sink = ClientBatchSink {
             schemas: &self.schemas,
-            spawned: &self.scope.spawned,
-            fences: &self.scope.fences,
-            ready: &mut self.scope.pending_ready,
-            baselines: &mut self.scope.baselines,
+            entities: &mut self.scope.entities,
+            components: &mut self.scope.components,
             pending_baseline_missing: &mut self.outbox.pending_baseline_missing,
             missing: &mut self.missing_baselines_scratch,
             out_events,
@@ -1839,17 +1896,21 @@ impl<D: ClientTransport> ClientRoom<D> {
         let initial_delay = self.initial_resync_retry_us();
         for idx in 0..self.missing_baselines_scratch.len() {
             if let Some(&key) = self.missing_baselines_scratch.get(idx)
-                && !self.outbox.pending_baseline_missing.contains_key(&key)
+                && !self
+                    .outbox
+                    .pending_baseline_missing
+                    .iter()
+                    .any(|&(k, _)| k == key)
                 && self.outbox.pending_baseline_missing.len() < MAX_PENDING_BASELINE_MISSING
             {
-                self.outbox.pending_baseline_missing.insert(
+                self.outbox.pending_baseline_missing.push((
                     key,
                     BaselineRecoveryState {
                         next_send_at: None,
                         retry_delay_us: initial_delay,
                         paused_for_mtu: false,
                     },
-                );
+                ));
             }
         }
         let _ = self.flush_pending_baseline_missing(now, out_events);
@@ -1918,7 +1979,7 @@ impl<D: ClientTransport> ClientRoom<D> {
     /// remains.
     fn flush_pending_scope_acks(&mut self) -> bool {
         while self.is_connected()
-            && let Some((&scope, &epoch)) = self.outbox.component_acks.first_key_value()
+            && let Some(&(scope, epoch)) = self.outbox.component_acks.first()
         {
             let mut bytes = alloc::vec![super::WIRE_TAG_COMPONENT_ACK];
             bytes.extend(scope.0.to_le_bytes());
@@ -1933,7 +1994,7 @@ impl<D: ClientTransport> ClientRoom<D> {
                 self.fail_closed(SCOPE_ACK_OVERFLOW_FAULT_CODE);
                 return false;
             }
-            self.outbox.component_acks.remove(&scope);
+            self.outbox.component_acks.remove(0);
         }
         if !self.is_connected() || self.outbox.pending_scope_acks.is_empty() {
             return false;
@@ -1997,7 +2058,7 @@ impl<D: ClientTransport> ClientRoom<D> {
         sent_updates.clear();
         let mut retryable = false;
         let mut pause_for_mtu = false;
-        for (&(entity, component), state) in &self.outbox.pending_baseline_missing {
+        for &((entity, component), state) in &self.outbox.pending_baseline_missing {
             if state.paused_for_mtu || state.next_send_at.is_some_and(|due| now < due) {
                 continue;
             }
@@ -2028,10 +2089,20 @@ impl<D: ClientTransport> ClientRoom<D> {
             }
         }
         for (key, delay_us) in sent_updates.drain(..) {
-            if let Some(ring) = self.scope.baselines.get_mut(&key) {
+            if let Some(ring) = self
+                .scope
+                .components
+                .get_mut(&key)
+                .and_then(|c| c.baseline.as_mut())
+            {
                 ring.on_resync_sent();
             }
-            if let Some(state) = self.outbox.pending_baseline_missing.get_mut(&key) {
+            if let Some((_, state)) = self
+                .outbox
+                .pending_baseline_missing
+                .iter_mut()
+                .find(|(k, _)| *k == key)
+            {
                 state.next_send_at = Some(now.saturating_add_micros(delay_us));
                 state.retry_delay_us = delay_us
                     .saturating_mul(2)
@@ -2039,7 +2110,7 @@ impl<D: ClientTransport> ClientRoom<D> {
             }
         }
         if pause_for_mtu {
-            for state in self.outbox.pending_baseline_missing.values_mut() {
+            for (_, state) in &mut self.outbox.pending_baseline_missing {
                 state.paused_for_mtu = true;
                 state.next_send_at = None;
             }
@@ -2050,12 +2121,10 @@ impl<D: ClientTransport> ClientRoom<D> {
 }
 
 struct ClientBatchSink<'a> {
-    fences: &'a Fences,
-    ready: &'a mut Readiness,
     schemas: &'a SchemaTable,
-    spawned: &'a BTreeMap<EntityKey, u64>,
-    baselines: &'a mut BTreeMap<(EntityKey, ComponentId), ClientBaselineRing>,
-    pending_baseline_missing: &'a mut BTreeMap<(EntityKey, ComponentId), BaselineRecoveryState>,
+    entities: &'a mut Entities,
+    components: &'a mut Components,
+    pending_baseline_missing: &'a mut PendingBaselineMissing,
     missing: &'a mut Vec<(EntityKey, ComponentId)>,
     out_events: &'a mut dyn FnMut(ClientEventRef<'_>),
 }
@@ -2063,24 +2132,33 @@ struct ClientBatchSink<'a> {
 impl ClientBatchSink<'_> {
     fn authorized(&self, r: &crate::DecodedRecord<'_>) -> bool {
         r.spawn_gen != 0
-            && self.spawned.get(&r.entity) == Some(&r.spawn_gen)
-            && self.fences.get(&(r.entity, r.component)).is_none_or(|f| {
-                f.min_rev
-                    .is_some_and(|min| r.record_rev >= min && r.tick >= f.stamp.effective_tick)
-            })
+            && self
+                .entities
+                .get(&r.entity)
+                .is_some_and(|e| e.spawn_gen == r.spawn_gen)
+            && self
+                .components
+                .get(&(r.entity, r.component))
+                .and_then(|c| c.fence)
+                .is_none_or(|f| {
+                    f.min_rev
+                        .is_some_and(|min| r.record_rev >= min && r.tick >= f.stamp.effective_tick)
+                })
     }
 }
 impl StateBatchSink for ClientBatchSink<'_> {
     fn can_apply_record(&self, r: &crate::DecodedRecord<'_>) -> bool {
         self.authorized(r)
             && self
-                .baselines
+                .components
                 .get(&(r.entity, r.component))
+                .and_then(|c| c.baseline.as_ref())
                 .is_none_or(|b| b.can_insert(r))
     }
     fn materialized_fields(&self, entity: EntityKey, component: ComponentId, rev: u64) -> u64 {
-        self.baselines
+        self.components
             .get(&(entity, component))
+            .and_then(|c| c.baseline.as_ref())
             .and_then(|b| b.materialized_view(rev))
             .and_then(|v| self.schemas.get(component).map(|s| s.fields_for_view(v)))
             .unwrap_or(0)
@@ -2092,7 +2170,10 @@ impl StateBatchSink for ClientBatchSink<'_> {
         base_rev: u64,
         out_words: &mut Vec<u32>,
     ) -> bool {
-        if let Some(ring) = self.baselines.get(&(entity, component))
+        if let Some(ring) = self
+            .components
+            .get(&(entity, component))
+            .and_then(|c| c.baseline.as_ref())
             && let Some(words) = ring.lookup_rev(base_rev)
         {
             out_words.clear();
@@ -2124,9 +2205,11 @@ impl StateBatchSink for ClientBatchSink<'_> {
                     return RecordApplyOutcome::Rejected;
                 };
                 let ring = self
-                    .baselines
+                    .components
                     .entry((entity, component))
-                    .or_insert_with(|| ClientBaselineRing::new(decoded_words.len()));
+                    .or_default()
+                    .baseline
+                    .get_or_insert_with(|| ClientBaselineRing::new(decoded_words.len()));
                 match ring.insert(
                     schema,
                     batch_id,
@@ -2136,7 +2219,7 @@ impl StateBatchSink for ClientBatchSink<'_> {
                     decoded_words,
                 ) {
                     BaselineInsertOutcome::Applied { emit_updated } => {
-                        self.pending_baseline_missing.remove(&(entity, component));
+                        remove_pending_missing(self.pending_baseline_missing, (entity, component));
                         if emit_updated {
                             (self.out_events)(ClientEventRef::ComponentUpdated {
                                 entity,
@@ -2147,13 +2230,16 @@ impl StateBatchSink for ClientBatchSink<'_> {
                                 encoding,
                                 words: decoded_words,
                             });
-                            materialize(self.ready, entity, component, tick, self.out_events);
+                            materialize(self.entities, entity, component, tick, self.out_events);
                         }
                         RecordApplyOutcome::Applied
                     }
                     BaselineInsertOutcome::AlreadyMaterialized => {
                         if ring.latest_words().is_some() {
-                            self.pending_baseline_missing.remove(&(entity, component));
+                            remove_pending_missing(
+                                self.pending_baseline_missing,
+                                (entity, component),
+                            );
                         }
                         RecordApplyOutcome::AlreadyMaterialized
                     }

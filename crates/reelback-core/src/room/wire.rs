@@ -467,7 +467,7 @@ pub(super) fn gameplay_message(event: GameplayEvent) -> OutboundMessage {
     }
     bytes.extend_from_slice(&event.payload);
     OutboundMessage {
-        lane: Lane::ReliableGameplay,
+        lane: Lane::ReliableOrderedGameplay,
         payload: bytes.into(),
         deadline: None,
     }

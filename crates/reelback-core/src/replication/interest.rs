@@ -365,31 +365,64 @@ impl<F: Fn(PeerId, EntityKey) -> bool> InterestFilter for F {
 /// Observer subscriptions and entity membership.
 #[derive(Debug, Default, Clone)]
 pub struct StaticRoomInterest {
-    peers: BTreeMap<PeerId, BTreeSet<InterestRoomId>>,
-    entities: BTreeMap<EntityKey, BTreeSet<InterestRoomId>>,
+    peers: Vec<(PeerId, Vec<InterestRoomId>)>,
+    entities: BTreeMap<EntityKey, Vec<InterestRoomId>>,
+}
+fn sorted_insert_room(rooms: &mut Vec<InterestRoomId>, r: InterestRoomId) {
+    if let Err(i) = rooms.binary_search(&r) {
+        rooms.insert(i, r);
+    }
+}
+fn sorted_remove_room(rooms: &mut Vec<InterestRoomId>, r: InterestRoomId) {
+    if let Ok(i) = rooms.binary_search(&r) {
+        rooms.remove(i);
+    }
+}
+fn sorted_rooms_overlap(a: &[InterestRoomId], b: &[InterestRoomId]) -> bool {
+    let (mut i, mut j) = (0usize, 0usize);
+    while let (Some(&x), Some(&y)) = (a.get(i), b.get(j)) {
+        match x.cmp(&y) {
+            core::cmp::Ordering::Equal => return true,
+            core::cmp::Ordering::Less => i += 1,
+            core::cmp::Ordering::Greater => j += 1,
+        }
+    }
+    false
 }
 impl StaticRoomInterest {
     /// Subscribe a peer.
     pub fn join(&mut self, p: PeerId, r: InterestRoomId) {
-        self.peers.entry(p).or_default().insert(r);
+        match self.peers.binary_search_by_key(&p, |&(id, _)| id) {
+            Ok(i) => {
+                if let Some((_, set)) = self.peers.get_mut(i) {
+                    sorted_insert_room(set, r);
+                }
+            }
+            Err(i) => self.peers.insert(i, (p, alloc::vec![r])),
+        }
     }
     /// Unsubscribe a peer.
     pub fn leave(&mut self, p: PeerId, r: InterestRoomId) {
-        if let Some(set) = self.peers.get_mut(&p) {
-            set.remove(&r);
-            if set.is_empty() {
-                self.peers.remove(&p);
+        if let Ok(i) = self.peers.binary_search_by_key(&p, |&(id, _)| id) {
+            let empty = if let Some((_, set)) = self.peers.get_mut(i) {
+                sorted_remove_room(set, r);
+                set.is_empty()
+            } else {
+                false
+            };
+            if empty {
+                self.peers.remove(i);
             }
         }
     }
     /// Add one membership.
     pub fn assign(&mut self, e: EntityKey, r: InterestRoomId) {
-        self.entities.entry(e).or_default().insert(r);
+        sorted_insert_room(self.entities.entry(e).or_default(), r);
     }
     /// Remove one membership.
     pub fn remove(&mut self, e: EntityKey, r: InterestRoomId) {
         if let Some(set) = self.entities.get_mut(&e) {
-            set.remove(&r);
+            sorted_remove_room(set, r);
             if set.is_empty() {
                 self.entities.remove(&e);
             }
@@ -402,10 +435,15 @@ impl StaticRoomInterest {
 }
 impl InterestFilter for StaticRoomInterest {
     fn visible(&self, p: PeerId, e: EntityKey) -> bool {
-        self.peers
-            .get(&p)
-            .zip(self.entities.get(&e))
-            .is_some_and(|(a, b)| !a.is_disjoint(b))
+        let peer_rooms = self
+            .peers
+            .binary_search_by_key(&p, |&(id, _)| id)
+            .ok()
+            .and_then(|i| self.peers.get(i))
+            .map(|(_, r)| r.as_slice());
+        peer_rooms
+            .zip(self.entities.get(&e).map(Vec::as_slice))
+            .is_some_and(|(a, b)| sorted_rooms_overlap(a, b))
     }
 }
 /// Team membership and owner overrides.

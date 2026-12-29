@@ -12,6 +12,7 @@ const REPLAY: u8 = 1;
 const ABORT: u8 = 2;
 const DESYNC: u8 = 3;
 const DROP: u8 = 4;
+const OVERSIZED: u8 = 5;
 
 // Preserve the original RBTRC02 lane tags when reading historical captures.
 // These are file-format codes, independent of the transport discriminants.
@@ -164,6 +165,19 @@ impl Encoder {
                         .ok_or(TraceError::InvalidTag)?;
                     self.put(&[DROP, code as u8])?;
                     self.put(&bytes.to_le_bytes())?;
+                }
+                Builtin(OversizedUnit {
+                    packing_group,
+                    apply_group,
+                    first_entity,
+                    record_count,
+                }) => {
+                    self.put(&[OVERSIZED])?;
+                    self.put(&packing_group.0.to_le_bytes())?;
+                    self.put(&apply_group.0.to_le_bytes())?;
+                    self.put(&first_entity.network_id.get().to_le_bytes())?;
+                    self.put(&first_entity.spawn_incarnation.to_le_bytes())?;
+                    self.put(&record_count.to_le_bytes())?;
                 }
             }
         }
@@ -381,6 +395,13 @@ impl<'a> Decoder<'a> {
                     .get(usize::from(self.u8()?))
                     .ok_or(TraceError::InvalidTag)?,
                 bytes: self.u64()?,
+            },
+            OVERSIZED => OversizedUnit {
+                packing_group: PackingGroupId(self.u32()?),
+                apply_group: ApplyGroupId(self.u16()?),
+                first_entity: EntityKey::try_from_raw(self.u64()?, self.u32()?)
+                    .ok_or(TraceError::InvalidTag)?,
+                record_count: self.u32()?,
             },
             _ => return Err(TraceError::InvalidTag),
         };
