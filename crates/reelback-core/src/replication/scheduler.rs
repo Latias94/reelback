@@ -260,10 +260,10 @@ pub(super) fn normalize_candidates(
             let (generation, view) = match scope.phase(cand.entity) {
                 Some(ScopedEntityPhase::Active { spawn_gen, view }) => (spawn_gen, view),
                 Some(ScopedEntityPhase::PendingSpawn { spawn_gen, view }) => (spawn_gen, view),
-                _ => continue,
+                _ => (0, ViewMask::NONE),
             };
             if cand.spawn_gen != 0 && cand.spawn_gen != generation {
-                continue;
+                cand.view = ViewMask::NONE;
             }
             cand.spawn_gen = generation;
             cand.view = cand.view.intersection(view);
@@ -275,7 +275,6 @@ pub(super) fn normalize_candidates(
 
 fn dedup_candidates_in_place(cands: &mut Vec<PriorityCandidate>) {
     if cands.len() <= 1 {
-        cands.retain(|c| c.view != ViewMask::NONE);
         return;
     }
     cands.sort_unstable_by(|a, b| {
@@ -300,7 +299,7 @@ fn dedup_candidates_in_place(cands: &mut Vec<PriorityCandidate>) {
                     cur.spawn_gen = next.spawn_gen;
                 }
                 // Strict order-independent view intersection; disjoint views collapse to NONE
-                // and are removed below so hidden fields are never leaked.
+                // and block their entire connected group during ranking.
                 cur.view = cur.view.intersection(next.view);
             }
         } else {
@@ -313,7 +312,6 @@ fn dedup_candidates_in_place(cands: &mut Vec<PriorityCandidate>) {
         }
     }
     cands.truncate(write + 1);
-    cands.retain(|c| c.view != ViewMask::NONE);
 }
 
 #[derive(Debug)]
@@ -333,13 +331,45 @@ impl RankedCandidate {
     }
 }
 
+// Packing and apply IDs occupy disjoint namespaces. Root zero marks a blocked unit.
+fn root(links: &BTreeMap<u64, u64>, mut id: u64) -> u64 {
+    while let Some(&parent) = links.get(&id) {
+        id = parent;
+    }
+    id
+}
+fn join(links: &mut BTreeMap<u64, u64>, a: u64, b: u64) {
+    let a = root(links, a);
+    let b = root(links, b);
+    if a != b {
+        links.insert(a.max(b), a.min(b));
+    }
+}
 pub(super) fn rank_units(
     req: &PackRequest<'_>,
     candidates: &[PriorityCandidate],
     ranked: &mut Vec<RankedCandidate>,
 ) -> usize {
     ranked.clear();
+    let mut links = BTreeMap::new();
     for &candidate in candidates {
+        let policy = (req.policy)(candidate.entity, candidate.component);
+        let packing = u64::from(policy.packing_group.0);
+        let group = if policy.apply_group.0 != 0 {
+            let apply = (1u64 << 32) | u64::from(policy.apply_group.0);
+            if packing != 0 {
+                join(&mut links, packing, apply);
+            }
+            apply
+        } else {
+            packing
+        };
+        if candidate.view == ViewMask::NONE {
+            if group != 0 {
+                join(&mut links, group, 0);
+            }
+            continue;
+        }
         let Some(record) = req.peer.resolve_record(
             req.shadow,
             candidate.entity,
@@ -347,12 +377,6 @@ pub(super) fn rank_units(
             candidate.view,
         ) else {
             continue;
-        };
-        let policy = (req.policy)(candidate.entity, candidate.component);
-        let group = if policy.apply_group.0 != 0 {
-            (1u64 << 32) | u64::from(policy.apply_group.0)
-        } else {
-            u64::from(policy.packing_group.0)
         };
         let interval = policy.min_interval_ticks;
         let (score, ticks, throttled) = req.priority.projection(candidate, req.tick, interval);
@@ -371,28 +395,14 @@ pub(super) fn rank_units(
         });
     }
     if ranked.iter().any(|item| item.group != 0) {
-        // A record in both domains joins their connected co-packing units.
-        let mut links = BTreeMap::new();
-        fn root(links: &BTreeMap<u64, u64>, mut id: u64) -> u64 {
-            while let Some(&parent) = links.get(&id) {
-                id = parent;
-            }
-            id
-        }
-        for item in ranked
-            .iter()
-            .filter(|r| r.policy.packing_group.0 != 0 && r.policy.apply_group.0 != 0)
-        {
-            let a = root(&links, u64::from(item.policy.packing_group.0));
-            let b = root(&links, item.group);
-            if a != b {
-                links.insert(a.max(b), a.min(b));
-            }
-        }
         if !links.is_empty() {
-            for item in ranked.iter_mut() {
+            ranked.retain_mut(|item| {
+                if item.group == 0 {
+                    return true;
+                }
                 item.group = root(&links, item.group);
-            }
+                item.group != 0
+            });
         }
         ranked.sort_unstable_by_key(|item| item.group);
         for unit in ranked.chunk_by_mut(RankedCandidate::same_unit) {

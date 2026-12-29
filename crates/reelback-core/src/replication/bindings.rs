@@ -36,6 +36,7 @@ struct Prediction<H> {
     local: H,
     matched: Option<EntityKey>,
     tentative: bool,
+    suspended: bool,
 }
 /// Retains actions through the rollback horizon, even after death.
 #[derive(Debug)]
@@ -85,6 +86,7 @@ impl<H: Copy + Ord> PredictedSpawnRegistry<H> {
                 local,
                 matched: None,
                 tentative: false,
+                suspended: false,
             },
         );
         Registered
@@ -97,10 +99,43 @@ impl<H: Copy + Ord> PredictedSpawnRegistry<H> {
         {
             return None;
         }
+        p.suspended = false;
         p.matched = Some(entity);
         p.tentative = false;
         self.matched.insert(entity, key);
         Some(p.local)
+    }
+    /// Suspend a matched object across AOI exits, or release it on permanent death.
+    pub fn on_authoritative_exit(
+        &mut self,
+        entity: EntityKey,
+        reason: crate::ExitReason,
+    ) -> Option<H> {
+        if reason == crate::ExitReason::OutOfInterest {
+            let key = self.matched.get(&entity)?;
+            self.active.get_mut(key)?.suspended = true;
+            None
+        } else {
+            self.on_authoritative_despawn(entity).map(|(_, h)| h)
+        }
+    }
+    pub(crate) fn suspended(&self, entity: EntityKey) -> bool {
+        self.matched
+            .get(&entity)
+            .and_then(|key| self.active.get(key))
+            .is_some_and(|p| p.suspended)
+    }
+    pub(crate) fn drain_suspended(
+        &mut self,
+        through: CompletedTick,
+    ) -> impl Iterator<Item = (EntityKey, H)> + '_ {
+        self.active
+            .extract_if(.., move |k, p| p.suspended && k.input_tick <= through)
+            .filter_map(|(_, p)| {
+                let entity = p.matched?;
+                self.matched.remove(&entity);
+                Some((entity, p.local))
+            })
     }
     /// Retire an action until replay cannot reach its input.
     pub fn on_authoritative_despawn(&mut self, entity: EntityKey) -> Option<(PredictionKey, H)> {
@@ -115,6 +150,12 @@ impl<H: Copy + Ord> PredictedSpawnRegistry<H> {
     pub fn begin_replay(&mut self, restore_frame: BeforeFrame) {
         for (k, p) in &mut self.active {
             p.tentative = p.matched.is_none() && k.input_tick.get() >= restore_frame.get();
+        }
+    }
+    /// Cancel tentative removals after restoring the host rescue snapshot.
+    pub fn abort_replay(&mut self) {
+        for p in self.active.values_mut() {
+            p.tentative = false;
         }
     }
     /// Return cancelled objects in key order.
@@ -200,6 +241,15 @@ impl<H: Copy + Ord> EntityBindings<H> {
     pub fn live(&self, id: NetworkEntityId) -> Option<(EntityKey, H)> {
         self.live.get(&id).copied()
     }
+    /// Enumerate live pairs in network ID order.
+    pub fn iter(&self) -> impl Iterator<Item = (EntityKey, H)> + '_ {
+        self.live.values().copied()
+    }
+    /// Release both indexes and return the former live pairs in network ID order.
+    pub fn drain(&mut self) -> impl Iterator<Item = (EntityKey, H)> + use<H> {
+        self.reverse.clear();
+        core::mem::take(&mut self.live).into_values()
+    }
     /// Live pair count.
     pub fn len(&self) -> usize {
         self.live.len()
@@ -260,6 +310,10 @@ impl<H: Copy + Ord, R> ReferenceResolver<H, R> {
             max_pending,
             pending: Vec::new(),
         }
+    }
+    /// Cancel all pending links while retaining queue capacity.
+    pub fn clear(&mut self) {
+        self.pending.clear();
     }
     /// Outstanding links.
     pub fn pending_len(&self) -> usize {

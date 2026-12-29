@@ -142,20 +142,34 @@ impl ClientBaselineRing {
         self.words.get(start..start + self.word_len)
     }
 
-    pub(super) fn can_insert(&self, r: &crate::DecodedRecord<'_>) -> bool {
+    pub(super) fn preflight(&self, r: &crate::DecodedRecord<'_>) -> crate::PreflightDecision {
+        use crate::PreflightDecision::*;
         if r.record_rev != self.high_water_rev {
-            return r.record_rev > self.high_water_rev;
+            return if r.record_rev > self.high_water_rev {
+                Ready
+            } else {
+                Reject
+            };
         }
         let newer = batch_id_is_newer(r.batch_id, self.high_water_batch_id);
         if self.evicted_at_high_water {
-            return newer
-                && matches!(
+            if !newer
+                || !matches!(
                     r.action,
                     crate::DecodedRecordAction::Applied(reelback_wire::StateEncoding::Full)
                 )
-                && r.view.contains(self.high_water_view);
+            {
+                return Reject;
+            }
+            if !r.view.contains(self.high_water_view) {
+                return NeedsBaselineResync;
+            }
         }
-        newer || r.batch_id == self.high_water_batch_id
+        if newer || r.batch_id == self.high_water_batch_id {
+            Ready
+        } else {
+            Reject
+        }
     }
     /// Inserts or merges `(batch_id, rev, view, src_words)`.
     pub(super) fn insert(

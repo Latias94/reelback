@@ -1166,7 +1166,11 @@ fn mode_b_scoped_confirmation_cut_isolates_lane2_hol_prunes_old_and_dedups() {
         Some(CompletedTick(10))
     );
     assert_eq!(cuts.confirmed_frontier(scope_b), None);
-    assert!(cuts.confirm_applied(scope_b, CompletedTick(10)));
+    assert!(cuts.confirm_applied(reelback_core::CutToken {
+        scope: scope_b,
+        tick: CompletedTick(10),
+        generation: 1
+    }));
     assert_eq!(cuts.confirmed_frontier(scope_b), Some(CompletedTick(10)));
     // Superseded tick 9 was pruned! Only scope_a tick 10 remains pending.
     assert_eq!(cuts.pending_len(), 1);
@@ -1196,7 +1200,11 @@ fn mode_b_scoped_confirmation_cut_isolates_lane2_hol_prunes_old_and_dedups() {
         cuts.peek_ready_cut(scope_a, &epochs).map(|cut| cut.tick),
         Some(CompletedTick(10))
     );
-    assert!(cuts.confirm_applied(scope_a, CompletedTick(10)));
+    assert!(cuts.confirm_applied(reelback_core::CutToken {
+        scope: scope_a,
+        tick: CompletedTick(10),
+        generation: 1
+    }));
     assert_eq!(cuts.pending_len(), 0);
 }
 
@@ -2670,7 +2678,11 @@ fn cut_rewind_discards_incomplete_suffix_and_permits_reapplication() {
         .map(|cut| cut.tick),
         None
     );
-    assert!(cuts.confirm_applied(part.scope, part.tick));
+    assert!(cuts.confirm_applied(reelback_core::CutToken {
+        scope: part.scope,
+        tick: part.tick,
+        generation: 1
+    }));
     cuts.rewind_to(BeforeFrame(2));
     assert_eq!(cuts.pending_len(), 0);
     assert_eq!(cuts.confirmed_frontier(part.scope), Some(CompletedTick(1)));
@@ -3997,6 +4009,7 @@ fn late_structural_epoch_returns_complete_cut_once() {
     let scope = ScopeId::DEFAULT;
     let tick = CompletedTick(17);
     let entry = |n| reelback_core::ConfirmationCutEntry {
+        record_rev: 1,
         entity: EntityKey::new(NetworkEntityId::new(n).unwrap(), 0),
         component: reelback_wire::ComponentId(9),
         view: ViewMask::PUBLIC,
@@ -4026,13 +4039,18 @@ fn late_structural_epoch_returns_complete_cut_once() {
     assert_eq!(
         cuts.peek_ready_cut(scope, &epochs),
         Some(reelback_core::ConfirmationCut {
+            generation: 1,
             scope,
             tick,
             required_structural_epoch: 2,
             entries: vec![entry(1), entry(2)]
         })
     );
-    assert!(cuts.confirm_applied(scope, tick));
+    assert!(cuts.confirm_applied(reelback_core::CutToken {
+        scope,
+        tick,
+        generation: 1
+    }));
     assert_eq!(cuts.peek_ready_cut(scope, &epochs), None);
 }
 

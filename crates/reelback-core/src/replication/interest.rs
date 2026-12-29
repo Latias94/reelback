@@ -401,6 +401,12 @@ impl StaticRoomInterest {
             Err(i) => self.peers.insert(i, (p, alloc::vec![r])),
         }
     }
+    /// Remove every subscription for a disconnected peer.
+    pub fn clear_peer(&mut self, peer: PeerId) {
+        if let Ok(i) = self.peers.binary_search_by_key(&peer, |&(id, _)| id) {
+            self.peers.remove(i);
+        }
+    }
     /// Unsubscribe a peer.
     pub fn leave(&mut self, p: PeerId, r: InterestRoomId) {
         if let Ok(i) = self.peers.binary_search_by_key(&p, |&(id, _)| id) {

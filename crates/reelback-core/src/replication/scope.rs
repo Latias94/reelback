@@ -410,7 +410,20 @@ impl ScopedEntities {
                 entry.phase = ScopedEntityPhase::PendingDespawn { spawn_gen };
                 Some(spawn_gen)
             }
-            ScopedEntityPhase::PendingDespawn { spawn_gen } => Some(spawn_gen),
+            ScopedEntityPhase::PendingDespawn { spawn_gen } => {
+                if entry.sent != Some((spawn_gen, true))
+                    && reason != ExitReason::OutOfInterest
+                    && let Some(ScopeLifecycleCmd::Despawn {
+                        stamp, reason: old, ..
+                    }) = &mut entry.pending
+                    && *old == ExitReason::OutOfInterest
+                {
+                    *old = reason;
+                    stamp.effective_tick = effective_tick;
+                    stamp.structural_epoch = structural_epoch;
+                }
+                Some(spawn_gen)
+            }
         }
     }
 

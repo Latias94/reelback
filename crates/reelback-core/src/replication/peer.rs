@@ -235,6 +235,11 @@ impl PeerReplicationState {
             .map(|e| e.baseline)
     }
 
+    /// Number of tracked component keys, including unacknowledged sends.
+    pub fn tracked_component_count(&self) -> usize {
+        self.baselines.len()
+    }
+
     /// Pre-allocate baseline and sleep state for a visible component.
     pub fn warm_entity(&mut self, entity: EntityKey, component: ComponentId) {
         self.baselines.entry((entity, component)).or_default();
@@ -618,8 +623,10 @@ impl PeerReplicationState {
 
     /// Invalidate in-flight records for one key without visiting the ring.
     pub fn on_baseline_missing(&mut self, entity: EntityKey, component: ComponentId) {
+        let Some(entry) = self.baselines.get_mut(&(entity, component)) else {
+            return;
+        };
         let ep = self.invalidations.bump_component_epoch();
-        let entry = self.baselines.entry((entity, component)).or_default();
         entry.component_invalidation_epoch = ep;
         entry.valid_stamp = None;
         entry.acked_observer_view = None;
@@ -629,8 +636,10 @@ impl PeerReplicationState {
 
     /// Forget the baseline, view and sleep debt for one removed component.
     pub fn clear_component(&mut self, entity: EntityKey, component: ComponentId) {
+        let Some(entry) = self.baselines.get_mut(&(entity, component)) else {
+            return;
+        };
         let ep = self.invalidations.bump_component_epoch();
-        let entry = self.baselines.entry((entity, component)).or_default();
         *entry = PeerBaselineEntry {
             component_invalidation_epoch: ep,
             ..PeerBaselineEntry::default()

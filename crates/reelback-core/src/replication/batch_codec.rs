@@ -554,6 +554,17 @@ pub struct DecodedRecord<'a> {
     /// Materialized view, valid for the callback duration.
     pub decoded_words: &'a [u32],
 }
+/// Authorization before an atomic group is applied.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PreflightDecision {
+    /// Accept this record if all other members pass.
+    Ready,
+    /// Reject the group without delivery.
+    Reject,
+    /// Reject the group. The sink must handle this record only for recovery
+    /// bookkeeping when on_record is called with the original record.
+    NeedsBaselineResync,
+}
 /// Callback sink invoked per record during [`decode_compact_state_batch_datagram`].
 ///
 /// Whole-batch atomic: [`Self::on_record`] is ONLY invoked after every record in the datagram
@@ -561,8 +572,8 @@ pub struct DecodedRecord<'a> {
 pub trait StateBatchSink {
     /// Read-only authorization before any member is delivered. A positive answer
     /// commits the sink to accepting this record in the subsequent callback.
-    fn can_apply_record(&self, _record: &DecodedRecord<'_>) -> bool {
-        true
+    fn preflight_record(&self, _record: &DecodedRecord<'_>) -> PreflightDecision {
+        PreflightDecision::Ready
     }
     /// Fields materialized in a successfully loaded baseline. Override for partial field coverage.
     fn materialized_fields(&self, _entity: EntityKey, _component: ComponentId, _rev: u64) -> u64 {
@@ -768,17 +779,30 @@ pub fn decode_compact_state_batch_datagram(
             .unwrap_or_default(),
     };
     // Preflight the complete datagram, including noncontiguous groups and expired slots.
+    let mut resync_mask = 0u64;
     for rec in &scratch.staged_records {
-        if rec.apply_group.0 != 0
-            && (rec.action == DecodedRecordAction::MissingBaseline
-                || !sink.can_apply_record(&record(rec)))
-        {
+        if rec.apply_group.0 == 0 {
+            continue;
+        }
+        if rec.action == DecodedRecordAction::MissingBaseline {
             reject(rec.apply_group);
+            continue;
+        }
+        match sink.preflight_record(&record(rec)) {
+            PreflightDecision::Ready => {}
+            PreflightDecision::Reject => reject(rec.apply_group),
+            PreflightDecision::NeedsBaselineResync => {
+                reject(rec.apply_group);
+                // Preserve the full record so the sink advances its eviction watermark.
+                resync_mask |= 1u64 << rec.rec_idx;
+            }
         }
     }
     let mut applied_mask = 0;
     for rec in &scratch.staged_records {
-        if rec.action == DecodedRecordAction::MissingBaseline {
+        if rec.action == DecodedRecordAction::MissingBaseline
+            || resync_mask & (1u64 << rec.rec_idx) != 0
+        {
             sink.on_record(record(rec));
             continue;
         }
