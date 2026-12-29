@@ -633,17 +633,7 @@ impl<S, I: Clone + PartialEq, E> RollbackCore<S, I, E> {
             )));
         }
         verify_boundary(b, state.current_frame).map_err(RollbackAbort::clean)?;
-        let frame = state
-            .frontier
-            .committed()
-            .and_then(CompletedTick::next_before)
-            .unwrap_or(state.floor_frame);
-        let anchor = CheckpointAnchor {
-            basis: state.basis,
-            running_prefix: state
-                .settled_log
-                .running_prefix_before(frame, state.floor_frame),
-        };
+        let (frame, anchor) = state.checkpoint_anchor();
         let mut staged = Vec::new();
         let mut encode = |b: &B| {
             let actual = b
@@ -681,7 +671,7 @@ impl<S, I: Clone + PartialEq, E> RollbackCore<S, I, E> {
         cuts: Option<&mut ScopeCutState>,
         b: &mut B,
         bytes: &[u8],
-        anchor: Option<CheckpointAnchor>,
+        checkpoint: (Option<CheckpointAnchor>, Option<&SessionMembership<I>>),
         policy: CheckpointDelayPolicy<'_, I>,
         t: &mut impl TelemetrySink,
     ) -> Result<BeforeFrame, RollbackAbort<Err>> {
@@ -715,6 +705,7 @@ impl<S, I: Clone + PartialEq, E> RollbackCore<S, I, E> {
                 ));
             }
         }
+        let (anchor, membership) = checkpoint;
         let same = state.matches_timeline(anchor);
         let (frame, basis, prefix) =
             self.with_rescue(b, t, RescueTxn::Replace, |state, scratch, b| {
@@ -731,6 +722,7 @@ impl<S, I: Clone + PartialEq, E> RollbackCore<S, I, E> {
                         checkpoint_frame: frame,
                     });
                 }
+                state.validate_membership(frame, same, membership)?;
                 let digest = b.state_digest().map_err(RollbackAbortReason::Backend)?;
                 stage_snapshot(b, frame, &mut scratch.snaps)?;
                 frame
@@ -773,6 +765,12 @@ impl<S, I: Clone + PartialEq, E> RollbackCore<S, I, E> {
         }
         state.input_delay = delay;
         state.reset_timeline(frame, basis, prefix, same);
+        if let Some(snapshot) = membership {
+            for (q, slot) in state.queues.iter_mut().zip(&snapshot.slots) {
+                q.disposition.clone_from(&slot.disposition);
+                q.repeat_value.clone_from(&slot.repeat_value);
+            }
+        }
         if let Some(c) = cuts {
             c.reset();
         }
@@ -1105,6 +1103,16 @@ impl<S, I: Clone + PartialEq, E> CoreState<S, I, E> {
             .queues
             .get_mut(player)
             .ok_or(RemoteInputError::InvalidPlayer)?;
+        // Membership may supply a resolved suffix before its predecessor arrives locally.
+        if let PlayerDisposition::Retired {
+            effective_frame,
+            replacement: ReplacementInput::RepeatLast,
+        } = q.disposition
+            && frame.checked_add(1) == Some(effective_frame)
+            && q.repeat_value.as_ref().is_some_and(|value| *value != input)
+        {
+            return Err(RemoteInputError::ConflictingDuplicate);
+        }
         let outcome = q.insert_confirmed(frame, input);
         let mispredicted = match outcome {
             InsertInputOutcome::Inserted { mispredicted } => mispredicted,
@@ -1153,6 +1161,70 @@ impl<S, I: Clone + PartialEq, E> CoreState<S, I, E> {
         self.frontier
             .committed()
             .or_else(|| self.floor_frame.checked_sub(1).map(BeforeFrame::after_step))
+    }
+    fn checkpoint_anchor(&self) -> (BeforeFrame, CheckpointAnchor) {
+        let frame = self
+            .frontier
+            .committed()
+            .and_then(CompletedTick::next_before)
+            .unwrap_or(self.floor_frame);
+        let anchor = CheckpointAnchor {
+            basis: self.basis,
+            running_prefix: self
+                .settled_log
+                .running_prefix_before(frame, self.floor_frame),
+        };
+        (frame, anchor)
+    }
+    fn validate_membership<Err>(
+        &self,
+        frame: BeforeFrame,
+        same: bool,
+        snapshot: Option<&SessionMembership<I>>,
+    ) -> Result<(), RollbackAbortReason<Err>> {
+        if snapshot.is_some_and(|m| m.frame != frame || m.slots.len() != self.queues.len()) {
+            return Err(RollbackAbortReason::InvalidMembership);
+        }
+        for (index, q) in self.queues.iter().enumerate() {
+            let (decision, value) = if let Some(slot) = snapshot.and_then(|m| m.slots.get(index)) {
+                if (index == self.config.local_player
+                    && slot.disposition != PlayerDisposition::Active)
+                    || (same
+                        && matches!(q.disposition, PlayerDisposition::Retired { .. })
+                        && (q.disposition != slot.disposition
+                            || (q.repeat_value.is_some() && q.repeat_value != slot.repeat_value)))
+                {
+                    return Err(RollbackAbortReason::InvalidMembership);
+                }
+                (&slot.disposition, slot.repeat_value.as_ref())
+            } else if same {
+                (&q.disposition, q.repeat_value.as_ref())
+            } else {
+                continue;
+            };
+            if let PlayerDisposition::Retired {
+                effective_frame,
+                replacement: ReplacementInput::RepeatLast,
+            } = decision
+            {
+                if value.is_none() && frame >= *effective_frame {
+                    return Err(RollbackAbortReason::MissingPredecessor);
+                }
+                let known = if *effective_frame == BeforeFrame::ZERO {
+                    Some(&self.default_input)
+                } else if same {
+                    q.predecessor(*effective_frame)
+                } else {
+                    None
+                };
+                if known.is_some() && known != value {
+                    return Err(RollbackAbortReason::InvalidMembership);
+                }
+            } else if value.is_some() {
+                return Err(RollbackAbortReason::InvalidMembership);
+            }
+        }
+        Ok(())
     }
     fn matches_timeline(&self, anchor: Option<CheckpointAnchor>) -> bool {
         self.timeline_initialized && anchor.is_some_and(|a| a.basis == self.basis)
@@ -1385,7 +1457,7 @@ macro_rules! common_api {
                 t: &mut impl TelemetrySink,
             ) -> Result<BeforeFrame, RollbackAbort<Err>> {
                 let (core, cuts) = self.parts();
-                core.install(cuts, b, bytes, anchor, policy, t)
+                core.install(cuts, b, bytes, (anchor, None), policy, t)
             }
             /// Recycle retained snapshots and permanently close the session.
             pub fn close<B: RollbackBackend<Snapshot = S>>(&mut self, b: &mut B) {
@@ -1406,6 +1478,45 @@ impl<S, I: Clone + PartialEq, E> DeterministicSession<S, I, E> {
     }
     fn parts(&mut self) -> (&mut RollbackCore<S, I, E>, Option<&mut ScopeCutState>) {
         (&mut self.core, None)
+    }
+    /// Export alongside the settled checkpoint before accepting any further commands.
+    pub fn export_membership(&self) -> SessionMembership<I> {
+        let state = &self.core.state;
+        let (frame, anchor) = state.checkpoint_anchor();
+        SessionMembership {
+            frame,
+            anchor,
+            slots: state
+                .queues
+                .iter()
+                .map(|q| MembershipSlot {
+                    disposition: q.disposition.clone(),
+                    repeat_value: q.repeat_value.clone(),
+                })
+                .collect(),
+        }
+    }
+    /// Install a coordinator-authenticated snapshot and its membership in one rescue transaction.
+    pub fn install_portable_checkpoint_with_membership<B, Err>(
+        &mut self,
+        b: &mut B,
+        bytes: &[u8],
+        membership: &SessionMembership<I>,
+        policy: CheckpointDelayPolicy<'_, I>,
+        t: &mut impl TelemetrySink,
+    ) -> Result<BeforeFrame, RollbackAbort<Err>>
+    where
+        B: RollbackBackend<Snapshot = S, Input = I, Effect = E, Error = Err>
+            + PortableCheckpoint<Error = Err>,
+    {
+        self.core.install(
+            None,
+            b,
+            bytes,
+            (Some(membership.anchor), Some(membership)),
+            policy,
+            t,
+        )
     }
     /// Current membership of a slot, including disconnected and retired players.
     pub fn player_disposition(&self, player: usize) -> Option<&PlayerDisposition<I>> {
@@ -1474,6 +1585,8 @@ impl<S, I: Clone + PartialEq, E> DeterministicSession<S, I, E> {
         {
             return Err(PlayerDispositionError::Committed);
         }
+        let origin = self.input_window_origin();
+        let default = (effective_frame == BeforeFrame::ZERO).then(|| self.default_input().clone());
         let q = self.remote_queue(player)?;
         if matches!(
             decision,
@@ -1482,7 +1595,11 @@ impl<S, I: Clone + PartialEq, E> DeterministicSession<S, I, E> {
                 ..
             }
         ) {
-            q.repeat_value = q.predecessor(effective_frame).cloned();
+            let value = default.or_else(|| q.predecessor(effective_frame).cloned());
+            if effective_frame == origin && value.is_none() {
+                return Err(PlayerDispositionError::MissingPredecessor);
+            }
+            q.repeat_value = value;
         }
         q.disposition = decision;
         self.core.state.mark_incorrect(effective_frame);

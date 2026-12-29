@@ -51,7 +51,7 @@ impl EncodedInputRing {
     }
 }
 pub(super) enum Ingress<I> {
-    Packet(Vec<u8>),
+    Packet(Vec<u8>, Timestamp),
     Future(BeforeFrame, I),
 }
 pub(super) enum PeerState<I> {
@@ -148,7 +148,8 @@ impl<I> ArenaPeer<I> {
         self.samples.clear();
         self.last_digest = None;
         self.ingress.retain(|i| {
-            matches!(i, Ingress::Packet(_)) || matches!(i,Ingress::Future(f,_) if same && *f>=start)
+            matches!(i, Ingress::Packet(..))
+                || matches!(i,Ingress::Future(f,_) if same && *f>=start)
         });
         self.ack = PeerInputAckState {
             last_sent_reliable: self.ack.last_sent_reliable.filter(|_| same),

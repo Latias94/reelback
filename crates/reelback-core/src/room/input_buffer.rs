@@ -70,7 +70,7 @@ pub struct PeerInputBuffer {
     seen_mask: u64,
     highest_received_tick: Option<CompletedTick>,
     smoothed_clock_error_milli: i16,
-    has_clock_sample: bool,
+    pub(super) feedback_seq: u64,
     total_accepted: u64,
     total_duplicates: u64,
     total_late_dropped: u64,
@@ -90,7 +90,7 @@ impl PeerInputBuffer {
 
             highest_received_tick: None,
             smoothed_clock_error_milli: 0,
-            has_clock_sample: false,
+            feedback_seq: 0,
             total_accepted: 0,
             total_duplicates: 0,
             total_late_dropped: 0,
@@ -256,7 +256,7 @@ impl PeerInputBuffer {
             if observe_clock {
                 self.observe_arrival_lead(tick, server_sim_tick);
             }
-        } else if observe_clock && !self.has_clock_sample {
+        } else if observe_clock && self.feedback_seq == 0 {
             self.observe_arrival_lead(tick, server_sim_tick);
         }
         self.advance_received_contiguous(tick, server_sim_tick);
@@ -380,8 +380,8 @@ impl PeerInputBuffer {
         let sample_milli = (target - actual_lead)
             .saturating_mul(1000)
             .clamp(i128::from(i16::MIN), i128::from(i16::MAX)) as i16;
-        if !self.has_clock_sample {
-            self.has_clock_sample = true;
+        self.feedback_seq = self.feedback_seq.saturating_add(1);
+        if self.feedback_seq == 1 {
             self.smoothed_clock_error_milli = sample_milli;
         } else {
             let prev = i32::from(self.smoothed_clock_error_milli);

@@ -46,7 +46,22 @@ pub(crate) const MAX_CLIENT_INPUT_PAYLOAD_BYTES: usize = 1024;
 /// Maximum redundant inputs packed into a single `WIRE_TAG_CLIENT_INPUT_BUNDLE` datagram.
 pub(crate) const MAX_INPUT_BUNDLE_ENTRIES: usize = 16;
 /// Fixed wire size of a `WIRE_TAG_SERVER_INPUT_ACK` datagram on `Lane::UnreliableFast`.
-pub(crate) const SERVER_INPUT_ACK_BYTES: usize = 28;
+pub const SERVER_INPUT_ACK_BYTES: usize = 36;
+/// Readiness protocol including negotiated pacing limits and sequenced arrival samples.
+pub const ROOM_PROTOCOL_VERSION: u8 = 2;
+/// Incompatible readiness payload.
+pub const PROTOCOL_MISMATCH: u16 = 426;
+/// The link cannot carry mandatory input acknowledgements.
+pub const CONTROL_MTU_FAULT: u16 = 413;
+
+/// Version-bound schema fingerprint. Keeping the original hello length makes older
+/// servers explicitly reject incompatible clients at their schema gate too.
+pub fn readiness_fingerprint(schemas: &reelback_wire::SchemaTable) -> [u8; 32] {
+    let mut h = blake3::Hasher::new_derive_key("reelback.room.readiness");
+    h.update(&[ROOM_PROTOCOL_VERSION]);
+    h.update(&schemas.fingerprint().0);
+    *h.finalize().as_bytes()
+}
 /// Default safety ceiling on packed state datagram payload bytes.
 pub(crate) const DEFAULT_MAX_DATAGRAM_BYTES: usize = 1200;
 

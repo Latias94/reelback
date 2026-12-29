@@ -16,13 +16,20 @@ pub struct ServerTimelineEstimate {
     pub sample_seq: u64,
     /// Desired lead on arrival, negotiated during readiness.
     pub target_buffer_ticks: u8,
+    /// Largest accepted future offset negotiated at readiness.
+    pub max_future_ticks: u8,
+}
+struct InputLead {
+    ticks: u16,
+    budget_us: i128,
+    saturated: bool,
 }
 /// Feedback consumed by this pacing call.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum PacingSource {
-    /// Newly acknowledged input and its server clock stamp.
+    /// Fresh server measurement of input arrival error.
     ServerInputAck,
-    /// Advancing state batch or clock pong.
+    /// Advancing server stamp with measured RTT and no pending arrival error.
     TimelineEstimate,
     /// No new sample. The speed controller was left untouched.
     #[default]
@@ -31,10 +38,13 @@ pub enum PacingSource {
 /// Fixed-step input target and suggested local simulation speed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct InputPacingAdvice {
-    /// Estimated current server frame after inbound transit and sample age.
+    /// Current server tick estimated from age and half the measured round trip.
+    /// Before any transit measurement, only the age of the server stamp is known.
     pub predicted_server_tick: CompletedTick,
     /// Input label allowing for outbound transit, jitter and server buffer.
     pub target_input_tick: CompletedTick,
+    /// The transit and buffering budget exceeded the executable prediction window.
+    pub saturated: bool,
     /// Suggested speed, where 1000 is nominal.
     pub speed_permille: u16,
     /// Positive when the client is behind the target.
@@ -48,8 +58,8 @@ use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::vec::Vec;
 
 use reelback_wire::{
-    BudgetTracker, ComponentId, DecodeError, ReplicateShadow, SchemaFingerprint, SchemaTable,
-    StateEncoding, TypedComponent, ViewMask,
+    BudgetTracker, ComponentId, DecodeError, ReplicateShadow, SchemaTable, StateEncoding,
+    TypedComponent, ViewMask,
 };
 
 use crate::identity::{EntityKey, SessionEntitySlot, SessionId};
@@ -261,8 +271,11 @@ pub struct ClientRoom<D: TransportDriver> {
     scope: ClientScopeIndex,
     rejected_sessions: BTreeSet<SessionId>,
     timeline: ServerTimelineEstimate,
-    last_fed_sample_seq: u64,
-    pacing_source: PacingSource,
+    last_fed_timeline_seq: u64,
+    ack_feedback_seq: u64,
+    // Measured target offset from the server anchor when no RTT estimate is available.
+    arrival_lead_milli: Option<u32>,
+    last_fed_ack_seq: u64,
     interpolation: SnapshotInterpolationBuffer,
     rtt: RttEstimator,
     clock: ClockDilationController,
@@ -300,8 +313,10 @@ impl<D: TransportDriver> ClientRoom<D> {
             scope: Default::default(),
             rejected_sessions: BTreeSet::new(),
             timeline: Default::default(),
-            last_fed_sample_seq: 0,
-            pacing_source: PacingSource::Held,
+            last_fed_timeline_seq: 0,
+            ack_feedback_seq: 0,
+            arrival_lead_milli: None,
+            last_fed_ack_seq: 0,
             interpolation: SnapshotInterpolationBuffer::new(config.interp),
             rtt: RttEstimator::default(),
             clock: ClockDilationController::new(config.clock).unwrap_or_default(),
@@ -334,8 +349,10 @@ impl<D: TransportDriver> ClientRoom<D> {
         self.scope.scope_epochs = ScopeEpochTracker::new();
         self.scope.confirmation_cuts = ConfirmationCutTracker::new();
         self.timeline = Default::default();
-        self.last_fed_sample_seq = 0;
-        self.pacing_source = PacingSource::Held;
+        self.last_fed_timeline_seq = 0;
+        self.ack_feedback_seq = 0;
+        self.arrival_lead_milli = None;
+        self.last_fed_ack_seq = 0;
         self.scope.spawned.clear();
         self.scope.slot_bindings.clear();
         self.scope.entity_slots.clear();
@@ -607,17 +624,14 @@ impl<D: TransportDriver> ClientRoom<D> {
         self.config.prediction.as_ref()
     }
 
-    /// Bounded prediction lead from the last transmitted server tick at receipt.
+    /// Bounded lead from the server tick at receipt. Without pings the first
+    /// pacing update with arrival feedback calibrates this offset.
     #[must_use]
     pub fn recommended_input_lead_ticks(&self, tick_duration_us: u64) -> u16 {
         let Some(dt) = NonZeroU64::new(tick_duration_us) else {
             return 1;
         };
-        let ticks = self.input_lead(dt);
-        let limit = self
-            .prediction()
-            .map_or(16, |p| p.rollback.max_prediction.clamp(1, 16));
-        ticks.clamp(1, u64::from(limit)) as u16
+        self.input_lead(dt).ticks
     }
 
     /// Fractional render cursor anchored by validated snapshots and clock replies.
@@ -668,65 +682,125 @@ impl<D: TransportDriver> ClientRoom<D> {
         (self.timeline.sample_seq != 0).then_some(self.timeline)
     }
 
-    fn observe_server(&mut self, tick: CompletedTick, now: Timestamp, source: PacingSource) {
-        let advancing = self.last_server_tick().is_none_or(|old| tick > old);
-        if advancing {
-            self.timeline.server_tick = tick;
-            self.timeline.observed_at = now;
-            self.render_clock.observe(tick, now);
-        } else if source != PacingSource::ServerInputAck || tick < self.timeline.server_tick {
+    fn observe_server(&mut self, tick: CompletedTick, at: Timestamp) {
+        if self.last_server_tick().is_some_and(|old| tick <= old) {
             return;
         }
+        self.timeline.server_tick = tick;
+        self.timeline.observed_at = self.timeline.observed_at.max(at);
+        self.render_clock.observe(tick, self.timeline.observed_at);
         self.timeline.sample_seq = self.timeline.sample_seq.saturating_add(1);
-        self.pacing_source = source;
     }
 
-    // Round the combined transit budget once to avoid two half-tick roundups.
-    fn input_lead(&self, dt: NonZeroU64) -> u64 {
-        self.rtt
-            .srtt_us()
-            .unwrap_or_default()
-            .saturating_add(self.rtt.jitter_us().unwrap_or_default())
-            .div_ceil(dt.get())
-            .saturating_add(u64::from(self.timeline.target_buffer_ticks))
+    // Keep the fractional budget for control. Only the input label rounds up.
+    fn input_lead(&self, duration: NonZeroU64) -> InputLead {
+        let dt = i128::from(duration.get());
+        let future = match self.timeline.max_future_ticks {
+            0 => 16,
+            limit => u16::from(limit),
+        };
+        let limit = self
+            .prediction()
+            .map_or(16, |p| p.rollback.max_prediction)
+            .min(future);
+        let buffer = i128::from(self.timeline.target_buffer_ticks) * dt;
+        let raw = match self.rtt.srtt_us() {
+            Some(rtt) => {
+                buffer
+                    + i128::from(rtt)
+                    + i128::from(self.rtt.jitter_us().unwrap_or_default()).min(2 * dt)
+            }
+            // Before the first measurement only the negotiated minimum is known.
+            None => self
+                .arrival_lead_milli
+                .map_or(buffer, |lead| (i128::from(lead) * dt / 1000).max(buffer)),
+        };
+        let ceiling = i128::from(limit) * dt;
+        let budget_us = raw.min(ceiling);
+        InputLead {
+            ticks: ((budget_us + dt - 1) / dt) as u16,
+            budget_us,
+            saturated: raw > ceiling,
+        }
     }
 
-    /// Project one common input target from an ACK, pong or state batch. Repeated
-    /// render calls extrapolate the target without advancing controller hysteresis.
-    /// The smoothed arrival error remains available separately for diagnostics.
+    /// Consume a measured arrival error once. Between ACKs a fresh server anchor
+    /// can drive feedforward control only when transit has actually been measured.
     pub fn update_input_pacing(
         &mut self,
         now: Timestamp,
         local_predicted_tick: CompletedTick,
         tick_duration_us: NonZeroU64,
     ) -> InputPacingAdvice {
-        let mut source = PacingSource::Held;
+        let dt = i128::from(tick_duration_us.get());
+        let fresh_error = self
+            .last_clock_error_milli
+            .filter(|_| self.ack_feedback_seq > self.last_fed_ack_seq);
+        if self.rtt.srtt_us().is_none()
+            && let Some(error) = fresh_error
+        {
+            // The measured correction is relative to the client's live input label.
+            // Translate it to the same server-relative offset as the RTT-based target.
+            let offset = i128::from(local_predicted_tick.get())
+                - i128::from(self.timeline.server_tick.get());
+            let age = i128::from(now.saturating_sub(self.timeline.observed_at));
+            self.arrival_lead_milli = Some(
+                (offset * 1000 + i128::from(error) - age * 1000 / dt).clamp(0, i128::from(u32::MAX))
+                    as u32,
+            );
+        }
+        let lead = self.input_lead(tick_duration_us);
         let mut predicted_server_tick = local_predicted_tick;
         let mut target_input_tick = local_predicted_tick;
         let mut feedback_age_us = 0;
+        let mut error_milli_ticks = 0;
         if let Some(anchor) = self.server_timeline() {
             feedback_age_us = now.saturating_sub(anchor.observed_at);
-            let base = anchor
-                .server_tick
-                .get()
-                .saturating_add(feedback_age_us / tick_duration_us);
-            predicted_server_tick = CompletedTick(
-                base.saturating_add(self.rtt.srtt_us().unwrap_or_default() / 2 / tick_duration_us),
+            let age = i128::from(feedback_age_us);
+            let stamp = anchor.server_tick.get();
+            // Without a ping the part of the measured lead beyond the server's
+            // buffer estimates round-trip transit. Never feed this back as RTT.
+            let transit = self
+                .rtt
+                .srtt_us()
+                .map(|rtt| i128::from(rtt) / 2)
+                .or_else(|| {
+                    let buffer = u32::from(anchor.target_buffer_ticks) * 1000;
+                    self.arrival_lead_milli
+                        .map(|lead| i128::from(lead.saturating_sub(buffer)) * dt / 2000)
+                });
+            let elapsed =
+                (transit.map_or(age, |us| age + us) / dt).min(i128::from(u64::MAX)) as u64;
+            predicted_server_tick = CompletedTick(stamp.saturating_add(elapsed));
+            target_input_tick = CompletedTick(
+                stamp
+                    .saturating_add(feedback_age_us / tick_duration_us)
+                    .saturating_add(u64::from(lead.ticks)),
             );
-            target_input_tick =
-                CompletedTick(base.saturating_add(self.input_lead(tick_duration_us)));
+            let offset = i128::from(stamp) - i128::from(local_predicted_tick.get());
+            error_milli_ticks = (offset * 1000 + (age + lead.budget_us) * 1000 / dt)
+                .clamp(i128::from(i32::MIN), i128::from(i32::MAX))
+                as i32;
         }
-        let delta = i128::from(target_input_tick.get()) - i128::from(local_predicted_tick.get());
-        let error_milli_ticks =
-            (delta * 1000).clamp(i128::from(i32::MIN), i128::from(i32::MAX)) as i32;
-        if self.timeline.sample_seq > self.last_fed_sample_seq {
-            self.last_fed_sample_seq = self.timeline.sample_seq;
-            source = self.pacing_source;
+        let source = if let Some(error) = fresh_error {
+            self.last_fed_ack_seq = self.ack_feedback_seq;
+            error_milli_ticks = i32::from(error);
+            PacingSource::ServerInputAck
+        } else if self.rtt.srtt_us().is_some()
+            && self.timeline.sample_seq > self.last_fed_timeline_seq
+        {
+            PacingSource::TimelineEstimate
+        } else {
+            PacingSource::Held
+        };
+        if source != PacingSource::Held {
+            self.last_fed_timeline_seq = self.timeline.sample_seq;
             self.clock.update(error_milli_ticks);
         }
         InputPacingAdvice {
             predicted_server_tick,
             target_input_tick,
+            saturated: lead.saturated,
             speed_permille: self.clock.speed_permille(),
             error_milli_ticks,
             feedback_age_us,
@@ -819,7 +893,7 @@ impl<D: TransportDriver> ClientRoom<D> {
     }
 
     /// Signals that the client has loaded its level/assets and is ready to receive AOI spawns and
-    /// state snapshots, transmitting the 32-byte BLAKE3 [`SchemaFingerprint`] on
+    /// state snapshots, transmitting the version-bound schema fingerprint on
     /// `Lane::ReliableOrdered` and entering [`PeerStage::Entering`] until the server replies with
     /// `WIRE_TAG_SERVER_IN_GAME_ACK` (promoting to [`PeerStage::InGame`] and emitting
     /// [`ClientRoomEvent::InGameConfirmed`]).
@@ -833,10 +907,10 @@ impl<D: TransportDriver> ClientRoom<D> {
         if matches!(self.stage(), PeerStage::Entering | PeerStage::InGame) {
             return Ok(());
         }
-        let fp: SchemaFingerprint = self.schemas.fingerprint();
+        let fp = super::readiness_fingerprint(&self.schemas);
         let mut payload = Vec::with_capacity(33);
         payload.push(WIRE_TAG_CLIENT_IN_GAME);
-        payload.extend_from_slice(&fp.0);
+        payload.extend_from_slice(&fp);
         self.driver
             .try_send(
                 session,
@@ -1045,6 +1119,9 @@ impl<D: TransportDriver> ClientRoom<D> {
                 TransportEvent::PayloadLimitsChanged { session, limits } => {
                     if self.session_id() == Some(session) && !self.disconnecting() {
                         if let Some(c) = self.lifecycle.connection_mut() {
+                            if limits.revision < c.limits.revision {
+                                continue;
+                            }
                             c.limits = limits;
                             if let Some(caps) = self.driver.capabilities(session) {
                                 c.capabilities = caps;
@@ -1074,7 +1151,12 @@ impl<D: TransportDriver> ClientRoom<D> {
                     if self.session_id() != Some(msg.session) || self.disconnecting() {
                         continue;
                     }
-                    self.handle_inbound_message(now, msg.lane, &msg.payload, out_events);
+                    self.handle_inbound_message(
+                        msg.received_at.min(now),
+                        msg.lane,
+                        &msg.payload,
+                        out_events,
+                    );
                 }
             }
         }
@@ -1212,11 +1294,20 @@ impl<D: TransportDriver> ClientRoom<D> {
                     }
                 }
                 PeerStage::InGame => {
-                    let _ = self.receive_cut(now, payload, out_events);
+                    let _ = self.receive_cut(self.frame_time, payload, out_events);
                 }
             },
             (Lane::ReliableOrdered, WIRE_TAG_SERVER_IN_GAME_ACK) => {
-                let [target_buffer_ticks] = body else {
+                if self.stage() != PeerStage::Entering {
+                    return;
+                }
+                let [
+                    super::ROOM_PROTOCOL_VERSION,
+                    target_buffer_ticks,
+                    max_future_ticks @ 1..=255,
+                ] = body
+                else {
+                    self.fail_closed(super::PROTOCOL_MISMATCH);
                     return;
                 };
                 if let ClientLifecycle::Entering {
@@ -1227,6 +1318,7 @@ impl<D: TransportDriver> ClientRoom<D> {
                 } = &mut self.lifecycle
                 {
                     self.timeline.target_buffer_ticks = *target_buffer_ticks;
+                    self.timeline.max_future_ticks = *max_future_ticks;
                     let apps = core::mem::take(early_app_messages);
                     let cuts = core::mem::take(early_cuts);
                     self.lifecycle = ClientLifecycle::InGame(*connection);
@@ -1238,7 +1330,7 @@ impl<D: TransportDriver> ClientRoom<D> {
                         });
                     }
                     for payload in cuts {
-                        let _ = self.receive_cut(now, &payload, out_events);
+                        let _ = self.receive_cut(self.frame_time, &payload, out_events);
                     }
                 }
             }
@@ -1340,10 +1432,10 @@ impl<D: TransportDriver> ClientRoom<D> {
                 let _ = self.handle_state_batch_datagram(now, payload, out_events);
             }
             (Lane::UnreliableFast, WIRE_TAG_SERVER_INPUT_ACK) => {
-                if let Ok((contig, bitmap, clock_err, server_tick)) =
+                if let Ok((contig, bitmap, clock_err, server_tick, seq)) =
                     decode_server_input_ack_body(body)
                 {
-                    self.apply_server_input_ack(contig, bitmap, clock_err, server_tick, now);
+                    self.apply_server_input_ack(contig, bitmap, clock_err, server_tick, seq, now);
                 }
             }
             (Lane::UnreliableFast, WIRE_TAG_STATE_BATCH_WITH_INPUT_ACK) => {
@@ -1353,13 +1445,13 @@ impl<D: TransportDriver> ClientRoom<D> {
                 // Validate both frames before advancing the input or clock frontier.
                 if let Some((ack, batch)) = body.split_at_checked(SERVER_INPUT_ACK_BYTES - 1)
                     && let Some(&WIRE_TAG_STATE_BATCH_COMPACT) = batch.first()
-                    && let Ok((contig, bitmap, clock_err, server_tick)) =
+                    && let Ok((contig, bitmap, clock_err, server_tick, seq)) =
                         decode_server_input_ack_body(ack)
                     && self
                         .handle_state_batch_datagram(now, batch, out_events)
                         .is_ok()
                 {
-                    self.apply_server_input_ack(contig, bitmap, clock_err, server_tick, now);
+                    self.apply_server_input_ack(contig, bitmap, clock_err, server_tick, seq, now);
                 }
             }
             (Lane::UnreliableFast, WIRE_TAG_CLOCK_PONG) => {
@@ -1368,10 +1460,13 @@ impl<D: TransportDriver> ClientRoom<D> {
                 }
                 let mut reader = reelback_wire::ByteReader::new(body);
                 if let (Ok(sent_us), Ok(raw_tick)) = (reader.read_u64_le(), reader.read_u64_le()) {
+                    if sent_us > now.as_micros() {
+                        return;
+                    }
                     let rtt_us = now.saturating_sub(Timestamp::from_micros(sent_us));
                     self.rtt.observe(rtt_us);
                     let server_tick = CompletedTick(raw_tick);
-                    self.observe_server(server_tick, now, PacingSource::TimelineEstimate);
+                    self.observe_server(server_tick, now);
                     out_events(ClientEventRef::ClockPongReceived {
                         rtt_us,
                         server_tick,
@@ -1448,7 +1543,9 @@ impl<D: TransportDriver> ClientRoom<D> {
             &mut sink,
         );
         let (header, applied_mask) = decoded?;
-        self.observe_server(header.tick, now, PacingSource::TimelineEstimate);
+        self.observe_server(header.tick, now);
+        // Timers and outbound ACK timestamps use dispatch time, even on delayed polls.
+        let now = self.frame_time;
         let initial_delay = self.initial_resync_retry_us();
         for idx in 0..self.missing_baselines_scratch.len() {
             if let Some(&key) = self.missing_baselines_scratch.get(idx)
@@ -1485,32 +1582,20 @@ impl<D: TransportDriver> ClientRoom<D> {
         bitmap: u64,
         clock_err: i16,
         server_tick: CompletedTick,
+        feedback_seq: u64,
         now: Timestamp,
     ) {
-        // Reject out-of-order Lane 0 InputAck regression so `last_input_ack` and
-        // `last_clock_error_milli` never move backward on reordered datagrams.
-        let accept_clock = match self.last_input_ack {
-            Some((prev_contig, prev_bitmap)) => {
-                if contig < prev_contig {
-                    false
-                } else if contig == prev_contig {
-                    let merged = prev_bitmap | bitmap;
-                    let advanced = merged != prev_bitmap;
-                    self.last_input_ack = Some((contig, merged));
-                    advanced
-                } else {
-                    self.last_input_ack = Some((contig, bitmap));
-                    true
-                }
-            }
-            None => {
-                self.last_input_ack = Some((contig, bitmap));
-                true
-            }
-        };
-        if accept_clock {
+        self.observe_server(server_tick, now);
+        if feedback_seq > self.ack_feedback_seq {
+            self.ack_feedback_seq = feedback_seq;
             self.last_clock_error_milli = Some(clock_err);
-            self.observe_server(server_tick, now, PacingSource::ServerInputAck);
+        }
+        match self.last_input_ack {
+            Some((old, _)) if old > contig => {}
+            Some((old, bits)) if old == contig => {
+                self.last_input_ack = Some((contig, bits | bitmap))
+            }
+            _ => self.last_input_ack = Some((contig, bitmap)),
         }
         let (eff_contig, eff_bitmap) = self.last_input_ack.unwrap_or((contig, bitmap));
         if eff_contig >= self.evicted_unacked_through {

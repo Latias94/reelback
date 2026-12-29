@@ -1720,7 +1720,7 @@ fn audit_p1_schema_mismatch_same_poll_freeze_and_stationary_resync_retry() {
     let mut bad_ig = vec![WIRE_TAG_CLIENT_IN_GAME];
     bad_ig.extend_from_slice(&[0xEE; 32]);
     let mut good_ig = vec![WIRE_TAG_CLIENT_IN_GAME];
-    good_ig.extend_from_slice(&schemas.fingerprint().0);
+    good_ig.extend_from_slice(&reelback_core::room::readiness_fingerprint(&schemas));
     let mut inp = vec![WIRE_TAG_CLIENT_INPUT_BUNDLE, 1];
     inp.extend_from_slice(&1u64.to_le_bytes());
     inp.extend_from_slice(&2u16.to_le_bytes());
@@ -2202,14 +2202,14 @@ impl TransportDriver for ScriptedRoomDriver {
 #[test]
 fn server_room_poll_flushes_ack_rejects_server_peer_id_and_fails_closed_on_fatal_ack() {
     let (schemas, _) = make_schema_table();
-    let fp = schemas.fingerprint();
+    let fp = reelback_core::room::readiness_fingerprint(&schemas);
 
     // 1. Flush-gated driver: `ServerRoom::poll` alone MUST flush `WIRE_TAG_SERVER_IN_GAME_ACK`
     //    and `WIRE_TAG_CLOCK_PONG` without needing `broadcast_tick`, AND reject `PeerId::SERVER`.
     let s1 = SessionId::new(1, 1);
     let s_bad = SessionId::new(2, 1);
     let mut in_game_msg = vec![WIRE_TAG_CLIENT_IN_GAME];
-    in_game_msg.extend_from_slice(&fp.0);
+    in_game_msg.extend_from_slice(&fp);
     let mut ping_msg = vec![WIRE_TAG_CLOCK_PING];
     ping_msg.extend_from_slice(&1234u64.to_le_bytes());
 
@@ -2312,7 +2312,7 @@ fn server_room_poll_flushes_ack_rejects_server_peer_id_and_fails_closed_on_fatal
             .borrow()
             .iter()
             .any(|(_, m)| m.lane == Lane::ReliableOrdered
-                && m.payload == [WIRE_TAG_SERVER_IN_GAME_ACK, 2])
+                && m.payload == [WIRE_TAG_SERVER_IN_GAME_ACK, 2, 2, 32])
     );
     assert!(
         shared_flushed
@@ -2391,7 +2391,7 @@ fn client_room_hardens_early_bulk_app_msg_unsolicited_ack_mtu_pause_and_scope_ac
             session: sid,
             lane: Lane::ReliableOrdered,
             received_at: Timestamp::from_millis(1),
-            payload: vec![WIRE_TAG_SERVER_IN_GAME_ACK, 2],
+            payload: vec![WIRE_TAG_SERVER_IN_GAME_ACK, 2, 2, 32],
         }));
 
     let mut client = ClientRoom::new(drv, schemas, ClientRoomConfig::default());
@@ -2434,7 +2434,7 @@ fn client_room_hardens_early_bulk_app_msg_unsolicited_ack_mtu_pause_and_scope_ac
             session: sid,
             lane: Lane::ReliableOrdered,
             received_at: Timestamp::from_millis(3),
-            payload: vec![WIRE_TAG_SERVER_IN_GAME_ACK, 2],
+            payload: vec![WIRE_TAG_SERVER_IN_GAME_ACK, 2, 2, 32],
         }));
     c_evs.clear();
     let _ = client.poll(Timestamp::from_millis(3), PollBudget::default(), &mut c_evs);
@@ -2973,7 +2973,7 @@ fn mode_b_redundant_input_bundle_recovers_dropped_frames_dedups_and_drives_clock
             session: sid,
             lane: Lane::ReliableOrdered,
             received_at: t0,
-            payload: vec![WIRE_TAG_SERVER_IN_GAME_ACK, 2],
+            payload: vec![WIRE_TAG_SERVER_IN_GAME_ACK, 2, 2, 32],
         }));
     let _ = ws_client.poll(t0, PollBudget::default(), &mut c_evs);
     ws_client.driver_mut().staged_outbound.clear();
@@ -3145,7 +3145,7 @@ fn lifecycle_burst_coalesces_blocked_acks_and_fences_old_lane_zero() {
     client.signal_in_game().unwrap();
     client.driver_mut().inbound.push_back(inbound(
         Lane::ReliableOrdered,
-        vec![WIRE_TAG_SERVER_IN_GAME_ACK, 2],
+        vec![WIRE_TAG_SERVER_IN_GAME_ACK, 2, 2, 32],
     ));
     poll(&mut client);
     client.driver_mut().flushed_outbound.clear();

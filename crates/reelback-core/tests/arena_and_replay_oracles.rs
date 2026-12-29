@@ -729,7 +729,7 @@ fn queued_bundles_and_acks_cannot_cross_an_arena_epoch() {
             .filter(|e| matches!(
                 e,
                 ArenaRoomEvent::RemoteInputReceived {
-                    player_idx: 0,
+                    player_slot: PlayerSlot(0),
                     frame: BeforeFrame(0),
                     ..
                 }
@@ -1975,7 +1975,7 @@ fn mtu_shrink_requires_resync_for_a_lost_body_or_unanswered_probes() {
         }
         assert_eq!(
             arena.advance_local_frame(&mut world, Run(1), Timestamp::from_millis(300)),
-            Err(ArenaRoomError::NeedsResync(ResyncReason::InputGap))
+            Err(ArenaRoomError::NeedsResync(ResyncReason::MtuExceeded))
         );
     }
 }

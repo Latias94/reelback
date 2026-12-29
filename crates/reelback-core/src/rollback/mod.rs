@@ -49,6 +49,24 @@ pub enum PlayerDisposition<I> {
         replacement: ReplacementInput<I>,
     },
 }
+/// Agreed membership accompanying a portable checkpoint.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionMembership<I> {
+    /// First frame after the settled prefix.
+    pub frame: BeforeFrame,
+    /// Matching checksum basis and prefix.
+    pub anchor: CheckpointAnchor,
+    /// Every player, in slot order.
+    pub slots: Vec<MembershipSlot<I>>,
+}
+/// Coordinator decision and exact replacement for one slot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MembershipSlot<I> {
+    /// Membership decision.
+    pub disposition: PlayerDisposition<I>,
+    /// Present only for resolved repeat policies.
+    pub repeat_value: Option<I>,
+}
 /// Outcome of a coordinator retirement command.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RetireOutcome {
@@ -68,6 +86,8 @@ pub enum PlayerDispositionError {
     AlreadyRetired,
     /// Frame precedes the checkpoint or belongs to the committed prefix.
     Committed,
+    /// Predecessor unavailable. Supply a fixed value or explicit default.
+    MissingPredecessor,
     /// No runnable timeline.
     InvalidSession,
 }
@@ -87,6 +107,8 @@ pub enum ResyncReason {
     SnapshotUnreachable,
     /// Required input history is unavailable.
     InputGap,
+    /// A frozen input still exceeds the link budget after probing.
+    MtuExceeded,
 }
 /// Lifecycle state of a [`DeterministicSession`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -169,6 +191,10 @@ pub enum RollbackAbortReason<E> {
         /// Corrected tick.
         tick: CompletedTick,
     },
+    /// Checkpoint would make an unresolved retirement predecessor immutable.
+    MissingPredecessor,
+    /// Membership conflicts with the checkpoint, player layout or irrevocable decisions.
+    InvalidMembership,
     /// Attempted to install an older checkpoint on the same [`ChecksumBasis`] epoch behind `committed + 1`.
     StaleCheckpointRewind {
         /// Currently committed irreversible tick.

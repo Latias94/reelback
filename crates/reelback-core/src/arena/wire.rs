@@ -182,7 +182,6 @@ pub(super) struct DigestPacket {
 /// this peer, so clocks need no shared origin and periodic sends do not inflate RTT.
 pub(super) struct ClockPacket {
     pub current_frame: BeforeFrame,
-    pub input_delay: u8,
     pub seq: u32,
     pub sent_at_us: u64,
     pub echo_seq: u32,
@@ -191,11 +190,10 @@ pub(super) struct ClockPacket {
 }
 impl ClockPacket {
     pub fn encode(&self, sender: u8, epoch: u32) -> Vec<u8> {
-        let mut bytes = Vec::with_capacity(43);
+        let mut bytes = Vec::with_capacity(42);
         bytes.extend_from_slice(&[WIRE_TAG_ARENA_CLOCK_SYNC, sender]);
         bytes.extend_from_slice(&epoch.to_le_bytes());
         bytes.extend_from_slice(&self.current_frame.get().to_le_bytes());
-        bytes.push(self.input_delay);
         bytes.extend_from_slice(&self.seq.to_le_bytes());
         bytes.extend_from_slice(&self.sent_at_us.to_le_bytes());
         bytes.extend_from_slice(&self.echo_seq.to_le_bytes());
@@ -227,7 +225,6 @@ pub(super) fn decode_packet(packet: &[u8], player: usize) -> Result<Inbound<'_>,
             r.read_u32_le()?,
             ClockPacket {
                 current_frame: BeforeFrame(r.read_u64_le()?),
-                input_delay: r.read_u8()?,
                 seq: r.read_u32_le()?,
                 sent_at_us: r.read_u64_le()?,
                 echo_seq: r.read_u32_le()?,

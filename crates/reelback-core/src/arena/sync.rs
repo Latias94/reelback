@@ -13,7 +13,8 @@ pub struct ArenaRoomConfig {
     pub tick_duration_us: NonZeroU64,
     /// Frame advantage controller limits.
     pub clock: ClockDilationConfig,
-    /// Slow input-delay policy for host-supplied pressure windows.
+    /// Slow input-delay policy for host-supplied pressure windows. The live
+    /// session determines the starting delay and enforces its own hard ceiling.
     pub delay: InputDelayConfig,
     /// Minimum time between outgoing samples per peer.
     pub clock_sync_interval_us: u64,
@@ -39,6 +40,20 @@ impl Default for ArenaRoomConfig {
             divergence_threshold_ticks: 10,
             max_wait_ticks: 2,
         }
+    }
+}
+impl ArenaRoomConfig {
+    /// Validate the controller settings and link sampling bounds.
+    pub fn validate(&self) -> Result<(), crate::SessionConfigError> {
+        self.clock.validate()?;
+        self.delay.validate()?;
+        if self.clock_sync_interval_us == 0
+            || self.stale_sample_timeout_us < self.clock_sync_interval_us
+            || self.divergence_threshold_ticks < self.stall_threshold_ticks
+        {
+            return Err(crate::SessionConfigError::InvalidPresetConstraint);
+        }
+        Ok(())
     }
 }
 impl From<u8> for ArenaRoomConfig {
@@ -78,6 +93,7 @@ impl Default for ArenaPacing {
     }
 }
 const WINDOW: usize = 30;
+const MAX_IN_FLIGHT: usize = 64;
 /// Bounded sliding sum of paired local and remote observations for one connection.
 #[derive(Default)]
 pub struct PeerTimeSync {
@@ -88,7 +104,9 @@ pub struct PeerTimeSync {
     last_adv: i32,
     samples: VecDeque<(Timestamp, i64)>,
     sum: i64,
-    pub(super) fresh: bool,
+    pub(super) obs_seq: u64,
+    pub(super) fed_seq: u64,
+    paired_at: Option<Timestamp>,
     last_send: Timestamp,
 }
 impl PeerTimeSync {
@@ -101,6 +119,18 @@ impl PeerTimeSync {
     /// Smoothed round trip after subtracting time spent waiting for a peer's next send.
     pub fn rtt(&self) -> &RttEstimator {
         &self.rtt
+    }
+    /// Clear simulation-dependent estimates while retaining the connection's echo history.
+    pub fn reset_timeline_samples(&mut self) {
+        self.samples.clear();
+        self.sum = 0;
+        self.last_adv = 0;
+        self.paired_at = None;
+        self.fed_seq = self.obs_seq;
+    }
+    /// Generation of the most recent paired frame observation.
+    pub const fn observation_sequence(&self) -> u64 {
+        self.obs_seq
     }
     fn pop(&mut self) {
         if let Some((_, delta)) = self.samples.pop_front() {
@@ -115,9 +145,11 @@ impl PeerTimeSync {
         {
             self.pop();
         }
-        if self.samples.is_empty() {
-            self.fresh = false;
-            self.last_adv = 0;
+        if self
+            .paired_at
+            .is_some_and(|at| now.saturating_sub(at) > timeout)
+        {
+            self.reset_timeline_samples();
         }
     }
     pub(super) fn estimate(&self, now: Timestamp) -> Option<(i32, u64)> {
@@ -132,7 +164,6 @@ impl PeerTimeSync {
         now: Timestamp,
         config: &ArenaRoomConfig,
         current_frame: BeforeFrame,
-        input_delay: u8,
     ) -> Option<ClockPacket> {
         if now.saturating_sub(self.last_send) < config.clock_sync_interval_us.max(1) {
             return None;
@@ -151,7 +182,6 @@ impl PeerTimeSync {
             });
         Some(ClockPacket {
             current_frame,
-            input_delay,
             seq: self.seq,
             sent_at_us: now.as_micros(),
             echo_seq,
@@ -160,7 +190,7 @@ impl PeerTimeSync {
         })
     }
     pub(super) fn sent(&mut self) {
-        if self.sent.len() >= WINDOW {
+        if self.sent.len() >= MAX_IN_FLIGHT {
             self.sent.pop_front();
         }
         self.sent.push_back((self.seq, self.last_send));
@@ -179,6 +209,7 @@ impl PeerTimeSync {
         {
             return;
         }
+        let now = self.received.map_or(now, |(_, _, at)| at.max(now));
         self.expire(now, config.stale_sample_timeout_us);
         self.received = Some((packet.seq, Timestamp(packet.sent_at_us), now));
         if let Some(index) = self.sent.iter().position(|&(seq, sent)| {
@@ -189,18 +220,23 @@ impl PeerTimeSync {
         }) {
             self.sent.drain(..=index);
             self.rtt.observe(now.as_micros() - packet.echo_ts_us);
+            self.paired_at = Some(now);
         }
         let transit = i128::from(self.rtt.srtt_us().unwrap_or_default() / 2) * 1000
             / i128::from(config.tick_duration_us.get());
         let delta =
             (i128::from(local.get()) - i128::from(packet.current_frame.get())) * 1000 - transit;
         self.last_adv = delta.clamp(i128::from(i32::MIN), i128::from(i32::MAX)) as i32;
+        // A one-way announcement cannot establish relative advantage.
+        if self.paired_at.is_none() || packet.echo_seq == 0 {
+            return;
+        }
         if self.samples.len() >= WINDOW {
             self.pop();
         }
         let difference = i64::from(self.last_adv) - i64::from(packet.observed_remote_adv_milli);
         self.samples.push_back((now, difference));
         self.sum += difference;
-        self.fresh = true;
+        self.obs_seq = self.obs_seq.saturating_add(1);
     }
 }
