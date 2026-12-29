@@ -287,7 +287,7 @@ struct Sender {
 }
 
 /// Rolling history of the last 128 actual attempts, including native reliable loss.
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Copy, Default)]
 struct LossWindow {
     lost: u128,
     samples: u32,
@@ -346,9 +346,13 @@ struct LinkState {
     duplicate_messages: usize,
     duplicate_bytes: usize,
     ordered_tail_at: Timestamp,
+    gameplay_tail_at: Timestamp,
     lost_tracker: LostRunTracker,
     tx_bytes: u64,
     rx_bytes: u64,
+    acked_window_start: Timestamp,
+    acked_window_bytes: u64,
+    acked_prev_bps: Option<u64>,
     application_drops: u64,
     in_flight_messages: [usize; Lane::COUNT],
     in_flight_bytes: [usize; Lane::COUNT],
@@ -372,9 +376,13 @@ impl LinkState {
             duplicate_messages: 0,
             duplicate_bytes: 0,
             ordered_tail_at: Timestamp::ZERO,
+            gameplay_tail_at: Timestamp::ZERO,
             lost_tracker: LostRunTracker::new(),
             tx_bytes: 0,
             rx_bytes: 0,
+            acked_window_start: Timestamp::ZERO,
+            acked_window_bytes: 0,
+            acked_prev_bps: None,
             application_drops: 0,
             in_flight_messages: [0; Lane::COUNT],
             in_flight_bytes: [0; Lane::COUNT],
@@ -382,6 +390,42 @@ impl LinkState {
             pending_bytes: [0; Lane::COUNT],
             pending_outbound: Vec::new(),
         }
+    }
+
+    fn record_acked_bytes(&mut self, now: Timestamp, bytes: usize) {
+        let elapsed = now.saturating_sub(self.acked_window_start);
+        if elapsed >= 1_000_000 {
+            if elapsed < 2_000_000 && self.acked_window_bytes > 0 {
+                self.acked_prev_bps = Some(
+                    ((u128::from(self.acked_window_bytes) * 8 * 1_000_000) / u128::from(elapsed))
+                        .min(u128::from(u64::MAX)) as u64,
+                );
+            } else {
+                self.acked_prev_bps = Some(0);
+            }
+            self.acked_window_start = now;
+            self.acked_window_bytes = bytes as u64;
+        } else {
+            self.acked_window_bytes = self.acked_window_bytes.saturating_add(bytes as u64);
+        }
+    }
+
+    fn acked_bandwidth_bps(&self, now: Timestamp) -> Option<u64> {
+        let elapsed = now.saturating_sub(self.acked_window_start);
+        if self.acked_window_bytes == 0 && self.acked_prev_bps.is_none() {
+            return None;
+        }
+        if elapsed >= 2_000_000 {
+            return Some(0);
+        }
+        if self.acked_window_bytes > 0 && elapsed > 0 {
+            let cur = ((u128::from(self.acked_window_bytes) * 8 * 1_000_000)
+                / u128::from(elapsed.max(100_000)))
+            .min(u128::from(u64::MAX)) as u64;
+            return Some(self.acked_prev_bps.map_or(cur, |prev| (prev + cur) / 2));
+        }
+        self.acked_prev_bps
+            .or_else(|| Some(self.acked_window_bytes.saturating_mul(8)))
     }
 
     fn total_queued_bytes(&self) -> usize {
@@ -532,6 +576,7 @@ impl SimWorld {
         let Some(sender) = ev.sender else {
             return;
         };
+        let now = self.now;
         let Some(ep) = self.endpoint_mut(sender.endpoint) else {
             return;
         };
@@ -545,6 +590,9 @@ impl SimWorld {
                 }
                 if let Some(bytes) = link.in_flight_bytes.get_mut(lane.index()) {
                     *bytes = bytes.saturating_sub(ev.payload_bytes);
+                }
+                if ev.payload_bytes > 0 {
+                    link.record_acked_bytes(now, ev.payload_bytes);
                 }
             }
             Charge::Duplicate => {
@@ -981,7 +1029,7 @@ impl TransportDriver for SimDriver {
             link.application_drops = link.application_drops.saturating_add(1);
             return Ok(());
         }
-        let queued = link.total_queued_bytes();
+        let mut queued = link.total_queued_bytes();
         // WebSocket / TCP ReliableFallback backpressure: drop ONLY replaceable snapshots!
         if link.profile.reliable_fallback_mode
             && message.is_replaceable()
@@ -991,11 +1039,46 @@ impl TransportDriver for SimDriver {
             return Ok(());
         }
 
+        // Latest-wins shedding under queue saturation: evict older pending UnreliableLatest
+        // snapshots before rejecting UnreliableFast or reliable messages; shed incoming snapshot
+        // if non-replaceable traffic alone fills the queue.
+        if link.profile.bandwidth_bytes_per_sec != Some(0) {
+            let needs_room = |link: &LinkState, queued: usize| {
+                link.pending_outbound.len() + link.in_flight_messages.iter().sum::<usize>()
+                    >= MAX_QUEUED_MESSAGES
+                    || actual > link.profile.max_send_queue_bytes.saturating_sub(queued)
+            };
+            while needs_room(link, queued) {
+                let Some(pos) = link
+                    .pending_outbound
+                    .iter()
+                    .position(|m| m.is_replaceable())
+                else {
+                    break;
+                };
+                let dropped = link.pending_outbound.remove(pos);
+                let dlen = dropped.payload.len();
+                let dlane = dropped.lane.index();
+                if let Some(c) = link.pending_messages.get_mut(dlane) {
+                    *c = c.saturating_sub(1);
+                }
+                if let Some(b) = link.pending_bytes.get_mut(dlane) {
+                    *b = b.saturating_sub(dlen);
+                }
+                link.application_drops = link.application_drops.saturating_add(1);
+                queued = link.total_queued_bytes();
+            }
+        }
+
         if link.profile.bandwidth_bytes_per_sec == Some(0)
             || link.pending_outbound.len() + link.in_flight_messages.iter().sum::<usize>()
                 >= MAX_QUEUED_MESSAGES
             || actual > link.profile.max_send_queue_bytes.saturating_sub(queued)
         {
+            if message.is_replaceable() && link.profile.bandwidth_bytes_per_sec != Some(0) {
+                link.application_drops = link.application_drops.saturating_add(1);
+                return Ok(());
+            }
             return Err(RejectedMessage {
                 message,
                 error: SendError::WouldBlock,
@@ -1062,8 +1145,13 @@ impl TransportDriver for SimDriver {
             tx_bytes: link.tx_bytes,
             rx_bytes: link.rx_bytes,
             application_drops: link.application_drops,
+            estimated_bandwidth_bps: link
+                .profile
+                .bandwidth_bytes_per_sec
+                .map(|b| b.saturating_mul(8)),
+            acked_bandwidth_bps: link.acked_bandwidth_bps(now),
+            queue_delay_us: Some(link.bandwidth_free_at.saturating_sub(now)),
             lanes,
-            ..TransportTelemetry::default()
         })
     }
 
@@ -1118,9 +1206,12 @@ impl TransportDriver for SimDriver {
                     );
                 }
                 let mut at = depart.saturating_add_micros(delay);
-                if link.profile.reliable_fallback_mode || msg.lane.is_ordered() {
+                if link.profile.reliable_fallback_mode || msg.lane == Lane::ReliableOrdered {
                     at = at.max(link.ordered_tail_at);
                     link.ordered_tail_at = at;
+                } else if msg.lane == Lane::ReliableOrderedGameplay {
+                    at = at.max(link.gameplay_tail_at);
+                    link.gameplay_tail_at = at;
                 }
                 if let Some(count) = link.in_flight_messages.get_mut(msg.lane.index()) {
                     *count += 1;
@@ -1209,6 +1300,7 @@ impl SimDriver {
                 } else {
                     now.saturating_add_micros(link.profile.one_way_latency_us)
                         .max(link.ordered_tail_at)
+                        .max(link.gameplay_tail_at)
                 },
             )
         };
@@ -1327,5 +1419,195 @@ impl LostRunTracker {
             run += 1;
         }
         run
+    }
+}
+
+#[derive(Debug, Clone)]
+struct QueuedPacket {
+    deliver_at: Timestamp,
+    seq: u64,
+    payload: Vec<u8>,
+}
+
+/// Deterministic `#![no_std]` raw-datagram network conditioner reusing [`LinkProfile`] and
+/// [`SplitMix64`].
+///
+/// Designed for testing Sans-IO raw-datagram transports (`reelback-udp`, `reelback-webrtc`) under
+/// reproducible latency, jitter, Gilbert-Elliott burst loss, bandwidth serialization, reordering,
+/// duplication, and MTU ceilings.
+#[derive(Debug, Clone)]
+pub struct SimPacketLink {
+    rng: SplitMix64,
+    profile: LinkProfile,
+    in_burst_loss: bool,
+    bandwidth_free_at: Timestamp,
+    serialization_remainder: u128,
+    next_seq: u64,
+    dropped: u64,
+    loss: LossWindow,
+    in_flight: Vec<QueuedPacket>,
+}
+
+impl SimPacketLink {
+    /// Creates a deterministic raw-datagram link seeded by `seed`.
+    #[must_use]
+    pub const fn new(seed: u64, profile: LinkProfile) -> Self {
+        Self {
+            rng: SplitMix64::new(seed),
+            profile,
+            in_burst_loss: false,
+            bandwidth_free_at: Timestamp::ZERO,
+            serialization_remainder: 0,
+            next_seq: 1,
+            dropped: 0,
+            loss: LossWindow {
+                lost: 0,
+                samples: 0,
+            },
+            in_flight: Vec::new(),
+        }
+    }
+
+    /// Returns the currently active [`LinkProfile`].
+    #[inline]
+    #[must_use]
+    pub const fn profile(&self) -> LinkProfile {
+        self.profile
+    }
+
+    /// Replaces the active impairment profile mid-simulation.
+    pub fn set_profile(&mut self, profile: LinkProfile) {
+        if profile.bandwidth_bytes_per_sec != self.profile.bandwidth_bytes_per_sec {
+            self.serialization_remainder = 0;
+        }
+        self.profile = profile;
+    }
+
+    /// Submits one raw datagram at `now`, returning `true` if queued for delivery or `false` if
+    /// dropped by MTU, zero bandwidth, queue limit, or simulated packet loss.
+    pub fn send(&mut self, datagram: Vec<u8>, now: Timestamp) -> bool {
+        let len = datagram.len();
+        if self.profile.bandwidth_bytes_per_sec == Some(0)
+            || (self.profile.max_unreliable_payload > 0
+                && len > self.profile.max_unreliable_payload)
+            || self.in_flight.len() >= MAX_QUEUED_MESSAGES
+        {
+            self.dropped = self.dropped.saturating_add(1);
+            self.loss.record(true);
+            return false;
+        }
+        if self.bandwidth_free_at < now {
+            self.bandwidth_free_at = now;
+            self.serialization_remainder = 0;
+        }
+        if let Some(rate) = self
+            .profile
+            .bandwidth_bytes_per_sec
+            .and_then(core::num::NonZeroU64::new)
+        {
+            let numerator = (len as u128) * 1_000_000 + self.serialization_remainder;
+            let rate_u128 = u128::from(rate.get());
+            self.serialization_remainder = numerator % rate_u128;
+            let micros = (numerator / rate_u128).min(u128::from(u64::MAX)) as u64;
+            self.bandwidth_free_at = self.bandwidth_free_at.saturating_add_micros(micros);
+        }
+        let depart = self.bandwidth_free_at;
+
+        if self.in_burst_loss {
+            if self.rng.chance_ppm(self.profile.burst_exit_ppm) {
+                self.in_burst_loss = false;
+            }
+        } else if self.rng.chance_ppm(self.profile.burst_enter_ppm) {
+            self.in_burst_loss = true;
+        }
+        let lost = if self.in_burst_loss {
+            self.rng.chance_ppm(self.profile.burst_loss_ppm)
+        } else {
+            self.rng.chance_ppm(self.profile.random_loss_ppm)
+        };
+        self.loss.record(lost);
+        if lost {
+            self.dropped = self.dropped.saturating_add(1);
+            return false;
+        }
+
+        let j = self.profile.jitter_us;
+        let mut delay = if j == 0 {
+            self.profile.one_way_latency_us
+        } else {
+            let offset = self.rng.range_inclusive(j.saturating_mul(2));
+            self.profile
+                .one_way_latency_us
+                .saturating_add(offset)
+                .saturating_sub(j)
+        };
+        if self.rng.chance_ppm(self.profile.reorder_ppm) {
+            delay = delay.saturating_add(self.profile.reorder_extra_delay_us);
+        }
+        let deliver_at = depart.saturating_add_micros(delay);
+        let duplicate = self.rng.chance_ppm(self.profile.duplicate_ppm)
+            && self.in_flight.len() + 1 < MAX_QUEUED_MESSAGES;
+        if duplicate {
+            let dup_seq = self.next_seq;
+            self.next_seq = self.next_seq.wrapping_add(1);
+            self.in_flight.push(QueuedPacket {
+                deliver_at: deliver_at.saturating_add_micros(1_000),
+                seq: dup_seq,
+                payload: datagram.clone(),
+            });
+        }
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.wrapping_add(1);
+        self.in_flight.push(QueuedPacket {
+            deliver_at,
+            seq,
+            payload: datagram,
+        });
+        true
+    }
+
+    /// Drains all datagrams whose delivery time is `<= now` in deterministic `(deliver_at, seq)`
+    /// order into `out`, returning the number of delivered datagrams.
+    pub fn poll_delivered(&mut self, now: Timestamp, out: &mut Vec<Vec<u8>>) -> usize {
+        let mut due = Vec::new();
+        let mut i = 0;
+        while let Some(pkt) = self.in_flight.get(i) {
+            if pkt.deliver_at <= now {
+                due.push(self.in_flight.swap_remove(i));
+            } else {
+                i += 1;
+            }
+        }
+        due.sort_unstable_by_key(|p| (p.deliver_at, p.seq));
+        let count = due.len();
+        out.extend(due.into_iter().map(|p| p.payload));
+        count
+    }
+
+    /// Earliest scheduled delivery timestamp among currently in-flight datagrams.
+    #[must_use]
+    pub fn next_delivery_time(&self) -> Option<Timestamp> {
+        self.in_flight.iter().map(|p| p.deliver_at).min()
+    }
+
+    /// Number of datagrams currently in flight.
+    #[inline]
+    #[must_use]
+    pub fn in_flight_count(&self) -> usize {
+        self.in_flight.len()
+    }
+
+    /// Cumulative datagrams dropped by loss, MTU, or queue bounds.
+    #[inline]
+    #[must_use]
+    pub const fn dropped_count(&self) -> u64 {
+        self.dropped
+    }
+
+    /// Observed packet loss rate in parts-per-million across the rolling 128-packet window.
+    #[inline]
+    #[must_use]
+    pub fn loss_ppm(&self) -> Option<u32> {
+        self.loss.ppm()
     }
 }

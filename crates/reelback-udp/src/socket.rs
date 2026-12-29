@@ -9,13 +9,14 @@ use std::net::{SocketAddr, ToSocketAddrs, UdpSocket};
 use zeroize::Zeroizing;
 
 use reelback_core::{
-    AuthHook, DisconnectReason, OutboundMessage, PayloadLimits, PollBudget, PollOutcome,
-    RejectedMessage, SessionId, Timestamp, TransportCapabilities, TransportDriver, TransportEvent,
-    TransportTelemetry,
+    AuthHook, ClientTransport, ClientTransportEvent, DisconnectReason, OutboundMessage,
+    PayloadLimits, PeerId, PendingAuthId, PendingAuthRequest, PollBudget, PollOutcome,
+    RejectedMessage, ServerTransport, SessionId, Timestamp, TransportCapabilities, TransportDriver,
+    TransportEvent, TransportTelemetry,
 };
 
 use crate::crypto::{UdpPsk, UdpPublicKey, UdpServerKeypair};
-use crate::endpoint::{UdpClientCore, UdpConfig, UdpServerCore};
+use crate::endpoint::{DeferredAuthHook, UdpClientCore, UdpConfig, UdpServerCore};
 use crate::wire::UdpPeerAddr;
 
 pub(crate) const MAX_OUTBOUND_DATAGRAMS: usize = 1024;
@@ -103,6 +104,25 @@ pub struct UdpSocketBridge<C> {
 pub type UdpServerDriver<A> = UdpSocketBridge<UdpServerCore<A>>;
 /// Authenticated UDP client socket.
 pub type UdpClientDriver = UdpSocketBridge<UdpClientCore>;
+impl UdpServerDriver<DeferredAuthHook> {
+    /// Binds a non-blocking UDP socket using non-blocking 2-phase deferred authentication
+    /// ([`ServerTransport::poll_auth_requests`] / [`ServerTransport::complete_auth`]).
+    pub fn bind_deferred_auth<S: ToSocketAddrs>(
+        bind_addr: S,
+        server_keypair: UdpServerKeypair,
+        psk: UdpPsk,
+        config: UdpConfig,
+        now: Timestamp,
+    ) -> io::Result<Self> {
+        let socket = UdpSocket::bind(bind_addr)?;
+        socket.set_nonblocking(true)?;
+        let cookie_seed = os_random_bytes::<32>()?;
+        let rx_cap = config.max_wire_data_bytes().max(2048);
+        let core = UdpServerCore::new_deferred_auth(server_keypair, psk, *cookie_seed, config, now);
+        Ok(Self::mount(socket, core, rx_cap))
+    }
+}
+
 impl<A: AuthHook> UdpServerDriver<A> {
     /// Binds a non-blocking UDP socket on `bind_addr` using `server_keypair` and OS CSPRNG
     /// entropy for stateless cookies and ephemeral session keys.
@@ -259,7 +279,11 @@ impl<C: UdpEndpoint> TransportDriver for UdpSocketBridge<C> {
         let rx_saturated = self.pump_socket_rx(now);
         let mut outcome = self.core.poll(now, events, budget);
         self.pump_socket_tx();
-        schedule_retry(self.core.has_pending_outbound(), now, &mut outcome);
+        schedule_retry(
+            sealed::Sealed::has_pending_outbound(&self.core),
+            now,
+            &mut outcome,
+        );
         if rx_saturated {
             outcome.merge(PollOutcome {
                 next_wakeup: Some(now),
@@ -301,6 +325,81 @@ impl<C: UdpEndpoint> TransportDriver for UdpSocketBridge<C> {
 
     fn disconnect(&mut self, session: SessionId, reason: DisconnectReason) {
         self.core.disconnect(session, reason);
+        self.pump_socket_tx();
+    }
+}
+
+impl<A: AuthHook> ServerTransport for UdpServerDriver<A> {
+    fn peer_id(&self, session: SessionId) -> Option<PeerId> {
+        self.core.peer_id(session)
+    }
+
+    fn active_session_count(&self) -> usize {
+        self.core.active_session_count()
+    }
+
+    fn poll_auth_requests(&mut self, out: &mut Vec<PendingAuthRequest>) {
+        self.core.poll_auth_requests(out);
+    }
+
+    fn complete_auth(&mut self, id: PendingAuthId, result: Result<PeerId, u16>) {
+        self.core.complete_auth(id, result);
+        self.pump_socket_tx();
+    }
+}
+
+impl ClientTransport for UdpClientDriver {
+    fn poll_client(
+        &mut self,
+        now: Timestamp,
+        events: &mut Vec<ClientTransportEvent>,
+        budget: PollBudget,
+    ) -> PollOutcome {
+        self.pump_socket_tx();
+        let rx_saturated = self.pump_socket_rx(now);
+        let mut outcome = self.core.poll_client(now, events, budget);
+        self.pump_socket_tx();
+        schedule_retry(
+            sealed::Sealed::has_pending_outbound(&self.core),
+            now,
+            &mut outcome,
+        );
+        if rx_saturated {
+            outcome.merge(PollOutcome {
+                next_wakeup: Some(now),
+                has_pending_work: true,
+                blocked_event_min_bytes: None,
+            });
+        }
+        outcome
+    }
+
+    fn try_send(
+        &mut self,
+        message: OutboundMessage,
+        now: Timestamp,
+    ) -> Result<(), RejectedMessage> {
+        ClientTransport::try_send(&mut self.core, message, now)
+    }
+
+    fn capabilities(&self) -> Option<TransportCapabilities> {
+        ClientTransport::capabilities(&self.core)
+    }
+
+    fn payload_limits(&self) -> Option<PayloadLimits> {
+        ClientTransport::payload_limits(&self.core)
+    }
+
+    fn telemetry(&self, now: Timestamp) -> Option<TransportTelemetry> {
+        ClientTransport::telemetry(&self.core, now)
+    }
+
+    fn flush(&mut self, now: Timestamp) {
+        TransportDriver::flush(self, now);
+    }
+
+    fn disconnect(&mut self, reason: DisconnectReason) {
+        ClientTransport::disconnect(&mut self.core, reason);
         self.pump_socket_tx();
     }
 }

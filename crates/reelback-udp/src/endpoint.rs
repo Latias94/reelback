@@ -290,7 +290,7 @@ mod server;
 #[path = "session.rs"]
 mod session;
 pub use client::UdpClientCore;
-pub use server::UdpServerCore;
+pub use server::{DeferredAuthHook, UdpServerCore};
 use session::{DataPacketOutcome, UdpSessionState, encrypt_small_data_packet};
 #[cfg(all(test, feature = "std", not(target_arch = "wasm32")))]
 mod queue_tests {
