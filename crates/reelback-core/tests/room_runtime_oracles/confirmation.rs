@@ -100,7 +100,12 @@ fn client(budget: DecodeBudget) -> ClientRoom<ScriptedRoomDriver> {
     c.signal_in_game().unwrap();
     c.driver_mut().inbound.push_back(message(
         Lane::ReliableOrdered,
-        vec![WIRE_TAG_SERVER_IN_GAME_ACK, 2, 2, 32],
+        vec![
+            WIRE_TAG_SERVER_IN_GAME_ACK,
+            crate::ROOM_PROTOCOL_VERSION,
+            2,
+            32,
+        ],
     ));
     let _ = c.poll(Timestamp::ZERO, PollBudget::default(), &mut vec![]);
     assert_eq!(c.stage(), PeerStage::InGame);
@@ -181,7 +186,7 @@ fn ordered_epoch_releases_newest_complete_cut_in_part_order_and_rewind_drops_suf
         assert_eq!(m.lane, Lane::UnreliableFast);
         assert!(deliver(&mut c, m).is_empty());
     }
-    assert_eq!(c.confirmation_cut_tracker().pending_len(), 2);
+    assert_eq!(c.cut_assembler().pending_len(), 2);
     let mut bad_epoch = epoch.clone();
     let mut bytes = bad_epoch.payload.into_vec();
     bytes.push(0);
@@ -195,7 +200,8 @@ fn ordered_epoch_releases_newest_complete_cut_in_part_order_and_rewind_drops_suf
         (cut.tick, cut.scope, cut.required_structural_epoch),
         (CompletedTick(2), SCOPE, 1)
     );
-    assert_eq!(c.confirmation_cut_tracker().pending_len(), 0);
+    assert!(c.cut_assembler_mut().confirm_applied(SCOPE, cut.tick));
+    assert_eq!(c.cut_assembler().pending_len(), 0);
     assert_eq!(cut.entries.len(), 3);
     let mut bridge = Bridge::default();
     for e in &cut.entries {
@@ -221,7 +227,7 @@ fn ordered_epoch_releases_newest_complete_cut_in_part_order_and_rewind_drops_suf
     }
     c.rewind_confirmation_cuts(BeforeFrame(2));
     assert_eq!(
-        c.confirmation_cut_tracker().materialized_tick(SCOPE),
+        c.cut_assembler().confirmed_frontier(SCOPE),
         Some(CompletedTick(1))
     );
     assert!(deliver(&mut c, &frames[4]).is_empty());
@@ -320,7 +326,7 @@ fn bad_header_padding_trailing_and_decode_budgets_never_credit_a_part() {
     ] {
         let mut c = client(budget);
         assert!(deliver(&mut c, &frame).is_empty());
-        assert_eq!(c.confirmation_cut_tracker().pending_len(), 0);
+        assert_eq!(c.cut_assembler().pending_len(), 0);
     }
     let mut c = client(DecodeBudget::default());
     for (index, value) in [
@@ -344,7 +350,7 @@ fn bad_header_padding_trailing_and_decode_budgets_never_credit_a_part() {
     bytes.push(0);
     bad.payload = bytes.into();
     assert!(deliver(&mut c, &bad).is_empty());
-    assert_eq!(c.confirmation_cut_tracker().pending_len(), 0);
+    assert_eq!(c.cut_assembler().pending_len(), 0);
     assert_eq!(deliver(&mut c, &frame)[0].entries.len(), 2);
 }
 
@@ -371,12 +377,16 @@ fn evicted_parts_release_payload_budget_and_disconnect_resets_tracking() {
         frame.payload = bytes.into();
         assert!(deliver(&mut c, &frame).is_empty());
     }
-    assert_eq!(c.confirmation_cut_tracker().pending_len(), 32);
+    assert_eq!(c.cut_assembler().pending_len(), 32);
     let mut bytes = frame.payload.into_vec();
     bytes[21] = 1;
     frame.payload = bytes.into();
     assert_eq!(deliver(&mut c, &frame)[0].tick, CompletedTick(1999));
-    assert_eq!(c.confirmation_cut_tracker().pending_len(), 0);
+    assert!(
+        c.cut_assembler_mut()
+            .confirm_applied(SCOPE, CompletedTick(1999))
+    );
+    assert_eq!(c.cut_assembler().pending_len(), 0);
     let mut bytes = frame.payload.into_vec();
     bytes[21] = 0;
     frame.payload = bytes.into();
@@ -386,7 +396,7 @@ fn evicted_parts_release_payload_budget_and_disconnect_resets_tracking() {
         frame.payload = bytes.into();
         assert!(deliver(&mut c, &frame).is_empty());
     }
-    let pending = c.confirmation_cut_tracker().pending_len();
+    let pending = c.cut_assembler().pending_len();
     assert!(pending > 0 && pending < 600);
     // The newest scope must still be admitted after exhausting the global budget.
     let mut bytes = frame.payload.into_vec();
@@ -398,7 +408,7 @@ fn evicted_parts_release_payload_budget_and_disconnect_resets_tracking() {
     frame.payload = bytes.into();
     c.rewind_confirmation_cuts(BeforeFrame(1999));
     assert!(deliver(&mut c, &frame).is_empty());
-    assert_eq!(c.confirmation_cut_tracker().pending_len(), 1);
+    assert_eq!(c.cut_assembler().pending_len(), 1);
     let epoch =
         OutboundMessage::reliable_ordered(vec![WIRE_TAG_SCOPE_EPOCH, 7, 0, 0, 0, 1, 0, 0, 0]);
     assert!(deliver(&mut c, &epoch).is_empty());
@@ -411,8 +421,8 @@ fn evicted_parts_release_payload_budget_and_disconnect_resets_tracking() {
         });
     let _ = c.poll(Timestamp::ZERO, PollBudget::default(), &mut vec![]);
     assert_eq!(c.scope_epochs().epoch(SCOPE), 0);
-    assert_eq!(c.confirmation_cut_tracker().pending_len(), 0);
-    assert_eq!(c.confirmation_cut_tracker().materialized_tick(SCOPE), None);
+    assert_eq!(c.cut_assembler().pending_len(), 0);
+    assert_eq!(c.cut_assembler().confirmed_frontier(SCOPE), None);
 }
 
 #[test]
@@ -548,17 +558,22 @@ fn entering_client_buffers_early_cuts_and_loading_drops_them() {
 
     // During Loading, cut must be ignored completely (not buffered or materialized).
     assert!(deliver(&mut c, &cut_msg).is_empty());
-    assert_eq!(c.confirmation_cut_tracker().materialized_tick(SCOPE), None);
+    assert_eq!(c.cut_assembler().confirmed_frontier(SCOPE), None);
 
     // Move to Entering: cut arriving ahead of InGameAck must be buffered and emitted strictly AFTER InGameConfirmed.
     c.signal_in_game().unwrap();
     assert_eq!(c.stage(), PeerStage::Entering);
     assert!(deliver(&mut c, &cut_msg).is_empty());
-    assert_eq!(c.confirmation_cut_tracker().materialized_tick(SCOPE), None);
+    assert_eq!(c.cut_assembler().confirmed_frontier(SCOPE), None);
 
     c.driver_mut().inbound.push_back(message(
         Lane::ReliableOrdered,
-        vec![WIRE_TAG_SERVER_IN_GAME_ACK, 2, 2, 32],
+        vec![
+            WIRE_TAG_SERVER_IN_GAME_ACK,
+            crate::ROOM_PROTOCOL_VERSION,
+            2,
+            32,
+        ],
     ));
     let mut events = vec![];
     let _ = c.poll(Timestamp::ZERO, PollBudget::default(), &mut events);
@@ -576,8 +591,13 @@ fn entering_client_buffers_early_cuts_and_loading_drops_them() {
         .collect();
     assert_eq!(cuts.len(), 1);
     assert_eq!(cuts[0].tick, CompletedTick(1));
+    assert_eq!(c.cut_assembler().confirmed_frontier(SCOPE), None);
+    assert!(
+        c.cut_assembler_mut()
+            .confirm_applied(SCOPE, CompletedTick(1))
+    );
     assert_eq!(
-        c.confirmation_cut_tracker().materialized_tick(SCOPE),
+        c.cut_assembler().confirmed_frontier(SCOPE),
         Some(CompletedTick(1))
     );
 }
@@ -775,18 +795,23 @@ fn resumable_cut_preserves_generation_through_backpressure_and_early_arrival() {
     }
     let ready = deliver(
         &mut c,
-        &OutboundMessage::reliable_ordered(vec![WIRE_TAG_SERVER_IN_GAME_ACK, 2, 2, 32]),
+        &OutboundMessage::reliable_ordered(vec![
+            WIRE_TAG_SERVER_IN_GAME_ACK,
+            crate::ROOM_PROTOCOL_VERSION,
+            2,
+            32,
+        ]),
     );
     assert_eq!(ready[0].entries.len(), 64);
     let mut c = client(DecodeBudget::default());
     assert!(deliver(&mut c, &packets[0].1).is_empty());
-    assert_eq!(c.confirmation_cut_tracker().pending_len(), 1);
+    assert_eq!(c.cut_assembler().pending_len(), 1);
     let _ = c.poll(
         Timestamp::from_millis(31000),
         PollBudget::default(),
         &mut vec![],
     );
-    assert_eq!(c.confirmation_cut_tracker().pending_len(), 0);
+    assert_eq!(c.cut_assembler().pending_len(), 0);
 }
 
 #[test]
@@ -1045,7 +1070,12 @@ fn rtt_spike_obeys_both_ceilings_and_uses_receipt_time() {
         c.signal_in_game().unwrap();
         deliver(
             &mut c,
-            &OutboundMessage::reliable_ordered(vec![WIRE_TAG_SERVER_IN_GAME_ACK, 2, 2, limit]),
+            &OutboundMessage::reliable_ordered(vec![
+                WIRE_TAG_SERVER_IN_GAME_ACK,
+                crate::ROOM_PROTOCOL_VERSION,
+                2,
+                limit,
+            ]),
         );
         c.send_clock_ping(Timestamp::ZERO).unwrap();
         let mut pong = vec![WIRE_TAG_CLOCK_PONG];
@@ -1182,7 +1212,15 @@ fn no_rtt_saturation_and_sudden_latency_drop_recover_without_receipt_progress() 
         .flushed_outbound
         .pop()
         .unwrap();
-    assert_eq!(hello.payload, [WIRE_TAG_SERVER_IN_GAME_ACK, 2, 4, 4]);
+    assert_eq!(
+        hello.payload,
+        [
+            WIRE_TAG_SERVER_IN_GAME_ACK,
+            crate::ROOM_PROTOCOL_VERSION,
+            4,
+            4
+        ]
+    );
     deliver(&mut c, &hello);
     c.driver_mut().flushed_outbound.clear();
     let dt = std::num::NonZeroU64::new(10_000).unwrap();
@@ -1311,3 +1349,6 @@ fn rejected_feedback_is_deduplicated_independently_of_receipts() {
         assert_eq!(buf.buffered_len(), 0);
     }
 }
+
+#[path = "wave_c.rs"]
+mod wave_c;

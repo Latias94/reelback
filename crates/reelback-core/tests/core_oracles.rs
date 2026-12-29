@@ -5,15 +5,15 @@ use std::collections::{BTreeMap, BTreeSet};
 use reelback_core::{
     AbortDisposition, AdvanceOutcome, AuthoritativeSession, BeforeFrame, CheckpointAnchor,
     CheckpointDelayPolicy, ClockDilationController, CompletedTick, ConfirmationCutPart,
-    ConfirmationCutTracker, DesyncPolicy, DeterministicSession, DigestVerifyOutcome,
-    DualRadiusInterest, EffectId, EffectReconcile, EntityKey, FastAckMessage, InputBundleLimits,
-    InputDelayController, InputQueue, InsertInputOutcome, InterestDecision, LagCompQuery,
-    LagCompRay, Lane, NetworkEntityId, NoopTelemetrySink, OutboundMessage, PeerId,
-    PeerInputAckState, PeerReplicationState, PollBudget, PortableCheckpoint, PresentationSmoother,
-    QuarantineTable, ReconcileOutcome, ReconcileThresholds, ReconcileZone, ReliabilityOwner,
-    RemoteDigestSample, RepeatLastInputPredictor, RollbackAbortReason, RollbackBackend,
-    RollbackConfig, ScopeEpochTracker, ScopeId, SessionConfigError, SessionId, SessionStatus,
-    ShadowTable, SubmitInputError, TelemetryEvent, TelemetrySink, Timestamp, TransportCapabilities,
+    CutAssembler, DesyncPolicy, DeterministicSession, DigestVerifyOutcome, DualRadiusInterest,
+    EffectId, EffectReconcile, EntityKey, FastAckMessage, InputBundleLimits, InputDelayController,
+    InputQueue, InsertInputOutcome, InterestDecision, LagCompQuery, LagCompRay, Lane,
+    NetworkEntityId, NoopTelemetrySink, OutboundMessage, PeerId, PeerInputAckState,
+    PeerReplicationState, PollBudget, PortableCheckpoint, PresentationSmoother, QuarantineTable,
+    ReconcileOutcome, ReconcileThresholds, ReconcileZone, ReliabilityOwner, RemoteDigestSample,
+    RepeatLastInputPredictor, RollbackAbortReason, RollbackBackend, RollbackConfig,
+    ScopeEpochTracker, ScopeId, SessionConfigError, SessionId, SessionStatus, ShadowTable,
+    SubmitInputError, TelemetryEvent, TelemetrySink, Timestamp, TransportCapabilities,
     TransportDriver, TransportEvent, TransportMux, UnreliableCapability, classify_reconcile_zone,
     decay_analog_input_mode_b, pack_adaptive_input_bundle_into,
 };
@@ -922,7 +922,7 @@ fn mode_b_view_demotion_repromotion_stale_ack_sleeping_debt_race_and_arena_reuse
     let b1 = peer.record_sent_batch(vec![meta1]).unwrap();
     let mut client_words = [0u32; 2];
     let mut r1 = BitReader::new(&buf[..len1]);
-    PeerReplicationState::decode_component_from_wire(
+    reelback_core::decode_component_record(
         &schemas,
         comp_id,
         both_views,
@@ -962,11 +962,11 @@ fn mode_b_view_demotion_repromotion_stale_ack_sleeping_debt_race_and_arena_reuse
     let b2 = peer.record_sent_batch(vec![meta2]).unwrap();
     let prev = client_words;
     let mut r2 = BitReader::new(&buf2[..len2]);
-    PeerReplicationState::decode_component_from_wire(
+    reelback_core::decode_component_record(
         &schemas,
         comp_id,
         ViewMask::PUBLIC,
-        Some(&prev),
+        Some((&prev, both_views)),
         &mut r2,
         &mut budget,
         &mut client_words,
@@ -1002,12 +1002,25 @@ fn mode_b_view_demotion_repromotion_stale_ack_sleeping_debt_race_and_arena_reuse
     let len3 = w3.finish().unwrap();
     let b3 = peer.record_sent_batch(vec![meta3]).unwrap();
     let prev3 = client_words;
+    // A receiver missing the inherited public field cannot decode this promotion.
+    assert!(
+        reelback_core::decode_component_record(
+            &schemas,
+            comp_id,
+            both_views,
+            Some((&prev3, ViewMask::OWNER)),
+            &mut BitReader::new(&buf3[..len3]),
+            &mut BudgetTracker::new(DecodeBudget::default()),
+            &mut [0; 2],
+        )
+        .is_err()
+    );
     let mut r3 = BitReader::new(&buf3[..len3]);
-    PeerReplicationState::decode_component_from_wire(
+    reelback_core::decode_component_record(
         &schemas,
         comp_id,
         both_views,
-        Some(&prev3),
+        Some((&prev3, ViewMask::PUBLIC)),
         &mut r3,
         &mut budget,
         &mut client_words,
@@ -1044,16 +1057,10 @@ fn mode_b_view_demotion_repromotion_stale_ack_sleeping_debt_race_and_arena_reuse
         .upsert(&schemas, entity, comp_id, CompletedTick(6), &[25, 51], true)
         .unwrap();
     peer.refresh_sleeping_debt(&shadow, entity, comp_id);
-    assert_eq!(
-        peer.sleeping_debt().get(&(entity, comp_id)),
-        Some(&sleep_b_rev)
-    );
+    assert_eq!(peer.sleeping_debt_rev(entity, comp_id), Some(sleep_b_rev));
     // Delayed ACK of sleep A arrives -> MUST NOT clear rev B's debt!
     let _ = peer.on_state_ack(b_sleep_a, 1);
-    assert_eq!(
-        peer.sleeping_debt().get(&(entity, comp_id)),
-        Some(&sleep_b_rev)
-    );
+    assert_eq!(peer.sleeping_debt_rev(entity, comp_id), Some(sleep_b_rev));
 
     // 5. Delayed ACK after `on_baseline_missing` or `clear_entity` MUST NOT resurrect old baseline!
     let mut wt2 = BitWriter::new(&mut tmp);
@@ -1081,13 +1088,13 @@ fn mode_b_view_demotion_repromotion_stale_ack_sleeping_debt_race_and_arena_reuse
 #[test]
 fn mode_b_scoped_confirmation_cut_isolates_lane2_hol_prunes_old_and_dedups() {
     let mut epochs = ScopeEpochTracker::new();
-    let mut cuts = ConfirmationCutTracker::new();
+    let mut cuts = CutAssembler::new();
     let scope_a = ScopeId(1);
     let scope_b = ScopeId(2);
 
     // Incomplete tick 9 on scope B gets pruned cleanly once tick 10 materializes!
     assert_eq!(
-        cuts.receive(
+        cuts.ingest_entries(
             ConfirmationCutPart {
                 tick: CompletedTick(9),
                 scope: scope_b,
@@ -1097,16 +1104,15 @@ fn mode_b_scoped_confirmation_cut_isolates_lane2_hol_prunes_old_and_dedups() {
             },
             1,
             Timestamp::ZERO,
-            &epochs,
-            || Ok(0),
-            || Ok(Vec::new())
+            Vec::new()
         )
         .unwrap()
+        .and_then(|(scope, _)| cuts.peek_ready_cut(scope, &epochs))
         .map(|cut| cut.tick),
         None
     );
     assert_eq!(
-        cuts.receive(
+        cuts.ingest_entries(
             ConfirmationCutPart {
                 tick: CompletedTick(10),
                 scope: scope_a,
@@ -1116,16 +1122,15 @@ fn mode_b_scoped_confirmation_cut_isolates_lane2_hol_prunes_old_and_dedups() {
             },
             1,
             Timestamp::ZERO,
-            &epochs,
-            || Ok(0),
-            || Ok(Vec::new())
+            Vec::new()
         )
         .unwrap()
+        .and_then(|(scope, _)| cuts.peek_ready_cut(scope, &epochs))
         .map(|cut| cut.tick),
         None
     );
     assert_eq!(
-        cuts.receive(
+        cuts.ingest_entries(
             ConfirmationCutPart {
                 tick: CompletedTick(10),
                 scope: scope_b,
@@ -1135,16 +1140,15 @@ fn mode_b_scoped_confirmation_cut_isolates_lane2_hol_prunes_old_and_dedups() {
             },
             1,
             Timestamp::ZERO,
-            &epochs,
-            || Ok(0),
-            || Ok(Vec::new())
+            Vec::new()
         )
         .unwrap()
+        .and_then(|(scope, _)| cuts.peek_ready_cut(scope, &epochs))
         .map(|cut| cut.tick),
         None
     );
     assert_eq!(
-        cuts.receive(
+        cuts.ingest_entries(
             ConfirmationCutPart {
                 tick: CompletedTick(10),
                 scope: scope_b,
@@ -1154,20 +1158,21 @@ fn mode_b_scoped_confirmation_cut_isolates_lane2_hol_prunes_old_and_dedups() {
             },
             1,
             Timestamp::ZERO,
-            &epochs,
-            || Ok(0),
-            || Ok(Vec::new())
+            Vec::new()
         )
         .unwrap()
+        .and_then(|(scope, _)| cuts.peek_ready_cut(scope, &epochs))
         .map(|cut| cut.tick),
         Some(CompletedTick(10))
     );
-    assert_eq!(cuts.materialized_tick(scope_b), Some(CompletedTick(10)));
+    assert_eq!(cuts.confirmed_frontier(scope_b), None);
+    assert!(cuts.confirm_applied(scope_b, CompletedTick(10)));
+    assert_eq!(cuts.confirmed_frontier(scope_b), Some(CompletedTick(10)));
     // Superseded tick 9 was pruned! Only scope_a tick 10 remains pending.
     assert_eq!(cuts.pending_len(), 1);
     // Late stale part for tick 9 is ignored and does NOT re-enter pending.
     assert_eq!(
-        cuts.receive(
+        cuts.ingest_entries(
             ConfirmationCutPart {
                 tick: CompletedTick(9),
                 scope: scope_b,
@@ -1177,11 +1182,10 @@ fn mode_b_scoped_confirmation_cut_isolates_lane2_hol_prunes_old_and_dedups() {
             },
             1,
             Timestamp::ZERO,
-            &epochs,
-            || Ok(0),
-            || Ok(Vec::new())
+            Vec::new()
         )
         .unwrap()
+        .and_then(|(scope, _)| cuts.peek_ready_cut(scope, &epochs))
         .map(|cut| cut.tick),
         None
     );
@@ -1189,10 +1193,10 @@ fn mode_b_scoped_confirmation_cut_isolates_lane2_hol_prunes_old_and_dedups() {
 
     epochs.advance_to(scope_a, 2);
     assert_eq!(
-        cuts.try_materialize_scope(scope_a, &epochs)
-            .map(|cut| cut.tick),
+        cuts.peek_ready_cut(scope_a, &epochs).map(|cut| cut.tick),
         Some(CompletedTick(10))
     );
+    assert!(cuts.confirm_applied(scope_a, CompletedTick(10)));
     assert_eq!(cuts.pending_len(), 0);
 }
 
@@ -1335,7 +1339,7 @@ fn transport_mux_round_robin_clock_quarantine_reentry_and_smoother_nan_guard() {
     // Reverse order: island 1=[e1, e2] comes BEFORE island 2=[e2, e3]!
     islands.insert(1u32, vec![e1, e2]);
     islands.insert(2u32, vec![e2, e3]);
-    DualRadiusInterest::expand_atomic_islands(&mut visible, &islands);
+    reelback_core::expand_atomic_islands(&mut visible, &islands);
     assert!(visible.contains(&e1) && visible.contains(&e2) && visible.contains(&e3));
 
     let mut q = QuarantineTable::new();
@@ -1387,10 +1391,7 @@ fn transport_mux_round_robin_clock_quarantine_reentry_and_smoother_nan_guard() {
         ReconcileZone::SkipNoOp
     );
     let aoi = DualRadiusInterest::new(100, 110);
-    assert_eq!(
-        aoi.evaluate(PeerId(1), e1, 90, false),
-        InterestDecision::Enter
-    );
+    assert_eq!(aoi.evaluate_distance(90, false), InterestDecision::Enter);
     let mut delay_ctrl =
         InputDelayController::new(reelback_core::InputDelayConfig::new(0, 4, 1)).unwrap();
     assert_eq!(delay_ctrl.evaluate(60, 3, false), None);
@@ -2637,7 +2638,7 @@ fn same_tick_patches_compose_and_input_replay_invalidates_later_patches() {
 
 #[test]
 fn cut_rewind_discards_incomplete_suffix_and_permits_reapplication() {
-    let mut cuts = ConfirmationCutTracker::new();
+    let mut cuts = CutAssembler::new();
     let epochs = ScopeEpochTracker::default();
     let part = ConfirmationCutPart {
         scope: ScopeId(1),
@@ -2647,20 +2648,14 @@ fn cut_rewind_discards_incomplete_suffix_and_permits_reapplication() {
         expected_parts: 1,
     };
     assert_eq!(
-        cuts.receive(
-            part,
-            1,
-            Timestamp::ZERO,
-            &epochs,
-            || Ok(0),
-            || Ok(Vec::new())
-        )
-        .unwrap()
-        .map(|cut| cut.tick),
+        cuts.ingest_entries(part, 1, Timestamp::ZERO, Vec::new())
+            .unwrap()
+            .and_then(|(scope, _)| cuts.peek_ready_cut(scope, &epochs))
+            .map(|cut| cut.tick),
         Some(part.tick)
     );
     assert_eq!(
-        cuts.receive(
+        cuts.ingest_entries(
             ConfirmationCutPart {
                 tick: CompletedTick(3),
                 expected_parts: 2,
@@ -2668,32 +2663,26 @@ fn cut_rewind_discards_incomplete_suffix_and_permits_reapplication() {
             },
             1,
             Timestamp::ZERO,
-            &epochs,
-            || Ok(0),
-            || Ok(Vec::new())
+            Vec::new()
         )
         .unwrap()
+        .and_then(|(scope, _)| cuts.peek_ready_cut(scope, &epochs))
         .map(|cut| cut.tick),
         None
     );
+    assert!(cuts.confirm_applied(part.scope, part.tick));
     cuts.rewind_to(BeforeFrame(2));
     assert_eq!(cuts.pending_len(), 0);
-    assert_eq!(cuts.materialized_tick(part.scope), Some(CompletedTick(1)));
+    assert_eq!(cuts.confirmed_frontier(part.scope), Some(CompletedTick(1)));
     assert_eq!(
-        cuts.receive(
-            part,
-            1,
-            Timestamp::ZERO,
-            &epochs,
-            || Ok(0),
-            || Ok(Vec::new())
-        )
-        .unwrap()
-        .map(|cut| cut.tick),
+        cuts.ingest_entries(part, 1, Timestamp::ZERO, Vec::new())
+            .unwrap()
+            .and_then(|(scope, _)| cuts.peek_ready_cut(scope, &epochs))
+            .map(|cut| cut.tick),
         Some(part.tick)
     );
     cuts.rewind_to(BeforeFrame::ZERO);
-    assert_eq!(cuts.materialized_tick(part.scope), None);
+    assert_eq!(cuts.confirmed_frontier(part.scope), None);
 }
 
 #[test]
@@ -2862,11 +2851,11 @@ fn asym_peer_replication_same_rev_full_demotion_dropped_ack_and_view_mask_none()
     let len2 = w2.finish().unwrap();
     let mut r2 = BitReader::new(&buf[..len2]);
     let mut bgt = BudgetTracker::new(DecodeBudget::default());
-    PeerReplicationState::decode_component_from_wire(
+    reelback_core::decode_component_record(
         &schemas,
         comp_id,
         ViewMask::PUBLIC,
-        Some(&client_words),
+        Some((&client_words, full_view)),
         &mut r2,
         &mut bgt,
         &mut decoded_b2,
@@ -2890,11 +2879,11 @@ fn asym_peer_replication_same_rev_full_demotion_dropped_ack_and_view_mask_none()
     let mut decoded_b3 = [0u32; 2];
     let mut r3 = BitReader::new(&buf[..len3]);
     let mut bgt3 = BudgetTracker::new(DecodeBudget::default());
-    PeerReplicationState::decode_component_from_wire(
+    reelback_core::decode_component_record(
         &schemas,
         comp_id,
         full_view,
-        Some(&client_words),
+        Some((&client_words, ViewMask::PUBLIC)),
         &mut r3,
         &mut bgt3,
         &mut decoded_b3,
@@ -4003,7 +3992,7 @@ fn replay_replacement_and_recapture_renew_snapshot_generations() {
 
 #[test]
 fn late_structural_epoch_returns_complete_cut_once() {
-    let mut cuts = ConfirmationCutTracker::new();
+    let mut cuts = CutAssembler::new();
     let mut epochs = ScopeEpochTracker::new();
     let scope = ScopeId::DEFAULT;
     let tick = CompletedTick(17);
@@ -4022,21 +4011,20 @@ fn late_structural_epoch_returns_complete_cut_once() {
             expected_parts: 2,
         };
         assert_eq!(
-            cuts.receive(
+            cuts.ingest_entries(
                 part,
                 1,
                 Timestamp::ZERO,
-                &epochs,
-                || Ok(40),
-                || Ok(vec![entry(u64::from(part_index) + 1)])
+                vec![entry(u64::from(part_index) + 1)]
             )
-            .unwrap(),
+            .unwrap()
+            .and_then(|(scope, _)| cuts.peek_ready_cut(scope, &epochs)),
             None
         );
     }
     epochs.advance_to(scope, 2);
     assert_eq!(
-        cuts.try_materialize_scope(scope, &epochs),
+        cuts.peek_ready_cut(scope, &epochs),
         Some(reelback_core::ConfirmationCut {
             scope,
             tick,
@@ -4044,7 +4032,8 @@ fn late_structural_epoch_returns_complete_cut_once() {
             entries: vec![entry(1), entry(2)]
         })
     );
-    assert_eq!(cuts.try_materialize_scope(scope, &epochs), None);
+    assert!(cuts.confirm_applied(scope, tick));
+    assert_eq!(cuts.peek_ready_cut(scope, &epochs), None);
 }
 
 #[test]
@@ -4065,3 +4054,6 @@ fn changing_tick_duration_only_affects_new_elapsed_time() {
         assert_eq!(next.fraction, 0.0);
     }
 }
+
+#[path = "mode_b/storm.rs"]
+mod storm;

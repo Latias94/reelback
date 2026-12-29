@@ -29,25 +29,135 @@ pub enum ScopedEntityPhase {
     },
 }
 
-/// Lifecycle control command emitted by [`ScopedEntities`] until confirmed by the client.
+use crate::{CompletedTick, PredictionKey};
+use reelback_wire::ComponentId;
+/// Simulation boundary and structural lifetime.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct LifecycleStamp {
+    /// Change tick.
+    pub effective_tick: CompletedTick,
+    /// Monotonic connection lifetime.
+    pub spawn_gen: u64,
+    /// Scope epoch.
+    pub structural_epoch: u32,
+}
+/// Cause of exit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum ExitReason {
+    /// Visibility lost.
+    OutOfInterest = 0,
+    /// Deleted globally.
+    Destroyed = 1,
+    /// Superseded.
+    Replaced = 2,
+}
+/// Initial component contract ID.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct SpawnLayoutId(pub u16);
+/// Required initial materialization set.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpawnLayout {
+    /// Stable identifier.
+    pub id: SpawnLayoutId,
+    /// Required initial components.
+    pub required_components: Vec<ComponentId>,
+}
+/// Canonical readiness manifest.
+#[derive(Debug, Default, Clone)]
+pub struct SpawnLayoutRegistry(BTreeMap<SpawnLayoutId, SpawnLayout>);
+impl SpawnLayoutRegistry {
+    /// Empty manifest.
+    pub fn new() -> Self {
+        Self::default()
+    }
+    /// Reject duplicate IDs and normalize component sets.
+    pub fn register(&mut self, mut layout: SpawnLayout) -> bool {
+        if self.0.contains_key(&layout.id) {
+            return false;
+        }
+        layout.required_components.sort_unstable();
+        layout.required_components.dedup();
+        self.0.insert(layout.id, layout);
+        true
+    }
+    /// Resolve a registered entry.
+    pub fn get(&self, id: SpawnLayoutId) -> Option<&SpawnLayout> {
+        self.0.get(&id)
+    }
+    /// Bind all normalized layout contracts to the handshake.
+    pub fn readiness_fingerprint(&self, schemas: &reelback_wire::SchemaTable) -> [u8; 32] {
+        let base = crate::readiness_fingerprint(schemas);
+        if self.0.is_empty() {
+            return base;
+        }
+        let mut h = blake3::Hasher::new_derive_key("reelback.room.layouts");
+        h.update(&base);
+        for (id, l) in &self.0 {
+            h.update(&id.0.to_le_bytes());
+            h.update(&(l.required_components.len() as u64).to_le_bytes());
+            for c in &l.required_components {
+                h.update(&c.0.to_le_bytes());
+            }
+        }
+        *h.finalize().as_bytes()
+    }
+}
+/// Reliable structural edit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScopeLifecycleCmd {
-    /// Instruct client to materialize `entity` under `view` at generation `spawn_gen`.
+    /// Begin a lifetime.
     Spawn {
-        /// Target replicated entity.
+        /// Target incarnation.
         entity: EntityKey,
-        /// Monotonic per-peer lifecycle generation.
-        spawn_gen: u64,
-        /// Initial observer view mask.
+        /// Authoritative lifetime and boundary.
+        stamp: LifecycleStamp,
+        /// Observer visibility.
+        view: ViewMask,
+        /// Initial component contract.
+        layout: Option<SpawnLayoutId>,
+        /// Owner prediction echo.
+        prediction_key: Option<PredictionKey>,
+    },
+    /// End a lifetime.
+    Despawn {
+        /// Target incarnation.
+        entity: EntityKey,
+        /// Authoritative lifetime and boundary.
+        stamp: LifecycleStamp,
+        /// Cause of exit.
+        reason: ExitReason,
+    },
+    /// Begin a component lifetime.
+    InsertComponent {
+        /// Target incarnation.
+        entity: EntityKey,
+        /// Authoritative lifetime and boundary.
+        stamp: LifecycleStamp,
+        /// Affected schema.
+        component: ComponentId,
+        /// Observer visibility.
         view: ViewMask,
     },
-    /// Instruct client to despawn/quarantine `entity` for generation `spawn_gen`.
-    Despawn {
-        /// Target replicated entity.
+    /// End a component lifetime.
+    RemoveComponent {
+        /// Target incarnation.
         entity: EntityKey,
-        /// Lifecycle generation being removed.
-        spawn_gen: u64,
+        /// Authoritative lifetime and boundary.
+        stamp: LifecycleStamp,
+        /// Affected schema.
+        component: ComponentId,
     },
+}
+impl ScopeLifecycleCmd {
+    pub(crate) fn identity(self) -> (EntityKey, LifecycleStamp) {
+        match self {
+            Self::Spawn { entity, stamp, .. }
+            | Self::Despawn { entity, stamp, .. }
+            | Self::InsertComponent { entity, stamp, .. }
+            | Self::RemoveComponent { entity, stamp, .. } => (entity, stamp),
+        }
+    }
 }
 
 /// Per-peer ACK-tracked entity scope table preventing dropped Spawn/Despawn ghosts and assigning
@@ -56,6 +166,9 @@ pub enum ScopeLifecycleCmd {
 pub struct ScopedEntities {
     scopes: BTreeMap<EntityKey, ScopeId>,
     entries: BTreeMap<EntityKey, ScopedEntityPhase>,
+    // Freeze lifetime and projection metadata at the transition, before any
+    // send limit or transport backpressure can postpone publication.
+    pending: BTreeMap<EntityKey, ScopeLifecycleCmd>,
     entity_slots: BTreeMap<EntityKey, SessionEntitySlot>,
     free_slots: VecDeque<(u16, u8)>,
     next_slot_index: u16,
@@ -85,6 +198,7 @@ impl ScopedEntities {
         Self {
             scopes: BTreeMap::new(),
             entries: BTreeMap::new(),
+            pending: BTreeMap::new(),
             entity_slots: BTreeMap::new(),
             free_slots: VecDeque::new(),
             next_slot_index: 0,
@@ -110,6 +224,7 @@ impl ScopedEntities {
     /// Clears all tracked entities and compact slot bindings (e.g. on peer disconnect/reset).
     pub fn clear(&mut self) {
         self.entries.clear();
+        self.pending.clear();
         self.scopes.clear();
         self.entity_slots.clear();
         self.free_slots.clear();
@@ -190,6 +305,23 @@ impl ScopedEntities {
     /// Marks `entity` as visible under `view`, transitioning to `PendingSpawn` on new entry or
     /// updating the view in place when already visible.
     pub fn on_enter_or_update(&mut self, entity: EntityKey, view: ViewMask) -> u64 {
+        self.enter(entity, view, |spawn_gen| ScopeLifecycleCmd::Spawn {
+            entity,
+            view,
+            stamp: LifecycleStamp {
+                spawn_gen,
+                ..Default::default()
+            },
+            layout: None,
+            prediction_key: None,
+        })
+    }
+    fn enter(
+        &mut self,
+        entity: EntityKey,
+        view: ViewMask,
+        spawn: impl FnOnce(u64) -> ScopeLifecycleCmd,
+    ) -> u64 {
         match self.entries.get_mut(&entity) {
             Some(ScopedEntityPhase::PendingSpawn {
                 spawn_gen,
@@ -199,6 +331,12 @@ impl ScopedEntities {
                 spawn_gen,
                 view: cur_view,
             }) => {
+                if *cur_view != view
+                    && let Some(ScopeLifecycleCmd::Spawn { view: initial, .. }) =
+                        self.pending.get_mut(&entity)
+                {
+                    *initial = view;
+                }
                 *cur_view = view;
                 *spawn_gen
             }
@@ -210,6 +348,7 @@ impl ScopedEntities {
                     self.entity_slots.insert(entity, slot);
                 }
                 let spawn_gen = self.alloc_spawn_gen();
+                self.pending.insert(entity, spawn(spawn_gen));
                 self.entries
                     .insert(entity, ScopedEntityPhase::PendingSpawn { spawn_gen, view });
                 spawn_gen
@@ -219,9 +358,30 @@ impl ScopedEntities {
 
     /// Marks `entity` as exited from peer AOI, transitioning to `PendingDespawn` until ACKed.
     pub fn on_exit(&mut self, entity: EntityKey) -> Option<u64> {
+        self.exit_at(entity, CompletedTick(0), 0, ExitReason::OutOfInterest)
+    }
+    pub(crate) fn exit_at(
+        &mut self,
+        entity: EntityKey,
+        effective_tick: CompletedTick,
+        structural_epoch: u32,
+        reason: ExitReason,
+    ) -> Option<u64> {
         match self.entries.get(&entity).copied() {
             Some(ScopedEntityPhase::PendingSpawn { spawn_gen, .. })
             | Some(ScopedEntityPhase::Active { spawn_gen, .. }) => {
+                self.pending.insert(
+                    entity,
+                    ScopeLifecycleCmd::Despawn {
+                        entity,
+                        stamp: LifecycleStamp {
+                            spawn_gen,
+                            effective_tick,
+                            structural_epoch,
+                        },
+                        reason,
+                    },
+                );
                 self.entries
                     .insert(entity, ScopedEntityPhase::PendingDespawn { spawn_gen });
                 Some(spawn_gen)
@@ -239,6 +399,15 @@ impl ScopedEntities {
     /// against the sorted `entries` map (`O(N log N)` worst-case, zero heap allocations once
     /// warmed, eliminating `O(N^2)` per-peer steady-state scans).
     pub fn sync_visible(&mut self, visible: &[(EntityKey, ViewMask)]) {
+        self.sync_visible_at(visible, CompletedTick(0), |_| 0, |_| (None, None));
+    }
+    pub(crate) fn sync_visible_at(
+        &mut self,
+        visible: &[(EntityKey, ViewMask)],
+        effective_tick: CompletedTick,
+        epoch: impl Fn(ScopeId) -> u32,
+        metadata: impl Fn(EntityKey) -> (Option<SpawnLayoutId>, Option<PredictionKey>),
+    ) {
         self.exit_scratch.clear();
         self.visible_keys_scratch.clear();
         for &(e, _) in visible {
@@ -269,10 +438,29 @@ impl ScopedEntities {
         let mut idx = 0usize;
         while let Some(&ent) = self.exit_scratch.get(idx) {
             idx += 1;
-            let _ = self.on_exit(ent);
+            self.exit_at(
+                ent,
+                effective_tick,
+                epoch(self.scope_id(ent)),
+                ExitReason::OutOfInterest,
+            );
         }
         for &(ent, view) in visible {
-            let _ = self.on_enter_or_update(ent, view);
+            let scope = self.scope_id(ent);
+            self.enter(ent, view, |spawn_gen| {
+                let (layout, prediction_key) = metadata(ent);
+                ScopeLifecycleCmd::Spawn {
+                    entity: ent,
+                    view,
+                    stamp: LifecycleStamp {
+                        effective_tick,
+                        spawn_gen,
+                        structural_epoch: epoch(scope),
+                    },
+                    layout,
+                    prediction_key,
+                }
+            });
         }
     }
 
@@ -289,29 +477,18 @@ impl ScopedEntities {
         &self,
         after: Option<EntityKey>,
     ) -> impl Iterator<Item = ScopeLifecycleCmd> + '_ {
-        let map_entry = |(&entity, &phase): (&EntityKey, &ScopedEntityPhase)| match phase {
-            ScopedEntityPhase::PendingSpawn { spawn_gen, view } => Some(ScopeLifecycleCmd::Spawn {
-                entity,
-                spawn_gen,
-                view,
-            }),
-            ScopedEntityPhase::PendingDespawn { spawn_gen } => {
-                Some(ScopeLifecycleCmd::Despawn { entity, spawn_gen })
-            }
-            ScopedEntityPhase::Active { .. } => None,
-        };
         let (tail, head) = match after {
             Some(cursor) => (
-                self.entries
+                self.pending
                     .range((Bound::Excluded(cursor), Bound::Unbounded)),
                 Some(
-                    self.entries
+                    self.pending
                         .range((Bound::Unbounded, Bound::Included(cursor))),
                 ),
             ),
-            None => (self.entries.range(..), None),
+            None => (self.pending.range(..), None),
         };
-        tail.chain(head.into_iter().flatten()).filter_map(map_entry)
+        tail.chain(head.into_iter().flatten()).map(|(_, cmd)| *cmd)
     }
 
     /// Removes a `PendingDespawn` entry that was never transmitted to the peer (e.g. an entity
@@ -322,6 +499,7 @@ impl ScopedEntities {
             Some(ScopedEntityPhase::PendingDespawn { .. })
         ) {
             self.entries.remove(&entity);
+            self.pending.remove(&entity);
             self.scopes.remove(&entity);
             self.release_slot(entity);
             true
@@ -348,6 +526,7 @@ impl ScopedEntities {
         }) = self.entries.get(&entity).copied()
             && cur_gen == spawn_gen
         {
+            self.pending.remove(&entity);
             self.entries
                 .insert(entity, ScopedEntityPhase::Active { spawn_gen, view });
             return true;
@@ -364,6 +543,7 @@ impl ScopedEntities {
             && cur_gen == spawn_gen
         {
             self.entries.remove(&entity);
+            self.pending.remove(&entity);
             self.scopes.remove(&entity);
             self.release_slot(entity);
             return true;

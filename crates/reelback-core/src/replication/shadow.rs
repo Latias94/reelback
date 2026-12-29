@@ -459,21 +459,28 @@ impl ShadowTable {
         ))
     }
 
+    /// Release one indexed component and recycle its storage in logarithmic time.
+    pub fn remove_component(&mut self, entity: EntityKey, component: ComponentId) -> bool {
+        let k = (entity, component);
+        if let Some(slot) = self.index.remove(&k)
+            && let Some(cell) = self.entries.get_mut(slot.index as usize)
+            && let Some(entry) = cell.take()
+        {
+            self.free_word_slots
+                .entry(entry.word_len)
+                .or_default()
+                .push(entry.word_slot);
+            self.free_slots.push(slot.index);
+            return true;
+        }
+        false
+    }
     /// Removes all components belonging to `entity`, returning their flat word spans and entry slots
     /// to their respective free-lists in `O(log N + K)`.
     pub fn remove_entity(&mut self, entity: EntityKey) {
         let range = (entity, ComponentId(0))..=(entity, ComponentId(u64::MAX));
         while let Some((&k, _)) = self.index.range(range.clone()).next() {
-            if let Some(slot) = self.index.remove(&k)
-                && let Some(cell) = self.entries.get_mut(slot.index as usize)
-                && let Some(entry) = cell.take()
-            {
-                self.free_word_slots
-                    .entry(entry.word_len)
-                    .or_default()
-                    .push(entry.word_slot);
-                self.free_slots.push(slot.index);
-            }
+            self.remove_component(k.0, k.1);
         }
     }
 }

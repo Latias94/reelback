@@ -233,6 +233,7 @@ struct ScopeCutState {
     reconciled: BTreeMap<ScopeId, CompletedTick>,
     applied: BTreeSet<(ScopeId, CompletedTick)>,
     invalidated: Vec<(ScopeId, CompletedTick)>,
+    restore_frame: Option<BeforeFrame>,
 }
 impl ScopeCutState {
     fn minimum(&self, map: &BTreeMap<ScopeId, CompletedTick>) -> Option<CompletedTick> {
@@ -245,8 +246,13 @@ impl ScopeCutState {
         self.reconciled.clear();
         self.applied.clear();
         self.invalidated.clear();
+        self.restore_frame = None;
     }
     fn invalidate(&mut self, restore_frame: BeforeFrame, floor: BeforeFrame) {
+        self.restore_frame = Some(
+            self.restore_frame
+                .map_or(restore_frame, |f| f.min(restore_frame)),
+        );
         let prev_safe = restore_frame
             .checked_sub(1)
             .filter(|&p| p >= floor)
@@ -456,17 +462,25 @@ impl<S, I: Clone + PartialEq, E> RollbackCore<S, I, E> {
         }
         verify_boundary(b, state.current_frame).map_err(RollbackAbort::clean)?;
         let mut required = state.pending_rollback_frame();
-        if let Some(Correction { scope, tick, .. }) = &patch {
-            if cuts
-                .as_ref()
-                .is_some_and(|c| c.applied.contains(&(*scope, *tick)))
-            {
+        if let Some(Correction { scopes, tick, .. }) = &patch {
+            if scopes.is_empty() {
                 return Err(RollbackAbort::clean(
-                    RollbackAbortReason::DuplicateAuthoritativePatch {
-                        scope: *scope,
-                        tick: *tick,
-                    },
+                    RollbackAbortReason::InvalidAuthoritativeCut,
                 ));
+            }
+            for (i, scope) in scopes.iter().enumerate() {
+                if scopes.iter().take(i).any(|s| s == scope)
+                    || cuts
+                        .as_ref()
+                        .is_some_and(|c| c.applied.contains(&(*scope, *tick)))
+                {
+                    return Err(RollbackAbort::clean(
+                        RollbackAbortReason::DuplicateAuthoritativePatch {
+                            scope: *scope,
+                            tick: *tick,
+                        },
+                    ));
+                }
             }
             let anchor = tick
                 .next_before()
@@ -538,7 +552,7 @@ impl<S, I: Clone + PartialEq, E> RollbackCore<S, I, E> {
         if let Some(c) = cuts.as_deref_mut() {
             c.invalidate(start, state.floor_frame);
             if let Some(Correction {
-                scope,
+                scopes,
                 tick,
                 effects,
                 ..
@@ -553,9 +567,11 @@ impl<S, I: Clone + PartialEq, E> RollbackCore<S, I, E> {
                     EffectReconcile::ClearTick => edit.clear(),
                     EffectReconcile::Custom(f) => f(&mut edit),
                 }
-                c.applied.insert((scope, tick));
-                c.materialized.insert(scope, tick);
-                c.reconciled.insert(scope, tick);
+                for &scope in scopes {
+                    c.applied.insert((scope, tick));
+                    c.materialized.insert(scope, tick);
+                    c.reconciled.insert(scope, tick);
+                }
             }
         }
         state.finish(cuts, b);
@@ -787,7 +803,7 @@ impl<S, I: Clone + PartialEq, E> RollbackCore<S, I, E> {
 type ApplyCorrection<'a, B> =
     dyn FnMut(CompletedTick, &mut B) -> Result<(), <B as RollbackBackend>::Error> + 'a;
 struct Correction<'a, 'e, B: RollbackBackend> {
-    scope: ScopeId,
+    scopes: &'a [ScopeId],
     tick: CompletedTick,
     apply: &'a mut ApplyCorrection<'a, B>,
     effects: EffectReconcile<'e, B::Effect>,
@@ -1758,10 +1774,14 @@ impl<S, I: Clone + PartialEq, E> AuthoritativeSession<S, I, E> {
     pub fn invalidated_authoritative_patches(&self) -> &[(ScopeId, CompletedTick)] {
         &self.cuts.invalidated
     }
+    pub(crate) fn pending_cut_rewind(&self) -> Option<BeforeFrame> {
+        self.cuts.restore_frame
+    }
     /// Consume pending invalidation notifications.
     pub fn drain_invalidated_authoritative_patches(
         &mut self,
     ) -> impl Iterator<Item = (ScopeId, CompletedTick)> {
+        self.cuts.restore_frame = None;
         self.cuts.invalidated.drain(..)
     }
     /// Replace the required scopes, falling back to the default scope for an empty set.
@@ -1842,6 +1862,22 @@ impl<S, I: Clone + PartialEq, E> AuthoritativeSession<S, I, E> {
         b: &mut B,
         scope: ScopeId,
         tick: CompletedTick,
+        apply: impl FnMut(CompletedTick, &mut B) -> Result<(), B::Error>,
+        effects: EffectReconcile<'_, E>,
+        p: &impl InputPredictor<I>,
+        t: &mut impl TelemetrySink,
+    ) -> Result<ReconcileOutcome, RollbackAbort<B::Error>> {
+        self.execute_authoritative_reconcile_scopes(b, &[scope], tick, apply, effects, p, t)
+    }
+    #[allow(clippy::too_many_arguments)]
+    /// Correct all listed scopes together at the boundary after a tick and replay its suffix atomically.
+    pub fn execute_authoritative_reconcile_scopes<
+        B: RollbackBackend<Snapshot = S, Input = I, Effect = E>,
+    >(
+        &mut self,
+        b: &mut B,
+        scopes: &[ScopeId],
+        tick: CompletedTick,
         mut apply: impl FnMut(CompletedTick, &mut B) -> Result<(), B::Error>,
         effects: EffectReconcile<'_, E>,
         p: &impl InputPredictor<I>,
@@ -1853,7 +1889,7 @@ impl<S, I: Clone + PartialEq, E> AuthoritativeSession<S, I, E> {
             p,
             t,
             Some(Correction {
-                scope,
+                scopes,
                 tick,
                 apply: &mut apply,
                 effects,

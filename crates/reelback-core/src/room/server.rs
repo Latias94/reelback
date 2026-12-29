@@ -2,7 +2,12 @@
 //! `ScopedEntities`, `PriorityAccumulator`, `MtuStateDatagramPacker`, authenticated `PeerId`
 //! preservation, versioned despawn tombstones, and the `Loading -> InGame` schema fence.
 
-use alloc::collections::BTreeMap;
+use super::{DeliveryDependency, EventAudience, GameplayEvent};
+use crate::{
+    ApplyGroupId, ExitReason, InterestRoomId, LifecycleStamp, PackingGroupId, PredictionKey,
+    ScopeId, SendPolicy, SpawnLayout, SpawnLayoutId, SpawnLayoutRegistry, StaticRoomInterest,
+};
+use alloc::collections::{BTreeMap, VecDeque};
 use alloc::vec;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -34,11 +39,10 @@ use super::wire::{
 use super::{
     DUPLICATE_PEER_DISCONNECT_CODE, EgressBudgetConfig, EgressBudgetStatus, InputAckPolicy,
     MAX_SCOPE_RECORDS_PER_MSG, PeerStage, SCHEMA_MISMATCH_DISCONNECT_CODE,
-    SCOPE_BATCH_HEADER_BYTES, SCOPE_DESPAWN_OR_ACK_RECORD_BYTES, SCOPE_SPAWN_RECORD_BYTES,
-    SERVER_INPUT_ACK_BYTES, ServerRoomConfig, ServerRoomEvent, WIRE_TAG_APP_MESSAGE,
-    WIRE_TAG_CLIENT_IN_GAME, WIRE_TAG_CLIENT_INPUT_BUNDLE, WIRE_TAG_CLOCK_PING,
-    WIRE_TAG_CLOCK_PONG, WIRE_TAG_FAST_ACK, WIRE_TAG_SCOPE_ACK, WIRE_TAG_SERVER_IN_GAME_ACK,
-    WIRE_TAG_SERVER_INPUT_ACK, WIRE_TAG_STATE_BATCH_WITH_INPUT_ACK,
+    SCOPE_BATCH_HEADER_BYTES, SERVER_INPUT_ACK_BYTES, ServerRoomConfig, ServerRoomEvent,
+    WIRE_TAG_APP_MESSAGE, WIRE_TAG_CLIENT_IN_GAME, WIRE_TAG_CLIENT_INPUT_BUNDLE,
+    WIRE_TAG_CLOCK_PING, WIRE_TAG_CLOCK_PONG, WIRE_TAG_FAST_ACK, WIRE_TAG_SCOPE_ACK,
+    WIRE_TAG_SERVER_IN_GAME_ACK, WIRE_TAG_SERVER_INPUT_ACK, WIRE_TAG_STATE_BATCH_WITH_INPUT_ACK,
 };
 
 /// Frozen projection bound to one room and session. Retain it across send backpressure.
@@ -98,6 +102,113 @@ const MAX_GLOBAL_DESPAWN_TOMBSTONES: usize = 4096;
 const IN_GAME_ACK_FAULT_CODE: u16 = 0x4947;
 
 const EGRESS_WINDOW: usize = 16;
+/// Outbound accounting categories, independent of physical transport streams.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TrafficClass {
+    /// Readiness, clock and input feedback.
+    CriticalControl,
+    /// Ordered lifecycle and fences.
+    Structural,
+    /// Gameplay lane messages.
+    GameplayEvent,
+    /// Authoritative projections.
+    ConfirmationCut,
+    /// Packed snapshots.
+    StateDelta,
+    /// Other application traffic.
+    Bulk,
+}
+impl TrafficClass {
+    fn app(lane: Lane) -> Self {
+        if lane == Lane::ReliableGameplay {
+            Self::GameplayEvent
+        } else {
+            Self::Bulk
+        }
+    }
+}
+/// Decision before handing ownership to the driver.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BudgetAdmission {
+    /// Within the available credit.
+    Admit,
+    /// Control or pre-authorized critical traffic may incur debt.
+    Borrow,
+    /// Retry after refill.
+    Defer,
+}
+/// Per-peer token account. Only accepted messages incur a debit, including framing costs.
+#[derive(Debug, Default)]
+pub struct EgressLedger {
+    tokens: i64,
+    unlimited: bool,
+    rem_bits: u64,
+    overhead: usize,
+    pending: usize,
+    totals: [u64; 6],
+}
+impl EgressLedger {
+    fn new(config: &ServerRoomConfig, limits: PayloadLimits) -> Self {
+        Self {
+            tokens: safe_mtu_tokens(config.packet_bytes(config.peer_mtu(limits))),
+            unlimited: config
+                .egress_budget
+                .is_none_or(|c| c.max_peer_egress_bps == 0 && c.max_room_egress_bps == 0),
+            overhead: config.packet_bytes(0),
+            ..Self::default()
+        }
+    }
+    /// Total accepted bytes of this class including packet overhead.
+    pub fn accepted_bytes(&self, class: TrafficClass) -> u64 {
+        self.totals.get(class as usize).copied().unwrap_or_default()
+    }
+    /// Signed available credit, or no cap.
+    pub fn available_bytes(&self) -> Option<i64> {
+        (!self.unlimited).then_some(self.tokens)
+    }
+    /// Control and structural traffic may borrow. State already passed the MTU and critical fence planner.
+    pub fn admission(&self, class: TrafficClass, payload_bytes: usize) -> BudgetAdmission {
+        if self.unlimited
+            || self.tokens >= safe_mtu_tokens(payload_bytes.saturating_add(self.overhead))
+        {
+            BudgetAdmission::Admit
+        } else if matches!(
+            class,
+            TrafficClass::CriticalControl | TrafficClass::Structural | TrafficClass::StateDelta
+        ) {
+            BudgetAdmission::Borrow
+        } else {
+            BudgetAdmission::Defer
+        }
+    }
+    fn send(
+        &mut self,
+        mux: &mut TransportMux,
+        class: TrafficClass,
+        session: SessionId,
+        message: OutboundMessage,
+        now: Timestamp,
+    ) -> Result<(), crate::RejectedMessage> {
+        if self.admission(class, message.payload.len()) == BudgetAdmission::Defer {
+            return Err(crate::RejectedMessage {
+                message,
+                error: SendError::WouldBlock,
+            });
+        }
+        let bytes = message.payload.len().saturating_add(self.overhead);
+        mux.try_send(session, message, now)?;
+        self.pending = self.pending.saturating_add(bytes);
+        if !self.unlimited {
+            self.tokens = self
+                .tokens
+                .saturating_sub(i64::try_from(bytes).unwrap_or(i64::MAX));
+        }
+        if let Some(total) = self.totals.get_mut(class as usize) {
+            *total = total.saturating_add(bytes as u64);
+        }
+        Ok(())
+    }
+}
 
 #[derive(Default)]
 struct EgressMeter {
@@ -218,21 +329,32 @@ impl ServerPeerState {
             scoped: ScopedEntities::new(),
             priority: PriorityAccumulator::new(),
             sent_lifecycle: BTreeMap::new(),
+            pending_inserts: BTreeMap::new(),
+
+            edits: VecDeque::new(),
+            last_component_epoch: 0,
             lifecycle_cursor: None,
             input_buffer: PeerInputBuffer::new(config.input_buffer),
             input_ack_dirty: false,
             last_input_ack_at: None,
-            egress_tokens: safe_mtu_tokens(config.packet_bytes(config.peer_mtu(limits))),
-            unlimited: config
-                .egress_budget
-                .is_none_or(|cfg| cfg.max_peer_egress_bps == 0 && cfg.max_room_egress_bps == 0),
-            egress_rem_bits: 0,
-
+            ledger: EgressLedger::new(config, limits),
             work: PeerWork::new(config, limits),
         }));
     }
 }
+const MAX_PENDING_COMPONENT_EDITS: usize = 4096;
+struct ComponentEdit {
+    scope: ScopeId,
+    cmd: ScopeLifecycleCmd,
+    min_rev: u64,
+    sent: bool,
+}
 struct InGamePeerState {
+    // Gate fast-lane state until the client has opened this component lifetime.
+    pending_inserts: BTreeMap<(EntityKey, ComponentId), LifecycleStamp>,
+
+    edits: VecDeque<ComponentEdit>,
+    last_component_epoch: u32,
     scope_epochs: crate::ScopeEpochTracker,
     next_cut_gen: u32,
     peer: PeerId,
@@ -252,17 +374,15 @@ struct InGamePeerState {
     /// Cleared only when the transport accepts an ACK, standalone or piggybacked.
     input_ack_dirty: bool,
     last_input_ack_at: Option<Timestamp>,
-    egress_tokens: i64,
-    unlimited: bool,
-    egress_rem_bits: u64,
-
+    ledger: EgressLedger,
     work: PeerWork,
 }
 
 struct PeerWork {
     pack_budget_bytes: usize,
     fence_budget_bytes: usize,
-    dispatched_bytes: usize,
+
+    edit_count: usize,
     piggybacked_input_ack: bool,
     visible_scratch: Vec<(EntityKey, ViewMask)>,
     candidates_scratch: Vec<PriorityCandidate>,
@@ -285,7 +405,8 @@ impl PeerWork {
         Self {
             pack_budget_bytes: usize::MAX,
             fence_budget_bytes: usize::MAX,
-            dispatched_bytes: 0,
+
+            edit_count: 0,
             piggybacked_input_ack: false,
             visible_scratch: Vec::with_capacity(n),
             candidates_scratch: Vec::with_capacity(n),
@@ -309,9 +430,14 @@ impl PeerWork {
 
 /// Room-wide replication policies and cached dependency edges.
 pub struct EntityMetaTable {
+    owners: BTreeMap<EntityKey, PeerId>,
+    layouts: BTreeMap<EntityKey, SpawnLayoutId>,
+    predictions: BTreeMap<EntityKey, PredictionKey>,
+    apply_groups: BTreeMap<(EntityKey, ComponentId), ApplyGroupId>,
+    rooms: StaticRoomInterest,
     scopes: BTreeMap<EntityKey, crate::ScopeId>,
-    entity_groups: BTreeMap<EntityKey, u32>,
-    component_groups: BTreeMap<(EntityKey, ComponentId), u32>,
+    entity_groups: BTreeMap<EntityKey, PackingGroupId>,
+    component_groups: BTreeMap<(EntityKey, ComponentId), PackingGroupId>,
     entity_intervals: BTreeMap<EntityKey, u16>,
     edges: Vec<(EntityKey, ViewMask, EntityKey)>,
     entity_parents: BTreeMap<EntityKey, EntityKey>,
@@ -351,14 +477,14 @@ impl EntityMetaTable {
         self.auto_entity_ref_closure = enabled;
     }
 
-    /// Overrides the entity's atomic group for one component. Zero clears the override.
-    pub fn set_replication_group(
+    /// Overrides the entity's packing group for one component. Zero clears the override.
+    pub fn set_packing_group(
         &mut self,
         entity: EntityKey,
         component: ComponentId,
-        group_id: u32,
+        group_id: PackingGroupId,
     ) {
-        if group_id == 0 {
+        if group_id.0 == 0 {
             self.component_groups.remove(&(entity, component));
         } else {
             self.component_groups.insert((entity, component), group_id);
@@ -366,8 +492,8 @@ impl EntityMetaTable {
     }
 
     /// Sets the default group for current and future components. Zero clears the default.
-    pub fn set_entity_replication_group(&mut self, entity: EntityKey, group_id: u32) {
-        if group_id == 0 {
+    pub fn set_entity_packing_group(&mut self, entity: EntityKey, group_id: PackingGroupId) {
+        if group_id.0 == 0 {
             self.entity_groups.remove(&entity);
         } else {
             self.entity_groups.insert(entity, group_id);
@@ -404,21 +530,37 @@ impl EntityMetaTable {
         self.component_groups.retain(|&(key, _), _| key != entity);
         self.entity_intervals.remove(&entity);
         self.scopes.remove(&entity);
+        self.owners.remove(&entity);
+        self.layouts.remove(&entity);
+        self.predictions.remove(&entity);
+        self.rooms.clear_entity(entity);
+        self.apply_groups.retain(|(e, _), _| *e != entity);
     }
-    fn policy(&self, entity: EntityKey, component: ComponentId) -> (u32, u16) {
-        (
-            self.component_groups
+    fn policy(&self, entity: EntityKey, component: ComponentId) -> SendPolicy {
+        SendPolicy {
+            apply_group: self
+                .apply_groups
+                .get(&(entity, component))
+                .copied()
+                .unwrap_or_default(),
+            packing_group: self
+                .component_groups
                 .get(&(entity, component))
                 .or_else(|| self.entity_groups.get(&entity))
                 .copied()
-                .unwrap_or(0),
-            self.entity_intervals.get(&entity).copied().unwrap_or(1),
-        )
+                .unwrap_or_default(),
+            min_interval_ticks: self.entity_intervals.get(&entity).copied().unwrap_or(1),
+        }
     }
 
     fn new(schemas: &SchemaTable) -> Self {
         Self {
             scopes: BTreeMap::new(),
+            owners: BTreeMap::new(),
+            layouts: BTreeMap::new(),
+            predictions: BTreeMap::new(),
+            apply_groups: BTreeMap::new(),
+            rooms: StaticRoomInterest::default(),
             entity_groups: BTreeMap::new(),
             component_groups: BTreeMap::new(),
             entity_intervals: BTreeMap::new(),
@@ -534,7 +676,7 @@ pub struct ServerRoom {
     room_id: u64,
     config: ServerRoomConfig,
     egress: EgressMeter,
-    pending_poll_egress_bytes: usize,
+
     frame_time: Timestamp,
     mux: TransportMux,
     schemas: SchemaTable,
@@ -544,7 +686,8 @@ pub struct ServerRoom {
     next_despawn_seq: u64,
     peers: BTreeMap<SessionId, ServerPeerState>,
     ids: super::PeerIdRegistry,
-    simulation_tick: CompletedTick,
+    timeline: ServerTimeline,
+    layouts: SpawnLayoutRegistry,
 
     transport_events_scratch: Vec<TransportEvent>,
     scope_acks_scratch: Vec<(bool, EntityKey, u64)>,
@@ -571,7 +714,7 @@ impl ServerRoom {
             room_id,
             config,
             egress: EgressMeter::default(),
-            pending_poll_egress_bytes: 0,
+
             frame_time: Timestamp::ZERO,
             mux: TransportMux::new(),
             dependencies: EntityMetaTable::new(&schemas),
@@ -581,7 +724,8 @@ impl ServerRoom {
             next_despawn_seq: 1,
             peers: BTreeMap::new(),
             ids: Default::default(),
-            simulation_tick: CompletedTick(0),
+            timeline: ServerTimeline::default(),
+            layouts: SpawnLayoutRegistry::new(),
 
             transport_events_scratch: Vec::new(),
             scope_acks_scratch: Vec::new(),
@@ -600,6 +744,52 @@ impl ServerRoom {
     pub fn mount_driver<D: TransportDriver + 'static>(&mut self, driver: D) -> crate::DriverKey<D> {
         self.mux.mount(driver)
     }
+    /// Inspect per-class accepted traffic for a session.
+    pub fn egress_ledger(&self, id: SessionId) -> Option<&EgressLedger> {
+        Some(&self.peers.get(&id)?.game()?.ledger)
+    }
+    /// Frame once, then share the immutable payload across selected ready peers.
+    /// Returns the number accepted by the transport. Backpressured recipients are excluded.
+    pub fn emit_gameplay_event(
+        &mut self,
+        audience: EventAudience,
+        dependency: DeliveryDependency,
+        tick: CompletedTick,
+        event_id: u16,
+        payload: impl Into<crate::Payload>,
+    ) -> usize {
+        let msg = super::wire::gameplay_message(GameplayEvent {
+            event_id,
+            tick,
+            dependency,
+            payload: payload.into(),
+        });
+        let mut sent = 0;
+        for (&id, p) in &mut self.peers {
+            let Some(peer) = p.game_mut() else { continue };
+            let selected = match audience {
+                EventAudience::Broadcast => true,
+                EventAudience::Peer(s) => id == s,
+                EventAudience::Observers(e) => peer.scoped.visible_view(e).is_some(),
+                EventAudience::Owner(e) => self.dependencies.owners.get(&e) == Some(&peer.peer),
+            };
+            if selected
+                && peer
+                    .ledger
+                    .send(
+                        &mut self.mux,
+                        TrafficClass::GameplayEvent,
+                        id,
+                        msg.clone(),
+                        self.frame_time,
+                    )
+                    .is_ok()
+            {
+                sent += 1;
+            }
+        }
+        sent
+    }
     /// Sends to every ready peer except the optional excluded session, reporting each result.
     pub fn broadcast_app_message(
         &mut self,
@@ -613,15 +803,16 @@ impl ServerRoom {
             if Some(id) != exclude
                 && let Some(peer) = p.game_mut()
             {
-                let msg = msg.clone();
-                let bytes = self.config.packet_bytes(msg.payload.len());
-                let result = self
-                    .mux
-                    .try_send(id, msg, self.frame_time)
+                let result = peer
+                    .ledger
+                    .send(
+                        &mut self.mux,
+                        TrafficClass::app(lane),
+                        id,
+                        msg.clone(),
+                        self.frame_time,
+                    )
                     .map_err(|r| r.error);
-                if result.is_ok() {
-                    peer.charge_control(&self.config, bytes, &mut self.pending_poll_egress_bytes);
-                }
                 report(id, result);
             }
         }
@@ -700,13 +891,142 @@ impl ServerRoom {
         &self.shadow
     }
 
-    /// Mutable access to the authoritative shared [`ShadowTable`].
-    /// Register new reference targets with a room upsert so the live ID index is updated.
-    #[inline]
-    pub fn shadow_mut(&mut self) -> &mut ShadowTable {
-        &mut self.shadow
+    /// Start writing the authoritative world at this simulation boundary.
+    pub fn begin_replication(&mut self, tick: CompletedTick) -> ReplicationWorld<'_> {
+        self.set_simulation_tick(tick);
+        ReplicationWorld { room: self, tick }
     }
-
+    /// Simulation and last broadcast clocks.
+    pub fn timeline(&self) -> ServerTimeline {
+        self.timeline
+    }
+    /// Register a layout before negotiating with peers.
+    pub fn register_spawn_layout(&mut self, l: SpawnLayout) -> bool {
+        self.peers
+            .values()
+            .all(|p| matches!(p.state, PeerPhase::Loading))
+            && l.required_components
+                .iter()
+                .all(|c| self.schemas.get(*c).is_some())
+            && self.layouts.register(l)
+    }
+    /// Attach a registered initial component contract.
+    pub fn set_spawn_layout(&mut self, e: EntityKey, id: SpawnLayoutId) -> bool {
+        if self.layouts.get(id).is_none() {
+            return false;
+        }
+        self.dependencies.layouts.insert(e, id);
+        true
+    }
+    /// Attach an owner-private prediction echo.
+    pub fn set_prediction_key(&mut self, e: EntityKey, key: PredictionKey) {
+        self.dependencies.predictions.insert(e, key);
+    }
+    /// Set the authenticated owner.
+    pub fn set_owner(&mut self, e: EntityKey, p: PeerId) {
+        self.dependencies.owners.insert(e, p);
+    }
+    /// Current authenticated owner.
+    pub fn entity_owner(&self, e: EntityKey) -> Option<PeerId> {
+        self.dependencies.owners.get(&e).copied()
+    }
+    /// Current incarnation for reference expansion.
+    pub fn live_entity(&self, id: NetworkEntityId) -> Option<EntityKey> {
+        self.dependencies.live_entity_by_net_id.get(&id).copied()
+    }
+    /// Static room membership for composing host interest predicates.
+    pub fn interest_rooms(&self) -> &StaticRoomInterest {
+        &self.dependencies.rooms
+    }
+    /// Remove one component at the simulation frontier.
+    pub fn remove_component(&mut self, e: EntityKey, c: ComponentId) -> bool {
+        self.remove_at(e, c, self.timeline.simulation_tick)
+    }
+    fn remove_at(&mut self, e: EntityKey, c: ComponentId, t: CompletedTick) -> bool {
+        if !self.shadow.remove_component(e, c) {
+            return false;
+        }
+        self.component_edit(e, c, t, None);
+        true
+    }
+    fn component_edit(
+        &mut self,
+        entity: EntityKey,
+        component: ComponentId,
+        tick: CompletedTick,
+        revision: Option<u64>,
+    ) {
+        let scope = self
+            .dependencies
+            .scopes
+            .get(&entity)
+            .copied()
+            .unwrap_or(ScopeId::DEFAULT);
+        for (&session, state) in &mut self.peers {
+            let Some(peer) = state.game_mut() else {
+                continue;
+            };
+            if revision.is_none() {
+                peer.replication.clear_component(entity, component);
+                peer.priority.clear_component(entity, component);
+            }
+            let Some(
+                ScopedEntityPhase::Active { spawn_gen, view }
+                | ScopedEntityPhase::PendingSpawn { spawn_gen, view },
+            ) = peer.scoped.phase(entity)
+            else {
+                continue;
+            };
+            if !spawn_sent(&peer.sent_lifecycle, entity, spawn_gen) {
+                continue;
+            }
+            // A peer that never acknowledges structural traffic must resynchronize
+            // instead of silently losing edits or growing an unbounded history.
+            if peer.edits.len() >= MAX_PENDING_COMPONENT_EDITS
+                || peer
+                    .scope_epochs
+                    .epoch(scope)
+                    .max(peer.last_component_epoch)
+                    == u32::MAX
+            {
+                state.state = PeerPhase::Disconnecting;
+                self.mux
+                    .disconnect(session, DisconnectReason::TransportFault(0x4345));
+                continue;
+            }
+            // A component can migrate between scope domains within a lifetime.
+            // Allocate monotonically across migrations, publishing only in its domain.
+            peer.scope_epochs
+                .advance_to(scope, peer.last_component_epoch);
+            let stamp = LifecycleStamp {
+                effective_tick: tick,
+                spawn_gen,
+                structural_epoch: peer.scope_epochs.bump(scope),
+            };
+            peer.last_component_epoch = stamp.structural_epoch;
+            let cmd = if revision.is_some() {
+                peer.pending_inserts.insert((entity, component), stamp);
+                ScopeLifecycleCmd::InsertComponent {
+                    entity,
+                    stamp,
+                    component,
+                    view,
+                }
+            } else {
+                ScopeLifecycleCmd::RemoveComponent {
+                    entity,
+                    stamp,
+                    component,
+                }
+            };
+            peer.edits.push_back(ComponentEdit {
+                scope,
+                cmd,
+                min_rev: revision.unwrap_or(0),
+                sent: false,
+            });
+        }
+    }
     /// Current readiness stage of `session`, if connected and not disconnecting.
     #[must_use]
     pub fn peer_stage(&self, session: SessionId) -> Option<PeerStage> {
@@ -782,7 +1102,7 @@ impl ServerRoom {
     /// rewind the simulation clock used for lead measurement, ACKs or pongs.
     #[inline]
     pub fn set_simulation_tick(&mut self, tick: CompletedTick) {
-        self.simulation_tick = self.simulation_tick.max(tick);
+        self.timeline.simulation_tick = self.timeline.simulation_tick.max(tick);
     }
 
     /// Consumes the buffered client input for `(session, sim_tick)` from that peer's
@@ -887,15 +1207,18 @@ impl ServerRoom {
             .and_then(ServerPeerState::game_mut)
             .ok_or(SendError::NotConnected)?;
         let msg = build_app_outbound_message(lane, payload);
-        let bytes = self.config.packet_bytes(msg.payload.len());
-        self.mux
-            .try_send(session, msg, self.frame_time)
-            .map_err(|r| r.error)?;
-        peer.charge_control(&self.config, bytes, &mut self.pending_poll_egress_bytes);
-        Ok(())
+        peer.ledger
+            .send(
+                &mut self.mux,
+                TrafficClass::app(lane),
+                session,
+                msg,
+                self.frame_time,
+            )
+            .map_err(|r| r.error)
     }
 
-    /// Returns the last successfully queued structural epoch for a known peer.
+    /// Returns the current structural frontier, including queued edits.
     #[must_use]
     pub fn peer_scope_epoch(&self, session: SessionId, scope: crate::ScopeId) -> Option<u32> {
         Some(self.peers.get(&session)?.game()?.scope_epochs.epoch(scope))
@@ -917,43 +1240,34 @@ impl ServerRoom {
             .and_then(ServerPeerState::game_mut)
             .ok_or(SendError::NotConnected)?;
         let has_unsent_lifecycle = peer.scoped.iter_pending_commands().any(|cmd| {
-            let (entity, mark) = match cmd {
-                ScopeLifecycleCmd::Spawn {
-                    entity, spawn_gen, ..
-                } => (
-                    entity,
-                    SentLifecycleMark {
-                        spawn_gen,
-                        is_despawn: false,
-                    },
-                ),
-                ScopeLifecycleCmd::Despawn { entity, spawn_gen } => (
-                    entity,
-                    SentLifecycleMark {
-                        spawn_gen,
-                        is_despawn: true,
-                    },
-                ),
+            let (entity, stamp) = cmd.identity();
+            let mark = SentLifecycleMark {
+                spawn_gen: stamp.spawn_gen,
+                is_despawn: matches!(cmd, ScopeLifecycleCmd::Despawn { .. }),
             };
             peer.scoped.scope_id(entity) == scope
                 && peer.sent_lifecycle.get(&entity).copied() != Some(mark)
         });
-        if has_unsent_lifecycle {
+        if has_unsent_lifecycle || peer.edits.iter().any(|e| e.scope == scope && !e.sent) {
             return Err(SendError::WouldBlock);
         }
-        let next = peer.scope_epochs.epoch(scope).saturating_add(1);
+        let next = peer
+            .scope_epochs
+            .epoch(scope)
+            .checked_add(1)
+            .ok_or(SendError::WouldBlock)?;
         let mut bytes = vec![super::WIRE_TAG_SCOPE_EPOCH];
         bytes.extend_from_slice(&scope.0.to_le_bytes());
         bytes.extend_from_slice(&next.to_le_bytes());
-        let charge = self.config.packet_bytes(bytes.len());
-        self.mux
-            .try_send(
+        peer.ledger
+            .send(
+                &mut self.mux,
+                TrafficClass::Structural,
                 session,
                 OutboundMessage::reliable_ordered(bytes),
                 self.frame_time,
             )
             .map_err(|r| r.error)?;
-        peer.charge_control(&self.config, charge, &mut self.pending_poll_egress_bytes);
         Ok(peer.scope_epochs.bump(scope))
     }
 
@@ -976,7 +1290,10 @@ impl ServerRoom {
                 .get(&session)
                 .and_then(ServerPeerState::game)
                 .ok_or(SendError::NotConnected)?;
-            for &(entity, _, _) in entries {
+            for &(entity, component, _) in entries {
+                if peer.pending_inserts.contains_key(&(entity, component)) {
+                    return Err(SendError::WouldBlock.into());
+                }
                 match peer.scoped.phase(entity) {
                     Some(ScopedEntityPhase::PendingDespawn { .. }) => {
                         return Err(SendError::WouldBlock.into());
@@ -1044,16 +1361,14 @@ impl ServerRoom {
             return Err(SendError::NotConnected);
         }
         while let Some(packet) = plan.parts.get_mut(plan.next_part_index) {
-            let bytes = self.config.packet_bytes(packet.len());
             let peer = self
                 .peers
                 .get_mut(&session)
                 .and_then(ServerPeerState::game_mut)
                 .ok_or(SendError::NotConnected)?;
-            if !peer.is_unlimited() && peer.egress_tokens < safe_mtu_tokens(bytes) {
-                return Err(SendError::WouldBlock);
-            }
-            if let Err(rejected) = self.mux.try_send(
+            if let Err(rejected) = peer.ledger.send(
+                &mut self.mux,
+                TrafficClass::ConfirmationCut,
                 session,
                 OutboundMessage::fast_input(core::mem::take(packet), None),
                 self.frame_time,
@@ -1061,7 +1376,7 @@ impl ServerRoom {
                 *packet = rejected.message.payload.into_vec();
                 return Err(rejected.error);
             }
-            peer.charge_control(&self.config, bytes, &mut self.pending_poll_egress_bytes);
+
             plan.next_part_index += 1;
         }
         Ok(())
@@ -1084,20 +1399,17 @@ impl ServerRoom {
         is_sleeping: bool,
     ) -> Result<u64, ReplicationError> {
         let word_len = T::word_count()?;
-        self.replicated_words_scratch.clear();
-        self.replicated_words_scratch.resize(word_len, 0);
-        value.encode_shadow(&mut self.replicated_words_scratch)?;
-        let rev = self.shadow.upsert(
-            &self.schemas,
-            entity,
-            component.id(),
-            tick,
-            &self.replicated_words_scratch,
-            is_sleeping,
-        )?;
-        self.globally_despawned.remove(&entity);
-        self.dependencies.mark_live(entity);
-        Ok(rev)
+        let mut words = core::mem::take(&mut self.replicated_words_scratch);
+        words.clear();
+        words.resize(word_len, 0);
+        let result = value
+            .encode_shadow(&mut words)
+            .map_err(ReplicationError::from)
+            .and_then(|()| {
+                self.upsert_component(entity, component.id(), tick, &words, is_sleeping)
+            });
+        self.replicated_words_scratch = words;
+        result
     }
 
     /// Upserts pre-quantized words for `(entity, component)` into the shared [`ShadowTable`].
@@ -1111,6 +1423,12 @@ impl ServerRoom {
         raw_words: &[u32],
         is_sleeping: bool,
     ) -> Result<u64, ReplicationError> {
+        if let Some(live) = self.live_entity(entity.network_id)
+            && live.spawn_incarnation > entity.spawn_incarnation
+        {
+            return Err(ReplicationError::StaleIncarnation(entity));
+        }
+        let inserted = self.shadow.metadata(entity, component).is_none();
         let rev = self.shadow.upsert(
             &self.schemas,
             entity,
@@ -1119,6 +1437,14 @@ impl ServerRoom {
             raw_words,
             is_sleeping,
         )?;
+        if let Some(old) = self.live_entity(entity.network_id)
+            && old.spawn_incarnation < entity.spawn_incarnation
+        {
+            self.despawn_at(old, tick, ExitReason::Replaced);
+        }
+        if inserted {
+            self.component_edit(entity, component, tick, Some(rev));
+        }
         self.globally_despawned.remove(&entity);
         self.dependencies.mark_live(entity);
         Ok(rev)
@@ -1128,6 +1454,9 @@ impl ServerRoom {
     /// stale host AOI lists cannot accidentally re-spawn it, and transitions every peer that had
     /// it in scope to `PendingDespawn` (or immediately cancels unsent `PendingSpawn` entries).
     pub fn despawn_entity(&mut self, entity: EntityKey) {
+        self.despawn_at(entity, self.timeline.simulation_tick, ExitReason::Destroyed);
+    }
+    fn despawn_at(&mut self, entity: EntityKey, tick: CompletedTick, reason: ExitReason) {
         self.shadow.remove_entity(entity);
         self.dependencies.remove(entity);
         let seq = self.next_despawn_seq;
@@ -1138,8 +1467,11 @@ impl ServerRoom {
             .values_mut()
             .filter_map(ServerPeerState::game_mut)
         {
-            if peer.scoped.on_exit(entity).is_some() && !peer.sent_lifecycle.contains_key(&entity) {
-                let _ = peer.scoped.cancel_unsent_despawn(entity);
+            let epoch = peer.scope_epochs.epoch(peer.scoped.scope_id(entity));
+            if peer.scoped.exit_at(entity, tick, epoch, reason).is_some()
+                && !peer.sent_lifecycle.contains_key(&entity)
+            {
+                peer.scoped.cancel_unsent_despawn(entity);
             }
             peer.replication.clear_entity(entity);
             peer.priority.clear_entity(entity);
@@ -1166,9 +1498,15 @@ impl ServerRoom {
                 .max_future_ticks
                 .clamp(1, u64::from(u8::MAX)) as u8,
         ]);
-        match mux.try_send(session, msg, now) {
+        let mut ledger = EgressLedger::new(config, peer_state.limits);
+        match ledger.send(mux, TrafficClass::CriticalControl, session, msg, now) {
             Ok(()) => {
                 peer_state.promote(config);
+                if let Some(game) = peer_state.game_mut() {
+                    // The in-game rate window starts after readiness negotiation.
+                    // Preserve lifetime class totals without charging pre-game setup to tick one.
+                    game.ledger.totals = ledger.totals;
+                }
                 out_events.push(ServerRoomEvent::PeerInGame {
                     session,
                     peer: peer_state.peer,
@@ -1321,19 +1659,14 @@ impl ServerRoom {
             for (&session, peer) in &mut self.peers {
                 if let Some(peer) = peer.game_mut()
                     && peer.input_ack_dirty
+                    && let Err(SendError::WouldBlock) = peer.send_input_ack(
+                        session,
+                        &mut self.mux,
+                        now,
+                        self.timeline.simulation_tick,
+                    )
                 {
-                    match peer.send_input_ack(session, &mut self.mux, now, self.simulation_tick) {
-                        Ok(()) if self.config.egress_budget.is_some() => {
-                            let bytes = self.config.packet_bytes(SERVER_INPUT_ACK_BYTES);
-                            peer.charge_control(
-                                &self.config,
-                                bytes,
-                                &mut self.pending_poll_egress_bytes,
-                            );
-                        }
-                        Err(SendError::WouldBlock) => outcome.has_pending_work = true,
-                        _ => {}
-                    }
+                    outcome.has_pending_work = true;
                 }
             }
         }
@@ -1395,7 +1728,8 @@ impl ServerRoom {
         ),
     {
         self.frame_time = now;
-        self.simulation_tick = self.simulation_tick.max(tick);
+        self.timeline.simulation_tick = self.timeline.simulation_tick.max(tick);
+        self.timeline.broadcast_tick = tick;
         self.dependencies.cache_edges(&self.schemas, &self.shadow)?;
         // Phase 1: callbacks never cross a thread boundary, even when the host captures Rc.
         for (&session, peer) in &mut self.peers {
@@ -1421,7 +1755,7 @@ impl ServerRoom {
         }
         // Phase 2: exclusively owned peer state, immutable world and configuration.
         let context = PackContext {
-            simulation_tick: self.simulation_tick,
+            simulation_tick: self.timeline.simulation_tick,
             tick,
             config: &self.config,
             schemas: &self.schemas,
@@ -1513,7 +1847,7 @@ impl ServerRoom {
 
         // Phase 3: the BTreeMap preserves session order for both the mux and telemetry.
         let mut batches_sent = 0;
-        let mut total_bytes = core::mem::take(&mut self.pending_poll_egress_bytes);
+        let mut total_bytes = 0usize;
         let mut result = Ok(());
         for (&session, peer) in &mut self.peers {
             let Some(peer) = peer.game_mut() else {
@@ -1525,13 +1859,10 @@ impl ServerRoom {
                 telemetry,
                 &self.config,
                 now,
-                self.simulation_tick,
+                self.timeline.simulation_tick,
             );
             // A commit can fail after the transport has already accepted the payload.
-            if self.config.egress_budget.is_some() {
-                total_bytes = total_bytes.saturating_add(peer.work.dispatched_bytes);
-                peer.spend_tokens(peer.work.dispatched_bytes);
-            }
+            total_bytes = total_bytes.saturating_add(core::mem::take(&mut peer.ledger.pending));
             match dispatched {
                 Ok(sent) => batches_sent += usize::from(sent),
                 Err(error) => {
@@ -1568,7 +1899,7 @@ impl ServerRoom {
         match (lane, tag) {
             (Lane::ReliableOrdered, WIRE_TAG_CLIENT_IN_GAME) => {
                 let fp_bytes = payload.get(1..).unwrap_or_default();
-                let expected = super::readiness_fingerprint(&self.schemas);
+                let expected = self.layouts.readiness_fingerprint(&self.schemas);
                 if fp_bytes != expected.as_slice() {
                     if let Some(p) = self.peers.get_mut(&session) {
                         p.state = PeerPhase::Disconnecting;
@@ -1597,6 +1928,35 @@ impl ServerRoom {
                     );
                 }
             }
+            (Lane::ReliableOrdered, super::WIRE_TAG_COMPONENT_ACK) if payload.len() == 9 => {
+                if let Some(p) = self
+                    .peers
+                    .get_mut(&session)
+                    .and_then(ServerPeerState::game_mut)
+                    && let Ok(mut r) = reelback_wire::ByteReader::at(payload, 1)
+                    && let (Ok(scope), Ok(epoch)) = (r.read_u32_le(), r.read_u32_le())
+                {
+                    p.edits.retain(|e| {
+                        if !e.sent
+                            || e.scope != ScopeId(scope)
+                            || e.cmd.identity().1.structural_epoch > epoch
+                        {
+                            return true;
+                        }
+                        if let ScopeLifecycleCmd::InsertComponent {
+                            entity,
+                            component,
+                            stamp,
+                            ..
+                        } = e.cmd
+                            && p.pending_inserts.get(&(entity, component)) == Some(&stamp)
+                        {
+                            p.pending_inserts.remove(&(entity, component));
+                        }
+                        false
+                    });
+                }
+            }
             (Lane::ReliableOrdered, WIRE_TAG_SCOPE_ACK) => {
                 if self
                     .peers
@@ -1614,8 +1974,16 @@ impl ServerRoom {
                 {
                     for &(is_spawn, entity, spawn_gen) in &acks {
                         if is_spawn {
-                            let _ = p.scoped.confirm_spawn_acked(entity, spawn_gen);
-                        } else if p.scoped.confirm_despawn_acked(entity, spawn_gen) {
+                            if spawn_sent(&p.sent_lifecycle, entity, spawn_gen) {
+                                p.scoped.confirm_spawn_acked(entity, spawn_gen);
+                            }
+                        } else if p.sent_lifecycle.get(&entity)
+                            == Some(&SentLifecycleMark {
+                                spawn_gen,
+                                is_despawn: true,
+                            })
+                            && p.scoped.confirm_despawn_acked(entity, spawn_gen)
+                        {
                             p.sent_lifecycle.remove(&entity);
                         }
                     }
@@ -1648,7 +2016,7 @@ impl ServerRoom {
                 }
             }
             (Lane::UnreliableFast, WIRE_TAG_CLIENT_INPUT_BUNDLE) => {
-                let sim_tick = self.simulation_tick;
+                let sim_tick = self.timeline.simulation_tick;
                 let mut spans = core::mem::take(&mut self.input_bundle_scratch);
                 if decode_client_input_bundle_into(payload, &mut spans).is_ok()
                     && let Some(p) = self.peers.get_mut(&session)
@@ -1685,25 +2053,18 @@ impl ServerRoom {
                     let mut pong = Vec::with_capacity(17);
                     pong.push(WIRE_TAG_CLOCK_PONG);
                     pong.extend_from_slice(&client_sent_us.to_le_bytes());
-                    pong.extend_from_slice(&self.simulation_tick.get().to_le_bytes());
-                    let bytes = self.config.packet_bytes(pong.len());
-                    if self
-                        .mux
-                        .try_send(
+                    pong.extend_from_slice(&self.timeline.simulation_tick.get().to_le_bytes());
+                    if let Some(peer) = self
+                        .peers
+                        .get_mut(&session)
+                        .and_then(ServerPeerState::game_mut)
+                    {
+                        let _ = peer.ledger.send(
+                            &mut self.mux,
+                            TrafficClass::CriticalControl,
                             session,
                             OutboundMessage::fast_input(pong, None),
                             self.frame_time,
-                        )
-                        .is_ok()
-                        && let Some(peer) = self
-                            .peers
-                            .get_mut(&session)
-                            .and_then(ServerPeerState::game_mut)
-                    {
-                        peer.charge_control(
-                            &self.config,
-                            bytes,
-                            &mut self.pending_poll_egress_bytes,
                         );
                     }
                 }
@@ -1825,12 +2186,27 @@ impl PackContext<'_> {
 
     fn reconcile_scope(&self, peer_state: &mut InGamePeerState) {
         let work = &mut peer_state.work;
-        let max_cmds_cfg = self
+        let mut max_cmds_cfg = self
             .config
             .max_lifecycle_cmds_per_tick
             .min(MAX_SCOPE_RECORDS_PER_MSG);
-        // Cancel pending despawns whose spawn was never transmitted.
-        peer_state.scoped.sync_visible(&work.visible_scratch);
+        // Reserve the reliable edit frames before the state planner grants credit.
+        work.edit_count = 0;
+        for edit in peer_state
+            .edits
+            .iter()
+            .filter(|e| !e.sent)
+            .take(max_cmds_cfg)
+        {
+            let bytes = self
+                .config
+                .packet_bytes(super::wire::component_edit_bytes(edit.cmd));
+            work.pack_budget_bytes = work.pack_budget_bytes.saturating_sub(bytes);
+            work.fence_budget_bytes = work.fence_budget_bytes.saturating_sub(bytes);
+            work.edit_count += 1;
+        }
+        max_cmds_cfg -= work.edit_count;
+
         for &(entity, _) in &work.visible_scratch {
             let scope = self
                 .dependencies
@@ -1840,6 +2216,21 @@ impl PackContext<'_> {
                 .unwrap_or(crate::ScopeId::DEFAULT);
             peer_state.scoped.tag_scope(entity, scope);
         }
+        peer_state.scoped.sync_visible_at(
+            &work.visible_scratch,
+            self.tick,
+            |scope| peer_state.scope_epochs.epoch(scope),
+            |entity| {
+                (
+                    self.dependencies.layouts.get(&entity).copied(),
+                    self.dependencies
+                        .predictions
+                        .get(&entity)
+                        .copied()
+                        .filter(|k| k.owner == peer_state.peer),
+                )
+            },
+        );
         work.unsent_despawns_scratch.clear();
         for cmd in peer_state.scoped.iter_pending_commands() {
             if let ScopeLifecycleCmd::Despawn { entity, .. } = cmd
@@ -1863,27 +2254,13 @@ impl PackContext<'_> {
             .scoped
             .iter_pending_commands_from(peer_state.lifecycle_cursor)
         {
-            let (entity, mark, rec_bytes) = match cmd {
-                ScopeLifecycleCmd::Spawn {
-                    entity, spawn_gen, ..
-                } => (
-                    entity,
-                    SentLifecycleMark {
-                        spawn_gen,
-                        is_despawn: false,
-                    },
-                    SCOPE_SPAWN_RECORD_BYTES,
-                ),
-                ScopeLifecycleCmd::Despawn { entity, spawn_gen } => (
-                    entity,
-                    SentLifecycleMark {
-                        spawn_gen,
-                        is_despawn: true,
-                    },
-                    SCOPE_DESPAWN_OR_ACK_RECORD_BYTES,
-                ),
+            let (entity, stamp) = cmd.identity();
+            let spawn_gen = stamp.spawn_gen;
+            let mark = SentLifecycleMark {
+                spawn_gen,
+                is_despawn: matches!(cmd, ScopeLifecycleCmd::Despawn { .. }),
             };
-
+            let rec_bytes = super::wire::lifecycle_record_bytes(cmd);
             if peer_state.sent_lifecycle.get(&entity).copied() == Some(mark) {
                 continue;
             }
@@ -1900,9 +2277,7 @@ impl PackContext<'_> {
                 break;
             }
             match cmd {
-                ScopeLifecycleCmd::Spawn {
-                    entity, spawn_gen, ..
-                } => {
+                ScopeLifecycleCmd::Spawn { entity, .. } => {
                     if peer_state
                         .sent_lifecycle
                         .get(&entity)
@@ -1912,7 +2287,7 @@ impl PackContext<'_> {
                         peer_state.priority.reset_entity_scheduling(entity);
                     }
                 }
-                ScopeLifecycleCmd::Despawn { entity, .. } => {
+                _ => {
                     peer_state.replication.clear_entity(entity);
                     peer_state.priority.clear_entity(entity);
                 }
@@ -1920,7 +2295,7 @@ impl PackContext<'_> {
             batch_bytes += rec_bytes;
             let slot = match cmd {
                 ScopeLifecycleCmd::Spawn { entity, .. } => peer_state.scoped.slot_for(entity),
-                ScopeLifecycleCmd::Despawn { .. } => None,
+                _ => None,
             };
             work.to_send_cmds_scratch.push((cmd, slot));
         }
@@ -1941,6 +2316,12 @@ impl PackContext<'_> {
         // The room owns generations. Leave view intersection and deduplication to the packer.
         work.candidates_scratch.retain_mut(|cand| {
             cand.spawn_gen = 0;
+            if peer_state
+                .pending_inserts
+                .contains_key(&(cand.entity, cand.component))
+            {
+                return false;
+            }
             match peer_state.scoped.phase(cand.entity) {
                 Some(ScopedEntityPhase::Active { .. }) => true,
                 Some(ScopedEntityPhase::PendingSpawn { spawn_gen, .. }) => {
@@ -1950,6 +2331,13 @@ impl PackContext<'_> {
                 _ => false,
             }
         });
+        if let Some(c) = work
+            .candidates_scratch
+            .iter()
+            .find(|c| self.schemas.get(c.component).is_none())
+        {
+            return Err(ReplicationError::UnknownSchema(c.component));
+        }
         if work.candidates_scratch.is_empty() {
             return Ok(PackedBatchSummary::default());
         }
@@ -2025,13 +2413,9 @@ impl PackContext<'_> {
             summary.bytes_written += SERVER_INPUT_ACK_BYTES;
             work.piggybacked_input_ack = true;
         }
-        if summary.oversized_count > 0 {
-            work.events.push(TelemetryEvent::BudgetDrop {
-                lane: Lane::UnreliableLatest,
-                bytes: peer_mtu,
-            });
+        if let Some(report) = summary.oversized_unit {
+            work.events.push(TelemetryEvent::OversizedUnit(report));
         }
-
         Ok(summary)
     }
 }
@@ -2050,7 +2434,7 @@ fn spawn_sent(
 
 impl InGamePeerState {
     fn is_unlimited(&self) -> bool {
-        self.unlimited
+        self.ledger.unlimited
     }
 
     /// Reserve reliable traffic before clamping the remaining payload budget to the MTU.
@@ -2067,56 +2451,39 @@ impl InGamePeerState {
         if let Some(rate) = sample.and_then(|s| s.estimated_bandwidth_bps.filter(|&n| n > 0)) {
             bps = bps.min(rate);
         }
-        self.unlimited = bps == u64::MAX;
+        self.ledger.unlimited = bps == u64::MAX;
         if self.is_unlimited() {
             // Unlimited ticks must not accumulate debt against a future bandwidth sample.
-            self.egress_tokens = mtu_tokens;
-            self.egress_rem_bits = 0;
+            self.ledger.tokens = mtu_tokens;
+            self.ledger.rem_bits = 0;
             self.work.pack_budget_bytes = usize::MAX;
             self.work.fence_budget_bytes = usize::MAX;
             return None;
         }
-        let total_bits = u128::from(self.egress_rem_bits).saturating_add(u128::from(bps));
+        let total_bits = u128::from(self.ledger.rem_bits).saturating_add(u128::from(bps));
         let refill = i64::try_from(total_bits / bits_per_tick_byte)
             .unwrap_or(i64::MAX / 4)
             .min(i64::MAX / 4);
-        self.egress_rem_bits = (total_bits % bits_per_tick_byte) as u64;
+        self.ledger.rem_bits = (total_bits % bits_per_tick_byte) as u64;
         let floor_tokens = safe_mtu_tokens(cfg.min_peer_datagram_bytes);
         let burst = mtu_tokens.saturating_mul(2).max(floor_tokens);
-        let next_tokens = self.egress_tokens.saturating_add(refill);
+        let next_tokens = self.ledger.tokens.saturating_add(refill);
         if next_tokens >= burst {
-            self.egress_tokens = burst;
-            self.egress_rem_bits = 0;
+            self.ledger.tokens = burst;
+            self.ledger.rem_bits = 0;
         } else {
-            self.egress_tokens = next_tokens;
+            self.ledger.tokens = next_tokens;
         }
         let available = |n: i64| {
             usize::try_from(n)
                 .unwrap_or(0)
                 .saturating_sub(cfg.per_packet_overhead_bytes)
         };
-        self.work.pack_budget_bytes = available(self.egress_tokens);
-        self.work.fence_budget_bytes = available(self.egress_tokens.saturating_add(mtu_tokens));
+        self.work.pack_budget_bytes = available(self.ledger.tokens);
+        self.work.fence_budget_bytes = available(self.ledger.tokens.saturating_add(mtu_tokens));
         let steady_bytes =
             usize::try_from(u128::from(bps) / bits_per_tick_byte).unwrap_or(usize::MAX);
         Some(steady_bytes)
-    }
-
-    fn charge_control(&mut self, config: &ServerRoomConfig, bytes: usize, total: &mut usize) {
-        if config.egress_budget.is_some() {
-            self.spend_tokens(bytes);
-            *total = total.saturating_add(bytes);
-        }
-    }
-
-    // A reliable message can span multiple MTUs. Keep its entire cost until refilled.
-    // The one-MTU credit is applied exclusively when packing critical records.
-    fn spend_tokens(&mut self, bytes: usize) {
-        if self.is_unlimited() {
-            return;
-        }
-        let spent = i64::try_from(bytes).unwrap_or(i64::MAX);
-        self.egress_tokens = self.egress_tokens.saturating_sub(spent);
     }
 
     // Closing a gap changes the selective bitmap. Avoid idle ACKs once all received
@@ -2147,12 +2514,15 @@ impl InGamePeerState {
             self.input_buffer.feedback_seq,
             self.input_buffer.build_ack_summary(),
         );
-        mux.try_send(
-            session,
-            OutboundMessage::fast_input(ack.to_vec(), None),
-            now,
-        )
-        .map_err(|rej| rej.error)?;
+        self.ledger
+            .send(
+                mux,
+                TrafficClass::CriticalControl,
+                session,
+                OutboundMessage::fast_input(ack.to_vec(), None),
+                now,
+            )
+            .map_err(|rej| rej.error)?;
         self.input_ack_dirty = false;
         self.last_input_ack_at = Some(now);
         Ok(())
@@ -2168,28 +2538,50 @@ impl InGamePeerState {
         simulation_tick: CompletedTick,
     ) -> Result<bool, ReplicationError> {
         let work = &mut self.work;
-        work.dispatched_bytes = 0;
+
         let summary = work
             .prepared
             .take()
             .ok_or(ReplicationError::PreparedBatchMismatch)??;
-        if !work.to_send_cmds_scratch.is_empty()
+        // A reliable transport owns retransmission after acceptance. Retain the
+        // edit until its cumulative scope ACK, retry only rejected submissions.
+        let mut blocked = false;
+        for edit in self
+            .edits
+            .iter_mut()
+            .filter(|edit| !edit.sent)
+            .take(work.edit_count)
+        {
+            let frame = super::wire::encode_component_edit(edit.scope, edit.min_rev, edit.cmd);
+            match self.ledger.send(
+                mux,
+                TrafficClass::Structural,
+                session,
+                OutboundMessage::reliable_ordered(frame),
+                now,
+            ) {
+                Ok(()) => edit.sent = true,
+                Err(r) if r.error == SendError::WouldBlock => {
+                    blocked = true;
+                    break;
+                }
+                Err(r) => return Err(r.error.into()),
+            }
+        }
+        if !blocked
+            && !work.to_send_cmds_scratch.is_empty()
             && let Ok(payload) = encode_scope_lifecycle_batch(&work.to_send_cmds_scratch)
         {
-            let bytes = payload.len();
             let msg = OutboundMessage::reliable_ordered(payload);
-            match mux.try_send(session, msg, now) {
+            match self
+                .ledger
+                .send(mux, TrafficClass::Structural, session, msg, now)
+            {
                 Ok(()) => {
-                    work.dispatched_bytes = config.packet_bytes(bytes);
                     for &(cmd, _) in &work.to_send_cmds_scratch {
-                        let (entity, spawn_gen, is_despawn) = match cmd {
-                            ScopeLifecycleCmd::Spawn {
-                                entity, spawn_gen, ..
-                            } => (entity, spawn_gen, false),
-                            ScopeLifecycleCmd::Despawn { entity, spawn_gen } => {
-                                (entity, spawn_gen, true)
-                            }
-                        };
+                        let (entity, stamp) = cmd.identity();
+                        let spawn_gen = stamp.spawn_gen;
+                        let is_despawn = matches!(cmd, ScopeLifecycleCmd::Despawn { .. });
                         self.sent_lifecycle.insert(
                             entity,
                             SentLifecycleMark {
@@ -2224,11 +2616,11 @@ impl InGamePeerState {
             } else {
                 OutboundMessage::fast_snapshot(slice.to_vec(), None)
             };
-            match mux.try_send(session, msg, now) {
+            match self
+                .ledger
+                .send(mux, TrafficClass::StateDelta, session, msg, now)
+            {
                 Ok(()) => {
-                    work.dispatched_bytes = work
-                        .dispatched_bytes
-                        .saturating_add(config.packet_bytes(summary.bytes_written));
                     if work.piggybacked_input_ack {
                         self.input_ack_dirty = false;
                         self.last_input_ack_at = Some(now);
@@ -2264,14 +2656,8 @@ impl InGamePeerState {
             && self
                 .last_input_ack_at
                 .is_none_or(|prev| now.saturating_sub(prev) >= max_standalone_interval_us)
-            && self
-                .send_input_ack(session, mux, now, simulation_tick)
-                .is_ok()
         {
-            self.work.dispatched_bytes = self
-                .work
-                .dispatched_bytes
-                .saturating_add(config.packet_bytes(SERVER_INPUT_ACK_BYTES));
+            let _ = self.send_input_ack(session, mux, now, simulation_tick);
         }
         Ok(state_sent)
     }
@@ -2326,7 +2712,11 @@ fn dispatch_errors_release_all_bindings_and_flush_accepted_sends() -> Result<(),
                     tick: CompletedTick(1),
                     mtu: work.datagram_buf.len(),
                     pack_budget_bytes: work.datagram_buf.len(),
-                    policy: &|_, _| (0, 1),
+                    policy: &|_, _| reelback_core::SendPolicy {
+                        packing_group: reelback_core::PackingGroupId(0),
+                        min_interval_ticks: 1,
+                        ..Default::default()
+                    },
                 },
                 &mut work.datagram_buf,
             )?;
@@ -2373,4 +2763,99 @@ fn dispatch_errors_release_all_bindings_and_flush_accepted_sends() -> Result<(),
         }
     }
     Ok(())
+}
+
+/// Separate simulation progress and snapshot publication time.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct ServerTimeline {
+    /// Latest simulation frontier.
+    pub simulation_tick: CompletedTick,
+    /// Most recent broadcast time.
+    pub broadcast_tick: CompletedTick,
+}
+/// Tick-bound writes shared with the room's authoritative mutation paths.
+pub struct ReplicationWorld<'a> {
+    room: &'a mut ServerRoom,
+    tick: CompletedTick,
+}
+impl ReplicationWorld<'_> {
+    /// Encode and upsert a typed component.
+    pub fn upsert_replicated<T: ReplicateShadow>(
+        &mut self,
+        e: EntityKey,
+        c: TypedComponent<T>,
+        value: &T,
+        sleeping: bool,
+    ) -> Result<u64, ReplicationError> {
+        self.room
+            .upsert_replicated(e, c, self.tick, value, sleeping)
+    }
+    /// Publish quantized words.
+    pub fn upsert_component(
+        &mut self,
+        e: EntityKey,
+        c: ComponentId,
+        words: &[u32],
+        sleeping: bool,
+    ) -> Result<u64, ReplicationError> {
+        self.room.upsert_component(e, c, self.tick, words, sleeping)
+    }
+    /// Fence off a deleted component.
+    pub fn remove_component(&mut self, e: EntityKey, c: ComponentId) -> bool {
+        self.room.remove_at(e, c, self.tick)
+    }
+    /// Tear down all state for this incarnation.
+    pub fn despawn(&mut self, e: EntityKey, reason: ExitReason) {
+        self.room.despawn_at(e, self.tick, reason);
+    }
+    /// Set the authenticated owner.
+    pub fn set_owner(&mut self, e: EntityKey, p: PeerId) {
+        self.room.set_owner(e, p);
+    }
+    /// Select the structural fence domain.
+    pub fn set_scope(&mut self, e: EntityKey, s: ScopeId) {
+        self.room.dependencies.set_entity_scope(e, s);
+    }
+    /// Define a parent visibility edge.
+    pub fn set_parent(&mut self, e: EntityKey, parent: Option<EntityKey>) {
+        self.room.dependencies.set_entity_parent(e, parent);
+    }
+    /// Assign the initial component contract.
+    pub fn set_spawn_layout(&mut self, e: EntityKey, l: SpawnLayoutId) -> bool {
+        self.room.set_spawn_layout(e, l)
+    }
+    /// Attach an owner-only echo.
+    pub fn set_prediction_key(&mut self, e: EntityKey, k: PredictionKey) {
+        self.room.set_prediction_key(e, k);
+    }
+    /// Set a component co-packing constraint.
+    pub fn set_packing_group(&mut self, e: EntityKey, c: ComponentId, g: PackingGroupId) {
+        self.room.dependencies.set_packing_group(e, c, g);
+    }
+    /// Select a receiver commit group.
+    pub fn set_apply_group(&mut self, e: EntityKey, c: ComponentId, g: ApplyGroupId) {
+        if g.0 == 0 {
+            self.room.dependencies.apply_groups.remove(&(e, c));
+        } else {
+            self.room.dependencies.apply_groups.insert((e, c), g);
+        }
+    }
+    /// Set the default interval for this entity.
+    pub fn set_min_send_interval(&mut self, e: EntityKey, ticks: u16) {
+        self.room
+            .dependencies
+            .set_entity_min_send_interval(e, ticks);
+    }
+    /// Add static room membership.
+    pub fn assign_interest_room(&mut self, e: EntityKey, r: InterestRoomId) {
+        self.room.dependencies.rooms.assign(e, r);
+    }
+    /// Drop static room membership.
+    pub fn remove_interest_room(&mut self, e: EntityKey, r: InterestRoomId) {
+        self.room.dependencies.rooms.remove(e, r);
+    }
+    /// Change observer subscriptions.
+    pub fn interest_rooms_mut(&mut self) -> &mut StaticRoomInterest {
+        &mut self.room.dependencies.rooms
+    }
 }

@@ -32,7 +32,7 @@ pub enum Lane {
     /// Strictly ordered structural and control messages.
     ReliableOrdered = 4,
     /// Strictly ordered gameplay commands and RPCs.
-    ReliableOrderedGameplay = 5,
+    ReliableGameplay = 5,
 }
 impl Lane {
     /// Number of semantic lanes, independent of physical stream count.
@@ -44,7 +44,7 @@ impl Lane {
         Self::ReliableUnordered,
         Self::ReliableBulk,
         Self::ReliableOrdered,
-        Self::ReliableOrderedGameplay,
+        Self::ReliableGameplay,
     ];
     /// Decode a lane discriminant, rejecting reserved values.
     pub const fn from_u8(byte: u8) -> Option<Self> {
@@ -54,7 +54,7 @@ impl Lane {
             2 => Some(Self::ReliableUnordered),
             3 => Some(Self::ReliableBulk),
             4 => Some(Self::ReliableOrdered),
-            5 => Some(Self::ReliableOrderedGameplay),
+            5 => Some(Self::ReliableGameplay),
             _ => None,
         }
     }
@@ -72,7 +72,7 @@ impl Lane {
     }
     /// Whether messages require in-order delivery within the lane.
     pub const fn is_ordered(self) -> bool {
-        matches!(self, Self::ReliableOrdered | Self::ReliableOrderedGameplay)
+        matches!(self, Self::ReliableOrdered | Self::ReliableGameplay)
     }
     /// Zero-based index into lane arrays.
     #[inline]
@@ -328,7 +328,7 @@ impl OutboundMessage {
     #[must_use]
     pub fn reliable_gameplay(payload: impl Into<Payload>) -> Self {
         Self {
-            lane: Lane::ReliableOrderedGameplay,
+            lane: Lane::ReliableGameplay,
             payload: payload.into(),
             deadline: None,
         }

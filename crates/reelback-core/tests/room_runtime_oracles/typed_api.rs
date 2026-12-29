@@ -436,7 +436,11 @@ fn td03_duplicate_clean_public_and_dirty_owner_intersects_to_none() {
                 tick: CompletedTick(1),
                 mtu: 512,
                 pack_budget_bytes: 512,
-                policy: &|_, _| (0, 1),
+                policy: &|_, _| reelback_core::SendPolicy {
+                    packing_group: reelback_core::PackingGroupId(0),
+                    min_interval_ticks: 1,
+                    ..Default::default()
+                },
             },
             &mut dgram,
         )
@@ -472,7 +476,11 @@ fn td03_duplicate_clean_public_and_dirty_owner_intersects_to_none() {
                 tick: CompletedTick(2),
                 mtu: 512,
                 pack_budget_bytes: 512,
-                policy: &|_, _| (0, 1),
+                policy: &|_, _| reelback_core::SendPolicy {
+                    packing_group: reelback_core::PackingGroupId(0),
+                    min_interval_ticks: 1,
+                    ..Default::default()
+                },
             },
             &mut dgram,
         )
@@ -660,8 +668,9 @@ fn td09_client_scope_ack_overflow_fails_closed() {
                 payload.extend_from_slice(&eid.to_le_bytes());
                 payload.extend_from_slice(&0u32.to_le_bytes());
                 payload.extend_from_slice(&1u64.to_le_bytes());
+                payload.extend([0; 12]);
                 payload.push(ViewMask::PUBLIC.bits());
-                payload.extend_from_slice(&[0, 0, 0]);
+                payload.extend_from_slice(&[0, 0, 0, 0]);
             }
             srv_tight
                 .mux_mut()
@@ -728,8 +737,9 @@ fn wave_b4_scope_lifecycle_is_gated_on_in_game_and_server_unmount_releases_peer_
     spawn_payload.extend_from_slice(&77u64.to_le_bytes());
     spawn_payload.extend_from_slice(&0u32.to_le_bytes());
     spawn_payload.extend_from_slice(&1u64.to_le_bytes());
+    spawn_payload.extend([0; 12]);
     spawn_payload.push(ViewMask::PUBLIC.bits());
-    spawn_payload.extend_from_slice(&[0, 0, 0]);
+    spawn_payload.extend_from_slice(&[0, 0, 0, 0]);
     srv.mux_mut()
         .try_send(sid, OutboundMessage::reliable_ordered(spawn_payload), t0)
         .unwrap();
@@ -897,6 +907,15 @@ fn stationary_reupgrade_after_only_the_first_wide_ack_reaches_server() {
     server
         .upsert_replicated(e, actor, CompletedTick(2), &original, false)
         .unwrap();
+    // Open the component lifetime before fast-lane state becomes eligible.
+    broadcast(&mut server, 2, ViewMask::ALL);
+    let mut structural = vec![];
+    let _ = client.poll(now, PollBudget::default(), &mut structural);
+    assert!(matches!(
+        structural.as_slice(),
+        [ClientRoomEvent::ComponentInserted { .. }]
+    ));
+    let _ = server.poll(now, PollBudget::default(), &mut vec![]);
     broadcast(&mut server, 2, ViewMask::ALL);
     broadcast(&mut server, 3, ViewMask::PUBLIC);
     let mut views = Vec::new();

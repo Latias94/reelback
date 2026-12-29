@@ -41,6 +41,8 @@ pub struct DesyncReport {
 /// Observability event emitted by `reelback-core` to an optional [`TelemetrySink`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TelemetryEvent {
+    /// A co-packing unit cannot fit the physical datagram.
+    OversizedUnit(crate::OversizedUnitReport),
     /// A rollback replayed `steps` frames starting at `restore_frame`.
     RollbackExecuted {
         /// Historical frame restored.
@@ -242,7 +244,7 @@ impl TelemetrySink for NetDbgBitProfiler {
                     entry.max_record_bits = bits;
                 }
             }
-            TelemetryEvent::BudgetDrop { .. } => {
+            TelemetryEvent::OversizedUnit(_) | TelemetryEvent::BudgetDrop { .. } => {
                 self.budget_drops = self.budget_drops.saturating_add(1);
             }
             TelemetryEvent::RollbackExecuted { steps, .. } => {

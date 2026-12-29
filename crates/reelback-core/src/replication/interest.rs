@@ -54,42 +54,41 @@ impl DualRadiusInterest {
             exit_radius_sq: clamped_exit,
         }
     }
-
-    /// Computes the transitive visibility closure over coupled physics islands, parent hierarchies,
-    /// or support platforms in `O(V + E)` via reverse-adjacency BFS regardless of map iteration
-    /// order (eliminating quadratic fixed-point rescans on reversed island chains).
-    pub fn expand_atomic_islands(
-        visible: &mut BTreeSet<EntityKey>,
-        island_members: &BTreeMap<u32, Vec<EntityKey>>,
-    ) {
-        if visible.is_empty() || island_members.is_empty() {
-            return;
+}
+/// Computes the transitive visibility closure over coupled physics islands, parent hierarchies,
+/// or support platforms in `O(V + E)` via reverse-adjacency BFS regardless of map iteration
+/// order (eliminating quadratic fixed-point rescans on reversed island chains).
+pub fn expand_atomic_islands(
+    visible: &mut BTreeSet<EntityKey>,
+    island_members: &BTreeMap<u32, Vec<EntityKey>>,
+) {
+    if visible.is_empty() || island_members.is_empty() {
+        return;
+    }
+    let islands: Vec<&[EntityKey]> = island_members.values().map(Vec::as_slice).collect();
+    let mut entity_to_islands: BTreeMap<EntityKey, Vec<usize>> = BTreeMap::new();
+    for (idx, members) in islands.iter().enumerate() {
+        for &entity in *members {
+            entity_to_islands.entry(entity).or_default().push(idx);
         }
-        let islands: Vec<&[EntityKey]> = island_members.values().map(Vec::as_slice).collect();
-        let mut entity_to_islands: BTreeMap<EntityKey, Vec<usize>> = BTreeMap::new();
-        for (idx, members) in islands.iter().enumerate() {
-            for &entity in *members {
-                entity_to_islands.entry(entity).or_default().push(idx);
-            }
-        }
-        let mut visited_island = vec![false; islands.len()];
-        let mut queue: VecDeque<EntityKey> = visible.iter().copied().collect();
-        while let Some(entity) = queue.pop_front() {
-            let Some(adj) = entity_to_islands.get(&entity) else {
-                continue;
-            };
-            for &island_idx in adj {
-                if let Some(vis_flag) = visited_island.get_mut(island_idx) {
-                    if *vis_flag {
-                        continue;
-                    }
-                    *vis_flag = true;
+    }
+    let mut visited_island = vec![false; islands.len()];
+    let mut queue: VecDeque<EntityKey> = visible.iter().copied().collect();
+    while let Some(entity) = queue.pop_front() {
+        let Some(adj) = entity_to_islands.get(&entity) else {
+            continue;
+        };
+        for &island_idx in adj {
+            if let Some(vis_flag) = visited_island.get_mut(island_idx) {
+                if *vis_flag {
+                    continue;
                 }
-                if let Some(members) = islands.get(island_idx) {
-                    for &member in *members {
-                        if visible.insert(member) {
-                            queue.push_back(member);
-                        }
+                *vis_flag = true;
+            }
+            if let Some(members) = islands.get(island_idx) {
+                for &member in *members {
+                    if visible.insert(member) {
+                        queue.push_back(member);
                     }
                 }
             }
@@ -99,13 +98,7 @@ impl DualRadiusInterest {
 
 impl DualRadiusInterest {
     /// Evaluate distance hysteresis for the current membership.
-    pub fn evaluate(
-        &self,
-        _peer: PeerId,
-        _entity: EntityKey,
-        distance_sq: u64,
-        currently_visible: bool,
-    ) -> InterestDecision {
+    pub fn evaluate_distance(&self, distance_sq: u64, currently_visible: bool) -> InterestDecision {
         if currently_visible {
             if distance_sq > self.exit_radius_sq {
                 InterestDecision::Exit
@@ -118,7 +111,11 @@ impl DualRadiusInterest {
             InterestDecision::Exit
         }
     }
-
+}
+/// Default owner and observer field selection.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct OwnershipProjection;
+impl OwnershipProjection {
     /// Select public and owner visibility.
     pub fn view_mask(&self, peer: PeerId, _entity: EntityKey, owner: Option<PeerId>) -> ViewMask {
         if owner == Some(peer) {
@@ -304,5 +301,142 @@ impl QuarantineTable {
             }
         }
         out
+    }
+}
+
+use reelback_wire::ComponentId;
+/// Semantic observer profile independent of the field bit width.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ProjectionId(pub u8);
+/// Permission ceiling for a projection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectionSpec {
+    /// Maximum visible field set.
+    pub view: ViewMask,
+    /// Explicit component allowlist, or all components when absent.
+    pub allowed_components: Option<Vec<ComponentId>>,
+}
+/// Fail-closed semantic permission table.
+#[derive(Debug, Default, Clone)]
+pub struct ProjectionTable(BTreeMap<ProjectionId, ProjectionSpec>);
+impl ProjectionTable {
+    /// No profiles initially.
+    pub fn new() -> Self {
+        Self::default()
+    }
+    /// Define or replace a profile.
+    pub fn register(&mut self, id: ProjectionId, mut spec: ProjectionSpec) {
+        if let Some(list) = &mut spec.allowed_components {
+            list.sort_unstable();
+            list.dedup();
+        }
+        self.0.insert(id, spec);
+    }
+    /// Intersect a requested view with a component's permissions.
+    pub fn project(
+        &self,
+        id: ProjectionId,
+        component: ComponentId,
+        requested: ViewMask,
+    ) -> Option<ViewMask> {
+        let spec = self.0.get(&id)?;
+        let view = spec.view.intersection(requested);
+        (view != ViewMask::NONE
+            && spec
+                .allowed_components
+                .as_ref()
+                .is_none_or(|list| list.binary_search(&component).is_ok()))
+        .then_some(view)
+    }
+}
+/// Static visibility room.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct InterestRoomId(pub u32);
+/// Predicate composable with host-provided spatial and ownership tests.
+pub trait InterestFilter {
+    /// Membership for this observer.
+    fn visible(&self, peer: PeerId, entity: EntityKey) -> bool;
+}
+impl<F: Fn(PeerId, EntityKey) -> bool> InterestFilter for F {
+    fn visible(&self, p: PeerId, e: EntityKey) -> bool {
+        self(p, e)
+    }
+}
+/// Observer subscriptions and entity membership.
+#[derive(Debug, Default, Clone)]
+pub struct StaticRoomInterest {
+    peers: BTreeMap<PeerId, BTreeSet<InterestRoomId>>,
+    entities: BTreeMap<EntityKey, BTreeSet<InterestRoomId>>,
+}
+impl StaticRoomInterest {
+    /// Subscribe a peer.
+    pub fn join(&mut self, p: PeerId, r: InterestRoomId) {
+        self.peers.entry(p).or_default().insert(r);
+    }
+    /// Unsubscribe a peer.
+    pub fn leave(&mut self, p: PeerId, r: InterestRoomId) {
+        if let Some(set) = self.peers.get_mut(&p) {
+            set.remove(&r);
+            if set.is_empty() {
+                self.peers.remove(&p);
+            }
+        }
+    }
+    /// Add one membership.
+    pub fn assign(&mut self, e: EntityKey, r: InterestRoomId) {
+        self.entities.entry(e).or_default().insert(r);
+    }
+    /// Remove one membership.
+    pub fn remove(&mut self, e: EntityKey, r: InterestRoomId) {
+        if let Some(set) = self.entities.get_mut(&e) {
+            set.remove(&r);
+            if set.is_empty() {
+                self.entities.remove(&e);
+            }
+        }
+    }
+    /// Forget a destroyed entity.
+    pub fn clear_entity(&mut self, e: EntityKey) {
+        self.entities.remove(&e);
+    }
+}
+impl InterestFilter for StaticRoomInterest {
+    fn visible(&self, p: PeerId, e: EntityKey) -> bool {
+        self.peers
+            .get(&p)
+            .zip(self.entities.get(&e))
+            .is_some_and(|(a, b)| !a.is_disjoint(b))
+    }
+}
+/// Team membership and owner overrides.
+#[derive(Debug, Default)]
+pub struct TeamVisibility {
+    /// Current peer teams.
+    pub peers: BTreeMap<PeerId, u32>,
+    /// Teams allowed to see each entity.
+    pub entities: BTreeMap<EntityKey, u32>,
+    /// Explicit owners.
+    pub owners: BTreeMap<EntityKey, PeerId>,
+}
+impl InterestFilter for TeamVisibility {
+    fn visible(&self, p: PeerId, e: EntityKey) -> bool {
+        self.owners.get(&e) == Some(&p)
+            || self
+                .peers
+                .get(&p)
+                .zip(self.entities.get(&e))
+                .is_some_and(|(a, b)| a == b)
+    }
+}
+/// Combine spatial, room and team predicates. Force visibility bypasses all predicates.
+pub struct ComposedInterest<'a> {
+    /// All predicates must pass for normal visibility.
+    pub filters: &'a [&'a dyn InterestFilter],
+    /// Explicit visibility overrides.
+    pub force_visible: &'a BTreeSet<EntityKey>,
+}
+impl InterestFilter for ComposedInterest<'_> {
+    fn visible(&self, p: PeerId, e: EntityKey) -> bool {
+        self.force_visible.contains(&e) || self.filters.iter().all(|f| f.visible(p, e))
     }
 }

@@ -7,7 +7,9 @@ mod baseline;
 mod client;
 mod cut;
 mod input_buffer;
-pub use cut::{ConfirmationCutPart, ConfirmationCutTracker, ScopeEpochTracker};
+pub use cut::*;
+mod predicted;
+pub use predicted::*;
 mod server;
 mod wire;
 pub(crate) use wire::build_app_outbound_message;
@@ -23,9 +25,53 @@ use crate::transport::{DisconnectReason, Lane, PayloadLimits};
 
 pub use client::{ClientRoom, InputPacingAdvice, PacingSource, ServerTimelineEstimate};
 pub use input_buffer::{InputIngestOutcome, PeerInputBuffer, PeerInputBufferConfig};
-pub use server::{ConfirmationCutPlan, EntityMetaTable, ServerRoom};
+pub use server::*;
 
 use crate::wire_tags::*;
+use crate::{ExitReason, LifecycleStamp, PredictionKey, ScopeId, SpawnLayoutId};
+/// Recipients among in-game sessions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EventAudience {
+    /// Every ready peer.
+    Broadcast,
+    /// One connection.
+    Peer(SessionId),
+    /// Current and pending observers.
+    Observers(EntityKey),
+    /// Authenticated owner.
+    Owner(EntityKey),
+}
+/// Fence for independently ordered gameplay messages.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeliveryDependency {
+    /// No wait.
+    Immediate,
+    /// Wait for this incarnation.
+    AfterSpawn(EntityKey),
+    /// Wait for structural progress.
+    AtStructuralEpoch {
+        /// Fence domain.
+        scope: ScopeId,
+        /// Minimum epoch.
+        epoch: u32,
+    },
+}
+/// Gameplay message after causal delivery.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GameplayEvent {
+    /// Game-defined type.
+    pub event_id: u16,
+    /// Occurrence tick.
+    pub tick: CompletedTick,
+    /// Required progress.
+    pub dependency: DeliveryDependency,
+    /// Host bytes.
+    pub payload: crate::Payload,
+}
+/// Oldest events are evicted at this limit or after ten seconds.
+pub const MAX_PENDING_GAMEPLAY_EVENTS: usize = 256;
+/// Aggregate waiting body limit. Larger individual events are discarded.
+pub const MAX_PENDING_GAMEPLAY_EVENT_BYTES: usize = 256 * 1024;
 
 /// Disconnect reason code passed to [`DisconnectReason::AuthRejected`] when a client presents a
 /// mismatched [`reelback_wire::SchemaFingerprint`] during the `Loading -> InGame` handshake.
@@ -37,10 +83,10 @@ pub const DUPLICATE_PEER_DISCONNECT_CODE: u16 = 409;
 pub(crate) const MAX_SCOPE_RECORDS_PER_MSG: usize = 256;
 /// Fixed header bytes for lifecycle batch messages (`tag + u16 count`).
 pub(crate) const SCOPE_BATCH_HEADER_BYTES: usize = 3;
-/// Wire bytes for one `Spawn` command (`kind + net_id + inc + spawn_gen + view + compact_slot24`).
-pub(crate) const SCOPE_SPAWN_RECORD_BYTES: usize = 25;
-/// Wire bytes for one `Despawn` or `ScopeAck` command (`kind + net_id + inc + spawn_gen`).
-pub(crate) const SCOPE_DESPAWN_OR_ACK_RECORD_BYTES: usize = 21;
+/// Base size of a stamped spawn before optional layout and prediction metadata.
+pub(crate) const SCOPE_SPAWN_RECORD_BYTES: usize = 38;
+/// Wire bytes for one `ScopeAck` command (`kind + net_id + inc + spawn_gen`).
+pub(crate) const SCOPE_ACK_RECORD_BYTES: usize = 21;
 /// Maximum opaque client input payload length in one input record.
 pub(crate) const MAX_CLIENT_INPUT_PAYLOAD_BYTES: usize = 1024;
 /// Maximum redundant inputs packed into a single `WIRE_TAG_CLIENT_INPUT_BUNDLE` datagram.
@@ -48,7 +94,7 @@ pub(crate) const MAX_INPUT_BUNDLE_ENTRIES: usize = 16;
 /// Fixed wire size of a `WIRE_TAG_SERVER_INPUT_ACK` datagram on `Lane::UnreliableFast`.
 pub const SERVER_INPUT_ACK_BYTES: usize = 36;
 /// Readiness protocol including negotiated pacing limits and sequenced arrival samples.
-pub const ROOM_PROTOCOL_VERSION: u8 = 2;
+pub const ROOM_PROTOCOL_VERSION: u8 = 3;
 /// Incompatible readiness payload.
 pub const PROTOCOL_MISMATCH: u16 = 426;
 /// The link cannot carry mandatory input acknowledgements.
@@ -176,7 +222,7 @@ pub struct ServerRoomConfig {
     pub input_ack_policy: InputAckPolicy,
     /// Maximum state datagram size budget (clamped per peer to `PayloadLimits::max_unreliable_payload`).
     pub max_datagram_bytes: usize,
-    /// Maximum `Spawn` / `Despawn` commands emitted per peer per tick (clamped to 256).
+    /// Maximum structural commands emitted per peer per tick (clamped to 256).
     pub max_lifecycle_cmds_per_tick: usize,
     /// When `true` (recommended default), state records for an entity are only sent after the
     /// client acknowledges its `Spawn` command (`EntitySpawned` strictly precedes `ComponentUpdated`).
@@ -421,21 +467,60 @@ pub enum ClientEvent<W, B> {
         /// Structured disconnect cause.
         reason: DisconnectReason,
     },
-    /// Authoritative entity entered scope at `spawn_gen` under `view`.
+    /// Gameplay message has satisfied its causal dependency.
+    GameplayEventReceived(GameplayEvent),
+    /// Begin a lifetime.
     EntitySpawned {
-        /// Spawned entity identity.
+        /// Target incarnation.
         entity: EntityKey,
-        /// Monotonic per-peer lifecycle generation.
-        spawn_gen: u64,
-        /// Initial observer view mask snapshot at Spawn time.
+        /// Authoritative lifetime and boundary.
+        stamp: LifecycleStamp,
+        /// Observer visibility.
+        view: ViewMask,
+        /// Initial component contract.
+        layout: Option<SpawnLayoutId>,
+        /// Owner prediction echo.
+        prediction_key: Option<PredictionKey>,
+    },
+    /// End a lifetime.
+    EntityDespawned {
+        /// Target incarnation.
+        entity: EntityKey,
+        /// Authoritative lifetime and boundary.
+        stamp: LifecycleStamp,
+        /// Cause of exit.
+        reason: ExitReason,
+    },
+    /// Begin a component lifetime.
+    ComponentInserted {
+        /// Target incarnation.
+        entity: EntityKey,
+        /// Authoritative lifetime and boundary.
+        stamp: LifecycleStamp,
+        /// Affected schema.
+        component: ComponentId,
+        /// Observer visibility.
         view: ViewMask,
     },
-    /// Authoritative entity exited scope or despawned; local baselines and interpolation track cleared.
-    EntityDespawned {
-        /// Despawned entity identity.
+    /// End a component lifetime.
+    ComponentRemoved {
+        /// Target incarnation.
         entity: EntityKey,
-        /// Lifecycle generation torn down.
-        spawn_gen: u64,
+        /// Authoritative lifetime and boundary.
+        stamp: LifecycleStamp,
+        /// Affected schema.
+        component: ComponentId,
+    },
+    /// All required fields are materialized for the first time.
+    EntityReady {
+        /// Target incarnation.
+        entity: EntityKey,
+        /// Authoritative lifetime and boundary.
+        stamp: LifecycleStamp,
+        /// Initial component contract.
+        layout: Option<SpawnLayoutId>,
+        /// Owner prediction echo.
+        prediction_key: Option<PredictionKey>,
     },
     /// Component snapshot at delivery. The revision lookup can already reflect a later view.
     ComponentUpdated {
@@ -491,18 +576,60 @@ impl ClientEventRef<'_> {
             Self::Connected { limits } => Owned::Connected { limits },
             Self::Disconnected { reason } => Owned::Disconnected { reason },
             Self::InGameConfirmed => Owned::InGameConfirmed,
+            Self::GameplayEventReceived(event) => Owned::GameplayEventReceived(event),
             Self::EntitySpawned {
                 entity,
-                spawn_gen,
+                stamp,
                 view,
+                layout,
+                prediction_key,
             } => Owned::EntitySpawned {
                 entity,
-                spawn_gen,
+                stamp,
+                view,
+                layout,
+                prediction_key,
+            },
+            Self::EntityDespawned {
+                entity,
+                stamp,
+                reason,
+            } => Owned::EntityDespawned {
+                entity,
+                stamp,
+                reason,
+            },
+            Self::ComponentInserted {
+                entity,
+                stamp,
+                component,
+                view,
+            } => Owned::ComponentInserted {
+                entity,
+                stamp,
+                component,
                 view,
             },
-            Self::EntityDespawned { entity, spawn_gen } => {
-                Owned::EntityDespawned { entity, spawn_gen }
-            }
+            Self::ComponentRemoved {
+                entity,
+                stamp,
+                component,
+            } => Owned::ComponentRemoved {
+                entity,
+                stamp,
+                component,
+            },
+            Self::EntityReady {
+                entity,
+                stamp,
+                layout,
+                prediction_key,
+            } => Owned::EntityReady {
+                entity,
+                stamp,
+                layout,
+                prediction_key,
+            },
             Self::BaselineMissingSent { entity, component } => {
                 Owned::BaselineMissingSent { entity, component }
             }

@@ -268,6 +268,8 @@ const CUT_TTL_US: u64 = 30_000_000;
 #[derive(Debug, Clone)]
 struct PendingCut {
     arrival: Arrival,
+    exposed: core::cell::Cell<bool>,
+    notified: bool,
     generation: u32,
     parts: BTreeMap<u8, Vec<ConfirmationCutEntry>>,
     bytes: usize,
@@ -297,16 +299,16 @@ const MAX_PENDING_CUTS_PER_SCOPE: usize = 32;
 /// Tracks multi-part Mode B state batches per `(ScopeId, CompletedTick)` without blocking `StateAck`
 /// or unrelated scopes on Lane 4 HOL delays, automatically pruning superseded older ticks (ADR-0004).
 #[derive(Debug, Default, Clone)]
-pub struct ConfirmationCutTracker {
+pub struct CutAssembler {
     pending: BTreeMap<CutKey, PendingCut>,
     incomplete: BTreeSet<Arrival>,
     waiting: BTreeSet<Arrival>,
     bytes: usize,
     serial: u64,
-    materialized: BTreeMap<ScopeId, CompletedTick>,
+    confirmed: BTreeMap<ScopeId, CompletedTick>,
 }
 
-impl ConfirmationCutTracker {
+impl CutAssembler {
     /// Creates an empty tracker.
     #[must_use]
     pub const fn new() -> Self {
@@ -316,11 +318,11 @@ impl ConfirmationCutTracker {
             waiting: BTreeSet::new(),
             bytes: 0,
             serial: 0,
-            materialized: BTreeMap::new(),
+            confirmed: BTreeMap::new(),
         }
     }
 
-    /// Number of currently tracked pending incomplete cuts across all scopes.
+    /// Number of incomplete and unconfirmed cuts across all scopes.
     #[inline]
     #[must_use]
     pub fn pending_len(&self) -> usize {
@@ -335,25 +337,62 @@ impl ConfirmationCutTracker {
         Some(cut)
     }
 
-    pub(crate) fn expire(&mut self, now: Timestamp) {
-        while let Some(&(at, _, key)) = self.incomplete.first()
+    /// Expire both incomplete and unconfirmed cuts.
+    pub fn expire(&mut self, now: Timestamp) {
+        while let Some(&(at, _, key)) = self
+            .incomplete
+            .first()
+            .into_iter()
+            .chain(self.waiting.first())
+            .min()
             && now.saturating_sub(at) >= CUT_TTL_US
         {
             self.remove(key);
         }
     }
 
-    // A single admission path owns generation, mask, payloads, and all budget debits.
-    /// Admit one nonzero generation after validating its byte charge and decoding its entries.
-    pub fn receive(
+    /// Decode one tagged part. Completion only identifies a candidate for epoch checks.
+    pub fn ingest_part(
+        &mut self,
+        payload: &[u8],
+        schemas: &SchemaTable,
+        budget: &mut BudgetTracker,
+        now: Timestamp,
+    ) -> Result<Option<(ScopeId, CompletedTick)>, DecodeError> {
+        if payload.first() != Some(&WIRE_TAG_CONFIRMATION_CUT) {
+            return Err(DecodeError::SchemaMismatch);
+        }
+        let (part, generation) = decode_header(payload, budget)?;
+        let charge = measure_entries(payload, schemas)?;
+        self.admit(part, generation, now, charge, || {
+            decode_entries(payload, schemas, budget)
+        })
+    }
+    /// Ingest already decoded entries, charging their resident size.
+    pub fn ingest_entries(
         &mut self,
         part: ConfirmationCutPart,
         generation: u32,
         now: Timestamp,
-        epochs: &ScopeEpochTracker,
-        measure: impl FnOnce() -> Result<usize, DecodeError>,
+        entries: Vec<ConfirmationCutEntry>,
+    ) -> Result<Option<(ScopeId, CompletedTick)>, DecodeError> {
+        let charge = entries.iter().fold(
+            entries
+                .capacity()
+                .saturating_mul(size_of::<ConfirmationCutEntry>()),
+            |n, e| n.saturating_add(e.words.capacity().saturating_mul(size_of::<u32>())),
+        );
+        self.admit(part, generation, now, charge, || Ok(entries))
+    }
+    fn admit(
+        &mut self,
+        part: ConfirmationCutPart,
+        generation: u32,
+        now: Timestamp,
+        charge: usize,
         decode: impl FnOnce() -> Result<Vec<ConfirmationCutEntry>, DecodeError>,
-    ) -> Result<Option<ConfirmationCut>, DecodeError> {
+    ) -> Result<Option<CutKey>, DecodeError> {
+        self.expire(now);
         if generation == 0
             || !(1..=64).contains(&part.expected_parts)
             || part.part_index >= part.expected_parts
@@ -362,7 +401,7 @@ impl ConfirmationCutTracker {
         }
         let key = (part.scope, part.tick);
         if self
-            .materialized_tick(part.scope)
+            .confirmed_frontier(part.scope)
             .is_some_and(|t| part.tick <= t)
         {
             return Ok(None);
@@ -400,7 +439,7 @@ impl ConfirmationCutTracker {
                 scope_victim = Some(oldest);
             }
         }
-        let charge = measure()?.saturating_add(size_of::<(u8, Vec<ConfirmationCutEntry>)>());
+        let charge = charge.saturating_add(size_of::<(u8, Vec<ConfirmationCutEntry>)>());
         if charge > MAX_PENDING_CUT_BYTES - retained {
             return Err(DecodeError::BudgetExceeded);
         }
@@ -427,6 +466,8 @@ impl ConfirmationCutTracker {
             let arrival = (now, self.serial, key);
             self.incomplete.insert(arrival);
             PendingCut {
+                notified: false,
+                exposed: core::cell::Cell::new(false),
                 generation,
                 arrival,
                 parts: BTreeMap::new(),
@@ -448,45 +489,86 @@ impl ConfirmationCutTracker {
         }
         self.incomplete.remove(&cut.arrival);
         self.waiting.insert(cut.arrival);
-        Ok(self.try_materialize_scope(part.scope, epochs))
+        Ok(Some(key))
     }
 
-    /// Re-evaluates complete cuts after a structural epoch update.
-    pub fn try_materialize_scope(
+    fn ready(&self, key: CutKey, epochs: &ScopeEpochTracker) -> Option<ConfirmationCut> {
+        let cut = self.pending.get(&key)?;
+        if !cut.is_parts_complete() || epochs.epoch(key.0) < cut.required_structural_epoch {
+            return None;
+        }
+        cut.exposed.set(true);
+        Some(ConfirmationCut {
+            scope: key.0,
+            tick: key.1,
+            required_structural_epoch: cut.required_structural_epoch,
+            entries: cut.parts.values().flatten().cloned().collect(),
+        })
+    }
+    pub(super) fn notification(
         &mut self,
         scope: ScopeId,
         epochs: &ScopeEpochTracker,
     ) -> Option<ConfirmationCut> {
-        let first = (scope, CompletedTick(0));
-        let (&key, _) = self
-            .pending
-            .range(first..=(scope, CompletedTick(u64::MAX)))
+        let cut = self.peek_ready_cut(scope, epochs)?;
+        let c = self.pending.get_mut(&(scope, cut.tick))?;
+        (!core::mem::replace(&mut c.notified, true)).then_some(cut)
+    }
+    /// Latest structurally eligible snapshot for one scope. Retained until explicit confirmation.
+    pub fn peek_ready_cut(
+        &self,
+        scope: ScopeId,
+        epochs: &ScopeEpochTracker,
+    ) -> Option<ConfirmationCut> {
+        self.pending
+            .range((scope, CompletedTick(0))..=(scope, CompletedTick(u64::MAX)))
             .rev()
-            .find(|(_, c)| {
-                c.is_parts_complete() && epochs.epoch(scope) >= c.required_structural_epoch
-            })?;
-        let cut = self.remove(key)?;
-        while let Some((&old, _)) = self.pending.range(first..key).next() {
+            .find_map(|(&key, _)| self.ready(key, epochs))
+    }
+    /// Every eligible snapshot in tick then scope order.
+    pub fn ready_cuts(&self, epochs: &ScopeEpochTracker) -> Vec<ConfirmationCut> {
+        let mut ready: Vec<_> = self
+            .waiting
+            .iter()
+            .filter_map(|a| self.ready(a.2, epochs))
+            .collect();
+        ready.sort_unstable_by_key(|c| (c.tick, c.scope));
+        ready
+    }
+    /// Commit an exposed cut after host success, pruning the superseded prefix.
+    pub fn confirm_applied(&mut self, scope: ScopeId, tick: CompletedTick) -> bool {
+        let key = (scope, tick);
+        if !self.pending.get(&key).is_some_and(|c| c.exposed.get()) {
+            return false;
+        }
+        while let Some((&old, _)) = self.pending.range((scope, CompletedTick(0))..=key).next() {
             self.remove(old);
         }
-        self.materialized.insert(scope, key.1);
-        Some(ConfirmationCut {
-            scope,
-            tick: key.1,
-            required_structural_epoch: cut.required_structural_epoch,
-            entries: cut.parts.into_values().flatten().collect(),
-        })
+        self.confirmed.insert(scope, tick);
+        true
     }
-
+    /// Reject a specific assembly without moving the confirmed frontier.
+    pub fn discard_cut(&mut self, scope: ScopeId, tick: CompletedTick) -> bool {
+        self.remove((scope, tick)).is_some()
+    }
+    // Complete authority received in this same poll is independent of the
+    // simulated branch. Preserve those snapshots for subsequent transactions.
+    pub(super) fn rewind_replay(&mut self, restore_frame: BeforeFrame) {
+        self.rewind(restore_frame, true);
+    }
     /// Rewinds an external split-batch tracker alongside a restored rollback branch.
     /// Incomplete parts from the discarded suffix must not combine with new arrivals.
     pub fn rewind_to(&mut self, restore_frame: BeforeFrame) {
-        self.pending
-            .retain(|&(_, tick), _| tick.get() < restore_frame.get());
+        self.rewind(restore_frame, false);
+    }
+    fn rewind(&mut self, restore_frame: BeforeFrame, keep_complete: bool) {
+        self.pending.retain(|&(_, tick), cut| {
+            tick.get() < restore_frame.get() || keep_complete && cut.is_parts_complete()
+        });
         self.incomplete.retain(|a| self.pending.contains_key(&a.2));
         self.waiting.retain(|a| self.pending.contains_key(&a.2));
         self.bytes = self.pending.values().map(|c| c.bytes).sum();
-        self.materialized.retain(|_, tick| {
+        self.confirmed.retain(|_, tick| {
             if let Some(previous) = restore_frame.checked_sub(1) {
                 *tick = (*tick).min(previous.after_step());
                 true
@@ -496,10 +578,10 @@ impl ConfirmationCutTracker {
         });
     }
 
-    /// Highest materialized tick for `scope`.
+    /// Highest confirmed tick for `scope`.
     #[must_use]
-    pub fn materialized_tick(&self, scope: ScopeId) -> Option<CompletedTick> {
-        self.materialized.get(&scope).copied()
+    pub fn confirmed_frontier(&self, scope: ScopeId) -> Option<CompletedTick> {
+        self.confirmed.get(&scope).copied()
     }
 }
 
@@ -509,8 +591,7 @@ mod cut_admission_tests {
 
     #[test]
     fn invalid_parts_cannot_evict_scope_or_global_budget_victims() {
-        let epochs = ScopeEpochTracker::new();
-        let mut tracker = ConfirmationCutTracker::new();
+        let mut tracker = CutAssembler::new();
         let part = ConfirmationCutPart {
             scope: ScopeId(1),
             tick: CompletedTick(0),
@@ -523,15 +604,14 @@ mod cut_admission_tests {
         for t in 0..32 {
             assert!(
                 tracker
-                    .receive(
+                    .admit(
                         ConfirmationCutPart {
                             tick: CompletedTick(t),
                             ..part
                         },
                         1,
                         Timestamp::ZERO,
-                        &epochs,
-                        || Ok(charge),
+                        charge,
                         || Ok(Vec::new())
                     )
                     .is_ok()
@@ -539,12 +619,8 @@ mod cut_admission_tests {
         }
         let arrivals = tracker.incomplete.clone();
         for scope in [ScopeId(1), ScopeId(2)] {
-            for size in [
-                Err(DecodeError::ValueOutOfRange),
-                Ok(MAX_PENDING_CUT_BYTES),
-                Ok(charge),
-            ] {
-                let result = tracker.receive(
+            for size in [usize::MAX, MAX_PENDING_CUT_BYTES, charge] {
+                let result = tracker.admit(
                     ConfirmationCutPart {
                         scope,
                         tick: CompletedTick(32),
@@ -552,8 +628,7 @@ mod cut_admission_tests {
                     },
                     1,
                     Timestamp::ZERO,
-                    &epochs,
-                    || size,
+                    size,
                     || Err(DecodeError::UnexpectedEof),
                 );
                 assert!(result.is_err());
@@ -564,18 +639,95 @@ mod cut_admission_tests {
         }
         assert!(
             tracker
-                .receive(
+                .admit(
                     ConfirmationCutPart {
                         part_index: 1,
                         ..part
                     },
                     1,
                     Timestamp::ZERO,
-                    &epochs,
-                    || Ok(0),
+                    0,
                     || Ok(Vec::new())
                 )
-                .is_ok_and(|cut| cut.is_some_and(|c| c.tick == CompletedTick(0)))
+                .is_ok_and(|cut| cut.is_some_and(|c| c.1 == CompletedTick(0)))
         );
+    }
+}
+
+/// Game-defined authoritative projection version.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ProjectionLayoutId(pub u16);
+/// Minimum coverage for a scope. Extra visible fields are allowed.
+#[derive(Debug, Default, Clone)]
+pub struct CoverageRule {
+    /// Accept a cut containing no records when there are no required entries.
+    pub allow_empty: bool,
+    /// Mandatory exact identities and views.
+    pub required_entries: Vec<(EntityKey, ComponentId, ViewMask)>,
+    /// Mandatory components on every represented entity.
+    pub required_components_per_entity: Vec<(ComponentId, ViewMask)>,
+}
+/// Authoritative snapshot failed projection validation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CoverageError {
+    /// Empty snapshot forbidden.
+    Empty(ScopeId),
+    /// Entry absent or missing required view bits.
+    Missing(EntityKey, ComponentId, ViewMask),
+    /// Ambiguous repeated record.
+    Duplicate(EntityKey, ComponentId),
+}
+/// Local projection contract independent of transport assembly.
+#[derive(Debug, Default)]
+pub struct AuthorityCoverage {
+    /// Layout selected by the host.
+    pub layout: ProjectionLayoutId,
+    rules: BTreeMap<ScopeId, CoverageRule>,
+}
+impl AuthorityCoverage {
+    /// Start with nonempty cuts required everywhere.
+    pub fn new(layout: ProjectionLayoutId) -> Self {
+        Self {
+            layout,
+            ..Self::default()
+        }
+    }
+    /// Set the contract for one scope.
+    pub fn set_rule(&mut self, scope: ScopeId, rule: CoverageRule) {
+        self.rules.insert(scope, rule);
+    }
+    /// Verify exact entries and minimum bit coverage before a rollback transaction.
+    pub fn validate_cut(&self, cut: &ConfirmationCut) -> Result<(), CoverageError> {
+        let default = CoverageRule::default();
+        let rule = self.rules.get(&cut.scope).unwrap_or(&default);
+        if cut.entries.is_empty() && !rule.allow_empty {
+            return Err(CoverageError::Empty(cut.scope));
+        }
+        let mut index = BTreeMap::new();
+        let mut entities = BTreeSet::new();
+        for e in &cut.entries {
+            entities.insert(e.entity);
+            if index.insert((e.entity, e.component), e.view).is_some() {
+                return Err(CoverageError::Duplicate(e.entity, e.component));
+            }
+        }
+        for (entity, component, view) in
+            rule.required_entries
+                .iter()
+                .copied()
+                .chain(entities.into_iter().flat_map(|e| {
+                    rule.required_components_per_entity
+                        .iter()
+                        .map(move |&(c, v)| (e, c, v))
+                }))
+        {
+            if !index
+                .get(&(entity, component))
+                .is_some_and(|v| v.contains(view))
+            {
+                return Err(CoverageError::Missing(entity, component, view));
+            }
+        }
+        Ok(())
     }
 }

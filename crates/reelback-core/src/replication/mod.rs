@@ -8,7 +8,10 @@ pub mod scope;
 pub use batch_codec::*;
 pub use scheduler::*;
 pub use scope::*;
-mod interest;
+pub mod bindings;
+/// Spatial hysteresis, projection policies and composable visibility.
+pub mod interest;
+pub use bindings::*;
 mod lag_comp;
 mod peer;
 mod shadow;
@@ -20,11 +23,9 @@ use reelback_wire::{ComponentId, DecodeError, EncodeError};
 
 use crate::timeline::CompletedTick;
 
-pub use interest::{DualRadiusInterest, InterestDecision, QuarantineEntry, QuarantineTable};
+pub use interest::*;
 pub use lag_comp::{LagCompBackend, LagCompHit, LagCompQuery, LagCompRay};
-pub use peer::{
-    MAX_RECORDS_PER_STATE_BATCH, PeerBaseline, PeerReplicationState, SentRecordMeta, SleepingDebt,
-};
+pub use peer::{MAX_RECORDS_PER_STATE_BATCH, PeerBaseline, PeerReplicationState, SentRecordMeta};
 pub use shadow::{ShadowSlot, ShadowTable};
 pub use spatial::{SpatialGridConfig, SpatialGridError, SpatialGridInterest, SpatialPos};
 
@@ -37,6 +38,8 @@ pub enum ReplicationError {
     UnknownSchema(ComponentId),
     /// Referenced `(EntityKey, ComponentId)` does not exist in [`ShadowTable`].
     MissingShadowEntry,
+    /// A newer incarnation already owns this network ID.
+    StaleIncarnation(crate::EntityKey),
     /// A shadow update would rewind a component.
     StaleTick {
         /// Most recent accepted tick.
@@ -93,6 +96,7 @@ impl fmt::Display for ReplicationError {
                 provided.get(),
                 latest.get()
             ),
+            Self::StaleIncarnation(e) => write!(f, "stale entity incarnation {e:?}"),
             Self::MissingShadowEntry => f.write_str("missing shadow table entry"),
             Self::WordLengthMismatch { expected, actual } => {
                 write!(

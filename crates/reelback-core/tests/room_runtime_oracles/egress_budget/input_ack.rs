@@ -100,7 +100,7 @@ fn continuous_inputs_leave_the_full_mtu_available_for_atomic_groups() {
     for id in 1..=3 {
         room.server
             .entity_meta()
-            .set_entity_replication_group(entity(id, 0), 1);
+            .set_entity_packing_group(entity(id, 0), reelback_core::PackingGroupId(1));
     }
     room.step(1, 3);
     let sid = room.clients[0].driver().session_id();
@@ -272,7 +272,11 @@ fn malformed_envelopes_cannot_apply_either_half_of_a_full_key_batch() {
                 tick: CompletedTick(2),
                 mtu: 512 - ACK_BYTES,
                 pack_budget_bytes: 512 - ACK_BYTES,
-                policy: &|_, _| (0, 1),
+                policy: &|_, _| reelback_core::SendPolicy {
+                    packing_group: reelback_core::PackingGroupId(0),
+                    min_interval_ticks: 1,
+                    ..Default::default()
+                },
             },
             &mut frame[ACK_BYTES..],
         )

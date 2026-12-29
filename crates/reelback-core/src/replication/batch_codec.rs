@@ -5,6 +5,7 @@ use reelback_wire::{
     SchemaTable, StateEncoding, ViewMask,
 };
 
+use super::{ApplyGroupId, PackingGroupId, SendPolicy};
 use crate::identity::{EntityKey, NetworkEntityId, PeerId, SessionEntitySlot};
 use crate::replication::{
     MAX_RECORDS_PER_STATE_BATCH, PeerReplicationState, ReplicationError, SentRecordMeta,
@@ -12,6 +13,32 @@ use crate::replication::{
 };
 use crate::timeline::CompletedTick;
 use crate::wire_tags::*;
+/// Why a unit was deferred.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeferredReason {
+    /// Packet already contains other records.
+    MtuFull,
+    /// Applied mask is full.
+    RecordCap,
+    /// Pacing allowance exhausted.
+    EgressBudget,
+    /// Component interval has not elapsed.
+    RateLimited,
+    /// Cannot fit even in an empty packet.
+    OversizedUnit,
+}
+/// Identity of an unsendable unit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OversizedUnitReport {
+    /// Packing constraint of the first record.
+    pub packing_group: PackingGroupId,
+    /// Commit constraint of the first record.
+    pub apply_group: ApplyGroupId,
+    /// First record identity.
+    pub first_entity: EntityKey,
+    /// Size in records.
+    pub record_count: usize,
+}
 /// Summary of one MTU-bounded state batch datagram produced by [`MtuStateDatagramPacker`].
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct PackedBatchSummary {
@@ -25,6 +52,12 @@ pub struct PackedBatchSummary {
     pub deferred_count: usize,
     /// Number of records in units too large for an empty datagram or its record limit.
     pub oversized_count: usize,
+    /// First permanently oversized unit, if any.
+    pub oversized_unit: Option<OversizedUnitReport>,
+    /// Most recent deferral, with permanent failures taking precedence.
+    pub deferred_reason: Option<DeferredReason>,
+    /// Candidates excluded by send intervals.
+    pub rate_limited_count: usize,
 }
 
 /// Telemetry tuple retained for one prepared record until [`MtuStateDatagramPacker::commit`].
@@ -61,7 +94,7 @@ pub struct PackRequest<'a> {
     /// Slot bindings and spawn authorization, if available.
     pub scoped: Option<&'a ScopedEntities>,
     /// Atomic group (zero for independent records) and minimum interval in ticks.
-    pub policy: &'a dyn Fn(EntityKey, ComponentId) -> (u32, u16),
+    pub policy: &'a dyn Fn(EntityKey, ComponentId) -> SendPolicy,
 
     /// Normal payload allowance after control traffic.
     pub pack_budget_bytes: usize,
@@ -116,7 +149,7 @@ impl BatchStage {
                             if let Some(prefix_len) = encode_record_prefix(
                                 req.scoped,
                                 schemas,
-                                cand,
+                                (cand, item.policy.apply_group),
                                 &meta,
                                 len,
                                 &mut prefix,
@@ -274,16 +307,30 @@ impl MtuStateDatagramPacker {
         reserved: usize,
     ) -> Result<PackedBatchSummary, ReplicationError> {
         normalize_candidates(&mut self.candidates_scratch, req.candidates, req.scoped);
-        rank_units(&req, &self.candidates_scratch, &mut self.ranked);
+        let rate_limited_count = rank_units(&req, &self.candidates_scratch, &mut self.ranked);
+        let mut deferred_reason = (rate_limited_count > 0).then_some(DeferredReason::RateLimited);
+        let mut oversized_unit = None;
         let mtu = req.mtu.min(out_buf.len());
         let mut cursor = STATE_BATCH_HEADER_BYTES;
         let mut oversized = 0;
         for unit in self.ranked.chunk_by(RankedCandidate::same_unit) {
-            if unit.len() > MAX_RECORDS_PER_STATE_BATCH {
+            let mut report = || {
                 oversized += unit.len();
+                if let Some(first) = unit.first() {
+                    oversized_unit.get_or_insert(OversizedUnitReport {
+                        packing_group: first.policy.packing_group,
+                        apply_group: first.policy.apply_group,
+                        first_entity: first.candidate.entity,
+                        record_count: unit.len(),
+                    });
+                }
+            };
+            if unit.len() > MAX_RECORDS_PER_STATE_BATCH {
+                report();
                 continue;
             }
             if self.stage.metas_scratch.len() + unit.len() > MAX_RECORDS_PER_STATE_BATCH {
+                deferred_reason = Some(DeferredReason::RecordCap);
                 continue;
             }
             let end = if unit.first().is_some_and(|v| v.critical) {
@@ -297,11 +344,16 @@ impl MtuStateDatagramPacker {
                 cursor += n;
                 continue;
             }
+            deferred_reason = Some(if end.saturating_add(reserved) < physical_mtu {
+                DeferredReason::EgressBudget
+            } else {
+                DeferredReason::MtuFull
+            });
             // Test the empty physical packet independently of remaining space, ACK
             // reservation and rate limits. The sizing pass publishes no metadata.
             let empty = physical_mtu.saturating_sub(STATE_BATCH_HEADER_BYTES);
             if remaining == empty {
-                oversized += unit.len();
+                report();
                 continue;
             }
             let reclaimed = end.saturating_add(reserved).saturating_sub(cursor);
@@ -323,8 +375,11 @@ impl MtuStateDatagramPacker {
                     .encode_unit(&req, unit, &mut [], empty)?
                     .is_none()
             {
-                oversized += unit.len();
+                report();
             }
+        }
+        if oversized > 0 {
+            deferred_reason = Some(DeferredReason::OversizedUnit);
         }
         let peer = req.peer;
         let tick = req.tick;
@@ -337,6 +392,9 @@ impl MtuStateDatagramPacker {
                 bytes_written: 0,
                 deferred_count: deferred,
                 oversized_count: oversized,
+                oversized_unit,
+                deferred_reason,
+                rate_limited_count,
             });
         }
 
@@ -357,6 +415,9 @@ impl MtuStateDatagramPacker {
             bytes_written: cursor,
             deferred_count: deferred,
             oversized_count: oversized,
+            oversized_unit,
+            deferred_reason,
+            rate_limited_count,
         })
     }
 
@@ -431,6 +492,7 @@ pub enum RecordApplyOutcome {
 
 #[derive(Debug, Clone, Copy)]
 struct StagedRecord {
+    apply_group: ApplyGroupId,
     rec_idx: usize,
     entity: EntityKey,
     spawn_gen: u64,
@@ -471,6 +533,8 @@ impl StateBatchDecodeScratch {
 /// A fully validated batch record. Missing baselines have no decoded words.
 #[derive(Debug, Clone, Copy)]
 pub struct DecodedRecord<'a> {
+    /// Datagram-local atomic commit group.
+    pub apply_group: ApplyGroupId,
     /// Datagram identifier used by the state ACK.
     pub batch_id: u32,
     /// Resolved entity incarnation.
@@ -495,7 +559,12 @@ pub struct DecodedRecord<'a> {
 /// Whole-batch atomic: [`Self::on_record`] is ONLY invoked after every record in the datagram
 /// passes framing, wire-gate, trailing-data, and `BudgetTracker` checks.
 pub trait StateBatchSink {
-    /// Fields materialized in a successfully loaded baseline. Legacy sinks supply full baselines.
+    /// Read-only authorization before any member is delivered. A positive answer
+    /// commits the sink to accepting this record in the subsequent callback.
+    fn can_apply_record(&self, _record: &DecodedRecord<'_>) -> bool {
+        true
+    }
+    /// Fields materialized in a successfully loaded baseline. Override for partial field coverage.
     fn materialized_fields(&self, _entity: EntityKey, _component: ComponentId, _rev: u64) -> u64 {
         u64::MAX
     }
@@ -567,9 +636,21 @@ pub fn decode_compact_state_batch_datagram(
     let caps = budget.budget();
     let count_by_entity = u16::from(record_count) > caps.max_components_per_entity
         || u16::from(record_count) > caps.max_entities_per_packet;
+    let mut failed = [ApplyGroupId(0); MAX_RECORDS_PER_STATE_BATCH];
+    let mut failures = 0;
+    let mut has_groups = false;
+    let mut reject = |group: ApplyGroupId| {
+        if group.0 != 0
+            && let Some(slot) = failed.get_mut(failures)
+        {
+            *slot = group;
+            failures += 1;
+        }
+    };
     // Phase 1: Decode and validate EVERY record into staging buffers (zero sink mutations on error).
     for rec_idx in 0..usize::from(record_count) {
         let RecordPrefix {
+            apply_group,
             target,
             schema,
             base_rev,
@@ -577,6 +658,7 @@ pub fn decode_compact_state_batch_datagram(
             view,
             payload_len,
         } = parse_prefix(schemas, &mut bytes, &mut resolve_slot)?;
+        has_groups |= apply_group.0 != 0;
         let comp_id = schema.id();
         if payload_len > MAX_SINGLE_RECORD_BYTES {
             return Err(DecodeError::BudgetExceeded);
@@ -623,8 +705,20 @@ pub fn decode_compact_state_batch_datagram(
             return Err(DecodeError::ValueOutOfRange);
         }
         let Some((entity, spawn_gen)) = target else {
+            reject(apply_group);
             continue;
         };
+        // A second write to the same destination could invalidate a preflight
+        // decision during commit. Grouped datagrams must have disjoint writes.
+        if has_groups
+            && scratch.staged_records.iter().any(|prev| {
+                (prev.apply_group.0 != 0 || apply_group.0 != 0)
+                    && prev.entity == entity
+                    && prev.component == comp_id
+            })
+        {
+            return Err(DecodeError::ValueOutOfRange);
+        }
         let enc = ((base_rev == 0 || baseline.is_some())
             && decoded.materialized_mask == schema.fields_for_view(view))
         .then_some(decoded.encoding);
@@ -638,6 +732,7 @@ pub fn decode_compact_state_batch_datagram(
             0
         };
         scratch.staged_records.push(StagedRecord {
+            apply_group,
             rec_idx,
             entity,
             spawn_gen,
@@ -657,31 +752,40 @@ pub fn decode_compact_state_batch_datagram(
         return Err(DecodeError::TrailingData);
     }
 
-    // Phase 2: Commit staged records to sink and build `applied_mask` strictly from sink outcomes.
-    let mut applied_mask = 0u64;
-    for idx in 0..scratch.staged_records.len() {
-        let Some(&rec) = scratch.staged_records.get(idx) else {
-            break;
-        };
-        let words = if rec.word_len == 0 {
-            &[]
-        } else {
-            scratch
-                .staged_words
-                .get(rec.word_start..rec.word_start + rec.word_len)
-                .unwrap_or(&[])
-        };
-        let outcome = sink.on_record(DecodedRecord {
-            batch_id,
-            entity: rec.entity,
-            spawn_gen: rec.spawn_gen,
-            component: rec.component,
-            record_rev: rec.record_rev,
-            view: rec.view,
-            tick,
-            action: rec.action,
-            decoded_words: words,
-        });
+    let record = |rec: &StagedRecord| DecodedRecord {
+        apply_group: rec.apply_group,
+        batch_id,
+        entity: rec.entity,
+        spawn_gen: rec.spawn_gen,
+        component: rec.component,
+        record_rev: rec.record_rev,
+        view: rec.view,
+        tick,
+        action: rec.action,
+        decoded_words: scratch
+            .staged_words
+            .get(rec.word_start..rec.word_start + rec.word_len)
+            .unwrap_or_default(),
+    };
+    // Preflight the complete datagram, including noncontiguous groups and expired slots.
+    for rec in &scratch.staged_records {
+        if rec.apply_group.0 != 0
+            && (rec.action == DecodedRecordAction::MissingBaseline
+                || !sink.can_apply_record(&record(rec)))
+        {
+            reject(rec.apply_group);
+        }
+    }
+    let mut applied_mask = 0;
+    for rec in &scratch.staged_records {
+        if rec.action == DecodedRecordAction::MissingBaseline {
+            sink.on_record(record(rec));
+            continue;
+        }
+        if rec.apply_group.0 != 0 && failed.contains(&rec.apply_group) {
+            continue;
+        }
+        let outcome = sink.on_record(record(rec));
         if matches!(
             outcome,
             RecordApplyOutcome::Applied | RecordApplyOutcome::AlreadyMaterialized
@@ -696,7 +800,7 @@ pub fn decode_compact_state_batch_datagram(
 fn encode_record_prefix(
     compact: Option<&ScopedEntities>,
     schemas: &SchemaTable,
-    cand: PriorityCandidate,
+    (cand, apply_group): (PriorityCandidate, ApplyGroupId),
     meta: &SentRecordMeta,
     payload_len: usize,
     dst: &mut [u8; COMPACT_STATE_RECORD_MAX_PREFIX_BYTES],
@@ -733,7 +837,12 @@ fn encode_record_prefix(
             .copy_from_slice(&cand.spawn_gen.to_le_bytes());
         pos = 23;
     }
-    pos = write_varint_u64(u64::from(schema_idx), dst, pos)?;
+    // Low 16 bits are the compact schema. Zero group leaves its canonical bytes unchanged.
+    pos = write_varint_u64(
+        u64::from(schema_idx) | (u64::from(apply_group.0) << 16),
+        dst,
+        pos,
+    )?;
     pos = write_varint_u64(record_rev, dst, pos)?;
     if has_base_rev {
         pos = write_varint_u64(rev_diff, dst, pos)?;
@@ -787,6 +896,7 @@ fn read_canonical_varint_u64(src: &mut ByteReader<'_>) -> Result<u64, DecodeErro
 }
 
 struct RecordPrefix<'a> {
+    apply_group: ApplyGroupId,
     target: Option<(EntityKey, u64)>,
     schema: &'a reelback_wire::ComponentSchema,
     base_rev: u64,
@@ -821,7 +931,9 @@ fn parse_prefix<'a>(
     let has_base_rev = ((hdr24 >> 22) & 1) != 0;
 
     let schema_idx_raw = read_canonical_varint_u64(bytes)?;
-    let schema_idx = u16::try_from(schema_idx_raw).map_err(|_| DecodeError::SchemaMismatch)?;
+    let schema_idx = schema_idx_raw as u16;
+    let apply_group =
+        ApplyGroupId(u16::try_from(schema_idx_raw >> 16).map_err(|_| DecodeError::SchemaMismatch)?);
     let schema = schemas
         .get_by_compact_index(schema_idx)
         .ok_or(DecodeError::SchemaMismatch)?;
@@ -846,6 +958,7 @@ fn parse_prefix<'a>(
     let payload_len_raw = read_canonical_varint_u64(bytes)?;
     let payload_len = usize::try_from(payload_len_raw).map_err(|_| DecodeError::BudgetExceeded)?;
     Ok(RecordPrefix {
+        apply_group,
         target,
         schema,
         base_rev,
@@ -853,4 +966,34 @@ fn parse_prefix<'a>(
         view,
         payload_len,
     })
+}
+
+/// Decodes a wire component record produced by [`PeerReplicationState::encode_component_for_peer`] into `target_words`.
+/// Pair baseline words with the view actually materialized for that revision.
+/// Unchanged fields outside that view cannot be inherited during promotion.
+pub fn decode_component_record(
+    schemas: &SchemaTable,
+    component: ComponentId,
+    current_view: ViewMask,
+    baseline: Option<(&[u32], ViewMask)>,
+    reader: &mut BitReader<'_>,
+    budget: &mut BudgetTracker,
+    target_words: &mut [u32],
+) -> Result<StateEncoding, ReplicationError> {
+    let schema = schemas
+        .get(component)
+        .ok_or(ReplicationError::UnknownSchema(component))?;
+    let decoded = schema.decode_into(
+        baseline.map(|(words, view)| (words, schema.fields_for_view(view))),
+        current_view,
+        reader,
+        budget,
+        target_words,
+    )?;
+    if decoded.materialized_mask != schema.fields_for_view(current_view)
+        || (decoded.encoding == StateEncoding::Delta && baseline.is_none())
+    {
+        return Err(reelback_wire::DecodeError::SchemaMismatch.into());
+    }
+    Ok(decoded.encoding)
 }

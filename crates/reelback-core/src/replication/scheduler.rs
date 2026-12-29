@@ -93,23 +93,22 @@ impl PriorityCandidate {
     }
 }
 
-/// Scheduled candidate ordered by descending accumulated priority with deterministic tie-break.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ScheduledRecord {
-    /// Target entity.
-    pub entity: EntityKey,
-    /// Target component ID.
-    pub component: ComponentId,
-    /// Active observer [`ViewMask`].
-    pub view: ViewMask,
-    /// Per-peer AOI lifecycle generation copied from [`PriorityCandidate`].
-    pub spawn_gen: u64,
-    /// Current accumulated priority score (`base_relevance * ticks_unsent` saturating).
-    pub accumulated_priority: u32,
-    /// Consecutive ticks this record has waited to be sent (`>= 1`).
-    pub ticks_unsent: u32,
+/// Nonzero sender co-packing constraint.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct PackingGroupId(pub u32);
+/// Nonzero atomic receiver group within a datagram.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ApplyGroupId(pub u16);
+/// Scheduling and commit constraints for one component.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct SendPolicy {
+    /// Sender co-packing unit.
+    pub packing_group: PackingGroupId,
+    /// Receiver commit unit, also implying co-packing.
+    pub apply_group: ApplyGroupId,
+    /// Minimum broadcast tick separation.
+    pub min_interval_ticks: u16,
 }
-
 #[derive(Debug, Clone, Copy, Default)]
 struct AccumulatorEntry {
     min_interval: Option<u16>,
@@ -123,13 +122,10 @@ struct AccumulatorEntry {
 /// Deduplicates repeated `(EntityKey, ComponentId)` candidates within one tick (taking maximum
 /// `base_relevance` and conservative view intersection if conflicting) so one entity can never
 /// double-accumulate or double-pack within a single tick. The packer applies send intervals
-/// after deduplication, when both the broadcast tick and ACK state are available. The standalone
-/// [Self::accumulate_and_rank] scorer has no clock and ignores intervals.
+/// after deduplication, when both the broadcast tick and ACK state are available.
 #[derive(Debug, Default, Clone)]
 pub struct PriorityAccumulator {
     entries: BTreeMap<(EntityKey, ComponentId), AccumulatorEntry>,
-    scratch: Vec<ScheduledRecord>,
-    dedup_scratch: Vec<PriorityCandidate>,
 }
 
 impl PriorityAccumulator {
@@ -138,8 +134,6 @@ impl PriorityAccumulator {
     pub const fn new() -> Self {
         Self {
             entries: BTreeMap::new(),
-            scratch: Vec::new(),
-            dedup_scratch: Vec::new(),
         }
     }
 
@@ -188,51 +182,6 @@ impl PriorityAccumulator {
         (entry.accumulated, entry.ticks_unsent, cooling_down)
     }
 
-    /// Pre-reserves scratch scheduling capacity so warm ticks perform zero allocations.
-    pub fn reserve_scratch(&mut self, capacity: usize) {
-        if self.scratch.capacity() < capacity {
-            self.scratch.reserve(capacity - self.scratch.len());
-        }
-        if self.dedup_scratch.capacity() < capacity {
-            self.dedup_scratch
-                .reserve(capacity - self.dedup_scratch.len());
-        }
-    }
-
-    /// Deduplicates candidates by `(entity, component)`, accumulates `base_relevance` once per
-    /// unique key, and returns a slice sorted in descending accumulated priority order
-    /// (deterministic tie-break on `(EntityKey, ComponentId)`).
-    pub fn accumulate_and_rank(&mut self, candidates: &[PriorityCandidate]) -> &[ScheduledRecord] {
-        self.dedup_scratch.clear();
-        self.dedup_scratch.extend_from_slice(candidates);
-        dedup_candidates_in_place(&mut self.dedup_scratch);
-
-        self.scratch.clear();
-        for cand in &self.dedup_scratch {
-            let key = (cand.entity, cand.component);
-            let rel = cand.base_relevance.max(1);
-            let entry = self.entries.entry(key).or_default();
-            entry.accumulated = entry.accumulated.saturating_add(rel);
-            entry.ticks_unsent = entry.ticks_unsent.saturating_add(1);
-            self.scratch.push(ScheduledRecord {
-                entity: cand.entity,
-                component: cand.component,
-                view: cand.view,
-                spawn_gen: cand.spawn_gen,
-                accumulated_priority: entry.accumulated,
-                ticks_unsent: entry.ticks_unsent,
-            });
-        }
-        self.scratch.sort_unstable_by(|a, b| {
-            b.accumulated_priority
-                .cmp(&a.accumulated_priority)
-                .then_with(|| b.ticks_unsent.cmp(&a.ticks_unsent))
-                .then_with(|| a.entity.cmp(&b.entity))
-                .then_with(|| a.component.cmp(&b.component))
-        });
-        &self.scratch
-    }
-
     /// Pre-warms a persistent map entry for `(entity, component)` so tight-MTU deferred ticks
     /// perform strictly zero heap allocations even on the first deferral.
     pub fn warm_entity(&mut self, entity: EntityKey, component: ComponentId) {
@@ -267,14 +216,10 @@ impl PriorityAccumulator {
         }
     }
 
-    /// Resets accumulated priority for `(entity, component)` once packed into an outbound datagram.
-    pub fn mark_sent(&mut self, entity: EntityKey, component: ComponentId) {
-        if let Some(entry) = self.entries.get_mut(&(entity, component)) {
-            entry.accumulated = 0;
-            entry.ticks_unsent = 0;
-        }
+    /// Drop all scheduling state for one component.
+    pub fn clear_component(&mut self, entity: EntityKey, component: ComponentId) {
+        self.entries.remove(&(entity, component));
     }
-
     /// Returns current `(accumulated_priority, ticks_unsent)` for diagnostics and testing.
     #[must_use]
     pub fn inspect(&self, entity: EntityKey, component: ComponentId) -> Option<(u32, u32)> {
@@ -376,7 +321,8 @@ pub(super) struct RankedCandidate {
     pub record: ResolvedRecord,
     pub critical: bool,
     pub candidate: PriorityCandidate,
-    group: u32,
+    group: u64,
+    pub policy: SendPolicy,
     rank: (u32, u32),
     throttled: bool,
 }
@@ -391,7 +337,7 @@ pub(super) fn rank_units(
     req: &PackRequest<'_>,
     candidates: &[PriorityCandidate],
     ranked: &mut Vec<RankedCandidate>,
-) {
+) -> usize {
     ranked.clear();
     for &candidate in candidates {
         let Some(record) = req.peer.resolve_record(
@@ -402,12 +348,19 @@ pub(super) fn rank_units(
         ) else {
             continue;
         };
-        let (group, interval) = (req.policy)(candidate.entity, candidate.component);
+        let policy = (req.policy)(candidate.entity, candidate.component);
+        let group = if policy.apply_group.0 != 0 {
+            (1u64 << 32) | u64::from(policy.apply_group.0)
+        } else {
+            u64::from(policy.packing_group.0)
+        };
+        let interval = policy.min_interval_ticks;
         let (score, ticks, throttled) = req.priority.projection(candidate, req.tick, interval);
         let critical = record.urgency == RecordUrgency::CriticalFence;
         ranked.push(RankedCandidate {
             candidate,
             group,
+            policy,
             record,
             critical,
             throttled,
@@ -418,6 +371,29 @@ pub(super) fn rank_units(
         });
     }
     if ranked.iter().any(|item| item.group != 0) {
+        // A record in both domains joins their connected co-packing units.
+        let mut links = BTreeMap::new();
+        fn root(links: &BTreeMap<u64, u64>, mut id: u64) -> u64 {
+            while let Some(&parent) = links.get(&id) {
+                id = parent;
+            }
+            id
+        }
+        for item in ranked
+            .iter()
+            .filter(|r| r.policy.packing_group.0 != 0 && r.policy.apply_group.0 != 0)
+        {
+            let a = root(&links, u64::from(item.policy.packing_group.0));
+            let b = root(&links, item.group);
+            if a != b {
+                links.insert(a.max(b), a.min(b));
+            }
+        }
+        if !links.is_empty() {
+            for item in ranked.iter_mut() {
+                item.group = root(&links, item.group);
+            }
+        }
         ranked.sort_unstable_by_key(|item| item.group);
         for unit in ranked.chunk_by_mut(RankedCandidate::same_unit) {
             let wait = unit.iter().any(|item| item.throttled);
@@ -431,6 +407,7 @@ pub(super) fn rank_units(
             }
         }
     }
+    let total = ranked.len();
     ranked.retain(|item| item.critical || !item.throttled);
     ranked.sort_unstable_by_key(|item| {
         (
@@ -441,4 +418,5 @@ pub(super) fn rank_units(
             item.candidate.component,
         )
     });
+    total - ranked.len()
 }

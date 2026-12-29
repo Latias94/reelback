@@ -580,7 +580,7 @@ fn stripping_twenty_byte_ack_keeps_seven_byte_record_and_atomic_pair() {
             .unwrap();
         server
             .entity_meta()
-            .set_entity_replication_group(entity(n), 1);
+            .set_entity_packing_group(entity(n), reelback_core::PackingGroupId(1));
     }
     let candidates = [candidate(1, flag), candidate(2, links), candidate(3, links)];
     broadcast(&mut server, 1, &candidates);
@@ -629,8 +629,7 @@ mod allocations {
 #[test]
 fn sleeping_debt_is_available_at_the_crate_root() {
     let peer = PeerReplicationState::new(PeerId(1));
-    let debt: reelback_core::SleepingDebt<'_> = peer.sleeping_debt();
-    assert!(debt.is_empty());
+    assert!(!peer.has_sleeping_debt());
 }
 
 #[test]
@@ -671,7 +670,11 @@ fn warmed_first_sleep_deferred_atomic_group_and_ack_allocate_nothing() {
                         candidates: &candidates,
                         tick: CompletedTick(tick),
                         scoped: None,
-                        policy: &|_, _| (1, 0),
+                        policy: &|_, _| reelback_core::SendPolicy {
+                            packing_group: reelback_core::PackingGroupId(1),
+                            min_interval_ticks: 0,
+                            ..Default::default()
+                        },
                         mtu,
                         pack_budget_bytes: mtu,
                     },
@@ -679,7 +682,7 @@ fn warmed_first_sleep_deferred_atomic_group_and_ack_allocate_nothing() {
                 )
                 .unwrap();
             let batch = packer.commit(&mut peer, &mut priority).unwrap();
-            assert_eq!(peer.sleeping_debt().len(), 2);
+            assert_eq!(peer.sleeping_debt_iter().count(), 2);
             if tick == 1 {
                 assert_eq!(
                     (summary.record_count, summary.deferred_count, batch),
@@ -688,7 +691,7 @@ fn warmed_first_sleep_deferred_atomic_group_and_ack_allocate_nothing() {
             } else {
                 assert_eq!(summary.record_count, 2);
                 assert_eq!(peer.on_state_ack(batch, 3), 2);
-                assert!(peer.sleeping_debt().is_empty());
+                assert!(!peer.has_sleeping_debt());
             }
         }
     });
@@ -719,7 +722,11 @@ fn clearing_prepared_entity_preserves_batch_indices_without_resurrecting_debt() 
                     candidates: &candidates,
                     tick: CompletedTick(1),
                     scoped: None,
-                    policy: &|_, _| (0, 0),
+                    policy: &|_, _| reelback_core::SendPolicy {
+                        packing_group: reelback_core::PackingGroupId(0),
+                        min_interval_ticks: 0,
+                        ..Default::default()
+                    },
                     mtu,
                     pack_budget_bytes: mtu,
                 },
@@ -730,14 +737,14 @@ fn clearing_prepared_entity_preserves_batch_indices_without_resurrecting_debt() 
         let batch = packer.commit(&mut peer, &mut priority).unwrap();
         assert_eq!(batch, summary.batch_id);
         assert_eq!(peer.peek_next_batch_id(), batch + 1);
-        assert_eq!(peer.sleeping_debt().get(&(entity(1), id)), None);
+        assert_eq!(peer.sleeping_debt_rev(entity(1), id), None);
         assert_eq!(priority.inspect(entity(1), id), None);
         assert_eq!(peer.on_state_ack(batch, 1), 0);
         assert_eq!(peer.baseline(entity(1), id), None);
-        assert!(peer.sleeping_debt().contains_key(&(entity(2), id)));
+        assert!(peer.sleeping_debt_rev(entity(2), id).is_some());
         if mtu == 1200 {
             assert_eq!(peer.on_state_ack(batch, 2), 1);
-            assert!(peer.sleeping_debt().is_empty());
+            assert!(!peer.has_sleeping_debt());
         } else {
             assert_eq!(priority.inspect(entity(2), id), Some((1, 1)));
         }

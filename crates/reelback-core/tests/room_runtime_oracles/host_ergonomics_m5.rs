@@ -213,7 +213,11 @@ fn atomic_group_uses_best_priority_and_rolls_back_metadata_in_both_formats() {
                     tick,
                     mtu: 1200,
                     pack_budget_bytes: 1200,
-                    policy: &|_, _| (0, 1),
+                    policy: &|_, _| reelback_core::SendPolicy {
+                        packing_group: reelback_core::PackingGroupId(0),
+                        min_interval_ticks: 1,
+                        ..Default::default()
+                    },
                 },
                 &mut buf,
             )
@@ -232,7 +236,11 @@ fn atomic_group_uses_best_priority_and_rolls_back_metadata_in_both_formats() {
                     tick,
                     mtu: one,
                     pack_budget_bytes: one,
-                    policy: &|e, c| (group(e, c), 1),
+                    policy: &|e, c| reelback_core::SendPolicy {
+                        packing_group: reelback_core::PackingGroupId(group(e, c)),
+                        min_interval_ticks: 1,
+                        ..Default::default()
+                    },
                 },
                 &mut buf,
             )
@@ -264,7 +272,11 @@ fn atomic_group_uses_best_priority_and_rolls_back_metadata_in_both_formats() {
                     tick,
                     mtu: two,
                     pack_budget_bytes: two,
-                    policy: &|e, c| (group(e, c), 1),
+                    policy: &|e, c| reelback_core::SendPolicy {
+                        packing_group: reelback_core::PackingGroupId(group(e, c)),
+                        min_interval_ticks: 1,
+                        ..Default::default()
+                    },
                 },
                 &mut buf,
             )
@@ -302,7 +314,11 @@ fn atomic_group_uses_best_priority_and_rolls_back_metadata_in_both_formats() {
                     tick,
                     mtu: two,
                     pack_budget_bytes: two,
-                    policy: &|e, c| (group(e, c), 1),
+                    policy: &|e, c| reelback_core::SendPolicy {
+                        packing_group: reelback_core::PackingGroupId(group(e, c)),
+                        min_interval_ticks: 1,
+                        ..Default::default()
+                    },
                 },
                 &mut buf,
             )
@@ -352,8 +368,12 @@ fn group_record_cap_and_remaining_slots_never_split_entities() {
                     tick,
                     mtu: 4096,
                     pack_budget_bytes: 4096,
-                    policy: &|key, _| {
-                        (u32::from((first..=last).contains(&key.network_id.get())), 1)
+                    policy: &|key, _| reelback_core::SendPolicy {
+                        packing_group: reelback_core::PackingGroupId(u32::from(
+                            (first..=last).contains(&key.network_id.get()),
+                        )),
+                        min_interval_ticks: 1,
+                        ..Default::default()
                     },
                 },
                 &mut [0; 4096],
@@ -376,10 +396,18 @@ fn room_honors_component_override_and_entity_default_under_tight_mtu() {
     let (schemas, [a, b, c]) = components();
     let (mut server, mut client) = rooms(schemas, STATE_BATCH_HEADER_BYTES + 14);
     let key = entity(1, 0);
-    server.entity_meta().set_entity_replication_group(key, 7);
-    server.entity_meta().set_replication_group(key, c, 9);
-    server.entity_meta().set_replication_group(key, b, 9);
-    server.entity_meta().set_replication_group(key, b, 0);
+    server
+        .entity_meta()
+        .set_entity_packing_group(key, reelback_core::PackingGroupId(7));
+    server
+        .entity_meta()
+        .set_packing_group(key, c, reelback_core::PackingGroupId(9));
+    server
+        .entity_meta()
+        .set_packing_group(key, b, reelback_core::PackingGroupId(9));
+    server
+        .entity_meta()
+        .set_packing_group(key, b, reelback_core::PackingGroupId(0));
     for component in [a, b, c] {
         server
             .upsert_component(key, component, CompletedTick(1), &[42, 1], false)
@@ -400,7 +428,9 @@ fn room_honors_component_override_and_entity_default_under_tight_mtu() {
         client.latest_component_words(key, c),
         Some([42, 1].as_slice())
     );
-    server.entity_meta().set_entity_replication_group(key, 0);
+    server
+        .entity_meta()
+        .set_entity_packing_group(key, reelback_core::PackingGroupId(0));
     broadcast(&mut server, &mut client, 3, &visible, &candidates);
     assert!(client.latest_component_words(key, a).is_some());
 }
@@ -593,13 +623,13 @@ fn audit_p1_owner_entity_ref_does_not_leak_to_public_and_slots_exhaust_fresh_ind
     let s1 = scoped.slot_for(e1).unwrap();
     assert_eq!((s1.slot(), s1.generation()), (0, 0));
     let g1 = match scoped.iter_pending_commands().next().unwrap() {
-        reelback_core::ScopeLifecycleCmd::Spawn { spawn_gen, .. } => spawn_gen,
+        reelback_core::ScopeLifecycleCmd::Spawn { stamp, .. } => stamp.spawn_gen,
         _ => panic!("expected spawn"),
     };
     assert!(scoped.confirm_spawn_acked(e1, g1));
     scoped.sync_visible(&[]);
     let d1 = match scoped.iter_pending_commands().next().unwrap() {
-        reelback_core::ScopeLifecycleCmd::Despawn { spawn_gen, .. } => spawn_gen,
+        reelback_core::ScopeLifecycleCmd::Despawn { stamp, .. } => stamp.spawn_gen,
         _ => panic!("expected despawn"),
     };
     assert!(scoped.confirm_despawn_acked(e1, d1));
@@ -649,7 +679,11 @@ fn compact_exhaustion_retires_all_generations_and_uses_full_key() {
                 tick: CompletedTick(1),
                 mtu: 512,
                 pack_budget_bytes: 512,
-                policy: &|_, _| (0, 1),
+                policy: &|_, _| reelback_core::SendPolicy {
+                    packing_group: reelback_core::PackingGroupId(0),
+                    min_interval_ticks: 1,
+                    ..Default::default()
+                },
             },
             &mut buf,
         )

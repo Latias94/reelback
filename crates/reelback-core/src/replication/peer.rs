@@ -1,12 +1,9 @@
 //! Per-peer baseline tracking, ACK ring, sleeping debt, and view-promotion-safe encoding.
 
-use alloc::collections::{BTreeMap, VecDeque};
+use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 
-use reelback_wire::{
-    BitReader, BitWriter, BudgetTracker, ComponentId, EncodeError, SchemaTable, StateEncoding,
-    ViewMask,
-};
+use reelback_wire::{BitWriter, ComponentId, EncodeError, SchemaTable, StateEncoding, ViewMask};
 
 use crate::identity::{EntityKey, PeerId};
 use crate::timeline::CompletedTick;
@@ -68,17 +65,19 @@ pub struct SentRecordMeta {
     /// True if this record was encoded as `StateEncoding::Full` (replaces client view mask).
     pub is_full: bool,
     /// Peer invalidation epoch stamped at encode time so pre-invalidation records registered late
-    /// are automatically rejected without unbounded tombstone maps.
-    pub encode_epoch: u64,
+    /// are automatically rejected by key.
+    encode_epoch: Stamp,
     /// Monotonic per-peer send sequence assigned by `record_sent_batch`.
     pub send_seq: u64,
-    /// True if superseded in-place by `clear_entity` or `on_baseline_missing` (O(64) bounded guard).
-    pub invalidated: bool,
+
     shadow_slot: Option<ShadowSlot>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct PeerBaselineEntry {
+    // Cache the latest valid send stamp alongside the baseline. The ACK path
+    // needs only the existing baseline lookup and constant-time comparisons.
+    valid_stamp: Option<Stamp>,
     baseline: PeerBaseline,
     sleep_rev: Option<u64>,
     shadow_slot: Option<ShadowSlot>,
@@ -100,7 +99,7 @@ impl PeerBaselineEntry {
             self.acked_observer_view = None;
         }
         // First-principles unacked-demotion guard: if the server transmits a narrower view at the
-        // currently ACKed revision or later, a compliant receiver calling `decode_component_from_wire`
+        // currently ACKed revision or later, a compliant receiver calling `decode_component_record`
         // zeroes hidden fields immediately upon receipt — even if its `StateAck` is later dropped!
         // Conservatively narrowing `acked_view_mask` on send guarantees any future re-promotion
         // forces `Absolute` encoding instead of emitting a residual against zeroed hidden words.
@@ -123,65 +122,58 @@ const SENT_BATCH_RING_CAPACITY: usize = 64;
 /// Maximum component records tracked per `SentBatchRing` slot (matches 64-bit `applied_mask`).
 pub const MAX_RECORDS_PER_STATE_BATCH: usize = 64;
 
-/// Borrowed view of the outstanding sleep revisions in the peer baseline table.
-#[derive(Debug, Clone, Copy)]
-pub struct SleepingDebt<'a>(&'a BTreeMap<(EntityKey, ComponentId), PeerBaselineEntry>);
-impl<'a> SleepingDebt<'a> {
-    /// Revision required for this component, if awaiting acknowledgement.
-    pub fn get(&self, key: &(EntityKey, ComponentId)) -> Option<&'a u64> {
-        self.0.get(key)?.sleep_rev.as_ref()
-    }
-    /// Outstanding sleep revisions in entity and component order.
-    pub fn iter(&self) -> impl Iterator<Item = (&'a (EntityKey, ComponentId), &'a u64)> {
-        self.0
-            .iter()
-            .filter_map(|(key, entry)| Some((key, entry.sleep_rev.as_ref()?)))
-    }
-    /// Number of outstanding revisions.
-    pub fn len(&self) -> usize {
-        self.iter().count()
-    }
-    /// Whether all final states have been acknowledged.
-    pub fn is_empty(&self) -> bool {
-        self.iter().next().is_none()
-    }
-    /// Whether this component has an outstanding revision.
-    pub fn contains_key(&self, key: &(EntityKey, ComponentId)) -> bool {
-        self.get(key).is_some()
-    }
-}
-
-// A cleared key may have had no baseline at prepare time. Retain bounded
-// invalidations even for absent keys and fail closed if a stamp ages out.
+// A bounded loss of precision invalidates outstanding records conservatively.
 #[derive(Debug, PartialEq, Eq, Default)]
 struct Invalidations {
     epoch: u64,
-    recent: VecDeque<(EntityKey, Option<ComponentId>)>,
+    global_clear_epoch: u64,
+    entity_invalidation_epoch: BTreeMap<EntityKey, u64>,
+    component_invalidation_epoch: BTreeMap<(EntityKey, ComponentId), u64>,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Stamp {
+    global: u64,
+    entity: u64,
+    component: u64,
 }
 impl Invalidations {
     fn invalidate(&mut self, entity: EntityKey, component: Option<ComponentId>) {
         self.epoch = self.epoch.saturating_add(1);
-        if self.recent.len() == MAX_RECORDS_PER_STATE_BATCH {
-            self.recent.pop_front();
+        if self.entity_invalidation_epoch.len() + self.component_invalidation_epoch.len()
+            >= SENT_BATCH_RING_CAPACITY * MAX_RECORDS_PER_STATE_BATCH
+        {
+            self.global_clear_epoch = self.epoch;
+            self.entity_invalidation_epoch.clear();
+            self.component_invalidation_epoch.clear();
         }
-        self.recent.push_back((entity, component));
+        if let Some(c) = component {
+            self.component_invalidation_epoch
+                .insert((entity, c), self.epoch);
+        } else {
+            self.entity_invalidation_epoch.insert(entity, self.epoch);
+        }
     }
-    fn valid(&self, stamp: u64, entity: EntityKey, component: ComponentId) -> bool {
-        let Some(age) = self.epoch.checked_sub(stamp) else {
-            return false;
-        };
-        age == 0
-            || age <= self.recent.len() as u64
-                && !self
-                    .recent
-                    .iter()
-                    .rev()
-                    .take(age as usize)
-                    .any(|&(e, c)| e == entity && c.is_none_or(|id| id == component))
+    fn stamp(&self, e: EntityKey, c: ComponentId) -> Stamp {
+        Stamp {
+            global: self.global_clear_epoch,
+            entity: self
+                .entity_invalidation_epoch
+                .get(&e)
+                .copied()
+                .unwrap_or_default(),
+            component: self
+                .component_invalidation_epoch
+                .get(&(e, c))
+                .copied()
+                .unwrap_or_default(),
+        }
+    }
+    fn valid(&self, stamp: Stamp, entity: EntityKey, component: ComponentId) -> bool {
+        stamp == self.stamp(entity, component)
     }
 }
 
-/// Per-peer replication tracker managing baselines, view promotion/demotion, O(64) in-place
+/// Per-peer replication tracker managing baselines, view promotion/demotion, epoch-based
 /// stale-ACK invalidation, sleeping final-state debt, and 64-slot `SentBatchRing` resolution (ADR-0004).
 #[derive(Debug, PartialEq, Eq)]
 pub struct PeerReplicationState {
@@ -254,10 +246,19 @@ impl PeerReplicationState {
         self.baselines.entry((entity, component)).or_default();
     }
 
-    /// Pending sleeping final-state revisions without allocating a separate map.
-    #[must_use]
-    pub fn sleeping_debt(&self) -> SleepingDebt<'_> {
-        SleepingDebt(&self.baselines)
+    /// Outstanding final revisions in key order.
+    pub fn sleeping_debt_iter(&self) -> impl Iterator<Item = ((EntityKey, ComponentId), u64)> + '_ {
+        self.baselines
+            .iter()
+            .filter_map(|(k, v)| Some((*k, v.sleep_rev?)))
+    }
+    /// Whether any sleep revision remains outstanding.
+    pub fn has_sleeping_debt(&self) -> bool {
+        self.sleeping_debt_iter().next().is_some()
+    }
+    /// Outstanding revision for a single component.
+    pub fn sleeping_debt_rev(&self, entity: EntityKey, component: ComponentId) -> Option<u64> {
+        self.baselines.get(&(entity, component))?.sleep_rev
     }
 
     /// Refreshes sleeping final-state debt against the current shadow.
@@ -330,7 +331,7 @@ impl PeerReplicationState {
             slot,
             base,
             urgency,
-            encode_epoch: self.invalidations.epoch,
+            encode_epoch: self.invalidations.stamp(entity, component),
             sleep_rev: state
                 .is_sleeping
                 .then_some(state.sleep_enter_rev)
@@ -377,7 +378,7 @@ impl PeerReplicationState {
                 slot,
                 base: entry.map(|e| e.baseline),
                 urgency: RecordUrgency::Normal,
-                encode_epoch: self.invalidations.epoch,
+                encode_epoch: self.invalidations.stamp(entity, component),
                 sleep_rev: None,
             },
             CompletedTick(u64::MAX),
@@ -447,38 +448,10 @@ impl PeerReplicationState {
             is_full: matches!(encoding, StateEncoding::Full),
             encode_epoch: record.encode_epoch,
             send_seq: 0,
-            invalidated: false,
+
             shadow_slot: Some(slot),
         };
         Ok((encoding, meta))
-    }
-
-    /// Decodes a wire component record produced by [`Self::encode_component_for_peer`] into `target_words`.
-    pub fn decode_component_from_wire(
-        schemas: &SchemaTable,
-        component: ComponentId,
-        current_view: ViewMask,
-        baseline_words: Option<&[u32]>,
-        reader: &mut BitReader<'_>,
-        budget: &mut BudgetTracker,
-        target_words: &mut [u32],
-    ) -> Result<StateEncoding, ReplicationError> {
-        let schema = schemas
-            .get(component)
-            .ok_or(ReplicationError::UnknownSchema(component))?;
-        let decoded = schema.decode_into(
-            baseline_words.map(|words| (words, u64::MAX)),
-            current_view,
-            reader,
-            budget,
-            target_words,
-        )?;
-        if decoded.materialized_mask != schema.fields_for_view(current_view)
-            || (decoded.encoding == StateEncoding::Delta && baseline_words.is_none())
-        {
-            return Err(reelback_wire::DecodeError::SchemaMismatch.into());
-        }
-        Ok(decoded.encoding)
     }
 
     /// Records an outbound batch (at most [`MAX_RECORDS_PER_STATE_BATCH`] records) from a caller
@@ -526,21 +499,18 @@ impl PeerReplicationState {
             slot.batch_id = Some(batch_id);
             fill(&mut slot.records);
             for (i, rec) in slot.records.iter_mut().enumerate() {
-                if !self
+                rec.send_seq = start_seq.saturating_add(i as u64);
+                if self
                     .invalidations
                     .valid(rec.encode_epoch, rec.entity, rec.component)
                 {
-                    rec.invalidated = true;
-                }
-                rec.send_seq = start_seq.saturating_add(i as u64);
-                if !rec.invalidated {
-                    self.baselines
+                    let entry = self
+                        .baselines
                         .entry((rec.entity, rec.component))
-                        .or_insert_with(|| PeerBaselineEntry {
-                            shadow_slot: rec.shadow_slot,
-                            ..PeerBaselineEntry::default()
-                        })
-                        .record_view(rec);
+                        .or_default();
+                    entry.shadow_slot = rec.shadow_slot;
+                    entry.valid_stamp = Some(rec.encode_epoch);
+                    entry.record_view(rec);
                 }
             }
         }
@@ -548,7 +518,7 @@ impl PeerReplicationState {
     }
 
     /// Processes a `FastAckMessage::StateAck`, monotonically advancing baselines while:
-    /// - Rejecting in-place invalidated records (`clear_entity` / `on_baseline_missing`)
+    /// - Rejecting stale epoch stamps (`clear_entity` / `on_baseline_missing`)
     /// - Replacing `acked_view_mask` when `rev` advances OR on a newer same-rev `Full` record
     /// - Restoring `acked_history` on same-rev `Full` recovery after `BaselineMissing`
     /// - Clearing `sleeping_debt` strictly when `acked_rev >= required_sleep_rev`.
@@ -566,13 +536,17 @@ impl PeerReplicationState {
             if rec_idx >= MAX_RECORDS_PER_STATE_BATCH {
                 break;
             }
-            if ((applied_mask >> rec_idx) & 1) == 0 || rec.invalidated {
+            if ((applied_mask >> rec_idx) & 1) == 0
+                || rec.encode_epoch.global != self.invalidations.global_clear_epoch
+            {
                 continue;
             }
-            let key = (rec.entity, rec.component);
-            let Some(slot_entry) = self.baselines.get_mut(&key) else {
+            let Some(slot_entry) = self.baselines.get_mut(&(rec.entity, rec.component)) else {
                 continue;
             };
+            if slot_entry.valid_stamp != Some(rec.encode_epoch) {
+                continue;
+            }
             // An older ACK can still establish a delta base, but cannot prove that
             // the client has not since applied a different observer view.
             let observer_advanced = rec.send_seq >= slot_entry.view_change_seq
@@ -611,7 +585,7 @@ impl PeerReplicationState {
                     }
                 } else if rec.send_seq > entry.acked_send_seq {
                     // Both `Full` and `Delta` decodes zero hidden fields in
-                    // `decode_component_from_wire`, so a newer same-rev ACK MUST replace
+                    // `decode_component_record`, so a newer same-rev ACK MUST replace
                     // `acked_view_mask` symmetrically instead of leaving stale wider bits behind,
                     // while stale out-of-order ACKs (`send_seq <= acked_send_seq`) never re-widen.
                     if entry.acked_view_mask != safe_view {
@@ -636,36 +610,25 @@ impl PeerReplicationState {
         advanced
     }
 
-    /// Handles a client's `BaselineMissing` hint by invalidating all in-flight batch records for
-    /// `(entity, component)` in-place, bumping `invalidation_epoch`, and clearing `acked_history`.
+    /// Invalidate in-flight records for one key without visiting the ring.
     pub fn on_baseline_missing(&mut self, entity: EntityKey, component: ComponentId) {
         self.invalidations.invalidate(entity, Some(component));
-        for slot in &mut self.batch_ring {
-            for rec in &mut slot.records {
-                if rec.entity == entity && rec.component == component {
-                    rec.invalidated = true;
-                }
-            }
-        }
         if let Some(entry) = self.baselines.get_mut(&(entity, component)) {
+            entry.valid_stamp = None;
             entry.acked_observer_view = None;
             entry.baseline.acked_history = None;
             entry.baseline.acked_view_mask = ViewMask::NONE;
         }
     }
 
-    /// Drops all peer baseline state for an entity that left AOI or despawned, invalidating all
-    /// in-flight batch records in the bounded 64-slot ring in-place (`O(log N + K_entity)` range
-    /// deletion rather than scanning all unrelated entities).
+    /// Forget the baseline, view and sleep debt for one removed component.
+    pub fn clear_component(&mut self, entity: EntityKey, component: ComponentId) {
+        self.invalidations.invalidate(entity, Some(component));
+        self.baselines.remove(&(entity, component));
+    }
+    /// Invalidate all outstanding sends for an entity and release its baselines.
     pub fn clear_entity(&mut self, entity: EntityKey) {
         self.invalidations.invalidate(entity, None);
-        for slot in &mut self.batch_ring {
-            for rec in &mut slot.records {
-                if rec.entity == entity {
-                    rec.invalidated = true;
-                }
-            }
-        }
         let range = (entity, ComponentId(0))..=(entity, ComponentId(u64::MAX));
 
         while let Some((&key, _)) = self.baselines.range(range.clone()).next() {
@@ -686,6 +649,6 @@ pub(super) struct ResolvedRecord {
     pub slot: ShadowSlot,
     pub base: Option<PeerBaseline>,
     pub urgency: RecordUrgency,
-    pub encode_epoch: u64,
+    encode_epoch: Stamp,
     pub sleep_rev: Option<u64>,
 }

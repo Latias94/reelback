@@ -142,7 +142,7 @@ impl World {
             }
             server
                 .entity_meta()
-                .set_entity_replication_group(key, i.div_ceil(2) as u32);
+                .set_entity_packing_group(key, reelback_core::PackingGroupId(i.div_ceil(2) as u32));
             if i % 3 == 0 {
                 server.entity_meta().set_entity_min_send_interval(key, 4);
             }
@@ -268,18 +268,7 @@ fn preparation_error_prevents_all_dispatch_and_allows_clean_retry() {
         .clear();
 
     // Only the middle peer requests a component missing from the room's schema table.
-    let (foreign, unknown) = make_schema_table();
-    server
-        .shadow_mut()
-        .upsert(
-            &foreign,
-            key,
-            unknown,
-            CompletedTick(2),
-            &pack_words([0.; 3], 1, 0),
-            false,
-        )
-        .unwrap();
+    let (_, unknown) = make_schema_table();
     let (middle, _) = server.in_game_peers().nth(32).unwrap();
     let broadcast = |server: &mut ServerRoom, events: &mut Events, fail: bool| {
         server.broadcast_tick(
